@@ -3,6 +3,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { parseConfig } from '../lib/config.js';
 import { Router, listen, closeServer } from '../lib/http.js';
 import { STATELESS_ROUTES, createOperator, statelessApp } from '../lib/stateless.js';
@@ -14,27 +15,28 @@ import { FakeDocument, FakeWindow, byText, findAll, makeClock, problem, reply } 
 import { fetchBadPort } from './fakeidp.js';
 import { ORIGIN, memLog } from './helpers.js';
 
-const FP = '00112233445566778899aabbccddeeff';
+const PK = Buffer.alloc(2592, 7).toString('base64');
+const FP = crypto.createHash('sha384').update(Buffer.alloc(2592, 7)).digest('hex').slice(0, 32);
+const PORT = { ns1: 8001, ns2: 8002, odd: 8003 };
 const until = async (fn, what = 'it') => { for (let i = 0; i < 600; i++) { if (await fn()) return; await new Promise((r) => { setTimeout(r, 5); }); } assert.fail(`${what} did not happen`); };
 
-// IndexedDB as much as fleet.js uses: open with an upgrade, one store, get / put / delete; fail: the next open fails
+// IndexedDB as much as fleet.js uses: open with an upgrade, one store, get / put / delete; fail: the next open fails ('always': every one)
 function fakeIdb() {
   const data = new Map();
   let made = false;
   const req = (fn) => { const r = {}; setImmediate(() => { try { r.result = fn(r); r.onsuccess?.(); } catch (e) { r.error = e; r.onerror?.(); } }); return r; };
   const db = { createObjectStore: () => { made = true; }, transaction: () => ({ objectStore: () => ({ get: (k) => req(() => data.get(k)), put: (v, k) => req(() => { data.set(k, v); }), delete: (k) => req(() => { data.delete(k); }) }) }) };
-  const idb = { data, fail: false, open: () => req((r) => { if (idb.fail) { idb.fail = false; throw new Error('refused'); } r.result = db; if (!made) r.onupgradeneeded(); return db; }) };
+  const idb = { data, fail: false, open: () => req((r) => { if (idb.fail) { idb.fail = idb.fail === 'always' && 'always'; throw new Error('refused'); } r.result = db; if (!made) r.onupgradeneeded(); return db; }) };
   return idb;
 }
 
-async function service(answer) {
+async function service(answer, sealer = new Sealer(Buffer.alloc(32, 3))) {
   const config = parseConfig(`mode = stateless\nlisten = 127.0.0.1:8053\npublic-origin = ${ORIGIN}\nrequire-totp = none\nrate-login = 1000\nrate-api = 1000\nrate-write = 1000\nrate-reload = 600`);
   config.settings.listen = '127.0.0.1:0';
   config.settings['scrypt-ln'] = 10;
-  const sealer = new Sealer(Buffer.alloc(32, 3));
   const calls = [];
   const app = statelessApp({ config, log: memLog(), sealer, adapter: { call: async (s, command, args) => { calls.push([s.id, command, args]); return answer(s, command); } } });
-  app.fleet.secondMs = 1;
+  Object.assign(app.fleet, { secondMs: 1, shareMs: 0 });
   let srv = await listen(app, new Router(STATELESS_ROUTES));
   while (fetchBadPort(srv.address().port)) { await closeServer(srv, 0); srv = await listen(app, new Router(STATELESS_ROUTES)); }
   srv.unref();
@@ -74,10 +76,10 @@ async function browser(svc, { idb = fakeIdb(), jar = {}, languages = ['en'], hoo
   return ui;
 }
 
-const answer = (s) => (s.id === 'ns2' ? { ok: true, data: { status: {}, store: {}, alerts: ['the disk is full', { level: 'x' }], zones: [{ name: 'example.test', serial: 9 }, { name: 'v.test', view: 'in', serial: 1 }] } }
-  : s.id === 'odd' ? { ok: false, code: 'postponed' } : { ok: true, message: 'done', data: { zones: [{ name: 'example.test', serial: 10 }] } });
+const answer = (s, command) => (s.id === 'ns2' ? { ok: true, data: { status: {}, store: {}, alerts: ['the disk is full', { level: 'x' }], rows: [{ zone: 'example.test', serial: 9 }, { zone: 'v.test', view: 'in', serial: 1 }] } }
+  : s.id === 'odd' ? (command === 'reload' ? { ok: false, code: 'lost' } : { ok: false, code: 'busy' }) : { ok: true, message: 'done', data: { rows: [{ zone: 'example.test', serial: 10 }] } });
 const fillEntry = (ui, id, rights = []) => {
-  for (const [k, v] of Object.entries({ id, name: `Name ${id}`, endpoint: `${id}.example.test:8953`, fingerprint: FP })) ui.input(k).value = v;
+  for (const [k, v] of Object.entries({ id, name: `Name ${id}`, endpoint: `192.0.2.1:${PORT[id] ?? 1}`, serverPubkey: PK.replace(/(.{64})/g, '$1\n') })) ui.input(k).value = v;
   for (const r of rights) ui.input(`right-${r}`).checked = true;
   ui.form('Add a server').submit();
 };
@@ -95,13 +97,19 @@ test('the page: sign in, make a list, see the drift, act, remove, export, import
     assert.equal(ui.idb.data.get('operator'), svc.operator.sealed);
     assert.equal(ui.button(/Export/), null);
     fillEntry(ui, 'ns1', ['reload']);
-    await ui.has(/1 servers compared: their 1 zones agree/);
+    await ui.has(/Fewer than two servers gave their zones: nothing was compared/);
+    assert.ok(ui.text().includes(`Fingerprint ${FP}`), 'the fingerprint of the key that was given');
     assert.match(ui.idb.data.get('servers'), /^kfs1\./);
-    assert.ok(!JSON.stringify([...ui.idb.data]).includes('example.test'), 'the browser holds nothing readable');
+    assert.ok(!JSON.stringify([...ui.idb.data]).includes('192.0.2.'), 'the browser holds nothing readable');
     fillEntry(ui, 'BAD');
-    await ui.has(/request/i);
+    await ui.has(/The request was not valid/);
+    // the answers of the live view (one every 15 ms here) take nothing away from what the person has to read
+    const seen = svc.calls.length;
+    await until(() => svc.calls.length > seen + 5, 'more rounds');
+    assert.match(ui.text(), /The request was not valid/);
     fillEntry(ui, 'ns2', ['reload']);
-    await ui.has(/2 of 2 zones differ/);
+    await ui.has(/2 of the 2 zones compared differ/);
+    assert.ok(!/The request was not valid/.test(ui.text()), 'the next thing the person does takes it away');
     assert.match(ui.text(), /example\.test: different serials ns1 10; ns2 9/);
     assert.match(ui.text(), /v\.test \(in\): missing on a server ns2 1; ns1 -/);
     assert.match(ui.text(), /the disk is full/);
@@ -160,14 +168,19 @@ test('the page: a session that ends (in the live view, and at a request), a resu
     const ui = await browser(svc, { hook: (url) => (block && url.endsWith('/fleet/stream') ? problem(503, 'busy') : undefined) });
     await ui.signIn();
     await ui.has(/no list/);
-    fillEntry(ui, 'odd');
-    await ui.has(/postponed/);
+    fillEntry(ui, 'odd', ['reload']);
+    await ui.has(/busy/);
+    // an action whose outcome is not known: said so, and sent once
+    ui.input('pick-odd').checked = true;
+    ui.form('Action on the selected servers').submit();
+    await ui.has(/Name odd: Outcome unknown.*the server may have done it/);
+    assert.equal(svc.calls.filter((c) => c[1] === 'reload').length, 1);
     svc.app.sessions.map.clear();                                      // (the service was started again)
     await ui.has(/Your session has ended/);
     assert.ok(ui.input('operator'));
     block = true;
     await ui.signIn();
-    await ui.has(/postponed/);
+    await ui.has(/busy/);
     svc.app.sessions.map.clear();
     ui.button(/^Export the list$/).click();
     await ui.has(/You are not signed in/);
@@ -180,9 +193,135 @@ test('the page: a session that ends (in the live view, and at a request), a resu
   }
 });
 
+test('a saved list that does not open: the sign-in is done, and the page offers the import, another try and the way to discard it', async () => {
+  const svc = await service(answer);
+  const other = await service(answer, new Sealer(Buffer.alloc(32, 4)));
+  try {
+    const b = await browser(other);
+    await b.signIn();
+    await b.has(/no list/);
+    fillEntry(b, 'ns1');
+    await b.has(/Name ns1/);
+    const foreign = b.idb.data.get('servers');
+    const mine = await browser(svc);
+    await mine.signIn();
+    await mine.has(/no list/);
+    fillEntry(mine, 'ns2');
+    await mine.has(/Name ns2/);
+    const file = JSON.stringify({ sealed: mine.idb.data.get('servers') });
+
+    const idb = fakeIdb();
+    idb.data.set('servers', foreign);
+    const ui = await browser(svc, { idb });
+    await ui.signIn();
+    await ui.has(/You are signed in, but the list of servers this browser keeps could not be opened/);
+    assert.match(ui.text(), /was not sealed by this service/);
+    assert.deepEqual([ui.input('operator'), ui.form('Add a server')], [undefined, undefined]);
+    ui.button(/^Try again$/).click();
+    await until(() => !ui.button(/^Try again$/)?.disabled, 'the second try');
+    await ui.has(/was not sealed by this service/);
+    // the page loaded again comes to the same place
+    const again = await browser(svc, { idb, jar: ui.jar });
+    await again.has(/could not be opened/);
+    // an import replaces it
+    again.input('file').files = [{ text: async () => file }];
+    again.form('Import a list').submit();
+    await again.has(/Name ns2/);
+    // or it is thrown away; not when another tab has saved a list meanwhile (the import above)
+    const discard = () => { ui.button(/^Discard the saved list$/).click(); ui.button(/^Yes$/).click(); };
+    discard();
+    await ui.has(/Another tab changed the list/);
+    assert.match(ui.text(), /Name ns2/);
+    idb.data.set('servers', foreign);
+    const last = await browser(svc, { idb, jar: ui.jar });
+    await last.has(/could not be opened/);
+    last.button(/^Discard the saved list$/).click();
+    last.button(/^Yes$/).click();
+    await last.has(/no list of servers yet/);
+    assert.equal(idb.data.has('servers'), false);
+    // a browser that keeps nothing (a private window): signed in all the same, and told
+    const none = fakeIdb();
+    none.fail = 'always';
+    const poor = await browser(svc, { idb: none });
+    await poor.signIn();
+    await poor.has(/Something went wrong.*could not be opened/);
+    // the session ends while the list is opened: the form
+    idb.data.set('servers', foreign);
+    const late = await browser(svc, { idb, jar: ui.jar, hook: (url) => (url.endsWith('/fleet/import') ? problem(401, 'unauthenticated') : undefined) });
+    await late.has(/You are not signed in/);
+    assert.ok(late.input('operator'));
+  } finally {
+    await svc.close();
+    await other.close();
+  }
+});
+
+test('what the servers did not say is never "in sync"; a cut row says how many more there are; the state that cannot be asked is an error of its own', async () => {
+  let doc;
+  const svc = await service(answer);
+  try {
+    const ui = await browser(svc, { hook: (url) => (doc && url.endsWith('/fleet/stream') ? problem(503, 'busy') : doc && url.endsWith('/fleet/status') ? doc() : undefined) });
+    await ui.signIn();
+    await ui.has(/no list/);
+    const row = { id: 'ns1', name: 'n', ok: true, code: 'ok', alerts: [], zones: null };
+    const base = { compared_servers: 2, not_compared: 0, complete: true, zones: 4, in_sync: 4, differing: 0, drift: [] };
+    const show = (agreement, more = {}) => () => reply(200, { servers: [{ ...row, ...more }], agreement: { ...base, ...agreement } });
+    doc = show({ not_compared: 1 });
+    fillEntry(ui, 'ns1');
+    await ui.has(/no difference in the 4 zones seen. That is not everything: 1 servers were not compared/);
+    assert.match(ui.text(), /gave no list of zones that can be read/);
+    const next = async (d, re) => { doc = d; await until(() => ui.clock.pending() > 0, 'the timer'); await ui.clock.advance(15000); await ui.has(re); };
+    await next(show({ complete: false }), /That is not everything: 0 servers/);
+    await next(() => problem(503, 'fleet-unavailable'), /karidns-ctrl is not installed/);
+    await next(show({}, { zones: 4 }), /2 servers compared: their 4 zones agree/);
+    assert.ok(!/karidns-ctrl is not installed/.test(ui.text()), 'gone with the next answer');
+    await next(show({ differing: 1, drift: [{ zone: 'a.test', view: null, kinds: ['serial'], servers: [{ server: 'x', serial: 1 }], servers_total: 5, missing_on: [], missing_total: 2 }] }), /x 1 \(and 6 more servers\)/);
+  } finally {
+    await svc.close();
+  }
+});
+
+test('two tabs: a change is made on the list as it is now, and nothing another tab saved is lost', async () => {
+  const idb = fakeIdb();
+  let race = null;
+  const list = (sealed) => JSON.parse(sealed.slice(1));
+  const api = {
+    async post(path, b) {
+      if (path === '/fleet/import') return { sealed: b.sealed.startsWith('o') ? `k${b.sealed.slice(1)}` : b.sealed, servers: list(b.sealed) };
+      const servers = [...(b.sealed ? list(b.sealed) : b.servers), ...(b.sealed ? b.add ?? [] : [])].filter((x) => !b.remove?.includes(x));
+      if (b.fail) throw new Error('refused');
+      race?.();
+      return { sealed: `k${JSON.stringify(servers)}`, servers };
+    },
+  };
+  const tab = () => createFleet({ api, store: createStore(idb), timers: makeClock().timers });
+  const [a, b] = [tab(), tab()];
+  assert.deepEqual([await a.open(), await b.open()], [null, null]);
+  await a.change({ add: ['one'] });
+  assert.deepEqual(await b.change({ add: ['two'] }), ['one', 'two'], 'b did not know of one');
+  assert.deepEqual(await a.change({ remove: ['one'] }), ['two']);
+  // saved by another tab between the reading and the saving: done again on that list
+  race = () => { race = null; idb.data.set('servers', 'k["two","three"]'); };
+  assert.deepEqual(await b.change({ add: ['four'] }), ['two', 'three', 'four']);
+  race = () => { idb.data.set('servers', `k["${Math.random()}"]`); };
+  await assert.rejects(b.change({ add: ['five'] }), { code: 'list-changed' });
+  race = null;
+  // (a change that fails has read the list of the other tab, but the page still shows the old one)
+  await assert.rejects(a.change({ add: ['six'], fail: true }), /refused/);
+  await assert.rejects(a.importText('{"sealed":"k[]"}'), { code: 'list-changed' }, 'an import replaces the list this tab shows, not one it has not seen');
+  assert.equal((await a.open()).length, 1);
+  assert.deepEqual([await a.importText('{"sealed":"k[]"}'), idb.data.get('servers')], [[], 'k[]']);
+  // a list that is sealed again on the way, and one that was thrown away
+  idb.data.set('servers', 'o["old"]');
+  assert.deepEqual([await a.open(), idb.data.get('servers')], [['old'], 'k["old"]']);
+  await a.discard();
+  await assert.rejects(a.change({ remove: ['old'] }), { code: 'list-changed' });
+  assert.equal(a.has(), false);
+});
+
 test('watch: without a stream the state is asked again every interval; a problem is told; a 401 ends it; stop() is quiet', async () => {
   const clock = makeClock();
-  const store = { get: async () => 'kfs1.x', put: async () => {} };
+  const store = { get: async () => 'kfs1.x', swap: async () => true };
   const told = [];
   const on = { status: (d) => told.push(d.n ?? 'status'), problem: (e) => told.push(e.code), end: () => told.push('end') };
   let next;
@@ -201,6 +340,21 @@ test('watch: without a stream the state is asked again every interval; a problem
   for (const k of [2, 3, 4]) { await until(() => clock.pending() === 1, 'the timer'); await clock.advance(15000); await wait(k); }
   assert.deepEqual(told, [1, 'fleet-unavailable', 3, 'end']);
   assert.equal(clock.pending(), 0);
+
+  // a stream that ended is tried again after some questions (a restart of the service, too many streams)
+  told.length = 0;
+  let streams = 0;
+  n = 0;
+  next = (url) => {
+    if (!url.endsWith('/stream')) { n += 1; return reply(200, { n }); }
+    streams += 1;
+    return streams === 1 ? problem(503, 'busy') : { ok: true, status: 200, body: new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('event: status\ndata: {"n":"live"}\n\n')); } }) };
+  };
+  const end = (await make()).watch(on);
+  for (const k of [1, 2, 3, 4]) { await wait(k); await until(() => clock.pending() === 1, 'the timer'); await clock.advance(15000); }
+  await wait(5);
+  assert.deepEqual([told, streams, clock.pending()], [[1, 2, 3, 4, 'live'], 2, 0]);
+  end();
 
   // the stream: events in pieces, a problem, the end of the session; and a 401 at once
   told.length = 0;
@@ -230,7 +384,7 @@ test('watch: without a stream the state is asked again every interval; a problem
   assert.deepEqual(told, ['x', null]);
 });
 
-test('the store: a value, none, a deletion, an open that fails once', async () => {
+test('the store: a value, none, an exchange, an open that fails once', async () => {
   const idb = fakeIdb();
   const s = createStore(idb);
   idb.fail = true;
@@ -238,6 +392,10 @@ test('the store: a value, none, a deletion, an open that fails once', async () =
   assert.equal(await s.get('servers'), null);
   await s.put('servers', 'x');
   assert.equal(await s.get('servers'), 'x');
-  await s.del('servers');
+  assert.equal(await s.swap('servers', null, 'y'), false);
+  assert.equal(await s.swap('servers', 'x', 'y'), true);
+  assert.equal(await s.get('servers'), 'y');
+  assert.equal(await s.swap('servers', 'y', null), true);
   assert.equal(await s.get('servers'), null);
+  assert.equal(await s.swap('servers', null, 'z'), true);
 });

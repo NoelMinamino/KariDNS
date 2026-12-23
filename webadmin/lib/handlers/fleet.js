@@ -28,8 +28,16 @@ function audit(ctx, op, more) {
 }
 
 // what the browser shows of the list (the key itself is long and adds nothing to its fingerprint)
-const view = ({ serverPubkey, ...s }) => ({ ...s, has_pubkey: serverPubkey !== null });
+const view = ({ serverPubkey, ...s }) => s;
 const sealed = (fleet, servers) => ({ sealed: fleet.seal(servers), key_id: fleet.sealer.id, servers: servers.map(view) });
+
+// aborted when the client is gone (or has its answer)
+function gone({ res }) {
+  const c = new AbortController();
+  if (res.closed) c.abort();
+  res.once('close', () => c.abort());
+  return c.signal;
+}
 
 // POST /fleet/seal {servers} or {sealed, add, update, remove} -> the sealed list
 export async function seal(ctx) {
@@ -68,7 +76,10 @@ export async function exportList(ctx) {
 // POST /fleet/status {sealed}
 export async function status(ctx) {
   const b = body(ctx, { sealed: NEEDED });
-  return ctx.app.fleet.withList(b.sealed, (servers) => ctx.app.fleet.status(servers));
+  // (many servers that do not answer: what is known by then is an answer in time for the page, which waits 60 seconds)
+  const { fleet } = ctx.app;
+  const signal = AbortSignal.any([gone(ctx), AbortSignal.timeout(fleet.startMs)]);
+  return fleet.withList(b.sealed, (servers) => fleet.status(servers, { signal }));
 }
 
 // POST /fleet/exec {sealed, servers: [ids], action, zone, view}
@@ -87,10 +98,10 @@ export async function exec(ctx) {
   const what = { action: b.action, servers: b.servers, ...(zone ? { zone } : {}), ...(b.view ? { view: b.view } : {}) };
   let results;
   try {
-    // (the client may go away meanwhile: what was started is finished, and its results are in the log)
+    // (the client may go away meanwhile: what was started is finished, what was not never starts, and the results are in the log)
     results = await fleet.withList(b.sealed, (servers) => {
       audit(ctx, 'fleet.exec', what);
-      return fleet.exec(servers, b.servers, b.action, zone ? { zone, view: b.view } : {});
+      return fleet.exec(servers, b.servers, b.action, zone ? { zone, view: b.view } : {}, { signal: gone(ctx) });
     });
   } catch (e) {
     audit(ctx, 'fleet.exec.refused', { ...what, code: e instanceof ApiError ? e.code : 'internal' });

@@ -133,7 +133,7 @@ Lines are `key = value`; `#` starts a comment; a value may be in double quotes; 
 | `webhook-queue` | 1000 | deliveries that may wait for one webhook (1 to 100000); events beyond them are dropped and recorded as one `webhook.overflow` `failed` row per poll with the dropped count (WEBHOOKS below) |
 | `seal-key-file` | `/var/db/karidns-webadmin/seal.key` | `mode = stateless`: the key that seals the lists of servers and the operator files (64 hex digits, mode 0600), made at the first use |
 | `karidns-ctrl` | `/usr/local/bin/karidns-ctrl` | `mode = stateless`: the program that asks the servers |
-| `ctrl-key-file` | | `mode = stateless`: the key pair of this host for `karidns-ctrl` (the service user's, mode 0600 or 0400) |
+| `ctrl-state-dir` | `/var/db/karidns-webadmin/ctrl` | `mode = stateless`: the state directory of `karidns-ctrl` (its `--state-dir`): the key pair of this host and, for each pair of keys, the time of the last handshake. The service user's, mode 0700 |
 | `ui` | yes | serve the files of the web interface under `/` and `/ui/` (below, "THE WEB INTERFACE"); `no` serves only `/api/v1/` |
 | `ui-dir` | `webadmin/ui` of the installation | the directory of the files of the web interface (absolute); read once at the start. Not with `ui = no` |
 | `ldns-link` | yes | the web interface links each zone and RRset to [ldns.jp](https://ldns.jp/), which looks the name up through a public resolver over DoH from the browser ("INTERNATIONALIZED NAMES AND LDNS.JP" below). The service itself sends nothing; a click sends the name to ldns.jp and to that resolver. `no` for zones whose names should not leave the house (internal views, zones not yet delegated) |
@@ -530,11 +530,13 @@ webhook-allow-http = yes                             # these may be http:// too
 
 | | |
 |---|---|
-| on this host | the sealing key (`seal-key-file`: 32 random bytes as 64 hex digits, mode 0600), and the key pair of `karidns-ctrl` if `ctrl-key-file` names one. No account, session, server, address or server key is written to a file; the service is given a list in a request and drops it when the request ends |
+| on this host | the sealing key (`seal-key-file`: 32 random bytes as 64 hex digits, mode 0600), and in `ctrl-state-dir` the key pair of `karidns-ctrl` with the times of its last handshakes (which name no server). No account, session, server, address or server key is written to a file; the service is given a list in a request and drops it when the request ends |
 | in the browser | the **sealed list of servers** and the **operator file**, both unreadable without the sealing key, in IndexedDB. A list goes to another browser as a file, `*.karidns-fleet` |
-| in memory | the sessions and the last TOTP code of each operator: a restart signs everybody out |
+| in memory | the sessions and the last TOTP code of each operator (a restart signs everybody out), and the last answer of each server for a second |
 
-Whoever steals the browser's data has texts that do not open; whoever steals the host has a key and nothing to open. **Both together open the list**, so keep them apart: no copy of a list on this host, no backup of the key beside the lists. While a request runs, its list is in the memory of the process (the strings of JavaScript cannot be wiped afterwards), so whoever controls the running service sees the lists that are sent to it.
+Whoever steals the browser's data has texts that do not open; whoever steals the host has a key and no list to open. **Both together open the list**, so keep them apart: no copy of a list on this host, no backup of the key beside the lists.
+
+**The sealing key is also the root of the sign-in.** Whoever can read `seal.key` can make an operator file with a password of their own and sign in as a global master of this service. That gives no list (it is in the browsers), but it gives the use of this host's `karidns-ctrl` key against a server whose address and public key the thief knows. So treat a copy of `seal.key` like a password: `--rotate-seal-key`, restart the service, and give this host a new key pair on the servers when `ctrl-state-dir` may have been read too. While a request runs, its list is in the memory of the process (the strings of JavaScript cannot be wiped afterwards), so whoever controls the running service sees the lists that are sent to it.
 
 **The sealed text** is `kfs1.<key id>.<iv>.<ciphertext>.<tag>` (base64url): AES-256-GCM with a random 96-bit IV and the 128-bit tag. The associated data binds the version, the purpose (list or operator) and the key id. A text that was changed, cut, sealed with another key or made for another purpose gives the one answer 400 `seal-invalid`. A sealed text has no date: an old copy of a list opens as long as its key exists.
 
@@ -552,9 +554,9 @@ karidns-webadmin --create-admin alice        # as the service user; prints a pas
 karidns-webadmin --check
 ```
 
-The sign-in takes the **operator file** (the name, the hash of the password and the TOTP secret, sealed), the password and a code of the authenticator app. Every operator is a global master of this service. `require-totp = none` makes operator files without TOTP; one made so is refused (403 `totp-required`) when `require-totp` is `global` or `all`. After a start, codes of the 30 seconds in which it started are refused: they may have been used before.
+The sign-in takes the **operator file** (the name, the hash of the password and the TOTP secret, sealed), the password and a code of the authenticator app. Every operator is a global master of this service. `require-totp = none` makes operator files without TOTP; one made so is refused (403 `totp-required`) when `require-totp` is `global` or `all`. After a start the service refuses the codes of the 30 seconds in which it started and of the 30 seconds after them: they may have been used before (a code is accepted one step early). So wait up to a minute after a restart. Ten failed sign-ins in a row from one network lock the operator out of it for 15 minutes, longer after each further failure; tries during the lock do not count.
 
-**One operator cannot be ended alone**: the service keeps no list of them. `--rotate-seal-key` ends all operator files, and you make new ones for those who stay. It keeps the old key as `<seal-key-file>.old`, which still opens lists: open the page (or `POST /fleet/import`) once in every browser and for every exported file, which seals them again, then delete the `.old` file. If the list itself was stolen together with the old key, change the keys of the servers.
+**One operator cannot be ended alone**: the service keeps no list of them. `--rotate-seal-key` ends all operator files, and you make new ones for those who stay. It keeps the old key as `<seal-key-file>.old`, which still opens lists: open the page (or `POST /fleet/import`) once in every browser and for every exported file, which seals them again, then delete the `.old` file. **Until the service is restarted it works with the key it started with**: the sessions go on, operator files made before the rotation still sign in, and lists are still sealed with the old key. The restart is what ends them. A list that no key opens any more is no dead end: the page still signs in, says so, and offers the import of a file and "Discard the saved list". If the list itself was stolen together with the old key, change the keys of the servers.
 
 **An entry of the list**
 
@@ -562,9 +564,10 @@ The sign-in takes the **operator file** (the name, the hash of the password and 
 |---|---|
 | `id` | 1 to 32 of `a-z 0-9 - _`, unique; the name `karidns-ctrl` and the log get |
 | `name` | 1 to 64 octets |
-| `endpoint` | `host:port`, `a.b.c.d:port` or `[ipv6]:port`. Private and loopback addresses are allowed (a management network is where these belong); unspecified, multicast, link-local IPv6 and reserved addresses are refused |
-| `serverPubkey`, `fingerprint` | the pinned ML-DSA-87 key of the server in base64 (2592 octets), its fingerprint (32 hex digits: the first 16 octets of the SHA-384 of the key; blanks and colons are ignored), or both, which must agree. One is required |
-| `rights` | what this list may do on the server: `status`, `reload`, `reconfig`, `evict`, `retransfer`. It is checked before anything is sent. The server decides again with the rights it gave this host's key |
+| `endpoint` | `a.b.c.d:port` or `[ipv6]:port`; a host name is refused (nothing here resolves names). Private and loopback addresses are allowed (a management network is where these belong); unspecified, multicast, link-local IPv6 and reserved addresses are refused |
+| `serverPubkey` | the pinned ML-DSA-87 public key of the server, whole, in base64 (2592 octets). Required: the handshake needs the key itself, a fingerprint is not enough |
+| `fingerprint` | made from the key: 32 hex digits, the first 16 octets of its SHA-384. Compare it with what the server shows. In a request it may be left out; one that is given (blanks and colons are ignored) must be the key's |
+| `rights` | what this list may do on the server: `status`, `reload`, `reconfig`, `retransfer`. It is checked before anything is sent. The server decides again with the rights it gave this host's key |
 | `notes` | up to 512 octets |
 
 At most 100 servers and 512 KiB.
@@ -573,16 +576,30 @@ At most 100 servers and 512 KiB.
 
 | | |
 |---|---|
-| `POST /fleet/seal` | `{servers: [entry]}` makes a list; `{sealed, add?: [entry], update?: [{id, fields to change}], remove?: [id]}` changes one (in the order remove, update, add) -> `{sealed, key_id, servers}`. `servers` shows the entries without `serverPubkey` (`has_pubkey`) |
+| `POST /fleet/seal` | `{servers: [entry]}` makes a list; `{sealed, add?: [entry], update?: [{id, fields to change}], remove?: [id]}` changes one (in the order remove, update, add) -> `{sealed, key_id, servers}`. `servers` shows the entries without `serverPubkey`, with its `fingerprint` |
 | `POST /fleet/import` | `{sealed}` or the content of an export -> `{sealed, key_id, servers, resealed}`; `resealed`: it had the key before a rotation and has the current one now |
 | `POST /fleet/export` | `{sealed}` -> the file `{"format": "karidns-fleet", "version": 1, "key_id", "sealed"}`: as closed as before, and it opens on this service only |
-| `POST /fleet/status` | `{sealed}` -> `{servers: [{id, name, ok, code, message?, status, store, alerts, zones, zones_complete}], summary: {total, ok, failed, not_permitted, alerts}, agreement: {compared_servers, zones, in_sync, differing, drift, truncated}}`. A server that does not answer is an entry with `ok: false`; the others are answered as usual. `drift` (up to 200): `{zone, view, kinds, servers: [{server, serial, digest}], missing_on}` with the kinds `serial`, `content` (one serial, different digests) and `missing` (judged only for a server that listed all its zones) |
-| `POST /fleet/exec` | `{sealed, servers: [id], action, zone?, view?}` with an action of `rights` other than `status` (`retransfer` needs a zone, `reconfig` takes none) -> `{action, ok, results: [{id, name, ok, code, message?}]}`. A server that is not in the list (400) or does not have the right (403) stops the whole request before anything is sent. `rate-reload` applies |
+| `POST /fleet/status` | `{sealed}` -> `{servers: [{id, name, ok, code, message?, status, store, alerts, zones, zones_complete}], summary: {total, ok, failed, not_permitted, alerts}, agreement: {compared_servers, not_compared, complete, zones, in_sync, differing, drift, truncated}}`. A server that does not answer is an entry with `ok: false`; the others are answered as usual. `zones` of a server is null when it gave no list of zones that can be read; it is then not compared. `drift` (up to 200): `{zone, view, kinds, servers: [{server, serial, digest}], servers_total, missing_on, missing_total}` with the kinds `serial`, `content` (one serial, different digests) and `missing` (judged only for a server that listed all its zones); at most 10 servers are named in each list. **The servers agree only if `differing` is 0, `complete` is true and `not_compared` is 0**: `complete` is false when a list of zones was not whole (a server gives one page of its zones, and at most 100000 zones of all servers together are compared). Like the stream it is no use of the session |
+| `POST /fleet/exec` | `{sealed, servers: [id], action, zone?, view?}` with an action of `rights` other than `status` (`retransfer` needs a zone, `reconfig` takes none) -> `{action, ok, results: [{id, name, ok, code, message?}]}`. A server that is not in the list (400) or does not have the right (403) stops the whole request before anything is sent. Actions go before the questions for the state. One that cannot start within 40 seconds, or whose client has gone away before its turn, never starts (`not-started`). `rate-reload` applies |
 | `POST /fleet/stream` | `{sealed, interval?}` (5 to 60 seconds, default 15) -> `text/event-stream`: `status` (as above), `problem` (`{code, detail}`: this round failed) and `end`. Read it with `fetch()`. At most 4 for an operator and 16 in all (503 `busy`). It is no use of the session: it ends with `session-idle` |
 
-The codes of a result: `ok`, `timeout` (10 seconds), `unreachable`, `unsupported`, `not-permitted`, `error`, or the status the server gave (`denied`, `busy`, `not_found`, ...). At most 8 servers are asked at the same time. Texts of a server are cut and shown as text.
+The codes of a result:
 
-**Servers are asked through `karidns-ctrl call`** (`karidns-ctrl`), one run for each server and request; the address and the key go to its standard input, never to its arguments. Without the program `/fleet/status` and `/fleet/exec` answer 503 `fleet-unavailable`; lists can be made and kept all the same. `evict` is `unsupported` there: the control channel has no such operation.
+| Code | `ok` | |
+|---|---|---|
+| `ok` | true | done |
+| `postponed` | true | accepted, the server does it later |
+| `timeout`, `lost` | false | **the outcome is not known**: the server may have done it. The service never repeats such an action, and neither should a script: look at the state first |
+| `no-answer` | false | no session with the server (10 seconds): nothing was sent |
+| `not-started` | false | nothing was sent to this server (above) |
+| `not-permitted` | false | the list does not give the right `status` |
+| `aborted` | false | the question for the state was given up: `/fleet/status` answers after 40 seconds with what it knows |
+| `error` | false | this host could not make the call |
+| `denied`, `not-found`, `busy`, `failed`, ... | false | what the server answered |
+
+At most 8 servers are asked at the same time, and questions for the state leave 2 of these places to actions. A server is asked for its state about once a second at most, however many pages are open: they share the answer. Texts of a server are cut and shown as text.
+
+**Servers are asked through `karidns-ctrl call`** (`karidns-ctrl`), one run for each server and request; the address and the key of the server reach it on a descriptor, never in its arguments, its environment or a file. Without the program `/fleet/status` and `/fleet/exec` answer 503 `fleet-unavailable`; lists can be made and kept all the same.
 
 **The log is the audit trail**: `audit: {"op": "fleet.exec", "operator", "ip", "request", "action", "servers", "zone"}` before an action, `fleet.exec.done` with the code of each server or `fleet.exec.refused` after it, and `fleet.seal`, `fleet.import`, `fleet.export` with the ids. Never an address, a name, a note, a key or a text of a server.
 

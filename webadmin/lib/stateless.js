@@ -19,7 +19,6 @@ import { clean } from './handlers/common.js';
 import * as fleetRoutes from './handlers/fleet.js';
 import { ACTIONS, Fleet, MAX_SERVERS, RIGHTS, ctrlAdapter } from './fleet.js';
 import { PURPOSES, loadSealer, rotateSealKey } from './seal.js';
-import { checkConninfoFile } from '../../node/lib/conf.js';
 import { loadStatic, defaultUiDir } from './static.js';
 
 const PROGRAM = 'karidns-webadmin';
@@ -42,9 +41,10 @@ export class Sessions {
   constructor(app) {
     this.app = app;
     this.map = new Map();                             // the hash of the cookie -> { principal, created, seen, expires }, the oldest first
-    // The last TOTP step each operator used.  It is lost at a restart, so no code of a step that had begun when this process started is taken.
+    // The last TOTP step each operator used.  It is lost at a restart, so no code that may have been used before it is taken: that of the step in which this process started,
+    // and that of the step after it (totpVerify() takes a code one step early).
     this.steps = new Map();
-    this.floor = totpStep(app.now() / 1000);
+    this.floor = totpStep(app.now() / 1000) + 1;
   }
 
   live(id) {
@@ -73,8 +73,9 @@ export class Sessions {
     if (all) for (const [k, o] of this.map) if (o.principal.id === s?.principal.id) this.map.delete(k);
   }
 
-  // app.authenticate (http.js dispatch): the part of session.js authenticate() for a service that knows sessions only
-  authenticate(ctx) {
+  // app.authenticate (http.js dispatch): the part of session.js authenticate() for a service that knows sessions only.  A `passive` route is no use of the session: an open
+  // page asks by itself, and a page that nobody looks at must not keep its session for ever.
+  authenticate(ctx, route) {
     const { req } = ctx;
     const cookie = parseCookies(req.headers.cookie)[COOKIE];
     if (req.headers.authorization) throw cookie ? new ApiError(400, 'both-credentials', 'send either the session cookie or a bearer token, not both') : sessionOnly();
@@ -83,7 +84,7 @@ export class Sessions {
     const s = this.live(id);
     if (!s) throw unauthenticated('the credential is not valid');
     checkCsrf(this.app, req, cookie, csrfHash(csrfToken(cookie)));
-    s.seen = this.app.now();
+    if (!route.passive) s.seen = this.app.now();
     ctx.auth = { kind: 'session', principal: s.principal, grants: GRANTS, totpOk: true, readOnly: false, id, csrf: csrfToken(cookie), sessionExpires: s.expires, alive: () => this.live(id) !== null };
   }
 }
@@ -112,13 +113,14 @@ export async function login(ctx) {
     const w = app.buckets.loginUser.take(`${doc.id}\n${rk}`);
     if (w) throw limited(w);
   }
+  // (a file that does not open, or a locked operator: the same work is done, and the answer is the same)
+  const usable = known && !app.lockouts.locked(doc.id, ctx.ip);
+  // (a try while the lock is on is not counted, as in handlers/auth.js: each one would make the lock longer)
   const refused = () => {
-    const until = known && app.lockouts.fail(doc.id, ctx.ip).until;
+    const until = usable && app.lockouts.fail(doc.id, ctx.ip).until;
     app.log.warn(`auth: login refused for ${known ? clean(doc.name) : 'an operator file that does not open'} from ${ctx.ip}${until ? ' (locked)' : ''}`);
     return invalid();
   };
-  // (a file that does not open, or a locked operator: the same work is done, and the answer is the same)
-  const usable = known && !app.lockouts.locked(doc.id, ctx.ip);
   const good = await verifyPassword(usable ? doc.hash : await app.dummyHash(), body.password);
   if (!usable || !good) throw refused();
   if (doc.totp) {
@@ -156,9 +158,9 @@ export const FLEET_ROUTES = [
   { method: 'POST', path: '/fleet/seal', sessionOnly: true, handler: fleetRoutes.seal },
   { method: 'POST', path: '/fleet/import', sessionOnly: true, handler: fleetRoutes.importList },
   { method: 'POST', path: '/fleet/export', sessionOnly: true, handler: fleetRoutes.exportList },
-  { method: 'POST', path: '/fleet/status', sessionOnly: true, handler: fleetRoutes.status },
+  { method: 'POST', path: '/fleet/status', sessionOnly: true, passive: true, handler: fleetRoutes.status },
   { method: 'POST', path: '/fleet/exec', sessionOnly: true, bucket: 'reload', handler: fleetRoutes.exec },
-  { method: 'POST', path: '/fleet/stream', sessionOnly: true, handler: fleetRoutes.stream },
+  { method: 'POST', path: '/fleet/stream', sessionOnly: true, passive: true, handler: fleetRoutes.stream },
 ];
 
 // everything the service answers in this mode
@@ -175,9 +177,9 @@ export const STATELESS_ROUTES = [
 export function statelessApp({ config, log, run, sealer, adapter, now, ui = null }) {
   const s = config.settings;
   const app = new App({ config, backend: null, log, run, key: null, now, ui });
-  app.fleet = new Fleet({ sealer, adapter: adapter ?? ctrlAdapter({ run, file: s['karidns-ctrl'], keyFile: s['ctrl-key-file'] }) });
+  app.fleet = new Fleet({ sealer, adapter: adapter ?? ctrlAdapter({ run, file: s['karidns-ctrl'], stateDir: s['ctrl-state-dir'] }) });
   app.sessions = new Sessions(app);
-  app.authenticate = (_, ctx) => app.sessions.authenticate(ctx);
+  app.authenticate = (_, ctx, route) => app.sessions.authenticate(ctx, route);
   return app;
 }
 
@@ -190,14 +192,27 @@ export function statelessUi(settings) {
   return ui.set('/index.html', page);
 }
 
+// The directory with the key pair of this host (karidns-ctrl --state-dir): what karidns-ctrl refuses is told here first.  -> null or { text, missing }
+export function stateDirProblem(dir, { st, uid = process.getuid?.() } = {}) {
+  if (!st) {
+    try { st = fs.lstatSync(dir); } catch (e) {
+      return e.code === 'ENOENT' ? { missing: true, text: 'is not there yet (no server can be asked until the key pair of this host is in it)' } : { text: `cannot be read: ${e.code ?? e.message}` };
+    }
+  }
+  if (!st.isDirectory()) return { text: 'is not a directory' };
+  if (uid !== undefined && st.uid !== uid) return { text: `is not owned by the user running ${PROGRAM}` };
+  if (uid !== undefined && (st.mode & 0o777) !== 0o700) return { text: `has mode ${(st.mode & 0o777).toString(8).padStart(4, '0')}, it must be 0700` };
+  return null;
+}
+
 // -> { problems, warnings, ui }: what --check tells and what the start refuses.  The sealing key is not made here.
 function inspect(s) {
   const problems = [];
   const warnings = [];
   let ui = null;
   try { ui = statelessUi(s); } catch (e) { problems.push(`the files of the GUI: ${e.message}`); }
-  const bad = s['ctrl-key-file'] && checkConninfoFile(s['ctrl-key-file'], undefined, undefined, PROGRAM);
-  if (bad) problems.push(`ctrl-key-file: ${bad}`);
+  const dir = stateDirProblem(s['ctrl-state-dir']);
+  if (dir) (dir.missing ? warnings : problems).push(`ctrl-state-dir ${s['ctrl-state-dir']} ${dir.text}`);
   try { fs.accessSync(s['karidns-ctrl'], fs.constants.X_OK); } catch (e) { warnings.push(`karidns-ctrl ${s['karidns-ctrl']}: ${e.code ?? e.message} (no server can be asked until it is installed)`); }
   return { problems, warnings, ui };
 }

@@ -123,7 +123,7 @@ const GLOBAL_KEYS = {
   'webhook-queue': parseWebhookQueue,
   'seal-key-file': parseAbsPath,
   'karidns-ctrl': parseAbsPath,
-  'ctrl-key-file': parseAbsPath,
+  'ctrl-state-dir': parseAbsPath,
   ui: parseBool,
   'ldns-link': parseBool,
   'ldns-resolver': parseEnum('google', 'cloudflare', 'iij', 'alidns'),
@@ -194,7 +194,7 @@ export function defaults() {
     'webhook-queue': 1000,
     'seal-key-file': '/var/db/karidns-webadmin/seal.key',
     'karidns-ctrl': '/usr/local/bin/karidns-ctrl',
-    'ctrl-key-file': undefined,
+    'ctrl-state-dir': '/var/db/karidns-webadmin/ctrl',
     ui: true,
     'ldns-link': true,
     'ldns-resolver': 'google',
@@ -307,7 +307,6 @@ export function validate(cfg) {
     if (cfg.oidc?.size) problems.push('mode = stateless has no [oidc] sections: an operator signs in with the sealed operator file');
     return problems;
   }
-  if (s['ctrl-key-file']) problems.push("'ctrl-key-file' is for mode = stateless");
   if (!s.database) problems.push("'database' is not set (pg or sqlite3)");
   else if (s.database === 'pg') {
     if (!s['api-conninfo-file']) problems.push("database = pg needs 'api-conninfo-file' (the connection of the role karidns_api)");
@@ -339,7 +338,7 @@ export function validate(cfg) {
 // SIGHUP keeps them as they are running and names those the file changed (gemini audit F-41): taking a new tool path or database file without the checks of the
 // start (setup.js inspect) would run what nobody checked, and the open database would no longer be the one the settings name.
 export const RESTART_KEYS = ['listen', 'database', 'api-conninfo-file', 'check-conninfo-file', 'sqlite-file', 'auth-file', 'karidns-zone', 'karicheck', 'karictl',
-  'karictl-config', 'workers', 'totp-key-file', 'ui', 'ui-dir', 'log', 'mode', 'seal-key-file', 'karidns-ctrl', 'ctrl-key-file'];
+  'karictl-config', 'workers', 'totp-key-file', 'ui', 'ui-dir', 'log', 'mode', 'seal-key-file', 'karidns-ctrl', 'ctrl-state-dir'];
 
 // (running, next) -> { config: next with RESTART_KEYS and the datasets of running, changed: [the keys, and 'datasets', that the file changed] }
 export function keepRestartKeys(running, next) {

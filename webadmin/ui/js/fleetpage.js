@@ -10,10 +10,12 @@ import { render } from './format.js';
 import en from '../i18n/en.js';
 import ja from '../i18n/ja.js';
 
-const RIGHTS = ['status', 'reload', 'reconfig', 'evict', 'retransfer'];
+const RIGHTS = ['status', 'reload', 'reconfig', 'retransfer'];
 const RESULT = {
-  ok: 'fleet.r-ok', timeout: 'fleet.r-timeout', unreachable: 'fleet.r-unreachable', unsupported: 'fleet.r-unsupported', denied: 'fleet.r-denied', 'not-permitted': 'fleet.r-not-permitted',
+  ok: 'fleet.r-ok', postponed: 'fleet.r-postponed', timeout: 'fleet.r-unknown', lost: 'fleet.r-unknown', 'no-answer': 'fleet.r-no-answer', 'not-started': 'fleet.r-not-started', aborted: 'fleet.r-aborted',
+  'unknown-op': 'fleet.r-unsupported', denied: 'fleet.r-denied', 'not-permitted': 'fleet.r-not-permitted',
 };
+const UNKNOWN = new Set(['timeout', 'lost']);      // the action may have been done: it is never sent again by itself
 const DRIFT = { serial: 'fleet.d-serial', content: 'fleet.d-content', missing: 'fleet.d-missing' };
 
 // env: { document, fetch, indexedDB, timers, languages }
@@ -27,7 +29,8 @@ export function createFleetPage(env) {
   const api = createApi({ fetch: env.fetch });
   const store = createStore(env.indexedDB);
   const fleet = createFleet({ api, store, timers });
-  const error = message('error');
+  const error = message('error');                  // what a person did went wrong: it stays until the next thing the person does
+  const watchError = message('error');             // the state could not be asked: gone with the next answer
   const note = message();
   let unwatch = null;
 
@@ -39,6 +42,7 @@ export function createFleetPage(env) {
       await work();
     } catch (e) {
       if (e.status === 401 && e.code === 'unauthenticated') await signIn();
+      if (e.code === 'list-changed') await show();                     // (what the other tab saved)
       error.setNodes(...problemNodes(i18n, e));
     }
   });
@@ -53,13 +57,18 @@ export function createFleetPage(env) {
     f.addEventListener('submit', (ev) => { ev.preventDefault(); act(b, work); });
     return f;
   };
-  const page = (...kids) => fill(root, h('section', { class: 'card stack', 'aria-labelledby': 'fleet-title' }, h('h1', { id: 'fleet-title' }, t('fleet.title')), error.node, note.node, ...kids));
+  const page = (...kids) => fill(root, h('section', { class: 'card stack', 'aria-labelledby': 'fleet-title' }, h('h1', { id: 'fleet-title' }, t('fleet.title')), error.node, watchError.node, note.node, ...kids));
 
-  async function signIn() {
+  function endWatch() {
     unwatch?.();
     unwatch = null;
+    watchError.set(null);
+  }
+
+  async function signIn() {
+    endWatch();
     api.setCsrf(null);
-    const saved = await store.get('operator');
+    const saved = await store.get('operator').catch(() => null);
     const operator = field({ label: t('fleet.operator'), kind: 'textarea', name: 'operator', rows: 4, value: saved ?? '', hint: t('fleet.operator-hint'), required: true, spellcheck: false });
     const password = field({ label: t('login.password'), type: 'password', name: 'password', autocomplete: 'current-password', required: true, maxlength: 1024 });
     const code = field({ label: t('login.code'), name: 'totp', autocomplete: 'one-time-code', inputmode: 'numeric', maxlength: 6, hint: t('login.code-hint') });
@@ -67,27 +76,56 @@ export function createFleetPage(env) {
       const text = operator.input.value.trim();
       const r = await api.post('/auth/login', { operator: text, password: password.input.value, totp: code.input.value.trim() || undefined }, { quiet: true });
       api.setCsrf(r.csrf);
-      await store.put('operator', text);
-      await servers(await fleet.open());
+      await store.put('operator', text).catch(() => {});               // (kept for the next time only)
+      await show();
     }, operator.node, password.node, code.node));
   }
 
+  // The list this browser keeps.  One that does not open (a new sealing key, a damaged text) is no failure of the sign-in: the page says why and offers the ways out.
+  async function show() {
+    let list;
+    try {
+      list = await fleet.open();
+    } catch (e) {
+      if (e.status === 401) { await signIn(); error.setNodes(...problemNodes(i18n, e)); return; }
+      closed(e);
+      return;
+    }
+    servers(list);
+  }
+
+  function importForm() {
+    const file = field({ label: t('fleet.import'), type: 'file', name: 'file', hint: t('fleet.import-hint') });
+    return form(t('fleet.import'), t('fleet.import-run'), async () => {
+      const f = file.input.files?.[0];
+      if (!f) { file.setError(t('fleet.need-file')); return; }
+      servers(await fleet.importText(await f.text()));
+    }, file.node);
+  }
+  const logout = () => button(t('app.logout'), async () => { await api.post('/auth/logout', {}); await signIn(); });
+  const asking = (label, question, work) => confirmButton({ label, confirmLabel: question, yes: t('common.yes'), no: t('common.no'), onConfirm: () => act({ disabled: false }, work) });
+
+  function closed(why) {
+    endWatch();
+    page(h('p', { class: 'notice' }, t('fleet.closed')), importForm(),
+      h('div', { class: 'actions' }, button(t('common.try-again'), show), asking(t('fleet.discard'), t('fleet.discard-ask'), async () => { await fleet.discard(); servers(null); }), logout()));
+    error.setNodes(...problemNodes(i18n, why));
+  }
+
   // list: the servers of the list, or null when this browser has none yet
-  async function servers(list) {
-    unwatch?.();
-    unwatch = null;
+  function servers(list) {
+    endWatch();
     const all = list ?? [];
     const rows = new Map(all.map((s) => {
       const pick = checkbox({ label: s.name, name: `pick-${s.id}` });
       const state = h('td', null, s.rights.includes('status') ? t('common.loading') : t('fleet.r-not-permitted'));
-      const remove = confirmButton({ label: t('fleet.remove'), confirmLabel: t('fleet.remove-ask'), yes: t('common.yes'), no: t('common.no'), onConfirm: () => act({ disabled: false }, async () => servers(await fleet.change({ remove: [s.id] }))) });
-      return [s.id, { pick, state, node: h('tr', null, h('th', { scope: 'row' }, pick.node), h('td', null, h('code', null, render(s.endpoint))), h('td', null, s.rights.join(', ')), state, h('td', null, remove)) }];
+      const remove = asking(t('fleet.remove'), t('fleet.remove-ask'), async () => servers(await fleet.change({ remove: [s.id] })));
+      return [s.id, { pick, state, node: h('tr', null, h('th', { scope: 'row' }, pick.node), h('td', null, h('code', null, render(s.endpoint)), h('p', { class: 'hint' }, t('fleet.fingerprint'), ' ', h('code', null, render(s.fingerprint)))), h('td', null, s.rights.join(', ')), state, h('td', null, remove)) }];
     }));
     const agreement = h('div', { role: 'status' });
     const results = h('div', { role: 'status' });
     const action = select({ label: t('fleet.action'), name: 'action', value: 'reload', options: RIGHTS.slice(1).map((r) => ({ value: r, label: r })) });
     const zone = field({ label: t('fleet.zone'), name: 'zone', maxlength: 255, spellcheck: false, autocapitalize: 'none', hint: t('fleet.zone-hint') });
-    const file = field({ label: t('fleet.import'), type: 'file', name: 'file', hint: t('fleet.import-hint') });
     const codeText = (r) => (RESULT[r.code] ? t(RESULT[r.code]) : render(r.code));
 
     page(
@@ -98,48 +136,57 @@ export function createFleetPage(env) {
         const ids = [...rows].filter(([, r]) => r.pick.input.checked).map(([id]) => id);
         if (!ids.length) { error.set(t('fleet.pick')); return; }
         const r = await fleet.exec(ids, action.input.value, zone.input.value.trim());
-        fill(results, h('ul', null, r.results.map((x) => h('li', null, render(x.name), ': ', codeText(x), x.message ? [' - ', render(x.message)] : null))));
+        fill(results, h('ul', null, r.results.map((x) => h('li', null, render(x.name), ': ', codeText(x), x.message ? [' - ', render(x.message)] : null))),
+          r.results.some((x) => UNKNOWN.has(x.code)) ? h('p', { class: 'msg error' }, t('fleet.unknown-hint')) : null);
       }, action.node, zone.node, results) : null,
       addForm(),
-      form(t('fleet.import'), t('fleet.import-run'), async () => {
-        const f = file.input.files?.[0];
-        if (!f) { file.setError(t('fleet.need-file')); return; }
-        await servers(await fleet.importText(await f.text()));
-      }, file.node),
+      importForm(),
       h('div', { class: 'actions' },
         list === null ? null : button(t('fleet.export'), async () => saveFile('servers.karidns-fleet', await fleet.exportText())),
-        button(t('app.logout'), async () => { await api.post('/auth/logout', {}); await signIn(); })),
+        logout()),
     );
     if (!all.length) return;
     unwatch = fleet.watch({
       status(r) {
-        error.set(null);
+        watchError.set(null);
         for (const s of r.servers) {
           const row = rows.get(s.id);
-          if (row) fill(row.state, codeText(s), s.ok ? h('p', { class: 'hint' }, t('fleet.counts', { zones: s.zones, alerts: s.alerts.length })) : null, s.alerts?.map((a) => h('p', { class: 'error' }, render(a.text ?? JSON.stringify(a)))));
+          if (row) fill(row.state, codeText(s), s.ok ? h('p', { class: 'hint' }, s.zones === null ? t('fleet.zones-unknown') : t('fleet.counts', { zones: s.zones, alerts: s.alerts.length })) : null, s.alerts?.map((a) => h('p', { class: 'error' }, render(a.text ?? JSON.stringify(a)))));
         }
         const a = r.agreement;
-        fill(agreement, h('p', { class: a.differing ? 'msg error' : 'msg' }, a.differing ? t('fleet.differ', { n: a.differing, zones: a.zones }) : t('fleet.agree', { zones: a.zones, servers: a.compared_servers })),
+        fill(agreement, h('p', { class: a.differing ? 'msg error' : 'msg' }, agreementText(a)),
           a.drift.length ? h('ul', null, a.drift.map((d) => h('li', null, h('code', null, render(d.zone)), d.view ? [' (', render(d.view), ')'] : null, ': ', d.kinds.map((k) => t(DRIFT[k])).join(', '), ' ',
-            [...d.servers.map((s) => `${s.server} ${s.serial}`), ...d.missing_on.map((s) => `${s} -`)].join('; ')))) : null);
+            [...d.servers.map((s) => `${s.server} ${s.serial}`), ...d.missing_on.map((s) => `${s} -`)].join('; '), moreText(d)))) : null);
       },
-      problem(e) { error.setNodes(...problemNodes(i18n, e)); },
+      problem(e) { watchError.setNodes(...problemNodes(i18n, e)); },
       end() { signIn().then(() => note.set(t('reauth.title'))); },
     });
   }
+
+  // "all agree" only when every server of the list was compared with its whole list of zones
+  function agreementText(a) {
+    if (a.differing) return t('fleet.differ', { n: a.differing, zones: a.zones });
+    if (a.compared_servers < 2) return t('fleet.agree-none');
+    return t(a.complete && !a.not_compared ? 'fleet.agree' : 'fleet.agree-part', { zones: a.zones, servers: a.compared_servers, others: a.not_compared });
+  }
+  const moreText = (d) => {
+    const n = d.servers_total + d.missing_total - d.servers.length - d.missing_on.length;
+    return n ? [' ', t('fleet.more', { n })] : null;
+  };
 
   function addForm() {
     const f = {
       id: field({ label: t('fleet.id'), name: 'id', required: true, maxlength: 32, hint: t('fleet.id-hint'), spellcheck: false, autocapitalize: 'none' }),
       name: field({ label: t('fleet.name'), name: 'name', required: true, maxlength: 64 }),
-      endpoint: field({ label: t('fleet.h-endpoint'), name: 'endpoint', required: true, maxlength: 262, hint: t('fleet.endpoint-hint'), spellcheck: false, autocapitalize: 'none' }),
-      fingerprint: field({ label: t('fleet.fingerprint'), name: 'fingerprint', required: true, maxlength: 64, hint: t('fleet.fingerprint-hint'), spellcheck: false, autocapitalize: 'none' }),
+      endpoint: field({ label: t('fleet.h-endpoint'), name: 'endpoint', required: true, maxlength: 64, hint: t('fleet.endpoint-hint'), spellcheck: false, autocapitalize: 'none' }),
+      serverPubkey: field({ label: t('fleet.pubkey'), kind: 'textarea', name: 'serverPubkey', rows: 4, required: true, hint: t('fleet.pubkey-hint'), spellcheck: false, autocapitalize: 'none' }),
       notes: field({ label: t('fleet.notes'), name: 'notes', maxlength: 512 }),
     };
     const rights = RIGHTS.map((r) => ({ r, box: checkbox({ label: r, name: `right-${r}`, checked: r === 'status' }) }));
     return h('details', null, h('summary', null, t('fleet.add')), form(t('fleet.add'), t('fleet.add'), async () => {
       const entry = Object.fromEntries(Object.entries(f).map(([k, x]) => [k, x.input.value.trim()]));
-      await servers(await fleet.change({ add: [{ ...entry, rights: rights.filter((x) => x.box.input.checked).map((x) => x.r) }] }));
+      entry.serverPubkey = entry.serverPubkey.replace(/\s/g, '');       // (a key in lines, as a file has it)
+      servers(await fleet.change({ add: [{ ...entry, rights: rights.filter((x) => x.box.input.checked).map((x) => x.r) }] }));
     }, Object.values(f).map((x) => x.node), h('fieldset', null, h('legend', null, t('fleet.h-rights')), rights.map((x) => x.box.node))));
   }
 
@@ -148,11 +195,12 @@ export function createFleetPage(env) {
     try {
       const me = await api.get('/auth/me', { quiet: true });
       api.setCsrf(me.session.csrf);
-      await servers(await fleet.open());
     } catch (e) {
       await signIn();
       if (e.status !== 401) error.setNodes(...problemNodes(i18n, e));
+      return;
     }
+    await show();
   }
 
   return { start };

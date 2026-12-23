@@ -12,21 +12,29 @@ import path from 'node:path';
 import { parseConfig, validate } from '../lib/config.js';
 import { Router, listen, closeServer } from '../lib/http.js';
 import { ROUTES } from '../lib/routes.js';
-import { FLEET_ROUTES, STATELESS_ROUTES, createOperator, statelessApp, statelessUi } from '../lib/stateless.js';
+import { FLEET_ROUTES, STATELESS_ROUTES, createOperator, stateDirProblem, statelessApp, statelessUi } from '../lib/stateless.js';
 import { Fleet, changeList, ctrlAdapter, ctrlInvocation, driftOf, endpointOf, serverList, statusData, MAX_SERVERS } from '../lib/fleet.js';
 import { Sealer, loadSealer } from '../lib/seal.js';
 import { main, parseArgs } from '../lib/cli.js';
 import { base32Decode, hotp, totpStep } from '../lib/crypto.js';
 import { ApiError } from '../lib/errors.js';
+import { databaseUi, defaultUiDir } from '../lib/static.js';
+import { runChild } from '../../node/lib/run.js';
 import { fetchBadPort } from './fakeidp.js';
 import { ORIGIN, cast, deploy, exit, makeRun, memLog, rmDir } from './helpers.js';
 
 const KEY = Buffer.alloc(32, 5);
-const FP = '00112233445566778899aabbccddeeff';
-const server = (id, over = {}) => ({ id, name: `Name of ${id}`, endpoint: `${id}.example.test:8953`, fingerprint: FP, rights: ['status', 'reload', 'reconfig', 'evict', 'retransfer'], notes: `note-${id}`, ...over });
-const zones = (serial, digest = 'aa') => [{ name: 'example.test', serial, digest }, { name: 'other.test.', serial: 5, digest: 'bb' }];
-const good = (serial, digest) => ({ ok: true, data: { status: { version: '0.8.0' }, store: { state: 'ready' }, alerts: [], zones: zones(serial, digest) } });
-const until = async (fn) => { for (let i = 0; i < 400; i++) { if (fn()) return; await new Promise((r) => { setTimeout(r, 5); }); } assert.fail('it did not happen'); };
+const PUB = Buffer.alloc(2592, 9);
+const PK = PUB.toString('base64');
+const fpOf = (pub) => crypto.createHash('sha384').update(pub).digest('hex').slice(0, 32);
+const FP = fpOf(PUB);
+// every id has an address of its own: what is asked is shared by address and key
+const ports = new Map();
+const addr = (id) => `192.0.2.1:${ports.get(id) ?? ports.set(id, 8000 + ports.size).get(id)}`;
+const server = (id, over = {}) => ({ id, name: `Name of ${id}`, endpoint: addr(id), serverPubkey: PK, rights: ['status', 'reload', 'reconfig', 'retransfer'], notes: `note-${id}`, ...over });
+const zones = (serial, digest = 'aa') => [{ zone: 'example.test', serial, digest }, { zone: 'other.test.', serial: 5, digest: 'bb' }];
+const good = (serial, digest) => ({ ok: true, data: { status: { version: '0.8.0' }, store: { state: 'ready' }, alerts: [], rows: zones(serial, digest) } });
+const until = async (fn, tries = 400) => { for (let i = 0; i < tries; i++) { if (fn()) return; await new Promise((r) => { setTimeout(r, 5); }); } assert.fail('it did not happen'); };
 
 const confOf = (settings = {}) => Object.entries({ mode: 'stateless', listen: '127.0.0.1:8053', 'public-origin': ORIGIN, 'require-totp': 'none', 'rate-login': 1000, 'rate-api': 1000, 'rate-write': 1000, 'rate-reload': 600, ...settings }).map(([k, v]) => `${k} = ${v}`).join('\n');
 
@@ -40,6 +48,7 @@ async function start({ settings, answer = () => good(10), now, sealer = new Seal
   const calls = [];
   const mock = { call: async (s, command, args, opts) => { calls.push({ id: s.id, command, args }); return answer(s, command, args, opts); } };
   const app = statelessApp({ config, log, run, sealer, adapter: run ? undefined : mock, now });
+  app.fleet.shareMs = 0;                                               // (the tests that are about sharing set it)
   let srv = await listen(app, new Router(STATELESS_ROUTES));
   while (fetchBadPort(srv.address().port)) { await closeServer(srv, 0); srv = await listen(app, new Router(STATELESS_ROUTES)); }
   srv.unref();                                                         // (a test that fails before close() must not keep the process)
@@ -70,24 +79,26 @@ const is = (r, status, c) => assert.deepEqual([r.status, code(r)], [status, c], 
 
 // ---------------------------------------------------------------------------------------------------------------------------------- the list
 test('an address: what is taken, its canonical form, what is refused', () => {
-  for (const [a, b] of [['ns1.Example.test:53', 'ns1.example.test:53'], ['ns1.example.test.:1', 'ns1.example.test:1'], ['192.0.2.1:8953', '192.0.2.1:8953'], ['[2001:DB8::1]:8953', '[2001:db8::1]:8953'],
-    ['10.0.0.1:1', '10.0.0.1:1'], ['127.0.0.1:65535', '127.0.0.1:65535'], ['localhost:1', 'localhost:1']]) assert.equal(endpointOf(a), b);
-  for (const a of ['', 'ns1', 'ns1:0', 'ns1:65536', 'ns1:053', ':53', '2001:db8::1:53', '[192.0.2.1]:53', '[ns1]:53', '[::]:53', '[ff02::1]:53', '[fe80::1]:53', '0.0.0.0:53', '224.0.0.1:53', '255.255.255.255:53',
+  for (const [a, b] of [['192.0.2.1:8953', '192.0.2.1:8953'], ['[2001:DB8::1]:8953', '[2001:db8::1]:8953'], ['10.0.0.1:1', '10.0.0.1:1'], ['127.0.0.1:65535', '127.0.0.1:65535']]) assert.equal(endpointOf(a), b);
+  // (a name is no address: karidns-ctrl resolves none)
+  for (const a of ['', 'ns1.example.test:53', 'localhost:1', 'abc:53', '1.2.3.4.:53', 'ns1', 'ns1:0', 'ns1:65536', 'ns1:053', ':53', '2001:db8::1:53', '[192.0.2.1]:53', '[ns1]:53', '[::]:53', '[ff02::1]:53', '[fe80::1]:53', '0.0.0.0:53', '224.0.0.1:53', '255.255.255.255:53',
     '192.0.2.256:53', '192.0.2:53', '0x7f000001:53', '-a.test:53', 'a..test:53', 'a b:53', 'http://a:53', 'user@a:53', 'a:53/x', 'a:53\n', '[::ffff:224.0.0.1]:53', `${'a'.repeat(64)}.test:53`]) assert.equal(endpointOf(a), null, a);
 });
 
 test('an entry: the pinned key and its fingerprint, the rights, unknown fields, the limits', () => {
   const pub = crypto.randomBytes(2592);
   const b64 = pub.toString('base64');
-  const fp = crypto.createHash('sha384').update(pub).digest('hex').slice(0, 32);
-  const [e] = serverList([server('a', { serverPubkey: b64, fingerprint: undefined, rights: ['reload', 'status', 'reload'], notes: undefined })]);
+  const fp = fpOf(pub);
+  const [e] = serverList([server('a', { serverPubkey: b64, rights: ['reload', 'status', 'reload'], notes: undefined })]);
   assert.deepEqual([e.fingerprint, e.rights, e.notes], [fp, ['status', 'reload'], '']);
   assert.equal(serverList([server('a', { serverPubkey: b64, fingerprint: fp.toUpperCase().replace(/(.{4})(?!$)/g, '$1 ') })])[0].fingerprint, fp);
   const bad = (over, pointer) => assert.throws(() => serverList([server('ok'), server('b', over)]), (x) => x.status === 400 && x.errors[0].pointer === `/servers/1${pointer}`, JSON.stringify(over).slice(0, 80));
-  bad({ serverPubkey: b64 }, '/fingerprint');
+  bad({ fingerprint: fp }, '/fingerprint');
   bad({ serverPubkey: pub.subarray(1).toString('base64') }, '/serverPubkey');
   bad({ serverPubkey: `${b64}=` }, '/serverPubkey');
-  bad({ fingerprint: undefined }, '/fingerprint');
+  bad({ serverPubkey: undefined }, '/serverPubkey');
+  bad({ serverPubkey: undefined, fingerprint: fp }, '/serverPubkey');          // (a fingerprint alone opens no session)
+  bad({ serverPubkey: '' }, '/serverPubkey');
   bad({ fingerprint: 'zz' }, '/fingerprint');
   bad({ endpoint: '0.0.0.0:53' }, '/endpoint');
   bad({ id: 'A' }, '/id');
@@ -96,17 +107,19 @@ test('an entry: the pinned key and its fingerprint, the rights, unknown fields, 
   bad({ name: 'a\nb' }, '/name');
   bad({ rights: [] }, '/rights');
   bad({ rights: ['rollback'] }, '/rights/0');
+  bad({ rights: ['evict'] }, '/rights/0');                             // (a local command: the control channel has no number for it)
   bad({ notes: 'x'.repeat(513) }, '/notes');
   bad({ password: 'x' }, '/password');
   assert.throws(() => serverList({}), /array/);
   assert.throws(() => serverList(Array.from({ length: MAX_SERVERS + 1 }, (_, i) => server(`s${i}`))), /at most 100/);
 });
 
-test('changeList: remove, update, add; an update of the key replaces both halves; mistakes name their place', () => {
+test('changeList: remove, update, add; a new key has its own fingerprint; mistakes name their place', () => {
   const pub = crypto.randomBytes(2592).toString('base64');
-  const list = serverList([server('a', { serverPubkey: pub, fingerprint: undefined }), server('b')]);
-  const out = changeList(list, { remove: ['b'], add: [server('b', { name: 'again' })], update: [{ id: 'a', fingerprint: FP, rights: ['status'] }] });
-  assert.deepEqual(out.map((s) => [s.id, s.serverPubkey, s.fingerprint, s.rights.length]), [['a', null, FP, 1], ['b', null, FP, 5]]);
+  const list = serverList([server('a', { serverPubkey: pub }), server('b')]);
+  const out = changeList(list, { remove: ['b'], add: [server('b', { name: 'again' })], update: [{ id: 'a', serverPubkey: PK, rights: ['status'] }] });
+  assert.deepEqual(out.map((s) => [s.id, s.serverPubkey === PK, s.fingerprint, s.rights.length]), [['a', true, FP, 1], ['b', true, FP, 4]]);
+  assert.equal(changeList(list, { update: [{ id: 'a', name: 'x' }] })[0].serverPubkey, pub, 'the key stays without a new one');
   assert.deepEqual([out[1].name, list.length, list[0].serverPubkey === pub], ['again', 2, true], 'the list before is as it was');
   const at = (ops, p) => assert.throws(() => changeList(list, ops), (e) => e.status === 400 && e.errors[0].pointer === p);
   at({ remove: ['zz'] }, '/remove/0');
@@ -118,27 +131,50 @@ test('changeList: remove, update, add; an update of the key replaces both halves
 
 // ---------------------------------------------------------------------------------------------------------------------------------- answers and drift
 test('statusData and driftOf: serial, content and missing; a server that did not list everything is not said to lack a zone', () => {
-  const of = (id, z, over) => ({ id, ...statusData({ zones: z, ...over }) });
-  const a = of('a', [{ name: 'one.test', serial: 1, digest: 'AA' }, { name: 'two.test', serial: 2, digest: 'x' }, { name: 'v.test', view: 'in', serial: 1 }]);
-  const b = of('b', [{ name: 'ONE.test.', serial: 1, digest: 'aa' }, { name: 'two.test', serial: 2, digest: 'y' }, { name: 'v.test', view: 'in', serial: 9 }]);
-  const c = of('c', [{ name: 'one.test', serial: 1 }], { zones_complete: false });
+  const of = (id, rows, over) => ({ id, ...statusData({ rows, ...over }) });
+  const a = of('a', [{ zone: 'one.test', serial: 1, digest: 'AA' }, { zone: 'two.test', serial: 2, digest: 'x' }, { zone: 'v.test', view: 'in', serial: 1 }]);
+  const b = of('b', [{ zone: 'ONE.test.', serial: 1, digest: 'aa' }, { zone: 'two.test', serial: 2, digest: 'y' }, { zone: 'v.test', view: 'in', serial: 9 }]);
+  const c = of('c', [{ zone: 'one.test', serial: 1 }], { next_cursor: 'AAA=' });
   const d = driftOf([a, b, c]);
-  assert.deepEqual([d.zones, d.in_sync, d.differing, d.truncated], [3, 1, 2, false]);
+  assert.deepEqual([d.zones, d.in_sync, d.differing, d.truncated, d.complete, driftOf([a, b]).complete], [3, 1, 2, false, false, true]);
   assert.deepEqual(d.drift.map((x) => [x.zone, x.view, x.kinds, x.missing_on]), [['two.test', null, ['content'], []], ['v.test', 'in', ['serial'], []]]);
   const m = driftOf([a, of('e', [])]);
   assert.deepEqual([m.differing, m.drift[0].kinds, m.drift[0].missing_on], [3, ['missing'], ['e']]);
-  const many = driftOf([of('a', Array.from({ length: 300 }, (_, i) => ({ name: `z${i}.test`, serial: 1 }))), of('b', [])]);
+  const many = driftOf([of('a', Array.from({ length: 300 }, (_, i) => ({ zone: `z${i}.test`, serial: 1 }))), of('b', [])]);
   assert.deepEqual([many.differing, many.drift.length, many.truncated], [300, 200, true]);
   // the answer of a server is data of somebody else: only short scalars of a flat object pass
   const h = statusData({
     status: { a: 'x'.repeat(5000), b: { c: 1 }, d: [1], e: 1, f: true, g: null }, store: 'text', alerts: ['one', { text: 'two', deep: {} }, ...Array(100).fill('x')],
-    zones: [null, 5, { name: 'a' }, { name: '', serial: 1 }, { name: 'a', serial: -1 }, { name: 'a', serial: 2 ** 32 }],
+    rows: [null, 5, { zone: 'a' }, { zone: '', serial: 1 }, { zone: 'a', serial: -1 }, { zone: 'a', serial: 2 ** 32 }],
   });
-  assert.deepEqual([Object.keys(h.status), h.status.a.length < 300, h.store, h.alerts.length, h.alerts[1], h.zones.size], [['a', 'e', 'f'], true, {}, 50, { text: 'two' }, 0]);
-  assert.deepEqual([statusData(undefined).complete, statusData(undefined).zones.size], [false, 0]);
+  assert.deepEqual([Object.keys(h.status), h.status.a.length < 300, h.store, h.alerts.length, h.alerts[1]], [['a', 'e', 'f'], true, {}, 50, { text: 'two' }]);
+  // no list, or none of it understood, is not "no zones"; a part that is not understood makes the list incomplete
+  assert.deepEqual([h, statusData(undefined), statusData({ rows: 'x' }), statusData({ zones: [{ zone: 'a', serial: 1 }] })].map((x) => [x.zones, x.complete]), Array(4).fill([null, false]));
+  const part = statusData({ rows: [{ zone: 'a', serial: 1 }, { name: 'b', serial: 1 }] });
+  assert.deepEqual([part.zones.size, part.complete, statusData({ rows: [] }).zones.size, statusData({ rows: [] }).complete], [1, false, 0, true]);
 });
 
-test('callServer: the right first, the time limit whatever the adapter does, errors without their text, at most 8 calls at a time in the process', async () => {
+test('driftOf: 100 servers with 10000 zones each do not hold the service up, and a row names at most 10 servers, the different ones among them', () => {
+  const big = (id, fn, length = 10000) => ({ id, complete: true, zones: new Map(Array.from({ length }, (_, i) => fn(i))) });
+  const time = (list) => { const t0 = performance.now(); const d = driftOf(list); return { d, ms: performance.now() - t0 }; };
+  const others = time(Array.from({ length: 100 }, (_, s) => big(`s${s}`, (i) => [`z${i}-${s}.test\n`, { serial: 1, digest: null }])));
+  assert.deepEqual([others.d.zones, others.d.complete], [100000, false], 'a part of each list, and it says so');
+  const fit = time(Array.from({ length: 100 }, (_, s) => big(`s${s}`, (i) => [`z${i}-${s}.test\n`, { serial: 1, digest: null }], 1000)));
+  assert.deepEqual([fit.d.zones, fit.d.differing, fit.d.complete], [100000, 100000, true]);
+  const same = time(Array.from({ length: 100 }, (_, s) => big(`s${s}`, (i) => [`z${i}.test\n`, { serial: s === 77 ? 2 : 1, digest: null }])));
+  assert.deepEqual([same.d.zones, same.d.differing], [1000, 1000]);
+  for (const { d, ms } of [others, fit, same]) {
+    assert.ok(ms < 2000, `${ms} ms`);                                  // (41.8 s and 0.8 s before; some tens of ms now)
+    assert.ok(JSON.stringify(d).length < 300000, `${JSON.stringify(d).length} octets`);
+  }
+  const [row] = same.d.drift;
+  assert.deepEqual([row.servers.length, row.servers_total, row.missing_total], [10, 100, 0]);
+  assert.ok(row.servers.some((s) => s.server === 's77' && s.serial === 2), 'the one that differs is shown');
+  const few = driftOf(Array.from({ length: 30 }, (_, s) => ({ id: `s${s}`, complete: true, zones: new Map(s ? [] : [['a.test\n', { serial: 1, digest: null }]]) })));
+  assert.deepEqual([few.drift[0].missing_on.length, few.drift[0].missing_total, few.complete], [10, 29, true]);
+});
+
+test('callServer: the right first, errors without their text, a question ends with its signal, at most 8 calls at a time in the process', async () => {
   let active = 0;
   let most = 0;
   let sent = 0;
@@ -147,7 +183,7 @@ test('callServer: the right first, the time limit whatever the adapter does, err
     async call(s, command, args, o) {
       sent += 1;
       signal = o.signal;
-      if (args.hang) return new Promise(() => {});
+      if (args.hang) return new Promise((resolve) => { o.signal.addEventListener('abort', () => resolve({ ok: false, code: 'lost' })); });
       if (args.fail) throw new Error('connect 192.0.2.1:8953 refused');
       if (args.api) throw new ApiError(503, 'fleet-unavailable', 'x');
       if ('answer' in args) return args.answer;
@@ -158,24 +194,27 @@ test('callServer: the right first, the time limit whatever the adapter does, err
       return { ok: true };
     },
   };
-  const f = new Fleet({ sealer: new Sealer(KEY), adapter, timeoutMs: 1000 });
-  const [s] = serverList([server('a', { rights: ['reload'] })]);
+  const f = new Fleet({ sealer: new Sealer(KEY), adapter });
+  const [s] = serverList([server('a', { rights: ['reload', 'status'] })]);
   await assert.rejects(f.callServer(s, 'reconfig'), { status: 403 });
   assert.equal(sent, 0);
-  assert.deepEqual(await f.callServer(s, 'reload', { hang: true }, { timeoutMs: 20 }), { ok: false, code: 'timeout', message: 'no answer within 1 s' });
-  assert.equal(signal.aborted, true, 'the adapter is told');
   assert.deepEqual(await f.callServer(s, 'reload', { fail: true }), { ok: false, code: 'error', message: 'the call failed' });
   await assert.rejects(f.callServer(s, 'reload', { api: true }), { code: 'fleet-unavailable' });
-  for (const [answer, want] of [[undefined, 'error'], [{ ok: 'yes' }, 'error'], [{ ok: false, code: 'ok' }, 'error'], [{ ok: false, code: 'A B' }, 'error'], [{ ok: false, code: 'denied' }, 'denied']]) {
+  for (const [answer, want] of [[undefined, 'error'], [{ ok: 'yes' }, 'error'], [{ ok: false, code: 'ok' }, 'error'], [{ ok: false, code: 'A B' }, 'error'], [{ ok: false, code: 'made-up' }, 'error'], [{ ok: false, code: 'denied' }, 'denied']]) {
     assert.deepEqual(await f.callServer(s, 'reload', { answer }), { ok: false, code: want });
   }
+  assert.deepEqual(await f.callServer(s, 'reload', { answer: { ok: true, code: 'postponed' } }), { ok: true, code: 'postponed' });
   const ctl = new AbortController();
   const n = sent;
-  const p = f.callServer(s, 'reload', { hang: true }, { signal: ctl.signal });
+  const p = f.callServer(s, 'status', { hang: true }, { signal: ctl.signal });
   await until(() => sent === n + 1);
   ctl.abort();
-  assert.equal((await p).code, 'aborted');
-  assert.equal((await f.callServer(s, 'reload', {}, { signal: ctl.signal })).code, 'aborted');
+  assert.deepEqual([(await p).code, signal.aborted], ['lost', true], 'the adapter is told, and says how it ended');
+  assert.equal((await f.callServer(s, 'status', {}, { signal: ctl.signal })).code, 'aborted');
+  assert.equal((await f.callServer(s, 'reload', {}, { signal: ctl.signal })).code, 'not-started');
+  assert.equal(sent, n + 1, 'neither was sent');
+  await f.callServer(s, 'reload', {}, { signal: new AbortController().signal });
+  assert.equal(signal, undefined, 'an action that was sent is not given up');
   const servers = serverList(Array.from({ length: 30 }, (_, i) => server(`s${i}`)));
   const ids = servers.map((x) => x.id);
   const r = await Promise.all([f.exec(servers, ids, 'reload', {}), f.exec(servers, ids, 'reload', {})]);
@@ -198,23 +237,203 @@ test('withList: the list is emptied when the work is done, also when it fails; a
   assert.throws(() => broken.seal([]), /other/);
 });
 
+// an adapter whose answers the test gives: calls: [{ id, command, signal, answer(r) }]
+function slowAdapter() {
+  const calls = [];
+  return { calls, adapter: { call: (s, command, args, { signal }) => new Promise((resolve) => { calls.push({ id: s.id, command, signal, answer: resolve }); signal?.addEventListener('abort', () => resolve({ ok: false, code: 'lost' })); }) } };
+}
+
+test('an action goes before the questions for the state, also when no server answers those; one that waits when its client leaves, or too long, never runs', async () => {
+  const { calls, adapter } = slowAdapter();
+  const f = new Fleet({ sealer: new Sealer(KEY), adapter });
+  const all = serverList(Array.from({ length: 40 }, (_, i) => server(`s${i}`)));
+  const stop = new AbortController();
+  const rounds = Array.from({ length: 4 }, (_, i) => f.status(all.slice(i * 10, i * 10 + 10), { signal: stop.signal }));
+  await until(() => calls.length === 6);
+  await new Promise((r) => { setTimeout(r, 20); });
+  assert.equal(calls.length, 6, 'questions leave two places free');
+  const r = f.exec(all, ['s39'], 'reload', {});
+  await until(() => calls.length === 7);
+  assert.deepEqual([calls[6].id, calls[6].command], ['s39', 'reload']);
+  calls[6].answer({ ok: true });
+  assert.equal((await r)[0].ok, true);
+  // all places taken by actions: the third one waits, its client goes away
+  const first = f.exec(all, ['s0', 's1'], 'reload', {});
+  await until(() => calls.length === 9);
+  const client = new AbortController();
+  const late = f.exec(all, ['s2', 's3'], 'reload', {}, { signal: client.signal });
+  client.abort();
+  assert.deepEqual((await late).map((x) => [x.ok, x.code]), [[false, 'not-started'], [false, 'not-started']]);
+  f.startMs = 20;
+  assert.equal((await f.exec(all, ['s4'], 'reload', {}))[0].code, 'not-started');
+  stop.abort();
+  for (const c of calls) c.answer({ ok: true });
+  await Promise.all([first, ...rounds]);
+  await until(() => f.slots.active === 0);
+  assert.deepEqual(calls.filter((c) => c.command === 'reload').map((c) => c.id), ['s39', 's0', 's1'], 'what did not start never does');
+});
+
+test('the action of a client that went away while it waited is not run later (over HTTP)', async () => {
+  const { calls, adapter } = slowAdapter();
+  const d = await start({ answer: (s, command, args, o) => adapter.call(s, command, args, o) });
+  try {
+    const ids = Array.from({ length: 9 }, (_, i) => `w${i}`);
+    const { sealed } = (await d.as('POST', '/fleet/seal', { servers: ids.map((id) => server(id)) })).body;
+    const body = (servers) => JSON.stringify({ sealed, servers, action: 'reload' });
+    const headers = { 'Content-Type': 'application/json', Origin: ORIGIN, Cookie: `karidns_session=${d.s.cookie}`, 'X-KariDNS-CSRF': d.s.csrf };
+    const url = `http://127.0.0.1:${d.port}/api/v1/fleet/exec`;
+    const eight = fetch(url, { method: 'POST', headers, body: body(ids.slice(0, 8)) });
+    await until(() => calls.length === 8);
+    const client = new AbortController();
+    const waiting = fetch(url, { method: 'POST', headers, body: body(['w8']), signal: client.signal }).catch((e) => e.name);
+    await until(() => d.app.fleet.slots.urgent.length === 1);
+    client.abort();
+    assert.equal(await waiting, 'AbortError');
+    await until(() => d.audit().some((a) => a.op === 'fleet.exec.done'));
+    assert.deepEqual(d.audit().find((a) => a.op === 'fleet.exec.done').results, { w8: 'not-started' });
+    for (const c of calls) c.answer({ ok: true });
+    assert.equal((await eight).status, 200);
+    assert.ok(!calls.some((c) => c.id === 'w8'));
+  } finally {
+    await d.close();
+  }
+});
+
+test('POST /fleet/status answers in time with what it knows, whatever the servers do', async () => {
+  const { calls, adapter } = slowAdapter();
+  const d = await start({ answer: (s, command, args, o) => (s.id === 'up' ? good(1) : adapter.call(s, command, args, o)) });
+  try {
+    d.app.fleet.startMs = 100;
+    const { sealed } = (await d.as('POST', '/fleet/seal', { servers: ['up', ...Array.from({ length: 12 }, (_, i) => `dead${i}`)].map((id) => server(id)) })).body;
+    const r = await d.as('POST', '/fleet/status', { sealed });
+    assert.deepEqual([r.status, r.body.servers.map((s) => s.code)], [200, ['ok', ...Array(12).fill('aborted')]]);
+    assert.ok(calls.every((c) => c.signal.aborted));
+  } finally {
+    await d.close();
+  }
+});
+
+test('the state of one server is asked once for all who want it, about once a second at most, and given up when nobody waits', async () => {
+  const { calls, adapter } = slowAdapter();
+  const f = new Fleet({ sealer: new Sealer(KEY), adapter });
+  const [a, twin] = serverList([server('a'), server('twin', { endpoint: addr('a') })]);
+  const one = new AbortController();
+  const x = f.status([a], { signal: one.signal });
+  const y = f.status([twin]);
+  await until(() => calls.length === 1);
+  one.abort();
+  assert.equal((await x).servers[0].code, 'aborted');
+  assert.equal(calls[0].signal.aborted, false, 'somebody still waits');
+  calls[0].answer(good(1));
+  assert.deepEqual([(await y).servers[0].id, (await y).servers[0].zones], ['twin', 2]);
+  assert.equal((await f.status([a], { signal: AbortSignal.timeout(500) })).servers[0].zones, 2, 'the answer serves the next one too');
+  assert.equal(calls.length, 1);
+  // an action makes it old
+  const act = f.exec([a], ['a'], 'reload', {});
+  await until(() => calls.length === 2);
+  calls[1].answer({ ok: true });
+  await act;
+  const two = new AbortController();
+  const z = f.status([a], { signal: two.signal });
+  await until(() => calls.length === 3);
+  two.abort();
+  assert.equal((await z).servers[0].code, 'aborted');
+  assert.equal(calls[2].signal.aborted, true, 'nobody waits');
+  // pages that are opened and closed all the time: no more than one question a second; one given up before its second never starts
+  const t0 = performance.now();
+  const n = calls.length;
+  while (performance.now() - t0 < 1500) {
+    const c = new AbortController();
+    const p = Array.from({ length: 16 }, () => f.status([a], { signal: c.signal }));
+    await new Promise((r) => { setTimeout(r, 10); });
+    c.abort();
+    await Promise.all(p);
+  }
+  assert.ok(calls.length - n <= 2, `${calls.length - n} questions in 1.5 s`);
+  assert.equal(f.asks.size, 0);
+  // the 503 of a host without the program is not kept
+  const g = new Fleet({ sealer: new Sealer(KEY), adapter: { call: async () => { throw new ApiError(503, 'fleet-unavailable', 'x'); } } });
+  await assert.rejects(g.status([a]), { code: 'fleet-unavailable' });
+  assert.equal(g.asks.size, 0);
+});
+
+test('exec: a host that cannot call any more in the middle does not hide what was done before', async () => {
+  let n = 0;
+  const f = new Fleet({ sealer: new Sealer(KEY), adapter: { call: async () => { n += 1; if (n > 1) throw new ApiError(503, 'fleet-unavailable', 'gone'); return { ok: true }; } } });
+  const list = serverList([server('a'), server('b')]);
+  assert.deepEqual((await f.exec(list, ['a', 'b'], 'reload', {})).map((r) => r.code), ['ok', 'not-started']);
+  await assert.rejects(f.exec(list, ['a', 'b'], 'reload', {}), { code: 'fleet-unavailable' });
+  const bug = new Fleet({ sealer: new Sealer(KEY), adapter: null });
+  bug.callServer = async () => { throw new TypeError('a bug'); };
+  await assert.rejects(bug.exec(list, ['a'], 'reload', {}), /a bug/);
+});
+
 // ---------------------------------------------------------------------------------------------------------------------------------- karidns-ctrl
-test('the adapter of karidns-ctrl: the address and the key go to its standard input only; what its answers become', async () => {
+// karidns-ctrl as a real program (a Node.js script): each run writes its pid to a file in dir; body: what it does then
+function realCtrl(body) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kw-ctrl-'));
+  const script = path.join(dir, 'ctrl.mjs');
+  fs.writeFileSync(script, `import fs from 'node:fs';\nfs.writeFileSync(${JSON.stringify(dir)} + '/' + process.pid + '.pid', '');\n${body}\n`);
+  const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const pids = () => fs.readdirSync(dir).filter((n) => n.endsWith('.pid')).map((n) => Number(n.slice(0, -4)));
+  return { dir, pids, living: () => pids().filter(alive), adapter: ctrlAdapter({ run: (file, argv, o) => runChild(file, [script, ...argv], o), file: process.execPath, stateDir: '/k/ctrl' }) };
+}
+
+test('karidns-ctrl as a real program: a page that is loaded again and again leaves no process, and never more than the limit', async () => {
+  const c = realCtrl('setInterval(() => {}, 1000);');
+  try {
+    const f = new Fleet({ sealer: new Sealer(KEY), adapter: c.adapter });
+    f.shareMs = 0;
+    const servers = serverList(Array.from({ length: 8 }, (_, i) => server(`s${i}`)));
+    let most = 0;
+    for (let i = 0; i < 5; i++) {
+      const had = c.pids().length;
+      const stop = new AbortController();
+      const p = f.status(servers, { signal: stop.signal });
+      await until(() => { most = Math.max(most, c.living().length); return c.pids().length >= had + 6; }, 4000);
+      stop.abort();
+      assert.ok((await p).servers.every((s) => s.code === 'aborted'));
+    }
+    assert.ok(most <= 8, `${most} programs at once`);
+    await until(() => f.slots.active === 0);
+    assert.deepEqual(c.living(), [], 'a place is free when its program has ended, and all have');
+  } finally {
+    for (const pid of c.living()) process.kill(pid, 'SIGKILL');
+    rmDir(c.dir);
+  }
+});
+
+test('karidns-ctrl as a real program: it has time to say what happened after its own time limit; a profile on descriptor 3', async () => {
+  const c = realCtrl(`const say = (o) => console.log(JSON.stringify(o));
+const profile = JSON.parse(fs.readFileSync(3, 'utf8'));
+const [line] = fs.readFileSync(0, 'utf8').split('\\n').map((l) => l && JSON.parse(l));
+const limit = Number(process.argv[process.argv.indexOf('--timeout') + 1]);
+setTimeout(() => { say({ id: line.id, op: line.op, status: 'lost', text: profile.addr + ' ' + profile.pk.length + ' ' + line.op }); process.exitCode = 1; }, limit * 1000 + 300);`);
+  try {
+    const f = new Fleet({ sealer: new Sealer(KEY), adapter: c.adapter, timeoutMs: 1000 });
+    const [r] = await f.exec(serverList([server('a')]), ['a'], 'reload', {});
+    assert.deepEqual([r.ok, r.code, r.message], [false, 'lost', `${addr('a')} 3456 reload`]);
+  } finally {
+    rmDir(c.dir);
+  }
+});
+
+test('the adapter of karidns-ctrl: the address and the key go to its descriptor 3 only; what its answers become', async () => {
   const [s] = serverList([server('ns1')]);
-  const { argv, input } = ctrlInvocation(s, [{ op: 'reload' }], { keyFile: '/k/ctrl.key', timeoutMs: 10000 });
-  assert.deepEqual(argv, ['call', '--server', 'ns1', '--server-stdin', '--timeout', '10', '--key-file', '/k/ctrl.key']);
-  for (const secret of ['example.test', FP, 'Name of', 'note-']) assert.ok(!argv.join(' ').includes(secret));
-  assert.ok(!/note-|Name of/.test(input), 'the notes and the name are nobody\'s business there');
-  assert.deepEqual(input.trim().split('\n').map((l) => JSON.parse(l)), [{ server: { name: 'ns1', endpoint: 'ns1.example.test:8953', pubkey: null, fingerprint: FP } }, { id: '1', op: 'reload' }]);
+  const { argv, input, fd3 } = ctrlInvocation(s, [{ op: 'reload' }], { stateDir: '/k/ctrl', timeoutMs: 10000 });
+  assert.deepEqual(argv, ['call', '--profile-fd', '3', '--state-dir', '/k/ctrl', '--timeout', '10']);
+  assert.deepEqual(JSON.parse(fd3), { v: 1, name: 'ns1', addr: addr('ns1'), pk: PK });
+  assert.deepEqual(input, '{"id":"1","op":"reload"}\n');
 
   let answer;
   const { run, calls } = makeRun(() => answer);
-  const a = ctrlAdapter({ run, file: '/usr/local/bin/karidns-ctrl' });
+  const a = ctrlAdapter({ run, file: '/usr/local/bin/karidns-ctrl', stateDir: '/k/ctrl' });
   const call = (command, args = {}) => a.call(s, command, args, { timeoutMs: 5000 });
   const lines = (...o) => o.map((x) => (typeof x === 'string' ? x : JSON.stringify(x))).join('\n');
-  const ops = () => calls.at(-1).input.trim().split('\n').slice(1).map((l) => JSON.parse(l));
+  const ops = () => calls.at(-1).input.trim().split('\n').map((l) => JSON.parse(l));
   answer = exit(0, { stdout: lines({ id: '1', status: 'ok', text: 'reloaded' }) });
-  assert.deepEqual(await call('reload', { zone: 'example.test', view: 'in' }), { ok: true, message: 'reloaded' });
+  assert.deepEqual(await call('reload', { zone: 'example.test', view: 'in' }), { ok: true, code: 'ok', message: 'reloaded' });
+  assert.ok(calls.at(-1).opts.timeoutMs > 5000, 'longer than the --timeout of the program');
   assert.deepEqual(ops(), [{ id: '1', op: 'reload-zone', zone: 'example.test', view: 'in' }]);
   await call('reload');
   assert.deepEqual(ops(), [{ id: '1', op: 'reload' }]);
@@ -222,35 +441,44 @@ test('the adapter of karidns-ctrl: the address and the key go to its standard in
   assert.deepEqual(ops(), [{ id: '1', op: 'reconfig' }]);
   await call('retransfer', { zone: 'example.test' });
   assert.deepEqual(ops(), [{ id: '1', op: 'retransfer', zone: 'example.test' }]);
-  const n = calls.length;
-  assert.equal((await call('evict')).code, 'unsupported');
-  assert.equal(calls.length, n, 'nothing was run');
+  answer = exit(1, { stdout: lines({ id: '1', status: 'postponed', text: 'later' }) });
+  assert.deepEqual(await call('reload'), { ok: true, code: 'postponed', message: 'later' }, 'accepted, not failed');
   answer = exit(1, { stdout: lines('noise', '5', { id: '1', status: 'denied', text: 'no right' }) });
   assert.deepEqual(await call('reload'), { ok: false, code: 'denied', message: 'no right' });
-  answer = exit(0);
-  assert.deepEqual(await call('reload'), { ok: false, code: 'error', message: 'karidns-ctrl gave no answer' });
-  for (const [r, want] of [[exit(9), 'unreachable'], [exit(2), 'error'], [exit(null, { timedOut: true }), 'timeout'], [exit(0, { truncated: true }), 'error']]) {
+  // what the program did not say, or not in words of the contract, is not known; only status 2 and 9 say that nothing was sent
+  const odd = lines({ id: '1', status: 'done' });
+  for (const [r, want] of [[exit(9), 'no-answer'], [exit(9, { stdout: lines({ id: '1', status: 'no-answer', text: 'x' }) }), 'no-answer'], [exit(2), 'error'], [exit(null, { timedOut: true }), 'lost'], [exit(0, { truncated: true }), 'lost'],
+    [exit(null, { signal: 'SIGSEGV' }), 'lost'], [exit(0), 'lost'], [exit(0, { stdout: odd }), 'lost'], [exit(1, { stdout: lines({ id: '1', status: 'timeout' }) }), 'timeout'], [exit(1, { stdout: lines({ id: '1', status: 'not-found' }) }), 'not-found']]) {
     answer = r;
-    assert.equal((await call('reload')).code, want);
+    for (const command of ['reload', 'status']) assert.deepEqual([(await call(command)).ok, (await call(command)).code], [false, want]);
   }
   answer = exit(null, { spawnError: 'ENOENT' });
   await assert.rejects(call('reload'), { status: 503, code: 'fleet-unavailable' });
-  answer = exit(0, { stdout: lines({ id: '1', status: 'ok', version: '0.8.0', alerts: ['a'] }, { id: '2', status: 'ok', state: 'ready' }, { id: '3', status: 'ok', state: 'ready' }, { id: '4', status: 'ok', zones: zones(1) }) });
+  // the shapes of the contract: what a server says is in `data`
+  const said = [{ version: '0.8.0', zones: 2 }, { state: 'ready' }, { state: 'starting' }, { rows: zones(1) }].map((data, i) => ({ id: String(i + 1), op: 'x', status: 'ok', request_id: 'r', instance: 'i', data }));
+  answer = exit(0, { stdout: lines(...said) });
   let r = await call('status');
   assert.deepEqual(ops().map((o) => o.op), ['status', 'store', 'dbstatus', 'obspage'], 'one run, one handshake');
-  assert.deepEqual([r.data.status.version, r.data.status.db, r.data.store.state, r.data.alerts, r.data.zones.length, r.data.zones_complete], ['0.8.0', 'ready', 'ready', ['a'], 2, true]);
+  assert.deepEqual([r.data.status.version, r.data.status.db, r.data.store.state, r.data.alerts, r.data.rows.length, r.data.next_cursor], ['0.8.0', 'starting', 'ready', [], 2, undefined]);
+  answer = exit(0, { stdout: lines(...said.slice(0, 3), { ...said[3], data: { rows: zones(1), next_cursor: 'AAA=' } }) });
+  assert.equal(statusData((await call('status')).data).complete, false, 'there are more zones than this page');
   answer = exit(1, { stdout: lines({ id: '1', status: 'ok' }, { id: '2', status: 'denied' }) });
   r = await call('status');
-  assert.deepEqual([r.data.store, r.data.alerts.length, r.data.zones, r.data.zones_complete], [null, 1, undefined, false]);
+  assert.deepEqual([r.data.store, r.data.alerts.length, r.data.rows], [null, 3, undefined]);
+  // two servers whose answers are of another shape are not "in sync": nothing was compared
+  answer = exit(0, { stdout: lines(...said.map(({ data, ...o }) => ({ ...o, ...data, zones: zones(1) }))) });
+  const f = new Fleet({ sealer: new Sealer(KEY), adapter: a });
+  const both = await f.status(serverList([server('ns1'), server('ns2')]));
+  assert.deepEqual([both.servers.map((x) => [x.ok, x.zones]), both.agreement.compared_servers, both.agreement.not_compared], [[[true, null], [true, null]], 0, 2]);
 });
 
 // ---------------------------------------------------------------------------------------------------------------------------------- the API
 test('seal, change, import, export: the browser gets a closed text, the entries without the key, and an audit line without secrets', withService({}, async (d) => {
   const pub = crypto.randomBytes(2592).toString('base64');
-  let r = await d.as('POST', '/fleet/seal', { servers: [server('ns1', { serverPubkey: pub, fingerprint: undefined }), server('ns2')] });
+  let r = await d.as('POST', '/fleet/seal', { servers: [server('ns1', { serverPubkey: pub }), server('ns2')] });
   assert.equal(r.status, 200, r.text);
   assert.ok(!r.text.includes(pub.slice(0, 40)));
-  assert.deepEqual(r.body.servers.map((s) => [s.id, s.has_pubkey]), [['ns1', true], ['ns2', false]]);
+  assert.deepEqual(r.body.servers.map((s) => [s.id, s.fingerprint]), [['ns1', fpOf(Buffer.from(pub, 'base64'))], ['ns2', FP]]);
   assert.ok(d.sealer.open('servers', r.body.sealed).doc.servers[0].serverPubkey === pub);
   r = await d.as('POST', '/fleet/seal', { sealed: r.body.sealed, remove: ['ns1'], add: [server('ns3')], update: [{ id: 'ns2', name: 'Two' }] });
   assert.deepEqual(r.body.servers.map((s) => s.name), ['Two', 'Name of ns3']);
@@ -273,7 +501,7 @@ test('seal, change, import, export: the browser gets a closed text, the entries 
   const a = d.audit();
   assert.deepEqual(a.map((x) => x.op), ['fleet.seal', 'fleet.seal', 'fleet.export', 'fleet.import']);
   assert.deepEqual([a[1].remove, a[1].add, a[1].update, a[1].operator], [['ns1'], ['ns3'], ['ns2'], 'alice']);
-  for (const secret of ['example.test', 'Name of', 'note-', FP, 'kfs1.', d.operator.password]) assert.ok(!d.log.lines.join('\n').includes(secret), `${secret} is in the log`);
+  for (const secret of ['192.0.2.', 'Name of', 'note-', FP, PK.slice(0, 40), 'kfs1.', d.operator.password]) assert.ok(!d.log.lines.join('\n').includes(secret), `${secret} is in the log`);
 }));
 
 test('a list of the key before a rotation is sealed again by the import', withService({ sealer: new Sealer(KEY, Buffer.alloc(32, 6)) }, async (d) => {
@@ -284,7 +512,7 @@ test('a list of the key before a rotation is sealed again by the import', withSe
 
 test('status: two servers agree, one is behind, one does not answer, one may not be asked', withService({
   answer: (s) => {
-    if (s.id === 'down') return { ok: false, code: 'unreachable' };
+    if (s.id === 'down') return { ok: false, code: 'no-answer' };
     if (s.id === 'boom') throw new Error('x');
     return good(s.id === 'stale' ? 9 : 10, s.id === 'other' ? 'zz' : 'aa');
   },
@@ -294,9 +522,9 @@ test('status: two servers agree, one is behind, one does not answer, one may not
   assert.deepEqual([r.body.agreement.differing, r.body.agreement.in_sync, r.body.agreement.drift], [0, 2, []]);
   r = await d.as('POST', '/fleet/status', { sealed: await seal([server('a'), server('b'), server('stale'), server('down'), server('boom'), server('mute', { rights: ['reload'] })]) });
   assert.equal(r.status, 200);
-  assert.deepEqual(r.body.servers.map((s) => [s.id, s.ok, s.code]), [['a', true, 'ok'], ['b', true, 'ok'], ['stale', true, 'ok'], ['down', false, 'unreachable'], ['boom', false, 'error'], ['mute', false, 'not-permitted']]);
+  assert.deepEqual(r.body.servers.map((s) => [s.id, s.ok, s.code]), [['a', true, 'ok'], ['b', true, 'ok'], ['stale', true, 'ok'], ['down', false, 'no-answer'], ['boom', false, 'error'], ['mute', false, 'not-permitted']]);
   assert.deepEqual(r.body.summary, { total: 6, ok: 3, failed: 2, not_permitted: 1, alerts: 0 });
-  assert.deepEqual([r.body.agreement.compared_servers, r.body.agreement.in_sync, r.body.agreement.differing], [3, 1, 1]);
+  assert.deepEqual([r.body.agreement.compared_servers, r.body.agreement.not_compared, r.body.agreement.in_sync, r.body.agreement.differing], [3, 3, 1, 1]);
   assert.deepEqual(r.body.agreement.drift[0].servers.map((s) => [s.server, s.serial]), [['a', 10], ['b', 10], ['stale', 9]]);
   assert.ok(!d.calls.some((c) => c.id === 'mute'));
   r = await d.as('POST', '/fleet/status', { sealed: await seal([server('a'), server('other')]) });
@@ -321,7 +549,7 @@ test('exec: a missing right stops the request before anything is sent; results p
   r = await exec({ servers: ['b', 'a'], action: 'retransfer', zone: 'Example.test.', view: 'in' });
   assert.deepEqual(r.body, { api: 1, action: 'retransfer', ok: false, results: [{ id: 'b', name: 'Name of b', ok: false, code: 'busy', message: 'later' }, { id: 'a', name: 'Name of a', ok: true, code: 'ok', message: 'done' }] });
   assert.deepEqual(d.calls.map((c) => c.args), [{ zone: 'example.test', view: 'in' }, { zone: 'example.test', view: 'in' }]);
-  assert.equal((await exec({ action: 'evict' })).body.ok, true);
+  is(await exec({ action: 'evict' }), 400, 'bad-request');
   const a = d.audit().filter((x) => x.action === 'retransfer' && x.op !== 'fleet.exec.refused');
   assert.deepEqual(a.map((x) => [x.op, x.zone, x.servers ?? x.results]), [['fleet.exec', 'example.test', ['b', 'a']], ['fleet.exec.done', undefined, { b: 'busy', a: 'ok' }]]);
   assert.equal(d.audit().find((x) => x.op === 'fleet.exec.refused').code, 'forbidden');
@@ -331,7 +559,7 @@ test('without karidns-ctrl: 503, the lists still work, and nothing in the log na
   const { sealed } = (await d.as('POST', '/fleet/seal', { servers: [server('a')] })).body;
   is(await d.as('POST', '/fleet/status', { sealed }), 503, 'fleet-unavailable');
   is(await d.as('POST', '/fleet/exec', { sealed, servers: ['a'], action: 'reload' }), 503, 'fleet-unavailable');
-  assert.ok(!d.log.lines.some((l) => l.includes('example.test')));
+  assert.ok(!d.log.lines.some((l) => l.includes('192.0.2.')));
 }));
 
 // ---------------------------------------------------------------------------------------------------------------------------------- who may
@@ -403,7 +631,20 @@ test('the sign-in: a wrong password, a file of another key, a changed file and a
   assert.ok(!d.log.lines.join('\n').includes(d.operator.password));
 }));
 
-test('the sign-in with TOTP: a code once, none of the step in which the service started; a file without TOTP; the pace', async () => {
+test('tries while the lock is on do not make it longer', async () => {
+  let t = 1_800_000_000_000;
+  const d = await start({ now: () => t });
+  try {
+    for (let i = 0; i < 10; i++) await d.login({ password: 'wrong' });
+    for (let i = 0; i < 7; i++) is(await d.login(), 401, 'invalid-credentials');
+    t += 15 * 60000 + 1000;
+    assert.equal((await d.login()).status, 200, 'the lock is 15 minutes, whatever came in between');
+  } finally {
+    await d.close();
+  }
+});
+
+test('the sign-in with TOTP: a code once, none that could be used before the service started; a file without TOTP; the pace', async () => {
   let t = 1_800_000_000_000;
   const d = await start({ settings: { 'require-totp': 'global', 'rate-login': 5 }, now: () => t });
   try {
@@ -411,6 +652,7 @@ test('the sign-in with TOTP: a code once, none of the step in which the service 
     const secret = base32Decode(/secret=([A-Z2-7]+)/.exec(d.operator.uri)[1]);
     const codeAt = (k = 0) => hotp(secret, totpStep(t / 1000) + k);
     is(await d.login({ totp: codeAt() }), 401, 'invalid-credentials');
+    is(await d.login({ totp: codeAt(1) }), 401, 'invalid-credentials');         // (a service that ran a moment ago took this one too)
     t += 60000;
     const used = codeAt();
     assert.equal((await d.login({ totp: used })).status, 200);
@@ -441,6 +683,14 @@ test('the pace of one operator and of its codes; the number of sessions; idle an
     for (let i = 0; i < 3; i++) { t += 9 * 60000; assert.equal((await d.request('GET', '/auth/me', { cookie: s.cookie })).status, 200); }
     t += 4 * 60000;
     is(await d.request('GET', '/auth/me', { cookie: s.cookie }), 401, 'unauthenticated');
+    // a page that asks by itself (a stream, or the state again and again) is no use of the session
+    const idle = await d.login();
+    const { sealed } = (await d.as('POST', '/fleet/seal', { servers: [server('a')] }, { cookie: idle.cookie, csrf: idle.csrf })).body;
+    const ask = () => d.as('POST', '/fleet/status', { sealed }, { cookie: idle.cookie, csrf: idle.csrf });
+    t += 6 * 60000;
+    assert.equal((await ask()).status, 200);
+    t += 6 * 60000;
+    is(await ask(), 401, 'unauthenticated');
     for (let i = 0; i < 40; i++) sessions.make({ id: 'x' });
     assert.equal(sessions.map.size, 32);
     for (let i = 0; i < 1100; i++) sessions.make({ id: `p${i}` });
@@ -517,7 +767,7 @@ test('stream: a round every interval, a round that fails, the end with the sessi
 
 test('stream: a client that takes nothing is cut off; a bug ends the stream and is logged', async () => {
   const status = Object.fromEntries(Array.from({ length: 200 }, (_, i) => [`k${i}`, 'x'.repeat(250)]));
-  const d = await start({ answer: () => ({ ok: true, data: { status, zones: [] } }) });
+  const d = await start({ answer: () => ({ ok: true, data: { status, rows: [] } }) });
   try {
     d.app.fleet.secondMs = 0;
     d.app.exportStallMs = 100;
@@ -545,20 +795,34 @@ test('stream: a client that takes nothing is cut off; a bug ends the stream and 
 test('mode = stateless: the settings of a database are refused, and those of this mode with a database', () => {
   const problems = (over, more = '') => validate(parseConfig(`${confOf(over)}\n${more}`));
   assert.deepEqual(problems({}), []);
-  assert.deepEqual(problems({ 'ctrl-key-file': '/k' }), []);
+  assert.deepEqual(problems({ 'ctrl-state-dir': '/k' }), []);
+  assert.throws(() => parseConfig('ctrl-state-dir = k'), /absolute/);
   assert.match(problems({ database: 'sqlite3' })[0], /'database' is for a service with a database/);
   for (const [k, v] of [['sqlite-file', '/x'], ['auth-file', '/x'], ['api-conninfo-file', '/x'], ['check-conninfo-file', '/x'], ['karictl-config', '/x'], ['reload-after-change', 'yes'], ['webhook-allow', '192.0.2.1'], ['webhook-allow-http', 'yes']]) {
     assert.equal(problems({ [k]: v }).length, 1, k);
   }
   assert.match(problems({}, '[dataset a]\nschema = a')[0], /no \[dataset\]/);
   assert.match(problems({}, '[oidc a]\nissuer = https://idp.example.test')[0], /no \[oidc\]/);
-  assert.match(validate(parseConfig(confOf({ mode: 'database', 'ctrl-key-file': '/k', database: 'sqlite3', 'sqlite-file': '/a', 'auth-file': '/b' })))[0], /'ctrl-key-file' is for mode = stateless/);
   assert.throws(() => parseConfig('mode = other'), /mode/);
   assert.equal(parseArgs(['--stateless']).stateless, true);
   assert.throws(() => parseArgs(['--rotate-seal-key', '--check']), /goes alone/);
 });
 
-test('the page of this mode is `/`; no page with ui = no', () => {
+test('ctrl-state-dir: what karidns-ctrl refuses is told by --check', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kw-sd-'));
+  try {
+    assert.equal(stateDirProblem(path.join(dir, 'none')).missing, true);
+    assert.match(stateDirProblem('x\0').text, /cannot be read/);
+    const st = (over) => ({ isDirectory: () => true, uid: 5, mode: 0o40700, ...over });
+    const of = (over) => stateDirProblem('/k', { st: st(over), uid: 5 })?.text;
+    assert.deepEqual([of(), of({ isDirectory: () => false }), of({ uid: 0 }), of({ mode: 0o40750 })], [undefined, 'is not a directory', 'is not owned by the user running karidns-webadmin', 'has mode 0750, it must be 0700']);
+  } finally {
+    rmDir(dir);
+  }
+});
+
+test('the page of this mode is `/`; no page with ui = no; a service with a database does not have it', () => {
+  assert.equal(databaseUi(defaultUiDir()).has('/fleet.html'), false);
   const ui = statelessUi({ ui: true });
   assert.match(ui.get('/index.html').body.toString(), /\/ui\/js\/fleetpage\.js/);
   assert.equal(statelessUi({ ui: false }), null);
@@ -592,7 +856,7 @@ test('the real command line and an empty host: only the key is written, whatever
     const origin = `http://127.0.0.1:${port}`;
     const conf = path.join(dir, 'w.conf');
     const keyFile = path.join(dir, 'seal.key');
-    const write = (over = {}) => fs.writeFileSync(conf, `${confOf({ mode: 'database', listen: `127.0.0.1:${port}`, 'public-origin': origin, 'seal-key-file': keyFile, 'karidns-ctrl': path.join(dir, 'no-ctrl'), 'scrypt-ln': 14, ...over })}\n`, { mode: 0o600 });
+    const write = (over = {}) => fs.writeFileSync(conf, `${confOf({ mode: 'database', listen: `127.0.0.1:${port}`, 'public-origin': origin, 'seal-key-file': keyFile, 'karidns-ctrl': path.join(dir, 'no-ctrl'), 'ctrl-state-dir': path.join(dir, 'ctrl'), 'scrypt-ln': 14, ...over })}\n`, { mode: 0o600 });
     write();
     const cli = async (argv, deps = {}, proc = new EventEmitter()) => {
       let out = '';
@@ -604,6 +868,7 @@ test('the real command line and an empty host: only the key is written, whatever
     assert.equal(r.status, 0, r.err);
     assert.match(r.err, /warning: karidns-ctrl .*ENOENT/);
     assert.match(r.err, /warning: seal-key-file .* is not there yet/);
+    assert.match(r.err, /warning: ctrl-state-dir .* is not there yet/);
     assert.deepEqual(Object.keys(treeOf(dir)), ['w.conf'], '--check makes no key');
     r = await cli(['--stateless', '--create-admin', 'alice']);
     assert.equal(r.status, 0, r.err);
@@ -643,8 +908,8 @@ test('the real command line and an empty host: only the key is written, whatever
     assert.deepEqual(Object.keys(files).sort(), ['seal.key', 'w.conf']);
     assert.match(files['seal.key'], /^[0-9a-f]{64}\n$/);
     const all = Object.values(files).join('');
-    for (const secret of ['secret-server', FP, password, 'kfs1.']) assert.ok(!all.includes(secret), `${secret} is in a file`);
-    for (const secret of ['secret-server.example.test', FP, password, 'kfs1.']) assert.ok(!log.lines.join('\n').includes(secret), `${secret} is in the log`);
+    for (const secret of ['secret-server', '192.0.2.', FP, PK.slice(0, 40), password, 'kfs1.']) assert.ok(!all.includes(secret), `${secret} is in a file`);
+    for (const secret of ['192.0.2.', FP, password, 'kfs1.']) assert.ok(!log.lines.join('\n').includes(secret), `${secret} is in the log`);
     // the port is taken: a second one cannot start
     const log2 = memLog();
     assert.equal((await cli(['--stateless'], { createLogger: () => log2 })).status, 1);
@@ -659,14 +924,13 @@ test('the real command line and an empty host: only the key is written, whatever
     assert.notEqual(loadSealer(keyFile, fs).id, before.id);
     assert.match((await cli(['--stateless', '--rotate-seal-key'])).err, /delete it once every list was sealed again/);
     // problems: of the configuration, of the files
-    write({ 'ctrl-key-file': path.join(dir, 'none.key') });
-    assert.match((await cli([])).err, /'ctrl-key-file' is for mode = stateless/);
+    write({ 'ctrl-state-dir': conf });
     r = await cli(['--stateless', '--check']);
     assert.equal(r.status, 1);
-    assert.match(r.err, /problem: ctrl-key-file: cannot read/);
+    assert.match(r.err, /problem: ctrl-state-dir .*w\.conf is not a directory/);
     const log3 = memLog();
     assert.equal((await cli(['--stateless'], { createLogger: () => log3 })).status, 1);
-    assert.match(log3.lines[0], /cannot start: ctrl-key-file/);
+    assert.match(log3.lines[0], /cannot start: ctrl-state-dir/);
     write({ database: 'sqlite3' });
     assert.match((await cli(['--stateless'])).err, /'database' is for a service with a database/);
     assert.match((await cli(['--stateless', '--check'])).err, /problem: 'database'/);

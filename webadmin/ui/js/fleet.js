@@ -12,7 +12,8 @@ const done = (request) => new Promise((resolve, reject) => {
   request.onerror = () => reject(request.error);
 });
 
-// the store: get(name) -> the text or null, put(name, text), del(name).  names: 'servers', 'operator'
+// the store: get(name) -> the text or null, put(name, text), swap(name, before, text) -> did it hold `before` (null: nothing)? Then it holds text (null: nothing) now; all in one
+// transaction, so that of two tabs only one can win.  names: 'servers', 'operator'
 export function createStore(indexedDB) {
   let db = null;
   const table = async (mode) => {
@@ -31,7 +32,12 @@ export function createStore(indexedDB) {
   return {
     get: async (name) => (await done((await table('readonly')).get(name))) ?? null,
     put: async (name, text) => { await done((await table('readwrite')).put(text, name)); },
-    del: async (name) => { await done((await table('readwrite')).delete(name)); },
+    async swap(name, before, text) {
+      const t = await table('readwrite');
+      if (((await done(t.get(name))) ?? null) !== before) return false;
+      await done(text === null ? t.delete(name) : t.put(text, name));
+      return true;
+    },
   };
 }
 
@@ -51,34 +57,62 @@ export async function readEvents(body, onEvent) {
   }
 }
 
+const TRIES = 3;
+const POLLS = 4;                                   // so many questions, then a stream is tried again
+const changed = () => new ApiProblem({ status: 0, code: 'list-changed' });
+
 // api: createApi(); store: createStore(); timers, interval (seconds)
+// Every tab of the browser works on the one list of the store.  A tab replaces only the text it has read, never what another tab has saved since.
 export function createFleet({ api, store, timers, interval = 15 }) {
-  let sealed = null;
-  const keep = async (r) => {
+  let sealed = null;                               // the text of the store that this tab shows (or could not open): what it read for a change that failed is not it
+  // the text `before` of the store is replaced by the one of the answer r -> the servers, or undefined when another tab was faster
+  const keep = async (before, r) => {
+    if (r.sealed !== before && !(await store.swap('servers', before, r.sealed))) return undefined;
     sealed = r.sealed;
-    await store.put('servers', sealed);
     return r.servers;
+  };
+  // makes an answer from the text of the store and keeps it; from the start when another tab saved in between
+  const onLatest = async (make) => {
+    for (let i = 0; i < TRIES; i++) {
+      const text = await store.get('servers');
+      const r = await make(text);
+      if (r === null) return null;
+      const servers = await keep(text, r);
+      if (servers) return servers;
+    }
+    throw changed();
   };
   return {
     has: () => sealed !== null,
 
     // the list this browser keeps -> its servers, or null when there is none.  (Sealed again on the way when the key was changed.)
-    async open() {
-      const text = await store.get('servers');
-      return text === null ? null : keep(await api.post('/fleet/import', { sealed: text }));
+    open: () => onLatest((text) => {
+      sealed = text;
+      return text === null ? null : api.post('/fleet/import', { sealed: text });
+    }),
+
+    // the list this browser keeps is thrown away: the way out when it does not open any more
+    async discard() {
+      if (!(await store.swap('servers', sealed, null))) throw changed();
+      sealed = null;
     },
 
     // the text of a *.karidns-fleet file replaces the list
     async importText(text) {
       let doc;
       try { doc = JSON.parse(text); } catch { throw new ApiProblem({ status: 0, code: 'seal-invalid' }); }
-      return keep(await api.post('/fleet/import', doc));
+      const servers = await keep(sealed, await api.post('/fleet/import', doc));
+      if (!servers) throw changed();
+      return servers;
     },
 
     exportText: async () => `${JSON.stringify(await api.post('/fleet/export', { sealed }))}\n`,
 
     // ops: { add: [entry], update: [entry], remove: [id] } -> the servers; the first add makes the list
-    change: async (ops) => keep(await api.post('/fleet/seal', sealed === null ? { servers: ops.add } : { sealed, ...ops })),
+    change: (ops) => onLatest((text) => {
+      if (text === null && !ops.add) throw changed();                  // (another tab threw the list away)
+      return api.post('/fleet/seal', text === null ? { servers: ops.add } : { sealed: text, ...ops });
+    }),
 
     exec: (servers, action, zone) => api.post('/fleet/exec', { sealed, servers, action, ...(zone ? { zone } : {}) }),
 
@@ -87,6 +121,7 @@ export function createFleet({ api, store, timers, interval = 15 }) {
       const stop = new AbortController();
       const { signal } = stop;
       let timer = null;
+      let polls = 0;
       let over = false;
       const finish = () => { if (!over) { over = true; stop.abort(); on.end(); } };
       const poll = async () => {
@@ -98,7 +133,9 @@ export function createFleet({ api, store, timers, interval = 15 }) {
           if (e.status === 401) { finish(); return; }
           on.problem(e);
         }
-        if (!signal.aborted) timer = timers.setTimeout(poll, interval * 1000);
+        // (now and then the stream again: it may have ended with a restart of the service, or because too many were open)
+        polls += 1;
+        if (!signal.aborted) timer = timers.setTimeout(polls % POLLS ? poll : live, interval * 1000);
       };
       const live = async () => {
         try {
