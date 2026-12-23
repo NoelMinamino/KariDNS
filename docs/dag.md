@@ -154,7 +154,7 @@ The same rules apply on the command line, in `~/.digrc`, in `-f` batch lines and
 : Use **DNS over TLS (DoT)** (RFC 7858). When enabled, default destination port switches to 853.
 
 `+tls-ca[=file]`
-: Enable TLS server certificate verification. If a PEM `file` is specified, certificate authorities are loaded from it; otherwise, the system default trust store is used. `+notls-ca` disables certificate validation.
+: Enable TLS server certificate verification. If a PEM `file` is specified, certificate authorities are loaded from it; otherwise, the system default trust store is used. `+notls-ca` disables certificate validation. The certificate must carry the name of the server (`+tls-hostname`) or its address: with `+tls` in its subjectAltName (RFC 8310 §8.1; the Subject is not looked at), with `+https` the Common Name of the Subject counts when it has no DNS name there, both as in `dig` 9.20.
 
 `+tls-certfile=file`, `+tls-keyfile=file`
 : Set client certificate chain and private key in PEM format for mutual TLS (mTLS) authentication. Both options must be provided together.

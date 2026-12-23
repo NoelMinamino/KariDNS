@@ -697,7 +697,7 @@ static SSL *establish_tls(int tcp_sock, const query_opts_t *qo, const char *serv
     if (qo && !qo->use_doh) {
         SSL_set_alpn_protos(ssl, (const unsigned char *)"\x03dot", 4);
     }
-    dag_tls_ssl_peer(ssl, qo->tls_hostname ? qo->tls_hostname : server, qo->tls_ca_file || qo->tls_verify_default_store);
+    dag_tls_ssl_peer(ssl, qo->tls_hostname ? qo->tls_hostname : server, qo->tls_ca_file || qo->tls_verify_default_store, qo->use_doh);
 
     if (SSL_connect(ssl) <= 0) {
         if (qo->tls_ca_file || qo->tls_verify_default_store) {

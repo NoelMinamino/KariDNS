@@ -1050,7 +1050,7 @@ static ssize_t replay_exchange_tls(const char *server, int port, bool doh,
     }
     SSL_set_fd(ssl, (int)fd);
     /* RFC 6066 SNI (not for an address); with +tls-ca the name (or address) the certificate must carry */
-    dag_tls_ssl_peer(ssl, g_replay_tls_hostname ? g_replay_tls_hostname : server, g_replay_tls_verify);
+    dag_tls_ssl_peer(ssl, g_replay_tls_hostname ? g_replay_tls_hostname : server, g_replay_tls_verify, doh);
     if (!doh) {
         SSL_set_alpn_protos(ssl, (const unsigned char *)"\x03" "dot", 4);  // RFC 7858 §3.1
     } else {

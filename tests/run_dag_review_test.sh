@@ -123,8 +123,9 @@ grep -q "TLS certificate verification is disabled" "$W/r4.err" || fail "tls repl
 "$DAG" --replay "$W/q1.txt" --server1 "127.0.0.1:$P5" --transport tls +tls-ca="$W/none.pem" --timeout-ms 300 > "$W/r5.out" 2> "$W/r5.err"; rc=$?
 [ "$rc" -eq 1 ] && grep -q "could not load TLS CA file" "$W/r5.err" || fail "+tls-ca with a missing file: exit $rc: $(cat "$W/r5.err")"
 if command -v openssl >/dev/null 2>&1 &&
-   openssl req -x509 -newkey rsa:2048 -nodes -keyout "$W/k.pem" -out "$W/c.pem" -days 2 -subj "/CN=dot.example.test" >/dev/null 2>&1 &&
-   openssl req -x509 -newkey rsa:2048 -nodes -keyout "$W/k2.pem" -out "$W/other.pem" -days 2 -subj "/CN=other.example.test" >/dev/null 2>&1; then
+   openssl req -x509 -newkey rsa:2048 -nodes -keyout "$W/k.pem" -out "$W/c.pem" -days 2 -subj "/CN=test server" -addext "subjectAltName=DNS:dot.example.test" >/dev/null 2>&1 &&
+   openssl req -x509 -newkey rsa:2048 -nodes -keyout "$W/kcn.pem" -out "$W/cn.pem" -days 2 -subj "/CN=dot.example.test" >/dev/null 2>&1 &&
+   openssl req -x509 -newkey rsa:2048 -nodes -keyout "$W/k2.pem" -out "$W/other.pem" -days 2 -subj "/CN=other.example.test" -addext "subjectAltName=DNS:other.example.test" >/dev/null 2>&1; then
     sleep 60 | openssl s_server -accept "$P6" -cert "$W/c.pem" -key "$W/k.pem" -quiet > "$W/s_server.log" 2>&1 &   # (stdin kept open: at EOF it stops)
     PIDS="$PIDS $!"
     i=0; until perl -MIO::Socket::INET -e 'exit(IO::Socket::INET->new("127.0.0.1:$ARGV[0]") ? 0 : 1)' "$P6" 2>/dev/null; do
@@ -139,6 +140,23 @@ if command -v openssl >/dev/null 2>&1 &&
         --timeout-ms 1000 > "$W/r8.out" 2> "$W/r8.err"
     grep -q "verification" "$W/r8.err" && fail "+tls-ca with the right CA and name: $(cat "$W/r8.err")"
     pass "replay tls: +tls-ca verifies the CA and the name (openssl s_server)"
+    # 0.8: the name in the Common Name of the Subject only.  RFC 8310 8.1: a DoT client looks at the subjectAltName alone (dig 9.20: X509_CHECK_FLAG_NEVER_CHECK_SUBJECT for
+    # DoT, not for DoH, where OpenSSL falls back to the Common Name)
+    P8=$(kari_port 7 25737)
+    sleep 60 | openssl s_server -accept "$P8" -cert "$W/cn.pem" -key "$W/kcn.pem" -quiet > "$W/s_server2.log" 2>&1 &
+    PIDS="$PIDS $!"
+    i=0; until perl -MIO::Socket::INET -e 'exit(IO::Socket::INET->new("127.0.0.1:$ARGV[0]") ? 0 : 1)' "$P8" 2>/dev/null; do
+        i=$((i + 1)); [ "$i" -le 50 ] || { fail "the second openssl s_server did not start: $(cat "$W/s_server2.log")"; break; }; sleep 0.1; done
+    CNOPT="+tls-ca=$W/cn.pem +tls-hostname=dot.example.test"
+    for t in tls doh; do
+        "$DAG" --replay "$W/q1.txt" --server1 "127.0.0.1:$P8" --transport $t $CNOPT --timeout-ms 1000 > "$W/rcn_$t.out" 2> "$W/rcn_$t.err"
+    done
+    "$DAG" @127.0.0.1 -p "$P8" www.example.test A +tls $CNOPT +time=1 +tries=1 +nohexdump > "$W/rcn1.out" 2> "$W/rcn1.err"
+    "$DAG" @127.0.0.1 -p "$P8" www.example.test A +https $CNOPT +time=1 +tries=1 +nohexdump > "$W/rcn2.out" 2> "$W/rcn2.err"
+    grep -q "TLS peer certificate verification for 127.0.0.1:$P8 failed: .*ostname mismatch" "$W/rcn_tls.err" || fail "replay tls, the name in the Subject only: accepted: $(cat "$W/rcn_tls.err")"
+    grep -q "TLS peer certificate verification for 127.0.0.1#$P8 failed: .*ostname mismatch" "$W/rcn1.err" || fail "+tls, the name in the Subject only: accepted: $(cat "$W/rcn1.err")"
+    grep -q "certificate verification for" "$W/rcn_doh.err" "$W/rcn2.err" && fail "+https, the name in the Subject only: dig takes it: $(cat "$W/rcn_doh.err" "$W/rcn2.err")"
+    pass "+tls does not look at the Subject of the certificate (RFC 8310 8.1); +https does, as dig"
     # external audit 2026-12 (F-68): each line of a dag -f batch has the CA file of its own.  A TLS context shared by the lines kept the
     # CA of the line before, so a line with +tls-ca=<another CA> was verified against both and passed
     printf 'www.example.test A +tls +tls-ca=%s +tls-hostname=dot.example.test +nohexdump +time=1 +tries=1\nwww.example.test A +tls +tls-ca=%s +tls-hostname=dot.example.test +nohexdump +time=1 +tries=1\n' \

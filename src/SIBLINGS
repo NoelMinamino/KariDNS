@@ -198,6 +198,14 @@ tools/tapstat/tapstat_core.c
 tests/fuzz/fuzz_json_escape.c
 tests/test_dns_diag.c
 
+[tls-client-certificate-checks]
+note: what a TLS client compares with the certificate: for DNS over TLS the subjectAltName only (RFC 8310 8.1), no partial wildcards, an address as an address and never as SNI. dag follows dig 9.20, which looks at the Common Name for DNS over HTTPS.
+tools/dag/dag_tls.c
+tools/dag/dag_tls.h
+tools/dnsqps/dnsqps_tls.c
+tests/run_dag_review_test.sh
+tests/run_dnsqps_tls_test.sh
+
 [capsicum-sandbox]
 note: Capsicum, the Backend acquires no new I/O: every cap_rights_limit / cap_enter site and every fd the Backend receives; grep src/server/ for cap_ when one of them changes.
 src/server/core/dns_priv_sandbox.c
