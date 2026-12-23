@@ -18,14 +18,21 @@ export function childEnv(home = process.env.HOME, profile = process.env.LLVM_PRO
   return env;
 }
 
-// -> Promise<{ code, signal, stdout, stderr, truncated, timedOut, spawnError }>; never rejects.  The output is kept up to maxOutput octets per stream;
-// a child that writes more is killed (truncated: true).  After timeoutMs the child gets SIGKILL (timedOut: true).  input (a string or a Buffer) is written to the
+// -> Promise<{ code, signal, stdout, stderr, truncated, timedOut, aborted, spawnError }>; never rejects.  The output is kept up to maxOutput octets per stream;
+// a child that writes more is killed (truncated: true).  After timeoutMs the child gets SIGKILL (timedOut: true).
+// signal (an AbortSignal): the child gets SIGKILL when it is aborted (aborted: true), and is not started when it is aborted already; the promise waits for the end of the
+// child all the same, so whoever counts the children counts those that live.  input (a string or a Buffer) is written to the
 // child's standard input, which is then closed; without it the child has no standard input.  fd3 (a string or a Buffer) is written the same way to a pipe that is the
 // child's descriptor 3 (karidns-signzone --keys-fd 3: the private keys go to the child through it, never through its argv, its environment or a file).
-export function runChild(file, argv, { cwd, timeoutMs = 60000, maxOutput = 1 << 20, spawnFn = spawn, env = childEnv(), input, fd3 } = {}) {
+export function runChild(file, argv, { cwd, timeoutMs = 60000, maxOutput = 1 << 20, spawnFn = spawn, env = childEnv(), input, fd3, signal } = {}) {
   return new Promise((resolve) => {
-    const res = { code: null, signal: null, stdout: '', stderr: '', truncated: false, timedOut: false, spawnError: null };
+    const res = { code: null, signal: null, stdout: '', stderr: '', truncated: false, timedOut: false, aborted: false, spawnError: null };
     let child;
+    if (signal?.aborted) {
+      res.aborted = true;
+      resolve(res);
+      return;
+    }
     try {
       child = spawnFn(file, argv, { cwd, env, shell: false, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe', ...(fd3 === undefined ? [] : ['pipe'])], windowsHide: true });
     } catch (e) {
@@ -48,6 +55,7 @@ export function runChild(file, argv, { cwd, timeoutMs = 60000, maxOutput = 1 << 
       if (done) return;
       done = true;
       clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
       res.stdout = Buffer.concat(out[0]).toString('utf8');
       res.stderr = Buffer.concat(out[1]).toString('utf8');
       resolve(res);
@@ -57,6 +65,11 @@ export function runChild(file, argv, { cwd, timeoutMs = 60000, maxOutput = 1 << 
       child.kill('SIGKILL');
     }, timeoutMs);
     timer.unref?.();
+    const onAbort = () => {
+      res.aborted = true;
+      child.kill('SIGKILL');
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
     const collect = (i) => (chunk) => {
       const room = maxOutput - size[i];
       if (room > 0) {
@@ -75,9 +88,9 @@ export function runChild(file, argv, { cwd, timeoutMs = 60000, maxOutput = 1 << 
       res.spawnError = e.message;
       finish();
     });
-    child.on('close', (code, signal) => {
+    child.on('close', (code, sig) => {
       res.code = code;
-      res.signal = signal;
+      res.signal = sig;
       finish();
     });
   });

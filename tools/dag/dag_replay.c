@@ -52,6 +52,7 @@
 
 #include "dag_http.h"
 #include "dag_tls.h"
+#include "dag_send.h"
 #include <stdatomic.h>
 
 
@@ -841,7 +842,6 @@ static bool replay_resolve(const char *server, int port, bool stream,
 }
 
 static void replay_warn_too_large(const char *server, int port, const char *tr, size_t len, size_t cap);
-static bool replay_send_all(int fd, const uint8_t *p, size_t len);
 
 static ssize_t replay_exchange_posix(const char *server, int port, bool use_tcp,
                                      const uint8_t *pkt, size_t pkt_len,
@@ -896,13 +896,14 @@ static ssize_t replay_exchange_posix(const char *server, int port, bool use_tcp,
         int fd = socket(ss.ss_family, SOCK_STREAM, 0);
         if (fd < 0) return -1;
         set_replay_socket_timeouts(fd, timeout_ms);
+        dag_tcp_nodelay(fd);
 
         if (connect(fd, (struct sockaddr *)&ss, slen) != 0) {
             close(fd);
             return -1;
         }
         uint8_t len_prefix[2] = { (uint8_t)(pkt_len >> 8), (uint8_t)(pkt_len & 0xFF) };
-        if (!replay_send_all(fd, len_prefix, 2) || !replay_send_all(fd, pkt, pkt_len)) {
+        if (!dag_send_joined(fd, NULL, len_prefix, 2, pkt, pkt_len)) {
             close(fd);
             return -1;
         }
@@ -993,28 +994,6 @@ static void replay_warn_too_large(const char *server, int port, const char *tr, 
     }
 }
 
-/* T2-L2 (as tcp_send_all in dag_transport.c): every byte, or false */
-static bool replay_send_all(int fd, const uint8_t *p, size_t len) {
-    while (len > 0) {
-        ssize_t n = send(fd, p, len, 0);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return false;
-        p += n;
-        len -= (size_t)n;
-    }
-    return true;
-}
-
-static int ssl_write_all(SSL *ssl, const uint8_t *buf, size_t len) {
-    size_t off = 0;
-    while (off < len) {
-        int w = SSL_write(ssl, buf + off, (int)(len - off));
-        if (w <= 0) return -1;
-        off += (size_t)w;
-    }
-    return 0;
-}
-
 static int ssl_read_exact(SSL *ssl, uint8_t *buf, size_t len) {
     size_t off = 0;
     while (off < len) {
@@ -1037,6 +1016,7 @@ static ssize_t replay_exchange_tls(const char *server, int port, bool doh,
     int fd = socket(ss.ss_family, SOCK_STREAM, 0);
     if (fd < 0) return -1;
     set_replay_socket_timeouts(fd, timeout_ms);
+    dag_tcp_nodelay(fd);
     if (connect(fd, (struct sockaddr *)&ss, slen) != 0) {
         close(fd);
         return -1;
@@ -1068,7 +1048,7 @@ static ssize_t replay_exchange_tls(const char *server, int port, bool doh,
 
     if (!doh) {
         uint8_t len_prefix[2] = { (uint8_t)(pkt_len >> 8), (uint8_t)(pkt_len & 0xFF) };
-        if (ssl_write_all(ssl, len_prefix, 2) != 0 || ssl_write_all(ssl, pkt, pkt_len) != 0) goto done;
+        if (!dag_send_joined(fd, ssl, len_prefix, 2, pkt, pkt_len)) goto done;
         uint8_t rlen_buf[2];
         if (ssl_read_exact(ssl, rlen_buf, 2) != 0) goto done;
         size_t rlen = ((size_t)rlen_buf[0] << 8) | rlen_buf[1];
@@ -1087,7 +1067,7 @@ static ssize_t replay_exchange_tls(const char *server, int port, bool doh,
                             "Connection: close\r\n\r\n",
                             server, pkt_len);
         if (hlen <= 0 || (size_t)hlen >= sizeof(hdr)) goto done;
-        if (ssl_write_all(ssl, (const uint8_t *)hdr, (size_t)hlen) != 0 || ssl_write_all(ssl, pkt, pkt_len) != 0) goto done;
+        if (!dag_send_joined(fd, ssl, hdr, (size_t)hlen, pkt, pkt_len)) goto done;
         uint8_t *http_buf = malloc(65535 + 4096);
         if (!http_buf) goto done;
         size_t http_len = 0;

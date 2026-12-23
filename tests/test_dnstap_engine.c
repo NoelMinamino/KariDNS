@@ -364,7 +364,7 @@ static void test_dnstap_rings_and_queuing(void) {
     printf("[TEST] DNSTAP: Worker SPSC ring and Aux MPSC ring queuing...\n");
     
     // Test 1: Worker ring
-    worker_ctx_t worker;
+    static worker_ctx_t worker;   /* (2 MB: not on the stack) */
     memset(&worker, 0, sizeof(worker));
     worker.dnstap_ring.size = 4;
     worker.dnstap_ring.mask = 3;
@@ -585,7 +585,7 @@ static void test_dnstap_sender_thread(void) {
     g_dnstap_sock = sv[0];
     atomic_store_explicit(&g_dnstap_connected, true, memory_order_release);
 
-    worker_ctx_t worker;
+    static worker_ctx_t worker;   /* (2 MB: not on the stack) */
     memset(&worker, 0, sizeof(worker));
     worker.dnstap_ring.size = 16;
     worker.dnstap_ring.mask = 15;
@@ -654,7 +654,7 @@ static void test_dnstap_sender_thread(void) {
  * about the queue-full losses and its limit of one line per DNSTAP_LOSS_LOG_INTERVAL_MS. */
 static void test_dnstap_loss_counters(void) {
     printf("[TEST] DNSTAP: loss counters, link state and the queue-full log line (0.7)...\n");
-    worker_ctx_t worker;
+    static worker_ctx_t worker;   /* (2 MB: not on the stack) */
     memset(&worker, 0, sizeof(worker));
     worker.dnstap_ring.size = 4;
     worker.dnstap_ring.mask = 3;
@@ -834,7 +834,7 @@ static void test_dnstap_stop_finish_reconnect(void) {
     dnstap_enable_reconnect(sock_path);
     dnstap_set_zone_filler(test_zone_filler);
 
-    worker_ctx_t worker;
+    static worker_ctx_t worker;   /* (2 MB: not on the stack) */
     memset(&worker, 0, sizeof(worker));
     worker.dnstap_ring.size = 64;
     worker.dnstap_ring.mask = 63;

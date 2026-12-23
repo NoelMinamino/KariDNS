@@ -39,7 +39,14 @@ pkg install node24                                         # pkg add does not fe
 pkg add karidns-webadmin-0.7.1-FreeBSD-15-amd64.pkg       # FreeBSD-15-aarch64.pkg on arm64
 ```
 
-`karidns-webadmin` installs `/usr/local/sbin/karidns-webadmin` (a wrapper that starts the Node.js of the package with core dumps off), `/usr/local/libexec/karidns-webadmin/` (the program, its one dependency `pg`, and the code it shares with `karidns-signer`; root-owned, read-only), `/usr/local/etc/rc.d/karidns_webadmin`, `/usr/local/etc/karidns/karidns-webadmin.conf.sample`, the web interface (`webadmin/ui/` under the program directory), these manuals in `/usr/local/share/doc/karidns/` (`karidns-webadmin.md`, `karidns-api.md`, `karidns-webadmin-gui.md`, `karidns-webadmin-gui-checklist.md`), and creates the user and group `karidns-webadmin` (no login shell, no password, home `/var/db/karidns-webadmin`). The package refuses to install without `/usr/local/bin/karidns-zone` and `/usr/local/bin/karicheck` (the database packages conflict with each other, so the dependency cannot name one). The SQL files are in `/usr/local/share/karidns/db/`.
+`karidns-webadmin` installs `/usr/local/sbin/karidns-webadmin` (a wrapper that starts the Node.js of the package with core dumps off), `/usr/local/libexec/karidns-webadmin/` (the program, its one dependency `pg`, and the code it shares with `karidns-signer`; root-owned, read-only), `/usr/local/etc/rc.d/karidns_webadmin`, `/usr/local/etc/karidns/karidns-webadmin.conf.sample`, the web interface (`webadmin/ui/` under the program directory), these manuals in `/usr/local/share/doc/karidns/` (`karidns-webadmin.md`, `karidns-api.md`, `karidns-webadmin-gui.md`, `karidns-webadmin-gui-checklist.md`), and creates the user and group `karidns-webadmin` (no login shell, no password, home `/var/db/karidns-webadmin`). The package refuses to install without `/usr/local/bin/karidns-zone` and `/usr/local/bin/karicheck` (the packages that hold them conflict with each other, so the dependency cannot name one). They come from **one** of these:
+
+| Package | For |
+|---|---|
+| `karidns-sqlite3`, `karidns-postgresql`, `karidns-db` | a host that runs the DNS server with a database |
+| `karidns-tools` (0.8) | a host without the server: `karidns-zone` and `karicheck` alone |
+
+`karidns-tools` cannot be installed beside **any** server package: they hold the same files, and `pkg add` refuses the second. The plain `karidns` package (no database) has `karicheck` but no `karidns-zone`, so `karidns-webadmin` cannot be installed beside it: replace it with one of the three database packages (they hold the same server), or run the service on another host. The SQL files (database packages only) are in `/usr/local/share/karidns/db/`.
 
 From a source tree (no package): `cd webadmin && npm ci --ignore-scripts`, then `node webadmin/bin/karidns-webadmin.js --check -c <config>`. The dependency is pinned by `package-lock.json`; there are no install scripts, and CI runs `npm audit --audit-level=high`.
 
@@ -53,6 +60,7 @@ From a source tree (no package): `cd webadmin && npm ci --ignore-scripts`, then 
 | `/var/db/karidns-webadmin/totp.key` | karidns-webadmin, **0600** | the AES-256 key that wraps the TOTP secrets and the webhook secrets in the database; made at the first start; the directory is made by the rc script at the start (0700) when it is missing and its parent exists; an existing directory is never changed, and a `.` or `..` component or a symbolic link in its path is refused; a missing one is made only when every directory above it belongs to root and is closed to others (`install -d` follows a symbolic link and gives what it finds to the user; a sticky directory such as `/tmp` only with an entry of root below it) |
 | the auth file, `auth.sqlite3` (SQLite3) | karidns-webadmin, **0600** | users, password hashes, grants, sessions, tokens, templates; `--check` refuses a wider mode |
 | the zone file, `zones.sqlite3` (SQLite3) | karidns-webadmin, group of the loader, 0660, directory writable by that group | the zones; SQLite3 opens it read-write even to read (WAL mode) |
+| `seal.key`, `ctrl/` (`mode = stateless` only) | karidns-webadmin, **0600** and **0700** | the key that seals the lists and the operator files, and the state directory of `karidns-ctrl` ("SEVERAL SERVERS WITHOUT A DATABASE" below) |
 | `tls.key` (only for the built-in TLS) | karidns-webadmin, **0600** | the certificate key; `--check` refuses any other owner or mode |
 | `webadmin-karictl.conf` (SQLite3, optional) | karidns-webadmin, **0600** | the restricted control key for the reload |
 | `oidc.secret` (one for each `[oidc]` section, optional) | karidns-webadmin, **0600** | the client secret that the identity provider gave the service; one line; `--check` and the start refuse any other owner or mode |
@@ -358,6 +366,42 @@ curl -s -b jar "$O/api/v1/webhooks/1/deliveries?limit=5"
 - **A private CA**: set `NODE_EXTRA_CA_CERTS` to its certificate file in the environment of the service.
 - **`webhook-queue`** (default 1000) bounds what waits for one receiver that does not answer; what comes after that is not sent, and one `failed` row of the type `webhook.overflow` in its deliveries says how many events that were.
 - **SQLite3** needs the audit triggers (`db/karidns_audit.sqlite3.sql` on the zone file).
+
+## SEVERAL SERVERS WITHOUT A DATABASE
+
+With `mode = stateless` (0.8) the service has no database: one page shows the state of up to 100 KariDNS servers, whether their zones agree, and runs `reload`, `reconfig` and `retransfer` on them. It does not edit zones. The host keeps a sealing key and the key pair it asks the servers with; the list of servers is in the browser, sealed. What that protects and what not, every endpoint and every code: [API reference](karidns-api.md), "STATELESS MODE".
+
+A host without the server gets the two programs the package needs from `karidns-tools`:
+
+```
+pkg install node24 libidn2 sqlite3 postgresql17-client          # pkg add does not fetch dependencies
+pkg add karidns-tools-0.8.0-FreeBSD-15-amd64.pkg                # or a database package, if the host runs the server too
+pkg add karidns-webadmin-0.8.0-FreeBSD-15-amd64.pkg
+install -d -m 0700 -o karidns-webadmin -g karidns-webadmin /var/db/karidns-webadmin
+```
+
+```
+# /usr/local/etc/karidns/karidns-webadmin.conf   (root:karidns-webadmin, 0640)
+mode = stateless
+listen = 127.0.0.1:8053
+public-origin = https://dns.example.test
+trusted-proxy = 127.0.0.1
+log = daemon
+```
+
+```
+su -m karidns-webadmin -c 'karidns-webadmin --create-admin alice'      # prints a password, a TOTP address and the operator file, once; keeps nothing
+service karidns_webadmin oneconfigtest
+sysrc karidns_webadmin_enable=YES
+service karidns_webadmin start
+```
+
+Sign in with the operator file, the password and a code; the browser keeps the operator file. Add a server with its address (`192.0.2.1:8530` or `[2001:db8::1]:8530`, no name) and its whole public key; compare the fingerprint in the list with what the server shows. Asking the servers needs the program `karidns-ctrl` (setting `karidns-ctrl`) with the key pair of this host in `ctrl-state-dir`; without them `configtest` warns, and the page can only keep lists.
+
+- **Back up the list by exporting it** (`*.karidns-fleet`), and keep it away from the backup of `seal.key`: together they are the list in clear. A browser that clears its data has lost the list.
+- **"Outcome unknown"** after an action means that the server may have done it. Look at its state before you run it again; the service does not repeat it.
+- **A new sealing key** (an operator leaves, `seal.key` may have been read): `su -m karidns-webadmin -c 'karidns-webadmin --rotate-seal-key'`, **then restart the service**. Until the restart the old operator files and sessions are still good. Make new operator files, open the page once in every browser (that seals its list again), import each exported file once and export it again, then delete `seal.key.old`. If a browser was forgotten, its page says that the list cannot be opened and offers an import or a new list.
+- The page asks the servers by itself while it is open. That does not keep the session: it ends after `session-idle` without an action of yours.
 
 ## RUNNING IT
 

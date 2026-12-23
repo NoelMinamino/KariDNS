@@ -1,4 +1,4 @@
-.TH KARIDNS\-WEBADMIN 8 "2026-12-22" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-WEBADMIN 8 "2026-12-23" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-webadmin.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-webadmin \- the service that gives people and programs an HTTP API for
@@ -11,6 +11,7 @@ error code, every setting) is in the \fBAPI reference\fR.
 karidns\-webadmin [\-c config] [\-\-check]
 karidns\-webadmin [\-c config] \-\-create\-admin NAME [\-\-bootstrap\-conninfo\-file FILE]
 karidns\-webadmin [\-c config] \-\-rotate\-totp\-key [\-\-bootstrap\-conninfo\-file FILE]
+karidns\-webadmin [\-c config] \-\-stateless [\-\-check | \-\-create\-admin NAME | \-\-rotate\-seal\-key]
 karidns\-webadmin \-\-version | \-h | \-\-help
 .fi
 .SH OVERVIEW
@@ -94,8 +95,31 @@ read-only), \fB/usr/local/etc/rc.d/karidns_webadmin\fR,
 \fBkaridns\-webadmin\fR (no login shell, no password, home
 \fB/var/db/karidns\-webadmin\fR). The package refuses to install without
 \fB/usr/local/bin/karidns\-zone\fR and \fB/usr/local/bin/karicheck\fR (the
-database packages conflict with each other, so the dependency cannot name
-one). The SQL files are in \fB/usr/local/share/karidns/db/\fR.
+packages that hold them conflict with each other, so the dependency cannot name
+one). They come from \fBone\fR of these:
+.PP
+.TS
+lbw(35) lbw(36)
+lw(35) lw(36).
+\&Package	\&For
+_
+T{
+\fBkaridns\-sqlite3\fR, \fBkaridns\-postgresql\fR, \fBkaridns\-db\fR
+T}	T{
+a host that runs the DNS server with a database
+T}
+\&\fBkaridns\-tools\fR (0.8)	T{
+a host without the server: \fBkaridns\-zone\fR and \fBkaricheck\fR alone
+T}
+.TE
+.PP
+\fBkaridns\-tools\fR cannot be installed beside \fBany\fR server package: they
+hold the same files, and \fBpkg add\fR refuses the second. The plain
+\fBkaridns\fR package (no database) has \fBkaricheck\fR but no
+\fBkaridns\-zone\fR, so \fBkaridns\-webadmin\fR cannot be installed beside it:
+replace it with one of the three database packages (they hold the same server),
+or run the service on another host. The SQL files (database packages only) are
+in \fB/usr/local/share/karidns/db/\fR.
 .PP
 From a source tree (no package): \fBcd webadmin && npm ci
 \-\-ignore\-scripts\fR, then \fBnode webadmin/bin/karidns\-webadmin.js \-\-check
@@ -147,6 +171,12 @@ the zone file, \fBzones.sqlite3\fR (SQLite3)
 writable by that group
 .br
 \fIHolds:\fR the zones; SQLite3 opens it read-write even to read (WAL mode)
+.TP 8
+\fBseal.key\fR, \fBctrl/\fR (\fBmode = stateless\fR only)
+\fIOwner, mode:\fR karidns-webadmin, \fB0600\fR and \fB0700\fR
+.br
+\fIHolds:\fR the key that seals the lists and the operator files, and the state
+directory of \fBkaridns\-ctrl\fR ("SEVERAL SERVERS WITHOUT A DATABASE" below)
 .TP 8
 \fBtls.key\fR (only for the built-in TLS)
 \fIOwner, mode:\fR karidns-webadmin, \fB0600\fR
@@ -1036,6 +1066,71 @@ that were.
 .IP \(bu 2
 \fBSQLite3\fR needs the audit triggers (\fBdb/karidns_audit.sqlite3.sql\fR on
 the zone file).
+.SH SEVERAL SERVERS WITHOUT A DATABASE
+With \fBmode = stateless\fR (0.8) the service has no database: one page shows
+the state of up to 100 KariDNS servers, whether their zones agree, and runs
+\fBreload\fR, \fBreconfig\fR and \fBretransfer\fR on them. It does not edit
+zones. The host keeps a sealing key and the key pair it asks the servers with;
+the list of servers is in the browser, sealed. What that protects and what not,
+every endpoint and every code: API reference, "STATELESS MODE".
+.PP
+A host without the server gets the two programs the package needs from
+\fBkaridns\-tools\fR:
+.PP
+.RS 2
+.nf
+pkg install node24 libidn2 sqlite3 postgresql17\-client          # pkg add does not fetch dependencies
+pkg add karidns\-tools\-0.8.0\-FreeBSD\-15\-amd64.pkg                # or a database package, if the host runs the server too
+pkg add karidns\-webadmin\-0.8.0\-FreeBSD\-15\-amd64.pkg
+install \-d \-m 0700 \-o karidns\-webadmin \-g karidns\-webadmin /var/db/karidns\-webadmin
+.fi
+.RE
+.PP
+.RS 2
+.nf
+# /usr/local/etc/karidns/karidns\-webadmin.conf   (root:karidns\-webadmin, 0640)
+mode = stateless
+listen = 127.0.0.1:8053
+public\-origin = https://dns.example.test
+trusted\-proxy = 127.0.0.1
+log = daemon
+.fi
+.RE
+.PP
+.RS 2
+.nf
+su \-m karidns\-webadmin \-c 'karidns\-webadmin \-\-create\-admin alice'      # prints a password, a TOTP address and the operator file, once; keeps nothing
+service karidns_webadmin oneconfigtest
+sysrc karidns_webadmin_enable=YES
+service karidns_webadmin start
+.fi
+.RE
+.PP
+Sign in with the operator file, the password and a code; the browser keeps the
+operator file. Add a server with its address (\fB192.0.2.1:8530\fR or
+\fB[2001:db8::1]:8530\fR, no name) and its whole public key; compare the
+fingerprint in the list with what the server shows. Asking the servers needs the
+program \fBkaridns\-ctrl\fR (setting \fBkaridns\-ctrl\fR) with the key pair of
+this host in \fBctrl\-state\-dir\fR; without them \fBconfigtest\fR warns, and
+the page can only keep lists.
+.IP \(bu 2
+\fBBack up the list by exporting it\fR (\fB*.karidns\-fleet\fR), and keep it
+away from the backup of \fBseal.key\fR: together they are the list in clear. A
+browser that clears its data has lost the list.
+.IP \(bu 2
+\fB"Outcome unknown"\fR after an action means that the server may have done
+it. Look at its state before you run it again; the service does not repeat it.
+.IP \(bu 2
+\fBA new sealing key\fR (an operator leaves, \fBseal.key\fR may have been read):
+\fBsu \-m karidns\-webadmin \-c 'karidns\-webadmin \-\-rotate\-seal\-key'\fR,
+\fBthen restart the service\fR. Until the restart the old operator files and
+sessions are still good. Make new operator files, open the page once in every
+browser (that seals its list again), import each exported file once and export
+it again, then delete \fBseal.key.old\fR. If a browser was forgotten, its page
+says that the list cannot be opened and offers an import or a new list.
+.IP \(bu 2
+The page asks the servers by itself while it is open. That does not keep the
+session: it ends after \fBsession\-idle\fR without an action of yours.
 .SH RUNNING IT
 .RS 2
 .nf

@@ -12,7 +12,7 @@ import { SECRET_KIND } from './webhooks.js';
 import crypto from 'node:crypto';
 import { hashPassword, randomToken, readKeyFile, writeKeyFile, wrapSecret, unwrapSecret } from './crypto.js';
 import { typesArgv, renderArgv } from './tools.js';
-import { loadStatic, defaultUiDir } from './static.js';
+import { databaseUi, defaultUiDir } from './static.js';
 
 const PROGRAM = 'karidns-webadmin';
 
@@ -111,7 +111,7 @@ export async function inspect(config, { backend, run, st = {}, uid = process.get
   if (s.ui) {
     const dir = s['ui-dir'] ?? defaultUiDir();
     try {
-      ui = loadStatic(dir);
+      ui = databaseUi(dir);
       notes.push(`ui ${dir}: ${ui.size} files, ${[...ui.values()].reduce((n, f) => n + f.body.length, 0)} bytes`);
     } catch (e) {
       problems.push(`ui ${dir}: ${e.message} (ui = no switches the GUI off)`);

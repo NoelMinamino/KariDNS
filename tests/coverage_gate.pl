@@ -77,7 +77,7 @@ my %tier_c_files = map { $_ => 1 } (
     "tools/dag/dag_axfr_client.c", "tools/dag/dag_trace.c", "tools/dag/dag_trace_common.c",
     "tools/dag/dag_iter.c", "tools/dag/dag_roothints.c", "tools/common/dag_idn.c", "tools/dag/dag_tsig_client.c",
     "tools/dag/dag_edns_client.c", "tools/dag/dag_transport.c", "tools/dag/dag_replay.c",
-    "tools/dag/dag_pcap_l4.c", "tools/dag/dag_tcp_reassembly.c", "tools/dag/dag_http.c", "tools/dag/dag_tls.c",
+    "tools/dag/dag_pcap_l4.c", "tools/dag/dag_tcp_reassembly.c", "tools/dag/dag_http.c", "tools/dag/dag_tls.c", "tools/dag/dag_send.c",
     "tools/common/dq_plat.c", "tools/common/dq_text.c", "tools/common/dq_hist.c", "tools/common/dq_tcp_rx.c", "tools/common/dq_resp.c", "tools/common/dq_agent.c",   # shared by dnsqps and dnsherd
     "tools/dnsherd/dnsherd.c", "tools/dnsherd/dnsherd_opts.c", "tools/dnsherd/dnsherd_client.c", "tools/dnsherd/dnsherd_cache.c", "tools/dnsherd/dnsherd_msg.c", "tools/dnsherd/dnsherd_load.c",
     "tools/dnsherd/dnsherd_loop.c", "tools/dnsherd/dnsherd_io.c", "tools/dnsherd/dnsherd_report.c", "tools/dnsherd/dnsherd_agent.c",

@@ -58,7 +58,7 @@ export const forgetSession = (app, idHash) => app.recentAuth.delete(`s:${idHash.
 // gives global power, R4-2)
 export const sessionOnly = () => new ApiError(403, 'session-only', 'this needs a login session, not a token');
 
-const unauthenticated = (detail, code = 'unauthenticated') => new ApiError(401, code, detail, { headers: { 'WWW-Authenticate': 'Bearer realm="karidns"' } });
+export const unauthenticated = (detail, code = 'unauthenticated') => new ApiError(401, code, detail, { headers: { 'WWW-Authenticate': 'Bearer realm="karidns"' } });
 
 // Sets ctx.auth = { kind, principal, grants, totpOk, readOnly, session | tokenId } or throws.  route: { unsafe check is by method; preTotp: allowed before the TOTP step }
 export async function authenticate(app, ctx, route) {
@@ -122,13 +122,7 @@ export async function authenticate(app, ctx, route) {
   const idleMs = found ? idleSeconds(app.settings, found.idleChoice) * 1000 : 0;
   if (!found || !found.principal || found.principal.disabled || found.row.last_seen + idleMs < now) throw failed();
   app.recentAuth.add(known);
-  if (!SAFE.has(req.method)) {
-    const origin = req.headers.origin;
-    const want = app.settings['public-origin'];
-    if (!origin || origin !== want) throw new ApiError(403, 'csrf', 'the Origin header does not name this site');
-    const given = req.headers['x-karidns-csrf'];
-    if (typeof given !== 'string' || !safeEqual(sha(given), found.row.csrf_hash) || !safeEqual(csrfToken(cookie), given)) throw new ApiError(403, 'csrf', 'the X-KariDNS-CSRF header is missing or wrong');
-  }
+  checkCsrf(app, req, cookie, found.row.csrf_hash);
   const totpOk = found.row.totp_ok && !(found.owed && !found.row.mfa_ok);
   if (!totpOk && !route.preTotp) throw new ApiError(403, 'totp-required', 'this session has not done the TOTP step: enrol or confirm at /api/v1/auth/totp first');
   ctx.auth = {
@@ -142,4 +136,12 @@ export async function authenticate(app, ctx, route) {
   }
 }
 
-const sha = (token) => csrfHash(token);
+// an unsafe request that carries a session cookie: the Origin is this site and the CSRF token is the one of the session (hash: what the session keeps of it)
+export function checkCsrf(app, req, cookie, hash) {
+  if (SAFE.has(req.method)) return;
+  const origin = req.headers.origin;
+  const want = app.settings['public-origin'];
+  if (!origin || origin !== want) throw new ApiError(403, 'csrf', 'the Origin header does not name this site');
+  const given = req.headers['x-karidns-csrf'];
+  if (typeof given !== 'string' || !safeEqual(csrfHash(given), hash) || !safeEqual(csrfToken(cookie), given)) throw new ApiError(403, 'csrf', 'the X-KariDNS-CSRF header is missing or wrong');
+}

@@ -113,6 +113,10 @@ export function createApi(opts) {
     put: (path, body, o) => request('PUT', path, { ...o, body }),
     patch: (path, body, o) => request('PATCH', path, { ...o, body }),
     del: (path, o) => request('DELETE', path, o),
+    // a POST whose answer is read as it comes (fleet.js, the live view): the Response itself, whatever its status
+    open: (path, body, signal) => doFetch(base + path, {
+      method: 'POST', headers: { Accept: 'text/event-stream', 'Content-Type': 'application/json', 'X-KariDNS-CSRF': csrf ?? '' }, body: JSON.stringify(body), credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal,
+    }),
     setCsrf(token) { csrf = token ?? null; },
     hasCsrf: () => csrf !== null,
   };

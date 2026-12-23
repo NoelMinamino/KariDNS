@@ -695,6 +695,9 @@ jobs:
     timeout-minutes: 20
     outputs:
       pages: ${{ steps.pages.outputs.ready }}
+      # the artifact of the site has the attempt in its name: the artifacts of every attempt of a run stay, and deploy-pages refuses a name it finds twice.
+      # An output, not github.run_attempt in coverage-pages: a job that is not re-run keeps its outputs, so the name stays right when only one of the two runs again
+      pages-artifact: ${{ steps.pages.outputs.artifact }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -829,11 +832,13 @@ jobs:
           printf '%s\n' '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>KariDNS coverage</title>' \
             '<meta http-equiv="refresh" content="0; url=coverage/"></head><body><a href="coverage/">KariDNS coverage report</a></body></html>' > _site/index.html
           echo "ready=true" >> "$GITHUB_OUTPUT"
+          echo "artifact=github-pages-attempt-${{ github.run_attempt }}" >> "$GITHUB_OUTPUT"
 
       - name: Upload the GitHub Pages site
         if: always() && steps.pages.outputs.ready == 'true'
         uses: actions/upload-pages-artifact@v5
         with:
+          name: ${{ steps.pages.outputs.artifact }}
           path: _site
 
       - name: Verdict
@@ -878,3 +883,5 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deploy
         uses: actions/deploy-pages@v5
+        with:
+          artifact_name: ${{ needs.coverage-gate.outputs.pages-artifact }}
