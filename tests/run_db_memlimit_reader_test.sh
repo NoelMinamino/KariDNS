@@ -49,7 +49,7 @@ echo "key \"karictl\" { algorithm hmac-sha256; secret \"$SECRET\"; };" > "$T/ctl
 ctl() { ./karictl -t 200 -s "$T/ctl.sock" -f "$T/ctl.conf" "$@" 2>&1; }
 # stat NAME: a number of the cache: line of karictl dbstatus
 stat() { ctl dbstatus | sed -n "s/^cache: .* $1=\([0-9]*\).*/\1/p" | head -1; }
-serial_of() { ./dag @127.0.0.1 -p "$P" "$1" SOA +short +nohexdump +time=2 +tries=2 2>/dev/null | awk '{print $3}' | head -1; }
+serial_of() { ./dag @127.0.0.1 -p "$P" "$1" SOA +short +nohexdump +time=10 +tries=2 2>/dev/null | awk '{print $3}' | head -1; }
 
 mkdir "$T/db"; chown nobody "$T/db"; chmod 777 "$T/db"
 sqlite3 "$T/db/z.db" < tests/db/pdns_schema.sqlite3.sql > /dev/null

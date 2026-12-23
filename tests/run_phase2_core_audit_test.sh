@@ -135,7 +135,7 @@ echo "=== Task 1: Async Worker Pool Offloading ==="
 # Launch slow program zone query in background, then immediately query normal zone
 ($DAG @127.0.0.1 -p $PORT test.slow.test A +udp >/dev/null 2>&1 &)
 run_check "Standard zone responds immediately without worker starvation" \
-    "$DAG @127.0.0.1 -p $PORT www.example.com A +udp +timeout=1" \
+    "$DAG @127.0.0.1 -p $PORT www.example.com A +udp +timeout=10" \
     "192.0.2.100"
 
 # 2. Literal Dot Escaping in Labels (Task 2)

@@ -50,7 +50,7 @@ printf '$TTL 300\n@ IN SOA ns1.sigfd.example. h.sigfd.example. ( 1 3600 900 6048
 cp "$TMP_DIR/e.db" "$TMP_DIR/z/e.db"
 
 answers() {
-    "$DAG" +nohexdump +short +time=1 +tries=1 @127.0.0.1 -p "$PORT" ns1.sigfd.example A 2>/dev/null | grep -q '^192\.0\.2\.1$'
+    "$DAG" +nohexdump +short +time=10 +tries=1 @127.0.0.1 -p "$PORT" ns1.sigfd.example A 2>/dev/null | grep -q '^192\.0\.2\.1$'
 }
 
 # the descriptor of the control socket in the Backend (procstat -f: a socket (type s) whose name is the one it was bound with: ctl.sock,

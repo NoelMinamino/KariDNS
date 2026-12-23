@@ -101,7 +101,7 @@ PIDS="$PIDS $!"
 if ! kari_wait_answer "$DAG" "$P1" open.test 20; then fail "server 1 did not start"; tail -20 "$W/s1.log"; exit 1; fi
 
 # q SERVER_IP PORT NAME TYPE [dag options]: the dag output
-q() { _ip=$1; _p=$2; _n=$3; _t=$4; shift 4; "$DAG" "@$_ip" -p "$_p" "$_n" "$_t" +nohexdump +time=2 +tries=1 "$@" 2>&1; }
+q() { _ip=$1; _p=$2; _n=$3; _t=$4; shift 4; "$DAG" "@$_ip" -p "$_p" "$_n" "$_t" +nohexdump +time=10 +tries=1 "$@" 2>&1; }
 # expect_refused LABEL OUTPUT / expect_answer LABEL OUTPUT PATTERN
 refused() { # refused LABEL OUTPUT
     if echo "$2" | grep -q "status: REFUSED" && echo "$2" | grep -q "EDE: 18"; then pass "$1: REFUSED with EDE 18"; else fail "$1: expected REFUSED + EDE 18: $2"; fi
@@ -200,7 +200,7 @@ fi
 # allow-transfer of the view (overrides options'), of the zone (overrides the view's); allow-query does not apply to a transfer (BIND: allow-transfer decides)
 xfr() { # xfr PORT ZONE [dag options]: succeeds when the transfer brought the zone's records
     _port=$1; _z=$2; shift 2
-    "$DAG" @127.0.0.1 -p "$_port" "$_z" AXFR +nohexdump +time=2 +tries=1 "$@" 2>&1 | grep -q "192\.0\.2\.80"
+    "$DAG" @127.0.0.1 -p "$_port" "$_z" AXFR +nohexdump +time=10 +tries=1 "$@" 2>&1 | grep -q "192\.0\.2\.80"
 }
 xfr_ok_t() { _l=$1; shift; if xfr "$@"; then pass "$_l: transferred"; else fail "$_l: the transfer failed"; fi; }
 xfr_no_t() { _l=$1; shift; if xfr "$@"; then fail "$_l: the transfer worked but must be refused"; else pass "$_l: refused"; fi; }

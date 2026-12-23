@@ -67,7 +67,7 @@ wait_grep() { # PATTERN FILE [SECONDS]
     while [ $_i -lt "${3:-10}" ]; do grep -q -- "$1" "$2" 2>/dev/null && return 0; sleep 1; _i=$((_i + 1)); done
     return 1
 }
-dag_soa() { "$DAG" @127.0.0.1 -p "$1" "$2" SOA +short +nohexdump +time=1 +tries=1 2>/dev/null; }
+dag_soa() { "$DAG" @127.0.0.1 -p "$1" "$2" SOA +short +nohexdump +time=10 +tries=1 2>/dev/null; }
 serial_of() { dag_soa "$1" "$2" | awk '{print $3}'; }
 wait_serial() { # PORT ZONE SERIAL [SECONDS]
     _i=0

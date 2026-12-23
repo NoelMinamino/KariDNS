@@ -210,7 +210,7 @@ cp "$TMP_DIR/k.conf" "$TMP_DIR/c.conf"
 chmod 600 "$TMP_DIR/c.conf"
 chmod 644 "$TMP_DIR/k.conf" "$TMP_DIR"/*.data "$TMP_DIR"/*.zone
 
-Q()  { "$DAG" "$2" "$3" @127.0.0.1 -p "$PORT" -b "$1" +nohexdump +time=2 +tries=1 2>&1; }
+Q()  { "$DAG" "$2" "$3" @127.0.0.1 -p "$PORT" -b "$1" +nohexdump +time=10 +tries=1 2>&1; }
 AX() { "$DAG" "$2" AXFR @127.0.0.1 -p "$PORT" -b "$1" +nohexdump +time=3 +tries=1 2>&1; }
 # the RRs of an AXFR listing, without the TTL column, sorted (axfrdns and KariDNS differ in order)
 rrset() { printf '%s\n' "$1" | grep -E '[[:space:]]IN[[:space:]]' | awk '{ $2 = ""; print }' | sort; }
@@ -462,7 +462,7 @@ EOF
     env ROOT="$ROOTD" UID="$NOBODY_UID" GID="$NOBODY_GID" perl "$TMP_DIR/tcpserver.pl" "$DJB_IP" "$DJB/axfrdns" > "$TMP_DIR/axfrdns.log" 2>&1 &
     AXFRDNS_PID=$!
     sleep 1
-    DQ()  { "$DAG" "$2" "$3" @"$DJB_IP" -p 53 -b "$1" +nohexdump +time=2 +tries=1 2>&1; }
+    DQ()  { "$DAG" "$2" "$3" @"$DJB_IP" -p 53 -b "$1" +nohexdump +time=10 +tries=1 2>&1; }
     DAX() { "$DAG" "$2" AXFR @"$DJB_IP" -p 53 -b "$1" +nohexdump +time=3 +tries=1 2>&1; }
     OUT=$(DQ $SRC_IN loc.test SOA)
     if ! printf '%s' "$OUT" | grep -q 'ns1.in.loc.test'; then

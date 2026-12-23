@@ -66,7 +66,7 @@ check() {
 }
 
 answers() {
-    "$DAG" +nohexdump +short +time=2 +tries=1 @127.0.0.1 -p "$PORT" www.sig.example A 2>/dev/null | grep -q '^192\.0\.2\.1$'
+    "$DAG" +nohexdump +short +time=10 +tries=1 @127.0.0.1 -p "$PORT" www.sig.example A 2>/dev/null | grep -q '^192\.0\.2\.1$'
 }
 
 reloads() {

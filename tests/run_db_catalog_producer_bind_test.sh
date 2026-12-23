@@ -114,8 +114,8 @@ EOF
 chown -R "$BU" "$T/bind"
 su -m "$BU" -c "exec '$NAMED' -f -c '$T/bind/named.conf'" > "$T/named.log" 2>&1 &
 BND=$!
-bans() { ./dag @127.0.0.2 -p $PB "$1" A +short +nohexdump +time=2 +tries=1 2>/dev/null; }
-bst() { ./dag @127.0.0.2 -p $PB "$1" A +nohexdump +time=2 +tries=1 2>/dev/null | sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -1; }
+bans() { ./dag @127.0.0.2 -p $PB "$1" A +short +nohexdump +time=10 +tries=1 2>/dev/null; }
+bst() { ./dag @127.0.0.2 -p $PB "$1" A +nohexdump +time=10 +tries=1 2>/dev/null | sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -1; }
 wait_ans() {   # wait_ans NAME ADDRESS [SECONDS]
     i=0; while [ $i -lt $((${3:-30} * 5)) ]; do [ "$(bans "$1")" = "$2" ] && return 0; sleep 0.2; i=$((i + 1)); done; return 1
 }

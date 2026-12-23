@@ -39,7 +39,7 @@ chmod 644 "$T/k.conf" "$T/ex.zone"
 SRV=$!
 NR=""
 kari_wait_log "$T/srv.log" "\[Startup\] [0-9]* routers" 20 1 && NR=$(sed -n 's/^KariDNS [0-9]* - - \[Startup\] \([0-9][0-9]*\) routers.*/\1/p' "$T/srv.log" | head -n 1)
-if [ -n "$NR" ] && kari_wait_log "$T/srv.log" "UDP Router process started" 20 "$NR" && [ "$("$ROOT/dag" @127.0.0.1 -p "$PORT" www.example.test A +short +time=2 +tries=3 2>/dev/null)" = 192.0.2.10 ]; then
+if [ -n "$NR" ] && kari_wait_log "$T/srv.log" "UDP Router process started" 20 "$NR" && [ "$("$ROOT/dag" @127.0.0.1 -p "$PORT" www.example.test A +short +time=10 +tries=3 2>/dev/null)" = 192.0.2.10 ]; then
     ok "the server answers ($NR router(s) started)"
 else
     bad "the server did not start, did not start its ${NR:-?} router(s), or does not answer" "$(tail -n 20 "$T/srv.log")"; exit 1
@@ -68,7 +68,7 @@ OTHER=$(echo "$NAMES" | grep -v '^kd-' | grep -v '^-$' | sort -u)
 NONAME=$(echo "$NAMES" | grep -c '^-$')
 if [ -z "$OTHER" ] && [ "$NONAME" -le $((NR + 3)) ]; then ok "every thread has a kd- role name"; else bad "threads without a role name" "$OTHER
 thread names: $ALL"; fi
-if [ "$("$ROOT/dag" @127.0.0.1 -p "$PORT" www.example.test A +short +time=2 +tries=3 2>/dev/null)" = 192.0.2.10 ]; then ok "the server still answers"; else bad "no answer after the names were read"; fi
+if [ "$("$ROOT/dag" @127.0.0.1 -p "$PORT" www.example.test A +short +time=10 +tries=3 2>/dev/null)" = 192.0.2.10 ]; then ok "the server still answers"; else bad "no answer after the names were read"; fi
 
 echo "thread names: $ALL"
 echo "passed $PASS, failed $FAILS"

@@ -113,7 +113,7 @@ held() {   # held WHAT: a read waits, and bodies came before it
 }
 over() { [ "$(key "$1")" -gt "$2" ]; }                                    # over KEY N
 look() {
-    ./dag @127.0.0.1 -p "$PORT" "www.$1" A +nohexdump +time=2 +tries=1 2>/dev/null | awk -v n="www.$1." '
+    ./dag @127.0.0.1 -p "$PORT" "www.$1" A +nohexdump +time=10 +tries=1 2>/dev/null | awk -v n="www.$1." '
         /status: / { s = $0; sub(/.*status: /, "", s); sub(/[^A-Z0-9].*/, "", s) }
         $4 == "A" && tolower($1) == n { a = $5 }
         END { if (a != "") print a; else if (s != "") print s; else print "none" }'

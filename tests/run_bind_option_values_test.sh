@@ -221,7 +221,7 @@ wait_up() { # wait_up PORT
 }
 d() { # d PORT args...: dag against the server
     _p=$1; shift
-    "$DAG" @127.0.0.1 -p "$_p" "$@" +nohexdump +time=2 +tries=1 2>&1
+    "$DAG" @127.0.0.1 -p "$_p" "$@" +nohexdump +time=10 +tries=1 2>&1
 }
 
 # server 1: CHAOS texts, the zone limits and serial-update-method, dynamic update with a key

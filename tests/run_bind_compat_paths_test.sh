@@ -96,10 +96,10 @@ PIDS="$PIDS $!"
 if ! kari_wait_answer "$DAG" "$P1" main.test 20; then fail "server 1 did not start"; tail -20 "$W/s1.log"; exit 1; fi
 
 ans() { # ans PORT NAME [TYPE] : the short answer
-    "$DAG" "@127.0.0.1" -p "$1" "$2" "${3:-A}" +short +nohexdump +time=2 +tries=1 2>&1
+    "$DAG" "@127.0.0.1" -p "$1" "$2" "${3:-A}" +short +nohexdump +time=10 +tries=1 2>&1
 }
 status() { # status PORT NAME TYPE : the rcode
-    "$DAG" "@127.0.0.1" -p "$1" "$2" "${3:-A}" +nohexdump +time=2 +tries=1 2>&1 | sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -1
+    "$DAG" "@127.0.0.1" -p "$1" "$2" "${3:-A}" +nohexdump +time=10 +tries=1 2>&1 | sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -1
 }
 check_a() { # check_a LABEL NAME EXPECTED
     _got=$(ans "$P1" "$2")

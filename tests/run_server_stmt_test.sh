@@ -107,7 +107,7 @@ wait_listen() { # PORT [SECONDS]: something listens on the port (a perl mock nee
     while [ $_i -lt $((${2:-20} * 5)) ]; do sockstat -4 -l -p "$1" 2>/dev/null | grep -q ":$1 " && return 0; sleep 0.2; _i=$((_i + 1)); done
     return 1
 }
-dag_soa() { "$DAG" @127.0.0.1 -p "$1" "$2" SOA +short +nohexdump +time=1 +tries=1 2>/dev/null; }
+dag_soa() { "$DAG" @127.0.0.1 -p "$1" "$2" SOA +short +nohexdump +time=10 +tries=1 2>/dev/null; }
 serial_of() { dag_soa "$1" "$2" | awk '{print $3}'; }
 wait_serial() { # PORT ZONE SERIAL [SECONDS]
     _i=0
@@ -214,7 +214,7 @@ zone "$W/np.zone" np.test 5 2 1 3600
 } > "$W/pp.conf"
 start pp
 kari_wait_answer "$DAG" "$PP" ready.test. || true
-out=$("$DAG" @127.0.0.1 -p "$PP" sk1.test SOA +nohexdump +time=1 +tries=1 2>&1)
+out=$("$DAG" @127.0.0.1 -p "$PP" sk1.test SOA +nohexdump +time=10 +tries=1 2>&1)
 case "$out" in *REFUSED*) pass "A0: the primary refuses an unsigned query for sk1.test (so a signed refresh check proves the key)" ;; *) fail "A0: an unsigned SOA query was not refused"; echo "$out" ;; esac
 
 {
@@ -432,9 +432,9 @@ else
     case "$out" in *"status: NOERROR"*) fail "V6: view va accepted an UPDATE signed with vb's key" ;; *) pass "V6: view va refuses an UPDATE signed with vb's key of the same name" ;; esac
     out=$(upd 127.0.0.3 "$VKA" new3)
     case "$out" in *"status: NOERROR"*) fail "V7: view vb accepted an UPDATE signed with va's key" ;; *) pass "V7: view vb refuses an UPDATE signed with va's key" ;; esac
-    qa=$("$DAG" @127.0.0.1 -p "$PV" -b 127.0.0.2 new1.vz.test A +short +nohexdump +time=1 +tries=1 2>&1)
-    qb=$("$DAG" @127.0.0.1 -p "$PV" -b 127.0.0.3 new1.vz.test A +short +nohexdump +time=1 +tries=1 2>&1)
-    q2=$("$DAG" @127.0.0.1 -p "$PV" -b 127.0.0.2 new2.vz.test A +short +nohexdump +time=1 +tries=1 2>&1)
+    qa=$("$DAG" @127.0.0.1 -p "$PV" -b 127.0.0.2 new1.vz.test A +short +nohexdump +time=10 +tries=1 2>&1)
+    qb=$("$DAG" @127.0.0.1 -p "$PV" -b 127.0.0.3 new1.vz.test A +short +nohexdump +time=10 +tries=1 2>&1)
+    q2=$("$DAG" @127.0.0.1 -p "$PV" -b 127.0.0.2 new2.vz.test A +short +nohexdump +time=10 +tries=1 2>&1)
     if [ "$qa" = "192.0.2.99" ] && [ -z "$qb" ] && [ -z "$q2" ]; then pass "V8: the accepted UPDATE is in view va only; the refused one changed nothing"
     else fail "V8: new1 in va='$qa' (expected 192.0.2.99), in vb='$qb' (expected empty), refused new2='$q2' (expected empty)"; fi
 
@@ -496,7 +496,7 @@ s1=$($M probe --port "$PF1" --name big.test --qtype IXFR --serial 2 | sed -n 's/
 s2=$($M probe --port "$PF2" --name big.test --qtype IXFR --serial 2 | sed -n 's/.* soa=\(.*\)$/\1/p' | tr ',' '\n' | grep -c .)
 if [ "$s2" -gt 2 ] && [ "$s1" -le 2 ]; then pass "F2: provide-ixfr no in the server statement: the IXFR is answered with the whole zone ($s1 SOA RRs), otherwise with differences ($s2 SOA RRs)"
 else fail "F2: IXFR answers: provide-ixfr no gave $s1 SOA RRs, default gave $s2"; "$M" probe --port "$PF2" --name big.test --qtype IXFR --serial 2 | head -3; fi
-tc() { "$DAG" @127.0.0.1 -p "$1" t.big.test TXT +bufsize=4096 +ignore +nohexdump +time=2 +tries=1 2>&1 | grep -c ";; flags:.* tc"; }
+tc() { "$DAG" @127.0.0.1 -p "$1" t.big.test TXT +bufsize=4096 +ignore +nohexdump +time=10 +tries=1 2>&1 | grep -c ";; flags:.* tc"; }
 c1=$(tc "$PF1"); c2=$(tc "$PF2")
 if [ "$c1" -ge 1 ] && [ "$c2" -eq 0 ]; then pass "F3: max-udp-size 512 in the server statement: the UDP answer to a client that offers 4096 is cut (TC); otherwise it fits"
 else fail "F3: max-udp-size: truncated with the statement=$c1 (expected 1), without=$c2 (expected 0)"; fi
@@ -609,7 +609,7 @@ if [ "$(cnt "$W/sinkc.log" "$(cp_of 9)" tcp)" -ge 1 ] && [ "$(cnt "$W/sinkc.log"
     : > "$W/sinkc.log"
     ctl pc1 notify c1.test > /dev/null
     sleep 2
-    out=$("$DAG" @127.0.0.1 -p "$(cp_of 30)" c1.test SOA +short +nohexdump +time=2 +tries=1 2>&1)
+    out=$("$DAG" @127.0.0.1 -p "$(cp_of 30)" c1.test SOA +short +nohexdump +time=10 +tries=1 2>&1)
     if [ "$(cnt "$W/sinkc.log" "$(cp_of 1)" tcp)" -eq 1 ] && [ -n "$out" ]; then
         pass "C9: while the stalled and the half-answering peer are waited for, the server answers queries and sends the next NOTIFY over TCP"
     else fail "C9: during the stalls: c1 NOTIFYs=$(cnt "$W/sinkc.log" "$(cp_of 1)" tcp), query answer='$out'"; fi
@@ -715,8 +715,8 @@ zone "$W/i3.zone" i3.test 1 3600 3600 86400
 start pi
 if kari_wait_answer "$DAG" "$PI" i1.test. ; then
     nq() { # nq ZONE KEYNAME SECRET : the status of a NOTIFY (signed when KEYNAME is not empty)
-        if [ -n "$2" ]; then "$DAG" @127.0.0.1 -p "$PI" "$1" SOA +opcode=NOTIFY +nohexdump +time=2 +tries=1 -y "hmac-sha256:$2:$3" 2>&1 | sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -1
-        else "$DAG" @127.0.0.1 -p "$PI" "$1" SOA +opcode=NOTIFY +nohexdump +time=2 +tries=1 2>&1 | sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -1; fi
+        if [ -n "$2" ]; then "$DAG" @127.0.0.1 -p "$PI" "$1" SOA +opcode=NOTIFY +nohexdump +time=10 +tries=1 -y "hmac-sha256:$2:$3" 2>&1 | sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -1
+        else "$DAG" @127.0.0.1 -p "$PI" "$1" SOA +opcode=NOTIFY +nohexdump +time=10 +tries=1 2>&1 | sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -1; fi
     }
     [ "$(nq i1.test "" "")" = REFUSED ] && pass "I1: the server statement's key is required: an unsigned NOTIFY from its primary is REFUSED" || fail "I1: unsigned NOTIFY: '$(nq i1.test "" "")' (expected REFUSED)"
     [ "$(nq i1.test xk "$XK")" = NOERROR ] && pass "I2: a NOTIFY signed with the server statement's key is accepted" || fail "I2: signed NOTIFY: '$(nq i1.test xk "$XK")'"

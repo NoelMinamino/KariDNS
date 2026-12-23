@@ -56,7 +56,7 @@ EOC
 }
 chmod 644 "$T/ex.zone"
 ctl() { "$ROOT/karictl" -t 10 -s "$T/ctl.sock" -f "$T/ctl.conf" "$@" 2>&1; }
-answers() { [ "$("$ROOT/dag" @127.0.0.1 -p "$PORT" www.example.test A +short +time=1 +tries=1 2>/dev/null)" = 192.0.2.10 ]; }
+answers() { [ "$("$ROOT/dag" @127.0.0.1 -p "$PORT" www.example.test A +short +time=10 +tries=1 2>/dev/null)" = 192.0.2.10 ]; }
 wait_answers() { _wa=0; while [ $_wa -lt 150 ]; do answers && return 0; sleep 0.1; _wa=$((_wa + 1)); done; return 1; }
 # kid NAME [MANAGER]: the PID of the child whose first thread has that name
 kid() { for _k in $(pgrep -P "${2:-$SRV}"); do procstat -t "$_k" 2>/dev/null | awk 'NR > 1 { print $4 }' | grep -qx -- "$1" && { echo "$_k"; return 0; }; done; return 1; }

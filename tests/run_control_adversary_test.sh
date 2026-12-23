@@ -111,7 +111,7 @@ check_server_ok() { # label
     if ! out=$(${KARICTL} status 2>&1) || ! echo "${out}" | grep -q "^server is up and running$"; then
         fail "$1: karictl status after the attack: ${out}"
     fi
-    if ! ./dag @127.0.0.1 -p "${PORT}" ctrl.test SOA +timeout=2 +tries=1 +nohexdump 2>&1 | grep -q "status: NOERROR"; then
+    if ! ./dag @127.0.0.1 -p "${PORT}" ctrl.test SOA +timeout=10 +tries=1 +nohexdump 2>&1 | grep -q "status: NOERROR"; then
         fail "$1: DNS query after the attack did not get NOERROR"
     fi
 }

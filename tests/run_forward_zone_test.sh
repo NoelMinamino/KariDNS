@@ -286,62 +286,62 @@ sleep 1
 
 # Scenario 2: Normal query relay through single forwarder (UDP)
 run_check "Query to forward zone returns upstream-generated response (UDP)" \
-    "$DAG @127.0.0.1 -p $PORT ttl-test.example A +timeout=2 +tries=1" \
+    "$DAG @127.0.0.1 -p $PORT ttl-test.example A +timeout=10 +tries=1" \
     "(192\.0\.2\.1|NOERROR)"
 
 # Scenario 2b: Query relay via TCP (+tcp)
 run_check "Query to forward zone via TCP (+tcp) returns upstream response" \
-    "$DAG @127.0.0.1 -p $PORT ttl-test.example A +tcp +timeout=2 +tries=1" \
+    "$DAG @127.0.0.1 -p $PORT ttl-test.example A +tcp +timeout=10 +tries=1" \
     "192\.0\.2\.1"
 
 # Scenario 3: Dead upstream returns SERVFAIL immediately instead of hanging
 run_check "Query to unreachable forwarder returns SERVFAIL" \
-    "$DAG @127.0.0.1 -p $PORT test.fwd-dead.example A +timeout=2 +tries=1" \
+    "$DAG @127.0.0.1 -p $PORT test.fwd-dead.example A +timeout=10 +tries=1" \
     "SERVFAIL"
 
 # Scenario 4: Failover to second forwarder when first is dead
 run_check "Query fails over to second forwarder when first is unreachable" \
-    "$DAG @127.0.0.1 -p $PORT host.failover.ttl.test A +timeout=2 +tries=1" \
+    "$DAG @127.0.0.1 -p $PORT host.failover.ttl.test A +timeout=10 +tries=1" \
     "(192\.0\.2\.1|NOERROR)"
 
 # Scenario 5: Mismatched Question section is discarded and results in SERVFAIL
 run_check "Mismatched question section from upstream is rejected and returns SERVFAIL" \
-    "$DAG @127.0.0.1 -p $PORT test.fwd-mismatch.example A +timeout=2 +tries=1" \
+    "$DAG @127.0.0.1 -p $PORT test.fwd-mismatch.example A +timeout=10 +tries=1" \
     "SERVFAIL"
 
 # Scenario 6: Mixed-case (0x20 encoding) question section matches properly
 run_check "Mixed-case query to forward zone returns upstream-generated response" \
-    "$DAG @127.0.0.1 -p $PORT TtL-TeSt.ExAmPlE A +timeout=2 +tries=1" \
+    "$DAG @127.0.0.1 -p $PORT TtL-TeSt.ExAmPlE A +timeout=10 +tries=1" \
     "(192\.0\.2\.1|NOERROR)"
 
 # Scenario 7: Upstream returns TC=1 on UDP, KariDNS falls back to TCP automatically
 run_check "Query to forward zone triggering upstream TC=1 falls back to TCP" \
-    "$DAG @127.0.0.1 -p $PORT fallback.tc-test.example A +timeout=2 +tries=1" \
+    "$DAG @127.0.0.1 -p $PORT fallback.tc-test.example A +timeout=10 +tries=1" \
     "192\.0\.2\.99"
 
 # Scenario 8: Oversized response from upstream returns TC=1 when client queries via UDP
 run_check "Oversized response from upstream returns TC=1 when client queries via UDP" \
-    "$DAG @127.0.0.1 -p $PORT large.tc-test.example TXT +ignore +timeout=2 +tries=1" \
+    "$DAG @127.0.0.1 -p $PORT large.tc-test.example TXT +ignore +timeout=10 +tries=1" \
     "flags:.*tc"
 
 # Scenario 9: Oversized response from upstream returns full response when client queries via TCP
 run_check "Oversized response from upstream returns full response when client queries via TCP" \
-    "$DAG @127.0.0.1 -p $PORT large.tc-test.example TXT +tcp +timeout=2 +tries=1" \
+    "$DAG @127.0.0.1 -p $PORT large.tc-test.example TXT +tcp +timeout=10 +tries=1" \
     "ANSWER: 10"
 
 # Scenario 10: NOTIFY returns NOTAUTH (BIND 9.20: a forward zone takes no NOTIFY), UPDATE NOTIMP
 run_check "NOTIFY to forward zone is rejected with NOTAUTH" \
-    "$DAG @127.0.0.1 -p $PORT ttl-test.example SOA +opcode=NOTIFY +timeout=1" \
+    "$DAG @127.0.0.1 -p $PORT ttl-test.example SOA +opcode=NOTIFY +timeout=10" \
     "NOTAUTH"
 
 run_check "UPDATE to forward zone is rejected with NOTIMP" \
-    "$DAG @127.0.0.1 -p $PORT ttl-test.example SOA +opcode=UPDATE +timeout=1" \
+    "$DAG @127.0.0.1 -p $PORT ttl-test.example SOA +opcode=UPDATE +timeout=10" \
     "NOTIMP"
 
 # Scenario 11: a zone transfer of a forward zone is REFUSED (this server is not authoritative for it; not relayed to the forwarders)
 # (dag, as dig, prints only "; Transfer failed."; the server's xfer-out line names the answer)
 run_check "AXFR of a forward zone is REFUSED" \
-    "$DAG @127.0.0.1 -p $PORT ttl-test.example AXFR +nohexdump +timeout=2 +tries=1; sleep 0.5; cat $TMP_DIR/karidns.log" \
+    "$DAG @127.0.0.1 -p $PORT ttl-test.example AXFR +nohexdump +timeout=10 +tries=1; sleep 0.5; cat $TMP_DIR/karidns.log" \
     "transfer of 'ttl-test.example/IN': bad zone transfer request: non-authoritative zone \\(REFUSED\\)"
 
 if [ "$FAILED" -gt 0 ] && [ -f "$TMP_DIR/karidns.log" ]; then

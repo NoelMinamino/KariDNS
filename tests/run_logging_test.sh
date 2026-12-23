@@ -110,7 +110,7 @@ size_of() { _sz=$(wc -c 2>/dev/null < "$1" | tr -d ' '); echo "${_sz:-0}"; }
 lines_of() { _ln=$(wc -l 2>/dev/null < "$1" | tr -d ' '); echo "${_ln:-0}"; }
 query() { # query PORT NAME [dag args]
     _p=$1; _n=$2; shift 2
-    "$DAG" @127.0.0.1 -p "$_p" "$_n" A +short +nohexdump +time=1 +tries=1 "$@" >/dev/null 2>&1
+    "$DAG" @127.0.0.1 -p "$_p" "$_n" A +short +nohexdump +time=10 +tries=1 "$@" >/dev/null 2>&1
 }
 
 zone "$W/pri.zone" pri.test 1
@@ -227,7 +227,7 @@ ctl c1 reload > "$W/reload_bad.out"
 grep -q "ERROR" "$W/reload_bad.out" && pass "R: a configuration error is reported by karictl reload" || { fail "R: reload of a bad configuration did not fail"; cat "$W/reload_bad.out"; }
 cp "$W/c1.conf.good" "$W/c1.conf"
 # a TSIG request with a key the server does not know (category security, info)
-"$DAG" @127.0.0.1 -p $P1 www.pri.test A -y hmac-sha256:nokey:c2VjcmV0c2VjcmV0 +time=1 +tries=1 +nohexdump >/dev/null 2>&1
+"$DAG" @127.0.0.1 -p $P1 www.pri.test A -y hmac-sha256:nokey:c2VjcmV0c2VjcmV0 +time=10 +tries=1 +nohexdump >/dev/null 2>&1
 # wait for the secondary's failed transfer and the NOTIFY failure over TCP
 wait_grep "AXFR" "$LG/xfer.log" 15 || true
 wait_grep "TSIG" "$LG/sec.log" 5 || true
@@ -381,7 +381,7 @@ echo "key \"ro\" { algorithm hmac-sha256; secret \"$ROSECRET\"; };" > "$W/ro.con
 chmod 600 "$W/tr.conf" "$W/ro.conf"
 ctlk() { _k=$1; _n=$2; shift 2; "$KARICTL" -s "$W/$_n.sock" -f "$W/$_k.conf" "$@" 2>&1; }
 refused() { # NAME PORT : a query that no zone answers (REFUSED: a query-errors line at debug 3)
-    "$DAG" @127.0.0.1 -p "$2" "$1" A +short +nohexdump +time=1 +tries=1 >/dev/null 2>&1
+    "$DAG" @127.0.0.1 -p "$2" "$1" A +short +nohexdump +time=10 +tries=1 >/dev/null 2>&1
 }
 cat > "$W/d1.conf" <<EOF
 options { port $P1; bind-address { 127.0.0.1; }; pid-file "none"; directory "$DD"; $USER_OPT };

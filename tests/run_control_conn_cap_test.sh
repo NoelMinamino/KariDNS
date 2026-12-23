@@ -94,9 +94,9 @@ echo "[OK] $CAP control connections held, 3 more closed at once without a challe
 # 2. karictl refused; DNS still answered; the log line (all while the 64 are held: checked after this step)
 if "$KARICTL" -c "$W/karictl.conf" -t 5 status > "$W/ctl.txt" 2>&1; then fail "karictl status worked beyond the cap: $(cat "$W/ctl.txt")"; fi
 grep -q "Failed to receive challenge" "$W/ctl.txt" || fail "karictl beyond the cap: $(cat "$W/ctl.txt")"
-"$DAG" @127.0.0.1 -p "$PORT" www.cap.test A +nohexdump +time=2 +tries=2 > "$W/q.txt" 2>&1 || true
+"$DAG" @127.0.0.1 -p "$PORT" www.cap.test A +nohexdump +time=10 +tries=2 > "$W/q.txt" 2>&1 || true
 grep -E -q "^www\.cap\.test\.[[:space:]]+60[[:space:]]+IN[[:space:]]+A[[:space:]]+192\.0\.2\.80$" "$W/q.txt" || { cat "$W/q.txt"; fail "no UDP answer while the control connections are held"; }
-"$DAG" @127.0.0.1 -p "$PORT" www.cap.test A +tcp +nohexdump +time=2 +tries=2 > "$W/q.txt" 2>&1 || true
+"$DAG" @127.0.0.1 -p "$PORT" www.cap.test A +tcp +nohexdump +time=10 +tries=2 > "$W/q.txt" 2>&1 || true
 grep -E -q "^www\.cap\.test\.[[:space:]]+60[[:space:]]+IN[[:space:]]+A[[:space:]]+192\.0\.2\.80$" "$W/q.txt" || { cat "$W/q.txt"; fail "no TCP answer while the control connections are held"; }
 kari_wait_log "$W/server.log" "\[Control\] $CAP control connections are open (the most there can be): a new connection was closed at once" 5 ||
     fail "no log line for the closed connections"

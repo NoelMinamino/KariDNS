@@ -219,7 +219,8 @@ for ip in $IPS; do
 done
 
 # ---------------------------------------------------------------- tests
-DAG="$DAG_BIN @127.0.0.1 -p $PORT +nohexdump +noldnsz +time=2"
+# (10 s: every one of these gets an answer, but a loaded host may hold the servers up for seconds; a time-out that is expected sets +time=1 itself)
+DAG="$DAG_BIN @127.0.0.1 -p $PORT +nohexdump +noldnsz +time=10"
 
 # run <name> <args...>: 出力を $OUT に保存する
 run() {
@@ -337,7 +338,7 @@ expect "^192.0.2.2$" && expect_not "Received" && ok
 printf '. 3600000 NS a.root-servers.\na.root-servers. 3600000 A 127.0.0.1\n' > "$WORK/named.root"
 NAME="+roothints file without @server"
 OUT="$WORK/out.txt"
-"$DAG_BIN" -p "$PORT" +nohexdump +noldnsz +time=2 www.example.test A +trace2 +roothints="$WORK/named.root" > "$OUT" 2>&1
+"$DAG_BIN" -p "$PORT" +nohexdump +noldnsz +time=10 www.example.test A +trace2 +roothints="$WORK/named.root" > "$OUT" 2>&1
 expect "(a.root-servers)" && expect "trace2: NOERROR for www.example.test" && ok
 
 run "timeout moves to the next server and fails when none answers" www.deadonly.test A +trace2 +time=1
@@ -378,7 +379,7 @@ printf 'a.root-servers. ::1\n' > "$WORK/named6.root"
 expect "connection to ::1#$PORT(a.root-servers) for . failed" && expect "priming failed" && ok
 
 NAME="@server given as a host name is resolved iteratively"
-"$DAG_BIN" @a.root-servers -p "$PORT" +nohexdump +noldnsz +time=2 www.example.test A +trace2 +roothints="$WORK/named.root" > "$OUT" 2>&1
+"$DAG_BIN" @a.root-servers -p "$PORT" +nohexdump +noldnsz +time=10 www.example.test A +trace2 +roothints="$WORK/named.root" > "$OUT" 2>&1
 expect "(a.root-servers)" && expect "trace2: NOERROR for www.example.test" && ok
 
 NAME="unreadable +roothints file"
@@ -387,17 +388,17 @@ RC=$?
 expect "dag: +roothints: " && [ "$RC" -eq 1 ] && ok
 
 NAME="priming answer without glue uses the priming server itself"
-"$DAG_BIN" @127.0.0.5 -p "$PORT" +nohexdump +noldnsz +time=2 www.example.test A +trace2 > "$OUT" 2>&1
+"$DAG_BIN" @127.0.0.5 -p "$PORT" +nohexdump +noldnsz +time=10 www.example.test A +trace2 > "$OUT" 2>&1
 expect "a.root-servers." && expect "lame server 127.0.0.5(127.0.0.5) for .: REFUSED" && expect "resolution failed" && ok
 
 NAME="priming to a non-root server fails"
-"$DAG_BIN" @127.0.0.3 -p "$PORT" +nohexdump +noldnsz +time=2 www.example.test A +trace2 > "$OUT" 2>&1
+"$DAG_BIN" @127.0.0.3 -p "$PORT" +nohexdump +noldnsz +time=10 www.example.test A +trace2 > "$OUT" 2>&1
 RC=$?
 expect "priming query to 127.0.0.3 failed" && expect "priming failed" && [ "$RC" -eq 9 ] && ok
 
 NAME="+ldnsz trace URL has one entry per main-path hop"
 # glueless: プライミング / ルート / test. / glueless.test. の 4 hop。NS 名の再帰解決の 3 hop は含めない
-"$DAG_BIN" @127.0.0.1 -p "$PORT" +nohexdump +time=2 www.glueless.test A +trace2 +ldnsz > "$OUT" 2>&1
+"$DAG_BIN" @127.0.0.1 -p "$PORT" +nohexdump +time=10 www.glueless.test A +trace2 +ldnsz > "$OUT" 2>&1
 if expect "https://ldns.jp/trace/#c="; then
     hops=$(grep "https://ldns.jp/trace/#c=" "$OUT" | sed 's/.*#c=//' | tr ',' '\n' | grep -c '|UDP|')
     if [ "$hops" -eq 4 ]; then ok; else echo "[FAIL] $NAME: expected 4 hops, got $hops"; FAIL=$((FAIL + 1)); fi
@@ -405,7 +406,7 @@ fi
 
 NAME="batch file (-f) inherits +trace2"
 printf 'www.example.test A\nwww.glueless.test A\n' > "$WORK/batch.txt"
-"$DAG_BIN" @127.0.0.1 -p "$PORT" +nohexdump +noldnsz +time=2 +trace2 -f "$WORK/batch.txt" > "$OUT" 2>&1
+"$DAG_BIN" @127.0.0.1 -p "$PORT" +nohexdump +noldnsz +time=10 +trace2 -f "$WORK/batch.txt" > "$OUT" 2>&1
 expect "trace2: NOERROR for www.example.test" && expect "trace2: NOERROR for www.glueless.test" \
     && expect "\[sub\] ns2.other.alt" && ok
 

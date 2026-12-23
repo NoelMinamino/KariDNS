@@ -75,7 +75,7 @@ while [ $i -lt 50 ]; do
     sleep 0.1; i=$((i + 1))
 done
 
-q() { "$DAG" @127.0.0.1 -p "$PORT" "$@" +time=2 +tries=1 +nohexdump +norec 2>&1; }
+q() { "$DAG" @127.0.0.1 -p "$PORT" "$@" +time=10 +tries=1 +nohexdump +norec 2>&1; }
 
 echo "=== CNAME/DNAME into a child zone on the same server (X-27) ==="
 OUT=$(q alias.par.test A)

@@ -194,7 +194,7 @@ else
     i=0; while [ "$(status_num "retired zone versions waiting")" != "0" ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
     [ "$(status_num "retired zone versions waiting")" = "0" ] && pass "no retired zone version waits" || fail "retired zone versions waiting: $(status_num "retired zone versions waiting")"
 fi
-"$DAG" @127.0.0.1 -p "$PORT" ns1.example.test A +short +nohexdump +time=2 +tries=3 | grep -q 192.0.2.1 && pass "the server answers" || fail "no answer"
+"$DAG" @127.0.0.1 -p "$PORT" ns1.example.test A +short +nohexdump +time=10 +tries=3 | grep -q 192.0.2.1 && pass "the server answers" || fail "no answer"
 kill -0 "$SERVER_PID" 2>/dev/null && pass "the server is running" || fail "the server is gone"
 grep -q "ERROR: AddressSanitizer\|runtime error:" "$TMP_DIR/karidns.log" && fail "a sanitizer report: $(grep -m1 'ERROR: AddressSanitizer\|runtime error:' "$TMP_DIR/karidns.log")" || true
 

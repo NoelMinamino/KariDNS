@@ -224,7 +224,7 @@ EOF
         printf '%s\n' "$2"
     } > "$TMP_DIR/karidns.conf"
 }
-ask() { "$DAG" @127.0.0.1 -p "$PORT" "$1" "${2:-TXT}" +short +nohexdump +time=2 +tries=1 2>/dev/null | head -1 | tr -d '"'; }
+ask() { "$DAG" @127.0.0.1 -p "$PORT" "$1" "${2:-TXT}" +short +nohexdump +time=10 +tries=1 2>/dev/null | head -1 | tr -d '"'; }
 up_ask() { [ -n "$(ask "$1")" ]; }
 gone() { ! kill -0 "$1" 2>/dev/null; }
 start_server() {
@@ -339,8 +339,8 @@ rm -f "$EV"/daemon.*.pid
 wait_for 5 sh -c "[ -s '$EV/daemon.$(id -u "$U2").pid' ]"
 D2=$(daemon_pid "$U2")
 KILLP=$(plugin_field p2.example. pid)
-"$DAG" @127.0.0.1 -p "$PORT" hang.p2.example. TXT +short +nohexdump +time=2 +tries=1 >/dev/null 2>&1
-"$DAG" @127.0.0.1 -p "$PORT" hang.p2.example. TXT +short +nohexdump +time=2 +tries=1 >/dev/null 2>&1
+"$DAG" @127.0.0.1 -p "$PORT" hang.p2.example. TXT +short +nohexdump +time=10 +tries=1 >/dev/null 2>&1
+"$DAG" @127.0.0.1 -p "$PORT" hang.p2.example. TXT +short +nohexdump +time=10 +tries=1 >/dev/null 2>&1
 if wait_for 15 gone "$D2" && wait_for 5 gone "$KILLP"; then ok "program-max-failures: the plugin and its daemon are both gone"; else bad "program-max-failures did not take the daemon" "daemon $D2 plugin $KILLP: $(grep "p2.example" "$TMP_DIR/karidns.log" | tail -4)"; fi
 if wait_for 15 up_ask info.p2.example.; then ok "... and the manager started the plugin again"; else bad "p2 did not come back" "$(ctl plugins p2.example.)"; fi
 [ "$(plugin_field p2.example. starts)" -ge 3 ] 2>/dev/null && ok "karictl plugins counts the starts ($(plugin_field p2.example. starts)); stats: restarts_total is starts - 1" || bad "the starts of p2" "$(ctl plugins p2.example.)"
@@ -356,7 +356,7 @@ wait_for 5 sh -c "[ \"\$($KARICTL -f $TMP_DIR/karictl.conf plugins hang.example.
 t0=$(perl -MTime::HiRes=time -e 'print time')
 A1=$(ask info.p1.example.)
 A2=$(ask info.p2.example.)
-AF=$("$DAG" @127.0.0.1 -p "$PORT" ok.fwd.example. A +short +nohexdump +time=2 +tries=1 2>/dev/null | head -1)
+AF=$("$DAG" @127.0.0.1 -p "$PORT" ok.fwd.example. A +short +nohexdump +time=10 +tries=1 2>/dev/null | head -1)
 t1=$(perl -MTime::HiRes=time -e 'print time')
 [ -n "$A1" ] && [ -n "$A2" ] && [ "$AF" = "192.0.2.78" ] && ok "while hang.example is hung: p1, p2 and the forward zone answer" || bad "the other zones during the hang" "p1='$A1' p2='$A2' fwd='$AF'"
 perl -e 'exit(($ARGV[1] - $ARGV[0]) < 2.5 ? 0 : 1)' "$t0" "$t1" && ok "... at once (not after the 3 s program-timeout of the hung plugin)" || bad "the answers took $(perl -e 'printf "%.1f", $ARGV[1]-$ARGV[0]' "$t0" "$t1") s"

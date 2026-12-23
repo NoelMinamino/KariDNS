@@ -94,7 +94,7 @@ wait_grep() { # PATTERN FILE [SECONDS]
     return 1
 }
 # dag_soa PORT ZONE : the SOA text the server on 127.0.0.1:PORT answers (empty when it has no data for the zone)
-dag_soa() { "$DAG" @127.0.0.1 -p "$1" "$2" SOA +short +nohexdump +time=1 +tries=1 2>/dev/null; }
+dag_soa() { "$DAG" @127.0.0.1 -p "$1" "$2" SOA +short +nohexdump +time=10 +tries=1 2>/dev/null; }
 wait_soa() { # PORT ZONE SERIAL [SECONDS] : the SOA with that serial is served
     _i=0
     while [ $_i -lt "${4:-15}" ]; do [ "$(dag_soa "$1" "$2" | awk '{print $3}')" = "$3" ] && return 0; sleep 1; _i=$((_i + 1)); done

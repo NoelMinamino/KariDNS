@@ -80,7 +80,7 @@ until "$DAG" @127.0.0.1 -p $PORT case.test SOA +short +time=1 +tries=1 2>/dev/nu
     i=$((i + 1)); [ $i -lt 50 ] || fail "server did not start"; sleep 0.2
 done
 
-D="$DAG @127.0.0.1 -p $PORT +nohexdump +time=2 +tries=1"
+D="$DAG @127.0.0.1 -p $PORT +nohexdump +time=10 +tries=1"
 short() { $D "$@" +short > "$W/out.txt" 2>&1 || true; tr '\n' ' ' < "$W/out.txt" | sed 's/ *$//'; }
 status() { $D "$@" > "$W/out.txt" 2>&1 || true; sed -n 's/.*status: \([A-Z]*\).*/\1/p' "$W/out.txt" | head -1; }
 

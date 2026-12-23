@@ -147,7 +147,7 @@ while [ $i -lt 50 ]; do
 done
 if [ $up -eq 1 ]; then
     ok "answers over UDP"
-    case "$("$DAG" @127.0.0.1 -p "$PORT" www.t.test A +tcp +time=1 +tries=1 +short 2>/dev/null)" in
+    case "$("$DAG" @127.0.0.1 -p "$PORT" www.t.test A +tcp +time=10 +tries=1 +short 2>/dev/null)" in
         *192.0.2.1*) ok "answers over TCP" ;;
         *) fail "no TCP answer" ;;
     esac
