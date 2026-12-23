@@ -70,7 +70,7 @@ Each of the five tables holds at most `-k` keys (default 10000; qname keys take 
 : Read a Frame Streams file. `-` is standard input.
 
 `-z names`
-: Comma-separated zone names (`example.test,example.org`). May be given more than once. Names are written without escapes; `.` is the root zone.
+: Comma-separated zone names (`example.test,example.org`). May be given more than once. Names are written as in a zone file, with the escapes `\.`, `\\` and `\DDD` (RFC 1035 5.1) that the summaries use; `.` is the root zone.
 
 `-Z file`
 : Zone names, one per line; `#` starts a comment.

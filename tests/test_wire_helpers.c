@@ -149,7 +149,7 @@ static void test_serialize_exact_fit_base64(void) {
 static void test_serialize_nsec3_hash_length(void) {
     printf("[TEST] serialize_dns_record: NSEC3 next hashed owner name of no octet is refused (RFC 5155 3.1.6)...\n");
     static const struct { const char *next; int ok; size_t hlen; } t[] = {
-        { "0", 0, 0 }, { "", 0, 0 }, { "00", 1, 1 }, { "2T7B4G4VSA5SMI47K61MV5BV1A22BOJR", 1, 20 },
+        { "0", 0, 0 }, { "", 0, 0 }, { "00", 1, 1 }, { "000", 0, 0 }, { "000000", 0, 0 }, { "2T7B4G4VSA5SMI47K61MV5BV1A22BOJR", 1, 20 },
     };
     for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
         dns_record_t rec;
@@ -1279,6 +1279,38 @@ static void test_parse_u8_and_u16_validation(void) {
         CHECK(dns_base32hex_encode(h20, 20, b32, sizeof(b32)) == 32 && strlen(b32) == 7);   /* cut off, and the caller can tell */
         char b32full[40];
         CHECK(dns_base32hex_encode(h20, 20, b32full, sizeof(b32full)) == 32 && strlen(b32full) == 32);
+    }
+    {   /* 0.8 R5: the decoder of the next hash of NSEC3, of its owner label and of the zone verifier */
+        static const uint8_t oct[7] = { 0x00, 0x44, 0x32, 0x14, 0xC7, 0x42, 0x94 };   /* the digits 0 to 8, A, A, 0: 60 bits, the last four are 0 */
+        uint8_t o[8];
+        CHECK(dns_base32hex_decode("012345678AA0", 12, o, sizeof(o)) == 7 && memcmp(o, oct, 7) == 0);
+        CHECK(dns_base32hex_decode("012345678aa0", 12, o, 7) == 7 && dns_base32hex_decode("012345678AA0", 12, o, 6) == (size_t)-1);
+        CHECK(dns_base32hex_decode("", 0, o, 0) == 0);
+        CHECK(dns_base32hex_decode("VS", 2, o, 1) == 1 && o[0] == 0xFF);
+        CHECK(dns_base32hex_decode("VV", 2, o, 1) == (size_t)-1);                     /* RFC 4648 3.5: the bits past the octet are not 0 */
+        CHECK(dns_base32hex_decode("0W", 2, o, 1) == (size_t)-1 && dns_base32hex_decode("0\0", 2, o, 1) == (size_t)-1 && dns_base32hex_decode("0=", 2, o, 1) == (size_t)-1);
+        for (size_t n = 0; n <= 16; n++) {   /* RFC 4648 6: no number of octets is written in 1, 3 or 6 digits past a group of 8 */
+            uint8_t b[16];
+            CHECK(dns_base32hex_decode("0000000000000000", n, b, sizeof(b)) == ((n % 8 == 1 || n % 8 == 3 || n % 8 == 6) ? (size_t)-1 : n * 5 / 8));
+        }
+        for (size_t n = 0; n <= 39; n++) {
+            uint8_t in[39] = { 0 }, back[39];
+            char t[80];
+            for (size_t i = 0; i < n; i++) in[i] = (uint8_t)(i * 37 + n);
+            size_t l = dns_base32hex_encode(in, n, t, sizeof(t));
+            CHECK(dns_base32hex_decode(t, l, back, sizeof(back)) == n && memcmp(in, back, n) == 0);
+        }
+    }
+    {   /* 0.8 R5: the one parser of a whole decimal number */
+        uint64_t v = 7;
+        CHECK(!dns_parse_uint(NULL, 9, &v) && !dns_parse_uint("", 9, &v) && !dns_parse_uint(" 5", 9, &v) && !dns_parse_uint("+5", 9, &v) && !dns_parse_uint("-1", UINT64_MAX, &v));
+        CHECK(!dns_parse_uint("5 ", 9, &v) && !dns_parse_uint("0x5", 9, &v) && !dns_parse_uint("10", 9, &v) && !dns_parse_uint("8", 7, &v) && v == 7);   /* (a refused text leaves *out) */
+        CHECK(dns_parse_uint("9", 9, &v) && v == 9 && dns_parse_uint("0", 0, &v) && v == 0 && !dns_parse_uint("1", 0, &v));
+        CHECK(dns_parse_uint("00000000000000000000000012", 12, &v) && v == 12);
+        CHECK(dns_parse_uint("18446744073709551615", UINT64_MAX, &v) && v == UINT64_MAX);
+        CHECK(!dns_parse_uint("18446744073709551616", UINT64_MAX, &v) && !dns_parse_uint("99999999999999999999999", UINT64_MAX, &v));
+        uint32_t w = 0;
+        CHECK(parse_u32("4294967295", &w) && w == UINT32_MAX && !parse_u32("4294967296", &w) && !parse_u32("+1", &w) && !parse_u32("", &w) && parse_u32("1", NULL));
     }
     CHECK(!parse_u8(NULL, &u8_val));
 

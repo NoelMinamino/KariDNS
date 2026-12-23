@@ -44,6 +44,7 @@
 #include "dns_config_parser.h"
 #include "dns_db_driver.h"
 #include "dns_diag.h"
+#include "dns_json.h"
 #include "dns_utils.h"
 #include "dns_log.h"
 #undef syslog   /* (for klog_nosyslog_from_env(); this file calls no syslog() itself) */
@@ -579,7 +580,7 @@ static void kz_signer_json(const zi_result_t *res, int status, bool dry_run) {
     if (!dns_diag_json_enabled()) return;
     char zone[2 * DNS_NAME_TEXT_SIZE], body[1600];
     int n = 0;                                          /* snprintf: what was written, or what would have been (a document cut short is not JSON) */
-    dns_diag_json_escape(zone, sizeof(zone), res->zone, strlen(res->zone));
+    dns_json_escape(zone, sizeof(zone), res->zone, strlen(res->zone));
     if (status == ZI_CHANGED) {
         n = snprintf(body, sizeof(body), "{ \"zone\": \"%s\", \"changed\": true, \"committed\": false }", zone);
     } else if (status == ZI_BUSY) {
@@ -790,7 +791,7 @@ static void kz_jb_str(kz_jb_t *b, const char *s, size_t n) {
         b->oom = true;
         return;
     }
-    dns_diag_json_escape(tmp, cap, s, n);
+    dns_json_escape(tmp, cap, s, n);
     kz_jb_add(b, "\"");
     if (!b->oom) {
         size_t l = strlen(tmp);

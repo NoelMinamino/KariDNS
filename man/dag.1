@@ -286,7 +286,14 @@ switches to 853.
 \fB+tls\-ca[=file]\fR
 Enable TLS server certificate verification. If a PEM \fBfile\fR is specified,
 certificate authorities are loaded from it; otherwise, the system default trust
-store is used. \fB+notls\-ca\fR disables certificate validation.
+store is used. \fB+notls\-ca\fR disables certificate validation. The certificate
+must carry the name of the server (\fB+tls\-hostname\fR) or its address: with
+\fB+tls\fR in its subjectAltName (RFC 8310 \[u00A7]8.1; the Subject is not
+looked at), with \fB+https\fR the Common Name of the Subject counts when it has
+no DNS name there, both as in \fBdig\fR 9.20. Without \fB+tls\-hostname\fR the
+address of the server must be in the certificate; \fBdig\fR 9.20 compares
+neither a name nor the address then, so it accepts any certificate of a trusted
+CA.
 .TP 8
 \fB+tls\-certfile=file\fR, \fB+tls\-keyfile=file\fR
 Set client certificate chain and private key in PEM format for mutual TLS (mTLS)

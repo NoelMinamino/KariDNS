@@ -92,11 +92,6 @@ int dns_diag_json_finish(FILE *fp, int status);
 /* Free what JSON mode keeps and leave JSON mode (tests; karicheck lets the process end) */
 void dns_diag_json_reset(void);
 
-/* JSON string content for in[0..n): '"' and '\\' escaped, every byte below 0x20 and 0x7F as \u00XX, a byte that is not part of a valid
- * UTF-8 sequence replaced by U+FFFD.  The result goes to out like snprintf(): at most cap - 1 bytes and a NUL; returns the length the full
- * result has. */
-size_t dns_diag_json_escape(char *out, size_t cap, const char *in, size_t n);
-
 /* ---- test builds only (-DKARIDNS_DIAG_CODELOG: karicheck-codelog, the unit tests): append the code of every message to a file.  The shipped
  * binaries have no such function and read no environment variable for it. ---- */
 #ifdef KARIDNS_DIAG_CODELOG
