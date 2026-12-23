@@ -4,6 +4,7 @@
 import os from 'node:os';
 import { canonicalIp } from './ip.js';
 import { parseAllow } from './ssrf.js';
+import { pathsOf } from './paths.js';
 import { parseBool, parseDuration, parseInt1, parseEnum, parseAbsPath, parseSchema, parseLog, readConfigFile } from '../../node/lib/conf.js';
 
 const parseListen = (v) => {
@@ -89,6 +90,7 @@ const parseWebhookQueue = (v) => {
 };
 
 const GLOBAL_KEYS = {
+  mode: parseEnum('database', 'stateless'),
   listen: parseListen,
   'tls-cert': parseAbsPath,
   'tls-key': parseAbsPath,
@@ -120,6 +122,9 @@ const GLOBAL_KEYS = {
   'webhook-allow': parseAllow,
   'webhook-allow-http': parseBool,
   'webhook-queue': parseWebhookQueue,
+  'seal-key-file': parseAbsPath,
+  'karidns-ctrl': parseAbsPath,
+  'ctrl-state-dir': parseAbsPath,
   ui: parseBool,
   'ldns-link': parseBool,
   'ldns-resolver': parseEnum('google', 'cloudflare', 'iij', 'alidns'),
@@ -154,8 +159,10 @@ const parseClientId = (v) => {
 };
 const OIDC_KEYS = { issuer: parseIssuer, 'client-id': parseClientId, 'client-secret-file': parseAbsPath, scopes: parseScopes, label: parseLabel, mfa: parseEnum('totp', 'idp') };
 
-export function defaults() {
+// paths: where the packages of this system put things (paths.js); the tests give another system's
+export function defaults(paths = pathsOf()) {
   return {
+    mode: 'database',
     listen: undefined,
     'tls-cert': undefined,
     'tls-key': undefined,
@@ -166,16 +173,16 @@ export function defaults() {
     'check-conninfo-file': undefined,
     'sqlite-file': undefined,
     'auth-file': undefined,
-    'karidns-zone': '/usr/local/bin/karidns-zone',
-    karicheck: '/usr/local/bin/karicheck',
-    karictl: '/usr/local/bin/karictl',
+    'karidns-zone': `${paths.bin}/karidns-zone`,
+    karicheck: `${paths.bin}/karicheck`,
+    karictl: `${paths.bin}/karictl`,
     'karictl-config': undefined,
     workers: Math.max(1, Math.min(4, os.cpus().length)),
     'reload-after-change': false,
     'require-totp': 'global',
     'session-idle': 1800,
     'session-max': 12 * 3600,
-    'totp-key-file': '/var/db/karidns-webadmin/totp.key',
+    'totp-key-file': `${paths.state}/totp.key`,
     'rate-login': 5,
     'rate-api': 20,
     'rate-write': 2,
@@ -187,6 +194,9 @@ export function defaults() {
     'webhook-allow': [],
     'webhook-allow-http': false,
     'webhook-queue': 1000,
+    'seal-key-file': `${paths.state}/seal.key`,
+    'karidns-ctrl': `${paths.bin}/karidns-ctrl`,
+    'ctrl-state-dir': `${paths.state}/ctrl`,
     ui: true,
     'ldns-link': true,
     'ldns-resolver': 'google',
@@ -197,8 +207,8 @@ export function defaults() {
 
 // text -> { settings, datasets: Map(name -> { schema, views }), oidc: Map(name -> { issuer, client-id, client-secret-file, scopes, label, mfa }) }; throws Error("line N: ...")
 // on the first mistake.  validate() checks what the whole must satisfy.
-export function parseConfig(text) {
-  const settings = defaults();
+export function parseConfig(text, paths) {
+  const settings = defaults(paths);
   const datasets = new Map();
   const oidc = new Map();
   let section = null;
@@ -271,6 +281,8 @@ export function proxyWarning(s) {
     + `set trusted-proxy = ${host === null ? 'local' : host === 'localhost' ? '127.0.0.1' : host}`;
 }
 
+const DATABASE_KEYS = ['database', 'api-conninfo-file', 'check-conninfo-file', 'sqlite-file', 'auth-file', 'karictl-config', 'reload-after-change', 'webhook-allow', 'webhook-allow-http'];
+
 // -> the list of problems (empty when fine)
 export function validate(cfg) {
   const s = cfg.settings;
@@ -289,6 +301,13 @@ export function validate(cfg) {
   if (s['public-origin']) {
     const u = new URL(s['public-origin']);
     if (u.protocol === 'http:' && !isLoopbackHost(u.hostname)) problems.push('public-origin must be an https origin (http is only for localhost)');
+  }
+  if (s.mode === 'stateless') {
+    // (0.8: no database and nothing of one.  A setting that would do nothing is a mistake to tell: the operator may believe the zones are edited here)
+    for (const k of DATABASE_KEYS) if (s[k] !== undefined && s[k] !== false && s[k]?.length !== 0) problems.push(`'${k}' is for a service with a database, and mode = stateless has none`);
+    if (cfg.datasets.size) problems.push('mode = stateless has no [dataset] sections');
+    if (cfg.oidc?.size) problems.push('mode = stateless has no [oidc] sections: an operator signs in with the sealed operator file');
+    return problems;
   }
   if (!s.database) problems.push("'database' is not set (pg or sqlite3)");
   else if (s.database === 'pg') {
@@ -321,7 +340,7 @@ export function validate(cfg) {
 // SIGHUP keeps them as they are running and names those the file changed (gemini audit F-41): taking a new tool path or database file without the checks of the
 // start (setup.js inspect) would run what nobody checked, and the open database would no longer be the one the settings name.
 export const RESTART_KEYS = ['listen', 'database', 'api-conninfo-file', 'check-conninfo-file', 'sqlite-file', 'auth-file', 'karidns-zone', 'karicheck', 'karictl',
-  'karictl-config', 'workers', 'totp-key-file', 'ui', 'ui-dir', 'log'];
+  'karictl-config', 'workers', 'totp-key-file', 'ui', 'ui-dir', 'log', 'mode', 'seal-key-file', 'karidns-ctrl', 'ctrl-state-dir'];
 
 // (running, next) -> { config: next with RESTART_KEYS and the datasets of running, changed: [the keys, and 'datasets', that the file changed] }
 export function keepRestartKeys(running, next) {

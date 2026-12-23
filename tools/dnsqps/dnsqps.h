@@ -20,6 +20,7 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <stdatomic.h>
+#include "dns_utils.h"
 #include "dq_agent.h"
 #include "dq_hist.h"
 #include "dq_plat.h"
@@ -37,10 +38,6 @@
 #define DQ_IDLE_MIN_US 50
 #define DQ_MAXBATCH  1024
 #define DQ_NRCODE    18     /* RCODE 0-15, 16 = an extended RCODE, 17 = no valid header */
-
-/* from dns_utils.c (its header is not included: it pulls in POSIX-only headers) */
-uint16_t get_type_code(const char *type_str);
-const char *dns_rcode_name(unsigned rcode);
 
 /* ---------------------------------------------------------------- query options (dig-style) */
 typedef struct {

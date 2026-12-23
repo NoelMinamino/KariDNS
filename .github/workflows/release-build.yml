@@ -136,6 +136,7 @@ jobs:
             ./packaging/freebsd/build_pkg.sh --db both "$TAG_VER" ./dist-db
             sh packaging/freebsd/build_signer_pkg.sh "$TAG_VER" ./dist-db
             sh packaging/freebsd/build_webadmin_pkg.sh "$TAG_VER" ./dist-db
+            sh packaging/freebsd/build_tools_pkg.sh --db both "$TAG_VER" ./dist-db
             ls -l dist-db
 
             echo "::group::🧪 [Verification] Test installing the database packages on ${{ matrix.release }}"
@@ -192,6 +193,17 @@ jobs:
             pw usershow karidns-webadmin > /dev/null
             /usr/local/sbin/karidns-webadmin --version
             pkg delete -y karidns-webadmin karidns-sqlite3
+            # karidns-tools: karidns-zone and karicheck alone, for a WebAdmin host without the server; no server package goes with it (the same files)
+            pkg add dist-db/karidns-tools-[0-9]*.pkg
+            pkg add dist-db/karidns-webadmin-[0-9]*.pkg
+            /usr/local/bin/karidns-zone --version
+            /usr/local/bin/karicheck --version
+            for b in karidns-zone karicheck; do
+              if ldd "/usr/local/bin/$b" | grep -E 'lib(crypto|ssl)[.]so' | grep -q '/usr/local/'; then echo "::error::karidns-tools: $b links the ports OpenSSL"; exit 1; fi
+            done
+            if pkg add dist-db/karidns-sqlite3-[0-9]*.pkg; then echo "::error::karidns-sqlite3 was installed beside karidns-tools"; exit 1; fi
+            if pkg info -e karidns-sqlite3; then echo "::error::karidns-sqlite3 is registered beside karidns-tools"; exit 1; fi
+            pkg delete -y karidns-webadmin karidns-tools
             echo "::endgroup::"
 
       - name: Upload FreeBSD ${{ matrix.release }} Database Package Artifacts
@@ -295,6 +307,48 @@ jobs:
         with:
           name: linux-packages-${{ matrix.arch }}
           path: dist/dag*
+
+  # karidns-tools and karidns-webadmin for Ubuntu 24.04 (docs/distribution.md 3.4): built on that release (the libraries of the package are its), amd64 and arm64 each on
+  # a native runner, then installed, started by systemd and used in a fresh container (tests/run_webadmin_deb_test.sh)
+  build-and-test-webadmin-linux:
+    name: Build & Test WebAdmin Packages (DEB, Ubuntu 24.04) ${{ matrix.arch }}
+    needs: version-check
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Install the build dependencies
+        run: sh .github/scripts/apt-install.sh libssl-dev zlib1g-dev libidn2-dev libsqlite3-dev libpq-dev dpkg-dev
+
+      - name: Set up Node.js 22 (the oldest the packages take)
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      - name: Build the packages
+        run: |
+          TAG_VER="${{ env.RELEASE_VER }}"; TAG_VER="${TAG_VER#v}"   # a tag v0.6.0 is the number 0.6.0
+          JOBS=$(nproc) sh packaging/linux/build_webadmin_deb.sh "$TAG_VER" ./dist
+          test -f "dist/karidns-tools_${TAG_VER}_${{ matrix.arch }}.deb"
+          test -f "dist/karidns-webadmin_${TAG_VER}_${{ matrix.arch }}.deb"
+
+      - name: Install, start, log in, upgrade, remove and purge in a fresh Ubuntu container with systemd
+        run: KARIDNS_TEST_REQUIRE=1 sh tests/run_webadmin_deb_container.sh ./dist
+
+      - name: Upload the WebAdmin Packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: webadmin-linux-packages-${{ matrix.arch }}
+          path: dist/karidns-*.deb
 
   build-and-test-macos:
     name: Build & Test macOS (${{ matrix.os }}) Package (DMG, tar.gz)

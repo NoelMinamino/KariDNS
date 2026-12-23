@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { getEventListeners } from 'node:events';
 import { runChild, childEnv, ENV, clip } from '../lib/run.js';
 
 const NODE = process.execPath;
@@ -46,6 +48,23 @@ test('a child that runs too long is killed', async () => {
   assert.equal(r.timedOut, true);
   assert.ok(Date.now() - t0 < 10000);
   assert.ok(r.code !== 0);
+});
+
+test('a signal kills the child, and the promise waits for its end; one that is aborted already starts nothing', async () => {
+  const stop = new AbortController();
+  let pid;
+  const spawnFn = (...a) => { const c = spawn(...a); pid = c.pid; return c; };
+  const p = runChild(NODE, ['-e', 'console.log("up"); setTimeout(() => {}, 60000)'], { signal: stop.signal, timeoutMs: 30000, spawnFn });
+  setTimeout(() => stop.abort(), 300);
+  const r = await p;
+  assert.deepEqual([r.aborted, r.timedOut, r.code === 0], [true, false, false]);
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }, 'the child is gone when the promise is resolved');
+  const n = await runChild(NODE, ['-e', ''], { signal: stop.signal, spawnFn: () => assert.fail('started') });
+  assert.deepEqual([n.aborted, n.code, n.spawnError], [true, null, null]);
+  // (a signal that is never used changes nothing, and nothing stays behind on it)
+  const quiet = new AbortController();
+  assert.equal((await runChild(NODE, ['-e', 'process.exit(3)'], { signal: quiet.signal })).code, 3);
+  assert.equal(getEventListeners(quiet.signal, 'abort').length, 0);
 });
 
 test('a child that writes too much is killed and the output is cut', async () => {

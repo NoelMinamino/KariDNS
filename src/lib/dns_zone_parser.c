@@ -3245,24 +3245,6 @@ static void nsec3_hex_fmt(const uint8_t *b, uint8_t n, char *out) {
   out[n * 2] = '\0';
 }
 
-static size_t nsec3_b32hex_fmt(const uint8_t *b, uint8_t n, char *out, size_t cap) {
-  static const char a[] = "0123456789ABCDEFGHIJKLMNOPQRSTUV";
-  size_t pos = 0;
-  unsigned acc = 0;
-  int bits = 0;
-  for (uint8_t i = 0; i < n; i++) {
-    acc = (acc << 8) | b[i];
-    bits += 8;
-    while (bits >= 5) {
-      bits -= 5;
-      if (pos + 1 < cap) out[pos++] = a[(acc >> bits) & 0x1f];
-    }
-  }
-  if (bits > 0 && pos + 1 < cap) out[pos++] = a[(acc << (5 - bits)) & 0x1f];
-  if (cap) out[pos] = '\0';
-  return pos;
-}
-
 bool nsec3_rdata_params(const dns_record_t *rec, uint8_t *algorithm, uint16_t *iterations, const char **salt) {
   if (!rec || rec->generic_data || rec->rdata_count < 4 || !rec->rdata[3] ||
       !parse_u8(rec->rdata[0], algorithm) || !parse_u16(rec->rdata[2], iterations))
@@ -3433,7 +3415,7 @@ static bool nsec3_chain_complete(const nsec3_chain_t *ch) {
       const uint8_t *hb = NULL;
       uint8_t hlen = 0;
       if (!nsec3_wire_params(rec, NULL, NULL, NULL, NULL, NULL, &hb, &hlen) || !hb) return false;
-      nsec3_b32hex_fmt(hb, hlen, nh_buf, sizeof(nh_buf));
+      dns_base32hex_encode(hb, hlen, nh_buf, sizeof(nh_buf));
       nh = nh_buf;
     } else {
       nh = rec->rdata[4];

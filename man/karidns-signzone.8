@@ -1,4 +1,4 @@
-.TH KARIDNS\-SIGNZONE 8 "2026-12-21" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-SIGNZONE 8 "2026-12-23" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-signzone.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-signzone \- makes DNSSEC keys, signs a zone (RRSIG, NSEC or NSEC3,
@@ -300,10 +300,10 @@ months), \fBnone\fR.
 Karidns extensions: \fB\-\-stdout\fR writes the key text to standard output
 instead of files (the line \fBkey tag N, algorithm A, flags F\fR goes to
 standard error); \fB\-\-json\fR prints one JSON object (with files when
-\fB\-K\fR / \fB\-\-dir\fR is given, else the key text); \fB\-\-avoid
-ALG+TAG,...|@FILE\fR makes a key again when its pair is on the list (at most 64
-times); \fB\-\-ksk\fR, \fB\-\-zsk\fR, \fB\-\-bits\fR, \fB\-\-dir\fR, \fB\-\-now
-T\fR (the clock).
+\fB\-K\fR / \fB\-\-dir\fR is given, else the key text; an octet of a name that
+is no UTF-8 is written as U+FFFD); \fB\-\-avoid ALG+TAG,...|@FILE\fR makes a key
+again when its pair is on the list (at most 64 times); \fB\-\-ksk\fR,
+\fB\-\-zsk\fR, \fB\-\-bits\fR, \fB\-\-dir\fR, \fB\-\-now T\fR (the clock).
 .SS key import, key export
 \fBkey import\fR reads a BIND key file (and, to learn the flags, the \fB.key\fR
 file) and writes the key text, as the \fBcontent\fR column of the PowerDNS table

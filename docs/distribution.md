@@ -12,11 +12,12 @@ Report problems with a package as an issue at <https://github.com/NoelMinamino/K
 
 | OS / Platform | Artifact | Included Binaries / Assets | Installation Method |
 |---|---|---|---|
-| **FreeBSD** 14.x / 15.x (amd64), 15.x (aarch64) | `karidns-?.?.?-FreeBSD-14-amd64.pkg`, `karidns-?.?.?-FreeBSD-15-amd64.pkg`, `karidns-?.?.?-FreeBSD-15-aarch64.pkg` (FreeBSD 14 is amd64 only; the aarch64 packages are built by hand on a FreeBSD 15 arm64 host and attached to a release when they are ready, so a release may have none); with a database loader: `karidns-sqlite3-?.?.?-FreeBSD-14-amd64.pkg`, `karidns-postgresql-...`, `karidns-db-...`, each for FreeBSD 14 and 15 amd64 and, when published, FreeBSD 15 aarch64 (see [§2.5](#25-packages-with-the-database-loader)); the daemons on top of a database package: `karidns-signer-...` ([§2.6](#26-the-signer-package)) and `karidns-webadmin-...` ([§2.7](#27-the-webadmin-package)) | `karidns`, `karictl`, `karicheck`, `karidns-tapstat`, `dag`, sample configs, rc.d script, manual pages and manuals (database packages: `karidns-dbloader`, `karidns-zone` and the SQL files) | `pkg add` |
+| **FreeBSD** 14.x / 15.x (amd64), 15.x (aarch64) | `karidns-?.?.?-FreeBSD-14-amd64.pkg`, `karidns-?.?.?-FreeBSD-15-amd64.pkg`, `karidns-?.?.?-FreeBSD-15-aarch64.pkg` (FreeBSD 14 is amd64 only; the aarch64 packages are built by hand on a FreeBSD 15 arm64 host and attached to a release when they are ready, so a release may have none); with a database loader: `karidns-sqlite3-?.?.?-FreeBSD-14-amd64.pkg`, `karidns-postgresql-...`, `karidns-db-...`, each for FreeBSD 14 and 15 amd64 and, when published, FreeBSD 15 aarch64 (see [§2.5](#25-packages-with-the-database-loader)); the daemons on top of a database package: `karidns-signer-...` ([§2.6](#26-the-signer-package)) and `karidns-webadmin-...` ([§2.7](#27-the-webadmin-package)); for a WebAdmin host without the server `karidns-tools-...` ([§2.8](#28-the-tools-package)) | `karidns`, `karictl`, `karicheck`, `karidns-tapstat`, `dag`, sample configs, rc.d script, manual pages and manuals (database packages: `karidns-dbloader`, `karidns-zone` and the SQL files) | `pkg add` |
 | **Linux (RPM)** RHEL 9 / Rocky / AlmaLinux / Fedora (x86_64) | `dag-?.?.?-1.el9.x86_64.rpm` | `dag`, `dnsqps`, `dnsherd`, `dag(1)`, `dnsqps(1)`, `dnsherd(1)` | `dnf install` / `rpm -ivh` |
 | **Linux (DEB)** Ubuntu / Debian (amd64) | `dag_?.?.?_amd64.deb` | `dag`, `dnsqps`, `dnsherd`, `dag(1)`, `dnsqps(1)`, `dnsherd(1)` | `dpkg -i` |
 | **Linux (RPM)** RHEL 9 / Rocky / AlmaLinux / Fedora (aarch64) | `dag-?.?.?-1.el9.aarch64.rpm` | as the x86_64 rpm | `dnf install` / `rpm -ivh` |
 | **Linux (DEB)** Ubuntu / Debian (arm64) | `dag_?.?.?_arm64.deb` | as the amd64 deb | `dpkg -i` |
+| **Ubuntu 24.04, the WebAdmin** (amd64, arm64; from 0.8) | `karidns-tools_?.?.?_amd64.deb`, `karidns-webadmin_?.?.?_amd64.deb`, and `..._arm64.deb` | `karidns-zone`, `karicheck`, the SQL files; the WebAdmin service with its systemd unit; manual pages ([§3.4](#34-the-webadmin-on-ubuntu-2404)) | `apt-get install` |
 | **Linux (Generic)** aarch64 | `dag-?.?.?-linux-aarch64.tar.gz` | as the x86_64 tarball | Extract & copy to `/usr/local/bin` |
 | **Linux (Generic)** x86_64 | `dag-?.?.?-linux-x86_64.tar.gz` | `dag`, `dnsqps`, `dnsherd` (standalone binaries), `dag.1`, `dnsqps.1`, `dnsherd.1` | Extract & copy to `/usr/local/bin` |
 | **macOS** Apple Silicon (arm64) | `dag-?.?.?-macos-arm64.dmg`, `dag-?.?.?-macos-arm64.tar.gz` | `dag`, `dnsqps`, `dnsherd` (arm64 binaries), `dag.1`, `dnsqps.1`, `dnsherd.1` | Mount DMG / extract tarball |
@@ -162,9 +163,23 @@ So with files: `pkg add` the 0.7 database package first, then the signer (and th
 
 ### 2.7 The WebAdmin package
 
-[`karidns-webadmin`](karidns-webadmin.md) (the HTTP API of a database: logins, users and grants, zones, change sets, versions and templates; [API reference](karidns-api.md)) is a package of its own, built by `packaging/freebsd/build_webadmin_pkg.sh [version] [output_dir]` (Node.js, no compiler; the build host needs `node24` and `npm-node24`; the script runs `npm ci --omit=dev --ignore-scripts` in `webadmin/`). It installs `/usr/local/libexec/karidns-webadmin/` (the program in `webadmin/`, the code it shares with the signer in `node/`, and the one dependency in `node_modules`; root:wheel, read-only), `/usr/local/sbin/karidns-webadmin` (wrapper), `/usr/local/etc/rc.d/karidns_webadmin`, `/usr/local/etc/karidns/karidns-webadmin.conf.sample`, `/usr/local/share/man/man8/karidns-webadmin.8.gz`, `/usr/local/share/doc/karidns/karidns-webadmin.md`, `karidns-api.md`, `karidns-webadmin-gui.md` and `karidns-webadmin-gui-checklist.md`, and creates the user and group `karidns-webadmin` (pre-install script; no login shell, no password). It depends on `node24` only. It needs `karidns-zone` and `karicheck`, which `karidns-sqlite3`, `karidns-postgresql` and `karidns-db` install; those three conflict with each other, so a dependency cannot name one of them: the package `requires` both, which the database packages `provide` (with `pkg add`, upgrade a database package of 0.6 first, as in §2.6), and the pre-install script refuses the installation when either program is missing. Install a database package first, then `node24` (`pkg add` does not fetch dependencies), then the WebAdmin; `karidns-zone` must have the driver of the database (`karidns-webadmin --check` says if not). The SQL files of the roles and the schema are in `/usr/local/share/karidns/db/` (database packages). The release workflow builds and installs it for each FreeBSD version on amd64 (FreeBSD 15 aarch64: built by hand, see [RELEASING.md](RELEASING.md)); `tests/run_webadmin_pkg_test.sh` builds it, unpacks it and runs the program and the rc script from the unpacked tree.
+[`karidns-webadmin`](karidns-webadmin.md) (the HTTP API of a database: logins, users and grants, zones, change sets, versions and templates; [API reference](karidns-api.md)) is a package of its own, built by `packaging/freebsd/build_webadmin_pkg.sh [version] [output_dir]` (Node.js, no compiler; the build host needs `node24` and `npm-node24`; the script runs `npm ci --omit=dev --ignore-scripts` in `webadmin/`). It installs `/usr/local/libexec/karidns-webadmin/` (the program in `webadmin/`, the code it shares with the signer in `node/`, and the one dependency in `node_modules`; root:wheel, read-only), `/usr/local/sbin/karidns-webadmin` (wrapper), `/usr/local/etc/rc.d/karidns_webadmin`, `/usr/local/etc/karidns/karidns-webadmin.conf.sample`, `/usr/local/share/man/man8/karidns-webadmin.8.gz`, `/usr/local/share/doc/karidns/karidns-webadmin.md`, `karidns-api.md`, `karidns-webadmin-gui.md` and `karidns-webadmin-gui-checklist.md`, and creates the user and group `karidns-webadmin` (pre-install script; no login shell, no password). It depends on `node24` only. It needs `karidns-zone` and `karicheck`, which `karidns-sqlite3`, `karidns-postgresql`, `karidns-db` and (0.8, without the server) `karidns-tools` install; those four conflict with each other, so a dependency cannot name one of them: the package `requires` both, which the four `provide` (with `pkg add`, upgrade a database package of 0.6 first, as in §2.6), and the pre-install script refuses the installation when either program is missing. Install a database package or `karidns-tools` first, then `node24` (`pkg add` does not fetch dependencies), then the WebAdmin; `karidns-zone` must have the driver of the database (`karidns-webadmin --check` says if not). The SQL files of the roles and the schema are in `/usr/local/share/karidns/db/` (database packages). The release workflow builds and installs it for each FreeBSD version on amd64 (FreeBSD 15 aarch64: built by hand, see [RELEASING.md](RELEASING.md)); `tests/run_webadmin_pkg_test.sh` builds it, unpacks it and runs the program and the rc script from the unpacked tree.
 
 **Upgrading to 0.7: files that are refused now**. A 0.6 installation can stop at the first start of 0.7; `service karidns_signer configtest` and `service karidns_webadmin configtest` name the file and the command that fixes it. (1) The configuration files `karidns-signer.conf` and `karidns-webadmin.conf` must be regular files (not symbolic links) owned by root or by the service user, with no write bit for the group or other users: `chown root <file>; chmod go-w <file>` (the documented `root:karidns-webadmin 0640` is fine). (2) The SQLite3 database of the signer (`sqlite-file`, it holds the private keys) must not be readable by other users: `chmod o-rwx <file>` (group access, the documented way to share it with the loader, is fine; 0.6 only warned).
+
+### 2.8 The tools package
+
+`karidns-tools` (0.8) holds `karidns-zone`, `karicheck` and their manual pages, and nothing else: no server, no loader, no service, no `node24`. It is for a host that runs `karidns-webadmin` but not the server. `packaging/freebsd/build_tools_pkg.sh [--db sqlite3|postgresql|both] [--no-build] [version] [output_dir]` builds it; the published package has both drivers and depends on `libidn2`, `sqlite3` and `postgresql17-client`.
+
+- **It goes with none of the server packages.** `karidns`, `karidns-sqlite3`, `karidns-postgresql` and `karidns-db` hold `karicheck` too (the last three also `karidns-zone`), so `pkg add` refuses the second package: its files are already there.
+- **The plain `karidns` package has no `karidns-zone`**, so `karidns-webadmin` can be installed neither beside it alone nor with `karidns-tools` added. On a DNS host take one of the three database packages instead: they hold the same server.
+- `karicheck` checks configurations and zone files here. `karicheck db` does not work: it runs `karidns-dbloader`, which is not in this package.
+
+| Host | Packages |
+|---|---|
+| DNS server | `karidns` or a database package |
+| DNS server and WebAdmin on one host | a database package, `karidns-webadmin` |
+| WebAdmin alone (a remote PostgreSQL, or `mode = stateless`) | `karidns-tools`, `karidns-webadmin` |
 
 ---
 
@@ -193,6 +208,30 @@ curl -LO https://github.com/NoelMinamino/KariDNS/releases/download/v?.?.?/dag-?.
 tar -xzf dag-?.?.?-linux-x86_64.tar.gz
 sudo cp dag-?.?.?/dag dag-?.?.?/dnsqps dag-?.?.?/dnsherd /usr/local/bin/
 ```
+
+### 3.4 The WebAdmin on Ubuntu 24.04
+
+Two packages for a host that runs [`karidns-webadmin`](karidns-webadmin.md) apart from the DNS servers, amd64 and arm64, from 0.8. **The DNS server and its database loader are for FreeBSD only.**
+
+| Package | Holds | Depends on |
+|---|---|---|
+| `karidns-tools` | `/usr/bin/karidns-zone` (SQLite3 and PostgreSQL), `/usr/bin/karicheck`, their manual pages, `/usr/share/karidns/db/*.sql` | `libssl3t64`, `libsqlite3-0`, `libpq5`, `libidn2-0` |
+| `karidns-webadmin` | `/usr/lib/karidns-webadmin/`, `/usr/sbin/karidns-webadmin` (wrapper), `karidns-webadmin.service`, `/etc/karidns/karidns-webadmin.conf` (a conffile), the manual page and the manuals | `karidns-tools` of the same version or newer, `nodejs (>= 22.13)`, `adduser` |
+
+**Install Node.js first**: Ubuntu 24.04 has 18. Node.js is not in the package, so that its security updates come from where you take it: the NodeSource repository, or as the alternative the official tarball made into a small package. The commands are in [karidns-webadmin(8)](karidns-webadmin.md#nodejs-on-ubuntu), "UBUNTU". Then:
+
+```sh
+B=https://github.com/NoelMinamino/KariDNS/releases/download/v?.?.?
+curl -fLO $B/karidns-tools_?.?.?_amd64.deb -fLO $B/karidns-webadmin_?.?.?_amd64.deb          # _arm64.deb on arm64
+sudo apt-get install ./karidns-tools_?.?.?_amd64.deb ./karidns-webadmin_?.?.?_amd64.deb
+sudoedit /etc/karidns/karidns-webadmin.conf
+sudo -u karidns-webadmin karidns-webadmin --check
+sudo systemctl enable --now karidns-webadmin
+```
+
+The installation makes the user `karidns-webadmin` and `/var/lib/karidns-webadmin` (0700) and neither enables nor starts the service. An upgrade keeps your configuration and restarts the service only when it runs. `apt-get remove` keeps the configuration and `/var/lib/karidns-webadmin`; `apt-get purge` deletes both, the keys and SQLite3 databases in that directory with it, and leaves the user and the files you made in `/etc/karidns`. `karicheck db` does not work here (it needs `karidns-dbloader`). The multi-server mode (`mode = stateless`) needs `karidns-ctrl` to ask the servers, which is not in these packages.
+
+`packaging/linux/build_webadmin_deb.sh [--no-build] [version] [output_dir]` builds both on Ubuntu 24.04, as an ordinary user. The libraries they are linked with are those of 24.04: other releases of Ubuntu and Debian are not tested.
 
 ---
 

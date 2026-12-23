@@ -35,7 +35,7 @@ psql() {
 
 pg_pick_user() {
     [ "$(id -u)" = "0" ] || return 0
-    owner=$(stat -f %Su "$ROOT" 2>/dev/null || stat -c %U "$ROOT" 2>/dev/null)
+    owner=$(stat -c %U "$ROOT" 2>/dev/null || stat -f %Su "$ROOT" 2>/dev/null)
     for u in "${KARIDNS_TEST_PG_USER:-}" "${SUDO_USER:-}" "$owner" postgres pgsql; do
         [ -n "$u" ] && [ "$u" != root ] && id "$u" >/dev/null 2>&1 || continue
         PG_AS=$u

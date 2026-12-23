@@ -48,9 +48,11 @@
 #include "dag_plus_opts.h"
 #include "dag_pcap_l4.h"
 #include "dag_tcp_reassembly.h"
+#include "dns_json.h"
 
 #include "dag_http.h"
 #include "dag_tls.h"
+#include "dag_send.h"
 #include <stdatomic.h>
 
 
@@ -424,41 +426,6 @@ static bool questions_equal(const uint8_t *p1, size_t l1, const uint8_t *p2, siz
         o2 += 4;
     }
     return true;
-}
-
-/* The length of the valid UTF-8 sequence (RFC 3629: shortest form, no surrogates, nothing above U+10FFFF) at p, 0 when there is none. */
-static size_t replay_utf8_len(const unsigned char *p) {
-    if (p[0] >= 0xC2 && p[0] <= 0xDF) return (p[1] & 0xC0) == 0x80 ? 2 : 0;
-    if (p[0] >= 0xE0 && p[0] <= 0xEF) {
-        if ((p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80) return 0;
-        if (p[0] == 0xE0 && p[1] < 0xA0) return 0;
-        if (p[0] == 0xED && p[1] >= 0xA0) return 0;
-        return 3;
-    }
-    if (p[0] >= 0xF0 && p[0] <= 0xF4) {
-        if ((p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80 || (p[3] & 0xC0) != 0x80) return 0;
-        if (p[0] == 0xF0 && p[1] < 0x90) return 0;
-        if (p[0] == 0xF4 && p[1] >= 0x90) return 0;
-        return 4;
-    }
-    return 0;
-}
-
-/* A string for a JSON value (RFC 8259 sections 7 and 8.1): '"', '\' and the control characters escaped, a byte that is no valid UTF-8 as \u00XX.
- * The text is the target and the capture path as the user typed them. */
-static void replay_json_str(const char *s) {
-    putchar('"');
-    for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
-        if (*p == '"' || *p == '\\') printf("\\%c", *p);
-        else if (*p < 0x20 || *p == 0x7f) printf("\\u%04x", *p);
-        else if (*p >= 0x80) {
-            size_t n = replay_utf8_len(p);   /* a byte that is no part of valid UTF-8 would make the document invalid (RFC 8259 section 8.1) */
-            if (n == 0) printf("\\u%04x", *p);
-            else { fwrite(p, 1, n, stdout); p += n - 1; }
-        }
-        else putchar(*p);
-    }
-    putchar('"');
 }
 
 static int compare_replay_rr(const void *p1, const void *p2) {
@@ -875,7 +842,6 @@ static bool replay_resolve(const char *server, int port, bool stream,
 }
 
 static void replay_warn_too_large(const char *server, int port, const char *tr, size_t len, size_t cap);
-static bool replay_send_all(int fd, const uint8_t *p, size_t len);
 
 static ssize_t replay_exchange_posix(const char *server, int port, bool use_tcp,
                                      const uint8_t *pkt, size_t pkt_len,
@@ -930,13 +896,14 @@ static ssize_t replay_exchange_posix(const char *server, int port, bool use_tcp,
         int fd = socket(ss.ss_family, SOCK_STREAM, 0);
         if (fd < 0) return -1;
         set_replay_socket_timeouts(fd, timeout_ms);
+        dag_tcp_nodelay(fd);
 
         if (connect(fd, (struct sockaddr *)&ss, slen) != 0) {
             close(fd);
             return -1;
         }
         uint8_t len_prefix[2] = { (uint8_t)(pkt_len >> 8), (uint8_t)(pkt_len & 0xFF) };
-        if (!replay_send_all(fd, len_prefix, 2) || !replay_send_all(fd, pkt, pkt_len)) {
+        if (!dag_send_joined(fd, NULL, len_prefix, 2, pkt, pkt_len)) {
             close(fd);
             return -1;
         }
@@ -1027,28 +994,6 @@ static void replay_warn_too_large(const char *server, int port, const char *tr, 
     }
 }
 
-/* T2-L2 (as tcp_send_all in dag_transport.c): every byte, or false */
-static bool replay_send_all(int fd, const uint8_t *p, size_t len) {
-    while (len > 0) {
-        ssize_t n = send(fd, p, len, 0);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return false;
-        p += n;
-        len -= (size_t)n;
-    }
-    return true;
-}
-
-static int ssl_write_all(SSL *ssl, const uint8_t *buf, size_t len) {
-    size_t off = 0;
-    while (off < len) {
-        int w = SSL_write(ssl, buf + off, (int)(len - off));
-        if (w <= 0) return -1;
-        off += (size_t)w;
-    }
-    return 0;
-}
-
 static int ssl_read_exact(SSL *ssl, uint8_t *buf, size_t len) {
     size_t off = 0;
     while (off < len) {
@@ -1071,6 +1016,7 @@ static ssize_t replay_exchange_tls(const char *server, int port, bool doh,
     int fd = socket(ss.ss_family, SOCK_STREAM, 0);
     if (fd < 0) return -1;
     set_replay_socket_timeouts(fd, timeout_ms);
+    dag_tcp_nodelay(fd);
     if (connect(fd, (struct sockaddr *)&ss, slen) != 0) {
         close(fd);
         return -1;
@@ -1084,7 +1030,7 @@ static ssize_t replay_exchange_tls(const char *server, int port, bool doh,
     }
     SSL_set_fd(ssl, (int)fd);
     /* RFC 6066 SNI (not for an address); with +tls-ca the name (or address) the certificate must carry */
-    dag_tls_ssl_peer(ssl, g_replay_tls_hostname ? g_replay_tls_hostname : server, g_replay_tls_verify);
+    dag_tls_ssl_peer(ssl, g_replay_tls_hostname ? g_replay_tls_hostname : server, g_replay_tls_verify, doh);
     if (!doh) {
         SSL_set_alpn_protos(ssl, (const unsigned char *)"\x03" "dot", 4);  // RFC 7858 §3.1
     } else {
@@ -1102,7 +1048,7 @@ static ssize_t replay_exchange_tls(const char *server, int port, bool doh,
 
     if (!doh) {
         uint8_t len_prefix[2] = { (uint8_t)(pkt_len >> 8), (uint8_t)(pkt_len & 0xFF) };
-        if (ssl_write_all(ssl, len_prefix, 2) != 0 || ssl_write_all(ssl, pkt, pkt_len) != 0) goto done;
+        if (!dag_send_joined(fd, ssl, len_prefix, 2, pkt, pkt_len)) goto done;
         uint8_t rlen_buf[2];
         if (ssl_read_exact(ssl, rlen_buf, 2) != 0) goto done;
         size_t rlen = ((size_t)rlen_buf[0] << 8) | rlen_buf[1];
@@ -1121,7 +1067,7 @@ static ssize_t replay_exchange_tls(const char *server, int port, bool doh,
                             "Connection: close\r\n\r\n",
                             server, pkt_len);
         if (hlen <= 0 || (size_t)hlen >= sizeof(hdr)) goto done;
-        if (ssl_write_all(ssl, (const uint8_t *)hdr, (size_t)hlen) != 0 || ssl_write_all(ssl, pkt, pkt_len) != 0) goto done;
+        if (!dag_send_joined(fd, ssl, hdr, (size_t)hlen, pkt, pkt_len)) goto done;
         uint8_t *http_buf = malloc(65535 + 4096);
         if (!http_buf) goto done;
         size_t http_len = 0;
@@ -2270,7 +2216,7 @@ static int run_replay_mode_args(int argc, char **argv) {
         printf("  \"skipped_non_query\": { \"total\": %lu, \"update\": %lu, \"notify\": %lu, \"other\": %lu },\n",
                (unsigned long)skipped, (unsigned long)ws.skipped_update, (unsigned long)ws.skipped_notify, (unsigned long)ws.skipped_other);
         printf("  \"server1\": {\n");
-        printf("    \"target\": "); replay_json_str(s1_target); printf(",\n");
+        printf("    \"target\": "); dns_json_fput_octets(stdout, s1_target); printf(",\n");
         printf("    \"sent\": %lu,\n", (unsigned long)ws.s1_stats.queries_sent);
         printf("    \"received\": %lu,\n", (unsigned long)ws.s1_stats.responses_received);
         printf("    \"timeouts\": %lu,\n", (unsigned long)ws.s1_stats.timeouts);
@@ -2282,10 +2228,10 @@ static int run_replay_mode_args(int argc, char **argv) {
         if (opts.has_server2 || opts.compare_recorded) {
             printf(",\n  \"%s\": {\n", s2_label_json);
             if (opts.compare_recorded) {
-                printf("    \"source\": "); replay_json_str(opts.input_path); printf(",\n");
+                printf("    \"source\": "); dns_json_fput_octets(stdout, opts.input_path); printf(",\n");
                 printf("    \"queries_without_response\": %lu,\n", (unsigned long)ws.no_recorded_response);
             } else {
-                printf("    \"target\": "); replay_json_str(s2_target); printf(",\n");
+                printf("    \"target\": "); dns_json_fput_octets(stdout, s2_target); printf(",\n");
             }
             printf("    \"sent\": %lu,\n", (unsigned long)ws.s2_stats.queries_sent);
             printf("    \"received\": %lu,\n", (unsigned long)ws.s2_stats.responses_received);

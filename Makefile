@@ -56,8 +56,8 @@ LDFLAGS += -flto -pthread -lm $(BREW_LDFLAGS) $(DARWIN_LDFLAGS) $(HARDEN_LDFLAGS
 # --- Source groups ---------------------------------------------------------------------------------------------------------
 # The sets of sources that several programs, tests and fuzzers link; a list below names a group instead of repeating its files.  The order
 # of a group is the link order of everything that uses it.  BSD make and GNU make 3.81 alike: plain `=`, nothing else.
-# the wire format; dns_wire.c and dns_tsig.c need the DNSSEC key code (key tag, SIG(0))
-WIRE_SRCS = src/lib/dns_wire.c src/lib/dns_tsig.c src/lib/dns_dnssec_key.c src/lib/dns_dnssec_alg.c
+# the wire format; dns_wire.c and dns_tsig.c need the DNSSEC key code (key tag, SIG(0)); dns_json.c (the JSON strings of every tool) is here because all that link dns_diag.c link this group
+WIRE_SRCS = src/lib/dns_wire.c src/lib/dns_tsig.c src/lib/dns_dnssec_key.c src/lib/dns_dnssec_alg.c src/lib/dns_json.c
 # the portable core that dag, dnsqps and the small fuzzers link
 DNS_LIB_SRCS = $(WIRE_SRCS) src/lib/dns_utils.c src/lib/dns_log_front.c src/lib/dns_zone_parser.c src/lib/dns_cidr.c
 # the zone parsers and what they need
@@ -94,7 +94,7 @@ SERVER_LIB_SRCS = $(SERVER_STATE_SRCS) src/server/dbsync/dns_db_supervisor.c $(S
 # DNS_LIB_SRCS and the configuration parser, for the dag tests
 DAG_TEST_LIB_SRCS = $(DNS_LIB_SRCS) src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_tinydns_parser.c src/config/dns_tsig_acl.c
 # dag --replay
-DAG_REPLAY_SRCS = tools/dag/dag_replay.c tools/dag/dag_plus_opts.c tools/common/dnstap_decode.c tools/dag/dag_http.c tools/dag/dag_tls.c
+DAG_REPLAY_SRCS = tools/dag/dag_replay.c tools/dag/dag_plus_opts.c tools/common/dnstap_decode.c tools/dag/dag_http.c tools/dag/dag_tls.c tools/dag/dag_send.c
 # the PowerDNS-schema reader and the loader stream
 PDNS_DB_SRCS = src/db/dns_pdns_reader.c src/db/dns_presigned.c src/db/dns_db_stream.c
 
@@ -108,7 +108,7 @@ SRCS = src/server/core/dns_server_core.c $(SERVER_LIB_SRCS)
 OBJS = $(SRCS:.c=.o)
 
 # dag を構成するモジュール (dag.c 以外)。fuzz / unit test / asan ビルドでも共有する
-DAG_MOD_SRCS = tools/dag/dag_output_yaml.c tools/dag/dag_batch.c tools/dag/dag_plus_opts.c tools/dag/dag_axfr_client.c tools/dag/dag_trace.c tools/dag/dag_trace_common.c tools/dag/dag_iter.c tools/dag/dag_roothints.c tools/common/dag_idn.c tools/dag/dag_tsig_client.c tools/dag/dag_edns_client.c tools/dag/dag_transport.c tools/dag/dag_http.c tools/dag/dag_tls.c tools/dag/dag_replay.c tools/common/dnstap_decode.c tools/dag/dag_pcap_l4.c tools/dag/dag_tcp_reassembly.c
+DAG_MOD_SRCS = tools/dag/dag_output_yaml.c tools/dag/dag_batch.c tools/dag/dag_plus_opts.c tools/dag/dag_axfr_client.c tools/dag/dag_trace.c tools/dag/dag_trace_common.c tools/dag/dag_iter.c tools/dag/dag_roothints.c tools/common/dag_idn.c tools/dag/dag_tsig_client.c tools/dag/dag_edns_client.c tools/dag/dag_transport.c tools/dag/dag_http.c tools/dag/dag_tls.c tools/dag/dag_send.c tools/dag/dag_replay.c tools/common/dnstap_decode.c tools/dag/dag_pcap_l4.c tools/dag/dag_tcp_reassembly.c
 DAG_TARGET = dag
 DAG_SRCS = tools/dag/dag.c $(DAG_MOD_SRCS) $(DNS_LIB_SRCS)
 
@@ -152,12 +152,12 @@ FUZZ_DNSHERD_ARGS_TARGET = tests/fuzz/fuzz_dnsherd_args
 FUZZ_DNSHERD_ARGS_SRCS = tests/fuzz/fuzz_dnsherd_args.c $(DNSHERD_MOD_SRCS) $(DNSHERD_LIB_SRCS)
 
 KARICTL_TARGET = karictl
-KARICTL_SRCS = tools/admin/karictl.c tools/admin/karictl_report.c src/lib/dns_mem_advice.c
+KARICTL_SRCS = tools/admin/karictl.c tools/admin/karictl_report.c src/lib/dns_mem_advice.c src/lib/dns_json.c
 KARICTL_OBJS = $(KARICTL_SRCS:.c=.o)
 
 # karidns-tapstat: aggregates the dnstap stream (POSIX only; not part of the Windows build of dag)
 TAPSTAT_TARGET = karidns-tapstat
-TAPSTAT_SRCS = tools/tapstat/karidns_tapstat.c tools/tapstat/tapstat_core.c tools/common/dnstap_decode.c
+TAPSTAT_SRCS = tools/tapstat/karidns_tapstat.c tools/tapstat/tapstat_core.c tools/common/dnstap_decode.c $(DNS_LIB_SRCS)
 TAPSTAT_OBJS = $(TAPSTAT_SRCS:.c=.o)
 
 FUZZ_TARGET = tests/fuzz/fuzz_dns_wire
@@ -218,7 +218,7 @@ FUZZ_ZONE_IMAGE_VALIDATE_TARGET = tests/fuzz/fuzz_zone_image_validate
 FUZZ_ZONE_IMAGE_VALIDATE_SRCS = tests/fuzz/fuzz_zone_image_validate.c $(SERVER_ENGINE_SRCS)
 
 FUZZ_JSON_ESCAPE_TARGET = tests/fuzz/fuzz_json_escape
-FUZZ_JSON_ESCAPE_SRCS = tests/fuzz/fuzz_json_escape.c src/lib/dns_diag.c
+FUZZ_JSON_ESCAPE_SRCS = tests/fuzz/fuzz_json_escape.c src/lib/dns_diag.c src/lib/dns_json.c
 FUZZ_IP_TEXT_TARGET = tests/fuzz/fuzz_ip_text
 FUZZ_IP_TEXT_SRCS = tests/fuzz/fuzz_ip_text.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c src/config/dns_config_parser.c src/lib/dns_diag.c $(WIRE_SRCS) src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_log_front.c
 FUZZ_XFR_STATE_TARGET = tests/fuzz/fuzz_xfr_state
@@ -287,7 +287,7 @@ FUZZ_DAG_REPLAY_DIFF_SRCS = tests/fuzz/fuzz_dag_replay_diff.c $(DAG_REPLAY_SRCS)
 FUZZ_KARICTL_REPORT_TARGET = tests/fuzz/fuzz_karictl_report
 FUZZ_KARICTL_REPORT_SRCS = tests/fuzz/fuzz_karictl_report.c tools/admin/karictl_report.c
 FUZZ_TAPSTAT_TARGET = tests/fuzz/fuzz_tapstat
-FUZZ_TAPSTAT_SRCS = tests/fuzz/fuzz_tapstat.c tools/tapstat/tapstat_core.c tools/common/dnstap_decode.c
+FUZZ_TAPSTAT_SRCS = tests/fuzz/fuzz_tapstat.c tools/tapstat/tapstat_core.c tools/common/dnstap_decode.c $(DNS_LIB_SRCS)
 
 FUZZ_DAG_TCP_REASSEMBLY_TARGET = tests/fuzz/fuzz_dag_tcp_reassembly
 FUZZ_DAG_TCP_REASSEMBLY_SRCS = tests/fuzz/fuzz_dag_tcp_reassembly.c tools/dag/dag_tcp_reassembly.c tools/dag/dag_pcap_l4.c $(DAG_REPLAY_SRCS) $(DNS_LIB_SRCS)
@@ -312,7 +312,7 @@ $(KARICTL_TARGET): $(KARICTL_OBJS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) -lcrypto
 
 $(TAPSTAT_TARGET): $(TAPSTAT_OBJS)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) -lcrypto
 
 $(DAG_TARGET): $(DAG_OBJS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS) $(WIN_LDFLAGS)
@@ -382,12 +382,13 @@ tools/common/dag_idn.o: tools/common/dag_idn.c tools/common/dag_idn.h
 tools/dag/dag_plus_opts.o: tools/dag/dag_plus_opts.c tools/dag/dag_plus_opts.h
 tools/dag/dag_tsig_client.o: tools/dag/dag_tsig_client.c tools/dag/dag_tsig_client.h tools/dag/dag_internal.h
 tools/dag/dag_edns_client.o: tools/dag/dag_edns_client.c tools/dag/dag_edns_client.h tools/dag/dag_internal.h
-tools/dag/dag_transport.o: tools/dag/dag_transport.c tools/dag/dag_transport.h tools/dag/dag_internal.h tools/dag/dag_http.h tools/dag/dag_tls.h
+tools/dag/dag_transport.o: tools/dag/dag_transport.c tools/dag/dag_transport.h tools/dag/dag_internal.h tools/dag/dag_http.h tools/dag/dag_tls.h tools/dag/dag_send.h
 tools/dag/dag_pcap_l4.o: tools/dag/dag_pcap_l4.c tools/dag/dag_pcap_l4.h
 tools/dag/dag_tcp_reassembly.o: tools/dag/dag_tcp_reassembly.c tools/dag/dag_tcp_reassembly.h tools/dag/dag_pcap_l4.h
 tools/dag/dag_tls.o: tools/dag/dag_tls.c tools/dag/dag_tls.h tools/dag/dag_internal.h
+tools/dag/dag_send.o: tools/dag/dag_send.c tools/dag/dag_send.h tools/dag/dag_internal.h
 tools/dag/dag_http.o: tools/dag/dag_http.c tools/dag/dag_http.h tools/dag/dag_internal.h
-tools/dag/dag_replay.o: tools/dag/dag_replay.c tools/dag/dag_replay.h tools/dag/dag_plus_opts.h tools/dag/dag_pcap_l4.h tools/dag/dag_tcp_reassembly.h tools/dag/dag_http.h tools/dag/dag_tls.h
+tools/dag/dag_replay.o: tools/dag/dag_replay.c tools/dag/dag_replay.h tools/dag/dag_plus_opts.h tools/dag/dag_pcap_l4.h tools/dag/dag_tcp_reassembly.h tools/dag/dag_http.h tools/dag/dag_tls.h tools/dag/dag_send.h
 
 # 0.6.2: the quiet syslog() of the unit tests (tests/test_syslog_quiet.c): their error paths do not fill the system log
 TEST_SYSLOG_QUIET = tests/test_syslog_quiet.c
@@ -403,7 +404,7 @@ TEST_PDNS_READER_SRCS = tests/test_pdns_reader.c tests/db/zone2sql_lib.c src/zon
 TEST_TINYDNS_SRCS = tests/test_tinydns_parser.c $(CONF_ZFIRST_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_ASAN_SRCS = tests/test_asan_overflow.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c $(WIRE_SRCS) src/server/xfr/dns_update_apply.c src/server/query/dns_edns_resp.c src/lib/dns_utils.c src/lib/dns_log_front.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c $(TEST_SYSLOG_QUIET)
 TEST_CONF_SRCS = tests/test_conf_include.c $(CONF_SRCS) $(TEST_SYSLOG_QUIET)
-TEST_DNSDIAG_SRCS = tests/test_dns_diag.c $(TEST_SYSLOG_QUIET)
+TEST_DNSDIAG_SRCS = tests/test_dns_diag.c src/lib/dns_json.c $(TEST_SYSLOG_QUIET)
 TEST_CONFDIR_SRCS = tests/test_config_directives.c src/config/dns_config_parser.c src/lib/dns_diag.c $(WIRE_SRCS) src/server/xfr/dns_update_apply.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_log_front.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c $(TEST_SYSLOG_QUIET)
 TEST_ACLM_SRCS = tests/test_acl_match.c $(CONF_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_LISTEN_SRCS = tests/test_listen_on.c $(CONF_SRCS) $(TEST_SYSLOG_QUIET)
@@ -438,7 +439,7 @@ TEST_COV_SWEEP_NET_SRCS = tests/test_coverage_sweep_net.c $(DAG_MOD_SRCS) $(DAG_
 TEST_COV_SWEEP_TOOLS_SRCS = tests/test_coverage_sweep_tools.c tests/test_coverage_sweep_karictl_main.c tools/admin/karictl_report.c $(CONF_ZFIRST_SRCS) $(CHECK_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_COV_SWEEP_DAG_SRCS = tests/test_coverage_sweep_dag.c $(DAG_MOD_SRCS) $(DAG_TEST_LIB_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_DAGREASM_SRCS = tests/test_dag_reassembly.c tools/dag/dag_pcap_l4.c tools/dag/dag_tcp_reassembly.c $(TEST_SYSLOG_QUIET)
-TEST_DAG_TOOLS_SRCS = tests/test_dag_tools.c tools/dag/dag_tcp_reassembly.c tools/dag/dag_pcap_l4.c tools/dag/dag_tsig_client.c tools/dag/dag_replay.c tools/dag/dag_plus_opts.c tools/common/dnstap_decode.c tools/dag/dag_transport.c tools/dag/dag_http.c tools/dag/dag_tls.c src/lib/dns_zone_parser.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_tinydns_parser.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c $(WIRE_SRCS) src/lib/dns_utils.c src/lib/dns_log_front.c $(TEST_SYSLOG_QUIET)
+TEST_DAG_TOOLS_SRCS = tests/test_dag_tools.c tools/dag/dag_tcp_reassembly.c tools/dag/dag_pcap_l4.c tools/dag/dag_tsig_client.c tools/dag/dag_replay.c tools/dag/dag_plus_opts.c tools/common/dnstap_decode.c tools/dag/dag_transport.c tools/dag/dag_http.c tools/dag/dag_tls.c tools/dag/dag_send.c src/lib/dns_zone_parser.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_tinydns_parser.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c $(WIRE_SRCS) src/lib/dns_utils.c src/lib/dns_log_front.c $(TEST_SYSLOG_QUIET)
 TEST_SERVER_CORE_SRCS = tests/test_server_core.c src/server/core/dns_server_core.c $(SERVER_STATE_SRCS) $(ENGINE_SNAPSHOT_SRCS) $(TEST_SYSLOG_QUIET)
 
 FI_WRAP_LDFLAGS  = -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=strdup -Wl,--wrap=strndup -Wl,--wrap=posix_memalign
@@ -508,7 +509,7 @@ test_store-asan: $(TEST_STORE_SRCS:.c=.uta.o)
 	$(CC) $(TEST_STORE_SRCS:.c=.uta.o) -o $@ $(UT_ASAN_LDFLAGS) -lpthread
 
 # 0.7 WP5: `karictl store` - the attach counters and the report (src/server/store/dns_store_status.c)
-TEST_STORE_STATUS_SRCS = tests/test_store_status.c src/server/store/dns_store_status.c src/server/store/dns_store.c src/server/core/dns_epoch_rcu.c src/lib/dns_mem_advice.c $(TEST_SYSLOG_QUIET)
+TEST_STORE_STATUS_SRCS = tests/test_store_status.c src/server/store/dns_store_status.c src/server/store/dns_store.c src/server/core/dns_epoch_rcu.c src/lib/dns_mem_advice.c src/lib/dns_json.c $(TEST_SYSLOG_QUIET)
 
 .PHONY: store_status_test
 test_store_status: $(TEST_STORE_STATUS_SRCS)
@@ -1002,9 +1003,9 @@ TSAN_TEST_BINS = test_epoch_rcu-tsan test_said_once-tsan test_zone_sign-tsan kar
 tsan-test-bins: $(TSAN_TEST_BINS)
 .PHONY: tsan-test-bins
 
-TEST_TAPSTAT_SRCS = tests/test_tapstat.c tools/tapstat/tapstat_core.c tools/common/dnstap_decode.c $(TEST_SYSLOG_QUIET)
+TEST_TAPSTAT_SRCS = tests/test_tapstat.c tools/tapstat/tapstat_core.c tools/common/dnstap_decode.c $(DNS_LIB_SRCS) $(TEST_SYSLOG_QUIET)
 test_tapstat: $(TEST_TAPSTAT_SRCS)
-	$(CC_DEPS) $(CFLAGS) -I. $(TEST_TAPSTAT_SRCS) -o test_tapstat $(LDFLAGS)
+	$(CC_DEPS) $(CFLAGS) -I. $(TEST_TAPSTAT_SRCS) -o test_tapstat $(LDFLAGS) -lcrypto
 
 tapstat_test: test_tapstat
 	./test_tapstat
@@ -1393,7 +1394,12 @@ test_epoch_rcu-asan: $(TEST_EPOCH_RCU_SRCS:.c=.uta.o)
 	$(CC) $(TEST_EPOCH_RCU_SRCS:.c=.uta.o) -o $@ $(UT_ASAN_LDFLAGS) -lpthread
 
 test_tapstat-asan: $(TEST_TAPSTAT_SRCS:.c=.uta.o)
-	$(CC) $(TEST_TAPSTAT_SRCS:.c=.uta.o) -o $@ $(UT_ASAN_LDFLAGS)
+	$(CC) $(TEST_TAPSTAT_SRCS:.c=.uta.o) -o $@ $(UT_ASAN_LDFLAGS) -lcrypto
+
+# A frame limit: a worker_ctx_t is 2 MB, and clang puts the test functions into main() and under ASan gives each its own place: four of them were more than the 8 MB
+# stack of Linux.  The limit fails the build with every compiler, whatever the stack of the host (-Werror as such: gcc and clang share no spelling for this one warning)
+tests/test_dnstap_engine.uta.o: tests/test_dnstap_engine.c
+	$(CC) $(UT_ASAN_CFLAGS) $(DBSQ_CFLAGS) -Wframe-larger-than=1048576 -Werror -DKARIDNS_UNIT_TEST=1 -I. $(DEPFLAGS) -c tests/test_dnstap_engine.c -o $@
 
 test_dnstap_engine-asan: $(TEST_DNSTAP_SRCS:.c=.uta.o)
 	$(CC) $(TEST_DNSTAP_SRCS:.c=.uta.o) -o $@ $(UT_ASAN_LDFLAGS) -lcrypto
@@ -1550,7 +1556,7 @@ COV_SHARD_DATA ?= $(COV_SHARD_DIR)/*.profdata
 COV_FROM_SHARDS ?=
 
 COV_FUZZ_DIR = coverage_fuzz
-COV_FUZZ_CFLAGS = -fsanitize=fuzzer,address,undefined -fprofile-instr-generate -fcoverage-mapping -DKARIDNS_COVERAGE_LINKAGE -DKARIDNS_TEST_EVICT -O0 -g -D_GNU_SOURCE -DOPENSSL_SUPPRESS_DEPRECATED -Wall -Wextra -std=c11 -fPIE $(VERSION_DEF) $(BREW_CFLAGS) $(DARWIN_CFLAGS) $(IDN_CFLAGS) $(SRC_INC_FLAGS)
+COV_FUZZ_CFLAGS = -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined -fprofile-instr-generate -fcoverage-mapping -DKARIDNS_COVERAGE_LINKAGE -DKARIDNS_TEST_EVICT -O0 -g -D_GNU_SOURCE -DOPENSSL_SUPPRESS_DEPRECATED -Wall -Wextra -std=c11 -fPIE $(VERSION_DEF) $(BREW_CFLAGS) $(DARWIN_CFLAGS) $(IDN_CFLAGS) $(SRC_INC_FLAGS)
 COV_FUZZ_LDFLAGS = -fsanitize=fuzzer,address,undefined -fprofile-instr-generate $(LDFLAGS)
 
 COV_FUZZ_BINS  = $(COV_FUZZ_DIR)/fuzz_dns_wire $(COV_FUZZ_DIR)/fuzz_dns_server_core
@@ -1900,8 +1906,10 @@ bench_rrl: tests/bench_rrl.c $(BENCH_RRL_OBJS)
 #   make install-server     karidns, karictl, karicheck, karidns-tapstat, the rc script, the sample configuration and zone
 #   make install-dag        dag, dnsqps and dnsherd (the client tools; the dag packages of Linux, macOS and Homebrew)
 #   make install-db         karidns-dbloader, karidns-zone and the SQL files of the drivers in DB_DRIVERS
+#   make install-db-sql     those SQL files alone
 #   make install-signer     karidns-signer, install-webadmin: karidns-webadmin (Node.js; npm ci --omit=dev --ignore-scripts in signer/ or
 #                           webadmin/ first); not part of make install
+#   make install-webadmin-program   the program of karidns-webadmin without its wrapper, rc script and sample (the Debian package)
 #   make install-man-X, install-docs-X   the pages and the manuals of X = server, dag, db, signer, webadmin
 #   make uninstall, uninstall-X          remove what the install target puts there (a tree: the installed directory as it is), and the
 #                                        directories of KariDNS left empty (INST_OWN: never bin, share/man/man8, ...)
@@ -1949,7 +1957,9 @@ INST_SIGNER = $(BINMODE):packaging/freebsd/karidns-signer:$(SBINDIR)/karidns-sig
 	tree:signer/node_modules:$(LIBEXECDIR)/karidns-signer/node_modules
 INST_WEBADMIN = $(BINMODE):packaging/freebsd/karidns-webadmin:$(SBINDIR)/karidns-webadmin $(BINMODE):packaging/freebsd/rc.d/karidns_webadmin:$(RCDIR)/karidns_webadmin \
 	0644:karidns-webadmin.conf.sample:$(SYSCONFDIR)/karidns/karidns-webadmin.conf.sample \
-	$(BINMODE):webadmin/bin/karidns-webadmin.js:$(LIBEXECDIR)/karidns-webadmin/webadmin/bin/karidns-webadmin.js tree:webadmin/lib:$(LIBEXECDIR)/karidns-webadmin/webadmin/lib \
+	$(INST_WEBADMIN_PROGRAM)
+# the program alone, without the wrapper, the rc script and the sample: what is the same on every system (packaging/linux/build_webadmin_deb.sh adds its own)
+INST_WEBADMIN_PROGRAM = $(BINMODE):webadmin/bin/karidns-webadmin.js:$(LIBEXECDIR)/karidns-webadmin/webadmin/bin/karidns-webadmin.js tree:webadmin/lib:$(LIBEXECDIR)/karidns-webadmin/webadmin/lib \
 	tree:webadmin/ui:$(LIBEXECDIR)/karidns-webadmin/webadmin/ui 0444:webadmin/package.json:$(LIBEXECDIR)/karidns-webadmin/webadmin/package.json \
 	0444:webadmin/package-lock.json:$(LIBEXECDIR)/karidns-webadmin/webadmin/package-lock.json tree:node/lib:$(LIBEXECDIR)/karidns-webadmin/node/lib \
 	0444:node/package.json:$(LIBEXECDIR)/karidns-webadmin/node/package.json tree:webadmin/node_modules:$(LIBEXECDIR)/karidns-webadmin/node_modules
@@ -1978,7 +1988,7 @@ KARI_DB_DOCS = if [ -n "$(DB_DRIVERS)" ]; then set -- "$$@" $(INST_DOCS_DB); fi
 KARI_RUN = $(KARI_INSTALL) $$a "$(DESTDIR)" "$$@"
 
 .PHONY: install uninstall install-server uninstall-server install-dag uninstall-dag install-db uninstall-db install-signer uninstall-signer \
-	install-webadmin uninstall-webadmin install-man uninstall-man install-docs uninstall-docs install-man-server uninstall-man-server \
+	install-webadmin uninstall-webadmin install-webadmin-program uninstall-webadmin-program install-db-sql uninstall-db-sql install-man uninstall-man install-docs uninstall-docs install-man-server uninstall-man-server \
 	install-man-dag uninstall-man-dag install-man-db uninstall-man-db install-man-signer uninstall-man-signer install-man-webadmin \
 	uninstall-man-webadmin install-docs-server uninstall-docs-server install-docs-dag uninstall-docs-dag install-docs-db uninstall-docs-db \
 	install-docs-signer uninstall-docs-signer install-docs-webadmin uninstall-docs-webadmin man
@@ -2009,6 +2019,12 @@ install-webadmin:
 	@$(KARI_INSTALL) install "$(DESTDIR)" $(INST_OWN) $(INST_WEBADMIN)
 uninstall-webadmin:
 	@$(KARI_INSTALL) uninstall "$(DESTDIR)" $(INST_OWN) $(INST_WEBADMIN)
+install-webadmin-program:
+	@$(KARI_INSTALL) install "$(DESTDIR)" $(INST_OWN) $(INST_WEBADMIN_PROGRAM)
+uninstall-webadmin-program:
+	@$(KARI_INSTALL) uninstall "$(DESTDIR)" $(INST_OWN) $(INST_WEBADMIN_PROGRAM)
+install-db-sql uninstall-db-sql:
+	@set -e; a=$@; a=$${a%-db-sql}; set -- $(INST_OWN); $(KARI_DB_SQL); $(KARI_RUN)
 install-man-server:
 	@$(KARI_INSTALL) install "$(DESTDIR)" $(INST_OWN) $(INST_MAN_SERVER)
 uninstall-man-server:
@@ -2084,7 +2100,8 @@ run: $(TARGET)
 
 # Fuzz sources are compiled once (fuzzer-no-link instrumentation) and the objects
 # shared by every fuzzer; only the link step adds libFuzzer (-fsanitize=fuzzer).
-FUZZ_OBJ_CFLAGS = -O1 -g -fsanitize=fuzzer-no-link,address,undefined -fPIE -std=c11 -D_GNU_SOURCE -DOPENSSL_SUPPRESS_DEPRECATED $(VERSION_DEF) $(SRC_INC_FLAGS)
+# A report of UBSan ends the run (-fno-sanitize-recover): without it libFuzzer goes on, keeps no input and exits with 0.
+FUZZ_OBJ_CFLAGS = -O1 -g -fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=undefined -fPIE -std=c11 -D_GNU_SOURCE -DOPENSSL_SUPPRESS_DEPRECATED $(VERSION_DEF) $(SRC_INC_FLAGS)
 .SUFFIXES: .fz.o .c
 .c.fz.o:
 	$(CC) $(FUZZ_OBJ_CFLAGS) $(DEPFLAGS) -c $< -o $@
@@ -2302,7 +2319,7 @@ $(FUZZ_DNSHERD_ARGS_TARGET): $(FUZZ_DNSHERD_ARGS_SRCS:.c=.fz.o)
 
 fuzz_tapstat: $(FUZZ_TAPSTAT_TARGET)
 $(FUZZ_TAPSTAT_TARGET): $(FUZZ_TAPSTAT_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_TAPSTAT_SRCS:.c=.fz.o) $(LDFLAGS)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_TAPSTAT_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto
 
 fuzz_dag_all: fuzz_tapstat fuzz_dag fuzz_dag_hash fuzz_dag_iter_classify fuzz_dag_chunked_http fuzz_dag_rdata_yaml fuzz_dag_axfr_stream fuzz_dag_cli_args fuzz_dag_batch_file fuzz_dag_replay_pcap_reader fuzz_dag_replay_diff fuzz_dag_tcp_reassembly fuzz_dnsqps_resp fuzz_dnsqps_args fuzz_dnsqps_msg fuzz_dnsqps_tcp fuzz_dnsherd_resp fuzz_dnsherd_msg fuzz_dnsherd_args
 
@@ -2410,13 +2427,13 @@ dnsherd-asan: $(DNSHERD_SRCS)
 dnsherd-tsan: $(DNSHERD_SRCS)
 	$(CC_DEPS) $(TSAN_CFLAGS) $(DNSHERD_SRCS) -o $@ $(TSAN_LDFLAGS) -lssl -lcrypto -lz -lpthread -lm
 
-KARICTL_ASAN_SRCS = tools/admin/karictl.c tools/admin/karictl_report.c src/lib/dns_mem_advice.c
+KARICTL_ASAN_SRCS = $(KARICTL_SRCS)
 karictl-asan: $(KARICTL_ASAN_SRCS)
 	$(CC_DEPS) $(ASAN_CFLAGS) $(KARICTL_ASAN_SRCS) -o $@ $(LDFLAGS) -lcrypto -fsanitize=address,undefined
 
 TAPSTAT_ASAN_SRCS = $(TAPSTAT_SRCS)
 karidns-tapstat-asan: $(TAPSTAT_ASAN_SRCS)
-	$(CC_DEPS) $(ASAN_CFLAGS) $(TAPSTAT_ASAN_SRCS) -o $@ -fsanitize=address,undefined
+	$(CC_DEPS) $(ASAN_CFLAGS) $(TAPSTAT_ASAN_SRCS) -o $@ $(LDFLAGS) -lcrypto -fsanitize=address,undefined
 
 .PHONY: tools-asan
 tools-asan: karicheck-asan karidns-signzone-asan dag-asan karictl-asan karidns-tapstat-asan dnsqps-asan dnsherd-asan

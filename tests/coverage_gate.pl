@@ -77,7 +77,7 @@ my %tier_c_files = map { $_ => 1 } (
     "tools/dag/dag_axfr_client.c", "tools/dag/dag_trace.c", "tools/dag/dag_trace_common.c",
     "tools/dag/dag_iter.c", "tools/dag/dag_roothints.c", "tools/common/dag_idn.c", "tools/dag/dag_tsig_client.c",
     "tools/dag/dag_edns_client.c", "tools/dag/dag_transport.c", "tools/dag/dag_replay.c",
-    "tools/dag/dag_pcap_l4.c", "tools/dag/dag_tcp_reassembly.c", "tools/dag/dag_http.c", "tools/dag/dag_tls.c",
+    "tools/dag/dag_pcap_l4.c", "tools/dag/dag_tcp_reassembly.c", "tools/dag/dag_http.c", "tools/dag/dag_tls.c", "tools/dag/dag_send.c",
     "tools/common/dq_plat.c", "tools/common/dq_text.c", "tools/common/dq_hist.c", "tools/common/dq_tcp_rx.c", "tools/common/dq_resp.c", "tools/common/dq_agent.c",   # shared by dnsqps and dnsherd
     "tools/dnsherd/dnsherd.c", "tools/dnsherd/dnsherd_opts.c", "tools/dnsherd/dnsherd_client.c", "tools/dnsherd/dnsherd_cache.c", "tools/dnsherd/dnsherd_msg.c", "tools/dnsherd/dnsherd_load.c",
     "tools/dnsherd/dnsherd_loop.c", "tools/dnsherd/dnsherd_io.c", "tools/dnsherd/dnsherd_report.c", "tools/dnsherd/dnsherd_agent.c",
@@ -87,6 +87,7 @@ my %tier_c_files = map { $_ => 1 } (
     "dns_zone_canon.c",  # canonical RRs, their order and the ZONEMD digest (moved out of dns_zone_lint.c in G1; shared with the signer)
     "dns_zone_sign.c", "dns_zone_masterfmt.c", "dns_zone_dnssec.c", "dns_zone_dnssec_verify.c",   # G1: the zone signing engine of karidns-signzone, what it shares with the verifier, and the verifier
     "dns_diag.c",        # the diagnostic sink: the text path of the parser and the checks, the JSON document of karicheck --json
+    "dns_json.c",        # the JSON strings of every program (moved out of dns_diag.c in 0.8 R5)
     # 0.6.0 ZoneImporter / ZoneExporter: zone file <-> PowerDNS rows <-> zone file text; the database drivers they use are in Tier D
     "dns_zone_rows.c", "dns_zone_text.c", "dns_zone_import.c", "dns_zone_export.c", "dns_zone_msg.c"
 );

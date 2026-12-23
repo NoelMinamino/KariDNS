@@ -3677,7 +3677,14 @@ is accepted (no inbound transfer / every outbound one
 refused). \fBtransfers\-out\fR replaces the former fixed limit of 4 transfers of
 one zone. Each running outbound transfer is a thread and a TCP connection of its
 own; it holds no reader slot of the server while it waits for its client, so
-\fBtransfers\-out\fR may be raised above 128.
+\fBtransfers\-out\fR may be raised above 128. \fBRaise the primary's
+\fBtransfers\-out\fB together with the secondaries' \fBtransfers\-in\fB /
+\fBtransfers\-per\-ns\fB\fR: a refused transfer is not tried again at once but,
+unless another primary has the zone or a new NOTIFY comes, after the SOA RETRY
+time of the zone (\fBmin\-retry\-time\fR / \fBmax\-retry\-time\fR). A primary
+frees the place of a transfer a moment after the secondary has received it, so
+allow more than the sum over the secondaries of the smaller of the two limits;
+twice the sum is ample.
 .TP 8
 \fBserial\-query\-rate\fR, \fBnotify\-rate\fR
 \fIDefault:\fR \fB20\fR

@@ -25,6 +25,7 @@ done
 T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_migrate.XXXXXX") || exit 1
 chmod 755 "$T"
 . "$ROOT/tests/db/pg_lib.sh"
+. "$ROOT/tests/db/sqlite_lib.sh"
 cleanup() { pg_cleanup; rm -rf "$T"; }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
@@ -67,58 +68,58 @@ else
     DB=$T/s.db
     sqlite3 "$DB" < tests/db/pdns_schema.sqlite3.sql > /dev/null
     sqlite3 "$DB" < "$T/v1.sqlite3.sql" > /dev/null || fail "the version 1 file does not apply"
-    [ "$(sqlite3 "$DB" "SELECT version FROM karidns_schema_version")" = "1" ] && pass "version 1 database" || fail "version row"
-    [ "$(sqlite3 "$DB" "SELECT count(*) FROM pragma_table_info('karidns_zone_tagdefs') WHERE name = 'id'")" = "0" ] && pass "v1: karidns_zone_tagdefs has no id" || fail "v1 has an id column"
+    [ "$(q "$DB" "SELECT version FROM karidns_schema_version")" = "1" ] && pass "version 1 database" || fail "version row"
+    [ "$(q "$DB" "SELECT count(*) FROM pragma_table_info('karidns_zone_tagdefs') WHERE name = 'id'")" = "0" ] && pass "v1: karidns_zone_tagdefs has no id" || fail "v1 has an id column"
     sqlite3 "$DB" < "$T/tagz.sq.sql" > /dev/null
     sqlite3 "$DB" < "$T/more.sql" > /dev/null
-    sqlite3 "$DB" "INSERT INTO karidns_zone_tagdefs (domain_id, kind, tag, cidr) VALUES (1, 'location', 'interleaved', '203.0.113.0/24')" > /dev/null
+    q "$DB" "INSERT INTO karidns_zone_tagdefs (domain_id, kind, tag, cidr) VALUES (1, 'location', 'interleaved', '203.0.113.0/24')" > /dev/null
     "$LOADER" --dump "$T/s1.kdb" --driver sqlite3 --database-file "$DB" 2> "$T/s1.err"; r=$?
     [ "$r" -eq 0 ] && pass "the loader reads a version 1 database (exit 0)" || { fail "dump of the version 1 database: exit $r"; head -3 "$T/s1.err"; }
-    sqlite3 "$DB" "SELECT domain_id || ':' || tag FROM karidns_zone_tagdefs ORDER BY rowid" > "$T/order.before"
+    q "$DB" "SELECT domain_id || ':' || tag FROM karidns_zone_tagdefs ORDER BY rowid" > "$T/order.before"
     NDEF=$(wc -l < "$T/order.before" | tr -d ' ')
     sqlite3 "$DB" < db/karidns_ext_v1_to_v2.sqlite3.sql > /dev/null 2> "$T/m1.err" && pass "the migration applies" || { fail "the migration: $(head -2 "$T/m1.err")"; }
     sqlite3 "$DB" < db/karidns_ext_v1_to_v2.sqlite3.sql > /dev/null 2> "$T/m2.err" && pass "the migration applies a second time" || { fail "second migration: $(head -2 "$T/m2.err")"; }
     # (0.7 review R2 db-sql#4) re-applying v1->v2 preserves existing ids (even with gaps)
-    sqlite3 "$DB" "INSERT INTO karidns_zone_tagdefs (id, domain_id, kind, tag, cidr) VALUES (99, 2, 'location', 'gap-keep', '203.0.113.128/25')" > /dev/null
-    sqlite3 "$DB" < db/karidns_ext_v1_to_v2.sqlite3.sql > /dev/null 2> "$T/m2b.err" && [ "$(sqlite3 "$DB" "SELECT id FROM karidns_zone_tagdefs WHERE tag = 'gap-keep'")" = "99" ] && pass "re-applying SQLite v1->v2 preserves karidns_zone_tagdefs.id" || fail "re-applying SQLite v1->v2 renumbered ids"
-    sqlite3 "$DB" "DELETE FROM karidns_zone_tagdefs WHERE tag = 'gap-keep'" > /dev/null
+    q "$DB" "INSERT INTO karidns_zone_tagdefs (id, domain_id, kind, tag, cidr) VALUES (99, 2, 'location', 'gap-keep', '203.0.113.128/25')" > /dev/null
+    sqlite3 "$DB" < db/karidns_ext_v1_to_v2.sqlite3.sql > /dev/null 2> "$T/m2b.err" && [ "$(q "$DB" "SELECT id FROM karidns_zone_tagdefs WHERE tag = 'gap-keep'")" = "99" ] && pass "re-applying SQLite v1->v2 preserves karidns_zone_tagdefs.id" || fail "re-applying SQLite v1->v2 renumbered ids"
+    q "$DB" "DELETE FROM karidns_zone_tagdefs WHERE tag = 'gap-keep'" > /dev/null
     # (0.7 review R2 db-sql#3) karidns_audit.sqlite3.sql applies cleanly to a schema version 2 database
     cp "$DB" "$T/s_v2_audit.db"
-    sqlite3 "$T/s_v2_audit.db" < db/karidns_audit.sqlite3.sql > /dev/null 2> "$T/aud_v2.err" && [ "$(sqlite3 "$T/s_v2_audit.db" "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'karidns_audit_%'")" -ge 30 ] && pass "karidns_audit.sqlite3.sql applies cleanly to a version 2 database" || { fail "karidns_audit.sqlite3.sql on v2: $(head -2 "$T/aud_v2.err")"; }
-    [ "$(sqlite3 "$DB" "SELECT version FROM karidns_schema_version")" = "2" ] && [ "$(sqlite3 "$DB" "SELECT count(*) FROM karidns_schema_version")" = "1" ] && pass "version 2, one row" || fail "version row after the migration"
-    [ "$(sqlite3 "$DB" "SELECT count(*) FROM pragma_table_info('karidns_zone_tagdefs') WHERE name = 'id' AND pk = 1")" = "1" ] && pass "karidns_zone_tagdefs.id is the primary key" || fail "id column"
-    sqlite3 "$DB" "SELECT domain_id || ':' || tag FROM karidns_zone_tagdefs ORDER BY id" > "$T/order.after"
+    sqlite3 "$T/s_v2_audit.db" < db/karidns_audit.sqlite3.sql > /dev/null 2> "$T/aud_v2.err" && [ "$(q "$T/s_v2_audit.db" "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'karidns_audit_%'")" -ge 30 ] && pass "karidns_audit.sqlite3.sql applies cleanly to a version 2 database" || { fail "karidns_audit.sqlite3.sql on v2: $(head -2 "$T/aud_v2.err")"; }
+    [ "$(q "$DB" "SELECT version FROM karidns_schema_version")" = "2" ] && [ "$(q "$DB" "SELECT count(*) FROM karidns_schema_version")" = "1" ] && pass "version 2, one row" || fail "version row after the migration"
+    [ "$(q "$DB" "SELECT count(*) FROM pragma_table_info('karidns_zone_tagdefs') WHERE name = 'id' AND pk = 1")" = "1" ] && pass "karidns_zone_tagdefs.id is the primary key" || fail "id column"
+    q "$DB" "SELECT domain_id || ':' || tag FROM karidns_zone_tagdefs ORDER BY id" > "$T/order.after"
     cmp -s "$T/order.before" "$T/order.after" && pass "the $NDEF definitions are in the same order (by id)" || { fail "the order of the definitions changed"; diff "$T/order.before" "$T/order.after" | head -4; }
-    [ "$(sqlite3 "$DB" "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'karidns_zone_tagdefs'")" = "3" ] && pass "the three triggers of the table are back" || fail "triggers of karidns_zone_tagdefs"
-    [ "$(sqlite3 "$DB" "PRAGMA integrity_check")" = "ok" ] && pass "integrity_check ok" || fail "integrity_check"
-    sqlite3 "$DB" "DELETE FROM karidns_changes"
-    sqlite3 "$DB" "INSERT INTO karidns_zone_tagdefs (domain_id, kind, tag, cidr) VALUES (2, 'location', 'after', '203.0.113.0/25')" > /dev/null
-    [ "$(sqlite3 "$DB" "SELECT group_concat(domain_id) FROM karidns_changes")" = "2" ] && pass "an INSERT into the new table is logged by its trigger" || fail "trigger after the migration"
-    sqlite3 "$DB" "DELETE FROM karidns_zone_tagdefs WHERE tag = 'after'; DELETE FROM karidns_zone_tagdefs WHERE tag = 'interleaved'" > /dev/null
+    [ "$(q "$DB" "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'karidns_zone_tagdefs'")" = "3" ] && pass "the three triggers of the table are back" || fail "triggers of karidns_zone_tagdefs"
+    [ "$(q "$DB" "PRAGMA integrity_check")" = "ok" ] && pass "integrity_check ok" || fail "integrity_check"
+    q "$DB" "DELETE FROM karidns_changes"
+    q "$DB" "INSERT INTO karidns_zone_tagdefs (domain_id, kind, tag, cidr) VALUES (2, 'location', 'after', '203.0.113.0/25')" > /dev/null
+    [ "$(q "$DB" "SELECT group_concat(domain_id) FROM karidns_changes")" = "2" ] && pass "an INSERT into the new table is logged by its trigger" || fail "trigger after the migration"
+    q "$DB" "DELETE FROM karidns_zone_tagdefs WHERE tag = 'after'; DELETE FROM karidns_zone_tagdefs WHERE tag = 'interleaved'" > /dev/null
     "$LOADER" --dump "$T/s2.kdb" --driver sqlite3 --database-file "$DB" 2> "$T/s2.err"; r=$?
     [ "$r" -eq 0 ] && pass "the loader reads the migrated database" || fail "dump after the migration: exit $r"
     # the interleaved definition was deleted again: the dump equals the first one without it
-    sqlite3 "$DB" "INSERT INTO karidns_zone_tagdefs (domain_id, kind, tag, cidr) VALUES (1, 'location', 'interleaved', '203.0.113.0/24')" > /dev/null
+    q "$DB" "INSERT INTO karidns_zone_tagdefs (domain_id, kind, tag, cidr) VALUES (1, 'location', 'interleaved', '203.0.113.0/24')" > /dev/null
     "$LOADER" --dump "$T/s3.kdb" --driver sqlite3 --database-file "$DB" 2> /dev/null
     cmp -s "$T/s1.kdb" "$T/s3.kdb" && pass "the dump of the migrated database equals the dump of the version 1 database (byte for byte)" || fail "the dump changed with the migration"
-    sqlite3 "$DB" < db/karidns_ext.sqlite3.sql > /dev/null 2>&1 && [ "$(sqlite3 "$DB" "SELECT version FROM karidns_schema_version")" = "3" ] && pass "the version 3 file applies to a migrated database: version 3 (idempotent)" || fail "version 3 file on a migrated database"
+    sqlite3 "$DB" < db/karidns_ext.sqlite3.sql > /dev/null 2>&1 && [ "$(q "$DB" "SELECT version FROM karidns_schema_version")" = "3" ] && pass "the version 3 file applies to a migrated database: version 3 (idempotent)" || fail "version 3 file on a migrated database"
     "$LOADER" --dump "$T/s3b.kdb" --driver sqlite3 --database-file "$DB" 2> "$T/s3b.err"; r=$?
     [ "$r" -eq 0 ] && pass "the loader reads the version 3 database (exit 0)" || { fail "version 3 database: exit $r"; head -2 "$T/s3b.err"; }
     # items D and E: a version 3 file made before the generation and the versions gets them when the ext file is applied again
-    sqlite3 "$DB" "DROP TRIGGER karidns_changes_generation; DROP TRIGGER karidns_zone_state_del; DROP TRIGGER karidns_zone_versions_prune; DROP TABLE karidns_zone_version_rrsets; DROP TABLE karidns_zone_versions; DROP TABLE karidns_zone_state" > /dev/null 2>&1
-    [ "$(sqlite3 "$DB" "SELECT count(*) FROM sqlite_master WHERE name LIKE 'karidns_zone_state%' OR name LIKE 'karidns_zone_version%'")" = "0" ] && pass "D and E: a version 3 database without the generation and the versions" || fail "D and E: the objects are still there"
+    q "$DB" "DROP TRIGGER karidns_changes_generation; DROP TRIGGER karidns_zone_state_del; DROP TRIGGER karidns_zone_versions_prune; DROP TABLE karidns_zone_version_rrsets; DROP TABLE karidns_zone_versions; DROP TABLE karidns_zone_state" > /dev/null 2>&1
+    [ "$(q "$DB" "SELECT count(*) FROM sqlite_master WHERE name LIKE 'karidns_zone_state%' OR name LIKE 'karidns_zone_version%'")" = "0" ] && pass "D and E: a version 3 database without the generation and the versions" || fail "D and E: the objects are still there"
     "$LOADER" --dump "$T/s5.kdb" --driver sqlite3 --database-file "$DB" 2> /dev/null; r=$?
     [ "$r" -eq 0 ] && cmp -s "$T/s3b.kdb" "$T/s5.kdb" && pass "D and E: the loader reads it as before" || fail "D and E: loader without the new tables (exit $r)"
     sqlite3 "$DB" < db/karidns_ext.sqlite3.sql > /dev/null 2> "$T/m5.err" && pass "D and E: the ext file applies again" || { fail "D and E: applying the ext file: $(head -2 "$T/m5.err")"; }
-    [ "$(sqlite3 "$DB" "SELECT version FROM karidns_schema_version")" = "3" ] && [ "$(sqlite3 "$DB" "SELECT count(*) FROM karidns_zone_state")" = "$(sqlite3 "$DB" "SELECT count(*) FROM domains")" ] && pass "D and E: version 3, a generation row (0) for every zone" || fail "D and E: version row or the rows of karidns_zone_state"
-    [ "$(sqlite3 "$DB" "SELECT sum(generation) FROM karidns_zone_state")" = "0" ] && pass "D and E: the generation of a zone nobody changed is 0" || fail "D and E: generation not 0"
-    sqlite3 "$DB" "INSERT INTO domainmetadata (domain_id, kind, content) VALUES (1, 'X-MIG', '1')" > /dev/null
-    [ "$(sqlite3 "$DB" "SELECT generation > 0 FROM karidns_zone_state WHERE domain_id = 1")" = "1" ] && pass "D and E: a change of the zone grows its generation" || fail "D and E: the generation trigger"
-    sqlite3 "$DB" "DELETE FROM domainmetadata WHERE kind = 'X-MIG'" > /dev/null
-    sqlite3 "$DB" < db/karidns_ext.sqlite3.sql > /dev/null 2>&1 && [ "$(sqlite3 "$DB" "SELECT count(*) FROM sqlite_master WHERE type = 'trigger'")" = "31" ] && pass "D and E: and again: nothing is added twice (31 triggers)" || fail "D and E: applied twice"
+    [ "$(q "$DB" "SELECT version FROM karidns_schema_version")" = "3" ] && [ "$(q "$DB" "SELECT count(*) FROM karidns_zone_state")" = "$(q "$DB" "SELECT count(*) FROM domains")" ] && pass "D and E: version 3, a generation row (0) for every zone" || fail "D and E: version row or the rows of karidns_zone_state"
+    [ "$(q "$DB" "SELECT sum(generation) FROM karidns_zone_state")" = "0" ] && pass "D and E: the generation of a zone nobody changed is 0" || fail "D and E: generation not 0"
+    q "$DB" "INSERT INTO domainmetadata (domain_id, kind, content) VALUES (1, 'X-MIG', '1')" > /dev/null
+    [ "$(q "$DB" "SELECT generation > 0 FROM karidns_zone_state WHERE domain_id = 1")" = "1" ] && pass "D and E: a change of the zone grows its generation" || fail "D and E: the generation trigger"
+    q "$DB" "DELETE FROM domainmetadata WHERE kind = 'X-MIG'" > /dev/null
+    sqlite3 "$DB" < db/karidns_ext.sqlite3.sql > /dev/null 2>&1 && [ "$(q "$DB" "SELECT count(*) FROM sqlite_master WHERE type = 'trigger'")" = "31" ] && pass "D and E: and again: nothing is added twice (31 triggers)" || fail "D and E: applied twice"
     "$LOADER" --dump "$T/s6.kdb" --driver sqlite3 --database-file "$DB" 2> /dev/null; r=$?
     [ "$r" -eq 0 ] && cmp -s "$T/s3b.kdb" "$T/s6.kdb" && pass "D and E: the dump is the same bytes" || fail "D and E: the dump changed (exit $r)"
-    sqlite3 "$DB" "UPDATE karidns_schema_version SET version = 4" > /dev/null
+    q "$DB" "UPDATE karidns_schema_version SET version = 4" > /dev/null
     "$LOADER" --dump "$T/s4.kdb" --driver sqlite3 --database-file "$DB" 2> "$T/s4.err"; r=$?
     [ "$r" -eq 3 ] && grep -q "versions 1 to 3" "$T/s4.err" && pass "version 4 is refused (exit 3, 'versions 1 to 3')" || { fail "version 4: exit $r"; head -2 "$T/s4.err"; }
 fi
@@ -187,6 +188,7 @@ else
     fi
 fi
 
+q_report
 echo
 if [ "$FAILS" -eq 0 ]; then echo "=== run_db_schema_migrate_test: all $PASS checks passed ($SKIPS skipped) ==="; exit 0; fi
 echo "=== run_db_schema_migrate_test: $FAILS check(s) FAILED ($PASS passed, $SKIPS skipped) ==="

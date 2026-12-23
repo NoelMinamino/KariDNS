@@ -42,7 +42,6 @@ typedef struct { char *verb; unsigned n; char *k[DQ_MSG_MAXKV], *v[DQ_MSG_MAXKV]
 /* buf holds len bytes and has room for one more (a NUL is put after them); it is cut up in place.  0 = ok */
 int dq_msg_parse(char *buf, size_t len, dq_msg_t *m, char *err, size_t errlen);
 const char *dq_msg_get(const dq_msg_t *m, const char *key);
-bool dq_str_u64(const char *s, uint64_t lim, uint64_t *out);          /* decimal digits only, at most lim */
 bool dq_msg_u64(const dq_msg_t *m, const char *key, uint64_t *out);   /* decimal digits only, at most 2^58 */
 bool dq_msg_sum(const dq_msg_t *m, const char *key, uint64_t *out);   /* a sum of ns or octets: decimal digits, any 64-bit value (tools#1) */
 typedef struct { char *p; size_t len; bool ovf; } dq_msgb_t;           /* p: 4 bytes of length, then the lines */

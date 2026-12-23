@@ -2448,6 +2448,13 @@ KARIDNS_TOOL_FN void kc_db_memory(const server_config_t *cfg, const kc_msum_t *m
     }
 }
 
+/* what to do without a loader: it comes with the server, which is FreeBSD-only (karidns-tools on Linux has karicheck without it) */
+#if defined(__FreeBSD__)
+#define KC_NO_LOADER_HINT "install the karidns-sqlite3, karidns-postgresql or karidns-db package, or set loader-path"
+#else
+#define KC_NO_LOADER_HINT "it is part of the DNS server, which runs on FreeBSD only: run karicheck db there"
+#endif
+
 /* karicheck db [view] [config_path] */
 KARIDNS_TOOL_FN int kc_db_main(const char *config_path, const char *view_arg) {
     setvbuf(stdout, NULL, _IOLBF, 0);                   // the lines of stdout and stderr come out in the order they were written even in a pipe
@@ -2473,7 +2480,7 @@ KARIDNS_TOOL_FN int kc_db_main(const char *config_path, const char *view_arg) {
     struct stat lst;
     if (stat(lp, &lst) != 0 && errno == ENOENT) {
         dns_diag(DIAG_ERROR, DC_DB_LOADER_MISSING, NULL, 0, "DB support is not installed: the database loader '%s' does not exist (this installation has no karidns-dbloader; "
-                        "install the karidns-sqlite3, karidns-postgresql or karidns-db package, or set loader-path)\n", kc_pr(lp));
+                        KC_NO_LOADER_HINT ")\n", kc_pr(lp));
         return 1;
     }
     const view_config_t *only = NULL;

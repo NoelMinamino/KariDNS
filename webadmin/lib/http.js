@@ -159,11 +159,23 @@ const SECURITY = {
   'Cross-Origin-Resource-Policy': 'same-origin',
 };
 
-function send(ctx, status, headers, payload) {
-  const { res, app } = ctx;
-  if (res.headersSent) { res.end(); return; }
+function headersOf(ctx, headers) {
   const extra = { ...SECURITY, 'X-Request-Id': ctx.id, ...headers };
-  if (app.settings['public-origin'].startsWith('https:')) extra['Strict-Transport-Security'] = 'max-age=31536000';
+  if (ctx.app.settings['public-origin'].startsWith('https:')) extra['Strict-Transport-Security'] = 'max-age=31536000';
+  return extra;
+}
+
+// a handler that writes its answer piece by piece starts it here (the live view, handlers/fleet.js); dispatch ends it when the handler returns
+export function startStream(ctx, headers) {
+  ctx.status = 200;
+  ctx.res.writeHead(200, headersOf(ctx, headers));
+  ctx.res.flushHeaders();
+}
+
+function send(ctx, status, headers, payload) {
+  const { res } = ctx;
+  if (res.headersSent) { res.end(); return; }
+  const extra = headersOf(ctx, headers);
   ctx.status = status;
   // (no Content-Length in a 204 or a 304: RFC 9110 section 8.6 and 15.4.5; a HEAD answer keeps the length of the body it does not send)
   res.writeHead(status, status === 204 || status === 304 ? extra : { ...extra, 'Content-Length': Buffer.byteLength(payload) });
@@ -212,7 +224,7 @@ export async function dispatch(app, router, req, res) {
     ctx.route = m.route;
     ctx.params = m.params;
     if (m.route.auth === 'user') {
-      await authenticate(app, ctx, m.route);
+      await (app.authenticate ?? authenticate)(app, ctx, m.route);       // (app.authenticate: the stateless mode, stateless.js)
       const who = ctx.auth.principal.id;
       const wait = app.buckets.api.take(who) || (UNSAFE.has(req.method) ? app.buckets.write.take(who) : 0) || (m.route.bucket ? app.buckets[m.route.bucket].take(who) : 0);
       if (wait) throw new ApiError(429, 'rate-limited', 'too many requests', { headers: { 'Retry-After': String(wait) } });

@@ -302,7 +302,7 @@ static void *ctl_server(void *arg) {
             else send(c, out, mode == 7 ? 5 : sizeof(out), 0);
         } else if (!strncmp(b, "obspage", 7)) {                /* karictl stats: a page of zones (the first page says there are more) */
             zone_observatory_snapshot_t z[2]; memset(z, 0, sizeof(z));
-            snprintf(z[0].domain, sizeof(z[0].domain), "a\"b\\c.test."); snprintf(z[0].view_name, sizeof(z[0].view_name), "v1");
+            snprintf(z[0].domain, sizeof(z[0].domain), "a\"b\\c.test."); snprintf(z[0].view_name, sizeof(z[0].view_name), "v1\xE9\xC3\xA9");
             snprintf(z[1].domain, sizeof(z[1].domain), "d.test."); z[1].is_secondary = true; z[1].last_transfer_time = 1700000000;
             z[0].queries_total = 5; z[0].tcp_queries = 2; z[1].queries_total = 7;
             bool first = strstr(b, " -\n") != NULL;   /* (no cursor) */
@@ -368,7 +368,28 @@ static void test_karictl(void) {
         run_tool(karictl_main, "karictl", "-c", cp, "stats", NULL);
     }
     g_ctl_mode = 0;
-    run_tool(karictl_main, "karictl", "-c", cp, "stats", "-f", "json", NULL);
+    {   /* RFC 8259 8.1: a view name with an octet that is no UTF-8 */
+        char jp[300], js[16384];
+        snprintf(jp, sizeof(jp), "%s/stats.json", g_tmp);
+        g_out_path = jp;
+        assert(run_tool(karictl_main, "karictl", "-c", cp, "stats", "-f", "json", NULL) == 0);
+        g_out_path = NULL;
+        FILE *jf = fopen(jp, "r");
+        assert(jf);
+        js[fread(js, 1, sizeof(js) - 1, jf)] = '\0';
+        fclose(jf);
+        assert(strstr(js, "{\"zone\":\"a\\\"b\\\\c.test.\",\"view\":\"v1\xEF\xBF\xBD\xC3\xA9\","));
+        /* the same name as a Prometheus label: the page must be UTF-8 too, and the octet stays visible */
+        g_out_path = jp;
+        assert(run_tool(karictl_main, "karictl", "-c", cp, "stats", NULL) == 0);
+        g_out_path = NULL;
+        jf = fopen(jp, "r");
+        assert(jf);
+        js[fread(js, 1, sizeof(js) - 1, jf)] = '\0';
+        fclose(jf);
+        assert(strstr(js, "zone=\"a\\\"b\\\\c.test.\",view=\"v1\\\\233\xC3\xA9\""));
+        assert(!strstr(js, "\xE9\xC3\xA9"));
+    }
     run_tool(karictl_main, "karictl", "-c", cp, "stats", "--format=prometheus", "--limit", "2", NULL);
     run_tool(karictl_main, "karictl", "-c", cp, "stats", "--format", "json", "--limit", "1", NULL);
     run_tool(karictl_main, "karictl", "-c", cp, "stats", "--zones", "*.test", "--after", "0.2.abc", NULL);
@@ -798,7 +819,9 @@ static void r3z1_lint(lint_out_t *o, const char *body, bool dup_on, double *secs
     double tp = r3z1_now();
     char *buf = arena_strdup(&a, text);
     free(text);
-    assert(buf && parse_zone_fast(buf, strlen(buf), &a, &ctx) >= 0);
+    int rc = buf ? parse_zone_fast(buf, strlen(buf), &a, &ctx) : -1;
+    if (rc < 0) fprintf(stderr, "r3z1_lint: the parser refused the zone text (%d), line %zu: %s\n", rc, err.error_line, !buf ? "no memory" : err.error_message ? err.error_message : "(no message)");
+    assert(rc >= 0);
     build_zone_index(&a, true);
     g_r3z1_prep = r3z1_now() - tp;
     uint8_t chk[ZC_N];
@@ -822,11 +845,16 @@ static void r3z1_lint(lint_out_t *o, const char *body, bool dup_on, double *secs
     zone_arena_destroy(&a);
 }
 
+/* n lines of fmt, then tail.  fmt holds one or two conversions, each of a size_t: both get the number of the line (C11 7.21.6.1: an argument too many is ignored,
+ * one too few is undefined: the salts of the NSEC3 lines below were once whatever the register held, and a zone with an odd number of hex digits was refused) */
 static char *r3z1_body(size_t n, const char *fmt, const char *tail) {
+    size_t conv = 0;
+    for (const char *f = fmt; (f = strchr(f, '%')); f++) conv++;
+    assert(conv >= 1 && conv <= 2 && !strstr(fmt, "%%"));
     char *b = malloc(n * 160 + strlen(tail) + 16), *p = b;
     assert(b);
     *p = '\0';
-    for (size_t i = 0; i < n; i++) p += sprintf(p, fmt, i);
+    for (size_t i = 0; i < n; i++) p += sprintf(p, fmt, i, i);
     strcpy(p, tail);
     return b;
 }
@@ -1114,8 +1142,7 @@ static void test_r3z1_lint_walks(void) {
     }
 
     /* the NSEC3 chains (lint_nsec3()): 50000 chains of one RR each, all with salts of their own, no NSEC3PARAM, beside 50000 apex TXT.  The old scan of the arena for each
-     * chain took 2.5 s here against 0.04 s: only 9 times the parse and index (a step costs about a nanosecond), so this is a smoke test of the new code, not a
-     * guard that a relative bound of 10 can tell from the old one; the findings below are the guard of the result */
+     * chain takes 47 s here against 0.24 s (parse and index 0.5 s): ten times over the bound */
     {
         char *b1 = r3z1_body(R3Z1_LINT_N / 2, "%032zx NSEC3 1 0 0 %08zx 00000000000000000000000000000000 A\n", ""), *b2 = r3z1_body(R3Z1_LINT_N / 2, "@ TXT \"t%zu\"\n", "");
         b = malloc(strlen(b1) + strlen(b2) + 1);
@@ -1129,6 +1156,12 @@ static void test_r3z1_lint_walks(void) {
         printf("  -> %d NSEC3 chains and no NSEC3PARAM beside %d apex TXT: %.4f s (parse and index %.4f s)\n", R3Z1_LINT_N / 2, R3Z1_LINT_N / 2, dt, g_r3z1_prep);
         if (!R3Z1_FAST(dt) || !strstr(o->text, "matches no NSEC3PARAM")) fprintf(stderr, "R3-Z1 NSEC3 chains: %.3f s\n%.2000s", dt, o->text);
         assert(R3Z1_FAST(dt) && strstr(o->text, "matches no NSEC3PARAM"));
+        /* (each RR is a chain of its own: the first one, and the second right after it) */
+        static const char *const CHAINS[] = { "NSEC3 chain (hash algorithm 1, iterations 0, salt 00000000; 1 RRs)", "NSEC3 chain (hash algorithm 1, iterations 0, salt 00000001; 1 RRs)" };
+        for (size_t i = 0; i < N(CHAINS); i++) {
+            if (!strstr(o->text, CHAINS[i])) fprintf(stderr, "R3-Z1 NSEC3 chains: no finding for \"%s\"\n%.2000s", CHAINS[i], o->text);
+            assert(strstr(o->text, CHAINS[i]));
+        }
     }
     /* their findings: a chain that an NSEC3PARAM (Flags 0) selects, one it does not select, a chain of another hash algorithm and one with iterations */
     r3z1_lint(o,

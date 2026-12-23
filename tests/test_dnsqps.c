@@ -8,6 +8,8 @@
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <pthread.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -193,6 +195,17 @@ static void test_hist(void) {
         CHECK(strstr(buf, "\"server\":\"192.0.2.1:53 \\\"x\\\"\""));
         CHECK(strstr(buf, "[Interval] t=1.0s sent=10"));
         CHECK(!strstr(buf, "Truncated") && strstr(buf, "\"truncated\":0"));   /* the text line only when there are any */
+    }
+    f = tmpfile();   /* RFC 8259 8.1: a server name with an octet that is no UTF-8, and one that is */
+    if (f) {
+        snprintf(rep.server, sizeof rep.server, "caf\xE9 \xC3\xA9\x7F");
+        dq_print_json(f, &rep);
+        rewind(f);
+        char buf[8192];
+        size_t got = fread(buf, 1, sizeof buf - 1, f);
+        buf[got] = '\0';
+        fclose(f);
+        CHECK(strstr(buf, "\"server\":\"caf\xEF\xBF\xBD \xC3\xA9\\u007f\","));
     }
     /* TC=1 answers (an RRL slip): counted, merged, in the text and the JSON */
     rep.c.truncated = 250;
@@ -1620,6 +1633,9 @@ static void run_tcp_io(bool keep, unsigned close_after) {
     ra.close_after = close_after;
     atomic_init(&ra.stop, false);
     CHECK(dq_reflect_tcp_socket("127.0.0.1", 0, &ra.s, &port, err, sizeof err) == 0);
+    int nodelay = 0;
+    socklen_t ndl = sizeof nodelay;
+    CHECK(getsockopt(ra.s, IPPROTO_TCP, TCP_NODELAY, &nodelay, &ndl) == 0 && nodelay != 0);   /* the answers to pipelined queries are not held back (Nagle) */
     pthread_t th;
     pthread_create(&th, NULL, tcp_refl_thread, &ra);
     dq_cfg_t c;
