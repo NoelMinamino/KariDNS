@@ -51,11 +51,11 @@ echo "key \"karictl\" { algorithm hmac-sha256; secret \"$SECRET\"; };" > "$W/ctl
 chmod 600 "$W/ctl.conf"
 CS="$KARICTL -s $W/s.sock -f $W/ctl.conf"
 
-serial() { "$DAG" @127.0.0.1 -p "$PS" h.test SOA +short +nohexdump +time=10 +tries=2 2>/dev/null | awk '{ print $3; exit }'; }
+serial() { "$DAG" @127.0.0.1 -p "$PS" h.test SOA +short +nohexdump +time=${1:-10} +tries=2 2>/dev/null | awk '{ print $3; exit }'; }
 # wait_serial N : the secondary serves serial N within 15 s
 wait_serial() {
     _i=0
-    while [ $_i -lt 150 ]; do [ "$(serial)" = "$1" ] && return 0; sleep 0.2; _i=$((_i + 1)); done
+    while [ $_i -lt 150 ]; do [ "$(serial 1)" = "$1" ] && return 0; sleep 0.2; _i=$((_i + 1)); done
     return 1
 }
 set_serial() { echo "$1" > "$W/serial.new"; mv "$W/serial.new" "$W/serial"; }

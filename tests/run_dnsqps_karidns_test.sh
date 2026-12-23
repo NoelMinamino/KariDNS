@@ -96,7 +96,7 @@ for opts in "+dnssec" "+bufsize=4096" "+nsid" "+cookie" "+cookie=random" "+edns 
     while :; do
         attempt=$((attempt + 1))
         # shellcheck disable=SC2086
-        "$DQ" -r -s 127.0.0.1 -p "$PORT" -d "$W/q.txt" -N 400 -T 1 -q 16 -t 10 --json $opts > "$W/o.json" 2>/dev/null
+        "$DQ" -r -s 127.0.0.1 -p "$PORT" -d "$W/q.txt" -N 400 -T 1 -q 16 -t 1 --json $opts > "$W/o.json" 2>/dev/null
         d=$(jnum completed < "$W/o.json"); nx=$(jnum NXDOMAIN < "$W/o.json"); no=$(jnum NOERROR < "$W/o.json")
         if [ $(( ${nx:-0} + ${no:-0} )) -ne "${d:-0}" ]; then fail "options '$opts': rcodes other than NOERROR and NXDOMAIN"; break; fi
         [ "${d:-0}" -ge 360 ] && break
@@ -107,20 +107,20 @@ echo "ok: option sets"
 
 # per-line options of the query file
 printf 'www.example.test A +dnssec +nsid\nmail.example.test MX +padding=128 +cookie\nwww.example.test AAAA +subnet=192.0.2.0/24 +bufsize=1232\ntxt.example.test TXT +nord\n' > "$W/q2.txt"
-"$DQ" -r -s 127.0.0.1 -p "$PORT" -d "$W/q2.txt" -N 400 -T 1 -q 16 -t 10 --json > "$W/p.json" 2>/dev/null
+"$DQ" -r -s 127.0.0.1 -p "$PORT" -d "$W/q2.txt" -N 400 -T 1 -q 16 -t 1 --json > "$W/p.json" 2>/dev/null
 d=$(jnum completed < "$W/p.json"); no=$(sed -n 's/.*"NOERROR":\([0-9]*\).*/\1/p' "$W/p.json")
 [ "${d:-0}" -ge 300 ] && [ "${no:-0}" -eq "$d" ] || fail "per-line options: completed ${d:-?}, NOERROR ${no:-0}"
 echo "ok: per-line options"
 
 # TC=1 answers are counted (truncated): every answer for big TXT without EDNS, none with +bufsize=4096 or for the small names
 printf 'big.example.test TXT +noedns\n' > "$W/tc.txt"
-"$DQ" -r -s 127.0.0.1 -p "$PORT" -d "$W/tc.txt" -N 400 -T 1 -q 16 -t 10 --json > "$W/tc.json" 2>/dev/null
+"$DQ" -r -s 127.0.0.1 -p "$PORT" -d "$W/tc.txt" -N 400 -T 1 -q 16 -t 1 --json > "$W/tc.json" 2>/dev/null
 d=$(jnum completed < "$W/tc.json"); tc=$(jnum truncated < "$W/tc.json")
 [ "${d:-0}" -ge 300 ] && [ "${tc:-x}" = "$d" ] || fail "TC: completed ${d:-?}, truncated ${tc:-?} (want all of them)"
-"$DQ" -r -s 127.0.0.1 -p "$PORT" -d "$W/tc.txt" -N 400 -T 1 -q 16 -t 10 > "$W/tc.out" 2>/dev/null
+"$DQ" -r -s 127.0.0.1 -p "$PORT" -d "$W/tc.txt" -N 400 -T 1 -q 16 -t 1 > "$W/tc.out" 2>/dev/null
 grep -q '^  Truncated (TC=1): *[0-9]* (100.00%)' "$W/tc.out" || fail "TC: no 'Truncated (TC=1)' line in the text report ($(grep -i trunc "$W/tc.out"))"
 printf 'big.example.test TXT +bufsize=4096\n' > "$W/notc.txt"
-"$DQ" -r -s 127.0.0.1 -p "$PORT" -d "$W/notc.txt" -N 400 -T 1 -q 16 -t 10 --json > "$W/notc.json" 2>/dev/null
+"$DQ" -r -s 127.0.0.1 -p "$PORT" -d "$W/notc.txt" -N 400 -T 1 -q 16 -t 1 --json > "$W/notc.json" 2>/dev/null
 d=$(jnum completed < "$W/notc.json"); tc=$(jnum truncated < "$W/notc.json"); tc1=$(jnum truncated < "$W/r1.json")
 [ "${d:-0}" -ge 300 ] && [ "${tc:-x}" = "0" ] && [ "${tc1:-x}" = "0" ] || fail "TC: +bufsize=4096 completed ${d:-?} truncated ${tc:-?}; the query file run truncated ${tc1:-?} (want 0)"
 echo "ok: truncated answers counted"

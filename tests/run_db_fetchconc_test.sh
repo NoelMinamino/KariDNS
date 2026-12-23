@@ -114,7 +114,7 @@ burst() {   # burst OUTFILE: one query for www.<zone> of every zone, 60 at a tim
     # under TSan / slow CI VMs a 60-way burst can exceed 800 ms for a few zones, so retry like the fetch-rate 20 section below)
     perl -e 'for $i (0..'"$((NZ - 1))"') { printf "www.c%04d.test\n", $i }' > "$T/names"
     _bw0=$(wq_sum); _bi0=$(iqd)
-    xargs -P 60 -n 1 sh -c 'echo "$0 $(./dag @127.0.0.1 -p '"$PORT"' "$0" A +short +nohexdump +time=10 +tries=4 2>/dev/null | grep -v "^;;" | head -1)"' < "$T/names" | sort > "$1"
+    xargs -P 60 -n 1 sh -c 'echo "$0 $(./dag @127.0.0.1 -p '"$PORT"' "$0" A +short +nohexdump +time=2 +tries=4 2>/dev/null | grep -v "^;;" | head -1)"' < "$T/names" | sort > "$1"
     BURST_INFO="the workers read $(( $(wq_sum) - _bw0 )) queries during the burst of $NZ (up to 4 tries each), net.inet.ip.intr_queue_drops +$(( $(iqd) - _bi0 ))"
 }
 # burst_diag OUT EXPECTED: what tells a query lost in the kernel (fewer read by the workers than sent, the netisr queue dropped some) from one the
@@ -222,7 +222,7 @@ start_srv
 [ "$(rate)" = "20/s" ] && pass "dbstatus shows rate=20/s" || fail "rate: '$(rate)'"
 perl -e 'for $i (0..39) { printf "www.c%04d.test\n", $i }' > "$T/names"
 T0=$(date +%s)
-xargs -P 40 -n 1 sh -c 'echo "$0 $(./dag @127.0.0.1 -p '"$PORT"' "$0" A +short +nohexdump +time=10 +tries=4 2>/dev/null | grep -v "^;;" | head -1)"' < "$T/names" | sort > "$T/outr"
+xargs -P 40 -n 1 sh -c 'echo "$0 $(./dag @127.0.0.1 -p '"$PORT"' "$0" A +short +nohexdump +time=1 +tries=4 2>/dev/null | grep -v "^;;" | head -1)"' < "$T/names" | sort > "$T/outr"
 T1=$(date +%s)
 head -40 "$T/expected" > "$T/expected40"
 if cmp -s "$T/outr" "$T/expected40"; then pass "all 40 queries were answered, with the right address, in $((T1 - T0)) s"; else fail "wrong or missing answers: $(diff "$T/expected40" "$T/outr" | head -5 | tr '\n' ' ')"; fi
