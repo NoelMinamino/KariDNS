@@ -58,7 +58,7 @@ stage() {
 finish() {
     _p=$1; _d=$W/debian/$1
     install -D -m 0644 LICENSE "$_d/usr/share/doc/$_p/copyright"
-    printf '%s (%s) unstable; urgency=medium\n\n  * The changes are in https://github.com/NoelMinamino/KariDNS/blob/main/CHANGES.md\n\n -- Noel Minamino <NoelMinamino@users.noreply.github.com>  %s\n' \
+    printf '%s (%s) unstable; urgency=medium\n\n  * The changes are in CHANGES.md of the source repository.\n\n -- Noel Minamino <NoelMinamino@users.noreply.github.com>  %s\n' \
         "$_p" "$VERSION" "$(date -R -r VERSION)" | gzip -9n > "$W/changelog.gz"
     install -m 0644 "$W/changelog.gz" "$_d/usr/share/doc/$_p/changelog.gz"
     find "$_d" -type f -perm 0444 -exec chmod 0644 {} +
