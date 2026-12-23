@@ -446,6 +446,7 @@ jobs:
           echo "::group::🧪 [Verification] Test extracting tar.gz and executing dag"
           TAR_FILE=$(ls dist/dag-*-macos-*.tar.gz | head -n 1)
           mkdir -p test_tar
+          sh tests/run_linux_pkg_owner_test.sh "$TAR_FILE"      # (a tar.gz is read the same way on every system)
           tar -xzf "$TAR_FILE" -C test_tar
           ./test_tar/dag-*/dag www.google.com A @8.8.8.8
           ./test_tar/dag-*/dnsqps --version
