@@ -251,6 +251,7 @@ tools/dnsqps/dnsqps_stats.c
 tools/dnsherd/dnsherd_agent.c
 tools/dnsherd/dnsherd_report.c
 tests/run_dnsqps_agent_test.sh
+tests/run_dnsqps_tls_test.sh
 tests/run_dnsherd_test.sh
 docs/dnsqps.md
 docs/dnsherd.md
