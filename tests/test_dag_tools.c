@@ -570,6 +570,51 @@ static void test_dag_transport_helpers(void) {
         assert(tcp_send_all(-1, big, 0));        /* nothing to send */
     }
 
+    // 0b. RFC 7766 §8: dag_send_joined() gives the length and the message to the socket in one write (a datagram socket keeps the writes apart: one
+    //     write is one datagram), and every byte of a body larger than its buffer; connect_tcp() sets TCP_NODELAY as dig does
+    {
+        int sp[2];
+        assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, sp) == 0);
+        uint8_t got[64];
+        assert(dag_send_joined(sp[1], NULL, "\x00\x05", 2, "hello", 5));
+        assert(recv(sp[0], got, sizeof(got), 0) == 7 && memcmp(got, "\x00\x05hello", 7) == 0);
+        assert(dag_send_joined(sp[1], NULL, "\x00\x00", 2, NULL, 0));   /* --break tcp-zero-length: the length alone */
+        assert(recv(sp[0], got, sizeof(got), 0) == 2);
+        close(sp[0]);
+        close(sp[1]);
+
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+        static uint8_t big[1 << 18], back[3 + (1 << 18)];
+        for (size_t i = 0; i < sizeof(big); i++) big[i] = (uint8_t)(i * 37 + 1);
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+            close(sp[0]);
+            _exit(dag_send_joined(sp[1], NULL, "abc", 3, big, sizeof(big)) ? 0 : 1);
+        }
+        close(sp[1]);
+        size_t n = 0;
+        for (ssize_t r; n < sizeof(back) && (r = read(sp[0], back + n, sizeof(back) - n)) > 0; ) n += (size_t)r;
+        int st = 0;
+        waitpid(pid, &st, 0);
+        assert(WIFEXITED(st) && WEXITSTATUS(st) == 0 && n == sizeof(back) && memcmp(back, "abc", 3) == 0 && memcmp(back + 3, big, sizeof(big)) == 0);
+        assert(!dag_send_joined(-1, NULL, big, sizeof(big), NULL, 0));   /* a head that does not fit */
+        close(sp[0]);
+
+        struct sockaddr_in sa;
+        socklen_t sl = sizeof(sa);
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family = AF_INET;
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        int ls = socket(AF_INET, SOCK_STREAM, 0), on = 0;
+        assert(ls >= 0 && bind(ls, (struct sockaddr *)&sa, sizeof(sa)) == 0 && listen(ls, 1) == 0 && getsockname(ls, (struct sockaddr *)&sa, &sl) == 0);
+        int s = connect_tcp("127.0.0.1", ntohs(sa.sin_port), NULL, 5);
+        sl = sizeof(on);
+        assert(s >= 0 && getsockopt(s, IPPROTO_TCP, TCP_NODELAY, &on, &sl) == 0 && on != 0);
+        close(s);
+        close(ls);
+    }
+
     // 1. parse_proxy_arg
     query_opts_t qo;
     memset(&qo, 0, sizeof(qo));

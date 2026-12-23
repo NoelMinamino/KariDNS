@@ -126,14 +126,15 @@ if command -v openssl >/dev/null 2>&1 &&
    openssl req -x509 -newkey rsa:2048 -nodes -keyout "$W/k.pem" -out "$W/c.pem" -days 2 -subj "/CN=dot.example.test" >/dev/null 2>&1 &&
    openssl req -x509 -newkey rsa:2048 -nodes -keyout "$W/k2.pem" -out "$W/other.pem" -days 2 -subj "/CN=other.example.test" >/dev/null 2>&1; then
     sleep 60 | openssl s_server -accept "$P6" -cert "$W/c.pem" -key "$W/k.pem" -quiet > "$W/s_server.log" 2>&1 &   # (stdin kept open: at EOF it stops)
+    # (it serves one client after the other: a query that must end with a refused certificate or an answer has 10 s, on a loaded host the handshake alone can take more than one)
     PIDS="$PIDS $!"
     i=0; until perl -MIO::Socket::INET -e 'exit(IO::Socket::INET->new("127.0.0.1:$ARGV[0]") ? 0 : 1)' "$P6" 2>/dev/null; do
         i=$((i + 1)); [ "$i" -le 50 ] || { fail "openssl s_server did not start: $(cat "$W/s_server.log")"; break; }; sleep 0.1; done
     "$DAG" --replay "$W/q1.txt" --server1 "127.0.0.1:$P6" --transport tls +tls-ca="$W/other.pem" +tls-hostname=dot.example.test \
-        --timeout-ms 1000 > "$W/r6.out" 2> "$W/r6.err"
+        --timeout-ms 10000 > "$W/r6.out" 2> "$W/r6.err"
     grep -q "TLS peer certificate verification for 127.0.0.1:$P6 failed" "$W/r6.err" || fail "+tls-ca with another CA: no verification failure: $(cat "$W/r6.err")"
     "$DAG" --replay "$W/q1.txt" --server1 "127.0.0.1:$P6" --transport tls +tls-ca="$W/c.pem" +tls-hostname=wrong.example.test \
-        --timeout-ms 1000 > "$W/r7.out" 2> "$W/r7.err"
+        --timeout-ms 10000 > "$W/r7.out" 2> "$W/r7.err"
     grep -q "TLS peer certificate verification for 127.0.0.1:$P6 failed" "$W/r7.err" || fail "+tls-ca with a wrong name: no failure: $(cat "$W/r7.err")"
     "$DAG" --replay "$W/q1.txt" --server1 "127.0.0.1:$P6" --transport tls +tls-ca="$W/c.pem" +tls-hostname=dot.example.test \
         --timeout-ms 1000 > "$W/r8.out" 2> "$W/r8.err"
@@ -141,12 +142,12 @@ if command -v openssl >/dev/null 2>&1 &&
     pass "replay tls: +tls-ca verifies the CA and the name (openssl s_server)"
     # external audit 2026-12 (F-68): each line of a dag -f batch has the CA file of its own.  A TLS context shared by the lines kept the
     # CA of the line before, so a line with +tls-ca=<another CA> was verified against both and passed
-    printf 'www.example.test A +tls +tls-ca=%s +tls-hostname=dot.example.test +nohexdump +time=1 +tries=1\nwww.example.test A +tls +tls-ca=%s +tls-hostname=dot.example.test +nohexdump +time=1 +tries=1\n' \
+    printf 'www.example.test A +tls +tls-ca=%s +tls-hostname=dot.example.test +nohexdump +time=1 +tries=1\nwww.example.test A +tls +tls-ca=%s +tls-hostname=dot.example.test +nohexdump +time=10 +tries=1\n' \
         "$W/c.pem" "$W/other.pem" > "$W/batch_tls.txt"
     "$DAG" @127.0.0.1 -p "$P6" -f "$W/batch_tls.txt" > "$W/r9.out" 2> "$W/r9.err"
     [ "$(grep -c "TLS peer certificate verification for 127.0.0.1#$P6 failed" "$W/r9.err")" -eq 1 ] || \
         fail "dag -f batch: the line with another CA was not refused (once): $(cat "$W/r9.err")"
-    printf 'www.example.test A +tls +tls-ca=%s +tls-hostname=dot.example.test +nohexdump +time=1 +tries=1\n' "$W/other.pem" > "$W/batch_tls2.txt"
+    printf 'www.example.test A +tls +tls-ca=%s +tls-hostname=dot.example.test +nohexdump +time=10 +tries=1\n' "$W/other.pem" > "$W/batch_tls2.txt"
     "$DAG" @127.0.0.1 -p "$P6" -f "$W/batch_tls2.txt" > "$W/r10.out" 2> "$W/r10.err"
     grep -q "TLS peer certificate verification for 127.0.0.1#$P6 failed" "$W/r10.err" || fail "dag +tls-ca with another CA alone: no failure: $(cat "$W/r10.err")"
     pass "dag -f batch: the CA file of a line does not carry over to the next"
@@ -157,7 +158,7 @@ if command -v openssl >/dev/null 2>&1 &&
         perl "$DIR/mock_dot_echo_server.pl" "$P7" "$W/c.pem" "$W/k.pem" > "$W/dot_echo.log" 2>&1 &
         PIDS="$PIDS $!"
         kari_wait_log "$W/dot_echo.log" '^ready' 10 || fail "the DoT echo server did not start: $(cat "$W/dot_echo.log")"
-        printf 'www.example.test A +tls +keepopen +tls-ca=%s +tls-hostname=dot.example.test +nohexdump +time=2 +tries=1\nwww.example.test A +tls +keepopen +tls-ca=%s +tls-hostname=dot.example.test +nohexdump +time=2 +tries=1\n' \
+        printf 'www.example.test A +tls +keepopen +tls-ca=%s +tls-hostname=dot.example.test +nohexdump +time=10 +tries=1\nwww.example.test A +tls +keepopen +tls-ca=%s +tls-hostname=dot.example.test +nohexdump +time=10 +tries=1\n' \
             "$W/c.pem" "$W/other.pem" > "$W/batch_tls3.txt"
         "$DAG" @127.0.0.1 -p "$P7" -f "$W/batch_tls3.txt" > "$W/r11.out" 2> "$W/r11.err"
         grep -q "status: NOERROR" "$W/r11.out" || fail "dag -f +keepopen: the first line was not answered: $(cat "$W/r11.out" "$W/r11.err" | head -8)"
@@ -165,7 +166,7 @@ if command -v openssl >/dev/null 2>&1 &&
             fail "dag -f batch with +keepopen: the line with another CA reused the connection (or none failed): $(cat "$W/r11.err")"
         pass "dag -f batch: a +keepopen connection is not reused for other TLS settings"
         # +proxy is part of what the connection was made with: the line with a PROXY header is a connection of its own (its handshake fails here: the server has no PROXY header to read)
-        printf 'www.example.test A +tls +keepopen +tls-ca=%s +tls-hostname=dot.example.test +nohexdump +time=2 +tries=1\nwww.example.test A +tls +keepopen +proxy=192.0.2.1#1234-192.0.2.2#853 +tls-ca=%s +tls-hostname=dot.example.test +nohexdump +time=2 +tries=1\n' \
+        printf 'www.example.test A +tls +keepopen +tls-ca=%s +tls-hostname=dot.example.test +nohexdump +time=10 +tries=1\nwww.example.test A +tls +keepopen +proxy=192.0.2.1#1234-192.0.2.2#853 +tls-ca=%s +tls-hostname=dot.example.test +nohexdump +time=10 +tries=1\n' \
             "$W/c.pem" "$W/c.pem" > "$W/batch_tls4.txt"
         "$DAG" @127.0.0.1 -p "$P7" -f "$W/batch_tls4.txt" > "$W/r12.out" 2> "$W/r12.err"
         grep -q "TLS handshake with 127.0.0.1#$P7 failed" "$W/r12.err" || fail "dag -f +keepopen: a line with +proxy took the connection of the line before: $(cat "$W/r12.err")"
