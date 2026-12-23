@@ -300,7 +300,7 @@ done
 # karidns_alerts_active is the number raised at the LAST check (every 10 s), not the number of "raised" lines.  The four alerts are raised by one check
 # during part B; on a slow host (Raspberry Pi 4: part B takes more than 10 s) the next check has already cleared the two failure alerts by now, so the
 # gauge is compared with the log (lines raised minus lines cleared), not with a fixed 4.  A check that writes its lines between two reads is read again.
-alerts_in_log() { echo $(( $(count '\] alert: ') - $(count '\] alert cleared: ') )); }
+alerts_in_log() { echo $(( $(count '\] (alert.raised) alert: ') - $(count '\] alert cleared: ') )); }
 t=0
 while :; do
     e1=$(alerts_in_log)

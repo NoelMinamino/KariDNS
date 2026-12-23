@@ -5,9 +5,10 @@ set -e
 # Usage: ./packaging/linux/build_webadmin_deb.sh [--no-build] [version] [output_dir]
 #
 # karidns-tools      karidns-zone (drivers sqlite3 and postgresql) and karicheck with their manual pages, and the SQL files of the database.  The libraries
-#                    it depends on are found by dpkg-shlibdeps, so the packages are for the release they are built on (Ubuntu 24.04) and newer ones.
+#                    it depends on are found by dpkg-shlibdeps, so the packages are for the release they are built on (Ubuntu 24.04) and newer ones; the
+#                    supported ones are Ubuntu 24.04, Ubuntu 26.04 and Debian 13 (docs/distribution.md 3.4).
 # karidns-webadmin   the program with its one npm dependency (pg), the wrapper, the systemd unit, the configuration and the manuals.  It depends on
-#                    karidns-tools of the same version or newer and on nodejs (>= 22.13), which Ubuntu 24.04 does not have; Node.js is not in the package.
+#                    karidns-tools of the same version or newer and on nodejs (>= 22.13), which Ubuntu 24.04 and Debian 13 do not have; Node.js is not in the package.
 #
 # The server is not here: it runs on FreeBSD only.  The build host needs a C compiler, make, pkg-config, dpkg-dev, libssl-dev, zlib1g-dev, libidn2-dev,
 # libsqlite3-dev, libpq-dev, perl and npm.  Nothing is installed on it and root is not needed.
@@ -123,10 +124,11 @@ Description: HTTP API and web interface for the zones of a KariDNS database
  zones and their records, zone versions and rollback, and templates, for a
  PostgreSQL or SQLite3 database that KariDNS servers (on FreeBSD) serve.
  .
- It needs Node.js 22.13 or newer. Ubuntu 24.04 has 18: install nodejs from
- NodeSource, or make a package of the official tarball, first (the manual page
- karidns-webadmin(8), "UBUNTU"). The service is not started before
- /etc/karidns/karidns-webadmin.conf is written.
+ It needs Node.js 22.13 or newer. Ubuntu 26.04 has it. Ubuntu 24.04 (18) and
+ Debian 13 (20) do not: first install nodejs from NodeSource, or make a package
+ of the official tarball (the manual page karidns-webadmin(8), "DEBIAN AND
+ UBUNTU"). The service is not started before /etc/karidns/karidns-webadmin.conf
+ is written.
 EOD
 echo "==> Successfully created Debian packages in ${OUT_DIR}:"
 ls -lh "${OUT_DIR}"/karidns-tools_"${VERSION}"_*.deb "${OUT_DIR}"/karidns-webadmin_"${VERSION}"_*.deb

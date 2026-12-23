@@ -31,7 +31,7 @@ The service decides **who may do what** (users and groups, three kinds of grant,
 
 ## INSTALLING
 
-The commands and paths of this chapter are those of FreeBSD; for a WebAdmin host with Ubuntu read "UBUNTU" below beside it.
+The commands and paths of this chapter are those of FreeBSD; for a WebAdmin host with Debian or Ubuntu read "DEBIAN AND UBUNTU" below beside it.
 
 ### The packages
 
@@ -192,13 +192,27 @@ An unsafe request (POST, PUT, PATCH, DELETE) with a session cookie needs the `X-
 
 Then make the real users and grants ([API reference](karidns-api.md), "Permissions"): groups for the tenants, users in them, record policies (`POST /api/v1/rr-policies`), grants (`POST /api/v1/grants`: `domain_master` on a zone, `subdomain_master` on a name below it). A domain master can grant on its own zone, with a policy no wider than its own, without a global master.
 
-## UBUNTU
+## DEBIAN AND UBUNTU
 
-From 0.8 the service also runs on Ubuntu 24.04 (amd64 and arm64), for a WebAdmin host apart from the DNS servers. **The DNS server and its database loader run on FreeBSD only.** The usual layout is a PostgreSQL database that both reach: the service on Ubuntu writes the zones and asks for reloads in the database, the servers on FreeBSD read them there. Everything else in this manual holds; where it says a path or a command of FreeBSD, this section has the one of Ubuntu.
+From 0.8 the service also runs on Debian and Ubuntu, for a WebAdmin host apart from the DNS servers. **The DNS server and its database loader run on FreeBSD only.** The usual layout is a PostgreSQL database that both reach: the service on Linux writes the zones and asks for reloads in the database, the servers on FreeBSD read them there. Everything else in this manual holds; where it says a path or a command of FreeBSD, this section has the one of Debian and Ubuntu.
 
-### Node.js on Ubuntu
+### The supported systems
 
-The package depends on `nodejs (>= 22.13)`. Ubuntu 24.04 has 18, and `apt-get` refuses the package with that (Ubuntu 26.04 has 22). Install a newer one first, one of:
+One package per architecture, amd64 and arm64, for these systems:
+
+| System | Node.js in its archive | What you do before the installation |
+|---|---|---|
+| Ubuntu 24.04 | 18, too old | install a newer Node.js ("Node.js on Debian and Ubuntu" below) |
+| Ubuntu 26.04 | 22.22 (component `universe`) | nothing: `apt-get` installs it with the package (`universe` must be enabled, as it is by default) |
+| Debian 13 | 20, too old | install a newer Node.js ("Node.js on Debian and Ubuntu" below) |
+
+Debian 12 is not supported by these packages: they are built on Ubuntu 24.04 and need a newer C library (glibc) than Debian 12 has. There is no package for RHEL and its relatives (Rocky Linux, AlmaLinux). Other releases and derivatives are not tested.
+
+On Debian `sudo` may be missing (the installer leaves it out when you set a password for root): install it, or run the commands below as root and replace `sudo -u karidns-webadmin` with `runuser -u karidns-webadmin --`; `sudoedit FILE` is then your editor, run as root (`nano FILE`).
+
+### Node.js on Debian and Ubuntu
+
+The package depends on `nodejs (>= 22.13)`, and `apt-get` refuses it where the only `nodejs` is older: Ubuntu 24.04 and Debian 13 (on Ubuntu 26.04 there is nothing to do). Install a newer one first, one of:
 
 **NodeSource** (recommended: updates come with `apt-get upgrade`). It is a package repository of a third party: you trust that company with a package whose scripts run as root and with every later update of it. Compare the fingerprint of its key before you use it:
 
@@ -210,23 +224,26 @@ echo "deb [signed-by=/usr/share/keyrings/nodesource.gpg] https://deb.nodesource.
 sudo apt-get update && sudo apt-get install -y nodejs
 ```
 
-**The official tarball** (the alternative), made into a small package so that `apt-get` knows it. The list of checksums is signed by a releaser of Node.js: go on only when `gpgv` says "Good signature" (it writes the file also when the signature is bad, hence the `&&`). You update it yourself: watch the security releases of Node.js and repeat this with the new version.
+**The official tarball** (the alternative), made into a small package so that `apt-get` knows it. Run the commands in a new, empty directory (they stop when there is a `nodejs` in it). The list of checksums is signed by a releaser of Node.js. The commands are one chain from the downloads to the installation: when a download fails, `gpgv` does not say "Good signature" or the checksum is not "OK", nothing is unpacked or installed (`gpgv` writes its file also when the signature is bad, hence the `&&`). You update it yourself: watch the security releases of Node.js and repeat this with the new version.
 
 ```
 V=24.24.0; A=x64; D=amd64                                     # arm64: A=arm64; D=arm64
-curl -fO https://nodejs.org/dist/v$V/node-v$V-linux-$A.tar.xz && curl -fO https://nodejs.org/dist/v$V/SHASUMS256.txt.asc
-curl -fL -o nodejs-keyring.kbx https://github.com/nodejs/release-keys/raw/HEAD/gpg/pubring.kbx
-gpgv --keyring ./nodejs-keyring.kbx --output SHASUMS256.txt < SHASUMS256.txt.asc \
-  && sha256sum --ignore-missing -c SHASUMS256.txt              # must say "Good signature", then "OK"
-mkdir -p nodejs/DEBIAN nodejs/usr/bin
-tar -xJf node-v$V-linux-$A.tar.xz && install -m 755 node-v$V-linux-$A/bin/node nodejs/usr/bin/node
-printf 'Package: nodejs\nVersion: %s-0local1\nArchitecture: %s\nMaintainer: root <root@localhost>\nDescription: Node.js, the official tarball\n' $V $D > nodejs/DEBIAN/control
-dpkg-deb --root-owner-group --build nodejs nodejs_local.deb && sudo apt-get install -y ./nodejs_local.deb
+sudo apt-get update && sudo apt-get install -y curl gpgv xz-utils ca-certificates
+rm -f SHASUMS256.txt nodejs_local.deb \
+  && curl -fO https://nodejs.org/dist/v$V/node-v$V-linux-$A.tar.xz \
+  && curl -fO https://nodejs.org/dist/v$V/SHASUMS256.txt.asc \
+  && curl -fL -o nodejs-keyring.kbx https://github.com/nodejs/release-keys/raw/HEAD/gpg/pubring.kbx \
+  && gpgv --keyring ./nodejs-keyring.kbx --output SHASUMS256.txt < SHASUMS256.txt.asc \
+  && grep " node-v$V-linux-$A.tar.xz\$" SHASUMS256.txt | sha256sum -c - \
+  && mkdir nodejs nodejs/DEBIAN nodejs/usr nodejs/usr/bin \
+  && tar -xJf node-v$V-linux-$A.tar.xz && install -m 755 node-v$V-linux-$A/bin/node nodejs/usr/bin/node \
+  && printf 'Package: nodejs\nVersion: %s-0local1\nArchitecture: %s\nMaintainer: root <root@localhost>\nDescription: Node.js, the official tarball\n' $V $D > nodejs/DEBIAN/control \
+  && dpkg-deb --root-owner-group --build nodejs nodejs_local.deb && sudo apt-get install -y ./nodejs_local.deb
 ```
 
 The service runs `/usr/bin/node` and nothing it finds in `PATH`: a Node.js of nvm or snap is not used.
 
-### The packages of Ubuntu
+### The packages of Debian and Ubuntu
 
 ```
 sudo apt-get install ./karidns-tools_0.8.0_amd64.deb ./karidns-webadmin_0.8.0_amd64.deb       # _arm64.deb on arm64
@@ -234,7 +251,7 @@ sudo apt-get install ./karidns-tools_0.8.0_amd64.deb ./karidns-webadmin_0.8.0_am
 
 `karidns-tools` holds `karidns-zone` (both drivers), `karicheck` and the SQL files; `karidns-webadmin` the service. The installation makes the user `karidns-webadmin` and does **not** enable or start the service.
 
-| | FreeBSD | Ubuntu |
+| | FreeBSD | Debian, Ubuntu |
 |---|---|---|
 | the configuration | `/usr/local/etc/karidns/karidns-webadmin.conf` (copy the sample) | `/etc/karidns/karidns-webadmin.conf` (installed; edit it, an upgrade keeps your text) |
 | connection files, secrets | `/usr/local/etc/karidns/` | `/etc/karidns/` |
@@ -251,7 +268,7 @@ sudo apt-get install ./karidns-tools_0.8.0_amd64.deb ./karidns-webadmin_0.8.0_am
 
 ### With a PostgreSQL database on another host
 
-The roles and SQL files are those of "PostgreSQL" above; run them where `psql` reaches the database as the owner of the tables (the SQL files are on both hosts: `/usr/share/karidns/db/` here). Then on Ubuntu:
+The roles and SQL files are those of "PostgreSQL" above; run them where `psql` reaches the database as the owner of the tables (the SQL files are on both hosts: `/usr/share/karidns/db/` here). Then on the host of the service:
 
 ```
 sudo install -m 0600 -o karidns-webadmin -g karidns-webadmin /dev/null /etc/karidns/api.conninfo       # likewise check.conninfo (user=karidns_webck)
@@ -283,13 +300,13 @@ sudo systemctl edit karidns-webadmin                                            
 
 `--check` and `--create-admin` need the variable too: `sudo -u karidns-webadmin env NODE_EXTRA_CA_CERTS=/etc/karidns/db-ca.crt karidns-webadmin --check`.
 
-### With SQLite3 on Ubuntu
+### With SQLite3 on Debian and Ubuntu
 
 Put both files in `/var/lib/karidns-webadmin/`: it is the one place the service can write. The base tables are PowerDNS's `schema.sqlite3.sql` (not part of KariDNS; in the package `pdns-backend-sqlite3`), then the files of `/usr/share/karidns/db/` as in "SQLite3" above. No DNS server runs on this host, so there is no `karictl` to reload one: leave `karictl-config` out, and take the zones to the servers yourself (`karidns-zone export`). For servers that follow the database by themselves use PostgreSQL.
 
-### Several servers without a database, on Ubuntu
+### Several servers without a database, on Debian and Ubuntu
 
-`mode = stateless` works as far as it does on FreeBSD: signing in and keeping the sealed lists. The program that asks the servers, `karidns-ctrl`, is not in these packages: it needs OpenSSL 3.5 and Ubuntu 24.04 has 3.0.
+`mode = stateless` works as far as it does on FreeBSD: signing in and keeping the sealed lists. The program that asks the servers, `karidns-ctrl`, is not in these packages (it needs OpenSSL 3.5, which Ubuntu 24.04, where they are built, does not have).
 
 ### The unit
 
@@ -661,8 +678,8 @@ Zone of 1,000 records, one page of 500: 5 to 7 ms (SQLite3), 8 to 17 ms (Postgre
 | `--check`: `conninfo: sslmode=prefer to HOST would be plain text ...` | `allow` and `prefer` do not try TLS in this service; to another host they are refused | `sslmode=verify-full` (or `require`), or `sslmode=disable` for plain text on purpose |
 | `--check`: `warning: N API token(s) of groups still work ...` | tokens made for a group before 0.7 (a group does not sign in; `POST /tokens` now refuses a group with 409 `not-a-user`) | make a token for a user (a service account: a user without a password), switch the automation to it, revoke the listed tokens (`DELETE /api/v1/tokens/{id}`) |
 | the start: `cannot listen on /path: the socket /path has mode 0755, 0660 is needed` | the path after the bind is not the socket of mode 0660 the service made (another program replaced it, or the system did not apply the umask) | look at the directory of the socket: only the service user may write it (`/var/run/karidns_webadmin`) |
-| the service restarts every 10 seconds | it cannot start (the database is down, a file has the wrong mode); standard error is /dev/null (Ubuntu: the journal) | `service karidns_webadmin configtest`; look in the syslog (Ubuntu: `karidns-webadmin --check` as the service user, `journalctl -u karidns-webadmin`) |
-| Ubuntu, `apt-get`: `karidns-webadmin : Depends: nodejs (>= 22.13) but 18...` | Ubuntu 24.04 has Node.js 18 | "Node.js on Ubuntu" above |
+| the service restarts every 10 seconds | it cannot start (the database is down, a file has the wrong mode); standard error is /dev/null (Debian, Ubuntu: the journal) | `service karidns_webadmin configtest`; look in the syslog (Debian, Ubuntu: `karidns-webadmin --check` as the service user, `journalctl -u karidns-webadmin`) |
+| Debian, Ubuntu, `apt-get`: `karidns-webadmin : Depends: nodejs (>= 22.13) but ...` | Ubuntu 24.04 has Node.js 18, Debian 13 has 20 | "Node.js on Debian and Ubuntu" above |
 | login: 401 `invalid-credentials` for a right password | the account is locked from this network (ten failures), disabled, or has no password | another network, wait, or an administrator unlocks it or sets a password |
 | login: 403 `csrf` | the `Origin` header is not exactly `public-origin` (scheme, host, port) | fix `public-origin` or the proxy's host name |
 | login: 429 | five logins a minute per client (an IPv4 address or an IPv6 /64) or per name; behind a proxy without `trusted-proxy` every client is one address | set `trusted-proxy` |

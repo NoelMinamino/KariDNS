@@ -70,6 +70,7 @@ man-webadmin 0444 ${PREFIX}/share/man/man8/karidns-webadmin.8
 docs-server 0444 ${PREFIX}/share/doc/karidns/karidns.md docs/karidns.md
 docs-server 0444 ${PREFIX}/share/doc/karidns/karictl.md docs/karictl.md
 docs-server 0444 ${PREFIX}/share/doc/karidns/karicheck.md docs/karicheck.md
+docs-server 0444 ${PREFIX}/share/doc/karidns/errors.md docs/errors.md
 docs-server 0444 ${PREFIX}/share/doc/karidns/karidns-signzone.md docs/karidns-signzone.md
 docs-server 0444 ${PREFIX}/share/doc/karidns/karidns-tapstat.md docs/karidns-tapstat.md
 docs-dag 0444 ${PREFIX}/share/doc/karidns/dag.md docs/dag.md

@@ -386,7 +386,7 @@ for z in "dead $DEAD2" "one $DEAD"; do
     errs=$(grep -c "^xfer-in: error: .*$1.example.test" "$W/e.log")
     same "E4: $1.example.test: one error for a refresh" "$errs" "$tries"
 done
-if grep -q "^xfer-in: error: \[AXFR\] Failed to transfer zone dead.example.test. from 127.0.0.1 port $DEAD (cannot connect), 127.0.0.1 port $DEAD2 (cannot connect)$" "$W/e.log"; then
+if grep -q "^xfer-in: error: \[AXFR\] (xfr.failed) Failed to transfer zone dead.example.test. from 127.0.0.1 port $DEAD (cannot connect), 127.0.0.1 port $DEAD2 (cannot connect)$" "$W/e.log"; then
     pass "E5: the error names both primaries and the reason"
 else
     fail "E5: the error of dead.example.test"; cat "$W/e.log"
