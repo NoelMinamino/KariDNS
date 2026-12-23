@@ -208,6 +208,31 @@ tests/run_dag_multiline_ds_single_line_test.sh
 tests/run_dag_yaml_edns_options_test.sh
 docs/dag.md
 
+[cookie-option-wire]
+note: the COOKIE option (RFC 7873) is written and read by src/lib/dns_cookie_wire.c for the forwarder client of the server and for dnsherd; what is done with the cookies (when one is required, BADCOOKIE, a new client cookie) is in each of them: a correction of one is checked in the other.
+src/lib/dns_cookie_wire.c
+src/server/query/dns_cookie_client.c
+tools/dnsherd/dnsherd_client.c
+tests/run_forward_cookie_test.sh
+tests/run_dnsherd_test.sh
+
+[dnsqps-and-dnsherd]
+note: the two load tools share tools/common/dq_*.c: the agent protocol, the histogram, the answer scan and TCP reader, the platform layer. A change there is checked in both (their agents stay apart by the HELLO's tool and the MAC tag), and the counters an agent sends are in each tool's result_put / result_get, its reports and its manual together.
+tools/common/dq_agent.c
+tools/common/dq_hist.c
+tools/common/dq_plat.c
+tools/common/dq_resp.c
+tools/common/dq_tcp_rx.c
+tools/common/dq_text.c
+tools/dnsqps/dnsqps_agent.c
+tools/dnsqps/dnsqps_stats.c
+tools/dnsherd/dnsherd_agent.c
+tools/dnsherd/dnsherd_report.c
+tests/run_dnsqps_agent_test.sh
+tests/run_dnsherd_test.sh
+docs/dnsqps.md
+docs/dnsherd.md
+
 [dag-plus-options]
 note: the +keyword spelling of dig 9.20 (abbreviations, aliases, case, =value) is canonicalized by tools/dag/dag_plus_opts.c before the parser reads an argument: on the command line and in ~/.digrc (main), on a batch line (-f), and in the options of --replay; a new +option goes into the parser, the table (or the dag-only list) of dag_plus_opts.c, the help text, docs/dag.md, the fuzz harnesses and tests/run_dag_plus_abbrev_test.sh together (dnsqps keeps its own +option parser, tools/dnsqps/dnsqps_opts.c).
 tools/dag/dag.c

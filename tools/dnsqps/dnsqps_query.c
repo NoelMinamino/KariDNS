@@ -219,53 +219,6 @@ size_t dq_compose(uint8_t *out, size_t cap, const dq_prof_t *p, const uint8_t *w
 }
 
 /* ---------------------------------------------------------------- names */
-size_t dq_name_to_wire(const char *s, uint8_t *out, size_t cap) {
-    if (s[0] == '\0' || (s[0] == '.' && s[1] == '\0')) {
-        if (cap < 1) return 0;
-        out[0] = 0;
-        return 1;
-    }
-    if (cap < 2) return 0;
-    size_t pos = 1, lab = 0, llen = 0;
-    out[0] = 0;
-    for (const char *p = s; *p;) {
-        if (*p == '.') {
-            if (llen == 0) return 0;
-            out[lab] = (uint8_t)llen;
-            if (pos >= cap) return 0;
-            lab = pos;
-            out[pos++] = 0;
-            llen = 0;
-            p++;
-            continue;
-        }
-        uint8_t ch;
-        if (*p == '\\') {
-            p++;
-            if (p[0] >= '0' && p[0] <= '9' && p[1] >= '0' && p[1] <= '9' && p[2] >= '0' && p[2] <= '9') {
-                unsigned v = (unsigned)(p[0] - '0') * 100 + (unsigned)(p[1] - '0') * 10 + (unsigned)(p[2] - '0');
-                if (v > 255) return 0;
-                ch = (uint8_t)v;
-                p += 3;
-            } else if (*p) {
-                ch = (uint8_t)*p++;
-            } else {
-                return 0;
-            }
-        } else {
-            ch = (uint8_t)*p++;
-        }
-        if (llen >= 63 || pos >= cap) return 0;
-        out[pos++] = ch;
-        llen++;
-    }
-    if (llen > 0) {
-        out[lab] = (uint8_t)llen;
-        if (pos >= cap) return 0;
-        out[pos++] = 0;
-    }
-    return pos <= 255 ? pos : 0;
-}
 
 /* ---------------------------------------------------------------- the table */
 void dq_qtab_free(dq_qtab_t *t) {
@@ -482,15 +435,6 @@ void dq_cur_init(dq_cur_t *c, const dq_qtab_t *t, unsigned worker, unsigned nwor
     c->pos = worker;
     c->stride = nworkers ? nworkers : 1;
     c->runs_done = 0;
-}
-
-uint64_t dq_rng_next(uint64_t *s) {
-    uint64_t x = *s;
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    *s = x;
-    return x * 0x2545F4914F6CDD1Dull;
 }
 
 static void pick_fill(const dq_qtab_t *t, size_t ent, unsigned tidx, uint16_t qtype, uint8_t prof, dq_pick_t *p) {

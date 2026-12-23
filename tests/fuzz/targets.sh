@@ -17,7 +17,8 @@ fuzz_karictl_report fuzz_ctl_wire fuzz_ctl_hs fuzz_ctl_data"
 FUZZ_DAG_TARGETS="fuzz_dag_response fuzz_dag_hash fuzz_dag_iter_classify fuzz_dag_chunked_http
 fuzz_dag_rdata_yaml fuzz_dag_axfr_stream fuzz_dag_cli_args fuzz_dag_batch_file
 fuzz_dag_replay_pcap_reader fuzz_dag_replay_diff fuzz_dag_tcp_reassembly fuzz_tapstat
-fuzz_dnsqps_resp fuzz_dnsqps_args fuzz_dnsqps_msg fuzz_dnsqps_tcp"
+fuzz_dnsqps_resp fuzz_dnsqps_args fuzz_dnsqps_msg fuzz_dnsqps_tcp fuzz_dnsherd_resp
+fuzz_dnsherd_msg fuzz_dnsherd_args"
 
 FUZZ_ALL_TARGETS="$FUZZ_KARIDNS_TARGETS $FUZZ_DAG_TARGETS"
 

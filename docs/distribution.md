@@ -13,15 +13,15 @@ Report problems with a package as an issue at <https://github.com/NoelMinamino/K
 | OS / Platform | Artifact | Included Binaries / Assets | Installation Method |
 |---|---|---|---|
 | **FreeBSD** 14.x / 15.x (amd64), 15.x (aarch64) | `karidns-?.?.?-FreeBSD-14-amd64.pkg`, `karidns-?.?.?-FreeBSD-15-amd64.pkg`, `karidns-?.?.?-FreeBSD-15-aarch64.pkg` (FreeBSD 14 is amd64 only; the aarch64 packages are built by hand on a FreeBSD 15 arm64 host and attached to a release when they are ready, so a release may have none); with a database loader: `karidns-sqlite3-?.?.?-FreeBSD-14-amd64.pkg`, `karidns-postgresql-...`, `karidns-db-...`, each for FreeBSD 14 and 15 amd64 and, when published, FreeBSD 15 aarch64 (see [§2.5](#25-packages-with-the-database-loader)); the daemons on top of a database package: `karidns-signer-...` ([§2.6](#26-the-signer-package)) and `karidns-webadmin-...` ([§2.7](#27-the-webadmin-package)) | `karidns`, `karictl`, `karicheck`, `karidns-tapstat`, `dag`, sample configs, rc.d script, manual pages and manuals (database packages: `karidns-dbloader`, `karidns-zone` and the SQL files) | `pkg add` |
-| **Linux (RPM)** RHEL 9 / Rocky / AlmaLinux / Fedora (x86_64) | `dag-?.?.?-1.el9.x86_64.rpm` | `dag`, `dnsqps`, `dag(1)`, `dnsqps(1)` | `dnf install` / `rpm -ivh` |
-| **Linux (DEB)** Ubuntu / Debian (amd64) | `dag_?.?.?_amd64.deb` | `dag`, `dnsqps`, `dag(1)`, `dnsqps(1)` | `dpkg -i` |
+| **Linux (RPM)** RHEL 9 / Rocky / AlmaLinux / Fedora (x86_64) | `dag-?.?.?-1.el9.x86_64.rpm` | `dag`, `dnsqps`, `dnsherd`, `dag(1)`, `dnsqps(1)`, `dnsherd(1)` | `dnf install` / `rpm -ivh` |
+| **Linux (DEB)** Ubuntu / Debian (amd64) | `dag_?.?.?_amd64.deb` | `dag`, `dnsqps`, `dnsherd`, `dag(1)`, `dnsqps(1)`, `dnsherd(1)` | `dpkg -i` |
 | **Linux (RPM)** RHEL 9 / Rocky / AlmaLinux / Fedora (aarch64) | `dag-?.?.?-1.el9.aarch64.rpm` | as the x86_64 rpm | `dnf install` / `rpm -ivh` |
 | **Linux (DEB)** Ubuntu / Debian (arm64) | `dag_?.?.?_arm64.deb` | as the amd64 deb | `dpkg -i` |
 | **Linux (Generic)** aarch64 | `dag-?.?.?-linux-aarch64.tar.gz` | as the x86_64 tarball | Extract & copy to `/usr/local/bin` |
-| **Linux (Generic)** x86_64 | `dag-?.?.?-linux-x86_64.tar.gz` | `dag`, `dnsqps` (standalone binaries), `dag.1`, `dnsqps.1` | Extract & copy to `/usr/local/bin` |
-| **macOS** Apple Silicon (arm64) | `dag-?.?.?-macos-arm64.dmg`, `dag-?.?.?-macos-arm64.tar.gz` | `dag`, `dnsqps` (arm64 binaries), `dag.1`, `dnsqps.1` | Mount DMG / extract tarball |
-| **Homebrew** (macOS, Linux) | Formula `dag.rb` in `NoelMinamino/homebrew-tap` | `dag`, `dnsqps` (built from the source tarball), `dag(1)`, `dnsqps(1)` | `brew install NoelMinamino/tap/dag` |
-| **Windows** x86_64 | `dag-?.?.?-windows-x86_64.zip` | `dag.exe`, `dnsqps.exe` and the MinGW-w64 (UCRT64) runtime DLLs, if any they need | Extract & copy to a directory in `%PATH%` |
+| **Linux (Generic)** x86_64 | `dag-?.?.?-linux-x86_64.tar.gz` | `dag`, `dnsqps`, `dnsherd` (standalone binaries), `dag.1`, `dnsqps.1`, `dnsherd.1` | Extract & copy to `/usr/local/bin` |
+| **macOS** Apple Silicon (arm64) | `dag-?.?.?-macos-arm64.dmg`, `dag-?.?.?-macos-arm64.tar.gz` | `dag`, `dnsqps`, `dnsherd` (arm64 binaries), `dag.1`, `dnsqps.1`, `dnsherd.1` | Mount DMG / extract tarball |
+| **Homebrew** (macOS, Linux) | Formula `dag.rb` in `NoelMinamino/homebrew-tap` | `dag`, `dnsqps`, `dnsherd` (built from the source tarball), `dag(1)`, `dnsqps(1)`, `dnsherd(1)` | `brew install NoelMinamino/tap/dag` |
+| **Windows** x86_64 | `dag-?.?.?-windows-x86_64.zip` | `dag.exe`, `dnsqps.exe`, `dnsherd.exe` and the MinGW-w64 (UCRT64) runtime DLLs, if any they need | Extract & copy to a directory in `%PATH%` |
 
 Each release also contains `SHA256SUMS.txt` (see [§7](#7-verifying-downloads)).
 
@@ -62,6 +62,7 @@ The packages are staged with `make install` (docs/building.md "INSTALLING") and 
   - `/usr/local/bin/karicheck` (Configuration & zone syntax checker)
   - `/usr/local/bin/karidns-tapstat` (dnstap query statistics, see `karidns-tapstat.md`)
   - `/usr/local/bin/dnsqps` (the DNS query load generator, see `dnsqps.md`)
+  - `/usr/local/bin/dnsherd` (many simulated DNS clients, see `dnsherd.md`)
   - `/usr/local/bin/dag` (DNS query client & fuzzer)
 - **Configuration & Zones:**
   - `/usr/local/etc/karidns/karidns.conf.sample`
@@ -70,9 +71,9 @@ The packages are staged with `make install` (docs/building.md "INSTALLING") and 
 - **Service Management:**
   - `/usr/local/etc/rc.d/karidns`
 - **Manual pages** (`man karidns`, generated from the Markdown manuals):
-  - `/usr/local/share/man/man8/karidns.8.gz`, `man5/karidns.conf.5.gz` (the configuration file), `man8/karictl.8.gz`, `man8/karicheck.8.gz`, `man1/karidns-tapstat.1.gz`, `man1/dnsqps.1.gz`, `man1/dag.1.gz`
+  - `/usr/local/share/man/man8/karidns.8.gz`, `man5/karidns.conf.5.gz` (the configuration file), `man8/karictl.8.gz`, `man8/karicheck.8.gz`, `man1/karidns-tapstat.1.gz`, `man1/dnsqps.1.gz`, `man1/dnsherd.1.gz`, `man1/dag.1.gz`
 - **Manuals:**
-  - `/usr/local/share/doc/karidns/` (`karidns.md`, `karictl.md`, `karicheck.md`, `karidns-tapstat.md`, `dnsqps.md`, `dag.md`, `dag_replay.md`)
+  - `/usr/local/share/doc/karidns/` (`karidns.md`, `karictl.md`, `karicheck.md`, `karidns-tapstat.md`, `dnsqps.md`, `dnsherd.md`, `dag.md`, `dag_replay.md`)
 - **Created by the package** (not in its file list): the user and group `karidns` and the directories `/var/run/karidns` and `/var/log/named` (§2.4), and `/var/db/karidns` (made root:wheel, 0755 when it does not exist; an existing one is never changed, its owner and mode are the operator's: a SQLite3 database in it may need a directory the service and the loader can write, `docs/karidns-webadmin.md`; `/var/run/karidns` is root:wheel 0755 at every install and every start of the rc script). With `pkg -r DIR` the scripts of the packages work in DIR: `pw -R DIR` makes the user and group there, the directories are made below DIR and the programs they need (`karidns-zone`, `karicheck`) are looked for there, not on the host. The last one is what makes **the zone store** work by default: with a `database { }` block and no `store` option the server keeps a copy of the zone images of the database in `/var/db/karidns/store` (made by the server at the first start, mode 0700, owned by the user it runs as; the start logs a NOTICE that names it; a binary installed without the package, started as root, makes `/var/db/karidns` itself, root 0755). It takes about as much disk as the zones take in memory (the compact images, a kilobyte or so for a small zone) plus about 150 bytes of tables and indexes per zone and a journal of at most 100 MiB (400 MiB while the first fill of a large database runs; see `store.journal.boost` in `karictl.md`); `karictl store` shows the figures. `store none;` in the `database { }` block turns it off, `store "<directory>";` puts it elsewhere (`karidns.md`, "The zone store"). `make install` makes `/var/db/karidns` too (`VARDB`); `pkg delete` and `make uninstall` leave it, as the database files may be in it.
 - **Database packages only** (§2.5):
   - `/usr/local/libexec/karidns-dbloader` (the database loader, root:wheel, 0555)
@@ -186,11 +187,11 @@ sudo dpkg -i dag_?.?.?_amd64.deb
 ```
 
 ### 3.3 Tarball (Generic Linux)
-The rpm and the deb install `dag` and `dnsqps` in `/usr/bin` and their manual pages in `/usr/share/man/man1` (`man dag`, `man dnsqps`). `dnsqps` is built without the AF_XDP path in the packages (so they need no `libxdp` or `libbpf`); `dnsqps --io=xdp` is an error there and `--io=auto` uses sockets: build from source (`make dnsqps` with `libxdp-dev libbpf-dev`) for AF_XDP. The tarball contains a `dag-?.?.?/` directory with `dag`, the manual page `dag.1`, `LICENSE`, `README.md`, `dag.md` and `dag_replay.md`:
+The rpm and the deb install `dag`, `dnsqps` and `dnsherd` in `/usr/bin` and their manual pages in `/usr/share/man/man1` (`man dag`, `man dnsqps`, `man dnsherd`). `dnsqps` is built without the AF_XDP path in the packages (so they need no `libxdp` or `libbpf`); `dnsqps --io=xdp` is an error there and `--io=auto` uses sockets: build from source (`make dnsqps` with `libxdp-dev libbpf-dev`) for AF_XDP. The tarball contains a `dag-?.?.?/` directory with `dag`, `dnsqps`, `dnsherd`, the manual pages `dag.1`, `dnsqps.1` and `dnsherd.1`, `LICENSE`, `README.md`, `dag.md` and `dag_replay.md`:
 ```sh
 curl -LO https://github.com/NoelMinamino/KariDNS/releases/download/v?.?.?/dag-?.?.?-linux-x86_64.tar.gz
 tar -xzf dag-?.?.?-linux-x86_64.tar.gz
-sudo cp dag-?.?.?/dag /usr/local/bin/
+sudo cp dag-?.?.?/dag dag-?.?.?/dnsqps dag-?.?.?/dnsherd /usr/local/bin/
 ```
 
 ---
@@ -201,21 +202,21 @@ sudo cp dag-?.?.?/dag /usr/local/bin/
 ```sh
 curl -LO https://github.com/NoelMinamino/KariDNS/releases/download/v?.?.?/dag-?.?.?-macos-arm64.tar.gz
 tar -xzf dag-?.?.?-macos-arm64.tar.gz
-sudo cp dag-?.?.?/dag /usr/local/bin/
+sudo cp dag-?.?.?/dag dag-?.?.?/dnsqps dag-?.?.?/dnsherd /usr/local/bin/
 ```
 
 ### 4.2 Standalone DMG (.dmg)
 1. Download `dag-?.?.?-macos-arm64.dmg` from GitHub Releases.
-2. Double click to mount the DMG (volume name `DAG`). It contains `bin/dag`, `bin/dnsqps`, the manual pages `dag.1` and `dnsqps.1`, `INSTALL.txt`, `LICENSE`, `README.md`, `dag.md` and `dag_replay.md`.
-3. Copy `bin/dag` and `bin/dnsqps` to `/usr/local/bin` and the page to `/usr/local/share/man/man1`:
+2. Double click to mount the DMG (volume name `DAG`). It contains `bin/dag`, `bin/dnsqps`, `bin/dnsherd`, the manual pages `dag.1`, `dnsqps.1` and `dnsherd.1`, `INSTALL.txt`, `LICENSE`, `README.md`, `dag.md` and `dag_replay.md`.
+3. Copy `bin/dag`, `bin/dnsqps` and `bin/dnsherd` to `/usr/local/bin` and the pages to `/usr/local/share/man/man1`:
    ```sh
-   sudo cp /Volumes/DAG/bin/dag /usr/local/bin/
-   sudo mkdir -p /usr/local/share/man/man1 && sudo cp /Volumes/DAG/dag.1 /usr/local/share/man/man1/
+   sudo cp /Volumes/DAG/bin/dag /Volumes/DAG/bin/dnsqps /Volumes/DAG/bin/dnsherd /usr/local/bin/
+   sudo mkdir -p /usr/local/share/man/man1 && sudo cp /Volumes/DAG/dag.1 /Volumes/DAG/dnsqps.1 /Volumes/DAG/dnsherd.1 /usr/local/share/man/man1/
    ```
-   The tarball of §4.1 holds `dag.1` as well.
+   The tarball of §4.1 holds the pages as well.
 
 ### 4.3 Homebrew Tap
-The release workflow publishes the formula to `NoelMinamino/homebrew-tap`. It builds `dag` from the release source tarball, installs its manual page (from 0.7), and depends on `openssl@3` and `zlib` (`libidn2` is optional, `--with-libidn2`):
+The release workflow publishes the formula to `NoelMinamino/homebrew-tap`. It builds `dag`, `dnsqps` and `dnsherd` from the release source tarball, installs their manual pages (from 0.7), and depends on `openssl@3` and `zlib` (`libidn2` is optional, `--with-libidn2`):
 ```sh
 brew install NoelMinamino/tap/dag
 ```
@@ -225,7 +226,7 @@ brew install NoelMinamino/tap/dag
 ## 5. Windows Installation (`dag.exe`)
 
 1. Download `dag-?.?.?-windows-x86_64.zip` from [GitHub Releases](https://github.com/NoelMinamino/KariDNS/releases).
-2. Extract the archive. The `dag-?.?.?-windows-x86_64` folder contains `dag.exe`, `dnsqps.exe`, the MinGW-w64 (UCRT64) runtime DLLs, if any they need, `README.md`, `LICENSE` and `docs/`. Keep the DLLs next to `dag.exe` and add that folder to your `%PATH%` (or copy all of them into a directory in `%PATH%`).
+2. Extract the archive. The `dag-?.?.?-windows-x86_64` folder contains `dag.exe`, `dnsqps.exe`, `dnsherd.exe`, the MinGW-w64 (UCRT64) runtime DLLs, if any they need, `README.md`, `LICENSE` and `docs/`. Keep the DLLs next to `dag.exe` and add that folder to your `%PATH%` (or copy all of them into a directory in `%PATH%`).
 3. Test query in Command Prompt or PowerShell:
    ```cmd
    dag.exe example.com A @192.0.2.53

@@ -13,12 +13,12 @@ LOGDIR=$(mktemp -d "${KARI_TMP:-${TMPDIR:-/tmp}}/ci_dnsqps.XXXXXX") || exit 1
 LOG="$LOGDIR/dnsqps_build.log"
 trap 'rm -rf "$LOGDIR" 2>/dev/null || true' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
-build() { # make target...: the sources of dnsqps are rebuilt, and a warning in them is a failure
-    rm -f tools/dnsqps/dnsqps*.o tests/test_dnsqps*.o
+build() { # make target...: the sources of dnsqps and dnsherd are rebuilt, and a warning in them is a failure
+    rm -f tools/dnsqps/dnsqps*.o tools/dnsherd/dnsherd*.o tools/common/dq_*.o tests/test_dnsqps*.o tests/test_dnsherd*.o
     make "$@" > "$LOG" 2>&1 || { cat "$LOG"; echo "FAIL: make $*"; exit 1; }
     cat "$LOG"
-    if grep -E '(dnsqps|test_dnsqps)[a-z_]*\.c:[0-9]+(:[0-9]+)?: (warning|error)' "$LOG"; then
-        echo "FAIL: make $*: warnings in the dnsqps sources (above)"
+    if grep -E '(dnsqps|dnsherd|dq_)[a-z_]*\.c:[0-9]+(:[0-9]+)?: (warning|error)' "$LOG"; then
+        echo "FAIL: make $*: warnings in the dnsqps or dnsherd sources (above)"
         exit 1
     fi
 }
@@ -33,6 +33,15 @@ if [ "$UNIT" = "1" ]; then
     build dnsqps-asan
     ASAN_OPTIONS="detect_leaks=0:abort_on_error=0" UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" DNSQPS=./dnsqps-asan sh tests/run_dnsqps_test.sh || { echo "FAIL: run_dnsqps_test.sh under ASan"; exit 1; }
 fi
+build dnsherd
+if [ "$UNIT" = "1" ]; then   # (Windows builds dnsherd and asks its version; its test needs signals and a perl server)
+    build test_dnsherd
+    ./test_dnsherd || { echo "FAIL: test_dnsherd"; exit 1; }
+    build test_dnsherd-asan
+    ASAN_OPTIONS="detect_leaks=0:abort_on_error=0" UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" ./test_dnsherd-asan || { echo "FAIL: test_dnsherd-asan"; exit 1; }
+    sh tests/run_dnsherd_test.sh || exit 1
+fi
+if [ -x ./dnsherd.exe ]; then ./dnsherd.exe --version; else ./dnsherd --version; fi || { echo "FAIL: dnsherd --version"; exit 1; }
 [ -x ./dnsqps.exe ] && export DNSQPS=./dnsqps.exe
 sh tests/run_dnsqps_test.sh || exit 1
 "${DNSQPS:-./dnsqps}" --version || { echo "FAIL: dnsqps --version"; exit 1; }

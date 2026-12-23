@@ -1,0 +1,6 @@
+ERUN
+v=2
+arg=-s192.0.2.53
+arg=-dnames.txt
+arg=--burst=1:4
+arg=--bind-addr=127.0.0.1
