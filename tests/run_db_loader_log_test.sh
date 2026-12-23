@@ -6,7 +6,7 @@
 #   A  the real loader: a message of the loader (a zone with SOA serial 0) is in the file, as "database: warning: [DB] zone ...", exactly
 #      once (not also on the server's stderr / syslog copy), and the loader keeps no copy in syslog
 #   B  a loader that writes garbage (a flood, a 100 KB line, NUL and escape bytes, a line without newline at the end): the file has at most
-#      about DB_LOG_RATE_LINES lines per second plus a report of the dropped ones, no line longer than the limit, no raw control byte, the
+#      about CHILD_LOG_RATE_LINES lines per second plus a report of the dropped ones, no line longer than the limit, no raw control byte, the
 #      escaped forms of the bytes, the unterminated line after the loader was stopped; the server answers meanwhile and stops on SIGTERM
 #   C  a restart makes a new pipe: no descriptor of the manager is left behind after several restarts; the messages of the restarted loader arrive
 #   D  --log-stderr without -s is a usage error; --dump keeps writing to stderr without the "[DB]" prefix

@@ -86,7 +86,7 @@ ENGINE_SANDBOX_SRCS = src/server/core/dns_priv_sandbox.c $(RCU_SRCS) $(RESP_CONF
 # the query engine tests
 ENGINE_TEST_SRCS = $(QUERY_ENGINE_SRCS) $(RCU_SRCS) $(WIRE_SRCS) src/server/query/dns_edns_resp.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c src/lib/dns_utils.c src/lib/dns_log_front.c src/server/query/dns_rrl.c src/server/core/dns_priv_sandbox.c $(SERVER_EXT_SRCS) $(UPDATE_SRCS) src/server/xfr/dns_axfr_ixfr.c src/zone/dns_zone_image.c
 # the server core: control, logs, database sync, zone store
-SERVER_STATE_SRCS = src/server/core/dns_control.c src/server/core/dns_tls_link.c src/server/core/dns_crash_record.c src/server/core/dns_restart.c src/server/core/dns_log.c src/server/core/dns_log_state.c src/db/dns_db_stream.c src/server/dbsync/dns_db_ingest.c src/server/dbsync/dns_db_recon.c src/server/store/dns_db_store.c src/server/store/dns_xfr_store.c src/server/store/dns_xfr_state.c src/server/core/dns_park.c src/lib/dns_mem_advice.c src/server/store/dns_store_status.c src/server/store/dns_store.c src/server/dbsync/dns_db_install.c
+SERVER_STATE_SRCS = src/server/core/dns_control.c src/server/core/dns_child_log.c src/server/core/dns_tls_link.c src/server/core/dns_crash_record.c src/server/core/dns_restart.c src/server/core/dns_log.c src/server/core/dns_log_state.c src/db/dns_db_stream.c src/server/dbsync/dns_db_ingest.c src/server/dbsync/dns_db_recon.c src/server/store/dns_db_store.c src/server/store/dns_xfr_store.c src/server/store/dns_xfr_state.c src/server/core/dns_park.c src/lib/dns_mem_advice.c src/server/store/dns_store_status.c src/server/store/dns_store.c src/server/dbsync/dns_db_install.c
 # the server below it: queries, transfers, snapshots, libraries
 SERVER_ENGINE_SRCS = $(SERVER_EXT_SRCS) src/server/query/dns_rrl.c src/config/dns_tsig_acl.c src/server/core/dns_priv_sandbox.c $(UPDATE_SRCS) src/server/xfr/dns_axfr_ixfr.c $(QUERY_ENGINE_SRCS) $(RCU_SRCS) $(WIRE_SRCS) src/server/query/dns_edns_resp.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_log_front.c src/lib/dns_cidr.c src/zone/dns_zone_image.c
 # karidns without dns_server_core.c (its main())
@@ -198,7 +198,7 @@ FUZZ_PDNS_METADATA_TARGET = tests/fuzz/fuzz_pdns_metadata
 FUZZ_PDNS_METADATA_SRCS = tests/fuzz/fuzz_pdns_metadata.c $(PDNS_DB_SRCS) $(CONF_SRCS) src/zone/dns_zone_image.c
 
 FUZZ_DB_LOGLINE_TARGET = tests/fuzz/fuzz_db_logline
-FUZZ_DB_LOGLINE_SRCS = tests/fuzz/fuzz_db_logline.c src/server/dbsync/dns_db_supervisor.c src/server/core/dns_priv_sandbox.c src/lib/dns_utils.c src/lib/dns_log_front.c
+FUZZ_DB_LOGLINE_SRCS = tests/fuzz/fuzz_db_logline.c src/server/core/dns_child_log.c src/server/dbsync/dns_db_supervisor.c src/server/core/dns_priv_sandbox.c src/lib/dns_utils.c src/lib/dns_log_front.c
 
 FUZZ_PLUGIN_MSG_TARGET = tests/fuzz/fuzz_plugin_msg
 FUZZ_PLUGIN_MSG_SRCS = tests/fuzz/fuzz_plugin_msg.c src/server/core/dns_plugin_msg.c src/server/core/dns_log_state.c
@@ -400,7 +400,7 @@ TEST_ZONE_DIR_SRCS = tests/test_zone_dir.c $(PDNS_XFR_DEPS) $(TEST_SYSLOG_QUIET)
 TEST_PRESIGNED_SRCS = tests/test_presigned.c src/zoneio/dns_zone_rows.c $(PDNS_DB_SRCS) $(PDNS_XFR_DEPS) $(TEST_SYSLOG_QUIET)
 TEST_ZONE_TEXT_SRCS = tests/test_zone_text.c src/zoneio/dns_zone_render.c src/zoneio/dns_zone_text.c src/zoneio/dns_zone_rows.c $(PDNS_DB_SRCS) $(CONF_SRCS) src/zone/dns_zone_image.c $(TEST_SYSLOG_QUIET)
 TEST_ZONE_IMPORT_BASE = tests/test_zone_import.c src/zoneio/dns_zone_import.c src/zoneio/dns_zone_changes.c src/zoneio/dns_zone_export.c src/zoneio/dns_zone_msg.c src/zoneio/dns_zone_text.c src/zoneio/dns_zone_rows.c $(PDNS_DB_SRCS) src/zone/dns_zone_lint.c src/zone/dns_zone_canon.c src/lib/dns_diag.c $(WIRE_SRCS) src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_log_front.c src/lib/dns_cidr.c src/zone/dns_zone_image.c $(TEST_SYSLOG_QUIET)
-TEST_DB_SUPERVISOR_SRCS = tests/test_db_supervisor.c src/server/dbsync/dns_db_supervisor.c src/server/core/dns_priv_sandbox.c src/lib/dns_utils.c src/lib/dns_log_front.c $(TEST_SYSLOG_QUIET)
+TEST_DB_SUPERVISOR_SRCS = tests/test_db_supervisor.c src/server/core/dns_child_log.c src/server/dbsync/dns_db_supervisor.c src/server/core/dns_priv_sandbox.c src/lib/dns_utils.c src/lib/dns_log_front.c $(TEST_SYSLOG_QUIET)
 TEST_PDNS_READER_SRCS = tests/test_pdns_reader.c tests/db/zone2sql_lib.c src/zoneio/dns_zone_rows.c $(PDNS_DB_SRCS) $(PDNS_XFR_DEPS) $(TEST_SYSLOG_QUIET)
 TEST_TINYDNS_SRCS = tests/test_tinydns_parser.c $(CONF_ZFIRST_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_ASAN_SRCS = tests/test_asan_overflow.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c $(WIRE_SRCS) src/server/xfr/dns_update_apply.c src/server/query/dns_edns_resp.c src/lib/dns_utils.c src/lib/dns_log_front.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c $(TEST_SYSLOG_QUIET)

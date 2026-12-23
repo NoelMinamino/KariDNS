@@ -32,135 +32,8 @@ int g_db_fetch_fd = -1;
 #define DB_SUP_BACKOFF_MAX 60
 
 
-/* ---- the messages of the loader: its stderr pipe, read line by line (see the header) ---- */
-
-void db_logrd_init(db_logrd_t *rd) {
-  memset(rd, 0, sizeof(*rd));
-}
-
-/* the report of the lines the rate limit dropped */
-static void logrd_report(db_logrd_t *rd, db_logrd_sink_t sink, void *ud) {
-  char msg[96];
-  snprintf(msg, sizeof(msg), "[DB] %lu line(s) of the loader's output were not logged (more than %d per second)", rd->suppressed, DB_LOG_RATE_LINES);
-  sink(LOG_WARNING, 0, msg, ud);
-  rd->suppressed = 0;
-}
-
-/* The priority of a line: "<N>" (N = 0..7, the syslog priority), or (0.7 M2) "<7:L>" (L = 1..99 without a leading 0: a message at debug level
- * L).  Returns the length of the prefix, 0 when the line has none (then LOG_NOTICE, level 0; the text is the whole line). */
-size_t db_logrd_prefix(const char *text, int *prio, int *level) {
-  *prio = LOG_NOTICE;
-  *level = 0;
-  if (text[0] != '<' || text[1] < '0' || text[1] > '7') return 0;
-  if (text[2] == '>') {
-    *prio = text[1] - '0';
-    return 3;
-  }
-  if (text[1] != '7' || text[2] != ':' || text[3] < '1' || text[3] > '9') return 0;
-  int l = text[3] - '0';
-  size_t i = 4;
-  if (text[i] >= '0' && text[i] <= '9') l = l * 10 + (text[i++] - '0');
-  if (text[i] != '>') return 0;
-  *prio = LOG_DEBUG;
-  *level = l;
-  return i + 1;
-}
-
-/* One complete line: a priority (db_logrd_prefix()) and the text, subject to the rate limit.  0.7: the warnings and errors have a budget of
- * their own, so that the info and debug lines of a busy second (the shared zone code says one line per presigned zone) cannot drop them */
-static void logrd_line(db_logrd_t *rd, int64_t now_ms, db_logrd_sink_t sink, void *ud) {
-  if (rd->over) {
-    memcpy(rd->buf + rd->len, "...", 3);
-    rd->len += 3;
-  }
-  rd->buf[rd->len] = '\0';
-  int prio, level;
-  const char *text = rd->buf;
-  text += db_logrd_prefix(text, &prio, &level);
-  while (*text == ' ') text++;
-  if (*text) {
-    if (now_ms - rd->window_ms >= 1000 || now_ms < rd->window_ms) {     /* a new second (or the clock went back): report what the last one dropped */
-      if (rd->suppressed) logrd_report(rd, sink, ud);
-      rd->window_ms = now_ms;
-      rd->window_lines = 0;
-      rd->window_urgent = 0;
-    }
-    unsigned *count = level == 0 && prio <= LOG_WARNING ? &rd->window_urgent : &rd->window_lines;
-    if (*count < DB_LOG_RATE_LINES) {
-      (*count)++;
-      sink(prio, level, text, ud);
-    } else {
-      rd->suppressed++;
-    }
-  }
-  rd->len = 0;
-  rd->over = false;
-  rd->pending_cr = false;
-}
-
-/* text of the line: printable ASCII as it is, a tab as a space, everything else \xNN (the loader reads names out of a database; nothing it
- * writes may start a line of the log or hide in it) */
-static void logrd_put(db_logrd_t *rd, unsigned char c) {
-  char esc[4];
-  const char *p = esc;
-  size_t n = 1;
-  if (c >= 0x20 && c < 0x7f) esc[0] = (char)c;
-  else if (c == '\t') esc[0] = ' ';
-  else {
-    static const char hex[] = "0123456789abcdef";
-    esc[0] = '\\';
-    esc[1] = 'x';
-    esc[2] = hex[c >> 4];
-    esc[3] = hex[c & 15];
-    n = 4;
-  }
-  if (rd->over) return;
-  if (rd->len + n > DB_LOG_TEXT_MAX - 3) {      /* room for the "..." that marks a cut line */
-    rd->over = true;
-    return;
-  }
-  memcpy(rd->buf + rd->len, p, n);
-  rd->len += n;
-}
-
-void db_logrd_feed(db_logrd_t *rd, const char *data, size_t n, int64_t now_ms, db_logrd_sink_t sink, void *ud) {
-  for (size_t i = 0; i < n; i++) {
-    unsigned char c = (unsigned char)data[i];
-    if (rd->pending_cr) {
-      rd->pending_cr = false;
-      if (c != '\n') logrd_put(rd, '\r');       /* (a CR that does not end a CRLF is text) */
-    }
-    if (c == '\n') logrd_line(rd, now_ms, sink, ud);
-    else if (c == '\r') rd->pending_cr = true;
-    else logrd_put(rd, c);
-  }
-}
-
-void db_logrd_flush(db_logrd_t *rd, int64_t now_ms, db_logrd_sink_t sink, void *ud) {
-  if (rd->pending_cr) logrd_put(rd, '\r');
-  if (rd->len > 0 || rd->over) logrd_line(rd, now_ms, sink, ud);
-  rd->pending_cr = false;
-  if (rd->suppressed) logrd_report(rd, sink, ud);        /* nothing follows: say it now */
-}
-
-void db_logrd_tick(db_logrd_t *rd, int64_t now_ms, db_logrd_sink_t sink, void *ud) {
-  if (rd->suppressed && (now_ms - rd->window_ms >= 1000 || now_ms < rd->window_ms)) logrd_report(rd, sink, ud);
-}
-
-void db_log_sink(int prio, int level, const char *text, void *ud) {
-  (void)ud;
-  /* review 2026-11-23 D-L2: the loader is not trusted to say who it is or how loud it is.  Every line of an honest loader starts with "[DB] " (karidns_dbloader.c
-   * vlg()); any other text, "[Sandbox] ..." or "[Startup] ..." of a loader that pretends to be the server, is logged after a "[DB] " of its own.  And no
-   * loader line is above LOG_ERR: an emergency, alert or critical line would reach every terminal or page someone (syslog.conf *.emerg) on the word of the
-   * process that reads the database. */
-  if (prio < LOG_ERR) prio = LOG_ERR;
-  const bool tagged = strncmp(text, "[DB] ", 5) == 0;
-  /* a debug line goes at its own level (the manager's channels and level decide, dns_log.h logev_post(): one atomic load when nobody wants it);
-   * above debug 10, the highest level a message of the server has (LOGEV_LEVEL_MAX), at debug 10, so that a `severity debug 99` channel or
-   * `karictl trace 99` still shows it (the loader writes none above 10) */
-  if (level > 0) logev_post(LOGC_DATABASE, level > LOGEV_LEVEL_MAX ? LOGEV_LEVEL_MAX : level, NULL, 0, tagged ? "%s" : "[DB] %s", text);
-  else kdns_logc(LOGC_DATABASE, prio, tagged ? "%s" : "[DB] %s", text);
-}
+/* The messages of the loader (batch 14; dns_child_log.h): in the `database` category, and none above LOG_ERR */
+const child_log_src_t k_db_log_src = { "[DB]", "the loader", LOGC_DATABASE, LOG_ERR };
 
 static void log_close(db_sup_t *s) {
   if (s->log_fd >= 0) close(s->log_fd);
@@ -169,32 +42,17 @@ static void log_close(db_sup_t *s) {
 
 bool db_sup_log_read(db_sup_t *s) {
   if (s->log_fd < 0) return false;
-  db_logrd_tick(&s->log_rd, dns_mono_ms(), db_log_sink, NULL);        /* (a flood that stopped is reported when its second is over, not with the next line) */
-  char buf[4096];
-  size_t total = 0;
-  while (total < DB_LOG_READ_BUDGET) {
-    ssize_t r = read(s->log_fd, buf, sizeof(buf));
-    if (r > 0) {
-      total += (size_t)r;
-      db_logrd_feed(&s->log_rd, buf, (size_t)r, dns_mono_ms(), db_log_sink, NULL);
-    } else if (r < 0 && errno == EINTR) {
-      continue;
-    } else if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-      return false;
-    } else {                                    /* the end of the stream (the loader, and everything it started, closed its stderr), or an error */
-      /* review DB L-1: an error is not the end of the stream.  It closed the pipe silently: a loader that still ran had no reader for the rest of its
-       * life, and nothing said so.  It is said once (the pipe goes, so this is the last read of it); the loader's next write fails with EPIPE (it
-       * ignores SIGPIPE) and its messages go to syslog instead (karidns_dbloader.c vlg()), so they are not lost. */
-      const int rerr = r < 0 ? errno : 0;
-      db_logrd_flush(&s->log_rd, dns_mono_ms(), db_log_sink, NULL);
-      log_close(s);
-      if (rerr)                                 /* (in the category of the loader's messages, where they are missed) */
-        kdns_logc(LOGC_DATABASE, LOG_ERR, "[Manager] Cannot read the database loader's messages: %s; the pipe is closed, the loader (pid %d) logs to syslog itself from now on",
-               strerror(rerr), (int)s->pid);
-      return false;
-    }
-  }
-  return true;
+  const child_log_read_t r = child_log_read(s->log_fd, &s->log_rd);
+  const int rerr = errno;
+  if (r == CHILD_LOG_MORE || r == CHILD_LOG_EMPTY) return r == CHILD_LOG_MORE;
+  /* review DB L-1: an error is not the end of the stream.  It closed the pipe silently: a loader that still ran had no reader for the rest of its
+   * life, and nothing said so.  It is said once (the pipe goes, so this is the last read of it); the loader's next write fails with EPIPE (it
+   * ignores SIGPIPE) and its messages go to syslog instead (karidns_dbloader.c vlg()), so they are not lost. */
+  log_close(s);
+  if (r == CHILD_LOG_FAILED)                    /* (in the category of the loader's messages, where they are missed) */
+    kdns_logc(LOGC_DATABASE, LOG_ERR, "[Manager] Cannot read the database loader's messages: %s; the pipe is closed, the loader (pid %d) logs to syslog itself from now on",
+              strerror(rerr), (int)s->pid);
+  return false;
 }
 
 /* The loader ended: what it left in the pipe is logged first, then the pipe goes (a restart makes a new one) */
@@ -202,7 +60,7 @@ void db_sup_log_finish(db_sup_t *s) {
   for (int i = 0; i < 4 && s->log_fd >= 0 && db_sup_log_read(s); i++) {
   }
   if (s->log_fd >= 0) {
-    db_logrd_flush(&s->log_rd, dns_mono_ms(), db_log_sink, NULL);
+    child_logrd_flush(&s->log_rd, dns_mono_ms(), child_log_sink, (void *)(uintptr_t)&k_db_log_src);
     log_close(s);
   }
 }
@@ -226,7 +84,7 @@ static bool check_loader_path(const char *path, char *err, size_t errlen) {
 bool db_sup_init(db_sup_t *s, const server_config_t *cfg, char *err, size_t errlen) {
   memset(s, 0, sizeof(*s));
   s->ctrl_fd = s->first_fd = s->first_fetch_fd = s->log_fd = -1;
-  db_logrd_init(&s->log_rd);
+  child_logrd_init(&s->log_rd, &k_db_log_src);
   s->backoff_s = 1;
   if (!cfg->database.enabled) return true;
   const database_config_t *db = &cfg->database;
@@ -543,7 +401,7 @@ bool db_sup_spawn(db_sup_t *s) {
   if (log_rfd >= 0) {
     close(log_wfd);                  /* (the end of the pipe is seen when the loader, and everything it starts, has closed its stderr) */
     log_close(s);                    /* a pipe of an earlier start that was not drained: its loader is gone */
-    db_logrd_init(&s->log_rd);
+    child_logrd_init(&s->log_rd, &k_db_log_src);
     s->log_fd = log_rfd;
   }
   bool handed = true;
