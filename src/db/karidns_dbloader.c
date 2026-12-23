@@ -9896,11 +9896,8 @@ static void usage(FILE *fp) {
 }
 
 static bool parse_u64(const char *s, uint64_t min, uint64_t max, uint64_t *out) {
-    char *end;
-    if (!*s || *s == '-' || *s == '+') return false;
-    errno = 0;
-    unsigned long long v = strtoull(s, &end, 10);
-    if (errno || *end || v < min || v > max) return false;
+    uint64_t v;
+    if (!dns_parse_uint(s, max, &v) || v < min) return false;
     *out = v;
     return true;
 }

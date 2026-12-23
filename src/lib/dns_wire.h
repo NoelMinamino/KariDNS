@@ -21,31 +21,40 @@
 // ============================================================================
 // 数値フィールド安全パースヘルパー (0-255, 0-65535 範囲検証付き)
 // ============================================================================
+/* A whole decimal number from 0 to max: digits only, so no sign, no blank, no other base and nothing after it (strtoul() alone takes " 5", "+5" and "-1"), and
+ * no overflow.  *out is written only when it is one.  BIND's isc_parse_uint8/16/32 in base 10.  The programs' options, the configuration and the RDATA
+ * fields below read their numbers with it; a number with a unit (4k, 1h, 30%) has a parser of its own where it is used. */
+static inline bool dns_parse_uint(const char *s, uint64_t max, uint64_t *out) {
+    if (!s || !*s) return false;
+    uint64_t v = 0;
+    for (; *s; s++) {
+        if (*s < '0' || *s > '9') return false;
+        const uint64_t d = (uint64_t)(*s - '0');
+        if (v > max / 10 || d > max - v * 10) return false;
+        v = v * 10 + d;
+    }
+    *out = v;
+    return true;
+}
+
 static inline bool parse_u8(const char *s, uint8_t *out) {
-    if (!s || *s < '0' || *s > '9') return false; /* a digit first: strtol alone takes " 5" and "+5" */
-    char *endptr;
-    long val = strtol(s, &endptr, 10);
-    if (*endptr != '\0' || val < 0 || val > 255) return false;
-    if (out) *out = (uint8_t)val;
+    uint64_t v;
+    if (!dns_parse_uint(s, 255, &v)) return false;
+    if (out) *out = (uint8_t)v;
     return true;
 }
 
 static inline bool parse_u16(const char *s, uint16_t *out) {
-    if (!s || *s < '0' || *s > '9') return false; /* a digit first: strtol alone takes " 5" and "+5" */
-    char *endptr;
-    long val = strtol(s, &endptr, 10);
-    if (*endptr != '\0' || val < 0 || val > 65535) return false;
-    if (out) *out = (uint16_t)val;
+    uint64_t v;
+    if (!dns_parse_uint(s, 65535, &v)) return false;
+    if (out) *out = (uint16_t)v;
     return true;
 }
 
-/* a decimal number 0-4294967295 (no sign, no blank, no other base: BIND's isc_parse_uint32 base 10 for DOA, CSYNC and ZONEMD) */
 static inline bool parse_u32(const char *s, uint32_t *out) {
-    if (!s || *s < '0' || *s > '9') return false;
-    char *endptr;
-    unsigned long long val = strtoull(s, &endptr, 10);
-    if (*endptr != '\0' || val > 0xFFFFFFFFull) return false;
-    if (out) *out = (uint32_t)val;
+    uint64_t v;
+    if (!dns_parse_uint(s, UINT32_MAX, &v)) return false;
+    if (out) *out = (uint32_t)v;
     return true;
 }
 
@@ -455,6 +464,9 @@ bool ixfr_request_client_serial(const uint8_t *req, size_t req_len, size_t q_end
 /* RFC 4648 §7 base32hex (upper case, no padding; RFC 5155 §3.3). */
 /* Returns the number of characters the whole text needs (without the NUL); the text was cut off when that is >= out_cap. */
 size_t dns_base32hex_encode(const uint8_t *data, size_t len, char *out, size_t out_cap);
+/* in[0..n), upper or lower case, to out[0..cap): the number of octets, or (size_t)-1: a character outside the alphabet, a length no number of octets has
+ * (RFC 4648 section 6: 1, 3 or 6 characters past a group of 8), bits past the last octet that are not 0 (section 3.5), or more than cap octets. */
+size_t dns_base32hex_decode(const char *in, size_t n, uint8_t *out, size_t cap);
 int expand_wire_name(const uint8_t *packet, size_t packet_len, size_t current_offset, size_t *next_offset, zone_arena_t *arena, char **name_out);
 
 // レコード型変換・解析

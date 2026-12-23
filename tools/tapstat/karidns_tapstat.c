@@ -32,6 +32,7 @@
 #include <sys/ucred.h>   /* struct xucred (LOCAL_PEERCRED) */
 #endif
 
+#include "dns_wire.h"
 #include "tapstat_core.h"
 
 #ifndef KARIDNS_VERSION
@@ -116,12 +117,9 @@ static int64_t now_ms(void) {
 }
 
 static bool parse_uint(const char *s, unsigned long min, unsigned long max, unsigned long *out) {
-    char *end;
-    errno = 0;
-    if (!s || !*s || *s == '-') return false;
-    unsigned long v = strtoul(s, &end, 10);
-    if (errno || *end || v < min || v > max) return false;
-    *out = v;
+    uint64_t v;
+    if (!dns_parse_uint(s, max, &v) || v < min) return false;
+    *out = (unsigned long)v;
     return true;
 }
 

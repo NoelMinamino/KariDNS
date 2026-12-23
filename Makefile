@@ -56,8 +56,8 @@ LDFLAGS += -flto -pthread -lm $(BREW_LDFLAGS) $(DARWIN_LDFLAGS) $(HARDEN_LDFLAGS
 # --- Source groups ---------------------------------------------------------------------------------------------------------
 # The sets of sources that several programs, tests and fuzzers link; a list below names a group instead of repeating its files.  The order
 # of a group is the link order of everything that uses it.  BSD make and GNU make 3.81 alike: plain `=`, nothing else.
-# the wire format; dns_wire.c and dns_tsig.c need the DNSSEC key code (key tag, SIG(0))
-WIRE_SRCS = src/lib/dns_wire.c src/lib/dns_tsig.c src/lib/dns_dnssec_key.c src/lib/dns_dnssec_alg.c
+# the wire format; dns_wire.c and dns_tsig.c need the DNSSEC key code (key tag, SIG(0)); dns_json.c (the JSON strings of every tool) is here because all that link dns_diag.c link this group
+WIRE_SRCS = src/lib/dns_wire.c src/lib/dns_tsig.c src/lib/dns_dnssec_key.c src/lib/dns_dnssec_alg.c src/lib/dns_json.c
 # the portable core that dag, dnsqps and the small fuzzers link
 DNS_LIB_SRCS = $(WIRE_SRCS) src/lib/dns_utils.c src/lib/dns_log_front.c src/lib/dns_zone_parser.c src/lib/dns_cidr.c
 # the zone parsers and what they need
@@ -152,12 +152,12 @@ FUZZ_DNSHERD_ARGS_TARGET = tests/fuzz/fuzz_dnsherd_args
 FUZZ_DNSHERD_ARGS_SRCS = tests/fuzz/fuzz_dnsherd_args.c $(DNSHERD_MOD_SRCS) $(DNSHERD_LIB_SRCS)
 
 KARICTL_TARGET = karictl
-KARICTL_SRCS = tools/admin/karictl.c tools/admin/karictl_report.c src/lib/dns_mem_advice.c
+KARICTL_SRCS = tools/admin/karictl.c tools/admin/karictl_report.c src/lib/dns_mem_advice.c src/lib/dns_json.c
 KARICTL_OBJS = $(KARICTL_SRCS:.c=.o)
 
 # karidns-tapstat: aggregates the dnstap stream (POSIX only; not part of the Windows build of dag)
 TAPSTAT_TARGET = karidns-tapstat
-TAPSTAT_SRCS = tools/tapstat/karidns_tapstat.c tools/tapstat/tapstat_core.c tools/common/dnstap_decode.c
+TAPSTAT_SRCS = tools/tapstat/karidns_tapstat.c tools/tapstat/tapstat_core.c tools/common/dnstap_decode.c $(DNS_LIB_SRCS)
 TAPSTAT_OBJS = $(TAPSTAT_SRCS:.c=.o)
 
 FUZZ_TARGET = tests/fuzz/fuzz_dns_wire
@@ -218,7 +218,7 @@ FUZZ_ZONE_IMAGE_VALIDATE_TARGET = tests/fuzz/fuzz_zone_image_validate
 FUZZ_ZONE_IMAGE_VALIDATE_SRCS = tests/fuzz/fuzz_zone_image_validate.c $(SERVER_ENGINE_SRCS)
 
 FUZZ_JSON_ESCAPE_TARGET = tests/fuzz/fuzz_json_escape
-FUZZ_JSON_ESCAPE_SRCS = tests/fuzz/fuzz_json_escape.c src/lib/dns_diag.c
+FUZZ_JSON_ESCAPE_SRCS = tests/fuzz/fuzz_json_escape.c src/lib/dns_diag.c src/lib/dns_json.c
 FUZZ_IP_TEXT_TARGET = tests/fuzz/fuzz_ip_text
 FUZZ_IP_TEXT_SRCS = tests/fuzz/fuzz_ip_text.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c src/config/dns_config_parser.c src/lib/dns_diag.c $(WIRE_SRCS) src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_log_front.c
 FUZZ_XFR_STATE_TARGET = tests/fuzz/fuzz_xfr_state
@@ -287,7 +287,7 @@ FUZZ_DAG_REPLAY_DIFF_SRCS = tests/fuzz/fuzz_dag_replay_diff.c $(DAG_REPLAY_SRCS)
 FUZZ_KARICTL_REPORT_TARGET = tests/fuzz/fuzz_karictl_report
 FUZZ_KARICTL_REPORT_SRCS = tests/fuzz/fuzz_karictl_report.c tools/admin/karictl_report.c
 FUZZ_TAPSTAT_TARGET = tests/fuzz/fuzz_tapstat
-FUZZ_TAPSTAT_SRCS = tests/fuzz/fuzz_tapstat.c tools/tapstat/tapstat_core.c tools/common/dnstap_decode.c
+FUZZ_TAPSTAT_SRCS = tests/fuzz/fuzz_tapstat.c tools/tapstat/tapstat_core.c tools/common/dnstap_decode.c $(DNS_LIB_SRCS)
 
 FUZZ_DAG_TCP_REASSEMBLY_TARGET = tests/fuzz/fuzz_dag_tcp_reassembly
 FUZZ_DAG_TCP_REASSEMBLY_SRCS = tests/fuzz/fuzz_dag_tcp_reassembly.c tools/dag/dag_tcp_reassembly.c tools/dag/dag_pcap_l4.c $(DAG_REPLAY_SRCS) $(DNS_LIB_SRCS)
@@ -312,7 +312,7 @@ $(KARICTL_TARGET): $(KARICTL_OBJS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) -lcrypto
 
 $(TAPSTAT_TARGET): $(TAPSTAT_OBJS)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) -lcrypto
 
 $(DAG_TARGET): $(DAG_OBJS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) -lssl -lcrypto -lz $(IDN_LDFLAGS) $(WIN_LDFLAGS)
@@ -404,7 +404,7 @@ TEST_PDNS_READER_SRCS = tests/test_pdns_reader.c tests/db/zone2sql_lib.c src/zon
 TEST_TINYDNS_SRCS = tests/test_tinydns_parser.c $(CONF_ZFIRST_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_ASAN_SRCS = tests/test_asan_overflow.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c $(WIRE_SRCS) src/server/xfr/dns_update_apply.c src/server/query/dns_edns_resp.c src/lib/dns_utils.c src/lib/dns_log_front.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c $(TEST_SYSLOG_QUIET)
 TEST_CONF_SRCS = tests/test_conf_include.c $(CONF_SRCS) $(TEST_SYSLOG_QUIET)
-TEST_DNSDIAG_SRCS = tests/test_dns_diag.c $(TEST_SYSLOG_QUIET)
+TEST_DNSDIAG_SRCS = tests/test_dns_diag.c src/lib/dns_json.c $(TEST_SYSLOG_QUIET)
 TEST_CONFDIR_SRCS = tests/test_config_directives.c src/config/dns_config_parser.c src/lib/dns_diag.c $(WIRE_SRCS) src/server/xfr/dns_update_apply.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_log_front.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c $(TEST_SYSLOG_QUIET)
 TEST_ACLM_SRCS = tests/test_acl_match.c $(CONF_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_LISTEN_SRCS = tests/test_listen_on.c $(CONF_SRCS) $(TEST_SYSLOG_QUIET)
@@ -509,7 +509,7 @@ test_store-asan: $(TEST_STORE_SRCS:.c=.uta.o)
 	$(CC) $(TEST_STORE_SRCS:.c=.uta.o) -o $@ $(UT_ASAN_LDFLAGS) -lpthread
 
 # 0.7 WP5: `karictl store` - the attach counters and the report (src/server/store/dns_store_status.c)
-TEST_STORE_STATUS_SRCS = tests/test_store_status.c src/server/store/dns_store_status.c src/server/store/dns_store.c src/server/core/dns_epoch_rcu.c src/lib/dns_mem_advice.c $(TEST_SYSLOG_QUIET)
+TEST_STORE_STATUS_SRCS = tests/test_store_status.c src/server/store/dns_store_status.c src/server/store/dns_store.c src/server/core/dns_epoch_rcu.c src/lib/dns_mem_advice.c src/lib/dns_json.c $(TEST_SYSLOG_QUIET)
 
 .PHONY: store_status_test
 test_store_status: $(TEST_STORE_STATUS_SRCS)
@@ -994,9 +994,9 @@ TSAN_TEST_BINS = test_epoch_rcu-tsan test_said_once-tsan test_zone_sign-tsan kar
 tsan-test-bins: $(TSAN_TEST_BINS)
 .PHONY: tsan-test-bins
 
-TEST_TAPSTAT_SRCS = tests/test_tapstat.c tools/tapstat/tapstat_core.c tools/common/dnstap_decode.c $(TEST_SYSLOG_QUIET)
+TEST_TAPSTAT_SRCS = tests/test_tapstat.c tools/tapstat/tapstat_core.c tools/common/dnstap_decode.c $(DNS_LIB_SRCS) $(TEST_SYSLOG_QUIET)
 test_tapstat: $(TEST_TAPSTAT_SRCS)
-	$(CC_DEPS) $(CFLAGS) -I. $(TEST_TAPSTAT_SRCS) -o test_tapstat $(LDFLAGS)
+	$(CC_DEPS) $(CFLAGS) -I. $(TEST_TAPSTAT_SRCS) -o test_tapstat $(LDFLAGS) -lcrypto
 
 tapstat_test: test_tapstat
 	./test_tapstat
@@ -1383,7 +1383,7 @@ test_epoch_rcu-asan: $(TEST_EPOCH_RCU_SRCS:.c=.uta.o)
 	$(CC) $(TEST_EPOCH_RCU_SRCS:.c=.uta.o) -o $@ $(UT_ASAN_LDFLAGS) -lpthread
 
 test_tapstat-asan: $(TEST_TAPSTAT_SRCS:.c=.uta.o)
-	$(CC) $(TEST_TAPSTAT_SRCS:.c=.uta.o) -o $@ $(UT_ASAN_LDFLAGS)
+	$(CC) $(TEST_TAPSTAT_SRCS:.c=.uta.o) -o $@ $(UT_ASAN_LDFLAGS) -lcrypto
 
 # A frame limit: a worker_ctx_t is 2 MB, and clang puts the test functions into main() and under ASan gives each its own place: four of them were more than the 8 MB
 # stack of Linux.  The limit fails the build with every compiler, whatever the stack of the host (-Werror as such: gcc and clang share no spelling for this one warning)
@@ -2308,7 +2308,7 @@ $(FUZZ_DNSHERD_ARGS_TARGET): $(FUZZ_DNSHERD_ARGS_SRCS:.c=.fz.o)
 
 fuzz_tapstat: $(FUZZ_TAPSTAT_TARGET)
 $(FUZZ_TAPSTAT_TARGET): $(FUZZ_TAPSTAT_SRCS:.c=.fz.o)
-	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_TAPSTAT_SRCS:.c=.fz.o) $(LDFLAGS)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_TAPSTAT_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto
 
 fuzz_dag_all: fuzz_tapstat fuzz_dag fuzz_dag_hash fuzz_dag_iter_classify fuzz_dag_chunked_http fuzz_dag_rdata_yaml fuzz_dag_axfr_stream fuzz_dag_cli_args fuzz_dag_batch_file fuzz_dag_replay_pcap_reader fuzz_dag_replay_diff fuzz_dag_tcp_reassembly fuzz_dnsqps_resp fuzz_dnsqps_args fuzz_dnsqps_msg fuzz_dnsqps_tcp fuzz_dnsherd_resp fuzz_dnsherd_msg fuzz_dnsherd_args
 
@@ -2416,13 +2416,13 @@ dnsherd-asan: $(DNSHERD_SRCS)
 dnsherd-tsan: $(DNSHERD_SRCS)
 	$(CC_DEPS) $(TSAN_CFLAGS) $(DNSHERD_SRCS) -o $@ $(TSAN_LDFLAGS) -lssl -lcrypto -lz -lpthread -lm
 
-KARICTL_ASAN_SRCS = tools/admin/karictl.c tools/admin/karictl_report.c src/lib/dns_mem_advice.c
+KARICTL_ASAN_SRCS = $(KARICTL_SRCS)
 karictl-asan: $(KARICTL_ASAN_SRCS)
 	$(CC_DEPS) $(ASAN_CFLAGS) $(KARICTL_ASAN_SRCS) -o $@ $(LDFLAGS) -lcrypto -fsanitize=address,undefined
 
 TAPSTAT_ASAN_SRCS = $(TAPSTAT_SRCS)
 karidns-tapstat-asan: $(TAPSTAT_ASAN_SRCS)
-	$(CC_DEPS) $(ASAN_CFLAGS) $(TAPSTAT_ASAN_SRCS) -o $@ -fsanitize=address,undefined
+	$(CC_DEPS) $(ASAN_CFLAGS) $(TAPSTAT_ASAN_SRCS) -o $@ $(LDFLAGS) -lcrypto -fsanitize=address,undefined
 
 .PHONY: tools-asan
 tools-asan: karicheck-asan karidns-signzone-asan dag-asan karictl-asan karidns-tapstat-asan dnsqps-asan dnsherd-asan

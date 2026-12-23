@@ -12,8 +12,9 @@
  * §5).  false only when FILE cannot be loaded (the message is printed).
  *
  * dag_tls_ssl_peer(): the SNI (RFC 6066 §3: a host name without the trailing dot, never an address) of host, and with verify
- * the name or the address the certificate must carry (RFC 6125 / RFC 8310 §8.1); host may be "[v6addr]". */
+ * the name or the address the certificate must carry, in its subjectAltName (RFC 8310 §8.1); with doh the Common Name counts when there is
+ * none, as in dig.  host may be "[v6addr]". */
 bool dag_tls_ctx_verify(SSL_CTX *ctx, const char *ca_file, bool default_store);
-void dag_tls_ssl_peer(SSL *ssl, const char *host, bool verify);
+void dag_tls_ssl_peer(SSL *ssl, const char *host, bool verify, bool doh);
 
 #endif /* DAG_TLS_H */
