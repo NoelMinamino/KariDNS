@@ -168,6 +168,9 @@ test('the sample configuration is a good configuration, also with the SQLite3 li
   // M8: the sample listens on loopback behind a proxy, so it trusts the local one, and there is nothing to warn of
   assert.deepEqual(c.settings['trusted-proxy'], ['127.0.0.1', '::1']);
   assert.equal(proxyWarning(c.settings), null);
+  // the stateless mode as the sample tells it: its lines on, those of the database away
+  const alone = parseConfig(sample.replace(/^# (mode = stateless|seal-key-file = |karidns-ctrl = |ctrl-state-dir = )/gm, '$1').replace(/^(database|api-conninfo-file|check-conninfo-file) = .*\n/gm, ''));
+  assert.deepEqual([validate(alone), alone.settings.mode, alone.settings['ctrl-state-dir']], [[], 'stateless', '/var/db/karidns-webadmin/ctrl']);
   // the commented lines of the sections are valid when switched on
   const on = sample.split('\n').map((l) => l.replace(/^# ((?:database = sqlite3|sqlite-file|auth-file|\[dataset|schema|views|require-totp|session-|totp-key-file|rate-|scrypt-ln|karidns-zone|karicheck|trusted-proxy)[^\n]*)$/, '$1')).join('\n');
   const lite = parseConfig(on.replace('database = pg\n', '').replace(/^api-conninfo-file.*\n|^check-conninfo-file.*\n/gm, '').replace(/^\[dataset main\]\n|^schema = public\n|^views = .*\n/gm, ''));

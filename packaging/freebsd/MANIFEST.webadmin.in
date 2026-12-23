@@ -12,9 +12,10 @@ licenses: [
 ]
 desc: <<EOD
 karidns-webadmin is the HTTP API of a KariDNS database (PostgreSQL or SQLite3), with a web interface for it (English and Japanese; plain JavaScript served by the service itself): logins with TOTP or an OpenID Connect provider, users, groups and grants (global, domain and
-subdomain masters), the zones and their records, change sets, zone versions and rollback, and templates. It runs karidns-zone and karicheck (from
-karidns-sqlite3, karidns-postgresql or karidns-db, which must be installed first and provide both; every server package, karidns included,
-provides karicheck).
+subdomain masters), the zones and their records, change sets, zone versions and rollback, and templates. With mode = stateless it needs no database and watches and
+commands several servers. It runs karidns-zone and karicheck, from a package that must be installed first and provides both: karidns-tools on a host without the
+server, or karidns-sqlite3, karidns-postgresql or karidns-db on a DNS host. (The plain karidns package has no karidns-zone, and no server package goes with
+karidns-tools.)
 Upgrading from 0.6.x with pkg add: add the 0.7 database package first (a 0.6.x one provides neither karidns-zone nor karicheck,
 and pkg add refuses this package with "Missing provide"); pkg upgrade from a repository upgrades both together.
 EOD
@@ -29,7 +30,7 @@ scripts: {
 # pkg -r DIR: the user and the group are made in DIR (pw -R), the programs are looked for there, not on the host
 pw() { if [ -n "${PKG_ROOTDIR}" ]; then command pw -R "${PKG_ROOTDIR}" "$@"; else command pw "$@"; fi; }
 if [ ! -x "${PKG_ROOTDIR}/usr/local/bin/karidns-zone" ] || [ ! -x "${PKG_ROOTDIR}/usr/local/bin/karicheck" ]; then
-    echo "karidns-webadmin needs karidns-zone and karicheck: install karidns-sqlite3, karidns-postgresql or karidns-db first" >&2
+    echo "karidns-webadmin needs karidns-zone and karicheck: install karidns-tools (a host without the server), or karidns-sqlite3, karidns-postgresql or karidns-db first" >&2
     exit 1
 fi
 pw groupshow karidns-webadmin >/dev/null 2>&1 || pw groupadd karidns-webadmin

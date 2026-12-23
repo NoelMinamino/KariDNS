@@ -3,6 +3,17 @@
 # s, m, h, d or w (a bare number is seconds).  Copy this file to /usr/local/etc/karidns/karidns-webadmin.conf and edit it.
 # Check it with:  karidns-webadmin --check -c /usr/local/etc/karidns/karidns-webadmin.conf
 
+# --- the mode -----------------------------------------------------------------------------------------------------------------------------
+# database (the default): the API and the web interface of one KariDNS database; everything below.
+# stateless: no database; one page watches and commands several servers, whose sealed list the browser keeps (docs/karidns-api.md, STATELESS MODE).
+# Then delete the lines of "the database" below (they are refused), and make an operator with: karidns-webadmin --create-admin NAME
+# mode = stateless
+# The key that seals the lists and the operator files (made at the first use, mode 0600).  Whoever reads it can sign in: keep it from others, and apart from the lists.
+# seal-key-file = /var/db/karidns-webadmin/seal.key
+# The program that asks the servers, and its directory with the key pair of this host (the service user's, mode 0700).
+# karidns-ctrl = /usr/local/bin/karidns-ctrl
+# ctrl-state-dir = /var/db/karidns-webadmin/ctrl
+
 # --- where it listens ------------------------------------------------------------------------------------------------------------------
 # 127.0.0.1:port, [::1]:port or the absolute path of a UNIX socket (mode 0660).  Plain HTTP only on loopback or a socket: TLS is the job of a
 # reverse proxy in front (relayd, nginx); or set tls-cert and tls-key and listen on another address.
