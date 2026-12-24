@@ -122,9 +122,8 @@ for my $job (map { my $t = $_; map { [$t, $_] } @lists } qw(A AXFR IXFR=1 ANY)) 
         next if $a eq $b;
         # known: in dig +http-plain stays in force when +https comes after it, and the query goes out in the clear; in dag the later one counts (docs/dag.md)
         next if $o =~ /\+http-plain\b.*\+https\b/ && $a =~ /^(?:DoH|443)/ && $b =~ /^(?:HTTP|80)$/;
-        # known, all with +notcp (docs/dag.md): an AXFR without TLS or HTTP is UDP in dag (dig: TCP); an IXFR with it is not (dig: UDP, in the clear)
+        # known: with +notcp an AXFR without TLS or HTTP is UDP in dag (dig: TCP)
         next if $o =~ /\+notcp\b.* AXFR$/ && $a eq 'UDP' && $b eq 'TCP';
-        next if $o =~ /\+notcp\b.* IXFR=1$/ && $a =~ /^(?:DoT|DoH|HTTP|nothing)/ && $b eq 'UDP';
         $bad++;
         print "DIFF $what->[0], $o: dig $b, dag $a\n", map { "  $_: " . substr($last{$_} =~ s/\s+/ /gr, 0, 400) . "\n" } $dig, $dag;
     }

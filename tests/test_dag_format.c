@@ -1286,9 +1286,9 @@ static void test_dag_plus_option_spelling(void) {
         { { "+tls-ca", "+notcp" }, false, false, false, true, 53 }, { { "+tcp", "+tls-ca" }, true, false, true, true, 853 }, { { "+https", "+nohttps" }, false, false, true, false, 53 },
         { { "-p", "53", "+tls" }, true, false, false, false, 53 }, { { "+tls", "-p", "853", "+notls" }, false, false, false, false, 853 },
         { { "+notls", "example.test", "AXFR" }, false, false, false, false, 53 }, { { "+tls-ca", "+notls", "example.test", "AXFR" }, true, false, false, true, 853 },
-        /* a transfer for which TLS or HTTPS was asked does not become plain UDP by +notcp; an ordinary query and ANY do, as in dig */
+        /* an AXFR for which TLS or HTTPS was asked does not become plain UDP by +notcp; an ordinary query, IXFR and ANY do, as in dig */
         { { "+tls-ca", "+notcp", "example.test", "AXFR" }, true, false, false, true, 853 }, { { "+notcp", "+tls", "example.test", "AXFR" }, true, false, false, false, 853 },
-        { { "+https", "+notcp", "example.test", "TYPE252" }, false, true, false, false, 443 }, { { "+tls-ca", "+notcp", "example.test", "IXFR=1" }, true, false, false, true, 853 },
+        { { "+https", "+notcp", "example.test", "TYPE252" }, false, true, false, false, 443 }, { { "+tls-ca", "+notcp", "example.test", "IXFR=1" }, false, false, false, true, 53 },
         { { "+notcp", "example.test", "AXFR" }, false, false, false, false, 53 }, { { "+tls-ca", "+notcp", "example.test", "ANY" }, false, false, false, true, 53 },
         { { "+tls", "+notls-ca", "example.test", "ANY" }, true, false, false, false, 853 }, { { "+notls", "example.test", "ANY" }, false, false, false, false, 53 } };
     for (size_t i = 0; i < sizeof(tr) / sizeof(tr[0]); i++) {

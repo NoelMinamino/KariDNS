@@ -290,10 +290,10 @@ verified. The options go together as in \fBdig\fR 9.20: the last \fB+[no]tls\fR,
 \fB+[no]tls\-*\fR or \fB+https\fR decides between a stream and UDP, so
 \fB+tls\-ca +notls\fR and \fB+tls +notls\-ca\fR are plain UDP queries, not
 encrypted; \fB+notcp\fR (\fB+udp\fR) before or after any of them, \fB+tls\fR or
-\fB+https\fR is plain UDP too. An \fBAXFR\fR or \fBIXFR\fR for which TLS or
-HTTPS was asked keeps it with \fB+notcp\fR (\fBdig\fR sends such an \fBIXFR\fR
-over plain UDP), and \fBANY\fR goes over a stream by itself, so \fB+tls
-+notls\-ca\fR with \fBANY\fR is still DoT. \fB+tls\fR goes before
+\fB+https\fR is plain UDP too. That holds for \fBIXFR\fR and \fBANY\fR too. An
+\fBAXFR\fR for which TLS or HTTPS was asked keeps it with \fB+notcp\fR;
+\fBAXFR\fR, \fBIXFR\fR and \fBANY\fR go over a stream by themselves, so \fB+tls
++notls\-ca\fR with one of them is still DoT. \fB+tls\fR goes before
 \fB+https\fR. Another difference: after \fB+http\-plain\fR a later \fB+https\fR
 is HTTPS in \fBdag\fR; \fBdig\fR keeps to plain HTTP.
 .RE

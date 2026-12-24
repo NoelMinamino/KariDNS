@@ -59,7 +59,8 @@ done <<'EOT'
 +notcp +tls-ca +tls-hostname=h.test AXFR|DoT sni=h.test|-
 +tls +notcp AXFR|DoT sni=-|-
 +https +notcp AXFR|DoH sni=-|-
-+tls-ca +notcp IXFR=1|DoT sni=-|-
++tls-ca +notcp IXFR=1|UDP|-
++tls +notls-ca IXFR=1|DoT sni=-|-
 +notcp AXFR|UDP|-
 +tls +notls-ca ANY|DoT sni=-|-
 +tls-ca +notcp ANY|UDP|-

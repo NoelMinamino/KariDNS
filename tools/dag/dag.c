@@ -5082,10 +5082,9 @@ void dag_resolve_transport(query_spec_t *spec) {
     uint16_t t = 0;
     if (spec->qtype_s && strncasecmp(spec->qtype_s, "IXFR", 4) == 0) t = 251;
     else if (spec->qtype_s && !resolve_qtype(spec->qtype_s, &t)) t = 0;
-    const bool xfr = t == 251 || t == 252, tls = qo->tls_mode || (qo->tls_ca_set && !qo->https_mode);
-    /* a zone transfer and ANY go over a stream without +tcp too (dig: the type sets tcp_mode), not after +notcp; but a transfer for which TLS or HTTP was asked is never sent over plain
-     * UDP (AXFR as in dig; dig sends an IXFR with +notcp over UDP in the clear) */
-    const bool stream = spec->tcp_mode || ((xfr || t == 255) && !spec->force_udp) || (xfr && (tls || qo->https_mode));
+    const bool tls = qo->tls_mode || (qo->tls_ca_set && !qo->https_mode);
+    /* AXFR, IXFR and ANY go over a stream without +tcp too (dig: the type sets tcp_mode), not after +notcp; but an AXFR for which TLS or HTTP was asked is never sent over plain UDP */
+    const bool stream = spec->tcp_mode || ((t == 251 || t == 252 || t == 255) && !spec->force_udp) || (t == 252 && (tls || qo->https_mode));
     qo->use_tls = stream && tls;
     qo->use_doh = stream && !tls && qo->https_mode;
     spec->use_tcp = qo->use_tcp = spec->tcp_mode && (spec->tcp_mode_set || !(qo->use_tls || qo->use_doh));   /* (with TLS and HTTP it says that +tcp was given) */
