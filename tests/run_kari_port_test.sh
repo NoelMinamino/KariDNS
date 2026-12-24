@@ -75,5 +75,9 @@ p=$(kari_port 0 4444 2>/dev/null)
 [ "$p" = 4444 ] && pass "no free window: the fallback of the script" || fail "no free window: got $p"
 kill $live; wait $live 2>/dev/null
 
+# the server configuration of kari_private_zones takes the port of the script
+kari_private_zones "$ROOT" "$T/priv" 4321 && grep -q "^[[:space:]]*port 4321;" "$T/priv/karidns.conf" && ! grep -q 10053 "$T/priv/karidns.conf" && pass "kari_private_zones: the port given replaces 10053" || fail "kari_private_zones with a port: $(grep -n port "$T/priv/karidns.conf" 2>/dev/null)"
+kari_private_zones "$ROOT" "$T/priv2" && grep -q "port 10053;" "$T/priv2/karidns.conf" && pass "kari_private_zones: without a port, 10053" || fail "kari_private_zones without a port"
+
 [ $FAILS = 0 ] && echo "run_kari_port_test: all checks passed" || echo "run_kari_port_test: $FAILS check(s) FAILED"
 [ $FAILS = 0 ]

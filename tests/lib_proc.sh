@@ -234,7 +234,7 @@ kari_private_zones() {
     mkdir -p "$2/zones" || return 1
     cp -R "$1/tests/zones/." "$2/zones/" || return 1
     chmod 755 "$2" "$2/zones" && chmod -R a+rX "$2/zones" || return 1
-    sed -e "s#\"[.]/tests/zones/#\"$2/zones/#" ${3:+-e "s/^\([[:space:]]*port[[:space:]]\{1,\}\)10053;/\1$3;/"} "$1/tests/karidns-test.conf" > "$2/karidns.conf"
+    sed -e "s#\"[.]/tests/zones/#\"$2/zones/#" ${3:+-e "s/^\([[:space:]]*port[[:space:]][[:space:]]*\)10053;/\1$3;/"} "$1/tests/karidns-test.conf" > "$2/karidns.conf"
     chmod 644 "$2/karidns.conf"
 }
 
