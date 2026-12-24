@@ -191,6 +191,16 @@ static inline void msg_state_reset(msg_state_t *st) {
   st->drop_now = false;
 }
 
+/* How a request that waited comes back (park_msg_done()), into the state that it has had since it was first run */
+static inline void msg_state_woken(msg_state_t *st, const msg_state_t *how) {
+  st->parked = false;
+  st->drop_now = how->drop_now;
+  st->not_ready_now = how->not_ready_now;
+  st->expired = how->expired;
+  st->lookup_failed = how->lookup_failed;
+  st->lookup_respark = how->lookup_respark;
+}
+
 // TCPストリーム解析ステート
 typedef enum { TCP_STATE_READ_LEN, TCP_STATE_READ_BODY, TCP_STATE_WRITE } tcp_state_t;
 typedef struct {
@@ -2182,7 +2192,10 @@ typedef struct {
   bool is_tls, pad;   /* a message of DNS over TLS (is_tcp too), and its request had the Padding option (edns_resp_transport()) */
   int active_fd; // For UDP, IPC socket to frontend
   int client_fd; // For TCP, client socket
-  udp_ipc_t ipc_hdr;
+  union {
+    udp_ipc_t ipc_hdr;            /* UDP */
+    struct tls_late *tls;         /* DNS over TLS: where the answer goes (dns_tls_msg.h) */
+  };
   uint8_t *req_buf;
   size_t req_buf_cap;
   size_t req_len;
@@ -2343,7 +2356,6 @@ extern volatile sig_atomic_t g_supervisor_should_exit;
 extern volatile sig_atomic_t g_supervisor_got_sighup;
 extern _Atomic int g_backend_should_exit;
 
-int enqueue_async_io_task(const async_io_task_t *task);   /* ASYNC_ADMIT_OK: queued */
 void tcp_rest_keep(tcp_stream_ctx_t *c, const uint8_t *msg, size_t len, size_t sent, bool close_after, uint32_t limit_ms);
 int tcp_rest_send(tcp_stream_ctx_t *c);
 void tcp_rest_register(int w, int kq);
@@ -2354,7 +2366,6 @@ void async_seen_sent(int f, int w, uint32_t s);
 uint32_t async_seen_age(int f, int w, uint32_t now);
 void async_svc_note(uint32_t ms);
 extern _Atomic uint32_t g_async_svc_ms;
-void async_drop_note(int why, int worker);
 void *async_io_worker_func(void *arg);
 config_reload_result_t reload_all_zones(void);
 config_reload_result_t perform_config_reload(void);
@@ -2439,6 +2450,11 @@ extern time_t g_last_configured_time;
 extern _Atomic int g_tcp_clients;
 extern _Atomic int g_tcp_high_water;
 extern _Atomic int g_bound_workers;
+extern _Atomic int g_worker_start_failures;
+/* What the thread for DNS over TLS (dns_tls_msg.c) needs of the workers' and the asynchronous threads' side */
+void qlog_event_sink(void *vctx, int cat, int level, const char *client_ip, int client_port, const char *msg);
+int enqueue_async_io_task(const async_io_task_t *task);   /* ASYNC_ADMIT_OK: queued */
+void async_drop_note(int why, int worker);
 extern _Atomic bool g_frontend_alive;
 extern _Atomic bool g_privilege_drop_complete;
 /* Backend の通常の終了 (dnstap の STOP/FINISH の後に _exit)。O-03 / O-15 */

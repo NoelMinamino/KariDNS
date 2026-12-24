@@ -19,4 +19,8 @@ int handle_dynamic_update(const uint8_t *req, size_t req_len,
                           const char *client_ip,
                           const char *matched_key_name);
 
+/* The calling thread changes no zone: an UPDATE that has passed every check is answered SERVFAIL and counted in *refused.  For the thread of DNS over TLS (dns_tls_msg.c), which every
+ * connection waits for: an UPDATE builds the whole next version of its zone */
+void update_never_here(_Atomic uint64_t *refused);
+
 #endif /* DNS_DYNAMIC_UPDATE_H */

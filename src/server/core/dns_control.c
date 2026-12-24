@@ -487,14 +487,6 @@ static config_reload_result_t perform_config_reload_wait(bool skip_unchanged, in
     snprintf(res.detail, sizeof(res.detail), "running as root but the configuration has no 'user' in options{}");
     return res;
   }
-  if (standby->tls_listen_count > 0) {      /* (taken, it would stop the next start: that of restart-on-crash too) */
-    syslog(LOG_ERR, "[Config] (conf.reload.failed) Reload rejected: %s", TLS_NOT_IN_THIS_BUILD);
-    klog_hold_end(true);
-    free_server_config_fields(standby);
-    res.status = CONFIG_RELOAD_REJECTED;
-    snprintf(res.detail, sizeof(res.detail), "%s", TLS_NOT_IN_THIS_BUILD);
-    return res;
-  }
   /* P4 is not checked here: the Backend runs in capability mode and cannot resolve names (getpwnam() would open the user
    * database and trap).  user / group and loader-user / loader-group take effect only after a restart (the identities are
    * resolved then); the start refuses a root one (resolve_run_identity(), validate_program_zone_users()) and karicheck conf

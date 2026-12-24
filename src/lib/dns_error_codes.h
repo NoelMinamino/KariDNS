@@ -17,7 +17,7 @@
  */
 
 /* ---- the start ---- */
-X (START_CONFIG, "start.config", "E", 16, "Config Startup", "the configuration file cannot be read, has an error, or asks for something this start cannot do")
+X (START_CONFIG, "start.config", "E", 15, "Config Startup", "the configuration file cannot be read, has an error, or asks for something this start cannot do")
 X (START_BIND, "start.bind", "CE", 7, "Startup Backend Frontend", "an address of listen-on, or a source address of transfers or NOTIFY, cannot be bound")
 X (START_CONTROL_SOCKET, "start.control-socket", "E", 4, "Startup", "the control socket cannot be made or given to its group")
 X (START_RUNNING, "start.running", "E", 2, "Startup", "another server uses the same PID file or control socket")
@@ -26,14 +26,14 @@ X (START_DIRECTORY, "start.directory", "E", 8, "Startup", "the PID file cannot b
 X (START_SANDBOX, "start.sandbox", "CE", 9, "Backend Sandbox Store DB Plugin dnstap", "Capsicum is not available, or a descriptor or process could not be limited")
 
 /* ---- the configuration and the log ---- */
-X (CONF_RELOAD_FAILED, "conf.reload.failed", "E", 5, "Config", "a new configuration was refused; the one before stays in force")
+X (CONF_RELOAD_FAILED, "conf.reload.failed", "E", 4, "Config", "a new configuration was refused; the one before stays in force")
 X (CONF_RELOAD_RESTART_NEEDED, "conf.reload.restart-needed", "W", 1, "Config", "a reload changed settings that take effect only after a restart")
 X (LOG_OPEN, "log.open", "E", 4, "Logging Startup", "a log file cannot be opened, at a start, a reload or after a rotation, or is not safe to use")
 
 /* ---- the processes ---- */
 X (PROC_DIED, "proc.died", "C", 2, "Manager", "a process of the server ended by itself or was killed; the server stops")
 X (PROC_CRASHED, "proc.crashed", "CW", 3, "Manager", "a process of the server crashed; the line says where its crash record is, or why there is none")
-X (PROC_THREAD_LOST, "proc.thread-lost", "CE", 3, "Backend Frontend", "a worker or router could no longer wait for its events and gave up")
+X (PROC_THREAD_LOST, "proc.thread-lost", "CE", 4, "Backend Frontend", "a worker, a router or the thread for DNS over TLS could no longer wait for its events and gave up")
 X (PROC_RESTART_SCHEDULED, "proc.restart.scheduled", "W", 1, "Manager", "restart-on-crash starts the server again after a crash")
 X (PROC_RESTART_GAVE_UP, "proc.restart.gave-up", "C", 3, "Manager", "restart-on-crash does not start the server again: it stays down")
 
@@ -73,9 +73,11 @@ X (NOTIFY_FAILED, "notify.failed", "EW", 6, "Notify Frontend", "a NOTIFY could n
 /* ---- DNS over TLS ---- */
 X (TLS_CERT_REFUSED, "tls.cert.refused", "E", 6, "TLS", "the certificate, the key or a setting of a tls statement cannot be used; what was in use stays")
 X (TLS_CERT_NONE, "tls.cert.none", "C", 1, "TLS", "a listener of DNS over TLS has no usable certificate: it closes every connection")
+X (TLS_LISTENER_CLOSED, "tls.listener.closed", "C", 1, "TLS", "after a crash an address of listen-on ... tls cannot be opened: the server runs without this listener and tries it again")
+X (TLS_OFF, "tls.off", "C", 1, "TLS", "after a crash DNS over TLS cannot be set up: the server runs without it until it is restarted")
 X (TLS_CLIENTS_LIMITED, "tls.clients.limited", "W", 1, "TLS", "the limit on open files allows fewer clients over TLS than tls-clients says: the lower number is in force")
 X (TLS_LINK_BROKEN, "tls.link.broken", "E", 1, "TLS", "karidns-tls broke the rules of its link to the server, or stood still; it is stopped and started again")
-X (TLS_LINK_LOST, "tls.link.lost", "E", 3, "TLS", "the server could not take its end of the link to a karidns-tls that was started: no DNS over TLS; it is started again and tried anew")
+X (TLS_LINK_LOST, "tls.link.lost", "E", 4, "TLS", "the server could not take its end of the link to a karidns-tls that was started: no DNS over TLS; it is started again and tried anew")
 X (TLS_PROXY_STOPPED, "tls.proxy.stopped", "E", 2, "Manager", "karidns-tls ended by itself, was killed or had to be stopped; it is started again")
 X (TLS_PROXY_UNUSABLE, "tls.proxy.unusable", "E", 2, "Manager", "karidns-tls cannot be started")
 

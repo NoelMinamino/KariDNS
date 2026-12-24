@@ -26,6 +26,7 @@
 #include "tls_ring.h"
 
 #define TLS_SUP_RETRY_MS 60000             /* the files of a listener without a certificate are tried this often */
+#define TLS_SUP_CLOSED_MS 10000            /* ... and a listener that could not be opened after a crash */
 #define TLS_CHAN_ROOM (512 * 256)          /* of the channel: about 512 connections that karidns-tls has not taken yet (a datagram with a descriptor counts about 100 octets) */
 #define TLS_SUP_STOP_MS 10000              /* (the messages on their way get that long) */
 #define TLS_FDS_BESIDE 64                  /* descriptors of karidns-tls besides one for each client */
@@ -259,7 +260,8 @@ static void down_because(karidns_tls_down_t why, uint32_t detail) {
 /* ---- the start of the server ---- */
 
 /* A listener as the workers' TCP listeners are (dns_server_core.c worker_thread_func()), but one for the whole Backend.  -1: errno */
-static int listener_open(const listen_addr_t *la, const server_config_t *cfg, bool verbose) {
+static int listener_open(const tls_sup_t *s, int i, bool verbose) {
+  const listen_addr_t *const la = &s->addr[i];
   struct sockaddr_storage ss;
   const int one = 1;
   socklen_t sl;
@@ -282,7 +284,12 @@ static int listener_open(const listen_addr_t *la, const server_config_t *cfg, bo
   (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
   (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));      /* (an accepted socket takes it over: nobody has the right to set an option on one) */
   if (la->family == AF_INET6) (void)setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one));
-  apply_tcp_listen_opts(fd, cfg, verbose); /* tcp-receive-buffer, tcp-send-buffer: a client's socket takes them over */
+  if (s->start_cfg) {
+    apply_tcp_listen_opts(fd, s->start_cfg, verbose);      /* tcp-receive-buffer, tcp-send-buffer: a client's socket takes them over */
+  } else {
+    if (s->bufs[0] > 0) (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &s->bufs[0], sizeof(int));
+    if (s->bufs[1] > 0) (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &s->bufs[1], sizeof(int));
+  }
   if (bind(fd, (struct sockaddr *)&ss, sl) == 0 && listen(fd, 1024) == 0) return fd;
   const int e = errno;
   close(fd);
@@ -294,15 +301,51 @@ static void listeners_close(void) {
   for (int i = 0; i < KARIDNS_TLS_LISTEN_MAX; i++) close_fd(&g_tls_listen_fd[i]);
 }
 
-static bool listeners_open(const tls_sup_t *s, bool verbose, char *err, size_t errlen) {
+static bool listeners_open(tls_sup_t *s, bool verbose, char *err, size_t errlen) {
   for (int i = 0; i < s->nlisten; i++) {
-    g_tls_listen_fd[i] = listener_open(&s->addr[i], s->start_cfg, verbose && i == 0);
+    g_tls_listen_fd[i] = listener_open(s, i, verbose && i == 0);
     if (g_tls_listen_fd[i] >= 0) continue;
+    if (s->restarted) {
+      syslog(LOG_CRIT, "[TLS] (tls.listener.closed) the server is back after the crash, but the listener %s#%d for DNS over TLS cannot be opened: %m.  It is tried again every %d s", s->addr[i].text,
+             (int)s->addr[i].port, s->closed_every_ms / 1000);
+      s->closed |= 1u << i;
+      s->closed_ms = dns_mono_ms();
+      atomic_fetch_add_explicit(&g_tls_listen_closed, 1, memory_order_relaxed);
+      continue;
+    }
     snprintf(err, errlen, "cannot listen on TCP port %d on %s for DNS over TLS: %s", (int)s->addr[i].port, s->addr[i].text, strerror(errno));
     listeners_close();
     return false;
   }
   return true;
+}
+
+/* What the Backend may do with a listener.  A client's socket takes over the rights of its listener: no CAP_SETSOCKOPT and no CAP_FCNTL, so whoever gets it can neither change its options nor make it
+ * blocking */
+static const cap_rights_t *listener_rights(void) {
+  static cap_rights_t r;
+  return cap_rights_init(&r, CAP_ACCEPT, CAP_EVENT, CAP_READ, CAP_WRITE, CAP_SHUTDOWN, CAP_GETPEERNAME, CAP_GETSOCKNAME, CAP_GETSOCKOPT);
+}
+
+/* The listeners that are missing since the start after a crash.  One that has gone to the Backend and has not been confirmed yet is still in use, so it is not opened twice */
+static void closed_again(tls_sup_t *s) {
+  const int64_t now = dns_mono_ms();
+  if (!s->closed || now - s->closed_ms < s->closed_every_ms) return;
+  s->closed_ms = now;
+  for (int i = 0; i < s->nlisten; i++) {
+    if (!(s->closed & 1u << i)) continue;
+    const int fd = listener_open(s, i, false);
+    if (fd < 0) continue;
+    const tls_ctl_msg_t m = { TLS_CTL_MAGIC, TLS_CTL_LISTENER, (uint32_t)i, 0 };
+    if (limit_fd_rights(fd, listener_rights(), "TLS listener")) (void)child_send_fds(s->be_fd, &m, sizeof(m), &fd, 1);      /* (a full socket: the next time) */
+    close(fd);
+  }
+}
+
+static void closed_came(tls_sup_t *s, uint32_t i) {
+  if (i >= (uint32_t)s->nlisten || !(s->closed & 1u << i)) return;
+  s->closed &= ~(1u << i);
+  syslog(LOG_NOTICE, "[TLS] the listener %s#%d is open again", s->addr[i].text, (int)s->addr[i].port);
 }
 
 /* The descriptors that a program of ours can have: the hard limit and that of the system (setrlimit() says nothing when it gives less) */
@@ -413,7 +456,9 @@ static bool h_init(child_group_t *g, const child_env_t *env, char *err, size_t e
   profiles_from(s, cfg);
   bool ok = env->restarted || certificates_usable(s, cfg, err, errlen);      /* (the same: check_down() says what is missing) */
   s->start_cfg = cfg;
-  if (ok) ok = listeners_open(s, false, err, errlen);   /* (tried now, where the terminal still sees the reason; opened for good by h_open(), after the broker is forked) */
+  s->bufs[0] = cfg_tcp_rcvbuf(cfg);
+  s->bufs[1] = cfg_tcp_sndbuf(cfg);
+  if (ok && !env->restarted) ok = listeners_open(s, false, err, errlen);   /* (tried now, where the terminal still sees the reason; opened for good by h_open(), after the broker is forked) */
   listeners_close();
   if (!ok) {
     tls_sup_free(s);
@@ -421,6 +466,23 @@ static bool h_init(child_group_t *g, const child_env_t *env, char *err, size_t e
   }
   g->enabled = true;
   return true;
+}
+
+/* A server that restart-on-crash starts again: what is not there for DNS over TLS must not keep UDP and TCP down.  (Without plain listeners there is nothing else to serve: refused as ever) */
+static bool start_without(tls_sup_t *s, const char *err) {
+  if (!g_tls_may_miss) return false;
+  tls_sup_free(s);
+  tls_off(err);
+  return true;
+}
+
+static bool h_init_or_without(child_group_t *g, const child_env_t *env, char *err, size_t errlen) {
+  tls_sup_t *const s = g->ctx;
+  atomic_store(&g_tls_off, false);
+  atomic_store(&g_tls_listen_closed, 0);
+  s->restarted = env->restarted;
+  g_tls_may_miss = env->restarted && env->cfg->listen_count > 0;
+  return h_init(g, env, err, errlen) || start_without(s, err);
 }
 
 static bool h_open(child_group_t *g, char *err, size_t errlen) {
@@ -459,6 +521,8 @@ static bool h_open(child_group_t *g, char *err, size_t errlen) {
   return true;
 }
 
+static bool h_open_or_without(child_group_t *g, char *err, size_t errlen) { return h_open(g, err, errlen) || start_without(g->ctx, err); }
+
 static void h_after_fork_manager(child_group_t *g) {
   const tls_sup_t *const s = g->ctx;
   listeners_close();
@@ -476,16 +540,14 @@ static void h_close_in_child(child_group_t *g, child_role_t role) {
   close_fd(&s->be_fd);
   link_close(s);
   if (role == CHILD_ROLE_BACKEND) {
-    /* Each that cannot be limited is closed (said there): a listener that is not served, and without the others no DNS over TLS at all.  A client's socket takes over the rights of its
-     * listener: no CAP_SETSOCKOPT and no CAP_FCNTL, so whoever gets it can neither change its options nor make it blocking */
-    cap_rights_t w, in, lst;
+    /* Each that cannot be limited is closed (said there): a listener that is not served, and without the others no DNS over TLS at all */
+    cap_rights_t w, in;
     cap_rights_init(&w, CAP_WRITE);
     cap_rights_init(&in, CAP_RECV, CAP_EVENT);
-    cap_rights_init(&lst, CAP_ACCEPT, CAP_EVENT, CAP_READ, CAP_WRITE, CAP_SHUTDOWN, CAP_GETPEERNAME, CAP_GETSOCKNAME, CAP_GETSOCKOPT);
     if (g_tls_req_fd >= 0 && !limit_fd_rights(g_tls_req_fd, &w, "TLS requests")) close_fd(&g_tls_req_fd);
     if (g_tls_ctl_fd >= 0 && !limit_fd_rights(g_tls_ctl_fd, &in, "TLS links")) close_fd(&g_tls_ctl_fd);
     for (int i = 0; i < KARIDNS_TLS_LISTEN_MAX; i++)
-      if (g_tls_listen_fd[i] >= 0 && !limit_fd_rights(g_tls_listen_fd[i], &lst, "TLS listener")) close_fd(&g_tls_listen_fd[i]);
+      if (g_tls_listen_fd[i] >= 0 && !limit_fd_rights(g_tls_listen_fd[i], listener_rights(), "TLS listener")) close_fd(&g_tls_listen_fd[i]);
     return;
   }
   listeners_close();
@@ -573,12 +635,15 @@ static void h_tick(child_group_t *g) {
     for (size_t k = 0; k < (size_t)n / sizeof(q[0]); k++) {
       if (q[k].type == TLS_REQ_RELOAD) child_reread_ask(&s->reread, q[k].a);
       else if (q[k].type == TLS_REQ_BAD) link_bad(s, q[k].a, q[k].b);
+      else if (q[k].type == TLS_REQ_LISTENER) closed_came(s, q[k].a);
+      else if (q[k].type == TLS_REQ_OFF) s->closed = 0;
     }
   }
   say_down(s);
   if (g->no_start) down_because(KARIDNS_TLS_DOWN_CANNOT_START, 0);
   if (child_reread_due(&s->reread)) reload(s);
   check_down(s);
+  closed_again(s);
 }
 
 static int h_wait_ms(const child_group_t *g) {
@@ -588,7 +653,7 @@ static int h_wait_ms(const child_group_t *g) {
 }
 
 static const child_ops_t k_ops = {
-  .init = h_init, .open = h_open, .after_fork_manager = h_after_fork_manager, .close_in_child = h_close_in_child, .prepare = h_prepare, .started = h_started, .ended = h_ended,
+  .init = h_init_or_without, .open = h_open_or_without, .after_fork_manager = h_after_fork_manager, .close_in_child = h_close_in_child, .prepare = h_prepare, .started = h_started, .ended = h_ended,
   .tick = h_tick, .wait_ms = h_wait_ms,
 };
 
@@ -597,6 +662,7 @@ void tls_sup_setup(tls_sup_t *s) {
   s->shm_fd = s->req_fd = s->ctl_fd = s->ctl_theirs = s->be_fd = -1;
   s->link.mem = s->link.bell_b = s->link.bell_t = s->link.chan[0] = s->link.chan[1] = -1;
   s->retry_every_ms = TLS_SUP_RETRY_MS;
+  s->closed_every_ms = TLS_SUP_CLOSED_MS;
   s->prog = (child_prog_t){
     .name = "karidns-tls",
     .log = { "[TLS]", "karidns-tls", LOGC_NETWORK, LOG_ERR },         /* it parses what anybody sends: no line of it is above LOG_ERR */

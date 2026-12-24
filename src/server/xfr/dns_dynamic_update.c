@@ -129,10 +129,17 @@ static void update_log_failure(const zone_db_entry_t *entry, const char *client_
  * writer_lock for that time (an outbound transfer of the zone does not hold it up: it sends the version it pinned, R11).  That is the cost of the
  * immutable image design (readers never see a half-built zone, no lock on the query path); an incremental image update would be a change of that
  * design, not of this function.  Dynamic Update is transient in KariDNS (lost on reload), meant for small, infrequent changes. */
+static _Thread_local _Atomic uint64_t *t_update_refused;
+void update_never_here(_Atomic uint64_t *refused) { t_update_refused = refused; }
+
 int handle_dynamic_update(const uint8_t *req, size_t req_len,
                           zone_db_entry_t *entry,
                           const char *client_ip,
                           const char *matched_key_name) {
+  if (t_update_refused) {
+    atomic_fetch_add_explicit(t_update_refused, 1, memory_order_relaxed);
+    return 2;                              /* SERVFAIL: nothing was changed */
+  }
   pthread_mutex_lock(&entry->writer_lock);
   if (entry->evicted) {
     /* D1a: the zone was taken out of memory between the lookup of the query and now (the cache manager takes it under this lock): this entry is

@@ -129,6 +129,7 @@ my @allow = (
     ['src/server/core/dns_tls_link.c', 'tls_accept', 'accept4', 1, 'given', 'DNS-over-TLS clients, on the listeners of the start; the socket takes over their rights'],
     ['src/server/core/dns_tls_link.c', 'tls_link_recv', 'mmap', 1, 'given', 'the memory of the link to karidns-tls: a sealed memfd of the manager, received on the socket pair of the start'],
     ['src/server/core/dns_tls_link.c', 'tls_pass_socket', 'sendmsg', 1, 'given', 'a client\'s socket to karidns-tls, on the channel the manager made; no destination'],
+    ['src/server/core/dns_tls_msg.c', 'srv_init', 'kqueue', 1, 'start', 'the kqueue of the thread for DNS over TLS, before the sandbox (main() waits for g_bound_workers)'],
     ['src/server/core/dns_tls_sup.c', 'h_open', 'mmap', 1, 'start', 'the counters of karidns-tls, for the manager and the Backend'],
     ['src/server/core/dns_tls_sup.c', 'h_open', 'pipe2', 1, 'start', 'the Backend\'s requests to the manager for a reload'],
     ['src/server/core/dns_tls_sup.c', 'h_open', 'shm_open', 1, 'start', 'the counters of karidns-tls'],

@@ -222,10 +222,6 @@ _o=$("$KARICHECK" conf "$W/bad.conf" 2>&1); _rc=$?
 if [ $_rc -eq 0 ] && echo "$_o" | grep -q "select no address"; then pass "karicheck conf: nothing to listen on is a warning"; else fail "karicheck conf nothing to listen on (rc=$_rc): $_o"; fi
 _o=$(timeout 10 "$KARIDNS" -f -c "$W/bad.conf" 2>&1); _rc=$?
 if [ $_rc -ne 0 ] && echo "$_o" | grep -q "select no address to listen on"; then pass "karidns refuses to start when nothing is selected"; else fail "karidns nothing to listen on (rc=$_rc): $_o"; fi
-# 0.8 A3: this build has no DNS-over-TLS listener: refused, not a server that serves nothing there
-printf 'tls t { cert-file "c.pem"; key-file "k.pem"; };\noptions { pid-file "none"; %s\n listen-on { 127.0.0.1; };\n listen-on port 8853 tls t { 127.0.0.1; };\n};\n' "$USER_OPT" > "$W/bad.conf"
-_o=$(timeout 10 "$KARIDNS" -f -c "$W/bad.conf" 2>&1); _rc=$?
-if [ $_rc -eq 1 ] && echo "$_o" | grep -q "Refusing to start: listen-on ... tls (DNS over TLS) is not in this build yet"; then pass "karidns refuses to start with a listen-on ... tls"; else fail "karidns with a listen-on ... tls (rc=$_rc): $_o"; fi
 printf 'options { pid-file "none"; %s\n listen-on {\n  203.0.113.9;\n  127.0.0.1;\n };\n listen-on-v6 { none; };\n};\n' "$USER_OPT" > "$W/warn.conf"
 _o=$("$KARICHECK" conf "$W/warn.conf" 2>&1); _rc=$?
 if [ $_rc -eq 0 ] && echo "$_o" | grep -q "\[WARNING\] .*warn.conf:2: options listen-on: '203.0.113.9' matches no address of an interface of this host"; then pass "karicheck conf: an address on no interface is a warning with file:line"

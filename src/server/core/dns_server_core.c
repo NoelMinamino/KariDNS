@@ -81,6 +81,10 @@
 #include "dns_db_supervisor.h"
 #include "dns_plugin_sup.h"
 #include "dns_tls_link.h"
+#include "dns_tls_msg.h"
+#ifndef KARIDNS_UNIT_TEST
+#include "dns_tls_sup.h"
+#endif
 #include "dns_db_ingest.h"
 #include "dns_db_store.h"
 #include "dns_xfr_store.h"
@@ -1482,7 +1486,7 @@ void *response_logger_thread_func(void *arg) {
  * rate limit of their call site, so a worker never writes a log line itself. */
 static void qlog_ring_post_event(qlog_ring_t *ring, int cat, int level, const char *client_ip, int client_port, const char *msg);
 
-STATIC_TEST void qlog_event_sink(void *vctx, int cat, int level, const char *client_ip, int client_port, const char *msg) {
+void qlog_event_sink(void *vctx, int cat, int level, const char *client_ip, int client_port, const char *msg) {
     worker_ctx_t *ctx = vctx;
     qlog_ring_post_event(&ctx->ev_ring, cat, level, client_ip, client_port, msg);
 }
@@ -3360,7 +3364,7 @@ STATIC_TEST int async_io_admit(const async_io_task_t *t, int64_t now_ms, size_t 
 
 /* A program / forward query of worker `worker` (task.rw; -1: a TCP query, no worker's queue) dropped for why (ASYNC_ADMIT_*): counted (late and behind
  * also per worker, ipcworker.<w>.async_dropped), and a warning at most once a second per thread */
-STATIC_TEST void async_drop_note(int why, int worker) {
+void async_drop_note(int why, int worker) {
   ipcd_add(why == ASYNC_ADMIT_LATE ? IPCD_WASYNC_LATE : why == ASYNC_ADMIT_BEHIND ? IPCD_WASYNC_BEHIND : why == ASYNC_ADMIT_CAP ? IPCD_WASYNC_CAP : IPCD_WASYNC_FULL, 1);
   if (why == ASYNC_ADMIT_CAP) return;   /* (0.8 A2: the plugin is named and warned about once a minute by plug_note_cap_drop(), not by thread) */
   if (why == ASYNC_ADMIT_LATE || why == ASYNC_ADMIT_BEHIND) ipcw_add(worker, IPCW_ASYNC_DROPPED, 1);
@@ -3388,7 +3392,7 @@ uint32_t async_zone_budget_ms(const zone_db_entry_t *e) {
 }
 
 /* ASYNC_ADMIT_OK: queued; else why not (ASYNC_ADMIT_FULL: the queue is full or the pool is stopped) */
-STATIC_TEST __attribute__((noinline)) int enqueue_async_io_task(const async_io_task_t *task) {
+__attribute__((noinline)) int enqueue_async_io_task(const async_io_task_t *task) {
   const int64_t now = task->deadline_ms ? monotonic_ms() : 0;
   pthread_mutex_lock(&g_async_io_pool.lock);
   if (!g_async_io_pool.running || g_async_io_pool.count >= ASYNC_IO_QUEUE_CAPACITY) {
@@ -3477,7 +3481,9 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
     if (adm != ASYNC_ADMIT_OK) {
       free(task.req_buf);
       release_zone_snapshot(task.snap);
-      if (task.is_tcp) {
+      if (task.is_tls) {
+        tls_late_give(task.tls, NULL, 0);
+      } else if (task.is_tcp) {
         close(task.client_fd);
         dec_tcp_clients();
       }
@@ -3554,12 +3560,14 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
       t_async_capped = false;
       async_svc_note((uint32_t)(monotonic_ms() - t_take));
     } else {
-      // TCP async resolution
+      // TCP async resolution (0.8 A3: and that of DNS over TLS)
       query_set_client_addr(&task.client_addr);
       query_set_local_addr(task.has_server_addr ? &task.server_addr : NULL);   /* allow-query-on */
+      if (task.is_tls) edns_resp_transport(true, task.pad);
       int res_len = process_dns_query(task.req_buf, task.req_len, tcp_res, 65535,
                                       task.qname, task.qtype, task.client_ip,
                                       &thread_compress_ctx, true, NULL, task.snap);
+      if (task.is_tls) edns_resp_transport(false, false);
       free(task.req_buf);
       // submit_response_log() は設定を読むので読み取り区間の中で呼ぶ。
       // 送信は区間の外で行う。
@@ -3571,11 +3579,15 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
       }
       rcu_slot_reader_exit(&g_async_io_rcu_ctxs[thread_idx]);
       release_zone_snapshot(task.snap);
-      bool given = false;                                   /* the connection is the worker's again */
+      bool given = task.is_tls;                             /* the connection is the worker's again (that of DNS over TLS was never here) */
       if (res_len > 0) {
         write_dnstap_event(NULL, 2 /*AUTH_RESPONSE*/, tcp_res, res_len,
                            &task.client_addr, task.client_len,
-                           task.has_server_addr ? &task.server_addr : NULL, task.has_server_addr, IPPROTO_TCP);
+                           task.has_server_addr ? &task.server_addr : NULL, task.has_server_addr, task.is_tls ? DNSTAP_PROTO_DOT : IPPROTO_TCP);
+      }
+      if (task.is_tls) {
+        tls_late_give(task.tls, res_len > 0 ? tcp_res : NULL, res_len > 0 ? (size_t)res_len : 0);
+      } else if (res_len > 0) {
         const ssize_t sent = tcp_send_try(task.client_fd, tcp_res, (size_t)res_len);   /* RFC 7766 §8 */
         if (sent >= 0 && sent < (ssize_t)res_len + 2) {       /* the client does not read: the worker sends the rest, this thread goes on */
           given = tcp_rest_give(task.tcp_w, task.client_fd, tcp_res, (size_t)res_len, (size_t)sent, task.tcp_send_limit_ms);
@@ -4524,6 +4536,23 @@ bool park_collect(park_table_t *t, int widx, uint32_t park_timeout_ms) {
   (void)park_expire(t, dns_mono_ms());
   if (t->nunsent) park_ask_again(t, widx);     /* the requests that a full ring refused */
   return t->nready != 0;
+}
+
+/* A request that did not come over UDP, and whose entry is done: how it is run again (the rules: park_service()) */
+void park_msg_done(const park_entry_t *e, msg_state_t *how) {
+  const bool timed_out = e->state == PARK_TIMEOUT, lk = e->lookup != 0, failed = timed_out && e->end == PARK_END_FAIL;
+  const bool late = !timed_out && lk && dns_mono_ms() >= e->deadline_ms;
+  memset(how, 0, sizeof(*how));
+  if (timed_out && e->end == PARK_END_DROP) {      /* (discarded, and nothing is said; the connection stays open and the next message is read) */
+    park_cnt_note(lk ? PARK_CNT_LK_QUEUE : PARK_CNT_ZONE_QUEUE);
+    how->drop_now = true;
+    return;
+  }
+  if (failed && lk) park_cnt_note(PARK_CNT_LK_FAILED);
+  how->not_ready_now = timed_out || late;
+  how->expired = ((timed_out && !failed) || late) ? (uint8_t)(lk ? 2 : 1) : 0;
+  how->lookup_failed = lk && failed;
+  how->lookup_respark = (lk || e->cold) && !timed_out && !late;      /* (woken without the lookup's answer: parked again for it; the walk of a cold name is over: looked up as at the first run) */
 }
 
 /* What the ingest thread said (a zone is there, or the fetch failed), the deadlines, and then every parked query that is done: a UDP request is
@@ -7996,12 +8025,6 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  if (g_config_db.config_a.tls_listen_count > 0) {
-    syslog(LOG_ERR, "[Config] (start.config) Refusing to start: %s", TLS_NOT_IN_THIS_BUILD);
-    free_server_config_fields(&g_config_db.config_a);
-    return 1;
-  }
-
   // beta design 1.2: loader-user / loader-group and loader-path are checked once, here, where stderr still
   // reaches the terminal.  Without a database block dbsup.enabled is false and nothing below touches it.
   db_sup_t dbsup;
@@ -8015,6 +8038,11 @@ int main(int argc, char **argv) {
   }
 
   // 0.8 A3: the helper programs (dns_child_sup.h): what they need is checked here, for the same reason
+  static tls_sup_t tls_sup;
+  if (g_config_db.config_a.tls_profile_count > 0) {      /* (without a listener it only looks at the ciphers of the statements) */
+    tls_sup_setup(&tls_sup);
+    (void)child_sup_register(&tls_sup.g);
+  }
   {
     char sup_err[PATH_MAX + 400];
     const child_env_t sup_env = { &g_config_db.config_a, g_config_path, &g_run_identity, dbsup.enabled ? &dbsup.id : NULL, restarted };
@@ -8233,6 +8261,11 @@ int main(int argc, char **argv) {
   const int usable_cpus = usable_cpu_count();
   int num_workers = 1;
   plan_threads(usable_cpus, g_config_db.config_a.router_threads, g_config_db.config_a.worker_threads, &g_num_frontend_routers, &num_workers);
+  const int tls_threads = g_config_db.config_a.tls_listen_count > 0 ? 1 : 0;      // 0.8 A3: kd-tls has the place behind the workers in every array of them (dns_park.c, the rings, the RCU slots)
+  if (num_workers + tls_threads > MAX_WORKERS) {
+    num_workers = MAX_WORKERS - tls_threads;
+    syslog(LOG_NOTICE, "[Startup] %d workers: with a listener for DNS over TLS there is one fewer than the most there can be", num_workers);
+  }
   {
     const bool ro = g_config_db.config_a.router_threads != 0, wo = g_config_db.config_a.worker_threads != 0;
     syslog(LOG_INFO, "[Startup] %d routers, %d workers (%d CPUs usable of %d)%s%s%s%s", g_num_frontend_routers, num_workers, usable_cpus,
@@ -8240,6 +8273,14 @@ int main(int argc, char **argv) {
   }
 
   setup_ipc_tables(num_workers);
+
+  if (tls_threads) {                                                              /* 0.8 A3: the Backend needs a descriptor for every link and for every client that it hands over */
+    struct rlimit nofile;
+    const long long own = 2ll * num_workers * g_config_db.config_a.listen_count + (long long)g_num_frontend_routers * num_workers + 64;
+    if (getrlimit(RLIMIT_NOFILE, &nofile) == 0 && nofile.rlim_cur != RLIM_INFINITY && (long long)nofile.rlim_cur < own + MAX_TCP_CLIENTS)
+      syslog(LOG_WARNING, "[Startup] the limit on open files (RLIMIT_NOFILE, %lld) is too low for %d TCP connections beside the server's own descriptors (about %lld): while so many are open, DNS over TLS "
+             "can get none (tls.link.lost); raise it (limits(1), login.conf openfiles)", (long long)nofile.rlim_cur, MAX_TCP_CLIENTS, own);
+  }
 
   /* 0.7 B3 phase 2: udp-receive backend (the default): the workers' receive sockets are made now, as root and before any fork (the Backend and the
    * routers inherit them).  The counts are checked first: a server whose sockets would not fit is refused here, with the reason */
@@ -8922,14 +8963,16 @@ int main(int argc, char **argv) {
     qlog_buf_size = 32768;
   }
 
-  pthread_t *threads = calloc(num_workers, sizeof(pthread_t));
+  const int num_ctxs = num_workers + tls_threads;
+  pthread_t *threads = calloc((size_t)num_ctxs, sizeof(pthread_t));
   /* worker_ctx_t has alignas(64) members (false-sharing padding): calloc() only promises alignof(max_align_t), so the array is aligned_alloc()ed */
-  size_t ctxs_bytes = ((size_t)num_workers * sizeof(worker_ctx_t) + 63) & ~(size_t)63;
+  size_t ctxs_bytes = ((size_t)num_ctxs * sizeof(worker_ctx_t) + 63) & ~(size_t)63;
   worker_ctx_t *ctxs = aligned_alloc(64, ctxs_bytes);
-  if (ctxs) memset(ctxs, 0, ctxs_bytes);
+  if (ctxs) memset(ctxs, 0, (size_t)num_workers * sizeof(worker_ctx_t));
+  if (ctxs && tls_threads) memset(&ctxs[num_workers], 0, offsetof(worker_ctx_t, batch));      /* (the 2 MB of UDP buffers of kd-tls stay untouched: it has no UDP) */
   if (!threads || !ctxs)
     backend_exit(1);
-  for (int i = 0; i < num_workers; i++) {
+  for (int i = 0; i < num_ctxs; i++) {
     ctxs[i].thread_id = i;
     ctxs[i].qlog_ring.size = qlog_buf_size;
     ctxs[i].qlog_ring.mask = qlog_buf_size - 1;
@@ -8969,7 +9012,7 @@ int main(int argc, char **argv) {
   }
 
   atomic_store_explicit(&g_worker_ctxs, ctxs, memory_order_release);
-  atomic_store_explicit(&g_worker_count, num_workers, memory_order_release);
+  atomic_store_explicit(&g_worker_count, num_ctxs, memory_order_release);
 
   pthread_t control_thread;
   if (pthread_create(&control_thread, NULL, control_thread_func, NULL) != 0)
@@ -8981,7 +9024,15 @@ int main(int argc, char **argv) {
       backend_exit(EXIT_FAILURE);
   }
 
-  SPIN_WAIT_WHILE(atomic_load(&g_bound_workers) < num_workers);      /* (the workers that start need the CPUs: back off to naps, dns_spin.h) */
+  if (tls_threads && atomic_load(&g_tls_off)) {                                   /* (after a crash, dns_tls_sup.c: the place of kd-tls stays empty) */
+    atomic_fetch_add(&g_bound_workers, 1);
+  } else if (tls_threads && pthread_create(&threads[num_workers], NULL, tls_thread_func, &ctxs[num_workers]) != 0) {
+    if (!g_tls_may_miss) backend_exit(EXIT_FAILURE);
+    tls_off("its thread cannot be made");
+    atomic_fetch_add(&g_bound_workers, 1);
+  }
+
+  SPIN_WAIT_WHILE(atomic_load(&g_bound_workers) < num_ctxs);      /* (the workers that start need the CPUs: back off to naps, dns_spin.h) */
 
   // TCPリスニングソケットの bind() に失敗したワーカーがあれば起動を中止する
   // (UDP側の open_router_udp_sockets() と同じく fail-closed)。

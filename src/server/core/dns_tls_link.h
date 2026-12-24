@@ -15,28 +15,34 @@
 #include "tls_msg.h"
 #include "tls_ring.h"
 
-/* Until this build has a listener for it: why a configuration with `listen-on ... tls` is refused, at the start and by a reload */
-#define TLS_NOT_IN_THIS_BUILD "listen-on ... tls (DNS over TLS) is not in this build yet"
-
-/* manager -> Backend, one way (SOCK_DGRAM).  LINK: karidns-tls runs, with the Backend's part of its link: TLS_LINK_FDS descriptors, in the order of tls_link_fd_t.  DOWN: it has ended */
+/* manager -> Backend, one way (SOCK_DGRAM).  LINK: karidns-tls runs, with the Backend's part of its link: TLS_LINK_FDS descriptors, in the order of tls_link_fd_t.  DOWN: it has ended.
+ * LISTENER: one that could not be opened when restart-on-crash started the server, with its descriptor */
 #define TLS_CTL_MAGIC 0x4b544331u          /* "KTC1" */
-enum { TLS_CTL_LINK = 1, TLS_CTL_DOWN = 2 };
+enum { TLS_CTL_LINK = 1, TLS_CTL_DOWN = 2, TLS_CTL_LISTENER = 3 };
 typedef struct {
   uint32_t magic, type;
-  uint32_t epoch;                          /* the number of the link: 1, 2, 3 ... */
+  uint32_t epoch;                          /* the number of the link: 1, 2, 3 ...; LISTENER: its place in g_tls_listen_fd */
   uint32_t zero;
 } tls_ctl_msg_t;
 typedef enum { TLS_LINK_MEM = 0, TLS_LINK_BELL, TLS_LINK_PEER_BELL, TLS_LINK_CHAN, TLS_LINK_FDS } tls_link_fd_t;      /* the memory; the bell that wakes us; the one that wakes karidns-tls; the channel */
 
 /* Backend -> manager, on a pipe (a socket could carry a descriptor there).  The manager does not trust it */
-enum { TLS_REQ_RELOAD = 1, TLS_REQ_BAD = 2 };      /* a: the number of the request; the certificates are to be loaded again.  a: the link, b: tls_broken_t; karidns-tls is to be killed */
+enum { TLS_REQ_RELOAD = 1, TLS_REQ_BAD = 2, TLS_REQ_LISTENER = 3, TLS_REQ_OFF = 4 };      /* a: the number of the request; the certificates are to be loaded again.  a: the link, b: tls_broken_t;
+                                            * karidns-tls is to be killed.  a: this listener has come.  Nobody serves the listeners: none is to be opened */
 typedef struct { uint32_t type, a, b; } tls_req_msg_t;
 
 extern int g_tls_listen_fd[KARIDNS_TLS_LISTEN_MAX];   /* the DNS-over-TLS listeners, in the order of server_config_t.tls_listen at the start; -1: none */
 extern int g_tls_ctl_fd;                   /* from the manager: tls_ctl_msg_t; -1: no TLS listener */
 extern int g_tls_req_fd;                   /* to the manager: tls_req_msg_t, a non-blocking pipe; -1: no TLS listener */
 extern uint32_t g_tls_max_clients;         /* tls-clients of the start: the slots of the Backend, and the places of karidns-tls */
-extern tls_shm_t *g_tls_shm;               /* NULL: no TLS listener */
+extern tls_shm_t *g_tls_shm;               /* NULL: no TLS listener, or g_tls_off */
+
+/* restart-on-crash: UDP and TCP come back whatever becomes of DNS over TLS.  Set by the manager before the fork */
+extern bool g_tls_may_miss;                /* this is such a start: the server runs without DNS over TLS when that cannot be had (a first start is refused) */
+extern _Atomic bool g_tls_off;             /* so it is: until the next start */
+extern _Atomic int g_tls_listen_closed;    /* listeners that could not be opened yet */
+/* It cannot be had: logged, the listeners are closed (clients go elsewhere), and what this start owes is done.  In the Backend */
+void tls_off(const char *why);
 
 /* A link: its memory and its descriptors have one life.  Were a bell closed before the last user of the link has let go, its number could be another descriptor by the time he rings */
 typedef struct {
@@ -48,7 +54,7 @@ typedef struct {
 /* The next message of the manager.  TLS_CTL_LINK: *l is the new link, with one user, the caller; TLS_CTL_DOWN: *epoch has ended; -1: there is no message.  0: a message was lost (no descriptor or
  * no memory is left, or it was none).  It may have been the link of the karidns-tls that runs, and none comes again before another one starts: the caller has to ask for that
  * (tls_link_bad()).  It is logged, and everything of it is closed */
-int tls_link_recv(tls_link_t **l, uint32_t *epoch);
+int tls_link_recv(tls_link_t **l, uint32_t *epoch);      /* (TLS_CTL_LISTENER: g_tls_listen_fd[*epoch] is there now, and the manager has been told) */
 /* The last user unmaps and closes */
 void tls_link_put(tls_link_t *l);
 /* The manager is told that link epoch is of no use, and why: it kills karidns-tls and starts another one, with a new link.  0: whatever link there is now, its number was lost with it.  Again every

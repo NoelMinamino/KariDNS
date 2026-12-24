@@ -8679,14 +8679,13 @@ static void test_perform_config_reload_valid_and_diff(void) {
     perform_config_reload_ext(true);
     reload_all_zones();
 
-    /* 0.8 A3: this build has no DNS-over-TLS listener: a reload that brings one is refused, and what is in use stays */
-    const server_config_t *const in_use = atomic_load(&g_config_db.active);
+    /* 0.8 A3: a reload that brings the first DNS-over-TLS listener is applied, and says that the listener needs a restart */
     fc = fopen(conf_path, "w");
     assert(fc != NULL);
-    fprintf(fc, "tls t { cert-file \"c\"; key-file \"k\"; };\noptions {\n  user \"nobody\"; listen-on tls t { any; };\n};\n");
+    fprintf(fc, "tls t { cert-file \"c\"; key-file \"k\"; };\noptions {\n  user \"nobody\"; port 5354; listen-on tls t { any; }; listen-on { any; };\n};\n");
     fclose(fc);
     const config_reload_result_t tls_r = perform_config_reload_ext(false);
-    assert(tls_r.status == CONFIG_RELOAD_REJECTED && strstr(tls_r.detail, "not in this build yet") && atomic_load(&g_config_db.active) == in_use);
+    assert(tls_r.status == CONFIG_RELOAD_OK && strstr(tls_r.restart_needed, "listen-on tls") && tls_r.tls_refused == 0);
 
     unlink(conf_path);
     unlink(zone_path);

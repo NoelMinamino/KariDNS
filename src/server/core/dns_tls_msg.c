@@ -1,0 +1,575 @@
+/* dns_tls_msg.c - see dns_tls_msg.h */
+#include "dns_tls_msg.h"
+
+#include <errno.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/event.h>
+#include <syslog.h>
+#include <unistd.h>
+#include "dns_cidr.h"
+#include "dns_db_store.h"
+#include "dns_dynamic_update.h"
+#include "dns_log.h"
+#include "dns_msg_serve.h"
+#include "dns_spin.h"
+#include "dns_store_status.h"
+#include "dns_thread_name.h"
+#include "dns_tls_link.h"
+
+#define QUERIES 64                         /* of a turn: then the queries that waited, and the new connections */
+#define BELL_EVERY 16                      /* answers: karidns-tls begins with the first ones while the others are made */
+#define ACCEPTS 16
+#define EVENTS 64
+/* A flood of connections must not take the thread, nor a CPU: at most so many in a window, then the listeners rest until it is over and the kernel's queue and its SYN cookies do the rest */
+#define INTAKE_MS 10
+#define INTAKE_TAKEN 100
+#define INTAKE_REFUSED 500
+#define WAITS_SMALL 1024                   /* places for queries that wait for their zone, by the size of the message */
+#define WAITS_LARGE 8
+#define WAITS_LARGE_CONN 2                 /* of one connection: a few large queries must not take the places of everybody else's */
+#define SMALL 512
+#define BAD_MS 1000
+#define SAID_MS 60000
+#define KQ_TRIES 10
+#define PARENT_UDATA ((void *)(uintptr_t)1001)
+#define LISTENER_UDATA ((void *)(uintptr_t)1002)
+#define TLS_LATE_IDENT 0x746c736cu         /* "tlsl": EVFILT_USER: an asynchronous thread has answered */
+
+/* A query that waits for its zone, with its message */
+typedef struct {
+  msg_state_t st;                          /* st.slot, st.slot_gen: this place, for the park table */
+  tls_query_t q;
+  uint8_t *msg;                            /* SMALL or TLS_FRAME_MAX octets, always the same ones */
+  uint16_t len;
+  bool used;
+  uint32_t next_free;                      /* index + 1 */
+} place_t;
+
+typedef struct {                           /* by slot, beside its tls_slot_t */
+  msg_peer_t peer;
+  uint32_t nwait, nlarge;                  /* places, and how many of them are large ones */
+} client_t;
+
+typedef struct {
+  worker_ctx_t *ctx;
+  int kq;
+  tls_link_t *link;                        /* NULL: karidns-tls does not run (or not yet) */
+  bool bad;                                /* there is a link that is of no use, until the manager says that it is gone */
+  uint32_t bad_epoch;                      /* which one (0: its number was lost with it) */
+  tls_broken_t bad_why;
+  int64_t bad_ms;
+  tls_back_t b;
+  tls_slot_t *slot;
+  client_t *cl;
+  uint32_t nslot, active;
+  tls_sleeper_t sleeper;
+  _Atomic uint32_t no_wait;                /* the wait word while there is no link */
+  msg_env_t env;
+  park_table_t park;
+  bool park_on, blackhole_on;
+  place_t *place;
+  uint32_t free_small, free_large;         /* index + 1 */
+  tls_late_t *late;                        /* answers of the asynchronous threads, oldest first */
+  bool knock;                              /* a listener has clients */
+  bool resting;                            /* the listeners are off until the window is over */
+  int next_listener;                       /* who is asked first in the next turn */
+  int64_t full_said_ms;                    /* when it was said last that there is no descriptor for a client (0: never) */
+  int64_t many_said_ms;                    /* the same: tls-clients are connected */
+  int64_t window_ms;
+  unsigned taken, refused;                 /* in this window */
+  uint8_t buf[TLS_FRAME_MAX];              /* the message from the link */
+} srv_t;
+
+/* ---- the asynchronous threads give their answers back ---- */
+
+static _Atomic(tls_late_t *) g_late;       /* newest first */
+static _Atomic int g_late_kq = -1;
+
+void tls_late_give(tls_late_t *l, const uint8_t *msg, size_t len) {
+  l->msg = msg && len > 0 ? malloc(len) : NULL;
+  l->len = l->msg ? len : 0;
+  if (l->msg) memcpy(l->msg, msg, len);
+  tls_late_t *top = atomic_load_explicit(&g_late, memory_order_relaxed);
+  do l->next = top; while (!atomic_compare_exchange_weak_explicit(&g_late, &top, l, memory_order_release, memory_order_relaxed));      /* release: with the exchange in late_take() */
+  struct kevent ev;
+  EV_SET(&ev, TLS_LATE_IDENT, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+  (void)kevent(atomic_load_explicit(&g_late_kq, memory_order_acquire), &ev, 1, NULL, 0, NULL);
+}
+
+static void late_free(tls_late_t *l) {
+  free(l->msg);
+  free(l);
+}
+
+/* The new ones behind those that wait for room */
+static void late_take(srv_t *s) {
+  if (!atomic_load_explicit(&g_late, memory_order_relaxed)) return;
+  tls_late_t *l = atomic_exchange_explicit(&g_late, NULL, memory_order_acquire), *in_order = NULL, **end = &s->late;
+  while (l) {
+    tls_late_t *const next = l->next;
+    l->next = in_order;
+    in_order = l;
+    l = next;
+  }
+  while (*end) end = &(*end)->next;
+  *end = in_order;
+}
+
+/* ---- queries that wait for their zone ---- */
+
+static bool places_init(srv_t *s) {
+  uint8_t *const m = calloc(1, (size_t)WAITS_SMALL * SMALL + (size_t)WAITS_LARGE * TLS_FRAME_MAX);      /* (a page is touched when a message lies there) */
+  s->place = calloc(WAITS_SMALL + WAITS_LARGE, sizeof(place_t));
+  if (!m || !s->place) return false;       /* (the thread does not start, and the server does not either) */
+  for (uint32_t i = WAITS_SMALL + WAITS_LARGE; i-- > 0;) {
+    const bool large = i >= WAITS_SMALL;
+    uint32_t *const list = large ? &s->free_large : &s->free_small;
+    s->place[i].msg = large ? m + (size_t)WAITS_SMALL * SMALL + (size_t)(i - WAITS_SMALL) * TLS_FRAME_MAX : m + (size_t)i * SMALL;
+    s->place[i].st.slot = i;
+    s->place[i].next_free = *list;
+    *list = i + 1;
+  }
+  return true;
+}
+
+/* A place for a message of len octets from the client in slot, not taken yet.  NULL: none is free for it */
+static place_t *place_look(const srv_t *s, uint32_t len, uint32_t slot) {
+  const uint32_t i = len <= SMALL ? s->free_small : s->cl[slot].nlarge < WAITS_LARGE_CONN ? s->free_large : 0;
+  return i ? &s->place[i - 1] : NULL;
+}
+
+static uint32_t *place_list(srv_t *s, const place_t *w) { return w->st.slot < WAITS_SMALL ? &s->free_small : &s->free_large; }
+
+static void place_keep(srv_t *s, place_t *w, const tls_query_t *q, const uint8_t *msg, uint32_t len) {
+  *place_list(s, w) = w->next_free;
+  w->q = *q;
+  memcpy(w->msg, msg, len);
+  w->len = (uint16_t)len;
+  w->used = true;
+  s->cl[q->slot].nwait++;
+  s->cl[q->slot].nlarge += len > SMALL;
+}
+
+/* The query of the place is over (or its connection); a wake-up that is on its way finds another generation */
+static void place_free(srv_t *s, place_t *w) {
+  if (w->st.parked) (void)park_cancel_msg(&s->park, w->st.park_idx, w->st.park_gen);
+  w->st.parked = false;
+  msg_state_reset(&w->st);
+  w->st.slot_gen++;
+  w->used = false;
+  w->next_free = *place_list(s, w);
+  *place_list(s, w) = w->st.slot + 1;
+  s->cl[w->q.slot].nwait--;
+  s->cl[w->q.slot].nlarge -= w->len > SMALL;
+}
+
+/* options { blackhole } (dns_server_core.c blackhole_drops()) */
+static bool blackholed(srv_t *s, const struct sockaddr_storage *sa) {
+  bool drop = false;
+  rcu_reader_enter(s->ctx);
+  server_config_t *const c = acquire_config_snapshot();
+  if (c && c->blackhole) {
+    aml_subject_t subj;
+    aml_subject_from_sockaddr(&subj, sa, NULL);
+    drop = aml_allows(c->blackhole, &subj);
+  }
+  release_config_snapshot(c);
+  rcu_reader_exit(s->ctx);
+  return drop;
+}
+
+/* The connection of slot is over: nothing of it waits any more */
+static void client_gone(srv_t *s, uint32_t slot) {
+  for (uint32_t i = 0; s->cl[slot].nwait > 0 && i < WAITS_SMALL + WAITS_LARGE; i++) {
+    if (s->place[i].used && s->place[i].q.slot == slot) place_free(s, &s->place[i]);
+  }
+}
+
+/* ---- the link ---- */
+
+/* The thread uses the link no more.  Its connections are over; what the asynchronous threads still answer for them is dropped (tls_back_end()) */
+static void link_leave(srv_t *s) {
+  for (uint32_t i = 0; i < s->nslot; i++) client_gone(s, i);
+  tls_back_down(&s->b);
+  tls_sleeper_init(&s->sleeper, s->kq, -1, &s->no_wait, &g_tls_shm->late_wakes);
+  tls_link_put(s->link);                   /* (closes the bell, which takes it off the kqueue) */
+  s->link = NULL;
+}
+
+/* The manager is asked for another karidns-tls, until it says that this one is gone */
+static void link_useless(srv_t *s, uint32_t epoch, tls_broken_t why, int64_t now) {
+  s->bad = true;
+  s->bad_epoch = epoch;
+  s->bad_why = why;
+  s->bad_ms = now;
+  tls_link_bad(epoch, why);
+}
+
+/* karidns-tls broke the rules (tls.link.broken has been logged): the manager is asked to kill it, and the clients go elsewhere until the next one runs */
+static void link_broken(srv_t *s, int64_t now) {
+  const uint32_t epoch = s->link->epoch;
+  const tls_broken_t why = s->b.broken;
+  link_leave(s);
+  link_useless(s, epoch, why, now);
+}
+
+static void listeners(srv_t *s, bool on);
+
+static void link_messages(srv_t *s, int64_t now) {
+  tls_link_t *l = NULL;
+  uint32_t epoch = 0;
+  int r;
+  for (int i = 0; i < 16 && (r = tls_link_recv(&l, &epoch)) != -1; i++) {      /* (a socket that has nothing but errors does not keep the thread) */
+    if (r == TLS_CTL_DOWN) {
+      if (s->link && s->link->epoch == epoch) link_leave(s);
+      if (s->bad && (s->bad_epoch == epoch || s->bad_epoch == 0)) s->bad = false;
+      continue;
+    }
+    if (r == TLS_CTL_LISTENER) {
+      if (!s->resting) listeners(s, true); /* (else with the next window) */
+      continue;
+    }
+    if (s->link) link_leave(s);            /* (a link comes, or was lost, when the one before is over: the word about that was lost) */
+    if (r != TLS_CTL_LINK) {
+      link_useless(s, 0, TLS_LINK_LOST, now);
+      continue;
+    }
+    s->bad = false;
+    struct kevent ev;
+    EV_SET(&ev, l->fd[TLS_LINK_BELL], EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    if (kevent(s->kq, &ev, 1, NULL, 0, NULL) != 0) {
+      syslog(LOG_ERR, "[TLS] (tls.link.lost) the bell of karidns-tls cannot be watched: %m.  No DNS over TLS until this works; karidns-tls is started again and tried anew");
+      link_useless(s, l->epoch, TLS_LINK_LOST, now);
+      tls_link_put(l);
+      continue;
+    }
+    s->link = l;
+    tls_sleeper_init(&s->sleeper, s->kq, l->fd[TLS_LINK_BELL], &l->mem->b_wait.v, &g_tls_shm->late_wakes);
+    tls_back_link(&s->b, l->mem, l->epoch, now);
+  }
+}
+
+static void ring_bell(srv_t *s, uint32_t bit) {
+  if (s->link) tls_bell(&s->link->mem->t_wait.v, bit, &s->link->mem->b_rings, s->link->fd[TLS_LINK_PEER_BELL]);
+}
+
+/* ---- queries ---- */
+
+/* The query goes to an asynchronous thread (forward and program zones).  Not taken: nothing is answered, as a worker answers nothing then */
+static void give_away(srv_t *s, const tls_query_t *q, async_io_task_t *task) {
+  tls_late_t *const l = calloc(1, sizeof(*l));
+  int enq = ASYNC_ADMIT_FULL;
+  if (l) {
+    l->q = *q;
+    task->tls = l;
+    enq = enqueue_async_io_task(task);
+    if (enq == ASYNC_ADMIT_OK) return;
+  }
+  release_zone_snapshot(task->snap);
+  free(task->req_buf);
+  free(l);
+  async_drop_note(enq, -1);
+  (void)tls_back_end(&s->b, q, NULL, 0);
+}
+
+/* One message, for the first time (w->used is false: w is the place that it would take, NULL: there is none) or after it waited (w->used) */
+static void query(srv_t *s, const tls_query_t *q, place_t *w, uint8_t *msg, uint32_t len) {
+  msg_state_t none = { .slot = UINT32_MAX };
+  msg_state_t *const st = w ? &w->st : &none;
+  const bool again = w && w->used;
+  async_io_task_t task;                    /* (written for MSG_TAKEN only) */
+  int alen = 0;
+  if (!again) msg_state_reset(st);
+  st->parked = false;
+  const msg_out_t out = msg_serve(&s->env, &s->cl[q->slot].peer, st, msg, (uint16_t)len, again, &alen, &task, MSG_TLS);
+  if (out == MSG_PARKED) {
+    if (again) return;
+    if (w) {
+      place_keep(s, w, q, msg, len);
+      return;
+    }
+    (void)park_cancel_msg(&s->park, st->park_idx, st->park_gen);      /* (its zone has been asked for all the same) */
+    park_cnt_note(PARK_CNT_ZONE_ROOM);
+  }
+  if (again) place_free(s, w);
+  switch (out) {
+    case MSG_ANSWER:
+    case MSG_ANSWER_CLOSE:                 /* (RFC 7858 3.4: the connection stays) */
+      if (tls_back_end(&s->b, q, s->env.res_buf, (size_t)alen)) return;
+      break;                               /* (cannot be: there was room when the query was taken, and room does not shrink by itself (tls_ring_t.seen)) */
+    case MSG_DROPPED:
+    case MSG_PARKED:
+      if (tls_back_end(&s->b, q, NULL, 0)) return;
+      break;
+    case MSG_TAKEN:
+      give_away(s, q, &task);
+      return;
+    default: break;
+  }
+  tls_back_close(&s->b, q->slot, q->gen);  /* malformed, or no memory */
+  client_gone(s, q->slot);
+}
+
+/* The zones that came, and the times that are up (park_service() is the same for the workers) */
+static void parked(srv_t *s) {
+  if (!s->park_on) return;
+  (void)park_collect(&s->park, s->ctx->thread_id, s->env.park_timeout_ms);
+  park_entry_t *e;
+  while (tls_back_room(&s->b) && (e = park_next_done(&s->park)) != NULL) {
+    if (e->attach) store_status_note_cold(e->state == PARK_TIMEOUT ? 0 : (uint64_t)(dns_mono_ns() - e->t_park_ns), e->state == PARK_TIMEOUT ? STORE_COLD_TIMEOUT : STORE_COLD_ATTACH);
+    place_t *const w = e->ctx_idx < WAITS_SMALL + WAITS_LARGE ? &s->place[e->ctx_idx] : NULL;
+    const bool ours = w && w->used && w->st.parked && w->st.slot_gen == e->ctx_gen;
+    msg_state_t how;
+    park_msg_done(e, &how);
+    park_release(&s->park, e);
+    if (!ours) continue;
+    msg_state_woken(&w->st, &how);
+    const tls_query_t q = w->q;            /* (the place may be free, and somebody else's, when query() comes back) */
+    query(s, &q, w, w->msg, w->len);
+  }
+}
+
+static void late_answers(srv_t *s) {
+  late_take(s);
+  while (s->late && tls_back_end(&s->b, &s->late->q, s->late->msg, s->late->len)) {
+    tls_late_t *const l = s->late;
+    s->late = l->next;
+    late_free(l);
+  }
+}
+
+/* What came over the link.  true: there may be more */
+static bool link_frames(srv_t *s) {
+  tls_back_got_t e;
+  tls_back_event_t r = TLS_B_NONE;
+  int n = 0;
+  for (; n < QUERIES; n++) {
+    r = tls_back_next(&s->b, &e, s->buf);
+    if (r <= TLS_B_FULL) break;
+    if (r == TLS_B_CLOSED) client_gone(s, e.q.slot);
+    if (r != TLS_B_QUERY) continue;
+    /* (its answer is written before anything that has waited for room: the room that was looked at is for this one) */
+    query(s, &e.q, s->park_on ? place_look(s, e.len, e.q.slot) : NULL, s->buf, e.len);
+    if (n % BELL_EVERY == BELL_EVERY - 1) ring_bell(s, TLS_WANT_DATA);
+  }
+  if (n > 0) ring_bell(s, TLS_WANT_ROOM);
+  return n == QUERIES;
+}
+
+/* ---- new connections ---- */
+
+/* Anybody can cause these lines: once a minute at most */
+static bool minute(int64_t *said_ms, int64_t now) {
+  if (*said_ms != 0 && now - *said_ms < SAID_MS) return false;
+  *said_ms = now;
+  return true;
+}
+
+static void listeners(srv_t *s, bool on) {
+  struct kevent ev[KARIDNS_TLS_LISTEN_MAX];
+  int n = 0;
+  for (int i = 0; i < KARIDNS_TLS_LISTEN_MAX; i++) {
+    if (g_tls_listen_fd[i] < 0) continue;
+    EV_SET(&ev[n], g_tls_listen_fd[i], EVFILT_READ, on ? EV_ADD | EV_ENABLE : EV_DISABLE, 0, 0, LISTENER_UDATA);
+    n++;
+  }
+  if (kevent(s->kq, ev, n, NULL, 0, NULL) != 0) syslog(LOG_ERR, "[TLS] the listeners cannot be %s: %m", on ? "watched" : "paused");
+  s->resting = !on;
+}
+
+/* false: closed at once */
+static bool take_client(srv_t *s, int l, int fd, const struct sockaddr_storage *peer, socklen_t len, int64_t now) {
+  if (s->blackhole_on && blackholed(s, peer)) return false;
+  tls_open_msg_t m;
+  const int slot = tls_back_open(&s->b, (uint32_t)l, &m);
+  if (slot < 0) {                          /* tls-clients are open, or karidns-tls does not run */
+    if (s->link && s->b.in_use == s->nslot && minute(&s->many_said_ms, now))      /* (BIND logs that its tcp-clients are reached) */
+      syslog(LOG_WARNING, "[TLS] %u clients are connected, as many as tls-clients allows: new ones are closed at once (said once a minute at most)", s->nslot);
+    return false;
+  }
+  client_t *const c = &s->cl[slot];
+  msg_peer_t *const p = &c->peer;
+  memset(p, 0, sizeof(*p));
+  memcpy(&p->client_addr, peer, sizeof(*peer));
+  p->client_len = len;
+  (void)client_ip_text(peer, p->client_ip);
+  p->server_len = sizeof(p->server_addr);
+  p->has_server_addr = getsockname(fd, (struct sockaddr *)&p->server_addr, &p->server_len) == 0;
+  if (tls_pass_socket(s->link->fd[TLS_LINK_CHAN], &m, fd)) return true;
+  tls_back_unopen(&s->b, (uint32_t)slot);
+  return false;
+}
+
+static void accept_some(srv_t *s, int64_t now) {
+  if (now - s->window_ms >= INTAKE_MS) {
+    s->window_ms = now;
+    s->taken = s->refused = 0;
+    if (s->resting) listeners(s, true);
+  }
+  if (!s->knock) return;                   /* (one that has more than this turn takes says so again: the events of the listeners are not cleared) */
+  s->knock = false;
+  int left = ACCEPTS;
+  bool turn_given = false;
+  for (int k = 0, l = s->next_listener; k < KARIDNS_TLS_LISTEN_MAX && left > 0 && !s->resting; k++, l = (l + 1) % KARIDNS_TLS_LISTEN_MAX) {
+    if (g_tls_listen_fd[l] < 0) continue;
+    if (!turn_given) s->next_listener = (l + 1) % KARIDNS_TLS_LISTEN_MAX;      /* (another one is first in each turn: a crowd at one listener does not shut out the clients of the others) */
+    turn_given = true;
+    while (left > 0 && !s->resting) {
+      struct sockaddr_storage peer;
+      socklen_t len;
+      const int fd = tls_accept(g_tls_listen_fd[l], &peer, &len);
+      if (fd < 0) {
+        if (errno == ECONNABORTED || errno == EINTR) continue;
+        if (errno != EMFILE && errno != ENFILE && errno != ENOBUFS && errno != ENOMEM) break;
+        if (minute(&s->full_said_ms, now)) syslog(LOG_WARNING, "[TLS] clients cannot be accepted: %m; they wait until something is closed (said once a minute at most)");
+        listeners(s, false);               /* (until the next window: what is open frees descriptors) */
+        break;
+      }
+      left--;
+      atomic_fetch_add_explicit(&g_tls_shm->accepted, 1, memory_order_relaxed);
+      const bool taken = take_client(s, l, fd, &peer, len, now);
+      close(fd);                           /* (karidns-tls has its own; nobody can make this wait: dns_tls_sup.c, the rights of the listeners) */
+      if (taken) {
+        s->taken++;
+      } else {
+        s->refused++;
+        atomic_fetch_add_explicit(&g_tls_shm->refused, 1, memory_order_relaxed);
+      }
+      if (s->taken >= INTAKE_TAKEN || s->refused >= INTAKE_REFUSED) listeners(s, false);
+    }
+  }
+}
+
+/* ---- the thread ---- */
+
+static void sooner(int64_t *t, int64_t v) {
+  if (v < 0) v = 0;
+  if (*t < 0 || v < *t) *t = v;
+}
+
+static void read_config(srv_t *s) {
+  rcu_reader_enter(s->ctx);
+  server_config_t *const c = acquire_config_snapshot();
+  s->env.qlog_enabled = c && c->logging.queries_enabled;
+  s->env.eff_max_qps = s->env.qlog_enabled ? get_effective_query_log_max_qps(c) : 0;
+  s->blackhole_on = c && c->blackhole;
+  release_config_snapshot(c);
+  rcu_reader_exit(s->ctx);
+}
+
+/* One turn.  How long the thread may sleep: -1 no limit, 0 there is more to do */
+static int64_t turn(srv_t *s, bool new_links) {
+  int64_t now = dns_mono_ms(), ms = -1;
+  if (new_links) link_messages(s, now);
+  read_config(s);
+  (void)tls_back_tick(&s->b, now);
+  const bool more = link_frames(s);
+  parked(s);
+  late_answers(s);
+  ring_bell(s, TLS_WANT_DATA);
+  if (s->b.broken) link_broken(s, now);
+  accept_some(s, now);
+  if (s->active != s->b.in_use) {
+    s->active = s->b.in_use;
+    atomic_store_explicit(&g_tls_shm->active, s->active, memory_order_relaxed);
+  }
+  if (more) return 0;
+  now = dns_mono_ms();
+  if (s->bad) {
+    if (now - s->bad_ms >= BAD_MS) {
+      s->bad_ms = now;
+      tls_link_bad(s->bad_epoch, s->bad_why);
+    }
+    sooner(&ms, s->bad_ms + BAD_MS - now);
+  }
+  if (s->resting) sooner(&ms, s->window_ms + INTAKE_MS - now);
+  if (s->park.nwait > 0) sooner(&ms, s->park.nunsent ? 1 : park_next_deadline_ms(&s->park, now));      /* (nunsent: a request that a full ring refused is made again) */
+  return ms;
+}
+
+static bool srv_init(srv_t *s, worker_ctx_t *ctx) {
+  s->ctx = ctx;
+  s->kq = kqueue();
+  s->nslot = g_tls_max_clients;
+  s->slot = calloc(s->nslot, sizeof(tls_slot_t));
+  s->cl = calloc(s->nslot, sizeof(client_t));
+  s->env = (msg_env_t){ .ctx = ctx, .park_timeout_ms = PARK_DEFAULT_TIMEOUT_MS, .res_buf = malloc(TLS_FRAME_MAX), .cc = calloc(1, sizeof(compress_ctx_t)), .kq = -1 };
+  if (s->kq < 0 || !s->slot || !s->cl || !s->env.res_buf || !s->env.cc || g_tls_ctl_fd < 0 || g_tls_req_fd < 0) return false;
+  tls_back_init(&s->b, s->slot, s->nslot, g_tls_shm);
+  tls_sleeper_init(&s->sleeper, s->kq, -1, &s->no_wait, &g_tls_shm->late_wakes);
+
+  struct kevent ev[4];
+  EV_SET(&ev[0], g_tls_ctl_fd, EVFILT_READ, EV_ADD, 0, 0, NULL);
+  EV_SET(&ev[1], TLS_LATE_IDENT, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+  EV_SET(&ev[2], PARK_WAKE_IDENT, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+  EV_SET(&ev[3], getppid(), EVFILT_PROC, EV_ADD | EV_CLEAR, NOTE_EXIT, 0, PARENT_UDATA);
+  if (kevent(s->kq, ev, 4, NULL, 0, NULL) != 0) return false;
+  atomic_store_explicit(&g_late_kq, s->kq, memory_order_release);
+
+  rcu_reader_enter(ctx);
+  server_config_t *const c = acquire_config_snapshot();
+  const bool db = c && c->database.enabled;      /* only a database zone can be out of memory (worker_thread_func()) */
+  if (db) s->env.park_timeout_ms = park_timeout_effective(c->database.park_timeout_ms);
+  release_config_snapshot(c);
+  rcu_reader_exit(ctx);
+  if (db) {
+    if (!places_init(s) || !park_init(&s->park, WAITS_SMALL + WAITS_LARGE)) return false;
+    park_register_worker(ctx->thread_id, s->kq);
+    park_set_worker(&s->park, ctx->thread_id);
+    s->park_on = true;
+    s->env.park = &s->park;
+  }
+  return true;
+}
+
+void *tls_thread_func(void *arg) {
+  worker_ctx_t *const ctx = arg;
+  srv_t *const s = calloc(1, sizeof(*s));
+  struct kevent ev[EVENTS];
+  dns_thread_name("kd-tls");
+  logev_set_thread_sink(qlog_event_sink, ctx);
+  store_reader_nosleep(true);              /* (as a worker: the zone store never makes this thread sleep) */
+  (void)store_reader_nofault_init();
+  update_never_here(&g_tls_shm->updates_refused);
+  const bool ok = s && srv_init(s, ctx);
+  if (!ok && g_tls_may_miss) {
+    tls_off("its thread cannot start (no memory or no descriptor left?)");
+  } else if (!ok) {
+    syslog(LOG_ERR, "[TLS] the thread for DNS over TLS cannot start: %m");
+    atomic_fetch_add(&g_worker_start_failures, 1);
+  }
+  atomic_fetch_add(&g_bound_workers, 1);
+  if (!ok) return NULL;                    /* (the server does not start: nothing is freed) */
+  SPIN_WAIT_WHILE(!atomic_load_explicit(&g_privilege_drop_complete, memory_order_acquire));
+  while (db_ingest_hold_queries()) usleep(1000);
+  listeners(s, true);
+
+  int fails = 0;
+  bool new_links = true;
+  while (fails < KQ_TRIES) {
+    const int64_t ms = turn(s, new_links);
+    const int n = tls_sleep(&s->sleeper, tls_back_wants(&s->b), tls_back_work, &s->b, ms, s->b.in_use > 0, ev, EVENTS);
+    new_links = false;
+    if (n < 0) {
+      fails++;
+      usleep(1000);
+      continue;
+    }
+    fails = 0;
+    for (int i = 0; i < n; i++) {
+      if (ev[i].udata == PARENT_UDATA) backend_shutdown(0);
+      if (ev[i].udata == LISTENER_UDATA) s->knock = true;
+      if (ev[i].filter == EVFILT_READ && ev[i].ident == (uintptr_t)g_tls_ctl_fd) new_links = true;
+    }
+  }
+  syslog(LOG_CRIT, "[Backend] (proc.thread-lost) the thread for DNS over TLS gave up after %d failures of its kqueue in a row (%m): no DNS over TLS until the server is started again; UDP and TCP go on", fails);
+  if (s->link) link_leave(s);
+  for (int i = 0; i < KARIDNS_TLS_LISTEN_MAX; i++) {      /* (clients get a refusal and go elsewhere) */
+    if (g_tls_listen_fd[i] >= 0) close(g_tls_listen_fd[i]);
+    g_tls_listen_fd[i] = -1;
+  }
+  return NULL;
+}

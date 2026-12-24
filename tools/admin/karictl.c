@@ -921,6 +921,7 @@ static void prom_tls(const ipc_ctr_t *c, int n) {
         { "reloads", "karidns_tls_certificate_loads_total", "counter", "Certificates loaded, at the start and at reloads." },
         { "reload_errors", "karidns_tls_certificate_load_errors_total", "counter", "Certificates refused (unreadable, damaged, or not of the key); the one before stays in use." },
         { "listeners_down", "karidns_tls_listeners_without_certificate", "gauge", "DNS-over-TLS listeners that have no usable certificate and close every connection." },
+        { "listeners_closed", "karidns_tls_listeners_closed", "gauge", "DNS-over-TLS listeners that could not be opened after a crash of the server; they are tried again." },
         { "starts", "karidns_tls_starts_total", "counter", "Starts of karidns-tls: more than 1 means it ended and was started again." },
         { "memory_closes", "karidns_tls_memory_closes_total", "counter", "DNS-over-TLS connections closed because too many answers waited for clients that do not read." },
         { "late_wakes", "karidns_tls_late_wakes_total", "counter", "Sleeps of the link between karidns-tls and the Backend that ended by their time limit with work there: a busy host." },
@@ -2116,8 +2117,9 @@ int main(int argc, char **argv) {
             }
             {   /* 0.8 A3: DNS over TLS (no line without a listener) */
                 ipc_ctr_t tls[IPC_CTR_MAX];
-                const int n = tls_fetch(conf_path, cli_sock_path, tls, IPC_CTR_MAX);
-                if (n > 0) {
+                const int n = ctr_fetch(conf_path, cli_sock_path, "tlsstats\n", "tls.", tls, IPC_CTR_MAX);
+                if (ctr_get(tls, n, "off")) printf("DNS over TLS: OFF since the server came back after a crash (the log says why, tls.off); restart the server when that is repaired\n");
+                if (ctr_get(tls, n, "enabled")) {
                     char why[200];
                     tls_down_text(tls, n, why, sizeof(why));
                     if (ctr_get(tls, n, "running")) printf("DNS over TLS: running");
@@ -2129,6 +2131,7 @@ int main(int argc, char **argv) {
                     if (ctr_get(tls, n, "running") && ctr_get(tls, n, "down_why")) printf(" (before the last one: %s)", why);
                     printf("\n");
                     if (ctr_get(tls, n, "listeners_down") > 0) printf("DNS over TLS: %llu listener(s) WITHOUT A CERTIFICATE close every connection (see the log)\n", ctr_get(tls, n, "listeners_down"));
+                    if (ctr_get(tls, n, "listeners_closed") > 0) printf("DNS over TLS: %llu listener(s) NOT OPEN since the server came back after a crash; tried again every 10 s (see the log)\n", ctr_get(tls, n, "listeners_closed"));
                 }
             }
             printf("-----------------------------------\n");

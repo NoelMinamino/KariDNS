@@ -17,6 +17,14 @@ int g_tls_listen_fd[KARIDNS_TLS_LISTEN_MAX] = { [0 ... KARIDNS_TLS_LISTEN_MAX - 
 int g_tls_ctl_fd = -1, g_tls_req_fd = -1;
 uint32_t g_tls_max_clients;
 tls_shm_t *g_tls_shm;
+bool g_tls_may_miss;
+_Atomic bool g_tls_off;
+_Atomic int g_tls_listen_closed;
+
+static void request(uint32_t type, uint32_t a, uint32_t b) {
+  const tls_req_msg_t q = { type, a, b };
+  if (g_tls_req_fd >= 0) (void)!write(g_tls_req_fd, &q, sizeof(q));      /* (whole or not at all, also with several writers: it is shorter than PIPE_BUF) */
+}
 
 /* ---- the link ---- */
 
@@ -63,6 +71,13 @@ int tls_link_recv(tls_link_t **out, uint32_t *epoch) {
     *epoch = m.epoch;
     return TLS_CTL_DOWN;
   }
+  if (m.magic == TLS_CTL_MAGIC && m.type == TLS_CTL_LISTENER && n == 1 && m.epoch < KARIDNS_TLS_LISTEN_MAX && g_tls_listen_fd[m.epoch] == -1) {
+    *epoch = m.epoch;
+    g_tls_listen_fd[m.epoch] = fd[0];
+    atomic_fetch_sub_explicit(&g_tls_listen_closed, 1, memory_order_relaxed);
+    request(TLS_REQ_LISTENER, m.epoch, 0);
+    return TLS_CTL_LISTENER;
+  }
   tls_link_t *const l = m.magic == TLS_CTL_MAGIC && m.type == TLS_CTL_LINK && n == TLS_LINK_FDS && m.epoch != 0 ? calloc(1, sizeof(*l)) : NULL;
   if (!l) {
     for (int i = 0; i < n; i++) close(fd[i]);
@@ -85,9 +100,14 @@ int tls_link_recv(tls_link_t **out, uint32_t *epoch) {
   return TLS_CTL_LINK;
 }
 
-static void request(uint32_t type, uint32_t a, uint32_t b) {
-  const tls_req_msg_t q = { type, a, b };
-  if (g_tls_req_fd >= 0) (void)!write(g_tls_req_fd, &q, sizeof(q));      /* (whole or not at all, also with several writers: it is shorter than PIPE_BUF) */
+void tls_off(const char *why) {
+  syslog(LOG_CRIT, "[TLS] (tls.off) the server runs without DNS over TLS after the crash: %s.  UDP and TCP are there; restart the server when that is repaired", why);
+  for (int i = 0; i < KARIDNS_TLS_LISTEN_MAX; i++) {
+    if (g_tls_listen_fd[i] >= 0) close(g_tls_listen_fd[i]);
+    g_tls_listen_fd[i] = -1;
+  }
+  atomic_store_explicit(&g_tls_off, true, memory_order_relaxed);
+  request(TLS_REQ_OFF, 0, 0);
 }
 
 void tls_link_bad(uint32_t epoch, tls_broken_t why) { request(TLS_REQ_BAD, epoch, (uint32_t)why); }
@@ -146,17 +166,17 @@ int tls_reload_wait(int ms) {
 size_t tls_format_stats(char *buf, size_t cap, uint64_t queries) {
   const tls_shm_t *t = g_tls_shm;
   int n;
-  if (!t) {
-    n = snprintf(buf, cap, "tls.enabled=0\n");
+  if (!t || atomic_load_explicit(&g_tls_off, memory_order_relaxed)) {
+    n = snprintf(buf, cap, "tls.enabled=0\n%s", atomic_load_explicit(&g_tls_off, memory_order_relaxed) ? "tls.off=1\n" : "");
   } else {
 #define V(f) ((unsigned long long)atomic_load_explicit(&t->f, memory_order_relaxed))
     n = snprintf(buf, cap,
                  "tls.enabled=1\ntls.running=%d\ntls.active=%llu\ntls.accepted=%llu\ntls.refused=%llu\ntls.handshakes=%llu\ntls.handshake_errors=%llu\n"
-                 "tls.memory_closes=%llu\ntls.reloads=%llu\ntls.reload_errors=%llu\ntls.starts=%llu\ntls.listeners_down=%d\n"
+                 "tls.memory_closes=%llu\ntls.reloads=%llu\ntls.reload_errors=%llu\ntls.starts=%llu\ntls.listeners_down=%d\ntls.listeners_closed=%d\n"
                  "tls.late_wakes=%llu\ntls.unanswered=%llu\ntls.late_answers=%llu\ntls.link_broken=%llu\ntls.channel_full=%llu\ntls.updates_refused=%llu\n"
                  "tls.queries=%llu\ntls.down_why=%llu\ntls.down_detail=%llu\n",
                  V(pid) != 0, V(active), V(accepted), V(refused), V(handshakes), V(handshake_errors), V(memory_closes), V(reloads), V(reload_errors), V(starts),
-                 __builtin_popcount(atomic_load_explicit(&t->listeners_down, memory_order_relaxed)),
+                 __builtin_popcount(atomic_load_explicit(&t->listeners_down, memory_order_relaxed)), atomic_load_explicit(&g_tls_listen_closed, memory_order_relaxed),
                  V(late_wakes), V(unanswered), V(late_answers), V(link_broken), V(channel_full), V(updates_refused), (unsigned long long)queries, V(down_why), V(down_detail));
 #undef V
   }

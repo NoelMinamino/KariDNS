@@ -32,6 +32,11 @@ typedef struct {
   child_prog_t prog;                       /* (not a constant: the limit on descriptors follows tls-clients) */
   int nlisten;
   const server_config_t *start_cfg;        /* that of the start, for listeners_open(): gone after ops->open() */
+  int bufs[2];                             /* its tcp-receive-buffer and tcp-send-buffer, for a listener that is opened later */
+  bool restarted;                          /* restart-on-crash: a listener that cannot be opened is no reason not to start */
+  uint32_t closed;                         /* those (bits): tried again every closed_every_ms until the Backend has them */
+  int64_t closed_ms;
+  int closed_every_ms;                     /* TLS_SUP_CLOSED_MS (a test: less) */
   listen_addr_t addr[KARIDNS_TLS_LISTEN_MAX];
   int shm_fd;
   int req_fd;                              /* what the Backend asks for (tls_req_msg_t): a pipe; -1: it has closed it */

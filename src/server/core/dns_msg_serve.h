@@ -50,6 +50,8 @@ void xfr_test_delay(void);
 #endif
 /* the wake-ups and deadlines of a thread's park table; true: there are entries that are done */
 bool park_collect(park_table_t *t, int widx, uint32_t park_timeout_ms);
+/* what an entry that is done says to its request (msg_state_woken()); counts what is dropped or failed */
+void park_msg_done(const park_entry_t *e, msg_state_t *how);
 
 /* ---- one message that did not come over UDP ----
  * msg_serve() is everything between a message that was read and what is sent for it: the question, the view, TSIG, the transfer checks, zones that are not in memory, logs, dnstap.  One body

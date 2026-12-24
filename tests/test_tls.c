@@ -209,7 +209,7 @@ static void test_reload_wait(void) {
   CHECK(sn == strlen(st) && sn < sizeof(st) - 1);
 #define U(n) "18446744073709551" #n "\n"
   CHECK(strcmp(st, "tls.enabled=1\ntls.running=1\ntls.active=4294967295\ntls.accepted=" U(615) "tls.refused=" U(614) "tls.handshakes=" U(613) "tls.handshake_errors=" U(612)
-                   "tls.memory_closes=" U(611) "tls.reloads=" U(610) "tls.reload_errors=" U(609) "tls.starts=" U(608) "tls.listeners_down=2\ntls.late_wakes=" U(607)
+                   "tls.memory_closes=" U(611) "tls.reloads=" U(610) "tls.reload_errors=" U(609) "tls.starts=" U(608) "tls.listeners_down=2\ntls.listeners_closed=0\ntls.late_wakes=" U(607)
                    "tls.unanswered=" U(606) "tls.late_answers=" U(605) "tls.link_broken=" U(604) "tls.channel_full=" U(603) "tls.updates_refused=" U(602)
                    "tls.queries=" U(601) "tls.down_why=4294967294\ntls.down_detail=4294967293\n") == 0);
 #undef U
@@ -946,6 +946,133 @@ static void test_sup_check(void) {
   klog_set_hook(NULL);
 }
 
+/* A server that restart-on-crash starts again: UDP and TCP do not wait for DNS over TLS.  A listener that cannot be opened is tried again and comes to the Backend; without the memory or the pipe for
+ * the Backend there is no DNS over TLS until the next start.  A first start is refused for each of these (test_sup()), and so is a server that has no plain listener */
+static void test_sup_restarted(void) {
+  static tls_sup_t s;
+  char err[KARIDNS_DB_PATH_MAX + 400], conf[3000], cpath[300], st[1024];
+  uint16_t p1, p2;
+  const int busy = listen_tcp(&p1), l2 = listen_tcp(&p2);
+  close(l2);
+  put_file("a.crt", g_a.crt);
+  put_file("a.key", g_a.key);
+  klog_set_hook(hook);
+  g_restarted = true;
+  static const char *const fmt = "tls t { cert-file \"%s/a.crt\"; key-file \"%s/a.key\"; };\noptions { listen-on port 5399 { %s; }; listen-on-v6 { none; }; listen-on port %d tls t { 127.0.0.1; };%s"
+                                 " tls-proxy-path \"%s\"; tcp-send-buffer 61440; tcp-receive-buffer 45056; };\n";
+  char second[100];
+  snprintf(second, sizeof(second), " listen-on port %d tls t { 127.0.0.1; };", (int)p2);
+  snprintf(conf, sizeof(conf), fmt, g_dir, g_dir, "127.0.0.1", (int)p1, second, g_self);
+  snprintf(cpath, sizeof(cpath), "%s", put_file("r.conf", conf));
+  const int before = open_fds();
+  server_config_t *c = load(conf);
+  g_lines = 0;
+  CHECK(c && sup_init(&s, c, cpath, err, sizeof(err)) && s.g.enabled && child_sup_open_all(err, sizeof(err)));
+  if (!s.g.enabled || s.nlisten != 2) {
+    printf("  %s\n", err);
+    g_restarted = false;
+    return;
+  }
+  CHECK(g_tls_listen_fd[0] == -1 && g_tls_listen_fd[1] >= 0 && s.closed == 1 && g_tls_may_miss && !g_tls_off);
+  CHECK(logged("2 [TLS] (tls.listener.closed) the server is back after the crash, but the listener 127.0.0.1#") == 1 && logged("Address already in use") == 1);
+  tls_format_stats(st, sizeof(st), 0);
+  CHECK(strstr(st, "tls.enabled=1\n") && strstr(st, "tls.listeners_closed=1\n"));
+  /* (this process is both: the Backend keeps its copies of what the manager closes) */
+  const int req = dup(g_tls_req_fd), ctl = dup(g_tls_ctl_fd), lst = dup(g_tls_listen_fd[1]);
+  child_sup_after_fork_manager();
+  g_tls_req_fd = req;
+  g_tls_ctl_fd = ctl;
+  g_tls_listen_fd[1] = lst;
+  s.closed_every_ms = 100;
+  child_sup_start_all();
+  tls_link_t *link = NULL;
+  uint32_t epoch = 9;
+  CHECK(SUP_UNTIL(v64(&g_tls_shm->reloads) == 1, 10000) && tls_link_recv(&link, &epoch) == TLS_CTL_LINK);
+  if (link) tls_link_put(link);
+  int r = -1;
+  CHECK(!SUP_UNTIL((r = tls_link_recv(&link, &epoch)) != -1, 400) && s.closed == 1);      /* (the other program is still there) */
+  close(busy);
+  CHECK(SUP_UNTIL((r = tls_link_recv(&link, &epoch)) != -1, 10000) && r == TLS_CTL_LISTENER && epoch == 0 && g_tls_listen_fd[0] >= 0);
+  CHECK(SUP_UNTIL(s.closed == 0, 10000) && logged("5 [TLS] the listener 127.0.0.1#") == 1 && logged("is open again") == 1);
+  tls_format_stats(st, sizeof(st), 0);
+  CHECK(strstr(st, "tls.listeners_closed=0\n"));
+  /* it is one like the others: its buffers, its rights, and clients */
+  if (g_tls_listen_fd[0] >= 0) {
+    int snd = 0, rcv = 0;
+    socklen_t sl = sizeof(int);
+    cap_rights_t have, w;
+    CHECK(getsockopt(g_tls_listen_fd[0], SOL_SOCKET, SO_SNDBUF, &snd, &sl) == 0 && getsockopt(g_tls_listen_fd[0], SOL_SOCKET, SO_RCVBUF, &rcv, &sl) == 0 && snd >= 61440 && rcv >= 45056);
+    CHECK(cap_rights_get(g_tls_listen_fd[0], &have) == 0 && cap_rights_contains(&have, cap_rights_init(&w, CAP_ACCEPT, CAP_EVENT)) && !cap_rights_contains(&have, cap_rights_init(&w, CAP_SETSOCKOPT)) &&
+          !cap_rights_contains(&have, cap_rights_init(&w, CAP_FCNTL)));
+    const int cl = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    const struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(p1), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    struct sockaddr_storage from;
+    socklen_t fl;
+    int in = -1;
+    CHECK(connect(cl, (const struct sockaddr *)&to, sizeof(to)) == 0 && SUP_UNTIL((in = tls_accept(g_tls_listen_fd[0], &from, &fl)) >= 0, 5000));
+    close(in);
+    close(cl);
+  }
+  CHECK(!SUP_UNTIL(tls_link_recv(&link, &epoch) != -1, 300));      /* (once) */
+  /* a second one for a place that is taken, and one for a place that there is not, are messages that cannot be used */
+  const int have0 = g_tls_listen_fd[0];
+  for (uint32_t place = 0; place <= KARIDNS_TLS_LISTEN_MAX; place += KARIDNS_TLS_LISTEN_MAX) {
+    const tls_ctl_msg_t m = { TLS_CTL_MAGIC, TLS_CTL_LISTENER, place, 0 };
+    const int n0 = open_fds();
+    CHECK(child_send_fds(s.be_fd, &m, sizeof(m), &lst, 1) && tls_link_recv(&link, &epoch) == 0 && g_tls_listen_fd[0] == have0 && open_fds() == n0);
+  }
+  /* nobody serves them in the Backend: none is opened any more */
+  s.closed = 2;
+  g_lines = 0;
+  tls_off("the test wants it");
+  CHECK(SUP_UNTIL(s.closed == 0, 10000) && g_tls_off && g_tls_listen_fd[0] == -1 && g_tls_listen_fd[1] == -1 && logged("2 [TLS] (tls.off) the server runs without DNS over TLS after the crash: the test wants it.") == 1);
+  tls_format_stats(st, sizeof(st), 0);
+  CHECK(strcmp(st, "tls.enabled=0\ntls.off=1\n") == 0);
+  child_sup_signal_all(SIGKILL);
+  int ws;
+  pid_t w;
+  while ((w = waitpid(-1, &ws, 0)) > 0) child_sup_collected(w);
+  tls_sup_free(&s);
+  drop(c);
+  CHECK(open_fds() == before - 1);         /* (busy) */
+
+  /* no descriptor for the counters */
+  for (int plain = 1; plain >= 0; plain--) {
+    snprintf(conf, sizeof(conf), fmt, g_dir, g_dir, plain ? "127.0.0.1" : "none", (int)p1, "", g_self);
+    c = load(conf);
+    g_lines = 0;
+    CHECK(c && sup_init(&s, c, cpath, err, sizeof(err)) && s.g.enabled);
+    const int n0 = open_fds();
+    struct rlimit lim, few;
+    CHECK(getrlimit(RLIMIT_NOFILE, &lim) == 0);
+    few = lim;
+    const int next = fcntl(0, F_DUPFD_CLOEXEC, 0);
+    close(next);
+    few.rlim_cur = (rlim_t)next + 1;       /* (one more: the listener) */
+    CHECK(setrlimit(RLIMIT_NOFILE, &few) == 0);
+    const bool ok = child_sup_open_all(err, sizeof(err));
+    CHECK(setrlimit(RLIMIT_NOFILE, &lim) == 0);
+    CHECK(ok == (plain == 1) && g_tls_off == ok && logged("(tls.off)") == ok);
+    if (ok) {
+      CHECK(logged("cannot make the counters of karidns-tls: Too many open files") == 1);
+      CHECK(!s.g.enabled && !g_tls_shm && g_tls_req_fd == -1 && g_tls_ctl_fd == -1 && g_tls_listen_fd[0] == -1 && open_fds() == n0);
+      child_sup_after_fork_manager();
+      child_sup_start_all();
+      CHECK(!child_sup_tick_all() && child_sup_wait_ms() == -1);
+    }
+    tls_sup_free(&s);
+    drop(c);
+  }
+  g_restarted = false;
+  /* (and the next start knows nothing of it) */
+  snprintf(conf, sizeof(conf), fmt, g_dir, g_dir, "127.0.0.1", (int)p1, "", g_self);
+  c = load(conf);
+  CHECK(c && sup_init(&s, c, cpath, err, sizeof(err)) && !g_tls_off && !g_tls_may_miss);
+  tls_sup_free(&s);
+  drop(c);
+  klog_set_hook(NULL);
+}
+
 /* what the statement says is what karidns-tls gets; files that would stop the manager; a karidns-tls that sends descriptors */
 static void test_sup_settings(void) {
   static tls_sup_t s;
@@ -1467,6 +1594,7 @@ int main(int argc, char **argv) {
     { "the link that the manager hands over (dns_tls_link.c)", test_link_recv }, { "a client (dns_tls_link.c)", test_accept }, { "padding (RFC 7830, RFC 8467)", test_padding },
     { "padding by the query engine", test_padding_engine }, { "a message over TLS and over plain TCP (dns_msg_serve.h)", test_msg_serve },
     { "messages with descriptors (tls_msg.c)", test_msg }, { "the certificates before the first start (dns_tls_sup.c)", test_sup_check },
+    { "a server that starts again after a crash", test_sup_restarted },
     { "start, reload and restart (dns_tls_sup.c)", test_sup },
     { "what karidns-tls is given, and what it cannot give back (dns_tls_sup.c)", test_sup_settings },
   };
