@@ -179,14 +179,15 @@ Settings that are fixed when the server starts (\fBport\fR, \fBlisten\-on\fR,
 \fBudp\-receive\-buffer\fR, \fBudp\-send\-buffer\fR, \fBtcp\-receive\-buffer\fR,
 \fBtcp\-send\-buffer\fR, \fBrouter\-threads\fR, \fBworker\-threads\fR,
 \fBudp\-receive\fR, \fBrestart\-on\-crash\fR, the addresses and ports of
-\fBlisten\-on ... tls\fR, \fBtls\-clients\fR, \fBtls\-proxy\-path\fR, the
-\fBcontrol\-channel\fR socket path, \fBdnstap\fR, a log file in a directory that
-was not open at start-up (see \fBlogging\fR), and the interface snapshot that
-\fBlocalhost\fR / \fBlocalnets\fR in address match lists are evaluated against)
-need a restart; a reload (\fBSIGHUP\fR, \fBkarictl reload\fR / \fBreconfig\fR)
-applies everything else. When a reload changes one of them, the server logs a
-warning that names it, and \fBkarictl\fR shows it as \fBOK (restart needed
-for: ...)\fR.
+\fBlisten\-on ... tls\fR, \fBtls\-clients\fR, \fBtls\-proxy\-path\fR,
+\fBremote\-control\fR but for \fBallow\-from\fR, \fBpermissions\-ceiling\fR and
+\fBbulk\-rate\-limit\fR, the \fBcontrol\-channel\fR socket path, \fBdnstap\fR, a
+log file in a directory that was not open at start-up (see \fBlogging\fR), and
+the interface snapshot that \fBlocalhost\fR / \fBlocalnets\fR in address match
+lists are evaluated against) need a restart; a reload (\fBSIGHUP\fR, \fBkarictl
+reload\fR / \fBreconfig\fR) applies everything else. When a reload changes one
+of them, the server logs a warning that names it, and \fBkarictl\fR shows it as
+\fBOK (restart needed for: ...)\fR.
 .IP \(bu 2
 A reload that cannot be applied (the file cannot be read, a configuration error,
 a log file that cannot be opened) keeps the running configuration. A reload
@@ -350,6 +351,11 @@ is milliseconds). \fBedns\-tcp\-keepalive\fR tells the client this value (RFC
 \fIDescription:\fR restart-only (KariDNS): the program of the DNS-over-TLS
 listeners; checked as \fBloader\-path\fR is (owned by root or the starting user,
 not writable by others).
+.TP 8
+\fBremote\-control { ... };\fR
+\fIDefault:\fR none
+.br
+\fIDescription:\fR KariDNS: the remote control channel, see "Remote control".
 .TP 8
 \fBblackhole { <address match list>; ... };\fR
 \fIDefault:\fR none
@@ -1778,6 +1784,94 @@ messages have the category \fBnetwork\fR and start with \fB[TLS]\fR; the codes
 \fBtls\-idle\-timeout\fR and \fBtls\-proxy\-path\fR, which are KariDNS's own: it
 calls them unknown options, and so does \fBnamed\fR. A configuration for both
 servers leaves them out.
+.SS Remote control: remote-control { ... } (in options)
+KariDNS only, 0.8. Lets other hosts control this server over UDP, with keys of
+their own and only as far as root allows: \fBkaridns\-ctrl(8)\fR describes both
+sides, enrollment and what to look out for. Without this block nothing is
+started and no port is opened. It needs FreeBSD, \fBkaridns\fR started as root,
+and the package \fBkaridns\-ctrl\fR.
+.PP
+.RS 2
+.nf
+options {
+    remote\-control {
+        listen\-on { 192.0.2.1; 2001:db8::1; };
+        allow\-from { 198.51.100.0/24; };
+        permissions\-ceiling { read; reload\-zone; notify; };
+        user "karidns\-ctrl"; tx\-user "karidns\-ctrl\-tx";
+    };
+};
+.fi
+.RE
+.TP 8
+\fBlisten\-on [ port <n> ] { <address>; ... };\fR
+\fIDefault:\fR required; port \fB954\fR
+.br
+The addresses of this host, 8 at most, each written out: no \fBany\fR, no
+wildcard, because an answer has to leave from the address that was asked. May be
+written several times. An address and port that DNS uses is refused.
+.TP 8
+\fBallow\-from { <address or prefix>; ... };\fR
+\fIDefault:\fR everywhere (with a note of \fBkaricheck\fR)
+.br
+Datagrams from elsewhere are dropped. 128 at most; no ACL names, no \fB!\fR, no
+\fBkey\fR. An empty list is nobody.
+.TP 8
+\fBpermissions\-ceiling { <right>; ... };\fR
+\fIDefault:\fR \fBread\fR
+.br
+What any peer can have at most: \fBread\fR, \fBreload\fR, \fBreload\-zone\fR,
+\fBreconfig\fR, \fBnotify\fR, \fBretransfer\fR, \fBrollback\fR. It applies to
+peers that are enrolled already, too.
+.TP 8
+\fBbulk\-rate\-limit <n>;\fR
+\fIDefault:\fR \fB100M\fR
+.br
+bit/s, \fB1M\fR to \fB10G\fR: how much the channel may send, so that DNS on the
+same interface has room.
+.TP 8
+\fBuser "<name>";\fR, \fBtx\-user "<name>";\fR
+\fIDefault:\fR required
+.br
+Two users that nothing else runs as: not root, not each other, not the user of
+\fBoptions\fR, the database loader or a program zone.
+.TP 8
+\fBstate\-dir "<path>";\fR
+\fIDefault:\fR \fB/var/db/karidns/ctrl\fR
+.br
+The key of this server and the peers. Belongs to \fBuser\fR, mode 0700.
+.TP 8
+\fBadmin\-socket "<path>";\fR
+\fIDefault:\fR \fB/var/run/karidns/ctrl\-admin.sock\fR
+.br
+For \fBkarictl remote\fR: only root can use it.
+.TP 8
+\fBctrl\-path "<path>";\fR, \fBtx\-path "<path>";\fR
+\fIDefault:\fR \fB/usr/local/bin/karidns\-ctrl\fR,
+\fB/usr/local/libexec/karidns\-ctrl\-tx\fR
+.br
+The two programs; checked as \fBloader\-path\fR is.
+.IP \(bu 2
+\fBWhat a reload changes\fR: \fBallow\-from\fR, \fBpermissions\-ceiling\fR and
+\fBbulk\-rate\-limit\fR. What becomes narrower holds for open sessions too: a
+session from an address that is not allowed any more, or of a peer that loses a
+right, ends at once. All else, also adding or removing the block, needs a
+restart, and the reload says so.
+.IP \(bu 2
+\fBWhat stops the start\fR, with the reason: users that do not exist or are not
+of their own, a program that is missing or can be written by others, a port that
+cannot be bound, a directory of \fBadmin\-socket\fR where others than root can
+write. What is wrong for the channel only (its state directory, an OpenSSL
+without ML-KEM) is logged, the start of the two processes is tried again after 1
+s, 2 s, 4 s ... 60 s, and DNS is not affected. The same goes for all of it when
+\fBrestart\-on\-crash\fR starts the server again: DNS comes up,
+\fB(ctrl.unusable)\fR says what is wrong, and the two processes start as soon as
+it is corrected (a wrong \fBuser\fR or \fBtx\-user\fR also in the file).
+.IP \(bu 2
+\fB\fBpermissions\-ceiling\fB and rights.\fR A peer can do what both allow: the
+rights that \fBkarictl remote enroll \-\-allow\fR gave it, and this list.
+.IP \(bu 2
+\fBnamed\fR and \fBnamed\-checkconf\fR do not know the block.
 .SS ANY and RRSIG queries
 .SS ANY and RRSIG queries
 KariDNS follows the changes ISC announced on 2026-11-24 for BIND 9 ("Upcoming
@@ -2473,8 +2567,9 @@ The response log (KariDNS; BIND 9.20 has a category of that name too).
 \fBgeneral\fR
 Everything else: start-up and shut-down, the processes (\fB[Manager]\fR,
 \fB[Backend]\fR, \fB[Frontend]\fR, \fB[Broker]\fR, \fB[IPC]\fR), \fBkarictl\fR
-commands (\fB[Control]\fR), catalog zones, ALIAS, forwarding, program zones, an
-expired zone, the log files themselves (\fB[Logging]\fR).
+commands (\fB[Control]\fR), the remote control channel (\fB[CTRL]\fR), catalog
+zones, ALIAS, forwarding, program zones, an expired zone, the log files
+themselves (\fB[Logging]\fR).
 .TP 8
 \fBclient\fR
 The debug 3 line of each query, NOTIFY and UPDATE (see \fBDebug messages\fR).

@@ -226,6 +226,8 @@ src/server/core/dns_priv_sandbox.h
 src/server/core/dns_server_core.c
 src/server/core/dns_control.c
 src/server/core/dns_plugin_sup.c
+src/server/core/dns_ctrl_sup.c
+src/server/core/dns_ctrl_link.h
 src/server/core/dns_dnstap.c
 src/server/core/dns_fd_guard.h
 src/server/core/dns_log.c
@@ -246,6 +248,7 @@ src/server/core/dns_restart.h
 src/server/core/dns_child_sup.c
 src/server/core/dns_child_sup.h
 src/server/core/dns_plugin_sup.c
+src/server/core/dns_ctrl_sup.c
 src/server/dbsync/dns_db_supervisor.c
 src/lib/dns_thread_name.h
 tests/test_crash_record.c
@@ -259,6 +262,7 @@ src/server/core/dns_child_log.c
 src/server/core/dns_child_log.h
 src/server/dbsync/dns_db_supervisor.c
 src/server/core/dns_plugin_sup.c
+src/server/core/dns_ctrl_sup.c
 src/server/core/dns_server_core.c
 src/lib/dns_parent_watch.h
 tests/test_child_sup.c
@@ -510,6 +514,18 @@ tests/fuzz/fuzz_ctrl_state.c
 tests/fuzz/fuzz_ctrl_json.c
 tests/fuzz/fuzz_ctrl_admin.c
 src/lib/dns_ctrl_admin.h
+src/server/core/dns_ctrl_sup.c
+src/server/core/dns_ctrl_sup.h
+src/server/core/dns_ctrl_link.h
+tools/admin/karictl_remote.c
+tests/test_ctrl_sup.c
+tests/test_karictl_remote.c
+tests/lib_ctrl.sh
+tests/ctrl_forge.c
+tests/run_ctrl_test.sh
+tests/run_ctrl_supervisor_test.sh
+tests/run_ctrl_silence_test.sh
+docs/karidns-ctrl.md
 
 [control-channel]
 note: KDCTL/1 is docs/kdctl1-spec.md; a change of a wire format, a label or a limit goes to the specification, the writer and the reader in ctl_wire.c, both roles in ctl_hs.c (initiator and responder, handshake and enrollment), the self-test, the vector file and the Perl script that computes it again.  Every place that takes a budget, checks a tag or writes a state file exists once for the handshake and once for the enrollment.

@@ -71,7 +71,7 @@ my %tier_b_files = map { $_ => 1 } (
     "dns_server_core.c", "dns_msg_serve.h", "dns_control.c", "dns_snapshot_rcu.c", "dns_dnstap.c",
     "dns_priv_sandbox.c", "dns_epoch_rcu.c", "dns_log.c",
     "dns_tls_link.c", "dns_tls_sup.c", "dns_tls_conn.c", "tls_ctx.c", "tls_msg.c", "tls_ring.c", "tls_conn.c", "dns_tls_msg.c", "tls_proxy.c", "karidns_tls.c", "dns_child_log.c", "dns_child_sup.c",   # 0.8 A3: DNS over TLS, the helper processes of the manager
-    "ctrl_serve.c", "ctrl_client.c", "ctrl_call.c", "ctrl_main.c",   # 0.8 B1: karidns-ctrl
+    "ctrl_serve.c", "ctrl_client.c", "ctrl_call.c", "ctrl_main.c", "dns_ctrl_sup.c",   # 0.8 B1: karidns-ctrl, and its supervisor in the manager
     "dns_crash_record.c", "dns_restart.c"   # 0.8 A4 / B4: the crash record and the restart after a crash
 );
 
@@ -85,7 +85,7 @@ my %tier_c_files = map { $_ => 1 } (
     "tools/dnsherd/dnsherd.c", "tools/dnsherd/dnsherd_opts.c", "tools/dnsherd/dnsherd_client.c", "tools/dnsherd/dnsherd_cache.c", "tools/dnsherd/dnsherd_msg.c", "tools/dnsherd/dnsherd_load.c",
     "tools/dnsherd/dnsherd_loop.c", "tools/dnsherd/dnsherd_io.c", "tools/dnsherd/dnsherd_report.c", "tools/dnsherd/dnsherd_agent.c",
     "tools/common/dnstap_decode.c", "tools/tapstat/tapstat_core.c",   # 0.6.1 M3: the dnstap decoder shared by dag --replay and karidns-tapstat; the Frame Streams reader and the aggregator
-    "tools/admin/karicheck.c", "tools/admin/karictl.c", "tools/admin/karictl_report.c", "tools/admin/karidns_zone.c", "tools/admin/karidns_signzone.c",
+    "tools/admin/karicheck.c", "tools/admin/karictl.c", "tools/admin/karictl_report.c", "tools/admin/karictl_remote.c", "tools/admin/karidns_zone.c", "tools/admin/karidns_signzone.c",
     "dns_zone_lint.c",   # the zone checks of karicheck (moved out of tools/admin/karicheck.c in B12; karidns-dbloader --check runs them too)
     "dns_zone_canon.c",  # canonical RRs, their order and the ZONEMD digest (moved out of dns_zone_lint.c in G1; shared with the signer)
     "dns_zone_sign.c", "dns_zone_masterfmt.c", "dns_zone_dnssec.c", "dns_zone_dnssec_verify.c",   # G1: the zone signing engine of karidns-signzone, what it shares with the verifier, and the verifier

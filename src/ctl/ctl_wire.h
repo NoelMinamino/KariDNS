@@ -43,7 +43,9 @@ typedef struct {
 #define CTL_FRAG_PAYLOAD 1136
 #define CTL_TAG_LEN 16
 #define CTL_FRAG_MAX 8                           /* the largest frag_count (EN1, EN2) */
+#ifndef CTL_CLOCK_WINDOW                         /* (a test build may shorten it: tests/run_ctrl_silence_test.sh) */
 #define CTL_CLOCK_WINDOW (120 * CTL_SEC)         /* W */
+#endif
 #define CTL_RECOVERY_WAIT (2 * CTL_CLOCK_WINDOW + 10 * CTL_SEC)
 #define CTL_CLOCK_STEP (5 * CTL_SEC)
 #define CTL_UNCONFIRMED_TTL (10 * CTL_SEC)

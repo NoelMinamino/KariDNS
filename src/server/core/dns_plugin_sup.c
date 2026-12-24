@@ -118,6 +118,8 @@ void plug_sup_set_identities(plug_sup_t *s, bool has_server, uid_t server_uid, g
   s->live_set = true;
 }
 
+void plug_sup_set_ctrl(plug_sup_t *s, const program_guard_who_t *who) { s->ctrl = who; }
+
 void plug_sup_init(plug_sup_t *s, const server_config_t *cfg, const char *config_path) {
   memset(s, 0, sizeof(*s));
   s->fd = -1;
@@ -583,6 +585,7 @@ static void m_start_request(plug_sup_t *s, const plug_msg_t *m) {
     /* who the server and the loader are: what they were started with, not what this reading of the file says (user / group / loader-user / loader-group take a restart) */
     program_guard_live_t cfg_live;
     const program_guard_live_t *live = &s->live;
+    if (s->ctrl) memcpy(s->live.ctrl, s->ctrl, sizeof(s->live.ctrl));
     if (!s->live_set) {
       program_guard_live_from_cfg(s->cfg, plug_ident_lookup, plug_group_lookup, NULL, &cfg_live);
       live = &cfg_live;

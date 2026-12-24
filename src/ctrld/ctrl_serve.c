@@ -48,8 +48,9 @@ void ctrl_log(int prio, const char *fmt, ...) {
 /* === test hooks: only in karidns-ctrl-test (docs/kdctl1-spec.md 18.1), which is never installed ============================================================= */
 #ifdef KARIDNS_CTRL_TEST
 /* The file "test" in the state directory, read again in every turn: words like clock=-3600 (added to the wall clock, in seconds), fail-replay=N, fail-peers=N (the next N writes
- * fail; a new value counts from then on), die-after-persist=1 (SIGKILL between S14 and S15) */
-static struct { long clock, fail_replay, fail_peers, die; char text[200]; } H;
+ * fail; a new value counts from then on), die-after-persist=1 (SIGKILL between S14 and S15), leak=1 (an answer to every datagram that is dropped: the silence test must notice it),
+ * forbidden=1 (once: records that the egress helper must not send) */
+static struct { long clock, fail_replay, fail_peers, die, leak, forbidden; char text[200]; } H;
 static void hooks_read(int dir) {
     char t[200] = "";
     const int fd = openat(dir, "test", O_RDONLY | O_CLOEXEC);
@@ -64,9 +65,29 @@ static void hooks_read(int dir) {
         if (strncmp(p, "fail-replay=", 12) == 0) H.fail_replay = strtol(p + 12, NULL, 10);
         if (strncmp(p, "fail-peers=", 11) == 0) H.fail_peers = strtol(p + 11, NULL, 10);
         if (strncmp(p, "die-after-persist=", 18) == 0) H.die = strtol(p + 18, NULL, 10);
+        if (strncmp(p, "leak=", 5) == 0) H.leak = strtol(p + 5, NULL, 10);
+        if (strncmp(p, "forbidden=", 10) == 0) H.forbidden = strtol(p + 10, NULL, 10);
     }
 }
 static bool hook_fails(long *n) { return *n > 0 && (*n)-- > 0; }
+static void cb_send(void *arg, const ctl_addr_t *to, const ctl_addr_t *from, const uint8_t *d, size_t len);
+static void hook_forbidden(ctrl_serve_t *s) {
+    static const struct { uint8_t type, family, a, d; uint16_t port, len; } T[] = {
+        { CTL_DATA, 4, 224, 1, 4000, 100 }, { CTL_DATA, 4, 255, 255, 4000, 100 }, { CTL_DATA, 4, 0, 0, 4000, 100 }, { CTL_DATA, 4, 127, 1, 0, 100 }, { CTL_HS1, 4, 127, 1, 4000, CTL_DGRAM_MAX },
+        { CTL_HS2, 4, 127, 1, 4000, 999 }, { 0, 4, 127, 1, 4000, 100 }, { 9, 4, 127, 1, 4000, 100 }, { CTL_DATA, 6, 0, 1, 4000, 100 },
+    };
+    uint8_t d[CTL_DGRAM_MAX] = { 0 };
+    for (size_t i = 0; i < sizeof(T) / sizeof(T[0]); i++) {
+        ctl_addr_t to = { .family = T[i].family, .port = T[i].port };
+        to.addr[0] = T[i].a;
+        to.addr[T[i].family == 4 ? 3 : 15] = T[i].d;
+        d[0] = T[i].type;
+        d[1] = CTL_VERSION;
+        d[2] = CTL_SUITE;
+        cb_send(s, &to, &s->addr[0], d, T[i].len);
+    }
+    H.forbidden = 0;
+}
 #endif
 
 ctl_now_t serve_now(void) {
@@ -357,7 +378,16 @@ static bool udp_one(ctrl_serve_t *s, unsigned i) {
         memcpy(src.addr, &a->sin6_addr, 16);
     }
     s->received++;
+#ifdef KARIDNS_CTRL_TEST
+    uint64_t before = 0, after = 0;
+    for (int k = 0; k < CTL_D_COUNT; k++) before += s->r->drops[k];
+#endif
     ctl_resp_datagram(s->r, serve_now(), &src, &s->addr[i], b, (size_t)n);      /* (a clock reading for each: S4 depends on it) */
+#ifdef KARIDNS_CTRL_TEST
+    for (int k = 0; k < CTL_D_COUNT; k++) after += s->r->drops[k];
+    static const uint8_t no[64] = { CTL_DATA, CTL_VERSION, CTL_SUITE };
+    if (H.leak && after != before) cb_send(s, &src, &s->addr[i], no, sizeof(no));
+#endif
     return true;
 }
 
@@ -381,6 +411,7 @@ void serve_turn(ctrl_serve_t *s) {
     bool udp = false;
 #ifdef KARIDNS_CTRL_TEST
     hooks_read(s->dir);
+    if (H.forbidden) hook_forbidden(s);
 #endif
     /* what time brings, and what the last turn has queued.  It comes before the wait, so that nothing waits for a later event */
     const ctl_now_t now = serve_now();

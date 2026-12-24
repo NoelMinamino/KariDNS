@@ -28,6 +28,8 @@
 #include "dns_json.h"
 #include "dns_mem_advice.h"
 #include "karictl_report.h"
+#include "karictl_remote.h"
+#include "dns_ctrl_admin.h"
 
 #ifndef explicit_bzero
 #if defined(OPENSSL_VERSION_NUMBER)
@@ -115,12 +117,12 @@ static char *extract_secret_from_text(const char *text) {
     return secret;
 }
 
-static char *extract_socket_from_text(const char *text) {
+static char *extract_socket_from_text(const char *text, const char *word) {
     char *cfg = text ? strdup(text) : NULL;
     if (!cfg) return NULL;
     
     char *sock = NULL;
-    char *p = karictl_find_word(cfg, "socket");
+    char *p = karictl_find_word(cfg, word);
     if (p) {
         while (*p == ' ' || *p == '\t' || *p == '\n') p++;
         if (*p == '"') {
@@ -172,7 +174,7 @@ char *extract_secret_from_config(const char *path) {
 
 char *extract_socket_from_config(const char *path) {
     char *cfg = karictl_read_entire_file(path);
-    char *v = extract_socket_from_text(cfg);
+    char *v = extract_socket_from_text(cfg, "socket");
     free(cfg);
     return v;
 }
@@ -423,7 +425,9 @@ static void karictl_usage(FILE *fp, const char *argv0) {
         "  trace [level]               raise the debug level by one (up to 99), or set it (0-99): the channels with\n"
         "                              severity dynamic, and karidns.run in options { directory }, follow it\n"
         "  notrace                     set the debug level to 0\n"
-        "  tsig-keygen [keyname]       print a TSIG key\n"
+        "  tsig-keygen [keyname]       print a TSIG key\n");
+    karictl_remote_usage(fp);
+    fprintf(fp,
         "  support-report [-o FILE] [-c CONFIG] [--names]\n"
         "                              write one local file for a bug report: versions, system, the configuration (CONFIG, default\n"
         "                              the running server's, else karidns.conf) and the replies of status, stats, ipcstats,\n"
@@ -451,7 +455,7 @@ static int karictl_open_session(const char *conf_path, const char *cli_sock_path
     if (!conf_text) { *rc = 2; return -1; }
     char *secret_b64 = extract_secret_from_text(conf_text);
     char *cfg_alg = extract_algorithm_from_text(conf_text);
-    char *cfg_sock = extract_socket_from_text(conf_text);
+    char *cfg_sock = extract_socket_from_text(conf_text, "socket");
     explicit_bzero(conf_text, strlen(conf_text));
     free(conf_text);
     if (!secret_b64) {
@@ -1726,6 +1730,20 @@ static bool sr_write_file(const char *path, const kr_buf_t *rep) {
     return ok;
 }
 
+/* The answer of `karictl remote show` without what names somebody: peers, fingerprints.  The counters and the limits stay */
+static void sr_remote(const kr_buf_t *in, kr_buf_t *rep) {
+    static const char *const NAMES[] = { "name", "server-key", "next-server-key", "enrollment-peer", "next-key-unconfirmed", "recovery" };
+    for (size_t i = 0; i < in->len;) {
+        const char *const l = in->p + i, *const nl = memchr(l, '\n', in->len - i);
+        const size_t n = nl ? (size_t)(nl - l) + 1 : in->len - i, w = strcspn(l, " \n");
+        bool hide = false;
+        for (size_t k = 0; k < sizeof(NAMES) / sizeof(NAMES[0]); k++) hide = hide || (strlen(NAMES[k]) == w && memcmp(l, NAMES[k], w) == 0);
+        kr_put(rep, l, hide ? w : n);
+        if (hide) kr_puts(rep, " (left out)\n");
+        i += n;
+    }
+}
+
 static int karictl_support_report(const char *argv0, const char *conf_path, const char *cli_sock, int argc, char **argv) {
     static const struct { const char *title; const char *cmd[6]; } sect[] = {
         { "karictl status", { "status", NULL } },
@@ -1812,6 +1830,17 @@ static int karictl_support_report(const char *argv0, const char *conf_path, cons
                 if (more) kr_puts(&rep, "(the rest is left out)\n");
                 if (rc != 0) { snprintf(line, sizeof(line), "(exit status %d)\n", rc); kr_puts(&rep, line); }
             }
+            kr_buf_free(&b);
+        }
+        char admin[104] = "";
+        if (have_conf && text.p && strstr(text.p, "remote-control")) {
+            static const char *const show[] = { "remote", "show", NULL };
+            kr_buf_t b = { 0 };
+            bool more;
+            if (!sr_conf_value(text.p, "admin-socket", admin, sizeof(admin))) snprintf(admin, sizeof(admin), "%s", CTRL_ADMIN_SOCKET);
+            sr_head(&rep, "karictl remote show");
+            if (sr_run(conf_path, admin, show, &b, &more) == 0) sr_remote(&b, &rep);
+            else kr_puts(&rep, "no answer (the remote control channel is not up, or this is not root)\n");
             kr_buf_free(&b);
         }
         sr_head(&rep, "configuration (without the files it includes)");
@@ -1919,6 +1948,15 @@ int main(int argc, char **argv) {
         conf_path = KARIDNS_SYSCONFDIR "/karictl.conf";
     }
 
+    if (strcmp(argv[optind], "remote") == 0) {           /* with karidns-ctrl, on a socket of its own: -s, `admin-socket "PATH";` of karictl.conf, or the default */
+        char *const conf = cli_sock_path || access(conf_path, R_OK) != 0 ? NULL : karictl_read_conf_checked(conf_path);
+        char *const named = extract_socket_from_text(conf, "admin-socket");
+        if (conf) explicit_bzero(conf, strlen(conf));
+        free(conf);
+        const int rc = karictl_remote(cli_sock_path ? cli_sock_path : named ? named : CTRL_ADMIN_SOCKET, g_reply_timeout, argc - optind - 1, argv + optind + 1);
+        free(named);
+        return rc;
+    }
     if (strcmp(argv[optind], "support-report") == 0)     /* [-o FILE] [-c CONFIG] [--names]  (-c here is karidns.conf; the -c before the command is karictl.conf) */
         return karictl_support_report(argv[0], conf_path, cli_sock_path, argc - optind - 1, argv + optind + 1);
 

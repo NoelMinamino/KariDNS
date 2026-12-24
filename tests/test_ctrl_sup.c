@@ -1,0 +1,569 @@
+/*
+ * test_ctrl_sup.c - the manager's side of the remote control channel (src/server/core/dns_ctrl_sup.c) on the real supervisor (dns_child_sup.c).
+ *
+ * The two programs are this binary again, `serve ...` and `--link ...` (argv[0] says which): they write what they were given into a file and end when they are told to.  The test is
+ * the manager and the Backend.  Without root nothing can be started as another user, so the identity of the programs is this user; geteuid(), the accounts and the user change are
+ * replaced.  The hooks in main() of karidns are tests/run_ctrl_supervisor_test.sh.
+ */
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pwd.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "dns_child_sup.h"
+#include "dns_diag.h"
+#include "dns_log.h"
+#include "dns_priv_sandbox.h"
+#include "dns_utils.h"
+
+char g_startup_cwd[PATH_MAX];
+int g_cwd_fd = -1;
+_Atomic int g_dnstap_sock = -1;
+void gc_snapshot_wait_idle(void) {}
+
+static uid_t g_euid;                       /* what the supervisor sees as its own user when it asks whether it is root */
+static struct passwd *f_getpwnam(const char *name);
+static int g_bind_fails, g_pipe_fails;     /* the n-th call from now fails */
+static int f_bind(int fd, const struct sockaddr *a, socklen_t l) { if (g_bind_fails && --g_bind_fails == 0) { errno = EADDRINUSE; return -1; } return bind(fd, a, l); }
+static int f_pipe2(int *p, int fl) { if (g_pipe_fails && --g_pipe_fails == 0) { errno = EMFILE; return -1; } return pipe2(p, fl); }
+static uid_t f_geteuid(void) { return g_euid; }
+#define getpwnam f_getpwnam
+#define geteuid f_geteuid
+#define bind f_bind
+#define pipe2 f_pipe2
+#include "../src/server/core/dns_ctrl_sup.c"
+#undef getpwnam
+#undef geteuid
+#undef bind
+#undef pipe2
+
+static int g_checks, g_fails;
+#define CHECK(c) do { g_checks++; if (!(c)) { g_fails++; printf("  [FAIL] %s:%d: %s\n", __func__, __LINE__, #c); } } while (0)
+
+static struct passwd *f_getpwnam(const char *name) {
+  static struct passwd p;
+  static const struct { const char *n; uid_t u; gid_t g; } T[] = { { "ctl", 70001, 70001 }, { "tx", 70002, 70002 }, { "zero", 0, 5 } };
+  for (size_t i = 0; i < 3; i++) if (strcmp(T[i].n, name) == 0) { p.pw_uid = T[i].u; p.pw_gid = T[i].g; return &p; }
+  return NULL;
+}
+
+/* ==== the programs ==== */
+
+static void kid_note(const char *dir, const char *who, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+static void kid_note(const char *dir, const char *who, const char *fmt, ...) {
+  char p[300], b[2000];
+  va_list ap;
+  snprintf(p, sizeof(p), "%s/%s", dir, who);
+  va_start(ap, fmt);
+  const int n = vsnprintf(b, sizeof(b), fmt, ap);
+  va_end(ap);
+  const int fd = open(p, O_WRONLY | O_CREAT | O_APPEND, 0644);
+  if (fd >= 0) { (void)!write(fd, b, (size_t)n); close(fd); }
+}
+
+/* Both: their arguments and descriptors, then every set that comes.  A file DIR/exit-WHO with a number ends the program with it */
+static int program(int argc, char **argv, const char *dir) {
+  const bool serve = strcmp(argv[1], "serve") == 0;
+  const char *const who = serve ? "serve" : "tx";
+  static ctl_set_rd_t rd;
+  static ctl_set_t s;
+  kid_note(dir, who, "start");
+  for (int i = 1; i < argc; i++) kid_note(dir, who, " %s", argv[i]);
+  kid_note(dir, who, "\nfds");
+  for (int fd = 3; fd < 64; fd++) {
+    cap_rights_t r;
+    if (fcntl(fd, F_GETFD) < 0) continue;
+    cap_rights_get(fd, &r);
+    kid_note(dir, who, " %d:%s%s%s%s%s%s", fd, cap_rights_is_set(&r, CAP_READ) ? "r" : "", cap_rights_is_set(&r, CAP_WRITE) ? "w" : "", cap_rights_is_set(&r, CAP_CONNECT) ? "c" : "", cap_rights_is_set(&r, CAP_ACCEPT) ? "a" : "",
+             cap_rights_is_set(&r, CAP_FCNTL) ? "F" : "", cap_rights_is_set(&r, CAP_GETPEERNAME) ? "n" : "");
+  }
+  kid_note(dir, who, "\nnice %d\n", getpriority(PRIO_PROCESS, 0));
+  signal(SIGPIPE, SIG_IGN);
+  char ex[300];
+  snprintf(ex, sizeof(ex), "%s/exit-%s", dir, who);
+  for (;;) {
+    size_t n;
+    uint8_t *const p = ctl_set_room(&rd, &n);
+    const ssize_t k = read(3, p, n);
+    if (k == 0) return 83;
+    if (k > 0) {
+      const int w = ctl_set_took(&rd, (size_t)k, &s);
+      if (w < 0) return 9;
+      if (w) kid_note(dir, who, "set %u %llu %u %d %u %lld\n", s.ceiling, (unsigned long long)s.rate, s.dgrams, s.allow_set, s.nallow, (long long)dns_mono_ms());
+      continue;
+    }
+    char c;
+    const int pipe_of_partner = serve ? 6 : 4;
+    if (read(pipe_of_partner, &c, 1) == 0) return 83;
+    FILE *const f = fopen(ex, "r");
+    int code = 0;
+    if (f && fscanf(f, "%d", &code) == 1) { fclose(f); unlink(ex); return code; }
+    if (f) fclose(f);
+    usleep(5000);
+  }
+}
+
+/* ==== the manager ==== */
+
+static char g_top[] = "/tmp/ctrl_sup.XXXXXX", g_conf[100], g_self[PATH_MAX], g_prog[2][120];
+static ctrl_sup_t S;
+static server_config_t g_cfg;
+static int g_port[2];
+
+static int free_port(void) {
+  struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+  socklen_t l = sizeof(a);
+  const int fd = socket(AF_INET, SOCK_DGRAM, 0);
+  if (fd < 0 || bind(fd, (struct sockaddr *)&a, l) != 0 || getsockname(fd, (struct sockaddr *)&a, &l) != 0) exit(1);
+  close(fd);
+  return ntohs(a.sin_port);
+}
+
+static void write_conf(const char *listen, const char *more) {
+  FILE *const f = fopen(g_conf, "w");
+  fprintf(f, "options { remote-control { %s user \"ctl\"; tx-user \"tx\"; state-dir \"%s/state\"; admin-socket \"%s/run/a.sock\"; ctrl-path \"%s\"; tx-path \"%s\"; %s }; };\n", listen, g_top, g_top, g_prog[0], g_prog[1], more);
+  fclose(f);
+}
+
+/* the file with other users */
+static void conf_users(const char *user, const char *tx) {
+  FILE *const f = fopen(g_conf, "w");
+  fprintf(f, "options { remote-control { listen-on port %d { 127.0.0.1; }; user \"%s\"; tx-user \"%s\"; state-dir \"%s/state\"; admin-socket \"%s/run/a.sock\"; ctrl-path \"%s\"; tx-path \"%s\"; }; };\n", g_port[0], user, tx, g_top, g_top, g_prog[0],
+          g_prog[1]);
+  fclose(f);
+}
+
+static void conf(const char *more) {
+  char l[200];
+  snprintf(l, sizeof(l), "listen-on port %d { 127.0.0.1; }; listen-on port %d { ::1; };", g_port[0], g_port[1]);
+  write_conf(l, more);
+}
+
+static bool load(void) {
+  server_config_t *const c = child_config_read(g_conf, "[test]");
+  if (!c) return false;
+  g_cfg = *c;
+  free(c);
+  return true;
+}
+
+static char g_said[4000];
+static bool init_with(bool restarted) {
+  static const run_identity_t nobody = { .has_user = true, .uid = 65534, .gid = 65534 };
+  const child_env_t env = { &g_cfg, g_conf, &nobody, NULL, restarted };
+  ctrl_sup_setup(&S);
+  /* (what needs root: the programs run as this user, and the helper does not change it) */
+  S.prog[0].own_drop = true;
+  S.prog[0].lim.nproc = S.prog[1].lim.nproc = (child_limit_t){ .set = true, .v = 1000 };
+  g_said[0] = '\0';
+  return S.g.ops->init(&S.g, &env, g_said, sizeof(g_said));
+}
+
+static const char *notes(const char *who) {
+  static char b[20000];
+  char p[300];
+  snprintf(p, sizeof(p), "%s/%s", g_top, who);
+  const int fd = open(p, O_RDONLY);
+  const ssize_t n = fd >= 0 ? read(fd, b, sizeof(b) - 1) : 0;
+  if (fd >= 0) close(fd);
+  b[n > 0 ? n : 0] = '\0';
+  return b;
+}
+static void forget(const char *who) { char p[300]; snprintf(p, sizeof(p), "%s/%s", g_top, who); unlink(p); }
+
+/* the manager's loop for ms, or until `who` has noted `text` */
+static bool turns(int ms, const char *who, const char *text) {
+  const int64_t end = dns_mono_ms() + ms;
+  for (;;) {
+    int st;
+    pid_t p;
+    while ((p = waitpid(-1, &st, WNOHANG)) > 0) (void)child_sup_exited(p, st);
+    (void)child_sup_tick_all();
+    if (text && strstr(notes(who), text)) return true;
+    if (dns_mono_ms() >= end) return false;
+    const int w = child_sup_wait_ms();
+    usleep(w >= 0 && w < 10 ? (useconds_t)w * 1000 : 10000);
+  }
+}
+
+static int count(const char *in, const char *what) { int n = 0; for (const char *p = in; (p = strstr(p, what)); p++) n++; return n; }
+
+static void refused(void) {
+  printf("[TEST] what refuses the start of the server\n");
+  conf("");
+  CHECK(load());
+  g_euid = 1001;
+  CHECK(!init_with(false) && strstr(g_said, "started as root"));
+  g_euid = 0;
+  static const char *const WHY[] = { "does not exist", "root" };
+  for (int i = 0; i < 2; i++) {
+    server_config_t c = g_cfg;
+    if (i == 0) c.remote.user = (char *)(uintptr_t)"nobody-here";
+    else c.remote.tx_user = (char *)(uintptr_t)"zero";
+    const child_env_t env = { &c, g_conf, NULL, NULL, false };
+    ctrl_sup_setup(&S);
+    CHECK(!S.g.ops->init(&S.g, &env, g_said, sizeof(g_said)) && strstr(g_said, WHY[i]));
+  }
+  free_server_config_fields(&g_cfg);
+  g_euid = geteuid();                      /* from here on the files of this test are those of "root" */
+}
+
+/* h_init() asks geteuid() for two things: is this root, and who owns the files.  Without root the first one is skipped by filling S as it would */
+static void ready_state(bool restarted) {
+  CHECK(load());
+  ctrl_sup_setup(&S);
+  S.prog[0].own_drop = true;
+  S.prog[0].lim.nproc = S.prog[1].lim.nproc = (child_limit_t){ .set = true, .v = 1000 };
+  S.restarted = restarted;
+  S.nsock = g_cfg.remote.listen_count;
+  for (int i = 0; i < S.nsock; i++) S.addr[i] = g_cfg.remote.listen[i];
+  snprintf(S.g.path[0], sizeof(S.g.path[0]), "%s", g_prog[0]);
+  snprintf(S.g.path[1], sizeof(S.g.path[1]), "%s", g_prog[1]);
+  snprintf(S.state_dir, sizeof(S.state_dir), "%s", cfg_ctrl_state_dir(&g_cfg));
+  snprintf(S.admin_socket, sizeof(S.admin_socket), "%s", cfg_ctrl_socket(&g_cfg));
+  snprintf(S.config_path, sizeof(S.config_path), "%s", g_conf);
+  fixed_text(&g_cfg, S.fixed, sizeof(S.fixed));
+  set_from(&S.set, &g_cfg.remote);
+  S.who[1].uid = 70002;
+  S.who[1].gid = 70002;
+  server_name(S.name);
+  S.g.enabled = true;
+}
+
+static void a_start(void) {
+  char e[400] = "", want[300];
+  printf("[TEST] a start: arguments, descriptors and their rights, the first set\n");
+  conf("allow-from { 192.0.2.0/24; }; permissions-ceiling { read; notify; };");
+  g_euid = geteuid();
+  ready_state(false);
+  CHECK(child_sup_register(&S.g));
+  CHECK(child_sup_open_all(e, sizeof(e)));
+  if (e[0]) printf("  %s\n", e);
+  struct stat st;
+  char sock[200];
+  snprintf(sock, sizeof(sock), "%s/run/a.sock", g_top);
+  CHECK(stat(sock, &st) == 0 && S_ISSOCK(st.st_mode) && (st.st_mode & 0777) == 0600);
+  child_sup_start_all();
+  CHECK(turns(5000, "serve", "set ") && turns(5000, "tx", "set "));
+  snprintf(want, sizeof(want), "start serve --link 1 --name %s --state-dir %s/state --addr 127.0.0.1#%d --addr ::1#%d --manager-pid %d\n", S.name, g_top, g_port[0], g_port[1], (int)getpid());
+  CHECK(strstr(notes("serve"), want) != NULL);
+  snprintf(want, sizeof(want), "start --link 1 --socks 46 --uid 70002 --gid 70002 --manager-pid %d\n", (int)getpid());
+  CHECK(strstr(notes("tx"), want) != NULL);
+  /* r w c(onnect) a(ccept) F(cntl) n(ames).  No right to change a flag, and the helper's sockets cannot be read */
+  CHECK(strstr(notes("serve"), "fds 3:r 4:rwa 5:w 6:r 7: 8: 9:rn 10:rn\n") != NULL);
+  CHECK(strstr(notes("tx"), "fds 3:r 4:r 5:w 6:wc 7:wc\n") != NULL);
+  if (!strstr(notes("serve"), "fds 3:r 4:rwa")) printf("%s", notes("serve"));
+  char nice_want[20];
+  const int nice_of_it = getpriority(PRIO_PROCESS, 0) + 10;               /* (the test itself may run under nice(1); 20 is the largest) */
+  snprintf(nice_want, sizeof(nice_want), "nice %d\n", nice_of_it > 20 ? 20 : nice_of_it);
+  CHECK(strstr(notes("serve"), nice_want) && strstr(notes("serve"), "set 17 100000000 20000 1 1 ") && strstr(notes("tx"), "set 17 100000000 20000 1 1 "));
+  CHECK(child_group_running(&S.g));
+}
+
+static void a_reload(void) {
+  printf("[TEST] a reload: the Backend says a number, the manager reads the file\n");
+  g_ctrl_reload_fd = dup(g_ctrl_reload_fd);
+  forget("serve"); forget("tx");
+  conf("allow-from { 192.0.2.0/24; 198.51.100.1; };");
+  ctrl_reload_say();
+  ctrl_reload_say();
+  CHECK(turns(3000, "serve", "set 1 100000000 20000 1 2 ") && turns(1000, "tx", "set 1 100000000 20000 1 2 "));      /* both at once: the rate is the same */
+  /* nothing has changed: nothing is sent */
+  forget("serve"); forget("tx");
+  ctrl_reload_say();
+  CHECK(!turns(1300, "serve", "set "));
+  /* a higher rate: the helper first, the other one a second later; the new allow-from does not wait */
+  conf("allow-from { 192.0.2.7; }; bulk-rate-limit 1G;");
+  ctrl_reload_say();
+  CHECK(turns(3000, "tx", "set 1 1000000000 156250 1 1 "));
+  CHECK(turns(300, "serve", "set 1 100000000 20000 1 1 ") && !strstr(notes("serve"), "set 1 1000000000"));
+  CHECK(turns(3000, "serve", "set 1 1000000000 156250 1 1 "));
+  long long t = 0, u = 0;
+  CHECK(sscanf(strstr(notes("tx"), "set 1 1000000000"), "set %*u %*u %*u %*d %*u %lld", &t) == 1 && sscanf(strstr(notes("serve"), "set 1 1000000000"), "set %*u %*u %*u %*d %*u %lld", &u) == 1 && u - t >= 900);
+  /* a lower one: the other way round */
+  forget("serve"); forget("tx");
+  conf("allow-from { 192.0.2.7; }; bulk-rate-limit 10M;");
+  ctrl_reload_say();
+  CHECK(turns(3000, "serve", "set 1 10000000 20000 1 1 ") && turns(300, "tx", "set 1 1000000000 156250 1 1 ") && !strstr(notes("tx"), "set 1 10000000 ") && turns(3000, "tx", "set 1 10000000 20000 1 1 "));
+  /* a file that does not parse, the block gone, a user changed: what is in force stays */
+  forget("serve"); forget("tx");
+  conf("allow-from { nonsense; };");
+  ctrl_reload_say();
+  CHECK(!turns(1300, "serve", "set "));
+  FILE *const f = fopen(g_conf, "w");
+  fprintf(f, "options { };\n");
+  fclose(f);
+  ctrl_reload_say();
+  CHECK(!turns(1300, "serve", "set "));
+  char l[100];
+  snprintf(l, sizeof(l), "listen-on port %d { 127.0.0.1; };", g_port[0]);
+  write_conf(l, "allow-from { 192.0.2.7; }; bulk-rate-limit 10M;");
+  ctrl_reload_say();
+  CHECK(!turns(1300, "serve", "set ") && S.nsock == 2 && child_group_running(&S.g));
+}
+
+static void end_with(const char *who, int code) {
+  char p[300];
+  snprintf(p, sizeof(p), "%s/exit-%s", g_top, who);
+  FILE *const f = fopen(p, "w");
+  fprintf(f, "%d\n", code);
+  fclose(f);
+}
+
+/* two starts of both programs are in the notes, or more */
+static bool started_again(int ms) {
+  const unsigned long n = S.g.starts;
+  const int64_t end = dns_mono_ms() + ms;
+  while (S.g.starts == n && dns_mono_ms() < end) turns(20, NULL, NULL);
+  return S.g.starts > n && turns(3000, "serve", "set ") && turns(3000, "tx", "set ");
+}
+
+static void ends(void) {
+  printf("[TEST] both end when one does, and start again together, with the set that is in force\n");
+  for (int i = 0; i < 2; i++) {
+    const pid_t a = S.g.p[0].pid, b = S.g.p[1].pid;
+    forget("serve"); forget("tx");
+    S.g.backoff_s = 1;
+    end_with(i ? "tx" : "serve", i ? 1 : 80);
+    CHECK(started_again(8000) && S.g.p[0].pid != a && S.g.p[1].pid != b && kill(a, 0) != 0 && kill(b, 0) != 0);
+    CHECK(count(notes("serve"), "start ") == 1 && count(notes("tx"), "start ") == 1 && strstr(notes("serve"), "set 1 10000000 20000 1 1 "));
+  }
+  printf("[TEST] a socket that was connected, or lost its address, is replaced\n");
+  const struct sockaddr none = { .sa_family = AF_UNSPEC };
+  struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(9), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+  struct sockaddr_in6 to6 = { .sin6_family = AF_INET6, .sin6_port = htons(9), .sin6_addr = IN6ADDR_LOOPBACK_INIT };
+  for (int i = 0; i < 4; i++) {            /* (from the second one on the socket that is replaced has SO_REUSEPORT itself) */
+    const int k = i == 3;
+    CHECK(connect(S.udp[k], k ? (struct sockaddr *)&to6 : (struct sockaddr *)&to, k ? sizeof(to6) : sizeof(to)) == 0);
+    if (i == 1) (void)connect(S.udp[k], &none, sizeof(none));
+    CHECK(!udp_sound(S.udp[k], &S.addr[k]) && udp_sound(S.udp[1 - k], &S.addr[1 - k]));
+    S.g.backoff_s = 1;
+    end_with("serve", CTL_EXIT_SOCKET);
+    CHECK(started_again(8000) && udp_sound(S.udp[k], &S.addr[k]));
+    /* and it is the one that receives */
+    const int c = socket(k ? AF_INET6 : AF_INET, SOCK_DGRAM, 0);
+    char b[8] = "";
+    to.sin_port = htons((uint16_t)g_port[0]);
+    to6.sin6_port = htons((uint16_t)g_port[1]);
+    CHECK(sendto(c, "hello", 5, 0, k ? (struct sockaddr *)&to6 : (struct sockaddr *)&to, k ? sizeof(to6) : sizeof(to)) == 5);
+    usleep(100000);
+    CHECK(recv(S.udp[k], b, sizeof(b), MSG_DONTWAIT) == 5);
+    to.sin_port = htons(9);
+    to6.sin6_port = htons(9);
+    close(c);
+  }
+  printf("[TEST] a port that another program has taken: tried again, never another address\n");
+  CHECK(connect(S.udp[0], (struct sockaddr *)&to, sizeof(to)) == 0);
+  S.g.backoff_s = 1;
+  g_bind_fails = 1;
+  forget("serve");
+  const unsigned long n = S.g.starts;
+  end_with("serve", CTL_EXIT_SOCKET);
+  CHECK(started_again(10000) && S.g.starts == n + 1 && g_bind_fails == 0 && udp_sound(S.udp[0], &S.addr[0]));
+  printf("[TEST] no descriptors for the pipes: tried again\n");
+  for (int i = 1; i <= 4; i++) {
+    S.g.backoff_s = 1;
+    g_pipe_fails = i;
+    end_with("tx", 1);
+    CHECK(started_again(10000) && g_pipe_fails == 0);
+  }
+}
+
+static bool is_open(int fd) { return fcntl(fd, F_GETFD) >= 0; }
+
+static void other_processes(void) {
+  printf("[TEST] what the other processes of the server keep\n");
+  static const child_role_t ROLE[] = { CHILD_ROLE_BACKEND, CHILD_ROLE_ROUTER, CHILD_ROLE_BROKER };
+  for (int i = 0; i < 3; i++) {
+    fflush(NULL);
+    const pid_t p = fork();
+    if (p == 0) {
+      const int mine[] = { S.udp[0], S.udp[1], S.admin_fd, S.req_fd, S.null_fd, S.feed[0].fd, S.feed[1].fd }, say = g_ctrl_reload_fd;
+      int rc = 0;
+      for (size_t k = 0; k < 7; k++) rc |= !is_open(mine[k]);
+      S.g.ops->close_in_child(&S.g, ROLE[i]);
+      for (size_t k = 0; k < 7; k++) rc |= is_open(mine[k]);
+      rc |= is_open(say) != (ROLE[i] == CHILD_ROLE_BACKEND);
+      _exit(rc);
+    }
+    int st;
+    CHECK(waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+  }
+  /* the Backend closes its end: the manager does not turn round and round */
+  close_fd(&g_ctrl_reload_fd);
+}
+
+static void the_end(void) {
+  printf("[TEST] the end of the server\n");
+  child_sup_signal_all(SIGTERM);
+  int st;
+  for (int i = 0; i < 300 && !child_sup_all_gone(); i++) {
+    const pid_t p = waitpid(-1, &st, WNOHANG);
+    if (p > 0) (void)child_sup_collected(p);
+    usleep(10000);
+  }
+  CHECK(child_sup_all_gone());
+  S.g.ops->close_in_child(&S.g, CHILD_ROLE_ROUTER);
+}
+
+static void admin_socket(void) {
+  char e[400], path[200], dir[200];
+  struct stat st;
+  printf("[TEST] the admin socket: what is there already\n");
+  snprintf(dir, sizeof(dir), "%s/run", g_top);
+  snprintf(path, sizeof(path), "%s/a.sock", dir);
+  g_euid = geteuid();
+  CHECK(stat(path, &st) == 0);             /* the server above is gone and its file is not */
+  const int a = admin_open(path, e, sizeof(e));
+  CHECK(a >= 0);
+  CHECK(admin_open(path, e, sizeof(e)) == -1 && strstr(e, "in use by another server") && stat(path, &st) == 0);
+  close(a);
+  unlink(path);
+  const int f = open(path, O_WRONLY | O_CREAT, 0600);
+  close(f);
+  CHECK(admin_open(path, e, sizeof(e)) == -1 && strstr(e, "not a socket of an earlier start") && unlink(path) == 0);
+  CHECK(chmod(dir, 0777) == 0 && admin_open(path, e, sizeof(e)) == -1 && strstr(e, "must not be writable by others") && chmod(dir, 0755) == 0);
+  g_euid = 12345;
+  CHECK(admin_open(path, e, sizeof(e)) == -1 && strstr(e, "must belong to root"));
+  g_euid = geteuid();
+  char l[230];
+  snprintf(l, sizeof(l), "%s/link", g_top);
+  CHECK(symlink(dir, l) == 0);
+  snprintf(path, sizeof(path), "%s/link/a.sock", g_top);
+  CHECK(admin_open(path, e, sizeof(e)) == -1 && strstr(e, "cannot open the directory") && unlink(l) == 0);
+  snprintf(path, sizeof(path), "%s/new/a.sock", g_top);
+  const int n = admin_open(path, e, sizeof(e));      /* a directory that is missing is made */
+  CHECK(n >= 0);
+  close(n);
+  snprintf(path, sizeof(path), "%s/no/such/a.sock", g_top);
+  CHECK(admin_open(path, e, sizeof(e)) == -1 && strstr(e, "cannot make the directory"));
+  g_bind_fails = 0;
+  for (int code = 60; code < 90; code++) CHECK((exit_text(code) != NULL) == (code == 64 || (code >= 78 && code <= 83)));
+}
+
+/* h_init() as root would run it: only up to what needs root */
+static void init_checks(void) {
+  char e[400];
+  printf("[TEST] the checks before the start\n");
+  conf("");
+  CHECK(load());
+  static const run_identity_t same = { .has_user = true, .uid = 70001, .gid = 1 }, other = { .has_user = true, .uid = 65534, .gid = 65534 };
+  child_env_t env = { &g_cfg, g_conf, &same, NULL, false };
+  g_euid = 0;
+  ctrl_sup_setup(&S);
+  CHECK(!S.g.ops->init(&S.g, &env, e, sizeof(e)) && strstr(e, "karidns runs as"));
+  env.run_id = &other;
+  env.loader_id = &same;
+  ctrl_sup_setup(&S);
+  CHECK(!S.g.ops->init(&S.g, &env, e, sizeof(e)) && strstr(e, "database loader"));
+  env.loader_id = NULL;
+  ctrl_sup_setup(&S);
+  env.restarted = true;                    /* after a crash the server comes up whatever is wrong here */
+  CHECK(S.g.ops->init(&S.g, &env, e, sizeof(e)) && S.g.enabled && S.g.id[0]->uid == 70001 && S.g.id[1] == NULL && S.who[1].uid == 70002);
+  g_bind_fails = 1;
+  CHECK(S.g.ops->open(&S.g, e, sizeof(e)) && S.udp[0] == -1);
+  S.g.ops->close_in_child(&S.g, CHILD_ROLE_ROUTER);
+  g_pipe_fails = 1;
+  CHECK(S.g.ops->open(&S.g, e, sizeof(e)) && S.req_fd == -1);
+  S.g.ops->close_in_child(&S.g, CHILD_ROLE_ROUTER);
+  /* ... also when a user is not one: the pair is not started, and the reason is said each time, until the account is there or the file names another one */
+  child_start_t st[2];
+  server_config_t wrong = g_cfg;
+  wrong.remote.user = (char *)(uintptr_t)"nobody-here";
+  const child_env_t after = { &wrong, g_conf, &other, NULL, true }, first = { &wrong, g_conf, &other, NULL, false };
+  ctrl_sup_setup(&S);
+  CHECK(!S.g.ops->init(&S.g, &first, e, sizeof(e)) && strstr(e, "does not exist"));
+  ctrl_sup_setup(&S);
+  CHECK(S.g.ops->init(&S.g, &after, e, sizeof(e)) && S.g.enabled && S.no_users && !S.who[0].present);
+  conf_users("nobody-here", "tx");
+  memset(st, 0, sizeof(st));
+  CHECK(!S.g.ops->prepare(&S.g, st, e, sizeof(e)) && strstr(e, "user 'nobody-here' does not exist") && S.no_users);
+  conf_users("ctl", "tx");
+  g_bind_fails = 1;                        /* (it goes on to the sockets now, and that is far enough here) */
+  CHECK(!S.g.ops->prepare(&S.g, st, e, sizeof(e)) && strstr(e, "cannot bind") && !S.no_users && S.id.uid == 70001 && S.g.id[0]->uid == 70001 && S.who[1].uid == 70002);
+  S.g.ops->close_in_child(&S.g, CHILD_ROLE_ROUTER);
+  /* not started as root any more: DNS comes up, and the pair says why it does not */
+  g_euid = 1001;
+  ctrl_sup_setup(&S);
+  CHECK(S.g.ops->init(&S.g, &env, e, sizeof(e)) && S.g.enabled && !S.g.ops->prepare(&S.g, st, e, sizeof(e)) && strstr(e, "started as root"));
+  g_euid = 0;
+  S.g.ops->close_in_child(&S.g, CHILD_ROLE_ROUTER);
+  env.restarted = false;
+  if (geteuid() == 0) {                    /* (the programs and the directory have to belong to root) */
+    ctrl_sup_setup(&S);
+    CHECK(S.g.ops->init(&S.g, &env, e, sizeof(e)));
+    g_bind_fails = 2;
+    ctrl_sup_setup(&S);
+    CHECK(!S.g.ops->init(&S.g, &env, e, sizeof(e)) && strstr(e, "cannot bind UDP ::1"));
+    g_bind_fails = 1;
+    ctrl_sup_setup(&S);
+    S.g.enabled = true;
+    S.nsock = 1;
+    S.addr[0] = g_cfg.remote.listen[0];
+    CHECK(!S.g.ops->open(&S.g, e, sizeof(e)) && strstr(e, "cannot bind UDP"));
+    S.g.ops->close_in_child(&S.g, CHILD_ROLE_ROUTER);
+  } else {
+    ctrl_sup_setup(&S);
+    CHECK(!S.g.ops->init(&S.g, &env, e, sizeof(e)));
+  }
+  free_server_config_fields(&g_cfg);
+}
+
+int main(int argc, char **argv) {
+  if (argc > 1 && (strcmp(argv[1], "serve") == 0 || strcmp(argv[1], "--link") == 0)) {
+    /* the directory of the notes is that of the program: the environment is empty.  argv[0] is only a name, so it stands in the arguments or beside the copy that runs */
+    char dir[300] = "";
+    for (int i = 1; i + 1 < argc; i++) if (strcmp(argv[i], "--state-dir") == 0) snprintf(dir, sizeof(dir), "%.*s", (int)(strlen(argv[i + 1]) - 6), argv[i + 1]);
+    if (!dir[0]) {                         /* the helper: its manager's directory, by the number of the manager */
+      for (int i = 1; i + 1 < argc; i++) {
+        if (strcmp(argv[i], "--manager-pid") != 0) continue;
+        char p[100];
+        snprintf(p, sizeof(p), "/tmp/ctrl_sup.%s", argv[i + 1]);
+        const ssize_t n = readlink(p, dir, sizeof(dir) - 1);
+        dir[n > 0 ? n : 0] = '\0';
+      }
+    }
+    return program(argc, argv, dir);
+  }
+  printf("Running tests of the manager's side of the remote control channel...\n");
+  signal(SIGPIPE, SIG_IGN);
+  g_port[0] = free_port();
+  g_port[1] = free_port();
+  char p[300], l[100];
+  if (!mkdtemp(g_top) || !realpath(argv[0], g_self)) return 1;
+  chmod(g_top, 0755);
+  snprintf(l, sizeof(l), "/tmp/ctrl_sup.%d", (int)getpid());
+  unlink(l);
+  if (symlink(g_top, l) != 0) return 1;
+  snprintf(g_conf, sizeof(g_conf), "%s/k.conf", g_top);
+  snprintf(p, sizeof(p), "%s/run", g_top);
+  mkdir(p, 0755);
+  for (int i = 0; i < 2; i++) {
+    snprintf(g_prog[i], sizeof(g_prog[i]), "%s/%s", g_top, i ? "karidns-ctrl-tx" : "karidns-ctrl");
+    snprintf(p, sizeof(p), "cp %s %s && chmod 755 %s", g_self, g_prog[i], g_prog[i]);
+    if (system(p) != 0) return 1;
+  }
+  refused();
+  init_checks();
+  a_start();
+  a_reload();
+  ends();
+  other_processes();
+  the_end();
+  free_server_config_fields(&g_cfg);
+  admin_socket();
+  snprintf(p, sizeof(p), "rm -rf %s %s", g_top, l);
+  if (system(p) != 0) g_fails++;
+  printf("[*] %d checks, %d failed\n", g_checks, g_fails);
+  printf(g_fails ? "[FAIL] ctrl_sup\n" : "[PASS] ctrl_sup\n");
+  return g_fails != 0;
+}
