@@ -293,6 +293,8 @@ pairs_stop() {      # (the last queries have had their second: the loads have en
     PAIRS_PIDS=""
 }
 loss_report() {
+    # (tcpdump sees a packet of lo0 before the netisr queue, which drops what does not fit: a query with no answer in the capture, or one answered in it and
+    # lost by the client, with QDrops / intr_queue_drops grown in the same seconds (the samples) and no drop of the server, was lost by the host)
     echo "  queries without an answer within 1 s (tcpdump on lo0):"
     if [ -s "$T/pairs.out" ]; then sed 's/^/    /' "$T/pairs.out"; else echo "    (no capture)"; fi
     grep -i 'packets' "$T/pairs.err" 2>/dev/null | sed 's/^/    tcpdump: /'
