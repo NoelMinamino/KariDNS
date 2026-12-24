@@ -214,6 +214,23 @@ jobs:
             pkg delete -y karidns-webadmin karidns-tools
             echo "::endgroup::"
 
+            echo "::group::🧪 [Remote control] build and install karidns-ctrl on ${{ matrix.release }}"
+            # Last, because FreeBSD 14 gets the package openssl for it (3.5: its base system has 3.0, without ML-KEM and ML-DSA), and nothing else may link that one.
+            # build_ctrl_pkg.sh checks which libcrypto is loaded and runs the self-test
+            case "${{ matrix.release }}" in
+              14*) sh .github/scripts/pkg-install.sh security/openssl; sh packaging/freebsd/build_ctrl_pkg.sh --openssl /usr/local "$TAG_VER" ./dist-db ;;
+              *) sh packaging/freebsd/build_ctrl_pkg.sh "$TAG_VER" ./dist-db ;;
+            esac
+            pkg add dist-db/karidns-ctrl-[0-9]*.pkg
+            pkg info -d karidns-ctrl
+            /usr/local/bin/karidns-ctrl --self-test
+            pw usershow karidns-ctrl > /dev/null
+            pw usershow karidns-ctrl-tx > /dev/null
+            [ "$(stat -f '%Su %Lp' /var/db/karidns/ctrl)" = "karidns-ctrl 700" ]
+            pkg delete -y karidns-ctrl
+            test -d /var/db/karidns/ctrl
+            echo "::endgroup::"
+
       - name: Upload FreeBSD ${{ matrix.release }} Database Package Artifacts
         uses: actions/upload-artifact@v7
         with:

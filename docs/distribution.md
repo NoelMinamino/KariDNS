@@ -77,6 +77,7 @@ The packages are staged with `make install` (docs/building.md "INSTALLING") and 
 - **Manuals:**
   - `/usr/local/share/doc/karidns/` (`karidns.md`, `karictl.md`, `karicheck.md`, `karidns-tapstat.md`, `dnsqps.md`, `dnsherd.md`, `dag.md`, `dag_replay.md`)
 - **Created by the package** (not in its file list): the user and group `karidns` and the directories `/var/run/karidns` and `/var/log/named` (§2.4), and `/var/db/karidns` (made root:wheel, 0755 when it does not exist; an existing one is never changed, its owner and mode are the operator's: a SQLite3 database in it may need a directory the service and the loader can write, `docs/karidns-webadmin.md`; `/var/run/karidns` is root:wheel 0755 at every install and every start of the rc script). With `pkg -r DIR` the scripts of the packages work in DIR: `pw -R DIR` makes the user and group there, the directories are made below DIR and the programs they need (`karidns-zone`, `karicheck`) are looked for there, not on the host. The last one is what makes **the zone store** work by default: with a `database { }` block and no `store` option the server keeps a copy of the zone images of the database in `/var/db/karidns/store` (made by the server at the first start, mode 0700, owned by the user it runs as; the start logs a NOTICE that names it; a binary installed without the package, started as root, makes `/var/db/karidns` itself, root 0755). It takes about as much disk as the zones take in memory (the compact images, a kilobyte or so for a small zone) plus about 150 bytes of tables and indexes per zone and a journal of at most 100 MiB (400 MiB while the first fill of a large database runs; see `store.journal.boost` in `karictl.md`); `karictl store` shows the figures. `store none;` in the `database { }` block turns it off, `store "<directory>";` puts it elsewhere (`karidns.md`, "The zone store"). `make install` makes `/var/db/karidns` too (`VARDB`); `pkg delete` and `make uninstall` leave it, as the database files may be in it.
+- **Not in these packages:** `karidns-ctrl` and `karidns-ctrl-tx`, the remote control channel. They are the package `karidns-ctrl` (§2.9).
 - **Database packages only** (§2.5):
   - `/usr/local/libexec/karidns-dbloader` (the database loader, root:wheel, 0555)
   - `/usr/local/bin/karidns-zone` (the zone importer and exporter, with the same drivers, root:wheel, 0555)
@@ -183,6 +184,17 @@ So with files: `pkg add` the 0.7 database package first, then the signer (and th
 | WebAdmin alone (a remote PostgreSQL, or `mode = stateless`) | `karidns-tools`, `karidns-webadmin` |
 
 ---
+
+### 2.9 The remote control package
+
+`karidns-ctrl` (0.8, optional): `/usr/local/bin/karidns-ctrl` and `/usr/local/libexec/karidns-ctrl-tx` with the manual page and the manual ([karidns-ctrl.md](karidns-ctrl.md)). It is needed on a server that is to be controlled from other hosts (a `remote-control` block in `karidns.conf`), and on a FreeBSD host that controls one. It depends on no other package of KariDNS.
+
+- It creates the users `karidns-ctrl` and `karidns-ctrl-tx`, each with a group of its own (no password, no login shell, no home), and `/var/db/karidns/ctrl` (mode 0700, of `karidns-ctrl`) when it does not exist. Removing the package leaves all of this: the directory has the key of the server and the list of its peers.
+- There is no service: `karidns` starts the two programs. After an update of either package update the other one too, and restart `karidns`.
+- **OpenSSL 3.5 or later.** On FreeBSD 15 the program uses the one of the base system. FreeBSD 14 has 3.0 there: the package for 14 depends on the port `security/openssl` (3.5), and only `karidns-ctrl` uses it; the server stays with the base system.
+- To build it: `packaging/freebsd/build_ctrl_pkg.sh`, on FreeBSD 14 with `--openssl /usr/local`.
+
+**Linux.** The client commands build and run on Linux (`make karidns-ctrl`), but no package is made for it in this version. They need OpenSSL 3.5 as well: Debian 13 and Ubuntu 26.04 have it, Ubuntu 24.04 has 3.0. There, build an OpenSSL 3.5 of your own and `make CTRL_OPENSSL=PREFIX karidns-ctrl`.
 
 ## 3. Linux Installation (`dag`)
 

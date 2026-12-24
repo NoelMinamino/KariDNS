@@ -526,7 +526,7 @@ sysrc karidns_webadmin_enable=YES
 service karidns_webadmin start
 ```
 
-Sign in with the operator file, the password and a code; the browser keeps the operator file. Add a server with its address (`192.0.2.1:8530` or `[2001:db8::1]:8530`, no name) and its whole public key; compare the fingerprint in the list with what the server shows. Asking the servers needs the program `karidns-ctrl` (setting `karidns-ctrl`) with the key pair of this host in `ctrl-state-dir`; without them `configtest` warns, and the page can only keep lists.
+Sign in with the operator file, the password and a code; the browser keeps the operator file. Add a server with its address (`192.0.2.1:954` or `[2001:db8::1]:954`, no name) and its whole public key; compare the fingerprint in the list with what the server shows. Asking the servers needs the program `karidns-ctrl` (setting `karidns-ctrl`) with the key pair of this host in `ctrl-state-dir`; without them `configtest` warns, and the page can only keep lists.
 
 - **Back up the list by exporting it** (`*.karidns-fleet`), and keep it away from the backup of `seal.key`: together they are the list in clear. A browser that clears its data has lost the list.
 - **"Outcome unknown"** after an action means that the server may have done it. Look at its state before you run it again; the service does not repeat it.
