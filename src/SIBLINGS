@@ -531,3 +531,5 @@ tests/test_tls_proxy.c
 tests/test_tls_msg.c
 tests/run_dot_test.sh
 tests/run_dot_load_test.sh
+tests/run_dot_hostile_test.sh
+tests/tls_hostile.c
