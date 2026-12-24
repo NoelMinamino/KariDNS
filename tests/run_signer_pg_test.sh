@@ -198,17 +198,20 @@ sg_eq "...within 15 s of the change ($((t1 - t0)) s)" "$([ $((t1 - t0)) -le 15 ]
 # --- P2: one zone, one instance (advisory lock) -----------------------------------------------------------------------------------------------
 echo "== P2: a zone that another instance holds is left alone"
 exid=$(sg_domain_id ex.test)
-( printf "SELECT pg_advisory_lock(hashtextextended('karidns-signer:public:%s', 0));\nSELECT pg_sleep(40);\n" "$exid" | psql -X -q -At "$PGC" > /dev/null 2>&1 ) &
+# (the signer takes advisory locks of its own, one per zone it signs, at any moment (twinfast.test and fast.test are due every few seconds): only the
+# session of this test, named by its application_name, is counted and ended)
+MINE="FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE l.locktype = 'advisory' AND l.granted AND a.datname = current_database() AND a.application_name = 'karidns-test-locker'"
+( printf "SELECT pg_advisory_lock(hashtextextended('karidns-signer:public:%s', 0));\nSELECT pg_sleep(40);\n" "$exid" | psql -X -q -At "$PGC application_name=karidns-test-locker" > /dev/null 2>&1 ) &
 LOCKER=$!
-sleep 2
-sg_eq "the lock is held by another session" "$(dbq "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted")" 1
+sg_quiet_wait 30 '[ "$(dbq "SELECT count(*) $MINE")" = 1 ]'
+sg_eq "the lock is held by another session" "$(dbq "SELECT count(*) $MINE")" 1
 s0=$(sg_state ex.test signed_serial)
 printf '$ORIGIN ex.test.\n$TTL 300\nlocked IN A 192.0.2.112\n' > "$T/z/locked.part"; chmod 644 "$T/z/locked.part"
 sg_import ex.test "$T/z/locked.part" --mode merge
 sleep 9
 sg_eq "ex.test: not signed while the other instance holds the lock" "$(sg_state ex.test signed_serial)" "$s0"
 # end the session that holds the lock; the signer takes the zone when its 30 s wait is over
-dbq "SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND granted" > /dev/null
+dbq "SELECT pg_terminate_backend(l.pid) $MINE" > /dev/null
 wait "$LOCKER" 2>/dev/null
 sg_wait 70 "ex.test: signed once the lock is gone" '[ "$(sg_state ex.test signed_serial)" != "'"$s0"'" ]'
 sg_verify ex.test
