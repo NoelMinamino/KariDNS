@@ -467,7 +467,9 @@ static void test_query_log_max_qps_and_circuit_breaker(void) {
         write_query_log(&worker, &cli_sin, sizeof(cli_sin), "trip.example.", 1, 1, false, false, IPPROTO_UDP, 50000);
     }
     assert(atomic_load_explicit(&g_qlog_circuit_broken, memory_order_relaxed) == true);
-    assert(atomic_load_explicit(&worker.qlog_ring.dropped_count, memory_order_relaxed) > 0);
+    /* 12 of the 18 are in the ring; the one that opened the breaker and the five after it are counted, each once */
+    assert(atomic_load_explicit(&worker.qlog_ring.head, memory_order_relaxed) == 12);
+    assert(atomic_load_explicit(&worker.qlog_ring.dropped_count, memory_order_relaxed) == 6);
 
     // Once broken, subsequent calls must skip immediately
     uint32_t head_before = atomic_load_explicit(&worker.qlog_ring.head, memory_order_relaxed);
@@ -8962,6 +8964,117 @@ static void test_response_log_ring_buffer_overflow(void) {
     printf("  -> Response log ring buffer overflow passed.\n");
 }
 
+/* the sum of the numbers between `before` and `after` in the lines of a file */
+static unsigned long test_file_sum(const char *path, const char *before, const char *after) {
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char line[2048];
+    unsigned long sum = 0;
+    while (fgets(line, sizeof(line), f)) {
+        char *p = strstr(line, before), *e;
+        if (!p) continue;
+        unsigned long n = strtoul(p + strlen(before), &e, 10);
+        if (strncmp(e, after, strlen(after)) == 0) sum += n;
+    }
+    fclose(f);
+    return sum;
+}
+
+void qlog_report_dropped(bool over_too);
+void resp_log_report_dropped(void);
+
+static void *resp_drop_thread(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 1000; i++) submit_response_log(LOG_ACT_SENT, "192.0.2.1", 12345, "full.example.", 1, 1, 0, false, false);
+    return NULL;
+}
+
+/* every query that the query log is missing is counted once: while it is suspended too, and those over the limit apart; and the lines say the numbers */
+static void test_query_log_dropped_count(void) {
+    printf("[TEST] Server Core: the queries that are missing in the query log...\n");
+    char path[256];
+    snprintf(path, sizeof(path), "/tmp/karidns_test_qlog_dropped_%ld_%ld.log", (long)getpid(), (long)time(NULL));
+    unlink(path);
+    log_runtime_t *rt = test_install_file_runtime(LOGC_GENERAL, "g", path, false);
+    static worker_ctx_t w[2];
+    memset(w, 0, sizeof(w));
+    for (int i = 0; i < 2; i++) {
+        w[i].qlog_ring.size = 1024;
+        w[i].qlog_ring.mask = 1023;
+        w[i].qlog_ring.events = calloc(1024, sizeof(qlog_event_t));
+        assert(w[i].qlog_ring.events);
+    }
+    atomic_store(&g_worker_ctxs, w);
+    atomic_store(&g_worker_count, 2);
+    atomic_store(&g_qlog_circuit_broken, false);
+    qlog_report_dropped(true);                                         /* (what earlier tests left) */
+    struct sockaddr_in a = { .sin_family = AF_INET };
+    #define ASK(c, qps) do { if (!qlog_suspended((c), (qps))) write_query_log((c), &a, sizeof(a), "q.example.", 1, 1, false, false, IPPROTO_UDP, (qps)); } while (0)
+    #define N(c, f) ((unsigned long)atomic_load(&(c)->qlog_ring.f))
+
+    /* a ring runs full: 819 records, the 820th query opens the breaker, and the log is suspended for both workers */
+    for (int i = 0; i < 5000; i++) ASK(&w[0], 100000000);
+    assert(atomic_load(&g_qlog_circuit_broken) && N(&w[0], head) == 819 && N(&w[0], dropped_count) == 5000 - 819);
+    for (int i = 0; i < 700; i++) ASK(&w[1], 100000000);
+    for (int i = 0; i < 300; i++) write_query_log(&w[1], &a, sizeof(a), "q.example.", 1, 1, false, false, IPPROTO_TCP, 100000000);   /* (a caller that did not ask first) */
+    assert(N(&w[1], head) == 0 && N(&w[1], dropped_count) == 1000 && N(&w[0], over_limit) == 0 && N(&w[1], over_limit) == 0);
+
+    /* suspended with a limit of 5 for each worker: what the limit would have left out is not a drop.  (Some seconds may begin meanwhile) */
+    time_t t0 = time(NULL);
+    w[1].log_emitted_this_sec = 0;
+    for (int i = 0; i < 2000; i++) ASK(&w[1], 10);
+    unsigned long d = N(&w[1], dropped_count) - 1000, most = 5 * (unsigned long)(time(NULL) - t0 + 2);
+    assert(d >= 5 && d <= most && d + N(&w[1], over_limit) == 2000);
+
+    /* and not suspended: in the ring, or over the limit */
+    atomic_store(&g_qlog_circuit_broken, false);
+    unsigned long o0 = N(&w[1], over_limit);
+    t0 = time(NULL);
+    for (int i = 0; i < 300; i++) ASK(&w[1], 10);
+    most = 5 * (unsigned long)(time(NULL) - t0 + 2);
+    assert(N(&w[1], head) <= most && N(&w[1], head) + N(&w[1], over_limit) - o0 == 300 && N(&w[1], dropped_count) == 1000 + d);
+
+    /* the lines: each number once, and nothing when there is nothing new */
+    qlog_report_dropped(false);
+    assert(test_file_sum(path, "[QueryLog] Dropped ", " queries due to ring buffer overflow") == 5000 - 819 + 1000 + d && !test_file_has(path, "over the limit"));
+    qlog_report_dropped(true);
+    qlog_report_dropped(true);
+    assert(test_file_sum(path, "[QueryLog] Dropped ", " queries due to ring buffer overflow") == 5000 - 819 + 1000 + d);
+    assert(test_file_sum(path, "[QueryLog] ", " queries not logged: over the limit") == N(&w[1], over_limit));
+
+    atomic_store(&g_worker_ctxs, NULL);
+    atomic_store(&g_worker_count, 0);
+    qlog_report_dropped(true);                                         /* (no workers: nothing) */
+    for (int i = 0; i < 2; i++) free(w[i].qlog_ring.events);
+
+    /* the response log: a full ring, two threads */
+    server_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.logging.responses_enabled = true;
+    atomic_store_explicit(&g_config_db.active, &cfg, memory_order_release);
+    resp_log_report_dropped();
+    unsigned long r0 = test_file_sum(path, "[ResponseLog] Dropped ", " responses due to ring buffer overflow");
+    atomic_store(&g_resp_log_head, 0);
+    atomic_store(&g_resp_log_tail, RESP_LOG_RING_SIZE);
+    pthread_t th[2];
+    for (int i = 0; i < 2; i++) assert(pthread_create(&th[i], NULL, resp_drop_thread, NULL) == 0);
+    for (int i = 0; i < 2; i++) pthread_join(th[i], NULL);
+    atomic_store(&g_resp_log_tail, 0);
+    atomic_store(&g_resp_log_ring[0].ready, true);                     /* (a slot that the logger has not given back) */
+    resp_drop_thread(NULL);
+    atomic_store(&g_resp_log_ring[0].ready, false);
+    assert(atomic_load(&g_resp_log_tail) == 0);
+    resp_log_report_dropped();
+    resp_log_report_dropped();
+    assert(test_file_sum(path, "[ResponseLog] Dropped ", " responses due to ring buffer overflow") - r0 == 3000);
+    atomic_store_explicit(&g_config_db.active, NULL, memory_order_release);
+    #undef ASK
+    #undef N
+    test_retire_runtime(rt);
+    unlink(path);
+    printf("  -> passed.\n");
+}
+
 static void test_query_log_circuit_breaker(void) {
     printf("[TEST] Server Core: Query log circuit breaker trip and recovery...\n");
     atomic_store_explicit(&g_qlog_circuit_broken, true, memory_order_relaxed);
@@ -12154,6 +12267,7 @@ int main(void) {
     test_tcp_client_high_watermark_tracking();
     test_response_log_ring_buffer_overflow();
     test_query_log_circuit_breaker();
+    test_query_log_dropped_count();
     test_worker_ipc_message_dispatch();
     test_server_privilege_drop_guards();
     test_setup_ipc_tables_edge_cases();

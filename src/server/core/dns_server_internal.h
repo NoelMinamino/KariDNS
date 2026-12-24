@@ -317,7 +317,8 @@ typedef struct {
     uint32_t mask;
     alignas(64) _Atomic uint32_t head;
     alignas(64) _Atomic uint32_t tail;
-    alignas(64) _Atomic uint64_t dropped_count;
+    alignas(64) _Atomic uint64_t dropped_count;      // queries that belong in the log and are not there: the ring was full, or the log was suspended for that (qlog_suspended())
+    _Atomic uint64_t over_limit;        // queries left out for query-log-max-qps / max-qps.  Both are written by the worker alone (qlog_bump())
     _Atomic uint64_t ev_dropped;        // batch 14: event messages that found the ring too full (0.7: counted on the event ring)
 } qlog_ring_t;
 
@@ -2410,6 +2411,14 @@ extern _Atomic bool g_privilege_drop_complete;
 __attribute__((noreturn)) void backend_shutdown(int code);
 void backend_note_stop(void);
 extern _Atomic bool g_qlog_circuit_broken;
+void qlog_count_skipped(worker_ctx_t *ctx, uint32_t max_qps);
+/* true: the query log is suspended (a ring was 80 % full), and the query is counted as missing from it.  Asked before write_query_log(), so that a worker in
+ * overload does no more than this for the log; a query is counted once, here or there */
+static inline bool qlog_suspended(worker_ctx_t *ctx, uint32_t max_qps) {
+  if (__builtin_expect(!atomic_load_explicit(&g_qlog_circuit_broken, memory_order_relaxed), 1)) return false;
+  qlog_count_skipped(ctx, max_qps);
+  return true;
+}
 extern resp_log_entry_t g_resp_log_ring[RESP_LOG_RING_SIZE];
 extern _Atomic uint64_t g_resp_log_tail;
 extern _Atomic uint64_t g_resp_log_head;

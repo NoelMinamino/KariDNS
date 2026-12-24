@@ -73,6 +73,7 @@ Differences from 0.7.2.
 - `options { restart-on-crash yes; }` (default `no`) starts the server again with the same PID when one of its processes crashes, after 1 to 16 s and at most 5 times in 10 minutes. A crash now leaves a record, `karidns.crash` (mode 0600), with the signal, thread, place, registers and code addresses of the stack (docs/karidns.md, "Crashes: restart and crash record").
 - `dag +tls +tls-ca` looks for the name in the certificate's subjectAltName only (RFC 8310 §8.1), as `dig` 9.20 does (0.7.x: also in the Common Name of the Subject); `+https` still takes the Common Name, as `dig`. Neither takes a partial wildcard (`w*.example.test`).
 - The JSON of `karictl stats` / `store` and `dnsqps` is valid whatever octets a view name or an argument has: one that is no UTF-8 is U+FFFD (0.7.x: written raw), and `\DDD` in the labels of the Prometheus format of `karictl stats`. `karidns-tapstat -z` / `-Z` read the escapes `\.` and `\DDD`, and its numbers and those of `karidns-dbloader` are digits only.
+- The query log counts every query that it is missing: `[QueryLog] Dropped N queries` left out those that came while the log was suspended (0.7.x: dozens reported of hundreds of thousands); the response log reports its drops too, and the queries over `query-log-max-qps` have a line of their own, once a minute.
 
 ## 0.7.2
 

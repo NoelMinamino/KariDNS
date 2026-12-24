@@ -1048,6 +1048,26 @@ bool logging_drop_fchown(void) {
   return ok;
 }
 
+/* Responses that found the ring of the response log full.  The ring is shared by the threads that answer, but its drops come at the moment of overload: each thread
+ * counts on a cache line of its own (two may share one when there are more than 64 threads) */
+#define RESP_DROP_SLOTS 64
+static struct { alignas(64) _Atomic uint64_t n; } g_resp_dropped[RESP_DROP_SLOTS];
+static _Atomic uint64_t g_resp_dropped_said;
+
+__attribute__((noinline, cold)) static void resp_log_count_dropped(void) {
+    static _Atomic unsigned next;
+    static _Thread_local unsigned slot;   /* 1 .. RESP_DROP_SLOTS; 0: none yet */
+    if (!slot) slot = atomic_fetch_add_explicit(&next, 1, memory_order_relaxed) % RESP_DROP_SLOTS + 1;
+    atomic_fetch_add_explicit(&g_resp_dropped[slot - 1].n, 1, memory_order_relaxed);
+}
+
+STATIC_TEST void resp_log_report_dropped(void) {
+    uint64_t n = 0;
+    for (int i = 0; i < RESP_DROP_SLOTS; i++) n += atomic_load_explicit(&g_resp_dropped[i].n, memory_order_relaxed);
+    const uint64_t n0 = atomic_exchange_explicit(&g_resp_dropped_said, n, memory_order_relaxed);
+    if (n > n0) syslog(LOG_WARNING, "[ResponseLog] Dropped %" PRIu64 " responses due to ring buffer overflow (high load)", n - n0);
+}
+
 void submit_response_log(log_action_t action, const char *client_ip, int client_port, const char *qname, 
                                 uint16_t qclass, uint16_t qtype, uint8_t rcode, 
                                 bool has_edns, bool dnssec_ok) {
@@ -1062,9 +1082,13 @@ void submit_response_log(log_action_t action, const char *client_ip, int client_
     
     // ロックフリー CAS ループ (バッファフルまたはConsumer未処理時は安全にドロップ)
     while (1) {
-        if (t - h >= RESP_LOG_RING_SIZE) return; 
+        if (t - h >= RESP_LOG_RING_SIZE) {
+            resp_log_count_dropped();
+            return;
+        }
         uint32_t idx = t & (RESP_LOG_RING_SIZE - 1);
         if (atomic_load_explicit(&g_resp_log_ring[idx].ready, memory_order_acquire)) {
+            resp_log_count_dropped();
             return;
         }
         if (atomic_compare_exchange_weak_explicit(&g_resp_log_tail, &t, t + 1, 
@@ -1363,7 +1387,13 @@ _Atomic bool g_test_threads_stop;
 void *response_logger_thread_func(void *arg) {
     dns_thread_name("kd-rsplog");
     (void)arg;
+    time_t last_drop_report_time = time(NULL);
     while (!TEST_THREADS_STOPPING()) {
+        const time_t now = time(NULL);
+        if (now - last_drop_report_time >= 5) {   /* as the query log */
+            last_drop_report_time = now;
+            resp_log_report_dropped();
+        }
         uint64_t h = atomic_load_explicit(&g_resp_log_head, memory_order_relaxed);
         uint32_t idx = h & (RESP_LOG_RING_SIZE - 1);
 
@@ -1468,6 +1498,35 @@ static void qlog_ring_post_event(qlog_ring_t *ring, int cat, int level, const ch
     atomic_store_explicit(&ring->head, h + 1, memory_order_release);
 }
 
+/* a counter with one writer (the worker): no locked instruction, and a cache line that only the query logger thread reads, every five seconds */
+static inline void qlog_bump(_Atomic uint64_t *c) {
+    atomic_store_explicit(c, atomic_load_explicit(c, memory_order_relaxed) + 1, memory_order_relaxed);
+}
+
+/* the share of a worker of the lines per second (0: 5000) */
+static inline uint32_t qlog_quota(uint32_t max_qps) {
+    const uint32_t limit = max_qps > 0 ? max_qps : 5000;
+    const int nw = atomic_load_explicit(&g_worker_count, memory_order_relaxed);
+    return nw > 0 && limit >= (uint32_t)nw ? limit / (uint32_t)nw : 1;
+}
+
+/* A query while the query log is suspended (qlog_suspended()): dropped when the limit would have let it into the log, else over the limit.  The clock is read
+ * only when the share of the second is used up: a second that began meanwhile gets its full share then, so the split between the two counters can be off by
+ * what the second before had, their sum never. */
+__attribute__((noinline, cold)) void qlog_count_skipped(worker_ctx_t *ctx, uint32_t max_qps) {
+    if (ctx->log_emitted_this_sec >= qlog_quota(max_qps)) {
+        const time_t now_sec = time(NULL);
+        if (ctx->log_current_sec == now_sec) {
+            qlog_bump(&ctx->qlog_ring.over_limit);
+            return;
+        }
+        ctx->log_current_sec = now_sec;
+        ctx->log_emitted_this_sec = 0;
+    }
+    ctx->log_emitted_this_sec++;
+    qlog_bump(&ctx->qlog_ring.dropped_count);
+}
+
 void write_query_log(worker_ctx_t *ctx,
                                    const void *client_addr,
                                    socklen_t addr_len,
@@ -1476,23 +1535,18 @@ void write_query_log(worker_ctx_t *ctx,
                                    uint32_t max_qps) {
     if (!ctx) return;
 
-    // 1. サーキットブレーカーが発動している場合は1命令で完全スキップ
-    if (__builtin_expect(atomic_load_explicit(&g_qlog_circuit_broken, memory_order_relaxed), 0)) {
-        return;
-    }
+    // 1. サーキットブレーカーが発動している場合は数えるだけでスキップ
+    if (qlog_suspended(ctx, max_qps)) return;
 
     // 2. max_qps による即時レートリミット (max_qps が 0 の場合でも暴走防止のためデフォルト5000で制限)
-    uint32_t limit = (max_qps > 0) ? max_qps : 5000;
     time_t now_sec = time(NULL);
     if (ctx->log_current_sec != now_sec) {
         ctx->log_current_sec = now_sec;
         ctx->log_emitted_this_sec = 0;
     }
-    int nw = atomic_load_explicit(&g_worker_count, memory_order_relaxed);
-    uint32_t quota = (nw > 0 && limit >= (uint32_t)nw)
-                     ? (limit / (uint32_t)nw) : 1;
-    if (ctx->log_emitted_this_sec >= quota) {
+    if (ctx->log_emitted_this_sec >= qlog_quota(max_qps)) {
         // 閾値超過: リングバッファ操作やメモリコピーを一切行わず即座にリターン
+        qlog_bump(&ctx->qlog_ring.over_limit);
         return;
     }
     ctx->log_emitted_this_sec++;
@@ -1507,7 +1561,7 @@ void write_query_log(worker_ctx_t *ctx,
     // バッファが80%以上埋まったら即座にブレーカーを発動させてクエリスレッドを保護
     if (h - t >= (ring->size * 8 / 10)) {
         atomic_store_explicit(&g_qlog_circuit_broken, true, memory_order_relaxed);
-        atomic_fetch_add_explicit(&ring->dropped_count, 1, memory_order_relaxed);
+        qlog_bump(&ring->dropped_count);
         return;
     }
 
@@ -1573,14 +1627,37 @@ static bool qlog_drain_event_ring(log_runtime_t *rt, qlog_ring_t *ring) {
     return true;
 }
 
+/* What the query log does not have, said by the query logger thread and once more at the stop of the Backend.  The queries over the limit are left out as
+ * configured: once a minute, and not as a warning */
+#define QLOG_OVER_REPORT_S 60
+static _Atomic uint64_t g_qlog_chan_over;                        /* records of the rings that no channel took, each over its own limit (the query logger thread) */
+static _Atomic uint64_t g_qlog_dropped_said, g_qlog_over_said;   /* what the lines have reported so far */
+
+STATIC_TEST void qlog_report_dropped(bool over_too) {
+    const int num_workers = atomic_load_explicit(&g_worker_count, memory_order_acquire);
+    worker_ctx_t *workers = atomic_load_explicit(&g_worker_ctxs, memory_order_acquire);
+    if (!workers) return;
+    uint64_t dropped = 0, over = atomic_load_explicit(&g_qlog_chan_over, memory_order_relaxed);
+    for (int w = 0; w < num_workers; w++) {
+        dropped += atomic_load_explicit(&workers[w].qlog_ring.dropped_count, memory_order_relaxed);
+        over += atomic_load_explicit(&workers[w].qlog_ring.over_limit, memory_order_relaxed);
+    }
+    const uint64_t dropped0 = atomic_exchange_explicit(&g_qlog_dropped_said, dropped, memory_order_relaxed);
+    if (dropped > dropped0)
+        syslog(LOG_WARNING, "[QueryLog] Dropped %" PRIu64 " queries due to ring buffer overflow (high load)", dropped - dropped0);
+    if (!over_too) return;
+    const uint64_t over0 = atomic_exchange_explicit(&g_qlog_over_said, over, memory_order_relaxed);
+    if (over > over0)
+        syslog(LOG_INFO, "[QueryLog] %" PRIu64 " queries not logged: over the limit of the query log (query-log-max-qps, max-qps of a channel)", over - over0);
+}
+
 void *query_logger_thread_func(void *arg) {
     dns_thread_name("kd-qlog");
     (void)arg;
     static klog_batch_t batches[LOG_ROUTE_MAX];   /* one per channel of the category: the lines of a drain of the rings, written at once */
     time_t chan_sec[LOG_ROUTE_MAX] = { 0 };       /* per channel: the second being counted and the lines written in it (qlog_rate_admit()) */
     uint32_t chan_count[LOG_ROUTE_MAX] = { 0 };
-    time_t last_drop_report_time = time(NULL);
-    uint64_t last_reported_dropped = 0;
+    time_t last_drop_report_time = time(NULL), last_over_report_time = last_drop_report_time;
     uint64_t last_reported_ev_dropped = 0;
 
     klog_set_sink_drainer(true);      /* 0.7 review M-3: the lines of the query path go to the rings while this thread empties them */
@@ -1674,10 +1751,15 @@ void *query_logger_thread_func(void *arg) {
                     char msg[1024];
                     snprintf(msg, sizeof(msg), "client %s#%d (%s): query: %s %s %s %s", client_ip, client_port,
                              safe_qname, safe_qname, class_str, type_str, edns_str);
-                    for (int i = 0; i < nch; i++)
-                        if (klog_channel_passes(route[i], LOG_LVL_INFO) &&
-                            qlog_rate_admit(drain_sec, &chan_sec[i], &chan_count[i], chan_limit[i]))
-                            klog_batch_add(&batches[i], route[i], LOGC_QUERIES, LOG_LVL_INFO, &ev->ts, msg);
+                    bool wanted = false, taken = false;
+                    for (int i = 0; i < nch; i++) {
+                        if (!klog_channel_passes(route[i], LOG_LVL_INFO)) continue;
+                        wanted = true;
+                        if (!qlog_rate_admit(drain_sec, &chan_sec[i], &chan_count[i], chan_limit[i])) continue;
+                        taken = true;
+                        klog_batch_add(&batches[i], route[i], LOGC_QUERIES, LOG_LVL_INFO, &ev->ts, msg);
+                    }
+                    if (wanted && !taken) qlog_bump(&g_qlog_chan_over);
 
                     t++;
                 }
@@ -1706,15 +1788,9 @@ void *query_logger_thread_func(void *arg) {
             time_t now = time(NULL);
             if (now - last_drop_report_time >= 5) {
                 last_drop_report_time = now;
-                uint64_t total_dropped = 0;
-                for (int w = 0; w < num_workers; w++) {
-                    total_dropped += atomic_load_explicit(&workers[w].qlog_ring.dropped_count, memory_order_relaxed);
-                }
-                if (total_dropped > last_reported_dropped) {
-                    uint64_t diff = total_dropped - last_reported_dropped;
-                    last_reported_dropped = total_dropped;
-                    syslog(LOG_WARNING, "[QueryLog] Dropped %" PRIu64 " queries due to ring buffer overflow (high load)", diff);
-                }
+                const bool over_too = now - last_over_report_time >= QLOG_OVER_REPORT_S;
+                if (over_too) last_over_report_time = now;
+                qlog_report_dropped(over_too);
                 uint64_t ev_total = 0;
                 for (int w = 0; w < num_workers; w++) ev_total += atomic_load_explicit(&workers[w].ev_ring.ev_dropped, memory_order_relaxed);
                 for (int i = 0; i < ASYNC_IO_POOL_SIZE; i++) ev_total += atomic_load_explicit(&g_async_ev_rings[i].ev_dropped, memory_order_relaxed);
@@ -4096,7 +4172,7 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
                   ntohs(client_addr->sin6.sin6_port);
 
             if (!w->woken) {                    /* (a request that comes back after it was parked was logged the first time) */
-              if (qlog_enabled && !__builtin_expect(atomic_load_explicit(&g_qlog_circuit_broken, memory_order_relaxed), 0)) {
+              if (qlog_enabled && !qlog_suspended(ctx, eff_max_qps)) {
                   write_query_log(ctx, client_addr, ipc_msg->addr_len,
                                   qname, qclass, qtype, has_edns, dnssec_ok, IPPROTO_UDP, eff_max_qps);
               }
@@ -5674,7 +5750,7 @@ process_tcp_client: ;
           rcu_reader_enter(ctx);
           if (!resumed) {                     /* (a request that comes back after it was parked was counted and logged the first time) */
             atomic_fetch_add_explicit(&ctx->query_count, 1, memory_order_relaxed);
-            if (qlog_enabled && !atomic_load_explicit(&g_qlog_circuit_broken, memory_order_relaxed)) {
+            if (qlog_enabled && !qlog_suspended(ctx, eff_max_qps)) {
                 write_query_log(ctx, &ctx_tcp->client_addr, ctx_tcp->client_len,
                                 qname, qclass, qtype, has_edns, dnssec_ok, IPPROTO_TCP, eff_max_qps);
             }
@@ -7524,6 +7600,8 @@ __attribute__((noreturn)) void backend_shutdown(int code) {
   if (code == 0) backend_note_stop();
   syslog(LOG_NOTICE, "[Backend] Shutting down");
   dnstap_shutdown(DNSTAP_SHUTDOWN_WAIT_MS);
+  qlog_report_dropped(true);             // what the query log and the response log are missing since their last lines about it
+  resp_log_report_dropped();
   if (db_store_enabled()) atomic_store_explicit(&g_stopshare->store_stop_pid, (int)getpid(), memory_order_release);   // 0.7: the Manager waits up to SHUTDOWN_STORE_KILL_MS (stopshare_t)
 #ifdef KARIDNS_TEST_EVICT
   {
