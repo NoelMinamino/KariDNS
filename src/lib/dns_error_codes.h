@@ -73,7 +73,9 @@ X (NOTIFY_FAILED, "notify.failed", "EW", 6, "Notify Frontend", "a NOTIFY could n
 /* ---- DNS over TLS ---- */
 X (TLS_CERT_REFUSED, "tls.cert.refused", "E", 6, "TLS", "the certificate, the key or a setting of a tls statement cannot be used; what was in use stays")
 X (TLS_CERT_NONE, "tls.cert.none", "C", 1, "TLS", "a listener of DNS over TLS has no usable certificate: it closes every connection")
+X (TLS_CLIENTS_LIMITED, "tls.clients.limited", "W", 1, "TLS", "the limit on open files allows fewer clients over TLS than tls-clients says: the lower number is in force")
 X (TLS_LINK_BROKEN, "tls.link.broken", "E", 1, "TLS", "karidns-tls broke the rules of its link to the server, or stood still; it is stopped and started again")
+X (TLS_LINK_LOST, "tls.link.lost", "E", 3, "TLS", "the server could not take its end of the link to a karidns-tls that was started: no DNS over TLS; it is started again and tried anew")
 X (TLS_PROXY_STOPPED, "tls.proxy.stopped", "E", 2, "Manager", "karidns-tls ended by itself, was killed or had to be stopped; it is started again")
 X (TLS_PROXY_UNUSABLE, "tls.proxy.unusable", "E", 2, "Manager", "karidns-tls cannot be started")
 

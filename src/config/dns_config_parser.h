@@ -919,6 +919,7 @@ typedef struct {
 #define KARIDNS_TLS_CLIENTS_DEFAULT 200
 #define KARIDNS_TLS_CLIENTS_MAX 1000
 #define KARIDNS_TLS_IDLE_DEFAULT_MS 30000
+#define KARIDNS_TLS_HANDSHAKE_MAX_MS 10000
 #define KARIDNS_TLS_DEFAULT_PROXY_PATH KARIDNS_LIBEXECDIR "/karidns-tls"   /* ./configure --libexecdir (dns_utils.h) */
 
 /* options { version; hostname; server-id; } (BIND 9.20 lib/isccfg/namedconf.c: qstringornone, serverid): the CHAOS TXT answers of version.bind,
@@ -958,7 +959,7 @@ typedef struct server_config_s {
   int tls_listen_count;
   uint16_t tls_port;            /* options { tls-port }: the port of a `listen-on tls` without one; 0 = 853 */
   uint32_t tls_clients;         /* options { tls-clients } (restart-only): DNS-over-TLS connections at the same time; 0 = 200 */
-  uint32_t tls_idle_timeout;    /* options { tls-idle-timeout }: ms; 0 = 30000 */
+  uint32_t tls_idle_timeout;    /* options { tls-idle-timeout }: ms; 0 = not written (cfg_tls_idle_ms()) */
   char *tls_proxy_path;         /* options { tls-proxy-path } (restart-only): the karidns-tls program; NULL = KARIDNS_TLS_DEFAULT_PROXY_PATH */
   aml_t *blackhole;             /* options { blackhole }: requests from a matching address are dropped; NULL = not written (BIND default none) */
   char *user;
@@ -1034,6 +1035,7 @@ typedef struct server_config_s {
   bool tcp_connection_reuse;
   uint32_t tcp_idle_timeout;    /* ms (the file says units of 100 ms, or Nms; see parse_tcp_timeout()); 0 = 10000 */
   uint32_t tcp_initial_timeout; /* ms。最初のメッセージを受け取るまでの待ち時間 (D-06) */
+  bool tcp_idle_set, tcp_initial_set;   /* written: they hold for DNS over TLS too (the defaults do not: cfg_tls_idle_ms()) */
   bool tcp_advertised_set;      /* tcp-advertised-timeout written: the edns-tcp-keepalive value is tcp_advertised_units, not the idle timeout */
   uint16_t tcp_advertised_units; /* units of 100 ms (RFC 7828 §3.3.2) */
   char *nsid_string;
@@ -1090,7 +1092,17 @@ static inline int cfg_tcp_rcvbuf(const server_config_t *c) { return c->tcp_rcvbu
 static inline int cfg_tcp_sndbuf(const server_config_t *c) { return c->tcp_sndbuf_set ? c->tcp_sndbuf : c->tcp_window; }
 /* the DNS-over-TLS settings with their defaults */
 static inline uint32_t cfg_tls_clients(const server_config_t *c) { return c->tls_clients ? c->tls_clients : KARIDNS_TLS_CLIENTS_DEFAULT; }
-static inline uint32_t cfg_tls_idle_ms(const server_config_t *c) { return c->tls_idle_timeout ? c->tls_idle_timeout : KARIDNS_TLS_IDLE_DEFAULT_MS; }
+/* The time limits of BIND 9.20 hold for its TLS connections as for TCP: tcp-idle-timeout and tcp-initial-timeout, when they are written; tls-idle-timeout goes before.  Not written: 30 s, BIND's default
+ * for both (plain TCP has 10 s here: a new TLS connection costs both sides a handshake) */
+static inline uint32_t cfg_tls_idle_ms(const server_config_t *c) {
+  return c->tls_idle_timeout ? c->tls_idle_timeout : c->tcp_idle_set && c->tcp_idle_timeout ? c->tcp_idle_timeout : KARIDNS_TLS_IDLE_DEFAULT_MS;
+}
+/* from the end of the handshake to the first message */
+static inline uint32_t cfg_tls_initial_ms(const server_config_t *c) { return c->tcp_initial_set && c->tcp_initial_timeout ? c->tcp_initial_timeout : cfg_tls_idle_ms(c); }
+/* for the handshake: never more than 10 s, because a client without a certificate or a query holds one of tls-clients meanwhile */
+static inline uint32_t cfg_tls_handshake_ms(const server_config_t *c) {
+  return c->tcp_initial_set && c->tcp_initial_timeout && c->tcp_initial_timeout < KARIDNS_TLS_HANDSHAKE_MAX_MS ? c->tcp_initial_timeout : KARIDNS_TLS_HANDSHAKE_MAX_MS;
+}
 static inline const char *cfg_tls_proxy_path(const server_config_t *c) { return c->tls_proxy_path ? c->tls_proxy_path : KARIDNS_TLS_DEFAULT_PROXY_PATH; }
 /* The view of that name (NULL = none, or name NULL / empty) */
 const view_config_t *config_find_view(const server_config_t *cfg, const char *name);

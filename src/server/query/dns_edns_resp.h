@@ -44,6 +44,7 @@ int dns_build_badvers_response_qs(const dns_qsection_t *qs, const uint8_t *req, 
 /* 0.8 A3: how the answer that this thread makes next leaves (DNS over TLS, or not: UDP and plain TCP, the state when nothing is said).  tls: edns-tcp-keepalive tells
  * tls-idle-timeout.  pad: the request had the Padding option, so the answer MUST be padded (RFC 7830 4).  Set around one request, and cleared after it. */
 void edns_resp_transport(bool tls, bool pad);
+bool edns_resp_is_tls(void);
 /* RFC 8467 4.1: the answer res[0 .. len) gets a Padding option at the end of its OPT, so that it has a multiple of 468 octets with the TSIG RR (tsig_len octets, 0: none) that
  * is still to come, or `limit` octets when the next multiple does not fit.  Not for a request without the option, and never outside TLS (RFC 7830 6).  Returns the new
  * length; len when nothing is to do.  No allocation. */

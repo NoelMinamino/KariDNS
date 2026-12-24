@@ -127,6 +127,7 @@ cfix conf.tls.key-mismatch "tls t { cert-file \"$T/expired.crt\"; key-file \"$T/
 cfix conf.tls.ciphers 'tls t { ciphers "NOSUCH"; };'
 cfix conf.tls.expired "tls t { cert-file \"$T/expired.crt\"; key-file \"$T/other.key\"; };"
 cfix conf.tls.program "tls t { cert-file \"$T/expired.crt\"; key-file \"$T/other.key\"; }; options { bind-address { 127.0.0.1; }; listen-on tls t { any; }; tls-proxy-path \"$T/no-such-program\"; };"
+(ulimit -n 300; cfix conf.tls.clients "tls t { cert-file \"$T/expired.crt\"; key-file \"$T/other.key\"; }; options { bind-address { 127.0.0.1; }; listen-on tls t { any; }; tls-clients 1000; tls-proxy-path \"$T/no-such-program\"; };")
 # the files of a statement that no listener uses: a warning, as named-checkconf says nothing of them; its ciphers: an error, as there
 tlsx() {            # tlsx RC LEVEL CODE DESC 'configuration'
     printf '%s\n' "$5" > "$T/f.conf"

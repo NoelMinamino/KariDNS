@@ -10,6 +10,8 @@ void edns_resp_transport(bool tls, bool pad) {
     t_resp_pad = tls && pad;
 }
 
+bool edns_resp_is_tls(void) { return t_resp_tls; }
+
 /* Where the RDLENGTH of the OPT is when the OPT is the last RR of the message (assemble_edns_opt() puts it there), else 0 */
 static size_t last_opt_rdlen(const uint8_t *res, size_t len) {
     size_t off = DNS_HEADER_SIZE;
@@ -178,14 +180,11 @@ void assemble_edns_opt(uint8_t *res, size_t max_res_len,
     uint16_t keepalive_val = 0;
     bool include_keepalive = false;
     if (is_tcp && edns && edns->has_keepalive_query && cfg && (cfg->tcp_connection_reuse || t_resp_tls)) {
-        if (t_resp_tls) {                       /* the timeout of this session (RFC 7828 §3.3.2) */
-            keepalive_val = (uint16_t)(cfg_tls_idle_ms(cfg) / 100 > 65535 ? 65535 : cfg_tls_idle_ms(cfg) / 100);
-            if (keepalive_val == 0) keepalive_val = 1;
-        } else if (cfg->tcp_advertised_set) {
-            /* tcp-advertised-timeout (BIND): what the option says, whatever the idle timeout is; 0 is allowed (RFC 7828 §3.3.2: close at once) */
+        if (cfg->tcp_advertised_set && !(t_resp_tls && cfg->tls_idle_timeout)) {
+            /* tcp-advertised-timeout (BIND): what the option says, whatever the idle timeout is; 0 is allowed (RFC 7828 §3.3.2: close at once).  Over TLS too, but not in the place of tls-idle-timeout */
             keepalive_val = cfg->tcp_advertised_units;
         } else {
-            uint32_t ms = (cfg->tcp_idle_timeout > 0) ? cfg->tcp_idle_timeout : 10000;
+            const uint32_t ms = t_resp_tls ? cfg_tls_idle_ms(cfg) : cfg->tcp_idle_timeout > 0 ? cfg->tcp_idle_timeout : 10000;      /* the timeout of this session */
             keepalive_val = (uint16_t)(ms / 100 > 65535 ? 65535 : ms / 100);   /* the option field is 16 bits */
             if (keepalive_val == 0) keepalive_val = 1;
         }

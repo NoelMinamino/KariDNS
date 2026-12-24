@@ -2681,7 +2681,7 @@ void *control_thread_func(void *arg) {
             } else if (strcmp(cmd, "tlsstats") == 0) {
               /* 0.8 A3: the counters of karidns-tls as "tls.<name>=<n>" lines (a read command) */
               char tlsbuf[1024];
-              const size_t tlslen = tls_format_stats(tlsbuf, sizeof(tlsbuf));
+              const size_t tlslen = tls_format_stats(tlsbuf, sizeof(tlsbuf), qe_tls_queries());
               (void)ctl_send_all(cfd, tlsbuf, tlslen);
             } else if (strcmp(cmd, "storeop") == 0) {
               /* 0.7 S6: karictl store compact | checkpoint | scrub start | scrub stop: they change the store, so a read-only key does not have them (control_command_perm(): not a read command) */

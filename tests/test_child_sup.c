@@ -161,6 +161,14 @@ static int kid_main(int argc, char **argv) {
   const pid_t manager = argc > 4 && strcmp(argv[argc - 2], "--manager-pid") == 0 ? atoi(argv[argc - 1]) : 0;
   if (strcmp(mode, "run") == 0) return kid_run(manager);
   if (strcmp(mode, "exit") == 0) return atoi(argv[3]);
+  if (strcmp(mode, "reason") == 0) {
+    kid_say("<6>[KID] a note\n<4>[KID] (kid.warns) a warning\n<3>[KID] (kid.code) the reason: (one) [two] 3\n<2>[KID] and more\n");
+    return 5;
+  }
+  if (strcmp(mode, "abort") == 0) {
+    kid_say("<3>[KID] not this\n");
+    abort();
+  }
   if (strcmp(mode, "report") == 0) kid_report(argc, argv);
   if (strcmp(mode, "holds") == 0) {        /* it has sockets whose close() waits, and no ear for SIGTERM: what a program does that does not want to be replaced */
     char *sec = NULL;
@@ -842,7 +850,7 @@ static void test_hang(void) {
   child_group_stop(&r.g, "once more");                  /* (the time limit does not begin again) */
   CHECK(r.g.kill_at_ms == until && logged("(kid.stopped) kid is stopped: ") == 2);
   CHECK(!child_group_running(&r.g) && r.g.stopping && child_sup_wait_ms() <= 500);
-  CHECK(UNTIL(r.ended == 1, 10000) && ms_now() - t0 >= 450);
+  CHECK(UNTIL(r.ended == 1, 10000) && ms_now() - t0 >= 450 && !r.g.no_start);
   CHECK(logged("kid is stopped: the test wants it") == 1 && prio_of("the test wants it") == LOG_ERR && logged("it did not end when it was asked to") == 1 && prio_of("killed by signal 9") == LOG_NOTICE);
   CHECK(r.g.restart_pending);
   g_lines = 0;
@@ -860,6 +868,32 @@ static void test_hang(void) {
   child_group_stop(&r.g, NULL);
   CHECK(UNTIL(r.ended == 3, 10000) && logged("exited (status=0)") == 1 && logged("is stopped") == 0);
   rig_stop(&r);
+}
+
+/* A program that runs for a moment before the start: what it said and how it ended, and an end in any case */
+static void test_once(void) {
+  static const struct { const char *mode; int ms, rc; const char *said; } want[] = {
+    { "exit 0", 10000, 0, "it said nothing" }, { "exit 3", 10000, 3, "it said nothing" }, { "reason", 10000, 5, "the reason: (one) [two] 3" },
+    { "abort", 10000, -1, "it was killed by signal 6 (Abort trap)" }, { "deaf", 1000, -1, "it did not end within 1 s" }, { "closed", 1000, -1, "it did not end within 1 s" },
+    { "flood", 1000, -1, "it did not end within 1 s" },
+  };
+  static rig_t r;
+  static child_start_t st;
+  char said[200], err[300];
+  const int before = open_fds();
+  for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+    rig_make(&r, want[i].mode, NULL);
+    CHECK(rig_init(&r.g, NULL, err, sizeof(err)));
+    memset(&st, 0, sizeof(st));
+    CHECK(rig_prepare(&r.g, &st, err, sizeof(err)));
+    const int64_t t0 = ms_now();
+    const int rc = child_group_once(&r.g, &st, want[i].ms, said, sizeof(said));
+    if (rc != want[i].rc || strcmp(said, want[i].said) != 0) printf("  %s: %d '%s'\n", want[i].mode, rc, said);
+    CHECK(rc == want[i].rc && strcmp(said, want[i].said) == 0 && (want[i].ms == 10000 || ms_now() - t0 >= 1000));
+    CHECK(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD && open_fds() == before && !r.g.up && r.g.starts == 0);
+  }
+  child_fd(&st, 399, NULL);
+  CHECK(st.refused && child_group_once(&r.g, &st, 1000, said, sizeof(said)) == -1 && strcmp(said, st.refused) == 0);
 }
 
 /* a SIGTERM at any moment of the start ends the program: none is lost */
@@ -1265,7 +1299,7 @@ int main(int argc, char **argv) {
   static const struct { const char *name; void (*f)(void); } part[] = {
     { "register", test_register }, { "check", test_check }, { "report", test_report }, { "optional", test_optional_limit }, { "hard", test_hard_limit }, { "sigio", test_sigio }, { "nonblock", test_log_nonblock }, { "wayback", test_no_way_back }, { "holds", test_killed_lingering }, { "numbers", test_numbers }, { "backoff", test_backoff }, { "fork", test_fork }, { "hang", test_hang },
     { "term", test_term_early }, { "flood", test_flood }, { "pair", test_pair }, { "hand", test_hand }, { "shutdown", test_shutdown }, { "orphan", test_orphan }, { "watch", test_watch },
-    { "leak", test_leak }, { "reread", test_reread },
+    { "leak", test_leak }, { "reread", test_reread }, { "once", test_once },
   };
   for (size_t i = 0; i < sizeof(part) / sizeof(part[0]); i++) {
     if (argc > 1 && strcmp(argv[1], part[i].name) != 0) continue;

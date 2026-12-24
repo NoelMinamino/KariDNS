@@ -27,6 +27,7 @@
 #include <sys/wait.h>
 #include <signal.h>
 #include <sys/types.h>
+#include <sys/resource.h>
 #if defined(__FreeBSD__)
 #include <sys/param.h>
 #include <sys/mount.h>
@@ -1509,6 +1510,11 @@ static bool kc_tls_check(const server_config_t *cfg) {
             dns_diag(DIAG_ERROR, DC_CONF_TLS_PROGRAM, NULL, 0, "%s; karidns refuses to start\n", err);
             ok = false;
         }
+        struct rlimit rl;
+        const unsigned long need = cfg_tls_clients(cfg) + 64ul;      /* (dns_tls_sup.c clients_possible(); the server says it itself with its own limit) */
+        if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_max != RLIM_INFINITY && (unsigned long)rl.rlim_max < need)
+            dns_diag(DIAG_WARNING, DC_CONF_TLS_CLIENTS, NULL, 0, "options: tls-clients %u needs %lu open files for karidns-tls, and the limit here is %lu: a server with that limit takes fewer clients over TLS\n",
+                     (unsigned)cfg_tls_clients(cfg), need, (unsigned long)rl.rlim_max);
         char *line = NULL;
         size_t ll = 0;
         kc_catf(&line, &ll, "Listening (DNS over TLS) on:");

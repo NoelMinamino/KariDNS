@@ -86,7 +86,7 @@ ENGINE_SANDBOX_SRCS = src/server/core/dns_priv_sandbox.c $(RCU_SRCS) $(RESP_CONF
 # the query engine tests
 ENGINE_TEST_SRCS = $(QUERY_ENGINE_SRCS) $(RCU_SRCS) $(WIRE_SRCS) src/server/query/dns_edns_resp.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c src/lib/dns_utils.c src/lib/dns_log_front.c src/server/query/dns_rrl.c src/server/core/dns_priv_sandbox.c $(SERVER_EXT_SRCS) $(UPDATE_SRCS) src/server/xfr/dns_axfr_ixfr.c src/zone/dns_zone_image.c
 # the server core: control, logs, database sync, zone store
-SERVER_STATE_SRCS = src/server/core/dns_control.c src/server/core/dns_child_log.c src/server/core/dns_child_sup.c src/server/core/dns_tls_link.c src/server/core/dns_tls_sup.c src/server/core/dns_crash_record.c src/server/core/dns_restart.c src/server/core/dns_log.c src/server/core/dns_log_state.c src/db/dns_db_stream.c src/server/dbsync/dns_db_ingest.c src/server/dbsync/dns_db_recon.c src/server/store/dns_db_store.c src/server/store/dns_xfr_store.c src/server/store/dns_xfr_state.c src/server/core/dns_park.c src/lib/dns_mem_advice.c src/server/store/dns_store_status.c src/server/store/dns_store.c src/server/dbsync/dns_db_install.c
+SERVER_STATE_SRCS = src/server/core/dns_control.c src/server/core/dns_child_log.c src/server/core/dns_child_sup.c src/server/core/dns_tls_link.c src/server/core/dns_tls_sup.c src/tls/tls_msg.c src/tls/tls_ring.c src/server/core/dns_crash_record.c src/server/core/dns_restart.c src/server/core/dns_log.c src/server/core/dns_log_state.c src/db/dns_db_stream.c src/server/dbsync/dns_db_ingest.c src/server/dbsync/dns_db_recon.c src/server/store/dns_db_store.c src/server/store/dns_xfr_store.c src/server/store/dns_xfr_state.c src/server/core/dns_park.c src/lib/dns_mem_advice.c src/server/store/dns_store_status.c src/server/store/dns_store.c src/server/dbsync/dns_db_install.c
 # the server below it: queries, transfers, snapshots, libraries
 SERVER_ENGINE_SRCS = $(SERVER_EXT_SRCS) src/server/query/dns_rrl.c src/config/dns_tsig_acl.c src/server/core/dns_priv_sandbox.c $(UPDATE_SRCS) src/server/xfr/dns_axfr_ixfr.c $(QUERY_ENGINE_SRCS) $(RCU_SRCS) $(WIRE_SRCS) src/server/query/dns_edns_resp.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_log_front.c src/lib/dns_cidr.c src/zone/dns_zone_image.c
 # karidns without dns_server_core.c (its main())
@@ -954,7 +954,7 @@ dnssec_key_test: test_dnssec_key
 	./test_dnssec_key
 
 # 0.8 A3: the certificates of karidns-tls (tls_ctx.c, tls_msg.c), the manager's side of it (the test plays the program), the reload of the Backend, the padding of the answers
-TEST_TLS_SRCS = $(TEST_SERVER_CORE_SRCS:tests/test_server_core.c=tests/test_tls.c) src/tls/tls_ctx.c src/tls/tls_msg.c
+TEST_TLS_SRCS = $(TEST_SERVER_CORE_SRCS:tests/test_server_core.c=tests/test_tls.c) src/tls/tls_ctx.c
 test_tls: $(TEST_TLS_SRCS)
 	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_TLS_SRCS) -o test_tls $(LDFLAGS) -lssl -lcrypto
 

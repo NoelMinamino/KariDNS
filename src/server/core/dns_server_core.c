@@ -3787,7 +3787,7 @@ const char *tcp_buf_name(const server_config_t *cfg, bool send) {
  * 通常の値は EINVAL になるうえ、SYN-ACK の MSS は経路 MTU から決まり引き継がれない。
  * accept 直後に apply_tcp_mss() で各接続へ当てる。)
  * ワーカーごとに listen ソケットを作るので、ログは verbose なワーカーだけが出す。 */
-STATIC_TEST void apply_tcp_listen_opts(int fd, const server_config_t *cfg, bool verbose) {
+void apply_tcp_listen_opts(int fd, const server_config_t *cfg, bool verbose) {
   if (!cfg || (cfg_tcp_rcvbuf(cfg) <= 0 && cfg_tcp_sndbuf(cfg) <= 0)) return;
   static const int opts[2] = { SO_RCVBUF, SO_SNDBUF };
   static const char *const names[2] = { "SO_RCVBUF", "SO_SNDBUF" };
@@ -8017,7 +8017,7 @@ int main(int argc, char **argv) {
   // 0.8 A3: the helper programs (dns_child_sup.h): what they need is checked here, for the same reason
   {
     char sup_err[PATH_MAX + 400];
-    const child_env_t sup_env = { &g_config_db.config_a, g_config_path, &g_run_identity, dbsup.enabled ? &dbsup.id : NULL };
+    const child_env_t sup_env = { &g_config_db.config_a, g_config_path, &g_run_identity, dbsup.enabled ? &dbsup.id : NULL, restarted };
     if (!child_sup_init_all(&sup_env, sup_err, sizeof(sup_err))) {
       syslog(LOG_ERR, "[Config] (start.config) Refusing to start: %s", sup_err);
       free_server_config_fields(&g_config_db.config_a);

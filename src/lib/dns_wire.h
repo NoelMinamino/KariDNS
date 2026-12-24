@@ -153,6 +153,14 @@ typedef struct {
     int64_t store_fill_since;
 } karidns_status_t;
 
+/* tls.down_why of `karictl tlsstats` (0.8 A3): why karidns-tls ended last.  The numbers stay as they are */
+typedef enum {
+    KARIDNS_TLS_DOWN_NEVER = 0,
+    KARIDNS_TLS_DOWN_EXIT = 1, KARIDNS_TLS_DOWN_SIGNAL = 2,      /* down_detail: the exit status, the signal */
+    KARIDNS_TLS_DOWN_BROKEN = 3, KARIDNS_TLS_DOWN_STILL = 4, KARIDNS_TLS_DOWN_LOST = 5,      /* it was killed: it broke a rule of its link, stood still, or the Backend could not take its end of the link */
+    KARIDNS_TLS_DOWN_CANNOT_START = 6, KARIDNS_TLS_DOWN_VERSION = 7      /* no program ran; the one on disk was built for another server */
+} karidns_tls_down_t;
+
 #define KARIDNS_FILL_NONE    0   /* no zone store */
 #define KARIDNS_FILL_ON_DISK 1   /* what is stored survives a crash (no first fill runs, and the end of the last one is on disk) */
 #define KARIDNS_FILL_RUNS    2   /* the first fill runs without a journal */

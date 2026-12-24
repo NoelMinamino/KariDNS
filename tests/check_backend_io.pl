@@ -39,6 +39,7 @@ my @allow = (
     ['src/server/core/dns_child_sup.c', 'child_dgram_pair', 'socketpair', 1, 'manager', 'the pairs between the manager and the Backend (before the fork) or a helper program'],
     ['src/server/core/dns_child_sup.c', 'child_exec', 'dup2', 2, 'manager', 'a helper program between fork and exec'],
     ['src/server/core/dns_child_sup.c', 'child_exec', 'open', 1, 'manager', '/dev/null for a helper program'],
+    ['src/server/core/dns_child_sup.c', 'child_group_once', 'pipe2', 1, 'start', 'the messages of a helper program that runs for a moment before the server starts'],
     ['src/server/core/dns_child_sup.c', 'child_send_fds', 'sendmsg', 1, 'manager', 'to a helper program, or the Backend\'s part of its start, on a pair of the manager'],
     ['src/server/core/dns_child_sup.c', 'fork_child', 'fork', 1, 'manager', 'a helper program'],
     ['src/server/core/dns_child_sup.c', 'log_pipe', 'pipe2', 1, 'manager', 'the messages of a helper program'],
@@ -125,9 +126,14 @@ my @allow = (
     ['src/server/core/dns_server_core.c', 'worker_thread_func', 'kqueue', 1, 'start', 'a worker\'s kqueue'],
     ['src/server/core/dns_server_core.c', 'worker_thread_func', 'listen', 1, 'start', 'as bind()'],
     ['src/server/core/dns_server_core.c', 'worker_thread_func', 'socket', 1, 'start', 'as bind()'],
+    ['src/server/core/dns_tls_link.c', 'tls_accept', 'accept4', 1, 'given', 'DNS-over-TLS clients, on the listeners of the start; the socket takes over their rights'],
+    ['src/server/core/dns_tls_link.c', 'tls_link_recv', 'mmap', 1, 'given', 'the memory of the link to karidns-tls: a sealed memfd of the manager, received on the socket pair of the start'],
+    ['src/server/core/dns_tls_link.c', 'tls_pass_socket', 'sendmsg', 1, 'given', 'a client\'s socket to karidns-tls, on the channel the manager made; no destination'],
     ['src/server/core/dns_tls_sup.c', 'h_open', 'mmap', 1, 'start', 'the counters of karidns-tls, for the manager and the Backend'],
     ['src/server/core/dns_tls_sup.c', 'h_open', 'pipe2', 1, 'start', 'the Backend\'s requests to the manager for a reload'],
     ['src/server/core/dns_tls_sup.c', 'h_open', 'shm_open', 1, 'start', 'the counters of karidns-tls'],
+    ['src/server/core/dns_tls_sup.c', 'link_make', 'eventfd', 2, 'manager', 'the bells of the link between the Backend and karidns-tls, new for each start of it'],
+    ['src/server/core/dns_tls_sup.c', 'link_make', 'memfd_create', 1, 'manager', 'the memory of that link'],
     ['src/server/core/dns_tls_sup.c', 'listener_open', 'bind', 1, 'start', 'the DNS-over-TLS listeners'],
     ['src/server/core/dns_tls_sup.c', 'listener_open', 'listen', 1, 'start', 'as bind()'],
     ['src/server/core/dns_tls_sup.c', 'listener_open', 'socket', 1, 'start', 'as bind()'],
@@ -169,7 +175,7 @@ my @allow = (
 );
 
 # files that only the Backend runs, and headers whose functions only the manager calls (the calls in them are "manager" above)
-my @backend_only = qw(src/server/core/dns_tls_link.c src/server/core/dns_tls_msg.c src/server/core/dns_msg_serve.h);
+my @backend_only = qw(src/server/core/dns_tls_conn.c src/server/core/dns_tls_link.c src/server/core/dns_tls_msg.c src/server/core/dns_msg_serve.h);
 my @manager_only = qw(src/server/core/dns_tls_sup.h src/server/core/dns_child_sup.h);
 
 my ($root, $list);

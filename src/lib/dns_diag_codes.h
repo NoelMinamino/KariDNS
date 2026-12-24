@@ -90,6 +90,7 @@ X (CONF_TLS_FILE, "conf.tls.file", 'E', "a certificate, key or CA file of a tls 
 X (CONF_TLS_KEY_MISMATCH, "conf.tls.key-mismatch", 'E', "the private key of a tls statement does not belong to its certificate")
 X (CONF_TLS_CIPHERS, "conf.tls.ciphers", 'E', "ciphers or cipher-suites of a tls statement is not a list that OpenSSL takes")
 X (CONF_TLS_EXPIRED, "conf.tls.expired", 'W', "the certificate of a tls statement has expired or is not valid yet")
+X (CONF_TLS_CLIENTS, "conf.tls.clients", 'W', "tls-clients needs more open files than this process may have: under the same limit karidns takes fewer clients over TLS")
 X (CONF_TLS_PROGRAM, "conf.tls.program", 'E', "karidns-tls, the program of the DNS-over-TLS listeners, is missing or fails the ownership, mode or execute checks")
 X (CONF_XFR_SOURCE_LIST, "conf.xfr-source.list", 'I', "the transfer and NOTIFY source addresses")
 X (CONF_STARTUP_NOTIFY_RATE, "conf.startup-notify-rate", 'N', "startup-notify-rate is accepted but has no effect")

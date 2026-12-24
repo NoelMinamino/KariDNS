@@ -1,4 +1,4 @@
-.TH KARICHECK 8 "2026-12-23" "KariDNS" "KariDNS Manual"
+.TH KARICHECK 8 "2026-12-24" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karicheck.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karicheck \- Configuration and Zone File Validation Utility for KariDNS
@@ -1597,6 +1597,12 @@ OpenSSL takes
 .br
 \fIMeaning:\fR the certificate of a tls statement has expired or is not valid
 yet
+.TP 8
+\fBconf.tls.clients\fR
+\fISeverity:\fR warning
+.br
+\fIMeaning:\fR tls-clients needs more open files than this process may have:
+under the same limit karidns takes fewer clients over TLS
 .TP 8
 \fBconf.tls.program\fR
 \fISeverity:\fR error

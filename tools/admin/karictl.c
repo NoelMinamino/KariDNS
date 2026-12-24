@@ -762,6 +762,27 @@ static int tls_fetch(const char *conf_path, const char *cli_sock, ipc_ctr_t *c, 
     return ctr_get(c, n, "enabled") ? n : 0;
 }
 
+/* Queries over TLS: part of the zones' TCP counters.  c was fetched before t, so there are never more of them; a zone that left memory without the zone store took its counters along */
+static unsigned long long tls_queries(const ipc_ctr_t *c, int n, const karidns_stats_total_t *t) {
+    const unsigned long long q = ctr_get(c, n, "queries");
+    return q < t->tcp_queries ? q : t->tcp_queries;
+}
+
+/* Why karidns-tls ended last (karidns_tls_down_t) */
+static void tls_down_text(const ipc_ctr_t *c, int n, char *b, size_t len) {
+    const unsigned long long why = ctr_get(c, n, "down_why"), d = ctr_get(c, n, "down_detail");
+    switch (why) {
+        case KARIDNS_TLS_DOWN_SIGNAL: snprintf(b, len, "it was killed by signal %llu", d); break;
+        case KARIDNS_TLS_DOWN_EXIT: snprintf(b, len, "it ended with status %llu", d); break;
+        case KARIDNS_TLS_DOWN_VERSION: snprintf(b, len, "the program on disk is of another version than the running server: restart the server"); break;
+        case KARIDNS_TLS_DOWN_BROKEN: snprintf(b, len, "it broke the rules of its link to the server and was killed"); break;
+        case KARIDNS_TLS_DOWN_STILL: snprintf(b, len, "it stood still and was killed"); break;
+        case KARIDNS_TLS_DOWN_LOST: snprintf(b, len, "the server could not take its end of the link to it (no descriptor or no memory left?)"); break;
+        case KARIDNS_TLS_DOWN_CANNOT_START: snprintf(b, len, "it cannot be started"); break;
+        default: snprintf(b, len, "it has not been started yet"); break;
+    }
+}
+
 
 /* 0.8 A2: the program zones' plugins (`plugins`: one line per zone, "zone=... view=... mode=... state=... key=value ...", text, so that a server of another version only has
  * more or fewer keys).  Best effort for `stats`: a server that does not know the command answers ERROR and nothing is shown. */
@@ -894,7 +915,7 @@ static void prom_tls(const ipc_ctr_t *c, int n) {
         { "running", "karidns_tls_up", "gauge", "1 when karidns-tls (DNS over TLS) is running, 0 while it waits to be started again." },
         { "active", "karidns_tls_clients", "gauge", "DNS-over-TLS connections open now, those in their handshake included." },
         { "accepted", "karidns_tls_accepted_total", "counter", "DNS-over-TLS connections accepted." },
-        { "refused", "karidns_tls_refused_total", "counter", "DNS-over-TLS connections closed at accept: tls-clients were open, or the listener had no certificate." },
+        { "refused", "karidns_tls_refused_total", "counter", "DNS-over-TLS connections closed at accept: tls-clients were open, or karidns-tls did not run." },
         { "handshakes", "karidns_tls_handshakes_total", "counter", "TLS handshakes completed." },
         { "handshake_errors", "karidns_tls_handshake_errors_total", "counter", "TLS handshakes that failed or were not finished in time." },
         { "reloads", "karidns_tls_certificate_loads_total", "counter", "Certificates loaded, at the start and at reloads." },
@@ -940,6 +961,7 @@ static void json_plugins(const plugin_row_t *pl, int npl) {
 }
 
 static void prom_server(const karidns_status_t *st, const karidns_stats_total_t *t, const ipc_ctr_t *ipc, int nipc, const ipc_ctr_t *tls, int ntls, const plugin_row_t *pl, int npl) {
+    const unsigned long long dot = tls_queries(tls, ntls, t);
     uint64_t unzoned = 0;
     for (int r = 0; r < KARIDNS_STATS_RCODES; r++) unzoned += t->unzoned_responses[r];
     prom_family("karidns_build_info", "gauge", "The running KariDNS version (value 1).");
@@ -995,7 +1017,8 @@ static void prom_server(const karidns_status_t *st, const karidns_stats_total_t 
     printf("karidns_store_fill_since_seconds %lld\n", (long long)st->store_fill_since);
     prom_family("karidns_queries_total", "counter", "Queries answered for a zone, by transport (queries no zone answered are in karidns_unzoned_responses_total).");
     printf("karidns_queries_total{proto=\"udp\"} %llu\n", ULL(t->queries_total - t->tcp_queries));
-    printf("karidns_queries_total{proto=\"tcp\"} %llu\n", ULL(t->tcp_queries));
+    printf("karidns_queries_total{proto=\"tcp\"} %llu\n", ULL(t->tcp_queries) - dot);
+    if (ntls > 0) printf("karidns_queries_total{proto=\"dot\"} %llu\n", dot);
     prom_family("karidns_responses_total", "counter", "Responses, by RCODE: the zones' (NOERROR includes NODATA) and those of queries no zone answered.");
     printf("karidns_responses_total{rcode=\"NOERROR\"} %llu\n", ULL(t->responses_noerror + t->responses_nodata + t->unzoned_responses[0]));
     printf("karidns_responses_total{rcode=\"FORMERR\"} %llu\n", ULL(t->unzoned_responses[1]));
@@ -1082,7 +1105,10 @@ static void json_server(const karidns_status_t *st, const karidns_stats_total_t 
            st->db_state == KARIDNS_DB_STATE_STARTING ? "starting" : st->db_state == KARIDNS_DB_STATE_READY ? "ready" : "none", (long long)st->db_state_ms,
            ULL(st->db_zones_unread), ULL(st->db_start_dropped));
     printf(",\"store_fill\":\"%s\",\"store_fill_since\":%lld", store_fill_name(st->store_fill), (long long)st->store_fill_since);
-    printf(",\"queries\":{\"udp\":%llu,\"tcp\":%llu}", ULL(t->queries_total - t->tcp_queries), ULL(t->tcp_queries));
+    const unsigned long long dot = tls_queries(tls, ntls, t);
+    printf(",\"queries\":{\"udp\":%llu,\"tcp\":%llu", ULL(t->queries_total - t->tcp_queries), ULL(t->tcp_queries) - dot);
+    if (ntls > 0) printf(",\"dot\":%llu", dot);
+    printf("}");
     printf(",\"responses\":{\"NOERROR\":%llu,\"FORMERR\":%llu,\"SERVFAIL\":%llu,\"NXDOMAIN\":%llu,\"NOTIMP\":%llu,\"REFUSED\":%llu",
            ULL(t->responses_noerror + t->responses_nodata + t->unzoned_responses[0]), ULL(t->unzoned_responses[1]),
            ULL(t->responses_servfail + t->unzoned_responses[2]), ULL(t->responses_nxdomain + t->unzoned_responses[3]),
@@ -1377,13 +1403,13 @@ static int karictl_stats(const char *conf_path, const char *cli_sock, const stat
     karidns_status_t st;
     karidns_stats_total_t tot;
     int rc = ctl_fetch_struct(conf_path, cli_sock, "status", &st, sizeof(st));
+    ipc_ctr_t tls[IPC_CTR_MAX];
+    const int ntls = rc == 0 ? tls_fetch(conf_path, cli_sock, tls, IPC_CTR_MAX) : 0;      /* (before the totals: tls_queries()) */
     if (rc == 0) rc = ctl_fetch_struct(conf_path, cli_sock, "stats", &tot, sizeof(tot));
     if (rc != 0) return rc;
     st.version[sizeof(st.version) - 1] = '\0';
     ipc_ctr_t ipc[IPC_CTR_MAX];
     const int nipc = ipc_fetch(conf_path, cli_sock, ipc, IPC_CTR_MAX);
-    ipc_ctr_t tls[IPC_CTR_MAX];
-    const int ntls = tls_fetch(conf_path, cli_sock, tls, IPC_CTR_MAX);
     static plugin_row_t plugins[PLUGIN_ROWS_MAX];
     const int nplugins = plugin_fetch(conf_path, cli_sock, plugins, PLUGIN_ROWS_MAX);
 
@@ -2092,11 +2118,16 @@ int main(int argc, char **argv) {
                 ipc_ctr_t tls[IPC_CTR_MAX];
                 const int n = tls_fetch(conf_path, cli_sock_path, tls, IPC_CTR_MAX);
                 if (n > 0) {
-                    printf("DNS over TLS: %s, %llu connection(s) open, %llu handshakes (%llu failed), %llu connection(s) refused\n",
-                           ctr_get(tls, n, "running") ? "running" : "DOWN (karidns-tls is started again soon)", ctr_get(tls, n, "active"), ctr_get(tls, n, "handshakes"),
-                           ctr_get(tls, n, "handshake_errors"), ctr_get(tls, n, "refused"));
-                    printf("DNS over TLS certificates loaded: %llu (%llu refused); starts of karidns-tls: %llu\n", ctr_get(tls, n, "reloads"), ctr_get(tls, n, "reload_errors"),
+                    char why[200];
+                    tls_down_text(tls, n, why, sizeof(why));
+                    if (ctr_get(tls, n, "running")) printf("DNS over TLS: running");
+                    else printf("DNS over TLS: DOWN, karidns-tls does not run: %s (the log has more, tls.*); it is started again soon", why);
+                    printf(", %llu connection(s) open, %llu handshakes (%llu failed), %llu connection(s) refused, %llu queries\n", ctr_get(tls, n, "active"), ctr_get(tls, n, "handshakes"),
+                           ctr_get(tls, n, "handshake_errors"), ctr_get(tls, n, "refused"), ctr_get(tls, n, "queries"));
+                    printf("DNS over TLS certificates loaded: %llu (%llu refused); starts of karidns-tls: %llu", ctr_get(tls, n, "reloads"), ctr_get(tls, n, "reload_errors"),
                            ctr_get(tls, n, "starts"));
+                    if (ctr_get(tls, n, "running") && ctr_get(tls, n, "down_why")) printf(" (before the last one: %s)", why);
+                    printf("\n");
                     if (ctr_get(tls, n, "listeners_down") > 0) printf("DNS over TLS: %llu listener(s) WITHOUT A CERTIFICATE close every connection (see the log)\n", ctr_get(tls, n, "listeners_down"));
                 }
             }

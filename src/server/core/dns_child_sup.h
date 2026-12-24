@@ -118,6 +118,7 @@ typedef struct {
   const char *config_path;
   const run_identity_t *run_id;            /* options { user / group } */
   const run_identity_t *loader_id;         /* karidns-dbloader's; NULL: there is none */
+  bool restarted;                          /* restart-on-crash: this server ran before.  What a first start refuses must not keep it down now */
 } child_env_t;
 
 typedef struct child_group child_group_t;
@@ -170,6 +171,7 @@ struct child_group {
   bool shutdown;                           /* the server ends: nothing is started again */
   int64_t kill_at_ms;                      /* stopping: SIGKILL then */
   bool restart_pending;
+  bool no_start;                           /* the last start came to nothing: no program ran, so ops->ended() did not say so */
   int64_t started_ms, restart_at_ms;
   unsigned backoff_s;                      /* the wait after the next end */
   unsigned long starts;
@@ -184,6 +186,9 @@ struct child_group {
 
 /* Every program of g can be executed, and its limits are written.  For ops->init() */
 bool child_group_check(const child_group_t *g, char *err, size_t errlen);
+/* For ops->init(): program 0 runs once, now, with the descriptors and arguments of st and with everything else as in a start (user, limits, an empty environment), and its end is waited for, ms at most
+ * (then it is killed).  Its exit status, or -1: it could not be run, or was killed (said).  said: its first line of severity error, without the severity and the "[Prefix] (code) ", or why -1 */
+int child_group_once(child_group_t *g, const child_start_t *st, int ms, char *said, size_t len);
 /* The Backend's part of a start, in ops->started(ok): one message with nfd descriptors on sock (SOCK_DGRAM or SOCK_SEQPACKET).  The descriptors are taken over: closed when they are sent,
  * or given up.  When the socket is full the message is tried again in every turn; after CHILD_HAND_MS, or at any other error, the group is killed (its end leads to the next start).  false: that happened now,
  * or the group does not run (nothing is sent for a program that is gone or was told to end) */

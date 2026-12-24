@@ -69,6 +69,9 @@ static void bg_fetch_nonresident(const view_snapshot_t *view, const zref_t *pel)
   if (g_query_bg_fetch) g_query_bg_fetch(hv, zref_name(pel));
 }
 
+static _Atomic uint64_t g_tls_queries;
+uint64_t qe_tls_queries(void) { return atomic_load_explicit(&g_tls_queries, memory_order_relaxed); }
+
 /* allow-query / allow-query-on (BIND 9.20 ARM): what the ACL check needs besides the client address.  The transport sets the address
  * the query came to (query_set_local_addr()) right before it calls process_dns_query*(); the call reads it and clears it, so a caller
  * that does not set it (unit tests, fuzzers) gives "unknown".  t_qacl.key is the TSIG key the request was verified with. */
@@ -4266,6 +4269,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     zone_ctr_inc(db_entry, ZCTR_QUERIES);
     if (is_tcp) {
       zone_ctr_inc(db_entry, ZCTR_TCP);
+      if (edns_resp_is_tls()) atomic_fetch_add_explicit(&g_tls_queries, 1, memory_order_relaxed);      /* (after the one above: never more than that) */
     }
     if (edns.present) {
       ZONE_OBS_ADD(db_entry, edns_queries, 1);

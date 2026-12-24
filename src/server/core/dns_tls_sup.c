@@ -3,21 +3,30 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/capsicum.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include "dns_log.h"
 #include "dns_priv_sandbox.h"
+#include "dns_server_internal.h"
 #include "dns_utils.h"
+#include "dns_wire.h"
+#include "tls_ring.h"
 
 #define TLS_SUP_RETRY_MS 60000             /* the files of a listener without a certificate are tried this often */
+#define TLS_CHAN_ROOM (512 * 256)          /* of the channel: about 512 connections that karidns-tls has not taken yet (a datagram with a descriptor counts about 100 octets) */
 #define TLS_SUP_STOP_MS 10000              /* (the messages on their way get that long) */
 #define TLS_FDS_BESIDE 64                  /* descriptors of karidns-tls besides one for each client */
 #define TLS_AS_MAX (512ull << 20)
@@ -33,12 +42,40 @@ static void close_fd(int *fd) {
   *fd = -1;
 }
 
+static const char *exit_text(int code) {
+  switch (code) {
+    case TLS_EXIT_USAGE: return "it does not know the arguments of this server: the program on disk is of another version; restart the server";
+    case TLS_EXIT_LAYOUT: return "it was built for another version of this server: restart the server";
+    case TLS_EXIT_LINK: return "the server broke the rules of the link to it";
+    case TLS_EXIT_CERT: return "a tls statement cannot be used";
+    default: return NULL;
+  }
+}
+
 /* ---- the profiles ---- */
+
+/* The message of a tls statement for karidns-tls */
+static void profile_msg(tls_ctx_msg_t *m, const tls_profile_t *t, uint32_t listeners, uint32_t seq) {
+  memset(m, 0, sizeof(*m));
+  m->magic = TLS_MSG_MAGIC;
+  m->type = TLS_MSG_CTX;
+  m->listeners = listeners;
+  m->seq = seq;
+  m->protocols = t->protocols;
+  m->prefer_server_ciphers = t->prefer_server_ciphers;
+  m->session_tickets = !t->session_tickets_set || t->session_tickets;
+  m->has_ca = t->ca_file != NULL;
+  snprintf(m->name, sizeof(m->name), "%s", t->name);
+  snprintf(m->ciphers, sizeof(m->ciphers), "%s", t->ciphers ? t->ciphers : "");
+  snprintf(m->cipher_suites, sizeof(m->cipher_suites), "%s", t->cipher_suites ? t->cipher_suites : "");
+}
 
 /* The profiles that the bound listeners use in cfg.  A listener that cfg does not have any more is in none: it keeps its certificate until the restart that removes it */
 static void profiles_from(tls_sup_t *s, const server_config_t *cfg) {
   s->nprof = 0;
   s->idle_ms = cfg_tls_idle_ms(cfg);
+  s->initial_ms = cfg_tls_initial_ms(cfg);
+  s->handshake_ms = cfg_tls_handshake_ms(cfg);
   for (int p = 0; p < cfg->tls_profile_count && p < KARIDNS_TLS_PROFILES_MAX; p++) {
     const tls_profile_t *t = &cfg->tls_profiles[p];
     uint32_t bits = 0;
@@ -50,17 +87,7 @@ static void profiles_from(tls_sup_t *s, const server_config_t *cfg) {
     if (!bits || !t->cert_file || !t->key_file) continue;
     tls_sup_profile_t *q = &s->prof[s->nprof++];
     memset(q, 0, sizeof(*q));
-    q->m.magic = TLS_MSG_MAGIC;
-    q->m.type = TLS_MSG_CTX;
-    q->m.listeners = bits;
-    q->m.seq = s->reread.loaded;            /* (kept with the profile: a later reload that cannot be read is answered, and these files are not those of its number) */
-    q->m.protocols = t->protocols;
-    q->m.prefer_server_ciphers = t->prefer_server_ciphers;
-    q->m.session_tickets = !t->session_tickets_set || t->session_tickets;
-    q->m.has_ca = t->ca_file != NULL;
-    snprintf(q->m.name, sizeof(q->m.name), "%s", t->name);
-    snprintf(q->m.ciphers, sizeof(q->m.ciphers), "%s", t->ciphers ? t->ciphers : "");
-    snprintf(q->m.cipher_suites, sizeof(q->m.cipher_suites), "%s", t->cipher_suites ? t->cipher_suites : "");
+    profile_msg(&q->m, t, bits, s->reread.loaded);      /* (its number is kept with the profile: a later reload that cannot be read is answered, and these files are not those of its number) */
     snprintf(q->file[0], sizeof(q->file[0]), "%s", t->cert_file);
     snprintf(q->file[1], sizeof(q->file[1]), "%s", t->key_file);
     snprintf(q->file[2], sizeof(q->file[2]), "%s", t->ca_file ? t->ca_file : "");
@@ -118,6 +145,8 @@ static void send_profiles(tls_sup_t *s, uint32_t listeners, uint32_t refused) {
   end.seq = s->reread.loaded;
   end.refused = refused;
   end.idle_ms = s->idle_ms;
+  end.initial_ms = s->initial_ms;
+  end.handshake_ms = s->handshake_ms;
   if (!child_send_fds(s->ctl_fd, &end, sizeof(end), NULL, 0)) syslog(LOG_ERR, "[TLS] (tls.cert.refused) cannot tell karidns-tls to use the certificates: %m");
 }
 
@@ -156,10 +185,81 @@ static void check_down(tls_sup_t *s) {
   if (down && now - s->retry_ms >= s->retry_every_ms) send_profiles(s, down, 0);
 }
 
+/* ---- the link ---- */
+
+static void link_close(tls_sup_t *s) {
+  close_fd(&s->link.mem);
+  close_fd(&s->link.bell_b);
+  close_fd(&s->link.bell_t);
+  close_fd(&s->link.chan[0]);
+  close_fd(&s->link.chan[1]);
+}
+
+/* A new link: the memory cannot change its size any more, not even by a descriptor with all rights (a mapping of pages that are gone is a SIGBUS); a bell never holds up the one who rings:
+ * its peer can fill the counter, and nobody has the right to take EFD_NONBLOCK away.  false: errno */
+static bool link_make(tls_sup_t *s) {
+  s->link.mem = memfd_create("karidns-tls link", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+  s->link.bell_b = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  s->link.bell_t = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  if (s->link.mem >= 0 && s->link.bell_b >= 0 && s->link.bell_t >= 0 && ftruncate(s->link.mem, (off_t)sizeof(tls_link_mem_t)) == 0 &&
+      fcntl(s->link.mem, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) == 0 && child_dgram_pair(s->link.chan, TLS_CHAN_ROOM)) return true;
+  const int e = errno;
+  link_close(s);
+  errno = e;
+  return false;
+}
+
+/* The Backend's part of the link goes to it, each descriptor with the rights that it needs */
+static void link_hand(tls_sup_t *s) {
+  cap_rights_t map, event, write, send;
+  int fds[TLS_LINK_FDS];
+  cap_rights_init(&map, CAP_MMAP_RW);
+  cap_rights_init(&event, CAP_EVENT);
+  cap_rights_init(&write, CAP_WRITE);
+  cap_rights_init(&send, CAP_SEND);
+  fds[TLS_LINK_MEM] = s->link.mem;
+  fds[TLS_LINK_BELL] = s->link.bell_b;
+  fds[TLS_LINK_PEER_BELL] = s->link.bell_t;
+  fds[TLS_LINK_CHAN] = s->link.chan[0];
+  const bool ok = limit_fd_rights(s->link.mem, &map, "TLS link") && limit_fd_rights(s->link.bell_b, &event, "TLS bell") && limit_fd_rights(s->link.bell_t, &write, "TLS bell") &&
+                  limit_fd_rights(s->link.chan[0], &send, "TLS channel");
+  if (!ok) {
+    link_close(s);
+    child_group_kill(&s->g, "the rights of its link cannot be limited");
+    return;
+  }
+  const tls_ctl_msg_t m = { TLS_CTL_MAGIC, TLS_CTL_LINK, s->epoch, 0 };
+  s->link.mem = s->link.bell_b = s->link.bell_t = s->link.chan[0] = -1;      /* (child_group_hand() has them now, whatever comes of it) */
+  s->down_owed = 0;                        /* (a newer link says that the one before is over) */
+  (void)child_group_hand(&s->g, s->be_fd, &m, sizeof(m), fds, TLS_LINK_FDS);
+}
+
+/* The Backend hears that karidns-tls is gone.  A full socket: again in the next turn */
+static void say_down(tls_sup_t *s) {
+  const tls_ctl_msg_t m = { TLS_CTL_MAGIC, TLS_CTL_DOWN, s->down_owed, 0 };
+  if (s->down_owed && (child_send_fds(s->be_fd, &m, sizeof(m), NULL, 0) || (errno != EAGAIN && errno != EWOULDBLOCK && errno != ENOBUFS))) s->down_owed = 0;
+}
+
+/* The Backend says that link `epoch` (0: the present one) is of no use.  It says so once a second until the link is gone, so a lost message does not matter */
+static void link_bad(tls_sup_t *s, uint32_t epoch, uint32_t why) {
+  char text[200];
+  if ((epoch != 0 && epoch != s->epoch) || !child_group_running(&s->g)) return;
+  if (why == TLS_LINK_LOST) snprintf(text, sizeof(text), "%s", tls_broken_text(TLS_LINK_LOST));
+  else snprintf(text, sizeof(text), "it broke the rules of its link to the server (%s)", tls_broken_text((tls_broken_t)why));
+  s->bad_why = why;
+  child_group_kill(&s->g, text);
+}
+
+/* For `karictl status` */
+static void down_because(karidns_tls_down_t why, uint32_t detail) {
+  atomic_store_explicit(&g_tls_shm->down_detail, detail, memory_order_relaxed);
+  atomic_store_explicit(&g_tls_shm->down_why, why, memory_order_relaxed);
+}
+
 /* ---- the start of the server ---- */
 
 /* A listener as the workers' TCP listeners are (dns_server_core.c worker_thread_func()), but one for the whole Backend.  -1: errno */
-static int listener_open(const listen_addr_t *la) {
+static int listener_open(const listen_addr_t *la, const server_config_t *cfg, bool verbose) {
   struct sockaddr_storage ss;
   const int one = 1;
   socklen_t sl;
@@ -182,6 +282,7 @@ static int listener_open(const listen_addr_t *la) {
   (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
   (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));      /* (an accepted socket takes it over: nobody has the right to set an option on one) */
   if (la->family == AF_INET6) (void)setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one));
+  apply_tcp_listen_opts(fd, cfg, verbose); /* tcp-receive-buffer, tcp-send-buffer: a client's socket takes them over */
   if (bind(fd, (struct sockaddr *)&ss, sl) == 0 && listen(fd, 1024) == 0) return fd;
   const int e = errno;
   close(fd);
@@ -193,9 +294,9 @@ static void listeners_close(void) {
   for (int i = 0; i < KARIDNS_TLS_LISTEN_MAX; i++) close_fd(&g_tls_listen_fd[i]);
 }
 
-static bool listeners_open(const tls_sup_t *s, char *err, size_t errlen) {
+static bool listeners_open(const tls_sup_t *s, bool verbose, char *err, size_t errlen) {
   for (int i = 0; i < s->nlisten; i++) {
-    g_tls_listen_fd[i] = listener_open(&s->addr[i]);
+    g_tls_listen_fd[i] = listener_open(&s->addr[i], s->start_cfg, verbose && i == 0);
     if (g_tls_listen_fd[i] >= 0) continue;
     snprintf(err, errlen, "cannot listen on TCP port %d on %s for DNS over TLS: %s", (int)s->addr[i].port, s->addr[i].text, strerror(errno));
     listeners_close();
@@ -204,13 +305,98 @@ static bool listeners_open(const tls_sup_t *s, char *err, size_t errlen) {
   return true;
 }
 
+/* The descriptors that a program of ours can have: the hard limit and that of the system (setrlimit() says nothing when it gives less) */
+static unsigned long fds_allowed(void) {
+  struct rlimit rl;
+  int n = 0;
+  size_t len = sizeof(n);
+  unsigned long most = getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_max != RLIM_INFINITY ? (unsigned long)rl.rlim_max : ULONG_MAX;
+  if (sysctlbyname("kern.maxfilesperproc", &n, &len, NULL, 0) == 0 && n > 0 && (unsigned long)n < most) most = (unsigned long)n;
+  return most;
+}
+
+/* tls-clients, or fewer when karidns-tls cannot have a descriptor for each: with a full table it could not even say which client it has to turn away */
+static unsigned clients_possible(unsigned want) {
+  const unsigned long most = fds_allowed();
+  if (most >= (unsigned long)want + TLS_FDS_BESIDE) return want;
+  const unsigned n = most > TLS_FDS_BESIDE ? (unsigned)(most - TLS_FDS_BESIDE) : 1;
+  syslog(LOG_WARNING, "[TLS] (tls.clients.limited) at most %u clients at a time over TLS, not the %u of tls-clients: karidns-tls needs %u open files for those, and the limit is %lu (limits(1), login.conf "
+         "openfiles; kern.maxfilesperproc)", n, want, want + TLS_FDS_BESIDE, most);
+  return n;
+}
+
+#define TLS_CHECK_MS 20000                 /* (some 30 ms; a file system or a host that is slow) */
+
+/* Can a server use the certificates of these statements, and the ciphers of those that no listener uses?  Before the first start only (BIND 9.20 refuses it too): later the server lives without them.
+ * karidns-tls says it, as the user and with the limits and the sandbox that it has later: no process of karidns reads a private key.  false: err */
+static bool certificates_usable(tls_sup_t *s, const server_config_t *cfg, char *err, size_t errlen) {
+  static child_start_t st;
+  static cap_rights_t in, out;
+  char said[500];
+  int c[2], n = 0;
+  if (!child_dgram_pair(c, (int)(sizeof(tls_ctx_msg_t) + 512) * (KARIDNS_TLS_PROFILES_MAX + 1) * 2)) {
+    snprintf(err, errlen, "no descriptors for karidns-tls: %s", strerror(errno));
+    return false;
+  }
+  bool ok = true;
+  for (int i = 0; ok && i < s->nprof; i++, n++) {
+    int fds[3];
+    const int k = profile_open(&s->prof[i], fds, err, errlen);
+    ok = k > 0;
+    if (ok && !child_send_fds(c[0], &s->prof[i].m, sizeof(s->prof[i].m), fds, k)) {
+      snprintf(err, errlen, "tls '%s': its files cannot be handed to karidns-tls: %s", s->prof[i].m.name, strerror(errno));
+      ok = false;
+    }
+    for (int j = 0; j < k; j++) close(fds[j]);
+  }
+  tls_ctx_msg_t m;
+  for (int p = 0; ok && p < cfg->tls_profile_count && p < KARIDNS_TLS_PROFILES_MAX; p++) {
+    const tls_profile_t *const t = &cfg->tls_profiles[p];
+    bool used = false;
+    for (int i = 0; i < s->nprof; i++) used = used || strcasecmp(s->prof[i].m.name, t->name) == 0;
+    if (used || (!t->ciphers && !t->cipher_suites)) continue;
+    profile_msg(&m, t, 0, 0);
+    m.has_ca = 0;
+    ok = child_send_fds(c[0], &m, sizeof(m), NULL, 0);
+    if (!ok) snprintf(err, errlen, "tls '%s': cannot be handed to karidns-tls: %s", t->name, strerror(errno));
+    n++;
+  }
+  memset(&m, 0, sizeof(m));
+  m.magic = TLS_MSG_MAGIC;
+  m.type = TLS_MSG_COMMIT;
+  if (ok && n > 0) {
+    memset(&st, 0, sizeof(st));
+    cap_rights_init(&in, CAP_READ);
+    cap_rights_init(&out, CAP_WRITE);
+    st.log_rights = &out;
+    child_fd(&st, c[1], &in);
+    child_arg(&st, "--link");
+    child_arg(&st, "%u", TLS_LAYOUT);
+    child_arg(&st, "--role");
+    child_arg(&st, "check");
+    const int rc = child_send_fds(c[0], &m, sizeof(m), NULL, 0) ? child_group_once(&s->g, &st, TLS_CHECK_MS, said, sizeof(said)) : -1;
+    ok = rc == 0;
+    const char *const what = rc > 0 ? exit_text(rc) : NULL;
+    if (rc == TLS_EXIT_CERT) snprintf(err, errlen, "%s", said);
+    else if (!ok) snprintf(err, errlen, "karidns-tls cannot check the certificates: %s", what ? what : said);
+  }
+  close(c[0]);
+  close(c[1]);
+  return ok;
+}
+
 static bool h_init(child_group_t *g, const child_env_t *env, char *err, size_t errlen) {
   tls_sup_t *const s = g->ctx;
   const server_config_t *const cfg = env->cfg;
-  if (cfg->tls_listen_count == 0) return true;
+  if (cfg->tls_listen_count == 0) {        /* (nothing of karidns-tls is needed: without the program the ciphers of a statement that nobody uses are not looked at) */
+    g->id[0] = env->run_id;
+    if (env->restarted || snprintf(g->path[0], sizeof(g->path[0]), "%s", cfg_tls_proxy_path(cfg)) >= (int)sizeof(g->path[0])) return true;
+    char no[300];
+    return !child_group_check(g, no, sizeof(no)) || certificates_usable(s, cfg, err, errlen);
+  }
   s->nlisten = cfg->tls_listen_count;
   for (int i = 0; i < s->nlisten; i++) s->addr[i] = cfg->tls_listen[i].a;
-  s->max_clients = cfg_tls_clients(cfg);
+  s->max_clients = g_tls_max_clients = clients_possible(cfg_tls_clients(cfg));
   s->prog.lim.nofile.v = s->max_clients + TLS_FDS_BESIDE;
   g->id[0] = env->run_id;
   if (snprintf(g->path[0], sizeof(g->path[0]), "%s", cfg_tls_proxy_path(cfg)) >= (int)sizeof(g->path[0]) ||
@@ -218,21 +404,16 @@ static bool h_init(child_group_t *g, const child_env_t *env, char *err, size_t e
     snprintf(err, errlen, "tls-proxy-path or the path of the configuration file is too long");
     return false;
   }
-  if (!child_group_check(g, err, errlen)) return false;
+  if (!env->restarted && !child_group_check(g, err, errlen)) return false;      /* (a server that was there and crashed comes up in any case; group_start() says it again) */
   s->prof = calloc(KARIDNS_TLS_PROFILES_MAX, sizeof(*s->prof));
   if (!s->prof) {
     snprintf(err, errlen, "out of memory");
     return false;
   }
   profiles_from(s, cfg);
-  bool ok = true;
-  for (int i = 0; ok && i < s->nprof; i++) {
-    int fds[3];
-    int n = profile_open(&s->prof[i], fds, err, errlen);
-    ok = n > 0;
-    while (n > 0) close(fds[--n]);
-  }
-  if (ok) ok = listeners_open(s, err, errlen);          /* (tried now, where the terminal still sees the reason; opened for good by h_open(), after the broker is forked) */
+  bool ok = env->restarted || certificates_usable(s, cfg, err, errlen);      /* (the same: check_down() says what is missing) */
+  s->start_cfg = cfg;
+  if (ok) ok = listeners_open(s, false, err, errlen);   /* (tried now, where the terminal still sees the reason; opened for good by h_open(), after the broker is forked) */
   listeners_close();
   if (!ok) {
     tls_sup_free(s);
@@ -244,7 +425,9 @@ static bool h_init(child_group_t *g, const child_env_t *env, char *err, size_t e
 
 static bool h_open(child_group_t *g, char *err, size_t errlen) {
   tls_sup_t *const s = g->ctx;
-  if (!listeners_open(s, err, errlen)) return false;
+  const bool open = listeners_open(s, true, err, errlen);
+  s->start_cfg = NULL;
+  if (!open) return false;
   s->shm_fd = shm_open(SHM_ANON, O_RDWR | O_CLOEXEC, 0600);
   void *m = MAP_FAILED;
   if (s->shm_fd >= 0 && ftruncate(s->shm_fd, (off_t)sizeof(tls_shm_t)) == 0) m = mmap(NULL, sizeof(tls_shm_t), PROT_READ | PROT_WRITE, MAP_SHARED, s->shm_fd, 0);
@@ -266,6 +449,13 @@ static bool h_open(child_group_t *g, char *err, size_t errlen) {
   }
   s->req_fd = q[0];
   g_tls_req_fd = q[1];
+  int c[2];
+  if (!child_dgram_pair(c, 8 * (int)sizeof(tls_ctl_msg_t) + 4096)) {
+    snprintf(err, errlen, "cannot make the socket pair for the links to karidns-tls: %s", strerror(errno));
+    return false;
+  }
+  s->be_fd = c[0];
+  g_tls_ctl_fd = c[1];
   return true;
 }
 
@@ -273,6 +463,7 @@ static void h_after_fork_manager(child_group_t *g) {
   const tls_sup_t *const s = g->ctx;
   listeners_close();
   close_fd(&g_tls_req_fd);
+  close_fd(&g_tls_ctl_fd);
   if (!child_fd_sigio(s->req_fd)) syslog(LOG_WARNING, "[TLS] Cannot arm SIGIO: %m; a reload of the certificates waits for the next poll");
 }
 
@@ -282,25 +473,36 @@ static void h_close_in_child(child_group_t *g, child_role_t role) {
   close_fd(&s->req_fd);
   close_fd(&s->ctl_fd);
   close_fd(&s->ctl_theirs);
+  close_fd(&s->be_fd);
+  link_close(s);
   if (role == CHILD_ROLE_BACKEND) {
-    cap_rights_t w;
+    /* Each that cannot be limited is closed (said there): a listener that is not served, and without the others no DNS over TLS at all.  A client's socket takes over the rights of its
+     * listener: no CAP_SETSOCKOPT and no CAP_FCNTL, so whoever gets it can neither change its options nor make it blocking */
+    cap_rights_t w, in, lst;
     cap_rights_init(&w, CAP_WRITE);
-    if (g_tls_req_fd >= 0 && !limit_fd_rights(g_tls_req_fd, &w, "TLS reload requests")) close_fd(&g_tls_req_fd);      /* (said there; without it a reload does not reach the certificates) */
+    cap_rights_init(&in, CAP_RECV, CAP_EVENT);
+    cap_rights_init(&lst, CAP_ACCEPT, CAP_EVENT, CAP_READ, CAP_WRITE, CAP_SHUTDOWN, CAP_GETPEERNAME, CAP_GETSOCKNAME, CAP_GETSOCKOPT);
+    if (g_tls_req_fd >= 0 && !limit_fd_rights(g_tls_req_fd, &w, "TLS requests")) close_fd(&g_tls_req_fd);
+    if (g_tls_ctl_fd >= 0 && !limit_fd_rights(g_tls_ctl_fd, &in, "TLS links")) close_fd(&g_tls_ctl_fd);
+    for (int i = 0; i < KARIDNS_TLS_LISTEN_MAX; i++)
+      if (g_tls_listen_fd[i] >= 0 && !limit_fd_rights(g_tls_listen_fd[i], &lst, "TLS listener")) close_fd(&g_tls_listen_fd[i]);
     return;
   }
   listeners_close();
   close_fd(&g_tls_req_fd);
+  close_fd(&g_tls_ctl_fd);
 }
 
 /* ---- karidns-tls ---- */
 
-/* The descriptors karidns-tls expects: 3 the certificates, 4 the counters */
+/* The descriptors karidns-tls expects (karidns_tls.c): 3 the certificates, 4 the counters, 5 the memory of the link, 6 the channel, 7 the bell that wakes it, 8 the one that wakes the Backend */
 static bool h_prepare(child_group_t *g, child_start_t *st, char *err, size_t errlen) {
   tls_sup_t *const s = g->ctx;
   int ctl[2];
-  static cap_rights_t in, map, out;
-  if (!child_dgram_pair(ctl, (int)(sizeof(tls_ctx_msg_t) + 512) * (KARIDNS_TLS_PROFILES_MAX + 1) * 2)) {
+  static cap_rights_t in, map, out, event;
+  if (!link_make(s) || !child_dgram_pair(ctl, (int)(sizeof(tls_ctx_msg_t) + 512) * (KARIDNS_TLS_PROFILES_MAX + 1) * 2)) {
     snprintf(err, errlen, "no descriptors: %s", strerror(errno));
+    link_close(s);
     return false;
   }
   s->ctl_fd = ctl[0];
@@ -308,12 +510,21 @@ static bool h_prepare(child_group_t *g, child_start_t *st, char *err, size_t err
   cap_rights_init(&in, CAP_READ, CAP_EVENT);
   cap_rights_init(&map, CAP_MMAP_RW);
   cap_rights_init(&out, CAP_WRITE);
+  cap_rights_init(&event, CAP_EVENT);
+  st->log_rights = &out;
   /* layout: begin */
   child_fd(st, s->ctl_theirs, &in);
   child_fd(st, s->shm_fd, &map);
-  st->log_rights = &out;
+  child_fd(st, s->link.mem, &map);
+  child_fd(st, s->link.chan[1], &in);
+  child_fd(st, s->link.bell_t, &event);
+  child_fd(st, s->link.bell_b, &out);
+  child_arg(st, "--link");
+  child_arg(st, "%u", TLS_LAYOUT);
   child_arg(st, "--role");
   child_arg(st, "server");
+  child_arg(st, "--listeners");
+  child_arg(st, "%d", s->nlisten);
   child_arg(st, "--max-clients");
   child_arg(st, "%u", s->max_clients);
   /* layout: end */
@@ -323,31 +534,49 @@ static bool h_prepare(child_group_t *g, child_start_t *st, char *err, size_t err
 static void h_started(child_group_t *g, bool ok) {
   tls_sup_t *const s = g->ctx;
   close_fd(&s->ctl_theirs);
+  close_fd(&s->link.chan[1]);
   if (!ok) {
     close_fd(&s->ctl_fd);
+    link_close(s);
     return;
   }
+  s->epoch++;
+  s->bad_why = 0;
   atomic_store_explicit(&g_tls_shm->pid, (uint32_t)g->p[0].pid, memory_order_relaxed);
   atomic_fetch_add_explicit(&g_tls_shm->starts, 1, memory_order_relaxed);
+  link_hand(s);
   send_profiles(s, UINT32_MAX, 0);
 }
 
 static void h_ended(child_group_t *g) {
   tls_sup_t *const s = g->ctx;
+  const int st = g->p[0].status;
   close_fd(&s->ctl_fd);
+  const int rc = WIFEXITED(st) ? WEXITSTATUS(st) : 0;
+  if (s->bad_why)
+    down_because(s->bad_why == TLS_LINK_LOST ? KARIDNS_TLS_DOWN_LOST : s->bad_why == TLS_BAD_STUCK || s->bad_why == TLS_BAD_SILENT ? KARIDNS_TLS_DOWN_STILL : KARIDNS_TLS_DOWN_BROKEN,
+                 s->bad_why);
+  else if (WIFSIGNALED(st)) down_because(KARIDNS_TLS_DOWN_SIGNAL, (uint32_t)WTERMSIG(st));
+  else down_because(rc == 127 ? KARIDNS_TLS_DOWN_CANNOT_START : rc == TLS_EXIT_USAGE || rc == TLS_EXIT_LAYOUT ? KARIDNS_TLS_DOWN_VERSION : KARIDNS_TLS_DOWN_EXIT, (uint32_t)rc);
   atomic_store_explicit(&g_tls_shm->pid, 0, memory_order_relaxed);
-  atomic_store_explicit(&g_tls_shm->active, 0, memory_order_relaxed);
+  s->down_owed = s->epoch;
+  say_down(s);
 }
 
 static void h_tick(child_group_t *g) {
   tls_sup_t *const s = g->ctx;
-  uint32_t seq[256];
+  tls_req_msg_t q[256];
   for (int i = 0; i < 64 && s->req_fd >= 0; i++) {       /* (several requests are one reload, that of the last number; a full pipe is read in one turn) */
-    const ssize_t n = read(s->req_fd, seq, sizeof(seq));
+    const ssize_t n = read(s->req_fd, q, sizeof(q));
     if (n == 0) close_fd(&s->req_fd);      /* (the Backend has closed it: it would be readable for ever) */
     if (n <= 0) break;
-    if (n >= (ssize_t)sizeof(seq[0])) child_reread_ask(&s->reread, seq[(size_t)n / sizeof(seq[0]) - 1]);
+    for (size_t k = 0; k < (size_t)n / sizeof(q[0]); k++) {
+      if (q[k].type == TLS_REQ_RELOAD) child_reread_ask(&s->reread, q[k].a);
+      else if (q[k].type == TLS_REQ_BAD) link_bad(s, q[k].a, q[k].b);
+    }
   }
+  say_down(s);
+  if (g->no_start) down_because(KARIDNS_TLS_DOWN_CANNOT_START, 0);
   if (child_reread_due(&s->reread)) reload(s);
   check_down(s);
 }
@@ -365,12 +594,14 @@ static const child_ops_t k_ops = {
 
 void tls_sup_setup(tls_sup_t *s) {
   memset(s, 0, sizeof(*s));
-  s->shm_fd = s->req_fd = s->ctl_fd = s->ctl_theirs = -1;
+  s->shm_fd = s->req_fd = s->ctl_fd = s->ctl_theirs = s->be_fd = -1;
+  s->link.mem = s->link.bell_b = s->link.bell_t = s->link.chan[0] = s->link.chan[1] = -1;
   s->retry_every_ms = TLS_SUP_RETRY_MS;
   s->prog = (child_prog_t){
     .name = "karidns-tls",
     .log = { "[TLS]", "karidns-tls", LOGC_NETWORK, LOG_ERR },         /* it parses what anybody sends: no line of it is above LOG_ERR */
     .log_nonblock = true,                  /* (a manager that is stopped does not stop DNS over TLS) */
+    .exit_text = exit_text,
     /* it holds the TLS keys: no copy of itself (a SIGKILL is then the end of it), no core file.  Descriptors: init() */
     .lim = { .nproc = CHILD_LIMIT(0), .nofile = CHILD_LIMIT(TLS_FDS_BESIDE), .core = CHILD_LIMIT(0), .as = CHILD_LIMIT(TLS_AS_MAX), .no_new_privs = CHILD_NNP_ON, .sbsize = { .set = false } },       /* (the buffers of sockets: to be measured) */
   };

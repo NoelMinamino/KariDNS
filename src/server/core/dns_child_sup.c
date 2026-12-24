@@ -8,6 +8,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -370,11 +371,84 @@ static pid_t fork_child(void) {
   return fork();
 }
 
+/* The first line of severity LOG_ERR or worse in text: what it says */
+static void first_error(char *text, char *said, size_t len) {
+  for (char *l = strtok(text, "\n"); l; l = strtok(NULL, "\n")) {
+    if (l[0] != '<' || l[1] < '0' || l[1] > '3' || l[2] != '>') continue;
+    l += 3;
+    if (*l == '[' && strstr(l, "] ")) l = strstr(l, "] ") + 2;
+    if (*l == '(' && strstr(l, ") ")) l = strstr(l, ") ") + 2;
+    snprintf(said, len, "%s", l);
+    return;
+  }
+}
+
+int child_group_once(child_group_t *g, const child_start_t *st, int ms, char *said, size_t len) {
+  char text[4096];
+  size_t n = 0;
+  int lp[2], status = 0;
+  snprintf(said, len, "it said nothing");
+  if (st->refused || pipe2(lp, O_CLOEXEC) != 0) {
+    snprintf(said, len, "%s", st->refused ? st->refused : strerror(errno));
+    return -1;
+  }
+  gc_snapshot_wait_idle();
+  sigset_t block, orig;
+  sigfillset(&block);
+  sigprocmask(SIG_BLOCK, &block, &orig);
+  const pid_t manager = getpid(), pid = fork_child();
+  if (pid == 0) child_exec(g, 0, st, lp[1], manager);
+  const int e = errno;
+  sigprocmask(SIG_SETMASK, &orig, NULL);
+  close(lp[1]);
+  if (pid < 0) {
+    close(lp[0]);
+    snprintf(said, len, "fork: %s", strerror(e));
+    return -1;
+  }
+  /* until it has closed its end: it is over then, or nearly */
+  const int64_t end = dns_mono_ms() + ms;
+  bool late = false;
+  for (;;) {
+    struct pollfd p = { .fd = lp[0], .events = POLLIN };
+    const int64_t left = end - dns_mono_ms();
+    late = left <= 0;
+    const int r = late ? 0 : poll(&p, 1, (int)left);
+    if (late || (r < 0 && errno != EINTR)) break;
+    if (r <= 0) continue;
+    char more[512];
+    const ssize_t k = read(lp[0], more, sizeof(more));
+    if (k == 0 || (k < 0 && errno != EINTR)) break;
+    if (k < 0) continue;
+    const size_t fits = sizeof(text) - 1 - n < (size_t)k ? sizeof(text) - 1 - n : (size_t)k;      /* (what is more is not looked at) */
+    memcpy(text + n, more, fits);
+    n += fits;
+  }
+  text[n] = '\0';
+  close(lp[0]);
+  static const struct timespec nap = { 0, 2000000 };
+  pid_t w = 0;
+  while (!late && (w = waitpid(pid, &status, WNOHANG)) == 0) {      /* (it can close its messages and stay) */
+    nanosleep(&nap, NULL);
+    late = dns_mono_ms() >= end;
+  }
+  if (w == 0) {
+    kill(pid, SIGKILL);
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+  }
+  first_error(text, said, len);
+  if (late) snprintf(said, len, "it did not end within %d s", ms / 1000);
+  else if (WIFSIGNALED(status)) snprintf(said, len, "it was killed by signal %d (%s)", WTERMSIG(status), strsignal(WTERMSIG(status)));
+  return !late && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
 static void group_start(child_group_t *g) {
   static child_start_t st[CHILD_PAIR_MAX];
   char err[PATH_MAX + 400] = "";
   int wfd[CHILD_PAIR_MAX] = { -1, -1 };
   g->restart_pending = false;
+  g->no_start = true;
   memset(st, 0, sizeof(st));
   if (!child_group_check(g, err, sizeof(err)) || !g->ops->prepare(g, st, err, sizeof(err))) {
     syslog(LOG_ERR, "[Manager] (%s) %s is not started: %s", g->codes.unusable, g->name, err);
@@ -413,6 +487,7 @@ static void group_start(child_group_t *g) {
   g->up = any_left(g);
   g->stopping = g->killed = false;
   g->served = ok;
+  g->no_start = !ok;
   if (ok) {
     g->starts++;
     for (int i = 0; i < g->n; i++) syslog(LOG_INFO, "[Manager] %s started (pid %d%s)", g->path[i], (int)g->p[i].pid, g->starts > 1 ? ", restart" : "");

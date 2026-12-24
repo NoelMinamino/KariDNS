@@ -2561,7 +2561,7 @@ static int parse_tls_statement(token_ctx_t *ctx, server_config_t *cfg) {
 }
 
 /* `listen-on [port n] [proxy x] [tls x] [http x] { list };`  The key has been read.  BIND 9.20 (lib/isccfg/namedconf.c, listenon_tuple_fields)
- * takes the four keywords in any order; `port` is an integer.  tls <name> makes it a DNS-over-TLS listener (0.8 A3); `tls none` is plain DNS as in BIND, and
+ * takes them in this order only (`tls t port 853` is an error there, and here); `port` is an integer.  tls <name> makes it a DNS-over-TLS listener (0.8 A3); `tls none` is plain DNS as in BIND, and
  * `tls ephemeral` (a certificate made at every start, which no client can verify) is refused.  proxy (PROXYv2) and http (DoH) need listeners this server does not
  * have: refusing the statement is safer than listening in plain DNS where the operator asked for an encrypted or proxied listener. */
 static int parse_listen_statement(token_ctx_t *ctx, server_config_t *cfg, bool v6) {
@@ -2588,6 +2588,10 @@ static int parse_listen_statement(token_ctx_t *ctx, server_config_t *cfg, bool v
       free_token(&tok);
       if (port) {
         conf_error(ctx, what, "'port' is given twice");
+        return -1;
+      }
+      if (tls_set) {
+        conf_error(ctx, what, "'port' must come before 'tls': port <n> tls <name> { ... }");
         return -1;
       }
       tok = get_next_token(ctx);
@@ -5427,7 +5431,7 @@ static const char *const k_bind_view_options[] = {
 /* 0.7.1: the options of these lists that an ordinary configuration may have, that BIND 9.20 takes without a message, and whose missing effect changes neither
  * the answers nor who may do what (checked against the 9.20 ARM and lib/isccfg/namedconf.c of 9.20.32).  They are named at debug 1 (conf_debug_loc()).
  * Not here, so still a warning: what changes answers, safety or what the operator gets (allow-new-zones, dnssec-policy, response-policy, sortlist,
- * rrset-order, no-case-compress, notify-defer, checkds, max-query-restarts: the length of a CNAME chain, ...), and what BIND 9.20 itself warns about (deprecated, obsolete, experimental: bind_stance()) or no
+ * rrset-order, no-case-compress, notify-defer, checkds, response-padding, max-query-restarts: the length of a CNAME chain, ...), and what BIND 9.20 itself warns about (deprecated, obsolete, experimental: bind_stance()) or no
  * longer takes.  Four are here for one of their values only (k_bind_loud_values).  trust-anchors is a top-level statement too. */
 static const char *const k_bind_quiet_options[] = {
   /* resolving, its cache, DNSSEC validation, the empty zones of a resolver, the files it writes at run time */
@@ -5447,7 +5451,7 @@ static const char *const k_bind_quiet_options[] = {
   "tcp-clients", "tcp-listen-queue", "update-quota", "zone-statistics",
   /* how messages and files are written: the data are the same */
   "journal", "masterfile-style", "max-ixfr-ratio", "max-journal-size", "message-compression", "min-transfer-rate-in", "preferred-glue",
-  "response-padding", "transfer-format", "transfer-message-size",
+  "transfer-format", "transfer-message-size",
   /* parameters of something this server does not have (what would switch it on is a warning or an error of its own) */
   "answer-cookie", "dnsrps-enable", "dnsrps-library", "dnsrps-options", "geoip-directory", "lmdb-mapsize", "new-zones-directory", "nsec3-test-zone", "parental-agents", "parental-source",
   "parental-source-v6", "responselog", "sig-signing-nodes", "sig-signing-signatures", "sig-signing-type", "sig0key-checks-limit", "sig0message-checks-limit",
@@ -9322,6 +9326,7 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
           /* BIND's unit (100 ms), or milliseconds with the suffix `ms` (parse_tcp_timeout()).  tcp-initial-timeout runs to the first
            * message, tcp-idle-timeout between messages (D-06, RFC 7766 §6.2.3).  `0ms` = the default of 10000 ms. */
           bool is_idle = strcmp(key, "tcp-idle-timeout") == 0;
+          *(is_idle ? &config->tcp_idle_set : &config->tcp_initial_set) = true;
           if (parse_tcp_timeout(ctx, key, is_idle ? TCP_IDLE_MIN_UNITS : TCP_INITIAL_MIN_UNITS, TCP_IDLE_MAX_UNITS, true,
                                 is_idle ? &config->tcp_idle_timeout : &config->tcp_initial_timeout) != 0) {
             free(key);

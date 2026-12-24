@@ -2169,7 +2169,6 @@ int worker_udp_steal(udp_pass_t *pass, int victim, int a, int reply_fd);   /* on
 uint64_t steal_stolen(int w);                /* the queries worker w ran from other workers' sockets (ipcworker.<w>.stolen) */
 uint64_t steal_lent(int w);                  /* the queries other workers ran from worker w's sockets (ipcworker.<w>.lent) */
 void setup_udp_socket_buffers(int fd, int desired_rcv, int desired_snd);
-void apply_tcp_listen_opts(int fd, const server_config_t *cfg, bool verbose);
 void apply_tcp_mss(int fd, tcp_stream_ctx_t *c, int mss);
 tcp_sockopts_t xfr_tcp_sockopts(const server_config_t *cfg, const zone_config_t *zcfg);
 void apply_zone_tcp_opts(int fd, tcp_stream_ctx_t *c, const zone_config_t *zcfg);
@@ -2328,6 +2327,7 @@ typedef struct {
 extern host_status_info_t g_host_status_info;   /* D-12: what karictl status returns about the host (taken before the sandbox) */
 const char *udp_buf_name(const server_config_t *cfg, bool send);
 const char *tcp_buf_name(const server_config_t *cfg, bool send);
+void apply_tcp_listen_opts(int fd, const server_config_t *cfg, bool verbose);
 #ifdef KARIDNS_TEST_EVICT
 extern _Atomic uint32_t g_test_xfr_delay_ms;   /* TEST ONLY: set by karictl xfr-delay (the control thread), read by the TCP zone transfer dispatch */
 extern _Atomic int g_test_xfr_fail;            /* TEST ONLY: set by karictl xfr-fail */

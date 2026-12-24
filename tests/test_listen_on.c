@@ -423,10 +423,9 @@ static bool tls_is(const char *text, const char *want, const char *plain) {
 static void test_tls(void) {
     printf("[TEST] listen-on tls, the tls statement...\n");
     set_host();
-    /* 853 by default (RFC 7858 3.1), the port of the statement, tls-port; the plain listeners are another list; the keywords in any order; the name in any case,
-     * defined before or behind */
+    /* 853 by default (RFC 7858 3.1), the port of the statement, tls-port; the plain listeners are another list; the name in any case, defined before or behind */
     CHECK(tls_is(T1 "options { listen-on { 127.0.0.1; }; " V6NONE " listen-on tls t1 { 127.0.0.1; }; };", "127.0.0.1:853=t1", "127.0.0.1:53"));
-    CHECK(tls_is("options { listen-on { 127.0.0.1; }; " V6NONE " listen-on tls T1 port 8853 { 127.0.0.1; }; };\n" T1, "127.0.0.1:8853=t1", "127.0.0.1:53"));
+    CHECK(tls_is("options { listen-on { 127.0.0.1; }; " V6NONE " listen-on port 8853 tls T1 { 127.0.0.1; }; };\n" T1, "127.0.0.1:8853=t1", "127.0.0.1:53"));
     CHECK(tls_is(T1 "options { listen-on { 127.0.0.1; }; " V6NONE " listen-on port 8853 tls t1 { any; }; listen-on tls t1 { 192.0.2.10; }; tls-port 9853; port 5300; };",
                  "0.0.0.0:8853=t1 192.0.2.10:9853=t1", "127.0.0.1:5300"));
     CHECK(tls_is(T1 "options { listen-on { 127.0.0.1; }; listen-on-v6 { ::1; }; listen-on-v6 tls t1 { any; }; };", ":::853=t1", "127.0.0.1:53 ::1:53"));
@@ -460,6 +459,8 @@ static void test_tls(void) {
         { T1 "options { listen-on port 8853 { 127.0.0.1; }; listen-on port 8853 tls t1 { any; }; };", "is used for plain DNS" },
         { T1 "options { listen-on tls t1 tls t1 { 127.0.0.1; }; };", "'tls' is given twice" },
         { T1 "options { listen-on tls { 127.0.0.1; }; };", "tls: expected the name of a tls statement but found '{'" },
+        { T1 "options { listen-on tls t1 port 8853 { 127.0.0.1; }; };", "options listen-on: 'port' must come before 'tls'" },      /* (named-checkconf 9.20: '{' expected near 'port') */
+        { "options { listen-on-v6 tls none port 53 { ::1; }; };", "options listen-on-v6: 'port' must come before 'tls'" },
         { T1 T1 "options { };", "tls clause 't1' is duplicated: also defined at line 1" },
         { "tls none { };", "tls clause name 'none' is reserved for internal use" },
         { "tls Ephemeral { };", "tls clause name 'Ephemeral' is reserved for internal use" },
@@ -511,6 +512,22 @@ static void test_tls(void) {
     free_server_config_fields(&c);
     CHECK(parse_cap("options { };", &c, err, sizeof(err)) && cfg_tls_clients(&c) == 200 && cfg_tls_idle_ms(&c) == 30000 && strstr(cfg_tls_proxy_path(&c), "/karidns-tls") != NULL);
     free_server_config_fields(&c);
+    /* the time limits of TCP hold for TLS when they are written, and tls-idle-timeout goes before that of an idle connection */
+    static const struct { const char *text; uint32_t idle, initial, handshake; } limits[] = {
+        { "", 30000, 30000, 10000 }, { "tcp-idle-timeout 100;", 10000, 10000, 10000 }, { "tcp-initial-timeout 50;", 30000, 5000, 5000 }, { "tcp-initial-timeout 200;", 30000, 20000, 10000 },
+        { "tls-idle-timeout 70; tcp-idle-timeout 100;", 7000, 7000, 10000 }, { "tcp-idle-timeout 100; tcp-initial-timeout 30; tls-idle-timeout 70;", 7000, 3000, 3000 },
+        { "tcp-idle-timeout 0ms; tcp-initial-timeout 0ms;", 30000, 30000, 10000 },
+    };
+    for (size_t i = 0; i < sizeof(limits) / sizeof(limits[0]); i++) {
+        char text[200];
+        snprintf(text, sizeof(text), "options { %s };", limits[i].text);
+        CHECK(parse_cap(text, &c, err, sizeof(err)));
+        if (cfg_tls_idle_ms(&c) != limits[i].idle || cfg_tls_initial_ms(&c) != limits[i].initial || cfg_tls_handshake_ms(&c) != limits[i].handshake) {
+            printf("  [FAIL] '%s': %u %u %u\n", limits[i].text, cfg_tls_idle_ms(&c), cfg_tls_initial_ms(&c), cfg_tls_handshake_ms(&c));
+            CHECK(!"the time limits");
+        }
+        free_server_config_fields(&c);
+    }
     config_set_base_cwd("/start");                        /* the manager opens them again at a reload, from another directory */
     CHECK(parse_cap(T1 "options { tls-proxy-path \"karidns-tls\"; };", &c, err, sizeof(err)) && strcmp(c.tls_profiles[0].cert_file, "/start/c.pem") == 0 &&
           strcmp(c.tls_profiles[0].key_file, "/start/k.pem") == 0 && strcmp(c.tls_proxy_path, "/start/karidns-tls") == 0);
