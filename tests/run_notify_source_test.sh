@@ -34,6 +34,20 @@ CTL_CONF="$TMP_DIR/karictl.conf"
 TEST_SRC_IP="127.1.$((PORT / 1000 % 256)).2"
 ALIAS_ADDED=0
 
+# (before anything that can end the test: a listener that did not start used to leave the alias and the directory behind)
+cleanup() {
+    set +e  # trap handler: with set -e a failing command here would become the exit status of the test (FreeBSD sh)
+    echo "[*] Cleaning up test processes and aliases..."
+    kari_kill_tree "${SERVER_PID:-}"
+    kari_kill_tree "${PERL_PID:-}"
+    if [ "$ALIAS_ADDED" = "1" ]; then
+        ifconfig lo0 inet "$TEST_SRC_IP" -alias 2>/dev/null || \
+        ifconfig lo inet "$TEST_SRC_IP" -alias 2>/dev/null || true
+    fi
+    rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+
 check_ip_available() {
     if ifconfig lo0 2>/dev/null | grep -q "inet $1 " || \
        ifconfig lo 2>/dev/null | grep -q "inet $1 "; then
@@ -133,19 +147,6 @@ fi
 echo "[*] Starting KariDNS on port $PORT (notify-source: $TEST_SRC_IP)..."
 $BIN -f -c "$CONF" > "$LOG" 2>&1 &
 SERVER_PID=$!
-
-cleanup() {
-    set +e  # trap handler: with set -e a failing command here would become the exit status of the test (FreeBSD sh)
-    echo "[*] Cleaning up test processes and aliases..."
-    kari_kill_tree "${SERVER_PID:-}"
-    kari_kill_tree "${PERL_PID:-}"
-    if [ "$ALIAS_ADDED" = "1" ]; then
-        ifconfig lo0 inet "$TEST_SRC_IP" -alias 2>/dev/null || \
-        ifconfig lo inet "$TEST_SRC_IP" -alias 2>/dev/null || true
-    fi
-    rm -rf "$TMP_DIR"
-}
-trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 if ! kari_wait_answer "$DAG" "$PORT" notify.test. 30; then
     echo "[FAIL] the server did not answer notify.test SOA within 30 s"
