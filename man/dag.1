@@ -453,34 +453,35 @@ resolves the delegated nameserver names (A/AAAA) to follow delegation paths down
 to authoritative servers, displaying each intermediate answer. Nameserver names
 are resolved through \fB@server\fR when it offers recursion (\fBRA=1\fR in its
 root \fBNS\fR response); when \fB@server\fR is authoritative-only (e.g. a root
-server address such as \fB@192.0.2.1\fR), they are resolved through the system
-resolver (\fB/etc/resolv.conf\fR, port 53) like BIND \fBdig\fR, and names that
-cannot be resolved are reported as \fB;; couldn't get address
-for '<name>'\fR. Specify \fB+glue\fR to restore the previous behavior of using
-in-bailiwick Glue records from the \fBADDITIONAL\fR section (falling back to
-resolver lookups only when no glue is present). Honors \fB+tcp\fR and
-automatically falls back to TCP when receiving truncated (\fBTC=1\fR)
-responses. Like BIND \fBdig\fR, \fB+trace\fR implies \fB+noadditional\fR, so the
-\fBADDITIONAL\fR section of each hop is not displayed; give \fB+additional\fR
-after \fB+trace\fR to show it again. \fB+trace\fR also implies \fB+dnssec\fR
-(every hop is sent with DO=1, so RRSIG, DS and NSEC records are shown) and
-\fB+authority\fR (so \fB+noall +answer +trace\fR still shows the referrals), as
-\fBdig\fR 9.20 does; options are applied in order, so \fB+trace +nodnssec\fR or
-\fB+trace +noauthority\fR turns them off again. The output starts with the same
-banner as a normal lookup (\fB; <<>> dag <<>> ...\fR, \fB;; global options:
-+cmd\fR). A response whose Authority section has no NS records (an authoritative
-NODATA answer, or an RFC 9824 compact denial with RCODE NOERROR) ends the trace
-like an answer. With a TSIG key, see "TSIG with \fB+trace\fR" in TSIG
-TRANSACTION SECURITY: a hop whose response does not verify ends the trace. The
-NS addresses looked up through \fB@server\fR are only those of the NS name
-itself (or of the target of its CNAME in that answer), not every address record
-of the answer. Each hop ends with \fB;; Received N bytes from ADDR#PORT(name) in
-T ms\fR, where \fBname\fR is the \fB@server\fR text (or the system resolver
-address) for the first query and the nameserver name the address belongs to for
-the later ones, as in BIND \fBdig\fR. Like BIND \fBdig\fR 9.20, the trace ends
-at the authoritative answer: a \fBCNAME\fR (or \fBDNAME\fR) in the final answer
-is displayed but not followed; use \fB+trace2\fR to follow CNAME/DNAME chains
-across zones.
+server address such as \fB@192.0.2.1\fR), they are resolved by the system, as
+BIND \fBdig\fR does (\fBgetaddrinfo()\fR: \fB/etc/hosts\fR and the resolver of
+\fB/etc/resolv.conf\fR, in plain DNS, without the options of the command line,
+\fB+tls\fR and \fB+https\fR included), and names that cannot be resolved are
+reported as \fB;; couldn't get address for '<name>'\fR. Specify \fB+glue\fR to
+restore the previous behavior of using in-bailiwick Glue records from the
+\fBADDITIONAL\fR section (falling back to resolver lookups only when no glue is
+present). Honors \fB+tcp\fR and automatically falls back to TCP when receiving
+truncated (\fBTC=1\fR) responses. Like BIND \fBdig\fR, \fB+trace\fR implies
+\fB+noadditional\fR, so the \fBADDITIONAL\fR section of each hop is not
+displayed; give \fB+additional\fR after \fB+trace\fR to show it
+again. \fB+trace\fR also implies \fB+dnssec\fR (every hop is sent with DO=1, so
+RRSIG, DS and NSEC records are shown) and \fB+authority\fR (so \fB+noall +answer
++trace\fR still shows the referrals), as \fBdig\fR 9.20 does; options are
+applied in order, so \fB+trace +nodnssec\fR or \fB+trace +noauthority\fR turns
+them off again. The output starts with the same banner as a normal lookup (\fB;
+<<>> dag <<>> ...\fR, \fB;; global options: +cmd\fR). A response whose Authority
+section has no NS records (an authoritative NODATA answer, or an RFC 9824
+compact denial with RCODE NOERROR) ends the trace like an answer. With a TSIG
+key, see "TSIG with \fB+trace\fR" in TSIG TRANSACTION SECURITY: a hop whose
+response does not verify ends the trace. The NS addresses looked up through
+\fB@server\fR are only those of the NS name itself (or of the target of its
+CNAME in that answer), not every address record of the answer. Each hop ends
+with \fB;; Received N bytes from ADDR#PORT(name) in T ms\fR, where \fBname\fR is
+the \fB@server\fR text (or the system resolver address) for the first query and
+the nameserver name the address belongs to for the later ones, as in BIND
+\fBdig\fR. Like BIND \fBdig\fR 9.20, the trace ends at the authoritative answer:
+a \fBCNAME\fR (or \fBDNAME\fR) in the final answer is displayed but not
+followed; use \fB+trace2\fR to follow CNAME/DNAME chains across zones.
 .TP 8
 \fB+[no]trace2[=brief|normal|verbose]\fR
 Resolve the name the way a full iterative resolver (BIND \fBnamed\fR, Unbound)
