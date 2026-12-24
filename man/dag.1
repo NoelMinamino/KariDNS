@@ -1,4 +1,4 @@
-.TH DAG 1 "2026-12-23" "KariDNS" "KariDNS Manual"
+.TH DAG 1 "2026-12-24" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/dag.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 dag \- DNS Anomaly Generator, Protocol Inspector, and Multi-Server Verification
@@ -280,28 +280,51 @@ Set the TCP receive and send buffer sizes (\fBSO_RCVBUF\fR / \fBSO_SNDBUF\fR) of
 the query connection to \fBN\fR bytes before connecting. Implies \fB+tcp\fR.
 .TP 8
 \fB+[no]tls\fR
-Use \fBDNS over TLS (DoT)\fR (RFC 7858). When enabled, default destination port
-switches to 853.
+Use \fBDNS over TLS (DoT)\fR (RFC 7858), on port 853 unless \fB\-p\fR gives
+another.
+.RS 8
+.PP
+Every \fB+tls\-*\fR option below asks for a verified certificate and so means
+DoT by itself, \fB+tls\fR is not needed; with \fB+https\fR it is DNS over HTTPS,
+verified. The options go together as in \fBdig\fR 9.20: the last \fB+[no]tls\fR,
+\fB+[no]tls\-*\fR or \fB+https\fR decides between a stream and UDP, so
+\fB+tls\-ca +notls\fR and \fB+tls +notls\-ca\fR are plain UDP queries, not
+encrypted; \fB+notcp\fR (\fB+udp\fR) before or after any of them, \fB+tls\fR or
+\fB+https\fR is plain UDP too. That holds for \fBIXFR\fR and \fBANY\fR too. An
+\fBAXFR\fR for which TLS or HTTPS was asked keeps it with \fB+notcp\fR;
+\fBAXFR\fR, \fBIXFR\fR and \fBANY\fR go over a stream by themselves, so \fB+tls
++notls\-ca\fR with one of them is still DoT. \fB+tls\fR goes before
+\fB+https\fR. Another difference: after \fB+http\-plain\fR a later \fB+https\fR
+is HTTPS in \fBdag\fR; \fBdig\fR keeps to plain HTTP.
+.RE
 .TP 8
 \fB+tls\-ca[=file]\fR
-Enable TLS server certificate verification. If a PEM \fBfile\fR is specified,
-certificate authorities are loaded from it; otherwise, the system default trust
-store is used. \fB+notls\-ca\fR disables certificate validation. The certificate
-must carry the name of the server (\fB+tls\-hostname\fR) or its address: with
-\fB+tls\fR in its subjectAltName (RFC 8310 \[u00A7]8.1; the Subject is not
-looked at), with \fB+https\fR the Common Name of the Subject counts when it has
-no DNS name there, both as in \fBdig\fR 9.20. Without \fB+tls\-hostname\fR the
-address of the server must be in the certificate; \fBdig\fR 9.20 compares
-neither a name nor the address then, so it accepts any certificate of a trusted
-CA.
+Verify the certificate of the TLS server (and use TLS: see \fB+tls\fR). If a PEM
+\fBfile\fR is specified, certificate authorities are loaded from it
+(\fB+tls\-ca=\fR without a file is \fB+tls\-ca\fR: a file that was given before
+stays); otherwise, the system default trust store is used. \fB+notls\-ca\fR
+disables certificate validation. The certificate must carry the name of the
+server (\fB+tls\-hostname\fR) or its address: with \fB+tls\fR in its
+subjectAltName (RFC 8310 \[u00A7]8.1; the Subject is not looked at), with
+\fB+https\fR the Common Name of the Subject counts when it has no DNS name
+there, both as in \fBdig\fR 9.20. Without \fB+tls\-hostname\fR the address of
+the server must be in the certificate; \fBdig\fR 9.20 compares neither a name
+nor the address then, so it accepts any certificate of a trusted CA.
 .TP 8
 \fB+tls\-certfile=file\fR, \fB+tls\-keyfile=file\fR
 Set client certificate chain and private key in PEM format for mutual TLS (mTLS)
-authentication. Both options must be provided together.
+authentication. Both options must be provided together: with one of them, or
+with a file that cannot be used, no query is sent, as in \fBdig\fR (exit status
+9; \fBdig\fR ends with 0).
 .TP 8
 \fB+tls\-hostname=hostname\fR
 Specify the expected Server Name Indication (SNI) and hostname for TLS
-certificate verification.
+certificate verification. Without a name (\fB+tls\-hostname\fR,
+\fB+tls\-hostname=\fR) it is an error, as in \fBdig\fR: exit status 1 and no
+query (0.7.x took an empty name and then compared no name at all), also when it
+comes after another query of the line. A name that begins with a dot
+(\fB.example.net\fR) matches every name below it (OpenSSL; \fBdig\fR does the
+same). The same holds for \fB+tls\-certfile=\fR and \fB+tls\-keyfile=\fR.
 .TP 8
 \fB+[no]https[=endpoint]\fR
 Use \fBDNS over HTTPS (DoH)\fR (RFC 8484) over TLS. Default port is 443; default
@@ -432,34 +455,37 @@ resolves the delegated nameserver names (A/AAAA) to follow delegation paths down
 to authoritative servers, displaying each intermediate answer. Nameserver names
 are resolved through \fB@server\fR when it offers recursion (\fBRA=1\fR in its
 root \fBNS\fR response); when \fB@server\fR is authoritative-only (e.g. a root
-server address such as \fB@192.0.2.1\fR), they are resolved through the system
-resolver (\fB/etc/resolv.conf\fR, port 53) like BIND \fBdig\fR, and names that
-cannot be resolved are reported as \fB;; couldn't get address
-for '<name>'\fR. Specify \fB+glue\fR to restore the previous behavior of using
-in-bailiwick Glue records from the \fBADDITIONAL\fR section (falling back to
-resolver lookups only when no glue is present). Honors \fB+tcp\fR and
-automatically falls back to TCP when receiving truncated (\fBTC=1\fR)
-responses. Like BIND \fBdig\fR, \fB+trace\fR implies \fB+noadditional\fR, so the
-\fBADDITIONAL\fR section of each hop is not displayed; give \fB+additional\fR
-after \fB+trace\fR to show it again. \fB+trace\fR also implies \fB+dnssec\fR
-(every hop is sent with DO=1, so RRSIG, DS and NSEC records are shown) and
-\fB+authority\fR (so \fB+noall +answer +trace\fR still shows the referrals), as
-\fBdig\fR 9.20 does; options are applied in order, so \fB+trace +nodnssec\fR or
-\fB+trace +noauthority\fR turns them off again. The output starts with the same
-banner as a normal lookup (\fB; <<>> dag <<>> ...\fR, \fB;; global options:
-+cmd\fR). A response whose Authority section has no NS records (an authoritative
-NODATA answer, or an RFC 9824 compact denial with RCODE NOERROR) ends the trace
-like an answer. With a TSIG key, see "TSIG with \fB+trace\fR" in TSIG
-TRANSACTION SECURITY: a hop whose response does not verify ends the trace. The
-NS addresses looked up through \fB@server\fR are only those of the NS name
-itself (or of the target of its CNAME in that answer), not every address record
-of the answer. Each hop ends with \fB;; Received N bytes from ADDR#PORT(name) in
-T ms\fR, where \fBname\fR is the \fB@server\fR text (or the system resolver
-address) for the first query and the nameserver name the address belongs to for
-the later ones, as in BIND \fBdig\fR. Like BIND \fBdig\fR 9.20, the trace ends
-at the authoritative answer: a \fBCNAME\fR (or \fBDNAME\fR) in the final answer
-is displayed but not followed; use \fB+trace2\fR to follow CNAME/DNAME chains
-across zones.
+server address such as \fB@192.0.2.1\fR), they are resolved by the system, as
+BIND \fBdig\fR does (\fBgetaddrinfo()\fR: \fB/etc/hosts\fR and the resolver of
+\fB/etc/resolv.conf\fR, in plain DNS, without the options of the command line,
+\fB+tls\fR and \fB+https\fR included; \fB+time\fR and \fB+timeout\fR do not
+apply to it either: how long it waits for a resolver that is silent is a setting
+of the system), and names that cannot be resolved are reported as \fB;; couldn't
+get address for '<name>'\fR. Specify \fB+glue\fR to restore the previous
+behavior of using in-bailiwick Glue records from the \fBADDITIONAL\fR section
+(falling back to resolver lookups only when no glue is present). Honors
+\fB+tcp\fR and automatically falls back to TCP when receiving truncated
+(\fBTC=1\fR) responses. Like BIND \fBdig\fR, \fB+trace\fR implies
+\fB+noadditional\fR, so the \fBADDITIONAL\fR section of each hop is not
+displayed; give \fB+additional\fR after \fB+trace\fR to show it
+again. \fB+trace\fR also implies \fB+dnssec\fR (every hop is sent with DO=1, so
+RRSIG, DS and NSEC records are shown) and \fB+authority\fR (so \fB+noall +answer
++trace\fR still shows the referrals), as \fBdig\fR 9.20 does; options are
+applied in order, so \fB+trace +nodnssec\fR or \fB+trace +noauthority\fR turns
+them off again. The output starts with the same banner as a normal lookup (\fB;
+<<>> dag <<>> ...\fR, \fB;; global options: +cmd\fR). A response whose Authority
+section has no NS records (an authoritative NODATA answer, or an RFC 9824
+compact denial with RCODE NOERROR) ends the trace like an answer. With a TSIG
+key, see "TSIG with \fB+trace\fR" in TSIG TRANSACTION SECURITY: a hop whose
+response does not verify ends the trace. The NS addresses looked up through
+\fB@server\fR are only those of the NS name itself (or of the target of its
+CNAME in that answer), not every address record of the answer. Each hop ends
+with \fB;; Received N bytes from ADDR#PORT(name) in T ms\fR, where \fBname\fR is
+the \fB@server\fR text (or the system resolver address) for the first query and
+the nameserver name the address belongs to for the later ones, as in BIND
+\fBdig\fR. Like BIND \fBdig\fR 9.20, the trace ends at the authoritative answer:
+a \fBCNAME\fR (or \fBDNAME\fR) in the final answer is displayed but not
+followed; use \fB+trace2\fR to follow CNAME/DNAME chains across zones.
 .TP 8
 \fB+[no]trace2[=brief|normal|verbose]\fR
 Resolve the name the way a full iterative resolver (BIND \fBnamed\fR, Unbound)
@@ -1388,9 +1414,11 @@ options given on the command line (transport, display, EDNS, TSIG,
 \fB+[no]tcp\fR and \fB+[no]vc\fR, which \fBdig\fR 9.20 ignores on batch lines
 (the transport is the one given on the command line); the lines run in one
 process, so \fB+keepopen\fR keeps the TCP/TLS/HTTPS connection open across
-lines. The first query prints the full banner, later lines only the \fB; <<>>
-dag <<>> ...\fR line. The exit status is that of the last line that failed
-(e.g. 9 when its servers could not be reached), 0 when all lines got an answer.
+lines. A line with an invalid option is not sent, or only the queries before
+that option, and the next lines are (\fBdig\fR ends there). The first query
+prints the full banner, later lines only the \fB; <<>> dag <<>> ...\fR line. The
+exit status is that of the last line that failed (e.g. 9 when its servers could
+not be reached), 0 when all lines got an answer.
 .PP
 .RS 2
 .nf

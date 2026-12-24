@@ -94,10 +94,10 @@ Only ordinary queries (opcode QUERY) are sent. An UPDATE, a NOTIFY or any other 
 : Explicitly force the global transport protocol for all replayed queries, overriding any transport recorded in the input capture file. `tls` (alias `dot`) is DNS over TLS (RFC 7858, ALPN `dot`) and `doh` (alias `https`) is DNS over HTTPS (RFC 8484, `POST /dns-query` over HTTP/1.1). Each DoT/DoH query uses its own TLS connection, and SNI is sent when the server is given by name. As with `dag +tls` / `+https`, the server certificate is verified only with `+tls-ca` (below); without it a warning is printed once, because an answer that is not verified can be replaced on the path and would change the comparison. Any other value is an error (exit status 1).
 
 `+tls-ca`, `+tls-ca=<file>`
-: Verify the certificate of the `tls` / `doh` servers against the system CA store (`+tls-ca`) or the CA certificates in `<file>`, and check that it carries the server's name or address (RFC 8310 §8.1), as `dag +tls-ca` does. A server whose certificate does not verify gets no answer counted (an error is printed once). `+notls-ca` turns it off again. A `<file>` that cannot be loaded is an error (exit status 1).
+: Without a `--transport` this option and `+tls-hostname` mean `tls` (0.7.x: the queries went out over UDP, unverified); with another transport a warning says that there is nothing to verify. Verify the certificate of the `tls` / `doh` servers against the system CA store (`+tls-ca`) or the CA certificates in `<file>`, and check that it carries the server's name or address (RFC 8310 §8.1), as `dag +tls-ca` does. A server whose certificate does not verify gets no answer counted (an error is printed once). `+notls-ca` turns it off again. A `<file>` that cannot be loaded is an error (exit status 1).
 
 `+tls-hostname=<name>`
-: The name the certificate must carry (and the SNI) instead of the `--server1` / `--server2` host, e.g. when the server is given by address.
+: The name the certificate must carry (and the SNI) instead of the `--server1` / `--server2` host, e.g. when the server is given by address. Without a name it is an error (exit status 1).
 
 UDP answers are read on a connected socket (only from the server's address and port) and must carry the query's ID (RFC 5452 §9.1); another datagram is not taken for the answer. A UDP, TCP or DoT answer larger than the 4096-byte replay buffer, or cut short, counts as failed (a warning is printed once); it is never compared cut (UDP: a datagram cut by the receive is seen by its MSG_TRUNC flag; on Windows the receive fails).
 

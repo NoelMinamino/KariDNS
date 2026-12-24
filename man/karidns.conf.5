@@ -1053,20 +1053,27 @@ steering are never cached.
 \fBquery\-log\-max\-qps <n>;\fR
 \fIDefault:\fR \fB5000\fR
 .br
-\fIDescription:\fR Maximum number of query log lines per second, shared by all
-worker threads (\fB0\fR means 5000). Queries over the limit are not logged.
+\fIDescription:\fR Maximum number of query log lines per second (\fB0\fR means
+5000). Each worker thread may write an equal share of it, the limit divided by
+the number of workers (\fB[Startup] ... workers\fR in the log): queries that all
+reach one worker, as those of one client socket do, are left out from that share
+on, below the limit. Queries over the limit are not logged; their number is
+reported once a minute (\fB[QueryLog] N queries not logged: over the
+limit ...\fR, \fBinfo\fR).
 .TP 8
 \fBquery\-log\-buffer\-size <n>;\fR
 \fIDefault:\fR \fB32768\fR
 .br
 \fIDescription:\fR Entries in each worker's query log ring buffer; a power of
 two between 1024 and 1048576. When a ring is 80 % full, query logging is
-suspended to protect query processing. Each worker also has an \fBevent ring\fR
-of its own for the event and debug messages of its thread (see "Event messages"
-under LOGGING), of an eighth of this size and at least 1024 entries (4096 by
-default), so that they never take room from the query log. An entry is 424
-bytes: by default a worker's two rings take 13.9 MB + 1.7 MB (0.6: 13.9 MB for
-the one ring). Read at start-up only.
+suspended to protect query processing, until the rings are nearly empty; every
+query that is missing in the log for that is counted and reported (\fB[QueryLog]
+Dropped N queries ...\fR, a warning, every five seconds and at the stop). Each
+worker also has an \fBevent ring\fR of its own for the event and debug messages
+of its thread (see "Event messages" under LOGGING), of an eighth of this size
+and at least 1024 entries (4096 by default), so that they never take room from
+the query log. An entry is 424 bytes: by default a worker's two rings take 13.9
+MB + 1.7 MB (0.6: 13.9 MB for the one ring). Read at start-up only.
 .TP 8
 \fBrate\-limit { ... };\fR
 \fIDefault:\fR not set (no RRL)
@@ -2574,11 +2581,34 @@ written, the query log is on when \fBcategory queries\fR lists a channel (BIND
 leaves it off until \fBrndc querylog\fR; KariDNS has always logged queries as
 soon as the category was configured). The response log is on when \fBcategory
 responses\fR lists a channel. A line is \fBclient <address>#<port> (<name>):
-query: <name> <class> <type> <flags>\fR (\fBresponse: ... \-> <rcode>\fR for
-responses). The rate limit of a channel is its own \fBmax\-qps\fR (when written
-and above 0), else \fBquery\-log\-max\-qps\fR; every channel of \fBcategory
-queries\fR is held to its own limit (the workers admit what the most generous
-channel allows and the query logger drops the lines over a channel's limit).
+query: <name> <class> <type> <flags>\fR. The flags are written as BIND 9.20
+writes them: \fB+\fR or \fB\-\fR (the RD bit), \fBE(<version>)\fR (EDNS),
+\fBS\fR (a TSIG), \fBT\fR (over TCP), \fBD\fR (the DO bit), \fBC\fR (the CD
+bit), then \fBV\fR for a cookie with a valid server cookie of this server or
+\fBK\fR for any other cookie: \fB+E(0)TDK\fR. The line is written before the
+TSIG is checked, so \fBS\fR stands for a request that carries one (BIND writes
+the line after the check, and none when it fails). KariDNS writes a line for
+these requests, BIND does not: a TSIG with a bad signature or an unknown key, an
+EDNS version above 0 (\fB+E(1)\fR; the answer is BADVERS), a cookie of a wrong
+length (no \fBK\fR; the answer is FORMERR), and NOTIFY, UPDATE and the other
+opcodes. The names end with a dot (BIND: without). What BIND has besides is left
+out: the \fB@0x...\fR after \fBclient\fR, \fB/key <name>\fR, \fB: view
+<name>\fR, the address of the server at the end and \fB[ECS ...]\fR. A line of
+the response log ends with \fBresponse: <name> <class> <type> +E(0)D \->
+<rcode>\fR (\fB+E(0)\fR for EDNS, \fBD\fR for the DO bit). The rate limit of a
+channel is its own \fBmax\-qps\fR (when written and above 0), else
+\fBquery\-log\-max\-qps\fR; every channel of \fBcategory queries\fR is held to
+its own limit (each worker has an equal share of it; the workers admit what the
+most generous channel allows and the query logger drops the lines over a
+channel's limit). What a log that cannot keep up is missing is reported every
+five seconds and at the stop: \fB[QueryLog] Dropped N queries due to ring buffer
+overflow (high load)\fR, and the same with \fB[ResponseLog]\fR for responses;
+what waits in the rings when a reload switches the log off is in those numbers;
+the queries that are left out for the limit (a worker's share of it) are in a
+line of their own, once a minute. So lines written + dropped + over the limit
+are the queries of a log with one channel, except the records that a stop finds
+in the rings and the lines that a full disk or a file at its \fBsize\fR did not
+take.
 .PP
 \fBFiles.\fR The log files are opened when the server starts, before it drops
 its privileges and enters the Capsicum sandbox; the sandboxed process then

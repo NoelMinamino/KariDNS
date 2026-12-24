@@ -622,7 +622,9 @@ register_test "edns" "sh" "tests/run_response_header_test.sh" "RFC 1035 §4.1.1 
 # 6. Response Rate Limiting (RRL) & Anti-DoS
 register_test "rrl" "sh" "tests/run_rrl_window_test.sh" "RRL sliding window rate limit & SLIP truncated responses"
 register_test "rrl" "sh" "tests/run_rrl_view_test.sh" "rate-limit of a view (0.8): one client address in two views (by TSIG key): a flood in one does not limit the other, also after reloads; a view's own limits, and none"
-register_test "rrl" "sh" "tests/run_query_log_rate_limit_test.sh" "Query log ring buffer rate limiting" "serial"   # fixed log files in /tmp, qps timing
+register_test "rrl" "sh" "tests/run_query_log_dropped_test.sh" "A query log and a response log that are too slow (stderr is a pipe that nobody reads for a while): lines written + reported as dropped = the queries answered, exactly, over UDP and TCP; the queries over query-log-max-qps are reported apart"
+register_test "rrl" "sh" "tests/run_query_log_flags_test.sh" "The flags of a query log line, as BIND 9.20 writes them (+E(0)STDCV): UDP, TCP, EDNS, DO, CD, RD, cookies, ECS, TSIG; the same queries to named 9.20 when it is there"
+register_test "rrl" "sh" "tests/run_query_log_rate_limit_test.sh" "Query log ring buffer rate limiting" "serial"   # qps timing
 register_test "rrl" "sh" "tests/run_glue_truncation_test.sh" "Additional section glue truncation & TC bit"
 
 # 7. Catalog Zones (RFC 9432)
@@ -973,6 +975,7 @@ register_test "dag" "sh" "tests/run_dag_trace_cname_glue_test.sh" "dag +trace gl
 register_test "dag" "sh" "tests/run_dag_trace_deep_cname_stack_test.sh" "dag +trace deep CNAME stack exhaustion test"
 register_test "dag" "sh" "tests/run_dag_trace_nssearch_opts_test.sh" "dag +trace and +nssearch options (--hex, +udp)"
 register_test "dag" "sh" "tests/run_dag_trace_nssearch_tcp_test.sh" "dag +trace / +nssearch TCP validation suite"
+register_test "dag" "sh" "tests/run_dag_system_resolver_test.sh" "the names that dag looks up at the resolver of the system (+trace, +nssearch, @name, --replay) are asked in plain DNS whatever +tls or +https says, as dig 9.20; the chroot part needs root on FreeBSD and 127.0.0.53" "group:alias"   # a loopback alias
 register_test "dag" "sh" "tests/run_dag_trace2_test.sh" "dag +trace2 iterative resolution over a KariDNS delegation tree (needs 127.0.0.2-5)" "group:alias"   # loopback aliases (ifconfig lo0 alias): one at a time
 register_test "dag" "sh" "tests/run_dag_udp_id_mismatch_discard_test.sh" "dag UDP transaction ID mismatch packet discard and retry"
 register_test "dag" "sh" "tests/run_dag_udp_spoofing_source_test.sh" "dag UDP spoofing source rejection per RFC 5452"
@@ -994,6 +997,7 @@ register_test "dag" "sh" "tests/run_dag_dig_output_compat_test.sh" "dag output c
 register_test "dag" "sh" "tests/run_dag_malformed_compat_test.sh" "dag malformed-response diagnostics compatible with dig 9.20"
 register_test "dag" "sh" "tests/run_dag_discarded_hexdump_test.sh" "dag hexdump of discarded responses (UDP, TCP; not with +short, +yaml, +nohexdump, +nocomments)"
 register_test "dag" "sh" "tests/run_dag_columns_test.sh" "dag record and question columns identical to dig 9.20 (tabs, +multiline, +nottlid, +noclass; X-40)"
+register_test "dag" "sh" "tests/run_dag_tls_options_test.sh" "The transport and port of dag for +tls, +tls-ca, +tls-hostname, +tls-certfile, +tls-keyfile, +https and +[no]tcp in every order, against dig 9.20: +tls-ca alone is a verified query over TLS, also in dag -f, ~/.digrc and --replay"
 register_test "dag" "sh" "tests/run_dag_plus_abbrev_test.sh" "dag +options in dig 9.20 spelling: abbreviations, aliases, case, =value, +http = +https; every prefix compared with dig 9.20"
 register_test "dag" "sh" "tests/run_ci_dag_smoke.sh" "dag CI smoke (UDP, TCP, multiple servers, AXFR) against the local mock_dns_server.pl, no real domains (X-09)"
 register_test "core" "sh" "tests/run_dnsqps_test.sh" "dnsqps on every platform (0.7 P1): usage errors, ~/.dnsqpsrc and -r, every example of --help, the engine against its own loopback reflector (closed loop, open loop at a rate, the I/O paths of the OS, generated queries, interval lines, the text and JSON reports, the null target as reflector and as sink, a target that does not answer: exit 1), --io=xdp / netmap refused where they do not exist" "serial"   # floods 127.0.0.1 (CI flakes rows 1, 2, 66, 69: the replies of run_db_store_test and run_db_lookup_test beside it were lost in the loopback netisr IP queue, net.inet.ip.intr_queue_maxlen 256)
