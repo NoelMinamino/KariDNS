@@ -1,6 +1,7 @@
 #!/bin/sh
 # run_query_log_flags_test.sh - the flags of a query log line are those of BIND 9.20 (lib/ns/query.c ns_client_log_flags()): "+E(0)TDCK"
 #
+# Over TLS the flags are those of TCP, as in BIND.
 #   + or -  the RD bit;  E(n)  EDNS and its version;  S  a TSIG;  T  over TCP;  D  the DO bit;  C  the CD bit;  K  a cookie, V  one with a valid server cookie
 # The queries of the table are sent to karidns, and to named 9.20 too when it is there: the field must be the one of the table in both.
 # (karidns writes the names with the dot at the end, named without.)  Bounded waits only.
@@ -47,7 +48,21 @@ cat > "$W/table" <<'EOT'
 S|+noedns TSIG
 +E(0)S|+nocookie TSIG
 +E(0)STDK|+tcp +dnssec +cookie=0102030405060708 TSIG
++T|+noedns +tls
++E(0)T|+nocookie +tls
++E(0)TDCK|+tls +dnssec +cd +cookie=0102030405060708
++E(0)TV|+tls +cookie=@GOOD@
++E(0)STDK|+tls +dnssec +cookie=0102030405060708 TSIG
 EOT
+# DNS over TLS, where the program and an openssl command are
+TLSBIN="${TLSBIN:-./karidns-tls}"; TPORT=$(kari_port 1); TLS_ST=""; TLS_L=""
+if [ -x "$TLSBIN" ] && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 -subj /CN=one.example.test -keyout "$W/t.key" -out "$W/t.crt" >/dev/null 2>&1; then
+    chmod 600 "$W/t.key"; cp "$TLSBIN" "$W/karidns-tls"; chmod 755 "$W/karidns-tls"
+    TLS_ST="tls t { cert-file \"$W/t.crt\"; key-file \"$W/t.key\"; };"; TLS_L="listen-on port $TPORT tls t { 127.0.0.1; };"
+else
+    echo "SKIP: karidns-tls not built, or no openssl command: nothing is asked over TLS"
+    sed -i.x '/+tls/d' "$W/table"
+fi
 
 # ask LOG: every query of the table, a name each; the field of its line in LOG
 ask() {
@@ -57,12 +72,13 @@ ask() {
     n=0
     # (+nobadcookie: a made-up server cookie is answered BADCOOKIE, and the retry with the good one is a second line of the same name, by another worker and so in any order)
     while IFS='|' read -r want o; do
-        n=$((n + 1)); k=""
+        n=$((n + 1)); k=""; p=$PORT
+        case "$o" in *+tls*) p=$TPORT ;; esac
         case "$o" in *TSIG) o=${o%TSIG}; k="-y $KEY" ;; esac
         [ "$want" = S ] && want="+S"
         o=$(printf '%s' "$o" | sed "s/@GOOD@/$GOOD/")
         # shellcheck disable=SC2086
-        ./dag -r @127.0.0.1 -p "$PORT" $k "q$n.example.test" A +nohexdump +time=10 +tries=1 +nobadcookie $o > "$W/out" 2>&1 < /dev/null
+        ./dag -r @127.0.0.1 -p "$p" $k "q$n.example.test" A +nohexdump +time=10 +tries=1 +nobadcookie $o > "$W/out" 2>&1 < /dev/null
         kari_wait_log "$1" "query: q$n\\.example\\.test\\.* IN A" 10 || { fail "$2: no line for $o: $(tail -3 "$W/out")"; continue; }
         got=$(sed -n "s/.*query: q$n\\.example\\.test\\.* IN A \([^ ]*\).*/\1/p" "$1" | head -1)
         [ "$got" = "$want" ] || fail "$2, $o $k: '$got', '$want' expected"
@@ -70,7 +86,8 @@ ask() {
 }
 
 cat > "$W/k.conf" <<EOC
-options { port $PORT; bind-address { 127.0.0.1; }; directory "$W"; pid-file "none"; $USER_OPT };
+$TLS_ST
+options { port $PORT; listen-on { 127.0.0.1; }; listen-on-v6 { none; }; $TLS_L tls-proxy-path "$W/karidns-tls"; directory "$W"; pid-file "none"; $USER_OPT };
 key "k.test" { algorithm hmac-sha256; secret "c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0c2U="; };
 logging { channel q { file "$W/k.log"; print-time yes; }; channel g { file "$W/kg.log"; }; category queries { q; }; category default { g; }; };
 zone "example.test" { type master; file "$W/zone"; };
@@ -85,7 +102,8 @@ kill "$SRV"; wait "$SRV" 2>/dev/null; SRV=""
 if [ -n "$NAMED" ] && "$NAMED" -v 2>/dev/null | grep -q '^BIND 9\.20\.'; then
     B=$FAILED
     cat > "$W/n.conf" <<EOC
-options { directory "$W"; listen-on port $PORT { 127.0.0.1; }; listen-on-v6 { none; }; pid-file "$W/n.pid"; session-keyfile "$W/s.key"; recursion no; querylog yes; };
+$TLS_ST
+options { directory "$W"; listen-on port $PORT { 127.0.0.1; }; $TLS_L listen-on-v6 { none; }; pid-file "$W/n.pid"; session-keyfile "$W/s.key"; recursion no; querylog yes; };
 controls { };
 key "k.test" { algorithm hmac-sha256; secret "c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0c2U="; };
 zone "example.test" { type primary; file "$W/zone"; };

@@ -11,6 +11,8 @@
 #     the zone; an AXFR over UDP is REFUSED (allow-transfer) or a FORMERR, and does not fetch the zone either
 #   - an UPDATE (UDP and TCP) for an evicted zone parks, the zone is read, the UPDATE is applied and the zone stays in memory (pinned, dbstatus)
 #   - a karictl reconfig that adds a zone does not drop the zone that is out of memory (it still parks, fetches and answers)
+#   - DNS over TLS (0.8 A3; when karidns-tls and the openssl command are there): a query for an evicted zone waits and is answered, and those behind it on the same connection are answered
+#     meanwhile; while the loader is stopped only that query gets no answer, the connection and the others go on; a client that goes away while its queries wait does not hurt
 #   - TCP: three queries in one write (the first one for the evicted zone) are answered in order; a client that closes while its request
 #     is parked does not hurt the server; after a parked query the connection ends by tcp-idle-timeout
 #   - the loader does not answer (stopped): the query is dropped when park-timeout is up (0.7: overload is never answered SERVFAIL or REFUSED for a zone the database may have): nothing is answered over UDP,
@@ -93,8 +95,14 @@ key "karictl" { algorithm hmac-sha256; secret "$SECRET"; };
 EOF
 chmod 600 "$T/karictl.conf"
 KCTL="./karictl -c $T/karictl.conf"
+TLSBIN=${TLSBIN:-./karidns-tls}; TLSC=""; TLSO=""; TPORT=$((PORT + 1))
+if [ -x "$TLSBIN" ] && command -v openssl >/dev/null 2>&1 && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3 -subj /CN=park.test -keyout "$T/t.key" -out "$T/t.crt" >/dev/null 2>&1; then
+    install -o root -g wheel -m 755 "$TLSBIN" "$T/karidns-tls"
+    TLSC="tls t { cert-file \"$T/t.crt\"; key-file \"$T/t.key\"; };"; TLSO="listen-on port $TPORT tls t { 127.0.0.1; }; tls-proxy-path \"$T/karidns-tls\";"
+fi
 cat > "$T/k.conf" <<EOF
-options {
+$TLSC
+options { $TLSO
     user "nobody"; pid-file "none"; directory "$T/z"; listen-on { 127.0.0.1; }; port $PORT; tcp-idle-timeout 3000ms; tcp-connection-reuse yes; allow-query { 127.0.0.1; };
     database { driver sqlite3; database-file "$T/db/z.db"; loader-user "nobody"; loader-path "$T/karidns-dbloader"; $(store_stmt "$T") db-reload-timeout 1; park-timeout 1000; acl-ceiling { 127.0.0.1; }; };
 };
@@ -134,6 +142,41 @@ resident_again a.test. "... and the zone is in memory again (it came through the
 evicted a.test. "a.test is out of memory again"
 [ "$(q www.a.test +tcp)" = "192.0.2.80" ] && pass "the TCP query is answered with the data of the database" || fail "TCP: '$(q www.a.test +tcp)'"
 resident_again a.test. "... and the zone is in memory again"
+
+echo "== DNS over TLS: a query for an evicted zone"
+if [ -n "$TLSO" ]; then
+    # tq ID NAME: a query for NAME A with its length, as octets; answered FILE: the ids of the answers in the order in which they came
+    tq() { perl -e 'my ($id, $n) = @ARGV; my $m = pack("n6", $id, 0x100, 1, 0, 0, 0) . join("", map { chr(length) . $_ } split /\./, $n) . "\0" . pack("nn", 1, 1); $| = 1; print pack("n", length $m) . $m' "$1" "$2"; }
+    answered() { perl -e 'local $/; open my $h, "<", $ARGV[0] or exit; my $t = <$h> // ""; my @i; while (length $t >= 14) { my $l = unpack("n", $t); last if length $t < 2 + $l; push @i, unpack("n", substr($t, 2, 2)) . (unpack("n", substr($t, 8, 2)) ? "" : "!"); substr($t, 0, 2 + $l) = ""; } print "@i\n"' "$1"; }
+    until_ids() { _i=0; while [ "$(answered "$1")" != "$2" ] && [ $_i -lt 60 ]; do sleep 0.1; _i=$((_i + 1)); done; [ "$(answered "$1")" = "$2" ]; }
+    sc() { openssl s_client -quiet -connect "127.0.0.1:$TPORT" 2>/dev/null; }
+    evicted a.test. "a.test is out of memory (over TLS)"
+    [ "$(q www.a.test +tls -p "$TPORT")" = "192.0.2.80" ] && pass "the query over TLS is answered with the data of the database" || fail "TLS: '$(q www.a.test +tls -p "$TPORT")'"
+    resident_again a.test. "... and the zone is in memory again"
+    if [ "$STORE" != on ]; then
+        LP=$(loader_pid)
+        evicted a.test. "a.test is out of memory again"
+        kill -STOP "$LP"
+        # the first query waits; those behind it are answered at once; when its time is up nothing is said for it, and the connection goes on
+        { tq 1 www.a.test; tq 2 www.b.test; tq 3 www.b.test; sleep 2.5; tq 4 www.b.test; sleep 4; } | sc > "$T/tls.1" &
+        TP1=$!
+        until_ids "$T/tls.1" "2 3" && pass "queries behind the one that waits are answered at once" || fail "over TLS, loader stopped: '$(answered "$T/tls.1")', expected '2 3'"
+        until_ids "$T/tls.1" "2 3 4" && pass "a query whose time is up gets no answer, and the connection goes on" || fail "over TLS, after the time was up: '$(answered "$T/tls.1")', expected '2 3 4'"
+        # 200 that wait, and their clients are gone
+        i=0; while [ $i -lt 20 ]; do ( j=0; while [ $j -lt 10 ]; do tq $j "h$j.a.test"; j=$((j + 1)); done; sleep 0.3 ) | timeout 1 openssl s_client -quiet -no_ign_eof -connect "127.0.0.1:$TPORT" >/dev/null 2>&1 & i=$((i + 1)); done
+        sleep 1.5
+        # and one that is woken by its zone
+        { tq 11 www.a.test; tq 12 www.b.test; sleep 5; } | sc > "$T/tls.2" &
+        TP2=$!
+        until_ids "$T/tls.2" "12"; kill -CONT "$LP"
+        until_ids "$T/tls.2" "12 11" && pass "the loader goes on: the query that waited is answered, behind the later one" || fail "over TLS, loader on again: '$(answered "$T/tls.2")', expected '12 11'"
+        wait $TP1 $TP2
+        o=$($KCTL tlsstats | grep -E '^tls\.(unanswered|link_broken|starts)=' | tr '\n' ' ')
+        [ "$o" = "tls.starts=1 tls.unanswered=0 tls.link_broken=0 " ] && pass "no query was forgotten, and the link is the first one" || fail "tlsstats: $o"
+    fi
+else
+    echo "SKIP: karidns-tls not built, or no openssl command: no query over TLS waits for its zone"
+fi
 
 echo "== a TCP transfer whose zone leaves or enters memory while the request is decided (one reading of the zone)"
 # `karictl xfr-delay MS` (TEST ONLY, the same build as evict) makes the dispatch wait after it has read the zone's element.  The zone is evicted, or

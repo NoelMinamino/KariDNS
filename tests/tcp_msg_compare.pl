@@ -2,7 +2,7 @@
 # ==============================================================================
 # tcp_msg_compare.pl - what the server says to about two thousand messages over TCP, whatever way they arrive, and whatever binary answers
 #
-#   perl tests/tcp_msg_compare.pl [--new BIN] [--old BIN] [--karictl BIN] [--port N] [--seed N] [--random N] [--keep]
+#   perl tests/tcp_msg_compare.pl [--new BIN] [--old BIN] [--tls KARIDNS-TLS] [--karictl BIN] [--port N] [--seed N] [--random N] [--keep]
 #
 # The messages: every opcode, every kind of query (zone data, delegations, CNAME, DNAME, wildcards, no such name, not ours, refused, a view chosen by a key), every EDNS option good and
 # broken, TSIG good and broken, NOTIFY, UPDATE, AXFR and IXFR (allowed, refused, malformed), a secondary without data, a forward and a program zone, random octets and valid messages with
@@ -12,7 +12,10 @@
 #   2. With --old: the same octets go to both servers.  The answers are the same octet by octet but for times and what is computed from them (TSIG time and MAC, server cookies), so are the
 #      ends of the connections, and afterwards the lines of the query and response logs and of the events of transfers and updates, and the counters of karictl (but for times, ports, sizes of
 #      memory).
-# Both parts are run with tcp-connection-reuse yes and no.
+#   3. With --tls: each message once more over TLS (openssl s_client).  Its answer is the one over TCP but for the padding (RFC 8467: a request with the option, and only that, gets an answer
+#      of a multiple of 468 octets) and the time in edns-tcp-keepalive, and: the connection stays open where TCP closes it after an answer; a transfer that TCP starts is REFUSED with
+#      EDE 21; an UPDATE that TCP carries out, or refuses for its contents, is SERVFAIL, and changes nothing.
+# Parts 1 and 2 are run with tcp-connection-reuse yes and no.
 # Exit status: 0 the same, 1 a difference, 77 not run.
 # ==============================================================================
 use strict;
@@ -22,13 +25,14 @@ use File::Temp qw(tempdir);
 use Getopt::Long;
 use IO::Select;
 use IO::Socket::INET;
+use IPC::Open3 qw(open3);
 use MIME::Base64 qw(decode_base64);
 use POSIX qw(:sys_wait_h);
 use Socket qw(TCP_NODELAY IPPROTO_TCP);
 use Time::HiRes qw(sleep time);
 
-my ($new, $old, $karictl, $port, $seed, $nrandom, $keep) = ('./karidns', undef, './karictl', undef, 1, 500, 0);
-GetOptions('new=s' => \$new, 'old=s' => \$old, 'karictl=s' => \$karictl, 'port=i' => \$port, 'seed=i' => \$seed, 'random=i' => \$nrandom, 'keep' => \$keep) or die "bad options\n";
+my ($new, $old, $karictl, $port, $seed, $nrandom, $keep, $tls) = ('./karidns', undef, './karictl', undef, 1, 500, 0, undef);
+GetOptions('new=s' => \$new, 'old=s' => \$old, 'tls=s' => \$tls, 'karictl=s' => \$karictl, 'port=i' => \$port, 'seed=i' => \$seed, 'random=i' => \$nrandom, 'keep' => \$keep) or die "bad options\n";
 for my $b ($new, $karictl, defined $old ? $old : ()) { -x $b or do { print "SKIP: $b not found\n"; exit 77; }; }
 $port //= 20000 + $$ % 20000;
 $ENV{KARIDNS_NOSYSLOG} = 1 unless defined $ENV{KARIDNS_NOSYSLOG};
@@ -191,6 +195,37 @@ sub talk { my ($p, $list, $how) = @_;
   push @ans, $eof ? "END" . length $in : 'OPEN';
   return [map { plain($_) } @ans]; }
 
+# ---- the same over TLS: what comes back until the last question's answer and `want` others, or the end ----
+sub talk_tls { my ($p, $m, $want) = @_;
+  my $end = query('www.cmp.test', 1); substr($end, 0, 2) = pack('n', $LASTID);
+  open my $null, '>', '/dev/null' or die;
+  my $kid = open3(my $w, my $r, '>&' . fileno($null), 'openssl', 's_client', '-quiet', '-connect', "127.0.0.1:$p");
+  syswrite $w, join '', map { pack('n', length $_) . $_ } ($m, $end);
+  my $sel = IO::Select->new($r); my ($in, @ans, $eof, $last) = (''); my $until = time + 6;
+  while (!$eof && !($last && @ans >= $want)) {
+    my $left = $until - time; if ($left <= 0 || !$sel->can_read($left)) { push @ans, 'TIMEOUT'; last; }
+    my $n = sysread($r, my $b, 65536); if (!$n) { $eof = 1; last; } $in .= $b;
+    while (length $in >= 2 && length $in >= 2 + unpack('n', $in)) { my $l = unpack('n', $in); my $a = substr($in, 2, $l); substr($in, 0, 2 + $l) = ''; if (unpack('n', $a) == $LASTID) { $last = 1; } else { push @ans, $a; } } }
+  kill 'KILL', $kid; close $w; close $r; waitpid $kid, 0;
+  return ([@ans], $eof ? 1 : 0); }
+# The options of the OPT record: { code => [data...] }; and the message without padding and with a keepalive that says nothing
+sub no_transport { my ($m, $codes) = @_;
+  return $m if length $m < 12;
+  my ($qd, $an, $ns, $ar) = unpack('x4n4', $m);
+  my $o = 12;
+  for (1..$qd) { $o = skip_name($m, $o); return $m if $o < 0; $o += 4; }
+  for (1..$an + $ns + $ar) {
+    $o = skip_name($m, $o); return $m if $o < 0 || $o + 10 > length $m;
+    my ($t, $l) = (unpack('n', substr($m, $o, 2)), unpack('n', substr($m, $o + 8, 2)));
+    return $m if $o + 10 + $l > length $m;
+    if ($t == 41) {
+      my ($p, $new) = ($o + 10, '');
+      while ($p + 4 <= $o + 10 + $l) { my ($c, $n) = unpack('nn', substr($m, $p, 4)); my $d = substr($m, $p + 4, $n); push @{$codes->{$c}}, $d if $codes; $d = 'KA' if $c == 11 && $n == 2; $new .= o($c, $d) if $c != 12; $p += 4 + $n; }
+      substr($m, $o + 8, 2 + $l) = pack('n', length $new) . $new; $l = length $new; }
+    $o += 10 + $l;
+  }
+  return $m; }
+
 # ---- the servers ----
 sub put { my ($f, $t) = @_; open my $h, '>', $f or die "$f: $!"; print $h $t; close $h; chmod 0644, $f; }
 sub stop_all { for my $p (values %pid) { kill 'TERM', $p; } my $until = time + 10; for my $p (values %pid) { while (time < $until && waitpid($p, WNOHANG) == 0) { sleep 0.05; } kill 'KILL', $p if kill 0, $p; waitpid($p, 0); } %pid = (); }
@@ -215,9 +250,14 @@ sub start { my ($name, $bin, $p, $reuse) = @_;
   put("$d/view.zone", $soa . "www A 198.51.100.80\n"); put("$d/small.zone", $soa . "www A 192.0.2.80\n"); put("$d/dyn.zone", $soa); put("$d/keyed-dyn.zone", $soa);
   my $nsec = do { open my $h, '<', "$root/tests/zones/nsec.zone" or die; local $/; <$h> }; put("$d/nsec.zone", $nsec);
   my $user = $> == 0 ? 'user "nobody"; group "nobody";' : ''; my $puser = $> == 0 ? 'program-user "nobody";' : '';
-  put("$d/k.conf", <<"X");
+  my $tl = '';
+  if (defined $tls && $name eq 'new') {
+    system("openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3 -subj /CN=cmp.test -keyout $d/t.key -out $d/t.crt 2>/dev/null") == 0 or do { print "SKIP: openssl makes no certificate\n"; exit 77; };
+    system 'cp', $tls, "$d/karidns-tls"; chmod 0755, "$d/karidns-tls"; chmod 0600, "$d/t.key";
+    $tl = "listen-on port " . ($p + 2) . " tls t { 127.0.0.1; }; tls-proxy-path \"$d/karidns-tls\";"; }
+  put("$d/k.conf", ($tl ? "tls t { cert-file \"$d/t.crt\"; key-file \"$d/t.key\"; };\n" : '') . <<"X");
 options { $user pid-file "none"; directory "$d"; listen-on { 127.0.0.1; }; port $p; notify no; zone-store none; worker-threads 1; send-extended-errors yes; nsid "cmp"; querylog yes;
-  tcp-connection-reuse $reuse; tcp-idle-timeout 50; cookie-secret "00112233445566778899aabbccddeeff"; allow-program-zones yes; program-zone-mode free; allow-transfer { 127.0.0.1; key k1; }; };
+  $tl tcp-connection-reuse $reuse; tcp-idle-timeout 50; cookie-secret "00112233445566778899aabbccddeeff"; allow-program-zones yes; program-zone-mode free; allow-transfer { 127.0.0.1; key k1; }; };
 key "k1" { algorithm hmac-sha256; secret "c2VjcmV0LWtleS1vbmUtMTIzNDU2Nzg5MDEyMzQ1Ng=="; };
 key "k2" { algorithm hmac-sha256; secret "c2VjcmV0LWtleS10d28tMTIzNDU2Nzg5MDEyMzQ1Ng=="; };
 control-channel { socket "$d/ctl.sock"; secret "dGVzdC1zZWNyZXQtMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3"; };
@@ -291,6 +331,32 @@ for my $reuse (qw(yes no)) {
       next if grep { $msg[$_]{own} } @{$group[$g]};
       $n++; push @d, "group $g ($how[$g], messages $group[$g][0]..$group[$g][-1])\n        alone    " . show(\@want) . "\n        together " . show(\@got) if join('|', @want) ne join('|', @got); }
     ok($n > 100 && !@d, "$n groups: each message has the answer it has alone, " . @d . ' differ'); print "      $_\n" for @d[0..($#d < 4 ? $#d : 4)];
+  }
+  if (defined $tls && $reuse eq 'yes') {
+    my ($p, $n, $xfr, $upd, $pad, @d) = ($port + 2, 0, 0, 0, 0);
+    my $zones = sub { return map { my $a = talk($port, [query($_, 252)], 'one'); pop @$a while @$a && ($a->[-1] =~ /^(?:END|OPEN)/); join '', map { substr($_, 2) } @$a; } qw(dyn.test keyed-dyn.test cmp.test) };
+    my @before = $zones->();
+    for my $i (0..$#msg) {
+      my $m = $msg[$i]{m}; my $bad = length $m < 12 || ord(substr($m, 2, 1)) & 0x80;
+      my @tcp = @{$msg[$i]{own} && $bad == 0 && (ord(substr($m, 2, 1)) >> 3 & 15) != 5 ? talk($port, [$m], 'one') : $alone[0][$i]}; my $eof = pop @tcp; my $seen = grep { length $_ >= 2 && unpack('n', $_) == $LASTID } @tcp; @tcp = grep { !(length $_ >= 2 && unpack('n', $_) == $LASTID) } @tcp;
+      # (a transfer that TCP starts: the zone's SOA comes, or SERVFAIL from its thread for a secondary without data)
+      my $stream = @tcp > 0 && $m =~ /\0[\xFB\xFC]\0/ && ($tcp[0] =~ /\x00\x06\x00\x01/ && unpack('n', substr($tcp[0], 6, 2)) > 0 || (ord(substr($tcp[0], 3, 1)) & 15) == 2);
+      my ($got, $end) = talk_tls($p, $m, $stream ? 1 : scalar @tcp);
+      my (%c, %q); no_transport($m, \%q); $n++;
+      my @a = map { no_transport(plain($_), \%c) } @$got; my @want = map { no_transport($_) } @tcp;
+      my $why = '';
+      if ($bad) { $why = 'not closed' if !$end || @a; }
+      elsif ($end) { $why = 'closed'; }
+      elsif (grep { $_ eq 'TIMEOUT' } @a) { $why = 'no answer'; }
+      elsif ($stream) { $xfr++; $why = 'a transfer' if @a != 1 || (ord(substr($a[0], 3, 1)) & 15) != 5 || ($q{0} // 0) || (unpack('n', substr($m, 10, 2)) && $c{15} && unpack('n', $c{15}[0]) != 21); }
+      elsif ((ord(substr($m, 2, 1)) >> 3 & 15) == 5 && @a == 1 && (ord(substr($a[0], 3, 1)) & 15) == 2) { $upd++; $why = 'SERVFAIL for one that TCP refuses for another reason' if @want != 1 || (ord(substr($want[0], 3, 1)) & 15) =~ /^(?:4|5|9)$/; }
+      elsif (join('|', @a) ne join('|', @want)) { $why = 'another answer'; }
+      my $asked = exists $q{12} && !$bad;
+      for my $r (@$got) { next if $r eq 'TIMEOUT'; my %o; no_transport($r, \%o); if ($o{12}) { $pad++; $why ||= 'padding that nobody asked for' if !$asked; $why ||= 'a padded length of ' . length $r if length($r) % 468; } }
+      push @d, "message $i: $why " . unpack('H*', substr($m, 0, 100)) . "\n        TCP " . show(\@want) . "\n        TLS " . show(\@a) if $why; }
+    ok(!@d && $xfr >= 5 && $upd >= 10 && $pad >= 5, "over TLS as over TCP: $n messages, $xfr transfers refused, $upd updates not made, $pad answers padded, " . @d . ' differ'); print "      $_\n" for @d[0..($#d < 9 ? $#d : 9)];
+    my @after = $zones->();
+    ok(join('|', @before) eq join('|', @after), 'the updates over TLS changed no zone');
   }
   if (defined $old) {
     my @d; for my $i (0..$#msg) { push @d, "message $i " . unpack('H*', substr($msg[$i]{m}, 0, 100)) . "\n        old " . show($alone[1][$i]) . "\n        new " . show($alone[0][$i]) if join('|', @{$alone[0][$i]}) ne join('|', @{$alone[1][$i]}); }
