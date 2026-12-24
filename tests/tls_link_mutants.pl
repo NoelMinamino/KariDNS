@@ -1,11 +1,12 @@
 #!/usr/bin/perl
 # tls_link_mutants.pl - every rule of the link between the Backend and karidns-tls (0.8 A3) has a test that fails without it.
 #
-# Each mutant leaves one rule out of tls_ring.c, tls_conn.c or dns_tls_conn.c, in a scratch copy, and the test named with it must fail:
+# Each mutant leaves one rule out of tls_ring.c, tls_conn.c, dns_tls_conn.c, tls_proxy.c or karidns_tls.c, in a scratch copy, and the test named with it must fail:
 #   unit    test_tls_link (the cases, and a short model)
 #   model   test_tls_link model RUNS: found by both sides against each other alone, without a case that was written for it
 #   bell    test_tls_bell bells (one thread, real descriptors)
 #   lint    check_tls_layout.pl (a wake-up without its fence is lost too seldom for a test that always runs)
+#   proxy   test_tls_proxy (tls_proxy.c and karidns_tls.c with real clients; needs libssl)
 # The first one is no mutant: the unchanged sources must pass all of them.
 #
 #   perl tests/tls_link_mutants.pl [-j N] [-k KEEP-DIR] [NAME-REGEXP]        CC, default cc
@@ -29,7 +30,7 @@ while (@ARGV) {
 }
 my $root = abs_path(dirname($0) . '/..');
 my $CC = $ENV{CC} || 'cc';
-my ($R, $F, $B) = ('src/tls/tls_ring.c', 'src/tls/tls_conn.c', 'src/server/core/dns_tls_conn.c');
+my ($R, $F, $B, $P, $K) = ('src/tls/tls_ring.c', 'src/tls/tls_conn.c', 'src/server/core/dns_tls_conn.c', 'src/tls/tls_proxy.c', 'src/tls/karidns_tls.c');
 
 # [ test, name, file, text (exactly once in the file), its replacement, ... ]; a text "path:text" is one of another file
 my @m = (
@@ -113,8 +114,12 @@ my @m = (
     ['unit', 'progress makes LAST longer', $F, "  c->progress = now;\n  look_at_gate(f, c, now);", "  c->progress = now;\n  if (c->state == TLS_C_LAST) c->deadline = now + TLS_LAST_MS;\n  look_at_gate(f, c, now);"],
     ['unit', 'idle while a query is open', $F, 'else if (c->nopen == 0 && !tls_front_whole(c)) {', 'else if (!tls_front_whole(c)) {'],
     ['unit', 'idle while a message waits', $F, 'else if (c->nopen == 0 && !tls_front_whole(c)) {', 'else if (c->nopen == 0) {'],
-    ['unit', 'a part of a message moves the idle time', $F, 'if (!whole && tls_front_whole(c)) c->idle_from = now;', '(void)whole; c->idle_from = now;'],
-    ['unit', 'a whole message does not move the idle time', $F, 'if (!whole && tls_front_whole(c)) c->idle_from = now;', '(void)whole;'],
+    ['unit', 'a part of a message moves the idle time', $F, "  if (!whole && tls_front_whole(c)) {      /*", "  if (!whole) c->idle_from = now;\n  if (!whole && tls_front_whole(c)) {      /*"],
+    ['unit', 'a whole message does not move the idle time', $F, "    c->idle_from = now;\n    c->spoke = true;", '    c->spoke = true;'],
+    ['unit', 'the manager\'s limit for the handshake is ignored', $F, '(f->handshake_ms < TLS_HANDSHAKE_MS ? f->handshake_ms : TLS_HANDSHAKE_MS)', 'TLS_HANDSHAKE_MS'],
+    ['unit', 'a handshake may take longer than the Backend counts on', $F, '(f->handshake_ms < TLS_HANDSHAKE_MS ? f->handshake_ms : TLS_HANDSHAKE_MS)', 'f->handshake_ms'],
+    ['unit', 'the time to the first message is that between messages', $F, '(c->spoke ? f->idle_ms : f->initial_ms)', 'f->idle_ms'],
+    ['unit', 'the time to the first message goes on after it', $F, '(c->spoke ? f->idle_ms : f->initial_ms)', 'f->initial_ms'],
     ['unit', 'the last octet does not move the idle time', $F, "  if (c->out.octets == 0) {\n    c->idle_from = now;", '  if (c->out.octets == 0) {'],
     ['unit', 'NONE does not move the idle time', $F, "      c->idle_from = now;\n      drain_done(f, c);\n    }\n    serve(f, c);", "      drain_done(f, c);\n    }\n    serve(f, c);"],
     ['unit', 'no limit for a client that does not read', $F, "      end = c->progress + TLS_STALL_MS;", '      end = INT64_MAX;'],
@@ -168,7 +173,7 @@ my @m = (
     ['unit', 'the ticks of the last link count for the next one', $B, "  b->stuck = 0;\n  b->stuck_at = 1;\n", ''],
     ['unit', 'end: the epoch', $B, ' && q->epoch == b->epoch', ''],
     ['unit', 'end: the slot', $B, ' && q->slot < b->nslot) {', ') {'],
-    ['unit', 'end: the query', $B, 'while (s && k < s->nopen && s->qid[k] != q->qid) k++;', ''],
+    ['unit', 'end: the query', $B, '  while (s && *k < s->nopen && s->qid[*k] != q->qid) ++*k;', ''],
     ['unit', 'end: a short answer goes out', $B, 'const bool none = !msg || len < 12 || len > TLS_FRAME_MAX;', 'const bool none = !msg || len > TLS_FRAME_MAX;'],
     ['unit', 'end: an answer that is too long goes out', $B, 'const bool none = !msg || len < 12 || len > TLS_FRAME_MAX;', 'const bool none = !msg || len < 12;'],
     ['unit', 'end: the time of the last query is lost', $B, "  s->since[k] = s->since[s->nopen];\n  return true;", '  return true;'],
@@ -189,9 +194,39 @@ my @m = (
     ['unit', 'waits for queries while there is no room', $B, 'return b->need ? TLS_WANT_ROOM : TLS_WANT_DATA;', 'return TLS_WANT_DATA;'],
     ['unit', 'sleeps with a CLOSE to write', $B, '  if (b->nwanted > 0) b->need = TLS_FRAME_HDR;' . "\n" . '  else if', '  if'],
     ['model', 'sleeps although there is room again', $B, 'return room < 0 || room >= (int64_t)b->need;', 'return room < 0 || room >= (int64_t)b->a.cap;'],
+
+    # ---- karidns-tls with its sockets
+    ['proxy', 'a datagram without its socket is dropped', $P, "    if (n < 0 && !known) continue; ", "    if (n != 1) continue; "],
+    ['proxy', 'nobody looks for a query behind the handshake', $P, "  tls_front_again(&p->f, c);               /* (its first query", "  /* (its first query"],
+    ['proxy', 'the end of the rounds is the end of the work', $P, "  tls_front_again(&p->f, c);\n}\n\nstatic void on_alert", "}\n\nstatic void on_alert"],
+    ['proxy', 'one client can keep the thread with records that give nothing', $P, "  if (k->reads > 0) {\n    k->reads--;", "  if (k->reads > 0) {"],
+    ['proxy', 'nobody goes on with a socket whose reads were used up', $P, '&& !k->more) return;      /*', ') return;      /*'],
+    ['proxy', 'nobody goes on with a handshake whose reads were used up', $P, '      if (k->more) shake_later(p, k);', ''],
+    ['proxy', 'a socket that was full stays full', $P, '    if (ev[i].filter == EVFILT_WRITE) k->full = false;', ''],
+    ['proxy', 'a close_notify of TLS 1.2 is like a FIN', $P, 'k->notified && SSL_version(k->ssl) == TLS1_2_VERSION', 'false'],
+    ['proxy', 'a FIN in TLS 1.2 is like a close_notify', $P, 'k->notified && SSL_version', 'SSL_version'],
+    ['proxy', 'no close_notify at the end', $P, '  if (c->clean) (void)SSL_shutdown(k->ssl);', '  '],
+    ['proxy', 'the client\'s certificate is not reported', $P, ' | (SSL_get0_peer_certificate(k->ssl) ? TLS_READY_CLIENT_CERT : 0)', ''],
+    ['proxy', 'the ticket keys stay for ever', $P, '    if (now - p->ticket_ms >= p->c.ticket_key_ms) new_ticket_keys(p, now);', ''],
+    ['proxy', 'a file that was lost on the way does not matter', $P, 'if (m->listeners != 0 && nfd != (m->has_ca ? 3 : 2)) snprintf', 'if (0) snprintf'],
+    ['proxy', 'a certificate goes to every listener', $P, "    if (!(m->listeners & (1u << l))) continue;\n", ''],
+    ['proxy', 'a certificate has no number', $P, "    p->ctx_set[l] = m->seq;\n", ''],
+    ['proxy', 'a refused certificate is not counted for its set', $P, "    count(&p->c.shm->reload_errors);\n    p->set_refused++;\n", "    count(&p->c.shm->reload_errors);\n"],
+    ['proxy', 'refused certificates are counted for the next set too', $P, "  p->set_refused = 0;\n", ''],
+    ['proxy', 'tls-idle-timeout is ignored', $P, '  if (m->idle_ms) p->f.idle_ms = m->idle_ms;', ''],
+    ['proxy', 'the time to the first message is ignored', $P, '  if (m->initial_ms) p->f.initial_ms = m->initial_ms;', ''],
+    ['proxy', 'the time for the handshake is ignored', $P, '  if (m->handshake_ms) p->f.handshake_ms = m->handshake_ms;', ''],
+    ['proxy', 'a broken link is an ordinary end', $P, 'return TLS_EXIT_LINK;', 'return 0;'],
+    ['proxy', 'SIGTERM is not ignored for the kqueue', $P, "      signal(SIGTERM, SIG_IGN);\n", ''],
+    ['proxy', 'the manager need not be the parent', $P, 'ok = dns_parent_watch(p->kq, cfg->manager, NULL);', 'ok = true;'],
+    ['proxy', 'any layout will do', $K, 'if (tls_arg_num(argv[2], 0, INT_MAX) != (int)TLS_LAYOUT) return TLS_EXIT_LAYOUT;', ''],
+    ['proxy', 'an argument without its value', $K, 'if (argc % 2 == 0 || manager < 1', 'if (manager < 1'],
+    ['proxy', 'the check before the start finds nothing', $P, "      rc = TLS_EXIT_CERT;\n", ''],
+    ['proxy', 'the check does not need the files of a listener', $P, 'if (m->listeners != 0 && nfd', 'if (0 && nfd'],
+    ['proxy', 'an argument that nobody knows', $K, '    else return TLS_EXIT_USAGE;', ''],
 );
 
-my @src = ('src/server/core/dns_tls_sup.c', 'tests/check_tls_layout.pl', 'tests/test_tls_link.c', 'tests/tls_link_model.h', 'tests/test_tls_bell.c', glob_rel('src/tls/*.[ch]'), 'src/server/core/dns_tls_conn.c', 'src/server/core/dns_tls_conn.h', glob_rel('src/lib/*.[ch]'));
+my @src = ('src/server/core/dns_tls_sup.c', 'tests/check_tls_layout.pl', 'tests/test_tls_link.c', 'tests/tls_link_model.h', 'tests/test_tls_bell.c', 'tests/test_tls_proxy.c', 'tests/tls_test_certs.h', glob_rel('src/tls/*.[ch]'), 'src/server/core/dns_tls_conn.c', 'src/server/core/dns_tls_conn.h', glob_rel('src/lib/*.[ch]'));
 sub glob_rel { my ($p) = @_; return map { s{^\Q$root\E/}{}r } glob("$root/$p"); }
 
 my $dir = $keep;
@@ -220,11 +255,12 @@ sub run_one {
         $t =~ s/\Q$from\E/$to/;
         spew("$d/$f", $t);
     }
-    my $prog = $test eq 'bell' ? 'test_tls_bell' : 'test_tls_link';
+    my $prog = $test eq 'bell' ? 'test_tls_bell' : $test eq 'proxy' ? 'test_tls_proxy' : 'test_tls_link';
+    my $more = $test eq 'proxy' ? 'src/tls/karidns_tls.c src/tls/tls_proxy.c src/tls/tls_ctx.c src/tls/tls_msg.c -lssl -lcrypto' : '';
     my $cmd = "cd '$d' && $CC -std=c11 -O1 -g -w -D_GNU_SOURCE -DKARIDNS_UNIT_TEST=1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -Isrc/lib -Isrc/tls -Isrc/server/core "
-        . "tests/$prog.c src/tls/tls_ring.c src/tls/tls_conn.c src/server/core/dns_tls_conn.c src/lib/dns_log_front.c -o t -lpthread > build.log 2>&1";
+        . "tests/$prog.c src/tls/tls_ring.c src/tls/tls_conn.c src/server/core/dns_tls_conn.c src/lib/dns_log_front.c $more -o t -lpthread > build.log 2>&1";
     if ($test ne 'lint' && system($cmd) != 0) { print "BAD MUTANT  $name: does not build\n" . slurp("$d/build.log"); return 2; }
-    my $args = $test eq 'bell' ? 'bells' : $test eq 'model' ? 'model 6000 1' : '100';
+    my $args = $test eq 'bell' ? 'bells' : $test eq 'model' ? 'model 6000 1' : $test eq 'proxy' ? '' : '100';
     # a mutant may hang: that is found, too
     my $pid = fork();
     if (!$pid) {
@@ -252,7 +288,7 @@ sub run_one {
 }
 
 $| = 1;
-my @todo = ((map { [$_, '', $R] } qw(unit model bell lint)), grep { !defined $only || $_->[1] =~ /$only/ } @m);
+my @todo = ((map { [$_, '', $R] } qw(unit model bell lint proxy)), grep { !defined $only || $_->[1] =~ /$only/ } @m);
 my (%run, @bad);
 my $n = 0;
 while (@todo || %run) {
@@ -267,6 +303,6 @@ while (@todo || %run) {
     my $m = delete $run{$pid} or next;
     push @bad, $m->[1] || 'unchanged' if $? != 0;
 }
-printf "tls_link_mutants: %d mutants, %d not found or no good\n", $n - 4, scalar @bad;
+printf "tls_link_mutants: %d mutants, %d not found or no good\n", $n - 5, scalar @bad;
 print "  $_\n" for @bad;
 exit(@bad ? 1 : 0);

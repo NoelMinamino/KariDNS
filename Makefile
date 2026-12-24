@@ -107,6 +107,12 @@ TARGET = karidns
 SRCS = src/server/core/dns_server_core.c $(SERVER_LIB_SRCS)
 OBJS = $(SRCS:.c=.o)
 
+# karidns-tls (0.8 A3): DNS over TLS in a process of its own.  The only program of the server that links libssl; karidns does not
+TLS_TARGET = karidns-tls
+TLS_LIB_SRCS = src/tls/tls_proxy.c src/tls/tls_conn.c src/tls/tls_ring.c src/tls/tls_ctx.c src/tls/tls_msg.c
+TLS_SRCS = src/tls/karidns_tls.c $(TLS_LIB_SRCS)
+TLS_HDRS = src/tls/tls_proxy.h src/tls/tls_conn.h src/tls/tls_ring.h src/tls/tls_ctx.h src/tls/tls_msg.h src/lib/dns_parent_watch.h
+
 # dag を構成するモジュール (dag.c 以外)。fuzz / unit test / asan ビルドでも共有する
 DAG_MOD_SRCS = tools/common/dq_plat.c tools/common/dq_close.c tools/dag/dag_output_yaml.c tools/dag/dag_batch.c tools/dag/dag_plus_opts.c tools/dag/dag_axfr_client.c tools/dag/dag_trace.c tools/dag/dag_trace_common.c tools/dag/dag_iter.c tools/dag/dag_roothints.c tools/common/dag_idn.c tools/dag/dag_tsig_client.c tools/dag/dag_edns_client.c tools/dag/dag_transport.c tools/dag/dag_http.c tools/dag/dag_tls.c tools/dag/dag_send.c tools/dag/dag_replay.c tools/common/dnstap_decode.c tools/dag/dag_pcap_l4.c tools/dag/dag_tcp_reassembly.c
 DAG_TARGET = dag
@@ -308,10 +314,20 @@ FUZZ_DAG_TCP_REASSEMBLY_SRCS = tests/fuzz/fuzz_dag_tcp_reassembly.c tools/dag/da
 	dnstap_test edns_ecs_test dynamic_update_test axfr_ixfr_test rrl_test query_expanded_test sweep-tests unit-test-bins unit-test-bins-asan coverage_sweep_test coverage_sweep_dag_test coverage_sweep_net_test coverage_sweep_tools_test \
 	coverage coverage-build coverage-run coverage-report coverage-clean coverage-suite-check
 
-all: $(TARGET) $(DAG_TARGET) $(KARICTL_TARGET) $(TAPSTAT_TARGET) karicheck karidns-signzone $(DNSQPS_TARGET) $(DNSHERD_TARGET)
+all: $(TARGET) $(TLS_TARGET) $(DAG_TARGET) $(KARICTL_TARGET) $(TAPSTAT_TARGET) karicheck karidns-signzone $(DNSQPS_TARGET) $(DNSHERD_TARGET)
 
 $(TARGET): $(OBJS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) -lcrypto
+
+$(TLS_TARGET): $(TLS_SRCS) $(TLS_HDRS)
+	$(CC_DEPS) $(CFLAGS) $(TLS_SRCS) -o $@ $(LDFLAGS) -lssl -lcrypto
+
+# the same under ASan / UBSan and ThreadSanitizer (without the sandbox: their run-time opens files), for tests/run_dot_test.sh with TLSBIN=
+karidns-tls-asan: $(TLS_SRCS) $(TLS_HDRS)
+	$(CC_DEPS) $(ASAN_CFLAGS) $(TLS_SRCS) -o $@ $(LDFLAGS) -lssl -lcrypto
+
+karidns-tls-tsan: $(TLS_SRCS) $(TLS_HDRS)
+	$(CC_DEPS) $(TSAN_CFLAGS) $(TLS_SRCS) -o $@ $(LDFLAGS) $(TSAN_LDFLAGS) -lssl -lcrypto
 
 $(KARICTL_TARGET): $(KARICTL_OBJS)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) -lcrypto
@@ -961,6 +977,17 @@ test_tls_bell: $(TEST_TLS_BELL_SRCS)
 test_tls_bell-tsan: $(TEST_TLS_BELL_SRCS)
 	$(CC_DEPS) $(TSAN_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_TLS_BELL_SRCS) -o $@ $(LDFLAGS) $(TSAN_LDFLAGS) -lpthread
 
+# 0.8 A3: karidns-tls with real TLS clients; the Backend is a thread with the real code of its side of the link
+TEST_TLS_PROXY_SRCS = tests/test_tls_proxy.c $(TLS_SRCS) src/server/core/dns_tls_conn.c src/lib/dns_log_front.c
+test_tls_proxy: $(TEST_TLS_PROXY_SRCS) $(TLS_HDRS) tests/tls_test_certs.h
+	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_TLS_PROXY_SRCS) -o $@ $(LDFLAGS) -lssl -lcrypto -lpthread
+
+test_tls_proxy-tsan: $(TEST_TLS_PROXY_SRCS) $(TLS_HDRS) tests/tls_test_certs.h
+	$(CC_DEPS) $(TSAN_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_TLS_PROXY_SRCS) -o $@ $(LDFLAGS) $(TSAN_LDFLAGS) -lssl -lcrypto -lpthread
+
+tls_proxy_test: test_tls_proxy
+	./test_tls_proxy
+
 tls_link_test: test_tls_link
 	./test_tls_link
 
@@ -1053,7 +1080,7 @@ test_epoch_rcu-tsan: $(TEST_EPOCH_RCU_SRCS)
 
 # The unit tests that tests/run_rcu_tsan_units_test.sh runs under ThreadSanitizer, for one parallel make
 # (the test builds them with -j: one cc per binary, about 100 s one after the other on the build host)
-TSAN_TEST_BINS = test_child_sup-tsan test_tls-tsan test_tls_bell-tsan test_epoch_rcu-tsan test_said_once-tsan test_zone_sign-tsan karidns-signzone-tsan test_zone_dir-tsan test_park-tsan test_db_fetch-tsan test_park_worker-tsan test_db_stream-tsan test_pdns_reader-tsan test_db_registry-tsan test_server_core-tsan test_db_store-tsan test_xfr_store-tsan test_store-tsan
+TSAN_TEST_BINS = karidns-tls-tsan test_child_sup-tsan test_tls-tsan test_tls_bell-tsan test_tls_proxy-tsan test_epoch_rcu-tsan test_said_once-tsan test_zone_sign-tsan karidns-signzone-tsan test_zone_dir-tsan test_park-tsan test_db_fetch-tsan test_park_worker-tsan test_db_stream-tsan test_pdns_reader-tsan test_db_registry-tsan test_server_core-tsan test_db_store-tsan test_xfr_store-tsan test_store-tsan
 tsan-test-bins: $(TSAN_TEST_BINS)
 .PHONY: tsan-test-bins
 
@@ -1248,7 +1275,7 @@ fi_dag_test: test_fi_dag
 
 # Binaries behind unit-tests, so they can be built in parallel first
 # (`make -j$(nproc) unit-test-bins`); the tests themselves then run one by one.
-UT_BINS = test_child_sup test_tls test_tls_link test_tls_bell test_dns_diag test_mem_advice test_said_once test_cidr test_tinydns_parser test_asan_overflow test_conf_include test_config_directives test_acl_match test_listen_on test_xfr_opts test_server_stmt test_wire_helpers test_zone_image test_zone_parser_paths test_tinydns_paths test_sig0_sign test_dnssec_key test_zone_canon test_zone_sign test_snapshot_rebuild test_dnssec_proofs test_query_engine_protocol test_dag_format test_dag_iter test_dnsqps test_dag_reassembly test_hash_table test_epoch_rcu test_dnstap_engine test_tapstat test_edns_ecs_engine test_rfc_vectors test_dynamic_update_engine test_axfr_ixfr_engine test_rrl_engine test_query_engine_expanded test_response_cache test_vulnerability_fixes test_catalog_zone_engine test_snapshot_sandbox_engine test_dag_tools test_server_core test_fi_parsers test_fi_wire test_fi_snapshot test_fi_xfr test_fi_misc test_fi_dag test_db_stream test_pdns_reader test_presigned test_zone_text test_zone_import test_db_supervisor test_plugin_msg test_db_sqlite3 test_db_registry test_zone_dir test_park test_db_fetch test_park_worker test_db_pgsql test_db_store test_store test_xfr_store test_store_status test_ctl_wire test_ctl_crypto test_ctl_proto test_ctl_transport test_karictl_report test_error_codes test_dq_plat test_dnsherd test_crash_record
+UT_BINS = test_child_sup test_tls test_tls_link test_tls_bell test_tls_proxy test_dns_diag test_mem_advice test_said_once test_cidr test_tinydns_parser test_asan_overflow test_conf_include test_config_directives test_acl_match test_listen_on test_xfr_opts test_server_stmt test_wire_helpers test_zone_image test_zone_parser_paths test_tinydns_paths test_sig0_sign test_dnssec_key test_zone_canon test_zone_sign test_snapshot_rebuild test_dnssec_proofs test_query_engine_protocol test_dag_format test_dag_iter test_dnsqps test_dag_reassembly test_hash_table test_epoch_rcu test_dnstap_engine test_tapstat test_edns_ecs_engine test_rfc_vectors test_dynamic_update_engine test_axfr_ixfr_engine test_rrl_engine test_query_engine_expanded test_response_cache test_vulnerability_fixes test_catalog_zone_engine test_snapshot_sandbox_engine test_dag_tools test_server_core test_fi_parsers test_fi_wire test_fi_snapshot test_fi_xfr test_fi_misc test_fi_dag test_db_stream test_pdns_reader test_presigned test_zone_text test_zone_import test_db_supervisor test_plugin_msg test_db_sqlite3 test_db_registry test_zone_dir test_park test_db_fetch test_park_worker test_db_pgsql test_db_store test_store test_xfr_store test_store_status test_ctl_wire test_ctl_crypto test_ctl_proto test_ctl_transport test_karictl_report test_error_codes test_dq_plat test_dnsherd test_crash_record
 
 unit-test-bins: $(UT_BINS)
 
@@ -1271,7 +1298,7 @@ check-layers: check-lists
 check-lists:
 	perl tests/check_makefile_lists.pl
 
-unit-tests: check-layers child_sup_test dns_diag_test mem_advice_test said_once_test cidr_test tinydns_test asan_test include_test config_directives_test acl_match_test listen_on_test xfr_opts_test server_stmt_test wire_helpers_test zone_image_test zone_parser_paths_test tinydns_paths_test sig0_sign_test dnssec_key_test zone_canon_test zone_sign_test snapshot_rebuild_test dnssec_proofs_test qe_protocol_test dag_format_test dag_iter_test dag_reassembly_test hash_test epoch_rcu_test dnstap_test tapstat_test edns_ecs_test rfc_vectors_test dynamic_update_test axfr_ixfr_test rrl_test query_expanded_test response_cache_test vulnerability_test catalog_zone_test snapshot_sandbox_test dag_tools_test server_core_test fi_parsers_test fi_wire_test fi_snapshot_test fi_xfr_test fi_misc_test fi_dag_test db_stream_test pdns_reader_test presigned_test zone_text_test zone_import_test db_supervisor_test plugin_msg_test db_sqlite3_test db_registry_test zone_dir_test park_test db_fetch_test park_worker_test db_pgsql_test store_test store_status_test db_store_test xfr_store_test dnsqps_test ctl_wire_test ctl_crypto_test ctl_proto_test ctl_transport_test karictl_report_test error_codes_test dq_plat_test dnsherd_test crash_record_test tls_test tls_link_test tls_bell_test
+unit-tests: check-layers child_sup_test dns_diag_test mem_advice_test said_once_test cidr_test tinydns_test asan_test include_test config_directives_test acl_match_test listen_on_test xfr_opts_test server_stmt_test wire_helpers_test zone_image_test zone_parser_paths_test tinydns_paths_test sig0_sign_test dnssec_key_test zone_canon_test zone_sign_test snapshot_rebuild_test dnssec_proofs_test qe_protocol_test dag_format_test dag_iter_test dag_reassembly_test hash_test epoch_rcu_test dnstap_test tapstat_test edns_ecs_test rfc_vectors_test dynamic_update_test axfr_ixfr_test rrl_test query_expanded_test response_cache_test vulnerability_test catalog_zone_test snapshot_sandbox_test dag_tools_test server_core_test fi_parsers_test fi_wire_test fi_snapshot_test fi_xfr_test fi_misc_test fi_dag_test db_stream_test pdns_reader_test presigned_test zone_text_test zone_import_test db_supervisor_test plugin_msg_test db_sqlite3_test db_registry_test zone_dir_test park_test db_fetch_test park_worker_test db_pgsql_test store_test store_status_test db_store_test xfr_store_test dnsqps_test ctl_wire_test ctl_crypto_test ctl_proto_test ctl_transport_test karictl_report_test error_codes_test dq_plat_test dnsherd_test crash_record_test tls_test tls_link_test tls_bell_test tls_proxy_test
 
 # --- Unit tests under ASan + UBSan --------------------------------------------
 # The plain test_* targets above are built with the production CFLAGS (-O3 -flto),
@@ -1434,6 +1461,9 @@ test_tls_link-asan: $(TEST_TLS_LINK_SRCS:.c=.uta.o)
 test_tls_bell-asan: $(TEST_TLS_BELL_SRCS:.c=.uta.o)
 	$(CC) $(TEST_TLS_BELL_SRCS:.c=.uta.o) -o $@ $(UT_ASAN_LDFLAGS)
 
+test_tls_proxy-asan: $(TEST_TLS_PROXY_SRCS:.c=.uta.o)
+	$(CC) $(TEST_TLS_PROXY_SRCS:.c=.uta.o) -o $@ $(UT_ASAN_LDFLAGS) -lssl -lcrypto
+
 test_ctl_wire-asan: $(TEST_CTL_WIRE_SRCS:.c=.utn.o)
 	$(CC) $(TEST_CTL_WIRE_SRCS:.c=.utn.o) -o $@ $(UT_ASAN_LDFLAGS) -lcrypto
 
@@ -1544,7 +1574,7 @@ test_dag_reassembly-asan: $(TEST_DAGREASM_SRCS:.c=.utn.o)
 test_server_core-asan: $(TEST_SERVER_CORE_SRCS:.c=.uta.o)
 	$(CC) $(TEST_SERVER_CORE_SRCS:.c=.uta.o) -o $@ $(UT_ASAN_LDFLAGS) -lcrypto
 
-UT_ASAN_BINS = test_child_sup-asan test_tls-asan test_tls_link-asan test_tls_bell-asan test_dns_diag-asan test_mem_advice-asan test_said_once-asan test_cidr-asan test_tinydns_parser-asan test_asan_overflow-asan test_conf_include-asan test_config_directives-asan test_acl_match-asan test_listen_on-asan test_xfr_opts-asan test_server_stmt-asan test_wire_helpers-asan test_zone_image-asan test_zone_parser_paths-asan test_tinydns_paths-asan test_sig0_sign-asan test_dnssec_key-asan test_zone_canon-asan test_zone_sign-asan test_snapshot_rebuild-asan test_dnssec_proofs-asan test_query_engine_protocol-asan test_dag_format-asan test_dag_iter-asan test_dag_reassembly-asan test_hash_table-asan test_epoch_rcu-asan test_dnstap_engine-asan test_tapstat-asan test_edns_ecs_engine-asan test_rfc_vectors-asan test_dynamic_update_engine-asan test_axfr_ixfr_engine-asan test_rrl_engine-asan test_query_engine_expanded-asan test_response_cache-asan test_vulnerability_fixes-asan test_catalog_zone_engine-asan test_snapshot_sandbox_engine-asan test_dag_tools-asan test_coverage_sweep_net-asan test_server_core-asan test_db_stream-asan test_pdns_reader-asan test_presigned-asan test_zone_text-asan test_zone_import-asan test_db_supervisor-asan test_plugin_msg-asan test_db_sqlite3-asan test_db_registry-asan test_zone_dir-asan test_park-asan test_db_fetch-asan test_park_worker-asan test_db_pgsql-asan test_db_store-asan test_xfr_store-asan test_store-asan test_store_status-asan test_dnsqps-asan test_ctl_wire-asan test_ctl_crypto-asan test_ctl_proto-asan test_ctl_transport-asan test_karictl_report-asan test_error_codes-asan test_dq_plat-asan test_dnsherd-asan test_crash_record-asan
+UT_ASAN_BINS = test_child_sup-asan test_tls-asan test_tls_link-asan test_tls_bell-asan test_tls_proxy-asan test_dns_diag-asan test_mem_advice-asan test_said_once-asan test_cidr-asan test_tinydns_parser-asan test_asan_overflow-asan test_conf_include-asan test_config_directives-asan test_acl_match-asan test_listen_on-asan test_xfr_opts-asan test_server_stmt-asan test_wire_helpers-asan test_zone_image-asan test_zone_parser_paths-asan test_tinydns_paths-asan test_sig0_sign-asan test_dnssec_key-asan test_zone_canon-asan test_zone_sign-asan test_snapshot_rebuild-asan test_dnssec_proofs-asan test_query_engine_protocol-asan test_dag_format-asan test_dag_iter-asan test_dag_reassembly-asan test_hash_table-asan test_epoch_rcu-asan test_dnstap_engine-asan test_tapstat-asan test_edns_ecs_engine-asan test_rfc_vectors-asan test_dynamic_update_engine-asan test_axfr_ixfr_engine-asan test_rrl_engine-asan test_query_engine_expanded-asan test_response_cache-asan test_vulnerability_fixes-asan test_catalog_zone_engine-asan test_snapshot_sandbox_engine-asan test_dag_tools-asan test_coverage_sweep_net-asan test_server_core-asan test_db_stream-asan test_pdns_reader-asan test_presigned-asan test_zone_text-asan test_zone_import-asan test_db_supervisor-asan test_plugin_msg-asan test_db_sqlite3-asan test_db_registry-asan test_zone_dir-asan test_park-asan test_db_fetch-asan test_park_worker-asan test_db_pgsql-asan test_db_store-asan test_xfr_store-asan test_store-asan test_store_status-asan test_dnsqps-asan test_ctl_wire-asan test_ctl_crypto-asan test_ctl_proto-asan test_ctl_transport-asan test_karictl_report-asan test_error_codes-asan test_dq_plat-asan test_dnsherd-asan test_crash_record-asan
 
 # the binaries alone (tests/run_all_suite.sh --asan runs them in parallel); make -j builds them in parallel
 unit-test-bins-asan: $(UT_ASAN_BINS)
@@ -1869,7 +1899,7 @@ COV_BIN_OBJS += -object=test_catalog_zone_engine -object=test_snapshot_sandbox_e
 COV_BIN_OBJS += -object=test_fi_parsers -object=test_fi_wire -object=test_fi_snapshot -object=test_fi_xfr -object=test_fi_misc -object=test_fi_dag
 COV_BIN_OBJS += -object=karicheck-codelog -object=test_coverage_sweep_tools-codelog -object=test_coverage_sweep -object=test_coverage_sweep_dag -object=test_coverage_sweep_net -object=test_coverage_sweep_tools
 COV_BIN_OBJS += -object=test_db_stream -object=test_db_registry -object=test_zone_dir -object=test_park -object=test_db_fetch -object=test_park_worker -object=test_store -object=test_db_store -object=test_xfr_store -object=test_store_status -object=test_pdns_reader -object=test_presigned -object=test_zone_text -object=test_zone_import -object=test_db_supervisor -object=test_plugin_msg -object=test_crash_record
-COV_BIN_OBJS += -object=test_tls -object=test_tls_link -object=test_tls_bell -object=test_child_sup
+COV_BIN_OBJS += -object=test_tls -object=test_tls_link -object=test_tls_bell -object=test_tls_proxy -object=test_child_sup
 COV_BIN_OBJS += -object=test_ctl_wire -object=test_ctl_crypto -object=test_ctl_proto -object=test_ctl_transport
 COV_PG_OBJ != [ -n "$(DBPG_HAVE)" ] && printf -- '-object=test_db_pgsql' || true
 COV_BIN_OBJS += $(COV_PG_OBJ)
@@ -1887,7 +1917,7 @@ coverage-build:
 	@echo "=== Building KariDNS & Test Suite with Profile Coverage ==="
 	$(MAKE) clean
 	$(MAKE) -j$(COV_JOBS) CC="clang" CFLAGS="$(COV_CFLAGS)" LDFLAGS="$(COV_LDFLAGS)" all karicheck karidns-signzone karicheck-codelog test_coverage_sweep_tools-codelog karidns-childtest
-	$(MAKE) -j$(COV_JOBS) CC="clang" CFLAGS="$(COV_CFLAGS)" LDFLAGS="$(COV_LDFLAGS)" test_dns_diag test_child_sup test_tls test_tls_link test_tls_bell test_dq_plat test_mem_advice test_said_once test_cidr test_tinydns_parser test_asan_overflow test_conf_include test_config_directives test_acl_match test_listen_on test_xfr_opts test_server_stmt test_wire_helpers test_zone_image test_zone_parser_paths test_tinydns_paths test_sig0_sign test_dnssec_key test_zone_canon test_zone_sign test_snapshot_rebuild test_dnssec_proofs test_query_engine_protocol test_dag_format test_dag_iter test_dnsqps test_dag_reassembly test_hash_table test_epoch_rcu test_dnstap_engine test_tapstat test_edns_ecs_engine test_rfc_vectors test_dynamic_update_engine test_axfr_ixfr_engine test_rrl_engine test_query_engine_expanded test_response_cache test_vulnerability_fixes test_catalog_zone_engine test_snapshot_sandbox_engine test_dag_tools test_server_core test_fi_parsers test_fi_wire test_fi_snapshot test_fi_xfr test_fi_misc test_fi_dag test_coverage_sweep test_coverage_sweep_dag test_coverage_sweep_net test_coverage_sweep_tools test_db_pgsql test_db_sqlite3 test_db_stream test_db_registry test_zone_dir test_park test_db_fetch test_park_worker test_store test_db_store test_xfr_store test_store_status test_pdns_reader test_presigned test_zone_text test_zone_import test_db_supervisor test_plugin_msg test_ctl_wire test_ctl_crypto test_ctl_proto test_ctl_transport test_karictl_report test_error_codes test_dnsherd test_crash_record dns_tls_mock
+	$(MAKE) -j$(COV_JOBS) CC="clang" CFLAGS="$(COV_CFLAGS)" LDFLAGS="$(COV_LDFLAGS)" test_dns_diag test_child_sup test_tls test_tls_link test_tls_bell test_tls_proxy test_dq_plat test_mem_advice test_said_once test_cidr test_tinydns_parser test_asan_overflow test_conf_include test_config_directives test_acl_match test_listen_on test_xfr_opts test_server_stmt test_wire_helpers test_zone_image test_zone_parser_paths test_tinydns_paths test_sig0_sign test_dnssec_key test_zone_canon test_zone_sign test_snapshot_rebuild test_dnssec_proofs test_query_engine_protocol test_dag_format test_dag_iter test_dnsqps test_dag_reassembly test_hash_table test_epoch_rcu test_dnstap_engine test_tapstat test_edns_ecs_engine test_rfc_vectors test_dynamic_update_engine test_axfr_ixfr_engine test_rrl_engine test_query_engine_expanded test_response_cache test_vulnerability_fixes test_catalog_zone_engine test_snapshot_sandbox_engine test_dag_tools test_server_core test_fi_parsers test_fi_wire test_fi_snapshot test_fi_xfr test_fi_misc test_fi_dag test_coverage_sweep test_coverage_sweep_dag test_coverage_sweep_net test_coverage_sweep_tools test_db_pgsql test_db_sqlite3 test_db_stream test_db_registry test_zone_dir test_park test_db_fetch test_park_worker test_store test_db_store test_xfr_store test_store_status test_pdns_reader test_presigned test_zone_text test_zone_import test_db_supervisor test_plugin_msg test_ctl_wire test_ctl_crypto test_ctl_proto test_ctl_transport test_karictl_report test_error_codes test_dnsherd test_crash_record dns_tls_mock
 	@# B11c: the loader the integration tests start, instrumented, with the sqlite3 and (when libpq is there) the postgresql driver
 	$(MAKE) -j$(COV_JOBS) CC="clang" CFLAGS="$(COV_CFLAGS) -fprofile-instr-generate=$$(pwd)/$(COV_DIR)/$(COV_DBL_PAT_$(COV_CONTINUOUS))" LDFLAGS="$(COV_LDFLAGS) -fprofile-instr-generate=$$(pwd)/$(COV_DIR)/$(COV_DBL_PAT_$(COV_CONTINUOUS))" DB_DRIVERS="$(COV_DB_DRIVERS)" karidns-dbloader
 	@# 0.6.0: karidns-zone, instrumented; it is an ordinary process and inherits LLVM_PROFILE_FILE from the test runner
@@ -1991,7 +2021,7 @@ bench_rrl: tests/bench_rrl.c $(BENCH_RRL_OBJS)
 # file that is not built stops it with nothing installed and the make target that builds it.
 #   make install            the server and the tools (install-server, install-dag), and, when DB_DRIVERS is not empty, install-db; the
 #                           manual pages and the manuals of the same programs (install-man, install-docs)
-#   make install-server     karidns, karictl, karicheck, karidns-tapstat, the rc script, the sample configuration and zone
+#   make install-server     karidns, karidns-tls, karictl, karicheck, karidns-tapstat, the rc script, the sample configuration and zone
 #   make install-dag        dag, dnsqps and dnsherd (the client tools; the dag packages of Linux, macOS and Homebrew)
 #   make install-db         karidns-dbloader, karidns-zone and the SQL files of the drivers in DB_DRIVERS
 #   make install-db-sql     those SQL files alone
@@ -2022,7 +2052,7 @@ INST_OWN = owndir:-:$(SYSCONFDIR)/karidns owndir:-:$(DATADIR) owndir:-:$(DOCDIR)
 # server makes only the last component, so without this directory the store is off).  Made by install (root, 0755), never removed by uninstall: the database files may live in it.
 VARDB ?= /var/db/karidns
 INST_VARDB = vardir:-:$(VARDB)
-INST_SERVER = $(INST_VARDB) $(BINMODE):karidns:$(SBINDIR)/karidns $(BINMODE):karictl:$(BINDIR)/karictl $(BINMODE):karicheck:$(BINDIR)/karicheck \
+INST_SERVER = $(INST_VARDB) $(BINMODE):karidns:$(SBINDIR)/karidns $(BINMODE):karidns-tls:$(LIBEXECDIR)/karidns-tls $(BINMODE):karictl:$(BINDIR)/karictl $(BINMODE):karicheck:$(BINDIR)/karicheck \
 	$(BINMODE):karidns-signzone:$(BINDIR)/karidns-signzone $(BINMODE):karidns-tapstat:$(BINDIR)/karidns-tapstat $(BINMODE):packaging/freebsd/rc.d/karidns:$(RCDIR)/karidns \
 	0644:karidns.conf.sample:$(SYSCONFDIR)/karidns/karidns.conf.sample 0644:karictl.conf.sample:$(SYSCONFDIR)/karidns/karictl.conf.sample \
 	0644:packaging/freebsd/zones/example.test.zone.sample:$(SYSCONFDIR)/karidns/zones/example.test.zone.sample
@@ -2165,10 +2195,10 @@ set-version:
 	sh tools/set_version.sh $(V)
 
 clean: clean-fuzz coverage-clean
-	rm -f $(TARGET) $(DAG_TARGET) $(KARICTL_TARGET) karicheck karidns-signzone karidns-signzone-asan karidns-signzone-tsan test_zone_sign-tsan $(TAPSTAT_TARGET) $(TAPSTAT_OBJS) karidns-tapstat-asan bench_serialize bench_rrl $(OBJS) $(DAG_OBJS) $(KARICTL_OBJS)
+	rm -f $(TARGET) $(TLS_TARGET) karidns-tls-asan karidns-tls-tsan $(DAG_TARGET) $(KARICTL_TARGET) karicheck karidns-signzone karidns-signzone-asan karidns-signzone-tsan test_zone_sign-tsan $(TAPSTAT_TARGET) $(TAPSTAT_OBJS) karidns-tapstat-asan bench_serialize bench_rrl $(OBJS) $(DAG_OBJS) $(KARICTL_OBJS)
 	@# karicheck's objects outside $(OBJS): an uninstrumented copy left here would be linked into the coverage build
 	rm -f src/zone/dns_zone_lint.o src/db/dns_db_checkproto.o karicheck-codelog test_coverage_sweep_tools-codelog
-	rm -f karidns-zone karidns-zone-asan karidns-asan karidns-childtest test_child_sup test_child_sup-asan test_child_sup-tsan test_tls test_tls-asan test_tls-tsan test_tls_link test_tls_link-asan test_tls_bell test_tls_bell-asan test_tls_bell-tsan karidns-tsan karidns-evict *.ev.o test_epoch_rcu-tsan test_zone_dir-tsan test_zone_dir test_park-tsan test_db_fetch-tsan test_server_core-tsan test_park_worker-tsan test_db_registry-tsan test_db_stream-tsan test_pdns_reader-tsan test_park test_db_fetch test_park_worker *.asan.o *.tsan.o test_asan_overflow test_conf_include test_config_directives test_acl_match test_listen_on test_xfr_opts test_server_stmt test_wire_helpers test_zone_image test_zone_parser_paths test_tinydns_paths test_sig0_sign test_dnssec_key test_zone_canon test_zone_sign test_snapshot_rebuild test_dnssec_proofs test_query_engine_protocol test_dag_format test_dag_iter test_dag_reassembly test_hash_table test_epoch_rcu test_dnstap_engine test_tapstat test_edns_ecs_engine test_rfc_vectors test_dynamic_update_engine test_axfr_ixfr_engine test_rrl_engine test_query_engine_expanded test_response_cache test_cidr test_tinydns_parser test_vulnerability_fixes test_catalog_zone_engine test_snapshot_sandbox_engine test_dag_tools test_server_core test_fi_parsers test_fi_wire test_fi_snapshot test_fi_xfr test_fi_misc test_fi_dag test_coverage_sweep test_coverage_sweep_dag test_coverage_sweep_net test_coverage_sweep_tools test_db_stream test_pdns_reader test_presigned test_zone_text test_zone_import test_db_supervisor test_plugin_msg test_db_sqlite3 test_db_registry test_db_pgsql karidns-dbloader karidns-dbloader-tsan karidns-dbloader-asan karidns-dbloader-evict tests/db/zone2sql tests/db/zone2kdb fake_dbloader test_store test_store-asan test_store-tsan test_said_once test_said_once-asan test_said_once-tsan test_db_store test_db_store-asan test_db_store-tsan test_xfr_store test_xfr_store-asan test_xfr_store-tsan test_store_status test_dns_diag test_mem_advice test_ctl_wire test_ctl_crypto test_ctl_proto test_ctl_transport test_karictl_report test_error_codes test_crash_record
+	rm -f karidns-zone karidns-zone-asan karidns-asan karidns-childtest test_child_sup test_child_sup-asan test_child_sup-tsan test_tls test_tls-asan test_tls-tsan test_tls_link test_tls_link-asan test_tls_bell test_tls_bell-asan test_tls_bell-tsan test_tls_proxy test_tls_proxy-asan test_tls_proxy-tsan karidns-tsan karidns-evict *.ev.o test_epoch_rcu-tsan test_zone_dir-tsan test_zone_dir test_park-tsan test_db_fetch-tsan test_server_core-tsan test_park_worker-tsan test_db_registry-tsan test_db_stream-tsan test_pdns_reader-tsan test_park test_db_fetch test_park_worker *.asan.o *.tsan.o test_asan_overflow test_conf_include test_config_directives test_acl_match test_listen_on test_xfr_opts test_server_stmt test_wire_helpers test_zone_image test_zone_parser_paths test_tinydns_paths test_sig0_sign test_dnssec_key test_zone_canon test_zone_sign test_snapshot_rebuild test_dnssec_proofs test_query_engine_protocol test_dag_format test_dag_iter test_dag_reassembly test_hash_table test_epoch_rcu test_dnstap_engine test_tapstat test_edns_ecs_engine test_rfc_vectors test_dynamic_update_engine test_axfr_ixfr_engine test_rrl_engine test_query_engine_expanded test_response_cache test_cidr test_tinydns_parser test_vulnerability_fixes test_catalog_zone_engine test_snapshot_sandbox_engine test_dag_tools test_server_core test_fi_parsers test_fi_wire test_fi_snapshot test_fi_xfr test_fi_misc test_fi_dag test_coverage_sweep test_coverage_sweep_dag test_coverage_sweep_net test_coverage_sweep_tools test_db_stream test_pdns_reader test_presigned test_zone_text test_zone_import test_db_supervisor test_plugin_msg test_db_sqlite3 test_db_registry test_db_pgsql karidns-dbloader karidns-dbloader-tsan karidns-dbloader-asan karidns-dbloader-evict tests/db/zone2sql tests/db/zone2kdb fake_dbloader test_store test_store-asan test_store-tsan test_said_once test_said_once-asan test_said_once-tsan test_db_store test_db_store-asan test_db_store-tsan test_xfr_store test_xfr_store-asan test_xfr_store-tsan test_store_status test_dns_diag test_mem_advice test_ctl_wire test_ctl_crypto test_ctl_proto test_ctl_transport test_karictl_report test_error_codes test_crash_record
 	rm -f $(DNSQPS_TARGET) dns_tls_mock dnsqps-asan dnsqps-tsan test_dnsqps test_dnsqps-asan $(DNSQPS_OBJS) $(FUZZ_DNSQPS_RESP_TARGET) $(FUZZ_DNSQPS_ARGS_TARGET) $(FUZZ_DNSQPS_MSG_TARGET) $(FUZZ_DNSQPS_TCP_TARGET)
 	rm -f $(DNSHERD_TARGET) dnsherd-asan dnsherd-tsan test_dnsherd test_dnsherd-asan test_dq_plat test_dq_plat-asan $(DNSHERD_OBJS) $(FUZZ_DNSHERD_RESP_TARGET) $(FUZZ_DNSHERD_MSG_TARGET) $(FUZZ_DNSHERD_ARGS_TARGET)
 	rm -f $(UT_ASAN_BINS)
@@ -2534,7 +2564,7 @@ karidns-tapstat-asan: $(TAPSTAT_ASAN_SRCS)
 	$(CC_DEPS) $(ASAN_CFLAGS) $(TAPSTAT_ASAN_SRCS) -o $@ $(LDFLAGS) -lcrypto -fsanitize=address,undefined
 
 .PHONY: tools-asan
-tools-asan: karicheck-asan karidns-signzone-asan dag-asan karictl-asan karidns-tapstat-asan dnsqps-asan dnsherd-asan
+tools-asan: karidns-tls-asan karicheck-asan karidns-signzone-asan dag-asan karictl-asan karidns-tapstat-asan dnsqps-asan dnsherd-asan
 
 # review Makefile [19]: targets that are no files (aliases, test runners, coverage steps)
 .PHONY: acl_match_test mem_advice_test said_once_test asan_test axfr_ixfr_test bind_ecs_subnet_test catalog_zone_test cidr_test config_directives_test coverage coverage-build coverage-clean coverage-fuzz coverage-fuzz-build coverage-fuzz-run coverage-report coverage-run coverage-shard-merge coverage-merge-shards coverage-suite-check coverage-suite-check-shards print-cov-bin-objs coverage_sweep_dag_test coverage_sweep_net_test coverage_sweep_test coverage_sweep_tools_test dag_format_test dag_iter_test dag_reassembly_test dag_tools_test db_fetch_test db_registry_test db_stream_test db_supervisor_test plugin_msg_test dns_diag_test dnssec_proofs_test dnstap_test dynamic_update_test edns_ecs_test epoch_rcu_test evict extended_axfr_test fi_dag_test fi_misc_test fi_parsers_test fi_snapshot_test fi_wire_test fi_xfr_test fuzz_all fuzz_conf fuzz_dag_all fuzz_dag_axfr_stream fuzz_dag_batch_file fuzz_dag_chunked_http fuzz_dag_cli_args fuzz_dag_hash fuzz_dag_iter_classify fuzz_dag_rdata_yaml fuzz_dag_replay_diff fuzz_dag_replay_pcap_reader fuzz_dag_tcp_reassembly fuzz_dag_test fuzz_karidns fuzz_karidns_test fuzz_test fuzz_zone hash_test include_test karicheck_matrix_test listen_on_test park_test park_worker_test pdns_reader_test presigned_test qe_protocol_test query_expanded_test rfc_vectors_test rrl_test server_core_test server_stmt_test sig0_sign_test dnssec_key_test zone_canon_test zone_sign_test snapshot_rebuild_test snapshot_sandbox_test sweep-tests test test-all tinydns_location_test tinydns_paths_test tinydns_test tinydns_timestamp_test unit-test-bins unit-tests unit-tests-asan unit-tests-portable unit-tests-portable-asan vulnerability_test wire_helpers_test xfr_opts_test zone_dir_test zone_image_test zone_import_test zone_parser_paths_test zone_text_test tapstat_test ctl_wire_test ctl_crypto_test ctl_proto_test ctl_transport_test karictl_report_test error_codes_test crash_record_test

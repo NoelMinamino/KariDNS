@@ -61,6 +61,7 @@ The packages are staged with `make install` (docs/building.md "INSTALLING") and 
   - `/usr/local/sbin/karidns` (Authoritative DNS daemon)
   - `/usr/local/bin/karictl` (Control channel client)
   - `/usr/local/bin/karicheck` (Configuration & zone syntax checker)
+  - `/usr/local/libexec/karidns-tls` (the DNS-over-TLS listeners, started by `karidns`)
   - `/usr/local/bin/karidns-tapstat` (dnstap query statistics, see `karidns-tapstat.md`)
   - `/usr/local/bin/dnsqps` (the DNS query load generator, see `dnsqps.md`)
   - `/usr/local/bin/dnsherd` (many simulated DNS clients, see `dnsherd.md`)

@@ -109,6 +109,8 @@ static int queue_pieces(const tls_pool_t *p, const tls_queue_t *q, size_t skip, 
 
 static void serve(tls_front_t *f, tls_conn_t *c) { LIST_ADD(&f->serve, c, in_serve, next_serve); }
 
+void tls_front_again(tls_front_t *f, tls_conn_t *c) { serve(f, c); }
+
 tls_conn_t *tls_front_next(tls_front_t *f) {
   for (tls_conn_t *c; (c = f->serve.head) != NULL;) {
     LIST_POP(&f->serve, c, in_serve, next_serve);
@@ -217,7 +219,8 @@ void tls_front_init(tls_front_t *f, tls_link_mem_t *mem, tls_conn_t *conn, uint3
   f->nlisten = nlisten;
   f->pool.c = chunk;
   f->pool.n = nchunk;
-  f->idle_ms = idle_ms;
+  f->idle_ms = f->initial_ms = idle_ms;
+  f->handshake_ms = TLS_HANDSHAKE_MS;
   f->stats = stats;
 }
 
@@ -235,7 +238,7 @@ tls_conn_t *tls_front_open(tls_front_t *f, const tls_open_msg_t *m, bool taken, 
   c->gen = f->last_gen = m->gen;
   c->over_from = -1;
   c->state = TLS_C_HANDSHAKE;
-  c->deadline = now + TLS_HANDSHAKE_MS;
+  c->deadline = now + (f->handshake_ms < TLS_HANDSHAKE_MS ? f->handshake_ms : TLS_HANDSHAKE_MS);
   if (!taken) {
     over(f, c, TLS_WHY_NOT_TAKEN, false);
     tls_front_closed(f, c);
@@ -262,7 +265,10 @@ bool tls_front_received(tls_front_t *f, tls_conn_t *c, const uint8_t *p, size_t 
   if (!append(f, c, &c->in, p, n, now)) return false;
   look_at_gate(f, c, now);
   if (!c->in_need) next_message(f, c);
-  if (!whole && tls_front_whole(c)) c->idle_from = now;      /* (a part of a message does not count: RFC 7766 6.2.3) */
+  if (!whole && tls_front_whole(c)) {      /* (a part of a message does not count: RFC 7766 6.2.3) */
+    c->idle_from = now;
+    c->spoke = true;
+  }
   send_later(f, c);
   return true;
 }
@@ -461,7 +467,7 @@ int64_t tls_front_tick(tls_front_t *f, int64_t now) {
       end = c->progress + TLS_STALL_MS;
       why = TLS_WHY_STALLED;
     } else if (c->nopen == 0 && !tls_front_whole(c)) {      /* RFC 7766 3: idle when all queries have their responses */
-      end = c->idle_from + f->idle_ms;
+      end = c->idle_from + (c->spoke ? f->idle_ms : f->initial_ms);
       why = TLS_WHY_IDLE;
       clean = true;
     } else {

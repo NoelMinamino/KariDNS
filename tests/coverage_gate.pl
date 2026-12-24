@@ -69,7 +69,7 @@ my %tier_a_files = map { $_ => 1 } (
 my %tier_b_files = map { $_ => 1 } (
     "dns_server_core.c", "dns_msg_serve.h", "dns_control.c", "dns_snapshot_rcu.c", "dns_dnstap.c",
     "dns_priv_sandbox.c", "dns_epoch_rcu.c", "dns_log.c",
-    "dns_tls_link.c", "dns_tls_sup.c", "dns_tls_conn.c", "tls_ctx.c", "tls_msg.c", "tls_ring.c", "tls_conn.c", "dns_child_log.c", "dns_child_sup.c",   # 0.8 A3: DNS over TLS, the helper processes of the manager
+    "dns_tls_link.c", "dns_tls_sup.c", "dns_tls_conn.c", "tls_ctx.c", "tls_msg.c", "tls_ring.c", "tls_conn.c", "tls_proxy.c", "karidns_tls.c", "dns_child_log.c", "dns_child_sup.c",   # 0.8 A3: DNS over TLS, the helper processes of the manager
     "dns_crash_record.c", "dns_restart.c"   # 0.8 A4 / B4: the crash record and the restart after a crash
 );
 

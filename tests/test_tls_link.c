@@ -352,6 +352,33 @@ static void test_front_open(void) {
   }
 }
 
+static void test_front_limits(void) {
+  printf("[karidns-tls: the time limits that the manager gives]\n");
+  world_t *const w = world_new(3, 64);
+  tls_frame_t f;
+  w->f.handshake_ms = 2500;
+  w->f.initial_ms = 4000;
+  w->f.idle_ms = 9000;
+  tls_conn_t *c = opened(w, 0, 1, 1000);
+  CHECK(tls_front_tick(&w->f, 3499) == 3500 && tls_front_tick(&w->f, 3500) == -1);
+  ENDS(c, TLS_WHY_HANDSHAKE_TIME, false);
+  w->f.handshake_ms = 60000;               /* (never more than the Backend counts on) */
+  c = opened(w, 0, 2, 0);
+  CHECK(c->deadline == TLS_HANDSHAKE_MS);
+  tls_front_ready(&w->f, c, 0x0304, 0, 1, 10000);
+  /* until the first whole message the one, from then on the other */
+  CHECK(tls_front_queries(&w->f) == 1 && hear(w, &f) && tls_front_tick(&w->f, 10000) == 14000);
+  CHECK(tls_front_received(&w->f, c, (const uint8_t *)"\0", 1, 13000) && tls_front_tick(&w->f, 13000) == 14000);
+  CHECK(tls_front_received(&w->f, c, (const uint8_t *)"\0", 1, 13500) && tls_front_queries(&w->f) == 1 && hear(w, &f) && f.type == TLS_F_QUERY);      /* (a message of 0 octets) */
+  CHECK(say(w, TLS_F_NONE, c, f.qid, 0) == 1 && tls_front_answers(&w->f, 9, w->buf, 20000) == 1 && tls_front_tick(&w->f, 20000) == 29000 && tls_front_tick(&w->f, 29000) == -1);
+  ENDS(c, TLS_WHY_IDLE, true);
+  /* one that says nothing; and its place forgets that the last one spoke */
+  c = up(w, 0, 3, 30000);
+  CHECK(tls_front_tick(&w->f, 33999) == 34000 && tls_front_tick(&w->f, 34000) == -1);
+  ENDS(c, TLS_WHY_IDLE, true);
+  world_free(w);
+}
+
 static void test_front_messages(void) {
   printf("[karidns-tls: messages, idle, stall]\n");
   world_t *const w = world_new(2, 256);
@@ -1052,6 +1079,7 @@ int main(int argc, char **argv) {
     test_ring_bad();
     test_front_open();
     test_front_messages();
+    test_front_limits();
     test_front_gate();
     test_front_end();
     test_front_room();

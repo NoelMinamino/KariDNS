@@ -6,7 +6,7 @@
  * for the clients, and every deadline.  The caller owns the sockets and the TLS state: it tells what came (tls_front_received(), _ready(), _end(), _fail()), takes what is to go out
  * (tls_front_out(), _sent()), and serves the connections that tls_front_next() names: writes, reads, or closes one that is over.  No system call and no clock here: every time is an argument, in milliseconds that never go back.
  *
- *   FREE --open--> HANDSHAKE (10 s) --ready--> UP
+ *   FREE --open--> HANDSHAKE (at most 10 s) --ready--> UP
  *   UP    --the client has ended its side--> DRAIN      messages that are here are still sent to the Backend, answers still go out
  *   UP, DRAIN --CLOSE--> LAST                           no more queries; what is queued goes out, 10 s in all
  *   any   --over--> GONE --its socket is closed, CLOSED is in the ring--> FREE
@@ -49,6 +49,7 @@ typedef struct tls_conn {
   bool clean;                              /* GONE: close_notify goes out before the close */
   bool sock_closed;                        /* GONE: the caller has closed the socket: CLOSED may go */
   bool say_ready;                          /* READY is not in the ring yet */
+  bool spoke;                              /* its first message has come: from then on idle_ms holds, not initial_ms */
   uint8_t nopen;
   uint8_t version_minor, flags;            /* of READY */
   uint32_t set;
@@ -74,7 +75,7 @@ typedef struct {
   uint32_t nlisten;
   uint32_t up;                             /* connections in UP, DRAIN and LAST: they share the gates */
   uint64_t last_gen;
-  int64_t idle_ms;
+  int64_t idle_ms, initial_ms, handshake_ms;      /* (the caller may change them at any time) */
   tls_pool_t pool;
   tls_list_t send;                         /* those that have something for the Backend, in turn */
   tls_list_t serve;                        /* those that the caller has to look at */
@@ -83,7 +84,7 @@ typedef struct {
   tls_broken_t broken;                     /* why the Backend's side of the link cannot be trusted any more */
 } tls_front_t;
 
-/* conn[nconn] zeroed, chunk[nchunk] untouched memory.  mem: the link */
+/* conn[nconn] zeroed, chunk[nchunk] untouched memory.  mem: the link.  idle_ms: until the first message too, and TLS_HANDSHAKE_MS for the handshake */
 void tls_front_init(tls_front_t *f, tls_link_mem_t *mem, tls_conn_t *conn, uint32_t nconn, uint32_t nlisten, tls_chunk_t *chunk, uint32_t nchunk, uint32_t idle_ms, tls_shm_t *stats);
 
 /* A datagram of the channel.  taken: its descriptor is here and the caller has what it needs for it.  The connection (GONE at once when it was not taken), or NULL: f->broken */
@@ -113,6 +114,8 @@ void tls_front_closed(tls_front_t *f, tls_conn_t *c);
 /* The next connection that has something to send, may read again, or is over: whatever call made it so, also one about another connection (memory ran out).  Each is named once until it is named
  * again; one that needs nothing any more can be among them.  NULL: no more */
 tls_conn_t *tls_front_next(tls_front_t *f);
+/* tls_front_next() names c (again): the caller has more to do for it */
+void tls_front_again(tls_front_t *f, tls_conn_t *c);
 
 /* Takes up to max frames from the A ring; buf: TLS_FRAME_MAX octets.  How many, or -1: f->broken */
 int tls_front_answers(tls_front_t *f, int max, uint8_t *buf, int64_t now);
