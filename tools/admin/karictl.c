@@ -817,6 +817,10 @@ static int plugin_fetch(const char *conf_path, const char *cli_sock, plugin_row_
     return plugin_parse(text, r, cap);
 }
 
+static const char *store_fill_name(int s) {
+    static const char *const n[5] = { "none", "on-disk", "running", "ending", "blocked" };
+    return s >= 0 && s < 5 ? n[s] : "none";
+}
 static const char *stats_rcode_name(int r) {
     static const char *const n[16] = { "NOERROR", "FORMERR", "SERVFAIL", "NXDOMAIN", "NOTIMP", "REFUSED", "YXDOMAIN", "YXRRSET",
                                        "NXRRSET", "NOTAUTH", "NOTZONE", "DSOTYPENI", "RCODE12", "RCODE13", "RCODE14", "RCODE15" };
@@ -935,6 +939,12 @@ static void prom_server(const karidns_status_t *st, const karidns_stats_total_t 
     printf("karidns_db_zones_unread %llu\n", ULL(st->db_zones_unread));
     prom_family("karidns_db_start_dropped_total", "counter", "Ordinary queries not answered while the database was starting.");
     printf("karidns_db_start_dropped_total %llu\n", ULL(st->db_start_dropped));
+    prom_family("karidns_store_fill_not_on_disk", "gauge", "1 while the first fill of the zone store is not on disk (a crash loses what came after its last durable point), else 0.");
+    printf("karidns_store_fill_not_on_disk %d\n", st->store_fill >= KARIDNS_FILL_RUNS ? 1 : 0);
+    prom_family("karidns_store_fill_blocked", "gauge", "1 while the checkpoint that ends the first fill cannot be written (no room, or an error of the disk), else 0.");
+    printf("karidns_store_fill_blocked %d\n", st->store_fill == KARIDNS_FILL_BLOCKED ? 1 : 0);
+    prom_family("karidns_store_fill_since_seconds", "gauge", "Since when the first fill is not on disk (unix time), 0 when it is.");
+    printf("karidns_store_fill_since_seconds %lld\n", (long long)st->store_fill_since);
     prom_family("karidns_queries_total", "counter", "Queries answered for a zone, by transport (queries no zone answered are in karidns_unzoned_responses_total).");
     printf("karidns_queries_total{proto=\"udp\"} %llu\n", ULL(t->queries_total - t->tcp_queries));
     printf("karidns_queries_total{proto=\"tcp\"} %llu\n", ULL(t->tcp_queries));
@@ -1022,6 +1032,7 @@ static void json_server(const karidns_status_t *st, const karidns_stats_total_t 
     printf(",\"db_state\":\"%s\",\"db_start_ms\":%lld,\"db_zones_unread\":%llu,\"db_start_dropped\":%llu",
            st->db_state == KARIDNS_DB_STATE_STARTING ? "starting" : st->db_state == KARIDNS_DB_STATE_READY ? "ready" : "none", (long long)st->db_state_ms,
            ULL(st->db_zones_unread), ULL(st->db_start_dropped));
+    printf(",\"store_fill\":\"%s\",\"store_fill_since\":%lld", store_fill_name(st->store_fill), (long long)st->store_fill_since);
     printf(",\"queries\":{\"udp\":%llu,\"tcp\":%llu}", ULL(t->queries_total - t->tcp_queries), ULL(t->tcp_queries));
     printf(",\"responses\":{\"NOERROR\":%llu,\"FORMERR\":%llu,\"SERVFAIL\":%llu,\"NXDOMAIN\":%llu,\"NOTIMP\":%llu,\"REFUSED\":%llu",
            ULL(t->responses_noerror + t->responses_nodata + t->unzoned_responses[0]), ULL(t->unzoned_responses[1]),
@@ -1998,6 +2009,10 @@ int main(int argc, char **argv) {
                 printf("database: ready (the start took %.1f s; %llu queries were not answered during it; %llu zone(s) without a body yet are fetched on demand)\n",
                        (double)st.db_state_ms / 1000.0, (unsigned long long)st.db_start_dropped, (unsigned long long)st.db_zones_unread);
             }
+            /* 0.8: the first fill of the zone store is not on disk (no line when it is, or without a store) */
+            if (st.store_fill >= KARIDNS_FILL_RUNS)
+                printf("zone store: first fill not on disk yet%s (karictl store says more)\n",
+                       st.store_fill == KARIDNS_FILL_RUNS ? ", it runs" : st.store_fill == KARIDNS_FILL_BLOCKED ? ", its last checkpoint cannot be written" : ", it is being written");
             printf("server is up and running%s\n", st.frontend_alive ? "" : " (Frontend is down)");
             
             printf("\n--- Security & Rate Limit Stats ---\n");

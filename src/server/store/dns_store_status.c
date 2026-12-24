@@ -7,7 +7,9 @@
  */
 #include "dns_store_status.h"
 #include "dns_json.h"
+#include "dns_utc_text.h"
 #include "dns_utils.h"
+#include "dns_wire.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -718,10 +720,11 @@ static void add_extra(list_t *l) {
   U("store.hot.attached_per_s", x.hot_per_s);
 }
 
-static void add_store(list_t *l, const store_t *s, const store_attach_stats_t *a) {
+static void add_store(list_t *l, const store_t *s, const store_attach_stats_t *a, char *fill, size_t fillcap) {
   store_stats_t *st = malloc(sizeof(*st));
   if (!st) { l->ov = true; return; }
   store_stats(s, st);
+  (void)store_fill_words(st, fill, fillcap);
   char buf[40];
   add_s(l, "store.state", (st->state & STORE_ST_DEGRADED_NOSPC) ? "degraded" : "ok");
   U("store.state_bits", st->state);
@@ -804,6 +807,14 @@ static void add_store(list_t *l, const store_t *s, const store_attach_stats_t *a
   U("store.bulk.next_checkpoint_bytes", st->bulk_next_bytes);
   U("store.bulk.end_pending", st->bulk_end_pending);
   U("store.bulk.cut", st->bulk_cut);
+  /* 0.8: is the first fill on disk (1: yes, or there was none)?  If not: since when, what a crash goes back to now, and why its end cannot be written */
+  U("store.bulk.on_disk", st->bulk_active || st->bulk_end_pending ? 0 : 1);
+  U("store.bulk.not_on_disk_since_unix", st->fill_since_unix);
+  U("store.bulk.crash_point_unix", st->fill_point_unix);
+  U("store.bulk.crash_point_stored", st->fill_point_stored);
+  add_s(l, "store.bulk.end_error", st->bulk_end_error ? strerror(st->bulk_end_error) : "none");
+  U("store.bulk.end_need_bytes", st->bulk_end_need_bytes);
+  U("store.bulk.end_failed_tries", st->bulk_end_tries);
   U("store.writes.names_refused", st->names_refused);
   U("store.reserve.zones", st->reserve_zones);
   U("store.reserve.zones_used", st->reserve_zones_used);
@@ -1092,6 +1103,44 @@ static int add_zone(list_t *l, const store_t *s, const char *spec, char *err, si
   return 0;
 }
 
+/* ---- 0.8: the first fill in words ---- */
+int store_fill_state(const store_stats_t *st) {
+  if (st->bulk_active) return KARIDNS_FILL_RUNS;
+  if (!st->bulk_end_pending) return KARIDNS_FILL_ON_DISK;
+  return st->bulk_end_error ? KARIDNS_FILL_BLOCKED : KARIDNS_FILL_ENDS;
+}
+static const char *fill_time(char *buf, size_t n, uint64_t t) {
+  dns_utc_text((int64_t)t, buf, n);
+  return buf;
+}
+size_t store_fill_words(const store_stats_t *st, char *out, size_t cap) {
+  char t1[40], t2[40], t3[40], why[160];
+  if (!out || cap == 0) return 0;
+  out[0] = '\0';
+  const int fs = store_fill_state(st);
+  if (fs == KARIDNS_FILL_ON_DISK) return 0;
+  if (fs == KARIDNS_FILL_RUNS) snprintf(why, sizeof(why), "it is still running");
+  else if (fs == KARIDNS_FILL_ENDS) snprintf(why, sizeof(why), "it ended at %s and its last checkpoint is being written", fill_time(t3, sizeof(t3), st->bulk_ended_unix));
+  else if (st->bulk_end_need_bytes)
+    snprintf(why, sizeof(why), "it ended at %s and there is no room for its last checkpoint (about %" PRIu64 " bytes, %" PRIu64 " free)", fill_time(t3, sizeof(t3), st->bulk_ended_unix), st->bulk_end_need_bytes,
+             st->fs_free_bytes);
+  else snprintf(why, sizeof(why), "it ended at %s and its last checkpoint cannot be written: %s", fill_time(t3, sizeof(t3), st->bulk_ended_unix), strerror(st->bulk_end_error));
+  const int n = snprintf(out, cap, "first fill: not on disk yet, since %s: %s; a crash or a power loss now goes back to %s with %" PRIu64 " zone(s) stored, the rest is read from the database again",
+                         fill_time(t1, sizeof(t1), st->fill_since_unix), why, fill_time(t2, sizeof(t2), st->fill_point_unix), st->fill_point_stored);
+  return n < 0 ? 0 : (size_t)n < cap ? (size_t)n : cap - 1;
+}
+void store_status_fill(int32_t *state, int64_t *since) {
+  *state = KARIDNS_FILL_NONE;
+  *since = 0;
+  const store_t *s = atomic_load_explicit(&g_store, memory_order_acquire);
+  store_stats_t *st = s ? malloc(sizeof(*st)) : NULL;
+  if (!st) return;
+  store_stats(s, st);
+  *state = store_fill_state(st);
+  *since = (int64_t)st->fill_since_unix;
+  free(st);
+}
+
 size_t store_status_format(char *out, size_t cap, int fmt, const char *zone) {
   if (!out || cap < 64) return 0;
   const store_t *s = atomic_load_explicit(&g_store, memory_order_acquire);
@@ -1104,6 +1153,7 @@ size_t store_status_format(char *out, size_t cap, int fmt, const char *zone) {
   struct timespec rt;
   clock_gettime(CLOCK_REALTIME, &rt);
 
+  char fill[480] = "";                            /* (0.8: store_fill_words(), the first line of the text form while the first fill is not on disk) */
   add_u(&l, false, "schema", STORE_STATUS_SCHEMA);
   add_u(&l, false, "store.time.mono_ms", (uint64_t)mono_ms());
   add_u(&l, false, "store.time.unix", (uint64_t)rt.tv_sec);
@@ -1112,7 +1162,7 @@ size_t store_status_format(char *out, size_t cap, int fmt, const char *zone) {
     char err[96];
     if (add_zone(&l, s, zone, err, sizeof(err)) < 0) { free(a); free(l.e); return (size_t)snprintf(out, cap, "%s", err); }
   } else {
-    if (s) add_store(&l, s, a);
+    if (s) add_store(&l, s, a, fill, sizeof(fill));
     else add_s(&l, "store.state", "none");
     add_attach(&l, a);
     add_memory(&l);
@@ -1125,7 +1175,10 @@ size_t store_status_format(char *out, size_t cap, int fmt, const char *zone) {
   sb_t b = { out, cap, 0, false };
   if (fmt == STORE_FMT_JSON) write_json(&b, &l);
   else if (fmt == STORE_FMT_KV) write_kv(&b, &l);
-  else write_text(&b, &l);
+  else {
+    if (fill[0]) sb_put(&b, "%s\n\n", fill);
+    write_text(&b, &l);
+  }
   if (l.ov || b.ov) {
     b.len = 0;
     b.ov = false;

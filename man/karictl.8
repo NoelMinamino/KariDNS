@@ -1,4 +1,4 @@
-.TH KARICTL 8 "2026-12-23" "KariDNS" "KariDNS Manual"
+.TH KARICTL 8 "2026-12-24" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karictl.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karictl \- Remote Control and Management Utility for KariDNS
@@ -122,6 +122,10 @@ and those answered SERVFAIL (EDE 24; karidns(8) "Secondary zones: the copies in
 the zone store"); \fBstats\fR has them as the gauge
 \fBkaridns_secondaries_expired{answer="stale"|"servfail"}\fR and, in JSON,
 \fBsecondaries_expired\fR \fB{total, stale, servfail}\fR in \fBserver\fR
+.IP \(bu 2
+\fBzone store: first fill not on disk yet, ...\fR (0.8) while the first fill of
+the zone store runs, is being written, or cannot be written; no line
+otherwise. \fBkarictl store\fR says more.
 .IP \(bu 2
 The state of the database's initial load (0.8, only with a \fBdatabase\fR
 block): \fBdatabase: starting for 3.2 s (412 zone(s) without a body yet; 57
@@ -526,9 +530,16 @@ the zone store lists and has no body of yet) and
 while it was starting); in JSON \fBdb_state\fR (\fBnone\fR, \fBstarting\fR or
 \fBready\fR), \fBdb_start_ms\fR, \fBdb_zones_unread\fR and
 \fBdb_start_dropped\fR. A server without a \fBdatabase\fR block reports
-\fBkaridns_db_starting 0\fR and zeros. \fBkaridns_db_start_dropped_total\fR is
-the sum of counters that several threads write: a read that races the end of the
-start may differ by a few queries from the number the end line \fB[DB] starting
+\fBkaridns_db_starting 0\fR and zeros. Whether the first fill of the zone store
+is on disk (0.8): the gauges \fBkaridns_store_fill_not_on_disk\fR (1 while a
+crash would lose the fill or a part of it), \fBkaridns_store_fill_blocked\fR (1
+while the checkpoint that ends it cannot be written: an alert) and
+\fBkaridns_store_fill_since_seconds\fR (since when, unix time; 0 when it is on
+disk); in JSON \fBstore_fill\fR (\fBnone\fR: no store, \fBon\-disk\fR,
+\fBrunning\fR, \fBending\fR or \fBblocked\fR) and
+\fBstore_fill_since\fR. \fBkaridns_db_start_dropped_total\fR is the sum of
+counters that several threads write: a read that races the end of the start may
+differ by a few queries from the number the end line \fB[DB] starting
 ended ...\fR and the later reads give, which are fixed. The queries and replies
 that were lost between the routers and the workers (\fBipcstats\fR below) are in
 the server part too:
@@ -830,9 +841,11 @@ queries not answered so far\fR, with a second \fBstate:\fR line naming the views
 whose first pass of the zone store is running, or \fBstate: ready (the start
 took 7.4 s, ended <time>; N queries not answered during it)\fR, and \fBfilling:
 N zone(s) without a body yet (fetched in the background or when a query asks for
-it)\fR while the zone store lists zones it has no body of), then whether the
-loader is connected (with its process ID, version and drivers, and since when),
-how many DB zones the server holds (served, hidden by a zone of the same name in
+it)\fR while the zone store lists zones it has no body of; \fBfirst fill: not on
+disk yet, since <time>: ...\fR while a crash would lose the first fill of the
+store or a part of it, see \fBstore\fR below), then whether the loader is
+connected (with its process ID, version and drivers, and since when), how many
+DB zones the server holds (served, hidden by a zone of the same name in
 \fBkaridns.conf\fR, hidden by a catalog member of the same name (for up to a
 second, until the database zone takes the name), and zones with a rejected
 version), the last batch the loader delivered (id, kind \fBstartup\fR /
@@ -1023,7 +1036,16 @@ advice. Every figure is a counter, a value kept where it changes, or a bounded
 sample: a request never walks the zones, and a poll costs the same at 10 million
 zones as at a hundred, so it is safe once a second. Reading never resets a
 counter. \fBstore\fR needs the same permission as \fBdbstatus\fR (a
-\fBread\-only yes\fR key has it).
+\fBread\-only yes\fR key has it). While the first fill of the store is not on
+disk (0.8) the text form begins with a line that says so, also when every zone
+is counted as stored: \fBfirst fill: not on disk yet, since <time>: it is still
+running; a crash or a power loss now goes back to <time> with N zone(s) stored,
+the rest is read from the database again\fR. After the fill it says \fBit ended
+at <time> and its last checkpoint is being written\fR, or why that checkpoint
+cannot be written: \fBthere is no room for its last checkpoint (about N bytes, M
+free)\fR, or the error of the disk; free space then, or look at the disk: the
+checkpoint is tried again by itself, at least every 5 minutes. The line is gone
+when what is stored survives a crash (\fBstore.bulk.on_disk\fR is 1).
 .RS 8
 .PP
 Three forms of the same figures: the default is text in sections for a person;
@@ -1213,6 +1235,21 @@ removal of segments and the scrub stay off until then, and a crash meanwhile is
 a crash of the fill); \fB.cut\fR is 1 from the start that found a fill cut off
 by a crash until a start with the database has dropped the cursors of the views
 (kept on disk across a start with no database block)
+.TP 8
+\fBstore.bulk.on_disk\fR, \fB.not_on_disk_since_unix\fR, \fB.crash_point_unix\fR, \fB.crash_point_stored\fR
+0.8: \fB.on_disk\fR is 0 while the first fill runs or its end is not on disk
+(\fB.active\fR or \fB.end_pending\fR is not 0), else 1: what
+\fBstore.zones.stored\fR counts survives a crash only then. Since when it is not
+(the begin of the fill, or the start of the server that went on with it), and
+what a crash goes back to now: the time of that point and the zones stored then;
+all 0 when \fB.on_disk\fR is 1
+.TP 8
+\fBstore.bulk.end_error\fR, \fB.end_need_bytes\fR, \fB.end_failed_tries\fR
+0.8: why the checkpoint that ends the first fill could not be written at the
+last try (\fBnone\fR: it was not tried yet or is being written), the free bytes
+it needs when there is no room for it, and the failed tries since the start. The
+log has a line at the first failure and every 10 minutes while it lasts
+(\fBstore.full\fR, \fBstore.write\fR)
 .TP 8
 \fBstore.checkpoint.count\fR, \fB.last_unix\fR, \fB.last_us\fR, \fB.max_us\fR, \fB.cancelled\fR
 Checkpoints since the open, when the last one ended, how long it took, the

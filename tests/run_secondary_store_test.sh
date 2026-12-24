@@ -19,6 +19,7 @@
 #  9. a kill between the install and the put (KARIDNS_TEST_XFR_KILL_BEFORE_PUT): the previous copy, then a refresh
 # 10. an unclean stop and a start under another boot id (store_repair): the copy is restored
 # 11. quarantine (damaged superblocks): the ERROR line, the server starts, the zone transfers again
+# 11b. (0.8) the store directory is gone: the WARNING store.new with the number of the secondaries; also at the first start, not at a restart
 # 12. catalog zones (RFC 9432): restart with the primary down -> catalog and members answered; the catalog's copy unusable at the
 #     restart -> the members' copies are kept (GC exemption) and restored when the catalog arrives; a change of ownership with the same
 #     unique-id across a restart keeps the copy; a unique-id change while stopped resets that member
@@ -278,6 +279,10 @@ grep -q "^Store: copy serial 1, " "$W/zs.txt" || { cat "$W/zs.txt"; fail "zonest
 grep -q "^Last-refresh: 20" "$W/zs.txt" || { cat "$W/zs.txt"; fail "zonestatus has no Last-refresh line"; }
 [ -d "$W/store" ] || fail "the config-only server made no store directory"
 grep -q "ECAPMODE" "$W/s.log" && fail "ECAPMODE in the log of the config-only server"
+# 0.8: a store that is made anew although secondaries rely on it is a WARNING with their number; it is normal at a first start, and the line says so
+kari_wait_log "$W/s.log" "(store.new) the zone store in $W/store is new and empty: 3 secondary zone(s) of the configuration start without a stored copy\. This is normal at the first start" 5 ||
+    { grep "Store" "$W/s.log" | head -5; fail "no store.new line at the first start"; }
+kari_wait_log "$W/s.log" "the zone store is on for the copies of the secondary zones (no database block): created$" 5 || fail "the line of the new store: $(grep 'zone store is on' "$W/s.log")"      # (no "first use" behind the WARNING)
 pass "a config-only secondary stores its copies (zone-store, the reserved view; no ECAPMODE); zonestatus shows the copy; the up-to-date-only zone is stored whole"
 sleep 2
 TKILLP=$(date +%s)
@@ -289,6 +294,7 @@ start_secondary KARIDNS_TEST_STALE_LOG_INTERVAL=2
 q www.sec.test A
 grep -q "status: NOERROR" "$W/q.txt" && grep -q "192.0.2.2" "$W/q.txt" || fail "1: the stored copy of sec.test was not answered at the first query after the restart"
 grep -q "Successfully transferred" "$W/s.log" && fail "1: a transfer after the restart (the primary is down)"
+grep -q "(store.new)" "$W/s.log" && fail "1: a store.new line at a start on a store that is there"
 kari_wait_log "$W/s.log" "secondaries: [0-9]* restored (1 expired while stopped)" 5 || fail "1: no start summary line of the restore"
 ctl zonestatus sec.test > "$W/zs.txt"
 grep -q "^Store: copy serial 1" "$W/zs.txt" || { cat "$W/zs.txt"; fail "1: zonestatus after the restart"; }
@@ -618,7 +624,20 @@ write_secondary "$STORE" "$(szone sec.test '')"
 start_secondary
 kari_wait_log "$W/s.log" "secondaries: the store was quarantined: 1 secondary zone(s) start without their copy" 5 || fail "11: no ERROR line after the quarantine"
 wait_serial sec.test 3 15 || fail "11: sec.test did not transfer after the quarantine"
+grep -q "(store.new)" "$W/s.log" && fail "11: a store.new line beside the lines of the quarantine"
 pass "11: damaged superblocks: the store is quarantined (ERROR), the server starts, the zone transfers again"
+stop_secondary
+# 11b (0.8). the directory of the store is gone (removed, or its file system is not mounted): a WARNING with the number of the secondaries and what to look at
+mv "$W/store" "$W/store.away"
+start_secondary
+kari_wait_log "$W/s.log" "(store.new) the zone store in $W/store is new and empty: 1 secondary zone(s) .*check that its file system is mounted" 5 || fail "11b: no store.new line for a store that is gone"
+wait_serial sec.test 3 15 || fail "11b: sec.test did not transfer into the new store"
+stop_secondary
+rm -rf "$W/store"; mv "$W/store.away" "$W/store"
+start_secondary
+wait_serial sec.test 3 15 || fail "11b: sec.test is not answered from the store that came back"
+grep -q "(store.new)" "$W/s.log" && fail "11b: a store.new line at the start on the store that came back"
+pass "11b: a store that is gone: the WARNING store.new names the secondaries and the cause to look for; no line when it is back"
 stop_secondary
 
 # =========================================================================================================== 16

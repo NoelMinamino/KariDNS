@@ -220,6 +220,11 @@ void store_status_set_attached_count_fn(uint64_t (*fn)(void));
  * hold even a short reply.  zone: NULL, or "name" / "name view" (one index lookup, no attach).  JSON is one object; when the
  * report does not fit, it is {"schema":1,"error":"output too large"}.  An unknown zone gives "ERROR zone not found\n". */
 size_t store_status_format(char *out, size_t cap, int fmt, const char *zone);
+/* 0.8: is the first fill of the store on disk (KARIDNS_FILL_*, dns_wire.h)?  store_fill_words(): one line without a newline that says it is not, since when and what a crash costs now
+ * (`karictl store`, `karictl dbstatus`); 0 and "" when it is.  store_status_fill(): the state and the time for `karictl status` / `stats` (KARIDNS_FILL_NONE without a store) */
+int store_fill_state(const store_stats_t *st);
+size_t store_fill_words(const store_stats_t *st, char *out, size_t cap);
+void store_status_fill(int32_t *state, int64_t *since);
 /* The control command `store`: arg and rest are the first word after the command and everything after it, as the control channel
  * splits a line (`store -j zone example.com view`: arg "-j", rest "zone example.com view"); either may be NULL.  A bad argument gives
  * an "ERROR ..." line. */
