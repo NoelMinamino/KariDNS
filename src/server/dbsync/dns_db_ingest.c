@@ -7273,10 +7273,9 @@ static void zone_stall_check(ing_t *g) {
  * nothing is there, and it is found in the same pass.  A stream that is paused is left as it is (the limits know that: zone_stalled()). */
 #define ING_LOOK_NS 250000000LL
 #ifdef KARIDNS_UNIT_TEST
-void (*_Atomic db_ingest_test_turn_hook)(void);            /* called by the ingest thread in every pass, after the events and before the time limits (a test holds it there) */
+void (*_Atomic db_ingest_test_turn_hook)(int where);       /* called by the ingest thread in every pass (a test holds it there): 0: after the events, before zone_stall_check(); 1: after again_run(), before fetch_expire() */
 #endif
-static void streams_look(ing_t *g, int64_t t_wake) {
-  if (dns_mono_ns() - t_wake < ING_LOOK_NS) return;
+static void streams_look_once(ing_t *g) {
   if (g->stream_fd >= 0 && g->cur && !g->read_off && !g->held_valid && !g->sresume) {
     on_stream_readable(g);
     if (g->need_cleanup) cleanup_stream_state(g);
@@ -7287,6 +7286,21 @@ static void streams_look(ing_t *g, int64_t t_wake) {
   }
   wake_flush(g);
 }
+/* *t: when the streams were last read.  (What a look brings may take long itself: again, a few times) */
+static void streams_look(ing_t *g, int64_t *t) {
+  for (int i = 0; i < 3 && dns_mono_ns() - *t >= ING_LOOK_NS; i++) {
+    *t = dns_mono_ns();
+    streams_look_once(g);
+  }
+}
+#ifdef KARIDNS_UNIT_TEST
+static void turn_hook(int where) {
+  void (*th)(int) = atomic_load_explicit(&db_ingest_test_turn_hook, memory_order_acquire);
+  if (th) th(where);
+}
+#else
+#define turn_hook(where) ((void)0)
+#endif
 
 /* 0.7 first-fill latency (W1): the bound of the store's journal (4 x its limit) at the end of a pass of the loop.  It used to be one wait for the checkpoint (seconds on ZFS during a first fill),
  * with no request of a query made meanwhile: the lookups and the fetches of the queries waited behind the fill's writes.  Now the wait is cut into ING_JW_SLICE_MS slices, and between them the
@@ -7497,19 +7511,19 @@ static void *ingest_thread(void *arg) {
     if (g->sresume && !ran_s && g->stream_fd >= 0) on_stream_readable(g);        /* (what the last pass left, when no event of the stream came) */
     if (g->fresume && !ran_f && g->fetch_fd >= 0) on_fetch_readable(g);
     if (g->inv_active) pump_inventory(g);
-#ifdef KARIDNS_UNIT_TEST
-    void (*th)(void) = atomic_load_explicit(&db_ingest_test_turn_hook, memory_order_acquire);
-    if (th) th();
-#endif
-    streams_look(g, t_wake);
+    turn_hook(0);
+    int64_t t_look = t_wake;
+    streams_look(g, &t_look);
     zone_stall_check(g);
     if (g->need_cleanup) cleanup_stream_state(g);
     again_run(g);
+    turn_hook(1);
     wr_run(g);
     maybe_apply_delta(g);
     if (g->nwarm > 0 || g->fmore || g->nwq > 0 || g->nlq > 0 || g->bg_on || later_wait(g) == 0 || park_fetch_pending()) fetch_issue(g);
     shed_release_check(g);
     apex_walk_step(g);
+    streams_look(g, &t_look);                                /* (what came in between, a zone whose install is made again above all, may have taken long) */
     fetch_expire(g);
     dd_tick(g, dns_mono_ms());                               /* (0.7 first-fill latency: the line of the queries a database that cannot be read left unanswered) */
     k6_tick(g, dns_mono_ms());                               /* (0.8 K6: the end of the start, the line of one that lasts; every 100 ms at the most) */

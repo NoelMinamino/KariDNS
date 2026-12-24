@@ -133,7 +133,7 @@ extern _Atomic uint32_t db_ingest_test_again_max;       /* the places of the lis
 extern _Atomic uint32_t db_ingest_test_later_max;       /* the places of the list of the zones that are asked for again at a time of their own (0: as in production, 4096) */
 extern _Atomic uint32_t db_ingest_test_wr_ms, db_ingest_test_wr_gap_ms;      /* the first pause before one of the zones that a failing disk did not take is asked for, and the least time between two releases of all of them (0: as in production, 60 s each) */
 extern void (*_Atomic db_ingest_test_sec_look_hook)(struct zone_db_entry_s *e);   /* called when the settings of a secondary or catalog zone are applied, or the body of a primary is installed, after its entry was looked up and before it is used (no lock held) */
-extern void (*_Atomic db_ingest_test_turn_hook)(void);   /* the ingest thread calls it in every pass, before it judges the time limits of the loader */
+extern void (*_Atomic db_ingest_test_turn_hook)(int where);   /* the ingest thread calls it in every pass, before each of the two places where it judges the time limits of the loader (0, 1) */
 extern _Atomic uint64_t db_ingest_test_handover_busy;    /* round 3 EXTRA-1: the commits of a secondary that the old entry refused for now (DBREG_COMMIT_BUSY) */
 #endif
 
