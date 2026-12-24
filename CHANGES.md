@@ -76,6 +76,7 @@ Differences from 0.7.2.
 - The query log counts every query that it is missing: `[QueryLog] Dropped N queries` left out those that came while the log was suspended (0.7.x: dozens reported of hundreds of thousands); the response log reports its drops too, and the queries over `query-log-max-qps` have a line of their own, once a minute.
 - `dag +tls-ca`, `+tls-hostname`, `+tls-certfile` and `+tls-keyfile` use TLS by themselves and verify the certificate, in any order with `+notls`, `+https` and `+tcp`, as `dig` 9.20 (0.7.x: without `+tls` a plain UDP query, unverified and without a word; also `--replay`); `-p 53 +tls` keeps port 53, and `+tls` names the ALPN `dot`.
 - The flags of a query log line are those of BIND 9.20: `T` over TCP, `C`, `S`, `V`, `-` without RD and the EDNS version are new, and `K` is a cookie (0.7.x: `K` for every EDNS query without DO, nothing without EDNS).
+- The query log is written in batches to a file with `size` too (0.7.x: one system call for each line); the files are the same.
 
 ## 0.7.2
 

@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <dirent.h>
 #include <stdlib.h>
 #include <assert.h>
 #include <sys/time.h>
@@ -8067,7 +8068,8 @@ static void test_klog_destinations_and_batches(void) {
     for (int k = 0; k < 600; k++)             /* 600 lines of about 70 bytes: more than a batch holds, so one flush happens in between */
         for (int i = 0; i < 4; i++)
             klog_batch_add(&b[i], route[i], LOGC_QUERIES, LOG_LVL_INFO, &ts, "batched line of the query log with a padding of some more text...");
-    assert(b[0].len > 0 && b[1].len == 0 && b[2].len == 0 && b[3].len == 0);   /* a file with a size limit is written line by line */
+    assert(b[0].len > 0 && b[1].len == 0 && b[2].len == 0);
+    assert(b[3].len > 0);                     /* a file with a size limit is written in batches too (test_klog_batch_size_limit()) */
     for (int i = 0; i < 4; i++) klog_batch_flush(&b[i], route[i]);
     assert(b[0].len == 0);
     klog_batch_flush(&b[0], route[0]);        /* nothing left: nothing written */
@@ -8254,6 +8256,92 @@ static void test_klog_rolling(void) {
     pthread_mutex_destroy(&ch.lock);
     rmdir(dir);
     printf("  -> rolling passed.\n");
+}
+
+/* Every file of dir a is in dir b with the same octets, and b has no other; returns their number and removes them */
+static int klog_same_files(const char *a, const char *b, size_t limit, size_t longest) {
+    int n = 0, m = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        DIR *d = opendir(pass ? b : a);
+        assert(d);
+        for (struct dirent *e; (e = readdir(d)); ) {
+            if (e->d_name[0] == '.') continue;
+            if (pass) { m++; continue; }
+            char pa[600], pb[600];
+            snprintf(pa, sizeof(pa), "%s/%s", a, e->d_name);
+            snprintf(pb, sizeof(pb), "%s/%s", b, e->d_name);
+            char *x = klog_slurp(pa), *y = klog_slurp(pb);
+            assert(strcmp(x, y) == 0);
+            assert(strlen(x) <= (limit > longest ? limit : longest));
+            free(x);
+            free(y);
+            n++;
+        }
+        closedir(d);
+    }
+    assert(n == m);
+    for (int pass = 0; pass < 2; pass++) {
+        DIR *d = opendir(pass ? b : a);
+        assert(d);
+        for (struct dirent *e; (e = readdir(d)); ) if (e->d_name[0] != '.') assert(unlinkat(dirfd(d), e->d_name, 0) == 0);
+        closedir(d);
+    }
+    return n;
+}
+
+/* a file with `size`: lines given in batches make the same files as lines written one by one, for every kind of `versions` and `suffix` */
+static void test_klog_batch_size_limit(void) {
+    printf("[TEST] Logging: batches to a file with a size limit...\n");
+    char da[] = "/tmp/karidns_klog_XXXXXX", db[] = "/tmp/karidns_klog_XXXXXX", pa[300], pb[300];
+    assert(mkdtemp(da) && mkdtemp(db));
+    snprintf(pa, sizeof(pa), "%s/q.log", da);
+    snprintf(pb, sizeof(pb), "%s/q.log", db);
+    static const struct { int versions; bool stamp; } kinds[] = { { LOG_VERSIONS_UNSET, false }, { 0, false }, { 1, false }, { 3, false }, { LOG_VERSIONS_UNLIMITED, false }, { LOG_VERSIONS_UNSET, true }, { 2, true } };
+    static const size_t sizes[] = { 100, 1000, 32768, 40000, 100000 };   /* below, at and above what a batch holds */
+    static klog_batch_t batch;
+    struct timespec ts;
+    struct tm tm_info;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    localtime_r(&ts.tv_sec, &tm_info);
+    unsigned rnd = 20261224;
+    for (size_t k = 0; k < sizeof(kinds) / sizeof(kinds[0]); k++) {
+        for (size_t z = 0; z < sizeof(sizes) / sizeof(sizes[0]); z++) {
+            log_channel_t ch[2];
+            memset(ch, 0, sizeof(ch));
+            for (int i = 0; i < 2; i++) {
+                ch[i].name = (char *)"q";
+                ch[i].file_path = i ? pb : pa;
+                ch[i].dest = LOGDEST_FILE;
+                ch[i].versions = kinds[k].versions;
+                ch[i].suffix_timestamp = kinds[k].stamp;
+                ch[i].current_date = (tm_info.tm_year + 1900) * 10000 + (tm_info.tm_mon + 1) * 100 + tm_info.tm_mday;
+                ch[i].size_limit = sizes[z];
+                ch[i].fd = open(ch[i].file_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+                assert(ch[i].fd >= 0);
+                pthread_mutex_init(&ch[i].lock, NULL);
+            }
+            batch.len = 0;
+            const int lines = sizes[z] < 1000 ? 200 : 4000;
+            for (int i = 0; i < lines; i++) {
+                char msg[256];
+                rnd = rnd * 1103515245u + 12345u;
+                int n = snprintf(msg, sizeof(msg), "line %d ", i), want = n + (int)(rnd >> 16) % 180;      /* some are longer than the smallest size */
+                while (n < want) msg[n++] = 'x';
+                msg[n] = '\n';
+                log_write_rotated(&ch[0], msg, n + 1, &tm_info);
+                msg[n] = '\0';
+                klog_batch_add(&batch, &ch[1], LOGC_QUERIES, LOG_LVL_INFO, &ts, msg);
+                if ((rnd >> 8) % 97 == 0) klog_batch_flush(&batch, &ch[1]);
+            }
+            klog_batch_flush(&batch, &ch[1]);
+            assert(ch[0].current_size == ch[1].current_size && ch[0].size_reached == ch[1].size_reached);
+            for (int i = 0; i < 2; i++) { close(ch[i].fd); pthread_mutex_destroy(&ch[i].lock); }
+            int files = klog_same_files(da, db, sizes[z], 200);
+            assert(kinds[k].versions == LOG_VERSIONS_UNLIMITED ? files > 2 : files >= 1);
+        }
+    }
+    assert(rmdir(da) == 0 && rmdir(db) == 0);
+    printf("  -> the same files as line by line.\n");
 }
 
 /* threads log while the runtime is replaced over and over: no line is lost, nothing is used after it is freed (run under TSan / ASan) */
@@ -12285,6 +12373,7 @@ int main(void) {
         test_klog_aux_limits();
         test_klog_destinations_and_batches();
         test_klog_rolling();
+        test_klog_batch_size_limit();
         test_klog_replacement_under_load();
         test_klog_install_with_a_slow_user();
         test_response_logger_thread_func();
@@ -12408,6 +12497,7 @@ int main(void) {
     test_klog_aux_limits();
     test_klog_destinations_and_batches();
     test_klog_rolling();
+    test_klog_batch_size_limit();
     test_klog_replacement_under_load();
     test_klog_install_with_a_slow_user();
     test_fill_observatory_snapshot_all_counters();

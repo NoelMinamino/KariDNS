@@ -1258,17 +1258,11 @@ static bool log_size_gate(log_channel_t *ch, int len) {
     return false;
 }
 
-void log_write_rotated(log_channel_t *ch, const char *log_buf, int len, struct tm *tm_info) {
-    int today = (tm_info->tm_year + 1900) * 10000 + (tm_info->tm_mon + 1) * 100 + tm_info->tm_mday;
-    bool guard = klog_guard_enter();   /* what is logged below must not come back to this channel (its lock is held) */
-    pthread_mutex_lock(&ch->lock);
+/* Lines that go to the file together (ch->lock is held): all of them fit into its size, or it is one line */
+static void log_write_locked(log_channel_t *ch, const char *log_buf, int len, int today) {
     bool rotate = false;
     if (ch->size_limit > 0 && ch->versions == LOG_VERSIONS_UNSET && !ch->suffix_timestamp) {
-        if (!log_size_gate(ch, len)) {
-            pthread_mutex_unlock(&ch->lock);
-            klog_guard_leave(guard);
-            return;
-        }
+        if (!log_size_gate(ch, len)) return;
     } else if (ch->size_limit > 0 && ch->current_size + len > ch->size_limit)
         rotate = true;
     else if (ch->suffix_timestamp && ch->current_date != today)
@@ -1365,6 +1359,30 @@ void log_write_rotated(log_channel_t *ch, const char *log_buf, int len, struct t
         ssize_t w = write(ch->fd, log_buf, len);
         if (w > 0)
             ch->current_size += w;
+    }
+}
+
+/* How much of a batch of lines can be written at once: the whole lines that fit into the size of the file, else the next line alone (it rolls the file, or finds it full) */
+static int log_lines_that_fit(const log_channel_t *ch, const char *buf, int len) {
+    if (ch->size_limit == 0) return len;
+    const size_t room = ch->size_limit > ch->current_size ? ch->size_limit - ch->current_size : 0;
+    if ((size_t)len <= room) return len;
+    for (size_t n = room; n > 0; n--)
+        if (buf[n - 1] == '\n') return (int)n;
+    const char *nl = memchr(buf, '\n', (size_t)len);
+    return nl ? (int)(nl - buf) + 1 : len;
+}
+
+/* One line or a batch of lines.  The files are the same, octet for octet, as when each line is written alone: a batch is cut where the file is full */
+void log_write_rotated(log_channel_t *ch, const char *log_buf, int len, struct tm *tm_info) {
+    const int today = (tm_info->tm_year + 1900) * 10000 + (tm_info->tm_mon + 1) * 100 + tm_info->tm_mday;
+    bool guard = klog_guard_enter();   /* what is logged below must not come back to this channel (its lock is held) */
+    pthread_mutex_lock(&ch->lock);
+    while (len > 0) {
+        const int n = log_lines_that_fit(ch, log_buf, len);
+        log_write_locked(ch, log_buf, n, today);
+        log_buf += n;
+        len -= n;
     }
     pthread_mutex_unlock(&ch->lock);
     klog_guard_leave(guard);

@@ -329,9 +329,8 @@ void klog_batch_flush(klog_batch_t *b, log_channel_t *ch) {
 
 void klog_batch_add(klog_batch_t *b, log_channel_t *ch, int cat, int level, const struct timespec *ts, const char *msg) {
   if (ch->dest == LOGDEST_NULL) return;
-  /* a syslog line is one call; a file with a size limit is written line by line, because the limit is tested for a write and a batch is
-   * all or nothing (it would roll or stop a file for lines that would have fitted, and pass the limit when it does not) */
-  if (ch->dest == LOGDEST_SYSLOG || (ch->dest == LOGDEST_FILE && ch->size_limit > 0)) {
+  /* a syslog line is one call; log_write_rotated() cuts a batch where a file with a size limit is full */
+  if (ch->dest == LOGDEST_SYSLOG) {
     klog_channel_emit(ch, cat, level, ts, msg);
     return;
   }
