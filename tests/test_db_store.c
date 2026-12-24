@@ -110,6 +110,8 @@ static _Thread_local int64_t t_uptime_ns;
  * until when it need not be heard of; past that, and while an operation of the disk takes longer than PACE_IDLE_NS, the clock goes at 1/PACE_SLOW of its speed.  (It does not stop: a thread that waits for a
  * time goes on.)  A server that loses a request or takes a loader for away too early does so by this clock too: nothing is allowed to it.  (What one call holds the thread of the test for counts in full up
  * to about 100 ms only: a check of such a time has a bound below that.)
+ * The silence of the ingest thread is the machine's fault for PACE_ING_MAX_NS at a time only: when the thread of the clock runs and no operation of the disk is on its way it is the server that holds it up, and
+ * the clock goes on; after PACE_DEAD_NS the test ends with a line.
  * A thread of its own moves the clock on every few milliseconds, and nobody waits for anybody here: with a lock the ingest thread waited up to 2 s for a store thread that had lost the CPU in it. */
 enum { PACE_TEST, PACE_ING, PACE_N };
 #define PACE_SLOW 32
@@ -118,6 +120,9 @@ enum { PACE_TEST, PACE_ING, PACE_N };
 #define PACE_ANSWER_NS 500000000LL                                     /* ... and the test while it waits for an answer that depends on the disk */
 #define PACE_TICK_NS 5000000LL
 #define PACE_STEP_NS 50000000LL                                        /* without a new step the clock stands still after this */
+#define PACE_ING_MAX_NS 1000000000LL
+#define PACE_DEAD_NS 2000000000LL                                       /* (8 tests at a time beside busy loops: at most 75 ms in 679 processes) */
+#define PACE_LATE_NS 100000000LL                                       /* a step that comes later than this: the machine stands still */
 #define PACE_OPS 64
 #define PACE_RING 256
 static bool g_pace_on;                                                 /* (set before there is another thread) */
@@ -125,8 +130,9 @@ static struct { int64_t at, v, max; } g_pace_step[PACE_RING];          /* from t
 static uint64_t g_pace_n;                                              /* the last step is g_pace_step[g_pace_n % PACE_RING] */
 static int64_t g_pace_until[PACE_N] = { INT64_MAX, INT64_MAX };        /* (the kernel's time) */
 static int64_t g_pace_op[PACE_OPS];                                    /* when the operations of the disk that are on their way began (0: none); the oldest one counts: small writes go on beside an fsync() that hangs */
+static int g_pace_wait;                                                /* the thread of the test waits for an answer of the ingest thread */
 static int g_pace_hold, g_pace_held;                                   /* asked for; what the last step was made with */
-static int64_t g_pace_lost_ns;
+static int64_t g_pace_lost_ns, g_pace_ing_ns;                          /* ...; the longest time the machine ran without the ingest thread */
 static _Thread_local signed char t_pace;                               /* 0: not known, 1 + PACE_TEST, 1 + PACE_ING, -1: another thread */
 NOT_INSTRUMENTED static int64_t pace_real(void) {
     struct timespec ts;
@@ -144,22 +150,39 @@ NOT_INSTRUMENTED static int64_t pace_now(void) {
         return v + (d < 0 ? 0 : d < max ? d : max);
     }
 }
+__attribute__((noreturn)) static void test_exit(int rc);
 NOT_INSTRUMENTED static void *pace_thread(void *arg) {
     (void)arg;
     const struct timespec nap = { 0, PACE_TICK_NS };
     bool went = true;                                                    /* the last step was one at full speed */
+    int64_t ing_slow = 0, ing_dead = 0;                                  /* since the ingest thread was heard of last: how long the clock was slow for it, how long the machine ran without it */
     for (;;) {
         nanosleep(&nap, NULL);
         const uint64_t n = __atomic_load_n(&g_pace_n, __ATOMIC_RELAXED);
         const int64_t at = g_pace_step[n % PACE_RING].at, v = g_pace_step[n % PACE_RING].v, max = g_pace_step[n % PACE_RING].max;
         const int hold = __atomic_load_n(&g_pace_hold, __ATOMIC_ACQUIRE);
         const int64_t now = pace_real();
-        bool go = !hold;
-        for (int i = 0; i < PACE_N; i++) go = go && now <= __atomic_load_n(&g_pace_until[i], __ATOMIC_ACQUIRE);
+        bool disk = false, disk_late = false;
         for (int i = 0; i < PACE_OPS; i++) {
             const int64_t b = __atomic_load_n(&g_pace_op[i], __ATOMIC_ACQUIRE);
-            go = go && (b == 0 || now - b <= PACE_IDLE_NS);
+            disk = disk || b != 0;
+            disk_late = disk_late || (b != 0 && now - b > PACE_IDLE_NS);
         }
+        const bool ing_late = now > __atomic_load_n(&g_pace_until[PACE_ING], __ATOMIC_ACQUIRE), runs = !disk && now - at < PACE_LATE_NS, waits = __atomic_load_n(&g_pace_wait, __ATOMIC_ACQUIRE);
+        bool test_late = now > __atomic_load_n(&g_pace_until[PACE_TEST], __ATOMIC_ACQUIRE);
+        if (!ing_late) ing_slow = ing_dead = 0;
+        else if (runs) {
+            ing_dead += now - at;
+            if (ing_dead > g_pace_ing_ns) __atomic_store_n(&g_pace_ing_ns, ing_dead, __ATOMIC_RELAXED);
+            if (!test_late || waits) ing_slow += now - at;
+        }
+        if (ing_dead > PACE_DEAD_NS) {
+            printf("  [FAIL] the ingest thread has not been heard of for %d ms, while the machine ran and no operation of the disk was on its way: the server holds it up\n", (int)((PACE_IDLE_NS + PACE_DEAD_NS) / 1000000));
+            test_exit(1);
+        }
+        const bool own = ing_late && runs && ing_slow > PACE_ING_MAX_NS;     /* (the server holds it up; the test that waits for its answer is not late by itself) */
+        if (own && waits) test_late = false;
+        const bool go = !hold && !disk_late && !test_late && (!ing_late || own);
         const int64_t nv = v + (went && go && now - at < max ? now - at : max);      /* (no thread has read a later time from the last step) */
         __atomic_fetch_add(&g_pace_lost_ns, now - at - (nv - v), __ATOMIC_RELAXED);
         __atomic_store_n(&g_pace_step[(n + 1) % PACE_RING].at, now, __ATOMIC_RELEASE);
@@ -249,35 +272,26 @@ int __wrap_kevent(int kq, const struct kevent *ch, int nch, struct kevent *ev, i
     }
     return __real_kevent(kq, ch, nch, ev, nev, to);
 }
-int __real_fsync(int fd);
-int __wrap_fsync(int fd);
-int __wrap_fsync(int fd) {
-    const int op = pace_op_begin();
-    const int r = __real_fsync(fd), e = errno;
-    pace_op_end(op);
-    errno = e;
-    return r;
-}
-ssize_t __real_pwrite(int fd, const void *b, size_t n, off_t off);
-ssize_t __wrap_pwrite(int fd, const void *b, size_t n, off_t off);
-ssize_t __wrap_pwrite(int fd, const void *b, size_t n, off_t off) {
-    const int op = pace_op_begin();
-    const ssize_t r = __real_pwrite(fd, b, n, off);
-    const int e = errno;
-    pace_op_end(op);
-    errno = e;
-    return r;
-}
-ssize_t __real_pwritev(int fd, const struct iovec *v, int n, off_t off);
-ssize_t __wrap_pwritev(int fd, const struct iovec *v, int n, off_t off);
-ssize_t __wrap_pwritev(int fd, const struct iovec *v, int n, off_t off) {
-    const int op = pace_op_begin();
-    const ssize_t r = __real_pwritev(fd, v, n, off);
-    const int e = errno;
-    pace_op_end(op);
-    errno = e;
-    return r;
-}
+/* the calls that may wait for the disk */
+#define PACE_DISK_CALL(ret, name, params, args) \
+    ret __real_##name params; \
+    ret __wrap_##name params; \
+    ret __wrap_##name params { \
+        const int op = pace_op_begin(); \
+        const ret r = __real_##name args; \
+        const int e = errno; \
+        pace_op_end(op); \
+        errno = e; \
+        return r; \
+    }
+PACE_DISK_CALL(int, fsync, (int fd), (fd))
+PACE_DISK_CALL(ssize_t, pwrite, (int fd, const void *b, size_t n, off_t off), (fd, b, n, off))
+PACE_DISK_CALL(ssize_t, pwritev, (int fd, const struct iovec *v, int n, off_t off), (fd, v, n, off))
+PACE_DISK_CALL(ssize_t, pread, (int fd, void *b, size_t n, off_t off), (fd, b, n, off))
+PACE_DISK_CALL(int, posix_fallocate, (int fd, off_t off, off_t len), (fd, off, len))
+PACE_DISK_CALL(int, ftruncate, (int fd, off_t len), (fd, len))
+PACE_DISK_CALL(int, renameat, (int fd, const char *from, int tfd, const char *to), (fd, from, tfd, to))
+PACE_DISK_CALL(int, unlinkat, (int fd, const char *path, int flag), (fd, path, flag))
 /* a sleep of the test's thread is as long by that clock; another thread's (a hook that holds the ingest thread) is what it was */
 static void pace_usleep(unsigned us) {
     if (!g_pace_on || t_pace <= 0) {
@@ -358,7 +372,10 @@ static bool ch_next(ch_t *c, kdb_msg_t *m, int ms) {
             if (n <= 0) return false;
         } else {
             pace_beat(PACE_ANSWER_NS);
-            if (poll(&p, 1, ms) <= 0) {
+            __atomic_store_n(&g_pace_wait, 1, __ATOMIC_RELEASE);
+            const int n = poll(&p, 1, ms);
+            __atomic_store_n(&g_pace_wait, 0, __ATOMIC_RELEASE);
+            if (n <= 0) {
                 g_no_answer = true;
                 return false;
             }
@@ -661,6 +678,7 @@ static void wait_retired(void) {
 extern int __llvm_profile_write_file(void) __attribute__((weak));
 extern void __gcov_dump(void) __attribute__((weak));
 __attribute__((noreturn)) static void test_exit(int rc) {
+    if (g_pace_on) printf("  (the machine ran without the ingest thread for %lld ms at the longest)\n", (long long)(__atomic_load_n(&g_pace_ing_ns, __ATOMIC_RELAXED) / 1000000));
     fflush(stdout);
     if (__llvm_profile_write_file) (void)__llvm_profile_write_file();
     if (__gcov_dump) __gcov_dump();
@@ -4617,6 +4635,11 @@ static bool wait_stored(store_t *st, uint64_t want, int ms) {
     return false;
 }
 
+/* the process is about to end with no clean stop, and the next one goes on with the store: the first fill has no journal, and one that is cut off begins anew, so it has to be over and on disk */
+static void fill_over(store_t *st) {
+    for (int i = 0; i < 24000 && store_bulk_pending(st); i++) usleep(5000);
+    CHECK_MSG(!store_bulk_pending(st), "the first fill is not over after 120 s: store_bulk %d", store_bulk(st));
+}
 /* `want` requests have to come: they are waited for (a silence says nothing of a thread that has no CPU), and the `ms` of silence after them show that no other one does */
 static int serve_want(ch_t *fetchc, int fd, kdb_enc_t *e, int want, int ms, int skip_lo, int skip_hi) {
     const int seen = g_pseen;
@@ -4730,6 +4753,7 @@ extern _Atomic int64_t g_ing_fetch_gone_ms __attribute__((weak));               
 extern _Atomic uint32_t db_ingest_test_fill_max __attribute__((weak));          /* ... fewer bodies of the fill in flight than its limit (0: the limit) */
 extern _Atomic int64_t db_ingest_test_fill_away_ms __attribute__((weak));       /* ... the time after which an unlogged first fill does not wait for a database that is away */
 extern _Atomic int64_t g_ing_fetch_timeout_ms;                                 /* dns_db_ingest.c: 30 s, shortened where a test waits for it */
+extern _Atomic int64_t g_ing_zone_stall_ms;                                    /* ... 120 s */
 extern _Atomic int64_t db_store_test_tick_ms;                                  /* dns_db_store.c: when the ticker last looked for the end of an unlogged fill */
 extern _Atomic int64_t db_store_test_bulk_short_max_ms __attribute__((weak));   /* dns_db_store.c: the time after which an unlogged first fill does not wait for a pass that ends complete (NULL address: a build without it) */
 static int run_proto(int phase, const char *dir) {
@@ -5605,6 +5629,7 @@ static int run_proto(int phase, const char *dir) {
             pn_name(c[j].name, sizeof(c[j].name), 500 + j);
         }
         g_pserial[500] = g_pserial[501] = g_pserial[502] = 5;
+        fill_over(st);                                                       /* (before the three requests that get no answer: a fill that goes on waits for them) */
         p_batch_begin(a[0], &e, 12, KDB_BATCH_AUTO, 0);
         p_changes(a[0], &e, 12, 230, true, c, 3);
         p_batch_end(a[0], &e, 12, 3, 0);
@@ -8135,10 +8160,12 @@ static int run_lookup_body(const char *dir) {
         char nm[40];
         uint64_t qr[10];
         const uint64_t exp0 = lk_stats().expired;
+        const int64_t ta = mono_ms();
         for (int i = 0; i < 10; i++) {
             snprintf(nm, sizeof(nm), "q%d.nz.test.", i);
             CHECK(lk_asked(nm));
         }
+        const int64_t tb = mono_ms();
         for (int i = 0; i < 6; i++) {
             snprintf(nm, sizeof(nm), "q%d.nz.test.", i);
             qr[i] = lk_next(&fetchc, nm);
@@ -8156,6 +8183,8 @@ static int run_lookup_body(const char *dir) {
             snprintf(nm, sizeof(nm), "q%d.nz.test.", i);
             CHECK(wake_for(nm, &k, 5000) && !k.failed && k.ask == PARK_ASK_DROP);                 /* (the queries are dropped, not woken to be refused) */
         }
+        const int64_t tc = mono_ms();
+        CHECK_MSG(tc - ta >= 990 && tc - tb <= 2800, "three lookups that wait were dropped %lld to %lld ms after they were asked for (park-timeout is 1 s)", (long long)(tc - tb), (long long)(tc - ta));
         CHECK(lk_settled(exp0 + 3, 2000) && !ch_next(&fetchc, &m, 300));
         for (int i = 1; i <= 6; i++) lk_none(f[0], &e, qr[i]);
         CHECK(lk_are(0, 0, -1, 3000));
@@ -8242,6 +8271,20 @@ static int run_lookup_body(const char *dir) {
         }
     }
 
+    /* -- 8a. a lookup that gets no answer is over after the time of a request, and not much later */
+    {
+        drain_wakes();
+        CHECK(lk_asked("w.lno.test."));
+        CHECK(lk_next(&fetchc, "w.lno.test.") != 0);
+        const int64_t was = g_ing_fetch_timeout_ms, t0 = mono_ms();
+        g_ing_fetch_timeout_ms = 1000;
+        const bool woken = wake_for("w.lno.test.", &k, 8000);
+        const int64_t el = mono_ms() - t0;
+        g_ing_fetch_timeout_ms = was;
+        CHECK_MSG(woken && el >= 900 && el <= 2600, "a lookup without an answer: over %d, after %lld ms (want 1 s, 2 s when the loader has just said something)", woken, (long long)el);
+        CHECK(lk_are(0, 0, -1, 2000));
+    }
+
     /* -- 8b. the bodies of lookups that do not come in time: they are waited for still, and hold nothing that another request could use: not the share of the lookups, and they are no pressure of queries */
     uint64_t late_found = 0, late_inline = 0;
     {
@@ -8260,7 +8303,9 @@ static int run_lookup_body(const char *dir) {
         const int64_t was = g_ing_fetch_timeout_ms, t0 = mono_ms();
         g_ing_fetch_timeout_ms = 1000;
         while (mono_ms() - t0 < 10000 && (park_places_used() != 0 || lk_stats().in_flight != 0)) usleep(20000);
+        const int64_t el = mono_ms() - t0;
         g_ing_fetch_timeout_ms = was;
+        CHECK_MSG(el <= 2500, "the bodies of lookups were waited for %lld ms with their places (the time of a request is 1 s)", (long long)el);
         printf("  %d lookups whose bodies are late: %u places and %u of the share after %lld ms\n", LN, (unsigned)park_places_used(), (unsigned)lk_stats().in_flight, (long long)(mono_ms() - t0));
         CHECK_MSG(park_places_used() == 0 && lk_stats().in_flight == 0, "%d late bodies of lookups hold %u places and %u of the lookups' share after %lld ms (want none)", LN, (unsigned)park_places_used(),
                   (unsigned)lk_stats().in_flight, (long long)(mono_ms() - t0));
@@ -9703,7 +9748,8 @@ static const char *kc_str(int a) {
 /* the same for a zone that may be out of memory: a query that is not answered asks for the zone and looks again, as a worker does */
 static int kc_ask_cold(const char *zone) {
     int r = kc_ask(zone);
-    if (r == KC_DROP && attach_mem(zone, 5000)) r = kc_ask(zone);
+    for (const int64_t end = mono_ms() + 10000; r == KC_DROP && mono_ms() < end;)      /* (over memory-limit the zone may be taken out again before it is asked for: a worker asks once more) */
+        if (attach_mem(zone, 5000)) r = kc_ask(zone);
     return r;
 }
 
@@ -12622,17 +12668,18 @@ static void ku_cases(void) {
             const char *const other = slow ? "sla.test." : "slb.test.";
             CHECK(kc_scan_over(10000));
             log_count("the database of view 'default' cannot be read");
+            const int64_t ts = mono_ms();                                /* (no request is older) */
             for (int i = 0; i < N; i++) {
                 snprintf(zn[i], sizeof(zn[i]), "sl%d%02d.test.", slow, i);
                 s[i] = ++g_ksid;
                 kc_pri(zn[i], s[i], 1);
             }
             for (int i = 0; i < N; i++) CHECK_MSG(kc_want(zn[i], 10000) != NULL, "%s was not asked for", zn[i]);
-            g_ing_fetch_timeout_ms = slow ? 2000 : 1000;
+            g_ing_fetch_timeout_ms = 2000;
             const int64_t t0 = mono_ms();
             int answers = 0, lines = 0;
             int64_t silence = 0, last = so_at;
-            while (mono_ms() - t0 < (slow ? 46000 : 10000)) {            /* (slow: a window, longer than the 20 times of a request after which a view is away for a silence of its own: the N requests are out all the time) */
+            while (mono_ms() - t0 < (slow ? 46000 : 14000)) {            /* (slow: a window, longer than the 20 times of a request after which a view is away for a silence of its own: the N requests are out all the time) */
                 if (slow) {
                     kc_pri(other, so, (uint64_t)(2 + answers));
                     kc_req_t *r = kc_want(other, 1500);
@@ -12646,10 +12693,12 @@ static void ku_cases(void) {
                 lines = atomic_load(&g_log_lines);
                 if (!slow && lines > 0) break;
             }
+            const int64_t t2 = mono_ms();
             printf("    %s: %d line(s) that the database cannot be read after %lld ms, %d other request(s) answered, the longest time without one %lld ms\n", slow ? "a slow loader" : "no answer at all", lines,
                    (long long)(mono_ms() - t0), answers, (long long)silence);
             if (slow) CHECK_MSG(lines == 0 && answers > 5, "a slow loader that answers (%d times, the longest time without %lld ms, 8000 ms are silence): %d line(s) that the database cannot be read (want 0)", answers, (long long)silence, lines);
-            else CHECK_MSG(lines == 1, "%d requests had no answer, and no other either: %d line(s) that the database cannot be read in 10 s (want 1)", N, lines);
+            else CHECK_MSG(lines == 1, "%d requests had no answer, and no other either: %d line(s) that the database cannot be read in 14 s (want 1)", N, lines);
+            if (!slow && lines == 1) CHECK_MSG(t2 - ts >= 7900 && t2 - t0 <= 10800, "the database was taken for away %lld ms after the first request and %lld ms after the last (want 8 s: four times the time of a request)", (long long)(t2 - ts), (long long)(t2 - t0));
             g_ing_fetch_timeout_ms = was;
             log_count("the database of view 'default' can be read again");
             int left = N;
@@ -14581,6 +14630,7 @@ static void kv_busy(void) {
     const int64_t so_at = mono_ms();
     kv_view(1);
     CHECK(kc_scan_over(10000));
+    const int64_t ts = mono_ms();                                        /* (no request for B is older) */
     for (int i = 0; i < N; i++) {
         snprintf(zn[i], sizeof(zn[i]), "xbs%d.test.", i);
         s[i] = ++g_ksid;
@@ -14608,6 +14658,8 @@ static void kv_busy(void) {
     printf("    view A answered %d times, the longest time without %lld ms; view B, whose requests have no answer, was taken for away after %lld ms\n", answers, (long long)silence, (long long)at);
     CHECK_MSG(early ? silence >= 4000 : answers > 5, "the database of view B was taken for away after %lld ms, while the loader answered for view A (%d times, the longest time without %lld ms; 4 s are silence)", (long long)at,
               answers, (long long)silence);
+    if (silence < 4000 && at >= 0) CHECK_MSG(t0 + at - ts >= 19900 && at <= 26000, "the database of view B was taken for away %lld ms after its first request and %lld ms after its last (want 20 s: twenty times the time of a request)",
+                                             (long long)(t0 + at - ts), (long long)at);
     CHECK_MSG(at >= 0, "the database of view B gave nothing for 60 s (twenty times the time of a request are 20 s), and was not taken for away while view A was answered");
     g_ing_fetch_timeout_ms = 30000;
     log_count(NULL);
@@ -15104,6 +15156,38 @@ static void ks_moved(void) {
     CHECK_MSG(kw_stored(zn, 3, 10000) && kc_until(zn, 83, 5000, &a), "the new database's version: %s, %s", kc_recstr(zn), kc_str(a));
 }
 
+/* a body that was begun and does not go on: the stream is closed after the time a zone may stand still, not before and not much later (the last case of its process: there is no fetch stream after it) */
+static void ks_stall(void) {
+    const char *const zn = "zs1.test.";
+    const int64_t s = ++g_ksid, was = g_ing_zone_stall_ms;
+    printf("  -- stall: a body stops in the middle\n");
+    kc_pri(zn, s, 1);
+    kc_req_t *const r = kc_want(zn, 10000);
+    CHECK_MSG(r != NULL, "%s was not asked for", zn);
+    if (!r) return;
+    r->done = true;
+    zone_image_t *img = zone_img(zn, 1);
+    zi_zone_msgs(&g_ke, 0, zn, s, 1, img, r->id, NULL, NULL, 0, 1);
+    zone_image_free(img);
+    CHECK(!g_ke.err);
+    g_ing_zone_stall_ms = 1000;
+    const int64_t t0 = mono_ms();
+    CHECK(write(g_kf[0], g_ke.buf, g_ke.len / 2) > 0);                   /* (its ZONE_BEGIN is in it) */
+    kdb_enc_reset(&g_ke);
+    const int64_t t1 = mono_ms();
+    char c;
+    bool eof = false;
+    while (!eof && mono_ms() - t1 < 10000) {
+        kc_poll(20);
+        eof = recv(g_kf[0], &c, 1, MSG_PEEK | MSG_DONTWAIT) == 0;
+        if (eof) break;
+        usleep(5000);
+    }
+    const int64_t t2 = mono_ms();
+    g_ing_zone_stall_ms = was;
+    CHECK_MSG(eof && t2 - t0 >= 990 && t2 - t1 <= 2500, "the fetch stream was closed %d, %lld ms after the last of the body (want 1, 1 s)", eof, (long long)(t2 - t1));
+}
+
 static int run_kind(int phase, const char *dir, const char *mode, const char *only) {
     printf("[a database primary becomes a secondary: phase %d, %s mode]\n", phase, mode);
     g_konly = only;
@@ -15156,6 +15240,7 @@ static int run_kind(int phase, const char *dir, const char *mode, const char *on
     else if (phase == 18) {
         ks_passes();
         ks_moved();
+        ks_stall();
     }
     else if (phase == 19 || phase == 20) ks_silent(phase == 19);
     else if (phase == 1) kc_leave();
