@@ -501,6 +501,7 @@ docs/kdctl1-spec.md
 tests/test_ctl_txrec.c
 tests/test_ctrl_state.c
 tests/test_ctrl_json.c
+tests/test_ctrl_tx.c
 tests/fuzz/fuzz_ctl_txrec.c
 tests/fuzz/fuzz_ctrl_state.c
 tests/fuzz/fuzz_ctrl_json.c

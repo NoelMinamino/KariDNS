@@ -15,6 +15,21 @@
 
 #define CTL_LINK_VERSION 1                       /* of the descriptors, the arguments, the records and the sets between the manager and the two programs */
 
+/* the descriptors that the manager gives them (14.3), beside 0 and 1 (/dev/null) and 2 (the log) */
+enum { CTL_FD_SET = 3, CTL_FD_ADMIN, CTL_FD_RECORDS, CTL_FD_FLUSHED, CTL_FD_KCW_IN, CTL_FD_KCW_OUT, CTL_FD_UDP };      /* karidns-ctrl serve */
+enum { CTL_TXFD_SET = 3, CTL_TXFD_RECORDS, CTL_TXFD_FLUSHED, CTL_TXFD_UDP };                                          /* karidns-ctrl-tx */
+
+/* how they end; 0: they were asked to */
+enum {
+    CTL_EXIT_USAGE = 64,                         /* arguments that they do not know */
+    CTL_EXIT_SELFTEST = 78,                      /* this OpenSSL cannot do it (14.8) */
+    CTL_EXIT_SOCKET = 79,                        /* a UDP socket was connected, or lost its address: it has to be replaced (14.2) */
+    CTL_EXIT_STATE = 80,                         /* the state directory, server.key or peers cannot be used (14.5) */
+    CTL_EXIT_TORN = 81,                          /* a file was replaced, but it is not sure to stay (14.5) */
+    CTL_EXIT_LINK = 82,                          /* CTL_LINK_VERSION of the manager is another one */
+    CTL_EXIT_PARTNER = 83                        /* the other program has ended */
+};
+
 /* --- records: kind, sock, family, reserved, port (2), length (2), address (16), payload ----------------------------------------------------- */
 enum { CTL_TX_SEND = 0, CTL_TX_FLUSH = 1 };
 #define CTL_TX_SOCKS 8

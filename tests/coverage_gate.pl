@@ -64,7 +64,7 @@ my %tier_a_files = map { $_ => 1 } (
     "dns_rrl.c", "dns_edns_ecs.c", "dns_edns_resp.c",
     # the control channel protocol (docs/kdctl1-spec.md): network input before and after authentication
     "ctl_wire.c", "ctl_keys.c", "ctl_selftest.c", "ctl_budget.c", "ctl_reasm.c", "ctl_replay.c", "ctl_hs.c", "ctl_session.c", "ctl_stream.c", "ctl_cc.c", "ctl_rpc.c", "ctl_bulk.c",
-    "ctl_txrec.c", "ctrl_state.c", "ctrl_json.c"   # its programs (0.8 B1): what the egress helper reads and lets through, the state files, the JSON of the client
+    "ctl_txrec.c", "ctrl_state.c", "ctrl_json.c", "ctrl_tx.c"   # its programs (0.8 B1): what the egress helper reads and lets through, the state files, the JSON of the client
 );
 
 my %tier_b_files = map { $_ => 1 } (
