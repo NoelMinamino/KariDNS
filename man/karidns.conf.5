@@ -1053,10 +1053,13 @@ steering are never cached.
 \fBquery\-log\-max\-qps <n>;\fR
 \fIDefault:\fR \fB5000\fR
 .br
-\fIDescription:\fR Maximum number of query log lines per second, shared by all
-worker threads (\fB0\fR means 5000). Queries over the limit are not logged;
-their number is reported once a minute (\fB[QueryLog] N queries not logged: over
-the limit ...\fR, \fBinfo\fR).
+\fIDescription:\fR Maximum number of query log lines per second (\fB0\fR means
+5000). Each worker thread may write an equal share of it, the limit divided by
+the number of workers (\fB[Startup] ... workers\fR in the log): queries that all
+reach one worker, as those of one client socket do, are left out from that share
+on, below the limit. Queries over the limit are not logged; their number is
+reported once a minute (\fB[QueryLog] N queries not logged: over the
+limit ...\fR, \fBinfo\fR).
 .TP 8
 \fBquery\-log\-buffer\-size <n>;\fR
 \fIDefault:\fR \fB32768\fR
@@ -2581,15 +2584,17 @@ responses\fR lists a channel. A line is \fBclient <address>#<port> (<name>):
 query: <name> <class> <type> <flags>\fR (\fBresponse: ... \-> <rcode>\fR for
 responses). The rate limit of a channel is its own \fBmax\-qps\fR (when written
 and above 0), else \fBquery\-log\-max\-qps\fR; every channel of \fBcategory
-queries\fR is held to its own limit (the workers admit what the most generous
-channel allows and the query logger drops the lines over a channel's
-limit). What a log that cannot keep up is missing is reported every five seconds
-and at the stop: \fB[QueryLog] Dropped N queries due to ring buffer overflow
-(high load)\fR, and the same with \fB[ResponseLog]\fR for responses; the queries
-that are left out for the limit are in a line of their own, once a minute. So
-lines written + dropped + over the limit are the queries of a log with one
-channel, except the records that a stop finds in the rings and the lines that a
-full disk or a file at its \fBsize\fR did not take.
+queries\fR is held to its own limit (each worker has an equal share of it; the
+workers admit what the most generous channel allows and the query logger drops
+the lines over a channel's limit). What a log that cannot keep up is missing is
+reported every five seconds and at the stop: \fB[QueryLog] Dropped N queries due
+to ring buffer overflow (high load)\fR, and the same with \fB[ResponseLog]\fR
+for responses; what waits in the rings when a reload switches the log off is in
+those numbers; the queries that are left out for the limit (a worker's share of
+it) are in a line of their own, once a minute. So lines written + dropped + over
+the limit are the queries of a log with one channel, except the records that a
+stop finds in the rings and the lines that a full disk or a file at its
+\fBsize\fR did not take.
 .PP
 \fBFiles.\fR The log files are opened when the server starts, before it drops
 its privileges and enters the Capsicum sandbox; the sandboxed process then

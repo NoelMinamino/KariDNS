@@ -63,28 +63,63 @@ load() {
 }
 sum() { sed -n "s/$1/\\1/p" "$W/gen.log" | awk '{ n += $1 } END { print n + 0 }'; }
 count() { grep -c "$1" "$W/lines"; }
-settled() { # PATTERN: until no more lines come (the log is not suspended any more then: its rings are empty)
-    a=-1; i=0
-    while [ "$i" -lt 60 ]; do b=$(count "$1"); [ "$b" -gt 0 ] && [ "$b" = "$a" ] && return 0; a=$b; sleep 0.5; i=$((i + 1)); done
+# taken PATTERN: until the log takes queries again: one query after another with a name of its own, until such a line is there (one that comes while the log is suspended is dropped, and
+# counted, as the others are)
+taken() {
+    m=0
+    while [ "$m" -lt 60 ]; do
+        m=$((m + 1))
+        ./dag -r @127.0.0.1 -p "$PORT" "www.mark$m.example.test" A +nohexdump +time=10 +tries=1 > "$W/mark" 2>&1 && SENT=$((SENT + 1)) || { fail "the query for mark$m: $(cat "$W/mark")"; return; }
+        i=0
+        while [ "$i" -lt 20 ]; do grep -q "$1 www\.mark[0-9]*\.example" "$W/lines" && return; sleep 0.1; i=$((i + 1)); done
+    done
+    fail "the log takes no query again"
 }
+# written PATTERN N: until N lines are there
+written() { i=0; while [ "$(count "$1")" -lt "$2" ] && [ "$i" -lt 300 ]; do sleep 0.1; i=$((i + 1)); done; }
 
 for cat in queries responses; do
-    if [ "$cat" = queries ]; then P='query: www\.example\.test'; D='.*\[QueryLog\] Dropped \([0-9]*\) queries due to .*'
-    else P='response: www\.example\.test'; D='.*\[ResponseLog\] Dropped \([0-9]*\) responses due to .*'; fi
+    if [ "$cat" = queries ]; then T=query:; D='.*\[QueryLog\] Dropped \([0-9]*\) queries due to .*'
+    else T=response:; D='.*\[ResponseLog\] Dropped \([0-9]*\) responses due to .*'; fi
+    P="$T www\\.[a-z0-9.]*example\\.test"
     start "$cat" "query-log-max-qps 100000000;"
     SENT=0
     load -N 20000 -q 16
     load -N 600 -q 4 +tcp -c 2   # (600 connections)
     : > "$W/go"          # the reader reads: the logger goes on
-    settled "$P"
+    taken "$T"
     n=$(count "$P")
     load -N 300 -q 4     # the log is not suspended any more: every one of these is in it
-    i=0; while [ "$(count "$P")" -lt $((n + 300)) ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+    written "$P" $((n + 300))
     [ "$(count "$P")" -eq $((n + 300)) ] || fail "$cat: after the overload $(($(count "$P") - n)) of 300 are in the log"
     stop                 # (the last number is said at the stop)
     L=$(count "$P"); X=$(sum "$D")
-    if [ "$SENT" -eq 20900 ] && [ "$X" -ge 5000 ] && [ $((L + X)) -eq "$SENT" ]; then echo "ok: $cat: $SENT = $L lines + $X reported as dropped"
+    if [ "$SENT" -ge 20901 ] && [ "$X" -ge 5000 ] && [ $((L + X)) -eq "$SENT" ]; then echo "ok: $cat: $SENT = $L lines + $X reported as dropped"
     else fail "$cat: $SENT answered, $L lines, $X reported as dropped: $((SENT - L - X)) are not accounted for; $(grep 'Dropped' "$W/gen.log" | tail -3)"; fi
+done
+
+# switched off by a reload while the rings are full: what waits in them is not written any more, and it is counted
+for cat in queries responses; do
+    if [ "$cat" = queries ]; then T=query:; D='.*\[QueryLog\] Dropped \([0-9]*\) queries due to .*'
+    else T=response:; D='.*\[ResponseLog\] Dropped \([0-9]*\) responses due to .*'; fi
+    P="$T www\\.[a-z0-9.]*example\\.test"
+    start "$cat" "query-log-max-qps 100000000;"
+    SENT=0
+    # a few at a time until the fifo is full and the logger waits with a few lines in its hand: then the ring fills behind it, and the logger finds the log off when it comes to that
+    k=0; while [ "$k" -lt 20 ]; do load -N 60 -q 4; sleep 0.1; k=$((k + 1)); done
+    load -N 20000 -q 16
+    if [ "$cat" = queries ]; then sed "s/^options {/options { querylog no;/" "$W/conf" > "$W/conf.off"
+    else sed "/^    category $cat /d" "$W/conf" > "$W/conf.off"; fi     # (the response log is on when its category is there)
+    cat "$W/conf.off" > "$W/conf"
+    kill -HUP "$SRV"
+    kari_wait_log "$W/gen.log" 'onfiguration and zones reloaded' 30 || fail "$cat: no reload: $(tail -3 "$W/gen.log")"
+    : > "$W/go"
+    i=0          # (reported every five seconds)
+    while [ $(($(count "$P") + $(sum "$D"))) -lt "$SENT" ] && [ "$i" -lt 150 ]; do sleep 0.2; i=$((i + 1)); done
+    stop
+    L=$(count "$P"); X=$(sum "$D")
+    if [ $((L + X)) -eq "$SENT" ]; then echo "ok: $cat, switched off with full rings: $SENT = $L lines + $X reported as dropped"
+    else fail "$cat, switched off with full rings: $SENT answered, $L lines, $X reported as dropped: $((SENT - L - X)) are not accounted for"; fi
 done
 
 # over the limit on purpose: no drop, and a line of its own
@@ -92,12 +127,12 @@ start queries "query-log-max-qps 50;"
 : > "$W/go"
 SENT=0
 load -N 2000 -q 4
-settled 'query: www'
+taken query:            # (then the rings are empty)
 stop
-L=$(count 'query: www\.example\.test'); X=$(sum '.*\[QueryLog\] Dropped \([0-9]*\) queries .*'); O=$(sum '.*\[QueryLog\] \([0-9]*\) queries not logged: over the limit .*')
+L=$(count 'query: www\.[a-z0-9.]*example\.test'); X=$(sum '.*\[QueryLog\] Dropped \([0-9]*\) queries .*'); O=$(sum '.*\[QueryLog\] \([0-9]*\) queries not logged: over the limit .*')
 # (the SOA queries of the start are in that number too when they came in the same second: a few)
-if [ "$X" -eq 0 ] && [ "$L" -ge 1 ] && [ $((L + O)) -ge 2000 ] && [ $((L + O)) -le 2060 ]; then echo "ok: over the limit: 2000 = $L lines + $O over the limit, none dropped"
-else fail "over the limit: 2000 answered, $L lines, $O over the limit, $X dropped"; fi
+if [ "$X" -eq 0 ] && [ "$L" -ge 1 ] && [ $((L + O)) -ge "$SENT" ] && [ $((L + O)) -le $((SENT + 60)) ]; then echo "ok: over the limit: $SENT = $L lines + $O over the limit, none dropped"
+else fail "over the limit: $SENT answered, $L lines, $O over the limit, $X dropped"; fi
 
 [ "$FAILED" -eq 0 ] && echo "PASS: the query log says what it is missing"
 exit "$FAILED"

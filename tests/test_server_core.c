@@ -9007,7 +9007,10 @@ static void test_query_log_dropped_count(void) {
     atomic_store(&g_worker_ctxs, w);
     atomic_store(&g_worker_count, 2);
     atomic_store(&g_qlog_circuit_broken, false);
-    qlog_report_dropped(true);                                         /* (what earlier tests left) */
+    qlog_report_dropped(true);                                         /* (what earlier tests left: not counted below) */
+    #define SAID() test_file_sum(path, "[QueryLog] Dropped ", " queries due to ring buffer overflow")
+    #define SAID_OVER() test_file_sum(path, "[QueryLog] ", " queries not logged: over the limit")
+    const unsigned long s0 = SAID(), v0 = SAID_OVER();
     struct sockaddr_in a = { .sin_family = AF_INET };
     #define ASK(c, qps) do { if (!qlog_suspended((c), (qps))) write_query_log((c), &a, sizeof(a), "q.example.", 1, 1, false, false, IPPROTO_UDP, (qps)); } while (0)
     #define N(c, f) ((unsigned long)atomic_load(&(c)->qlog_ring.f))
@@ -9036,11 +9039,23 @@ static void test_query_log_dropped_count(void) {
 
     /* the lines: each number once, and nothing when there is nothing new */
     qlog_report_dropped(false);
-    assert(test_file_sum(path, "[QueryLog] Dropped ", " queries due to ring buffer overflow") == 5000 - 819 + 1000 + d && !test_file_has(path, "over the limit"));
+    assert(SAID() - s0 == 5000 - 819 + 1000 + d && SAID_OVER() == v0);
     qlog_report_dropped(true);
     qlog_report_dropped(true);
-    assert(test_file_sum(path, "[QueryLog] Dropped ", " queries due to ring buffer overflow") == 5000 - 819 + 1000 + d);
-    assert(test_file_sum(path, "[QueryLog] ", " queries not logged: over the limit") == N(&w[1], over_limit));
+    assert(SAID() - s0 == 5000 - 819 + 1000 + d && SAID_OVER() - v0 == N(&w[1], over_limit));
+
+    /* records that wait in a ring when the query log is off: the logger thread throws them away, and counts them */
+    const unsigned long before = SAID(), waiting = N(&w[0], head) + N(&w[1], head);
+    server_config_t off;
+    memset(&off, 0, sizeof(off));
+    atomic_store_explicit(&g_config_db.active, &off, memory_order_release);
+    pthread_t lt;
+    assert(pthread_create(&lt, NULL, query_logger_thread_func, NULL) == 0);
+    for (int i = 0; i < 30000 && (N(&w[0], tail) != N(&w[0], head) || N(&w[1], tail) != N(&w[1], head)); i++) usleep(2000);   /* (60 s at most) */
+    test_stop_thread(lt);
+    atomic_store_explicit(&g_config_db.active, NULL, memory_order_release);
+    qlog_report_dropped(false);
+    assert(waiting >= 819 && SAID() - before == waiting);
 
     atomic_store(&g_worker_ctxs, NULL);
     atomic_store(&g_worker_count, 0);
@@ -9070,8 +9085,43 @@ static void test_query_log_dropped_count(void) {
     atomic_store_explicit(&g_config_db.active, NULL, memory_order_release);
     #undef ASK
     #undef N
+    #undef SAID
+    #undef SAID_OVER
     test_retire_runtime(rt);
     unlink(path);
+    printf("  -> passed.\n");
+}
+
+/* the same without a logging runtime: the logger thread empties the rings and writes nothing.  The first test of main(): a runtime that was installed once stays */
+static void test_query_log_dropped_without_runtime(void) {
+    printf("[TEST] Server Core: the query log records of a server without a logging runtime are counted...\n");
+    assert(log_runtime_acquire() == NULL);
+    static worker_ctx_t w;
+    memset(&w, 0, sizeof(w));
+    w.qlog_ring.size = 1024;
+    w.qlog_ring.mask = 1023;
+    w.qlog_ring.events = calloc(1024, sizeof(qlog_event_t));
+    assert(w.qlog_ring.events);
+    atomic_store(&g_worker_ctxs, &w);
+    atomic_store(&g_worker_count, 1);
+    atomic_store(&g_qlog_circuit_broken, false);
+    struct sockaddr_in a = { .sin_family = AF_INET };
+    for (int i = 0; i < 37; i++) write_query_log(&w, &a, sizeof(a), "q.example.", 1, 1, false, false, IPPROTO_UDP, 100000000);
+    pthread_t lt;
+    assert(pthread_create(&lt, NULL, query_logger_thread_func, NULL) == 0);
+    for (int i = 0; i < 30000 && atomic_load(&w.qlog_ring.tail) != 37; i++) usleep(2000);   /* (60 s at most) */
+    test_stop_thread(lt);
+    char path[256];
+    snprintf(path, sizeof(path), "/tmp/karidns_test_qlog_nort_%ld_%ld.log", (long)getpid(), (long)time(NULL));
+    unlink(path);
+    log_runtime_t *rt = test_install_file_runtime(LOGC_GENERAL, "g", path, false);
+    qlog_report_dropped(false);
+    assert(test_file_sum(path, "[QueryLog] Dropped ", " queries due to ring buffer overflow") == 37);
+    atomic_store(&g_worker_ctxs, NULL);
+    atomic_store(&g_worker_count, 0);
+    test_retire_runtime(rt);
+    unlink(path);
+    free(w.qlog_ring.events);
     printf("  -> passed.\n");
 }
 
@@ -12192,6 +12242,7 @@ int main(void) {
         return 0;
     }
 
+    test_query_log_dropped_without_runtime();
     test_crypto_prewarm_survives_capability_mode();
     test_escape_qname_for_log();
     test_resolve_ip_port_to_sockaddr();

@@ -1437,6 +1437,7 @@ void *response_logger_thread_func(void *arg) {
                          safe_qname, safe_qname, class_str, type_str_tmp, edns_str, rcode_str, action_str);
                 klog_record(rt, LOGC_RESPONSES, LOG_LVL_INFO, &entry->ts, msg);
             }
+            if (!rt) resp_log_count_dropped();   /* (switched off while the record waited in the ring) */
             log_runtime_release(rt);
             pthread_setcancelstate(cancel_state, NULL);
 
@@ -1631,13 +1632,14 @@ static bool qlog_drain_event_ring(log_runtime_t *rt, qlog_ring_t *ring) {
  * configured: once a minute, and not as a warning */
 #define QLOG_OVER_REPORT_S 60
 static _Atomic uint64_t g_qlog_chan_over;                        /* records of the rings that no channel took, each over its own limit (the query logger thread) */
+static _Atomic uint64_t g_qlog_off_dropped;                      /* queries that waited in a ring when the query log was switched off or its runtime went (the same thread) */
 static _Atomic uint64_t g_qlog_dropped_said, g_qlog_over_said;   /* what the lines have reported so far */
 
 STATIC_TEST void qlog_report_dropped(bool over_too) {
     const int num_workers = atomic_load_explicit(&g_worker_count, memory_order_acquire);
     worker_ctx_t *workers = atomic_load_explicit(&g_worker_ctxs, memory_order_acquire);
     if (!workers) return;
-    uint64_t dropped = 0, over = atomic_load_explicit(&g_qlog_chan_over, memory_order_relaxed);
+    uint64_t dropped = atomic_load_explicit(&g_qlog_off_dropped, memory_order_relaxed), over = atomic_load_explicit(&g_qlog_chan_over, memory_order_relaxed);
     for (int w = 0; w < num_workers; w++) {
         dropped += atomic_load_explicit(&workers[w].qlog_ring.dropped_count, memory_order_relaxed);
         over += atomic_load_explicit(&workers[w].qlog_ring.over_limit, memory_order_relaxed);
@@ -1648,7 +1650,7 @@ STATIC_TEST void qlog_report_dropped(bool over_too) {
     if (!over_too) return;
     const uint64_t over0 = atomic_exchange_explicit(&g_qlog_over_said, over, memory_order_relaxed);
     if (over > over0)
-        syslog(LOG_INFO, "[QueryLog] %" PRIu64 " queries not logged: over the limit of the query log (query-log-max-qps, max-qps of a channel)", over - over0);
+        syslog(LOG_INFO, "[QueryLog] %" PRIu64 " queries not logged: over the limit of lines per second, of which each of the %d worker threads has an equal share (query-log-max-qps, max-qps of a channel)", over - over0, num_workers);
 }
 
 void *query_logger_thread_func(void *arg) {
@@ -1719,6 +1721,7 @@ void *query_logger_thread_func(void *arg) {
                         continue;
                     }
                     if (!enabled) {        /* the query log is off: the worker does not write queries, a record left from before is dropped */
+                        qlog_bump(&g_qlog_off_dropped);
                         t++;
                         continue;
                     }
@@ -1807,6 +1810,7 @@ void *query_logger_thread_func(void *arg) {
                 qlog_ring_t *ring = &workers[w].qlog_ring;
                 if (ring->events) {
                     uint32_t h = atomic_load_explicit(&ring->head, memory_order_relaxed);
+                    atomic_fetch_add_explicit(&g_qlog_off_dropped, (uint32_t)(h - atomic_load_explicit(&ring->tail, memory_order_relaxed)), memory_order_relaxed);
                     atomic_store_explicit(&ring->tail, h, memory_order_relaxed);
                 }
                 any_work |= qlog_drain_event_ring(rt, &workers[w].ev_ring);
