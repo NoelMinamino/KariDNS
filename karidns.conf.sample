@@ -12,6 +12,10 @@ options {
     // どちらも書かない側のアドレスファミリ (listen-on だけ書いて listen-on-v6 を書かない等) は
     // ワイルドカードで待ち受ける。IPv6 を使わないなら listen-on-v6 { none; }; と書く。
     // 変更の反映には再起動が必要 (reload すると "restart needed" と表示される)。
+    // DNS over TLS (RFC 7858, ポート 853): tls 文で証明書と鍵を書き、ここに
+    //   listen-on tls dot { any; };  listen-on-v6 tls dot { any; };
+    // を足す (上の listen-on も残す)。docs/karidns.md "DNS over TLS"
+    //   tls dot { cert-file "/usr/local/etc/karidns/tls/dot.crt"; key-file "/usr/local/etc/karidns/tls/dot.key"; };
     // 例: listen-on { 127.0.0.1; };  listen-on port 5353 { 192.0.2.1; };  listen-on-v6 { none; };
 
     // blackhole: リストに一致する送信元からのリクエストは、応答せずに捨てる (UDP も TCP も)。
