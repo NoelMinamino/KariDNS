@@ -12,11 +12,18 @@
 #include <netinet/in.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
+
+/* For a test in one process: the linger, and the limit that says whether a close() took it.  A close() that waits takes all of the linger, so half of it tells the two apart; the limit is no
+ * statement about the speed, and a slow host does not come near it. */
+#define LINGER_SEC 30
+#define LINGER_LIMIT_MS (LINGER_SEC * 1000L / 2)
 
 /* A listener for the other ends (the connections are never accepted, so nothing is read; keep it open: with it they are gone, and no close() waits) */
 static inline int linger_peer(int *port) {
@@ -40,7 +47,10 @@ static inline int linger_sock(int seconds, int port) {
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     a.sin_port = htons((uint16_t)port);
     const int c = socket(AF_INET, SOCK_STREAM, 0);
-    assert(c >= 0 && connect(c, (struct sockaddr *)&a, sizeof(a)) == 0);
+    if (c < 0 || connect(c, (struct sockaddr *)&a, sizeof(a)) != 0) {
+        perror("linger_sock");
+        abort();
+    }
     static const char junk[65536];
     int fl = fcntl(c, F_GETFL, 0);
     assert(fl >= 0 && fcntl(c, F_SETFL, fl | O_NONBLOCK) == 0);

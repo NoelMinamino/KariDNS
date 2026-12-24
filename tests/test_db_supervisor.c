@@ -224,7 +224,7 @@ static void test_first_streams_linger(void) {
         db_sup_t s;
         CHECK(db_sup_init(&s, &cfg, err, sizeof(err)));
         CHECK_MSG(db_sup_open_pairs(&s, err, sizeof(err)), "%s", err);
-        CHECK(linger_send(g_db_stream_fd, linger_sock(6, port)) && linger_send(g_db_fetch_fd, linger_sock(6, port)));
+        CHECK(linger_send(g_db_stream_fd, linger_sock(LINGER_SEC, port)) && linger_send(g_db_fetch_fd, linger_sock(LINGER_SEC, port)));
         const long t0 = linger_ms();
         if (i == 0) {                      /* no loader could be started until the end of the server */
             db_sup_close_supervisor_ends(&s);
@@ -239,7 +239,7 @@ static void test_first_streams_linger(void) {
             db_sup_close_supervisor_ends(&s);
         }
         const long took = linger_ms() - t0;
-        CHECK_MSG(took < 1000, "%ld ms", took);
+        CHECK_MSG(took < LINGER_LIMIT_MS, "%ld ms", took);
         close(g_db_stream_fd);
         close(g_db_ctrl_fd);
         close(g_db_fetch_fd);

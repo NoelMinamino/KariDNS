@@ -7,7 +7,7 @@
 #   1. a stop of the store of 15 s: the Manager says at 10 s that it waits, kills nothing, the server ends after the delay, and the next start finds the store clean with every zone;
 #   2. a second SIGTERM while the Manager waits kills the Backend at once (said in the log), and the next start finds the stop unclean;
 #   3. a server without a database store is not waited for: the stop is as quick as before;
-#   4. while a server stops (it takes 8 s longer here) another start with the same control socket is refused, with "pid-file none" and for a secondary with a zone store and no database
+#   4. while a server stops (it takes 20 s longer here) another start with the same control socket is refused, with "pid-file none" and for a secondary with a zone store and no database
 #      (the listening socket is closed last; a second server would share the port with the old one and run without its store);
 #   5. the manager is killed (kill -9): another start is refused although nobody locks the PID file any more, and one SIGTERM of the operator to the Backend is the first one: the store gets
 #      its clean checkpoint.
@@ -142,13 +142,13 @@ second() {
     [ $_rc -ne 0 ] && [ $_rc -ne 124 ] && grep -q "(start.running) Another KariDNS instance is already running (control socket" "$T/second.log" && pass "$2: refused" || { fail "$2: exit status $_rc"; tail -3 "$T/second.log"; }
 }
 bgone() { ! kill -0 "$BP" 2>/dev/null; }
-start a b1.log 8000 || exit 1
+start a b1.log 20000 || exit 1
 kill -TERM "$SRV"
 kari_wait_log "$T/b1.log" "\[Backend\] Shutting down" 30 || fail "the Backend does not stop"
 second a "pid-file none"
 gone 60 && pass "the old server ended ($ELAPSED s)" || fail "the old server is still there"
 SRV=""
-env KARIDNS_TEST_STORE_STOP_DELAY_MS=8000 "$KARIDNS" -c "$T/s.conf" -f > "$T/s1.log" 2>&1 & SRV=$!
+env KARIDNS_TEST_STORE_STOP_DELAY_MS=20000 "$KARIDNS" -c "$T/s.conf" -f > "$T/s1.log" 2>&1 & SRV=$!
 up_s() { $KA status > /dev/null 2>&1; }
 waitfor 30 up_s || fail "the secondary did not come up: $(tail -3 "$T/s1.log")"
 kill -TERM "$SRV"
@@ -158,7 +158,7 @@ gone 60 || fail "the old server is still there"
 SRV=""
 
 echo "== 5. the manager is killed, then one SIGTERM"
-start p p1.log 8000 || exit 1
+start p p1.log 20000 || exit 1
 waitfor 120 stored_all || fail "the store holds $(sf store.zones.stored) of $NZ"
 BP=$(for k in $(pgrep -P "$SRV"); do procstat -t "$k" 2>/dev/null | grep -q kd-control && echo "$k"; done)
 kill -9 "$SRV"; wait "$SRV" 2>/dev/null; SRV=""
