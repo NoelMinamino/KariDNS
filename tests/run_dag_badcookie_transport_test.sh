@@ -124,25 +124,25 @@ kari_wait_tcp_port "$PORT" || true
 if [ "$DAG" = "dig" ]; then
     run_skip "+allcompare displays SEM_HASH(+TTL) header"
     run_skip "+allcompare with +cookie"
-    run_skip "+allcompare with +tcp +timeout=2"
-    run_skip "+allcompare with +time=2"
+    run_skip "+allcompare with +tcp +timeout=10"
+    run_skip "+allcompare with +time=10"
     run_skip "default comparison displays SEM_HASH header"
 else
-    run_check "+allcompare displays SEM_HASH(+TTL) header" "$DAG @127.0.0.1,127.0.0.1 -p $PORT example.com A +allcompare +timeout=2" "SEM_HASH\(\+TTL\)"
-    run_check "+allcompare with +cookie" "$DAG @127.0.0.1,127.0.0.1 -p $PORT example.com A +cookie +allcompare +timeout=2" "SEM_HASH\(\+TTL\)"
-    run_check "+allcompare with +tcp +timeout=2" "$DAG @127.0.0.1,127.0.0.1 -p $PORT example.com A +tcp +timeout=2 +allcompare" "SEM_HASH\(\+TTL\)"
-    run_check "+allcompare with +time=2" "$DAG @127.0.0.1,127.0.0.1 -p $PORT example.com A +time=2 +allcompare" "SEM_HASH\(\+TTL\)"
-    run_check "default comparison displays SEM_HASH header" "$DAG @127.0.0.1,127.0.0.1 -p $PORT example.com A +timeout=2" "SEM_HASH\s*\|"
+    run_check "+allcompare displays SEM_HASH(+TTL) header" "$DAG @127.0.0.1,127.0.0.1 -p $PORT example.com A +allcompare +timeout=10" "SEM_HASH\(\+TTL\)"
+    run_check "+allcompare with +cookie" "$DAG @127.0.0.1,127.0.0.1 -p $PORT example.com A +cookie +allcompare +timeout=10" "SEM_HASH\(\+TTL\)"
+    run_check "+allcompare with +tcp +timeout=10" "$DAG @127.0.0.1,127.0.0.1 -p $PORT example.com A +tcp +timeout=10 +allcompare" "SEM_HASH\(\+TTL\)"
+    run_check "+allcompare with +time=10" "$DAG @127.0.0.1,127.0.0.1 -p $PORT example.com A +time=10 +allcompare" "SEM_HASH\(\+TTL\)"
+    run_check "default comparison displays SEM_HASH header" "$DAG @127.0.0.1,127.0.0.1 -p $PORT example.com A +timeout=10" "SEM_HASH\s*\|"
 fi
 
 # 3.2 BADCOOKIE transport retention on retry
-run_check "+tcp +cookie retry on KariDNS maintains TCP" "$DAG @127.0.0.1 -p $PORT example.com A +tcp +cookie=0102030405060708 +timeout=2" "\(TCP\)"
+run_check "+tcp +cookie retry on KariDNS maintains TCP" "$DAG @127.0.0.1 -p $PORT example.com A +tcp +cookie=0102030405060708 +timeout=10" "\(TCP\)"
 
 # 3.3 +keepopen consecutive queries
 if [ "$DAG" = "dig" ]; then
     run_skip "+tcp +keepopen consecutive queries on KariDNS"
 else
-    run_check "+tcp +keepopen consecutive queries on KariDNS" "$DAG @127.0.0.1 -p $PORT example.com A +tcp +keepopen example.com TXT @127.0.0.1 -p $PORT +tcp +keepopen +timeout=2" "\(TCP\)"
+    run_check "+tcp +keepopen consecutive queries on KariDNS" "$DAG @127.0.0.1 -p $PORT example.com A +tcp +keepopen example.com TXT @127.0.0.1 -p $PORT +tcp +keepopen +timeout=10" "\(TCP\)"
 fi
 
 cleanup

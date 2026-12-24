@@ -66,7 +66,7 @@ check() {
 }
 
 answers() {
-    "$DAG" +nohexdump +short +time=2 +tries=1 @127.0.0.1 -p "$PORT" www.sig.example A 2>/dev/null | grep -q '^192\.0\.2\.1$'
+    "$DAG" +nohexdump +short +time=${1:-10} +tries=1 @127.0.0.1 -p "$PORT" www.sig.example A 2>/dev/null | grep -q '^192\.0\.2\.1$'
 }
 
 reloads() {
@@ -76,7 +76,7 @@ reloads() {
 # wait_reloads N : wait (bounded) until the log has at least N reloads
 wait_reloads() {
     _i=0
-    while [ "$(reloads)" -lt "$1" ] && [ $_i -lt 100 ]; do sleep 0.1; _i=$((_i + 1)); done
+    while [ "$(reloads)" -lt "$1" ] && kari_poll _i 100; do sleep 0.1; _i=$((_i + 1)); done
     [ "$(reloads)" -ge "$1" ]
 }
 
@@ -84,7 +84,7 @@ wait_reloads() {
 SERVER_PID=$!
 
 _i=0
-while ! answers && [ $_i -lt 100 ]; do sleep 0.1; _i=$((_i + 1)); done
+while ! answers 1 && kari_poll _i 100; do sleep 0.1; _i=$((_i + 1)); done
 if answers; then check "server answers before signals" ok; else check "server answers before signals" ng; fi
 
 BEFORE=$(kari_conf_pids "$TMP_DIR/karidns.conf" | sort -n | tr '\n' ' ')

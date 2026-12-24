@@ -1,6 +1,29 @@
 /* The certificate checks of dag's TLS clients (dag_tls.h): +tls / +https (dag_transport.c) and --replay with tls / doh (dag_replay.c). */
 #include "dag_internal.h"
 #include "dag_tls.h"
+#include "dq_close.h"
+#include <stdatomic.h>
+
+#define KEPT 32   /* the sockets a thread keeps: dag has one connection at a time, so each is kept for the time of 32 others */
+static _Thread_local dq_sock_t t_mem[KEPT];
+static _Thread_local dq_closing_t t_kept;
+
+void dag_tls_end_all(void) {
+    if (!t_kept.n) return;
+    fflush(stdout);   /* (the answer is not held up) */
+    dq_closing_end(&t_kept, dq_now_ns() + t_kept.n * (uint64_t)20000000);
+}
+
+void dag_tls_end(SSL *ssl, int sock) {
+    static atomic_flag at_exit = ATOMIC_FLAG_INIT;
+    if (!atomic_flag_test_and_set(&at_exit)) atexit(dag_tls_end_all);   /* (dag ends in many places; the handler sees the sockets of the thread that calls exit(), the main one) */
+    if (!t_kept.room) dq_closing_init(&t_kept, t_mem, KEPT);
+    if (ssl) {
+        SSL_shutdown(ssl);
+        SSL_free(ssl);
+    }
+    dq_closing_add(&t_kept, (dq_sock_t)sock);
+}
 
 bool dag_tls_ctx_verify(SSL_CTX *ctx, const char *ca_file, bool default_store) {
     if (ca_file) {
@@ -33,7 +56,7 @@ bool dag_tls_ctx_verify(SSL_CTX *ctx, const char *ca_file, bool default_store) {
     return true;
 }
 
-void dag_tls_ssl_peer(SSL *ssl, const char *raw_sni_host, bool verify) {
+void dag_tls_ssl_peer(SSL *ssl, const char *raw_sni_host, bool verify, bool doh) {
     char clean_sni_host[256];
     const char *check_host = raw_sni_host;
 
@@ -65,12 +88,19 @@ void dag_tls_ssl_peer(SSL *ssl, const char *raw_sni_host, bool verify) {
     /* 証明書検証を行うモード(tls_ca_fileまたはtls_verify_default_store指定時)
        のみ、ホスト名検証パラメータを明示的に設定する */
     if (verify) {
-        if (sni_is_ip) {
-            X509_VERIFY_PARAM *vpm = SSL_get0_param(ssl);
-            X509_VERIFY_PARAM_set1_ip_asc(vpm, check_host);
-        } else {
-            SSL_set1_host(ssl, check_host);
-        }
+        X509_VERIFY_PARAM *vpm = SSL_get0_param(ssl);
+        /* The flags of dig 9.20 (isc_tlsctx_enable_peer_verification(), get_create_tls_context()): no partial wildcards, and for DoT the name in the
+         * subjectAltName only (RFC 8310 section 8.1: the client MUST NOT inspect the Subject field), where OpenSSL falls back to the Common Name of the
+         * Subject for a certificate without a dNSName.  For DoH dig keeps that fallback (OpenSSL 4.1 dropped it: dig asks for it there), and so does dag;
+         * RFC 9110 section 4.3.4 forbids it to an HTTPS client. */
+        unsigned hostflags = X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS;
+        if (!doh) hostflags |= X509_CHECK_FLAG_NEVER_CHECK_SUBJECT;
+#if OPENSSL_VERSION_NUMBER >= 0x40100000L
+        else hostflags |= X509_CHECK_FLAG_ALWAYS_CHECK_SUBJECT;
+#endif
+        X509_VERIFY_PARAM_set_hostflags(vpm, hostflags);
+        if (sni_is_ip) X509_VERIFY_PARAM_set1_ip_asc(vpm, check_host);
+        else X509_VERIFY_PARAM_set1_host(vpm, check_host, 0);
     }
 }
 

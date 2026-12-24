@@ -1,5 +1,7 @@
 /* the text parsers the client tools share (dq_text.h).  The command line, the rc files, the messages of a controller: every value is checked. */
 #include "dq_text.h"
+#include "dns_utils.h"
+#include "dns_wire.h"
 #include <errno.h>
 #include <math.h>
 #include <stdio.h>
@@ -13,9 +15,6 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #endif
-
-/* from dns_utils.c (its header is not included: it pulls in POSIX-only headers) */
-uint16_t get_type_code(const char *type_str);
 
 /* ---------------------------------------------------------------- numbers, addresses, types */
 bool dq_parse_u64(const char *s, uint64_t *out, uint64_t max) {
@@ -135,19 +134,16 @@ bool dq_parse_prefix(const char *s, dq_srcpfx_t *p) {
     if (!sl || (size_t)(sl - s) >= sizeof buf || !sl[1]) return false;
     memcpy(buf, s, (size_t)(sl - s));
     buf[sl - s] = '\0';
-    unsigned len = 0;
-    for (const char *d = sl + 1; *d; d++) {   /* digits only: dq_parse_u64 would take 16k */
-        if (*d < '0' || *d > '9' || len > 1000) return false;
-        len = len * 10 + (unsigned)(*d - '0');
-    }
+    uint64_t len;   /* digits only: dq_parse_u64 would take 16k */
+    if (!dns_parse_uint(sl + 1, 128, &len)) return false;
     uint8_t ip[16];
     int fam;
-    if (!dq_parse_ip(buf, ip, &fam) || len > (fam == 1 ? 32u : 128u)) return false;
+    if (!dq_parse_ip(buf, ip, &fam) || (fam == 1 && len > 32)) return false;
     memset(p, 0, sizeof *p);
     p->on = true;
     p->v6 = fam == 2;
-    p->len = len;
-    mask_make(p->mask, len);
+    p->len = (unsigned)len;
+    mask_make(p->mask, p->len);
     if (!p->v6) memset(p->mask + 4, 0, 12);
     for (unsigned i = 0; i < 16; i++) p->base[i] = (uint8_t)(ip[i] & p->mask[i]);
     return true;
@@ -212,49 +208,6 @@ uint64_t dq_rng_next(uint64_t *s) {
 }
 
 size_t dq_name_to_wire(const char *s, uint8_t *out, size_t cap) {
-    if (s[0] == '\0' || (s[0] == '.' && s[1] == '\0')) {
-        if (cap < 1) return 0;
-        out[0] = 0;
-        return 1;
-    }
-    if (cap < 2) return 0;
-    size_t pos = 1, lab = 0, llen = 0;
-    out[0] = 0;
-    for (const char *p = s; *p;) {
-        if (*p == '.') {
-            if (llen == 0) return 0;
-            out[lab] = (uint8_t)llen;
-            if (pos >= cap) return 0;
-            lab = pos;
-            out[pos++] = 0;
-            llen = 0;
-            p++;
-            continue;
-        }
-        uint8_t ch;
-        if (*p == '\\') {
-            p++;
-            if (p[0] >= '0' && p[0] <= '9' && p[1] >= '0' && p[1] <= '9' && p[2] >= '0' && p[2] <= '9') {
-                unsigned v = (unsigned)(p[0] - '0') * 100 + (unsigned)(p[1] - '0') * 10 + (unsigned)(p[2] - '0');
-                if (v > 255) return 0;
-                ch = (uint8_t)v;
-                p += 3;
-            } else if (*p) {
-                ch = (uint8_t)*p++;
-            } else {
-                return 0;
-            }
-        } else {
-            ch = (uint8_t)*p++;
-        }
-        if (llen >= 63 || pos >= cap) return 0;
-        out[pos++] = ch;
-        llen++;
-    }
-    if (llen > 0) {
-        out[lab] = (uint8_t)llen;
-        if (pos >= cap) return 0;
-        out[pos++] = 0;
-    }
-    return pos <= 255 ? pos : 0;
+    const long n = write_uncompressed_name_ext(out, 0, cap, s, false);
+    return n > 0 ? (size_t)n : 0;
 }

@@ -108,7 +108,8 @@ run_single_test() {
     printf "  [%-4s] %-55s ... " "$CLI_NAME" "$TEST_NAME"
 
     set +e
-    CMD="$CLI_PATH @127.0.0.1 -p $PORT $QUERY_DOMAIN $QUERY_TYPE +timeout=2 +tries=1 $EXTRA_FLAGS"
+    case $QUERY_DOMAIN in drop.*|id-mismatch.*|multi-question.*|opcode-*|qdcount-mismatch.*|query-mismatch.*|short-header.*|unclosed-label.*) LIMIT=2 ;; *) LIMIT=10 ;; esac   # no answer is taken for these
+    CMD="$CLI_PATH @127.0.0.1 -p $PORT $QUERY_DOMAIN $QUERY_TYPE +timeout=$LIMIT +tries=1 $EXTRA_FLAGS"
     OUTPUT=$(eval "$CMD" 2>&1)
     EXIT_CODE=$?
     set -e

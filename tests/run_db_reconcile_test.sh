@@ -98,7 +98,7 @@ sf() { $K store -k 2>/dev/null | sed -n "s/^$1=//p" | head -1; }
 waitfor() {   # waitfor SECONDS COMMAND...
     w=$1; shift
     i=0
-    while [ $i -lt $((w * 10)) ]; do "$@" && return 0; sleep 0.1; i=$((i + 1)); done
+    while kari_poll i $((w * 10)) $((w + 60)); do "$@" && return 0; sleep 0.1; i=$((i + 1)); done
     return 1
 }
 start_server() {   # start_server LOG

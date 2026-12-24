@@ -21,6 +21,8 @@ typedef struct {
     uint8_t alg;
     uint16_t tag, flags;
     EVP_PKEY *pub;
+    size_t rr;                 /* the index of its RR in data */
+    unsigned nth;              /* the keys before it that have its algorithm and key tag */
 } vkey_t;
 
 typedef struct {
@@ -90,8 +92,9 @@ static const char *owner_text(const zone_canon_rr_t *rr) { return rr->rec ? rr->
 #define ZV_WHY 360
 
 /* Does the RRSIG `se` verify over the RRset set[0 .. n) (BIND: dns_dnssec_verify(), and the TTL test of verifyset())?  true: it does, the flags of its key in *kflags.  false: *why says
- * what is wrong with it (nothing is reported here: the caller says what it needs to say).  dnskey_apex: the RRset is the apex DNSKEY RRset (a revoked key may sign it, RFC 5011 section 2.1). */
-static bool check_sig(vctx_t *c, const zd_sigent_t *se, const zone_canon_rr_t *set, size_t n, uint8_t labels, uint32_t ttl, bool dnskey_apex, uint16_t *kflags, char *why) {
+ * what is wrong with it (nothing is reported here: the caller says what it needs to say).  dnskey_apex: the RRset is the apex DNSKEY RRset (a revoked key may sign it, RFC 5011 section 2.1).
+ * only: the signature is to be of this key; NULL: of any key with its algorithm and key tag (RFC 4035 section 5.3.1: each is tried, at most ZD_SAME_TAG_MAX). */
+static bool check_sig(vctx_t *c, const zd_sigent_t *se, const zone_canon_rr_t *set, size_t n, uint8_t labels, uint32_t ttl, bool dnskey_apex, const vkey_t *only, uint16_t *kflags, char *why) {
     size_t rl;
     const uint8_t *rd = zd_rr_rdata(se->rr, &rl);
     zd_rrsig_t h;
@@ -108,7 +111,7 @@ static bool check_sig(vctx_t *c, const zd_sigent_t *se, const zone_canon_rr_t *s
     bool have = false, refused = false;
     for (size_t i = 0; i < c->nkeys; i++) {
         const vkey_t *k = &c->keys[i];
-        if (k->alg != h.alg || k->tag != h.tag) continue;
+        if (k->alg != h.alg || k->tag != h.tag || k->nth >= ZD_SAME_TAG_MAX || (only && k != only)) continue;
         have = true;
         /* RFC 4034 section 2.1.1: a DNSKEY with the Zone Key bit clear MUST NOT verify an RRSIG over an RRset; RFC 5011 section 2.1: a revoked key signs only the
          * DNSKEY RRset (its self-signature), so it is no key for another RRset */
@@ -187,7 +190,7 @@ static void check_rrset(vctx_t *c, const zone_canon_rr_t *set, size_t n, uint16_
         if (!zd_rrsig_parse(rd, rl, &h)) { snprintf(why[i - lo], ZV_WHY, "the RDATA is not an RRSIG"); continue; }
         walg[i - lo] = h.alg;
         if (!c->act[h.alg]) continue;                      /* an algorithm the zone is not checked for: BIND does not look at it */
-        if (check_sig(c, &c->sidx[i], set, n, labels, ttl, dnskey_apex, &kf, why[i - lo])) {
+        if (check_sig(c, &c->sidx[i], set, n, labels, ttl, dnskey_apex, NULL, &kf, why[i - lo])) {
             good[h.alg] = true;
             c->st->rrsigs_ok++;
             /* RFC 5011 section 2.1: a revoked key is no trust anchor and signs no CDS / CDNSKEY; the keys that BIND lets sign the DNSKEY RRset are those with the SEP flag, the keys of an
@@ -295,31 +298,9 @@ static void check_nsec_chain(vctx_t *c, uint16_t *types, uint8_t *tmp) {
     free(idx);
 }
 
-static int b32v(int ch) {
-    if (ch >= '0' && ch <= '9') return ch - '0';
-    if (ch >= 'a' && ch <= 'v') return ch - 'a' + 10;
-    if (ch >= 'A' && ch <= 'V') return ch - 'A' + 10;
-    return -1;
-}
-
 /* a 32-character base32hex label (RFC 4648 section 7) of a 20-octet hash */
 static bool b32hex_hash(const uint8_t *label, size_t len, uint8_t out[20]) {
-    if (len != 32) return false;
-    uint64_t acc = 0;
-    int bits = 0;
-    size_t o = 0;
-    for (size_t i = 0; i < 32; i++) {
-        int v = b32v(label[i]);
-        if (v < 0) return false;
-        acc = (acc << 5) | (uint64_t)v;
-        bits += 5;
-        if (bits >= 8) {
-            bits -= 8;
-            if (o < 20) out[o++] = (uint8_t)(acc >> bits);
-            acc &= ((uint64_t)1 << bits) - 1;
-        }
-    }
-    return o == 20 && acc == 0;
+    return len == 32 && dns_base32hex_decode((const char *)label, len, out, 20) == 20;
 }
 
 /* The NSEC3 owners the chain must have, and may have.  Without opt-out: the set of RFC 5155 section 7.1.  With opt-out the insecure delegations (and the empty
@@ -538,6 +519,11 @@ static bool take_keys(vctx_t *c) {
             c->keys[c->nkeys].tag = dns_dnssec_key_tag(rd, rl);
             c->keys[c->nkeys].flags = rd16(rd);
             c->keys[c->nkeys].pub = pub;
+            c->keys[c->nkeys].rr = k;
+            c->keys[c->nkeys].nth = 0;
+            for (size_t j = 0; j < c->nkeys; j++) if (c->keys[j].alg == rd[3] && c->keys[j].tag == c->keys[c->nkeys].tag) c->keys[c->nkeys].nth++;
+            if (c->keys[c->nkeys].nth == ZD_SAME_TAG_MAX)
+                vwarn(c, "Warning: more than %d keys have the algorithm %u and the key tag %u: only the first %d are tried", ZD_SAME_TAG_MAX, rd[3], c->keys[c->nkeys].tag, ZD_SAME_TAG_MAX);
             c->nkeys++;
             if ((rd16(rd) & ZD_KEYFLAG_ZONE) && !(rd16(rd) & ZD_KEYFLAG_REVOKE) && (rd16(rd) & ZD_KEYFLAG_SEP)) c->has_sep[rd[3]] = true;
         }
@@ -560,9 +546,11 @@ static void info(vctx_t *c, const char *fmt, ...) {
     c->info(c->info_ud, buf);
 }
 
-/* a signature over the RRset set[0 .. n) by the key (alg, tag) that is good now (BIND dns_dnssec_selfsigns() / dns_dnssec_signs()) */
-static bool key_signs(vctx_t *c, const zone_canon_rr_t *set, size_t n, uint16_t type, uint8_t labels, uint8_t alg, uint16_t tag) {
+/* a signature over the RRset set[0 .. n) by the key that is good now (BIND dns_dnssec_selfsigns() / dns_dnssec_signs(): by this key, not by another one that has its key tag).
+ * key NULL: a DNSKEY that cannot be read signs nothing */
+static bool key_signs(vctx_t *c, const zone_canon_rr_t *set, size_t n, uint16_t type, uint8_t labels, const vkey_t *key) {
     size_t lo, hi;
+    if (!key) return false;
     zd_sig_range(c->sidx, c->nsidx, set[0].wire, zd_rr_owner_len(&set[0]), type, &lo, &hi);
     for (size_t i = lo; i < hi; i++) {
         size_t rl;
@@ -570,8 +558,8 @@ static bool key_signs(vctx_t *c, const zone_canon_rr_t *set, size_t n, uint16_t 
         zd_rrsig_t h;
         uint16_t kf;
         char why[ZV_WHY];
-        if (!zd_rrsig_parse(rd, rl, &h) || h.alg != alg || h.tag != tag) continue;
-        if (check_sig(c, &c->sidx[i], set, n, labels, zd_rr_ttl(&set[0]), type == 48, &kf, why)) return true;
+        if (!zd_rrsig_parse(rd, rl, &h) || h.alg != key->alg || h.tag != key->tag) continue;
+        if (check_sig(c, &c->sidx[i], set, n, labels, zd_rr_ttl(&set[0]), type == 48, key, &kf, why)) return true;
     }
     return false;
 }
@@ -584,7 +572,7 @@ static void explain_sigs(vctx_t *c, const zone_canon_rr_t *set, size_t n, uint16
     for (size_t i = lo; i < hi; i++) {
         uint16_t kf;
         char why[ZV_WHY];
-        if (!check_sig(c, &c->sidx[i], set, n, labels, zd_rr_ttl(&set[0]), type == 48, &kf, why) && why[0]) vfail(c, "%s RRSIG %s: %s", owner_text(&set[0]), dns_type_to_string(type), why);
+        if (!check_sig(c, &c->sidx[i], set, n, labels, zd_rr_ttl(&set[0]), type == 48, NULL, &kf, why) && why[0]) vfail(c, "%s RRSIG %s: %s", owner_text(&set[0]), dns_type_to_string(type), why);
     }
 }
 
@@ -657,7 +645,7 @@ static bool apex_checks(vctx_t *c) {
 
     /* check_dnskey(): every key of the RRset: revoked keys, keys that sign the RRset */
     bool goodksk = false, goodzsk = false;
-    size_t ki = 0;                                              /* c->keys has the keys that could be read, in the order of the RRset */
+    size_t ki = 0;                                              /* c->keys has the keys that could be read, in the order of the RRset (vkey_t.rr) */
     for (size_t k = 0; k < ndk; k++) {
         size_t rl;
         const uint8_t *rd = zd_rr_rdata(&dk[k], &rl);
@@ -665,9 +653,9 @@ static bool apex_checks(vctx_t *c) {
         uint16_t flags = rd16(rd);
         uint8_t alg = rd[3];
         bool ksk = (flags & ZD_KEYFLAG_SEP) != 0, rev = (flags & ZD_KEYFLAG_ZONE) && (flags & ZD_KEYFLAG_REVOKE);
-        uint16_t tag = dns_dnssec_key_tag(rd, rl);
-        (void)ki;
-        bool self = key_signs(c, dk, ndk, 48, labels, alg, tag);
+        while (ki < c->nkeys && &c->data[c->keys[ki].rr] < &dk[k]) ki++;
+        const vkey_t *key = ki < c->nkeys && &c->data[c->keys[ki].rr] == &dk[k] ? &c->keys[ki] : NULL;
+        bool self = key_signs(c, dk, ndk, 48, labels, key);
         unsigned char *act = ksk ? c->st->ksk_active : c->st->zsk_active, *stb = ksk ? c->st->ksk_standby : c->st->zsk_standby;
         if (rev) {
             if (ksk && !self) {
@@ -697,7 +685,7 @@ static bool apex_checks(vctx_t *c) {
         if (self) {
             if (act[alg] != 255) act[alg]++;
             if (ksk) goodksk = true; else goodzsk = true;
-        } else if (!ksk && soa && key_signs(c, soa, nsoa, 6, labels, alg, tag)) {
+        } else if (!ksk && soa && key_signs(c, soa, nsoa, 6, labels, key)) {
             if (act[alg] != 255) act[alg]++;
         } else if (stb[alg] != 255) {
             stb[alg]++;

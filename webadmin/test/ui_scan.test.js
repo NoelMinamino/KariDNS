@@ -86,12 +86,13 @@ test('both catalogs have the same ids and the same placeholders, and no message 
 test('every error code of docs/karidns-api.md has a message in both languages (F-6), and so do the codes the client makes up', () => {
   const codes = docApiCodes();
   assert.ok(codes.size > 40);
-  for (const c of [...codes, 'network', 'timeout', 'bad-response', 'unknown']) {
+  const client = ['network', 'timeout', 'bad-response', 'unknown', 'list-changed', 'not-saved'];
+  for (const c of [...codes, ...client]) {
     assert.ok(en[`api.${c}`], `api.${c} in English`);
     assert.ok(ja[`api.${c}`], `api.${c} in Japanese`);
   }
   // and no message for a code that does not exist
-  for (const id of Object.keys(en).filter((k) => k.startsWith('api.'))) assert.ok(codes.has(id.slice(4)) || ['network', 'timeout', 'bad-response', 'unknown'].includes(id.slice(4)), `${id} is not a code`);
+  for (const id of Object.keys(en).filter((k) => k.startsWith('api.'))) assert.ok(codes.has(id.slice(4)) || client.includes(id.slice(4)), `${id} is not a code`);
 });
 
 // the ids that views build with a template string

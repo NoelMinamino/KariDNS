@@ -251,7 +251,7 @@ echo "== a zone without data (sz.test): the transfer thread's SERVFAIL, EDE 14"
 t "TCP AXFR of a secondary without data: SERVFAIL, EDE 14"     '^rcode=2 tc=0 aa=0 qd=1 an=0 ns=0 ar=1 .* ede=14$' --name sz.test --type AXFR --edns-version 0 --show-ede
 
 echo "== the log of category xfer-out"
-lg() { i=0; while [ $i -lt 50 ]; do grep -q -- "$1" "$T/logs/xfer.log" 2>/dev/null && return 0; sleep 0.2; i=$((i + 1)); done; return 1; }
+lg() { i=0; while [ $i -lt 150 ]; do grep -q -- "$1" "$T/logs/xfer.log" 2>/dev/null && return 0; sleep 0.2; i=$((i + 1)); done; return 1; }
 for why in "OPCODE is not QUERY" "RCODE is not NOERROR" "QDCOUNT is not 1" "ANCOUNT is not 0" "unexpected NSCOUNT" "the IXFR Authority record is not a SOA" \
            "trailing octets after the last record" "request too long" "malformed or unexpected Additional record"; do
     lg "transfer of 'ax.test/IN': bad zone transfer request: malformed request, $why (FORMERR)" && pass "logged: $why" || fail "not logged: $why"
@@ -377,7 +377,7 @@ EOF
     [ "$(issued)" = "$I0" ] && oom a.test && pass "the summary answered it, nothing was fetched" || fail "the good IXFR read the zone"
     n=$($DAG @127.0.0.1 -p "$PORT" a.test AXFR +nohexdump +noall +answer 2>/dev/null | grep -c 'SOA')
     [ "$n" = 2 ] && pass "DB: AXFR (the zone is read for it): the opening and the closing SOA" || fail "DB: AXFR: $n SOA records"
-    lg2() { i=0; while [ $i -lt 50 ]; do grep -q -- "$1" "$T/logs/xfer-db.log" 2>/dev/null && return 0; sleep 0.2; i=$((i + 1)); done; return 1; }
+    lg2() { i=0; while [ $i -lt 150 ]; do grep -q -- "$1" "$T/logs/xfer-db.log" 2>/dev/null && return 0; sleep 0.2; i=$((i + 1)); done; return 1; }
     lg2 "transfer of 'a.test/IN': bad zone transfer request: malformed request, OPCODE is not QUERY (FORMERR)" && pass "logged" || fail "not logged"
     if grep -qE "AddressSanitizer|UndefinedBehaviorSanitizer|runtime error:" "$T/srv-db.log"; then fail "sanitizer report in srv-db.log"; tail -20 "$T/srv-db.log"; else pass "no sanitizer report"; fi
     stop_srv

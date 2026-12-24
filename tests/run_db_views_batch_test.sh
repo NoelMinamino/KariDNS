@@ -74,7 +74,7 @@ sqlite3 "$DB" "$MAP" > /dev/null || { fail "cannot write the mapping"; exit 1; }
 printf '%s;\n' "$MOVE" | sed "s/LONGNAME/printf('%.300c', 'a')/" > "$T/move.sql"
 KARIDNS_FETCH_AGING_MS=3600000; export KARIDNS_FETCH_AGING_MS
 # shellcheck disable=SC2086
-"$FB" --store --views=2 --log="$T/o/sq.log" "$LOADER" "$DB" sleep:300 "sh:sqlite3 '$DB' < '$T/move.sql'" req:100:bigv.test.:1:0 begin:100 $REQS hold:300 wait:15 \
+"$FB" --small-fetch-buffer --store --views=2 --log="$T/o/sq.log" "$LOADER" "$DB" sleep:300 "sh:sqlite3 '$DB' < '$T/move.sql'" req:100:bigv.test.:1:0 begin:100 $REQS queued wait:15 \
     > "$T/o/sq" 2> "$T/o/sq.err"
 [ "$(sqlite3 "$DB" "SELECT length(view_name) FROM karidns_domain_views WHERE domain_id = 10")" = 300 ] || fail "the long name is not 300 characters"
 check "SQLite3" sq
@@ -112,13 +112,13 @@ elif pg_setup viewsbatch; then
     }
     pgrun() {   # pgrun NAME ITEM...
         _n=$1; shift
-        as_pg "$FB" --store --views=2 --postgresql="$T/ci|public" --log="$T/o/$_n.log" "$LD" - "$@" > "$T/o/$_n" 2> "$T/o/$_n.err"
+        as_pg "$FB" --small-fetch-buffer --store --views=2 --postgresql="$T/ci|public" --log="$T/o/$_n.log" "$LD" - "$@" > "$T/o/$_n" 2> "$T/o/$_n.err"
     }
     S0=$(scans)
     pgrun pgbase sleep:300
     S1=$(scans)
     # shellcheck disable=SC2086
-    pgrun pg sleep:300 "sh:psql -X -q -At -v ON_ERROR_STOP=1 '$PGC' -f '$T/move.sql'" req:100:bigv.test.:1:0 begin:100 $REQS hold:300 wait:15
+    pgrun pg sleep:300 "sh:psql -X -q -At -v ON_ERROR_STOP=1 '$PGC' -f '$T/move.sql'" req:100:bigv.test.:1:0 begin:100 $REQS queued wait:15
     S2=$(scans)
     check "PostgreSQL" pg
     BASE=$((S1 - S0)); RUN=$((S2 - S1))

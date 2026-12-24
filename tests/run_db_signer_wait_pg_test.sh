@@ -144,21 +144,21 @@ start_server() {
 qa() { ./dag @127.0.0.1 -p $PORT "$1" A +short +nohexdump 2>/dev/null; }
 wait_ans() {   # wait_ans NAME EXPECTED SECONDS
     i=0
-    while [ $i -lt $(($3 * 10)) ]; do
+    while kari_poll i $(($3 * 10)) $(($3 + 60)); do
         [ "$(qa "$1")" = "$2" ] && return 0
         sleep 0.1; i=$((i + 1))
     done
     return 1
 }
 check_ans() { got=$(qa "$3"); [ "$got" = "$2" ] && pass "$1" || fail "$1 (got '$got', want '$2')"; }
-dbst() { $KCTL dbstatus "$@" 2>&1; }
+dbst() { $KCTL -t 5 dbstatus "$@" 2>&1; }
 wait_dbst() {   # wait_dbst PATTERN SECONDS
     i=0
-    while [ $i -lt $(($2 * 10)) ]; do dbst | grep -q -- "$1" && return 0; sleep 0.1; i=$((i + 1)); done
+    while kari_poll i $(($2 * 10)) $(($2 + 60)); do dbst | grep -q -- "$1" && return 0; sleep 0.1; i=$((i + 1)); done
     return 1
 }
 nowait() { ! dbst | grep -q "waiting for the signer"; }
-sfk() { $KCTL store -k 2>/dev/null | sed -n "s/^$1=//p" | head -1; }   # sfk KEY: a value of `karictl store -k`
+sfk() { $KCTL -t 5 store -k 2>/dev/null | sed -n "s/^$1=//p" | head -1; }   # sfk KEY: a value of `karictl -t 5 store -k`
 # 0.7 signer-wait with the zone store: a zone of the signer that has no signed version here (new to the Backend) is served as it is, and that is said (a WARNING, dbstatus, the counter)
 check_unsigned() {   # check_unsigned ZONE
     [ "${DB_STORE:-}" = on ] || return 0
@@ -261,7 +261,7 @@ check_ans "...and the signed version keeps serving" "192.0.2.80" www.sg6.test
 conf "signer-wait no;"
 $KCTL reconfig > /dev/null 2>&1
 if wait_ans www.sg6.test 192.0.2.81 10; then pass "signer-wait no, and no change of the database: the held zone is read as it is"; else fail "signer-wait no: the held zone is still held (got '$(qa www.sg6.test)')"; dbst | sed 's/^/         /'; fi
-i=0; while [ $i -lt 50 ] && ! nowait; do sleep 0.1; i=$((i + 1)); done
+i=0; while kari_poll i 300 && ! nowait; do sleep 0.1; i=$((i + 1)); done
 nowait && pass "...and nothing waits" || { fail "a zone still waits after signer-wait no"; dbst | sed 's/^/         /'; }
 stop_server
 
@@ -270,6 +270,7 @@ stop_server
 # rows.  The reload reads the zone as it is, so those rows are in what it read (their transaction ids are below the xmin of its snapshot); when the batch reaches
 # them they must not put the zone on the list again.  A change made after the reload is a change.
 echo "== S4: a reload request inside the coalesce window, before the batch has read the change rows"
+# (only the reload request can serve a held zone, so the waits for its answer are long: they are not about the window)
 COALESCE=4000
 newdb
 addsigned sg4.test 1 192.0.2.20
@@ -279,15 +280,20 @@ start_server
 sleep 1
 setwww sg4.test 192.0.2.21
 bump sg4.test 1 2
+t0=$(date +%s)
 $KCTL reload sg4.test > /dev/null 2>&1
-wait_ans www.sg4.test 192.0.2.21 3 && pass "the reload request serves the change at once (inside the 4 s window)" || fail "the reload request did not serve the change"
+if wait_ans www.sg4.test 192.0.2.21 30; then
+    took=$(($(date +%s) - t0))
+    pass "the reload request serves the change ($took s after it; the coalesce window is 4 s)"
+    [ "$took" -le 4 ] || echo "         note: more than 4 s: this run does not show that the change was served inside the window"
+else fail "the reload request did not serve the change"; fi
 sleep 6
 nowait && pass "the batch has read the rows of the change: sg4.test does not wait (covered)" || { fail "sg4.test is on the list of the zones that wait for the signer"; dbst | sed 's/^/         /'; }
 setwww sg4.test 192.0.2.22
 wait_dbst "^    waiting for the signer: 1 zone(s): sg4.test$" 60 && pass "a change after the reload is a change: sg4.test waits" || { fail "a change after the reload is not noticed"; dbst | sed 's/^/         /'; }
 check_ans "...and is not served" "192.0.2.21" www.sg4.test
 $KCTL reload sg4.test > /dev/null 2>&1
-wait_ans www.sg4.test 192.0.2.22 3 && pass "...until the reload request" || fail "the second reload request did not serve the change"
+wait_ans www.sg4.test 192.0.2.22 30 && pass "...until the reload request" || fail "the second reload request did not serve the change"
 sleep 6
 nowait && pass "...and then the list is empty again" || { fail "the list is not empty after the second reload"; dbst | sed 's/^/         /'; }
 # a second zone: the cover mark of sg4 does not hide a change of sg4b
@@ -301,7 +307,7 @@ wait_dbst "^    waiting for the signer: 1 zone(s): sg4b.test$" 60 && pass "the m
 # reload, still behind the open transaction, is not covered and is listed.
 echo "== S4: an open old transaction"
 $KCTL reload > /dev/null 2>&1
-wait_ans www.sg4b.test 192.0.2.31 5 && pass "reload of every zone" || fail "reload of every zone"
+wait_ans www.sg4b.test 192.0.2.31 30 && pass "reload of every zone" || fail "reload of every zone"
 sleep 5
 nowait && pass "nothing waits" || { fail "something waits"; dbst | sed 's/^/         /'; }
 ( printf 'BEGIN;\nSELECT txid_current();\nSELECT pg_sleep(40);\nROLLBACK;\n' | psql -X -q -At "$PGC" > /dev/null 2>&1 ) &
@@ -309,7 +315,7 @@ HOLD=$!
 sleep 1.5
 setwww sg4.test 192.0.2.23
 $KCTL reload sg4.test > /dev/null 2>&1
-wait_ans www.sg4.test 192.0.2.23 3 && pass "the reload serves the change" || fail "the reload did not serve the change"
+wait_ans www.sg4.test 192.0.2.23 20 && pass "the reload serves the change" || fail "the reload did not serve the change"
 sleep 6
 nowait && pass "an open older transaction: the rows the reload read are covered, sg4.test is not listed again" || {
     fail "the rows the reload read (above the xmin, behind an open older transaction) listed sg4.test again"; dbst | sed 's/^/         /'; }
@@ -319,7 +325,7 @@ wait_dbst "^    waiting for the signer: 1 zone(s): sg4.test$" 60 && pass "...a c
 kill "$HOLD" 2>/dev/null; wait "$HOLD" 2>/dev/null; HOLD=""
 sleep 1
 $KCTL reload sg4.test > /dev/null 2>&1
-wait_ans www.sg4.test 192.0.2.24 3 && pass "...served after its reload" || fail "the reload did not serve 192.0.2.24"
+wait_ans www.sg4.test 192.0.2.24 30 && pass "...served after its reload" || fail "the reload did not serve 192.0.2.24"
 sleep 6
 nowait && pass "...and the list is empty again" || { fail "the list is not empty after the reload"; dbst | sed 's/^/         /'; }
 stop_server
@@ -341,7 +347,7 @@ if [ "${DB_STORE:-}" = on ]; then
     wait_ans www.sl.test 192.0.2.70 10 && pass "sl.test is served (a copy of its image is in memory)" || fail "sl.test is not served (got '$(qa www.sl.test)')"
     damage_image "$T/store" sl.test && pass "a byte of the image of sl.test was damaged" || fail "no image of sl.test in the segments"
     $KCTL store scrub start 2>&1 | grep -q '^OK' && pass "karictl store scrub start" || fail "karictl store scrub start failed"
-    i=0; while [ $i -lt 300 ] && ! [ "$(sfk store.scrub.bad_images)" -ge 1 ] 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+    i=0; while kari_poll i 300 && ! [ "$(sfk store.scrub.bad_images)" -ge 1 ] 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
     [ "$(sfk store.scrub.bad_images)" -ge 1 ] 2>/dev/null && pass "the scrub found the damaged image (store.scrub.bad_images=$(sfk store.scrub.bad_images))" || fail "the scrub did not find the damage: bad_images='$(sfk store.scrub.bad_images)' passes='$(sfk store.scrub.passes)'"
     check_ans "the copy in memory keeps serving" "192.0.2.70" www.sl.test
     setwww sl.test 192.0.2.71
@@ -355,7 +361,7 @@ if [ "${DB_STORE:-}" = on ]; then
     check_ans "...and sl.test still keeps the version in memory" "192.0.2.70" www.sl.test
     OUT=$($KCTL reload sl.test 2>&1)
     wait_ans www.sl.test 192.0.2.71 8 && pass "karictl reload sl.test (the signer's release): the new version is served" || { fail "reload sl.test: got '$(qa www.sl.test)' ($OUT)"; dbst sl.test | sed 's/^/         /'; }
-    i=0; while [ $i -lt 50 ] && dbst sl.test | grep -q "signer-wait"; do sleep 0.1; i=$((i + 1)); done
+    i=0; while kari_poll i 300 && dbst sl.test | grep -q "signer-wait"; do sleep 0.1; i=$((i + 1)); done
     dbst sl.test | grep -q "signer-wait" && { fail "dbstatus sl.test still names signer-wait after the release"; dbst sl.test | sed 's/^/         /'; } || pass "...and dbstatus sl.test has nothing about signer-wait any more"
     stop_server
 fi

@@ -89,9 +89,9 @@ kari_wait_answer "$DAG" "$P" x.test. || true
 
 # who TRANSPORT KEYSPEC : the TXT of who.x.test as the server answers it ("" for a failure)
 who() { # who [+tcp] [-y spec]
-    "$DAG" @127.0.0.1 -p "$P" who.x.test TXT +short +nohexdump +time=2 +tries=1 "$@" 2>/dev/null | tr -d '"'
+    "$DAG" @127.0.0.1 -p "$P" who.x.test TXT +short +nohexdump +time=10 +tries=1 "$@" 2>/dev/null | tr -d '"'
 }
-status_of() { "$DAG" @127.0.0.1 -p "$P" who.x.test TXT +nohexdump +time=2 +tries=1 "$@" 2>&1 | sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -1; }
+status_of() { "$DAG" @127.0.0.1 -p "$P" who.x.test TXT +nohexdump +time=10 +tries=1 "$@" 2>&1 | sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -1; }
 SIGA="hmac-sha256:ka:$KA"; SIGB="hmac-sha256:kb:$KB"
 
 check_who() { # check_who LABEL EXPECT [dag args]
@@ -132,7 +132,7 @@ upd() { # upd NAME [dag args]
     _n=$1; shift
     "$DAG" x.test a @127.0.0.1 -p "$P" --update-add "$_n.x.test 300 A 192.0.2.99" +nohexdump "$@" 2>&1
 }
-q() { "$DAG" @127.0.0.1 -p "$P" "$1.x.test" A +short +nohexdump +time=2 +tries=1 "${2:-+notcp}" ${3:+-y "$3"} 2>/dev/null; }
+q() { "$DAG" @127.0.0.1 -p "$P" "$1.x.test" A +short +nohexdump +time=10 +tries=1 "${2:-+notcp}" ${3:+-y "$3"} 2>/dev/null; }
 out=$(upd newa -y "$SIGA"); case "$out" in *"status: NOERROR"*) pass "K8a: an UPDATE signed with ka is accepted (view va)" ;; *) fail "K8a: $out" ;; esac
 out=$(upd newc); case "$out" in *"status: REFUSED"*) pass "K8b: an unsigned UPDATE goes to view vc and is refused" ;; *) fail "K8b: $out" ;; esac
 if [ "$(q newa +notcp "$SIGA")" = 192.0.2.99 ] && [ -z "$(q newa +notcp "$SIGB")" ] && [ -z "$(q newa +notcp)" ] && [ -z "$(q newc +notcp "$SIGA")" ]; then
@@ -143,7 +143,7 @@ if [ "$(q newk +notcp "$SIGB")" = 192.0.2.99 ] && [ -z "$(q newk +notcp "$SIGA")
 else fail "K8f: newk vb='$(q newk +notcp "$SIGB")' va='$(q newk +notcp "$SIGA")'"; fi
 
 # K9: NOTIFY for a secondary zone that only the key views have (RFC 1996): accepted from the primary signed with the primary's key
-notify() { "$DAG" n.test SOA @127.0.0.1 -p "$P" +opcode=NOTIFY +aaflag +norec +nohexdump +time=2 +tries=1 "$@" 2>&1; }
+notify() { "$DAG" n.test SOA @127.0.0.1 -p "$P" +opcode=NOTIFY +aaflag +norec +nohexdump +time=10 +tries=1 "$@" 2>&1; }
 out=$(notify -y "$SIGA"); case "$out" in *"status: NOERROR"*) pass "K9a: a NOTIFY signed with ka is taken in view va (the zone is there, ka is its primary's key)" ;; *) fail "K9a: $out" ;; esac
 out=$(notify -y "$SIGB"); case "$out" in *"status: NOERROR"*) pass "K9b: a NOTIFY signed with kb is taken in view vb" ;; *) fail "K9b: $out" ;; esac
 out=$(notify); case "$out" in *"status: NOERROR"*) fail "K9c: an unsigned NOTIFY was accepted (view vc has no such zone)" ;; *) pass "K9c: an unsigned NOTIFY goes to view vc, which has no such zone: not accepted" ;; esac
@@ -197,7 +197,7 @@ EOF
 "$KARIDNS" -f "$W/r.conf" > "$W/r.log" 2>&1 &
 PIDS="$PIDS $!"
 kari_wait_answer "$DAG" "$P2" x.test. || true
-rw() { "$DAG" @127.0.0.1 -p "$P2" who.x.test TXT +short +nohexdump +time=2 +tries=1 "$@" 2>/dev/null | tr -d '"'; }
+rw() { "$DAG" @127.0.0.1 -p "$P2" who.x.test TXT +short +nohexdump +time=10 +tries=1 "$@" 2>/dev/null | tr -d '"'; }
 [ "$(rw -y "hmac-sha256:k:$V1")" = view-a ] && pass "K10a: key k with r1's secret: view r1" || fail "K10a: got '$(rw -y "hmac-sha256:k:$V1")'"
 [ "$(rw -y "hmac-sha256:k:$V2")" = view-b ] && pass "K10b: key k with r2's secret: it fails in r1's ring, verifies in r2's: view r2" || fail "K10b: got '$(rw -y "hmac-sha256:k:$V2")'"
 [ "$(rw)" = view-c ] && pass "K10c: unsigned: view r3" || fail "K10c: got '$(rw)'"

@@ -67,11 +67,11 @@ wait_grep() { # PATTERN FILE [SECONDS]
     while [ $_i -lt "${3:-10}" ]; do grep -q -- "$1" "$2" 2>/dev/null && return 0; sleep 1; _i=$((_i + 1)); done
     return 1
 }
-dag_soa() { "$DAG" @127.0.0.1 -p "$1" "$2" SOA +short +nohexdump +time=1 +tries=1 2>/dev/null; }
-serial_of() { dag_soa "$1" "$2" | awk '{print $3}'; }
+dag_soa() { "$DAG" @127.0.0.1 -p "$1" "$2" SOA +short +nohexdump +time=${3:-10} +tries=1 2>/dev/null; }
+serial_of() { dag_soa "$1" "$2" "${3:-}" | awk '{print $3}'; }
 wait_serial() { # PORT ZONE SERIAL [SECONDS]
     _i=0
-    while [ $_i -lt "${4:-20}" ]; do [ "$(serial_of "$1" "$2")" = "$3" ] && return 0; sleep 1; _i=$((_i + 1)); done
+    while kari_poll _i "${4:-20}" $((${4:-20} + 30)); do [ "$(serial_of "$1" "$2" 1)" = "$3" ] && return 0; sleep 1; _i=$((_i + 1)); done
     return 1
 }
 zone() { # zone FILE ORIGIN SERIAL [REFRESH RETRY EXPIRE]
@@ -260,7 +260,8 @@ HOLD=20
 t0=$(date +%s)
 perl "$DIR/lib_slow_axfr_client.pl" "$SO" big.test $HOLD > "$W/slow.out" 2>&1 &
 PIDS="$PIDS $!"
-sleep 1
+# the server holds the slot of the stalled client once it says that its transfer started (the idle time of 3 s runs from the blocked send on: no fixed wait)
+kari_wait_log "$W/so.log" "AXFR started" 20 || fail "O: the transfer of the stalled client did not start"
 out=$("$DAG" @127.0.0.1 -p "$SO" big.test AXFR +nohexdump +time=3 2>&1 | head -40)
 if echo "$out" | grep -qi "refused\|Transfer failed"; then pass "O1: transfers-out 1: a second transfer while one is in progress is refused"
 else fail "O1: the second AXFR was not refused"; echo "$out" | head -8; fi
@@ -331,7 +332,7 @@ start sx
 t0=$(date +%s)
 last=0
 i=0
-while [ $i -lt 40 ]; do
+while kari_poll i 40; do
     ok=0
     for z in 1 2 3 4 5; do [ "$(serial_of "$SX" q$z.test)" = "1" ] && ok=$((ok + 1)); done
     if [ "$ok" -eq 5 ]; then last=$(date +%s); break; fi

@@ -94,7 +94,7 @@ KariDNS natively parses, validates, and serializes the following standard and ex
 ## Included Tools
 
 ### 1. `karidns`
-The main authoritative DNS server daemon. For detailed architecture and configuration options, see the **[karidns(8) Manual](docs/karidns.md)**.
+The main authoritative DNS server daemon. For detailed architecture and configuration options, see the **[karidns(8) Manual](docs/karidns.md)**. The error codes of its log, with causes and what to do: **[docs/errors.md](docs/errors.md)**.
 
 ### 2. `karictl`
 An authenticated management tool (RNDC-style) that communicates with the server over a UNIX domain socket using an HMAC challenge-response (HMAC-SHA256 by default). Besides the commands below it provides `reconfig`, `zonestatus`, `observatory` (per-zone statistics), `stats` and `ipcstats` (counters), `dbstatus` (database zones), `store` (the zone store: state, `compact`, `checkpoint`, `scrub`), `rollback`, `trace` / `notrace` and `tsig-keygen`. For command reference and configuration details, see the **[karictl(8) Manual](docs/karictl.md)**.
@@ -241,6 +241,7 @@ KariDNS and its tools are distributed as pre-built packages for FreeBSD, Linux, 
 > [!IMPORTANT]
 > **Platform Support Scope:**
 > - **FreeBSD (Full Suite):** Includes the authoritative server daemon (`karidns`), management tool (`karictl`), syntax validator (`karicheck`), `karidns-tapstat`, and the DNS tools `dag`, `dnsqps` and `dnsherd`, along with sample configs and `rc.d` service scripts. Packages with the database loader (`karidns-sqlite3`, `karidns-postgresql`, `karidns-db`) and the daemons `karidns-signer` and `karidns-webadmin` are described in the [Distribution Guide](docs/distribution.md).
+> - **Debian 13, Ubuntu 24.04 and 26.04 (the WebAdmin, from 0.8):** `karidns-webadmin` with `karidns-zone` and `karicheck` as `.deb` packages for amd64 and arm64, for a WebAdmin host apart from the DNS servers on FreeBSD (it needs Node.js 22.13 or newer; [docs/distribution.md](docs/distribution.md#34-the-webadmin-on-debian-and-ubuntu)).
 > - **Linux, macOS & Windows (Client Tools Only):** Since `karidns` relies on FreeBSD-native kernel features (`kqueue`, `Capsicum`), non-FreeBSD platforms distribute the client tools **`dag`** (an ultra-fast, feature-rich DNS query tool and fuzzer alternative to `dig`), **`dnsqps`** (the load generator) and **`dnsherd`** (many simulated DNS clients). Linux packages exist for x86_64 and aarch64. macOS packages are built for Apple Silicon (arm64) only; on Intel Macs use Homebrew or build from source.
 
 ### 1. FreeBSD Installation (`karidns` Full Suite)
@@ -310,9 +311,9 @@ sudo rpm -ivh dag-?.?.?-1.el9.x86_64.rpm
 
 #### DEB-based (Ubuntu, Debian)
 ```sh
-# Download and install with DPKG
+# Download and install with APT (it brings the libraries the package needs)
 curl -LO https://github.com/NoelMinamino/KariDNS/releases/download/v?.?.?/dag_?.?.?_amd64.deb
-sudo dpkg -i dag_?.?.?_amd64.deb
+sudo apt-get install ./dag_?.?.?_amd64.deb
 ```
 
 #### Generic Linux Tarball (.tar.gz)

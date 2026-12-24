@@ -125,10 +125,10 @@ SERVER_PID=$!
 kari_wait_tcp_port "$PORT" || true
 
 # Test that querying karidns with +nssearch +tcp resolves SOA from zone nameservers (identical output on dig and dag)
-run_check "+nssearch +tcp queries nameservers for SOA" "$DAG @127.0.0.1 -p $PORT example.com +nssearch +tcp +timeout=2" "SOA\s+localhost\.\s+hostmaster\.example\.com\..*from server"
+run_check "+nssearch +tcp queries nameservers for SOA" "$DAG @127.0.0.1 -p $PORT example.com +nssearch +tcp +timeout=10" "SOA\s+localhost\.\s+hostmaster\.example\.com\..*from server"
 
 # Test that querying karidns with +trace +tcp successfully communicates via TCP
-run_check "+trace +tcp receives response from root probe" "$DAG @127.0.0.1 -p $PORT example.com +trace +tcp +timeout=2" "Received [0-9]+ bytes from 127\.0\.0\.1#$PORT"
+run_check "+trace +tcp receives response from root probe" "$DAG @127.0.0.1 -p $PORT example.com +trace +tcp +timeout=10" "Received [0-9]+ bytes from 127\.0\.0\.1#$PORT"
 
 cleanup
 

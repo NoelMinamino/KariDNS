@@ -96,8 +96,8 @@ run_fuzz_group() {
     for tp in $pids; do
         target="${tp%%:*}"
         pid="${tp##*:}"
-        wait $pid
-        if [ $? -ne 0 ]; then
+        wait $pid; rc=$?
+        if [ "$rc" -ne 0 ] || grep -a -qE 'ERROR: [A-Za-z]*Sanitizer|runtime error: ' "fuzz_${target}.log"; then
             log_fail "$target (crash / error detected, see fuzz_${target}.log)"
             echo "=========================================="
             tail -n 40 "fuzz_${target}.log"

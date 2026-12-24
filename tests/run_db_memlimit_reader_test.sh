@@ -48,8 +48,8 @@ SECRET="ZGItbWVtbGltaXQtcmVhZGVyLXRlc3Qta2V5LTAwMDA="
 echo "key \"karictl\" { algorithm hmac-sha256; secret \"$SECRET\"; };" > "$T/ctl.conf"; chmod 600 "$T/ctl.conf"
 ctl() { ./karictl -t 200 -s "$T/ctl.sock" -f "$T/ctl.conf" "$@" 2>&1; }
 # stat NAME: a number of the cache: line of karictl dbstatus
-stat() { ctl dbstatus | sed -n "s/^cache: .* $1=\([0-9]*\).*/\1/p" | head -1; }
-serial_of() { ./dag @127.0.0.1 -p "$P" "$1" SOA +short +nohexdump +time=2 +tries=2 2>/dev/null | awk '{print $3}' | head -1; }
+stat() { ctl -t 5 dbstatus | sed -n "s/^cache: .* $1=\([0-9]*\).*/\1/p" | head -1; }
+serial_of() { ./dag @127.0.0.1 -p "$P" "$1" SOA +short +nohexdump +time=${2:-10} +tries=2 2>/dev/null | awk '{print $3}' | head -1; }
 
 mkdir "$T/db"; chown nobody "$T/db"; chmod 777 "$T/db"
 sqlite3 "$T/db/z.db" < tests/db/pdns_schema.sqlite3.sql > /dev/null
@@ -88,12 +88,12 @@ echo "   after the queries: $(ctl dbstatus | grep '^cache:')"
 if [ -n "${MLR_NOHOLD:-}" ]; then H=OK; else H=$(ctl rcu-hold 60000); fi
 [ "$H" = "OK" ] && pass "karictl rcu-hold 60000 (TEST ONLY)" || fail "rcu-hold: '$H'"
 # the cache manager samples the readers every second: a reader is long once it has stayed from one sample to the next
-i=0; while [ "$(stat long_reader)" != "1" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ "$(stat long_reader)" != "1" ] && kari_poll i 50; do sleep 0.1; i=$((i + 1)); done
 [ "$(stat long_reader)" = "1" ] && pass "dbstatus shows long_reader=1 within 5 s" || fail "long_reader: '$(stat long_reader)'"
 sqlite3 "$T/db/z.db" "UPDATE records SET content = REPLACE(content, ' 1 3600 600 ', ' 2 3600 600 ') WHERE type = 'SOA' AND domain_id <= 280 AND domain_id % 2 = 1;"
-i=0; while [ "$(serial_of d0279.test)" != "2" ] && [ $i -lt 150 ]; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ "$(serial_of d0279.test 1)" != "2" ] && kari_poll i 150; do sleep 0.1; i=$((i + 1)); done
 [ "$(serial_of d0279.test)" = "2" ] && pass "the batch replacing 140 of the zones in memory is applied during the hold" || fail "d0279.test: '$(serial_of d0279.test)'"
-i=0; while [ "$(stat held)" -lt 500000 ] 2>/dev/null && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ "$(stat held)" -lt 500000 ] 2>/dev/null && kari_poll i 50; do sleep 0.1; i=$((i + 1)); done
 sleep 3   # (with a limit the cache manager runs a round every 50 ms: give it 60 rounds to act on the retired bytes)
 echo "   during the hold: $(ctl dbstatus | grep '^cache:')"
 HE=$(stat held); RE=$(stat retired)
@@ -115,9 +115,9 @@ LIM=2097152
 [ "$MAXR" -le $((LIM / 100 * 115 + 262144)) ] && pass "resident stays bounded during the hold (largest seen $MAXR, limit $LIM)" || fail "resident reached $MAXR (limit $LIM)"
 [ "$(stat evictions)" -gt "$E0" ] && pass "zones are taken out for the zones that queries bring in ($(stat evictions) evictions)" || fail "no eviction for 620 more zones"
 echo "   (waiting for the end of the hold)"
-i=0; while [ "$(stat retired)" != "0" ] && [ $i -lt 900 ]; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ "$(stat retired)" != "0" ] && kari_poll i 900 120; do sleep 0.1; i=$((i + 1)); done
 [ "$(stat retired)" = "0" ] && [ "$(stat held)" = "0" ] && pass "after the hold: retired 0, held 0" || fail "after the hold: $(ctl dbstatus | grep '^cache:')"
-i=0; while [ "$(stat long_reader)" != "0" ] && [ $i -lt 30 ]; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ "$(stat long_reader)" != "0" ] && kari_poll i 30; do sleep 0.1; i=$((i + 1)); done
 [ "$(stat long_reader)" = "0" ] && pass "after the hold: long_reader=0" || fail "long_reader after the hold: '$(stat long_reader)'"
 grep -q "ERROR: AddressSanitizer\|runtime error:" "$T/k.log" && fail "a sanitizer report: $(grep -m1 'ERROR: AddressSanitizer\|runtime error:' "$T/k.log")" || pass "no sanitizer report"
 

@@ -41,8 +41,8 @@ cleanup() {
         i=0; while [ $i -lt "$KARI_STOP_WAIT_TENTHS" ] && kill -0 "$SRV" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
         kill -KILL "$SRV" 2>/dev/null
     fi
-    [ -n "$BND" ] && { i=0; while [ $i -lt 100 ] && kill -0 "$BND" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done; kill -KILL "$BND" 2>/dev/null; }
-    [ -n "$NPID" ] && { i=0; while [ $i -lt 100 ] && kill -0 "$NPID" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done; kill -KILL "$NPID" 2>/dev/null; }
+    [ -n "$BND" ] && { i=0; while [ $i -lt 300 ] && kill -0 "$BND" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done; kill -KILL "$BND" 2>/dev/null; }
+    [ -n "$NPID" ] && { i=0; while [ $i -lt 300 ] && kill -0 "$NPID" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done; kill -KILL "$NPID" 2>/dev/null; }
     for ip in $ALIASES; do ifconfig lo0 inet "$ip" -alias 2>/dev/null || ifconfig lo inet "$ip" -alias 2>/dev/null || true; done
     if [ "$MKU" = 2 ]; then pw userdel -n "$BU" >/dev/null 2>&1; pw groupdel -n "$BU" >/dev/null 2>&1; fi
     if [ -n "${KARI_KEEP:-}" ]; then echo "kept $T"; else rm -rf "$T"; fi
@@ -114,13 +114,13 @@ EOF
 chown -R "$BU" "$T/bind"
 su -m "$BU" -c "exec '$NAMED' -f -c '$T/bind/named.conf'" > "$T/named.log" 2>&1 &
 BND=$!
-bans() { ./dag @127.0.0.2 -p $PB "$1" A +short +nohexdump +time=2 +tries=1 2>/dev/null; }
-bst() { ./dag @127.0.0.2 -p $PB "$1" A +nohexdump +time=2 +tries=1 2>/dev/null | sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -1; }
+bans() { ./dag @127.0.0.2 -p $PB "$1" A +short +nohexdump +time=${2:-10} +tries=1 2>/dev/null; }
+bst() { ./dag @127.0.0.2 -p $PB "$1" A +nohexdump +time=${2:-10} +tries=1 2>/dev/null | sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -1; }
 wait_ans() {   # wait_ans NAME ADDRESS [SECONDS]
-    i=0; while [ $i -lt $((${3:-30} * 5)) ]; do [ "$(bans "$1")" = "$2" ] && return 0; sleep 0.2; i=$((i + 1)); done; return 1
+    i=0; while kari_poll i $((${3:-30} * 5)) $((${3:-30} + 60)); do [ "$(bans "$1" 1)" = "$2" ] && return 0; sleep 0.2; i=$((i + 1)); done; return 1
 }
 wait_gone() {   # wait_gone NAME [SECONDS]: no zone of that name any more (REFUSED)
-    i=0; while [ $i -lt $((${2:-30} * 5)) ]; do [ "$(bst "$1")" = REFUSED ] && return 0; sleep 0.2; i=$((i + 1)); done; return 1
+    i=0; while kari_poll i $((${2:-30} * 5)) $((${2:-30} + 60)); do [ "$(bst "$1" 1)" = REFUSED ] && return 0; sleep 0.2; i=$((i + 1)); done; return 1
 }
 echo "== a BIND secondary takes the catalog of karidns"
 wait_ans www.m1.test 192.0.2.41 40 && pass "BIND made m1.test from the catalog and transferred it from karidns" || fail "www.m1.test from BIND: '$(bans www.m1.test)'"

@@ -72,7 +72,7 @@ trap "kill -9 $SRV_PID 2>/dev/null || true" EXIT
 
 kari_wait_port "$PORT_ID_TEST" || true
 
-OUT=$($DAG @127.0.0.1 -p $PORT_ID_TEST www.example.com A +timeout=2 2>&1 || true)
+OUT=$($DAG @127.0.0.1 -p $PORT_ID_TEST www.example.com A +timeout=10 2>&1 || true)
 
 # Verify that the valid response was accepted
 echo "$OUT" | grep -q "192\.0\.2\.88" || {

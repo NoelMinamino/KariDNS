@@ -998,6 +998,7 @@ test('the real server on real files: it listens, answers, makes its key file, st
     });
     const conf = path.join(dir, 'karidns-webadmin.conf');
     fs.writeFileSync(conf, confText(dir, { listen: `127.0.0.1:${port}`, 'public-origin': `http://127.0.0.1:${port}` }));
+    fs.chmodSync(conf, 0o644);                                          // (whatever the umask: a file the group can write is refused)
     const proc = new EventEmitter();
     const p = main(['-c', conf], { stdout: sink(), stderr: sink(), proc, deps: { run: okRun() } });
     let health;
@@ -1035,6 +1036,7 @@ test('the real command line on files: --create-admin, --check', async () => {
     fs.chmodSync(path.join(dir, 'auth.sqlite3'), 0o600);
     const conf = path.join(dir, 'karidns-webadmin.conf');
     fs.writeFileSync(conf, `${confText(dir)}\nscrypt-ln = 14\n`.replace('scrypt-ln = 14\nrequire', 'require'));
+    fs.chmodSync(conf, 0o644);
     assert.equal(loadConfig(conf).settings.database, 'sqlite3');
     const a = await run(['-c', conf, '--create-admin', 'admin']);
     assert.equal(a.status, 0, a.err);

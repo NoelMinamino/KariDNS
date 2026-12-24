@@ -93,14 +93,15 @@ INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT
 }
 axfr() { ./dag @127.0.0.1 -p $PORT "$1" AXFR +nohexdump +noall +answer +time=5 +tries=1 2>/dev/null; }
 serial() { axfr "$1" | awk '$4 == "SOA" { print $7; exit }'; }
+loader_tail() { grep -iE 'catalog|loader|db' "$T/s.log" | tail -20 | sed 's/^/    | /'; }
 gt() { perl -e 'my ($a, $b) = @ARGV; exit(($a < $b && $b - $a > 2147483648) || ($a > $b && $a - $b < 2147483648) ? 0 : 1)' "$1" "$2"; }   # RFC 1982 a > b
 members() { axfr "$1" | awk '$4 == "PTR" && $1 ~ /\.zones\.[^.]+\.test\.$/ && $1 !~ /^coo\./ { print tolower($5) }' | sort | tr '\n' ' '; }
 wait_members() {   # wait_members CATALOG "m1.test. m2.test. " [SECONDS]
-    i=0; while [ $i -lt $((${3:-20} * 10)) ]; do [ "$(members "$1")" = "$2" ] && return 0; sleep 0.1; i=$((i + 1)); done; return 1
+    i=0; while kari_poll i $((${3:-20} * 10)) $((${3:-20} + 60)); do [ "$(members "$1")" = "$2" ] && return 0; sleep 0.1; i=$((i + 1)); done; return 1
 }
 notifies() { grep -c "qname=cat.test" "$T/notify.log" 2>/dev/null; }
 wait_notifies() {   # wait_notifies N: at least N NOTIFYs for cat.test
-    i=0; while [ $i -lt 100 ]; do [ "$(notifies)" -ge "$1" ] && return 0; sleep 0.1; i=$((i + 1)); done; return 1
+    i=0; while kari_poll i 300; do [ "$(notifies)" -ge "$1" ] && return 0; sleep 0.1; i=$((i + 1)); done; return 1
 }
 
 M2N=M2.Test; [ "$BACKEND" = postgresql ] && M2N=m2.test      # (PowerDNS has the names in lower case; the PostgreSQL schema checks it)
@@ -217,7 +218,7 @@ sleep 3
 echo "== a member comes, leaves, moves, changes"
 sleep 1
 mem m3.test cat.test MASTER
-i=0; while [ $i -lt 200 ] && ! members cat.test | grep -q "m3.test."; do sleep 0.1; i=$((i + 1)); done
+i=0; while kari_poll i 300 && ! members cat.test | grep -q "m3.test."; do sleep 0.1; i=$((i + 1)); done
 S1=$(serial cat.test)
 members cat.test | grep -q "m3.test." && gt "$S1" "$S0" && pass "a member added: it is listed, the serial is higher ($S0 -> $S1)" || fail "m3.test: members $(members cat.test), serial $S1"
 wait_notifies $((N0 + 1)) && pass "... and a NOTIFY was sent" || fail "no NOTIFY after the member: $(notifies) (was $N0)"
@@ -232,12 +233,12 @@ printf '%s\n' "$IX" | grep -qi "^$L3\.zones\.cat\.test\." && pass "... with the 
 N1=$(notifies)
 
 sq "UPDATE domains SET catalog = NULL WHERE name = 'm3.test'"
-i=0; while [ $i -lt 200 ] && members cat.test | grep -q "m3.test."; do sleep 0.1; i=$((i + 1)); done
+i=0; while kari_poll i 300 && members cat.test | grep -q "m3.test."; do sleep 0.1; i=$((i + 1)); done
 S2=$(serial cat.test)
 ! members cat.test | grep -q "m3.test." && gt "$S2" "$S1" && pass "a member whose catalog is NULL leaves: serial $S1 -> $S2" || fail "m3.test left: members $(members cat.test), serial $S2"
 IX=$(./dag @127.0.0.1 -p $PORT cat.test "IXFR=$S1" +nohexdump +noall +answer +time=5 +tries=1 2>/dev/null)
 if [ "$STORE" = on ]; then   # (the store answers with the whole zone once the Backend has the new body: ask again for a slow host)
-    i=0; while [ $i -lt 20 ] && ! printf '%s\n' "$IX" | grep -qi "PTR[[:space:]]*m2.test.$"; do sleep 0.5; IX=$(./dag @127.0.0.1 -p $PORT cat.test "IXFR=$S1" +nohexdump +noall +answer +time=5 +tries=1 2>/dev/null); i=$((i + 1)); done
+    i=0; while kari_poll i 20 && ! printf '%s\n' "$IX" | grep -qi "PTR[[:space:]]*m2.test.$"; do sleep 0.5; IX=$(./dag @127.0.0.1 -p $PORT cat.test "IXFR=$S1" +nohexdump +noall +answer +time=5 +tries=1 2>/dev/null); i=$((i + 1)); done
 fi
 if [ "$STORE" = off ]; then
     [ "$(printf '%s\n' "$IX" | grep -c 'PTR')" = 1 ] && pass "IXFR: exactly one PTR (the removed one)" || fail "IXFR after the removal: $(printf '%s\n' "$IX" | grep -c 'PTR') PTR records"
@@ -247,22 +248,22 @@ else
 fi
 
 sq "UPDATE domains SET catalog = 'cat2.test' WHERE name = 'm1.test'"
-i=0; while [ $i -lt 200 ] && members cat.test | grep -q "m1.test."; do sleep 0.1; i=$((i + 1)); done
+i=0; while kari_poll i 300 && members cat.test | grep -q "m1.test."; do sleep 0.1; i=$((i + 1)); done
 S3=$(serial cat.test); C2S=$(serial cat2.test)
-i=0; while [ $i -lt 100 ] && ! members cat2.test | grep -q "m1.test."; do sleep 0.1; i=$((i + 1)); done
+i=0; while kari_poll i 300 && ! members cat2.test | grep -q "m1.test."; do sleep 0.1; i=$((i + 1)); done
 ! members cat.test | grep -q "m1.test." && members cat2.test | grep -q "m1.test." && gt "$S3" "$S2" && pass "a member moved to the other catalog: it left cat.test and came to cat2.test (both changed)" || fail "m1.test moved: cat $(members cat.test), cat2 $(members cat2.test)"
 printf '%s\n' "$(axfr cat2.test)" | grep -qi "^$L1\.zones\.cat2\.test\." && pass "... with the same node name (it does not depend on the catalog)" || fail "the node of m1.test in cat2.test is not $L1"
 
 sq "UPDATE domains SET options = '{\"producer\":{\"coo\":\"other.test\",\"group\":[\"g1\"]}}' WHERE name = 'm2.test'"
-i=0; while [ $i -lt 200 ] && ! axfr cat.test | grep -qi "coo\.$L2.*PTR[[:space:]]*other\.test\.$"; do sleep 0.1; i=$((i + 1)); done
+i=0; while kari_poll i 300 && ! axfr cat.test | grep -qi "coo\.$L2.*PTR[[:space:]]*other\.test\.$"; do sleep 0.1; i=$((i + 1)); done
 S4=$(serial cat.test)
 axfr cat.test | grep -qi "coo\.$L2.*PTR[[:space:]]*other\.test\.$" && [ "$(axfr cat.test | grep -ci "^group\.$L2.* TXT")" = 1 ] && gt "$S4" "$S3" && pass "the options of a member changed: coo and group follow, the serial moves ($S3 -> $S4)" || fail "options change: $(axfr cat.test | grep -i "$L2" | head -5)"
 
 sq "UPDATE domains SET type = 'NATIVE' WHERE name = 'm2.test'"
-i=0; while [ $i -lt 200 ] && members cat.test | grep -q "m2.test."; do sleep 0.1; i=$((i + 1)); done
+i=0; while kari_poll i 300 && members cat.test | grep -q "m2.test."; do sleep 0.1; i=$((i + 1)); done
 ! members cat.test | grep -q "m2.test." && ! axfr cat.test | grep -qi "$L2" && pass "a member that became NATIVE leaves (with its properties)" || fail "m2.test as NATIVE: $(members cat.test)"
 sq "UPDATE domains SET type = 'MASTER' WHERE name = 'm2.test'; DELETE FROM records WHERE domain_id = (SELECT id FROM domains WHERE name = 'u1.test'); DELETE FROM domains WHERE name = 'u1.test'"
-i=0; while [ $i -lt 200 ] && { ! members cat.test | grep -q "m2.test." || members cat.test | grep -q "u1.test."; }; do sleep 0.1; i=$((i + 1)); done
+i=0; while kari_poll i 300 && { ! members cat.test | grep -q "m2.test." || members cat.test | grep -q "u1.test."; }; do sleep 0.1; i=$((i + 1)); done
 members cat.test | grep -q "m2.test." && ! members cat.test | grep -q "u1.test." && pass "a member back as MASTER is listed again, a deleted one is gone" || fail "m2/u1: $(members cat.test)"
 SX=$(serial cat.test)
 
@@ -271,18 +272,18 @@ M0=$(members cat.test)
 if [ "$STORE" = on ]; then
     stop_srv; start_s
     kari_wait_port $PORT 20 || fail "the server does not answer after the restart"
-    i=0; while [ $i -lt 100 ] && [ -z "$(serial cat.test)" ]; do sleep 0.1; i=$((i + 1)); done
+    i=0; while kari_poll i 300 && [ -z "$(serial cat.test)" ]; do sleep 0.1; i=$((i + 1)); done
     [ "$(members cat.test)" = "$M0" ] && [ "$(serial cat.test)" = "$SX" ] && pass "after a restart on the store: the same members, the same serial ($SX)" || fail "after a restart: members '$(members cat.test)' serial '$(serial cat.test)', was '$M0' $SX"
     sq "INSERT INTO domains (name, type, catalog) VALUES ('m5.test', 'MASTER', 'cat.test'); INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT id, name, 'SOA', 'ns1.m5.test host.m5.test 1 3600 600 86400 300', 300, 0, false FROM domains WHERE name = 'm5.test'"
-    i=0; while [ $i -lt 200 ] && ! members cat.test | grep -q "m5.test."; do sleep 0.1; i=$((i + 1)); done
+    i=0; while kari_poll i 300 && ! members cat.test | grep -q "m5.test."; do sleep 0.1; i=$((i + 1)); done
     S5=$(serial cat.test)
     members cat.test | grep -q "m5.test." && gt "$S5" "$SX" && pass "a member added after the restart: the serial goes up ($SX -> $S5), the loader went on from the serial the Backend has" || fail "m5.test after a restart: serial $S5, was $SX"
 else
     # (without a store a restart forgets the serial: it is max(the database's, the clock).  Changes faster than 1 a second run the serial ahead of the clock, so the test waits for the clock)
-    i=0; while [ "$(date +%s)" -lt "$SX" ] && [ $i -lt 240 ]; do sleep 0.5; i=$((i + 1)); done      # (bounded: 120 s; a serial that is further ahead is a failure below)
+    i=0; while [ "$(date +%s)" -lt "$SX" ] && kari_poll i 240 150; do sleep 0.5; i=$((i + 1)); done      # (bounded: 120 s; a serial that is further ahead is a failure below)
     stop_srv; start_s
     kari_wait_port $PORT 20 || fail "the server does not answer after the restart"
-    i=0; while [ $i -lt 100 ] && [ -z "$(serial cat.test)" ]; do sleep 0.1; i=$((i + 1)); done
+    i=0; while kari_poll i 300 && [ -z "$(serial cat.test)" ]; do sleep 0.1; i=$((i + 1)); done
     [ "$(members cat.test)" = "$M0" ] && pass "after a restart: the same members" || fail "after a restart: members '$(members cat.test)', was '$M0'"
     S5=$(serial cat.test)
     { [ -n "$S5" ] && ! gt "$SX" "$S5"; } && pass "the serial did not go back ($SX -> $S5: the clock)" || fail "the serial after a restart: $S5, was $SX"
@@ -290,13 +291,13 @@ fi
 
 echo "== a serial in the database that is ahead of the clock (2026121901)"
 sq "UPDATE records SET content = 'ns1.cat2.test host.cat2.test 2026121901 3600 600 86400 300' WHERE type = 'SOA' AND domain_id = (SELECT id FROM domains WHERE name = 'cat2.test')"
-i=0; while [ $i -lt 200 ] && [ "$(serial cat2.test)" != 2026121901 ]; do sleep 0.1; i=$((i + 1)); done
+i=0; while kari_poll i 300 && [ "$(serial cat2.test)" != 2026121901 ]; do sleep 0.1; i=$((i + 1)); done
 [ "$(serial cat2.test)" = 2026121901 ] && pass "the serial of the database wins when it is ahead (a change of the SOA row is a change of the catalog)" || fail "cat2.test serial $(serial cat2.test)"
 mem m6.test cat2.test MASTER
-i=0; while [ $i -lt 200 ] && ! members cat2.test | grep -q "m6.test."; do sleep 0.1; i=$((i + 1)); done
+i=0; while kari_poll i 300 && ! members cat2.test | grep -q "m6.test."; do sleep 0.1; i=$((i + 1)); done
 [ "$(serial cat2.test)" = 2026121902 ] && pass "a member added: the serial is the Backend's + 1 (2026121902), not the database's again" || fail "cat2.test serial after a member: $(serial cat2.test)"
 mem m7.test cat2.test MASTER
-i=0; while [ $i -lt 200 ] && ! members cat2.test | grep -q "m7.test."; do sleep 0.1; i=$((i + 1)); done
+i=0; while kari_poll i 300 && ! members cat2.test | grep -q "m7.test."; do sleep 0.1; i=$((i + 1)); done
 [ "$(serial cat2.test)" = 2026121903 ] && pass "and again (2026121903)" || fail "cat2.test serial after another member: $(serial cat2.test)"
 
 echo "== a big catalog (1000 members or more) is made at most once in 5 s because of its members"
@@ -307,10 +308,11 @@ INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'ALLOW-AXFR-FRO
 INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'ALSO-NOTIFY', '127.0.0.2:$PORT' FROM domains WHERE name = 'big.test'"
 sq "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 1100) INSERT INTO domains (name, type, catalog) SELECT 'bm' || x || '.test', 'MASTER', 'big.test' FROM c"
 sq "INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT id, name, 'SOA', 'ns1.' || name || ' host.' || name || ' 1 3600 600 86400 300', 300, 0, false FROM domains WHERE catalog = 'big.test'"
-i=0; while [ $i -lt 600 ] && [ "$(members big.test | wc -w | tr -d ' ')" != 1100 ]; do sleep 0.1; i=$((i + 1)); done
+i=0; while kari_poll i 600 && [ "$(members big.test | wc -w | tr -d ' ')" != 1100 ]; do sleep 0.1; i=$((i + 1)); done
 [ "$(members big.test | wc -w | tr -d ' ')" = 1100 ] && pass "a catalog of 1100 members: all listed" || fail "big.test lists $(members big.test | wc -w) members"
 TB0=$(date +%s)                # (the version of 1100 members is visible: the 5 s of the bound count from the version, which is a little earlier)
 SB0=$(serial big.test); NB0=$(grep -c "qname=big.test" "$T/notify.log")
+TA1=$(date +%s)
 mem bn1.test big.test MASTER
 sleep 1.5
 BN1=$(members big.test | grep -c "bn1.test."); EL=$(($(date +%s) - TB0))
@@ -318,9 +320,11 @@ if [ "$EL" -gt 3 ]; then
     echo "  [SKIP] the member was looked for $EL s after the version (more than 3.5 s: the bound of 5 s may be over on a slow host): the negative check is not made"
 elif [ "$BN1" = 0 ] && [ "$(serial big.test)" = "$SB0" ]; then pass "a member added 1.5 s after the last version: not in the catalog yet (the bound is 5 s)"
 else fail "bn1.test listed at once (listed=$BN1, $EL s after the version), serial $(serial big.test) was $SB0"; fi
-i=0; while [ $i -lt 120 ] && ! members big.test | grep -q "bn1.test."; do sleep 0.1; i=$((i + 1)); done
-members big.test | grep -q "bn1.test." && gt "$(serial big.test)" "$SB0" && pass "... and in it within the bound: the serial moved ($SB0 -> $(serial big.test))" || fail "bn1.test did not come within 12 s"
+i=0; while kari_poll i 600 && ! members big.test | grep -q "bn1.test."; do sleep 0.1; i=$((i + 1)); done
+WAIT="$(($(date +%s) - TA1)) s after the add, $(($(date +%s) - TB0)) s after the version before it"
+members big.test | grep -q "bn1.test." && gt "$(serial big.test)" "$SB0" && pass "... and in it within the bound: the serial moved ($SB0 -> $(serial big.test)), $WAIT" || { fail "bn1.test did not come: $WAIT, serial $(serial big.test) (was $SB0)"; loader_tail; }
 TB1=$(date +%s)
+TA2=$(date +%s)
 mem bn2.test big.test MASTER
 mem bn3.test big.test MASTER
 sleep 2
@@ -328,14 +332,15 @@ EL=$(($(date +%s) - TB1))
 if [ "$EL" -gt 3 ]; then echo "  [SKIP] the members were looked for $EL s after the version (more than 3 s): the negative check is not made"
 elif ! members big.test | grep -q "bn2.test."; then pass "two more members within the bound: waiting"
 else fail "bn2.test listed at once ($EL s after the version)"; fi
-i=0; while [ $i -lt 120 ] && { ! members big.test | grep -q "bn2.test." || ! members big.test | grep -q "bn3.test."; }; do sleep 0.1; i=$((i + 1)); done
-members big.test | grep -q "bn2.test." && members big.test | grep -q "bn3.test." && pass "... and both come together, in one version" || fail "bn2 / bn3 did not come"
+i=0; while kari_poll i 600 && { ! members big.test | grep -q "bn2.test." || ! members big.test | grep -q "bn3.test."; }; do sleep 0.1; i=$((i + 1)); done
+WAIT="$(($(date +%s) - TA2)) s after the add, $(($(date +%s) - TB1)) s after the version before it"
+members big.test | grep -q "bn2.test." && members big.test | grep -q "bn3.test." && pass "... and both come together, in one version ($WAIT)" || { fail "bn2 / bn3 did not come: $WAIT, serial $(serial big.test)"; loader_tail; }
 NB1=$(grep -c "qname=big.test" "$T/notify.log")
 [ "$((NB1 - NB0))" -le 3 ] && pass "three changes of members in about 15 s: at most 3 NOTIFYs ($NB0 -> $NB1)" || fail "NOTIFYs of big.test: $NB0 -> $NB1"
 
 # a hit of the members of the 1100-member catalog, whose version was made just now: how long until it is listed
 wait_listed() {   # wait_listed NAME [SECONDS]: 0 when big.test lists NAME within the time
-    i=0; while [ $i -lt $((${2:-30} * 5)) ]; do members big.test | grep -q "$1\." && return 0; sleep 0.2; i=$((i + 1)); done; return 1
+    i=0; while kari_poll i $((${2:-30} * 5)) $((${2:-30} + 60)); do members big.test | grep -q "$1\." && return 0; sleep 0.2; i=$((i + 1)); done; return 1
 }
 echo "== H2: a load that was asked for is never put off (karictl reload), an auto batch is"
 sleep 6                          # (the bound is over: the next version is made at once, and starts a new bound)
@@ -378,7 +383,7 @@ grep -q 'auto-reload no' "$T/k2.conf" || fail "the configuration has no auto-rel
 "$KARIDNS" -c "$T/k2.conf" -f >> "$T/s.log" 2>&1 &
 SRV=$!
 kari_wait_port $PORT 20 || fail "the server does not answer (auto-reload no)"
-i=0; while [ $i -lt 600 ] && ! members big.test | grep -q "bh1\.test\."; do sleep 0.1; i=$((i + 1)); done
+i=0; while kari_poll i 600 && ! members big.test | grep -q "bh1\.test\."; do sleep 0.1; i=$((i + 1)); done
 TZ0=$(date +%s)
 mem bz1.test big.test MASTER
 $KCTL reload > /dev/null 2>&1

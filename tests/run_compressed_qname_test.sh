@@ -57,7 +57,7 @@ chmod 644 "$TMP_DIR"/*
 "$KARIDNS" -f "$TMP_DIR/k.conf" > "$TMP_DIR/server.log" 2>&1 &
 SERVER_PID=$!
 i=0
-while [ $i -lt 50 ]; do
+while kari_poll i 50; do
     "$DAG" @127.0.0.1 -p "$PORT" www.cq.test A +short +time=1 +tries=1 2>/dev/null | grep -q 192.0.2.80 && break
     sleep 0.1; i=$((i + 1))
 done

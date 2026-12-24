@@ -37,7 +37,7 @@ Prerequisites: `make karidns karictl dag`; `pgrep`; `sha256sum`, `sha256` or `op
 
 The primary runs with `-d 1`, which raises its log rate limit from 50 to 1000 lines a second, because the transfer counts come from its `xfer-out` log. This adds a little debug-logging CPU to the primary's figures. Above that rate the counts are still too low: they are then written as `>=N` and the note says "lower bound".
 
-Flags: `--zones N` (10; `1e3`, `1e5` are accepted), `--records R` (20), `--secondaries M` (2), `--patterns LIST`, `--delete D` (half of the zones), `--out DIR` (`./t3_out`), `--timeout SEC` (120), `--window SEC` (10), `--options 'STMTS'`, `--karidns`, `--karictl`, `--dag`, `--bind-named`, `--nsd`.
+Flags: `--zones N` (10; `1e3`, `1e5` are accepted), `--records R` (20), `--secondaries M` (2), `--patterns LIST`, `--delete D` (half of the zones), `--out DIR` (`./t3_out`), `--timeout SEC` (120), `--window SEC` (10), `--options 'STMTS'`, `--transfers-out N`, `--karidns`, `--karictl`, `--dag`, `--bind-named`, `--nsd`.
 
 ```sh
 sh tests/perf/t3_xfr_convergence.sh
@@ -45,7 +45,7 @@ sh tests/perf/t3_xfr_convergence.sh --zones 1000 --secondaries 3 --patterns bump
 sh tests/perf/t3_xfr_convergence.sh --zones 1000 --options 'serial-query-rate 1000; transfers-per-ns 10;'
 ```
 
-With many zones the defaults of the server (BIND's: `serial-query-rate`, `notify-rate`, `transfers-in`, `transfers-per-ns`) set the pace; that is part of what is measured. Raise `--timeout` with them. `same-serial` and `journal-cut` run `karictl notify` once per zone.
+With many zones the defaults of the server (BIND's: `serial-query-rate`, `notify-rate`, `transfers-in`, `transfers-per-ns`) set the pace; that is part of what is measured. Raise `--timeout` with them. The primary's `transfers-out` follows the `transfers-in` / `transfers-per-ns` in `--options` (twice what all KariDNS secondaries may ask for at a time, plus 4, at least 10; the ones of `--bind-named` and `--nsd` are not counted, and NSD knows no limit per primary: give `--transfers-out` with them); `--transfers-out N` sets it. A transfer over it is refused and its zone waits for the SOA retry time (600 s in this harness): the pattern then runs into `--timeout`. `same-serial` and `journal-cut` run `karictl notify` once per zone.
 
 `same-serial` looks for divergence after a fixed `--window`. For many zones give a window longer than `zones * secondaries / notify-rate + notify-delay` seconds (at the default 20/s and 5 s delay, `zones * secondaries / 20 + 5`), or the secondaries may not yet have asked for the SOA; the note says so when the window is shorter. In `mass-delete` the note counts, per secondary, the removed zones still served, answered without SOA (REFUSED and the like) and not answered at all.
 

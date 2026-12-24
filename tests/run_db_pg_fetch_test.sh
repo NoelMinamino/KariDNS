@@ -118,7 +118,7 @@ zn() { printf 'z%04d' "$1"; }
 waitfor() {   # waitfor SECONDS COMMAND...: the command succeeds within SECONDS
     w=$1; shift
     i=0
-    while [ $i -lt $((w * 10)) ]; do "$@" && return 0; sleep 0.1; i=$((i + 1)); done
+    while kari_poll i $((w * 10)) $((w + 60)); do "$@" && return 0; sleep 0.1; i=$((i + 1)); done
     return 1
 }
 field() {   # field LINE-PREFIX KEY: the number after KEY= on the first dbstatus line that starts with LINE-PREFIX
@@ -127,7 +127,7 @@ field() {   # field LINE-PREFIX KEY: the number after KEY= on the first dbstatus
 resident_zones() {   # the numbers of the zones in memory, in order
     n=1
     while [ $n -le $NZ ]; do
-        $KCTL dbstatus "$(zn $n).test" 2>/dev/null | grep -q "(the data is out of memory" || printf '%s ' "$n"
+        $KCTL -t 5 dbstatus "$(zn $n).test" 2>/dev/null | grep -q "(the data is out of memory" || printf '%s ' "$n"
         n=$((n + 1))
     done
 }
@@ -141,7 +141,7 @@ loaded_is() { [ "$(dbs | grep '^warm:' | sed -n 's/.* loaded=\([0-9]*\).*/\1/p')
 echo "== part 1: the hot list is written in the order of the frequencies"
 conf 256m "fetch-rate 5000;"
 start_srv
-waitfor 15 sh -c "./karictl -c $T/karictl.conf dbstatus 2>/dev/null | grep -q '^warm: received=1 '" && pass "the loader's (empty) WARM_LIST has arrived" || fail "warm line: $(dbs | grep '^warm:')"
+waitfor 15 sh -c "./karictl -c $T/karictl.conf -t 5 dbstatus 2>/dev/null | grep -q '^warm: received=1 '" && pass "the loader's (empty) WARM_LIST has arrived" || fail "warm line: $(dbs | grep '^warm:')"
 dbs | grep -q '^state-file: .* at_start=missing' && pass "dbstatus: the state file did not exist at the start" || fail "dbstatus state-file line: $(dbs | grep '^state-file')"
 n=1
 while [ $n -le $NZ ]; do                   # z0001 is asked for 12 times, z0002 11 times, ... z0012 once
@@ -171,7 +171,7 @@ echo "== part 1: a small memory-limit: the warm-up stops at the high water mark,
 cp "$T/good.state" "$ST"; fix_state
 conf 1m "fetch-rate 5000;"
 start_srv
-waitfor 30 sh -c "./karictl -c $T/karictl.conf dbstatus 2>/dev/null | grep '^warm:' | grep -q 'received=1 .* pending=0 in_flight=0'" && pass "the warm-up is over" || fail "warm line: $(dbs | grep '^warm:')"
+waitfor 30 sh -c "./karictl -c $T/karictl.conf -t 5 dbstatus 2>/dev/null | grep '^warm:' | grep -q 'received=1 .* pending=0 in_flight=0'" && pass "the warm-up is over" || fail "warm line: $(dbs | grep '^warm:')"
 sleep 1
 R=$(resident_zones)
 K=$(echo $R | wc -w | tr -d ' ')
@@ -191,14 +191,14 @@ while [ $n -le $NZ ]; do
 done
 [ "$ok" = 1 ] && pass "the zones that are out of memory are fetched from PostgreSQL on a query and answered" || fail "a zone that was out of memory got no answer"
 [ "$ODD" = 0 ] && pass "a query that got no answer at once was refused with SERVFAIL and EDE 14, not dropped ($REF refused)" || fail "$ODD queries for zones out of memory got neither an answer nor 'not ready' (SERVFAIL, EDE 14)"
-waitfor 5 sh -c "[ \"\$(./karictl -c $T/karictl.conf dbstatus 2>/dev/null | grep '^cache:' | head -1 | sed -n 's/.* evictions=\([0-9]*\).*/\1/p')\" -ge 1 ]" && pass "the cache manager took zones out to make room for them (evictions $(field cache evictions))" || fail "no zone was taken out of memory"
+waitfor 5 sh -c "[ \"\$(./karictl -c $T/karictl.conf -t 5 dbstatus 2>/dev/null | grep '^cache:' | head -1 | sed -n 's/.* evictions=\([0-9]*\).*/\1/p')\" -ge 1 ]" && pass "the cache manager took zones out to make room for them (evictions $(field cache evictions))" || fail "no zone was taken out of memory"
 stop_srv
 
 echo "== part 1: warm-before-serve: the queries (UDP and TCP) wait for the hot list (fetch-rate 1: about ten seconds)"
 cp "$T/good.state" "$ST"; fix_state
 conf 256m "fetch-rate 1; warm-before-serve 60;"
 start_bg
-waitfor 30 sh -c "./karictl -c $T/karictl.conf dbstatus >/dev/null 2>&1" || fail "karictl does not answer"
+waitfor 30 sh -c "./karictl -c $T/karictl.conf -t 5 dbstatus >/dev/null 2>&1" || fail "karictl does not answer"
 T0=$(now_s)
 ( a=$(./dag @127.0.0.1 -p "$PORT" "www.$(zn 1).test" A +short +nohexdump +time=70 +tries=1 2>/dev/null | head -1); echo "$(now_s) $a" > "$T/ans1" ) &
 QP=$!
@@ -220,7 +220,7 @@ stop_srv
 echo "== part 1: warm-before-serve: the time is up before the hot list is read"
 conf 256m "fetch-rate 1; warm-before-serve 3;"
 start_bg
-waitfor 30 sh -c "./karictl -c $T/karictl.conf dbstatus >/dev/null 2>&1" || fail "karictl does not answer"
+waitfor 30 sh -c "./karictl -c $T/karictl.conf -t 5 dbstatus >/dev/null 2>&1" || fail "karictl does not answer"
 T0=$(now_s)
 a=$(./dag @127.0.0.1 -p "$PORT" "www.$(zn 1).test" A +short +nohexdump +time=30 +tries=1 2>/dev/null | head -1)
 EL=$(perl -e "printf '%.1f', $(now_s) - $T0")
@@ -232,7 +232,7 @@ stop_srv
 echo "== part 2: $NC zones; the default with loader-threads 4, and fetch-concurrency 2"
 mkzones c 0 $((NC - 1)) 100 || { fail "cannot fill the database (c zones)"; exit 1; }
 conc() { $KCTL dbstatus 2>/dev/null | grep '^fetch:' | sed -n 's/.* concurrency=\([0-9]*\).*/\1/p' | tail -1; }
-shed() { $KCTL dbstatus 2>/dev/null | sed -n 's/.* shed=\([0-9]*\) .*/\1/p' | tail -1; }
+shed() { $KCTL -t 5 dbstatus 2>/dev/null | sed -n 's/.* shed=\([0-9]*\) .*/\1/p' | tail -1; }
 q_one() { ./dag @127.0.0.1 -p "$PORT" "$1" A +short +nohexdump +time=10 +tries=1 2>/dev/null | head -1; }
 burst() {   # burst OUTFILE: one query for www.<zone> of every c zone, 60 at a time; "name answer" per line
     perl -e 'for $i (0..'"$((NC - 1))"') { printf "www.c%04d.test\n", $i }' > "$T/names"
@@ -284,7 +284,7 @@ echo "  $RIGHT of $TOTAL queries got their address, $WRONG got another one"
 [ "$RIGHT" -ge $((TOTAL / 4)) ] && pass "a good part of the queries was answered ($RIGHT of $TOTAL) although the zones do not fit memory-limit" || fail "only $RIGHT of $TOTAL queries were answered"
 EVS=$($KCTL dbstatus 2>/dev/null | grep '^cache:' | head -1 | sed -n 's/.* evictions=\([0-9]*\).*/\1/p')
 [ "${EVS:-0}" -gt 0 ] && pass "the cache manager took zones out during the bursts ($EVS evictions)" || fail "no evictions: the stress did not churn the cache"
-i=0; while [ $i -lt 100 ] && [ "$(q_one www.c0001.test)" != "192.0.2.2" ]; do sleep 0.1; i=$((i + 1)); done
+i=0; while kari_poll i 300 && [ "$(q_one www.c0001.test)" != "192.0.2.2" ]; do sleep 0.1; i=$((i + 1)); done
 [ "$(q_one www.c0001.test)" = "192.0.2.2" ] && pass "the server goes on answering" || fail "no answer after the stress"
 grep -q "fetch worker\|protocol error" "$LOG" && fail "the log mentions a worker or a protocol error: $(grep 'fetch worker\|protocol error' "$LOG" | head -2)" || pass "no worker or protocol error in the log"
 grep -q "AddressSanitizer\|runtime error:\|ThreadSanitizer" "$LOG" 2>/dev/null && fail "sanitizer report in the server log" || pass "no sanitizer report in the server log"

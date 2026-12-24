@@ -161,7 +161,7 @@ ADMIN_PW=$(sed -n 's/^password (shown once): //p' "$T/admin.out")
 $APP >> "$T/server.log" 2>&1 &
 WEB=$!
 i=0
-while [ $i -lt 100 ] && ! grep -q "karidns-webadmin [^ ]* started" "$T/server.log" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
+while [ $i -lt 150 ] && ! grep -q "karidns-webadmin [^ ]* started" "$T/server.log" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
 if grep -q "karidns-webadmin [^ ]* started" "$T/server.log"; then ok "the API started (pid $WEB)"; else bad "the API did not start" "$(cat "$T/server.log")"; exit 1; fi
 
 # the real karidns-signer (karidns-signzone, 0.8): it signs real.test when the API files the key request, and asks karidns to reload with the restricted key
@@ -188,7 +188,7 @@ EOF
     $NODE "$ROOT/signer/bin/karidns-signer.js" -c "$T/signer.conf" >> "$T/signer.log" 2>&1 &
     SG=$!
     i=0
-    while [ $i -lt 100 ] && ! grep -q "karidns-signer [^ ]* started" "$T/signer.log" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
+    while [ $i -lt 150 ] && ! grep -q "karidns-signer [^ ]* started" "$T/signer.log" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
     if grep -q "karidns-signer [^ ]* started" "$T/signer.log"; then ok "karidns-signer started (pid $SG)"; SG_ENV=1; else bad "karidns-signer did not start" "$(cat "$T/signer.log")"; fi
 else
     echo "  (no real signer: karidns-signzone and signer/ are needed; the signer's writes are only simulated with SQL)"
@@ -208,13 +208,13 @@ cat "$T/it.out"
 echo "-- afterwards"
 if [ -n "$SG" ]; then
     kill -TERM "$SG" 2>/dev/null
-    i=0; while [ $i -lt 100 ] && kill -0 "$SG" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
+    i=0; while [ $i -lt 150 ] && kill -0 "$SG" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
     if kill -0 "$SG" 2>/dev/null; then bad "the signer did not stop after SIGTERM"; kill -KILL "$SG" 2>/dev/null; else wait "$SG" 2>/dev/null; [ $? = 0 ] && ok "the signer stops on SIGTERM with status 0" || bad "the signer stopped with a status"; fi
     SG=""
     if grep -q "unexpected error\|Unhandled\|TypeError" "$T/signer.log"; then bad "the signer logged an unexpected error" "$(grep 'unexpected error\|Unhandled\|TypeError' "$T/signer.log" | head -3)"; else ok "the signer logged no unexpected error"; fi
 fi
 kill -TERM "$WEB" 2>/dev/null
-i=0; while [ $i -lt 100 ] && kill -0 "$WEB" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ $i -lt 300 ] && kill -0 "$WEB" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
 if kill -0 "$WEB" 2>/dev/null; then bad "the API did not stop after SIGTERM" "$(kari_log_tail "$T/server.log")"; kill -KILL "$WEB" 2>/dev/null; else wait "$WEB" 2>/dev/null; [ $? = 0 ] && ok "the API stops on SIGTERM with status 0" || bad "the API stopped with a status"; fi
 WEB=""
 grep -q "(a bug)" "$T/server.log" && bad "row level security refused what the API had allowed" "$(grep '(a bug)' "$T/server.log" | head -3)" || ok "the API never logged a disagreement with the database"

@@ -6,6 +6,7 @@
 // The work comes from three places: the state table (next_due <= now: the zones that are due), the key requests (polled), and the change log (a
 // signer zone that someone else changed is made due after a debounce; our own writes are skipped by their write id).  `workers` zones run at a time.
 
+import { clip } from '../../node/lib/run.js';
 import { Debounce, OwnWrites, nextDue, plausibleExpire, expireProblem, backoff, busyDelay, CHANGED_RETRIES } from './scheduler.js';
 import { zoneSettings, validate } from './config.js';
 
@@ -297,7 +298,10 @@ export class Daemon {
         const odd = expireProblem({ raw: out.minExpire, now, refresh: z.refresh, validity: z.validity });
         if (odd) log.warn(`${job.zone}: ${odd}`);
         for (const w of out.warnings ?? []) log.warn(`${job.zone}: ${w}`);
+        if (out.notice && db.noNotice) log.warn(`${job.zone}: the WebAdmin does not show the warning above: ${db.noNotice}`);
         if (out.request) await db.finishRequest(job.request.id, out.request.state, out.request.message, now);
+        // (last, and no failure of the run: it is shown only, the log has it)
+        try { await db.recordNotice(id, out.notice ?? null); } catch (e) { log.warn(`${job.zone}: last_warning could not be written: ${clip(e.message, 300)}`); }
         break;
       }
       case 'key-added':

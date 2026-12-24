@@ -118,7 +118,7 @@ PID=$!
 MPID=$!
 for p in $PORT $MPORT; do
     i=0
-    while [ $i -lt 100 ]; do
+    while kari_poll i 100; do
         "$DAG" $Z SOA @127.0.0.1 -p $p +short +time=1 +tries=1 +nohexdump 2>/dev/null | grep -q hostmaster && break
         sleep 0.2; i=$((i + 1))
     done
@@ -133,7 +133,7 @@ if command -v nsec3hash >/dev/null 2>&1; then
     APEX_N3=$(nsec3hash - 1 0 "$Z" 2>/dev/null | awk '{ print tolower($1) }')
     [ -n "$APEX_N3" ] && APEX_N3="$APEX_N3.$Z."
 else
-    APEX_N3=$("$DAG" $Z TYPE65280 @127.0.0.1 -p $PORT +dnssec +time=2 +tries=1 +nohexdump 2>/dev/null |
+    APEX_N3=$("$DAG" $Z TYPE65280 @127.0.0.1 -p $PORT +dnssec +time=10 +tries=1 +nohexdump 2>/dev/null |
         section AUTHORITY | awk '$4 == "NSEC3" { print tolower($1); exit }')
 fi
 echo "$OWNERS" | grep -qx "$APEX_N3" || fail "the NSEC3 owner name of the apex ($APEX_N3) is not in the zone"
@@ -143,7 +143,7 @@ echo "$OWNERS" | grep -qx "$APEX_N3" || fail "the NSEC3 owner name of the apex (
 # including the apex's, each with an RRSIG
 check_nx() {
     _l=$1; _q=$2; _p=$3; shift 3
-    _out=$(kari_dag_retry "$DAG" "$_q" "$@" @127.0.0.1 -p "$_p" +time=2 +tries=1 +nohexdump 2>&1)
+    _out=$(kari_dag_retry "$DAG" "$_q" "$@" @127.0.0.1 -p "$_p" +time=10 +tries=1 +nohexdump 2>&1)
     _ans=$(echo "$_out" | section ANSWER | grep -c .)
     _auth=$(echo "$_out" | section AUTHORITY)
     _soa=$(echo "$_auth" | awk '$4 == "SOA"' | grep -c .)
@@ -183,7 +183,7 @@ check_nx "NSEC3 at the last NSEC3 owner, DO=1" "$LAST" $PORT NSEC3 +dnssec
 # NOERROR, and the Answer section is exactly WANT-ANSWER RRs, all of type A
 check_mixed() {
     _l=$1; _t=$2; _want=$3; shift 3
-    _out=$(kari_dag_retry "$DAG" "$LAST" "$_t" "$@" @127.0.0.1 -p $MPORT +time=2 +tries=1 +nohexdump 2>&1)
+    _out=$(kari_dag_retry "$DAG" "$LAST" "$_t" "$@" @127.0.0.1 -p $MPORT +time=10 +tries=1 +nohexdump 2>&1)
     _ans=$(echo "$_out" | section ANSWER | grep -c .)
     _a=$(echo "$_out" | section ANSWER | awk '$4 == "A" && $5 == "192.0.2.77"' | grep -c .)
     if echo "$_out" | grep -q "status: NOERROR" && [ "$_ans" -eq "$_want" ] && [ "$_a" -eq "$_want" ]; then
@@ -199,13 +199,13 @@ check_mixed "RRSIG at an NSEC3 owner name that has an A RR (NODATA)" RRSIG 0 +dn
 check_mixed "A + MQTYPE NSEC3,RRSIG at an NSEC3 owner name that has an A RR" A 1 +dnssec +mqtype=NSEC3,RRSIG
 
 # Controls: an existing name keeps its answer; NSEC3 at it is NODATA (the NSEC3 matching www is the proof)
-out=$(kari_dag_retry "$DAG" www.$Z A @127.0.0.1 -p $PORT +dnssec +time=2 +tries=1 +nohexdump 2>&1)
+out=$(kari_dag_retry "$DAG" www.$Z A @127.0.0.1 -p $PORT +dnssec +time=10 +tries=1 +nohexdump 2>&1)
 if echo "$out" | grep -q "status: NOERROR" && echo "$out" | section ANSWER | awk '$4 == "A"' | grep -q 192.0.2.10; then
     pass "www A: NOERROR with the A RR"
 else
     fail "www A: expected NOERROR with 192.0.2.10"
 fi
-out=$(kari_dag_retry "$DAG" www.$Z NSEC3 @127.0.0.1 -p $PORT +dnssec +time=2 +tries=1 +nohexdump 2>&1)
+out=$(kari_dag_retry "$DAG" www.$Z NSEC3 @127.0.0.1 -p $PORT +dnssec +time=10 +tries=1 +nohexdump 2>&1)
 if echo "$out" | grep -q "status: NOERROR" && [ "$(echo "$out" | section ANSWER | grep -c .)" -eq 0 ] &&
    [ "$(echo "$out" | section AUTHORITY | awk '$4 == "NSEC3"' | grep -c .)" -eq 1 ]; then
     pass "www NSEC3: NODATA with the matching NSEC3"
@@ -226,7 +226,7 @@ covered_by() {
         if ((o < n && o < t && t < n) || (o >= n && (t > o || t < n))) print o }'
 }
 for o in $(awk '$4 == "NSEC3" { print tolower($1) }' "$TMP_DIR/$WZ.signed"); do
-    out=$(kari_dag_retry "$DAG" "$o" TXT @127.0.0.1 -p $PORT +dnssec +time=2 +tries=1 +nohexdump 2>&1)
+    out=$(kari_dag_retry "$DAG" "$o" TXT @127.0.0.1 -p $PORT +dnssec +time=10 +tries=1 +nohexdump 2>&1)
     ans=$(echo "$out" | section ANSWER)
     auth=$(echo "$out" | section AUTHORITY)
     ok=1
@@ -246,7 +246,7 @@ for o in $(awk '$4 == "NSEC3" { print tolower($1) }' "$TMP_DIR/$WZ.signed"); do
         echo "$out" | sed -n '/->>HEADER<<-/p;/^;; [A-Z]* SECTION:/,/^$/p' | sed 's/^/      /'
     fi
     for qt in NSEC3 A; do
-        out=$(kari_dag_retry "$DAG" "$o" $qt @127.0.0.1 -p $PORT +dnssec +time=2 +tries=1 +nohexdump 2>&1)
+        out=$(kari_dag_retry "$DAG" "$o" $qt @127.0.0.1 -p $PORT +dnssec +time=10 +tries=1 +nohexdump 2>&1)
         auth=$(echo "$out" | section AUTHORITY)
         if echo "$out" | grep -q "status: NOERROR" && [ "$(echo "$out" | section ANSWER | grep -c .)" -eq 0 ] &&
            echo "$auth" | awk '$4 == "SOA"' | grep -q . &&
@@ -272,13 +272,13 @@ EOF
     named -c "$TMP_DIR/named.conf" -g > "$TMP_DIR/named.log" 2>&1 &
     NPID=$!
     i=0
-    while [ $i -lt 50 ]; do
+    while kari_poll i 50; do
         "$DAG" $WZ SOA @127.0.0.1 -p $BPORT +short +time=1 +tries=1 +nohexdump 2>/dev/null | grep -q hostmaster && break
         sleep 0.2; i=$((i + 1))
     done
     # answer PORT QNAME QTYPE: status and the Answer RRs (RRSIG reduced to owner and type covered), sorted
     answer() {
-        _o=$(kari_dag_retry "$DAG" "$2" "$3" @127.0.0.1 -p "$1" +dnssec +time=2 +tries=1 +nohexdump 2>&1)
+        _o=$(kari_dag_retry "$DAG" "$2" "$3" @127.0.0.1 -p "$1" +dnssec +time=10 +tries=1 +nohexdump 2>&1)
         echo "$_o" | sed -n 's/.*status: \([A-Z]*\).*/\1/p'
         echo "$_o" | section ANSWER | awk '{ $1 = tolower($1); $2 = ""; if ($4 == "RRSIG") print $1, $4, $5; else print }' | sort
     }
@@ -302,7 +302,7 @@ else
 fi
 
 # RFC 5155 §7.2.8: AXFR still carries every NSEC3 RR and its RRSIG
-out=$("$DAG" $Z AXFR @127.0.0.1 -p $PORT +time=2 +tries=1 +nohexdump 2>&1)
+out=$("$DAG" $Z AXFR @127.0.0.1 -p $PORT +time=10 +tries=1 +nohexdump 2>&1)
 x_n3=$(echo "$out" | awk '$4 == "NSEC3" { print tolower($1) }' | sort)
 x_sig=$(echo "$out" | awk '$4 == "RRSIG" && $5 == "NSEC3"' | grep -c .)
 x_soa=$(echo "$out" | awk '$4 == "SOA"' | grep -c .)

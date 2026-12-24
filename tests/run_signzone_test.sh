@@ -17,16 +17,29 @@ TMP=$(mktemp -d /tmp/kz_cli.XXXXXX)
 trap 'rm -rf "$TMP"' EXIT
 FAILED=0
 pass() { echo "  PASS: $1"; }
-fail() { echo "  FAIL: $1"; FAILED=1; }
+# fail LABEL [FILE...]: the label, then what explains it, indented (one failure in the CI, where the files are gone with the VM, must be enough): the files named; without
+# them the last command that run() made, its status, its output and the zone it wrote
+fail() {
+    echo "  FAIL: $1"; FAILED=1; shift
+    if [ $# = 0 ]; then
+        echo "      last run: $LAST_CMD (exit $(cat "$LAST_OUT.rc" 2>/dev/null))"
+        set -- "$LAST_OUT" "$LAST_ZONE"
+    fi
+    for ff in "$@"; do
+        [ -n "$ff" ] || continue
+        if [ -f "$ff" ]; then echo "      --- $ff ($(wc -l < "$ff" | tr -d ' ') lines)"; head -60 "$ff" | cut -c1-200 | sed 's/^/      /'; else echo "      --- $ff: $(ls -ld "$ff" 2>&1)"; fi
+    done
+}
+LAST_CMD="none"; LAST_OUT=""; LAST_ZONE=""
 cd "$TMP" || exit 1
 
 # expect LABEL WANT_RC OUTFILE REGEX...: the status in OUTFILE.rc, the text of OUTFILE
 expect() {
     label=$1; want=$2; f=$3; shift 3
     rc=$(cat "$f.rc")
-    if [ "$rc" != "$want" ]; then fail "$label: exit status $rc, expected $want"; sed 's/^/      /' "$f" | head -8; return; fi
+    if [ "$rc" != "$want" ]; then fail "$label: exit status $rc, expected $want" "$f"; return; fi
     for re in "$@"; do
-        if ! grep -E -q -e "$re" "$f"; then fail "$label: missing '$re'"; sed 's/^/      /' "$f" | head -8; return; fi
+        if ! grep -E -q -e "$re" "$f"; then fail "$label: missing '$re'" "$f"; return; fi
     done
     pass "$label"
 }
@@ -35,12 +48,17 @@ expect() {
 flatten_outputs() {
     [ "$1" = "$SZ" ] && [ "$2" = sign ] || return 0
     prev=""
-    for a in "$@"; do
-        if [ "$prev" = "-f" ] && [ "$a" != "-" ] && [ -f "$a" ]; then perl "$HERE/signzone_flat.pl" "$a" > "$a.flat" && mv "$a.flat" "$a"; fi
-        prev=$a
+    for w in "$@"; do                                   # (not $a: the loops over the algorithms below use it)
+        if [ "$prev" = "-f" ] && [ "$w" != "-" ] && [ -f "$w" ]; then perl "$HERE/signzone_flat.pl" "$w" > "$w.flat" && mv "$w.flat" "$w"; fi
+        prev=$w
     done
 }
-run() { out=$1; shift; "$@" >"$out" 2>&1; rc=$?; echo $rc >"$out.rc"; [ $rc = 0 ] && flatten_outputs "$@"; return 0; }
+run() {
+    out=$1; shift
+    LAST_CMD="$*"; LAST_OUT=$out; LAST_ZONE=""
+    prev=""; for w in "$@"; do [ "$prev" = "-f" ] && [ "$w" != "-" ] && LAST_ZONE=$w; prev=$w; done
+    "$@" >"$out" 2>&1; rc=$?; echo $rc >"$out.rc"; [ $rc = 0 ] && flatten_outputs "$@"; return 0
+}
 
 cat > in.zone <<'EOF'
 $ORIGIN example.com.
@@ -109,9 +127,9 @@ mkdir kd
 run k10 "$SZ" keygen -a 13 --dir kd --ksk example.com
 stem=$(cat k10)
 expect "keygen --dir prints the stem" 0 k10 '^Kexample\.com\.\+013\+[0-9]{5}$'
-[ -f kd/$stem.key ] && [ -f kd/$stem.private ] && pass "keygen --dir writes .key and .private" || fail "keygen --dir files"
+[ -f kd/$stem.key ] && [ -f kd/$stem.private ] && pass "keygen --dir writes .key and .private" || fail "keygen --dir files: $(ls kd)"
 if [ "$(ls -l kd/$stem.private | cut -c1-10)" = "-rw-------" ]; then pass "the .private file is mode 0600"; else fail "the .private file mode: $(ls -l kd/$stem.private)"; fi
-grep -q " IN DNSKEY 257 3 13 " kd/$stem.key && pass "the .key file has the DNSKEY RR with flags 257" || fail ".key content"
+grep -q " IN DNSKEY 257 3 13 " kd/$stem.key && pass "the .key file has the DNSKEY RR with flags 257" || fail ".key content" kd/$stem.key
 run k11 "$SZ" keygen -a 13 --dir kd --ksk example.com;  expect "a second key with --dir makes another file" 0 k11 '^Kexample'
 run k14 "$SZ" keygen -a 13 --dir /nonexistent/dir example.com; expect "keygen --dir that does not exist" 1 k14 'No such file'
 # --avoid: an almost complete list of the key tags of algorithm 15: the tool makes new keys (at most 64 tries) and either finds one outside the list or says so
@@ -149,7 +167,7 @@ grep -q '^Publish: ' kgd/$stem.private && grep -q '^Delete: ' kgd/$stem.private 
 run kg2 "$SZ" keygen -K kgd -S $stem -i 5d example.com
 stem2=$(cat kg2)
 expect "keygen -S: a successor key" 0 kg2 '^Kexample\.com\.\+013\+[0-9]{5}$'
-grep -q "^Successor: $(echo $stem2 | sed 's/.*+0*//')\$" kgd/$stem.private && grep -q "^Predecessor: $(echo $stem | sed 's/.*+0*//')\$" kgd/$stem2.private && pass "keygen -S: the key before names the successor and the other way round" || fail "keygen -S: Predecessor / Successor"
+grep -q "^Successor: $(echo $stem2 | sed 's/.*+0*//')\$" kgd/$stem.private && grep -q "^Predecessor: $(echo $stem | sed 's/.*+0*//')\$" kgd/$stem2.private && pass "keygen -S: the key before names the successor and the other way round" || fail "keygen -S: Predecessor / Successor of $stem and $stem2" kgd/$stem.private kgd/$stem2.private
 run kg3 "$SZ" keygen -K kgd -S $stem -i 90d example.com; expect "keygen -S: the prepublication is longer than the key lives" 1 kg3 'becomes inactive|has a successor already'
 run kg5 "$SZ" keygen -K kgd -S nokey example.com; expect "keygen -S of a key that is not there" 1 kg5 'Invalid keyfile nokey'
 run kg4 "$SZ" keygen -a 13 -S $stem -K kgd example.com; expect "keygen -S with -a" 1 kg4 '-S and -a cannot be used together'
@@ -167,7 +185,7 @@ run i2 "$SZ" key import kd/T$ksk.private kd/$ksk.key
 expect "key import drops the timing lines and lists them" 0 i2 'timing lines are not kept' 'Created: 20261220004120' 'Activate: 20261220004120'
 grep -q '^Created' i2 && grep -v '^Created\|^Publish\|^Activate\|timing lines' i2 | grep -q 'Private-key-format' && pass "the key text is on standard output without them" || fail "key import output"
 "$SZ" key import kd/T$ksk.private kd/$ksk.key 2>/dev/null >i2.out
-if [ "$(grep -c 'Created\|Publish\|Activate' i2.out)" = 0 ]; then pass "no timing line in the content"; else fail "timing lines in the content"; fi
+if [ "$(grep -c 'Created\|Publish\|Activate' i2.out)" = 0 ]; then pass "no timing line in the content"; else fail "timing lines in the content" i2.out; fi
 run i3 "$SZ" key import --json kd/$ksk.private kd/$ksk.key
 expect "key import --json" 0 i3 '"algorithm":13,"tag":[0-9]+,"flags":257,"zone":"example\.com\.","content":"Private-key-format'
 run i4 "$SZ" key import kd/$ksk.private;  expect "key import without .key warns and takes flags 257" 0 i4 'no .key file'
@@ -183,8 +201,8 @@ run i9 "$SZ" key import sha1.private;     expect "key import: RSA/SHA-1 is refus
 mkdir ex
 run e1 "$SZ" key export --flags 257 --dir ex example.com content.ksk
 expect "key export writes the BIND files" 0 e1 "^Kexample[.]com[.][+]013[+][0-9]{5}$"
-cmp -s ex/$ksk.private ksk.priv.orig && pass "the exported .private equals the one that was made" || fail "export differs from the original"
-grep -q " IN DNSKEY 257 3 13 " ex/$ksk.key && pass "the exported .key has flags 257" || fail "exported .key"
+cmp -s ex/$ksk.private ksk.priv.orig && pass "the exported .private equals the one that was made" || fail "export differs from the original" ksk.priv.orig ex/$ksk.private
+grep -q " IN DNSKEY 257 3 13 " ex/$ksk.key && pass "the exported .key has flags 257" || fail "exported .key" ex/$ksk.key
 run e2 "$SZ" key export --flags 257 --dir ex example.com content.ksk; expect "key export does not overwrite" 1 e2 'File exists'
 run e3 "$SZ" key export --flags 256 --json --dir ex2 example.com content.ksk; expect "key export into a missing directory" 1 e3 'No such file'
 mkdir ex2
@@ -305,7 +323,7 @@ grep -q 'DNSKEY is not signed (keys offline or inactive?)' s18 && [ ! -s o18.zon
 grep -v DNSKEY in.zone > nodk.zone
 run s18b "$SZ" sign -o example.com -f o18b.zone nodk.zone; expect "sign without keys and without a DNSKEY RRset" 1 s18b 'No signing keys specified or found'
 run s19 "$SZ" sign -z -o example.com -f - in.zone kd/$ksk; expect "sign: -f - writes the zone to standard output, the report goes to standard error" 0 s19 '^example.com.[[:space:]]+[0-9]+ IN SOA' 'Zone fully signed'
-"$SZ" sign -z -o example.com -f - in.zone kd/$ksk 2>/dev/null | grep -q ' IN RRSIG' && pass "-f -: standard output is the zone" || fail "-f -: no zone on standard output"
+"$SZ" sign -z -o example.com -f - in.zone kd/$ksk 2>/dev/null | grep -q ' IN RRSIG' && pass "-f -: standard output is the zone" || fail "-f -: no zone on standard output" s19
 run s20 "$SZ" sign -z -o example.com -f o20.zone /nonexistent kd/$ksk; expect "sign: no such input" 1 s20 'No such file'
 run s21 "$SZ" sign -z -o example.com -f /nonexistent/dir/out in.zone kd/$ksk; expect "sign: the output cannot be made (BIND: isc_result text)" 1 s21 'fatal: failed to open temporary output file: file not found$'
 run s22 "$SZ" sign -z -o example.com -f o22.zone in.zone /nonexistent; expect "sign: no such key file" 1 s22 'cannot load dnskey /nonexistent: file not found'
@@ -451,7 +469,7 @@ mkdir kd2
 run rt1 "$SZ" sign -z --now $NOW -o example.com -f ort1.zone in3.zone kd/$ksk kd/$zsk kd2/$old; expect "retained: signed with a third key" 0 rt1 'Zone fully signed'
 oldtag=$(echo $old | sed 's/.*+0*//')
 grep -v " IN DNSKEY 256 3 13 $(grep -v '^;' kd2/$old.key | sed 's/^.*DNSKEY 256 3 13 //' | tr -d ' ')\$" ort1.zone > ort1b.zone
-[ "$(grep -c " $oldtag example.com\. " ort1b.zone)" -gt 5 ] && pass "the third key's signatures are in the zone" || fail "no signatures of the third key"
+[ "$(grep -c " $oldtag example.com\. " ort1b.zone)" -gt 5 ] && pass "the third key's signatures are in the zone" || fail "no signatures of the third key (key tag $oldtag)" ort1b.zone
 run rt2 "$SZ" sign -z -K kd2 --now $NOW -o example.com -f ort2.zone ort1b.zone $PWD/kd/$ksk $PWD/kd/$zsk
 grep -q " $oldtag example.com\. " ort2.zone && pass "a key file of the key directory: the signatures of the key are kept" || fail "retained: key file, signatures kept"
 run rt3 "$SZ" sign -z -R -K kd2 --now $NOW -o example.com -f ort3.zone ort1b.zone $PWD/kd/$ksk $PWD/kd/$zsk
@@ -477,19 +495,19 @@ echo "[TEST] the zone text: BIND's layout, -O text / -O full, -D, the header"
 run fm1 "$SZ" sign -x --now $NOW -o example.com -f ofm1.zone in.zone kd/$ksk kd/$zsk
 # (the sign calls above flatten their output: the layout is looked at in a file that run() has not flattened)
 "$SZ" sign -x --now $NOW -o example.com -f ofm2.zone in.zone kd/$ksk kd/$zsk >/dev/null 2>&1
-head -1 ofm2.zone | grep -q -E '^; File written on [A-Z][a-z]{2} [A-Z][a-z]{2} [ 0-9][0-9] [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4}$' && head -2 ofm2.zone | tail -1 | grep -q '^; karidns-signzone version ' && pass "the first lines are the time and the program (BIND print_time(), print_version())" || fail "the header of the zone file"
-grep -q "^example.com.	*3600	IN SOA	ns1.example.com. hostmaster.example.com. ($" ofm2.zone && grep -q "^					5          ; serial$" ofm2.zone && grep -q "^					7200       ; refresh (2 hours)$" ofm2.zone && pass "-O text (the default): the SOA over several lines with the comments of BIND" || fail "SOA layout"
-grep -q "^			3600	DNSKEY	257 3 13 ($" ofm2.zone && grep -q "^					) ; KSK; alg = ECDSAP256SHA256 ; key id = $(echo $ksk | sed 's/.*+0*//')$" ofm2.zone && pass "-O text: the DNSKEY RRs with the comment of BIND" || fail "DNSKEY layout"
+head -1 ofm2.zone | grep -q -E '^; File written on [A-Z][a-z]{2} [A-Z][a-z]{2} [ 0-9][0-9] [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4}$' && head -2 ofm2.zone | tail -1 | grep -q '^; karidns-signzone version ' && pass "the first lines are the time and the program (BIND print_time(), print_version())" || fail "the header of the zone file" ofm2.zone
+grep -q "^example.com.	*3600	IN SOA	ns1.example.com. hostmaster.example.com. ($" ofm2.zone && grep -q "^					5          ; serial$" ofm2.zone && grep -q "^					7200       ; refresh (2 hours)$" ofm2.zone && pass "-O text (the default): the SOA over several lines with the comments of BIND" || fail "SOA layout" ofm2.zone
+grep -q "^			3600	DNSKEY	257 3 13 ($" ofm2.zone && grep -q "^					) ; KSK; alg = ECDSAP256SHA256 ; key id = $(echo $ksk | sed 's/.*+0*//')$" ofm2.zone && pass "-O text: the DNSKEY RRs with the comment of BIND" || fail "DNSKEY layout ($ksk)" ofm2.zone
 "$SZ" sign -x -O full --now $NOW -o example.com -f ofm3.zone in.zone kd/$ksk kd/$zsk >/dev/null 2>&1
-grep -c . ofm3.zone > /dev/null; [ "$(grep -c ' IN SOA' ofm3.zone)" = 1 ] && [ "$(grep -c '^; resign=' ofm3.zone)" -gt 5 ] && ! grep -q '(' ofm3.zone && pass "-O full: one line per record, a \"; resign=\" line after the RRSIG RRs" || fail "-O full layout"
+grep -c . ofm3.zone > /dev/null; [ "$(grep -c ' IN SOA' ofm3.zone)" = 1 ] && [ "$(grep -c '^; resign=' ofm3.zone)" -gt 5 ] && ! grep -q '(' ofm3.zone && pass "-O full: one line per record, a \"; resign=\" line after the RRSIG RRs" || fail "-O full layout" ofm3.zone
 run fm4 "$SZ" sign -O raw -o example.com -f ofm4.zone in.zone kd/$ksk kd/$zsk; expect "-O raw is refused" 1 fm4 'unknown file format: raw'
 "$SZ" sign -x -D --now $NOW -o example.com -f ofm5.zone in.zone kd/$ksk kd/$zsk >/dev/null 2>&1
-[ "$(perl "$HERE/signzone_flat.pl" ofm5.zone | awk '{print $4}' | sort -u | tr '\n' ' ')" = "NSEC RRSIG " ] && pass "-D: only the DNSSEC records (RRSIG, NSEC), not the zone" || fail "-D content"
+[ "$(perl "$HERE/signzone_flat.pl" ofm5.zone | awk '{print $4}' | sort -u | tr '\n' ' ')" = "NSEC RRSIG " ] && pass "-D: only the DNSSEC records (RRSIG, NSEC), not the zone" || fail "-D content" ofm5.zone
 # -D with --zonemd: the ZONEMD RR is one the signer makes (as the NSEC RRs), so it is in the output: the zone and the output together (the use of -D, $INCLUDEd) verify with the ZONEMD checked
 grep -v '^www 200' in.zone > in5z.zone                     # (one TTL for the RRset: the signer would set it, and the digest is of the zone it made)
 "$SZ" sign -x -D --zonemd sha384 --now $NOW -o example.com -f ofm5z.zone in5z.zone kd/$ksk kd/$zsk >/dev/null 2>&1
 { cat in5z.zone; printf '$INCLUDE %s/ofm5z.zone\n' "$PWD"; } > ofm5zc.zone
-grep -q ' ZONEMD ' ofm5z.zone && pass "-D --zonemd: the ZONEMD RR is in the output" || fail "-D --zonemd: no ZONEMD RR in the output"
+grep -q ' ZONEMD ' ofm5z.zone && pass "-D --zonemd: the ZONEMD RR is in the output" || fail "-D --zonemd: no ZONEMD RR in the output" ofm5z.zone
 run fm5v "$SZ" verify --strict --now $NOW -o example.com ofm5zc.zone; expect "-D --zonemd: the zone and the output together verify --strict (the digest included)" 0 fm5v 'Zone fully signed|The zone is'
 run fm6 "$SZ" sign -D -N increment -o example.com -f ofm6.zone in.zone kd/$ksk kd/$zsk; expect "-D with -N" 1 fm6 'option -D can only be used with "-N keep"'
 run fm7 "$SZ" sign -D -M 1000 -o example.com -f ofm7.zone in.zone kd/$ksk kd/$zsk;       expect "-D with -M" 1 fm7 'option -D cannot be used with -M'
@@ -515,7 +533,7 @@ printf '$INCLUDE inc/loop.zone\n' > inc/loop.zone
 run ic3 "$SZ" sign -x --now $NOW -o example.com -f oic3.zone inc/main3.zone kd/$ksk kd/$zsk; expect "sign: an \$INCLUDE that includes itself" 1 ic3 'nesting too deep|Circular'
 if command -v dnssec-signzone >/dev/null 2>&1; then
     dnssec-signzone -q -x -o example.com -f bic1.zone -K kd -j 0 inc/main.zone $ksk $zsk >/dev/null 2>&1
-    [ "$(perl "$HERE/signzone_flat.pl" bic1.zone | grep -v ' RRSIG ' | grep -v ' NSEC ' | sort | cksum)" = "$(perl "$HERE/signzone_flat.pl" oic1.zone | grep -v ' RRSIG ' | grep -v ' NSEC ' | sort | cksum)" ] && pass "the zone with its includes is the zone BIND makes" || fail "\$INCLUDE: differs from BIND"
+    [ "$(perl "$HERE/signzone_flat.pl" bic1.zone | grep -v ' RRSIG ' | grep -v ' NSEC ' | sort | cksum)" = "$(perl "$HERE/signzone_flat.pl" oic1.zone | grep -v ' RRSIG ' | grep -v ' NSEC ' | sort | cksum)" ] && pass "the zone with its includes is the zone BIND makes" || fail "\$INCLUDE: differs from BIND" bic1.zone oic1.zone
 fi
 
 echo "[TEST] smart signing: -S, -G, the key repository (BIND dnssec-signzone -S)"
@@ -585,12 +603,21 @@ if [ "${MLDSA:-0}" = 1 ]; then
     run al "$SZ" sign -z --now $NOW -o example.com -f oal18.zone inal18.zone kd/$k
     expect "sign with algorithm 18 (ML-DSA-44)" 0 al 'Zone fully signed'
     grep -q ' IN DNSKEY 257 3 18 ' oal18.zone && pass "the DNSKEY has algorithm 18" || fail "DNSKEY 18"
-    "$SZ" sign -z --now $NOW -o example.com -f oal18b.zone inal18.zone kd/$k >/dev/null 2>&1
-    # hedged signatures differ from run to run (G1-D9), --deterministic repeats
-    "$SZ" sign -z --deterministic --now $NOW -q -o example.com -f d1.zone inal18.zone kd/$k 2>/dev/null
-    "$SZ" sign -z --deterministic --now $NOW -q -o example.com -f d2.zone inal18.zone kd/$k 2>/dev/null
-    cmp -s d1.zone d2.zone && pass "--deterministic: the same zone twice" || fail "--deterministic differs"
-    cmp -s oal18.zone oal18b.zone && fail "hedged ML-DSA signatures were the same twice" || pass "hedged ML-DSA signatures differ between runs"
+    # hedged signatures differ from run to run (G1-D9), --deterministic repeats.  The first line of a zone file is the time it was written (the clock, as in BIND, not --now), so
+    # two runs can differ there: it is left out of the comparison, and the runs are put into two different seconds, so that a comparison of the whole files always fails
+    zone_sigs() { perl "$HERE/signzone_flat.pl" "$1" | grep ' IN RRSIG '; }
+    next_second() { s0=$(date +%s); w=0; while [ "$(date +%s)" = "$s0" ] && [ $w -lt 100 ]; do sleep 0.05; w=$((w + 1)); done; }
+    for d in d1 d2; do
+        "$SZ" sign -z --deterministic --now $NOW -q -o example.com -f $d.zone inal18.zone kd/$k > $d.log 2>&1 || fail "--deterministic: $d.zone is not signed" $d.log
+        [ $d = d2 ] || next_second
+        head -1 $d.zone | grep -q '^; File written on ' || fail "--deterministic: the first line of $d.zone is not the time" $d.zone
+        sed 1d $d.zone > $d.body
+    done
+    if [ -s d1.body ] && cmp -s d1.body d2.body; then pass "--deterministic: the same zone twice (without the time in the first line)"; else diff d1.zone d2.zone > d12.diff; fail "--deterministic differs" d12.diff; fi
+    # (the signatures only: the first line and the layout differ anyway)
+    run al2 "$SZ" sign -z --now $NOW -o example.com -f oal18b.zone inal18.zone kd/$k
+    zone_sigs oal18.zone > hedged1; zone_sigs oal18b.zone > hedged2
+    if [ -s hedged1 ] && [ "$(wc -l < hedged1)" -eq "$(wc -l < hedged2)" ] && [ "$(sort hedged1 hedged2 | uniq -d | wc -l)" -eq 0 ]; then pass "hedged ML-DSA signatures differ between runs"; else fail "hedged ML-DSA signatures: some were the same twice, or none were made" hedged1 hedged2; fi
 else
     echo "  SKIP: algorithm 18 (this OpenSSL has no ML-DSA-44)"
     "$SZ" keygen -a 15 --ksk --dir kd example.com > ka 2>&1; k=$(cat ka)
@@ -604,13 +631,13 @@ OKOPT="-x --now $NOW -q"; OKKEYS="kd/$ksk kd/$zsk"
 cp prev.zone keep.zone
 run h1 "$SZ" sign $BADOPT -o example.com -f keep.zone in.zone $BADKEYS
 expect "sign: a zone that does not verify" 1 h1 'Zone verification failed \(failure\)' 'inception is in the future'
-cmp -s keep.zone prev.zone && pass "the output that was there is untouched (H2)" || fail "the old output was changed by a failed run"
-[ ! -e keep.zone.failed ] && [ -z "$(ls -a | grep '^\.kzsign-.*\.tmp$')" ] && pass "a zone that does not verify leaves no .failed and no temporary file (BIND removes the temporary file)" || fail "files left after a failed run"
+cmp -s keep.zone prev.zone && pass "the output that was there is untouched (H2)" || fail "the old output was changed by a failed run" keep.zone prev.zone
+[ ! -e keep.zone.failed ] && [ -z "$(ls -a | grep '^\.kzsign-.*\.tmp$')" ] && pass "a zone that does not verify leaves no .failed and no temporary file (BIND removes the temporary file)" || fail "files left after a failed run: $(ls -a | grep -e '^\.kzsign' -e '\.failed$' | tr '\n' ' ')"
 # the same file as input and output: a failed run leaves it as it was, a good run replaces it
 cp in.zone same.zone
 run h2 "$SZ" sign $BADOPT -o example.com -f same.zone same.zone $BADKEYS
 expect "sign z f f: a zone that does not verify" 1 h2 'Zone verification failed'
-cmp -s same.zone in.zone && pass "input = output: the file is untouched after a failed run" || fail "input = output: the file was changed"
+cmp -s same.zone in.zone && pass "input = output: the file is untouched after a failed run" || fail "input = output: the file was changed" same.zone in.zone
 cp in.zone same2.zone
 run h3 "$SZ" sign -x --now $NOW -o example.com -f same2.zone same2.zone kd/$ksk kd/$zsk
 expect "sign z f f: a good run" 0 h3 'Zone fully signed'
@@ -619,7 +646,7 @@ grep -q ' IN RRSIG ' same2.zone && "$SZ" verify --now $NOW -o example.com same2.
 cp prev.zone keep2.zone
 run h4 "$SZ" sign $OKOPT -o example.com -f keep2.zone nosoa.zone $OKKEYS
 expect "sign: a zone without SOA keeps the old output" 1 h4 'no SOA'
-cmp -s keep2.zone prev.zone && pass "the old output is untouched after an engine error" || fail "engine error changed the output"
+cmp -s keep2.zone prev.zone && pass "the old output is untouched after an engine error" || fail "engine error changed the output" keep2.zone prev.zone
 [ -z "$(ls -a | grep kzsign)" ] && pass "no temporary file is left behind" || { fail "a temporary file is left: $(ls -a | grep kzsign)"; }
 # a symbolic link as the output is replaced, what it points to is not touched (H2: the temporary file is made with O_NOFOLLOW and renamed over the link)
 echo victim > victim.txt
@@ -734,10 +761,12 @@ if command -v dnssec-dsfromkey >/dev/null 2>&1; then
     cmp -s b2 o2 && pass "dsfromkey -A equals dnssec-dsfromkey -A -f" || { fail "dsfromkey -A differs from BIND"; cat b2 o2; }
 fi
 
-# JSON stays valid UTF-8: a byte >= 0x80 in a string is written as \u00XX
-z=$(printf 'caf\351.test')
+# JSON stays valid UTF-8 (RFC 8259 8.1): a byte that is none is U+FFFD, a name in UTF-8 stays as it is
+z=$(printf 'caf\351.test'); u=$(printf 'caf\303\251.test')
 run j1 "$SZ" keygen -a 13 --json --dir kd "$z"
-if [ "$(cat j1.rc)" = 0 ] && grep -q '\\u00e9' j1 && perl -e 'open F, "<", "j1" or exit 1; local $/; my $s = <F>; exit($s =~ /[^\x00-\x7f]/ ? 1 : 0)'; then pass "json: a byte >= 0x80 is escaped (\\u00e9)"; else fail "json: $(cat j1)"; fi
+[ "$(cat j1.rc)" = 0 ] && grep -q "\"stem\":\"Kcaf$(printf '\357\277\275').test.+013+" j1 && pass "json: a byte that is no UTF-8 is U+FFFD" || fail "json: $(cat j1)"
+run j3 "$SZ" keygen -a 13 --json --dir kd "$u"
+[ "$(cat j3.rc)" = 0 ] && grep -q "\"stem\":\"K$u.+013+" j3 && pass "json: UTF-8 stays" || fail "json: $(cat j3)"
 run j2 "$SZ" --help; expect "--help lists selftest-sandbox" 0 j2 'selftest-sandbox' 'dsfromkey \[-2\|-a ALG\]'
 
 echo "[TEST] the sandbox"

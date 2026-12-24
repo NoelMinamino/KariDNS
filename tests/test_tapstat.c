@@ -681,6 +681,21 @@ static void test_tables(void) {
     tapstat_free(s);
 }
 
+/* a zone given with escapes takes the queries below it, and a name with an octet that is no UTF-8 stays ASCII in the JSON line (RFC 8259 8.1) */
+static void test_escaped_names(void) {
+    uint8_t fr[4096];
+    tapstat_t *s = mk(10, 0, 2);
+    assert(tapstat_add_zone(s, "caf\\233.example.test") && tapstat_zone_count(s) == 1);
+    size_t fl = frame_for(fr, 2, A4, 4, "w\"w\\\1.caf\351.example.test.", 1, 0, NULL, 0);
+    tapstat_frame(s, fr, fl);
+    char *txt = render(s, TAPSTAT_JSON);
+    assert(strstr(txt, "\"key\":\"caf\\\\233.example.test.\",\"count\":1"));
+    assert(strstr(txt, "\"key\":\"w\\\"w\\\\\\\\\\\\001.caf\\\\233.example.test.\",\"count\":1"));
+    for (const char *p = txt; *p; p++) assert((unsigned char)*p < 0x80);
+    free(txt);
+    tapstat_free(s);
+}
+
 static void test_names(void) {
     char b[32];
     assert(strcmp(tapstat_qtype_name(1, b, sizeof(b)), "A") == 0);
@@ -696,6 +711,10 @@ static void test_names(void) {
     assert(tapstat_name_to_wire("a.b.", w, &l) && l == 5);
     assert(!tapstat_name_to_wire(NULL, w, &l));
     assert(!tapstat_name_to_wire(".a", w, &l));
+    /* 0.8 R5: the escapes of RFC 1035 5.1, as the summaries print a name (a backslash was an octet of the label) */
+    assert(tapstat_name_to_wire("A\\.b.test", w, &l) && l == 10 && memcmp(w, "\3a.b\4test", 10) == 0);
+    assert(tapstat_name_to_wire("a\\\\\\255\\066.test.", w, &l) && l == 11 && memcmp(w, "\4a\\\377b\4test", 11) == 0);
+    assert(!tapstat_name_to_wire("a\\256", w, &l) && !tapstat_name_to_wire("a\\", w, &l) && !tapstat_name_to_wire("", w, &l) && !tapstat_name_to_wire("..", w, &l));
     char long_name[300];
     memset(long_name, 'a', sizeof(long_name));
     for (int i = 50; i < 290; i += 50) long_name[i] = '.';
@@ -761,6 +780,7 @@ int main(void) {
     test_tables();
     test_space_saving();
     test_names();
+    test_escaped_names();
     test_buckets();
     printf("test_tapstat: all passed\n");
     return 0;

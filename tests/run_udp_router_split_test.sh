@@ -116,8 +116,8 @@ start_server() {
     "$KARIDNS" -f "$T/karidns.conf" > "$LOG" 2>&1 &
     SERVER_PID=$!
     i=0
-    while [ $i -lt 100 ]; do
-        ctl ipcstats >/dev/null 2>&1 && break
+    while kari_poll i 100; do
+        ctl -t 5 ipcstats >/dev/null 2>&1 && break
         kill -0 "$SERVER_PID" 2>/dev/null || break
         sleep 0.2
         i=$((i + 1))
@@ -125,7 +125,7 @@ start_server() {
     kari_wait_answer "$DAG" "$PORT" example.test 20
 }
 
-ipcv() { ctl ipcstats 2>/dev/null | sed -n "s/^$1=//p" | head -1; }   # ipcv ipc.dropped.total / ipcv ipcrouter.2.queries
+ipcv() { ctl -t 5 ipcstats 2>/dev/null | sed -n "s/^$1=//p" | head -1; }   # ipcv ipc.dropped.total / ipcv ipcrouter.2.queries
 routed_sum() { s=0; for r in 0 1 2 3; do s=$((s + $(ipcv ipcrouter.$r.queries))); done; echo "$s"; }
 wrecv_sum() { s=0; for w in 0 1 2 3; do v=$(ipcv ipcworker.$w.queries); s=$((s + ${v:-0})); done; echo "$s"; }   # (udp-receive backend: the workers' own sockets)
 kv() { echo "$1" | tr ' ' '\012' | sed -n "s/^$2=//p" | head -1; }   # kv "sent=3 received=2" received
@@ -178,9 +178,9 @@ one_server() {
     load "$lbl: 64 source ports" 20000 64 256 16 0
     # (the counters are read until they reach the 20000 or 10 s are up: a router or a worker that is late on a loaded host is waited for)
     if [ "$MODE" = "backend" ]; then
-        i=0; while [ $i -lt 50 ] && [ "$(($(wrecv_sum) - wsum0))" -lt $((20000 - LOST_Q)) ]; do sleep 0.2; i=$((i + 1)); done
+        i=0; while kari_poll i 150 && [ "$(($(wrecv_sum) - wsum0))" -lt $((20000 - LOST_Q)) ]; do sleep 0.2; i=$((i + 1)); done
     else
-        i=0; while [ $i -lt 50 ] && [ "$(($(routed_sum) - sum0))" -lt $((20000 - LOST_Q)) ]; do sleep 0.2; i=$((i + 1)); done
+        i=0; while kari_poll i 150 && [ "$(($(routed_sum) - sum0))" -lt $((20000 - LOST_Q)) ]; do sleep 0.2; i=$((i + 1)); done
     fi
     sum1=$(routed_sum); wsum1=$(wrecv_sum); drop1=$(ipcv ipc.dropped.total)
     if [ "$LAST_SOCKS" = "64" ]; then ok "$lbl: every socket was answered"; else bad "$lbl: $LAST_SOCKS of 64 sockets were answered"; fi
@@ -206,7 +206,7 @@ one_server() {
     load "$lbl: bursts of 33" 3300 33 33 33 0
 }
 
-q() { _ip=$1; _n=$2; "$DAG" "@$_ip" -p "$PORT" "$_n" A +nohexdump +time=2 +tries=1 2>&1; }
+q() { _ip=$1; _n=$2; "$DAG" "@$_ip" -p "$PORT" "$_n" A +nohexdump +time=10 +tries=1 2>&1; }
 answered() { if echo "$2" | grep -q "status: NOERROR" && echo "$2" | grep -Eq "$3"; then ok "$1"; else bad "$1: want NOERROR and /$3/" "$2"; fi; }
 refused() { if echo "$2" | grep -q "status: REFUSED"; then ok "$1"; else bad "$1: want REFUSED" "$2"; fi; }
 

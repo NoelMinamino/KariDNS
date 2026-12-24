@@ -105,7 +105,7 @@ chmod 644 "$TMP_DIR/karidns.conf"
 "$KARIDNS" -f "$TMP_DIR/karidns.conf" > "$TMP_DIR/karidns.log" 2>&1 &
 SERVER_PID=$!
 i=0
-while [ $i -lt 30 ]; do
+while kari_poll i 30; do
     "$DAG" @127.0.0.1 -p "$PORT" acl.example SOA +short +nohexdump 2>/dev/null | grep -q ns1 && break
     sleep 0.2; i=$((i + 1))
 done

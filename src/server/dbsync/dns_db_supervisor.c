@@ -451,7 +451,7 @@ bool db_sup_spawn(db_sup_t *s) {
   char err[300];
   int loader_fd = -1, backend_fd = -1, loader_fetch_fd = -1, backend_fetch_fd = -1;
   if (!check_loader_path(s->path, err, sizeof(err))) {
-    syslog(LOG_ERR, "[Manager] %s", err);
+    syslog(LOG_ERR, "[Manager] (db.loader.unusable) %s", err);
     schedule_restart(s, now);
     return false;
   }
@@ -463,13 +463,13 @@ bool db_sup_spawn(db_sup_t *s) {
   } else {
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) {
-      syslog(LOG_ERR, "[Manager] Cannot create the loader stream socketpair: %m");
+      syslog(LOG_ERR, "[Manager] (db.loader.unusable) Cannot create the loader stream socketpair: %m");
       schedule_restart(s, now);
       return false;
     }
     int fl = fcntl(sv[1], F_GETFL, 0);
     if (fl < 0 || fcntl(sv[1], F_SETFL, fl | O_NONBLOCK) != 0) {
-      syslog(LOG_ERR, "[Manager] Cannot set the loader stream non-blocking: %m");
+      syslog(LOG_ERR, "[Manager] (db.loader.unusable) Cannot set the loader stream non-blocking: %m");
       close(sv[0]);
       close(sv[1]);
       schedule_restart(s, now);
@@ -524,7 +524,7 @@ bool db_sup_spawn(db_sup_t *s) {
   sigprocmask(SIG_SETMASK, &fork_orig, NULL);
   errno = fork_errno;
   if (pid < 0) {
-    syslog(LOG_ERR, "[Manager] fork for the database loader failed: %m");
+    syslog(LOG_ERR, "[Manager] (db.loader.unusable) fork for the database loader failed: %m");
     close(loader_fd);
     if (log_rfd >= 0) {
       close(log_rfd);
@@ -551,7 +551,7 @@ bool db_sup_spawn(db_sup_t *s) {
      * is the second descriptor of the same message. */
     int fds[2] = { backend_fd, backend_fetch_fd };
     if (!send_fds(s->ctrl_fd, fds, backend_fetch_fd >= 0 ? 2 : 1)) {
-      syslog(LOG_ERR, "[Manager] Cannot pass the loader stream to the Backend: %m; the loader is stopped (its streams lead nowhere)");
+      syslog(LOG_ERR, "[Manager] (db.loader.unusable) Cannot pass the loader stream to the Backend: %m; the loader is stopped (its streams lead nowhere)");
       kill(pid, SIGKILL);        /* (it is reaped as any exit of the loader: db_sup_child_exited() schedules the next try) */
       handed = false;
     }
@@ -576,10 +576,11 @@ bool db_sup_child_exited(db_sup_t *s, pid_t pid, int status) {
   int64_t now = dns_mono_ms();
   db_sup_log_finish(s);                  /* the rest of its messages first */
   if (WIFEXITED(status))
-    syslog(WEXITSTATUS(status) == 0 ? LOG_NOTICE : LOG_ERR, "[Manager] Database loader (pid %d) exited (status=%d)",
+    syslog(WEXITSTATUS(status) == 0 ? LOG_NOTICE : LOG_ERR,
+           WEXITSTATUS(status) == 0 ? "[Manager] Database loader (pid %d) exited (status=%d)" : "[Manager] (db.loader.stopped) Database loader (pid %d) exited (status=%d)",
            (int)pid, WEXITSTATUS(status));
   else if (WIFSIGNALED(status))
-    syslog(LOG_ERR, "[Manager] Database loader (pid %d) killed by signal %d", (int)pid, WTERMSIG(status));
+    syslog(LOG_ERR, "[Manager] (db.loader.stopped) Database loader (pid %d) killed by signal %d", (int)pid, WTERMSIG(status));
   s->pid = 0;
   /* 0.7 M3, debug 1: why the next start waits as long as it does */
   logev_post(LOGC_DATABASE, 1, NULL, 0, "[Manager] Database loader (pid %d) ran %lld ms: %s; the next start waits %u s", (int)pid, (long long)(now - s->started_ms),

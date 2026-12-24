@@ -23,6 +23,7 @@ sqlite3 0444 ${PREFIX}/share/karidns/db/karidns_ext.sqlite3.sql db/karidns_ext.s
 sqlite3 0444 ${PREFIX}/share/karidns/db/karidns_ext_v1_to_v2.sqlite3.sql db/karidns_ext_v1_to_v2.sqlite3.sql
 sqlite3 0444 ${PREFIX}/share/karidns/db/karidns_ext_signed_generation.sqlite3.sql db/karidns_ext_signed_generation.sqlite3.sql
 sqlite3 0444 ${PREFIX}/share/karidns/db/karidns_ext_key_algorithms.sqlite3.sql db/karidns_ext_key_algorithms.sqlite3.sql
+sqlite3 0444 ${PREFIX}/share/karidns/db/karidns_ext_last_warning.sqlite3.sql db/karidns_ext_last_warning.sqlite3.sql
 sqlite3 0444 ${PREFIX}/share/karidns/db/karidns_audit.sqlite3.sql db/karidns_audit.sqlite3.sql
 sqlite3 0444 ${PREFIX}/share/karidns/db/karidns_auth.sqlite3.sql db/karidns_auth.sqlite3.sql
 postgresql 0444 ${PREFIX}/share/karidns/db/karidns_ext.pgsql.sql db/karidns_ext.pgsql.sql
@@ -70,6 +71,7 @@ man-webadmin 0444 ${PREFIX}/share/man/man8/karidns-webadmin.8
 docs-server 0444 ${PREFIX}/share/doc/karidns/karidns.md docs/karidns.md
 docs-server 0444 ${PREFIX}/share/doc/karidns/karictl.md docs/karictl.md
 docs-server 0444 ${PREFIX}/share/doc/karidns/karicheck.md docs/karicheck.md
+docs-server 0444 ${PREFIX}/share/doc/karidns/errors.md docs/errors.md
 docs-server 0444 ${PREFIX}/share/doc/karidns/karidns-signzone.md docs/karidns-signzone.md
 docs-server 0444 ${PREFIX}/share/doc/karidns/karidns-tapstat.md docs/karidns-tapstat.md
 docs-dag 0444 ${PREFIX}/share/doc/karidns/dag.md docs/dag.md

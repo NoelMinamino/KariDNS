@@ -64,7 +64,8 @@ OPTS="+tries=1 +time=2 +nocookie +noedns"
 
 run() { # scenario [extra options]
     sc="$1"; shift
-    "$DAG" @127.0.0.1 -p "$PORT" "$sc.anomaly.test" A $OPTS "$@" > "$OUT" 2>&1
+    case $sc in id-mismatch|multi-question|opcode-*|query-mismatch|short-header) T="" ;; *) T=+time=10 ;; esac   # (slow_sc: an ignored answer costs the whole limit; the others are answered)
+    "$DAG" @127.0.0.1 -p "$PORT" "$sc.anomaly.test" A $OPTS $T "$@" > "$OUT" 2>&1
     CUR="$sc $*"
 }
 has() {

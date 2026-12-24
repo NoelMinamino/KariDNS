@@ -30,7 +30,8 @@
 -- karidns_zone_versions and karidns_zone_version_rrsets (apply this file again to a version 3 file that lacks them).  The loader reads versions 1 to 3 and
 -- uses nothing of version 3.  0.7 adds the column karidns_signer_state.signed_generation (the version stays 3): a file made before 0.7 gets it from
 -- db/karidns_ext_signed_generation.sqlite3.sql, applied once.  0.8 lets karidns_key_requests.algorithm be 18 (MLDSA44): a file made before 0.8 gets the new
--- constraint from db/karidns_ext_key_algorithms.sqlite3.sql (SQLite3 cannot change a CHECK in place: that file makes the table again).
+-- constraint from db/karidns_ext_key_algorithms.sqlite3.sql (SQLite3 cannot change a CHECK in place: that file makes the table again), and
+-- karidns_signer_state.last_warning from db/karidns_ext_last_warning.sqlite3.sql, applied once.
 --
 -- The retention is the number 1000000 in karidns_changes_prune below; tests/run_db_ddl_test.sh replaces it by 5 to test
 -- the pruning on a small scale.
@@ -306,8 +307,11 @@ CREATE TABLE IF NOT EXISTS karidns_signer_state (
   attempts         INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
   last_error       TEXT NULL,
   last_duration_ms INTEGER NULL CHECK (last_duration_ms IS NULL OR last_duration_ms >= 0),
-  signed_generation INTEGER NULL CHECK (signed_generation IS NULL OR signed_generation >= 0)
+  signed_generation INTEGER NULL CHECK (signed_generation IS NULL OR signed_generation >= 0),
+  last_warning     TEXT NULL
 );
+-- last_warning (0.8): what the last signature has to say about the zone (the keys of a rollover), NULL: nothing.  The zone was signed: it is no last_error.  A database made before 0.8 gets it from
+-- db/karidns_ext_last_warning.sqlite3.sql (once).
 -- signed_generation (0.7): karidns_zone_state.generation as the transaction of the signature (karidns-zone import --signer) left it, read in that transaction
 -- after its own writes.  The zone waits for the signer (the signer's catch-up scan, the loader's signer-wait) while its generation is another: SQLite3 has one
 -- writer at a time, so every later change grows the generation past it, however long the writer's transaction is.  signed_at (the signer's clock when it

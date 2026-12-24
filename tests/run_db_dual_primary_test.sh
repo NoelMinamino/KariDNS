@@ -237,7 +237,7 @@ ixfr_of() { D "$1" "$2" "IXFR=$3" +nohexdump +noall +answer; }
 serial_of() { soa_of "$1" "$2" | awk '{ print $3 }'; }
 wait_serial() {   # wait_serial PORT ZONE SERIAL: bounded by $BOUND seconds
     i=0
-    while [ $i -lt $((BOUND * 10)) ]; do
+    while kari_poll i $((BOUND * 10)) $((BOUND + 60)); do
         [ "$(serial_of "$1" "$2")" = "$3" ] && return 0
         sleep 0.1; i=$((i + 1))
     done

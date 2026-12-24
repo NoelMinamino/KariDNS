@@ -97,7 +97,7 @@ sf() { $KA store -k 2>/dev/null | sed -n "s/^$1=//p" | head -1; }
 fqv() { $KA dbstatus 2>/dev/null | grep '^fetchq:' | tr ' ' '\n' | sed -n "s/^$1=//p" | head -1; }      # a field of the fetchq: line
 server_refusals() { echo "park_full=$(fqv park_full) park_timeout=$(fqv park_timeout) queue_full=$(fqv queue_full) queue_dropped=$(fqv queue_dropped) table_full=$(fqv table_full)"; }
 fetches() { $KA dbstatus 2>/dev/null | grep '^fetch:' | head -1 | sed -n 's/.* issued=\([0-9]*\).*/\1/p'; }
-waitfor() { w=$1; shift; i=0; while [ $i -lt $((w * 10)) ]; do "$@" && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
+waitfor() { w=$1; shift; i=0; while kari_poll i $((w * 10)) $((w + 60)); do "$@" && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
 stored_all() { [ "$(sf store.zones.stored)" -ge "$NZ" ] 2>/dev/null; }
 # Page reclaim (0.7 fix B): while the kernel takes image pages away (store.cold_page.res_pressed_s grows) no worker trusts an image page and the store threads attach every zone, so the checks
 # of the workers' attach cannot hold then.  A phase whose worker checks fail while res_pressed_s grew says so and runs again once (RETRY=1); a second failure fails, with the reason.
@@ -303,7 +303,7 @@ conf "memory-limit 4g; warm-before-serve 60;"
 : > "$T/a.log"
 "$KARIDNS" -c "$T/a.conf" -f > "$T/a.log" 2>&1 &
 SRV=$!
-i=0; while [ $i -lt 100 ] && ! $KA status > /dev/null 2>&1; do sleep 0.1; i=$((i + 1)); done
+i=0; while kari_poll i 300 && ! $KA -t 5 status > /dev/null 2>&1; do sleep 0.1; i=$((i + 1)); done
 OUT=$(perl tests/db/udp_cold_burst.pl "$PA" "$NZ" 5 "$FILL_WINDOW" "$WAIT")
 echo "  $OUT"
 sv3() { echo "$OUT" | sed -n "s/.* $1=\([0-9.]*\).*/\1/p" | head -1; }

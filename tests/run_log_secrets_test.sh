@@ -139,11 +139,11 @@ EOF
 chmod 644 "$T/p.conf" "$T/s.conf"
 
 ctl() { _s=$1; shift; "$BIN/karictl" -s "$T/$_s.sock" -f "$T/ctl.key" "$@" 2>&1; }
-d() { _p=$1; shift; "$BIN/dag" @127.0.0.1 -p "$_p" +time=2 +tries=1 +nohexdump "$@" 2>&1; }
+d() { _p=$1; shift; "$BIN/dag" @127.0.0.1 -p "$_p" +time=10 +tries=1 +nohexdump "$@" 2>&1; }
 wl() { kari_wait_log "$1" "$2" "${3:-15}" "${4:-1}"; }          # wl FILE PATTERN [SECONDS] [COUNT]
 cnt() { grep -c -- "$2" "$1" 2>/dev/null || true; }
-up() { _i=0; until ctl "$1" status 2>/dev/null | grep -q '^version:'; do _i=$((_i + 1)); [ $_i -gt 80 ] && return 1; sleep 0.25; done; }
-serial_of() { d "$1" pri.test SOA +short | awk '{ print $3 }'; }
+up() { _i=0; until ctl "$1" -t 5 status 2>/dev/null | grep -q '^version:'; do _i=$((_i + 1)); kari_poll _i 81 || return 1; sleep 0.25; done; }
+serial_of() { d "$1" pri.test SOA +short ${2:-} | awk '{ print $3 }'; }
 macs() { awk '/TSIG[ \t]+hmac-sha256/ { for (i = 1; i <= NF; i++) if ($i == "32") { print $(i + 1); break } }' "$@"; }   # the MACs of the TSIG RRs dag printed
 
 : > "$T/macs"
@@ -159,7 +159,7 @@ up p && pass "start: P (karidns -d 99) is up" || fail "start: P did not come up"
 up s && pass "start: S (level 0) is up" || fail "start: S did not come up"
 ctl p status | grep -q '^debug level: 99$' && pass "start: P runs at debug level 99" || fail "start: P's level: $(ctl p status | grep debug)"
 wl "$LOGD/p.log" 'database: info: \[DB\] loader connected' 30 || fail "start: P's loader did not connect"
-_i=0; while [ $_i -lt 60 ] && [ "$(serial_of $SP)" != 1 ]; do sleep 0.25; _i=$((_i + 1)); done
+_i=0; while kari_poll _i 120 && [ "$(serial_of $SP +time=1)" != 1 ]; do sleep 0.25; _i=$((_i + 1)); done
 [ "$(serial_of $SP)" = 1 ] && pass "AXFR in: S has pri.test from P (TSIG xfer-key)" || fail "AXFR in: S has no pri.test"
 [ "$(cnt "$LOGD/s.log" ': debug [0-9]*: ')" = 0 ] && pass "L: S at level 0 wrote no debug line (start, AXFR in)" || fail "L: S wrote debug lines at level 0"
 [ ! -s "$T/sdir/karidns.run" ] && pass "L: S's karidns.run stays empty at level 0" || fail "L: S's karidns.run has lines at level 0"
@@ -173,7 +173,7 @@ macs "$T/upd1.out" >> "$T/macs"
 d $PP pri.test A --update-add 'u2.pri.test 300 A 192.0.2.102' | grep -q "status: REFUSED" && pass "UPDATE: unsigned: refused" || fail "UPDATE: unsigned was not refused"
 d $PP pri.test A --update-add 'u3.pri.test 300 A 192.0.2.103' -y "hmac-sha256:xfer-key:$XFR_B64" | grep -q "status: REFUSED" && pass "UPDATE: signed with a key allow-update does not name: refused" || fail "UPDATE: wrong key was not refused"
 # the UPDATE made serial 2; P sends a NOTIFY at its next tick, S refreshes with an IXFR
-_i=0; while [ $_i -lt 80 ] && [ "$(serial_of $SP)" != 2 ]; do sleep 0.25; _i=$((_i + 1)); done
+_i=0; while kari_poll _i 120 && [ "$(serial_of $SP +time=1)" != 2 ]; do sleep 0.25; _i=$((_i + 1)); done
 [ "$(serial_of $SP)" = 2 ] && pass "NOTIFY + IXFR in: S followed P to serial 2" || fail "NOTIFY + IXFR in: S has serial $(serial_of $SP)"
 ctl p notify pri.test | grep -q '^OK' && pass "control: notify pri.test (good key)" || fail "control: notify"
 ctl s retransfer pri.test | grep -q '^OK' && pass "control: retransfer on S" || fail "control: retransfer"
@@ -185,7 +185,7 @@ wl "$LOGD/s.log" 'xfer-in: debug 1: \[AXFR\] zone pri.test[.]*: refresh done: ' 
 grep 'asking primary' "$LOGD/s.log" | grep -q 'TSIG key xfer-key' && pass "L xfer-in: the key is named (its name only)" || fail "L xfer-in: no key name"
 wl "$LOGD/s.log" "notify: debug 1: client 127.0.0.1#[0-9]*: received NOTIFY for zone 'pri.test[.]*' (view '[^']*'), signed with key xfer-key[.]*: accepted" &&
     pass "L notify: a received NOTIFY at debug 1, accepted from a primary" || fail "L notify: no 'received NOTIFY' line"
-wl "$LOGD/s.log" "security: debug 1: \[Control\] connection [0-9]*: authentication failed" && pass "L security: the failed control authentication at debug 1" || fail "L security: no authentication line"
+wl "$LOGD/s.log" "general: error: \[Control\] (ctl.auth) connection [0-9]* of uid [0-9]*: authentication failed" && pass "L general: the failed control authentication is an error" || fail "L general: no authentication line"
 ctl s reload > /dev/null
 wl "$LOGD/s.log" "general: debug 1: \[Core\] zone snapshot" && pass "L general: the zone snapshot of the reload at debug 1" || fail "L general: no zone snapshot line"
 wl "$LOGD/s.log" "zoneload: debug 1: \[Zone\] zone 'sfile.test[.]*' (view '[^']*'): reading '[^']*sfile.zone' again: a full reload reads every zone file" &&
@@ -237,10 +237,10 @@ if [ ${#SC} -ge 32 ]; then
 else
     fail "cookies: no server cookie in '$(grep COOKIE "$T/cookie1.out")'"
 fi
-_i=0; until d $PP www.db.test A +short | grep -q '192\.0\.2\.77'; do _i=$((_i + 1)); [ $_i -gt 40 ] && break; sleep 0.25; done
+_i=0; until d $PP www.db.test A +short +time=1 | grep -q '192\.0\.2\.77'; do _i=$((_i + 1)); kari_poll _i 41 || break; sleep 0.25; done
 d $PP www.db.test A +short | grep -q '192\.0\.2\.77' && pass "database: www.db.test is answered (the zone was fetched)" || fail "database: no answer from db.test"
 wl "$LOGD/p.log" "database: debug 2: \[DB\] fetch [0-9]*: zone 'db.test[.]*' (view '[^']*'), whole zone, for a query" && pass "database: the fetch at debug 2" || fail "database: no fetch line"
-_i=0; until d $PP www.prog.test A +short | grep -q '192\.0\.2\.50'; do _i=$((_i + 1)); [ $_i -gt 40 ] && break; sleep 0.25; done
+_i=0; until d $PP www.prog.test A +short +time=1 | grep -q '192\.0\.2\.50'; do _i=$((_i + 1)); kari_poll _i 41 || break; sleep 0.25; done
 d $PP www.prog.test A +short | grep -q '192\.0\.2\.50' && pass "program zone: answered by the plugin" || fail "program zone: no answer"
 ctl p reload | grep -q '^OK' && pass "control: reload of P" || fail "control: reload of P"
 ctl p reconfig | grep -q '^OK' && pass "control: reconfig of P" || fail "control: reconfig of P"
@@ -283,7 +283,7 @@ DP0=$(cnt "$LOGD/p.log" ': debug [0-9]*: '); DS0=$(cnt "$LOGD/s.log" ': debug [0
 d $PP pri.test A --update-add 'u4.pri.test 300 A 192.0.2.104' -y "hmac-sha256:upd-key:$UPD_B64" | grep -q "status: NOERROR" || fail "level 0: UPDATE"
 d $PP pri.test A --update-add 'u5.pri.test 300 A 192.0.2.105' -y "hmac-sha256:upd-key:$UPD_B64" | grep -q "status: NOERROR" || fail "level 0: UPDATE 2"
 PSER=$(serial_of $PP)
-_i=0; while [ $_i -lt 80 ] && [ "$(serial_of $SP)" != "$PSER" ]; do sleep 0.25; _i=$((_i + 1)); done
+_i=0; while kari_poll _i 120 && [ "$(serial_of $SP +time=1)" != "$PSER" ]; do sleep 0.25; _i=$((_i + 1)); done
 [ "$(serial_of $SP)" = "$PSER" ] && pass "level 0: NOTIFY + transfer in to serial $PSER" || fail "level 0: S has serial $(serial_of $SP)"
 d $PP pri.test AXFR -y "hmac-sha256:xfer-key:$XFR_B64" > /dev/null
 "$BIN/karictl" -s "$T/s.sock" -f "$T/bad.key" status > /dev/null 2>&1
@@ -298,7 +298,7 @@ sleep 1
 # ================================================================ shutdown, then the search
 ctl p trace 99 > /dev/null
 kill -TERM $PSRV $SSRV 2>/dev/null
-_i=0; while [ $_i -lt 100 ] && { kill -0 $PSRV 2>/dev/null || kill -0 $SSRV 2>/dev/null; }; do sleep 0.1; _i=$((_i + 1)); done
+_i=0; while [ $_i -lt 300 ] && { kill -0 $PSRV 2>/dev/null || kill -0 $SSRV 2>/dev/null; }; do sleep 0.1; _i=$((_i + 1)); done
 kari_kill_tree $PSRV $SSRV; PSRV="" SSRV=""
 for f in /var/log/messages /var/log/daemon.log /var/log/debug.log /var/log/all.log; do
     [ -f "$f" ] || continue

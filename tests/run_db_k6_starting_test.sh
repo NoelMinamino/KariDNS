@@ -7,7 +7,7 @@
 #   - the begin line is written once: `[DB] starting: the database zones are being loaded ...`;
 #   - an ordinary query for a name that no zone covers is not answered (dag exit 9) and counted (karidns_not_ready_dropped_total, karidns_db_start_dropped_total): Q1, the engine does not
 #     REFUSE a name whose zone may not have come yet; a zone transfer question for it is not dropped; a reload while it lasts neither ends nor restarts the state;
-#   - once, and once only, `[DB] still starting after 2 s: ...` (KARIDNS_TEST_START_WARN_S=2);
+#   - once, and once only, `[DB] (db.starting) still starting after 2 s: ...` (KARIDNS_TEST_START_WARN_S=2);
 #   - the database comes (the file moved in): one end line, `[DB] starting ended after N s: ... K queries not answered during the start` with K = karidns_db_start_dropped_total (and at least
 #     the queries the test sent); `database: ready`; a name with no zone is REFUSED again; a loader that restarts (killed) and a reload do not begin the state again (still one begin line).
 # Phase B, the same with `not-ready-answer servfail`: the query gets SERVFAIL + EDE 14 (not counted), the begin line names SERVFAIL, REFUSED after the start.
@@ -97,15 +97,15 @@ stop_srv() {
     kill -KILL "$SRV" 2>/dev/null
     SRV=""
 }
-waitfor() { w=$1; shift; i=0; while [ $i -lt $((w * 10)) ]; do "$@" && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
+waitfor() { w=$1; shift; i=0; while kari_poll i $((w * 10)) $((w + 60)); do "$@" && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
 ctl_up() { $KA status > /dev/null 2>&1; }
 st_has() { $KA status 2>/dev/null | grep -q "$1"; }
 db_has() { $KA dbstatus 2>/dev/null | grep -q "$1"; }
-dagq() { ./dag @127.0.0.1 -p "$PA" "$1" "${2:-A}" +nohexdump +time=1 +tries=1 2>&1; }
+dagq() { ./dag @127.0.0.1 -p "$PA" "$1" "${2:-A}" +nohexdump +time=10 +tries=1 ${3:-} 2>&1; }
 status_of() { sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -1; }
 nlog() { grep -c "$1" "$T/a.log"; }
 prom() { $KA stats 2>/dev/null | sed -n "s/^$1 //p" | head -1; }
-served() { dagq www.z3.test A | grep -q 'status: NOERROR'; }
+served() { dagq www.z3.test A +time=1 | grep -q 'status: NOERROR'; }
 say_state() { echo "    status: $($KA status 2>&1 | grep -E '^database:' | head -1); dbstatus: $($KA dbstatus 2>&1 | grep -E '^state:' | head -2 | tr '\n' ' ')"; }
 
 # ------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -130,19 +130,19 @@ D0=$(prom karidns_db_start_dropped_total); D0=${D0:-0}
 NQ=5
 k=0; NOANS=0
 while [ $k -lt $NQ ]; do
-    dagq "nx$k.test" SOA > "$T/q.$k.out"; rc=$?
+    dagq "nx$k.test" SOA +time=1 > "$T/q.$k.out"; rc=$?
     [ "$rc" = 9 ] && NOANS=$((NOANS + 1)) || { echo "  an answer: $(grep -E 'status:' "$T/q.$k.out" | head -1)"; }
     k=$((k + 1))
 done
 [ "$NOANS" = "$NQ" ] && pass "a name no zone covers is not answered while the start lasts ($NOANS of $NQ: dag exit 9)" || fail "$((NQ - NOANS)) of $NQ queries were answered"
 D1=$(prom karidns_db_start_dropped_total); D1=${D1:-0}
 [ "$((D1 - D0))" -ge "$NQ" ] 2>/dev/null && pass "counted: karidns_db_start_dropped_total $D0 -> $D1, karidns_not_ready_dropped_total $(prom karidns_not_ready_dropped_total)" || fail "karidns_db_start_dropped_total $D0 -> $D1"
-./dag @127.0.0.1 -p "$PA" nx9.test AXFR +nohexdump +time=2 +tries=1 > "$T/x.out" 2>&1
+./dag @127.0.0.1 -p "$PA" nx9.test AXFR +nohexdump +time=10 +tries=1 > "$T/x.out" 2>&1
 grep -q 'status: REFUSED\|Transfer failed\|REFUSED' "$T/x.out" && pass "a zone transfer question is not dropped (answered REFUSED)" || { fail "AXFR of a name with no zone:"; head -8 "$T/x.out" | sed 's/^/    /'; }
 $KA reload > /dev/null 2>&1
 sleep 0.5
 st_has '^database: starting for' && [ "$(nlog '\[DB\] starting: the database zones are being loaded')" = 1 ] && pass "karictl reload while it lasts neither ends nor restarts the state" || { fail "after the reload:"; say_state; }
-waitfor 20 grep -q '\[DB\] still starting after 2 s' "$T/a.log" && pass "the warning: $(grep 'still starting after' "$T/a.log" | head -1 | sed 's/.*\[DB\]/[DB]/' | cut -c1-230)" || fail "no 'still starting after 2 s' line"
+waitfor 20 grep -q '\[DB\] (db.starting) still starting after 2 s' "$T/a.log" && pass "the warning: $(grep 'still starting after' "$T/a.log" | head -1 | sed 's/.*\[DB\]/[DB]/' | cut -c1-230)" || fail "no 'still starting after 2 s' line"
 sleep 3
 [ "$(nlog 'still starting after')" = 1 ] && pass "the warning is written once" || fail "the warning was written $(nlog 'still starting after') times"
 mv "$T/dbA.gone" "$T/dbA"
@@ -176,7 +176,7 @@ waitfor 60 ctl_up || fail "the control channel did not answer"
 waitfor 30 st_has '^database: starting for' && pass "starting" || { fail "status does not say starting"; say_state; }
 grep -q '\[DB\] starting: .*SERVFAIL' "$T/a.log" && pass "the begin line names SERVFAIL" || fail "the begin line: $(grep '\[DB\] starting:' "$T/a.log" | cut -c1-200)"
 ok=0
-for i in 1 2 3 4 5 6; do dagq nx1.test SOA > "$T/q3.out"; grep -q 'status: SERVFAIL' "$T/q3.out" && { ok=1; break; }; sleep 0.3; done
+for i in 1 2 3 4 5 6; do dagq nx1.test SOA +time=1 > "$T/q3.out"; grep -q 'status: SERVFAIL' "$T/q3.out" && { ok=1; break; }; sleep 0.3; done
 [ "$ok" = 1 ] && grep -q 'EDE: 14' "$T/q3.out" && pass "the query gets SERVFAIL + EDE 14" || { fail "servfail while starting:"; grep -E 'status:|EDE|reached' "$T/q3.out" | sed 's/^/    /'; }
 [ "$(prom karidns_db_start_dropped_total)" = 0 ] && pass "a SERVFAIL answer is not counted as dropped" || fail "karidns_db_start_dropped_total $(prom karidns_db_start_dropped_total)"
 mv "$T/dbA.gone" "$T/dbA"
@@ -192,7 +192,7 @@ conf "$T/dbC" "store \"$T/store\";"
 start_srv
 waitfor 60 ctl_up || fail "the control channel did not answer"
 waitfor 30 st_has '^database: starting for' && pass "C1: an empty store and no database: starting ($($KA status 2>&1 | grep '^database:' | cut -c1-120))" || { fail "C1: the state"; say_state; }
-waitfor 20 grep -q '\[DB\] still starting after 2 s' "$T/a.log" && pass "C1: the one warning: $(grep 'still starting after' "$T/a.log" | head -1 | sed 's/.*\[DB\]/[DB]/' | cut -c1-200)" || fail "C1: no 'still starting after 2 s' line"
+waitfor 20 grep -q '\[DB\] (db.starting) still starting after 2 s' "$T/a.log" && pass "C1: the one warning: $(grep 'still starting after' "$T/a.log" | head -1 | sed 's/.*\[DB\]/[DB]/' | cut -c1-200)" || fail "C1: no 'still starting after 2 s' line"
 grep 'still starting after' "$T/a.log" | grep -q ', [1-9][0-9]* view(s) wait for the first pass' && pass "C1: it says a view waits for the first pass of the store" || fail "C1: the warning: $(grep 'still starting after' "$T/a.log" | cut -c1-250)"
 sleep 1
 st_has '^database: starting for' && pass "C1: still starting (nothing says the database was read)" || { fail "C1: the state after the warning"; say_state; }
@@ -260,15 +260,15 @@ control-channel { socket "$T/a.sock"; secret "$SECRET"; };
 EOC
     start_srv
     waitfor 60 ctl_up || fail "the control channel did not answer"
-    vq() { ./dag @127.0.0.1 -p "$PA" -b "$1" "$2" "${3:-A}" +nohexdump +time=1 +tries=1 ${4:-} 2>&1; }
+    vq() { ./dag @127.0.0.1 -p "$PA" -b "$1" "$2" "${3:-A}" +nohexdump +time=10 +tries=1 ${4:-} 2>&1; }
     # the view va was read in the startup batch that said vb could not be: it answers (REFUSED for a name it does not have), vb is silent
     ok=0; i=0
-    while [ $i -lt 300 ]; do vq 127.0.0.2 nx1.test SOA | status_of | grep -q REFUSED && { ok=1; break; }; sleep 0.1; i=$((i + 1)); done
+    while kari_poll i 300; do vq 127.0.0.2 nx1.test SOA +time=1 | status_of | grep -q REFUSED && { ok=1; break; }; sleep 0.1; i=$((i + 1)); done
     [ "$ok" = 1 ] && pass "E: the view whose database was read answers REFUSED for a name no zone covers" || { fail "E: view va stays silent"; say_state; tail -12 "$T/a.log"; }
     st_has '^database: starting for' && pass "E: the state is still starting (the database of vb was not read): $($KA status 2>&1 | grep '^database:' | cut -c1-90)" || { fail "E: the state"; say_state; }
     vq 127.0.0.2 www.z3.test A | grep -q 'status: NOERROR' && pass "E: a zone of va is answered" || fail "E: www.z3.test in va"
     E0=$(prom karidns_db_start_dropped_total); E0=${E0:-0}
-    vq 127.0.0.3 nx1.test SOA > "$T/e.vb.out"; rc=$?
+    vq 127.0.0.3 nx1.test SOA +time=1 > "$T/e.vb.out"; rc=$?
     { [ "$rc" = 9 ] && ! grep -q 'status:' "$T/e.vb.out"; } && pass "E: the view whose database cannot be read is not answered (dag exit 9)" || { fail "E: vb: exit $rc $(grep 'status:' "$T/e.vb.out" | head -1)"; }
     E1=$(prom karidns_db_start_dropped_total); E1=${E1:-0}
     [ "$((E1 - E0))" -ge 1 ] 2>/dev/null && pass "E: and counted: karidns_db_start_dropped_total $E0 -> $E1" || fail "E: karidns_db_start_dropped_total $E0 -> $E1"
@@ -283,7 +283,7 @@ my $pkt = pack('nnnnnn', 0x5151, $opcode << 11, 1, 0, 0, 0) . $name . pack('nn',
 $s->send($pkt);
 my $rin = ''; vec($rin, fileno($s), 1) = 1;
 my $r = $rin;
-if (select($r, undef, undef, 2) > 0) { my $buf; $s->recv($buf, 4096); printf("answered rcode=%d opcode=%d\n", ord(substr($buf, 3, 1)) & 15, (ord(substr($buf, 2, 1)) >> 3) & 15); exit 0; }
+if (select($r, undef, undef, 10) > 0) { my $buf; $s->recv($buf, 4096); printf("answered rcode=%d opcode=%d\n", ord(substr($buf, 3, 1)) & 15, (ord(substr($buf, 2, 1)) >> 3) & 15); exit 0; }
 print "no answer\n"; exit 9;
 EOP
     perl "$T/upd.pl" 127.0.0.3 "$PA" 5 1 > "$T/upd.out" 2>&1 && grep -q '^answered' "$T/upd.out" && pass "E: an UPDATE for the silent view is answered ($(cat "$T/upd.out"))" || fail "E: UPDATE in vb: $(cat "$T/upd.out")"

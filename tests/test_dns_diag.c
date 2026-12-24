@@ -1,5 +1,5 @@
 /*
- * test_dns_diag.c - the diagnostic sink (dns_diag.c): the code table, the JSON string escaping, the text path that must print what the
+ * test_dns_diag.c - the diagnostic sink (dns_diag.c) and the JSON strings (dns_json.c): the code table, the JSON string escaping, the text path that must print what the
  * parser and karicheck have always printed, and the JSON document of karicheck --json.
  *
  * Expectations are written by hand from the rules (RFC 8259 for the escapes, RFC 3629 for valid UTF-8, the text lines of the old
@@ -21,6 +21,7 @@
 #include <sys/stat.h>
 
 #include "../src/lib/dns_diag.c"
+#include "dns_json.h"
 #include "test_tmpdir.h"
 
 static int g_fail;
@@ -94,7 +95,7 @@ static bool json_content_ok(const char *s, size_t n) {
 
 static void expect_esc(const char *in, size_t n, const char *want) {
     char out[512];
-    size_t len = dns_diag_json_escape(out, sizeof(out), in, n);
+    size_t len = dns_json_escape(out, sizeof(out), in, n);
     CHECK(len == strlen(want));
     CHECK_STR(out, want);
     CHECK(json_content_ok(out, strlen(out)));
@@ -134,24 +135,49 @@ static void test_escape(void) {
 
     /* snprintf semantics: the result is cut to cap - 1 bytes with a NUL, and the length is the full one */
     char small[8];
-    size_t len = dns_diag_json_escape(small, sizeof(small), "0123456789", 10);
+    size_t len = dns_json_escape(small, sizeof(small), "0123456789", 10);
     CHECK(len == 10);
     CHECK_STR(small, "0123456");
-    len = dns_diag_json_escape(small, 4, "\x01\x01", 2);
+    len = dns_json_escape(small, 4, "\x01\x01", 2);
     CHECK(len == 12);
     CHECK(small[3] == '\0');
-    len = dns_diag_json_escape(NULL, 0, "abc", 3);
+    len = dns_json_escape(NULL, 0, "abc", 3);
     CHECK(len == 3);
     char one[1] = { 'x' };
-    len = dns_diag_json_escape(one, 1, "abc", 3);
+    len = dns_json_escape(one, 1, "abc", 3);
     CHECK(len == 3 && one[0] == '\0');
 
     /* every single byte, alone and between letters, gives valid JSON content */
     for (int b = 1; b < 256; b++) {
         char in[3] = { 'a', (char)b, 'z' }, out[64];
-        size_t n = dns_diag_json_escape(out, sizeof(out), in, 3);
+        size_t n = dns_json_escape(out, sizeof(out), in, 3);
         CHECK(n < sizeof(out) && json_content_ok(out, n));
     }
+}
+
+static void expect_fput(void (*put)(FILE *, const char *), const char *in, const char *want) {
+    char *out = NULL;
+    size_t n = 0;
+    FILE *f = open_memstream(&out, &n);
+    CHECK(f != NULL);
+    if (!f) return;
+    put(f, in);
+    fclose(f);
+    CHECK_STR(out, want);
+    free(out);
+}
+
+/* the string with its quotes; the two ways to write a byte that is no UTF-8 */
+static void test_fput(void) {
+    CHECK(dns_json_utf8_len("", 0) == 0 && dns_json_utf8_len("a", 1) == 1 && dns_json_utf8_len("\xC3\xA9", 2) == 2 && dns_json_utf8_len("\xC3\xA9", 1) == 0 &&
+          dns_json_utf8_len("\xED\xA0\x80", 3) == 0 && dns_json_utf8_len("\xF4\x8F\xBF\xBF", 4) == 4);
+    expect_fput(dns_json_fput, NULL, "null");
+    expect_fput(dns_json_fput, "", "\"\"");
+    expect_fput(dns_json_fput, "a\"b\\c\n\x7f", "\"a\\\"b\\\\c\\u000a\\u007f\"");
+    expect_fput(dns_json_fput, "\xC3\xA9\xE9\xC3", "\"\xC3\xA9\xEF\xBF\xBD\xEF\xBF\xBD\"");
+    expect_fput(dns_json_fput_octets, NULL, "null");
+    expect_fput(dns_json_fput_octets, "a\"\x01", "\"a\\\"\\u0001\"");
+    expect_fput(dns_json_fput_octets, "\xC3\xA9\xE9\xFF", "\"\xC3\xA9\\u00e9\\u00ff\"");
 }
 
 static void test_table(void) {
@@ -472,6 +498,7 @@ int main(void) {
     }
     test_table();
     test_escape();
+    test_fput();
     test_text_mode();
     test_json_document();
     test_limits();

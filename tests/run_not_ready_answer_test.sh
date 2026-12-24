@@ -56,7 +56,7 @@ key "karictl" { algorithm hmac-sha256; secret "$SECRET"; };
 EOF
 chmod 600 "$T/ctl.conf"
 KA="./karictl -c $T/ctl.conf"
-dropped() { $KA stats 2>/dev/null | sed -n 's/^karidns_not_ready_dropped_total //p' | head -1; }
+dropped() { $KA -t 5 stats 2>/dev/null | sed -n 's/^karidns_not_ready_dropped_total //p' | head -1; }
 
 conf ""
 "$KARIDNS" -c "$T/k.conf" -f > "$T/srv.log" 2>&1 &
@@ -69,7 +69,7 @@ D0=$(dropped); D0=${D0:-0}
 [ "$rc" = 9 ] && pass "a query for the secondary before its first transfer is not answered (dag exit 9)" || fail "dag exit $rc: $(grep -E 'status:|EDE' "$T/q1.out" | tr '\n' ' ')"
 D1=$(dropped)
 [ "${D1:-0}" -gt "$D0" ] 2>/dev/null && pass "counted: karidns_not_ready_dropped_total $D0 -> $D1" || fail "karidns_not_ready_dropped_total stays ${D1:-?}"
-./dag @127.0.0.1 -p "$P" www.pri.test A +short +nohexdump +time=2 +tries=1 | grep -q 192.0.2.80 && pass "the primary zone is answered meanwhile" || fail "the primary zone is not answered"
+./dag @127.0.0.1 -p "$P" www.pri.test A +short +nohexdump +time=10 +tries=1 | grep -q 192.0.2.80 && pass "the primary zone is answered meanwhile" || fail "the primary zone is not answered"
 # (review #279, 3) the responses log says why it was not answered (not "<malformed>"), and over TCP the connection stays open after the dropped message (tcp-connection-reuse no, the default)
 kari_wait_log "$T/r.log" "www.sec.test.*DROP:NOT-READY" 5 && ! grep -q "<malformed>" "$T/r.log" \
     && pass "the responses log names the query and says it was not answered as not ready ($(grep -m1 'DROP:NOT-READY' "$T/r.log" | sed 's/.*response: //'))" \
@@ -102,7 +102,7 @@ for i in 1 2 3 4 5 6 7 8 9 10; do
 done
 [ "$ok" = 1 ] && grep -q 'EDE: 14' "$T/q2.out" && ! grep -q 'flags:.* aa' "$T/q2.out" && pass "the query gets SERVFAIL with EDE 14 and AA=0" || { fail "servfail:"; grep -E 'status:|flags:|EDE' "$T/q2.out" | sed 's/^/    /'; }
 D2=$(dropped)
-./dag @127.0.0.1 -p "$P" www.sec.test A +nohexdump +time=2 +tries=1 > /dev/null 2>&1
+./dag @127.0.0.1 -p "$P" www.sec.test A +nohexdump +time=10 +tries=1 > /dev/null 2>&1
 [ "$(dropped)" = "$D2" ] && pass "a SERVFAIL answer is not counted as dropped" || fail "karidns_not_ready_dropped_total moved: $D2 -> $(dropped)"
 
 echo "== back to drop (reload)"

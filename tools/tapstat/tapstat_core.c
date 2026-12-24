@@ -6,7 +6,9 @@
 
 #include "tapstat_core.h"
 #include "dnstap_decode.h"
+#include "dns_json.h"
 #include "dns_siphash.h"
+#include "dns_wire.h"
 
 /* ====================================================================== */
 /* Frame Streams reader                                                    */
@@ -170,26 +172,13 @@ int fstrm_feed(fstrm_reader_t *r, const uint8_t *in, size_t len, fstrm_data_cb c
 /* ====================================================================== */
 /* names                                                                   */
 
-/* "example.test" / "example.test." / "." to wire format, lower case.  No escapes: a zone name with a dot in a label is no use here. */
+/* "example.test" / "example.test." / "." to wire format, lower case, with the escapes of RFC 1035 5.1 (\. \\ \DDD) that the summaries print; the
+ * empty text is no name here */
 bool tapstat_name_to_wire(const char *name, uint8_t *out, size_t *out_len) {
-    size_t pos = 0;
     if (!name || !*name) return false;
-    if (strcmp(name, ".") == 0) { out[0] = 0; *out_len = 1; return true; }
-    const char *p = name;
-    while (*p) {
-        const char *dot = strchr(p, '.');
-        size_t l = dot ? (size_t)(dot - p) : strlen(p);
-        if (l == 0 || l > 63 || pos + 1 + l + 1 > 255) return false;
-        out[pos++] = (uint8_t)l;
-        for (size_t i = 0; i < l; i++) {
-            unsigned char c = (unsigned char)p[i];
-            out[pos++] = (c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32) : c;
-        }
-        if (!dot) break;
-        p = dot + 1;
-    }
-    out[pos++] = 0;
-    *out_len = pos;
+    const long n = write_uncompressed_name(out, 0, 255, name);
+    if (n <= 0) return false;
+    *out_len = (size_t)n;
     return true;
 }
 
@@ -640,13 +629,13 @@ static void key_text(const tapstat_t *s, int d, const tent_t *e, char *out, size
     }
 }
 
-/* escape " \ and control characters for a JSON string or a Prometheus label value */
-static void put_escaped(FILE *fp, const char *s, bool json) {
+/* the text of a Prometheus label value (exposition format: \\, \" and \n are escaped, nothing else can be) */
+static void put_label(FILE *fp, const char *s) {
     for (; *s; s++) {
         unsigned char c = (unsigned char)*s;
         if (c == '"' || c == '\\') { fputc('\\', fp); fputc(c, fp); }
         else if (c == '\n') fputs("\\n", fp);
-        else if (c < 0x20 || c == 0x7f) { if (json) fprintf(fp, "\\u%04x", c); else fputc('?', fp); }
+        else if (c < 0x20 || c == 0x7f) fputc('?', fp);
         else fputc(c, fp);
     }
 }
@@ -706,9 +695,9 @@ void tapstat_render(const tapstat_t *s, tapstat_format_t fmt, FILE *fp, time_t s
             if (s->o.show && n > s->o.show) n = s->o.show;
             for (uint32_t i = 0; sorted[d] && i < n; i++) {
                 key_text(s, d, sorted[d][i], text, sizeof(text));
-                fprintf(fp, "%s{\"key\":\"", i ? "," : "");
-                put_escaped(fp, text, true);
-                fprintf(fp, "\",\"count\":%llu,\"error\":%llu}", (unsigned long long)sorted[d][i]->count, (unsigned long long)sorted[d][i]->err);
+                fprintf(fp, "%s{\"key\":", i ? "," : "");
+                dns_json_fput(fp, text);
+                fprintf(fp, ",\"count\":%llu,\"error\":%llu}", (unsigned long long)sorted[d][i]->count, (unsigned long long)sorted[d][i]->err);
             }
             fputs("]}", fp);
         }
@@ -748,7 +737,7 @@ void tapstat_render(const tapstat_t *s, tapstat_format_t fmt, FILE *fp, time_t s
             for (uint32_t i = 0; sorted[d] && i < n; i++) {
                 key_text(s, d, sorted[d][i], text, sizeof(text));
                 fprintf(fp, "karidns_tapstat_count{dimension=\"%s\",key=\"", dim_name[d]);
-                put_escaped(fp, text, false);
+                put_label(fp, text);
                 fprintf(fp, "\"} %llu\n", (unsigned long long)sorted[d][i]->count);
             }
         }
@@ -762,7 +751,7 @@ void tapstat_render(const tapstat_t *s, tapstat_format_t fmt, FILE *fp, time_t s
                 if (!sorted[d][i]->err) continue;
                 key_text(s, d, sorted[d][i], text, sizeof(text));
                 fprintf(fp, "karidns_tapstat_count_error{dimension=\"%s\",key=\"", dim_name[d]);
-                put_escaped(fp, text, false);
+                put_label(fp, text);
                 fprintf(fp, "\"} %llu\n", (unsigned long long)sorted[d][i]->err);
             }
         }

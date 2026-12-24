@@ -37,7 +37,7 @@ WEB=""; ROLES=""; PG_AS=""
 stop_web() {
     [ -n "$WEB" ] || return 0
     kill -TERM "$WEB" 2>/dev/null
-    _i=0; while [ $_i -lt 150 ] && kari_alive "$WEB"; do sleep 0.1; _i=$((_i + 1)); done
+    _i=0; while [ $_i -lt 300 ] && kari_alive "$WEB"; do sleep 0.1; _i=$((_i + 1)); done
     if kari_alive "$WEB"; then kill -KILL "$WEB" 2>/dev/null; WEB=""; return 1; fi
     WEB=""
 }

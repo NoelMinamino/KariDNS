@@ -98,10 +98,10 @@ DB="$T/z.db"
 sqlite3 "$DB" < tests/db/pdns_schema.sqlite3.sql > /dev/null && sqlite3 "$DB" < db/karidns_ext.sqlite3.sql > /dev/null || { fail "cannot create the schema"; exit 1; }
 data_sql 0 | sqlite3 "$DB" > /dev/null || { fail "cannot fill the database"; exit 1; }
 # shellcheck disable=SC2086
-"$FB" --store --views=2 "$LOADER" "$DB" $HOLD $LKREQS hold:300 wait:$((NLK + 1)) > "$T/o/sqlk" 2> "$T/o/sqlk.err"
+"$FB" --small-fetch-buffer --store --views=2 "$LOADER" "$DB" $HOLD $LKREQS queued wait:$((NLK + 1)) > "$T/o/sqlk" 2> "$T/o/sqlk.err"
 check_lk "SQLite3 lookups" sqlk
 # shellcheck disable=SC2086
-"$FB" --store --views=2 "$LOADER" "$DB" $HOLD $BODIES hold:300 wait:8 > "$T/o/sqb" 2> "$T/o/sqb.err"
+"$FB" --small-fetch-buffer --store --views=2 "$LOADER" "$DB" $HOLD $BODIES queued wait:8 > "$T/o/sqb" 2> "$T/o/sqb.err"
 check_bodies "SQLite3 bodies" sqb
 # shellcheck disable=SC2086
 "$FB" --store --views=2 "$LOADER" "$DB" sleep:300 $SUMREQS wait:2 > "$T/o/sqs" 2> "$T/o/sqs.err"
@@ -132,19 +132,19 @@ elif pg_setup batchreads; then
     }
     pgrun() {   # pgrun NAME ITEM...
         _n=$1; shift
-        as_pg "$FB" --store --views=2 --postgresql="$T/ci|public" "$LD" - "$@" > "$T/o/$_n" 2> "$T/o/$_n.err"
+        as_pg "$FB" --small-fetch-buffer --store --views=2 --postgresql="$T/ci|public" "$LD" - "$@" > "$T/o/$_n" 2> "$T/o/$_n.err"
     }
     snap() { echo "$(scans karidns_domain_views) $(scans karidns_zone_state) $(scans domains seq) $(scans records seq)"; }
     # delta NAME BEFORE AFTER BASE: the scans of each table in a run, less those of the run without requests
-    S0=$(snap); pgrun pgbase $HOLD hold:300 wait:1; S1=$(snap)
+    S0=$(snap); pgrun pgbase $HOLD queued wait:1; S1=$(snap)
     # shellcheck disable=SC2086
-    pgrun pglk $HOLD $LKREQS hold:300 wait:$((NLK + 1)); S2=$(snap)
+    pgrun pglk $HOLD $LKREQS queued wait:$((NLK + 1)); S2=$(snap)
     check_lk "PostgreSQL lookups" pglk
     # shellcheck disable=SC2086
-    pgrun pgb $HOLD $BODIES hold:300 wait:8; S3=$(snap)
+    pgrun pgb $HOLD $BODIES queued wait:8; S3=$(snap)
     check_bodies "PostgreSQL bodies" pgb
     # shellcheck disable=SC2086
-    pgrun pgs $HOLD $SUMREQS hold:300 wait:3; S4=$(snap)
+    pgrun pgs $HOLD $SUMREQS queued wait:3; S4=$(snap)
     check_sum "PostgreSQL summaries" pgs 3
     set -- $S0; b0dv=$1 b0zs=$2 b0d=$3 b0r=$4
     set -- $S1; b1dv=$1 b1zs=$2 b1d=$3 b1r=$4

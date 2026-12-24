@@ -284,20 +284,19 @@ void dq_tls_describe(const dq_tlsc_t *c, char *buf, size_t n) {
     const dq_tls_t *t = c->t;
     const unsigned char *ap = NULL;
     unsigned al = 0;
-    const char *group = NULL;
     SSL_get0_alpn_selected(c->ssl, &ap, &al);
-#if OPENSSL_VERSION_NUMBER >= 0x30200000L
-    group = SSL_get0_group_name(c->ssl);
-#endif
+    const char *group = SSL_group_to_name(c->ssl, (int)SSL_get_negotiated_group(c->ssl));   /* (SSL_get0_group_name() is of 3.2: a program built with it does not start with 3.0) */
     snprintf(buf, n, "%s, %s%s%s, ALPN %.*s, certificate %s%.80s", SSL_get_version(c->ssl), SSL_get_cipher_name(c->ssl), group ? ", key exchange " : "", group ? group : "",
              al ? (int)al : 4, al ? (const char *)ap : "none", t->verify ? "verified for " : "NOT verified (--tls-insecure)", t->verify ? t->name : "");
 }
 
-void dq_tls_end(dq_tlsc_t *c) {
-    if (!c) return;
+bool dq_tls_end(dq_tlsc_t *c) {
+    if (!c) return false;
+    bool sound = c->up && !c->broken;
     ERR_clear_error();
-    if (c->up && !c->broken) SSL_shutdown(c->ssl);   /* one close_notify, the answer to it is not waited for (RFC 8446 6.1) */
+    if (sound) SSL_shutdown(c->ssl);   /* one close_notify, the answer to it is not waited for (RFC 8446 6.1) */
     else if (c->serr) SSL_set_shutdown(c->ssl, SSL_SENT_SHUTDOWN | SSL_RECEIVED_SHUTDOWN);   /* the socket failed, the TLS 1.2 session did not: SSL_free() would end it */
     SSL_free(c->ssl);   /* (and the BIO) */
     free(c);
+    return sound;
 }

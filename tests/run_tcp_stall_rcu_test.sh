@@ -123,7 +123,7 @@ kill -0 "$CLIENT_PID" 2>/dev/null && pass "the client is still connected (the te
 # the worker whose send waits serves nothing else meanwhile (up to 30 s; the read section is the point of this test): the client goes away,
 # the send fails, and the server answers again
 kill "$CLIENT_PID" 2>/dev/null; wait "$CLIENT_PID" 2>/dev/null; CLIENT_PID=""
-"$DAG" @127.0.0.1 -p "$PORT" ns1.example.test A +short +nohexdump +time=2 +tries=3 | grep -q 192.0.2.1 && pass "the server answers once the client is gone" || fail "no answer after the client went away"
+"$DAG" @127.0.0.1 -p "$PORT" ns1.example.test A +short +nohexdump +time=10 +tries=3 | grep -q 192.0.2.1 && pass "the server answers once the client is gone" || fail "no answer after the client went away"
 kill -0 "$SERVER_PID" 2>/dev/null && pass "the server is running" || fail "the server is gone"
 
 if [ "$FAILED" -eq 0 ]; then

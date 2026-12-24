@@ -25,7 +25,7 @@
 # 16. zone-store none: no store; a config-only server: the store is made, Capsicum on, no ECAPMODE
 # 17. secondary-stale-max: EDE 3 up to the limit, then SERVFAIL + EDE 24 and the stale-limit ERROR
 # R1. (P4) the settings the primary sent are kept in settings.dat: in force at once after a restart, no whole transfer; R2 when the cap is reached (KARIDNS_TEST_XFR_RX_CAP)
-# D9. the `[Zone] secondary-expired:` lines (expired, still-expired, refreshed, summary above 20 zones)
+# D9. the `[Zone] (zone.expired) secondary-expired:` lines (expired, still-expired, refreshed, summary above 20 zones)
 set -eu
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -177,7 +177,7 @@ wait_gone() {
     _wg=0
     while [ -n "$(kari_conf_pids "$2")" ]; do
         _wg=$((_wg + 1))
-        [ "$_wg" -lt 100 ] || { proc_state "$2"; fail "a process of $2 did not exit"; }
+        kari_poll _wg 100 || { proc_state "$2"; fail "a process of $2 did not exit"; }
         sleep 0.1
     done
     return 0
@@ -207,9 +207,9 @@ start_secondary() {
     env "$@" "$KARIDNS" -f "$W/secondary.conf" > "$W/s.log" 2>&1 &
     SPID=$!
     i=0
-    while ! ctl status > /dev/null 2>&1; do
+    while ! ctl -t 5 status > /dev/null 2>&1; do
         i=$((i + 1))
-        [ "$i" -lt 200 ] || fail "the secondary did not start"
+        kari_poll i 200 || fail "the secondary did not start"
         kill -0 "$SPID" 2>/dev/null || { tail -n 5 "$W/s.log"; proc_state "$W/secondary.conf"; fail "the secondary exited"; }
         sleep 0.1
     done
@@ -218,22 +218,22 @@ stop_secondary() { _ss=$SPID; [ -n "$SPID" ] && kari_kill_tree "$SPID"; SPID="";
 
 q() { # name type [dag options]
     _n=$1; _t=$2; shift 2
-    kari_dag_retry "$DAG" @127.0.0.1 -p "$SPORT" "$_n" "$_t" +nohexdump +norec +time=1 +tries=1 "$@" > "$W/q.txt" 2>&1 || true
+    kari_dag_retry "$DAG" @127.0.0.1 -p "$SPORT" "$_n" "$_t" +nohexdump +norec +time=10 +tries=1 "$@" > "$W/q.txt" 2>&1 || true
 }
-serial_of() { q "$1" SOA; awk -v z="$1." '$4 == "SOA" && $1 == z { print $7 }' "$W/q.txt"; }
+serial_of() { q "$1" SOA +time=1; awk -v z="$1." '$4 == "SOA" && $1 == z { print $7 }' "$W/q.txt"; }
 wait_serial() { # zone serial seconds
     i=0
-    while [ "$i" -lt $(($3 * 5)) ]; do
+    while kari_poll i $(($3 * 5)) $(($3 + 60)); do
         [ "$(serial_of "$1")" = "$2" ] && return 0
         sleep 0.2
         i=$((i + 1))
     done
     return 1
 }
-xfr() { ctl store -k | awk -F= -v k="$1" '$1 == k { print $2 }'; }
+xfr() { ctl -t 5 store -k | awk -F= -v k="$1" '$1 == k { print $2 }'; }
 wait_xfr_ge() { # key value seconds
     i=0
-    while [ "$i" -lt $(($3 * 5)) ]; do
+    while kari_poll i $(($3 * 5)) $(($3 + 60)); do
         v=$(xfr "$1")
         [ -n "$v" ] && [ "$v" -ge "$2" ] && return 0
         sleep 0.2
@@ -301,10 +301,10 @@ pass "R1: the settings the primary sent are restored with the copy (in force wit
 q exp.test SOA
 grep -q "status: SERVFAIL" "$W/q.txt" && grep -q "EDE: 24" "$W/q.txt" || fail "2a: exp.test expired while stopped is not SERVFAIL + EDE 24 at once"
 # (the line is the tick's, not the restore thread's: it comes at the first tick after the restore, through the rate limit of the event lines)
-kari_wait_log "$W/s.log" "\[Zone\] secondary-expired: expired zone 'exp.test.' view '[^']*' expired while stopped at" 5 || fail "D9: no 'expired while stopped' line"
+kari_wait_log "$W/s.log" "\[Zone\] (zone.expired) secondary-expired: expired zone 'exp.test.' view '[^']*' expired while stopped at" 5 || fail "D9: no 'expired while stopped' line"
 pass "2a: a zone that expired while stopped answers SERVFAIL + EDE 24 from the first query"
 # (P4, 4.5) karictl status counts it (the gauge of the tick's walk: waited for)
-i=0; until ctl status | grep -q "^secondaries expired: 1 (0 serving stale, 1 SERVFAIL)$"; do i=$((i + 1)); [ "$i" -lt 50 ] || { ctl status | grep "secondaries expired"; fail "status: no 'secondaries expired: 1 (0 serving stale, 1 SERVFAIL)'"; }; sleep 0.2; done
+i=0; until ctl -t 5 status | grep -q "^secondaries expired: 1 (0 serving stale, 1 SERVFAIL)$"; do i=$((i + 1)); kari_poll i 50 || { ctl -t 5 status | grep "secondaries expired"; fail "status: no 'secondaries expired: 1 (0 serving stale, 1 SERVFAIL)'"; }; sleep 0.2; done
 pass "status: secondaries expired: 1 (0 serving stale, 1 SERVFAIL)"
 q file.test SOA
 grep -q "status: NOERROR" "$W/q.txt" || fail "3: the up-to-date-only zone lost its expire clock (its file is two days old)"
@@ -318,10 +318,10 @@ kari_wait_log "$W/s.log" "secondary-expired: still-expired zone 'exp.test.'" 6 |
 # 2b: sec.test expires on its original schedule: 20 s after the last refresh, not 20 s after the restart
 i=0
 while :; do
-    q www.sec.test A
+    q www.sec.test A +time=1                                 # (the time of the expiry is measured here: a lost query must not add 10 s to it)
     grep -q "status: SERVFAIL" "$W/q.txt" && break
     i=$((i + 1))
-    [ "$i" -lt 150 ] || fail "2b: sec.test did not expire"
+    kari_poll i 150 || fail "2b: sec.test did not expire"
     sleep 0.2
 done
 T1=$(date +%s)
@@ -387,8 +387,8 @@ rix() { grep -c "transfer of .ri.test/IN.: Extended AXFR started (serial 1)" "$W
 write_secondary "$STORE" "$(szone ri.test 'request-ixfr no;')"
 start_secondary
 wait_serial ri.test 1 10 || fail "R2/ri: ri.test was not transferred"
-i=0; until ctl zonestatus ri.test | grep -q "settings=primary"; do i=$((i + 1)); [ "$i" -lt 50 ] || fail "R2/ri: the settings of the primary are not in force after the transfer"; sleep 0.2; done
-i=0; until ctl zonestatus ri.test | grep -q "^Store: copy serial 1, .*, the settings of the primary kept$"; do i=$((i + 1)); [ "$i" -lt 50 ] || { ctl zonestatus ri.test; fail "R1/ri: the copy and its settings were not stored"; }; sleep 0.2; done
+i=0; until ctl -t 5 zonestatus ri.test | grep -q "settings=primary"; do i=$((i + 1)); kari_poll i 50 || fail "R2/ri: the settings of the primary are not in force after the transfer"; sleep 0.2; done
+i=0; until ctl -t 5 zonestatus ri.test | grep -q "^Store: copy serial 1, .*, the settings of the primary kept$"; do i=$((i + 1)); kari_poll i 50 || { ctl -t 5 zonestatus ri.test; fail "R1/ri: the copy and its settings were not stored"; }; sleep 0.2; done
 stop_secondary
 RI0=$(rix)
 start_secondary
@@ -407,7 +407,7 @@ stop_primary
 start_primary
 start_secondary KARIDNS_TEST_XFR_RX_CAP=0
 ctl retransfer ri.test > "$W/rc.txt" || { cat "$W/rc.txt"; fail "karictl retransfer ri.test"; }
-i=0; until ctl zonestatus ri.test | grep -q "^Store: copy serial 1, .*, the settings of the primary not kept (a restart asks for the whole zone)$"; do i=$((i + 1)); [ "$i" -lt 50 ] || { ctl zonestatus ri.test; fail "R2/ri: the copy without its settings was not stored"; }; sleep 0.2; done
+i=0; until ctl -t 5 zonestatus ri.test | grep -q "^Store: copy serial 1, .*, the settings of the primary not kept (a restart asks for the whole zone)$"; do i=$((i + 1)); kari_poll i 50 || { ctl -t 5 zonestatus ri.test; fail "R2/ri: the copy without its settings was not stored"; }; sleep 0.2; done
 [ "$(xfr xfr.rx_capped)" -ge 1 ] || fail "R2/ri: xfr.rx_capped $(xfr xfr.rx_capped)"
 kari_wait_log "$W/s.log" "settings.dat holds as many settings received from primaries as it may" 5 || fail "R2/ri: no WARNING for the cap"
 stop_secondary
@@ -416,12 +416,12 @@ start_secondary
 wait_serial ri.test 1 10 || fail "R2/ri: the restored copy is not answered"
 i=0
 while [ "$(grep -c "transfer of .ri.test/IN.: Extended AXFR started (serial 1)" "$W/p.log" || true)" -le "$RI0" ]; do
-    i=$((i + 1)); [ "$i" -lt 100 ] || { grep "ri.test" "$W/p.log" | tail -5; fail "R2/ri: the restored copy of a zone with request-ixfr no did not ask for the whole zone (the SOA check ended the refresh as up to date)"; }
+    i=$((i + 1)); kari_poll i 100 || { grep "ri.test" "$W/p.log" | tail -5; fail "R2/ri: the restored copy of a zone with request-ixfr no did not ask for the whole zone (the SOA check ended the refresh as up to date)"; }
     sleep 0.2
 done
-i=0; until ctl zonestatus ri.test | grep -q "settings=primary"; do i=$((i + 1)); [ "$i" -lt 50 ] || fail "R2/ri: the settings of the primary are not in force after the restart's whole transfer"; sleep 0.2; done
+i=0; until ctl -t 5 zonestatus ri.test | grep -q "settings=primary"; do i=$((i + 1)); kari_poll i 50 || fail "R2/ri: the settings of the primary are not in force after the restart's whole transfer"; sleep 0.2; done
 [ "$(xfr xfr.rx_lost)" = 1 ] || fail "R2/ri: xfr.rx_lost $(xfr xfr.rx_lost)"
-i=0; until ctl zonestatus ri.test | grep -q "^Store: copy serial 1, .*, the settings of the primary kept$"; do i=$((i + 1)); [ "$i" -lt 50 ] || { ctl zonestatus ri.test; fail "R2/ri: the whole transfer (no cap now) did not keep the settings"; }; sleep 0.2; done
+i=0; until ctl -t 5 zonestatus ri.test | grep -q "^Store: copy serial 1, .*, the settings of the primary kept$"; do i=$((i + 1)); kari_poll i 50 || { ctl -t 5 zonestatus ri.test; fail "R2/ri: the whole transfer (no cap now) did not keep the settings"; }; sleep 0.2; done
 stop_secondary
 pass "R2: the cap reached: request-ixfr no: the restored copy asks for the whole zone (the SOA check is skipped) and the settings of the primary are in force again (and kept from then on)"
 
@@ -433,7 +433,7 @@ pass "R2: the cap reached: request-ixfr no: the restored copy asks for the whole
 write_secondary "$STORE" "$(szone h1.test '')"
 start_secondary
 wait_serial h1.test 1 10 || fail "tick: h1.test was not transferred"
-i=0; until ctl zonestatus h1.test | grep -q "^Store: copy serial 1"; do i=$((i + 1)); [ "$i" -lt 50 ] || fail "tick: the copy was not stored"; sleep 0.2; done
+i=0; until ctl -t 5 zonestatus h1.test | grep -q "^Store: copy serial 1"; do i=$((i + 1)); kari_poll i 50 || fail "tick: the copy was not stored"; sleep 0.2; done
 stop_secondary
 zone h1.test 2 20
 kill -HUP "$PPID_"
@@ -444,7 +444,7 @@ ctl zonestatus h1.test | grep -q "^Store: restore pending" || fail "tick: h1.tes
 sleep 2                                                     # (a tick that did not skip the entry would have refreshed it by now: the first tick starts it at once)
 [ "$(grep -c "transfer of .h1.test/IN." "$W/p.log" || true)" = "$H0" ] || fail "tick: the primary was asked for h1.test while its restore was pending"
 [ "$(xfr xfr.restored)" = 0 ] || fail "tick: restored before the hold ended"
-q h1.test SOA
+q h1.test SOA +time=2
 grep -q "status: NOERROR" "$W/q.txt" && fail "tick: h1.test is answered while its restore is pending and nothing was transferred"
 wait_serial h1.test 2 20 || fail "tick: h1.test was not refreshed after the restore"
 [ "$(xfr xfr.restored)" = 1 ] || fail "tick: the copy was not restored (xfr.restored $(xfr xfr.restored))"
@@ -473,7 +473,7 @@ start_secondary
 wait_serial d7.test 100 10 || fail "7: the file of d7.test was not loaded"
 ctl retransfer d7.test > "$W/rc.txt" || { cat "$W/rc.txt"; fail "karictl retransfer"; }
 wait_serial d7.test 50 10 || fail "7: karictl retransfer did not take the lower serial"
-i=0; until ctl zonestatus d7.test | grep -q "^Store: copy serial 50"; do i=$((i + 1)); [ "$i" -lt 50 ] || fail "7: the retransfer was not stored"; sleep 0.2; done
+i=0; until ctl -t 5 zonestatus d7.test | grep -q "^Store: copy serial 50"; do i=$((i + 1)); kari_poll i 50 || fail "7: the retransfer was not stored"; sleep 0.2; done
 stop_secondary
 stop_primary
 start_secondary
@@ -514,16 +514,16 @@ wait_serial exp.test 1 10 || fail "17: exp.test was not transferred"
 stop_primary
 i=0
 while :; do
-    q www.exp.test A
+    q www.exp.test A +time=1                                 # (the stale answers last 3 s: a lost query must not take them all)
     grep -q "EDE: 3" "$W/q.txt" && break
-    i=$((i + 1)); [ "$i" -lt 100 ] || fail "17: exp.test did not expire"; sleep 0.2
+    i=$((i + 1)); kari_poll i 100 || fail "17: exp.test did not expire"; sleep 0.2
 done
 grep -q "status: NOERROR" "$W/q.txt" || fail "17: serve-stale before the limit"
 i=0
 while :; do
     q www.exp.test A
     grep -q "status: SERVFAIL" "$W/q.txt" && break
-    i=$((i + 1)); [ "$i" -lt 50 ] || fail "17: secondary-stale-max 3 did not end the stale answers"; sleep 0.2
+    i=$((i + 1)); kari_poll i 50 || fail "17: secondary-stale-max 3 did not end the stale answers"; sleep 0.2
 done
 grep -q "EDE: 24" "$W/q.txt" || fail "17: SERVFAIL past secondary-stale-max without EDE 24"
 kari_wait_log "$W/s.log" "secondary-expired: stale-limit zone 'exp.test.' view '[^']*' expired for .*, secondary-stale-max 3s reached: answering SERVFAIL (EDE 24) from now on" 5 ||

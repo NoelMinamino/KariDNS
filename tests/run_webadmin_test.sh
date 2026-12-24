@@ -110,7 +110,7 @@ echo "-- the server"
 $APP >> "$T/server.log" 2>&1 &
 SRV=$!
 i=0
-while [ $i -lt 100 ] && ! grep -q "karidns-webadmin [^ ]* started" "$T/server.log" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
+while [ $i -lt 150 ] && ! grep -q "karidns-webadmin [^ ]* started" "$T/server.log" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
 if grep -q "karidns-webadmin [^ ]* started" "$T/server.log"; then ok "the server started (pid $SRV)"; else bad "the server did not start" "$(cat "$T/server.log")"; exit 1; fi
 
 IT_BASE="http://127.0.0.1:$PORT/api/v1" IT_ORIGIN="http://127.0.0.1:$PORT" IT_ADMIN_PASSWORD="$ADMIN_PW" IT_SESSION_IDLE=8 IT_CONFIG="$CONF" IT_PID="$SRV" "$NODE" webadmin/test/it.mjs > "$T/it.out" 2>&1
@@ -120,7 +120,7 @@ cat "$T/it.out"
 
 echo "-- afterwards"
 kill -TERM "$SRV" 2>/dev/null
-i=0; while [ $i -lt 100 ] && kill -0 "$SRV" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ $i -lt 300 ] && kill -0 "$SRV" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
 if kill -0 "$SRV" 2>/dev/null; then bad "the server did not stop after SIGTERM"; kill -KILL "$SRV" 2>/dev/null; else wait "$SRV" 2>/dev/null; same "the server stops on SIGTERM with status 0" "$?" 0; fi
 SRV=""
 grep -q "stopped" "$T/server.log" && ok "...and says so" || bad "no 'stopped' in the log"

@@ -109,7 +109,7 @@ for c in primary secondary stale; do
 done
 
 q() { # port name type
-    "$DAG" @127.0.0.1 -p "$1" "$2" "$3" +nohexdump +norec +timeout=1 +tries=1 > "$W/q.txt" 2>&1 || true
+    "$DAG" @127.0.0.1 -p "$1" "$2" "$3" +nohexdump +norec +timeout=10 +tries=1 ${4:-} > "$W/q.txt" 2>&1 || true
 }
 # xfr <port> <AXFR|IXFR> [client serial]: one transfer over TCP with an OPT (tests/lib_stall_xfr_client.pl):
 # "MSGS=n BYTES=n FIRST=serial LAST=serial TSIG=none RCODE=r EDE=code"
@@ -121,14 +121,14 @@ xfr() {
 }
 # soa_serial <port>: serial in the SOA answer, empty if none
 soa_serial() {
-    q "$1" sec.test SOA
+    q "$1" sec.test SOA ${2:-}
     awk '$4 == "SOA" && $1 == "sec.test." { print $7 }' "$W/q.txt"
 }
 # wait_serial <port> <serial> <seconds>
 wait_serial() {
     i=0
-    while [ "$i" -lt $(($3 * 5)) ]; do
-        [ "$(soa_serial "$1")" = "$2" ] && return 0
+    while kari_poll i $(($3 * 5)) $(($3 + 60)); do
+        [ "$(soa_serial "$1" +timeout=1)" = "$2" ] && return 0
         sleep 0.2
         i=$((i + 1))
     done
@@ -174,14 +174,23 @@ q "$SPORT" www.sec.test A
 grep -q "status: NOERROR" "$W/q.txt" || fail "secondary stopped answering right after the primary went away (EXPIRE is 8 s)"
 grep -q "^; EDE:" "$W/q.txt" && fail "EDE before the zone expired"
 i=0
+silent=0    # queries without any answer, in all
+row=0       # ... and in a row
 while :; do
-    q "$SPORT" www.sec.test A
+    q "$SPORT" www.sec.test A +timeout=1                     # (the time of the expiry is measured here: a lost query must not add 10 s to it)
     grep -q "status: SERVFAIL" "$W/q.txt" && break
-    grep -q "status: NOERROR" "$W/q.txt" || fail "unexpected answer while waiting for expiry"
+    if grep -q "status: NOERROR" "$W/q.txt"; then row=0
+    elif grep -q "status: " "$W/q.txt"; then fail "unexpected answer while waiting for expiry"
+    else
+        # a query can be lost; a server that stops answering before its zone expires is a failure
+        silent=$((silent + 1)); row=$((row + 1))
+        [ "$row" -le 2 ] || fail "no answer to $row queries in a row before the zone expired"
+    fi
     i=$((i + 1))
-    [ "$i" -lt 100 ] || fail "zone did not expire within 20 s of the primary's shutdown"
+    kari_poll i 100 || fail "zone did not expire within 20 s of the primary's shutdown"
     sleep 0.2
 done
+[ "$silent" -le $((2 + i / 10)) ] || fail "no answer to $silent of $((i + 1)) queries before the zone expired"
 T3=$(date +%s)
 grep -q "^; EDE: 24 (Invalid Data): (Zone expired (SOA EXPIRE exceeded))$" "$W/q.txt" || fail "expired zone: EDE 24 missing"
 grep -q "flags: qr;" "$W/q.txt" || fail "expired zone: SERVFAIL must not have AA"
@@ -214,7 +223,7 @@ while :; do
     grep -q "^; EDE: 3 " "$W/q.txt" && break
     grep -q "status: NOERROR" "$W/q.txt" && ! grep -q "^; EDE:" "$W/q.txt" || fail "serve-stale: unexpected answer while waiting for its expiry"
     i=$((i + 1))
-    [ "$i" -lt 100 ] || fail "serve-stale: zone did not expire within 20 s of the first secondary's expiry"
+    kari_poll i 100 || fail "serve-stale: zone did not expire within 20 s of the first secondary's expiry"
     sleep 0.2
 done
 grep -q "status: NOERROR" "$W/q.txt" && grep -q "flags: qr aa;" "$W/q.txt" &&

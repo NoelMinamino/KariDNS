@@ -153,7 +153,7 @@ run_one() {
     SERVER_PID=$!
     # wait up to ~3s for the server to answer (or to exit)
     i=0
-    while [ $i -lt 30 ]; do
+    while kari_poll i 30; do
         kill -0 "$SERVER_PID" 2>/dev/null || break
         # dag exits 0 even on a timeout, so look for an actual answer
         out="$("$DAG" @127.0.0.1 -p $LPORT fi.test. SOA +time=1 +tries=1 +short 2>/dev/null)"

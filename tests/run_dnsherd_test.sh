@@ -35,7 +35,8 @@ FAILED=0
 fail() { echo "FAIL: $*"; FAILED=1; }
 OUT="$W/out"; ERR="$W/err"; RC=0
 # run ARGS: dnsherd with a JSON report; OUT, ERR, RC
-run() { "$DH" -j "$@" > "$OUT" 2> "$ERR"; RC=$?; }
+# -t 10: these runs are answered; the default of 1 s would add retries on a host that stalls.  A run that must time out gives its own -t (the later one wins)
+run() { "$DH" -j -t 10 "$@" > "$OUT" 2> "$ERR"; RC=$?; }
 # j FIELD: a field of the whole run (srv: of one server)
 j() { sed -n 's/,"servers":.*//; s/.*[{,]"'"$1"'":\([0-9.]*\).*/\1/p' "$OUT" | head -1; }
 # srv N FIELD: a field of server N (from 0) in the report
@@ -55,6 +56,10 @@ between() { perl -e 'exit !($ARGV[0] ne "" && $ARGV[0] >= $ARGV[1] && $ARGV[0] <
 SEQ="-c 1 -Q 5 --seed 99"
 # newlog: the server logs start again (the servers append)
 newlog() { : > "$W/log1"; : > "$W/log2"; }
+# bg ARGS: dnsherd in the background: OUT, ERR, BG.  The files are emptied here, not only by the child: until the child has opened them they hold the lines of the run
+# before, and a wait for a line of this run would end at once.  A SIGTERM then meets a child that is still the shell, which dies of it, or loses it (FreeBSD's sh:
+# taken by the handler of the trap that the child inherited, and gone with the exec), and dnsherd runs on
+bg() { : > "$OUT"; : > "$ERR"; "$DH" -t 10 "$@" > "$OUT" 2> "$ERR" & BG=$!; PIDS="$PIDS $BG"; }
 wait_exit() { # PID SECONDS
     _i=0
     while kill -0 "$1" 2>/dev/null; do
@@ -69,7 +74,7 @@ wait_exit() { # PID SECONDS
 # The first label that is one of the words below says what happens; the rest answer with an A record.  COUNTERS are by the whole name.
 cat > "$W/mock.pl" <<'PERL'
 use strict; use warnings; use IO::Socket::INET; use IO::Select; use Time::HiRes 'time'; use Socket;
-my ($port, $log, $ctl) = @ARGV;   # $ctl: a file: "down" drops all, "slow" answers after 60 ms
+my ($port, $log, $ctl) = @ARGV;   # $ctl: a file: "down" drops all, "slow" answers after 300 ms
 my $u = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => $port, Proto => 'udp') or die "udp: $!";
 my $t = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => $port, Proto => 'tcp', Listen => 100, ReuseAddr => 1) or die "tcp: $!";
 setsockopt($u, SOL_SOCKET, SO_RCVBUF, 1 << 18);
@@ -123,7 +128,7 @@ sub answer {
     my @m = ($m);
     @m = (pack('n', $id ^ 1) . substr($m, 2), $m) if $w eq 'stray';
     @m = (substr $m, 0, length($m) - 14) if $w eq 'junk' && $k == 1;   # cut in the answer
-    return ($mode eq 'slow' ? 0.06 : 0, @m);
+    return ($mode eq 'slow' ? 0.3 : 0, @m);
 }
 my $sel = IO::Select->new($u, $t);
 print STDERR "serving\n";
@@ -191,7 +196,7 @@ awk '$8 != 1232 || $10 != 1 || $11 == "-" { bad = 1 } END { exit bad }' "$W/log1
 perl -MJSON::PP -e 'local $/; my $r = JSON::PP->new->decode(<STDIN>); die unless $r->{tool} eq "dnsherd" && @{$r->{servers}} == 1 && $r->{latency_s}{p50} > 0 && $r->{latency_s}{max} < 5' < "$OUT" || fail "the JSON report: $(cat "$OUT")"
 run -s "127.0.0.1:$PX" -n www.example.test -N 5 -Q 100 -c 5 -t 0.05 --backoff 1
 [ "$RC" -eq 1 ] && grep -q 'no lookup succeeded' "$ERR" && [ "$(j amplification)" = 3.000000 ] && [ "$(j failed)" = 5 ] || fail "no server: exit $RC, $(cat "$OUT" "$ERR")"
-"$DH" -s "$S1" -n www.example.test -c 10 -Q 100 -l 2.3 -S 1 --forwarders 0.5 -T 2 > "$OUT" 2> "$ERR"; RC=$?
+"$DH" -t 10 -s "$S1" -n www.example.test -c 10 -Q 100 -l 2.3 -S 1 --forwarders 0.5 -T 2 > "$OUT" 2> "$ERR"; RC=$?
 [ "$RC" -eq 0 ] && grep -q 'dnsherd: 10 clients (5 stubs, 5 forwarders), 2 threads' "$OUT" && grep -q '^  Amplification: *0\.' "$OUT" && [ "$(grep -c '^\[Interval\] t=.*amplification=' "$OUT")" -ge 2 ] || fail "the text report: $(cat "$OUT" "$ERR")"
 echo "ok: 200 lookups are 200 queries, with fresh ports and IDs; a dead port is an amplification of 3 and exit 1; the text report"
 
@@ -219,7 +224,8 @@ want "truncated answers" lookups=50 ok=50 udp=50 tcp=50 truncated=50 retries=0 a
 [ "$(grep -c ' tcp ' "$W/log1")" = 50 ] || fail "TCP queries at the server: $(grep -c ' tcp ' "$W/log1")"
 run -s "$S1" -n www.example.test -N 50 -Q 200 -c 10 --tcp
 want "--tcp" ok=50 udp=0 tcp=50
-run -s "127.0.0.1:$PX" -n www.example.test -N 3 -c 3 --tcp -Q 50
+# (the refusal is a reset, and FreeBSD sends about 200 a second for the whole host: beside a load it comes for a later SYN, after 1, 3, 7 ... s)
+run -s "127.0.0.1:$PX" -n www.example.test -N 3 -c 3 --tcp -Q 50 -t 30 --max-timeout 30
 [ "$RC" -eq 1 ] && [ "$(j net_errors)" = 9 ] || fail "TCP to a closed port: exit $RC $(cat "$OUT")"
 # loopback source to a non-loopback destination (RFC 1122): the kernel refuses connect() (Linux EINVAL) or send() (FreeBSD EADDRNOTAVAIL); nothing is sent
 run --bind-addrs 127.0.0.1 -s 192.0.2.1:53 -n www.example.test -N 2 -c 2 -Q 50
@@ -291,7 +297,8 @@ wait_exit "$HP" 30 || fail "the run did not end"
 wait "$HP"; RC=$?
 want "a server that is down for a while" failed=0
 between "$down" 5 5 || fail "the dead server got $down queries while it was down"
-perl -e 'my @t = map { (split)[0] } <STDIN>; my @g = map { $t[$_] - $t[$_ - 1] } 1 .. $ARGV[0] - 1; shift @g; exit !(@g == 3 && !grep { $_ < 0.95 } @g)' "$down" < "$W/log1" || fail "the probes are not --reprobe apart: $(cut -d' ' -f1 "$W/log1" | head -5 | tr '\n' ' ')"
+# (the times are the server's: one line logged late by a stalled host makes the next gap short, so two of the three gaps must show the wait)
+perl -e 'my @t = map { (split)[0] } <STDIN>; my @g = map { $t[$_] - $t[$_ - 1] } 1 .. $ARGV[0] - 1; shift @g; exit !(@g == 3 && (grep { $_ >= 0.95 } @g) >= 2)' "$down" < "$W/log1" || fail "the probes are not --reprobe apart: $(cut -d' ' -f1 "$W/log1" | head -5 | tr '\n' ' ')"
 [ "$(srv 0 answers)" -ge 4 ] || fail "the server that came back is not used again ($(srv 0 answers) answers since $back): $(cat "$OUT")"
 [ "$(j dead_marks)" -ge 1 ] || fail "no server was given up: $(cat "$OUT")"
 echo slow > "$W/ctl1"
@@ -306,10 +313,10 @@ echo "ok: a dead server is left alone, probed and used again; the slow one is as
 # ---------------------------------------------------------------- 9. the forwarder's cache
 F="--forwarders 1 -c 1 -Q 100 --seed 99"
 # cached WHAT FIELD N: N questions went out, and every other lookup was a FIELD.  Two lookups for a name that is not there yet are two questions, so on
-# a host that answers slowly there can be a few more
+# a host that answers slowly there can be more (a cache that does not work sends one for every lookup)
 cached() {
     want "cache: $1" failed=0
-    between "$(j queries)" "$3" $(($3 + 4)) && [ "$(j $2)" = $(($(j lookups) - $(j queries))) ] || fail "cache: $1: $(j queries) queries, $(j $2) $2: $(cat "$OUT")"
+    between "$(j queries)" "$3" $(($3 + 15)) && [ "$(j $2)" = $(($(j lookups) - $(j queries))) ] || fail "cache: $1: $(j queries) queries, $(j $2) $2: $(cat "$OUT")"
 }
 # shellcheck disable=SC2086
 run -s "$S1" -n www.example.test -N 50 $F; cached positive hit 1
@@ -327,9 +334,9 @@ run -s "$S1" -n nodata.example.test -N 60 $F -q AAAA:1,MX:1; cached "NODATA by t
 # the DO bit has its own entries
 # shellcheck disable=SC2086
 run -s "$S1" -n www.example.test -N 60 $F --do 0.5; cached DO hit 2
-# the TTL: 1 s for this name, so about one query a second.  CNAME: the target has a TTL of 1 s, the alias of 300
+# the TTL: 1 s for this name, so about one query a second (4 here; up to 9 seen on a loaded host; a TTL of 0.1 s gives about 30).  CNAME: the target has a TTL of 1 s, the alias of 300
 # shellcheck disable=SC2086
-run -s "$S1" -n short.example.test -l 3.2 $F; [ "$RC" -eq 0 ] && between "$(j queries)" 3 8 || fail "cache: a TTL of 1 s over 3.2 s: $(j queries) queries"
+run -s "$S1" -n short.example.test -l 3.2 $F; [ "$RC" -eq 0 ] && between "$(j queries)" 3 20 || fail "cache: a TTL of 1 s over 3.2 s: $(j queries) queries"
 # shellcheck disable=SC2086
 run -s "$S1" -n cname.example.test -n target.example.test -N 50 $F -Q 400; cached CNAME hit 1
 # stubs do not cache
@@ -386,8 +393,7 @@ run -s "$S1" -n www.example.test -Q 200 --burst 0.2:0.8 -l 2 --seed 11
 [ "$RC" -eq 0 ] && between "$(j lookups)" 310 490 || fail "--burst: $(j lookups) lookups, expected about 400"
 run -s "$S1" -n www.example.test -N 50 -Q 1000 --max-outstanding 1 -c 50 -t 0.2 --tcp
 [ "$RC" -eq 0 ] && [ "$(j overrun)" -ge 1 ] || fail "--max-outstanding 1: $(cat "$OUT")"
-"$DH" -j -s "$S1" -n www.example.test -Q 50 -l 60 -S 0.2 > "$OUT" 2> "$ERR" &
-HP=$!; PIDS="$PIDS $HP"
+bg -j -s "$S1" -n www.example.test -Q 50 -l 60 -S 0.2; HP=$BG
 kari_wait_log "$ERR" '^\[Interval\]' 15 2 || fail "no interval lines on the standard error with -j"
 kill -INT "$HP"; wait_exit "$HP" 10 || { kill -9 "$HP"; fail "SIGINT did not end the run"; }
 wait "$HP"; RC=$?
@@ -487,7 +493,7 @@ run $C; [ "$RC" -eq 2 ] && grep -q 'wants a key' "$ERR" || fail "no key: exit $R
 echo "ok: the shared key"
 
 # an agent killed in the run; then the controller interrupted: exit 3, and the agents are free again
-"$DH" --agents "$AG" -s "$S1" -n www.example.test -Q 100 -l 60 -S 0.5 --agent-timeout 10 > "$OUT" 2> "$ERR" & CP=$!; PIDS="$PIDS $CP"
+bg --agents "$AG" -s "$S1" -n www.example.test -Q 100 -l 60 -S 0.5 --agent-timeout 10; CP=$BG
 kari_wait_log "$OUT" '^\[Interval\]' 20 2 || fail "the run with agents did not start: $(cat "$ERR")"
 kill -9 "$PA2"
 wait_exit "$CP" 20 || { kill -9 "$CP"; fail "the controller did not end after an agent was killed"; }
@@ -495,10 +501,10 @@ wait "$CP"; RC=$?
 [ "$RC" -eq 3 ] && grep -q "aborted: agent 127.0.0.1:$A2" "$ERR" && ! grep -q Amplification "$OUT" || fail "an agent killed in the run: exit $RC $(cat "$ERR")"
 for how in "" --no-local; do
     # shellcheck disable=SC2086
-    "$DH" --agents "127.0.0.1:$A1" $how -s "$S1" -n www.example.test -Q 100 -l 60 -S 0.5 --agent-timeout 10 > "$OUT" 2> "$ERR" & CP=$!; PIDS="$PIDS $CP"
+    bg --agents "127.0.0.1:$A1" $how -s "$S1" -n www.example.test -Q 100 -l 60 -S 0.5 --agent-timeout 10; CP=$BG
     kari_wait_log "$OUT" '^\[Interval\]' 20 2 || fail "the run $how did not start: $(cat "$ERR")"
     kill -TERM "$CP"
-    wait_exit "$CP" 15 || { kill -9 "$CP"; fail "the controller $how did not end after SIGTERM"; }
+    wait_exit "$CP" 15 || { _s=$(kari_proc_line "$CP"); kill -9 "$CP"; fail "the controller $how did not end after SIGTERM: $_s $(tail -3 "$OUT" "$ERR")"; }
     wait "$CP"; RC=$?
     [ "$RC" -eq 3 ] || fail "an interrupted controller $how: exit $RC $(cat "$ERR")"
 done

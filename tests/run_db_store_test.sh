@@ -7,7 +7,7 @@
 #   - every query is answered; the first pass over the zones reads them from the loader (the fetch counter of dbstatus goes up) and the store holds them all afterwards
 #   - after zones were taken out of memory a second pass is answered by ATTACH: the fetch counter stays where it was, the attach counter of `karictl store` goes up, zones were
 #     detached, and the answers (answer, authority and additional sections of a set of queries on a subset of the zones) are those of the reference server, byte for byte
-#   - kill -9 of the server, a restart on the same store, the loader stopped (SIGSTOP) once the directory is there: the zones are answered from the store alone (no fetch), the
+#   - kill -9 of the server (once the end of the first fill is on disk: before that a crash goes back to the empty store), a restart on the same store, the loader stopped (SIGSTOP) once the directory is there: the zones are answered from the store alone (no fetch), the
 #     answers are the reference's
 #   - one byte of a record is damaged (the server stopped cleanly first): that zone is read from the database (a fetch, the damage is counted, a line is logged) and answered
 #     right; the other zones still attach
@@ -64,13 +64,39 @@ stop_one() {
     [ -n "$p" ] && echo "  (stop of $p: $((i / 10)).$((i % 10)) s, the rest of the instance $((j / 10)).$((j % 10)) s)" >> "$T/stops.log"
     return 0
 }
-# kill9_a: kill -9 of the server under test (a.conf), and the wait until none of its processes is left (a Backend in an fsync() ends only when the fsync() returns: under a
+# kill9_a N: kill -9 of the server under test (a.conf), and the wait until none of its processes is left (a Backend in an fsync() ends only when the fsync() returns: under a
 # disk load the next start met its control socket, "Another KariDNS instance is already running", 2026-11-26)
+# Before it, the wait until the N zones are stored AND the end of the first fill is on disk.  store.zones.stored counts the zones in the store of the running server; the first fill of an empty
+# store keeps no journal, and a crash before the checkpoint that ends it goes back to the empty store (docs/karidns.md, "The first fill without a journal"): store.bulk.active=0 and
+# store.bulk.end_pending=0 say that it is over.  That checkpoint is about ten fsync(): 0.1 s on an idle disk, more than the queries before the kill take when each of them waits a second or two (a full
+# suite, 2026-12-24: the restarted store was empty, and the queries to a stopped loader ran into the time limit of the suite)
+fill_state() { $KA store -k 2>/dev/null | grep -E '^store\.(zones\.(stored|known)|bulk\.(active|end_pending|checkpoints)|checkpoint\.count|state|journal\.state)=' | tr '\n' ' '; }
+durable() {
+    FST=$(fill_state)
+    ds=$(echo "$FST" | sed -n 's/.*store\.zones\.stored=\([0-9]*\) .*/\1/p')
+    [ "${ds:-0}" -ge "$1" ] || return 1
+    case "$FST" in *"store.bulk.active=0 "*) ;; *) return 1;; esac
+    case "$FST" in *"store.bulk.end_pending=0 "*) return 0;; esac
+    return 1
+}
 kill9_a() {
+    dt0=$(date +%s)
+    if waitfor 300 durable "$1"; then echo "  before kill -9 ($(($(date +%s) - dt0)) s waited until the first fill was on disk): $FST"
+    else fail "the $1 zones of the store are not durable after $(($(date +%s) - dt0)) s, the kill comes too early: $FST"; grep -E 'bulk fill|first fill|store\.(write|open)' "$T/a.log" | tail -5; fi
     kari_kill_tree "$SRV"; SRV=""
     j=0; while [ -n "$(kari_conf_pids "$T/a.conf")" ] && [ $j -lt 600 ]; do sleep 0.1; j=$((j + 1)); done
     [ $j -lt 600 ] || echo "  (processes of a.conf left 60 s after kill -9: $(kari_conf_pids "$T/a.conf" | tr '\n' ' '))"
     sleep 0.5
+}
+# recovered N: after a kill -9 and a restart: the store holds its N zones, and what the restart found (recovery_diag prints it when it does not)
+recovery_diag() {
+    echo "  the restart: $($KA store -k 2>/dev/null | grep -E '^store\.(zones\.(stored|known)|recovery\.(created|was_clean|rebuilt|records_replayed|used_older_super)|bulk\.(resumed|recoveries|recovered_known))=' | tr '\n' ' ')"
+    grep -h -E 'bulk fill|zone store (is on|was created)|moved aside|superblock|store: recovered' "$T/a.log" | cut -c1-300 | tail -6
+}
+recovered() {
+    [ "$(sf store.zones.stored)" -ge "$1" ] 2>/dev/null && [ "$(sf store.bulk.recoveries)" = 0 ] && return 0
+    fail "the store lost zones at the kill -9 ($(sf store.zones.stored) of $1 stored now, what is missing is read from the database again)"; recovery_diag
+    return 1
 }
 ZFS_DS=""
 TMPFS_MP=""
@@ -146,16 +172,16 @@ start_one() {   # start_one a|b : sets SRV / REF
     while [ $i -lt 1200 ] && ! grep -q "\[DB\] initial load complete" "$T/$1.log" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
     grep -q "\[DB\] initial load complete" "$T/$1.log" && pass "server $1: the startup batch is complete" || { fail "server $1: no 'initial load complete'"; tail -20 "$T/$1.log"; }
 }
-sf() {   # sf KEY: a value of `karictl store -k` on the server under test
-    $KA store -k 2>/dev/null | sed -n "s/^$1=//p" | head -1
+sf() {   # sf KEY: a value of `karictl -t 5 store -k` on the server under test
+    $KA -t 5 store -k 2>/dev/null | sed -n "s/^$1=//p" | head -1
 }
-fetches() { $KA dbstatus 2>/dev/null | grep '^fetch:' | head -1 | sed -n 's/.* issued=\([0-9]*\).*/\1/p'; }
+fetches() { $KA -t 5 dbstatus 2>/dev/null | grep '^fetch:' | head -1 | sed -n 's/.* issued=\([0-9]*\).*/\1/p'; }
 park_drops() { echo "store.park.drop room=$(sf store.park.drop.room) timeout=$(sf store.park.drop.timeout) queue=$(sf store.park.drop.queue)"; }
 zname() { printf 'z%04d.test' "$1"; }
 waitfor() {   # waitfor SECONDS COMMAND...
     w=$1; shift
     i=0
-    while [ $i -lt $((w * 10)) ]; do "$@" && return 0; sleep 0.1; i=$((i + 1)); done
+    while kari_poll i $((w * 10)) $((w + 60)); do "$@" && return 0; sleep 0.1; i=$((i + 1)); done
     return 1
 }
 # pass_all FIRST LAST STEP: a www query for each zone, 8 at a time; prints the number that were not answered with 192.0.2.80
@@ -298,13 +324,15 @@ echo "  answers on the subset: the server with the store against the reference"
 subset_answers "$PB" "$T/ref.ans" ref
 subset_answers "$PA" "$T/a1.ans"
 if cmp -s "$T/ref.ans" "$T/a1.ans" && [ -s "$T/ref.ans" ]; then pass "the answers are the reference's ($(grep -c '^##' "$T/ref.ans") queries, $(wc -l < "$T/ref.ans" | tr -d ' ') lines)"; else fail "the answers differ from the reference"; subset_diff "$T/ref.ans" "$T/a1.ans"; fi
-waitfor 30 stored_all >/dev/null
 
 echo "== kill -9, a restart on the same store, the loader stopped: answered from the store alone"
-kill9_a
+kill9_a "$NZ"
 conf a "memory-limit 1m; store \"$T/store\"; store-threads 2; store-mode ${STORE_MODE:-auto};"
 start_one a
 grep -q "\[Store\] the zone store is on" "$T/a.log" && pass "the store was opened again ($(grep '\[Store\] the zone store is on' "$T/a.log" | sed 's/.*zone store is on: //'))" || fail "no 'zone store is on' line after the restart: $(grep Store "$T/a.log" | head -3)"
+# (with the loader stopped a query of a zone that is not in the store waits for its 8 s: 2000 of them are half an hour.  They are sent only to a store that has every zone)
+if recovered "$NZ"; then
+pass "the store has all $NZ zones after the kill -9"
 LPID=$(sed -n 's/.*Database loader .* started (pid \([0-9]*\)).*/\1/p' "$T/a.log" | tail -1)
 if [ -n "$LPID" ]; then kill -STOP "$LPID"; pass "the loader (pid $LPID) is stopped"; else fail "could not find the loader process"; fi
 pass_all 1 "$NZ" 1
@@ -314,6 +342,7 @@ pass_all 1 "$NZ" 1
 subset_answers "$PA" "$T/a2.ans"
 if cmp -s "$T/ref.ans" "$T/a2.ans"; then pass "the answers after the restart are the reference's"; else fail "the answers after the restart differ"; subset_diff "$T/ref.ans" "$T/a2.ans"; fi
 [ -n "$LPID" ] && kill -CONT "$LPID" 2>/dev/null
+fi
 
 echo "== a damaged record: that zone is read from the database, the others still attach"
 stop_one "$SRV"; SRV=""
@@ -336,7 +365,7 @@ r=$(./dag @127.0.0.1 -p "$PA" "www.$DZ" A +short +nohexdump +time=10 +tries=1 2>
 [ "$(fetches)" -ge 1 ] 2>/dev/null && pass "it was fetched (fetch issued=$(fetches))" || fail "no fetch for the damaged zone"
 dmg=$(sf store.attach.fail.checksum); inv=$(sf store.attach.fail.invalid); rec=$(sf store.attach.fail.record)
 [ "$(( ${dmg:-0} + ${inv:-0} + ${rec:-0} ))" -ge 1 ] && pass "the damage was counted (checksum $dmg, invalid $inv, record $rec)" || fail "no attach failure was counted: $($KA store | head -30)"
-grep -q "\[Store\] the record of zone '$DZ\.' .* cannot be used" "$T/a.log" && pass "the log says so" || fail "no log line about $DZ: $(grep -i store "$T/a.log" | head -3)"
+grep -q "\[Store\] (store.damaged) the record of zone '$DZ\.' .* cannot be used" "$T/a.log" && pass "the log says so" || fail "no log line about $DZ: $(grep -i store "$T/a.log" | head -3)"
 B1=$(sf store.attach.count)
 pass_all 1 "$NZ" 7
 [ "$PASS_BAD" = 0 ] && pass "$PASS_N other queries are answered right" || fail "$PASS_BAD of $PASS_N queries were wrong"
@@ -406,13 +435,13 @@ nsq "$PB" "$T/ns.ref2"
 nsq "$PA" "$T/ns.a2"
 cmp -s "$T/ns.ref2" "$T/ns.a2" && pass "the answers after the change are the reference's" || { fail "the answers after the change differ"; diff "$T/ns.ref2" "$T/ns.a2" | head -10; }
 # kill -9, a restart on the same store
-kill9_a
+kill9_a 2
 conf a "store \"$T/store5\"; store-threads 2; store-mode ${STORE_MODE:-auto};"
 start_one a
 waitfor 30 ns_chg && pass "after kill -9 and a restart the zone is served again" || fail "after the restart the long zone is not served"
 nsq "$PA" "$T/ns.a3"
 cmp -s "$T/ns.ref2" "$T/ns.a3" && pass "the answers after the restart are the reference's, byte for byte" || { fail "the answers after the restart differ"; diff "$T/ns.ref2" "$T/ns.a3" | head -10; }
-[ "$(sf store.zones.nonstore)" = 0 ] && [ "$(sf store.zones.stored)" = 2 ] && pass "both zones are in the store after the restart" || fail "nonstore=$(sf store.zones.nonstore) stored=$(sf store.zones.stored) after the restart"
+[ "$(sf store.zones.nonstore)" = 0 ] && [ "$(sf store.zones.stored)" = 2 ] && pass "both zones are in the store after the restart" || { fail "nonstore=$(sf store.zones.nonstore) stored=$(sf store.zones.stored) after the restart"; recovery_diag; }
 # a clean restart as well
 stop_one "$SRV"; SRV=""
 start_one a
@@ -592,11 +621,11 @@ scrub_done() { [ "$(sf store.scrub.passes)" -ge 1 ] 2>/dev/null; }
 waitfor 120 scrub_done && pass "the scrub pass is over: $(sf store.scrub.zones_checked) zones, $(sf store.scrub.bytes_checked) bytes read, bad images $(sf store.scrub.bad_images), bad cells $(sf store.scrub.bad_cells), bad index $(sf store.scrub.bad_index)" || fail "the scrub did not end: $($KA store | grep -A12 '^scrub:')"
 [ "$(sf store.scrub.bad_images)$(sf store.scrub.bad_cells)$(sf store.scrub.bad_index)" = 000 ] && pass "the scrub found nothing wrong" || fail "the scrub found damage"
 # kill -9 and a restart
-kill9_a
+kill9_a "$NZ"
 start_one a
 subset_answers "$PA" "$T/cl.a3"
 cmp -s "$T/cl.ref" "$T/cl.a3" && pass "after kill -9 and a restart the answers are the reference's" || { fail "after the restart the answers differ"; diff "$T/cl.ref" "$T/cl.a3" | head -6; }
-[ "$(sf store.zones.stored)" = "$NZ" ] && [ "$(sf store.recovery.rebuilt)" = 0 ] && pass "the restart found every zone in the store without a rebuild" || fail "stored=$(sf store.zones.stored) rebuilt=$(sf store.recovery.rebuilt)"
+[ "$(sf store.zones.stored)" = "$NZ" ] && [ "$(sf store.recovery.rebuilt)" = 0 ] && pass "the restart found every zone in the store without a rebuild" || { fail "stored=$(sf store.zones.stored) rebuilt=$(sf store.recovery.rebuilt)"; recovery_diag; }
 stop_one "$SRV"; SRV=""
 stop_one "$REF"; REF=""
 set_serial 1
@@ -638,7 +667,7 @@ if mount -t tmpfs -o size=${STORE_TMPFS_SIZE:-64m} tmpfs "$T/small" 2> "$T/mount
         waitfor 90 bulk_over && pass "the unlogged first fill is over: what is written from here on needs room in the journal" || fail "the unlogged first fill goes on: store.bulk.active=$(sf store.bulk.active)"
     fi
     st_bad=0; i=0
-    while [ $i -lt 5 ]; do [ "$(sf store.state)" = degraded ] && [ "$(sf store.space.level)" = degraded ] || st_bad=$((st_bad + 1)); sleep 1; i=$((i + 1)); done
+    while kari_poll i 5; do [ "$(sf store.state)" = degraded ] && [ "$(sf store.space.level)" = degraded ] || st_bad=$((st_bad + 1)); sleep 1; i=$((i + 1)); done
     [ "$st_bad" = 0 ] && pass "while it is full the store says so for 5 s in a row (store.state=degraded, store.space.level=degraded): it does not go back to ok while images are refused" || fail "the store said ok $st_bad times in 5 s while full: state=$(sf store.state) level=$(sf store.space.level)"
     [ "${FB1:-0}" -lt "$NZ" ] 2>/dev/null && pass "the fill does not go through the store again while it is full ($FB1 bodies fetched for $NZ zones)" || fail "$FB1 bodies fetched for $NZ zones: the fill went through the store again while it was full"
     pass_all 1 "$NZ" 7
@@ -695,7 +724,7 @@ if mount -t tmpfs -o size=${STORE_TMPFS_SIZE:-64m} tmpfs "$T/small" 2> "$T/mount
     OLD_NZ=$NZ
     f_pass() { NZ=$2; pass_all "$1" "$2" "$3"; NZ=$OLD_NZ; }        # (pass_all goes on to NZ)
     f_secs() { f_pass $((F_P + 1)) $((F_P + F_S)) 1; [ "$PASS_BAD" = 0 ]; }
-    f_wait() { i=1; while ! f_secs && [ $i -lt 8 ]; do sleep 5; i=$((i + 1)); done; }      # (until every transfer was made)
+    f_wait() { i=1; while ! f_secs && kari_poll i 8; do sleep 5; i=$((i + 1)); done; }      # (until every transfer was made)
     f_wait
     [ "$PASS_BAD" = 0 ] && pass "all $PASS_N secondary zones are answered while the store is full" || fail "$PASS_BAD of $PASS_N secondary zones are not answered while the store is full: $(head -2 "$T/pass.bad" | tr '\n' ' ')"
     f_pass 1 "$F_P" 7
@@ -703,7 +732,7 @@ if mount -t tmpfs -o size=${STORE_TMPFS_SIZE:-64m} tmpfs "$T/small" 2> "$T/mount
     stop_one "$SRV"; start_one a
     f_wait
     f_deg && [ "$PASS_BAD" = 0 ] && pass "after a restart with the full store all $PASS_N secondary zones are answered again" || fail "after a restart with the full store (state=$(sf store.state)) $PASS_BAD of $PASS_N secondary zones are not answered: $(head -2 "$T/pass.bad" | tr '\n' ' ')"
-    f_a() { ./dag @127.0.0.1 -p "$PA" "www.$(zname "$1")" A +short +nohexdump +time=2 +tries=1 2>/dev/null | head -1; }
+    f_a() { ./dag @127.0.0.1 -p "$PA" "www.$(zname "$1")" A +short +nohexdump +time=${2:-10} +tries=1 2>/dev/null | head -1; }
     f_a 2 > /dev/null; f_a 3 > /dev/null; f_a 4 > /dev/null      # (in memory)
     # a primary becomes a secondary, one changes, one is deleted, a secondary is new
     sqlite3 "$T/db6/z.db" "INSERT INTO domains (name, type, master) VALUES ('$(zname $F_N)', 'SLAVE', '127.0.0.1:$PB'); $(sec_row "name = '$(zname 2)'")
@@ -722,9 +751,9 @@ if mount -t tmpfs -o size=${STORE_TMPFS_SIZE:-64m} tmpfs "$T/small" 2> "$T/mount
     # (known: the new one, and the primary that became a secondary, unless its image was stored before the change was taken: the record keeps that)
     f_room() { FK=$(sf store.zones.known); FI=$(sf store.zones.stored); [ "$(sf store.state)" = ok ] && [ "${FK:-0}" -gt "$F_S" ] && [ "${FI:-0}" -ge $((F_P - 2)) ] && [ $((FK + FI)) = $((F_P + F_S)) ]; }
     waitfor 150 f_room && pass "with room every primary has its image, and the database's changes are there without a reload (known=$FK stored=$FI)" || fail "with room: state=$(sf store.state) known=$FK (want $((F_S + 1)) or $((F_S + 2))) stored=$FI (want the rest of $((F_P + F_S)))"
-    f_now() { [ "$(f_a 2)" = 192.0.2.80 ] && [ "$(f_a 3)" = 192.0.2.81 ] && [ -z "$(f_a 4)" ] && [ "$(f_a "$F_N")" = 192.0.2.80 ] && $KA dbstatus "$(zname 2)" 2>/dev/null | grep -q SLAVE; }
+    f_now() { [ "$(f_a 2 2)" = 192.0.2.80 ] && [ "$(f_a 3 2)" = 192.0.2.81 ] && [ -z "$(f_a 4 2)" ] && [ "$(f_a "$F_N" 2)" = 192.0.2.80 ] && $KA dbstatus "$(zname 2)" 2>/dev/null | grep -q SLAVE; }
     waitfor 60 f_now && pass "the new version, the new zone and the new kind answer, the deleted zone does not" || fail "with room: kind $(f_a 2), changed $(f_a 3) (want 192.0.2.81), deleted $(f_a 4) (want nothing), new $(f_a "$F_N")"
-    grep -q "\[Store\] store: no room for zone images.*Changes of the database are not taken" "$T/a.log" && grep -q "\[Store\] store: there is room again" "$T/a.log" && pass "the log has the ERROR and the end of the state" || fail "the log does not say that the store is full, or that there is room again"
+    grep -q "\[Store\] (store.full) store: no room for zone images.*Changes of the database are not taken" "$T/a.log" && grep -q "\[Store\] store: there is room again" "$T/a.log" && pass "the log has the ERROR and the end of the state" || fail "the log does not say that the store is full, or that there is room again"
     [ "$(grep -c "could not record batch" "$T/a.log")" -le 1 ] && pass "the batches that were sent again add no lines" || fail "$(grep -c "could not record batch" "$T/a.log") lines about batches that could not be recorded (want 1)"
     f_pass 1 "$F_N" 7
     [ "$PASS_BAD" = 0 ] && pass "all $PASS_N sampled queries are answered right with room" || fail "$PASS_BAD of $PASS_N queries were wrong with room"
@@ -804,7 +833,7 @@ SQL
         is_degraded() { [ "$(sf store.state)" = degraded ] && [ "$(sf store.space.level)" = degraded ]; }
         waitfor 120 is_degraded && pass "$EXTRA more zones than the quota holds: the store is degraded (store.space.degraded_puts=$(sf store.space.degraded_puts), free $(sf store.space.fs_free_bytes), reserve $(sf store.space.reserve_bytes))" || fail "the store did not become degraded: state=$(sf store.state) free=$(sf store.space.fs_free_bytes) stored=$(sf store.zones.stored) known=$(sf store.zones.known)"
         waitfor 120 sh -c "[ \$($KA store -k 2>/dev/null | sed -n 's/^store.recon.bodies.known=//p' | head -1) = 0 ] || [ \$($KA store -k 2>/dev/null | sed -n 's/^store.state=//p' | head -1) = degraded ]"
-        grep -q "\[Store\] store: no room for zone images" "$T/a.log" && pass "the log has the ERROR: $(grep 'no room for zone images' "$T/a.log" | head -1 | cut -c1-200)" || fail "no 'no room for zone images' line in the log"
+        grep -q "\[Store\] (store.full) store: no room for zone images" "$T/a.log" && pass "the log has the ERROR: $(grep 'no room for zone images' "$T/a.log" | head -1 | cut -c1-200)" || fail "no 'no room for zone images' line in the log"
         [ "$(grep -c 'no room for zone images' "$T/a.log")" -le 3 ] && pass "the ERROR is said when it begins and every ten minutes, not for every zone ($(grep -c 'no room for zone images' "$T/a.log") time(s))" || fail "the ERROR was logged $(grep -c 'no room for zone images' "$T/a.log") times"
         [ "$(sf store.space.level)" = degraded ] && [ "$(sf store.state_bits)" -ge 1 ] && pass "karictl store: state degraded, store.space.level=degraded" || fail "space.level=$(sf store.space.level) state_bits=$(sf store.state_bits)"
         # every zone is answered right: the old ones from the store or the database, the new ones (no image) from the database

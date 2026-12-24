@@ -24,6 +24,10 @@ check (6). Section 6 also has the roll back.
   0.7). SQLite3: apply `db/karidns_ext.sqlite3.sql`, then `db/karidns_ext_key_algorithms.sqlite3.sql` with the `sqlite3` shell (once is enough; again does no
   harm; it stops at its first error, so a database another program holds is left as it was: stop the signer and the WebAdmin first), then
   `db/karidns_audit.sqlite3.sql`. The signer can use 18 only with OpenSSL 3.5 or later (FreeBSD 15.1); `karidns-signer --check` says whether it can.
+- **The signer's warnings** about a zone that it did sign (a key rollover that is not complete) are shown by the WebAdmin and its API: a new column `karidns_signer_state.last_warning`.
+  PostgreSQL gets it from `db/karidns_ext.pgsql.sql`; SQLite3: apply `db/karidns_ext_last_warning.sqlite3.sql` once after `db/karidns_ext.sqlite3.sql` (a second time it fails with
+  `duplicate column name` and changes nothing). Restart `karidns-signer` after that: it looks for the column when it connects. Without the column the signer works and has the
+  warnings in its log only; `karidns-signer --check` says so.
 - **ZONEMD is not written through the API** (WebAdmin, any zone, signed or not): a change set, an import, a new zone or a template with a ZONEMD (also `TYPE63`) is
   refused, and no policy lists it. Applying `db/karidns_ext.pgsql.sql` / `db/karidns_auth.sqlite3.sql` of 0.8 takes ZONEMD out of the policies that list it (the
   policy `all-types` of `karidns-webadmin --create-admin` does). A ZONEMD comes from `karidns-signer` (`zonemd`) or from a zone file (`karidns-zone import`).
@@ -34,6 +38,24 @@ check (6). Section 6 also has the roll back.
   `CREATE INDEX CONCURRENTLY IF NOT EXISTS audit_log_xid_idx ON karidns_auth.audit_log (xid)`. If a concurrent build is interrupted it leaves an invalid index that
   `IF NOT EXISTS` would skip; drop it with `DROP INDEX IF EXISTS karidns_auth.audit_log_xid_idx` and run the statement again.
 - **New RSA keys** have 2048 to 4096 bits: a request for another size fails (the API refuses it).
+
+## From 0.7.1 to 0.7.2
+
+Only the Linux `dag` deb and tarball change. A server of 0.7.1 gains nothing from 0.7.2; the configuration, the zone store and the database stay as they are.
+
+The files of every earlier `dag` deb belong to uid 1001, not to root: a local user with that number (`getent passwd 1001`) could change the programs.
+On Debian and Ubuntu remove the old package and install the new one:
+
+```sh
+dpkg --verify dag                            # a line with a 5 for /usr/bin/dag or /usr/bin/dnsqps: the program was changed
+sudo apt-get purge dag
+sudo rm -rf /usr/share/doc/dag               # its directory, if anything is left in it
+sudo apt-get install ./dag_0.7.2_amd64.deb   # arm64: dag_0.7.2_arm64.deb
+```
+
+Do not only `chown` the files: a program that was changed would then be root's. If one was changed and root ran it, treat the whole system as compromised.
+
+A tarball that root unpacked and that is used in place: delete the directory and unpack the new one. Files copied with `sudo cp` belong to root.
 
 ## From 0.7.0 to 0.7.1
 
@@ -180,7 +202,7 @@ karictl status; karictl ipcstats; karictl store; karictl dbstatus
 ```
 
 `ipc.dropped.total` stays near 0, `store.reserve.refused` is 0; watch the log for `[IPC]`, `[Network]`, `[Store]` warnings and
-`[Zone] secondary-expired:` lines for a day, and compare the `memory sizing:` line of `karictl dbstatus` with `memory-limit`.
+`secondary-expired:` lines for a day, and compare the `memory sizing:` line of `karictl dbstatus` with `memory-limit`.
 
 **Rolling back to 0.6**: `pkg add -f` the 0.6.2 packages (`karictl` and `karidns` of one release). Remove from the configuration what 0.6
 does not know, or it refuses to start: `store-*` (`store-align`, `store-table-memory` too), `zone-store`, `router-threads`, `worker-threads`,

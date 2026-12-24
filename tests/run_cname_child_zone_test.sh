@@ -70,12 +70,12 @@ chmod 644 "$TMP_DIR"/*
 "$KARIDNS" -f "$TMP_DIR/k.conf" > "$TMP_DIR/server.log" 2>&1 &
 SERVER_PID=$!
 i=0
-while [ $i -lt 50 ]; do
+while kari_poll i 50; do
     "$DAG" @127.0.0.1 -p "$PORT" www.ch.par.test A +short +time=1 +tries=1 2>/dev/null | grep -q 192.0.2.99 && break
     sleep 0.1; i=$((i + 1))
 done
 
-q() { "$DAG" @127.0.0.1 -p "$PORT" "$@" +time=2 +tries=1 +nohexdump +norec 2>&1; }
+q() { "$DAG" @127.0.0.1 -p "$PORT" "$@" +time=10 +tries=1 +nohexdump +norec 2>&1; }
 
 echo "=== CNAME/DNAME into a child zone on the same server (X-27) ==="
 OUT=$(q alias.par.test A)

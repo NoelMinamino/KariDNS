@@ -97,6 +97,8 @@ test('karidns-signzone sign: -i is refresh plus jitter (so the run placed before
 
 test('karidns-signzone sign: NSEC3 without salt and with 0 iterations (RFC 9276), opt-out, no verification, KSK + ZSK', () => {
   const a = signzoneArgv({ ...SIGN, nsec3: { salt: '-', iterations: 0, optOut: false }, mode: 'split' });
+  assert.ok(!a.includes('--no-reuse'));
+  assert.ok(signzoneArgv({ ...SIGN, nsec3: null, mode: 'split', anew: true }).includes('--no-reuse'));
   assert.deepEqual(a.slice(a.indexOf('-3'), a.indexOf('-3') + 4), ['-3', '-', '-H', '0']);
   assert.ok(!a.includes('-A') && !a.includes('-P') && a.includes('-x') && !a.includes('-z'));
   assert.deepEqual(a.slice(-3), ['--keys-fd', '3', '/w/z/in.zone']);

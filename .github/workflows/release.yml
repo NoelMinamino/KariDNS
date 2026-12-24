@@ -33,13 +33,11 @@ jobs:
       - name: Download all artifacts
         uses: actions/download-artifact@v8
         with:
-          path: all-dist
-          merge-multiple: true
+          path: all-dist      # one directory per artifact: the two macOS jobs make files of the same names, and downloads into one directory write them at once
 
       - name: Generate Checksums & Homebrew Formula
         run: |
-          mkdir -p release-assets
-          cp all-dist/* release-assets/ 2>/dev/null || true
+          sh .github/scripts/collect-release-assets.sh all-dist release-assets "${{ github.ref_name }}"
           
           TAG_VER="${{ github.ref_name }}"   # the tag itself (v0.6.0): the formula downloads the archive of the tag
           

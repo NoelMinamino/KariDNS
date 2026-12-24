@@ -180,7 +180,7 @@ SC=$!
 # the EDE text, so "any output" is not enough (with a slow server, e.g. under TSan, the queries below would hit the empty zone).
 for z in $ZONES; do
     i=0; got=""
-    while [ $i -lt 300 ]; do
+    while kari_poll i 300; do
         if ./dag @127.0.0.1 -p "$PC" "$z" SOA +short +nohexdump +time=1 +tries=1 2>/dev/null | grep -Eq '( [0-9]+){5}$'; then got=1; break; fi
         sleep 0.1; i=$((i + 1))
     done

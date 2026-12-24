@@ -11,6 +11,7 @@ karidns-webadmin [-c <config>]
 karidns-webadmin [-c <config>] --check
 karidns-webadmin [-c <config>] --create-admin <name> [--bootstrap-conninfo-file <file>]
 karidns-webadmin [-c <config>] --rotate-totp-key [--bootstrap-conninfo-file <file>]
+karidns-webadmin [-c <config>] --stateless [--check | --create-admin <name> | --rotate-seal-key]
 karidns-webadmin --version | -h | --help
 ```
 
@@ -38,7 +39,7 @@ If row level security refuses a statement that the API had allowed, that is a bu
 ## OPTIONS
 
 `-c`, `--config FILE`
-: The configuration file (default `/usr/local/etc/karidns/karidns-webadmin.conf`).
+: The configuration file (default `/usr/local/etc/karidns/karidns-webadmin.conf`; on Linux `/etc/karidns/karidns-webadmin.conf`).
 
 `--check`
 : Reads the configuration, checks the files and their modes, the versions and JSON schema numbers of `karidns-zone` and `karicheck`, and the database (schema version 3, every table the API uses), then exits: 0 = fine, 1 = a problem (one line each on standard error). A warning (also on standard error) does not change the exit status: a plain text connection to another host, and the API tokens of groups that still work (`POST /tokens` makes tokens for users only; the ones made before are named, `warning: N API token(s) of groups still work ...: ID "NAME" of GROUP, ...`, for their owner to replace; on PostgreSQL the list comes from `karidns_auth.group_tokens()`, so apply `karidns_ext.pgsql.sql` and `karidns_api_role.pgsql.sql` of this release).
@@ -51,6 +52,12 @@ If row level security refuses a statement that the API had allowed, that is a bu
 
 `--bootstrap-conninfo-file FILE`
 : PostgreSQL only, with `--create-admin` or `--rotate-totp-key`: the connection of a role that row level security does not bind (the owner of the tables). `--rotate-totp-key` checks that before it writes anything and refuses a role that row level security binds (it would see no secret but its own) or a database without the auth tables. The file has the rules of every connection file (below).
+
+`--stateless`
+: As `mode = stateless` in the configuration (0.8): no database, several servers (STATELESS MODE below). `--create-admin` then prints an operator file and stores nothing.
+
+`--rotate-seal-key`
+: `mode = stateless` only: makes a new `seal-key-file` and keeps the old one as `<seal-key-file>.old` for the lists that are not sealed again yet. Every operator file made before ends. Restart the service afterwards. It refuses to run while an `.old` file with another key is there.
 
 `-v`, `--version`, `-h`, `--help`
 : Print the version, or the usage.
@@ -68,8 +75,9 @@ PostgreSQL (the owner of the tables does all of this once):
 psql -f db/karidns_ext.pgsql.sql karidns                                     # schema version 3 (the auth schema too)
 psql -v role=karidns_api -v schema=public -f db/karidns_api_role.pgsql.sql karidns
 psql -v role=karidns_check -v schema=public -f db/karidns_check_role.pgsql.sql karidns
-printf 'host=/var/run/postgresql dbname=karidns user=karidns_api\n' > /usr/local/etc/karidns/api.conninfo       # 0600, owner karidns-webadmin
-printf 'host=/var/run/postgresql dbname=karidns user=karidns_check\n' > /usr/local/etc/karidns/check.conninfo   # likewise
+# the login roles, members of those two: CREATE ROLE karidns_web LOGIN PASSWORD ... IN ROLE karidns_api; the same for karidns_webck IN ROLE karidns_check
+printf 'host=/var/run/postgresql dbname=karidns user=karidns_web\n' > /usr/local/etc/karidns/api.conninfo       # 0600, owner karidns-webadmin
+printf 'host=/var/run/postgresql dbname=karidns user=karidns_webck\n' > /usr/local/etc/karidns/check.conninfo   # likewise
 karidns-webadmin --create-admin admin --bootstrap-conninfo-file /usr/local/etc/karidns/owner.conninfo
 karidns-webadmin --check
 ```
@@ -97,8 +105,11 @@ Back up the auth file (SQLite3) or the `karidns_auth` schema (PostgreSQL) with t
 
 Lines are `key = value`; `#` starts a comment; a value may be in double quotes; sections `[dataset <name>]` come last. Durations are a number with an optional unit `s m h d w` (a bare number is seconds). An unknown key, a key set twice or a value that does not fit is an error that names the line. A sample is in `karidns-webadmin.conf.sample`.
 
+The default paths below are those of the FreeBSD package. On Linux (the Debian package) they are `/usr/bin/...` for the programs and `/var/lib/karidns-webadmin/...` for the keys and `ctrl`.
+
 | Key | Default | Meaning |
 |---|---|---|
+| `mode` | `database` | `database`, or `stateless`: no database, several servers (STATELESS MODE below; the settings of a database, `[dataset]` and `[oidc]` are refused then) |
 | `listen` | (required) | `host:port`, `[ipv6]:port` or the absolute path of a UNIX socket. Plain HTTP only on loopback or a socket |
 | `tls-cert`, `tls-key` | | built-in TLS (both or neither; TLS 1.2 or newer). `tls-key` is checked like a connection file: the service user's, mode 0600 or 0400 |
 | `public-origin` | (required) | the origin a browser sees, `https://dns.example.test` (`http://` only for localhost). Unsafe requests with a cookie must carry exactly this `Origin` |
@@ -123,6 +134,9 @@ Lines are `key = value`; `#` starts a comment; a value may be in double quotes; 
 | `webhook-allow` | | host names, addresses and networks a webhook may be sent to although they are not public, separated by commas: `hook.internal.example, 10.1.2.0/24, fd00:1::/64` (WEBHOOKS below). Only here, never through the API |
 | `webhook-allow-http` | no | `yes`: a webhook URL may be `http://`, to a host or an address of `webhook-allow` only (a name is judged by its address at the connection) |
 | `webhook-queue` | 1000 | deliveries that may wait for one webhook (1 to 100000); events beyond them are dropped and recorded as one `webhook.overflow` `failed` row per poll with the dropped count (WEBHOOKS below) |
+| `seal-key-file` | `/var/db/karidns-webadmin/seal.key` | `mode = stateless`: the key that seals the lists of servers and the operator files (64 hex digits, mode 0600), made at the first use |
+| `karidns-ctrl` | `/usr/local/bin/karidns-ctrl` | `mode = stateless`: the program that asks the servers |
+| `ctrl-state-dir` | `/var/db/karidns-webadmin/ctrl` | `mode = stateless`: the state directory of `karidns-ctrl` (its `--state-dir`): the key pair of this host and, for each pair of keys, the time of the last handshake. The service user's, mode 0700 |
 | `ui` | yes | serve the files of the web interface under `/` and `/ui/` (below, "THE WEB INTERFACE"); `no` serves only `/api/v1/` |
 | `ui-dir` | `webadmin/ui` of the installation | the directory of the files of the web interface (absolute); read once at the start. Not with `ui = no` |
 | `ldns-link` | yes | the web interface links each zone and RRset to [ldns.jp](https://ldns.jp/), which looks the name up through a public resolver over DoH from the browser ("INTERNATIONALIZED NAMES AND LDNS.JP" below). The service itself sends nothing; a click sends the name to ldns.jp and to that resolver. `no` for zones whose names should not leave the house (internal views, zones not yet delegated) |
@@ -194,7 +208,7 @@ Base path `/api/v1`; JSON (`application/json; charset=utf-8`), UTF-8, every docu
 
 | Status | Codes |
 |---|---|
-| 400 | `bad-request`, `malformed-json`, `both-credentials`, `weak-password`, `no-session` |
+| 400 | `bad-request`, `malformed-json`, `both-credentials`, `weak-password`, `no-session`, `seal-invalid` (a list of servers this service did not seal, or that was changed) |
 | 401 | `unauthenticated`, `invalid-credentials`, `totp-required` (at login: a code is needed) |
 | 403 | `forbidden` (the role may not; a change that no single grant allows), `max-rr`, `escalation` (grant wider than the granter's), `csrf`, `totp-required` (session without the second step), `totp-required-by-policy`, `read-only-token`, `session-only`, `wrong-password`, `wrong-code`, `reauth-required` (a user without a password: sign in again) |
 | 404 | `not-found` (also: no grant on the zone) |
@@ -203,7 +217,7 @@ Base path `/api/v1`; JSON (`application/json; charset=utf-8`), UTF-8, every docu
 | 409 | `exists`, `in-use`, `refused` (a rule of the schema: a cycle of groups, ...; a 51st webhook, a test of a webhook whose queue is full), `self`, `not-a-group`, `not-a-user`, `disabled` (no token for a disabled user, no test of a disabled webhook), `no-password`, `totp-enabled`, `totp-disabled`, `no-enrolment`; the write side: `changed`, `precondition-failed`, `zone-not-editable`, `presigned-zone`, `tagged-rrset`, `signer-managed`, `signer-zones`, `unsupported`, `not-a-catalog`, `request-pending`, `already-signed`, `not-signed`; versions and templates: `version-conflict` (a rollback finds RRsets changed after the versions it undoes), `version-changed` (a version was made after the preview that `expect_version` names), `revision-changed` (a template was saved after the revision that `expect_revision` names), `delta-incomplete` (a version in the range was too big to keep its RRsets), `too-large` (the range holds more RRsets than a fold reads), `cannot-restore` (the history holds something that cannot be written back), `template-invalid` (a record of a stored template is not fit to be copied) |
 | 422 | `constraint`, `zone-checks-failed`, `refused`, `template-checks-failed` (karicheck refuses a template) |
 | 429 | `rate-limited` (`Retry-After`) |
-| 503 | `busy` (`Retry-After`), `database-unavailable`, `reload-failed` |
+| 503 | `busy` (`Retry-After`), `database-unavailable`, `reload-failed`, `fleet-unavailable` (`karidns-ctrl` cannot be run) |
 | 500 | `internal` |
 
 ## ENDPOINTS
@@ -261,7 +275,7 @@ All paths are relative to `/api/v1`. "Global" means a global master.
 |---|---|
 | `GET /datasets` | `[{name, driver, schema?, views}]`: every dataset for a global master, the datasets the principal has a grant in for anyone else (0.6.2) |
 | `GET /datasets/{ds}/zones` | the zones the principal has a grant on: `{name, kind, serial, presigned, signer, catalog, role}`. `?prefix=`, `?contains=` (a part of the name, any case: a scan of the zones the principal sees), `?kind=NATIVE\|MASTER\|SLAVE\|PRODUCER\|CONSUMER`, `?signed=true\|false`; ordered by name |
-| `GET /datasets/{ds}/zones/{zone}` | kind, serial, catalog, masters, `generation` (grows with every change of the zone's rows, by any writer), `changed_at`, views, `presigned`, `signer` (signed by `karidns-signer`), `nsec3param`, `signer_state`, `waiting_for_signer` (the signer has not signed the current serial yet), the last reload request (PostgreSQL), the principal's role and grants on it |
+| `GET /datasets/{ds}/zones/{zone}` | kind, serial, catalog, masters, `generation` (grows with every change of the zone's rows, by any writer), `changed_at`, views, `presigned`, `signer` (signed by `karidns-signer`), `nsec3param`, `signer_state` (`last_error`: the last run failed; `last_warning`, 0.8: the zone was signed, and the signer has something to say about its keys), `waiting_for_signer` (the signer has not signed the current serial yet), the last reload request (PostgreSQL), the principal's role and grants on it |
 | `GET /datasets/{ds}/zones/{zone}/rrsets` | `?name=`, `?type=`, `?from=`, `?contains=`, `?rdata=1`, `?limit=`, `?cursor=`: `{rrsets:[{name, type, ttl, tagged, records:[{content, disabled, ttl, rdata?}]}]}` in (name, type) byte order, **at most `limit` RRsets, 10,000 records and 8 MiB of record contents** (counted in characters) a page: the page ends before an RRset that does not fit, so the records of an RRset are never split over pages. An RRset larger than that is alone on its page with its first records (at least one, however long), **`cut: true`** and **`record_count`**, the number of all of them (`ttl` is the lowest of all; the other RRsets have neither field); do not send such a list back as `expect` or `records`. `ttl` is the lowest of the records (RFC 2181 section 5.2). `content` is the stored content; MX and SRV carry their priority in front, as in a zone file; names inside are as stored (PowerDNS stores them without the final dot). **`tagged`** is true for an RRset with a location / ECS tag or a tinydns attribute: it is read-only here (409 `tagged-rrset` on a change). **`?from=`** starts the list at the first owner that is `>=` the text (stored form: lower case, no final dot, compared byte for byte as the order is; a text that is not a name of the zone is fine), an index range, cheap, and `next_cursor` goes on from there. **`?contains=`** lists only the owners that have the text in them (any case; letters, digits and `. _ * / -`), a scan of the zone, at most `limit` RRsets a page and `next_cursor` as usual; with `from` both apply. **`?rdata=1`** (or `true`) adds `rdata` to every record: the record as a change set takes it (below, "Reading and sending back"), or `null` for a record that has no such form |
 | `GET /datasets/{ds}/zones/{zone}/export` | `text/plain`: the zone as a zone file in canonical order, as `karidns-zone export` writes it (what the server serves). For the masters of the whole zone (global, domain master); 403 for a subdomain master. The service makes **one export at a time** (its text, up to 256 MiB, is in memory until the client has it): while one runs or is being sent, another request is 503 `busy` with `Retry-After`; a client that takes nothing for a minute is cut off (L18) |
 
@@ -510,6 +524,87 @@ webhook-allow-http = yes                             # these may be http:// too
 ```
 
 `0.0.0.0/8`, multicast and the reserved addresses are never allowed. A URL stored while an entry was there is refused at the next attempt when the entry is gone (SIGHUP).
+
+## STATELESS MODE
+
+`mode = stateless` (or `--stateless`; 0.8) runs the service **without a database** to watch and command several KariDNS servers from one place. It edits no zone and has no users, groups, grants, tokens, OpenID Connect or webhooks: those are the service with a database, which is unchanged. A host runs one of the two modes.
+
+**What is where**
+
+| | |
+|---|---|
+| on this host | the sealing key (`seal-key-file`: 32 random bytes as 64 hex digits, mode 0600), and in `ctrl-state-dir` the key pair of `karidns-ctrl` with the times of its last handshakes (which name no server). No account, session, server, address or server key is written to a file; the service is given a list in a request and drops it when the request ends |
+| in the browser | the **sealed list of servers** and the **operator file**, both unreadable without the sealing key, in IndexedDB. A list goes to another browser as a file, `*.karidns-fleet` |
+| in memory | the sessions and the last TOTP code of each operator (a restart signs everybody out), and the last answer of each server for a second |
+
+Whoever steals the browser's data has texts that do not open; whoever steals the host has a key and no list to open. **Both together open the list**, so keep them apart: no copy of a list on this host, no backup of the key beside the lists.
+
+**The sealing key is also the root of the sign-in.** Whoever can read `seal.key` can make an operator file with a password of their own and sign in as a global master of this service. That gives no list (it is in the browsers), but it gives the use of this host's `karidns-ctrl` key against a server whose address and public key the thief knows. So treat a copy of `seal.key` like a password: `--rotate-seal-key`, restart the service, and give this host a new key pair on the servers when `ctrl-state-dir` may have been read too. While a request runs, its list is in the memory of the process (the strings of JavaScript cannot be wiped afterwards), so whoever controls the running service sees the lists that are sent to it.
+
+**The sealed text** is `kfs1.<key id>.<iv>.<ciphertext>.<tag>` (base64url): AES-256-GCM with a random 96-bit IV and the 128-bit tag. The associated data binds the version, the purpose (list or operator) and the key id. A text that was changed, cut, sealed with another key or made for another purpose gives the one answer 400 `seal-invalid`. A sealed text has no date: an old copy of a list opens as long as its key exists.
+
+**Set up**
+
+```text
+# karidns-webadmin.conf
+mode = stateless
+listen = 127.0.0.1:8053
+public-origin = https://dns.example.test
+```
+
+```sh
+karidns-webadmin --create-admin alice        # as the service user; prints a password, a TOTP address and the operator file, once
+karidns-webadmin --check
+```
+
+The sign-in takes the **operator file** (the name, the hash of the password and the TOTP secret, sealed), the password and a code of the authenticator app. Every operator is a global master of this service. `require-totp = none` makes operator files without TOTP; one made so is refused (403 `totp-required`) when `require-totp` is `global` or `all`. After a start the service refuses the codes of the 30 seconds in which it started and of the 30 seconds after them: they may have been used before (a code is accepted one step early). So wait up to a minute after a restart. Ten failed sign-ins in a row from one network lock the operator out of it for 15 minutes, longer after each further failure; tries during the lock do not count.
+
+**One operator cannot be ended alone**: the service keeps no list of them. `--rotate-seal-key` ends all operator files, and you make new ones for those who stay. It keeps the old key as `<seal-key-file>.old`, which still opens lists: open the page (or `POST /fleet/import`) once in every browser and for every exported file, which seals them again, then delete the `.old` file. **Until the service is restarted it works with the key it started with**: the sessions go on, operator files made before the rotation still sign in, and lists are still sealed with the old key. The restart is what ends them. A list that no key opens any more is no dead end: the page still signs in, says so, and offers the import of a file and "Discard the saved list". If the list itself was stolen together with the old key, change the keys of the servers.
+
+**An entry of the list**
+
+| Field | |
+|---|---|
+| `id` | 1 to 32 of `a-z 0-9 - _`, unique; the name `karidns-ctrl` and the log get |
+| `name` | 1 to 64 octets |
+| `endpoint` | `a.b.c.d:port` or `[ipv6]:port`; a host name is refused (nothing here resolves names). Private and loopback addresses are allowed (a management network is where these belong); unspecified, multicast, link-local IPv6 and reserved addresses are refused |
+| `serverPubkey` | the pinned ML-DSA-87 public key of the server, whole, in base64 (2592 octets). Required: the handshake needs the key itself, a fingerprint is not enough |
+| `fingerprint` | made from the key: 32 hex digits, the first 16 octets of its SHA-384. Compare it with what the server shows. In a request it may be left out; one that is given (blanks and colons are ignored) must be the key's |
+| `rights` | what this list may do on the server: `status`, `reload`, `reconfig`, `retransfer`. It is checked before anything is sent. The server decides again with the rights it gave this host's key |
+| `notes` | up to 512 octets |
+
+At most 100 servers and 512 KiB.
+
+**Endpoints.** The answers of this mode are `GET /health` (`{status, mode}`), `GET /version`, `POST /auth/login` (`{operator, password, totp}`), `POST /auth/logout`, `GET /auth/me` and the following, which need a session, the CSRF token and the `Origin` (a bearer token gets 403 `session-only`). With a database the `/fleet/` paths are 404.
+
+| | |
+|---|---|
+| `POST /fleet/seal` | `{servers: [entry]}` makes a list; `{sealed, add?: [entry], update?: [{id, fields to change}], remove?: [id]}` changes one (in the order remove, update, add) -> `{sealed, key_id, servers}`. `servers` shows the entries without `serverPubkey`, with its `fingerprint` |
+| `POST /fleet/import` | `{sealed}` or the content of an export -> `{sealed, key_id, servers, resealed}`; `resealed`: it had the key before a rotation and has the current one now |
+| `POST /fleet/export` | `{sealed}` -> the file `{"format": "karidns-fleet", "version": 1, "key_id", "sealed"}`: as closed as before, and it opens on this service only |
+| `POST /fleet/status` | `{sealed}` -> `{servers: [{id, name, ok, code, message?, status, store, alerts, zones, zones_complete}], summary: {total, ok, failed, not_permitted, alerts}, agreement: {compared_servers, not_compared, complete, zones, in_sync, differing, drift, truncated}}`. A server that does not answer is an entry with `ok: false`; the others are answered as usual. `zones` of a server is null when it gave no list of zones that can be read; it is then not compared. `drift` (up to 200): `{zone, view, kinds, servers: [{server, serial, digest}], servers_total, missing_on, missing_total}` with the kinds `serial`, `content` (one serial, different digests) and `missing` (judged only for a server that listed all its zones); at most 10 servers are named in each list. **The servers agree only if `differing` is 0, `complete` is true and `not_compared` is 0**: `complete` is false when a list of zones was not whole (at most 10000 zones of a server are asked for, and at most 100000 zones of all servers together are compared). Like the stream it is no use of the session |
+| `POST /fleet/exec` | `{sealed, servers: [id], action, zone?, view?}` with an action of `rights` other than `status` (`retransfer` needs a zone, `reconfig` takes none) -> `{action, ok, results: [{id, name, ok, code, message?}]}`. A server that is not in the list (400) or does not have the right (403) stops the whole request before anything is sent. Actions go before the questions for the state. One that cannot start within 40 seconds, or whose client has gone away before its turn, never starts (`not-started`). `rate-reload` applies |
+| `POST /fleet/stream` | `{sealed, interval?}` (5 to 60 seconds, default 15) -> `text/event-stream`: `status` (as above), `problem` (`{code, detail}`: this round failed) and `end`. Read it with `fetch()`. At most 4 for an operator and 16 in all (503 `busy`). It is no use of the session: it ends with `session-idle` |
+
+The codes of a result:
+
+| Code | `ok` | |
+|---|---|---|
+| `ok` | true | done |
+| `postponed` | true | accepted, the server does it later |
+| `timeout`, `lost` | false | **the outcome is not known**: the server may have done it. The service never repeats such an action, and neither should a script: look at the state first |
+| `no-answer` | false | no session with the server (10 seconds): nothing was sent |
+| `not-started` | false | nothing was sent to this server (above) |
+| `not-permitted` | false | the list does not give the right `status` |
+| `aborted` | false | the question for the state was given up, or it was not this server's turn yet: `/fleet/status` and each round of the stream end after 40 seconds with what is known. Servers that answered quickly the last time are asked first, then the one that has waited longest, so every server has its turn in one of the next rounds |
+| `error` | false | this host could not make the call |
+| `denied`, `not-found`, `busy`, `failed`, ... | false | what the server answered |
+
+At most 8 servers are asked at the same time, and questions for the state leave 2 of these places to actions. A server is asked for its state about once a second at most, however many pages are open: they share the answer. Texts of a server are cut and shown as text.
+
+**Servers are asked through `karidns-ctrl call`** (`karidns-ctrl`), one run for each server and request; the address and the key of the server reach it on a descriptor, never in its arguments, its environment or a file. Without the program `/fleet/status` and `/fleet/exec` answer 503 `fleet-unavailable`; lists can be made and kept all the same.
+
+**The log is the audit trail**: `audit: {"op": "fleet.exec", "operator", "ip", "request", "action", "servers", "zone"}` before an action, `fleet.exec.done` with the code of each server or `fleet.exec.refused` after it, and `fleet.seal`, `fleet.import`, `fleet.export` with the ids. Never an address, a name, a note, a key or a text of a server.
 
 ## THE WEB INTERFACE
 

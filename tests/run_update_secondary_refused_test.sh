@@ -87,16 +87,16 @@ SECONDARY_PID=$!
 
 # serial PORT: SOA serial as served on PORT (empty when not answering)
 serial() {
-    "$DAG" sec.test SOA @127.0.0.1 -p "$1" +short +nohexdump 2>/dev/null | awk '{print $3}'
+    "$DAG" sec.test SOA @127.0.0.1 -p "$1" +short +nohexdump +time=${2:-10} +tries=1 2>/dev/null | awk '{print $3}'
 }
 a_of() {
-    "$DAG" "$1" A @127.0.0.1 -p "$2" +short +nohexdump 2>/dev/null
+    "$DAG" "$1" A @127.0.0.1 -p "$2" +short +nohexdump +time=${3:-10} +tries=1 2>/dev/null
 }
 
 i=0
-while [ "$(serial $SPORT)" != "7" ]; do
+while [ "$(serial $SPORT 1)" != "7" ]; do
     i=$((i + 1))
-    [ $i -le 40 ] || fail "secondary did not transfer sec.test (serial $(serial $SPORT))"
+    kari_poll i 41 || fail "secondary did not transfer sec.test (serial $(serial $SPORT))"
     sleep 0.5
 done
 echo "[OK] secondary serves sec.test serial 7"
@@ -124,9 +124,9 @@ grep -q "opcode: UPDATE, status: NOERROR" "$W/out.txt" || fail "UPDATE to the pr
 [ "$(a_of x.sec.test $PPORT)" = "192.0.2.9" ] || fail "x.sec.test not added on the primary"
 [ "$(serial $PPORT)" = "8" ] || fail "primary serial is not 8 after the UPDATE"
 i=0
-while [ "$(a_of x.sec.test $SPORT)" != "192.0.2.9" ]; do
+while [ "$(a_of x.sec.test $SPORT 1)" != "192.0.2.9" ]; do
     i=$((i + 1))
-    [ $i -le 40 ] || fail "the update did not reach the secondary (serial $(serial $SPORT))"
+    kari_poll i 40 || fail "the update did not reach the secondary (serial $(serial $SPORT))"
     sleep 0.5
 done
 echo "[OK] UPDATE to the primary: NOERROR, serial 8, transferred to the secondary"

@@ -177,6 +177,10 @@ static void lg(int prio, const char *fmt, ...) {
     va_end(ap);
 }
 
+/* The server error code of a message (dns_error_codes.h), only where the message is a line of the server's log ("[DB] (code) text"): the check
+ * protocol and the messages of a run by hand have none. */
+static const char *server_code(const char *code) { return g_stream_mode && !g_chk_out ? code : ""; }
+
 /* 0.7 M4: with --log-stderr the messages of the shared code (dns_presigned.c, the zone parser: syslog() through dns_log.h kdns_syslog()) take
  * the pipe as lg()'s do, so that the supervisor logs them in the `database` category; they used to go to the system log, past the logging
  * statement.  Installed in stream mode with --log-stderr only: dump and check mode keep their output as it is. */
@@ -1648,9 +1652,9 @@ static void sigw_stuck_check(struct lio *io) {
         vs->sigw_warned = now;
         char shown[100];
         clean_reason(vs->sigw[oi].name, shown, sizeof(shown));
-        lg(LOG_WARNING, "view '%s': %zu zone(s) have waited for karidns-signer for more than %lld s (the longest: %s, %lld s): the signer does not sign them; the version it signed last keeps "
+        lg(LOG_WARNING, "%sview '%s': %zu zone(s) have waited for karidns-signer for more than %lld s (the longest: %s, %lld s): the signer does not sign them; the version it signed last keeps "
                         "serving (check the signer: karidns_signer_monitor, its log; `signer-wait no;` serves changes unsigned)",
-           io->vnames[s], old, (long long)(g_sigw_stuck_ms / 1000), shown, (long long)((now - vs->sigw[oi].since) / 1000));
+           server_code("(db.signer.stuck) "), io->vnames[s], old, (long long)(g_sigw_stuck_ms / 1000), shown, (long long)((now - vs->sigw[oi].since) / 1000));
     }
 }
 
@@ -1755,7 +1759,7 @@ static int send_failed(ctx_t *x, const zinfo_t *zi, const char *reason) {
         snprintf(t, sizeof(t), "domains.id %lld: %s", (long long)zi->id, reason ? reason : "no reason given");
         lg_refused(x->ref_vname, zi->canon ? zi->canon : shown, t);
     } else {
-        lg(LOG_ERR, "zone '%s' (domains.id %lld): %s", shown, (long long)zi->id, reason);
+        lg(LOG_ERR, "%szone '%s' (domains.id %lld): %s", server_code("(db.zone.rejected) "), shown, (long long)zi->id, reason);
     }
     if (x->io && !x->fetch) fz_add(&x->io->fz, x->view, zi->name, reason, reason ? strlen(reason) : 0);       /* B11: failed_zones (also a name the stream cannot carry) */
     if (!pdns_canonical_zone_name(zi->name, name)) {
@@ -3455,9 +3459,9 @@ static _Thread_local bool t_fetch_worker;
 static _Atomic int64_t g_fetch_err_ms;
 static _Atomic unsigned g_fetch_err_n;
 static void lg_db_err(const char *what, const char *m) {
-    const char *sep = what[0] ? ": " : "";
+    const char *sep = what[0] ? ": " : "", *code = server_code("(db.source.failed) ");
     if (!t_fetch_worker) {
-        lg(LOG_ERR, "%s%s%s", what, sep, m);
+        lg(LOG_ERR, "%s%s%s%s", code, what, sep, m);
         return;
     }
     if (!dns_said_once_per(&g_fetch_err_ms, dns_mono_ms(), 10000)) {
@@ -3466,8 +3470,8 @@ static void lg_db_err(const char *what, const char *m) {
         return;
     }
     const unsigned n = atomic_exchange(&g_fetch_err_n, 0);
-    if (n) lg(LOG_ERR, "%s%s%s (and %u more errors of the reads of zones since the last such line)", what, sep, m, n);
-    else lg(LOG_ERR, "%s%s%s", what, sep, m);
+    if (n) lg(LOG_ERR, "%s%s%s%s (and %u more errors of the reads of zones since the last such line)", code, what, sep, m, n);
+    else lg(LOG_ERR, "%s%s%s%s", code, what, sep, m);
 }
 
 static int db_err_c(const db_driver_t *drv, db_conn_t *conn, char *errtext, size_t cap, int rc, const char *what) {
@@ -3524,7 +3528,7 @@ static void lg_refused(const char *view, const char *zone, const char *why) {
         }
     }
     pthread_mutex_unlock(&g_ref_lock);
-    if (say) lg(LOG_ERR, "view '%s': zone '%s' is refused: %s", view ? view : "?", zone, why);
+    if (say) lg(LOG_ERR, "%sview '%s': zone '%s' is refused: %s", server_code("(db.zone.rejected) "), view ? view : "?", zone, why);
     else lgd(2, "view '%s': zone '%s' is refused: %s", view ? view : "?", zone, why);
 }
 /* the zone was read and is good: the next refusal is said, the same one too */
@@ -9896,11 +9900,8 @@ static void usage(FILE *fp) {
 }
 
 static bool parse_u64(const char *s, uint64_t min, uint64_t max, uint64_t *out) {
-    char *end;
-    if (!*s || *s == '-' || *s == '+') return false;
-    errno = 0;
-    unsigned long long v = strtoull(s, &end, 10);
-    if (errno || *end || v < min || v > max) return false;
+    uint64_t v;
+    if (!dns_parse_uint(s, max, &v) || v < min) return false;
     *out = v;
     return true;
 }

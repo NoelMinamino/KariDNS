@@ -17,6 +17,8 @@
 #   E  re-signing before expiry (a zone with validity 60 s);
 #   F  NSEC3 opt-out, KSK + ZSK, requests of kind add, requests that cannot be done are answered failed;
 #   G  a key made by PowerDNS (Private-key-format: v1.2) next to the signer's own, a key that is published only;
+#   L  two keys with the same algorithm and key tag (tests/signzone/eqtag): both sign, one is withdrawn, one is published only;
+#   M  a CSK is replaced by a KSK and a ZSK of another algorithm: every RRset has a signature of both while both are there;
 #   H  a broken key: failed, the old data is kept, nothing in the work directory, no key material in the log; an operator fixes it and resets next_due;
 #   I  SIGHUP, SIGTERM while a zone is signed (finished first, exit 0), kill -9 (the work directory stays, without a key file; the next start wipes it);
 #   K  ZONEMD (RFC 8976) for a zone with zonemd = sha384, taken out again with zonemd = off;
@@ -49,7 +51,7 @@ chmod 755 "$T"
 SRV=""
 cleanup() {
     [ -n "$SG_PID" ] && sg_kill_tree "$SG_PID"
-    [ -n "$SRV" ] && { kill -TERM "$SRV" 2>/dev/null; i=0; while [ $i -lt 100 ] && kill -0 "$SRV" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done; kari_kill_tree "$SRV"; }
+    [ -n "$SRV" ] && { kill -TERM "$SRV" 2>/dev/null; i=0; while [ $i -lt 300 ] && kill -0 "$SRV" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done; kari_kill_tree "$SRV"; }
     if [ -n "${KEEP:-}" ]; then echo "(kept $T)"; else chmod -R u+rwx "$T" 2>/dev/null; rm -rf "$T"; fi
 }
 SG_PID=""
@@ -83,7 +85,15 @@ SG_DBCONF="database = sqlite3
 sqlite-file = $DB
 karictl-config = $T/signer-karictl.conf"
 sg_make_tools
-SG_ZONES="[zone fast.test]
+SG_ZONES="[zone roll.test]
+zonemd = sha384
+[zone rollopt.test]
+nsec3-opt-out = yes
+[zone fast.test]
+validity = 60
+refresh = 20
+jitter = 5
+[zone twinfast.test]
 validity = 60
 refresh = 20
 jitter = 5
@@ -122,6 +132,8 @@ sg_phase_served
 sg_phase_resign
 sg_phase_variants
 sg_phase_powerdns_key
+sg_phase_equal_tags
+sg_phase_algorithm_change
 sg_phase_broken_key
 sg_phase_signals
 sg_phase_zonemd

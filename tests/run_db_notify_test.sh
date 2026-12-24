@@ -153,7 +153,7 @@ q() { ./dag @127.0.0.1 -p "$PORT" "$1" A +short +nohexdump +time=5 +tries=1 2>/d
 got() { grep -c "qname=$2 " "$T/l$1" 2>/dev/null; }                        # got N ZONE: the NOTIFY messages the sink at 127.0.0.N received for the zone
 all_empty() { for n in 2 3 4 5 6; do [ -s "$T/l$n" ] && return 1; done; return 0; }
 wait_got() {   # wait_got N ZONE SECONDS
-    i=0; while [ $i -lt $(($3 * 10)) ] && [ "$(got "$1" "$2")" -eq 0 ]; do sleep 0.1; i=$((i + 1)); done
+    i=0; while kari_poll i $(($3 * 10)) $(($3 + 60)) && [ "$(got "$1" "$2")" -eq 0 ]; do sleep 0.1; i=$((i + 1)); done
     [ "$(got "$1" "$2")" -gt 0 ]
 }
 bump() {   # bump ZONE SERIAL: the SOA serial changes in the database and the loader reads the zone (karictl reload)
@@ -171,7 +171,7 @@ all_empty && pass "no NOTIFY at the start of the server (no storm)" || { fail "N
 LP=$(pgrep -P "$SRV" -f 'karidns-dbloader -s 3' | head -1)
 if [ -n "$LP" ]; then
     kill -9 "$LP"
-    i=0; while [ $i -lt 100 ]; do NLP=$(pgrep -P "$SRV" -f 'karidns-dbloader -s 3' | head -1); [ -n "$NLP" ] && [ "$NLP" != "$LP" ] && break; sleep 0.1; i=$((i + 1)); done
+    i=0; while [ $i -lt 300 ]; do NLP=$(pgrep -P "$SRV" -f 'karidns-dbloader -s 3' | head -1); [ -n "$NLP" ] && [ "$NLP" != "$LP" ] && break; sleep 0.1; i=$((i + 1)); done
     sleep 5
     all_empty && pass "no NOTIFY after the loader was restarted (its comparison with the Backend's inventory sends nothing for a zone that did not change)" || { fail "NOTIFY after the loader restart"; cat "$T"/l[2-6]; }
 else
@@ -242,13 +242,13 @@ INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT
 INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT id, 'www.turn.test', 'A', '192.0.2.80', 300, 0, 0 FROM domains WHERE name = 'turn.test';
 SQL
 serial() { ./dag @127.0.0.1 -p "$PORT" "$1" SOA +short +nohexdump +time=5 +tries=1 2>/dev/null | awk '{ print $3; exit }'; }
-is_sec() { $KCTL dbstatus turn.test 2>/dev/null | grep -q "type: secondary"; }
+is_sec() { $KCTL -t 5 dbstatus turn.test 2>/dev/null | grep -q "type: secondary"; }
 turn() {   # turn TYPE SERIAL SECONDS: the type and the serial change together, and the server has them
     ensure_aliases
     sqlite3 "$T/db/z.db" "BEGIN; UPDATE domains SET type = '$1', master = '127.0.0.1:1' WHERE name = 'turn.test'; UPDATE records SET content = 'ns0.turn.test host.turn.test $2 3600 600 86400 300' WHERE type = 'SOA' AND name = 'turn.test'; COMMIT"
     $KCTL reload turn.test > /dev/null 2>&1
     i=0
-    while [ $i -lt 150 ]; do
+    while kari_poll i 150; do
         if [ "$1" = SLAVE ]; then is_sec && [ "$(serial turn.test)" = "$2" ] && return 0
         else ! is_sec && [ "$(serial turn.test)" = "$2" ] && return 0; fi
         sleep 0.1; i=$((i + 1))
@@ -304,8 +304,8 @@ else
     conf yes
     $KCTL reconfig > /dev/null 2>&1
     i=0
-    while [ $i -lt 300 ]; do
-        A=$($KCTL dbstatus 2>/dev/null | grep "^apex:")
+    while kari_poll i 300; do
+        A=$($KCTL -t 5 dbstatus 2>/dev/null | grep "^apex:")
         AS=$(echo "$A" | sed -n 's/.*asked=\([0-9]*\).*/\1/p'); AN=$(echo "$A" | sed -n 's/.*answered=\([0-9]*\).*/\1/p'); AW=$(echo "$A" | sed -n 's/.*walking=\([0-9]*\).*/\1/p')
         AK=$(echo "$A" | sed -n 's/.*walks=\([0-9]*\).*/\1/p'); AQ=$(echo "$A" | sed -n 's/.*queued=\([0-9]*\).*/\1/p')
         [ "${AK:-0}" -gt "${W0:-0}" ] && [ "$AS" = "${AN:-x}" ] && [ "${AW:-1}" = "0" ] && [ "${AQ:-1}" = "0" ] && break
@@ -361,7 +361,7 @@ else
     # (prov.test was read for the address of ns2.prov.test, which is not an NS host of prov.test and so not in the glue of its apex; it is taken out again)
     ! oom prov.test && pass "prov.test was read for the address of ns2.prov.test" || fail "prov.test is not in memory"
     for z in c1.test prov.test; do
-        i=0; while [ $i -lt 50 ] && ! $KCTL evict $z. 2>&1 | grep -q '^OK'; do sleep 0.1; i=$((i + 1)); done
+        i=0; while kari_poll i 300 && ! $KCTL evict $z. 2>&1 | grep -q '^OK'; do sleep 0.1; i=$((i + 1)); done
     done
     oom c1.test && oom prov.test && pass "karictl evict took c1.test and prov.test out of memory" || fail "c1.test or prov.test is still in memory"
     sleep 1

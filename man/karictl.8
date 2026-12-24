@@ -295,9 +295,11 @@ every zone loaded. When a setting that needs a restart changed, \fB(restart
 needed for: port, ...)\fR follows.
 .IP \(bu 2
 \fBERROR configuration applied, but N zone(s) failed to load: <zones>\fR: the
-new configuration is in use, and the listed zones (also logged to syslog) answer
-SERVFAIL until their files can be loaded. A zone transfer that is being sent
-does not make a zone fail; it goes on with the version it started with.
+new configuration is in use, and the listed zones (also logged to syslog) are
+not updated: one that was loaded before goes on answering with its old version,
+one that was never loaded answers SERVFAIL until its file can be loaded. A zone
+transfer that is being sent does not make a zone fail; it goes on with the
+version it started with.
 .IP \(bu 2
 \fBERROR configuration not applied: <reason>\fR: the file could not be read, has
 an error (see syslog or \fBkaricheck conf\fR), or a log file could not be

@@ -87,13 +87,13 @@ EOF
 "$KARIDNS" -f "$TMP_DIR/k.conf" > "$TMP_DIR/k.log" 2>&1 &
 PID=$!
 i=0
-while [ $i -lt 100 ]; do
+while kari_poll i 100; do
     "$DAG" nsec3.test SOA @127.0.0.1 -p $PORT +short +time=1 +tries=1 2>/dev/null | grep -q hostmaster && break
     sleep 0.2; i=$((i + 1))
 done
 
 # Proof check: nx.a.nsec3.test -> closest encloser nsec3.test, next closer a.nsec3.test, wildcard *.nsec3.test
-out=$("$DAG" nx.a.nsec3.test A @127.0.0.1 -p $PORT +dnssec +time=2 +tries=1 +nohexdump 2>&1)
+out=$("$DAG" nx.a.nsec3.test A @127.0.0.1 -p $PORT +dnssec +time=10 +tries=1 +nohexdump 2>&1)
 n3=$(echo "$out" | awk '$4 == "NSEC3"' | wc -l | tr -d ' ')
 if echo "$out" | grep -q "status: NXDOMAIN" && [ "$n3" -ge 2 ] && [ "$n3" -le 3 ]; then
     pass "nx.a.nsec3.test: NXDOMAIN with $n3 NSEC3 RRs"

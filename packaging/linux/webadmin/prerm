@@ -1,0 +1,7 @@
+#!/bin/sh
+# karidns-webadmin prerm: a removal stops the service; whether it is enabled stays for a new installation (postrm: a purge ends that)
+set -e
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+    deb-systemd-invoke stop karidns-webadmin.service > /dev/null || true
+fi
+exit 0

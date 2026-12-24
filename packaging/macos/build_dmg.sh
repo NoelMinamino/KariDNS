@@ -43,7 +43,8 @@ cp man/dnsherd.1 "${TAR_STAGE}/dag-${VERSION}/"
 cp man/dag-replay.1 "${TAR_STAGE}/dag-${VERSION}/"             # dag --replay (from docs/dag_replay.md)
 cp man/dag.1 "${TAR_STAGE}/dag-${VERSION}/"                    # the manual page (generated from docs/dag.md: make man)
 
-tar -czf "${OUT_DIR}/dag-${VERSION}-macos-${ARCH}.tar.gz" -C "${TAR_STAGE}" "dag-${VERSION}"
+# (the files are root's for whoever unpacks it as root, not of the user of the build machine: bsdtar of macOS)
+tar --uid 0 --gid 0 --uname root --gname wheel -czf "${OUT_DIR}/dag-${VERSION}-macos-${ARCH}.tar.gz" -C "${TAR_STAGE}" "dag-${VERSION}"
 rm -rf "${TAR_STAGE}"
 
 # 2. Create DMG

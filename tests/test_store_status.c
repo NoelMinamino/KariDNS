@@ -347,6 +347,7 @@ static bool lookup_fn(store_lookup_t *o) {
   return true;
 }
 
+static const char *g_guard_name = "default";
 static bool recon_fn(store_recon_t *o) {
   memset(o, 0, sizeof(*o));
   snprintf(o->view, sizeof(o->view), "default");
@@ -355,7 +356,7 @@ static bool recon_fn(store_recon_t *o) {
   o->nonstore = 3;
   if (g_recon_guard) {
     o->guard_views = 1;
-    snprintf(o->guard_view, sizeof(o->guard_view), "default");
+    snprintf(o->guard_view, sizeof(o->guard_view), "%s", g_guard_name);
     o->guard_unlisted = 1600; o->guard_total = 4800; o->guard_unix = 1700000000;
   }
   return true;
@@ -419,6 +420,19 @@ static void test_none(void) {
   CHECK(strstr(kv, "store.recon.guard.release=\"karictl reload -force\"\n") != NULL && strstr(kv, "store.recon.guard.view=default\n") != NULL);
   store_status_format(tx, STORE_STATUS_OUT_MAX, STORE_FMT_TEXT, NULL);
   CHECK(strstr(tx, "recon") != NULL);
+  /* RFC 8259 8.1: a view name in Latin-1 (e9) is no UTF-8: U+FFFD, not the raw octet; UTF-8 stays */
+  g_guard_name = "caf\xE9 \xC3\xA9\"\\";
+  store_status_format(buf, STORE_STATUS_OUT_MAX, STORE_FMT_JSON, NULL);
+  CHECK(parse_json(buf));
+  CHECK(strcmp(kv_str("store.recon.guard.view"), "caf\xEF\xBF\xBD \xC3\xA9\"\\") == 0);
+  for (size_t cap = 64; cap < strlen(buf) + 1; cap++) {   /* every place the reply can be cut: "output too large", never a part of it */
+    char *cut = malloc(cap);
+    size_t cn = store_status_format(cut, cap, STORE_FMT_JSON, NULL);
+    /* (whole when the figures of this call are shorter than those of buf) */
+    if (cn >= cap || cut[cn] != '\0' || (strstr(cut, "store.") && !parse_json(cut))) { printf("  cap %zu: %s\n", cap, cut); CHECK(!"a cut reply"); free(cut); break; }
+    free(cut);
+  }
+  g_guard_name = "default";
   store_status_set_recon_fn(NULL);
   /* 0.7: the lookups of the first start (store.lookup.*): not there without a function, every figure and the time to the answer with one */
   store_status_format(buf, STORE_STATUS_OUT_MAX, STORE_FMT_JSON, NULL);

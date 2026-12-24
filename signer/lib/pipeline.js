@@ -52,20 +52,41 @@ const dsFileName = (zone) => `dsset-${zone}.`;
 export const KEY_RETRY_DELAYS = [1, 2, 4, 8, 16, 32, 60, 60, 60, 60, 60, 60, 60, 60, 60];
 
 // the apex DNSKEY lines of an export: `@ [ttl] [IN] DNSKEY ...` (the exporter writes one record per line, the apex as @)
-const APEX_DNSKEY = /^@\s+(?:[0-9]+\s+)?(?:IN\s+)?DNSKEY\s/i;
+const APEX_DNSKEY = /^@\s+(?:[0-9]+\s+)?(?:IN\s+)?DNSKEY\s(?:\s*[0-9]+\s+[0-9]+\s+([0-9]+)\s)?/i;
+// the signatures of the apex SOA and DNSKEY RRsets: they tell which keys signed the zone the last time (type, algorithm, original TTL, inception, key tag)
+const APEX_SIG = /^@\s+(?:[0-9]+\s+)?(?:IN\s+)?RRSIG\s+(SOA|DNSKEY)\s+([0-9]+)\s+[0-9]+\s+([0-9]+)\s+[0-9]+\s+([0-9]+)\s+([0-9]+)\s/i;
+
+// YYYYMMDDHHMMSS of an RRSIG (RFC 4034 section 3.2) -> epoch seconds, 0 when it is none
+const sigTime = (s) => {
+  const m = /^([0-9]{4})([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})$/.exec(s);
+  return m ? Date.UTC(m[1], m[2] - 1, m[3], m[4], m[5], m[6]) / 1000 : 0;
+};
 
 // The export without its DNSKEY records, followed by the DNSKEY line of every key the zone has (active or published): karidns-signzone sign (as dnssec-signzone 9.20) reads the
-// keys of the zone from the DNSKEY RRset of the input, and a key that was removed from cryptokeys must not stay in the zone.  Returns the number of
-// DNSKEY lines dropped.
+// keys of the zone from the DNSKEY RRset of the input, and a key that was removed from cryptokeys must not stay in the zone.  Returns what the zone was
+// signed with: { dropped: the number of DNSKEY lines, algorithms: a Set of their algorithms, SOA, DNSKEY: Map "<algorithm>+<key tag>" -> number of signatures of that RRset,
+// cached: the time (epoch) from which no cache has an older DNSKEY RRset than the one of the export: its newest signature plus its TTL }.
 export async function prepareInput(src, dst, dnskeyLines) {
   const fh = await fsp.open(dst, 'wx', 0o600);              // exclusive: never into an existing file or through a link
-  let dropped = 0;
+  const was = { dropped: 0, algorithms: new Set(), SOA: new Map(), DNSKEY: new Map(), cached: 0 };
   async function* filter(source) {
     const rl = readline.createInterface({ input: Readable.from(source), crlfDelay: Infinity });
     for await (const line of rl) {
-      if (APEX_DNSKEY.test(line)) {
-        dropped++;
-        continue;
+      if (line.startsWith('@')) {
+        let m = APEX_DNSKEY.exec(line);
+        if (m) {
+          was.dropped++;
+          if (m[1]) was.algorithms.add(Number(m[1]));
+          continue;
+        }
+        m = APEX_SIG.exec(line);
+        if (m) {
+          const by = was[m[1].toUpperCase()];
+          const id = `${Number(m[2])}+${Number(m[5])}`;
+          by.set(id, (by.get(id) ?? 0) + 1);
+          // (karidns-signzone's inception is an hour before the signing)
+          if (by === was.DNSKEY) was.cached = Math.max(was.cached, sigTime(m[4]) + 3600 + Number(m[3]));
+        }
       }
       yield `${line}\n`;
     }
@@ -77,14 +98,55 @@ export async function prepareInput(src, dst, dnskeyLines) {
     try { await fh.close(); } catch { /* closed by the stream already */ }
     throw e;
   }
-  return dropped;
+  return was;
 }
 
-// what to pass to karidns-signzone sign for the active keys: KSK and ZSK -> -x (only the KSKs sign the DNSKEY RRset); a CSK or a ZSK alone -> -z
+// What to pass to karidns-signzone sign for the keys that sign: with a ZSK for every algorithm that has a KSK, -x (only the KSKs sign the DNSKEY RRset, only the ZSKs the rest); else -z (every key
+// signs everything): a CSK, and a rollover in which an algorithm has a KSK (a CSK) and no active ZSK.  Every RRset needs a signature of every algorithm of the DNSKEY RRset (RFC 4035 section 2.2);
+// with -x a new RRset would get none of that algorithm, and the run would fail.
 export function signingMode(active) {
-  if (active.length === 0) throw fail('the zone has no active key');
-  if (!active.some((k) => k.flags === 257)) throw fail('the zone has no active key-signing key (flags 257): the DS record at the parent needs one');
-  return active.some((k) => k.flags === 256) ? 'split' : 'csk';
+  if (active.length === 0) throw fail('the zone has no active key: make a key active, or add a new one');
+  const ksk = active.filter((k) => k.flags === 257);
+  if (ksk.length === 0) throw fail('the zone has no active key-signing key (flags 257): the DS record at the parent needs one: make it active, or add a new one');
+  return ksk.every((k) => active.some((z) => z.flags === 256 && z.algorithm === k.algorithm)) ? 'split' : 'csk';
+}
+
+const keyId = (k) => `${k.algorithm}+${k.tag}`;
+
+// The keys that sign: the active ones, and of an algorithm that signed the zone until now (was: prepareInput()) and is still in the DNSKEY RRset
+//   - without an active key: its keys that signed (the SOA RRset changes in every run, and the zone could not be signed until its keys are deleted)
+//   - without an active KSK: the KSKs that signed the DNSKEY RRset (their signature would expire, and the DS at the parent may be of that algorithm)
+// -> { signers, notices: what to tell the operator about it }
+export function signingKeys(keys, was) {
+  const signed = (k) => was.SOA.has(keyId(k)) || was.DNSKEY.has(keyId(k));
+  const signers = keys.filter((k) => k.active);
+  const notices = [];
+  for (const a of new Set(keys.map((k) => k.algorithm))) {
+    const of = keys.filter((k) => k.algorithm === a);
+    const name = `algorithm ${algorithmText(a)}`;
+    if (!of.some((k) => k.active)) {
+      const go = of.filter(signed);
+      signers.push(...go);
+      notices.push(go.length > 0
+        ? `no key of ${name} is active, but its keys are still published: they go on signing until they are deleted (every algorithm of the DNSKEY RRset must sign, RFC 4035 section 2.2)`
+        : `the keys of ${name} are published and none of them is active: the zone has no signature of that algorithm, and resolvers may refuse it (RFC 4035 section 2.2): make them active or delete them`);
+    } else if (!of.some((k) => k.active && k.flags === 257)) {
+      const go = of.filter((k) => k.flags === 257 && was.DNSKEY.has(keyId(k)));
+      signers.push(...go);
+      if (go.length > 0) notices.push(`no key-signing key of ${name} is active, but one is still published: it goes on signing the DNSKEY RRset until it is deleted (the DS record at the parent may be made from it)`);
+    }
+  }
+  return { signers: keys.filter((k) => signers.includes(k)), notices };
+}
+
+// Is the zone to be signed anew (--no-reuse), because the KSKs signed everything (-z) and need not any more?  A key makes the signatures it has made again when they are due, whatever its role is (as
+// dnssec-signzone does), so the KSKs would go on for ever.  Only when the keys of each role sign what is theirs (-x), a KSK has signed the SOA RRset, every ZSK has too, and the DNSKEY RRset
+// with these ZSKs was served for its TTL: before, a cache may have a DNSKEY RRset without the ZSK, and needs the KSK's signatures.  (Two keys may have one key tag: the signatures are counted.)
+export function signAnew(mode, signers, was, now) {
+  if (mode !== 'split' || now < was.cached) return false;
+  const zsks = signers.filter((k) => k.flags === 256).map(keyId);
+  const more = (id) => (was.SOA.get(id) ?? 0) > zsks.filter((z) => z === id).length;
+  return zsks.every((id) => was.SOA.has(id)) && signers.some((k) => k.flags === 257 && more(keyId(k)));
 }
 
 // the keys a request of kind enable asks for: a CSK, or a KSK and a ZSK
@@ -127,8 +189,8 @@ export async function describeKeys(ctx, dir, keys) {
   }
 }
 
-// "<algorithm>+<key tag>" of every key of the rows that can be read: the signer's own check (signRun: "two keys of the zone have the same algorithm and key tag")
-// and karidns-signzone tell keys apart by these two alone (as BIND's file names K<zone>.+<alg>+<tag> did)
+// "<algorithm>+<key tag>" of every key of the rows that can be read.  Two keys of a zone may have the same pair (RFC 4034 appendix B) and are signed with, but a resolver then tries each
+// for every signature: a new key is made without it, as dnssec-keygen does with the keys of its directory
 export async function keyIdsOf(ctx, dir, rows) {
   const ok = rows.filter((r) => { try { checkKey(r); return true; } catch { return false; } });     // (a row the run refuses anyway: signRun names it)
   const out = new Set();
@@ -301,10 +363,9 @@ async function signRun(ctx, job, zone, settings, dir, t0, st) {
     if (info[i].error) throw fail(`${k.id === null ? 'the new key' : `cryptokeys row ${k.id}`}: ${clip(info[i].error, 300)}`);
     Object.assign(k, { algorithm: info[i].algorithm, tag: info[i].tag, dnskey: `${zone}. IN DNSKEY ${info[i].rdata}\n` });
   }
-  const ids = new Set(keys.map((k) => `${k.algorithm}+${k.tag}`));
-  if (ids.size !== keys.length) throw fail('two keys of the zone have the same algorithm and key tag');
-  const active = keys.filter((k) => k.active);
-  const mode = signingMode(active);
+  // (keys are told apart by their DNSKEY RDATA: two keys may have the same key tag, RFC 4034 appendix B)
+  if (new Set(info.map((k) => k.rdata)).size !== keys.length) throw fail('two rows of cryptokeys have the same key');
+  signingMode(keys.filter((k) => k.active));                    // (refuses a zone without an active KSK before anything runs)
 
   // NSEC or NSEC3: a zone that is signed already keeps its chain (the NSEC3PARAM metadata); a first signing follows the request
   let nsec3;
@@ -326,14 +387,17 @@ async function signRun(ctx, job, zone, settings, dir, t0, st) {
 
   let r = await ctx.run(ctx.tools.zone, exportArgv(cfgDb, zone, exp), { cwd: dir, timeoutMs });
   if (r.code !== 0) throw fail(toolMessage('karidns-zone export', r));
-  await prepareInput(exp, inp, keys.map((k) => k.dnskey));
+  const was = await prepareInput(exp, inp, keys.map((k) => k.dnskey));
+  const { signers, notices } = signingKeys(keys, was);
+  const mode = signingMode(signers);
+  warnings.push(...notices);
 
   const signArgv = signzoneArgv({
     zone, dir, inFile: inp, outFile: out, validity: settings.validity, refresh: settings.refresh, jitter: settings.jitter,
-    verify: settings.verify, mode, nsec3, zonemd: settings.zonemd,
+    verify: settings.verify, mode, nsec3, zonemd: settings.zonemd, anew: signAnew(mode, signers, was, Math.floor(t0 / 1000)),
   });
-  // the active keys sign; they go on descriptor 3 (no key file, no key in an argv word)
-  r = await ctx.run(ctx.tools.signzone, signArgv, { cwd: dir, timeoutMs, fd3: keyRecords(active) });
+  // the keys that sign go on descriptor 3 (no key file, no key in an argv word)
+  r = await ctx.run(ctx.tools.signzone, signArgv, { cwd: dir, timeoutMs, fd3: keyRecords(signers.map((k) => ({ ...k, active: true }))) });
   if (r.code !== 0) throw fail(toolMessage('karidns-signzone sign', r));
 
   r = await ctx.run(ctx.tools.karicheck, checkArgv(zone, out), { cwd: dir, timeoutMs });
@@ -379,7 +443,7 @@ async function signRun(ctx, job, zone, settings, dir, t0, st) {
   if (generated.length) message = `signing enabled: ${generated.map((g) => `key ${g.tag} (algorithm ${g.algorithm}, flags ${g.flags})`).join(', ')}`;
   else if (st.kept) message = `signing enabled with the keys an earlier try stored (cryptokeys ${st.kept.join(',')})`;
   else if (meta.signer) message = 'the zone was signed already';
-  return { status: 'signed', serial: sg.serial, minExpire, writeId, generation, durationMs: Date.now() - t0, request: req ? { state: 'done', message } : null, warnings };
+  return { status: 'signed', serial: sg.serial, minExpire, writeId, generation, durationMs: Date.now() - t0, request: req ? { state: 'done', message } : null, warnings, notice: notices.length > 0 ? clip(notices.join('; ')) : null };
 }
 
 // SQLite3: ask the server to read the zone again through karictl and the restricted key of the signer (PostgreSQL: import --signer --reload puts the reload

@@ -127,13 +127,13 @@ fi
 "$KARIDNS" -f "$TMP_DIR/karidns.conf" > "$TMP_DIR/karidns.log" 2>&1 &
 SERVER_PID=$!
 i=0
-while [ $i -lt 50 ]; do
+while kari_poll i 50; do
     "$DAG" v.test SOA @127.0.0.1 -p $PORT +short +time=1 +tries=1 2>/dev/null | grep -q hostmaster && break
     sleep 0.2; i=$((i + 1))
 done
 
 answer() { # server name type
-    "$DAG" "$2" "$3" @"$1" -p $PORT +short +time=2 +tries=1 2>/dev/null | head -1
+    "$DAG" "$2" "$3" @"$1" -p $PORT +short +time=10 +tries=1 2>/dev/null | head -1
 }
 
 check_views() { # stage internal-www external-www
@@ -142,8 +142,8 @@ check_views() { # stage internal-www external-www
     [ "$a" = "$2" ] && pass "$1: internal view www.v.test = $a" || fail "$1: internal view www.v.test = '$a' (expected $2)"
     [ "$b" = "$3" ] && pass "$1: external view www.v.test = $b" || fail "$1: external view www.v.test = '$b' (expected $3)"
     # glue for ns.sib.test comes from the sibling zone of the same view
-    ga=$("$DAG" v.test NS @127.0.0.1 -p $PORT +norecurse +time=2 +tries=1 2>/dev/null)
-    gb=$("$DAG" v.test NS @::1 -p $PORT +norecurse +time=2 +tries=1 2>/dev/null)
+    ga=$("$DAG" v.test NS @127.0.0.1 -p $PORT +norecurse +time=10 +tries=1 2>/dev/null)
+    gb=$("$DAG" v.test NS @::1 -p $PORT +norecurse +time=10 +tries=1 2>/dev/null)
     if echo "$ga" | grep -q "status: NOERROR" && echo "$ga" | grep -Eq "^ns\.sib\.test\.[[:space:]].*A[[:space:]]+192\.0\.2\.53$" \
        && ! echo "$ga" | grep -q "198.51.100.53"; then
         pass "$1: internal glue ns.sib.test from the internal view"

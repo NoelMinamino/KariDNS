@@ -33,7 +33,7 @@ chmod 755 "$T"
 SRV=""; SG_PID=""; ROLE=""
 cleanup() {
     [ -n "$SG_PID" ] && sg_kill_tree "$SG_PID"
-    [ -n "$SRV" ] && { kill -TERM "$SRV" 2>/dev/null; i=0; while [ $i -lt 100 ] && kill -0 "$SRV" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done; kari_kill_tree "$SRV"; }
+    [ -n "$SRV" ] && { kill -TERM "$SRV" 2>/dev/null; i=0; while [ $i -lt 300 ] && kill -0 "$SRV" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done; kari_kill_tree "$SRV"; }
     pg_cleanup
     [ -n "$ROLE" ] && psql -X -q -d "$PGMAINT" -c "DROP ROLE IF EXISTS $ROLE" > /dev/null 2>&1
     chmod -R u+rwx "$T" 2>/dev/null
@@ -90,7 +90,15 @@ SG_DBCONF="database = pg
 conninfo-file = $T/ci_sg
 schema = public"
 sg_make_tools
-SG_ZONES="[zone fast.test]
+SG_ZONES="[zone roll.test]
+zonemd = sha384
+[zone rollopt.test]
+nsec3-opt-out = yes
+[zone fast.test]
+validity = 60
+refresh = 20
+jitter = 5
+[zone twinfast.test]
 validity = 60
 refresh = 20
 jitter = 5
@@ -134,6 +142,8 @@ sg_phase_served
 sg_phase_resign
 sg_phase_variants
 sg_phase_powerdns_key
+sg_phase_equal_tags
+sg_phase_algorithm_change
 sg_phase_broken_key
 sg_phase_signals
 sg_phase_zonemd

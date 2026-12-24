@@ -97,7 +97,7 @@ has() { # has LABEL TEXT OUTPUT
 }
 wait_who() { # wait_who SERVER EXPECT : until the reconfigured server answers so, at most 15 s
     _n=0
-    while [ "$(who "$1")" != "$2" ]; do _n=$((_n + 1)); [ "$_n" -ge 75 ] && return 1; sleep 0.2; done
+    while [ "$(who "$1" +time=1 +tries=1)" != "$2" ]; do _n=$((_n + 1)); kari_poll _n 75 || return 1; sleep 0.2; done
 }
 
 run_mode() { # run_mode NAME ADDRESSES RECEIVE

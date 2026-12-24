@@ -152,21 +152,6 @@ bool dag_sockerr_is_refused(int e) {
 #endif
 }
 
-/* T1-L1: send() on a stream socket may take only part of the buffer (POSIX send(2): a signal, a send timeout); the rest is
- * sent until all of it is out.  false = the connection failed before that (a length prefix without all of its message would
- * leave the stream out of step, RFC 7766 §8). */
-bool tcp_send_all(int sock, const void *buf, size_t len) {
-    const uint8_t *p = buf;
-    while (len > 0) {
-        ssize_t n = send(sock, p, len, 0);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return false;
-        p += n;
-        len -= (size_t)n;
-    }
-    return true;
-}
-
 void send_proxyv2_if_enabled(int sock, const query_opts_t *qo, bool is_tcp) {
     if (qo && qo->use_proxy) {
         uint8_t pbuf[64];
@@ -330,6 +315,7 @@ int connect_tcp(const char *server, int port, const query_opts_t *qo, int timeou
     int sock = socket(family, SOCK_STREAM, 0);
     if (sock < 0) { dag_sockerr_print("socket"); return -1; }
 
+    dag_tcp_nodelay(sock);
     if (qo && qo->tcp_mss > 0) {
         int mss = qo->tcp_mss;
 #ifdef TCP_MAXSEG
@@ -543,15 +529,10 @@ tcp_conn_cache_t g_cached_conn = {
 };
 
 void close_cached_tcp(void) {
-    if (g_cached_conn.ssl) {
-        SSL_shutdown(g_cached_conn.ssl);
-        SSL_free(g_cached_conn.ssl);
-        g_cached_conn.ssl = NULL;
-    }
-    if (g_cached_conn.sock >= 0) {
-        close(g_cached_conn.sock);
-        g_cached_conn.sock = -1;
-    }
+    if (g_cached_conn.ssl) dag_tls_end(g_cached_conn.ssl, g_cached_conn.sock);
+    else if (g_cached_conn.sock >= 0) close(g_cached_conn.sock);
+    g_cached_conn.ssl = NULL;
+    g_cached_conn.sock = -1;
     g_cached_conn.server[0] = '\0';
     g_cached_conn.port = 0;
     g_cached_conn.is_tls = false;
@@ -582,7 +563,8 @@ int do_tcp_send_request(const char *server, int port, const query_opts_t *qo, co
 
     uint8_t len_prefix[2] = { prefix_value >> 8, prefix_value & 0xFF };
     set_socket_timeouts(sock, timeout_sec);   /* (before the sends: a peer that takes nothing does not hold dag for ever) */
-    if (!tcp_send_all(sock, len_prefix, 2)) { dag_sockerr_print("send(len prefix)"); close(sock); return -1; }
+    /* --break: tcp-idle-hold and tcp-zero-length send the length only */
+    if (!dag_send_joined(sock, NULL, len_prefix, 2, pkt, idle_hold || zero_len_break ? 0 : body_len)) { dag_sockerr_print("send"); close(sock); return -1; }
 
     if (idle_hold) {
         printf(";; --break tcp-idle-hold: sent only the length prefix, holding connection open for up to %lds...\n", idle_secs);
@@ -605,12 +587,6 @@ int do_tcp_send_request(const char *server, int port, const query_opts_t *qo, co
         printf(";; connection still OPEN after %lds -- no idle timeout observed\n", idle_secs);
         close(sock);
         return -1;
-    }
-
-    if (zero_len_break) {
-        /* prefix already claims 0 bytes; send no body at all */
-    } else if (!(too_short && body_len == 0)) {
-        if (!tcp_send_all(sock, pkt, body_len)) { dag_sockerr_print("send(body)"); close(sock); return -1; }
     }
 
     return sock;
@@ -697,7 +673,7 @@ static SSL *establish_tls(int tcp_sock, const query_opts_t *qo, const char *serv
     if (qo && !qo->use_doh) {
         SSL_set_alpn_protos(ssl, (const unsigned char *)"\x03dot", 4);
     }
-    dag_tls_ssl_peer(ssl, qo->tls_hostname ? qo->tls_hostname : server, qo->tls_ca_file || qo->tls_verify_default_store);
+    dag_tls_ssl_peer(ssl, qo->tls_hostname ? qo->tls_hostname : server, qo->tls_ca_file || qo->tls_verify_default_store, qo->use_doh);
 
     if (SSL_connect(ssl) <= 0) {
         if (qo->tls_ca_file || qo->tls_verify_default_store) {
@@ -822,7 +798,7 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
         send_proxyv2_if_enabled(sock, qo, true);
         ssl = establish_tls(sock, qo, server, port);
         if (!ssl) {
-            close(sock);
+            dag_tls_end(NULL, sock);
             return -1;
         }
         if (qo && qo->keep_tcp_open) {
@@ -840,7 +816,7 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
     }
 
     uint8_t len_prefix[2] = { (uint8_t)(pkt_len >> 8), (uint8_t)(pkt_len & 0xFF) };
-    bool write_ok = (SSL_write(ssl, len_prefix, 2) > 0 && SSL_write(ssl, pkt, (int)pkt_len) > 0);
+    bool write_ok = dag_send_joined(sock, ssl, len_prefix, 2, pkt, pkt_len);
     if (!write_ok && reused) {
         close_cached_tcp();
         sock = connect_tcp(server, port, qo, timeout_sec);
@@ -848,7 +824,7 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
         set_socket_timeouts(sock, timeout_sec);
         send_proxyv2_if_enabled(sock, qo, true);
         ssl = establish_tls(sock, qo, server, port);
-        if (!ssl) { close(sock); return -1; }
+        if (!ssl) { dag_tls_end(NULL, sock); return -1; }
         if (qo && qo->keep_tcp_open) {
             g_cached_conn.sock = sock;
             g_cached_conn.ssl = ssl;
@@ -861,13 +837,13 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
             cache_key_set(qo, 1);
             g_cached_conn.is_tls = true;
         }
-        if (SSL_write(ssl, len_prefix, 2) <= 0 || SSL_write(ssl, pkt, (int)pkt_len) <= 0) {
+        if (!dag_send_joined(sock, ssl, len_prefix, 2, pkt, pkt_len)) {
             close_cached_tcp();
             return -1;
         }
     } else if (!write_ok) {
         close_cached_tcp();
-        if (!(qo && qo->keep_tcp_open)) { SSL_shutdown(ssl); SSL_free(ssl); close(sock); }
+        if (!(qo && qo->keep_tcp_open)) dag_tls_end(ssl, sock);
         return -1;
     }
 
@@ -887,7 +863,7 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
             set_socket_timeouts(sock, timeout_sec);
             send_proxyv2_if_enabled(sock, qo, true);
             ssl = establish_tls(sock, qo, server, port);
-            if (!ssl) { close(sock); return -1; }
+            if (!ssl) { dag_tls_end(NULL, sock); return -1; }
             if (qo && qo->keep_tcp_open) {
                 g_cached_conn.sock = sock;
                 g_cached_conn.ssl = ssl;
@@ -899,7 +875,7 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
             cache_key_set(qo, 1);
                 g_cached_conn.is_tls = true;
             }
-            if (SSL_write(ssl, len_prefix, 2) <= 0 || SSL_write(ssl, pkt, (int)pkt_len) <= 0) {
+            if (!dag_send_joined(sock, ssl, len_prefix, 2, pkt, pkt_len)) {
                 close_cached_tcp();
                 return -1;
             }
@@ -911,7 +887,7 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
             }
         } else {
             close_cached_tcp();
-            if (!(qo && qo->keep_tcp_open)) { SSL_shutdown(ssl); SSL_free(ssl); close(sock); }
+            if (!(qo && qo->keep_tcp_open)) dag_tls_end(ssl, sock);
             return -1;
         }
     }
@@ -919,7 +895,7 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
     if (rlen > resp_cap) {
         // TLSストリームの同期崩れを防ぐため直ちに切断する
         close_cached_tcp();
-        if (!(qo && qo->keep_tcp_open)) { SSL_shutdown(ssl); SSL_free(ssl); close(sock); }
+        if (!(qo && qo->keep_tcp_open)) dag_tls_end(ssl, sock);
         return -1;
     }
     size_t total_read = 0;
@@ -938,7 +914,7 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
             set_socket_timeouts(sock, timeout_sec);
             send_proxyv2_if_enabled(sock, qo, true);
             ssl = establish_tls(sock, qo, server, port);
-            if (!ssl) { close(sock); return -1; }
+            if (!ssl) { dag_tls_end(NULL, sock); return -1; }
             if (qo && qo->keep_tcp_open) {
                 g_cached_conn.sock = sock;
                 g_cached_conn.ssl = ssl;
@@ -950,7 +926,7 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
             cache_key_set(qo, 1);
                 g_cached_conn.is_tls = true;
             }
-            if (SSL_write(ssl, len_prefix, 2) <= 0 || SSL_write(ssl, pkt, (int)pkt_len) <= 0) {
+            if (!dag_send_joined(sock, ssl, len_prefix, 2, pkt, pkt_len)) {
                 close_cached_tcp();
                 return -1;
             }
@@ -965,7 +941,7 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
             if (rlen2 > resp_cap) {
                 // TLSストリームの同期崩れを防ぐため直ちに切断する
                 close_cached_tcp();
-                if (!(qo && qo->keep_tcp_open)) { SSL_shutdown(ssl); SSL_free(ssl); close(sock); }
+                if (!(qo && qo->keep_tcp_open)) dag_tls_end(ssl, sock);
                 return -1;
             }
             total_read = 0;
@@ -980,16 +956,12 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
             }
         } else {
             close_cached_tcp();
-            if (!(qo && qo->keep_tcp_open)) { SSL_shutdown(ssl); SSL_free(ssl); close(sock); }
+            if (!(qo && qo->keep_tcp_open)) dag_tls_end(ssl, sock);
             return -1;
         }
     }
 
-    if (!(qo && qo->keep_tcp_open)) {
-        SSL_shutdown(ssl);
-        SSL_free(ssl);
-        close(sock);
-    }
+    if (!(qo && qo->keep_tcp_open)) dag_tls_end(ssl, sock);
     return (ssize_t)total_read;
 }
 
@@ -1053,7 +1025,7 @@ retry:
         send_proxyv2_if_enabled(sock, qo, true);
         if (qo->doh_tls) {
             ssl = establish_tls(sock, qo, server, port);
-            if (!ssl) { close(sock); return -1; }
+            if (!ssl) { dag_tls_end(NULL, sock); return -1; }
         }
         if (qo && qo->keep_tcp_open) {
             g_cached_conn.sock = sock;
@@ -1107,17 +1079,7 @@ retry:
     }
 
     can_retry = reused;
-    if (ssl) {
-        if (SSL_write(ssl, req_hdr, req_hdr_len) <= 0) goto cleanup;
-        if (qo->doh_method == DOH_POST) {
-            if (SSL_write(ssl, pkt, (int)pkt_len) <= 0) goto cleanup;
-        }
-    } else {
-        if (!tcp_send_all(sock, req_hdr, (size_t)req_hdr_len)) goto cleanup;
-        if (qo->doh_method == DOH_POST) {
-            if (!tcp_send_all(sock, pkt, pkt_len)) goto cleanup;
-        }
-    }
+    if (!dag_send_joined(sock, ssl, req_hdr, (size_t)req_hdr_len, pkt, qo->doh_method == DOH_POST ? pkt_len : 0)) goto cleanup;
 
     uint8_t http_buf[65535 + 4096];
     http_buf[0] = '\0';
@@ -1181,8 +1143,8 @@ cleanup:
     if (ret_len <= 0 || !(qo && qo->keep_tcp_open) || !framing_complete) {
         close_cached_tcp();
         if (!(qo && qo->keep_tcp_open)) {
-            if (ssl) { SSL_shutdown(ssl); SSL_free(ssl); }
-            if (sock >= 0) close(sock);
+            if (ssl) dag_tls_end(ssl, sock);
+            else if (sock >= 0) close(sock);
         }
     }
     return ret_len;
@@ -1237,7 +1199,7 @@ ssize_t do_tcp_exchange(const char *server, int port, const query_opts_t *qo,
     uint16_t prefix_value = (uint16_t)pkt_len;
     uint8_t len_prefix[2] = { (uint8_t)(prefix_value >> 8), (uint8_t)(prefix_value & 0xFF) };
 
-    bool send_ok = tcp_send_all(sock, len_prefix, 2) && tcp_send_all(sock, pkt, pkt_len);
+    bool send_ok = dag_send_joined(sock, NULL, len_prefix, 2, pkt, pkt_len);
     if (!send_ok && reused) {
         close_cached_tcp();
         sock = connect_tcp(server, port, qo, timeout_sec);
@@ -1245,7 +1207,7 @@ ssize_t do_tcp_exchange(const char *server, int port, const query_opts_t *qo,
         send_proxyv2_if_enabled(sock, qo, true);
         set_socket_timeouts(sock, timeout_sec);
         cache_tcp_conn(sock, server, port, qo);
-        if (!tcp_send_all(sock, len_prefix, 2) || !tcp_send_all(sock, pkt, pkt_len)) {
+        if (!dag_send_joined(sock, NULL, len_prefix, 2, pkt, pkt_len)) {
             close_cached_tcp();
             return -1;
         }
@@ -1264,7 +1226,7 @@ ssize_t do_tcp_exchange(const char *server, int port, const query_opts_t *qo,
         send_proxyv2_if_enabled(sock, qo, true);
         set_socket_timeouts(sock, timeout_sec);
         cache_tcp_conn(sock, server, port, qo);
-        if (tcp_send_all(sock, len_prefix, 2) && tcp_send_all(sock, pkt, pkt_len)) {
+        if (dag_send_joined(sock, NULL, len_prefix, 2, pkt, pkt_len)) {
             n = do_tcp_recv_response(sock, resp, resp_cap);
         }
     }

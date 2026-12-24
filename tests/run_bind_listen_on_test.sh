@@ -79,25 +79,25 @@ start() {
 # wait_up ADDR PORT: the server answers (at most 20 s)
 wait_up() {
     _i=0
-    while [ $_i -lt 100 ]; do
+    while kari_poll _i 100; do
         "$DAG" "@$1" -p "$2" www.ex.test A +short +nohexdump +time=1 +tries=1 >/dev/null 2>&1 && return 0
         sleep 0.2
         _i=$((_i + 1))
     done
     return 1
 }
-# answer ADDR PORT [dag options]: the A record of www.ex.test, empty when there is no answer
+# answer SECONDS ADDR PORT [dag options]: the A record of www.ex.test, empty when there is no answer in SECONDS
 answer() {
-    _a=$1; _p=$2; shift 2
-    "$DAG" "@$_a" -p "$_p" www.ex.test A +short +nohexdump +time=1 +tries=1 "$@" 2>/dev/null
+    _t=$1; _a=$2; _p=$3; shift 3
+    "$DAG" "@$_a" -p "$_p" www.ex.test A +short +nohexdump +time=$_t +tries=1 "$@" 2>/dev/null
 }
 expect_answer() { # expect_answer LABEL ADDR PORT [dag options]
     _l=$1; shift
-    if [ "$(answer "$@")" = "192.0.2.80" ]; then pass "$_l"; else fail "$_l: no answer from $1:$2"; fi
+    if [ "$(answer 10 "$@")" = "192.0.2.80" ]; then pass "$_l"; else fail "$_l: no answer from $1:$2"; fi
 }
 expect_silent() { # expect_silent LABEL ADDR PORT [dag options]: nothing answers (no socket, or the request is dropped)
     _l=$1; shift
-    if [ "$(answer "$@")" != "192.0.2.80" ]; then pass "$_l"; else fail "$_l: $1:$2 answered"; fi
+    if [ "$(answer 1 "$@")" != "192.0.2.80" ]; then pass "$_l"; else fail "$_l: $1:$2 answered"; fi
 }
 no_wildcard() { # no_wildcard LABEL PORT: no socket on the wildcard address at PORT
     if sockstat -46 -l -p "$2" 2>/dev/null | awk '$6 ~ /^\*:/ { f = 1 } END { exit !f }'; then fail "$1: a wildcard socket is bound on port $2: $(sockstat -46 -l -p "$2")"; else pass "$1"; fi

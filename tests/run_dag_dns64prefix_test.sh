@@ -76,7 +76,7 @@ trap "kill -9 $SRV_PID 2>/dev/null || true" EXIT
 
 kari_wait_port "$PORT_DNS64_TEST" || true
 
-OUT=$($DAG @127.0.0.1 -p $PORT_DNS64_TEST ipv4only.arpa AAAA +dns64prefix +timeout=2 2>&1 || true)
+OUT=$($DAG @127.0.0.1 -p $PORT_DNS64_TEST ipv4only.arpa AAAA +dns64prefix +timeout=10 2>&1 || true)
 
 # 1. Verify that DNS64 prefix 64:ff9b::/96 was discovered and printed identically on both dig and dag
 echo "$OUT" | grep -q -E "^64:ff9b::/96" || echo "$OUT" | grep -q "64:ff9b::/96" || {

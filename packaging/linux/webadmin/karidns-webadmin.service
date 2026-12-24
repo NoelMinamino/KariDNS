@@ -1,0 +1,56 @@
+# karidns-webadmin (docs/karidns-webadmin.md, "DEBIAN AND UBUNTU"): the HTTP API and web interface of a KariDNS database.  The package installs this unit but neither
+# enables nor starts it: write /etc/karidns/karidns-webadmin.conf first.  Change it with `systemctl edit karidns-webadmin`, not here.
+[Unit]
+Description=KariDNS WebAdmin (HTTP API and web interface)
+Documentation=man:karidns-webadmin(8)
+Wants=network-online.target
+After=network-online.target postgresql.service
+# started again for ever, as daemon(8) -r does on FreeBSD: a database that is down when the machine boots comes later
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=karidns-webadmin
+Group=karidns-webadmin
+ExecStart=/usr/sbin/karidns-webadmin -c /etc/karidns/karidns-webadmin.conf
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=10
+# SIGTERM goes to the service alone: it lets the requests, and the karidns-zone runs of them, finish
+KillMode=mixed
+# no core dump: the process memory holds password hashes and the key of the TOTP secrets
+LimitCORE=0
+
+# /var/lib/karidns-webadmin (the keys; SQLite3: the databases) and /run/karidns-webadmin (for `listen = /run/karidns-webadmin/api.sock`)
+StateDirectory=karidns-webadmin
+StateDirectoryMode=0700
+RuntimeDirectory=karidns-webadmin
+RuntimeDirectoryMode=0755
+UMask=0077
+
+# Everything else is read-only.  Not set, because Node.js needs it: MemoryDenyWriteExecute (the JIT compiler), ProcSubset=pid (/proc/cpuinfo, /proc/meminfo).
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectClock=yes
+ProtectHostname=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+LockPersonality=yes
+RemoveIPC=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

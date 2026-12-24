@@ -909,7 +909,9 @@ the way \fBkaridns\fR does before it runs it (a regular file owned by root, or
 by the user who runs \fBkaricheck\fR when that is not root, and not writable by
 group or others; a violation is an error, as in \fBkaricheck conf\fR); if
 \fBloader\-path\fR does not exist, it says \fBDB support is not installed\fR
-(the package without \fBkaridns\-dbloader\fR).
+(the package without \fBkaridns\-dbloader\fR). On Linux (the package
+\fBkaridns\-tools\fR) it always says so: the loader is part of the DNS server,
+which runs on FreeBSD only; run \fBkaricheck db\fR on the DNS host.
 .PP
 \fBRights.\fR The check should see the database the way the loader of
 \fBkaridns\fR does:

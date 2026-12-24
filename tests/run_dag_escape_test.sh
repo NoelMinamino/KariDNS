@@ -30,7 +30,7 @@ fail() { echo "FAIL: $*"; FAILED=$((FAILED + 1)); }
 perl "$DIR/mock_dag_escape_server.pl" --port "$P" > "$W/mock.log" 2>&1 &
 MPID=$!
 kari_wait_log "$W/mock.log" '^ready' 10 || { cat "$W/mock.log"; echo "FAIL: the mock did not start"; exit 1; }
-S="@127.0.0.1 -p $P +time=2 +tries=1"
+S="@127.0.0.1 -p $P +time=10 +tries=1"
 OUT="$W/out.txt"
 CUR=""
 run() { CUR="$*"; eval "\"$DAG\" $S $* +nohexdump" > "$OUT" 2>&1; }

@@ -102,16 +102,16 @@ EOF
 "$KARIDNS" -f "$TMP_DIR/primary.conf" > "$TMP_DIR/primary.log" 2>&1 &
 P_PID=$!
 i=0
-while [ $i -lt 50 ]; do
+while kari_poll i 50; do
     "$DAG" esc.test SOA @127.0.0.1 -p $PPORT +short +time=1 +tries=1 2>/dev/null | grep -q hostmaster && break
     sleep 0.2; i=$((i + 1))
 done
 
 # q PORT NAME TYPE: "<status> <sorted short answers>"
 q() {
-    _o=$("$DAG" "$2" "$3" @127.0.0.1 -p "$1" +time=2 +tries=1 +nohexdump 2>&1)
+    _o=$("$DAG" "$2" "$3" @127.0.0.1 -p "$1" +time=10 +tries=1 +nohexdump 2>&1)
     _s=$(echo "$_o" | grep -o "status: [A-Z]*" | head -1 | sed 's/status: //')
-    _a=$("$DAG" "$2" "$3" @127.0.0.1 -p "$1" +short +time=2 +tries=1 2>/dev/null | sort | tr '\n' ' ' | sed 's/ $//')
+    _a=$("$DAG" "$2" "$3" @127.0.0.1 -p "$1" +short +time=10 +tries=1 2>/dev/null | sort | tr '\n' ' ' | sed 's/ $//')
     echo "$_s $_a"
 }
 expect() { # PORT NAME TYPE EXPECTED LABEL
@@ -134,7 +134,7 @@ expect $PPORT 'alias.esc.test' A "NOERROR 192.0.2.3 sp\\032ace.esc.test." "CNAME
 expect $PPORT 'sp\032ace.e\032s.test' A "NOERROR 192.0.2.3" "tinydns octal \\040 owner"
 expect $PPORT 'd\.t.e\032s.test' A "NOERROR 192.0.2.9" "tinydns octal \\056 (dot inside a label)"
 expect $PPORT 'e\032s.test' NS "NOERROR a.ns.e\\032s.test." "tinydns '.' line NS (x expansion)"
-SOA_R=$("$DAG" 'e\032s.test' SOA @127.0.0.1 -p $PPORT +short +time=2 +tries=1 2>/dev/null | awk '{print $2}')
+SOA_R=$("$DAG" 'e\032s.test' SOA @127.0.0.1 -p $PPORT +short +time=10 +tries=1 2>/dev/null | awk '{print $2}')
 [ "$SOA_R" = 'hostmaster.e\032s.test.' ] && pass "tinydns SOA rname $SOA_R" || fail "tinydns SOA rname '$SOA_R'"
 
 # 2b. karictl: the zone argument is normalised like the configured name (find_configured_domain())
@@ -155,7 +155,7 @@ expect $PPORT 'new.k\032z.test' A "NOERROR 192.0.2.21" "record added before the 
 S_PID=$!
 i=0
 S_SERIAL=""
-while [ $i -lt 60 ]; do
+while kari_poll i 60; do
     S_SERIAL=$("$DAG" esc.test SOA @127.0.0.1 -p $SPORT +short +time=1 +tries=1 2>/dev/null | awk '{print $3}')
     [ "$S_SERIAL" = "1" ] && break
     sleep 0.5; i=$((i + 1))
@@ -193,13 +193,13 @@ EOF
         "$KARIDNS" -f "$TMP_DIR/n3.conf" > "$TMP_DIR/n3.log" 2>&1 &
         S_PID=$!
         i=0
-        while [ $i -lt 50 ]; do
+        while kari_poll i 50; do
             "$DAG" n3.test SOA @127.0.0.1 -p $SPORT +short +time=1 +tries=1 2>/dev/null | grep -q hostmaster && break
             sleep 0.2; i=$((i + 1))
         done
         # nsec3_owners NAME TYPE: first labels of the NSEC3 owners in the response, lower case
         nsec3_owners() {
-            "$DAG" "$1" "$2" @127.0.0.1 -p $SPORT +dnssec +time=2 +tries=1 +nohexdump 2>/dev/null \
+            "$DAG" "$1" "$2" @127.0.0.1 -p $SPORT +dnssec +time=10 +tries=1 +nohexdump 2>/dev/null \
                 | awk '$4 == "NSEC3" { split($1, l, "."); print tolower(l[1]) }' | sort -u | tr '\n' ' '
         }
         h() { nsec3hash AABBCCDD 1 0 "$1" | awk '{ print tolower($1) }'; }

@@ -94,7 +94,13 @@ test('zone info: 404 for a zone without a grant, whether it exists or not', with
   assert.equal(s.signer, true);
   assert.equal(s.nsec3param, '1 0 0 -');
   assert.equal(s.waiting_for_signer, true);                     // signed_serial 9, the zone's serial 10
-  assert.deepEqual(s.signer_state, { signed_at: '2026-11-08T01:00:00Z', signed_serial: 9, min_expire: '2026-11-20T00:00:00Z', next_due: '2026-11-12T00:00:00Z', attempts: 2, last_error: 'oops', last_duration_ms: null });
+  assert.deepEqual(s.signer_state, { signed_at: '2026-11-08T01:00:00Z', signed_serial: 9, min_expire: '2026-11-20T00:00:00Z', next_due: '2026-11-12T00:00:00Z', attempts: 2, last_error: 'oops', last_warning: null, last_duration_ms: null });
+  // what the signer says about a zone it did sign (0.8); a database without the column (0.7) has none
+  d.backend.db.exec("UPDATE karidns_signer_state SET last_error = NULL, last_warning = 'no key of algorithm 13 is active'");
+  const w = (await root('GET', '/datasets/main/zones/example.test/dnssec')).body.dnssec.signer_state;
+  assert.deepEqual([w.last_error, w.last_warning], [null, 'no key of algorithm 13 is active']);
+  d.backend.db.exec('ALTER TABLE karidns_signer_state DROP COLUMN last_warning');
+  assert.equal((await root('GET', '/datasets/main/zones/example.test/dnssec')).body.dnssec.signer_state.last_warning, null);
   d.backend.db.exec('UPDATE karidns_signer_state SET signed_serial = 10');
   assert.equal((await root('GET', '/datasets/main/zones/example.test')).body.zone.waiting_for_signer, false);
 }));

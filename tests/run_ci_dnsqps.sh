@@ -1,7 +1,7 @@
 #!/bin/sh
 # CI step of dnsqps on every platform (Linux, macOS, Windows MinGW; FreeBSD builds it with `make all` and runs the suite): build dnsqps from scratch and fail on
 # any compiler warning of its sources (-Wall -Wextra is in the Makefile's CFLAGS), then the unit tests plain and under ASan/UBSan, then the CLI and engine
-# test (tests/run_dnsqps_test.sh) and DNS over TLS (tests/run_dnsqps_tls_test.sh).  --no-unit: Windows, which builds dnsqps, runs the CLI
+# test (tests/run_dnsqps_test.sh) and DNS over TLS (tests/run_dnsqps_tls_test.sh).  --no-unit: Windows, which builds dnsqps, runs the unit test of the clock, the CLI
 # test and makes TLS handshakes with the server of the openssl command: tests/dns_tls_mock.c is POSIX only (sockets as file
 # descriptors, SIGTERM for its report), so the answers over TLS are tested on the other platforms.
 #
@@ -17,7 +17,7 @@ SPID=""
 trap '[ -z "$SPID" ] || kill "$SPID" 2>/dev/null; rm -rf "$LOGDIR" 2>/dev/null || true' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 build() { # make target...: the sources of dnsqps and dnsherd are rebuilt, and a warning in them is a failure
-    rm -f tools/dnsqps/dnsqps*.o tools/dnsherd/dnsherd*.o tools/common/dq_*.o tests/test_dnsqps*.o tests/test_dnsherd*.o
+    rm -f tools/dnsqps/dnsqps*.o tools/dnsherd/dnsherd*.o tools/common/dq_*.o tests/test_dnsqps*.o tests/test_dnsherd*.o test_dq_plat test_dq_plat.exe
     make "$@" > "$LOG" 2>&1 || { cat "$LOG"; echo "FAIL: make $*"; exit 1; }
     cat "$LOG"
     if grep -E '(dnsqps|dnsherd|dq_|dns_tls_mock)[a-z_]*\.c:[0-9]+(:[0-9]+)?: (warning|error)' "$LOG"; then
@@ -25,6 +25,10 @@ build() { # make target...: the sources of dnsqps and dnsherd are rebuilt, and a
         exit 1
     fi
 }
+
+# the clock and the bounded wait on it, on every platform (Windows has a clock of its own)
+build test_dq_plat
+if [ -x ./test_dq_plat.exe ]; then ./test_dq_plat.exe; else ./test_dq_plat; fi || { echo "FAIL: test_dq_plat"; exit 1; }
 
 build dnsqps
 if [ "$UNIT" = "1" ]; then
@@ -72,7 +76,7 @@ EOF
         echo "FAIL: dnsqps --tls $*: exit $rc, expected $_rc and '$_p'"; cat "$LOGDIR/tls.out" "$LOGDIR/s_server.log"
         return 1
     }
-    tls_try 1 "TLSv1.3, .*certificate verified for dns.example.test" --tls-ca "$LOGDIR/server.pem" --tls-sni dns.example.test -t 2 || return 1
+    tls_try 1 "TLSv1.3, .*certificate verified for dns.example.test" --tls-ca "$LOGDIR/server.pem" --tls-sni dns.example.test -t 10 || return 1
     tls_try 2 "the certificate is refused: " --tls-ca "$LOGDIR/other.pem" --tls-sni dns.example.test -t 10 || return 1
     tls_try 2 "the certificate is refused: " --tls-ca "$LOGDIR/server.pem" --tls-sni other.example.test -t 10 || return 1
     kill "$SPID" 2>/dev/null; wait "$SPID" 2>/dev/null; SPID=""

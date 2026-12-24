@@ -81,16 +81,16 @@ INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT
 INSERT INTO karidns_domain_views (domain_id, view_name) SELECT id, 'd' FROM domains WHERE name = '$1'; COMMIT;"
 }
 disown() { sq "BEGIN; DELETE FROM records WHERE domain_id = (SELECT id FROM domains WHERE name = '$1'); DELETE FROM karidns_domain_views WHERE domain_id = (SELECT id FROM domains WHERE name = '$1'); DELETE FROM domains WHERE name = '$1'; COMMIT;"; }
-d_ans() { ./dag @127.0.0.1 -p $PS "$1" A +short +nohexdump 2>/dev/null; }
-d_rc() { ./dag @127.0.0.1 -p $PS "$1" "${2:-A}" +nohexdump +time=5 +tries=1 2>/dev/null | sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -1; }
+d_ans() { ./dag @127.0.0.1 -p $PS "$1" A +short +nohexdump ${dt:-} 2>/dev/null; }
+d_rc() { ./dag @127.0.0.1 -p $PS "$1" "${2:-A}" +nohexdump +time=${3:-5} +tries=1 2>/dev/null | sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -1; }
 refused() {   # refused TEXT NAME: no zone of the view has the name, for a query and for a transfer
-    i=0; while [ $i -lt 200 ] && [ "$(d_rc "www.$2")" != REFUSED ]; do sleep 0.1; i=$((i + 1)); done
+    i=0; while kari_poll i 300 && [ "$(d_rc "www.$2" A 1)" != REFUSED ]; do sleep 0.1; i=$((i + 1)); done
     n=$(./dag @127.0.0.1 -p $PS "$2" AXFR +nohexdump +noall +answer 2>/dev/null | grep -c 'IN')
     [ "$(d_rc "www.$2")" = REFUSED ] && [ "$(d_rc "$2" SOA)" = REFUSED ] && [ "$n" = 0 ] && pass "$1: $2 REFUSED" || fail "$1: www.$2 $(d_rc "www.$2") '$(d_ans "www.$2")', SOA $(d_rc "$2" SOA), $n records by AXFR"
 }
-k_ans() { ./dag @127.0.0.1 -p $PS "$1" A +short +nohexdump -y "hmac-sha256:vk:$SECRET" 2>/dev/null; }
+k_ans() { ./dag @127.0.0.1 -p $PS "$1" A +short +nohexdump -y "hmac-sha256:vk:$SECRET" ${dt:-} 2>/dev/null; }
 wait_is() {   # wait_is d_ans|k_ans NAME ADDRESS [SECONDS]
-    i=0; while [ $i -lt $((${4:-20} * 10)) ]; do [ "$($1 "$2")" = "$3" ] && return 0; sleep 0.1; i=$((i + 1)); done; return 1
+    i=0; while kari_poll i $((${4:-20} * 10)) $((${4:-20} + 60)); do [ "$(dt="+time=1 +tries=1"; $1 "$2")" = "$3" ] && return 0; sleep 0.1; i=$((i + 1)); done; return 1
 }
 is() {   # is TEXT d_ans|k_ans NAME ADDRESS
     if wait_is "$2" "$3" "$4"; then pass "$1: $3 $4"; else fail "$1: $3 is '$($2 "$3")', want $4"; grep -E "Catalog|${3#www.}" "$T/s.log" | tail -6 | cut -c1-220 | sed 's/^/         /'; fi
@@ -153,7 +153,7 @@ EOC
     is "the other view keeps its member" k_ans www.m2.test 192.0.2.42
     sq "INSERT INTO domains (name, master, type) VALUES ('m3.test', '127.0.0.1:$PM', 'SLAVE'); INSERT INTO karidns_domain_views (domain_id, view_name) SELECT id, 'd' FROM domains WHERE name = 'm3.test'"
     $KS reload m3.test > /dev/null 2>&1
-    i=0; while [ $i -lt 150 ] && ! $KS dbstatus m3.test 2>&1 | grep -q "transfer: last successful"; do sleep 0.1; i=$((i + 1)); done
+    i=0; while kari_poll i 300 && ! $KS -t 5 dbstatus m3.test 2>&1 | grep -q "transfer: last successful"; do sleep 0.1; i=$((i + 1)); done
     $KS dbstatus m3.test 2>&1 | grep -q "transfer: last successful" && pass "a database SLAVE took the name and made its transfer" || { fail "m3.test as a SLAVE"; $KS dbstatus m3.test 2>&1 | sed 's/^/         /'; }
     is "the database SLAVE" d_ans www.m3.test 192.0.2.43
 
@@ -169,7 +169,7 @@ EOC
     [ "$(d_ans www.m1.test) $(d_ans www.m2.test)" = "192.0.2.91 192.0.2.92" ] && pass "after a restart and the catalog" || fail "after a restart: $(d_ans www.m1.test) $(d_ans www.m2.test)"
 
     # (the first refreshes after the restart may still come: a window of 3 s without one, within 30 s)
-    i=0; while P0=$(processed); sleep 3; [ "$(processed)" != "$P0" ] && [ $i -lt 10 ]; do i=$((i + 1)); done
+    i=0; while P0=$(processed); sleep 3; [ "$(processed)" != "$P0" ] && kari_poll i 10; do i=$((i + 1)); done
     [ "$(processed)" = "$P0" ] && pass "nothing left the database: no catalog is processed ($P0 before and after 3 s)" || fail "the catalogs were processed $P0 -> $(processed) times with nothing to do"
 
     # the database zone goes: the member is served, without a command for the catalog
@@ -183,7 +183,7 @@ EOC
     is "the member" d_ans www.m3.test 192.0.2.43
     sleep 2
     disown away.test; $KS reload > /dev/null 2>&1
-    i=0; while [ $i -lt 100 ] && [ -n "$(d_ans www.away.test)" ]; do sleep 0.1; i=$((i + 1)); done
+    i=0; while kari_poll i 300 && [ -n "$(d_ans www.away.test)" ]; do sleep 0.1; i=$((i + 1)); done
     P0=$(processed); sleep 2
     [ "$(processed)" = "$P0" ] && pass "no member is passed over any more: the delete of another zone processes no catalog" || fail "the delete of away.test processed the catalogs"
     kill -0 "$SRV" 2>/dev/null && pass "the server is up" || fail "the server died"

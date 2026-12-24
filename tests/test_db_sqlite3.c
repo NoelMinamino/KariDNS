@@ -37,6 +37,11 @@ static void *ut_realloc(void *p, size_t n) {
 }
 #define CAT_BIG 3                                /* (0.8 A10: a catalog of 3 members is "big" here, and 300 ms is its bound: test_catalog_loader()) */
 #define CAT_REGEN_MS 300
+/* the loader's monotonic clock, which a test can hold still (test_catalog_loader()): the bound of CAT_REGEN_MS is then passed by moving the clock, not by the speed of the host */
+#include "dns_utils.h"
+static int64_t ut_clock_held, ut_clock_ahead;      /* held: the time the clock stands at (0: it runs, `ahead` ms in front of the real one) */
+static int64_t ut_mono_ms(void) { return ut_clock_held ? ut_clock_held : dns_mono_ms() + ut_clock_ahead; }
+#define dns_mono_ms ut_mono_ms
 #define main dbloader_main
 #define realloc ut_realloc
 #include "../src/db/karidns_dbloader.c"
@@ -64,6 +69,13 @@ static char g_schema[600];          /* path of the schema fixture */
 static char *g_schema_sql;
 
 /* ------------------------------------------------------------------ helpers */
+/* the CPU time of this thread in ms: for a check that work is cheap (an index, a linear pass).  A loaded host stretches the wall clock, this hardly (a VM can count stolen time in it) */
+static double thread_cpu_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1e6;
+}
+
 static char *slurp(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
@@ -700,8 +712,7 @@ static void test_find_zone_index(void) {
     db_conn_t *c = open_driver(path, 0, err, sizeof(err), NULL);
     CHECK(c != NULL);
     if (!c) return;
-    struct timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
+    const double t0 = thread_cpu_ms();
     int found = 0, wrong = 0;
     for (int i = 0; i < 300; i++) {
         char nm[64];
@@ -714,10 +725,9 @@ static void test_find_zone_index(void) {
         else found++;
         zl_free(&l);
     }
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    double ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
+    const double ms = thread_cpu_ms() - t0;
     CHECK(wrong == 0 && found == 300);
-    CHECK_MSG(ms < 1000.0, "600 find_zone calls took %.0f ms (an index search takes a few ms; a scan of domains about 6 s)", ms);
+    CHECK_MSG(ms < 1000.0, "600 find_zone calls took %.0f ms of CPU (an index search takes a few ms; a scan of domains about 6 s)", ms);
     db_driver_sqlite3.close(c);
 }
 
@@ -4970,6 +4980,28 @@ static int sf_check_schema(db_conn_t *c, db_schema_info_t *si) {
     return db_driver_sqlite3.check_schema(c, si);
 }
 
+/* the CPU time of this thread in ms to let go of n held zones in the order of their ids (the list is made at once, not timed) */
+static double sigw_release_cpu_ms(int n) {
+    struct lio *io = calloc(1, sizeof(*io));
+    vstate_t vs;
+    memset(&vs, 0, sizeof(vs));
+    vs.sigw = malloc((size_t)n * sizeof(*vs.sigw));                   /* (a sigw_add() each reallocs, which copies the array under ASan) */
+    CHECK(io != NULL && vs.sigw != NULL);
+    if (!io || !vs.sigw) exit(1);
+    for (int64_t i = 1; i <= n; i++) {
+        vs.sigw[i - 1] = (struct sigw){ i, strdup("w.test."), 0, 0 };
+        vs.nsigw++;
+    }
+    CHECK(sigw_count(&vs) == (size_t)n && sigw_has(&vs, 1) && sigw_has(&vs, n));
+    const double t0 = thread_cpu_ms();
+    for (int64_t i = 1; i <= n; i++) sigw_del(io, &vs, i);
+    const double ms = thread_cpu_ms() - t0;
+    CHECK(sigw_count(&vs) == 0 && !sigw_has(&vs, 1) && !sigw_has(&vs, n));
+    sigw_free(&vs);
+    free(io);
+    return ms;
+}
+
 static void test_store_loader(void) {
     printf("the store protocol of the loader (0.7 WP7a): a pass, a drain, the gap, the identity, signer-wait, the plain schema\n");
     signal(SIGPIPE, SIG_IGN);
@@ -5310,25 +5342,16 @@ static void test_store_loader(void) {
         free(io2);
     }
     {   /* review of 2026-12-11 R1-2: a mass release is linear.  sigw_del() moved the tail of the array for every zone: 100,000 zones let go in the order of their ids moved about 160 GB (tens of seconds
-         * on the thread of the loader); the bound (1 s) is far above what the linear version takes (milliseconds) and below the old one (1.6 s at 100,000 zones, 15 s at 200,000) */
-        enum { NW = 200000 };
-        struct lio *io3 = calloc(1, sizeof(*io3));
-        vstate_t v3;
-        memset(&v3, 0, sizeof(v3));
-        v3.sigw = malloc(NW * sizeof(*v3.sigw));                      /* (made at once: a sigw_add() each reallocs, which copies the array under ASan) */
-        CHECK(v3.sigw != NULL);
-        for (int64_t i = 1; i <= NW; i++) {
-            v3.sigw[i - 1] = (struct sigw){ i, strdup("w.test."), 0, 0 };
-            v3.nsigw++;
+         * on the thread of the loader).  No bound of wall-clock time (a loaded CI VM took 1477 ms for the linear version): the thread's CPU time for 4 times the zones, against that for N, the best of
+         * a few runs of each.  Linear is about 4 times (a little more: the binary search, the caches), quadratic about 16; the limit is between them */
+        enum { NW = 10000, RUNS = 5 };
+        double t1 = 0, t4 = 0;
+        for (int run = 0; run < RUNS && (run == 0 || t4 >= 10 * t1); run++) {
+            const double a1 = sigw_release_cpu_ms(NW), a4 = sigw_release_cpu_ms(4 * NW);
+            if (run == 0 || a1 < t1) t1 = a1;
+            if (run == 0 || a4 < t4) t4 = a4;
         }
-        CHECK(sigw_count(&v3) == NW && sigw_has(&v3, 1) && sigw_has(&v3, NW));
-        const int64_t t0 = dns_mono_ms();
-        for (int64_t i = 1; i <= NW; i++) sigw_del(io3, &v3, i);
-        const int64_t ms = dns_mono_ms() - t0;
-        CHECK_MSG(ms < 1000, "letting go of %d held zones took %lld ms", NW, (long long)ms);
-        CHECK(sigw_count(&v3) == 0 && !sigw_has(&v3, 1) && !sigw_has(&v3, NW));
-        sigw_free(&v3);
-        free(io3);
+        CHECK_MSG(t4 < 10 * t1, "letting go of held zones took %.3f ms of CPU for %d and %.3f ms for %d (linear: about 4 times)", t1, NW, t4, 4 * NW);
         /* the same against a model, in an order of the ids that is not ascending: add, let go, hold again (an entry that was let go and is held again), the count, the order and the names */
         struct lio *io4 = calloc(1, sizeof(*io4));
         vstate_t v4;
@@ -7482,7 +7505,7 @@ static void test_catalog_loader(void) {
     int64_t *aff = NULL;
     size_t naff = 0;
     int64_t chg1[1] = { 2 };
-    usleep(400 * 1000);                                                              /* (the bound for a big catalog is over) */
+    ut_clock_held = dns_mono_ms() + 400;                                             /* (the bound for a big catalog is over; the clock stands still from here) */
     CHECK(producers_prime(&x) == 0);                                                 /* the producers of the source: cat.test, nosoa.test, p2.test; keeps their members */
     CHECK(producers_affected(&x, chg1, 1, &aff, &naff) == 0 && naff == 1 && aff[0] == 1);
     free(aff);
@@ -7505,7 +7528,7 @@ static void test_catalog_loader(void) {
     free(lp.err);
     CHECK(producers_affected(&x, chg1, 1, &aff, &naff) == 0 && naff == 0);          /* too soon: put off */
     CHECK(producers_affected(&x, NULL, 0, &aff, &naff) == 0 && naff == 0);          /* ... and not yet due */
-    usleep(400 * 1000);
+    ut_clock_held += 400;
     CHECK(producers_affected(&x, NULL, 0, &aff, &naff) == 0 && naff == 1 && aff[0] == 1);          /* due: made without a change in the log */
     free(aff);
     CHECK(producers_affected(&x, NULL, 0, &aff, &naff) == 0 && naff == 0);          /* (and once) */
@@ -7529,12 +7552,12 @@ static void test_catalog_loader(void) {
         CHECK(producers_affected(&x, chg1, 1, &aff, &naff) == 0 && naff == 1 && aff[0] == 1);   /* a change within the bound, in a load that was asked for: not put off */
         free(aff);
         /* H3: a read of the members that left the content as it was counts as the last one (record-only churn): an auto batch puts the next one off, and it comes when the bound is over */
-        usleep(400 * 1000);
+        ut_clock_held += 400;
         uint64_t msx = 0;
         CHECK(producer_stamp(&x, 1, "cat.test", &msx) == 0);
         x.batch_kind = KDB_BATCH_AUTO;
         CHECK(producers_affected(&x, chg1, 1, &aff, &naff) == 0 && naff == 0);
-        usleep(400 * 1000);
+        ut_clock_held += 400;
         CHECK(producers_affected(&x, NULL, 0, &aff, &naff) == 0 && naff == 1 && aff[0] == 1);
         free(aff);
         /* H1: the first drain sends an entry for each catalog of the view: st_late_prime() marks them all */
@@ -7557,6 +7580,11 @@ static void test_catalog_loader(void) {
         x.st.late = NULL;
         x.st.nlate = x.st.clate = 0;
         x.batch_kind = KDB_BATCH_STARTUP;
+    }
+    {   /* the clock runs again, from where it stood */
+        const int64_t held = ut_clock_held;
+        ut_clock_held = 0;
+        ut_clock_ahead = held - ut_mono_ms();
     }
     /* Q3: a catalog producer that is to be signed is refused (PRESIGNED metadata, or cryptokeys), not served unsigned; another zone with PRESIGNED is not refused for it */
     {

@@ -1,4 +1,4 @@
-.TH KARIDNS 8 "2026-12-23" "KariDNS" "KariDNS Manual"
+.TH KARIDNS 8 "2026-12-24" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns \- Authoritative DNS Server Daemon for FreeBSD
@@ -77,10 +77,10 @@ gives up: its UDP sockets stay open and are marked behind for good, so the other
 workers read them (\fBipcworker.<n>.lent\fR grows), its TCP listeners and
 connections are closed (the kernel gives new connections to the other workers;
 connections still waiting in that listener's accept queue are reset, and their
-clients connect again), and it logs \fB[Backend] worker <n> gave up after <k>
-failures of its kqueue in a row ...\fR; restart the server to have it
-back. Until then the server is degraded: every other worker looks every 100
-\[u00B5]s instead of sleeping (CPU while idle), and they read that worker's
+clients connect again), and it logs \fB[Backend] (proc.thread\-lost) worker <n>
+gave up after <k> failures of its kqueue in a row ...\fR; restart the server to
+have it back. Until then the server is degraded: every other worker looks every
+100 \[u00B5]s instead of sleeping (CPU while idle), and they read that worker's
 sockets only in turns in which they read fewer than 16 queries of their own, so
 near saturation its share of the clients is answered only in part. Its IPC ends
 stay open, so what a router hands it (the NOTIFY traffic of the routers' own
@@ -97,26 +97,26 @@ watches the control socket, its connections, the signals and the timer
 (\fB[Control] watching the control socket on a new kqueue\fR), or the router's
 sockets and the workers' reply queues (\fB[Frontend <n>] watching its sockets on
 a new kqueue\fR). The control thread keeps trying; a router that fails 5 times
-in a row logs \fB[Frontend <n>] router gives up: ... (kevent: <error>)\fR at
-\fBLOG_CRIT\fR and ends with status 1, which ends the server. The ingest thread
-of \fBdatabase { }\fR does the same (before, it stopped with one log line, and
-no zone came from the database any more): \fB[DB] the ingest thread: waiting for
-its events failed ...\fR, then \fB[DB] the ingest thread: watching the loader
-streams on a new kqueue (...)\fR; it keeps trying. When a child of the Manager
-ends, its line names it: \fB[Manager] Child process <pid> (Frontend router <n> |
-the Backend | the connect broker) exited (status=<n>)\fR or \fBkilled by signal
-<n> (<name>)\fR. With \fBudp\-receive frontend\fR the routers read the queries
-on sockets of their own and dispatch them to the workers over the IPC, as
-before. One router is started when the server may run on up to 3 CPUs, from 4
-CPUs on half of the CPUs the server may run on, at most 8 (4 CPUs: 2 routers, 8:
-4, 16 and more: 8; \fBrouter\-threads\fR sets the number). A router reads at
-most 4 batches from one worker's queue of replies (or from one of its sockets)
-before it serves the others, so one busy worker cannot hold it while the replies
-of the others wait. A router costs about as much CPU per query as a worker: with
-2 routers and 6 workers on 8 CPUs the routers were the limit (about 90 % of a
-CPU each at 550,000 queries a second) while the machine was 38 % idle. An idle
-router wakes once a second (see "PERFORMANCE AND OPERATIONS", FreeBSD 14 and
-swap).
+in a row logs \fB[Frontend <n>] (proc.thread\-lost) router gives
+up: ... (kevent: <error>)\fR at \fBLOG_CRIT\fR and ends with status 1, which
+ends the server. The ingest thread of \fBdatabase { }\fR does the same (before,
+it stopped with one log line, and no zone came from the database any more):
+\fB[DB] the ingest thread: waiting for its events failed ...\fR, then \fB[DB]
+the ingest thread: watching the loader streams on a new kqueue (...)\fR; it
+keeps trying. When a child of the Manager ends, its line names it: \fB[Manager]
+(proc.died) Child process <pid> (Frontend router <n> | the Backend | the connect
+broker) exited (status=<n>)\fR or \fBkilled by signal <n> (<name>)\fR. With
+\fBudp\-receive frontend\fR the routers read the queries on sockets of their own
+and dispatch them to the workers over the IPC, as before. One router is started
+when the server may run on up to 3 CPUs, from 4 CPUs on half of the CPUs the
+server may run on, at most 8 (4 CPUs: 2 routers, 8: 4, 16 and more: 8;
+\fBrouter\-threads\fR sets the number). A router reads at most 4 batches from
+one worker's queue of replies (or from one of its sockets) before it serves the
+others, so one busy worker cannot hold it while the replies of the others
+wait. A router costs about as much CPU per query as a worker: with 2 routers and
+6 workers on 8 CPUs the routers were the limit (about 90 % of a CPU each at
+550,000 queries a second) while the machine was 38 % idle. An idle router wakes
+once a second (see "PERFORMANCE AND OPERATIONS", FreeBSD 14 and swap).
 .IP \(bu 2
 \fBBackend Process\fR: Operates in FreeBSD Capsicum capability mode
 (\fBcap_enter(2)\fR). DNS packet parsing and response generation are performed
@@ -406,7 +406,9 @@ and an exit status other than 0.
 .IP \(bu 2
 The server is not started again after a \fBSIGKILL\fR (\fBkill \-9\fR, or the
 kernel when memory runs out), after \fBkarictl stop\fR, and after a
-\fBSIGTERM\fR or \fBSIGINT\fR to any of its processes.
+\fBSIGTERM\fR or \fBSIGINT\fR to any of its processes. After a \fBSIGKILL\fR the
+log says so (\fB[Manager] (proc.restart.gave\-up) restart\-on\-crash: no restart
+after a SIGKILL ...\fR).
 .IP \(bu 2
 A restart is a new start: the configuration file and the zone files are read
 again. When they changed since the last start, the changes are used; when the
@@ -2122,12 +2124,13 @@ The SQL files for the databases (\fBkaridns_ext.*.sql\fR,
 \fBkaridns_ext_v1_to_v2.*.sql\fR,
 \fBkaridns_ext_signed_generation.sqlite3.sql\fR,
 \fBkaridns_ext_key_algorithms.sqlite3.sql\fR,
-\fBkaridns_loader_role.pgsql.sql\fR, \fBkaridns_writer_role.pgsql.sql\fR);
-\fBdb/\fR in a source tree. See \fBkaridns\-dbloader(8)\fR.
+\fBkaridns_ext_last_warning.sqlite3.sql\fR, \fBkaridns_loader_role.pgsql.sql\fR,
+\fBkaridns_writer_role.pgsql.sql\fR); \fBdb/\fR in a source tree. See
+\fBkaridns\-dbloader(8)\fR.
 .TP 8
 \fB/usr/local/share/doc/karidns/\fR
 These manuals (\fBkaridns.md\fR, \fBkarictl.md\fR, \fBkaricheck.md\fR,
-\fBdag.md\fR, \fBdag_replay.md\fR and, with the loader,
+\fBerrors.md\fR, \fBdag.md\fR, \fBdag_replay.md\fR and, with the loader,
 \fBkaridns\-dbloader.md\fR, \fBkaridns\-zone.md\fR and
 \fBkaridns\-signer.md\fR).
 .SH SEE ALSO
@@ -2147,6 +2150,9 @@ database signed (key requests, scheduling, key rollover)
 database (modes, serial rules, views, the writer role, backups)
 .IP \(bu 2
 \fBdag(1)\fR \[u2014] DNS anomaly generator and test client
+.IP \(bu 2
+\fBError codes\fR \[u2014] The error codes of the log: meaning, likely cause,
+what to do
 .IP \(bu 2
 \fBMIGRATING\fR \[u2014] Moving to KariDNS from BIND, PowerDNS, tinydns, NSD or
 Knot DNS

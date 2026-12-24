@@ -335,6 +335,32 @@ test('the pool: at most `limit` jobs run, `queue` wait, the rest are refused', a
   assert.equal(await pool.run(async () => 7), 7);
 });
 
+test('the pool: urgent jobs go first and have places of their own; a job that waits leaves with its signal', async () => {
+  const pool = new Pool({ limit: 3, queue: 2, reserve: 1 });
+  const ran = [];
+  const gates = {};
+  const job = (name, opts) => pool.run(() => { ran.push(name); return new Promise((resolve) => { gates[name] = resolve; }); }, opts);
+  const tick = () => new Promise((resolve) => { setImmediate(resolve); });
+  const all = [job('a'), job('b'), job('c'), job('u1', { urgent: true })];
+  await tick();
+  assert.deepEqual(ran, ['a', 'b', 'u1'], 'two ordinary jobs at most, the third place is for an urgent one');
+  all.push(job('u2', { urgent: true }));
+  const stop = new AbortController();
+  const gone = job('d', { signal: stop.signal });
+  await assert.rejects(job('e'), { status: 503 });
+  stop.abort(new Error('left'));
+  await assert.rejects(gone, /left/);
+  await assert.rejects(job('f', { signal: stop.signal }), /left/);
+  gates.a();
+  await tick();
+  assert.deepEqual(ran, ['a', 'b', 'u1', 'u2'], 'the urgent one, although c waits longer');
+  for (const n of ['b', 'u1', 'u2']) gates[n]();
+  await tick();
+  gates.c();
+  await Promise.all(all);
+  assert.deepEqual([ran.at(-1), pool.active, ran.length], ['c', 0, 5]);
+});
+
 test('the zone lock: one holder per key, in order; a long queue is refused', async () => {
   const lock = new KeyedLock({ waiters: 2 });
   const order = [];

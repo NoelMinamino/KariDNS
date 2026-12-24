@@ -2,7 +2,7 @@
  * fuzz_signzone.c - libFuzzer harness for the zone signing engine (src/zone/dns_zone_sign.c) and the verifier (dns_zone_dnssec_verify.c).
  *
  * The first octet chooses the run (NSEC or NSEC3, opt-out, ZONEMD, two threads, serial mode, split keys), the second one smart signing (-S: the keys come from a key
- * repository with timing metadata, a key may be deleted, CDS and CDNSKEY RRs are made or taken away), the rest is zone text for example.com. signed
+ * repository with timing metadata, a key may be deleted, CDS and CDNSKEY RRs are made or taken away) or, without it, two keys with the same key tag, the rest is zone text for example.com. signed
  * with fixed keys (the ECDSA P-256 and Ed25519 keys of the RFC 6605 / 8080 examples: no key generation in the loop).  Properties: no crash, no leak,
  * no out-of-bounds access, and the one that matters: when the engine signs a zone, the zone it wrote verifies (the verifier reads the text again:
  * a different path), and signing that signed zone again keeps every signature.  abort() on a zone that was signed and does not verify.  Two texts of the zone are read
@@ -34,8 +34,8 @@
 #include "../dnssec_kat.h"
 
 #define NOW 1790000000u
-static dns_dnssec_key_t g_pk[2];
-static zs_key_t g_zk[2];
+static dns_dnssec_key_t g_pk[4];
+static zs_key_t g_zk[4];
 static bool g_ready;
 
 typedef struct { char *p; size_t len, cap; } buf_t;
@@ -113,12 +113,16 @@ static int s_line(void *ud0, const char *s, size_t len) {
 static void setup(void) {
     static const char p256[] = "Private-key-format: v1.2\nAlgorithm: 13 (ECDSAP256SHA256)\nPrivateKey: " KAT_P256_PRIV_B64 "\n";
     static const char ed[] = "Private-key-format: v1.2\nAlgorithm: 15 (ED25519)\nPrivateKey: " KAT_ED25519_1_PRIV_B64 "\n";
-    const char *texts[2] = { p256, ed };
-    for (int i = 0; i < 2; i++) {
+    /* a KSK and a ZSK with the same algorithm and key tag (tests/signzone/eqtag/ed25519/kz) */
+    static const char eqa[] = "Private-key-format: v1.2\nAlgorithm: 15 (ED25519)\nPrivateKey: dT3ftLLU8WVsUmZ1Iibv0OXTRRXu0tGKVr0T/1nWzCY=\n";
+    static const char eqb[] = "Private-key-format: v1.2\nAlgorithm: 15 (ED25519)\nPrivateKey: 4g9Q2iWMxsQOtNORgrYKtblQwsyKTJSEmENvSPOvDxM=\n";
+    const char *texts[4] = { p256, ed, eqa, eqb };
+    for (int i = 0; i < 4; i++) {
         char err[256];
         if (dns_dnssec_key_parse(texts[i], strlen(texts[i]), NULL, &g_pk[i], err, sizeof(err)) != 0) abort();
-        if (!zs_key_init(&g_zk[i], g_pk[i].pkey, g_pk[i].algorithm, 257, NULL, 0, true, true, err, sizeof(err))) abort();
+        if (!zs_key_init(&g_zk[i], g_pk[i].pkey, g_pk[i].algorithm, i == 3 ? 256 : 257, NULL, 0, true, true, err, sizeof(err))) abort();
     }
+    if (g_zk[2].tag != g_zk[3].tag) abort();
     g_ready = true;
 }
 
@@ -198,6 +202,14 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         p.sync_digests = (o2 & 0x40) ? (1u << 2) | (1u << 4) : 1u << 2;
         p.dnskey_ttl_set = (o2 & 0x02) != 0;
         p.dnskey_ttl = 7200;
+    } else if (o2 & 2) {                                    /* two keys with the same key tag */
+        p.keys = &g_zk[2];
+        p.nkeys = 2;
+        p.keys_distinct = true;
+        if (o2 & 4) { p.keys = &g_zk[3]; p.nkeys = 1; p.add_keys = false; }               /* one of the two: the signatures of the other one are those of a key without its private key */
+        if (o2 & 8) p.keys_distinct = (o2 & 4) == 0;                                       /* (as a key file) */
+        if (o2 & 0x10) p.refresh = 40u * 86400;                                            /* all are due */
+        if (o2 & 0x20) p.now = p.inception = NOW + 40u * 86400, p.expiration = p.now + 2592000;    /* all have expired */
     }
     if (p.nsec3 && (o & 0x80)) { p.iterations = (uint16_t)(o & 3); p.salt_len = 2; p.salt[0] = 0xAB; p.salt[1] = 0xCD; }
     const bool no_verify = future_own_sig(&arena, p.smart ? p.repo : p.keys, p.smart ? p.nrepo : p.nkeys);
@@ -219,7 +231,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (rc == 0 && !input_dnskey) {
         zone_arena_t va;
         if (!out.p || !load(out.p, out.len, &va)) abort();                 /* the zone the engine wrote must be read back */
-        zv_params_t vp = { .now = NOW, .ignore_kskflag = true, .zonemd = p.zonemd != 0 };         /* the engine signed with -z: every key signs every RRset; the ZONEMD it made is checked */
+        zv_params_t vp = { .now = p.now, .ignore_kskflag = true, .zonemd = p.zonemd != 0 };         /* the engine signed with -z: every key signs every RRset; the ZONEMD it made is checked */
         zv_stats_t vs;
         int vr = no_verify ? 0 : zv_verify_zone(&va, "example.com.", &vp, v_report, NULL, &vs, err, sizeof(err));
         zone_arena_destroy(&va);

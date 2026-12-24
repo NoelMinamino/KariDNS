@@ -90,7 +90,7 @@ EOF
 "$KARIDNS" -c "$T/a.conf" -f > "$T/srv.log" 2>&1 &
 SRV=$!
 kari_wait_log "$T/srv.log" "a manifest pass starts" 60 || { fail "the first pass did not start"; exit 1; }
-i=0; while [ $i -lt 300 ]; do $KA dbstatus 2>/dev/null | grep -q '^lookup of names.*ready=yes' && break; sleep 0.1; i=$((i + 1)); done
+i=0; while kari_poll i 300; do $KA -t 5 dbstatus 2>/dev/null | grep -q '^lookup of names.*ready=yes' && break; sleep 0.1; i=$((i + 1)); done
 [ $i -lt 300 ] || { fail "the lookup of names is not ready"; exit 1; }
 
 # one A query for z<i>.test, i = 1..N, all sent at once from SRC, and the ones without an answer sent again (twice at most: a burst can lose a few in the loopback
@@ -131,7 +131,7 @@ for v in a b; do
     want=127.0.0.1; [ $v = b ] && want=127.0.0.2
     k=1
     while [ $k -le "$NQ" ]; do
-        line=$($KA dbstatus "z$k.test" $v 2>&1 | grep "allow-transfer:")
+        line=$($KA -t 5 dbstatus "z$k.test" $v 2>&1 | grep "allow-transfer:")
         n=$((n + 1))
         case "$line" in
             *"addresses $want "*|*"addresses $want") ;;

@@ -34,7 +34,7 @@ PIDS=""
 cleanup() {
     for p in $PIDS; do kill -TERM "$p" 2>/dev/null; done
     for p in $PIDS; do
-        i=0; while [ $i -lt 100 ] && kill -0 "$p" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+        i=0; while [ $i -lt 300 ] && kill -0 "$p" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
         kill -KILL "$p" 2>/dev/null
     done
     for p in $PIDS; do kari_kill_tree "$p"; done
@@ -111,7 +111,7 @@ PIDS="$PIDS $!"
 PID_K=$!
 PIDS="$PIDS $PID_K"
 i=0
-while [ $i -lt 200 ]; do
+while kari_poll i 200; do
     case $(q a.nc.test) in 'NOERROR|'*) break ;; esac
     kill -0 "$PID_K" 2>/dev/null || break
     sleep 0.1; i=$((i + 1))
@@ -228,7 +228,7 @@ check "... (two queries forwarded)" "2" "$(fwd_n ok.fw.test)"
 PID_K2=$!
 PIDS="$PIDS $PID_K2"
 i=0
-while [ $i -lt 200 ]; do
+while kari_poll i 200; do
     case $(qc "$P_K2" au.test +nocookie) in 'NOERROR|'*) break ;; esac
     kill -0 "$PID_K2" 2>/dev/null || break
     sleep 0.1; i=$((i + 1))

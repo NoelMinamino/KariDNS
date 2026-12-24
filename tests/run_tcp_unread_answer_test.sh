@@ -237,7 +237,7 @@ for my $k (0 .. 15) {
 }
 check($bad eq '', 'more than 16 questions in one write, the wait at the 16th answer or another: all are answered in order', $bad);
 close $_ for @k;
-sub clients { my ($n) = `$ctl status 2>&1` =~ /^tcp clients: (-?\d+) /m; return $n // die "no status"; }
+sub clients { my ($n) = `$ctl -t 5 status 2>&1` =~ /^tcp clients: (-?\d+) /m; return $n // die "no status"; }
 sub until_closed { my $t = time; my $c; while (($c = clients()) != 0 && time - $t < $_[0]) { sleep 0.02; } return $c == 0; }
 until_closed(8) or die "a connection is left over";
 @k = map { mixed_client(($small) x $_, ($big) x 20) } 0 .. 15;
@@ -273,10 +273,10 @@ EOF
 echo "=== TCP clients that do not read their answers ==="
 perl "$W/t.pl" "$P1" "$P2" "$KARICTL -s $W/p1.sock -f $W/ctl.cf"
 RC=$?
-"$DAG" @127.0.0.1 -p "$P1" ns1.example.test A +short +nohexdump +tcp +time=2 +tries=3 | grep -q 192.0.2.1 && echo "  PASS: the server serves TCP" || { echo "  FAIL: no TCP answer at the end"; RC=1; }
+"$DAG" @127.0.0.1 -p "$P1" ns1.example.test A +short +nohexdump +tcp +time=10 +tries=3 | grep -q 192.0.2.1 && echo "  PASS: the server serves TCP" || { echo "  FAIL: no TCP answer at the end"; RC=1; }
 i=0; n=""
-while [ $i -lt 50 ]; do
-    n=$("$KARICTL" -s "$W/p1.sock" -f "$W/ctl.cf" status 2>&1 | sed -n 's/^tcp clients: \([-0-9]*\) .*/\1/p')
+while kari_poll i 50; do
+    n=$("$KARICTL" -s "$W/p1.sock" -f "$W/ctl.cf" -t 5 status 2>&1 | sed -n 's/^tcp clients: \([-0-9]*\) .*/\1/p')
     [ "$n" = 0 ] && break
     sleep 0.1; i=$((i + 1))
 done

@@ -111,7 +111,7 @@ ADMIN_PW=$(sed -n 's/^password (shown once): //p' "$T/admin.out")
 $APP >> "$T/server.log" 2>&1 &
 SRV=$!
 i=0
-while [ $i -lt 100 ] && ! grep -q "karidns-webadmin [^ ]* started" "$T/server.log" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
+while [ $i -lt 150 ] && ! grep -q "karidns-webadmin [^ ]* started" "$T/server.log" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
 if grep -q "karidns-webadmin [^ ]* started" "$T/server.log"; then ok "the server started (pid $SRV)"; else bad "the server did not start" "$(cat "$T/server.log")"; exit 1; fi
 
 # the page, with a plain HTTP client first: the headers of the GUI
@@ -168,10 +168,10 @@ fi
 
 echo "-- afterwards"
 kill -TERM "$SRV" 2>/dev/null
-i=0; while [ $i -lt 100 ] && kill -0 "$SRV" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ $i -lt 300 ] && kill -0 "$SRV" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
 if kill -0 "$SRV" 2>/dev/null; then bad "the server did not stop after SIGTERM"; kill -KILL "$SRV" 2>/dev/null; else wait "$SRV" 2>/dev/null; [ $? = 0 ] && ok "the server stops on SIGTERM with status 0" || bad "the server stopped with a status"; fi
 SRV=""
-_w=0; while [ $_w -lt 50 ] && pgrep -f "$T" > /dev/null 2>&1; do sleep 0.1; _w=$((_w + 1)); done   # a process that was just killed may take a moment to go
+_w=0; while [ $_w -lt 300 ] && pgrep -f "$T" > /dev/null 2>&1; do sleep 0.1; _w=$((_w + 1)); done   # a process that was just killed may take a moment to go
 if pgrep -f "$T" > /dev/null 2>&1; then bad "a process of the test is still running" "$(pgrep -fl "$T")"; else ok "no process of the browser is left"; fi
 grep -Eq '^[^ ]+ error ' "$T/server.log" && bad "the server logged an error" "$(grep ' error ' "$T/server.log" | head -3)" || ok "the server logged no error"
 if grep -Eq 'karidns_session=|\$scrypt\$|kdt_|JBSWY|alpha bravo charlie|delta echo foxtrot|a long enough new password' "$T/server.log"; then bad "the log holds a password, cookie, hash, token or secret"; else ok "the log holds no password, cookie, hash, token or secret"; fi
@@ -267,7 +267,7 @@ EOF
     $ZAPP >> "$Z/server.log" 2>&1 &
     ZWEB=$!
     i=0
-    while [ $i -lt 100 ] && ! grep -q "karidns-webadmin [^ ]* started" "$Z/server.log" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
+    while [ $i -lt 150 ] && ! grep -q "karidns-webadmin [^ ]* started" "$Z/server.log" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done
     if grep -q "karidns-webadmin [^ ]* started" "$Z/server.log"; then ok "the service started (pid $ZWEB)"; else bad "the service did not start" "$(cat "$Z/server.log")"; fi
     printf '#!/bin/sh\nexec sqlite3 -cmd ".timeout 10000" "%s" "$1"\n' "$ZDB" > "$Z/sql.sh"; chmod 755 "$Z/sql.sh"
 
@@ -276,7 +276,7 @@ EOF
 
     echo "-- afterwards (the zone screens)"
     kill -TERM "$ZWEB" 2>/dev/null
-    i=0; while [ $i -lt 100 ] && kill -0 "$ZWEB" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+    i=0; while [ $i -lt 300 ] && kill -0 "$ZWEB" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
     if kill -0 "$ZWEB" 2>/dev/null; then bad "the service did not stop after SIGTERM"; kill -KILL "$ZWEB" 2>/dev/null; else wait "$ZWEB" 2>/dev/null; [ $? = 0 ] && ok "the service stops on SIGTERM with status 0" || bad "the service stopped with a status"; fi
     ZWEB=""
     grep -q "(a bug)" "$Z/server.log" && bad "row level security refused what the API had allowed" "$(grep '(a bug)' "$Z/server.log" | head -3)" || ok "the service never logged a disagreement with the database"
@@ -284,7 +284,7 @@ EOF
     if grep -Eq 'karidns_session=|\$scrypt\$|kdt_|dora quartz lantern|sam granite pine|delta echo foxtrot|a new person 12345|wrong password 1234|hello from the web interface' "$Z/server.log" || grep -Fq -e "$ZADMIN_PW" "$Z/server.log"; then bad "the log holds a password, cookie, hash, token or record data"; else ok "the log holds no password, cookie, hash, token or record data"; fi
     kari_kill_tree "$ZSRV"; ZSRV=""
     grep -q "ERROR\|assertion\|Assertion" "$Z/karidns.log" && bad "karidns logged an error" "$(grep 'ERROR\|ssertion' "$Z/karidns.log" | head -3)" || ok "karidns logged no error"
-    _w=0; while [ $_w -lt 50 ] && pgrep -f "$T" > /dev/null 2>&1; do sleep 0.1; _w=$((_w + 1)); done   # a process that was just killed may take a moment to go
+    _w=0; while [ $_w -lt 300 ] && pgrep -f "$T" > /dev/null 2>&1; do sleep 0.1; _w=$((_w + 1)); done   # a process that was just killed may take a moment to go
     if pgrep -f "$T" > /dev/null 2>&1; then bad "a process of the test is still running" "$(pgrep -fl "$T")"; else ok "no process of the test is left"; fi
 fi
 

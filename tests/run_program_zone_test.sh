@@ -143,36 +143,36 @@ EOF
 # Start karidns
 "$KARIDNS" -f "$TMP_DIR/karidns_run.conf" > "$TMP_DIR/karidns.log" 2>&1 &
 SERVER_PID=$!
-sleep 1
+kari_wait_port "$PORT" 15 || true
 
 # Test standard query
 run_check "Query to program zone returns plugin-generated response" \
-    "$DAG @127.0.0.1 -p $PORT normal.brokentest.example A +timeout=2 +tries=1" \
+    "$DAG @127.0.0.1 -p $PORT normal.brokentest.example A +timeout=10 +tries=1" \
     "192\.0\.2\.1"
 
 # Test intentionally broken query
 run_check "Query with truncated RDATA is handled without server crash" \
-    "$DAG @127.0.0.1 -p $PORT trunc-rdata.brokentest.example A +timeout=2 +tries=1" \
+    "$DAG @127.0.0.1 -p $PORT trunc-rdata.brokentest.example A +timeout=10 +tries=1" \
     "ANSWER: 1"
 
 # Test oversized response (>1232 bytes) with UDP when disable-auto-tc-flag is default (no) - should return TC bit
 run_check "Oversized query via UDP with default disable-auto-tc-flag (no) returns TC bit" \
-    "$DAG @127.0.0.1 -p $PORT oversized.brokentest.example TXT +ignore +timeout=2 +tries=1" \
+    "$DAG @127.0.0.1 -p $PORT oversized.brokentest.example TXT +ignore +timeout=10 +tries=1" \
     "flags:.*tc"
 
 # Test oversized response (>1232 bytes) with UDP when disable-auto-tc-flag is yes - should NOT have TC bit and return full answer
 run_check "Oversized query via UDP with disable-auto-tc-flag yes returns full response without TC" \
-    "$DAG @127.0.0.1 -p $PORT oversized.notc.example TXT +timeout=2 +tries=1" \
+    "$DAG @127.0.0.1 -p $PORT oversized.notc.example TXT +timeout=10 +tries=1" \
     "ANSWER: 10"
 
 # Test oversized response (>1232 bytes) with UDP when disable-auto-tc-flag is no - should return TC bit
 run_check "Oversized query via UDP with disable-auto-tc-flag no returns TC bit" \
-    "$DAG @127.0.0.1 -p $PORT oversized.autotc.example TXT +ignore +timeout=2 +tries=1" \
+    "$DAG @127.0.0.1 -p $PORT oversized.autotc.example TXT +ignore +timeout=10 +tries=1" \
     "flags:.*tc"
 
 # Test oversized response via TCP (should return full 10 TXT records)
 run_check "Oversized query via TCP returns full response" \
-    "$DAG @127.0.0.1 -p $PORT oversized.brokentest.example TXT +tcp +timeout=2 +tries=1" \
+    "$DAG @127.0.0.1 -p $PORT oversized.brokentest.example TXT +tcp +timeout=10 +tries=1" \
     "ANSWER: 10"
 
 # Test large TCP request (>5000 bytes, exceeding 4096 BUFFER_SIZE) to synthetic program zone
@@ -237,10 +237,10 @@ run_check "Plugin that exits is noticed" \
     "grep -c \"zone 'dead.example.' in view '[^']*': the plugin (pid [0-9]*) exited\" $TMP_DIR/karidns.log" \
     "^[1-9][0-9]*$"
 run_check "Dead program zone answers SERVFAIL" \
-    "$DAG @127.0.0.1 -p $PORT x.dead.example A +timeout=2 +tries=1 +nohexdump" \
+    "$DAG @127.0.0.1 -p $PORT x.dead.example A +timeout=10 +tries=1 +nohexdump" \
     "status: SERVFAIL"
 run_check "Other program zones still answer after a plugin died" \
-    "$DAG @127.0.0.1 -p $PORT normal.brokentest.example A +timeout=2 +tries=1" \
+    "$DAG @127.0.0.1 -p $PORT normal.brokentest.example A +timeout=10 +tries=1" \
     "192\.0\.2\.1"
 run_check "Server process still running after a plugin died" \
     "kill -0 $SERVER_PID && echo alive" \

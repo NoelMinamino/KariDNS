@@ -83,12 +83,12 @@ echo "== 2: the next start"
 chmod 755 "$T/pid"
 "$BIN/karidns" -c "$T/k.conf" -f > "$T/k2.log" 2>&1 &
 SRV=$!
-i=0; until ctl status 2>/dev/null | grep -q '^version:'; do i=$((i + 1)); [ $i -gt 80 ] && break; sleep 0.25; done
+i=0; until ctl -t 5 status 2>/dev/null | grep -q '^version:'; do i=$((i + 1)); kari_poll i 81 || break; sleep 0.25; done
 ctl status | grep -q '^version:' && pass "2: the next start works" || fail "2: no control channel"
 ctl trace 1 > /dev/null
 kari_wait_log "$RUN" '\[Control\] debug level is now 1$' 10 && pass "2: the run-user Backend appends to karidns.run" || fail "2: karidns.run: $(cat "$RUN")"
 i=0
-while [ $i -lt 60 ] && [ ! -e "$NEW.0" ]; do ctl trace 2 > /dev/null; ctl notrace > /dev/null; i=$((i + 1)); done
+while kari_poll i 60 && [ ! -e "$NEW.0" ]; do ctl -t 5 trace 2 > /dev/null; ctl -t 5 notrace > /dev/null; i=$((i + 1)); done
 [ -e "$NEW.0" ] && [ "$(owner "$NEW.0")" = nobody ] && [ "$(owner "$NEW")" = nobody ] &&
     pass "2: the Backend rolled $NEW in the directory the refused start made (a.log.0 and the new a.log are the run user's)" ||
     { fail "2: no roll: $(ls -l "$NEWDIR")"; grep -i "rotate\|roll" "$T/k2.log" | tail -3; }

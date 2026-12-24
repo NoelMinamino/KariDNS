@@ -181,7 +181,7 @@ zone "dup.test" { type master; file "$W/dup.test.signed"; };
 zone "dup3.test" { type master; file "$W/dup3.test.signed"; };
 EOF
 
-if "$DAG" an.test SOA @127.0.0.1 -p $PORT +short +nohexdump +tries=1 +time=1 >/dev/null 2>&1; then
+if "$DAG" an.test SOA @127.0.0.1 -p $PORT +short +nohexdump +tries=1 +time=10 >/dev/null 2>&1; then
     fail "something already answers on 127.0.0.1 port $PORT"
 fi
 "$BIN" -f "$W/k.conf" > "$W/server.log" 2>&1 &
