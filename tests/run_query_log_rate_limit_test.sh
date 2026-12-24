@@ -3,6 +3,7 @@ set -e
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$(dirname "$0")/lib_proc.sh"
+P1=$(kari_port 0 10055); P2=$(kari_port 1 10056); P3=$(kari_port 2 10057); P4=$(kari_port 3 10058)
 ROOT="$DIR/.."
 BIN="$ROOT/karidns"
 DAG="$ROOT/dag"
@@ -12,13 +13,14 @@ DAG="$ROOT/dag"
     kari_make -C "$ROOT" karidns dag
 }
 
-CONF_LIMITED="$DIR/query_log_rate_limit_limited.conf"
-CONF_UNLIMITED="$DIR/query_log_rate_limit_unlimited.conf"
-LOG_LIMITED="/tmp/karidns_queries_limited.log"
-LOG_UNLIMITED="/tmp/karidns_queries_unlimited.log"
-ZONE_FILE="$DIR/zones/example_rate_limit.jp.zone"
-
-mkdir -p "$DIR/zones"
+# every file of the run in a directory of its own (the logs had fixed names in /tmp: two runs wrote one file)
+W=$(mktemp -d "${TMPDIR:-/tmp}/kari_qlog.XXXXXX") || exit 1
+chmod 1777 "$W"
+CONF_LIMITED="$W/query_log_rate_limit_limited.conf"
+CONF_UNLIMITED="$W/query_log_rate_limit_unlimited.conf"
+LOG_LIMITED="$W/queries_limited.log"
+LOG_UNLIMITED="$W/queries_unlimited.log"
+ZONE_FILE="$W/example_rate_limit.jp.zone"
 
 cat << 'EOF' > "$ZONE_FILE"
 $ORIGIN example.jp.
@@ -32,7 +34,7 @@ EOF
 # Configuration 1: query-log-max-qps 30 (rate limited to 30 queries/sec)
 cat << EOF > "$CONF_LIMITED"
 options {
-    port 10055;
+    port $P1;
     bind-address { 127.0.0.1; };
     query-log-max-qps 30;
     user "nobody";
@@ -55,7 +57,7 @@ EOF
 # Configuration 2: max-qps 0 (unlimited logging)
 cat << EOF > "$CONF_UNLIMITED"
 options {
-    port 10056;
+    port $P2;
     bind-address { 127.0.0.1; };
     user "nobody";
     group "nobody";
@@ -79,12 +81,11 @@ cleanup() {
     set +e  # trap handler: with set -e a failing command here would become the exit status of the test (FreeBSD sh)
     echo "[*] Cleaning up test processes and temp files..."
     kari_kill_tree "${PID_LIMITED:-}" "${PID_UNLIMITED:-}" "${PID_TWO:-}"
-    rm -f "$CONF_LIMITED" "$CONF_UNLIMITED" "$LOG_LIMITED" "$LOG_UNLIMITED" "$ZONE_FILE" "$BATCH"
-    rm -f "$DIR"/server_limited.log "$DIR"/server_unlimited.log "$DIR"/server_two.log "$DIR"/query_log_rate_limit_two.conf /tmp/karidns_queries_slow.log /tmp/karidns_queries_fast.log
+    rm -rf "$W"
 }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
-BATCH="$DIR/query_log_rate_limit_batch.txt"
+BATCH="$W/query_log_rate_limit_batch.txt"
 
 # wait_served PORT: until the zone answers (a zone that is not loaded yet answers SERVFAIL; on a slow host that takes longer than a fixed sleep)
 wait_served() {
@@ -139,22 +140,22 @@ check_fast_enough() {
 # -------------------------------------------------------------
 # Test 1: Rate-limited query logging (max-qps 30)
 # -------------------------------------------------------------
-echo "[*] Starting KariDNS with query-log-max-qps = 30 on port 10055..."
-rm -f "$LOG_LIMITED" "$DIR/server_limited.log"
-"$BIN" -f -c "$CONF_LIMITED" > "$DIR/server_limited.log" 2>&1 &
+echo "[*] Starting KariDNS with query-log-max-qps = 30 on port $P1..."
+rm -f "$LOG_LIMITED" "$W/server_limited.log"
+"$BIN" -f -c "$CONF_LIMITED" > "$W/server_limited.log" 2>&1 &
 PID_LIMITED=$!
-wait_served 10055 || exit 1
+wait_served "$P1" || exit 1
 
-echo "[*] Sending 300 queries from one process to 127.0.0.1:10055..."
-send_queries 10055 300
+echo "[*] Sending 300 queries from one process to 127.0.0.1:$P1..."
+send_queries "$P1" 300
 SUCCESS_COUNT=$SENT_OK
 
 echo "[*] Completed $SUCCESS_COUNT / 300 queries successfully (sent within $SEND_WINDOWS one-second window(s))."
 if [ "$SUCCESS_COUNT" -ne 300 ]; then
     echo "[FAIL] Expected 300 successful DNS queries, but got $SUCCESS_COUNT"
-    if [ -f "$DIR/server_limited.log" ]; then
+    if [ -f "$W/server_limited.log" ]; then
         echo "--- server_limited.log ---"
-        cat "$DIR/server_limited.log"
+        cat "$W/server_limited.log"
     fi
     exit 1
 fi
@@ -194,22 +195,22 @@ sleep 2
 # -------------------------------------------------------------
 # Test 2: Unlimited query logging (max-qps 0)
 # -------------------------------------------------------------
-echo "[*] Starting KariDNS with max-qps = 0 (unlimited) on port 10056..."
-rm -f "$LOG_UNLIMITED" "$DIR/server_unlimited.log"
-"$BIN" -f -c "$CONF_UNLIMITED" > "$DIR/server_unlimited.log" 2>&1 &
+echo "[*] Starting KariDNS with max-qps = 0 (unlimited) on port $P2..."
+rm -f "$LOG_UNLIMITED" "$W/server_unlimited.log"
+"$BIN" -f -c "$CONF_UNLIMITED" > "$W/server_unlimited.log" 2>&1 &
 PID_UNLIMITED=$!
-wait_served 10056 || exit 1
+wait_served "$P2" || exit 1
 
-echo "[*] Sending 60 queries to 127.0.0.1:10056..."
-send_queries 10056 60
+echo "[*] Sending 60 queries to 127.0.0.1:$P2..."
+send_queries "$P2" 60
 SUCCESS_COUNT2=$SENT_OK
 
 echo "[*] Completed $SUCCESS_COUNT2 / 60 queries successfully."
 if [ "$SUCCESS_COUNT2" -ne 60 ]; then
     echo "[FAIL] Expected 60 successful DNS queries, but got $SUCCESS_COUNT2"
-    if [ -f "$DIR/server_unlimited.log" ]; then
+    if [ -f "$W/server_unlimited.log" ]; then
         echo "--- server_unlimited.log ---"
-        cat "$DIR/server_unlimited.log"
+        cat "$W/server_unlimited.log"
     fi
     exit 1
 fi
@@ -236,10 +237,10 @@ echo "[OK] Unlimited query logging logged all $LINE_COUNT2 queries."
 # logger holds each channel to its own limit, whatever the order of the channels in the category (the first channel alone used to decide for all).
 # -------------------------------------------------------------
 for ORDER in "slow; fast;" "fast; slow;"; do
-    case "$ORDER" in "slow; fast;") TPORT=10057 ;; *) TPORT=10058 ;; esac
-    CONF_TWO="$DIR/query_log_rate_limit_two.conf"
-    LOG_SLOW="/tmp/karidns_queries_slow.log"
-    LOG_FAST="/tmp/karidns_queries_fast.log"
+    case "$ORDER" in "slow; fast;") TPORT=$P3 ;; *) TPORT=$P4 ;; esac
+    CONF_TWO="$W/query_log_rate_limit_two.conf"
+    LOG_SLOW="$W/queries_slow.log"
+    LOG_FAST="$W/queries_fast.log"
     rm -f "$LOG_SLOW" "$LOG_FAST"
     cat << EOF > "$CONF_TWO"
 options {
@@ -259,7 +260,7 @@ zone "example.jp" {
 };
 EOF
     echo "[*] Starting KariDNS with channels slow (max-qps 20) and fast (max-qps 2000), category queries { $ORDER } on port $TPORT..."
-    "$BIN" -f -c "$CONF_TWO" > "$DIR/server_two.log" 2>&1 &
+    "$BIN" -f -c "$CONF_TWO" > "$W/server_two.log" 2>&1 &
     PID_TWO=$!
     wait_served $TPORT || exit 1
     send_queries $TPORT 300
@@ -273,7 +274,7 @@ EOF
     echo "[*] $SUCCESS_COUNT3 / 300 queries answered (sent within $SEND_WINDOWS one-second window(s)); slow channel: ${SLOW_LINES:-0} lines, fast channel: ${FAST_LINES:-0} lines"
     if [ "$SUCCESS_COUNT3" -ne 300 ]; then
         echo "[FAIL] Expected 300 successful DNS queries, but got $SUCCESS_COUNT3"
-        cat "$DIR/server_two.log"
+        cat "$W/server_two.log"
         exit 1
     fi
     # the slow channel is held to 20 lines a second, whatever the order of the channels: the logger thread counts the seconds when it writes, later than
@@ -290,7 +291,7 @@ EOF
         exit 1
     fi
     echo "[OK] category queries { $ORDER }: each channel was held to its own limit (slow ${SLOW_LINES}, fast ${FAST_LINES})."
-    rm -f "$LOG_SLOW" "$LOG_FAST" "$CONF_TWO" "$DIR/server_two.log"
+    rm -f "$LOG_SLOW" "$LOG_FAST" "$CONF_TWO" "$W/server_two.log"
 done
 
 

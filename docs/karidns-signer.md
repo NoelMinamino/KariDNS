@@ -47,7 +47,9 @@ A zone is the signer's when it has the domain metadata `X-KARIDNS-SIGNER` = `1`.
 
 **Signals.** `SIGTERM` and `SIGINT` stop the daemon after the zones that are being signed are finished (their work directories are wiped), exit status 0; a second signal does not interrupt a zone. `SIGHUP` reads the configuration file again: a file with a mistake is refused and the old settings stay. `database`, `conninfo-file`, `sqlite-file`, `schema` and `work-dir` need a restart (SIGHUP logs a warning and keeps the old value; when the new file does not fit the kept values, for instance `database` changed from `sqlite3` to `pg` and the new file has no `karictl-config`, the whole new file is refused and the old settings stay); so do `log` and the paths of the tools (`karidns-signzone`, `karidns-zone`, `karicheck`, `karictl`), which are read at start only. Everything else (`workers`, the signature times, `verify`, `nsec3-opt-out`, `zonemd`, the per-zone sections, `timeout`, `debounce`, `karictl-config`, `karictl-socket`) is used from the next zone on.
 
-**Exit status.** 0 after `SIGTERM` / `SIGINT`, or for `--help`, `--version` and a fine `--check`; 1 for a configuration or database problem, a fatal error while running (the connection to the database is lost and cannot be made again) or a `--check` problem; 2 for a usage error.
+**Exit status.** 0 after `SIGTERM` / `SIGINT`, or for `--help`, `--version` and a fine `--check`; 1 for a configuration or database problem, a fatal error while running (for instance the database ended the connection, below) or a `--check` problem; 2 for a usage error.
+
+**When the database ends the connection** (PostgreSQL: the server is stopped or restarted, a failover, `pg_terminate_backend()`), the signer does not connect again in the same process. It logs `fatal: ...`, waits for the zones that are being signed (what of their work needs the database fails) and exits with status 1. The rc script starts it again 10 s later (also while the database is still away: the start fails with status 1, and it is tried again). Whoever runs the signer without the rc script needs a supervisor that does the same.
 
 ## CONFIGURATION FILE
 

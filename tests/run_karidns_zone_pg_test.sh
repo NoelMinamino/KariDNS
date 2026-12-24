@@ -264,9 +264,10 @@ same "...nothing was written" "$(pq "SELECT count(*) FROM karidns_changes")" "$C
 if [ $PG17 = 1 ]; then
     echo "== ANALYZE does not wait for a VACUUM or ANALYZE of another session (0.7)"
     # another session holds SHARE UPDATE EXCLUSIVE on records, as a running autovacuum does (the writes do not need it)
-    psql -X -q -At "$PGC" -c "BEGIN; LOCK TABLE records IN SHARE UPDATE EXCLUSIVE MODE; SELECT pg_sleep(60)" > /dev/null 2>&1 &
+    # (only this session is counted and ended, by its application_name: an autovacuum of records takes the same lock)
+    psql -X -q -At "$PGC application_name=karidns-test-lock" -c "BEGIN; LOCK TABLE records IN SHARE UPDATE EXCLUSIVE MODE; SELECT pg_sleep(60)" > /dev/null 2>&1 &
     LP=$!
-    LOCKQ="FROM pg_locks l JOIN pg_class k ON k.oid = l.relation WHERE k.relname = 'records' AND l.mode = 'ShareUpdateExclusiveLock' AND l.granted"
+    LOCKQ="FROM pg_locks l JOIN pg_class k ON k.oid = l.relation JOIN pg_stat_activity a ON a.pid = l.pid WHERE k.relname = 'records' AND l.mode = 'ShareUpdateExclusiveLock' AND l.granted AND a.datname = current_database() AND a.application_name = 'karidns-test-lock'"
     w=0
     while [ "$(pq "SELECT count(*) $LOCKQ")" != 1 ] && [ $w -lt 100 ]; do sleep 0.1; w=$((w + 1)); done
     {

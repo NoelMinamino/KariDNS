@@ -22,18 +22,18 @@ fi
 # The test edits the zone (the serial, one record) and writes the server's log: a private directory under TMPDIR holds a copy of tests/zones and of the configuration, so that the tracked
 # zone file in the tree is never touched (run as root, the old copy-back with mv left it root-owned).
 T=$(mktemp -d "${TMPDIR:-/tmp}/kari_ixfr_rt.XXXXXX") || exit 1
-kari_private_zones "$ROOT" "$T" || { echo "[FAIL] cannot copy the zone files"; exit 1; }
+PORT=$(kari_port 0 10053)
+kari_private_zones "$ROOT" "$T" "$PORT" || { echo "[FAIL] cannot copy the zone files"; exit 1; }
 CONF_FILE="$T/karidns.conf"
 SRV_LOG="$T/server_ixfr.log"
-CTL_CONF="$DIR/karictl-test.conf"
-chmod 0600 "$CTL_CONF" 2>/dev/null || true
+CTL_CONF="$T/karictl.conf"
 ZONE_FILE="$T/zones/example.com.zone"
 TEST_ZONE="$ZONE_FILE"
 
 echo "[*] Starting KariDNS..."
 $BIN -f "$CONF_FILE" > "$SRV_LOG" 2>&1 &
 SERVER_PID=$!
-kari_wait_answer "$DAG" 10053 example.com 20 || true
+kari_wait_answer "$DAG" "$PORT" example.com 20 || true
 
 cleanup() {
     set +e  # trap handler: with set -e a failing command here would become the exit status of the test (FreeBSD sh)
@@ -74,7 +74,7 @@ check_asan_log
 # 2. IXFR with OLD_SERIAL (expect only the difference)
 echo "[*] Running IXFR with OLD_SERIAL=$OLD_SERIAL..."
 # Using transfer-key if TSIG is required
-IXFR_OUT=$($DAG example.com IXFR=$OLD_SERIAL @127.0.0.1 -p 10053 -y transfer-key:dGVzdC1vbmx5LWR1bW15LWtleS1kby1ub3QtdXNl +tcp)
+IXFR_OUT=$($DAG example.com IXFR=$OLD_SERIAL @127.0.0.1 -p "$PORT" -y transfer-key:dGVzdC1vbmx5LWR1bW15LWtleS1kby1ub3QtdXNl +tcp)
 check_asan_log
 
 if ! echo "$IXFR_OUT" | grep -q "ixfr-test-record"; then
@@ -90,7 +90,7 @@ echo "[OK] IXFR returned only the expected differences."
 
 # 3. IXFR with VERY_OLD_SERIAL (expect fallback to full AXFR)
 echo "[*] Running IXFR with VERY_OLD_SERIAL=$VERY_OLD_SERIAL..."
-AXFR_FB_OUT=$($DAG example.com IXFR=$VERY_OLD_SERIAL @127.0.0.1 -p 10053 -y transfer-key:dGVzdC1vbmx5LWR1bW15LWtleS1kby1ub3QtdXNl +tcp)
+AXFR_FB_OUT=$($DAG example.com IXFR=$VERY_OLD_SERIAL @127.0.0.1 -p "$PORT" -y transfer-key:dGVzdC1vbmx5LWR1bW15LWtleS1kby1ub3QtdXNl +tcp)
 check_asan_log
 
 if ! echo "$AXFR_FB_OUT" | grep -q "ixfr-test-record"; then
