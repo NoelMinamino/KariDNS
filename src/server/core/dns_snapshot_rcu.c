@@ -3300,12 +3300,17 @@ static bool nrn_pending_locked(const char *view, const char *zone) {
         if (strcmp(g_nrn[k % NRN_RING].zone, zone) == 0 && strcmp(g_nrn[k % NRN_RING].view, view) == 0) return true;
     return false;
 }
-bool dbreg_notify_pop(char *view, size_t vcap, char *zone, size_t zcap) {
-    uint32_t tail = atomic_load_explicit(&g_nrn_tail, memory_order_relaxed);
+/* The next zone of the ring; it stays there (and in memory: nrn_pending_locked()) until dbreg_notify_pop(), which comes after its NOTIFY was sent */
+bool dbreg_notify_peek(char *view, size_t vcap, char *zone, size_t zcap) {
+    const uint32_t tail = atomic_load_explicit(&g_nrn_tail, memory_order_relaxed);
     if (tail == atomic_load_explicit(&g_nrn_head, memory_order_acquire)) return false;
     snprintf(view, vcap, "%s", g_nrn[tail % NRN_RING].view);
     snprintf(zone, zcap, "%s", g_nrn[tail % NRN_RING].zone);
-    atomic_store_explicit(&g_nrn_tail, tail + 1, memory_order_release);
+    return true;
+}
+bool dbreg_notify_pop(char *view, size_t vcap, char *zone, size_t zcap) {
+    if (!dbreg_notify_peek(view, vcap, zone, zcap)) return false;
+    atomic_store_explicit(&g_nrn_tail, atomic_load_explicit(&g_nrn_tail, memory_order_relaxed) + 1, memory_order_release);
     return true;
 }
 /* The control thread, every tick: queue the zones that could not be queued when their serial changed (ZDIR_F_NOTIFY_DEFER), as many as the ring has room for.  The
@@ -3356,6 +3361,159 @@ void dbreg_notify_sweep(void) {
 void dbreg_notify_stats(uint64_t *queued, uint64_t *dropped) {
     *queued = atomic_load_explicit(&g_nrn_queued, memory_order_relaxed);
     *dropped = atomic_load_explicit(&g_nrn_dropped, memory_order_relaxed);
+}
+
+#ifdef KARIDNS_UNIT_TEST
+/* fill the ring with n more zones "x." that no view has (what is in it is popped as ever); returns how many went in */
+int dbreg_test_notify_ring_fill(int n) {
+    int k = 0;
+    pthread_mutex_lock(&g_zone_db_rebuild_lock);
+    for (; k < n && nrn_room(); k++) {
+        const uint32_t head = atomic_load_explicit(&g_nrn_head, memory_order_relaxed);
+        strcpy(g_nrn[head % NRN_RING].view, "-");
+        strcpy(g_nrn[head % NRN_RING].zone, "x.");
+        atomic_store_explicit(&g_nrn_head, head + 1, memory_order_release);
+    }
+    pthread_mutex_unlock(&g_zone_db_rebuild_lock);
+    return k;
+}
+#endif
+
+/* notify-delay of the zones that are not in memory.  The time before which the next NOTIFYs of a zone are not sent, and the request that waits for it, are fields of its entry
+ * (zone_x_t.notify_next, notify_now), and memory-limit may take the entry at any time: what has to outlive it goes in here when the entry leaves (notify_leaves_locked()) and when a NOTIFY was sent
+ * for a zone that is not in memory (dbreg_notify_sent()).  Never a reason to keep a zone in memory, nor to bring one in: the apex of the version that leaves (the NS hosts and their glue, some hundred
+ * octets) and the zone's settings go with a NOTIFY that waits, and it is sent from them.  They are those of the version that is served: a zone that changes comes into memory with its new version (or as a summary
+ * with its apex) and is taken out of the table then (_take(), _hold()).  A table of a fixed size and a lock of its own (a leaf), which the workers never take: the threads that take zones out of memory and the control thread do.  Full: a time that no
+ * NOTIFY waits for gives its place; when one waits in every place, the next NOTIFY is sent before its time rather than lost (nlater_full(): said in the log). */
+#define NLATER_MAX 2048
+#define NLATER_HASH 1024
+typedef struct {
+    uint32_t hash;
+    int16_t next;                             /* the chain of the bucket, index + 1 (0: the end) */
+    bool used, send;                          /* send: a NOTIFY waits for the time */
+    time_t at;
+    zdir_apex_t *apex;                        /* with send: the apex of the version that left memory (NULL: it could not be made, the zone is looked up by its name) ... */
+    zone_ext_shared_t *sh;                    /* ... and its settings (a reference; NULL: none) */
+    char view[KARIDNS_VIEW_NAME_MAX];
+    char zone[256];
+} nlater_t;
+static pthread_mutex_t g_nlater_lock = PTHREAD_MUTEX_INITIALIZER;
+static nlater_t g_nlater[NLATER_MAX];
+static int16_t g_nlater_tab[NLATER_HASH];
+static _Atomic uint32_t g_nlater_n;           /* (read without the lock: 0, nothing to look for) */
+static _Atomic int64_t g_nlater_said_ms;
+
+static int nlater_find(const char *view, const char *zone, uint32_t h) {
+    for (int i = g_nlater_tab[h % NLATER_HASH]; i; i = g_nlater[i - 1].next) {
+        const nlater_t *const w = &g_nlater[i - 1];
+        if (w->hash == h && domain_names_match_ci(w->zone, zone) && strcasecmp(w->view, view) == 0) return i - 1;
+    }
+    return -1;
+}
+static void nlater_what(int i, zdir_apex_t *ap, zone_ext_shared_t *sh) {       /* (what the place had goes) */
+    free(g_nlater[i].apex);
+    zone_ext_shared_unref(g_nlater[i].sh);
+    g_nlater[i].apex = ap;
+    g_nlater[i].sh = sh;
+}
+static void nlater_free(int i) {
+    int16_t *p = &g_nlater_tab[g_nlater[i].hash % NLATER_HASH];
+    while (*p != i + 1) p = &g_nlater[*p - 1].next;
+    *p = g_nlater[i].next;
+    g_nlater[i].used = g_nlater[i].send = false;
+    nlater_what(i, NULL, NULL);
+    atomic_fetch_sub_explicit(&g_nlater_n, 1, memory_order_relaxed);
+}
+/* false: a NOTIFY that waits in every place (or a name that does not fit, which no zone has); ap and sh are the caller's still, else the table's */
+static bool nlater_put(const char *view, const char *zone, time_t at, bool send, zdir_apex_t *ap, zone_ext_shared_t *sh) {
+    static int hint;
+    const uint32_t h = zdir_name_hash(zone);
+    if (strlen(view) >= sizeof(g_nlater[0].view) || strlen(zone) >= sizeof(g_nlater[0].zone)) return false;
+    pthread_mutex_lock(&g_nlater_lock);
+    int i = nlater_find(view, zone, h);
+    if (i >= 0) {
+        if (at > g_nlater[i].at) g_nlater[i].at = at;
+        g_nlater[i].send |= send;
+        nlater_what(i, ap, sh);
+        pthread_mutex_unlock(&g_nlater_lock);
+        return true;
+    }
+    int idle = -1;                                         /* the time that ends first, of those that no NOTIFY waits for */
+    for (int n = 0; n < NLATER_MAX && i < 0; n++) {
+        const int k = (hint + n) % NLATER_MAX;
+        if (!g_nlater[k].used) i = k;
+        else if (!g_nlater[k].send && (idle < 0 || g_nlater[k].at < g_nlater[idle].at)) idle = k;
+    }
+    if (i < 0 && idle >= 0) {
+        nlater_free(idle);
+        i = idle;
+    }
+    if (i >= 0) {
+        nlater_t *const w = &g_nlater[i];
+        hint = (i + 1) % NLATER_MAX;
+        w->hash = h;
+        w->used = true;
+        w->send = send;
+        w->at = at;
+        nlater_what(i, ap, sh);
+        strcpy(w->view, view);
+        strcpy(w->zone, zone);
+        w->next = g_nlater_tab[h % NLATER_HASH];
+        g_nlater_tab[h % NLATER_HASH] = (int16_t)(i + 1);
+        atomic_fetch_add_explicit(&g_nlater_n, 1, memory_order_relaxed);
+    }
+    pthread_mutex_unlock(&g_nlater_lock);
+    return i >= 0;
+}
+static void nlater_full(void) {
+    if (dns_said_once_per(&g_nlater_said_ms, dns_mono_ms(), 60000))
+        syslog(LOG_WARNING, "[Notify] more than %d NOTIFYs of zones that left memory wait for the end of notify-delay: the others are sent before it", NLATER_MAX);
+}
+void dbreg_notify_sent(const char *view, const char *zone, time_t until) { (void)nlater_put(view, zone, until, false, NULL, NULL); }       /* (no place: the next NOTIFY of the zone may come early) */
+bool dbreg_notify_hold(const char *view, const char *zone, time_t now) {
+    if (atomic_load_explicit(&g_nlater_n, memory_order_relaxed) == 0) return false;
+    pthread_mutex_lock(&g_nlater_lock);
+    const int i = nlater_find(view, zone, zdir_name_hash(zone));
+    const bool hold = i >= 0 && g_nlater[i].at > now;
+    if (hold) g_nlater[i].send = true;
+    else if (i >= 0) nlater_free(i);
+    pthread_mutex_unlock(&g_nlater_lock);
+    return hold;
+}
+time_t dbreg_notify_take(const char *view, const char *zone) {
+    if (atomic_load_explicit(&g_nlater_n, memory_order_relaxed) == 0) return 0;
+    time_t at = 0;
+    pthread_mutex_lock(&g_nlater_lock);
+    const int i = nlater_find(view, zone, zdir_name_hash(zone));
+    if (i >= 0) {
+        at = g_nlater[i].at;
+        nlater_free(i);
+    }
+    pthread_mutex_unlock(&g_nlater_lock);
+    return at;
+}
+bool dbreg_notify_due(int *cursor, time_t now, bool room, char *view, size_t vcap, char *zone, size_t zcap, zdir_apex_t **ap, zone_ext_shared_t **sh) {
+    *ap = NULL;
+    *sh = NULL;
+    if (atomic_load_explicit(&g_nlater_n, memory_order_relaxed) == 0) return false;
+    bool found = false;
+    pthread_mutex_lock(&g_nlater_lock);
+    for (; *cursor < NLATER_MAX && !found; ++*cursor) {
+        nlater_t *const w = &g_nlater[*cursor];
+        if (!w->used || w->at > now || (w->send && !w->apex && !room)) continue;
+        if (w->send) {
+            snprintf(view, vcap, "%s", w->view);
+            snprintf(zone, zcap, "%s", w->zone);
+            *ap = w->apex;
+            *sh = w->sh;
+            w->apex = NULL;
+            w->sh = NULL;
+            found = true;
+        }
+        nlater_free(*cursor);
+    }
+    pthread_mutex_unlock(&g_nlater_lock);
+    return found;
 }
 
 static _Atomic uint64_t g_cache_peak;       /* the most the database zones held (resident + retired + previous) when a zone was installed or a round ran, with a limit set */
@@ -6039,8 +6197,54 @@ void dbreg_set_pending_notify(void (*cb)(void)) { atomic_store_explicit(&g_pendi
  * The entry is not freed here: a reader of the index may hold it, and so may a control command with a retained snapshot.  Its reference goes
  * with the replaced-entry list (rv->repl) to the garbage of the snapshot that the next delta retires, and is given back when that snapshot is
  * drained, exactly as a replaced entry's is.  Until then the version's bytes are in the retired total (not the resident one), and in g_evict_inflight. */
-/* a NOTIFY for the zone in memory waits for the control thread (its next tick, or notify-delay): the request is a mark of the entry and would go with it */
-static bool notify_waits(const zone_db_entry_t *e) { return atomic_load_explicit(&e->notify_now, memory_order_acquire); }
+/* Nothing is ever sent for a change of the zone: `notify no`, or `notify explicit` with an empty also-notify list */
+static bool notify_off(const char *view, const char *zone, const zone_ext_shared_t *sh) {
+    zone_config_t zc;
+    memset(&zc, 0, sizeof(zc));
+    zc.domain = (char *)zone;
+    zc.ext = sh ? (zone_ext_t *)&sh->ext : NULL;
+    rcu_aux_read_lock();
+    server_config_t *cfg = acquire_config_snapshot();
+    const notify_target_t *an = NULL;
+    const notify_mode_t m = cfg ? notify_mode_effective(cfg, &zc, view) : NOTIFY_MODE_YES;
+    const bool off = m == NOTIFY_MODE_NO || (m == NOTIFY_MODE_EXPLICIT && also_notify_effective(cfg, &zc, view, &an) == 0);
+    release_config_snapshot(cfg);
+    rcu_aux_read_unlock();
+    return off;
+}
+/* The zone leaves memory now (the registry's lock and the entry's writer lock are held; nothing refuses it any more): the NOTIFY that its entry was asked for (a mark that the control thread's next tick, or the
+ * end of notify-delay, would have taken) and the time of notify-delay go into the table of the zones that are not in memory.  The control thread takes a mark the same way (tick_manual_notify()): one of the two gets
+ * it.  A zone that is not served any more ("database none;") or sends no NOTIFY leaves nothing behind.  No place in the table: the NOTIFY goes into the ring, which is sent at the next ticks; a ring that is
+ * full too marks an element that stays (ZDIR_F_NOTIFY_DEFER).  false: the element would go (a zone of the store) and both are full: not now, the ring has room again after the next tick.  force: it goes all the same. */
+static bool notify_leaves_locked(const dbreg_view_t *rv, dbreg_zone_t *z, zone_db_entry_t *e, bool force) {
+    const bool send = atomic_exchange_explicit(&e->notify_now, false, memory_order_acq_rel);
+    const time_t at = atomic_load_explicit(&zone_xr(e)->notify_next, memory_order_relaxed);
+    if ((!send && at <= time(NULL)) || z->shadowed || notify_off(rv->name, z->name, store_entry_settings(e))) return true;
+    zdir_apex_t *ap = NULL;
+    zone_ext_shared_t *sh = NULL;
+    if (send && !force) {                                  /* (force: the image is damaged) */
+        rcu_aux_read_lock();
+        const zone_version_t *const a = atomic_load_explicit(&e->rcu.active, memory_order_acquire);
+        ap = a ? apex_from_image(a->image) : NULL;
+        rcu_aux_read_unlock();
+        if (ap) sh = zone_ext_shared_ref(store_entry_settings(e));
+    }
+    if (nlater_put(rv->name, z->name, at, send, ap, sh)) return true;
+    free(ap);
+    zone_ext_shared_unref(sh);
+    if (!send) return true;
+    nlater_full();
+    if ((z->kind & ZDIR_K_STORED) && !nrn_room()) {
+        if (!force) {
+            zone_notify_request(e);
+            return false;
+        }
+        syslog(LOG_WARNING, "[Notify] zone '%s' (view '%s'): no NOTIFY is sent: it leaves memory and too many NOTIFYs wait (the secondaries find the change at their next refresh)", z->name, rv->name);
+        return true;
+    }
+    (void)nrn_queue_locked(z, rv->name);
+    return true;
+}
 static uint64_t store_detach_locked(dbreg_view_t *rv, dbreg_zone_t *z);
 static uint64_t dbreg_evict_locked(dbreg_view_t *rv, dbreg_zone_t *z) {
     if (z->kind & ZDIR_K_STORED) return store_detach_locked(rv, z);          /* 0.7 S3: a zone of the store leaves memory: the record stays, the element goes (no snapshot is published) */
@@ -6050,7 +6254,7 @@ static uint64_t dbreg_evict_locked(dbreg_view_t *rv, dbreg_zone_t *z) {
         atomic_load_explicit(&z->state, memory_order_relaxed) != ZDIR_ST_RESIDENT || e->evicted_bytes)
         return 0;
     if (!z->shadowed && zdir_lookup(dbreg_active_dir_locked(rv->name), z->name) != z) return 0;      /* (one that "database none;" hides is in no index) */
-    if (notify_waits(e) || nrn_pending_locked(rv->name, z->name)) return 0;       /* its NOTIFY is queued: sent from the apex it has, not from one made out of the image */
+    if (nrn_pending_locked(rv->name, z->name)) return 0;       /* its NOTIFY is queued: sent from the apex it has, not from one made out of the image */
     if (atomic_load_explicit(&e->active_axfr, memory_order_acquire) > 0 || atomic_load_explicit(&e->is_transferring, memory_order_acquire)) return 0;
     /* more than the registry's reference: a zone { in-view } of another view shares the entry (it would go on serving it), or an object of the entry
      * waits on the retire stack; not now */
@@ -6066,6 +6270,7 @@ static uint64_t dbreg_evict_locked(dbreg_view_t *rv, dbreg_zone_t *z) {
         free(gent);
         return 0;
     }
+    (void)notify_leaves_locked(rv, z, e, false);              /* (the element stays: true) */
     e->evicted = true;                                 /* (writer_lock is held) an UPDATE that waited for the lock sees it and does not change this entry */
     /* 0.7 B2: the IXFR differences of the zone are not served while the zone is out of memory (nor are they needed when it comes back: a new entry has none),
      * and what they hold counts as resident; they go now, not with the entry (which waits for the garbage of a snapshot).  A transfer that holds one keeps it
@@ -6147,11 +6352,15 @@ static uint64_t store_detach_x_locked(dbreg_view_t *rv, dbreg_zone_t *z, bool fo
         store_elem_queued_note(z, "detach");
         return 0;
     }
-    if ((!force && notify_waits(e)) || nrn_pending_locked(rv->name, z->name)) return 0;       /* its NOTIFY is queued: the control thread looks the zone up in memory */
+    if (nrn_pending_locked(rv->name, z->name)) return 0;       /* its NOTIFY is queued: the control thread looks the zone up in memory */
     if (atomic_load_explicit(&e->active_axfr, memory_order_acquire) > 0 || atomic_load_explicit(&e->is_transferring, memory_order_acquire)) return 0;
     if (atomic_load_explicit(&e->snapshot_refs, memory_order_acquire) != 1) return 0;     /* (a reader that holds the entry with a reference, or an object of the entry on the retire stack) */
     if (pthread_mutex_trylock(&e->writer_lock) != 0) return 0;
     if (atomic_load_explicit(&e->updated, memory_order_relaxed)) {        /* a dynamic UPDATE changed it: only the memory has the change (pinned until the database's version replaces it) */
+        pthread_mutex_unlock(&e->writer_lock);
+        return 0;
+    }
+    if (!notify_leaves_locked(rv, z, e, force)) {
         pthread_mutex_unlock(&e->writer_lock);
         return 0;
     }
@@ -7333,7 +7542,7 @@ const char *dbreg_test_evict_why(const char *view, const char *name) {
     else if (!dbreg_evict_locked(rv, z)) {
         if (atomic_load_explicit(&e->active_axfr, memory_order_acquire) > 0 || atomic_load_explicit(&e->is_transferring, memory_order_acquire)) why = "evict refused: a zone transfer holds the zone";
         else if ((z->flags & ZDIR_F_PIN) || (z->sig_hold & ZDIR_SIG_MEM) || atomic_load_explicit(&e->updated, memory_order_relaxed)) why = "evict refused: the zone is pinned (a dynamic UPDATE changed it, or the signer waits)";
-        else if (notify_waits(e) || nrn_pending_locked(rv->name, z->name)) why = "evict refused: a NOTIFY for the zone is queued";
+        else if (nrn_pending_locked(rv->name, z->name)) why = "evict refused: a NOTIFY for the zone is queued";
         else if (atomic_load_explicit(&e->snapshot_refs, memory_order_acquire) != 1) why = "evict refused: a reader or another view still holds the zone";
         else why = "evict refused: the zone is busy (not a primary database zone, or its writer lock is held)";
     }

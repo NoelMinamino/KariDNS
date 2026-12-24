@@ -899,6 +899,19 @@ static void test_own_zone_wins(void) {
 
 /* "database none;" by a reconfiguration: the zones of the database that the view has are not found any more, nor one that is committed after it, and they are back when the line goes */
 static zone_db_entry_t *new_secondary_entry(const char *view, const char *zone, zone_ext_shared_t *sh, int kind);
+/* the NOTIFYs of the zone that wait among the zones that are not in memory (notify-delay) and whose time has come at `now`; all that are due are taken */
+static int later_due(time_t now, const char *view, const char *zone) {
+    char v[KARIDNS_VIEW_NAME_MAX], z[256];
+    int c = 0, n = 0;
+    zdir_apex_t *ap;
+    zone_ext_shared_t *sh;
+    while (dbreg_notify_due(&c, now, true, v, sizeof(v), z, sizeof(z), &ap, &sh)) {
+        n += strcmp(v, view) == 0 && strcmp(z, zone) == 0;
+        free(ap);
+        zone_ext_shared_unref(sh);
+    }
+    return n;
+}
 static void test_view_database_none(void) {
     printf("[TEST] DB registry: a view that gets \"database none;\" serves none of its DB zones, and all of them when it loses it...\n");
     dbreg_reset();
@@ -949,13 +962,19 @@ static void test_view_database_none(void) {
         CHECK(snapshot_find_view(s, "default")->db_none && !snapshot_find_view(s, "v1")->db_none);
         release_zone_snapshot(s);
     }
-    /* memory-limit may take a zone that the view hides out of memory */
+    /* memory-limit may take a zone that the view hides out of memory, also one whose NOTIFY waits for the end of notify-delay (the control thread's walk does not come to a hidden zone: it stayed for ever), and
+     * nothing of the NOTIFY is left */
+    zone_x_t *const hx = zone_x_need(e[1]);
+    CHECK(hx != NULL);
+    if (hx) atomic_store(&hx->notify_next, time(NULL) + 1000);
+    zone_notify_request(e[1]);
     for (int w = 0; w < 500 && dbreg_lookup_entry("default", nm[1]); w++) {
         (void)dbreg_test_evict("default", nm[1]);
         zone_retire_process(true);
         usleep(1000);
     }
     CHECK(dbreg_lookup_entry("default", nm[1]) == NULL);
+    CHECK(dbreg_notify_take("default", nm[1]) == 0 && later_due(time(NULL) + 2000, "default", nm[1]) == 0);
     (void)snapshot_apply_db_delta();
     CHECK(!name_in_snapshot("default", nm[1]));
     e[1] = NULL;                                                    /* (shown again without its data: it is read at the next query) */
@@ -3363,7 +3382,6 @@ static void test_prev_db(void) {
     CHECK(d1.previous == zone_xr(z[0])->prev->bytes + zone_xr(z[2])->prev->bytes);
 
     /* the limit is far below what the zones need: every previous version goes first, then zones are taken out */
-    for (size_t i = 0; i < sizeof(z) / sizeof(z[0]); i++) atomic_store(&z[i]->notify_now, false);      /* (the control thread has sent their NOTIFYs: a zone whose NOTIFY waits is not taken out) */
     usleep(200 * 1000);                                                           /* (a zone is not taken out within 100 ms of its load) */
     dbreg_cache_set_limit(d1.resident / 2);
     (void)dbreg_cache_round();
@@ -3459,9 +3477,8 @@ static void test_evict_drops_ixfr_history(void) {
         CHECK(d1.resident - d0.resident <= resident_one + 2048);               /* the same zone, the same figure: no drift from cycle to cycle */
         zone_prev_expire(time(NULL) + 1000000);                                /* (the version kept for rollback and the replaced ones hold the entry: it is evicted only when nothing else does) */
         zone_retire_process(true);
-        CHECK(!dbreg_test_evict("default", nm));                             /* (its NOTIFY waits for the control thread: it would be lost with the entry) */
-        atomic_store(&e->notify_now, false);
-        CHECK(dbreg_test_evict("default", nm));
+        CHECK(atomic_load(&e->notify_now) && dbreg_test_evict("default", nm));     /* (a NOTIFY that waits for the control thread does not keep it ...) */
+        CHECK(later_due(time(NULL), "default", nm) == 1);                    /* (... and does not go with it) */
         CHECK(e->ixfr_history.count == 0 && history_charge(e) == 0);           /* the differences went with the data, not with the entry */
         zone_bytes_get(ZBYTES_DB, &d1);
         CHECK(d1.resident == d0.resident);                                     /* nothing of the zone is resident (its version is in the retired total) */
@@ -3542,7 +3559,6 @@ static void test_zone_fixed_charge(void) {
         zone_prev_expire(time(NULL) + 1000000);
         zone_retire_process(true);
         /* the zone leaves memory: its version and the entry's share go to the retired total together (the entry is freed with a snapshot's garbage) */
-        atomic_store(&e->notify_now, false);                                   /* (the control thread has sent its NOTIFY) */
         CHECK(dbreg_test_evict("default", nm));
         zone_bytes_get(ZBYTES_DB, &d1);
         CHECK(d1.resident == d0.resident);

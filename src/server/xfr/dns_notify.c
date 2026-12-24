@@ -938,6 +938,13 @@ bool notify_wait_add(const char *view, const char *zone) {
   if (i < 0) return false;
   return nwait_resched(i);
 }
+/* Is there a place for the NOTIFY of another zone that must be brought into memory first?  (The NOTIFYs whose notify-delay is over ask before they are taken from their table; a few places stay free for the
+ * changes of the moment.) */
+bool notify_wait_room(void) {
+  int n = 0;
+  for (int i = 0; i < NOTIFY_WAIT_MAX; i++) n += !g_nwait[i].used;
+  return n > NOTIFY_WAIT_MAX / 4;
+}
 /* the NOTIFY of the zone was made (or the zone is gone): forget its wait */
 void notify_wait_drop(const char *view, const char *zone) {
   int i = nwait_find(view, zone);
@@ -1161,9 +1168,13 @@ static void notify_send_zone(zone_db_entry_t *entry, const zdir_elem_t *el, cons
     }
   }
 
+  /* notify-delay: the next set of NOTIFYs of the zone waits for it (nothing sent: nothing to wait for).  A zone that is not in memory has no entry to keep the time in: dbreg_notify_sent() */
+  const time_t nd_until = time(NULL) + (time_t)eff.notify_delay;
+  if (!entry && nsent > 0 && eff.notify_delay > 0) dbreg_notify_sent(wview, domain, nd_until);
   if (entry && nsent > 0) {   /* the NOTIFYs sent or queued (a rate-held one goes at a later tick); not the ones that could not be built */
     zone_x_t *nx = zone_x_need(entry);       /* (NOTIFY is not the hot path: a zone that had no extension gets one) */
     if (nx) {
+      atomic_store_explicit(&nx->notify_next, nd_until, memory_order_relaxed);
       atomic_fetch_add_explicit(&nx->obs.notify_sent, nsent, memory_order_relaxed);
       atomic_store_explicit(&nx->obs.last_notify_time, (uint64_t)time(NULL), memory_order_relaxed);
     }

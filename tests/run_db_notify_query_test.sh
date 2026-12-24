@@ -5,11 +5,11 @@
 # the new one).  In both cases no NOTIFY was sent (0.7.0 to 0.7.2): the secondary kept the old version until its refresh, which is an hour here.  The test build holds the commit at the two moments
 # (KARIDNS_TEST_COMMIT_WINDOW).  Checked, for the store in the modes map and copy:
 #   - nq0.test (a query before), nq1.test (a query after), nqn.test (none), cat.test (a catalog zone made from the database, a query before): the secondary gets exactly one NOTIFY and has the new serial within seconds
-#   - nqd.test, in memory, changes twice within notify-delay: it is not taken out of memory while its second NOTIFY waits (it was, and the NOTIFY went with it)
+#   - nqd.test, in memory, changes twice within notify-delay and leaves memory while its second NOTIFY waits: the NOTIFY comes all the same, once, at the end of notify-delay (it went with the zone)
 #   - a reload that changes nothing, the start of the server: no NOTIFY
 # and with `store none` that a zone out of memory that changes is notified once, as before.
 # DB_BACKEND=postgresql (run_db_notify_query_pg_test.sh): the same with PostgreSQL.
-# Needs root (the loader runs as another user, loopback alias 127.0.0.2) and karidns-evict (or the instrumented karidns of `make coverage`).
+# Needs root (the loader runs as another user, a loopback alias of its own) and karidns-evict (or the instrumented karidns of `make coverage`).
 . "$(dirname "$0")/lib_proc.sh"
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -51,9 +51,9 @@ cleanup() {
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 PORT=$(kari_port 0 $((20000 + $$ % 20000))); PORT2=$((PORT + 1))
 SECRET="dGVzdC1zZWNyZXQtMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3"
-ifconfig lo0 2>/dev/null | grep -q "inet 127.0.0.2 " || {
-    if ifconfig lo0 inet 127.0.0.2/32 alias 2>/dev/null; then ALIASES="127.0.0.2"; else echo "SKIP: loopback alias 127.0.0.2 is not configured"; exit 0; fi
-}
+# the secondary's address: one of this run alone (two copies at once shared 127.0.0.2, and the first to end took it away from the other: "Can't assign requested address")
+SIP=127.53.$(($$ / 250 % 250 + 1)).$(($$ % 250 + 1))
+if ifconfig lo0 inet $SIP/32 alias 2>/dev/null; then ALIASES="$SIP"; else echo "SKIP: loopback alias $SIP cannot be made"; exit 0; fi
 mkdir "$T/db"
 DB="$T/db/z.db"
 if [ "$BACKEND" = sqlite3 ]; then
@@ -78,7 +78,7 @@ sq "INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SE
 sq "INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT id, name, 'NS', 'invalid', 300, 0, false FROM domains"
 sq "INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT id, 'www.' || name, 'A', '192.0.2.1', 300, 0, false FROM domains WHERE type = 'MASTER'"
 sq "INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'ALLOW-AXFR-FROM', '127.0.0.0/8' FROM domains"
-sq "INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'ALSO-NOTIFY', '127.0.0.2:$PORT2' FROM domains"
+sq "INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'ALSO-NOTIFY', '$SIP:$PORT2' FROM domains"
 [ "$BACKEND" = sqlite3 ] && { chown -R nobody "$T/db"; chmod 600 "$DB"*; }
 install -o root -g wheel -m 755 "$LOADER" "$T/karidns-dbloader"
 
@@ -97,7 +97,7 @@ options {
 control-channel { socket "$T/ctl.sock"; secret "$SECRET"; };
 EOF
     {
-        echo "options { user \"nobody\"; pid-file \"none\"; directory \"$T/sec\"; listen-on { 127.0.0.2; }; port $PORT2; notify no; transfer-source 127.0.0.2; };"
+        echo "options { user \"nobody\"; pid-file \"none\"; directory \"$T/sec\"; listen-on { $SIP; }; port $PORT2; notify no; transfer-source $SIP; };"
         for z in $ZONES cat.test; do echo "zone \"$z\" { type secondary; masters { 127.0.0.1 port $PORT; }; };"; done
     } > "$T/s.conf"
 }
@@ -109,7 +109,7 @@ start_primary() {
 }
 serial() { ./dag @"$1" -p "$2" "$3" SOA +short +nohexdump +time=2 +tries=1 2>/dev/null | awk 'NR == 1 { print $3 }'; }
 wait_serial() {   # wait_serial ZONE SERIAL SECONDS: the secondary has it
-    i=0; while kari_poll i $(($3 * 10)) $(($3 + 30)); do [ "$(serial 127.0.0.2 "$PORT2" "$1")" = "$2" ] && return 0; sleep 0.1; i=$((i + 1)); done; return 1
+    i=0; while kari_poll i $(($3 * 10)) $(($3 + 30)); do [ "$(serial $SIP "$PORT2" "$1")" = "$2" ] && return 0; sleep 0.1; i=$((i + 1)); done; return 1
 }
 acks() { grep -c "zone '$1.': NOTIFY acknowledged by" "$T/p.log"; }
 out_of_memory() { $KCTL dbstatus "$1" 2>/dev/null | grep -qE "out of memory|not in memory"; }
@@ -129,7 +129,7 @@ change() {
         out_of_memory "$1" && fail "$1: the query did not bring the zone into memory" || pass "$1: a query brought the zone into memory while its new version was committed (moment $3)"
     fi
     wait $rp
-    wait_serial "$1" "$2" 15 && pass "$1: the secondary has serial $2" || fail "$1: the secondary has serial $(serial 127.0.0.2 "$PORT2" "$1") after 15 s (want $2): $(cat "$T/reload.$1")"
+    wait_serial "$1" "$2" 15 && pass "$1: the secondary has serial $2" || fail "$1: the secondary has serial $(serial $SIP "$PORT2" "$1") after 15 s (want $2): $(cat "$T/reload.$1")"
     sleep 2
     [ "$(acks "$1")" -eq $((n0 + 1)) ] && pass "$1: one NOTIFY, answered" || fail "$1: $(($(acks "$1") - n0)) NOTIFY(s) answered (want 1)"
 }
@@ -143,8 +143,8 @@ for mode in map copy none; do
     start_primary || { fail "the primary did not start"; tail -20 "$T/p.log"; exit 1; }
     : > "$T/s.log"; "$KARIDNS" -c "$T/s.conf" -f > "$T/s.log" 2>&1 & SEC=$!
     ok=1; for z in $ZONES; do wait_serial $z 1 60 || ok=0; done
-    i=0; while kari_poll i 600 90 && [ -z "$(serial 127.0.0.2 "$PORT2" cat.test)" ]; do sleep 0.1; i=$((i + 1)); done
-    C0=$(serial 127.0.0.2 "$PORT2" cat.test)
+    i=0; while kari_poll i 600 90 && [ -z "$(serial $SIP "$PORT2" cat.test)" ]; do sleep 0.1; i=$((i + 1)); done
+    C0=$(serial $SIP "$PORT2" cat.test)
     [ $ok = 1 ] && [ -n "$C0" ] && pass "the secondary has every zone" || { fail "the secondary did not get the zones"; exit 1; }
     n=$(grep -c "NOTIFY acknowledged by" "$T/p.log"); [ "$n" -eq 0 ] && pass "no NOTIFY at the start" || fail "$n NOTIFY(s) at the start"
     $KCTL reload > /dev/null 2>&1; sleep 3
@@ -162,19 +162,24 @@ for mode in map copy none; do
         kari_wait_log "$T/p.log" "\[Test\] the commit of zone 'cat.test.' waits" 30 || fail "cat.test: the commit did not come to the moment 0"
         i=0; while kari_poll i 30 10 && [ -z "$(serial 127.0.0.1 "$PORT" cat.test)" ]; do sleep 0.1; i=$((i + 1)); done
         wait $rp
-        i=0; while kari_poll i 150 40 && [ "$(serial 127.0.0.2 "$PORT2" cat.test)" = "$C0" ]; do sleep 0.1; i=$((i + 1)); done
-        C1=$(serial 127.0.0.2 "$PORT2" cat.test); P1=$(serial 127.0.0.1 "$PORT" cat.test)
+        i=0; while kari_poll i 150 40 && [ "$(serial $SIP "$PORT2" cat.test)" = "$C0" ]; do sleep 0.1; i=$((i + 1)); done
+        C1=$(serial $SIP "$PORT2" cat.test); P1=$(serial 127.0.0.1 "$PORT" cat.test)
         [ "$C1" != "$C0" ] && [ "$C1" = "$P1" ] && pass "cat.test: the secondary has the catalog with the new member ($C0 -> $C1)" || fail "cat.test: the secondary has serial $C1 after 15 s (it had $C0, the primary has $P1)"
         sleep 2; [ "$(acks cat.test)" -eq $((n0 + 1)) ] && pass "cat.test: one NOTIFY, answered" || fail "cat.test: $(($(acks cat.test) - n0)) NOTIFY(s) answered (want 1)"
     fi
     # in memory, and two changes within notify-delay (5 s): the second NOTIFY waits; the zone is asked to leave memory all that time
     serial 127.0.0.1 "$PORT" nqd.test > /dev/null; n0=$(acks nqd.test)
     set_serial nqd.test 2; $KCTL reload nqd.test > /dev/null 2>&1; wait_serial nqd.test 2 15 || fail "nqd.test: the secondary did not get serial 2"
+    t0=$(date +%s)
     serial 127.0.0.1 "$PORT" nqd.test > /dev/null
-    set_serial nqd.test 3; $KCTL reload nqd.test > /dev/null 2>&1; $KCTL evict nqd.test > "$T/evict.first" 2>&1
-    i=0; while kari_poll i 120 40 && [ "$(serial 127.0.0.2 "$PORT2" nqd.test)" != 3 ]; do $KCTL evict nqd.test > /dev/null 2>&1; sleep 0.1; i=$((i + 1)); done
-    [ "$(serial 127.0.0.2 "$PORT2" nqd.test)" = 3 ] && pass "nqd.test: two changes within notify-delay while memory is short: the secondary has serial 3 (evict said: $(head -1 "$T/evict.first" | cut -c1-90))" ||
-        fail "nqd.test: the secondary has serial $(serial 127.0.0.2 "$PORT2" nqd.test) after 12 s (want 3): the NOTIFY went with the zone (evict said: $(head -1 "$T/evict.first" | cut -c1-90))"
+    set_serial nqd.test 3; $KCTL reload nqd.test > /dev/null 2>&1; 
+    evict nqd.test && pass "nqd.test leaves memory while its second NOTIFY waits" || fail "nqd.test stays in memory while its second NOTIFY waits: $(cat "$T/evict.out")"
+    i=0; while kari_poll i 120 40 && [ "$(serial $SIP "$PORT2" nqd.test)" != 3 ]; do sleep 0.1; i=$((i + 1)); done
+    t1=$(date +%s)
+    [ "$(serial $SIP "$PORT2" nqd.test)" = 3 ] && pass "nqd.test: two changes within notify-delay, the zone is out of memory: the secondary has serial 3" ||
+        fail "nqd.test: the secondary has serial $(serial $SIP "$PORT2" nqd.test) after 12 s (want 3): the NOTIFY went with the zone"
+    [ $((t1 - t0)) -ge 2 ] && pass "nqd.test: the second NOTIFY waited for notify-delay ($((t1 - t0)) s after the first was followed)" || fail "nqd.test: the second NOTIFY came $((t1 - t0)) s after the first (notify-delay 5)"
+    sleep 2; [ "$(acks nqd.test)" -eq $((n0 + 2)) ] && pass "nqd.test: two NOTIFYs, answered" || fail "nqd.test: $(($(acks nqd.test) - n0)) NOTIFY(s) answered (want 2)"
     kill -0 "$SRV" 2>/dev/null && ! grep -qE "ERROR: AddressSanitizer|runtime error:" "$T/p.log" || fail "the primary died, or a sanitizer report"
 done
 echo "run_db_notify_query_test ($BACKEND): $PASS passed, $FAILS failed"

@@ -21,6 +21,7 @@ void notify_send_nonresident(const zdir_elem_t *el, const char *view_name);
  * up: the NOTIFY goes with what is known); notify_wait_pop(): the next one that is due (it stays in the table until notify_wait_drop(), or a notify_wait_add() that refuses; the next look of the zone goes
  * on with its round); notify_wait_drop(): done with it.  A look of a zone that was not popped (another change, karictl notify) starts a round of its own. */
 bool notify_wait_add(const char *view, const char *zone);
+bool notify_wait_room(void);                 /* there are places left for zones that must be brought into memory first */
 void notify_wait_drop(const char *view, const char *zone);
 bool notify_wait_pop(char *view, size_t vcap, char *zone, size_t zcap);
 #ifdef KARIDNS_UNIT_TEST
