@@ -77,7 +77,7 @@ Differences from 0.7.2.
 - `dag +tls-ca`, `+tls-hostname`, `+tls-certfile` and `+tls-keyfile` use TLS by themselves and verify the certificate, in any order with `+notls`, `+https` and `+tcp`, as `dig` 9.20 (0.7.x: without `+tls` a plain UDP query, unverified and without a word; also `--replay`); `-p 53 +tls` keeps port 53, and `+tls` names the ALPN `dot`.
 - **`dag` queries that were encrypted in 0.7.x and are plain UDP now, as in `dig`:** `+tls` or `+https` together with `+notcp` or `+udp` (in any order), and `+tls` or `+https` followed by `+notls-ca`, `+notls-hostname`, `+notls-certfile` or `+notls-keyfile` (`+https` also by `+notls`). Zone transfers stay encrypted.
 - `dag +tls-hostname=` without a name is an error, as in `dig`, also with `--replay` (0.7.x: the certificate was accepted whatever name it had); so are `+tls-certfile=` and `+tls-keyfile=`.
-- The flags of a query log line are those of BIND 9.20: `T` over TCP, `C`, `S`, `V`, `-` without RD and the EDNS version are new, and `K` is a cookie (0.7.x: `K` for every EDNS query without DO, nothing without EDNS).
+- The flags of a query log line are those of BIND 9.20: `T` over TCP, `C`, `S`, `V`, `-` without RD and the EDNS version are new, and `K` is a cookie (0.7.x: `K` for every EDNS query without DO, nothing without EDNS). The response log has lost the same wrong `K`.
 - The query log is written in batches to a file with `size` too (0.7.x: one system call for each line); the files are the same.
 
 ## 0.7.2

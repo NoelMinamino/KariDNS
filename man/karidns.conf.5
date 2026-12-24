@@ -2587,24 +2587,28 @@ writes them: \fB+\fR or \fB\-\fR (the RD bit), \fBE(<version>)\fR (EDNS),
 bit), then \fBV\fR for a cookie with a valid server cookie of this server or
 \fBK\fR for any other cookie: \fB+E(0)TDK\fR. The line is written before the
 TSIG is checked, so \fBS\fR stands for a request that carries one (BIND writes
-the line after the check, and none when it fails). The names end with a dot
-(BIND: without). What BIND has besides is left out: the \fB@0x...\fR after
-\fBclient\fR, \fB/key <name>\fR, \fB: view <name>\fR, the address of the server
-at the end and \fB[ECS ...]\fR. A line of the response log ends with
-\fBresponse: <name> <class> <type> +E(0)D \-> <rcode>\fR (\fB+E(0)\fR for EDNS,
-\fBD\fR for the DO bit). The rate limit of a channel is its own \fBmax\-qps\fR
-(when written and above 0), else \fBquery\-log\-max\-qps\fR; every channel of
-\fBcategory queries\fR is held to its own limit (each worker has an equal share
-of it; the workers admit what the most generous channel allows and the query
-logger drops the lines over a channel's limit). What a log that cannot keep up
-is missing is reported every five seconds and at the stop: \fB[QueryLog] Dropped
-N queries due to ring buffer overflow (high load)\fR, and the same with
-\fB[ResponseLog]\fR for responses; what waits in the rings when a reload
-switches the log off is in those numbers; the queries that are left out for the
-limit (a worker's share of it) are in a line of their own, once a minute. So
-lines written + dropped + over the limit are the queries of a log with one
-channel, except the records that a stop finds in the rings and the lines that a
-full disk or a file at its \fBsize\fR did not take.
+the line after the check, and none when it fails). KariDNS writes a line for
+these requests, BIND does not: a TSIG with a bad signature or an unknown key, an
+EDNS version above 0 (\fB+E(1)\fR; the answer is BADVERS), a cookie of a wrong
+length (no \fBK\fR; the answer is FORMERR), and NOTIFY, UPDATE and the other
+opcodes. The names end with a dot (BIND: without). What BIND has besides is left
+out: the \fB@0x...\fR after \fBclient\fR, \fB/key <name>\fR, \fB: view
+<name>\fR, the address of the server at the end and \fB[ECS ...]\fR. A line of
+the response log ends with \fBresponse: <name> <class> <type> +E(0)D \->
+<rcode>\fR (\fB+E(0)\fR for EDNS, \fBD\fR for the DO bit). The rate limit of a
+channel is its own \fBmax\-qps\fR (when written and above 0), else
+\fBquery\-log\-max\-qps\fR; every channel of \fBcategory queries\fR is held to
+its own limit (each worker has an equal share of it; the workers admit what the
+most generous channel allows and the query logger drops the lines over a
+channel's limit). What a log that cannot keep up is missing is reported every
+five seconds and at the stop: \fB[QueryLog] Dropped N queries due to ring buffer
+overflow (high load)\fR, and the same with \fB[ResponseLog]\fR for responses;
+what waits in the rings when a reload switches the log off is in those numbers;
+the queries that are left out for the limit (a worker's share of it) are in a
+line of their own, once a minute. So lines written + dropped + over the limit
+are the queries of a log with one channel, except the records that a stop finds
+in the rings and the lines that a full disk or a file at its \fBsize\fR did not
+take.
 .PP
 \fBFiles.\fR The log files are opened when the server starts, before it drops
 its privileges and enters the Capsicum sandbox; the sandboxed process then
