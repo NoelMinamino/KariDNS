@@ -325,8 +325,12 @@ done
 
 echo "[3] verify"
 
+# Every zone of 1 and 2 is verified once: many are written more than once (ours is BIND's, byte for byte, in most of 1 and 2), and a verifier reads no comment, so two files
+# that differ in comment lines only (or not at all) are one zone.  (973 files and 300 zones; verifying each file took 3 of the 4 minutes of this test)
+perl -MDigest::MD5 -e 'for my $f (@ARGV) { open(my $h, "<", $f) or die "$f: $!\n"; my $d = Digest::MD5->new; while (<$h>) { $d->add($_) unless /^;/ } print "$f\n" unless $seen{$d->hexdigest}++ }' *.b *.o > zones || fail "verify: the list of the zones"
+[ -s zones ] || fail "verify: no zone"
 n=0; bad=0
-for f in *.b *.o; do
+for f in $(cat zones); do
     for o in "" -x -z; do
         dnssec-verify $o -o $ZONE $f >v1 2>&1; b=$?
         "$SZ" verify $o -o $ZONE $f >v2 2>&1; r=$?
@@ -335,7 +339,7 @@ for f in *.b *.o; do
         [ $b -eq $r ] && cmp -s 1 2 || { bad=$((bad + 1)); fail "verify $o $f: BIND exits $b, we exit $r"; diff 1 2 | head -4 | cut -c1-160; }
     done
 done
-[ $bad -eq 0 ] && pass "$n checks: exit status and text of dnssec-verify"
+[ $bad -eq 0 ] && pass "$n checks: exit status and text of dnssec-verify ($(wc -l < zones | tr -d ' ') different zones in $(ls *.b *.o | wc -l | tr -d ' ') files)"
 
 echo "[4] --keys-fd"
 rec() { fl=$1; shift; for f in "$@"; do printf '%s 1 1 %s\n' $fl "$(wc -c < $f.private | tr -d ' ')"; cat $f.private; echo; done; }

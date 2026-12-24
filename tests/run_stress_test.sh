@@ -16,10 +16,10 @@ CONF_FILE="tests/karidns-test.conf"
 # see only this instance and not other karidns processes on the host.
 # The test edits the zone for 60 s and writes its logs: they live in a private directory under TMPDIR (a copy of tests/zones and of the configuration), never in the tree.
 T=$(mktemp -d "${TMPDIR:-/tmp}/kari_stress.XXXXXX") || exit 1
-kari_private_zones "$(pwd)" "$T" || { echo "Error: cannot copy the zone files"; exit 1; }
+PORT=$(kari_port 0 10053)
+kari_private_zones "$(pwd)" "$T" "$PORT" || { echo "Error: cannot copy the zone files"; exit 1; }
 SERVER_CONF="$T/karidns.conf"
-CTL_CONF="tests/karictl-test.conf"
-chmod 0600 "$CTL_CONF" 2>/dev/null || true
+CTL_CONF="$T/karictl.conf"
 ZONE_FILE="$T/zones/example.com.zone"
 ZONE_NAME="example.com"
 
@@ -61,7 +61,7 @@ TSAN_PID=$!
 sleep 2
 
 # バックグラウンドで猛烈なクエリ負荷をかける
-dnsperf -s 127.0.0.1 -p 10053 -d tests/test_queries.txt -l 60 > "$T/dnsperf_tsan.log" 2>&1 &
+dnsperf -s 127.0.0.1 -p "$PORT" -d tests/test_queries.txt -l 60 > "$T/dnsperf_tsan.log" 2>&1 &
 DNSPERF_PID=$!
 
 # 並行してIXFR/AXFRを要求するクライアント（dag）を回す
@@ -69,7 +69,7 @@ DNSPERF_PID=$!
   i=0
   while kill -0 $DNSPERF_PID 2>/dev/null; do
     OLD_SERIAL=$((2024010100 + (i % 40)))
-    ./dag +tcp +nohexdump "@127.0.0.1" -p 10053 "$ZONE_NAME" "ixfr=$OLD_SERIAL" >/dev/null 2>&1
+    ./dag +tcp +nohexdump "@127.0.0.1" -p "$PORT" "$ZONE_NAME" "ixfr=$OLD_SERIAL" >/dev/null 2>&1
     i=$((i + 1))
   done
 ) &
@@ -158,7 +158,7 @@ for BREAK_CASE in compression-loop label-too-long tcp-length-overclaim \
         tcp-length-overclaim) EXTRA_FLAGS="--tcp" ;;
     esac
     echo "Running dag --break $BREAK_CASE"
-    ./dag example.com A @127.0.0.1 -p 10053 $EXTRA_FLAGS --break "$BREAK_CASE" >/dev/null 2>&1
+    ./dag example.com A @127.0.0.1 -p "$PORT" $EXTRA_FLAGS --break "$BREAK_CASE" >/dev/null 2>&1
 done
 
 sleep 2

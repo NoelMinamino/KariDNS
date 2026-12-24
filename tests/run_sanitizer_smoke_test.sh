@@ -22,8 +22,6 @@ CONF_FILE="tests/karidns-test.conf"
 # Absolute path on the server command line, so cleanup can find this instance
 # without touching other karidns processes on the host.
 SERVER_CONF="$(pwd)/$CONF_FILE"
-CTL_CONF="tests/karictl-test.conf"
-chmod 0600 "$CTL_CONF" 2>/dev/null || true
 ZONE_FILE="tests/zones/example.com.zone"
 ZONE_NAME="example.com"
 
@@ -46,6 +44,13 @@ FUZZ_SMOKE_SECONDS="${FUZZ_SMOKE_SECONDS:-5}" # Time limit per target (used if F
 
 # Every log and scratch file of this test goes to OUT (a directory under TMPDIR), never into the source tree (a test run as root would leave root-owned files there).
 OUT=$(mktemp -d "${TMPDIR:-/tmp}/kari_san_smoke.XXXXXX") || exit 1
+# (the server's configuration with a port and a control socket of this run)
+PORT=$(kari_port 0 10053)
+kari_test_conf "$CONF_FILE" "$OUT/server.conf" "$PORT" "$OUT/ctl.sock"
+kari_ctl_conf tests/karictl-test.conf "$OUT/karictl.conf" "$OUT/ctl.sock"
+chmod 755 "$OUT"; chmod 644 "$OUT/server.conf"
+SERVER_CONF="$OUT/server.conf"
+CTL_CONF="$OUT/karictl.conf"
 FAILED=0
 log_fail() { echo "  -> FAIL: $1"; FAILED=1; }
 log_ok()   { echo "  -> OK: $1"; }
@@ -242,7 +247,7 @@ for variant in asan tsan; do
         cat "$logf"
         continue
     fi
-    ./dag-asan "$ZONE_NAME" A "@127.0.0.1" -p 10053 +short > "$OUT/tool_${variant}_a.log" 2>&1
+    ./dag-asan "$ZONE_NAME" A "@127.0.0.1" -p "$PORT" +short > "$OUT/tool_${variant}_a.log" 2>&1
     ./karictl-asan -f "$CTL_CONF" reload > "$OUT/tool_${variant}_reload.log" 2>&1
 
     # status/notify/retransfer/zonestatus のIPCコマンドも一通り実行しておく
@@ -273,15 +278,15 @@ for variant in asan tsan; do
         log_fail "$variant karictl retransfer (see $OUT/karictl_retransfer_${variant}.log)"
         show_log "$OUT/karictl_retransfer_${variant}.log"
     fi
-    ./dag-asan "$ZONE_NAME" AXFR "@127.0.0.1" -p 10053 +tcp +short > "$OUT/tool_${variant}_axfr.log" 2>&1 &
+    ./dag-asan "$ZONE_NAME" AXFR "@127.0.0.1" -p "$PORT" +tcp +short > "$OUT/tool_${variant}_axfr.log" 2>&1 &
     PID1=$!
-    ./dag-asan "$ZONE_NAME" TYPE65280 "@127.0.0.1" -p 10053 +short > "$OUT/tool_${variant}_type.log" 2>&1 &
+    ./dag-asan "$ZONE_NAME" TYPE65280 "@127.0.0.1" -p "$PORT" +short > "$OUT/tool_${variant}_type.log" 2>&1 &
     PID2=$!
-    ./dag-asan "network.$ZONE_NAME" APL "@127.0.0.1" -p 10053 +short > "$OUT/tool_${variant}_apl.log" 2>&1 &
+    ./dag-asan "network.$ZONE_NAME" APL "@127.0.0.1" -p "$PORT" +short > "$OUT/tool_${variant}_apl.log" 2>&1 &
     PID3=$!
-    ./dag-asan "office.$ZONE_NAME" LOC "@127.0.0.1" -p 10053 +short > "$OUT/tool_${variant}_loc.log" 2>&1 &
+    ./dag-asan "office.$ZONE_NAME" LOC "@127.0.0.1" -p "$PORT" +short > "$OUT/tool_${variant}_loc.log" 2>&1 &
     PID4=$!
-    ./dag-asan "$ZONE_NAME" AXFR "@127.0.0.1" -p 10053 -y transfer-key:dGVzdC1vbmx5LWR1bW15LWtleS1kby1ub3QtdXNl +tcp +short > "$OUT/tool_${variant}_tsig.log" 2>&1 &
+    ./dag-asan "$ZONE_NAME" AXFR "@127.0.0.1" -p "$PORT" -y transfer-key:dGVzdC1vbmx5LWR1bW15LWtleS1kby1ub3QtdXNl +tcp +short > "$OUT/tool_${variant}_tsig.log" 2>&1 &
     PID5=$!
     wait $PID1 $PID2 $PID3 $PID4 $PID5
     ./karictl-asan -f "$CTL_CONF" stop > "$OUT/tool_${variant}_stop.log" 2>&1

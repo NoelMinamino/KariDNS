@@ -62,7 +62,7 @@ QPIDS=""
 cleanup() {
     set +e
     for p in $QPIDS; do kill "$p" 2>/dev/null; done
-    for p in ${DIAG_PIDS:-} ${DIAG_DT:-}; do kill "$p" 2>/dev/null; done
+    for p in ${DIAG_PIDS:-} ${DIAG_DT:-} ${PAIRS_PIDS:-}; do kill "$p" 2>/dev/null; done
     [ -n "$SRV" ] && kari_kill_tree "$SRV"
     [ -n "${ARC_MAX0:-}" ] && sysctl vfs.zfs.arc.max="$ARC_MAX0" > /dev/null 2>&1      # (host_room lowered it: the host's value back)
     # (dtrace's modules stay loaded: on a busy FreeBSD 15.1 host `kldunload dtraceall` with no consumer panicked the kernel, a double fault in a call of
@@ -243,6 +243,67 @@ diag_dtrace_stop() {
     DIAG_DT=""
     echo "  dtrace: $(grep -c ' wait [0-9]* ms tid ' "$T/diag.dt" 2>/dev/null) waits of a server thread on a mutex over 50 ms"
 }
+# What a lost query needs to be explained from one CI log (none of it is gated):
+#   - which queries: tcpdump on the loopback, read by $T/pairs.pl as it goes: every query to the server with no answer after 1 s, when, its name, its source
+#     port and id, and when the answer came if one did (a query that is not in the capture never left the client);
+#   - where a packet can be lost below the server, before and after the fill: UDP's counters, the netisr queues (netstat -Q), their drops;
+#   - the server's drop counters and every counter of the ingest thread; its threads with their state, CPU time and wait channel are in the samples (they have no
+#     names: the one that runs through a fill is the ingest thread).
+net_counters() {
+    echo "-- netstat -s -p udp"; netstat -s -p udp 2>/dev/null
+    echo "-- net.inet.ip.intr_queue_drops"; sysctl -n net.inet.ip.intr_queue_drops 2>/dev/null
+    echo "-- netstat -Q"; netstat -Q 2>/dev/null
+}
+PAIRS_PIDS=""
+pairs_start() {
+    PAIRS_PIDS=""; PAIRS_ERR=""
+    rm -f "$T/pairs.out" "$T/pairs.err"
+    command -v tcpdump > /dev/null 2>&1 || { PAIRS_ERR="tcpdump is not installed"; return 0; }
+    cat > "$T/pairs.pl" <<'EOF'
+use strict; use warnings;
+my ($port, $t0) = @ARGV;
+my (%q, @bad, $nq, $na);
+sub rel { sprintf "%.3f", $_[0] - $t0 / 1000 }
+sub bad { push @bad, $_[0] if @bad < 200 }
+while (my $l = <STDIN>) {
+    if ($l =~ /^(\d+\.\d+) IP \S+\.(\d+) > \S+\.$port: (\d+)\S* (?:\[[^\]]*\] )?(\S+)\? (\S+)/) {
+        my ($ts, $sp, $id, $type, $name) = ($1, $2, $3, $4, $5);
+        my $k = "$sp $id"; $nq++;
+        bad("t=" . rel($q{$k}[0]) . " s $q{$k}[1] port $sp id $id: no answer (the id was used again)") if $q{$k} && $ts - $q{$k}[0] > 1;
+        $q{$k} = [$ts, "$name $type"];
+    } elsif ($l =~ /^(\d+\.\d+) IP \S+\.$port > \S+\.(\d+): (\d+)/) {
+        my ($ts, $k) = ($1, "$2 $3");
+        my $e = delete $q{$k} or next; $na++;
+        bad("t=" . rel($e->[0]) . " s $e->[1] port/id $k: answered after " . sprintf("%.0f", ($ts - $e->[0]) * 1000) . " ms") if $ts - $e->[0] > 1;
+    }
+}
+bad("t=" . rel($q{$_}[0]) . " s $q{$_}[1] port/id $_: no answer in the capture") for sort { $q{$a}[0] <=> $q{$b}[0] } keys %q;
+printf "%d queries and %d answers seen; %d without an answer within 1 s%s\n", $nq || 0, $na || 0, scalar @bad, @bad >= 200 ? " (the first 200)" : "";
+print "$_\n" for @bad;
+EOF
+    rm -f "$T/pairs.fifo"; mkfifo "$T/pairs.fifo" || return 0
+    perl "$T/pairs.pl" "$PA" "$T0" < "$T/pairs.fifo" > "$T/pairs.out" 2>&1 &
+    PAIRS_PIDS="$!"
+    tcpdump -p -i lo0 -n -l -tt -s 128 -T domain udp port "$PA" > "$T/pairs.fifo" 2> "$T/pairs.err" &
+    PAIRS_PIDS="$! $PAIRS_PIDS"
+}
+pairs_stop() {      # (the last queries have had their second: the loads have ended)
+    [ -n "$PAIRS_PIDS" ] || return 0
+    set -- $PAIRS_PIDS
+    sleep 1; kill -TERM "$1" 2>/dev/null; wait "$1" 2>/dev/null; rc=$?; wait "$2" 2>/dev/null
+    [ "$rc" = 0 ] || PAIRS_ERR="tcpdump ended with status $rc"      # (stopped by us it ends with 0)
+    PAIRS_PIDS=""
+}
+loss_report() {
+    # (tcpdump sees a packet of lo0 before the netisr queue, which drops what does not fit: a query with no answer in the capture, or one answered in it and
+    # lost by the client, with QDrops / intr_queue_drops grown in the same seconds (the samples) and no drop of the server, was lost by the host)
+    echo "  queries without an answer within 1 s (tcpdump on lo0):"
+    if [ -n "${PAIRS_ERR:-}" ]; then echo "    (no capture: $PAIRS_ERR)"; sed 's/^/    /' "$T/pairs.err" 2>/dev/null
+    elif [ -s "$T/pairs.out" ]; then sed 's/^/    /' "$T/pairs.out"; else echo "    (no capture)"; fi
+    grep -i 'packets' "$T/pairs.err" 2>/dev/null | sed 's/^/    tcpdump: /'
+    for w in before after; do echo "  the host's counters $w the fill:"; sed 's/^/    /' "$T/net.$w"; done
+    echo "  the ingest thread:"; $KA -t 5 store -k 2>/dev/null | grep -E '^store\.(ingest|zones|lookup|park)\.' | sed 's/^/    /'
+}
 diag_start() {
     rm -f "$T"/diag.*
     : > "$T/diag.samp"; : > "$T/diag.watch"
@@ -254,8 +315,10 @@ diag_start() {
                 v=$(echo "$st" | sed -n "s/^$k=//p" | head -1)
                 [ -n "$v" ] && line="$line ${k#store.}=$v"
             done
-            line="$line cp_time=$(sysctl -n kern.cp_time 2>/dev/null | tr ' ' ',') swap_in=$(sysctl -n vm.stats.vm.v_swappgsin 2>/dev/null) swap_out=$(sysctl -n vm.stats.vm.v_swappgsout 2>/dev/null) pdpages=$(sysctl -n vm.stats.vm.v_pdpages 2>/dev/null) free_pages=$(sysctl -n vm.stats.vm.v_free_count 2>/dev/null) free_reserved=$(sysctl -n vm.stats.vm.v_free_reserved 2>/dev/null) free_target=$(sysctl -n vm.stats.vm.v_free_target 2>/dev/null) active=$(sysctl -n vm.stats.vm.v_active_count 2>/dev/null) inactive=$(sysctl -n vm.stats.vm.v_inactive_count 2>/dev/null) wired=$(sysctl -n vm.stats.vm.v_wire_count 2>/dev/null) srv_rss_kb=$(ps -ax -o rss= -o command= 2>/dev/null | awk -v c="$T/a.conf" 'index($0, c) { s += $1 } END { print s + 0 }') pv_entries=$(sysctl -n vm.pmap.pv_entry_count 2>/dev/null) pv_pages=$(sysctl -n vm.pmap.pv_page_count 2>/dev/null) pc_tryfail=$(sysctl -n vm.pmap.pc_chunk_tryfail 2>/dev/null) load=$(sysctl -n vm.loadavg 2>/dev/null | tr -d '{}' | awk '{print $1}')"
+            line="$line cp_time=$(sysctl -n kern.cp_time 2>/dev/null | tr ' ' ',') swap_in=$(sysctl -n vm.stats.vm.v_swappgsin 2>/dev/null) swap_out=$(sysctl -n vm.stats.vm.v_swappgsout 2>/dev/null) pdpages=$(sysctl -n vm.stats.vm.v_pdpages 2>/dev/null) free_pages=$(sysctl -n vm.stats.vm.v_free_count 2>/dev/null) free_reserved=$(sysctl -n vm.stats.vm.v_free_reserved 2>/dev/null) free_target=$(sysctl -n vm.stats.vm.v_free_target 2>/dev/null) active=$(sysctl -n vm.stats.vm.v_active_count 2>/dev/null) inactive=$(sysctl -n vm.stats.vm.v_inactive_count 2>/dev/null) wired=$(sysctl -n vm.stats.vm.v_wire_count 2>/dev/null) ip_qdrops=$(sysctl -n net.inet.ip.intr_queue_drops 2>/dev/null) udp_full=$(netstat -s -p udp 2>/dev/null | awk '/full socket buffers/ { print $1 }') recv_q=$(netstat -an -p udp 2>/dev/null | awk -v a="127.0.0.1.$PA" '$4 == a { s += $2 } END { print s + 0 }') srv_rss_kb=$(ps -ax -o rss= -o command= 2>/dev/null | awk -v c="$T/a.conf" 'index($0, c) { s += $1 } END { print s + 0 }') pv_entries=$(sysctl -n vm.pmap.pv_entry_count 2>/dev/null) pv_pages=$(sysctl -n vm.pmap.pv_page_count 2>/dev/null) pc_tryfail=$(sysctl -n vm.pmap.pc_chunk_tryfail 2>/dev/null) load=$(sysctl -n vm.loadavg 2>/dev/null | tr -d '{}' | awk '{print $1}')"
             echo "$line" >> "$T/diag.samp"
+            p=$(pgrep -f "$T/a.conf" | tr '\n' ',')
+            [ -n "$p" ] && echo "t=$(( ($(now_ms) - T0) / 1000 )) threads (pid lwp state cputime %cpu wchan): $(ps -H -o pid= -o lwp= -o state= -o time= -o %cpu= -o wchan= -p "${p%,}" 2>/dev/null | awk '{ $1 = $1; printf "%s; ", $0 }')" >> "$T/diag.samp"
             sleep 2
         done
     ) &
@@ -431,6 +494,8 @@ fill_run() {   # fill_run LT [NAME SECS ENV]: a first fill with loader-threads L
         i=$((i + 1))
     done
     echo "  the first answer $FIRST ms after the start"
+    net_counters > "$T/net.before"
+    pairs_start
     diag_start
     QPIDS=""
     qloop known "$Q_KNOWN" 1 "$NZ" & QPIDS="$QPIDS $!"
@@ -447,6 +512,8 @@ fill_run() {   # fill_run LT [NAME SECS ENV]: a first fill with loader-threads L
     touch "$T/fill.over"
     for p in $QPIDS; do wait "$p" 2>/dev/null; done
     QPIDS=""
+    pairs_stop
+    net_counters > "$T/net.after"
     diag_stop
     LOSS_T=""
     sent=0; lost=0; sfail=0; bad=0; late=0
@@ -478,6 +545,7 @@ fill_run() {   # fill_run LT [NAME SECS ENV]: a first fill with loader-threads L
         echo "  $($KA dbstatus 2>/dev/null | grep -E '^(fetchq|lookup of names)' | sed 's/ hist=.*//')"
         echo "  store.lookup.rtt.p99_us=$(sf store.lookup.rtt.p99_us) store.cold.p99=$(sf store.cold.p99_us) journal_wait_slices=$(sf store.ingest.journal_wait_slices)"
         max_counters
+        loss_report
         diag_report $(for x in $LOSS_T; do echo "$x"; done | sort -nu)
         kari_log_tail "$T/a.log" 2>/dev/null || tail -20 "$T/a.log"
     fi
