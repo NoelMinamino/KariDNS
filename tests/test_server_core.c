@@ -12412,6 +12412,43 @@ static void test_server_core_rrl_slip_truncation_and_metrics(void) {
     printf("  -> RRL SLIP truncation & metrics passed.\n");
 }
 
+/* 0.8 A3: a server that listens with TLS only has sockets for its NOTIFYs all the same, and which of the sockets are listeners is known (a query that comes to one of the others is not answered) */
+static void test_notify_only_sockets(void) {
+    printf("[TEST] Server Core: the sockets for NOTIFY of a server that listens with TLS only...\n");
+    server_config_t cfg;
+    int fds[MAX_BIND_ADDRS];
+    bool wild[MAX_BIND_ADDRS];
+    router_src_t src[MAX_BIND_ADDRS];
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.listen_count = 1;
+    assert(open_notify_only_sockets(&cfg, 3, fds, wild, src) == 3 && open_notify_only_sockets(NULL, 3, fds, wild, src) == 3);
+    cfg.listen_count = 0;
+    /* a notify-source is behind the listeners in both modes: not a socket that takes queries */
+    static xfr_source_t xs;
+    xs.family = AF_INET;
+    xs.notify = true;
+    inet_pton(AF_INET, "127.0.0.1", xs.addr);
+    snprintf(xs.text, sizeof(xs.text), "127.0.0.1");
+    cfg.xfr_sources = &xs;
+    cfg.xfr_source_count = 1;
+    int listeners = -1;
+    assert(open_router_udp_sockets_given(&cfg, -1, &listeners, fds, wild, src) == 1 && listeners == 0);
+    close(fds[0]);
+    fds[0] = -1;                                                  /* (a listener that the caller has) */
+    assert(open_router_udp_sockets_given(&cfg, 1, &listeners, fds, wild, src) == 2 && listeners == 1);
+    close(fds[1]);
+    const int k = open_notify_only_sockets(&cfg, 3, fds, wild, src);
+    assert(k == 4 || k == 5);                                     /* (a host without IPv6) */
+    for (int i = 3; i < k; i++) {
+        struct sockaddr_storage ss;
+        socklen_t sl = sizeof(ss);
+        assert(getsockname(fds[i], (struct sockaddr *)&ss, &sl) == 0 && ss.ss_family == (i == 3 ? AF_INET : AF_INET6) && wild[i]);
+        assert(((struct sockaddr_in *)&ss)->sin_port != 0);       /* (at the same place in both kinds) */
+        close(fds[i]);
+    }
+    assert(open_notify_only_sockets(&cfg, MAX_BIND_ADDRS, fds, wild, src) == MAX_BIND_ADDRS);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     printf("=== Starting KariDNS Server Core Unit Tests ===\n");
@@ -12479,6 +12516,7 @@ int main(void) {
     test_control_restricted_keys();
     test_control_peer_admission();
     test_open_router_udp_sockets_and_buffers();
+    test_notify_only_sockets();
     test_udp_batch_drained();
     test_udp_ipc_from_recv();
     test_router_reply_fd_and_budget();

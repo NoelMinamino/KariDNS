@@ -6045,13 +6045,14 @@ static void udp_listen_src(const listen_addr_t *la, router_src_t *out) {
  * from that address); a socket bound to one address does not: out_src[i] keeps the address it was bound to (B3 phase 1: less work in the kernel and in the
  * router for every query).  The sockets that only send NOTIFY (an ephemeral port, no query ever comes in) have neither. */
 int open_router_udp_sockets(server_config_t *cfg, int out_fds[MAX_BIND_ADDRS], bool out_is_wildcard[MAX_BIND_ADDRS], router_src_t out_src[MAX_BIND_ADDRS]) {
-  return open_router_udp_sockets_given(cfg, -1, out_fds, out_is_wildcard, out_src);
+  int listeners;
+  return open_router_udp_sockets_given(cfg, -1, &listeners, out_fds, out_is_wildcard, out_src);
 }
 
 /* n_given < 0: the listen sockets are opened here (udp-receive frontend).  n_given >= 0 (udp-receive backend): out_fds[0 .. n_given) and their
  * out_is_wildcard / out_src are filled already (the router's send descriptors of the workers' sockets of each listen address), and only the NOTIFY
- * sockets are added behind them. */
-int open_router_udp_sockets_given(server_config_t *cfg, int n_given, int out_fds[MAX_BIND_ADDRS], bool out_is_wildcard[MAX_BIND_ADDRS], router_src_t out_src[MAX_BIND_ADDRS]) {
+ * sockets are added behind them.  *listeners: how many of the sockets, the first ones, are listeners; the others only send NOTIFYs and take the answers. */
+int open_router_udp_sockets_given(server_config_t *cfg, int n_given, int *listeners, int out_fds[MAX_BIND_ADDRS], bool out_is_wildcard[MAX_BIND_ADDRS], router_src_t out_src[MAX_BIND_ADDRS]) {
   int num_fds = n_given > 0 ? (n_given < MAX_BIND_ADDRS ? n_given : MAX_BIND_ADDRS) : 0;
   int opt = 1;
   int rcvbuf_size, sndbuf_size;
@@ -6069,6 +6070,7 @@ int open_router_udp_sockets_given(server_config_t *cfg, int n_given, int out_fds
     udp_listen_src(la, &out_src[num_fds]);
     out_fds[num_fds++] = udp_fd;
   }
+  *listeners = num_fds;
 
   // Pre-bind the NOTIFY source addresses of the configuration (notify-source, notify-source-v6, the `source` of also-notify lists: every
   // distinct address in cfg->xfr_sources with notify set, from options, views, zones and lists) that no listening socket has yet.
@@ -6124,6 +6126,33 @@ int open_router_udp_sockets_given(server_config_t *cfg, int n_given, int out_fds
     }
   }
   return num_fds;
+}
+
+/* A server with DNS-over-TLS listeners only has no UDP socket a NOTIFY could leave from (BIND sends it from a socket of its own too): one wildcard socket with an ephemeral
+ * port for each family, behind the n sockets there are.  Router 0 sends the NOTIFYs. */
+STATIC_TEST int open_notify_only_sockets(const server_config_t *cfg, int n, int out_fds[MAX_BIND_ADDRS], bool out_is_wildcard[MAX_BIND_ADDRS], router_src_t out_src[MAX_BIND_ADDRS]) {
+  if (!cfg || cfg->listen_count > 0) return n;
+  for (int f = 0; f < 2 && n < MAX_BIND_ADDRS; f++) {
+    listen_addr_t la;
+    struct sockaddr_storage ss;
+    const int opt = 1;
+    memset(&la, 0, sizeof(la));
+    la.family = f ? AF_INET6 : AF_INET;
+    la.wildcard = true;
+    const socklen_t sl = listen_addr_sockaddr(&la, &ss);
+    const int fd = socket(la.family, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    if (fd < 0) continue;                               /* (a family this host does not have) */
+    if (f) setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &opt, sizeof(opt));
+    if (bind(fd, (struct sockaddr *)&ss, sl) != 0) {
+      syslog(LOG_WARNING, "[Frontend] cannot make the %s socket for NOTIFY: %m", f ? "IPv6" : "IPv4");
+      close(fd);
+      continue;
+    }
+    out_is_wildcard[n] = true;
+    memset(&out_src[n], 0, sizeof(out_src[n]));
+    out_fds[n++] = fd;
+  }
+  return n;
 }
 
 /* The udp_ipc_t header of one datagram that recvmmsg() read from a UDP listener into the room behind the header (msg_name pointed at msg->client_addr):
@@ -6383,7 +6412,8 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
   bool tx_stuck[MAX_BIND_ADDRS];                       /* per socket index: used its send budget (router_send_clients()) */
   memset(tx_stuck, 0, sizeof(tx_stuck));
   router_src_t local_udp_src[MAX_BIND_ADDRS];
-  int local_num_udp_fds;
+  int local_num_udp_fds, listeners;                    /* with DNS over TLS: the sockets from index `listeners` on are for NOTIFYs and their answers.  A query that comes there is not answered, as with BIND's:
+                                                        * who listens with TLS only does not want to answer without it */
   /* udp-receive backend (B3 phase 2): the listen addresses are the workers' sockets, which the manager made; this router keeps the descriptors of the
    * workers whose replies come to it, plus those of one worker (router_id % workers) that stand for the listen addresses in local_udp_fds[0 .. count)
    * (the NOTIFY sockets, the pre-bind check), each limited to sending.  It never reads them and has no socket of its own in a listen address's
@@ -6408,10 +6438,12 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
       local_udp_is_wildcard[a] = g_be_udp_wild[a];
       local_udp_src[a] = g_be_udp_src[a];
     }
-    local_num_udp_fds = open_router_udp_sockets_given(cfg, be_count, local_udp_fds, local_udp_is_wildcard, local_udp_src);
+    local_num_udp_fds = open_router_udp_sockets_given(cfg, be_count, &listeners, local_udp_fds, local_udp_is_wildcard, local_udp_src);
   } else {
-    local_num_udp_fds = open_router_udp_sockets(cfg, local_udp_fds, local_udp_is_wildcard, local_udp_src);
+    local_num_udp_fds = open_router_udp_sockets_given(cfg, -1, &listeners, local_udp_fds, local_udp_is_wildcard, local_udp_src);
   }
+  if (router_id == 0) local_num_udp_fds = open_notify_only_sockets(cfg, local_num_udp_fds, local_udp_fds, local_udp_is_wildcard, local_udp_src);
+  if (cfg->tls_listen_count == 0) listeners = MAX_BIND_ADDRS;      /* (without DNS over TLS as ever: every socket is read alike) */
 
   // 特権破棄 (setgid / setuid)。非root起動で user/group が実行ユーザー自身を
   // 指している場合は降格不要としてそのまま続行する (resolve_run_identity 参照)。
@@ -6640,6 +6672,7 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
               ipcd_add(rx == UDP_RX_TRUNC ? IPCD_RRX_TRUNC : IPCD_RRX_SHORT, 1);
               continue;
             }
+            if (__builtin_expect((int)ud >= listeners, 0) && !(fctx->rx_buffers[k][sizeof(udp_ipc_t) + 2] & 0x80)) continue;      /* (QR 0: a query) */
             fctx->ipc_tx_iov[tx_count].iov_base = fctx->rx_buffers[k];
             fctx->ipc_tx_iov[tx_count].iov_len = sizeof(udp_ipc_t) + len;
             tx_count++;
@@ -7576,7 +7609,7 @@ STATIC_TEST bool preflight_listen_ports(server_config_t *cfg) {
     }
   }
   /* a configuration that selects no address (listen-on { none; } and the like) would start a server that answers nobody */
-  if (cfg->listen_count == 0) {
+  if (cfg->listen_count == 0 && cfg->tls_listen_count == 0) {
     syslog(LOG_ERR, "[Startup] (start.config) Refusing to start: listen-on and listen-on-v6 select no address to listen on");
     return false;
   }

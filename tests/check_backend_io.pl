@@ -92,6 +92,8 @@ my @allow = (
     ['src/server/core/dns_server_core.c', 'main', 'open', 5, 'start', 'the working directory, the directories of the PID file, the crash records and the control socket, the PID file'],
     ['src/server/core/dns_server_core.c', 'main', 'openat', 1, 'start', 'the PID file'],
     ['src/server/core/dns_server_core.c', 'main', 'socket', 1, 'start', 'the control socket'],
+    ['src/server/core/dns_server_core.c', 'open_notify_only_sockets', 'bind', 1, 'manager', 'router 0 of a server with TLS listeners only: the sockets its NOTIFYs leave from'],
+    ['src/server/core/dns_server_core.c', 'open_notify_only_sockets', 'socket', 1, 'manager', 'as bind()'],
     ['src/server/core/dns_server_core.c', 'open_router_udp_sockets_given', 'bind', 1, 'manager', 'a router\'s NOTIFY sockets'],
     ['src/server/core/dns_server_core.c', 'open_router_udp_sockets_given', 'socket', 1, 'manager', 'as bind()'],
     ['src/server/core/dns_server_core.c', 'preflight_listen_ports', 'bind', 1, 'start', 'can the addresses be bound?'],
