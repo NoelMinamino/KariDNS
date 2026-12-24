@@ -99,7 +99,8 @@ kill -HUP "$PID"; sleep 1.5
 ctrl_stop || fail "the server does not end"
 
 echo "== D"
-ctrl_conf 'restart-on-crash yes;'; ctrl_start || fail "no start: $(tail -4 "$W/s.log")"
+mkdir "$W/crash"; chown nobody "$W/crash"      # (the crash record goes there, not where the test was started)
+ctrl_conf "restart-on-crash yes; directory \"$W/crash\";"; ctrl_start || fail "no start: $(tail -4 "$W/s.log")"
 S=$(ctrl_pid karidns-ctrl)
 _b=$(for _m in $(pgrep -P "$PID"); do echo "$_m"; pgrep -P "$_m"; done | while read -r _p; do procstat -f "$_p" 2>/dev/null | grep -q 'ctl\.sock' && echo "$_p"; done | head -1)
 [ -n "$_b" ] && kill -SEGV "$_b" || fail "no Backend to kill"

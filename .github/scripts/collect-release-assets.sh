@@ -43,7 +43,7 @@ set -- "dag_${V}_amd64.deb" "dag_${V}_arm64.deb" "dag-$V-*.x86_64.rpm" "dag-$V-*
     "dag-$V-macos-arm64.tar.gz" "dag-$V-macos-arm64.dmg" "dag-$V-windows-x86_64.zip"
 for a in amd64 arm64; do set -- "$@" "karidns-tools_${V}_$a.deb" "karidns-webadmin_${V}_$a.deb"; done
 for r in 14 15; do
-    for p in karidns karidns-db karidns-sqlite3 karidns-postgresql karidns-signer karidns-webadmin karidns-tools; do set -- "$@" "$p-$V-FreeBSD-$r-amd64.pkg"; done
+    for p in karidns karidns-db karidns-sqlite3 karidns-postgresql karidns-signer karidns-webadmin karidns-tools karidns-ctrl; do set -- "$@" "$p-$V-FreeBSD-$r-amd64.pkg"; done
 done
 : > "$TMP/listed"
 for k in "$@"; do

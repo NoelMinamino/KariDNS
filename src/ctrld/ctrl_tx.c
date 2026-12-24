@@ -142,6 +142,7 @@ static bool give_up_root(const tx_args_t *a) {
         { RLIMIT_CORE, 0, "RLIMIT_CORE" }, { RLIMIT_NPROC, 0, "RLIMIT_NPROC" }, { RLIMIT_FSIZE, 0, "RLIMIT_FSIZE" },
     };
     if (!empty_dir_ok()) return false;
+    (void)mono_us();                             /* on a virtual machine the first call opens /dev/pvclock, which is not there afterwards */
     if (chdir(EMPTY_DIR) != 0 || chroot(EMPTY_DIR) != 0 || chdir("/") != 0) return failed("chroot(" EMPTY_DIR ")");
     if (setgroups(1, &a->gid) != 0 || setgid(a->gid) != 0 || setuid(a->uid) != 0) return failed("the change of user");
     if (setuid(0) == 0 || seteuid(0) == 0 || geteuid() != a->uid || getuid() != a->uid || getegid() != a->gid || getgid() != a->gid) {

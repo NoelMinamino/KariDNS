@@ -271,7 +271,6 @@ static void a_start(void) {
 
 static void a_reload(void) {
   printf("[TEST] a reload: the Backend says a number, the manager reads the file\n");
-  g_ctrl_reload_fd = dup(g_ctrl_reload_fd);
   forget("serve"); forget("tx");
   conf("allow-from { 192.0.2.0/24; 198.51.100.1; };");
   ctrl_reload_say();
@@ -400,6 +399,8 @@ static void other_processes(void) {
   }
   /* the Backend closes its end: the manager does not turn round and round */
   close_fd(&g_ctrl_reload_fd);
+  turns(1200, NULL, NULL);
+  CHECK(S.req_fd == -1);
 }
 
 static void the_end(void) {
