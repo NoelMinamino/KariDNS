@@ -138,6 +138,12 @@ for h in "" --doh; do
         done
         # shellcheck disable=SC2086
         "$DAG" -r @127.0.0.1 $Q $t "$CA" "+tls-hostname$v" $H +notls-hostname www.example.test > "$W/out" 2> "$W/err"; rc=$?; refused hostname "+tls-hostname$v and a name after it"
+        # (a query before the option: it was sent)
+        # shellcheck disable=SC2086
+        "$DAG" -r @127.0.0.1 $Q $t www.example.test www2.example.test "+tls-hostname$v" > "$W/out" 2> "$W/err"; rc=$?; refused hostname "+tls-hostname$v after another query"
+        echo "@127.0.0.1 $t www.example.test www2.example.test +tls-hostname$v" > "$W/batch"
+        # shellcheck disable=SC2086
+        "$DAG" -r $Q -f "$W/batch" > "$W/out" 2> "$W/err"; rc=$?; refused hostname "+tls-hostname$v after another query in dag -f"
         echo "@127.0.0.1 $t $CA +tls-hostname$v www.example.test" > "$W/batch"
         # shellcheck disable=SC2086
         "$DAG" -r $Q -f "$W/batch" > "$W/out" 2> "$W/err"; rc=$?; refused hostname "+tls-hostname$v in dag -f"

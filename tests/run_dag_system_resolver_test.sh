@@ -122,6 +122,14 @@ EOP
         grep -q "$2" "$W/out" || fail "$1: no answer: $(tail -5 "$W/out")"
         grep -q '^UDP ns\.example\.net 1$' "$W/asked" && ! grep -v -q '^UDP ns\.example\.net \(1\|28\)$' "$W/asked" || fail "$1: the resolver was asked: $(tr '\n' ';' < "$W/asked")"
     }
+    # the same record types as dig: AI_ADDRCONFIG (a host without an IPv6 address asks for no AAAA)
+    if [ "$PROGS" = "dag dig" ]; then
+        for o in +trace "+trace -4" +nssearch "+nssearch -4"; do
+            # shellcheck disable=SC2086
+            { in_root dig @127.0.0.1 -p "$P" +tls $o example.test; mv "$W/asked" "$W/asked.dig"; in_root dag @127.0.0.1 -p "$P" +tls $o example.test; }
+            [ -s "$W/asked" ] && cmp -s "$W/asked" "$W/asked.dig" || fail "$o: dag asked the resolver $(tr '\n' ';' < "$W/asked") dig $(tr '\n' ';' < "$W/asked.dig")"
+        done
+    fi
     for prog in $PROGS; do
         for o in "-p $P +tls" "-p $P $V" "-p $PH +https" "-p $PH +https $V"; do
             # (dig speaks HTTP/2, the server here does not)

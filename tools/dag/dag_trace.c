@@ -26,16 +26,34 @@ static int shown_len(const char *name) {
     return (int)(len > 1 ? dns_name_len_no_root(name, len) : len);
 }
 
-/* The addresses of a host name from the system, as dig finds them (isc_getaddresses()): how many of them, at most cap, are in ips */
+/* Can this host use the family at all? (isc_net_probeipv4(), isc_net_probeipv6()) */
+static bool family_usable(int family) {
+    const int s = (int)socket(family, SOCK_DGRAM, 0);
+    if (s < 0) return false;
+    close(s);
+    return true;
+}
+
+/* The addresses of a host name from the system, as dig finds them (isc_getaddresses()): how many of them, at most cap, are in ips.  With neither -4 nor -6 the family that the host can
+ * use; when it can use both, AI_ADDRCONFIG: a host without an IPv6 address does not ask for AAAA, and does not wait for a resolver that is silent once more for it */
 static int system_addresses(const char *name, int family, char ips[][64], int cap) {
     char clean[256];
     snprintf(clean, sizeof(clean), "%.*s", shown_len(name), name);
     struct addrinfo hints, *res = NULL;
     memset(&hints, 0, sizeof(hints));
+    if (family == AF_UNSPEC && !family_usable(AF_INET6)) family = AF_INET;
+    else if (family == AF_UNSPEC && !family_usable(AF_INET)) family = AF_INET6;
     hints.ai_family = family;
-    hints.ai_socktype = SOCK_DGRAM;
-    int n = 0;
-    if (getaddrinfo(clean, NULL, &hints, &res) != 0) return 0;
+    hints.ai_socktype = SOCK_STREAM;
+#ifdef AI_ADDRCONFIG
+    if (family == AF_UNSPEC) hints.ai_flags = AI_ADDRCONFIG;
+#endif
+    int n = 0, rc = getaddrinfo(clean, NULL, &hints, &res);
+    if (rc == EAI_BADFLAGS && hints.ai_flags) {   /* (a system that has the flag and does not know it) */
+        hints.ai_flags = 0;
+        rc = getaddrinfo(clean, NULL, &hints, &res);
+    }
+    if (rc != 0) return 0;
     for (struct addrinfo *p = res; p && n < cap; p = p->ai_next) {
         if (p->ai_family == AF_INET) inet_ntop(AF_INET, &((struct sockaddr_in *)p->ai_addr)->sin_addr, ips[n++], 64);
         else if (p->ai_family == AF_INET6) inet_ntop(AF_INET6, &((struct sockaddr_in6 *)p->ai_addr)->sin6_addr, ips[n++], 64);

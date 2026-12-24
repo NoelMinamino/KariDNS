@@ -573,6 +573,7 @@ typedef struct axfr_state_s axfr_state_t;
 
 void print_response(const uint8_t *pkt, size_t pkt_len, axfr_state_t *axfr_state, const display_opts_t *dopt);
 const char *get_system_resolver(void);
+bool dag_tls_line_ok(int argc, char **argv);
 
 extern int g_server_count;
 server_result_t *alloc_result_row(void);

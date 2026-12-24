@@ -5961,6 +5961,20 @@ static int parse_query_arg(int argc, char **argv, int i, query_spec_t *spec) {
     return 1;
 }
 
+/* No query of a line goes out when one of its +tls-hostname, +tls-certfile or +tls-keyfile has no value, as in dig: the queries of a line are parsed one after the other, each after the one
+ * before it was sent.  The message is printed */
+bool dag_tls_line_ok(int argc, char **argv) {
+    for (int i = 1; i < argc; ) {
+        if (dag_tls_value_missing(argv[i])) {
+            fprintf(stderr, "Usage:  dag [@server] [-p port] [name] [type] [options]\n");
+            return false;
+        }
+        const int n = get_arg_consume_count(argc, argv, i);
+        i += n > 0 ? n : 1;
+    }
+    return true;
+}
+
 int parse_arg_slice(int start, int end, int argc, char **argv, query_spec_t *spec) {
     for (int i = start; i < end; ) {
         int rc = parse_query_arg_token(argc, argv, i, spec);
@@ -6382,6 +6396,7 @@ int main(int argc, char **argv) {
     /* dig's spelling of the +options (abbreviations, aliases, +short=1): the parser and the prescan below read the full name */
     free(g_dag_plus_pool);
     g_dag_plus_pool = dag_canon_plus_argv(argc, argv, get_arg_consume_count);
+    if (!dag_tls_line_ok(argc, argv)) return 1;
 
     query_spec_t global_spec;
     init_query_spec(&global_spec);

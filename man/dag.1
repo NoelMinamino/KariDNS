@@ -321,8 +321,10 @@ with a file that cannot be used, no query is sent, as in \fBdig\fR (exit status
 Specify the expected Server Name Indication (SNI) and hostname for TLS
 certificate verification. Without a name (\fB+tls\-hostname\fR,
 \fB+tls\-hostname=\fR) it is an error, as in \fBdig\fR: exit status 1 and no
-query (0.7.x took an empty name and then compared no name at all). The same
-holds for \fB+tls\-certfile=\fR and \fB+tls\-keyfile=\fR.
+query (0.7.x took an empty name and then compared no name at all), also when it
+comes after another query of the line. A name that begins with a dot
+(\fB.example.net\fR) matches every name below it (OpenSSL; \fBdig\fR does the
+same). The same holds for \fB+tls\-certfile=\fR and \fB+tls\-keyfile=\fR.
 .TP 8
 \fB+[no]https[=endpoint]\fR
 Use \fBDNS over HTTPS (DoH)\fR (RFC 8484) over TLS. Default port is 443; default
@@ -456,12 +458,14 @@ root \fBNS\fR response); when \fB@server\fR is authoritative-only (e.g. a root
 server address such as \fB@192.0.2.1\fR), they are resolved by the system, as
 BIND \fBdig\fR does (\fBgetaddrinfo()\fR: \fB/etc/hosts\fR and the resolver of
 \fB/etc/resolv.conf\fR, in plain DNS, without the options of the command line,
-\fB+tls\fR and \fB+https\fR included), and names that cannot be resolved are
-reported as \fB;; couldn't get address for '<name>'\fR. Specify \fB+glue\fR to
-restore the previous behavior of using in-bailiwick Glue records from the
-\fBADDITIONAL\fR section (falling back to resolver lookups only when no glue is
-present). Honors \fB+tcp\fR and automatically falls back to TCP when receiving
-truncated (\fBTC=1\fR) responses. Like BIND \fBdig\fR, \fB+trace\fR implies
+\fB+tls\fR and \fB+https\fR included; \fB+time\fR and \fB+timeout\fR do not
+apply to it either: how long it waits for a resolver that is silent is a setting
+of the system), and names that cannot be resolved are reported as \fB;; couldn't
+get address for '<name>'\fR. Specify \fB+glue\fR to restore the previous
+behavior of using in-bailiwick Glue records from the \fBADDITIONAL\fR section
+(falling back to resolver lookups only when no glue is present). Honors
+\fB+tcp\fR and automatically falls back to TCP when receiving truncated
+(\fBTC=1\fR) responses. Like BIND \fBdig\fR, \fB+trace\fR implies
 \fB+noadditional\fR, so the \fBADDITIONAL\fR section of each hop is not
 displayed; give \fB+additional\fR after \fB+trace\fR to show it
 again. \fB+trace\fR also implies \fB+dnssec\fR (every hop is sent with DO=1, so
@@ -1410,11 +1414,11 @@ options given on the command line (transport, display, EDNS, TSIG,
 \fB+[no]tcp\fR and \fB+[no]vc\fR, which \fBdig\fR 9.20 ignores on batch lines
 (the transport is the one given on the command line); the lines run in one
 process, so \fB+keepopen\fR keeps the TCP/TLS/HTTPS connection open across
-lines. A line with an invalid option is not sent and the next ones are
-(\fBdig\fR ends there). The first query prints the full banner, later lines only
-the \fB; <<>> dag <<>> ...\fR line. The exit status is that of the last line
-that failed (e.g. 9 when its servers could not be reached), 0 when all lines got
-an answer.
+lines. A line with an invalid option is not sent, or only the queries before
+that option, and the next lines are (\fBdig\fR ends there). The first query
+prints the full banner, later lines only the \fB; <<>> dag <<>> ...\fR line. The
+exit status is that of the last line that failed (e.g. 9 when its servers could
+not be reached), 0 when all lines got an answer.
 .PP
 .RS 2
 .nf
