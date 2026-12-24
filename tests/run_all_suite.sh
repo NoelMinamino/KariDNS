@@ -623,6 +623,7 @@ register_test "edns" "sh" "tests/run_response_header_test.sh" "RFC 1035 §4.1.1 
 register_test "rrl" "sh" "tests/run_rrl_window_test.sh" "RRL sliding window rate limit & SLIP truncated responses"
 register_test "rrl" "sh" "tests/run_rrl_view_test.sh" "rate-limit of a view (0.8): one client address in two views (by TSIG key): a flood in one does not limit the other, also after reloads; a view's own limits, and none"
 register_test "rrl" "sh" "tests/run_query_log_dropped_test.sh" "A query log and a response log that are too slow (stderr is a pipe that nobody reads for a while): lines written + reported as dropped = the queries answered, exactly, over UDP and TCP; the queries over query-log-max-qps are reported apart"
+register_test "rrl" "sh" "tests/run_query_log_flags_test.sh" "The flags of a query log line, as BIND 9.20 writes them (+E(0)STDCV): UDP, TCP, EDNS, DO, CD, RD, cookies, ECS, TSIG; the same queries to named 9.20 when it is there"
 register_test "rrl" "sh" "tests/run_query_log_rate_limit_test.sh" "Query log ring buffer rate limiting" "serial"   # fixed ports 10055/10056 and fixed log files in /tmp, qps timing
 register_test "rrl" "sh" "tests/run_glue_truncation_test.sh" "Additional section glue truncation & TC bit"
 

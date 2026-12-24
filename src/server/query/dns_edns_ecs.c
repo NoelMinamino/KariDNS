@@ -102,15 +102,16 @@ void edns_set_answer_cookie(const server_config_t *cfg, const char *client_ip, e
     }
 }
 
-server_cookie_status_t verify_server_cookie(const server_config_t *cfg, const char *client_ip,
+/* (inlined into both callers: the query path keeps a check without a test of say) */
+static inline __attribute__((always_inline)) server_cookie_status_t cookie_check(bool say, const server_config_t *cfg, const char *client_ip,
                                             const uint8_t client_cookie[8],
                                             const uint8_t *server_cookie, size_t server_cookie_len,
                                             uint32_t now) {
-    /* 0.7 M3: the debug 3 lines (security) say why a server cookie was taken or not: lengths, the age and the number of the secret that matched,
+    /* 0.7 M3: the debug 3 lines (security; say) tell why a server cookie was taken or not: lengths, the age and the number of the secret that matched,
      * never a cookie or a secret (logev_post(): one atomic load when no channel wants them) */
     if (!server_cookie || server_cookie_len != SERVER_COOKIE_LEN ||
         server_cookie[0] != SERVER_COOKIE_VERSION) {
-        logev_post(LOGC_SECURITY, 3, client_ip, 0, "[Cookie] server cookie not valid: %zu octets%s (RFC 9018: 16 octets, version 1)", server_cookie ? server_cookie_len : 0,
+        if (say) logev_post(LOGC_SECURITY, 3, client_ip, 0, "[Cookie] server cookie not valid: %zu octets%s (RFC 9018: 16 octets, version 1)", server_cookie ? server_cookie_len : 0,
                    server_cookie && server_cookie_len == SERVER_COOKIE_LEN ? ", another version" : "");
         return SERVER_COOKIE_INVALID;
     }
@@ -120,7 +121,7 @@ server_cookie_status_t verify_server_cookie(const server_config_t *cfg, const ch
                   ((uint32_t)server_cookie[6] << 8)  |  (uint32_t)server_cookie[7];
     int32_t age = (int32_t)(now - ts);          /* >0: cookie is `age` seconds old; <0: from the future */
     if (age > SERVER_COOKIE_VALID_PAST_SECS || age < -SERVER_COOKIE_VALID_FUTURE_SECS) {
-        logev_post(LOGC_SECURITY, 3, client_ip, 0, "[Cookie] server cookie not valid: its time stamp is %u s %s (RFC 9018 4.3)",
+        if (say) logev_post(LOGC_SECURITY, 3, client_ip, 0, "[Cookie] server cookie not valid: its time stamp is %u s %s (RFC 9018 4.3)",
                    age < 0 ? 0u - (uint32_t)age : (uint32_t)age,      /* (unsigned: -INT32_MIN has no int32_t) */
                    age < 0 ? "in the future" : "old");
         return SERVER_COOKIE_INVALID;
@@ -147,14 +148,22 @@ server_cookie_status_t verify_server_cookie(const server_config_t *cfg, const ch
         match = (const_time_memcmp(server_cookie + 8, expected, 8) == 0);
     }
     if (!match) {
-        logev_post(LOGC_SECURITY, 3, client_ip, 0, "[Cookie] server cookie not valid: no cookie-secret (of %d) made it for this client", cfg && cfg->cookie_secret_count > 0 ? cfg->cookie_secret_count : 1);
+        if (say) logev_post(LOGC_SECURITY, 3, client_ip, 0, "[Cookie] server cookie not valid: no cookie-secret (of %d) made it for this client", cfg && cfg->cookie_secret_count > 0 ? cfg->cookie_secret_count : 1);
         return SERVER_COOKIE_INVALID;
     }
-    logev_post(LOGC_SECURITY, 3, client_ip, 0, "[Cookie] server cookie valid: made %d s ago with cookie-secret #%d%s", age, which + 1,
+    if (say) logev_post(LOGC_SECURITY, 3, client_ip, 0, "[Cookie] server cookie valid: made %d s ago with cookie-secret #%d%s", age, which + 1,
                age > SERVER_COOKIE_REFRESH_SECS || old_secret ? ", a new one is sent" : "");
     /* The query engine echoes a valid cookie back unless a new one is due.  One made with an older secret is accepted (rollover, RFC 9018
      * section 5) but answered with a new cookie from the current secret, so that the client moves over before that secret is removed. */
     return (age > SERVER_COOKIE_REFRESH_SECS || old_secret) ? SERVER_COOKIE_VALID_REFRESH : SERVER_COOKIE_VALID;
+}
+
+server_cookie_status_t verify_server_cookie(const server_config_t *cfg, const char *client_ip, const uint8_t client_cookie[8], const uint8_t *server_cookie, size_t server_cookie_len, uint32_t now) {
+    return cookie_check(true, cfg, client_ip, client_cookie, server_cookie, server_cookie_len, now);
+}
+
+__attribute__((noinline)) bool server_cookie_valid(const server_config_t *cfg, const char *client_ip, const uint8_t client_cookie[8], const uint8_t *server_cookie, size_t server_cookie_len, uint32_t now) {
+    return cookie_check(false, cfg, client_ip, client_cookie, server_cookie, server_cookie_len, now) != SERVER_COOKIE_INVALID;
 }
 
 void add_ede(edns_info_t *edns, bool enabled, uint16_t code, const char *text) {

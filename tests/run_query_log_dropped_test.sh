@@ -30,6 +30,7 @@ ns1 IN A 192.0.2.1
 www IN A 192.0.2.10
 EOZ
 echo "www.example.test A" > "$W/q"
+Q=q     # the query file of load()
 
 # start CATEGORY OPTIONS: the lines of CATEGORY go to stderr -> a fifo -> $W/lines, once $W/go exists; everything else to $W/gen.log
 start() {
@@ -56,7 +57,7 @@ stop() { kill "$SRV"; wait "$SRV" 2>/dev/null; SRV=""; wait "$RD" 2>/dev/null; R
 # load ARGS: every query is answered (the client waits for the answers: nothing is lost on the loopback); adds to SENT
 SENT=0
 load() {
-    ./dnsqps -r -s 127.0.0.1 -p "$PORT" -d "$W/q" -T 1 --json "$@" > "$W/j" 2> "$W/e" || fail "dnsqps $*: $(cat "$W/e")"
+    ./dnsqps -r -s 127.0.0.1 -p "$PORT" -d "$W/$Q" -T 1 --json "$@" > "$W/j" 2> "$W/e" || fail "dnsqps $*: $(cat "$W/e")"
     s=$(sed -n 's/.*"sent":\([0-9]*\),"completed":\([0-9]*\).*/\1 \2/p' "$W/j")
     [ -n "$s" ] && [ "${s% *}" = "${s#* }" ] || fail "dnsqps $*: sent and answered: $s"
     SENT=$((SENT + ${s%% *}))
@@ -92,6 +93,18 @@ for cat in queries responses; do
     load -N 300 -q 4     # the log is not suspended any more: every one of these is in it
     written "$P" $((n + 300))
     [ "$(count "$P")" -eq $((n + 300)) ] || fail "$cat: after the overload $(($(count "$P") - n)) of 300 are in the log"
+    if [ "$cat" = queries ]; then      # queries of four kinds: each is in the log, with its own flags
+        k=0
+        for o in "+noedns|+" "+noedns +norecurse|-" "+dnssec|+E(0)D" "+tcp -c 2 +dnssec +cookie=0102030405060708|+E(0)TDK"; do
+            k=$((k + 1)); Q=q.$k; echo "www.kind$k.example.test A" > "$W/$Q"; n=$(count "$P")
+            # shellcheck disable=SC2086
+            load -N 200 -q 4 ${o%|*}
+            written "$P" $((n + 200))
+            a=$(grep -F "query: www.kind$k.example.test." "$W/lines" | grep -c " IN A $(printf '%s' "${o#*|}" | sed 's/+/[+]/g')\$")
+            [ "$a" -eq 200 ] || fail "$cat: ${o%|*}: $a of 200 lines have the flags ${o#*|}: $(grep "kind$k" "$W/lines" | tail -1)"
+        done
+        Q=q
+    fi
     stop                 # (the last number is said at the stop)
     L=$(count "$P"); X=$(sum "$D")
     if [ "$SENT" -ge 20901 ] && [ "$X" -ge 5000 ] && [ $((L + X)) -eq "$SENT" ]; then echo "ok: $cat: $SENT = $L lines + $X reported as dropped"

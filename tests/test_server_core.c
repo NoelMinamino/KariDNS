@@ -377,6 +377,60 @@ static void test_read_dns_tcp_message_deadline(void) {
 // ----------------------------------------------------------------------------
 bool qlog_rate_admit(time_t now, time_t *sec, uint32_t *count, uint32_t limit);
 void qlog_event_sink(void *vctx, int cat, int level, const char *client_ip, int client_port, const char *msg);
+/* requests as write_query_log() sees them: a header and the records after the question (question_end = 12: none is needed) */
+#define TQ(...) { (const uint8_t[]){ __VA_ARGS__ }, sizeof((const uint8_t[]){ __VA_ARGS__ }), 12, "192.0.2.55" }
+static const qlog_query_t tq_plain = TQ(0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0);
+static const qlog_query_t tq_edns = TQ(0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 0);
+static const qlog_query_t tq_do = TQ(0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 41, 4, 208, 0, 0, 0x80, 0, 0, 0);
+uint8_t qlog_request_flags(const qlog_query_t *q, time_t now, uint8_t *version);
+void qlog_flags_text(uint8_t f, uint8_t version, bool stream, char out[16]);
+
+static void test_query_log_flags(void) {
+    printf("[TEST] Server Core: the flags of a query log line (BIND 9.20 ns_client_log_flags())...\n");
+    #define OPT0 0, 0, 41, 4, 208, 0, 0, 0, 0
+    #define TSIG0 1, 'k', 0, 0, 250, 0, 255, 0, 0, 0, 0, 0, 2, 9, 9
+    const struct { qlog_query_t q; bool stream; const char *want; } c[] = {
+        { TQ(0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0), false, "+" }, { TQ(0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0), true, "-T" }, { TQ(0, 1, 1, 0x10, 0, 1, 0, 0, 0, 0, 0, 0), false, "+C" },
+        { TQ(0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1, OPT0, 0, 0), false, "+E(0)" }, { TQ(0, 1, 1, 0x10, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 41, 4, 208, 0, 255, 0x80, 0, 0, 0), true, "+E(255)TDC" },
+        { TQ(0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1, OPT0, 0, 16, 0, 3, 0, 0, 0, 10, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8), false, "+E(0)K" },               /* NSID, COOKIE */
+        { TQ(0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1, OPT0, 0, 11, 0, 10, 0, 7, 1, 2, 3, 4, 5, 6, 7), false, "+E(0)" },                                /* not the length of a cookie */
+        { TQ(0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1, OPT0, 0, 12, 0, 10, 0, 9, 1, 2, 3, 4, 5, 6, 7, 8), false, "+E(0)" },                             /* an option longer than the OPT */
+        { TQ(0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1, TSIG0), false, "+S" }, { TQ(0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 2, OPT0, 0, 0, TSIG0), true, "+E(0)ST" },
+        { TQ(0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 0xC0, 12, 0, 6, 0, 1, 0, 0, 0, 0, 0, 1, 7, OPT0, 0, 0), true, "-E(0)T" },                        /* IXFR: a SOA in the authority section */
+        { TQ(0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1, OPT0, 0, 5), false, "+" }, { TQ(0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 41), false, "+" },     /* cut */
+        { TQ(0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 5, 'a'), false, "+" }, { TQ(0, 1, 1), false, "-" }, { TQ(0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 9), false, "+" } };
+    for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        uint8_t v, *heap = malloc(c[i].q.len);                          /* (its own size: ASan sees a read past the end) */
+        assert(heap);
+        memcpy(heap, c[i].q.msg, c[i].q.len);
+        qlog_query_t q = c[i].q;
+        q.msg = heap;
+        char t[16];
+        uint8_t f = qlog_request_flags(&q, time(NULL), &v);
+        qlog_flags_text(f, v, c[i].stream, t);
+        if (strcmp(t, c[i].want)) printf("case %zu: '%s', '%s' expected\n", i, t, c[i].want);
+        assert(strcmp(t, c[i].want) == 0);
+        free(heap);
+    }
+    /* a server cookie of this server: V; the same for another client, or changed: K */
+    uint8_t m[12 + 11 + 28] = { 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1, OPT0, 0, 28, 0, 10, 0, 24, 1, 2, 3, 4, 5, 6, 7, 8 }, v;
+    const time_t now = time(NULL);
+    assert(generate_server_cookie(NULL, "192.0.2.55", m + 27, m + 35, (uint32_t)now));
+    qlog_query_t q = { m, sizeof(m), 12, "192.0.2.55" };
+    char t[16];
+    qlog_flags_text(qlog_request_flags(&q, now, &v), v, false, t);
+    assert(strcmp(t, "+E(0)V") == 0);
+    q.client_ip = "192.0.2.56";
+    qlog_flags_text(qlog_request_flags(&q, now, &v), v, false, t);
+    assert(strcmp(t, "+E(0)K") == 0);
+    q.client_ip = NULL;
+    qlog_flags_text(qlog_request_flags(&q, now, &v), v, false, t);
+    assert(strcmp(t, "+E(0)K") == 0);
+    #undef OPT0
+    #undef TSIG0
+    printf("  -> passed.\n");
+}
+
 static void test_query_log_max_qps_and_circuit_breaker(void) {
     printf("[TEST] Server Core: get_effective_query_log_max_qps & write_query_log...\n");
 
@@ -452,7 +506,7 @@ static void test_query_log_max_qps_and_circuit_breaker(void) {
 
     // Write events up to 50% capacity (8 events)
     for (int i = 0; i < 8; i++) {
-        write_query_log(&worker, &cli_sin, sizeof(cli_sin), "example.com.", 1, 1, false, false, IPPROTO_UDP, 50000);
+        write_query_log(&worker, &cli_sin, sizeof(cli_sin), "example.com.", 1, 1, &tq_plain, IPPROTO_UDP, 50000);
     }
     assert(atomic_load_explicit(&worker.qlog_ring.head, memory_order_relaxed) == 8);
     assert(!atomic_load_explicit(&g_qlog_circuit_broken, memory_order_relaxed));
@@ -464,7 +518,7 @@ static void test_query_log_max_qps_and_circuit_breaker(void) {
 
     // Push more until buffer >= 80% (>= 13 events) -> trip circuit breaker
     for (int i = 0; i < 10; i++) {
-        write_query_log(&worker, &cli_sin, sizeof(cli_sin), "trip.example.", 1, 1, false, false, IPPROTO_UDP, 50000);
+        write_query_log(&worker, &cli_sin, sizeof(cli_sin), "trip.example.", 1, 1, &tq_plain, IPPROTO_UDP, 50000);
     }
     assert(atomic_load_explicit(&g_qlog_circuit_broken, memory_order_relaxed) == true);
     /* 12 of the 18 are in the ring; the one that opened the breaker and the five after it are counted, each once */
@@ -473,7 +527,7 @@ static void test_query_log_max_qps_and_circuit_breaker(void) {
 
     // Once broken, subsequent calls must skip immediately
     uint32_t head_before = atomic_load_explicit(&worker.qlog_ring.head, memory_order_relaxed);
-    write_query_log(&worker, &cli_sin, sizeof(cli_sin), "skipped.example.", 1, 1, false, false, IPPROTO_UDP, 50000);
+    write_query_log(&worker, &cli_sin, sizeof(cli_sin), "skipped.example.", 1, 1, &tq_plain, IPPROTO_UDP, 50000);
     assert(atomic_load_explicit(&worker.qlog_ring.head, memory_order_relaxed) == head_before);
 
     // 0.7 (K-11): a debug flood never suspends the query log.  The events and debug lines go to the worker's event ring; however many come, the query
@@ -497,7 +551,7 @@ static void test_query_log_max_qps_and_circuit_breaker(void) {
     assert(atomic_load_explicit(&worker.ev_ring.head, memory_order_relaxed) == 16);                /* 8 warnings found room */
     assert(atomic_load_explicit(&worker.ev_ring.ev_dropped, memory_order_relaxed) == 996);
     for (int i = 0; i < 8; i++)
-        write_query_log(&worker, &cli_sin, sizeof(cli_sin), "after.flood.example.", 1, 1, false, false, IPPROTO_UDP, 50000);
+        write_query_log(&worker, &cli_sin, sizeof(cli_sin), "after.flood.example.", 1, 1, &tq_plain, IPPROTO_UDP, 50000);
     assert(atomic_load_explicit(&worker.qlog_ring.head, memory_order_relaxed) == 8);
     assert(!atomic_load_explicit(&g_qlog_circuit_broken, memory_order_relaxed));
     assert(strcmp(worker.qlog_ring.events[7].qname, "after.flood.example.") == 0 && worker.qlog_ring.events[7].kind == QLOG_KIND_QUERY);
@@ -1473,10 +1527,10 @@ static void test_query_logger_thread_func(void) {
     inet_pton(AF_INET6, "2001:db8::99", &sin6.sin6_addr);
 
     // Enqueue queries: IPv4 and IPv6, various classes and types
-    write_query_log(&worker, &sin4, sizeof(sin4), "q1.example.com.", 1, 1, true, true, IPPROTO_UDP, 50000);
-    write_query_log(&worker, &sin6, sizeof(sin6), "q2.example.com.", 255, 28, true, false, IPPROTO_TCP, 50000);
-    write_query_log(&worker, &sin4, sizeof(sin4), "q3.example.com.", 3, 16, false, false, IPPROTO_UDP, 50000);
-    write_query_log(&worker, &sin6, sizeof(sin6), "q4.example.com.", 99, 65000, false, false, IPPROTO_UDP, 50000);
+    write_query_log(&worker, &sin4, sizeof(sin4), "q1.example.com.", 1, 1, &tq_do, IPPROTO_UDP, 50000);
+    write_query_log(&worker, &sin6, sizeof(sin6), "q2.example.com.", 255, 28, &tq_edns, IPPROTO_TCP, 50000);
+    write_query_log(&worker, &sin4, sizeof(sin4), "q3.example.com.", 3, 16, &tq_plain, IPPROTO_UDP, 50000);
+    write_query_log(&worker, &sin6, sizeof(sin6), "q4.example.com.", 99, 65000, &tq_plain, IPPROTO_UDP, 50000);
 
     // Test circuit breaker auto-recovery
     atomic_store_explicit(&g_qlog_circuit_broken, true, memory_order_relaxed);
@@ -1503,7 +1557,7 @@ static void test_query_logger_thread_func(void) {
     assert(stat(log_path, &st) == 0);
     assert(st.st_size > 0);
     assert(test_file_has(log_path, " queries: info: client 192.0.2.55#5300 (q1.example.com.): query: q1.example.com. IN A +E(0)D\n"));
-    assert(test_file_has(log_path, " queries: info: client 2001:db8::99#5301 (q2.example.com.): query: q2.example.com. ANY AAAA +E(0)K\n"));
+    assert(test_file_has(log_path, " queries: info: client 2001:db8::99#5301 (q2.example.com.): query: q2.example.com. ANY AAAA +E(0)T\n"));
     unlink(log_path);
 
     printf("  -> query_logger_thread_func passed.\n");
@@ -9012,14 +9066,14 @@ static void test_query_log_dropped_count(void) {
     #define SAID_OVER() test_file_sum(path, "[QueryLog] ", " queries not logged: over the limit")
     const unsigned long s0 = SAID(), v0 = SAID_OVER();
     struct sockaddr_in a = { .sin_family = AF_INET };
-    #define ASK(c, qps) do { if (!qlog_suspended((c), (qps))) write_query_log((c), &a, sizeof(a), "q.example.", 1, 1, false, false, IPPROTO_UDP, (qps)); } while (0)
+    #define ASK(c, qps) do { if (!qlog_suspended((c), (qps))) write_query_log((c), &a, sizeof(a), "q.example.", 1, 1, &tq_plain, IPPROTO_UDP, (qps)); } while (0)
     #define N(c, f) ((unsigned long)atomic_load(&(c)->qlog_ring.f))
 
     /* a ring runs full: 819 records, the 820th query opens the breaker, and the log is suspended for both workers */
     for (int i = 0; i < 5000; i++) ASK(&w[0], 100000000);
     assert(atomic_load(&g_qlog_circuit_broken) && N(&w[0], head) == 819 && N(&w[0], dropped_count) == 5000 - 819);
     for (int i = 0; i < 700; i++) ASK(&w[1], 100000000);
-    for (int i = 0; i < 300; i++) write_query_log(&w[1], &a, sizeof(a), "q.example.", 1, 1, false, false, IPPROTO_TCP, 100000000);   /* (a caller that did not ask first) */
+    for (int i = 0; i < 300; i++) write_query_log(&w[1], &a, sizeof(a), "q.example.", 1, 1, &tq_plain, IPPROTO_TCP, 100000000);   /* (a caller that did not ask first) */
     assert(N(&w[1], head) == 0 && N(&w[1], dropped_count) == 1000 && N(&w[0], over_limit) == 0 && N(&w[1], over_limit) == 0);
 
     /* suspended with a limit of 5 for each worker: what the limit would have left out is not a drop.  (Some seconds may begin meanwhile) */
@@ -9106,7 +9160,7 @@ static void test_query_log_dropped_without_runtime(void) {
     atomic_store(&g_worker_count, 1);
     atomic_store(&g_qlog_circuit_broken, false);
     struct sockaddr_in a = { .sin_family = AF_INET };
-    for (int i = 0; i < 37; i++) write_query_log(&w, &a, sizeof(a), "q.example.", 1, 1, false, false, IPPROTO_UDP, 100000000);
+    for (int i = 0; i < 37; i++) write_query_log(&w, &a, sizeof(a), "q.example.", 1, 1, &tq_plain, IPPROTO_UDP, 100000000);
     pthread_t lt;
     assert(pthread_create(&lt, NULL, query_logger_thread_func, NULL) == 0);
     for (int i = 0; i < 30000 && atomic_load(&w.qlog_ring.tail) != 37; i++) usleep(2000);   /* (60 s at most) */
@@ -12249,6 +12303,7 @@ int main(void) {
     test_tcp_client_tracking();
     test_read_dns_tcp_message_and_send();
     test_read_dns_tcp_message_deadline();
+    test_query_log_flags();
     test_query_log_max_qps_and_circuit_breaker();
     test_submit_response_log();
     test_log_write_rotated();

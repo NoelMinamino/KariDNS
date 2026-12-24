@@ -1417,7 +1417,7 @@ void *response_logger_thread_func(void *arg) {
 
                 // EDNSとRCODEの文字列化
                 char edns_str[16] = "";
-                if (entry->has_edns) snprintf(edns_str, sizeof(edns_str), "+E(0)%s", entry->dnssec_ok ? "D" : "K");
+                if (entry->has_edns) snprintf(edns_str, sizeof(edns_str), "+E(0)%s", entry->dnssec_ok ? "D" : "");   /* (no K: that is a cookie in BIND's lines) */
 
                 const char *rcode_strs[] = {"NOERROR", "FORMERR", "SERVFAIL", "NXDOMAIN", "NOTIMP", "REFUSED", "YXDOMAIN", "YXRRSET", "NXRRSET", "NOTAUTH", "NOTZONE"};
                 const char *rcode_str = (entry->rcode <= 10) ? rcode_strs[entry->rcode] : "UNKNOWN";
@@ -1528,11 +1528,59 @@ __attribute__((noinline, cold)) void qlog_count_skipped(worker_ctx_t *ctx, uint3
     qlog_bump(&ctx->qlog_ring.dropped_count);
 }
 
+/* The end of the owner name at p (a pointer ends it); 0: the message is cut */
+static size_t qlog_skip_name(const uint8_t *m, size_t n, size_t p) {
+    while (p < n && m[p]) {
+        if ((m[p] & 0xC0) == 0xC0) return p + 2 <= n ? p + 2 : 0;
+        p += 1u + m[p];
+    }
+    return p < n ? p + 1 : 0;
+}
+
+/* The flags of a query (QLOG_F_*) and its EDNS version: the header, and the OPT and TSIG records among the records after the question (a query has two or three; what comes after
+ * eight is not looked at).  Called for a line that goes into the ring only. */
+STATIC_TEST uint8_t qlog_request_flags(const qlog_query_t *q, time_t now, uint8_t *version) {
+    const uint8_t *m = q->msg;
+    const size_t n = q->len;
+    *version = 0;
+    if (!m || n < DNS_HEADER_SIZE) return 0;
+    uint8_t f = (uint8_t)((m[2] & 0x01 ? QLOG_F_RD : 0) | (m[3] & 0x10 ? QLOG_F_CD : 0));
+    const unsigned before = ((unsigned)m[6] << 8 | m[7]) + ((unsigned)m[8] << 8 | m[9]), all = before + ((unsigned)m[10] << 8 | m[11]);
+    size_t p = q->question_end;
+    for (unsigned i = 0; i < all && i < 8; i++) {
+        const bool root = p < n && m[p] == 0;
+        p = qlog_skip_name(m, n, p);
+        if (!p || p + 10 > n) break;
+        const unsigned type = (unsigned)m[p] << 8 | m[p + 1];
+        const size_t rd = p + 10, end = rd + ((size_t)m[p + 8] << 8 | m[p + 9]);
+        if (end > n) break;
+        if (i >= before && type == 250) f |= QLOG_F_TSIG;
+        if (i >= before && type == 41 && root && !(f & QLOG_F_EDNS)) {
+            f |= (uint8_t)(QLOG_F_EDNS | (m[p + 6] & 0x80 ? QLOG_F_DO : 0));
+            *version = m[p + 5];
+            for (size_t o = rd; o + 4 <= end; ) {
+                const unsigned code = (unsigned)m[o] << 8 | m[o + 1];
+                const size_t len = (size_t)m[o + 2] << 8 | m[o + 3];
+                o += 4;
+                if (o + len > end) break;
+                if (code == 10 && (len == 8 || (len >= 16 && len <= 40))) {   /* RFC 7873 section 4 */
+                    f |= QLOG_F_COOKIE;
+                    /* (RFC 9018: SipHash of a few octets; the query engine makes the same check for the answer.  The caller is in a read section) */
+                    if (len > 8 && q->client_ip && server_cookie_valid(acquire_config_snapshot(), q->client_ip, m + o, m + o + 8, len - 8, (uint32_t)now)) f |= QLOG_F_COOKIE_OK;
+                }
+                o += len;
+            }
+        }
+        p = end;
+    }
+    return f;
+}
+
 void write_query_log(worker_ctx_t *ctx,
                                    const void *client_addr,
                                    socklen_t addr_len,
                                    const char *qname, uint16_t qclass, uint16_t qtype,
-                                   bool has_edns, bool dnssec_ok, uint8_t protocol,
+                                   const qlog_query_t *q, uint8_t protocol,
                                    uint32_t max_qps) {
     if (!ctx) return;
 
@@ -1587,11 +1635,8 @@ void write_query_log(worker_ctx_t *ctx,
     ev->addr_len = addr_len;
     ev->qtype = qtype;
     ev->qclass = qclass;
-    ev->rcode = 0;
-    ev->flags = 0;
+    ev->flags = qlog_request_flags(q, now_sec, &ev->edns_version);
     ev->protocol = protocol;
-    ev->has_edns = has_edns;
-    ev->dnssec_ok = dnssec_ok;
     ev->kind = QLOG_KIND_QUERY;
 
     if (qname) {
@@ -1651,6 +1696,19 @@ STATIC_TEST void qlog_report_dropped(bool over_too) {
     const uint64_t over0 = atomic_exchange_explicit(&g_qlog_over_said, over, memory_order_relaxed);
     if (over > over0)
         syslog(LOG_INFO, "[QueryLog] %" PRIu64 " queries not logged: over the limit of lines per second, of which each of the %d worker threads has an equal share (query-log-max-qps, max-qps of a channel)", over - over0, num_workers);
+}
+
+/* the flags field of a query log line, letter by letter that of BIND 9.20 ns_client_log_flags(): "+E(0)STDCV" */
+STATIC_TEST void qlog_flags_text(uint8_t f, uint8_t version, bool stream, char out[16]) {
+    char *p = out;
+    *p++ = f & QLOG_F_RD ? '+' : '-';
+    if (f & QLOG_F_EDNS) p += snprintf(p, 8, "E(%u)", version);
+    if (f & QLOG_F_TSIG) *p++ = 'S';
+    if (stream) *p++ = 'T';
+    if (f & QLOG_F_DO) *p++ = 'D';
+    if (f & QLOG_F_CD) *p++ = 'C';
+    if (f & QLOG_F_COOKIE) *p++ = f & QLOG_F_COOKIE_OK ? 'V' : 'K';
+    *p = '\0';
 }
 
 void *query_logger_thread_func(void *arg) {
@@ -1731,9 +1789,8 @@ void *query_logger_thread_func(void *arg) {
                     const char *type_str;
                     query_log_class_type(ev->qclass, ev->qtype, class_str, sizeof(class_str), type_buf, sizeof(type_buf), &type_str);
 
-                    char edns_str[16] = "";
-                    if (ev->has_edns)
-                        snprintf(edns_str, sizeof(edns_str), "+E(0)%s", ev->dnssec_ok ? "D" : "K");
+                    char edns_str[16];
+                    qlog_flags_text(ev->flags, ev->edns_version, ev->protocol != IPPROTO_UDP, edns_str);
 
                     char safe_qname[512];
                     escape_qname_for_log(ev->qname, safe_qname, sizeof(safe_qname));
@@ -4178,7 +4235,7 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
             if (!w->woken) {                    /* (a request that comes back after it was parked was logged the first time) */
               if (qlog_enabled && !qlog_suspended(ctx, eff_max_qps)) {
                   write_query_log(ctx, client_addr, ipc_msg->addr_len,
-                                  qname, qclass, qtype, has_edns, dnssec_ok, IPPROTO_UDP, eff_max_qps);
+                                  qname, qclass, qtype, &(qlog_query_t){ req_buf, (size_t)payload_received, question_end, client_ip }, IPPROTO_UDP, eff_max_qps);
               }
               write_dnstap_event(ctx, 1 /*AUTH_QUERY*/, req_buf, payload_received, client_addr, ipc_msg->addr_len,
                                  ipc_msg->has_source_addr ? &ipc_msg->source_addr : NULL, ipc_msg->has_source_addr, IPPROTO_UDP);
@@ -5756,7 +5813,7 @@ process_tcp_client: ;
             atomic_fetch_add_explicit(&ctx->query_count, 1, memory_order_relaxed);
             if (qlog_enabled && !qlog_suspended(ctx, eff_max_qps)) {
                 write_query_log(ctx, &ctx_tcp->client_addr, ctx_tcp->client_len,
-                                qname, qclass, qtype, has_edns, dnssec_ok, IPPROTO_TCP, eff_max_qps);
+                                qname, qclass, qtype, &(qlog_query_t){ msg, msg_len, question_end, ctx_tcp->client_ip }, IPPROTO_TCP, eff_max_qps);
             }
             write_dnstap_event(ctx, 1 /*AUTH_QUERY*/, msg, msg_len, &ctx_tcp->client_addr, ctx_tcp->client_len,
                                ctx_tcp->has_server_addr ? &ctx_tcp->server_addr : NULL,
