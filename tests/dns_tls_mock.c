@@ -18,6 +18,7 @@
  *     --garbage-after N  after N answers something that is no TLS record is written
  *     --key-update N     after every N answers the keys are changed (RFC 8446 4.6.3), and the client is asked to change its own
  *     --dup              every answer is sent twice
+ *     --trace NAME       authoritative servers without recursion for dag +trace: a query for NS is answered with the name server NAME, one for A with 192.0.2.10, for SOA with an SOA
  *     --look-end         counts the connections whose client did not take the close_notify that answers its own (bad_ends): it reset the connection, or nothing acknowledged the
  *                        close within 0.2 s (FreeBSD sends a limited number of resets a second, then none)
  *     --never-close      a connection that the client has ended is neither answered with a close_notify nor closed
@@ -125,7 +126,7 @@ static int make_certs(const char *dir) {
 /* ---------------------------------------------------------------- what was seen, and how to behave */
 static atomic_ulong n_conns, n_active, n_full, n_resumed, n_failed, n_v12, n_v13, n_alpn_dot, n_alpn_none, n_sni_ok, n_sni_none, n_sni_other, n_queries, n_unpadded, n_badpad, n_noopt, n_multiopt,
     n_maxdepth, n_maxconn, n_notify, n_bad_ends;
-static struct { bool tls12, tls13, no_alpn, no_tickets, dribble, abrupt, dup, spout, look_end, never_close, doh; unsigned long stall, hold, big, close_after, cut_after, garbage_after, key_update; const char *cert; } o = { .cert = "server" };
+static struct { bool tls12, tls13, no_alpn, no_tickets, dribble, abrupt, dup, spout, look_end, never_close, doh; unsigned long stall, hold, big, close_after, cut_after, garbage_after, key_update; const char *cert, *trace; } o = { .cert = "server" };
 static SSL_CTX *g_ctx;
 static atomic_flag g_spouting = ATOMIC_FLAG_INIT;
 static volatile sig_atomic_t g_stop;
@@ -142,10 +143,12 @@ static void raise_to(atomic_ulong *m, unsigned long v) {
 static int alpn_cb(SSL *s, const unsigned char **out, unsigned char *outlen, const unsigned char *in, unsigned inlen, void *arg) {
     (void)s;
     (void)arg;
+    const char *want = o.doh ? "http/1.1" : "dot";
+    const size_t wl = strlen(want);
     for (unsigned i = 0; i < inlen; i += 1u + in[i])
-        if (in[i] == 3 && i + 4 <= inlen && !memcmp(in + i + 1, "dot", 3)) {
+        if (in[i] == wl && i + 1 + wl <= inlen && !memcmp(in + i + 1, want, wl)) {
             *out = in + i + 1;
-            *outlen = 3;
+            *outlen = (unsigned char)wl;
             return SSL_TLSEXT_ERR_OK;
         }
     return SSL_TLSEXT_ERR_ALERT_FATAL;
@@ -208,6 +211,32 @@ static size_t make_answer(const uint8_t *q, size_t qend, uint8_t *a) {
     a[5] = 0;
     memset(a + 8, 0, 6);
     size_t n = 2 + qend;
+    const unsigned type = (unsigned)(q[qend - 4] << 8 | q[qend - 3]);
+    if (o.trace && (type == 1 || type == 2 || type == 6)) {
+        uint8_t rd[300] = { 192, 0, 2, 10 };
+        size_t rl = 4;
+        if (type != 1) {
+            rl = 0;
+            for (const char *p = o.trace; *p; ) {   /* (one or more labels, no dot at the end) */
+                size_t l = strcspn(p, ".");
+                rd[rl++] = (uint8_t)l;
+                memcpy(rd + rl, p, l);
+                rl += l;
+                p += l + (p[l] == '.');
+            }
+            rd[rl++] = 0;
+        }
+        if (type == 6) { memset(rd + rl, 0, 21); rd[rl + 4] = 7; rl += 21; }   /* (RNAME ".", serial 7) */
+        const uint8_t rr[12] = { 0xC0, 12, 0, (uint8_t)type, 0, 1, 0, 0, 0, 60, (uint8_t)(rl >> 8), (uint8_t)rl };
+        memcpy(a + n, rr, sizeof rr);
+        memcpy(a + n + sizeof rr, rd, rl);
+        n += sizeof rr + rl;
+        a[4] |= 0x04;
+        a[9] = 1;
+        a[0] = (uint8_t)((n - 2) >> 8);
+        a[1] = (uint8_t)(n - 2);
+        return n;
+    }
     unsigned k = (unsigned)((o.big + 267) / 268);
     for (unsigned i = 0; i < k; i++) {
         static const uint8_t rr[13] = { 0xC0, 12, 0, 16, 0, 1, 0, 0, 0, 60, 1, 0, 255 };
@@ -470,6 +499,7 @@ int main(int argc, char **argv) {
     for (int i = 3; i < argc; i++) {
         size_t k = 0, n = sizeof opts / sizeof opts[0];
         if (!strcmp(argv[i], "--cert") && i + 1 < argc) { o.cert = argv[++i]; continue; }
+        if (!strcmp(argv[i], "--trace") && i + 1 < argc && strlen(argv[i + 1]) < 250) { o.trace = argv[++i]; continue; }
         while (k < n && strcmp(argv[i], opts[k].name)) k++;
         if (k == n || (opts[k].num && i + 1 >= argc)) { fprintf(stderr, "dns_tls_mock: bad option %s\n", argv[i]); return 2; }
         if (opts[k].flag) *opts[k].flag = true;
