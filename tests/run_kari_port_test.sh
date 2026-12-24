@@ -42,6 +42,25 @@ while [ $r -lt "$ROUNDS" ]; do
 done
 [ $bad = 0 ] && pass "$ROUNDS rounds of $N scripts started together: $N different windows in every round" || fail "$bad of $ROUNDS rounds without $N different windows"
 
+# a claim is read alike whatever the time zone and the language of who reads it (ps writes lstart= in them)
+rm -rf "$KARI_CLAIM_DIR"; d=$T/tz; mkdir "$d"; : > "$d/go"
+TZ=Asia/Tokyo LC_ALL=C sh "$T/one.sh" "$ROOT" "$d" 1 & first=$!
+i=0; while [ ! -s "$d/port.1" ] && [ $i -lt 200 ]; do sleep 0.1; i=$((i + 1)); done
+TZ=America/New_York LC_ALL=ja_JP.UTF-8 sh "$T/one.sh" "$ROOT" "$d" 2 2>/dev/null & second=$!
+i=0; while [ ! -s "$d/port.2" ] && [ $i -lt 200 ]; do sleep 0.1; i=$((i + 1)); done
+p1=$(cat "$d/port.1" 2>/dev/null); p2=$(cat "$d/port.2" 2>/dev/null)
+[ -n "$p1" ] && [ -n "$p2" ] && [ "$p1" != "$p2" ] && pass "two scripts with their own TZ and locale: two windows ($p1, $p2)" || fail "two scripts with their own TZ and locale: '$p1' and '$p2'"
+: > "$d/done"; wait $first; wait $second
+
+# no window to be had: said once a script, and the script's own ports
+once() {    # once CLAIM-DIR WORDS
+    out=$(KARI_CLAIM_DIR=$1 sh -c '. "$1/tests/lib_proc.sh"; echo "$(kari_port 0 4444) $(kari_port 1 4445)"' once "$ROOT" 2>&1)
+    [ "$(echo "$out" | grep -c "$2")" = 1 ] && [ "$(echo "$out" | wc -l | tr -d ' ')" = 2 ] && [ "$(echo "$out" | tail -1)" = "4444 4445" ] && pass "claim directory that $2: said once, the old ports" || fail "claim directory that $2: $out"
+}
+: > "$T/afile"; once "$T/afile" "is not a directory"
+mkdir "$T/real"; ln -s "$T/real" "$T/alink"; once "$T/alink" "is a symbolic link"
+if [ "$(id -u)" != 0 ]; then mkdir -m 555 "$T/ro"; once "$T/ro" "cannot be written"; chmod 755 "$T/ro"; fi
+
 # the claim of a script that was killed with -9 blocks nothing: with only dead claims on every window, one is had
 rm -rf "$KARI_CLAIM_DIR"; mkdir -m 1777 "$KARI_CLAIM_DIR"
 sleep 30 & gone=$!; kill -9 $gone; wait $gone 2>/dev/null

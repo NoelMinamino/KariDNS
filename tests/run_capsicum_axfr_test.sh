@@ -114,8 +114,7 @@ echo "\$INCLUDE capsicum_include_test/dir2/common.inc" > "$ZD/capsicum_include_t
 # root zoneに $INCLUDE dir1/common.inc を追記
 echo "\$INCLUDE capsicum_include_test/dir1/common.inc" >> "$ZD/example.com.zone"
 
-chmod 0600 tests/karictl-test.conf 2>/dev/null || true
-./karictl -f tests/karictl-test.conf reload example.com. || true
+./karictl -f "$T/karictl.conf" reload example.com. || true
 kari_wait_log "$LOG" 'Circular $INCLUDE detected' 15 || true
 
 # $LOG で "Circular $INCLUDE detected" を確認

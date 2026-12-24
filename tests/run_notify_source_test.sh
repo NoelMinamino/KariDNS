@@ -15,23 +15,23 @@ KARICTL="$ROOT/karictl"
     kari_make -C "$ROOT" karidns dag karictl
 }
 
-CONF="$DIR/notify_source_test.conf"
-ZONE="$DIR/zones/notify_source_test.zone"
-OUT_NOTIFY="$DIR/notify_received.log"
-TMP_DIR="/tmp/notify_source_test_$$"   # own directory for the control socket (a socket in /tmp itself is refused)
+# every file of the run in a directory of its own (two copies of the test in one tree used to read each other's configuration), and the control socket there
+TMP_DIR=$(mktemp -d "/tmp/notify_src.XXXXXX") || exit 1   # (/tmp: a socket path is short; a socket in /tmp itself is refused)
+chmod 755 "$TMP_DIR"
+CONF="$TMP_DIR/karidns.conf"
+ZONE="$TMP_DIR/notify_source_test.zone"
+OUT_NOTIFY="$TMP_DIR/notify_received.log"
+LOG="$TMP_DIR/server.log"
 CTL_CONF="$TMP_DIR/karictl.conf"
-
-mkdir -p "$DIR/zones"
-rm -rf "$TMP_DIR"
-mkdir -p "$TMP_DIR"
 
 # -----------------------------------------------------------------------------
 # FreeBSD / OS loopback alias configuration
 # FreeBSD defaults to having only 127.0.0.1 on lo0.
-# Testing notify-source with 127.0.0.2 ensures we verify that packets actually
+# Testing notify-source with another address ensures we verify that packets actually
 # originate from the explicit notify-source IP rather than the default 127.0.0.1.
 # -----------------------------------------------------------------------------
-TEST_SRC_IP="127.0.0.2"
+# The address is the script's own (from its port window): a shared one that this script added was taken away at its end under another run that had found it there.
+TEST_SRC_IP="127.1.$((PORT / 1000 % 256)).2"
 ALIAS_ADDED=0
 
 check_ip_available() {
@@ -52,7 +52,7 @@ if ! check_ip_available "$TEST_SRC_IP"; then
         fi
     else
         echo "[!] Non-root user: cannot add $TEST_SRC_IP alias via ifconfig."
-        echo "[!] Falling back to 127.0.0.1 for basic smoke test (run as root or add 127.0.0.2 alias for strict source IP verification)."
+        echo "[!] Falling back to 127.0.0.1 for basic smoke test (run as root or add the $TEST_SRC_IP alias for strict source IP verification)."
         TEST_SRC_IP="127.0.0.1"
     fi
 fi
@@ -95,7 +95,6 @@ EOF
 chmod 600 "$CTL_CONF"   # karictl refuses a karictl.conf with the secret that others can read
 
 # Start UDP Listener on 10054 using Perl to capture sender IP and packet details
-rm -f "$OUT_NOTIFY"
 perl -e '
 use strict;
 use warnings;
@@ -132,7 +131,7 @@ if ! kari_wait_log "$TMP_DIR/listener.ready" LISTENER_READY 10; then
 fi
 
 echo "[*] Starting KariDNS on port $PORT (notify-source: $TEST_SRC_IP)..."
-$BIN -f -c "$CONF" > "$DIR/server_notify.log" 2>&1 &
+$BIN -f -c "$CONF" > "$LOG" 2>&1 &
 SERVER_PID=$!
 
 cleanup() {
@@ -144,14 +143,13 @@ cleanup() {
         ifconfig lo0 inet "$TEST_SRC_IP" -alias 2>/dev/null || \
         ifconfig lo inet "$TEST_SRC_IP" -alias 2>/dev/null || true
     fi
-    rm -f "$CONF" "$ZONE" "$OUT_NOTIFY" "$DIR/server_notify.log"
     rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
 if ! kari_wait_answer "$DAG" "$PORT" notify.test. 30; then
     echo "[FAIL] the server did not answer notify.test SOA within 30 s"
-    cat "$DIR/server_notify.log"
+    cat "$LOG"
     exit 1
 fi
 
@@ -162,7 +160,7 @@ if ! $KARICTL -f "$CTL_CONF" notify notify.test > "$TMP_DIR/karictl.out" 2>&1; t
     echo "[FAIL] karictl notify failed:"
     cat "$TMP_DIR/karictl.out"
     ls -l "$TMP_DIR"
-    cat "$DIR/server_notify.log"
+    cat "$LOG"
     exit 1
 fi
 
@@ -175,7 +173,7 @@ done
 if [ ! -f "$OUT_NOTIFY" ] || [ ! -s "$OUT_NOTIFY" ]; then
     echo "[FAIL] No NOTIFY packet received by listener on 127.0.0.1:$NPORT"
     cat "$TMP_DIR/karictl.out" "$TMP_DIR/listener.err"
-    cat "$DIR/server_notify.log"
+    cat "$LOG"
     exit 1
 fi
 

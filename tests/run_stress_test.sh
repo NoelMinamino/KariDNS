@@ -19,8 +19,7 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/kari_stress.XXXXXX") || exit 1
 PORT=$(kari_port 0 10053)
 kari_private_zones "$(pwd)" "$T" "$PORT" || { echo "Error: cannot copy the zone files"; exit 1; }
 SERVER_CONF="$T/karidns.conf"
-CTL_CONF="tests/karictl-test.conf"
-chmod 0600 "$CTL_CONF" 2>/dev/null || true
+CTL_CONF="$T/karictl.conf"
 ZONE_FILE="$T/zones/example.com.zone"
 ZONE_NAME="example.com"
 

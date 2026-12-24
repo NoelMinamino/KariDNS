@@ -121,9 +121,10 @@ kari_port() {
 # same in a $(...) subshell); a child script claims a window of its own, so it never meets the ports of its parent.
 KARI_CLAIM_DIR=${KARI_CLAIM_DIR:-/tmp/kari-ports}
 
-# kari_started PID : the start time of a process that runs, digits only; nothing when it is gone (or a zombie).
+# kari_started PID : the start time of a process that runs, digits only; nothing when it is gone (or a zombie).  lstart= is written in the time zone and the language of
+# who asks: without the fixed ones a script with another TZ or locale reads the claim of a running one as a dead one's and takes its window.
 kari_started() {
-    ps -o stat= -o lstart= -p "$1" 2>/dev/null | awk '$1 !~ /^Z/ { $1 = ""; print }' | tr -cd '0-9'
+    LC_ALL=C TZ=UTC0 ps -o stat= -o lstart= -p "$1" 2>/dev/null | awk '$1 !~ /^Z/ { $1 = ""; print }' | tr -cd '0-9'
 }
 
 # kari_windows : the bases of the windows, one a line.  None overlaps the default windows of run_all_suite.sh (20000 to 56999); those outside the
@@ -174,7 +175,8 @@ kari_window() (
         [ -d "$e" ] && { b=${e##*/w}; echo "${b%%-*}"; exit 0; }
     done
     [ -d "$KARI_CLAIM_DIR" ] || (umask 0; mkdir -m 1777 "$KARI_CLAIM_DIR") 2>/dev/null
-    [ -d "$KARI_CLAIM_DIR" ] && [ ! -L "$KARI_CLAIM_DIR" ] || exit 1
+    # (a directory that cannot be written: no three rounds of waiting at every call)
+    [ -d "$KARI_CLAIM_DIR" ] && [ ! -L "$KARI_CLAIM_DIR" ] && [ -w "$KARI_CLAIM_DIR" ] || exit 1
     list=$(kari_windows)
     bound=" $(kari_bound_ports | awk '{ print int($1 / 1000) * 1000 }' | sort -u | tr '\n' ' ') "
     for round in 1 2 3; do
@@ -200,6 +202,20 @@ kari_window() (
     echo "kari_port: no free port window in $KARI_CLAIM_DIR; the script's own port is used" >&2
     exit 1
 )
+
+# kari_window_problem : why no window can be claimed on this host; nothing when one can.
+kari_window_problem() {
+    if [ -z "$(kari_started $$)" ]; then echo "ps -o lstart= does not work here"
+    elif [ -L "$KARI_CLAIM_DIR" ]; then echo "$KARI_CLAIM_DIR is a symbolic link"
+    elif [ -e "$KARI_CLAIM_DIR" ] && [ ! -d "$KARI_CLAIM_DIR" ]; then echo "$KARI_CLAIM_DIR is not a directory"
+    elif [ -d "$KARI_CLAIM_DIR" ] && [ ! -w "$KARI_CLAIM_DIR" ]; then echo "$KARI_CLAIM_DIR cannot be written"
+    fi
+}
+# Said once, when the script reads this file: kari_port runs in $(...), which keeps nothing.
+if [ -z "${KARI_PORT_BASE:-}" ]; then
+    _kwp=$(kari_window_problem)
+    [ -z "$_kwp" ] || echo "lib_proc.sh: $_kwp: no port window of its own for this script, its fixed ports are used" >&2
+fi
 
 # kari_wait_log LOG PATTERN SECONDS [COUNT] : wait until LOG has COUNT (default 1) lines matching PATTERN (grep basic regex), at
 # most SECONDS.  A LOG that does not exist yet has no line: grep -c prints nothing for it, so the count is taken as 0 (an empty
@@ -229,13 +245,17 @@ kari_test_conf() {
 # kari_private_zones ROOT DIR [PORT] : a private copy of the zone files for a test that edits them (a serial, an appended $INCLUDE): DIR/zones is a copy of ROOT/tests/zones (readable by every
 # user: the server runs as nobody) and DIR/karidns.conf is ROOT/tests/karidns-test.conf with the zone files of ./tests/zones/ read from there.  A test must never edit the tracked
 # files in the tree: run as root it leaves them root-owned (an edit that is put back by mv of a copy made by root) or changed (a test that was killed).  DIR is a directory under TMPDIR.
-# PORT replaces the port of the options block (tests/karidns-test.conf names 10053).
+# PORT replaces the port of the options block (tests/karidns-test.conf names 10053).  The control channel has the socket DIR/ctl.sock, not the default one, which one
+# server of a host has at a time; DIR/karictl.conf is the configuration of karictl for it.
 kari_private_zones() {
     mkdir -p "$2/zones" || return 1
     cp -R "$1/tests/zones/." "$2/zones/" || return 1
     chmod 755 "$2" "$2/zones" && chmod -R a+rX "$2/zones" || return 1
-    sed -e "s#\"[.]/tests/zones/#\"$2/zones/#" ${3:+-e "s/^\([[:space:]]*port[[:space:]][[:space:]]*\)10053;/\1$3;/"} "$1/tests/karidns-test.conf" > "$2/karidns.conf"
+    sed "s#\"[.]/tests/zones/#\"$2/zones/#" "$1/tests/karidns-test.conf" > "$2/karidns.tmp" || return 1
+    kari_test_conf "$2/karidns.tmp" "$2/karidns.conf" "${3:-10053}" "$2/ctl.sock" || return 1
+    rm -f "$2/karidns.tmp"
     chmod 644 "$2/karidns.conf"
+    kari_ctl_conf "$1/tests/karictl-test.conf" "$2/karictl.conf" "$2/ctl.sock"
 }
 
 # kari_ctl_conf SRC DST SOCKET : the karictl.conf SRC (tests/karictl-test.conf) with the `socket` of the test's server

@@ -26,8 +26,7 @@ PORT=$(kari_port 0 10053)
 kari_private_zones "$ROOT" "$T" "$PORT" || { echo "[FAIL] cannot copy the zone files"; exit 1; }
 CONF_FILE="$T/karidns.conf"
 SRV_LOG="$T/server_ixfr.log"
-CTL_CONF="$DIR/karictl-test.conf"
-chmod 0600 "$CTL_CONF" 2>/dev/null || true
+CTL_CONF="$T/karictl.conf"
 ZONE_FILE="$T/zones/example.com.zone"
 TEST_ZONE="$ZONE_FILE"
 

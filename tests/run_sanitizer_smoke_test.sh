@@ -22,8 +22,6 @@ CONF_FILE="tests/karidns-test.conf"
 # Absolute path on the server command line, so cleanup can find this instance
 # without touching other karidns processes on the host.
 SERVER_CONF="$(pwd)/$CONF_FILE"
-CTL_CONF="tests/karictl-test.conf"
-chmod 0600 "$CTL_CONF" 2>/dev/null || true
 ZONE_FILE="tests/zones/example.com.zone"
 ZONE_NAME="example.com"
 
@@ -46,11 +44,13 @@ FUZZ_SMOKE_SECONDS="${FUZZ_SMOKE_SECONDS:-5}" # Time limit per target (used if F
 
 # Every log and scratch file of this test goes to OUT (a directory under TMPDIR), never into the source tree (a test run as root would leave root-owned files there).
 OUT=$(mktemp -d "${TMPDIR:-/tmp}/kari_san_smoke.XXXXXX") || exit 1
-# (the server's configuration with a port of this run)
+# (the server's configuration with a port and a control socket of this run)
 PORT=$(kari_port 0 10053)
-sed "s/^\([[:space:]]*port[[:space:]]\{1,\}\)10053;/\1$PORT;/" "$CONF_FILE" > "$OUT/server.conf"
+kari_test_conf "$CONF_FILE" "$OUT/server.conf" "$PORT" "$OUT/ctl.sock"
+kari_ctl_conf tests/karictl-test.conf "$OUT/karictl.conf" "$OUT/ctl.sock"
 chmod 755 "$OUT"; chmod 644 "$OUT/server.conf"
 SERVER_CONF="$OUT/server.conf"
+CTL_CONF="$OUT/karictl.conf"
 FAILED=0
 log_fail() { echo "  -> FAIL: $1"; FAILED=1; }
 log_ok()   { echo "  -> OK: $1"; }
