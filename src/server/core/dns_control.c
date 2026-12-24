@@ -863,32 +863,29 @@ STATIC_TEST bool notify_zone_by_name(const char *view, const char *zone) {
 }
 
 /* The control thread's tick for a zone: a manual NOTIFY (karictl notify) that was asked for.  notify-delay (BIND 9.20 ARM): the delay between two sets of NOTIFY messages for a
- * zone; a request inside it waits.  The request is a mark of the entry, taken away only when the NOTIFYs are sent: memory-limit may take the zone out of memory at any moment and hands over the mark it finds
- * (notify_leaves_locked()).  The time is set by the send itself (notify_send_zone()): a zone that has nobody to tell does not wait. */
+ * zone; a request inside it waits.  The request is a mark of the entry until the NOTIFYs are sent: memory-limit may take the zone out of memory at any moment and then has the mark (dbreg_notify_claim(): one of
+ * the two gets it).  The time is set by the send itself (notify_send_zone()): a zone that has nobody to tell does not wait.  request: the zone comes out of a queue. */
 #ifdef KARIDNS_UNIT_TEST
-void (*ctl_test_notify_tick_hook)(void);                /* between the look at the request and what is done about it */
+void (*ctl_test_notify_tick_hook)(void);                /* after the look at the mark, before what is done about it */
 #endif
-STATIC_TEST void tick_manual_notify(zone_db_entry_t *entry, time_t now) {
-  if (!atomic_load_explicit(&entry->notify_now, memory_order_acquire)) return;
-  if (entry->source == ZONE_SRC_DB) {                   /* (it was out of memory since its last NOTIFY) */
-    const time_t at = dbreg_notify_take(zone_vname(entry), entry->domain);
-    zone_x_t *const nx = at > now ? zone_x_need(entry) : NULL;
-    if (nx && at > atomic_load_explicit(&nx->notify_next, memory_order_relaxed)) atomic_store_explicit(&nx->notify_next, at, memory_order_relaxed);
-  }
-#ifdef KARIDNS_UNIT_TEST
-  if (ctl_test_notify_tick_hook) ctl_test_notify_tick_hook();
-#endif
-  if (now < atomic_load_explicit(&zone_xr(entry)->notify_next, memory_order_relaxed)) {
-    atomic_fetch_add_explicit(&g_zone_notify_pending, 1, memory_order_release);
-    return;
-  }
-  if (!atomic_exchange_explicit(&entry->notify_now, false, memory_order_acq_rel)) return;       /* (the zone left memory just now: the table has the NOTIFY) */
+static void notify_entry(zone_db_entry_t *entry, time_t now, bool request) {
+  const dbreg_notify_claim_t c = dbreg_notify_claim(entry, now, request);
+  if (c == DBREG_NOTIFY_WAIT) atomic_fetch_add_explicit(&g_zone_notify_pending, 1, memory_order_release);
+  if (c != DBREG_NOTIFY_SEND) return;
   syslog(LOG_INFO, "[Control] Executing manual NOTIFY for %s", entry->domain);
   send_notify_to_all(entry);
 }
+STATIC_TEST void tick_manual_notify(zone_db_entry_t *entry, time_t now) {
+  if (!atomic_load_explicit(&entry->notify_now, memory_order_acquire)) return;
+#ifdef KARIDNS_UNIT_TEST
+  if (ctl_test_notify_tick_hook) ctl_test_notify_tick_hook();
+#endif
+  notify_entry(entry, now, false);
+}
 
 /* The NOTIFY of a zone that comes out of a queue.  In memory: as a request that its entry has, with notify-delay (and what the table of the zones out of memory knew of it).  Not in memory: from the apex its element
- * has (`store none`); a zone of the store from the apex that went with it (ap, sh: dbreg_notify_due()), which nothing has to be read for.  Without one the zone is brought in (notify_zone_by_name()). */
+ * has (`store none`), when it is that of the version; else from the apex and the settings that went with the NOTIFY (ap, sh: dbreg_notify_due()), which nothing has to be read for.  Without one the zone is brought
+ * in (notify_zone_by_name()). */
 static void notify_queued(const char *view, const char *zone, time_t now, zdir_apex_t *ap, zone_ext_shared_t *sh) {
   bool done = false;
   rcu_aux_read_lock();
@@ -896,11 +893,11 @@ static void notify_queued(const char *view, const char *zone, time_t now, zdir_a
   view_snapshot_t *v = snap ? snapshot_find_view(snap, view) : NULL;
   zref_t zr;
   if (v && zref_find_exact(v, zone, &zr)) {
+    const zdir_apex_t *ea = zr.el ? atomic_load_explicit(&((zdir_elem_t *)zr.el)->apex, memory_order_acquire) : NULL;
     if (zr.entry) {
-      atomic_store_explicit(&zr.entry->notify_now, true, memory_order_release);
-      tick_manual_notify(zr.entry, now);
+      notify_entry(zr.entry, now, true);
       done = true;
-    } else if (!zr.el && ap) {
+    } else if (ap && !(ea && ea->serial == zdir_serial(zr.el))) {
       union { zdir_elem_t z; uint8_t room[sizeof(zdir_elem_t) + 256]; } u;
       memset(&u, 0, sizeof(u));
       snprintf(u.z.name, sizeof(u.room) - offsetof(zdir_elem_t, name), "%s", zone);

@@ -49,10 +49,10 @@ cleanup() {
     rm -rf "$T"
 }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
-PORT=$(kari_port 0 $((20000 + $$ % 20000))); PORT2=$((PORT + 1))
+PORT=$(kari_port 0); PORT2=$((PORT + 1))
 SECRET="dGVzdC1zZWNyZXQtMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3"
-# the secondary's address: one of this run alone (two copies at once shared 127.0.0.2, and the first to end took it away from the other: "Can't assign requested address")
-SIP=127.53.$(($$ / 250 % 250 + 1)).$(($$ % 250 + 1))
+# the secondary's address: one of this run alone, from its port window (two copies at once shared 127.0.0.2, and the first to end took it away from the other: "Can't assign requested address")
+SIP=127.53.$((PORT / 1000 % 256)).2
 if ifconfig lo0 inet $SIP/32 alias 2>/dev/null; then ALIASES="$SIP"; else echo "SKIP: loopback alias $SIP cannot be made"; exit 0; fi
 mkdir "$T/db"
 DB="$T/db/z.db"

@@ -554,6 +554,7 @@ struct zone_x_s {
   char *rx_note;                                /* why part of the received settings is not in force (NULL or "" = all of it is); malloc, only when there is a note; under writer_lock, read by zone_rx_settings_status() */
   uint8_t xfr_ext_state;                        /* B8t-2: what the primary speaks (XFR_EXT_*, dns_axfr_ixfr.h); written by the transfer thread only */
   _Atomic(time_t) notify_next;                  /* notify-delay: the time before which the next set of NOTIFY messages for the zone is not sent (the control thread writes it; read when the zone leaves memory) */
+  bool notify_left;                             /* the zone was taken out of memory, and what its NOTIFY needs with it (dbreg_notify_claim(); under the lock of that table) */
   _Atomic(time_t) last_stale_log_time;
   /* 0.7 (secondary store D9): the `[Zone] (zone.expired) secondary-expired:` events of the control thread's tick (only it writes them): 0 not expired, 1 expired (the event was said), 2 the
    * secondary-stale-max limit was reached; exp_since is the deadline that passed.  xfr_refreshed: a refresh (transferred or up to date) ended since the start (the GC exemption of a
@@ -1769,7 +1770,8 @@ extern _Atomic int dbreg_test_commit_nomem;                        /* TEST ONLY:
 extern _Thread_local void (*dbreg_test_look_hook)(void);           /* TEST ONLY: the next look of this thread at the configuration (dbreg_config_shadows()) calls it once, after the look and before the registry lock is taken */
 extern void (*dbreg_test_store_fallback_hook)(const char *view, const char *name);   /* TEST ONLY: dbreg_commit() calls it, without the registry lock, after the store path said -2 (round 3 rcu-log#2) */
 extern void (*_Atomic dbreg_test_commit_window_hook)(int where, const char *view, const char *name);   /* TEST ONLY: the moments of dbreg_commit_store() in which a query may attach the zone */
-int dbreg_test_notify_ring_fill(int n);                            /* TEST ONLY: so many zones that no view has wait in the ring of the NOTIFYs */
+void dbreg_test_notify_ring_put(const char *view, const char *zone);   /* TEST ONLY: a zone in the ring of the NOTIFYs, in memory or not */
+extern _Atomic int dbreg_test_notify_noapex;                       /* TEST ONLY: the next this many apexes of zones that leave memory cannot be made */
 bool dbreg_test_queue_elem(const char *view, const char *name);   /* TEST ONLY (round 3 H3-1): the zone's element is queued for the heap index as a bug would queue it */
 uint64_t dbreg_test_queued_defers(void);                           /* TEST ONLY (round 3 H3-1): the drops of the store that found an element queued and left it to the queue */
 #endif
@@ -1886,14 +1888,15 @@ bool dbreg_apex_notify_ns_wanted(const char *view, const char *zone, const zone_
 bool dbreg_notify_pop(char *view, size_t vcap, char *zone, size_t zcap);
 void dbreg_notify_sweep(void);          /* the control thread, every tick: queue the zones whose NOTIFY did not fit in the ring (ZDIR_F_NOTIFY_DEFER) */
 void dbreg_notify_stats(uint64_t *queued, uint64_t *dropped);
-/* notify-delay of the zones that are not in memory (a table of a fixed size; the control thread).  _sent(): NOTIFYs were sent, the next ones not before `until`.  _hold(): a zone of the ring: true: its delay
- * is not over, the NOTIFY waits in the table.  _take(): the zone is in memory again and has a request: the time (0: none), which goes back into its entry.  _due(): the next NOTIFY whose time has come,
- * *cursor from 0; *ap, *sh: the apex and the settings it is sent from when the zone is not in memory (the caller frees the one and gives the reference of the other back), or NULL; without room (notify_wait_room())
- * only those that have them. */
+/* notify-delay of the zones that are not in memory (a table of a fixed size; the control thread).  _sent(): NOTIFYs were sent, the next ones not before `until`.  _hold(): a zone that is not in memory: true: its
+ * delay is not over, the NOTIFY waits in the table.  _claim(): a zone in memory: is a NOTIFY to be sent now?  _due(): the next NOTIFY whose time has come, *cursor from 0; *ap, *sh: the apex and the settings it
+ * is sent from when the zone is not in memory (the caller frees the one and gives the reference of the other back), or NULL; without room (notify_wait_room()) only those that have them.
+ * _peek(): the next zone of the ring, which stays there until dbreg_notify_pop(). */
+typedef enum { DBREG_NOTIFY_NONE = 0, DBREG_NOTIFY_WAIT, DBREG_NOTIFY_SEND } dbreg_notify_claim_t;
 bool dbreg_notify_peek(char *view, size_t vcap, char *zone, size_t zcap);
 void dbreg_notify_sent(const char *view, const char *zone, time_t until);
 bool dbreg_notify_hold(const char *view, const char *zone, time_t now);
-time_t dbreg_notify_take(const char *view, const char *zone);
+dbreg_notify_claim_t dbreg_notify_claim(zone_db_entry_t *e, time_t now, bool request);
 bool dbreg_notify_due(int *cursor, time_t now, bool room, char *view, size_t vcap, char *zone, size_t zcap, zdir_apex_t **ap, zone_ext_shared_t **sh);
 zone_ext_shared_t *dbreg_settings_ref(const char *view, const char *zone);
 int dbreg_summary_check(const char *view, const char *zone, int64_t source_id, uint32_t serial);

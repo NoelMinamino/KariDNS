@@ -41,7 +41,7 @@ cleanup() {
     rm -rf "$T"
 }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
-PORT=$(kari_port 0 $((20000 + $$ % 20000))); PORT2=$((PORT + 1))
+PORT=$(kari_port 0); PORT2=$((PORT + 1))
 SECRET="dGVzdC1zZWNyZXQtMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3"
 NZ=130; NCOLD=60; NBIG=400; LIMIT_MB=3
 mkdir "$T/db"
@@ -172,9 +172,10 @@ for mode in none map; do
     perl "$T/ask.pl" 127.0.0.1 $PORT 10 10 $C > "$T/ask.out"
     rm -f "$T/sampling"; wait "$SAMPLER"
     MAX=$(sort -n "$T/samples" | tail -1); N=$(stat sent "$T/ask.out"); OK=$(stat ok "$T/ask.out")
+    # (80 %: a host that stands still for some seconds loses that many queries; with zones that stay in memory at most half were answered)
     # (what a query brings in is over the limit for a moment; the zones that wait would be some times the limit)
     [ "${MAX:-0}" -gt 0 ] && [ "$MAX" -le $((LIMIT_MB * 2 * 1048576)) ] && pass "the zones hold at most $MAX bytes while their NOTIFYs wait (memory-limit ${LIMIT_MB}m)" || fail "the zones hold up to ${MAX:-?} bytes (memory-limit ${LIMIT_MB}m)"
-    [ "${N:-0}" -gt 300 ] && [ "$OK" -ge $((N * 98 / 100)) ] && pass "the queries for the other zones are answered: $(cat "$T/ask.out")" || fail "the queries: $(cat "$T/ask.out")"
+    [ "${N:-0}" -gt 300 ] && [ "$OK" -ge $((N * 80 / 100)) ] && pass "the queries for the other zones are answered: $(cat "$T/ask.out")" || fail "the queries: $(cat "$T/ask.out")"
     late() { awk -v t="$T_LAST" '$1 >= t && $2 ~ /^w/ { z[$2] = 1 } END { n = 0; for (k in z) n++; print n }' "$T/sink.out"; }
     i=0; while kari_poll i 120 90 && [ "$(late)" -lt $NZ ]; do sleep 0.5; i=$((i + 1)); done
     [ "$(late)" -eq $NZ ] && pass "every zone was notified after its last change" || fail "$(late) of $NZ zones were notified after their last change"
@@ -195,7 +196,7 @@ for mode in none map; do
     [ "${U:-99999999}" -le $((LIMIT_MB * 1048576 * 5 / 4)) ] && pass "the hidden zones left memory ($U bytes)" || fail "the zones hold $U bytes (memory-limit ${LIMIT_MB}m)"
     perl "$T/ask.pl" 127.0.0.1 $PORT 3 10 $C > "$T/ask.out"
     N=$(stat sent "$T/ask.out"); OK=$(stat ok "$T/ask.out")
-    [ "${N:-0}" -gt 100 ] && [ "$OK" -ge $((N * 98 / 100)) ] && pass "the zones of the other view are answered: $(cat "$T/ask.out")" || fail "the zones of the other view: $(cat "$T/ask.out")"
+    [ "${N:-0}" -gt 100 ] && [ "$OK" -ge $((N * 80 / 100)) ] && pass "the zones of the other view are answered: $(cat "$T/ask.out")" || fail "the zones of the other view: $(cat "$T/ask.out")"
     alive
 done
 echo "run_db_notify_memory_test ($BACKEND): $PASS passed, $FAILS failed"

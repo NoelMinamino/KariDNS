@@ -15304,7 +15304,7 @@ static void klater_cases(void) {
     const int64_t s = kc_new(zn, 1);
     const time_t t0 = time(NULL);
     int a = 0, last[8];
-    char v[KARIDNS_VIEW_NAME_MAX], z[256];
+    char z[256];
     (void)klater_due(t0 + 1000000, zn);
     notify_ring_empty();
     CHECK(attach_mem(zn, 10000));
@@ -15334,7 +15334,8 @@ static void klater_cases(void) {
     CHECK(evict_zone(zn));
     const time_t t1 = time(NULL);
     control_zone_notify_queue(t1);
-    CHECK(nt_take(last, 8) == 1 && dbreg_notify_hold("default", zn, t1) && dbreg_notify_take("default", zn) >= t1 + 5);
+    CHECK(nt_take(last, 8) == 1 && dbreg_notify_hold("default", zn, t1));
+    CHECK_MSG(klater_due(t1 + 4, zn) == 0 && klater_due(time(NULL) + 5, zn) == 1, "the next NOTIFY does not wait for the end of notify-delay");
     /* in memory again when the time comes: from the entry, and its mark goes too */
     CHECK(attach_mem(zn, 10000));
     klater_mark(zn, t0 + 5000);
@@ -15374,31 +15375,83 @@ static void klater_cases(void) {
     while (nt_take(last, 8) > 0) {}
     klater_tick(zn, time(NULL), true);
     CHECK_MSG(klater_due(time(NULL), zn) == 1, "the zone left memory in the middle of a tick, after the end of notify-delay: the NOTIFY went with it");
-    /* every place is taken by a time that no NOTIFY waits for: it gives way.  By a NOTIFY that waits: the next one is sent early, from the ring; the ring is full too: the zone stays for now */
-    for (int waits = 0; waits < 2; waits++) {
-        for (int i = 0; i < 2048; i++) {
-            snprintf(z, sizeof(z), "f%d.test.", i);
-            dbreg_notify_sent("default", z, t0 + 9000);
-            if (waits) CHECK(dbreg_notify_hold("default", z, t0));
-        }
-        CHECK(attach_mem(zn, 10000));
-        klater_mark(zn, t0 + 5000);
-        if (waits) {
-            log_count("wait for the end of notify-delay: the others are sent before it");
-            const int nf = dbreg_test_notify_ring_fill(100000);
-            CHECK(nf > 0 && !dbreg_test_evict("default", zn) && in_memory(zn));
-            notify_ring_empty();
-            CHECK_MSG(evict_zone(zn), "the ring has room again: the zone stays in memory");
-            CHECK_MSG(atomic_load(&g_log_lines) == 1, "%d line(s) that NOTIFYs are sent early (want 1)", atomic_load(&g_log_lines));
-            log_count(NULL);
-            int n = 0;
-            while (dbreg_notify_pop(v, sizeof(v), z, sizeof(z))) n += strcmp(z, zn) == 0;
-            CHECK(n == 1 && klater_due(t0 + 5000, zn) == 0);
-        } else {
-            CHECK(evict_zone(zn) && klater_due(t0 + 5000, zn) == 1);
-        }
+    /* the time of a zone moves back with each NOTIFY, never forward */
+    dbreg_notify_sent("default", zn, t0 + 3000);
+    dbreg_notify_sent("default", zn, t0 + 6000);
+    dbreg_notify_sent("default", zn, t0 + 4000);
+    CHECK(dbreg_notify_hold("default", zn, t0 + 5999) && klater_due(t0 + 5999, zn) == 0 && klater_due(t0 + 6000, zn) == 1);
+    /* a zone that is not in memory comes out of the ring before the end of notify-delay: it waits, and nothing is asked for */
+    CHECK(evict_zone(zn) || !in_memory(zn));
+    (void)klater_due(t0 + 1000000, zn);
+    while (nt_take(last, 8) > 0) {}
+    dbreg_notify_sent("default", zn, t0 + 5000);
+    dbreg_test_notify_ring_put("default", zn);
+    control_zone_notify_queue(t0 + 4999);
+    CHECK_MSG(nt_take(last, 8) == 0 && notify_wait_count(false) == waits0 && !in_memory(zn), "a zone out of memory changed again: its NOTIFY did not wait for the end of notify-delay");
+    CHECK(klater_due(t0 + 5000, zn) == 1);
+    /* the table is full.  Of times that no NOTIFY waits for: one gives way */
+    const char *const zl = "nwl.test.";
+    g_zone_ns = "www.nwl.test.";
+    const int64_t s2 = kc_new(zl, 3);
+    CHECK(attach_mem(zl, 10000) && evict_zone(zl));
+    (void)klater_due(t0 + 1000000, zl);
+    while (nt_take(last, 8) > 0) {}
+    for (int i = 0; i < 3072; i++) {
+        snprintf(z, sizeof(z), "f%d.test.", i);
+        dbreg_notify_sent("default", z, t0 + 9000);
     }
-    CHECK(klater_due(t0 + 1000000, zn) == 0 && dbreg_notify_take("default", "f7.test.") == 0);
+    CHECK(attach_mem(zn, 10000));
+    klater_mark(zn, t0 + 5000);
+    CHECK(evict_zone(zn) && klater_due(t0 + 5000, zn) == 1 && klater_due(t0 + 1000000, zn) == 0);
+    /* of NOTIFYs that wait: the one that is due first is sent now, without its zone, and the new one waits for its time */
+    CHECK(attach_mem(zl, 10000));
+    klater_mark(zl, t0 + 4000);
+    CHECK(evict_zone(zl));
+    for (int i = 0; i < 2047; i++) {
+        snprintf(z, sizeof(z), "f%d.test.", i);
+        dbreg_notify_sent("default", z, t0 + 9000);
+        CHECK(dbreg_notify_hold("default", z, t0));
+    }
+    control_zone_notify_queue(t0);
+    CHECK_MSG(nt_take(last, 8) == 0, "the table has room for the NOTIFYs that wait, and one was sent early");
+    log_count("the ones that are due first are sent before it");
+    CHECK(attach_mem(zn, 10000));
+    klater_mark(zn, t0 + 5000);
+    CHECK_MSG(evict_zone(zn), "a full table keeps a zone in memory");
+    control_zone_notify_queue(t0);
+    {
+        const int n = nt_take(last, 8);
+        CHECK_MSG(n == 1 && last[0] == 83 && !in_memory(zl) && notify_wait_count(false) == waits0, "one NOTIFY too many: %d sent, the first to 192.0.2.%d (want 1, of the zone that is due first: 192.0.2.83), in memory %d, %d wait for a zone",
+                  n, n > 0 ? last[0] : 0, in_memory(zl), notify_wait_count(false) - waits0);
+        CHECK_MSG(atomic_load(&g_log_lines) == 1, "%d line(s) that NOTIFYs are sent early (want 1)", atomic_load(&g_log_lines));
+        log_count(NULL);
+    }
+    /* no place at all: the zone stays until the next tick, which sends its NOTIFY from memory; the same when the apex cannot be made */
+    for (int noapex = 0; noapex < 2; noapex++) {
+        if (!noapex)
+            for (int i = 0; i < 3072; i++) {
+                snprintf(z, sizeof(z), "g%d.test.", i);
+                dbreg_notify_sent("default", z, t0 + 9000);
+                (void)dbreg_notify_hold("default", z, t0);
+            }
+        const char *const zo = noapex ? zn : zl;
+        CHECK(attach_mem(zo, 10000));
+        klater_mark(zo, t0 + 5000);
+        if (noapex) atomic_store(&dbreg_test_notify_noapex, 1000000);
+        for (int i = 0; i < 20; i++) {
+            zone_retire_process(true);
+            CHECK_MSG(!dbreg_test_evict("default", zo), "%s left memory with a NOTIFY that nobody can send", zo);
+            usleep(2000);
+        }
+        klater_tick(zo, time(NULL), false);
+        const int n = nt_take(last, 8);
+        CHECK_MSG(n == 1 && last[0] == (noapex ? 82 : 83), "%s: %d NOTIFY(s) at the next tick, the first to 192.0.2.%d", zo, n, n > 0 ? last[0] : 0);
+        CHECK_MSG(evict_zone(zo), "%s does not leave memory after its NOTIFY", zo);
+        atomic_store(&dbreg_test_notify_noapex, 0);
+        (void)klater_due(t0 + 1000000, zo);
+    }
+    CHECK(!dbreg_notify_hold("default", "f7.test.", 0) && klater_due(t0 + 1000000, zn) == 0);
+    kc_change(zl, s2, KDB_CH_DELETE, 0, 0, false);
     g_zone_ns = NULL;
     while (nt_take(last, 8) > 0) {}
     close(g_notify_ipc[0]);

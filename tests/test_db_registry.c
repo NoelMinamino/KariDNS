@@ -974,7 +974,7 @@ static void test_view_database_none(void) {
         usleep(1000);
     }
     CHECK(dbreg_lookup_entry("default", nm[1]) == NULL);
-    CHECK(dbreg_notify_take("default", nm[1]) == 0 && later_due(time(NULL) + 2000, "default", nm[1]) == 0);
+    CHECK(!dbreg_notify_hold("default", nm[1], 0) && later_due(time(NULL) + 2000, "default", nm[1]) == 0);
     (void)snapshot_apply_db_delta();
     CHECK(!name_in_snapshot("default", nm[1]));
     e[1] = NULL;                                                    /* (shown again without its data: it is read at the next query) */
