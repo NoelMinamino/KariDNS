@@ -5913,6 +5913,33 @@ static int sockopt_int(int fd, int level, int opt) {
     return v;
 }
 
+/* tcp_hold(): what is written while it is on leaves when it goes off (a full segment sooner), and the option is set only when it changes */
+static void test_tcp_hold(void) {
+    int sv[2];
+    uint8_t got[64];
+    tcp_rest_pair(sv);
+    tcp_stream_ctx_t *c = calloc(1, sizeof(*c));
+    assert(c);
+    c->fd = sv[0];
+    tcp_hold(c, false);
+    assert(!c->held && sockopt_int(sv[0], IPPROTO_TCP, TCP_NOPUSH) == 0);
+    tcp_hold(c, true);
+    assert(c->held && sockopt_int(sv[0], IPPROTO_TCP, TCP_NOPUSH) != 0);
+    assert(send(sv[0], "one", 3, 0) == 3 && send(sv[0], "two", 3, 0) == 3);
+    struct pollfd p = { .fd = sv[1], .events = POLLIN };
+    assert(poll(&p, 1, 200) == 0);                       /* (nothing has left) */
+    c->fd = -1;
+    tcp_hold(c, true);                                    /* no change: no call (it would fail here, and say nothing) */
+    assert(c->held);
+    c->fd = sv[0];
+    tcp_hold(c, false);
+    assert(!c->held && sockopt_int(sv[0], IPPROTO_TCP, TCP_NOPUSH) == 0);
+    assert(poll(&p, 1, 10000) == 1 && recv(sv[1], got, sizeof(got), 0) == 6 && memcmp(got, "onetwo", 6) == 0);   /* one segment */
+    close(sv[0]);
+    close(sv[1]);
+    free(c);
+}
+
 static void test_tcp_listen_and_zone_socket_opts(void) {
     printf("[TEST] Server Core: tcp-window / tcp-mss / zone-tcp-* socket options...\n");
 
@@ -12516,6 +12543,7 @@ int main(void) {
     test_tcp_pool_and_single_write();
     test_tcp_rest_of_answer();
     test_tcp_rest_hand_over();
+    test_tcp_hold();
     test_fill_observatory_snapshot();
     test_alert_check();
     test_obspage_select_and_totals();

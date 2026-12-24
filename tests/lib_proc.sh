@@ -691,3 +691,25 @@ kari_poll() {
 # kari_has_file PID FILE: the process has the file (or directory) open (FreeBSD).  By the inode, with fstat(1): procstat -f gives the path only while the kernel's name
 # cache has it, and shows "-" on a host that opens many files.
 kari_has_file() { fstat -p "$1" "$2" 2>/dev/null | awk 'NR > 1 { f = 1 } END { exit !f }'; }
+
+# kari_tcp_segments PORT DIR COMMAND...: runs COMMAND, which makes one TCP connection to the server on 127.0.0.1 PORT and ends it, under tcpdump (needs root), and writes the lengths of
+# the segments with data from the server, in order, to DIR/segments (one a line; a segment that is sent again counts once; DIR/segments.txt: the packets).  Returns 0, 1 when COMMAND
+# failed, 2 when nothing can be captured here.  A test that may be stopped ends ${_ks_pid:-} (tcpdump) in its cleanup.  What was held back and what left at once is seen by the segments, whatever the speed of the host.
+kari_tcp_segments() {
+    _ks_p=$1; _ks_d=$2; shift 2
+    [ "$(id -u)" -eq 0 ] && command -v tcpdump >/dev/null 2>&1 || return 2
+    rm -f "$_ks_d/segments.cap"; : > "$_ks_d/segments.log"      # (emptied here: the line of the run before is not that of this one)
+    tcpdump -i lo0 -n -s 100 --immediate-mode -U -w "$_ks_d/segments.cap" "tcp port $_ks_p" > /dev/null 2> "$_ks_d/segments.log" &
+    _ks_pid=$!
+    _ks_i=0; until grep -q 'listening on' "$_ks_d/segments.log" || ! kari_alive $_ks_pid || [ $_ks_i -ge 100 ]; do sleep 0.1; _ks_i=$((_ks_i + 1)); done
+    grep -q 'listening on' "$_ks_d/segments.log" || { kill $_ks_pid 2>/dev/null; wait $_ks_pid 2>/dev/null; _ks_pid=""; return 2; }
+    _ks_rc=0; "$@" || _ks_rc=1
+    _ks_i=0; while [ $_ks_i -lt 100 ]; do               # until the capture has the end of the connection
+        tcpdump -n -S -r "$_ks_d/segments.cap" 2>/dev/null > "$_ks_d/segments.txt"
+        grep -q "\.$_ks_p > .*Flags \[F" "$_ks_d/segments.txt" && break
+        sleep 0.1; _ks_i=$((_ks_i + 1))
+    done
+    kill $_ks_pid 2>/dev/null; wait $_ks_pid 2>/dev/null; _ks_pid=""
+    sed -n "s/.*\.$_ks_p > .* seq \([0-9]*\):\([0-9]*\),.*/\1 \2/p" "$_ks_d/segments.txt" | awk '!s[$0]++ {n = $2 - $1; if (n < 0) n += 4294967296; print n}' > "$_ks_d/segments"
+    return $_ks_rc
+}
