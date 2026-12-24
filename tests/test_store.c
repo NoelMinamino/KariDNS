@@ -9478,6 +9478,8 @@ static void test_bulk_end_retry(void) {
   bulk_opts(&o);
   o.seg_size = 64u << 10;
   o.no_readahead = true;
+  o.log = log_cb;
+  log_clear();
   atomic_store(&store_test_no_flusher, true);                            /* (the retry is the due work of the calls and the ticks: the test sees each step) */
   store_t *s = NULL;
   CHECK_EQ(store_open(d.fd, &o, &s), 0);
@@ -9492,6 +9494,10 @@ static void test_bulk_end_retry(void) {
   const uint64_t freed0 = st.compact_segs_freed, ck0 = st.checkpoints, tb0 = st.checkpoint_table_bytes;
   const unsigned files0 = seg_files(d.path, NULL);
   atomic_store(&store_test_bulk_end_ms, 100);                            /* (the first back-off: 100 ms, doubling) */
+  CHECK_EQ(st.bulk_active, 2);
+  CHECK(st.fill_since_unix > 0 && st.fill_point_unix >= st.fill_since_unix);     /* (0.8: the figures of store_fill_words(): a crash goes back to the bulk checkpoint above) */
+  CHECK_EQ(st.fill_point_stored, 300);
+  CHECK_EQ(st.bulk_end_error, 0);
   /* 1. no room for what the end writes: nothing is written, the end waits for a back-off */
   atomic_store(&g_jbo_free, 0);
   store_test_fs_free = jbo_fs_free;
@@ -9502,6 +9508,13 @@ static void test_bulk_end_retry(void) {
   CHECK_EQ(st.bulk_end_pending, 1);
   CHECK_EQ(st.checkpoints, ck0);
   CHECK_EQ(st.checkpoint_table_bytes, tb0);                               /* (not one page) */
+  CHECK_EQ(st.bulk_end_error, ENOSPC);                                    /* (0.8: why, what it needs, and one WARNING with both) */
+  CHECK(st.bulk_end_need_bytes >= 8u << 20);
+  CHECK_EQ(st.bulk_end_tries, 1);
+  CHECK(st.fill_since_unix > 0);
+  CHECK_EQ(st.fill_point_stored, 300);
+  CHECK_EQ(log_count(4, "(store.full) store: the first fill is not on disk, 0 min after its end: the checkpoint that ends it needs about "), 1);
+  CHECK_EQ(log_count(-1, "goes back to a point with 300 zone(s) stored"), 1);
   store_test_fs_free = NULL;
   store_test_probe(s);
   /* 2. room, and the write fails: tried again only after the back-off (doubled: 200 ms) */
@@ -9512,6 +9525,9 @@ static void test_bulk_end_retry(void) {
   store_stats(s, &st);
   CHECK_EQ(st.bulk_end_pending, 1);
   CHECK_EQ(st.checkpoints, ck0);
+  CHECK_EQ(st.bulk_end_error, EIO);
+  CHECK_EQ(st.bulk_end_need_bytes, 0);
+  CHECK_EQ(log_count(3, "(store.write) store: the first fill is not on disk"), 1);     /* (another trouble: said at once) */
   CHECK_EQ(store_compact(s, 0, true, NULL), -EBUSY);
   CHECK_EQ(store_scrub_run(s, NULL), -EBUSY);
   CHECK_EQ(store_bulk_begin(s), -EEXIST);
@@ -9521,16 +9537,28 @@ static void test_bulk_end_retry(void) {
   usleep(250000);
   CHECK_EQ(store_tick(s), 0);                                             /* (after it: the try fails again) */
   CHECK_EQ(atomic_load(&store_test_fail_ckwrite), 0);
+  CHECK_EQ(log_count(3, "(store.write) store: the first fill is not on disk"), 1);     /* (the same trouble within ten minutes: no line a try) */
+  usleep(450000);
+  atomic_store(&store_test_bulk_end_say_ms, 1);
+  atomic_store(&store_test_fail_ckwrite, 1);
+  CHECK_EQ(store_tick(s), 0);
+  atomic_store(&store_test_bulk_end_say_ms, 0);
+  CHECK_EQ(atomic_load(&store_test_fail_ckwrite), 0);
+  CHECK_EQ(log_count(3, "(store.write) store: the first fill is not on disk"), 2);     /* (0.8: and said again while it lasts, once that time is over) */
   store_stats(s, &st);
   CHECK_EQ(st.bulk_end_pending, 1);
   CHECK_EQ(st.compact_segs_freed, freed0);
   CHECK(st.seg_draining > 0);                                             /* (segments with nothing live: a removal would be due, and none was made) */
   CHECK_EQ(seg_files(d.path, NULL), files0);
-  usleep(450000);                                                         /* (the back-off: 400 ms now) */
+  usleep(850000);                                                         /* (the back-off: 800 ms now) */
   CHECK_EQ(put_i(s, 0, 0, 3, NULL), 0);                                  /* (a logged write: its due work tries again, and the end is on disk) */
   store_stats(s, &st);
   CHECK_EQ(st.bulk_end_pending, 0);
   CHECK(!store_bulk_pending(s));
+  CHECK_EQ(st.bulk_end_error, 0);
+  CHECK_EQ(st.fill_since_unix, 0);
+  CHECK_EQ(st.fill_point_unix, 0);
+  CHECK_EQ(st.bulk_end_tries, 4);
   CHECK(st.checkpoints > ck0);
   for (int k = 0; k < 4; k++) { CHECK_EQ(store_tick(s), 0); CHECK_EQ(store_checkpoint(s), 0); }
   store_stats(s, &st);

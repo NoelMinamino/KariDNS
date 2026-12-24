@@ -147,7 +147,17 @@ typedef struct {
     int64_t db_state_ms;
     uint64_t db_zones_unread;
     uint64_t db_start_dropped;
+    /* 0.8: is the first fill of the zone store on disk (KARIDNS_FILL_*)?  store_fill_since: unix time, 0 when it is.  Appended (16 bytes) */
+    int32_t store_fill;
+    int32_t store_fill_pad;                                 /* (no implicit padding: 0) */
+    int64_t store_fill_since;
 } karidns_status_t;
+
+#define KARIDNS_FILL_NONE    0   /* no zone store */
+#define KARIDNS_FILL_ON_DISK 1   /* what is stored survives a crash (no first fill runs, and the end of the last one is on disk) */
+#define KARIDNS_FILL_RUNS    2   /* the first fill runs without a journal */
+#define KARIDNS_FILL_ENDS    3   /* it is over, the checkpoint that ends it is not on disk yet */
+#define KARIDNS_FILL_BLOCKED 4   /* ... and it could not be written: no room, or an error */
 
 #define KARIDNS_DB_STATE_NONE     0   /* no database { } block */
 #define KARIDNS_DB_STATE_STARTING 1   /* the zones of the database are being loaded after the (re)start of the Backend */

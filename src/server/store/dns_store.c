@@ -564,6 +564,11 @@ struct store {
   _Atomic bool bulk_cut;                              /* SBF_BULK_CUT */
   _Atomic uint64_t bulk_end_backoff_ms, bulk_end_next_ms;   /* the back-off of the checkpoint that ends a fill (st_ckpt()): 0 = none, try now */
   _Atomic int bulk_end_state;                         /* ... 0 trying, 1 it failed, 2 no room (the log line is said at a change) */
+  _Atomic int bulk_end_err;                           /* 0.8: ... the errno of the last try (0: none failed yet) */
+  _Atomic uint64_t bulk_end_need;                     /* ... the bytes it needs when there is no room (0: not known) */
+  _Atomic uint64_t n_bulk_end_tries;                  /* ... the tries that failed or found no room */
+  _Atomic int64_t bulk_end_said_ms;                   /* ... when the line about it was last said (again every BULK_END_SAY_MS while it lasts) */
+  _Atomic uint64_t bulk_point, bulk_point_stored;     /* 0.8: what a crash of the fill goes back to: the time of the last superblock of the fill, and the zones stored then */
   _Atomic uint64_t n_bulk_fills, n_bulk_ckpts, n_bulk_unlogged, bulk_since, bulk_ended;
   _Atomic uint64_t lsn, committed_lsn;
   _Atomic bool dir_dirty;
@@ -4378,6 +4383,10 @@ static void ck_finish(store_t *s) {
   atomic_store_explicit(&s->ckpt_lsn, s->ck.lsn, memory_order_release);
   atomic_fetch_add_explicit(&s->n_checkpoints, 1, memory_order_relaxed);
   if (s->ck.by_priv) atomic_fetch_add_explicit(&s->n_priv_ckpts, 1, memory_order_relaxed);
+  if (s->sbbuf->f.flags & SBF_BULK) {                  /* (a crash of the fill goes back to this one: store_fill_words()) */
+    atomic_store_explicit(&s->bulk_point_stored, s->sbbuf->f.v[V_STORED], memory_order_relaxed);
+    atomic_store_explicit(&s->bulk_point, (uint64_t)time(NULL), memory_order_relaxed);
+  }
   if (s->ck.bulk) {                                   /* (the next one is due by the bytes appended since its begin, or by the time) */
     atomic_store_explicit(&s->bulk_base, s->ck.bulk_seg, memory_order_relaxed);
     atomic_store_explicit(&s->bulk_last_ms, st_now_ms(), memory_order_relaxed);
@@ -4389,6 +4398,9 @@ static void ck_finish(store_t *s) {
     atomic_store_explicit(&s->bulk_end_backoff_ms, 0, memory_order_relaxed);
     atomic_store_explicit(&s->bulk_end_next_ms, 0, memory_order_relaxed);
     atomic_store_explicit(&s->bulk_end_state, 0, memory_order_relaxed);
+    atomic_store_explicit(&s->bulk_end_err, 0, memory_order_relaxed);
+    atomic_store_explicit(&s->bulk_end_need, 0, memory_order_relaxed);
+    atomic_store_explicit(&s->bulk_end_said_ms, 0, memory_order_relaxed);
     st_log(s, 6, "store: the end of the bulk fill is on disk (position %" PRIu64 "): a crash replays the journal from here", s->ck.lsn);
   }
   unlink_old_gens(s);
@@ -4629,13 +4641,17 @@ static bool ckpt_due(const store_t *s, uint64_t now);
 /* A checkpoint from a thread that holds no lock (the flusher, store_checkpoint()): the flags, the begin under the writer mutex, the rest without it.  force: also when nothing was
  * written since the last one.  fl: the flusher's checkpoint thread (it gives way to a checkpoint handed to it, and returns 1).  0, or -errno. */
 /* The checkpoint that ends a bulk fill failed, or was not tried (no room): the next try comes after a back-off, 1 s doubling up to 5 min (ckpt_due()), so that a disk that is full or failing is not
- * rewritten with gigabytes of tables every second while the cleaner waits for the end.  One line at each change of the state, not one a try (ck_finish() says when it is on disk). */
+ * rewritten with gigabytes of tables every second while the cleaner waits for the end.  One line at each change of the state, and again every ten minutes while it lasts (0.8: the store can stay in
+ * this state for days, and a crash then loses the whole fill), not one a try (ck_finish() says when it is on disk). */
 #define ST_BULK_END_MAX_MS 300000u
 #ifdef KARIDNS_UNIT_TEST
 _Atomic uint32_t store_test_bulk_end_ms = 0;
 #define BULK_END_BASE_MS() (atomic_load_explicit(&store_test_bulk_end_ms, memory_order_relaxed) ? atomic_load_explicit(&store_test_bulk_end_ms, memory_order_relaxed) : 1000u)
+_Atomic uint32_t store_test_bulk_end_say_ms = 0;
+#define BULK_END_SAY_MS() (atomic_load_explicit(&store_test_bulk_end_say_ms, memory_order_relaxed) ? atomic_load_explicit(&store_test_bulk_end_say_ms, memory_order_relaxed) : 600000u)
 #else
 #define BULK_END_BASE_MS() 1000u
+#define BULK_END_SAY_MS() 600000u
 #endif
 static uint64_t st_avail(const store_t *s);
 static int st_ckpt(store_t *s, bool force, bool fl) {
@@ -4685,13 +4701,23 @@ static int st_ckpt(store_t *s, bool force, bool fl) {
     b = b == 0 ? BULK_END_BASE_MS() : b >= ST_BULK_END_MAX_MS / 2 ? ST_BULK_END_MAX_MS : 2 * b;
     atomic_store_explicit(&s->bulk_end_backoff_ms, b, memory_order_relaxed);
     atomic_store_explicit(&s->bulk_end_next_ms, st_now_ms() + b, memory_order_relaxed);
-    const int bst = room ? 2 : 1;
-    if (atomic_exchange_explicit(&s->bulk_end_state, bst, memory_order_relaxed) != bst) {
-      if (room)
-        st_log(s, 4, "store: the checkpoint that ends the bulk fill needs about %" PRIu64 " bytes and %" PRIu64 " are free: it is not tried until there is room (looked at again with a back-off up "
-                     "to 5 min); until it is on disk a crash goes back to the last bulk checkpoint", need_b, st_avail(s));
+    const int bst = room || r == -ENOSPC ? 2 : 1;
+    atomic_store_explicit(&s->bulk_end_err, -r, memory_order_relaxed);
+    atomic_store_explicit(&s->bulk_end_need, bst == 2 ? need_b : 0, memory_order_relaxed);
+    atomic_fetch_add_explicit(&s->n_bulk_end_tries, 1, memory_order_relaxed);
+    if (atomic_exchange_explicit(&s->bulk_end_state, bst, memory_order_relaxed) != bst) atomic_store_explicit(&s->bulk_end_said_ms, 0, memory_order_relaxed);     /* (another trouble is said at once) */
+    if (dns_said_once_per(&s->bulk_end_said_ms, (int64_t)st_now_ms(), BULK_END_SAY_MS())) {
+      const uint64_t ended = atomic_load_explicit(&s->bulk_ended, memory_order_relaxed), nowu = (uint64_t)time(NULL), min = nowu > ended ? (nowu - ended) / 60 : 0;
+      char need[80];
+      if (need_b) snprintf(need, sizeof(need), "needs about %" PRIu64 " bytes and %" PRIu64 " are free", need_b, st_avail(s));
+      else snprintf(need, sizeof(need), "failed: %s", strerror(-r));     /* (ENOSPC before what it needs was reckoned: the journal kept from a failed sync) */
+      if (bst == 2)
+        st_log(s, 4, "(store.full) store: the first fill is not on disk, %" PRIu64 " min after its end: the checkpoint that ends it %s; it is made when there is room (looked at again after 5 min at most).  "
+                     "Until then a crash goes back to a point with %" PRIu64 " zone(s) stored, and the rest is read from the database again", min, need,
+               atomic_load_explicit(&s->bulk_point_stored, memory_order_relaxed));
       else
-        st_log(s, 3, "store: the checkpoint that ends the bulk fill failed (%d): it is tried again with a back-off up to 5 min; until it is on disk a crash goes back to the last bulk checkpoint", r);
+        st_log(s, 3, "(store.write) store: the first fill is not on disk, %" PRIu64 " min after its end: the checkpoint that ends it failed: %s; it is tried again after 5 min at most.  Until then a crash goes back "
+                     "to a point with %" PRIu64 " zone(s) stored, and the rest is read from the database again", min, strerror(-r), atomic_load_explicit(&s->bulk_point_stored, memory_order_relaxed));
     }
   }
   return r;
@@ -6554,6 +6580,7 @@ int store_bulk_begin(store_t *s) {
   } else if (VG(s, V_KNOWN) + VG(s, V_STORED) != 0 || st_seg_bytes(s) != 0 || atomic_load_explicit(&s->bulk_end_pending, memory_order_relaxed)) {
     r = -EEXIST;                                      /* (zone records, or segments of zones that are gone: dead bytes the cleaner would not free during the fill, which the doubling rule counts) */
   } else {
+    atomic_store_explicit(&s->bulk_since, (uint64_t)time(NULL), memory_order_relaxed);     /* (before the flag: a status that sees the fill has its time) */
     atomic_store_explicit(&s->bulk, true, memory_order_relaxed);          /* (the superblock of the checkpoint below says BULK; no writer runs before it is on disk) */
     atomic_store_explicit(&s->bulk_body, false, memory_order_relaxed);
     atomic_store_explicit(&s->bulk_passed, false, memory_order_relaxed);
@@ -6564,7 +6591,6 @@ int store_bulk_begin(store_t *s) {
     } else {
       atomic_store_explicit(&s->bulk_base, st_seg_bytes(s), memory_order_relaxed);
       atomic_store_explicit(&s->bulk_last_ms, st_now_ms(), memory_order_relaxed);
-      atomic_store_explicit(&s->bulk_since, (uint64_t)time(NULL), memory_order_relaxed);
       atomic_fetch_add_explicit(&s->n_bulk_fills, 1, memory_order_relaxed);
       st_log(s, 6, "store: an unlogged bulk fill of the empty store begins: the writers keep no journal until it is over (a crash goes back to the last bulk checkpoint, and the zones after it are read again)");
     }
@@ -9666,6 +9692,16 @@ void store_stats(const store_t *s, store_stats_t *o) {
   o->bulk_next_bytes = o->bulk_active && atomic_load_explicit(&s->bulk_body, memory_order_relaxed) ? bulk_next_bytes(s) : 0;
   o->bulk_end_pending = atomic_load_explicit(&s->bulk_end_pending, memory_order_relaxed) ? 1 : 0;
   o->bulk_cut = atomic_load_explicit(&s->bulk_cut, memory_order_relaxed) ? 1 : 0;
+  if (o->bulk_active || o->bulk_end_pending) {
+    o->fill_since_unix = atomic_load_explicit(&s->bulk_since, memory_order_relaxed);
+    o->fill_point_unix = atomic_load_explicit(&s->bulk_point, memory_order_relaxed);
+    o->fill_point_stored = atomic_load_explicit(&s->bulk_point_stored, memory_order_relaxed);
+  }
+  if (o->bulk_end_pending) {
+    o->bulk_end_error = atomic_load_explicit(&s->bulk_end_err, memory_order_relaxed);
+    o->bulk_end_need_bytes = atomic_load_explicit(&s->bulk_end_need, memory_order_relaxed);
+  }
+  o->bulk_end_tries = atomic_load_explicit(&s->n_bulk_end_tries, memory_order_relaxed);
   o->names_refused = atomic_load_explicit(&s->n_names_refused, memory_order_relaxed);
   o->reserve_zones = s->zt.reserve / ST_REC;
   o->reserve_nx_bytes = s->nx.reserve;
@@ -11077,10 +11113,10 @@ int store_open(int dirfd, const store_opts_t *opts, store_t **out) {
       if (r < 0) goto fail;
     }
     if (sb_bulk) {                                    /* (the fill goes on: the open's checkpoint below says BULK, and the writers log nothing from the start) */
+      atomic_store_explicit(&s->bulk_since, (uint64_t)time(NULL), memory_order_relaxed);
       atomic_store_explicit(&s->bulk, true, memory_order_relaxed);
       atomic_store_explicit(&s->bulk_body, true, memory_order_relaxed);
       atomic_store_explicit(&s->bulk_passed, !cut && (sbfl & SBF_BULK_PASSED) != 0, memory_order_relaxed);
-      atomic_store_explicit(&s->bulk_since, (uint64_t)time(NULL), memory_order_relaxed);
       s->rec.bulk_resumed = true;
       s->rec.bulk_recovered = cut;
     }

@@ -52,6 +52,7 @@
 #include "dns_server_internal.h"
 #include "dns_snapshot_rcu.h"
 #include "dns_store_status.h"
+#include "dns_utc_text.h"
 
 _Static_assert(KARIDNS_DB_MAX_VIEWS == KDB_MAX_CONFIG_VIEWS, "the configuration check and the CONFIG message must agree");
 _Static_assert(KARIDNS_DB_CONFIG_BODY_MAX == KDB_MAX_BODY, "the configuration check and the CONFIG message must agree on the body limit");
@@ -7818,28 +7819,7 @@ void db_ingest_config_changed(void) {
 /* karictl dbstatus                                                                                               */
 /* ------------------------------------------------------------------------------------------------------------- */
 
-/* "YYYY-MM-DD HH:MM:SS UTC" without the C library's time functions: gmtime_r() and localtime_r() load a time zone file
- * on first use, which the Backend must not do in capability mode (the Backend sandbox rule: no new open; it is a SIGTRAP).  The days are
- * converted with the civil-from-days algorithm (proleptic Gregorian calendar). */
-static void fmt_time(int64_t t, char *buf, size_t n) {
-  if (t <= 0) {
-    snprintf(buf, n, "never");
-    return;
-  }
-  int64_t days = t / 86400, rem = t % 86400;
-  int64_t z = days + 719468;
-  int64_t era = z / 146097;
-  int64_t doe = z - era * 146097;
-  int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-  int64_t y = yoe + era * 400;
-  int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-  int64_t mp = (5 * doy + 2) / 153;
-  int64_t d = doy - (153 * mp + 2) / 5 + 1;
-  int64_t m = mp < 10 ? mp + 3 : mp - 9;
-  if (m <= 2) y++;
-  snprintf(buf, n, "%04lld-%02lld-%02lld %02lld:%02lld:%02lld UTC", (long long)y, (long long)m, (long long)d,
-           (long long)(rem / 3600), (long long)(rem % 3600 / 60), (long long)(rem % 60));
-}
+static void fmt_time(int64_t t, char *buf, size_t n) { dns_utc_text(t, buf, n); }
 
 typedef struct {
   const char *zone, *view;
@@ -8077,6 +8057,12 @@ size_t db_ingest_status(const char *zone, const char *view, char *out, size_t ca
     }
     if (si.unread > 0)
       st_append(&c, "filling: %llu zone(s) without a body yet (fetched in the background or when a query asks for it)\n", (unsigned long long)si.unread);
+    if (dbdir() && db_store_handle()) {            /* 0.8: ... and whether the first fill of the zone store is on disk */
+      store_stats_t fst;
+      char fw[480];
+      store_stats(db_store_handle(), &fst);
+      if (store_fill_words(&fst, fw, sizeof(fw)) > 0) st_append(&c, "%s\n", fw);
+    }
   }
   fmt_time(atomic_load(&g_st.since), t1, sizeof(t1));
   if (atomic_load(&g_st.connected))

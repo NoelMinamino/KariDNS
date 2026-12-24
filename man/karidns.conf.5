@@ -6420,12 +6420,20 @@ if the next one has no database block: \fBstore.bulk.cut\fR), and a WARNING says
 to what point the store went back; the zones after it are read from the database
 again, and the server answers meanwhile as for any zone that is not in the
 store. Changes made after the end of the fill and before its checkpoint is on
-disk go back with it. A clean stop in the middle of the fill keeps it and the
-rest of the fill is unlogged as well; the next start needs no rebuild, unless
-the stop came during a listing pass or the build after it (the index delta is
-not written: the start rebuilds the indexes from the zone table with the file
-builder, about a minute at 100 million zones, and answers after it). A pass over
-a store that holds zones already is logged as before, with the larger journal of
+disk go back with it. \fBstore.zones.stored\fR counts the zones of the running
+server, also while they are not on disk: \fBkarictl store\fR, \fBdbstatus\fR and
+\fBstatus\fR say so in words (0.8, \fBfirst fill: not on disk yet,
+since ...\fR), and \fBstore.bulk.on_disk\fR and the metric
+\fBkaridns_store_fill_not_on_disk\fR for a program. When the checkpoint that
+ends the fill cannot be written, for want of space or for an error of the disk,
+the log says what is missing at once and every 10 minutes until it is written
+(\fBstore.full\fR, \fBstore.write\fR); it is tried again at least every 5
+minutes. A clean stop in the middle of the fill keeps it and the rest of the
+fill is unlogged as well; the next start needs no rebuild, unless the stop came
+during a listing pass or the build after it (the index delta is not written: the
+start rebuilds the indexes from the zone table with the file builder, about a
+minute at 100 million zones, and answers after it). A pass over a store that
+holds zones already is logged as before, with the larger journal of
 \fBstore.journal.boost\fR. \fBkarictl store\fR shows it as \fBstore.bulk.*\fR
 and \fBstore.journal.bytes_written\fR. \fBThe ARC and a restart with many zones
 (COPY mode).\fR A restart is fast when the records of the zones the queries want
