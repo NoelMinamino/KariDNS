@@ -7,7 +7,7 @@
 #   D  connections that come and go (several thousand): no query lost, and no descriptor of any process is left
 #   E  `karictl reload` again and again while queries run on open connections: no query lost, no connection closed
 #   F  kill -9 karidns-tls under load, three times: UDP never misses an answer, DNS over TLS comes back each time, nothing is left open
-#   G  karidns-tls stands still (SIGSTOP): UDP goes on, the link is given up after half a minute, it is killed and started again
+#   G  karidns-tls stands still (SIGSTOP), with new clients, and with nothing but one connection that is idle: UDP goes on, the link is given up after half a minute, it is killed and started again
 #   H  the Backend crashes under load: without restart-on-crash the server and karidns-tls end; with it both are there again
 #   I  an update of a zone with 200,000 names, sent over TLS: the queries over TLS go on while the next version of the zone is made
 #   J  karidns-tls ends while the Backend has no descriptor left (TCP connections under a low limit): the log says it, and DNS over TLS comes back by itself when there are some again
@@ -238,6 +238,17 @@ wait "$LP" 2>/dev/null
 wait_for 10 none_open || fail "connections are left: $(stat_of active)"
 [ "$(fds)" = "$F0" ] && pass "no descriptor is left" || fail "descriptors: before $F0, after $(fds)"
 clean "a karidns-tls that stood still" 1
+# nobody comes, nothing is to be sent, and nothing is late: only the sign of life is missing.  The connection has tls-idle-timeout 30 s, which nobody is there to keep
+sleep 100 | openssl s_client -connect "127.0.0.1:$T" -quiet >/dev/null 2>&1 & BG="$BG $!"
+one_open() { [ "$(stat_of active)" = 1 ]; }
+wait_for 10 one_open || fail "the idle connection is not open: $(stat_of active)"
+old=$(tls_pid); t0=$(date +%s); kill -STOP "$old"
+ended() { ! kill -0 "$old" 2>/dev/null; }
+wait_for 60 ended; t1=$(($(date +%s) - t0))
+[ "$t1" -ge 27 ] && [ "$t1" -le 40 ] && wait_for 40 dot_ok && pass "with one idle connection and no new client too: killed after $t1 s, and started again" || fail "with one idle connection: karidns-tls $(tls_pid), before $old, after $t1 s"
+grep -q '(tls.link.broken).*it stands still' "$W/s.log" && ctl status | grep -q 'before the last one: it stood still and was killed' && pass "... the log and karictl status say why" || fail "the reason: $(ctl status | grep -i 'starts of')"
+wait_for 10 none_open || fail "connections are left: $(stat_of active)"
+clean "a karidns-tls that stood still beside an idle connection" 2
 
 # ---------------------------------------------------------------- H
 load crash -c 4 +keepopen --pipeline 4 -Q 2000 -l 4 -t 1

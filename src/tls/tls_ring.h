@@ -74,6 +74,7 @@ typedef struct {
   tls_word_t q_tail, q_head, a_tail, a_head;      /* written by: karidns-tls, Backend, Backend, karidns-tls */
   tls_word_t b_wait, t_wait;               /* what the sleeping Backend / karidns-tls waits for: TLS_WANT_* */
   tls_rings_t b_rings, t_rings;            /* of the Backend / of karidns-tls as wakers */
+  tls_word_t t_beat;                       /* karidns-tls counts it up when it looks at its deadlines: once a second at least while it has a connection, and after a bell */
   _Alignas(4096) uint8_t q[TLS_Q_CAP];
   _Alignas(4096) uint8_t a[TLS_A_CAP];
 } tls_link_mem_t;
@@ -98,6 +99,7 @@ typedef enum {
   TLS_BAD_SILENT,                          /* the Backend: a connection got no end from karidns-tls long after its time */
   TLS_BAD_STUCK,                           /* the Backend: karidns-tls does not take the answers */
   TLS_LINK_LOST,                           /* the Backend could not take its end of the link: nobody broke a rule */
+  TLS_BAD_STILL,                           /* the Backend: karidns-tls gives no sign of life */
   TLS_BAD_N
 } tls_broken_t;
 const char *tls_broken_text(tls_broken_t why);

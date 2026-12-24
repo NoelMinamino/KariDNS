@@ -11,7 +11,7 @@ const char *tls_broken_text(tls_broken_t why) {
     [TLS_OK] = "nothing", [TLS_BAD_POSITION] = "a position in a ring that cannot be", [TLS_BAD_FRAME] = "a frame that is none",
     [TLS_BAD_SLOT] = "a frame for a connection that does not exist", [TLS_BAD_STATE] = "a frame that does not fit the state of its connection",
     [TLS_BAD_QUERY] = "more queries than allowed, or an end of a query that is not open", [TLS_BAD_SILENT] = "a connection got no end long after its time",
-    [TLS_BAD_STUCK] = "the answers are not taken", [TLS_LINK_LOST] = "the server could not take its end of the link",
+    [TLS_BAD_STUCK] = "the answers are not taken", [TLS_LINK_LOST] = "the server could not take its end of the link", [TLS_BAD_STILL] = "it stands still, without a sign of life",
   };
   return (unsigned)why < TLS_BAD_N ? t[why] : "an unknown reason";
 }

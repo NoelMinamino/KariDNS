@@ -234,6 +234,11 @@ static int say(world_t *w, uint16_t type, const tls_conn_t *c, uint32_t qid, uin
   return tls_ring_put(&w->b.a, &f, &v, 1);
 }
 
+static bool live_tick(world_t *w, int64_t now) {      /* the Backend's tick, with a karidns-tls that lives */
+  atomic_fetch_add(&w->mem->t_beat.v, 1);
+  return tls_back_tick(&w->b, now);
+}
+
 static bool hear(world_t *w, tls_frame_t *f) {
   tls_broken_t why;
   return tls_ring_get(&w->b.q, f, w->buf, &why) == 1;
@@ -376,6 +381,10 @@ static void test_front_limits(void) {
   c = up(w, 0, 3, 30000);
   CHECK(tls_front_tick(&w->f, 33999) == 34000 && tls_front_tick(&w->f, 34000) == -1);
   ENDS(c, TLS_WHY_IDLE, true);
+  /* every look at the deadlines is a sign of life */
+  const uint32_t beat = atomic_load(&w->mem->t_beat.v);
+  (void)tls_front_tick(&w->f, 50000);
+  CHECK(atomic_load(&w->mem->t_beat.v) == beat + 1);
   world_free(w);
 }
 
@@ -879,7 +888,7 @@ static void test_back_room(void) {
   /* its time runs only from the frame on */
   for (int i = 1; i <= 100; i++) {
     b->stuck = 0;
-    CHECK(tls_back_tick(b, i * 1000));
+    CHECK(live_tick(w, i * 1000));
   }
   CHECK(read_a(w, &f) && f.type == TLS_F_ANSWER && f.len == 424 && tls_back_work(b));
   CHECK(tls_back_next(b, &e, w->buf) == TLS_B_FULL && b->nwanted == 0);      /* both frames are in, but no room for an answer yet */
@@ -890,6 +899,45 @@ static void test_back_room(void) {
   CHECK(tell(w, TLS_F_QUERY, s[3], g[3], 5, 0, 12) == 1 && tls_back_next(b, &e, w->buf) == TLS_B_OTHER && w->slot[s[3]].nopen == 0);
   CHECK(tell(w, TLS_F_CLOSED, s[3], g[3], 0, TLS_WHY_ASKED, 0) == 1 && tls_back_next(b, &e, w->buf) == TLS_B_CLOSED && w->slot[s[3]].state == TLS_S_FREE);
   CHECK(!tls_back_work(b) && tls_back_wants(b) == TLS_WANT_DATA);
+  world_free(w);
+}
+
+/* All idle, and nothing to take: whether karidns-tls lives is seen from its beat only */
+static void test_back_still(void) {
+  printf("[Backend: the sign of life]\n");
+  world_t *const w = world_new(2, 1);
+  uint64_t g;
+  tls_frame_t f;
+  int64_t now = 0;
+  /* without a connection it may sleep for ever */
+  for (int i = 0; i < 100; i++) CHECK(tls_back_tick(&w->b, now += 1000) && !w->b.wake);
+  const uint32_t s = back_up(w, &g);
+  /* it is rung once after 10 ticks, and that starts nothing again; a beat does, also the one of the last moment */
+  for (int round = 0; round < 3; round++) {
+    for (int i = 1; i <= 29; i++) CHECK(tls_back_tick(&w->b, now += 1000) && w->b.wake == (i == 10));
+    if (round == 0) CHECK(tls_back_tick(&w->b, now + 999) && !w->b.wake);      /* (not a tick) */
+    if (round == 1) (void)tls_front_tick(&w->f, now);
+    else atomic_fetch_add(&w->mem->t_beat.v, UINT32_MAX);      /* (any other value: it goes round) */
+    CHECK(tls_back_tick(&w->b, now += 1000) && w->b.still == 0);
+  }
+  /* the last connection ends: nobody waits for a sign any more */
+  for (int i = 0; i < 29; i++) CHECK(tls_back_tick(&w->b, now += 1000));
+  tls_back_close(&w->b, s, g);
+  CHECK(read_a(w, &f) && tell(w, TLS_F_CLOSED, s, g, 0, TLS_WHY_ASKED, 0) == 1);
+  tls_back_got_t e;
+  CHECK(tls_back_next(&w->b, &e, w->buf) == TLS_B_CLOSED);
+  for (int i = 0; i < 100; i++) CHECK(tls_back_tick(&w->b, now += 1000) && !w->b.wake);
+  /* 30 ticks: broken; a new link has 30 of its own */
+  (void)back_up(w, &g);
+  for (int i = 0; i < 29; i++) CHECK(tls_back_tick(&w->b, now += 1000));
+  tls_back_down(&w->b);
+  memset(w->mem, 0, sizeof(*w->mem));
+  tls_ring_q_writer(&w->f.q, w->mem);
+  tls_back_link(&w->b, w->mem, 2, now);
+  (void)back_up(w, &g);
+  g_logged = 0;
+  for (int i = 0; i < 29; i++) CHECK(tls_back_tick(&w->b, now += 1000));
+  CHECK(!tls_back_tick(&w->b, now += 1000) && w->b.broken == TLS_BAD_STILL && g_logged == 1 && !w->b.wake);
   world_free(w);
 }
 
@@ -910,22 +958,22 @@ static void test_back_time(void) {
     int64_t now = 0;
     if (closing) {
       const uint32_t s = back_up(w, &g);
-      for (int i = 0; i < 100; i++) CHECK(tls_back_tick(&w->b, now += 1000));
+      for (int i = 0; i < 100; i++) CHECK(live_tick(w, now += 1000));
       tls_back_close(&w->b, s, g);
       CHECK(read_a(w, &f) && f.type == TLS_F_CLOSE);
     } else {
-      for (int i = 0; i < 100; i++) CHECK(tls_back_tick(&w->b, now += 1000));
+      for (int i = 0; i < 100; i++) CHECK(live_tick(w, now += 1000));
       CHECK(tls_back_open(&w->b, 0, &m) == 0);
     }
     const uint32_t t0 = w->b.tick;
     CHECK(tls_back_next(&w->b, &e, w->buf) == TLS_B_NONE);
-    for (int i = 0; i < 30; i++) CHECK(tls_back_tick(&w->b, now += 1000) && w->slot[0].late == 0);
-    for (int i = 0; i < 100; i++) CHECK(tls_back_tick(&w->b, now += 1000) && w->slot[0].late == 1);      /* (the ring was not read since) */
+    for (int i = 0; i < 30; i++) CHECK(live_tick(w, now += 1000) && w->slot[0].late == 0);
+    for (int i = 0; i < 100; i++) CHECK(live_tick(w, now += 1000) && w->slot[0].late == 1);      /* (the ring was not read since) */
     CHECK(tls_back_next(&w->b, &e, w->buf) == TLS_B_NONE);
-    for (int i = 0; i < 5; i++) CHECK(tls_back_tick(&w->b, now += 1000) && w->slot[0].late == 2);
-    CHECK(!tls_back_tick(&w->b, now += 1000) && w->b.broken == TLS_BAD_SILENT && w->b.tick == t0 + 136 && g_logged == 1 && atomic_load(&w->stats.link_broken) == 1);
+    for (int i = 0; i < 5; i++) CHECK(live_tick(w, now += 1000) && w->slot[0].late == 2);
+    CHECK(!live_tick(w, now += 1000) && w->b.broken == TLS_BAD_SILENT && w->b.tick == t0 + 136 && g_logged == 1 && atomic_load(&w->stats.link_broken) == 1);
     /* nothing moves on a broken link */
-    CHECK(tls_back_next(&w->b, &e, w->buf) == TLS_B_BROKEN && !tls_back_tick(&w->b, now += 1000) && w->b.tick == t0 + 136 && tls_back_open(&w->b, 0, &m) == -1 && tls_back_work(&w->b) && tls_back_wants(&w->b) == TLS_WANT_DATA && g_logged == 1 && atomic_load(&w->stats.link_broken) == 1);
+    CHECK(tls_back_next(&w->b, &e, w->buf) == TLS_B_BROKEN && !live_tick(w, now += 1000) && w->b.tick == t0 + 136 && tls_back_open(&w->b, 0, &m) == -1 && tls_back_work(&w->b) && tls_back_wants(&w->b) == TLS_WANT_DATA && g_logged == 1 && atomic_load(&w->stats.link_broken) == 1);
     tls_back_down(&w->b);
     CHECK(w->b.broken == TLS_OK && w->b.in_use == 0);
     world_free(w);
@@ -941,23 +989,23 @@ static void test_back_time(void) {
   CHECK(tell(w, TLS_F_CLOSED, 1, m.gen, 0, TLS_WHY_HANDSHAKE_TIME, 0) == 1 && tell(w, TLS_F_CLOSED, s, g, 0, TLS_WHY_ASKED, 0) == 1);
   int got = 0;
   for (int i = 0; i < 202; i++) {
-    CHECK(tls_back_tick(&w->b, now += 1000));
+    CHECK(live_tick(w, now += 1000));
     got += tls_back_next(&w->b, &e, w->buf) == TLS_B_CLOSED;
   }
   CHECK(got == 2 && w->b.in_use == 0 && !w->b.broken);
   CHECK(tls_back_open(&w->b, 0, &m) >= 0);
-  for (int i = 0; i < 36; i++) CHECK(tls_back_tick(&w->b, now += 1000) && tls_back_next(&w->b, &e, w->buf) == TLS_B_NONE);
+  for (int i = 0; i < 36; i++) CHECK(live_tick(w, now += 1000) && tls_back_next(&w->b, &e, w->buf) == TLS_B_NONE);
   CHECK(w->slot[m.slot].late == 2 && tell(w, TLS_F_READY, m.slot, m.gen, 0, 0x0304, 0) == 1 && tls_back_next(&w->b, &e, w->buf) == TLS_B_OTHER);
   /* UP has no limit; a CLOSE starts a time of its own; a query has 120 ticks, then its connection is closed and counted */
-  for (int i = 0; i < 500; i++) CHECK(tls_back_tick(&w->b, now += 1000));
+  for (int i = 0; i < 500; i++) CHECK(live_tick(w, now += 1000));
   const tls_query_t q1 = back_query(w, m.slot, m.gen, 1);
-  CHECK(tls_back_tick(&w->b, now += 1000));
+  CHECK(live_tick(w, now += 1000));
   back_query(w, m.slot, m.gen, 2);
   CHECK(tls_back_end(&w->b, &q1, NULL, 0) && read_a(w, &f) && f.type == TLS_F_NONE);      /* (the younger one takes the place of the older) */
-  for (int i = 0; i < 120; i++) CHECK(tls_back_tick(&w->b, now += 1000) && w->slot[m.slot].state == TLS_S_UP);
-  CHECK(tls_back_tick(&w->b, now += 1000) && w->slot[m.slot].state == TLS_S_CLOSING && atomic_load(&w->stats.unanswered) == 1 && read_a(w, &f) && f.type == TLS_F_CLOSE && !w->b.broken);
+  for (int i = 0; i < 120; i++) CHECK(live_tick(w, now += 1000) && w->slot[m.slot].state == TLS_S_UP);
+  CHECK(live_tick(w, now += 1000) && w->slot[m.slot].state == TLS_S_CLOSING && atomic_load(&w->stats.unanswered) == 1 && read_a(w, &f) && f.type == TLS_F_CLOSE && !w->b.broken);
   CHECK(!tls_back_renew(&w->b, &q1));
-  for (int i = 0; i < 30; i++) CHECK(tls_back_tick(&w->b, now += 1000) && w->slot[m.slot].late == 0);
+  for (int i = 0; i < 30; i++) CHECK(live_tick(w, now += 1000) && w->slot[m.slot].late == 0);
   world_free(w);
   /* a query that has waited for its turn: its 120 ticks start when that comes, and nobody else's do; one that is not open has none */
   w = world_new(2, 1);
@@ -965,29 +1013,29 @@ static void test_back_time(void) {
   CHECK(tls_back_open(&w->b, 0, &m) >= 0 && tell(w, TLS_F_READY, m.slot, m.gen, 0, 0x0304, 0) == 1 && tls_back_next(&w->b, &e, w->buf) == TLS_B_OTHER);
   const tls_query_t old = back_query(w, m.slot, m.gen, 1);
   tls_query_t wrong = old;
-  for (int i = 0; i < 100; i++) CHECK(tls_back_tick(&w->b, now += 1000));
+  for (int i = 0; i < 100; i++) CHECK(live_tick(w, now += 1000));
   back_query(w, m.slot, m.gen, 2);
   wrong.qid = 3;
   CHECK(tls_back_renew(&w->b, &old) && !tls_back_renew(&w->b, &wrong));
   wrong = old;
   wrong.gen++;
   CHECK(!tls_back_renew(&w->b, &wrong));
-  for (int i = 0; i < 120; i++) CHECK(tls_back_tick(&w->b, now += 1000) && w->slot[m.slot].state == TLS_S_UP);
-  CHECK(tls_back_tick(&w->b, now += 1000) && w->slot[m.slot].state == TLS_S_CLOSING && atomic_load(&w->stats.unanswered) == 2);
+  for (int i = 0; i < 120; i++) CHECK(live_tick(w, now += 1000) && w->slot[m.slot].state == TLS_S_UP);
+  CHECK(live_tick(w, now += 1000) && w->slot[m.slot].state == TLS_S_CLOSING && atomic_load(&w->stats.unanswered) == 2);
   world_free(w);
   /* the answers are not taken: 30 ticks without a move of the head; one move starts them again; an empty ring never does */
   w = world_new(2, 1);
   const uint32_t v = back_up(w, &g);
   now = 0;
-  for (int i = 0; i < 100; i++) CHECK(tls_back_tick(&w->b, now += 1000));
+  for (int i = 0; i < 100; i++) CHECK(live_tick(w, now += 1000));
   for (uint32_t i = 0; i < 3; i++) {
     const tls_query_t q = back_query(w, v, g, i);
     CHECK(tls_back_end(&w->b, &q, NULL, 0));
   }
-  for (int i = 0; i <= 29; i++) CHECK(tls_back_tick(&w->b, now += 1000));
+  for (int i = 0; i <= 29; i++) CHECK(live_tick(w, now += 1000));
   CHECK(read_a(w, &f));
-  for (int i = 0; i <= 29; i++) CHECK(tls_back_tick(&w->b, now += 1000));
-  CHECK(!tls_back_tick(&w->b, now += 1000) && w->b.broken == TLS_BAD_STUCK);
+  for (int i = 0; i <= 29; i++) CHECK(live_tick(w, now += 1000));
+  CHECK(!live_tick(w, now += 1000) && w->b.broken == TLS_BAD_STUCK);
   world_free(w);
   /* a new link has 30 ticks of its own, also when its head stands where that of the last one stood */
   w = world_new(2, 1);
@@ -996,14 +1044,14 @@ static void test_back_time(void) {
     const uint32_t n = back_up(w, &g);
     const tls_query_t q = back_query(w, n, g, 1);
     CHECK(tls_back_end(&w->b, &q, NULL, 0));
-    for (int i = 0; i <= 29; i++) CHECK(tls_back_tick(&w->b, now += 1000));
+    for (int i = 0; i <= 29; i++) CHECK(live_tick(w, now += 1000));
     if (link == 2) break;
     tls_back_down(&w->b);                  /* (for another reason, one tick before) */
     memset(w->mem, 0, sizeof(*w->mem));
     tls_ring_q_writer(&w->f.q, w->mem);
     tls_back_link(&w->b, w->mem, 2, now);
   }
-  CHECK(!tls_back_tick(&w->b, now += 1000) && w->b.broken == TLS_BAD_STUCK);
+  CHECK(!live_tick(w, now += 1000) && w->b.broken == TLS_BAD_STUCK);
   world_free(w);
 }
 
@@ -1105,6 +1153,7 @@ int main(int argc, char **argv) {
     test_back_slots();
     test_back_room();
     test_back_time();
+    test_back_still();
     test_back_hostile();
     test_model(argc > 1 ? strtoul(argv[1], NULL, 10) : 400, 1);
   }

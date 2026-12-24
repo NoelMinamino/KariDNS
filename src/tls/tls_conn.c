@@ -219,6 +219,7 @@ void tls_front_init(tls_front_t *f, tls_link_mem_t *mem, tls_conn_t *conn, uint3
   f->nlisten = nlisten;
   f->pool.c = chunk;
   f->pool.n = nchunk;
+  f->beat = &mem->t_beat.v;
   f->idle_ms = f->initial_ms = idle_ms;
   f->handshake_ms = TLS_HANDSHAKE_MS;
   f->stats = stats;
@@ -449,6 +450,7 @@ uint32_t tls_front_wants(const tls_front_t *f) { return TLS_WANT_DATA | (f->send
 
 int64_t tls_front_tick(tls_front_t *f, int64_t now) {
   int64_t next = -1;
+  atomic_fetch_add_explicit(f->beat, 1, memory_order_relaxed);
   for (uint32_t i = 0; i < f->nconn; i++) {
     tls_conn_t *const c = &f->conn[i];
     int64_t end;

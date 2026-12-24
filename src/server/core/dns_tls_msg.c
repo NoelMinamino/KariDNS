@@ -597,6 +597,7 @@ static int64_t turn(srv_t *s, bool new_links) {
   if (new_links) link_messages(s, now);
   read_config(s);
   (void)tls_back_tick(&s->b, now);
+  if (s->b.wake) ring_bell(s, TLS_WANT_DATA | TLS_WANT_ROOM);
   const bool more = link_frames(s);
   parked(s);
   late_answers(s);

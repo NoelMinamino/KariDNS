@@ -75,6 +75,7 @@ typedef struct {
   uint32_t nlisten;
   uint32_t up;                             /* connections in UP, DRAIN and LAST: they share the gates */
   uint64_t last_gen;
+  _Atomic uint32_t *beat;                  /* the sign of life: tls_link_mem_t.t_beat */
   int64_t idle_ms, initial_ms, handshake_ms;      /* (the caller may change them at any time) */
   tls_pool_t pool;
   tls_list_t send;                         /* those that have something for the Backend, in turn */

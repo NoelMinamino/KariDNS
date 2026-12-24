@@ -49,6 +49,9 @@ void tls_back_link(tls_back_t *b, tls_link_mem_t *mem, uint32_t epoch, int64_t n
   b->tick_at = now;
   b->stuck = 0;
   b->stuck_at = 1;
+  b->beat = &mem->t_beat.v;
+  b->still = b->beat_seen = 0;
+  b->wake = false;
   b->broken = TLS_OK;
 }
 
@@ -228,7 +231,18 @@ static bool end_in_time(tls_back_t *b, tls_slot_t *s) {
   return s->late < 2 || b->tick - s->from < TLS_GRACE_TICKS;
 }
 
+/* With a connection karidns-tls wakes up once a second at least and counts its beat.  One that has stopped may have nothing to take and no connection that is late (all of them idle): this is how it
+ * is seen.  A flood keeps an honest one from sleeping but not from this, so whether it sleeps says nothing */
+static bool alive(tls_back_t *b) {
+  const uint32_t beat = atomic_load_explicit(b->beat, memory_order_relaxed);
+  b->still = b->in_use == 0 || beat != b->beat_seen ? 0 : b->still + 1;
+  b->beat_seen = beat;
+  b->wake = b->still == TLS_BEAT_TICKS;
+  return b->still < TLS_STILL_TICKS;
+}
+
 bool tls_back_tick(tls_back_t *b, int64_t now) {
+  b->wake = false;
   if (b->broken) return false;
   if (!b->epoch || now - b->tick_at < TLS_TICK_MS) return true;
   b->tick_at = now;
@@ -247,6 +261,10 @@ bool tls_back_tick(tls_back_t *b, int64_t now) {
     return false;
   }
 
+  if (!alive(b)) {
+    broken(b, TLS_BAD_STILL);
+    return false;
+  }
   if (b->in_use == 0) return true;
   for (uint32_t i = 0; i < b->nslot && !b->broken; i++) {
     tls_slot_t *const s = &b->slot[i];

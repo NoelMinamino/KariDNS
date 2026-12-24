@@ -21,6 +21,8 @@
 #define TLS_END_TICKS 30                   /* OPEN or CLOSING without an end: karidns-tls ends a handshake and a CLOSE after 10 s */
 #define TLS_GRACE_TICKS 5                  /* and then, after the Q ring was read until it was empty, this much more */
 #define TLS_STUCK_TICKS 30                 /* there are answers, and karidns-tls takes none */
+#define TLS_BEAT_TICKS 10                  /* connections, and no sign of life: ring (it may sleep without a reason) ... */
+#define TLS_STILL_TICKS 30                 /* ... and this much without one: it is stopped, or hangs.  One that the host gives no time to has as long here as above */
 #define TLS_QUERY_TICKS 120                /* a query without an end: a defect of the Backend.  The longest time-out of a zone is KARIDNS_ZONE_WAIT_MAX_MS; an UPDATE has its own time (tls_back_renew()) */
 
 typedef enum { TLS_S_FREE = 0, TLS_S_OPEN, TLS_S_UP, TLS_S_CLOSING } tls_sstate_t;
@@ -61,6 +63,9 @@ typedef struct {
   int64_t tick_at;
   uint32_t empties;                        /* how often the Q ring was seen empty */
   uint32_t stuck, stuck_at;                /* ticks without a move of the A ring's head, and where it was (1: the ring was empty) */
+  _Atomic uint32_t *beat;                  /* tls_link_mem_t.t_beat */
+  uint32_t still, beat_seen;               /* ticks with connections and without a sign of life, and the last one */
+  bool wake;                               /* tls_back_tick(): the caller is to ring karidns-tls, whatever it waits for */
   tls_shm_t *stats;                        /* hints: karidns-tls can write there too */
   tls_broken_t broken;                     /* the link is not used any more: tls_back_down(), and a new one from the manager */
 } tls_back_t;
@@ -105,7 +110,7 @@ bool tls_back_end(tls_back_t *b, const tls_query_t *q, const uint8_t *msg, size_
 /* karidns-tls sends what is queued and closes: the end of all queries of the connection.  Only for one in UP */
 void tls_back_close(tls_back_t *b, uint32_t slot, uint64_t gen);
 
-/* Once in each turn, before the ring is read.  false: the link is broken */
+/* Once in each turn, before the ring is read.  false: the link is broken.  b->wake says whether karidns-tls is to be rung */
 bool tls_back_tick(tls_back_t *b, int64_t now);
 
 /* For tls_sleep(): what is waited for (it depends on the room now), and whether it is there */

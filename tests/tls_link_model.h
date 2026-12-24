@@ -7,7 +7,7 @@
  * to 350 s (ten times the longest limit); a karidns-tls that dies at any point, and a new link.
  *
  * What must hold, in every run:
- *   - the link is never called broken, except that karidns-tls stood still for 30 s or more;
+ *   - the link is never called broken, except that karidns-tls stood still for 30 s or more, and with a connection it is always called so then;
  *   - every message of a connection reaches the Backend once, whole and in order; every answer belongs to a query of its client that had none, and is whole;
  *   - a connection that ended in order (TLS_WHY_CLIENT, not TLS 1.2) has an end for every whole message; without anything out of the ordinary, every client gets that far or runs into the one
  *     limit that it asks for;
@@ -59,7 +59,9 @@ typedef struct {
   int64_t f_until, b_until;                /* stands still until then */
   int64_t f_wake, b_wake;                  /* the deadline of its sleep */
   bool f_sleeps, b_sleeps;
-  int64_t f_ran;                           /* its last turn */
+  int64_t f_ran;                           /* when it could run last */
+  int64_t f_turn;                          /* its last turn: its last sign of life */
+  bool f_rung;                             /* the Backend rang after some ticks without one */
   bool f_stood;                            /* for 30 s or more, on this link */
   bool odd;                                /* something happened that a client can feel */
   bool link;
@@ -72,7 +74,7 @@ typedef struct {
   uint64_t seed;
 } model_t;
 
-static long g_m_conns, g_m_clean, g_m_restarts, g_m_pauses, g_m_late, g_m_lost, g_m_mem, g_m_unopened, g_m_blocked, g_m_full, g_m_cut, g_m_why[TLS_WHY_N];
+static long g_m_still, g_m_conns, g_m_clean, g_m_restarts, g_m_pauses, g_m_late, g_m_lost, g_m_mem, g_m_unopened, g_m_blocked, g_m_full, g_m_cut, g_m_why[TLS_WHY_N];
 
 static uint32_t m_rand(model_t *m, uint32_t n) {      /* 0 .. n - 1 */
   m->rng ^= m->rng << 13;
@@ -252,6 +254,8 @@ static void m_serve(model_t *m, tls_conn_t *k) {
 
 static void m_front_turn(model_t *m, bool asked) {
   tls_front_t *const f = &m->w->f;
+  m->f_turn = m->now;
+  m->f_rung = false;
   if (!asked) MUST(!tls_ring_any(&f->a));
   int n = tls_front_answers(f, m->per_turn, m->w->buf, m->now);
   if (!asked && f->send.head) {
@@ -382,8 +386,8 @@ static void m_link(model_t *m) {
   w->f.a.cap = w->b.a.cap = m->acap;
   m->link = true;
   m->f_stood = false;
-  m->f_ran = m->now;
-  m->f_sleeps = m->b_sleeps = false;
+  m->f_ran = m->f_turn = m->now;
+  m->f_sleeps = m->b_sleeps = m->f_rung = false;
   m->f_until = m->now;
 }
 
@@ -394,6 +398,7 @@ static void m_back_turn(model_t *m, bool asked) {
     return;
   }
   bool good = tls_back_tick(b, m->now);
+  m->f_rung |= b->wake;
   tls_back_got_t e;
   tls_back_event_t r = TLS_B_NONE;
   for (int n = 0; good && n < m->per_turn; n++) {
@@ -412,7 +417,9 @@ static void m_back_turn(model_t *m, bool asked) {
     if (r <= TLS_B_FULL) break;
   }
   if (b->broken) {
-    MUST(m->f_stood && (b->broken == TLS_BAD_SILENT || b->broken == TLS_BAD_STUCK));
+    if (b->broken == TLS_BAD_STILL) MUST(m->now - m->f_turn >= 1000 * TLS_STILL_TICKS && b->in_use > 0);
+    else MUST(m->f_stood && (b->broken == TLS_BAD_SILENT || b->broken == TLS_BAD_STUCK));
+    g_m_still += b->broken == TLS_BAD_STILL;
     m_restart(m);
     return;
   }
@@ -445,9 +452,10 @@ static void m_back_turn(model_t *m, bool asked) {
 /* ---- the scheduler ---- */
 
 static bool m_front_ready(const model_t *m) {      /* an event that is not the bell */
-  if (!m->f_sleeps || m->nchan || (m->f_wake >= 0 && m->now >= m->f_wake)) return true;
+  if (!m->f_sleeps || m->nchan || m->f_rung || (m->f_wake >= 0 && m->now >= m->f_wake)) return true;
   for (int i = 0; i < M_CONNS; i++) {
     const m_client_t *const c = &m->cl[i];
+    if (c->front_has && m->now - m->f_turn >= TLS_NET_MS) return true;
     if (c->front_has && (c->edge || (m->w->conn[i].state == TLS_C_HANDSHAKE && m->now >= c->shake_at && c->end != M_NO_HANDSHAKE))) return true;
   }
   return false;
@@ -546,10 +554,10 @@ static void test_model(unsigned long runs, uint64_t seed) {
   for (unsigned long i = 0; i < runs && g_failed < 3; i++) m_run(seed + i);
   printf("  %ld connections (%ld ended in order), %ld restarts, %ld pauses, %ld late answers, %ld lost queries, %ld closed for memory, %ld not opened; the Q ring full %ld times, the A ring %ld, a CLOSE without room %ld\n", g_m_conns, g_m_clean,
          g_m_restarts, g_m_pauses, g_m_late, g_m_lost, g_m_mem, g_m_unopened, g_m_blocked, g_m_full, g_m_cut);
-  printf("  ends:");
+  printf("  given up for want of a sign of life: %ld\n  ends:", g_m_still);
   for (int i = 1; i < TLS_WHY_N; i++) printf(" %d: %ld", i, g_m_why[i]);
   printf("\n");
   /* the model has to come to all these places, or it shows nothing */
-  if (runs >= 100) CHECK(g_m_clean && g_m_restarts && g_m_pauses && g_m_late && g_m_lost && g_m_mem && g_m_unopened && g_m_blocked && g_m_full && g_m_cut && g_m_why[TLS_WHY_IDLE] && g_m_why[TLS_WHY_ASKED] &&
+  if (runs >= 300) CHECK(g_m_still && g_m_clean && g_m_restarts && g_m_pauses && g_m_late && g_m_lost && g_m_mem && g_m_unopened && g_m_blocked && g_m_full && g_m_cut && g_m_why[TLS_WHY_IDLE] && g_m_why[TLS_WHY_ASKED] &&
                          g_m_why[TLS_WHY_HANDSHAKE] && g_m_why[TLS_WHY_HANDSHAKE_TIME] && g_m_why[TLS_WHY_LOST] && g_m_why[TLS_WHY_STALLED] && g_m_why[TLS_WHY_MEMORY] && g_m_why[TLS_WHY_NOT_TAKEN]);
 }

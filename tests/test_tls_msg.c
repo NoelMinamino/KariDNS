@@ -173,6 +173,7 @@ static void pump(void) {
   proxy_t *const p = &g_p;
   if (!p->mem) return;
   const int64_t now = ms_now();
+  atomic_fetch_add(&p->mem->t_beat.v, 1);  /* (its deadlines are not looked at here) */
   while (tls_front_answers(&p->f, 64, buf, now) > 0) tls_bell(&p->mem->b_wait.v, TLS_WANT_ROOM, &p->mem->t_rings, p->bell_b);
   if (tls_front_queries(&p->f) > 0) tls_bell(&p->mem->b_wait.v, TLS_WANT_DATA, &p->mem->t_rings, p->bell_b);
   CHECK(p->f.broken == TLS_OK);

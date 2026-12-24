@@ -798,8 +798,8 @@ static void test_sup(void) {
   r1 = v64(&g_tls_shm->reloads);
   CHECK(SUP_UNTIL(v64(&g_tls_shm->reloads) > r1, 10000) && s.epoch == 4);
   /* it stood still; then it ended by itself; then it cannot even be started.  A new start does not forget the reason */
-  static const tls_broken_t slow[] = { TLS_BAD_STUCK, TLS_BAD_SILENT };
-  for (size_t i = 0; i < 2; i++) {
+  static const tls_broken_t slow[] = { TLS_BAD_STILL, TLS_BAD_STUCK, TLS_BAD_SILENT };
+  for (size_t i = 0; i < 3; i++) {
     tls_link_bad(0, slow[i]);
     CHECK(SUP_UNTIL(!s.g.up, 10000) && DOWN_IS(KARIDNS_TLS_DOWN_STILL, slow[i]));
     s.g.restart_at_ms = 0;
@@ -817,20 +817,20 @@ static void test_sup(void) {
   snprintf(s.g.path[0], sizeof(s.g.path[0]), "%s", prog);
   s.g.restart_at_ms = 0;
   r1 = v64(&g_tls_shm->reloads);
-  CHECK(SUP_UNTIL(v64(&g_tls_shm->reloads) > r1, 10000) && !s.g.no_start && s.epoch == 7);
+  CHECK(SUP_UNTIL(v64(&g_tls_shm->reloads) > r1, 10000) && !s.g.no_start && s.epoch == 8);
   /* its end is owed until the socket to the Backend has room: nothing is lost, and the manager does not wait */
   uint32_t last_link = 0;
   while (tls_link_recv(&link, &epoch) > 0) last_link = epoch;
-  CHECK(last_link == 6);
+  CHECK(last_link == 7);
   const tls_ctl_msg_t junk = { 0, 0, 0, 0 };
   while (child_send_fds(s.be_fd, &junk, sizeof(junk), NULL, 0)) {
   }
   kid_kill(&s);
-  CHECK(SUP_UNTIL(!s.g.up, 10000) && s.down_owed == 7);
+  CHECK(SUP_UNTIL(!s.g.up, 10000) && s.down_owed == 8);
   while (tls_link_recv(&link, &epoch) == 0) {
   }
   epoch = 0;
-  CHECK(SUP_UNTIL(s.down_owed == 0, 5000) && tls_link_recv(&link, &epoch) == TLS_CTL_DOWN && epoch == 7);
+  CHECK(SUP_UNTIL(s.down_owed == 0, 5000) && tls_link_recv(&link, &epoch) == TLS_CTL_DOWN && epoch == 8);
   s.g.restart_at_ms = 0;
   const unsigned long long r2 = v64(&g_tls_shm->reloads);
   CHECK(SUP_UNTIL(v64(&g_tls_shm->reloads) > r2, 10000));
