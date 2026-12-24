@@ -1285,7 +1285,12 @@ static void test_dag_plus_option_spelling(void) {
         { { "+tls", "+notls-ca" }, false, false, false, false, 53 }, { { "+https", "+tls-ca" }, false, true, false, true, 443 }, { { "+https", "+tls" }, true, false, false, false, 853 },
         { { "+tls-ca", "+notcp" }, false, false, false, true, 53 }, { { "+tcp", "+tls-ca" }, true, false, true, true, 853 }, { { "+https", "+nohttps" }, false, false, true, false, 53 },
         { { "-p", "53", "+tls" }, true, false, false, false, 53 }, { { "+tls", "-p", "853", "+notls" }, false, false, false, false, 853 },
-        { { "+notls", "example.test", "AXFR" }, false, false, false, false, 53 }, { { "+tls-ca", "+notls", "example.test", "AXFR" }, true, false, false, true, 853 } };
+        { { "+notls", "example.test", "AXFR" }, false, false, false, false, 53 }, { { "+tls-ca", "+notls", "example.test", "AXFR" }, true, false, false, true, 853 },
+        /* a transfer for which TLS or HTTPS was asked does not become plain UDP by +notcp; an ordinary query and ANY do, as in dig */
+        { { "+tls-ca", "+notcp", "example.test", "AXFR" }, true, false, false, true, 853 }, { { "+notcp", "+tls", "example.test", "AXFR" }, true, false, false, false, 853 },
+        { { "+https", "+notcp", "example.test", "TYPE252" }, false, true, false, false, 443 }, { { "+tls-ca", "+notcp", "example.test", "IXFR=1" }, true, false, false, true, 853 },
+        { { "+notcp", "example.test", "AXFR" }, false, false, false, false, 53 }, { { "+tls-ca", "+notcp", "example.test", "ANY" }, false, false, false, true, 53 },
+        { { "+tls", "+notls-ca", "example.test", "ANY" }, true, false, false, false, 853 }, { { "+notls", "example.test", "ANY" }, false, false, false, false, 53 } };
     for (size_t i = 0; i < sizeof(tr) / sizeof(tr[0]); i++) {
         char *a[5] = { "dag" };
         int na = 1;
@@ -1304,8 +1309,28 @@ static void test_dag_plus_option_spelling(void) {
     assert(parse_arg_slice(1, 3, 3, tlsp, &spec) == 0 && spec.qo.use_doh && spec.qo.doh_tls && spec.port == 443 && strcmp(spec.qo.doh_path, "/p") == 0);
     free_query_opts(&spec.qo);
 
+    /* +tls-ca= is +tls-ca: a file that was given before stays, as in dig */
+    char *caf[] = { "dag", "+tls-ca=/f", "+tls-ca=", "example.test" };
+    init_query_spec(&spec);
+    assert(parse_arg_slice(1, 4, 4, caf, &spec) == 0 && spec.qo.tls_ca_set && strcmp(spec.qo.tls_ca_file, "/f") == 0);
+    free_query_opts(&spec.qo);
+    /* a certificate is never verified without a name to compare with (OpenSSL compares nothing with an empty one) */
+    SSL_CTX *cx = SSL_CTX_new(TLS_client_method());
+    assert(cx);
+    static const struct { const char *name; bool verify, ok; } nm[] = { { "", true, false }, { NULL, true, false }, { "", false, true }, { NULL, false, true }, { "h.test", true, true }, { "h.test.", true, true },
+        { "192.0.2.1", true, true }, { "[2001:db8::1]", true, true } };
+    for (size_t i = 0; i < sizeof(nm) / sizeof(nm[0]); i++) {
+        for (int doh = 0; doh < 2; doh++) {
+            SSL *s = SSL_new(cx);
+            assert(s && dag_tls_ssl_peer(s, nm[i].name, nm[i].verify, doh) == nm[i].ok);
+            SSL_free(s);
+        }
+    }
+    SSL_CTX_free(cx);
+
     /* still invalid after the canonical layer: the parser says so */
-    const char *bad[] = { "+sh", "+tr", "+cookies", "+tries", "+nodomain", "+u" };
+    const char *bad[] = { "+sh", "+tr", "+cookies", "+tries", "+nodomain", "+u",
+                           "+tls-hostname", "+tls-hostname=", "+tls-certfile", "+tls-certfile=", "+tls-keyfile", "+tls-keyfile=" };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         char *b[] = { "dag", (char *)bad[i] };
         char *pb = dag_canon_plus_argv(2, b, NULL);

@@ -161,7 +161,7 @@ counted (an error is printed once). \fB+notls\-ca\fR turns it off again. A
 \fB+tls\-hostname=<name>\fR
 The name the certificate must carry (and the SNI) instead of the
 \fB\-\-server1\fR / \fB\-\-server2\fR host, e.g. when the server is given by
-address.
+address. Without a name it is an error (exit status 1).
 .PP
 UDP answers are read on a connected socket (only from the server's address and
 port) and must carry the query's ID (RFC 5452 \[u00A7]9.1); another datagram is

@@ -681,7 +681,11 @@ static SSL *establish_tls(int tcp_sock, const query_opts_t *qo, const char *serv
     if (qo && !qo->use_doh) {
         SSL_set_alpn_protos(ssl, (const unsigned char *)"\x03" "dot", 4);
     }
-    dag_tls_ssl_peer(ssl, qo->tls_hostname ? qo->tls_hostname : server, qo->tls_ca_set, qo->use_doh);
+    if (!dag_tls_ssl_peer(ssl, qo->tls_hostname ? qo->tls_hostname : server, qo->tls_ca_set, qo->use_doh)) {
+        fprintf(stderr, ";; TLS peer certificate verification for %s#%d is not possible: there is no name to verify\n", server, port);
+        SSL_free(ssl);
+        return NULL;
+    }
 
     if (SSL_connect(ssl) <= 0) {
         if (qo->tls_ca_set) {

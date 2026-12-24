@@ -5080,9 +5080,12 @@ static void set_str(char **s, const char *v) {
 void dag_resolve_transport(query_spec_t *spec) {
     query_opts_t *qo = &spec->qo;
     uint16_t t = 0;
-    /* a zone transfer goes over a stream (dig: the type sets tcp_mode), not when UDP was asked for */
-    const bool xfr = spec->qtype_s && !spec->force_udp && (strncasecmp(spec->qtype_s, "IXFR", 4) == 0 || (resolve_qtype(spec->qtype_s, &t) && (t == 251 || t == 252)));
-    const bool stream = spec->tcp_mode || xfr, tls = qo->tls_mode || (qo->tls_ca_set && !qo->https_mode);
+    if (spec->qtype_s && strncasecmp(spec->qtype_s, "IXFR", 4) == 0) t = 251;
+    else if (spec->qtype_s && !resolve_qtype(spec->qtype_s, &t)) t = 0;
+    const bool xfr = t == 251 || t == 252, tls = qo->tls_mode || (qo->tls_ca_set && !qo->https_mode);
+    /* a zone transfer and ANY go over a stream without +tcp too (dig: the type sets tcp_mode), not after +notcp; but a transfer for which TLS or HTTP was asked is never sent over plain
+     * UDP (AXFR as in dig; dig sends an IXFR with +notcp over UDP in the clear) */
+    const bool stream = spec->tcp_mode || ((xfr || t == 255) && !spec->force_udp) || (xfr && (tls || qo->https_mode));
     qo->use_tls = stream && tls;
     qo->use_doh = stream && !tls && qo->https_mode;
     spec->use_tcp = qo->use_tcp = spec->tcp_mode && (spec->tcp_mode_set || !(qo->use_tls || qo->use_doh));   /* (with TLS and HTTP it says that +tcp was given) */
@@ -5632,9 +5635,12 @@ static int parse_query_arg(int argc, char **argv, int i, query_spec_t *spec) {
             tls_opt(spec, true, false); spec->qo.tls_mode = true;
         } else if (strcmp(arg, "+notls") == 0) {
             tls_opt(spec, false, false); spec->qo.tls_mode = false;
-        } else if (strncmp(arg, "+tls-ca=", 8) == 0) {
+        } else if (dag_tls_value_missing(arg)) {
+            fprintf(stderr, "Usage:  dag [@server] [-p port] [name] [type] [options]\n");
+            return -1;
+        } else if (strncmp(arg, "+tls-ca=", 8) == 0 && arg[8]) {
             tls_opt(spec, true, true); set_str(&spec->qo.tls_ca_file, arg + 8);
-        } else if (strcmp(arg, "+tls-ca") == 0) {
+        } else if (strcmp(arg, "+tls-ca") == 0 || strcmp(arg, "+tls-ca=") == 0) {
             tls_opt(spec, true, true);   /* (a file that was given before stays, as in dig) */
         } else if (strcmp(arg, "+notls-ca") == 0) {
             tls_opt(spec, false, false); spec->qo.tls_ca_set = false;

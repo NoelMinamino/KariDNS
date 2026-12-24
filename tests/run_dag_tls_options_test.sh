@@ -55,6 +55,15 @@ done <<'EOT'
 +notcp +tls-ca|UDP|-
 +notcp +tls-ca +tls-hostname=h.test|UDP|-
 +tls-hostname=h.test +notls-ca +https|DoH sni=h.test|443
++tls-ca +notcp AXFR|DoT sni=-|-
++notcp +tls-ca +tls-hostname=h.test AXFR|DoT sni=h.test|-
++tls +notcp AXFR|DoT sni=-|-
++https +notcp AXFR|DoH sni=-|-
++tls-ca +notcp IXFR=1|DoT sni=-|-
++notcp AXFR|UDP|-
++tls +notls-ca ANY|DoT sni=-|-
++tls-ca +notcp ANY|UDP|-
+(no option) ANY|TCP|-
 EOT
 "$DAG" -r @127.0.0.1 -p 53 +tls +tries=1 +time=1 +nohexdump x.test A 2>&1 | grep -q '127\.0\.0\.1#53' || fail "-p 53 +tls: the port that was given"
 [ "$FAILED" -eq 0 ] && echo "ok: the transport and the port of the options, in either order"
@@ -107,6 +116,39 @@ kill "$MPID"; wait "$MPID" 2>/dev/null; MPID=""
 # (RFC 7858 3.1, IANA: ALPN "dot"; dag named none that OpenSSL took)
 sed -n 's/.*alpn_dot=\([0-9]*\) alpn_none=\([0-9]*\).*/\1 \2/p' "$W/mock.log" | awk '{ exit !($1 >= 4 && $2 == 0) }' || fail "the ALPN of +tls: $(tail -1 "$W/mock.log")"
 [ "$FAILED" -eq 0 ] && echo "ok: +tls-ca alone is a verified query over TLS, also in dag -f, ~/.digrc and --replay"
+
+# ---------------------------------------------------------------- 4. an option without its value: the message of dig, exit status 1, nothing sent
+# The certificate of these servers has no name that dag looks at: with an empty name OpenSSL compared nothing, and any certificate of a trusted CA was good.
+B=$FAILED
+for h in "" --doh; do
+    # shellcheck disable=SC2086
+    "$MOCK" --serve "$W" --cert cn-only $h > "$W/mock.log" 2>&1 & MPID=$!
+    kari_wait_log "$W/mock.log" '^port ' 10 || { cat "$W/mock.log"; echo "FAIL: dns_tls_mock did not start"; exit 1; }
+    P=$(sed -n 's/^port //p' "$W/mock.log"); Q="-p $P +time=10 +tries=1 +nohexdump"; t="+tls"; r=tls
+    [ -z "$h" ] || { t=+https; r=doh; }
+    # refused MESSAGE WHAT: the last command (its status in $rc)
+    refused() { [ "$rc" -eq 1 ] && grep -q "^;; TLS $1 is not specified" "$W/err" && ! grep -q NOERROR "$W/out" || fail "$t $2: exit $rc: $(tail -2 "$W/out") $(head -3 "$W/err")"; }
+    # shellcheck disable=SC2086
+    "$DAG" -r @127.0.0.1 $Q $t "$CA" www.example.test > "$W/out" 2> "$W/err"; bad "$t, a certificate without the address"
+    for v in "" =; do
+        for o in "+tls-hostname|hostname" "+tls-certfile|certificate file" "+tls-keyfile|private key file"; do
+            # shellcheck disable=SC2086
+            "$DAG" -r @127.0.0.1 $Q $t "$CA" "${o%|*}$v" www.example.test > "$W/out" 2> "$W/err"; rc=$?; refused "${o#*|}" "${o%|*}$v"
+        done
+        # shellcheck disable=SC2086
+        "$DAG" -r @127.0.0.1 $Q $t "$CA" "+tls-hostname$v" $H +notls-hostname www.example.test > "$W/out" 2> "$W/err"; rc=$?; refused hostname "+tls-hostname$v and a name after it"
+        echo "@127.0.0.1 $t $CA +tls-hostname$v www.example.test" > "$W/batch"
+        # shellcheck disable=SC2086
+        "$DAG" -r $Q -f "$W/batch" > "$W/out" 2> "$W/err"; rc=$?; refused hostname "+tls-hostname$v in dag -f"
+        echo "$t $CA +tls-hostname$v" > "$W/home/.digrc"
+        # shellcheck disable=SC2086
+        HOME="$W/home" "$DAG" @127.0.0.1 $Q www.example.test > "$W/out" 2> "$W/err"; rc=$?; refused hostname "+tls-hostname$v in ~/.digrc"
+        "$DAG" --replay "$W/one" --server1 "127.0.0.1:$P" --transport $r "$CA" "+tls-hostname$v" --timeout-ms 10000 > "$W/out" 2> "$W/err"; rc=$?; refused hostname "+tls-hostname$v with --replay"
+    done
+    kill "$MPID"; wait "$MPID" 2>/dev/null; MPID=""
+    grep -q '^conns=1 .* queries=0 ' "$W/mock.log" || fail "$t: more than the one connection that was refused: $(tail -1 "$W/mock.log")"
+done
+[ "$FAILED" -eq "$B" ] && echo "ok: +tls-hostname, +tls-certfile and +tls-keyfile without a value send nothing"
 
 [ "$FAILED" -eq 0 ] && echo "PASS: the TLS options of dag"
 exit "$FAILED"

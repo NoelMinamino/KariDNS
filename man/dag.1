@@ -288,23 +288,28 @@ Every \fB+tls\-*\fR option below asks for a verified certificate and so means
 DoT by itself, \fB+tls\fR is not needed; with \fB+https\fR it is DNS over HTTPS,
 verified. The options go together as in \fBdig\fR 9.20: the last \fB+[no]tls\fR,
 \fB+[no]tls\-*\fR or \fB+https\fR decides between a stream and UDP, so
-\fB+tls\-ca +notls\fR and \fB+tls +notls\-ca\fR are plain UDP queries;
-\fB+notcp\fR before or after them is UDP too; \fB+tls\fR goes before
-\fB+https\fR. One difference: after \fB+http\-plain\fR a later \fB+https\fR is
-HTTPS in \fBdag\fR; \fBdig\fR keeps to plain HTTP.
+\fB+tls\-ca +notls\fR and \fB+tls +notls\-ca\fR are plain UDP queries, not
+encrypted; \fB+notcp\fR (\fB+udp\fR) before or after any of them, \fB+tls\fR or
+\fB+https\fR is plain UDP too. An \fBAXFR\fR or \fBIXFR\fR for which TLS or
+HTTPS was asked keeps it with \fB+notcp\fR (\fBdig\fR sends such an \fBIXFR\fR
+over plain UDP), and \fBANY\fR goes over a stream by itself, so \fB+tls
++notls\-ca\fR with \fBANY\fR is still DoT. \fB+tls\fR goes before
+\fB+https\fR. Another difference: after \fB+http\-plain\fR a later \fB+https\fR
+is HTTPS in \fBdag\fR; \fBdig\fR keeps to plain HTTP.
 .RE
 .TP 8
 \fB+tls\-ca[=file]\fR
 Verify the certificate of the TLS server (and use TLS: see \fB+tls\fR). If a PEM
-\fBfile\fR is specified, certificate authorities are loaded from it; otherwise,
-the system default trust store is used. \fB+notls\-ca\fR disables certificate
-validation. The certificate must carry the name of the server
-(\fB+tls\-hostname\fR) or its address: with \fB+tls\fR in its subjectAltName
-(RFC 8310 \[u00A7]8.1; the Subject is not looked at), with \fB+https\fR the
-Common Name of the Subject counts when it has no DNS name there, both as in
-\fBdig\fR 9.20. Without \fB+tls\-hostname\fR the address of the server must be
-in the certificate; \fBdig\fR 9.20 compares neither a name nor the address then,
-so it accepts any certificate of a trusted CA.
+\fBfile\fR is specified, certificate authorities are loaded from it
+(\fB+tls\-ca=\fR without a file is \fB+tls\-ca\fR: a file that was given before
+stays); otherwise, the system default trust store is used. \fB+notls\-ca\fR
+disables certificate validation. The certificate must carry the name of the
+server (\fB+tls\-hostname\fR) or its address: with \fB+tls\fR in its
+subjectAltName (RFC 8310 \[u00A7]8.1; the Subject is not looked at), with
+\fB+https\fR the Common Name of the Subject counts when it has no DNS name
+there, both as in \fBdig\fR 9.20. Without \fB+tls\-hostname\fR the address of
+the server must be in the certificate; \fBdig\fR 9.20 compares neither a name
+nor the address then, so it accepts any certificate of a trusted CA.
 .TP 8
 \fB+tls\-certfile=file\fR, \fB+tls\-keyfile=file\fR
 Set client certificate chain and private key in PEM format for mutual TLS (mTLS)
@@ -314,7 +319,10 @@ with a file that cannot be used, no query is sent, as in \fBdig\fR (exit status
 .TP 8
 \fB+tls\-hostname=hostname\fR
 Specify the expected Server Name Indication (SNI) and hostname for TLS
-certificate verification.
+certificate verification. Without a name (\fB+tls\-hostname\fR,
+\fB+tls\-hostname=\fR) it is an error, as in \fBdig\fR: exit status 1 and no
+query (0.7.x took an empty name and then compared no name at all). The same
+holds for \fB+tls\-certfile=\fR and \fB+tls\-keyfile=\fR.
 .TP 8
 \fB+[no]https[=endpoint]\fR
 Use \fBDNS over HTTPS (DoH)\fR (RFC 8484) over TLS. Default port is 443; default
@@ -1401,9 +1409,11 @@ options given on the command line (transport, display, EDNS, TSIG,
 \fB+[no]tcp\fR and \fB+[no]vc\fR, which \fBdig\fR 9.20 ignores on batch lines
 (the transport is the one given on the command line); the lines run in one
 process, so \fB+keepopen\fR keeps the TCP/TLS/HTTPS connection open across
-lines. The first query prints the full banner, later lines only the \fB; <<>>
-dag <<>> ...\fR line. The exit status is that of the last line that failed
-(e.g. 9 when its servers could not be reached), 0 when all lines got an answer.
+lines. A line with an invalid option is not sent and the next ones are
+(\fBdig\fR ends there). The first query prints the full banner, later lines only
+the \fB; <<>> dag <<>> ...\fR line. The exit status is that of the last line
+that failed (e.g. 9 when its servers could not be reached), 0 when all lines got
+an answer.
 .PP
 .RS 2
 .nf

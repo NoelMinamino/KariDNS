@@ -56,11 +56,22 @@ bool dag_tls_ctx_verify(SSL_CTX *ctx, const char *ca_file, bool default_store) {
     return true;
 }
 
-void dag_tls_ssl_peer(SSL *ssl, const char *raw_sni_host, bool verify, bool doh) {
+bool dag_tls_value_missing(const char *arg) {
+    static const struct { const char *opt, *what; } need[] = { { "+tls-hostname", "hostname" }, { "+tls-certfile", "certificate file" }, { "+tls-keyfile", "private key file" } };
+    for (size_t k = 0; k < sizeof(need) / sizeof(need[0]); k++) {
+        const size_t n = strlen(need[k].opt);
+        if (strncmp(arg, need[k].opt, n) != 0 || (arg[n] && strcmp(arg + n, "=") != 0)) continue;
+        fprintf(stderr, ";; TLS %s is not specified\nInvalid option: %s\n", need[k].what, need[k].opt);
+        return true;
+    }
+    return false;
+}
+
+bool dag_tls_ssl_peer(SSL *ssl, const char *raw_sni_host, bool verify, bool doh) {
     char clean_sni_host[256];
     const char *check_host = raw_sni_host;
 
-    if (!raw_sni_host) return;
+    if (!raw_sni_host || !raw_sni_host[0]) return !verify;
     size_t slen = strlen(raw_sni_host);
     if (raw_sni_host[0] == '[' && slen > 2 && raw_sni_host[slen - 1] == ']') {
         size_t inner_len = slen - 2;
@@ -99,8 +110,8 @@ void dag_tls_ssl_peer(SSL *ssl, const char *raw_sni_host, bool verify, bool doh)
         else hostflags |= X509_CHECK_FLAG_ALWAYS_CHECK_SUBJECT;
 #endif
         X509_VERIFY_PARAM_set_hostflags(vpm, hostflags);
-        if (sni_is_ip) X509_VERIFY_PARAM_set1_ip_asc(vpm, check_host);
-        else X509_VERIFY_PARAM_set1_host(vpm, check_host, 0);
+        return (sni_is_ip ? X509_VERIFY_PARAM_set1_ip_asc(vpm, check_host) : X509_VERIFY_PARAM_set1_host(vpm, check_host, 0)) == 1;
     }
+    return true;
 }
 

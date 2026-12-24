@@ -13,9 +13,13 @@
  *
  * dag_tls_ssl_peer(): the SNI (RFC 6066 §3: a host name without the trailing dot, never an address) of host, and with verify
  * the name or the address the certificate must carry, in its subjectAltName (RFC 8310 §8.1); with doh the Common Name counts when there is
- * none, as in dig.  host may be "[v6addr]". */
+ * none, as in dig.  host may be "[v6addr]".  false: verify, and there is no name to compare with (OpenSSL compares nothing with an empty name, and any certificate of a trusted CA would
+ * do): the caller must not go on with ssl.
+ *
+ * dag_tls_value_missing(): arg is +tls-hostname, +tls-certfile or +tls-keyfile without a value; the message (dig's words) is printed. */
 bool dag_tls_ctx_verify(SSL_CTX *ctx, const char *ca_file, bool default_store);
-void dag_tls_ssl_peer(SSL *ssl, const char *host, bool verify, bool doh);
+bool dag_tls_ssl_peer(SSL *ssl, const char *host, bool verify, bool doh);
+bool dag_tls_value_missing(const char *arg);
 
 /* dag_tls_end(): the end of a TLS connection (ssl may be NULL: the handshake failed): the close_notify, and our direction of the socket is closed.  The socket itself is kept for a
  * while, so that the server's close_notify is not answered with a reset (tools/common/dq_close.h says what those resets do on FreeBSD).

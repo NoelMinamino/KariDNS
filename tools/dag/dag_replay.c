@@ -1030,7 +1030,11 @@ static ssize_t replay_exchange_tls(const char *server, int port, bool doh,
     }
     SSL_set_fd(ssl, (int)fd);
     /* RFC 6066 SNI (not for an address); with +tls-ca the name (or address) the certificate must carry */
-    dag_tls_ssl_peer(ssl, g_replay_tls_hostname ? g_replay_tls_hostname : server, g_replay_tls_verify, doh);
+    if (!dag_tls_ssl_peer(ssl, g_replay_tls_hostname ? g_replay_tls_hostname : server, g_replay_tls_verify, doh)) {
+        static atomic_flag unnamed = ATOMIC_FLAG_INIT;
+        if (replay_once(&unnamed)) fprintf(stderr, "[ERROR] TLS peer certificate verification for %s:%d is not possible: there is no name to verify (such answers count as failed; said once)\n", server, port);
+        goto done;
+    }
     if (!doh) {
         SSL_set_alpn_protos(ssl, (const unsigned char *)"\x03" "dot", 4);  // RFC 7858 §3.1
     } else {
@@ -1740,9 +1744,11 @@ static int run_replay_mode_args(int argc, char **argv) {
             opts.dnssec = true;
         } else if (strcmp(argv[idx], "+nodnssec") == 0 || strcmp(argv[idx], "+nodo") == 0) {
             opts.dnssec = false;
-        } else if (strncmp(argv[idx], "+tls-ca=", 8) == 0) {   /* T2-L1: as dag's +tls / +https */
+        } else if (dag_tls_value_missing(argv[idx])) {
+            return 1;
+        } else if (strncmp(argv[idx], "+tls-ca=", 8) == 0 && argv[idx][8]) {   /* T2-L1: as dag's +tls / +https */
             opts.tls_ca_file = argv[idx] + 8;
-        } else if (strcmp(argv[idx], "+tls-ca") == 0) {
+        } else if (strcmp(argv[idx], "+tls-ca") == 0 || strcmp(argv[idx], "+tls-ca=") == 0) {
             opts.tls_default_store = true;
         } else if (strcmp(argv[idx], "+notls-ca") == 0) {
             opts.tls_default_store = false;
@@ -1774,7 +1780,6 @@ static int run_replay_mode_args(int argc, char **argv) {
     const bool tls_asked = opts.tls_default_store || opts.tls_ca_file || opts.tls_hostname;
     if (tls_asked) {
         opts.tls_default_store = true;
-        if (opts.tls_ca_file && !opts.tls_ca_file[0]) opts.tls_ca_file = NULL;   /* ("+tls-ca=": the anchors of the system) */
         if (!opts.transport_explicit) {
             snprintf(opts.transport, sizeof(opts.transport), "tls");
             opts.transport_explicit = true;

@@ -153,16 +153,16 @@ The same rules apply on the command line, in `~/.digrc`, in `-f` batch lines and
 `+[no]tls`
 : Use **DNS over TLS (DoT)** (RFC 7858), on port 853 unless `-p` gives another.
 
-  Every `+tls-*` option below asks for a verified certificate and so means DoT by itself, `+tls` is not needed; with `+https` it is DNS over HTTPS, verified. The options go together as in `dig` 9.20: the last `+[no]tls`, `+[no]tls-*` or `+https` decides between a stream and UDP, so `+tls-ca +notls` and `+tls +notls-ca` are plain UDP queries; `+notcp` before or after them is UDP too; `+tls` goes before `+https`. One difference: after `+http-plain` a later `+https` is HTTPS in `dag`; `dig` keeps to plain HTTP.
+  Every `+tls-*` option below asks for a verified certificate and so means DoT by itself, `+tls` is not needed; with `+https` it is DNS over HTTPS, verified. The options go together as in `dig` 9.20: the last `+[no]tls`, `+[no]tls-*` or `+https` decides between a stream and UDP, so `+tls-ca +notls` and `+tls +notls-ca` are plain UDP queries, not encrypted; `+notcp` (`+udp`) before or after any of them, `+tls` or `+https` is plain UDP too. An `AXFR` or `IXFR` for which TLS or HTTPS was asked keeps it with `+notcp` (`dig` sends such an `IXFR` over plain UDP), and `ANY` goes over a stream by itself, so `+tls +notls-ca` with `ANY` is still DoT. `+tls` goes before `+https`. Another difference: after `+http-plain` a later `+https` is HTTPS in `dag`; `dig` keeps to plain HTTP.
 
 `+tls-ca[=file]`
-: Verify the certificate of the TLS server (and use TLS: see `+tls`). If a PEM `file` is specified, certificate authorities are loaded from it; otherwise, the system default trust store is used. `+notls-ca` disables certificate validation. The certificate must carry the name of the server (`+tls-hostname`) or its address: with `+tls` in its subjectAltName (RFC 8310 §8.1; the Subject is not looked at), with `+https` the Common Name of the Subject counts when it has no DNS name there, both as in `dig` 9.20. Without `+tls-hostname` the address of the server must be in the certificate; `dig` 9.20 compares neither a name nor the address then, so it accepts any certificate of a trusted CA.
+: Verify the certificate of the TLS server (and use TLS: see `+tls`). If a PEM `file` is specified, certificate authorities are loaded from it (`+tls-ca=` without a file is `+tls-ca`: a file that was given before stays); otherwise, the system default trust store is used. `+notls-ca` disables certificate validation. The certificate must carry the name of the server (`+tls-hostname`) or its address: with `+tls` in its subjectAltName (RFC 8310 §8.1; the Subject is not looked at), with `+https` the Common Name of the Subject counts when it has no DNS name there, both as in `dig` 9.20. Without `+tls-hostname` the address of the server must be in the certificate; `dig` 9.20 compares neither a name nor the address then, so it accepts any certificate of a trusted CA.
 
 `+tls-certfile=file`, `+tls-keyfile=file`
 : Set client certificate chain and private key in PEM format for mutual TLS (mTLS) authentication. Both options must be provided together: with one of them, or with a file that cannot be used, no query is sent, as in `dig` (exit status 9; `dig` ends with 0).
 
 `+tls-hostname=hostname`
-: Specify the expected Server Name Indication (SNI) and hostname for TLS certificate verification.
+: Specify the expected Server Name Indication (SNI) and hostname for TLS certificate verification. Without a name (`+tls-hostname`, `+tls-hostname=`) it is an error, as in `dig`: exit status 1 and no query (0.7.x took an empty name and then compared no name at all). The same holds for `+tls-certfile=` and `+tls-keyfile=`.
 
 `+[no]https[=endpoint]`
 : Use **DNS over HTTPS (DoH)** (RFC 8484) over TLS. Default port is 443; default endpoint URI path is `/dns-query`. Request method defaults to HTTP POST. As in `dig` 9.20, `+http` is an abbreviation of `+https` (TLS), not plain HTTP.
@@ -671,7 +671,7 @@ several queries (name / type / class tuples, as on the command line). Every line
 options given on the command line (transport, display, EDNS, TSIG, `@server`, `-p`, ...) and the options on the
 line override them, except `+[no]tcp` and `+[no]vc`, which `dig` 9.20 ignores on batch lines (the transport is the
 one given on the command line); the lines run in one process, so `+keepopen` keeps the TCP/TLS/HTTPS connection open across
-lines. The first query prints the full banner, later lines only the `; <<>> dag <<>> ...` line. The exit status is
+lines. A line with an invalid option is not sent and the next ones are (`dig` ends there). The first query prints the full banner, later lines only the `; <<>> dag <<>> ...` line. The exit status is
 that of the last line that failed (e.g. 9 when its servers could not be reached), 0 when all lines got an answer.
 
 ```sh
