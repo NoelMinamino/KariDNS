@@ -15375,6 +15375,35 @@ static void klater_cases(void) {
     while (nt_take(last, 8) > 0) {}
     klater_tick(zn, time(NULL), true);
     CHECK_MSG(klater_due(time(NULL), zn) == 1, "the zone left memory in the middle of a tick, after the end of notify-delay: the NOTIFY went with it");
+    /* a NOTIFY that waits keeps the apex it is sent from when only the time of its zone is written again */
+    CHECK(attach_mem(zn, 10000));
+    klater_mark(zn, t0 + 5000);
+    CHECK(evict_zone(zn));
+    notify_ring_empty();
+    while (nt_take(last, 8) > 0) {}
+    dbreg_notify_sent("default", zn, t0 + 6000);
+    control_zone_notify_queue(t0 + 5999);
+    CHECK(nt_take(last, 8) == 0);
+    control_zone_notify_queue(t0 + 6000);
+    CHECK_MSG(nt_take(last, 8) == 1 && last[0] == 82 && !in_memory(zn) && notify_wait_count(false) == waits0, "the NOTIFY that waited lost what it is sent from: it was not sent, or its zone was asked for");
+    /* the control thread took the NOTIFY out of a queue and found the zone in memory, and it leaves before the claim: the NOTIFY is sent now, not left as a mark of an entry that nobody looks at again */
+    CHECK(attach_mem(zn, 10000));
+    klater_mark(zn, t0 + 5000);
+    g_klater_zone = zn;
+    g_klater_out = false;
+    rcu_aux_read_lock();
+    {
+        zone_db_entry_t *const e = dbreg_lookup_entry("default", zn);
+        CHECK(e != NULL);
+        klater_hook();                                                   /* (memory-limit takes the zone) */
+        CHECK(g_klater_out);
+        if (e && g_klater_out) {
+            CHECK_MSG(dbreg_notify_claim(e, t0, true) == DBREG_NOTIFY_SEND && !atomic_load(&e->notify_now), "a NOTIFY was left with an entry that is not in memory any more");
+            CHECK(dbreg_notify_claim(e, t0, false) == DBREG_NOTIFY_NONE);
+        }
+    }
+    rcu_aux_read_unlock();
+    CHECK_MSG(klater_due(t0 + 5000, zn) == 1, "the NOTIFY that waits in the table was taken away by an entry that has left memory");
     /* the time of a zone moves back with each NOTIFY, never forward */
     dbreg_notify_sent("default", zn, t0 + 3000);
     dbreg_notify_sent("default", zn, t0 + 6000);

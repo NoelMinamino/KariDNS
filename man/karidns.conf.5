@@ -7239,14 +7239,15 @@ may be taken out while its NOTIFY waits; its NS hosts, their glue and its
 settings are kept with the NOTIFY, which is sent from them without reading the
 zone. When more NOTIFYs than that wait, the ones that are due first are sent
 before the delay is over (\fB[Notify] more than 2048 NOTIFYs of zones that left
-memory wait ...\fR, once a minute); a zone with more than 8 NS names, and one
-that finds no place at all, is notified at the next tick (a second), before the
-delay is over, and leaves memory then. A zone that has nobody to notify does not
-wait, and the NOTIFY of a zone that is not served any more (\fBdatabase
-none;\fR) is dropped. A NOTIFY that waits is lost when the server stops: the
-secondaries find the change at their next refresh. The observatory counts of
-\fBnotify_sent\fR are not kept for it (the log line \fB[Notify] zone '...' (data
-out of memory): NOTIFY to N address(es)\fR is).
+memory wait ...\fR, once a minute); a zone with more than 8 NS names or more
+than 8 addresses for one of them, and one that finds no place at all, is
+notified at the next tick (a second), before the delay is over, and leaves
+memory then. A zone that has nobody to notify does not wait, and the NOTIFY of a
+zone that is not served any more (\fBdatabase none;\fR) is dropped. A NOTIFY
+that waits is lost when the server stops, and can also be lost when memory runs
+out: the secondaries find the change at their next refresh. The observatory
+counts of \fBnotify_sent\fR are not kept for it (the log line \fB[Notify]
+zone '...' (data out of memory): NOTIFY to N address(es)\fR is).
 .IP \(bu 2
 \fBA CNAME or the glue of a name server that leads into a zone that is out of
 memory.\fR The answer is what it is without that zone, and the zone is asked for
