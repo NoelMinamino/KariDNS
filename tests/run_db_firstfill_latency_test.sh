@@ -244,7 +244,7 @@ diag_dtrace_stop() {
     echo "  dtrace: $(grep -c ' wait [0-9]* ms tid ' "$T/diag.dt" 2>/dev/null) waits of a server thread on a mutex over 50 ms"
 }
 # What a lost query needs to be explained from one CI log (none of it is gated):
-#   - which queries: tcpdump on the loopback, read by $T/diag.pairs.pl as it goes: every query to the server with no answer after 1 s, when, its name, its source
+#   - which queries: tcpdump on the loopback, read by $T/pairs.pl as it goes: every query to the server with no answer after 1 s, when, its name, its source
 #     port and id, and when the answer came if one did (a query that is not in the capture never left the client);
 #   - where a packet can be lost below the server, before and after the fill: UDP's counters, the netisr queues (netstat -Q), their drops;
 #   - the server's drop counters and every counter of the ingest thread; its threads with their state, CPU time and wait channel are in the samples (they have no
@@ -256,8 +256,9 @@ net_counters() {
 }
 PAIRS_PIDS=""
 pairs_start() {
-    PAIRS_PIDS=""
-    command -v tcpdump > /dev/null 2>&1 || return 0
+    PAIRS_PIDS=""; PAIRS_ERR=""
+    rm -f "$T/pairs.out" "$T/pairs.err"
+    command -v tcpdump > /dev/null 2>&1 || { PAIRS_ERR="tcpdump is not installed"; return 0; }
     cat > "$T/pairs.pl" <<'EOF'
 use strict; use warnings;
 my ($port, $t0) = @ARGV;
@@ -283,20 +284,22 @@ EOF
     rm -f "$T/pairs.fifo"; mkfifo "$T/pairs.fifo" || return 0
     perl "$T/pairs.pl" "$PA" "$T0" < "$T/pairs.fifo" > "$T/pairs.out" 2>&1 &
     PAIRS_PIDS="$!"
-    tcpdump -i lo0 -n -l -tt -s 128 -T domain udp port "$PA" > "$T/pairs.fifo" 2> "$T/pairs.err" &
+    tcpdump -p -i lo0 -n -l -tt -s 128 -T domain udp port "$PA" > "$T/pairs.fifo" 2> "$T/pairs.err" &
     PAIRS_PIDS="$! $PAIRS_PIDS"
 }
 pairs_stop() {      # (the last queries have had their second: the loads have ended)
     [ -n "$PAIRS_PIDS" ] || return 0
     set -- $PAIRS_PIDS
-    sleep 1; kill -TERM "$1" 2>/dev/null; wait "$1" 2>/dev/null; wait "$2" 2>/dev/null
+    sleep 1; kill -TERM "$1" 2>/dev/null; wait "$1" 2>/dev/null; rc=$?; wait "$2" 2>/dev/null
+    [ "$rc" = 0 ] || PAIRS_ERR="tcpdump ended with status $rc"      # (stopped by us it ends with 0)
     PAIRS_PIDS=""
 }
 loss_report() {
     # (tcpdump sees a packet of lo0 before the netisr queue, which drops what does not fit: a query with no answer in the capture, or one answered in it and
     # lost by the client, with QDrops / intr_queue_drops grown in the same seconds (the samples) and no drop of the server, was lost by the host)
     echo "  queries without an answer within 1 s (tcpdump on lo0):"
-    if [ -s "$T/pairs.out" ]; then sed 's/^/    /' "$T/pairs.out"; else echo "    (no capture)"; fi
+    if [ -n "${PAIRS_ERR:-}" ]; then echo "    (no capture: $PAIRS_ERR)"; sed 's/^/    /' "$T/pairs.err" 2>/dev/null
+    elif [ -s "$T/pairs.out" ]; then sed 's/^/    /' "$T/pairs.out"; else echo "    (no capture)"; fi
     grep -i 'packets' "$T/pairs.err" 2>/dev/null | sed 's/^/    tcpdump: /'
     for w in before after; do echo "  the host's counters $w the fill:"; sed 's/^/    /' "$T/net.$w"; done
     echo "  the ingest thread:"; $KA -t 5 store -k 2>/dev/null | grep -E '^store\.(ingest|zones|lookup|park)\.' | sed 's/^/    /'
