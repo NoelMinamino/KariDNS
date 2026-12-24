@@ -42,6 +42,13 @@ fi
 
 FAILED=0
 
+# mock_port NAME: a mock binds a port that the kernel gives it and writes "port N" into $TMP_DIR/NAME.  (A port made of the PID can belong to a server of another test: the bind of the
+# mock failed then, the wait for the port found that server, and dag asked it: the LOC check got the REFUSED of a karidns.)
+mock_port() {
+    kari_wait_log "$TMP_DIR/$1" '^port ' 10 || { echo "FAILED: the mock server for $1 did not start" >&2; exit 1; }
+    sed -n 's/^port //p' "$TMP_DIR/$1"
+}
+
 run_check() {
     NAME="$1"
     CMD="$2"
@@ -225,7 +232,6 @@ echo "=== 3. Testing TCP Stream Buffer Bounds (rlen > resp_cap) ==="
 if ! command -v perl >/dev/null 2>&1; then
     echo "[-] perl is not installed; skipping mock server network tests."
 else
-    PORT_TCP=$(kari_port 0 $((21000 + $$ % 8000)))
     cat <<'PL_EOF' > "$TMP_DIR/mock_tcp_oversize.pl"
 use strict;
 use warnings;
@@ -234,7 +240,8 @@ use Socket;
 my $port = $ARGV[0];
 socket(my $srv, PF_INET, SOCK_STREAM, getprotobyname("tcp")) or die "socket: $!";
 setsockopt($srv, SOL_SOCKET, SO_REUSEADDR, 1);
-bind($srv, sockaddr_in($port, INADDR_ANY)) or die "bind: $!";
+bind($srv, sockaddr_in($port, inet_aton("127.0.0.1"))) or die "bind: $!";
+$| = 1; print "port ", (sockaddr_in(getsockname($srv)))[0], "\n";
 listen($srv, 5) or die "listen: $!";
 
 while (my $paddr = accept(my $client, $srv)) {
@@ -253,9 +260,9 @@ while (my $paddr = accept(my $client, $srv)) {
 }
 PL_EOF
 
-    perl "$TMP_DIR/mock_tcp_oversize.pl" "$PORT_TCP" &
+    perl "$TMP_DIR/mock_tcp_oversize.pl" 0 > "$TMP_DIR/PORT_TCP" &
     TCP_PID=$!
-    kari_wait_tcp_port "$PORT_TCP" || true
+    PORT_TCP=$(mock_port PORT_TCP)
 
     run_check "TCP oversized length prefix terminates safely without crash" \
         "$DAG @127.0.0.1 -p $PORT_TCP example.com A +tcp +timeout=10" \
@@ -283,7 +290,6 @@ PL_EOF
         "(NOERROR|status: NOERROR|timed out|no servers could be reached|connection refused)"
 
     echo "--- 4-2. Local Mock HTTP Server (Content-Length & URI Building) ---"
-    PORT_DOH=$(kari_port 100 $((22000 + $$ % 8000)))
     cat <<'PL_EOF' > "$TMP_DIR/mock_doh_server.pl"
 use strict;
 use warnings;
@@ -292,7 +298,8 @@ use Socket;
 my $port = $ARGV[0];
 socket(my $srv, PF_INET, SOCK_STREAM, getprotobyname("tcp")) or die "socket: $!";
 setsockopt($srv, SOL_SOCKET, SO_REUSEADDR, 1);
-bind($srv, sockaddr_in($port, INADDR_ANY)) or die "bind: $!";
+bind($srv, sockaddr_in($port, inet_aton("127.0.0.1"))) or die "bind: $!";
+$| = 1; print "port ", (sockaddr_in(getsockname($srv)))[0], "\n";
 listen($srv, 5) or die "listen: $!";
 
 while (my $paddr = accept(my $client, $srv)) {
@@ -335,9 +342,9 @@ while (my $paddr = accept(my $client, $srv)) {
 }
 PL_EOF
 
-    perl "$TMP_DIR/mock_doh_server.pl" "$PORT_DOH" &
+    perl "$TMP_DIR/mock_doh_server.pl" 0 > "$TMP_DIR/PORT_DOH" &
     DOH_PID=$!
-    kari_wait_tcp_port "$PORT_DOH" || true
+    PORT_DOH=$(mock_port PORT_DOH)
 
     if [ "$DAG" = "dig" ]; then
         run_skip "Local Plain HTTP DoH (+http-plain)" "dig requires HTTP/2 cleartext framing for plain HTTP"
@@ -360,7 +367,6 @@ PL_EOF
 # ==============================================================================
     echo "=== 5. Testing RDATA Bounds Checking on Malformed Records ==="
 
-    PORT_UDP=$(kari_port 200 $((23000 + $$ % 8000)))
     cat <<'PL_EOF' > "$TMP_DIR/mock_malformed_rdata.pl"
 use strict;
 use warnings;
@@ -370,6 +376,7 @@ my $port = $ARGV[0];
 socket(my $srv, PF_INET, SOCK_DGRAM, getprotobyname("udp")) or die "socket: $!";
 setsockopt($srv, SOL_SOCKET, SO_REUSEADDR, 1);
 bind($srv, sockaddr_in($port, inet_aton("127.0.0.1"))) or die "bind: $!";
+$| = 1; print "port ", (sockaddr_in(getsockname($srv)))[0], "\n";
 
 while (1) {
     my $client_addr = recv($srv, my $query, 4096, 0);
@@ -386,9 +393,9 @@ while (1) {
 }
 PL_EOF
 
-    perl "$TMP_DIR/mock_malformed_rdata.pl" "$PORT_UDP" &
+    perl "$TMP_DIR/mock_malformed_rdata.pl" 0 > "$TMP_DIR/PORT_UDP" &
     UDP_PID=$!
-    kari_wait_port "$PORT_UDP" || true
+    PORT_UDP=$(mock_port PORT_UDP)
 
     run_check "Malformed SOA with truncated RDATA is handled safely" \
         "$DAG @127.0.0.1 -p $PORT_UDP example.com SOA +timeout=10" \
@@ -402,7 +409,6 @@ PL_EOF
 # ==============================================================================
     echo "=== 6. Testing +short with +ttlid and +ttlunits ==="
 
-    PORT_SHORT=$(kari_port 300 $((24000 + $$ % 8000)))
     cat <<'PL_EOF' > "$TMP_DIR/mock_short_ttl.pl"
 use strict;
 use warnings;
@@ -412,6 +418,7 @@ my $port = $ARGV[0];
 socket(my $srv, PF_INET, SOCK_DGRAM, getprotobyname("udp")) or die "socket: $!";
 setsockopt($srv, SOL_SOCKET, SO_REUSEADDR, 1);
 bind($srv, sockaddr_in($port, inet_aton("127.0.0.1"))) or die "bind: $!";
+$| = 1; print "port ", (sockaddr_in(getsockname($srv)))[0], "\n";
 
 while (1) {
     my $client_addr = recv($srv, my $query, 4096, 0);
@@ -427,9 +434,9 @@ while (1) {
 }
 PL_EOF
 
-    perl "$TMP_DIR/mock_short_ttl.pl" "$PORT_SHORT" &
+    perl "$TMP_DIR/mock_short_ttl.pl" 0 > "$TMP_DIR/PORT_SHORT" &
     SHORT_PID=$!
-    kari_wait_port "$PORT_SHORT" || true
+    PORT_SHORT=$(mock_port PORT_SHORT)
 
     run_check "+short alone prints only RDATA" \
         "$DAG @127.0.0.1 -p $PORT_SHORT example.com A +short +timeout=10" \
@@ -459,7 +466,6 @@ PL_EOF
         "$DAG @127.0.0.1 -p ${DEAD_PORT} example.com. A +search +domain=sub.example.net +qr +timeout=1" \
         "example\.com\."
 
-    PORT_LOC=$(kari_port 400 $((25000 + $$ % 8000)))
     cat <<'PL_EOF' > "$TMP_DIR/mock_loc.pl"
 use strict;
 use warnings;
@@ -469,6 +475,7 @@ my $port = $ARGV[0];
 socket(my $srv, PF_INET, SOCK_DGRAM, getprotobyname("udp")) or die "socket: $!";
 setsockopt($srv, SOL_SOCKET, SO_REUSEADDR, 1);
 bind($srv, sockaddr_in($port, inet_aton("127.0.0.1"))) or die "bind: $!";
+$| = 1; print "port ", (sockaddr_in(getsockname($srv)))[0], "\n";
 
 while (1) {
     my $client_addr = recv($srv, my $query, 4096, 0);
@@ -485,9 +492,9 @@ while (1) {
 }
 PL_EOF
 
-    perl "$TMP_DIR/mock_loc.pl" "$PORT_LOC" &
+    perl "$TMP_DIR/mock_loc.pl" 0 > "$TMP_DIR/PORT_LOC" &
     LOC_PID=$!
-    kari_wait_port "$PORT_LOC" || true
+    PORT_LOC=$(mock_port PORT_LOC)
 
     run_check "LOC with VERSION != 0 falls back to unknown format (\\# 16)" \
         "$DAG @127.0.0.1 -p $PORT_LOC example.com LOC +timeout=10" \
@@ -513,7 +520,6 @@ PL_EOF
         "$DAG @127.0.0.1 -p ${DEAD_PORT} myhost A +domain=corp.example.com +showsearch +qr +timeout=1" \
         "myhost\.corp\.example\.com"
 
-    PORT_TLS=$(kari_port 500 $((27000 + $$ % 8000)))
     cat <<'PL_EOF' > "$TMP_DIR/mock_tcp.pl"
 use strict;
 use warnings;
@@ -523,6 +529,7 @@ my $port = $ARGV[0];
 socket(my $srv, PF_INET, SOCK_STREAM, getprotobyname("tcp")) or die "socket: $!";
 setsockopt($srv, SOL_SOCKET, SO_REUSEADDR, 1);
 bind($srv, sockaddr_in($port, inet_aton("127.0.0.1"))) or die "bind: $!";
+$| = 1; print "port ", (sockaddr_in(getsockname($srv)))[0], "\n";
 listen($srv, 5) or die "listen: $!";
 
 while (my $client = accept(my $conn, $srv)) {
@@ -531,9 +538,9 @@ while (my $client = accept(my $conn, $srv)) {
 }
 PL_EOF
 
-    perl "$TMP_DIR/mock_tcp.pl" "$PORT_TLS" &
+    perl "$TMP_DIR/mock_tcp.pl" 0 > "$TMP_DIR/PORT_TLS" &
     TLS_PID=$!
-    kari_wait_tcp_port "$PORT_TLS" || true
+    PORT_TLS=$(mock_port PORT_TLS)
 
     run_check "+tls-ca with non-existent file reports error" \
         "$DAG @127.0.0.1 -p $PORT_TLS example.com A +tls +tls-ca=/tmp/nonexistent_ca_file.crt +timeout=10" \
@@ -542,7 +549,6 @@ PL_EOF
     kill -9 "$TLS_PID" 2>/dev/null || true
     TLS_PID=""
 
-    PORT_CAA=$(kari_port 600 $((26000 + $$ % 8000)))
     cat <<'PL_EOF' > "$TMP_DIR/mock_caa.pl"
 use strict;
 use warnings;
@@ -552,6 +558,7 @@ my $port = $ARGV[0];
 socket(my $srv, PF_INET, SOCK_DGRAM, getprotobyname("udp")) or die "socket: $!";
 setsockopt($srv, SOL_SOCKET, SO_REUSEADDR, 1);
 bind($srv, sockaddr_in($port, inet_aton("127.0.0.1"))) or die "bind: $!";
+$| = 1; print "port ", (sockaddr_in(getsockname($srv)))[0], "\n";
 
 while (1) {
     my $client_addr = recv($srv, my $query, 4096, 0);
@@ -570,9 +577,9 @@ while (1) {
 }
 PL_EOF
 
-    perl "$TMP_DIR/mock_caa.pl" "$PORT_CAA" &
+    perl "$TMP_DIR/mock_caa.pl" 0 > "$TMP_DIR/PORT_CAA" &
     CAA_PID=$!
-    kari_wait_port "$PORT_CAA" || true
+    PORT_CAA=$(mock_port PORT_CAA)
 
     run_check "CAA Value double quotes are properly escaped in output" \
         "$DAG @127.0.0.1 -p $PORT_CAA example.com CAA +timeout=10" \
@@ -589,7 +596,6 @@ echo ""
 echo "--- Section 9: APL Record Parser Security and Validation ---"
 
 if command -v perl >/dev/null 2>&1; then
-    PORT_APL=$(kari_port 700 $((25000 + $$ % 8000)))
     cat <<'PL_EOF' > "$TMP_DIR/mock_apl.pl"
 use strict;
 use warnings;
@@ -599,6 +605,7 @@ my $port = $ARGV[0];
 socket(my $srv, PF_INET, SOCK_DGRAM, getprotobyname("udp")) or die "socket: $!";
 setsockopt($srv, SOL_SOCKET, SO_REUSEADDR, 1);
 bind($srv, sockaddr_in($port, inet_aton("127.0.0.1"))) or die "bind: $!";
+$| = 1; print "port ", (sockaddr_in(getsockname($srv)))[0], "\n";
 
 while (1) {
     my $client_addr = recv($srv, my $query, 4096, 0);
@@ -622,9 +629,9 @@ while (1) {
 }
 PL_EOF
 
-    perl "$TMP_DIR/mock_apl.pl" "$PORT_APL" &
+    perl "$TMP_DIR/mock_apl.pl" 0 > "$TMP_DIR/PORT_APL" &
     APL_PID=$!
-    kari_wait_port "$PORT_APL" || true
+    PORT_APL=$(mock_port PORT_APL)
 
     # an item of AFI 1 with AFDLENGTH 127: BIND 9.20 fromwire_in_apl() refuses the RDATA ("out of range", RFC 3123 4.1: at most 4 octets), so
     # dig 9.20 prints "Got bad packet: out of range" and no record, the valid item beside it included
