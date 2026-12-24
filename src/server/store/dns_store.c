@@ -564,6 +564,11 @@ struct store {
   _Atomic bool bulk_cut;                              /* SBF_BULK_CUT */
   _Atomic uint64_t bulk_end_backoff_ms, bulk_end_next_ms;   /* the back-off of the checkpoint that ends a fill (st_ckpt()): 0 = none, try now */
   _Atomic int bulk_end_state;                         /* ... 0 trying, 1 it failed, 2 no room (the log line is said at a change) */
+  _Atomic int bulk_end_err;                           /* 0.8: ... the errno of the last try (0: none failed yet) */
+  _Atomic uint64_t bulk_end_need;                     /* ... the bytes it needs when there is no room (0: not known) */
+  _Atomic uint64_t n_bulk_end_tries;                  /* ... the tries that failed or found no room */
+  _Atomic int64_t bulk_end_said_ms;                   /* ... when the line about it was last said (again every BULK_END_SAY_MS while it lasts) */
+  _Atomic uint64_t bulk_point, bulk_point_stored;     /* 0.8: what a crash of the fill goes back to: the time of the last superblock of the fill, and the zones stored then */
   _Atomic uint64_t n_bulk_fills, n_bulk_ckpts, n_bulk_unlogged, bulk_since, bulk_ended;
   _Atomic uint64_t lsn, committed_lsn;
   _Atomic bool dir_dirty;
@@ -835,7 +840,10 @@ void (*_Atomic store_test_ahead_hook)(store_t *s, int site);
 #define ST_FAULT(op, zid) do { int fe_ = store_test_write_fault ? store_test_write_fault((op), (zid)) : 0; if (fe_) return fe_; } while (0)
 /* ... the same for an entry of a group (store_set_known_n()): the entry fails with the errno, the others go on */
 #define ST_FAULT_RES(op, zid, res) do { int fe_ = store_test_write_fault ? store_test_write_fault((op), (zid)) : 0; if (fe_) (res) = fe_; } while (0)
+void (*store_test_crash_hook)(void) = NULL;
+_Atomic bool store_test_open_as_07 = false;
 static void st_crash_point(void) {
+  if (store_test_crash_hook) store_test_crash_hook();
   long c = atomic_load_explicit(&store_test_crash_countdown, memory_order_relaxed);
   while (c > 0 && !atomic_compare_exchange_weak_explicit(&store_test_crash_countdown, &c, c - 1, memory_order_relaxed, memory_order_relaxed)) {}
   if (c == 1) kill(getpid(), SIGKILL);
@@ -846,12 +854,15 @@ static bool st_fail_nth(_Atomic long *n) {
   while (c > 0 && !atomic_compare_exchange_weak_explicit(n, &c, c - 1, memory_order_relaxed, memory_order_relaxed)) {}
   return c == 1;
 }
+const char *_Atomic store_test_rename_fail = NULL;       /* the quarantine cannot move the file of this name (a mount point, a file system error) */
+#define FAIL_RENAME(n) (atomic_load(&store_test_rename_fail) && strcmp((n), atomic_load(&store_test_rename_fail)) == 0)
 #define CRASH_POINT() st_crash_point()
 #define FAIL_COMMIT() st_fail_nth(&store_test_fail_commit)
 #define FAIL_CKWRITE() st_fail_nth(&store_test_fail_ckwrite)
 #define FAIL_MAP() st_fail_nth(&store_test_fail_map)
 #define FAIL_REL() st_fail_nth(&store_test_fail_release)
 #else
+#define FAIL_RENAME(n) false
 #define CRASH_POINT() ((void)0)
 #define FAIL_COMMIT() false
 #define FAIL_CKWRITE() false
@@ -3924,6 +3935,93 @@ static int sb_read(store_t *s, int slot, sb_t *b) {
   if (!sb_fields_ok(b)) return -EBADMSG;
   return 0;
 }
+/* ---- 0.8: a creation that was cut off (kill -9, a power loss) ----
+ *
+ * create_store() makes every file anew (O_TRUNC).  THE INVARIANT: it runs only when the directory holds nothing but what a creation itself writes, and that is read from the files, not concluded from one of
+ * them.  What a creation, and the first checkpoint behind it, can have left when it was cut off:
+ *     super.a, super.b   nothing, or the copies of the creation (sequence 1 and 2, of one store: every counter, view and cursor empty, no position in the journal)
+ *     jrn.1, jrn.2       the file header at the most: no byte behind it, so no record, whole or torn
+ *     zt.1 zc.1 nx.1 ix.1 sx.1    the header page, and zeros
+ *     seg.N, and any other table, index or journal file: none
+ * Whoever destroys only that destroys nothing.  Copy 0 with the sequence 1 alone proves nothing: it can be an old one (a write the disk lost, a file put back from a backup) beside a newer copy 1, or beside a
+ * journal with the only record of a zone.  So when one of these does not hold, or cannot be read, nothing is made anew here: the open goes on as for any store (the better copy, the journal), and a store that
+ * cannot be opened so is -EBADMSG, for which the caller moves the files aside.  The same holds for a directory with no superblock at all: with files that hold something it is not an empty one.
+ * (Why this is needed: the copies of the creation name tables whose growth only the first checkpoint writes, so adopt_sb() refuses them and a cut there looked like damage.) */
+static bool st_all_zero(const void *p, size_t n) {
+  const uint8_t *b = p;
+  return n == 0 || (b[0] == 0 && memcmp(b, b + 1, n - 1) == 0);
+}
+/* the copy that create_store() writes with this sequence number */
+static bool sb_of_creation(const sb_t *b, uint64_t seq) {
+  if (b->f.seq != seq || b->f.flags != 0 || b->f.ckpt_lsn != 0 || b->f.jrn_gen != 1 || b->f.ix_gen != 1 || b->f.sx_gen != 1 || b->f.nviews != 0) return false;
+  if (!st_all_zero(b->f.views, sizeof(b->f.views)) || !st_all_zero(b->f.src, sizeof(b->f.src))) return false;
+  for (uint32_t i = 0; i < ST_NV; i++)
+    if (b->f.v[i] != (i == V_FREE_HEAD ? (uint64_t)STORE_NONE : 0)) return false;
+  return true;
+}
+/* does the file hold nothing but zeros from `from` on (nothing at all: also true), and is it no larger than a creation makes one (max)?  false also for one that cannot be read */
+#define ST_CREATION_MAX (64ull << 20)
+static bool file_blank(const store_t *s, const char *name, off_t from, uint64_t max) {
+  const int fd = st_openat(s, name, O_RDONLY | O_NONBLOCK);      /* (a FIFO under the name: no wait for a writer) */
+  if (fd < 0) return false;
+  struct stat st;
+  uint8_t *buf = malloc(65536);
+  bool ok = buf && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && (uint64_t)st.st_size <= max;
+  for (off_t o = from; ok && o < st.st_size; o += 65536) {
+    const size_t n = st.st_size - o < 65536 ? (size_t)(st.st_size - o) : 65536;
+    ok = st_pread_all(fd, buf, n, o) == 0 && st_all_zero(buf, n);
+  }
+  free(buf);
+  close(fd);
+  return ok;
+}
+/* is this the name of a file of the store itself?  One answer for the look before a creation and for the quarantine: what the first refuses the second moves away, or no start would ever get past it */
+static bool st_store_name(const char *n) {
+  static const char *const pre[] = { "super.", "zt.", "zc.", "nx.", "ix.", "sx.", "seg.", "jrn.", "err." };
+  for (size_t i = 0; i < sizeof(pre) / sizeof(pre[0]); i++)
+    if (strncmp(n, pre[i], strlen(pre[i])) == 0) return true;
+  return false;
+}
+/* no file of the store but the superblock copies holds anything that a creation does not write.  used: nor a file that only a store in use has (the texts of the settings, the errors, the hot list, the
+ * scratch of an index build): create_store() does not touch those, so they count only as evidence against a copy 0 that says "just made" */
+static bool files_of_creation(const store_t *s, bool used) {
+  static const char *const other[] = { "settings.", "hot.", "ixr.", "ixb.", "sxb." };
+  const int dup = openat(s->dirfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  DIR *d = dup < 0 ? NULL : fdopendir(dup);
+  if (!d) {
+    if (dup >= 0) close(dup);
+    return false;
+  }
+  bool ok = true;
+  const struct dirent *de;
+  errno = 0;
+  while (ok && (de = readdir(d)) != NULL) {
+    const char *n = de->d_name;
+    if (!st_store_name(n)) ;                          /* (not the store's, or below) */
+    else if (strncmp(n, "super.", 6) == 0) ;          /* (the caller has looked at them) */
+    else if (strncmp(n, "seg.", 4) == 0) ok = false;
+    else if (strncmp(n, "err.", 4) == 0) ok = !used || file_blank(s, n, 0, ST_CREATION_MAX);
+    else if (strncmp(n, "jrn.", 4) == 0) ok = (strcmp(n, "jrn.1") == 0 || strcmp(n, "jrn.2") == 0) && file_blank(s, n, ST_JHDR, ST_CREATION_MAX);
+    else ok = strcmp(n + 3, "1") == 0 && file_blank(s, n, ST_HDR_PAGE, ST_CREATION_MAX);      /* (zt, zc, nx, ix, sx) */
+    for (size_t i = 0; ok && used && i < sizeof(other) / sizeof(other[0]); i++)
+      if (strncmp(n, other[i], strlen(other[i])) == 0) ok = file_blank(s, n, 0, ST_CREATION_MAX);
+    errno = 0;
+  }
+  if (errno != 0) ok = false;                         /* (the directory could not be read to its end) */
+  closedir(d);
+  return ok;
+}
+/* may create_store() run?  1: yes, nothing was ever in this directory; 2: yes, a creation was cut off; 0: no, open what is there; -EBADMSG: no superblock, and files that hold something */
+static int creation_state(store_t *s, sb_t *const cand[2], const int rc[2]) {
+  bool blank[2];
+  /* (never written: no file, an empty one, or zeros after a power loss.  Not a larger one: the superblock files are the only ones a creation writes into without making them anew, sb_store(), so the file would
+   * keep its size, and sb_read(), which wants the exact one, would refuse the copy at every start) */
+  for (int i = 0; i < 2; i++) blank[i] = rc[i] == -ENOENT || (rc[i] == -EBADMSG && file_blank(s, st_sb_names[i], 0, ST_SB_SIZE));
+  if (blank[0] && blank[1]) return files_of_creation(s, false) ? 1 : -EBADMSG;
+  if (rc[0] != 0 || !sb_of_creation(cand[0], 1)) return 0;
+  if (!blank[1] && (rc[1] != 0 || !sb_of_creation(cand[1], 2) || memcmp(cand[0]->f.uuid, cand[1]->f.uuid, 16) != 0)) return 0;
+  return files_of_creation(s, true) ? 2 : 0;
+}
 /* write the superblock copy in s->sbbuf (sb_fill()) to the slot that is next, and sync it (ck_busy: the superblock is the checkpoint's) */
 static int sb_store(store_t *s) {
   const int slot = s->sb_next;
@@ -4378,6 +4476,10 @@ static void ck_finish(store_t *s) {
   atomic_store_explicit(&s->ckpt_lsn, s->ck.lsn, memory_order_release);
   atomic_fetch_add_explicit(&s->n_checkpoints, 1, memory_order_relaxed);
   if (s->ck.by_priv) atomic_fetch_add_explicit(&s->n_priv_ckpts, 1, memory_order_relaxed);
+  if (s->sbbuf->f.flags & SBF_BULK) {                  /* (a crash of the fill goes back to this one: store_fill_words()) */
+    atomic_store_explicit(&s->bulk_point_stored, s->sbbuf->f.v[V_STORED], memory_order_relaxed);
+    atomic_store_explicit(&s->bulk_point, (uint64_t)time(NULL), memory_order_relaxed);
+  }
   if (s->ck.bulk) {                                   /* (the next one is due by the bytes appended since its begin, or by the time) */
     atomic_store_explicit(&s->bulk_base, s->ck.bulk_seg, memory_order_relaxed);
     atomic_store_explicit(&s->bulk_last_ms, st_now_ms(), memory_order_relaxed);
@@ -4389,6 +4491,9 @@ static void ck_finish(store_t *s) {
     atomic_store_explicit(&s->bulk_end_backoff_ms, 0, memory_order_relaxed);
     atomic_store_explicit(&s->bulk_end_next_ms, 0, memory_order_relaxed);
     atomic_store_explicit(&s->bulk_end_state, 0, memory_order_relaxed);
+    atomic_store_explicit(&s->bulk_end_err, 0, memory_order_relaxed);
+    atomic_store_explicit(&s->bulk_end_need, 0, memory_order_relaxed);
+    atomic_store_explicit(&s->bulk_end_said_ms, 0, memory_order_relaxed);
     st_log(s, 6, "store: the end of the bulk fill is on disk (position %" PRIu64 "): a crash replays the journal from here", s->ck.lsn);
   }
   unlink_old_gens(s);
@@ -4629,13 +4734,17 @@ static bool ckpt_due(const store_t *s, uint64_t now);
 /* A checkpoint from a thread that holds no lock (the flusher, store_checkpoint()): the flags, the begin under the writer mutex, the rest without it.  force: also when nothing was
  * written since the last one.  fl: the flusher's checkpoint thread (it gives way to a checkpoint handed to it, and returns 1).  0, or -errno. */
 /* The checkpoint that ends a bulk fill failed, or was not tried (no room): the next try comes after a back-off, 1 s doubling up to 5 min (ckpt_due()), so that a disk that is full or failing is not
- * rewritten with gigabytes of tables every second while the cleaner waits for the end.  One line at each change of the state, not one a try (ck_finish() says when it is on disk). */
+ * rewritten with gigabytes of tables every second while the cleaner waits for the end.  One line at each change of the state, and again every ten minutes while it lasts (0.8: the store can stay in
+ * this state for days, and a crash then loses the whole fill), not one a try (ck_finish() says when it is on disk). */
 #define ST_BULK_END_MAX_MS 300000u
 #ifdef KARIDNS_UNIT_TEST
 _Atomic uint32_t store_test_bulk_end_ms = 0;
 #define BULK_END_BASE_MS() (atomic_load_explicit(&store_test_bulk_end_ms, memory_order_relaxed) ? atomic_load_explicit(&store_test_bulk_end_ms, memory_order_relaxed) : 1000u)
+_Atomic uint32_t store_test_bulk_end_say_ms = 0;
+#define BULK_END_SAY_MS() (atomic_load_explicit(&store_test_bulk_end_say_ms, memory_order_relaxed) ? atomic_load_explicit(&store_test_bulk_end_say_ms, memory_order_relaxed) : 600000u)
 #else
 #define BULK_END_BASE_MS() 1000u
+#define BULK_END_SAY_MS() 600000u
 #endif
 static uint64_t st_avail(const store_t *s);
 static int st_ckpt(store_t *s, bool force, bool fl) {
@@ -4685,13 +4794,23 @@ static int st_ckpt(store_t *s, bool force, bool fl) {
     b = b == 0 ? BULK_END_BASE_MS() : b >= ST_BULK_END_MAX_MS / 2 ? ST_BULK_END_MAX_MS : 2 * b;
     atomic_store_explicit(&s->bulk_end_backoff_ms, b, memory_order_relaxed);
     atomic_store_explicit(&s->bulk_end_next_ms, st_now_ms() + b, memory_order_relaxed);
-    const int bst = room ? 2 : 1;
-    if (atomic_exchange_explicit(&s->bulk_end_state, bst, memory_order_relaxed) != bst) {
-      if (room)
-        st_log(s, 4, "store: the checkpoint that ends the bulk fill needs about %" PRIu64 " bytes and %" PRIu64 " are free: it is not tried until there is room (looked at again with a back-off up "
-                     "to 5 min); until it is on disk a crash goes back to the last bulk checkpoint", need_b, st_avail(s));
+    const int bst = room || r == -ENOSPC ? 2 : 1;
+    atomic_store_explicit(&s->bulk_end_err, -r, memory_order_relaxed);
+    atomic_store_explicit(&s->bulk_end_need, bst == 2 ? need_b : 0, memory_order_relaxed);
+    atomic_fetch_add_explicit(&s->n_bulk_end_tries, 1, memory_order_relaxed);
+    if (atomic_exchange_explicit(&s->bulk_end_state, bst, memory_order_relaxed) != bst) atomic_store_explicit(&s->bulk_end_said_ms, 0, memory_order_relaxed);     /* (another trouble is said at once) */
+    if (dns_said_once_per(&s->bulk_end_said_ms, (int64_t)st_now_ms(), BULK_END_SAY_MS())) {
+      const uint64_t ended = atomic_load_explicit(&s->bulk_ended, memory_order_relaxed), nowu = (uint64_t)time(NULL), min = nowu > ended ? (nowu - ended) / 60 : 0;
+      char need[80];
+      if (need_b) snprintf(need, sizeof(need), "needs about %" PRIu64 " bytes and %" PRIu64 " are free", need_b, st_avail(s));
+      else snprintf(need, sizeof(need), "failed: %s", strerror(-r));     /* (ENOSPC before what it needs was reckoned: the journal kept from a failed sync) */
+      if (bst == 2)
+        st_log(s, 4, "(store.full) store: the first fill is not on disk, %" PRIu64 " min after its end: the checkpoint that ends it %s; it is made when there is room (looked at again after 5 min at most).  "
+                     "Until then a crash goes back to a point with %" PRIu64 " zone(s) stored, and the rest is read from the database again", min, need,
+               atomic_load_explicit(&s->bulk_point_stored, memory_order_relaxed));
       else
-        st_log(s, 3, "store: the checkpoint that ends the bulk fill failed (%d): it is tried again with a back-off up to 5 min; until it is on disk a crash goes back to the last bulk checkpoint", r);
+        st_log(s, 3, "(store.write) store: the first fill is not on disk, %" PRIu64 " min after its end: the checkpoint that ends it failed: %s; it is tried again after 5 min at most.  Until then a crash goes back "
+                     "to a point with %" PRIu64 " zone(s) stored, and the rest is read from the database again", min, strerror(-r), atomic_load_explicit(&s->bulk_point_stored, memory_order_relaxed));
     }
   }
   return r;
@@ -6554,6 +6673,7 @@ int store_bulk_begin(store_t *s) {
   } else if (VG(s, V_KNOWN) + VG(s, V_STORED) != 0 || st_seg_bytes(s) != 0 || atomic_load_explicit(&s->bulk_end_pending, memory_order_relaxed)) {
     r = -EEXIST;                                      /* (zone records, or segments of zones that are gone: dead bytes the cleaner would not free during the fill, which the doubling rule counts) */
   } else {
+    atomic_store_explicit(&s->bulk_since, (uint64_t)time(NULL), memory_order_relaxed);     /* (before the flag: a status that sees the fill has its time) */
     atomic_store_explicit(&s->bulk, true, memory_order_relaxed);          /* (the superblock of the checkpoint below says BULK; no writer runs before it is on disk) */
     atomic_store_explicit(&s->bulk_body, false, memory_order_relaxed);
     atomic_store_explicit(&s->bulk_passed, false, memory_order_relaxed);
@@ -6564,7 +6684,6 @@ int store_bulk_begin(store_t *s) {
     } else {
       atomic_store_explicit(&s->bulk_base, st_seg_bytes(s), memory_order_relaxed);
       atomic_store_explicit(&s->bulk_last_ms, st_now_ms(), memory_order_relaxed);
-      atomic_store_explicit(&s->bulk_since, (uint64_t)time(NULL), memory_order_relaxed);
       atomic_fetch_add_explicit(&s->n_bulk_fills, 1, memory_order_relaxed);
       st_log(s, 6, "store: an unlogged bulk fill of the empty store begins: the writers keep no journal until it is over (a crash goes back to the last bulk checkpoint, and the zones after it are read again)");
     }
@@ -9666,6 +9785,16 @@ void store_stats(const store_t *s, store_stats_t *o) {
   o->bulk_next_bytes = o->bulk_active && atomic_load_explicit(&s->bulk_body, memory_order_relaxed) ? bulk_next_bytes(s) : 0;
   o->bulk_end_pending = atomic_load_explicit(&s->bulk_end_pending, memory_order_relaxed) ? 1 : 0;
   o->bulk_cut = atomic_load_explicit(&s->bulk_cut, memory_order_relaxed) ? 1 : 0;
+  if (o->bulk_active || o->bulk_end_pending) {
+    o->fill_since_unix = atomic_load_explicit(&s->bulk_since, memory_order_relaxed);
+    o->fill_point_unix = atomic_load_explicit(&s->bulk_point, memory_order_relaxed);
+    o->fill_point_stored = atomic_load_explicit(&s->bulk_point_stored, memory_order_relaxed);
+  }
+  if (o->bulk_end_pending) {
+    o->bulk_end_error = atomic_load_explicit(&s->bulk_end_err, memory_order_relaxed);
+    o->bulk_end_need_bytes = atomic_load_explicit(&s->bulk_end_need, memory_order_relaxed);
+  }
+  o->bulk_end_tries = atomic_load_explicit(&s->n_bulk_end_tries, memory_order_relaxed);
   o->names_refused = atomic_load_explicit(&s->n_names_refused, memory_order_relaxed);
   o->reserve_zones = s->zt.reserve / ST_REC;
   o->reserve_nx_bytes = s->nx.reserve;
@@ -10506,6 +10635,7 @@ static int create_store(store_t *s) {
   if (r == 0) r = ixgen_create(s, FK_IX, 1, slots, true, &ix);
   if (r == 0) r = ixgen_create(s, FK_SX, 1, slots, true, &sx);
   if (r < 0) { ixgen_free(ix); return r; }
+  CRASH_POINT();
   atomic_store(&s->ix, ix);
   atomic_store(&s->sx, sx);
   s->ix_gen = s->sx_gen = 1;
@@ -10530,8 +10660,11 @@ static int create_store(store_t *s) {
   if (r == 0 && fsync(ix->fd) != 0) r = -errno;
   if (r == 0 && fsync(sx->fd) != 0) r = -errno;
   if (r == 0 && fsync(s->dirfd) != 0 && errno != EINVAL && errno != ENOTSUP) r = -errno;
+  CRASH_POINT();
   if (r == 0) r = sb_write(s, false, 1);
+  CRASH_POINT();                                      /* (from here on to the first checkpoint a start finds a creation that was cut off, creation_state()) */
   if (r == 0) r = sb_write(s, false, 1);
+  CRASH_POINT();
   if (r == 0 && fsync(s->dirfd) != 0 && errno != EINVAL && errno != ENOTSUP) r = -errno;      /* (the superblock files were made, empty, by store_open()) */
   return r;
 }
@@ -11007,11 +11140,22 @@ int store_open(int dirfd, const store_opts_t *opts, store_t **out) {
   if (!cand[0] || !cand[1]) { r = -ENOMEM; goto fail; }
   int rc[2];
   for (int i = 0; i < 2; i++) rc[i] = sb_read(s, i, cand[i]);
+  int cs = creation_state(s, cand, rc);               /* (before anything in the directory is changed) */
+#ifdef KARIDNS_UNIT_TEST
+  if (atomic_load(&store_test_open_as_07)) cs = rc[0] == -ENOENT && rc[1] == -ENOENT;
+#endif
   if (rc[0] != -ENOENT || rc[1] != -ENOENT) dx_remove_scratch(s);      /* (0.7: the runs of an index delta and the buckets of a build of the session before: scratch, never read) */
 
-  if (rc[0] == -ENOENT && rc[1] == -ENOENT) {
-    /* nothing there: create (the superblock files exist already, empty, when create is set) */
+  if (cs != 0) {
+    /* nothing there, or the files of a creation that was cut off: create (the superblock files exist already, empty, when create is set).  See THE INVARIANT at creation_state(); copy 0 is written first
+     * again, so a second cut finds the same */
     if (!s->o.create) { r = -ENOENT; goto fail; }
+    if (cs < 0) {
+      st_log(s, 3, "store: the directory has no superblock, but files that hold data: it is not taken for an empty one");
+      r = cs;
+      goto fail;
+    }
+    if (cs == 2) st_log(s, 5, "store: the last start was cut off while it made the store, before anything was stored in it: it is made again");
     r = create_store(s);
     if (r < 0) goto fail;
     s->rec.created = true;
@@ -11077,10 +11221,10 @@ int store_open(int dirfd, const store_opts_t *opts, store_t **out) {
       if (r < 0) goto fail;
     }
     if (sb_bulk) {                                    /* (the fill goes on: the open's checkpoint below says BULK, and the writers log nothing from the start) */
+      atomic_store_explicit(&s->bulk_since, (uint64_t)time(NULL), memory_order_relaxed);
       atomic_store_explicit(&s->bulk, true, memory_order_relaxed);
       atomic_store_explicit(&s->bulk_body, true, memory_order_relaxed);
       atomic_store_explicit(&s->bulk_passed, !cut && (sbfl & SBF_BULK_PASSED) != 0, memory_order_relaxed);
-      atomic_store_explicit(&s->bulk_since, (uint64_t)time(NULL), memory_order_relaxed);
       s->rec.bulk_resumed = true;
       s->rec.bulk_recovered = cut;
     }
@@ -11199,15 +11343,10 @@ int store_close(store_t *s) {
   return r;
 }
 
-int store_quarantine(int dirfd) {
-  char dir[32];
-  int n;
-  for (n = 1; n < 1000; n++) {
-    snprintf(dir, sizeof(dir), "aside.%d", n);
-    if (mkdirat(dirfd, dir, 0700) == 0) break;
-    if (errno != EEXIST) return -errno;
-  }
-  if (n >= 1000) return -EEXIST;
+/* A file that cannot be moved does not keep the others here, and is named in why.  aside.N is there only when something is in it, and the empty superblock files that store_open() makes stay (a creation takes
+ * them): so a directory that no quarantine makes usable gets one aside.N, not one at every start. */
+int store_quarantine(int dirfd, char *why, size_t whylen) {
+  if (whylen) why[0] = '\0';
   int dup = openat(dirfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   if (dup < 0) return -errno;
   DIR *d = fdopendir(dup);
@@ -11215,28 +11354,47 @@ int store_quarantine(int dirfd) {
   struct dirent *de;
   int moved = 0, r = 0;
   /* collect first: renaming while reading a directory may skip entries */
-  char (*names)[64] = NULL;
+  char **names = NULL;
   size_t cnt = 0, cap = 0;
   while ((de = readdir(d)) != NULL) {
-    static const char *const pre[] = { "super.", "zt.", "zc.", "nx.", "ix.", "sx.", "seg.", "jrn.", "err." };
-    bool match = false;
-    for (size_t i = 0; i < sizeof(pre) / sizeof(pre[0]); i++)
-      if (strncmp(de->d_name, pre[i], strlen(pre[i])) == 0) match = true;
-    if (!match || strlen(de->d_name) >= 64) continue;
+    struct stat st;
+    if (!st_store_name(de->d_name)) continue;
+    if (strncmp(de->d_name, "super.", 6) == 0 && fstatat(dirfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(st.st_mode) && st.st_size == 0) continue;
     if (cnt == cap) {
       cap = cap ? cap * 2 : 64;
-      char (*nn)[64] = realloc(names, cap * sizeof(*names));
+      char **nn = realloc(names, cap * sizeof(*names));
       if (!nn) { r = -ENOMEM; break; }
       names = nn;
     }
-    strcpy(names[cnt++], de->d_name);
+    if (!(names[cnt] = strdup(de->d_name))) { r = -ENOMEM; break; }
+    cnt++;
   }
   closedir(d);
-  for (size_t i = 0; i < cnt && r == 0; i++) {
-    char to[128];
-    snprintf(to, sizeof(to), "%s/%s", dir, names[i]);
-    if (renameat(dirfd, names[i], dirfd, to) != 0) r = -errno; else moved++;
+  char dir[32];
+  if (r == 0 && cnt > 0) {
+    int n;
+    for (n = 1; n < 1000; n++) {
+      snprintf(dir, sizeof(dir), "aside.%d", n);
+      if (mkdirat(dirfd, dir, 0700) == 0) break;
+      if (errno != EEXIST) { r = -errno; break; }
+    }
+    if (n >= 1000) r = -EEXIST;
+    if (r == 0) {
+      for (size_t i = 0; i < cnt; i++) {
+        char to[sizeof(dir) + NAME_MAX + 2];
+        snprintf(to, sizeof(to), "%s/%s", dir, names[i]);
+        const int e = FAIL_RENAME(names[i]) ? EBUSY : renameat(dirfd, names[i], dirfd, to) != 0 ? errno : 0;
+        if (e == 0) moved++;
+        else if (r == 0) {
+          r = -e;
+          if (whylen) snprintf(why, whylen, "%s: %s", names[i], strerror(e));
+        }
+      }
+      if (moved == 0) (void)unlinkat(dirfd, dir, AT_REMOVEDIR);
+    }
   }
+  for (size_t i = 0; i < cnt; i++) free(names[i]);
   free(names);
+  if (r < 0 && whylen && !why[0]) snprintf(why, whylen, "%s", strerror(-r));
   return r < 0 ? r : moved;
 }

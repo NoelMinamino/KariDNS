@@ -36,9 +36,9 @@ struct zone_db_entry_s;
 /* ---- the store core (dns_db_store.c) ---- */
 /* the supervisor, before the initial load of the configuration: a store is configured, so the secondaries are made restore-pending (cleared by the core start when it does not run) */
 void xfr_store_want(bool on);
-/* the core start: the reserved view (allocated before the views of the database), the restore thread.  quarantined: the store was moved aside or created new (W3: the ERROR
+/* the core start: the reserved view (allocated before the views of the database), the restore thread.  quarantined: the store was moved aside (W3: the ERROR
  * line names the secondaries that start without their copy).  false: no copies (every pending bit is cleared; the server runs as before) */
-bool xfr_store_core_start(store_t *st, bool quarantined, bool created);
+bool xfr_store_core_start(store_t *st, bool quarantined);
 /* the store did not open, or there is none: the pending bits are cleared, the secondaries run in memory only */
 void xfr_store_core_off(void);
 /* the main thread waits for the first restore pass up to budget_ms before it lets the workers serve (D4); the rest goes on in the background */
