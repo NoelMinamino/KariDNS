@@ -128,8 +128,16 @@ next zone on.
 .PP
 \fBExit status.\fR 0 after \fBSIGTERM\fR / \fBSIGINT\fR, or for \fB\-\-help\fR,
 \fB\-\-version\fR and a fine \fB\-\-check\fR; 1 for a configuration or database
-problem, a fatal error while running (the connection to the database is lost and
-cannot be made again) or a \fB\-\-check\fR problem; 2 for a usage error.
+problem, a fatal error while running (for instance the database ended the
+connection, below) or a \fB\-\-check\fR problem; 2 for a usage error.
+.PP
+\fBWhen the database ends the connection\fR (PostgreSQL: the server is stopped
+or restarted, a failover, \fBpg_terminate_backend()\fR), the signer does not
+connect again in the same process. It logs \fBfatal: ...\fR, waits for the zones
+that are being signed (what of their work needs the database fails) and exits
+with status 1. The rc script starts it again 10 s later (also while the database
+is still away: the start fails with status 1, and it is tried again). Whoever
+runs the signer without the rc script needs a supervisor that does the same.
 .SH CONFIGURATION FILE
 Lines of \fBkey = value\fR; \fB#\fR starts a comment (in a value, after white
 space); a value may be in double quotes; \fB[zone <name>]\fR starts the section
