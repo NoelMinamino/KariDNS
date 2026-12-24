@@ -1,6 +1,7 @@
 /*
  * ctrl_state.c - state files of karidns-ctrl (docs/kdctl1-spec.md 14.5).  See ctrl_state.h.
  */
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <openssl/crypto.h>
@@ -101,6 +102,30 @@ int st_read(int dir, const char *name, size_t max, uint8_t **out, size_t *len) {
 void st_free(uint8_t *p, size_t len) {
     if (p) OPENSSL_cleanse(p, len);
     free(p);
+}
+
+char *st_list(int dir) {
+    const int fd = openat(dir, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    DIR *const d = fd >= 0 ? fdopendir(fd) : NULL;
+    char *all = d ? calloc(1, 1) : NULL;
+    size_t len = 0;
+    for (const struct dirent *e; all && (e = readdir(d));) {
+        const size_t n = strlen(e->d_name);
+        if (e->d_name[0] == '.') continue;
+        char *const p = realloc(all, len + n + 2);
+        if (!p) {
+            free(all);
+            all = NULL;
+            break;
+        }
+        all = p;
+        memcpy(all + len, e->d_name, n + 1);
+        len += n + 1;
+        all[len] = '\0';
+    }
+    if (d) closedir(d);
+    else if (fd >= 0) close(fd);
+    return all;
 }
 
 /* === key files ============================================================================================================================================= */

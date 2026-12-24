@@ -283,13 +283,11 @@ static int run(tx_t *t) {
     if (t->kq < 0) return failed("kqueue"), 1;
     EV_SET(&ev[n++], CTL_TXFD_SET, EVFILT_READ, EV_ADD, 0, 0, NULL);
     EV_SET(&ev[n++], SIGTERM, EVFILT_SIGNAL, EV_ADD, 0, 0, NULL);
-    EV_SET(&ev[n++], SIGINT, EVFILT_SIGNAL, EV_ADD, 0, 0, NULL);
 #ifdef KARIDNS_CTRL_TEST
     EV_SET(&ev[n++], SIGUSR1, EVFILT_SIGNAL, EV_ADD, 0, 0, NULL);
     EV_SET(&ev[n++], SIGUSR2, EVFILT_SIGNAL, EV_ADD, 0, 0, NULL);
 #endif
     signal(SIGTERM, SIG_IGN);                    /* the kqueue sees it all the same; from here on, not before: one that comes earlier ends the process */
-    signal(SIGINT, SIG_IGN);
     if (kevent(t->kq, ev, n, NULL, 0, NULL) != 0 || !dns_parent_watch(t->kq, t->a.manager, NULL)) return failed("kevent"), 1;
     for (;;) {
         const struct timespec wait = { 30, 0 };
@@ -335,7 +333,7 @@ int main(int argc, char **argv) {
     const int bad = parse_args(argc, argv, &t.a);
     if (bad == CTL_EXIT_USAGE) fprintf(stderr, "karidns-ctrl-tx is started by karidns (options { remote-control { ... }; }), not by hand\n");
     if (bad) return bad;
-    static const int IGNORE[] = { SIGPIPE, SIGHUP, SIGUSR1, SIGUSR2 };
+    static const int IGNORE[] = { SIGPIPE, SIGHUP, SIGINT, SIGUSR1, SIGUSR2 };
     for (size_t i = 0; i < sizeof(IGNORE) / sizeof(IGNORE[0]); i++) signal(IGNORE[i], SIG_IGN);
     (void)strerror(ENOENT);                      /* the message catalogue is looked for once, while there is a file system */
     for (int fd = CTL_TXFD_SET; fd < CTL_TXFD_UDP + (int)t.a.nsock; fd++) if (fcntl(fd, F_GETFD) < 0) return failed("a descriptor is missing"), 1;

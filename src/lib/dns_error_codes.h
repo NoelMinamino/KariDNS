@@ -81,6 +81,13 @@ X (TLS_LINK_LOST, "tls.link.lost", "E", 4, "TLS", "the server could not take its
 X (TLS_PROXY_STOPPED, "tls.proxy.stopped", "E", 2, "Manager", "karidns-tls ended by itself, was killed or had to be stopped; it is started again")
 X (TLS_PROXY_UNUSABLE, "tls.proxy.unusable", "E", 2, "Manager", "karidns-tls cannot be started")
 
+/* ---- the remote control channel ---- */
+X (CTRL_ALERT, "ctrl.alert", "C", 1, "CTRL", "an enrollment code was used with a second or a wrong key, or it could not be stored that a peer is out")
+X (CTRL_FLOOD, "ctrl.flood", "W", 2, "CTRL", "the port of the remote control channel is flooded; peers can stay without an answer, DNS goes on")
+X (CTRL_SELFTEST, "ctrl.selftest", "C", 2, "CTRL", "this OpenSSL cannot do what the remote control channel needs: no remote control")
+X (CTRL_SOCKET, "ctrl.socket", "C", 1, "CTRL", "a UDP socket of the remote control channel was connected or lost its address; it is replaced")
+X (CTRL_STATE, "ctrl.state", "CE", 7, "CTRL", "a file in the state directory of the remote control channel cannot be used or written")
+
 /* ---- the control channel, program zones, alerts ---- */
 X (CTL_AUTH, "ctl.auth", "E", 1, "Control", "a control connection did not authenticate")
 X (PROGRAM_START, "program.start", "CE", 6, "Plugin", "the program of a program zone was not started")

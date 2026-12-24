@@ -333,7 +333,9 @@ static void sending(void) {
         if (got != 1) fprintf(stderr, "error %d: %d datagrams\n", E[i], got);
         CHECK(got == 1);
     }
-    kill(c.pid, SIGINT);
+    kill(c.pid, SIGINT);                       /* a Ctrl-C reaches the whole process group; the manager decides when this one ends */
+    flushed(&c);
+    kill(c.pid, SIGTERM);
     CHECK(finish(&c) == 0);
     CHECK(strstr(c.said, "<4>[CTRL] egress helper: sent "));             /* one line for all of it: the next one is due in a minute */
     CHECK(strchr(c.said, '\n') == c.said + strlen(c.said) - 1);

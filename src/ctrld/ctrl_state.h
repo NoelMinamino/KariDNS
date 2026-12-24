@@ -26,6 +26,8 @@ int st_write(int dir, const char *name, const void *p, size_t n);
 /* The whole file in memory of malloc() (free with st_free(), which wipes it).  CTL_ERR_NOT_FOUND; CTL_ERR_LIMIT: more than max; CTL_ERR_IO */
 int st_read(int dir, const char *name, size_t max, uint8_t **out, size_t *len);
 void st_free(uint8_t *p, size_t len);
+/* The names in a directory, but those that begin with a dot: one after the other, each with its NUL, and an empty one at the end.  NULL: errno.  free() it */
+char *st_list(int dir);
 
 /* --- a key file ------------------------------------------------------------------------------------------------------------------------------------------------- */
 #define ST_KEY_LEN 120

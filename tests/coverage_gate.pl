@@ -64,13 +64,14 @@ my %tier_a_files = map { $_ => 1 } (
     "dns_rrl.c", "dns_edns_ecs.c", "dns_edns_resp.c",
     # the control channel protocol (docs/kdctl1-spec.md): network input before and after authentication
     "ctl_wire.c", "ctl_keys.c", "ctl_selftest.c", "ctl_budget.c", "ctl_reasm.c", "ctl_replay.c", "ctl_hs.c", "ctl_session.c", "ctl_stream.c", "ctl_cc.c", "ctl_rpc.c", "ctl_bulk.c",
-    "ctl_txrec.c", "ctrl_state.c", "ctrl_json.c", "ctrl_tx.c"   # its programs (0.8 B1): what the egress helper reads and lets through, the state files, the JSON of the client
+    "ctl_txrec.c", "ctrl_state.c", "ctrl_json.c", "ctrl_tx.c", "ctrl_admin.c"   # its programs (0.8 B1): what the egress helper reads and lets through, the state files, the JSON of the client
 );
 
 my %tier_b_files = map { $_ => 1 } (
     "dns_server_core.c", "dns_msg_serve.h", "dns_control.c", "dns_snapshot_rcu.c", "dns_dnstap.c",
     "dns_priv_sandbox.c", "dns_epoch_rcu.c", "dns_log.c",
     "dns_tls_link.c", "dns_tls_sup.c", "dns_tls_conn.c", "tls_ctx.c", "tls_msg.c", "tls_ring.c", "tls_conn.c", "dns_tls_msg.c", "tls_proxy.c", "karidns_tls.c", "dns_child_log.c", "dns_child_sup.c",   # 0.8 A3: DNS over TLS, the helper processes of the manager
+    "ctrl_serve.c", "ctrl_client.c", "ctrl_call.c", "ctrl_main.c",   # 0.8 B1: karidns-ctrl
     "dns_crash_record.c", "dns_restart.c"   # 0.8 A4 / B4: the crash record and the restart after a crash
 );
 

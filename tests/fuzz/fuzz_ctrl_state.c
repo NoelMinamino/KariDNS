@@ -4,6 +4,7 @@
  */
 #include "../ctl_fake_pq.h"
 #include "../../src/ctrld/ctrl_state.c"
+#include "ctrl_client.h"
 
 #define MUST(c) do { if (!(c)) { fprintf(stderr, "line %d: %s\n", __LINE__, #c); abort(); } } while (0)
 
@@ -55,9 +56,19 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     MUST(f);
     memcpy(f, data + 1, size - 1);
     const size_t len = size - 1;
-    if (data[0] % 3 == 0) {
+    if (data[0] % 4 == 3) {                                              /* a profile of the client: it is a file, or comes from the caller */
+        static profile_t p, q;
+        char err[200];
+        if (profile_get(&p, (const char *)f, len, err, sizeof(err))) {
+            cj_out_t o;
+            cj_out_init(&o, PROFILE_MAX);
+            profile_put(&p, &o);
+            MUST(!o.bad && profile_get(&q, o.p, o.len, err, sizeof(err)) && memcmp(&p, &q, sizeof(p)) == 0);
+            cj_out_free(&o);
+        }
+    } else if (data[0] % 4 == 0) {
         peers(f, len);
-    } else if (data[0] % 3 == 1) {
+    } else if (data[0] % 4 == 1) {
         st_key_t k;
         uint8_t again[ST_KEY_LEN];
         if (len == ST_KEY_LEN) MUST(ctl_hash1(C, f, 72, f + 72) == CTL_OK);

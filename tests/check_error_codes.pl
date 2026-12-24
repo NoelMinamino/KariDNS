@@ -34,7 +34,7 @@ while (@ARGV) {
     elsif ($a eq '--counts') { $counts = 1; }
     else { print STDERR "usage: check_error_codes.pl [--root DIR] [--list|--counts]\n"; exit 2; }
 }
-my $AREAS = join '|', qw(start conf log proc zone db store catalog xfr notify tls ctl program alert);
+my $AREAS = join '|', qw(start conf log proc zone db store catalog xfr notify tls ctl ctrl program alert);
 my @SEV = ([ C => 'critical', 'LOG_CRIT' ], [ E => 'error', 'LOG_ERR' ], [ W => 'warning', 'LOG_WARNING' ]);
 my $CODE = qr/[a-z0-9]+(?:-[a-z0-9]+)*(?:\.[a-z0-9]+(?:-[a-z0-9]+)*)+/;
 my @err;
@@ -88,7 +88,7 @@ for my $f (sort @src) {
     (my $name = $f) =~ s{^\Q$root\E/}{};
     # comments become blanks (the line numbers stay); strings and character constants are kept
     $t =~ s{("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|(/\*.*?\*/|//[^\n]*)}{ my ($s, $c) = ($1, $2); defined $s ? $s : do { $c =~ s/[^\n]/ /g; $c } }gse;
-    while ($t =~ /("\[[A-Za-z]+(?: %d)?\]\s*\(|\b(?:st|tls)_log\s*\([^";]*"\s*\(|\bserver_code\s*\(\s*")([^"]{0,60})/g) {
+    while ($t =~ /("\[[A-Za-z]+(?: %d)?\]\s*\(|\b(?:st|tls|ctrl)_log\s*\([^";]*"\s*\(|\bserver_code\s*\(\s*")([^"]{0,60})/g) {
         my ($head, $rest, $pos) = ($1, $2, $-[0]);
         if ($rest =~ /^%s\) \S/ && $head =~ /^"\[(\w+)\] \($/) {
             my $p = $1;
@@ -101,7 +101,7 @@ for my $f (sort @src) {
             push @field_call, [ $at, $field, $p, \@s, $text ];
             next;
         }
-        my $ok = $head =~ /^"/ ? $head =~ /\] \($/ && $rest =~ /^$CODE\) \S/ : $head =~ /^(?:st|tls)_log/ ? $head =~ /"\($/ && $rest =~ /^$CODE\) \S/ : $rest =~ /^\($CODE\) $/;
+        my $ok = $head =~ /^"/ ? $head =~ /\] \($/ && $rest =~ /^$CODE\) \S/ : $head =~ /^(?:st|tls|ctrl)_log/ ? $head =~ /"\($/ && $rest =~ /^$CODE\) \S/ : $rest =~ /^\($CODE\) $/;
         push @err, "$name:" . (1 + (substr($t, 0, $pos) =~ tr/\n//)) . ": a malformed code, not \"[Prefix] (area.subject) text\": " . ($head =~ s/.*(?=")//sr) . $rest unless $ok;
     }
     while ($t =~ /\bcodes\s*=\s*(?:\(child_codes_t\)\s*)?\{([^{}]*)\}/g) {
@@ -116,7 +116,7 @@ for my $f (sort @src) {
         my $at = "$name:" . (1 + (substr($t, 0, $pos) =~ tr/\n//));
         # the statement so far, from the last call that writes a line
         my $before = substr($t, $pos > 600 ? $pos - 600 : 0, $pos > 600 ? 600 : $pos);
-        my ($fn, $args) = $before =~ /.*\b(syslog|kdns_logc|logev_post|st_log|tls_log|server_code)\s*\(([^;]*)$/s;
+        my ($fn, $args) = $before =~ /.*\b(syslog|kdns_logc|logev_post|st_log|tls_log|ctrl_log|server_code)\s*\(([^;]*)$/s;
         if (!defined $fn) { push @err, "$at: ($c) is not in a call that writes a log line"; next; }
         $calls++;
         $n{$c}++;
@@ -135,6 +135,10 @@ for my $f (sort @src) {
         }
         elsif ($fn eq 'tls_log') {      # (karidns-tls: tls_log() writes "[TLS] " in front, and the manager logs the line as it comes)
             $p = 'TLS' unless defined $p;
+            @s = map { $args =~ /\b$_->[2]\b/ ? $_->[0] : () } @SEV;
+        }
+        elsif ($fn eq 'ctrl_log') {     # (the same for karidns-ctrl: "[CTRL] ")
+            $p = 'CTRL' unless defined $p;
             @s = map { $args =~ /\b$_->[2]\b/ ? $_->[0] : () } @SEV;
         }
         elsif ($fn eq 'logev_post') { @s = $args =~ /\bLOG_LVL_ERROR\b/ ? 'E' : $args =~ /\bLOG_LVL_WARNING\b/ ? 'W' : (); }
