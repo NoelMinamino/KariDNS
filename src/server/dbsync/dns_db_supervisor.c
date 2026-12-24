@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "dns_log.h"
+#include "dns_fd_guard.h"
 #include "dns_utils.h"
 #include <time.h>
 #include <unistd.h>
@@ -316,8 +317,9 @@ void db_sup_after_fork_supervisor(db_sup_t *s) {
 
 void db_sup_close_supervisor_ends(db_sup_t *s) {
   if (!s->enabled) return;
-  if (s->first_fd >= 0) close(s->first_fd);
-  if (s->first_fetch_fd >= 0) close(s->first_fetch_fd);
+  /* (fdg_close(), here and in db_sup_spawn(): the other ends are the Backend's and the loader's, and what they sent is closed with the socket: dns_fd_guard.h) */
+  if (s->first_fd >= 0) fdg_close(s->first_fd);
+  if (s->first_fetch_fd >= 0) fdg_close(s->first_fetch_fd);
   if (s->ctrl_fd >= 0) close(s->ctrl_fd);
   s->first_fd = s->first_fetch_fd = s->ctrl_fd = -1;
 }
@@ -525,19 +527,19 @@ bool db_sup_spawn(db_sup_t *s) {
   errno = fork_errno;
   if (pid < 0) {
     syslog(LOG_ERR, "[Manager] (db.loader.unusable) fork for the database loader failed: %m");
-    close(loader_fd);
+    fdg_close(loader_fd);
     if (log_rfd >= 0) {
       close(log_rfd);
       close(log_wfd);
     }
-    if (loader_fetch_fd >= 0) close(loader_fetch_fd);
-    if (backend_fd >= 0) close(backend_fd);
-    if (backend_fetch_fd >= 0) close(backend_fetch_fd);
+    if (loader_fetch_fd >= 0) fdg_close(loader_fetch_fd);
+    if (backend_fd >= 0) fdg_close(backend_fd);
+    if (backend_fetch_fd >= 0) fdg_close(backend_fetch_fd);
     schedule_restart(s, now);
     return false;
   }
-  close(loader_fd);
-  if (loader_fetch_fd >= 0) close(loader_fetch_fd);
+  fdg_close(loader_fd);
+  if (loader_fetch_fd >= 0) fdg_close(loader_fetch_fd);
   if (log_rfd >= 0) {
     close(log_wfd);                  /* (the end of the pipe is seen when the loader, and everything it starts, has closed its stderr) */
     log_close(s);                    /* a pipe of an earlier start that was not drained: its loader is gone */
@@ -555,8 +557,8 @@ bool db_sup_spawn(db_sup_t *s) {
       kill(pid, SIGKILL);        /* (it is reaped as any exit of the loader: db_sup_child_exited() schedules the next try) */
       handed = false;
     }
-    close(backend_fd);
-    if (backend_fetch_fd >= 0) close(backend_fetch_fd);
+    fdg_close(backend_fd);
+    if (backend_fetch_fd >= 0) fdg_close(backend_fetch_fd);
   }
   s->pid = pid;                  /* (also a loader that was killed above: it is reaped, and its exit schedules the next start) */
   s->started_ms = now;

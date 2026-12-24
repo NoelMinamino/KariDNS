@@ -2,6 +2,7 @@
 #include "dns_thread_name.h"
 #include "dns_server_internal.h"
 #include "dns_log.h"
+#include "dns_fd_guard.h"
 #include "dns_said_once.h"
 
 #ifdef __FreeBSD__
@@ -64,14 +65,18 @@ static bool dnstap_writev_all(int fd, struct iovec *iov, int cnt) {
     return true;
 }
 
-/* Exactly n octets from fd (recv() with EINTR retried; the socket has SO_RCVTIMEO).  false = error, timeout or end of stream */
+/* Exactly n octets from fd; at most DNSTAP_RECV_MS (as SO_RCVTIMEO, which starts again after every EINTR) without any.  false = error, timeout or end of stream */
+#define DNSTAP_RECV_MS 2000
+static int64_t dnstap_now_ms(void);
 static bool dnstap_recv_all(int fd, void *buf, size_t n) {
     size_t got = 0;
+    int64_t since = dnstap_now_ms();
     while (got < n) {
-        ssize_t r = recv(fd, (uint8_t *)buf + got, n - got, 0);
-        if (r < 0 && errno == EINTR) continue;
+        ssize_t r = fdg_recv(fd, (uint8_t *)buf + got, n - got, 0);     /* (returns after FDG_MS at the latest: dns_fd_guard.h) */
+        if (r < 0 && errno == EINTR && dnstap_now_ms() - since < DNSTAP_RECV_MS) continue;
         if (r <= 0) return false;
         got += (size_t)r;
+        since = dnstap_now_ms();
     }
     return true;
 }
@@ -117,11 +122,11 @@ int dnstap_connect_and_handshake(const char *socket_path, const char *identity, 
     strncpy(sun.sun_path, socket_path, sizeof(sun.sun_path) - 1);
 
     if (connect(sock, (struct sockaddr *)&sun, sizeof(sun)) < 0) {
-        close(sock);
+        fdg_close(sock);
         return -1;
     }
     if (!dnstap_limit_rights(sock)) {
-        close(sock);
+        fdg_close(sock);
         return -1;
     }
     return dnstap_handshake(sock) ? sock : -1;
@@ -150,34 +155,34 @@ static bool dnstap_handshake(int sock) {
     r_iov[1].iov_len = ct_len;
 
     if (!dnstap_writev_all(sock, r_iov, 2)) {
-        close(sock);
+        fdg_close(sock);
         return false;
     }
 
     // Receive ACCEPT frame
     uint32_t esc = 0, acc_len_be = 0;
     if (!dnstap_recv_all(sock, &esc, 4) || ntohl(esc) != FSTRM_ESCAPE_ZERO) {
-        close(sock);
+        fdg_close(sock);
         return false;
     }
     if (!dnstap_recv_all(sock, &acc_len_be, 4)) {
-        close(sock);
+        fdg_close(sock);
         return false;
     }
     uint32_t acc_len = ntohl(acc_len_be);
     if (acc_len < 4 || acc_len > 1024) {
-        close(sock);
+        fdg_close(sock);
         return false;
     }
     uint8_t acc_buf[1024];
     if (!dnstap_recv_all(sock, acc_buf, acc_len)) {
-        close(sock);
+        fdg_close(sock);
         return false;
     }
     uint32_t acc_type = ((uint32_t)acc_buf[0] << 24) | ((uint32_t)acc_buf[1] << 16) |
                         ((uint32_t)acc_buf[2] << 8) | (uint32_t)acc_buf[3];
     if (acc_type != FSTRM_CONTROL_ACCEPT) {
-        close(sock);
+        fdg_close(sock);
         return false;
     }
     /* The ACCEPT lists the content types the collector reads (fstrm control frame fields: type, length, value).  When it lists any, ours has
@@ -195,7 +200,7 @@ static bool dnstap_handshake(int sock) {
     }
     if (has_ct && !ct_ok) {
         syslog(LOG_WARNING, "[dnstap] the collector does not accept the content type %s", DNSTAP_CONTENT_TYPE);
-        close(sock);
+        fdg_close(sock);
         return false;
     }
 
@@ -214,7 +219,7 @@ static bool dnstap_handshake(int sock) {
     s_iov[1].iov_len = ct_len;
 
     if (!dnstap_writev_all(sock, s_iov, 2)) {
-        close(sock);
+        fdg_close(sock);
         return false;
     }
 
@@ -494,7 +499,7 @@ static void dnstap_drop_connection(void) {
     int err = errno;
     atomic_store_explicit(&g_dnstap_connected, false, memory_order_release);
     if (g_dnstap_sock >= 0) {
-        close(g_dnstap_sock);
+        fdg_close(g_dnstap_sock);
         g_dnstap_sock = -1;
     }
     /* the socket has SO_SNDTIMEO (2 s): EAGAIN here means the collector did not read for that long, not a failing socket */
@@ -645,7 +650,7 @@ static int dnstap_reconnect(void) {
     int sock = broker_connect_opts(AF_UNIX, SOCK_STREAM, (struct sockaddr *)&sun, sizeof(sun), &copts);
     if (sock < 0) return -1;
     if (!dnstap_limit_rights(sock)) {
-        close(sock);
+        fdg_close(sock);
         return -1;
     }
     if (!dnstap_handshake(sock)) return -1;
@@ -687,7 +692,7 @@ void *dnstap_sender_thread_func(void *arg) {
             if (connected && dnstap_drain_rings(g_dnstap_scratch_buf, sizeof(g_dnstap_scratch_buf), &any_work)) {
                 dnstap_send_stop(g_dnstap_sock);
                 atomic_store_explicit(&g_dnstap_connected, false, memory_order_release);
-                close(g_dnstap_sock);
+                fdg_close(g_dnstap_sock);
                 g_dnstap_sock = -1;
             }
             atomic_store_explicit(&g_dnstap_stop_state, 2, memory_order_release);

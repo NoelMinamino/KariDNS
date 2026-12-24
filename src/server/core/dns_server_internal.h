@@ -65,6 +65,9 @@ struct mmsghdr {
 
 extern int g_cwd_fd;
 extern _Atomic int g_control_kq;
+extern _Atomic bool g_manager_ended;        /* a worker has seen the end of the manager: the control thread ends the process (backend_manager_ended()) */
+/* The end of the process (backend_shutdown()): the listening control socket is closed.  Does nothing in another thread than the control thread, which owns it */
+void control_close_listener(void);
 extern int g_notify_ipc[2];
 extern int g_notify_resp_ipc[2];
 extern char g_startup_cwd[PATH_MAX];

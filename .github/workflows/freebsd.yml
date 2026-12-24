@@ -503,6 +503,16 @@ jobs:
             grep -q '^PASS: dnsqps against karidns' tests/.test_logs/test_*.log || { echo "::error title=dnsqps::run_dnsqps_karidns_test.sh did not reach its PASS line"; exit 1; }
             echo "::endgroup::"
 
+            echo "::group::🧷 [Kernel] what the server takes from the kernel of this release: descriptors on its unix sockets, the end of its processes"
+            # On every release, not only in the coverage job (FreeBSD 15.1): src/server/core/dns_fd_guard.h rests on how the kernel ends a close() that waits, and the stop on how it
+            # ends a process.  --fail-on-skip: a part that SKIPs (not root, fake_dbloader, karidns-evict, sqlite3 or the compiler for tests/fd_linger.c missing) fails here
+            sh ./tests/run_all_suite.sh -j 2 --test-timeout 1200 --full-log --fail-on-skip --tests "run_fd_linger_test,run_db_store_stop_wait_test" < /dev/null
+            # the log of a passing test is not printed: what they counted, and both have to be there
+            grep -h -E '^(fd linger|run_db_store_stop_wait_test): [1-9][0-9]* passed, 0 failed$' tests/.test_logs/test_*.log | tee .kernel_tests
+            [ "$(sort -u .kernel_tests | wc -l)" -eq 2 ] || { echo "::error title=Kernel::run_fd_linger_test.sh or run_db_store_stop_wait_test.sh did not reach its last line"; exit 1; }
+            rm -f .kernel_tests
+            echo "::endgroup::"
+
             echo "::group::🔏 [Signer, WebAdmin] karidns-signer and karidns-webadmin: unit tests, SQLite3 and PostgreSQL (root: with a server)"
             # A SKIP of a whole script must fail here (tests/run_all_suite.sh shows it as a note of a PASS): node24, signer/node_modules and webadmin/node_modules are installed above
             # (and bind-tools, an oracle of the signer tests only)

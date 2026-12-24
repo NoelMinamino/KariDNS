@@ -64,6 +64,7 @@
 #include "dns_server_internal.h"
 #include "dns_log_state.h"
 #include "dns_crash_record.h"
+#include "dns_fd_guard.h"
 #include "dns_restart.h"
 #include "dns_catalog_zone.h"
 #include "dns_edns_ecs.h"
@@ -131,6 +132,7 @@ bool config_standby_reap(bool wait) {
 }
 /* written once by the control thread (release); the workers and transfer threads read it (acquire) */
 _Atomic int g_control_kq = -1;
+_Atomic bool g_manager_ended;
 int g_cwd_fd = -1;
 STATIC_TEST const char *g_config_path = NULL;
 int g_cli_port_override = 0;
@@ -138,6 +140,7 @@ _Atomic int g_bound_workers = 0;
 STATIC_TEST _Atomic bool g_privilege_drop_complete = false;
 // 制御スレッドが SIGTERM / SIGINT を EVFILT_SIGNAL で受けられるようになった (backend_sig_handler)
 STATIC_TEST _Atomic bool g_control_signals_ready = false;
+__attribute__((noreturn)) static void backend_manager_ended(void);
 // P5: バックエンドを fork したマネージャーの PID。SIGHUP はマネージャーから転送されたものだけでリロードする
 pid_t g_manager_pid = 0;
 
@@ -529,7 +532,7 @@ __attribute__((unused)) STATIC_TEST bool start_connect_broker(void) {
         sendmsg(sv[1], &msg, 0);
       }
       if (sock >= 0)
-        close(sock);
+        fdg_close(sock);       /* (the last reference when the Backend has closed its copy already: what a dnstap collector sent into it is closed here then, dns_fd_guard.h) */
     }
     close(sv[1]);
     exit(0);
@@ -662,11 +665,11 @@ int broker_connect_opts(int family, int type, struct sockaddr *addr,
   recv_take_rights(&msg, &fd, 1);
   pthread_mutex_unlock(&broker_lock);
   if (data[0] != 0) {                           /* the broker refused: close a descriptor that came with the answer anyway */
-    if (fd >= 0) close(fd);
+    if (fd >= 0) fdg_close(fd);
     return -1;
   }
   if (fd >= 0 && !broker_finish_connect(fd, type, tcp_opts)) {
-    close(fd);
+    fdg_close(fd);
     return -1;
   }
   return fd;
@@ -5309,7 +5312,7 @@ worker_startup_success:;
   while (db_ingest_hold_queries())                       // database { warm-before-serve }: the sockets stay unread (the kernel queues what comes) until the hot list is read or the time is up
     usleep(1000);
   if (getppid() != parent_pid)
-    backend_shutdown(0); /* O-15: スレッドが動いているので exit() は使わない */
+    backend_manager_ended(); /* O-15: スレッドが動いているので exit() は使わない */
   compress_ctx_t thread_compress_ctx = {0};
   struct kevent ev_list[MAX_EVENTS];
 
@@ -5406,7 +5409,7 @@ worker_startup_success:;
     int own_udp = 0;                     /* (0.7 work stealing: the queries this turn read from this worker's own UDP sockets) */
     for (int i = 0; i < n_events; i++) {
       if (ev_list[i].udata == (void *)(uintptr_t)1001) {
-        backend_shutdown(0); /* Supervisor が終了した (O-15: exit() は使わない) */
+        backend_manager_ended(); /* Supervisor が終了した (O-15: exit() は使わない) */
       } else if (ev_list[i].filter == EVFILT_TIMER && ev_list[i].udata == (void *)(uintptr_t)TCP_LISTEN_RESUME) {
         struct kevent resume_ev;   /* the pause after EMFILE / ENFILE is over: the ident is the listening socket */
         EV_SET(&resume_ev, ev_list[i].ident, EVFILT_READ, EV_ENABLE, 0, 0, (void *)2);
@@ -7536,7 +7539,26 @@ __attribute__((noreturn)) void backend_shutdown(int code) {
 #endif
   db_store_stop();                       // 0.7 store S2: what is queued is written, the store is checkpointed
   atomic_store_explicit(&g_stopshare->store_stop_pid, 0, memory_order_release);
+  control_close_listener();
   backend_exit(code);
+}
+
+/* 0.8: a worker has seen the end of the manager (kill -9, or the kernel when memory runs out).  The control thread is asked to end the process: it owns the
+ * control socket and its connections and closes them first (dns_fd_guard.h; nobody is left to repeat a SIGKILL).  Not by a signal to this process: the first SIGTERM of the operator would
+ * be the second one then, which ends the process at once, without the clean checkpoint of the zone store.  When the control thread does not come within 10 s (a long reload, or it is gone)
+ * the worker does it */
+static void backend_manager_ended(void) {
+  static _Atomic bool asked;
+  if (atomic_exchange_explicit(&asked, true, memory_order_acq_rel))
+    for (;;) sleep(1);
+  syslog(LOG_NOTICE, "[Backend] The manager has ended");
+  atomic_store_explicit(&g_manager_ended, true, memory_order_release);
+  const int kq = atomic_load_explicit(&g_control_kq, memory_order_acquire);
+  struct kevent ev;
+  EV_SET(&ev, CTL_NOTIFY_EVENT, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+  if (kq >= 0) (void)kevent(kq, &ev, 1, NULL, 0, NULL);      /* (else its tick of a second does it) */
+  for (int i = 0; i < 10; i++) sleep(1);
+  backend_shutdown(0);
 }
 
 STATIC_TEST void supervisor_sig_handler(int sig) {
@@ -9145,6 +9167,13 @@ int main(int argc, char **argv) {
         if (shutdown_start_ms == 0) shutdown_start_ms = now_ms;
         const bool again = g_supervisor_term_count != shutdown_term_count;
         const bool be_store = kids[0] != 0 && atomic_load_explicit(&g_stopshare->store_stop_pid, memory_order_acquire) == (int)kids[0];
+        /* 0.8: after the first SIGKILL another one every 20 ms, to those that are left: a process that ends closes its descriptors, and a
+         * close() that waits (dns_fd_guard.h) can come after the SIGKILL; the next one ends that wait */
+        if (kill_sent_ms != 0) {
+          for (int k = be_wait ? 1 : 0; k < nkids; k++)
+            if (kids[k] != 0) kill(kids[k], SIGKILL);
+          if (dbsup.enabled && dbsup.pid > 0) kill(dbsup.pid, SIGKILL);
+        }
         if (kill_sent_ms == 0 && (now_ms - shutdown_start_ms >= SHUTDOWN_KILL_MS || again)) {
           kill_sent_ms = now_ms;
           for (int k = 0; k < nkids; k++) {
@@ -9213,6 +9242,7 @@ int main(int argc, char **argv) {
       }
       break; // ECHILD: everything is collected
     }
+    db_sup_close_supervisor_ends(&dbsup);        // 0.8: before the exit (or the exec of a restart) would close them, without the guard against a close() that waits
     /* 0.8 A4: the server crashed (never after a SIGKILL from outside, and never when a stop was asked for).  A child that does not even die from
      * SIGKILL still holds the sockets: no restart then */
     if (g_config_db.config_a.restart_on_crash && restart_watch_wanted(&watch) && !g_supervisor_should_exit && !gave_up) {

@@ -44,6 +44,7 @@
 #include "dns_xfr_store.h"
 #include "dns_db_stream.h"
 #include "dns_epoch_rcu.h"
+#include "dns_fd_guard.h"
 #include "dns_mem_advice.h"
 #include "dns_said_once.h"
 #include "dns_park.h"
@@ -2759,7 +2760,7 @@ static void fail_requests(ing_t *g, const char *why) {
 
 static void drop_stream(ing_t *g) {
   fail_requests(g, "the connection to the database loader was lost; the reload may or may not have been applied");
-  if (g->stream_fd >= 0) close(g->stream_fd); /* the kqueue forgets the descriptor */
+  if (g->stream_fd >= 0) fdg_close(g->stream_fd); /* the kqueue forgets the descriptor */
   g->stream_fd = -1;
   g->write_armed = false;
   g->out_len = g->out_off = 0;
@@ -4505,7 +4506,7 @@ static void stream_pass(ing_t *g) {
     if (g->sresume || g->held_valid) {
       g->sresume = false;                                /* (the frames the last pass left, or the one that waits, are handled first) */
     } else {
-      ssize_t n = read(g->stream_fd, g->rbuf, ING_RBUF);
+      ssize_t n = fdg_read(g->stream_fd, g->rbuf, ING_RBUF);
       if (n < 0) {
         if (errno == EINTR) continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK) return;
@@ -4581,7 +4582,7 @@ static void recon_poll(ing_t *g) {
 
 static void adopt_stream(ing_t *g, int fd) {
   if (!limit_stream_rights(fd)) {   /* at once: a received descriptor has all the rights of the sender's end */
-    close(fd);
+    fdg_close(fd);
     return;
   }
   if (g->stream_fd >= 0) {
@@ -5060,7 +5061,7 @@ static void farm_write(ing_t *g, bool on) {
 }
 
 static void fetch_drop(ing_t *g) {
-  if (g->fetch_fd >= 0) close(g->fetch_fd);              /* the kqueue forgets the descriptor */
+  if (g->fetch_fd >= 0) fdg_close(g->fetch_fd);              /* the kqueue forgets the descriptor */
   g->fetch_fd = -1;
   g->fcfg = false;
   g->fwrite_armed = false;
@@ -6742,7 +6743,7 @@ static void on_fetch_readable(ing_t *g) {
     if (g->fresume) {
       g->fresume = false;                                /* (the frames the last pass left are handled first) */
     } else {
-      ssize_t n = read(g->fetch_fd, g->frbuf, ING_RBUF);
+      ssize_t n = fdg_read(g->fetch_fd, g->frbuf, ING_RBUF);
       if (n < 0) {
         if (errno == EINTR) continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK) return;
@@ -6849,7 +6850,7 @@ bool db_ingest_hold_queries(void) {
 
 static void fetch_adopt(ing_t *g, int fd) {
   if (!limit_stream_rights(fd)) {
-    close(fd);
+    fdg_close(fd);
     return;
   }
   if (g->fetch_fd >= 0) fetch_drop(g);

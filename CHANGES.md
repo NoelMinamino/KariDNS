@@ -10,6 +10,7 @@ A pull request that changes behaviour adds its line here (docs/RELEASING.md).
 
 Differences from 0.7.2.
 
+- **Security:** a local user in the group of `control-channel { allow-group }` could stop the control channel for up to about 18 hours without knowing a key (`karictl`, SIGHUP, the refresh of secondary zones); a compromised `karidns-dbloader` could stop the reading of the database, a compromised `dnstap` collector the start of the server or its outgoing connections. DNS queries were still answered. Affected: 0.6.0 to 0.7.2, with `dnstap` also earlier versions; without `allow-group` only root and the user of the server can open the control socket. Until the upgrade, remove `allow-group` and restart the server.
 - Program zones (`type program`) are no longer test-only: `program-zone-mode guarded;` (the default) runs each plugin hardened as a dedicated `program-user` and kills every process of that user when it stops (0.7.x: `options { user }`; `program-zone-mode free;` keeps that); a non-root start is refused.
 - `program-max-waiting <n>;` (default 4, also in `free` mode) drops the queries past that many waiting for one plugin, counted in `ipc.worker.async.dropped_cap`; `karictl plugins` and `karidns_plugin_*` in `karictl stats` show each plugin.
 - New `karictl support-report [-o FILE] [-c CONFIG] [--names]`: one local file (mode 0600) for a bug report; secrets are always redacted, names, addresses and paths are pseudonyms unless `--names`, and nothing is sent.
