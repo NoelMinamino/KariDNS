@@ -7,7 +7,8 @@ set -e
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT" || exit 1
 T=$(mktemp -d "${TMPDIR:-/tmp}/kari_capsicum.XXXXXX") || exit 1
-kari_private_zones "$ROOT" "$T" || { echo "[FAIL] cannot copy the zone files"; exit 1; }
+PORT=$(kari_port 0 10053)
+kari_private_zones "$ROOT" "$T" "$PORT" || { echo "[FAIL] cannot copy the zone files"; exit 1; }
 ZD="$T/zones"
 CONF="$T/karidns.conf"
 LOG="$T/server_capsicum.log"
@@ -54,7 +55,7 @@ fi
 # まずはTSIG無しでREFUSEDされることを確認し、次にTSIGありで正常応答を得る。
 echo "Running AXFR transfer without TSIG (expect REFUSED)..."
 # +yaml: like dig, dag prints a refused transfer as "; Transfer failed." in text mode; YAML keeps the RCODE
-noauth_output=$(./dag example.com AXFR @127.0.0.1 -p 10053 +tcp +yaml 2>&1 || true)
+noauth_output=$(./dag example.com AXFR @127.0.0.1 -p "$PORT" +tcp +yaml 2>&1 || true)
 # RFC 5936 §5 は拒否の RCODE を決めていない。方針による拒否は REFUSED (RFC 1035 §4.1.1)。
 # NOTAUTH は TSIG のエラー (RFC 8945 §5.2) のときだけで、署名のない要求には TSIG を付けない。
 if ! echo "$noauth_output" | grep -q "status: REFUSED" || echo "$noauth_output" | grep -q "ANY[[:space:]]*TSIG"; then
@@ -65,7 +66,7 @@ fi
 echo "[OK] AXFR without TSIG correctly refused."
 
 echo "Running AXFR transfer with TSIG..."
-axfr_output=$(./dag example.com AXFR @127.0.0.1 -p 10053 -y transfer-key:dGVzdC1vbmx5LWR1bW15LWtleS1kby1ub3QtdXNl +tcp)
+axfr_output=$(./dag example.com AXFR @127.0.0.1 -p "$PORT" -y transfer-key:dGVzdC1vbmx5LWR1bW15LWtleS1kby1ub3QtdXNl +tcp)
 actual_types=$(echo "$axfr_output" | grep -oE '[[:space:]]IN[[:space:]]+[A-Z0-9\-]+[[:space:]]' | awk '{print $2}' | sort -u)
 
 # 5. サーバープロセスがまだ生きているか確認(クラッシュ検出)

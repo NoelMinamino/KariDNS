@@ -1,0 +1,79 @@
+#!/bin/sh
+# run_kari_port_test.sh - kari_port of tests/lib_proc.sh outside tests/run_all_suite.sh: every script gets a window of ports of its own (two
+# servers of one user on one port share its queries, SO_REUSEPORT_LB, and neither says anything), the claim of a script that is gone blocks
+# nothing, and under the suite (KARI_PORT_BASE) nothing is claimed.  SKIP where no window can be claimed (no `ps -o lstart=`).
+set -u
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+. "$ROOT/tests/lib_proc.sh"
+T=$(mktemp -d "${TMPDIR:-/tmp}/kari_port.XXXXXX") || exit 1
+trap 'rm -rf "$T"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+unset KARI_PORT_BASE
+KARI_CLAIM_DIR=$T/claims
+export KARI_CLAIM_DIR
+[ -n "$(kari_started $$)" ] || { echo "SKIP: ps -o lstart= does not work here"; exit 0; }
+FAILS=0
+pass() { echo "  [ OK ] $1"; }
+fail() { echo "  [FAIL] $1"; FAILS=$((FAILS + 1)); }
+
+# one window a script, the same one in every $(...) of it
+a=$(kari_port 0 11); b=$(kari_port 7 12); c=$( (kari_port 990) )
+[ $((a % 1000)) = 0 ] && [ "$b" = $((a + 7)) ] && [ "$c" = $((a + 990)) ] && pass "one window for the script: $a" || fail "ports of one script: $a $b $c"
+[ "$(ls "$KARI_CLAIM_DIR" | wc -l | tr -d ' ')" = 1 ] && pass "one claim" || fail "claims: $(ls "$KARI_CLAIM_DIR")"
+[ "$(KARI_PORT_BASE=30000 kari_port 5 11)" = 30005 ] && pass "KARI_PORT_BASE (the suite) is used as it is" || fail "KARI_PORT_BASE ignored"
+
+# scripts started at the same moment: every one has its own window.  Each holds its window until all of its round have one.
+cat > "$T/one.sh" <<'EOF'
+. "$1/tests/lib_proc.sh"
+while [ ! -e "$2/go" ]; do sleep 0.05; done
+kari_port 0 0 > "$2/port.$3"
+i=0; while [ ! -e "$2/done" ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i + 1)); done
+EOF
+ROUNDS=${KARI_PORT_ROUNDS:-10}; N=6; bad=0; r=0
+while [ $r -lt "$ROUNDS" ]; do
+    r=$((r + 1))
+    d=$T/r$r; mkdir "$d"; k=0; pids=""
+    while [ $k -lt $N ]; do k=$((k + 1)); sh "$T/one.sh" "$ROOT" "$d" $k & pids="$pids $!"; done
+    : > "$d/go"
+    i=0; while [ "$(cat "$d"/port.* 2>/dev/null | wc -l)" -lt $N ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i + 1)); done
+    n=$(cat "$d"/port.* 2>/dev/null | sort -u | grep -c '^[0-9]*000$')
+    [ "$n" = $N ] || { bad=$((bad + 1)); echo "    round $r: $(cat "$d"/port.* 2>/dev/null | tr '\n' ' ')"; }
+    : > "$d/done"
+    for p in $pids; do wait "$p"; done
+done
+[ $bad = 0 ] && pass "$ROUNDS rounds of $N scripts started together: $N different windows in every round" || fail "$bad of $ROUNDS rounds without $N different windows"
+
+# the claim of a script that was killed with -9 blocks nothing: with only dead claims on every window, one is had
+rm -rf "$KARI_CLAIM_DIR"; mkdir -m 1777 "$KARI_CLAIM_DIR"
+sleep 30 & gone=$!; kill -9 $gone; wait $gone 2>/dev/null
+for w in $(kari_windows); do mkdir "$KARI_CLAIM_DIR/w$w-$gone-1"; done
+p=$(kari_port 0 4444)
+[ "$p" != 4444 ] && [ ! -d "$KARI_CLAIM_DIR/w$p-$gone-1" ] && pass "claims of a process that is gone are taken over ($p)" || fail "no window beside dead claims: $p"
+
+# running claims are respected: every window but two is claimed by a process that runs, and one of the two has a bound port (a server that
+# a killed script left): the other one is taken
+sleep 300 & live=$!
+start=$(kari_started $live)
+rm -rf "$KARI_CLAIM_DIR"; mkdir -m 1777 "$KARI_CLAIM_DIR"
+set -- $(kari_windows)
+x=""; y=""
+for w in "$@"; do
+    case " $(kari_bound_ports | awk '{ print int($1 / 1000) * 1000 }' | tr '\n' ' ') " in *" $w "*) continue ;; esac
+    if [ -z "$x" ]; then x=$w; elif [ -z "$y" ]; then y=$w; fi
+done
+for w in "$@"; do [ "$w" = "$x" ] || [ "$w" = "$y" ] || mkdir "$KARI_CLAIM_DIR/w$w-$live-$start"; done
+perl -MSocket -e 'socket(S, PF_INET, SOCK_DGRAM, 0) && bind(S, sockaddr_in($ARGV[0], inet_aton("127.0.0.1"))) or die "bind: $!\n"; open(F, ">", $ARGV[1]); close F; sleep 60' $((x + 500)) "$T/bound" &
+holder=$!
+i=0; while [ ! -e "$T/bound" ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+p=$(kari_port 0 4444)
+[ "$p" = "$y" ] && pass "running claims and a window with a bound port ($x) are left alone: $p" || fail "expected the window $y, got $p (bound: $x)"
+kill $holder; wait $holder 2>/dev/null
+
+# every window taken: the script's own port, as before
+rm -rf "$KARI_CLAIM_DIR"; mkdir -m 1777 "$KARI_CLAIM_DIR"
+for w in $(kari_windows); do mkdir "$KARI_CLAIM_DIR/w$w-$live-$start"; done
+p=$(kari_port 0 4444 2>/dev/null)
+[ "$p" = 4444 ] && pass "no free window: the fallback of the script" || fail "no free window: got $p"
+kill $live; wait $live 2>/dev/null
+
+[ $FAILS = 0 ] && echo "run_kari_port_test: all checks passed" || echo "run_kari_port_test: $FAILS check(s) FAILED"
+[ $FAILS = 0 ]

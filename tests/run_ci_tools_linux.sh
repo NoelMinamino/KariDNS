@@ -9,6 +9,7 @@
 # tests/ci_skip_allow_linux.txt does not name is a failure (the rules of tests/ci_skip_allow.txt).
 set -u
 cd "$(dirname "$0")/.." || exit 1
+. tests/lib_proc.sh
 BUILD=1
 [ "${1:-}" = "--no-build" ] && BUILD=0
 W=$(mktemp -d "${TMPDIR:-/tmp}/ci_tools.XXXXXX") || exit 1
@@ -31,7 +32,7 @@ make -j"${JOBS:-2}" test_zone_text zone2sql > "$W/build.log" 2>&1 || { tail -20 
 
 for d in /usr/lib/postgresql/*/bin; do [ -x "$d/initdb" ] && PGBIN=$d; done
 if [ -n "$PGBIN" ] && [ "$(id -u)" != 0 ]; then
-    PORT=$((20000 + $$ % 20000))
+    PORT=$(kari_port 0 $((20000 + $$ % 20000)))
     "$PGBIN/initdb" -D "$W/pg" -A trust -E UTF8 --locale=C.UTF-8 > "$W/pg.log" 2>&1 \
         && "$PGBIN/pg_ctl" -D "$W/pg" -w -l "$W/pg.log" -o "-p $PORT -c listen_addresses=127.0.0.1 -k $W" start > /dev/null 2>&1 \
         || { tail -5 "$W/pg.log"; echo "FAIL: the private PostgreSQL cluster"; exit 1; }

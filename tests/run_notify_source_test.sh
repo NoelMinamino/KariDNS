@@ -3,6 +3,8 @@ set -e
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$(dirname "$0")/lib_proc.sh"
+PORT=$(kari_port 0 10053)
+NPORT=$(kari_port 1 10054)    # (the NOTIFY listener)
 ROOT="$DIR/.."
 BIN="$ROOT/karidns"
 DAG="$ROOT/dag"
@@ -65,7 +67,7 @@ EOF
 
 cat << EOF > "$CONF"
 options {
-    port 10053;
+    port $PORT;
     bind-address { 127.0.0.1; };
     user "nobody";
     group "nobody";
@@ -78,7 +80,7 @@ control-channel {
 zone "notify.test" {
     type master;
     file "$ZONE";
-    also-notify { 127.0.0.1 port 10054; };
+    also-notify { 127.0.0.1 port $NPORT; };
     notify-source "$TEST_SRC_IP";
 };
 EOF
@@ -99,7 +101,7 @@ use strict;
 use warnings;
 use Socket;
 
-my $port = 10054;
+my $port = $ARGV[2];
 socket(my $sock, PF_INET, SOCK_DGRAM, getprotobyname("udp")) or die "socket: $!";
 bind($sock, sockaddr_in($port, inet_aton("127.0.0.1"))) or die "bind: $!";
 
@@ -121,15 +123,15 @@ if ($from) {
     print $fh "QDCOUNT=$qd\n";
     close($fh);
 }
-' "$OUT_NOTIFY" "$TMP_DIR/listener.ready" > "$TMP_DIR/listener.err" 2>&1 &
+' "$OUT_NOTIFY" "$TMP_DIR/listener.ready" "$NPORT" > "$TMP_DIR/listener.err" 2>&1 &
 PERL_PID=$!
 if ! kari_wait_log "$TMP_DIR/listener.ready" LISTENER_READY 10; then
-    echo "[FAIL] the NOTIFY listener on 127.0.0.1:10054 did not start:"
+    echo "[FAIL] the NOTIFY listener on 127.0.0.1:$NPORT did not start:"
     cat "$TMP_DIR/listener.err"
     exit 1
 fi
 
-echo "[*] Starting KariDNS on port 10053 (notify-source: $TEST_SRC_IP)..."
+echo "[*] Starting KariDNS on port $PORT (notify-source: $TEST_SRC_IP)..."
 $BIN -f -c "$CONF" > "$DIR/server_notify.log" 2>&1 &
 SERVER_PID=$!
 
@@ -147,7 +149,7 @@ cleanup() {
 }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
-if ! kari_wait_answer "$DAG" 10053 notify.test. 30; then
+if ! kari_wait_answer "$DAG" "$PORT" notify.test. 30; then
     echo "[FAIL] the server did not answer notify.test SOA within 30 s"
     cat "$DIR/server_notify.log"
     exit 1
@@ -171,7 +173,7 @@ while [ ! -s "$OUT_NOTIFY" ] && [ "$i" -lt 200 ]; do
     i=$((i + 1))
 done
 if [ ! -f "$OUT_NOTIFY" ] || [ ! -s "$OUT_NOTIFY" ]; then
-    echo "[FAIL] No NOTIFY packet received by listener on 127.0.0.1:10054"
+    echo "[FAIL] No NOTIFY packet received by listener on 127.0.0.1:$NPORT"
     cat "$TMP_DIR/karictl.out" "$TMP_DIR/listener.err"
     cat "$DIR/server_notify.log"
     exit 1

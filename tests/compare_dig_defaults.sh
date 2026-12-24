@@ -15,7 +15,7 @@ set -e
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 . "$(dirname "$0")/lib_proc.sh"
 REPO_DIR=$(cd "$SCRIPT_DIR/.." && pwd)
-PORT=53557
+PORT=$(kari_port 0 53557)
 TEST_DIR=".compare_dig_defaults_tmp_$$"
 
 # Check dependencies

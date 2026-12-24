@@ -3,6 +3,7 @@ set -e
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$(dirname "$0")/lib_proc.sh"
+PORT=$(kari_port 0 10053)
 ROOT="$DIR/.."
 BIN="$ROOT/karidns"
 
@@ -21,16 +22,16 @@ cleanup() {
 }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
-cat << 'EOF' > "$CONF_NO_USER"
+cat << EOF > "$CONF_NO_USER"
 options {
-    port 10053;
+    port $PORT;
     bind-address { 127.0.0.1; };
 };
 EOF
 
-cat << 'EOF' > "$CONF_WITH_USER"
+cat << EOF > "$CONF_WITH_USER"
 options {
-    port 10053;
+    port $PORT;
     bind-address { 127.0.0.1; };
     user "nobody";
 };

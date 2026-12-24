@@ -99,20 +99,107 @@ kari_kill_conf() {
     kari_kill_tree $(kari_conf_pids "$@")
 }
 
-# kari_port N [FALLBACK] : a TCP/UDP port for the test.
-# Under tests/run_all_suite.sh (KARI_PORT_BASE set) every test slot has a window
-# of 1000 ports: the result is KARI_PORT_BASE + N, N < 1000.  A test that needs
-# several ports (a neighbour, a secondary) takes them as offsets of its window,
-# and offsets used by one script must differ.  Run on its own the script keeps
-# what it used before: FALLBACK (its old fixed port or PID formula, evaluated by
-# the caller) or, without one, 20000 + PID % 20000 + N.
+# kari_port N [FALLBACK] : a TCP/UDP port for the test: the base of a window of 1000 ports + N, N < 1000.  A test that needs several ports (a
+# neighbour, a secondary) takes them as offsets of its window, and offsets used by one script must differ.
+# Under tests/run_all_suite.sh (KARI_PORT_BASE set) every test slot has its window.  A script run on its own claims one at its first call
+# (kari_window), so that two scripts on one host, of one user or of two, never get the same port: two servers of one user on one port SHARE its
+# queries (SO_REUSEPORT_LB) and neither says anything.  Only where no window can be had (no ps -o, no /tmp, every window taken) the result is
+# what the script used before: FALLBACK (its old fixed port or PID formula, evaluated by the caller) or 20000 + PID % 20000 + N.
 kari_port() {
     if [ -n "${KARI_PORT_BASE:-}" ]; then
         echo $((KARI_PORT_BASE + $1))
+    elif _kpt_base=$(kari_window); then
+        echo $((_kpt_base + $1))
     else
         echo "${2:-$((20000 + $$ % 20000 + $1))}"
     fi
 }
+
+# The claims of the windows: one directory a claim, "w<base>-<pid>-<start time of the pid>", in KARI_CLAIM_DIR (/tmp whatever TMPDIR is: the
+# claims must be seen by every user and every script of the host; mode 1777).  A claim counts while its process runs; nothing has to be released,
+# so no trap of a script is touched, and a script killed with -9 blocks no window.  A claim is found again by the PID of the script ($$ is the
+# same in a $(...) subshell); a child script claims a window of its own, so it never meets the ports of its parent.
+KARI_CLAIM_DIR=${KARI_CLAIM_DIR:-/tmp/kari-ports}
+
+# kari_started PID : the start time of a process that runs, digits only; nothing when it is gone (or a zombie).
+kari_started() {
+    ps -o stat= -o lstart= -p "$1" 2>/dev/null | awk '$1 !~ /^Z/ { $1 = ""; print }' | tr -cd '0-9'
+}
+
+# kari_windows : the bases of the windows, one a line.  None overlaps the default windows of run_all_suite.sh (20000 to 56999); those outside the
+# ephemeral port range of the host come first (a client's source port cannot be a test server's there), then 11000 to 19999, which is inside it
+# on a FreeBSD host with the default range (10000 to 65535).  10000 to 10999 is left out: the port of tests/karidns-test.conf, 10053.
+kari_windows() {
+    if [ -r /proc/sys/net/ipv4/ip_local_port_range ]; then
+        read -r _kw_lo _kw_hi < /proc/sys/net/ipv4/ip_local_port_range
+    else
+        _kw_lo=$(sysctl -n net.inet.ip.portrange.first 2>/dev/null)
+        _kw_hi=$(sysctl -n net.inet.ip.portrange.last 2>/dev/null)
+    fi
+    _kw_lo=${_kw_lo:-49152}; _kw_hi=${_kw_hi:-65535}
+    for _kw_b in 11000 12000 13000 14000 15000 16000 17000 18000 19000 57000 58000 59000 60000 61000 62000 63000 64000 3000 4000 7000 8000 9000; do
+        if [ $((_kw_b + 999)) -lt "$_kw_lo" ] || [ "$_kw_b" -gt "$_kw_hi" ]; then echo "$_kw_b"; fi
+    done
+    for _kw_b in 11000 12000 13000 14000 15000 16000 17000 18000 19000; do
+        if [ $((_kw_b + 999)) -ge "$_kw_lo" ] && [ "$_kw_b" -le "$_kw_hi" ]; then echo "$_kw_b"; fi
+    done
+}
+
+# kari_bound_ports : the local ports that a UDP socket or a listening TCP socket of the host has.  A server that a killed script left behind
+# holds its ports although its claim is over.
+kari_bound_ports() {
+    { netstat -an 2>/dev/null || ss -lntu 2>/dev/null | awk '{ print $1, $3, $4, $5, $6, $2 }'; } |
+        awk '($1 ~ /^udp/ && /(\*\.\*|\*:\*|0\.0\.0\.0:\*|\]:\*)/) || ($1 ~ /^tcp/ && /LISTEN/) { p = $4; sub(/.*[.:]/, "", p); if (p ~ /^[0-9]+$/) print p }'
+}
+
+# kari_claimed BASE MINE : another process that runs holds a claim on the window BASE (claims of processes that are gone are removed where
+# the directory lets this user do it: its own, or any as root).
+kari_claimed() {
+    for _kc_e in "$KARI_CLAIM_DIR/w$1-"*; do
+        [ -d "$_kc_e" ] && [ "$_kc_e" != "$2" ] || continue
+        _kc_r=${_kc_e##*/w$1-}
+        [ "$(kari_started "${_kc_r%%-*}")" = "${_kc_r#*-}" ] && return 0
+        rmdir "$_kc_e" 2>/dev/null
+    done
+    return 1
+}
+
+# kari_window : the base of the window of this script, claimed at the first call.  (A subshell: the caller's set -e, -u, -f and IFS do not apply.)
+kari_window() (
+    set +euf
+    unset IFS
+    me=$(kari_started $$)
+    [ -n "$me" ] || exit 1
+    for e in "$KARI_CLAIM_DIR"/w*-$$-"$me"; do
+        [ -d "$e" ] && { b=${e##*/w}; echo "${b%%-*}"; exit 0; }
+    done
+    [ -d "$KARI_CLAIM_DIR" ] || (umask 0; mkdir -m 1777 "$KARI_CLAIM_DIR") 2>/dev/null
+    [ -d "$KARI_CLAIM_DIR" ] && [ ! -L "$KARI_CLAIM_DIR" ] || exit 1
+    list=$(kari_windows)
+    bound=" $(kari_bound_ports | awk '{ print int($1 / 1000) * 1000 }' | sort -u | tr '\n' ' ') "
+    for round in 1 2 3; do
+        for b in $list; do
+            case $bound in *" $b "*) continue ;; esac
+            mine="$KARI_CLAIM_DIR/w$b-$$-$me"
+            kari_claimed "$b" "$mine" && continue
+            if ! mkdir "$mine" 2>/dev/null; then
+                [ -d "$mine" ] && { echo "$b"; exit 0; }
+                continue
+            fi
+            # (two scripts may have claimed the same window at the same moment: whoever sees the other one gives it up)
+            if kari_claimed "$b" "$mine"; then
+                rmdir "$mine" 2>/dev/null
+                sleep "0.$(($$ % 9 + 1))"
+                continue
+            fi
+            echo "$b"
+            exit 0
+        done
+        sleep 1
+    done
+    echo "kari_port: no free port window in $KARI_CLAIM_DIR; the script's own port is used" >&2
+    exit 1
+)
 
 # kari_wait_log LOG PATTERN SECONDS [COUNT] : wait until LOG has COUNT (default 1) lines matching PATTERN (grep basic regex), at
 # most SECONDS.  A LOG that does not exist yet has no line: grep -c prints nothing for it, so the count is taken as 0 (an empty
@@ -139,14 +226,15 @@ kari_test_conf() {
         /^control-channel[ \t]*\{/ { print "    socket \"" sock "\";" }' "$1" > "$2"
 }
 
-# kari_private_zones ROOT DIR : a private copy of the zone files for a test that edits them (a serial, an appended $INCLUDE): DIR/zones is a copy of ROOT/tests/zones (readable by every
+# kari_private_zones ROOT DIR [PORT] : a private copy of the zone files for a test that edits them (a serial, an appended $INCLUDE): DIR/zones is a copy of ROOT/tests/zones (readable by every
 # user: the server runs as nobody) and DIR/karidns.conf is ROOT/tests/karidns-test.conf with the zone files of ./tests/zones/ read from there.  A test must never edit the tracked
 # files in the tree: run as root it leaves them root-owned (an edit that is put back by mv of a copy made by root) or changed (a test that was killed).  DIR is a directory under TMPDIR.
+# PORT replaces the port of the options block (tests/karidns-test.conf names 10053).
 kari_private_zones() {
     mkdir -p "$2/zones" || return 1
     cp -R "$1/tests/zones/." "$2/zones/" || return 1
     chmod 755 "$2" "$2/zones" && chmod -R a+rX "$2/zones" || return 1
-    sed "s#\"[.]/tests/zones/#\"$2/zones/#" "$1/tests/karidns-test.conf" > "$2/karidns.conf"
+    sed -e "s#\"[.]/tests/zones/#\"$2/zones/#" ${3:+-e "s/^\([[:space:]]*port[[:space:]]\{1,\}\)10053;/\1$3;/"} "$1/tests/karidns-test.conf" > "$2/karidns.conf"
     chmod 644 "$2/karidns.conf"
 }
 

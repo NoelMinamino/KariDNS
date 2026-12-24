@@ -3,6 +3,7 @@ set -e
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$(dirname "$0")/lib_proc.sh"
+P1=$(kari_port 0 10055); P2=$(kari_port 1 10056); P3=$(kari_port 2 10057); P4=$(kari_port 3 10058)
 ROOT="$DIR/.."
 BIN="$ROOT/karidns"
 DAG="$ROOT/dag"
@@ -32,7 +33,7 @@ EOF
 # Configuration 1: query-log-max-qps 30 (rate limited to 30 queries/sec)
 cat << EOF > "$CONF_LIMITED"
 options {
-    port 10055;
+    port $P1;
     bind-address { 127.0.0.1; };
     query-log-max-qps 30;
     user "nobody";
@@ -55,7 +56,7 @@ EOF
 # Configuration 2: max-qps 0 (unlimited logging)
 cat << EOF > "$CONF_UNLIMITED"
 options {
-    port 10056;
+    port $P2;
     bind-address { 127.0.0.1; };
     user "nobody";
     group "nobody";
@@ -139,14 +140,14 @@ check_fast_enough() {
 # -------------------------------------------------------------
 # Test 1: Rate-limited query logging (max-qps 30)
 # -------------------------------------------------------------
-echo "[*] Starting KariDNS with query-log-max-qps = 30 on port 10055..."
+echo "[*] Starting KariDNS with query-log-max-qps = 30 on port $P1..."
 rm -f "$LOG_LIMITED" "$DIR/server_limited.log"
 "$BIN" -f -c "$CONF_LIMITED" > "$DIR/server_limited.log" 2>&1 &
 PID_LIMITED=$!
-wait_served 10055 || exit 1
+wait_served "$P1" || exit 1
 
-echo "[*] Sending 300 queries from one process to 127.0.0.1:10055..."
-send_queries 10055 300
+echo "[*] Sending 300 queries from one process to 127.0.0.1:$P1..."
+send_queries "$P1" 300
 SUCCESS_COUNT=$SENT_OK
 
 echo "[*] Completed $SUCCESS_COUNT / 300 queries successfully (sent within $SEND_WINDOWS one-second window(s))."
@@ -194,14 +195,14 @@ sleep 2
 # -------------------------------------------------------------
 # Test 2: Unlimited query logging (max-qps 0)
 # -------------------------------------------------------------
-echo "[*] Starting KariDNS with max-qps = 0 (unlimited) on port 10056..."
+echo "[*] Starting KariDNS with max-qps = 0 (unlimited) on port $P2..."
 rm -f "$LOG_UNLIMITED" "$DIR/server_unlimited.log"
 "$BIN" -f -c "$CONF_UNLIMITED" > "$DIR/server_unlimited.log" 2>&1 &
 PID_UNLIMITED=$!
-wait_served 10056 || exit 1
+wait_served "$P2" || exit 1
 
-echo "[*] Sending 60 queries to 127.0.0.1:10056..."
-send_queries 10056 60
+echo "[*] Sending 60 queries to 127.0.0.1:$P2..."
+send_queries "$P2" 60
 SUCCESS_COUNT2=$SENT_OK
 
 echo "[*] Completed $SUCCESS_COUNT2 / 60 queries successfully."
@@ -236,7 +237,7 @@ echo "[OK] Unlimited query logging logged all $LINE_COUNT2 queries."
 # logger holds each channel to its own limit, whatever the order of the channels in the category (the first channel alone used to decide for all).
 # -------------------------------------------------------------
 for ORDER in "slow; fast;" "fast; slow;"; do
-    case "$ORDER" in "slow; fast;") TPORT=10057 ;; *) TPORT=10058 ;; esac
+    case "$ORDER" in "slow; fast;") TPORT=$P3 ;; *) TPORT=$P4 ;; esac
     CONF_TWO="$DIR/query_log_rate_limit_two.conf"
     LOG_SLOW="/tmp/karidns_queries_slow.log"
     LOG_FAST="/tmp/karidns_queries_fast.log"
