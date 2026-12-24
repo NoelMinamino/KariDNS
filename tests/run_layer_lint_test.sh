@@ -104,6 +104,17 @@ for l in lib/dns_a config/dns_b zone/dns_c zoneio/dns_e; do
     n=ctlin_${l%%/*}; mk "$T/$n"; echo '#include "ctl_g.h"' >> "$T/$n/src/$l.h"
     expect_fail "an include from ${l%%/*} to ctl" "$T/$n" "src/$l.h:[0-9]*: includes ctl_g.h"
 done
+# src/ctrld: the programs of the control channel include ctl and lib, and nobody includes them
+mk "$T/ctrld"; mkdir "$T/ctrld/src/ctrld"; printf '#include "ctl_g.h"\n#include "dns_a.h"\n' > "$T/ctrld/src/ctrld/ctrl_h.h"; echo '#include "ctrl_h.h"' > "$T/ctrld/src/ctrld/ctrl_h.c"
+OUT=$($LINT --root "$T/ctrld" 2>&1) && ok "ctrld may include ctl and lib" || bad "ctrld was refused ctl or lib: $OUT"
+for l in config/dns_b zone/dns_c server/dns_f; do
+    n=ctrldup_${l%%/*}; cp -R "$T/ctrld" "$T/$n"; echo "#include \"${l##*/}.h\"" >> "$T/$n/src/ctrld/ctrl_h.h"
+    expect_fail "an include from ctrld to ${l%%/*}" "$T/$n" "src/ctrld/ctrl_h.h:3: includes ${l##*/}.h"
+done
+for f in src/server/core/dns_g.c src/ctl/ctl_g.h tools/admin/karictl.c; do
+    n=ctrldin_$(echo "$f" | tr '/.' '__'); cp -R "$T/ctrld" "$T/$n"; echo '#include "ctrl_h.h"' >> "$T/$n/$f"
+    expect_fail "$f including ctrld" "$T/$n" "$f:[0-9]*: includes ctrl_h.h"
+done
 mk "$T/ctldag"; echo '#include "ctl_g.h"' >> "$T/ctldag/tools/dag/dag_x.c"
 expect_fail "dag including ctl" "$T/ctldag" 'tools/dag/dag_x.c:3: includes ctl_g.h (src/ctl, rank 1): over the'
 

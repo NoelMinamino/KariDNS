@@ -1,7 +1,7 @@
 #!/usr/bin/perl
 # check_ctl_crypto_lint.pl - what the control channel must never contain (docs/kdctl1-spec.md 3.4, 6.7, 9.3 and 18.2).
 #
-# In every .c and .h file of the directories below:
+# In every .c and .h file of src/ctl/ and src/ctrld/ (rules 1 and 6 also in the control tools and the server's side of the channel):
 #   1. EVP_PKEY_derive_set_peer_ex(): with its last argument 0 it leaves out the check of the peer's key; EVP_PKEY_derive_set_peer() always checks;
 #   2. the OpenSSL parameters that take the randomness away or change the message format of ML-KEM and ML-DSA, as a string or by the OSSL_* macro:
 #      ikme, deterministic, test-entropy, mu, message-encoding.  ctl_selftest.c alone may use ikme and deterministic: known answers need them;
@@ -28,7 +28,7 @@ while (@ARGV) {
 }
 $root = abs_path(File::Spec->catdir(dirname($0), File::Spec->updir)) unless defined $root;
 
-my @ctl = sort glob("'$root/src/ctl/*.[ch]'");
+my @ctl = sort glob("'$root/src/ctl/*.[ch]' '$root/src/ctrld/*.[ch]'");
 # the control tools and the server's side of the channel: only rules 1 and 6 (they may use rand() for other things)
 my @other = sort grep { basename($_) =~ /ctl|ctrl|control|remote/ } glob("'$root/tools/admin/*.[ch]' '$root/src/server/*/*.[ch]'");
 @ctl or die "$root/src/ctl: no source files\n";
@@ -80,5 +80,5 @@ if (@fail) {
     print "  $_\n" for @fail;
     exit 1;
 }
-print "check_ctl_crypto_lint: OK (", scalar(@ctl), " files of src/ctl/, ", scalar(@other), " others)\n";
+print "check_ctl_crypto_lint: OK (", scalar(@ctl), " files of src/ctl/ and src/ctrld/, ", scalar(@other), " others)\n";
 exit 0;
