@@ -44,6 +44,7 @@
 #include "dns_xfr_store.h"
 #include "dns_db_stream.h"
 #include "dns_epoch_rcu.h"
+#include "dns_fd_guard.h"
 #include "dns_mem_advice.h"
 #include "dns_said_once.h"
 #include "dns_park.h"
@@ -51,6 +52,7 @@
 #include "dns_server_internal.h"
 #include "dns_snapshot_rcu.h"
 #include "dns_store_status.h"
+#include "dns_utc_text.h"
 
 _Static_assert(KARIDNS_DB_MAX_VIEWS == KDB_MAX_CONFIG_VIEWS, "the configuration check and the CONFIG message must agree");
 _Static_assert(KARIDNS_DB_CONFIG_BODY_MAX == KDB_MAX_BODY, "the configuration check and the CONFIG message must agree on the body limit");
@@ -2759,7 +2761,7 @@ static void fail_requests(ing_t *g, const char *why) {
 
 static void drop_stream(ing_t *g) {
   fail_requests(g, "the connection to the database loader was lost; the reload may or may not have been applied");
-  if (g->stream_fd >= 0) close(g->stream_fd); /* the kqueue forgets the descriptor */
+  if (g->stream_fd >= 0) fdg_close(g->stream_fd); /* the kqueue forgets the descriptor */
   g->stream_fd = -1;
   g->write_armed = false;
   g->out_len = g->out_off = 0;
@@ -4505,7 +4507,7 @@ static void stream_pass(ing_t *g) {
     if (g->sresume || g->held_valid) {
       g->sresume = false;                                /* (the frames the last pass left, or the one that waits, are handled first) */
     } else {
-      ssize_t n = read(g->stream_fd, g->rbuf, ING_RBUF);
+      ssize_t n = fdg_read(g->stream_fd, g->rbuf, ING_RBUF);
       if (n < 0) {
         if (errno == EINTR) continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK) return;
@@ -4581,7 +4583,7 @@ static void recon_poll(ing_t *g) {
 
 static void adopt_stream(ing_t *g, int fd) {
   if (!limit_stream_rights(fd)) {   /* at once: a received descriptor has all the rights of the sender's end */
-    close(fd);
+    fdg_close(fd);
     return;
   }
   if (g->stream_fd >= 0) {
@@ -5060,7 +5062,7 @@ static void farm_write(ing_t *g, bool on) {
 }
 
 static void fetch_drop(ing_t *g) {
-  if (g->fetch_fd >= 0) close(g->fetch_fd);              /* the kqueue forgets the descriptor */
+  if (g->fetch_fd >= 0) fdg_close(g->fetch_fd);              /* the kqueue forgets the descriptor */
   g->fetch_fd = -1;
   g->fcfg = false;
   g->fwrite_armed = false;
@@ -6742,7 +6744,7 @@ static void on_fetch_readable(ing_t *g) {
     if (g->fresume) {
       g->fresume = false;                                /* (the frames the last pass left are handled first) */
     } else {
-      ssize_t n = read(g->fetch_fd, g->frbuf, ING_RBUF);
+      ssize_t n = fdg_read(g->fetch_fd, g->frbuf, ING_RBUF);
       if (n < 0) {
         if (errno == EINTR) continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK) return;
@@ -6849,7 +6851,7 @@ bool db_ingest_hold_queries(void) {
 
 static void fetch_adopt(ing_t *g, int fd) {
   if (!limit_stream_rights(fd)) {
-    close(fd);
+    fdg_close(fd);
     return;
   }
   if (g->fetch_fd >= 0) fetch_drop(g);
@@ -7856,28 +7858,7 @@ void db_ingest_config_changed(void) {
 /* karictl dbstatus                                                                                               */
 /* ------------------------------------------------------------------------------------------------------------- */
 
-/* "YYYY-MM-DD HH:MM:SS UTC" without the C library's time functions: gmtime_r() and localtime_r() load a time zone file
- * on first use, which the Backend must not do in capability mode (the Backend sandbox rule: no new open; it is a SIGTRAP).  The days are
- * converted with the civil-from-days algorithm (proleptic Gregorian calendar). */
-static void fmt_time(int64_t t, char *buf, size_t n) {
-  if (t <= 0) {
-    snprintf(buf, n, "never");
-    return;
-  }
-  int64_t days = t / 86400, rem = t % 86400;
-  int64_t z = days + 719468;
-  int64_t era = z / 146097;
-  int64_t doe = z - era * 146097;
-  int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-  int64_t y = yoe + era * 400;
-  int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-  int64_t mp = (5 * doy + 2) / 153;
-  int64_t d = doy - (153 * mp + 2) / 5 + 1;
-  int64_t m = mp < 10 ? mp + 3 : mp - 9;
-  if (m <= 2) y++;
-  snprintf(buf, n, "%04lld-%02lld-%02lld %02lld:%02lld:%02lld UTC", (long long)y, (long long)m, (long long)d,
-           (long long)(rem / 3600), (long long)(rem % 3600 / 60), (long long)(rem % 60));
-}
+static void fmt_time(int64_t t, char *buf, size_t n) { dns_utc_text(t, buf, n); }
 
 typedef struct {
   const char *zone, *view;
@@ -8115,6 +8096,12 @@ size_t db_ingest_status(const char *zone, const char *view, char *out, size_t ca
     }
     if (si.unread > 0)
       st_append(&c, "filling: %llu zone(s) without a body yet (fetched in the background or when a query asks for it)\n", (unsigned long long)si.unread);
+    if (dbdir() && db_store_handle()) {            /* 0.8: ... and whether the first fill of the zone store is on disk */
+      store_stats_t fst;
+      char fw[480];
+      store_stats(db_store_handle(), &fst);
+      if (store_fill_words(&fst, fw, sizeof(fw)) > 0) st_append(&c, "%s\n", fw);
+    }
   }
   fmt_time(atomic_load(&g_st.since), t1, sizeof(t1));
   if (atomic_load(&g_st.connected))

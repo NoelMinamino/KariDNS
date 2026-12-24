@@ -244,6 +244,7 @@ tests/run_db_soa_set_test.sh	3
 tests/run_db_sqlite_basic_test.sh	10
 tests/run_db_sqlite_readonly_test.sh	1
 tests/run_db_store_bulk_test.sh	170
+tests/run_db_store_fill_state_test.sh	15
 tests/run_db_store_stop_wait_test.sh	39
 tests/run_db_store_test.sh	170
 tests/run_db_tags_test.sh	5

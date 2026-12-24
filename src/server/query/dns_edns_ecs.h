@@ -60,6 +60,8 @@ server_cookie_status_t verify_server_cookie(const server_config_t *cfg, const ch
                                             const uint8_t client_cookie[8],
                                             const uint8_t *server_cookie, size_t server_cookie_len,
                                             uint32_t now);
+/* the same without the debug lines (the query log looks at the cookie before the query engine does) */
+bool server_cookie_valid(const server_config_t *cfg, const char *client_ip, const uint8_t client_cookie[8], const uint8_t *server_cookie, size_t server_cookie_len, uint32_t now);
 void add_ede(edns_info_t *edns, bool enabled, uint16_t code, const char *text);
 
 /* S5 B-2: the zone level tables (tinydns locations, tag definitions, trusted resolvers) are read from the zone image */

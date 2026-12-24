@@ -31,10 +31,12 @@
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 
 #include <pwd.h>
 #include "dns_db_supervisor.h"
+#include "linger_sock.h"
 #include "dns_priv_sandbox.h"
 #include "dns_utils.h"
 #include "dns_log.h"
@@ -206,6 +208,46 @@ static void read_all(int fd, char *out, size_t cap) {
         break;
     }
     out[n] = '\0';
+}
+
+/* 0.8: what a Backend that has been taken over puts into the first streams, before the first loader has them: the supervisor closes its ends without waiting (dns_fd_guard.h) */
+static void test_first_streams_linger(void) {
+    printf("descriptors in the first streams\n");
+    char err[300], path[400];
+    int port, st;
+    const int peer = linger_peer(&port);
+    snprintf(path, sizeof(path), "%s/loader.sh", g_dir);
+    write_loader(path, 0755);
+    server_config_t cfg;
+    make_cfg(&cfg, path);
+    for (int i = 0; i < 2; i++) {
+        db_sup_t s;
+        CHECK(db_sup_init(&s, &cfg, err, sizeof(err)));
+        CHECK_MSG(db_sup_open_pairs(&s, err, sizeof(err)), "%s", err);
+        CHECK(linger_send(g_db_stream_fd, linger_sock(LINGER_SEC, port)) && linger_send(g_db_fetch_fd, linger_sock(LINGER_SEC, port)));
+        const long t0 = linger_ms();
+        if (i == 0) {                      /* no loader could be started until the end of the server */
+            db_sup_close_supervisor_ends(&s);
+        } else {                           /* a start that fails: the last holder of the loader's ends is this process */
+            struct rlimit was, none = { 0, 0 };
+            CHECK(getrlimit(RLIMIT_NPROC, &was) == 0);
+            none.rlim_max = was.rlim_max;
+            if (geteuid() != 0 && setrlimit(RLIMIT_NPROC, &none) == 0) {
+                CHECK(!db_sup_spawn(&s));
+                CHECK(setrlimit(RLIMIT_NPROC, &was) == 0);
+            }
+            db_sup_close_supervisor_ends(&s);
+        }
+        const long took = linger_ms() - t0;
+        CHECK_MSG(took < LINGER_LIMIT_MS, "%ld ms", took);
+        close(g_db_stream_fd);
+        close(g_db_ctrl_fd);
+        close(g_db_fetch_fd);
+        g_db_stream_fd = g_db_ctrl_fd = g_db_fetch_fd = -1;
+        if (s.pid > 0) (void)waitpid(s.pid, &st, 0);
+    }
+    close(peer);
+    unlink(path);
 }
 
 static void test_spawn_and_restart(void) {
@@ -1002,6 +1044,7 @@ int main(void) {
     test_init();
     test_log_reader();
     test_log_sink_spoof();
+    test_first_streams_linger();
     test_spawn_and_restart();
     test_log_pipe();
     test_exec_failure_long_path();

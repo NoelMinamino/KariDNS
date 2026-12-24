@@ -13,6 +13,7 @@
 #endif
 #include "dns_store.h"
 #include "dns_store_status.h"
+#include "dns_wire.h"
 #include "dns_epoch_rcu.h"
 
 #include <ctype.h>
@@ -205,7 +206,9 @@ static const char *REQUIRED[] = {
   "store.index.build.count", "store.index.build.max_us", "store.index.build.peak_bytes", "store.index.build.written_bytes",
   "store.journal.boost", "store.journal.boosts",                                                                                     /* (0.7 round 12: the larger bound of a bulk fill) */
   "store.journal.bytes_written", "store.bulk.active", "store.bulk.fills", "store.bulk.resumed", "store.bulk.recoveries", "store.bulk.recovered_known",     /* (0.7: the unlogged bulk fill) */
-  "store.bulk.checkpoints", "store.bulk.unlogged_records", "store.bulk.since_unix", "store.bulk.ended_unix", "store.bulk.next_checkpoint_bytes", "store.bulk.end_pending", "store.bulk.cut", "store.writes.names_refused",
+  "store.bulk.checkpoints", "store.bulk.unlogged_records", "store.bulk.since_unix", "store.bulk.ended_unix", "store.bulk.next_checkpoint_bytes", "store.bulk.end_pending", "store.bulk.cut",
+  "store.bulk.on_disk", "store.bulk.not_on_disk_since_unix", "store.bulk.crash_point_unix", "store.bulk.crash_point_stored", "store.bulk.end_error", "store.bulk.end_need_bytes", "store.bulk.end_failed_tries",     /* (0.8: is the first fill on disk?) */
+  "store.writes.names_refused",
   "store.reserve.zones", "store.reserve.zones_used", "store.reserve.nx_bytes", "store.reserve.nx_used", "store.reserve.refused",     /* (0.7: the address space of the tables) */
   "store.checkpoint.max_us", "store.checkpoint.cancelled",                                                                                  /* (0.7: the journal bound) */
   "store.ahead.allocs", "store.ahead.alloc_us", "store.ahead.alloc_max_us", "store.ahead.thread_max_us", "store.ahead.errors", "store.ahead.busy_kicks", "store.ahead.unallocated_growths",     /* (0.7 round 15: the blocks and the segment made ahead) */
@@ -908,6 +911,84 @@ static void test_bounded(const char *base) {
   rm_rf(path);
 }
 
+/* 0.8: the first fill in words (store_fill_words()), its state for `karictl status` / `stats`, and the first line of the text form */
+static void test_fill_words(const char *base) {
+  printf("[the first fill in words]\n");
+  static store_stats_t st;
+  char w[480];
+  memset(&st, 0, sizeof(st));
+  CHECK_EQ(store_fill_state(&st), KARIDNS_FILL_ON_DISK);
+  CHECK_EQ(store_fill_words(&st, w, sizeof(w)), 0);
+  CHECK(w[0] == '\0');
+  CHECK_EQ(store_fill_words(&st, NULL, 10), 0);
+  st.bulk_active = 2;
+  st.fill_since_unix = 1000000000;                        /* 2001-09-09 01:46:40 UTC */
+  st.fill_point_unix = 1000000100;
+  st.fill_point_stored = 77;
+  CHECK_EQ(store_fill_state(&st), KARIDNS_FILL_RUNS);
+  CHECK(store_fill_words(&st, w, sizeof(w)) > 0);
+  CHECK(strcmp(w, "first fill: not on disk yet, since 2001-09-09 01:46:40 UTC: it is still running; a crash or a power loss now goes back to 2001-09-09 01:48:20 UTC with 77 zone(s) stored, the rest is read from the "
+                  "database again") == 0);
+  st.bulk_active = 0;
+  st.bulk_end_pending = 1;
+  st.bulk_ended_unix = 1000000200;
+  CHECK_EQ(store_fill_state(&st), KARIDNS_FILL_ENDS);
+  CHECK(store_fill_words(&st, w, sizeof(w)) > 0 && strstr(w, ": it ended at 2001-09-09 01:50:00 UTC and its last checkpoint is being written; ") != NULL);
+  st.bulk_end_error = EIO;
+  CHECK_EQ(store_fill_state(&st), KARIDNS_FILL_BLOCKED);
+  CHECK(store_fill_words(&st, w, sizeof(w)) > 0 && strstr(w, "and its last checkpoint cannot be written: ") != NULL && strstr(w, strerror(EIO)) != NULL);
+  st.bulk_end_error = ENOSPC;
+  CHECK(store_fill_words(&st, w, sizeof(w)) > 0 && strstr(w, "cannot be written: ") != NULL && strstr(w, strerror(ENOSPC)) != NULL);      /* (what it needs is not known: no "0 bytes") */
+  st.bulk_end_need_bytes = 9000000;
+  st.fs_free_bytes = 1234;
+  CHECK(store_fill_words(&st, w, sizeof(w)) > 0 && strstr(w, "there is no room for its last checkpoint (about 9000000 bytes, 1234 free); ") != NULL);
+  CHECK_EQ(store_fill_words(&st, w, 20), 19);            /* (cut, terminated) */
+  st.fill_since_unix = 0;
+  CHECK(store_fill_words(&st, w, sizeof(w)) > 0 && strstr(w, "since never: ") != NULL);
+  int32_t fs = 9;
+  int64_t since = 9;
+  store_status_bind(NULL);
+  store_status_fill(&fs, &since);
+  CHECK(fs == KARIDNS_FILL_NONE && since == 0);
+  /* a store in its first fill, and after it */
+  char path[600];
+  snprintf(path, sizeof(path), "%s/fill", base);
+  CHECK_EQ(mkdir(path, 0700), 0);
+  const int dfd = open(path, O_RDONLY | O_DIRECTORY);
+  store_opts_t o;
+  store_opts_default(&o);
+  o.create = true;
+  o.seg_size = 1u << 20;
+  o.boot_id = 42;
+  store_t *s = NULL;
+  CHECK_EQ(store_open(dfd, &o, &s), 0);
+  if (!s) { close(dfd); return; }
+  CHECK_EQ(store_view_add(s, "default"), 0);
+  CHECK_EQ(store_bulk_begin(s), 0);
+  put_zone(s, 0, "example.com", 1);
+  store_status_bind(s);
+  char *out = malloc(STORE_STATUS_OUT_MAX);
+  CHECK(store_status_format(out, STORE_STATUS_OUT_MAX, STORE_FMT_TEXT, NULL) > 0);
+  CHECK(strncmp(out, "first fill: not on disk yet, since 20", 37) == 0 && strstr(out, " with 0 zone(s) stored, the rest is read from the database again\n\nschema = ") != NULL);
+  CHECK(store_status_format(out, STORE_STATUS_OUT_MAX, STORE_FMT_KV, NULL) > 0);
+  CHECK(strncmp(out, "schema=", 7) == 0 && strstr(out, "\nstore.bulk.on_disk=0\n") != NULL);
+  store_status_fill(&fs, &since);
+  CHECK(fs == KARIDNS_FILL_RUNS && since > 1000000000);
+  store_bulk_phase(s, STORE_BULK_PASSED);
+  CHECK_EQ(store_bulk_end(s, STORE_BULK_END_WAIT), 0);
+  store_status_fill(&fs, &since);
+  CHECK(fs == KARIDNS_FILL_ON_DISK && since == 0);
+  CHECK(store_status_format(out, STORE_STATUS_OUT_MAX, STORE_FMT_TEXT, NULL) > 0);
+  CHECK(strncmp(out, "schema = ", 9) == 0);
+  CHECK(store_status_format(out, STORE_STATUS_OUT_MAX, STORE_FMT_KV, NULL) > 0);
+  CHECK(strstr(out, "\nstore.bulk.on_disk=1\n") != NULL && strstr(out, "\nstore.bulk.end_error=none\n") != NULL);
+  free(out);
+  store_status_bind(NULL);
+  CHECK_EQ(store_close(s), 0);
+  close(dfd);
+  rm_rf(path);
+}
+
 int main(void) {
   char base[512];
   const char *td = getenv("KARIDNS_STORE_TESTDIR");
@@ -921,6 +1002,7 @@ int main(void) {
   test_store(STORE_MODE_MAP, base);
   test_store(STORE_MODE_COPY, base);
   test_bounded(base);
+  test_fill_words(base);
   rm_rf(base);
   printf("test_store_status: %d checks, %d failed\n", g_checks, g_failed);
   return g_failed ? 1 : 0;

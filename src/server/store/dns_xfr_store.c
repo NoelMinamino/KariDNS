@@ -55,7 +55,7 @@ static struct {
   pthread_mutex_t copy_mu[COPY_LOCKS];                /* (copy_lock()) */
   pthread_cond_t cv;
   uint64_t req_gen, done_gen;
-  bool stop, first_done, quarantined, created;
+  bool stop, first_done, quarantined;
   int64_t t0_ms;
   pthread_mutex_t zmu;
   zbits_t zs;
@@ -1802,7 +1802,7 @@ static void read_test_knobs(void) {
 #define read_test_knobs_call() ((void)0)
 #endif
 
-bool xfr_store_core_start(store_t *st, bool quarantined, bool created) {
+bool xfr_store_core_start(store_t *st, bool quarantined) {
   read_test_knobs_call();
   if (!st) {
     xfr_store_core_off();
@@ -1821,7 +1821,6 @@ bool xfr_store_core_start(store_t *st, bool quarantined, bool created) {
   atomic_store_explicit(&X.st, st, memory_order_release);
   atomic_store_explicit(&X.vid, vid, memory_order_release);
   X.quarantined = quarantined;
-  X.created = created;
   X.t0_ms = dns_mono_ms();
   X.stop = false;
   X.req_gen = 1;                                      /* (the start pass) */
@@ -1840,8 +1839,6 @@ bool xfr_store_core_start(store_t *st, bool quarantined, bool created) {
   X.thr_started = true;
   if (quarantined && pend > 0)
     syslog(LOG_ERR, "[Store] (store.open) secondaries: the store was quarantined: %" PRIu64 " secondary zone(s) start without their copy (and their expire clock: counted from the file or the first transfer)", pend);
-  else if (created && pend > 0)
-    syslog(LOG_NOTICE, "[Store] secondaries: the store was created new: %" PRIu64 " secondary zone(s) start without a copy; their copies are stored by the first refreshes", pend);
   atomic_store_explicit(&g_xfr_ops, &g_ops, memory_order_release);
   atomic_store_explicit(&g_xfr_store_mode, XFRM_ACTIVE, memory_order_release);
   return true;

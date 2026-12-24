@@ -84,6 +84,7 @@
 #include "dns_db_stream.h"
 #include "dns_park.h"
 #include "dns_alias.h"
+#include "dns_fd_guard.h"
 
 
 STATIC_TEST void auxlog_changed(void);   /* 0.7 M2 (below, with the control commands) */
@@ -182,12 +183,25 @@ static void free_ctrl_client(int fd) {
         g_ctrl_parked--;
         db_ingest_reload_cancel(c->req_id);
       }
-      close(c->fd);
+      fdg_close(c->fd);                  /* (dns_fd_guard.h: what the client left in it may be a descriptor whose close() waits) */
       free(c);
       return;
     }
     p = &(*p)->next;
   }
+}
+
+/* 0.8: before the Backend ends (control thread): a descriptor that a client has sent and nobody has read is closed at the exit, where its close() can wait (dns_fd_guard.h): the
+ * manager then has to kill the Backend, after 10 s.  So the connections are closed here, and those that were not accepted yet with the socket itself, last of all: until then it is what tells
+ * another start that this server has not ended (control_socket_in_use(): the stop of the zone store can take two minutes, and there may be no PID file, or no manager that locks it) */
+static _Thread_local bool t_control_thread;
+static void control_drop_clients(void) {
+  while (g_ctrl_clients) free_ctrl_client(g_ctrl_clients->fd);
+}
+void control_close_listener(void) {
+  if (!t_control_thread || g_control_sock < 0) return;
+  fdg_close(g_control_sock);
+  g_control_sock = -1;
 }
 
 static ctrl_client_t *get_ctrl_client(int fd) {
@@ -1712,6 +1726,7 @@ STATIC_TEST void control_listen_pause(int kq, int err) {
 void *control_thread_func(void *arg) {
   (void)arg;
   dns_thread_name("kd-control");
+  t_control_thread = true;
   /* 制御スレッドは設定・ゾーン DB・arena の writer で、ロックを持ったまま
    * 読み取り区間に入るので、スロットを常時確保しておく (空き待ちを起こさない)。
    * 設定の writer はこのスレッドだけなので、ここでの設定の読み取りは区間不要。*/
@@ -1796,6 +1811,10 @@ void *control_thread_func(void *arg) {
       continue;
     }
     kq_fails = 0;
+    if (atomic_load_explicit(&g_manager_ended, memory_order_acquire)) {      /* (CTL_NOTIFY_EVENT woke us, or the tick) */
+      control_drop_clients();
+      backend_shutdown(0);
+    }
     for (int i = 0; i < n; i++) {
       if (ev_list[i].filter == EVFILT_USER && ev_list[i].ident == DB_INGEST_CTL_EVENT) {
         control_db_results();
@@ -1859,7 +1878,7 @@ void *control_thread_func(void *arg) {
             /* R2-2: every descriptor of the process is shared (the TCP clients of the workers, the broker's connections, the loader's stream): a
              * connection beyond the cap is closed at once, before its credentials are read and before it is sent a challenge (the client sees the end
              * of the connection; karictl says it got no challenge) */
-            close(cfd);
+            fdg_close(cfd);
             static log_rl_t ctrl_cap_rl;
             unsigned long held = 0;
             if (log_rl_ok(&ctrl_cap_rl, 1, &held))
@@ -1877,25 +1896,25 @@ void *control_thread_func(void *arg) {
             int ng = cr.cr_ngroups < 0 ? 0 : (cr.cr_ngroups > XU_NGROUPS ? XU_NGROUPS : cr.cr_ngroups);
             bool allowed = ctrl_peer_admitted(cr.cr_uid, cr.cr_groups, ng, geteuid(), have_gid, allow_gid);
             if (!allowed) {
-              close(cfd);
+              fdg_close(cfd);
               continue;
             }
           } else {
-            close(cfd);
+            fdg_close(cfd);
             continue;
           }
 
           cap_rights_t rights;
           cap_rights_init(&rights, CAP_RECV, CAP_SEND, CAP_EVENT, CAP_GETSOCKOPT);
           if (!limit_fd_rights(cfd, &rights, "control connection")) {   /* (logged; review 2026-11-23 A-L1: a connection with wide rights is not served) */
-            close(cfd);
+            fdg_close(cfd);
             continue;
           }
 
           ctrl_client_t *c = calloc(1, sizeof(ctrl_client_t));
           if (!c) {
               syslog(LOG_ERR, "[Control] OOM allocating ctrl_client_t; dropping connection");
-              close(cfd);
+              fdg_close(cfd);
               continue;
           }
           c->fd = cfd;
@@ -1934,13 +1953,13 @@ void *control_thread_func(void *arg) {
         const bool ctl_eof = (ev_list[i].flags & EV_EOF) != 0;
         if (c->state == CTRL_STATE_PARKED) { /* waiting for the loader: nothing more is expected; a closed socket frees it */
           char junk[128];
-          ssize_t pr = ctl_eof ? 0 : recv(cfd, junk, sizeof(junk), 0);
+          ssize_t pr = ctl_eof ? 0 : fdg_recv(cfd, junk, sizeof(junk), 0);
           if (pr == 0 || (pr < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) free_ctrl_client(cfd);
           continue;
         }
         /* 行の処理後は buf_len < sizeof(c->buf) - 1 (改行の無いまま満杯になったクライアントは下で切断する) */
         size_t space_left = sizeof(c->buf) - c->buf_len - 1;
-        ssize_t r = recv(cfd, c->buf + c->buf_len, space_left, 0);
+        ssize_t r = fdg_recv(cfd, c->buf + c->buf_len, space_left, 0);
         if (r <= 0) {
           free_ctrl_client(cfd);
           continue;
@@ -2170,6 +2189,7 @@ void *control_thread_func(void *arg) {
               memcpy(pkt, &msg, sizeof(msg));
               send(g_notify_ipc[1], pkt, sizeof(pkt), 0);
               (void)ctl_send_all(cfd, "OK stopping\n", 12);
+              control_drop_clients();
               backend_shutdown(0); /* O-15: exit() は他スレッドと並行して atexit を走らせる */
             } else if (strcmp(cmd, "status") == 0) {
               karidns_status_t st;
@@ -2234,6 +2254,7 @@ void *control_thread_func(void *arg) {
                 st.db_zones_unread = si.unread;
                 st.db_start_dropped = si.dropped;
               }
+              store_status_fill(&st.store_fill, &st.store_fill_since);                 /* 0.8: is the first fill on disk? */
               snprintf(st.version, sizeof(st.version), "%s", KARIDNS_VERSION);
               snprintf(st.hostname, sizeof(st.hostname), "%s", g_host_status_info.un.nodename);
               snprintf(st.os_name, sizeof(st.os_name), "%s", g_host_status_info.un.sysname);
@@ -2703,7 +2724,7 @@ void *control_thread_func(void *arg) {
         }
         if (ctl_eof) {   /* every line that was in the buffer is handled (a command that was answered has closed the client above): read what the peer sent after them, then close */
           size_t sl = sizeof(c->buf) - c->buf_len - 1;
-          ssize_t r2 = recv(cfd, c->buf + c->buf_len, sl, 0);
+          ssize_t r2 = fdg_recv(cfd, c->buf + c->buf_len, sl, 0);
           if (r2 > 0) {
             c->buf_len += (size_t)r2;
             c->buf[c->buf_len] = '\0';
@@ -2723,6 +2744,7 @@ void *control_thread_func(void *arg) {
                  (ev_list[i].ident == SIGTERM || ev_list[i].ident == SIGINT)) {
         /* O-03: 起動後の SIGTERM / SIGINT はここで受け、dnstap を閉じてから終了する */
         syslog(LOG_NOTICE, "[Backend] Received signal %d; shutting down", (int)ev_list[i].ident);
+        control_drop_clients();
         backend_shutdown(0);
       } else if (ev_list[i].filter == EVFILT_TIMER ||
                  ev_list[i].filter == EVFILT_USER) {

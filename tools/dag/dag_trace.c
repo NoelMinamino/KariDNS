@@ -11,20 +11,55 @@ typedef struct {
 /* NS 名のアドレス解決に使うリゾルバを決める。
  * BIND dig +trace は @server を最初の ". NS" 問い合わせにのみ使い、NS 名の解決は
  * システムリゾルバで行う。@198.41.0.4 のような権威専用サーバ (RA=0) に A/AAAA を
- * 再帰要求しても referral しか返らないため、その場合はシステムリゾルバへ切り替える。
+ * 再帰要求しても referral しか返らないため、その場合は dig と同じく getaddrinfo() で引く
+ * (/etc/hosts も見る平文の問い合わせで、+tls や TSIG など行のオプションは使わない)。
  * @server が再帰応答する (RA=1) 場合は従来どおり @server (と -p) を使う。 */
 static void choose_ns_resolver(ns_resolver_t *rsv, const char *eff_server, int port, bool server_ra) {
     rsv->server = eff_server;
     rsv->port = port;
-    rsv->is_system = false;
-    if (!server_ra) {
-        const char *sys = get_system_resolver();
-        if (sys && sys[0] != '\0' && strcmp(sys, eff_server) != 0) {
-            rsv->server = sys;
-            rsv->port = 53;
-            rsv->is_system = true;
-        }
+    rsv->is_system = !server_ra;
+}
+
+/* The length of a name without the dot at its end ("a\." keeps its escaped dot, "." its only one) */
+static int shown_len(const char *name) {
+    const size_t len = strlen(name);
+    return (int)(len > 1 ? dns_name_len_no_root(name, len) : len);
+}
+
+/* Can this host use the family at all? (isc_net_probeipv4(), isc_net_probeipv6()) */
+static bool family_usable(int family) {
+    const int s = (int)socket(family, SOCK_DGRAM, 0);
+    if (s < 0) return false;
+    close(s);
+    return true;
+}
+
+/* The addresses of a host name from the system, as dig finds them (isc_getaddresses()): how many of them, at most cap, are in ips.  With neither -4 nor -6 the family that the host can
+ * use; when it can use both, AI_ADDRCONFIG: a host without an IPv6 address does not ask for AAAA, and does not wait for a resolver that is silent once more for it */
+static int system_addresses(const char *name, int family, char ips[][64], int cap) {
+    char clean[256];
+    snprintf(clean, sizeof(clean), "%.*s", shown_len(name), name);
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    if (family == AF_UNSPEC && !family_usable(AF_INET6)) family = AF_INET;
+    else if (family == AF_UNSPEC && !family_usable(AF_INET)) family = AF_INET6;
+    hints.ai_family = family;
+    hints.ai_socktype = SOCK_STREAM;
+#ifdef AI_ADDRCONFIG
+    if (family == AF_UNSPEC) hints.ai_flags = AI_ADDRCONFIG;
+#endif
+    int n = 0, rc = getaddrinfo(clean, NULL, &hints, &res);
+    if (rc == EAI_BADFLAGS && hints.ai_flags) {   /* (a system that has the flag and does not know it) */
+        hints.ai_flags = 0;
+        rc = getaddrinfo(clean, NULL, &hints, &res);
     }
+    if (rc != 0) return 0;
+    for (struct addrinfo *p = res; p && n < cap; p = p->ai_next) {
+        if (p->ai_family == AF_INET) inet_ntop(AF_INET, &((struct sockaddr_in *)p->ai_addr)->sin_addr, ips[n++], 64);
+        else if (p->ai_family == AF_INET6) inet_ntop(AF_INET6, &((struct sockaddr_in6 *)p->ai_addr)->sin6_addr, ips[n++], 64);
+    }
+    if (res) freeaddrinfo(res);
+    return n;
 }
 
 static int resolve_ns_addr_type(const char *ns_name, uint16_t qtype, const ns_resolver_t *rsv,
@@ -32,8 +67,6 @@ static int resolve_ns_addr_type(const char *ns_name, uint16_t qtype, const ns_re
                                 char out[][64], char out_names[][256], int count, int out_cap) {
     query_opts_t resolve_qo = *base_qo;
     resolve_qo.rd_flag = true;
-    /* TSIG 鍵は @server 用なのでシステムリゾルバには付けない */
-    if (rsv->is_system) resolve_qo.want_tsig = false;
     uint8_t res_qbuf[512];
     uint8_t res_req_mac[64];
     size_t res_req_mac_len = 0;
@@ -78,16 +111,19 @@ static int resolve_ns_addresses(char names[][256], int name_count, const ns_reso
     int count = 0;
     for (int j = 0; j < name_count && count < out_cap; j++) {
         int before = count;
-        if (base_qo->pref_family == AF_UNSPEC || base_qo->pref_family == AF_INET) {
+        if (rsv->is_system) {
+            count += system_addresses(names[j], base_qo->pref_family, out + count, out_cap - count);
+            for (int k = before; out_names && k < count; k++) snprintf(out_names[k], 256, "%s", names[j]);
+        } else if (base_qo->pref_family == AF_UNSPEC || base_qo->pref_family == AF_INET) {
             count = resolve_ns_addr_type(names[j], 1 /* A */, rsv, base_qo, use_tcp, out, out_names, count, out_cap);
         }
-        if (count < out_cap && (base_qo->pref_family == AF_UNSPEC || base_qo->pref_family == AF_INET6)) {
+        if (!rsv->is_system && count < out_cap && (base_qo->pref_family == AF_UNSPEC || base_qo->pref_family == AF_INET6)) {
             count = resolve_ns_addr_type(names[j], 28 /* AAAA */, rsv, base_qo, use_tcp, out, out_names, count, out_cap);
         }
         if (count == before && report) {
-            size_t nlen = strlen(names[j]);
-            if (nlen > 1) nlen = dns_name_len_no_root(names[j], nlen);
-            printf(";; couldn't get address for '%.*s' from %s#%d\n", (int)nlen, names[j], rsv->server, rsv->port);
+            const int nlen = shown_len(names[j]);
+            if (rsv->is_system) printf(";; couldn't get address for '%.*s' from the system resolver\n", nlen, names[j]);
+            else printf(";; couldn't get address for '%.*s' from %s#%d\n", nlen, names[j], rsv->server, rsv->port);
         }
     }
     return count;
@@ -522,28 +558,11 @@ int run_nssearch(const char *qname, const char *server, int port, bool use_tcp, 
     // Resolve out-of-bailiwick NS names without glue using getaddrinfo
     for (int j = 0; j < ns_count; j++) {
         if (ns_has_glue[j]) continue;
-        char clean_name[256];
-        snprintf(clean_name, sizeof(clean_name), "%s", ns_names[j]);
-        size_t c_len = strlen(clean_name);
-        if (c_len > 1) clean_name[dns_name_len_no_root(clean_name, c_len)] = '\0';   /* ("a\." keeps its escaped dot) */
-
-        struct addrinfo hints, *res = NULL;
-        memset(&hints, 0, sizeof(hints));
-        hints.ai_family = qo.pref_family;
-        hints.ai_socktype = SOCK_DGRAM;
-
-        if (getaddrinfo(clean_name, NULL, &hints, &res) == 0 && res != NULL) {
-            for (struct addrinfo *p = res; p != NULL && all_ns_count < 128; p = p->ai_next) {
-                char ip_str[64];
-                if (p->ai_family == AF_INET) {
-                    struct sockaddr_in *sin = (struct sockaddr_in *)p->ai_addr;
-                    inet_ntop(AF_INET, &sin->sin_addr, ip_str, sizeof(ip_str));
-                } else if (p->ai_family == AF_INET6) {
-                    struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)p->ai_addr;
-                    inet_ntop(AF_INET6, &sin6->sin6_addr, ip_str, sizeof(ip_str));
-                } else {
-                    continue;
-                }
+        char ips[128][64];
+        const int n_ips = system_addresses(ns_names[j], qo.pref_family, ips, 128);
+        if (n_ips > 0) {
+            for (int i = 0; i < n_ips && all_ns_count < 128; i++) {
+                const char *ip_str = ips[i];
                 bool duplicate = false;
                 for (int d = 0; d < all_ns_count; d++) {
                     if (strcmp(all_ns_ips[d].ip, ip_str) == 0) { duplicate = true; break; }
@@ -554,9 +573,8 @@ int run_nssearch(const char *qname, const char *server, int port, bool use_tcp, 
                     all_ns_count++;
                 }
             }
-            freeaddrinfo(res);
         } else {
-            fprintf(stderr, "couldn't get address for '%s': failure\n", clean_name);
+            fprintf(stderr, "couldn't get address for '%.*s': failure\n", shown_len(ns_names[j]), ns_names[j]);
         }
     }
 

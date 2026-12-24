@@ -68,7 +68,9 @@ static int run_batch_line(const query_spec_t *spec, int argc, char **argv, int l
     if (!av) return 1;
     for (int i = 0; i <= argc; i++) av[i] = argv[i];
     char *pool = dag_canon_plus_argv(argc, av, dag_arg_consume_count);
-    int rc = run_batch_line_args(spec, argc, av, line_num, first);
+    int rc = 1;
+    if (dag_tls_line_ok(argc, av)) rc = run_batch_line_args(spec, argc, av, line_num, first);
+    else fprintf(stderr, "warning: failed to parse batch line %d\n", line_num);
     free(pool);
     free(av);
     return rc;

@@ -216,18 +216,20 @@ tests/run_dag_review_test.sh
 tests/run_dnsqps_tls_test.sh
 
 [capsicum-sandbox]
-note: Capsicum, the Backend acquires no new I/O: every cap_rights_limit / cap_enter site and every fd the Backend receives; grep src/server/ for cap_ when one of them changes.
+note: Capsicum, the Backend acquires no new I/O: every cap_rights_limit / cap_enter site and every fd the Backend receives; grep src/server/ for cap_ when one of them changes.  A unix socket on which somebody else can write is read and closed through dns_fd_guard.h (a descriptor sent on it could have a close() that waits); a new one is too, or is a pipe.
 src/server/core/dns_priv_sandbox.c
 src/server/core/dns_priv_sandbox.h
 src/server/core/dns_server_core.c
 src/server/core/dns_control.c
 src/server/core/dns_plugin_sup.c
 src/server/core/dns_dnstap.c
+src/server/core/dns_fd_guard.h
 src/server/core/dns_log.c
 src/server/dbsync/dns_db_ingest.c
 src/server/store/dns_db_store.c
 tests/run_capsicum_axfr_test.sh
 tests/run_capsicum_enosys_test.sh
+tests/run_fd_linger_test.sh
 
 [manager-children]
 note: the children of the manager (the Backend, the routers, the connect broker, karidns-dbloader, the zone plugins): one whose end ends the server has a slot for its crash record and counts for restart-on-crash, one that is restarted alone (the loader, the plugins) has neither; a new child is put in one of the two.

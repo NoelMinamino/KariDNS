@@ -65,6 +65,9 @@ struct mmsghdr {
 
 extern int g_cwd_fd;
 extern _Atomic int g_control_kq;
+extern _Atomic bool g_manager_ended;        /* a worker has seen the end of the manager: the control thread ends the process (backend_manager_ended()) */
+/* The end of the process (backend_shutdown()): the listening control socket is closed.  Does nothing in another thread than the control thread, which owns it */
+void control_close_listener(void);
 extern int g_notify_ipc[2];
 extern int g_notify_resp_ipc[2];
 extern char g_startup_cwd[PATH_MAX];
@@ -284,6 +287,16 @@ typedef struct {
 // batch 14: the record also carries the event messages of the worker (0.7, K-11: in the worker's event ring ev_ring, not in the query log ring) (dns_log.h logev_*: update-security, update, xfer-out, query-errors).  A record of
 // kind QLOG_KIND_EVENT has the finished text in qname, the client address as text in client_text and its port in client_port, the category and the
 // level (LOG_LVL_*, or a debug level); everything else is unused.  Fixed size, nothing allocated, and the strings are cut.
+/* What the flags of a query log line are made of, as in BIND 9.20 (lib/ns/query.c ns_client_log_flags()) */
+#define QLOG_F_RD         0x01
+#define QLOG_F_EDNS       0x02
+#define QLOG_F_DO         0x04
+#define QLOG_F_CD         0x08
+#define QLOG_F_TSIG       0x10   /* it carries a TSIG (BIND: one that was verified; here the line is written before the check) */
+#define QLOG_F_COOKIE     0x20
+#define QLOG_F_COOKIE_OK  0x40   /* with a valid server cookie of this server */
+/* the request of a query log line, read when the line is admitted (write_query_log()); client_ip: the client's address as text */
+typedef struct { const uint8_t *msg; size_t len, question_end; const char *client_ip; } qlog_query_t;
 #define QLOG_KIND_QUERY 0
 #define QLOG_KIND_EVENT 1
 typedef struct {
@@ -295,11 +308,9 @@ typedef struct {
     socklen_t addr_len;
     uint16_t qtype;
     uint16_t qclass;
-    uint8_t  rcode;
-    uint8_t  flags;
+    uint8_t  edns_version;
+    uint8_t  flags;       // QLOG_F_*
     uint8_t  protocol; // IPPROTO_UDP or IPPROTO_TCP
-    bool     has_edns;
-    bool     dnssec_ok;
     uint8_t  kind;        // QLOG_KIND_*
     uint8_t  cat;         // QLOG_KIND_EVENT: log_cat_t
     int8_t   level;       // QLOG_KIND_EVENT: LOG_LVL_* or a debug level
@@ -314,7 +325,8 @@ typedef struct {
     uint32_t mask;
     alignas(64) _Atomic uint32_t head;
     alignas(64) _Atomic uint32_t tail;
-    alignas(64) _Atomic uint64_t dropped_count;
+    alignas(64) _Atomic uint64_t dropped_count;      // queries that belong in the log and are not there: the ring was full, or the log was suspended for that (qlog_suspended())
+    _Atomic uint64_t over_limit;        // queries left out for query-log-max-qps / max-qps.  Both are written by the worker alone (qlog_bump())
     _Atomic uint64_t ev_dropped;        // batch 14: event messages that found the ring too full (0.7: counted on the event ring)
 } qlog_ring_t;
 
@@ -2055,7 +2067,7 @@ int parse_cli_port_arg(const char *val, int *port_out);
 const char *find_configured_domain(const char *arg, char *out_buf, size_t out_size);
 void write_query_log(worker_ctx_t *ctx, const void *client_addr, socklen_t addr_len,
                      const char *qname, uint16_t qclass, uint16_t qtype,
-                     bool has_edns, bool dnssec_ok, uint8_t protocol, uint32_t max_qps);
+                     const qlog_query_t *q, uint8_t protocol, uint32_t max_qps);
 void *control_thread_func(void *arg);
 /* Review of 2026-12-11, R2-2: the most control connections open at once (every state, a parked reload too: twice CTRL_PARK_MAX, so that the parked
  * reloads leave room for other commands; a compiled bound as CTRL_PARK_MAX is).  A connection beyond it is closed at once, so the control socket can
@@ -2340,7 +2352,7 @@ int reload_previous_readers_wait_ms(void);              /* (the larger of the ac
 void escape_qname_for_log(const char *src, char *dst, size_t dst_size);
 void write_query_log(worker_ctx_t *ctx, const void *client_addr, socklen_t addr_len,
                      const char *qname, uint16_t qclass, uint16_t qtype,
-                     bool has_edns, bool dnssec_ok, uint8_t protocol,
+                     const qlog_query_t *q, uint8_t protocol,
                      uint32_t max_qps);
 void fill_observatory_snapshot(const zone_db_entry_t *e, server_config_t *cfg,
                                zone_observatory_snapshot_t *out);
@@ -2418,6 +2430,14 @@ extern _Atomic bool g_privilege_drop_complete;
 __attribute__((noreturn)) void backend_shutdown(int code);
 void backend_note_stop(void);
 extern _Atomic bool g_qlog_circuit_broken;
+void qlog_count_skipped(worker_ctx_t *ctx, uint32_t max_qps);
+/* true: the query log is suspended (a ring was 80 % full), and the query is counted as missing from it.  Asked before write_query_log(), so that a worker in
+ * overload does no more than this for the log; a query is counted once, here or there */
+static inline bool qlog_suspended(worker_ctx_t *ctx, uint32_t max_qps) {
+  if (__builtin_expect(!atomic_load_explicit(&g_qlog_circuit_broken, memory_order_relaxed), 1)) return false;
+  qlog_count_skipped(ctx, max_qps);
+  return true;
+}
 extern resp_log_entry_t g_resp_log_ring[RESP_LOG_RING_SIZE];
 extern _Atomic uint64_t g_resp_log_tail;
 extern _Atomic uint64_t g_resp_log_head;

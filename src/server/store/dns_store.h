@@ -427,6 +427,12 @@ typedef struct store_stats {
   uint64_t bulk_next_bytes;         /* the segment bytes at which the next bulk checkpoint is due (0: none is due by bytes, a pass runs) */
   uint32_t bulk_end_pending;        /* 1: the fill is over and the checkpoint that clears the flag on disk is not done yet (it is tried again) */
   uint32_t bulk_cut;                /* 1: a fill was cut off and the cursors of the views were not dropped yet (store_bulk_cut()) */
+  /* 0.8: the first fill in the words of an operator (store_fill_words(), dns_store_status.h).  All 0 when no fill runs and the end of the last one is on disk */
+  uint64_t fill_since_unix;         /* the first fill is not on disk yet: since when (its begin, or the start of the server that went on with it) */
+  uint64_t fill_point_unix, fill_point_stored;   /* ... what a crash goes back to now: the time of the last superblock of the fill, and the zones stored then */
+  int      bulk_end_error;          /* the fill is over and its last checkpoint cannot be written: the errno of the last try (0: none failed) */
+  uint64_t bulk_end_need_bytes;     /* ... and what it needs, when that is known and there is no room for it */
+  uint64_t bulk_end_tries;          /* tries that failed or found no room, since the open */
   uint64_t names_refused;           /* writer calls refused because the name holds a zero byte (no writer of the server makes one; the rebuild would take it for a lost page of nx) */
   uint64_t reserve_zones;           /* 0.7: the zones the tables are reserved room for (until the next start) */
   uint64_t reserve_nx_bytes;        /* ... and the bytes of the table of the long names */
@@ -474,8 +480,8 @@ int  store_open(int dirfd, const store_opts_t *opts, store_t **out);
 /* Clean stop: commit, checkpoint with the clean flag, close.  Waits (bounded) for readers of retired generations. */
 int  store_close(store_t *s);
 /* Move every file of a store that cannot be opened into a new sub-directory "aside.<n>" of dirfd (the caller then creates a new
- * store and fills it from the database, design 2.4). */
-int  store_quarantine(int dirfd);
+ * store and fills it from the database, design 2.4).  The number of files moved, or -errno with the reason in why (the first file that could not be moved; the others were). */
+int  store_quarantine(int dirfd, char *why, size_t whylen);
 
 /* ---- views ---- */
 /* id of the view named name, or -ENOENT.  Lock-free. */
@@ -775,6 +781,9 @@ extern _Atomic int store_test_rbuf_off;
 #ifdef KARIDNS_UNIT_TEST
 /* SIGKILL the process at the n-th crash point (0 = off); the points lie between every step of a write sequence (in every thread of the store) */
 extern _Atomic long store_test_crash_countdown;
+extern void (*store_test_crash_hook)(void);           /* called at every crash point before the countdown (a test copies the files there) */
+extern const char *_Atomic store_test_rename_fail;
+extern _Atomic bool store_test_open_as_07;            /* the open makes a store anew as it did before 0.8: when there is no superblock, whatever else is there (to compare with) */
 /* called by the writer between the ops of a journal record that publish a zone (cells, indexes) and the counters op of the same record: the window in which a reader can see a new zone before the counters of its segment (0 = off) */
 extern void (*store_test_before_counters)(store_t *s);
 /* the logged index changes a growth's build makes inside the writer mutex at most (-1: the built-in 4096); the rest it makes in rounds with no lock */
@@ -854,6 +863,7 @@ uint64_t store_test_mem_limit(store_t *s);
 void store_test_bulk_dump(store_t *s, char *buf, size_t n);
 /* the first back-off of the checkpoint that ends a bulk fill after a failure (0: 1 s; it doubles up to 5 min) */
 extern _Atomic uint32_t store_test_bulk_end_ms;
+extern _Atomic uint32_t store_test_bulk_end_say_ms;   /* tests: ... and the line about it is said again after this time (0: 10 minutes) */
 extern _Atomic uint32_t store_test_full_say_ms;   /* tests: the ERROR of a full store is repeated after this time (0: 10 minutes) */
 /* 0.7, the index delta and the file builder (THE INDEX DELTA in dns_store.c): the memtable bytes (0: the default), the runs merged at once (0: 8), the builder's window in slots (0: 64 MiB / 8),
  * the index size up to which a growth inside the mutex is made at one half in anonymous memory (0: 64 MiB); the steps of a spill, a merge and a build (a test kills the process there); a write
