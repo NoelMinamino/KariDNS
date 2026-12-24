@@ -3564,9 +3564,14 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
       query_set_client_addr(&task.client_addr);
       query_set_local_addr(task.has_server_addr ? &task.server_addr : NULL);   /* allow-query-on */
       if (task.is_tls) edns_resp_transport(true, task.pad);
+      if (task.update_at) {
+        task.snap = acquire_retained_zone_snapshot();
+        tsig_received_at(task.update_at);
+      }
       int res_len = process_dns_query(task.req_buf, task.req_len, tcp_res, 65535,
                                       task.qname, task.qtype, task.client_ip,
                                       &thread_compress_ctx, true, NULL, task.snap);
+      if (task.update_at) tsig_received_at(0);
       if (task.is_tls) edns_resp_transport(false, false);
       free(task.req_buf);
       // submit_response_log() は設定を読むので読み取り区間の中で呼ぶ。
@@ -3603,7 +3608,7 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
       t_async_late = false;
       if (t_async_capped) async_drop_note(ASYNC_ADMIT_CAP, task.rw);   /* 0.8 A2: past program-max-waiting (the plugin has been named in the log) */
       t_async_capped = false;
-      async_svc_note((uint32_t)(monotonic_ms() - t_take));
+      if (!task.update_at) async_svc_note((uint32_t)(monotonic_ms() - t_take));      /* (an update of a large zone takes seconds and says nothing about the queries that wait: one runs at a time, on one thread of ASYNC_IO_POOL_SIZE) */
     }
   }
   async_tcp_res_free(tcp_res);

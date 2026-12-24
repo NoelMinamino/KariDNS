@@ -463,7 +463,17 @@ static void test_queries(void) {
   CHECK(PUMP_UNTIL(atomic_load(&g_shm.active) == 0, 5000));
 }
 
-/* What this version does not do over TLS: a transfer is refused (EDE 21), an update that may be done is told that it was not (SERVFAIL: the client tries another way), and nothing is changed */
+/* A dynamic update: new.<zone> A 192.0.2.9 */
+static size_t update(uint8_t *q, uint16_t id, const char *zone) {
+  static const uint8_t rr[] = { 3, 'n', 'e', 'w', 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 9 };
+  const size_t n = query(q, id, zone, 6, 0);
+  q[2] = 5 << 3;
+  q[9] = 1;
+  memcpy(q + n, rr, sizeof(rr));
+  return n + sizeof(rr);
+}
+
+/* A transfer over TLS is refused (EDE 21).  The asynchronous threads do not run here: an update that may be done is told that it was not (SERVFAIL: the client tries again), and nothing is changed */
 static void test_not_here(void) {
   uint8_t q[600], a[65535];
   int fd;
@@ -474,13 +484,7 @@ static void test_not_here(void) {
   static const char *const zone[] = { "ms.test", "park.test", "other.test" };      /* allow-update; without; not ours (RFC 2136 3.1.2: NOTAUTH) */
   static const int want[] = { 2, 5, 9 };
   for (int i = 0; i < 3; i++) {
-    size_t n = query(q, (uint16_t)(0x1100 + i), zone[i], 6, 0);
-    q[2] = 5 << 3;                           /* UPDATE, with one RR to add: new.<zone> A */
-    q[9] = 1;
-    const uint8_t rr[] = { 3, 'n', 'e', 'w', 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 9 };
-    memcpy(q + n, rr, sizeof(rr));
-    n += sizeof(rr);
-    say(c, q, n);
+    say(c, q, update(q, (uint16_t)(0x1100 + i), zone[i]));
     CHECK(hear(c, a, sizeof(a), 5000) >= 12 && id_of(a) == 0x1100 + i && rcode_of(a) == want[i]);
     if (rcode_of(a) != want[i]) printf("  %s: rcode %d\n", zone[i], rcode_of(a));
     CHECK(WAIT_FOR(v64(&g_shm.updates_refused) == u0 + 1, 5000));      /* (counted behind the answer) */
@@ -852,6 +856,135 @@ static void test_late(void) {
   in_time(ring_full);
 }
 
+/* Updates wait for their turn: one at a time over all connections, in the order in which they came */
+extern _Atomic int64_t g_tls_test_update_wait_ms;
+static uint16_t task_id(const async_io_task_t *t) { return id_of(t->req_buf); }
+static void done(async_io_task_t *t, uint8_t rcode) {
+  const uint8_t m[12] = { t->req_buf[0], t->req_buf[1], 0xa8, rcode };
+  task_end(t, m, sizeof(m));
+}
+
+/* An update starts (called by kd-tls): the tick of the Backend, and that from which its 120 count */
+extern void (*g_tls_test_update_starts)(const tls_back_t *b, const tls_query_t *q);
+static _Atomic uint32_t g_start_tick, g_start_since;
+static void update_starts(const tls_back_t *b, const tls_query_t *q) {
+  const tls_slot_t *const s = &b->slot[q->slot];
+  uint32_t since = UINT32_MAX;
+  for (uint8_t k = 0; k < s->nopen; k++)
+    if (s->qid[k] == q->qid) since = s->since[k];
+  atomic_store(&g_start_since, since);
+  atomic_store(&g_start_tick, b->tick);
+}
+
+static void test_updates(void) {
+  uint8_t q[600], a[65535];
+  int fd[18];
+  tls_conn_t *c[18];
+  async_io_task_t t, none;
+  int ok = 0;
+  for (int i = 0; i < 18; i++) ok += (c[i] = client(&fd[i])) != NULL;
+  CHECK(ok == 18);
+  if (ok != 18) return;
+  const unsigned long long u0 = v64(&g_shm.updates_refused);
+  /* the first runs, the others wait, also that of another connection; queries go on */
+  say(c[0], q, update(q, 1, "ms.test"));
+  say(c[0], q, update(q, 2, "ms.test"));
+  say(c[1], q, update(q, 3, "ms.test"));
+  say(c[0], q, query(q, 4, "www.ms.test", 1, 0));
+  CHECK(hear(c[0], a, sizeof(a), 5000) > 0 && id_of(a) == 4);
+  CHECK(PUMP_UNTIL(task_take(&t), 5000) && task_id(&t) == 1 && t.is_tls && t.is_tcp && t.update_at > 0 && t.snap == NULL && t.deadline_ms == 0);
+  CHECK(!PUMP_UNTIL(task_take(&none), 100));
+  done(&t, 0);
+  CHECK(hear(c[0], a, sizeof(a), 5000) == 12 && id_of(a) == 1 && rcode_of(a) == 0);
+  CHECK(PUMP_UNTIL(task_take(&t), 5000) && task_id(&t) == 2 && !PUMP_UNTIL(task_take(&none), 50));
+  done(&t, 7);
+  CHECK(hear(c[0], a, sizeof(a), 5000) == 12 && id_of(a) == 2 && rcode_of(a) == 7);
+  CHECK(PUMP_UNTIL(task_take(&t), 5000) && task_id(&t) == 3);
+  /* four of a connection, the running one among them; the fifth is told at once that it was not done, and one without the right is refused as ever */
+  for (int i = 0; i < 4; i++) say(c[1], q, update(q, (uint16_t)(10 + i), "ms.test"));
+  CHECK(hear(c[1], a, sizeof(a), 5000) > 12 && id_of(a) == 13 && rcode_of(a) == 2 && v64(&g_shm.updates_refused) == u0 + 1);
+  say(c[1], q, update(q, 14, "park.test"));
+  CHECK(hear(c[1], a, sizeof(a), 5000) > 12 && id_of(a) == 14 && rcode_of(a) == 5 && v64(&g_shm.updates_refused) == u0 + 1);
+  /* the time of one that waited begins with its work: 120 ticks for that, and not for the turn before it as well */
+  done(&t, 0);
+  CHECK(hear(c[1], a, sizeof(a), 5000) == 12 && id_of(a) == 3 && PUMP_UNTIL(task_take(&t), 5000) && task_id(&t) == 10);
+  const uint32_t tick = atomic_load(&g_start_tick);
+  CHECK(!PUMP_UNTIL(task_take(&none), 4500));
+  done(&t, 0);
+  CHECK(hear(c[1], a, sizeof(a), 5000) == 12 && id_of(a) == 10 && PUMP_UNTIL(task_take(&t), 5000) && task_id(&t) == 11);
+  CHECK(atomic_load(&g_start_tick) > tick && atomic_load(&g_start_since) == atomic_load(&g_start_tick));
+  for (int i = 0; i < 2; i++) say(c[1], q, update(q, (uint16_t)(15 + i), "ms.test"));      /* (four are there again) */
+  /* 64 in all: 4 are there, 15 connections with 4 each make it full */
+  for (int k = 2; k < 17; k++)
+    for (int i = 0; i < 4; i++) say(c[k], q, update(q, (uint16_t)(100 * k + i), "ms.test"));
+  CHECK(PUMP_UNTIL(c[16]->nopen == 4, 5000));
+  say(c[17], q, update(q, 9000, "ms.test"));
+  CHECK(hear(c[17], a, sizeof(a), 5000) > 12 && id_of(a) == 9000 && rcode_of(a) == 2 && v64(&g_shm.updates_refused) == u0 + 2);
+  say(c[17], q, update(q, 9001, "park.test"));
+  CHECK(hear(c[17], a, sizeof(a), 5000) > 12 && id_of(a) == 9001 && rcode_of(a) == 5);
+  /* a place that is free again is taken again.  Clients that leave take theirs with them, but not the one that runs: its answer is dropped, and the next one starts */
+  done(&t, 0);
+  CHECK(hear(c[1], a, sizeof(a), 5000) == 12 && id_of(a) == 11 && PUMP_UNTIL(task_take(&t), 5000) && task_id(&t) == 12);
+  say(c[17], q, update(q, 9002, "ms.test"));
+  const unsigned long long l0 = v64(&g_shm.late_answers);
+  for (int k = 15; k > 0; k--) leave(c[k], fd[k]);      /* (the slot that was given back last is taken first) */
+  CHECK(PUMP_UNTIL(atomic_load(&g_shm.active) == 3, 5000) && !PUMP_UNTIL(task_take(&none), 50));
+  c[1] = client(&fd[1]);                     /* (the slot of the one whose update runs) */
+  CHECK(c[1] != NULL);
+  if (!c[1]) return;
+  for (int i = 0; i < 4; i++) say(c[1], q, update(q, (uint16_t)(20 + i), "ms.test"));
+  CHECK(PUMP_UNTIL(c[1]->nopen == 4, 5000) && hear(c[1], a, sizeof(a), 50) == 0);
+  done(&t, 0);
+  CHECK(PUMP_UNTIL(v64(&g_shm.late_answers) == l0 + 1, 5000));
+  say(c[1], q, update(q, 24, "ms.test"));    /* (the end of the other one's gives this client no fifth place) */
+  CHECK(hear(c[1], a, sizeof(a), 5000) > 12 && id_of(a) == 24 && rcode_of(a) == 2);
+  static const uint16_t order[] = { 1600, 1601, 1602, 1603, 9002, 20 };
+  for (size_t i = 0; i < sizeof(order) / sizeof(order[0]); i++) {
+    CHECK(PUMP_UNTIL(task_take(&t), 5000) && task_id(&t) == order[i]);
+    if (order[i] != 20) done(&t, 0);
+  }
+  for (int i = 0; i < 4; i++) CHECK(hear(c[16], a, sizeof(a), 5000) == 12);
+  CHECK(hear(c[17], a, sizeof(a), 5000) == 12 && id_of(a) == 9002);
+  /* those that wait too long are told that they were not done; the one that runs has its own time */
+  atomic_store(&g_tls_test_update_wait_ms, 300);
+  say(c[0], q, update(q, 30, "ms.test"));    /* (and this wakes the thread, which looks at the times) */
+  for (int i = 1; i < 4; i++) CHECK(hear(c[1], a, sizeof(a), 5000) > 12 && id_of(a) == 20 + i && rcode_of(a) == 2);
+  CHECK(hear(c[0], a, sizeof(a), 5000) > 12 && id_of(a) == 30 && rcode_of(a) == 2 && WAIT_FOR(v64(&g_shm.updates_refused) == u0 + 7, 5000));      /* (counted behind the answer) */
+  CHECK(!PUMP_UNTIL(task_take(&none), 50));
+  atomic_store(&g_tls_test_update_wait_ms, 120000);
+  done(&t, 0);
+  CHECK(hear(c[1], a, sizeof(a), 5000) == 12 && id_of(a) == 20);
+  /* the link goes while one runs and one waits: nothing of them reaches the next link, and updates go on there */
+  say(c[0], q, update(q, 40, "ms.test"));
+  say(c[0], q, update(q, 41, "ms.test"));
+  CHECK(PUMP_UNTIL(task_take(&t), 5000) && task_id(&t) == 40);
+  proxy_end(true);
+  for (int i = 0; i < 18; i++)
+    if (i < 2 || i > 15) close(fd[i]);
+  CHECK(WAIT_FOR(atomic_load(&g_shm.active) == 0, 5000));
+  proxy_start(10);
+  c[0] = client(&fd[0]);
+  CHECK(c[0] != NULL);
+  if (!c[0]) return;
+  say(c[0], q, update(q, 50, "ms.test"));
+  CHECK(PUMP_UNTIL(c[0]->nopen == 1, 5000) && !PUMP_UNTIL(task_take(&none), 100));
+  done(&t, 0);
+  CHECK(PUMP_UNTIL(task_take(&t), 5000) && task_id(&t) == 50);
+  done(&t, 0);
+  CHECK(hear(c[0], a, sizeof(a), 5000) == 12 && id_of(a) == 50);
+  for (uint16_t i = 51; i < 60; i++) {       /* (one after the other there is no limit) */
+    say(c[0], q, update(q, i, "ms.test"));
+    CHECK(PUMP_UNTIL(task_take(&t), 5000) && task_id(&t) == i);
+    if (task_id(&t) != i) return;
+    done(&t, 0);
+    CHECK(hear(c[0], a, sizeof(a), 5000) == 12 && id_of(a) == i && rcode_of(a) == 0);
+  }
+  proxy_end(true);
+  close(fd[0]);
+  CHECK(WAIT_FOR(atomic_load(&g_shm.active) == 0, 5000) && v64(&g_shm.unanswered) == 0);
+  proxy_start(1);
+}
+
 /* karidns-tls breaks the rules, dies, and comes back */
 static void test_links(void) {
   uint8_t q[600], a[65535];
@@ -974,12 +1107,13 @@ int main(void) {
   aml_init_interfaces();
   dns_diag_set_silent(true);
   klog_set_hook(hook);
+  g_tls_test_update_starts = update_starts;
   no_thread();
   server_start();
   static const struct { const char *name; void (*f)(void); } part[] = {
     { "without karidns-tls", test_no_link }, { "queries", test_queries }, { "updates and transfers", test_not_here }, { "connections: limits and blackhole", test_intake }, { "a listener that comes later", test_listener_later },
     { "zones that are not in memory", test_parked },
-    { "forward and program zones", test_late }, { "links that break and come back", test_links }, { "a kqueue that fails", test_lost },
+    { "forward and program zones", test_late }, { "updates", test_updates }, { "links that break and come back", test_links }, { "a kqueue that fails", test_lost },
   };
   for (size_t i = 0; i < sizeof(part) / sizeof(part[0]); i++) {
     printf("[TEST] %s\n", part[i].name);

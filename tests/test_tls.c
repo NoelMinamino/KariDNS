@@ -349,6 +349,35 @@ static void test_link_recv(void) {
   g_tls_req_fd = -1;
 }
 
+/* RFC 8945 5.2.3 compares the time of a signature with the time the message came.  An update waits for its turn (dns_tls_msg.c), and is not BADTIME for that */
+static void test_tsig_received(void) {
+  static const uint8_t q[] = { 1, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 'x', 4, 't', 'e', 's', 't', 0, 0, 1, 0, 1 };
+  uint8_t p[300], mac[64];
+  size_t n = sizeof(q), mlen = 0;
+  tsig_verify_info_t info;
+  tsig_key_t key;
+  memcpy(p, q, sizeof(q));
+  memset(&key, 0, sizeof(key));
+  key.name = (char *)"key.test";
+  key.algorithm = (char *)"hmac-sha256";
+  key.secret_decoded_len = 16;
+  const time_t now = time(NULL);
+  key.fuzztime = now - 400;                  /* (signed then; the fudge is 300 s) */
+  CHECK(tsig_sign_packet(p, &n, sizeof(p), &key, 0, NULL, NULL, NULL, 0, false) == 0);
+  key.fuzztime = 0;
+  CHECK(tsig_verify_packet_ex(p, n, &key, NULL, 0, NULL, 0, false, mac, &mlen, &info) == 18);
+  tsig_received_at(now - 390);
+  CHECK(tsig_verify_packet_ex(p, n, &key, NULL, 0, NULL, 0, false, mac, &mlen, &info) == 0);
+  tsig_received_at(now - 1000);
+  CHECK(tsig_verify_packet_ex(p, n, &key, NULL, 0, NULL, 0, false, mac, &mlen, &info) == 18);
+  p[n - 20] ^= 1;
+  tsig_received_at(now - 390);
+  CHECK(tsig_verify_packet_ex(p, n, &key, NULL, 0, NULL, 0, false, mac, &mlen, &info) != 0);
+  p[n - 20] ^= 1;
+  tsig_received_at(0);
+  CHECK(tsig_verify_packet_ex(p, n, &key, NULL, 0, NULL, 0, false, mac, &mlen, &info) == 18);
+}
+
 /* A client is accepted with its address; its socket neither blocks nor lives through an exec */
 static void test_accept(void) {
   uint16_t port;
@@ -1591,7 +1620,8 @@ int main(int argc, char **argv) {
   dns_diag_set_silent(true);
   static const struct { const char *name; void (*f)(void); } part[] = {
     { "certificates (tls_ctx.c)", test_ctx }, { "ALPN (RFC 7301)", test_alpn }, { "the outcome of a reload (dns_tls_link.c)", test_reload_wait },
-    { "the link that the manager hands over (dns_tls_link.c)", test_link_recv }, { "a client (dns_tls_link.c)", test_accept }, { "padding (RFC 7830, RFC 8467)", test_padding },
+    { "the link that the manager hands over (dns_tls_link.c)", test_link_recv }, { "a client (dns_tls_link.c)", test_accept }, { "a signed request that waited (RFC 8945 5.2.3)", test_tsig_received },
+    { "padding (RFC 7830, RFC 8467)", test_padding },
     { "padding by the query engine", test_padding_engine }, { "a message over TLS and over plain TCP (dns_msg_serve.h)", test_msg_serve },
     { "messages with descriptors (tls_msg.c)", test_msg }, { "the certificates before the first start (dns_tls_sup.c)", test_sup_check },
     { "a server that starts again after a crash", test_sup_restarted },

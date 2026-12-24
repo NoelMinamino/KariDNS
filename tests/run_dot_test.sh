@@ -14,7 +14,8 @@
 #      removes a listener says that it needs a restart, as for plain ones; tcp-initial-timeout and tcp-idle-timeout hold over TLS; a server that restart-on-crash starts again comes up with a
 #      certificate that is no good
 #   H  ca-file on a listener: only a client with a certificate of that CA is served
-#   I  update-policy / allow-update over TLS: who may not update is REFUSED as over TCP, who may gets SERVFAIL (not here yet), and nothing is changed
+#   I  dynamic updates: 21 of them over TLS and over TCP, to two zones that begin alike: the same answers and the same zone at the end (allow-update, update-policy, prerequisites, a key that is wrong or
+#      missing, names outside the zone); each is logged once; several on one connection are done in their order
 #   J  TLS listeners only: no plain DNS at all, as in BIND; NOTIFY still leaves, and no socket it leaves from answers a query, a notify-source neither, next to a plain listener
 #      neither (udp-receive backend and frontend)
 #   K  views, allow-query and allow-query-on, a forward zone that answers, a program zone, over TLS
@@ -456,32 +457,62 @@ fi
 cat > "$W/s.conf" <<EOF
 key "k1" { algorithm hmac-sha256; secret "$TSECRET"; };
 tls main { cert-file "$W/one.crt"; key-file "$W/one.key"; };
-options { pid-file "none"; $USER_OPT port $P; tls-proxy-path "$W/karidns-tls"; listen-on { 127.0.0.1; }; listen-on-v6 { none; }; listen-on port $T tls main { 127.0.0.1; }; };
+options { pid-file "none"; $USER_OPT allow-transfer { any; }; port $P; tls-proxy-path "$W/karidns-tls"; listen-on { 127.0.0.1; }; listen-on-v6 { none; }; listen-on port $T tls main { 127.0.0.1; }; };
 control-channel { socket "$W/ctl.sock"; secret "$SECRET"; algorithm hmac-sha256; };
 zone "ex.test" { type master; file "$W/ex.test.zone"; };
-zone "au.test" { type master; file "$W/one.zone"; allow-update { key k1; }; };
-zone "up.test" { type master; file "$W/one.zone"; update-policy { grant k1 subdomain ok.up.test. A; }; };
+zone "a1.test" { type master; file "$W/one.zone"; allow-update { key k1; }; };
+zone "a2.test" { type master; file "$W/one.zone"; allow-update { key k1; }; };
+zone "p1.test" { type master; file "$W/one.zone"; update-policy { grant k1 subdomain ok.p1.test. A; }; };
+zone "p2.test" { type master; file "$W/one.zone"; update-policy { grant k1 subdomain ok.p2.test. A; }; };
 EOF
 printf '$TTL 300\n@ IN SOA ns1 h 1 3600 600 86400 60\n@ IN NS ns1\nns1 IN A 192.0.2.1\n' > "$W/one.zone"
 start
 wait_for 10 dot_ok
-upd() { # ZONE NAME [dag options]: the status of an update that adds an address
-    _z=$1; _n=$2; shift 2
-    "$DAG" @127.0.0.1 "$_z" +nohexdump +time=3 +tries=1 --update-add "$_n 300 IN A 192.0.2.99" "$@" 2>/dev/null | sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -1
-}
-serial() { "$DAG" @127.0.0.1 -p "$P" "$1" SOA +short +nohexdump +time=3 2>/dev/null | awk '{ print $3 }'; }
 KEY="hmac-sha256:k1:$TSECRET"
-for c in "ex.test no right at all" "au.test without the key"; do
-    z=${c%% *}
-    a=$(upd "$z" "new.$z" -p "$P" +tcp); b=$(upd "$z" "new.$z" -p "$T" +tls)
-    [ "$a" = REFUSED ] && [ "$b" = "$a" ] && pass "an update of $z, ${c#* }: REFUSED over TLS as over TCP" || fail "an update of $z, ${c#* }: TCP $a, TLS $b"
+serial() { "$DAG" @127.0.0.1 -p "$P" "$1" SOA +short +nohexdump +time=3 2>/dev/null | awk '{ print $3 }'; }
+# upd ZONE N [dag options]: the status of an update of ZONE, which is a1/p1 (TCP) or a2/p2 (TLS); Z in the options is the zone
+upd() {
+    _z=$1; shift
+    case $_z in *1.test) _t="-p $P +tcp" ;; *) _t="-p $T +tls" ;; esac
+    "$DAG" @127.0.0.1 "$_z" +nohexdump +time=5 +tries=1 $_t "$@" 2>/dev/null | sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -1
+}
+all_of() { # ZONE ZONE-WITH-POLICY: the statuses, in a line
+    z=$1; p=$2
+    for k in key none wrong; do
+        case $k in key) set -- -y "$KEY" ;; none) set -- ;; wrong) set -- -y "hmac-sha256:k1:c29tZXRoaW5nLWVsc2UtMTIzNDU2Nzg5MDEyMzQ1Ng==" ;; esac
+        upd $z --update-add "new.$z 300 IN A 192.0.2.99" "$@"
+    done
+    set -- -y "$KEY"
+    upd $z --update-add "new.$z 300 IN A 192.0.2.99" "$@"                 # (there already)
+    upd $z --update-add "new.$z 300 IN A 192.0.2.100" --update-add "new.$z 300 IN TXT \"two\"" "$@"
+    upd $z --update-del-exact "new.$z 0 IN A 192.0.2.99" "$@"
+    upd $z --update-add "al.$z 300 IN CNAME new.$z" "$@"
+    upd $z --update-add "al.$z 300 IN A 192.0.2.1" "$@"                    # (beside a CNAME: ignored, RFC 2136 3.4.2.2)
+    upd $z --update-del "$z NS" "$@"                                       # (the last NS: ignored)
+    upd $z --update-add "out.example.org 300 IN A 192.0.2.1" "$@"
+    upd $z --prereq-nxdomain "new.$z" --update-add "x1.$z 300 IN A 192.0.2.1" "$@"
+    upd $z --prereq-yxdomain "no.$z" --update-add "x2.$z 300 IN A 192.0.2.1" "$@"
+    upd $z --prereq-nxrrset "new.$z A" --update-add "x3.$z 300 IN A 192.0.2.1" "$@"
+    upd $z --prereq-yxrrset "new.$z MX" --update-add "x4.$z 300 IN A 192.0.2.1" "$@"
+    upd $z --prereq-yxdomain "new.$z" --prereq-nxdomain "ok.$z" --update-add "ok.$z 300 IN A 192.0.2.7" "$@"
+    upd $z --update-del "al.$z" "$@"
+    upd $z --update-add "$z 300 IN SOA ns1.$z h.$z 50 3600 600 86400 60" "$@"
+    upd $p --update-add "a.ok.$p 300 IN A 192.0.2.99" "$@"
+    upd $p --update-add "a.no.$p 300 IN A 192.0.2.99" "$@"
+    upd $p --update-add "a.ok.$p 300 IN TXT \"x\"" "$@"
+    upd $p --update-add "a.ok.$p 300 IN A 192.0.2.99"
+}
+zone_of() { "$DAG" @127.0.0.1 -p "$P" "$1" AXFR +nohexdump +noall +answer 2>/dev/null | sed "s/$1/ZONE/g" | awk 'NF > 3 && $1 !~ /^;/' | sort; }
+a=$(all_of a1.test p1.test | tr '\n' ' '); b=$(all_of a2.test p2.test | tr '\n' ' ')
+[ "$a" = "$b" ] && [ "$(echo "$a" | wc -w | tr -d ' ')" = 21 ] && pass "21 updates have the same results over TLS as over TCP: $b" || fail "updates: TCP $a, TLS $b"
+echo "$b" | grep -q '^NOERROR REFUSED NOTAUTH ' && echo "$b" | grep -q NOTZONE && echo "$b" | grep -q YXDOMAIN && echo "$b" | grep -q YXRRSET && pass "... each kind of result is there" || fail "results that were expected are not there: $b"
+for z in a p; do
+    zone_of "${z}1.test" > "$W/z1"; zone_of "${z}2.test" > "$W/z2"
+    [ -s "$W/z1" ] && cmp -s "$W/z1" "$W/z2" && pass "... and the zone ${z}*.test is the same ($(wc -l < "$W/z1" | tr -d ' ') records)" || fail "the zones differ: $(diff "$W/z1" "$W/z2" | head -5)"
 done
-[ "$(stat_of updates_refused)" = 0 ] || fail "updates that nobody may do were counted: $(stat_of updates_refused)"
-b=$(upd au.test new.au.test -p "$T" +tls -y "$KEY"); c=$(upd up.test a.ok.up.test -p "$T" +tls -y "$KEY")
-[ "$b" = SERVFAIL ] && [ "$c" = SERVFAIL ] && pass "an update that may be done is told over TLS that it was not (SERVFAIL)" || fail "an update with the right over TLS: allow-update $b, update-policy $c"
-[ "$(serial au.test)" = 1 ] && [ "$(serial up.test)" = 1 ] && [ "$(status_at new.au.test)" = NXDOMAIN ] && pass "... and nothing was changed" || fail "a zone was changed: $(serial au.test) $(serial up.test) $(status_at new.au.test)"
-[ "$(stat_of updates_refused)" = 2 ] && pass "... and is counted" || fail "tls.updates_refused: $(stat_of updates_refused)"
-[ "$(upd au.test new.au.test -p "$P" +tcp -y "$KEY")" = NOERROR ] && [ "$(serial au.test)" != 1 ] && [ "$(status_at new.au.test)" = NOERROR ] && pass "the same update over TCP is done" || fail "the update over TCP: serial $(serial au.test)"
+[ "$(serial a1.test)" = "$(serial a2.test)" ] && [ "$(serial a2.test)" != 1 ] || fail "serials: $(serial a1.test) $(serial a2.test)"
+[ "$(grep -c "\[Update\] client=.*zone='a1.test" "$W/s.log")" = "$(grep -c "\[Update\] client=.*zone='a2.test" "$W/s.log")" ] && pass "... each was done and logged once" || fail "log lines: $(grep -c "\[Update\] client=.*zone='a1.test" "$W/s.log") and $(grep -c "\[Update\] client=.*zone='a2.test" "$W/s.log")"
+[ "$(stat_of updates_refused)" = 0 ] || fail "tls.updates_refused: $(stat_of updates_refused)"
 stop
 
 # ---------------------------------------------------------------- J

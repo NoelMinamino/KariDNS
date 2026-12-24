@@ -622,6 +622,9 @@ int tsig_verify_packet_ex(const uint8_t *packet, size_t packet_len, tsig_key_t *
                           bool is_subsequent,
                           uint8_t *mac_out /* >= EVP_MAX_MD_SIZE bytes */,
                           size_t *mac_len_out, tsig_verify_info_t *info);
+/* The requests that this thread verifies from here on came at that moment (0: now, as they are verified): a server that lets a signed request wait must not call it BADTIME for that (RFC 8945
+ * 5.2.3 compares the time of the signature with the time the message was received) */
+void tsig_received_at(time_t when);
 /* TSIG が追加セクションの最後にただ 1 つあり、読めるときだけ true */
 bool packet_has_tsig(const uint8_t *packet, size_t packet_len);
 

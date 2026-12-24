@@ -8,6 +8,12 @@
  * Nobody waits here for one client or one zone.  A query for a zone that is not in memory is put aside, with a copy of its message, until the zone is there or its time is up; one for a
  * forward or program zone goes to the asynchronous threads, whose answer comes back over tls_late_give().  Meanwhile the other queries go on, also those of the same connection: each is
  * answered when it is ready (RFC 7858 3.3, RFC 7766 7).
+ *
+ * A dynamic update builds the whole next version of its zone, so an asynchronous thread does it as well.  This thread looks first whether the client may (TSIG, zone, allow-query, allow-update or
+ * update-policy): nobody else gets a place.  Then they wait for their turn, UPDATES_MAX in all and UPDATES_CONN of a connection: one runs at a time over all connections, in the order in which
+ * they came.  All of it is checked again when it runs, with the configuration in force then, but the time of the signature is compared with the time it came.  One that waits longer than
+ * UPDATE_WAIT_MS, or that finds no place, is answered SERVFAIL and not done.  A query behind an update on the same connection can be answered before it, and from the zone as it was: so does BIND
+ * (RFC 7766 7; RFC 2136 5 leaves the order to the client, who waits for the answer).
  */
 
 #include <stddef.h>
@@ -24,6 +30,7 @@ typedef struct tls_late {
   tls_query_t q;
   uint8_t *msg;                            /* the answer (malloc()), NULL: there is none */
   size_t len;
+  bool update;                             /* the update that was running */
 } tls_late_t;
 /* From the asynchronous thread, once for every query it was given: the answer is copied, late belongs to kd-tls again.  msg NULL: nothing is answered (no memory for the copy is the same) */
 void tls_late_give(tls_late_t *late, const uint8_t *msg, size_t len);

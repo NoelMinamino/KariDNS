@@ -14,7 +14,7 @@
 #      memory).
 #   3. With --tls: each message once more over TLS (openssl s_client).  Its answer is the one over TCP but for the padding (RFC 8467: a request with the option, and only that, gets an answer
 #      of a multiple of 468 octets) and the time in edns-tcp-keepalive, and: the connection stays open where TCP closes it after an answer; a transfer that TCP starts is REFUSED with
-#      EDE 21; an UPDATE that TCP carries out, or refuses for its contents, is SERVFAIL, and changes nothing.
+#      EDE 21.  The UPDATEs, sent once more, are done, and leave the zones as they were but for their serials.
 # Parts 1 and 2 are run with tcp-connection-reuse yes and no.
 # Exit status: 0 the same, 1 a difference, 77 not run.
 # ==============================================================================
@@ -335,6 +335,8 @@ for my $reuse (qw(yes no)) {
   if (defined $tls && $reuse eq 'yes') {
     my ($p, $n, $xfr, $upd, $pad, @d) = ($port + 2, 0, 0, 0, 0);
     my $zones = sub { return map { my $a = talk($port, [query($_, 252)], 'one'); pop @$a while @$a && ($a->[-1] =~ /^(?:END|OPEN)/); join '', map { substr($_, 2) } @$a; } qw(dyn.test keyed-dyn.test cmp.test) };
+    # (the serial apart: every update that is done raises it)
+    my $split = sub { my ($z) = @_; my $o = skip_name($z, 10) + 4; $o = skip_name($z, $o) + 10; $o = skip_name($z, skip_name($z, $o)); my $s = substr($z, $o, 4); $z =~ s/\Q$s\E/----/g; return ($z, unpack 'N', $s) };
     my @before = $zones->();
     for my $i (0..$#msg) {
       my $m = $msg[$i]{m}; my $bad = length $m < 12 || ord(substr($m, 2, 1)) & 0x80;
@@ -349,14 +351,15 @@ for my $reuse (qw(yes no)) {
       elsif ($end) { $why = 'closed'; }
       elsif (grep { $_ eq 'TIMEOUT' } @a) { $why = 'no answer'; }
       elsif ($stream) { $xfr++; $why = 'a transfer' if @a != 1 || (ord(substr($a[0], 3, 1)) & 15) != 5 || ($q{0} // 0) || (unpack('n', substr($m, 10, 2)) && $c{15} && unpack('n', $c{15}[0]) != 21); }
-      elsif ((ord(substr($m, 2, 1)) >> 3 & 15) == 5 && @a == 1 && (ord(substr($a[0], 3, 1)) & 15) == 2) { $upd++; $why = 'SERVFAIL for one that TCP refuses for another reason' if @want != 1 || (ord(substr($want[0], 3, 1)) & 15) =~ /^(?:4|5|9)$/; }
       elsif (join('|', @a) ne join('|', @want)) { $why = 'another answer'; }
+      $upd++ if !$bad && (ord(substr($m, 2, 1)) >> 3 & 15) == 5 && @a == 1 && !(ord(substr($a[0], 3, 1)) & 15);
       my $asked = exists $q{12} && !$bad;
       for my $r (@$got) { next if $r eq 'TIMEOUT'; my %o; no_transport($r, \%o); if ($o{12}) { $pad++; $why ||= 'padding that nobody asked for' if !$asked; $why ||= 'a padded length of ' . length $r if length($r) % 468; } }
       push @d, "message $i: $why " . unpack('H*', substr($m, 0, 100)) . "\n        TCP " . show(\@want) . "\n        TLS " . show(\@a) if $why; }
-    ok(!@d && $xfr >= 5 && $upd >= 10 && $pad >= 5, "over TLS as over TCP: $n messages, $xfr transfers refused, $upd updates not made, $pad answers padded, " . @d . ' differ'); print "      $_\n" for @d[0..($#d < 9 ? $#d : 9)];
+    ok(!@d && $xfr >= 5 && $upd >= 10 && $pad >= 5, "over TLS as over TCP: $n messages, $xfr transfers refused, $upd updates done, $pad answers padded, " . @d . ' differ'); print "      $_\n" for @d[0..($#d < 9 ? $#d : 9)];
     my @after = $zones->();
-    ok(join('|', @before) eq join('|', @after), 'the updates over TLS changed no zone');
+    my (@x, @y); for (@before) { my ($z, $s) = $split->($_); push @x, [$z, $s]; } for (@after) { my ($z, $s) = $split->($_); push @y, [$z, $s]; }
+    ok(!(grep { $x[$_][0] ne $y[$_][0] } 0..$#x) && $y[0][1] > $x[0][1] && $y[1][1] > $x[1][1] && $y[2][1] == $x[2][1], 'the updates over TLS leave the zones as those over TCP did; serials ' . join(', ', map { "$x[$_][1] -> $y[$_][1]" } 0..$#x));
   }
   if (defined $old) {
     my @d; for my $i (0..$#msg) { push @d, "message $i " . unpack('H*', substr($msg[$i]{m}, 0, 100)) . "\n        old " . show($alone[1][$i]) . "\n        new " . show($alone[0][$i]) if join('|', @{$alone[0][$i]}) ne join('|', @{$alone[1][$i]}); }

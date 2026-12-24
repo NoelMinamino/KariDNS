@@ -185,6 +185,7 @@ my @m = (
     ['unit', 'no limit for OPEN and CLOSING', $B, '  return s->late < 2 || b->tick - s->from < TLS_GRACE_TICKS;', '  return true;'],
     ['unit', 'READY does not end the last ticks', $B, "    s->late = 0;\n", ''],
     ['unit', 'more than one tick after a pause', $B, "  b->tick_at = now;\n  b->tick++;", "  b->tick_at += TLS_TICK_MS;\n  b->tick++;"],
+    ['unit', 'the time of a query cannot start anew', $B, '  if (s) s->since[k] = b->tick;', ''],
     ['unit', 'a query without an end stays', $B, '> TLS_QUERY_TICKS;', '> 1000000;'],
     ['unit', 'a query without an end is not counted', $B, "      count(&b->stats->unanswered, lost);\n", ''],
     ['unit', 'answers that are not taken do not matter', $B, '  if (b->stuck >= TLS_STUCK_TICKS) {', '  if (0) {'],

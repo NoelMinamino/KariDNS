@@ -22,6 +22,7 @@
 #include "dns_db_ingest.h"
 #include "dns_db_store.h"
 #include "dns_dnstap.h"
+#include "dns_dynamic_update.h"
 #include "dns_edns_resp.h"
 #include "dns_park.h"
 #include "dns_query_engine.h"
@@ -65,7 +66,8 @@ typedef enum {                       /*                                         
   MSG_ANSWER_CLOSE,                  /* the same; plain TCP closes the connection when it is out                    as MSG_ANSWER */
   MSG_DROPPED,                       /* nothing is said; the next message is read.  The caller calls msg_state_reset(st)   the same */
   MSG_PARKED,                        /* it waits for its zone, *st says how (park_msg())                            one *st for each query that waits */
-  MSG_TAKEN,                         /* an asynchronous thread is to answer it: *task is filled in, the caller adds its connection and queues it */
+  MSG_TAKEN,                         /* an asynchronous thread is to answer it: *task is filled in, the caller adds its connection and queues it.  task->update_at: an UPDATE, which waits for its turn;
+                                      * res_buf has the answer that says that it was not done, *answer_len octets */
   MSG_XFER,                          /* a transfer thread runs and has the connection                               never: transfers are refused */
   MSG_CLOSE                          /* the connection is closed: malformed, or no memory */
 } msg_out_t;
@@ -79,11 +81,45 @@ typedef struct {
   compress_ctx_t *cc;
   bool qlog_enabled;
   uint32_t eff_max_qps;
+  bool update_room;                  /* DNS over TLS: an UPDATE that has passed the checks can wait for its turn */
+  _Atomic uint64_t *updates_refused; /* DNS over TLS: counts those that could not */
   int kq;                            /* plain TCP: the worker's kqueue and the connection */
   tcp_stream_ctx_t *tcp;
 } msg_env_t;
 
 #define MSG_XFR_REFUSAL_MAX 1024     /* the longest refusal of a transfer */
+
+/* What an asynchronous thread needs to answer the message, with a copy of it (D-04: the exception from "no memory is allocated on the path of a query").  The caller adds the snapshot and the time it
+ * has.  false: no memory */
+static inline bool msg_task(async_io_task_t *task, const msg_peer_t *peer, const uint8_t *msg, uint16_t msg_len, const char *qname, uint16_t qtype, uint16_t qclass, int client_port,
+                            const edns_info_t *edns, bool is_tls) {
+  uint8_t *const heap_req = malloc(msg_len);
+  if (!heap_req) return false;
+  memcpy(heap_req, msg, msg_len);
+  memset(task, 0, sizeof(*task));
+  task->is_tcp = true;
+  if (is_tls) {
+    task->is_tls = true;
+    task->client_fd = task->tcp_w = -1;      /* (no socket here, and no worker: 0 would be a descriptor of the Backend) */
+    task->pad = edns->has_padding;
+  }
+  task->req_buf = heap_req;
+  task->req_buf_cap = msg_len;
+  task->req_len = msg_len;
+  strncpy(task->client_ip, peer->client_ip, sizeof(task->client_ip) - 1);
+  task->client_port = client_port;
+  task->client_addr = peer->client_addr;
+  task->client_len = peer->client_len;
+  task->has_server_addr = peer->has_server_addr;
+  if (peer->has_server_addr) task->server_addr = peer->server_addr;
+  strncpy(task->qname, qname, sizeof(task->qname) - 1);
+  task->qtype = qtype;
+  task->qclass = qclass;
+  task->has_edns = edns->present;
+  task->dnssec_ok = edns->dnssec_ok;
+  task->rf = task->rw = -1;                  /* (no queue to a router) */
+  return true;
+}
 
 /* resumed: the message waited for its zone and comes back.  *answer_len: MSG_ANSWER and MSG_ANSWER_CLOSE only (> 0); *task: MSG_TAKEN only.  Always inlined: one call for each transport, once
  * per message */
@@ -665,38 +701,12 @@ static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t
     if (route.entry && (route.entry->kind == ZONE_KIND_PROGRAM || route.entry->kind == ZONE_KIND_FORWARD)) {
       /* forward / program ゾーン: 非同期 I/O スレッドへ渡すために要求を複製する
        * (D-04 で文書化した例外。平文 TCP のホットパスではない) */
-      uint8_t *heap_req = malloc(msg_len);
-      if (!heap_req) {
+      if (!msg_task(task, peer, msg, msg_len, qname, qtype, qclass, client_port, &edns, is_tls)) {
         rcu_reader_exit(ctx);
         return MSG_CLOSE;
       }
-      memcpy(heap_req, msg, msg_len);
-
-      memset(task, 0, sizeof(*task));
-      task->is_tcp = true;
-      if (is_tls) {
-        task->is_tls = true;
-        task->client_fd = task->tcp_w = -1;      /* (no socket here, and no worker: 0 would be a descriptor of the Backend) */
-        task->pad = edns.has_padding;
-      }
-      task->req_buf = heap_req;
-      task->req_buf_cap = msg_len;
-      task->req_len = msg_len;
-      strncpy(task->client_ip, peer->client_ip, sizeof(task->client_ip) - 1);
-      task->client_port = client_port;
-      task->client_addr = peer->client_addr;
-      task->client_len = peer->client_len;
-      task->has_server_addr = peer->has_server_addr;
-      if (peer->has_server_addr) task->server_addr = peer->server_addr;
-      strncpy(task->qname, qname, sizeof(task->qname) - 1);
-      task->qtype = qtype;
-      task->qclass = qclass;
-      task->has_edns = has_edns;
-      task->dnssec_ok = dnssec_ok;
-      task->question_end = 0;
       task->snap = snap;
-      task->deadline_ms = monotonic_ms() + (int64_t)async_zone_budget_ms(route.entry);   /* (0.7 #402; no queue to a router: rf / rw -1) */
-      task->rf = task->rw = -1;
+      task->deadline_ms = monotonic_ms() + (int64_t)async_zone_budget_ms(route.entry);   /* (0.7 #402) */
       retain_zone_snapshot(task->snap);
       rcu_reader_exit(ctx);
       return MSG_TAKEN;
@@ -717,6 +727,18 @@ static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t
                                              cc, true, NULL, snap, &route);
     }
     if (is_tls) edns_resp_transport(false, false);
+    if (is_tls && res_len > 0 && ((msg[2] >> 3) & 0x0F) == 5 && update_passed()) {      /* 0.8 A3: an UPDATE that may be done, but not by this thread (dns_dynamic_update.h) */
+      if (env->update_room && msg_task(task, peer, msg, msg_len, qname, qtype, qclass, client_port, &edns, true)) {
+        task->update_at = time(NULL);
+        *answer_len = res_len;
+        rcu_reader_exit(ctx);
+        return MSG_TAKEN;
+      }
+      atomic_fetch_add_explicit(env->updates_refused, 1, memory_order_relaxed);
+      char zn[DNS_NAME_TEXT_SIZE];
+      logev_name_text(qname, zn, sizeof(zn));
+      logev_post(LOGC_UPDATE, LOG_LVL_WARNING, peer->client_ip, client_port, "updating zone '%s/IN': update failed: too many updates wait for their turn (SERVFAIL)", zn);
+    }
     if (res_len == DNS_NR_DROP) {                 /* 0.7 first-fill latency: not answered SERVFAIL while its data is being loaded (a database zone, counted; a secondary before its first transfer, review #279, 3):
                                                    * the message is dropped and logged as such, and the connection stays open (as tcp_drop_message() says), whatever tcp-connection-reuse says */
       if (not_ready && !lk_failed_tcp) park_cnt_note(PARK_CNT_ZONE_FAILED);

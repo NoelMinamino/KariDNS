@@ -121,15 +121,29 @@ bool tls_back_room(tls_back_t *b) {
   return b->broken || (c > 0 && room >= (int64_t)b->reserve);
 }
 
-bool tls_back_end(tls_back_t *b, const tls_query_t *q, const uint8_t *msg, size_t len) {
-  uint8_t k = 0;
+/* The slot in which q is open, as its query *k; NULL: its connection has ended, or gets no answers any more */
+static tls_slot_t *open_query(tls_back_t *b, const tls_query_t *q, uint8_t *k) {
   tls_slot_t *s = NULL;
   if (b->epoch && !b->broken && q->epoch == b->epoch && q->slot < b->nslot) {
     s = &b->slot[q->slot];
     if (s->state != TLS_S_UP || s->gen != q->gen) s = NULL;
   }
-  while (s && k < s->nopen && s->qid[k] != q->qid) k++;
-  if (!s || k == s->nopen) {               /* its connection has ended, or gets no answers any more */
+  *k = 0;
+  while (s && *k < s->nopen && s->qid[*k] != q->qid) ++*k;
+  return s && *k < s->nopen ? s : NULL;
+}
+
+bool tls_back_renew(tls_back_t *b, const tls_query_t *q) {
+  uint8_t k;
+  tls_slot_t *const s = open_query(b, q, &k);
+  if (s) s->since[k] = b->tick;
+  return s != NULL;
+}
+
+bool tls_back_end(tls_back_t *b, const tls_query_t *q, const uint8_t *msg, size_t len) {
+  uint8_t k;
+  tls_slot_t *const s = open_query(b, q, &k);
+  if (!s) {
     count(&b->stats->late_answers, 1);
     return true;
   }

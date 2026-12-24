@@ -9,7 +9,8 @@
 #   F  kill -9 karidns-tls under load, three times: UDP never misses an answer, DNS over TLS comes back each time, nothing is left open
 #   G  karidns-tls stands still (SIGSTOP): UDP goes on, the link is given up after half a minute, it is killed and started again
 #   H  the Backend crashes under load: without restart-on-crash the server and karidns-tls end; with it both are there again
-#   I  karidns-tls ends while the Backend has no descriptor left (TCP connections under a low limit): the log says it, and DNS over TLS comes back by itself when there are some again
+#   I  an update of a zone with 200,000 names, sent over TLS: the queries over TLS go on while the next version of the zone is made
+#   J  karidns-tls ends while the Backend has no descriptor left (TCP connections under a low limit): the log says it, and DNS over TLS comes back by itself when there are some again
 # At each end: tls.unanswered 0, tls.link_broken 0 (but in G).  SKIP (exit 0, with the reason) without FreeBSD, perl or the openssl command.  About 110 s.
 set -u
 
@@ -260,6 +261,43 @@ clean "restart-on-crash"
 stop
 
 # ---------------------------------------------------------------- I
+perl -e 'print "\$TTL 300\n@ IN SOA ns1 h 1 3600 600 86400 60\n@ IN NS ns1\nns1 IN A 192.0.2.1\n"; printf "h%d IN A 10.%d.%d.%d\n", $_, $_ >> 16, $_ >> 8 & 255, $_ & 255 for 1 .. 200000' > "$W/large.zone"
+conf
+printf 'key "k1" { algorithm hmac-sha256; secret "%s"; };\nzone "large.test" { type master; file "%s"; allow-update { key k1; }; };\n' "$SECRET" "$W/large.zone" >> "$W/s.conf"
+# a forward zone, whose queries wait for the same threads as the updates
+F=$(kari_port 4 15924)
+printf '$TTL 300\n@ IN SOA ns1 h 1 3600 600 86400 60\n@ IN NS ns1\nns1 IN A 192.0.2.1\n* IN A 192.0.2.9\n' > "$W/fwd.zone"
+echo "options { pid-file \"none\"; $USER_OPT port $F; worker-threads 1; router-threads 1; listen-on { 127.0.0.1; }; listen-on-v6 { none; }; }; zone \"fwd.test\" { type master; file \"$W/fwd.zone\"; };" > "$W/f.conf"
+"$KARIDNS" -f -c "$W/f.conf" > "$W/f.log" 2>&1 & FWD=$!; BG="$BG $FWD"
+printf 'zone "fwd.test" { type forward; forward only; forwarders { 127.0.0.1 port %s; }; forward-timeout 500; };\n' "$F" >> "$W/s.conf"
+echo 'a.fwd.test A' > "$W/qf"
+start; wait_for 20 dot_ok
+fwd_ok() { [ "$("$DAG" @127.0.0.1 -p "$P" a.fwd.test A +short +nohexdump +time=1 +tries=1 2>/dev/null)" = 192.0.2.9 ]; }
+wait_for 15 fwd_ok || fail "the forward zone does not answer: $(tail -3 "$W/f.log")"
+late() { ctl ipcstats 2>/dev/null | sed -n 's/^ipc.worker.async.dropped_late=//p'; }
+load large -c 4 +keepopen --pipeline 2 -Q 4000 -l 12
+ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time() * 1000'; }
+sleep 1; n=0; ok=0; t0=$(ms)
+while [ $n -lt 5 ]; do
+    n=$((n + 1))
+    "$DAG" @127.0.0.1 -p "$T" large.test +tls +nohexdump +time=20 +tries=1 -y "hmac-sha256:k1:$SECRET" --update-add "new$n.large.test 300 IN A 192.0.2.$n" 2>/dev/null | grep -q 'status: NOERROR' && ok=$((ok + 1))
+done
+each=$((($(ms) - t0) / 5))
+wait "$LP"
+no_loss large "beside 5 updates of a zone with 200,000 names ($each ms each)"
+worst=$(sed -n 's/.*"latency_s":.*"max":\([0-9.]*\).*/\1/p' "$W/large.json" | awk '{ printf "%d", $1 * 1000 }')
+[ $ok = 5 ] && [ "$("$DAG" @127.0.0.1 -p "$P" new5.large.test A +short +nohexdump 2>/dev/null)" = 192.0.2.5 ] && pass "all five were done" || fail "$ok of 5 updates were done"
+[ "$each" -lt 40 ] && skip "an update takes $each ms here: too short to say anything about the queries beside it" || {
+    [ $((worst * 2)) -lt "$each" ] && pass "the slowest query over TLS meanwhile: $worst ms" || fail "a query over TLS took $worst ms while an update of $each ms ran"; }
+clean "updates of a large zone"
+# (200 at a time: more than the threads, so the estimate of the wait decides about them)
+l0=$(late); "$DNSQPS" @127.0.0.1 -p "$P" -d "$W/qf" -c 1 -T 1 -q 200 -N 1000 -t 3 -j > "$W/fwd.json" 2>&1; l1=$(late)
+[ "$l1" = "$l0" ] && [ "$(json lost "$W/fwd.json")" = 0 ] && pass "after them no query for a forward zone is dropped as late" || fail "after the updates $((l1 - l0)) queries for a forward zone were dropped as late: $(tail -c 300 "$W/fwd.json")"
+stop
+kill "$FWD" 2>/dev/null; wait "$FWD" 2>/dev/null
+
+
+# ---------------------------------------------------------------- J
 conf "worker-threads 2; router-threads 1; tcp-idle-timeout 1200; tcp-initial-timeout 1200;"
 : > "$W/s.log"
 (ulimit -n 110; exec "$KARIDNS" -f -c "$W/s.conf") >> "$W/s.log" 2>&1 &

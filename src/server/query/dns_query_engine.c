@@ -4767,7 +4767,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
       /* update-policy replaces allow-update: the UPDATE must be signed, and the rules decide each change (handle_dynamic_update()) */
       if (zcfg) auth = zext(zcfg)->upd_policy ? tkey != NULL : zone_update_acl_allows_in_view(cfg, zcfg, view->name, client_ip, tkey ? tkey->name : NULL);
       /* 0.7 M3, debug 1: the rule that decides the UPDATE (allow-query is looked at before it, and logged in update-security when it refuses) */
-      if (logev_wanted(LOGC_UPDATE, 1)) {
+      if (logev_wanted(LOGC_UPDATE, 1) && !(auth && zone_is_master && update_is_not_here())) {      /* (that one is said where it is done) */
         const bool pol = zcfg && zext(zcfg)->upd_policy;
         logev_post(LOGC_UPDATE, 1, client_ip, qe_client_port(), "UPDATE of zone '%s' (view '%s')%s%s: %s", db_entry->domain, view->name ? view->name : "",
                    tkey ? ", signed with key " : ", unsigned", tkey && tkey->name ? tkey->name : "",
@@ -4789,7 +4789,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     } else if (qe_update_query_acl_denies(cfg, zone_cfg_any, view->name, client_ip, db_entry->domain)) {
       add_ede(&edns, send_ede, 18, "Query refused due to access control");   /* (allow-query, before allow-update / update-policy) */
     } else if (auth) {
-      qe_log_update_decision(client_ip, db_entry->domain, tkey ? tkey->name : NULL, true, cfg, zone_cfg_any, view->name);
+      if (!update_is_not_here()) qe_log_update_decision(client_ip, db_entry->domain, tkey ? tkey->name : NULL, true, cfg, zone_cfg_any, view->name);
       rcode = handle_dynamic_update(req, req_len, db_entry, client_ip, tkey ? tkey->name : "<none>");
     } else {
       add_ede(&edns, send_ede, 18, "Query refused due to access control");

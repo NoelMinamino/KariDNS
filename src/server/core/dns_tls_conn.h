@@ -21,7 +21,7 @@
 #define TLS_END_TICKS 30                   /* OPEN or CLOSING without an end: karidns-tls ends a handshake and a CLOSE after 10 s */
 #define TLS_GRACE_TICKS 5                  /* and then, after the Q ring was read until it was empty, this much more */
 #define TLS_STUCK_TICKS 30                 /* there are answers, and karidns-tls takes none */
-#define TLS_QUERY_TICKS 120                /* a query without an end: a defect of the Backend.  The longest time-out of a zone is KARIDNS_ZONE_WAIT_MAX_MS */
+#define TLS_QUERY_TICKS 120                /* a query without an end: a defect of the Backend.  The longest time-out of a zone is KARIDNS_ZONE_WAIT_MAX_MS; an UPDATE has its own time (tls_back_renew()) */
 
 typedef enum { TLS_S_FREE = 0, TLS_S_OPEN, TLS_S_UP, TLS_S_CLOSING } tls_sstate_t;
 
@@ -95,6 +95,9 @@ tls_back_event_t tls_back_next(tls_back_t *b, tls_back_got_t *e, uint8_t *buf);
 
 /* There is room for any answer (or no link: what comes for it is dropped).  Asked before a query that waited is run again */
 bool tls_back_room(tls_back_t *b);
+
+/* The time of this query runs from now on: it has waited for its turn, and that was not the time of its work (TLS_QUERY_TICKS).  false: its connection is gone */
+bool tls_back_renew(tls_back_t *b, const tls_query_t *q);
 
 /* The one end of a query: its answer (12 to TLS_FRAME_MAX octets), or none (msg NULL).  false: no room, ask again when there is (never directly after tls_back_next() gave the query).
  * true: done, also when it was dropped because its connection is gone */

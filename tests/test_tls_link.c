@@ -956,7 +956,24 @@ static void test_back_time(void) {
   CHECK(tls_back_end(&w->b, &q1, NULL, 0) && read_a(w, &f) && f.type == TLS_F_NONE);      /* (the younger one takes the place of the older) */
   for (int i = 0; i < 120; i++) CHECK(tls_back_tick(&w->b, now += 1000) && w->slot[m.slot].state == TLS_S_UP);
   CHECK(tls_back_tick(&w->b, now += 1000) && w->slot[m.slot].state == TLS_S_CLOSING && atomic_load(&w->stats.unanswered) == 1 && read_a(w, &f) && f.type == TLS_F_CLOSE && !w->b.broken);
+  CHECK(!tls_back_renew(&w->b, &q1));
   for (int i = 0; i < 30; i++) CHECK(tls_back_tick(&w->b, now += 1000) && w->slot[m.slot].late == 0);
+  world_free(w);
+  /* a query that has waited for its turn: its 120 ticks start when that comes, and nobody else's do; one that is not open has none */
+  w = world_new(2, 1);
+  now = 0;
+  CHECK(tls_back_open(&w->b, 0, &m) >= 0 && tell(w, TLS_F_READY, m.slot, m.gen, 0, 0x0304, 0) == 1 && tls_back_next(&w->b, &e, w->buf) == TLS_B_OTHER);
+  const tls_query_t old = back_query(w, m.slot, m.gen, 1);
+  tls_query_t wrong = old;
+  for (int i = 0; i < 100; i++) CHECK(tls_back_tick(&w->b, now += 1000));
+  back_query(w, m.slot, m.gen, 2);
+  wrong.qid = 3;
+  CHECK(tls_back_renew(&w->b, &old) && !tls_back_renew(&w->b, &wrong));
+  wrong = old;
+  wrong.gen++;
+  CHECK(!tls_back_renew(&w->b, &wrong));
+  for (int i = 0; i < 120; i++) CHECK(tls_back_tick(&w->b, now += 1000) && w->slot[m.slot].state == TLS_S_UP);
+  CHECK(tls_back_tick(&w->b, now += 1000) && w->slot[m.slot].state == TLS_S_CLOSING && atomic_load(&w->stats.unanswered) == 2);
   world_free(w);
   /* the answers are not taken: 30 ticks without a move of the head; one move starts them again; an empty ring never does */
   w = world_new(2, 1);
