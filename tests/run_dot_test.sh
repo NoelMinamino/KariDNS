@@ -234,6 +234,7 @@ s=$(size "$P" www.ex.test A '+tcp +padding=128'); [ -n "$s" ] && [ "$s" -lt 468 
 # ---------------------------------------------------------------- D
 TP=$(tls_pid)
 [ "$(ps -o user= -p "$TP" | tr -d ' ')" = "$RUNAS" ] && pass "karidns-tls runs as $RUNAS" || fail "karidns-tls runs as $(ps -o user= -p "$TP")"
+[ "$(ps -o nice= -p "$TP" | tr -d ' ')" -ge 10 ] && pass "... and runs with nice 10 or more (nice $(ps -o nice= -p "$TP" | tr -d ' '))" || fail "nice: $(ps -o nice= -p "$TP")"
 # The secrets of the configuration, as text and decoded, in a memory image of the process.  The Backend's image must show them: a search that finds nothing anywhere proves nothing
 holds() { # CORE: how many of the four are in it
     _h=0

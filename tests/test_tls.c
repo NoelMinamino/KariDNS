@@ -722,7 +722,8 @@ static void test_sup(void) {
   }
   close(lst);
   /* what is limited, and that a forgotten limit cannot slip in: test_child_sup.c; here, that these are the ones of karidns-tls */
-  CHECK(s.prog.lim.nproc.v == 0 && s.prog.lim.core.v == 0 && s.prog.lim.as.v == 512u << 20 && s.prog.lim.no_new_privs == CHILD_NNP_ON);
+  CHECK(s.prog.lim.nproc.v == 0 && s.prog.lim.core.v == 0 && s.prog.lim.as.v == 512u << 20 && s.prog.lim.no_new_privs == CHILD_NNP_ON && !s.prog.lim.sbsize.set);
+  CHECK(getpriority(PRIO_PROCESS, s.g.p[0].pid) == getpriority(PRIO_PROCESS, 0) + 10);
   CHECK(s.prog.log_nonblock);              /* (karidns-tls cannot do it itself: test_child_sup.c) */
 
   /* a reload that the Backend asks for */

@@ -31,6 +31,8 @@
 #define TLS_SUP_STOP_MS 10000              /* (the messages on their way get that long) */
 #define TLS_FDS_BESIDE 64                  /* descriptors of karidns-tls besides one for each client */
 #define TLS_AS_MAX (512ull << 20)
+#define TLS_NICE 10                        /* no limit: with any nice it gets a whole CPU when it wants one, and a server that has none to spare loses UDP beside a flood of handshakes.  With one CPU and
+                                            * 40,000 UDP queries/s the p99 is 0.1 ms beside a flood, and 1 ms without this */
 
 _Static_assert(KARIDNS_TLS_LISTEN_MAX <= TLS_MSG_LISTENERS_MAX, "a listener is a bit of tls_ctx_msg_t.listeners");
 _Static_assert(KARIDNS_TLS_NAME_MAX < sizeof(((tls_ctx_msg_t *)0)->name) && KARIDNS_TLS_CIPHERS_MAX < sizeof(((tls_ctx_msg_t *)0)->ciphers), "the texts fit");
@@ -669,7 +671,11 @@ void tls_sup_setup(tls_sup_t *s) {
     .log_nonblock = true,                  /* (a manager that is stopped does not stop DNS over TLS) */
     .exit_text = exit_text,
     /* it holds the TLS keys: no copy of itself (a SIGKILL is then the end of it), no core file.  Descriptors: init() */
-    .lim = { .nproc = CHILD_LIMIT(0), .nofile = CHILD_LIMIT(TLS_FDS_BESIDE), .core = CHILD_LIMIT(0), .as = CHILD_LIMIT(TLS_AS_MAX), .no_new_privs = CHILD_NNP_ON, .sbsize = { .set = false } },       /* (the buffers of sockets: to be measured) */
+    .lim = { .nproc = CHILD_LIMIT(0), .nofile = CHILD_LIMIT(TLS_FDS_BESIDE), .core = CHILD_LIMIT(0), .as = CHILD_LIMIT(TLS_AS_MAX), .no_new_privs = CHILD_NNP_ON,
+             /* no limit on the buffers of sockets: the kernel compares it with all sockets of the user who made them, root.  The server's own are counted with 200 MB before the first client
+              * comes, so a limit that means anything would keep every client's send buffer from growing */
+             .sbsize = { .set = false } },
+    .nice = TLS_NICE,
   };
   s->g.name = s->prog.name;
   s->g.codes = (child_codes_t){ .stopped = "tls.proxy.stopped", .unusable = "tls.proxy.unusable" };
