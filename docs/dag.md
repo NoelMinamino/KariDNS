@@ -151,13 +151,15 @@ The same rules apply on the command line, in `~/.digrc`, in `-f` batch lines and
 : Set the TCP receive and send buffer sizes (`SO_RCVBUF` / `SO_SNDBUF`) of the query connection to `N` bytes before connecting. Implies `+tcp`.
 
 `+[no]tls`
-: Use **DNS over TLS (DoT)** (RFC 7858). When enabled, default destination port switches to 853.
+: Use **DNS over TLS (DoT)** (RFC 7858), on port 853 unless `-p` gives another.
+
+  Every `+tls-*` option below asks for a verified certificate and so means DoT by itself, `+tls` is not needed; with `+https` it is DNS over HTTPS, verified. The options go together as in `dig` 9.20: the last `+[no]tls`, `+[no]tls-*` or `+https` decides between a stream and UDP, so `+tls-ca +notls` and `+tls +notls-ca` are plain UDP queries; `+notcp` before or after them is UDP too; `+tls` goes before `+https`. One difference: after `+http-plain` a later `+https` is HTTPS in `dag`; `dig` keeps to plain HTTP.
 
 `+tls-ca[=file]`
-: Enable TLS server certificate verification. If a PEM `file` is specified, certificate authorities are loaded from it; otherwise, the system default trust store is used. `+notls-ca` disables certificate validation. The certificate must carry the name of the server (`+tls-hostname`) or its address: with `+tls` in its subjectAltName (RFC 8310 §8.1; the Subject is not looked at), with `+https` the Common Name of the Subject counts when it has no DNS name there, both as in `dig` 9.20. Without `+tls-hostname` the address of the server must be in the certificate; `dig` 9.20 compares neither a name nor the address then, so it accepts any certificate of a trusted CA.
+: Verify the certificate of the TLS server (and use TLS: see `+tls`). If a PEM `file` is specified, certificate authorities are loaded from it; otherwise, the system default trust store is used. `+notls-ca` disables certificate validation. The certificate must carry the name of the server (`+tls-hostname`) or its address: with `+tls` in its subjectAltName (RFC 8310 §8.1; the Subject is not looked at), with `+https` the Common Name of the Subject counts when it has no DNS name there, both as in `dig` 9.20. Without `+tls-hostname` the address of the server must be in the certificate; `dig` 9.20 compares neither a name nor the address then, so it accepts any certificate of a trusted CA.
 
 `+tls-certfile=file`, `+tls-keyfile=file`
-: Set client certificate chain and private key in PEM format for mutual TLS (mTLS) authentication. Both options must be provided together.
+: Set client certificate chain and private key in PEM format for mutual TLS (mTLS) authentication. Both options must be provided together: with one of them, or with a file that cannot be used, no query is sent, as in `dig` (exit status 9; `dig` ends with 0).
 
 `+tls-hostname=hostname`
 : Specify the expected Server Name Indication (SNI) and hostname for TLS certificate verification.

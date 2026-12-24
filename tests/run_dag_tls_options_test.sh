@@ -1,0 +1,112 @@
+#!/bin/sh
+# run_dag_tls_options_test.sh - which transport dag takes for +tls, +tls-ca, +tls-hostname, +tls-certfile, +tls-keyfile, +https and +[no]tcp, in every order: as dig 9.20
+#
+# "+tls-ca=FILE" without +tls was a plain UDP query, without a word: the user believed that the answer came from a verified server.  In dig any +tls-* option is DNS over TLS with a
+# verified certificate.
+#   1. a table of the option lists that matter, against a server that says what came (tests/dag_tls_options_compare.pl): needs no dig
+#   2. the same lists and every pair of options against dig 9.20 (SKIP without it; DAG_TLS_FULL=1: every list of three)
+#   3. the certificate is verified (tests/dns_tls_mock.c), on the command line, in dag -f, in ~/.digrc and with --replay; a certificate that cannot be used is no query at all
+# Bounded waits only.  SKIP without perl.
+#
+# Usage: sh tests/run_dag_tls_options_test.sh      (DAG=./dag-asan, DIG=..., DNS_TLS_MOCK=... for other builds)
+set -u
+. "$(dirname "$0")/lib_proc.sh"
+cd "$(dirname "$0")/.." || exit 1
+DAG="${DAG:-./dag}"; DIG="${DIG:-dig}"; MOCK="${DNS_TLS_MOCK:-./dns_tls_mock}"
+command -v perl >/dev/null 2>&1 || { echo "SKIP: no perl"; exit 0; }
+[ -x "$DAG" ] || kari_make dag >/dev/null 2>&1 || { echo "FAIL: no $DAG"; exit 1; }
+[ -x "$MOCK" ] || kari_make dns_tls_mock >/dev/null 2>&1 || { echo "FAIL: no $MOCK"; exit 1; }
+W=$(mktemp -d "${TMPDIR:-/tmp}/dag_tlsopt.XXXXXX") || exit 1
+MPID=""
+cleanup() { [ -n "$MPID" ] && kill -9 "$MPID" 2>/dev/null; rm -rf "$W"; }
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+FAILED=0
+fail() { printf 'FAIL: %s\n' "$*"; FAILED=1; }
+"$MOCK" --certs "$W" || { echo "FAIL: the certificates"; exit 1; }
+CA="+tls-ca=$W/ca.pem"; H="+tls-hostname=dns.example.test"
+
+# ---------------------------------------------------------------- 1. the table: OPTIONS: TRANSPORT: PORT (without -p; "-": not asked)
+perl tests/dag_tls_options_compare.pl "$DAG" - "$W/server.pem" "$W/server.key" > "$W/table" 2>&1 || { cat "$W/table"; fail "the comparison script"; }
+while IFS='|' read -r o t p; do
+    grep -q -F -x -- "$o: transport: $t" "$W/table" || fail "$o: $t expected: $(grep -F -- "$o: transport: " "$W/table" | head -3)"
+    [ "$p" = - ] || grep -q -F -x -- "$o: port: $p" "$W/table" || fail "$o: port $p expected: $(grep -F -- "$o: port: " "$W/table" | head -3)"
+done <<'EOT'
+(no option)|UDP|53
++tls|DoT sni=-|853
++tls-ca|DoT sni=-|853
++tls-ca=...server.pem|DoT sni=-|853
++tls-hostname=h.test|DoT sni=h.test|853
++tls-certfile=...server.pem|nothing|none
++tls-keyfile=...server.key|nothing|none
++tls-certfile=...server.pem +tls-keyfile=...server.key|DoT sni=-|853
++tls-ca=...server.pem +notls|UDP|-
++notls +tls-ca=...server.pem|DoT sni=-|853
++tls +notls-ca|UDP|-
++notls-ca +tls|DoT sni=-|853
++tls-ca=...server.pem +https|DoH sni=-|443
++https +tls-ca=...server.pem|DoH sni=-|443
++https +tls|DoT sni=-|853
++tls-ca +nohttps|DoT sni=-|853
++tls-ca +http-plain|HTTP|80
++https +nohttps|TCP|53
++tls-ca +tcp|DoT sni=-|853
++tcp +tls-ca|DoT sni=-|853
++tls-ca +notcp|UDP|-
++notcp +tls-ca|UDP|-
++notcp +tls-ca +tls-hostname=h.test|UDP|-
++tls-hostname=h.test +notls-ca +https|DoH sni=h.test|443
+EOT
+"$DAG" -r @127.0.0.1 -p 53 +tls +tries=1 +time=1 +nohexdump x.test A 2>&1 | grep -q '127\.0\.0\.1#53' || fail "-p 53 +tls: the port that was given"
+[ "$FAILED" -eq 0 ] && echo "ok: the transport and the port of the options, in either order"
+
+# ---------------------------------------------------------------- 2. dig
+if "$DIG" -v 2>&1 | grep -q 'DiG 9\.20\.' && "$DIG" -r @127.0.0.1 -p 1 +https +tries=1 +time=1 x.test 2>&1 | grep -qv 'DoH support not enabled'; then
+    if perl tests/dag_tls_options_compare.pl "$DAG" "$DIG" "$W/server.pem" "$W/server.key" > "$W/cmp" 2>&1; then echo "ok: as $("$DIG" -v 2>&1): $(tail -1 "$W/cmp")"
+    else fail "differences from dig: $(head -20 "$W/cmp")"; fi
+else
+    echo "SKIP: no dig 9.20 with DNS over HTTPS: the options are not compared"
+fi
+
+# ---------------------------------------------------------------- 3. verified, wherever the options are written
+"$MOCK" --serve "$W" > "$W/mock.log" 2>&1 & MPID=$!
+kari_wait_log "$W/mock.log" '^port ' 10 || { cat "$W/mock.log"; echo "FAIL: dns_tls_mock did not start"; exit 1; }
+P=$(sed -n 's/^port //p' "$W/mock.log")
+Q="-p $P +time=10 +tries=1 +nohexdump"
+good() { grep -q 'status: NOERROR' "$W/out" && grep -q '^;; SERVER: .*(TLS)' "$W/out" && ! grep -q -i 'verification' "$W/err" || fail "$1: $(tail -4 "$W/out") $(cat "$W/err")"; }
+bad() { grep -q 'certificate verification for .* failed' "$W/err" && ! grep -q 'status: NOERROR' "$W/out" || fail "$1: $(tail -4 "$W/out") $(cat "$W/err")"; }
+# shellcheck disable=SC2086
+"$DAG" -r @127.0.0.1 $Q "$CA" $H www.example.test > "$W/out" 2> "$W/err"; good "$CA $H"
+# shellcheck disable=SC2086
+"$DAG" -r @127.0.0.1 $Q "+tls-ca=$W/other-ca.pem" $H www.example.test > "$W/out" 2> "$W/err"; bad "another CA"
+# shellcheck disable=SC2086
+"$DAG" -r @127.0.0.1 $Q $H www.example.test > "$W/out" 2> "$W/err"; bad "$H alone: the anchors of the system"
+# shellcheck disable=SC2086
+"$DAG" -r @127.0.0.1 $Q "$CA" +tls-hostname=other.example.test www.example.test > "$W/out" 2> "$W/err"; bad "another name"
+echo "@127.0.0.1 $CA $H www.example.test" > "$W/batch"
+# shellcheck disable=SC2086
+"$DAG" -r $Q -f "$W/batch" > "$W/out" 2> "$W/err"; good "dag -f"
+mkdir "$W/home"; echo "$CA $H" > "$W/home/.digrc"
+# shellcheck disable=SC2086
+HOME="$W/home" "$DAG" @127.0.0.1 $Q www.example.test > "$W/out" 2> "$W/err"; good "~/.digrc"
+# shellcheck disable=SC2086
+HOME="$W/home" "$DAG" @127.0.0.1 $Q +notls www.example.test +time=1 > "$W/out" 2> "$W/err"; grep -q 'TLS' "$W/out" && fail "+notls after the options of ~/.digrc: $(tail -4 "$W/out")"
+# shellcheck disable=SC2086
+"$DAG" -r @127.0.0.1 $Q "+tls-certfile=$W/server.pem" www.example.test > "$W/out" 2> "$W/err" && fail "a client certificate without its key: exit 0"
+grep -q 'both TLS client certificate and key file must be specified' "$W/err" || fail "a client certificate without its key: $(cat "$W/err")"
+# shellcheck disable=SC2086
+"$DAG" -r @127.0.0.1 $Q "+tls-certfile=$W/server.pem" "+tls-keyfile=$W/none.key" www.example.test > "$W/out" 2> "$W/err" && fail "a client key that is not there: exit 0"
+grep -q 'TLS context cannot be created' "$W/err" || fail "a client key that is not there: $(cat "$W/err")"
+echo "www.example.test A" > "$W/one"
+"$DAG" --replay "$W/one" --server1 "127.0.0.1:$P" "$CA" $H --timeout-ms 10000 > "$W/out" 2> "$W/err"
+grep -q 'Received: *1' "$W/out" && grep -q 'Transport: *tls' "$W/out" && [ ! -s "$W/err" ] || fail "--replay $CA: $(cat "$W/out" "$W/err")"
+"$DAG" --replay "$W/one" --server1 "127.0.0.1:$P" "+tls-ca=$W/other-ca.pem" $H --timeout-ms 10000 > "$W/out" 2> "$W/err"
+grep -q 'Received: *0' "$W/out" && grep -q 'verification for .* failed' "$W/err" || fail "--replay with another CA: $(cat "$W/out" "$W/err")"
+"$DAG" --replay "$W/one" --server1 "127.0.0.1:$P" --transport udp "$CA" --timeout-ms 200 > "$W/out" 2> "$W/err"
+grep -q '\[WARNING\] The queries to server 1 go over udp: +tls-ca' "$W/err" || fail "--replay --transport udp $CA: $(cat "$W/err")"
+kill "$MPID"; wait "$MPID" 2>/dev/null; MPID=""
+# (RFC 7858 3.1, IANA: ALPN "dot"; dag named none that OpenSSL took)
+sed -n 's/.*alpn_dot=\([0-9]*\) alpn_none=\([0-9]*\).*/\1 \2/p' "$W/mock.log" | awk '{ exit !($1 >= 4 && $2 == 0) }' || fail "the ALPN of +tls: $(tail -1 "$W/mock.log")"
+[ "$FAILED" -eq 0 ] && echo "ok: +tls-ca alone is a verified query over TLS, also in dag -f, ~/.digrc and --replay"
+
+[ "$FAILED" -eq 0 ] && echo "PASS: the TLS options of dag"
+exit "$FAILED"

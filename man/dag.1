@@ -1,4 +1,4 @@
-.TH DAG 1 "2026-12-23" "KariDNS" "KariDNS Manual"
+.TH DAG 1 "2026-12-24" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/dag.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 dag \- DNS Anomaly Generator, Protocol Inspector, and Multi-Server Verification
@@ -280,24 +280,37 @@ Set the TCP receive and send buffer sizes (\fBSO_RCVBUF\fR / \fBSO_SNDBUF\fR) of
 the query connection to \fBN\fR bytes before connecting. Implies \fB+tcp\fR.
 .TP 8
 \fB+[no]tls\fR
-Use \fBDNS over TLS (DoT)\fR (RFC 7858). When enabled, default destination port
-switches to 853.
+Use \fBDNS over TLS (DoT)\fR (RFC 7858), on port 853 unless \fB\-p\fR gives
+another.
+.RS 8
+.PP
+Every \fB+tls\-*\fR option below asks for a verified certificate and so means
+DoT by itself, \fB+tls\fR is not needed; with \fB+https\fR it is DNS over HTTPS,
+verified. The options go together as in \fBdig\fR 9.20: the last \fB+[no]tls\fR,
+\fB+[no]tls\-*\fR or \fB+https\fR decides between a stream and UDP, so
+\fB+tls\-ca +notls\fR and \fB+tls +notls\-ca\fR are plain UDP queries;
+\fB+notcp\fR before or after them is UDP too; \fB+tls\fR goes before
+\fB+https\fR. One difference: after \fB+http\-plain\fR a later \fB+https\fR is
+HTTPS in \fBdag\fR; \fBdig\fR keeps to plain HTTP.
+.RE
 .TP 8
 \fB+tls\-ca[=file]\fR
-Enable TLS server certificate verification. If a PEM \fBfile\fR is specified,
-certificate authorities are loaded from it; otherwise, the system default trust
-store is used. \fB+notls\-ca\fR disables certificate validation. The certificate
-must carry the name of the server (\fB+tls\-hostname\fR) or its address: with
-\fB+tls\fR in its subjectAltName (RFC 8310 \[u00A7]8.1; the Subject is not
-looked at), with \fB+https\fR the Common Name of the Subject counts when it has
-no DNS name there, both as in \fBdig\fR 9.20. Without \fB+tls\-hostname\fR the
-address of the server must be in the certificate; \fBdig\fR 9.20 compares
-neither a name nor the address then, so it accepts any certificate of a trusted
-CA.
+Verify the certificate of the TLS server (and use TLS: see \fB+tls\fR). If a PEM
+\fBfile\fR is specified, certificate authorities are loaded from it; otherwise,
+the system default trust store is used. \fB+notls\-ca\fR disables certificate
+validation. The certificate must carry the name of the server
+(\fB+tls\-hostname\fR) or its address: with \fB+tls\fR in its subjectAltName
+(RFC 8310 \[u00A7]8.1; the Subject is not looked at), with \fB+https\fR the
+Common Name of the Subject counts when it has no DNS name there, both as in
+\fBdig\fR 9.20. Without \fB+tls\-hostname\fR the address of the server must be
+in the certificate; \fBdig\fR 9.20 compares neither a name nor the address then,
+so it accepts any certificate of a trusted CA.
 .TP 8
 \fB+tls\-certfile=file\fR, \fB+tls\-keyfile=file\fR
 Set client certificate chain and private key in PEM format for mutual TLS (mTLS)
-authentication. Both options must be provided together.
+authentication. Both options must be provided together: with one of them, or
+with a file that cannot be used, no query is sent, as in \fBdig\fR (exit status
+9; \fBdig\fR ends with 0).
 .TP 8
 \fB+tls\-hostname=hostname\fR
 Specify the expected Server Name Indication (SNI) and hostname for TLS

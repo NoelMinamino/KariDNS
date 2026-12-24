@@ -1,4 +1,4 @@
-.TH DAG\-REPLAY 1 "2026-12-23" "KariDNS" "KariDNS Manual"
+.TH DAG\-REPLAY 1 "2026-12-24" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/dag_replay.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 dag\-replay \- High-Performance DNS Traffic Replay and Differential Testing
@@ -148,9 +148,12 @@ path and would change the comparison. Any other value is an error (exit status
 1).
 .TP 8
 \fB+tls\-ca\fR, \fB+tls\-ca=<file>\fR
-Verify the certificate of the \fBtls\fR / \fBdoh\fR servers against the system
-CA store (\fB+tls\-ca\fR) or the CA certificates in \fB<file>\fR, and check that
-it carries the server's name or address (RFC 8310 \[u00A7]8.1), as \fBdag
+Without a \fB\-\-transport\fR this option and \fB+tls\-hostname\fR mean
+\fBtls\fR (0.7.x: the queries went out over UDP, unverified); with another
+transport a warning says that there is nothing to verify. Verify the certificate
+of the \fBtls\fR / \fBdoh\fR servers against the system CA store
+(\fB+tls\-ca\fR) or the CA certificates in \fB<file>\fR, and check that it
+carries the server's name or address (RFC 8310 \[u00A7]8.1), as \fBdag
 +tls\-ca\fR does. A server whose certificate does not verify gets no answer
 counted (an error is printed once). \fB+notls\-ca\fR turns it off again. A
 \fB<file>\fR that cannot be loaded is an error (exit status 1).

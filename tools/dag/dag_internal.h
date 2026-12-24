@@ -368,15 +368,17 @@ typedef struct {
     int tcp_window;
 
     // TLS (DoT)
-    bool use_tls;
-    char *tls_ca_file;
-    bool tls_verify_default_store;
+    bool use_tls;               /* the query goes over DoT: made of the options by dag_resolve_transport() (dag.c) */
+    bool tls_mode;              /* +[no]tls */
+    bool tls_ca_set;            /* verify the certificate: +[no]tls-ca, and any other +tls-* option (dig 9.20 plus_tls_options()) */
+    char *tls_ca_file;          /* NULL or "": the anchors of the system */
     char *tls_certfile;
     char *tls_keyfile;
     char *tls_hostname;
 
     // DoH
-    bool use_doh;
+    bool use_doh;               /* the query goes over HTTP: dag_resolve_transport() */
+    bool https_mode;            /* +[no]https, +[no]http-plain and their kind */
     enum { DOH_POST, DOH_GET } doh_method;
     bool doh_tls;
     char *doh_path;
@@ -438,7 +440,9 @@ typedef struct {
 
 typedef struct query_spec_s {
     const char *server_arg;
-    int port;
+    int port;                   /* of -p (port_set), else the default of the transport: dag_resolve_transport() */
+    bool port_set;
+    bool tcp_mode, tcp_mode_set;   /* dig's lookup->tcp_mode: a stream, not UDP.  set: +[no]tcp was given, and the +[no]tls* and +https options leave it alone */
     const char *batch_file;
     bool use_tcp;
     bool force_udp;

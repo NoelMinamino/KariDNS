@@ -85,7 +85,7 @@ void dag_tls_ssl_peer(SSL *ssl, const char *raw_sni_host, bool verify, bool doh)
         SSL_set_tlsext_host_name(ssl, check_host);
     }
 
-    /* 証明書検証を行うモード(tls_ca_fileまたはtls_verify_default_store指定時)
+    /* 証明書検証を行うモード(tls_ca_fileまたはtls_ca_set)
        のみ、ホスト名検証パラメータを明示的に設定する */
     if (verify) {
         X509_VERIFY_PARAM *vpm = SSL_get0_param(ssl);

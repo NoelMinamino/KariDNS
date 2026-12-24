@@ -630,9 +630,14 @@ static struct { char *key; SSL_CTX *ctx; } g_tls_ctx[TLS_CTX_CACHE];
 static unsigned g_tls_ctx_next;
 
 static SSL_CTX *tls_ctx_for(const query_opts_t *qo) {
-    char *key = key_printf("%d|%s|%s|%s", qo->tls_verify_default_store ? 1 : 0, qo->tls_ca_file ? qo->tls_ca_file : "",
+    char *key = key_printf("%d|%s|%s|%s", qo->tls_ca_set ? 1 : 0, qo->tls_ca_file ? qo->tls_ca_file : "",
              qo->tls_certfile ? qo->tls_certfile : "", qo->tls_keyfile ? qo->tls_keyfile : "");
     if (!key) return NULL;
+    if (!qo->tls_certfile != !qo->tls_keyfile) {   /* (no query without the certificate that was asked for: dig 9.20, with its words) */
+        fprintf(stderr, ";; both TLS client certificate and key file must be specified a the same time\n");
+        free(key);
+        return NULL;
+    }
     for (int i = 0; i < TLS_CTX_CACHE; i++)
         if (g_tls_ctx[i].ctx && strcmp(g_tls_ctx[i].key, key) == 0) { free(key); return g_tls_ctx[i].ctx; }
     SSL_library_init();
@@ -640,10 +645,13 @@ static SSL_CTX *tls_ctx_for(const query_opts_t *qo) {
     OpenSSL_add_all_algorithms();
     SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
     if (!ctx) { free(key); return NULL; }
-    if (!dag_tls_ctx_verify(ctx, qo->tls_ca_file, qo->tls_verify_default_store)) { SSL_CTX_free(ctx); free(key); return NULL; }
-    if (qo->tls_certfile && qo->tls_keyfile) {
-        SSL_CTX_use_certificate_file(ctx, qo->tls_certfile, SSL_FILETYPE_PEM);
-        SSL_CTX_use_PrivateKey_file(ctx, qo->tls_keyfile, SSL_FILETYPE_PEM);
+    if (!dag_tls_ctx_verify(ctx, qo->tls_ca_set && qo->tls_ca_file && qo->tls_ca_file[0] ? qo->tls_ca_file : NULL, qo->tls_ca_set)) { SSL_CTX_free(ctx); free(key); return NULL; }
+    if (qo->tls_certfile && (SSL_CTX_use_certificate_chain_file(ctx, qo->tls_certfile) != 1 || SSL_CTX_use_PrivateKey_file(ctx, qo->tls_keyfile, SSL_FILETYPE_PEM) != 1)) {
+        fprintf(stderr, ";; TLS context cannot be created: the client certificate '%s' or its key '%s' cannot be used: %s\n", qo->tls_certfile, qo->tls_keyfile, ERR_reason_error_string(ERR_peek_last_error()));
+        ERR_clear_error();
+        SSL_CTX_free(ctx);
+        free(key);
+        return NULL;
     }
     unsigned slot = g_tls_ctx_next++ % TLS_CTX_CACHE;
     if (g_tls_ctx[slot].ctx) SSL_CTX_free(g_tls_ctx[slot].ctx);
@@ -656,7 +664,7 @@ static SSL_CTX *tls_ctx_for(const query_opts_t *qo) {
 static SSL *establish_tls(int tcp_sock, const query_opts_t *qo, const char *server, int port) {
     SSL_CTX *ctx = tls_ctx_for(qo);
     if (!ctx) return NULL;
-    if (!qo->tls_ca_file && !qo->tls_verify_default_store) {
+    if (!qo->tls_ca_set) {
         static bool warned_no_verify = false;
         if (!warned_no_verify) {
             fprintf(stderr,
@@ -671,12 +679,12 @@ static SSL *establish_tls(int tcp_sock, const query_opts_t *qo, const char *serv
 
     // RFC 7858 §3.1: DoT クライアントは ALPN "dot" を送信する (DoH時は除く)
     if (qo && !qo->use_doh) {
-        SSL_set_alpn_protos(ssl, (const unsigned char *)"\x03dot", 4);
+        SSL_set_alpn_protos(ssl, (const unsigned char *)"\x03" "dot", 4);
     }
-    dag_tls_ssl_peer(ssl, qo->tls_hostname ? qo->tls_hostname : server, qo->tls_ca_file || qo->tls_verify_default_store, qo->use_doh);
+    dag_tls_ssl_peer(ssl, qo->tls_hostname ? qo->tls_hostname : server, qo->tls_ca_set, qo->use_doh);
 
     if (SSL_connect(ssl) <= 0) {
-        if (qo->tls_ca_file || qo->tls_verify_default_store) {
+        if (qo->tls_ca_set) {
             long vres = SSL_get_verify_result(ssl);
             if (vres != X509_V_OK) {
                 fprintf(stderr, ";; TLS peer certificate verification for %s#%d failed: %s\n",
@@ -700,7 +708,7 @@ static SSL *establish_tls(int tcp_sock, const query_opts_t *qo, const char *serv
     }
 
     /* ハンドシェイク成功後も、検証結果を明示的に再確認する */
-    if ((qo->tls_ca_file || qo->tls_verify_default_store) &&
+    if (qo->tls_ca_set &&
         SSL_get_verify_result(ssl) != X509_V_OK) {
         fprintf(stderr, ";; TLS peer certificate verification for %s#%d failed: %s\n",
                 server, port, X509_verify_cert_error_string(SSL_get_verify_result(ssl)));
@@ -749,7 +757,7 @@ static char *key_printf(const char *fmt, ...) {
     return s;
 }
 static char *cache_key_fmt(const query_opts_t *qo, int kind) {
-    return key_printf("%d|%d|%d|%s|%s|%s|%s|%d|%d|%d|%s|%d|%s|%d", kind, qo ? qo->tls_verify_default_store : 0, qo ? qo->doh_tls : 0,
+    return key_printf("%d|%d|%d|%s|%s|%s|%s|%d|%d|%d|%s|%d|%s|%d", kind, qo ? qo->tls_ca_set : 0, qo ? qo->doh_tls : 0,
                       qo && qo->tls_ca_file ? qo->tls_ca_file : "", qo && qo->tls_certfile ? qo->tls_certfile : "",
                       qo && qo->tls_keyfile ? qo->tls_keyfile : "", qo && qo->tls_hostname ? qo->tls_hostname : "",
                       qo ? qo->use_proxy : 0, qo ? qo->proxy_use_local_cmd : 0, qo ? qo->proxy_family : 0,
@@ -792,6 +800,7 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
     }
 
     if (!ssl) {
+        if (!tls_ctx_for(qo)) return -1;   /* (nothing is sent when the CA file or the client certificate cannot be used) */
         sock = connect_tcp(server, port, qo, timeout_sec);
         if (sock < 0) return -1;
         set_socket_timeouts(sock, timeout_sec);
@@ -1019,6 +1028,7 @@ retry:
     http_len = 0;
 
     if (sock < 0) {
+        if (qo->doh_tls && !tls_ctx_for(qo)) return -1;
         sock = connect_tcp(server, port, qo, timeout_sec);
         if (sock < 0) return -1;
         set_socket_timeouts(sock, timeout_sec);

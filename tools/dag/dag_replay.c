@@ -1747,6 +1747,7 @@ static int run_replay_mode_args(int argc, char **argv) {
         } else if (strcmp(argv[idx], "+notls-ca") == 0) {
             opts.tls_default_store = false;
             opts.tls_ca_file = NULL;
+            opts.tls_hostname = NULL;
         } else if (strncmp(argv[idx], "+tls-hostname=", 14) == 0) {
             opts.tls_hostname = argv[idx] + 14;
         }
@@ -1769,6 +1770,16 @@ static int run_replay_mode_args(int argc, char **argv) {
         return 1;
     }
 
+    /* +tls-ca and +tls-hostname ask for a verified certificate, so they mean TLS here as they do for a query of dag (and of dig): the transport of the servers that were given none */
+    const bool tls_asked = opts.tls_default_store || opts.tls_ca_file || opts.tls_hostname;
+    if (tls_asked) {
+        opts.tls_default_store = true;
+        if (opts.tls_ca_file && !opts.tls_ca_file[0]) opts.tls_ca_file = NULL;   /* ("+tls-ca=": the anchors of the system) */
+        if (!opts.transport_explicit) {
+            snprintf(opts.transport, sizeof(opts.transport), "tls");
+            opts.transport_explicit = true;
+        }
+    }
     const char *tr_opts[3] = { opts.transport, opts.server1_transport, opts.server2_transport };
     bool need_tls = false;
     for (int i = 0; i < 3; i++) {
@@ -1779,6 +1790,13 @@ static int run_replay_mode_args(int argc, char **argv) {
         }
         replay_transport_t k = replay_transport_kind(tr_opts[i]);
         if (k == REPLAY_TR_TLS || k == REPLAY_TR_DOH) need_tls = true;
+    }
+    if (tls_asked) {   /* a transport that was asked for and has no certificate to verify */
+        const char *used[2] = { opts.server1_transport[0] ? opts.server1_transport : opts.transport, opts.server2_transport[0] ? opts.server2_transport : opts.transport };
+        for (int i = 0; i < (opts.has_server2 ? 2 : 1); i++) {
+            replay_transport_t k = replay_transport_kind(used[i]);
+            if (k != REPLAY_TR_TLS && k != REPLAY_TR_DOH) fprintf(stderr, "[WARNING] The queries to server %d go over %s: +tls-ca and +tls-hostname verify nothing there.\n", i + 1, used[i]);
+        }
     }
     if (need_tls && !replay_init_tls(&opts)) {
         fprintf(stderr, "[ERROR] Failed to initialize TLS\n");

@@ -4243,10 +4243,10 @@ KARIDNS_TOOL_FN void usage(const char *prog) {
         "  +[no]tcp                     Use TCP transport (+[no]vc)\n"
         "  +udp                         Force UDP transport (opposite of +tcp)\n"
         "  +[no]tls                     Use DNS-over-TLS (DoT) [default port: 853]\n"
-        "  +[no]tls-ca[=file]           Enable TLS certificate verification using system store or CA file\n"
-        "  +tls-certfile=file           Load client TLS certificate chain from file\n"
-        "  +tls-keyfile=file            Load client TLS private key from file\n"
-        "  +tls-hostname=host           Explicitly specify expected TLS Server Name Indication (SNI)\n"
+        "  +[no]tls-ca[=file]           Verify the server's certificate (system store or CA file); implies DoT, or with +https DoH\n"
+        "  +tls-certfile=file           Load client TLS certificate chain from file; implies +tls-ca, needs +tls-keyfile\n"
+        "  +tls-keyfile=file            Load client TLS private key from file; implies +tls-ca, needs +tls-certfile\n"
+        "  +tls-hostname=host           The name in the SNI and in the server's certificate; implies +tls-ca\n"
         "  +[no]https[=endpoint]        Use DNS-over-HTTPS (DoH) mode (+http) [default endpoint: /dns-query, port: 443]\n"
         "  +[no]https-get[=endpoint]    Use GET method instead of POST for DoH\n"
         "  +[no]https-post[=endpoint]   Use POST method for DoH\n"
@@ -5051,7 +5051,52 @@ static bool apply_plus_bool_opt(const char *arg, query_spec_t *spec) {
     return false;
 }
 
+/* The transport of a query, as dig 9.20 finds it (bin/dig/dig.c plus_tls_options() and plus_option(), dighost.c dig_lookup_is_tls(), start_tcp(), setup_lookup()): the options only
+ * set these states, and what they come to is decided from all of them:
+ *   tcp_mode     every +[no]tls, +[no]tls-ca, +[no]tls-certfile, +[no]tls-keyfile, +[no]tls-hostname sets or clears it, +https and its kind set it, unless +[no]tcp was given: so the
+ *                last of them decides between a stream and plain UDP ("+tls-ca +notls" and "+tls +notls-ca" are UDP queries)
+ *   tls_ca_set   every +tls-* option asks for a verified certificate, and that alone is DNS over TLS, unless +https is given
+ * Without a stream it is UDP; else TLS (also before +https, when +tls is given), HTTPS or plain HTTP, TCP. */
+static void tls_opt(query_spec_t *spec, bool on, bool verify) {
+    if (!spec->tcp_mode_set) spec->tcp_mode = on;
+    if (verify) spec->qo.tls_ca_set = true;
+}
+
+static void https_opt(query_spec_t *spec) {
+    if (!spec->tcp_mode_set) spec->tcp_mode = true;
+    spec->qo.https_mode = true;
+}
+
+static void tcp_opt(query_spec_t *spec, bool on) {
+    spec->tcp_mode = on;
+    spec->tcp_mode_set = true;
+}
+
+static void set_str(char **s, const char *v) {
+    free(*s);
+    *s = v ? strdup(v) : NULL;
+}
+
+void dag_resolve_transport(query_spec_t *spec) {
+    query_opts_t *qo = &spec->qo;
+    uint16_t t = 0;
+    /* a zone transfer goes over a stream (dig: the type sets tcp_mode), not when UDP was asked for */
+    const bool xfr = spec->qtype_s && !spec->force_udp && (strncasecmp(spec->qtype_s, "IXFR", 4) == 0 || (resolve_qtype(spec->qtype_s, &t) && (t == 251 || t == 252)));
+    const bool stream = spec->tcp_mode || xfr, tls = qo->tls_mode || (qo->tls_ca_set && !qo->https_mode);
+    qo->use_tls = stream && tls;
+    qo->use_doh = stream && !tls && qo->https_mode;
+    spec->use_tcp = qo->use_tcp = spec->tcp_mode && (spec->tcp_mode_set || !(qo->use_tls || qo->use_doh));   /* (with TLS and HTTP it says that +tcp was given) */
+    if (!spec->port_set) spec->port = qo->use_tls ? 853 : qo->use_doh ? (qo->doh_tls ? 443 : 80) : 53;
+}
+
+static int parse_query_arg(int argc, char **argv, int i, query_spec_t *spec);
 KARIDNS_TOOL_FN int parse_query_arg_token(int argc, char **argv, int i, query_spec_t *spec) {
+    int n = parse_query_arg(argc, argv, i, spec);
+    dag_resolve_transport(spec);
+    return n;
+}
+
+static int parse_query_arg(int argc, char **argv, int i, query_spec_t *spec) {
     const char *arg = argv[i];
 
     if (strcmp(arg, "+cmd") == 0) {
@@ -5140,7 +5185,7 @@ KARIDNS_TOOL_FN int parse_query_arg_token(int argc, char **argv, int i, query_sp
     if (strcmp(arg, "-p") == 0 && i + 1 < argc) {
         char *endptr;
         long pval = strtol(argv[i + 1], &endptr, 10);
-        if (*endptr == '\0' && pval > 0 && pval <= 65535) spec->port = (int)pval;
+        if (*endptr == '\0' && pval > 0 && pval <= 65535) { spec->port = (int)pval; spec->port_set = true; }
         return 2;
     }
     if (strcmp(arg, "-4") == 0) {
@@ -5363,14 +5408,14 @@ KARIDNS_TOOL_FN int parse_query_arg_token(int argc, char **argv, int i, query_sp
     if (arg[0] == '-' || arg[0] == '+') {
         if (apply_plus_bool_opt(arg, spec)) return 1;
         if (strcmp(arg, "+tcp") == 0 || strcmp(arg, "--tcp") == 0 || strcmp(arg, "+vc") == 0) {
-            spec->use_tcp = true; spec->qo.use_tcp = true;
+            tcp_opt(spec, true);
             spec->force_udp = false;
         } else if (strcmp(arg, "+novc") == 0 || strcmp(arg, "+notcp") == 0) {
-            spec->use_tcp = false; spec->qo.use_tcp = false;
+            tcp_opt(spec, false);
             spec->force_udp = true;
         } else if (strcmp(arg, "+udp") == 0) {
             spec->force_udp = true;
-            spec->use_tcp = false; spec->qo.use_tcp = false;
+            tcp_opt(spec, false);
         } else if (strcmp(arg, "+allcompare") == 0) {
             g_want_allcompare = true;
         } else if (strcmp(arg, "+noall") == 0) {
@@ -5584,77 +5629,72 @@ KARIDNS_TOOL_FN int parse_query_arg_token(int argc, char **argv, int i, query_sp
         } else if (strcmp(arg, "+noproxy-plain") == 0) {
             spec->qo.use_proxy = false;
         } else if (strcmp(arg, "+tls") == 0) {
-            spec->qo.use_tls = true; if (spec->port == 53) spec->port = 853;
+            tls_opt(spec, true, false); spec->qo.tls_mode = true;
         } else if (strcmp(arg, "+notls") == 0) {
-            spec->qo.use_tls = false; if (spec->port == 853) spec->port = 53;
+            tls_opt(spec, false, false); spec->qo.tls_mode = false;
         } else if (strncmp(arg, "+tls-ca=", 8) == 0) {
-            if (spec->qo.tls_ca_file) free(spec->qo.tls_ca_file);
-            spec->qo.tls_ca_file = strdup(arg + 8);
+            tls_opt(spec, true, true); set_str(&spec->qo.tls_ca_file, arg + 8);
         } else if (strcmp(arg, "+tls-ca") == 0) {
-            spec->qo.tls_verify_default_store = true;
+            tls_opt(spec, true, true);   /* (a file that was given before stays, as in dig) */
         } else if (strcmp(arg, "+notls-ca") == 0) {
-            spec->qo.tls_verify_default_store = false;
+            tls_opt(spec, false, false); spec->qo.tls_ca_set = false;
         } else if (strncmp(arg, "+tls-certfile=", 14) == 0) {
-            if (spec->qo.tls_certfile) free(spec->qo.tls_certfile);
-            spec->qo.tls_certfile = strdup(arg + 14);
+            tls_opt(spec, true, true); set_str(&spec->qo.tls_certfile, arg + 14);
         } else if (strncmp(arg, "+tls-keyfile=", 13) == 0) {
-            if (spec->qo.tls_keyfile) free(spec->qo.tls_keyfile);
-            spec->qo.tls_keyfile = strdup(arg + 13);
+            tls_opt(spec, true, true); set_str(&spec->qo.tls_keyfile, arg + 13);
         } else if (strncmp(arg, "+tls-hostname=", 14) == 0) {
-            if (spec->qo.tls_hostname) free(spec->qo.tls_hostname);
-            spec->qo.tls_hostname = strdup(arg + 14);
+            tls_opt(spec, true, true); set_str(&spec->qo.tls_hostname, arg + 14);
         } else if (strcmp(arg, "+notls-certfile") == 0) {
-            free(spec->qo.tls_certfile); spec->qo.tls_certfile = NULL;
+            tls_opt(spec, false, false); set_str(&spec->qo.tls_certfile, NULL);
         } else if (strcmp(arg, "+notls-keyfile") == 0) {
-            free(spec->qo.tls_keyfile); spec->qo.tls_keyfile = NULL;
+            tls_opt(spec, false, false); set_str(&spec->qo.tls_keyfile, NULL);
         } else if (strcmp(arg, "+notls-hostname") == 0) {
-            free(spec->qo.tls_hostname); spec->qo.tls_hostname = NULL;
+            tls_opt(spec, false, false); set_str(&spec->qo.tls_hostname, NULL);
         } else if (strncmp(arg, "+https=", 7) == 0 || strncmp(arg, "+http=", 6) == 0) {
             /* +http is dig 9.20's abbreviation of +https (TLS); plain HTTP is +http-plain */
             const char *val = (arg[5] == 's') ? (arg + 7) : (arg + 6);
             if (spec->qo.doh_path) free(spec->qo.doh_path);
-            spec->qo.use_doh = true; spec->qo.doh_method = DOH_POST; spec->qo.doh_tls = true; spec->qo.doh_path = strdup(val); if (spec->port == 53) spec->port = 443;
+            https_opt(spec); spec->qo.doh_method = DOH_POST; spec->qo.doh_tls = true; spec->qo.doh_path = strdup(val);
         } else if (strcmp(arg, "+https") == 0 || strcmp(arg, "+http") == 0) {
             if (spec->qo.doh_path) free(spec->qo.doh_path);
-            spec->qo.use_doh = true; spec->qo.doh_method = DOH_POST; spec->qo.doh_tls = true; spec->qo.doh_path = strdup("/dns-query"); if (spec->port == 53) spec->port = 443;
+            https_opt(spec); spec->qo.doh_method = DOH_POST; spec->qo.doh_tls = true; spec->qo.doh_path = strdup("/dns-query");
         } else if (strncmp(arg, "+https-get=", 11) == 0) {
             if (spec->qo.doh_path) free(spec->qo.doh_path);
-            spec->qo.use_doh = true; spec->qo.doh_method = DOH_GET; spec->qo.doh_tls = true; spec->qo.doh_path = strdup(arg + 11); if (spec->port == 53) spec->port = 443;
+            https_opt(spec); spec->qo.doh_method = DOH_GET; spec->qo.doh_tls = true; spec->qo.doh_path = strdup(arg + 11);
         } else if (strcmp(arg, "+https-get") == 0) {
             if (spec->qo.doh_path) free(spec->qo.doh_path);
-            spec->qo.use_doh = true; spec->qo.doh_method = DOH_GET; spec->qo.doh_tls = true; spec->qo.doh_path = strdup("/dns-query"); if (spec->port == 53) spec->port = 443;
+            https_opt(spec); spec->qo.doh_method = DOH_GET; spec->qo.doh_tls = true; spec->qo.doh_path = strdup("/dns-query");
         } else if (strncmp(arg, "+https-post=", 12) == 0) {
             if (spec->qo.doh_path) free(spec->qo.doh_path);
-            spec->qo.use_doh = true; spec->qo.doh_method = DOH_POST; spec->qo.doh_tls = true; spec->qo.doh_path = strdup(arg + 12); if (spec->port == 53) spec->port = 443;
+            https_opt(spec); spec->qo.doh_method = DOH_POST; spec->qo.doh_tls = true; spec->qo.doh_path = strdup(arg + 12);
         } else if (strcmp(arg, "+https-post") == 0) {
             if (spec->qo.doh_path) free(spec->qo.doh_path);
-            spec->qo.use_doh = true; spec->qo.doh_method = DOH_POST; spec->qo.doh_tls = true; spec->qo.doh_path = strdup("/dns-query"); if (spec->port == 53) spec->port = 443;
+            https_opt(spec); spec->qo.doh_method = DOH_POST; spec->qo.doh_tls = true; spec->qo.doh_path = strdup("/dns-query");
         } else if (strncmp(arg, "+http-plain=", 12) == 0) {
             const char *val = arg + 12;
             if (spec->qo.doh_path) free(spec->qo.doh_path);
-            spec->qo.use_doh = true; spec->qo.doh_method = DOH_POST; spec->qo.doh_tls = false; spec->qo.doh_path = strdup(val); if (spec->port == 53) spec->port = 80;
+            https_opt(spec); spec->qo.doh_method = DOH_POST; spec->qo.doh_tls = false; spec->qo.doh_path = strdup(val);
         } else if (strcmp(arg, "+http-plain") == 0) {
             if (spec->qo.doh_path) free(spec->qo.doh_path);
-            spec->qo.use_doh = true; spec->qo.doh_method = DOH_POST; spec->qo.doh_tls = false; spec->qo.doh_path = strdup("/dns-query"); if (spec->port == 53) spec->port = 80;
+            https_opt(spec); spec->qo.doh_method = DOH_POST; spec->qo.doh_tls = false; spec->qo.doh_path = strdup("/dns-query");
         } else if (strncmp(arg, "+http-plain-get=", 16) == 0 || strncmp(arg, "+http-get=", 10) == 0) {
             const char *val = (strncmp(arg, "+http-plain-get=", 16) == 0) ? (arg + 16) : (arg + 10);
             if (spec->qo.doh_path) free(spec->qo.doh_path);
-            spec->qo.use_doh = true; spec->qo.doh_method = DOH_GET; spec->qo.doh_tls = false; spec->qo.doh_path = strdup(val); if (spec->port == 53) spec->port = 80;
+            https_opt(spec); spec->qo.doh_method = DOH_GET; spec->qo.doh_tls = false; spec->qo.doh_path = strdup(val);
         } else if (strcmp(arg, "+http-plain-get") == 0 || strcmp(arg, "+http-get") == 0) {
             if (spec->qo.doh_path) free(spec->qo.doh_path);
-            spec->qo.use_doh = true; spec->qo.doh_method = DOH_GET; spec->qo.doh_tls = false; spec->qo.doh_path = strdup("/dns-query"); if (spec->port == 53) spec->port = 80;
+            https_opt(spec); spec->qo.doh_method = DOH_GET; spec->qo.doh_tls = false; spec->qo.doh_path = strdup("/dns-query");
         } else if (strncmp(arg, "+http-plain-post=", 17) == 0 || strncmp(arg, "+http-post=", 11) == 0) {
             const char *val = (strncmp(arg, "+http-plain-post=", 17) == 0) ? (arg + 17) : (arg + 11);
             if (spec->qo.doh_path) free(spec->qo.doh_path);
-            spec->qo.use_doh = true; spec->qo.doh_method = DOH_POST; spec->qo.doh_tls = false; spec->qo.doh_path = strdup(val); if (spec->port == 53) spec->port = 80;
+            https_opt(spec); spec->qo.doh_method = DOH_POST; spec->qo.doh_tls = false; spec->qo.doh_path = strdup(val);
         } else if (strcmp(arg, "+http-plain-post") == 0 || strcmp(arg, "+http-post") == 0) {
             if (spec->qo.doh_path) free(spec->qo.doh_path);
-            spec->qo.use_doh = true; spec->qo.doh_method = DOH_POST; spec->qo.doh_tls = false; spec->qo.doh_path = strdup("/dns-query"); if (spec->port == 53) spec->port = 80;
+            https_opt(spec); spec->qo.doh_method = DOH_POST; spec->qo.doh_tls = false; spec->qo.doh_path = strdup("/dns-query");
         } else if (strcmp(arg, "+nohttps") == 0 || strcmp(arg, "+nohttp-plain") == 0 || strcmp(arg, "+nohttp") == 0 ||
                    strcmp(arg, "+nohttps-get") == 0 || strcmp(arg, "+nohttps-post") == 0 ||
                    strcmp(arg, "+nohttp-plain-get") == 0 || strcmp(arg, "+nohttp-plain-post") == 0) {
-            spec->qo.use_doh = false;
-            if (spec->port == 443 || spec->port == 80) spec->port = 53;
+            spec->qo.https_mode = false;   /* (tcp_mode stays, as in dig: "+https +nohttps" is a query over TCP) */
         } else if (strcmp(arg, "+nohexdump") == 0) {
             spec->no_hexdump_query = true;
             spec->no_hexdump_response = true;
@@ -5703,10 +5743,10 @@ KARIDNS_TOOL_FN int parse_query_arg_token(int argc, char **argv, int i, query_sp
         } else if (strcmp(arg, "+nozflag") == 0) {
             spec->zflag = false; spec->qo.z_flag = false;
         } else if (strncmp(arg, "+tcp-mss=", 9) == 0) {
-            spec->use_tcp = true; spec->qo.use_tcp = true;
+            tcp_opt(spec, true);
             spec->qo.tcp_mss = atoi(arg + 9);
         } else if (strncmp(arg, "+tcp-window=", 12) == 0) {
-            spec->use_tcp = true; spec->qo.use_tcp = true;
+            tcp_opt(spec, true);
             spec->qo.tcp_window = atoi(arg + 12);
         } else if (strncmp(arg, "+timeout=", 9) == 0 || strncmp(arg, "+time=", 6) == 0) {
             const char *val = (arg[5] == '=') ? arg + 6 : arg + 9;
@@ -6033,6 +6073,7 @@ void dag_hex_query_opts(query_opts_t *qo, const char *hex_payload) {
 }
 
 int execute_query_spec(query_spec_t *spec) {
+    dag_resolve_transport(spec);
     dag_apply_dig_defaults(&spec->qo);
     /* RFC 2136 §2.2: in an UPDATE header everything between Opcode and RCODE (the bits of AA/TC/RD/
      * RA/Z/AD/CD in a query) is "Z: reserved, should be zero" (nsupdate sends them clear). The query
