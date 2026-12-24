@@ -7,7 +7,7 @@
  *   manager     -> karidns-tls   tls_ctx_msg_t with 2 or 3 descriptors (certificate, key, CA file; read only): one TLS profile, for the listeners in
  *                                `listeners`; at every start and at every reload.  A message of type TLS_MSG_COMMIT ends the set (`seq`, `refused`).
  *   Backend     -> manager       a uint32_t: the number of the reload it asks for (tls_shm_t.set_seq says when it is done).
- * Both are SOCK_DGRAM pairs: on FreeBSD 15 a recvmsg() on a SOCK_SEQPACKET socket returns octets of the next record too.
+ * The first is a SOCK_DGRAM pair (on FreeBSD 15 a recvmsg() on a SOCK_SEQPACKET socket returns octets of the next record too), one way; the second a pipe: a socket could carry a descriptor.
  * The counters are a page of shared memory made by the manager, which karidns-tls can write as a whole: they are hints, and nothing of the server depends on their values.
  */
 
@@ -16,6 +16,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* The number of everything the two programs exchange: the definitions between `layout: begin` and `layout: end` here, in tls_ring.h and in dns_tls_sup.c (the descriptors and arguments that
+ * karidns-tls is started with).  The manager is to say it in the arguments of the link, and a karidns-tls that was built for another one to end at once: a package upgrade under a running server
+ * would otherwise pair two layouts at the next restart of karidns-tls.  A change of any of them after a release needs a new number (tests/check_tls_layout.pl), and so does a
+ * change of what one side takes for a violation of the other: that is nowhere in these definitions, and no lint sees it */
+#define TLS_LAYOUT 1u
+
+/* layout: begin */
 #define TLS_MSG_MAGIC 0x4b544c31u          /* "KTL1" */
 #define TLS_MSG_LISTENERS_MAX 32           /* the bits of `listeners`; KARIDNS_TLS_LISTEN_MAX */
 
@@ -33,6 +40,15 @@ typedef struct {
   uint32_t refused;                        /* TLS_MSG_COMMIT: how many profiles of the set the manager could not even open */
   uint32_t idle_ms;                        /* TLS_MSG_COMMIT: tls-idle-timeout, the value the Backend tells the clients (RFC 7828 3.3.2) */
 } tls_ctx_msg_t;
+
+/* Backend -> karidns-tls: a connection, with its socket as the one descriptor (SOCK_DGRAM, one way) */
+#define TLS_OPEN_MAGIC 0x4b544f31u         /* "KTO1" */
+typedef struct {
+  uint32_t magic;
+  uint32_t slot, listener;
+  uint32_t zero;
+  uint64_t gen;                            /* larger than every one before it, whatever the slot */
+} tls_open_msg_t;
 
 typedef struct {
   _Atomic uint32_t active;                 /* connections open now, handshakes included */
@@ -52,6 +68,7 @@ typedef struct {
   _Atomic uint64_t channel_full;           /* connections closed because karidns-tls did not take them in time */
   _Atomic uint64_t updates_refused;        /* dynamic updates answered with SERVFAIL: too many waited */
 } tls_shm_t;
+/* layout: end */
 
 /* Receives one datagram of exactly `len` octets with at most maxfd descriptors, without waiting.  >= 0: the number of descriptors in fds (close-on-exec);
  * -1: nothing there or the socket failed (errno); -2: a datagram of another shape (an empty one too), dropped with its descriptors */

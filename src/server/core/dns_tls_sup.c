@@ -308,6 +308,7 @@ static bool h_prepare(child_group_t *g, child_start_t *st, char *err, size_t err
   cap_rights_init(&in, CAP_READ, CAP_EVENT);
   cap_rights_init(&map, CAP_MMAP_RW);
   cap_rights_init(&out, CAP_WRITE);
+  /* layout: begin */
   child_fd(st, s->ctl_theirs, &in);
   child_fd(st, s->shm_fd, &map);
   st->log_rights = &out;
@@ -315,6 +316,7 @@ static bool h_prepare(child_group_t *g, child_start_t *st, char *err, size_t err
   child_arg(st, "server");
   child_arg(st, "--max-clients");
   child_arg(st, "%u", s->max_clients);
+  /* layout: end */
   return true;
 }
 

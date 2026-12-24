@@ -1,0 +1,128 @@
+#ifndef TLS_CONN_H
+#define TLS_CONN_H
+
+/*
+ * tls_conn.h - the connections of karidns-tls, without their sockets and without TLS (0.8 A3): what is said to the Backend over the link and when, the octets that wait for the Backend and
+ * for the clients, and every deadline.  The caller owns the sockets and the TLS state: it tells what came (tls_front_received(), _ready(), _end(), _fail()), takes what is to go out
+ * (tls_front_out(), _sent()), and serves the connections that tls_front_next() names: writes, reads, or closes one that is over.  No system call and no clock here: every time is an argument, in milliseconds that never go back.
+ *
+ *   FREE --open--> HANDSHAKE (10 s) --ready--> UP
+ *   UP    --the client has ended its side--> DRAIN      messages that are here are still sent to the Backend, answers still go out
+ *   UP, DRAIN --CLOSE--> LAST                           no more queries; what is queued goes out, 10 s in all
+ *   any   --over--> GONE --its socket is closed, CLOSED is in the ring--> FREE
+ * Every opening gets exactly one CLOSED, whatever goes wrong; it waits for room in the ring, and the place is not given away before.
+ *
+ * What the Backend sends is hostile as well (an attacker there must not get the TLS keys): everything is checked, and tls_front_answers() says when the link is broken.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "tls_msg.h"
+#include "tls_ring.h"
+
+#define TLS_STALL_MS 30000                 /* octets wait for the client, and it takes none */
+
+/* All octets that wait, in either direction, lie in chunks of one pool */
+#define TLS_CHUNK 1024u
+#define TLS_POOL_CHUNKS 16384u             /* 16 MB */
+#define TLS_GATES (8u * 1024 * 1024)       /* the gates of all connections together */
+#define TLS_GATE_MAX (64u * 1024)
+#define TLS_GATE_MIN (4u * 1024)
+typedef struct {
+  uint32_t next;                           /* the chunk behind this one, index + 1; 0: none */
+  uint16_t from, to;
+  uint8_t data[TLS_CHUNK - 8];
+} tls_chunk_t;
+_Static_assert(sizeof(tls_chunk_t) == TLS_CHUNK, "a chunk");
+typedef struct {
+  tls_chunk_t *c;                          /* never cleared: a page is touched when its chunk is used first */
+  uint32_t n, fresh, free, used;           /* the chunks; the first that was never used; the list of the others; taken now */
+} tls_pool_t;
+typedef struct { uint32_t head, tail, octets; } tls_queue_t;
+
+typedef enum { TLS_C_FREE = 0, TLS_C_HANDSHAKE, TLS_C_UP, TLS_C_DRAIN, TLS_C_LAST, TLS_C_GONE } tls_cstate_t;
+
+typedef struct tls_conn {
+  uint8_t state;                           /* tls_cstate_t */
+  uint8_t why;                             /* tls_why_t, from GONE on */
+  bool clean;                              /* GONE: close_notify goes out before the close */
+  bool sock_closed;                        /* GONE: the caller has closed the socket: CLOSED may go */
+  bool say_ready;                          /* READY is not in the ring yet */
+  uint8_t nopen;
+  uint8_t version_minor, flags;            /* of READY */
+  uint32_t set;
+  uint32_t slot, listener;
+  uint64_t gen;                            /* 0: none was ever opened here */
+  uint32_t next_qid, open_qid[TLS_OPEN_MAX];
+  tls_queue_t in, out;                     /* [length][message]... from the client, and for it */
+  uint32_t in_need;                        /* octets of the message at the front of `in` with its length (0: its length is not here yet) */
+  int64_t deadline;                        /* HANDSHAKE, LAST */
+  int64_t idle_from;                       /* the last complete message, or the last octet of the last answer */
+  int64_t progress;                        /* the client took something, or `out` was empty before */
+  int64_t over_from;                       /* over its gate since; -1: it is not */
+  /* (from here on kept when the place is used again) */
+  bool in_send, in_serve;                  /* on f->send, f->serve */
+  struct tls_conn *next_send, *next_serve;
+} tls_conn_t;
+typedef struct { tls_conn_t *head, *tail; } tls_list_t;
+
+typedef struct {
+  tls_ring_t q, a;
+  tls_conn_t *conn;
+  uint32_t nconn;
+  uint32_t nlisten;
+  uint32_t up;                             /* connections in UP, DRAIN and LAST: they share the gates */
+  uint64_t last_gen;
+  int64_t idle_ms;
+  tls_pool_t pool;
+  tls_list_t send;                         /* those that have something for the Backend, in turn */
+  tls_list_t serve;                        /* those that the caller has to look at */
+  uint32_t blocked;                        /* the first of them needs that many octets of room in the Q ring; 0: not known, tls_front_queries() has to look */
+  tls_shm_t *stats;
+  tls_broken_t broken;                     /* why the Backend's side of the link cannot be trusted any more */
+} tls_front_t;
+
+/* conn[nconn] zeroed, chunk[nchunk] untouched memory.  mem: the link */
+void tls_front_init(tls_front_t *f, tls_link_mem_t *mem, tls_conn_t *conn, uint32_t nconn, uint32_t nlisten, tls_chunk_t *chunk, uint32_t nchunk, uint32_t idle_ms, tls_shm_t *stats);
+
+/* A datagram of the channel.  taken: its descriptor is here and the caller has what it needs for it.  The connection (GONE at once when it was not taken), or NULL: f->broken */
+tls_conn_t *tls_front_open(tls_front_t *f, const tls_open_msg_t *m, bool taken, int64_t now);
+/* The handshake is done.  version: 0x0303 or 0x0304 */
+void tls_front_ready(tls_front_t *f, tls_conn_t *c, uint16_t version, uint8_t flags, uint32_t set, int64_t now);
+
+/* May more be read from the client?  Not while a whole message waits: then the client waits as well, and TCP holds it back.  (Its end is seen when that message is gone) */
+static inline bool tls_front_whole(const tls_conn_t *c) { return c->in_need != 0 && c->in.octets >= c->in_need; }
+static inline bool tls_front_reads(const tls_conn_t *c) { return c->state == TLS_C_UP && !tls_front_whole(c); }
+/* Octets of the client, decrypted (what one read gave).  false: the connection is over now, there was no memory */
+bool tls_front_received(tls_front_t *f, tls_conn_t *c, const uint8_t *p, size_t n, int64_t now);
+/* The client sends no more.  discard: RFC 5246 7.2.1 (a close_notify of TLS 1.2): what is queued is not sent.  Else (TLS 1.3, a FIN) the answers that are due still go out */
+void tls_front_end(tls_front_t *f, tls_conn_t *c, bool discard, int64_t now);
+/* Reset, a TLS error, no handshake: the connection is over */
+void tls_front_fail(tls_front_t *f, tls_conn_t *c, tls_why_t why);
+
+/* What is to go out next, in one piece (its length, 0: nothing), and how much of it went */
+size_t tls_front_out(const tls_front_t *f, const tls_conn_t *c, const uint8_t **p);      /* (at most a chunk: several are worth one TLS record, see tls_front_gather()) */
+size_t tls_front_gather(const tls_front_t *f, const tls_conn_t *c, uint8_t *buf, size_t cap);
+void tls_front_sent(tls_front_t *f, tls_conn_t *c, size_t n, int64_t now);
+
+/* The caller has to close this one's socket, after a close_notify when c->clean says so, and then says it */
+static inline bool tls_front_over(const tls_conn_t *c) { return c->state == TLS_C_GONE && !c->sock_closed; }
+void tls_front_closed(tls_front_t *f, tls_conn_t *c);
+
+/* The next connection that has something to send, may read again, or is over: whatever call made it so, also one about another connection (memory ran out).  Each is named once until it is named
+ * again; one that needs nothing any more can be among them.  NULL: no more */
+tls_conn_t *tls_front_next(tls_front_t *f);
+
+/* Takes up to max frames from the A ring; buf: TLS_FRAME_MAX octets.  How many, or -1: f->broken */
+int tls_front_answers(tls_front_t *f, int max, uint8_t *buf, int64_t now);
+/* Puts what there is into the Q ring, one frame of each connection in turn.  How many frames, or -1: f->broken */
+int tls_front_queries(tls_front_t *f);
+/* Something to do for the link (tls_sleep()): answers are there, or room for what waits */
+bool tls_front_work(void *f);
+uint32_t tls_front_wants(const tls_front_t *f);      /* TLS_WANT_* */
+
+/* The deadlines: connections that ran out of time are over.  The time of the next one, -1: none */
+int64_t tls_front_tick(tls_front_t *f, int64_t now);
+
+#endif /* TLS_CONN_H */

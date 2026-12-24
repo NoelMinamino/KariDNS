@@ -1232,12 +1232,13 @@ sweep-tests: coverage_sweep_test coverage_sweep_dag_test coverage_sweep_net_test
 
 .PHONY: check-layers check-lists
 # 0.8 R3: the layer rule of the includes (src/lib < config < zone < db < zoneio < server; src/ctl beside them) and the paths of src/SIBLINGS; what the
-# control channel code may not call (docs/kdctl1-spec.md 6.7); the calls that make a descriptor in the program that the Backend is part of (it makes no I/O of its own); under a second, perl only
+# control channel code may not call (docs/kdctl1-spec.md 6.7); the calls that make a descriptor in the program that the Backend is part of (it makes no I/O of its own); the number of what karidns and karidns-tls exchange; under a second, perl only
 check-layers: check-lists
 	perl tests/check_layer_includes.pl
 	perl tests/check_siblings.pl --check-paths
 	perl tests/check_ctl_crypto_lint.pl
 	perl tests/check_backend_io.pl
+	perl tests/check_tls_layout.pl
 
 # 0.8: the hand-written lists of this file agree (a unit test is in every list it belongs to, no name twice, no missing source)
 check-lists:
