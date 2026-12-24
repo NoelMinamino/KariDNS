@@ -7268,6 +7268,26 @@ static void zone_stall_check(ing_t *g) {
   }
 }
 
+/* The time limits (zone_stall_check(), fetch_expire()) judge the silence of the loader by what was read of it.  After a pass that held this thread for long (the commit of a batch waits for the disk) the answers of
+ * that time are still in the sockets: the loader was taken for silent, its stream closed or its database said to be unreadable.  So the streams are read once more before that; of a loader that does stand still
+ * nothing is there, and it is found in the same pass.  A stream that is paused is left as it is (the limits know that: zone_stalled()). */
+#define ING_LOOK_NS 250000000LL
+#ifdef KARIDNS_UNIT_TEST
+void (*_Atomic db_ingest_test_turn_hook)(void);            /* called by the ingest thread in every pass, after the events and before the time limits (a test holds it there) */
+#endif
+static void streams_look(ing_t *g, int64_t t_wake) {
+  if (dns_mono_ns() - t_wake < ING_LOOK_NS) return;
+  if (g->stream_fd >= 0 && g->cur && !g->read_off && !g->held_valid && !g->sresume) {
+    on_stream_readable(g);
+    if (g->need_cleanup) cleanup_stream_state(g);
+  }
+  if (g->fetch_fd >= 0 && (g->fcur || g->nfreq > 0)) {     /* (last: what the other stream brought may have taken long) */
+    on_fetch_readable(g);
+    if (g->need_cleanup) cleanup_stream_state(g);
+  }
+  wake_flush(g);
+}
+
 /* 0.7 first-fill latency (W1): the bound of the store's journal (4 x its limit) at the end of a pass of the loop.  It used to be one wait for the checkpoint (seconds on ZFS during a first fill),
  * with no request of a query made meanwhile: the lookups and the fetches of the queries waited behind the fill's writes.  Now the wait is cut into ING_JW_SLICE_MS slices, and between them the
  * thread makes the requests of queries (fetch_issue() with qonly: the workers' rings, the wait queue, the lookup queue; no body of the fill, no warm-up), sends them and wakes the workers.
@@ -7477,6 +7497,11 @@ static void *ingest_thread(void *arg) {
     if (g->sresume && !ran_s && g->stream_fd >= 0) on_stream_readable(g);        /* (what the last pass left, when no event of the stream came) */
     if (g->fresume && !ran_f && g->fetch_fd >= 0) on_fetch_readable(g);
     if (g->inv_active) pump_inventory(g);
+#ifdef KARIDNS_UNIT_TEST
+    void (*th)(void) = atomic_load_explicit(&db_ingest_test_turn_hook, memory_order_acquire);
+    if (th) th();
+#endif
+    streams_look(g, t_wake);
     zone_stall_check(g);
     if (g->need_cleanup) cleanup_stream_state(g);
     again_run(g);

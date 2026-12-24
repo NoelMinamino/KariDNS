@@ -132,6 +132,7 @@ static int64_t g_pace_until[PACE_N] = { INT64_MAX, INT64_MAX };        /* (the k
 static int64_t g_pace_op[PACE_OPS];                                    /* when the operations of the disk that are on their way began (0: none); the oldest one counts: small writes go on beside an fsync() that hangs */
 static int g_pace_wait;                                                /* the thread of the test waits for an answer of the ingest thread */
 static int g_pace_hold, g_pace_held;                                   /* asked for; what the last step was made with */
+static int64_t g_pace_jump;                                            /* the clock goes on by this at the next step (pace_jump()) */
 static int64_t g_pace_lost_ns, g_pace_ing_ns;                          /* ...; the longest time the machine ran without the ingest thread */
 static _Thread_local signed char t_pace;                               /* 0: not known, 1 + PACE_TEST, 1 + PACE_ING, -1: another thread */
 NOT_INSTRUMENTED static int64_t pace_real(void) {
@@ -183,12 +184,13 @@ NOT_INSTRUMENTED static void *pace_thread(void *arg) {
         const bool own = ing_late && runs && ing_slow > PACE_ING_MAX_NS;     /* (the server holds it up; the test that waits for its answer is not late by itself) */
         if (own && waits) test_late = false;
         const bool go = !hold && !disk_late && !test_late && (!ing_late || own);
-        const int64_t nv = v + (went && go && now - at < max ? now - at : max);      /* (no thread has read a later time from the last step) */
-        __atomic_fetch_add(&g_pace_lost_ns, now - at - (nv - v), __ATOMIC_RELAXED);
+        const int64_t jump = __atomic_load_n(&g_pace_jump, __ATOMIC_ACQUIRE), nv = v + jump + (went && go && now - at < max ? now - at : max);      /* (no thread has read a later time from the last step) */
+        __atomic_fetch_add(&g_pace_lost_ns, now - at - (nv - jump - v), __ATOMIC_RELAXED);
         __atomic_store_n(&g_pace_step[(n + 1) % PACE_RING].at, now, __ATOMIC_RELEASE);
         __atomic_store_n(&g_pace_step[(n + 1) % PACE_RING].v, nv, __ATOMIC_RELEASE);
         __atomic_store_n(&g_pace_step[(n + 1) % PACE_RING].max, go ? PACE_STEP_NS : PACE_TICK_NS / (hold ? PACE_HELD : PACE_SLOW), __ATOMIC_RELEASE);
         __atomic_store_n(&g_pace_n, n + 1, __ATOMIC_RELEASE);
+        if (jump) __atomic_store_n(&g_pace_jump, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&g_pace_held, hold, __ATOMIC_RELEASE);
         went = go;
     }
@@ -205,6 +207,12 @@ NOT_INSTRUMENTED static void pace_beat(int64_t idle) {
 static void pace_hold(bool on) {
     __atomic_store_n(&g_pace_hold, on, __ATOMIC_RELEASE);
     while (g_pace_on && __atomic_load_n(&g_pace_held, __ATOMIC_ACQUIRE) != (int)on) (void)usleep(1000);
+}
+/* so much time goes by at once, for every thread */
+static void pace_jump(int64_t ns) {
+    if (!g_pace_on) return;
+    __atomic_store_n(&g_pace_jump, ns, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&g_pace_jump, __ATOMIC_ACQUIRE) != 0) (void)usleep(1000);
 }
 static void pace_start(void) {
     pthread_t th;
@@ -15323,6 +15331,112 @@ static void kwin_cases(void) {
     }
 }
 
+/* ... and the ingest thread is held for 130 s in a pass (the commit of a batch on a slow disk; here the clock goes on by that): longer than the 30 s of a request, the 120 s of a silence and the 120 s that a zone may
+ * stand still.  What the loader sent meanwhile is in the sockets: it is read before anything is judged.  A loader that sent nothing is found as ever */
+static _Atomic int g_kstop;                                              /* 1: the next pass stops, 2: it stands, 3: it goes on, 130 s later; 0 */
+static void kstop_hook(void) {
+    if (atomic_load(&g_kstop) != 1) return;
+    atomic_store(&g_kstop, 2);
+    for (int i = 0; i < 20000 && atomic_load(&g_kstop) != 3; i++) usleep(1000);
+    pace_jump(130 * 1000000000LL);
+    atomic_store(&g_kstop, 0);
+}
+static bool kstop_wait(int want) {
+    for (int i = 0; i < 20000 && atomic_load(&g_kstop) != want; i++) usleep(500);
+    return atomic_load(&g_kstop) == want;
+}
+/* the pass stops: `sends` writes what the loader sends meanwhile */
+static void kstop(const char *what, const uint8_t *b, size_t n, int fd) {
+    atomic_store(&g_kstop, 1);
+    CHECK_MSG(kstop_wait(2), "%s: the ingest thread did not come by", what);
+    if (n) CHECK_MSG(write(fd, b, n) == (ssize_t)n, "%s: the loader could not write", what);
+    atomic_store(&g_kstop, 3);
+    CHECK_MSG(kstop_wait(0), "%s: the ingest thread did not go on", what);
+}
+/* the messages of the body of the zone, in g_ke; the request is answered */
+static void kstop_body(kc_req_t *r, const char *zone, int64_t sid, uint64_t id) {
+    if (r) r->done = true;
+    zone_image_t *img = zone_img(zone, 1);
+    zi_zone_msgs(&g_ke, 0, zone, sid, 1, img, id, NULL, NULL, 0, 1);
+    zone_image_free(img);
+    CHECK(!g_ke.err);
+}
+static void kstop_cases(void) {
+    enum { N = 4 };
+    char zn[N][32];
+    int64_t s[N];
+    atomic_store(&db_ingest_test_turn_hook, kstop_hook);
+    for (int quiet = 0; quiet < 2; quiet++) {                            /* the answer to one of the requests came meanwhile, or none did */
+        for (int i = 0; i < N; i++) {
+            snprintf(zn[i], sizeof(zn[i]), "lh%d%d.test.", quiet, i);
+            s[i] = ++g_ksid;
+            kc_pri(zn[i], s[i], 1);
+        }
+        for (int i = 0; i < N; i++) CHECK_MSG(kc_want(zn[i], 10000) != NULL, "%s was not asked for", zn[i]);
+        log_count("the database of view 'default' cannot be read");
+        kc_req_t *const r = kc_open(zn[0]);
+        if (!quiet && r) kstop_body(r, zn[0], s[0], r->id);
+        kstop(quiet ? "a silent loader" : "an answer in the socket", g_ke.buf, quiet ? 0 : g_ke.len, g_kf[0]);
+        kdb_enc_reset(&g_ke);
+        for (int i = 0; i < 2000 && atomic_load(&g_log_lines) < quiet; i++) usleep(5000);
+        kc_poll(500);                                                    /* (a window) */
+        CHECK_MSG(atomic_load(&g_log_lines) == quiet, "the ingest thread was held for 130 s, %s: %d line(s) that the database cannot be read (want %d)", quiet ? "and nothing came of the loader" : "and an answer came meanwhile",
+                  atomic_load(&g_log_lines), quiet);
+        log_count(NULL);
+        const int left = kv_store(zn, s, N, 1, NULL, 90000);
+        CHECK_MSG(left == 0, "the answers came: %d zones are not stored", left);
+    }
+    /* a body of the fetch stream, a zone of the first stream: the first half before the stop, the rest while it lasts */
+    {
+        const int64_t sb = ++g_ksid;
+        log_count("was begun and nothing more came");
+        kc_pri("lhb.test.", sb, 1);
+        kc_req_t *const r = kc_want("lhb.test.", 10000);
+        CHECK(r != NULL);
+        if (r) {
+            kstop_body(r, "lhb.test.", sb, r->id);
+            const size_t half = g_ke.len / 2;
+            CHECK(write(g_kf[0], g_ke.buf, half) == (ssize_t)half);
+            kc_poll(200);
+            kstop("the rest of a body in the socket", g_ke.buf + half, g_ke.len - half, g_kf[0]);
+            kdb_enc_reset(&g_ke);
+        }
+        CHECK_MSG(kw_stored("lhb.test.", 1, 10000) && atomic_load(&g_log_lines) == 0, "the rest of a body came while the ingest thread was held for 130 s: %s, %d line(s) that nothing came (want 0)", kc_recstr("lhb.test."),
+                  atomic_load(&g_log_lines));
+        batch_begin(g_ka[0], &g_ke, g_kbid, KDB_BATCH_DIFF);
+        const int64_t sc = ++g_ksid;
+        kstop_body(NULL, "lhc.test.", sc, 0);
+        const size_t half = g_ke.len / 2;
+        CHECK(write(g_ka[0], g_ke.buf, half) == (ssize_t)half);
+        kc_poll(200);
+        kstop("the rest of a zone in the first stream's socket", g_ke.buf + half, g_ke.len - half, g_ka[0]);
+        kdb_enc_reset(&g_ke);
+        batch_end(g_ka[0], &g_ke, &g_kmain, g_kbid++, 1, 0);
+        CHECK_MSG(atomic_load(&g_log_lines) == 0, "the rest of a zone came on the first stream: %d line(s) that nothing came (want 0)", atomic_load(&g_log_lines));
+    }
+    /* (the last one: the stream is closed) */
+    {
+        const int64_t sd = ++g_ksid;
+        char ch;
+        kc_pri("lhd.test.", sd, 1);
+        kc_req_t *const r = kc_want("lhd.test.", 10000);
+        CHECK(r != NULL);
+        if (r) {
+            kstop_body(r, "lhd.test.", sd, r->id);
+            CHECK(write(g_kf[0], g_ke.buf, g_ke.len / 2) > 0);
+            kdb_enc_reset(&g_ke);
+            kc_poll(200);
+            kstop("a body that stands still", NULL, 0, -1);
+        }
+        bool eof = false;
+        for (int i = 0; i < 400 && !(eof = recv(g_kf[0], &ch, 1, MSG_PEEK | MSG_DONTWAIT) == 0); i++) kc_poll(5);
+        for (int i = 0; i < 2000 && atomic_load(&g_log_lines) < 1; i++) usleep(5000);
+        CHECK_MSG(eof && atomic_load(&g_log_lines) == 1, "a body stood still for the 130 s: the stream was closed %d, %d line(s) (want 1, 1)", eof, atomic_load(&g_log_lines));
+        log_count(NULL);
+    }
+    atomic_store(&db_ingest_test_turn_hook, NULL);
+}
+
 static int run_kind(int phase, const char *dir, const char *mode, const char *only) {
     printf("[a database primary becomes a secondary: phase %d, %s mode]\n", phase, mode);
     g_konly = only;
@@ -15357,6 +15471,7 @@ static int run_kind(int phase, const char *dir, const char *mode, const char *on
     else if (phase == 23) kw_cases();
     else if (phase == 24) {
         kwin_cases();
+        kstop_cases();
     }
     else if (phase == 7) kw_leave();
     else if (phase == 8) kw_restarted();

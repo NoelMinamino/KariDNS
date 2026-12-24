@@ -69,6 +69,7 @@ Differences from 0.7.2.
 - `dag +tls +tls-ca` looks for the name in the certificate's subjectAltName only (RFC 8310 §8.1), as `dig` 9.20 does (0.7.x: also in the Common Name of the Subject); `+https` still takes the Common Name, as `dig`. Neither takes a partial wildcard (`w*.example.test`).
 - The JSON of `karictl stats` / `store` and `dnsqps` is valid whatever octets a view name or an argument has: one that is no UTF-8 is U+FFFD (0.7.x: written raw), and `\DDD` in the labels of the Prometheus format of `karictl stats`. `karidns-tapstat -z` / `-Z` read the escapes `\.` and `\DDD`, and its numbers and those of `karidns-dbloader` are digits only.
 - Secondaries are told of every change of a database zone (0.7.0 to 0.7.2: no NOTIFY was sent when a query loaded the zone while its new version was being stored, or when `memory-limit` took the zone out of memory before its NOTIFY had gone; the secondary then kept the old version until its next refresh).
+- A server whose disk held a write up for 2 minutes no longer says that the database cannot be read, or closes the loader's stream, although the loader had answered (0.7.0 to 0.7.2).
 
 ## 0.7.2
 
