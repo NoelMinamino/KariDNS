@@ -509,11 +509,19 @@ tests/fuzz/fuzz_ctl_hs.c
 tests/fuzz/fuzz_ctl_data.c
 
 [tls-process]
-note: karidns-tls (src/tls/) is started by the manager (dns_tls_sup.c, on dns_child_sup.c) and speaks with the Backend (dns_tls_link.c): the messages of tls_msg.h have a writer and a reader on two sides, and the descriptor numbers and arguments of h_prepare() are those of the program.  karicheck makes the same SSL_CTX (tls_ctx.c).
+note: karidns-tls (src/tls/) is started by the manager (dns_tls_sup.c, on dns_child_sup.c) and speaks with the Backend (dns_tls_link.c): the messages of tls_msg.h have a writer and a reader on two sides, and the descriptor numbers and arguments of h_prepare() are those of the program.  karicheck makes the same SSL_CTX (tls_ctx.c).  The link has a side in each program: a rule for what one side sends (tls_conn.c, dns_tls_conn.c) is a check on the other one, a case of test_tls_link.c, a line of tls_link_mutants.pl and a step of the two fuzz harnesses; a change of what goes over it needs a look at TLS_LAYOUT.
 src/tls/
+src/server/core/dns_tls_conn.c
 src/server/core/dns_tls_sup.c
 src/server/core/dns_tls_link.c
 src/server/core/dns_child_sup.c
 src/server/query/dns_edns_resp.c
 tools/admin/karicheck.c
 tests/test_tls.c
+tests/test_tls_link.c
+tests/tls_link_model.h
+tests/test_tls_bell.c
+tests/tls_link_mutants.pl
+tests/check_tls_layout.pl
+tests/fuzz/fuzz_tls_frames_backend.c
+tests/fuzz/fuzz_tls_frames_proxy.c
