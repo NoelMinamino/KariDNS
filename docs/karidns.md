@@ -1621,7 +1621,7 @@ SLAVE and CONSUMER, and the members of a CONSUMER; see "Database secondaries" be
   `xfr.rx_texts`, `xfr.rx_bytes`, `xfr.rx_capped`, `xfr.rx_restored`, `xfr.rx_lost`) and `secondary.expired_zones`,
   `secondary.expired_stale`, `secondary.expired_servfail`, `secondary.stale_answers`, `secondary.expire_events` (docs/karictl.md).
 - **Upgrade and downgrade.** From 0.6.x: a server with secondary zones and no `zone-store` makes the default store directory
-  (`/var/db/karidns/store`; a start as root makes `/var/db/karidns` when it is missing; at every start that makes the store anew the WARNING `store.new` says how many secondaries start without a stored copy: normal at the first start, later a sign that the file system of the store is not mounted or its directory is gone) and its copies appear with the first
+  (`/var/db/karidns/store`; a start as root makes `/var/db/karidns` when it is missing; at every start that makes the store anew, also after one that was killed while it made it (0.8), the WARNING `store.new` says how many secondaries start without a stored copy: normal at the first start, later a sign that the file system of the store is not mounted or its directory is gone) and its copies appear with the first
   refresh of each zone (an up-to-date answer stores the whole zone, so a zone that does not change is stored too); the first start after
   the upgrade transfers or checks every secondary as before. `zone-store none;` keeps 0.6's behaviour. No store format changes (the store
   of a 0.7 server with a database keeps its zones; the view `_karidns-xfr` is added at the first start and needs one of the 32 view

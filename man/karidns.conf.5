@@ -8601,26 +8601,27 @@ received settings: \fBxfr.rx_texts\fR, \fBxfr.rx_bytes\fR, \fBxfr.rx_capped\fR,
 \fBUpgrade and downgrade.\fR From 0.6.x: a server with secondary zones and no
 \fBzone\-store\fR makes the default store directory
 (\fB/var/db/karidns/store\fR; a start as root makes \fB/var/db/karidns\fR when
-it is missing; at every start that makes the store anew the WARNING
-\fBstore.new\fR says how many secondaries start without a stored copy: normal at
-the first start, later a sign that the file system of the store is not mounted
-or its directory is gone) and its copies appear with the first refresh of each
-zone (an up-to-date answer stores the whole zone, so a zone that does not change
-is stored too); the first start after the upgrade transfers or checks every
-secondary as before. \fBzone\-store none;\fR keeps 0.6's behaviour. No store
-format changes (the store of a 0.7 server with a database keeps its zones; the
-view \fB_karidns\-xfr\fR is added at the first start and needs one of the 32
-view ids). Downgrade to an earlier 0.7 build: the copies are records of a view
-no configuration of that build names, so its reconcile, its inventory and its
-query path never use them, and the zones transfer as they did; a copy left
-without an image (a damaged one) makes that build ask its loader once per pass
-for a zone of a view it does not have (logged, harmless); a received settings
-text in \fBsettings.dat\fR is read by that build as the settings of a profile
-that no zone names (its first line is a comment of the settings syntax) and
-never used, so the ids after it stay the same. Downgrade to 0.6: no store is
-read; the directory can be removed. An upgrade to a release that changes the
-store's format, or a store that is quarantined, drops every copy (see "The store
-is the only copy" above); the release notes of such a release say so.
+it is missing; at every start that makes the store anew, also after one that was
+killed while it made it (0.8), the WARNING \fBstore.new\fR says how many
+secondaries start without a stored copy: normal at the first start, later a sign
+that the file system of the store is not mounted or its directory is gone) and
+its copies appear with the first refresh of each zone (an up-to-date answer
+stores the whole zone, so a zone that does not change is stored too); the first
+start after the upgrade transfers or checks every secondary as
+before. \fBzone\-store none;\fR keeps 0.6's behaviour. No store format changes
+(the store of a 0.7 server with a database keeps its zones; the view
+\fB_karidns\-xfr\fR is added at the first start and needs one of the 32 view
+ids). Downgrade to an earlier 0.7 build: the copies are records of a view no
+configuration of that build names, so its reconcile, its inventory and its query
+path never use them, and the zones transfer as they did; a copy left without an
+image (a damaged one) makes that build ask its loader once per pass for a zone
+of a view it does not have (logged, harmless); a received settings text in
+\fBsettings.dat\fR is read by that build as the settings of a profile that no
+zone names (its first line is a comment of the settings syntax) and never used,
+so the ids after it stay the same. Downgrade to 0.6: no store is read; the
+directory can be removed. An upgrade to a release that changes the store's
+format, or a store that is quarantined, drops every copy (see "The store is the
+only copy" above); the release notes of such a release say so.
 .SS Secondary zones: Extended AXFR version 3 and the settings of the primary
 Between two KariDNS servers the transfer carries more than the RRs (EDNS option
 65153, see "Extended AXFR" in

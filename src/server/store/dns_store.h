@@ -480,8 +480,8 @@ int  store_open(int dirfd, const store_opts_t *opts, store_t **out);
 /* Clean stop: commit, checkpoint with the clean flag, close.  Waits (bounded) for readers of retired generations. */
 int  store_close(store_t *s);
 /* Move every file of a store that cannot be opened into a new sub-directory "aside.<n>" of dirfd (the caller then creates a new
- * store and fills it from the database, design 2.4). */
-int  store_quarantine(int dirfd);
+ * store and fills it from the database, design 2.4).  The number of files moved, or -errno with the reason in why (the first file that could not be moved; the others were). */
+int  store_quarantine(int dirfd, char *why, size_t whylen);
 
 /* ---- views ---- */
 /* id of the view named name, or -ENOENT.  Lock-free. */
@@ -781,6 +781,9 @@ extern _Atomic int store_test_rbuf_off;
 #ifdef KARIDNS_UNIT_TEST
 /* SIGKILL the process at the n-th crash point (0 = off); the points lie between every step of a write sequence (in every thread of the store) */
 extern _Atomic long store_test_crash_countdown;
+extern void (*store_test_crash_hook)(void);           /* called at every crash point before the countdown (a test copies the files there) */
+extern const char *_Atomic store_test_rename_fail;
+extern _Atomic bool store_test_open_as_07;            /* the open makes a store anew as it did before 0.8: when there is no superblock, whatever else is there (to compare with) */
 /* called by the writer between the ops of a journal record that publish a zone (cells, indexes) and the counters op of the same record: the window in which a reader can see a new zone before the counters of its segment (0 = off) */
 extern void (*store_test_before_counters)(store_t *s);
 /* the logged index changes a growth's build makes inside the writer mutex at most (-1: the built-in 4096); the rest it makes in rounds with no lock */

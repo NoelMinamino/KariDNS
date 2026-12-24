@@ -5630,16 +5630,21 @@ static store_t *core_start(const server_config_t *cfg, const char **made_out, bo
                                                              * resolved yet (0): db_ingest_start() gives it to the store at once, db_store_mem_limit_sync(); the cache thread follows a reload) */
   store_t *st = NULL;
   bool quarantined = false;
+  char why[NAME_MAX + 256] = "";                             /* why there is no store, when the errno does not say it */
   int r = store_open(g_dir.dirfd, &o, &st);
   if (r == -EBADMSG) {                                       /* damaged or of another format: it is moved aside and made again (the database refills it; the secondaries' copies are lost, W3) */
     syslog(LOG_WARNING, "[Store] (store.open) the store in the directory cannot be opened (damaged or of another format); it is moved aside and made again%s", dbz ? " from the database" : "");
-    if (store_quarantine(g_dir.dirfd) >= 0) {                 /* (it returns the number of files it moved: before 0.7 this compared with 0, and a quarantine that moved files never reopened) */
+    char qw[NAME_MAX + 100];
+    if (store_quarantine(g_dir.dirfd, qw, sizeof(qw)) < 0) {  /* (once: a store that stays unusable is said below with the reason, and the server goes on without it) */
+      snprintf(why, sizeof(why), "it is damaged and cannot be moved aside (%s): correct that by hand (move or remove the file) and restart", qw);
+    } else {                                                 /* (it returns the number of files it moved: before 0.7 this compared with 0, and a quarantine that moved files never reopened) */
       quarantined = true;
       r = store_open(g_dir.dirfd, &o, &st);
+      if (r != 0) snprintf(why, sizeof(why), "%s, also after its files were moved aside", strerror(-r));
     }
   }
   if (r != 0 || !st) {
-    syslog(LOG_ERR, "[Store] (store.open) cannot open the store: %s; %s", strerror(-r), dbz ? "the zones are read from the database only" : "the secondary zones are kept in memory only");
+    syslog(LOG_ERR, "[Store] (store.open) cannot open the store: %s; %s", why[0] ? why : strerror(-r), dbz ? "the zones are read from the database only" : "the secondary zones are kept in memory only");
     xfr_store_core_off();
     return NULL;
   }

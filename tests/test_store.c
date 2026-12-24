@@ -1195,7 +1195,7 @@ static void test_superblock_damage(void) {
   o.create = false;
   CHECK_EQ(store_open(d.fd, &o, &s), -EBADMSG);
   CHECK(s == NULL);
-  int moved = store_quarantine(d.fd);
+  int moved = store_quarantine(d.fd, NULL, 0);
   CHECK(moved >= 6);
   o.create = true;
   CHECK_EQ(store_open(d.fd, &o, &s), 0);
@@ -1884,6 +1884,538 @@ static void sb_forge(const char *path, size_t off, const void *val, size_t n) {
 }
 static void sb_forge_u64(const char *path, size_t off, uint64_t v) { sb_forge(path, off, &v, 8); }
 static void sb_forge_u32(const char *path, size_t off, uint32_t v) { sb_forge(path, off, &v, 4); }
+
+static void log_cb(void *ctx, int level, const char *msg);
+static int log_count(int level, const char *needle);
+static void log_clear(void);
+
+/* 0.8: the process is killed while it makes the store, at the n-th step (CRASH_POINT); true: it was, false: the creation has fewer steps (the child ended by itself: the store was made and left open) */
+static bool cut_creation(const char *path, long n) {
+  fflush(stdout);
+  const pid_t pid = fork();
+  if (pid == 0) {
+    const int fd = open(path, O_RDONLY | O_DIRECTORY);
+    store_opts_t o;
+    small_opts(&o);
+    store_t *s = NULL;
+    atomic_store(&store_test_no_flusher, true);                          /* (the steps are those of this thread) */
+    store_test_crash_countdown = n;
+    if (fd < 0 || store_open(fd, &o, &s) != 0) _exit(10);
+    _exit(0);
+  }
+  int status = 0;
+  CHECK(waitpid(pid, &status, 0) == pid);
+  CHECK((WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL) || (WIFEXITED(status) && WEXITSTATUS(status) == 0));
+  return WIFSIGNALED(status);
+}
+/* the store in d opens as an empty one, with no word about damage, and works: created (or, when the cut came after the first checkpoint, not) */
+static void cut_opens(tdir_t *d, const char *what, int *made) {
+  store_opts_t o;
+  small_opts(&o);
+  o.log = log_cb;
+  log_clear();
+  store_t *s = NULL;
+  const int r = store_open(d->fd, &o, &s);
+  if (r != 0 || !s) { printf("  [FAIL] %s: open %d\n", what, r); g_failed++; return; }
+  store_stats_t st;
+  store_stats(s, &st);
+  CHECK_EQ(log_count(-1, "no usable superblock"), 0);
+  CHECK_EQ(st.zones_stored + st.zones_known, 0);
+  CHECK(st.recovery.created || !log_count(5, "it is made again"));
+  if (st.recovery.created && log_count(5, "the last start was cut off while it made the store, before anything was stored in it: it is made again")) (*made)++;
+  CHECK_EQ(store_view_add(s, "default"), 0);
+  for (uint32_t i = 0; i < 40; i++) CHECK_EQ(put_i(s, 0, i, 1, NULL), 0);
+  CHECK_EQ(store_close(s), 0);
+  o.create = false;
+  CHECK_EQ(store_open(d->fd, &o, &s), 0);
+  if (!s) return;
+  for (uint32_t i = 0; i < 40; i++) CHECK(verify_i(s, 0, i, 1));
+  check_consistent(s, what);
+  CHECK_EQ(store_close(s), 0);
+}
+/* The creation of a store is cut off at each of its steps: the next start makes it again, also when that one was cut off too.  Before 0.8 a cut between the first superblock copy and the first checkpoint left two
+ * good copies that name tables the files do not hold yet: "damaged", and the files went to aside.N. */
+static void test_creation_cut(void) {
+  printf("[the creation of a store is cut off at every step]\n");
+  int made = 0;
+  long n = 1;
+  char what[80];
+  for (;; n++) {
+    tdir_t d;
+    tdir_new(&d, "cut");
+    const bool cut = cut_creation(d.path, n);
+    snprintf(what, sizeof(what), "cut at step %ld", n);
+    if (cut) cut_opens(&d, what, &made);
+    tdir_free(&d);
+    if (!cut || n > 200) break;
+  }
+  printf("  %ld steps, %d of them left an unfinished store that was made again\n", n - 1, made);
+  CHECK(n - 1 >= 6 && n <= 200);
+  CHECK(made >= 3);
+  const long steps = n - 1;
+  for (long a = 1; a <= steps; a++) {                                     /* twice: the start that makes it again is cut off as well */
+    tdir_t d;
+    tdir_new(&d, "cut2");
+    CHECK(cut_creation(d.path, a));
+    for (long b = 1; b <= steps; b += 2) (void)cut_creation(d.path, b);
+    snprintf(what, sizeof(what), "cut at step %ld, and again", a);
+    cut_opens(&d, what, &made);
+    tdir_free(&d);
+  }
+}
+
+/* ---- the proof that a store was never used (THE INVARIANT at creation_state() of dns_store.c) ----
+ * One life of a store, its directory copied at many moments: at every step of the creation, and later with zones in the journal alone, after checkpoints, a clean stop, a second start.  (The calls return when their
+ * records are in the kernel, so a copy is what kill -9 leaves.)  Then the files of different moments are put together: what the disk, a backup or an operator can make of a store. */
+#define CP_MAX 48
+static char g_cp_live[700], g_cp_dir[CP_MAX][700];
+static int g_cp_n;
+static void cp_file(const char *from, const char *to) {      /* (holes stay holes: err.ring is 14 MB of them) */
+  static uint8_t buf[65536], zero[65536];
+  const int a = open(from, O_RDONLY), b = open(to, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  struct stat st;
+  CHECK(a >= 0 && b >= 0 && fstat(a, &st) == 0);
+  if (a >= 0 && b >= 0) {
+    ssize_t n;
+    off_t o = 0;
+    for (; (n = pread(a, buf, sizeof(buf), o)) > 0; o += n)
+      if (memcmp(buf, zero, (size_t)n) != 0) CHECK(pwrite(b, buf, (size_t)n, o) == n);
+    CHECK(ftruncate(b, o) == 0);
+  }
+  if (a >= 0) close(a);
+  if (b >= 0) close(b);
+}
+static void cp_dir(const char *from, const char *to) {
+  rm_rf(to);
+  CHECK_EQ(mkdir(to, 0700), 0);
+  DIR *d = opendir(from);
+  CHECK(d != NULL);
+  if (!d) return;
+  for (const struct dirent *e; (e = readdir(d)) != NULL;) {
+    char a[1000], b[1000];
+    struct stat st;
+    snprintf(a, sizeof(a), "%s/%s", from, e->d_name);
+    snprintf(b, sizeof(b), "%s/%s", to, e->d_name);
+    if (stat(a, &st) == 0 && S_ISREG(st.st_mode)) cp_file(a, b);
+  }
+  closedir(d);
+}
+static void cp_snap(void) {
+  if (g_cp_n >= CP_MAX) { CHECK(g_cp_n < CP_MAX); return; }
+  snprintf(g_cp_dir[g_cp_n], sizeof(g_cp_dir[0]), "%s/moment.%d", g_base, g_cp_n);
+  cp_dir(g_cp_live, g_cp_dir[g_cp_n]);
+  g_cp_n++;
+}
+static uint64_t cp_seq(const char *dir, const char *super) {      /* (0: no such copy) */
+  char p[1000];
+  uint64_t q = 0;
+  struct stat st;
+  snprintf(p, sizeof(p), "%s/%s", dir, super);
+  return stat(p, &st) == 0 && st.st_size == SB_BYTES && read_u64_at(p, SBO_SEQ, &q) == 0 ? q : 0;
+}
+/* every file of a is in b with the same bytes (but the scratch of an index build, which every open removes) */
+static bool cp_same(const char *a, const char *b) {
+  DIR *d = opendir(a);
+  bool same = d != NULL;
+  for (const struct dirent *e; d && same && (e = readdir(d)) != NULL;) {
+    if (e->d_name[0] == '.' || strncmp(e->d_name, "ixr.", 4) == 0) continue;
+    static uint8_t x[65536], y[65536];
+    char p[1000], q[1000];
+    snprintf(p, sizeof(p), "%s/%s", a, e->d_name);
+    snprintf(q, sizeof(q), "%s/%s", b, e->d_name);
+    struct stat sa, sb;
+    if (stat(p, &sa) != 0 || stat(q, &sb) != 0) { same = false; break; }
+    if (S_ISDIR(sa.st_mode)) continue;
+    const int fa = open(p, O_RDONLY), fb = open(q, O_RDONLY);
+    same = fa >= 0 && fb >= 0 && sa.st_size == sb.st_size;
+    for (off_t o = 0; same && o < sa.st_size; o += (off_t)sizeof(x)) {
+      const ssize_t n = pread(fa, x, sizeof(x), o), m = pread(fb, y, sizeof(y), o);
+      same = n > 0 && n == m && memcmp(x, y, (size_t)n) == 0;
+    }
+    if (!same) printf("  (%s changed)\n", e->d_name);
+    if (fa >= 0) close(fa);
+    if (fb >= 0) close(fb);
+  }
+  if (d) closedir(d);
+  return same;
+}
+typedef struct { int r, zones, created, again, died; } cp_res_t;
+/* the directory is opened by a process of its own (files that do not belong together may do anything to it), as before 0.8 or as now: the zones it brings back, whole */
+static cp_res_t cp_open(const char *dir, bool as_07) {
+  cp_res_t *sh = mmap(NULL, sizeof(*sh), PROT_READ | PROT_WRITE, MAP_ANON | MAP_SHARED, -1, 0), res = { 0, 0, 0, 0, 1 };
+  CHECK(sh != MAP_FAILED);
+  if (sh == MAP_FAILED) return res;
+  fflush(stdout);
+  const pid_t pid = fork();
+  if (pid == 0) {
+    const int fd = open(dir, O_RDONLY | O_DIRECTORY);
+    store_opts_t o;
+    small_opts(&o);
+    o.log = log_cb;
+    log_clear();
+    atomic_store(&store_test_no_flusher, true);
+    atomic_store(&store_test_open_as_07, as_07);
+    store_t *s = NULL;
+    sh->r = store_open(fd, &o, &s);
+    if (s) {
+      store_stats_t st;
+      store_stats(s, &st);
+      sh->created = st.recovery.created;
+      sh->again = log_count(5, "it is made again");
+      for (uint32_t i = 0; i < 80; i++) sh->zones += verify_i(s, 0, i, UINT64_MAX);
+      (void)store_close(s);
+    }
+    _exit(0);
+  }
+  int status = 0;
+  CHECK(waitpid(pid, &status, 0) == pid);
+  res = *sh;
+  res.died = !(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  munmap(sh, sizeof(*sh));
+  return res;
+}
+static void cp_append(const char *dir, const char *name, off_t at, size_t n) {      /* n bytes that are not zero at `at` (n 0: the file is there) */
+  char p[1000];
+  snprintf(p, sizeof(p), "%s/%s", dir, name);
+  const int fd = open(p, O_WRONLY | O_CREAT, 0600);
+  CHECK(fd >= 0);
+  uint8_t b[256];
+  memset(b, 0x41, sizeof(b));
+  if (n) CHECK(pwrite(fd, b, n, at) == (ssize_t)n);
+  if (fd >= 0) close(fd);
+}
+/* one start of the server (core_start() of dns_db_store.c): the open, one quarantine when the store is damaged, the open again.  Then the zones 0..39 are put when the store is empty, or counted, and the store is
+ * closed.  The zones, or -1: no store in this run */
+static int cp_start(const char *dir, char *why, size_t whylen) {
+  const int fd = open(dir, O_RDONLY | O_DIRECTORY);
+  store_opts_t o;
+  small_opts(&o);
+  store_t *s = NULL;
+  int n = -1;
+  why[0] = '\0';
+  int r = store_open(fd, &o, &s);
+  if (r == -EBADMSG && store_quarantine(fd, why, whylen) >= 0) r = store_open(fd, &o, &s);
+  if (s) {
+    store_stats_t st;
+    store_stats(s, &st);
+    n = 0;
+    if (st.zones_stored == 0) {
+      CHECK_EQ(store_view_add(s, "default"), 0);
+      for (uint32_t i = 0; i < 40; i++) CHECK_EQ(put_i(s, 0, i, 1, NULL), 0);
+    }
+    for (uint32_t i = 0; i < 40; i++) n += verify_i(s, 0, i, 1);
+    if (st.zones_stored != 0) CHECK_EQ(st.recovery.used_older_super, 0);  /* (both copies can be read, at every start) */
+    if (st.zones_stored == 0 && st.recovery.created == 0) n = -2;         /* (a store that lost its zones without being made anew) */
+    CHECK_EQ(store_close(s), 0);
+  }
+  close(fd);
+  return n;
+}
+static int cp_asides(const char *dir) {
+  int n = 0;
+  DIR *d = opendir(dir);
+  for (const struct dirent *e; d && (e = readdir(d)) != NULL;) n += strncmp(e->d_name, "aside.", 6) == 0;
+  if (d) closedir(d);
+  return n;
+}
+static void cp_zeros(const char *dir, const char *name, off_t size) {
+  char p[1000];
+  snprintf(p, sizeof(p), "%s/%s", dir, name);
+  const int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  CHECK(fd >= 0 && ftruncate(fd, size) == 0);
+  if (fd >= 0) close(fd);
+}
+/* What the first start makes of odd files the next ones can live with: three starts each.  The zones put at the first are there at the second and third, and no start after the first makes another aside.N. */
+static void test_odd_files_starts(void) {
+  printf("[odd files in the directory of the store: three starts each]\n");
+  char longn[NAME_MAX + 1], seg70[80], t[700], why[NAME_MAX + 100];
+  memset(longn, 'x', NAME_MAX);
+  longn[NAME_MAX] = '\0';
+  memcpy(longn, "jrn.", 4);
+  memset(seg70, 'y', sizeof(seg70));
+  seg70[74] = '\0';
+  memcpy(seg70, "seg.", 4);
+  snprintf(t, sizeof(t), "%s/odd", g_base);
+  static const char *const what[] = { "both superblock files: 1 MiB of zeros", "super.a: 1 MiB of zeros", "super.b: 1 MiB of zeros", "a superblock file of 64 KiB + 1 of zeros", "both of 64 KiB of zeros", "both of 100 bytes of zeros",
+    "a segment name of 74 characters", "a journal name of NAME_MAX characters", "a directory seg.old", "zt.1.bak with data", "a segment that cannot be moved", "a segment that cannot be moved, beside a store's files" };
+  const int asides[] = { 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 0, 1 };
+  for (int c = 0; c < (int)(sizeof(what) / sizeof(what[0])); c++) {
+    rm_rf(t);
+    CHECK_EQ(mkdir(t, 0700), 0);
+    const bool stuck = c >= 10;
+    char p[1000];
+    switch (c) {
+    case 0: cp_zeros(t, "super.a", 1 << 20); cp_zeros(t, "super.b", 1 << 20); break;
+    case 1: cp_zeros(t, "super.a", 1 << 20); break;
+    case 2: cp_zeros(t, "super.b", 1 << 20); break;
+    case 3: cp_zeros(t, "super.a", SB_BYTES + 1); break;
+    case 4: cp_zeros(t, "super.a", SB_BYTES); cp_zeros(t, "super.b", SB_BYTES); break;
+    case 5: cp_zeros(t, "super.a", 100); cp_zeros(t, "super.b", 100); break;
+    case 6: cp_append(t, seg70, 0, 10); break;
+    case 7: cp_append(t, longn, 0, 100); break;
+    case 8: snprintf(p, sizeof(p), "%s/seg.old", t); CHECK_EQ(mkdir(p, 0700), 0); break;
+    case 9: cp_append(t, "zt.1.bak", 20000, 10); break;
+    case 11: cp_append(t, "zt.1", 20000, 10); /* FALLTHROUGH */
+    default: cp_append(t, "seg.7", 0, 10); atomic_store(&store_test_rename_fail, "seg.7"); break;
+    }
+    int z[3], a[3];
+    for (int k = 0; k < 3; k++) {
+      z[k] = cp_start(t, why, sizeof(why));
+      a[k] = cp_asides(t);
+      if (stuck) CHECK(strcmp(why, "seg.7: Device busy") == 0 || strncmp(why, "seg.7: ", 7) == 0);
+    }
+    const int want = stuck ? -1 : 40;
+    if (z[0] != want || z[1] != want || z[2] != want || a[0] != asides[c] || a[1] != a[0] || a[2] != a[0]) {
+      printf("  [FAIL] %s: zones %d %d %d (want %d), aside.N %d %d %d (want %d)\n", what[c], z[0], z[1], z[2], want, a[0], a[1], a[2], asides[c]);
+      g_failed++;
+    }
+    if (stuck) {                                                          /* (the file goes, as the line of the log says: the next start makes the store) */
+      atomic_store(&store_test_rename_fail, NULL);
+      snprintf(p, sizeof(p), "%s/seg.7", t);
+      CHECK_EQ(unlink(p), 0);
+      CHECK_EQ(cp_start(t, why, sizeof(why)), 40);
+      CHECK_EQ(cp_start(t, why, sizeof(why)), 40);
+      CHECK_EQ(cp_asides(t), asides[c]);
+    }
+  }
+  rm_rf(t);
+}
+static void test_creation_proof(void) {
+  printf("[a store is made again only when nothing was ever in it]\n");
+  g_cp_n = 0;
+  tdir_t d;
+  tdir_new(&d, "life");
+  snprintf(g_cp_live, sizeof(g_cp_live), "%s", d.path);
+  store_opts_t o;
+  small_opts(&o);
+  store_t *s = NULL;
+  atomic_store(&store_test_no_flusher, true);
+  store_test_crash_hook = cp_snap;                                        /* the steps of the creation */
+  CHECK_EQ(store_open(d.fd, &o, &s), 0);
+  store_test_crash_hook = NULL;
+  if (!s) { atomic_store(&store_test_no_flusher, false); tdir_free(&d); return; }
+  const int ncreate = g_cp_n;
+  CHECK_EQ(store_view_add(s, "default"), 0);
+  cp_snap();
+  for (uint32_t i = 0; i < 40; i++) CHECK_EQ(put_i(s, 0, i, 1, NULL), 0);
+  const int mjournal = g_cp_n;                                            /* 40 zones in the journal and the segment alone (copies: seq 3 and 2) */
+  cp_snap();
+  CHECK_EQ(store_checkpoint(s), 0);
+  const int mck1 = g_cp_n;
+  cp_snap();
+  for (uint32_t i = 40; i < 50; i++) CHECK_EQ(put_i(s, 0, i, 1, NULL), 0);
+  CHECK_EQ(store_checkpoint(s), 0);
+  cp_snap();
+  for (uint32_t i = 50; i < 60; i++) CHECK_EQ(put_i(s, 0, i, 1, NULL), 0);
+  CHECK_EQ(store_checkpoint(s), 0);
+  const int mck3 = g_cp_n;
+  cp_snap();
+  for (uint32_t i = 0; i < 10; i++) CHECK_EQ(put_i(s, 0, i, 2, NULL), 0);
+  cp_snap();
+  CHECK_EQ(store_close(s), 0);
+  const int mclean = g_cp_n;
+  cp_snap();
+  CHECK_EQ(store_open(d.fd, &o, &s), 0);
+  if (s) {
+    cp_snap();
+    for (uint32_t i = 60; i < 70; i++) CHECK_EQ(put_i(s, 0, i, 1, NULL), 0);
+    cp_snap();
+    CHECK_EQ(store_close(s), 0);
+    cp_snap();
+  }
+  atomic_store(&store_test_no_flusher, false);
+  int m1 = -1, m12 = -1;                                                  /* the first moment with copy 0 of the creation alone, and with both */
+  for (int k = 0; k < ncreate; k++) {
+    if (m1 < 0 && cp_seq(g_cp_dir[k], "super.a") == 1 && cp_seq(g_cp_dir[k], "super.b") == 0) m1 = k;
+    if (m12 < 0 && cp_seq(g_cp_dir[k], "super.a") == 1 && cp_seq(g_cp_dir[k], "super.b") == 2) m12 = k;
+  }
+  CHECK(ncreate >= 6 && m1 >= 0 && m12 >= 0);
+  char t[700], t2[700], a[1000], b[1000];
+  snprintf(t, sizeof(t), "%s/mix", g_base);
+  snprintf(t2, sizeof(t2), "%s/mix2", g_base);
+  if (m1 < 0 || m12 < 0) goto out;
+
+  /* 1. a store in use whose copy 0 is the one of its creation again: every zone comes back, as before 0.8 */
+  const struct { const char *what; int m, zones; uint64_t seq_b; } used[4] = {
+    { "the zones are in the journal alone (copy 1: seq 2)", mjournal, 40, 2 }, { "after a checkpoint (seq 4)", mck1, 40, 4 }, { "after three (seq 6)", mck3, 60, 6 }, { "after a clean stop", mclean, 60, 0 } };
+  for (int c = 0; c < 4; c++) {
+    cp_dir(g_cp_dir[used[c].m], t);
+    snprintf(a, sizeof(a), "%s/super.a", g_cp_dir[m1]);
+    snprintf(b, sizeof(b), "%s/super.a", t);
+    if (c < 3) CHECK_EQ(cp_seq(t, "super.b"), used[c].seq_b);
+    cp_file(a, b);
+    CHECK_EQ(cp_seq(t, "super.a"), 1);
+    cp_dir(t, t2);
+    const cp_res_t old = cp_open(t2, true), now = cp_open(t, false);
+    printf("  copy 0 is old, %s: %d zones (before 0.8: %d)\n", used[c].what, now.zones, old.zones);
+    CHECK_EQ(old.zones, used[c].zones);
+    CHECK_EQ(now.zones, used[c].zones);
+    CHECK(!now.created && !now.again && !now.died);
+  }
+
+  /* 2. an unfinished creation, and one condition of the proof broken: not made again, nothing in it changed, -EBADMSG as before 0.8 (the caller moves the files aside) */
+  cp_dir(g_cp_dir[m12], t);
+  cp_res_t r = cp_open(t, false);
+  CHECK(r.r == 0 && r.created && r.again && !r.died);
+  cp_dir(g_cp_dir[m1], t);
+  r = cp_open(t, false);
+  CHECK(r.r == 0 && r.created && r.again && !r.died);
+  int broken = 0;
+  for (int c = 0;; c++) {
+    cp_dir(g_cp_dir[m12], t);
+    snprintf(a, sizeof(a), "%s/super.a", t);
+    snprintf(b, sizeof(b), "%s/super.b", t);
+    const char *what = NULL;
+    switch (c) {
+    case 0: what = "copy 0: sequence 2"; sb_forge_u64(a, SBO_SEQ, 2); break;
+    case 1: what = "copy 0: sequence 3"; sb_forge_u64(a, SBO_SEQ, 3); break;
+    case 2: what = "copy 0: a flag"; sb_forge_u32(a, 56, 1); break;
+    case 3: what = "copy 0: a position in the journal"; sb_forge_u64(a, 72, 1); break;
+    case 4: what = "copy 0: journal generation 2"; sb_forge_u32(a, SBO_JRN_GEN, 2); break;
+    case 5: what = "copy 0: index generation 2"; sb_forge_u32(a, SBO_IX_GEN, 2); break;
+    case 6: what = "copy 0: source index generation 2"; sb_forge_u32(a, SBO_IX_GEN + 4, 2); break;
+    case 7: what = "copy 0: a view"; sb_forge_u32(a, SBO_NVIEWS, 1); break;
+    case 8: what = "copy 0: a view's name"; sb_forge(a, SBO_VIEWS + 80, "v", 1); break;
+    case 9: what = "copy 0: a cursor"; sb_forge_u64(a, SBO_SRC, 7); break;
+    case 10: what = "copy 0: a record in use"; sb_forge_u64(a, SBO_V + 8 * VI_HWM, 1); break;
+    case 11: what = "copy 0: a segment"; sb_forge_u64(a, SBO_V + 8 * VI_NSEGS, 1); break;
+    case 12: what = "copy 0: bytes in a segment"; sb_forge_u64(a, SBO_V + 8 * VI_SEG1_USED, 64); break;
+    case 13: what = "copy 0: a zone of a view"; sb_forge_u64(a, SBO_V + 8 * 33, 1); break;
+    case 14: what = "copy 0 cannot be read"; flip_byte(a, 100); break;
+    case 15: what = "copy 1: sequence 4"; sb_forge_u64(b, SBO_SEQ, 4); break;
+    case 16: what = "copy 1: a zone"; sb_forge_u64(b, SBO_V + 8 * 12, 1); break;
+    case 17: what = "copy 1: another store"; sb_forge(b, 24, "another store's!", 16); break;
+    case 18: what = "copy 1 cannot be read"; flip_byte(b, 100); break;
+    case 19: what = "copy 1: half a file"; CHECK_EQ(truncate(b, SB_BYTES / 2), 0); break;
+    case 20: what = "a byte behind the header of the journal"; cp_append(t, "jrn.1", 64, 1); break;
+    case 21: what = "a record in the second journal"; cp_append(t, "jrn.2", 64, 100); break;
+    case 22: what = "a later journal, empty"; cp_append(t, "jrn.9", 0, 0); break;
+    case 23: what = "a segment file, empty"; cp_append(t, "seg.1", 0, 0); break;
+    case 24: what = "a segment file"; cp_append(t, "seg.31", 64, 200); break;
+    case 25: what = "a cell in zt"; cp_append(t, "zt.1", 16384 + 70000, 1); break;
+    case 26: what = "a cell in zc"; cp_append(t, "zc.1", 16384, 1); break;
+    case 27: what = "a name in nx"; cp_append(t, "nx.1", 16384 + 5, 1); break;
+    case 28: what = "a slot in ix"; cp_append(t, "ix.1", 16384 + 8191, 1); break;
+    case 29: what = "a slot in sx"; cp_append(t, "sx.1", 16384 + 8, 1); break;
+    case 30: what = "a second generation of ix"; cp_append(t, "ix.2", 0, 0); break;
+    case 31: what = "an error text"; cp_append(t, "err.ring", 0, 8); break;
+    case 32: what = "settings"; cp_append(t, "settings.dat", 0, 8); break;
+    case 33: what = "a hot list"; cp_append(t, "hot.list", 0, 8); break;
+    case 34: what = "scratch of an index build"; cp_append(t, "ixr.0", 0, 8); break;
+    case 35: what = "a journal that is no file"; snprintf(a, sizeof(a), "%s/jrn.2", t); (void)unlink(a); CHECK_EQ(mkdir(a, 0700), 0); break;
+    case 37: what = "a journal that is a FIFO"; snprintf(a, sizeof(a), "%s/jrn.2", t); (void)unlink(a); CHECK_EQ(mkfifo(a, 0600), 0); break;
+    case 36: what = "a table too large to be a new one"; snprintf(a, sizeof(a), "%s/ix.1", t); CHECK_EQ(truncate(a, 65 << 20), 0); break;
+    default: break;
+    }
+    if (!what) break;
+    broken++;
+    const bool plain = c != 35 && c != 37;                                /* (the copy has plain files only) */
+    if (plain) cp_dir(t, t2);
+    r = cp_open(t, false);
+    if (r.r != -EBADMSG || r.created || r.again || r.died || (plain && !cp_same(t2, t))) {
+      printf("  [FAIL] %s: open %d, created %d, died %d\n", what, r.r, r.created, r.died);
+      g_failed++;
+    }
+    if (plain) {
+      const cp_res_t old = cp_open(t2, true);
+      if (old.r != -EBADMSG) { printf("  [FAIL] %s: before 0.8 the open gave %d\n", what, old.r); g_failed++; }
+    }
+  }
+  CHECK_EQ(broken, 38);
+  /* ... and what a cut can leave besides: copy 1 never written but of its size (a power loss), both so, the journal of the first checkpoint, tables that were extended */
+  for (int c = 0; c < 4; c++) {
+    cp_dir(g_cp_dir[c == 0 ? m1 : m12], t);
+    snprintf(a, sizeof(a), "%s/super.a", t);
+    snprintf(b, sizeof(b), "%s/super.b", t);
+    if (c <= 1) { CHECK_EQ(truncate(b, 0), 0); CHECK_EQ(truncate(b, SB_BYTES), 0); }
+    if (c == 1) { CHECK_EQ(truncate(a, 0), 0); CHECK_EQ(truncate(a, SB_BYTES), 0); }
+    if (c == 2) { snprintf(a, sizeof(a), "%s/jrn.1", t); snprintf(b, sizeof(b), "%s/jrn.2", t); cp_file(a, b); }
+    if (c == 3) { snprintf(a, sizeof(a), "%s/zt.1", t); CHECK_EQ(truncate(a, 16384 + (1 << 20)), 0); }
+    r = cp_open(t, false);
+    CHECK(r.r == 0 && r.created && !r.died && r.again == (c != 1));
+  }
+
+  /* 3. no superblock, and files that hold zones: not an empty directory.  The files stay, the caller can move them aside; then the store is made */
+  cp_dir(g_cp_dir[mjournal], t);
+  snprintf(a, sizeof(a), "%s/super.a", t);
+  snprintf(b, sizeof(b), "%s/super.b", t);
+  CHECK(unlink(a) == 0 && unlink(b) == 0);
+  cp_dir(t, t2);
+  r = cp_open(t, false);
+  CHECK(r.r == -EBADMSG && !r.died);
+  CHECK(cp_same(t2, t));
+  const int tfd = open(t, O_RDONLY | O_DIRECTORY);
+  CHECK(store_quarantine(tfd, NULL, 0) > 0);
+  close(tfd);
+  r = cp_open(t, false);
+  CHECK(r.r == 0 && r.created && !r.again);
+  o.create = false;
+  cp_dir(g_cp_dir[m12], t);
+  const int cfd = open(t, O_RDONLY | O_DIRECTORY);
+  s = NULL;
+  CHECK_EQ(store_open(cfd, &o, &s), -ENOENT);                             /* (a caller that makes no store gets none) */
+  close(cfd);
+  CHECK(cp_same(g_cp_dir[m12], t));
+
+  /* 4. any mix of the files of different moments: never fewer zones than the open of before 0.8 brings back, and a store that is made anew had no segment and no record */
+  static char names[128][64];
+  int nn = 0;
+  for (int k = 0; k < g_cp_n; k++) {
+    DIR *dd = opendir(g_cp_dir[k]);
+    for (const struct dirent *e; dd && (e = readdir(dd)) != NULL;) {
+      int i = 0;
+      while (i < nn && strcmp(names[i], e->d_name) != 0) i++;
+      if (e->d_name[0] != '.' && i == nn && nn < 128) snprintf(names[nn++], 64, "%s", e->d_name);
+    }
+    if (dd) closedir(dd);
+  }
+  const char *ev = getenv("KARIDNS_STORE_MIX_ITERS"), *es = getenv("KARIDNS_STORE_MIX_SEED");
+  const int iters = ev ? atoi(ev) : UNDER_TSAN ? 40 : 200;
+  uint64_t x = es ? strtoull(es, NULL, 0) : (uint64_t)time(NULL) * 1000003u + (uint64_t)getpid();
+  printf("  %d moments, %d files, %d mixes, seed %" PRIu64 "\n", g_cp_n, nn, iters, x);
+  int n_made = 0, n_open = 0, n_bad = 0, n_fewer = 0, n_more = 0, n_died = 0;
+#define CP_RND(n) (x = x * 6364136223846793005ull + 1442695040888963407ull, (int)((x >> 33) % (uint64_t)(n)))
+  for (int it = 0; it < iters; it++) {
+    const int base = CP_RND(g_cp_n), odds = 1 + CP_RND(8);                /* (most files of one moment and some of others, or all mixed) */
+    const bool old0 = CP_RND(2) == 0;                                     /* (half of them with a copy 0 of the creation) */
+    char desc[1200];
+    int dl = snprintf(desc, sizeof(desc), "base %d:", base);
+    bool data = false;
+    rm_rf(t);
+    CHECK_EQ(mkdir(t, 0700), 0);
+    for (int i = 0; i < nn; i++) {
+      int m = CP_RND(odds) == 0 ? CP_RND(g_cp_n) : base;
+      if (old0 && strcmp(names[i], "super.a") == 0) m = m12;
+      struct stat st;
+      snprintf(a, sizeof(a), "%s/%s", g_cp_dir[m], names[i]);
+      snprintf(b, sizeof(b), "%s/%s", t, names[i]);
+      if (stat(a, &st) != 0) continue;
+      cp_file(a, b);
+      if (strncmp(names[i], "seg.", 4) == 0 || (strncmp(names[i], "jrn.", 4) == 0 && st.st_size > 64)) data = true;
+      if (m != base && dl < 1100) dl += snprintf(desc + dl, sizeof(desc) - (size_t)dl, " %s=%d", names[i], m);
+    }
+    cp_dir(t, t2);
+    const cp_res_t old = cp_open(t2, true), now = cp_open(t, false);
+    n_made += now.created;
+    n_bad += now.r == -EBADMSG;
+    n_open += now.r == 0 && !now.created;
+    n_more += now.zones > old.zones;
+    n_died += now.died;
+    if (now.zones < old.zones || (now.created && data) || (now.died && !old.died)) {
+      printf("  [FAIL] %s: %d zones (open %d, created %d, died %d), before 0.8 %d (open %d, died %d)\n", desc, now.zones, now.r, now.created, now.died, old.zones, old.r, old.died);
+      n_fewer++;
+    }
+  }
+#undef CP_RND
+  printf("  %d opened, %d made anew, %d refused, %d died; %d with more zones than before 0.8, %d with fewer\n", n_open, n_made, n_bad, n_died, n_more, n_fewer);
+  g_failed += n_fewer;
+  CHECK_EQ(n_fewer, 0);
+out:
+  for (int k = 0; k < g_cp_n; k++) rm_rf(g_cp_dir[k]);
+  rm_rf(t);
+  rm_rf(t2);
+  tdir_free(&d);
+}
 
 /* M2: a field of the superblock that is used as a size, a count or an index is bounded before it is used.  A copy that is wrong that way is not taken (the other
  * copy is, and the journal chain that goes with it); both wrong: -EBADMSG (the caller quarantines).  ASan has to stay quiet. */
@@ -2806,9 +3338,6 @@ static void test_no_wait_in_lock(int mode) {
  * zones as fast as it can: the journal goes past journal_max_bytes (the checkpoint in progress cannot cut it) but never past 2 x journal_max_bytes plus one call; the call that reaches
  * the bound waits at its end, with the writer mutex released (its longest hold stays short), until the checkpoint is done; the next call cuts the journal; one WARNING.  Then a close
  * while a fuzzy checkpoint sleeps in its flush leaves that checkpoint (logged) instead of finishing it, and the reopen finds the clean state with every zone. */
-static void log_cb(void *ctx, int level, const char *msg);
-static int log_count(int level, const char *needle);
-static void log_clear(void);
 static _Atomic int g_jb_step, g_jb_ms;
 static _Atomic bool g_jb_in, g_jb_entered;
 static void jb_hook(int step) {
@@ -8378,20 +8907,24 @@ static void test_jr_flusher_states(void) {
   atomic_store(&g_jf_err, ENOSPC);
   atomic_store(&g_jf_n, -1);
   CHECK_EQ(put_i(s, 0, 100, 1, NULL), -ENOSPC);
-  uint64_t l0 = atomic_load(&store_test_fl_loops);
+  /* (the rounds are counted against the time that passed, not the time that was asked for: on a busy host a sleep of 1.5 s takes longer, and the rounds of that time are no spin.  Twice the rate of the waits,
+   * as the other threads of the flusher wake this one, and a few for the change of the state; a loop that does not wait makes thousands) */
+  uint64_t l0 = atomic_load(&store_test_fl_loops), tm0 = now_ms();
   usleep(500000);
-  uint64_t l1 = atomic_load(&store_test_fl_loops);
-  printf("  nospace: %llu rounds of the flusher in 0.5 s\n", (unsigned long long)(l1 - l0));
-  CHECK(l1 - l0 <= 60);
+  uint64_t l1 = atomic_load(&store_test_fl_loops), tm = now_ms() - tm0;
+  printf("  nospace: %llu rounds of the flusher in %llu ms\n", (unsigned long long)(l1 - l0), (unsigned long long)tm);
+  CHECK(l1 - l0 <= 10 + 2 * tm / 20);
   atomic_store(&g_jf_err, EIO);                                            /* (the retry meets EIO: three tries, then failed) */
   store_stats_t st;
   for (int w = 0; w < 5000; w++) { store_stats(s, &st); if (st.journal_state == STORE_JOURNAL_FAILED) break; usleep(1000); }
   CHECK_EQ(st.journal_state, STORE_JOURNAL_FAILED);
   l0 = atomic_load(&store_test_fl_loops);
+  tm0 = now_ms();
   usleep(1500000);
   l1 = atomic_load(&store_test_fl_loops);
-  printf("  failed: %llu rounds of the flusher in 1.5 s\n", (unsigned long long)(l1 - l0));
-  CHECK(l1 - l0 <= 4);
+  tm = now_ms() - tm0;
+  printf("  failed: %llu rounds of the flusher in %llu ms\n", (unsigned long long)(l1 - l0), (unsigned long long)tm);
+  CHECK(l1 - l0 <= 10 + 2 * tm / 1000);
   jr_hooks_off();
   (void)store_close(s);
   tdir_free(&d);
@@ -11747,7 +12280,7 @@ int main(void) {
   if (WANT("scalecopy")) { test_scale(n / 4, false, STORE_MODE_COPY); test_scale(n / 4, true, STORE_MODE_MAP); }
   if (WANT("damage")) test_damage_cells();
   if (WANT("repair")) test_repair();
-  if (WANT("super")) test_superblock_damage();
+  if (WANT("super")) { test_superblock_damage(); test_creation_cut(); test_creation_proof(); test_odd_files_starts(); }
   if (WANT("forge")) { test_forged_superblock(); test_forged_journal(); test_free_list_head(); }
   if (WANT("vis")) test_visibility();
   if (WANT("reuse")) test_reuse_after_grace();
