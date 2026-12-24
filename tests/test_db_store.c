@@ -735,6 +735,18 @@ static uint64_t versions_at_most(uint64_t want) {
     return v;
 }
 
+/* what the control thread does at its tick: it takes the request for the NOTIFYs of a zone in memory that changed (until then the zone does not leave memory); was there one? */
+static bool notify_tick(const char *zone) {
+    zone_db_entry_t *const e = dbreg_pin_entry("default", zone);
+    const bool was = e && atomic_exchange(&e->notify_now, false);
+    if (e) xfr_entry_release(e);
+    return was;
+}
+/* ... and the zones that wait in the ring */
+static void notify_ring_empty(void) {
+    char v[KARIDNS_VIEW_NAME_MAX], z[256];
+    while (dbreg_notify_pop(v, sizeof(v), z, sizeof(z))) {}
+}
 static bool evict_zone(const char *zone) {
     const char *why = NULL;
     for (int i = 0; i < 10000; i++) {                                    /* (the thread that attached the zone, or a reader, holds its entry for a moment after it is in memory: it is let go; a pin stays) */
@@ -744,6 +756,11 @@ static bool evict_zone(const char *zone) {
             return true;
         }
         if (strstr(why, "pinned") || strstr(why, "no such zone")) return false;
+        if (strstr(why, "NOTIFY")) {
+            (void)notify_tick(zone);
+            notify_ring_empty();
+            continue;
+        }
         usleep(1000);
     }
     printf("  %s stays in memory: %s\n", zone, why);
@@ -1049,7 +1066,13 @@ static void adopt_hold_hook(void) {
 static _Atomic bool g_wa_stop;
 static _Atomic uint64_t g_wa_done;
 struct wa_arg { const dbdir_ops_t *ops; char (*names)[24]; };
-static bool dbreg_test_evict_default(const char *zone) { return dbreg_test_evict("default", zone); }
+static bool dbreg_test_evict_default(const char *zone) {
+    const char *const why = dbreg_test_evict_why("default", zone);
+    if (!why || !strstr(why, "NOTIFY")) return why == NULL;
+    (void)notify_tick(zone);
+    notify_ring_empty();
+    return dbreg_test_evict("default", zone);
+}
 /* The pages of a record that was just written are in the page cache only in part (a page that the writer has not filled is partly valid, and mincore() does not call it resident: the first touch
  * would read the rest from the disk).  A read of the image through the mapping makes them whole, as the first query of a zone does, and the worker's attach then finds the image resident. */
 static void warm_zone(const char *zone) {
@@ -2977,7 +3000,7 @@ static int run_mode(const char *mode) {
         CHECK(pthread_create(&rt, NULL, reader_thread, (void *)(uintptr_t)"www.a6.test.") == 0);
         int cycles = 0;
         for (int i = 0; i < 60; i++) {
-            if (!dbreg_test_evict("default", "a6.test.")) {
+            if (!dbreg_test_evict_default("a6.test.")) {
                 usleep(5000);
                 continue;
             }
@@ -15188,6 +15211,118 @@ static void ks_stall(void) {
     CHECK_MSG(eof && t2 - t0 >= 990 && t2 - t1 <= 2500, "the fetch stream was closed %d, %lld ms after the last of the body (want 1, 1 s)", eof, (long long)(t2 - t1));
 }
 
+/* phase 24: a zone of the store that is not in memory changes, and a query brings it into memory while the new version is committed: before its record is written (the old version is attached), or after it (the new one).
+ * The NOTIFY is for the change of the record: exactly one for another serial, none for the same, whatever the query did.  (Before: none in both cases, the secondaries found the change at their next refresh) */
+static _Atomic int g_kwin_at, g_kwin_hits;                               /* -1: no query; 0, 1: the moment (dbreg_test_commit_window_hook); the zones that it brought in */
+static const char *g_kwin_zone;
+static void kwin_hook(int where, const char *view, const char *name) {
+    if (where != atomic_load(&g_kwin_at) || strcmp(name, g_kwin_zone) != 0 || atomic_load(&g_kwin_hits) != 0) return;
+    db_store_attach_zone(view, name);
+    for (int i = 0; i < 20000 && !in_memory(name); i++) usleep(1000);
+    atomic_store(&g_kwin_hits, in_memory(name) ? 1 : -1);
+}
+static uint64_t kwin_queued(void) {
+    uint64_t q, d;
+    dbreg_notify_stats(&q, &d);
+    return q;
+}
+/* the NOTIFYs since n0: `want` of them are waited for, then nothing more may come for a while; all are for the zone */
+static void kwin_check(const char *what, const char *zone, uint64_t n0, int want) {
+    char v[KARIDNS_VIEW_NAME_MAX], z[256];
+    for (int i = 0; i < 2000 && kwin_queued() - n0 < (uint64_t)want; i++) usleep(5000);
+    kc_poll(300);
+    int n = 0, other = 0;
+    while (dbreg_notify_pop(v, sizeof(v), z, sizeof(z))) {
+        if (strcmp(z, zone) == 0 && strcmp(v, "default") == 0) n++;
+        else other++;
+    }
+    CHECK_MSG(n == want && other == 0 && kwin_queued() - n0 == (uint64_t)want, "%s: %d NOTIFY(s) for %s (want %d), %d for others", what, n, zone, want, other);
+}
+static void kwin_cases(void) {
+    static const struct { const char *what; uint32_t from, to; int want; } cs[] = {
+        { "a higher serial", 1, 2, 1 }, { "the same serial, another stamp", 2, 2, 0 }, { "a serial that goes back", 5, 3, 1 }, { "a serial that wraps", 4294967295u, 1, 1 } };
+    static const char *const when[] = { "no query", "a query before the record is written", "a query after it" };
+    char zn[32], what[160], v[KARIDNS_VIEW_NAME_MAX], z[256];
+    store_zone_t rec;
+    atomic_store(&dbreg_test_commit_window_hook, kwin_hook);
+    for (int c = 0; c < 4; c++)
+        for (int w = -1; w <= 1; w++) {
+            snprintf(zn, sizeof(zn), "nw%d%d.test.", c, w + 1);
+            snprintf(what, sizeof(what), "%s, %s", cs[c].what, when[w + 1]);
+            atomic_store(&g_kwin_at, -1);
+            const int64_t s = kc_new(zn, cs[c].from);
+            while (dbreg_notify_pop(v, sizeof(v), z, sizeof(z))) {}
+            kc_pri(zn, s, 2);
+            kc_req_t *const r = kc_want(zn, 10000);
+            CHECK_MSG(r != NULL, "%s: %s was not asked for", what, zn);
+            const uint64_t n0 = kwin_queued();
+            g_kwin_zone = zn;
+            atomic_store(&g_kwin_hits, 0);
+            atomic_store(&g_kwin_at, w);
+            kc_send_pri(r, s, cs[c].to);
+            bool st = false;
+            for (int i = 0; i < 4000 && !((st = kc_rec(zn, &rec) && rec.state == STORE_STATE_STORED && rec.serial == cs[c].to && rec.stamp_gen == 2 && !(rec.flags & STORE_F_STALE)) && (w < 0 || atomic_load(&g_kwin_hits) != 0)); i++) kc_poll(5);      /* (the record is written before the query of the second moment is over) */
+            CHECK_MSG(st && (w < 0 || atomic_load(&g_kwin_hits) == 1), "%s: stored %d, the query brought the zone in: %d (want 1)", what, st, atomic_load(&g_kwin_hits));
+            kwin_check(what, zn, n0, cs[c].want);
+            atomic_store(&g_kwin_at, -1);
+            kc_change(zn, s, KDB_CH_DELETE, 0, 0, false);
+        }
+    /* a zone that is new: its first version is no change, read for a query (an entry is made; the element waits for this body, and nothing else can attach the zone) or for nobody; and a name that was deleted is new again */
+    for (int again = 0; again < 2; again++) {
+        const int64_t s = ++g_ksid;
+        const uint64_t n0 = kwin_queued();
+        kc_pri("nwn.test.", s, 1);
+        kc_req_t *const r1 = kc_want("nwn.test.", 10000);                /* (the fill's) */
+        CHECK(r1 != NULL && park_fetch_request(0, "default", "nwn.test.", KDB_FETCH_PRIO_QUERY, KDB_FETCH_FULL));
+        const int n = kc_count("nwn.test.");
+        for (const int64_t t = mono_ms(); mono_ms() - t < 10000 && kc_count("nwn.test.") == n;) kc_poll(20);
+        kc_req_t *const r2 = kc_open("nwn.test.");                       /* (the query's: it is installed as an entry) */
+        kc_send_pri(r2, s, 7 + (uint32_t)again);
+        CHECK_MSG(kw_stored("nwn.test.", 7 + (uint32_t)again, 10000) && r2 != r1 && wait_mem("nwn.test.", 10000), "a new zone: %s, in memory %d", kc_recstr("nwn.test."), in_memory("nwn.test."));
+        kc_send_pri(r1, s, 7 + (uint32_t)again);
+        kwin_check(again ? "a zone that was deleted and comes again" : "a new zone", "nwn.test.", n0, 0);
+        kc_change("nwn.test.", s, KDB_CH_DELETE, 0, 0, false);
+        drain_wakes();
+    }
+    /* the store does not take the version, and the old one is in memory by then: one NOTIFY at once, none when the disk works again and the version is written */
+    {
+        const int64_t s = kc_new("nwe.test.", 1);
+        kc_pri("nwe.test.", s, 2);
+        kc_req_t *const r = kc_want("nwe.test.", 10000);
+        const uint64_t n0 = kwin_queued();
+        int a = 0;
+        g_kwin_zone = "nwe.test.";
+        atomic_store(&g_kwin_hits, 0);
+        atomic_store(&g_kwin_at, 0);
+        atomic_store(&g_kw_err, -EIO);
+        kc_send_pri(r, s, 2);
+        for (int i = 0; i < 4000 && atomic_load(&g_kwin_hits) == 0; i++) kc_poll(5);      /* (no other query before that one: the zone would be in memory when the commit begins) */
+        CHECK_MSG(kc_until("nwe.test.", 82, 10000, &a) && atomic_load(&g_kwin_hits) == 1, "a disk that fails: %s (want 192.0.2.82), the query brought the zone in: %d", kc_str(a), atomic_load(&g_kwin_hits));
+        kwin_check("a disk that fails", "nwe.test.", n0, 1);
+        atomic_store(&g_kwin_at, -1);
+        const uint64_t n1 = kwin_queued();
+        atomic_store(&g_kw_err, 0);
+        CHECK_MSG(kw_stored("nwe.test.", 2, 70000), "the disk works again: %s", kc_recstr("nwe.test."));
+        kwin_check("the disk works again", "nwe.test.", n1, 0);
+        kc_change("nwe.test.", s, KDB_CH_DELETE, 0, 0, false);
+    }
+    atomic_store(&dbreg_test_commit_window_hook, NULL);
+    /* a zone in memory changes: its NOTIFY is a mark of the entry until the control thread's tick, or until notify-delay is over: memory-limit does not take the zone (and the mark) meanwhile */
+    {
+        const int64_t s = kc_new("nwm.test.", 1);
+        int a = 0;
+        CHECK(attach_mem("nwm.test.", 10000));
+        kc_pri("nwm.test.", s, 2);
+        kc_send_pri(kc_want("nwm.test.", 10000), s, 2);
+        CHECK_MSG(kc_until("nwm.test.", 82, 10000, &a) && kw_stored("nwm.test.", 2, 10000), "a zone in memory changes: %s", kc_str(a));
+        const char *why = NULL;
+        for (int i = 0; i < 100 && (zone_retire_process(true), why = dbreg_test_evict_why("default", "nwm.test.")) != NULL; i++) usleep(5000);
+        CHECK_MSG(why && strstr(why, "NOTIFY") && in_memory("nwm.test."), "a zone whose NOTIFY waits was taken out of memory, and the NOTIFY went with it: %s", why ? why : "evicted");
+        CHECK(notify_tick("nwm.test.") && evict_zone("nwm.test."));
+        kc_change("nwm.test.", s, KDB_CH_DELETE, 0, 0, false);
+    }
+}
+
 static int run_kind(int phase, const char *dir, const char *mode, const char *only) {
     printf("[a database primary becomes a secondary: phase %d, %s mode]\n", phase, mode);
     g_konly = only;
@@ -15200,6 +15335,7 @@ static int run_kind(int phase, const char *dir, const char *mode, const char *on
     g_ktwo = phase == 12 || phase == 13 || phase == 16 || phase == 17 || phase == 19 || phase == 20;
     g_kbulk = phase >= 13 && phase <= 20;
     kc_start(dir, mode);
+    if (phase == 24) atomic_store(&g_kwin_at, -1);
     if (phase < 2 || phase == 3 || phase == 5 || phase == 7 || phase == 9 || phase == 12 || phase >= 13) kc_hello();
     if (phase == 0) {
         kc_cases();
@@ -15219,6 +15355,9 @@ static int run_kind(int phase, const char *dir, const char *mode, const char *on
         CHECK_MSG(!g_kfrom, "no case has the name %s: phase 22 ran nothing", g_kfrom);
     }
     else if (phase == 23) kw_cases();
+    else if (phase == 24) {
+        kwin_cases();
+    }
     else if (phase == 7) kw_leave();
     else if (phase == 8) kw_restarted();
     else if (phase == 9) kt_leave();
@@ -15679,9 +15818,9 @@ static int run_hide(const char *dir, const char *mode) {
 /* One part, on a new store of its own.  0: the cases, 1: the restart (phases 1 and 2 on one store), 2: hide, 3: the writes that fail and a restart (phases 3 and 4), 4: back to a primary and a
  * restart (phases 5 and 6), 5: the write of a new primary fails and a restart (7 and 8), 6: what a third review found and a restart (9 and 10), 7: a loader without the store protocol (11), 8: two
  * views with a database each (12), 9 to 16: the unlogged first fill (13 to 20), 17 to 19: the cases of part 0 that wait for long (21 to 23). */
-#define KIND_PARTS 20
+#define KIND_PARTS 21
 static int kind_part(const char *self, int part, const char *mode, const char *only) {
-    static const struct { int first, last; } ph_of[KIND_PARTS] = { { 0, 0 }, { 1, 2 }, { 0, -1 }, { 3, 4 }, { 5, 6 }, { 7, 8 }, { 9, 10 }, { 11, 11 }, { 12, 12 }, { 13, 13 }, { 14, 14 }, { 15, 15 }, { 16, 16 }, { 17, 17 }, { 18, 18 }, { 19, 19 }, { 20, 20 }, { 21, 21 }, { 22, 22 }, { 23, 23 } };
+    static const struct { int first, last; } ph_of[KIND_PARTS] = { { 0, 0 }, { 1, 2 }, { 0, -1 }, { 3, 4 }, { 5, 6 }, { 7, 8 }, { 9, 10 }, { 11, 11 }, { 12, 12 }, { 13, 13 }, { 14, 14 }, { 15, 15 }, { 16, 16 }, { 17, 17 }, { 18, 18 }, { 19, 19 }, { 20, 20 }, { 21, 21 }, { 22, 22 }, { 23, 23 }, { 24, 24 } };
     const char *tmp = getenv("TMPDIR");
     int bad = 0;
     char dir[600], cmd[1000];
@@ -15704,7 +15843,7 @@ static int kind_part(const char *self, int part, const char *mode, const char *o
 /* The parts in processes of their own (what: NULL both, "kind" or "hide"; mode: NULL both; only: one case of the first).  They wait for most of their time (a loader that is silent, a retry), and one
  * after the other they took 24 minutes: so TEST_DB_STORE_JOBS of them (default 6) run at a time, the long ones first.  What each writes is printed when it has ended, in the order of the start. */
 static int kind_main(const char *self, const char *what, const char *mode, const char *only) {
-    static const int order[KIND_PARTS] = { 0, 18, 17, 19, 9, 8, 15, 13, 14, 16, 10, 11, 12, 5, 6, 1, 3, 4, 7, 2 };
+    static const int order[KIND_PARTS] = { 0, 18, 17, 19, 9, 8, 15, 13, 14, 16, 10, 11, 12, 5, 6, 1, 3, 4, 20, 7, 2 };
     if (only) {                                                           /* (`kind MODE lost`, `kind MODE native-restart`: one part alone) */
         const int one = strcmp(only, "lost") == 0 ? 3 : strcmp(only, "native-restart") == 0 ? 4 : strcmp(only, "write-restart") == 0 ? 5 : strcmp(only, "review-restart") == 0 ? 6 : strcmp(only, "batch") == 0 ? 7 : strcmp(only, "two-views") == 0 ? 8 : strcmp(only, "fill-away") == 0 ? 9 : strcmp(only, "fill-short") == 0 ? 10 : strcmp(only, "fill-refused") == 0 ? 11 : strcmp(only, "fill-one-view") == 0 ? 12 : strcmp(only, "fill-gap") == 0 ? 13 : strcmp(only, "fill-passes") == 0 ? 14 : strcmp(only, "fill-silent") == 0 ? 15 : strcmp(only, "fill-silent-all") == 0 ? 16 : 0;
         return kind_part(self, one, mode ? mode : "map", only);

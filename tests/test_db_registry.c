@@ -3363,6 +3363,7 @@ static void test_prev_db(void) {
     CHECK(d1.previous == zone_xr(z[0])->prev->bytes + zone_xr(z[2])->prev->bytes);
 
     /* the limit is far below what the zones need: every previous version goes first, then zones are taken out */
+    for (size_t i = 0; i < sizeof(z) / sizeof(z[0]); i++) atomic_store(&z[i]->notify_now, false);      /* (the control thread has sent their NOTIFYs: a zone whose NOTIFY waits is not taken out) */
     usleep(200 * 1000);                                                           /* (a zone is not taken out within 100 ms of its load) */
     dbreg_cache_set_limit(d1.resident / 2);
     (void)dbreg_cache_round();
@@ -3458,6 +3459,8 @@ static void test_evict_drops_ixfr_history(void) {
         CHECK(d1.resident - d0.resident <= resident_one + 2048);               /* the same zone, the same figure: no drift from cycle to cycle */
         zone_prev_expire(time(NULL) + 1000000);                                /* (the version kept for rollback and the replaced ones hold the entry: it is evicted only when nothing else does) */
         zone_retire_process(true);
+        CHECK(!dbreg_test_evict("default", nm));                             /* (its NOTIFY waits for the control thread: it would be lost with the entry) */
+        atomic_store(&e->notify_now, false);
         CHECK(dbreg_test_evict("default", nm));
         CHECK(e->ixfr_history.count == 0 && history_charge(e) == 0);           /* the differences went with the data, not with the entry */
         zone_bytes_get(ZBYTES_DB, &d1);
@@ -3539,6 +3542,7 @@ static void test_zone_fixed_charge(void) {
         zone_prev_expire(time(NULL) + 1000000);
         zone_retire_process(true);
         /* the zone leaves memory: its version and the entry's share go to the retired total together (the entry is freed with a snapshot's garbage) */
+        atomic_store(&e->notify_now, false);                                   /* (the control thread has sent its NOTIFY) */
         CHECK(dbreg_test_evict("default", nm));
         zone_bytes_get(ZBYTES_DB, &d1);
         CHECK(d1.resident == d0.resident);

@@ -4602,6 +4602,29 @@ int dbreg_test_told(int op, uint32_t zid, uint32_t hash, uint32_t rec, uint32_t 
 }
 #endif
 
+/* the two moments of a commit in which a query may bring the zone into memory: 0: before its record is read and written (the version of before), 1: after that and before the registry's lock (the new one) */
+#ifdef KARIDNS_UNIT_TEST
+void (*_Atomic dbreg_test_commit_window_hook)(int where, const char *view, const char *name);
+static void commit_window(int where, const char *view, const char *name) {
+    void (*h)(int, const char *, const char *) = atomic_load_explicit(&dbreg_test_commit_window_hook, memory_order_acquire);
+    if (h) h(where, view, name);
+}
+#elif defined(KARIDNS_TEST_EVICT)
+static void commit_window(int where, const char *view, const char *name) {      /* (KARIDNS_TEST_COMMIT_WINDOW=<0 or 1>:<ms>:<zone>[,...]: the moment lasts so long for this zone) */
+    (void)view;
+    int w = 0, ms = 0;
+    char zn[256];
+    const char *e = getenv("KARIDNS_TEST_COMMIT_WINDOW");
+    for (; e; e = strchr(e, ',') ? strchr(e, ',') + 1 : NULL)
+        if (sscanf(e, "%d:%d:%255[^,]", &w, &ms, zn) == 3 && w == where && ms > 0 && ms <= 60000 && strcasecmp(zn, name) == 0) break;
+    if (!e) return;
+    syslog(LOG_INFO, "[Test] the commit of zone '%s' waits for %d ms (moment %d)", name, ms, where);
+    const struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
+    nanosleep(&ts, NULL);
+}
+#else
+#define commit_window(where, view, name) ((void)0)
+#endif
 static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_t *entry, bool created, int64_t source_id, uint32_t serial, const uint8_t digest[32],
                               bool *shadowed, const dbreg_attach_info_t *offered, bool locked, const cfg_look_t *look_in, commit_post_t *post) {
     const dbdir_ops_t *ops = dbdir();
@@ -4614,6 +4637,7 @@ static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_
     bool rec_stuck = false;       /* the record could not be written either: it has the serial of the version before */
     int pin_fail_err = 0;
     if (!offered) {
+        if (created) commit_window(0, view, name);
         has_prev = ops->rec_get(view, name, &prev);
         had_rec = has_prev && (prev.state == 2 /* STORE_STATE_STORED */ || prev.serial != 0);      /* (a record of the reconcile that no version came for yet is no version: a first fill is no change, no NOTIFY) */
         int pr = ops->put(view, name, entry, source_id, serial, digest, ops->settings_id(store_entry_settings(entry)), &zid);
@@ -4650,6 +4674,7 @@ static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_
             }
         }
     }
+    if (created && !offered && !have_lock) commit_window(1, view, name);
     int rc = -1;
     bool err_sink = false;                                  /* the text of the zone is forgotten in the file ring too: after the lock (dbreg_err_forget()) */
     uint32_t err_zid = ZREF_NOZID;
@@ -4703,7 +4728,10 @@ static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_
     uint32_t sec_serial = 0;
     const bool was_sec = heap && db_secondary_serial(zdir_entry(heap), &sec_serial);      /* (the record of a secondary has no version) */
     const bool had_version = cur != NULL || had_rec || was_told || was_sec || (heap_out && heap->last_result == DBREG_APPLIED) || (!fresh && z->digest && z->last_result == DBREG_APPLIED && (z->kind & ZDIR_K_STORED) && zdir_serial(z) != 0);      /* (an element made for a fetch has what the record says: a record that no version came for has the serial 0) */
-    const uint32_t old_serial = cur ? zdir_serial(z) : was_sec ? sec_serial : told_known ? told : had_rec ? prev.serial : zdir_serial(heap_out ? heap : z);
+    /* A new entry is made for a zone that was not in memory: the version of before is that of its record, as it was before the write above, and the change is told for it.  What is in memory now says nothing of it:
+     * a query may have attached the zone since, from the record of before the write (the old version) or of after it (this one); looked at instead of the record, both lost the NOTIFY (0.7.0 to 0.7.2) */
+    const bool by_rec = created && !offered && (had_rec || was_told);
+    const uint32_t old_serial = cur && !by_rec ? zdir_serial(z) : was_sec ? sec_serial : told_known ? told : had_rec ? prev.serial : zdir_serial(heap_out ? heap : z);
     /* the first fill over the limit: the zone is in the store and is not attached (its data would only be taken out again) */
     const uint8_t cm = store_entry_settings(entry) ? store_entry_settings(entry)->ext.cache_mode : 0;
     const bool cold = !offered && created && t_commit_put_err == 0 && !cur && !heap && !had_rec && !was_told && !sh && cm != 1 && dbreg_cache_limit() && dbreg_cache_over_high(0);      /* (a version that the store did not take is in memory alone: a query may wait for it) */
@@ -4771,7 +4799,7 @@ static int dbreg_commit_store(const char *view, const char *name, zone_db_entry_
     }
     if (created) zone_glue_note_arrival(view, name);
     if (alias_touch) alias_notify();
-    if ((z->flags & ZDIR_F_NOTIFY_DUE) || (created && !cur && had_version && (old_serial != serial || (was_told && !told_known)) && !sh)) (void)nrn_queue_locked(z, rv->name);
+    if ((z->flags & ZDIR_F_NOTIFY_DUE) || (created && (!cur || by_rec) && had_version && (old_serial != serial || (was_told && !told_known)) && !sh)) (void)nrn_queue_locked(z, rv->name);
     if (!offered && has_prev) {
         if (!rec_stuck) rec_told_drop_locked(prev.zid);
         else if (!sh) rec_told_set_locked(prev.zid, h, prev.serial, serial);
@@ -6011,6 +6039,8 @@ void dbreg_set_pending_notify(void (*cb)(void)) { atomic_store_explicit(&g_pendi
  * The entry is not freed here: a reader of the index may hold it, and so may a control command with a retained snapshot.  Its reference goes
  * with the replaced-entry list (rv->repl) to the garbage of the snapshot that the next delta retires, and is given back when that snapshot is
  * drained, exactly as a replaced entry's is.  Until then the version's bytes are in the retired total (not the resident one), and in g_evict_inflight. */
+/* a NOTIFY for the zone in memory waits for the control thread (its next tick, or notify-delay): the request is a mark of the entry and would go with it */
+static bool notify_waits(const zone_db_entry_t *e) { return atomic_load_explicit(&e->notify_now, memory_order_acquire); }
 static uint64_t store_detach_locked(dbreg_view_t *rv, dbreg_zone_t *z);
 static uint64_t dbreg_evict_locked(dbreg_view_t *rv, dbreg_zone_t *z) {
     if (z->kind & ZDIR_K_STORED) return store_detach_locked(rv, z);          /* 0.7 S3: a zone of the store leaves memory: the record stays, the element goes (no snapshot is published) */
@@ -6020,7 +6050,7 @@ static uint64_t dbreg_evict_locked(dbreg_view_t *rv, dbreg_zone_t *z) {
         atomic_load_explicit(&z->state, memory_order_relaxed) != ZDIR_ST_RESIDENT || e->evicted_bytes)
         return 0;
     if (!z->shadowed && zdir_lookup(dbreg_active_dir_locked(rv->name), z->name) != z) return 0;      /* (one that "database none;" hides is in no index) */
-    if (nrn_pending_locked(rv->name, z->name)) return 0;       /* its NOTIFY is queued: sent from the apex it has, not from one made out of the image */
+    if (notify_waits(e) || nrn_pending_locked(rv->name, z->name)) return 0;       /* its NOTIFY is queued: sent from the apex it has, not from one made out of the image */
     if (atomic_load_explicit(&e->active_axfr, memory_order_acquire) > 0 || atomic_load_explicit(&e->is_transferring, memory_order_acquire)) return 0;
     /* more than the registry's reference: a zone { in-view } of another view shares the entry (it would go on serving it), or an object of the entry
      * waits on the retire stack; not now */
@@ -6117,7 +6147,7 @@ static uint64_t store_detach_x_locked(dbreg_view_t *rv, dbreg_zone_t *z, bool fo
         store_elem_queued_note(z, "detach");
         return 0;
     }
-    if (nrn_pending_locked(rv->name, z->name)) return 0;       /* its NOTIFY is queued: the control thread looks the zone up in memory */
+    if ((!force && notify_waits(e)) || nrn_pending_locked(rv->name, z->name)) return 0;       /* its NOTIFY is queued: the control thread looks the zone up in memory */
     if (atomic_load_explicit(&e->active_axfr, memory_order_acquire) > 0 || atomic_load_explicit(&e->is_transferring, memory_order_acquire)) return 0;
     if (atomic_load_explicit(&e->snapshot_refs, memory_order_acquire) != 1) return 0;     /* (a reader that holds the entry with a reference, or an object of the entry on the retire stack) */
     if (pthread_mutex_trylock(&e->writer_lock) != 0) return 0;
@@ -7303,7 +7333,7 @@ const char *dbreg_test_evict_why(const char *view, const char *name) {
     else if (!dbreg_evict_locked(rv, z)) {
         if (atomic_load_explicit(&e->active_axfr, memory_order_acquire) > 0 || atomic_load_explicit(&e->is_transferring, memory_order_acquire)) why = "evict refused: a zone transfer holds the zone";
         else if ((z->flags & ZDIR_F_PIN) || (z->sig_hold & ZDIR_SIG_MEM) || atomic_load_explicit(&e->updated, memory_order_relaxed)) why = "evict refused: the zone is pinned (a dynamic UPDATE changed it, or the signer waits)";
-        else if (nrn_pending_locked(rv->name, z->name)) why = "evict refused: a NOTIFY for the zone is queued";
+        else if (notify_waits(e) || nrn_pending_locked(rv->name, z->name)) why = "evict refused: a NOTIFY for the zone is queued";
         else if (atomic_load_explicit(&e->snapshot_refs, memory_order_acquire) != 1) why = "evict refused: a reader or another view still holds the zone";
         else why = "evict refused: the zone is busy (not a primary database zone, or its writer lock is held)";
     }
