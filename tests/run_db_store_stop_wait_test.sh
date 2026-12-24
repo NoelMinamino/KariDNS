@@ -6,7 +6,11 @@
 # stop of its store is given up to 120 s.  The test build (karidns-evict) makes that stop take KARIDNS_TEST_STORE_STOP_DELAY_MS longer.  Checked:
 #   1. a stop of the store of 15 s: the Manager says at 10 s that it waits, kills nothing, the server ends after the delay, and the next start finds the store clean with every zone;
 #   2. a second SIGTERM while the Manager waits kills the Backend at once (said in the log), and the next start finds the stop unclean;
-#   3. a server without a database store is not waited for: the stop is as quick as before.
+#   3. a server without a database store is not waited for: the stop is as quick as before;
+#   4. while a server stops (it takes 8 s longer here) another start with the same control socket is refused, with "pid-file none" and for a secondary with a zone store and no database
+#      (the listening socket is closed last; a second server would share the port with the old one and run without its store);
+#   5. the manager is killed (kill -9): another start is refused although nobody locks the PID file any more, and one SIGTERM of the operator to the Backend is the first one: the store gets
+#      its clean checkpoint.
 # Root only (the loader runs as nobody, as in the other DB store tests); SKIP otherwise, and without sqlite3 / the test build.
 . "$(dirname "$0")/lib_proc.sh"
 set -u
@@ -38,7 +42,7 @@ SRV=""
 cleanup() {
     set +e
     [ -n "$SRV" ] && kari_kill_tree "$SRV"
-    kari_kill_conf "$T/a.conf" "$T/n.conf"
+    kari_kill_conf "$T/a.conf" "$T/n.conf" "$T/p.conf" "$T/s.conf"
     if [ -n "${KEEP:-}" ]; then echo "(kept $T)"; else rm -rf "$T"; fi
 }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
@@ -72,6 +76,12 @@ EOF
 }
 mkconf a "store \"$T/store\"; store-threads 2;"
 mkconf n "store none;"
+mkdir "$T/run"; sed "s|pid-file \"none\"|pid-file \"$T/run/p.pid\"|" "$T/a.conf" > "$T/p.conf"
+cat > "$T/s.conf" <<EOF
+options { user "$RUNUSER"; pid-file "none"; listen-on { 127.0.0.1; }; port $PA; zone-store "$T/zstore"; };
+control-channel { socket "$T/a.sock"; secret "$SECRET"; };
+zone "sec.test" { type secondary; primaries { 127.0.0.1 port $((PA + 1)); }; };
+EOF
 sf() { $KA store -k 2>/dev/null | sed -n "s/^$1=//p" | head -1; }
 waitfor() { w=$1; shift; i=0; while kari_poll i $((w * 10)) $((w + 60)); do "$@" && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
 stored_all() { [ "$(sf store.zones.stored)" -ge "$NZ" ] 2>/dev/null && [ "$(sf store.bulk.active)" = 0 ] && [ "$(sf store.bulk.end_pending)" = 0 ]; }
@@ -123,6 +133,46 @@ start n n1.log 15000 || exit 1
 kill -TERM "$SRV"
 gone 60 && pass "the server ended $ELAPSED s after SIGTERM" || fail "the server is still there 60 s after SIGTERM"
 [ "$ELAPSED" -lt 14 ] && ! grep -q "it is given up to" "$T/n1.log" && pass "it was not waited for (no store: the delay of the knob is that of a Backend that ignores SIGTERM)" || fail "the server without a store was waited for ($ELAPSED s): $(grep 'Manager' "$T/n1.log" | tail -2)"
+SRV=""
+
+echo "== 4. another start while the server stops"
+# second CONF WHAT: a start with the same configuration is refused, because the old server is there
+second() {
+    timeout 30 "$KARIDNS" -c "$T/$1.conf" -f > "$T/second.log" 2>&1; _rc=$?
+    [ $_rc -ne 0 ] && [ $_rc -ne 124 ] && grep -q "(start.running) Another KariDNS instance is already running (control socket" "$T/second.log" && pass "$2: refused" || { fail "$2: exit status $_rc"; tail -3 "$T/second.log"; }
+}
+bgone() { ! kill -0 "$BP" 2>/dev/null; }
+start a b1.log 8000 || exit 1
+kill -TERM "$SRV"
+kari_wait_log "$T/b1.log" "\[Backend\] Shutting down" 30 || fail "the Backend does not stop"
+second a "pid-file none"
+gone 60 && pass "the old server ended ($ELAPSED s)" || fail "the old server is still there"
+SRV=""
+env KARIDNS_TEST_STORE_STOP_DELAY_MS=8000 "$KARIDNS" -c "$T/s.conf" -f > "$T/s1.log" 2>&1 & SRV=$!
+up_s() { $KA status > /dev/null 2>&1; }
+waitfor 30 up_s || fail "the secondary did not come up: $(tail -3 "$T/s1.log")"
+kill -TERM "$SRV"
+kari_wait_log "$T/s1.log" "\[Backend\] Shutting down" 30 || fail "the Backend does not stop"
+second s "a secondary with a zone store"
+gone 60 || fail "the old server is still there"
+SRV=""
+
+echo "== 5. the manager is killed, then one SIGTERM"
+start p p1.log 8000 || exit 1
+waitfor 120 stored_all || fail "the store holds $(sf store.zones.stored) of $NZ"
+BP=$(for k in $(pgrep -P "$SRV"); do procstat -t "$k" 2>/dev/null | grep -q kd-control && echo "$k"; done)
+kill -9 "$SRV"; wait "$SRV" 2>/dev/null; SRV=""
+kari_wait_log "$T/p1.log" "\[Backend\] Shutting down" 30 && pass "the Backend ($BP) stops when its manager is gone" || fail "the Backend goes on"
+second p "a PID file whose manager was killed"
+bgone && fail "the Backend is gone already: the SIGTERM below tests nothing"
+kill -TERM "$BP"
+sleep 1
+bgone && fail "the first SIGTERM ended the Backend at once" || pass "the first SIGTERM of the operator does not cut the stop short"
+waitfor 60 bgone && pass "the Backend ended" || fail "the Backend is still there"
+start p p2.log 0 || exit 1
+[ "$(sf store.recovery.was_clean)" = 1 ] && pass "the store got its clean checkpoint" || fail "the next start: was_clean=$(sf store.recovery.was_clean)"
+kill -TERM "$SRV"
+gone 60 || fail "the server is still there 60 s after SIGTERM (no delay)"
 SRV=""
 
 echo "run_db_store_stop_wait_test: $PASS passed, $FAILS failed"

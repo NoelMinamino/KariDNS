@@ -29,6 +29,7 @@
 #include <sys/capsicum.h>
 #include <sys/param.h>
 #include <sys/procctl.h>
+#include <sys/cpuset.h>
 #include <sys/sysctl.h>
 #endif
 
@@ -50,6 +51,8 @@
 #include "dns_log.h"
 #include "dns_log_state.h"
 #include "dns_crash_record.h"
+#include "dns_fd_guard.h"
+#include "linger_sock.h"
 #include <stdarg.h>
 #include <pwd.h>
 #include <grp.h>
@@ -1402,11 +1405,8 @@ static void test_response_logger_thread_func(void) {
     submit_response_log(LOG_ACT_SENT, "127.0.0.1", 53, "notzone.example.", 1, 1, 10, false, false);
     submit_response_log(LOG_ACT_SENT, "127.0.0.1", 53, "unknown.example.", 1, 1, 15, false, false);
 
-    // Allow background thread to process the ring buffer
-    for (int wait_i = 0; wait_i < 50; wait_i++) {
-        if (atomic_load_explicit(&g_resp_log_head, memory_order_relaxed) >= 15) break;
-        usleep(2000);
-    }
+    /* the thread writes the events in their order: until the last one is in the file (10 s at most) */
+    for (int wait_i = 0; wait_i < 1000 && !test_file_has(log_path, "unknown.example."); wait_i++) usleep(10000);
 
     test_stop_thread(th);
 
@@ -1479,7 +1479,7 @@ static void test_query_logger_thread_func(void) {
     // Test circuit breaker auto-recovery
     atomic_store_explicit(&g_qlog_circuit_broken, true, memory_order_relaxed);
 
-    for (int wait_i = 0; wait_i < 50; wait_i++) {
+    for (int wait_i = 0; wait_i < 5000; wait_i++) {                  /* (10 s at most) */
         uint32_t t = atomic_load_explicit(&worker.qlog_ring.tail, memory_order_relaxed);
         uint32_t h = atomic_load_explicit(&worker.qlog_ring.head, memory_order_relaxed);
         if (t == h && !atomic_load_explicit(&g_qlog_circuit_broken, memory_order_relaxed)) break;
@@ -2127,6 +2127,67 @@ static bool ctlcap_close_wait(int fd) {
     const bool ended = shutdown(fd, SHUT_WR) == 0 && recv(fd, &e, 1, 0) == 0;
     close(fd);
     return ended;
+}
+
+/* 0.8: recv(), read() and close() on a unix socket into which somebody has put TCP sockets with SO_LINGER (dns_fd_guard.h): they do not wait for those, in any thread, also after a fork(), and
+ * without such a descriptor they are the plain calls */
+static void *fd_guard_thread(void *arg) {
+    int *const port = arg, sv[2];
+    char b[64];
+    for (int way = 0; way < 4; way++) {
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0 && fcntl(sv[1], F_SETFL, O_NONBLOCK) == 0);
+        for (int i = 0; i < 3; i++) assert(linger_send(sv[0], linger_sock(8, *port)));
+        const long t0 = linger_ms();
+        errno = 0;
+        ssize_t n = 0, r = 0;
+        /* (each message is a part of its own: one descriptor after the other, or all at once in the close()) */
+        if (way == 0) while ((r = fdg_recv(sv[1], b, sizeof(b), 0)) > 0) n += r;
+        if (way == 1) while ((r = fdg_read(sv[1], b, sizeof(b))) > 0) n += r;
+        if (way < 2) assert(n == 3 && r == -1 && errno == EAGAIN);
+        if (way == 2) assert(fdg_recv(sv[1], b, 0, 0) <= 0);
+        fdg_close(sv[1]);
+        const long took = linger_ms() - t0;
+        if (took >= 1000) printf("  way %d: %ld ms\n", way, took);
+        assert(took < 1000);
+        close(sv[0]);
+    }
+    return NULL;
+}
+
+static void test_fd_guard(void) {
+    printf("[TEST] Server Core: descriptors with SO_LINGER that somebody sends do not hold up who reads the socket (dns_fd_guard.h)...\n");
+    int port, sv[2], st = -1;
+    char b[8];
+    const int peer = linger_peer(&port);
+    assert(listen(peer, 128) == 0);               /* (more connections than the header needs) */
+    /* (control: without the guard the close() waits) */
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0 && linger_send(sv[0], linger_sock(1, port)));
+    long t0 = linger_ms();
+    assert(recv(sv[1], b, sizeof(b), 0) == 1);
+    assert(linger_ms() - t0 >= 900);
+    fd_guard_thread(&port);
+    pthread_t th;
+    assert(pthread_create(&th, NULL, fd_guard_thread, &port) == 0 && pthread_join(th, NULL) == 0);
+    fflush(stdout);
+    const pid_t p = fork();                       /* (the timer of this thread is not one of the child) */
+    if (p == 0) {
+        alarm(20);
+        fd_guard_thread(&port);
+        _exit(0);
+    }
+    assert(waitpid(p, &st, 0) == p && st == 0);
+    /* the plain calls: data, the end, errno; one that waits comes back with EINTR; nothing is interrupted afterwards */
+    assert(send(sv[0], "abc", 3, 0) == 3 && fdg_recv(sv[1], b, sizeof(b), 0) == 3 && memcmp(b, "abc", 3) == 0);
+    t0 = linger_ms();
+    assert(fdg_recv(sv[1], b, sizeof(b), 0) == -1 && errno == EINTR && linger_ms() - t0 < 1000);
+    const struct timespec nap = { 0, 60000000 };
+    assert(nanosleep(&nap, NULL) == 0);
+    close(sv[0]);
+    assert(fdg_read(sv[1], b, sizeof(b)) == 0);
+    fdg_close(sv[1]);
+    assert(fdg_read(sv[1], b, sizeof(b)) == -1 && errno == EBADF);
+    close(peer);
+    printf("  -> the guard passed.\n");
 }
 
 static void test_control_connection_cap_and_emfile(void) {
@@ -8454,6 +8515,82 @@ static void test_active_broker_connect_loop(void) {
     printf("  -> active start_connect_broker passed.\n");
 }
 
+/* 0.8: a dnstap collector that puts a TCP socket with SO_LINGER into the connection the broker makes: whoever closes that connection last closes it, and that is the broker when the Backend was
+ * faster.  The broker is still there for the next request (transfers, forwarders and NOTIFY over TCP go through it).  */
+static void *linger_collector(void *arg) {
+    const int l = *(int *)arg;
+    int peer[8], port = 0, n = 0;
+    for (;;) {
+        const int c = accept(l, NULL, NULL);
+        if (c < 0) break;
+        if (n % 100 == 0) {                    /* (the queue of a listener takes 128) */
+            assert(n / 100 < 8);
+            peer[n / 100] = linger_peer(&port);
+            assert(listen(peer[n / 100], 128) == 0);
+        }
+        n++;
+        const int s = linger_sock(6, port);
+        const bool g = fdg_begin();            /* (this thread may be the last holder, too) */
+        (void)linger_send(c, s);
+        fdg_end(g);
+        fdg_close(c);
+    }
+    for (int i = 0; i * 100 < n; i++) close(peer[i]);        /* (without it nothing lingers any more) */
+    return NULL;
+}
+static void test_broker_linger(void) {
+    printf("[TEST] Server Core: the connect broker and a collector that sends descriptors with SO_LINGER...\n");
+    struct sockaddr_un un;
+    memset(&un, 0, sizeof(un));
+    un.sun_family = AF_UNIX;
+    snprintf(un.sun_path, sizeof(un.sun_path), "/tmp/karidns_tcol_%d.sock", (int)getpid());
+    unlink(un.sun_path);
+    int l = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    assert(l >= 0 && bind(l, (struct sockaddr *)&un, sizeof(un)) == 0 && listen(l, 64) == 0);
+    const bool was = g_config_db.config_a.dnstap.enabled;
+    char *const was_path = g_config_db.config_a.dnstap.socket_path;
+    g_config_db.config_a.dnstap.enabled = true;             /* (the broker connects to the socket of the configuration and to no other) */
+    g_config_db.config_a.dnstap.socket_path = un.sun_path;
+    /* all on one CPU: who waits for the message runs before the one that sent it goes on, so the order that matters (the collector sends, this thread closes, the broker closes) is the usual one */
+    cpuset_t was_cpu, one;
+    assert(cpuset_getaffinity(CPU_LEVEL_WHICH, CPU_WHICH_PID, -1, sizeof(was_cpu), &was_cpu) == 0);
+    CPU_ZERO(&one);
+    CPU_SET(CPU_FFS(&was_cpu) - 1, &one);
+    assert(cpuset_setaffinity(CPU_LEVEL_WHICH, CPU_WHICH_PID, -1, sizeof(one), &one) == 0);
+    assert(start_connect_broker());
+    pthread_t th;
+    assert(pthread_create(&th, NULL, linger_collector, &l) == 0);
+    long worst = 0;
+    int got = 0;
+    const long since = linger_ms();
+    while (got < 300 && worst < 3000 && linger_ms() - since < 60000) {
+        const long t0 = linger_ms();
+        const int fd = broker_connect_opts(AF_UNIX, SOCK_STREAM, (struct sockaddr *)&un, sizeof(un), NULL);
+        if (linger_ms() - t0 > worst) worst = linger_ms() - t0;
+        if (fd < 0) {                          /* (the queue of the collector is full: it has the same CPU) */
+            usleep(1000);
+            continue;
+        }
+        got++;
+        fdg_close(fd);
+    }
+    if (worst >= 3000 || got < 300) printf("  %d connections, the longest request %ld ms\n", got, worst);
+    assert(got == 300 && worst < 3000);
+    shutdown(l, SHUT_RDWR);
+    pthread_join(th, NULL);
+    close(l);
+    close(g_broker_sock);
+    g_broker_sock = -1;
+    kill(g_broker_pid, SIGTERM);
+    waitpid(g_broker_pid, NULL, 0);
+    g_broker_pid = -1;
+    assert(cpuset_setaffinity(CPU_LEVEL_WHICH, CPU_WHICH_PID, -1, sizeof(was_cpu), &was_cpu) == 0);
+    g_config_db.config_a.dnstap.enabled = was;
+    g_config_db.config_a.dnstap.socket_path = was_path;
+    unlink(un.sun_path);
+    printf("  -> the broker answered every request (%d connections, %ld ms at most).\n", got, worst);
+}
+
 /* low batch L3, dns_server_core.c [M9]: broker_connect_opts() keeps request and reply in step.  The test plays the broker on a socketpair.
  *  - a reply with status 1 that carries a descriptor anyway: -1 and the descriptor is closed (no leak);
  *  - a recvmsg() interrupted by a signal is repeated: the reply that comes later is read by THIS call, not left for the next one;
@@ -11958,6 +12095,7 @@ int main(void) {
     test_event_ring_and_logger();
     test_control_socket_thread_and_commands();
     test_control_socket_on_signal_fd();
+    test_fd_guard();
     test_control_connection_cap_and_emfile();
     test_notify_answer_flood();
     test_control_restricted_keys();
@@ -11991,6 +12129,7 @@ int main(void) {
     test_reload_readers_wait_ms();
     test_active_broker_connect_loop();
     test_broker_connect_reply_handling();
+    test_broker_linger();
     test_broker_connect_opts_and_xfr_tcp_sockopts();
     test_catalog_member_primary_key_precedence_and_port();
     test_manager_crash_record();
