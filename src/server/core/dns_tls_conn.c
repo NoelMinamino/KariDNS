@@ -113,6 +113,14 @@ static int flush_closes(tls_back_t *b) {
   return 1;
 }
 
+bool tls_back_room(tls_back_t *b) {
+  if (!b->epoch || b->broken) return true;
+  const int c = flush_closes(b);
+  const int64_t room = tls_ring_room(&b->a);
+  if (c < 0 || room < 0) broken(b, TLS_BAD_POSITION);
+  return b->broken || (c > 0 && room >= (int64_t)b->reserve);
+}
+
 bool tls_back_end(tls_back_t *b, const tls_query_t *q, const uint8_t *msg, size_t len) {
   uint8_t k = 0;
   tls_slot_t *s = NULL;
@@ -177,12 +185,9 @@ static tls_back_event_t take(tls_back_t *b, const tls_frame_t *f, tls_back_got_t
 }
 
 tls_back_event_t tls_back_next(tls_back_t *b, tls_back_got_t *e, uint8_t *buf) {
-  if (b->broken) return TLS_B_BROKEN;
   if (!b->epoch) return TLS_B_NONE;
-  const int c = flush_closes(b);
-  const int64_t room = tls_ring_room(&b->a);
-  if (c < 0 || room < 0) return broken(b, TLS_BAD_POSITION);
-  if (c == 0 || room < (int64_t)b->reserve) return TLS_B_FULL;
+  if (!tls_back_room(b)) return TLS_B_FULL;      /* (true for a broken link) */
+  if (b->broken) return TLS_B_BROKEN;
   tls_frame_t f;
   tls_broken_t why = TLS_OK;
   const int r = tls_ring_get(&b->q, &f, buf, &why);

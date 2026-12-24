@@ -35,7 +35,7 @@ my ($R, $F, $B) = ('src/tls/tls_ring.c', 'src/tls/tls_conn.c', 'src/server/core/
 my @m = (
     # ---- the mutants of the model of the design, 9.1 (the ones for zone transfers come with these)
     ['model', '1 a generation is used twice', $B, '.gen = ++b->gen, .from', '.gen = b->gen ? b->gen : ++b->gen, .from'],
-    ['model', '2 a query is taken without room for its answer', $B, '  if (c == 0 || room < (int64_t)b->reserve) return TLS_B_FULL;', '  if (c == 0) return TLS_B_FULL;'],
+    ['model', '2 a query is taken without room for its answer', $B, 'return b->broken || (c > 0 && room >= (int64_t)b->reserve);', 'return b->broken || c > 0;'],
     ['model', '3 a query without an answer gets no NONE', $B, '  const int r = tls_ring_put(&b->a, &f, &v, none ? 0 : 1);', '  if (none) { s->nopen--; s->qid[k] = s->qid[s->nopen]; s->since[k] = s->since[s->nopen]; return true; }' . "\n" . '  const int r = tls_ring_put(&b->a, &f, &v, none ? 0 : 1);'],
     ['model', '5 a late answer goes to whoever has the slot now', $B, '    if (s->state != TLS_S_UP || s->gen != q->gen) s = NULL;', '    if (s->state != TLS_S_UP) s = NULL;'],
     # (with a place more in its own array, or it only writes over the end of that)
@@ -163,7 +163,7 @@ my @m = (
     ['unit', 'QUERY: after CLOSE', $B, '  if (s->state == TLS_S_CLOSING) return TLS_B_OTHER;', ''],
     ['unit', 'QUERY: the 17th', $B, '  if (s->nopen >= TLS_OPEN_MAX) return broken(b, TLS_BAD_QUERY);', '  if (s->nopen >= TLS_OPEN_MAX) return TLS_B_OTHER;'],
     ['unit', 'QUERY: a number twice', $B, '    if (s->qid[k] == f->qid) return broken(b, TLS_BAD_QUERY);', ''],
-    ['unit', 'next: goes on with a broken link', $B, "  if (b->broken) return TLS_B_BROKEN;\n  if (!b->epoch) return TLS_B_NONE;", '  if (!b->epoch) return TLS_B_NONE;'],
+    ['unit', 'next: goes on with a broken link', $B, "  if (b->broken) return TLS_B_BROKEN;\n", ''],
     # ---- the Backend: ends, closes, ticks
     ['unit', 'the ticks of the last link count for the next one', $B, "  b->stuck = 0;\n  b->stuck_at = 1;\n", ''],
     ['unit', 'end: the epoch', $B, ' && q->epoch == b->epoch', ''],
@@ -174,7 +174,7 @@ my @m = (
     ['unit', 'end: the time of the last query is lost', $B, "  s->since[k] = s->since[s->nopen];\n  return true;", '  return true;'],
     ['unit', 'a new link counts its connections from 1 again', $B, "  b->epoch = 0;\n  b->broken = TLS_OK;", "  b->epoch = 0;\n  b->gen = 0;\n  b->broken = TLS_OK;"],
     ['unit', 'the reserve has no room for a CLOSE', $B, 'tls_frame_size(TLS_FRAME_MAX) + TLS_FRAME_HDR };', 'tls_frame_size(TLS_FRAME_MAX) };'],
-    ['unit', 'a CLOSE that waits does not go first', $B, '  if (c == 0 || room < (int64_t)b->reserve) return TLS_B_FULL;', '  if (room < (int64_t)b->reserve && c) return TLS_B_FULL;'],
+    ['unit', 'a CLOSE that waits does not go first', $B, 'return b->broken || (c > 0 && room >= (int64_t)b->reserve);', 'return b->broken || c == 0 || room >= (int64_t)b->reserve;'],
     ['unit', 'the time of a CLOSE runs before it is in the ring', $B, 'else if (s->state != TLS_S_FREE && !s->close_wanted && !end_in_time(b, s))', 'else if (s->state != TLS_S_FREE && !end_in_time(b, s))'],
     ['unit', 'the time of a CLOSE does not start anew', $B, '  if (r > 0) s->from = b->tick;', ''],
     ['unit', 'no limit for OPEN and CLOSING', $B, '  return s->late < 2 || b->tick - s->from < TLS_GRACE_TICKS;', '  return true;'],

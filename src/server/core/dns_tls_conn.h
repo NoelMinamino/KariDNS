@@ -93,6 +93,9 @@ typedef struct {
 /* The next frame; buf: TLS_FRAME_MAX octets.  One frame for a call, so that the caller can limit its turn */
 tls_back_event_t tls_back_next(tls_back_t *b, tls_back_got_t *e, uint8_t *buf);
 
+/* There is room for any answer (or no link: what comes for it is dropped).  Asked before a query that waited is run again */
+bool tls_back_room(tls_back_t *b);
+
 /* The one end of a query: its answer (12 to TLS_FRAME_MAX octets), or none (msg NULL).  false: no room, ask again when there is (never directly after tls_back_next() gave the query).
  * true: done, also when it was dropped because its connection is gone */
 bool tls_back_end(tls_back_t *b, const tls_query_t *q, const uint8_t *msg, size_t len);
