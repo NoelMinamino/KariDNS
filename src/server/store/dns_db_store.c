@@ -5586,7 +5586,7 @@ static bool recon_status_cb(store_recon_t *o) {
 
 /* 0.7 (secondary store 10): the core of the store, with or without a database block: open (quarantine, create), the rights of the directory, settings.dat, the ticker, the reserved view
  * of the secondaries' copies and their restore thread, the status binding.  NULL: no store (logged; the server runs without one), or with *refused set: the start is refused */
-static store_t *core_start(const server_config_t *cfg, bool *created_out, bool *refused) {
+static store_t *core_start(const server_config_t *cfg, const char **made_out, bool *refused) {
   (void)refused;                                             /* (set on FreeBSD only: the rights of the directory) */
   const database_config_t *db = &cfg->database;
   const bool dbz = db->enabled;
@@ -5664,9 +5664,24 @@ static store_t *core_start(const server_config_t *cfg, bool *created_out, bool *
   set_load(g_dir.dirfd);                                     /* the settings texts: a zone that is not in memory is answered and attached with them */
   store_stats_t ss;
   store_stats(st, &ss);
-  *created_out = ss.recovery.created;
+  *made_out = !ss.recovery.created ? NULL : quarantined ? "" : " (first use)";     /* (quarantined, or store.new was said: "first use" would contradict that line) */
+  if (ss.recovery.created && !quarantined) {
+    /* 0.8: a store that is made anew looks the same whether this is the first start or its file system is not mounted: the server has no memory of a store but the store.  So it is said at every
+     * such start when something relies on the store: secondaries whose copies it keeps (counted before the restore thread runs, which clears their marks), or a database block with a directory
+     * the operator named (the default directory is used when it can be, a NOTICE says so) */
+    bool dflt = false;
+    const char *dpath = db_store_dir_cfg(cfg, &dflt, NULL);
+    const uint64_t nsec = atomic_load_explicit(&g_xfr_pending, memory_order_relaxed);
+    char sec[128] = "";
+    if (nsec > 0) snprintf(sec, sizeof(sec), "%" PRIu64 " secondary zone(s) of the configuration start without a stored copy", nsec);
+    if (nsec > 0 || (dbz && !dflt)) {
+      *made_out = "";
+      syslog(LOG_WARNING, "[Store] (store.new) the zone store in %s is new and empty: %s%s%s. This is normal at the first start; if there was a store before, stop the server and check that its file system is "
+             "mounted and that the directory was not removed or renamed", dpath ? dpath : "?", sec, nsec > 0 && dbz ? ", and " : "", dbz ? "every zone of the database is read and stored (a first fill)" : "");
+    }
+  }
   /* D8: the reserved view before the views of the database, so that 32 of those and the reserved one never meet silently */
-  (void)xfr_store_core_start(st, quarantined, ss.recovery.created);
+  (void)xfr_store_core_start(st, quarantined);
   atomic_store(&G.st, st);
   store_status_bind(st);
   store_status_set_extra_fn(extra_status_cb);
@@ -5716,8 +5731,9 @@ bool db_store_start(const server_config_t *cfg) {
     xfr_store_core_off();
     return true;
   }
-  bool created = false, refused = false;
-  store_t *st = core_start(cfg, &created, &refused);
+  const char *made = NULL;                                   /* the store was made anew: what the lines below add (core_start()) */
+  bool refused = false;
+  store_t *st = core_start(cfg, &made, &refused);
   if (refused) return false;
   if (st && cfg->database.enabled && !xfr_store_active()) xfr_store_undo_kept(st);      /* (no restore thread looks at them) */
   {                                                          /* (0.7: secondaries whose copies this store keeps: a first fill keeps its journal, db_recon_begin()) */
@@ -5728,7 +5744,7 @@ bool db_store_start(const server_config_t *cfg) {
   }
   if (!st || !cfg->database.enabled) {
     if (st) {
-      syslog(LOG_NOTICE, "[Store] the zone store is on for the copies of the secondary zones (no database block)%s", created ? ": created (first use)" : "");
+      syslog(LOG_NOTICE, "[Store] the zone store is on for the copies of the secondary zones (no database block)%s%s", made ? ": created" : "", made ? made : "");
       /* (0.7: a first fill that a stop cut off, with no database left to finish it: the store keeps its journal again.  A fill that a crash cut off keeps SBF_BULK_CUT: the next start with the
        * database drops the cursors then, store_bulk_cut()) */
       if (store_bulk(st)) (void)store_bulk_end(st, 0);
@@ -5858,12 +5874,12 @@ bool db_store_start(const server_config_t *cfg) {
   store_stats(st, &ss);
   syslog(LOG_NOTICE, "[Store] the zone store is on: %s mode, %llu zone(s) stored, %llu known, %d attach thread(s)%s", ss.mode == STORE_MODE_MAP ? "map" : "copy",
          (unsigned long long)ss.zones_stored, (unsigned long long)ss.zones_known, G.nathr, ss.recovery.was_clean ? "" : ", the last stop was not clean");
-  if (ss.recovery.created) {
+  if (made) {
     bool dflt = false;
     struct stat dst;
     const char *dpath = db_store_dir_cfg(cfg, &dflt, NULL);         /* (the directory the Frontend opened: options { zone-store } too, not only database { store }) */
     const unsigned dmode = fstat(g_dir.dirfd, &dst) == 0 ? (unsigned)(dst.st_mode & 0777) : 0;
-    syslog(LOG_NOTICE, "[Store] the zone store was created (first use) in %s%s: directory mode %04o (the user the server runs as), %s mode; it is the directory of the database zones: it keeps the zone images, and a zone that is not in memory costs no heap (about as much disk as the zones take in memory; it can be deleted while the server is stopped); `store none;` in the database block turns it off", dpath ? dpath : "?",
+    syslog(LOG_NOTICE, "[Store] the zone store was created%s in %s%s: directory mode %04o (the user the server runs as), %s mode; it is the directory of the database zones: it keeps the zone images, and a zone that is not in memory costs no heap (about as much disk as the zones take in memory; it can be deleted while the server is stopped); `store none;` in the database block turns it off", made, dpath ? dpath : "?",
            dflt ? " (the default directory)" : "", dmode, ss.mode == STORE_MODE_MAP ? "map" : "copy");
   }
   return true;

@@ -58,6 +58,7 @@ X (DB_LOADER_UNUSABLE, "db.loader.unusable", "E", 8, "Manager DB", "the database
 
 /* ---- the zone store ---- */
 X (STORE_OPEN, "store.open", "CEW", 5, "Startup Store", "the zone store could not be opened: it was made again or is not used, or the start is refused")
+X (STORE_NEW, "store.new", "W", 1, "Store", "the zone store was made anew, empty, although secondary zones or a named store directory rely on it")
 X (STORE_WRITE, "store.write", "EW", 16, "Store DB", "a write to the zone store, or a delete in it, failed")
 X (STORE_FULL, "store.full", "EW", 6, "Store", "the zone store, or the file system it is on, is full or nearly full")
 X (STORE_DAMAGED, "store.damaged", "W", 6, "Store", "a stored zone is damaged; it is read from the database or transferred again")
