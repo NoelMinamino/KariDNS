@@ -35,16 +35,24 @@ static struct passwd *f_getpwnam(const char *name);
 static int g_bind_fails, g_pipe_fails;     /* the n-th call from now fails */
 static int f_bind(int fd, const struct sockaddr *a, socklen_t l) { if (g_bind_fails && --g_bind_fails == 0) { errno = EADDRINUSE; return -1; } return bind(fd, a, l); }
 static int f_pipe2(int *p, int fl) { if (g_pipe_fails && --g_pipe_fails == 0) { errno = EMFILE; return -1; } return pipe2(p, fl); }
+static bool g_pair_fails;
+static int g_limit_fails;
+static bool f_pair(int p[2], int room) { if (g_pair_fails) { g_pair_fails = false; errno = EMFILE; return false; } return child_dgram_pair(p, room); }
+static bool f_limit(int fd, const cap_rights_t *r, const char *what) { if (g_limit_fails && --g_limit_fails == 0) { errno = EPERM; return false; } return limit_fd_rights(fd, r, what); }
 static uid_t f_geteuid(void) { return g_euid; }
 #define getpwnam f_getpwnam
 #define geteuid f_geteuid
 #define bind f_bind
 #define pipe2 f_pipe2
+#define child_dgram_pair f_pair
+#define limit_fd_rights f_limit
 #include "../src/server/core/dns_ctrl_sup.c"
 #undef getpwnam
 #undef geteuid
 #undef bind
 #undef pipe2
+#undef child_dgram_pair
+#undef limit_fd_rights
 
 static int g_checks, g_fails;
 #define CHECK(c) do { g_checks++; if (!(c)) { g_fails++; printf("  [FAIL] %s:%d: %s\n", __func__, __LINE__, #c); } } while (0)
@@ -254,12 +262,12 @@ static void a_start(void) {
   CHECK(stat(sock, &st) == 0 && S_ISSOCK(st.st_mode) && (st.st_mode & 0777) == 0600);
   child_sup_start_all();
   CHECK(turns(5000, "serve", "set ") && turns(5000, "tx", "set "));
-  snprintf(want, sizeof(want), "start serve --link 1 --name %s --state-dir %s/state --addr 127.0.0.1#%d --addr ::1#%d --manager-pid %d\n", S.name, g_top, g_port[0], g_port[1], (int)getpid());
+  snprintf(want, sizeof(want), "start serve --link 2 --name %s --state-dir %s/state --addr 127.0.0.1#%d --addr ::1#%d --manager-pid %d\n", S.name, g_top, g_port[0], g_port[1], (int)getpid());
   CHECK(strstr(notes("serve"), want) != NULL);
-  snprintf(want, sizeof(want), "start --link 1 --socks 46 --uid 70002 --gid 70002 --manager-pid %d\n", (int)getpid());
+  snprintf(want, sizeof(want), "start --link 2 --socks 46 --uid 70002 --gid 70002 --manager-pid %d\n", (int)getpid());
   CHECK(strstr(notes("tx"), want) != NULL);
   /* r w c(onnect) a(ccept) F(cntl) n(ames).  No right to change a flag, and the helper's sockets cannot be read */
-  CHECK(strstr(notes("serve"), "fds 3:r 4:rwa 5:w 6:r 7: 8: 9:rn 10:rn\n") != NULL);
+  CHECK(strstr(notes("serve"), "fds 3:r 4:rwa 5:w 6:r 7:r 8:w 9:rn 10:rn\n") != NULL);
   CHECK(strstr(notes("tx"), "fds 3:r 4:r 5:w 6:wc 7:wc\n") != NULL);
   if (!strstr(notes("serve"), "fds 3:r 4:rwa")) printf("%s", notes("serve"));
   char nice_want[20];
@@ -267,6 +275,42 @@ static void a_start(void) {
   snprintf(nice_want, sizeof(nice_want), "nice %d\n", nice_of_it > 20 ? 20 : nice_of_it);
   CHECK(strstr(notes("serve"), nice_want) && strstr(notes("serve"), "set 17 100000000 20000 1 1 ") && strstr(notes("tx"), "set 17 100000000 20000 1 1 "));
   CHECK(child_group_running(&S.g));
+}
+
+/* As the Backend: the two pipes to the karidns-ctrl that runs.  false: there is no message */
+static int g_ask = -1, g_answer = -1;
+static uint32_t g_start;
+static bool take_pipes(void) {
+  ctrl_link_msg_t m = { 0, 0 };
+  int fd[2];
+  struct iovec v = { &m, sizeof(m) };
+  union { struct cmsghdr h; char b[CMSG_SPACE(sizeof(fd))]; } u;
+  struct msghdr h = { .msg_iov = &v, .msg_iovlen = 1, .msg_control = u.b, .msg_controllen = sizeof(u.b) };
+  if (recvmsg(g_ctrl_link_fd, &h, MSG_DONTWAIT) < 0) return false;
+  const struct cmsghdr *const c = CMSG_FIRSTHDR(&h);
+  CHECK(m.magic == CTRL_LINK_MAGIC && c && c->cmsg_len == CMSG_LEN(sizeof(fd)) && !(h.msg_flags & (MSG_TRUNC | MSG_CTRUNC)));
+  if (!c) return false;
+  memcpy(fd, CMSG_DATA(c), sizeof(fd));
+  close_fd(&g_ask);
+  close_fd(&g_answer);
+  g_ask = fd[CTRL_LINK_IN];
+  g_answer = fd[CTRL_LINK_OUT];
+  g_start = m.start;
+  return true;
+}
+
+static void the_pipes(void) {
+  printf("[TEST] the Backend's ends of the pipes: read only and write only, and karidns-ctrl has the others\n");
+  cap_rights_t r, in, out;
+  char c;
+  cap_rights_init(&in, CAP_READ, CAP_EVENT);
+  cap_rights_init(&out, CAP_WRITE, CAP_EVENT);
+  CHECK(cap_rights_get(g_ctrl_link_fd, &r) == 0 && cap_rights_contains(&in, &r) && !cap_rights_is_set(&r, CAP_WRITE));
+  CHECK(take_pipes() && !take_pipes() && g_start == 1);
+  CHECK(cap_rights_get(g_ask, &r) == 0 && cap_rights_contains(&in, &r) && cap_rights_contains(&r, &in));
+  CHECK(cap_rights_get(g_answer, &r) == 0 && cap_rights_contains(&out, &r) && cap_rights_contains(&r, &out));
+  CHECK(read(g_ask, &c, 1) == -1 && errno == EAGAIN && write(g_answer, "x", 1) == 1);      /* (they do not block, and the other ends are open) */
+  for (int i = 0; i < 2; i++) CHECK(S.start.ask[i] == -1 && S.start.answer[i] == -1);
 }
 
 static void a_reload(void) {
@@ -334,6 +378,8 @@ static void ends(void) {
     S.g.backoff_s = 1;
     end_with(i ? "tx" : "serve", i ? 1 : 80);
     CHECK(started_again(8000) && S.g.p[0].pid != a && S.g.p[1].pid != b && kill(a, 0) != 0 && kill(b, 0) != 0);
+    char c;                                /* the old pipes have ended with the program, and new ones are there */
+    CHECK(read(g_ask, &c, 1) == 0 && write(g_answer, "x", 1) == -1 && take_pipes() && !take_pipes() && g_start == S.g.starts && read(g_ask, &c, 1) == -1 && write(g_answer, "x", 1) == 1);
     CHECK(count(notes("serve"), "start ") == 1 && count(notes("tx"), "start ") == 1 && strstr(notes("serve"), "set 1 10000000 20000 1 1 "));
   }
   printf("[TEST] a socket that was connected, or lost its address, is replaced\n");
@@ -369,12 +415,39 @@ static void ends(void) {
   end_with("serve", CTL_EXIT_SOCKET);
   CHECK(started_again(10000) && S.g.starts == n + 1 && g_bind_fails == 0 && udp_sound(S.udp[0], &S.addr[0]));
   printf("[TEST] no descriptors for the pipes: tried again\n");
-  for (int i = 1; i <= 4; i++) {
+  for (int i = 1; i <= 6; i++) {
     S.g.backoff_s = 1;
     g_pipe_fails = i;
     end_with("tx", 1);
     CHECK(started_again(10000) && g_pipe_fails == 0);
   }
+}
+
+/* What cannot be given to the Backend with its rights is not given at all; and one that takes nothing for a long time costs the pair, not the manager */
+static void not_handed(void) {
+  printf("[TEST] pipes that cannot be handed over: the pair is stopped and started again\n");
+  for (int i = 1; i <= 2; i++) {
+    while (take_pipes()) { }
+    const unsigned long n = S.g.starts;
+    S.g.backoff_s = 1;
+    g_limit_fails = i;
+    end_with("tx", 1);
+    const int64_t end = dns_mono_ms() + 15000;
+    while (S.g.starts < n + 2 && dns_mono_ms() < end) turns(20, NULL, NULL);
+    CHECK(S.g.starts == n + 2 && g_limit_fails == 0 && take_pipes() && !take_pipes() && g_start == n + 2);
+  }
+  /* room for some starts that the Backend has not looked at */
+  int fits = 0;
+  const ctrl_link_msg_t m = { CTRL_LINK_MAGIC, 7 };
+  while (fits < 1000) {
+    const int two[2] = { g_ask, g_answer };
+    if (!child_send_fds(S.link_fd, &m, sizeof(m), two, 2)) break;
+    fits++;
+  }
+  printf("  (%d messages fit)\n", fits);
+  CHECK(fits >= 8 && fits < 1000);
+  while (take_pipes()) { }
+  CHECK(turns(3000, "serve", "set "));
 }
 
 static bool is_open(int fd) { return fcntl(fd, F_GETFD) >= 0; }
@@ -386,12 +459,12 @@ static void other_processes(void) {
     fflush(NULL);
     const pid_t p = fork();
     if (p == 0) {
-      const int mine[] = { S.udp[0], S.udp[1], S.admin_fd, S.req_fd, S.null_fd, S.feed[0].fd, S.feed[1].fd }, say = g_ctrl_reload_fd;
+      const int mine[] = { S.udp[0], S.udp[1], S.admin_fd, S.req_fd, S.link_fd, S.feed[0].fd, S.feed[1].fd }, say = g_ctrl_reload_fd, link = g_ctrl_link_fd;
       int rc = 0;
       for (size_t k = 0; k < 7; k++) rc |= !is_open(mine[k]);
       S.g.ops->close_in_child(&S.g, ROLE[i]);
       for (size_t k = 0; k < 7; k++) rc |= is_open(mine[k]);
-      rc |= is_open(say) != (ROLE[i] == CHILD_ROLE_BACKEND);
+      rc |= is_open(say) != (ROLE[i] == CHILD_ROLE_BACKEND) || is_open(link) != (ROLE[i] == CHILD_ROLE_BACKEND);
       _exit(rc);
     }
     int st;
@@ -448,7 +521,7 @@ static void admin_socket(void) {
   snprintf(path, sizeof(path), "%s/no/such/a.sock", g_top);
   CHECK(admin_open(path, e, sizeof(e)) == -1 && strstr(e, "cannot make the directory"));
   g_bind_fails = 0;
-  for (int code = 60; code < 90; code++) CHECK((exit_text(code) != NULL) == (code == 64 || (code >= 78 && code <= 83)));
+  for (int code = 60; code < 90; code++) CHECK((exit_text(code) != NULL) == (code == 64 || (code >= 78 && code <= 84)));
 }
 
 /* h_init() as root would run it: only up to what needs root */
@@ -476,6 +549,22 @@ static void init_checks(void) {
   g_pipe_fails = 1;
   CHECK(S.g.ops->open(&S.g, e, sizeof(e)) && S.req_fd == -1);
   S.g.ops->close_in_child(&S.g, CHILD_ROLE_ROUTER);
+  /* ... and without a way to the Backend the pair is not started: it would never get one */
+  for (int i = 0; i < 2; i++) {
+    child_start_t none[2];
+    g_pair_fails = i == 0;
+    g_limit_fails = i == 1;
+    memset(none, 0, sizeof(none));
+    CHECK(S.g.ops->open(&S.g, e, sizeof(e)) && S.link_fd == -1 && g_ctrl_link_fd == -1 && !g_pair_fails && !g_limit_fails);
+    CHECK(!S.g.ops->prepare(&S.g, none, e, sizeof(e)) && strstr(e, "restart the server"));
+    S.g.ops->close_in_child(&S.g, CHILD_ROLE_ROUTER);
+    S.restarted = false;
+    g_pair_fails = i == 0;
+    g_limit_fails = i == 1;
+    CHECK(!S.g.ops->open(&S.g, e, sizeof(e)) && strstr(e, i ? "cannot be limited" : "no descriptors for remote-control"));
+    S.g.ops->close_in_child(&S.g, CHILD_ROLE_ROUTER);
+    S.restarted = true;
+  }
   /* ... also when a user is not one: the pair is not started, and the reason is said each time, until the account is there or the file names another one */
   child_start_t st[2];
   server_config_t wrong = g_cfg;
@@ -485,6 +574,8 @@ static void init_checks(void) {
   CHECK(!S.g.ops->init(&S.g, &first, e, sizeof(e)) && strstr(e, "does not exist"));
   ctrl_sup_setup(&S);
   CHECK(S.g.ops->init(&S.g, &after, e, sizeof(e)) && S.g.enabled && S.no_users && !S.who[0].present);
+  g_bind_fails = 1;
+  CHECK(S.g.ops->open(&S.g, e, sizeof(e)) && S.link_fd >= 0 && S.udp[0] == -1);
   conf_users("nobody-here", "tx");
   memset(st, 0, sizeof(st));
   CHECK(!S.g.ops->prepare(&S.g, st, e, sizeof(e)) && strstr(e, "user 'nobody-here' does not exist") && S.no_users);
@@ -556,8 +647,10 @@ int main(int argc, char **argv) {
   refused();
   init_checks();
   a_start();
+  the_pipes();
   a_reload();
   ends();
+  not_handed();
   other_processes();
   the_end();
   free_server_config_fields(&g_cfg);

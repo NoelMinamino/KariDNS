@@ -13,7 +13,7 @@
 
 #include "ctl_budget.h"
 
-#define CTL_LINK_VERSION 1                       /* of the descriptors, the arguments, the records and the sets between the manager and the two programs */
+#define CTL_LINK_VERSION 2                       /* of the descriptors, the arguments, the records and the sets between the manager and the two programs */
 
 /* the descriptors that the manager gives them (14.3), beside 0 and 1 (/dev/null) and 2 (the log) */
 enum { CTL_FD_SET = 3, CTL_FD_ADMIN, CTL_FD_RECORDS, CTL_FD_FLUSHED, CTL_FD_KCW_IN, CTL_FD_KCW_OUT, CTL_FD_UDP };      /* karidns-ctrl serve */
@@ -27,7 +27,8 @@ enum {
     CTL_EXIT_STATE = 80,                         /* the state directory, server.key or peers cannot be used (14.5) */
     CTL_EXIT_TORN = 81,                          /* a file was replaced, but it is not sure to stay (14.5) */
     CTL_EXIT_LINK = 82,                          /* CTL_LINK_VERSION of the manager is another one */
-    CTL_EXIT_PARTNER = 83                        /* the other program has ended */
+    CTL_EXIT_PARTNER = 83,                       /* the other program has ended */
+    CTL_EXIT_BACKEND = 84                        /* the connection to the Backend has ended (14.7) */
 };
 
 /* --- records: kind, sock, family, reserved, port (2), length (2), address (16), payload ----------------------------------------------------- */

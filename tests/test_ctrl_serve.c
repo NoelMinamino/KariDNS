@@ -155,7 +155,7 @@ static void start(int how) {
     CHECK(D.pid >= 0);
     if (D.pid == 0) {
         const int nul = open("/dev/null", O_RDWR), src[] = { set[0], adm, rec[1], fl[0], nul, nul, D.udp4, D.udp6 };
-        const char *argv[] = { "--link", "1", "--name", "ns1", "--state-dir", g_state, "--addr", a4, "--addr", a6, "--manager-pid", pid };
+        const char *argv[] = { "--link", "2", "--name", "ns1", "--state-dir", g_state, "--addr", a4, "--addr", a6, "--manager-pid", pid };
         static ctrl_serve_t s;
         int up[8];
         dup2(lg[1], 2);
@@ -360,13 +360,13 @@ static void make_peer(const char *dir, const char *name, int family) {
 
 static void arguments(void) {
     static const struct { const char *a[13]; int rc; } T[] = {
-        { { NULL }, CTL_EXIT_USAGE }, { { "--name", "a" }, CTL_EXIT_USAGE }, { { "--link", "2" }, CTL_EXIT_LINK }, { { "--link", "1" }, CTL_EXIT_USAGE },
-        { { "--link", "1", "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1#954", "--manager-pid", "5" }, 0 }, { { "--link", "1", "--name", "a b", "--state-dir", "/x", "--addr", "192.0.2.1#954", "--manager-pid", "5" }, CTL_EXIT_USAGE },
-        { { "--link", "1", "--name", "a", "--state-dir", "x", "--addr", "192.0.2.1#954", "--manager-pid", "5" }, CTL_EXIT_USAGE }, { { "--link", "1", "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1", "--manager-pid", "5" }, CTL_EXIT_USAGE },
-        { { "--link", "1", "--name", "a", "--state-dir", "/x", "--addr", "0.0.0.0#954", "--manager-pid", "5" }, CTL_EXIT_USAGE }, { { "--link", "1", "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1#0", "--manager-pid", "5" }, CTL_EXIT_USAGE },
-        { { "--link", "1", "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1#70000", "--manager-pid", "5" }, CTL_EXIT_USAGE }, { { "--link", "1", "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1#954", "--manager-pid", "0" }, CTL_EXIT_USAGE },
-        { { "--link", "1", "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1#954", "--manager-pid", "5", "--more" }, CTL_EXIT_USAGE }, { { "--link", "1", "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1#954", "--other", "5" }, CTL_EXIT_USAGE },
-        { { "--link", "1", "--name", "a", "--state-dir", "/x", "--manager-pid", "5" }, CTL_EXIT_USAGE },
+        { { NULL }, CTL_EXIT_USAGE }, { { "--name", "a" }, CTL_EXIT_USAGE }, { { "--link", "3" }, CTL_EXIT_LINK }, { { "--link", "2" }, CTL_EXIT_USAGE },
+        { { "--link", "2", "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1#954", "--manager-pid", "5" }, 0 }, { { "--link", "2", "--name", "a b", "--state-dir", "/x", "--addr", "192.0.2.1#954", "--manager-pid", "5" }, CTL_EXIT_USAGE },
+        { { "--link", "2", "--name", "a", "--state-dir", "x", "--addr", "192.0.2.1#954", "--manager-pid", "5" }, CTL_EXIT_USAGE }, { { "--link", "2", "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1", "--manager-pid", "5" }, CTL_EXIT_USAGE },
+        { { "--link", "2", "--name", "a", "--state-dir", "/x", "--addr", "0.0.0.0#954", "--manager-pid", "5" }, CTL_EXIT_USAGE }, { { "--link", "2", "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1#0", "--manager-pid", "5" }, CTL_EXIT_USAGE },
+        { { "--link", "2", "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1#70000", "--manager-pid", "5" }, CTL_EXIT_USAGE }, { { "--link", "2", "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1#954", "--manager-pid", "0" }, CTL_EXIT_USAGE },
+        { { "--link", "2", "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1#954", "--manager-pid", "5", "--more" }, CTL_EXIT_USAGE }, { { "--link", "2", "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1#954", "--other", "5" }, CTL_EXIT_USAGE },
+        { { "--link", "2", "--name", "a", "--state-dir", "/x", "--manager-pid", "5" }, CTL_EXIT_USAGE },
     };
     static ctrl_serve_t s;
     for (size_t i = 0; i < sizeof(T) / sizeof(T[0]); i++) {
@@ -374,7 +374,7 @@ static void arguments(void) {
         while (n < 13 && T[i].a[n]) n++;
         CHECK(serve_args(n, (char **)(uintptr_t)T[i].a, &s) == T[i].rc);
     }
-    const char *nine[24] = { "--link", "1", "--name", "a", "--state-dir", "/x" };
+    const char *nine[24] = { "--link", "2", "--name", "a", "--state-dir", "/x" };
     for (int i = 0; i < 9; i++) nine[6 + 2 * i] = "--addr", nine[7 + 2 * i] = "2001:db8::1#954";
     CHECK(serve_args(22, (char **)(uintptr_t)nine, &s) == CTL_EXIT_USAGE && serve_args(24, (char **)(uintptr_t)nine, &s) == CTL_EXIT_USAGE && s.nsock == 8);
 }
