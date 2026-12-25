@@ -109,4 +109,14 @@ else bad "all-down install (rc $RC)"; cat "$T/out"; fi
 run all-down -f
 [ $RC = 1 ] && ok "-f alone with every mirror down: exit 1" || bad "-f alone (rc $RC)"
 
+# .github/scripts/ci_pkg_trim.sh: only what the list does not have is removed; no list, an empty one: nothing
+TRIM=$ROOT/.github/scripts/ci_pkg_trim.sh
+mkdir -p "$T/pkg/sub"
+: > "$T/pkg/a-1~x.pkg"; : > "$T/pkg/old-1~y.pkg"; : > "$T/pkg/sub/with space"
+sh "$TRIM" "$T/pkg" "$T/nolist" > /dev/null && [ -f "$T/pkg/old-1~y.pkg" ] && ok "trim: no list, nothing removed" || bad "trim without a list"
+: > "$T/emptylist"
+sh "$TRIM" "$T/pkg" "$T/emptylist" > /dev/null && [ -f "$T/pkg/old-1~y.pkg" ] && ok "trim: empty list, nothing removed" || bad "trim with an empty list"
+printf "%s\n" "./sub/with space" "./a-1~x.pkg" > "$T/keep"
+sh "$TRIM" "$T/pkg" "$T/keep" > /dev/null && [ -f "$T/pkg/a-1~x.pkg" ] && [ -f "$T/pkg/sub/with space" ] && [ ! -e "$T/pkg/old-1~y.pkg" ] && ok "trim: the unlisted file is removed, the listed stay" || bad "trim with a list"
+
 [ $FAIL = 0 ] && echo "ALL PASS" || { echo "FAILED"; exit 1; }

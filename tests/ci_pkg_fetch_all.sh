@@ -31,4 +31,6 @@ for n in $names; do
 done
 # the cache is saved and restored whole: the files of versions the repository no longer has would stay in it for good (4.7 GB on 15.1, 2026-12-25)
 pkg clean -y 2>&1 | tail -n 3   # (what it removed, or that there was nothing)
+# the copy of the workspace back to the runner deletes nothing: the list of what stayed, for .github/scripts/ci_pkg_trim.sh
+(cd "${PKG_CACHEDIR:?}" && find . ! -type d) > "$PKG_CACHEDIR/../pkg.keep"
 echo "package cache: $(find "${PKG_CACHEDIR:?}" -name '*.pkg' | wc -l | tr -d ' ') files, $(du -sh "$PKG_CACHEDIR" | cut -f1); $fail name(s) not fetched"
