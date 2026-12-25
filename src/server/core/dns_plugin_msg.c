@@ -3,10 +3,13 @@
  */
 #include "dns_plugin_msg.h"
 
+#include <limits.h>
 #include <string.h>
 #include <sys/socket.h>
 
 _Static_assert(sizeof(plug_msg_t) == 32 + PLUG_FP_MAX + PLUG_ZONE_MAX + PLUG_VIEW_MAX, "plug_msg_t has no padding");
+_Static_assert(sizeof(plug_cell_t) == 12 + PLUG_CELL_DATA && sizeof(plug_cell_t) <= PIPE_BUF, "a cell is written at once");
+_Static_assert(sizeof(plug_msg_t) <= PLUG_CELL_DATA, "a plugin message is one cell");
 
 const char *plug_err_text(plug_err_t e) {
   switch (e) {
@@ -32,6 +35,37 @@ void plug_msg_init(plug_msg_t *m, uint32_t type, uint32_t slot, uint32_t gen, ui
   m->slot = slot;
   m->gen = gen;
   m->seq = seq;
+}
+
+void plug_cell_make(plug_cell_t *c, const void *rec, size_t n, size_t off) {
+  const size_t part = n - off < PLUG_CELL_DATA ? n - off : PLUG_CELL_DATA;
+  memset(c, 0, sizeof(*c));
+  c->magic = PLUG_CELL_MAGIC;
+  c->total = (uint32_t)n;
+  c->off = (uint32_t)off;
+  memcpy(c->data, (const uint8_t *)rec + off, part);
+}
+
+ssize_t plug_cell_take(const plug_cell_t *c, uint8_t *rec, size_t cap, size_t *have, size_t *total, const uint8_t **out) {
+  if (c->magic == PLUG_CELL_MAGIC && c->off == 0 && c->total > 0 && c->total <= PLUG_CELL_DATA) {
+    *out = c->data;
+    return (ssize_t)c->total;
+  }
+  if (c->magic == PLUG_CELL_MAGIC && c->off == 0) {
+    *have = 0;
+    *total = c->total;
+  }
+  if (c->magic != PLUG_CELL_MAGIC || c->total == 0 || c->total > cap || c->total != *total || c->off != *have || c->off >= c->total) {
+    *have = *total = 0;
+    return -1;
+  }
+  const size_t part = c->total - c->off < PLUG_CELL_DATA ? c->total - c->off : PLUG_CELL_DATA;
+  memcpy(rec + c->off, c->data, part);
+  *have += part;
+  if (*have < *total) return 0;
+  *have = *total = 0;
+  *out = rec;
+  return (ssize_t)c->total;
 }
 
 /* A text field: NUL-terminated inside the field, between min and max bytes before the NUL, printable ASCII (the receiver logs it) */

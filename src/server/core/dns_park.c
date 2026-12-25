@@ -261,12 +261,11 @@ int32_t park_udp(park_table_t *t, int64_t now_ms, uint32_t timeout_ms, const cha
   return idx;
 }
 
-int32_t park_tcp(park_table_t *t, int64_t now_ms, uint32_t timeout_ms, const char *view, const char *zone, int fd, uint32_t ctx_idx,
+int32_t park_msg(park_table_t *t, int64_t now_ms, uint32_t timeout_ms, const char *view, const char *zone, park_kind_t kind, uint32_t ctx_idx,
                  uint32_t ctx_gen) {
   int32_t idx;
-  park_entry_t *e = park_take(t, now_ms, timeout_ms, view, zone, PARK_TCP, 0, &idx);
+  park_entry_t *e = park_take(t, now_ms, timeout_ms, view, zone, kind, 0, &idx);
   if (!e) return -1;
-  e->fd = fd;
   e->ctx_idx = ctx_idx;
   e->ctx_gen = ctx_gen;
   return idx;
@@ -575,9 +574,9 @@ void park_release_at(park_table_t *t, park_entry_t *e, int64_t now_ms) {
 
 void park_release(park_table_t *t, park_entry_t *e) { park_release_at(t, e, -1); }
 
-bool park_cancel_tcp(park_table_t *t, int32_t idx, uint32_t gen) {
+bool park_cancel_msg(park_table_t *t, int32_t idx, uint32_t gen) {
   park_entry_t *e = park_get(t, idx, gen);
-  if (!e || e->kind != PARK_TCP) return false;
+  if (!e || e->kind == PARK_UDP) return false;
   park_release(t, e);
   t->n_cancelled++;
   return true;

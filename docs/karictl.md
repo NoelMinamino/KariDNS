@@ -71,6 +71,7 @@ Commands that take a zone name accept an optional view name as the next argument
   - Frontend process health status
   - Security counters: RRL dropped/slipped responses, Extended DNS Error counters (18 Prohibited, 20 Not Authoritative, 21 Not Supported, other) and truncated dnstap messages
   - IPC drops: `IPC dropped (router/worker queues, see karictl ipcstats): N`, the queries and replies that were lost between the Frontend routers and the Backend workers because a queue was full (or for another reason) and that no worker answered; `ipcstats` has each place. 0 is what a server should show. The line is left out by a server of a version without `ipcstats`
+  - DNS over TLS (0.8, only with a `listen-on ... tls` statement): `DNS over TLS: running, 3 connection(s) open, 512 handshakes (4 failed), 0 connection(s) refused, 3120 queries` and `DNS over TLS certificates loaded: 2 (0 refused); starts of karidns-tls: 1`. When it does not run: `DNS over TLS: DOWN, karidns-tls does not run: it was killed by signal 11 (the log has more, tls.*); it is started again soon`; the reason of the last end stays behind the number of starts. A line more says how many listeners are without a usable certificate, and one how many are not open since the server came back after a crash. `DNS over TLS: OFF since the server came back after a crash ...` when it runs without it. `tlsstats` has the counters
   - dnstap: `dnstap dropped (queue full): N` (messages lost because a ring was full: the collector reads too slowly, or `queue-size` is too small), `dnstap dropped (not connected): N` (messages lost while no collector was connected), `dnstap connected: yes|no|no (not configured)` and `dnstap reconnects: N` (connections made by the background retry); see karidns(8) `dnstap` "Loss". Without a `dnstap` block the counters are 0, as `dnstap truncated` is
 
 `reload [-force | zone [view] [force]]`
@@ -192,6 +193,30 @@ Commands that take a zone name accept an optional view name as the next argument
   karictl ipcstats
   karictl ipcstats | grep -v '=0$'
   ```
+
+`tlsstats`
+: DNS over TLS ([`karidns(8)`](karidns.md) "DNS over TLS"), as lines `tls.<name>=<number>`; the counters run since the server started. `tls.enabled=0` alone: the server has no TLS listener. Needs the read permission of a restricted control key. In `stats` they are the `karidns_tls_*` metrics, in JSON the object `tls`.
+
+  | Name | Meaning |
+  |---|---|
+  | `tls.running` | 1 while `karidns-tls` runs, 0 while it waits to be started again |
+  | `tls.active` | connections open now, those in their handshake included (`tls-clients` is the limit) |
+  | `tls.accepted`, `tls.refused` | connections accepted, and of them those closed at once: `tls-clients` were open, or `karidns-tls` did not run |
+  | `tls.queries` | queries over TLS that a zone was found for (the counters of the zones have them under TCP) |
+  | `tls.handshakes`, `tls.handshake_errors` | handshakes completed, and those that failed or were not finished in time |
+  | `tls.updates_refused` | dynamic updates answered with SERVFAIL because too many waited, or one waited too long |
+  | `tls.memory_closes` | connections closed because too many answers waited for clients that do not read |
+  | `tls.channel_full` | connections closed because `karidns-tls` did not take them in time |
+  | `tls.reloads`, `tls.reload_errors` | certificates loaded and refused, those of the start included |
+  | `tls.listeners_down` | listeners without a usable certificate: they close every connection (karidns(8) "DNS over TLS") |
+  | `tls.listeners_closed` | listeners that could not be opened when the server came back after a crash; they are tried again every 10 s (karidns(8) "DNS over TLS") |
+  | `tls.off` | 1 (and no other counter but `tls.enabled=0`) when the server came back after a crash without DNS over TLS (`tls.off` in the log) |
+  | `tls.link_broken` | links to `karidns-tls` that were given up because it broke a rule or stood still: it was killed and started again |
+  | `tls.late_wakes` | wake-ups between the two processes that came by a time limit: a busy host; no harm |
+  | `tls.late_answers` | answers dropped because their connection was gone |
+  | `tls.unanswered` | queries that got no end, whose connection was closed: a defect of the server, always 0 (report it) |
+  | `tls.down_why`, `tls.down_detail` | why `karidns-tls` ended last, as numbers; `status` says it in words. 0: never |
+  | `tls.starts` | starts of `karidns-tls`: more than 1 means it ended and was started again (the log says why) |
 
 `plugins [zone [view]]`
 : The plugins of the program zones (`type program`, [`karidns(8)`](karidns.md) "PROGRAM ZONE PLUGINS"), one line per zone (only the zone and view named, when given), as `key=value` words that a `karictl` of another version can read: `zone`, `view`, `mode` (`guarded` or `free`), `state` (`up`; `down`: it ended or was killed and the manager starts it again after its backoff; `refused`: the manager would not start it, see its log, and the server asks again with a backoff; `starting`: the manager has not answered yet), `pid` (0 unless up), `user` (the `program-user` as written; `-` when none), `starts` (processes of the zone's plugin that came up since the server started; the counts of a zone go on through a restart or a replacement), `last_exit` (`exit:N` or `signal:N` of the last process that ended, `-` when none), `waiting` (the queries that hold or wait for the plugin now) and `max_waiting` (`program-max-waiting`), `dropped_cap` (queries dropped past it), `timeouts` (exchanges that ran out of `program-timeout`), `failures` (failed exchanges, timeouts included) and `breaker` (`open` when `program-max-failures` was reached and the plugin is down). A read command: a key restricted to the read commands has it. `zonestatus <program zone>` shows the same line after its own, as `plugin: ...`. With `stats` the same numbers are `karidns_plugin_up`, `karidns_plugin_restarts_total` (starts after the first), `karidns_plugin_waiting`, `karidns_plugin_dropped_cap_total`, `karidns_plugin_timeouts_total` and `karidns_plugin_failures_total`, with the labels `zone` and `view` (and `"plugins":[...]` in the JSON).
@@ -421,7 +446,7 @@ Commands that take a zone name accept an optional view name as the next argument
 
 ### `support-report [-o file] [-c karidns_conf] [--names]`
 
-Writes one text file for a bug report: the versions and the system, the replies of `status`, `stats --limit 20`, `ipcstats`, `store -k`, `dbstatus` and `plugins`, the configuration, and the names of the crash records. **Nothing is sent anywhere**: it is a local file, and what happens to it is your decision. Read it before you give it to anyone.
+Writes one text file for a bug report: the versions and the system, the replies of `status`, `stats --limit 20`, `ipcstats`, `tlsstats`, `store -k`, `dbstatus` and `plugins`, the configuration, and the names of the crash records. **Nothing is sent anywhere**: it is a local file, and what happens to it is your decision. Read it before you give it to anyone.
 
 ```sh
 karictl support-report

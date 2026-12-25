@@ -39,6 +39,7 @@
 #include "dns_server_internal.h"
 #include "dns_update_apply.h"
 #include "tst_entry.h"
+#include "linger_sock.h"
 
 // Mock globals
 _Atomic int g_control_kq = -1;
@@ -12294,20 +12295,56 @@ int cap_rights_limit(int fd, const cap_rights_t *rights) {
 }
 #endif
 
-/* 0.6.2: the Backend's table of plugins (dns_plugin_sup.c), with the test as the manager on the other end of the pair */
+/* 0.6.2: the Backend's table of plugins (dns_plugin_sup.c), with the test as the manager on the other end of the pipe.  A thread reads it, as the manager's process
+ * does: the pipe has room for 128 records, and a configuration of 256 zones sends more than that before it returns */
 static int pt_mgr = -1;
+static plug_msg_t pt_q[4096];
+static unsigned pt_head, pt_tail;
+static pthread_mutex_t pt_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pt_cv = PTHREAD_COND_INITIALIZER;
+
+static void *pt_reader(void *arg) {
+    (void)arg;
+    plug_cell_t c;
+    for (;;) {
+        ssize_t r = read(pt_mgr, &c, sizeof(c));
+        if (r <= 0) return NULL;
+        assert(r == (ssize_t)sizeof(c));                   /* (every write of the Backend is one cell) */
+        size_t have = 0, total = 0;
+        const uint8_t *rec = NULL;
+        ssize_t n = plug_cell_take(&c, NULL, 0, &have, &total, &rec);
+        pthread_mutex_lock(&pt_mu);
+        assert(pt_tail - pt_head < 4096);
+        assert(n > 0 && plug_check_from_backend(rec, (size_t)n, 0, 0, &pt_q[pt_tail++ % 4096]) == PLUG_OK);
+        pthread_cond_signal(&pt_cv);
+        pthread_mutex_unlock(&pt_mu);
+    }
+}
+
+static bool pt_wait(int ms) {                              /* (with pt_mu) */
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    t.tv_nsec += (long)(ms % 1000) * 1000000L;
+    t.tv_sec += ms / 1000 + t.tv_nsec / 1000000000L;
+    t.tv_nsec %= 1000000000L;
+    while (pt_head == pt_tail)
+        if (pthread_cond_timedwait(&pt_cv, &pt_mu, &t) != 0) break;
+    return pt_head != pt_tail;
+}
 
 static bool pt_recv(plug_msg_t *m) {
-    unsigned char buf[sizeof(plug_msg_t) + 1];
-    struct pollfd p = { .fd = pt_mgr, .events = POLLIN };
-    if (poll(&p, 1, 1000) != 1) return false;
-    ssize_t n = recv(pt_mgr, buf, sizeof(buf), 0);
-    return n > 0 && plug_check_from_backend(buf, (size_t)n, 0, 0, m) == PLUG_OK;
+    pthread_mutex_lock(&pt_mu);
+    bool ok = pt_wait(1000);
+    if (ok) *m = pt_q[pt_head++ % 4096];
+    pthread_mutex_unlock(&pt_mu);
+    return ok;
 }
 
 static bool pt_nothing(void) {
-    struct pollfd p = { .fd = pt_mgr, .events = POLLIN };
-    return poll(&p, 1, 50) == 0;
+    pthread_mutex_lock(&pt_mu);
+    bool ok = pt_wait(50);
+    pthread_mutex_unlock(&pt_mu);
+    return !ok;
 }
 
 /* An UP for (slot, gen, seq): two pipes, the plugin's ends kept in *in_r / *out_w */
@@ -12345,10 +12382,12 @@ static void pt_zone_swap(const server_config_t *cfg, const char *zone, plug_zone
 static void test_plugin_backend_table(void) {
     printf("[TEST] Plugins 0.6.2: the Backend's table (START, UP, DOWN, reload: same / changed / added / removed, RELOAD line, bad records)...\n");
     int sv[2];
-    assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0);
+    assert(pipe(sv) == 0 && fcntl(sv[1], F_SETFL, O_NONBLOCK) == 0);
     pt_mgr = sv[0];
-    int saved_fd = g_plug_ctrl_fd;
-    g_plug_ctrl_fd = sv[1];
+    pthread_t rd;
+    assert(pthread_create(&rd, NULL, pt_reader, NULL) == 0);
+    int saved_fd = g_plug_req_fd;
+    g_plug_req_fd = sv[1];
 
     server_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -12653,10 +12692,10 @@ static void test_plugin_backend_table(void) {
         fake.gen = 7;
         fake.seq = 8;
         program_plugins_set_for_test(&fake, 1);
-        g_plug_ctrl_fd = -1;
+        g_plug_req_fd = -1;
         plug_backend_kill(&fake);
         assert(atomic_load(&fake.kill_owed));
-        g_plug_ctrl_fd = sv[1];
+        g_plug_req_fd = sv[1];
         plug_backend_timer();
         assert(pt_recv(&m) && m.type == PLUG_MSG_KILL && m.slot == 6 && m.seq == 8 && !atomic_load(&fake.kill_owed));
         program_plugins_set_for_test(NULL, 0);
@@ -12665,8 +12704,6 @@ static void test_plugin_backend_table(void) {
 
     /* review 4: 256 zones, every one replaced while its replacement is pending and after the switch: the slots do not run out */
     {
-        int big = 1024 * 1024;
-        for (int e = 0; e < 2; e++) { (void)setsockopt(sv[e], SOL_SOCKET, SO_RCVBUF, &big, sizeof(big)); (void)setsockopt(sv[e], SOL_SOCKET, SO_SNDBUF, &big, sizeof(big)); }
         static zone_config_t many[PLUG_MAX_ZONES];
         static char names[PLUG_MAX_ZONES][24];
         char *argv_r[4][1] = { { (char *)"r0" }, { (char *)"r1" }, { (char *)"r2" }, { (char *)"r3" } };
@@ -12710,10 +12747,148 @@ static void test_plugin_backend_table(void) {
         assert(atomic_load(&g_program_plugin_table) == NULL);
     }
     close(a_in); close(a_out); close(b_in); close(b_out); close(n_in); close(n_out);
-    g_plug_ctrl_fd = saved_fd;
+    g_plug_req_fd = saved_fd;
+    close(sv[1]);
+    pthread_join(rd, NULL);
+    close(sv[0]);
+    printf("  -> the Backend's plugin table passed.\n");
+}
+
+/* 0.8: a manager that does not read (stopped, swapped out): the reload of 250 changed zones waits for it once, the timer not at all, and nothing is lost: every START and every STOP
+ * is there when it reads again */
+static void test_plugin_backend_stopped_manager(void) {
+    printf("[TEST] Plugins 0.8: 250 changed zones while the manager does not read (one deadline, nothing is lost)...\n");
+    enum { N = 250 };
+    int sv[2];
+    assert(pipe(sv) == 0 && fcntl(sv[1], F_SETFL, O_NONBLOCK) == 0 && fcntl(sv[0], F_SETFL, O_NONBLOCK) == 0);
+    int saved_fd = g_plug_req_fd;
+    g_plug_req_fd = sv[1];
+    /* the STOPs that the test before still owes (its reader had no CPU) go first: they would be counted below */
+    for (int quiet = 0; quiet < 3;) {
+        plug_cell_t c;
+        bool any = false;
+        plug_backend_timer();
+        while (read(sv[0], &c, sizeof(c)) == (ssize_t)sizeof(c)) any = true;
+        quiet = any ? 0 : quiet + 1;
+        usleep(5000);
+    }
+    static zone_config_t z[N];
+    static char names[N][24];
+    static char *arg[2][1] = { { (char *)"a" }, { (char *)"b" } };
+    memset(z, 0, sizeof(z));
+    server_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.allow_program_zones = true;
+    view_config_t view;
+    memset(&view, 0, sizeof(view));
+    view.name = "v";
+    view.zones = z;
+    cfg.views = &view;
+    for (int i = 0; i < N; i++) {
+        snprintf(names[i], sizeof(names[i]), "s%d.test.", i);
+        z[i].domain = names[i];
+        z[i].type = "program";
+        tzx(&z[i])->program_path = (char *)"/bin/cat";
+        tzx(&z[i])->program_args = arg[0];
+        tzx(&z[i])->program_args_count = 1;
+        z[i].next = i + 1 < N ? &z[i + 1] : NULL;
+    }
+    static plug_msg_t st[N];               /* the START that counts for each zone */
+    static uint32_t stopped[4 * N];
+    int nstop = 0, nold = 0;
+    static uint32_t old_gen[N];
+    for (int round = 0; round < 3; round++) {        /* 0: the start; 1: all changed (replacements); 2: all changed again before the manager reads (those are no longer wanted) */
+        for (int i = 0; i < N; i++) tzx(&z[i])->program_args = arg[round % 2 ? 1 : 0];
+        if (round == 2)
+            for (int i = 0; i < N; i++) tzx(&z[i])->program_args_count = 0;
+        const long t0 = linger_ms();
+        plug_backend_reconfigure(&cfg);
+        const long took = linger_ms() - t0;
+        if (took >= 3000 || (round != 2 && took < 1900)) printf("  round %d: %ld ms\n", round, took);
+        assert(took < 3000);                          /* (2 s for all of them; each of the 122 that do not fit waited for that long before) */
+        assert(round == 2 || took >= 1900);           /* (control: the pipe was full) */
+        for (int k = 0; k < 2; k++) {
+            const long t1 = linger_ms();
+            plug_backend_timer();
+            assert(linger_ms() - t1 < 500);
+        }
+        if (round == 1) continue;
+        /* the manager reads again: a tick a second; the test does not wait for the seconds of the retries in between */
+        memset(st, 0, sizeof(st));
+        const long end = linger_ms() + 15000;
+        int have = 0;
+        while (linger_ms() < end && (have < N || nstop < (round ? 2 * N : 0))) {
+            plug_cell_t c;
+            while (read(sv[0], &c, sizeof(c)) == (ssize_t)sizeof(c)) {
+                size_t h = 0, t = 0;
+                const uint8_t *rec = NULL;
+                plug_msg_t m;
+                ssize_t n = plug_cell_take(&c, NULL, 0, &h, &t, &rec);
+                assert(n > 0 && plug_check_from_backend(rec, (size_t)n, 0, 0, &m) == PLUG_OK);
+                if (m.type == PLUG_MSG_STOP) {
+                    assert(nstop < 4 * N);
+                    stopped[nstop++] = m.gen;
+                    continue;
+                }
+                assert(m.type == PLUG_MSG_START);
+                int i = atoi(m.zone + 1);
+                assert(i >= 0 && i < N);
+                char fp[PLUG_FP_MAX];
+                compute_program_zone_fingerprint(&z[i], cfg.program_zone_mode == PROGRAM_ZONE_GUARDED, fp, sizeof(fp));
+                if (strcmp(m.fingerprint, fp) != 0) continue;       /* (one that went before the last change) */
+                if (st[i].gen == 0) {
+                    have++;
+                    st[i] = m;
+                    int in, out;
+                    pt_up(m.slot, m.gen, 1, &in, &out, NULL);
+                    close(in);
+                    close(out);
+                }
+            }
+            plug_backend_timer();
+            usleep(20000);
+        }
+        if (have != N) printf("  round %d: %d STARTs, %d STOPs\n", round, have, nstop);
+        assert(have == N);
+        if (round == 0)
+            for (int i = 0; i < N; i++) old_gen[i] = st[i].gen;
+    }
+    /* every plugin of the first round is stopped; those of the second as well, whose START may never have gone */
+    for (int i = 0; i < N; i++)
+        for (int k = 0; k < nstop; k++)
+            if (stopped[k] == old_gen[i]) {
+                nold++;
+                break;
+            }
+    if (nold != N) printf("  %d of the plugins before the change were stopped (%d STOPs)\n", nold, nstop);
+    assert(nold == N);
+    if (nstop != 2 * N) printf("  %d STOPs\n", nstop);
+    assert(nstop == 2 * N);                           /* (once each) */
+    /* the zones are removed while the pipe is full: every STOP goes when there is room again */
+    plug_msg_t kill_msg;
+    plug_msg_init(&kill_msg, PLUG_MSG_KILL, 0, 1, 1);
+    while (plug_backend_write(&kill_msg, sizeof(kill_msg), 0)) {}
+    cfg.allow_program_zones = false;
+    plug_backend_reconfigure(&cfg);
+    assert(atomic_load(&g_program_plugin_table) == NULL);
+    plug_backend_timer();
+    nold = 0;
+    for (int k = 0; k < 20; k++) {
+        plug_cell_t c;
+        while (read(sv[0], &c, sizeof(c)) == (ssize_t)sizeof(c)) {
+            plug_msg_t m;
+            memcpy(&m, c.data, sizeof(m));
+            for (int i = 0; i < N; i++)
+                if (m.type == PLUG_MSG_STOP && m.gen == st[i].gen) nold++;
+        }
+        plug_backend_timer();
+    }
+    if (nold != N) printf("  %d of the removed zones were stopped\n", nold);
+    assert(nold == N);
+    g_plug_req_fd = saved_fd;
     close(sv[0]);
     close(sv[1]);
-    printf("  -> the Backend's plugin table passed.\n");
+    printf("  -> a manager that does not read passed.\n");
 }
 
 int plugin_write_reload_line(int fd, uint32_t wait_ms);
@@ -12839,6 +13014,7 @@ static void test_plugin_manager(void) {
     close(cf);
 
     int saved = g_plug_ctrl_fd;
+    int saved_req = g_plug_req_fd;
     char err[256];
     plug_sup_init(&s, &cfg, path);
     assert(plug_sup_open_pair(&s, err, sizeof(err)));
@@ -12851,9 +13027,9 @@ static void test_plugin_manager(void) {
     strcpy(m.zone, "M.TEST.");
     strcpy(m.view, "v");
     strcpy(m.fingerprint, fp);
-    assert(send(bk, &m, sizeof(m), 0) == (ssize_t)sizeof(m));
+    assert(plug_backend_write(&m, sizeof(m), 0));
     unsigned char junk[10] = { 1 };
-    assert(send(bk, junk, sizeof(junk), 0) == (ssize_t)sizeof(junk));   /* not a record: refused */
+    assert(plug_backend_write(junk, sizeof(junk), 0));                    /* not a record: refused */
     plug_sup_tick(&s);
     assert(s.s[7].state == PLUG_MS_RUN && s.s[7].seq == 1 && s.starts == 1);
     assert(ps_recv(bk, &r, &nfds, 1000) && r.type == PLUG_MSG_UP && r.slot == 7 && r.gen == 70 && r.seq == 1 && nfds == PLUG_UP_NFDS);
@@ -12956,9 +13132,129 @@ static void test_plugin_manager(void) {
     plug_sup_close_manager_end(&s);
     assert(s.fd < 0);
     close(bk);
+    close(g_plug_req_fd);
     g_plug_ctrl_fd = saved;
+    g_plug_req_fd = saved_req;
     unlink(path);
     printf("  -> the manager's supervisor passed.\n");
+}
+
+static size_t ps_state_len;
+static uint8_t ps_state[KLS_MAX];
+static int ps_states;
+static bool ps_logstate(const uint8_t *rec, size_t n, const char *who) {
+    (void)who;
+    ps_state_len = n;
+    memcpy(ps_state, rec, n);
+    ps_states++;
+    return true;
+}
+
+/* 0.8: the manager beside a Backend that misbehaves, through what the two share: no descriptor gets there,
+ * cells that are none are refused, records of several cells are put together whatever comes between them, and a closed pipe is closed, not polled for ever */
+static void test_plugin_manager_hostile_backend(void) {
+    printf("[TEST] Plugins 0.8: the manager beside a Backend that misbehaves (descriptors, cells, a closed pipe)...\n");
+    static plug_sup_t s;
+    server_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    int saved = g_plug_ctrl_fd, saved_req = g_plug_req_fd;
+    char err[256];
+    plug_sup_init(&s, &cfg, "/nonexistent");
+    assert(plug_sup_open_pair(&s, err, sizeof(err)));
+    s.logstate = ps_logstate;
+    const int bk = g_plug_ctrl_fd, rq = g_plug_req_fd;
+
+    /* a descriptor (linger_sock.h) on whatever is shared does not arrive, and neither the manager's turn nor its end waits */
+    int port;
+    const int peer = linger_peer(&port);
+    bool sent[2];
+    sent[0] = linger_send(bk, linger_sock(3, port));
+    sent[1] = linger_send(rq, linger_sock(3, port));
+    long t = linger_ms();
+    plug_sup_tick(&s);
+    t = linger_ms() - t;
+    if (t >= 100) printf("  the manager's turn took %ld ms\n", t);
+    assert(t < 100);
+    assert(!sent[0] && !sent[1]);                                         /* (it does not even lie in the manager's socket) */
+
+    /* a record of several cells, with one-cell records between them; a new start in the middle; the largest one */
+    static uint8_t big[KLS_MAX];
+    for (size_t i = 0; i < sizeof(big); i++) big[i] = (uint8_t)(i * 7 + i / 251);
+    memcpy(big, "KLS1", 4);
+    plug_cell_t c;
+    plug_msg_t m;
+    plug_msg_init(&m, PLUG_MSG_STOP, 3, 30, 0);
+    for (int cut = 0; cut < 2; cut++)
+        for (size_t off = 0; off < 1201; off += PLUG_CELL_DATA) {
+            if (cut == 0 && off == 1000) break;                           /* (given up before its last cell: begun again) */
+            plug_cell_make(&c, big, 1201, off);
+            assert(write(rq, &c, sizeof(c)) == (ssize_t)sizeof(c));
+            assert(plug_backend_write(&m, sizeof(m), 0));
+        }
+    plug_sup_tick(&s);
+    assert(ps_states == 1 && ps_state_len == 1201 && memcmp(ps_state, big, 1201) == 0);
+    assert(plug_backend_write(big, sizeof(big), 0));                      /* (an empty pipe takes the largest record) */
+    plug_sup_tick(&s);
+    assert(ps_states == 2 && ps_state_len == KLS_MAX && memcmp(ps_state, big, KLS_MAX) == 0);
+
+    /* refused: no magic, empty, too long, a part that is not the next one, another length half-way, an offset behind the end; the next record is read */
+    static const uint32_t bad[][3] = { { 1, 10, 0 }, { PLUG_CELL_MAGIC, 0, 0 }, { PLUG_CELL_MAGIC, KLS_MAX + 1, 0 }, { PLUG_CELL_MAGIC, UINT32_MAX, 0 },
+                                       { PLUG_CELL_MAGIC, 1201, 1000 }, { PLUG_CELL_MAGIC, 1202, 500 }, { PLUG_CELL_MAGIC, 1201, 1201 }, { PLUG_CELL_MAGIC, 1201, UINT32_MAX } };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        plug_cell_make(&c, big, 1201, 0);
+        assert(write(rq, &c, sizeof(c)) == (ssize_t)sizeof(c));
+        c.magic = bad[i][0];
+        c.total = bad[i][1];
+        c.off = bad[i][2];
+        assert(write(rq, &c, sizeof(c)) == (ssize_t)sizeof(c));
+        plug_sup_tick(&s);
+        assert(ps_states == 2 && s.rec_have == 0);
+        plug_cell_make(&c, big, 1201, PLUG_CELL_DATA);                    /* (the rest of what was dropped) */
+        assert(write(rq, &c, sizeof(c)) == (ssize_t)sizeof(c));
+        plug_sup_tick(&s);
+        assert(ps_states == 2 && s.rec_have == 0);
+    }
+    /* a cell in two parts (an honest Backend never writes one): put together */
+    plug_cell_make(&c, big, 20, 0);
+    assert(write(rq, &c, 100) == 100);
+    plug_sup_tick(&s);
+    assert(ps_states == 2 && write(rq, (const char *)&c + 100, sizeof(c) - 100) == (ssize_t)(sizeof(c) - 100));
+    plug_sup_tick(&s);
+    assert(ps_states == 3 && ps_state_len == 20);
+
+    /* a full pipe: refused at once with EAGAIN, or after the time given; the manager reads, and it goes */
+    int k = 0;
+    while (plug_backend_write(&m, sizeof(m), 0)) assert(++k < 100000);
+    assert(errno == EAGAIN && k >= 8);
+    t = linger_ms();
+    assert(!plug_backend_write(&m, sizeof(m), 60) && errno == EAGAIN && linger_ms() - t >= 55);
+    for (int i = 0; i < 10; i++) plug_sup_tick(&s);
+    assert(plug_backend_write(&m, sizeof(m), 0));
+
+    /* the Backend closes its end: so does the manager (a pipe without a writer is always readable), and a write to a manager that is gone fails */
+    close(rq);
+    plug_sup_tick(&s);
+    assert(s.req_fd < 0 && s.fd >= 0);
+    plug_sup_tick(&s);
+    g_plug_req_fd = -1;
+    assert(!plug_backend_write(&m, sizeof(m), 0));
+    int gone[2];
+    assert(pipe(gone) == 0);
+    close(gone[0]);
+    g_plug_req_fd = gone[1];
+    void (*old)(int) = signal(SIGPIPE, SIG_IGN);
+    assert(!plug_backend_write(&m, sizeof(m), 1000) && errno == EPIPE);
+    signal(SIGPIPE, old);
+    close(gone[1]);
+    plug_sup_stop_all(&s);
+    t = linger_ms();
+    plug_sup_close_manager_end(&s);
+    assert(linger_ms() - t < 100 && s.fd < 0);
+    close(bk);
+    close(peer);
+    g_plug_ctrl_fd = saved;
+    g_plug_req_fd = saved_req;
+    printf("  -> the manager against a hostile Backend passed.\n");
 }
 
 /* 0.8 A2: the manager in program-zone-mode guarded (the default): every START goes through program_zone_guard_check() (the same verdict as karidns' start and karicheck), and
@@ -12985,6 +13281,7 @@ static void test_plugin_manager_guarded(void) {
     cfg.views = &view;
     char fpa[PLUG_FP_MAX], fpb[PLUG_FP_MAX];
     int saved = g_plug_ctrl_fd;
+    int saved_req = g_plug_req_fd;
     char err[256];
     plug_sup_init(&s, &cfg, "");
     assert(plug_sup_open_pair(&s, err, sizeof(err)));
@@ -13216,7 +13513,9 @@ static void test_plugin_manager_guarded(void) {
     plug_sup_stop_all(&s);
     plug_sup_close_manager_end(&s);
     close(bk);
+    close(g_plug_req_fd);
     g_plug_ctrl_fd = saved;
+    g_plug_req_fd = saved_req;
     printf("  -> the manager in guarded mode passed.\n");
 }
 
@@ -13325,7 +13624,9 @@ int main(void) {
     test_query_engine_program_zone_guarded_replies();
     test_plugin_cap_warning_rate();
     test_plugin_backend_table();
+    test_plugin_backend_stopped_manager();
     test_plugin_manager();
+    test_plugin_manager_hostile_backend();
     test_plugin_manager_guarded();
     test_plugin_reload_line_write();
     test_query_engine_opcode_header_validations();

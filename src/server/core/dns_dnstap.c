@@ -244,8 +244,8 @@ size_t dnstap_build_message(const dnstap_event_meta_t *meta,
         PB_ADD(msg_offset, pb_encode_varint_field(msg_buf + msg_offset, sizeof(msg_buf) - msg_offset, 2, fam));
     }
 
-    // Message.socket_protocol (field 3, varint): 1 = UDP, 2 = TCP
-    uint32_t proto = (meta->protocol == IPPROTO_TCP) ? 2 : 1;
+    // Message.socket_protocol (field 3, varint): 1 = UDP, 2 = TCP, 3 = DOT
+    uint32_t proto = (meta->protocol == IPPROTO_TCP) ? 2 : (meta->protocol == DNSTAP_PROTO_DOT) ? 3 : 1;
     PB_ADD(msg_offset, pb_encode_varint_field(msg_buf + msg_offset, sizeof(msg_buf) - msg_offset, 3, proto));
 
     // Message.query_address (field 4, bytes) & query_port (field 6, varint)

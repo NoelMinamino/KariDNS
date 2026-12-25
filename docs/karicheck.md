@@ -428,6 +428,12 @@ Severity is the usual one of the code; a check whose severity the configuration 
 | `conf.loading` | info | the configuration file that is being checked |
 | `conf.parse-failed` | error | the configuration file could not be parsed (the reason is in the messages before it) |
 | `conf.listen` | info | the addresses the server listens on |
+| `conf.tls.file` | error | a certificate, key or CA file of a tls statement cannot be read, or holds nothing that can be used |
+| `conf.tls.key-mismatch` | error | the private key of a tls statement does not belong to its certificate |
+| `conf.tls.ciphers` | error | ciphers or cipher-suites of a tls statement is not a list that OpenSSL takes |
+| `conf.tls.expired` | warning | the certificate of a tls statement has expired or is not valid yet |
+| `conf.tls.clients` | warning | tls-clients needs more open files than this process may have: under the same limit karidns takes fewer clients over TLS |
+| `conf.tls.program` | error | karidns-tls, the program of the DNS-over-TLS listeners, is missing or fails the ownership, mode or execute checks |
 | `conf.xfr-source.list` | info | the transfer and NOTIFY source addresses |
 | `conf.startup-notify-rate` | note | startup-notify-rate is accepted but has no effect |
 | `conf.transfers-in-zero` | warning | transfers-in 0: no zone is transferred in |

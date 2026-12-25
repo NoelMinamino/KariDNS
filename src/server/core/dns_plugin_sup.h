@@ -6,7 +6,8 @@
  * table of the running plugins.
  *
  * Manager (outside capability mode, as the karidns-dbloader supervisor, dns_db_supervisor.c):
- *   - creates the pair (AF_UNIX, SOCK_DGRAM: see dns_plugin_msg.h) before the Backend is forked (plug_sup_open_pair()); the Backend keeps g_plug_ctrl_fd;
+ *   - creates the pair (AF_UNIX, SOCK_DGRAM: see dns_plugin_msg.h) and the pipe for the Backend's records before the Backend is forked (plug_sup_open_pair()); the
+ *     Backend keeps g_plug_ctrl_fd and g_plug_req_fd;
  *   - on START it looks the zone up in its own copy of the configuration (and reads the configuration file again when the zone, or the
  *     fingerprint of its settings, is not in that copy), forks and execs the plugin with the steps of the earlier Backend code (program-user,
  *     closefrom, chdir /, an empty environment but TZ, the signals reset, no exec as root), and hands the Backend the write end of its stdin,
@@ -37,6 +38,7 @@
 #include <sys/types.h>
 #include "dns_config_parser.h"
 #include "dns_plugin_msg.h"
+#include "dns_log_state.h"
 
 #ifndef PATH_MAX
 #define PATH_MAX 1024
@@ -76,7 +78,8 @@ typedef struct {
 } plug_stopping_t;
 
 typedef struct {
-  int fd;                  /* the manager's end of the pair, -1 = none */
+  int fd;                  /* the manager's end of the pair (it only sends on it), -1 = none */
+  int req_fd;              /* the read end of the pipe with the Backend's records, -1 = none (or the Backend closed it) */
   char config_path[PATH_MAX];
   const server_config_t *cfg;  /* the configuration the manager looks zones up in (the start-up one, or own_cfg) */
   server_config_t *own_cfg;    /* a configuration read again by the manager (heap), NULL = none */
@@ -98,17 +101,23 @@ typedef struct {
    * group / loader-user / loader-group are restart-only), the ones the rules of the plugin's user are checked against.  live_set = false: taken from the configuration */
   program_guard_live_t live;
   bool live_set;
+  /* what has been read of the Backend's pipe: a cell, and a record of more than one (dns_plugin_msg.h) */
+  size_t cell_have, rec_have, rec_total;
+  plug_cell_t cell;
+  uint8_t rec[KLS_MAX];
 } plug_sup_t;
 
 /* The Backend's end of the pair (-1 when it could not be made, or in the manager after the fork) */
 extern int g_plug_ctrl_fd;
+/* The write end of the pipe with the Backend's records, as g_plug_ctrl_fd */
+extern int g_plug_req_fd;
 
 void plug_sup_init(plug_sup_t *s, const server_config_t *cfg, const char *config_path);
 /* The identities the running server (uid and effective gid after the privilege drop; has_server = false: none) and the database loader (has_loader) were started with */
 void plug_sup_set_identities(plug_sup_t *s, bool has_server, uid_t server_uid, gid_t server_gid, bool has_loader, uid_t loader_uid, gid_t loader_gid);
-/* Create the pair; call before forking the Backend.  false: err says why */
+/* Create the pair and the pipe; call before forking the Backend.  false: err says why */
 bool plug_sup_open_pair(plug_sup_t *s, char *err, size_t errlen);
-/* In the manager after the fork: close the Backend's end; arm SIGIO on the manager's end (the loop takes it) */
+/* In the manager after the fork: close the Backend's ends; arm SIGIO on the pipe (the loop takes it) */
 void plug_sup_after_fork_manager(plug_sup_t *s);
 /* In a child of the manager that must not hold the pair (the Backend, the routers) */
 void plug_sup_close_manager_end(plug_sup_t *s);
@@ -166,6 +175,8 @@ void plug_backend_reap(void);
 /* The control thread's timer (every second): plug_backend_reap(); a START that was refused or could not be sent is sent again when its
  * backoff (1, 2, 4 ... 60 s) is over, one without an answer after 10 s; an owed KILL is sent again */
 void plug_backend_timer(void);
+/* A record of n bytes to the manager (a plug_msg_t, or a KLS1 record: control thread only), waiting at most wait_ms for room in the pipe.  false: errno */
+bool plug_backend_write(const void *rec, size_t n, int wait_ms);
 /* program-max-failures was reached (the thread of the exchange, under the plugin's lock): kill the process; the manager restarts it */
 struct program_plugin;
 void plug_backend_kill(struct program_plugin *p);

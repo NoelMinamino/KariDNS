@@ -85,7 +85,7 @@ enum { EXIT_OK = 0, EXIT_ZONES_FAILED = 1, EXIT_USAGE = 2, EXIT_ERROR = 3, EXIT_
 /* Messages.  Dump mode: stderr with the program prefix (the lines the dump tests expect).  Stream mode: syslog
  * (openlog() has LOG_PERROR, so a foreground server still shows them on stderr), each text starting with "[DB] " like the other components
  * of the server; with --log-stderr (how karidns starts the loader, batch 14) the lines go to stderr instead, "<N>[DB] text" with N the
- * syslog priority, and the supervisor forwards them to the `database` log category (dns_db_supervisor.c, db_logrd_*).  Stream mode never
+ * syslog priority, and the supervisor forwards them to the `database` log category (dns_db_supervisor.c, child_logrd_*).  Stream mode never
  * writes both: a message is logged once.  syslog is the fallback when stderr cannot be written (the supervisor is gone). */
 static bool g_stream_mode;
 static bool g_log_stderr;                /* --log-stderr */

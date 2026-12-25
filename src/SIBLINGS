@@ -10,8 +10,10 @@
 # repo-relative path.  A path that ends in `/` is a directory (a member is any file under it).  A file may be in several families.
 
 [query-serving-paths]
-note: UDP (udp_one), TCP (worker_thread_func), the async I/O pool and the entry wrappers of the engine answer the same request; park and not_ready blocks are repeated between UDP and TCP.
+note: UDP (udp_one), plain TCP and DNS over TLS (msg_serve in dns_msg_serve.h, one body for both; the socket part of TCP is in worker_thread_func), the async I/O pool and the entry wrappers of the engine answer the same request; park and not_ready blocks are repeated between UDP and msg_serve.  A TCP worker (worker_thread_func) and the thread for DNS over TLS (dns_tls_msg.c) are the two callers of msg_serve: what one does with a parked query (park_service(), park_msg_done()), an answer that comes late, a dropped one or a blackholed client, the other does too.
 src/server/core/dns_server_core.c
+src/server/core/dns_msg_serve.h
+src/server/core/dns_tls_msg.c
 src/server/query/dns_query_engine.c
 src/server/query/dns_query_engine.h
 src/server/core/dns_park.c
@@ -20,6 +22,8 @@ tests/test_server_core.c
 tests/test_query_engine_expanded.c
 tests/run_not_ready_answer_test.sh
 tests/run_tcp_adversary_test.sh
+tests/tcp_msg_compare.pl
+tests/test_tls.c
 tests/run_udp_oversize_test.sh
 
 [opcodes-and-not-ready]
@@ -216,7 +220,7 @@ tests/run_dag_review_test.sh
 tests/run_dnsqps_tls_test.sh
 
 [capsicum-sandbox]
-note: Capsicum, the Backend acquires no new I/O: every cap_rights_limit / cap_enter site and every fd the Backend receives; grep src/server/ for cap_ when one of them changes.  A unix socket on which somebody else can write is read and closed through dns_fd_guard.h (a descriptor sent on it could have a close() that waits); a new one is too, or is a pipe.
+note: Capsicum, the Backend acquires no new I/O: every cap_rights_limit / cap_enter site and every fd the Backend receives; grep src/server/ for cap_ when one of them changes.  A unix socket on which somebody else can write is read and closed through dns_fd_guard.h (a descriptor sent on it could have a close() that waits); a new one is too, or is a pipe.  A new call that makes a descriptor, maps memory or names a destination is found by tests/check_backend_io.pl; in the Backend it needs the approval of the project owner before it is written.
 src/server/core/dns_priv_sandbox.c
 src/server/core/dns_priv_sandbox.h
 src/server/core/dns_server_core.c
@@ -227,22 +231,40 @@ src/server/core/dns_fd_guard.h
 src/server/core/dns_log.c
 src/server/dbsync/dns_db_ingest.c
 src/server/store/dns_db_store.c
+tests/check_backend_io.pl
 tests/run_capsicum_axfr_test.sh
 tests/run_capsicum_enosys_test.sh
 tests/run_fd_linger_test.sh
 
 [manager-children]
-note: the children of the manager (the Backend, the routers, the connect broker, karidns-dbloader, the zone plugins): one whose end ends the server has a slot for its crash record and counts for restart-on-crash, one that is restarted alone (the loader, the plugins) has neither; a new child is put in one of the two.
+note: the children of the manager (the Backend, the routers, the connect broker, karidns-dbloader, the zone plugins, the helper programs of dns_child_sup.c): one whose end ends the server has a slot for its crash record and counts for restart-on-crash, one that is restarted alone (the loader, the plugins, the helper programs) has neither; a new child is put in one of the two.
 src/server/core/dns_server_core.c
 src/server/core/dns_crash_record.c
 src/server/core/dns_crash_record.h
 src/server/core/dns_restart.c
 src/server/core/dns_restart.h
+src/server/core/dns_child_sup.c
+src/server/core/dns_child_sup.h
 src/server/core/dns_plugin_sup.c
 src/server/dbsync/dns_db_supervisor.c
 src/lib/dns_thread_name.h
 tests/test_crash_record.c
 tests/run_restart_crash_record_test.sh
+
+[child-supervisors]
+note: a program that the manager starts with fork() and exec: signals held across the fork, no fork beside the threads of the garbage collector, descriptors copied above their targets, closefrom(), the file that is checked is the file that runs, the change of user, limits, "/" as directory, an empty environment but TZ, growing waits, SIGTERM and SIGKILL.  dns_child_sup.c does it for every helper that registers there; karidns-dbloader and the plugins have supervisors of their own, and a fix in one is looked for in the other two.  The reader of the messages (dns_child_log.c) is shared with the loader.  Every process that the manager forks without an exec calls child_sup_close_in_child().  Nobody who is trusted less gets a unix socket to send on (dns_child_sup.h: the descriptors it could send are closed by the receiver, and that close can wait): requests to the manager come on pipes, here and in dns_plugin_sup.c.
+src/server/core/dns_child_sup.c
+src/server/core/dns_child_sup.h
+src/server/core/dns_child_log.c
+src/server/core/dns_child_log.h
+src/server/dbsync/dns_db_supervisor.c
+src/server/core/dns_plugin_sup.c
+src/server/core/dns_server_core.c
+src/lib/dns_parent_watch.h
+tests/test_child_sup.c
+tests/child_sup_server.c
+tests/run_child_sup_test.sh
+tests/test_db_supervisor.c
 
 [dag-output-modes]
 note: dag prints the same answer in the normal, +short, +yaml and +multiline formats; a change of one output is checked in the others and against dig.
@@ -486,3 +508,28 @@ tests/check_ctl_crypto_lint.pl
 tests/fuzz/fuzz_ctl_wire.c
 tests/fuzz/fuzz_ctl_hs.c
 tests/fuzz/fuzz_ctl_data.c
+
+[tls-process]
+note: karidns-tls (src/tls/) is started by the manager (dns_tls_sup.c, on dns_child_sup.c) and speaks with the Backend (dns_tls_link.c, dns_tls_msg.c): the messages of tls_msg.h have a writer and a reader on two sides, and the descriptor numbers and arguments of h_prepare() are those of the program.  karicheck makes the same SSL_CTX (tls_ctx.c).  The link has a side in each program: a rule for what one side sends (tls_conn.c, dns_tls_conn.c) is a check on the other one, a case of test_tls_link.c, a line of tls_link_mutants.pl and a step of the two fuzz harnesses; a change of what goes over it needs a look at TLS_LAYOUT.
+src/tls/
+src/server/core/dns_tls_conn.c
+src/server/core/dns_tls_sup.c
+src/server/core/dns_tls_link.c
+src/server/core/dns_tls_msg.c
+src/server/core/dns_child_sup.c
+src/server/query/dns_edns_resp.c
+tools/admin/karicheck.c
+tests/test_tls.c
+tests/test_tls_link.c
+tests/tls_link_model.h
+tests/test_tls_bell.c
+tests/tls_link_mutants.pl
+tests/check_tls_layout.pl
+tests/fuzz/fuzz_tls_frames_backend.c
+tests/fuzz/fuzz_tls_frames_proxy.c
+tests/test_tls_proxy.c
+tests/test_tls_msg.c
+tests/run_dot_test.sh
+tests/run_dot_load_test.sh
+tests/run_dot_hostile_test.sh
+tests/tls_hostile.c

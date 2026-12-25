@@ -1,0 +1,316 @@
+#!/usr/bin/perl
+# tls_link_mutants.pl - every rule of the link between the Backend and karidns-tls (0.8 A3) has a test that fails without it.
+#
+# Each mutant leaves one rule out of tls_ring.c, tls_conn.c, dns_tls_conn.c, tls_proxy.c or karidns_tls.c, in a scratch copy, and the test named with it must fail:
+#   unit    test_tls_link (the cases, and a short model)
+#   model   test_tls_link model RUNS: found by both sides against each other alone, without a case that was written for it
+#   bell    test_tls_bell bells (one thread, real descriptors)
+#   lint    check_tls_layout.pl (a wake-up without its fence is lost too seldom for a test that always runs)
+#   proxy   test_tls_proxy (tls_proxy.c and karidns_tls.c with real clients; needs libssl)
+# The first one is no mutant: the unchanged sources must pass all of them.
+#
+#   perl tests/tls_link_mutants.pl [-j N] [-k KEEP-DIR] [NAME-REGEXP]        CC, default cc
+# About a hundred builds of four small files; some minutes.  Exit 0 = all found.  Portable: perl 5 only, no modules outside the core.
+use strict;
+use warnings;
+use Cwd qw(abs_path);
+use File::Basename qw(dirname);
+use File::Copy qw(copy);
+use File::Path qw(make_path);
+use File::Temp qw(tempdir);
+use POSIX qw(WNOHANG);
+
+my ($jobs, $keep, $only) = (1, undef, undef);
+while (@ARGV) {
+    my $a = shift @ARGV;
+    if ($a eq '-j' && @ARGV) { $jobs = shift @ARGV; }
+    elsif ($a eq '-k' && @ARGV) { $keep = shift @ARGV; }
+    elsif ($a !~ /^-/ && !defined $only) { $only = $a; }
+    else { print STDERR "usage: tls_link_mutants.pl [-j N] [-k DIR] [NAME-REGEXP]\n"; exit 2; }
+}
+my $root = abs_path(dirname($0) . '/..');
+my $CC = $ENV{CC} || 'cc';
+my ($R, $F, $B, $P, $K) = ('src/tls/tls_ring.c', 'src/tls/tls_conn.c', 'src/server/core/dns_tls_conn.c', 'src/tls/tls_proxy.c', 'src/tls/karidns_tls.c');
+
+# [ test, name, file, text (exactly once in the file), its replacement, ... ]; a text "path:text" is one of another file
+my @m = (
+    # ---- the mutants of the model of the design, 9.1 (the ones for zone transfers come with these)
+    ['model', '1 a generation is used twice', $B, '.gen = ++b->gen, .from', '.gen = b->gen ? b->gen : ++b->gen, .from'],
+    ['model', '2 a query is taken without room for its answer', $B, 'return b->broken || (c > 0 && room >= (int64_t)b->reserve);', 'return b->broken || c > 0;'],
+    ['model', '3 a query without an answer gets no NONE', $B, '  const int r = tls_ring_put(&b->a, &f, &v, none ? 0 : 1);', '  if (none) { s->nopen--; s->qid[k] = s->qid[s->nopen]; s->since[k] = s->since[s->nopen]; return true; }' . "\n" . '  const int r = tls_ring_put(&b->a, &f, &v, none ? 0 : 1);'],
+    ['model', '5 a late answer goes to whoever has the slot now', $B, '    if (s->state != TLS_S_UP || s->gen != q->gen) s = NULL;', '    if (s->state != TLS_S_UP) s = NULL;'],
+    # (with a place more in its own array, or it only writes over the end of that)
+    ['model', '6 karidns-tls sends a 17th query', $F, 'c->nopen < TLS_OPEN_MAX && c->out', 'c->nopen <= TLS_OPEN_MAX && c->out', 'src/tls/tls_conn.h:open_qid[TLS_OPEN_MAX]', 'open_qid[TLS_OPEN_MAX + 1]'],
+    ['model', '9 CLOSE does not end the open queries', $F, "      c->nopen = 0;\n      c->state = TLS_C_LAST;", '      c->state = c->nopen ? c->state : TLS_C_LAST;'],
+    ['model', '10 an opening that failed is not reported', $F, "    over(f, c, TLS_WHY_NOT_TAKEN, false);\n    tls_front_closed(f, c);", '    c->state = TLS_C_FREE;'],
+    ['model', '14 a CLOSE is ignored in DRAIN', $F, "    if (h.type == TLS_F_CLOSE) {\n", "    if (h.type == TLS_F_CLOSE && c->state == TLS_C_DRAIN) continue;\n    if (h.type == TLS_F_CLOSE) {\n"],
+    ['model', '15 the Backend counts time and not its own ticks', $B, "  b->tick_at = now;\n  b->tick++;", "  b->tick += (uint32_t)((now - b->tick_at) / TLS_TICK_MS);\n  b->tick_at = now;"],
+    ['unit', '16 the Q ring is not read to its end before the last ticks', $B, 'else if (s->late == 1 && b->empties != s->mark) {', 'else if (s->late == 1) {'],
+    ['model', '15 and 16', $B, "  b->tick_at = now;\n  b->tick++;", "  b->tick += (uint32_t)((now - b->tick_at) / TLS_TICK_MS);\n  b->tick_at = now;", 'else if (s->late == 1 && b->empties != s->mark) {', 'else if (s->late == 1) {'],
+    ['model', '17 a CLOSE without room is dropped', $B, "    s->close_wanted = true;\n    b->nwanted++;", '    (void)0;'],
+    ['model', '18 messages that are here are dropped at the end of the client\'s side', $F, "    c->state = TLS_C_DRAIN;\n    drain_done(f, c);", "    c->state = TLS_C_DRAIN;\n    c->in_need = 0;\n    queue_drop(&f->pool, &c->in);\n    drain_done(f, c);"],
+
+    # ---- rings
+    ['unit', 'reader: the capacity is not checked', $R, 'if (used > r->cap || used < r->seen - r->pos || used % 8', 'if (used < r->seen - r->pos || used % 8'],
+    ['unit', 'reader: a position can go back', $R, 'used < r->seen - r->pos || used % 8', 'used % 8'],
+    ['unit', 'reader: a position need not be a multiple of 8', $R, 'used % 8 != 0 || (used != 0', '(used != 0'],
+    ['unit', 'reader: less than a header is enough', $R, ' || (used != 0 && used < TLS_FRAME_HDR)) {', ') {'],
+    ['unit', 'reader: the magic is not checked', $R, 'f->magic != TLS_FRAME_MAGIC || ', ''],
+    ['unit', 'reader: the length has no limit', $R, 'f->len > TLS_FRAME_MAX || ', ''],
+    ['unit', 'reader: a frame can be longer than what is there', $R, ' || tls_frame_size(f->len) > used) {', ') {'],
+    ['unit', 'writer: any position of the reader', $R, 'if (used > r->pos - r->seen || used % 8 != 0) return -1;', 'if (used % 8 != 0) return -1;'],
+    ['unit', 'writer: the reader can go back', $R, 'if (used > r->pos - r->seen || ', 'if (used > r->cap || '],
+    ['unit', 'writer: a position need not be a multiple of 8', $R, ' || used % 8 != 0) return -1;', ') return -1;'],
+    ['unit', 'writer: does not ask for room', $R, '  if (room < (int64_t)tls_frame_size(f->len)) return 0;', '  if (room < (int64_t)TLS_FRAME_HDR) return 0;'],
+    ['unit', 'a payload does not go round the end', $R, "  memcpy(r->data, (const uint8_t *)src + a, n - a);\n", ''],
+    ['unit', 'a header does not go round the end', $R, 'return (_Atomic uint64_t *)(void *)(r->data + (at & (r->cap - 1)));', 'return (_Atomic uint64_t *)(void *)(r->data + ((at - 8) & (r->cap - 1)) + 8);'],
+
+    # ---- bells
+    ['lint', 'no fence of the waker', $R, "  atomic_thread_fence(memory_order_seq_cst);\n  /* relaxed: the fence", '  /* relaxed: the fence'],
+    ['lint', 'no fence of the sleeper', $R, "  atomic_thread_fence(memory_order_seq_cst);\n  const bool awake", '  const bool awake'],
+    ['bell', 'the waker rings only for its own bit', $R, '  if (old == 0) return;', '  if (!(old & bit)) return;'],
+    ['bell', 'the waker rings although nobody sleeps', $R, '  if (!(atomic_load_explicit(wait, memory_order_relaxed) & bit)) return;', '  if (!atomic_load_explicit(wait, memory_order_relaxed) && !bit) return;'],
+    ['bell', 'the wish is not taken away', $R, 'atomic_exchange_explicit(wait, 0, memory_order_acq_rel)', 'atomic_load_explicit(wait, memory_order_acquire)'],
+    ['bell', 'no look before the sleep', $R, '  const bool awake = work(arg);', '  const bool awake = false;'],
+    ['bell', 'the wish stays after the sleep', $R, "  atomic_store_explicit(s->wait, 0, memory_order_relaxed);      /*", '  /*'],
+    ['bell', 'the wish stays when there is work', $R, '  if (awake) atomic_store_explicit(s->wait, 0, memory_order_relaxed);', ''],
+    ['bell', 'no net', $R, '  if (by_net) ms = s->net_ms;', '  if (by_net) ms = -1;'],
+    ['bell', 'the net does not count', $R, '    atomic_fetch_add_explicit(s->late, 1, memory_order_relaxed);', ''],
+    ['bell', 'every end of a sleep by time counts as late', $R, 'if (n == 0 && by_net && found) {', 'if (n == 0 && found) {'],
+    ['bell', 'no nap', $R, 'if (s->empty >= TLS_NAP_AFTER) {', 'if (0) {'],
+    ['bell', 'a nap too early', $R, 'if (s->empty >= TLS_NAP_AFTER) {', 'if (s->empty >= TLS_NAP_AFTER / 2) {'],
+    ['bell', 'work does not end the naps', $R, "  if (found) s->empty = 0;\n  else if (rang) s->empty++;", '  if (rang && !found) s->empty++;'],
+    ['bell', 'work at the last look does not end the naps', $R, "  if (awake) s->empty = 0;\n", ''],
+    ['bell', 'every event counts as an empty bell', $R, '  else if (rang) s->empty++;', '  else if (n > 0) s->empty++;'],
+
+    # ---- karidns-tls: opening
+    ['unit', 'open: the magic', $F, 'if (m->magic != TLS_OPEN_MAGIC || m->zero != 0)', 'if (m->zero != 0)'],
+    ['unit', 'open: the unused field', $F, 'if (m->magic != TLS_OPEN_MAGIC || m->zero != 0)', 'if (m->magic != TLS_OPEN_MAGIC)'],
+    ['unit', 'open: the slot', $F, 'm->slot >= f->nconn || m->listener', 'm->listener'],
+    ['unit', 'open: the listener', $F, ' || m->listener >= f->nlisten', ''],
+    ['unit', 'open: an old generation', $F, ' || m->gen <= f->last_gen) f->broken', ') f->broken'],
+    ['unit', 'open: a place in use', $F, "  else if (f->conn[m->slot].state != TLS_C_FREE) f->broken = TLS_BAD_STATE;\n", ''],
+    ['unit', 'open: goes on with a broken link', $F, "  if (f->broken) return NULL;\n  /* the Backend counts", '  /* the Backend counts'],
+    # ---- karidns-tls: what the Backend sends
+    ['unit', 'answers: the type', $F, "    if (h.type != TLS_F_ANSWER && h.type != TLS_F_NONE && h.type != TLS_F_CLOSE) return broken(f, TLS_BAD_FRAME);\n", ''],
+    ['unit', 'answers: the flags', $F, 'if (h.flags != 0 || h.aux != 0 ||', 'if (h.aux != 0 ||'],
+    ['unit', 'answers: aux', $F, 'if (h.flags != 0 || h.aux != 0 ||', 'if (h.flags != 0 ||'],
+    ['unit', 'answers: an answer without a header', $F, 'h.type == TLS_F_ANSWER ? h.len < 12 :', 'h.type == TLS_F_ANSWER ? h.len < 11 :'],
+    ['unit', 'answers: a payload where none belongs', $F, 'h.len < 12 : h.len != 0)', 'h.len < 12 : 0)'],
+    ['unit', 'answers: a CLOSE with the number of a query', $F, ' || (h.type == TLS_F_CLOSE && h.qid != 0)', ''],
+    ['unit', 'answers: the slot', $F, '    if (h.slot >= f->nconn) return broken(f, TLS_BAD_SLOT);', '    if (h.slot >= f->nconn) continue;'],
+    ['unit', 'answers: generation 0', $F, 'if (h.gen == 0 || h.gen > c->gen)', 'if (h.gen > c->gen)'],
+    ['unit', 'answers: a later generation', $F, 'if (h.gen == 0 || h.gen > c->gen)', 'if (h.gen == 0)'],
+    ['unit', 'answers: an older generation breaks the link', $F, 'if (h.gen < c->gen || c->state == TLS_C_GONE', 'if (h.gen < c->gen) return broken(f, TLS_BAD_SLOT);' . "\n" . '    if (c->state == TLS_C_GONE'],
+    ['unit', 'answers: in the handshake', $F, 'if (c->state == TLS_C_HANDSHAKE || c->state == TLS_C_LAST || c->say_ready)', 'if (c->state == TLS_C_LAST || c->say_ready)'],
+    ['unit', 'answers: behind a CLOSE', $F, 'if (c->state == TLS_C_HANDSHAKE || c->state == TLS_C_LAST || c->say_ready)', 'if (c->state == TLS_C_HANDSHAKE || c->say_ready)'],
+    ['unit', 'answers: before READY went out', $F, 'if (c->state == TLS_C_HANDSHAKE || c->state == TLS_C_LAST || c->say_ready)', 'if (c->state == TLS_C_HANDSHAKE || c->state == TLS_C_LAST)'],
+    ['unit', 'answers: the end of a query that is not open', $F, '    if (k == c->nopen) return broken(f, TLS_BAD_QUERY);', '    if (k == c->nopen) continue;'],
+    ['unit', 'answers: goes on with a broken link', $F, "  int n = 0;\n  if (f->broken) return -1;\n  for (; n < max; n++) {", "  int n = 0;\n  for (; n < max; n++) {"],
+    ['unit', 'queries: goes on with a broken link', $F, "  if (f->broken) return -1;\n  f->blocked = 0;", '  f->blocked = 0;'],
+    # ---- karidns-tls: times
+    ['unit', 'no limit for the handshake', $F, "      end = c->deadline;\n      why = TLS_WHY_HANDSHAKE_TIME;", '      continue;'],
+    ['unit', 'no limit for LAST', $F, "      end = c->deadline;\n      why = TLS_WHY_ASKED;", '      continue;'],
+    ['unit', 'progress makes LAST longer', $F, "  c->progress = now;\n  look_at_gate(f, c, now);", "  c->progress = now;\n  if (c->state == TLS_C_LAST) c->deadline = now + TLS_LAST_MS;\n  look_at_gate(f, c, now);"],
+    ['unit', 'idle while a query is open', $F, 'else if (c->nopen == 0 && !tls_front_whole(c)) {', 'else if (!tls_front_whole(c)) {'],
+    ['unit', 'idle while a message waits', $F, 'else if (c->nopen == 0 && !tls_front_whole(c)) {', 'else if (c->nopen == 0) {'],
+    ['unit', 'a part of a message moves the idle time', $F, "  if (!whole && tls_front_whole(c)) {      /*", "  if (!whole) c->idle_from = now;\n  if (!whole && tls_front_whole(c)) {      /*"],
+    ['unit', 'a whole message does not move the idle time', $F, "    c->idle_from = now;\n    c->spoke = true;", '    c->spoke = true;'],
+    ['unit', 'the manager\'s limit for the handshake is ignored', $F, '(f->handshake_ms < TLS_HANDSHAKE_MS ? f->handshake_ms : TLS_HANDSHAKE_MS)', 'TLS_HANDSHAKE_MS'],
+    ['unit', 'a handshake may take longer than the Backend counts on', $F, '(f->handshake_ms < TLS_HANDSHAKE_MS ? f->handshake_ms : TLS_HANDSHAKE_MS)', 'f->handshake_ms'],
+    ['unit', 'the time to the first message is that between messages', $F, '(c->spoke ? f->idle_ms : f->initial_ms)', 'f->idle_ms'],
+    ['unit', 'the time to the first message goes on after it', $F, '(c->spoke ? f->idle_ms : f->initial_ms)', 'f->initial_ms'],
+    ['unit', 'karidns-tls gives no sign of life', $F, "  atomic_fetch_add_explicit(f->beat, 1, memory_order_relaxed);\n", ''],
+    ['model', 'karidns-tls gives no sign of life (model)', $F, "  atomic_fetch_add_explicit(f->beat, 1, memory_order_relaxed);\n", ''],
+    ['unit', 'the last octet does not move the idle time', $F, "  if (c->out.octets == 0) {\n    c->idle_from = now;", '  if (c->out.octets == 0) {'],
+    ['unit', 'NONE does not move the idle time', $F, "      c->idle_from = now;\n      drain_done(f, c);\n    }\n    serve(f, c);", "      drain_done(f, c);\n    }\n    serve(f, c);"],
+    ['unit', 'no limit for a client that does not read', $F, "      end = c->progress + TLS_STALL_MS;", '      end = INT64_MAX;'],
+    ['unit', 'progress does not count', $F, "  c->progress = now;\n  look_at_gate(f, c, now);", '  look_at_gate(f, c, now);'],
+    ['unit', 'a second answer starts the time of the client again', $F, 'if (c->out.octets == 0) c->progress = now;', 'c->progress = now;'],
+    ['unit', 'a deadline one millisecond late', $F, '    if (now >= end) over(f, c, why, clean);', '    if (now > end) over(f, c, why, clean);'],
+    # ---- karidns-tls: gate, pool, order
+    ['unit', 'no gate', $F, ' && c->out.octets < gate(f);', ';'],
+    ['unit', 'the gate is the same for many', $F, 'TLS_GATES / (f->up ? f->up : 1)', 'TLS_GATES / 1'],
+    ['unit', 'the gate has no lower end', $F, 'g < TLS_GATE_MIN ? TLS_GATE_MIN : g', 'g'],
+    ['unit', 'reads on while a message waits', 'src/tls/tls_conn.h', 'return c->state == TLS_C_UP && !tls_front_whole(c);', 'return c->state == TLS_C_UP;'],
+    ['unit', 'the pool is empty: the one with the most goes', $F, '(c->over_from >= 0 && (v->over_from < 0 || c->over_from < v->over_from)) || (c->over_from < 0 && v->over_from < 0 && c->in', '(c->in'],
+    ['unit', 'the pool is empty: the last one over its gate goes', $F, 'c->over_from < v->over_from))', 'c->over_from > v->over_from))'],
+    ['unit', 'the time over the gate is not ended', $F, '<= gate(f)) c->over_from = -1;', '<= gate(f)) return;'],
+    ['unit', 'one that is over its gate gets no more answers', $F, 'if (!append(f, c, &c->out, l, 2, now)', 'if (c->over_from >= 0 || !append(f, c, &c->out, l, 2, now)'],
+    ['unit', 'a chunk is lost', $F, "    chunk_give(p, q->head);\n    q->head = next;\n    if (!next) q->tail = 0;", "    q->head = next;\n    if (!next) q->tail = 0;"],
+    ['unit', 'the first in the row does not wait for its room', $F, "      f->blocked = tls_frame_size(h.len);\n      break;", "      f->blocked = tls_frame_size(h.len);\n      LIST_POP(&f->send, c, in_send, next_send);\n      LIST_ADD(&f->send, c, in_send, next_send);\n      if (++n > 20) break;\n      continue;"],
+    ['unit', 'one connection sends all its queries first', $F, "    n++;\n    LIST_POP(&f->send, c, in_send, next_send);\n    if (h.type == TLS_F_CLOSED) {", "    n++;\n    if (h.type != TLS_F_QUERY || c->nopen >= 15) LIST_POP(&f->send, c, in_send, next_send);\n    if (h.type == TLS_F_CLOSED) {"],
+    ['unit', 'TLS 1.2: the answers still go out', $F, "    if (discard) {\n", "    if (discard && c->out.octets == 0) {\n"],
+    ['unit', 'the place is free before CLOSED is in the ring', $F, "  c->sock_closed = true;\n  send_later(f, c);", "  c->sock_closed = true;\n  send_later(f, c);\n  if (f->send.head != c) c->state = TLS_C_FREE;"],
+    ['unit', 'CLOSED goes before the socket is closed', $F, 'return c->state == TLS_C_GONE ? c->sock_closed :', 'return c->state == TLS_C_GONE ? true :'],
+    ['unit', 'the caller is not told that it may read again', $F, "      serve(f, c);                         /* (it may read again) */\n", ''],
+    ['unit', 'work: one that is over still blocks the row', $F, "  queue_drop(&f->pool, &c->out);\n  f->blocked = 0;", '  queue_drop(&f->pool, &c->out);'],
+    ['unit', 'work: one whose gate has closed still blocks the row', $F, "    if (r == 0) break;\n    f->blocked = 0;", '    if (r == 0) break;'],
+    ['unit', 'work: a lower gate for all is not seen', $F, "  f->up++;\n  f->blocked = 0;", '  f->up++;'],
+    ['model', 'the caller is not told of an answer', $F, "    serve(f, c);\n    send_later(f, c);\n  }\n  return n;", "    send_later(f, c);\n  }\n  return n;"],
+    ['unit', 'an end does not let the next query go', $F, "    serve(f, c);\n    send_later(f, c);\n  }\n  return n;", "    serve(f, c);\n  }\n  return n;"],
+
+    # ---- the Backend: what karidns-tls sends
+    ['unit', 'frames: the type', $B, "  if (f->type != TLS_F_READY && f->type != TLS_F_QUERY && f->type != TLS_F_CLOSED) return broken(b, TLS_BAD_FRAME);\n", ''],
+    ['unit', 'frames: the slot', $B, '  if (f->slot >= b->nslot) return broken(b, TLS_BAD_SLOT);', '  if (f->slot >= b->nslot) return TLS_B_OTHER;'],
+    ['unit', 'frames: a free slot', $B, 'if (s->state == TLS_S_FREE || f->gen != s->gen)', 'if (f->gen != s->gen)'],
+    ['unit', 'frames: the generation', $B, 'if (s->state == TLS_S_FREE || f->gen != s->gen)', 'if (s->state == TLS_S_FREE)'],
+    ['unit', 'READY: a payload', $B, 'if (f->len != 0 || (f->flags & ~', 'if ((f->flags & ~'],
+    ['unit', 'READY: unknown flags', $B, '(f->flags & ~(TLS_READY_ALPN_DOT | TLS_READY_CLIENT_CERT)) != 0 || ', ''],
+    ['unit', 'READY: the version', $B, ' || (f->aux != 0x0303 && f->aux != 0x0304)', ''],
+    ['unit', 'READY: twice', $B, '    if (s->state != TLS_S_OPEN) return broken(b, TLS_BAD_STATE);', ''],
+    ['unit', 'CLOSED: a payload', $B, 'if (f->len != 0 || f->flags != 0 || f->qid != 0 ||', 'if (f->flags != 0 || f->qid != 0 ||'],
+    ['unit', 'CLOSED: flags', $B, 'if (f->len != 0 || f->flags != 0 || f->qid != 0 ||', 'if (f->len != 0 || f->qid != 0 ||'],
+    ['unit', 'CLOSED: a query', $B, 'if (f->len != 0 || f->flags != 0 || f->qid != 0 ||', 'if (f->len != 0 || f->flags != 0 ||'],
+    ['unit', 'CLOSED: no reason', $B, 'f->aux < 1 || f->aux >= TLS_WHY_N', 'f->aux >= TLS_WHY_N'],
+    ['unit', 'CLOSED: an unknown reason', $B, 'f->aux < 1 || f->aux >= TLS_WHY_N', 'f->aux < 1'],
+    ['unit', 'QUERY: flags', $B, '  if (f->flags != 0 || f->aux != 0) return broken(b, TLS_BAD_FRAME);', '  if (f->aux != 0) return broken(b, TLS_BAD_FRAME);'],
+    ['unit', 'QUERY: aux', $B, '  if (f->flags != 0 || f->aux != 0) return broken(b, TLS_BAD_FRAME);', '  if (f->flags != 0) return broken(b, TLS_BAD_FRAME);'],
+    ['unit', 'QUERY: before READY', $B, '  if (s->state == TLS_S_OPEN) return broken(b, TLS_BAD_STATE);', ''],
+    ['unit', 'QUERY: after CLOSE', $B, '  if (s->state == TLS_S_CLOSING) return TLS_B_OTHER;', ''],
+    ['unit', 'QUERY: the 17th', $B, '  if (s->nopen >= TLS_OPEN_MAX) return broken(b, TLS_BAD_QUERY);', '  if (s->nopen >= TLS_OPEN_MAX) return TLS_B_OTHER;'],
+    ['unit', 'QUERY: a number twice', $B, '    if (s->qid[k] == f->qid) return broken(b, TLS_BAD_QUERY);', ''],
+    ['unit', 'next: goes on with a broken link', $B, "  if (b->broken) return TLS_B_BROKEN;\n", ''],
+    # ---- the Backend: ends, closes, ticks
+    ['unit', 'the ticks of the last link count for the next one', $B, "  b->stuck = 0;\n  b->stuck_at = 1;\n", ''],
+    ['unit', 'end: the epoch', $B, ' && q->epoch == b->epoch', ''],
+    ['unit', 'end: the slot', $B, ' && q->slot < b->nslot) {', ') {'],
+    ['unit', 'end: the query', $B, '  while (s && *k < s->nopen && s->qid[*k] != q->qid) ++*k;', ''],
+    ['unit', 'end: a short answer goes out', $B, 'const bool none = !msg || len < 12 || len > TLS_FRAME_MAX;', 'const bool none = !msg || len > TLS_FRAME_MAX;'],
+    ['unit', 'end: an answer that is too long goes out', $B, 'const bool none = !msg || len < 12 || len > TLS_FRAME_MAX;', 'const bool none = !msg || len < 12;'],
+    ['unit', 'end: the time of the last query is lost', $B, "  s->since[k] = s->since[s->nopen];\n  return true;", '  return true;'],
+    ['unit', 'a new link counts its connections from 1 again', $B, "  b->epoch = 0;\n  b->broken = TLS_OK;", "  b->epoch = 0;\n  b->gen = 0;\n  b->broken = TLS_OK;"],
+    ['unit', 'the reserve has no room for a CLOSE', $B, 'tls_frame_size(TLS_FRAME_MAX) + TLS_FRAME_HDR };', 'tls_frame_size(TLS_FRAME_MAX) };'],
+    ['unit', 'a CLOSE that waits does not go first', $B, 'return b->broken || (c > 0 && room >= (int64_t)b->reserve);', 'return b->broken || c == 0 || room >= (int64_t)b->reserve;'],
+    ['unit', 'the time of a CLOSE runs before it is in the ring', $B, 'else if (s->state != TLS_S_FREE && !s->close_wanted && !end_in_time(b, s))', 'else if (s->state != TLS_S_FREE && !end_in_time(b, s))'],
+    ['unit', 'the time of a CLOSE does not start anew', $B, '  if (r > 0) s->from = b->tick;', ''],
+    ['unit', 'no limit for OPEN and CLOSING', $B, '  return s->late < 2 || b->tick - s->from < TLS_GRACE_TICKS;', '  return true;'],
+    ['unit', 'READY does not end the last ticks', $B, "    s->late = 0;\n", ''],
+    ['unit', 'more than one tick after a pause', $B, "  b->tick_at = now;\n  b->tick++;", "  b->tick_at += TLS_TICK_MS;\n  b->tick++;"],
+    ['unit', 'the time of a query cannot start anew', $B, '  if (s) s->since[k] = b->tick;', ''],
+    ['unit', 'a query without an end stays', $B, '> TLS_QUERY_TICKS;', '> 1000000;'],
+    ['unit', 'a query without an end is not counted', $B, "      count(&b->stats->unanswered, lost);\n", ''],
+    ['unit', 'answers that are not taken do not matter', $B, '  if (b->stuck >= TLS_STUCK_TICKS) {', '  if (0) {'],
+    ['unit', 'a move of the head does not count', $B, 'b->stuck = head != 1 && head == b->stuck_at ?', 'b->stuck = head != 1 ?'],
+    ['unit', 'an empty ring is stuck too', $B, 'b->stuck = head != 1 && head == b->stuck_at ?', 'b->stuck = head == b->stuck_at ?'],
+    ['unit', 'a karidns-tls that stands still is not seen', $B, 'return b->still < TLS_STILL_TICKS;', 'return true;'],
+    ['unit', 'one that has no connection must give signs of life', $B, 'b->still = b->in_use == 0 || beat', 'b->still = beat'],
+    ['unit', 'a sign of life does not count', $B, 'beat != b->beat_seen ? 0', 'false ? 0'],
+    ['unit', 'it is not rung', $B, 'b->wake = b->still == TLS_BEAT_TICKS;', 'b->wake = false;'],
+    ['unit', 'the quiet ticks of the last link count for the next one', $B, "  b->still = b->beat_seen = 0;\n", ''],
+    ['unit', 'tick: goes on with a broken link', $B, "  if (b->broken) return false;\n", ''],
+    ['unit', 'waits for queries while there is no room', $B, 'return b->need ? TLS_WANT_ROOM : TLS_WANT_DATA;', 'return TLS_WANT_DATA;'],
+    ['unit', 'sleeps with a CLOSE to write', $B, '  if (b->nwanted > 0) b->need = TLS_FRAME_HDR;' . "\n" . '  else if', '  if'],
+    ['model', 'sleeps although there is room again', $B, 'return room < 0 || room >= (int64_t)b->need;', 'return room < 0 || room >= (int64_t)b->a.cap;'],
+
+    # ---- karidns-tls with its sockets
+    ['proxy', 'a datagram without its socket is dropped', $P, "    if (n < 0 && !known) continue; ", "    if (n != 1) continue; "],
+    ['proxy', 'nobody looks for a query behind the handshake', $P, "  tls_front_again(&p->f, c);               /* (its first query", "  /* (its first query"],
+    ['proxy', 'the end of the rounds is the end of the work', $P, "  tls_front_again(&p->f, c);\n}\n\nstatic void on_alert", "}\n\nstatic void on_alert"],
+    ['proxy', 'one client can keep the thread with records that give nothing', $P, "  if (k->reads > 0) {\n    k->reads--;", "  if (k->reads > 0) {"],
+    ['proxy', 'nobody goes on with a socket whose reads were used up', $P, '&& !k->more) return;      /*', ') return;      /*'],
+    ['proxy', 'nobody goes on with a handshake whose reads were used up', $P, '      if (k->more) shake_later(p, k);', ''],
+    ['proxy', 'a socket that was full stays full', $P, '    if (ev[i].filter == EVFILT_WRITE) k->full = false;', ''],
+    ['proxy', 'a close_notify of TLS 1.2 is like a FIN', $P, 'k->notified && SSL_version(k->ssl) == TLS1_2_VERSION', 'false'],
+    ['proxy', 'a FIN in TLS 1.2 is like a close_notify', $P, 'k->notified && SSL_version', 'SSL_version'],
+    ['proxy', 'no close_notify at the end', $P, '  if (c->clean) (void)SSL_shutdown(k->ssl);', '  '],
+    ['proxy', 'the client\'s certificate is not reported', $P, ' | (SSL_get0_peer_certificate(k->ssl) ? TLS_READY_CLIENT_CERT : 0)', ''],
+    ['proxy', 'the ticket keys stay for ever', $P, '    if (now - p->ticket_ms >= p->c.ticket_key_ms) new_ticket_keys(p, now);', ''],
+    ['proxy', 'a file that was lost on the way does not matter', $P, 'if (m->listeners != 0 && nfd != (m->has_ca ? 3 : 2)) snprintf', 'if (0) snprintf'],
+    ['proxy', 'a certificate goes to every listener', $P, "    if (!(m->listeners & (1u << l))) continue;\n", ''],
+    ['proxy', 'a certificate has no number', $P, "    p->ctx_set[l] = m->seq;\n", ''],
+    ['proxy', 'a refused certificate is not counted for its set', $P, "    count(&p->c.shm->reload_errors);\n    p->set_refused++;\n", "    count(&p->c.shm->reload_errors);\n"],
+    ['proxy', 'refused certificates are counted for the next set too', $P, "  p->set_refused = 0;\n", ''],
+    ['proxy', 'tls-idle-timeout is ignored', $P, '  if (m->idle_ms) p->f.idle_ms = m->idle_ms;', ''],
+    ['proxy', 'the time to the first message is ignored', $P, '  if (m->initial_ms) p->f.initial_ms = m->initial_ms;', ''],
+    ['proxy', 'the time for the handshake is ignored', $P, '  if (m->handshake_ms) p->f.handshake_ms = m->handshake_ms;', ''],
+    ['proxy', 'a broken link is an ordinary end', $P, 'return TLS_EXIT_LINK;', 'return 0;'],
+    ['proxy', 'SIGTERM is not ignored for the kqueue', $P, "      signal(SIGTERM, SIG_IGN);\n", ''],
+    ['proxy', 'the manager need not be the parent', $P, 'ok = dns_parent_watch(p->kq, cfg->manager, NULL);', 'ok = true;'],
+    ['proxy', 'any layout will do', $K, 'if (tls_arg_num(argv[2], 0, INT_MAX) != (int)TLS_LAYOUT) return TLS_EXIT_LAYOUT;', ''],
+    ['proxy', 'an argument without its value', $K, 'if (argc % 2 == 0 || manager < 1', 'if (manager < 1'],
+    ['proxy', 'the check before the start finds nothing', $P, "      rc = TLS_EXIT_CERT;\n", ''],
+    ['proxy', 'the check does not need the files of a listener', $P, 'if (m->listeners != 0 && nfd', 'if (0 && nfd'],
+    ['proxy', 'an argument that nobody knows', $K, '    else return TLS_EXIT_USAGE;', ''],
+);
+
+my @src = ('src/server/core/dns_tls_sup.c', 'tests/check_tls_layout.pl', 'tests/test_tls_link.c', 'tests/tls_link_model.h', 'tests/test_tls_bell.c', 'tests/test_tls_proxy.c', 'tests/tls_test_certs.h', glob_rel('src/tls/*.[ch]'), 'src/server/core/dns_tls_conn.c', 'src/server/core/dns_tls_conn.h', glob_rel('src/lib/*.[ch]'));
+sub glob_rel { my ($p) = @_; return map { s{^\Q$root\E/}{}r } glob("$root/$p"); }
+
+my $dir = $keep;
+if (defined $dir) { make_path($dir); $dir = abs_path($dir); }
+else { $dir = tempdir('tls_mutants.XXXXXX', TMPDIR => 1, CLEANUP => 1); }
+
+sub slurp { my ($f) = @_; open my $h, '<:raw', $f or die "$f: $!\n"; local $/; my $t = <$h>; close $h; $t =~ s/\r\n/\n/g; return $t; }
+sub spew { my ($f, $t) = @_; open my $h, '>:raw', $f or die "$f: $!\n"; print $h $t; close $h or die "$f: $!\n"; }
+
+# One mutant, in a process of its own: 0 found, 1 not found, 2 the mutant itself is no good
+sub run_one {
+    my ($i, $m) = @_;
+    my ($test, $name, $file, @edit) = @$m;
+    my $d = "$dir/m$i";
+    for my $f (@src) {
+        make_path("$d/" . dirname($f));
+        copy("$root/$f", "$d/$f") or die "$f: $!\n";
+    }
+    while (@edit) {
+        my ($from, $to) = splice @edit, 0, 2;
+        my $f = $file;
+        ($f, $from) = ($1, $2) if $from =~ m{^(src/[\w/.]+):(.*)$}s;
+        my $t = slurp("$d/$f");
+        my $n = () = $t =~ /\Q$from\E/g;
+        if ($n != 1) { print "BAD MUTANT  $name: the text is $n times in $f\n"; return 2; }
+        $t =~ s/\Q$from\E/$to/;
+        spew("$d/$f", $t);
+    }
+    my $prog = $test eq 'bell' ? 'test_tls_bell' : $test eq 'proxy' ? 'test_tls_proxy' : 'test_tls_link';
+    my $more = $test eq 'proxy' ? 'src/tls/karidns_tls.c src/tls/tls_proxy.c src/tls/tls_ctx.c src/tls/tls_msg.c -lssl -lcrypto' : '';
+    my $cmd = "cd '$d' && $CC -std=c11 -O1 -g -w -D_GNU_SOURCE -DKARIDNS_UNIT_TEST=1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -Isrc/lib -Isrc/tls -Isrc/server/core "
+        . "tests/$prog.c src/tls/tls_ring.c src/tls/tls_conn.c src/server/core/dns_tls_conn.c src/lib/dns_log_front.c $more -o t -lpthread > build.log 2>&1";
+    if ($test ne 'lint' && system($cmd) != 0) { print "BAD MUTANT  $name: does not build\n" . slurp("$d/build.log"); return 2; }
+    my $args = $test eq 'bell' ? 'bells' : $test eq 'model' ? 'model 6000 1' : $test eq 'proxy' ? '' : '100';
+    # a mutant may hang: that is found, too
+    my $pid = fork();
+    if (!$pid) {
+        open STDOUT, '>', "$d/run.log";
+        open STDERR, '>&', \*STDOUT;
+        chdir $d;
+        alarm 90;
+        exec 'perl', 'tests/check_tls_layout.pl' if $test eq 'lint';
+        exec './t', split(/ /, $args);
+        exit 127;
+    }
+    waitpid $pid, 0;
+    my $rc = $?;
+    my $log = slurp("$d/run.log");
+    my ($why) = $log =~ /(\[FAIL\][^\n]*|SUMMARY:[^\n]*|check_tls_layout: [^\n]*)/;
+    $why = 'it hangs' if ($rc & 127) == 14;
+    $why //= 'exit status ' . $rc;
+    system('rm', '-rf', $d) unless defined $keep;
+    if ($name eq '') {
+        print $rc == 0 ? "ok          unchanged ($test)\n" : "FAIL        the unchanged sources fail ($test): $why\n";
+        return $rc == 0 ? 0 : 1;
+    }
+    printf "%-11s %-5s %s%s\n", $rc ? 'found' : 'NOT FOUND', $test, $name, $rc ? '   <- ' . substr($why, 0, 150) : '';
+    return $rc ? 0 : 1;
+}
+
+$| = 1;
+my @todo = ((map { [$_, '', $R] } qw(unit model bell lint proxy)), grep { !defined $only || $_->[1] =~ /$only/ } @m);
+my (%run, @bad);
+my $n = 0;
+while (@todo || %run) {
+    while (@todo && keys %run < $jobs) {
+        my $m = shift @todo;
+        my $pid = fork() // die "fork: $!\n";
+        if (!$pid) { my $rc = run_one($n, $m); POSIX::_exit($rc); }
+        $run{$pid} = $m;
+        $n++;
+    }
+    my $pid = waitpid(-1, 0);
+    my $m = delete $run{$pid} or next;
+    push @bad, $m->[1] || 'unchanged' if $? != 0;
+}
+printf "tls_link_mutants: %d mutants, %d not found or no good\n", $n - 5, scalar @bad;
+print "  $_\n" for @bad;
+exit(@bad ? 1 : 0);

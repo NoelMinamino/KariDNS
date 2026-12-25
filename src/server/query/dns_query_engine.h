@@ -14,6 +14,9 @@
 #include "dns_server_internal.h"
 #include "dns_tsig_acl.h"
 
+/* The queries that a zone was found for and that came over TLS: they are in the TCP counters of the zones too */
+uint64_t qe_tls_queries(void);
+
 /* D-05: 直前の process_dns_query*() が応答を作ったゾーンと、答えがワイルドカードから作られたか
  * (RRL のキー)。同じスレッドで、同じスナップショットを持っている間だけ有効。
  * zone は応答を作ったゾーンのエントリの名前 (domain) を指す借り物のポインタで、所有しない。呼び出し側は同じ読み取り区間の中で rrl_make_key() に渡して使い切る。 */

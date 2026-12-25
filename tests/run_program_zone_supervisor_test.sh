@@ -11,7 +11,8 @@
 #   - karictl reload <zone> on one program zone: settings changed -> a new plugin (a replacement the manager refused is asked for again);
 #     the same settings with program-reload-line yes -> the RELOAD line; the same settings without it -> a new plugin with them (the old
 #     one answers until it is up); an unknown zone is an error; a zone that is not a program zone and the other plugins are not touched;
-#   - the plugins end with the server.
+#   - the plugins end with the server;
+#   - 250 changed zones while the manager is stopped: the reload waits for it once (2 s), karictl is answered, and all plugins are the new ones when it runs again.
 # ==============================================================================
 . "$(dirname "$0")/lib_proc.sh"
 set -e
@@ -347,6 +348,38 @@ left=""
 for p in $all_pids; do gone "$p" 5 || left="$left $p"; done
 [ -z "$left" ] && pass "no plugin is left after the server stopped" || fail "no plugin is left after the server stopped" "still running:$left"
 grep -q "Terminating all children" "$TMP_DIR/karidns.log" && fail "no child of the server died on its own" || pass "no child of the server died on its own"
+
+echo "=== 10. 250 changed program zones while the manager is stopped ==="
+mv "$TMP_DIR/zones" "$TMP_DIR/zones.9"; mv "$TMP_DIR/karidns.log" "$TMP_DIR/karidns.9.log"
+many() {            # many ARG: 250 zones, the program is cat (it answers nothing; what counts is that it runs)
+    n=0; : > "$TMP_DIR/zones"
+    while [ $n -lt 250 ]; do
+        echo "zone \"m$n.example\" { type program; program \"/bin/cat\"; program-args { \"-$1\"; \"$TMP_DIR/fifo\"; }; $PROG_USER_OPT };" >> "$TMP_DIR/zones"; n=$((n + 1))
+    done
+    write_conf
+}
+mkfifo "$TMP_DIR/fifo"; chmod 666 "$TMP_DIR/fifo"          # (cat waits in the open() of it: a program that stays)
+running() { pgrep -f "^/bin/cat -$1 $TMP_DIR/fifo\$" 2>/dev/null | wc -l | tr -d " "; }
+wait_running() { i=0; while [ $i -lt "$3" ] && [ "$(running "$1")" != "$2" ]; do sleep 0.5; i=$((i + 1)); done; [ "$(running "$1")" = "$2" ]; }
+many u
+"$KARIDNS" -c "$TMP_DIR/karidns.conf" -f > "$TMP_DIR/karidns.log" 2>&1 &
+SERVER_PID=$!
+if wait_running u 250 60; then pass "250 plugins run"; else fail "250 plugins run" "$(running u) do"; fi
+kill -STOP "$SERVER_PID"
+many v
+S0=$(date +%s)
+ctl_out reconfig
+S1=$(date +%s)
+if [ "$rc" = 0 ] && [ $((S1 - S0)) -le 5 ]; then pass "the reload waits for the manager once ($((S1 - S0)) s)"; else fail "the reload took $((S1 - S0)) s" "rc $rc: $(cat "$TMP_DIR/ctl.out")"; fi
+sleep 2
+S0=$(date +%s)
+ctl_out status
+S1=$(date +%s)
+if [ "$rc" = 0 ] && [ $((S1 - S0)) -le 2 ]; then pass "karictl is answered while the requests wait"; else fail "karictl status took $((S1 - S0)) s" "rc $rc"; fi
+kill -CONT "$SERVER_PID"
+if wait_running v 250 180 && wait_running u 0 20; then pass "the 250 new plugins run, and no old one"; else fail "the 250 new plugins run, and no old one" "$(running v) new, $(running u) old"; fi
+kill -TERM "$SERVER_PID"
+if wait_running v 0 40; then pass "all of them end with the server"; else fail "all of them end with the server" "$(running v) are left"; pkill -9 -f "^/bin/cat -v $TMP_DIR/fifo\$"; fi
 
 if [ "$FAILED" -gt 0 ]; then
     echo "=== Server log ==="

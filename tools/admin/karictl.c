@@ -409,6 +409,7 @@ static void karictl_usage(FILE *fp, const char *argv0) {
         "                              go on with (--after).  -f here is the format; before the command it is the\n"
         "                              configuration file\n"
         "  ipcstats                    the queries and replies lost between the Frontend routers and the Backend workers, as ipc.<name>=<n> lines\n"
+        "  tlsstats                    the DNS-over-TLS connections, handshakes and certificates, as tls.<name>=<n> lines\n"
         "  plugins [zone [view]]       the plugin of each program zone: state, pid, user, starts, queries waiting, dropped past\n"
         "                              program-max-waiting, timeouts, failures (one line each, key=value)\n"
         "  dbstatus [zone [view]]      the database loader, the last batch, the zones of the database\n"
@@ -425,8 +426,8 @@ static void karictl_usage(FILE *fp, const char *argv0) {
         "  tsig-keygen [keyname]       print a TSIG key\n"
         "  support-report [-o FILE] [-c CONFIG] [--names]\n"
         "                              write one local file for a bug report: versions, system, the configuration (CONFIG, default\n"
-        "                              the running server's, else karidns.conf) and the replies of status, stats, ipcstats, store,\n"
-        "                              dbstatus and plugins.  Nothing is sent anywhere.  Zone names, addresses, paths and other names\n"
+        "                              the running server's, else karidns.conf) and the replies of status, stats, ipcstats,\n"
+        "                              tlsstats, store, dbstatus and plugins.  Nothing is sent anywhere.  Zone names, addresses, paths and other names\n"
         "                              are replaced by pseudonyms (--names keeps them); secrets are redacted always.  FILE is made\n"
         "                              new, mode 0600; works without a running server too\n"
         "Examples:\n"
@@ -712,14 +713,14 @@ static int ctl_fetch_struct(const char *conf_path, const char *cli_sock, const c
 #define IPC_CTR_MAX 32
 typedef struct { char name[48]; unsigned long long v; } ipc_ctr_t;
 
-/* Parses the reply text into c[]; returns how many counters (0 for an ERROR reply or no reply). */
-static int ipc_parse(const char *text, ipc_ctr_t *c, int cap) {
+/* Parses the reply text (lines "ipc.<name>=<n>", or "tls." ...: prefix, 4 octets) into c[]; returns how many counters (0 for an ERROR reply or no reply). */
+static int ctr_parse(const char *text, const char *prefix, ipc_ctr_t *c, int cap) {
     int n = 0;
-    if (strncmp(text, "ipc.", 4) != 0) return 0;
+    if (strncmp(text, prefix, 4) != 0) return 0;
     for (const char *p = text; *p && n < cap; ) {
         const char *eq = strchr(p, '='), *nl = strchr(p, '\n');
         if (!nl) break;
-        if (eq && eq < nl && strncmp(p, "ipc.", 4) == 0 && (size_t)(eq - p - 4) < sizeof(c[n].name)) {
+        if (eq && eq < nl && strncmp(p, prefix, 4) == 0 && (size_t)(eq - p - 4) < sizeof(c[n].name)) {
             memcpy(c[n].name, p + 4, (size_t)(eq - p - 4));
             c[n].name[eq - p - 4] = '\0';
             c[n].v = strtoull(eq + 1, NULL, 10);
@@ -730,12 +731,11 @@ static int ipc_parse(const char *text, ipc_ctr_t *c, int cap) {
     return n;
 }
 
-static int ipc_fetch(const char *conf_path, const char *cli_sock, ipc_ctr_t *c, int cap) {
+static int ctr_fetch(const char *conf_path, const char *cli_sock, const char *cmd, const char *prefix, ipc_ctr_t *c, int cap) {
     int rc = 0;
     int sock = karictl_open_session(conf_path, cli_sock, &rc);
     if (sock < 0) return 0;
-    static const char cmd[] = "ipcstats\n";
-    send(sock, cmd, sizeof(cmd) - 1, 0);
+    send(sock, cmd, strlen(cmd), 0);
     char text[2048];
     size_t got = 0;
     while (got < sizeof(text) - 1) {
@@ -745,7 +745,42 @@ static int ipc_fetch(const char *conf_path, const char *cli_sock, ipc_ctr_t *c, 
     }
     text[got] = '\0';
     close(sock);
-    return ipc_parse(text, c, cap);
+    return ctr_parse(text, prefix, c, cap);
+}
+
+static int ipc_fetch(const char *conf_path, const char *cli_sock, ipc_ctr_t *c, int cap) { return ctr_fetch(conf_path, cli_sock, "ipcstats\n", "ipc.", c, cap); }
+
+/* 0.8 A3: karidns-tls (`tlsstats`, "tls.<name>=<n>" lines); 0 also when the server has no DNS-over-TLS listener */
+static unsigned long long ctr_get(const ipc_ctr_t *c, int n, const char *name) {
+    for (int i = 0; i < n; i++)
+        if (strcmp(c[i].name, name) == 0) return c[i].v;
+    return 0;
+}
+
+static int tls_fetch(const char *conf_path, const char *cli_sock, ipc_ctr_t *c, int cap) {
+    const int n = ctr_fetch(conf_path, cli_sock, "tlsstats\n", "tls.", c, cap);
+    return ctr_get(c, n, "enabled") ? n : 0;
+}
+
+/* Queries over TLS: part of the zones' TCP counters.  c was fetched before t, so there are never more of them; a zone that left memory without the zone store took its counters along */
+static unsigned long long tls_queries(const ipc_ctr_t *c, int n, const karidns_stats_total_t *t) {
+    const unsigned long long q = ctr_get(c, n, "queries");
+    return q < t->tcp_queries ? q : t->tcp_queries;
+}
+
+/* Why karidns-tls ended last (karidns_tls_down_t) */
+static void tls_down_text(const ipc_ctr_t *c, int n, char *b, size_t len) {
+    const unsigned long long why = ctr_get(c, n, "down_why"), d = ctr_get(c, n, "down_detail");
+    switch (why) {
+        case KARIDNS_TLS_DOWN_SIGNAL: snprintf(b, len, "it was killed by signal %llu", d); break;
+        case KARIDNS_TLS_DOWN_EXIT: snprintf(b, len, "it ended with status %llu", d); break;
+        case KARIDNS_TLS_DOWN_VERSION: snprintf(b, len, "the program on disk is of another version than the running server: restart the server"); break;
+        case KARIDNS_TLS_DOWN_BROKEN: snprintf(b, len, "it broke the rules of its link to the server and was killed"); break;
+        case KARIDNS_TLS_DOWN_STILL: snprintf(b, len, "it stood still and was killed"); break;
+        case KARIDNS_TLS_DOWN_LOST: snprintf(b, len, "the server could not take its end of the link to it (no descriptor or no memory left?)"); break;
+        case KARIDNS_TLS_DOWN_CANNOT_START: snprintf(b, len, "it cannot be started"); break;
+        default: snprintf(b, len, "it has not been started yet"); break;
+    }
 }
 
 
@@ -874,6 +909,41 @@ static void prom_plugins(const plugin_row_t *pl, int npl) {
     }
 }
 
+static void prom_tls(const ipc_ctr_t *c, int n) {
+    if (n <= 0) return;
+    static const struct { const char *key, *name, *type, *help; } fam[] = {
+        { "running", "karidns_tls_up", "gauge", "1 when karidns-tls (DNS over TLS) is running, 0 while it waits to be started again." },
+        { "active", "karidns_tls_clients", "gauge", "DNS-over-TLS connections open now, those in their handshake included." },
+        { "accepted", "karidns_tls_accepted_total", "counter", "DNS-over-TLS connections accepted." },
+        { "refused", "karidns_tls_refused_total", "counter", "DNS-over-TLS connections closed at accept: tls-clients were open, or karidns-tls did not run." },
+        { "handshakes", "karidns_tls_handshakes_total", "counter", "TLS handshakes completed." },
+        { "handshake_errors", "karidns_tls_handshake_errors_total", "counter", "TLS handshakes that failed or were not finished in time." },
+        { "reloads", "karidns_tls_certificate_loads_total", "counter", "Certificates loaded, at the start and at reloads." },
+        { "reload_errors", "karidns_tls_certificate_load_errors_total", "counter", "Certificates refused (unreadable, damaged, or not of the key); the one before stays in use." },
+        { "listeners_down", "karidns_tls_listeners_without_certificate", "gauge", "DNS-over-TLS listeners that have no usable certificate and close every connection." },
+        { "listeners_closed", "karidns_tls_listeners_closed", "gauge", "DNS-over-TLS listeners that could not be opened after a crash of the server; they are tried again." },
+        { "starts", "karidns_tls_starts_total", "counter", "Starts of karidns-tls: more than 1 means it ended and was started again." },
+        { "memory_closes", "karidns_tls_memory_closes_total", "counter", "DNS-over-TLS connections closed because too many answers waited for clients that do not read." },
+        { "late_wakes", "karidns_tls_late_wakes_total", "counter", "Sleeps of the link between karidns-tls and the Backend that ended by their time limit with work there: a busy host." },
+        { "unanswered", "karidns_tls_unanswered_total", "counter", "DNS-over-TLS queries that got no end, whose connection was closed: a defect, always 0." },
+        { "late_answers", "karidns_tls_late_answers_total", "counter", "Answers dropped because their DNS-over-TLS connection was gone." },
+        { "link_broken", "karidns_tls_link_broken_total", "counter", "Links to karidns-tls that were given up because it broke a rule or stood still." },
+        { "channel_full", "karidns_tls_channel_full_total", "counter", "DNS-over-TLS connections closed because karidns-tls did not take them in time." },
+        { "updates_refused", "karidns_tls_updates_refused_total", "counter", "Dynamic updates over TLS answered with SERVFAIL because too many waited." },
+    };
+    for (size_t f = 0; f < sizeof(fam) / sizeof(fam[0]); f++) {
+        prom_family(fam[f].name, fam[f].type, fam[f].help);
+        printf("%s %llu\n", fam[f].name, ctr_get(c, n, fam[f].key));
+    }
+}
+
+static void json_tls(const ipc_ctr_t *c, int n) {
+    if (n <= 0) return;
+    printf(",\"tls\":{");
+    for (int i = 0; i < n; i++) { printf("%s", i ? "," : ""); json_str(c[i].name); printf(":%llu", c[i].v); }
+    printf("}");
+}
+
 static void json_plugins(const plugin_row_t *pl, int npl) {
     if (npl <= 0) return;
     printf(",\"plugins\":[");
@@ -891,7 +961,8 @@ static void json_plugins(const plugin_row_t *pl, int npl) {
     printf("]");
 }
 
-static void prom_server(const karidns_status_t *st, const karidns_stats_total_t *t, const ipc_ctr_t *ipc, int nipc, const plugin_row_t *pl, int npl) {
+static void prom_server(const karidns_status_t *st, const karidns_stats_total_t *t, const ipc_ctr_t *ipc, int nipc, const ipc_ctr_t *tls, int ntls, const plugin_row_t *pl, int npl) {
+    const unsigned long long dot = tls_queries(tls, ntls, t);
     uint64_t unzoned = 0;
     for (int r = 0; r < KARIDNS_STATS_RCODES; r++) unzoned += t->unzoned_responses[r];
     prom_family("karidns_build_info", "gauge", "The running KariDNS version (value 1).");
@@ -947,7 +1018,8 @@ static void prom_server(const karidns_status_t *st, const karidns_stats_total_t 
     printf("karidns_store_fill_since_seconds %lld\n", (long long)st->store_fill_since);
     prom_family("karidns_queries_total", "counter", "Queries answered for a zone, by transport (queries no zone answered are in karidns_unzoned_responses_total).");
     printf("karidns_queries_total{proto=\"udp\"} %llu\n", ULL(t->queries_total - t->tcp_queries));
-    printf("karidns_queries_total{proto=\"tcp\"} %llu\n", ULL(t->tcp_queries));
+    printf("karidns_queries_total{proto=\"tcp\"} %llu\n", ULL(t->tcp_queries) - dot);
+    if (ntls > 0) printf("karidns_queries_total{proto=\"dot\"} %llu\n", dot);
     prom_family("karidns_responses_total", "counter", "Responses, by RCODE: the zones' (NOERROR includes NODATA) and those of queries no zone answered.");
     printf("karidns_responses_total{rcode=\"NOERROR\"} %llu\n", ULL(t->responses_noerror + t->responses_nodata + t->unzoned_responses[0]));
     printf("karidns_responses_total{rcode=\"FORMERR\"} %llu\n", ULL(t->unzoned_responses[1]));
@@ -1004,6 +1076,7 @@ static void prom_server(const karidns_status_t *st, const karidns_stats_total_t 
         prom_family("karidns_ipc_events_total", "counter", "Queries and replies handled or lost between the Frontend routers and the Backend workers (worker.spilled: taken by another worker because the first one's queue was full; the others with dropped or a bad message are losses, see karictl ipcstats).");
         for (int i = 0; i < nipc; i++) { printf("karidns_ipc_events_total{event="); prom_lv(ipc[i].name); printf("} %llu\n", ipc[i].v); }
     }
+    prom_tls(tls, ntls);
     prom_plugins(pl, npl);
     prom_family("karidns_alerts_active", "gauge", "Threshold alerts (options and zone alerts blocks) that are raised now.");
     printf("karidns_alerts_active %llu\n", ULL(t->alerts_active));
@@ -1015,7 +1088,7 @@ static void prom_server(const karidns_status_t *st, const karidns_stats_total_t 
     printf("karidns_alerts_build_seconds %.6f\n", (double)t->alerts_build_us / 1e6);
 }
 
-static void json_server(const karidns_status_t *st, const karidns_stats_total_t *t, const ipc_ctr_t *ipc, int nipc, const plugin_row_t *pl, int npl) {
+static void json_server(const karidns_status_t *st, const karidns_stats_total_t *t, const ipc_ctr_t *ipc, int nipc, const ipc_ctr_t *tls, int ntls, const plugin_row_t *pl, int npl) {
     printf("\"server\":{\"version\":"); json_str(st->version);
     printf(",\"boot_time\":%lld,\"last_configured_time\":%lld,\"zones\":%d,\"worker_threads\":%d,\"transfers_running\":%d,"
            "\"tcp_clients\":%d,\"tcp_clients_high_water\":%d",
@@ -1033,7 +1106,10 @@ static void json_server(const karidns_status_t *st, const karidns_stats_total_t 
            st->db_state == KARIDNS_DB_STATE_STARTING ? "starting" : st->db_state == KARIDNS_DB_STATE_READY ? "ready" : "none", (long long)st->db_state_ms,
            ULL(st->db_zones_unread), ULL(st->db_start_dropped));
     printf(",\"store_fill\":\"%s\",\"store_fill_since\":%lld", store_fill_name(st->store_fill), (long long)st->store_fill_since);
-    printf(",\"queries\":{\"udp\":%llu,\"tcp\":%llu}", ULL(t->queries_total - t->tcp_queries), ULL(t->tcp_queries));
+    const unsigned long long dot = tls_queries(tls, ntls, t);
+    printf(",\"queries\":{\"udp\":%llu,\"tcp\":%llu", ULL(t->queries_total - t->tcp_queries), ULL(t->tcp_queries) - dot);
+    if (ntls > 0) printf(",\"dot\":%llu", dot);
+    printf("}");
     printf(",\"responses\":{\"NOERROR\":%llu,\"FORMERR\":%llu,\"SERVFAIL\":%llu,\"NXDOMAIN\":%llu,\"NOTIMP\":%llu,\"REFUSED\":%llu",
            ULL(t->responses_noerror + t->responses_nodata + t->unzoned_responses[0]), ULL(t->unzoned_responses[1]),
            ULL(t->responses_servfail + t->unzoned_responses[2]), ULL(t->responses_nxdomain + t->unzoned_responses[3]),
@@ -1058,6 +1134,7 @@ static void json_server(const karidns_status_t *st, const karidns_stats_total_t 
         for (int i = 0; i < nipc; i++) { printf("%s", i ? "," : ""); json_str(ipc[i].name); printf(":%llu", ipc[i].v); }
         printf("}");
     }
+    json_tls(tls, ntls);
     json_plugins(pl, npl);
     printf(",\"notify\":{\"sent\":%llu,\"acknowledged\":%llu}", ULL(t->notify_sent), ULL(t->notify_ack));
     printf(",\"transfers_in\":{\"axfr\":%llu,\"ixfr\":%llu,\"failures\":%llu}", ULL(t->axfr_success), ULL(t->ixfr_success), ULL(t->xfer_failed));
@@ -1327,6 +1404,8 @@ static int karictl_stats(const char *conf_path, const char *cli_sock, const stat
     karidns_status_t st;
     karidns_stats_total_t tot;
     int rc = ctl_fetch_struct(conf_path, cli_sock, "status", &st, sizeof(st));
+    ipc_ctr_t tls[IPC_CTR_MAX];
+    const int ntls = rc == 0 ? tls_fetch(conf_path, cli_sock, tls, IPC_CTR_MAX) : 0;      /* (before the totals: tls_queries()) */
     if (rc == 0) rc = ctl_fetch_struct(conf_path, cli_sock, "stats", &tot, sizeof(tot));
     if (rc != 0) return rc;
     st.version[sizeof(st.version) - 1] = '\0';
@@ -1351,7 +1430,7 @@ static int karictl_stats(const char *conf_path, const char *cli_sock, const stat
         nviews = 0;
         views_overflow = false;
         zbuf_free(&zb);
-        if (o->json) { printf("{"); json_server(&st, &tot, ipc, nipc, plugins, nplugins); printf(",\"zones\":["); }
+        if (o->json) { printf("{"); json_server(&st, &tot, ipc, nipc, tls, ntls, plugins, nplugins); printf(",\"zones\":["); }
         unsigned long sent = 0;
         bool first_zone = true;
         char cursor[KARIDNS_OBSPAGE_CURSOR_MAX + 8] = "", next[KARIDNS_OBSPAGE_CURSOR_MAX + 8] = "";
@@ -1418,7 +1497,7 @@ static int karictl_stats(const char *conf_path, const char *cli_sock, const stat
                 if (truncated) { printf(",\"more\":true,\"after\":"); json_str(cursor); }
                 printf("}\n");
             } else {
-                prom_server(&st, &tot, ipc, nipc, plugins, nplugins);
+                prom_server(&st, &tot, ipc, nipc, tls, ntls, plugins, nplugins);
                 prom_zones(&zb);
                 if (full && !views_overflow) prom_views(views, nviews);
                 if (truncated) printf("# more zones: karictl stats --after %s\n", cursor);
@@ -1652,6 +1731,7 @@ static int karictl_support_report(const char *argv0, const char *conf_path, cons
         { "karictl status", { "status", NULL } },
         { "karictl stats --limit " SR_ZONES " (without the comment lines)", { "stats", "--limit", SR_ZONES, NULL } },
         { "karictl ipcstats", { "ipcstats", NULL } },
+        { "karictl tlsstats", { "tlsstats", NULL } },
         { "karictl store -k", { "store", "-k", NULL } },
         { "karictl dbstatus", { "dbstatus", NULL } },
         { "karictl plugins", { "plugins", NULL } },
@@ -2035,6 +2115,25 @@ int main(int argc, char **argv) {
                 for (int i = 0; i < nipc; i++)
                     if (strcmp(ipc[i].name, "dropped.total") == 0) printf("IPC dropped (router/worker queues, see karictl ipcstats): %llu\n", ipc[i].v);
             }
+            {   /* 0.8 A3: DNS over TLS (no line without a listener) */
+                ipc_ctr_t tls[IPC_CTR_MAX];
+                const int n = ctr_fetch(conf_path, cli_sock_path, "tlsstats\n", "tls.", tls, IPC_CTR_MAX);
+                if (ctr_get(tls, n, "off")) printf("DNS over TLS: OFF since the server came back after a crash (the log says why, tls.off); restart the server when that is repaired\n");
+                if (ctr_get(tls, n, "enabled")) {
+                    char why[200];
+                    tls_down_text(tls, n, why, sizeof(why));
+                    if (ctr_get(tls, n, "running")) printf("DNS over TLS: running");
+                    else printf("DNS over TLS: DOWN, karidns-tls does not run: %s (the log has more, tls.*); it is started again soon", why);
+                    printf(", %llu connection(s) open, %llu handshakes (%llu failed), %llu connection(s) refused, %llu queries\n", ctr_get(tls, n, "active"), ctr_get(tls, n, "handshakes"),
+                           ctr_get(tls, n, "handshake_errors"), ctr_get(tls, n, "refused"), ctr_get(tls, n, "queries"));
+                    printf("DNS over TLS certificates loaded: %llu (%llu refused); starts of karidns-tls: %llu", ctr_get(tls, n, "reloads"), ctr_get(tls, n, "reload_errors"),
+                           ctr_get(tls, n, "starts"));
+                    if (ctr_get(tls, n, "running") && ctr_get(tls, n, "down_why")) printf(" (before the last one: %s)", why);
+                    printf("\n");
+                    if (ctr_get(tls, n, "listeners_down") > 0) printf("DNS over TLS: %llu listener(s) WITHOUT A CERTIFICATE close every connection (see the log)\n", ctr_get(tls, n, "listeners_down"));
+                    if (ctr_get(tls, n, "listeners_closed") > 0) printf("DNS over TLS: %llu listener(s) NOT OPEN since the server came back after a crash; tried again every 10 s (see the log)\n", ctr_get(tls, n, "listeners_closed"));
+                }
+            }
             printf("-----------------------------------\n");
         } else {
             /* D-13: ERROR 応答や長さの合わない応答は失敗 (終了コード 3) */
@@ -2063,8 +2162,8 @@ int main(int argc, char **argv) {
             close(sock);
             return 3;
         }
-    } else if (strcmp(argv[optind], "ipcstats") == 0) {
-        /* the lines "ipc.<name>=<n>" of the server, as they are (the server closes the connection after the reply) */
+    } else if (strcmp(argv[optind], "ipcstats") == 0 || strcmp(argv[optind], "tlsstats") == 0) {
+        /* the lines "ipc.<name>=<n>" ("tls.<name>=<n>") of the server, as they are (the server closes the connection after the reply) */
         char ibuf[65536];         /* (0.7: eight ipcworker lines per worker, up to 128: queries, stolen, lent, the admission counters) */
         size_t total = 0;
         while (total < sizeof(ibuf) - 1) {

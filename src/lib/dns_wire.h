@@ -153,6 +153,14 @@ typedef struct {
     int64_t store_fill_since;
 } karidns_status_t;
 
+/* tls.down_why of `karictl tlsstats` (0.8 A3): why karidns-tls ended last.  The numbers stay as they are */
+typedef enum {
+    KARIDNS_TLS_DOWN_NEVER = 0,
+    KARIDNS_TLS_DOWN_EXIT = 1, KARIDNS_TLS_DOWN_SIGNAL = 2,      /* down_detail: the exit status, the signal */
+    KARIDNS_TLS_DOWN_BROKEN = 3, KARIDNS_TLS_DOWN_STILL = 4, KARIDNS_TLS_DOWN_LOST = 5,      /* it was killed: it broke a rule of its link, stood still, or the Backend could not take its end of the link */
+    KARIDNS_TLS_DOWN_CANNOT_START = 6, KARIDNS_TLS_DOWN_VERSION = 7      /* no program ran; the one on disk was built for another server */
+} karidns_tls_down_t;
+
 #define KARIDNS_FILL_NONE    0   /* no zone store */
 #define KARIDNS_FILL_ON_DISK 1   /* what is stored survives a crash (no first fill runs, and the end of the last one is on disk) */
 #define KARIDNS_FILL_RUNS    2   /* the first fill runs without a journal */
@@ -412,6 +420,7 @@ typedef struct {
     // NSID and Keepalive
     bool has_nsid_query;
     bool has_keepalive_query;
+    bool has_padding;            // 受信: Padding (RFC 7830, code 12)
     bool has_keepalive_nonzero;  // 受信: edns-tcp-keepalive に長さがある (RFC 7828 3.2.1: 問い合わせでは 0。FORMERR)
     bool has_opt_overrun;        // 受信: オプションの長さが OPT RDATA を越える、または 4 オクテット未満の端が残る (BIND は FORMERR)
     
@@ -613,6 +622,9 @@ int tsig_verify_packet_ex(const uint8_t *packet, size_t packet_len, tsig_key_t *
                           bool is_subsequent,
                           uint8_t *mac_out /* >= EVP_MAX_MD_SIZE bytes */,
                           size_t *mac_len_out, tsig_verify_info_t *info);
+/* The requests that this thread verifies from here on came at that moment (0: now, as they are verified): a server that lets a signed request wait must not call it BADTIME for that (RFC 8945
+ * 5.2.3 compares the time of the signature with the time the message was received) */
+void tsig_received_at(time_t when);
 /* TSIG が追加セクションの最後にただ 1 つあり、読めるときだけ true */
 bool packet_has_tsig(const uint8_t *packet, size_t packet_len);
 

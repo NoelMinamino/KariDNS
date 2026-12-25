@@ -155,18 +155,59 @@ typedef struct {
   router_cmsg_buf_t cli_tx_cbuf[UDP_BATCH_SIZE];
 } frontend_router_ctx_t;
 
-// TCPストリーム解析ステート
-typedef enum { TCP_STATE_READ_LEN, TCP_STATE_READ_BODY, TCP_STATE_WRITE } tcp_state_t;
+/* The client of a message that did not come over UDP (dns_server_core.c, msg_serve()): addresses from the kernel, and the client's as text */
 typedef struct {
-  tcp_state_t state;
-  size_t accumulated;
-  uint16_t msg_len;
   char client_ip[INET6_ADDRSTRLEN];
   struct sockaddr_storage client_addr;
   socklen_t client_len;
   struct sockaddr_storage server_addr;
   socklen_t server_len;
   bool has_server_addr;
+} msg_peer_t;
+
+/* D1a milestone 2, a request parked for a zone that is not in memory (dns_park.h), and how it comes back.  The request stays where it is while it waits (plain TCP: in
+ * the connection's buf).  slot, slot_gen: whom the park table names (park_msg()) */
+typedef struct {
+  uint32_t slot, slot_gen;
+  bool parked, not_ready_now;
+  uint8_t expired;                   /* the time of the request that was woken was up (udp_pass_t.expired): 0.7 */
+  bool lookup_failed;                /* the lookup of the name of the request that was woken failed: SERVFAIL + EDE 14 for a name with no zone (0.7) */
+  bool lookup_respark;               /* the request that was woken was parked for a by-name lookup and woken without its answer: it is parked again for the lookup, until park_deadline_ms (0.7) */
+  bool drop_now;                     /* the ingest thread dropped what the parked request waited for (overload): the request is discarded when it is run again, and the connection stays open (0.7) */
+  uint16_t resume_len;
+  int64_t park_deadline_ms;         /* of the request that was parked first (0: none); a second park of the same request keeps it */
+  int32_t park_idx;                 /* the handle of the parked entry (park_msg()'s index and the entry's generation), valid while `parked`: the close takes the entry without a search */
+  uint32_t park_gen;
+} msg_state_t;
+/* The request of *st is over without an answer (MSG_DROPPED): nothing of it is left for the next one that uses *st.  Every caller of msg_serve() does it, whatever its transport: a deadline or
+ * `drop_now` that stayed would drop the next request too.  (Not `parked` and the names: the entry of the park table is given back where it is taken) */
+static inline void msg_state_reset(msg_state_t *st) {
+  st->resume_len = 0;
+  st->park_deadline_ms = 0;
+  st->not_ready_now = false;
+  st->lookup_failed = false;
+  st->expired = 0;
+  st->lookup_respark = false;
+  st->drop_now = false;
+}
+
+/* How a request that waited comes back (park_msg_done()), into the state that it has had since it was first run */
+static inline void msg_state_woken(msg_state_t *st, const msg_state_t *how) {
+  st->parked = false;
+  st->drop_now = how->drop_now;
+  st->not_ready_now = how->not_ready_now;
+  st->expired = how->expired;
+  st->lookup_failed = how->lookup_failed;
+  st->lookup_respark = how->lookup_respark;
+}
+
+// TCPストリーム解析ステート
+typedef enum { TCP_STATE_READ_LEN, TCP_STATE_READ_BODY, TCP_STATE_WRITE } tcp_state_t;
+typedef struct {
+  tcp_state_t state;
+  size_t accumulated;
+  uint16_t msg_len;
+  msg_peer_t peer;
   bool quota_yield;
   struct timespec connect_time;
   /* zone-tcp-* の適用状態 (apply_zone_tcp_opts)。0 = 未適用 / 未取得 */
@@ -179,18 +220,10 @@ typedef struct {
    * tcp-initial-timeout、メッセージを1つ受け取り終えるたびに tcp-idle-timeout で決め、
    * メッセージの一部を受け取っても延ばさない (RFC 7766 §6.2.3)。 */
   int64_t idle_deadline_ms;
-  /* D1a milestone 2, a request parked for a zone that is not in memory (dns_park.h): the request stays in buf; the connection's read events are
-   * ignored while it waits (parked); a wake-up sets resume_pending and starts a short timer, whose event runs the request again from the
-   * top of the connection loop, where resume_len says "the message in buf is the one to answer" */
-  bool parked, resume_pending, not_ready_now;
-  uint8_t expired;                   /* the time of the request that was woken was up (udp_pass_t.expired): 0.7 */
-  bool lookup_failed;                /* the lookup of the name of the request that was woken failed: SERVFAIL + EDE 14 for a name with no zone (0.7) */
-  bool lookup_respark;               /* the request that was woken was parked for a by-name lookup and woken without its answer: it is parked again for the lookup, until park_deadline_ms (0.7) */
-  bool drop_now;                     /* the ingest thread dropped what the parked request waited for (overload): the request is discarded when it is run again, and the connection stays open (0.7) */
-  uint16_t resume_len;
-  int64_t park_deadline_ms;         /* of the request that was parked first (0: none); a second park of the same request keeps it */
-  int32_t park_idx;                 /* the handle of the parked entry (park_tcp()'s index and the entry's generation), valid while `parked`: the close takes the entry without a search */
-  uint32_t park_gen;
+  /* A parked request (msg_state_t) stays in buf; the connection's read events are ignored while it waits (st.parked); a wake-up sets resume_pending and starts a short timer,
+   * whose event runs the request again from the top of the connection loop, where st.resume_len says "the message in buf is the one to answer" */
+  msg_state_t st;
+  bool resume_pending;
   /* AXFR/IXFR-in (handle_axfr_event): max-transfer-time-in as a wall-clock time_t (0 = none).  read_dns_tcp_message() gives up when it is
    * passed, also inside one message: SO_RCVTIMEO restarts on every recv(), so a primary dripping bytes would never time out */
   time_t read_deadline;
@@ -2091,7 +2124,8 @@ void *response_logger_thread_func(void *arg);
 void *query_logger_thread_func(void *arg);
 bool init_async_io_pool(void);
 int open_router_udp_sockets(server_config_t *cfg, int out_fds[MAX_BIND_ADDRS], bool out_is_wildcard[MAX_BIND_ADDRS], router_src_t out_src[MAX_BIND_ADDRS]);
-int open_router_udp_sockets_given(server_config_t *cfg, int n_given, int out_fds[MAX_BIND_ADDRS], bool out_is_wildcard[MAX_BIND_ADDRS], router_src_t out_src[MAX_BIND_ADDRS]);
+int open_router_udp_sockets_given(server_config_t *cfg, int n_given, int *listeners, int out_fds[MAX_BIND_ADDRS], bool out_is_wildcard[MAX_BIND_ADDRS], router_src_t out_src[MAX_BIND_ADDRS]);
+int open_notify_only_sockets(const server_config_t *cfg, int n, int out_fds[MAX_BIND_ADDRS], bool out_is_wildcard[MAX_BIND_ADDRS], router_src_t out_src[MAX_BIND_ADDRS]);
 bool router_src_from_sockaddr(const struct sockaddr_storage *ss, router_src_t *out);
 
 /* ---- 0.7 B3 phase 2: udp-receive backend (decision Q2) ----
@@ -2170,7 +2204,6 @@ int worker_udp_steal(udp_pass_t *pass, int victim, int a, int reply_fd);   /* on
 uint64_t steal_stolen(int w);                /* the queries worker w ran from other workers' sockets (ipcworker.<w>.stolen) */
 uint64_t steal_lent(int w);                  /* the queries other workers ran from worker w's sockets (ipcworker.<w>.lent) */
 void setup_udp_socket_buffers(int fd, int desired_rcv, int desired_snd);
-void apply_tcp_listen_opts(int fd, const server_config_t *cfg, bool verbose);
 void apply_tcp_mss(int fd, tcp_stream_ctx_t *c, int mss);
 tcp_sockopts_t xfr_tcp_sockopts(const server_config_t *cfg, const zone_config_t *zcfg);
 void apply_zone_tcp_opts(int fd, tcp_stream_ctx_t *c, const zone_config_t *zcfg);
@@ -2181,9 +2214,13 @@ _Static_assert(KARIDNS_PROGRAM_MAX_WAITING_MAX <= ASYNC_IO_POOL_SIZE, "program-m
 
 typedef struct {
   bool is_tcp;
+  bool is_tls, pad;   /* a message of DNS over TLS (is_tcp too), and its request had the Padding option (edns_resp_transport()) */
   int active_fd; // For UDP, IPC socket to frontend
   int client_fd; // For TCP, client socket
-  udp_ipc_t ipc_hdr;
+  union {
+    udp_ipc_t ipc_hdr;            /* UDP */
+    struct tls_late *tls;         /* DNS over TLS: where the answer goes (dns_tls_msg.h) */
+  };
   uint8_t *req_buf;
   size_t req_buf_cap;
   size_t req_len;
@@ -2208,6 +2245,7 @@ typedef struct {
   int64_t deadline_ms;
   int16_t rf, rw;
   int16_t tcp_w;                /* TCP: the worker that sends what the client does not take at once (tcp_rest_give()) */
+  time_t update_at;             /* DNS over TLS: a dynamic update that came then (0: something else).  snap is NULL: it changes the zone as it is when it is run */
 } async_io_task_t;
 /* 0.7 (#402): why a program / forward query is not run (dns_server_core.c async_io_admit()) */
 enum { ASYNC_ADMIT_OK = 0, ASYNC_ADMIT_LATE, ASYNC_ADMIT_BEHIND, ASYNC_ADMIT_FULL, ASYNC_ADMIT_CAP };
@@ -2241,7 +2279,9 @@ typedef struct {
   int zones_failed;
   char detail[384];         /* 失敗したゾーン名、または拒否の理由 */
   char restart_needed[192]; /* O-09: 変わったが再起動まで反映されない設定 ("port, bind-address") */
+  int tls_refused;          /* 0.8 A3: tls statements whose certificate or settings were refused; -1: not known yet, -2: karidns-tls does not run (tls_reload_wait()) */
 } config_reload_result_t;
+int format_reload_reply(const config_reload_result_t *r, const char *ok_text, char *buf, size_t sz);
 
 /* ---- 0.7: the queries and replies that are lost between the Frontend routers and the Backend workers (dns_server_core.c) ----
  * Every place where one of them is dropped counts it (ipcd_add()), so that "sent = answered + counted drops" holds and a query that was lost
@@ -2328,6 +2368,7 @@ typedef struct {
 extern host_status_info_t g_host_status_info;   /* D-12: what karictl status returns about the host (taken before the sandbox) */
 const char *udp_buf_name(const server_config_t *cfg, bool send);
 const char *tcp_buf_name(const server_config_t *cfg, bool send);
+void apply_tcp_listen_opts(int fd, const server_config_t *cfg, bool verbose);
 #ifdef KARIDNS_TEST_EVICT
 extern _Atomic uint32_t g_test_xfr_delay_ms;   /* TEST ONLY: set by karictl xfr-delay (the control thread), read by the TCP zone transfer dispatch */
 extern _Atomic int g_test_xfr_fail;            /* TEST ONLY: set by karictl xfr-fail */
@@ -2343,7 +2384,6 @@ extern volatile sig_atomic_t g_supervisor_should_exit;
 extern volatile sig_atomic_t g_supervisor_got_sighup;
 extern _Atomic int g_backend_should_exit;
 
-int enqueue_async_io_task(const async_io_task_t *task);   /* ASYNC_ADMIT_OK: queued */
 void tcp_rest_keep(tcp_stream_ctx_t *c, const uint8_t *msg, size_t len, size_t sent, bool close_after, uint32_t limit_ms);
 int tcp_rest_send(tcp_stream_ctx_t *c);
 void tcp_rest_register(int w, int kq);
@@ -2354,7 +2394,6 @@ void async_seen_sent(int f, int w, uint32_t s);
 uint32_t async_seen_age(int f, int w, uint32_t now);
 void async_svc_note(uint32_t ms);
 extern _Atomic uint32_t g_async_svc_ms;
-void async_drop_note(int why, int worker);
 void *async_io_worker_func(void *arg);
 config_reload_result_t reload_all_zones(void);
 config_reload_result_t perform_config_reload(void);
@@ -2439,6 +2478,11 @@ extern time_t g_last_configured_time;
 extern _Atomic int g_tcp_clients;
 extern _Atomic int g_tcp_high_water;
 extern _Atomic int g_bound_workers;
+extern _Atomic int g_worker_start_failures;
+/* What the thread for DNS over TLS (dns_tls_msg.c) needs of the workers' and the asynchronous threads' side */
+void qlog_event_sink(void *vctx, int cat, int level, const char *client_ip, int client_port, const char *msg);
+int enqueue_async_io_task(const async_io_task_t *task);   /* ASYNC_ADMIT_OK: queued */
+void async_drop_note(int why, int worker);
 extern _Atomic bool g_frontend_alive;
 extern _Atomic bool g_privilege_drop_complete;
 /* Backend の通常の終了 (dnstap の STOP/FINISH の後に _exit)。O-03 / O-15 */
