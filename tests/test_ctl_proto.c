@@ -1463,7 +1463,7 @@ static void rotate_server_again(void) {
 
 /* ================================================= revocation and the clock (10.3, 10.4) ================================================= */
 
-static void revoke(void) {
+static void revocation(void) {
     w_begin();
     w_client_t *k = w_peer(0, "a", CTL_R_READ), *b = w_peer(1, "b", CTL_R_READ);
     CHECK(w_handshake(k) && w_handshake(b));
@@ -1687,7 +1687,7 @@ static void state_machines(void) {
     RUN(rotate_peer);
     RUN(rotate_server);
     RUN(rotate_server_again);
-    RUN(revoke);
+    RUN(revocation);
     RUN(remove_peer);
     RUN(unsaved_name_again);
     RUN(remove_rotating);

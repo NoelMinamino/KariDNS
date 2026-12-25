@@ -58,6 +58,7 @@ static proc_t begin(const char *args) {
         snprintf(t, sizeof(t), "%s", args);
         for (char *w = strtok(t, " "); w; w = strtok(NULL, " ")) v[n++] = w;
         v[n] = NULL;
+        signal(SIGPIPE, SIG_DFL);                /* (the test ignores it, the program has to do that by itself) */
         const int a = fcntl(pi[0], F_DUPFD, 40), b = fcntl(po[1], F_DUPFD, 40);
         dup2(in[0], 0);
         dup2(out[1], 1);
@@ -408,16 +409,13 @@ static void call_input(void) {
     CHECK(big);
     size_t o = 0;
     for (int i = 0; i < 1025; i++) o += (size_t)snprintf(big + o, 100, "{\"id\":\"%d\",\"op\":\"status\"}\n", i);
-    proc_t p = begin("call --server ns1 --state-dir X");
-    end(&p);
     char args[300];
     snprintf(args, sizeof(args), "call --server ns1 --state-dir %s", g_dir);
-    p = begin(args);
+    proc_t p = begin(args);
     CHECK(write(p.in, big, o) == (ssize_t)o);
     WANT(end(&p) == 2 && strstr(R.err, "line 1025: more than 1,024 requests"));
     memset(big, ' ', 1200000);
     p = begin(args);
-    signal(SIGPIPE, SIG_IGN);
     (void)!write(p.in, big, 70000);
     WANT(end(&p) == 2 && strstr(R.err, "longer than 64 KiB"));
     p = begin(args);
@@ -514,8 +512,11 @@ static void call_losses(void) {
     snprintf(args, sizeof(args), "call --server ns1 --state-dir %s --timeout 5", g_dir);
     (void)z("quota");
     proc_t p = begin(args);
+    int none[2];
+    CHECK(pipe(none) == 0);
+    close(none[1]);
     close(p.out);
-    p.out = open("/dev/null", O_RDONLY);
+    p.out = none[0];                             /* (at its end; poll() on macOS takes no device, /dev/null neither) */
     (void)z("execs");
     give(&p.in, "{\"id\":\"1\",\"op\":\"notify\",\"zone\":\"a.test\"}\n{\"id\":\"2\",\"op\":\"notify\",\"zone\":\"b.test\"}\n");
     WANT(end(&p) == 1);
@@ -694,6 +695,7 @@ int main(void) {
     t_fake_pq = true;
     CHECK(ctl_crypto_new(&C) != CTL_ERR && mkdtemp(g_top));
     unsetenv("KARIDNS_CTRL_CLOCK");
+    signal(SIGPIPE, SIG_IGN);                    /* a program that has ended before it read its input */
     snprintf(g_dir, sizeof(g_dir), "%s/state", g_top);
     z_start(C);
     snprintf(g_addr, sizeof(g_addr), "127.0.0.1:%u", Z.port);

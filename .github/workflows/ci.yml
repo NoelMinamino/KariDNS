@@ -100,7 +100,7 @@ jobs:
         run: |
           ./configure --with-db-drivers=none
           make clean
-          make unit-tests-portable
+          make -k unit-tests-portable   # -k: one run shows every test that fails
 
       - name: Portable unit tests under ASan + UBSan
         run: |

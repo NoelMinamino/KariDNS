@@ -3,7 +3,8 @@
 
 /*
  * ctrl_responder.h - a server of the control channel for the tests of the client: the responder of src/ctl/ in a process of its own, on a real UDP socket of loopback, with its state
- * in memory and operations that answer what a test wants.  The test talks to it with text commands, one datagram each on a socket pair.
+ * in memory and operations that answer what a test wants.  The test talks to it with text commands on a socket pair, each with its length (2 octets) before it: macOS has no
+ * SOCK_SEQPACKET, and a pair of SOCK_DGRAM does not say on every system that the other side has gone, which ends the server.
  */
 #pragma GCC diagnostic ignored "-Wunused-function"
 #include <arpa/inet.h>
@@ -45,6 +46,30 @@ static ctl_now_t z_now(void) {
     clock_gettime(CLOCK_MONOTONIC, &m);
     clock_gettime(CLOCK_REALTIME, &w);
     return (ctl_now_t){ (uint64_t)m.tv_sec * CTL_SEC + (uint64_t)m.tv_nsec / 1000, (uint64_t)(w.tv_sec + Z.wall) * CTL_SEC + (uint64_t)w.tv_nsec / 1000 };
+}
+
+/* one command or answer; z_get(): its length, 0: the other side has gone */
+static void z_put(int fd, const char *text) {
+    uint8_t b[402];
+    const size_t n = strlen(text);
+    CHECK(n > 0 && n <= sizeof(b) - 2);
+    ctl_put16(b, (uint16_t)n);
+    memcpy(b + 2, text, n);
+    CHECK(send(fd, b, n + 2, 0) == (ssize_t)(n + 2));
+}
+static size_t z_get(int fd, char out[401]) {
+    uint8_t b[402];
+    size_t have = 0, want = 2;
+    while (have < want) {
+        const ssize_t k = recv(fd, b + have, want - have, 0);
+        if (k <= 0) return 0;
+        have += (size_t)k;
+        if (have == 2 && want == 2) want += ctl_get16(b);
+        CHECK(want > 2 && want <= sizeof(b));
+    }
+    memcpy(out, b + 2, want - 2);
+    out[want - 2] = '\0';
+    return want - 2;
 }
 
 static void z_send(void *arg, const ctl_addr_t *to, const ctl_addr_t *from, const uint8_t *d, size_t len) {
@@ -184,7 +209,7 @@ static void z_command(char *q) {
     } else {
         CHECK(!"command");
     }
-    CHECK(send(Z.ctl, out, strlen(out), 0) == (ssize_t)strlen(out));
+    z_put(Z.ctl, out);
 }
 
 static void z_run(void) {
@@ -195,13 +220,9 @@ static void z_run(void) {
         struct pollfd p[2] = { { .fd = Z.sock, .events = POLLIN }, { .fd = Z.ctl, .events = POLLIN } };
         (void)poll(p, 2, next > now.mono ? (int)((next - now.mono) / CTL_MSEC) + 1 : 0);
         if (p[1].revents) {
-            char q[400];
-            const ssize_t n = recv(Z.ctl, q, sizeof(q) - 1, MSG_DONTWAIT);
-            if (n == 0) exit(0);
-            if (n > 0) {
-                q[n] = '\0';
-                z_command(q);
-            }
+            char q[401];
+            if (!z_get(Z.ctl, q)) exit(0);
+            z_command(q);
         }
         struct sockaddr_in a;
         socklen_t l = sizeof(a);
@@ -221,7 +242,7 @@ static void z_start(ctl_crypto_t *c) {
     int s[2];
     struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
     socklen_t l = sizeof(a);
-    CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, s) == 0);
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, s) == 0);
     Z.sock = socket(AF_INET, SOCK_DGRAM, 0);
     CHECK(Z.sock >= 0 && bind(Z.sock, (struct sockaddr *)&a, l) == 0 && getsockname(Z.sock, (struct sockaddr *)&a, &l) == 0);
     Z.port = ntohs(a.sin_port);
@@ -246,12 +267,10 @@ static void z_start(ctl_crypto_t *c) {
 
 /* a command, and its answer (until the next call) */
 static const char *z(const char *cmd) {
-    static char a[400];
+    static char a[401];
     struct pollfd p = { .fd = Z.ctl, .events = POLLIN };
-    CHECK(send(Z.ctl, cmd, strlen(cmd), 0) == (ssize_t)strlen(cmd) && poll(&p, 1, 20000) == 1);
-    const ssize_t n = recv(Z.ctl, a, sizeof(a) - 1, 0);
-    CHECK(n > 0);
-    a[n] = '\0';
+    z_put(Z.ctl, cmd);
+    CHECK(poll(&p, 1, 20000) == 1 && z_get(Z.ctl, a) > 0);
     return a;
 }
 
