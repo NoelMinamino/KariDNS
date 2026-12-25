@@ -1637,6 +1637,10 @@ static void fw_limits(void *ch, int64_t idle_ms, int64_t until) {
   g_way.idle_ms = idle_ms;
   g_way.until = until;
 }
+static const char *fw_room(void *ch, size_t len) {
+  CHECK(ch == &g_way && len >= 12);
+  return NULL;
+}
 static const char *fw_send(void *ch, const uint8_t *m, size_t len) {
   if (ch != &g_way || len > sizeof(g_way.msg[0])) abort();
   if (g_way.n < 2) {
@@ -1660,7 +1664,7 @@ static void fw_gone(void *ch) {
   atomic_store(&g_way.gone, 1);
 }
 static bool fw_channel(void *arg, xfr_out_t *out) {
-  static const xfr_out_ops_t ops = { fw_limits, fw_send, fw_complete, fw_answered, fw_gone };
+  static const xfr_out_ops_t ops = { fw_limits, fw_room, fw_send, fw_complete, fw_answered, fw_gone };
   if (g_way.none) return false;
   g_way.given++;
   out->ops = &ops;
@@ -1776,7 +1780,8 @@ static void test_msg_serve(void) {
   q[xn - sizeof(both) - 4] = 0x80;
   const int64_t t0 = dns_mono_ms();
   CHECK(ms_run(true, &env[1], &peer, &st[0], q, xn, false, &len[1]) == MSG_XFER);
-  for (int i = 0; i < 5000 && !(atomic_load(&g_way.gone) && atomic_load(&g_xfr_out_active) == 0); i++) usleep(1000);
+  for (int i = 0; i < 5000 && !(atomic_load(&g_way.gone) && atomic_load(&g_xfers_running) == 0); i++) usleep(1000);
+  CHECK(atomic_load(&g_xfers_running) == 0 && atomic_load(&g_xfr_out_active) == 0);
   CHECK(atomic_load(&g_way.gone) && g_way.given == 1 && g_way.n == 1 && g_way.complete == 1 && g_way.idle_ms == 3600000 && g_way.until >= t0 + 7200000 && g_way.until <= dns_mono_ms() + 7200000);
   const uint8_t *const w = g_way.msg[0], *const o = w + g_way.len[0] - 17;      /* the OPT: 11 octets, and one option of 6 */
   CHECK(g_way.len[0] > 60 && (w[3] & 15) == 0 && w[7] == 5 && w[11] == 1 && o[1] == 0 && o[2] == 41 && o[7] == 0x80 && o[10] == 6 && o[12] == 11 && (o[15] << 8 | o[16]) == 450);

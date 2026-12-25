@@ -1530,14 +1530,24 @@ static const char *g_nr_tsig_name;                    /* a verified request sign
 static struct {
     bool on, no_send, no_end;               /* a message, or the end, does not get through */
     nr_reply_t *out;
-    int limits, complete, answered, gone;
+    int limits, complete, answered;
+    _Atomic int gone;
+    int rooms, place_room, place_first, place_last, place_end;      /* g_xfr_out_active when room() was asked for, at the first and the last send(), and while the client is waited for */
 } g_nr_way;
 static void nrw_limits(void *ch, int64_t idle_ms, int64_t until) {
     assert(ch == &g_nr_way && idle_ms == 60000 && until > 0);
     g_nr_way.limits++;
 }
+static const char *nrw_room(void *ch, size_t len) {
+    assert(ch == &g_nr_way && !g_nr_way.gone && g_nr_way.limits > 0 && len >= 12);
+    g_nr_way.rooms++;
+    g_nr_way.place_room = atomic_load(&g_xfr_out_active);
+    return NULL;
+}
 static const char *nrw_send(void *ch, const uint8_t *m, size_t len) {
     assert(ch == &g_nr_way && !g_nr_way.gone && g_nr_way.limits > 0);      /* (never without its limits) */
+    g_nr_way.place_last = atomic_load(&g_xfr_out_active);
+    if (g_nr_way.out->nmsgs == 0) g_nr_way.place_first = g_nr_way.place_last;
     if (g_nr_way.no_send) return "the test does not take it";
     if (g_nr_way.out->nmsgs++ == 0 && len <= sizeof(g_nr_way.out->msg)) {
         memcpy(g_nr_way.out->msg, m, len);
@@ -1548,6 +1558,7 @@ static const char *nrw_send(void *ch, const uint8_t *m, size_t len) {
 static const char *nrw_complete(void *ch) {
     (void)ch;
     g_nr_way.complete++;
+    g_nr_way.place_end = atomic_load(&g_xfr_out_active);
     return g_nr_way.no_end ? "the test has gone" : NULL;
 }
 static void nrw_answered(void *ch) {
@@ -1594,9 +1605,10 @@ static void nr_run(nr_reply_t *out, const uint8_t *req, size_t req_len, uint16_t
     strlcpy(args->acl_view, "default", sizeof(args->acl_view));
     memset(out, 0, sizeof(*out));
     if (g_nr_way.on) {
-        static const xfr_out_ops_t ops = { nrw_limits, nrw_send, nrw_complete, nrw_answered, nrw_gone };
+        static const xfr_out_ops_t ops = { nrw_limits, nrw_room, nrw_send, nrw_complete, nrw_answered, nrw_gone };
         g_nr_way.out = out;
-        g_nr_way.limits = g_nr_way.complete = g_nr_way.answered = g_nr_way.gone = 0;
+        g_nr_way.limits = g_nr_way.complete = g_nr_way.answered = 0;
+        g_nr_way.gone = 0;
         args->out = (xfr_out_t){ .transport = XFR_OVER_TLS, .fd = -1, .ops = &ops, .ch = &g_nr_way };
         args->idle_out_secs = 60;
         args->time_out_secs = 120;
@@ -1682,10 +1694,17 @@ static void test_axfr_worker_recheck_acl(void) {
     nr_reply_t rep;
     zone_db_entry_t entry;
     vcfg.tls_listen[0].ca_since = 5;
-    for (int pass = 0; pass < 5; pass++) {                                          /* 0: the zone allows 192.0.2.1 only (denies the client); 1: the zone allows the client */
+    server_config_t one_cfg;                                                        /* the same, and every message has one RR */
+    memset(&one_cfg, 0, sizeof(one_cfg));
+    assert(parse_named_conf("server 127.0.0.1 { transfer-format one-answer; };\n"
+                            "tls t { cert-file \"c\"; key-file \"k\"; ca-file \"ca\"; }; options { listen-on tls t { any; }; database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; acl-ceiling { any; }; }; };\n"
+                            "view \"default\" { match-clients { any; }; allow-transfer { any; }; };\n", &one_cfg) == 0);
+    one_cfg.tls_listen[0].ca_since = 5;
+    for (int pass = 0; pass < 6; pass++) {                                          /* 0: the zone allows 192.0.2.1 only (denies the client); 1: the zone allows the client */
         char err[200];                                                              /* 2, 3, 4: over TLS, without a certificate, with one of an older ca-file, with one that counts */
         const char *text = pass == 0 ? "allow-transfer { 192.0.2.1; };" : pass == 1 ? "allow-transfer { 127.0.0.1; };" : "allow-transfer transport tls { 127.0.0.1; };";
-        g_nr_way.on = pass >= 2;
+        g_nr_way.on = pass >= 2;                                                    /* 5: as 4, with one-answer */
+        atomic_store(&g_config_db.active, pass == 5 ? &one_cfg : &vcfg);
         g_nr_cert = (xfr_cert_t){ .shown = pass >= 3, .set = pass == 3 ? 4 : 5, .listener = &vcfg.tls_listen[0].a };
         zone_ext_shared_t *sh = db_settings_parse(text, strlen(text), err, sizeof(err));
         assert(sh);
@@ -1707,7 +1726,11 @@ static void test_axfr_worker_recheck_acl(void) {
         size_t n = nr_request(req, sizeof(req), "nr.example.com.", 252, -1, false, false);
         nr_run(&rep, req, n, 252, NULL, el, nr_await_stub);
         if (pass >= 2) {                                                                  /* the same through xfr_out_start(), as msg_serve() begins a transfer */
-            const msg_peer_t peer = { .client_ip = "127.0.0.1" };
+            msg_peer_t peer = { .client_ip = "127.0.0.1", .client_len = sizeof(struct sockaddr_in) };
+            struct sockaddr_in *const from = (struct sockaddr_in *)&peer.client_addr;           /* (the server statement goes by it) */
+            from->sin_family = AF_INET;
+            from->sin_len = sizeof(*from);
+            from->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
             zone_db_snapshot_t none;
             memset(&none, 0, sizeof(none));
             atomic_init(&none.reader_count, 1);
@@ -1716,13 +1739,19 @@ static void test_axfr_worker_recheck_acl(void) {
             const int complete = g_nr_way.complete, answered = g_nr_way.answered;
             g_nr_way.out = &got;
             g_nr_way.gone = 0;
-            static const xfr_out_ops_t ops = { nrw_limits, nrw_send, nrw_complete, nrw_answered, nrw_gone };
+            g_nr_way.rooms = 0;
+            g_nr_way.place_room = g_nr_way.place_first = g_nr_way.place_last = g_nr_way.place_end = -1;
+            static const xfr_out_ops_t ops = { nrw_limits, nrw_room, nrw_send, nrw_complete, nrw_answered, nrw_gone };
             const xfr_out_req_t start = { .out = { .transport = XFR_OVER_TLS, .fd = -1, .ops = &ops, .ch = &g_nr_way }, .kq = -1, .peer = &peer, .client_port = 5, .qname = "nr.example.com.", .qclass = 1,
                                           .qtype = 252, .send_ede = true, .msg = req, .msg_len = (uint16_t)n, .elem = el, .await = nr_await_stub, .view_name = "default", .acl_view = "default", .recheck_acl = true,
                                           .cert = g_nr_cert, .limit = 10, .idle_out_secs = 60, .time_out_secs = 120, .snap = &none };
             assert(xfr_out_start(&start) == 0);
-            for (int i = 0; i < 10000 && atomic_load(&g_xfr_out_active) != 0; i++) usleep(1000);
-            assert(atomic_load(&g_xfr_out_active) == 0 && g_nr_way.gone == 1 && got.nmsgs >= 1 && (got.msg[3] & 0x0F) == (pass == 4 ? 0 : 5));
+            for (int i = 0; i < 10000 && !(g_nr_way.gone && atomic_load(&g_xfers_running) == 0); i++) usleep(1000);      /* (its place it has given back long before that) */
+            assert(atomic_load(&g_xfers_running) == 0 && atomic_load(&g_xfr_out_active) == 0 && g_nr_way.gone == 1 && got.nmsgs >= 1 && (got.msg[3] & 0x0F) == (pass >= 4 ? 0 : 5));
+            /* the place in transfers-out: held until there is room for the last message, given back before that can be seen, and not held while the client is waited for: his next request comes with the
+             * packet that ends this wait.  An error answer is a last message too */
+            assert(g_nr_way.rooms == 1 && g_nr_way.place_room == 1 && g_nr_way.place_last == 0 && g_nr_way.place_end == (pass >= 4 ? 0 : -1));
+            assert(pass == 5 ? got.nmsgs >= 2 && g_nr_way.place_first == 1 : got.nmsgs == 1);
             g_nr_way.out = &rep;
             g_nr_way.complete = complete;
             g_nr_way.answered = answered;

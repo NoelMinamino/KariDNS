@@ -327,6 +327,10 @@ static void client_gone(srv_t *s, uint32_t slot) {
 /* ---- zone transfers ---- */
 
 static void way_limits(void *ch, int64_t idle_ms, int64_t until) { tls_x_limits(((way_t *)ch)->x, idle_ms, until, dns_mono_ms()); }
+static const char *way_room(void *ch, size_t len) {
+  tls_xout_t *const x = ((way_t *)ch)->x;
+  return tls_x_room(x, len) ? NULL : x->why;
+}
 static const char *way_send(void *ch, const uint8_t *msg, size_t len) {
   tls_xout_t *const x = ((way_t *)ch)->x;
   return tls_x_send(x, msg, len) ? NULL : x->why;
@@ -351,7 +355,7 @@ static void way_gone(void *ch) {
   tls_x_gone(x);                           /* from here on *ch may belong to another one */
   tls_link_put(l);
 }
-static const xfr_out_ops_t k_way = { way_limits, way_send, way_complete, way_answered, way_gone };
+static const xfr_out_ops_t k_way = { way_limits, way_room, way_send, way_complete, way_answered, way_gone };
 
 /* msg_env_t.xfr_channel.  The words of the channel are 0 before the thread starts, and XFER is written after that (query()): when no thread can be started karidns-tls has heard nothing, and the client
  * gets an ordinary answer */

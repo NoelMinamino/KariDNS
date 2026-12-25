@@ -586,7 +586,7 @@ static bool hear_zone(tls_conn_t *c, uint16_t id, int records, uint16_t other, i
   return got == records;
 }
 #define XL_RECORDS (XL + 5)                /* SOA, NS, two A, ... and the SOA again */
-#define NONE_RUNS(ms) PUMP_UNTIL(atomic_load(&g_tls_transfers) == 0 && atomic_load(&g_xfr_out_active) == 0, ms)
+#define NONE_RUNS(ms) (PUMP_UNTIL(atomic_load(&g_tls_transfers) == 0 && atomic_load(&g_xfers_running) == 0, ms) && atomic_load(&g_xfr_out_active) == 0)
 
 static void test_transfers(void) {
   uint8_t q[600], a[65535];
@@ -721,7 +721,7 @@ static void test_old_links(void) {
   CHECK(WAIT_FOR(read(g_req, &r, sizeof(r)) == sizeof(r), 5000) && r.type == TLS_REQ_BAD && r.a == 0 && r.b == TLS_LINK_LOST);
   CHECK(logged("(tls.link.lost) the link to karidns-tls is not taken: zone transfers over 4 older ones") == 1 && refused(dial()));
   atomic_store(&g_hold, false);
-  CHECK(WAIT_FOR(atomic_load(&g_tls_transfers) == 0 && atomic_load(&g_xfr_out_active) == 0, 5000));
+  CHECK(WAIT_FOR(atomic_load(&g_tls_transfers) == 0 && atomic_load(&g_xfers_running) == 0, 5000) && atomic_load(&g_xfr_out_active) == 0);
   g_tls_test_way_ends = NULL;
   proxy_end(true);
   CHECK(WAIT_FOR(open_fds() == before, 5000));

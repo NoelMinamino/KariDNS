@@ -1946,7 +1946,9 @@ A transfer is over, and the log says \fBAXFR ended\fR, when the system of the
 secondary has the last octet of the zone; if the connection ends before that the
 line is \fBAXFR aborted\fR. (Over plain TCP it is said when the system here has
 it.) Until then \fBmax\-transfer\-idle\-out\fR and
-\fBmax\-transfer\-time\-out\fR hold, and no other time limit of the connection.
+\fBmax\-transfer\-time\-out\fR hold, and no other time limit of the
+connection. Its place in \fBtransfers\-out\fR is free before that, as soon as
+the last message is on its way.
 .IP \(bu 2
 A secondary that takes nothing any more is cut after
 \fBmax\-transfer\-idle\-out\fR. A transfer that is cut ends the connection

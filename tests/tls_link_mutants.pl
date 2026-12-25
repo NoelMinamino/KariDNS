@@ -208,6 +208,9 @@ my @m = (
     ['unit', 'the own work of the thread counts as the client\'s time', $X, 'if (room || x->r.seen != x->moved_to || moved', 'if (x->r.seen != x->moved_to || moved'],
     ['unit', 'a thread that is told to stop goes on', $X, "  if (atomic_load_explicit(&x->stop, memory_order_acquire)) return over", '  if (0) return over'],
     ['unit', 'a thread writes on for a client that has gone', $X, "  if (given_back(x)) return over(x, \"the client has closed the connection\");", ''],
+    ['unit', 'a thread believes that there is room', $X, '  return room >= (int64_t)x->need;
+}', '  return 1;
+}'],
     ['unit', 'a thread sleeps although it is to stop', $X, 'if (atomic_load_explicit(&x->stop, memory_order_acquire) || given_back(x)) return true;', 'if (given_back(x)) return true;'],
     ['unit', 'a thread sleeps although the channel was given back', $X, 'if (atomic_load_explicit(&x->stop, memory_order_acquire) || given_back(x)) return true;', 'if (atomic_load_explicit(&x->stop, memory_order_acquire)) return true;'],
 

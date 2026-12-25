@@ -154,15 +154,21 @@ static int bad_position(tls_xout_t *x) {
   return over(x, "karidns-tls broke the rules of the link");
 }
 
-int tls_x_put(tls_xout_t *x, const uint8_t *msg, size_t len, int64_t now) {
+int tls_x_space(tls_xout_t *x, size_t len, int64_t now) {
   if (len < 12 || len > TLS_FRAME_MAX) return over(x, "a message that is none");
   if (given_back(x)) return over(x, "the client has closed the connection");
-  const struct iovec v = { .iov_base = (void *)(uintptr_t)msg, .iov_len = len };
-  tls_frame_t f = { .type = TLS_F_DATA, .len = (uint32_t)len, .slot = x->channel, .gen = x->use };
   const int64_t room = tls_ring_room(&x->r);
   if (room < 0) return bad_position(x);
-  x->need = tls_frame_size(f.len);
+  x->need = tls_frame_size((uint32_t)len);
   if (limits(x, room >= (int64_t)x->need, now) < 0) return -1;
+  return room >= (int64_t)x->need;
+}
+
+int tls_x_put(tls_xout_t *x, const uint8_t *msg, size_t len, int64_t now) {
+  const int space = tls_x_space(x, len, now);
+  if (space <= 0) return space;
+  const struct iovec v = { .iov_base = (void *)(uintptr_t)msg, .iov_len = len };
+  tls_frame_t f = { .type = TLS_F_DATA, .len = (uint32_t)len, .slot = x->channel, .gen = x->use };
   const int r = tls_ring_put(&x->r, &f, &v, 1);
   return r < 0 ? bad_position(x) : r;
 }
@@ -207,6 +213,12 @@ static int rest(tls_xout_t *x) {
   struct kevent ev[2];
   /* (a kqueue that has failed fails for good: without an end here the thread would turn until a limit is over) */
   return tls_sleep(&x->sleeper, TLS_WANT_ROOM, tls_x_work, x, tls_x_wait_ms(x, dns_mono_ms()), true, ev, 2) < 0 ? over(x, "it is not possible to wait for the client (kevent failed)") : 0;
+}
+
+bool tls_x_room(tls_xout_t *x, size_t len) {
+  int r;
+  do r = tls_x_space(x, len, dns_mono_ms()); while (r == 0 && (r = rest(x)) == 0);
+  return r > 0;
 }
 
 bool tls_x_send(tls_xout_t *x, const uint8_t *msg, size_t len) {

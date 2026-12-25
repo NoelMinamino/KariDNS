@@ -603,6 +603,10 @@ static void test_xfer_thread(void) {
   fill(g_x_msg, sizeof(g_x_msg), 9);
   CHECK(tls_x_put(x, g_x_msg, 472, 0) == 1 && tls_ring_get(&rd, &f, w->buf, &why) == 1 && f.type == TLS_F_DATA && f.slot == 0 && f.gen == 1 && f.len == 472 && f.qid == 0 && f.aux == 0 && f.flags == 0 && memcmp(w->buf, g_x_msg, 472) == 0);
   CHECK(tls_x_put(x, g_x_msg, 472, 0) == 1 && tls_x_put(x, g_x_msg, 489, 100) == 0 && x->need == 528 && !tls_x_work(x) && tls_x_put(x, g_x_msg, 472, 100) == 1);
+  /* the room alone, before a message that must not wait: nothing is written; the same answers otherwise */
+  const uint32_t at = x->r.pos;
+  CHECK(tls_x_space(x, 472, 150) == 0 && x->need == 504 && tls_ring_get(&rd, &f, w->buf, &why) == 1 && tls_x_space(x, 472, 150) == 1 && x->r.pos == at && atomic_load(&m->tail.v) == at);
+  CHECK(tls_x_put(x, g_x_msg, 472, 100) == 1 && tls_x_space(x, 11, 0) == -1 && tls_x_space(x, TLS_FRAME_MAX + 1, 0) == -1);
   /* no room: it waits; the limit on that runs from the last move of the head, also when the look before the sleep was the first to see it */
   CHECK(tls_x_put(x, g_x_msg, 472, 200) == 0 && !tls_x_work(x) && tls_x_wait_ms(x, 200) == 900 && tls_x_put(x, g_x_msg, 472, 1099) == 0);
   CHECK(tls_ring_get(&rd, &f, w->buf, &why) == 1 && tls_x_work(x) && tls_x_put(x, g_x_msg, 900, 1099) == 0 && tls_x_wait_ms(x, 1099) == 1000 && tls_x_put(x, g_x_msg, 900, 2098) == 0);

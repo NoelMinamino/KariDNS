@@ -7,7 +7,8 @@
 #   D  one connection: 5 transfers of the same zone and 50 queries, all at once; the queries do not wait for the transfers
 #   E  clients that ask and leave at once, and one that reads the last octets slowly for longer than karidns-tls may keep a channel: nobody is called broken, and no channel is lost; one that
 #      takes nothing for 45 s with 60 KB to come: it gets all of it, and the log calls the transfer ended only then; one that leaves instead: aborted
-#   F  a client that reads nothing: DNS over TLS and TCP go on, max-transfer-idle-out ends it; more transfers than transfers-out, and more than the 32 channels: SERVFAIL
+#   F  a client that reads nothing: DNS over TLS and TCP go on, max-transfer-idle-out ends it; more transfers than transfers-out, and more than the 32 channels: SERVFAIL; as many as transfers-out
+#      and each next one asked for as soon as one has its end: none is refused
 #   G  during a transfer: a reload (it goes on, with the old zone), karidns-tls killed, karidns-tls stopped (SIGSTOP), a crash of the server with restart-on-crash, its end.  A transfer that was cut is
 #      seen as cut by its client, without a close_notify
 # The hostile programs are in run_dot_hostile_test.sh.  SKIP (exit 0, with the reason) without FreeBSD or the openssl command; without IO::Socket::SSL the
@@ -81,6 +82,7 @@ zone_file() { # NAME SERIAL RECORDS [MORE]
 }
 zone_file big.test 1 30000            # about 7 MB: more than the buffers on its way
 zone_file mid.test 1 3000
+zone_file tiny.test 1 0
 for z in key tcp port none share cert; do zone_file $z.test 1 20; done
 echo "key \"karictl\" { algorithm hmac-sha256; secret \"$SECRET\"; };" > "$W/ctl.conf"
 chmod 600 "$W/ctl.conf"
@@ -106,6 +108,7 @@ view "v6" { match-clients { ::1; }; allow-transfer transport tls { key "k1"; };
 view "all" { match-clients { any; };
   zone "big.test" { type master; file "$W/big.test.zone"; allow-transfer { any; }; max-transfer-idle-out 1; };
   zone "mid.test" { type master; file "$W/mid.test.zone"; allow-transfer { any; }; };
+  zone "tiny.test" { type master; file "$W/tiny.test.zone"; allow-transfer { any; }; };
   zone "key.test" { type master; file "$W/key.test.zone"; allow-transfer port $T transport tls { key "k1"; }; };
   zone "tcp.test" { type master; file "$W/tcp.test.zone"; allow-transfer transport tcp { any; }; };
   zone "port.test" { type master; file "$W/port.test.zone"; allow-transfer port $P { any; }; };
@@ -325,6 +328,13 @@ if [ $HAVE_SSL = 1 ]; then
     conf 4; ctl reload >/dev/null 2>&1
     _l0=$(xo_lines); o=$(xc many big.test 6)
     [ "$o" = "whole=4 refused=2" ] && said "$_l0" "quota reached (transfers-out 4)" && pass "transfers-out 4, by a reload: 6 at once, 2 are answered SERVFAIL" || fail "transfers-out 4: $o"
+    # a transfer that the client has not acknowledged yet has no place in transfers-out any more: its next request comes with that acknowledgement, or before it on another connection
+    conf 10; ctl reload >/dev/null 2>&1
+    for one in "rounds tiny.test 1000 20" "turns tiny.test 10000 8" "turns tiny.test 10000 10" "turns big.test 40 10"; do
+        set -- $one; o=$(xc "$@")
+        [ $1 = rounds ] && _how="one at a time over $4 connections" || _how="$4 at a time"
+        [ "$o" = "whole=$3 refused=0" ] && pass "transfers-out 10: $3 transfers of $2, $_how: none is refused" || fail "transfers-out 10, $3 transfers of $2, $_how: $o; $(grep quota "$W/logs/xo.log" | tail -1)"
+    done
     conf 40; ctl reload >/dev/null 2>&1
 
     # ---------------------------------------------------------------- G

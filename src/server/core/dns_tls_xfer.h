@@ -92,6 +92,8 @@ tls_broken_t tls_xfers_tick(tls_xfers_t *t, uint32_t tick);
 void tls_x_limits(tls_xout_t *x, int64_t idle_ms, int64_t until, int64_t now);
 /* A message (12 to TLS_FRAME_MAX octets) goes into the channel; waits for room.  false: the transfer is over, x->why says why; no more messages */
 bool tls_x_send(tls_xout_t *x, const uint8_t *msg, size_t len);
+/* Waits for the room alone: the next tls_x_send() of so many octets does not wait (nobody else writes into the channel) */
+bool tls_x_room(tls_xout_t *x, size_t len);
 /* The end: complete, or not.  Returns when karidns-tls has given the channel back, or at once when the transfer is not complete, or a limit has run out.  true: complete, and the client's kernel
  * has every octet.  After false x->why says why */
 bool tls_x_finish(tls_xout_t *x, bool complete);
@@ -101,6 +103,7 @@ void tls_x_answered(tls_xout_t *x);
 void tls_x_gone(tls_xout_t *x);
 
 /* The steps of the two, without a wait, a bell and a clock.  1: done, 0: it has to wait, -1: over (x->why) */
+int tls_x_space(tls_xout_t *x, size_t len, int64_t now);
 int tls_x_put(tls_xout_t *x, const uint8_t *msg, size_t len, int64_t now);
 void tls_x_mark(tls_xout_t *x, uint32_t kind);      /* TLS_X_COMPLETE, TLS_X_ABORTED, TLS_X_ANSWER */
 int tls_x_released(tls_xout_t *x, int64_t now);

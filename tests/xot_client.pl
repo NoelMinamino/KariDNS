@@ -8,6 +8,9 @@
 #   xot_client.pl PORT mix    ZONE NAME T Q               T transfers of ZONE and Q queries for NAME A, all asked at once on one connection: "whole=T answers=Q early=N": N of the answers came
 #                                                         before the end of the last transfer
 #   xot_client.pl PORT many   ZONE N                      N transfers on one connection, and nothing is read before the last one is asked: "whole=N refused=N" (refused: SERVFAIL)
+#   xot_client.pl PORT turns  ZONE N K                    N transfers on one connection, K open at a time: the next one is asked for as soon as one has its end: "whole=N refused=N"
+#   xot_client.pl PORT rounds ZONE N C                    N transfers, one after the other, each on the next one of C connections: the client's kernel says some 40 ms later (or with the next request on
+#                                                         that connection) that it has a transfer, as nothing else is sent there: "whole=N refused=N"
 #   xot_client.pl PORT leave  ZONE N                      N clients one after the other, which ask and close at once, every second one after the first octets: "left=N"
 #   xot_client.pl PORT stall  ZONE FILE                   asks, reads nothing, makes FILE when the answer has begun, and goes on when FILE.go is there (a client that is to be cut while it waits):
 #                                                         "whole", or "cut close_notify=0|1"
@@ -128,6 +131,34 @@ eval {
         sleep 1;                         # (nothing is read: those that run stay)
         my $r = reads($s, { map { 1000 + $_ => 'x' } 1 .. $n });
         print "whole=$r->{whole} refused=$r->{refused}\n";
+    } elsif ($mode eq 'turns') {
+        my ($zone, $n, $k) = @arg;
+        my $s = dial();
+        my ($asked, $whole, $refused, %an) = (0, 0, 0);
+        my $ask = sub { my $b = ''; while ($asked < $n && keys %an < $k) { my $id = 1 + $asked++ % 60000; $an{$id} = 0; $b .= query($id, $zone, 252) } return $b eq '' || put($s, $b) };
+        $ask->() or print "BAD write\n";
+        while (%an) {
+            my ($id, $rc, $an, $last) = look(message($s) // last);
+            die "BAD id $id\n" unless exists $an{$id};
+            $an{$id} += $an;
+            next unless $rc || ($last == 6 && $an{$id} > 1);
+            $rc ? $refused++ : $whole++;
+            delete $an{$id};
+            $ask->() or last;
+        }
+        print "whole=$whole refused=$refused\n";
+    } elsif ($mode eq 'rounds') {
+        my ($zone, $n, $c) = @arg;
+        my @s = map { dial() } 1 .. $c;
+        my ($whole, $refused) = (0, 0);
+        for my $i (0 .. $n - 1) {
+            my $s = $s[$i % $c];
+            put($s, query(1 + $i, $zone, 252)) or last;
+            my $r = reads($s, { 1 + $i => 'x' });
+            $whole += $r->{whole};
+            $refused += $r->{refused};
+        }
+        print "whole=$whole refused=$refused\n";
     } elsif ($mode eq 'leave') {
         my ($zone, $n) = @arg;
         my $done = 0;

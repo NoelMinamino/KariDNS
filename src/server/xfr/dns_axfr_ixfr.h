@@ -127,6 +127,7 @@ bool xfr_serial_behind(uint32_t ours, uint32_t theirs);
 /* Where an outbound transfer goes: a TCP connection, or (over TLS) a channel to karidns-tls, whose functions are in dns_tls_msg.c.  Only the transfer thread calls them */
 typedef struct {
   void (*limits)(void *ch, int64_t idle_ms, int64_t until);      /* the client takes nothing for so long; the end of the transfer (dns_mono_ms()); 0: no limit */
+  const char *(*room)(void *ch, size_t len);                     /* waits for room only: the next send() of so many octets does not wait.  As send() */
   const char *(*send)(void *ch, const uint8_t *msg, size_t len); /* waits for room.  NULL: it is on its way; else why nothing goes out any more */
   const char *(*complete)(void *ch);                             /* that was the last message: waits until the client has taken all of them.  NULL, or why it has not */
   void (*answered)(void *ch);                                    /* the same for a single message, without a wait: an error, or the SOA for a client that is up to date */

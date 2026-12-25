@@ -2311,9 +2311,24 @@ static void axfr_count_sent(axfr_emit_ctx_t *ec, uint16_t answers, size_t len) {
              ec->tsig_key ? ", TSIG in use" : "");
 }
 
-/* One message of a transfer, or its one error answer, to the client.  NULL, or why it could not be sent */
-static const char *xfr_out_send(const xfr_out_t *out, const uint8_t *msg, size_t len) {
-  if (out->ops) return out->ops->send(out->ch, msg, len);
+/* The place of this thread in transfers-out, which xfr_out_start() has taken (a thread that a unit test starts has none, and the count stays 0) */
+static _Thread_local bool g_out_place = false;
+static void xfr_out_leave_place(void) {
+  if (g_out_place) xfr_slot_give_back(&g_xfr_out_active);
+  g_out_place = false;
+}
+
+/* One message of a transfer, or its one error answer, to the client.  NULL, or why it could not be sent.
+ * last: over TLS the thread lives on after it, until the client has everything, but its place in transfers-out does not wait for that: a secondary asks for its next zone with the same packet that
+ * says that it has this one, and would be refused although it keeps to the limit.  The place is given back just before the message can be seen, for the same reason, and not before there is room for
+ * it.  (Over TCP it is at the end of the thread, which comes when the kernel has the message) */
+static const char *xfr_out_send(const xfr_out_t *out, const uint8_t *msg, size_t len, bool last) {
+  if (out->ops) {
+    const char *const why = last ? out->ops->room(out->ch, len) : NULL;
+    if (why) return why;
+    if (last) xfr_out_leave_place();
+    return out->ops->send(out->ch, msg, len);
+  }
   return send_tcp_dns_message(out->fd, msg, len) < 0 ? "the message could not be sent to the client (closed, or a time limit of the transfer)" : NULL;      /* RFC 7766 §8 */
 }
 
@@ -2331,7 +2346,7 @@ static uint8_t xfr_tap_proto(const xfr_out_t *out) { return out->transport == XF
  * (RFC 3225 §3: "The DO bit of the query MUST be copied in the response").  Over TLS edns-tcp-keepalive stands in the first one as well (RFC 9103 §6.3.4, RFC 7828).
  * The room: the RRs end at KARIDNS_AXFR_MSG_LIMIT, 535 octets before the longest message; an OPT without options is 11, the longest TSIG RR under 400 (RFC 8945 §4.2: two names of 255 at most, but
  * the algorithm is one of ours, and a MAC of 64). */
-static int axfr_send_message(axfr_emit_ctx_t *ec, uint16_t len) {
+static int axfr_send_message(axfr_emit_ctx_t *ec, uint16_t len, bool last) {
   ec->res[6] = (uint8_t)(ec->answers >> 8);
   ec->res[7] = (uint8_t)(ec->answers & 0xFF);
   if (ec->send_opt) {
@@ -2365,7 +2380,7 @@ static int axfr_send_message(axfr_emit_ctx_t *ec, uint16_t len) {
   }
   write_dnstap_event(NULL, 2 /*AUTH_RESPONSE*/, ec->res, len, (const struct sockaddr *)ec->client_addr, ec->client_len,
                      ec->has_server_addr ? (const struct sockaddr *)ec->server_addr : NULL, ec->has_server_addr, xfr_tap_proto(ec->out));
-  ec->why = xfr_out_send(ec->out, ec->res, len);
+  ec->why = xfr_out_send(ec->out, ec->res, len, last);
   if (ec->why) return -1;
   axfr_count_sent(ec, ec->answers, len);
   return 0;
@@ -2386,7 +2401,7 @@ static int axfr_write_item(axfr_emit_ctx_t *ec, const dns_record_t *rec, const z
 static int axfr_emit_item(axfr_emit_ctx_t *ec, const dns_record_t *rec, const zone_image_t *img, uint32_t rr) {
   uint16_t prev_offset = ec->offset;
   if ((ec->one_answer && ec->answers > 0) || axfr_write_item(ec, rec, img, rr) < 0) {   /* the message is full, or (one-answer) holds its RR already */
-    if (axfr_send_message(ec, prev_offset) < 0) return -1;
+    if (axfr_send_message(ec, prev_offset, false) < 0) return -1;
 
     /* 次のパケットの準備（QDCOUNT=1 と質問セクションを必ず引き継ぐ） */
     ec->offset = ec->q_offset;
@@ -2526,7 +2541,7 @@ static void axfr_send_error(const xfr_out_t *out, const uint8_t *req, uint16_t r
                      (const struct sockaddr *)client_addr, client_len,
                      has_server_addr ? (const struct sockaddr *)server_addr : NULL,
                      has_server_addr, xfr_tap_proto(out));
-  if (!xfr_out_send(out, res_buf, copy_len)) xfr_out_answered(out);
+  if (!xfr_out_send(out, res_buf, copy_len, true)) xfr_out_answered(out);
 }
 
 /* Extended AXFR (KariDNS 拡張) でしか運べないデータがゾーンにあるか。無ければ拡張を求める
@@ -2729,7 +2744,7 @@ static void axfr_ec_start(axfr_emit_ctx_t *ec, uint8_t *res, const uint8_t *req,
 /* The last message of the transfer (the RRs not sent yet), signed and sent.  0, or -1: a failure. */
 static int axfr_ec_finish(axfr_emit_ctx_t *ec) {
   if (ec->answers == 0) return 0;
-  return axfr_send_message(ec, ec->offset);
+  return axfr_send_message(ec, ec->offset, true);
 }
 
 
@@ -3413,6 +3428,7 @@ void *axfr_worker_thread(void *arg) {
   dns_thread_name("kd-axfr");
 
   atomic_fetch_add_explicit(&g_xfers_running, 1, memory_order_relaxed);
+  g_out_place = true;
   axfr_worker_args_t *args = (axfr_worker_args_t *)arg;
   zone_db_entry_t *entry = args->entry;
 
@@ -3504,8 +3520,7 @@ void *axfr_worker_thread(void *arg) {
   if (args->has_tsig) OPENSSL_cleanse(&key_val, sizeof(key_val));
   free(args);
   if (entry) xfr_entry_release(entry);    /* (the last reference frees the entry: a zone removed from the configuration during the stream) */
-  /* the slot taken when the thread was started (transfers-out); a caller that did not take one (a unit test) must not drive the count negative */
-  xfr_slot_give_back(&g_xfr_out_active);
+  xfr_out_leave_place();
   atomic_fetch_sub_explicit(&g_xfers_running, 1, memory_order_relaxed);
   pthread_exit(NULL);
 }
