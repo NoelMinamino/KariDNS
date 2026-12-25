@@ -10,7 +10,7 @@
 #   4. clients that go while their update waits (a reset, a close, the end of the sending side): all the updates are done, and the last client has its answer
 #   5. a signature with a fudge of 1 s, whose update waits for more than 2: it is held against the time the message came
 #   6. the zone is loaded again while updates of it wait: they are done; it is taken out of the configuration: NOTAUTH
-#   7. 110 updates of one zone at once: one that runs and 100 places (BIND 9.20: update-quota); the others are dropped and logged, and the server goes on
+#   7. 110 updates of one zone at once and update-quota 20 (which came with the reconfig of 6): the others are dropped, logged and counted (karictl stats), and the server goes on
 #   8. the server is stopped while updates wait: it ends as ever
 #   9. nsupdate of BIND, when it is installed, over UDP and TCP, signed and not
 # Updates over UDP and over TCP in 1, 5 and 7.
@@ -55,7 +55,7 @@ control-channel { socket "$3"; algorithm hmac-sha256; secret "dGVzdC1vbmx5LWR1bW
 CONF
 }
 { conf "$PORT" yes "$W/ctl.sock" 1; zones "big big2 mid small"; } > "$W/karidns.conf"
-{ conf "$PORT" yes "$W/ctl.sock" 1; zones "big mid small"; } > "$W/without.conf"
+{ conf "$PORT" yes "$W/ctl.sock" 1 | sed 's/worker-threads/update-quota 20; &/'; zones "big mid small"; } > "$W/without.conf"
 { conf "$PC" no "$W/ctl2.sock" 2; zones "big small"; } > "$W/close.conf"
 chmod 644 "$W"/*; chmod 600 "$W/karictl.conf"
 
@@ -127,7 +127,7 @@ check($a eq '2:0 1:0' && has($port, 'u1.big.test'), 'UDP: an update, then a quer
 $a = said(map { uput($u, $_); uanswer($u) } update(3, 'other.test', 'x', 1), update(4, 'small.test', 'u2', 1), sign(update(5, 'small.test', 'u3', 1), time() - 1000, 300), sign(update(6, 'small.test', 'u4', 1), time(), 300));
 check($a eq '3:9 4:0 5:9 6:0', 'UDP: no zone of ours, a good one, an old signature, a good signature: NOTAUTH, done, NOTAUTH, done', $a);
 
-put($s, query(1, 'ns1.small.test'), update(2, 'big.test', 'p1', 1), query(3, 'p1.big.test'), update(4, 'small.test', 'p2', 1), query(5, 'p2.small.test'));
+$s = client(); put($s, query(1, 'ns1.small.test'), update(2, 'big.test', 'p1', 1), query(3, 'p1.big.test'), update(4, 'small.test', 'p2', 1), query(5, 'p2.small.test'));
 my @m = answers($s, 5); check(said(@m) eq '1:0 2:0 3:0 4:0 5:0' && unpack('x6 n', $m[2]) == 1 && unpack('x6 n', $m[4]) == 1, 'queries and updates in one write: each is answered in its turn', said(@m));
 my $c = client($pc); put($c, update(1, 'big.test', 'c1', 1), query(2, 'ns1.small.test'));
 @m = answers($c, 2); check(said(@m) eq '1:0' && $eof && has($pc, 'c1.big.test'), 'tcp-connection-reuse no: the update is answered and the stream ends', said(@m));
@@ -165,9 +165,11 @@ sleep 1.1;                                  # (the log takes 20 lines of a categ
 my $q = client(); put($q, update(1, 'mid.test', 'none', 1), query(2, 'ns1.small.test')); $a = said(answers($q, 1));
 check($a eq '2:0', 'an update beyond the places is dropped, the connection stays and the next message is answered', $a);
 uput($u, update(1, 'mid.test', 'none', 1)); uput($u, query(2, 'ns1.small.test')); $a = said(uanswer($u)); check($a eq '2:0', '... over UDP too', $a);
-my %n; my $end = now() + 120; for (0 .. 109) { my $secs = $_ > 90 || now() > $end ? 1 + $T : $end - now(); $n{($_ & 1 ? uanswer($f[$_], $secs) : answers($f[$_], 1, $secs)) ? 'done' : 'dropped'}++ }
+my %n; my $end = now() + 5 + 12 * $T; for (0 .. 109) { my $secs = $end - now(); $secs = 0.05 if $secs < 0.05; $n{($_ & 1 ? uanswer($f[$_], $secs) : answers($f[$_], 1, $secs)) ? 'done' : 'dropped'}++ }
 open my $l, '<', "$w/karidns.log" or die; my $drops = grep { /mid\.test\/IN': update failed: too many DNS UPDATEs queued \(dropped\)/ } <$l>;
-check(($n{done} || 0) >= 100 && ($n{dropped} || 0) >= 5 && $n{done} + $n{dropped} == 110 && $drops > 0, "110 updates at once: $n{done} done, @{[$n{dropped} || 0]} dropped, $drops lines in the log", "done @{[$n{done} || 0]}, dropped @{[$n{dropped} || 0]}, $drops lines");
+$o = `$ctl stats 2>&1`; my ($cd) = $o =~ /^karidns_updates_total\{result="dropped"\} (\d+)$/m; my ($cw) = $o =~ /^karidns_updates_waiting (\d+)$/m; my $j = `$ctl stats -f json 2>&1`;
+check(defined $cd && $cd == ($n{dropped} || 0) + 2 && $cw == 0 && $j =~ /"updates":\{"waiting":0,"running":0,"done":\d+,"dropped":$cd,"expired":0\}/, "karictl stats counts them: $cd", 'dropped ' . ($cd // 'none') . ', waiting ' . ($cw // 'none'));
+check(($n{done} || 0) >= 20 && $n{done} <= 40 && $n{done} + ($n{dropped} || 0) == 110 && $drops > 0, "110 updates at once: $n{done} done, @{[$n{dropped} || 0]} dropped, $drops lines in the log", "done @{[$n{done} || 0]}, dropped @{[$n{dropped} || 0]}, $drops lines");
 
 @f = fill('big.test', 60);                  # (they wait while the server is stopped)
 exit($fails != 0);

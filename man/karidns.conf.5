@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-25" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-26" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -749,6 +749,18 @@ clients. The plain list of a database zone (its settings text) has no \fBkey\fR
 or \fB!key\fR elements: a key is named by its bare name, and a negated key
 cannot be written there (an entry that begins with \fB!\fR and is not an address
 is ignored).
+.TP 8
+\fBupdate\-quota <n>;\fR
+\fIDefault:\fR \fB100\fR
+.br
+\fIDescription:\fR How many Dynamic Updates over UDP and TCP may wait or be done
+at the same time (BIND 9.20). One more is dropped without an answer, logged as
+\fBupdating zone 'z/IN': update failed: too many DNS UPDATEs queued (dropped)\fR
+and counted in \fBkaridns_updates_total{result="dropped"}\fR of \fBkarictl
+stats\fR. Only updates that have passed \fBallow\-update\fR or
+\fBupdate\-policy\fR count. \fB0\fR is no limit in BIND; here it is 1000, as is
+every larger number. A \fBreconfig\fR sets it for the updates that come after
+it.
 .TP 8
 \fBallow\-notify { <acl>; ... };\fR
 \fIDefault:\fR the zone's primaries only
@@ -8670,8 +8682,17 @@ NOTIFY options).
 \fIDescription:\fR Enables Dynamic Update (RFC 2136) for matching clients or
 TSIG keys; replaces the \fBview\fR and \fBoptions\fR statements. The list is
 evaluated in BIND's order (first match decides) unless \fBupdate\-acl\-match\fR
-is written. Updates are kept in memory only. An update sent to a secondary zone
-is answered with REFUSED (EDE 18) whether or not the client matches
+is written. Updates are kept in memory only. An update makes the whole next
+version of its zone, which takes a second and more for some hundred thousand
+records; it is done by a thread of its own, so queries do not wait for it. The
+updates of a zone are done one after the other, in the order in which they came;
+up to 4 zones, but no more than there are \fBworker\-threads\fR, are updated at
+the same time. An update that waits is checked again when its turn comes, with
+the configuration that is in force then; the time of its signature is compared
+with the time at which it came. One that has waited for two minutes is answered
+with SERVFAIL and is not done. What a client sends behind an update on the same
+TCP connection is answered after it. An update sent to a secondary zone is
+answered with REFUSED (EDE 18) whether or not the client matches
 \fBallow\-update\fR: KariDNS does not forward updates to the primary (RFC 2136
 \[u00A7]6); a warning is printed at load time. Processing follows RFC 2136
 \[u00A7]3: an update whose zone section does not name a zone of the client's

@@ -1022,6 +1022,14 @@ static void prom_server(const karidns_status_t *st, const karidns_stats_total_t 
     printf("karidns_store_fill_blocked %d\n", st->store_fill == KARIDNS_FILL_BLOCKED ? 1 : 0);
     prom_family("karidns_store_fill_since_seconds", "gauge", "Since when the first fill is not on disk (unix time), 0 when it is.");
     printf("karidns_store_fill_since_seconds %lld\n", (long long)st->store_fill_since);
+    prom_family("karidns_updates_waiting", "gauge", "Dynamic updates over UDP and TCP that wait for their turn.");
+    printf("karidns_updates_waiting %u\n", st->updates_waiting);
+    prom_family("karidns_updates_running", "gauge", "Dynamic updates over UDP and TCP that are being done now.");
+    printf("karidns_updates_running %u\n", st->updates_running);
+    prom_family("karidns_updates_total", "counter", "Dynamic updates over UDP and TCP that had passed allow-update or update-policy (done: whatever the answer; dropped: past update-quota; expired: waited for two minutes, SERVFAIL).");
+    printf("karidns_updates_total{result=\"done\"} %llu\n", ULL(st->updates_done));
+    printf("karidns_updates_total{result=\"dropped\"} %llu\n", ULL(st->updates_dropped));
+    printf("karidns_updates_total{result=\"expired\"} %llu\n", ULL(st->updates_expired));
     prom_family("karidns_queries_total", "counter", "Queries answered for a zone, by transport (queries no zone answered are in karidns_unzoned_responses_total).");
     printf("karidns_queries_total{proto=\"udp\"} %llu\n", ULL(t->queries_total - t->tcp_queries));
     printf("karidns_queries_total{proto=\"tcp\"} %llu\n", ULL(t->tcp_queries) - dot);
@@ -1112,6 +1120,8 @@ static void json_server(const karidns_status_t *st, const karidns_stats_total_t 
            st->db_state == KARIDNS_DB_STATE_STARTING ? "starting" : st->db_state == KARIDNS_DB_STATE_READY ? "ready" : "none", (long long)st->db_state_ms,
            ULL(st->db_zones_unread), ULL(st->db_start_dropped));
     printf(",\"store_fill\":\"%s\",\"store_fill_since\":%lld", store_fill_name(st->store_fill), (long long)st->store_fill_since);
+    printf(",\"updates\":{\"waiting\":%u,\"running\":%u,\"done\":%llu,\"dropped\":%llu,\"expired\":%llu}", st->updates_waiting, st->updates_running, ULL(st->updates_done), ULL(st->updates_dropped),
+           ULL(st->updates_expired));
     const unsigned long long dot = tls_queries(tls, ntls, t);
     printf(",\"queries\":{\"udp\":%llu,\"tcp\":%llu", ULL(t->queries_total - t->tcp_queries), ULL(t->tcp_queries) - dot);
     if (ntls > 0) printf(",\"dot\":%llu", dot);

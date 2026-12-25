@@ -8,12 +8,13 @@
 #include "dns_server_internal.h"
 
 /* 0.8: dynamic updates out of the threads that answer queries.  An UPDATE builds the whole next version of its zone (a second for some hundred thousand records), and nobody may wait for that but
- * its own client.  The thread that read it runs every check (update_elsewhere(), dns_dynamic_update.h); one that may be done gets a place here, and a thread of this queue (kd-upd) checks it
+ * its own client.  The thread that read it runs every check (update_who(), dns_dynamic_update.h); one that may be done gets a place here, and a thread of this queue (kd-upd) checks it
  * again with the configuration in force, does it, and gives the answer back.
  * - The updates of a zone are done in the order they came, one at a time; those of different zones beside each other, one on each thread.
- * - A fixed number of places, nothing is allocated for an update (hard rule 1).  When all are taken the update is dropped, counted and logged, as BIND 9.20 does past its update-quota.
+ * - Fixed places, nothing is allocated for an update (hard rule 1).  options { update-quota } says how many updates may wait or run; one more is dropped, counted and logged, as by BIND 9.20.  0 is
+ *   no limit there, and here the number of places, as any larger number is.
  * - One that has waited UPDATE_QUEUE_WAIT_MS for its turn is not done (SERVFAIL): its client gave up long ago. */
-#define UPDATE_PLACES 100
+#define UPDATE_PLACES 1000                 /* (5 MB of address space; memory is touched as far as places were in use) */
 #define UPDATE_UDP_MAX BUFFER_SIZE         /* the longest datagram that is read */
 #define UPDATE_QUEUE_WAIT_MS 120000
 
@@ -46,14 +47,20 @@ struct update_place {
 
 /* n threads (1 to UPDATE_THREADS_MAX), once, at the start of the Backend.  false: no memory or no thread */
 bool update_queue_start(int n);
-/* A place for an UPDATE of the zone qname that has passed the checks, to be filled in and queued by the same thread.  NULL: all are taken, the update is dropped (counted and logged) */
+/* A place for an UPDATE of the zone qname that has passed the checks, to be filled in and queued by the same thread, which is in a read section.  NULL: the quota is used up, the update is dropped
+ * (counted and logged) */
 update_place_t *update_place(const char *qname, const char *client_ip, int client_port);
 /* The place, and what it points to, is not the caller's any more */
 void update_queue(update_place_t *p);
 
+typedef struct {
+  uint32_t waiting, running;
+  uint64_t done, dropped, expired;         /* since the start: done (whatever the RCODE), dropped past the quota, waited too long */
+} update_queue_stats_t;
+void update_queue_stats(update_queue_stats_t *s);
+
 #ifdef KARIDNS_UNIT_TEST
 void update_queue_stop(void);              /* what waits is done first; the threads are gone and the queue is as before its start */
-uint64_t update_queue_dropped(void);
 #endif
 
 #endif /* DNS_UPDATE_QUEUE_H */

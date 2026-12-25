@@ -3195,6 +3195,7 @@ static void test_control_restricted_keys(void) {
         assert(kst.dnstap_link == KARIDNS_DNSTAP_LINK_OFF);   /* 0.7: no dnstap block here */
         assert(kst.db_state == KARIDNS_DB_STATE_NONE && kst.db_state_ms == 0 && kst.db_zones_unread == 0 && kst.db_start_dropped == 0);   /* 0.8 K6: no database block, no ingest thread */
         assert(kst.store_fill == KARIDNS_FILL_NONE && kst.store_fill_since == 0);   /* 0.8: no zone store */
+        assert(kst.updates_waiting == 0 && kst.updates_running == 0 && kst.updates_done == 0 && kst.updates_dropped == 0 && kst.updates_expired == 0);
         klog_set_debug_level(0);
     }
 

@@ -4233,17 +4233,11 @@ STATIC_TEST void udp_update_answer(update_place_t *p, uint8_t *full, int len, bo
   udp_late_send(p->udp_fd, full, p->udp_frame, p->udp_f, p->udp_w);
 }
 
-/* 0.8: an UPDATE over UDP.  One that may be done gets a place in the queue, with a copy of the datagram: UDP_UPDATE_TAKEN, also when all places are taken (it is dropped then, counted and logged).
- * Else the length of the answer, which udp_one() sends as any other */
-#define UDP_UPDATE_TAKEN (-100)
-static __attribute__((noinline)) int udp_update(udp_pass_t *w, const udp_ipc_t *ipc, const uint8_t *req, size_t len, uint8_t *res, const char *qname, uint16_t qtype, const char *client_ip,
-                                                int client_port, bool has_edns, bool dnssec_ok, const rate_limit_config_t **rrl_cfg, zone_db_snapshot_t *snap, const query_route_t *route) {
-  update_elsewhere(true);
-  const int res_len = process_dns_query_cap_routed(req, len, res, UDP_DEFAULT_MAX_RES_LEN, UDP_IPC_BUFFER_SIZE - sizeof(udp_ipc_t), qname, qtype, client_ip, &(*w->cc), false, rrl_cfg, snap, route);
-  update_elsewhere(false);
-  if (!update_passed()) return res_len;
+/* 0.8: an UPDATE over UDP that may be done: a place in the queue, with a copy of the datagram.  When all places are taken it is dropped (counted and logged there) */
+static __attribute__((noinline)) void udp_update(const udp_pass_t *w, const udp_ipc_t *ipc, const uint8_t *req, size_t len, const char *qname, const char *client_ip, int client_port, bool has_edns,
+                                                 bool dnssec_ok) {
   update_place_t *const u = len <= sizeof(u->udp_msg) ? update_place(qname, client_ip, client_port) : NULL;      /* (never larger: UPDATE_UDP_MAX is what a router reads) */
-  if (!u) return UDP_UPDATE_TAKEN;
+  if (!u) return;
   memcpy(u->udp_msg, req, len);
   u->msg = u->udp_msg;
   u->len = len;
@@ -4263,7 +4257,6 @@ static __attribute__((noinline)) int udp_update(udp_pass_t *w, const udp_ipc_t *
   u->dnssec_ok = dnssec_ok;
   u->answer = udp_update_answer;
   update_queue(u);
-  return UDP_UPDATE_TAKEN;
 }
 
 /* One request of the UDP loop of the worker, from the question to the answer in the batch of datagrams to send (or the park table: a zone that
@@ -4504,9 +4497,6 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
               res_len = process_dns_not_ready_routed(req_buf, payload_received, res_buf, UDP_DEFAULT_MAX_RES_LEN,
                                                      UDP_IPC_BUFFER_SIZE - sizeof(udp_ipc_t), qname,
                                                      qtype, client_ip, &(*w->cc), false, &rrl_cfg, snap, &route, &pel, false);
-            } else if (__builtin_expect(((flags >> 3) & 0x0F) == 5, 0)) {
-              res_len = udp_update(w, ipc_msg, req_buf, (size_t)payload_received, res_buf, qname, qtype, client_ip, client_port, has_edns, dnssec_ok, &rrl_cfg, snap, &route);
-              if (res_len == UDP_UPDATE_TAKEN) return;
             } else {
               res_len = process_dns_query_cap_routed(req_buf, payload_received, res_buf, UDP_DEFAULT_MAX_RES_LEN,
                                                      UDP_IPC_BUFFER_SIZE - sizeof(udp_ipc_t), qname,
@@ -4596,6 +4586,8 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
                 w->n_tx = 0;
                 rcu_reader_enter(ctx);                /* (the rest of the batch goes on in a section) */
               }
+            } else if (res_len == DNS_UPDATE_PASSED) {
+              udp_update(w, ipc_msg, req_buf, (size_t)payload_received, qname, client_ip, client_port, has_edns, dnssec_ok);
             } else {
               if (rlog_enabled) {
                 submit_response_log(LOG_ACT_DROP_MALFORMED, client_ip, client_port, "<malformed>", 
@@ -5542,6 +5534,7 @@ void *worker_thread_func(void *arg) {
   /* udp-receive backend (B3 phase 2): this worker's own UDP sockets, one per listen address (receive only: the Backend limited them before the threads
    * started).  A socket that is not watched would keep its share of the clients unanswered: the start fails instead (X-33) */
   const int be_reply_fd = g_be_udp_count > 0 && g_num_frontend_routers > 0 ? g_ipc_fds[be_udp_reply_router(w, g_num_frontend_routers)][w][1] : -1;
+  update_who(UPDATE_HANDED_OVER);              /* (0.8: dns_update_queue.h) */
   t_reply_seq_on = true;                       /* (0.7 depth-bounded admission: this thread's reply frames are numbered, ipc_reply_flush()) */
   t_ipcw_worker = w;                           /* (the per-worker drop counters, ipcw_add()) */
   for (int a = 0; a < g_be_udp_count; a++) {

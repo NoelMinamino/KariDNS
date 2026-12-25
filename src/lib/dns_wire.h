@@ -151,6 +151,9 @@ typedef struct {
     int32_t store_fill;
     int32_t store_fill_pad;                                 /* (no implicit padding: 0) */
     int64_t store_fill_since;
+    /* 0.8: dynamic updates over UDP and TCP (dns_update_queue.h): now, and since the start.  Appended (32 bytes) */
+    uint32_t updates_waiting, updates_running;
+    uint64_t updates_done, updates_dropped, updates_expired;
 } karidns_status_t;
 
 /* tls.down_why of `karictl tlsstats` (0.8 A3): why karidns-tls ended last.  The numbers stay as they are */

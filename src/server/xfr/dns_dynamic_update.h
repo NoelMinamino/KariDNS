@@ -19,12 +19,17 @@ int handle_dynamic_update(const uint8_t *req, size_t req_len,
                           const char *client_ip,
                           const char *matched_key_name);
 
-/* 0.8: the calling thread changes no zone while this is on.  An UPDATE that has passed every check there (TSIG, zone, allow-query, allow-update or update-policy) is answered SERVFAIL, and
- * update_passed() says so once: the caller sees to it that another thread does it, where all is checked again (dns_update_queue.h; DNS over TLS: dns_tls_msg.c).  An UPDATE builds the whole
- * next version of its zone, and the threads that answer queries have others who wait for them.  update_not_here(): on for good */
-void update_elsewhere(bool on);
-void update_not_here(void);
-bool update_is_not_here(void);
+/* 0.8: who does an UPDATE that has passed every check (TSIG, zone, allow-query, allow-update or update-policy).  It builds the whole next version of its zone, and the threads that answer queries
+ * have others who wait for them; another thread does it then, and checks it all again.  A setting of the calling thread:
+ * UPDATE_HERE         this thread (the threads of dns_update_queue.h, and every thread that does not say otherwise)
+ * UPDATE_HANDED_OVER  the workers: process_dns_query*() returns DNS_UPDATE_PASSED, nothing is written
+ * UPDATE_REFUSED      it is answered SERVFAIL, and update_passed() says so once: the thread of DNS over TLS (dns_tls_msg.c), and an update that has waited too long for its turn */
+typedef enum { UPDATE_HERE = 0, UPDATE_HANDED_OVER, UPDATE_REFUSED } update_who_t;
+void update_who(update_who_t who);
+#define DNS_UPDATE_PASSED (-4)             /* (beside DNS_NR_DROP, dns_query_engine.h) */
+static inline void update_not_here(void) { update_who(UPDATE_REFUSED); }
+bool update_is_not_here(void);             /* not UPDATE_HERE */
+bool update_is_handed_over(void);
 bool update_passed(void);
 
 #endif /* DNS_DYNAMIC_UPDATE_H */

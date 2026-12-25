@@ -729,26 +729,9 @@ static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t
                                              qname, qtype, peer->client_ip,
                                              cc, true, NULL, snap, &route, &pel, false);
     } else {
-      const bool update = !is_tls && __builtin_expect(((msg[2] >> 3) & 0x0F) == 5, 0);
-      if (update) update_elsewhere(true);
       res_len = process_dns_query_cap_routed(msg, msg_len, res_buf, 65535, 0,
                                              qname, qtype, peer->client_ip,
                                              cc, true, NULL, snap, &route);
-      if (update) {
-        update_elsewhere(false);
-        if (update_passed()) {             /* 0.8: it may be done, but not by a worker */
-          rcu_reader_exit(ctx);
-          update_place_t *const u = update_place(qname, peer->client_ip, client_port);
-          if (!u) return MSG_DROPPED;
-          u->msg = msg;
-          u->len = msg_len;
-          u->peer = peer;
-          u->has_edns = has_edns;
-          u->dnssec_ok = dnssec_ok;
-          task->update = u;
-          return MSG_UPDATE;
-        }
-      }
     }
     if (is_tls) edns_resp_transport(false, false);
     if (is_tls && res_len > 0 && ((msg[2] >> 3) & 0x0F) == 5 && update_passed()) {      /* 0.8 A3: an UPDATE that may be done, but not by this thread (dns_dynamic_update.h) */
@@ -775,6 +758,17 @@ static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t
                           res_buf[3] & 0x0F, has_edns, dnssec_ok);
       write_dnstap_event(ctx, 2 /*AUTH_RESPONSE*/, res_buf, res_len, &peer->client_addr, peer->client_len,
                          peer->has_server_addr ? &peer->server_addr : NULL, peer->has_server_addr, tap_proto);
+    } else if (!is_tls && res_len == DNS_UPDATE_PASSED) {      /* 0.8: it may be done, but not by a worker */
+      update_place_t *const u = update_place(qname, peer->client_ip, client_port);
+      rcu_reader_exit(ctx);
+      if (!u) return MSG_DROPPED;
+      u->msg = msg;
+      u->len = msg_len;
+      u->peer = peer;
+      u->has_edns = has_edns;
+      u->dnssec_ok = dnssec_ok;
+      task->update = u;
+      return MSG_UPDATE;
     } else {
       submit_unanswered_log(res_len, peer->client_ip, client_port, qname, qclass, qtype, has_edns, dnssec_ok);
     }

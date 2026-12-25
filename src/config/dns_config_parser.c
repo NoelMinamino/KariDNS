@@ -4825,7 +4825,7 @@ static int parse_xfr_option(token_ctx_t *ctx, const char *what, const char *key,
   return 0;
 }
 
-/* options { transfers-in; transfers-out; transfers-per-ns; serial-query-rate; notify-rate; startup-notify-rate; }: one unsigned
+/* options { transfers-in; transfers-out; transfers-per-ns; serial-query-rate; notify-rate; startup-notify-rate; update-quota; }: one unsigned
  * number (BIND: uint32).  1 = taken, 0 = not one of these, -1 = error.  The rates are raised to 1 when 0 (xfr_rate_clamp()). */
 static int parse_options_xfr_limit(token_ctx_t *ctx, server_config_t *config, const char *key) {
   struct { const char *name; uint32_t *v; bool *set; } t[] = {
@@ -4835,6 +4835,7 @@ static int parse_options_xfr_limit(token_ctx_t *ctx, server_config_t *config, co
     {"serial-query-rate", &config->serial_query_rate, &config->serial_query_rate_set},
     {"notify-rate", &config->notify_rate, &config->notify_rate_set},
     {"startup-notify-rate", &config->startup_notify_rate, &config->startup_notify_rate_set},
+    {"update-quota", &config->update_quota, &config->update_quota_set},
   };
   for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
     if (strcmp(t[i].name, key) != 0) continue;
@@ -4869,6 +4870,7 @@ uint32_t xfr_cfg_limit(const server_config_t *cfg, int which) {
     case XL_TRANSFERS_OUT: return cfg && cfg->transfers_out_set ? cfg->transfers_out : XFR_TRANSFERS_OUT_DEFAULT;
     case XL_TRANSFERS_PER_NS: return cfg && cfg->transfers_per_ns_set ? cfg->transfers_per_ns : XFR_TRANSFERS_PER_NS_DEFAULT;
     case XL_SERIAL_QUERY_RATE: return xfr_rate_clamp(cfg && cfg->serial_query_rate_set ? cfg->serial_query_rate : XFR_RATE_DEFAULT);
+    case XL_UPDATE_QUOTA: return cfg && cfg->update_quota_set ? cfg->update_quota : UPDATE_QUOTA_DEFAULT;
     case XL_NOTIFY_RATE: return xfr_rate_clamp(cfg && cfg->notify_rate_set ? cfg->notify_rate : XFR_RATE_DEFAULT);
     default: return xfr_rate_clamp(cfg && cfg->startup_notify_rate_set ? cfg->startup_notify_rate : XFR_RATE_DEFAULT);
   }
@@ -5473,7 +5475,7 @@ static const char *const k_bind_quiet_options[] = {
   "validate-except", "zero-no-soa-ttl-cache",
   /* limits, sockets and statistics of BIND's own making */
   "automatic-interface-scan", "http-listener-clients", "http-port", "http-streams-per-connection", "https-port", "interface-interval", "reuseport",
-  "tcp-clients", "tcp-listen-queue", "update-quota", "zone-statistics",
+  "tcp-clients", "tcp-listen-queue", "zone-statistics",
   /* how messages and files are written: the data are the same */
   "journal", "masterfile-style", "max-ixfr-ratio", "max-journal-size", "message-compression", "min-transfer-rate-in", "preferred-glue",
   "transfer-format", "transfer-message-size",
@@ -10076,7 +10078,7 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
           }
         } else if (strcmp(key, "transfers-in") == 0 || strcmp(key, "transfers-out") == 0 || strcmp(key, "transfers-per-ns") == 0 ||
                    strcmp(key, "serial-query-rate") == 0 || strcmp(key, "notify-rate") == 0 ||
-                   strcmp(key, "startup-notify-rate") == 0) {
+                   strcmp(key, "startup-notify-rate") == 0 || strcmp(key, "update-quota") == 0) {
           if (parse_options_xfr_limit(ctx, config, key) < 0) {
             free(key);
             return -1;

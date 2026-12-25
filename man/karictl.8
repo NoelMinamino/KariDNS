@@ -1,4 +1,4 @@
-.TH KARICTL 8 "2026-12-25" "KariDNS" "KariDNS Manual"
+.TH KARICTL 8 "2026-12-26" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karictl.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karictl \- Remote Control and Management Utility for KariDNS
@@ -549,14 +549,18 @@ while the checkpoint that ends it cannot be written: an alert) and
 \fBkaridns_store_fill_since_seconds\fR (since when, unix time; 0 when it is on
 disk); in JSON \fBstore_fill\fR (\fBnone\fR: no store, \fBon\-disk\fR,
 \fBrunning\fR, \fBending\fR or \fBblocked\fR) and
-\fBstore_fill_since\fR. \fBkaridns_db_start_dropped_total\fR is the sum of
-counters that several threads write: a read that races the end of the start may
-differ by a few queries from the number the end line \fB[DB] starting
-ended ...\fR and the later reads give, which are fixed. The queries and replies
-that were lost between the routers and the workers (\fBipcstats\fR below) are in
-the server part too:
-\fBkaridns_ipc_events_total{event="router.worker.dropped_full"}\fR and the other
-events of \fBipcstats\fR (the name without the \fBipc.\fR prefix;
+\fBstore_fill_since\fR. Dynamic updates over UDP and TCP (0.8): the gauges
+\fBkaridns_updates_waiting\fR and \fBkaridns_updates_running\fR, and the counter
+\fBkaridns_updates_total\fR with \fBresult\fR \fBdone\fR (whatever the answer),
+\fBdropped\fR (past \fBupdate\-quota\fR) or \fBexpired\fR (waited for two
+minutes, answered with SERVFAIL); in JSON
+\fBupdates\fR. \fBkaridns_db_start_dropped_total\fR is the sum of counters that
+several threads write: a read that races the end of the start may differ by a
+few queries from the number the end line \fB[DB] starting ended ...\fR and the
+later reads give, which are fixed. The queries and replies that were lost
+between the routers and the workers (\fBipcstats\fR below) are in the server
+part too: \fBkaridns_ipc_events_total{event="router.worker.dropped_full"}\fR and
+the other events of \fBipcstats\fR (the name without the \fBipc.\fR prefix;
 \fBrouter.worker.spilled\fR is not a loss), in JSON \fBipc\fR
 \fB{"router.worker.spilled":N, ...}\fR. They are left out when the server does
 not know \fBipcstats\fR. Queries that no zone answered (REFUSED for a name

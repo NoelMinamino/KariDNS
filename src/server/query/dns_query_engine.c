@@ -4789,6 +4789,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     } else if (qe_update_query_acl_denies(cfg, zone_cfg_any, view->name, client_ip, db_entry->domain)) {
       add_ede(&edns, send_ede, 18, "Query refused due to access control");   /* (allow-query, before allow-update / update-policy) */
     } else if (auth) {
+      if (update_is_handed_over()) return DNS_UPDATE_PASSED;
       if (!update_is_not_here()) qe_log_update_decision(client_ip, db_entry->domain, tkey ? tkey->name : NULL, true, cfg, zone_cfg_any, view->name);
       rcode = handle_dynamic_update(req, req_len, db_entry, client_ip, tkey ? tkey->name : "<none>");
     } else {

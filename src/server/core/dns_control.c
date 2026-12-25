@@ -26,6 +26,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include "dns_thread_name.h"
+#include "dns_update_queue.h"
 #include <sched.h>
 #ifdef __FreeBSD__
 #include <sys/param.h>
@@ -2239,6 +2240,15 @@ void *control_thread_func(void *arg) {
                 st.db_start_dropped = si.dropped;
               }
               store_status_fill(&st.store_fill, &st.store_fill_since);                 /* 0.8: is the first fill on disk? */
+              {
+                update_queue_stats_t us;
+                update_queue_stats(&us);
+                st.updates_waiting = us.waiting;
+                st.updates_running = us.running;
+                st.updates_done = us.done;
+                st.updates_dropped = us.dropped;
+                st.updates_expired = us.expired;
+              }
               snprintf(st.version, sizeof(st.version), "%s", KARIDNS_VERSION);
               snprintf(st.hostname, sizeof(st.hostname), "%s", g_host_status_info.un.nodename);
               snprintf(st.os_name, sizeof(st.os_name), "%s", g_host_status_info.un.sysname);

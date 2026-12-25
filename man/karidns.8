@@ -1,4 +1,4 @@
-.TH KARIDNS 8 "2026-12-25" "KariDNS" "KariDNS Manual"
+.TH KARIDNS 8 "2026-12-26" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns \- Authoritative DNS Server Daemon for FreeBSD
@@ -231,8 +231,9 @@ published image into a builder (\fBthaw_zone_arena\fR, using \fBrealloc\fR),
 applies the update, freezes a new image and publishes it as a new version (the
 old version is freed after the RCU grace period), and computes an IXFR diff
 (\fBcompute_ixfr_diff\fR, using \fBmalloc\fR) so that secondaries can be
-notified incrementally. This path is synchronous with the query but is
-inherently a write path, not the hot read path.
+notified incrementally. It is done by a thread of its own, not by a worker
+(\fBupdate\-quota\fR); the update waits in a fixed place, or in the buffer of
+its TCP connection, and nothing is allocated for that.
 .IP \(bu 2
 \fBtype forward\fR and \fBtype program\fR zones: the query is copied to the heap
 and handed to a separate pool of I/O threads through a queue protected by a

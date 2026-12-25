@@ -2,8 +2,8 @@
  * The queue of the dynamic updates (dns_update_queue.c) without the server: the query engine, the logs and the answers are the test's, so that it says when an update begins and ends.
  *
  *  1. The updates of a zone are done one at a time in the order they came, whatever way its name is written; those of other zones go past them, as many at once as there are threads.
- *  2. With all places taken an update is dropped, counted and logged; a place that is free again is given out again.
- *  3. One that waited 120 s for its turn is not done: the engine is asked for the refusal (update_elsewhere()), and only for this one.
+ *  2. Past update-quota an update is dropped, counted and logged; a place that is free again is given out again; a quota of 0 and one of more than there are places; one that is made smaller.
+ *  3. One that waited 120 s for its turn is not done: the engine is asked for the refusal (UPDATE_REFUSED), and only for this one.
  *  4. The signature is held against the time of arrival, the client is the one of the message, and the connection stays open when tcp-connection-reuse says so or nothing is answered yet.
  *  5. What waits when the queue is stopped is done.  A start without memory fails.
  *  6. Many threads that queue at once (test_update_queue-tsan).
@@ -52,7 +52,7 @@ _Atomic int g_worker_count;
 static _Thread_local bool t_elsewhere, t_passed;
 static _Thread_local time_t t_at;
 static _Thread_local int t_port;
-void update_elsewhere(bool on) { t_elsewhere = on; }
+void update_who(update_who_t who) { t_elsewhere = who == UPDATE_REFUSED; }
 bool update_passed(void) { const bool p = t_passed; t_passed = false; return p; }
 void tsig_received_at(time_t when) { t_at = when; }
 void query_set_client_addr(const void *sa) { t_port = ntohs(((const struct sockaddr_in *)sa)->sin_port); }
@@ -68,6 +68,16 @@ bool parse_query_question_fast(const uint8_t *buf, size_t len, char *qname, size
   return true;
 }
 server_config_t *acquire_config_snapshot(void) { return &g_cfg; }
+static uint32_t g_quota = 100;
+uint32_t xfr_cfg_limit(const server_config_t *cfg, int which) {
+  CHECK(cfg == &g_cfg && which == XL_UPDATE_QUOTA);
+  return g_quota;
+}
+static update_queue_stats_t stats(void) {
+  update_queue_stats_t s;
+  update_queue_stats(&s);
+  return s;
+}
 zone_db_snapshot_t *acquire_zone_snapshot(void) { return NULL; }
 void submit_response_log(log_action_t action, const char *client_ip, int client_port, const char *qname, uint16_t qclass, uint16_t qtype, uint8_t rcode, bool has_edns, bool dnssec_ok) {
   CHECK(action == LOG_ACT_SENT && strcmp(client_ip, "192.0.2.1") == 0 && client_port == t_port && qname[0] && qclass == 1 && qtype == 6 && (rcode == 0 || rcode == 2) && has_edns && !dnssec_ok);
@@ -146,6 +156,7 @@ static void answer(update_place_t *p, uint8_t *full, int len, bool keep) {
   CHECK(((uintptr_t)full & 63) == 0 && p->udp_frame == (p->udp ? 1234 : 0));
   const uint8_t *const res = full + sizeof(udp_ipc_t);
   const unsigned n = (unsigned)p->msg[0] << 8 | p->msg[1];
+  CHECK(t_at == 0 && !t_elsewhere);        /* (nothing of this update is left for the next one) */
   CHECK(len <= 0 || (len == (int)p->len && res[0] == p->msg[0] && res[1] == p->msg[1]));
   pthread_mutex_lock(&g_lock);
   g_keep[n] = keep;
@@ -259,25 +270,53 @@ static void test_order(void) {
 static void test_full(void) {
   begin(1, true);
   const int logged = atomic_load(&g_logged);
-  const uint64_t dropped = update_queue_dropped();
-  for (unsigned i = 0; i < UPDATE_PLACES; i++) put(i, 'a');
+  const update_queue_stats_t s0 = stats();
+  const uint64_t dropped = s0.dropped;
+  CHECK(s0.waiting == 0 && s0.running == 0);
+  for (unsigned i = 0; i < 100; i++) put(i, 'a');
   CHECK(!place(200, 'b') && !place(201, 'b'));
-  CHECK(update_queue_dropped() == dropped + 2 && atomic_load(&g_logged) == logged + 2);
+  CHECK(stats().dropped == dropped + 2 && atomic_load(&g_logged) == logged + 2);
   CHECK(strcmp(g_log, "updating zone 'b.test/IN': update failed: too many DNS UPDATEs queued (dropped)") == 0);
   go(1);
   AWAIT(g_ndone == 1 && g_nbegun == 2);    /* the thread has the next one: the place of the first is free */
+  update_queue_stats_t s = stats();
+  CHECK(s.waiting == 98 && s.running == 1 && s.done == s0.done + 1);
   put(202, 'b');
   CHECK(!place(203, 'b'));
-  go(UPDATE_PLACES);
-  AWAIT(g_ndone == UPDATE_PLACES + 1);
-  for (unsigned i = 0; i < UPDATE_PLACES; i++) CHECK(g_done[i] == i);
-  CHECK(g_done[UPDATE_PLACES] == 202 && update_queue_dropped() == dropped + 3);
+  go(100);
+  AWAIT(g_ndone == 101);
+  for (unsigned i = 0; i < 100; i++) CHECK(g_done[i] == i);
+  CHECK(g_done[100] == 202);
   update_queue_stop();
+  s = stats();
+  CHECK(s.waiting == 0 && s.running == 0 && s.done == s0.done + 101 && s.dropped == dropped + 3 && s.expired == s0.expired);
+
+  /* a quota of 0 (no limit in BIND) and one of more than there are places are the number of places; one that is made smaller holds from the next update on */
+  for (int r = 0; r < 2; r++) {
+    g_quota = r ? UINT32_MAX : 0;
+    begin(1, true);
+    for (unsigned i = 0; i < UPDATE_PLACES; i++) put(i, 'a');
+    CHECK(!place(2000, 'b'));
+    g_quota = 3;
+    AWAIT(g_nbegun == 1);
+    go(UPDATE_PLACES - 3);
+    AWAIT(g_ndone == UPDATE_PLACES - 3 && g_nbegun == UPDATE_PLACES - 2);
+    CHECK(!place(2001, 'b'));
+    go(1);
+    AWAIT(g_ndone == UPDATE_PLACES - 2 && g_nbegun == UPDATE_PLACES - 1);
+    put(2002, 'b');
+    CHECK(!place(2003, 'b'));
+    go(3);
+    AWAIT(g_ndone == UPDATE_PLACES + 1);
+    update_queue_stop();
+  }
+  g_quota = 100;
 }
 
 static void test_late(void) {
   begin(1, true);
   const int logged = atomic_load(&g_logged);
+  const update_queue_stats_t s0 = stats();
   put(1, 'a');
   AWAIT(g_nbegun == 1);
   update_place_t *const late = place(2, 'a'), *const just = place(3, 'a');
@@ -294,6 +333,7 @@ static void test_late(void) {
   CHECK(!g_elsewhere_at[1] && !g_elsewhere_at[3] && g_len[3] == 0);
   CHECK(atomic_load(&g_logged) == logged + 1 && strcmp(g_log, "updating zone 'a.test/IN': update failed: it waited too long for its turn (SERVFAIL)") == 0);
   update_queue_stop();
+  CHECK(stats().expired == s0.expired + 1 && stats().done == s0.done + 2);
 }
 
 static void test_answer(void) {

@@ -3,7 +3,6 @@
 
 #include <netinet/in.h>
 #include <pthread.h>
-#include <stdatomic.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,7 +23,10 @@ _Static_assert(ASYNC_IO_POOL_SIZE + UPDATE_THREADS_MAX <= MAX_ASYNC_IO_RCU_WORKE
 static struct {
   pthread_mutex_t lock;
   pthread_cond_t cond;
-  update_place_t *free, *wait;             /* oldest first */
+  update_place_t *free, *wait;             /* those that were in use before; those that wait, oldest first */
+  uint32_t fresh;                          /* the places from here on were never in use */
+  uint32_t used, nrun;                     /* places in use; updates that are being done */
+  uint64_t done, dropped, expired;
   uint32_t zone[UPDATE_THREADS_MAX];       /* what thread i works on */
   bool busy[UPDATE_THREADS_MAX];
   int threads;
@@ -33,15 +35,21 @@ static struct {
   update_place_t place[UPDATE_PLACES];
   pthread_t tid[UPDATE_THREADS_MAX];
 } g_uq = {.lock = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER};
-static _Atomic uint64_t g_uq_dropped;
 
 update_place_t *update_place(const char *qname, const char *client_ip, int client_port) {
+  const uint32_t quota = xfr_cfg_limit(acquire_config_snapshot(), XL_UPDATE_QUOTA);
+  update_place_t *p = NULL;
   pthread_mutex_lock(&g_uq.lock);
-  update_place_t *const p = g_uq.free;
-  if (p) g_uq.free = p->next;
+  if (g_uq.used < (quota == 0 || quota > UPDATE_PLACES ? UPDATE_PLACES : quota)) {
+    g_uq.used++;
+    p = g_uq.free;
+    if (p) g_uq.free = p->next;
+    else p = &g_uq.place[g_uq.fresh++];
+  } else {
+    g_uq.dropped++;
+  }
   pthread_mutex_unlock(&g_uq.lock);
   if (!p) {
-    atomic_fetch_add_explicit(&g_uq_dropped, 1, memory_order_relaxed);
     char zn[DNS_NAME_TEXT_SIZE];
     logev_name_text(qname, zn, sizeof(zn));
     logev_post(LOGC_UPDATE, LOG_LVL_WARNING, client_ip, client_port, "updating zone '%s/IN': update failed: too many DNS UPDATEs queued (dropped)", zn);
@@ -90,12 +98,12 @@ static int update_run(update_place_t *p, uint8_t *full, compress_ctx_t *cc, bool
   query_set_client_addr(&peer->client_addr);
   query_set_local_addr(peer->has_server_addr ? &peer->server_addr : NULL);
   tsig_received_at(p->at);
-  if (late) update_elsewhere(true);        /* (the answer that says that it was not done, signed as any other) */
+  if (late) update_who(UPDATE_REFUSED);        /* (the answer that says that it was not done, signed as any other) */
   const int len = process_dns_query_cap(p->msg, p->len, res, p->udp ? UDP_DEFAULT_MAX_RES_LEN : UDP_IPC_PAYLOAD_MAX, p->udp ? UDP_IPC_PAYLOAD_MAX : 0, qname, qtype, peer->client_ip, cc, !p->udp,
                                         p->udp ? &rrl_cfg : NULL, acquire_zone_snapshot());
   const int port = query_client_port();
   if (late) {
-    update_elsewhere(false);
+    update_who(UPDATE_HERE);
     if (update_passed()) {
       char zn[DNS_NAME_TEXT_SIZE];
       logev_name_text(qname, zn, sizeof(zn));
@@ -120,12 +128,13 @@ static void *update_thread(void *arg) {
   for (;;) {
     update_place_t *const p = update_next();
     if (!p) {
-      if (!g_uq.running && !g_uq.wait) break;
+      if (!g_uq.running) break;            /* (what still waits is of a zone that a thread works on: that one does it) */
       pthread_cond_wait(&g_uq.cond, &g_uq.lock);
       continue;
     }
     g_uq.zone[me] = p->zone;
     g_uq.busy[me] = true;
+    g_uq.nrun++;
     pthread_mutex_unlock(&g_uq.lock);
 
     const bool late = dns_mono_ms() - p->since_ms >= UPDATE_QUEUE_WAIT_MS;
@@ -144,8 +153,11 @@ static void *update_thread(void *arg) {
     g_uq.busy[me] = false;                 /* (this thread looks for the next one itself: nobody has to be woken for the zone that is free now) */
     p->next = g_uq.free;
     g_uq.free = p;
+    g_uq.used--;
+    g_uq.nrun--;
+    if (late) g_uq.expired++;
+    else g_uq.done++;
   }
-  pthread_cond_broadcast(&g_uq.cond);
   pthread_mutex_unlock(&g_uq.lock);
   return NULL;
 }
@@ -156,20 +168,19 @@ bool update_queue_start(int n) {
   if (!g_uq.res) return false;
   for (int i = 0; i < g_uq.threads; i++)
     if (!async_ev_ring_make(ASYNC_IO_POOL_SIZE + i)) return false;
-  g_uq.free = NULL;
-  for (int i = UPDATE_PLACES; i-- > 0;) {
-    g_uq.place[i].next = g_uq.free;
-    g_uq.free = &g_uq.place[i];
-  }
   g_uq.running = true;
   for (int i = 0; i < g_uq.threads; i++)
     if (pthread_create(&g_uq.tid[i], NULL, update_thread, (void *)(uintptr_t)i) != 0) return false;      /* (the Backend does not start) */
   return true;
 }
 
-#ifdef KARIDNS_UNIT_TEST
-uint64_t update_queue_dropped(void) { return atomic_load_explicit(&g_uq_dropped, memory_order_relaxed); }
+void update_queue_stats(update_queue_stats_t *s) {
+  pthread_mutex_lock(&g_uq.lock);
+  *s = (update_queue_stats_t){g_uq.used - g_uq.nrun, g_uq.nrun, g_uq.done, g_uq.dropped, g_uq.expired};
+  pthread_mutex_unlock(&g_uq.lock);
+}
 
+#ifdef KARIDNS_UNIT_TEST
 void update_queue_stop(void) {
   pthread_mutex_lock(&g_uq.lock);
   g_uq.running = false;
@@ -179,5 +190,6 @@ void update_queue_stop(void) {
   free(g_uq.res);
   g_uq.res = NULL;
   g_uq.free = NULL;
+  g_uq.fresh = 0;
 }
 #endif
