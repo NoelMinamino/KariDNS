@@ -3404,8 +3404,9 @@ static void *hot_thread(void *arg) {
   return NULL;
 }
 
+static pthread_mutex_t G_hot_mu = PTHREAD_MUTEX_INITIALIZER;      /* hot_ids, hot_n, hthr, hot_nstarted, hthr_started: the start against the stop */
 /* The background attach of hot.list (read at the start by db_store_start()); the server calls it when it is ready to serve (the privileges are dropped), a test when it wants it. */
-void db_store_hot_start(void) {
+static void hot_start_locked(void) {
   if (!G.hot_ids || G.hot_n == 0 || G.hthr_started || !atomic_load(&G.attach_on)) return;
   int n = G.nathr * 3 / 4;
   if (n > HOT_THREADS_MAX) n = HOT_THREADS_MAX;
@@ -3439,6 +3440,12 @@ void db_store_hot_start(void) {
   if (atomic_fetch_sub(&G.hot_live, 1) != 1) return;
   if (started > 0) hot_finish();                              /* (every thread has ended already) */
   else atomic_store(&G.hot_state, DBS_HOT_NONE);
+}
+/* (a stop can come while the server starts: the control thread's db_store_stop() waits here for the threads that are being made and joins them, and after it none is made) */
+void db_store_hot_start(void) {
+  pthread_mutex_lock(&G_hot_mu);
+  hot_start_locked();
+  pthread_mutex_unlock(&G_hot_mu);
 }
 
 /* ------------------------------------------------------------------------------------------------------------- */
@@ -5912,14 +5919,16 @@ void db_store_stop(void) {
    * fill goes back to its last bulk checkpoint; run_db_store_test 2026-11-25: a stop of 10.1 s and an empty store at the next start).  Said when the stop takes a second or more) */
   const int64_t t0 = dns_mono_ns();
   xfr_store_stop();                                           /* 0.7 (secondary store 10): the restore thread first */
+  pthread_mutex_lock(&G_hot_mu);
   atomic_store(&G.hstop, true);                               /* 0.7 fix 8: the background attach of hot.list ends first */
   for (int i = 0; G.hthr_started && i < G.hot_nstarted; i++) pthread_join(G.hthr[i], NULL);
-  att_prep_stop(true);                                        /* 0.7 M4: no growth of the attach table is started from here on */
   G.hthr_started = false;
   G.hot_nstarted = 0;
   free(G.hot_ids);
   G.hot_ids = NULL;
   G.hot_n = 0;
+  pthread_mutex_unlock(&G_hot_mu);
+  att_prep_stop(true);                                        /* 0.7 M4: no growth of the attach table is started from here on */
   atomic_store(&G.attach_on, false);
   atomic_store(&G.astop, true);
 #if defined(__FreeBSD__)
