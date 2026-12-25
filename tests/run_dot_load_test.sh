@@ -305,9 +305,25 @@ worst=$(sed -n 's/.*"latency_s":.*"max":\([0-9.]*\).*/\1/p' "$W/large.json" | aw
 [ "$each" -lt 40 ] && skip "an update takes $each ms here: too short to say anything about the queries beside it" || {
     [ $((worst * 2)) -lt "$each" ] && pass "the slowest query over TLS meanwhile: $worst ms" || fail "a query over TLS took $worst ms while an update of $each ms ran"; }
 clean "updates of a large zone"
-# (200 at a time: more than the threads, so the estimate of the wait decides about them)
-l0=$(late); "$DNSQPS" @127.0.0.1 -p "$P" -d "$W/qf" -c 1 -T 1 -q 200 -N 1000 -t 3 -j > "$W/fwd.json" 2>&1; l1=$(late)
-[ "$l1" = "$l0" ] && [ "$(json lost "$W/fwd.json")" = 0 ] && pass "after them no query for a forward zone is dropped as late" || fail "after the updates $((l1 - l0)) queries for a forward zone were dropped as late: $(tail -c 300 "$W/fwd.json")"
+# 200 at a time: more than the threads, so the estimate of the wait decides about them.  A host that stands still for a third of a second makes it jump, and the next queries are dropped although they
+# could be served: that says nothing about the updates.  A probe sent straight to the forwarder meanwhile shows such a pause; then all of it is done again, the updates too, once
+forwards() {
+    l0=$(late); "$DNSQPS" @127.0.0.1 -p "$F" -d "$W/qf" -c 1 -T 1 -Q 200 -l 4 -t 3 -j > "$W/probe.json" 2>/dev/null & PROBE=$!; BG="$BG $PROBE"
+    "$DNSQPS" @127.0.0.1 -p "$P" -d "$W/qf" -c 1 -T 1 -q 200 -N 1000 -t 3 -j > "$W/fwd.json" 2>&1; l1=$(late); wait "$PROBE"
+    pause=$(sed -n 's/.*"latency_s":.*"max":\([0-9.]*\).*/\1/p' "$W/probe.json" | awk '{ printf "%d", $1 * 1000 }')
+    [ "$l1" = "$l0" ] && [ "$(json lost "$W/fwd.json")" = 0 ]
+}
+again=""
+if ! forwards && [ "${pause:-0}" -ge 100 ]; then
+    again=" (the second time: the first time $((l1 - l0)) were, and the forwarder itself stood still for $pause ms)"
+    n=0; ok=0; while [ $n -lt 5 ]; do
+        n=$((n + 1))
+        "$DAG" @127.0.0.1 -p "$T" large.test +tls +nohexdump +time=60 +tries=1 -y "hmac-sha256:k1:$SECRET" --update-add "again$n.large.test 300 IN A 192.0.2.$n" 2>/dev/null | grep -q 'status: NOERROR' && ok=$((ok + 1))
+    done
+    [ $ok = 5 ] || fail "the second time $ok of 5 updates were done"
+    forwards
+fi
+[ "$l1" = "$l0" ] && [ "$(json lost "$W/fwd.json")" = 0 ] && pass "after them no query for a forward zone is dropped as late$again" || fail "after the updates $((l1 - l0)) queries for a forward zone were dropped as late$again, longest pause of the forwarder ${pause:-?} ms: $(tail -c 300 "$W/fwd.json")"
 stop
 kill "$FWD" 2>/dev/null; wait "$FWD" 2>/dev/null
 

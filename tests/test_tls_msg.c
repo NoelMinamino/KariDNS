@@ -42,6 +42,8 @@
 extern _Atomic bool g_privilege_drop_complete;
 
 static int g_checks, g_fails;
+/* A helper that cannot go on says where and why: an exit by signal 6 alone tells nobody */
+#define DIE() do { const int e_ = errno; fflush(stdout); fprintf(stderr, "test_tls_msg: %s:%d gives up: %s\n", __func__, __LINE__, strerror(e_)); abort(); } while (0)
 #define CHECK(c) do { g_checks++; if (!(c)) { g_fails++; printf("  [FAIL] %s:%d: %s\n", __func__, __LINE__, #c); } } while (0)
 
 static int64_t ms_now(void) {
@@ -86,7 +88,7 @@ static tls_shm_t g_shm;
 
 static void dgram_pair(int p[2]) {
   const int sz = 200000;
-  if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, p) != 0) abort();
+  if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, p) != 0) DIE();
   for (int i = 0; i < 2; i++) {
     setsockopt(p[i], SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz));
     setsockopt(p[i], SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz));
@@ -115,19 +117,19 @@ static void proxy_start_as(uint32_t epoch, int how) {
   memset(p, 0, sizeof(*p));
   p->epoch = epoch;
   const int m = memfd_create("test link", MFD_CLOEXEC);
-  if (m < 0 || ftruncate(m, (off_t)sizeof(*p->mem)) != 0) abort();
+  if (m < 0 || ftruncate(m, (off_t)sizeof(*p->mem)) != 0) DIE();
   p->mem = mmap(NULL, sizeof(*p->mem), PROT_READ | PROT_WRITE, MAP_SHARED, m, 0);
   p->bell_b = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
   p->bell_t = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
   dgram_pair(p->chan);
   p->chunk = malloc(TLS_POOL_CHUNKS * sizeof(tls_chunk_t));
-  if (p->mem == MAP_FAILED || p->bell_b < 0 || p->bell_t < 0 || !p->chunk) abort();
+  if (p->mem == MAP_FAILED || p->bell_b < 0 || p->bell_t < 0 || !p->chunk) DIE();
   for (unsigned i = 0; i < CLIENTS; i++) p->sock[i] = -1;
   tls_front_init(&p->f, p->mem, p->conn, CLIENTS, 3, p->chunk, TLS_POOL_CHUNKS, 30000, &g_shm);
   const tls_ctl_msg_t msg = { how == LINK_NONE ? 1 : TLS_CTL_MAGIC, TLS_CTL_LINK, epoch, 0 };
   int fds[TLS_LINK_FDS];
   struct rlimit lim, none;
-  if (getrlimit(RLIMIT_NOFILE, &lim) != 0) abort();
+  if (getrlimit(RLIMIT_NOFILE, &lim) != 0) DIE();
   none = lim;
   none.rlim_cur = 3;
   const int said = logged("(tls.link.lost)");
@@ -180,12 +182,22 @@ static void pump(void) {
 }
 #define PUMP_UNTIL(cond, ms) ({ const int64_t end_ = ms_now() + (ms); bool ok_; while (pump(), !(ok_ = (cond)) && ms_now() < end_) usleep(500); ok_; })
 
-static int dial_port(uint16_t port) {
+/* -1: refused (nobody listens there any more) */
+static int dial_if(uint16_t port) {
   const int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
   const struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
   const struct timeval tv = { 10, 0 };
   setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-  if (fd < 0 || connect(fd, (const struct sockaddr *)&a, sizeof(a)) != 0) abort();
+  if (fd < 0) DIE();
+  if (connect(fd, (const struct sockaddr *)&a, sizeof(a)) == 0) return fd;
+  if (errno != ECONNREFUSED && errno != ECONNRESET) DIE();
+  close(fd);
+  errno = ECONNREFUSED;
+  return -1;
+}
+static int dial_port(uint16_t port) {
+  const int fd = dial_if(port);
+  if (fd < 0) DIE();
   return fd;
 }
 
@@ -314,7 +326,7 @@ static server_config_t *load(const char *extra) {
            " zone \"fw.test\" { type forward; forwarders { 192.0.2.53; }; };\n};\n",
            g_dir, extra, g_dir, g_dir);
   server_config_t *const c = calloc(1, sizeof(*c));
-  if (!c || parse_named_conf_ext(t, NULL, c) != 0) abort();
+  if (!c || parse_named_conf_ext(t, NULL, c) != 0) DIE();
   return c;
 }
 
@@ -322,7 +334,7 @@ static void zone_file(const char *name, const char *more) {
   char p[300];
   snprintf(p, sizeof(p), "%s/%s", g_dir, name);
   FILE *const f = fopen(p, "w");
-  if (!f) abort();
+  if (!f) DIE();
   fprintf(f, "$TTL 300\n@ IN SOA ns h 1 7200 3600 1209600 300\n@ IN NS ns\nns IN A 192.0.2.1\nwww IN A 192.0.2.80\n%s", more);
   fclose(f);
 }
@@ -341,25 +353,25 @@ static void server_start(void) {
   zone_db_snapshot_t *const s = acquire_retained_zone_snapshot();
   g_el = zdir_find_exact(snapshot_find_view(s, "default"), "park.test.");
   release_zone_snapshot(s);
-  if (!g_el) abort();
+  if (!g_el) DIE();
   g_entry = zdir_entry(g_el);
 
   int p[2];
   dgram_pair(p);
   g_ctl = p[0];
   g_tls_ctl_fd = p[1];
-  if (pipe2(p, O_CLOEXEC | O_NONBLOCK) != 0) abort();
+  if (pipe2(p, O_CLOEXEC | O_NONBLOCK) != 0) DIE();
   g_req = p[0];
   g_tls_req_fd = p[1];
   const int l = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
   struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
   socklen_t sl = sizeof(a);
-  if (l < 0 || bind(l, (struct sockaddr *)&a, sl) != 0 || listen(l, 1024) != 0 || getsockname(l, (struct sockaddr *)&a, &sl) != 0) abort();
+  if (l < 0 || bind(l, (struct sockaddr *)&a, sl) != 0 || listen(l, 1024) != 0 || getsockname(l, (struct sockaddr *)&a, &sl) != 0) DIE();
   g_port = ntohs(a.sin_port);
   g_tls_listen_fd[0] = l;
   const int l2 = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
   a.sin_port = 0;
-  if (l2 < 0 || bind(l2, (struct sockaddr *)&a, sl) != 0 || listen(l2, 1024) != 0 || getsockname(l2, (struct sockaddr *)&a, &sl) != 0) abort();
+  if (l2 < 0 || bind(l2, (struct sockaddr *)&a, sl) != 0 || listen(l2, 1024) != 0 || getsockname(l2, (struct sockaddr *)&a, &sl) != 0) DIE();
   g_port2 = ntohs(a.sin_port);
   g_tls_listen_fd[1] = l2;
   g_tls_max_clients = CLIENTS;
@@ -369,7 +381,7 @@ static void server_start(void) {
   close(g_kq);
   g_ctx.thread_id = 0;
   const int b0 = atomic_load(&g_bound_workers), f0 = atomic_load(&g_worker_start_failures);
-  if (pthread_create(&g_th, NULL, tls_thread_func, &g_ctx) != 0) abort();
+  if (pthread_create(&g_th, NULL, tls_thread_func, &g_ctx) != 0) DIE();
   CHECK(WAIT_FOR(atomic_load(&g_bound_workers) == b0 + 1, 10000) && atomic_load(&g_worker_start_failures) == f0);
   atomic_store(&g_privilege_drop_complete, true);
 }
@@ -399,7 +411,7 @@ static void test_listener_later(void) {
   struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
   socklen_t sl = sizeof(a);
   const int l = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-  if (l < 0 || bind(l, (struct sockaddr *)&a, sl) != 0 || listen(l, 1024) != 0 || getsockname(l, (struct sockaddr *)&a, &sl) != 0) abort();
+  if (l < 0 || bind(l, (struct sockaddr *)&a, sl) != 0 || listen(l, 1024) != 0 || getsockname(l, (struct sockaddr *)&a, &sl) != 0) DIE();
   const tls_ctl_msg_t m = { TLS_CTL_MAGIC, TLS_CTL_LISTENER, 2, 0 };
   tls_req_msg_t r;
   uint8_t q[600], b[65535];
@@ -1098,12 +1110,12 @@ static void test_lost(void) {
   pthread_mutex_lock(&g_log_mu);
   g_lines = 0;
   pthread_mutex_unlock(&g_log_mu);
-  if (dup2(g_tls_req_fd, g_kq) != g_kq) abort();      /* (a descriptor that is no kqueue) */
+  if (dup2(g_tls_req_fd, g_kq) != g_kq) DIE();      /* (a descriptor that is no kqueue) */
   void *r;
-  const int c = dial();
+  const int c = dial_if(g_port);           /* (refused when the thread has given up already: it can wake by itself, and its ten tries take 10 ms) */
   tls_bell(&g_p.mem->b_wait.v, TLS_WANT_DATA, &g_p.mem->t_rings, g_p.bell_b);
   CHECK(pthread_join(g_th, &r) == 0 && logged("2 [Backend] (proc.thread-lost) the thread for DNS over TLS gave up after 10 failures") == 1 && g_tls_listen_fd[0] == -1);
-  close(c);
+  if (c >= 0) close(c);
   close(fd);
   proxy_end(false);
 }
