@@ -1762,10 +1762,36 @@ where that matters (for example \fBmax\-src\-conn\fR of pf(4)).
 the server up to milliseconds of CPU time. BIND does all of them. Here new
 handshakes together get at most \fBtls\-handshake\-share\fR of one CPU, 25 % by
 default, because without a limit a flood takes a whole CPU, and a server that
-has none to spare loses plain DNS (\fBnice\fR does not help): with
-\fBunlimited\fR a third of the UDP queries were lost on 2 CPUs at 70 % of what
-they can answer, and up to a quarter on 4 CPUs at 760,000 queries/s.
+has none to spare loses plain DNS (\fBnice\fR does not help). Measured with a
+flood of full handshakes from one address, on 2 CPUs that 310,000 UDP queries/s
+and 10,000 queries/s on open DoT connections keep almost busy:
 .RS 2
+.PP
+.TS
+lb lbw(14) lbw(15) lbw(15)
+l lw(14) lw(15) lw(15).
+\&\fBtls\-handshake\-share\fR	T{
+UDP queries lost
+T}	T{
+A new client from another address waits
+T}	T{
+One from the address of the flood waits (mean, longest)
+T}
+_
+\&\fBunlimited\fR	\&32 %	\&0.09 s	\&0.09 s, 0.2 s
+\&\fB25%\fR	\&10.5 %	\&0.003 s	\&0.7 s, 0.7 s
+\&\fB10%\fR	\&3.9 %	\&0.005 s	\&1.7 s, 1.9 s
+\&\fB5%\fR	\&less than 1 %	\&0.008 s	\&1.5 s, 4.7 s
+.TE
+.PP
+Without the queries on open DoT connections these CPUs had enough to spare, and
+nothing was lost with \fB25%\fR.
+.IP \(bu 2
+\fBWhat to do.\fR Give the server a CPU more than plain DNS and DoT need at
+their peak: then a flood takes nothing from them. Where that cannot be, and
+plain DNS counts most, write \fB10%\fR. And limit the connections of each source
+in the firewall (\fBmax\-src\-conn\-rate\fR and \fBmax\-src\-conn\fR in
+pf.conf(5)).
 .IP \(bu 2
 It is a share of time and not a number of handshakes, so it fits every key and
 host. Resumed sessions and client certificates count as what they cost. Time
@@ -1780,9 +1806,16 @@ so one address cannot keep the others waiting.
 A client waits as long as the time for the handshake allows (10 s, see above),
 and holds one of \fBtls\-clients\fR meanwhile. When a flood holds all of them,
 new clients are closed at once, honest ones too, and places come free more
-slowly than without the limit: for that limit the connections of each source in
-the firewall (\fBmax\-src\-conn\-rate\fR and \fBmax\-src\-conn\fR in
-pf.conf(5)).
+slowly than without the limit: against that only the firewall helps.
+.IP \(bu 2
+Connections that never begin TLS cost little and are not in the share: 5,000 of
+them a second took about 0.12 of a CPU.
+.IP \(bu 2
+A crowd of honest clients waits as well, for example after a restart: 1,000 at
+once are done after some 3 s where a handshake takes 0.8 ms of CPU time. Where
+it takes more than 2.5 ms (a slow CPU, an RSA key; 13 ms when 200 come, the
+default of \fBtls\-clients\fR), the last of them are not done within the 10 s
+and have to connect again: raise the share there if so many can come.
 .IP \(bu 2
 \fBtls.handshakes_delayed\fR counts the clients that had to wait,
 \fBtls.handshake_cpu_ms\fR the CPU time of all handshakes, and the log says at
