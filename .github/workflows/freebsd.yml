@@ -469,7 +469,7 @@ jobs:
             sh tests/ci_portrange.sh   # the ephemeral ports above every test port (CI flake row 85: a client that connects to itself)
 
             echo "::group::📦 [Setup] Install test dependencies (perl5, sqlite3 for karidns-dbloader and its tests)"
-            sh .github/scripts/pkg-install.sh perl5
+            sh .github/scripts/pkg-install.sh perl5 p5-IO-Socket-SSL   # p5-IO-Socket-SSL: parts D to G of tests/run_xot_test.sh, and parts of tests/run_dot_test.sh
             sh .github/scripts/pkg-install.sh sqlite3
             echo "::endgroup::"
 
