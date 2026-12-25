@@ -212,11 +212,12 @@ test('a zone that is signed already: key dnskey, export, sign, check, import; th
 
 test('what karidns-signzone says in a run that succeeds goes into warnings (the log) and the notice (last_warning)', async () => {
   const said = 'karidns-signzone: warning: zone example.test: cryptokeys row 1: line 4 ("Activate:"): syntax error';
-  const s = setup(SQLITE_CONF, { keys: [row(KSK, 257), row(ZSK, 256)], stderr: { signed: `${said}\n\nkaridns-signzone: warning: second\u0007 line\n` } });
+  const advice = 'karidns-signzone: warning: opt-out: RFC 9276 recommends it only for very large, sparsely signed zones';
+  const s = setup(SQLITE_CONF, { keys: [row(KSK, 257), row(ZSK, 256)], stderr: { signed: `${said}\n\n${advice}\nkaridns-signzone: warning: second\u0007 line\n` } });
   try {
     const out = await signZone(s.ctx, JOB);
     assert.equal(out.status, 'signed');
-    assert.deepEqual(out.warnings, [said, 'karidns-signzone: warning: second? line']);
+    assert.deepEqual(out.warnings, [said, advice, 'karidns-signzone: warning: second? line']);
     assert.equal(out.notice, `${said}; karidns-signzone: warning: second? line`);
   } finally { s.done(); }
 });
