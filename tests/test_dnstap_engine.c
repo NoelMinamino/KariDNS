@@ -202,6 +202,17 @@ static void test_dnstap_build_message(void) {
 
     out_len = dnstap_build_message(&meta_v6_r, dummy_wire, sizeof(dummy_wire), out_buf, sizeof(out_buf));
     assert(out_len > 0);
+    /* 0.8 A3: DNS over TLS is SocketProtocol DOT (3), the same frame otherwise */
+    {
+        dnstap_event_meta_t dot = meta_v6_r;
+        uint8_t dot_buf[sizeof(out_buf)];
+        dot.protocol = DNSTAP_PROTO_DOT;
+        assert(dnstap_build_message(&dot, dummy_wire, sizeof(dummy_wire), dot_buf, sizeof(dot_buf)) == out_len);
+        size_t diff = 0, at = 0;
+        for (size_t i = 0; i < out_len; i++)
+            if (dot_buf[i] != out_buf[i]) diff++, at = i;
+        assert(diff == 1 && at > 0 && out_buf[at - 1] == 0x18 && out_buf[at] == 2 && dot_buf[at] == 3);
+    }
 
     // Test IPv4 server addr with port 0 and non-zero
     dnstap_event_meta_t meta_v4_srv;

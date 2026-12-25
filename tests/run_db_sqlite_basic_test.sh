@@ -34,7 +34,7 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_dbbasic.XXXXXX") || exit 1
 chmod 755 "$T"
 SRV=""
 cleanup() {
-    [ -n "$SRV" ] && kill -TERM "$SRV" 2>/dev/null
+    [ -n "$SRV" ] && { kill -TERM "$SRV"; kill -CONT "$SRV"; } 2>/dev/null
     # wait for the manager (it stops its children first; a sanitizer build is slow): a KILL too early orphans them
     i=0; while [ -n "$SRV" ] && [ $i -lt "$KARI_STOP_WAIT_TENTHS" ] && kill -0 "$SRV" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
     [ -n "$SRV" ] && kill -KILL "$SRV" 2>/dev/null
@@ -170,9 +170,12 @@ dbst nothere.test | grep -q "not in the database registry" && pass "dbstatus of 
 # ================================================================ kill -9 of the loader
 echo "== loader killed"
 P1=$LP
+kill -STOP "$SRV"          # the manager starts the loader again after 1 s, and a busy host may need longer to look: it waits until the loader has been seen as down
 kill -9 "$P1"
 [ "$(ans www.db1.test A)" = "192.0.2.10" ] && pass "DB zones keep answering while the loader is down" || fail "no answer without the loader"
-dbst | grep -q "^loader: not connected since" && pass "dbstatus: loader down" || fail "dbstatus does not show the loader down"
+i=0; while kari_poll i 100 10; do OUT=$(dbst); printf '%s\n' "$OUT" | grep -q "^loader: not connected since" && break; sleep 0.1; i=$((i + 1)); done
+printf '%s\n' "$OUT" | grep -q "^loader: not connected since" && pass "dbstatus: loader down" || { fail "dbstatus does not show the loader down"; printf '%s\n' "$OUT" | head -5 | sed 's/^/         /'; }
+kill -CONT "$SRV"
 if kari_wait_log "$T/srv.log" "\[DB\] batch 1 complete" 20 2; then pass "the restarted loader delivered a batch"; else fail "no batch from the restarted loader"; fi
 grep -q "loader asked for the inventory: sent $NZ zone(s)" "$T/srv.log" && pass "the Backend's inventory listed the $NZ zones" || { fail "inventory line"; grep "inventory" "$T/srv.log" | sed 's/^/         /'; }
 P2=$(loader_pid)

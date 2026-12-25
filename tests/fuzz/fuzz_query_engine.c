@@ -22,6 +22,7 @@
 #include "dns_catalog_zone.h"
 #include "dns_dnstap.h"
 #include "dns_edns_ecs.h"
+#include "dns_edns_resp.h"
 #include "dns_dynamic_update.h"
 #include "dns_axfr_ixfr.h"
 #include "dns_server_internal.h"
@@ -243,6 +244,55 @@ static void init_rich_fuzz_engine(void) {
     g_fuzz_qe_initialized = true;
 }
 
+/* 0.8 A3, M5 of the first review: an answer over TLS to a request with the Padding option (RFC 7830, RFC 8467 4.1).  It keeps to the limit, parses to its last octet, has the
+ * OPT last, or the TSIG RR behind it (RFC 8945 5.1), the Padding option at the end of the OPT, zeros in it, and a multiple of 468 octets; or it is as long as the limit lets
+ * it be (a TSIG RR is reckoned with the largest MAC while the room is checked). */
+static void check_padded(const uint8_t *r, size_t len, size_t cap) {
+    assert(len <= cap);
+    size_t off = 12, opt = 0, opt_len = 0;
+    const unsigned qd = (unsigned)(r[4] << 8 | r[5]);
+    const unsigned rr = (unsigned)(r[6] << 8 | r[7]) + (unsigned)(r[8] << 8 | r[9]) + (unsigned)(r[10] << 8 | r[11]);
+    unsigned opt_at = 0;
+    uint16_t last = 0;
+    for (unsigned i = 0; i < qd; i++) {
+        assert(skip_wire_name(r, len, off, &off) == 0 && len - off >= 4);
+        off += 4;
+    }
+    for (unsigned i = 0; i < rr; i++) {
+        assert(skip_wire_name(r, len, off, &off) == 0 && len - off >= 10);
+        last = (uint16_t)(r[off] << 8 | r[off + 1]);
+        const size_t rdlen = (size_t)(r[off + 8] << 8 | r[off + 9]);
+        off += 10;
+        assert(rdlen <= len - off);
+        if (last == 41) {
+            assert(opt == 0);
+            opt = off;
+            opt_len = rdlen;
+            opt_at = i;
+        }
+        off += rdlen;
+    }
+    assert(off == len);
+    if (opt == 0) return;                                   /* (an answer without EDNS has nothing to pad) */
+    assert(opt_at + 1 == rr || (opt_at + 2 == rr && last == 250));
+    size_t o = opt, pad = 0, pad_len = 0;
+    while (o < opt + opt_len) {
+        assert(opt + opt_len - o >= 4);
+        const unsigned code = (unsigned)(r[o] << 8 | r[o + 1]);
+        const size_t n = (size_t)(r[o + 2] << 8 | r[o + 3]);
+        assert(n <= opt + opt_len - o - 4);
+        assert(pad == 0);                                   /* nothing behind the padding */
+        if (code == 12) {
+            pad = o + 4;
+            pad_len = n;
+        }
+        o += 4 + n;
+    }
+    for (size_t i = 0; i < pad_len; i++) assert(r[pad + i] == 0);
+    const size_t slack = last == 250 ? 64 : 0;              /* EVP_MAX_MD_SIZE */
+    assert((pad != 0 && len % EDNS_PAD_BLOCK == 0) || len + 4 + slack >= cap);
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (size < 12) return 0;
     init_rich_fuzz_engine();
@@ -264,7 +314,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     compress_ctx_t comp_ctx;
     compress_ctx_init(&comp_ctx);
 
-    bool is_tcp = (data[0] & 0x01) != 0;
+    const bool tls = (data[1] & 0x10) != 0;                  /* over DNS over TLS, and the request asks for padding; the room is less than a block, or several */
+    const size_t cap = tls ? 300 + (size_t)(data[0] >> 4) * 239 : sizeof(resp_buf);
+    bool is_tcp = tls || (data[0] & 0x01) != 0;
     g_fuzz_cfg.answer_rrsig_queries = (data[1] & 0x08) != 0;   /* 0.7: an RRSIG question answered, or FORMERR */
     g_fuzz_cfg.minimal_any = (uint8_t)((data[0] >> 1) % 3);   /* 0.7: minimal-any no / hinfo / rrset */
     struct sockaddr_in local;
@@ -273,14 +325,17 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     query_set_local_addr((data[1] & 0x04) ? NULL : &local);
 
+    edns_resp_transport(tls, tls);
     int resp_len = process_dns_query(
         query_buf, query_len,
-        resp_buf, sizeof(resp_buf),
+        resp_buf, cap,
         qname, qtype,
         (data[1] & 0x02) ? "127.0.0.9" : "127.0.0.1", &comp_ctx,
         is_tcp, NULL,
         &g_fuzz_snap
     );
+    edns_resp_transport(false, false);
+    if (tls && resp_len >= 12) check_padded(resp_buf, (size_t)resp_len, cap);
 
     // Oracle invariant verification
     if (resp_len > 12) {

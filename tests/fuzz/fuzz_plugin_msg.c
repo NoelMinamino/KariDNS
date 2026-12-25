@@ -60,8 +60,36 @@ static void fuzz_log_state(const uint8_t *data, size_t size) {
     must(n == size && memcmp(g_rec, data, size) == 0);
 }
 
+/* 0.8: the input as the cells of the Backend's pipe, behind a good first cell of a record of three: whatever plug_cell_take() accepts lies in the room it was given, and
+ * the state it keeps is always one it can go on from.  The room is of the size that is used and no more, so that the sanitizer sees a byte too many */
+static void fuzz_cells(const uint8_t *data, size_t size) {
+    const size_t cap = 3 * PLUG_CELL_DATA - 7;
+    uint8_t *room = malloc(cap);
+    must(room != NULL);
+    memset(room, 0, cap);
+    plug_cell_t c;
+    size_t have = 0, total = 0;
+    const uint8_t *out = NULL;
+    plug_cell_make(&c, room, cap, 0);
+    must(plug_cell_take(&c, room, cap, &have, &total, &out) == 0 && have == PLUG_CELL_DATA && total == cap);
+    /* 12 octets of the input are the head of a cell, 4 more its data (and the magic is right unless the first octet says otherwise: it would be found late) */
+    for (; size >= 16; data += 16, size -= 16) {
+        memset(&c, data[12], sizeof(c));
+        memcpy(&c, data, 12);
+        if (data[13] & 1) c.magic = PLUG_CELL_MAGIC;
+        if (data[13] & 2) c.total = (uint32_t)cap;
+        if (data[13] & 4) c.off = (uint32_t)have;
+        const ssize_t n = plug_cell_take(&c, room, cap, &have, &total, &out);
+        must(n >= -1 && n <= (ssize_t)cap && have <= total && total <= cap && (have < total || total == 0));
+        if (n > 0) must(out == room || (out == c.data && n <= PLUG_CELL_DATA));
+        if (n < 0) must(have == 0);
+    }
+    free(room);
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     fuzz_log_state(data, size);
+    fuzz_cells(data, size);
     if (size < 8) return 0;
     int flags = (data[0] & 1 ? MSG_TRUNC : 0) | (data[0] & 2 ? MSG_CTRUNC : 0);
     int nfds = data[1] % 6;

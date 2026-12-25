@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-24" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-25" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -178,13 +178,15 @@ Settings that are fixed when the server starts (\fBport\fR, \fBlisten\-on\fR,
 \fBlisten\-on\-v6\fR, \fBuser\fR, \fBgroup\fR, \fBpid\-file\fR,
 \fBudp\-receive\-buffer\fR, \fBudp\-send\-buffer\fR, \fBtcp\-receive\-buffer\fR,
 \fBtcp\-send\-buffer\fR, \fBrouter\-threads\fR, \fBworker\-threads\fR,
-\fBudp\-receive\fR, \fBrestart\-on\-crash\fR, the \fBcontrol\-channel\fR socket
-path, \fBdnstap\fR, a log file in a directory that was not open at start-up (see
-\fBlogging\fR), and the interface snapshot that \fBlocalhost\fR /
-\fBlocalnets\fR in address match lists are evaluated against) need a restart; a
-reload (\fBSIGHUP\fR, \fBkarictl reload\fR / \fBreconfig\fR) applies everything
-else. When a reload changes one of them, the server logs a warning that names
-it, and \fBkarictl\fR shows it as \fBOK (restart needed for: ...)\fR.
+\fBudp\-receive\fR, \fBrestart\-on\-crash\fR, the addresses and ports of
+\fBlisten\-on ... tls\fR, \fBtls\-clients\fR, \fBtls\-proxy\-path\fR, the
+\fBcontrol\-channel\fR socket path, \fBdnstap\fR, a log file in a directory that
+was not open at start-up (see \fBlogging\fR), and the interface snapshot that
+\fBlocalhost\fR / \fBlocalnets\fR in address match lists are evaluated against)
+need a restart; a reload (\fBSIGHUP\fR, \fBkarictl reload\fR / \fBreconfig\fR)
+applies everything else. When a reload changes one of them, the server logs a
+warning that names it, and \fBkarictl\fR shows it as \fBOK (restart needed
+for: ...)\fR.
 .IP \(bu 2
 A reload that cannot be applied (the file cannot be read, a configuration error,
 a log file that cannot be opened) keeps the running configuration. A reload
@@ -217,6 +219,10 @@ T}
 Settings for the remote servers an address or prefix covers: the TSIG key,
 source addresses and other options of the requests to them (BIND \fBserver\fR
 statement; see \fBserver\fR). Also allowed inside \fBview\fR.
+T}
+\&\fBtls <name> { ... };\fR	T{
+A certificate, its key and the TLS settings of the \fBlisten\-on ... tls
+<name>\fR listeners (BIND syntax; see "DNS over TLS").
 T}
 T{
 \fBremote\-servers "<name>" [ port <n> ] { ... };\fR
@@ -301,18 +307,49 @@ warning, \fBkarictl\fR answers \fBOK (restart needed for: directory)\fR, and
 relative paths keep resolving against the old one until the next
 restart. \fBkaricheck conf\fR checks that it exists and is a directory.
 .TP 8
-\fBlisten\-on [ port <n> ] { <address match list>; ... };\fR and \fBlisten\-on\-v6 [ port <n> ] { ... };\fR
+\fBlisten\-on [ port <n> ] [ tls <name> ] { <address match list>; ... };\fR and \fBlisten\-on\-v6 [ port <n> ] [ tls <name> ] { ... };\fR
 \fIDefault:\fR \fB0.0.0.0\fR and \fB::\fR
 .br
 \fIDescription:\fR BIND 9.20 syntax, may be written several times: the IPv4 /
 IPv6 addresses of this host that the list allows, at the port of the
 statement. A family without a statement listens on all its addresses, as in
 BIND: write \fBlisten\-on\-v6 { none; };\fR to stay off IPv6. Only addresses the
-host has at start are listened on. See "Listening addresses". \fBtls\fR,
-\fBhttp\fR and \fBproxy\fR are configuration errors (this server has no
-DNS-over-TLS, DNS-over-HTTPS or PROXYv2 listener). DNS over TLS (DoT, RFC 7858)
-and zone transfers over TLS (XoT, RFC 9103) are not supported in 0.7; they are
-planned for 0.8.
+host has at start are listened on. See "Listening addresses". With \fBtls
+<name>\fR (0.8, behind \fBport\fR, as in BIND) it is a DNS-over-TLS listener
+(RFC 7858): see "DNS over TLS". \fBhttp\fR and \fBproxy\fR are configuration
+errors (this server has no DNS-over-HTTPS or PROXYv2 listener).
+.TP 8
+\fBtls\-port <n>;\fR
+\fIDefault:\fR \fB853\fR
+.br
+\fIDescription:\fR The port of a \fBlisten\-on ... tls\fR statement without a
+\fBport\fR (BIND). 53 is refused there.
+.TP 8
+\fBtls\-clients <n>;\fR
+\fIDefault:\fR \fB200\fR
+.br
+\fIDescription:\fR restart-only (KariDNS): how many DNS-over-TLS connections may
+be open at the same time, those in their handshake included, 1 to 1000. One more
+is closed at once and counted, and the log says so once a minute at most. They
+do not count against the 1000 connections of plain TCP. \fBkaridns\-tls\fR needs
+64 open files more than this: where the limit is lower, a warning
+(\fBtls.clients.limited\fR) says how many clients there can be.
+.TP 8
+\fBtls\-idle\-timeout <n>;\fR
+\fIDefault:\fR \fBtcp\-idle\-timeout\fR when that is written, else \fB300\fR (30
+s)
+.br
+\fIDescription:\fR KariDNS: how long a DNS-over-TLS connection may wait for the
+next query; units and limits of \fBtcp\-idle\-timeout\fR (100 ms; \fB30000ms\fR
+is milliseconds). \fBedns\-tcp\-keepalive\fR tells the client this value (RFC
+7828 \[u00A7]3.3.2). See "DNS over TLS", time limits.
+.TP 8
+\fBtls\-proxy\-path "<path>";\fR
+\fIDefault:\fR \fB/usr/local/libexec/karidns\-tls\fR
+.br
+\fIDescription:\fR restart-only (KariDNS): the program of the DNS-over-TLS
+listeners; checked as \fBloader\-path\fR is (owned by root or the starting user,
+not writable by others).
 .TP 8
 \fBblackhole { <address match list>; ... };\fR
 \fIDefault:\fR none
@@ -1446,7 +1483,8 @@ the file, as it did when the file had one port).
 .IP \(bu 2
 \fBNothing selected.\fR If the statements select no address (\fBlisten\-on {
 none; }; listen\-on\-v6 { none; };\fR, or lists that match no interface),
-\fBkaricheck conf\fR warns and \fBkaridns\fR refuses to start.
+\fBkaricheck conf\fR warns and \fBkaridns\fR refuses to start (unless a
+\fBlisten\-on ... tls\fR selects one: a server with DNS over TLS only).
 .IP \(bu 2
 \fBReload.\fR The sockets are opened once, at start-up, by the Frontend (and the
 workers, for TCP); a reload that changes the set of addresses or ports logs a
@@ -1467,6 +1505,280 @@ alone only exempts \fBaddress\fR and drops nothing (nothing else matches);
 requests received are affected: this server does not apply the list to the
 NOTIFY messages and SOA queries it sends or the transfers it starts. A \fBkey\fR
 element is an error.
+.SS DNS over TLS: tls { ... } and listen-on ... tls
+Since 0.8 the server answers over TLS (DoT, RFC 7858):
+.PP
+.RS 2
+.nf
+tls dot {
+    cert\-file "/usr/local/etc/karidns/tls/dot.crt";
+    key\-file "/usr/local/etc/karidns/tls/dot.key";
+};
+options {
+    listen\-on { any; };
+    listen\-on\-v6 { any; };
+    listen\-on tls dot { any; };
+    listen\-on\-v6 tls dot { any; };
+};
+.fi
+.RE
+.IP \(bu 2
+\fBThe listener.\fR The statement is BIND's; without \fBport\fR the port is
+\fBtls\-port\fR (853). \fBport\fR comes before \fBtls\fR. Port 53 is refused
+(RFC 7858 \[u00A7]3.1), so is \fBtls ephemeral\fR (a certificate made at every
+start, which no client can verify), and one address and port for plain DNS and
+TLS, or for two \fBtls\fR statements; \fBtls none\fR is plain DNS. A statement
+with \fBtls\fR counts as the statement of its family, as in BIND:
+\fB\fBlisten\-on tls dot { any; };\fB alone means no UDP and TCP over IPv4\fR; a
+warning says so. A server with TLS listeners only is possible, as in BIND: it
+answers nothing over UDP and plain TCP, and NOTIFY messages leave from a UDP
+socket with a port of the system's choice (or of \fBnotify\-source\fR), which
+takes answers and no queries. At most 32 addresses; \fB\-p\fR does not change
+their ports.
+.IP \(bu 2
+\fB\fBtls <name> { ... };\fB\fR (at most 16; the names \fBnone\fR and
+\fBephemeral\fR are reserved):
+.RS 2
+.TP 8
+\fBcert\-file "<file>";\fR, \fBkey\-file "<file>";\fR
+\fIDefault:\fR none
+.br
+\fIDescription:\fR PEM: the certificate with its chain behind it, and the
+private key. Both or neither; a listener needs them. A key with a passphrase
+cannot be used.
+.TP 8
+\fBca\-file "<file>";\fR
+\fIDefault:\fR none
+.br
+\fIDescription:\fR On a listener: only clients with a certificate signed by one
+of these are served (mutual TLS).
+.TP 8
+\fBprotocols { TLSv1.2; TLSv1.3; };\fR
+\fIDefault:\fR both
+.br
+\fIDescription:\fR The TLS versions, each at most once.
+.TP 8
+\fBciphers "<list>";\fR, \fBcipher\-suites "<list>";\fR
+\fIDefault:\fR OpenSSL's
+.br
+\fIDescription:\fR The cipher list of TLS 1.2 and the suites of TLS 1.3, in
+OpenSSL's syntax. See "Ciphers" below.
+.TP 8
+\fBprefer\-server\-ciphers yes|no;\fR
+\fIDefault:\fR \fBno\fR
+.br
+\fIDescription:\fR The server's order of ciphers decides.
+.TP 8
+\fBsession\-tickets yes|no;\fR
+\fIDefault:\fR \fByes\fR
+.br
+\fIDescription:\fR Session resumption (RFC 7858 \[u00A7]3.4). The keys of the
+tickets are replaced every 24 hours, and at every reload (RFC 9325 \[u00A7]3.4:
+they MUST be changed regularly); a client with an older ticket does a full
+handshake. With \fBno\fR there is no resumption at all.
+.TP 8
+\fBremote\-hostname\fR, \fBdhparam\-file\fR
+\fIDescription:\fR Taken for BIND's sake: the first is for a client and does
+nothing for a listener, the second is ignored with a warning (OpenSSL chooses
+the group of a DHE suite).
+.PP
+The groups of the key exchange are OpenSSL's defaults, as in BIND: the hybrid
+post-quantum group X25519MLKEM768 where OpenSSL has it (3.5), X25519, P-256,
+X448, P-384 and P-521. A client that offers ALPN must offer \fBdot\fR (else the
+handshake ends with \fBno_application_protocol\fR, RFC 7301 \[u00A7]3.2); one
+that offers none is served.
+.RE
+.IP \(bu 2
+\fBCiphers.\fR Without \fBciphers\fR the list is OpenSSL's default, as in BIND
+9.20. With an RSA certificate and TLS 1.2 it still takes, behind all others,
+cipher suites with RSA key transport ("static RSA", without forward secrecy),
+which RFC 9325 \[u00A7]4.1 says SHOULD NOT be negotiated. To follow the RFC
+write \fBciphers "DEFAULT:!kRSA";\fR or \fBprotocols { TLSv1.3; };\fR. An EC
+certificate has no such suites.
+.IP \(bu 2
+\fBThe start.\fR A certificate, key, CA file or cipher setting that a listener
+needs and that cannot be used stops the start, as in BIND, with the reason; so
+do \fBciphers\fR and \fBcipher\-suites\fR that OpenSSL does not take in a
+\fBtls\fR statement that nobody uses. \fBkaridns\-tls\fR itself looks at them,
+in a run of its own before the server starts, because no other process of the
+server ever reads a private key. \fBkaricheck conf\fR finds all of this before:
+it makes of every \fBtls\fR statement what \fBkaridns\-tls\fR would. (A server
+that \fBrestart\-on\-crash\fR starts again does come up; see "A listener without
+a certificate".)
+.IP \(bu 2
+\fBThe process.\fR \fBkaridns\-tls\fR is started by the manager when there is a
+TLS listener, and only then. It runs as \fBoptions { user }\fR, in capability
+mode. The manager opens the certificate and key files, so they may (and should)
+be readable by root only. When \fBkaridns\-tls\fR ends unexpectedly, the manager
+starts it again after 1 s, 2 s, 4 s ... 60 s (1 s again after 10 minutes without
+an end); UDP and TCP are not affected, connections that were open are lost, and
+new ones are closed until it runs again. One that stands still for half a minute
+is killed and started again. It runs with \fBnice\fR 10, which is no limit: a
+flood of handshakes can take a whole CPU (\fBkaridns\-tls\fR has one thread, so
+never more), and what counts for plain DNS is whether the server has that CPU to
+spare. Measured beside a flood of 500 to 1,300 handshakes a second: nothing lost
+on 8 CPUs; on 4 CPUs nothing at 400,000 UDP queries/s, 3 to 4 % at 600,000/s and
+up to a quarter at 760,000/s; \fBon 2 CPUs a third\fR at 310,000/s, which is 70
+% of what they answer without the flood; on 1 CPU nothing at 240,000/s. With
+\fBnice\fR from 0 to 20 it was the same. Give the server one CPU more than plain
+DNS needs at its peak, or limit the new connections of each source to the TLS
+port in the firewall (\fBmax\-src\-conn\-rate\fR in pf.conf(5)). It needs about
+12 MB of memory, 60 KB more for each open connection, and at most 16 MB for
+messages that wait for the clients or the server.
+.IP \(bu 2
+\fBA new certificate\fR needs no restart: replace the files and run \fBkarictl
+reload\fR or \fBkarictl reconfig\fR, or send \fBSIGHUP\fR. \fBNothing else makes
+the server read them again\fR: a certificate that was renewed on the disk is not
+served before that, so the program that renews it has to do it, for example
+(acme.sh, certbot):
+.RS 2
+.PP
+.RS 2
+.nf
+acme.sh \-\-install\-cert \-d ns1.example.com \e
+    \-\-fullchain\-file /usr/local/etc/karidns/tls/dot.crt \-\-key\-file /usr/local/etc/karidns/tls/dot.key \-\-reloadcmd "karictl reload"
+certbot renew \-\-deploy\-hook "karictl reload"
+.fi
+.RE
+.PP
+New connections get the new certificate, open ones go on. The server does not
+warn before a certificate ends (BIND does not either); \fBkaricheck conf\fR says
+when one has ended. Watch the date from outside, with what a client sees:
+\fBopenssl s_client \-connect ns1.example.com:853 </dev/null | openssl x509
+\-noout \-enddate\fR.
+.RE
+.IP \(bu 2
+\fBKeep these files on a local file system.\fR While one does not answer (a hard
+NFS mount whose server is gone), UDP and TCP go on, and so does DNS over TLS
+with the certificate in memory; \fBkarictl reload\fR says after 3 s that the
+certificates are not loaded yet. But the manager as a whole waits until the file
+system answers: meanwhile \fBkaridns\-tls\fR, \fBkaridns\-dbloader\fR and
+program plugins that end are not started again, a \fBSIGHUP\fR is not passed on,
+and stopping the server waits.
+.IP \(bu 2
+\fBA reload with a certificate that cannot be used\fR (unreadable, damaged, a
+key of another certificate or with a passphrase, a cipher setting that OpenSSL
+does not take) is logged as an error (\fBtls.cert.refused\fR) and what is in use
+stays, while \fBthe rest of the configuration is applied\fR; \fBkarictl
+reload\fR and \fBreconfig\fR then answer \fBERROR configuration applied, but the
+certificate, key or settings of 1 tls statement(s) were refused ...\fR (exit
+status 3). This is an intended difference from BIND, which refuses the whole
+reload: a zone that was added is not held back by a mistake in a
+certificate. \fBRepair it soon\fR: the certificate in use is in memory only, and
+a restart with these files is refused.
+.IP \(bu 2
+\fBWhat a reload changes.\fR The files and settings of the \fBtls\fR statements,
+which of them a listener uses, and the time limits (for new connections and, but
+for the handshake, for open ones). \fBlisten\-on ... tls\fR with another address
+or port, added or removed, \fBtls\-clients\fR and \fBtls\-proxy\-path\fR need a
+restart, as for plain listeners: the log and \fBkarictl reload\fR say so, and a
+listener that was taken out goes on with its certificate until then.
+.IP \(bu 2
+\fBAfter a crash of the server\fR (\fBrestart\-on\-crash yes;\fR) UDP and TCP
+come back whatever becomes of DNS over TLS; what refuses a first start is logged
+as critical instead. A listener whose address is not there any more, or whose
+port another program has taken, is left out (\fBtls.listener.closed\fR), and the
+server tries to open it every 10 seconds; \fBkarictl status\fR and
+\fBtlsstats\fR (\fBtls.listeners_closed\fR) say how many are missing. When there
+is no memory, descriptor or thread for DNS over TLS, the server runs without it
+until it is restarted (\fBtls.off\fR, also in \fBkarictl status\fR). An address
+of \fBlisten\-on\fR \fIwithout\fR \fBtls\fR that cannot be opened still ends the
+server, also after a crash.
+.IP \(bu 2
+\fBA listener without a certificate.\fR The certificate that \fBkaridns\-tls\fR
+had in memory is lost when it ends. If the files are no good at that moment (or
+when \fBrestart\-on\-crash\fR starts the server again), the listeners of that
+\fBtls\fR statement close every connection; plain DNS and the other listeners
+work. The log says so (\fBcritical\fR, \fBtls.cert.none\fR: \fB[TLS] the
+listener 192.0.2.1#853 has no usable certificate ...\fR), \fBkarictl status\fR
+and \fBtlsstats\fR (\fBtls.listeners_down\fR) too. The files are tried again
+every 60 s, so the listener comes back by itself after they are repaired; a
+reload does it at once.
+.IP \(bu 2
+\fBTime limits\fR, as in BIND those of TCP when they are written:
+.RS 2
+.PP
+.TS
+lbw(34) lbw(35)
+lw(34) lw(35).
+\&	\&Limit
+_
+\&the TLS handshake	T{
+10 s, or \fBtcp\-initial\-timeout\fR when that is written and shorter. (BIND:
+\fBtcp\-initial\-timeout\fR, 30 s by default. A client without a handshake holds
+one of \fBtls\-clients\fR, and an honest one needs a second at most.)
+T}
+T{
+from the handshake to the first query
+T}	T{
+\fBtcp\-initial\-timeout\fR when it is written, else the next one
+T}
+\&between queries	T{
+\fBtls\-idle\-timeout\fR; else \fBtcp\-idle\-timeout\fR when it is written; else
+30 s, the default of BIND (plain TCP has 10 s here: a new TLS connection costs
+both sides a handshake)
+T}
+T{
+a client that does not read its answers
+T}	\&30 s without progress
+\&\fBedns\-tcp\-keepalive\fR tells	T{
+\fBtls\-idle\-timeout\fR; else \fBtcp\-advertised\-timeout\fR when it is
+written; else the time between queries
+T}
+.TE
+.RE
+.IP \(bu 2
+\fBConnections.\fR A connection is kept for further queries whatever
+\fBtcp\-connection\-reuse\fR says (RFC 7858 \[u00A7]3.4), and has no longest
+life. A client may have 16 queries of a connection waiting for their answers;
+what it sends beyond that is read when one of them is answered. Answers can come
+in another order than the queries (RFC 7766
+\[u00A7]6.2.1.1). \fBtcp\-send\-buffer\fR and \fBtcp\-receive\-buffer\fR (and
+\fBtcp\-window\fR) hold for its sockets too; \fBtcp\-mss\fR and the
+\fBzone\-tcp\-*\fR settings do not. On a host with little memory write
+\fBtcp\-send\-buffer\fR, for example \fB64K\fR: without it the kernel lets the
+send buffer of each client that reads slowly grow, up to
+\fBnet.inet.tcp.sendbuf_max\fR. \fBblackhole\fR, views, ACLs, TSIG and the logs
+work with the client's address as over TCP; dnstap names the protocol \fBDOT\fR.
+.IP \(bu 2
+\fB\fBtls\-clients\fB is one number for everybody\fR, as \fBtcp\-clients\fR is
+in BIND: a single address can hold all of them until its time is over, and then
+new clients are closed at once; the log says so once a minute at most, and
+\fBtls.refused\fR counts them. UDP and plain TCP have places of their own and
+are not affected. Limit connections for each source with the packet filter where
+that matters (for example \fBmax\-src\-conn\fR of pf(4)).
+.IP \(bu 2
+\fBPadding.\fR An answer to a query with the EDNS Padding option is padded to a
+multiple of 468 octets (RFC 7830, RFC 8467), the TSIG record included. (The
+answer of a \fBtype program\fR zone is padded when the program put an OPT record
+at its end.) Other answers, and answers over UDP and plain TCP, are not. BIND's
+\fBresponse\-padding\fR is read and ignored with a warning: BIND pads only for
+the clients and with the block size that it names.
+.IP \(bu 2
+\fBDynamic updates\fR work over TLS with the same rules, answers and log lines
+as over TCP. They are done one after the other, in the order in which they came,
+beside the queries: a large zone that is being changed does not hold up the
+queries over TLS. 64 updates may wait, 4 of one connection; one more, and one
+that has waited for two minutes, is answered with SERVFAIL and was not done
+(\fBtls.updates_refused\fR).
+.IP \(bu 2
+\fBZone transfers over TLS\fR (XoT, RFC 9103) are not supported yet: an AXFR or
+IXFR on such a connection is REFUSED (EDE 21), and \fBtls\fR in \fBprimaries\fR
+or \fBalso\-notify\fR is a configuration error.
+.IP \(bu 2
+\fBWhat to look at.\fR \fBkarictl status\fR says whether \fBkaridns\-tls\fR runs
+and why it ended last; \fBkarictl stats\fR counts the queries over TLS
+(\fBkaridns_queries_total{proto="dot"}\fR; the counters of each zone and view
+have them under TCP) and the connections, handshakes and certificates
+(\fBkaridns_tls_*\fR); \fBkarictl tlsstats\fR has the same as lines. The
+messages have the category \fBnetwork\fR and start with \fB[TLS]\fR; the codes
+\fBtls.*\fR are explained in errors.md.
+.IP \(bu 2
+\fB\fBnamed\-checkconf\fB\fR takes all of this but \fBtls\-clients\fR,
+\fBtls\-idle\-timeout\fR and \fBtls\-proxy\-path\fR, which are KariDNS's own: it
+calls them unknown options, and so does \fBnamed\fR. A configuration for both
+servers leaves them out.
+.SS ANY and RRSIG queries
 .SS ANY and RRSIG queries
 KariDNS follows the changes ISC announced on 2026-11-24 for BIND 9 ("Upcoming
 changes to ANY and RRSIG query processing in BIND 9"; BIND main,
@@ -2134,7 +2446,8 @@ reported: a wildcard that exists at the closest provable encloser of a name
 error (it cannot be covered).
 .TP 8
 \fBnetwork\fR
-Socket options and buffer sizes (\fB[Network]\fR).
+Socket options and buffer sizes (\fB[Network]\fR), DNS over TLS (\fB[TLS]\fR:
+certificates, failed handshakes, the messages of \fBkaridns\-tls\fR).
 .TP 8
 \fBzoneload\fR
 Loading zone files and building zone images (\fB[Zone]\fR, \fB[ZoneLoader]\fR,
@@ -8327,7 +8640,8 @@ directives. The directives with BIND's names take a value that is out of range
 to the nearest limit, as BIND does.
 .TP 8
 \fBtcp\-receive\-buffer\fR / \fBtcp\-send\-buffer\fR
-\fIApplied to:\fR \fBSO_RCVBUF\fR / \fBSO_SNDBUF\fR of every TCP listener
+\fIApplied to:\fR \fBSO_RCVBUF\fR / \fBSO_SNDBUF\fR of every TCP listener, those
+of DNS over TLS too
 .br
 \fIWhen:\fR before \fBlisten()\fR
 .br

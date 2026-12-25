@@ -319,6 +319,9 @@ int tsig_verify_packet(const uint8_t *packet, size_t packet_len, tsig_key_t *key
                                  mac_out, mac_len_out, NULL);
 }
 
+static _Thread_local time_t t_received_at;
+void tsig_received_at(time_t when) { t_received_at = when; }
+
 int tsig_verify_packet_ex(const uint8_t *packet, size_t packet_len, tsig_key_t *key,
                           const uint8_t *prior_mac, size_t prior_mac_len,
                           const uint8_t *unsigned_intermediate_msgs, size_t unsigned_intermediate_msgs_len,
@@ -423,7 +426,7 @@ int tsig_verify_packet_ex(const uint8_t *packet, size_t packet_len, tsig_key_t *
         memcpy(mac_out, rr.mac, rr.mac_size);
     }
     if (info) info->truncated = rr.mac_size < hash_len;
-    uint64_t now = (key->fuzztime > 0) ? (uint64_t)key->fuzztime : (uint64_t)time(NULL);
+    uint64_t now = (key->fuzztime > 0) ? (uint64_t)key->fuzztime : t_received_at ? (uint64_t)t_received_at : (uint64_t)time(NULL);
     uint64_t upper = (UINT64_MAX - rr.fudge < rr.time_signed) ? UINT64_MAX : rr.time_signed + rr.fudge;
     uint64_t lower = (rr.time_signed < rr.fudge) ? 0 : rr.time_signed - rr.fudge;
     if (now > upper || now < lower) return 18; // BADTIME (RFC 8945 §5.2.3)

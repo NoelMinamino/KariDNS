@@ -74,7 +74,7 @@ static inline uint32_t park_timeout_effective(uint32_t cfg_ms) {
 #define PARK_BLK_SMALL 256           /* the payload block of an entry that fits (the two names, the ipc header and a request of about 100 bytes) */
 
 typedef enum { PARK_FREE = 0, PARK_WAIT, PARK_READY, PARK_TIMEOUT } park_state_t;
-typedef enum { PARK_UDP = 1, PARK_TCP = 2 } park_kind_t;
+typedef enum { PARK_UDP = 1, PARK_TCP = 2, PARK_TLS = 3 } park_kind_t;
 /* what a parked entry still has to ask for (park_pending_set()): its request was refused by a full ring and the worker tries again */
 /* why a parked entry that is TIMEOUT ended (park_entry_t.end): its deadline (park_expire()), the fetch or the lookup failed (park_fail_key()), or the ingest thread dropped it because it is overloaded (park_drop_key()).  The worker answers
  * "not ready" (SERVFAIL + EDE 14) for a failure, and says nothing for the other two (0.7: a cold query that cannot be served is dropped and counted, like a query that RRL drops, never REFUSED or SERVFAIL for a zone the database may have) */
@@ -100,8 +100,8 @@ typedef struct park_entry {
   uint32_t gen;                      /* changes every time the entry is given out */
   uint32_t blk;                      /* the payload block: class << 31 | index */
   uint32_t hnext, wprev, wnext, dprev, dnext, uprev, unext;   /* links (index + 1, 0 = none) of the hash chain, the wheel slot, the done list, the pending list */
-  int fd;                            /* UDP: the descriptor the request came in on (the answer goes out on it); TCP: the client's */
-  uint32_t ctx_idx, ctx_gen;         /* TCP: the slot of tcp_stream_ctx_t and its generation: a context is reused for another connection */
+  int fd;                            /* UDP: the descriptor the request came in on (the answer goes out on it) */
+  uint32_t ctx_idx, ctx_gen;         /* the others: who waits, by its kind: the slot (TCP: of tcp_stream_ctx_t) and its generation: a slot is used again for another request */
   int64_t deadline_ms;               /* CLOCK_MONOTONIC */
   int64_t limit_ms;                  /* 0.7 (#402): the latest deadline_ms may become: its park + PARK_ANSWER_BUDGET_MS, or a query parked again: its first deadline (park_limit()) */
   int64_t t_park_ns;                 /* attach parks only: CLOCK_MONOTONIC in ns when the query was parked */
@@ -159,8 +159,8 @@ static inline const uint8_t *park_entry_req(const park_entry_t *e) { return (con
  * is empty or does not fit.  The entry's generation is t->e[idx].gen. */
 int32_t park_udp(park_table_t *t, int64_t now_ms, uint32_t timeout_ms, const char *view, const char *zone, int fd, const udp_ipc_t *ipc,
                  const uint8_t *payload, size_t len);
-/* Park a TCP connection (one request per connection: the request stays in the connection's receive buffer). */
-int32_t park_tcp(park_table_t *t, int64_t now_ms, uint32_t timeout_ms, const char *view, const char *zone, int fd, uint32_t ctx_idx,
+/* Park a request that stays where it is (TCP: one request per connection, in the connection's receive buffer): the entry names it by kind, slot and generation. */
+int32_t park_msg(park_table_t *t, int64_t now_ms, uint32_t timeout_ms, const char *view, const char *zone, park_kind_t kind, uint32_t ctx_idx,
                  uint32_t ctx_gen);
 /* Is there a waiting entry for this zone already (a fetch is on its way)? */
 bool park_has_wait(const park_table_t *t, const char *view, const char *zone);
@@ -175,7 +175,7 @@ uint32_t park_fail(park_table_t *t, const char *view, const char *zone);
 uint32_t park_fail_key(park_table_t *t, uint64_t key);
 /* WAIT -> TIMEOUT with the end PARK_END_DROP for them (the lookup queue or the wait queue of the ingest thread is full or ran out of time): the worker drops the queries and counts them.  Returns how many. */
 uint32_t park_drop_key(park_table_t *t, uint64_t key);
-/* A query that is parked again (woken without its zone or its lookup's answer) keeps the deadline it had: the entry idx (just made by park_udp() / park_tcp()) gets limit_ms as its
+/* A query that is parked again (woken without its zone or its lookup's answer) keeps the deadline it had: the entry idx (just made by park_udp() / park_msg()) gets limit_ms as its
  * limit, and its deadline is held to it (0.7, #402: so a new deadline of park_retry_key() cannot carry it past the first one) */
 void park_limit(park_table_t *t, int32_t idx, int64_t limit_ms);
 /* 0.7 store S2: the queries that wait for the zone stay parked, with a new deadline (the attach did not work and the zone is fetched now: the park-timeout runs from here, held to each
@@ -200,8 +200,8 @@ uint32_t park_expire(park_table_t *t, int64_t now_ms);
 park_entry_t *park_next_done(park_table_t *t);
 void park_release(park_table_t *t, park_entry_t *e);
 void park_release_at(park_table_t *t, park_entry_t *e, int64_t now_ms);   /* (the same with an explicit monotonic clock for deterministic tests; now_ms < 0 reads the clock lazily) */
-/* The connection was closed (or handed to another thread): drop its entry, if the handle (park_tcp()'s index and the entry's generation) still names it.  true when there was one. */
-bool park_cancel_tcp(park_table_t *t, int32_t idx, uint32_t gen);
+/* The connection was closed (or handed to another thread): drop its entry, if the handle (park_msg()'s index and the entry's generation) still names it.  true when there was one. */
+bool park_cancel_msg(park_table_t *t, int32_t idx, uint32_t gen);
 /* Milliseconds until the first deadline (not before it: a slot of the wheel that holds a later one is reported too), 0 when it is past, -1 when nothing waits. */
 int64_t park_next_deadline_ms(const park_table_t *t, int64_t now_ms);
 

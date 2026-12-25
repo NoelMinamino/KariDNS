@@ -105,11 +105,11 @@ echo "== A. without a server"
 grep -q "The report is in $T/a1.txt (mode 0600). Nothing was sent anywhere." "$T/a1.out" && grep -q '^The server did not answer' "$T/a1.out" \
     && ok "karictl says where the report is and that the server did not answer" || bad "messages" "$(cat "$T/a1.out")"
 miss=""
-for h in "versions and system" "karictl status" "karictl stats" "karictl ipcstats" "karictl store -k" "karictl dbstatus" "karictl plugins" "configuration" \
+for h in "versions and system" "karictl status" "karictl stats" "karictl ipcstats" "karictl tlsstats" "karictl store -k" "karictl dbstatus" "karictl plugins" "configuration" \
          "crash records" "end of the report"; do grep -q "^==== $h" "$T/a1.txt" || miss="$miss [$h]"; done
 [ -z "$miss" ] && ok "every section is there" || bad "sections missing:$miss"
 grep -q '^karictl: [0-9]' "$T/a1.txt" && grep -q '^system: [A-Z]' "$T/a1.txt" && ok "the versions and the system" || bad "versions" "$(head -20 "$T/a1.txt")"
-[ "$(grep -c '^not asked: karictl status failed$' "$T/a1.txt")" = 5 ] && ok "the five other commands were not asked" || bad "not asked" "$(cat "$T/a1.txt")"
+[ "$(grep -c '^not asked: karictl status failed$' "$T/a1.txt")" = 6 ] && ok "the six other commands were not asked" || bad "not asked" "$(cat "$T/a1.txt")"
 l=$(in_file "$T/a1.txt" $SECRETS); [ -z "$l" ] && ok "no secret in it" || bad "SECRETS in the report: $l"
 l=$(in_file "$T/a1.txt" $NAMES); [ -z "$l" ] && ok "no name, address or path in it" || bad "NAMES in the report: $l"
 [ "$(grep -c -F '[REDACTED]' "$T/a1.txt")" -ge 8 ] && grep -q 'zone "zone-001.example"' "$T/a1.txt" && grep -q 'allow-transfer' "$T/a1.txt" \

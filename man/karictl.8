@@ -1,4 +1,4 @@
-.TH KARICTL 8 "2026-12-24" "KariDNS" "KariDNS Manual"
+.TH KARICTL 8 "2026-12-25" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karictl.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karictl \- Remote Control and Management Utility for KariDNS
@@ -150,6 +150,17 @@ the queries and replies that were lost between the Frontend routers and the
 Backend workers because a queue was full (or for another reason) and that no
 worker answered; \fBipcstats\fR has each place. 0 is what a server should
 show. The line is left out by a server of a version without \fBipcstats\fR
+.IP \(bu 2
+DNS over TLS (0.8, only with a \fBlisten\-on ... tls\fR statement): \fBDNS over
+TLS: running, 3 connection(s) open, 512 handshakes (4 failed), 0 connection(s)
+refused, 3120 queries\fR and \fBDNS over TLS certificates loaded: 2 (0 refused);
+starts of karidns\-tls: 1\fR. When it does not run: \fBDNS over TLS: DOWN,
+karidns\-tls does not run: it was killed by signal 11 (the log has more, tls.*);
+it is started again soon\fR; the reason of the last end stays behind the number
+of starts. A line more says how many listeners are without a usable certificate,
+and one how many are not open since the server came back after a crash. \fBDNS
+over TLS: OFF since the server came back after a crash ...\fR when it runs
+without it. \fBtlsstats\fR has the counters
 .IP \(bu 2
 dnstap: \fBdnstap dropped (queue full): N\fR (messages lost because a ring was
 full: the collector reads too slowly, or \fBqueue\-size\fR is too small),
@@ -794,6 +805,90 @@ karictl ipcstats
 karictl ipcstats | grep \-v '=0$'
 .fi
 .RE
+.RE
+.TP 8
+\fBtlsstats\fR
+DNS over TLS (\fBkaridns(8)\fR "DNS over TLS"), as lines
+\fBtls.<name>=<number>\fR; the counters run since the server
+started. \fBtls.enabled=0\fR alone: the server has no TLS listener. Needs the
+read permission of a restricted control key. In \fBstats\fR they are the
+\fBkaridns_tls_*\fR metrics, in JSON the object \fBtls\fR.
+.RS 8
+.PP
+.TS
+lbw(31) lbw(32)
+lw(31) lw(32).
+\&Name	\&Meaning
+_
+\&\fBtls.running\fR	T{
+1 while \fBkaridns\-tls\fR runs, 0 while it waits to be started again
+T}
+\&\fBtls.active\fR	T{
+connections open now, those in their handshake included (\fBtls\-clients\fR is
+the limit)
+T}
+\&\fBtls.accepted\fR, \fBtls.refused\fR	T{
+connections accepted, and of them those closed at once: \fBtls\-clients\fR were
+open, or \fBkaridns\-tls\fR did not run
+T}
+\&\fBtls.queries\fR	T{
+queries over TLS that a zone was found for (the counters of the zones have them
+under TCP)
+T}
+T{
+\fBtls.handshakes\fR, \fBtls.handshake_errors\fR
+T}	T{
+handshakes completed, and those that failed or were not finished in time
+T}
+\&\fBtls.updates_refused\fR	T{
+dynamic updates answered with SERVFAIL because too many waited, or one waited
+too long
+T}
+\&\fBtls.memory_closes\fR	T{
+connections closed because too many answers waited for clients that do not read
+T}
+\&\fBtls.channel_full\fR	T{
+connections closed because \fBkaridns\-tls\fR did not take them in time
+T}
+\&\fBtls.reloads\fR, \fBtls.reload_errors\fR	T{
+certificates loaded and refused, those of the start included
+T}
+\&\fBtls.listeners_down\fR	T{
+listeners without a usable certificate: they close every connection (karidns(8)
+"DNS over TLS")
+T}
+\&\fBtls.listeners_closed\fR	T{
+listeners that could not be opened when the server came back after a crash; they
+are tried again every 10 s (karidns(8) "DNS over TLS")
+T}
+\&\fBtls.off\fR	T{
+1 (and no other counter but \fBtls.enabled=0\fR) when the server came back after
+a crash without DNS over TLS (\fBtls.off\fR in the log)
+T}
+\&\fBtls.link_broken\fR	T{
+links to \fBkaridns\-tls\fR that were given up because it broke a rule or stood
+still: it was killed and started again
+T}
+\&\fBtls.late_wakes\fR	T{
+wake-ups between the two processes that came by a time limit: a busy host; no
+harm
+T}
+\&\fBtls.late_answers\fR	T{
+answers dropped because their connection was gone
+T}
+\&\fBtls.unanswered\fR	T{
+queries that got no end, whose connection was closed: a defect of the server,
+always 0 (report it)
+T}
+\&\fBtls.down_why\fR, \fBtls.down_detail\fR	T{
+why \fBkaridns\-tls\fR ended last, as numbers; \fBstatus\fR says it in words. 0:
+never
+T}
+\&\fBtls.starts\fR	T{
+starts of \fBkaridns\-tls\fR: more than 1 means it ended and was started again
+(the log says why)
+T}
+.TE
 .RE
 .TP 8
 \fBplugins [zone [view]]\fR
@@ -2246,10 +2341,10 @@ karictl tsig\-keygen transfer\-key
 .RE
 .SS support-report [\-o file] [\-c karidns_conf] [\-\-names]
 Writes one text file for a bug report: the versions and the system, the replies
-of \fBstatus\fR, \fBstats \-\-limit 20\fR, \fBipcstats\fR, \fBstore \-k\fR,
-\fBdbstatus\fR and \fBplugins\fR, the configuration, and the names of the crash
-records. \fBNothing is sent anywhere\fR: it is a local file, and what happens to
-it is your decision. Read it before you give it to anyone.
+of \fBstatus\fR, \fBstats \-\-limit 20\fR, \fBipcstats\fR, \fBtlsstats\fR,
+\fBstore \-k\fR, \fBdbstatus\fR and \fBplugins\fR, the configuration, and the
+names of the crash records. \fBNothing is sent anywhere\fR: it is a local file,
+and what happens to it is your decision. Read it before you give it to anyone.
 .PP
 .RS 2
 .nf

@@ -6221,6 +6221,30 @@ static void test_async_io_pool_and_tasks(void) {
     assert(g_async_io_pool.count == cnt0);
     pthread_mutex_unlock(&g_async_io_pool.lock);
 
+    /* 0.8 A3: the time of a query counts for the estimate of how long the others wait; that of an update (DNS over TLS) does not: it can take seconds, and queries that would be in time were
+     * dropped after it */
+    assert(atomic_load(&g_async_svc_ms) > 0);
+    for (int upd = 0; upd < 2; upd++) {
+        int sp[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+        atomic_store(&g_async_svc_ms, 1600);
+        async_io_task_t one = tcp_task;
+        one.client_fd = sp[0];
+        one.req_buf = malloc(qlen);
+        assert(one.req_buf);
+        memcpy(one.req_buf, qbuf, qlen);
+        one.snap = upd ? NULL : &snap;
+        one.update_at = upd ? time(NULL) : 0;
+        assert(enqueue_async_io_task(&one) == ASYNC_ADMIT_OK);
+        char x[600];
+        struct pollfd pf = { .fd = sp[1], .events = POLLIN };
+        do assert(poll(&pf, 1, 10000) > 0); while (recv(sp[1], x, sizeof(x), 0) > 0);      /* (it is closed when the task is done) */
+        close(sp[1]);
+        for (int i = 0; i < 5000 && atomic_load(&g_async_svc_ms) == 1600 && !upd; i++) usleep(1000);
+        if (upd) usleep(100000);
+        assert((atomic_load(&g_async_svc_ms) == 1600) == (upd == 1));
+    }
+
     // Stop pool
     pthread_mutex_lock(&g_async_io_pool.lock);
     g_async_io_pool.running = false;
@@ -6898,7 +6922,7 @@ static void test_klog_categories_levels_lines(void) {
         { "[Config] x", LOGC_CONFIG }, { "[AXFR] x", LOGC_XFER_IN }, { "[IXFR] x", LOGC_XFER_IN }, { "[XFR] x", LOGC_XFER_IN },
         { "[Notify] x", LOGC_NOTIFY }, { "[Update] x", LOGC_UPDATE }, { "[TSIG] x", LOGC_SECURITY }, { "[Cookie] x", LOGC_SECURITY },
         { "[Zone] x", LOGC_ZONELOAD }, { "[ZoneLoader] x", LOGC_ZONELOAD }, { "[Image] x", LOGC_ZONELOAD }, { "[tinydns] x", LOGC_ZONELOAD },
-        { "[DB] x", LOGC_DATABASE }, { "[Network] x", LOGC_NETWORK }, { "[RRL] x", LOGC_RATE_LIMIT }, { "[dnstap] x", LOGC_DNSTAP },
+        { "[DB] x", LOGC_DATABASE }, { "[Network] x", LOGC_NETWORK }, { "[TLS] x", LOGC_NETWORK }, { "[RRL] x", LOGC_RATE_LIMIT }, { "[dnstap] x", LOGC_DNSTAP },
         { "[QueryLog] x", LOGC_GENERAL }, { "[Control] x", LOGC_GENERAL }, { "[Catalog] x", LOGC_GENERAL }, { "[Manager] x", LOGC_GENERAL },
         { "[Backend] x", LOGC_GENERAL }, { "[Frontend 2] x", LOGC_GENERAL }, { "[Core] x", LOGC_GENERAL }, { "[Startup] x", LOGC_GENERAL },
         { "[Broker] x", LOGC_GENERAL }, { "[IPC] x", LOGC_GENERAL }, { "[EpochRCU] x", LOGC_GENERAL }, { "[GC] x", LOGC_GENERAL },
@@ -7340,6 +7364,20 @@ void auxlog_changed(void);
 void auxlog_push(void);
 bool auxlog_send_router(int r, const uint8_t *rec, size_t n);
 
+/* The next whole record on the pipe to the manager (dns_plugin_msg.h), -1 = none */
+static ssize_t aux_mgr_read(int fd, uint8_t *out, size_t cap) {
+    plug_cell_t c;
+    size_t have = 0, total = 0;
+    const uint8_t *rec = NULL;
+    while (read(fd, &c, sizeof(c)) == (ssize_t)sizeof(c)) {
+        ssize_t n = plug_cell_take(&c, out, cap, &have, &total, &rec);
+        assert(n >= 0);
+        if (n > 0 && rec != out) memcpy(out, rec, (size_t)n);
+        if (n > 0) return n;
+    }
+    return -1;
+}
+
 /* 0.7 M2: the KLS1 record of the level and the runtime, as the Backend builds and sends it, and as the manager, a router or the broker takes it:
  * the level follows, the channels are the Backend's, and a file is only appended to (never created), only in a directory of the start-up's logs,
  * only a plain file with one link of this user or the run user (klog_aux_append()); a forged record cannot point a process anywhere else. */
@@ -7450,11 +7488,11 @@ static void test_klog_aux_state(void) {
     snprintf(conf, sizeof(conf), "logging { channel dyn { file \"%s\"; severity dynamic; }; category general { dyn; }; };", p_dyn);
     klog_install_conf(conf);
     int mgr[2], rtr[2], brk[2];
-    assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, mgr) == 0 && socketpair(AF_UNIX, SOCK_DGRAM, 0, rtr) == 0 &&
+    assert(pipe2(mgr, O_NONBLOCK) == 0 && socketpair(AF_UNIX, SOCK_DGRAM, 0, rtr) == 0 &&
            socketpair(AF_UNIX, SOCK_STREAM, 0, brk) == 0);
-    int saved_plug = g_plug_ctrl_fd, saved_broker = g_broker_sock, saved_routers = g_num_frontend_routers, saved_workers = g_num_workers;
+    int saved_plug = g_plug_req_fd, saved_broker = g_broker_sock, saved_routers = g_num_frontend_routers, saved_workers = g_num_workers;
     int saved_ipc = g_ipc_fds[0][0][1];
-    g_plug_ctrl_fd = mgr[0];
+    g_plug_req_fd = mgr[1];
     g_ipc_fds[0][0][1] = rtr[0];
     g_broker_sock = brk[0];
     g_num_frontend_routers = 1;
@@ -7462,14 +7500,14 @@ static void test_klog_aux_state(void) {
     g_auxlog_ready = false;
     auxlog_changed();                                                        /* not ready: nothing is sent */
     uint8_t got[KLS_MAX + 200];
-    assert(recv(mgr[1], got, sizeof(got), MSG_DONTWAIT) < 0);
+    assert(aux_mgr_read(mgr[0], got, sizeof(got)) < 0);
     g_auxlog_ready = true;
     klog_set_debug_level(4);
     assert(send(brk[1], "\0", 1, 0) == 1);                                   /* the broker's answer, ahead of time */
     auxlog_changed();
     assert(g_auxlog_owed == 0);
     size_t want = klog_state_encode(rec, sizeof(rec), NULL);
-    ssize_t k = recv(mgr[1], got, sizeof(got), MSG_DONTWAIT);
+    ssize_t k = aux_mgr_read(mgr[0], got, sizeof(got));
     assert(k == (ssize_t)want && memcmp(got, rec, want) == 0);
     k = recv(rtr[1], got, sizeof(got), MSG_DONTWAIT);
     assert(k == (ssize_t)(sizeof(udp_ipc_t) + want));
@@ -7494,7 +7532,7 @@ static void test_klog_aux_state(void) {
     close(rtr[1]);
     auxlog_changed();
     assert(g_auxlog_owed == AUXLOG_TEST_ROUTER0);
-    (void)recv(mgr[1], got, sizeof(got), MSG_DONTWAIT);
+    (void)aux_mgr_read(mgr[0], got, sizeof(got));
     bl = 0;
     while (bl < sizeof(broker_req_t) + want) {
         k = recv(brk[1], got + bl, sizeof(got) - bl, 0);
@@ -7518,7 +7556,7 @@ static void test_klog_aux_state(void) {
     close(mgr[1]);
     close(rtr[0]);
     close(rtr[1]);
-    g_plug_ctrl_fd = saved_plug;
+    g_plug_req_fd = saved_plug;
     g_broker_sock = saved_broker;
     g_ipc_fds[0][0][1] = saved_ipc;
     g_num_frontend_routers = saved_routers;
@@ -7580,17 +7618,17 @@ static void test_klog_aux_maxdgram(void) {
     assert(full > md && !dropped);                                          /* (the whole record fits KLS_MAX, not a datagram) */
 
     int mgr[2], rtr[2];
-    assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, mgr) == 0 && socketpair(AF_UNIX, SOCK_DGRAM, 0, rtr) == 0);
+    assert(pipe2(mgr, O_NONBLOCK) == 0 && socketpair(AF_UNIX, SOCK_DGRAM, 0, rtr) == 0);
     int big = 4 << 20;                                                        /* (the buffers of the server's pairs: they do not raise the limit of one datagram) */
     (void)setsockopt(rtr[0], SOL_SOCKET, SO_SNDBUF, &big, sizeof(big));
     (void)setsockopt(rtr[1], SOL_SOCKET, SO_RCVBUF, &big, sizeof(big));
-    assert(send(mgr[0], rec, full, MSG_DONTWAIT) < 0 && errno == EMSGSIZE);  /* (what the old code sent) */
+    assert(send(rtr[0], rec, full, MSG_DONTWAIT) < 0 && errno == EMSGSIZE);  /* (what the old code sent) */
     const size_t saved_max = g_ipc_pack_max;
-    int saved_plug = g_plug_ctrl_fd, saved_broker = g_broker_sock, saved_routers = g_num_frontend_routers, saved_workers = g_num_workers;
+    int saved_plug = g_plug_req_fd, saved_broker = g_broker_sock, saved_routers = g_num_frontend_routers, saved_workers = g_num_workers;
     int saved_ipc = g_ipc_fds[0][0][1];
     g_ipc_pack_max = md < 65536 ? (size_t)md : 65536;                     /* (as setup_ipc_tables() sets it) */
     assert(auxlog_rec_cap() == g_ipc_pack_max - sizeof(udp_ipc_t));
-    g_plug_ctrl_fd = mgr[0];
+    g_plug_req_fd = mgr[1];
     g_ipc_fds[0][0][1] = rtr[0];
     g_broker_sock = -1;
     g_num_frontend_routers = 1;
@@ -7600,7 +7638,7 @@ static void test_klog_aux_maxdgram(void) {
     assert(g_auxlog_owed == 0);                                              /* (the old code: AUXLOG_MANAGER | AUXLOG_ROUTER(0), EMSGSIZE at every push) */
     static uint8_t got[KLS_MAX + 200];
     kls_state_t s;
-    ssize_t k = recv(mgr[1], got, sizeof(got), MSG_DONTWAIT);
+    ssize_t k = aux_mgr_read(mgr[0], got, sizeof(got));
     assert(k > 0 && kls_parse(got, (size_t)k, &s) == NULL && !s.has_spec && s.debug_level == 3);
     k = recv(rtr[1], got, sizeof(got), MSG_DONTWAIT);
     assert(k > (ssize_t)sizeof(udp_ipc_t));
@@ -7614,13 +7652,13 @@ static void test_klog_aux_maxdgram(void) {
     g_ipc_pack_max = KLS_MAX + sizeof(udp_ipc_t);
     auxlog_changed();
     assert(g_auxlog_owed == 0);
-    assert(recv(mgr[1], got, sizeof(got), MSG_DONTWAIT) < 0 && recv(rtr[1], got, sizeof(got), MSG_DONTWAIT) < 0);
+    assert(aux_mgr_read(mgr[0], got, sizeof(got)) == (ssize_t)full && recv(rtr[1], got, sizeof(got), MSG_DONTWAIT) < 0);   /* (the manager's pipe has no such limit) */
     close(mgr[0]);
     close(mgr[1]);
     close(rtr[0]);
     close(rtr[1]);
     g_ipc_pack_max = saved_max;
-    g_plug_ctrl_fd = saved_plug;
+    g_plug_req_fd = saved_plug;
     g_broker_sock = saved_broker;
     g_ipc_fds[0][0][1] = saved_ipc;
     g_num_frontend_routers = saved_routers;
@@ -8546,6 +8584,13 @@ static void test_plan_threads_and_cpus(void) {
         { "options { tcp-window 64K; };", "options { tcp-receive-buffer 64K; tcp-send-buffer 64K; };", "" },
         { "options { };", "options { bind-address { 127.0.0.1; }; };", "bind-address" },
         { "options { bind-address { 127.0.0.1; }; };", "options { listen-on { none; }; };", "listen-on" },
+        /* 0.8 A3: the listeners and the limits of karidns-tls are those of the start; its certificates are not */
+        { "options { bind-address { 127.0.0.1; }; };", "tls t { cert-file \"c\"; key-file \"k\"; }; options { bind-address { 127.0.0.1; }; listen-on tls t { any; }; tls-clients 9; tls-proxy-path \"/x\"; };",
+          "listen-on tls, tls-clients, tls-proxy-path" },
+        { "tls t { cert-file \"c\"; key-file \"k\"; }; options { bind-address { 127.0.0.1; }; listen-on tls t { any; }; };",
+          "tls t { cert-file \"c\"; key-file \"k\"; }; options { bind-address { 127.0.0.1; }; listen-on port 8853 tls t { any; }; };", "listen-on tls" },
+        { "tls t { cert-file \"c\"; key-file \"k\"; }; options { bind-address { 127.0.0.1; }; listen-on tls t { any; }; };",
+          "tls u { cert-file \"c2\"; key-file \"k2\"; }; options { bind-address { 127.0.0.1; }; listen-on tls u { any; }; tls-idle-timeout 100; };", "" },
     };
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
         server_config_t from, to;
@@ -8557,6 +8602,32 @@ static void test_plan_threads_and_cpus(void) {
         free_server_config_fields(&from);
         free_server_config_fields(&to);
     }
+}
+
+/* 0.8 A3: what `karictl reload` says about the certificates that karidns-tls refused */
+static void test_tls_reload_reply(void) {
+    printf("[TEST] Server Core: the answer to a reload with refused certificates...\n");
+    config_reload_result_t r;
+    char b[1024];
+    memset(&r, 0, sizeof(r));
+    assert(format_reload_reply(&r, "OK reloaded", b, sizeof(b)) == 12 && strcmp(b, "OK reloaded\n") == 0);
+    r.tls_refused = 2;
+    snprintf(r.restart_needed, sizeof(r.restart_needed), "port");
+    (void)format_reload_reply(&r, "OK reloaded", b, sizeof(b));
+    assert(strncmp(b, "ERROR configuration applied, but the certificate, key or settings of 2 tls statement(s) were refused", 98) == 0 && strstr(b, "(restart needed for: port)\n"));
+    r.status = CONFIG_RELOAD_ZONE_ERRORS;
+    r.zones_failed = 1;
+    memset(r.detail, 'z', sizeof(r.detail) - 1);
+    memset(r.restart_needed, 'r', sizeof(r.restart_needed) - 1);
+    const int n = format_reload_reply(&r, "OK", b, sizeof(b));
+    assert(n == (int)strlen(b) && n < (int)sizeof(b) - 1 && b[n - 1] == '\n' && strstr(b, "1 zone(s) failed to load") && strstr(b, "of 2 tls statement(s) were refused)"));
+    memset(&r, 0, sizeof(r));
+    r.tls_refused = -1;
+    (void)format_reload_reply(&r, "OK", b, sizeof(b));
+    assert(strncmp(b, "OK (DNS over TLS: karidns-tls has not loaded", 44) == 0);
+    r.tls_refused = -2;
+    (void)format_reload_reply(&r, "OK", b, sizeof(b));
+    assert(strncmp(b, "OK (DNS over TLS: karidns-tls is not running", 44) == 0);
 }
 
 /* 0.7: how long an explicit reload waits for the readers of the configuration before: the longest program-timeout or forward-timeout of the
@@ -8624,13 +8695,21 @@ static void test_perform_config_reload_valid_and_diff(void) {
 
     FILE *fc = fopen(conf_path, "w");
     assert(fc != NULL);
-    fprintf(fc, "options {\n  port 5354;\n};\nview \"default\" {\n  zone \"reload.test.\" {\n    type master;\n    file \"%s\";\n  };\n};\n", zone_path);
+    fprintf(fc, "options {\n  user \"nobody\"; port 5354;\n};\nview \"default\" {\n  zone \"reload.test.\" {\n    type master;\n    file \"%s\";\n  };\n};\n", zone_path);
     fclose(fc);
 
     g_config_path = conf_path;
     perform_config_reload_ext(false);
     perform_config_reload_ext(true);
     reload_all_zones();
+
+    /* 0.8 A3: a reload that brings the first DNS-over-TLS listener is applied, and says that the listener needs a restart */
+    fc = fopen(conf_path, "w");
+    assert(fc != NULL);
+    fprintf(fc, "tls t { cert-file \"c\"; key-file \"k\"; };\noptions {\n  user \"nobody\"; port 5354; listen-on tls t { any; }; listen-on { any; };\n};\n");
+    fclose(fc);
+    const config_reload_result_t tls_r = perform_config_reload_ext(false);
+    assert(tls_r.status == CONFIG_RELOAD_OK && strstr(tls_r.restart_needed, "listen-on tls") && tls_r.tls_refused == 0);
 
     unlink(conf_path);
     unlink(zone_path);
@@ -12357,6 +12436,43 @@ static void test_server_core_rrl_slip_truncation_and_metrics(void) {
     printf("  -> RRL SLIP truncation & metrics passed.\n");
 }
 
+/* 0.8 A3: a server that listens with TLS only has sockets for its NOTIFYs all the same, and which of the sockets are listeners is known (a query that comes to one of the others is not answered) */
+static void test_notify_only_sockets(void) {
+    printf("[TEST] Server Core: the sockets for NOTIFY of a server that listens with TLS only...\n");
+    server_config_t cfg;
+    int fds[MAX_BIND_ADDRS];
+    bool wild[MAX_BIND_ADDRS];
+    router_src_t src[MAX_BIND_ADDRS];
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.listen_count = 1;
+    assert(open_notify_only_sockets(&cfg, 3, fds, wild, src) == 3 && open_notify_only_sockets(NULL, 3, fds, wild, src) == 3);
+    cfg.listen_count = 0;
+    /* a notify-source is behind the listeners in both modes: not a socket that takes queries */
+    static xfr_source_t xs;
+    xs.family = AF_INET;
+    xs.notify = true;
+    inet_pton(AF_INET, "127.0.0.1", xs.addr);
+    snprintf(xs.text, sizeof(xs.text), "127.0.0.1");
+    cfg.xfr_sources = &xs;
+    cfg.xfr_source_count = 1;
+    int listeners = -1;
+    assert(open_router_udp_sockets_given(&cfg, -1, &listeners, fds, wild, src) == 1 && listeners == 0);
+    close(fds[0]);
+    fds[0] = -1;                                                  /* (a listener that the caller has) */
+    assert(open_router_udp_sockets_given(&cfg, 1, &listeners, fds, wild, src) == 2 && listeners == 1);
+    close(fds[1]);
+    const int k = open_notify_only_sockets(&cfg, 3, fds, wild, src);
+    assert(k == 4 || k == 5);                                     /* (a host without IPv6) */
+    for (int i = 3; i < k; i++) {
+        struct sockaddr_storage ss;
+        socklen_t sl = sizeof(ss);
+        assert(getsockname(fds[i], (struct sockaddr *)&ss, &sl) == 0 && ss.ss_family == (i == 3 ? AF_INET : AF_INET6) && wild[i]);
+        assert(((struct sockaddr_in *)&ss)->sin_port != 0);       /* (at the same place in both kinds) */
+        close(fds[i]);
+    }
+    assert(open_notify_only_sockets(&cfg, MAX_BIND_ADDRS, fds, wild, src) == MAX_BIND_ADDRS);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     printf("=== Starting KariDNS Server Core Unit Tests ===\n");
@@ -12424,6 +12540,7 @@ int main(void) {
     test_control_restricted_keys();
     test_control_peer_admission();
     test_open_router_udp_sockets_and_buffers();
+    test_notify_only_sockets();
     test_udp_batch_drained();
     test_udp_ipc_from_recv();
     test_router_reply_fd_and_budget();
@@ -12449,6 +12566,7 @@ int main(void) {
     test_setup_ipc_tables_and_reload_error_paths();
     test_perform_config_reload_valid_and_diff();
     test_plan_threads_and_cpus();
+    test_tls_reload_reply();
     test_reload_readers_wait_ms();
     test_active_broker_connect_loop();
     test_broker_connect_reply_handling();

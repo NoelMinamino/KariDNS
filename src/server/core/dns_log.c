@@ -57,7 +57,7 @@ static const struct { const char *prefix; int cat; } k_prefix_cat[] = {
   { "DNSSEC", LOGC_DNSSEC },
   { "Zone", LOGC_ZONELOAD }, { "ZoneLoader", LOGC_ZONELOAD }, { "Image", LOGC_ZONELOAD }, { "tinydns", LOGC_ZONELOAD },
   { "DB", LOGC_DATABASE }, { "Store", LOGC_DATABASE },
-  { "Network", LOGC_NETWORK },
+  { "Network", LOGC_NETWORK }, { "TLS", LOGC_NETWORK },
   { "RRL", LOGC_RATE_LIMIT },
   { "dnstap", LOGC_DNSTAP },
   { "QueryLog", LOGC_GENERAL }, { "ResponseLog", LOGC_GENERAL }, { "Control", LOGC_GENERAL }, { "Catalog", LOGC_GENERAL }, { "Manager", LOGC_GENERAL }, { "Backend", LOGC_GENERAL },

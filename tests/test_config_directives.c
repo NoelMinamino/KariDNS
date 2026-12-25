@@ -3930,7 +3930,7 @@ static void test_strict_options_and_key(void) {
         "allow-proxy { any; };" /* BIND 9.20 only */, "use-alt-transfer-source no;" /* BIND 9.18 only */,
         /* what changes answers, safety or what the operator gets */
         "answer-cookie no;", "rrset-order { order cyclic; };", "sortlist { localnets; };", "no-case-compress { any; };", "dns64 64:ff9b::/96 { clients { any; }; };",
-        "response-policy { zone \"r\"; };", "allow-update-forwarding { any; };", "ixfr-from-differences yes;",
+        "response-policy { zone \"r\"; };", "allow-update-forwarding { any; };", "ixfr-from-differences yes;", "response-padding { any; } block-size 128;",
         /* what BIND 9.20 itself warns about (deprecated, obsolete, experimental) */
         "heartbeat-interval 60;", "keep-response-order { any; };", "sig-validity-interval 30;", "nxdomain-redirect \"x\";", "avoid-v4-udp-ports { 5353; };",
         "avoid-v6-udp-ports { 5353; };", "use-v4-udp-ports { range 1024 65535; };", "use-v6-udp-ports { range 1024 65535; };", "tkey-domain \"d\";",
@@ -3961,9 +3961,9 @@ static void test_strict_options_and_key(void) {
         { "deny-answer-addresses", "{ 192.0.2.0/24; } except-from { \"example.test\"; }" },
         { "tcp-clients", "150" }, { "tcp-listen-queue", "10" }, { "transfer-format", "many-answers" }, { "transfer-message-size", "20480" }, { "interface-interval", "60" },
         { "automatic-interface-scan", "yes" }, { "masterfile-style", "full" }, { "max-journal-size", "10m" }, { "max-ixfr-ratio", "100%" }, { "message-compression", "yes" },
-        { "reuseport", "yes" }, { "zone-statistics", "full" }, { "update-quota", "100" }, { "http-port", "80" }, { "https-port", "443" }, { "tls-port", "853" },
+        { "reuseport", "yes" }, { "zone-statistics", "full" }, { "update-quota", "100" }, { "http-port", "80" }, { "https-port", "443" },
         { "http-listener-clients", "300" }, { "http-streams-per-connection", "100" }, { "lmdb-mapsize", "32M" }, { "new-zones-directory", "\"d\"" },
-        { "tkey-gssapi-keytab", "\"k\"" }, { "preferred-glue", "A" }, { "response-padding", "{ any; } block-size 128" }, { "resolver-query-timeout", "10" },
+        { "tkey-gssapi-keytab", "\"k\"" }, { "preferred-glue", "A" }, { "resolver-query-timeout", "10" },
         { "resolver-use-dns64", "no" }, { "min-transfer-rate-in", "10240 5" }, { "sig-signing-nodes", "100" }, { "sig-signing-signatures", "10" },
         { "sig-signing-type", "65534" }, { "parental-source", "192.0.2.1" }, { "parental-source-v6", "*" }, { "nsec3-test-zone", "no" }, { "forward", "first" },
         { "forwarders", "{ 192.0.2.53; 192.0.2.54 port 5353; }" }, { "answer-cookie", "yes" }, { "geoip-directory", "\"/g\"" },

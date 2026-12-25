@@ -6,6 +6,7 @@
 #   PATH       ${PREFIX}, ${SYSCONFDIR} and ${LIBEXECDIR} are the directories of ./configure; a man page is PATH or PATH.gz (MANCOMPRESS)
 #   SOURCE     the file of the tree it is a copy of (default: the name of PATH at the top of the tree; man/NAME for a page)
 server 0555 ${PREFIX}/sbin/karidns
+server 0555 ${LIBEXECDIR}/karidns-tls
 server 0555 ${PREFIX}/bin/karictl
 server 0555 ${PREFIX}/bin/karicheck
 server 0555 ${PREFIX}/bin/karidns-signzone

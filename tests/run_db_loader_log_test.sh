@@ -6,7 +6,7 @@
 #   A  the real loader: a message of the loader (a zone with SOA serial 0) is in the file, as "database: warning: [DB] zone ...", exactly
 #      once (not also on the server's stderr / syslog copy), and the loader keeps no copy in syslog
 #   B  a loader that writes garbage (a flood, a 100 KB line, NUL and escape bytes, a line without newline at the end): the file has at most
-#      about DB_LOG_RATE_LINES lines per second plus a report of the dropped ones, no line longer than the limit, no raw control byte, the
+#      about CHILD_LOG_RATE_LINES lines per second plus a report of the dropped ones, no line longer than the limit, no raw control byte, the
 #      escaped forms of the bytes, the unterminated line after the loader was stopped; the server answers meanwhile and stops on SIGTERM
 #   C  a restart makes a new pipe: no descriptor of the manager is left behind after several restarts; the messages of the restarted loader arrive
 #   D  --log-stderr without -s is a usage error; --dump keeps writing to stderr without the "[DB]" prefix
@@ -152,9 +152,9 @@ conf "$T/c.conf" "$T/short.sh"
 SRV=$!
 kari_wait_log "$DBLOG" "short-lived loader" 30 4 && pass "the messages of four starts arrived (restart backoff 1, 2, 4 s)" || { fail "fewer than four starts logged"; grep -c "short-lived" "$DBLOG"; }
 MGR_FDS=$(procstat -f "$SRV" 2>/dev/null | awk '$3 ~ /^[0-9]+$/' | wc -l | tr -d ' ')
-[ "$MGR_FDS" -le 12 ] && pass "the manager holds $MGR_FDS descriptors after four restarts" || { fail "the manager holds $MGR_FDS descriptors"; procstat -f "$SRV" | head -30; }
+[ "$MGR_FDS" -le 13 ] && pass "the manager holds $MGR_FDS descriptors after four restarts" || { fail "the manager holds $MGR_FDS descriptors"; procstat -f "$SRV" | head -30; }
 PIPES=$(procstat -f "$SRV" 2>/dev/null | awk '$4 == "p"' | wc -l | tr -d ' ')
-[ "$PIPES" -le 1 ] && pass "at most one pipe (the one of the running loader) is open in the manager" || fail "$PIPES pipes open in the manager"
+[ "$PIPES" -le 2 ] && pass "at most two pipes (of the running loader, and of the Backend's plugin requests) are open in the manager" || fail "$PIPES pipes open in the manager"
 file_answers && pass "the file zone answers between restarts" || fail "the file zone does not answer"
 stop_srv
 

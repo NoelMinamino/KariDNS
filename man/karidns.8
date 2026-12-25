@@ -26,7 +26,8 @@ yes;\fR, see "Crashes: restart and crash record"). The exceptions are
 \fBkaridns\-dbloader\fR (the database loader, see \fBdatabase { ... }\fR below)
 and, since 0.6.2, the plugins of \fBtype program\fR zones (PROGRAM ZONE
 PLUGINS): they are restarted after 1 s, 2 s, 4 s ... 60 s while the Backend
-keeps answering. \fBSIGHUP\fR is forwarded to the backend.
+keeps answering. The same goes for \fBkaridns\-tls\fR (0.8). \fBSIGHUP\fR is
+forwarded to the backend.
 .IP \(bu 2
 \fBFrontend Router Processes\fR: Send every UDP reply, and the NOTIFY messages
 (router 0). The manager creates every UDP socket, as root and before any process
@@ -168,6 +169,15 @@ own time limit, so one slow server does not hold up other outbound
 connections. It only connects to UNIX sockets for the \fBdnstap\fR socket
 configured at startup.
 .IP \(bu 2
+\fB\fBkaridns\-tls\fB\fR (0.8, only with a \fBlisten\-on ... tls\fR statement):
+the TLS end of DNS over TLS, a program of its own (\fBfork(2)\fR and
+\fBexecve(2)\fR), so that it holds neither zones nor TSIG keys and the other
+processes never hold a TLS key. The Backend accepts the connections and passes
+each socket on; \fBkaridns\-tls\fR does the handshake and gives the DNS
+messages, one at a time and without looking into them, to a thread of the
+Backend (\fBkd\-tls\fR) through a piece of shared memory. Nothing but such
+messages comes back from it: no descriptor. See "DNS over TLS".
+.IP \(bu 2
 \fBStartup order\fR: user and group are looked up once, before any thread is
 started, and the same identity is used by all processes and for log and
 control-socket ownership. Control commands (\fBkarictl\fR), \fBSIGHUP\fR and the
@@ -233,10 +243,10 @@ Network I/O events for TCP connections and UDP sockets are managed using FreeBSD
 \fBkqueue(2)\fR.
 .RE
 .SS Trust boundaries: what each process can do if it is compromised
-The Backend is the only process in Capsicum capability mode (\fBcap_enter(2)\fR
-is called once, after its threads are started). The others are confined by other
-means, and some of them are trusted with more than the shape of what they
-send. This is the threat model the code is built to:
+The Backend (\fBcap_enter(2)\fR is called once, after its threads are started)
+and \fBkaridns\-tls\fR are the processes in Capsicum capability mode. The others
+are confined by other means, and some of them are trusted with more than the
+shape of what they send. This is the threat model the code is built to:
 .TP 8
 Manager (supervisor)
 \fICapability mode:\fR no
@@ -273,6 +283,24 @@ port, or the dnstap UNIX socket of the start; a source address only from the
 configuration of the start
 .br
 \fITrusted with:\fR the Backend's requests
+.TP 8
+\fBkaridns\-tls\fR
+\fICapability mode:\fR \fByes\fR
+.br
+\fIConfinement:\fR the run user; an empty environment; capability mode before
+the first octet of a client or a key is read; every descriptor it is given
+limited to what is done with it; the certificate and key files are opened by the
+manager and come as read-only descriptors; no child processes, no core file, no
+tracing, limits on descriptors and address space
+.br
+\fITrusted with:\fR the plain text of the DNS-over-TLS connections, that is what
+a client could have sent itself: every frame of the shared memory is copied and
+checked before it is used, one that breaks a rule ends the link, and
+\fBkaridns\-tls\fR is killed and started again. The client's address is read by
+the Backend from its own socket. What is left to a \fBkaridns\-tls\fR that was
+taken over: the TLS keys and the plain text of the clients; and it can use up
+the memory of the host, which no limit of FreeBSD prevents by default. It never
+gets a zone or a TSIG key.
 .TP 8
 \fBkaridns\-dbloader\fR
 \fICapability mode:\fR no (by design)
@@ -2049,7 +2077,7 @@ children at once. The exit status is then non-zero.
 .TP 8
 \fBTZ\fR
 The time zone of the time stamps (\fBprint\-time local\fR); passed on to
-\fBkaridns\-dbloader\fR and the program zone plugins.
+\fBkaridns\-dbloader\fR, \fBkaridns\-tls\fR and the program zone plugins.
 .TP 8
 \fBKARIDNS_NOSYSLOG=1\fR
 A test hook (in the spirit of BIND's \fBnamed \-T nosyslog\fR): every line the
@@ -2110,6 +2138,9 @@ The built-in \fBdefault_debug\fR channel (BIND's \fBnamed.run\fR), in \fBoptions
 \fB<directory>/karidns.crash\fR, \fBkaridns.crash.1\fR ... \fBkaridns.crash.9\fR
 The crash records (see "Crashes: restart and crash record"), in \fBoptions {
 directory }\fR, else in the directory of the PID file.
+.TP 8
+\fB/usr/local/libexec/karidns\-tls\fR
+The program of the DNS-over-TLS listeners (the default \fBtls\-proxy\-path\fR).
 .TP 8
 \fB/usr/local/libexec/karidns\-dbloader\fR
 The database loader (the packages \fBkaridns\-sqlite3\fR,
