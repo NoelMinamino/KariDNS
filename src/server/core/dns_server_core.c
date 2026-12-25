@@ -8943,9 +8943,13 @@ int main(int argc, char **argv) {
       }
       break; // ECHILD: everything is collected
     }
-    if (cause_open && child_was_told_to_stop(dead_status) && !g_supervisor_should_exit) {
-      manager_say_died(dead, dead_kid, dead_status);
-      if (child_exit_code == 0) child_exit_code = 128 + WTERMSIG(dead_status);
+    if (cause_open && child_was_told_to_stop(dead_status)) {
+      /* (on a busy host pkill can be held up before its signal to the manager: up to 0.5 s for it, the server is down already) */
+      for (int i = 0; i < 25 && !g_supervisor_should_exit; i++) usleep(20000);
+      if (!g_supervisor_should_exit) {
+        manager_say_died(dead, dead_kid, dead_status);
+        if (child_exit_code == 0) child_exit_code = 128 + WTERMSIG(dead_status);
+      }
     }
     db_sup_close_supervisor_ends(&dbsup);        // 0.8: before the exit (or the exec of a restart) would close them, without the guard against a close() that waits
     /* 0.8 A4: the server crashed (never after a SIGKILL from outside, and never when a stop was asked for).  A child that does not even die from
