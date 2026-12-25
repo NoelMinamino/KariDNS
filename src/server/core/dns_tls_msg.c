@@ -335,6 +335,8 @@ static const char *way_complete(void *ch) {
   tls_xout_t *const x = ((way_t *)ch)->x;
   return tls_x_finish(x, true) ? NULL : x->why;
 }
+static void way_answered(void *ch) { tls_x_answered(((way_t *)ch)->x); }
+
 #ifdef KARIDNS_UNIT_TEST
 void (*g_tls_test_way_ends)(void);         /* a transfer thread that is about to let go of its link */
 #endif
@@ -349,7 +351,7 @@ static void way_gone(void *ch) {
   tls_x_gone(x);                           /* from here on *ch may belong to another one */
   tls_link_put(l);
 }
-static const xfr_out_ops_t k_way = { way_limits, way_send, way_complete, way_gone };
+static const xfr_out_ops_t k_way = { way_limits, way_send, way_complete, way_answered, way_gone };
 
 /* msg_env_t.xfr_channel.  The words of the channel are 0 before the thread starts, and XFER is written after that (query()): when no thread can be started karidns-tls has heard nothing, and the client
  * gets an ordinary answer */

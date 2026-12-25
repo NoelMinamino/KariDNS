@@ -1624,12 +1624,16 @@ static const char *fw_complete(void *ch) {
   g_way.complete++;
   return NULL;
 }
+static void fw_answered(void *ch) {
+  (void)ch;
+  CHECK(!"a single answer");               /* (test_axfr_ixfr_engine.c) */
+}
 static void fw_gone(void *ch) {
   (void)ch;
   atomic_store(&g_way.gone, 1);
 }
 static bool fw_channel(void *arg, xfr_out_t *out) {
-  static const xfr_out_ops_t ops = { fw_limits, fw_send, fw_complete, fw_gone };
+  static const xfr_out_ops_t ops = { fw_limits, fw_send, fw_complete, fw_answered, fw_gone };
   if (g_way.none) return false;
   g_way.given++;
   out->ops = &ops;

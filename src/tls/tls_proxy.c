@@ -42,6 +42,7 @@
 #define TAIL_SMALL 16384                   /* so much can be on its way without a look: most answers are smaller, and the end of the connection waits for them in any case */
 #define LOOK_MS 5000                       /* how much he has taken is looked at this often */
 #define UNKNOWN INT64_MIN
+#define FOLLOW_STEP 4096                   /* at the end of a zone transfer: that the client has taken so much more counts (a minute is the shortest max-transfer-idle-out) */
 #define SHORT_MS 2000                      /* ... and this long when there is no answer on its way, only a close_notify or an alert: a client that is simply gone does not keep its place for that */
 #define PATIENCE_MS 500                    /* a client that gives up after it has waited this long for its handshake shows that the wait is too long, and not that it changed its mind */
 #define OLDEST_EVERY 4                     /* while the newest is next: of so many handshakes that are begun one is that of the oldest, or a client that has patience would wait for nothing behind those that have none */
@@ -74,6 +75,8 @@ typedef struct client {                    /* by slot, beside its tls_conn_t */
   uint32_t sent;                           /* octets since all was taken, as far as we know */
   int64_t look_ms;                         /* when the room is looked at next (0: never) */
   int64_t room;                            /* what it was then; UNKNOWN: something was sent since */
+  bool following;                          /* the next EVFILT_WRITE says how much of the end of a transfer the client has taken */
+  int64_t follow_room;                     /* what it said last */
   int64_t since_ms;                        /* on the list of handshakes since then */
   uint32_t own_us;                         /* what its handshake has cost so far */
   uint16_t source;                         /* its place in tls_sources_t */
@@ -350,7 +353,7 @@ static void leave_all(tls_proxy_t *p) {
     client_t *const k = &p->cl[i];
     const tls_conn_t *const c = conn_of(p, k);
     /* a client with a part of a zone must not take it for the whole (RFC 5936 2.3): nothing is said, and the end of the process resets the connection */
-    if (c->nx > 0 || c->x_left > 0 || c->x_cut) k->lost = true;
+    if (c->nx > c->nended || c->x_left > 0 || c->x_cut) k->lost = true;
     if (!k->ssl || k->lost) continue;
     k->notify = !k->fin && SSL_is_init_finished(k->ssl);
     k->lost = !say_end(p, k);
@@ -530,6 +533,32 @@ static bool serve_read(tls_proxy_t *p, tls_conn_t *c, client_t *k, int64_t now) 
   return false;
 }
 
+/* A zone transfer is over when the client's kernel has the last octet of it: the write filter says how much room there is in the socket's buffer, and what is not room the client does not have yet.
+ * (Octets of a TLS record count as well there, so it is never said too early.)  It says so again when the client has taken some more, or all */
+static int64_t buffer_of(const client_t *k) {
+  int n = 0;
+  socklen_t l = sizeof(n);
+  return getsockopt(k->fd, SOL_SOCKET, SO_SNDBUF, &n, &l) == 0 ? n : INT32_MAX;
+}
+
+static void follow(tls_proxy_t *p, tls_conn_t *c, client_t *k) {
+  if (!tls_front_awaits(&p->f, c) || k->full || k->looking || k->following) return;      /* (one filter for all: the event that is due comes here too) */
+  const int64_t all = buffer_of(k), some = k->follow_room + FOLLOW_STEP;
+  struct kevent ev;
+  EV_SET(&ev, (uintptr_t)k->fd, EVFILT_WRITE, EV_ADD | EV_ONESHOT, NOTE_LOWAT, some < all ? some : all, k);
+  k->following = kevent(p->kq, &ev, 1, NULL, 0, NULL) == 0;
+  if (!k->following) tls_front_fail(&p->f, c, TLS_WHY_LOST);
+}
+
+static void followed(tls_proxy_t *p, tls_conn_t *c, client_t *k, const struct kevent *ev, int64_t now) {
+  k->following = false;
+  /* (EV_EOF, a reset: the kernel has thrown away what was there, and that is room as well.  Argued, not shown: the event of the reads mostly comes first, alone, and the connection is over then) */
+  if (c->nx == 0 || (ev->flags & EV_EOF)) return;
+  k->follow_room = ev->data;
+  const int64_t used = buffer_of(k) - ev->data;
+  tls_front_on_way(&p->f, c, used > 0 ? (uint64_t)used : 0, now);
+}
+
 /* A connection that has something to do.  Each direction goes on until it cannot, or the rounds are over */
 static void serve(tls_proxy_t *p, tls_conn_t *c, int64_t now) {
   client_t *const k = client_of(p, c);
@@ -543,7 +572,10 @@ static void serve(tls_proxy_t *p, tls_conn_t *c, int64_t now) {
   new_turn(k);
   for (int i = 0; i < ROUNDS && !k->more; i++) {
     const bool wrote = serve_write(p, c, k, now), did_read = serve_read(p, c, k, now);
-    if (!wrote && !did_read && !k->more) return;      /* (one that is over now is named again by that) */
+    if (!wrote && !did_read && !k->more) {      /* (one that is over now is named again by that) */
+      follow(p, c, k);
+      return;
+    }
   }
   tls_front_again(&p->f, c);
 }
@@ -799,6 +831,7 @@ static bool events(tls_proxy_t *p, const struct kevent *ev, int n) {
     }
     if (ev[i].filter == EVFILT_WRITE && k->looking) looked(p, k, ev[i].data, now);
     else if (ev[i].filter == EVFILT_WRITE) k->full = false;
+    if (ev[i].filter == EVFILT_WRITE) followed(p, conn_of(p, k), k, &ev[i], now);
     if (ev[i].filter == EVFILT_EMPTY && k->tail) {
       tail_over(p, k);
       tls_front_taken(conn_of(p, k), INT64_MAX, now);

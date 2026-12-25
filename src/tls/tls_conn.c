@@ -147,22 +147,30 @@ static void send_later(tls_front_t *f, tls_conn_t *c) {
 /* ---- transfer channels ---- */
 
 /* The use of a channel is given back, once for each XFER.  Release: the head as we left it is seen by whoever sees this.  The Backend may begin the next use at once */
-static void x_release(tls_front_t *f, uint32_t i, uint32_t use) {
-  atomic_store_explicit(&f->xmem[i].rel.v, use, memory_order_release);
+static void x_release(tls_front_t *f, uint32_t i, uint32_t use, bool cut) {
+  atomic_store_explicit(&f->xmem[i].rel.v, use | (cut ? TLS_X_CUT : 0), memory_order_release);
   f->x_rings |= 1u << i;
 }
 
-static void x_over(tls_front_t *f, uint32_t i) {
+static void x_over(tls_front_t *f, uint32_t i, bool cut) {
   tls_xin_t *const x = &f->x[i];
-  x_release(f, i, x->use);
-  x->use = 0;
+  x_release(f, i, x->use, cut);
   f->nx--;
   f->conn[x->slot].nx--;
+  f->conn[x->slot].nended -= x->ended;
+  *x = (tls_xin_t){ .use = 0 };
+}
+
+/* The client has taken something: its transfers have that much more time (max-transfer-idle-out) */
+static void x_moved(tls_front_t *f, const tls_conn_t *c) {
+  for (uint32_t i = 0; c->nx > 0 && i < TLS_XFER_CHANNELS; i++) {
+    if (f->x[i].use && f->x[i].slot == c->slot) atomic_fetch_add_explicit(&f->xmem[i].moved.v, 1, memory_order_relaxed);
+  }
 }
 
 static void x_all_over(tls_front_t *f, const tls_conn_t *c) {
   for (uint32_t i = 0; c->nx > 0 && i < TLS_XFER_CHANNELS; i++) {
-    if (f->x[i].use && f->x[i].slot == c->slot) x_over(f, i);
+    if (f->x[i].use && f->x[i].slot == c->slot) x_over(f, i, true);
   }
 }
 
@@ -374,7 +382,9 @@ void tls_front_sent(tls_front_t *f, tls_conn_t *c, size_t n, int64_t now) {
   c->x_front -= before;
   c->x_left -= of_x < c->x_left ? of_x : c->x_left;      /* (0: the next one may come, tls_front_work()) */
   if (c->x_left == 0) c->x_front = 0;
+  c->went += n;
   c->progress = now;
+  x_moved(f, c);
   look_at_gate(f, c, now);
   if (c->out.octets == 0) {
     c->idle_from = now;
@@ -418,7 +428,7 @@ int tls_front_answers(tls_front_t *f, int max, uint8_t *buf, int64_t now) {
       serve(f, c);
     }
     if (h.gen < c->gen || c->state == TLS_C_GONE || c->state == TLS_C_FREE) {
-      if (xfer) x_release(f, ch, use);     /* (it crossed our CLOSED, or will: the thread is told, and the channel comes back) */
+      if (xfer) x_release(f, ch, use, true);     /* (it crossed our CLOSED, or will: the thread is told, and the channel comes back) */
       continue;
     }
     if (c->state == TLS_C_HANDSHAKE || c->state == TLS_C_LAST || c->say_ready) return broken(f, TLS_BAD_STATE);      /* before our READY, behind its CLOSE */
@@ -466,7 +476,7 @@ void (*g_tls_test_x_gap)(void);
 #define X_GAP() do { } while (0)
 #endif
 
-typedef enum { X_BAD = -1, X_NOTHING = 0, X_DATA, X_CUT, X_ENDED } x_state_t;
+typedef enum { X_BAD = -1, X_NOTHING = 0, X_DATA, X_CUT, X_ENDED, X_ANSWERED } x_state_t;
 
 /* What there is in a channel that runs */
 static x_state_t x_look(const tls_front_t *f, uint32_t i) {
@@ -477,10 +487,11 @@ static x_state_t x_look(const tls_front_t *f, uint32_t i) {
   X_GAP();
   const uint32_t tail = atomic_load_explicit(x->r.theirs, memory_order_acquire);
   const uint32_t kind = end >> 40 == x->use ? (uint32_t)(end >> 32) & 0xff : (uint32_t)TLS_X_RUNS;
-  if (kind > TLS_X_ABORTED || (kind == TLS_X_COMPLETE && tail != (uint32_t)end)) return X_BAD;
+  const bool all = kind == TLS_X_COMPLETE || kind == TLS_X_ANSWER;
+  if (kind > TLS_X_ANSWER || (all && tail != (uint32_t)end)) return X_BAD;
   if (kind == TLS_X_ABORTED) return X_CUT;
-  if (tail != x->r.pos) return X_DATA;
-  return kind == TLS_X_COMPLETE ? X_ENDED : X_NOTHING;
+  if (tail != x->r.pos) return x->ended ? X_BAD : X_DATA;
+  return !all || x->ended ? X_NOTHING : kind == TLS_X_COMPLETE ? X_ENDED : X_ANSWERED;
 }
 
 /* Of the channels of c that have a message, is it the turn of i? */
@@ -491,6 +502,34 @@ static bool x_turn(const tls_front_t *f, const tls_conn_t *c, uint32_t i) {
     if (f->x[k].use && f->x[k].slot == c->slot && tls_ring_any(&f->x[k].r)) break;
   }
   return k == i;
+}
+
+/* A transfer that is over, and the client has it; or its single message lies in `out`, as any other answer (the 30 s of a client that does not read count from here on) */
+static void x_answered(tls_front_t *f, tls_conn_t *c, uint32_t i, int64_t now) {
+  x_over(f, i, false);
+  c->progress = now;
+  if (c->out.octets == 0) c->idle_from = now;
+  drain_done(f, c);
+}
+
+void tls_front_on_way(tls_front_t *f, tls_conn_t *c, uint64_t octets, int64_t now) {
+  const uint64_t there = octets < c->went ? c->went - octets : 0;
+  if (there > c->taken) {
+    c->taken = there;
+    x_moved(f, c);
+  }
+  for (uint32_t i = 0; c->nended > 0 && i < TLS_XFER_CHANNELS; i++) {
+    const tls_xin_t *const x = &f->x[i];
+    if (x->ended && x->slot == c->slot && x->end <= c->taken) x_answered(f, c, i, now);
+  }
+}
+
+bool tls_front_awaits(const tls_front_t *f, const tls_conn_t *c) {
+  for (uint32_t i = 0; c->nended > 0 && i < TLS_XFER_CHANNELS; i++) {
+    const tls_xin_t *const x = &f->x[i];
+    if (x->ended && x->slot == c->slot && x->end <= c->went) return true;
+  }
+  return false;
 }
 
 int tls_front_transfers(tls_front_t *f, uint8_t *buf, int64_t now) {
@@ -510,10 +549,12 @@ int tls_front_transfers(tls_front_t *f, uint8_t *buf, int64_t now) {
       over(f, c, TLS_WHY_CUT, false);
       n++;
     } else if (what == X_ENDED) {
-      x_over(f, i);
-      c->progress = now;                   /* (from here on the 30 s of a client that does not read count for its last message) */
-      if (c->out.octets == 0) c->idle_from = now;
-      drain_done(f, c);
+      x->ended = true;
+      c->nended++;
+      serve(f, c);                         /* (the caller finds out when the client has it) */
+      n++;
+    } else if (what == X_ANSWERED) {
+      x_answered(f, c, i, now);
       n++;
     } else if (what == X_DATA && c->x_left == 0 && taken < TLS_X_TURN && x_turn(f, c, i)) {
       tls_frame_t h;
@@ -529,6 +570,7 @@ int tls_front_transfers(tls_front_t *f, uint8_t *buf, int64_t now) {
       c->x_front = c->out.octets;
       c->x_left = 2 + h.len;
       if (!append(f, c, &c->out, l, 2, now) || !append(f, c, &c->out, buf, h.len, now)) continue;
+      x->end = c->went + c->out.octets;
       look_at_gate(f, c, now);
       serve(f, c);
     }

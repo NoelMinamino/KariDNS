@@ -1612,6 +1612,93 @@ static void test_transfers(void) {
 
 /* A Backend that has been taken over names a channel.  What it puts there costs karidns-tls no time: it is taken, breaks the link, or is nothing to do (a state that is called work and that nobody
  * takes would keep it awake for ever).  No transfer of a channel lasts longer than its connection */
+/* A zone transfer is over when the client has the last octet: its thread waits for that, and says how it ended.  The client reads nothing at first, and all of the zone is in the kernel here */
+static void test_transfer_end(void) {
+  rig_t *const r = rig_ready();
+  _Atomic unsigned *const why = r->closed, *const cut = &r->xended[0], *const whole = &r->xended[1];
+#define NOT_YET(n) (!WAIT_FOR(atomic_load(cut) + atomic_load(whole) != (n), 1300))
+  /* it stands still for longer than any time limit of karidns-tls, also when it has said that it will ask no more: everything arrives, and the end is in order */
+  for (unsigned k = 0; k < 2; k++) {
+    SSL *const s = tls_dial_small(r);
+    const unsigned from = port_of(s);
+    const size_t all = k ? 4 * 6002 : 5 * 12002;      /* (24 KB: the kernel takes all of it at once, and nothing but the room there says that the client goes on) */
+    atomic_store(&r->xmsgs, k ? 4 : 5);
+    atomic_store(&r->xsize, k ? 6000 : 12000);
+    atomic_store(&r->mode, XFER);
+    CHECK(ask(s, 1000, 40) && (k == 0 || SSL_shutdown(s) == 0) && WAIT_FOR(stuck(r, from), 10000));
+    for (int i = 0; i < 4; i++) {
+      atomic_fetch_add(&g_tls_test_later_ms, 25000);
+      CHECK(NOT_YET(k));
+    }
+    CHECK(sleeps(r, "the end of a transfer that is not read"));
+    const uint32_t moved = atomic_load(&r->mem->x[0].moved.v);
+    uint8_t some[6002];
+    CHECK(read_all(s, some, sizeof(some)) && WAIT_FOR(atomic_load(&r->mem->x[0].moved.v) != moved, 5000));      /* (its thread hears that it goes on) */
+    CHECK(NOT_YET(k));
+    for (size_t i = sizeof(some); i < all; i += 5000) CHECK(read_all(s, some, i + 5000 < all ? 5000 : all - i));
+    CHECK(channels_free(r, k + 1) && atomic_load(whole) == k + 1);
+    if (k) CHECK(ends_well(s) && WAIT_FOR(atomic_load(&why[TLS_WHY_CLIENT]) == 1, 10000));
+    hangup(s);
+  }
+  CHECK(atomic_load(&why[TLS_WHY_IDLE]) == 0 && atomic_load(&why[TLS_WHY_STALLED]) == 0);
+  /* the Backend wants the end (a message that is none) while the last octets are on their way: no client makes that longer, also not one that goes on taking a little */
+  SSL *s = tls_dial_small(r);
+  unsigned from = port_of(s);
+  atomic_store(&r->xmsgs, 5);
+  atomic_store(&r->xsize, 12000);
+  CHECK(ask(s, 1000, 40) && WAIT_FOR(stuck(r, from), 10000) && NOT_YET(2) && ask(s, 0, 5));
+  const int64_t close_at = us_now();
+  int turns = 0;
+  for (char b[100]; turns < 1000 && atomic_load(&why[TLS_WHY_ASKED]) == 0; turns++) {
+    (void)recv(SSL_get_fd(s), b, sizeof(b), MSG_DONTWAIT);
+    usleep(20000);
+  }
+  CHECK(atomic_load(&why[TLS_WHY_ASKED]) == 1 && us_now() - close_at < 15000000 && channels_free(r, 3) && atomic_load(cut) == 1 && WAIT_FOR(!in_kernel(r, from), 10000));
+  hangup(s);
+  /* it leaves instead: what was on its way is lost, and that is not a transfer that was complete */
+  s = tls_dial_small(r);
+  from = port_of(s);
+  CHECK(ask(s, 1000, 40) && WAIT_FOR(stuck(r, from), 10000) && NOT_YET(3));
+  hangup(s);
+  CHECK(channels_free(r, 4) && atomic_load(cut) == 2);
+  /* behind the first transfer comes a large one, so the kernel always has something for this client: the first one is over when it has that */
+  s = tls_dial_small(r);
+  from = port_of(s);
+  CHECK(ask(s, 1000, 40) && WAIT_FOR(stuck(r, from), 10000));
+  atomic_store(&r->xmsgs, 60);
+  atomic_store(&r->xsize, 65535);
+  CHECK(ask(s, 2000, 40) && NOT_YET(4) && sleeps(r, "a transfer behind the end of another"));
+  CHECK(hear_transfer(s, 1000, 5, NULL) == 5 && hear_transfer(s, 2000, 20, NULL) == 20);
+  CHECK(channels_free(r, 5) && atomic_load(whole) == 3 && NOT_YET(5) && atomic_load(&r->mem->x[0].rel.v) == 5);
+  CHECK(hear_transfer(s, 2020, 40, NULL) == 40 && channels_free(r, 6) && atomic_load(whole) == 4);
+  hangup(s);
+  /* 200 small ones, one after the other and up to four at a time, with queries: none waits for a time limit or for the clock */
+  s = tls_dial(r, NULL, NULL, NULL);
+  atomic_store(&r->xmsgs, 1);
+  atomic_store(&r->xsize, 3000);
+  const int64_t t0 = us_now();
+  for (int i = 0; i < 50; i++) {
+    for (int k = 0; k < 4; k++) CHECK(ask(s, (uint16_t)(3000 + k), 40));
+    for (int k = 0; k < 4; k++) CHECK(hear(s, 3000) >= 3000);
+    CHECK(channels_free(r, 6 + 4 * (unsigned)(i + 1)));
+  }
+  printf("  200 small transfers: %lld ms\n", (long long)(us_now() - t0) / 1000);
+  CHECK(us_now() - t0 < 20000000 && atomic_load(whole) == 4 + 200);
+  /* karidns-tls ends while the last octets are on their way: they are waited for, as those of an answer are, and the client sees an end in order */
+  SSL *const last = tls_dial_small(r);
+  from = port_of(last);
+  atomic_store(&r->xmsgs, 5);
+  atomic_store(&r->xsize, 12000);
+  CHECK(ask(last, 1000, 40) && WAIT_FOR(stuck(r, from), 10000));
+  tls_proxy_stop(r->p);
+  CHECK(hear_transfer(last, 1000, 5, NULL) == 5 && ends_well(last));
+  hangup(last);
+  hangup(s);
+#undef NOT_YET
+  rig_stop(r, 0);
+  atomic_store(&g_tls_test_later_ms, 0);
+}
+
 static void test_hostile_channel(void) {
   static const char *const name[] = { "a channel with nothing in it", "messages for a client that does not read", "an end mark that says that the transfer runs", "the end mark of another use",
                                       "a position that cannot be", "octets that are no frame", "the same channel twice", "an end mark with another position", "an end mark of no kind", "a frame of another use" };
@@ -1639,7 +1726,7 @@ static void test_hostile_channel(void) {
     /* (reset: after a FIN alone the client may still read, and nothing here would find out that it does not) */
     CHECK(setsockopt(SSL_get_fd(s), SOL_SOCKET, SO_LINGER, &(struct linger){ 1, 0 }, sizeof(struct linger)) == 0);
     hangup(s);
-    CHECK(WAIT_FOR(atomic_load(&r->mem->x[5].rel.v) == 77, 5000) && sleeps(r, name[how]));
+    CHECK(WAIT_FOR((atomic_load(&r->mem->x[5].rel.v) & ~TLS_X_CUT) == 77, 5000) && sleeps(r, name[how]));
     hangup(t);
     rig_stop(r, 0);
   }
@@ -2488,7 +2575,7 @@ int main(void) {
   static const struct { const char *name; void (*f)(void); } part[] = {
     { "queries and ends", test_basic }, { "octets one at a time, many messages at once", test_pieces }, { "clients that do not read", test_slow }, { "the end while queries are open", test_ends }, { "what is left of a connection", test_leave }, { "a slow client and the end of its answer", test_tail },
     { "garbage", test_garbage }, { "records without an end", test_no_end }, { "certificates", test_certificates }, { "curves and tickets", test_handshakes }, { "many clients", test_many }, { "a Backend that breaks the link", test_broken },
-    { "zone transfers", test_transfers }, { "a Backend that misuses a transfer channel", test_hostile_channel },
+    { "zone transfers", test_transfers }, { "the end of a zone transfer", test_transfer_end }, { "a Backend that misuses a transfer channel", test_hostile_channel },
     { "sleep", test_sleeps }, { "no descriptor left", test_full_table }, { "reloads in between", test_reload_between }, { "another ca-file", test_ca_change }, { "a client's certificate that expires", test_expired }, { "time limits", test_time },
     { "the share of the handshakes: the arithmetic", test_share_count }, { "... and who is next", test_share_sources }, { "... and with clients", test_share },
     { "clients that give up", test_give_up }, { "... and a crowd of them", test_crowd },

@@ -1942,12 +1942,18 @@ answered SERVFAIL with EDE 0, as one over \fBtransfers\-out\fR, and the log has
 tries again. With a low limit on open files there are fewer, and a warning at
 the start says how many (\fBtls.transfers.limited\fR).
 .IP \(bu 2
-A secondary that stops reading is cut after \fBmax\-transfer\-idle\-out\fR. A
-transfer that is cut ends the connection without a \fBclose_notify\fR, so that
-nobody takes a part of a zone for the whole (RFC 5936 \[u00A7]2.3). The other
-transfers on that connection end with it. When \fBkaridns\-tls\fR ends or is
-started again the transfers that run are cut, and the secondaries begin them
-again.
+A transfer is over, and the log says \fBAXFR ended\fR, when the system of the
+secondary has the last octet of the zone; if the connection ends before that the
+line is \fBAXFR aborted\fR. (Over plain TCP it is said when the system here has
+it.) Until then \fBmax\-transfer\-idle\-out\fR and
+\fBmax\-transfer\-time\-out\fR hold, and no other time limit of the connection.
+.IP \(bu 2
+A secondary that takes nothing any more is cut after
+\fBmax\-transfer\-idle\-out\fR. A transfer that is cut ends the connection
+without a \fBclose_notify\fR, so that nobody takes a part of a zone for the
+whole (RFC 5936 \[u00A7]2.3). The other transfers on that connection end with
+it. When \fBkaridns\-tls\fR ends or is started again the transfers that run are
+cut, and the secondaries begin them again.
 .IP \(bu 2
 A transfer is signed (TSIG) as it is made, and over TLS up to 256 KB more than
 over TCP are on their way to the secondary. One that takes less than about 1 KB

@@ -1265,6 +1265,7 @@ static void run_front(const link_t *l, const pair_t *p) {
         }
         tls_front_sent(&f, c, have, now);
         if (have && seq % 5003 == 0) tls_front_end(&f, c, false, now);
+        if (tls_front_awaits(&f, c)) tls_front_on_way(&f, c, 0, now);
       }
       const int k = tls_front_queries(&f);
       if (k < 0) break;

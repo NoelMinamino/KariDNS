@@ -1530,7 +1530,7 @@ static const char *g_nr_tsig_name;                    /* a verified request sign
 static struct {
     bool on, no_send, no_end;               /* a message, or the end, does not get through */
     nr_reply_t *out;
-    int limits, complete, gone;
+    int limits, complete, answered, gone;
 } g_nr_way;
 static void nrw_limits(void *ch, int64_t idle_ms, int64_t until) {
     assert(ch == &g_nr_way && idle_ms == 60000 && until > 0);
@@ -1549,6 +1549,10 @@ static const char *nrw_complete(void *ch) {
     (void)ch;
     g_nr_way.complete++;
     return g_nr_way.no_end ? "the test has gone" : NULL;
+}
+static void nrw_answered(void *ch) {
+    (void)ch;
+    g_nr_way.answered++;
 }
 static void nrw_gone(void *ch) {
     (void)ch;
@@ -1590,9 +1594,9 @@ static void nr_run(nr_reply_t *out, const uint8_t *req, size_t req_len, uint16_t
     strlcpy(args->acl_view, "default", sizeof(args->acl_view));
     memset(out, 0, sizeof(*out));
     if (g_nr_way.on) {
-        static const xfr_out_ops_t ops = { nrw_limits, nrw_send, nrw_complete, nrw_gone };
+        static const xfr_out_ops_t ops = { nrw_limits, nrw_send, nrw_complete, nrw_answered, nrw_gone };
         g_nr_way.out = out;
-        g_nr_way.limits = g_nr_way.complete = g_nr_way.gone = 0;
+        g_nr_way.limits = g_nr_way.complete = g_nr_way.answered = g_nr_way.gone = 0;
         args->out = (xfr_out_t){ .transport = XFR_OVER_TLS, .fd = -1, .ops = &ops, .ch = &g_nr_way };
         args->idle_out_secs = 60;
         args->time_out_secs = 120;
@@ -1709,6 +1713,14 @@ static void test_axfr_worker_recheck_acl(void) {
             assert(rep.nmsgs == 1 && (rep.msg[3] & 0x0F) == 5);
         } else {
             assert(rep.nmsgs >= 1 && (rep.msg[3] & 0x0F) == 0 && rep.msg[7] >= 2);        /* the transfer */
+            if (pass == 4) {                                                              /* over when the client has it: done, or aborted when it left before that */
+                const uint64_t done = atomic_load(&g_xfr_out_total[1][XFR_OUT_DONE]), cut = atomic_load(&g_xfr_out_total[1][XFR_OUT_ABORTED]);
+                assert(g_nr_way.complete == 1 && g_nr_way.answered == 0);
+                g_nr_way.no_end = true;
+                nr_run(&rep, req, n, 252, NULL, el, nr_await_stub);
+                g_nr_way.no_end = false;
+                assert(rep.nmsgs >= 1 && g_nr_way.complete == 1 && atomic_load(&g_xfr_out_total[1][XFR_OUT_DONE]) == done && atomic_load(&g_xfr_out_total[1][XFR_OUT_ABORTED]) == cut + 1);
+            }
         }
         assert(atomic_load(&entry.active_axfr) == 0 && atomic_load(&entry.snapshot_refs) == 1);       /* (the thread gave its hold back either way) */
         g_nr_recheck = false;
@@ -2019,24 +2031,21 @@ static void test_axfr_worker_zone_out_of_memory(void) {
         n = nr_request(req, sizeof(req), "nr.example.com.", 251, 4242, true, true);
         req[n - 3] = 11;                                                 /* (the option: keepalive) */
         nr_run(&rep, req, n, 251, NULL, tel, nr_await_stub);
-        assert(rep.nmsgs == 1 && g_nr_way.complete == 1 && g_nr_way.gone == 1 && g_nr_way.limits == 1 && rep.msg[7] == 1 && rep.msg[11] == 1);
+        assert(rep.nmsgs == 1 && g_nr_way.complete == 0 && g_nr_way.answered == 1 && g_nr_way.gone == 1 && g_nr_way.limits == 1 && rep.msg[7] == 1 && rep.msg[11] == 1);
         assert(rep.msg[rep.len - 5] == 11 && (rep.msg[rep.len - 2] << 8 | rep.msg[rep.len - 1]) == 450);
         assert(atomic_load(&total[XFR_OUT_DONE]) == done + 1);
-        /* it does not get through, or not to its end: aborted, and not called complete */
-        for (int k = 0; k < 2; k++) {
-            g_nr_way.no_send = k == 0;
-            g_nr_way.no_end = k == 1;
-            nr_run(&rep, req, n, 251, NULL, tel, nr_await_stub);
-            assert(rep.nmsgs == k && g_nr_way.complete == k && g_nr_way.gone == 1 && atomic_load(&total[XFR_OUT_ABORTED]) == cut + 1 + (uint64_t)k && atomic_load(&total[XFR_OUT_DONE]) == done + 1);
-        }
-        g_nr_way.no_send = g_nr_way.no_end = false;
+        /* it does not get through: aborted, and not called an answer */
+        g_nr_way.no_send = true;
+        nr_run(&rep, req, n, 251, NULL, tel, nr_await_stub);
+        assert(rep.nmsgs == 0 && g_nr_way.complete == 0 && g_nr_way.answered == 0 && g_nr_way.gone == 1 && atomic_load(&total[XFR_OUT_ABORTED]) == cut + 1 && atomic_load(&total[XFR_OUT_DONE]) == done + 1);
+        g_nr_way.no_send = false;
         /* the zone does not come: SERVFAIL */
         for (int k = 0; k < 3; k++) {
             g_nr_tsig_name = k == 2 ? "k.example." : NULL;
             n = nr_request(req, sizeof(req), "nr.example.com.", 252, -1, true, true);
             req[n - 3] = k ? 12 : 11;                                    /* keepalive; Padding; Padding and signed */
             nr_run(&rep, req, n, 252, NULL, tel, nr_await_stub);
-            assert(rep.nmsgs == 1 && g_nr_way.complete == 1 && g_nr_way.gone == 1 && (rep.msg[3] & 0x0F) == 2 && rep.msg[11] == 1 + (k == 2));
+            assert(rep.nmsgs == 1 && g_nr_way.complete == 0 && g_nr_way.answered == 1 && g_nr_way.gone == 1 && (rep.msg[3] & 0x0F) == 2 && rep.msg[11] == 1 + (k == 2));
             assert((rep.len == EDNS_PAD_BLOCK) == (k > 0) && (memmem(rep.msg, rep.len, "\0\x0b\0\x02\x01\xc2", 6) != NULL) == (k == 0));
         }
         g_nr_tsig_name = NULL;
@@ -10331,7 +10340,7 @@ static void test_axfr_worker_no_apex_soa(void) {
         g_nr_way.on = tls;
         nr_run(&rep, req, n, 252, &entry, NULL, NULL);
         g_nr_way.on = false;
-        if (tls) assert(rep.nmsgs == 1 && (rep.msg[3] & 0x0F) == 2 && rep.msg[7] == 0 && g_nr_way.complete == 1 && g_nr_way.gone == 1 && atomic_load(&g_xfr_out_total[1][XFR_OUT_REJECTED]) == refused + 1);
+        if (tls) assert(rep.nmsgs == 1 && (rep.msg[3] & 0x0F) == 2 && rep.msg[7] == 0 && g_nr_way.complete == 0 && g_nr_way.answered == 1 && g_nr_way.gone == 1 && atomic_load(&g_xfr_out_total[1][XFR_OUT_REJECTED]) == refused + 1);
         else assert(rep.nmsgs == 0);
         zone_arena_destroy(test_zone_slot(&entry, 0));
         pthread_mutex_destroy(&entry.writer_lock);

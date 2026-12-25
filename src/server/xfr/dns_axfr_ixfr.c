@@ -2319,6 +2319,9 @@ static const char *xfr_out_send(const xfr_out_t *out, const uint8_t *msg, size_t
 
 /* That was the last one.  NULL, or why the client does not get them all.  (Over TCP the kernel has them, and the connection is closed behind them) */
 static const char *xfr_out_complete(const xfr_out_t *out) { return out->ops ? out->ops->complete(out->ch) : NULL; }
+static void xfr_out_answered(const xfr_out_t *out) {
+  if (out->ops) out->ops->answered(out->ch);
+}
 
 static uint8_t xfr_tap_proto(const xfr_out_t *out) { return out->transport == XFR_OVER_TLS ? DNSTAP_PROTO_DOT : IPPROTO_TCP; }
 
@@ -2523,7 +2526,7 @@ static void axfr_send_error(const xfr_out_t *out, const uint8_t *req, uint16_t r
                      (const struct sockaddr *)client_addr, client_len,
                      has_server_addr ? (const struct sockaddr *)server_addr : NULL,
                      has_server_addr, xfr_tap_proto(out));
-  if (!xfr_out_send(out, res_buf, copy_len)) (void)xfr_out_complete(out);
+  if (!xfr_out_send(out, res_buf, copy_len)) xfr_out_answered(out);
 }
 
 /* Extended AXFR (KariDNS 拡張) でしか運べないデータがゾーンにあるか。無ければ拡張を求める
@@ -3258,8 +3261,8 @@ start_done:
     if (axfr_emit_item(&ec, NULL, current_zone, frame_rr) < 0) goto axfr_error;
   }
   if (axfr_ec_finish(&ec) < 0) goto axfr_error;
-  ec.why = xfr_out_complete(out);
-  if (ec.why) goto axfr_error;
+  if (ixfr_asked && client_up_to_date) xfr_out_answered(out);
+  else if ((ec.why = xfr_out_complete(out)) != NULL) goto axfr_error;
 
   if (!(ixfr_asked && client_up_to_date))        /* (an up-to-date poll is the one line above) */
     xfr_log_ended(cip, cport, entry->domain, mn, &ec, &t0, current_serial);
@@ -3366,7 +3369,8 @@ static bool axfr_send_up_to_date_from_apex(axfr_worker_args_t *a, tsig_key_t *ts
   ec.offset = off;
   ec.answers = 1;
   xfr_arm_out_limits(a);
-  const bool sent = axfr_ec_finish(&ec) == 0 && (ec.why = xfr_out_complete(&a->out)) == NULL;
+  const bool sent = axfr_ec_finish(&ec) == 0;
+  if (sent) xfr_out_answered(&a->out);
   xfr_out_count(a->out.transport, sent ? XFR_OUT_DONE : XFR_OUT_ABORTED);
   if (sent)                        /* (a failed send: the client is gone, the connection is closed below) */
     xfr_log_udp_ixfr(cip, cport, zname, client_serial, serial, true, true);

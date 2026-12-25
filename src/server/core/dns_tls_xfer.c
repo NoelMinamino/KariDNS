@@ -34,12 +34,14 @@ void tls_xfers_down(tls_xfers_t *t) {
 /* Is there something that karidns-tls may still have to do for x?  (Never for a use on another link: its memory is not this one's) */
 static bool out(const tls_xfers_t *t, const tls_xout_t *x) { return x->named && x->epoch == t->epoch && !x->released; }
 
+static bool rel_is(uint32_t rel, uint32_t use) { return (rel & ~TLS_X_CUT) == use; }
+
 /* x_rel, looked at while something is out.  0: not given back, 1: given back, -1: a number that was never in use: the word was 0 when this use began, and only this use can be written since */
 static int look_at_release(tls_xout_t *x) {
   /* acquire: x_head is the last one when this is seen, and karidns-tls has done with the channel */
   const uint32_t rel = atomic_load_explicit(&x->m->rel.v, memory_order_acquire);
-  if (rel == x->use) x->released = true;
-  return rel == 0 ? 0 : rel == x->use ? 1 : -1;
+  if (rel_is(rel, x->use)) x->released = true;
+  return rel == 0 ? 0 : x->released ? 1 : -1;
 }
 
 int tls_xfers_free(tls_xfers_t *t) {
@@ -64,12 +66,13 @@ tls_xout_t *tls_xfers_take(tls_xfers_t *t, int i, uint32_t slot, uint64_t gen) {
   atomic_store_explicit(&m->tail.v, 0, memory_order_relaxed);      /* (karidns-tls looks here only after it has read XFER from the A ring) */
   atomic_store_explicit(&m->head.v, 0, memory_order_relaxed);
   atomic_store_explicit(&m->wait.v, 0, memory_order_relaxed);
+  atomic_store_explicit(&m->moved.v, 0, memory_order_relaxed);
   atomic_store_explicit(&m->end.v, 0, memory_order_relaxed);
   atomic_store_explicit(&m->rel.v, 0, memory_order_relaxed);
   tls_ring_x_writer(&x->r, m, t->cap);
   x->need = 0;
   x->idle_ms = x->until = 0;
-  x->moved_to = 0;
+  x->moved_to = x->moved = 0;
   x->moved_at = 0;
   x->why = NULL;
   atomic_store_explicit(&x->stop, false, memory_order_relaxed);
@@ -99,7 +102,7 @@ void tls_xfers_closed(tls_xfers_t *t, uint32_t slot, uint64_t gen) {
 static bool owes(const tls_xout_t *x) {
   const uint64_t said = atomic_load_explicit(&x->said, memory_order_acquire);
   const uint32_t kind = (uint32_t)(said >> 32) & 0xff;
-  return x->ended || kind == TLS_X_ABORTED || (kind == TLS_X_COMPLETE && atomic_load_explicit(&x->m->head.v, memory_order_relaxed) == (uint32_t)said);
+  return x->ended || kind == TLS_X_ABORTED || (kind == TLS_X_ANSWER && atomic_load_explicit(&x->m->head.v, memory_order_relaxed) == (uint32_t)said);
 }
 
 tls_broken_t tls_xfers_tick(tls_xfers_t *t, uint32_t tick) {
@@ -127,17 +130,19 @@ void tls_x_limits(tls_xout_t *x, int64_t idle_ms, int64_t until, int64_t now) {
   x->moved_at = now;
 }
 
-static bool given_back(const tls_xout_t *x) { return atomic_load_explicit(&x->m->rel.v, memory_order_acquire) == x->use; }
+static bool given_back(const tls_xout_t *x) { return rel_is(atomic_load_explicit(&x->m->rel.v, memory_order_acquire), x->use); }
 
 static int over(tls_xout_t *x, const char *why) {
   x->why = why;
   return -1;
 }
 
-/* The reasons to end that hold whatever the thread waits for.  The client takes something as long as x_head moves, or as there is room */
+/* The reasons to end that hold whatever the thread waits for.  The client takes something as long as x_head or x_moved moves, or as there is room */
 static int limits(tls_xout_t *x, bool room, int64_t now) {
-  if (room || x->r.seen != x->moved_to) x->moved_at = now;
+  const uint32_t moved = atomic_load_explicit(&x->m->moved.v, memory_order_relaxed);
+  if (room || x->r.seen != x->moved_to || moved != x->moved) x->moved_at = now;
   x->moved_to = x->r.seen;
+  x->moved = moved;
   if (atomic_load_explicit(&x->stop, memory_order_acquire)) return over(x, "the connection has ended, or karidns-tls");
   if (x->until && now >= x->until) return over(x, "a time limit of the transfer (max-transfer-time-out)");
   if (x->idle_ms && now - x->moved_at >= x->idle_ms) return over(x, "the client takes nothing (max-transfer-idle-out)");
@@ -172,9 +177,10 @@ void tls_x_mark(tls_xout_t *x, uint32_t kind) {
 }
 
 int tls_x_released(tls_xout_t *x, int64_t now) {
-  if (given_back(x)) {
+  const uint32_t rel = atomic_load_explicit(&x->m->rel.v, memory_order_acquire);
+  if (rel_is(rel, x->use)) {
     /* (karidns-tls gives a channel back in the middle when the client has gone) */
-    if (atomic_load_explicit(&x->m->head.v, memory_order_relaxed) == x->r.pos) return 1;
+    if (!(rel & TLS_X_CUT) && atomic_load_explicit(&x->m->head.v, memory_order_relaxed) == x->r.pos) return 1;
     return over(x, "the client has closed the connection");
   }
   if (tls_ring_room(&x->r) < 0) return bad_position(x);
@@ -221,6 +227,11 @@ bool tls_x_finish(tls_xout_t *x, bool complete) {
   tls_x_mark(x, TLS_X_ABORTED);
   ring(x);
   return false;
+}
+
+void tls_x_answered(tls_xout_t *x) {
+  tls_x_mark(x, TLS_X_ANSWER);
+  ring(x);
 }
 
 void tls_x_gone(tls_xout_t *x) { atomic_store_explicit(&x->runs, false, memory_order_release); }

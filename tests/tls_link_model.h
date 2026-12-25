@@ -59,6 +59,7 @@ typedef struct { tls_query_t q; uint32_t id, idx, alen; int64_t due; bool used, 
 
 typedef struct {                           /* a transfer thread */
   bool used, marked, sleeps, rung;
+  bool single;                             /* one message, which is said to be an answer: no wait */
   tls_xout_t *x;
   uint32_t slot, id, idx, epoch;
   uint32_t n, next, breaks;                /* messages; the next one; gives up before this one */
@@ -281,6 +282,8 @@ static void m_serve(model_t *m, tls_conn_t *k) {
     c->in_sock += n;
     tls_front_sent(f, k, n, m->now);
   }
+  /* what the client has not read is in the kernel here; how much of it is not told more exactly than the sockets do */
+  if (tls_front_awaits(f, k)) tls_front_on_way(f, k, c->in_sock ? c->in_sock + m_rand(m, 1 + c->in_sock / 8) : 0, m->now);
   while (tls_front_reads(k) && c->taken < c->wrote) {
     uint8_t in[400];
     uint32_t n = c->wrote - c->taken;
@@ -403,6 +406,7 @@ static void m_thread_over(model_t *m, m_thread_t *h, bool complete, bool own) {
     c->xdone[h->idx] = complete ? 1 : 2;
     c->xcut |= own;
   }
+  if (complete && !h->single && c->used && c->id == h->id) MUST(c->xgot[h->idx] == c->xn[h->idx]);      /* the client has it, not only the kernel here */
   if (complete) g_x_done++;
   else if (own) g_x_cut++;
   else g_x_gone++;
@@ -430,6 +434,10 @@ static void m_thread_step(model_t *m, m_thread_t *h) {
   } else if (h->next == h->breaks) {       /* (the zone cannot be read any further) */
     tls_x_mark(x, TLS_X_ABORTED);
     m_thread_over(m, h, false, true);
+    return;
+  } else if (h->next == h->n && h->single) {
+    tls_x_mark(x, TLS_X_ANSWER);
+    m_thread_over(m, h, true, false);
     return;
   } else if (h->next == h->n) {
     tls_x_mark(x, TLS_X_COMPLETE);
@@ -469,6 +477,7 @@ static bool m_xfer(model_t *m, const tls_query_t *q, uint32_t id, uint32_t idx) 
   h->x = tls_xfers_take(&w->t, i, q->slot, q->gen);
   tls_x_limits(h->x, idle, until, m->now);
   if (!m->calm && !m_rand(m, 6)) h->breaks = m_rand(m, h->n + 1);
+  else if (h->n == 1) h->single = m_rand(m, 2);
   const uint32_t n = h->n;
   m_client_t *const c = &m->cl[q->slot];
   for (uint32_t k = 0; k < (uint32_t)TLS_XFER_CHANNELS; k++) g_x_twice += (int)k != i && m->th[k].used && m->th[k].id == id;

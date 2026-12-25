@@ -213,6 +213,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                     r = tls_x_released(x, now);
                     must(r <= 0 || work);
                 } else if (v & 0x80) {
+                    if (v & 0x40) {
+                        tls_x_mark(x, TLS_X_ANSWER);
+                        tls_x_gone(x);
+                        th[c].runs = false;
+                        break;
+                    }
                     tls_x_mark(x, TLS_X_COMPLETE);
                     th[c].marked = true;
                     r = 0;
@@ -236,8 +242,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                 if ((v >> 2 & 7) == 0) atomic_store(&m->tail.v, x);
                 if ((v >> 2 & 7) == 1) atomic_store(&m->end.v, (uint64_t)x << 32 | w);
                 if ((v >> 2 & 7) == 2) atomic_store(&m->wait.v, x);
-                if ((v >> 2 & 7) == 3 || (v >> 2 & 7) == 4) atomic_store(&m->head.v, x);
-                if ((v >> 2 & 7) >= 5) atomic_store(&m->rel.v, x);
+                if ((v >> 2 & 7) == 3) atomic_store(&m->head.v, x);
+                if ((v >> 2 & 7) == 4) atomic_store(&m->moved.v, x);
+                if ((v >> 2 & 7) >= 5) atomic_store(&m->rel.v, (v >> 2 & 7) == 7 ? x | TLS_X_CUT : x);
                 break;
             }
             default: {                     /* a turn */

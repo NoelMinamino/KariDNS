@@ -5,7 +5,8 @@
 #   C  client certificates (a listener with ca-file): a good one, none, an expired one, one of another CA, one that is only for servers; and reloads: a ca-file for a listener that had none, one that cannot be
 #      loaded, another one, a karidns-tls that is killed after them.  A zone for `transport tls { any; }` is only ever given to a client whose certificate the ca-file of the configuration in force accepts
 #   D  one connection: 5 transfers of the same zone and 50 queries, all at once; the queries do not wait for the transfers
-#   E  clients that ask and leave at once, and one that reads the last octets slowly for longer than karidns-tls may keep a channel: nobody is called broken, and no channel is lost
+#   E  clients that ask and leave at once, and one that reads the last octets slowly for longer than karidns-tls may keep a channel: nobody is called broken, and no channel is lost; one that
+#      takes nothing for 45 s with 60 KB to come: it gets all of it, and the log calls the transfer ended only then; one that leaves instead: aborted
 #   F  a client that reads nothing: DNS over TLS and TCP go on, max-transfer-idle-out ends it; more transfers than transfers-out, and more than the 32 channels: SERVFAIL
 #   G  during a transfer: a reload (it goes on, with the old zone), karidns-tls killed, karidns-tls stopped (SIGSTOP), a crash of the server with restart-on-crash, its end.  A transfer that was cut is
 #      seen as cut by its client, without a close_notify
@@ -287,10 +288,14 @@ if [ $HAVE_SSL = 1 ]; then
     wait_for 20 test -f "$W/idle" && wait_for 5 running 1 && dot_ok && tcp_ok && udp_ok && pass "beside a client that reads nothing DNS over TLS, TCP and UDP are answered" || fail "beside a client that reads nothing: $(cat "$W/idle.out")"
 
     # ---------------------------------------------------------------- E
+    ended() { tail -n "+$((_late0 + 1))" "$W/logs/xo.log" | grep -c "mid.test/IN'.*$1"; }
+    _late0=$(xo_lines); xc late mid.test 60000 45 "$W/late" > "$W/late.out" 2>&1 &
+    LATE=$!; BG="$BG $LATE"
+    wait_for 30 test -f "$W/late" || fail "a client that stops before the end: $(cat "$W/late.out")"
     xc slow big.test 131072 45 > "$W/slow.out" 2>&1 &
     SLOW=$!; BG="$BG $SLOW"
     o=$(xc leave big.test 150)
-    left() { [ "$(stat_of transfers)" -le 2 ]; }
+    left() { [ "$(stat_of transfers)" -le 3 ]; }
     [ "$o" = "left=150" ] && wait_for 20 left && [ "$(stat_of link_broken)" = 0 ] && [ "$(stat_of starts)" = "$STARTS" ] && pass "150 clients that ask and leave: no channel is lost, and karidns-tls is not blamed" \
         || fail "clients that leave: $o; running $(stat_of transfers), broken $(stat_of link_broken), starts $(stat_of starts)"
 
@@ -301,9 +306,18 @@ if [ $HAVE_SSL = 1 ]; then
     wait_for 5 later; was=$(stat_of transfers); o=$(xc many big.test 40)
     [ "$o" = "whole=$((32 - was)) refused=$((8 + was))" ] && grep -q "quota reached (32 transfers over TLS at the same time)" "$W/logs/xo.log" && pass "40 more at once beside $was: 32 have a channel and are whole, the others are answered SERVFAIL ($o)" \
         || fail "more than 32 at once, beside $was: $o; the log: $(grep -i quota "$W/logs/xo.log" | head -2)"
+    _early=$(ended 'AXFR ended'); [ ! -s "$W/late.out" ] || _early="(too late to say)"
     wait "$SLOW"; o=$(cat "$W/slow.out")
     [ "${o#whole seconds=}" -ge 40 ] 2>/dev/null && _o=slow || _o=$o
     case $_o in slow) pass "a client that reads the end of a zone at 1000 octets a second for 45 s has the whole zone ($o)" ;; *) fail "a slow reader: $o" ;; esac
+    # (the other one began a moment before it, and goes on after 45 s too)
+    wait "$LATE"; o=$(cat "$W/late.out")
+    [ "$o" = whole ] && pass "a client that takes nothing for 45 s, with 60 KB to come, gets all of it" || fail "a client that takes nothing for 45 s: $o"
+    twice() { [ "$(ended 'AXFR ended')" = 2 ]; }
+    [ "$_early" = 1 ] && wait_for 10 twice && [ "$(ended aborted)" = 0 ] && pass "... and the log calls its transfer ended then, and not before" || fail "the log of that transfer: ended $_early times while it stood still (1: the one before it), $(ended 'AXFR ended') times at the end, aborted $(ended aborted) times"
+    _late0=$(xo_lines); o=$(xc late mid.test 60000 1 "$W/late2" leave)
+    gave_up() { [ "$(ended 'AXFR aborted: the client has closed the connection')" = 1 ]; }
+    [ "$o" = left ] && wait_for 10 gave_up && [ "$(ended 'AXFR ended')" = 1 ] && pass "one that leaves with 60 KB to come: aborted, and not called ended" || fail "one that leaves before the end: $o; ended $(ended 'AXFR ended') times (1: the one before it); $(tail -2 "$W/logs/xo.log")"
     [ "$(stat_of link_broken)" = 0 ] && [ "$(stat_of starts)" = "$STARTS" ] && pass "... and karidns-tls is not blamed for it" || fail "after a slow reader: broken $(stat_of link_broken), starts $(stat_of starts)"
     wait_for 90 said "$_idle0" "big.test/IN'.*aborted: the client takes nothing (max-transfer-idle-out)" && pass "max-transfer-idle-out 1 ends the client that reads nothing" || fail "max-transfer-idle-out: $(tail -2 "$W/logs/xo.log")"
     : > "$W/idle.go"; wait "$IDLE"
