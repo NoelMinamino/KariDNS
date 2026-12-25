@@ -9,6 +9,8 @@
 #   - a burst (3x for 2 s) and then 0.5x: the 0.5x after it is answered (an overload leaves nothing behind that keeps dropping);
 #   - no starvation: after 10x, the names of the overload are answered at 0.5x;
 #   - TCP (dag +tcp) and names that no zone has (REFUSED) go through the same hand-off; no zone is read from the database (store.cold.fetch);
+#   - TCP, 3 queries in one write whose names are too long to hand off (their text has more than 255 characters), every page cold: the worker looks each up itself and waits for the disk, and
+#     the answers before it do not wait too (a segment each, looked at with tcpdump);
 #   - the shipped defaults with the real mincore(2): every query answered, nothing dropped.
 # A failed phase prints the counters of that phase (shed_admit, attach_shed, park time-outs, walks against hand-offs, admit paused / stale), so that a chance failure says where the queries went.
 # Needs root (the loader runs as nobody), sqlite3, karidns-evict, the loader, dnsqps, dag.  SKIP without them.
@@ -43,6 +45,7 @@ chmod 755 "$T"
 SRV=""
 cleanup() {
     set +e
+    kari_kill_tree ${_ks_pid:-}                     # (tcpdump: kari_tcp_segments)
     [ -n "$SRV" ] && kari_kill_tree "$SRV"
     kari_kill_conf "$T/a.conf"
     if [ -n "${KEEP:-}" ]; then echo "(kept $T)"; else rm -rf "$T"; fi
@@ -68,7 +71,7 @@ KA="./karictl -c $T/a.ctl.conf"
 conf() {   # conf "extra database statements"
     cat > "$T/a.conf" <<EOF
 options {
-    user "nobody"; pid-file "none"; listen-on { 127.0.0.1; }; port $PA; notify no;
+    user "nobody"; pid-file "none"; listen-on { 127.0.0.1; }; port $PA; notify no; tcp-connection-reuse yes;
     database { driver sqlite3; database-file "$T/db/z.db"; loader-user "nobody"; loader-path "$T/karidns-dbloader"; acl-ceiling { 127.0.0.1; };
                store "$T/store"; store-mode copy; $1 };
 };
@@ -172,6 +175,20 @@ done
 snap S1
 [ "$(d S0 S1 cold_fetch)" = 0 ] && pass "no stored zone was read from the database (store.cold.fetch)" || fail "stored zones were read from the database: store.cold.fetch +$(d S0 S1 cold_fetch)"
 grep -c "SERVFAIL" "$T"/*.json 2>/dev/null | grep -v ":0$" | grep -q . && fail "SERVFAIL in a load: $(grep -l SERVFAIL "$T"/*.json)" || pass "no SERVFAIL in any load"
+stop_srv
+
+echo "== TCP: names that cannot be handed off, every page cold: an answer does not wait for the lookup behind it"
+conf "store-hot-list no; store-threads 2;"
+start_srv KARIDNS_TEST_COLD_PCT=100
+./dag @127.0.0.1 -p "$PA" +tcp +nohexdump +time=10 +tries=1 www.z1.test A 2>&1 | grep -q "status: NOERROR" && pass "the zone is in memory" || fail "www.z1.test is not answered"
+L=$(perl -e 'print "\001" x 60'); H0=$(sf store.cold_page.handed_off)
+kari_tcp_segments "$PA" "$T" perl tests/db/dns_tcp_probe.pl 127.0.0.1 "$PA" pipeline "a.$L.$L.z1.test" "b.$L.$L.z1.test" "c.$L.$L.z1.test" > "$T/probe.out" 2>&1; r=$?
+if [ $r = 2 ]; then echo "  SKIP: no tcpdump here: the segments of three answers"
+else
+    [ "$(grep -c 'rcode=3 an=0' "$T/probe.out")" = 3 ] && [ "$(grep -c . "$T/segments")" = 3 ] && [ "$(sort -u "$T/segments" | wc -l | tr -d ' ')" = 1 ] && pass "three answers in a segment each" ||
+        fail "three names that cannot be handed off: segments of '$(tr '\n' ' ' < "$T/segments")' octets; $(tr '\n' ' ' < "$T/probe.out")"
+    [ "$(sf store.cold_page.handed_off)" = "$H0" ] && pass "none of them was handed off" || fail "a name was handed off ($H0, $(sf store.cold_page.handed_off))"
+fi
 stop_srv
 
 echo "== the shipped defaults, the real mincore(2)"
