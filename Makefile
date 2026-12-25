@@ -2220,7 +2220,12 @@ INST_VARDB = vardir:-:$(VARDB)
 INST_SERVER = $(INST_VARDB) $(BINMODE):karidns:$(SBINDIR)/karidns $(BINMODE):karidns-tls:$(LIBEXECDIR)/karidns-tls $(BINMODE):karictl:$(BINDIR)/karictl $(BINMODE):karicheck:$(BINDIR)/karicheck \
 	$(BINMODE):karidns-signzone:$(BINDIR)/karidns-signzone $(BINMODE):karidns-tapstat:$(BINDIR)/karidns-tapstat $(BINMODE):packaging/freebsd/rc.d/karidns:$(RCDIR)/karidns \
 	0644:karidns.conf.sample:$(SYSCONFDIR)/karidns/karidns.conf.sample 0644:karictl.conf.sample:$(SYSCONFDIR)/karidns/karictl.conf.sample \
-	0644:packaging/freebsd/zones/example.test.zone.sample:$(SYSCONFDIR)/karidns/zones/example.test.zone.sample
+	0644:packaging/freebsd/zones/example.test.zone.sample:$(SYSCONFDIR)/karidns/zones/example.test.zone.sample $(INST_MONITORING)
+# the scripts and configurations of docs/monitoring.md (0.8 B6)
+INST_MONITORING = $(BINMODE):contrib/monitoring/karidns-probe.sh:$(DATADIR)/monitoring/karidns-probe.sh $(BINMODE):contrib/monitoring/karidns-alert.sh:$(DATADIR)/monitoring/karidns-alert.sh \
+	$(BINMODE):contrib/monitoring/karidns-textfile.sh:$(DATADIR)/monitoring/karidns-textfile.sh 0444:contrib/monitoring/karidns-syslog.conf:$(DATADIR)/monitoring/karidns-syslog.conf \
+	0444:contrib/monitoring/karidns-rules.yml:$(DATADIR)/monitoring/karidns-rules.yml 0444:contrib/monitoring/fluent-bit.conf:$(DATADIR)/monitoring/fluent-bit.conf \
+	0444:contrib/monitoring/fluent-bit-parsers.conf:$(DATADIR)/monitoring/fluent-bit-parsers.conf
 # the remote control channel (0.8 B1): a package of its own, not a part of `make install`
 INST_CTRL = $(BINMODE):karidns-ctrl:$(BINDIR)/karidns-ctrl $(BINMODE):karidns-ctrl-tx:$(LIBEXECDIR)/karidns-ctrl-tx
 INST_DAG = $(BINMODE):dag:$(BINDIR)/dag $(BINMODE):dnsqps:$(BINDIR)/dnsqps $(BINMODE):dnsherd:$(BINDIR)/dnsherd
@@ -2256,7 +2261,7 @@ INST_MAN_DB = man:man/karidns-dbloader.8:$(MANDIR)/man8/karidns-dbloader.8 man:m
 INST_MAN_CTRL = man:man/karidns-ctrl.8:$(MANDIR)/man8/karidns-ctrl.8
 INST_MAN_SIGNER = man:man/karidns-signer.8:$(MANDIR)/man8/karidns-signer.8
 INST_MAN_WEBADMIN = man:man/karidns-webadmin.8:$(MANDIR)/man8/karidns-webadmin.8
-INST_DOCS_SERVER = 0444:docs/karidns.md:$(DOCDIR)/karidns.md 0444:docs/karictl.md:$(DOCDIR)/karictl.md 0444:docs/karicheck.md:$(DOCDIR)/karicheck.md 0444:docs/errors.md:$(DOCDIR)/errors.md \
+INST_DOCS_SERVER = 0444:docs/karidns.md:$(DOCDIR)/karidns.md 0444:docs/karictl.md:$(DOCDIR)/karictl.md 0444:docs/karicheck.md:$(DOCDIR)/karicheck.md 0444:docs/errors.md:$(DOCDIR)/errors.md 0444:docs/monitoring.md:$(DOCDIR)/monitoring.md \
 	0444:docs/karidns-signzone.md:$(DOCDIR)/karidns-signzone.md 0444:docs/karidns-tapstat.md:$(DOCDIR)/karidns-tapstat.md
 INST_DOCS_DAG = 0444:docs/dag.md:$(DOCDIR)/dag.md 0444:docs/dag_replay.md:$(DOCDIR)/dag_replay.md 0444:docs/dnsqps.md:$(DOCDIR)/dnsqps.md 0444:docs/dnsherd.md:$(DOCDIR)/dnsherd.md
 INST_DOCS_DB = 0444:docs/karidns-dbloader.md:$(DOCDIR)/karidns-dbloader.md 0444:docs/karidns-zone.md:$(DOCDIR)/karidns-zone.md

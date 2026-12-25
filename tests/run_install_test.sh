@@ -56,7 +56,7 @@ fown() { if [ "$OS" = FreeBSD ] || [ "$OS" = Darwin ]; then stat -f '%u:%g' "$1"
 S=$T/src
 mkdir -p "$S/signer" "$S/webadmin" "$S/node"
 cp Makefile configure VERSION LICENSE README.md ./*.sample "$S/"
-cp -R man docs db packaging "$S/"
+cp -R man docs db packaging contrib "$S/"
 cp -R signer/bin signer/lib signer/package.json signer/package-lock.json "$S/signer/"
 cp -R webadmin/bin webadmin/lib webadmin/ui webadmin/package.json webadmin/package-lock.json "$S/webadmin/"
 cp -R node/lib node/package.json "$S/node/"
@@ -290,7 +290,7 @@ fi
 echo "-- the documented sequence: ./configure; make; make karidns-dbloader karidns-zone (with DB drivers); make install"
 B=$T/build
 mkdir -p "$B"
-(cd "$ROOT" && cp Makefile configure VERSION LICENSE README.md ./*.sample "$B/" && tar -cf - $(find src -name '*.[ch]') | tar -xf - -C "$B" && cp -R tools man docs db packaging "$B/") || bad "copying the sources"
+(cd "$ROOT" && cp Makefile configure VERSION LICENSE README.md ./*.sample "$B/" && tar -cf - $(find src -name '*.[ch]') | tar -xf - -C "$B" && cp -R tools man docs db packaging contrib "$B/") || bad "copying the sources"
 cat > "$T/cc" <<'EOF'
 #!/bin/sh
 # a compiler stub: writes the file of -o (an executable script), compiles nothing

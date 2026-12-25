@@ -16,6 +16,8 @@ The code names the problem. Use it in alert rules and to find the line in the ta
 - `[Frontend]` stands for `[Frontend 0]`, `[Frontend 1]`, ... too: the number is the router.
 - An error at the start is also printed on standard error, there without the code in some cases.
 
+Which codes deserve an alarm, and how a person is told: [monitoring.md](monitoring.md).
+
 The messages of `karicheck` have codes of their own ([karicheck(8)](karicheck.md)). Codes for the network control channel will be added with that function.
 
 ## The start
