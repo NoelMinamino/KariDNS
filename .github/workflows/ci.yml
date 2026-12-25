@@ -845,7 +845,8 @@ jobs:
             # curl: tests/run_release_roundtrip_test.sh talks to the karidns-webadmin API with it
             # bind920 (named, with bind-tools and libidn2): the differential checks against BIND (tests/run_bind_differential_test.sh,
             # tests/run_nsec3_owner_query_test.sh); ldns (ldns-signzone): tests/run_karicheck_zonemd_ldns_test.sh
-            sh .github/scripts/pkg-install.sh node24 npm-node24 bind-tools bind920 ldns curl
+            # bind920 and nsd: the secondaries of tests/run_xot_interop_test.sh
+            sh .github/scripts/pkg-install.sh node24 npm-node24 bind-tools bind920 nsd ldns curl
             (cd signer && npm ci --ignore-scripts)
             (cd webadmin && npm ci --ignore-scripts)
             echo "::endgroup::"
