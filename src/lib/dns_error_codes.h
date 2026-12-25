@@ -75,9 +75,10 @@ X (TLS_CERT_REFUSED, "tls.cert.refused", "E", 6, "TLS", "the certificate, the ke
 X (TLS_CERT_NONE, "tls.cert.none", "C", 1, "TLS", "a listener of DNS over TLS has no usable certificate: it closes every connection")
 X (TLS_LISTENER_CLOSED, "tls.listener.closed", "C", 1, "TLS", "after a crash an address of listen-on ... tls cannot be opened: the server runs without this listener and tries it again")
 X (TLS_OFF, "tls.off", "C", 1, "TLS", "after a crash DNS over TLS cannot be set up: the server runs without it until it is restarted")
+X (TLS_TRANSFERS_LIMITED, "tls.transfers.limited", "W", 1, "TLS", "the limit on open files leaves room for fewer than 32 zone transfers at the same time over TLS")
 X (TLS_CLIENTS_LIMITED, "tls.clients.limited", "W", 1, "TLS", "the limit on open files allows fewer clients over TLS than tls-clients says: the lower number is in force")
 X (TLS_LINK_BROKEN, "tls.link.broken", "E", 1, "TLS", "karidns-tls broke the rules of its link to the server, or stood still; it is stopped and started again")
-X (TLS_LINK_LOST, "tls.link.lost", "E", 4, "TLS", "the server could not take its end of the link to a karidns-tls that was started: no DNS over TLS; it is started again and tried anew")
+X (TLS_LINK_LOST, "tls.link.lost", "E", 5, "TLS", "the server could not take its end of the link to a karidns-tls that was started: no DNS over TLS; it is started again and tried anew")
 X (TLS_PROXY_STOPPED, "tls.proxy.stopped", "E", 2, "Manager", "karidns-tls ended by itself, was killed or had to be stopped; it is started again")
 X (TLS_PROXY_UNUSABLE, "tls.proxy.unusable", "E", 2, "Manager", "karidns-tls cannot be started")
 

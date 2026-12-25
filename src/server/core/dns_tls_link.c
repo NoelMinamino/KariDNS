@@ -20,6 +20,13 @@ tls_shm_t *g_tls_shm;
 bool g_tls_may_miss;
 _Atomic bool g_tls_off;
 _Atomic int g_tls_listen_closed;
+_Atomic int g_tls_transfers;
+uint32_t g_tls_channels = TLS_XFER_CHANNELS;
+
+uint32_t tls_channels_for(long long left) {
+  const long long each = TLS_BACKEND_FDS(1) - TLS_BACKEND_FDS(0), n = (left - TLS_BACKEND_FDS(0)) / each;
+  return left < 0 || n > (long long)TLS_XFER_CHANNELS ? TLS_XFER_CHANNELS : n > 0 ? (uint32_t)n : 0;
+}
 
 static void request(uint32_t type, uint32_t a, uint32_t b) {
   const tls_req_msg_t q = { type, a, b };
@@ -29,13 +36,14 @@ static void request(uint32_t type, uint32_t a, uint32_t b) {
 /* ---- the link ---- */
 
 /* The descriptors are what the manager meant to send, and get no more rights than that: looked at first, because with PROC_TRAPCAP the first use without the right ends the process */
-static bool link_fds_ok(const int fd[TLS_LINK_FDS]) {
+static bool link_fds_ok(const int *fd, int n) {
   cap_rights_t want[TLS_LINK_FDS], have;
   cap_rights_init(&want[TLS_LINK_MEM], CAP_MMAP_RW);
   cap_rights_init(&want[TLS_LINK_BELL], CAP_EVENT);
   cap_rights_init(&want[TLS_LINK_PEER_BELL], CAP_WRITE);
   cap_rights_init(&want[TLS_LINK_CHAN], CAP_SEND);
-  for (int i = 0; i < TLS_LINK_FDS; i++) {
+  for (int i = TLS_LINK_XBELL; i < TLS_LINK_FDS; i++) cap_rights_init(&want[i], CAP_EVENT);
+  for (int i = 0; i < n; i++) {
     if (cap_rights_get(fd[i], &have) != 0) {
       if (errno == ENOSYS) continue;       /* (a kernel without Capsicum) */
       return false;
@@ -45,11 +53,19 @@ static bool link_fds_ok(const int fd[TLS_LINK_FDS]) {
   return true;
 }
 
+static _Atomic int g_links;                /* those that are there */
+
 static void link_free(tls_link_t *l) {
+  atomic_fetch_sub_explicit(&g_links, 1, memory_order_relaxed);
   if (l->mem) (void)munmap(l->mem, sizeof(*l->mem));
   for (int i = 0; i < TLS_LINK_FDS; i++)
     if (l->fd[i] >= 0) close(l->fd[i]);
   free(l);
+}
+
+tls_link_t *tls_link_get(tls_link_t *l) {
+  atomic_fetch_add_explicit(&l->users, 1, memory_order_relaxed);
+  return l;
 }
 
 void tls_link_put(tls_link_t *l) {
@@ -78,16 +94,23 @@ int tls_link_recv(tls_link_t **out, uint32_t *epoch) {
     request(TLS_REQ_LISTENER, m.epoch, 0);
     return TLS_CTL_LISTENER;
   }
-  tls_link_t *const l = m.magic == TLS_CTL_MAGIC && m.type == TLS_CTL_LINK && n == TLS_LINK_FDS && m.epoch != 0 ? calloc(1, sizeof(*l)) : NULL;
+  const bool link = m.magic == TLS_CTL_MAGIC && m.type == TLS_CTL_LINK && n == TLS_LINK_XBELL + (int)g_tls_channels && m.epoch != 0;
+  if (link && atomic_load_explicit(&g_links, memory_order_relaxed) > TLS_OLD_LINKS) {
+    for (int i = 0; i < n; i++) close(fd[i]);
+    syslog(LOG_ERR, "[TLS] (tls.link.lost) the link to karidns-tls is not taken: zone transfers over %d older ones have not ended yet.  No DNS over TLS until they have; karidns-tls is started again and tried anew", TLS_OLD_LINKS);
+    return 0;
+  }
+  tls_link_t *const l = link ? calloc(1, sizeof(*l)) : NULL;
   if (!l) {
     for (int i = 0; i < n; i++) close(fd[i]);
     syslog(LOG_ERR, "[TLS] (tls.link.lost) a message about karidns-tls cannot be used (type %u, %d descriptors).  No DNS over TLS until this works; karidns-tls is started again and tried anew", m.type, n);
     return 0;
   }
-  memcpy(l->fd, fd, sizeof(l->fd));
+  for (int i = 0; i < TLS_LINK_FDS; i++) l->fd[i] = i < n ? fd[i] : -1;
   l->epoch = m.epoch;
   atomic_init(&l->users, 1);
-  void *const p = link_fds_ok(l->fd) ? mmap(NULL, sizeof(tls_link_mem_t), PROT_READ | PROT_WRITE, MAP_SHARED, l->fd[TLS_LINK_MEM], 0) : MAP_FAILED;
+  atomic_fetch_add_explicit(&g_links, 1, memory_order_relaxed);
+  void *const p = link_fds_ok(l->fd, n) ? mmap(NULL, sizeof(tls_link_mem_t), PROT_READ | PROT_WRITE, MAP_SHARED, l->fd[TLS_LINK_MEM], 0) : MAP_FAILED;
   if (p == MAP_FAILED) {
     syslog(LOG_ERR, "[TLS] (tls.link.lost) the link to karidns-tls cannot be used: %m.  No DNS over TLS until this works; karidns-tls is started again and tried anew");
     link_free(l);
@@ -174,11 +197,11 @@ size_t tls_format_stats(char *buf, size_t cap, uint64_t queries) {
                  "tls.enabled=1\ntls.running=%d\ntls.active=%llu\ntls.accepted=%llu\ntls.refused=%llu\ntls.handshakes=%llu\ntls.handshake_errors=%llu\n"
                  "tls.memory_closes=%llu\ntls.reloads=%llu\ntls.reload_errors=%llu\ntls.starts=%llu\ntls.listeners_down=%d\ntls.listeners_closed=%d\n"
                  "tls.late_wakes=%llu\ntls.unanswered=%llu\ntls.late_answers=%llu\ntls.link_broken=%llu\ntls.channel_full=%llu\ntls.updates_refused=%llu\n"
-                 "tls.queries=%llu\ntls.down_why=%llu\ntls.down_detail=%llu\ntls.handshakes_delayed=%llu\ntls.handshake_cpu_ms=%llu\n",
+                 "tls.queries=%llu\ntls.down_why=%llu\ntls.down_detail=%llu\ntls.handshakes_delayed=%llu\ntls.handshake_cpu_ms=%llu\ntls.transfers=%d\n",
                  V(pid) != 0, V(active), V(accepted), V(refused), V(handshakes), V(handshake_errors), V(memory_closes), V(reloads), V(reload_errors), V(starts),
                  __builtin_popcount(atomic_load_explicit(&t->listeners_down, memory_order_relaxed)), atomic_load_explicit(&g_tls_listen_closed, memory_order_relaxed),
                  V(late_wakes), V(unanswered), V(late_answers), V(link_broken), V(channel_full), V(updates_refused), (unsigned long long)queries, V(down_why), V(down_detail),
-                 V(handshakes_delayed), V(handshake_cpu_us) / 1000);
+                 V(handshakes_delayed), V(handshake_cpu_us) / 1000, atomic_load_explicit(&g_tls_transfers, memory_order_relaxed));
 #undef V
   }
   return snprintf_len(n, cap);

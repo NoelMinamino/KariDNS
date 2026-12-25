@@ -769,7 +769,8 @@ static void test_transfer_thread(void) {
     tls_xmem_t *const m = &mem->x[0];
     _Atomic uint64_t late = 0;
     tls_rings_t mine = { 0 };
-    tls_xout_t *const x = tls_xfers_take(t, 0, 0, 1, k == TOO_SLOW ? 150 : 0, 0, now_us() / 1000);
+    tls_xout_t *const x = tls_xfers_take(t, 0, 0, 1);
+    tls_x_limits(x, k == TOO_SLOW ? 150 : 0, 0, now_us() / 1000);
     tls_xfers_named(t, 0);
     tls_sleeper_init(&x->sleeper, k == NO_KQUEUE ? xbell : kq, xbell, &m->wait.v, &late);
     x->sleeper.net_ms = 20000;             /* (what follows comes by the bell or not at all) */
@@ -1078,7 +1079,8 @@ static bool answer_xfer(const link_t *l, const pair_t *p, tls_back_t *b, tls_xfe
   const int i = tls_xfers_free(t);
   if (i < 0) return false;
   if (th[i].there) pthread_join(th[i].th, NULL);
-  tls_xout_t *const x = tls_xfers_take(t, i, q->slot, q->gen, 60000, 0, now_us() / 1000);
+  tls_xout_t *const x = tls_xfers_take(t, i, q->slot, q->gen);
+  tls_x_limits(x, 60000, 0, now_us() / 1000);
   tls_sleeper_init(&x->sleeper, kq[i], l->xbell[i], &l->mem->x[i].wait.v, &l->stats->late_wakes);
   x->sleeper.net_ms = p->net_ms;
   x->t_wait = &l->mem->t_wait.v;

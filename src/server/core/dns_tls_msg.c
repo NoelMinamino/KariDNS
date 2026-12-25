@@ -18,6 +18,7 @@
 #include "dns_store_status.h"
 #include "dns_thread_name.h"
 #include "dns_tls_link.h"
+#include "dns_tls_xfer.h"
 
 #define QUERIES 64                         /* of a turn: then the queries that waited, and the new connections */
 #define BELL_EVERY 16                      /* answers: karidns-tls begins with the first ones while the others are made */
@@ -64,6 +65,13 @@ typedef struct {                           /* by slot, beside its tls_slot_t */
   uint32_t nupdate;                        /* updates that wait or run */
 } client_t;
 
+/* What a transfer thread has of a channel.  The thread writes nothing here, and kd-tls only while no thread has the channel (tls_xfers_free()) */
+typedef struct {
+  tls_xout_t *x;
+  tls_link_t *link;                        /* a user of it for as long as the thread runs */
+  int kq;                                  /* made at the start and kept: the bell of the channel of every link that is there, and EVFILT_USER for the stop */
+} way_t;
+
 /* An UPDATE that may be done and waits for its turn */
 typedef struct update {
   struct update *next;
@@ -98,6 +106,11 @@ typedef struct {
   uint32_t nupdate;                        /* those, and the one that runs */
   bool update_runs, update_orphan;         /* one runs; and its connection is gone */
   uint32_t update_slot;
+  tls_xfers_t x;                           /* the zone transfers */
+  way_t way[TLS_XFER_CHANNELS];
+  uint32_t x_tick;
+  const tls_query_t *asks;                 /* for xfer_channel(): the query that msg_serve() looks at, */
+  int taken_way;                           /* and the channel that it was given; -1: none */
   bool knock;                              /* a listener has clients */
   bool resting;                            /* the listeners are off until the window is over */
   int next_listener;                       /* who is asked first in the next turn */
@@ -311,10 +324,84 @@ static void client_gone(srv_t *s, uint32_t slot) {
   s->cl[slot].nupdate = 0;
 }
 
+/* ---- zone transfers ---- */
+
+static void way_limits(void *ch, int64_t idle_ms, int64_t until) { tls_x_limits(((way_t *)ch)->x, idle_ms, until, dns_mono_ms()); }
+static const char *way_send(void *ch, const uint8_t *msg, size_t len) {
+  tls_xout_t *const x = ((way_t *)ch)->x;
+  return tls_x_send(x, msg, len) ? NULL : x->why;
+}
+static const char *way_complete(void *ch) {
+  tls_xout_t *const x = ((way_t *)ch)->x;
+  return tls_x_finish(x, true) ? NULL : x->why;
+}
+#ifdef KARIDNS_UNIT_TEST
+void (*g_tls_test_way_ends)(void);         /* a transfer thread that is about to let go of its link */
+#endif
+static void way_gone(void *ch) {
+  tls_xout_t *const x = ((way_t *)ch)->x;
+  tls_link_t *const l = ((way_t *)ch)->link;
+  if (atomic_load_explicit(&x->said, memory_order_relaxed) == 0) (void)tls_x_finish(x, false);      /* (our own word: this thread has not said how it ended) */
+#ifdef KARIDNS_UNIT_TEST
+  if (g_tls_test_way_ends) g_tls_test_way_ends();
+#endif
+  atomic_fetch_sub_explicit(&g_tls_transfers, 1, memory_order_relaxed);
+  tls_x_gone(x);                           /* from here on *ch may belong to another one */
+  tls_link_put(l);
+}
+static const xfr_out_ops_t k_way = { way_limits, way_send, way_complete, way_gone };
+
+/* msg_env_t.xfr_channel.  The words of the channel are 0 before the thread starts, and XFER is written after that (query()): when no thread can be started karidns-tls has heard nothing, and the client
+ * gets an ordinary answer */
+static bool xfer_channel(void *arg, xfr_out_t *out) {
+  srv_t *const s = arg;
+  const int i = tls_xfers_free(&s->x);
+  if (i < 0) return false;
+  way_t *const w = &s->way[i];
+  w->x = tls_xfers_take(&s->x, i, s->asks->slot, s->asks->gen);
+  w->link = tls_link_get(s->link);
+  tls_sleeper_init(&w->x->sleeper, w->kq, s->link->fd[TLS_LINK_XBELL + i], &w->x->m->wait.v, &g_tls_shm->late_wakes);
+  w->x->t_wait = &s->link->mem->t_wait.v;
+  w->x->t_bell = s->link->fd[TLS_LINK_PEER_BELL];
+  atomic_fetch_add_explicit(&g_tls_transfers, 1, memory_order_relaxed);
+  out->ops = &k_way;
+  out->ch = w;
+  s->taken_way = i;
+  return true;
+}
+
+/* The thread runs: karidns-tls hears of the channel, which ends the query.  false: no room for that (cannot be: as for an answer) */
+static bool xfer_say(srv_t *s, const tls_query_t *q) {
+  const int i = s->taken_way, r = tls_back_xfer(&s->b, q, (uint32_t)i, s->way[i].x->use);
+  if (r > 0) tls_xfers_named(&s->x, i);
+  else tls_xfers_unnamed(&s->x, i, true);
+  return r >= 0;                           /* (0: its connection is gone) */
+}
+
+/* It was not started */
+static void xfer_not(srv_t *s) {
+  atomic_fetch_sub_explicit(&g_tls_transfers, 1, memory_order_relaxed);
+  tls_xfers_unnamed(&s->x, s->taken_way, false);
+  tls_link_put(s->way[s->taken_way].link);
+}
+
+static bool ways_init(srv_t *s) {
+  tls_xfers_init(&s->x);
+  s->x.n = g_tls_channels;
+  for (uint32_t i = 0; i < g_tls_channels; i++) {
+    struct kevent ev;
+    EV_SET(&ev, 1, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    s->way[i].kq = kqueue();
+    if (s->way[i].kq < 0 || kevent(s->way[i].kq, &ev, 1, NULL, 0, NULL) != 0) return false;
+  }
+  return true;
+}
+
 /* ---- the link ---- */
 
-/* The thread uses the link no more.  Its connections are over; what the asynchronous threads still answer for them is dropped (tls_back_end()) */
+/* The thread uses the link no more.  Its connections are over; what the asynchronous threads still answer for them is dropped (tls_back_end()), and the transfer threads are told to end */
 static void link_leave(srv_t *s) {
+  tls_xfers_down(&s->x);
   for (uint32_t i = 0; i < s->nslot; i++) client_gone(s, i);
   tls_back_down(&s->b);
   tls_sleeper_init(&s->sleeper, s->kq, -1, &s->no_wait, &g_tls_shm->late_wakes);
@@ -341,6 +428,16 @@ static void link_broken(srv_t *s, int64_t now) {
 
 static void listeners(srv_t *s, bool on);
 
+/* The bells of a new link: that of this thread, and one for each transfer channel (a thread of an older link may still sleep there: it is woken for its own only) */
+static bool link_watch(const srv_t *s, const tls_link_t *l) {
+  for (int i = -1; i < (int)g_tls_channels; i++) {
+    struct kevent ev;
+    EV_SET(&ev, l->fd[i < 0 ? (int)TLS_LINK_BELL : (int)TLS_LINK_XBELL + i], EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    if (kevent(i < 0 ? s->kq : s->way[i].kq, &ev, 1, NULL, 0, NULL) != 0) return false;
+  }
+  return true;
+}
+
 static void link_messages(srv_t *s, int64_t now) {
   tls_link_t *l = NULL;
   uint32_t epoch = 0;
@@ -361,10 +458,8 @@ static void link_messages(srv_t *s, int64_t now) {
       continue;
     }
     s->bad = false;
-    struct kevent ev;
-    EV_SET(&ev, l->fd[TLS_LINK_BELL], EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, NULL);
-    if (kevent(s->kq, &ev, 1, NULL, 0, NULL) != 0) {
-      syslog(LOG_ERR, "[TLS] (tls.link.lost) the bell of karidns-tls cannot be watched: %m.  No DNS over TLS until this works; karidns-tls is started again and tried anew");
+    if (!link_watch(s, l)) {
+      syslog(LOG_ERR, "[TLS] (tls.link.lost) the bells of karidns-tls cannot be watched: %m.  No DNS over TLS until this works; karidns-tls is started again and tried anew");
       link_useless(s, l->epoch, TLS_LINK_LOST, now);
       tls_link_put(l);
       continue;
@@ -372,6 +467,7 @@ static void link_messages(srv_t *s, int64_t now) {
     s->link = l;
     tls_sleeper_init(&s->sleeper, s->kq, l->fd[TLS_LINK_BELL], &l->mem->b_wait.v, &g_tls_shm->late_wakes);
     tls_back_link(&s->b, l->mem, l->epoch, now);
+    tls_xfers_link(&s->x, l->mem, l->epoch);
   }
 }
 
@@ -408,6 +504,10 @@ static void query(srv_t *s, const tls_query_t *q, place_t *w, uint8_t *msg, uint
   if (!again) msg_state_reset(st);
   st->parked = false;
   s->env.update_room = s->nupdate < UPDATES_MAX && s->cl[q->slot].nupdate < UPDATES_CONN;
+  s->env.tls_version = s->slot[q->slot].version;
+  s->env.tls_dot = s->slot[q->slot].flags & TLS_READY_ALPN_DOT;
+  s->asks = q;
+  s->taken_way = -1;
   const msg_out_t out = msg_serve(&s->env, &s->cl[q->slot].peer, st, msg, (uint16_t)len, again, &alen, &task, MSG_TLS);
   if (out == MSG_PARKED) {
     if (again) return;
@@ -419,7 +519,11 @@ static void query(srv_t *s, const tls_query_t *q, place_t *w, uint8_t *msg, uint
     park_cnt_note(PARK_CNT_ZONE_ROOM);
   }
   if (again) place_free(s, w);
+  if (s->taken_way >= 0 && out != MSG_XFER) xfer_not(s);
   switch (out) {
+    case MSG_XFER:
+      if (xfer_say(s, q)) return;
+      break;
     case MSG_ANSWER:
     case MSG_ANSWER_CLOSE:                 /* (RFC 7858 3.4: the connection stays) */
       if (tls_back_end(&s->b, q, s->env.res_buf, (size_t)alen)) return;
@@ -480,7 +584,10 @@ static bool link_frames(srv_t *s) {
   for (; n < QUERIES; n++) {
     r = tls_back_next(&s->b, &e, s->buf);
     if (r <= TLS_B_FULL) break;
-    if (r == TLS_B_CLOSED) client_gone(s, e.q.slot);
+    if (r == TLS_B_CLOSED) {
+      tls_xfers_closed(&s->x, e.q.slot, e.q.gen);
+      client_gone(s, e.q.slot);
+    }
     if (r != TLS_B_QUERY) continue;
     /* (its answer is written before anything that has waited for room: the room that was looked at is for this one) */
     query(s, &e.q, s->park_on ? place_look(s, e.len, e.q.slot) : NULL, s->buf, e.len);
@@ -597,6 +704,11 @@ static int64_t turn(srv_t *s, bool new_links) {
   if (new_links) link_messages(s, now);
   read_config(s);
   (void)tls_back_tick(&s->b, now);
+  if (s->x_tick != s->b.tick) {            /* does karidns-tls give back what it owes? */
+    s->x_tick = s->b.tick;
+    const tls_broken_t bad = tls_xfers_tick(&s->x, s->x_tick);
+    if (bad != TLS_OK) tls_back_break(&s->b, bad);
+  }
   if (s->b.wake) ring_bell(s, TLS_WANT_DATA | TLS_WANT_ROOM);
   const bool more = link_frames(s);
   parked(s);
@@ -631,8 +743,10 @@ static bool srv_init(srv_t *s, worker_ctx_t *ctx) {
   s->slot = calloc(s->nslot, sizeof(tls_slot_t));
   s->cl = calloc(s->nslot, sizeof(client_t));
   s->env = (msg_env_t){ .ctx = ctx, .park_timeout_ms = PARK_DEFAULT_TIMEOUT_MS, .res_buf = malloc(TLS_FRAME_MAX), .cc = calloc(1, sizeof(compress_ctx_t)), .kq = -1 };
-  if (s->kq < 0 || !s->slot || !s->cl || !s->env.res_buf || !s->env.cc || g_tls_ctl_fd < 0 || g_tls_req_fd < 0 || !updates_init(s)) return false;
+  if (s->kq < 0 || !s->slot || !s->cl || !s->env.res_buf || !s->env.cc || g_tls_ctl_fd < 0 || g_tls_req_fd < 0 || !updates_init(s) || !ways_init(s)) return false;
   s->env.updates_refused = &g_tls_shm->updates_refused;
+  s->env.xfr_channel = xfer_channel;
+  s->env.xfr_arg = s;
   tls_back_init(&s->b, s->slot, s->nslot, g_tls_shm);
   tls_sleeper_init(&s->sleeper, s->kq, -1, &s->no_wait, &g_tls_shm->late_wakes);
 

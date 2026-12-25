@@ -23,6 +23,9 @@
  * change of what one side takes for a violation of the other: that is nowhere in these definitions, and no lint sees it */
 #define TLS_LAYOUT 1u
 
+#define TLS_FDS_BESIDE 96                  /* open files of karidns-tls besides one for each client: 0 to 2, 6 for the start, the 32 bells of the transfer channels, its kqueue, up to 3 with a
+                                            * message, and room.  karicheck counts with it too */
+
 /* layout: begin */
 #define TLS_MSG_MAGIC 0x4b544c31u          /* "KTL1" */
 #define TLS_MSG_LISTENERS_MAX 32           /* the bits of `listeners`; KARIDNS_TLS_LISTEN_MAX */

@@ -10,6 +10,7 @@
 void tls_xfers_init(tls_xfers_t *t) {
   memset(t, 0, sizeof(*t));
   t->cap = TLS_X_CAP;
+  t->n = TLS_XFER_CHANNELS;
 }
 
 static void stop(tls_xout_t *x) {
@@ -42,7 +43,7 @@ static int look_at_release(tls_xout_t *x) {
 }
 
 int tls_xfers_free(tls_xfers_t *t) {
-  for (uint32_t i = 0; t->epoch && i < TLS_XFER_CHANNELS; i++) {
+  for (uint32_t i = 0; t->epoch && i < t->n; i++) {
     tls_xout_t *const x = &t->x[i];
     /* acquire: everything that the thread did with x is done */
     if (!atomic_load_explicit(&x->runs, memory_order_acquire) && (!out(t, x) || look_at_release(x) > 0)) return (int)i;
@@ -50,7 +51,7 @@ int tls_xfers_free(tls_xfers_t *t) {
   return -1;
 }
 
-tls_xout_t *tls_xfers_take(tls_xfers_t *t, int i, uint32_t slot, uint64_t gen, int64_t idle_ms, int64_t until, int64_t now) {
+tls_xout_t *tls_xfers_take(tls_xfers_t *t, int i, uint32_t slot, uint64_t gen) {
   tls_xout_t *const x = &t->x[i];
   tls_xmem_t *const m = &t->mem[i];
   x->use = x->use % TLS_X_USE_MAX + 1;     /* 1 .. TLS_X_USE_MAX */
@@ -67,10 +68,9 @@ tls_xout_t *tls_xfers_take(tls_xfers_t *t, int i, uint32_t slot, uint64_t gen, i
   atomic_store_explicit(&m->rel.v, 0, memory_order_relaxed);
   tls_ring_x_writer(&x->r, m, t->cap);
   x->need = 0;
-  x->idle_ms = idle_ms;
-  x->until = until;
+  x->idle_ms = x->until = 0;
   x->moved_to = 0;
-  x->moved_at = now;
+  x->moved_at = 0;
   x->why = NULL;
   atomic_store_explicit(&x->stop, false, memory_order_relaxed);
   atomic_store_explicit(&x->said, 0, memory_order_relaxed);
@@ -120,6 +120,12 @@ tls_broken_t tls_xfers_tick(tls_xfers_t *t, uint32_t tick) {
 }
 
 /* ---- the transfer thread ---- */
+
+void tls_x_limits(tls_xout_t *x, int64_t idle_ms, int64_t until, int64_t now) {
+  x->idle_ms = idle_ms;
+  x->until = until;
+  x->moved_at = now;
+}
 
 static bool given_back(const tls_xout_t *x) { return atomic_load_explicit(&x->m->rel.v, memory_order_acquire) == x->use; }
 

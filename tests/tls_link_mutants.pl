@@ -37,8 +37,8 @@ my $S = 'src/tls/tls_share.c';
 my @m = (
     # ---- the ends of the connections (tls_proxy.c; the sockets reset at close())
     ['proxy', 'end: a slow client is waited for', $P, 'const bool owed = c->clean || ', 'const bool owed = c->why == TLS_WHY_STALLED || c->clean || '],
-    ['proxy', 'end: nothing is waited for', $P, 'const bool owed = c->clean || c->why == TLS_WHY_HANDSHAKE || c->why == TLS_WHY_LOST;', 'const bool owed = false;'],
-    ['proxy', 'end: the alert of the handshake is not waited for', $P, 'c->clean || c->why == TLS_WHY_HANDSHAKE || ', 'c->clean || '],
+    ['proxy', 'end: nothing is waited for', $P, 'const bool owed = c->clean || (c->why == TLS_WHY_ASKED && c->x_cut) || c->why == TLS_WHY_HANDSHAKE || c->why == TLS_WHY_LOST;', 'const bool owed = false;'],
+    ['proxy', 'end: the alert of the handshake is not waited for', $P, 'c->x_cut) || c->why == TLS_WHY_HANDSHAKE || ', 'c->x_cut) || '],
     ['proxy', 'end: the alert behind the handshake is not waited for', $P, ' || c->why == TLS_WHY_LOST;', ';'],
     ['proxy', 'end: the kernel may still have something', $P, '(k->empty && k->fin && k->eof)', '(k->fin && k->eof)'],
     ['proxy', 'end: the client has not ended it', $P, '(k->empty && k->fin && k->eof)', '(k->empty && k->fin)'],
@@ -157,8 +157,9 @@ my @m = (
     ['unit', 'a connection with a transfer has the limits of the others', $F, '} else if (c->nx > 0) {', '} else if (0) {'],
     ['model', 'the thread is not told of room', $F, "      f->x_rings |= 1u << i;\n      c->x_last", '      c->x_last'],
     ['model', 'the thread is not told of the release', $F, "memory_order_release);\n  f->x_rings |= 1u << i;", 'memory_order_release);'],
-    ['unit', 'XFER: the channel', $F, 'xfer ? ch >= TLS_XFER_CHANNELS || use == 0 :', 'xfer ? use == 0 :', 'src/tls/tls_conn.h:tls_xin_t x[TLS_XFER_CHANNELS];', 'tls_xin_t x[256];'],
-    ['unit', 'XFER: use 0', $F, 'xfer ? ch >= TLS_XFER_CHANNELS || use == 0 :', 'xfer ? ch >= TLS_XFER_CHANNELS :'],
+    ['unit', 'XFER: the channel', $F, 'xfer ? ch >= f->nchan || use == 0 :', 'xfer ? use == 0 :', 'src/tls/tls_conn.h:tls_xin_t x[TLS_XFER_CHANNELS];', 'tls_xin_t x[256];'],
+    ['unit', 'XFER: a channel beyond those there are', $F, 'xfer ? ch >= f->nchan ||', 'xfer ? ch >= TLS_XFER_CHANNELS ||'],
+    ['unit', 'XFER: use 0', $F, 'xfer ? ch >= f->nchan || use == 0 :', 'xfer ? ch >= f->nchan :'],
     ['unit', 'XFER: a channel that runs', $F, "    if (xfer && f->x[ch].use) return broken(f, TLS_BAD_CHANNEL);", '    '],
     ['unit', 'DATA: the type', $F, 'if (h.type != TLS_F_DATA || h.flags', 'if (h.flags'],
     ['unit', 'DATA: flags', $F, 'h.type != TLS_F_DATA || h.flags != 0 ||', 'h.type != TLS_F_DATA ||'],
@@ -191,6 +192,12 @@ my @m = (
     ['unit', 'a thread writes on for a client that has gone', $X, "  if (given_back(x)) return over(x, \"the client has closed the connection\");", ''],
     ['unit', 'a thread sleeps although it is to stop', $X, 'if (atomic_load_explicit(&x->stop, memory_order_acquire) || given_back(x)) return true;', 'if (given_back(x)) return true;'],
     ['unit', 'a thread sleeps although the channel was given back', $X, 'if (atomic_load_explicit(&x->stop, memory_order_acquire) || given_back(x)) return true;', 'if (atomic_load_explicit(&x->stop, memory_order_acquire)) return true;'],
+
+    ['proxy', 'end: a close_notify behind a part of a zone', $P, '    if (c->nx > 0 || c->x_left > 0 || c->x_cut) k->lost = true;', ''],
+    ['proxy', 'nothing is taken from the transfer channels', $P, '  (void)tls_front_transfers(f, p->buf, now);', ''],
+    ['proxy', 'the transfer threads are not rung', $P, 'tls_bell(&p->c.mem->x[i].wait.v, TLS_WANT_ROOM, &p->c.mem->t_rings, p->c.xbell_fd[i]);', '(void)0;'],
+    ['proxy', 'the thread of another channel is rung', $P, 'p->c.xbell_fd[i]);', 'p->c.xbell_fd[31 - i]);'],
+    ['proxy', 'a CLOSE that cuts a transfer resets the connection', $P, '(c->why == TLS_WHY_ASKED && c->x_cut) || ', ''],
 
     # ---- rings
     ['unit', 'reader: the capacity is not checked', $R, 'if (used > r->cap || used < r->seen - r->pos || used % 8', 'if (used < r->seen - r->pos || used % 8'],
@@ -276,7 +283,7 @@ my @m = (
     ['unit', 'no limit for a client that does not read', $F, "      end = c->progress + TLS_STALL_MS;", '      end = INT64_MAX;'],
     ['unit', 'progress does not count', $F, "  c->progress = now;\n  look_at_gate(f, c, now);", '  look_at_gate(f, c, now);'],
     ['unit', 'a second answer starts the time of the client again', $F, "if (c->out.octets == 0) c->progress = now;\n      if (!append", "c->progress = now;\n      if (!append"],
-    ['unit', 'a deadline one millisecond late', $F, '    if (now >= end) over(f, c, why, clean);', '    if (now > end) over(f, c, why, clean);'],
+    ['unit', 'a deadline one millisecond late', $F, '    if (now >= end) {', '    if (now > end) {'],
     # ---- karidns-tls: gate, pool, order
     ['unit', 'no gate', $F, ' && own_octets(c) < gate(f);', ';'],
     ['unit', 'the gate is the same for many', $F, 'TLS_GATES / (f->up ? f->up : 1)', 'TLS_GATES / 1'],

@@ -254,6 +254,7 @@ void tls_front_init(tls_front_t *f, tls_link_mem_t *mem, tls_conn_t *conn, uint3
   f->beat = &mem->t_beat.v;
   f->xmem = mem->x;
   f->x_cap = TLS_X_CAP;
+  f->nchan = TLS_XFER_CHANNELS;
   f->idle_ms = f->initial_ms = idle_ms;
   f->handshake_ms = TLS_HANDSHAKE_MS;
   f->stats = stats;
@@ -398,7 +399,7 @@ int tls_front_answers(tls_front_t *f, int max, uint8_t *buf, int64_t now) {
     const bool xfer = h.type == TLS_F_XFER;
     const uint32_t ch = h.aux >> 24, use = h.aux & TLS_X_USE_MAX;
     if (h.type != TLS_F_ANSWER && h.type != TLS_F_NONE && h.type != TLS_F_CLOSE && !xfer) return broken(f, TLS_BAD_FRAME);
-    if (h.flags != 0 || (xfer ? ch >= TLS_XFER_CHANNELS || use == 0 : h.aux != 0) || (h.type == TLS_F_ANSWER ? h.len < 12 : h.len != 0) || (h.type == TLS_F_CLOSE && h.qid != 0)) return broken(f, TLS_BAD_FRAME);
+    if (h.flags != 0 || (xfer ? ch >= f->nchan || use == 0 : h.aux != 0) || (h.type == TLS_F_ANSWER ? h.len < 12 : h.len != 0) || (h.type == TLS_F_CLOSE && h.qid != 0)) return broken(f, TLS_BAD_FRAME);
     if (h.slot >= f->nconn) return broken(f, TLS_BAD_SLOT);
     if (xfer && f->x[ch].use) return broken(f, TLS_BAD_CHANNEL);      /* (a channel is used again only after we gave it back) */
     tls_conn_t *const c = &f->conn[h.slot];
@@ -635,8 +636,12 @@ int64_t tls_front_tick(tls_front_t *f, int64_t now) {
     } else {
       continue;                            /* (the Backend ends a query that gets no end) */
     }
-    if (now >= end) over(f, c, why, clean);
-    else if (next < 0 || end < next) next = end;
+    if (now >= end) {
+      c->x_cut = false;                    /* (LAST: not everything went out) */
+      over(f, c, why, clean);
+    } else if (next < 0 || end < next) {
+      next = end;
+    }
   }
   return next;
 }

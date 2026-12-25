@@ -450,7 +450,8 @@ static bool m_xfer(model_t *m, const tls_query_t *q, uint32_t id, uint32_t idx) 
   if (!MUST(!h->used)) return false;
   const int64_t idle = m->calm || m_rand(m, 2) ? 0 : 2000 + m_rand(m, 60000), until = m->calm || m_rand(m, 3) ? 0 : m->now + 1000 + m_rand(m, 60000);
   *h = (m_thread_t){ .used = true, .slot = q->slot, .id = id, .idx = idx, .epoch = w->t.epoch, .n = m_rand(m, M_XMSGS), .breaks = M_XMSGS };
-  h->x = tls_xfers_take(&w->t, i, q->slot, q->gen, idle, until, m->now);
+  h->x = tls_xfers_take(&w->t, i, q->slot, q->gen);
+  tls_x_limits(h->x, idle, until, m->now);
   if (!m->calm && !m_rand(m, 6)) h->breaks = m_rand(m, h->n + 1);
   const uint32_t n = h->n;
   m_client_t *const c = &m->cl[q->slot];

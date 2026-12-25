@@ -46,6 +46,7 @@ typedef struct {
   struct {                                 /* the link of a start, until both sides have it */
     int mem, bell_b, bell_t;               /* bell_b wakes the Backend, bell_t karidns-tls */
     int chan[2];                           /* 0: the Backend's end */
+    int xbell[TLS_XFER_CHANNELS];          /* each wakes the thread of a transfer channel */
   } link;
   int ctl_fd;                              /* to the running karidns-tls */
   int ctl_theirs;                          /* its end, until it has it */

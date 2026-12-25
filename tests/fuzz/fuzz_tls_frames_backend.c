@@ -190,7 +190,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                 const tls_query_t q = parked[v % np];
                 if (!tls_back_room(&b)) break;
                 tail = b.a.pos;            /* (it may have written a CLOSE that waited) */
-                const tls_xout_t *const x = tls_xfers_take(&t, c, q.slot, q.gen, (v & 0x40) * 100, v & 0x80 ? now + 5000 : 0, now);
+                tls_xout_t *const x = tls_xfers_take(&t, c, q.slot, q.gen);
+                tls_x_limits(x, (v & 0x40) * 100, v & 0x80 ? now + 5000 : 0, now);
                 must(x->use > 0 && x->use <= TLS_X_USE_MAX && x->epoch == 1);
                 th[c].runs = v & 0x20;
                 th[c].marked = false;

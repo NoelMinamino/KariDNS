@@ -1,0 +1,167 @@
+#!/usr/bin/perl
+# xot_client.pl - a client for zone transfers over TLS (RFC 9103) that does what dag and dig do not do: several transfers and queries on one connection, one that stops reading, one that leaves in the
+# middle, one without ALPN or with TLS 1.2 (tests/run_xot_test.sh).  Needs IO::Socket::SSL.  The server's certificate is not verified.
+#
+#   xot_client.pl PORT ask    ZONE [nodot] [tls12]        one AXFR: "rcode=N ede=N records=N"
+#   xot_client.pl PORT mix    ZONE NAME T Q               T transfers of ZONE and Q queries for NAME A, all asked at once on one connection: "whole=T answers=Q early=N": N of the answers came
+#                                                         before the end of the last transfer
+#   xot_client.pl PORT many   ZONE N                      N transfers on one connection, and nothing is read before the last one is asked: "whole=N refused=N" (refused: SERVFAIL)
+#   xot_client.pl PORT leave  ZONE N                      N clients one after the other, which ask and close at once, every second one after the first octets: "left=N"
+#   xot_client.pl PORT stall  ZONE FILE                   asks, reads nothing, makes FILE when the answer has begun, and goes on when FILE.go is there (a client that is to be cut while it waits):
+#                                                         "whole", or "cut close_notify=0|1"
+#   xot_client.pl PORT slow   ZONE OCTETS SECONDS         reads up to the last OCTETS, and then a thousand of them a second for SECONDS: "whole seconds=N"
+# Exit status 1 when a connection cannot be made.  A message that is none, or not of this client, ends it with a line "BAD ...".
+use strict;
+use warnings;
+use Socket qw(SOL_SOCKET SO_RCVBUF);
+use Time::HiRes qw(sleep time);
+BEGIN { eval { require IO::Socket::SSL; IO::Socket::SSL->import(); 1 } or do { print "SKIP: no IO::Socket::SSL\n"; exit 0 } }
+
+my ($port, $mode, @arg) = @ARGV;
+die "usage: xot_client.pl PORT MODE ...\n" unless defined $mode;
+$| = 1;
+$SIG{PIPE} = 'IGNORE';
+$SIG{ALRM} = sub { print "BAD nothing for a long time\n"; exit 1 };
+
+sub dial {
+    my (%o) = @_;
+    alarm 60;
+    my $tcp = IO::Socket::INET->new(Proto => 'tcp') or die "socket: $!\n";
+    setsockopt $tcp, SOL_SOCKET, SO_RCVBUF, pack('l', $o{rcvbuf}) if $o{rcvbuf};
+    connect($tcp, Socket::sockaddr_in($port, Socket::inet_aton('127.0.0.1'))) or do { print "connect: $!\n"; exit 1 };
+    my $s = IO::Socket::SSL->start_SSL($tcp, SSL_verify_mode => 0, ($o{nodot} ? () : (SSL_alpn_protocols => ['dot'])), SSL_version => $o{tls12} ? 'TLSv12' : 'TLSv13')
+        or do { print "handshake: ", IO::Socket::SSL::errstr(), "\n"; exit 1 };
+    return $s;
+}
+sub wire { my $n = shift; $n =~ s/\.$//; return join('', map { chr(length $_) . $_ } split /\./, $n) . "\0" }
+sub query { my ($id, $name, $type) = @_; my $m = pack('nnnnnn', $id, 0, 1, 0, 0, 1) . wire($name) . pack('nn', $type, 1) . "\0" . pack('nnNn', 41, 1232, 0, 0); return pack('n', length $m) . $m }
+sub put { my ($s, $b) = @_; while (length $b) { my $n = syswrite $s, $b; return 0 unless $n; substr($b, 0, $n) = '' } return 1 }
+my $got = 0;                             # octets of all messages
+sub take { my ($s, $n, $step) = @_; my $b = ''; while (length $b < $n) { my $r = sysread $s, my $c, $step && $step < $n - length $b ? $step : $n - length $b; return undef unless $r; $b .= $c; $got += $r } return $b }
+sub message { my ($s, $step) = @_; alarm 60; my $l = take($s, 2, $step); return undef unless defined $l; return take($s, unpack('n', $l), $step) }
+sub skip { my ($m, $o) = @_; while (1) { my $c = ord substr $m, $o, 1; return $o + 2 if $c >= 0xc0; return $o + 1 if $c == 0; $o += 1 + $c; die "BAD name\n" if $o >= length $m } }
+# id, rcode, records of the answer section, type of the last one, the code of an EDE (-1: none)
+sub look {
+    my $m = shift;
+    die "BAD message\n" if length $m < 12;
+    my ($id, $f, $qd, $an, $ns, $ar) = unpack 'n6', $m;
+    my ($o, $last, $ede) = (12, 0, -1);
+    $o = skip($m, $o) + 4 for 1 .. $qd;
+    for my $i (1 .. $an + $ns + $ar) {
+        $o = skip($m, $o);
+        my ($t, undef, undef, $n) = unpack 'nnNn', substr $m, $o, 10;
+        $last = $t if $i <= $an;
+        if ($t == 41) { my $d = substr $m, $o + 10, $n; while (length $d >= 4) { my ($c, $l) = unpack 'nn', $d; $ede = unpack 'n', substr $d, 4, 2 if $c == 15; substr($d, 0, 4 + $l) = '' } }
+        $o += 10 + $n;
+    }
+    die "BAD length\n" if $o != length $m;
+    return ($id, $f & 15, $an, $last, $ede);
+}
+# reads until everything that was asked has its end.  @$want: id => 'x' (a transfer) or 'a'.  A transfer ends with the second SOA
+sub reads {
+    my ($s, $want) = @_;
+    my (%n, %r);
+    my $after = 0;                       # answers since the last transfer ended
+    my %left = %$want;
+    @r{qw(whole answers refused)} = (0, 0, 0);
+    while (%left) {
+        my $m = message($s);
+        last unless defined $m;
+        my ($id, $rc, $an, $last) = look($m);
+        die "BAD id $id\n" unless $left{$id};
+        if ($left{$id} eq 'a') { $r{answers}++ if $rc == 0 && $an == 1; $after++; delete $left{$id}; next }
+        if ($rc) { $r{refused}++ if $rc == 2; delete $left{$id}; next }
+        $n{$id} += $an;
+        next unless $last == 6 && $n{$id} > 1;
+        $r{whole}++;
+        $after = 0;
+        $r{records} = $n{$id};
+        delete $left{$id};
+    }
+    $r{early} = $r{answers} - $after;
+    return \%r;
+}
+
+eval {
+    if ($mode eq 'ask') {
+        my ($zone, %o) = (shift @arg, map { $_ => 1 } @arg);
+        my $s = dial(%o);
+        put($s, query(7, $zone, 252));
+        my $m = message($s) // do { print "closed\n"; exit 0 };
+        my (undef, $rc, $an, undef, $ede) = look($m);
+        print "rcode=$rc ede=$ede records=$an\n";
+    } elsif ($mode eq 'mix') {
+        my ($zone, $name, $t, $q) = @arg;
+        my $s = dial();
+        my (%want, $b);
+        my ($i, $j) = (0, 0);
+        while ($i < $t || $j < $q) {
+            if ($i < $t) { $want{1000 + $i} = 'x'; $b .= query(1000 + $i++, $zone, 252) }
+            for (1 .. int($q / $t)) { last if $j >= $q; $want{1 + $j} = 'a'; $b .= query(1 + $j++, $name, 1) }
+        }
+        put($s, $b) or print "BAD write\n";
+        my $r = reads($s, \%want);
+        print "whole=$r->{whole} answers=$r->{answers} early=$r->{early}\n";
+    } elsif ($mode eq 'many') {
+        my ($zone, $n) = @arg;
+        my $s = dial(rcvbuf => 8192);
+        put($s, join '', map { query(1000 + $_, $zone, 252) } 1 .. $n) or print "BAD write\n";
+        sleep 1;                         # (nothing is read: those that run stay)
+        my $r = reads($s, { map { 1000 + $_ => 'x' } 1 .. $n });
+        print "whole=$r->{whole} refused=$r->{refused}\n";
+    } elsif ($mode eq 'leave') {
+        my ($zone, $n) = @arg;
+        my $done = 0;
+        for my $i (1 .. $n) {
+            my $s = dial(rcvbuf => 8192);
+            put($s, query(7, $zone, 252));
+            sysread $s, my $some, 100 if $i % 2;      # (as many as come: a refusal is shorter)
+            $s->close(SSL_no_shutdown => $i % 3 == 0);
+            $done++;
+        }
+        print "left=$done\n";
+    } elsif ($mode eq 'stall') {
+        my ($zone, $file) = @arg;
+        my $s = dial(rcvbuf => 8192);
+        put($s, query(7, $zone, 252));
+        my $first = take($s, 100) // do { print "no answer\n"; exit 1 };
+        open my $f, '>', $file or die "BAD $file: $!\n";
+        close $f;
+        alarm 0;
+        sleep 0.05 until -e "$file.go";
+        # the rest of the first message, then the others
+        my ($l, $n, $whole) = (unpack('n', $first), 0, 0);
+        my $more = take($s, $l - 98);
+        my $m = defined $more ? substr($first, 2) . $more : undef;
+        while (defined $m) {
+            my (undef, $rc, $an, $last) = look($m);
+            $n += $an;
+            if ($rc == 0 && $last == 6 && $n > 1) { $whole = 1; last }
+            $m = message($s);
+        }
+        my $clean = 0;
+        $clean = 1 if !$whole && defined $s->_get_ssl_object && (Net::SSLeay::get_shutdown($s->_get_ssl_object) & 2);
+        print $whole ? "whole\n" : "cut close_notify=$clean\n";
+    } elsif ($mode eq 'slow') {
+        my ($zone, $octets, $secs) = @arg;
+        my $s = dial();
+        put($s, query(7, $zone, 252));
+        reads($s, { 7 => 'x' })->{whole} == 1 or die "BAD first transfer\n";
+        my $size = $got;
+        $got = 0;
+        $s = dial(rcvbuf => 8192);
+        put($s, query(7, $zone, 252));
+        my ($n, $whole) = (0, 0);
+        while ($got < $size - $octets) { my $m = message($s) // last; (look($m))[1] == 0 or die "BAD rcode\n" }
+        my $t0 = time;
+        my $rest = '';
+        while ($got < $size && time - $t0 < $secs) { alarm 60; my $c = take($s, $size - $got < 250 ? $size - $got : 250) // last; $rest .= $c; sleep 0.25 }
+        while ($got < $size) { alarm 60; $rest .= take($s, $size - $got < 4000 ? $size - $got : 4000) // last }
+        my $last = 0;
+        while (length $rest >= 2) { my $l = unpack 'n', $rest; last if length $rest < 2 + $l; $last = (look(substr $rest, 2, $l))[3]; substr($rest, 0, 2 + $l) = '' }
+        print $got == $size && $last == 6 && $rest eq '' ? 'whole' : "BAD $got of $size octets", ' seconds=', int(time - $t0), "\n";
+    } else {
+        die "usage: xot_client.pl PORT MODE ...\n";
+    }
+    1;
+} or do { print $@; exit 1 };

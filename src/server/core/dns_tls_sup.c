@@ -29,7 +29,6 @@
 #define TLS_SUP_CLOSED_MS 10000            /* ... and a listener that could not be opened after a crash */
 #define TLS_CHAN_ROOM (512 * 256)          /* of the channel: about 512 connections that karidns-tls has not taken yet (a datagram with a descriptor counts about 100 octets) */
 #define TLS_SUP_STOP_MS 10000              /* (the messages on their way get that long) */
-#define TLS_FDS_BESIDE 64                  /* descriptors of karidns-tls besides one for each client */
 #define TLS_AS_MAX (512ull << 20)
 #define TLS_NICE 10                        /* no limit: with any nice it gets a whole CPU when it wants one, and a server that has none to spare loses UDP beside a flood of handshakes.  With one CPU and
                                             * 40,000 UDP queries/s the p99 is 0.1 ms beside a flood, and 1 ms without this */
@@ -198,6 +197,7 @@ static void link_close(tls_sup_t *s) {
   close_fd(&s->link.bell_t);
   close_fd(&s->link.chan[0]);
   close_fd(&s->link.chan[1]);
+  for (uint32_t i = 0; i < TLS_XFER_CHANNELS; i++) close_fd(&s->link.xbell[i]);
 }
 
 /* A new link: the memory cannot change its size any more, not even by a descriptor with all rights (a mapping of pages that are gone is a SIGBUS); a bell never holds up the one who rings:
@@ -206,7 +206,9 @@ static bool link_make(tls_sup_t *s) {
   s->link.mem = memfd_create("karidns-tls link", MFD_CLOEXEC | MFD_ALLOW_SEALING);
   s->link.bell_b = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
   s->link.bell_t = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-  if (s->link.mem >= 0 && s->link.bell_b >= 0 && s->link.bell_t >= 0 && ftruncate(s->link.mem, (off_t)sizeof(tls_link_mem_t)) == 0 &&
+  bool all = true;
+  for (uint32_t i = 0; all && i < g_tls_channels; i++) all = (s->link.xbell[i] = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) >= 0;
+  if (all && s->link.mem >= 0 && s->link.bell_b >= 0 && s->link.bell_t >= 0 && ftruncate(s->link.mem, (off_t)sizeof(tls_link_mem_t)) == 0 &&
       fcntl(s->link.mem, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) == 0 && child_dgram_pair(s->link.chan, TLS_CHAN_ROOM)) return true;
   const int e = errno;
   link_close(s);
@@ -226,8 +228,9 @@ static void link_hand(tls_sup_t *s) {
   fds[TLS_LINK_BELL] = s->link.bell_b;
   fds[TLS_LINK_PEER_BELL] = s->link.bell_t;
   fds[TLS_LINK_CHAN] = s->link.chan[0];
-  const bool ok = limit_fd_rights(s->link.mem, &map, "TLS link") && limit_fd_rights(s->link.bell_b, &event, "TLS bell") && limit_fd_rights(s->link.bell_t, &write, "TLS bell") &&
-                  limit_fd_rights(s->link.chan[0], &send, "TLS channel");
+  bool ok = limit_fd_rights(s->link.mem, &map, "TLS link") && limit_fd_rights(s->link.bell_b, &event, "TLS bell") && limit_fd_rights(s->link.bell_t, &write, "TLS bell") &&
+            limit_fd_rights(s->link.chan[0], &send, "TLS channel");
+  for (uint32_t i = 0; ok && i < g_tls_channels; i++) ok = limit_fd_rights(fds[TLS_LINK_XBELL + (int)i] = s->link.xbell[i], &event, "TLS bell");
   if (!ok) {
     link_close(s);
     child_group_kill(&s->g, "the rights of its link cannot be limited");
@@ -235,8 +238,9 @@ static void link_hand(tls_sup_t *s) {
   }
   const tls_ctl_msg_t m = { TLS_CTL_MAGIC, TLS_CTL_LINK, s->epoch, 0 };
   s->link.mem = s->link.bell_b = s->link.bell_t = s->link.chan[0] = -1;      /* (child_group_hand() has them now, whatever comes of it) */
+  for (uint32_t i = 0; i < TLS_XFER_CHANNELS; i++) s->link.xbell[i] = -1;
   s->down_owed = 0;                        /* (a newer link says that the one before is over) */
-  (void)child_group_hand(&s->g, s->be_fd, &m, sizeof(m), fds, TLS_LINK_FDS);
+  (void)child_group_hand(&s->g, s->be_fd, &m, sizeof(m), fds, TLS_LINK_XBELL + (int)g_tls_channels);
 }
 
 /* The Backend hears that karidns-tls is gone.  A full socket: again in the next turn */
@@ -565,7 +569,8 @@ static void h_close_in_child(child_group_t *g, child_role_t role) {
 
 /* ---- karidns-tls ---- */
 
-/* The descriptors karidns-tls expects (karidns_tls.c): 3 the certificates, 4 the counters, 5 the memory of the link, 6 the channel, 7 the bell that wakes it, 8 the one that wakes the Backend */
+/* The descriptors karidns-tls expects (karidns_tls.c): 3 the certificates, 4 the counters, 5 the memory of the link, 6 the channel, 7 the bell that wakes it, 8 the one that wakes the Backend, and from
+ * 9 on those that wake the transfer threads, g_tls_channels of them */
 static bool h_prepare(child_group_t *g, child_start_t *st, char *err, size_t errlen) {
   tls_sup_t *const s = g->ctx;
   int ctl[2];
@@ -589,6 +594,7 @@ static bool h_prepare(child_group_t *g, child_start_t *st, char *err, size_t err
   child_fd(st, s->link.chan[1], &in);
   child_fd(st, s->link.bell_t, &event);
   child_fd(st, s->link.bell_b, &out);
+  for (uint32_t i = 0; i < g_tls_channels; i++) child_fd(st, s->link.xbell[i], &out);
   child_arg(st, "--link");
   child_arg(st, "%u", TLS_LAYOUT);
   child_arg(st, "--role");
@@ -597,6 +603,8 @@ static bool h_prepare(child_group_t *g, child_start_t *st, char *err, size_t err
   child_arg(st, "%d", s->nlisten);
   child_arg(st, "--max-clients");
   child_arg(st, "%u", s->max_clients);
+  child_arg(st, "--channels");
+  child_arg(st, "%u", g_tls_channels);
   /* layout: end */
   return true;
 }
@@ -669,6 +677,7 @@ void tls_sup_setup(tls_sup_t *s) {
   memset(s, 0, sizeof(*s));
   s->shm_fd = s->req_fd = s->ctl_fd = s->ctl_theirs = s->be_fd = -1;
   s->link.mem = s->link.bell_b = s->link.bell_t = s->link.chan[0] = s->link.chan[1] = -1;
+  for (uint32_t i = 0; i < TLS_XFER_CHANNELS; i++) s->link.xbell[i] = -1;
   s->retry_every_ms = TLS_SUP_RETRY_MS;
   s->closed_every_ms = TLS_SUP_CLOSED_MS;
   s->prog = (child_prog_t){

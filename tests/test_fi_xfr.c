@@ -82,7 +82,7 @@ static uint8_t g_sent_rcode;
 static uint8_t fi_transfer(uint8_t *req, size_t len, const char *zone, zone_db_entry_t *entry, const struct sockaddr_storage *ca) {
     const uint64_t rejected = atomic_load(&g_xfr_out_total[0][XFR_OUT_REJECTED]), other = atomic_load(&g_xfr_out_total[0][XFR_OUT_DONE]) + atomic_load(&g_xfr_out_total[0][XFR_OUT_ABORTED]);
     g_sent_n = 0;
-    const uint8_t rc = send_axfr_response(&(xfr_out_t){ XFR_OVER_TCP, 1 }, zone, req, (uint16_t)len, NULL, entry, NULL, 0, ca, ca ? sizeof(struct sockaddr_in) : 0, NULL, false);
+    const uint8_t rc = send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = 1 }, zone, req, (uint16_t)len, NULL, entry, NULL, 0, ca, ca ? sizeof(struct sockaddr_in) : 0, NULL, false);
     assert(atomic_load(&g_xfr_out_total[0][XFR_OUT_REJECTED]) - rejected == (rc != 0));
     assert(atomic_load(&g_xfr_out_total[0][XFR_OUT_DONE]) + atomic_load(&g_xfr_out_total[0][XFR_OUT_ABORTED]) - other == (rc == 0));
     if (rc != 0) assert(g_sent_n == 1 && g_sent_rcode == rc);
@@ -161,11 +161,11 @@ static void test_fi_axfr_send_and_recv(void) {
     req[qoff++] = 0; req[qoff++] = 1;
 
     FI_SWEEP_KIND(FI_SEND, {
-        send_axfr_response(&(xfr_out_t){ XFR_OVER_TCP, 1 }, "fixfr.example.", req, qoff, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
+        send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = 1 }, "fixfr.example.", req, qoff, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
     });
 
     FI_SWEEP_KIND(FI_WRITE, {
-        send_axfr_response(&(xfr_out_t){ XFR_OVER_TCP, 1 }, "fixfr.example.", req, qoff, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
+        send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = 1 }, "fixfr.example.", req, qoff, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
     });
 
     /* every allocation of the transfer fails in turn: the first one (the message buffer) is answered SERVFAIL + EDE 0 without a text (as the TCP dispatch
@@ -319,7 +319,7 @@ static void test_fi_axfr_start_section_copies(void) {
     /* version 2: the configuration's trusted resolvers are copied instead (version 3 carries them in the settings) */
     req[q - 5] = 2;
     FI_SWEEP({
-        send_axfr_response(&(xfr_out_t){ XFR_OVER_TCP, 1 }, "fiv3.example.", req, (uint16_t)q, NULL, &entry, NULL, 0, &ca, sizeof(struct sockaddr_in), NULL, false);
+        send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = 1 }, "fiv3.example.", req, (uint16_t)q, NULL, &entry, NULL, 0, &ca, sizeof(struct sockaddr_in), NULL, false);
         assert(atomic_load(&arena.ver.xfr_refs) == 0);
     });
 

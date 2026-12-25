@@ -208,6 +208,7 @@ Commands that take a zone name accept an optional view name as the next argument
   | `tls.handshakes`, `tls.handshake_errors` | handshakes completed, and those that failed or were not finished in time |
   | `tls.handshakes_delayed` | connections whose handshake had to wait because the handshakes had used up `tls-handshake-share` |
   | `tls.handshake_cpu_ms` | the CPU time of all handshakes, in milliseconds |
+  | `tls.transfers` | zone transfers to secondaries that run over TLS now (32 at most). `karidns_transfers_out_total{proto="tls"}` in `stats` counts what became of them |
   | `tls.updates_refused` | dynamic updates answered with SERVFAIL because too many waited, or one waited too long |
   | `tls.memory_closes` | connections closed because too many answers waited for clients that do not read |
   | `tls.channel_full` | connections closed because `karidns-tls` did not take them in time |

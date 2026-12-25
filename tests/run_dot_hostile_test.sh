@@ -1,10 +1,10 @@
 #!/bin/sh
 # run_dot_hostile_test.sh - the running server beside a karidns-tls that has been taken over (0.8 A3): tests/tls_hostile.c in the place of the real one, one server for each thing it does.
 #   A  what breaks a rule of the link (a position, random octets, an unknown connection, a query before the handshake, too many queries, an unknown frame, scribbling over all of the shared
-#      memory): the log says which rule, the program is killed and started again with a growing wait; with the real program in its place DNS over TLS works, without a restart of the server
+#      memory, a transfer channel with a position that cannot be or given back under a wrong number): the log says which rule, the program is killed and started again with a growing wait; with the real program in its place DNS over TLS works, without a restart of the server
 #   B  what breaks none: bells without end, false counters, a flood of valid queries, log lines without end, one that ends at once: nobody else gets less CPU than he needs, and the log
 #      stays small
-#   C  what is only found by its time: answers that are never taken, connections about which nothing is said: given up after half a minute
+#   C  what is only found by its time: answers that are never taken, connections about which nothing is said, a transfer channel that is not given back: given up after half a minute
 # In all of them every query over UDP and TCP is answered meanwhile, by the same Backend, and no descriptor is left.  SKIP (exit 0, with the reason) without FreeBSD, a compiler or the
 # openssl command.  About 90 s.  As root the server and the program run as nobody.
 set -u
@@ -79,7 +79,7 @@ begin() { # MODE [the program that runs first]
 tls "$M" { cert-file "$W/a.crt"; key-file "$W/a.key"; };
 options { pid-file "none"; $USER_OPT port $P; tls-proxy-path "$D/karidns-tls"; listen-on { 127.0.0.1; }; listen-on-v6 { none; }; listen-on port $T tls "$M" { 127.0.0.1; }; worker-threads 1; };
 control-channel { socket "$D/c.sock"; secret "$SECRET"; algorithm hmac-sha256; };
-zone "ex.test" { type master; file "$W/ex.zone"; };
+zone "ex.test" { type master; file "$W/ex.zone"; allow-transfer { any; }; };
 zone "fwd.test" { type forward; forward only; forwarders { 127.0.0.1 port $(cat "$W/mute.port"); }; forward-timeout 500; };
 EOC
     "$KARIDNS" -f -c "$D/s.conf" > "$D/s.log" 2>&1 &
@@ -124,11 +124,11 @@ finish() {
 }
 
 # ---------------------------------------------------------------- C begins: half a minute beside the others
-begin deaf; begin mute; C0=$(date +%s)
+begin deaf; begin mute; begin xkeep; C0=$(date +%s)
 
 # ---------------------------------------------------------------- A
 for one in "position:a position in a ring" "noise:a frame that is none\|a position in a ring" "slot:a frame for a connection that does not exist" "early:does not fit the state" \
-           "many:more queries than allowed" "xfer:a frame that is none" "scribble:."; do
+           "many:more queries than allowed" "xfer:a frame that is none" "xhead:a position in a ring" "xrel:a zone transfer channel used against its rules" "scribble:."; do
     if [ "${one%%:*}" = scribble ]; then   # first the real program, to know the descriptors of a server that is well
         begin scribble "$TLSBIN"
         wait_for 10 dot_ok && sleep 1.5; F0=$(fds)
@@ -175,7 +175,7 @@ quick dies
 healed asis; finish
 
 # ---------------------------------------------------------------- C ends
-for one in "deaf:the answers are not taken" "mute:a connection got no end"; do
+for one in "deaf:the answers are not taken" "mute:a connection got no end" "xkeep:a connection got no end"; do
     use "${one%%:*}"
     wait_for $((60 - ($(date +%s) - C0) > 5 ? 60 - ($(date +%s) - C0) : 5)) killed_for "${one#*:}" && pass "$M: given up when its time was over" || fail "$M: $(grep 'tls\.' "$D/s.log" | head -3)"
     quick "$M"

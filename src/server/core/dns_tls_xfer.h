@@ -9,7 +9,7 @@
  *
  *   kd-tls                                                       kd-axfr
  *   tls_xfers_take()   words of the channel 0
- *   the thread is started ----------------------------------->   tls_x_send() ... tls_x_send()
+ *   the thread is started ----------------------------------->   tls_x_limits(), tls_x_send() ... tls_x_send()
  *   tls_back_xfer(), tls_xfers_named()                           tls_x_finish()  the end mark, then the wait for the release
  *   tls_xfers_tick(), tls_xfers_closed(), tls_xfers_down() -->   tls_x_gone()    the last thing it does with the channel
  *
@@ -63,6 +63,7 @@ typedef struct {
   tls_xmem_t *mem;                         /* of the present link */
   uint32_t epoch;                          /* its number; 0: there is none */
   uint32_t cap;                            /* TLS_X_CAP (a test: less) */
+  uint32_t n;                              /* TLS_XFER_CHANNELS; the caller may set less: only the first n are handed out */
 } tls_xfers_t;
 
 /* ---- kd-tls ---- */
@@ -74,7 +75,7 @@ void tls_xfers_down(tls_xfers_t *t);
 /* The lowest free channel, -1: none (or no link).  Free: its thread has ended, and karidns-tls has given it back, if it ever heard of it on this link */
 int tls_xfers_free(tls_xfers_t *t);
 /* The channel begins its next use, for this connection; then the caller sets its sleeper and starts the thread */
-tls_xout_t *tls_xfers_take(tls_xfers_t *t, int i, uint32_t slot, uint64_t gen, int64_t idle_ms, int64_t until, int64_t now);
+tls_xout_t *tls_xfers_take(tls_xfers_t *t, int i, uint32_t slot, uint64_t gen);
 /* What tls_back_xfer() returned was 1 (named), or the thread could not be started / its connection had gone: the thread is stopped if it runs, and the channel comes back when it has ended */
 void tls_xfers_named(tls_xfers_t *t, int i);
 void tls_xfers_unnamed(tls_xfers_t *t, int i, bool started);
@@ -85,12 +86,14 @@ tls_broken_t tls_xfers_tick(tls_xfers_t *t, uint32_t tick);
 
 /* ---- the transfer thread ---- */
 
+/* From now on: so long without the client taking anything, and the end of the transfer.  0: no limit, as before the call */
+void tls_x_limits(tls_xout_t *x, int64_t idle_ms, int64_t until, int64_t now);
 /* A message (12 to TLS_FRAME_MAX octets) goes into the channel; waits for room.  false: the transfer is over, x->why says why; no more messages */
 bool tls_x_send(tls_xout_t *x, const uint8_t *msg, size_t len);
 /* The end: complete, or not.  Returns when karidns-tls has given the channel back, or at once when the transfer is not complete, or a limit has run out.  true: complete, and every message was
  * taken.  After false x->why says why */
 bool tls_x_finish(tls_xout_t *x, bool complete);
-/* The thread is done with x: somebody else may have it from here on */
+/* The thread is done with x (after tls_x_finish(), or it was never started): somebody else may have it from here on */
 void tls_x_gone(tls_xout_t *x);
 
 /* The steps of the two, without a wait, a bell and a clock.  1: done, 0: it has to wait, -1: over (x->why) */

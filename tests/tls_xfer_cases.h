@@ -300,6 +300,15 @@ static void test_xfer_hostile(void) {
     CHECK(r == (t[i].why ? -1 : 1) && w->f.broken == t[i].why);
     world_free(w);
   }
+  /* fewer channels (a low limit of open files): the first that is not there has no memory of a thread and no bell */
+  for (uint32_t ch = 2; ch < 4; ch++) {
+    w = world_new(1, 64);
+    w->f.nchan = 3;
+    CHECK(ask(w, up(w, 0, 1, 0), 12, 0) && tls_front_queries(&w->f) == 1 && hear(w, &h));
+    a = (tls_frame_t){ .type = TLS_F_XFER, .gen = 1, .qid = h.qid, .aux = ch << 24 | 1 };
+    CHECK(tls_ring_put(&w->b.a, &a, NULL, 0) == 1 && tls_front_answers(&w->f, 9, w->buf, 0) == (ch < 3 ? 1 : -1) && w->f.broken == (ch < 3 ? TLS_OK : TLS_BAD_FRAME));
+    world_free(w);
+  }
   /* marks and positions.  The mark of another use says nothing about this one */
   static const struct { const char *what; uint64_t end; uint32_t tail; int r; tls_broken_t why; } p[] = {
     { "an old mark", (uint64_t)8 << 40 | (uint64_t)TLS_X_ABORTED << 32, 0, 0, TLS_OK },
@@ -331,7 +340,8 @@ static uint8_t g_x_msg[TLS_FRAME_MAX + 1];
 static tls_xout_t *took(world_t *w, int want, uint32_t slot, uint64_t gen, int64_t idle_ms, int64_t until) {
   const int i = tls_xfers_free(&w->t);
   CHECK(i == want);
-  tls_xout_t *const x = tls_xfers_take(&w->t, i, slot, gen, idle_ms, until, 0);
+  tls_xout_t *const x = tls_xfers_take(&w->t, i, slot, gen);
+  tls_x_limits(x, idle_ms, until, 0);
   tls_xfers_named(&w->t, i);
   return x;
 }
@@ -361,19 +371,25 @@ static void test_xfer_back(void) {
   give_back(w, b);
   CHECK(tls_xfers_free(t) == 1);
   /* the thread could not be started, or the connection had gone before XFER: karidns-tls never heard of the channel, so nothing is waited for but the thread */
-  CHECK(tls_xfers_take(t, 1, 0, 5, 0, 0, 0)->use == 2);
+  CHECK(tls_xfers_take(t, 1, 0, 5)->use == 2);
   tls_xfers_unnamed(t, 1, false);
-  CHECK(tls_xfers_free(t) == 1 && tls_xfers_take(t, 1, 0, 5, 0, 0, 0)->use == 3);
+  CHECK(tls_xfers_free(t) == 1 && tls_xfers_take(t, 1, 0, 5)->use == 3);
   tls_xfers_unnamed(t, 1, true);
   CHECK(tls_xfers_free(t) == 2 && atomic_load(&b->stop));
   tls_x_gone(b);
   CHECK(tls_xfers_free(t) == 1);
   /* 24 bits, never 0 */
   b->use = TLS_X_USE_MAX - 1;
-  CHECK(tls_xfers_take(t, 1, 0, 5, 0, 0, 0)->use == TLS_X_USE_MAX);
+  CHECK(tls_xfers_take(t, 1, 0, 5)->use == TLS_X_USE_MAX);
   tls_xfers_unnamed(t, 1, false);
-  CHECK(tls_xfers_take(t, 1, 0, 5, 0, 0, 0)->use == 1 && !atomic_load(&b->stop));
+  CHECK(tls_xfers_take(t, 1, 0, 5)->use == 1 && !atomic_load(&b->stop));
   tls_xfers_unnamed(t, 1, false);
+  /* a server that has room for fewer (tls_channels_for()) */
+  t->n = 1;
+  CHECK(tls_xfers_free(t) == -1);
+  t->n = 2;
+  CHECK(tls_xfers_free(t) == 1);
+  t->n = TLS_XFER_CHANNELS;
   /* all 32 */
   for (int i = 1; i < 32; i++) took(w, i, 1, 6, 0, 0);
   CHECK(tls_xfers_free(t) == -1);

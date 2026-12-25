@@ -1,7 +1,7 @@
 /*
  * karidns-tls - the TLS end of KariDNS (0.8 A3).  Started by the manager when the configuration has a `listen-on ... tls` statement, never by hand.
  *
- *   karidns-tls --link N --role server --listeners N --max-clients N --manager-pid N
+ *   karidns-tls --link N --role server --listeners N --max-clients N --channels N --manager-pid N
  *   karidns-tls --link N --role check --manager-pid N
  *
  * The second one runs for a moment at the start of the server, with the same user, limits and sandbox: it says whether the certificates, keys and ciphers of the tls statements can be used, so that
@@ -9,7 +9,8 @@
  *
  * A program of its own so that the processes with zones and TSIG keys never hold a TLS key or parse TLS, and so that this one, started with exec, holds neither zones
  * nor TSIG keys.  Descriptors: 0 and 1 /dev/null, 2 the messages for the manager, 3 the manager's certificates (tls_msg.h), 4 the counters, 5 the memory of the link to the Backend
- * (tls_ring.h), 6 the channel on which the Backend sends the clients' sockets, 7 the bell that wakes this process, 8 the one that wakes the Backend; each with no more rights than that
+ * (tls_ring.h), 6 the channel on which the Backend sends the clients' sockets, 7 the bell that wakes this process, 8 the one that wakes the Backend, from 9 on (--channels) those that wake the Backend's
+ * threads for the zone transfers; each with no more rights than that
  * (dns_child_sup.c limits them before the exec).  No listener: the Backend accepts.  It enters capability mode (with PROC_TRAPCAP: a violation is SIGTRAP) before it reads the first octet of
  * a client or a key.
  */
@@ -38,7 +39,7 @@
 #define STATIC_TLS static
 #endif
 
-enum { FD_CERT = 3, FD_SHM, FD_MEM, FD_CHAN, FD_BELL, FD_PEER_BELL };
+enum { FD_CERT = 3, FD_SHM, FD_MEM, FD_CHAN, FD_BELL, FD_PEER_BELL, FD_XBELL };      /* (FD_XBELL: the first of --channels) */
 #define TICKET_KEY_MS (24 * 3600 * 1000)   /* RFC 9325 3.4: changed regularly, "e.g., once every week", and twice the life of a ticket (2 h) at least */
 
 /* What libc and OpenSSL look up in files at the first use.  In capability mode the first certificate check (the time zone of gmtime_r(); tzset() alone does not read it) or
@@ -73,7 +74,7 @@ STATIC_TLS int tls_arg_num(const char *s, int min, int max) {
 /* 0, or the exit status.  The number of the layout comes first: what the other arguments and the descriptors mean depends on it */
 STATIC_TLS int tls_parse_args(int argc, char **argv, tls_proxy_cfg_t *c) {
   bool role = false, check = false;
-  int clients = 0, manager = 0;
+  int clients = 0, manager = 0, channels = -1;
   if (argc < 3 || strcmp(argv[1], "--link") != 0 || tls_arg_num(argv[2], 0, INT_MAX) < 0) return TLS_EXIT_USAGE;
   if (tls_arg_num(argv[2], 0, INT_MAX) != (int)TLS_LAYOUT) return TLS_EXIT_LAYOUT;
   for (int i = 3; i + 1 < argc; i += 2) {
@@ -81,11 +82,13 @@ STATIC_TLS int tls_parse_args(int argc, char **argv, tls_proxy_cfg_t *c) {
     if (strcmp(k, "--role") == 0) role = strcmp(v, "server") == 0, check = strcmp(v, "check") == 0;
     else if (strcmp(k, "--listeners") == 0) c->nlisten = tls_arg_num(v, 1, TLS_MSG_LISTENERS_MAX);
     else if (strcmp(k, "--max-clients") == 0) clients = tls_arg_num(v, 1, 100000);
+    else if (strcmp(k, "--channels") == 0) channels = tls_arg_num(v, 0, TLS_XFER_CHANNELS);
     else if (strcmp(k, "--manager-pid") == 0) manager = tls_arg_num(v, 1, INT_MAX);
     else return TLS_EXIT_USAGE;
   }
-  if (argc % 2 == 0 || manager < 1 || (!check && (!role || c->nlisten < 1 || clients < 1)) || (check && (c->nlisten != 0 || clients != 0))) return TLS_EXIT_USAGE;
+  if (argc % 2 == 0 || manager < 1 || (!check && (!role || c->nlisten < 1 || clients < 1 || channels < 0)) || (check && (c->nlisten != 0 || clients != 0 || channels != -1))) return TLS_EXIT_USAGE;
   c->manager = manager;
+  c->channels = check ? 0 : (uint32_t)channels;
   c->max_clients = (unsigned)clients;      /* 0: --role check */
   return 0;
 }
@@ -128,6 +131,7 @@ static int sandbox(void) {
 static int run(int argc, char **argv) {
   tls_proxy_cfg_t c = { .cert_fd = FD_CERT, .chan_fd = FD_CHAN, .bell_fd = FD_BELL, .peer_bell_fd = FD_PEER_BELL, .ticket_key_ms = TICKET_KEY_MS };
   const int bad = tls_parse_args(argc, argv, &c);
+  for (uint32_t i = 0; i < c.channels; i++) c.xbell_fd[i] = FD_XBELL + (int)i;
   if (bad == TLS_EXIT_USAGE) fprintf(stderr, "karidns-tls is started by karidns (options { listen-on ... tls <name> { ... }; }), not by hand\n");
   if (bad) return bad;
   /* SIGTERM and SIGINT end the process as they are until the kqueue takes them (tls_proxy_new()): ignored before that, one that comes in between would be lost */

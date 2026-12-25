@@ -99,7 +99,7 @@ bool xfr_counter_acquire(_Atomic int *c, uint32_t limit);
  * AXFR; qclass is the request's QCLASS, which the lines name (BIND: the class of the view); `limit` is the transfers-out value for XD_QUOTA and the xfr_shape_t of dns_wire.h for XD_BAD_REQUEST (a request that is not shaped like an AXFR / IXFR request: FORMERR, RFC 5936 2.2.1 note e).  Called from the TCP worker (the record goes into its ring) and from the UDP IXFR path of the
  * query engine; the transfer thread logs the rest itself (started, ended, aborted, fallbacks).  Nothing is formatted unless a channel passes the message. */
 /* XD_BAD_OPTION: an EDNS error of the request (FORMERR); `limit` is the edns_req_err_t of dns_wire.h */
-enum { XD_ACL = 1, XD_NOZONE, XD_TSIG_FORMERR, XD_TSIG_NOTAUTH, XD_BADVERS, XD_QUOTA, XD_NO_THREAD, XD_NO_MEMORY, XD_UDP_AXFR, XD_BAD_REQUEST, XD_BAD_OPTION, XD_TLS };
+enum { XD_ACL = 1, XD_NOZONE, XD_TSIG_FORMERR, XD_TSIG_NOTAUTH, XD_BADVERS, XD_QUOTA, XD_NO_THREAD, XD_NO_MEMORY, XD_UDP_AXFR, XD_BAD_REQUEST, XD_BAD_OPTION, XD_TLS_VERSION, XD_TLS_ALPN, XD_CHANNELS };
 void xfr_log_denied(const char *client_ip, int client_port, const char *zone, uint16_t qclass, uint16_t qtype, int why, uint32_t limit);
 /* The UDP IXFR of the query engine (RFC 1995 4.2): the client is up to date (BIND: "IXFR poll up to date", debug 1) or behind (the answer is the SOA with TC=1:
  * the transfer itself follows over TCP and is logged by the transfer thread). */
@@ -124,10 +124,18 @@ uint32_t xfr_read_budget(time_t now, time_t deadline, uint32_t idle_secs, bool *
 /* The serial-behind test of a refresh (RFC 1982): the primary is behind when its serial is older than ours */
 bool xfr_serial_behind(uint32_t ours, uint32_t theirs);
 
-/* Where an outbound transfer goes */
+/* Where an outbound transfer goes: a TCP connection, or (over TLS) a channel to karidns-tls, whose functions are in dns_tls_msg.c.  Only the transfer thread calls them */
 typedef struct {
-  uint8_t transport;        /* XFR_OVER_TCP */
-  int fd;                   /* the client's connection; the transfer thread closes it */
+  void (*limits)(void *ch, int64_t idle_ms, int64_t until);      /* the client takes nothing for so long; the end of the transfer (dns_mono_ms()); 0: no limit */
+  const char *(*send)(void *ch, const uint8_t *msg, size_t len); /* waits for room.  NULL: it is on its way; else why nothing goes out any more */
+  const char *(*complete)(void *ch);                             /* that was the last message: waits until karidns-tls has taken them all.  NULL, or why it has not */
+  void (*gone)(void *ch);   /* the last call.  A transfer that was not complete is cut: the client sees the end of its connection (RFC 5936 §2.3) */
+} xfr_out_ops_t;
+typedef struct {
+  uint8_t transport;        /* XFR_OVER_TCP, XFR_OVER_TLS */
+  int fd;                   /* TCP: the client's connection; the transfer thread closes it */
+  const xfr_out_ops_t *ops; /* TLS */
+  void *ch;
 } xfr_out_t;
 
 typedef struct {
@@ -222,7 +230,7 @@ void *axfr_worker_thread(void *arg);
 /* A transfer that has passed every check of msg_serve(): what its thread needs.  Everything is copied or held by xfr_out_start(). */
 typedef struct {
   xfr_out_t out;
-  int kq;                                      /* the kqueue that watches out.fd (EVFILT_READ, EVFILT_TIMER): both events go before the thread starts */
+  int kq;                                      /* TCP: the kqueue that watches out.fd (EVFILT_READ, EVFILT_TIMER): both events go before the thread starts; TLS: -1 */
   const msg_peer_t *peer;
   int client_port;
   const char *qname;

@@ -3,7 +3,7 @@
 #   A  karicheck conf and the start refuse: port 53 with tls (RFC 7858 3.1), tls ephemeral, an undefined name, a missing certificate or key, a key of another
 #      certificate, an encrypted key, damaged certificates, ciphers that OpenSSL does not know; a configuration without a TLS listener starts no karidns-tls
 #   B  queries over TLS 1.3 and TLS 1.2, IPv4 and IPv6; `protocols` is obeyed; ALPN: "dot" is taken, none is served, another one is refused (RFC 7301 3.2);
-#      several queries on one connection, pipelined, and a client that closes its sending side at once; an answer of about 60 KB; AXFR over TLS is REFUSED
+#      several queries on one connection, pipelined, and a client that closes its sending side at once; an answer of about 60 KB; an AXFR
 #   C  RFC 8467 4.1: an answer to a query with the Padding option has a multiple of 468 octets, signed with TSIG too; without the option, and over UDP / TCP, none
 #   D  karidns-tls is in capability mode with PROC_TRAPCAP, runs as options { user }, and its memory holds no TSIG secret (as root: a memory image)
 #   E  certificates: a reload (karictl reload, SIGHUP) serves the new one at once and leaves open connections alone; a damaged, foreign, encrypted or missing one is
@@ -179,7 +179,7 @@ if "$KARICHECK" conf "$W/s.conf" > "$W/kc.out" 2>&1 && grep -q "Listening (DNS o
 o=$("$W/karidns-tls" 2>&1 </dev/null); [ $? = 2 ] && echo "$o" | grep -q 'not by hand' && pass "karidns-tls by hand: says who starts it" || fail "karidns-tls by hand: $o"
 "$W/karidns-tls" --link 4000000 --role server >/dev/null 2>&1 </dev/null; [ $? = 3 ] && pass "karidns-tls for a server of another version ends at once (exit status 3)" || fail "karidns-tls with another layout"
 L=$(sed -n 's/^#define TLS_LAYOUT \([0-9]*\)u.*/\1/p' "$ROOT/src/tls/tls_msg.h")
-o=$("$W/karidns-tls" --link "$L" --role server --listeners 1 --max-clients 1 --manager-pid $$ 2>&1 </dev/null 3>&- 4>&- 5>&-); [ $? = 1 ] && echo "$o" | grep -q '^<3>\[TLS\] cannot map the memory' && pass "karidns-tls without its descriptors ends with a line for the log" || fail "karidns-tls without descriptors: $o"
+o=$("$W/karidns-tls" --link "$L" --role server --listeners 1 --max-clients 1 --channels 1 --manager-pid $$ 2>&1 </dev/null 3>&- 4>&- 5>&-); [ $? = 1 ] && echo "$o" | grep -q '^<3>\[TLS\] cannot map the memory' && pass "karidns-tls without its descriptors ends with a line for the log" || fail "karidns-tls without descriptors: $o"
 start
 wait_for 10 dot_ok || { fail "no answer over TLS"; exit 1; }
 
@@ -210,8 +210,8 @@ while [ $i -lt 40 ]; do ask 127.0.0.1 "$T" +tls > "$W/par.$i" & eval "J$i=\$!"; 
 i=0; while [ $i -lt 40 ]; do eval "wait \$J$i"; i=$((i + 1)); done
 n=$(cat "$W"/par.* | grep -c '^192.0.2.80$')
 [ "$n" = 40 ] && pass "40 clients at once" || fail "40 clients at once: $n answers"
-o=$("$DAG" @127.0.0.1 -p "$T" ex.test AXFR +tls +nohexdump +time=3 +tries=1 2>&1)
-echo "$o" | grep -q "www.ex.test" && fail "AXFR over TLS was answered with the zone" || { wait_for 5 grep -q "zone transfers over TLS are not supported" "$W/logs/xo.log" && pass "AXFR over TLS is refused" || fail "AXFR over TLS: $o"; }
+o=$("$DAG" @127.0.0.1 -p "$T" ex.test AXFR +tls +nohexdump +noall +answer +time=3 +tries=1 2>&1 | grep -c '[[:space:]]IN[[:space:]]')
+[ "$o" = 245 ] && wait_for 5 grep -q "transfer of 'ex.test/IN'.*AXFR ended" "$W/logs/xo.log" && pass "AXFR over TLS (the rest is in run_xot_test.sh)" || fail "AXFR over TLS: $o of 245 records"
 
 # ---------------------------------------------------------------- C
 size() { "$DAG" "@127.0.0.1" -p "$1" "$2" "$3" +nohexdump +time=3 +tries=1 +edns=0 $4 2>/dev/null | sed -n 's/^;; MSG SIZE  *rcvd: *\([0-9]*\).*/\1/p' | head -1; }
@@ -334,7 +334,7 @@ dot_ok; dot_ok; dot_ok; ask 127.0.0.1 "$P" +tcp >/dev/null
 [ "$(($(proto dot) - d0))" = 3 ] && [ "$(($(proto tcp) - t0))" = 1 ] && [ "$(stat_of queries)" = "$(proto dot)" ] && pass "karictl stats: queries over TLS and over TCP are told apart" \
     || fail "karictl stats: dot $d0 -> $(proto dot), tcp $t0 -> $(proto tcp)"
 ctl stats -f json 2>/dev/null | grep -q "\"queries\":{\"udp\":[0-9]*,\"tcp\":[0-9]*,\"dot\":$(proto dot)}" && pass "... in the JSON form too" || fail "karictl stats -f json: $(ctl stats -f json | grep -o '"queries":{[^}]*}' | head -1)"
-[ "$(ctl stats 2>/dev/null | sed -n 's/^karidns_transfers_out_total{proto="tls",result="rejected"} //p')" -ge 1 ] 2>/dev/null && pass "karictl stats counts the refused transfer over TLS" || fail "karidns_transfers_out_total: $(ctl stats | grep '^karidns_transfers_out_total')"
+[ "$(ctl stats 2>/dev/null | sed -n 's/^karidns_transfers_out_total{proto="tls",result="done"} //p')" -ge 1 ] 2>/dev/null && pass "karictl stats counts the transfer over TLS" || fail "karidns_transfers_out_total: $(ctl stats | grep '^karidns_transfers_out_total')"
 ctl stats 2>/dev/null | grep -q '^karidns_tls_handshakes_total [1-9]' && pass "karictl stats has it" || fail "karictl stats"
 ctl stats -f json 2>/dev/null | grep -q '"tls":{"enabled":1,' && pass "karictl stats -f json has it" || fail "karictl stats -f json"
 

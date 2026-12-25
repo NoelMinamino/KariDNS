@@ -54,7 +54,7 @@ typedef struct tls_conn {
   bool sock_closed;                        /* GONE: the caller has closed the socket: CLOSED may go */
   bool say_ready;                          /* READY is not in the ring yet */
   bool spoke;                              /* its first message has come: from then on idle_ms holds, not initial_ms */
-  bool x_cut;                              /* LAST: it had a transfer that was not over: no close_notify */
+  bool x_cut;                              /* LAST, and GONE behind it: it had a transfer that was not over: everything else goes out, and no close_notify */
   uint8_t nx;                              /* its transfers that run */
   uint8_t x_last;                          /* the channel whose message was taken last: they take turns */
   uint8_t nopen;
@@ -97,6 +97,7 @@ typedef struct {
   tls_xmem_t *xmem;
   tls_xin_t x[TLS_XFER_CHANNELS];
   uint32_t nx;                             /* channels that run */
+  uint32_t nchan;                          /* TLS_XFER_CHANNELS; the caller may set less: an XFER for another one breaks the link */
   uint32_t x_cap;                          /* TLS_X_CAP (a test: less) */
   uint32_t x_first;                        /* the channel that the next turn begins with */
   uint32_t x_rings;                        /* tls_front_rings() */

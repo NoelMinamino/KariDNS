@@ -303,7 +303,8 @@ static void client_close(tls_proxy_t *p, tls_conn_t *c, client_t *k, int64_t now
     ERR_clear_error();
     if (c->why == TLS_WHY_HANDSHAKE_TIME) shake_failed(p, k, "it was not finished in time");
     k->notify = c->clean;
-    const bool owed = c->clean || c->why == TLS_WHY_HANDSHAKE || c->why == TLS_WHY_LOST;      /* (the last two without a reset: an error of TLS, and OpenSSL has sent an alert) */
+    /* (the last two without a reset: an error of TLS, and OpenSSL has sent an alert.  x_cut: the answers before a CLOSE that has cut a transfer) */
+    const bool owed = c->clean || (c->why == TLS_WHY_ASKED && c->x_cut) || c->why == TLS_WHY_HANDSHAKE || c->why == TLS_WHY_LOST;
     const bool answers = c->clean && !k->lost && !all_taken(p, k);
     if (k->lost || !owed || !say_end(p, k)) {
       client_gone(p, c, k);
@@ -342,6 +343,9 @@ static void leave_all(tls_proxy_t *p) {
   clock_gettime(CLOCK_MONOTONIC, &t0);
   for (unsigned i = 0; i < p->c.max_clients; i++) {
     client_t *const k = &p->cl[i];
+    const tls_conn_t *const c = conn_of(p, k);
+    /* a client with a part of a zone must not take it for the whole (RFC 5936 2.3): nothing is said, and the end of the process resets the connection */
+    if (c->nx > 0 || c->x_left > 0 || c->x_cut) k->lost = true;
     if (!k->ssl || k->lost) continue;
     k->notify = !k->fin && SSL_is_init_finished(k->ssl);
     k->lost = !say_end(p, k);
@@ -784,6 +788,13 @@ static bool events(tls_proxy_t *p, const struct kevent *ev, int n) {
   return true;
 }
 
+/* The transfer threads whose channel has room again, or was given back */
+static void ring_threads(tls_proxy_t *p) {
+  uint32_t which = tls_front_rings(&p->f);
+  for (uint32_t i = 0; which; i++, which >>= 1)
+    if (which & 1) tls_bell(&p->c.mem->x[i].wait.v, TLS_WANT_ROOM, &p->c.mem->t_rings, p->c.xbell_fd[i]);
+}
+
 /* One turn.  true: there is more to do at once */
 static bool turn(tls_proxy_t *p) {
   tls_front_t *const f = &p->f;
@@ -791,6 +802,9 @@ static bool turn(tls_proxy_t *p) {
   int got = 0, r;
   while ((r = tls_front_answers(f, ANSWERS, p->buf, now)) > 0) got += r;      /* the ring is always emptied: the Backend never waits for a client */
   if (got > 0) tls_bell(&p->c.mem->b_wait.v, TLS_WANT_ROOM, &p->c.mem->t_rings, p->c.peer_bell_fd);
+  /* a message of each transfer whose last one has gone.  In every turn, whatever else there is: tls_front_work() names what is there as work, so what is not taken would keep this process awake */
+  (void)tls_front_transfers(f, p->buf, now);
+  ring_threads(p);                         /* (now: they go on while the clients get what was taken) */
   tls_conn_t *c;
   /* (about once each: one that is named again is behind the others.  One more than are open: a connection that was not taken is not among them, and its name must go too) */
   for (unsigned i = p->nopen + 1; i > 0 && (c = tls_front_next(f)) != NULL; i--) serve(p, c, now);
@@ -807,6 +821,7 @@ static bool turn(tls_proxy_t *p) {
     }
   }
   if (tls_front_queries(f) > 0) tls_bell(&p->c.mem->b_wait.v, TLS_WANT_DATA, &p->c.mem->t_rings, p->c.peer_bell_fd);
+  ring_threads(p);                         /* (those whose connection has ended in this turn) */
   return f->serve.head || (p->shake && tls_share_may(&p->share)) || (p->openings && p->committed);
 }
 
@@ -884,6 +899,7 @@ tls_proxy_t *tls_proxy_new(const tls_proxy_cfg_t *cfg) {
   bool ok = p->kq >= 0 && p->ask_kq >= 0 && p->conn && p->cl && p->chunk;
   if (ok) {
     tls_front_init(&p->f, cfg->mem, p->conn, cfg->max_clients, (uint32_t)cfg->nlisten, p->chunk, TLS_POOL_CHUNKS, IDLE_MS, cfg->shm);
+    p->f.nchan = cfg->channels;
     tls_sleeper_init(&p->sleeper, p->kq, cfg->bell_fd, &cfg->mem->t_wait.v, &cfg->shm->late_wakes);
     p->ticket_ms = now_ms();
     p->deadline_ms = -1;

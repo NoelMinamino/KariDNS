@@ -2569,7 +2569,7 @@ static void test_xfr_roundtrips(void) {
         size_t maclen = 0;
         size_t rl = xfr_req(req, rq[r].qt, rq[r].serial, rq[r].ext, dom, rq[r].tsig ? &k : NULL, mac, &maclen);
         g_cap_len = 0; g_cap_on = true;
-        send_axfr_response(&(xfr_out_t){ XFR_OVER_TCP, -1 }, dom, req, (uint16_t)rl, rq[r].tsig ? &k : NULL, &srv, rq[r].tsig ? mac : NULL, maclen,
+        send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, dom, req, (uint16_t)rl, rq[r].tsig ? &k : NULL, &srv, rq[r].tsig ? mac : NULL, maclen,
                            &ca, sizeof(struct sockaddr_in), &ca, r & 1);
         g_cap_on = false;
         size_t cl = g_cap_len;
@@ -2588,16 +2588,16 @@ static void test_xfr_roundtrips(void) {
         }
         free(stream);
         /* broken client connection while streaming */
-        send_axfr_response(&(xfr_out_t){ XFR_OVER_TCP, -2 }, dom, req, (uint16_t)rl, NULL, &srv, NULL, 0, &ca, sizeof(struct sockaddr_in), NULL, false);
+        send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -2 }, dom, req, (uint16_t)rl, NULL, &srv, NULL, 0, &ca, sizeof(struct sockaddr_in), NULL, false);
     }
     /* no entry / empty zone / zone without SOA */
     size_t rl = xfr_req(req, 252, -1, false, dom, NULL, mac, NULL);
-    send_axfr_response(&(xfr_out_t){ XFR_OVER_TCP, -1 }, dom, req, (uint16_t)rl, NULL, NULL, NULL, 0, &ca, sizeof(struct sockaddr_in), NULL, false);
+    send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, dom, req, (uint16_t)rl, NULL, NULL, NULL, 0, &ca, sizeof(struct sockaddr_in), NULL, false);
     zone_db_entry_t empty; xfr_entry_init(&empty, NULL, dom);
-    send_axfr_response(&(xfr_out_t){ XFR_OVER_TCP, -1 }, dom, req, (uint16_t)rl, NULL, &empty, NULL, 0, &ca, sizeof(struct sockaddr_in), NULL, false);
+    send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, dom, req, (uint16_t)rl, NULL, &empty, NULL, 0, &ca, sizeof(struct sockaddr_in), NULL, false);
     zone_db_entry_t nosoa; xfr_entry_init(&nosoa, "$ORIGIN xfr.example.\n@ 60 IN NS ns\nns 60 IN A 192.0.2.1\n", dom);
-    send_axfr_response(&(xfr_out_t){ XFR_OVER_TCP, -1 }, dom, req, (uint16_t)rl, NULL, &nosoa, NULL, 0, &ca, sizeof(struct sockaddr_in), NULL, false);
-    send_axfr_response(&(xfr_out_t){ XFR_OVER_TCP, -1 }, dom, req, 14, NULL, &srv, NULL, 0, &ca, sizeof(struct sockaddr_in), NULL, false);   /* short question */
+    send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, dom, req, (uint16_t)rl, NULL, &nosoa, NULL, 0, &ca, sizeof(struct sockaddr_in), NULL, false);
+    send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, dom, req, 14, NULL, &srv, NULL, 0, &ca, sizeof(struct sockaddr_in), NULL, false);   /* short question */
     zone_arena_destroy(test_zone_slot(&empty, 0)); zone_arena_destroy(test_zone_slot(&empty, 1));
     zone_arena_destroy(test_zone_slot(&nosoa, 0)); zone_arena_destroy(test_zone_slot(&nosoa, 1));
     zone_arena_destroy(test_zone_slot(&srv, 0)); zone_arena_destroy(test_zone_slot(&srv, 1));

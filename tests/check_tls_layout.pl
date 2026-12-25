@@ -23,7 +23,7 @@ use File::Find ();
 
 # number => { sum, released: the first release that has it, '' = none yet }
 my %layout = (
-    1 => { sum => '527b0a6c7b5c33d2b899a9f7899000e1195a75a18f104e846ccee95ca221e4a2', released => '' },
+    1 => { sum => '1aa5139eb9c1813e5c3e66db005edc4d72221817d3eabf6081601b4c3dd53978', released => '' },
 );
 my %file = ('src/tls/tls_msg.h' => 1, 'src/tls/tls_ring.h' => 1, 'src/server/core/dns_tls_sup.c' => 1);      # => the regions in it
 

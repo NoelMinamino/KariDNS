@@ -105,6 +105,7 @@ X (CONF_XFR_SOURCE_LIST, "conf.xfr-source.list", 'I', "the transfer and NOTIFY s
 X (CONF_STARTUP_NOTIFY_RATE, "conf.startup-notify-rate", 'N', "startup-notify-rate is accepted but has no effect")
 X (CONF_TRANSFERS_IN_ZERO, "conf.transfers-in-zero", 'W', "transfers-in 0: no zone is transferred in")
 XR(CONF_TRANSFERS_OUT_ZERO, "conf.transfers-out-zero", 'W', "transfers-out 0 refused every zone transfer (0.8: it is no limit, as in BIND)")
+X (CONF_TRANSFERS_OUT_TLS, "conf.transfers-out-tls", 'N', "transfers-out allows more than the 32 transfers that can run over TLS at the same time")
 X (CONF_TRANSFERS_PER_NS_ZERO, "conf.transfers-per-ns-zero", 'W', "transfers-per-ns 0: no zone is transferred in")
 X (CONF_VIEW_SERVERS_OVERRIDE, "conf.view.servers-override", 'N', "a view with its own server statements does not use the top-level ones")
 X (CONF_ZONE_SECONDARY_OPTIONS_ON_PRIMARY, "conf.zone.secondary-options-on-primary", 'N', "refresh and inbound-transfer options have no effect in a primary zone")

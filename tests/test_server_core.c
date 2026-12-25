@@ -35,6 +35,7 @@
 #endif
 
 #include "dns_server_internal.h"
+#include "dns_tls_link.h"
 #include "dns_park.h"
 #include "dns_snapshot_rcu.h"
 #include "dns_wire.h"
@@ -5190,6 +5191,9 @@ static void test_router_reply_fd_and_budget(void) {
     err[0] = '\0';
     assert(!be_udp_budget(4, 2, 4, 95, err, sizeof(err)) && strstr(err, "RLIMIT_NOFILE") && strstr(err, "is 95"));
     assert(be_udp_budget(1, 1, 1, 1024, err, sizeof(err)));                   /* (a small server under a low limit still starts) */
+    /* 0.8 A3: a low limit is no reason to refuse DNS over TLS, which needs little without zone transfers: there are fewer channels for them then.  Five links of 3 descriptors, and 6 for a channel */
+    assert(TLS_BACKEND_FDS(32) == 32 + 5 * 35 && tls_channels_for(-1) == 32 && tls_channels_for(100000) == 32 && tls_channels_for(207) == 32 && tls_channels_for(206) == 31);
+    assert(tls_channels_for(21) == 1 && tls_channels_for(20) == 0 && tls_channels_for(3) == 0 && tls_channels_for(0) == 0);
 
     /* karictl ipcstats: the queries of each worker (one writer per slot) with udp-receive backend only; the drops of the worker's own sockets */
     static char fb[65536];                                                     /* (the control thread's buffer: dns_control.c "ipcstats") */

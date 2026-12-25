@@ -834,8 +834,8 @@ read permission of a restricted control key. In \fBstats\fR they are the
 .RS 8
 .PP
 .TS
-lbw(31) lbw(32)
-lw(31) lw(32).
+lbw(23) lbw(40)
+lw(23) lw(40).
 \&Name	\&Meaning
 _
 \&\fBtls.running\fR	T{
@@ -845,7 +845,9 @@ T}
 connections open now, those in their handshake included (\fBtls\-clients\fR is
 the limit)
 T}
-\&\fBtls.accepted\fR, \fBtls.refused\fR	T{
+T{
+\fBtls.accepted\fR, \fBtls.refused\fR
+T}	T{
 connections accepted, and of them those closed at once: \fBtls\-clients\fR were
 open, or \fBkaridns\-tls\fR did not run
 T}
@@ -865,6 +867,11 @@ T}
 \&\fBtls.handshake_cpu_ms\fR	T{
 the CPU time of all handshakes, in milliseconds
 T}
+\&\fBtls.transfers\fR	T{
+zone transfers to secondaries that run over TLS now (32 at
+most). \fBkaridns_transfers_out_total{proto="tls"}\fR in \fBstats\fR counts what
+became of them
+T}
 \&\fBtls.updates_refused\fR	T{
 dynamic updates answered with SERVFAIL because too many waited, or one waited
 too long
@@ -875,7 +882,9 @@ T}
 \&\fBtls.channel_full\fR	T{
 connections closed because \fBkaridns\-tls\fR did not take them in time
 T}
-\&\fBtls.reloads\fR, \fBtls.reload_errors\fR	T{
+T{
+\fBtls.reloads\fR, \fBtls.reload_errors\fR
+T}	T{
 certificates loaded and refused, those of the start included
 T}
 \&\fBtls.listeners_down\fR	T{
@@ -905,7 +914,9 @@ T}
 queries that got no end, whose connection was closed: a defect of the server,
 always 0 (report it)
 T}
-\&\fBtls.down_why\fR, \fBtls.down_detail\fR	T{
+T{
+\fBtls.down_why\fR, \fBtls.down_detail\fR
+T}	T{
 why \fBkaridns\-tls\fR ended last, as numbers; \fBstatus\fR says it in words. 0:
 never
 T}

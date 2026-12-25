@@ -46,6 +46,8 @@
 #include <openssl/sha.h>
 #include "karidns_tool_linkage.h"
 #include "tls_ctx.h"
+#include "tls_msg.h"
+#include "tls_ring.h"
 
 /* the klog hook of karicheck (main()): the syslog lines of the shared code are dropped */
 static void karicheck_klog_drop(int cat, int prio, const char *fmt, va_list ap, int saved_errno) {
@@ -1353,6 +1355,9 @@ static void kc_xfr_notes(const server_config_t *cfg) {
     if (cfg->transfers_in_set && cfg->transfers_in == 0)
         dns_diag(DIAG_WARNING, DC_CONF_TRANSFERS_IN_ZERO, NULL, 0, "options: transfers-in 0: no zone is transferred in\n");
 
+    if (cfg->tls_listen_count > 0 && cfg->transfers_out_set && (cfg->transfers_out == 0 || cfg->transfers_out > TLS_XFER_CHANNELS))
+        dns_diag(DIAG_NOTE, DC_CONF_TRANSFERS_OUT_TLS, NULL, 0, "options: transfers-out %u: over TLS at most %u transfers run at the same time\n", (unsigned)cfg->transfers_out, TLS_XFER_CHANNELS);
+
     if (cfg->transfers_per_ns_set && cfg->transfers_per_ns == 0)
         dns_diag(DIAG_WARNING, DC_CONF_TRANSFERS_PER_NS_ZERO, NULL, 0, "options: transfers-per-ns 0: no zone is transferred in\n");
     if (cfg->xfr_source_count > 0) {
@@ -1497,7 +1502,7 @@ static bool kc_tls_check(const server_config_t *cfg) {
             ok = false;
         }
         struct rlimit rl;
-        const unsigned long need = cfg_tls_clients(cfg) + 64ul;      /* (dns_tls_sup.c clients_possible(); the server says it itself with its own limit) */
+        const unsigned long need = (unsigned long)cfg_tls_clients(cfg) + TLS_FDS_BESIDE;      /* (dns_tls_sup.c clients_possible(); the server says it itself with its own limit) */
         if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_max != RLIM_INFINITY && (unsigned long)rl.rlim_max < need)
             dns_diag(DIAG_WARNING, DC_CONF_TLS_CLIENTS, NULL, 0, "options: tls-clients %u needs %lu open files for karidns-tls, and the limit here is %lu: a server with that limit takes fewer clients over TLS\n",
                      (unsigned)cfg_tls_clients(cfg), need, (unsigned long)rl.rlim_max);
