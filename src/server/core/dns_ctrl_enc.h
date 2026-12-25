@@ -45,6 +45,7 @@ uint16_t ctrl_enc_too_many_views(ctrl_wire_answer_t *a);
 bool ctrl_enc_cursor(ctrl_wire_answer_t *a, const char *cursor);             /* "": this was the last page, and nothing is written */
 typedef struct {
   uint32_t serial, refresh, retry, expire;
+  bool secondary, expired;                 /* expired: a secondary past its expire time.  What karictl says about it (how it answers, since when) is in the TEXT behind these values */
   bool database;                           /* then retry and expire are not known, and these are */
   const char *view, *result;
   int64_t source_id;

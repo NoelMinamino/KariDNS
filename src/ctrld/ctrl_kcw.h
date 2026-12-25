@@ -19,6 +19,8 @@ typedef struct {
     uint8_t *ib, *ob;
     size_t ilen, oat, olen;
     uint64_t strays;                             /* answers that no call waits for, dropped */
+    void (*more)(void *arg, uint16_t op, uint8_t *tlv, size_t cap, size_t *len);      /* NULL, or what this process has to say in an OK answer of the Backend, behind its TLVs */
+    void *arg;
 } ctrl_kcw_t;
 
 /* false: no memory */

@@ -312,6 +312,7 @@ bool ctrl_enc_zonestatus(ctrl_wire_answer_t *a, const ctrl_zonestatus_t *z) {
     u64(&e, "retry", z->retry);
     u64(&e, "expire", z->expire);
   }
+  if (z->secondary) yes(&e, "expired", z->expired);
   return end(a, &e);
 }
 

@@ -764,7 +764,10 @@ static void control_db_results(void) {
   while (db_ingest_reload_result(&r)) {
     ctrl_client_t *c = g_ctrl_clients;
     while (c && !(c->state == CTRL_STATE_PARKED && c->req_id == r.id)) c = c->next;
-    if (!c) continue; /* the client left or timed out: nothing to do */
+    if (!c) {
+      (void)ctrl_remote_result(&r);      /* (neither: the client left or timed out, nothing to do) */
+      continue;
+    }
     char reply[sizeof(r.text) + 16];
     int n = snprintf(reply, sizeof(reply), "%s %s\n", r.ok ? "OK" : "ERROR", r.text);
     (void)ctl_send_all(c->fd, reply, snprintf_len(n, sizeof(reply)));
@@ -978,6 +981,7 @@ static bool manual_notify_walk_fn(zdir_elem_t *ael, void *ud) {
 
 /* B6a: parked clients whose db-reload-timeout has passed get an error; the request is forgotten */
 static void control_park_timeouts(time_t now) {
+  ctrl_remote_timeouts(now);
   ctrl_client_t *c = g_ctrl_clients;
   while (c) {
     ctrl_client_t *next = c->next;

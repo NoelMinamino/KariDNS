@@ -229,6 +229,7 @@ static void status(void) {
   CHECK(ctrl_enc_status(&a, &s));
   right(&a);
   printf("    (the longest STATUS: %zu octets of %zu)\n", a.len, a.cap);
+  CHECK(a.len <= 2300);                        /* (what karidns-ctrl adds: test_ctrl_serve) */
 }
 
 static void stats(void) {
@@ -306,7 +307,16 @@ static void zone_and_database(void) {
   ctrl_zonestatus_t z = { .serial = 7, .refresh = 1, .retry = 2, .expire = 3 };
   CHECK(ctrl_enc_zonestatus(&a, &z));
   right(&a);
-  CHECK(is_u64(A, "serial", 7) && is_u64(A, "refresh", 1) && is_u64(A, "retry", 2) && is_u64(A, "expire", 3) && absent(A, "source"));
+  CHECK(is_u64(A, "serial", 7) && is_u64(A, "refresh", 1) && is_u64(A, "retry", 2) && is_u64(A, "expire", 3) && absent(A, "source") && absent(A, "expired"));
+  z.secondary = true;
+  a = answer(CTL_OP_ZONESTATUS);
+  CHECK(ctrl_enc_zonestatus(&a, &z) && is_yes(A, "expired", false));
+  z.expired = true;
+  a = answer(CTL_OP_ZONESTATUS);
+  static char longest[2560];                   /* the most text that `zonestatus` makes, behind the values */
+  memset(longest, 'x', sizeof(longest) - 1);
+  CHECK(ctrl_enc_zonestatus(&a, &z) && ctrl_enc_reply(&a, longest) && is_yes(A, "expired", true) && tlv_is(&a, CTL_T_TEXT, longest));
+  right(&a);
   z = (ctrl_zonestatus_t){ .serial = 7, .refresh = 1, .database = true, .view = "v", .result = "applied", .source_id = -5 };
   a = answer(CTL_OP_ZONESTATUS);
   CHECK(ctrl_enc_zonestatus(&a, &z));

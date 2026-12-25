@@ -34,8 +34,6 @@ A host that may control a server is a **peer** of it. Root on the server lets ea
 
 It needs OpenSSL 3.5 or later at run time, because older ones have no ML-KEM and ML-DSA. `karidns-ctrl --self-test` says whether the OpenSSL of this host can do it. There is no fallback to other algorithms. There are packages for FreeBSD 14 and 15, and, with the client commands only, for Debian 13 and Ubuntu 26.04 ([distribution.md](distribution.md) 2.9 and 3.5).
 
-**What this version can do.** The channel itself: enrollment, rights, rotation, revocation, `hello` and `result`. The operations that need the DNS process (`status`, `reload-zone` and the others below) are accepted, checked against the rights, and answered with `backend-down`, because this version of the server does not connect the two processes yet.
-
 ---
 
 ## THE SERVER SIDE
@@ -233,6 +231,11 @@ One line per request, as soon as it is there, not in the order of the requests:
 | `backend-down` | no: the DNS process does not answer the control channel |
 | `timeout`, `lost` | **not known**: `result`, or a look at the state, says more. `call` never repeats something that changes the server |
 | `no-answer` | no: there was no session, and nothing was sent |
+
+- `status` has the counters of `karictl status`, and behind them those of `karidns-ctrl` on the server (`ctrl_handshakes`, `ctrl_drop_...`, as in `karictl remote show`).
+- `zonestatus` of a secondary has `expired`. The lines that `karictl zonestatus` shows are in `text`.
+- `obspage` gives at most 128 zones at a time. `observatory` needs a `zone`; when that is in too many views for one answer (`too-large`), name a `view`.
+- A `reload` whose `permissions-ceiling` takes a right away from the peer that asked for it ends the session of this peer. Its answer can be `lost` then; `result` has it.
 
 Everything that comes from the server is escaped: no control character reaches a terminal or a log.
 

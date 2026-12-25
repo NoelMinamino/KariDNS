@@ -99,6 +99,8 @@ tests/run_control_adversary_test.sh	7
 tests/run_ctrl_fake_test.sh	15
 tests/run_ctrl_local_compat_test.sh	50
 tests/run_ctrl_silence_test.sh	330
+tests/run_ctrl_backend_test.sh	70
+tests/run_ctrl_backend_pg_test.sh	25
 tests/run_ctrl_supervisor_test.sh	60
 tests/run_ctrl_test.sh	60
 tests/run_coverage_merge_test.sh	0

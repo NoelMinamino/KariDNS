@@ -88,6 +88,14 @@ static const char *frame(ctrl_kcw_t *k, ctl_rpc_t *r, ctl_now_t now, const ctl_k
         return NULL;
     }
     if (CTL_ENV_LEN + (size_t)f->env.body_len > c->op->resp_max) return "an answer is too long";
+    if (k->more && f->env.status == CTL_ST_OK) {
+        static uint8_t b[CTL_KCW_RESP_MAX];
+        size_t n = f->env.body_len;
+        memcpy(b, f->tlv, n);
+        k->more(k->arg, f->env.op, b, c->op->resp_max - CTL_ENV_LEN, &n);
+        ctl_rpc_finish(r, c, now.mono, CTL_ST_OK, b, n);
+        return NULL;
+    }
     ctl_rpc_finish(r, c, now.mono, f->env.status, f->tlv, f->env.body_len);      /* (also when the peer has got TIMEOUT meanwhile: the place is free) */
     return NULL;
 }

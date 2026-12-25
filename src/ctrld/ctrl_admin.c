@@ -295,11 +295,42 @@ static void c_peers(ctrl_serve_t *s, admin_conn_t *k) {
 
 static void row(admin_conn_t *k, const char *item, uint64_t v) { say(k, "ROW item=%s value=%llu\n", item, (unsigned long long)v); }
 
-static void c_show(ctrl_serve_t *s, admin_conn_t *k) {
+static void put_row(void *k, const char *item, uint64_t v) { row(k, item, v); }
+
+/* The counters of this process, in `karictl remote show` and in STATUS (docs/kdctl1-spec.md 15) */
+void ctrl_counters(ctrl_serve_t *s, void (*put)(void *arg, const char *name, uint64_t v), void *arg) {
     static const char *const DROP[CTL_D_COUNT] = { "format", "locator", "address", "time", "budget", "tag", "slot", "body", "verify-budget", "signature", "limit", "share", "storage", "data" };
     const ctl_resp_t *const r = s->r;
     const uint64_t mono = serve_now().mono;
-    char t[2 * CTL_FPR_LEN + 1], rights[128], one[40];
+    char one[40];
+    unsigned slots = 0;                          /* (one whose time is over is freed when the next fragment comes) */
+    for (int i = 0; i < CTL_SLOTS; i++) slots += r->reasm.slot[i].type && mono - r->reasm.slot[i].started < CTL_SLOT_TTL;
+    put(arg, "slots", slots);
+    put(arg, "sessions", ctl_sesstab_count(&r->sess, -1, 0));
+    put(arg, "sessions-full", r->sess.full);
+    put(arg, "received", s->received);
+    put(arg, "governor-pauses", s->pauses);
+    put(arg, "handshakes", r->handshakes);
+    for (int i = 0; i < CTL_D_COUNT; i++) {
+        snprintf(one, sizeof(one), "drop-%s", DROP[i]);
+        put(arg, one, r->drops[i]);
+    }
+    put(arg, "tag-guarantee", r->budget.tag_guarantee_used);
+    put(arg, "tag-shared", r->budget.tag_shared_used);
+    put(arg, "verify-guarantee", r->budget.ver_guarantee_used);
+    put(arg, "verify-shared", r->budget.ver_shared_used);
+    put(arg, "tx-datagrams-handshake", s->tx_handshake);
+    put(arg, "tx-datagrams-session", s->tx_session);
+    put(arg, "tx-queue-full", s->tx_full);
+    put(arg, "state-writes", s->writes);
+    put(arg, "removals-not-stored", s->r->unsaved ? s->r->nunsaved : 0);
+    put(arg, "replay-write-errors", r->replay.write_errors);
+}
+
+static void c_show(ctrl_serve_t *s, admin_conn_t *k) {
+    const ctl_resp_t *const r = s->r;
+    const uint64_t mono = serve_now().mono;
+    char t[2 * CTL_FPR_LEN + 1], rights[128];
     say(k, "ROW item=name value=%s\n", r->name);
     hex(r->server[0].h, CTL_FPR_LEN, t);
     say(k, "ROW item=server-key value=%s\n", t);
@@ -317,28 +348,7 @@ static void c_show(ctrl_serve_t *s, admin_conn_t *k) {
         row(k, "enrollment-waits", r->win.confirmed);
         row(k, "enrollment-seconds", (r->win.until - mono) / CTL_SEC);
     }
-    unsigned slots = 0;                          /* (one whose time is over is freed when the next fragment comes) */
-    for (int i = 0; i < CTL_SLOTS; i++) slots += r->reasm.slot[i].type && mono - r->reasm.slot[i].started < CTL_SLOT_TTL;
-    row(k, "slots", slots);
-    row(k, "sessions", ctl_sesstab_count(&r->sess, -1, 0));
-    row(k, "sessions-full", r->sess.full);
-    row(k, "received", s->received);
-    row(k, "governor-pauses", s->pauses);
-    row(k, "handshakes", r->handshakes);
-    for (int i = 0; i < CTL_D_COUNT; i++) {
-        snprintf(one, sizeof(one), "drop-%s", DROP[i]);
-        row(k, one, r->drops[i]);
-    }
-    row(k, "tag-guarantee", r->budget.tag_guarantee_used);
-    row(k, "tag-shared", r->budget.tag_shared_used);
-    row(k, "verify-guarantee", r->budget.ver_guarantee_used);
-    row(k, "verify-shared", r->budget.ver_shared_used);
-    row(k, "tx-datagrams-handshake", s->tx_handshake);
-    row(k, "tx-datagrams-session", s->tx_session);
-    row(k, "tx-queue-full", s->tx_full);
-    row(k, "state-writes", s->writes);
-    row(k, "removals-not-stored", s->r->unsaved ? s->r->nunsaved : 0);
-    row(k, "replay-write-errors", r->replay.write_errors);
+    ctrl_counters(s, put_row, k);
     row(k, "backend-link", s->kcw.up);
     for (int i = 0; r->have_next && i < CTL_PEERS; i++) if (r->peer[i].used && !r->peer[i].next_acked) say(k, "ROW item=next-key-unconfirmed value=%s\n", r->peer[i].name);
     for (int l = 0; l < CTL_LOCATORS; l++) {

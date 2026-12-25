@@ -83,6 +83,9 @@ typedef struct ctrl_serve {
     int status;
 } ctrl_serve_t;
 
+/* the counters of this process, by name (ctrl_admin.c) */
+void ctrl_counters(ctrl_serve_t *s, void (*put)(void *arg, const char *name, uint64_t v), void *arg);
+
 /* the arguments after "serve"; 0, or the exit status */
 int serve_args(int argc, char **argv, ctrl_serve_t *s);
 /* everything up to and with the end; the exit status */

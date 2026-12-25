@@ -3,10 +3,14 @@
 
 /*
  * dns_control_ops.h - the operations of the control channel (dns_control_ops.c), and what they share with the control thread that runs them (dns_control.c).  0.8 B1: moved out of
- * control_thread_func(); the code is the same.
+ * control_thread_func().
+ *
+ * karictl and a peer of karidns-ctrl run the same functions.  Only the answer differs: karictl gets its line or its structure, a peer a status and TLVs (dns_ctrl_enc.h).
  */
 
+#include "dns_ctrl_enc.h"
 #include "dns_ctrl_wire.h"
+#include "dns_db_ingest.h"
 #include "dns_server_internal.h"
 
 typedef enum {
@@ -37,8 +41,17 @@ typedef struct ctrl_client {
 #define CTRL_RELOAD_REPLY_SIZE 1024
 #define CTRL_PARK_MAX 32 /* parked clients: bounded, so the request rings never fill (dns_db_ingest.c) */
 
-/* One line of karictl, after the check of the key's permissions */
+/* The request of a peer, and where its answer goes */
 typedef struct {
+  const ctrl_wire_req_t *q;
+  ctrl_wire_answer_t *a;
+  ctrl_args_t args;
+  uint16_t status;                        /* CTL_ST_*, or CTRL_WIRE_LATER */
+} ctrl_remote_t;
+
+/* One line of karictl, after the check of the key's permissions; or the request of a peer, after the check of its rights: then remote is set, c is NULL and cfd -1 */
+typedef struct {
+  ctrl_remote_t *remote;
   ctrl_client_t *c;
   int cfd;                                /* c->fd */
   char *cmd, *arg, *view_arg;             /* NULL: not given */
@@ -49,6 +62,9 @@ typedef struct {
 void ctrl_command(const ctrl_cmd_t *x);
 /* the operations for a peer of karidns-ctrl (ctrl_wire_exec_fn) */
 uint16_t ctrl_remote_exec(void *arg, const ctrl_wire_req_t *q, ctrl_wire_answer_t *a);
+/* the loader's answer to a `reload <zone>` that a peer waits for (false: it is none of those), and those whose db-reload-timeout is over */
+bool ctrl_remote_result(const db_reload_result_t *r);
+void ctrl_remote_timeouts(time_t now);
 
 /* ---- of dns_control.c, for the operations (the control thread only) ---- */
 extern ctrl_wire_t g_ctrl_wire;

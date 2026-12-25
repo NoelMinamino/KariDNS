@@ -906,8 +906,8 @@ Limits, envelope included: request up to 64 KiB, response up to 1 MiB; 4,096 TLV
 | 0x0002 | RESULT | any peer | no | new: the outcome of an earlier request_id |
 | 0x0101 | STATUS | read | no | `status` |
 | 0x0102 | ZONESTATUS | read | no | `zonestatus` |
-| 0x0103 | OBSERVATORY | read | no | `observatory` |
-| 0x0104 | STATS | read | no | `stats` |
+| 0x0103 | OBSERVATORY | read | no | `observatory <zone> [view]`: a zone is required |
+| 0x0104 | STATS | read | no | `stats`; with a zone the RECORDs of OBSERVATORY |
 | 0x0105 | OBSPAGE | read | no | `obspage` |
 | 0x0106 | DBSTATUS | read | no | `dbstatus` |
 | 0x0107 | STORE | read | no | `store` (reading forms) |
@@ -923,6 +923,10 @@ Limits, envelope included: request up to 64 KiB, response up to 1 MiB; 4,096 TLV
 | 0x0302 | KEY_NEXT_ACK | any peer | yes | new |
 | 0x0303 | ENROLL_CONFIRM | enrollment session, and nothing else there (9.2) | yes | new |
 | 0x0400-0x04ff | reserved for bulk operations | bulk-* | | |
+
+**What fits.** An answer is whole or TOO_LARGE. A RECORD of a zone has about 25 TLVs, and a message 4,096: a page of OBSPAGE has 128 zones at most, whatever LIMIT asks for. OBSERVATORY has 4 KiB, enough for a zone in about five views; for more the answer is TOO_LARGE with a TEXT that says to name a view. STATUS has 4 KiB: at most 2,300 octets from the Backend, and behind them the counters of `karidns-ctrl` (15).
+
+**ZONESTATUS** has the numbers as NAMED_* and behind them, as TEXT, the lines of `karictl zonestatus`: rolled back, the settings of the primary, the refresh times, the last error, the plugin. A secondary also has `expired`: a zone that has expired must not look healthy to a program.
 
 **Local only. No operation number exists for these, so they cannot be expressed on the wire:** `stop`, `trace` / `notrace`, `store compact | checkpoint | scrub`, `enroll`, `approve`, `cancel`, `peers`, `revoke`, `remove`, `rotate --server-key`, and the test-only commands (`evict`, `xfr-delay`, `xfr-fail`, `rcu-hold`). `reload -force` is also local only: it releases the zone store's guard against mass deletion.
 

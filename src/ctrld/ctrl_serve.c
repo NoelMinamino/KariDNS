@@ -247,6 +247,22 @@ static void cb_exec(void *arg, ctl_call_t *k, ctl_now_t now, const uint8_t *body
     ctrl_kcw_exec(&s->kcw, &s->r->rpc, k, now, p->name, p->rights & s->r->ceiling, body, len);
 }
 
+/* STATUS: the counters of this process behind the values of the server, under the names of `karictl remote show` ("ctrl_drop_format") */
+typedef struct { uint8_t *b; size_t cap, *len; } more_t;
+static void more_put(void *arg, const char *item, uint64_t v) {
+    const more_t *const m = arg;
+    char name[64];
+    uint8_t x[8];
+    size_t n = (size_t)snprintf(name, sizeof(name), "ctrl_%s", item);
+    while (n--) if (name[n] == '-') name[n] = '_';
+    ctl_put64(x, v);
+    (void)ctl_tlv_put_named(m->b, m->cap, m->len, CTL_T_NAMED_U64, name, x, sizeof(x));      /* (there is room for all of them: test_ctrl_enc, test_ctrl_serve) */
+}
+static void cb_more(void *arg, uint16_t op, uint8_t *tlv, size_t cap, size_t *len) {
+    more_t m = { tlv, cap, len };
+    if (op == CTL_OP_STATUS) ctrl_counters(arg, more_put, &m);
+}
+
 static void kcw_arm(ctrl_serve_t *s, bool on) {
     if (s->kcw_writing == on) return;
     s->kcw_writing = on;
@@ -728,6 +744,8 @@ static int events_start(ctrl_serve_t *s) {
     s->kq = kqueue();
     if (s->kq < 0) return fail(1, "kqueue");
     if (!ctrl_kcw_open(&s->kcw, CTL_FD_KCW_IN, CTL_FD_KCW_OUT)) return fail(1, "the connection to the server");
+    s->kcw.more = cb_more;
+    s->kcw.arg = s;
     if (!dns_parent_watch(s->kq, s->manager, NULL)) return fail(CTL_EXIT_PARTNER, "the manager");
     watch(s, SIGTERM, EVFILT_SIGNAL, EV_ADD);
     signal(SIGTERM, SIG_IGN);                    /* (the kqueue sees it all the same; one that came before ended the process) */

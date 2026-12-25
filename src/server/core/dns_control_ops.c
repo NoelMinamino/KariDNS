@@ -1,5 +1,5 @@
 /* dns_control_ops.c - the operations of the control channel: what each command of karictl does and answers.
- * Moved out of dns_control.c (0.8 B1); the code is the same.  They run on the control thread. */
+ * Moved out of dns_control.c (0.8 B1).  They run on the control thread. */
 #define STATIC_TEST
 #include "dns_control_ops.h"
 
@@ -93,32 +93,105 @@ static bool ctrl_store_memory(ma_est_t *out) {
   return true;
 }
 
-static void ctl_notify_ok(int cfd, bool sent) {
-  static const char later[] = "OK (sent when notify-delay is over)\n";
-  (void)ctl_send_all(cfd, sent ? "OK\n" : later, sent ? 3 : sizeof(later) - 1);
+/* ---- the answer ---- */
+
+/* one line, "OK ...\n" or "ERROR ...\n": karictl gets it as it is, a peer the status and the text behind the first word */
+static void ctrl_say(const ctrl_cmd_t *x, uint16_t status, const char *line) {
+  if (!x->remote) {
+    (void)ctl_send_all(x->cfd, line, strlen(line));
+    return;
+  }
+  x->remote->status = status;
+  x->remote->a->len = 0;
+  (void)ctrl_enc_reply(x->remote->a, line);
+}
+
+/* the values of an answer to a peer are written, or did not fit */
+static void ctrl_remote_done(const ctrl_cmd_t *x, bool fits) {
+  x->remote->status = fits ? CTL_ST_OK : CTL_ST_TOO_LARGE;
+  if (!fits) x->remote->a->len = 0;
+}
+
+/* `zonestatus`: the lines that karictl shows, which a peer gets behind the values */
+static void ctrl_say_zone(const ctrl_cmd_t *x, const ctrl_zonestatus_t *z, const char *lines, size_t len) {
+  if (!x->remote) (void)ctl_send_all(x->cfd, lines, len);
+  else ctrl_remote_done(x, ctrl_enc_zonestatus(x->remote->a, z) && ctrl_enc_reply(x->remote->a, lines));
+}
+static void zone_expiry(ctrl_zonestatus_t *z, zone_db_entry_t *e) {
+  const time_t deadline = zone_expire_deadline(e);
+  z->secondary = e->is_secondary;
+  z->expired = e->is_secondary && deadline > 0 && time(NULL) > deadline;
+}
+
+/* a peer may name the serial that the zone has to have (IF_SERIAL): somebody else may have changed it since the peer looked */
+static bool ctrl_serial_ok(const ctrl_cmd_t *x, uint32_t serial) {
+  if (!x->remote || !x->remote->args.has_serial || x->remote->args.serial == serial) return true;
+  char m[80];
+  snprintf(m, sizeof(m), "ERROR the zone has serial %u, not %u\n", serial, x->remote->args.serial);
+  ctrl_say(x, CTL_ST_PRECONDITION, m);
+  return false;
+}
+
+static void ctl_notify_ok(const ctrl_cmd_t *x, bool sent) { ctrl_say(x, CTL_ST_OK, sent ? "OK\n" : "OK (sent when notify-delay is over)\n"); }
+
+/* ---- a peer that waits for the loader (`reload <zone>` of a database zone) ---- */
+static struct {
+  uint64_t req_id;                        /* 0: free */
+  uint32_t later;                         /* ctrl_wire_finish() */
+  time_t deadline;
+} s_remote_park[CTRL_WIRE_PARK];
+
+static void remote_finish(int i, uint16_t status, const char *line) {
+  uint8_t tlv[512];
+  ctrl_wire_answer_t a = { tlv, sizeof(tlv), 0 };
+  (void)ctrl_enc_reply(&a, line);
+  ctrl_wire_finish(&g_ctrl_wire, s_remote_park[i].later, status, a.tlv, a.len);
+  s_remote_park[i].req_id = 0;
+  g_ctrl_parked--;
+}
+
+bool ctrl_remote_result(const db_reload_result_t *r) {
+  for (int i = 0; i < CTRL_WIRE_PARK; i++) {
+    if (r->id == 0 || s_remote_park[i].req_id != r->id) continue;
+    syslog(LOG_NOTICE, "[Control] reload of a database zone answered: %s", r->text);
+    remote_finish(i, r->ok ? CTL_ST_OK : strncmp(r->text, "zone not found", 14) == 0 ? CTL_ST_NOT_FOUND : CTL_ST_FAILED, r->text);
+    return true;
+  }
+  return false;
+}
+
+void ctrl_remote_timeouts(time_t now) {
+  for (int i = 0; i < CTRL_WIRE_PARK; i++) {
+    if (!s_remote_park[i].req_id || now < s_remote_park[i].deadline) continue;
+    syslog(LOG_WARNING, "[Control] reload of a database zone timed out (request %llu)", (unsigned long long)s_remote_park[i].req_id);
+    db_ingest_reload_cancel(s_remote_park[i].req_id);
+    remote_finish(i, CTL_ST_TIMEOUT, "the database loader did not answer within db-reload-timeout; the reload may still be applied (see dbstatus)");
+  }
 }
 
 /* `rollback <zone> [view] [local]` for the zone entry e (zcfg: its zone { } block, NULL for a zone of the database): the refusals that depend on the kind of
- * zone, then zone_rollback(); one line of reply on cfd. */
-STATIC_TEST void ctrl_rollback_zone(int cfd, zone_db_entry_t *e, const zone_config_t *zcfg, bool local) {
+ * zone, then zone_rollback(); one line of reply. */
+static void ctrl_rollback_zone(const ctrl_cmd_t *x, zone_db_entry_t *e, const zone_config_t *zcfg, bool local) {
   char reply[256];
-  int rl;
+  uint16_t st = CTL_ST_FAILED;
   if (zcfg && zcfg->is_catalog) {
-    rl = snprintf(reply, sizeof(reply), "ERROR a catalog zone cannot be rolled back (its members would have to be redone)\n");
+    snprintf(reply, sizeof(reply), "ERROR a catalog zone cannot be rolled back (its members would have to be redone)\n");
   } else if (zcfg && zcfg->type && strcasecmp(zcfg->type, "program") == 0) {
-    rl = snprintf(reply, sizeof(reply), "ERROR a program zone cannot be rolled back (the plugin owns its data)\n");
+    snprintf(reply, sizeof(reply), "ERROR a program zone cannot be rolled back (the plugin owns its data)\n");
   } else if (zcfg && zcfg->type && strcasecmp(zcfg->type, "master") != 0 && strcasecmp(zcfg->type, "primary") != 0) {
-    rl = snprintf(reply, sizeof(reply), "ERROR %s\n", zone_rollback_text(ZRB_NOT_PRIMARY));
+    snprintf(reply, sizeof(reply), "ERROR %s\n", zone_rollback_text(ZRB_NOT_PRIMARY));
   } else {
     uint32_t ns = 0, from = 0;
+    if (!ctrl_serial_ok(x, (uint32_t)e->serial)) return;
     zone_rollback_result_t rr = zone_rollback(e, local, &ns, &from);
+    if (rr == ZRB_OK) st = CTL_ST_OK;
     if (rr == ZRB_OK)
-      rl = snprintf(reply, sizeof(reply), "OK rolled back%s: serial %u (was %u)%s\n", local ? " (local)" : "", ns, from,
+      snprintf(reply, sizeof(reply), "OK rolled back%s: serial %u (was %u)%s\n", local ? " (local)" : "", ns, from,
                     local ? "; the secondaries do not follow" : "");
     else
-      rl = snprintf(reply, sizeof(reply), "ERROR %s\n", zone_rollback_text(rr));
+      snprintf(reply, sizeof(reply), "ERROR %s\n", zone_rollback_text(rr));
   }
-  (void)ctl_send_all(cfd, reply, snprintf_len(rl, sizeof(reply)));
+  ctrl_say(x, st, reply);
 }
 
 /* karictl retransfer, reload of a secondary: the next refresh takes the whole zone whatever its serial.  The tick sets the serial to 0 when it starts that refresh, not here: a
@@ -132,8 +205,8 @@ static void zone_retransfer_ask(zone_db_entry_t *e) {
 /* D17-2 / B6a: a command about a zone that is not in karidns.conf, which may be a zone of the database.  Returns true
  * when it was answered (or the client was parked), false when there is no such DB zone ("zone not found").  The registry
  * is looked at without any wait for the loader; `reload` hands the request to the ingest thread and parks the client. */
-static bool db_zone_command(ctrl_client_t *c, const char *cmd, const char *zone, const char *view_arg, bool force /* reload: force; rollback: local */) {
-  int cfd = c->fd;
+static bool db_zone_command(const ctrl_cmd_t *x, const char *zone, const char *view_arg, bool force /* reload: force; rollback: local */) {
+  const char *const cmd = x->cmd;
   server_config_t *cfg = acquire_config_snapshot();
   bool enabled = cfg && cfg->database.enabled;
   /* D1a phase 2: the view named is one that shares the zone with `zone "x" { in-view "owner"; }` and has no zone of that name itself: the zone is the owner's */
@@ -165,8 +238,8 @@ static bool db_zone_command(ctrl_client_t *c, const char *cmd, const char *zone,
   }
   if (n >= 2 && !all_views) {
     char m[160];
-    int l = snprintf(m, sizeof(m), "ERROR zone exists in multiple views; specify view (e.g. '%s <zone> <view>')\n", cmd);
-    (void)ctl_send_all(cfd, m, snprintf_len(l, sizeof(m)));
+    snprintf(m, sizeof(m), "ERROR zone exists in multiple views; specify view (e.g. '%s <zone> <view>')\n", cmd);
+    ctrl_say(x, CTL_ST_AMBIGUOUS_VIEW, m);
     return true;
   }
   if (n == 0 && !is_reload) return false;
@@ -178,29 +251,42 @@ static bool db_zone_command(ctrl_client_t *c, const char *cmd, const char *zone,
     char why[200];
     if (!db_ingest_pick_view(view_arg, view, sizeof(view), why, sizeof(why))) {
       char m[300];
-      int l = snprintf(m, sizeof(m), "ERROR zone not found (%s)\n", why);
-      (void)ctl_send_all(cfd, m, snprintf_len(l, sizeof(m)));
+      snprintf(m, sizeof(m), "ERROR zone not found (%s)\n", why);
+      ctrl_say(x, CTL_ST_NOT_FOUND, m);
       return true;
     }
   }
+  if (x->remote && x->remote->args.has_serial && n != 1) {      /* (a zone that has several serials here, or none yet) */
+    ctrl_say(x, CTL_ST_PRECONDITION, n ? "ERROR the zone is in several views: name the view for a condition on its serial\n" : "ERROR the zone has no serial yet\n");
+    return true;
+  }
+  if (n == 1 && !ctrl_serial_ok(x, info[0].serial)) return true;
   if (is_reload) {
-    if (g_ctrl_parked >= CTRL_PARK_MAX) {
-      static const char msg[] = "ERROR too many reloads are waiting for the database loader; try again later\n";
-      (void)ctl_send_all(cfd, msg, sizeof(msg) - 1);
+    int place = -1;                       /* of a peer: it is there when there is one for later (CTRL_WIRE_PARK both) */
+    for (int i = 0; x->remote && x->remote->q->later && place < 0 && i < CTRL_WIRE_PARK; i++) if (!s_remote_park[i].req_id) place = i;
+    if (g_ctrl_parked >= CTRL_PARK_MAX || (x->remote && place < 0)) {
+      ctrl_say(x, CTL_ST_BUSY, "ERROR too many reloads are waiting for the database loader; try again later\n");
       return true;
     }
     uint64_t id = db_ingest_reload(false, view, zone, force);
     if (id == 0) {
-      static const char msg[] = "ERROR cannot queue the reload request for the database loader\n";
-      (void)ctl_send_all(cfd, msg, sizeof(msg) - 1);
+      ctrl_say(x, CTL_ST_BUSY, "ERROR cannot queue the reload request for the database loader\n");
       return true;
     }
     syslog(LOG_NOTICE, "[Control] Received reload command for database zone: %s (%s%s)%s", zone,
            all_views ? "every view" : "view ", view, force ? ", force" : "");
-    c->state = CTRL_STATE_PARKED;
-    c->req_id = id;
-    c->park_deadline = time(NULL) + (time_t)tmo;
+    const time_t deadline = time(NULL) + (time_t)tmo;
     g_ctrl_parked++;
+    if (x->remote) {
+      s_remote_park[place].req_id = id;
+      s_remote_park[place].later = x->remote->q->later;
+      s_remote_park[place].deadline = deadline;
+      x->remote->status = CTRL_WIRE_LATER;
+      return true;
+    }
+    x->c->state = CTRL_STATE_PARKED;
+    x->c->req_id = id;
+    x->c->park_deadline = deadline;
     return true;
   }
   const dbreg_info_t *zi = &info[0];
@@ -209,19 +295,16 @@ static bool db_zone_command(ctrl_client_t *c, const char *cmd, const char *zone,
     bool rbheld = false;
     zone_db_entry_t *rbe = rbsnap ? dbreg_ctl_entry(rbsnap, zi->view, zone, &rbheld) : NULL;
     if (rbe) {
-      ctrl_rollback_zone(cfd, rbe, NULL, force);
+      ctrl_rollback_zone(x, rbe, NULL, force);
       if (rbheld) xfr_entry_release(rbe);
     } else if (zi->store_state) {
       /* a zone of the zone store that is not in memory: the version before the last one is kept with the zone in memory (the store holds the current image only), so there is nothing to go back to */
-      static const char msg[] = "ERROR the zone is in the zone store and not in memory: it has no previous version to roll back to (read it with `karictl reload` or ask for it first; a rollback needs the version it replaced)\n";
-      (void)ctl_send_all(cfd, msg, sizeof(msg) - 1);
+      ctrl_say(x, CTL_ST_FAILED, "ERROR the zone is in the zone store and not in memory: it has no previous version to roll back to (read it with `karictl reload` or ask for it first; a rollback needs the version it replaced)\n");
     } else if (zi->shadowed) {
-      static const char msg[] = "ERROR zone is not served from the database (hidden by another zone of the same name); nothing to roll back\n";
-      (void)ctl_send_all(cfd, msg, sizeof(msg) - 1);
+      ctrl_say(x, CTL_ST_FAILED, "ERROR zone is not served from the database (hidden by another zone of the same name); nothing to roll back\n");
     } else {
       /* memory-limit took the data out (D1a): the version it replaced went with it */
-      static const char msg[] = "ERROR the zone was taken out of memory; nothing to roll back (the previous version is kept with the zone in memory only)\n";
-      (void)ctl_send_all(cfd, msg, sizeof(msg) - 1);
+      ctrl_say(x, CTL_ST_FAILED, "ERROR the zone was taken out of memory; nothing to roll back (the previous version is kept with the zone in memory only)\n");
     }
     if (rbsnap) release_zone_snapshot(rbsnap);
     return true;
@@ -238,6 +321,7 @@ static bool db_zone_command(ctrl_client_t *c, const char *cmd, const char *zone,
     rbtxt[0] = '\0';
     char sttxt[480];                                 /* 0.7 P4 (secondary store 11): a database secondary's copy in the store, its refresh times and, when it is expired, how it answers */
     sttxt[0] = '\0';
+    ctrl_zonestatus_t z = { .serial = zi->serial, .refresh = zi->refresh, .database = true, .view = zi->view, .result = res, .source_id = (int64_t)zi->source_id };
     {
       zone_db_snapshot_t *zsnap = acquire_retained_zone_snapshot();
       bool zheld = false;
@@ -252,6 +336,7 @@ static bool db_zone_command(ctrl_client_t *c, const char *cmd, const char *zone,
           release_config_snapshot(zcfg);
           rcu_aux_read_unlock();
         }
+        zone_expiry(&z, ze);
         if (zheld) xfr_entry_release(ze);
       }
       if (zsnap) release_zone_snapshot(zsnap);
@@ -268,7 +353,7 @@ static bool db_zone_command(ctrl_client_t *c, const char *cmd, const char *zone,
       l = n < 0 ? l : (size_t)n >= sizeof(m) - (size_t)l ? (int)sizeof(m) - 1 : l + n;
       if (m[l - 1] != '\n') m[l - 1] = '\n';
     }
-    (void)ctl_send_all(cfd, m, (size_t)l);
+    ctrl_say_zone(x, &z, m, (size_t)l);
     return true;
   }
   if (strcmp(cmd, "notify") == 0) {
@@ -281,11 +366,11 @@ static bool db_zone_command(ctrl_client_t *c, const char *cmd, const char *zone,
       syslog(LOG_NOTICE, "[Control] Received notify command for zone: %s (database zone, view %s)", zone, zi->view);
       const bool sent = notify_entry_first(e);
       if (nheld) xfr_entry_release(e);
-      ctl_notify_ok(cfd, sent);
+      ctl_notify_ok(x, sent);
     } else if (zi->shadowed) {
       const char *msg = zi->shadow_by == DBREG_SH_VIEW ? "ERROR zone is not served from the database (the view says \"database none;\")\n"
                                                        : "ERROR zone is not served from the database (hidden by another zone of the same name)\n";
-      (void)ctl_send_all(cfd, msg, strlen(msg));
+      ctrl_say(x, CTL_ST_FAILED, msg);
     } else if (dbreg_notify_pull(zi->view, zone, time(NULL), &wap, &wsh)) {
       /* its NOTIFY waits for its turn (notify-rate, thousands of zones that changed): the operator's goes first */
       syslog(LOG_NOTICE, "[Control] Received notify command for zone: %s (database zone, view %s, not in memory: its NOTIFY waited for its turn and goes now)", zone, zi->view);
@@ -298,29 +383,24 @@ static bool db_zone_command(ctrl_client_t *c, const char *cmd, const char *zone,
       free(wap);
       zone_ext_shared_unref(wsh);
       if (!now_sent) notify_zone_by_name(zi->view, zone);
-      static const char okmsg[] = "OK (the zone is not in memory: its NOTIFY waited for its turn and goes now)\n";
-      (void)ctl_send_all(cfd, okmsg, sizeof(okmsg) - 1);
+      ctrl_say(x, CTL_ST_OK, "OK (the zone is not in memory: its NOTIFY waited for its turn and goes now)\n");
     } else if (dbreg_notify_hold(zi->view, zone, time(NULL))) {        /* (as for a zone in memory, where the request is a mark of the entry) */
       syslog(LOG_NOTICE, "[Control] Received notify command for zone: %s (database zone, view %s, not in memory: sent when notify-delay is over)", zone, zi->view);
-      static const char okmsg[] = "OK (the zone is not in memory: sent when notify-delay is over)\n";
-      (void)ctl_send_all(cfd, okmsg, sizeof(okmsg) - 1);
+      ctrl_say(x, CTL_ST_OK, "OK (the zone is not in memory: sent when notify-delay is over)\n");
     } else if (zi->store_state) {
       /* a zone of the zone store that is not in memory: it is asked for in the background and its NOTIFY is sent when it is there (the wait table of the control thread, as for a NOTIFY whose zone was detached) */
       syslog(LOG_NOTICE, "[Control] Received notify command for zone: %s (database zone, view %s, not in memory: it is attached first)", zone, zi->view);
       notify_zone_by_name(zi->view, zone);
-      static const char okmsg[] = "OK (the zone is not in memory: it is attached first)\n";
-      (void)ctl_send_all(cfd, okmsg, sizeof(okmsg) - 1);
+      ctrl_say(x, CTL_ST_OK, "OK (the zone is not in memory: it is attached first)\n");
     } else if (notify_zone_by_name(zi->view, zone)) {
       /* a zone whose data is out of memory (memory-limit, D1a): sent from the apex of its summary, as when it changes there (notify_send_nonresident()).  A name server whose
        * address the apex does not give (an apex made from the image of a zone that left memory, or none for this serial) waits for the zone that holds it, or for this zone, to
        * be read as a query reads it (the control thread's wait table).  Until 0.7 the command answered that the zone was hidden and sent nothing */
       syslog(LOG_NOTICE, "[Control] Received notify command for zone: %s (database zone, view %s, not in memory: sent from its apex)", zone, zi->view);
-      static const char okmsg[] = "OK (the zone is not in memory: sent from its apex)\n";
-      (void)ctl_send_all(cfd, okmsg, sizeof(okmsg) - 1);
+      ctrl_say(x, CTL_ST_OK, "OK (the zone is not in memory: sent from its apex)\n");
     } else {
       /* the registry has a record of the zone but no version of it is served (rejected before one was applied) */
-      static const char msg[] = "ERROR the zone has no version loaded from the database (see 'karictl dbstatus <zone>'); nothing to notify\n";
-      (void)ctl_send_all(cfd, msg, sizeof(msg) - 1);
+      ctrl_say(x, CTL_ST_FAILED, "ERROR the zone has no version loaded from the database (see 'karictl dbstatus <zone>'); nothing to notify\n");
     }
     if (snap) release_zone_snapshot(snap);
     return true;
@@ -332,10 +412,9 @@ static bool db_zone_command(ctrl_client_t *c, const char *cmd, const char *zone,
   if (re && re->is_secondary) {
     syslog(LOG_NOTICE, "[Control] Received retransfer command for zone: %s (database zone, view %s)", zone, zi->view);
     zone_retransfer_ask(re);
-    (void)ctl_send_all(cfd, "OK\n", 3);
+    ctrl_say(x, CTL_ST_OK, "OK\n");
   } else {
-    static const char msg[] = "ERROR zone is a primary zone from the database; read it again with 'karictl reload <zone>'\n";
-    (void)ctl_send_all(cfd, msg, sizeof(msg) - 1);
+    ctrl_say(x, CTL_ST_FAILED, "ERROR zone is a primary zone from the database; read it again with 'karictl reload <zone>'\n");
   }
   if (rsnap) release_zone_snapshot(rsnap);
   return true;
@@ -539,9 +618,6 @@ STATIC_TEST int obspage_select(zone_db_snapshot_t *snap, const char *pattern, co
 /* ---- the commands ---- */
 
 static void cmd_reload(const ctrl_cmd_t *x) {
-  ctrl_client_t *const c = x->c;
-  const int cfd = x->cfd;
-  const char *const cmd = x->cmd;
   char *const arg = x->arg;
   char *const view_arg = x->view_arg;
   const bool want_force = x->want_force;
@@ -554,15 +630,16 @@ static void cmd_reload(const ctrl_cmd_t *x) {
     zone_lookup_result_t lr = {0};
     int nmatches = lookup_zone_across_views(snap, active, canon_arg, view_arg, &lr);
     if (nmatches == 0) {
-      if (db_zone_command(c, cmd, canon_arg, view_arg, want_force)) {
+      if (db_zone_command(x, canon_arg, view_arg, want_force)) {
         /* answered or parked (D17-2) */
       } else {
         syslog(LOG_ERR, "[Control] Command 'reload' failed: zone '%s' not found", canon_arg);
-        (void)ctl_send_all(cfd, "ERROR zone not found\n", 21);
+        ctrl_say(x, CTL_ST_NOT_FOUND, "ERROR zone not found\n");
       }
     } else if (nmatches > 1) {
-      static const char multi[] = "ERROR zone exists in multiple views; specify view (e.g. 'reload <zone> <view>')\n";
-      (void)ctl_send_all(cfd, multi, sizeof(multi) - 1);
+      ctrl_say(x, CTL_ST_AMBIGUOUS_VIEW, "ERROR zone exists in multiple views; specify view (e.g. 'reload <zone> <view>')\n");
+    } else if (lr.entry && !ctrl_serial_ok(x, (uint32_t)lr.entry->serial)) {
+      /* answered */
     } else if (lr.entry && lr.zcfg) {
       syslog(LOG_NOTICE, "[Control] Received targeted reload command for zone: %s", canon_arg);
       if (lr.zcfg->type && (strcmp(lr.zcfg->type, "master") == 0 || strcmp(lr.zcfg->type, "primary") == 0)) {
@@ -571,8 +648,7 @@ static void cmd_reload(const ctrl_cmd_t *x) {
         if (rb_keep) {
             /* karictl rollback: reading the unchanged file again would bring back the data that was rolled back */
             syslog(LOG_NOTICE, "[Control] zone %s was rolled back and its file has not changed: keeping the rolled-back version", lr.zcfg->domain);
-            static const char kept[] = "OK kept the rolled-back version: the file has not changed since (reload <zone> force reads it again)\n";
-            (void)ctl_send_all(cfd, kept, sizeof(kept) - 1);
+            ctrl_say(x, CTL_ST_OK, "OK kept the rolled-back version: the file has not changed since (reload <zone> force reads it again)\n");
         } else rr = reload_master_zone(lr.entry, lr.zcfg);
         if (!rb_keep) switch (rr) {
             case RELOAD_OK:
@@ -581,22 +657,22 @@ static void cmd_reload(const ctrl_cmd_t *x) {
                     void catalog_process_membership(zone_db_entry_t *catalog_entry, const zone_config_t *catalog_cfg, const char *view_name);
                     catalog_process_membership(lr.entry, lr.zcfg, lr.view_name);
                 }
-                (void)ctl_send_all(cfd, "OK reloaded\n", 12);
+                ctrl_say(x, CTL_ST_OK, "OK reloaded\n");
                 break;
             case RELOAD_ERR_FILE_READ:
-                (void)ctl_send_all(cfd, "ERROR file read error\n", 22);
+                ctrl_say(x, CTL_ST_FAILED, "ERROR file read error\n");
                 break;
             case RELOAD_ERR_PARSE:
-                (void)ctl_send_all(cfd, "ERROR parse error\n", 18);
+                ctrl_say(x, CTL_ST_FAILED, "ERROR parse error\n");
                 break;
             case RELOAD_ERR_MISSING_SOA:
-                (void)ctl_send_all(cfd, "ERROR missing SOA\n", 18);
+                ctrl_say(x, CTL_ST_FAILED, "ERROR missing SOA\n");
                 break;
         }
       } else if (lr.zcfg->type && (strcasecmp(lr.zcfg->type, "slave") == 0 || strcasecmp(lr.zcfg->type, "secondary") == 0)) {
         syslog(LOG_NOTICE, "[Control] Triggering retransfer for slave zone %s on reload", lr.zcfg->domain);
         zone_retransfer_ask(lr.entry);
-        (void)ctl_send_all(cfd, "OK reloaded (slave)\n", 20);
+        ctrl_say(x, CTL_ST_OK, "OK reloaded (slave)\n");
       } else if (lr.zcfg->type && strcasecmp(lr.zcfg->type, "program") == 0 && lr.view_name) {
         /* 0.6.2: a reload of this one zone (plug_backend_reconfigure_zone()): a new plugin when its program settings in the active
          * configuration are not those of the running one; else the RELOAD line with program-reload-line yes; else (unlike a full
@@ -630,12 +706,12 @@ static void cmd_reload(const ctrl_cmd_t *x) {
           break;
         }
         syslog(LOG_NOTICE, "[Control] Targeted reload of program zone %s: %.*s", lr.zcfg->domain, (int)strcspn(msg, "\n"), msg);
-        (void)ctl_send_all(cfd, msg, strlen(msg));
+        ctrl_say(x, strncmp(msg, "OK", 2) == 0 ? CTL_ST_OK : CTL_ST_FAILED, msg);
       } else {
-        (void)ctl_send_all(cfd, "ERROR unknown zone type\n", 24);
+        ctrl_say(x, CTL_ST_FAILED, "ERROR unknown zone type\n");
       }
     } else {
-      (void)ctl_send_all(cfd, "ERROR zone not found\n", 21);
+      ctrl_say(x, CTL_ST_NOT_FOUND, "ERROR zone not found\n");
     }
     release_config_snapshot(active);
     release_zone_snapshot(snap);
@@ -654,18 +730,19 @@ static void cmd_reload(const ctrl_cmd_t *x) {
       rlen += snprintf(reply + rlen, sizeof(reply) - (size_t)rlen, "; DB reload requested (request %llu)\n",
                        (unsigned long long)rid);
     }
-    (void)ctl_send_all(cfd, reply, (size_t)rlen);
+    if (x->remote) x->remote->status = ctrl_enc_reload(x->remote->a, &rr, reply);
+    else (void)ctl_send_all(x->cfd, reply, (size_t)rlen);
   }
 }
 
 static void cmd_reconfig(const ctrl_cmd_t *x) {
-  const int cfd = x->cfd;
   syslog(LOG_NOTICE, "[Control] Received reconfig command");
   config_reload_result_t rr = run_config_reload(true, false, false, NULL);
   reload_wait_tls(&rr);
   char reply[CTRL_RELOAD_REPLY_SIZE];
   int rlen = format_reload_reply(&rr, "OK", reply, sizeof(reply));
-  (void)ctl_send_all(cfd, reply, (size_t)rlen);
+  if (x->remote) x->remote->status = ctrl_enc_reload(x->remote->a, &rr, reply);
+  else (void)ctl_send_all(x->cfd, reply, (size_t)rlen);
 }
 
 static void cmd_stop(const ctrl_cmd_t *x) {
@@ -684,7 +761,6 @@ static void cmd_stop(const ctrl_cmd_t *x) {
 }
 
 static void cmd_status(const ctrl_cmd_t *x) {
-  const int cfd = x->cfd;
   karidns_status_t st;
   memset(&st, 0, sizeof(st));
   st.boot_time = g_boot_time;
@@ -767,17 +843,18 @@ static void cmd_status(const ctrl_cmd_t *x) {
     st.other_bytes_previous = zb_other.previous;
   }
 
+  if (x->remote) {
+    ctrl_remote_done(x, ctrl_enc_status(x->remote->a, &st));
+    return;
+  }
   /* "OK " and the structure in one buffer, written whole (the descriptor is non-blocking; no SCM_RIGHTS goes with it) */
   uint8_t st_reply[3 + sizeof(st)];
   memcpy(st_reply, "OK ", 3);
   memcpy(st_reply + 3, &st, sizeof(st));
-  (void)ctl_send_all(cfd, st_reply, sizeof(st_reply));
+  (void)ctl_send_all(x->cfd, st_reply, sizeof(st_reply));
 }
 
 static void cmd_zonestatus(const ctrl_cmd_t *x) {
-  ctrl_client_t *const c = x->c;
-  const int cfd = x->cfd;
-  const char *const cmd = x->cmd;
   char *const arg = x->arg;
   char *const view_arg = x->view_arg;
   char canon_buf[256];
@@ -787,13 +864,12 @@ static void cmd_zonestatus(const ctrl_cmd_t *x) {
   zone_lookup_result_t lr = {0};
   int nmatches = lookup_zone_across_views(snap, active_cfg, canon_arg, view_arg, &lr);
   if (nmatches == 0) {
-    if (!db_zone_command(c, cmd, canon_arg, view_arg, false)) {
+    if (!db_zone_command(x, canon_arg, view_arg, false)) {
       syslog(LOG_ERR, "[Control] Command 'zonestatus' failed: zone '%s' not found", canon_arg);
-      (void)ctl_send_all(cfd, "ERROR zone not found\n", 21);
+      ctrl_say(x, CTL_ST_NOT_FOUND, "ERROR zone not found\n");
     }
   } else if (nmatches > 1) {
-    static const char multi[] = "ERROR zone exists in multiple views; specify view (e.g. 'zonestatus <zone> <view>')\n";
-    (void)ctl_send_all(cfd, multi, sizeof(multi) - 1);
+    ctrl_say(x, CTL_ST_AMBIGUOUS_VIEW, "ERROR zone exists in multiple views; specify view (e.g. 'zonestatus <zone> <view>')\n");
   } else if (lr.entry) {
     char smsg[2560];
     char rx_note[160];
@@ -824,12 +900,31 @@ static void cmd_zonestatus(const ctrl_cmd_t *x) {
         memcpy(smsg + slen - (sizeof(cut) - 1), cut, sizeof(cut) - 1);
       }
     }
-    (void)ctl_send_all(cfd, smsg, slen);
+    ctrl_zonestatus_t z = { .serial = (uint32_t)lr.entry->serial, .refresh = (uint32_t)lr.entry->refresh, .retry = (uint32_t)lr.entry->retry, .expire = (uint32_t)lr.entry->expire };
+    zone_expiry(&z, lr.entry);
+    ctrl_say_zone(x, &z, smsg, (size_t)slen);
   } else {
-    (void)ctl_send_all(cfd, "ERROR zone not found\n", 21);
+    ctrl_say(x, CTL_ST_NOT_FOUND, "ERROR zone not found\n");
   }
   release_config_snapshot(active_cfg);
   release_zone_snapshot(snap);
+}
+
+/* the zones of an answer to a peer; false: they do not all fit */
+static bool ctrl_enc_observed(const ctrl_cmd_t *x, zone_db_entry_t *const *e, size_t n, const zone_fold_row_t *fold, size_t nfold, server_config_t *cfg) {
+  zone_observatory_snapshot_t item;
+  for (size_t i = 0; i < n; i++) {
+    memset(&item, 0, sizeof(item));
+    rcu_aux_read_lock();
+    fill_observatory_snapshot(e[i], cfg, &item);
+    rcu_aux_read_unlock();
+    if (!ctrl_enc_zone(x->remote->a, &item)) return false;
+  }
+  for (size_t i = 0; i < nfold; i++) {
+    fill_fold_snapshot(&fold[i], &item);
+    if (!ctrl_enc_zone(x->remote->a, &item)) return false;
+  }
+  return true;
 }
 
 static void cmd_observatory(const ctrl_cmd_t *x) {
@@ -915,7 +1010,11 @@ static void cmd_observatory(const ctrl_cmd_t *x) {
   }
 
   if (obs_oom) {
-    (void)ctl_send_all(cfd, "ERROR out of memory\n", 20);
+    ctrl_say(x, CTL_ST_FAILED, "ERROR out of memory\n");
+  } else if (x->remote) {
+    if (match_count + obs_fold_n == 0) ctrl_say(x, CTL_ST_NOT_FOUND, "ERROR zone not found, or not in memory\n");
+    else if (ctrl_enc_observed(x, obs, match_count, obs_fold, obs_fold_n, active_cfg)) ctrl_remote_done(x, true);
+    else x->remote->status = ctrl_enc_too_many_views(x->remote->a);
   } else {
     char resp_hdr[64];
     int hlen = snprintf(resp_hdr, sizeof(resp_hdr), "OK %zu\n", (size_t)match_count + obs_fold_n);
@@ -945,20 +1044,30 @@ static void cmd_observatory(const ctrl_cmd_t *x) {
 }
 
 static void cmd_stats(const ctrl_cmd_t *x) {
-  const int cfd = x->cfd;
+  if (x->remote && x->arg) {               /* the counters of one zone, as `karictl stats <zone>` */
+    cmd_observatory(x);
+    return;
+  }
   /* karictl stats: the sums over every zone and the counters of no zone (one walk of the zone directories) */
   zone_db_snapshot_t *snap = acquire_retained_zone_snapshot();
   karidns_stats_total_t tot;
   stats_collect_totals(snap, &tot);
   if (snap) release_zone_snapshot(snap);
+  if (x->remote) {
+    char tls[1024];                        /* (the first line says whether there is a DNS-over-TLS listener) */
+    const uint64_t dot = qe_tls_queries();
+    (void)tls_format_stats(tls, sizeof(tls), dot);
+    ctrl_remote_done(x, ctrl_enc_stats(x->remote->a, &tot, strncmp(tls, "tls.enabled=1", 13) == 0 ? (int64_t)dot : -1));
+    return;
+  }
   uint8_t reply[3 + sizeof(tot)];
   memcpy(reply, "OK ", 3);
   memcpy(reply + 3, &tot, sizeof(tot));
-  (void)ctl_send_all(cfd, reply, sizeof(reply));
+  (void)ctl_send_all(x->cfd, reply, sizeof(reply));
 }
 
+static void obspage_answer(const ctrl_cmd_t *x, unsigned long lim, const char *pat, const char *cursor);
 static void cmd_obspage(const ctrl_cmd_t *x) {
-  const int cfd = x->cfd;
   char *const arg = x->arg;
   char *const view_arg = x->view_arg;
   /* obspage <limit> <pattern|-> <cursor|->: one page of the per-zone statistics, found from the cursor in O(page) (obspage_select()),
@@ -985,80 +1094,80 @@ static void cmd_obspage(const ctrl_cmd_t *x) {
   size_t stars = 0;
   for (const char *pp = pat; pp && *pp; pp++) stars += (*pp == '*');
   if (stars > 4) {
-    static const char many[] = "ERROR pattern has more than 4 '*'\n";
-    (void)ctl_send_all(cfd, many, sizeof(many) - 1);
+    ctrl_say(x, CTL_ST_BAD_REQUEST, "ERROR pattern has more than 4 '*'\n");
   } else if (!tokv[1] || !*arg || *lend != '\0' || lim == 0 || lim > KARIDNS_OBSPAGE_MAX) {
-    static const char usage[] = "ERROR usage: obspage <limit 1-5000> <pattern|-> <cursor|->\n";
-    (void)ctl_send_all(cfd, usage, sizeof(usage) - 1);
+    ctrl_say(x, CTL_ST_BAD_REQUEST, "ERROR usage: obspage <limit 1-5000> <pattern|-> <cursor|->\n");
   } else {
-    zone_db_snapshot_t *snap = acquire_retained_zone_snapshot();
-    server_config_t *active_cfg = acquire_config_snapshot();
-    const zone_db_entry_t **page = NULL;
-    size_t pn = 0;
-    char next[KARIDNS_OBSPAGE_CURSOR_MAX];
-    rcu_aux_read_lock();       /* 0.7 S3: the page may list zones of the store that are in memory: found and held in one read section */
-    int prc = obspage_select(snap, pat, cursor, lim, &page, &pn, next, sizeof(next));
-    if (dbdir()) for (size_t k = 0; prc == 0 && k < pn; k++) xfr_entry_hold((zone_db_entry_t *)page[k]);
-    rcu_aux_read_unlock();
-    if (prc == OBSPAGE_OOM) {
-      (void)ctl_send_all(cfd, "ERROR out of memory\n", 20);
-    } else if (prc == OBSPAGE_STALE) {
-      static const char stale[] = "ERROR cursor is stale: the zones were reloaded, start the listing again\n";
-      (void)ctl_send_all(cfd, stale, sizeof(stale) - 1);
-    } else {
-      char resp_hdr[96];
-      /* 0.7 store S5 (design 6.1): after the zones in memory, the zones that left it and had the most queries (the table of dbreg_fold_topk()), as rows of the same kind */
-      zone_fold_row_t *frows = NULL;
-      size_t fn = 0;
-      if (dbdir() && snap && pn < lim && next[0] == '\0') {
-        unsigned long long fcv = 0, fcs = 0, fct = 0;
-        char ftail;
-        size_t from = 0;
-        if (cursor && sscanf(cursor, "%llu.%llu.%llx%c", &fcv, &fcs, &fct, &ftail) == 3 && fcv == snap->view_count + 1) from = (size_t)fcs;
-        frows = malloc(ZFOLD_TOPK * sizeof(*frows));
-        if (frows) {
-          const size_t all = dbreg_fold_topk(frows, ZFOLD_TOPK);
-          size_t seen = 0, take = 0;
-          bool more = false;
-          for (size_t i = 0; i < all; i++) {
-            if (!obs_name_ok(pat, frows[i].zone)) continue;
-            if (seen++ < from) continue;
-            if (take < lim - pn) frows[take++] = frows[i];
-            else more = true;
-          }
-          fn = take;
-          if (more) snprintf(next, sizeof(next), "%zu.%zu.%x", snap->view_count + 1, from + take, 0u);
-        }
-      }
-      int hlen = snprintf(resp_hdr, sizeof(resp_hdr), "OK %zu %s\n", pn + fn, next[0] ? next : "-");
-      const int64_t pdeadline = dns_mono_ms() + CTL_REPLY_MS;
-      bool pok = ctl_send_until(cfd, resp_hdr, snprintf_len(hlen, sizeof(resp_hdr)), pdeadline);
-      for (size_t k = 0; pok && k < pn; k++) {
-        zone_observatory_snapshot_t snap_item;
-        memset(&snap_item, 0, sizeof(snap_item));
-        rcu_aux_read_lock();
-        fill_observatory_snapshot(page[k], active_cfg, &snap_item);
-        rcu_aux_read_unlock();
-        pok = ctl_send_until(cfd, &snap_item, sizeof(snap_item), pdeadline);
-      }
-      for (size_t k = 0; pok && k < fn; k++) {
-        zone_observatory_snapshot_t snap_item;
-        fill_fold_snapshot(&frows[k], &snap_item);
-        pok = ctl_send_until(cfd, &snap_item, sizeof(snap_item), pdeadline);
-      }
-      free(frows);
-      if (dbdir()) for (size_t k = 0; k < pn; k++) xfr_entry_release((zone_db_entry_t *)page[k]);
-    }
-    free(page);
-    if (active_cfg) release_config_snapshot(active_cfg);
-    if (snap) release_zone_snapshot(snap);
+    obspage_answer(x, lim, pat, cursor);
   }
 }
 
+static void obspage_answer(const ctrl_cmd_t *x, unsigned long lim, const char *pat, const char *cursor) {
+  zone_db_snapshot_t *snap = acquire_retained_zone_snapshot();
+  server_config_t *active_cfg = acquire_config_snapshot();
+  const zone_db_entry_t **page = NULL;
+  size_t pn = 0;
+  char next[KARIDNS_OBSPAGE_CURSOR_MAX];
+  rcu_aux_read_lock();       /* 0.7 S3: the page may list zones of the store that are in memory: found and held in one read section */
+  int prc = obspage_select(snap, pat, cursor, lim, &page, &pn, next, sizeof(next));
+  if (dbdir()) for (size_t k = 0; prc == 0 && k < pn; k++) xfr_entry_hold((zone_db_entry_t *)page[k]);
+  rcu_aux_read_unlock();
+  if (prc == OBSPAGE_OOM) {
+    ctrl_say(x, CTL_ST_FAILED, "ERROR out of memory\n");
+  } else if (prc == OBSPAGE_STALE) {
+    ctrl_say(x, CTL_ST_PRECONDITION, "ERROR cursor is stale: the zones were reloaded, start the listing again\n");
+  } else {
+    char resp_hdr[96];
+    /* 0.7 store S5 (design 6.1): after the zones in memory, the zones that left it and had the most queries (the table of dbreg_fold_topk()), as rows of the same kind */
+    zone_fold_row_t *frows = NULL;
+    size_t fn = 0;
+    if (dbdir() && snap && pn < lim && next[0] == '\0') {
+      unsigned long long fcv = 0, fcs = 0, fct = 0;
+      char ftail;
+      size_t from = 0;
+      if (cursor && sscanf(cursor, "%llu.%llu.%llx%c", &fcv, &fcs, &fct, &ftail) == 3 && fcv == snap->view_count + 1) from = (size_t)fcs;
+      frows = malloc(ZFOLD_TOPK * sizeof(*frows));
+      if (frows) {
+        const size_t all = dbreg_fold_topk(frows, ZFOLD_TOPK);
+        size_t seen = 0, take = 0;
+        bool more = false;
+        for (size_t i = 0; i < all; i++) {
+          if (!obs_name_ok(pat, frows[i].zone)) continue;
+          if (seen++ < from) continue;
+          if (take < lim - pn) frows[take++] = frows[i];
+          else more = true;
+        }
+        fn = take;
+        if (more) snprintf(next, sizeof(next), "%zu.%zu.%x", snap->view_count + 1, from + take, 0u);
+      }
+    }
+    if (x->remote) ctrl_remote_done(x, ctrl_enc_observed(x, (zone_db_entry_t *const *)(uintptr_t)page, pn, frows, fn, active_cfg) && ctrl_enc_cursor(x->remote->a, next));
+    int hlen = snprintf(resp_hdr, sizeof(resp_hdr), "OK %zu %s\n", pn + fn, next[0] ? next : "-");
+    const int64_t pdeadline = dns_mono_ms() + CTL_REPLY_MS;
+    bool pok = !x->remote && ctl_send_until(x->cfd, resp_hdr, snprintf_len(hlen, sizeof(resp_hdr)), pdeadline);
+    for (size_t k = 0; pok && k < pn; k++) {
+      zone_observatory_snapshot_t snap_item;
+      memset(&snap_item, 0, sizeof(snap_item));
+      rcu_aux_read_lock();
+      fill_observatory_snapshot(page[k], active_cfg, &snap_item);
+      rcu_aux_read_unlock();
+      pok = ctl_send_until(x->cfd, &snap_item, sizeof(snap_item), pdeadline);
+    }
+    for (size_t k = 0; pok && k < fn; k++) {
+      zone_observatory_snapshot_t snap_item;
+      fill_fold_snapshot(&frows[k], &snap_item);
+      pok = ctl_send_until(x->cfd, &snap_item, sizeof(snap_item), pdeadline);
+    }
+    free(frows);
+    if (dbdir()) for (size_t k = 0; k < pn; k++) xfr_entry_release((zone_db_entry_t *)page[k]);
+  }
+  free(page);
+  if (active_cfg) release_config_snapshot(active_cfg);
+  if (snap) release_zone_snapshot(snap);
+}
+
+
 static void cmd_notify(const ctrl_cmd_t *x) {
-  ctrl_client_t *const c = x->c;
-  const int cfd = x->cfd;
-  const char *const cmd = x->cmd;
   char *const arg = x->arg;
   char *const view_arg = x->view_arg;
   char canon_buf[256];
@@ -1068,27 +1177,25 @@ static void cmd_notify(const ctrl_cmd_t *x) {
   zone_lookup_result_t lr = {0};
   int nmatches = lookup_zone_across_views(snap, active_cfg, canon_arg, view_arg, &lr);
   if (nmatches == 0) {
-    if (!db_zone_command(c, cmd, canon_arg, view_arg, false)) {
+    if (!db_zone_command(x, canon_arg, view_arg, false)) {
       syslog(LOG_ERR, "[Control] Command 'notify' failed: zone '%s' not found", canon_arg);
-      (void)ctl_send_all(cfd, "ERROR zone not found\n", 21);
+      ctrl_say(x, CTL_ST_NOT_FOUND, "ERROR zone not found\n");
     }
   } else if (nmatches > 1) {
-    static const char multi[] = "ERROR zone exists in multiple views; specify view (e.g. 'notify <zone> <view>')\n";
-    (void)ctl_send_all(cfd, multi, sizeof(multi) - 1);
+    ctrl_say(x, CTL_ST_AMBIGUOUS_VIEW, "ERROR zone exists in multiple views; specify view (e.g. 'notify <zone> <view>')\n");
+  } else if (lr.entry && !ctrl_serial_ok(x, (uint32_t)lr.entry->serial)) {
+    /* answered */
   } else if (lr.entry) {
     syslog(LOG_NOTICE, "[Control] Received notify command for zone: %s", canon_arg);
-    ctl_notify_ok(cfd, notify_entry_first(lr.entry));
+    ctl_notify_ok(x, notify_entry_first(lr.entry));
   } else {
-    (void)ctl_send_all(cfd, "ERROR zone not found\n", 21);
+    ctrl_say(x, CTL_ST_NOT_FOUND, "ERROR zone not found\n");
   }
   release_config_snapshot(active_cfg);
   release_zone_snapshot(snap);
 }
 
 static void cmd_retransfer(const ctrl_cmd_t *x) {
-  ctrl_client_t *const c = x->c;
-  const int cfd = x->cfd;
-  const char *const cmd = x->cmd;
   char *const arg = x->arg;
   char *const view_arg = x->view_arg;
   char canon_buf[256];
@@ -1098,33 +1205,31 @@ static void cmd_retransfer(const ctrl_cmd_t *x) {
   zone_lookup_result_t lr = {0};
   int nmatches = lookup_zone_across_views(snap, active_cfg, canon_arg, view_arg, &lr);
   if (nmatches == 0) {
-    if (!db_zone_command(c, cmd, canon_arg, view_arg, false)) {
+    if (!db_zone_command(x, canon_arg, view_arg, false)) {
       syslog(LOG_ERR, "[Control] Command 'retransfer' failed: zone '%s' not found", canon_arg);
-      (void)ctl_send_all(cfd, "ERROR zone not found\n", 21);
+      ctrl_say(x, CTL_ST_NOT_FOUND, "ERROR zone not found\n");
     }
   } else if (nmatches > 1) {
-    static const char multi[] = "ERROR zone exists in multiple views; specify view (e.g. 'retransfer <zone> <view>')\n";
-    (void)ctl_send_all(cfd, multi, sizeof(multi) - 1);
+    ctrl_say(x, CTL_ST_AMBIGUOUS_VIEW, "ERROR zone exists in multiple views; specify view (e.g. 'retransfer <zone> <view>')\n");
   } else if (lr.entry && !lr.entry->is_secondary) {
     /* O-06: 転送元を持つのはセカンダリ (カタログのメンバーを含む) だけ。プライマリの
      * シリアルを 0 にすると UDP IXFR や karictl zonestatus の値が壊れる。 */
     syslog(LOG_ERR, "[Control] Command 'retransfer' failed: zone '%s' is not a secondary", canon_arg);
-    (void)ctl_send_all(cfd, "ERROR zone is not a secondary\n", 30);
+    ctrl_say(x, CTL_ST_FAILED, "ERROR zone is not a secondary\n");
+  } else if (lr.entry && !ctrl_serial_ok(x, (uint32_t)lr.entry->serial)) {
+    /* answered */
   } else if (lr.entry) {
     syslog(LOG_NOTICE, "[Control] Received retransfer command for zone: %s", canon_arg);
     zone_retransfer_ask(lr.entry);
-    (void)ctl_send_all(cfd, "OK\n", 3);
+    ctrl_say(x, CTL_ST_OK, "OK\n");
   } else {
-    (void)ctl_send_all(cfd, "ERROR zone not found\n", 21);
+    ctrl_say(x, CTL_ST_NOT_FOUND, "ERROR zone not found\n");
   }
   release_config_snapshot(active_cfg);
   release_zone_snapshot(snap);
 }
 
 static void cmd_rollback(const ctrl_cmd_t *x) {
-  ctrl_client_t *const c = x->c;
-  const int cfd = x->cfd;
-  const char *const cmd = x->cmd;
   char *const arg = x->arg;
   char *const view_arg = x->view_arg;
   const bool want_force = x->want_force;
@@ -1136,17 +1241,16 @@ static void cmd_rollback(const ctrl_cmd_t *x) {
   zone_lookup_result_t lr = {0};
   int nmatches = lookup_zone_across_views(snap, active_cfg, canon_arg, view_arg, &lr);
   if (nmatches == 0) {
-    if (!db_zone_command(c, cmd, canon_arg, view_arg, want_force)) {
+    if (!db_zone_command(x, canon_arg, view_arg, want_force)) {
       syslog(LOG_ERR, "[Control] Command 'rollback' failed: zone '%s' not found", canon_arg);
-      (void)ctl_send_all(cfd, "ERROR zone not found\n", 21);
+      ctrl_say(x, CTL_ST_NOT_FOUND, "ERROR zone not found\n");
     }
   } else if (nmatches > 1) {
-    static const char multi[] = "ERROR zone exists in multiple views; specify view (e.g. 'rollback <zone> <view>')\n";
-    (void)ctl_send_all(cfd, multi, sizeof(multi) - 1);
+    ctrl_say(x, CTL_ST_AMBIGUOUS_VIEW, "ERROR zone exists in multiple views; specify view (e.g. 'rollback <zone> <view>')\n");
   } else if (lr.entry && lr.zcfg) {
-    ctrl_rollback_zone(cfd, lr.entry, lr.zcfg, want_force);
+    ctrl_rollback_zone(x, lr.entry, lr.zcfg, want_force);
   } else {
-    (void)ctl_send_all(cfd, "ERROR zone not found\n", 21);
+    ctrl_say(x, CTL_ST_NOT_FOUND, "ERROR zone not found\n");
   }
   release_config_snapshot(active_cfg);
   release_zone_snapshot(snap);
@@ -1239,6 +1343,12 @@ static void cmd_dbstatus(const ctrl_cmd_t *x) {
   /* beta design 5.2: the loader, the batches and the DB zones of the registry */
   char dbbuf[8192];
   size_t dblen = db_ingest_status(arg, view_arg, dbbuf, sizeof(dbbuf));
+  if (x->remote) {                         /* (without a database: the state "none", and no text) */
+    db_start_info_t si;
+    db_ingest_start_info(&si);
+    ctrl_remote_done(x, ctrl_enc_dbstatus(x->remote->a, si.state, si.ms, si.unread, si.dropped) && (dblen == 0 || ctrl_enc_text(x->remote->a, dbbuf)));
+    return;
+  }
   if (dblen == 0) (void)ctl_send_all(cfd, "ERROR no database block is configured\n", 38);
   else (void)ctl_send_all(cfd, dbbuf, dblen);
 }
@@ -1250,6 +1360,11 @@ static void cmd_store(const ctrl_cmd_t *x) {
   /* 0.7 WP5: the zone store, the attach counters, the memory advice (dns_store_status.c; text, -j JSON, -k key=value, zone <name>) */
   char stbuf[STORE_STATUS_OUT_MAX];
   store_status_set_memory_fn(ctrl_store_memory);
+  if (x->remote) {
+    (void)store_status_control("-k", NULL, stbuf, sizeof(stbuf));
+    ctrl_remote_done(x, ctrl_enc_lines(x->remote->a, stbuf));
+    return;
+  }
   size_t stlen = store_status_control(arg, view_arg, stbuf, sizeof(stbuf));
   (void)ctl_send_all(cfd, stbuf, stlen);
 }
@@ -1263,7 +1378,10 @@ static void cmd_plugins(const ctrl_cmd_t *x) {
   char canon_buf[256];
   const char *canon_arg = (arg && strlen(arg) > 0) ? find_configured_domain(arg, canon_buf, sizeof(canon_buf)) : NULL;
   size_t pllen = plug_format_status(plbuf, sizeof(plbuf), view_arg, canon_arg);
-  if (pllen == 0) {
+  if (x->remote) {
+    if (pllen == 0 && arg) ctrl_say(x, CTL_ST_NOT_FOUND, "ERROR no program zone of this name has a plugin\n");
+    else ctrl_remote_done(x, ctrl_enc_rows(x->remote->a, plbuf));
+  } else if (pllen == 0) {
     static const char none[] = "(no program zone has a plugin)\n";
     (void)ctl_send_all(cfd, none, sizeof(none) - 1);
   } else {
@@ -1276,6 +1394,10 @@ static void cmd_ipcstats(const ctrl_cmd_t *x) {
   /* 0.7: the queries and replies lost between the routers and the workers (ipcd_t), as "ipc.<name>=<n>" lines (a read command) */
   char ipbuf[65536];        /* (udp-receive backend: eight ipcworker lines per worker, up to 128: about 47 KB) */
   size_t iplen = ipcd_format(ipbuf, sizeof(ipbuf));
+  if (x->remote) {
+    ctrl_remote_done(x, ctrl_enc_lines(x->remote->a, ipbuf));
+    return;
+  }
   (void)ctl_send_all(cfd, ipbuf, iplen);
 }
 
@@ -1297,11 +1419,36 @@ static void cmd_storeop(const ctrl_cmd_t *x) {
   (void)ctl_send_all(cfd, sobuf, solen);
 }
 
+/* A page for a peer: the arguments come as they are, not as words of a line */
+static void remote_obspage(const ctrl_cmd_t *x) {
+  const ctrl_args_t *const g = &x->remote->args;
+  obspage_answer(x, g->limit, g->pattern[0] ? g->pattern : NULL, g->cursor[0] ? g->cursor : NULL);
+}
+
+/* The local commands that no peer can ask for have no number (docs/kdctl1-spec.md 12.3): `stop`, `trace`, `storeop`; nor has `reload -force`: all_force is false here, whatever the zone is called */
 uint16_t ctrl_remote_exec(void *arg, const ctrl_wire_req_t *q, ctrl_wire_answer_t *a) {
+  static const struct { uint16_t op; const char *cmd; void (*run)(const ctrl_cmd_t *x); } OP[] = {
+    { CTL_OP_STATUS, "status", cmd_status }, { CTL_OP_ZONESTATUS, "zonestatus", cmd_zonestatus }, { CTL_OP_OBSERVATORY, "observatory", cmd_observatory }, { CTL_OP_STATS, "stats", cmd_stats },
+    { CTL_OP_OBSPAGE, "obspage", remote_obspage }, { CTL_OP_DBSTATUS, "dbstatus", cmd_dbstatus }, { CTL_OP_STORE, "store", cmd_store }, { CTL_OP_IPCSTATS, "ipcstats", cmd_ipcstats },
+    { CTL_OP_PLUGINS, "plugins", cmd_plugins }, { CTL_OP_RELOAD, "reload", cmd_reload }, { CTL_OP_RELOAD_ZONE, "reload", cmd_reload }, { CTL_OP_RECONFIG, "reconfig", cmd_reconfig },
+    { CTL_OP_NOTIFY, "notify", cmd_notify }, { CTL_OP_RETRANSFER, "retransfer", cmd_retransfer }, { CTL_OP_ROLLBACK, "rollback", cmd_rollback },
+  };
+  ctrl_remote_t r = { .q = q, .a = a, .status = CTL_ST_FAILED };
+  const char *why;
+  char cmd[16];
   (void)arg;
-  (void)q;
-  (void)a;
-  return CTL_ST_UNKNOWN_OP;                /* (they are connected by the next commit) */
+  if (ctrl_args_get(q, &r.args, &why) != CTL_ST_OK) {
+    (void)ctrl_enc_text(a, why);
+    return CTL_ST_BAD_REQUEST;
+  }
+  for (size_t i = 0; i < sizeof(OP) / sizeof(OP[0]); i++) {
+    if (OP[i].op != q->op) continue;
+    snprintf(cmd, sizeof(cmd), "%s", OP[i].cmd);
+    const ctrl_cmd_t x = { .remote = &r, .cfd = -1, .cmd = cmd, .arg = r.args.zone[0] ? r.args.zone : NULL, .view_arg = r.args.view[0] ? r.args.view : NULL, .want_force = r.args.force };
+    OP[i].run(&x);
+    return r.status;
+  }
+  return CTL_ST_UNKNOWN_OP;
 }
 
 void ctrl_command(const ctrl_cmd_t *x) {

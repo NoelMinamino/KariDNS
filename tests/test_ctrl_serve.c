@@ -394,6 +394,8 @@ static pid_t enroll(const char *dir, const char *name, const char *code, int fam
 static int waited(pid_t pid) { int st; CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st)); return WEXITSTATUS(st); }
 
 /* one session with the server ns1 of `dir`, and one STATUS in it: its answer, or -1 without a session */
+static uint8_t g_answer[CTL_KCW_RESP_MAX];           /* its TLVs */
+static size_t g_answer_len;
 static int one_status(const char *dir, unsigned timeout, int op) {
     client_t c;
     uint8_t *b = NULL;
@@ -405,6 +407,8 @@ static int one_status(const char *dir, unsigned timeout, int op) {
     int rc = cl_open(&c, p, timeout) == CL_OK && cl_key_load(&c, false) == CL_OK && cl_profile_disk(&c, "ns1") == CL_OK ? 0 : -2;
     c.p.addr.port = c.p.addr.family == 4 ? D.port4 : D.port6;            /* (each start has other ports) */
     if (rc == 0) rc = cl_connect(&c) == CL_OK && cl_session(&c) == CL_OK ? cl_request(&c, (uint16_t)op, NULL, 0, &b, &n, NULL) : -1;
+    g_answer_len = rc >= 0 && b && n <= sizeof(g_answer) ? n : 0;
+    if (g_answer_len) memcpy(g_answer, b, n);
     free(b);
     cl_free(&c);
     dup2(keep, 2);
@@ -621,6 +625,21 @@ static void server_process(void) {
     CHECK(shown("backend-link") == 0);
     backend(CTL_R_ALL);
     CHECK(one_status("web1", 5, CTL_OP_STATUS) == CTL_ST_OK && X->be_asked == 1 && strcmp(X->be_peer, "web1") == 0 && X->be_rights == (CTL_R_READ | CTL_R_NOTIFY));
+    /* the counters of this process behind the values of the server; the longest STATUS of the server leaves 1,756 octets for them (test_ctrl_enc) */
+    unsigned long long hs = 0;
+    unsigned seen = 0;
+    size_t at = 0;
+    ctl_tlv_t t;
+    while (ctl_tlv_next(g_answer, g_answer_len, &at, &t) == 1) {
+        const uint8_t *name, *v;
+        size_t nl, vl;
+        if (t.tag != CTL_T_NAMED_U64) continue;
+        ctl_tlv_named(&t, &name, &nl, &v, &vl);
+        CHECK(nl > 5 && memcmp(name, "ctrl_", 5) == 0 && !memchr(name, '-', nl));
+        if (nl == 15 && memcmp(name, "ctrl_handshakes", 15) == 0) hs = ctl_get64(v);
+        seen++;
+    }
+    CHECK(hs == shown("handshakes") && hs > 0 && seen >= 16 + CTL_D_COUNT && g_answer_len > 900 && g_answer_len - 21 <= 4096 - CTL_ENV_LEN - 2300);
     CHECK(shown("backend-link") == 1 && one_status("web1", 5, CTL_OP_NOTIFY) == CTL_ST_NOT_FOUND && one_status("web1", 5, CTL_OP_RELOAD) == CTL_ST_DENIED && X->be_asked == 2);
     /* answers that no request waits for are dropped, and said once a minute */
     X->be = BE_FALSE_FIRST;

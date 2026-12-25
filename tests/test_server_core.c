@@ -53,6 +53,7 @@
 #include "dns_log_state.h"
 #include "dns_crash_record.h"
 #include "dns_fd_guard.h"
+#include "dns_control_ops.h"
 #include "linger_sock.h"
 #include <stdarg.h>
 #include <pwd.h>
@@ -8766,6 +8767,116 @@ static void test_perform_config_reload_valid_and_diff(void) {
     printf("  -> perform_config_reload with valid zone files passed.\n");
 }
 
+/* 0.8 B1: the operations as a peer of karidns-ctrl asks for them (ctrl_remote_exec()), without the processes: what is common to them, what no peer can have, and the cases that
+ * run_ctrl_backend_test.sh cannot make */
+static uint8_t g_rx_a[262144];
+static ctrl_wire_answer_t g_rx;
+static uint16_t rx(uint16_t op, const char *zone, const char *view, uint16_t tag, uint32_t v) {      /* (tag: OPTIONS, IF_SERIAL, LIMIT or 0; CURSOR takes the text in `view`) */
+    uint8_t q[2000];
+    size_t n = 0;
+    if (zone) assert(ctl_tlv_put(q, sizeof(q), &n, CTL_T_ZONE, zone, strlen(zone)) == CTL_OK);
+    if (view) assert(ctl_tlv_put(q, sizeof(q), &n, tag == CTL_T_CURSOR ? CTL_T_CURSOR : CTL_T_VIEW, view, strlen(view)) == CTL_OK);
+    if (tag && tag != CTL_T_CURSOR) assert(ctl_tlv_put_u32(q, sizeof(q), &n, tag, v) == CTL_OK);
+    const ctl_op_t *const o = ctl_op_find(op);
+    g_rx = (ctrl_wire_answer_t){ g_rx_a, o ? o->resp_max - CTL_ENV_LEN : 4000, 0 };
+    const ctrl_wire_req_t r = { .op = op, .peer = "p", .tlv = q, .len = n };
+    const uint16_t st = ctrl_remote_exec(NULL, &r, &g_rx);
+    assert(g_rx.len <= g_rx.cap && ctl_tlv_check(g_rx.tlv, g_rx.len) == CTL_OK);
+    return st;
+}
+static bool rx_says(const char *text) {
+    ctl_tlv_t t;
+    return ctl_tlv_find(g_rx.tlv, g_rx.len, CTL_T_TEXT, &t) && memmem(t.val, t.len, text, strlen(text)) != NULL;
+}
+static unsigned rx_rows(void) {
+    size_t at = 0;
+    unsigned n = 0;
+    ctl_tlv_t t;
+    while (ctl_tlv_next(g_rx.tlv, g_rx.len, &at, &t) == 1) n += t.tag == CTL_T_RECORD;
+    return n;
+}
+static void rx_conf(const char *path, const char *zone_path, const char *ceiling, int views) {
+    FILE *f = fopen(path, "w");
+    assert(f != NULL);
+    fprintf(f, "options { user \"nobody\"; port 5354; remote-control { listen-on { 127.0.0.1; }; user \"a\"; tx-user \"b\"; permissions-ceiling { %s }; }; };\n", ceiling);
+    for (int i = 0; i < views; i++) {
+        fprintf(f, "view \"v%d\" { match-clients { 192.0.2.%d; }; zone \"every.test\" { type master; file \"%s\"; };", i, i, zone_path);
+        if (i == 0) fprintf(f, " zone \"one.test\" { type master; file \"%s\"; };", zone_path);
+        fprintf(f, " };\n");
+    }
+    fclose(f);
+}
+static void test_remote_operations(void) {
+    printf("[TEST] Server Core: the operations for a peer of karidns-ctrl...\n");
+    char conf[256], zone[256];
+    snprintf(conf, sizeof(conf), "/tmp/karidns_rx_test_%ld.conf", (long)getpid());
+    snprintf(zone, sizeof(zone), "/tmp/karidns_rx_test_%ld.zone", (long)getpid());
+    FILE *f = fopen(zone, "w");
+    assert(f != NULL);
+    fprintf(f, "$TTL 300\n@ IN SOA ns h 7 7200 3600 1209600 300\n@ IN NS ns\nns IN A 192.0.2.1\n");
+    fclose(f);
+    const char *const was = g_config_path;
+    rx_conf(conf, zone, "read; reload; notify;", 40);
+    g_config_path = conf;
+    g_ctrl_wire.in = g_ctrl_wire.out = -1;
+    assert(perform_config_reload_ext(false).status == CONFIG_RELOAD_OK);
+    assert(g_ctrl_wire.ceiling == (CTL_R_READ | CTL_R_RELOAD | CTL_R_NOTIFY));      /* (with the configuration, before anybody is told) */
+
+    assert(rx(CTL_OP_STATUS, NULL, NULL, 0, 0) == CTL_ST_OK && rx(CTL_OP_STATS, NULL, NULL, 0, 0) == CTL_ST_OK && rx(CTL_OP_IPCSTATS, NULL, NULL, 0, 0) == CTL_ST_OK);
+    assert(rx(CTL_OP_ZONESTATUS, "one.test", NULL, 0, 0) == CTL_ST_OK && rx_says("serial=7 "));
+    assert(rx(CTL_OP_ZONESTATUS, "every.test", NULL, 0, 0) == CTL_ST_AMBIGUOUS_VIEW && rx(CTL_OP_ZONESTATUS, "every.test", "v3", 0, 0) == CTL_ST_OK);
+    assert(rx(CTL_OP_ZONESTATUS, "no.test", NULL, 0, 0) == CTL_ST_NOT_FOUND && rx(CTL_OP_ZONESTATUS, NULL, NULL, 0, 0) == CTL_ST_BAD_REQUEST);
+    /* more views than 4 KiB hold: a whole answer or none, and what to do */
+    assert(rx(CTL_OP_OBSERVATORY, "every.test", NULL, 0, 0) == CTL_ST_TOO_LARGE && rx_rows() == 0 && rx_says("name a view"));
+    assert(rx(CTL_OP_OBSERVATORY, "every.test", "v39", 0, 0) == CTL_ST_OK && rx_rows() == 1 && rx(CTL_OP_STATS, "every.test", NULL, 0, 0) == CTL_ST_OK && rx_rows() == 40);
+    assert(rx(CTL_OP_OBSPAGE, NULL, NULL, CTL_T_LIMIT, 5) == CTL_ST_OK && rx_rows() == 5 && rx(CTL_OP_OBSPAGE, NULL, NULL, 0, 0) == CTL_ST_OK && rx_rows() == 41);
+    assert(rx(CTL_OP_OBSPAGE, NULL, "0.0.ffffffff", CTL_T_CURSOR, 0) == CTL_ST_PRECONDITION && rx_says("start the listing again"));
+    /* the serial that the zone has to have */
+    static const uint16_t WITH_SERIAL[] = { CTL_OP_RELOAD_ZONE, CTL_OP_NOTIFY, CTL_OP_ROLLBACK };
+    for (int i = 0; i < 3; i++) assert(rx(WITH_SERIAL[i], "one.test", NULL, CTL_T_IF_SERIAL, 8) == CTL_ST_PRECONDITION && rx_says("the zone has serial 7, not 8"));
+    assert(rx(CTL_OP_RELOAD_ZONE, "one.test", NULL, CTL_T_IF_SERIAL, 7) == CTL_ST_OK && rx(CTL_OP_RETRANSFER, "one.test", NULL, 0, 0) == CTL_ST_FAILED && rx_says("not a secondary"));
+
+    /* `reload -force` is not to be had: not as an option, and not with a zone of that name.  (karictl has it: the line below) */
+    g_db_reload_force = false;
+    assert(rx(CTL_OP_RELOAD_ZONE, "-force", NULL, 0, 0) == CTL_ST_NOT_FOUND && rx(CTL_OP_RELOAD_ZONE, "-force", NULL, CTL_T_OPTIONS, 1) == CTL_ST_NOT_FOUND && !g_db_reload_force);
+    assert(rx(CTL_OP_RELOAD, NULL, NULL, CTL_T_OPTIONS, 1) == CTL_ST_BAD_REQUEST && rx(CTL_OP_RELOAD, "-force", NULL, 0, 0) == CTL_ST_BAD_REQUEST && !g_db_reload_force);
+    assert(rx(CTL_OP_RELOAD, NULL, NULL, 0, 0) == CTL_ST_OK && rx_says("reloaded") && !g_db_reload_force && rx(CTL_OP_RECONFIG, NULL, NULL, 0, 0) == CTL_ST_OK && !g_db_reload_force);
+    int sp[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+    ctrl_client_t c = { .fd = sp[0], .state = CTRL_STATE_CMD_WAIT };
+    char cmd[] = "reload", arg[] = "-force";
+    ctrl_command(&(ctrl_cmd_t){ .c = &c, .cfd = sp[0], .cmd = cmd, .arg = arg, .all_force = true });
+    assert(g_db_reload_force);
+    char b[200] = "";
+    assert(read(sp[1], b, sizeof(b) - 1) > 0 && strncmp(b, "OK reloaded", 11) == 0);
+    g_db_reload_force = false;
+    close(sp[0]);
+    close(sp[1]);
+
+    /* no other number is an operation (`stop`, `trace`, `storeop` have none) */
+    unsigned ops = 0;
+    for (uint32_t op = 0; op <= 0xffff; op++) {
+        const ctl_op_t *const o = ctl_op_find((uint16_t)op);
+        if (o && o->flags & CTL_OPF_BACKEND) { ops++; continue; }
+        assert(rx((uint16_t)op, NULL, NULL, 0, 0) == CTL_ST_UNKNOWN_OP);
+    }
+    assert(ops == 15);
+    const db_reload_result_t none = { .id = 5, .ok = true };
+    assert(!ctrl_remote_result(&none));                      /* (nobody waits) */
+    ctrl_remote_timeouts(time(NULL) + 100000);
+
+    /* without the block no peer has a right */
+    f = fopen(conf, "w");
+    assert(f != NULL);
+    fprintf(f, "options { user \"nobody\"; port 5354; };\nzone \"one.test\" { type master; file \"%s\"; };\n", zone);
+    fclose(f);
+    assert(perform_config_reload_ext(false).status == CONFIG_RELOAD_OK && g_ctrl_wire.ceiling == 0);
+    unlink(conf);
+    unlink(zone);
+    g_config_path = was;
+    printf("  -> the operations for a peer passed.\n");
+}
+
 static void test_active_broker_connect_loop(void) {
     printf("[TEST] Server Core: active start_connect_broker process loop...\n");
     if (start_connect_broker()) {
@@ -12616,6 +12727,7 @@ int main(void) {
     test_meta_types_and_utils_helpers();
     test_setup_ipc_tables_and_reload_error_paths();
     test_perform_config_reload_valid_and_diff();
+    test_remote_operations();
     test_plan_threads_and_cpus();
     test_tls_reload_reply();
     test_reload_readers_wait_ms();
