@@ -1,4 +1,4 @@
-.TH DAG 1 "2026-12-24" "KariDNS" "KariDNS Manual"
+.TH DAG 1 "2026-12-25" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/dag.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 dag \- DNS Anomaly Generator, Protocol Inspector, and Multi-Server Verification
@@ -71,6 +71,29 @@ addresses from \fB/etc/resolv.conf\fR (on Windows, from the system's DNS server
 list). If no server is found, it queries \fB127.0.0.1\fR (on Windows:
 \fB1.1.1.1\fR).
 .IP \(bu 2
+The addresses of a name after \fB@\fR are asked for once, with
+\fBgetaddrinfo()\fR and for the address families that this host has, as
+\fBdig\fR does. How long that takes when the resolver of the system does not
+answer is the system's setting (FreeBSD: 15 seconds by default), not
+\fB+time\fR. When such a name has no address, no query is sent, \fBdag: couldn't
+get address for 'NAME': not found\fR (or \fBfailure\fR) goes to standard error
+and the exit status is 1, as in \fBdig\fR. A line of a batch file (\fB\-f\fR)
+with such a name is passed over (\fBcouldn't get address for 'NAME': not found:
+skipping lookup\fR) and the next lines are read, as in \fBdig\fR; it counts as a
+failed line with status 1 (\fBdig\fR does not count it). \fB+trace2\fR finds the
+name by itself from the root and ends with 9. In a list of servers
+(\fB@a,b,c\fR, which \fBdig\fR does not have) a name without an address is only
+a server that cannot be reached: the reason goes to standard error, it has its
+row in the comparison, and the other servers are asked. When no name of the list
+has an address, it is as with one name: status 1.
+.IP \(bu 2
+A name after \fB@\fR with several addresses is one server, as in \fBdig\fR: the
+first address (in the order of the system) is asked \fB+tries\fR times, and only
+when it gives no answer (refused connection, timeout, a connection that ends
+before a record of a transfer has come) each next one is asked once. An error
+answer such as \fBSERVFAIL\fR is an answer, but with \fB+nofail\fR the next
+address is asked after a \fBSERVFAIL\fR.
+.IP \(bu 2
 When no domain name is supplied, \fBdag\fR queries the root zone (\fB.\fR) for
 \fBNS\fR records. If a domain name is supplied without a type, it defaults to
 \fBA\fR (or \fBPTR\fR if \fB\-x\fR is specified). The name, type and class may
@@ -104,9 +127,10 @@ is turned off by \fB+nohexdump\fR, \fB+nohexdump\-response\fR,
 .IP \(bu 2
 Unlike \fBdig\fR, a truncated UDP response (\fBTC=1\fR) is printed like any
 other response before \fB;; Truncated, retrying in TCP mode.\fR and the TCP
-retry to the same server; both responses are recorded for the comparison summary
-and \fB+ldnsz\fR (see Note on TC (Truncation) Retries). \fB+ignore\fR keeps the
-UDP response and does not retry.
+retry to the same server (not with \fB+short\fR, which prints the TCP answer
+only, as \fBdig\fR); both responses are recorded for the comparison summary and
+\fB+ldnsz\fR (see Note on TC (Truncation) Retries). \fB+ignore\fR keeps the UDP
+response and does not retry.
 .IP \(bu 2
 Per-user defaults can be configured via \fB${HOME}/.digrc\fR. This file is read
 and its options applied before command-line arguments, unless the \fB\-r\fR
@@ -387,7 +411,10 @@ Set query network timeout in seconds (default: 5 seconds). \fB+time=N\fR
 functions as a synonym/alias.
 .TP 8
 \fB+tries=N\fR
-Set the total number of transmission attempts to \fBN\fR (default: 1 attempt).
+Set the total number of transmission attempts to \fBN\fR (default: 1
+attempt). An intentional difference from \fBdig\fR, whose default is 3:
+\fBdag\fR sends one query and shows what became of it. \fB+tries=3\fR does as
+\fBdig\fR.
 .TP 8
 \fB+retry=N\fR
 Set the number of transmission retries to \fBN\fR (total attempts will be \fBN +
@@ -1081,8 +1108,11 @@ after the individual answers. Each response is compared with the base response,
 the first complete (non-truncated) response to the same question (QNAME, QTYPE,
 QCLASS) and, for zone transfers, the same message number. The summary is not
 printed for \fB+trace\fR, \fB+trace2\fR and \fB+nssearch\fR, whose responses
-answer different questions (BIND \fBdig\fR prints no such table either);
-\fB+ldnsz\fR still produces the trace viewer URL for them.
+answer different questions (BIND \fBdig\fR prints no such table either), nor
+with \fB+yaml\fR; \fB+ldnsz\fR still produces the trace viewer URL for
+them. With \fB+short\fR it follows the answers of a list of servers (\fB@a,b\fR)
+only: for one server \fB+short\fR prints the data and nothing else, also for a
+transfer of several messages and after a TCP retry.
 .IP \(bu 2
 \fB[BASE]\fR: The reference response.
 .IP \(bu 2
@@ -1116,10 +1146,13 @@ due to a truncated UDP response (\fBTC=1\fR), \fBdag\fR intentionally displays
 both the UDP response and the TCP retry, and records them as separate rows
 (\fBUDP\fR, then \fBTCP\fR) in the summary table. This allows users to
 explicitly observe and diagnose the transport fallback process (\fBdig\fR prints
-only the TCP answer). The truncated response is never the base: the TCP answer
-is \fB[BASE]\fR and the UDP row is compared with it. With \fB+ldnsz\fR, the diff
-URL carries both messages (UDP first), so the truncated and the complete
-response can be compared side by side.
+only the TCP answer). With \fB+short\fR the truncated answer is not printed, as
+in \fBdig\fR: when the TCP retry fails too, the error is printed and the exit
+status is 9 (\fB+ignore\fR prints the UDP answer and does not retry). The
+truncated response is never the base: the TCP answer is \fB[BASE]\fR and the UDP
+row is compared with it. With \fB+ldnsz\fR, the diff URL carries both messages
+(UDP first), so the truncated and the complete response can be compared side by
+side.
 .RE
 .SS LDNSZ Web Inspection URLs (+ldnsz)
 When \fB+ldnsz\fR is supplied:
@@ -1289,9 +1322,34 @@ signature: tsig indicates error\fR (the server set the TSIG Error), \fBtsig
 verify failure\fR (MAC or key mismatch), \fBclocks are unsynchronized\fR,
 \fBexpected a TSIG or SIG(0)\fR.
 .IP \(bu 2
-Zone transfers are printed as records only; an error answer prints its records
-(for example the TSIG) and \fB; Transfer failed.\fR without
-statistics. AXFR/IXFR queries are sent with RD=0, as \fBdig\fR does.
+Zone transfers are printed as records only, without the header and the question
+of each message; \fB+comments\fR and \fB+question\fR show these, before the
+first name or behind the type, and \fB+all\fR behind the type, as in \fBdig\fR;
+an error answer prints its records (for example the TSIG) and \fB; Transfer
+failed.\fR without statistics. AXFR/IXFR queries are sent with RD=0, as
+\fBdig\fR does.
+.IP \(bu 2
+A zone transfer is whole only with its last SOA. One that is cut before (the
+connection ends or is reset, half a message, nothing more within the time limit)
+prints the records that came, then \fB;; communications error to ADDR#PORT: end
+of file\fR (\fBconnection reset\fR, \fBtimed out\fR) and \fB;; no servers could
+be reached\fR, and the exit status is 9 (\fB+yaml\fR: a \fB\- type: DIG_ERROR\fR
+document), as in \fBdig\fR. With \fB+tries=N\fR the transfer is asked for again
+from its beginning, up to N times, and the records are printed again. Once
+records have come, a transfer that is cut is not looked for at the next address
+of a name with several (\fBdig\fR 9.20.31 asks it): two transfers in one output,
+perhaps of two versions of the zone, are no zone. After the first message
+\fBdag\fR waits four times \fB+time\fR for each next one; there is no limit on
+the messages or on the whole transfer. Over DNS over HTTPS the one answer has to
+hold the whole zone. A transfer that the server refuses or ends with an answer
+without records (\fB; Transfer failed.\fR), or that does not begin with an SOA
+(\fB; Transfer failed.  Didn't start with SOA answer.\fR), or that ends at a
+message that cannot be read (\fB;; Got bad packet: ...\fR), is too short or has
+another question, has the exit status 0, and so has one whose TSIG is wrong or
+missing (\fB;; Couldn't verify signature: ...\fR, \fB;; WARNING \-\- Some TSIG
+could not be validated\fR), as in \fBdig\fR: a script has to look at these
+lines. With \fB+yaml\fR \fBdig\fR says nothing in the last cases; \fBdag\fR says
+it on standard error.
 .IP \(bu 2
 An empty line precedes the command banner, the first section after the OPT
 pseudosection has no empty line before it, and an empty line follows the
@@ -1321,11 +1379,13 @@ communications error to ADDR#PORT: end of file\fR counts as a failed attempt.
 .IP \(bu 2
 With \fB+short\fR the same parse warnings and "Got bad packet" dumps are
 printed, followed by the records that parsed. With \fB+yaml\fR no \fB;;\fR line
-is printed: a message that cannot be parsed prints nothing, a malformed message
-shows only the records (and the OPT pseudo-RR) that parsed, and a lookup that
-gets no usable answer prints a \fB\- type: DIG_ERROR\fR document. The YAML
-\fBtype\fR is \fBRECURSIVE_RESPONSE\fR only when both RD and RA are set, a set Z
-bit is shown as \fBMBZ: 0x4\fR, and an unnamed RCODE as its number.
+is printed to standard output (\fB;; Couldn't verify signature: ...\fR and what
+ended a zone transfer early go to standard error; \fBdig\fR leaves them out): a
+message that cannot be parsed prints nothing, a malformed message shows only the
+records (and the OPT pseudo-RR) that parsed, and a lookup that gets no usable
+answer prints a \fB\- type: DIG_ERROR\fR document. The YAML \fBtype\fR is
+\fBRECURSIVE_RESPONSE\fR only when both RD and RA are set, a set Z bit is shown
+as \fBMBZ: 0x4\fR, and an unnamed RCODE as its number.
 .IP \(bu 2
 A name whose compression pointer does not point backwards (loops, forward
 pointers; RFC 1035 \[u00A7]4.1.4), a name that needs more compression pointers
@@ -1432,13 +1492,15 @@ Successful transaction. A valid DNS response was received from the server
 (including \fBNXDOMAIN\fR, \fBREFUSED\fR, or other standard DNS error RCODEs).
 .TP 8
 \fB1\fR
-Usage error, invalid command-line options, or DNS query formulation failure.
+Usage error, invalid command-line options, DNS query formulation failure, or a
+name after \fB@\fR that has no address.
 .TP 8
 \fB8\fR
 Could not open batch file specified via \fB\-f\fR.
 .TP 8
 \fB9\fR
-Network error or timeout. No reply was received from any target nameserver.
+Network error or timeout. No reply was received from any target nameserver, or a
+zone transfer was cut before its last SOA.
 .TP 8
 \fB10\fR
 Internal execution error or out of memory.

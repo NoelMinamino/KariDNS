@@ -47,6 +47,7 @@ typedef struct tls_conn {
   uint8_t state;                           /* tls_cstate_t */
   uint8_t why;                             /* tls_why_t, from GONE on */
   bool clean;                              /* GONE: close_notify goes out before the close */
+  bool awaited;                            /* GONE: the Backend waits for CLOSED and counts the time (tls_ring.h, the rule): it has asked for the end, or no READY has told it of the handshake */
   bool sock_closed;                        /* GONE: the caller has closed the socket: CLOSED may go */
   bool say_ready;                          /* READY is not in the ring yet */
   bool spoke;                              /* its first message has come: from then on idle_ms holds, not initial_ms */
@@ -59,7 +60,7 @@ typedef struct tls_conn {
   tls_queue_t in, out;                     /* [length][message]... from the client, and for it */
   uint32_t in_need;                        /* octets of the message at the front of `in` with its length (0: its length is not here yet) */
   int64_t deadline;                        /* HANDSHAKE, LAST */
-  int64_t idle_from;                       /* the last complete message, or the last octet of the last answer */
+  int64_t idle_from;                       /* the last complete message, or the last octet of the last answer: when it went to the kernel, and then what tls_front_taken() says */
   int64_t progress;                        /* the client took something, or `out` was empty before */
   int64_t over_from;                       /* over its gate since; -1: it is not */
   /* (from here on kept when the place is used again) */
@@ -100,6 +101,8 @@ static inline bool tls_front_reads(const tls_conn_t *c) { return c->state == TLS
 bool tls_front_received(tls_front_t *f, tls_conn_t *c, const uint8_t *p, size_t n, int64_t now);
 /* The client sends no more.  discard: RFC 5246 7.2.1 (a close_notify of TLS 1.2): what is queued is not sent.  Else (TLS 1.3, a FIN) the answers that are due still go out */
 void tls_front_end(tls_front_t *f, tls_conn_t *c, bool discard, int64_t now);
+/* The client has taken something: that much (ms) of the time that he may stand still, or be idle, has not passed; all of it, when there is no more */
+void tls_front_taken(tls_conn_t *c, int64_t ms, int64_t now);
 /* Reset, a TLS error, no handshake: the connection is over */
 void tls_front_fail(tls_front_t *f, tls_conn_t *c, tls_why_t why);
 

@@ -53,6 +53,8 @@
 #include "dag_http.h"
 #include "dag_tls.h"
 #include "dag_send.h"
+#include "dag_xfr_scan.h"
+#include "dns_wire.h"
 #include <stdatomic.h>
 
 
@@ -825,14 +827,12 @@ static bool replay_resolve(const char *server, int port, bool stream,
         *slen = sizeof(*sin6);
         return true;
     }
-    struct addrinfo hints, *res = NULL;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = stream ? SOCK_STREAM : SOCK_DGRAM;
+    struct addrinfo *res = NULL;
+    (void)stream;
     char pbuf[16];
     snprintf(pbuf, sizeof(pbuf), "%d", port);
     bool ok = false;
-    if (getaddrinfo(server, pbuf, &hints, &res) == 0 && res != NULL && res->ai_addrlen <= sizeof(*ss)) {
+    if (dag_host_addresses(server, pbuf, AF_UNSPEC, &res) == 0 && res != NULL && res->ai_addrlen <= sizeof(*ss)) {
         memcpy(ss, res->ai_addr, res->ai_addrlen);
         *slen = (socklen_t)res->ai_addrlen;
         ok = true;
@@ -842,6 +842,7 @@ static bool replay_resolve(const char *server, int port, bool stream,
 }
 
 static void replay_warn_too_large(const char *server, int port, const char *tr, size_t len, size_t cap);
+static bool replay_rest_of_transfer(int fd, SSL *ssl, const uint8_t *pkt, size_t pkt_len, const uint8_t *first, size_t first_len, const char *server, int port, int timeout_ms);
 
 static ssize_t replay_exchange_posix(const char *server, int port, bool use_tcp,
                                      const uint8_t *pkt, size_t pkt_len,
@@ -930,8 +931,9 @@ static ssize_t replay_exchange_posix(const char *server, int port, bool use_tcp,
             if (r <= 0) break;
             total += (size_t)r;
         }
+        const bool whole = total == expected_len && replay_rest_of_transfer(fd, NULL, pkt, pkt_len, resp, total, server, port, timeout_ms);
         close(fd);
-        return total == expected_len ? (ssize_t)total : -1;   /* (a cut answer is not an answer) */
+        return whole ? (ssize_t)total : -1;   /* (a cut answer is not an answer) */
     }
 }
 
@@ -1004,6 +1006,64 @@ static int ssl_read_exact(SSL *ssl, uint8_t *buf, size_t len) {
     return 0;
 }
 
+/* What the rest of one transfer may take in all: --timeout-ms holds for each read alone, and a server can go on for ever without a last SOA */
+#define REPLAY_XFR_TIMEOUTS 60
+#define REPLAY_XFR_OCTETS ((uint64_t)1 << 30)
+
+static int64_t replay_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* len octets of a stream before the time `end`: 0, or -1 (the stream has ended, or a read took too long), -2 (it is later than `end`) */
+static int replay_read_until(int fd, SSL *ssl, uint8_t *buf, size_t len, int64_t end) {
+    for (size_t off = 0; off < len; ) {
+        if (replay_now_ms() >= end) return -2;
+        const ssize_t r = ssl ? SSL_read(ssl, buf + off, (int)(len - off)) : recv(fd, (void *)(buf + off), len - off, 0);
+        if (r <= 0) return -1;
+        off += (size_t)r;
+    }
+    return 0;
+}
+
+/* A zone transfer (AXFR, IXFR) has more messages than its first one, the only one that is compared: they are read to the last SOA.  False: the stream ended before it (said once), and
+ * the first message is no answer.  True as well for any other query, and for an answer without records (a refusal is an answer). */
+static bool replay_rest_of_transfer(int fd, SSL *ssl, const uint8_t *pkt, size_t pkt_len, const uint8_t *first, size_t first_len, const char *server, int port, int timeout_ms) {
+    size_t off = 0, mname = 0, rname = 0, next = 0;
+    if (pkt_len < 12 || first_len < 12 || skip_wire_name(pkt, pkt_len, 12, &off) != 0 || off + 4 > pkt_len || pkt[off] != 0 || (pkt[off + 1] != 252 && pkt[off + 1] != 251)) return true;
+    if ((first[3] & 0x0F) != 0 || (first[6] == 0 && first[7] == 0)) return true;
+    axfr_state_t st = { .is_axfr = true, .is_ixfr = pkt[off + 1] == 251 };
+    /* IXFR: the serial of the request is that of the SOA in its authority section (RFC 1995 section 3) */
+    if (st.is_ixfr && skip_wire_name(pkt, pkt_len, off + 4, &next) == 0 && skip_wire_name(pkt, pkt_len, next + 10, &mname) == 0 && skip_wire_name(pkt, pkt_len, mname, &rname) == 0 &&
+        rname + 4 <= pkt_len)
+        st.req_serial = ((uint32_t)pkt[rname] << 24) | ((uint32_t)pkt[rname + 1] << 16) | ((uint32_t)pkt[rname + 2] << 8) | pkt[rname + 3];
+    axfr_scan_message(&st, first, first_len);
+    if (st.axfr_complete) return true;
+    uint8_t *m = malloc(65535);
+    const int64_t end = replay_now_ms() + (int64_t)timeout_ms * REPLAY_XFR_TIMEOUTS;
+    uint64_t octets = 0;
+    int rc = 0;
+    while (m && fd >= 0 && !st.axfr_complete) {
+        uint8_t lb[2];
+        const unsigned before = st.rr_count;
+        if ((rc = replay_read_until(fd, ssl, lb, 2, end)) != 0) break;
+        const size_t len = ((size_t)lb[0] << 8) | lb[1];
+        if ((octets += len) > REPLAY_XFR_OCTETS) { rc = -2; break; }
+        if ((rc = replay_read_until(fd, ssl, m, len, end)) != 0) break;
+        axfr_scan_message(&st, m, len);
+        if (st.rr_count == before) break;   /* (no record: dig takes that for a transfer that failed) */
+    }
+    free(m);
+    static atomic_flag told = ATOMIC_FLAG_INIT, told_long = ATOMIC_FLAG_INIT;
+    if (rc == -2 && replay_once(&told_long))
+        fprintf(stderr, "[WARNING] a zone transfer from %s:%d was given up: no last SOA within %lld ms (%d times --timeout-ms) or %d MiB: such transfers count as failed (said once)\n", server, port,
+                (long long)timeout_ms * REPLAY_XFR_TIMEOUTS, REPLAY_XFR_TIMEOUTS, (int)(REPLAY_XFR_OCTETS >> 20));
+    else if (rc != -2 && !st.axfr_complete && replay_once(&told))
+        fprintf(stderr, "[WARNING] a zone transfer from %s:%d ended before its last SOA: such transfers count as failed (said once)\n", server, port);
+    return st.axfr_complete;
+}
+
 /* DNS over TLS (RFC 7858) / DNS over HTTPS (RFC 8484, POST /dns-query) で1クエリを送受信する。
  * 接続はクエリごとに張って閉じる (スレッド間で状態を共有しない)。 */
 static ssize_t replay_exchange_tls(const char *server, int port, bool doh,
@@ -1058,6 +1118,7 @@ static ssize_t replay_exchange_tls(const char *server, int port, bool doh,
         size_t rlen = ((size_t)rlen_buf[0] << 8) | rlen_buf[1];
         if (rlen > resp_cap) { replay_warn_too_large(server, port, "TLS", rlen, resp_cap); goto done; }
         if (ssl_read_exact(ssl, resp, rlen) != 0) goto done;
+        if (!replay_rest_of_transfer(fd, ssl, pkt, pkt_len, resp, rlen, server, port, timeout_ms)) goto done;
         result = (ssize_t)rlen;
     } else {
         char hdr[512];
@@ -1097,6 +1158,8 @@ static ssize_t replay_exchange_tls(const char *server, int port, bool doh,
             if (dl >= 0) result = dl;
         }
         free(http_buf);
+        /* (one message is all that HTTP brings: a transfer that does not end in it is not whole) */
+        if (result > 0 && !replay_rest_of_transfer(-1, NULL, pkt, pkt_len, resp, (size_t)result, server, port, timeout_ms)) result = -1;
     }
 
 done:

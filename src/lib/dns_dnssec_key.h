@@ -41,6 +41,9 @@
 #define DNSSEC_RSA_MAX_BITS 4096
 #define DNSSEC_RSA_DEFAULT_BITS 2048
 
+/* base64 (RFC 4648 section 4), strict: whole quanta, the alphabet only, '=' at the end only, the unused bits zero.  0 and *olen; -1 when v is not that, or does not fit cap */
+int dns_dnssec_b64_decode(const char *v, size_t n, uint8_t *out, size_t cap, size_t *olen);
+
 /* dns_dnssec_key_opts_t.flags */
 #define DNSSEC_KEY_SIG0_COMPAT 0x1   /* the legacy-key reading of dag SIG(0): no RSA CRT consistency check, a missing CRT field is fine, no ECDSA scalar range check (the scalar must still have exactly the width of the curve), no RSA 1024-bit import floor (512 bits instead); the key-file format (v1.2 / v1.3), strict base64 and the 512-bit RSA floor still apply */
 #define DNSSEC_KEY_BIND_FILE 0x2     /* the text is a BIND .private file: refused when dns_dnssec_keyfile_check() says so; any "v1.N" is read */

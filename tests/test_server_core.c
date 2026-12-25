@@ -8640,7 +8640,7 @@ static void test_plan_threads_and_cpus(void) {
         { "tls t { cert-file \"c\"; key-file \"k\"; }; options { bind-address { 127.0.0.1; }; listen-on tls t { any; }; };",
           "tls t { cert-file \"c\"; key-file \"k\"; }; options { bind-address { 127.0.0.1; }; listen-on port 8853 tls t { any; }; };", "listen-on tls" },
         { "tls t { cert-file \"c\"; key-file \"k\"; }; options { bind-address { 127.0.0.1; }; listen-on tls t { any; }; };",
-          "tls u { cert-file \"c2\"; key-file \"k2\"; }; options { bind-address { 127.0.0.1; }; listen-on tls u { any; }; tls-idle-timeout 100; };", "" },
+          "tls u { cert-file \"c2\"; key-file \"k2\"; }; options { bind-address { 127.0.0.1; }; listen-on tls u { any; }; tls-idle-timeout 100; tls-handshake-share 7; };", "" },
     };
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
         server_config_t from, to;

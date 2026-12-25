@@ -205,6 +205,8 @@ Commands that take a zone name accept an optional view name as the next argument
   | `tls.accepted`, `tls.refused` | connections accepted, and of them those closed at once: `tls-clients` were open, or `karidns-tls` did not run |
   | `tls.queries` | queries over TLS that a zone was found for (the counters of the zones have them under TCP) |
   | `tls.handshakes`, `tls.handshake_errors` | handshakes completed, and those that failed or were not finished in time |
+  | `tls.handshakes_delayed` | connections whose handshake had to wait because the handshakes had used up `tls-handshake-share` |
+  | `tls.handshake_cpu_ms` | the CPU time of all handshakes, in milliseconds |
   | `tls.updates_refused` | dynamic updates answered with SERVFAIL because too many waited, or one waited too long |
   | `tls.memory_closes` | connections closed because too many answers waited for clients that do not read |
   | `tls.channel_full` | connections closed because `karidns-tls` did not take them in time |

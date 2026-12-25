@@ -94,7 +94,7 @@ SERVER_LIB_SRCS = $(SERVER_STATE_SRCS) src/server/dbsync/dns_db_supervisor.c $(S
 # DNS_LIB_SRCS and the configuration parser, for the dag tests
 DAG_TEST_LIB_SRCS = $(DNS_LIB_SRCS) src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_tinydns_parser.c src/config/dns_tsig_acl.c
 # dag --replay
-DAG_REPLAY_SRCS = tools/common/dq_plat.c tools/common/dq_close.c tools/dag/dag_replay.c tools/dag/dag_plus_opts.c tools/common/dnstap_decode.c tools/dag/dag_http.c tools/dag/dag_tls.c tools/dag/dag_send.c
+DAG_REPLAY_SRCS = tools/common/dq_plat.c tools/common/dq_close.c tools/dag/dag_replay.c tools/dag/dag_plus_opts.c tools/common/dnstap_decode.c tools/dag/dag_http.c tools/dag/dag_tls.c tools/dag/dag_send.c tools/dag/dag_xfr_scan.c
 # the PowerDNS-schema reader and the loader stream
 PDNS_DB_SRCS = src/db/dns_pdns_reader.c src/db/dns_presigned.c src/db/dns_db_stream.c
 
@@ -127,12 +127,12 @@ CTRL_SSL_LIBS != [ -z "$(CTRL_OPENSSL)" ] && echo "-lcrypto" || echo "$(CTRL_OPE
 
 # karidns-tls (0.8 A3): DNS over TLS in a process of its own.  The only program of the server that links libssl; karidns does not
 TLS_TARGET = karidns-tls
-TLS_LIB_SRCS = src/tls/tls_proxy.c src/tls/tls_conn.c src/tls/tls_ring.c src/tls/tls_ctx.c src/tls/tls_msg.c
+TLS_LIB_SRCS = src/tls/tls_proxy.c src/tls/tls_conn.c src/tls/tls_ring.c src/tls/tls_ctx.c src/tls/tls_msg.c src/tls/tls_share.c
 TLS_SRCS = src/tls/karidns_tls.c $(TLS_LIB_SRCS)
-TLS_HDRS = src/tls/tls_proxy.h src/tls/tls_conn.h src/tls/tls_ring.h src/tls/tls_ctx.h src/tls/tls_msg.h src/lib/dns_parent_watch.h
+TLS_HDRS = src/tls/tls_proxy.h src/tls/tls_conn.h src/tls/tls_ring.h src/tls/tls_ctx.h src/tls/tls_msg.h src/tls/tls_share.h src/lib/dns_parent_watch.h
 
 # dag を構成するモジュール (dag.c 以外)。fuzz / unit test / asan ビルドでも共有する
-DAG_MOD_SRCS = tools/common/dq_plat.c tools/common/dq_close.c tools/dag/dag_output_yaml.c tools/dag/dag_batch.c tools/dag/dag_plus_opts.c tools/dag/dag_axfr_client.c tools/dag/dag_trace.c tools/dag/dag_trace_common.c tools/dag/dag_iter.c tools/dag/dag_roothints.c tools/common/dag_idn.c tools/dag/dag_tsig_client.c tools/dag/dag_edns_client.c tools/dag/dag_transport.c tools/dag/dag_http.c tools/dag/dag_tls.c tools/dag/dag_send.c tools/dag/dag_replay.c tools/common/dnstap_decode.c tools/dag/dag_pcap_l4.c tools/dag/dag_tcp_reassembly.c
+DAG_MOD_SRCS = tools/common/dq_plat.c tools/common/dq_close.c tools/dag/dag_output_yaml.c tools/dag/dag_batch.c tools/dag/dag_plus_opts.c tools/dag/dag_axfr_client.c tools/dag/dag_xfr_scan.c tools/dag/dag_trace.c tools/dag/dag_trace_common.c tools/dag/dag_iter.c tools/dag/dag_roothints.c tools/common/dag_idn.c tools/dag/dag_tsig_client.c tools/dag/dag_edns_client.c tools/dag/dag_transport.c tools/dag/dag_http.c tools/dag/dag_tls.c tools/dag/dag_send.c tools/dag/dag_replay.c tools/common/dnstap_decode.c tools/dag/dag_pcap_l4.c tools/dag/dag_tcp_reassembly.c
 DAG_TARGET = dag
 DAG_SRCS = tools/dag/dag.c $(DAG_MOD_SRCS) $(DNS_LIB_SRCS)
 
@@ -263,6 +263,8 @@ FUZZ_DNSSEC_KEY_TARGET = tests/fuzz/fuzz_dnssec_key_text
 FUZZ_DNSSEC_KEY_SRCS = tests/fuzz/fuzz_dnssec_key_text.c src/lib/dns_dnssec_key.c src/lib/dns_dnssec_alg.c
 FUZZ_SIGNZONE_TARGET = tests/fuzz/fuzz_signzone
 FUZZ_SIGNZONE_SRCS = tests/fuzz/fuzz_signzone.c $(SIGNZONE_LIB_SRCS)
+FUZZ_KEY_FILE_TARGET = tests/fuzz/fuzz_key_file
+FUZZ_KEY_FILE_SRCS = tests/fuzz/fuzz_key_file.c $(SIGNZONE_LIB_SRCS)
 FUZZ_DNSSEC_VERIFY_TARGET = tests/fuzz/fuzz_dnssec_verify
 FUZZ_DNSSEC_VERIFY_SRCS = tests/fuzz/fuzz_dnssec_verify.c $(SIGNZONE_LIB_SRCS)
 FUZZ_ZONE_TEXT_TARGET = tests/fuzz/fuzz_zone_text
@@ -332,7 +334,7 @@ FUZZ_DAG_TCP_REASSEMBLY_SRCS = tests/fuzz/fuzz_dag_tcp_reassembly.c tools/dag/da
 .PHONY: distclean
 .PHONY: dnsqps_test fuzz_dnsqps_resp fuzz_dnsqps_args fuzz_dnsqps_msg fuzz_dnsqps_tcp
 .PHONY: dq_plat_test dnsherd_test fuzz_dnsherd_resp fuzz_dnsherd_msg fuzz_dnsherd_args
-.PHONY: set-version tapstat_test all clean run fuzz zone2kdb dbloader-check-drivers db_sqlite3_test db_pgsql_test fuzz_core fuzz_dnssec_key_text fuzz_signzone fuzz_dnssec_verify fuzz_query_engine fuzz_zone_image fuzz_zone_image_validate fuzz_xfr_packet fuzz_dynamic_update fuzz_db_stream fuzz_db_image_frames fuzz_pdns_content fuzz_pdns_metadata fuzz_db_checkline fuzz_json_escape fuzz_zone_text fuzz_zone_changes fuzz_db_logline fuzz_plugin_msg fuzz_nsec3_rebuild fuzz_pdns_catalog fuzz_alias_response fuzz_forward_response fuzz_xfr_state fuzz_ipc_frame fuzz_tls_frames_backend fuzz_tls_frames_proxy fuzz_ip_text fuzz_ctl_wire fuzz_ctl_hs fuzz_ctl_data fuzz_ctrl_admin fuzz_ctrl_state fuzz_ctrl_json fuzz_ctl_txrec clean-fuzz asan tsan fuzz_tsig fuzz_dag fuzz_tsig_verify tools response_cache_test \ fuzz_karictl_report
+.PHONY: set-version tapstat_test all clean run fuzz zone2kdb dbloader-check-drivers db_sqlite3_test db_pgsql_test fuzz_core fuzz_dnssec_key_text fuzz_signzone fuzz_key_file fuzz_dnssec_verify fuzz_query_engine fuzz_zone_image fuzz_zone_image_validate fuzz_xfr_packet fuzz_dynamic_update fuzz_db_stream fuzz_db_image_frames fuzz_pdns_content fuzz_pdns_metadata fuzz_db_checkline fuzz_json_escape fuzz_zone_text fuzz_zone_changes fuzz_db_logline fuzz_plugin_msg fuzz_nsec3_rebuild fuzz_pdns_catalog fuzz_alias_response fuzz_forward_response fuzz_xfr_state fuzz_ipc_frame fuzz_tls_frames_backend fuzz_tls_frames_proxy fuzz_ip_text fuzz_ctl_wire fuzz_ctl_hs fuzz_ctl_data fuzz_ctrl_admin fuzz_ctrl_state fuzz_ctrl_json fuzz_ctl_txrec clean-fuzz asan tsan fuzz_tsig fuzz_dag fuzz_tsig_verify tools response_cache_test \ fuzz_karictl_report
 	fuzz_dag_hash fuzz_dag_iter_classify fuzz_dag_chunked_http fuzz_dag_rdata_yaml fuzz_dag_axfr_stream fuzz_dag_cli_args fuzz_dag_batch_file \
 	fuzz_dag_replay_pcap_reader fuzz_dag_replay_diff fuzz_dag_tcp_reassembly \
 	fuzz_dag_all fuzz_dag_test fuzz_karidns fuzz_karidns_test fuzz_all fuzz_test \
@@ -441,7 +443,8 @@ $(ALL_C:.c=.o) $(ALL_C:.c=.uta.o) $(ALL_C:.c=.utn.o) $(ALL_C:.c=.fz.o) $(ALL_C:.
 tools/dag/dag.o: tools/dag/dag.c tools/dag/dag_internal.h tools/dag/dag_tls.h tools/dag/dag_plus_opts.h tools/dag/dag_output_yaml.h tools/dag/dag_batch.h tools/dag/dag_axfr_client.h tools/dag/dag_trace.h tools/dag/dag_iter.h tools/dag/dag_tsig_client.h tools/dag/dag_edns_client.h tools/dag/dag_transport.h
 tools/dag/dag_output_yaml.o: tools/dag/dag_output_yaml.c tools/dag/dag_output_yaml.h tools/dag/dag_internal.h
 tools/dag/dag_batch.o: tools/dag/dag_batch.c tools/dag/dag_batch.h tools/dag/dag_internal.h tools/dag/dag_plus_opts.h
-tools/dag/dag_axfr_client.o: tools/dag/dag_axfr_client.c tools/dag/dag_axfr_client.h tools/dag/dag_internal.h
+tools/dag/dag_axfr_client.o: tools/dag/dag_axfr_client.c tools/dag/dag_axfr_client.h tools/dag/dag_internal.h tools/dag/dag_xfr_scan.h
+tools/dag/dag_xfr_scan.o: tools/dag/dag_xfr_scan.c tools/dag/dag_xfr_scan.h
 tools/dag/dag_trace.o: tools/dag/dag_trace.c tools/dag/dag_trace.h tools/dag/dag_trace_common.h tools/dag/dag_internal.h tools/dag/dag_output_yaml.h tools/dag/dag_axfr_client.h
 tools/dag/dag_trace_common.o: tools/dag/dag_trace_common.c tools/dag/dag_trace_common.h tools/dag/dag_internal.h
 tools/dag/dag_iter.o: tools/dag/dag_iter.c tools/dag/dag_iter.h tools/dag/dag_roothints.h tools/dag/dag_trace_common.h tools/dag/dag_internal.h tools/dag/dag_output_yaml.h tools/dag/dag_axfr_client.h
@@ -456,7 +459,7 @@ tools/dag/dag_tcp_reassembly.o: tools/dag/dag_tcp_reassembly.c tools/dag/dag_tcp
 tools/dag/dag_tls.o: tools/dag/dag_tls.c tools/dag/dag_tls.h tools/dag/dag_internal.h tools/common/dq_close.h tools/common/dq_plat.h
 tools/dag/dag_send.o: tools/dag/dag_send.c tools/dag/dag_send.h tools/dag/dag_internal.h
 tools/dag/dag_http.o: tools/dag/dag_http.c tools/dag/dag_http.h tools/dag/dag_internal.h
-tools/dag/dag_replay.o: tools/dag/dag_replay.c tools/dag/dag_replay.h tools/dag/dag_plus_opts.h tools/dag/dag_pcap_l4.h tools/dag/dag_tcp_reassembly.h tools/dag/dag_http.h tools/dag/dag_tls.h tools/dag/dag_send.h
+tools/dag/dag_replay.o: tools/dag/dag_replay.c tools/dag/dag_replay.h tools/dag/dag_plus_opts.h tools/dag/dag_pcap_l4.h tools/dag/dag_tcp_reassembly.h tools/dag/dag_http.h tools/dag/dag_tls.h tools/dag/dag_send.h tools/dag/dag_xfr_scan.h
 
 # 0.6.2: the quiet syslog() of the unit tests (tests/test_syslog_quiet.c): their error paths do not fill the system log
 TEST_SYSLOG_QUIET = tests/test_syslog_quiet.c
@@ -507,7 +510,7 @@ TEST_COV_SWEEP_NET_SRCS = tests/test_coverage_sweep_net.c $(DAG_MOD_SRCS) $(DAG_
 TEST_COV_SWEEP_TOOLS_SRCS = tests/test_coverage_sweep_tools.c tests/test_coverage_sweep_karictl_main.c tools/admin/karictl_report.c tools/admin/karictl_remote.c $(CONF_ZFIRST_SRCS) $(CHECK_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_COV_SWEEP_DAG_SRCS = tests/test_coverage_sweep_dag.c $(DAG_MOD_SRCS) $(DAG_TEST_LIB_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_DAGREASM_SRCS = tests/test_dag_reassembly.c tools/dag/dag_pcap_l4.c tools/dag/dag_tcp_reassembly.c $(TEST_SYSLOG_QUIET)
-TEST_DAG_TOOLS_SRCS = tests/test_dag_tools.c tools/common/dq_plat.c tools/common/dq_close.c tools/dag/dag_tcp_reassembly.c tools/dag/dag_pcap_l4.c tools/dag/dag_tsig_client.c tools/dag/dag_replay.c tools/dag/dag_plus_opts.c tools/common/dnstap_decode.c tools/dag/dag_transport.c tools/dag/dag_http.c tools/dag/dag_tls.c tools/dag/dag_send.c src/lib/dns_zone_parser.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_tinydns_parser.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c $(WIRE_SRCS) src/lib/dns_utils.c src/lib/dns_log_front.c $(TEST_SYSLOG_QUIET)
+TEST_DAG_TOOLS_SRCS = tests/test_dag_tools.c tools/common/dq_plat.c tools/common/dq_close.c tools/dag/dag_tcp_reassembly.c tools/dag/dag_pcap_l4.c tools/dag/dag_tsig_client.c tools/dag/dag_replay.c tools/dag/dag_plus_opts.c tools/common/dnstap_decode.c tools/dag/dag_transport.c tools/dag/dag_http.c tools/dag/dag_tls.c tools/dag/dag_send.c tools/dag/dag_xfr_scan.c src/lib/dns_zone_parser.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_tinydns_parser.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c $(WIRE_SRCS) src/lib/dns_utils.c src/lib/dns_log_front.c $(TEST_SYSLOG_QUIET)
 TEST_SERVER_CORE_SRCS = tests/test_server_core.c src/server/core/dns_server_core.c $(SERVER_STATE_SRCS) $(ENGINE_SNAPSHOT_SRCS) $(TEST_SYSLOG_QUIET)
 
 FI_WRAP_LDFLAGS  = -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=strdup -Wl,--wrap=strndup -Wl,--wrap=posix_memalign
@@ -1026,10 +1029,10 @@ test_tls_bell-tsan: $(TEST_TLS_BELL_SRCS)
 
 # 0.8 A3: karidns-tls with real TLS clients; the Backend is a thread with the real code of its side of the link
 TEST_TLS_PROXY_SRCS = tests/test_tls_proxy.c $(TLS_SRCS) src/server/core/dns_tls_conn.c src/lib/dns_log_front.c
-test_tls_proxy: $(TEST_TLS_PROXY_SRCS) $(TLS_HDRS) tests/tls_test_certs.h
+test_tls_proxy: $(TEST_TLS_PROXY_SRCS) $(TLS_HDRS) tests/tls_test_certs.h tests/test_fork.h
 	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_TLS_PROXY_SRCS) -o $@ $(LDFLAGS) -lssl -lcrypto -lpthread
 
-test_tls_proxy-tsan: $(TEST_TLS_PROXY_SRCS) $(TLS_HDRS) tests/tls_test_certs.h
+test_tls_proxy-tsan: $(TEST_TLS_PROXY_SRCS) $(TLS_HDRS) tests/tls_test_certs.h tests/test_fork.h
 	$(CC_DEPS) $(TSAN_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_TLS_PROXY_SRCS) -o $@ $(LDFLAGS) $(TSAN_LDFLAGS) -lssl -lcrypto -lpthread
 
 # 0.8 A3: the thread kd-tls of the Backend with the query engine; the test plays the manager, karidns-tls, the ingest thread and the asynchronous threads
@@ -2220,7 +2223,12 @@ INST_VARDB = vardir:-:$(VARDB)
 INST_SERVER = $(INST_VARDB) $(BINMODE):karidns:$(SBINDIR)/karidns $(BINMODE):karidns-tls:$(LIBEXECDIR)/karidns-tls $(BINMODE):karictl:$(BINDIR)/karictl $(BINMODE):karicheck:$(BINDIR)/karicheck \
 	$(BINMODE):karidns-signzone:$(BINDIR)/karidns-signzone $(BINMODE):karidns-tapstat:$(BINDIR)/karidns-tapstat $(BINMODE):packaging/freebsd/rc.d/karidns:$(RCDIR)/karidns \
 	0644:karidns.conf.sample:$(SYSCONFDIR)/karidns/karidns.conf.sample 0644:karictl.conf.sample:$(SYSCONFDIR)/karidns/karictl.conf.sample \
-	0644:packaging/freebsd/zones/example.test.zone.sample:$(SYSCONFDIR)/karidns/zones/example.test.zone.sample
+	0644:packaging/freebsd/zones/example.test.zone.sample:$(SYSCONFDIR)/karidns/zones/example.test.zone.sample $(INST_MONITORING)
+# the scripts and configurations of docs/monitoring.md (0.8 B6)
+INST_MONITORING = $(BINMODE):contrib/monitoring/karidns-probe.sh:$(DATADIR)/monitoring/karidns-probe.sh $(BINMODE):contrib/monitoring/karidns-alert.sh:$(DATADIR)/monitoring/karidns-alert.sh \
+	$(BINMODE):contrib/monitoring/karidns-textfile.sh:$(DATADIR)/monitoring/karidns-textfile.sh 0444:contrib/monitoring/karidns-syslog.conf:$(DATADIR)/monitoring/karidns-syslog.conf \
+	0444:contrib/monitoring/karidns-rules.yml:$(DATADIR)/monitoring/karidns-rules.yml 0444:contrib/monitoring/fluent-bit.conf:$(DATADIR)/monitoring/fluent-bit.conf \
+	0444:contrib/monitoring/fluent-bit-parsers.conf:$(DATADIR)/monitoring/fluent-bit-parsers.conf
 # the remote control channel (0.8 B1): a package of its own, not a part of `make install`
 INST_CTRL = $(BINMODE):karidns-ctrl:$(BINDIR)/karidns-ctrl $(BINMODE):karidns-ctrl-tx:$(LIBEXECDIR)/karidns-ctrl-tx
 INST_DAG = $(BINMODE):dag:$(BINDIR)/dag $(BINMODE):dnsqps:$(BINDIR)/dnsqps $(BINMODE):dnsherd:$(BINDIR)/dnsherd
@@ -2256,7 +2264,7 @@ INST_MAN_DB = man:man/karidns-dbloader.8:$(MANDIR)/man8/karidns-dbloader.8 man:m
 INST_MAN_CTRL = man:man/karidns-ctrl.8:$(MANDIR)/man8/karidns-ctrl.8
 INST_MAN_SIGNER = man:man/karidns-signer.8:$(MANDIR)/man8/karidns-signer.8
 INST_MAN_WEBADMIN = man:man/karidns-webadmin.8:$(MANDIR)/man8/karidns-webadmin.8
-INST_DOCS_SERVER = 0444:docs/karidns.md:$(DOCDIR)/karidns.md 0444:docs/karictl.md:$(DOCDIR)/karictl.md 0444:docs/karicheck.md:$(DOCDIR)/karicheck.md 0444:docs/errors.md:$(DOCDIR)/errors.md \
+INST_DOCS_SERVER = 0444:docs/karidns.md:$(DOCDIR)/karidns.md 0444:docs/karictl.md:$(DOCDIR)/karictl.md 0444:docs/karicheck.md:$(DOCDIR)/karicheck.md 0444:docs/errors.md:$(DOCDIR)/errors.md 0444:docs/monitoring.md:$(DOCDIR)/monitoring.md \
 	0444:docs/karidns-signzone.md:$(DOCDIR)/karidns-signzone.md 0444:docs/karidns-tapstat.md:$(DOCDIR)/karidns-tapstat.md
 INST_DOCS_DAG = 0444:docs/dag.md:$(DOCDIR)/dag.md 0444:docs/dag_replay.md:$(DOCDIR)/dag_replay.md 0444:docs/dnsqps.md:$(DOCDIR)/dnsqps.md 0444:docs/dnsherd.md:$(DOCDIR)/dnsherd.md
 INST_DOCS_DB = 0444:docs/karidns-dbloader.md:$(DOCDIR)/karidns-dbloader.md 0444:docs/karidns-zone.md:$(DOCDIR)/karidns-zone.md
@@ -2477,6 +2485,10 @@ fuzz_signzone: $(FUZZ_SIGNZONE_TARGET)
 $(FUZZ_SIGNZONE_TARGET): $(FUZZ_SIGNZONE_SRCS:.c=.fz.o)
 	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_SIGNZONE_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto
 
+fuzz_key_file: $(FUZZ_KEY_FILE_TARGET)
+$(FUZZ_KEY_FILE_TARGET): $(FUZZ_KEY_FILE_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_KEY_FILE_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto
+
 fuzz_dnssec_verify: $(FUZZ_DNSSEC_VERIFY_TARGET)
 $(FUZZ_DNSSEC_VERIFY_TARGET): $(FUZZ_DNSSEC_VERIFY_SRCS:.c=.fz.o)
 	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_DNSSEC_VERIFY_SRCS:.c=.fz.o) $(LDFLAGS) -lcrypto
@@ -2655,7 +2667,7 @@ fuzz_karictl_report: $(FUZZ_KARICTL_REPORT_TARGET)
 $(FUZZ_KARICTL_REPORT_TARGET): $(FUZZ_KARICTL_REPORT_SRCS:.c=.fz.o)
 	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_KARICTL_REPORT_SRCS:.c=.fz.o) $(LDFLAGS)
 
-fuzz_karidns: fuzz fuzz_core fuzz_signzone fuzz_dnssec_verify fuzz_zone fuzz_zone_image fuzz_zone_image_validate fuzz_conf fuzz_tsig fuzz_tsig_verify fuzz_query_engine fuzz_xfr_packet fuzz_dynamic_update fuzz_db_stream fuzz_db_image_frames fuzz_pdns_content fuzz_pdns_metadata fuzz_db_checkline fuzz_json_escape fuzz_zone_text fuzz_zone_changes fuzz_db_logline fuzz_plugin_msg fuzz_nsec3_rebuild fuzz_pdns_catalog fuzz_alias_response fuzz_forward_response fuzz_xfr_state fuzz_ipc_frame fuzz_tls_frames_backend fuzz_tls_frames_proxy fuzz_ip_text fuzz_dnssec_key_text fuzz_ctl_wire fuzz_ctl_hs fuzz_ctl_data fuzz_karictl_report fuzz_ctl_txrec fuzz_ctrl_json fuzz_ctrl_state fuzz_ctrl_admin
+fuzz_karidns: fuzz fuzz_core fuzz_signzone fuzz_key_file fuzz_dnssec_verify fuzz_zone fuzz_zone_image fuzz_zone_image_validate fuzz_conf fuzz_tsig fuzz_tsig_verify fuzz_query_engine fuzz_xfr_packet fuzz_dynamic_update fuzz_db_stream fuzz_db_image_frames fuzz_pdns_content fuzz_pdns_metadata fuzz_db_checkline fuzz_json_escape fuzz_zone_text fuzz_zone_changes fuzz_db_logline fuzz_plugin_msg fuzz_nsec3_rebuild fuzz_pdns_catalog fuzz_alias_response fuzz_forward_response fuzz_xfr_state fuzz_ipc_frame fuzz_tls_frames_backend fuzz_tls_frames_proxy fuzz_ip_text fuzz_dnssec_key_text fuzz_ctl_wire fuzz_ctl_hs fuzz_ctl_data fuzz_karictl_report fuzz_ctl_txrec fuzz_ctrl_json fuzz_ctrl_state fuzz_ctrl_admin
 
 fuzz_karidns_test: fuzz_karidns
 	@sh tests/run_fuzz_smoke_test.sh karidns
@@ -2675,7 +2687,7 @@ clean-fuzz:
 	rm -f *.fz.o tests/fuzz/*.fz.o tools/*.fz.o tools/*/*.fz.o src/*/*.fz.o src/*/*/*.fz.o
 	rm -f $(FUZZ_CTL_WIRE_TARGET) $(FUZZ_CTL_HS_TARGET) $(FUZZ_CTL_DATA_TARGET) $(FUZZ_CTRL_ADMIN_TARGET) $(FUZZ_CTRL_STATE_TARGET) $(FUZZ_CTRL_JSON_TARGET) $(FUZZ_CTL_TXREC_TARGET)
 	rm -f $(FUZZ_XFR_STATE_TARGET) $(FUZZ_IPC_FRAME_TARGET) $(FUZZ_TLS_BACKEND_TARGET) $(FUZZ_TLS_PROXY_TARGET) $(FUZZ_IP_TEXT_TARGET) $(FUZZ_ALIAS_RESPONSE_TARGET) $(FUZZ_FORWARD_RESPONSE_TARGET) $(FUZZ_KARICTL_REPORT_TARGET)
-	rm -f $(FUZZ_TARGET) $(FUZZ_DNSSEC_KEY_TARGET) $(FUZZ_SIGNZONE_TARGET) $(FUZZ_DNSSEC_VERIFY_TARGET) $(FUZZ_CORE_TARGET) $(FUZZ_ZONE_TARGET) $(FUZZ_ZONE_IMAGE_TARGET) $(FUZZ_ZONE_IMAGE_VALIDATE_TARGET) tests/fuzz/generate_zone_image_corpus $(FUZZ_CONF_TARGET) $(FUZZ_JSON_ESCAPE_TARGET) $(FUZZ_ZONE_TEXT_TARGET) $(FUZZ_ZONE_CHANGES_TARGET) $(FUZZ_TSIG_TARGET) $(FUZZ_DAG_TARGET) $(FUZZ_TSIG_VERIFY_TARGET) $(FUZZ_DB_STREAM_TARGET) $(FUZZ_PDNS_CONTENT_TARGET) $(FUZZ_PDNS_METADATA_TARGET) $(FUZZ_DB_CHECKLINE_TARGET)
+	rm -f $(FUZZ_TARGET) $(FUZZ_DNSSEC_KEY_TARGET) $(FUZZ_SIGNZONE_TARGET) $(FUZZ_KEY_FILE_TARGET) $(FUZZ_DNSSEC_VERIFY_TARGET) $(FUZZ_CORE_TARGET) $(FUZZ_ZONE_TARGET) $(FUZZ_ZONE_IMAGE_TARGET) $(FUZZ_ZONE_IMAGE_VALIDATE_TARGET) tests/fuzz/generate_zone_image_corpus $(FUZZ_CONF_TARGET) $(FUZZ_JSON_ESCAPE_TARGET) $(FUZZ_ZONE_TEXT_TARGET) $(FUZZ_ZONE_CHANGES_TARGET) $(FUZZ_TSIG_TARGET) $(FUZZ_DAG_TARGET) $(FUZZ_TSIG_VERIFY_TARGET) $(FUZZ_DB_STREAM_TARGET) $(FUZZ_PDNS_CONTENT_TARGET) $(FUZZ_PDNS_METADATA_TARGET) $(FUZZ_DB_CHECKLINE_TARGET)
 	rm -f $(FUZZ_DAG_HASH_TARGET) $(FUZZ_DAG_CHUNKED_HTTP_TARGET) $(FUZZ_DAG_RDATA_YAML_TARGET) $(FUZZ_DAG_AXFR_STREAM_TARGET) $(FUZZ_DAG_CLI_ARGS_TARGET) $(FUZZ_DAG_BATCH_FILE_TARGET)
 	rm -f $(FUZZ_DAG_REPLAY_PCAP_READER_TARGET) $(FUZZ_DAG_REPLAY_DIFF_TARGET) $(FUZZ_DAG_TCP_REASSEMBLY_TARGET) $(FUZZ_DAG_ITER_TARGET) $(FUZZ_TAPSTAT_TARGET)
 	rm -f $(FUZZ_QUERY_ENGINE_TARGET) $(FUZZ_XFR_PACKET_TARGET) $(FUZZ_DB_IMAGE_FRAMES_TARGET) $(FUZZ_NSEC3_REBUILD_TARGET) $(FUZZ_PDNS_CATALOG_TARGET) $(FUZZ_DB_LOGLINE_TARGET) $(FUZZ_PLUGIN_MSG_TARGET) $(FUZZ_DYNAMIC_UPDATE_TARGET)

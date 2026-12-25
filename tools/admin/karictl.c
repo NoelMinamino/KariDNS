@@ -922,6 +922,8 @@ static void prom_tls(const ipc_ctr_t *c, int n) {
         { "refused", "karidns_tls_refused_total", "counter", "DNS-over-TLS connections closed at accept: tls-clients were open, or karidns-tls did not run." },
         { "handshakes", "karidns_tls_handshakes_total", "counter", "TLS handshakes completed." },
         { "handshake_errors", "karidns_tls_handshake_errors_total", "counter", "TLS handshakes that failed or were not finished in time." },
+        { "handshakes_delayed", "karidns_tls_handshakes_delayed_total", "counter", "DNS-over-TLS connections whose handshake had to wait: the handshakes used all of tls-handshake-share." },
+        { "handshake_cpu_ms", "karidns_tls_handshake_cpu_milliseconds_total", "counter", "CPU time that karidns-tls used for handshakes." },
         { "reloads", "karidns_tls_certificate_loads_total", "counter", "Certificates loaded, at the start and at reloads." },
         { "reload_errors", "karidns_tls_certificate_load_errors_total", "counter", "Certificates refused (unreadable, damaged, or not of the key); the one before stays in use." },
         { "listeners_down", "karidns_tls_listeners_without_certificate", "gauge", "DNS-over-TLS listeners that have no usable certificate and close every connection." },

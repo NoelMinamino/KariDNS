@@ -143,11 +143,11 @@ export function createFleet({ api, store, timers, interval = 15 }) {
       const finish = () => { if (!over) { over = true; stop.abort(); on.end(); } };
       const poll = async () => {
         try {
-          const doc = await api.post('/fleet/status', { sealed }, { quiet: true });
+          const doc = await api.post('/fleet/status', { sealed });
           if (!signal.aborted) on.status(doc);
         } catch (e) {
           if (signal.aborted) return;
-          if (e.status === 401) { finish(); return; }
+          if (e.status === 401 || e.otherPrincipal) { finish(); return; }
           on.problem(e);
         }
         // (now and then the stream again: it may have ended with a restart of the service, or because too many were open)
@@ -163,7 +163,7 @@ export function createFleet({ api, store, timers, interval = 15 }) {
               if (signal.aborted) return;
               if (name === 'status') on.status(data);
               else if (name === 'problem') on.problem(new ApiProblem({ status: 0, ...data }));
-              else if (name === 'end' && data.code === 'unauthenticated') finish();
+              // (`end`: the session this stream was opened with is over.  Another tab may have made a new one: the question below tells)
             });
           }
         } catch { /* no stream: asked again below */ }
