@@ -994,7 +994,10 @@ active at once; that is a double-signature rollover, also valid, but not this
 one: there the old key stays active until the largest TTL of the zone, that of
 the DNSKEY RRset included, has passed.\fR
 .IP 2. 4
-Wait at least the DNSKEY TTL plus the propagation delay.
+Wait at least the DNSKEY TTL plus the propagation delay, counted from the time
+the zone was signed with the new key (the first \fBsigned_at\fR in
+\fBkaridns_signer_state\fR after the \fBINSERT\fR), not from the \fBINSERT\fR:
+the signer may have been stopped.
 .IP 3. 4
 Switch: \fBUPDATE cryptokeys SET active = true WHERE id = <new>; UPDATE
 cryptokeys SET active = false WHERE id = <old>;\fR. The zone is signed again:
@@ -1021,7 +1024,11 @@ a KSK).
 File a request \fBadd\fR with \fBkey_type\fR \fBksk\fR (or insert a key with
 flags 257). The new KSK is active and published; both KSKs sign the DNSKEY
 RRset. (When the old key is a CSK, both keys sign the whole zone until the old
-one is retired, a double signature.)
+one is retired, a double signature. Before step 4, wait also the longer of the
+DNSKEY TTL and the largest TTL of the zone, plus the propagation delay, counted
+from the time the zone was signed with both keys: a cache that has the DNSKEY
+RRset without the new key cannot validate a name that only the new key has
+signed.)
 .IP 2. 4
 Compute the DS of the new key (\fBdag @server example.test DNSKEY +short\fR,
 then \fBkaridns\-signzone dsfromkey \-f <file> example.test\fR, or from the

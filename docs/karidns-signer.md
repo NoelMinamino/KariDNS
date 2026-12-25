@@ -251,7 +251,7 @@ The signer does not roll keys by itself; it follows the columns `active` and `pu
 **ZSK, pre-publish (RFC 7583 section 4).** The new key is published before it signs.
 
 1. Make a key with `karidns-signzone keygen -a 13 --stdout example.test` (a ZSK; flags 256; the key text on standard output, no file). Insert it **published, not active**: `INSERT INTO cryptokeys (domain_id, flags, active, published, content) VALUES (<id>, 256, false, true, '<the key text>');`. A BIND key file is turned into that text by `karidns-signzone key import K<zone>.+013+<tag>.private K<zone>.+013+<tag>.key`. The insert is in the change log, the signer signs the zone again (the DNSKEY RRset now has the new key and is signed). *A request of kind `add` makes a key that is active at once; that is a double-signature rollover, also valid, but not this one: there the old key stays active until the largest TTL of the zone, that of the DNSKEY RRset included, has passed.*
-2. Wait at least the DNSKEY TTL plus the propagation delay.
+2. Wait at least the DNSKEY TTL plus the propagation delay, counted from the time the zone was signed with the new key (the first `signed_at` in `karidns_signer_state` after the `INSERT`), not from the `INSERT`: the signer may have been stopped.
 3. Switch: `UPDATE cryptokeys SET active = true WHERE id = <new>; UPDATE cryptokeys SET active = false WHERE id = <old>;`. The zone is signed again: the new key signs every RRset at once, and the signatures of the old key stay next to them until they are due (every RRset but the SOA carries both for now; an RRset that changes later is signed by the new key only). The old key stays published.
 4. Wait the largest TTL of the zone plus the propagation delay, so that every cache has seen the new signatures.
 5. Retire: `DELETE FROM cryptokeys WHERE id = <old>;`. The signer drops the old DNSKEY RR and the signatures of the old key (`-R`) and nothing else changes.
@@ -260,7 +260,7 @@ Every step makes the signer sign the zone again (a few hundred milliseconds for 
 
 **KSK, double-DS (RFC 7583 section 4).** With a CSK the same applies (a CSK is a KSK).
 
-1. File a request `add` with `key_type` `ksk` (or insert a key with flags 257). The new KSK is active and published; both KSKs sign the DNSKEY RRset. (When the old key is a CSK, both keys sign the whole zone until the old one is retired, a double signature.)
+1. File a request `add` with `key_type` `ksk` (or insert a key with flags 257). The new KSK is active and published; both KSKs sign the DNSKEY RRset. (When the old key is a CSK, both keys sign the whole zone until the old one is retired, a double signature. Before step 4, wait also the longer of the DNSKEY TTL and the largest TTL of the zone, plus the propagation delay, counted from the time the zone was signed with both keys: a cache that has the DNSKEY RRset without the new key cannot validate a name that only the new key has signed.)
 2. Compute the DS of the new key (`dag @server example.test DNSKEY +short`, then `karidns-signzone dsfromkey -f <file> example.test`, or from the `.key` text; the WebAdmin's DNSSEC page shows it) and add it at the parent. Wait until the parent serves it and its TTL has passed.
 3. Remove the old DS at the parent. Wait the DS TTL and the propagation delay.
 4. Stop signing with the old key: `UPDATE cryptokeys SET active = false WHERE id = <old>`; wait the DNSKEY TTL; `DELETE FROM cryptokeys WHERE id = <old>`.
