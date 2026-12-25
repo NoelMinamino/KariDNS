@@ -175,6 +175,23 @@ perl -e 'print "Note: ", "x" x 3000, "\n"' >> kgp/$ps.private; chmod 640 kgp/$ps
 (trap '' XFSZ; ulimit -f 1; "$SZ" keygen -K kgp -S $ps example.com > kg6 2>&1); echo $? > kg6.rc
 expect "keygen -S: the key before cannot be written" 1 kg6 "failed to update predecessor Kexample"
 cmp -s kgp.before kgp/$ps.private && pass "keygen -S: its private file is as it was" || fail "keygen -S: the private file of the key before is damaged ($(wc -c < kgp/$ps.private | tr -d ' ') of $(wc -c < kgp.before | tr -d ' ') octets)"
+[ "$(ls kgp | wc -l | tr -d ' ')" = 2 ] && pass "keygen -S: the new key is taken away again" || fail "keygen -S: a key that the key before does not name is left: $(ls kgp | tr '\n' ' ')"
+# a .private whose .key cannot be written goes too (the zone name makes the .key file longer than 512 octets), and a zone name so long that no suffix fits behind the name of the file
+long=$(perl -e 'print join(".", ("a" x 63) x 3, "b" x 37)'); mkdir kgl
+(trap '' XFSZ; ulimit -f 1; "$SZ" keygen -a 15 -K kgl $long > kg8 2>&1); echo $? > kg8.rc
+[ "$(cat kg8.rc)" = 1 ] && [ -z "$(ls kgl)" ] && pass "keygen: no .private is left when the .key file cannot be written" || fail "keygen: status $(cat kg8.rc), left: $(ls kgl)"
+pl=$("$SZ" keygen -a 15 -K kgl -A now -I +60d -D +90d $long 2>/dev/null)
+run kg9 "$SZ" keygen -K kgl -S $pl; expect "keygen -S: a zone name of 229 octets" 0 kg9 '^Ka'
+[ "$(ls -A kgl | wc -l | tr -d ' ')" = 4 ] && grep -q '^Successor: ' kgl/$pl.private && pass "keygen -S: the key before with a long name is updated" || fail "keygen -S: $(ls -A kgl)"
+# the key before is another user's, and the group may write it: the file goes to the user who runs keygen (as BIND does), the group and the mode stay
+if [ "$(id -u)" = 0 ] && id nobody >/dev/null 2>&1; then
+    kgo=$(mktemp -d /tmp/kz_owner.XXXXXX); po=$("$SZ" keygen -a 15 -K $kgo -A now -I +60d -D +90d example.com 2>/dev/null); chown nobody $kgo; chgrp $(id -gn nobody) $kgo/*; chmod 660 $kgo/$po.private
+    if su -m nobody -c "test -x '$SZ' && cd $kgo" 2>/dev/null; then
+        su -m nobody -c "cd $kgo && '$SZ' keygen -K . -S $po" > kg10 2>&1; echo $? > kg10.rc; expect "keygen -S: the key before is another user's" 0 kg10 "it is now that of the user who runs"
+        ls -l $kgo/$po.private | grep -q "^-rw-rw----.* nobody " && grep -q '^Successor: ' $kgo/$po.private && pass "keygen -S: the group and the mode stay" || fail "keygen -S: $(ls -l $kgo)"
+    else echo "  SKIP: the user nobody cannot run $SZ"; fi
+    rm -rf $kgo
+fi
 ln -s $ps.private kgp/link.private; cp kgp/$ps.key kgp/link.key
 run kg7 "$SZ" keygen -K kgp -S link example.com; expect "keygen -S: the key before named by a symbolic link" 0 kg7 '^Kexample\.com\.\+015\+'
 [ -h kgp/link.private ] && grep -q '^Successor: ' kgp/$ps.private && [ "$(ls -l kgp/$ps.private | cut -c1-10)" = -rw-r----- ] && pass "keygen -S: the file is replaced, its mode and the link stay" || fail "keygen -S: $(ls -l kgp)"

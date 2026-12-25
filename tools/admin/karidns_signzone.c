@@ -641,17 +641,27 @@ static int write_file_new(const char *path, const char *data, size_t len, mode_t
 }
 
 /* The contents of a file that is there, replaced whole or not at all: a new file beside it, flushed, renamed over it (a full disk or a crash leaves the old one).  Mode, owner and
- * group stay; what a symbolic link names is replaced, not the link.  -1 with errno */
+ * group stay; what a symbolic link names is replaced, not the link.  A file of another user that this one may write becomes this user's (only root can give a file away; BIND 9.20
+ * does the same), and when the group cannot stay either, only its owner may read it.  -1 with errno */
 static int replace_file(const char *path, const char *data, size_t len) {
-    char *real = realpath(path, NULL), *tmp = real ? malloc(strlen(real) + 8) : NULL;
+    static const char tname[] = ".kzkey-XXXXXX";                           /* (a name of its own: that of the file and a suffix can be too long) */
+    char *real = realpath(path, NULL), *tmp = real ? malloc(strlen(real) + sizeof(tname)) : NULL;
+    mode_t mode;
     struct stat old, sb;
     int fd = -1, e;
     if (!tmp || stat(real, &old) != 0) goto fail;
-    sprintf(tmp, "%s.XXXXXX", real);
+    if (access(real, W_OK) != 0) goto fail;                                /* (rename() does not ask for it) */
+    strcpy(tmp, real);
+    strcpy(strrchr(tmp, '/') + 1, tname);
     if ((fd = mkstemp(tmp)) < 0) goto fail;                                /* (mode 0600) */
     if (fstat(fd, &sb) != 0) goto fail_tmp;
-    if ((sb.st_uid != old.st_uid || sb.st_gid != old.st_gid) && fchown(fd, old.st_uid, old.st_gid) != 0) goto fail_tmp;
-    if (fchmod(fd, old.st_mode & 07777) != 0) goto fail_tmp;
+    mode = old.st_mode & 07777;
+    if ((sb.st_uid != old.st_uid || sb.st_gid != old.st_gid) && fchown(fd, old.st_uid, old.st_gid) != 0) {
+        if (errno != EPERM) goto fail_tmp;
+        if (sb.st_gid != old.st_gid && fchown(fd, (uid_t)-1, old.st_gid) != 0) mode &= S_IRUSR | S_IWUSR;
+        warnf("%s: the file was another user's, it is now that of the user who runs %s", path, g_prog);
+    }
+    if (fchmod(fd, mode) != 0) goto fail_tmp;
     for (size_t off = 0; off < len;) {
         ssize_t w = write(fd, data + off, len - off);
         if (w < 0 && errno == EINTR) continue;
@@ -719,7 +729,14 @@ static void key_private_text(char *out, size_t cap, const char *base, size_t bl,
     out[o] = '\0';
 }
 
-/* K<zone>+aaa+ttttt.key and .private in dir; the stem is returned in stem */
+/* a file of a new key that is not to stay: the key could not be finished */
+static void remove_key_file(const char *dir, const char *stem, const char *suffix) {
+    char path[2048];
+    snprintf(path, sizeof(path), "%s/%s%s", dir, stem, suffix);
+    (void)unlink(path);
+}
+
+/* K<zone>+aaa+ttttt.key and .private in dir, both or none; the stem is returned in stem */
 static void write_bind_files(const char *dir, const char *zone, const dns_dnssec_key_t *k, unsigned flags, const char *text, size_t tlen, char *stem, size_t stemcap, bool have_ttl, uint32_t ttl,
                              const ktimes_t *tm, bool oldstyle, int pred, int succ) {
     uint8_t rd[DNSSEC_DNSKEY_RDATA_MAX];
@@ -762,7 +779,11 @@ static void write_bind_files(const char *dir, const char *zone, const dns_dnssec
     OPENSSL_cleanse(ptext, tlen + 1024);
     free(ptext);
     snprintf(path, sizeof(path), "%s/%s.key", dir, stem);
-    if (write_file_new(path, keytext, o, 0644) < 0) die("%s: %s", path, strerror(errno));
+    if (write_file_new(path, keytext, o, 0644) < 0) {
+        int e = errno;
+        remove_key_file(dir, stem, ".private");
+        die("%s: %s", path, strerror(e));
+    }
 }
 
 /* dnssec-keygen key_collision(): the key exists, or its tag could collide with the tag of an existing key of the zone that is revoked (RFC 5011 changes the tag), or the tag is outside -M */
@@ -1108,7 +1129,12 @@ static int cmd_keygen(int argc, char **argv) {
             prevlen = o;
         }
         write_bind_files(dir, zone, &k, flags, text, tl, stem, sizeof(stem), setttl, ttl, &tm, oldstyle, pred, succ);
-        if (pred_name && replace_file(prevpath_priv, prevtext, prevlen) != 0) die("failed to update predecessor %s: %s", pred_name, strerror(errno));
+        if (pred_name && replace_file(prevpath_priv, prevtext, prevlen) != 0) {        /* no successor that the key before does not name: "sign -S" would publish it */
+            int e = errno;
+            remove_key_file(dir, stem, ".key");
+            remove_key_file(dir, stem, ".private");
+            die("failed to update predecessor %s: %s", pred_name, strerror(e));
+        }
         if (json) {
             printf("{\"stem\":");
             dns_json_fput(stdout, stem);
