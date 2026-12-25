@@ -2649,6 +2649,15 @@ static void test_control_socket_thread_and_commands(void) {
     /* O-18: until startup has completed the control thread serves nothing */
     bool saved_drop = atomic_load(&g_privilege_drop_complete);
     atomic_store(&g_privilege_drop_complete, false);
+    /* 0.8 A3: a request for the certificates that was lost on its way to the manager: the thread says it again, with its number, until karidns-tls has answered */
+    static tls_shm_t tls_shm;
+    int tls_req[2];
+    tls_req_msg_t rq = { 0, 0, 0 };
+    assert(pipe2(tls_req, O_CLOEXEC | O_NONBLOCK) == 0);
+    g_tls_shm = &tls_shm;
+    g_tls_req_fd = tls_req[1];
+    const uint32_t tls_no = tls_reload_request();
+    assert(read(tls_req[0], &rq, sizeof(rq)) == sizeof(rq) && rq.a == tls_no);
     pthread_t th;
     res = pthread_create(&th, NULL, control_thread_func, NULL);
     assert(res == 0);
@@ -2665,6 +2674,8 @@ static void test_control_socket_thread_and_commands(void) {
     struct pollfd gate_pfd = { .fd = cfd1, .events = POLLIN };
     assert(poll(&gate_pfd, 1, 300) == 0);             /* no CHALLENGE during startup */
     atomic_store(&g_privilege_drop_complete, true);   /* startup done: the queued connection is served */
+    assert(poll(&(struct pollfd){ .fd = tls_req[0], .events = POLLIN }, 1, 20000) == 1 && read(tls_req[0], &rq, sizeof(rq)) == sizeof(rq) && rq.type == TLS_REQ_RELOAD && rq.a == tls_no);
+    atomic_store(&tls_shm.set_seq, tls_no);
     ssize_t n = recv(cfd1, rbuf, sizeof(rbuf) - 1, 0);
     assert(n > 0);
     rbuf[n] = '\0';
@@ -2882,6 +2893,10 @@ static void test_control_socket_thread_and_commands(void) {
 
     test_stop_thread(th);
     atomic_store(&g_privilege_drop_complete, saved_drop);
+    g_tls_req_fd = -1;
+    g_tls_shm = NULL;
+    close(tls_req[0]);
+    close(tls_req[1]);
 
     close(lfd);
     unlink(sock_path);

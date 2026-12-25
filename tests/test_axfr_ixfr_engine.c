@@ -1706,6 +1706,27 @@ static void test_axfr_worker_recheck_acl(void) {
         g_nr_recheck = true;
         size_t n = nr_request(req, sizeof(req), "nr.example.com.", 252, -1, false, false);
         nr_run(&rep, req, n, 252, NULL, el, nr_await_stub);
+        if (pass >= 2) {                                                                  /* the same through xfr_out_start(), as msg_serve() begins a transfer */
+            const msg_peer_t peer = { .client_ip = "127.0.0.1" };
+            zone_db_snapshot_t none;
+            memset(&none, 0, sizeof(none));
+            atomic_init(&none.reader_count, 1);
+            nr_reply_t got;
+            memset(&got, 0, sizeof(got));
+            const int complete = g_nr_way.complete, answered = g_nr_way.answered;
+            g_nr_way.out = &got;
+            g_nr_way.gone = 0;
+            static const xfr_out_ops_t ops = { nrw_limits, nrw_send, nrw_complete, nrw_answered, nrw_gone };
+            const xfr_out_req_t start = { .out = { .transport = XFR_OVER_TLS, .fd = -1, .ops = &ops, .ch = &g_nr_way }, .kq = -1, .peer = &peer, .client_port = 5, .qname = "nr.example.com.", .qclass = 1,
+                                          .qtype = 252, .send_ede = true, .msg = req, .msg_len = (uint16_t)n, .elem = el, .await = nr_await_stub, .view_name = "default", .acl_view = "default", .recheck_acl = true,
+                                          .cert = g_nr_cert, .limit = 10, .idle_out_secs = 60, .time_out_secs = 120, .snap = &none };
+            assert(xfr_out_start(&start) == 0);
+            for (int i = 0; i < 10000 && atomic_load(&g_xfr_out_active) != 0; i++) usleep(1000);
+            assert(atomic_load(&g_xfr_out_active) == 0 && g_nr_way.gone == 1 && got.nmsgs >= 1 && (got.msg[3] & 0x0F) == (pass == 4 ? 0 : 5));
+            g_nr_way.out = &rep;
+            g_nr_way.complete = complete;
+            g_nr_way.answered = answered;
+        }
         if (pass == 0 || pass == 2 || pass == 3) {
             assert(rep.nmsgs == 1 && (rep.msg[3] & 0x0F) == 5 && rep.msg[7] == 0);       /* REFUSED, no zone data */
             n = nr_request(req, sizeof(req), "nr.example.com.", 251, 4241, false, false);

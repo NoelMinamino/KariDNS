@@ -43,6 +43,7 @@ typedef struct {
                                             * TLS_MSG_COMMIT: the reload this set answers (0: none), whatever became of it */
   uint32_t refused;                        /* TLS_MSG_COMMIT: how many profiles of the set the manager could not even open */
   uint32_t idle_ms, initial_ms, handshake_ms;      /* TLS_MSG_COMMIT: the time limits of a connection (cfg_tls_idle_ms() ...); 0: as they are */
+  uint32_t ca_path;                        /* TLS_MSG_CTX: a hash of the name of the ca-file: another name is another ca-file for the Backend (tls_ca_since()), whatever is in it, so it is for karidns-tls */
   uint32_t handshake_share;                /* TLS_MSG_COMMIT: tls-handshake-share, percent of a CPU, 100: no limit; 0: as it is */
 } tls_ctx_msg_t;
 

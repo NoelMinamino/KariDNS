@@ -1908,8 +1908,8 @@ first one, or none any more) ends the open connections of the listener: what
 runs is finished, and the client has to connect again. When a \fBca\-file\fR
 with a \fBnew path\fR cannot be loaded, \fBkaridns\-tls\fR goes on with what it
 had (\fBtls.cert.refused\fR), queries are answered, and no certificate counts
-for a transfer until the file is repaired. The same path with contents that
-cannot be loaded leaves the CA from before in force.
+for a transfer until the file is repaired and a reload has loaded it. The same
+path with contents that cannot be loaded leaves the CA from before in force.
 .IP \(bu 2
 A transfer that is refused because neither a certificate nor a key was there has
 a line of its own at \fBinfo\fR in the category \fBxfer\-out\fR: \fB... refused

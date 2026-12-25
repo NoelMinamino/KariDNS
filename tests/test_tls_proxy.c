@@ -1955,8 +1955,20 @@ static void test_ca_change(void) {
   send_ctx(r, ctx_msg(1, 4), g_b.crt, g_b.key, "x");
   commit(r, 4, 0);
   CHECK(atomic_load(&r->shm.set_refused) == 1 && served(r, s, 4, TLS_READY_CLIENT_CERT, 2));
+  /* the same text in a file of another name: for the Backend that is another ca-file, and it would refuse this client every transfer until he comes again (tls_ca_since()) */
+  tls_ctx_msg_t named = ctx_msg(1, 4);
+  named.ca_path = 77;
+  send_ctx(r, named, g_b.crt, g_b.key, g_ca.crt);
+  commit(r, 40, 0);
+  CHECK(clean_end(s));
+  hangup(s);
+  s = tls_dial(r, leaf, NULL, NULL);
+  CHECK(served(r, s, 4, TLS_READY_CLIENT_CERT, 4));
+  send_ctx(r, named, g_b.crt, g_b.key, g_ca.crt);
+  commit(r, 41, 0);
+  CHECK(served(r, s, 4, TLS_READY_CLIENT_CERT, 4));
   SSL *t = tls_dial(r, leaf, NULL, NULL);
-  CHECK(served(r, t, 5, TLS_READY_CLIENT_CERT, 3));
+  CHECK(served(r, t, 5, TLS_READY_CLIENT_CERT, 4));
   /* another one: its clients are others */
   send_ctx(r, ctx_msg(1, 5), g_a.crt, g_a.key, g_b.crt);
   commit(r, 5, 0);

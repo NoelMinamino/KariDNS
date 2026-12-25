@@ -34,7 +34,7 @@
 #define ANSWERS 256
 #define EVENTS 128
 #define PEM_MAX (1024 * 1024)
-#define CA_DIGEST 32                       /* SHA-256 */
+#define CA_DIGEST (32 + 4)                 /* SHA-256, and tls_ctx_msg_t.ca_path */
 #define LOG_PER_S 5                        /* lines about failed handshakes a second: anybody can cause them */
 #define TICK_MS 100                        /* the deadlines are looked at this often at most */
 #define TAIL_RATE 500                      /* octets a second.  A client may stand still for TLS_STALL_MS, and each octet that he takes makes good 2 ms of that: while there is more to send, while the kernel still has
@@ -95,7 +95,7 @@ struct tls_proxy {
   bool openings;                           /* there may be more in the channel */
   SSL_CTX *ctx[TLS_MSG_LISTENERS_MAX];
   uint32_t ctx_set[TLS_MSG_LISTENERS_MAX]; /* the reload that named the files of each */
-  uint8_t ca[TLS_MSG_LISTENERS_MAX][CA_DIGEST];      /* of the text of its ca-file; all 0: it has none */
+  uint8_t ca[TLS_MSG_LISTENERS_MAX][CA_DIGEST];      /* of the text of its ca-file, and of its name; all 0: it has none */
   uint32_t ca_no[TLS_MSG_LISTENERS_MAX];   /* goes up when that changes */
   uint32_t set_refused;                    /* certificates refused since the last TLS_MSG_COMMIT */
   tls_front_t f;
@@ -714,6 +714,7 @@ static SSL_CTX *make_ctx(const tls_ctx_msg_t *m, const int *fds, int nfd, uint8_
       SSL_CTX_free(ctx);
       ctx = NULL;
     }
+    if (ctx && pem.ca) memcpy(ca + 32, &m->ca_path, sizeof(m->ca_path));
   }
   for (int i = 0; i < 3; i++) {
     if (!txt[i]) continue;

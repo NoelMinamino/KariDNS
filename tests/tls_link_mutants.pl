@@ -399,6 +399,7 @@ my @m = (
     ['proxy', 'ca-file: a handshake that began before the change counts', $P, 'if (k->ca != p->ca_no[c->listener]) tls_front_drain', 'if (0) tls_front_drain'],
     ['proxy', 'ca-file: every reload is a change', $P, 'if (memcmp(p->ca[l], ca, CA_DIGEST) != 0) other_ca(p, l);', 'other_ca(p, l);'],
     ['proxy', 'ca-file: none any more is no change', $P, '    memset(ca, 0, CA_DIGEST);', '    if (pem.ca) memset(ca, 0, CA_DIGEST);', "  uint8_t ca[CA_DIGEST];\n  SSL_CTX *const ctx = make_ctx(m, fds", "  uint8_t ca[CA_DIGEST];\n  memcpy(ca, p->ca[0], CA_DIGEST);\n  SSL_CTX *const ctx = make_ctx(m, fds"],
+    ['proxy', 'ca-file: its name does not count', $P, '    if (ctx && pem.ca) memcpy(ca + 32, &m->ca_path, sizeof(m->ca_path));', ''],
     ['proxy', 'ca-file: what is in force is not noted', $P, '    memcpy(p->ca[l], ca, CA_DIGEST);', '    ;'],
     ['proxy', 'ca-file: tickets', $P, 'src/tls/tls_ctx.c:  SSL_CTX_set_options(ctx, SSL_OP_NO_TICKET);', '', 'src/tls/tls_ctx.c:  return SSL_CTX_set_num_tickets(ctx, 0) == 1 ? NULL : "session tickets cannot be switched off";', '  return NULL;'],
     ['proxy', 'the ticket keys stay for ever', $P, '    if (now - p->ticket_ms >= p->c.ticket_key_ms) new_ticket_keys(p, now);', ''],

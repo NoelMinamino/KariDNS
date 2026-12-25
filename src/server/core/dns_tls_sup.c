@@ -67,6 +67,7 @@ static void profile_msg(tls_ctx_msg_t *m, const tls_profile_t *t, uint32_t liste
   m->prefer_server_ciphers = t->prefer_server_ciphers;
   m->session_tickets = !t->session_tickets_set || t->session_tickets;
   m->has_ca = t->ca_file != NULL;
+  m->ca_path = t->ca_file ? calc_fnv1a_str(t->ca_file) : 0;
   snprintf(m->name, sizeof(m->name), "%s", t->name);
   snprintf(m->ciphers, sizeof(m->ciphers), "%s", t->ciphers ? t->ciphers : "");
   snprintf(m->cipher_suites, sizeof(m->cipher_suites), "%s", t->cipher_suites ? t->cipher_suites : "");
@@ -129,8 +130,9 @@ static bool hand_over(tls_sup_t *s, const tls_ctx_msg_t *m, const int *fds, int 
   return false;
 }
 
-/* What karidns-tls has to load for these listeners, and the end of the set.  refused: tls statements that failed before this */
-static void send_profiles(tls_sup_t *s, uint32_t listeners, uint32_t refused) {
+/* What karidns-tls has to load for these listeners, and the end of the set.  refused: tls statements that failed before this.  once_more: the set that it did not take (files that cannot be opened
+ * have been said) */
+static void send_profiles(tls_sup_t *s, uint32_t listeners, uint32_t refused, bool once_more) {
   char err[KARIDNS_DB_PATH_MAX + 300];
   if (s->ctl_fd < 0) return;
   s->retry_ms = dns_mono_ms();
@@ -141,8 +143,10 @@ static void send_profiles(tls_sup_t *s, uint32_t listeners, uint32_t refused) {
     if (!(s->prof[i].m.listeners & listeners)) continue;
     const int n = profile_open(&s->prof[i], fds, err, sizeof(err));
     if (n < 0) {
-      atomic_fetch_add_explicit(&g_tls_shm->reload_errors, 1, memory_order_relaxed);
-      syslog(LOG_ERR, "[TLS] (tls.cert.refused) %s; the certificate in use, if there is one, stays", err);
+      if (!once_more) {
+        atomic_fetch_add_explicit(&g_tls_shm->reload_errors, 1, memory_order_relaxed);
+        syslog(LOG_ERR, "[TLS] (tls.cert.refused) %s; the certificate in use, if there is one, stays", err);
+      }
       refused++;
       continue;
     }
@@ -167,11 +171,11 @@ static void send_profiles(tls_sup_t *s, uint32_t listeners, uint32_t refused) {
 static void reload(tls_sup_t *s) {
   server_config_t *c = child_config_read(s->config_path, "[TLS]");
   if (!c) {
-    send_profiles(s, 0, 1);
+    send_profiles(s, s->again ? s->again_listeners : 0, 1, false);      /* (what waits is not forgotten: its files can be new ones under the old names) */
     return;
   }
   profiles_from(s, c);
-  send_profiles(s, UINT32_MAX, 0);
+  send_profiles(s, UINT32_MAX, 0, false);
   free_server_config_fields(c);
   free(c);
 }
@@ -195,7 +199,7 @@ static void check_down(tls_sup_t *s) {
       syslog(LOG_NOTICE, "[TLS] the listener %s#%d has a certificate again", s->addr[l].text, (int)s->addr[l].port);
   }
   s->down = down;
-  if (down && !s->again && now - s->retry_ms >= s->retry_every_ms) send_profiles(s, down, 0);
+  if (down && !s->again && now - s->retry_ms >= s->retry_every_ms) send_profiles(s, down, 0, false);
 }
 
 /* ---- the link ---- */
@@ -632,7 +636,7 @@ static void h_started(child_group_t *g, bool ok) {
   atomic_store_explicit(&g_tls_shm->pid, (uint32_t)g->p[0].pid, memory_order_relaxed);
   atomic_fetch_add_explicit(&g_tls_shm->starts, 1, memory_order_relaxed);
   link_hand(s);
-  send_profiles(s, UINT32_MAX, 0);
+  send_profiles(s, UINT32_MAX, 0, false);
 }
 
 static void h_ended(child_group_t *g) {
@@ -669,7 +673,7 @@ static void h_tick(child_group_t *g) {
   say_down(s);
   if (g->no_start) down_because(KARIDNS_TLS_DOWN_CANNOT_START, 0);
   if (child_reread_due(&s->reread)) reload(s);
-  else if (s->again && dns_mono_ms() - s->retry_ms >= CHILD_REREAD_MS) send_profiles(s, s->again_listeners, s->again_refused);
+  else if (s->again && dns_mono_ms() - s->retry_ms >= CHILD_REREAD_MS) send_profiles(s, s->again_listeners, s->again_refused, true);
   check_down(s);
   closed_again(s);
 }

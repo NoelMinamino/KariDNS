@@ -990,6 +990,33 @@ static void test_sup(void) {
   kill(slow_kid, SIGCONT);
   snprintf(set, sizeof(set), "for 1, set %u: ", part);
   CHECK(SUP_UNTIL(tls_reload_wait(0) == 0, 10000) && SUP_UNTIL(logged(set) == 1, 5000) && !s.again && s.g.p[0].pid == slow_kid);
+  /* ... and a second reload comes that cannot be read: what waits is still sent (new contents under the old names), and a file that is not there is said once and not at each try */
+  put_file("a.crt", g_a.crt);
+  put_file("a.key", g_a.key);
+  g_lines = 0;
+  kill(slow_kid, SIGSTOP);
+  while (child_send_fds(s.ctl_fd, &none, sizeof(none), NULL, 0)) {
+  }
+  const uint32_t first = tls_reload_request();
+  CHECK(SUP_UNTIL(s.again && s.reread.loaded == first, 10000));
+  put_file("t.conf", "options { nonsense");
+  const uint32_t second = tls_reload_request();
+  CHECK(SUP_UNTIL(s.reread.loaded == second, 10000) && s.again);
+  kill(slow_kid, SIGCONT);
+  CHECK(SUP_UNTIL(tls_reload_wait(0) == 1, 10000) && SUP_UNTIL(logged("CN=a.example.test") == 1, 5000) && !s.again);
+  put_file("t.conf", conf);
+  unlink(kp);
+  g_lines = 0;
+  const unsigned long long miss = v64(&g_tls_shm->reload_errors);
+  kill(slow_kid, SIGSTOP);
+  while (child_send_fds(s.ctl_fd, &none, sizeof(none), NULL, 0)) {
+  }
+  tls_reload_request();
+  CHECK(SUP_UNTIL(s.again, 10000) && !SUP_UNTIL(false, 3300) && s.again && logged("a.key': No such file") == 1 && v64(&g_tls_shm->reload_errors) == miss + 1);
+  kill(slow_kid, SIGCONT);
+  CHECK(SUP_UNTIL(tls_reload_wait(0) == 1, 10000) && !s.again);
+  put_file("a.crt", g_b.crt);
+  put_file("a.key", g_b.key);
   /* ... and when it is killed meanwhile, the next one gets them by its start */
   kill(slow_kid, SIGSTOP);
   while (child_send_fds(s.ctl_fd, &none, sizeof(none), NULL, 0)) {
