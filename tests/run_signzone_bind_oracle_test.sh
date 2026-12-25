@@ -637,6 +637,49 @@ esac
     dnssec-settime -K kd -A -1h -P -1h $ps >/dev/null 2>&1
     [ -s inp ] && smart_cmp s12_pred inp ""
     mv kd kdp; mv kd.keep2 kd
+    # RFC 5011 section 2.1: a KSK of a signed zone is revoked.  With "dnssec-revoke -r" the file of the key as it was is gone, so the DNSKEY of the zone has no private key, and the key
+    # file with the REVOKE flag takes it out all the same; without -r both files are there.  With a successor and without one
+    mv kd kd.keep5
+    for a in ECDSAP256SHA256 ED25519 RSASHA256; do
+        for succ in 1 0; do
+            for r in -r ""; do
+                q=rv_${a%%[0-9S]*}${a##*SHA}_$succ${r#-}
+                rm -rf kd; mkdir kd
+                rk=$(dnssec-keygen -q -a $a -f KSK -K kd -P now -A now -P sync now $ZONE 2>/dev/null) || exit 3
+                dnssec-keygen -q -a $a -K kd -P now -A now $ZONE >/dev/null 2>&1 || exit 3
+                [ $succ = 0 ] || dnssec-keygen -q -a $a -f KSK -K kd -P now -A now -P sync now $ZONE >/dev/null 2>&1 || exit 3
+                smart_cmp ${q}_first in0 "-G cds:sha-256,cds:sha-384,cdnskey" || continue
+                dnssec-revoke $r -K kd $rk >/dev/null 2>&1 || exit 3
+                i=0
+                for o in "" "-x" "-z" "-P" "-G cds:sha-256,cds:sha-384,cdnskey" "-x -G cdnskey"; do
+                    i=$((i + 1)); smart_cmp ${q}_$i ${q}_first.b "$o"
+                done
+                [ -f ${q}_1.b ] && smart_cmp ${q}_again ${q}_1.b ""
+            done
+        done
+    done
+    # keys that are kept elsewhere: the private file of a KSK with a SyncPublish time is gone, or both its files are.  Its DNSKEY stays, and its CDS and CDNSKEY stay or go as BIND's
+    for gone in private both; do
+        rm -rf kd; mkdir kd
+        ok_=$(dnssec-keygen -q -a $ALG -f KSK -K kd -P now -A now -P sync now $ZONE 2>/dev/null) || exit 3
+        dnssec-keygen -q -a $ALG -f KSK -K kd -P now -A now -P sync now $ZONE >/dev/null 2>&1 || exit 3
+        dnssec-keygen -q -a $ALG -K kd -P now -A now $ZONE >/dev/null 2>&1 || exit 3
+        smart_cmp off_${gone}_first in0 "-G cds:sha-256,cds:sha-384,cdnskey" || continue
+        if [ $gone = private ]; then rm kd/$ok_.private; else rm kd/$ok_.private kd/$ok_.key; fi
+        i=0
+        for o in "" "-P" "-G cds:sha-256" "-G cds:sha-384,cdnskey" "-G cds:sha-256,cds:sha-384,cdnskey" "-x" "-z"; do
+            i=$((i + 1)); smart_cmp off_${gone}_$i off_${gone}_first.b "$o"
+        done
+        # and without -S, also when every signature is due: a signature of the KSK that is gone stays when its .key file is there, and not otherwise
+        for o in "" "-x" "-i 9000000" "-x -i 9000000" "-P"; do
+            dnssec-signzone -K kd $o -o $ZONE -f nf.b -j 0 -n 1 -s $INC -e $EXP -N keep -O full off_${gone}_first.b >nf.b.out 2>&1; brc=$?
+            "$SZ" sign -K kd $o -o $ZONE -f nf.o -j 0 -n 1 -s $INC -e $EXP -N keep -O full off_${gone}_first.b >nf.o.out 2>&1; orc=$?
+            nc=$((nc + 1))
+            if [ "$brc" != "$orc" ]; then cmpfail "a KSK that is gone ($gone), without -S $o: BIND exit $brc, ours $orc" nf.b.out nf.o.out
+            elif [ "$brc" = 0 ]; then perl "$HERE/signzone_compare.pl" nf.b nf.o >nf.cmp 2>&1 || cmpfail "a KSK that is gone ($gone), without -S $o: the zones differ" nf.cmp; fi
+        done
+    done
+    rm -rf kd; mv kd.keep5 kd
     # the same with a successor whose key tag has one digit ("Successor: 7" in the predecessor's file).  Such a tag comes once in some thousand keys, so the two keys
     # are files of the test (tests/signzone/onedigit/: test keys, nothing else signs with them); their dates are set here
     mkdir kd1; cp "$HERE"/signzone/onedigit/K* kd1/ && chmod 600 kd1/*.private || exit 3
@@ -720,6 +763,35 @@ esac
         smart_cmp s17_external_none$i in0 "$o"
     done
     mv kd kx; mv kd.keep4 kd
+    # a KSK of dnssec-importkey (kept elsewhere) with timing metadata in its .private: SyncPublish, SyncDelete, Delete and Revoke do what they do in BIND.  The input is the
+    # zone without a DNSKEY RRset, and a zone BIND signed with the key's CDS and CDNSKEY in it; with the default digests and with -G
+    mv kd kd.keep6
+    x=0
+    for c in "-P sync now" "-P sync now -D sync +1d" "-D sync now" "-D now" "-R now"; do
+        x=$((x + 1))
+        for from in in0 first; do
+            rm -rf off kd; mkdir off kd
+            ek=$(dnssec-keygen -q -a $ALG -f KSK -K off $ZONE 2>/dev/null) || exit 3
+            dnssec-keygen -q -a $ALG -K kd -P now -A now $ZONE >/dev/null 2>&1 || exit 3
+            dnssec-keygen -q -a $ALG -f KSK -K kd -P now -A now -P sync now $ZONE >/dev/null 2>&1 || exit 3
+            dnssec-importkey -K kd -P now -f off/$ek.key $ZONE >/dev/null 2>&1 || exit 3
+            in=in0
+            if [ $from = first ]; then
+                dnssec-settime -K kd -P sync now $ek >/dev/null 2>&1 || exit 3
+                smart_cmp xs${x}_first in0 "-G cds:sha-256,cds:sha-384,cdnskey" || continue
+                in=xs${x}_first.b
+                dnssec-settime -K kd -P sync none $ek >/dev/null 2>&1 || exit 3
+            fi
+            dnssec-settime -K kd $c $ek >/dev/null 2>&1 || exit 3
+            i=0
+            for o in "" "-G cds:sha-384,cdnskey"; do
+                i=$((i + 1))
+                smart_cmp xs${x}_${from}_$i $in "$o"
+                case $c in "-R now") ;; *) [ "$brc" = 0 ] || cmpfail "an external key with $c: BIND exit $brc" xs${x}_${from}_$i.b.err ;; esac
+            done
+        done
+    done
+    rm -rf kd; mv kd.keep6 kd
     # bad -G
     for g in "cds:gost" "cds:foo" "cds" "cdns" "cdnskey,,cds:sha-256"; do
         dnssec-signzone -S -G "$g" -K kd -o $ZONE -f bg.b in0 >/dev/null 2>&1; brc=$?

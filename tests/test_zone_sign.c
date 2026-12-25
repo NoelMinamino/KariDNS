@@ -3464,6 +3464,62 @@ static void test_smart(void) {
     reset_keys();
 }
 
+/* a key of the DNSKEY RRset whose private key is not there is in BIND's key list all the same: the key file that is the same key revoked takes its place (dnssec-revoke -r), and
+ * syncupdate() looks at its CDS and CDNSKEY */
+static size_t g_gone;
+static bool kl_gone(void *ud, uint8_t alg, uint16_t tag, const uint8_t *dnskey, size_t dnskey_len, zs_key_t *out) {
+    return tag != g_zk[g_gone].tag && kl_smart(ud, alg, tag, dnskey, dnskey_len, out);
+}
+static void test_smart_public(void) {
+    printf("[TEST] smart signing: a key of the zone with no private key: revoked, CDS and CDNSKEY...\n");
+    reset_keys();
+    size_t k = add_gen(13, 257, false, false), z = add_gen(13, 256, false, false), r = add_gen(8, 257, false, false);
+    km(k, -10, -10, -1, UNSET, UNSET, UNSET, UNSET);                     /* Revoke has come */
+    km(z, -10, -10, UNSET, UNSET, UNSET, UNSET, UNSET);
+    km(r, -10, -10, UNSET, UNSET, UNSET, -100, UNSET);
+    zs_key_t rp[3];
+    memcpy(&rp[0], &g_zk[k], sizeof(rp[0])); memcpy(&rp[1], &g_zk[z], sizeof(rp[0]));
+    zs_params_t p;
+    sinkc_t sc;
+    zs_stats_t st;
+    char err[256] = "", want[200];
+    size_t in2[2] = { k, z };
+    char *zin = zone_with_dnskeys(in2, 2, 3600);
+    g_gone = k;
+    smart_params(&p, rp, 2);
+    p.keyload = kl_gone;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(zin, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(count(sc.out.p, " IN DNSKEY ") == 2 && count(sc.out.p, " IN DNSKEY 385 ") == 1 && count(sc.out.p, " IN DNSKEY 257 ") == 0);
+    snprintf(want, sizeof(want), "Removing revoked key example.com/%u/ECDSAP256SHA256 from DNSKEY RRset.\n", g_zk[k].tag);
+    CHECK(has(sc.allinfo, want));
+    free(sc.out.p);
+    free(zin);
+    /* an RSA key: its CDNSKEY is published too (a long RDATA) */
+    memcpy(&rp[0], &g_zk[r], sizeof(rp[0]));
+    smart_params(&p, rp, 2);
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(count(sc.out.p, " IN CDNSKEY ") == 1 && count(sc.out.p, " IN CDS ") == 1);
+    char *signed1 = sc.out.p;
+    /* its private key is gone: the CDS and CDNSKEY stay while -G asks for them, and go when it does not */
+    g_gone = r;
+    smart_params(&p, rp + 1, 1);
+    p.keyload = kl_gone;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(signed1, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(count(sc.out.p, " IN CDNSKEY ") == 1 && count(sc.out.p, " IN CDS ") == 1);
+    free(sc.out.p);
+    p.sync_digests = 0;
+    p.sync_cdnskey = false;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(signed1, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(count(sc.out.p, " IN CDNSKEY ") == 0 && count(sc.out.p, " IN CDS ") == 0);
+    free(sc.out.p);
+    free(signed1);
+    reset_keys();
+}
+
 /* ---------------------------------------------------------------------------------------------- */
 /* the zone text of BIND (dns_zone_masterfmt.c): the expected text is what BIND 9.20.30 wrote for the same records (measured) */
 /* ---------------------------------------------------------------------------------------------- */
@@ -4321,6 +4377,7 @@ int main(void) {
     test_dnskey_input();
     test_dnskey_bind_load();
     test_smart();
+    test_smart_public();
     test_masterfmt();
     test_masterfmt_owner_case();
     test_chain_rules();

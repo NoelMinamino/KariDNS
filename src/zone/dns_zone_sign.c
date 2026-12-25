@@ -159,6 +159,7 @@ typedef struct {
     size_t sign1, nsign;       /* the signing keys with its algorithm and key tag: the first (index), how many */
     unsigned nth;              /* the keys before it with its algorithm and key tag: the first ZD_SAME_TAG_MAX are tried for a signature */
     bool zone_key;             /* iszonekey(): the Zone Key bit */
+    bool nofile;               /* a zone key with no private key and no .key file: BIND has it from the DNSKEY RRset and does not take it for offline (dns_dnsseckey_t pubkey) */
     bool active_now;           /* dns_dnssec_keyactive() */
     const uint8_t *rd;         /* the DNSKEY RDATA (not owned) */
     size_t rl;
@@ -493,7 +494,7 @@ static void do_job(zs_worker_t *w, zs_job_t *j) {
                 keep = false;
             } else if (kn->zone_key) {
                 keep = !refresh && h.orig_ttl == j->ttl && sig_verifies(w, j, kn, &h);
-                if (kn->pubonly && !kn->nsign) keep = true;
+                if (kn->pubonly && !kn->nsign && !kn->nofile) keep = true;
             } else if (!refresh) {
                 keep = true;
             }
@@ -1143,7 +1144,7 @@ static bool emit_dskeys(zs_ctx_t *c) {
 /* smart signing (-S): BIND 9.20 dnssec-signzone build_final_keylist(), lib/dns/dnssec.c dns_dnssec_updatekeys() and dns_dnssec_syncupdate() */
 /* ------------------------------------------------------------------------------------------------------------- */
 
-enum { SM_ZONE = 0, SM_USER, SM_REPO };         /* where a key of the list came from (BIND dns_keysource_zoneapex, _user, _repository) */
+enum { SM_ZONE = 0, SM_USER, SM_REPO, SM_ZONE_PUB };    /* where a key of the list came from (BIND dns_keysource_zoneapex, _user, _repository; SM_ZONE_PUB: a zoneapex key with no private key) */
 
 typedef struct {
     zs_key_t k;                /* a shallow copy: pkey and pub belong to whoever holds the key; flags, dnskey, tag, ksk_forced, place and meta are the list's own */
@@ -1275,7 +1276,7 @@ static bool sm_cds_rdata(const zs_ctx_t *c, const zs_key_t *k, int dt, uint8_t *
 }
 
 typedef struct {
-    uint8_t rd[4 + 64];
+    uint8_t *rd;               /* (a CDNSKEY RDATA is as long as the DNSKEY: RSA, P-384, ML-DSA) */
     size_t len;
     bool dead;
 } sm_rd_t;
@@ -1292,7 +1293,6 @@ static bool sm_set_has(const sm_set_t *s, const uint8_t *rd, size_t rl) {
 }
 
 static bool sm_set_add(zs_ctx_t *c, sm_set_t *s, const uint8_t *rd, size_t rl) {
-    if (rl > sizeof(s->v[0].rd)) return true;
     if (sm_set_has(s, rd, rl)) return true;
     if (s->n == s->cap) {
         size_t nc = s->cap ? s->cap * 2 : 8;
@@ -1301,6 +1301,8 @@ static bool sm_set_add(zs_ctx_t *c, sm_set_t *s, const uint8_t *rd, size_t rl) {
         s->v = n;
         s->cap = nc;
     }
+    s->v[s->n].rd = malloc(rl ? rl : 1);
+    if (!s->v[s->n].rd) { emsg(c->err, c->errlen, "out of memory"); return false; }
     memcpy(s->v[s->n].rd, rd, rl);
     s->v[s->n].len = rl;
     s->v[s->n].dead = false;
@@ -1311,6 +1313,11 @@ static bool sm_set_add(zs_ctx_t *c, sm_set_t *s, const uint8_t *rd, size_t rl) {
 static void sm_set_del(sm_set_t *s, const uint8_t *rd, size_t rl) {
     for (size_t i = 0; i < s->n; i++)
         if (!s->v[i].dead && s->v[i].len == rl && memcmp(s->v[i].rd, rd, rl) == 0) s->v[i].dead = true;
+}
+
+static void sm_set_free(sm_set_t *s) {
+    for (size_t i = 0; i < s->n; i++) free(s->v[i].rd);
+    free(s->v);
 }
 
 /* the RRs of the CDS or CDNSKEY RRset that came out of the sync update, as RRs of the zone */
@@ -1365,10 +1372,10 @@ static bool sm_sync(zs_ctx_t *c, const sm_t *L, size_t nl, uint32_t keyttl) {
     c->fin_cdk_ttl = cdkttl;
     ok = sm_final_set(c, &cds, 59, cdsttl, &c->fin_cds, &c->n_fin_cds) && sm_final_set(c, &cdk, 60, cdkttl, &c->fin_cdk, &c->n_fin_cdk);
 out:
-    free(cds.v);
-    free(cdk.v);
-    free(ocds.v);
-    free(ocdk.v);
+    sm_set_free(&cds);
+    sm_set_free(&cdk);
+    sm_set_free(&ocds);
+    sm_set_free(&ocdk);
     return ok;
 }
 
@@ -1410,11 +1417,39 @@ static bool zone_keys(zs_ctx_t *c, bool load) {
     return ok;
 }
 
+/* The keys of the DNSKEY RRset that have no private key are in BIND's list too (dns_dnssec_keylistfromrdataset(): the public key): a key file that is the same key with the REVOKE flag
+ * takes their DNSKEY RR out, a Delete time of their key file does, and syncupdate() takes their CDS and CDNSKEY out as it does for the others.  One key of an algorithm and key tag:
+ * one with a private key is preferred, else the first of the RRset (addkey()).  They never sign, and are not in the list the rest of the signer works with. */
+static bool sm_add_public(zs_ctx_t *c, sm_t *L, size_t *n) {
+    const zs_params_t *p = c->p;
+    const zone_canon_rr_t **o = dk_sorted(c);
+    if (!o) { emsg(c->err, c->errlen, "out of memory"); return false; }
+    for (size_t i = 0; i < c->n_dk_in; i++) {
+        size_t rl;
+        const uint8_t *rd = zd_rr_rdata(o[i], &rl);
+        if (rl < 5 || rl > DNSSEC_DNSKEY_RDATA_MAX || rd[2] != 3 || !zone_key_flags((unsigned)rd[0] << 8 | rd[1])) continue;
+        if (!dns_dnssec_alg_bind_reads(rd[3]) && !dns_dnssec_alg_can_sign(rd[3])) continue;
+        const uint16_t tag = dns_dnssec_key_tag(rd, rl);
+        size_t j;
+        for (j = 0; j < *n; j++) if (in_list_as(p, &L[j].k, rd[3], tag, rd, rl)) break;
+        if (j < *n) continue;
+        sm_t *s = &L[(*n)++];
+        s->src = SM_ZONE_PUB;
+        memcpy(s->k.dnskey, rd, rl);
+        s->k.dnskey_len = rl;
+        s->k.alg = rd[3];
+        s->k.flags = (uint16_t)((unsigned)rd[0] << 8 | rd[1]);
+        s->k.tag = tag;
+    }
+    free(o);
+    return true;
+}
+
 /* The key list of smart signing, as BIND 9.20 dnssec-signzone main() and build_final_keylist() make it:
  *   1. the keys of the DNSKEY RRset of the zone that have a private key (loadzonekeys(): the key files of the key directory), then the keys named (loadexplicitkeys(): forced to publish and to sign),
  *   2. the key files of the key directory: a key that is not in the list is added to it (and to the DNSKEY RRset when its metadata say publish), a key that is in it takes the metadata of the file:
  *      Delete takes it out of the DNSKEY RRset, a new Revoke time revokes it (the DNSKEY RR is replaced by one with the REVOKE flag), Publish / Activate decide what it does.
- * The keys of the DNSKEY RRset that have no private key take no part in it: they are in the RRset and the DS set, and count for the key-signing keys of their algorithm. */
+ * The keys of the DNSKEY RRset that have no private key are in it too (sm_add_public()). */
 static bool smart_keys(zs_ctx_t *c) {
     const zs_params_t *p = c->p;
     uint32_t keyttl = p->dnskey_ttl_set ? p->dnskey_ttl : c->soa_ttl;
@@ -1438,13 +1473,17 @@ static bool smart_keys(zs_ctx_t *c) {
         if (c->own[i].meta.major == 1 && c->own[i].meta.minor <= 2) L[n].force_pub = L[n].force_sign = true;     /* a key file of before smart signing: always published and signing */
         n++;
     }
+    if (!sm_add_public(c, L, &n)) goto out;
     for (size_t i = 0; i < p->nkeys; i++) {
         const zs_key_t *e = &p->keys[i];
         size_t j;
         for (j = 0; j < n; j++) if (in_list_as(p, &L[j].k, e->alg, e->tag, e->dnskey, e->dnskey_len)) break;
         zs_key_t nk = *e;
         if (j == n) { L[n].src = SM_USER; n++; }
-        else zs_key_replace(&nk, &L[j].k);
+        else {
+            zs_key_replace(&nk, &L[j].k);
+            if (L[j].src == SM_ZONE_PUB) L[j].src = SM_ZONE;            /* (BIND: key->key = newkey, the key of the zone now has its private key) */
+        }
         L[j].k = nk;
         L[j].force_pub = L[j].force_sign = true;
     }
@@ -1471,7 +1510,7 @@ static bool smart_keys(zs_ctx_t *c) {
     bool found_ttl = false;
     for (size_t i = 0; i < n; i++) {
         if (L[i].src == SM_USER && (L[i].hint_pub || L[i].force_pub) && !sm_publish(c, &L[i], ttl)) goto out2;
-        if (L[i].src == SM_ZONE) { ttl = c->dnskey_ttl_set ? c->dnskey_ttl : ttl; found_ttl = true; }
+        if (L[i].src == SM_ZONE || L[i].src == SM_ZONE_PUB) { ttl = c->dnskey_ttl_set ? c->dnskey_ttl : ttl; found_ttl = true; }
     }
     if (!found_ttl && nr && shortest) ttl = shortest;
     for (size_t i = 0; i < nr; i++) {
@@ -1506,7 +1545,7 @@ static bool smart_keys(zs_ctx_t *c) {
     /* the list the rest of the signer works with */
     size_t m = 0;
     for (size_t i = 0; i < n; i++) {
-        if (L[i].dead) continue;
+        if (L[i].dead || L[i].src == SM_ZONE_PUB) continue;             /* (a key with no private key: its DNSKEY RR stays in the zone, as the rest of the signer knows) */
         zs_key_t *k = &c->kcopy[m++];
         *k = L[i].k;
         k->active = (L[i].force_sign || L[i].hint_sign) && k->pkey;        /* (a key file of dnssec-importkey has no private key) */
@@ -1843,6 +1882,7 @@ static bool build_kn(zs_ctx_t *c) {
             size_t krl = sizeof(kr);
             bool priv = false, act = false;
             if (c->p->keyfind(c->p->keyfind_ud, n->alg, n->tag, kr, &krl, &priv, &act) && same_rdata(kr, krl, rd, rl)) n->active_now = act;
+            else n->nofile = true;
         }
     }
     if (c->p->keyfind) {
