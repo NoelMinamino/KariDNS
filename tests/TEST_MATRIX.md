@@ -25,11 +25,11 @@ The KariDNS automated test suite is managed via the unified runner script [`test
 | `catalog` | **Catalog Zones** | RFC 9432 DNS Catalog Zones, Change of Ownership (CoO) | 2 | Shell script + multi-zone provisioning |
 | `dnstap` | **dnstap Logging** | Frame Streams / Protobuf logging | 2 | Shell script + receiver |
 | `tinydns` | **tinydns Format** | djbdns data format, %location split-horizon, TAI64 timestamps | 3 | Shell script + `karidns` |
-| `core` | **Server Core Engine** | RFC 1034/1035 resolution, forward & program zones, glue, RCU reload, lifecycle, adversarial inputs, `karicheck` / `karictl` | 297 | Shell script + `karidns` / `karictl` / `karicheck` |
+| `core` | **Server Core Engine** | RFC 1034/1035 resolution, forward & program zones, glue, RCU reload, lifecycle, adversarial inputs, `karicheck` / `karictl` | 298 | Shell script + `karidns` / `karictl` / `karicheck` |
 | `dag` | **Diagnostic Tool** | `run_dag_ci_test.sh` (Part 1-19 + Part 20-21 parallel sub-suites) and the individual dag test scripts | 73 | Shell scripts (included by default; skip with `--no-dag`) |
 | `regression` | **Regression & Fuzz** | ASan/UBSan smoke, concurrency stress, libFuzzer harnesses, coverage tooling, BIND differential | 8 | Shell script + libFuzzer / ASan binaries |
 | `gui` | **Browser tests (web interface)** | Firefox headless through geckodriver driving `webadmin/ui/` (`webadmin/test/e2e/*.mjs`, `tests/lib_webadmin_gui.sh`): `run_webadmin_gui_test.sh`, `run_webadmin_gui_pg_test.sh`, `run_webadmin_oidc_gui_test.sh` | 3 | Left out of a plain run and of its result (0.7); `--with-gui` / `--only-gui` / `-c gui` / `-t` run them; CI job `webadmin-gui-freebsd` |
-| **Total** | | | **513** | *(440 without the `dag` category)* |
+| **Total** | | | **514** | *(441 without the `dag` category)* |
 
 ---
 
@@ -84,7 +84,7 @@ This table maps RFC standards recognized in [`KariDNS_RFC_GUIDELINE.md`](../Kari
 
 ---
 
-## 3. Exhaustive Test Inventory (446 Registered Tests)
+## 3. Exhaustive Test Inventory (514 Registered Tests)
 
 The complete inventory of all test targets registered in `tests/run_all_suite.sh` (`sh tests/run_all_suite.sh --list`), grouped by their registered category in registration order. `bin` targets are C unit test binaries built by the Makefile; the others are shell scripts.
 
