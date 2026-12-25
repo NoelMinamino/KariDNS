@@ -8,7 +8,7 @@
 #   ubuntu:26.04            the nodejs of the Ubuntu archive
 #   debian:13               the tarball commands, then the NodeSource repository, both with the commands of the manual
 # KARIDNS_DEB_DAG names a directory with the dag_*.deb of this architecture: it is installed in a second container of the plain image, and dag, dnsqps and
-# dnsherd are started there.  It needs docker and a host with cgroup v2.  The container is privileged (systemd in it makes the namespaces of the unit) and is
+# dnsswarm are started there.  It needs docker and a host with cgroup v2.  The container is privileged (systemd in it makes the namespaces of the unit) and is
 # removed at the end.  The kernel is the host's, not that of the system in the container.
 set -eu
 [ $# -eq 1 ] || { echo "usage: run_webadmin_deb_container.sh DIR" >&2; exit 2; }
@@ -42,10 +42,10 @@ if [ -n "${KARIDNS_DEB_DAG:-}" ]; then
         again apt-get -o Acquire::Retries=3 install -y --no-install-recommends /dag/dag_*_"$(dpkg --print-architecture)".deb
         dag -v
         dnsqps --version
-        dnsherd --version
+        dnsswarm --version
         again dag www.google.com A @8.8.8.8
         again dag google.com TXT @8.8.8.8 +tcp
-        echo "[ OK ] the dag package: dag, dnsqps and dnsherd start"'
+        echo "[ OK ] the dag package: dag, dnsqps and dnsswarm start"'
 fi
 
 NAME=karidns-deb-$$

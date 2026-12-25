@@ -50,4 +50,4 @@ page karidns-webadmin.md 8 karidns-webadmin --synopsis 'karidns-webadmin [-c con
     --synopsis 'karidns-webadmin [-c config] --rotate-totp-key [--bootstrap-conninfo-file FILE]' \
     --synopsis 'karidns-webadmin [-c config] --stateless [--check | --create-admin NAME | --rotate-seal-key]' --synopsis 'karidns-webadmin --version | -h | --help'
 page dnsqps.md 1 dnsqps --name-desc 'a DNS query load generator'
-page dnsherd.md 1 dnsherd --name-desc 'many DNS clients that behave as real ones do'
+page dnsswarm.md 1 dnsswarm --name-desc 'a swarm of DNS clients that behave as real ones do'

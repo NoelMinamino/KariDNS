@@ -97,7 +97,7 @@ hint() {
     case $1 in
         karidns-dbloader|karidns-zone) echo "make karidns-dbloader karidns-zone (or leave the database parts out: DB_DRIVERS=)" ;;
         karidns|karidns-tls|karictl|karicheck|karidns-signzone|karidns-tapstat) echo "make all" ;;
-        dag|dnsqps|dnsherd) echo "make dag dnsqps dnsherd (or make all)" ;;
+        dag|dnsqps|dnsswarm) echo "make dag dnsqps dnsswarm (or make all)" ;;
         man/*) echo "make man" ;;
         signer/node_modules) echo "npm ci --omit=dev --ignore-scripts in signer/" ;;
         webadmin/node_modules) echo "npm ci --omit=dev --ignore-scripts in webadmin/" ;;

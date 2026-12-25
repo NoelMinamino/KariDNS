@@ -1,17 +1,17 @@
 #!/bin/sh
-# dnsherd (docs/dnsherd.md) against scripted servers: a perl DNS server on loopback (UDP and TCP) that, by the name it is asked for, drops the first tries,
-# truncates, refuses EDNS, asks for a cookie, fails, or denies the name, and that writes each query it gets to a log.  The checks compare dnsherd's report with
+# dnsswarm (docs/dnsswarm.md) against scripted servers: a perl DNS server on loopback (UDP and TCP) that, by the name it is asked for, drops the first tries,
+# truncates, refuses EDNS, asks for a cookie, fails, or denies the name, and that writes each query it gets to a log.  The checks compare dnsswarm's report with
 # that log: retries and backoff, TC to TCP, the EDNS steps, a dead server that is left alone and found again, a slow server that is asked less, cookies,
 # the forwarder's cache (positive, NXDOMAIN, NODATA, CNAME), the source addresses, the arrival patterns, JSON, agents and a controller, the examples of the manual.
 # Bounded waits only.  No real domain names: example.test.  SKIP without perl.
 # 127.0.0.2: there on Linux; on FreeBSD and macOS added to lo0 and removed again when run as root, else that part is a SKIP.
-# DNSHERD=./dnsherd-asan: the same under the sanitizers.
+# DNSSWARM=./dnsswarm-asan: the same under the sanitizers.
 set -u
 DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$DIR/lib_proc.sh"
 cd "$DIR/.." || exit 1
-DH="${DNSHERD:-./dnsherd}"
-[ -x "$DH" ] || { echo "SKIP: no $DH"; exit 0; }
+SW="${DNSSWARM:-./dnsswarm}"
+[ -x "$SW" ] || { echo "SKIP: no $SW"; exit 0; }
 command -v perl >/dev/null 2>&1 || { echo "SKIP: no perl"; exit 0; }
 P1=$(kari_port 0 15771)
 P2=$(kari_port 1 15772)
@@ -21,7 +21,7 @@ A3=$(kari_port 4 15775)
 PX=$(kari_port 5 15776)   # nothing listens here
 S1=127.0.0.1:$P1
 S2=127.0.0.1:$P2
-W=$(mktemp -d "${TMPDIR:-/tmp}/dnsherd.XXXXXX") || exit 1
+W=$(mktemp -d "${TMPDIR:-/tmp}/dnsswarm.XXXXXX") || exit 1
 PIDS=""
 ALIAS=""
 cleanup() {
@@ -34,9 +34,9 @@ trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 FAILED=0
 fail() { echo "FAIL: $*"; FAILED=1; }
 OUT="$W/out"; ERR="$W/err"; RC=0
-# run ARGS: dnsherd with a JSON report; OUT, ERR, RC
+# run ARGS: dnsswarm with a JSON report; OUT, ERR, RC
 # -t 10: these runs are answered; the default of 1 s would add retries on a host that stalls.  A run that must time out gives its own -t (the later one wins)
-run() { "$DH" -j -t 10 "$@" > "$OUT" 2> "$ERR"; RC=$?; }
+run() { "$SW" -j -t 10 "$@" > "$OUT" 2> "$ERR"; RC=$?; }
 # j FIELD: a field of the whole run (srv: of one server)
 j() { sed -n 's/,"servers":.*//; s/.*[{,]"'"$1"'":\([0-9.]*\).*/\1/p' "$OUT" | head -1; }
 # srv N FIELD: a field of server N (from 0) in the report
@@ -56,10 +56,10 @@ between() { perl -e 'exit !($ARGV[0] ne "" && $ARGV[0] >= $ARGV[1] && $ARGV[0] <
 SEQ="-c 1 -Q 5 --seed 99"
 # newlog: the server logs start again (the servers append)
 newlog() { : > "$W/log1"; : > "$W/log2"; }
-# bg ARGS: dnsherd in the background: OUT, ERR, BG.  The files are emptied here, not only by the child: until the child has opened them they hold the lines of the run
+# bg ARGS: dnsswarm in the background: OUT, ERR, BG.  The files are emptied here, not only by the child: until the child has opened them they hold the lines of the run
 # before, and a wait for a line of this run would end at once.  A SIGTERM then meets a child that is still the shell, which dies of it, or loses it (FreeBSD's sh:
-# taken by the handler of the trap that the child inherited, and gone with the exec), and dnsherd runs on
-bg() { : > "$OUT"; : > "$ERR"; "$DH" -t 10 "$@" > "$OUT" 2> "$ERR" & BG=$!; PIDS="$PIDS $BG"; }
+# taken by the handler of the trap that the child inherited, and gone with the exec), and dnsswarm runs on
+bg() { : > "$OUT"; : > "$ERR"; "$SW" -t 10 "$@" > "$OUT" 2> "$ERR" & BG=$!; PIDS="$PIDS $BG"; }
 wait_exit() { # PID SECONDS
     _i=0
     while kill -0 "$1" 2>/dev/null; do
@@ -72,7 +72,7 @@ wait_exit() { # PID SECONDS
 # ---------------------------------------------------------------- the server
 # A log line: time, proto, source address, source port, ID, qname, qtype, EDNS size (0: none), DO, RD, client cookie, server cookie, not before.
 # "time" is when the query was read, which on a busy host is any time late; "not before" is the last moment the UDP socket was seen empty: the query arrived between the
-# two.  A check of a wait of dnsherd fails only when these bounds show it (two queries were at most "time of the second - not before of the first" apart), so a late
+# two.  A check of a wait of dnsswarm fails only when these bounds show it (two queries were at most "time of the second - not before of the first" apart), so a late
 # read cannot fail a client that waits rightly.  The loop looks at the socket every few milliseconds, which keeps the bounds close.
 # The first label that is one of the words below says what happens; the rest answer with an A record.  COUNTERS are by the whole name.
 cat > "$W/mock.pl" <<'PERL'
@@ -169,13 +169,13 @@ kari_wait_log "$W/mock1.err" serving 10 && kari_wait_log "$W/mock2.err" serving 
 lines() { wc -l < "$W/$1" | tr -d ' '; }
 
 # ---------------------------------------------------------------- 1. usage
-"$DH" > "$OUT" 2> "$ERR"; [ $? -eq 2 ] && grep -q '^usage: dnsherd' "$ERR" || fail "no arguments: usage and exit 2"
-"$DH" --help > "$OUT" 2> "$ERR"; [ $? -eq 0 ] && grep -q '^usage: dnsherd' "$OUT" && [ ! -s "$ERR" ] || fail "--help"
-"$DH" --version > "$OUT" 2>&1; [ $? -eq 0 ] && grep -Eq '^dnsherd .* \((kqueue|epoll|poll)\)$' "$OUT" || fail "--version: $(cat "$OUT")"
+"$SW" > "$OUT" 2> "$ERR"; [ $? -eq 2 ] && grep -q '^usage: dnsswarm' "$ERR" || fail "no arguments: usage and exit 2"
+"$SW" --help > "$OUT" 2> "$ERR"; [ $? -eq 0 ] && grep -q '^usage: dnsswarm' "$OUT" && [ ! -s "$ERR" ] || fail "--help"
+"$SW" --version > "$OUT" 2>&1; [ $? -eq 0 ] && grep -Eq '^dnsswarm .* \((kqueue|epoll|poll)\)$' "$OUT" || fail "--version: $(cat "$OUT")"
 usage_err() { # PATTERN ARGS
     _p=$1; shift
-    "$DH" "$@" > "$OUT" 2> "$ERR"; _r=$?
-    [ "$_r" -eq 2 ] && grep -q -- "$_p" "$ERR" && [ ! -s "$OUT" ] || fail "dnsherd $*: exit $_r, not 2 with '$_p': $(cat "$ERR")"
+    "$SW" "$@" > "$OUT" 2> "$ERR"; _r=$?
+    [ "$_r" -eq 2 ] && grep -q -- "$_p" "$ERR" && [ ! -s "$OUT" ] || fail "dnsswarm $*: exit $_r, not 2 with '$_p': $(cat "$ERR")"
 }
 usage_err 'no server' -n a.example.test
 usage_err 'no names' -s "$S1"
@@ -190,7 +190,7 @@ usage_err 'ranges for tests' -s "$S1" -n a.example.test -b 203.0.113.0/24
 usage_err 'no --rate with it' --agent 127.0.0.1:1 -Q 100   # an agent's load is the controller's
 usage_err 'no --no-edns with it' --no-edns --agent 127.0.0.1:1
 usage_err 'resolve' -s 'no such host' -n a.example.test
-echo "ok: usage errors, --help, --version ($("$DH" --version))"
+echo "ok: usage errors, --help, --version ($("$SW" --version))"
 
 # ---------------------------------------------------------------- 2. all is well, then nobody is there
 newlog
@@ -200,11 +200,11 @@ want "all answered" lookups=200 ok=200 failed=0 queries=200 udp=200 tcp=0 retrie
 [ "$(awk '{print $4}' "$W/log1" | sort -u | wc -l)" -ge 150 ] || fail "the source ports are not fresh"
 [ "$(awk '{print $5}' "$W/log1" | sort -u | wc -l)" -ge 190 ] || fail "the IDs are not random"
 awk '$8 != 1232 || $10 != 1 || $11 == "-" { bad = 1 } END { exit bad }' "$W/log1" || fail "a query without EDNS 1232, RD or a client cookie: $(head -1 "$W/log1")"
-perl -MJSON::PP -e 'local $/; my $r = JSON::PP->new->decode(<STDIN>); die unless $r->{tool} eq "dnsherd" && @{$r->{servers}} == 1 && $r->{latency_s}{p50} > 0 && $r->{latency_s}{max} < 5' < "$OUT" || fail "the JSON report: $(cat "$OUT")"
+perl -MJSON::PP -e 'local $/; my $r = JSON::PP->new->decode(<STDIN>); die unless $r->{tool} eq "dnsswarm" && @{$r->{servers}} == 1 && $r->{latency_s}{p50} > 0 && $r->{latency_s}{max} < 5' < "$OUT" || fail "the JSON report: $(cat "$OUT")"
 run -s "127.0.0.1:$PX" -n www.example.test -N 5 -Q 100 -c 5 -t 0.05 --backoff 1
 [ "$RC" -eq 1 ] && grep -q 'no lookup succeeded' "$ERR" && [ "$(j amplification)" = 3.000000 ] && [ "$(j failed)" = 5 ] || fail "no server: exit $RC, $(cat "$OUT" "$ERR")"
-"$DH" -t 10 -s "$S1" -n www.example.test -c 10 -Q 100 -l 2.3 -S 1 --forwarders 0.5 -T 2 > "$OUT" 2> "$ERR"; RC=$?
-[ "$RC" -eq 0 ] && grep -q 'dnsherd: 10 clients (5 stubs, 5 forwarders), 2 threads' "$OUT" && grep -q '^  Amplification: *0\.' "$OUT" && [ "$(grep -c '^\[Interval\] t=.*amplification=' "$OUT")" -ge 2 ] || fail "the text report: $(cat "$OUT" "$ERR")"
+"$SW" -t 10 -s "$S1" -n www.example.test -c 10 -Q 100 -l 2.3 -S 1 --forwarders 0.5 -T 2 > "$OUT" 2> "$ERR"; RC=$?
+[ "$RC" -eq 0 ] && grep -q 'dnsswarm: 10 clients (5 stubs, 5 forwarders), 2 threads' "$OUT" && grep -q '^  Amplification: *0\.' "$OUT" && [ "$(grep -c '^\[Interval\] t=.*amplification=' "$OUT")" -ge 2 ] || fail "the text report: $(cat "$OUT" "$ERR")"
 echo "ok: 200 lookups are 200 queries, with fresh ports and IDs; a dead port is an amplification of 3 and exit 1; the text report"
 
 # ---------------------------------------------------------------- 3. lost queries: the retries and their times (--miss 1: each lookup has a name of its own)
@@ -299,7 +299,7 @@ echo "ok: errors go on to the next try at once, a wrong ID is ignored, a broken 
 echo down > "$W/ctl1"
 newlog
 # shellcheck disable=SC2086
-"$DH" -j -s "$S1,$S2" -n www.example.test $SEQ -l 10 -t 0.25 --select rr --dead-after 2 --reprobe 1 --edns-timeouts 9 > "$OUT" 2> "$ERR" &
+"$SW" -j -s "$S1,$S2" -n www.example.test $SEQ -l 10 -t 0.25 --select rr --dead-after 2 --reprobe 1 --edns-timeouts 9 > "$OUT" 2> "$ERR" &
 HP=$!; PIDS="$PIDS $HP"
 # dead after two timeouts; then a probe a second, each of one lookup; then the server is back
 # (-t 0.25: with 0.1 s a short stall of the second server marked that one dead too, and when all are dead the first one is probed before its time.  The timeout stays below the
@@ -403,7 +403,7 @@ fi
 newlog
 run -s "$S1" -n www.example.test -Q 0 --sync 1 -c 40 -l 2.5
 want "--sync" ok=80
-# (40 queries that can have been sent within 0.5 s of each other, and 40 more that can have been sent 1 s after them, give or take 0.5 s: dnsherd itself may stand still for a moment on a busy host)
+# (40 queries that can have been sent within 0.5 s of each other, and 40 more that can have been sent 1 s after them, give or take 0.5 s: dnsswarm itself may stand still for a moment on a busy host)
 perl -MList::Util=min,max -e 'my @t = map { [(split)[0, 12]] } <STDIN>; exit 1 unless @t == 80; my @g = ([@t[0 .. 39]], [@t[40 .. 79]]);
     for (@g) { exit 1 if max(map { $_->[1] } @$_) - min(map { $_->[0] } @$_) > 0.5 }
     exit !(max(map { $_->[0] } @{$g[1]}) - min(map { $_->[1] } @{$g[0]}) >= 0.5 && max(map { $_->[1] } @{$g[1]}) - min(map { $_->[0] } @{$g[0]}) <= 1.5)' < "$W/log1" ||
@@ -423,21 +423,21 @@ echo "ok: --sync, --flash, --burst, an interrupted run still reports"
 
 # ---------------------------------------------------------------- 12. the examples of the manual, with the servers of this test
 printf 'www.example.test A\nmail.example.test MX\nnx.example.test\napi.example.test\n' > "$W/names.txt"
-sed -n '/^```sh$/,/^```$/p' docs/dnsherd.md | grep '^dnsherd ' | sed "s/ *#.*//; s/^dnsherd //; s/192\.0\.2\.53/$S1/g; s/192\.0\.2\.54/$S2/g; s,names\.txt,$W/names.txt,g; s/-l 5/-l 2.5/" > "$W/examples"
+sed -n '/^```sh$/,/^```$/p' docs/dnsswarm.md | grep '^dnsswarm ' | sed "s/ *#.*//; s/^dnsswarm //; s/192\.0\.2\.53/$S1/g; s/192\.0\.2\.54/$S2/g; s,names\.txt,$W/names.txt,g; s/-l 5/-l 2.5/" > "$W/examples"
 n=0
 while read -r line; do
     # shellcheck disable=SC2086
-    "$DH" $line > "$OUT" 2> "$ERR" < /dev/null; RC=$?
-    [ "$RC" -eq 0 ] && [ -s "$OUT" ] || fail "the manual's example 'dnsherd $line': exit $RC $(cat "$ERR")"
+    "$SW" $line > "$OUT" 2> "$ERR" < /dev/null; RC=$?
+    [ "$RC" -eq 0 ] && [ -s "$OUT" ] || fail "the manual's example 'dnsswarm $line': exit $RC $(cat "$ERR")"
     n=$((n + 1))
 done < "$W/examples"
-[ "$n" -ge 5 ] || fail "only $n examples found in docs/dnsherd.md"
+[ "$n" -ge 5 ] || fail "only $n examples found in docs/dnsswarm.md"
 echo "ok: $n examples of the manual"
 
 # ---------------------------------------------------------------- 13. agents and a controller
 start_agent() { # PORT ARGS
     _p=$1; shift
-    "$DH" --agent "127.0.0.1:$_p" "$@" > "$W/agent$_p.log" 2>&1 &
+    "$SW" --agent "127.0.0.1:$_p" "$@" > "$W/agent$_p.log" 2>&1 &
     AGENT_PID=$!; PIDS="$PIDS $AGENT_PID"
     kari_wait_log "$W/agent$_p.log" "agent listening" 10 || fail "agent $_p did not start: $(cat "$W/agent$_p.log")"
 }
@@ -454,11 +454,11 @@ run --agents "$AG" --no-local -s "$S1" -n www.example.test -l 2.5 -Q 200 -c 10 -
 want "--no-local" failed=0 senders=2
 [ "$(grep -c '^\[Interval\]' "$ERR")" -ge 2 ] || fail "--no-local -S 1: $(cat "$ERR")"
 # the names file is not there: refused, and the agent is free again
-"$DH" --agents "127.0.0.1:$A1" --no-local -s "$S1" -d "$W/missing" --agent-timeout 10 > "$OUT" 2> "$ERR"; RC=$?
+"$SW" --agents "127.0.0.1:$A1" --no-local -s "$S1" -d "$W/missing" --agent-timeout 10 > "$OUT" 2> "$ERR"; RC=$?
 [ "$RC" -eq 2 ] && grep -q "agent 127.0.0.1:$A1: .*missing" "$ERR" || fail "an agent without the names file: exit $RC $(cat "$ERR")"
-"$DH" --agents "127.0.0.1:$A1" -s "$S1" -d "$W/missing" --agent-timeout 10 > "$OUT" 2> "$ERR"; RC=$?
+"$SW" --agents "127.0.0.1:$A1" -s "$S1" -d "$W/missing" --agent-timeout 10 > "$OUT" 2> "$ERR"; RC=$?
 [ "$RC" -eq 2 ] || fail "a controller without the names file: exit $RC"
-"$DH" --agents "127.0.0.1:$PX" -s "$S1" -n www.example.test --agent-timeout 2 > "$OUT" 2> "$ERR"; RC=$?
+"$SW" --agents "127.0.0.1:$PX" -s "$S1" -n www.example.test --agent-timeout 2 > "$OUT" 2> "$ERR"; RC=$?
 [ "$RC" -eq 2 ] && grep -q "agent 127.0.0.1:$PX" "$ERR" || fail "no agent there: exit $RC $(cat "$ERR")"
 usage_err 'clients' --agents "$AG" -s "$S1" -n www.example.test -c 2 --agent-timeout 5
 echo "ok: a controller and two agents: exact sums, --no-local, a refused run"
@@ -471,7 +471,7 @@ my $c = IO::Socket::INET->new(PeerAddr => "127.0.0.1:$port", Proto => 'tcp') or 
 sub rd { my ($n) = @_; my $b = ''; my $s = IO::Select->new($c);
     while (length $b < $n) { return undef unless $s->can_read(8); my $r = sysread($c, my $x, $n - length $b); return undef unless $r; $b .= $x } $b }
 sub msg { my $h = rd(4); defined $h ? rd(unpack 'N', $h) : undef }
-my $h = msg() // ''; $h =~ /^HELLO\n(?s:.*)tool=dnsherd\n/ or die "no HELLO of dnsherd: $h\n";
+my $h = msg() // ''; $h =~ /^HELLO\n(?s:.*)tool=dnsswarm\n/ or die "no HELLO of dnsswarm: $h\n";
 if ($a[0] eq 'garbage') { syswrite $c, "\xff\xff\xff\xffgarbage" }
 else { my $m = "RUN\nv=2\n" . join('', map { "arg=$_\n" } @a); syswrite $c, pack('N', length $m) . $m }
 my $r = msg(); print defined $r ? join(' ', split /\n/, $r) : 'CLOSED', "\n";
@@ -485,20 +485,20 @@ r=$(perl "$W/raw.pl" "$A1" garbage 2>&1); case "$r" in READY*) fail "garbage: $r
 kill -0 "$PA1" 2>/dev/null || fail "the agent ended: $(cat "$W/agent$A1.log")"
 echo "ok: an agent refuses source and thread options from a controller"
 
-# the agents of dnsqps and dnsherd do not take each other for their own
+# the agents of dnsqps and dnsswarm do not take each other for their own
 DQ="${DNSQPS:-./dnsqps}"
 if [ -x "$DQ" ]; then
     "$DQ" -r --agents "127.0.0.1:$A1" --no-local -s 127.0.0.1 -p "$P1" -d "$W/names.txt" -N 10 --agent-timeout 5 > "$OUT" 2> "$ERR"; RC=$?
-    [ "$RC" -eq 2 ] || fail "a dnsqps controller and a dnsherd agent: exit $RC $(cat "$OUT" "$ERR")"
+    [ "$RC" -eq 2 ] || fail "a dnsqps controller and a dnsswarm agent: exit $RC $(cat "$OUT" "$ERR")"
     "$DQ" -r --agent "127.0.0.1:$A3" > "$W/dq.log" 2>&1 & QP=$!; PIDS="$PIDS $QP"
     kari_wait_log "$W/dq.log" "agent listening" 10 || fail "the dnsqps agent did not start"
-    "$DH" --agents "127.0.0.1:$A3" --no-local -s "$S1" -n www.example.test -N 10 --agent-timeout 5 > "$OUT" 2> "$ERR"; RC=$?
-    [ "$RC" -eq 2 ] || fail "a dnsherd controller and a dnsqps agent: exit $RC $(cat "$OUT" "$ERR")"
+    "$SW" --agents "127.0.0.1:$A3" --no-local -s "$S1" -n www.example.test -N 10 --agent-timeout 5 > "$OUT" 2> "$ERR"; RC=$?
+    [ "$RC" -eq 2 ] || fail "a dnsswarm controller and a dnsqps agent: exit $RC $(cat "$OUT" "$ERR")"
     kill "$QP"; wait_exit "$QP" 10 || fail "the dnsqps agent did not end"
     wait "$QP" 2>/dev/null
-    echo "ok: dnsqps and dnsherd refuse each other's agents"
+    echo "ok: dnsqps and dnsswarm refuse each other's agents"
 else
-    echo "SKIP: dnsqps and dnsherd against each other (no $DQ)"
+    echo "SKIP: dnsqps and dnsswarm against each other (no $DQ)"
 fi
 
 # the key
@@ -537,5 +537,5 @@ wait "$PA1"; RC=$?
 echo "ok: a lost agent and an interrupted controller abort the run (exit 3), the other agent serves on"
 
 for f in "$W"/agent*.log; do grep -E 'Sanitizer|runtime error' "$f" && fail "a sanitizer report in $f"; done
-[ "$FAILED" = 0 ] && echo "PASS: dnsherd" || echo "FAIL: dnsherd"
+[ "$FAILED" = 0 ] && echo "PASS: dnsswarm" || echo "FAIL: dnsswarm"
 exit "$FAILED"

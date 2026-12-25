@@ -1,5 +1,5 @@
-/* the text parsers the client tools share (dnsqps, dnsherd): numbers, addresses, type lists, source prefixes, names.  The prefix dq_ is that of all modules
- * dnsqps and dnsherd share in tools/common/. */
+/* the text parsers the client tools share (dnsqps, dnsswarm): numbers, addresses, type lists, source prefixes, names.  The prefix dq_ is that of all modules
+ * dnsqps and dnsswarm share in tools/common/. */
 #ifndef DQ_TEXT_H
 #define DQ_TEXT_H
 

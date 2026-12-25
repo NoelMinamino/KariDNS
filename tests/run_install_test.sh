@@ -62,7 +62,7 @@ cp -R webadmin/bin webadmin/lib webadmin/ui webadmin/package.json webadmin/packa
 cp -R node/lib node/package.json "$S/node/"
 COMPS=""
 SERVER_BINS="karidns karidns-tls karictl karicheck karidns-signzone karidns-tapstat"
-DAG_BINS="dag dnsqps dnsherd"
+DAG_BINS="dag dnsqps dnsswarm"
 have() { for b in "$@"; do [ -x "$b" ] || return 1; done; }
 if have $SERVER_BINS $DAG_BINS; then COMPS="server dag"; cp -p $SERVER_BINS $DAG_BINS "$S/"; elif have $DAG_BINS; then COMPS="dag"; cp -p $DAG_BINS "$S/"; fi
 [ -n "$COMPS" ] || { echo "SKIP: neither the server nor dag is built (make all)"; exit 0; }

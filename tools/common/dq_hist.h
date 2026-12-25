@@ -1,4 +1,4 @@
-/* the latency histogram of the client tools (dnsqps, dnsherd): 16 steps per power of two, values from 0 ns up; the buckets are the same everywhere, so
+/* the latency histogram of the client tools (dnsqps, dnsswarm): 16 steps per power of two, values from 0 ns up; the buckets are the same everywhere, so
  * the histograms of several threads or hosts add up exactly */
 #ifndef DQ_HIST_H
 #define DQ_HIST_H

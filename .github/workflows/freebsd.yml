@@ -6,7 +6,7 @@ name: KariDNS FreeBSD build and test
 #
 # One job builds everything once (build: ./configure --march=none, the server, the tools, the sanitizer and fuzz builds, the unit test binaries).  It packs what the build made into one archive (tests/coverage_pack.sh, the same as the coverage jobs of
 # ci.yml use for cov-bins) and uploads it.  The test jobs (build-and-test: unit tests plain and under ASan/UBSan, smoke tests, ./configure, the manual pages and make
-# install, dnsqps and dnsherd under ASan/UBSan and TSan; functional: the functional
+# install, dnsqps and dnsswarm under ASan/UBSan and TSan; functional: the functional
 # and protocol tests and the signer / WebAdmin tests; webadmin-gui: the browser tests, 15.1 only) download it, unpack it (the files are newer than the
 # sources, so no make target rebuilds anything) and only run tests.  A test job fails when its run made an object file or a program (tests/coverage_pack.sh
 # unpack leaves every file older than .unpack_stamp: whatever is newer than the stamp was built by a test).
@@ -132,7 +132,7 @@ jobs:
             # sanitizer builds, the fuzz builds (fuzz_dag_all: run_dag_fuzzer_test.sh), test_response_cache (run_response_cache_test.sh runs the binary; its own
             # fallback compile line lacks sources the engine needs now and does not link) and the unit test binaries, plain and ASan
             ./configure --march=none --with-db-drivers="sqlite3 postgresql" --with-idn2=yes
-            make -j"$NCPU" all karicheck-codelog karidns-childtest test_coverage_sweep_tools-codelog karidns-dbloader karidns-zone karidns-zone-asan zone2sql zone2kdb asan tsan tools-asan dnsqps-tsan dnsherd-tsan dns_tls_mock fuzz_all fuzz_dag_all asan_test tinydns_test hash_test include_test response_cache_test test_response_cache vulnerability_test bench_serialize fetch_backend fake_dbloader karidns-evict tsan-test-bins karidns-dbloader-tsan karidns-ctrl-test karidns-ctrl-short karidns-ctrl-tx-test ctrl_forge
+            make -j"$NCPU" all karicheck-codelog karidns-childtest test_coverage_sweep_tools-codelog karidns-dbloader karidns-zone karidns-zone-asan zone2sql zone2kdb asan tsan tools-asan dnsqps-tsan dnsswarm-tsan dns_tls_mock fuzz_all fuzz_dag_all asan_test tinydns_test hash_test include_test response_cache_test test_response_cache vulnerability_test bench_serialize fetch_backend fake_dbloader karidns-evict tsan-test-bins karidns-dbloader-tsan karidns-ctrl-test karidns-ctrl-short karidns-ctrl-tx-test ctrl_forge
             # stdin from /dev/null: no test may block reading the VM session's stdin
             make -j"$NCPU" unit-test-bins unit-test-bins-asan < /dev/null
             echo "::endgroup::"
@@ -199,7 +199,7 @@ jobs:
         run: sh tests/ci_cache_prune.sh "freebsd-pkg-${{ inputs.release }}-" "ccache-${{ inputs.release }}-build-"
 
   # Two VMs at the same time with the same setup (they were one after the other in one job, about 13 minutes): part unit runs the plain unit tests,
-  # the dag smoke test, the checks of ./configure, the manual pages and make install, and dnsqps and dnsherd under ASan/UBSan and TSan; part asan the unit
+  # the dag smoke test, the checks of ./configure, the manual pages and make install, and dnsqps and dnsswarm under ASan/UBSan and TSan; part asan the unit
   # tests under ASan/UBSan and the sanitizer smoke tests.  Each part ends with the no-rebuild check.
   build-and-test:
     name: Build and Test (${{ matrix.part }}) on FreeBSD ${{ inputs.release }}
@@ -317,13 +317,13 @@ jobs:
             echo "::endgroup::"
 
             # here and not in the asan part, to even out the two parts: the binaries are the sanitized ones all the same
-            echo "::group::🛡️ [Sanitizers] dnsqps and dnsherd under ASan/UBSan and TSan: the engines, their threads and the I/O paths"
+            echo "::group::🛡️ [Sanitizers] dnsqps and dnsswarm under ASan/UBSan and TSan: the engines, their threads and the I/O paths"
             DNSQPS=./dnsqps-asan sh ./tests/run_dnsqps_test.sh
             DNSQPS=./dnsqps-tsan sh ./tests/run_dnsqps_test.sh
             DNSQPS=./dnsqps-asan sh ./tests/run_dnsqps_tls_test.sh
             DNSQPS=./dnsqps-tsan sh ./tests/run_dnsqps_tls_test.sh
-            DNSHERD=./dnsherd-asan sh ./tests/run_dnsherd_test.sh
-            DNSHERD=./dnsherd-tsan sh ./tests/run_dnsherd_test.sh
+            DNSSWARM=./dnsswarm-asan sh ./tests/run_dnsswarm_test.sh
+            DNSSWARM=./dnsswarm-tsan sh ./tests/run_dnsswarm_test.sh
             echo "::endgroup::"
 
             fi
@@ -518,7 +518,7 @@ jobs:
               run_response_cache_test,run_rrl_window_test,run_rrl_view_test,run_bind920_ignored_test,run_tinydns_timestamp_test,run_ttl_harmonization_test,\
               run_ttl_harmonization_update_test,run_ttl_rfc2181_clamp_test,run_update_secondary_refused_test,\
               run_zone_oom_partial_load_test,run_zone_type_secondary_test,\
-              run_dnsqps_test,run_dnsqps_karidns_test,run_dnsqps_netmap_test,run_dnsqps_tls_test,run_dnsherd_test"
+              run_dnsqps_test,run_dnsqps_karidns_test,run_dnsqps_netmap_test,run_dnsqps_tls_test,run_dnsswarm_test"
             export DNSQPS_TEST_REQUIRE=1   # tests/run_dnsqps_netmap_test.sh: a SKIP (no /dev/netmap) must fail here
             sh ./tests/run_all_suite.sh -j 4 --test-timeout 1200 --full-log --pg-clusters --tests "$FUNC_TESTS" < /dev/null
             # the log of a passing test is not printed: show what tests/run_dnsqps_karidns_test.sh checked, and fail when it never reached its PASS line (a SKIP or a short circuit)

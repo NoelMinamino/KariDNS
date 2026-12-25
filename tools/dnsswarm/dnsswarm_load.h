@@ -1,6 +1,6 @@
-/* dnsherd: what the clients ask for and when.  No I/O but the reading of the name file; the time is the caller's. */
-#ifndef DNSHERD_LOAD_H
-#define DNSHERD_LOAD_H
+/* dnsswarm: what the clients ask for and when.  No I/O but the reading of the name file; the time is the caller's. */
+#ifndef DNSSWARM_LOAD_H
+#define DNSSWARM_LOAD_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -8,29 +8,29 @@
 #include "dq_text.h"
 
 /* ---------------------------------------------------------------- the names, the most popular one first */
-typedef struct { uint32_t off; uint16_t qtype; uint8_t nlen; } hd_name_t;   /* qtype 0: drawn from the type list */
+typedef struct { uint32_t off; uint16_t qtype; uint8_t nlen; } sw_name_t;   /* qtype 0: drawn from the type list */
 typedef struct {
     uint8_t *buf;
     size_t len, bcap;
-    hd_name_t *n;
+    sw_name_t *n;
     size_t count, ncap;
     double *cum;               /* the popularity, added up (Zipf) */
     unsigned ntypes;
     uint16_t types[DQ_MAXTYPES];
     uint32_t weights[DQ_MAXTYPES], wsum;
     double miss;               /* the share of lookups for a name that does not exist */
-} hd_names_t;
+} sw_names_t;
 
 /* one "name [type]"; 0 = ok */
-int hd_names_add(hd_names_t *t, const char *name, const char *type, char *err, size_t errlen);
+int sw_names_add(sw_names_t *t, const char *name, const char *type, char *err, size_t errlen);
 /* a text of lines "name [type]"; '#' and ';' start a comment line */
-int hd_names_text(hd_names_t *t, const char *s, size_t len, char *err, size_t errlen);
-int hd_names_file(hd_names_t *t, const char *path, char *err, size_t errlen);
+int sw_names_text(sw_names_t *t, const char *s, size_t len, char *err, size_t errlen);
+int sw_names_file(sw_names_t *t, const char *path, char *err, size_t errlen);
 /* the popularity (name k has the weight 1 / k^zipf; 0: all alike), the types and the misses; after the last name */
-int hd_names_ready(hd_names_t *t, double zipf, const char *qtypes, double miss, char *err, size_t errlen);
-void hd_names_free(hd_names_t *t);
+int sw_names_ready(sw_names_t *t, double zipf, const char *qtypes, double miss, char *err, size_t errlen);
+void sw_names_free(sw_names_t *t);
 /* draws a lookup: the name in out (255 octets), its length and type.  hottest: the first name of the list, never a miss */
-size_t hd_names_draw(const hd_names_t *t, uint64_t *rng, bool hottest, uint8_t *out, uint16_t *qtype);
+size_t sw_names_draw(const sw_names_t *t, uint64_t *rng, bool hottest, uint8_t *out, uint16_t *qtype);
 
 /* ---------------------------------------------------------------- the arrivals of one thread */
 typedef struct {
@@ -40,19 +40,19 @@ typedef struct {
     double flash_factor;
     uint64_t sync_ns;          /* every sync_ns every client asks for the first name at the same moment (a popular name that expires everywhere at once) */
     unsigned nclients;         /* of this thread */
-} hd_arrcfg_t;
-enum { HD_ARR_NONE = 0, HD_ARR_BASE, HD_ARR_FLASH, HD_ARR_SYNC };
+} sw_arrcfg_t;
+enum { SW_ARR_NONE = 0, SW_ARR_BASE, SW_ARR_FLASH, SW_ARR_SYNC };
 typedef struct {
-    hd_arrcfg_t c;
+    sw_arrcfg_t c;
     uint64_t rng;
     double base_t, flash_t;    /* the time of the next one, in ns of its own clock */
     uint64_t sync_t;
     unsigned sync_i;
-} hd_arr_t;
-void hd_arr_init(hd_arr_t *a, const hd_arrcfg_t *c, uint64_t seed);
+} sw_arr_t;
+void sw_arr_init(sw_arr_t *a, const sw_arrcfg_t *c, uint64_t seed);
 /* the time (ns since the start) of the next arrival, UINT64_MAX = no more */
-uint64_t hd_arr_peek(const hd_arr_t *a, int *kind);
+uint64_t sw_arr_peek(const sw_arr_t *a, int *kind);
 /* takes it: its kind, and the client that asks */
-int hd_arr_take(hd_arr_t *a, unsigned *client);
+int sw_arr_take(sw_arr_t *a, unsigned *client);
 
 #endif
