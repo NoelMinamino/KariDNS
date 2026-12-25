@@ -7298,6 +7298,17 @@ STATIC_TEST int manager_child_slot(pid_t pid, pid_t backend_pid, const pid_t *ro
   return -1;
 }
 
+/* A child ended by the signal of an ordinary stop: `pkill karidns` sends it to every process, and a child can be collected before the manager gets its own */
+STATIC_TEST bool child_was_told_to_stop(int status) { return WIFSIGNALED(status) && (WTERMSIG(status) == SIGTERM || WTERMSIG(status) == SIGINT); }
+
+/* The line of the child that ended the server: it was killed, or it ended with a status that is not 0 */
+STATIC_TEST void manager_say_died(pid_t pid, const char *kid, int status) {
+  if (WIFSIGNALED(status))
+    syslog(LOG_CRIT, "[Manager] (proc.died) Child process %d (%s) killed by signal %d (%s). Terminating all children.", (int)pid, kid, WTERMSIG(status), strsignal(WTERMSIG(status)));
+  else
+    syslog(LOG_CRIT, "[Manager] (proc.died) Child process %d (%s) exited (status=%d). Terminating all children.", (int)pid, kid, WEXITSTATUS(status));
+}
+
 /* 0.8 B4: where the crash records go: options { directory } (the working directory by then), else the directory of the PID file, else the
  * working directory */
 STATIC_TEST void crash_record_dir(const char *directory, const char *pid_file, char *buf, size_t cap) {
@@ -8734,6 +8745,10 @@ int main(int argc, char **argv) {
     crec_state_t crash_st = CREC_EMPTY;
     int child_exit_code = 0;
     restart_watch_t watch = { 0 };               /* 0.8 A4: is what ended the server a crash */
+    /* the first child collected ended with 0 and nobody asked for a stop: it left because another one died (the connect broker and the routers do when the
+     * Backend is gone, and waitpid() may return them before it); the wait for the others below finds that one and says (proc.died).  Or it ended by a SIGTERM:
+     * after that wait it is known whether the manager got one too (an ordinary stop) or that child alone (proc.died) */
+    bool cause_open = false;
     while (!g_supervisor_should_exit) {
       if (g_supervisor_got_sighup) {
         g_supervisor_got_sighup = 0;
@@ -8758,14 +8773,18 @@ int main(int argc, char **argv) {
         if (slot >= 0) restart_watch_note(&watch, status, w == backend_pid, false);
         if (WIFEXITED(status)) {
           int code = WEXITSTATUS(status);
-          if (code != 0) child_exit_code = code;
-          syslog(code == 0 ? LOG_NOTICE : LOG_CRIT,
-                 code == 0 ? "[Manager] Child process %d (%s) exited (status=%d). Terminating all children."
-                           : "[Manager] (proc.died) Child process %d (%s) exited (status=%d). Terminating all children.", dead, kid, code);
+          if (code != 0) {
+            child_exit_code = code;
+            manager_say_died(dead, kid, status);
+          } else {
+            cause_open = !watch.stopped;
+            syslog(LOG_NOTICE, "[Manager] Child process %d (%s) exited (status=%d). Terminating all children.", dead, kid, code);
+          }
+        } else if (child_was_told_to_stop(status)) {
+          cause_open = !watch.stopped;
         } else if (WIFSIGNALED(status)) {
           child_exit_code = 128 + WTERMSIG(status);
-          syslog(LOG_CRIT, "[Manager] (proc.died) Child process %d (%s) killed by signal %d (%s). Terminating all children.", dead, kid, WTERMSIG(status),
-                 strsignal(WTERMSIG(status)));
+          manager_say_died(dead, kid, status);
         } else {
           child_exit_code = 1;
         }
@@ -8901,6 +8920,11 @@ int main(int argc, char **argv) {
         char kid[40];
         const int slot = manager_child_slot(w, backend_pid, router_pids, g_num_frontend_routers, kid, sizeof(kid));
         if (slot >= 0) restart_watch_note(&watch, status, false, kill_sent_ms != 0);     /* (a plugin is no reason for a restart) */
+        /* (SIGTERM and, later, SIGKILL are what the manager itself has sent) */
+        if (cause_open && slot >= 0 && kill_sent_ms == 0 && status != 0 && !child_was_told_to_stop(status)) {
+          manager_say_died(w, kid, status);
+          cause_open = false;
+        }
         crash_st = crash_record_take(crash_record_slot(slot), &crash_rec);
         save_crash_record(&crash_rec, crash_st, kid, status, g_crash_dirfd, crash_dir);
         if (WIFEXITED(status)) {
@@ -8918,6 +8942,14 @@ int main(int argc, char **argv) {
         continue;
       }
       break; // ECHILD: everything is collected
+    }
+    if (cause_open && child_was_told_to_stop(dead_status)) {
+      /* (on a busy host pkill can be held up before its signal to the manager: up to 0.5 s for it, the server is down already) */
+      for (int i = 0; i < 25 && !g_supervisor_should_exit; i++) usleep(20000);
+      if (!g_supervisor_should_exit) {
+        manager_say_died(dead, dead_kid, dead_status);
+        if (child_exit_code == 0) child_exit_code = 128 + WTERMSIG(dead_status);
+      }
     }
     db_sup_close_supervisor_ends(&dbsup);        // 0.8: before the exit (or the exec of a restart) would close them, without the guard against a close() that waits
     /* 0.8 A4: the server crashed (never after a SIGKILL from outside, and never when a stop was asked for).  A child that does not even die from

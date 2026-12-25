@@ -1,4 +1,4 @@
-.TH DAG\-REPLAY 1 "2026-12-24" "KariDNS" "KariDNS Manual"
+.TH DAG\-REPLAY 1 "2026-12-25" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/dag_replay.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 dag\-replay \- High-Performance DNS Traffic Replay and Differential Testing
@@ -169,6 +169,12 @@ not taken for the answer. A UDP, TCP or DoT answer larger than the 4096-byte
 replay buffer, or cut short, counts as failed (a warning is printed once); it is
 never compared cut (UDP: a datagram cut by the receive is seen by its MSG_TRUNC
 flag; on Windows the receive fails).
+.PP
+An AXFR over TCP, DoT or DoH is read up to its last SOA; one that ends before
+counts as failed (a warning is printed once), and so does one without a last SOA
+after 60 times \fB\-\-timeout\-ms\fR or 1024 MiB (another warning, also once):
+give a longer \fB\-\-timeout\-ms\fR for a zone that takes longer. Only its first
+message is compared.
 .TP 8
 \fB\-\-server1\-transport <udp|tcp|tls|doh>\fR
 Force the transport protocol specifically for queries sent to

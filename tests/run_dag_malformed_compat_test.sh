@@ -62,7 +62,6 @@ fi
 OPTS="+tries=1 +time=2 +nocookie +noedns +noall +answer +comments"
 FAILED=0
 PASSED=0
-TC_NOT_COMPARED=""
 OUT="$TMP_DIR/out.txt"
 
 run() { # scenario [extra options]
@@ -232,17 +231,13 @@ if command -v dig >/dev/null 2>&1 && dig -v 2>&1 | grep -q "DiG 9\.20\."; then
             # Unlike dig, dag prints a truncated UDP answer before the TCP retry and adds the comparison summary
             # (checked with flag-tc above). In the default format the part from ";; Truncated, retrying in TCP mode."
             # up to the summary must equal dig's; with +yaml everything but the first (UDP) message document;
-            # +short has no such marker and is not compared.
+            # +short prints the TCP answer only, as dig.
             if [ "$mode" = "+yaml" ] && grep -q 'socket_protocol: UDP' "$TMP_DIR/dag.raw" &&
                grep -q 'socket_protocol: TCP' "$TMP_DIR/dag.raw"; then
                 CUR="$sc $mode (vs dig, TCP message)"
                 awk '/^- type: MESSAGE/ { m++ } m != 1' "$TMP_DIR/dag.raw" > "$TMP_DIR/dag.tc"
                 mv "$TMP_DIR/dag.tc" "$TMP_DIR/dag.raw"
             elif grep -qE '[|] UDP +[|]' "$TMP_DIR/dag.raw" && grep -qE '[|] TCP +[|]' "$TMP_DIR/dag.raw"; then
-                if [ "$mode" = "+short" ]; then
-                    TC_NOT_COMPARED="$TC_NOT_COMPARED $sc"
-                    continue
-                fi
                 CUR="$sc $mode (vs dig, from the TCP retry on)"
                 sed -n '/^;; Truncated, retrying in TCP mode\./,$p' "$TMP_DIR/dig.raw" > "$TMP_DIR/dig.tc"
                 sed -n '/^;; Truncated, retrying in TCP mode\./,$p' "$TMP_DIR/dag.raw" |
@@ -263,7 +258,6 @@ if command -v dig >/dev/null 2>&1 && dig -v 2>&1 | grep -q "DiG 9\.20\."; then
             fi
         done
     done
-    [ -n "$TC_NOT_COMPARED" ] && echo "NOTE: +short not compared with dig after a TC retry (intentional difference):$TC_NOT_COMPARED"
 else
     echo "SKIP: dig 9.20 not installed; direct comparison not run"
 fi

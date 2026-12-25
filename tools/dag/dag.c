@@ -66,6 +66,7 @@ static server_result_t *g_results = NULL;
 static int g_result_cap = 0;
 static int g_result_inited = 0; // rows whose resp_buf is valid (a copy or NULL): rows past g_server_count are reused, their copy freed then
 int g_server_count = 0; // Number of registered rows
+static bool g_rows_of_list = false; // they are of a list of servers (@A,B)
 
 /* The message of a row: a copy of exactly n octets (a zone transfer keeps one row per message, up to MAX_DAG_RESULT_ROWS: a 64 KiB
  * buffer in every row made 4096 messages 270 MB, dag#4).  false (resp_len 0) when out of memory: said once, as the callers go on
@@ -358,6 +359,7 @@ const char *tsig_rcode_name(uint16_t error) {
  * サーバが TSIG の Error を立てて返した応答 (RFC 8945 §5.3.2 の BADSIG/BADKEY、§5.2.3 の BADTIME) は
  * "tsig indicates error"、こちらで MAC や鍵が合わなければ "tsig verify failure"、時刻のずれは
  * "clocks are unsynchronized"、TSIG がなければ "expected a TSIG or SIG(0)"。 */
+static const display_opts_t *g_discard_dopt;   /* the options of the query being executed, see below */
 void print_tsig_verify_error(int err, const uint8_t *resp, size_t n) {
     if (err == 0) return;
     const char *why;
@@ -367,8 +369,9 @@ void print_tsig_verify_error(int err, const uint8_t *resp, size_t n) {
     else if (resp && tsig_parse_rr(resp, n, &rr) > 0 && rr.error != 0) why = "tsig indicates error";
     else if (err == 18) why = "clocks are unsynchronized";
     else why = "tsig verify failure";
-    printf(";; Couldn't verify signature: %s\n", why);
-    fflush(stdout);
+    FILE *out = g_discard_dopt && g_discard_dopt->yaml ? stderr : stdout;   /* (dig +yaml says nothing: it is not YAML) */
+    fprintf(out, ";; Couldn't verify signature: %s\n", why);
+    fflush(out);
 }
 
 /* BIND の dns_ttl_totext(verbose) と同じ表記: "2 weeks", "1 day 1 hour 1 minute 1 second", "0 seconds"。
@@ -2232,7 +2235,7 @@ KARIDNS_TOOL_FN bool print_one_rr(const uint8_t *pkt, size_t pkt_len, size_t *of
     axfr_count_rr(axfr_state);
     if (type == 6) {
         check_axfr_soa(axfr_state, pkt, pkt_len, name, &pkt[hdr], rdlen);
-        if (axfr_state && axfr_state->is_axfr && axfr_state->soa_seen_count > 1 && dopt && dopt->onesoa) {
+        if (axfr_state && axfr_state->is_axfr && !axfr_state->is_ixfr && axfr_state->soa_seen_count > 1 && dopt && dopt->onesoa) {
             *offset = rdata_start + rdlen;
             return true;
         }
@@ -2457,7 +2460,10 @@ KARIDNS_TOOL_FN void print_sent_query(const uint8_t *pkt, size_t pkt_len, const 
     }
 
     /* dig はゾーン転送のクエリを転送の応答と同じ形 (RR だけ) で出す */
-    if (first_qtype == 252 || first_qtype == 251) {
+    if ((first_qtype == 252 || first_qtype == 251) && (dopt->xfr_comments || dopt->xfr_question)) {
+        qdopt.show_comments = dopt->xfr_comments;
+        qdopt.show_question = dopt->xfr_question;
+    } else if (first_qtype == 252 || first_qtype == 251) {
         axfr_state_t qstate = {0};
         for (int i = 0; i < ancount + nscount + arcount; i++) {
             if (!print_one_rr(pkt, pkt_len, &offset, &qstate, dopt)) break;
@@ -3150,24 +3156,32 @@ void print_response(const uint8_t *pkt, size_t pkt_len, axfr_state_t *axfr_state
 
     uint16_t full_rcode = edns.present ? (((uint16_t)edns.ext_rcode << 4) | rcode) : rcode;
 
-    if (axfr_state && axfr_state->is_axfr) {
-        /* dig と同じく、ゾーン転送の応答は RR だけを並べる。エラー RCODE の応答は、含まれる RR (TSIG など) の後に
-         * "; Transfer failed." を出して転送を終える。 */
+    display_opts_t xfr_dopt;
+    if (axfr_state && axfr_state->is_axfr && (dopt->xfr_comments || dopt->xfr_question)) {
+        xfr_dopt = *dopt;   /* header and question were asked for: the message is shown as any other */
+        xfr_dopt.show_comments = dopt->xfr_comments;
+        xfr_dopt.show_question = dopt->xfr_question;
+        dopt = &xfr_dopt;
+    } else if (axfr_state && axfr_state->is_axfr) {
+        /* dig と同じく、ゾーン転送の応答は RR だけを並べる。 */
         size_t offset = 12;
         for (int i = 0; i < ps.count[0]; i++) {
             size_t next;
             if (skip_wire_name(pkt, pkt_len, offset, &next) != 0 || next + 4 > pkt_len) return;
             offset = next + 4;
         }
+        if (!dopt->show_answer) axfr_scan_message(axfr_state, pkt, pkt_len);
         for (int i = 0; i < ps.count[1] + ps.count[2] + ps.count[3]; i++) {
-            if (!print_one_rr(pkt, pkt_len, &offset, i < ps.count[1] ? axfr_state : NULL, dopt)) break;
+            const bool in_answer = i < ps.count[1];
+            if (in_answer ? dopt->show_answer : i < ps.count[1] + ps.count[2] ? dopt->show_authority : dopt->show_additional) {
+                if (!print_one_rr(pkt, pkt_len, &offset, in_answer ? axfr_state : NULL, dopt)) break;
+            } else {
+                size_t next;
+                if (skip_wire_name(pkt, pkt_len, offset, &next) != 0 || next + 10 > pkt_len) break;
+                offset = next + 10 + (size_t)((pkt[next + 8] << 8) | pkt[next + 9]);
+            }
         }
-        if (full_rcode != 0) {
-            printf("; Transfer failed.\n");
-            axfr_state->failed = true;
-            axfr_state->axfr_complete = true;
-            return;
-        }
+        /* (what ends the transfer without its last SOA: axfr_judge_message(), of the caller) */
         return;
     }
 
@@ -3258,8 +3272,8 @@ void print_response(const uint8_t *pkt, size_t pkt_len, axfr_state_t *axfr_state
     }
     g_dag_pseudo_opt_off = SIZE_MAX;
     g_dag_show_stray_opt = false;
-    /* dig: every section shown with comments ends with an empty line, so the last one is followed by one */
-    if (any_section) printf("\n");
+    /* dig: the header and every section shown with comments end with an empty line, so the last one is followed by one */
+    if (any_section || (dopt->show_comments && gap)) printf("\n");
 }
 
 /* ========================================================================
@@ -3370,7 +3384,7 @@ static void print_lookup_preamble(const query_opts_t *qo, const display_opts_t *
                                   const uint8_t *pkt, size_t pkt_len, bool no_hexdump_query);
 static void print_lookup_stats(const display_opts_t *dopt, const query_opts_t *qo, long long elapsed_usec,
                                const char *server, int port, bool use_tcp, bool is_xfr,
-                               int total_records, int msg_count, size_t total_bytes, bool tsig_warning);
+                               unsigned total_records, int msg_count, size_t total_bytes, bool tsig_warning);
 
 /* +showbadvers / +showbadcookie: 再送の前に捨てる応答を、dig と同じく 1 回分の問い合わせとして
  * (見出し・応答・統計) 出す。dig はこの応答の COOKIE に状態を付けない。 */
@@ -3398,7 +3412,7 @@ static void show_discarded_answer(const uint8_t *resp, size_t n, axfr_state_t *a
 /* ";; Query time" から ";; MSG SIZE" / ";; XFR size" までの統計と、その後の空行 (dig と同じ) */
 static void print_lookup_stats(const display_opts_t *dopt, const query_opts_t *qo, long long elapsed_usec,
                                const char *server, int port, bool use_tcp, bool is_xfr,
-                               int total_records, int msg_count, size_t total_bytes, bool tsig_warning) {
+                               unsigned total_records, int msg_count, size_t total_bytes, bool tsig_warning) {
     time_t now = time(NULL);
     char time_buf[64];
     /* dig: "Tue Oct 06 06:49:22 UTC 2026" (zero-padded day) */
@@ -3419,7 +3433,7 @@ static void print_lookup_stats(const display_opts_t *dopt, const query_opts_t *q
     printf(";; SERVER: %s#%d(%s) (%s)\n", (g_last_server_ip[0] ? g_last_server_ip : server), port, server, proto_name);
     printf(";; WHEN: %s\n", time_buf);
     if (is_xfr) {
-        printf(";; XFR size: %d records (messages %d, bytes %zu)\n", total_records, msg_count, total_bytes);
+        printf(";; XFR size: %u records (messages %d, bytes %zu)\n", total_records, msg_count, total_bytes);
     } else {
         printf(";; MSG SIZE  rcvd: %zu\n", total_bytes);
     }
@@ -3510,6 +3524,22 @@ static int dag_tcp_check_answer(int sock, const uint8_t *pkt, size_t pkt_len, ui
                    timed_out ? "timed out" : "end of file");
             return -1;
         }
+    }
+}
+
+/* The next message of a transfer (dig recv_done()): 0 = it is in resp, 1 = dig ends the lookup with it (the reason is printed; exit status 0), -1 = the stream has ended before the
+ * transfer had (g_dag_recv_error).  A message with another opcode is passed over.  Another ID is only a warning, of the caller. */
+static int axfr_next_message(int tcp_sock, const query_opts_t *qo, const uint8_t *pkt, size_t pkt_len, uint8_t *resp, size_t resp_cap, ssize_t *n) {
+    for (;;) {
+        g_dag_recv_error = NULL;
+        *n = do_axfr_recv_next(tcp_sock, qo, resp, resp_cap);
+        if (*n < 0) return -1;
+        if (*n < 12) {
+            printf(";; ERROR: short (< header size) message\n");
+            return 1;
+        }
+        if (has_break(BRK_QR_BIT, NULL, NULL) || has_break(BRK_TOO_SHORT, NULL, NULL) || dag_check_answer(pkt, pkt_len, resp, (size_t)*n)) return 0;
+        if (((pkt[2] >> 3) & 0x0F) == ((resp[2] >> 3) & 0x0F)) return 1;   /* question mismatch */
     }
 }
 
@@ -3604,9 +3634,16 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
     server_result_t *sres = NULL;
     bool retry_tcp = false;
     bool tc_retried = false;
+    int xfr_attempts = 0;      /* the attempts of a transfer that was cut: it is asked for again as long as +tries allows, then at the next address, as in dig */
+    bool xfr_retry = false;
+    bool xfr_begun = false;    /* a record of a transfer that was cut has come (and been printed): the rest is not looked for at another address, two transfers in one output are no zone */
+    bool preamble_carry = false;
+    const bool show_notes = !dopt->short_mode && !dopt->yaml && (qtype == 252 || qtype == 251 ? dopt->xfr_comments : dopt->show_comments);   /* the remarks between two attempts, as in dig */
+    dag_server_first_address();
 
     do {
         retry_tcp = false;
+        xfr_retry = false;
         struct timespec start_ts;
         clock_gettime(CLOCK_MONOTONIC, &start_ts);
         clock_gettime(CLOCK_REALTIME, &g_dag_query_time);
@@ -3620,9 +3657,10 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
         /* dig と同じく、コマンド行の見出しと (dag 独自の) クエリのダンプは最初に何かを表示する時点で出す:
          * +qr なら送信時、そうでなければ応答の表示時。BADVERS/BADCOOKIE の再送メッセージはその前に出る。
          * 検索リストの途中の候補 (NXDOMAIN で次へ進む) は +showsearch でなければ何も表示しない (D-14)。 */
-        bool preamble_done = false;
+        bool preamble_done = preamble_carry;
+        preamble_carry = false;
         if (dopt->show_query_message) {
-            print_lookup_preamble(qo, dopt, qname, qtype_s, server, port, use_tcp, pkt, pkt_len, no_hexdump_query);
+            if (!preamble_done) print_lookup_preamble(qo, dopt, qname, qtype_s, server, port, use_tcp, pkt, pkt_len, no_hexdump_query);
             preamble_done = true;
             print_sent_query(pkt, pkt_len, server, port, use_tcp, qo, dopt);
         }
@@ -3634,7 +3672,7 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
 
         static uint8_t resp[65535];
         ssize_t n = -1;
-        int attempts = 0;
+        int attempts = xfr_attempts;
         int max_tries = (qo->tries < 1) ? 1 : qo->tries;
         
         int tcp_sock = -1;
@@ -3642,9 +3680,11 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
          * fails ends with a DIG_ERROR document instead */
         bool saved_suppress = g_dag_suppress_stdout;
         if (dopt->yaml) g_dag_suppress_stdout = true;
-        while (attempts < max_tries) {
+        /* dig: the first address of the name has all of +tries, each one after it has one */
+        while (attempts < max_tries || (!xfr_begun && dag_server_next_address(server, eff_qo.pref_family) && (attempts = max_tries - 1, true))) {
             attempts++;
             bool tcp_eof_reported = false; /* X-43: dig prints no "retrying" line after a TCP end of file */
+            g_dag_recv_error = NULL;
             if (eff_qo.use_doh) {
                 n = do_doh_exchange(server, port, &eff_qo, pkt, pkt_len, resp, sizeof(resp), eff_qo.timeout_sec);
                 if (n > 0) break;
@@ -3688,6 +3728,10 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
                     continue;
                 }
             }
+            if (g_dag_recv_error && !tcp_eof_reported) {   /* the connection was there and ended without the answer */
+                printf(";; communications error to %s#%d: %s\n", g_last_server_ip[0] ? g_last_server_ip : server, port, g_dag_recv_error);
+                tcp_eof_reported = true;
+            }
             if (attempts < max_tries && !tcp_eof_reported) {
                 if (!dopt->short_mode) printf(";; connection timed out; retrying...\n");
             }
@@ -3710,12 +3754,8 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
                 show_discarded_answer(resp, (size_t)n, &axfr_state, qo, dopt, qname, qtype_s, server, port, use_tcp,
                                       pkt, pkt_len, no_hexdump_query, &preamble_done, &start_ts);
             }
-            if (bc_round == 0) {
-                printf(";; BADCOOKIE, retrying.\n");
-            } else {
-                printf(";; BADCOOKIE, retrying in TCP mode.\n");
-                use_tcp = true;
-            }
+            if (show_notes) printf(";; BADCOOKIE, retrying%s.\n", bc_round ? " in TCP mode" : "");
+            if (bc_round) use_tcp = true;
             eff_qo.server_cookie_len = bc_edns.server_cookie_len;
             memcpy(eff_qo.server_cookie, bc_edns.server_cookie, bc_edns.server_cookie_len);
             pkt_len = build_and_sign_query(pkt, sizeof(pkt), qname, qtype, &eff_qo, request_mac, &request_mac_len);
@@ -3733,7 +3773,7 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
                         show_discarded_answer(resp, (size_t)n, &axfr_state, qo, dopt, qname, qtype_s, server, port, use_tcp,
                                               pkt, pkt_len, no_hexdump_query, &preamble_done, &start_ts);
                     }
-                    printf(";; BADVERS, retrying with EDNS version %d.\n", eff_qo.edns_version - 1);
+                    if (show_notes) printf(";; BADVERS, retrying with EDNS version %d.\n", eff_qo.edns_version - 1);
                 }
                 eff_qo.edns_version -= 1;
                 pkt_len = build_and_sign_query(pkt, sizeof(pkt), qname, qtype, &eff_qo, request_mac, &request_mac_len);
@@ -3754,6 +3794,21 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
             }
             if (tcp_sock >= 0) close(tcp_sock);
             return 0;
+        }
+        /* dig +nofail: a SERVFAIL is not the answer as long as the name has another address, which gets the attempts that are left */
+        if (n >= 12 && qo->nofail && (resp[3] & 0x0F) == 2 && get_server_addr_count(server, port, eff_qo.pref_family) > 1) {
+            char from[sizeof(g_last_server_ip)];
+            memcpy(from, g_last_server_ip, sizeof(from));
+            const bool next = dag_server_next_address(server, eff_qo.pref_family);
+            if (show_notes) printf(";; Got SERVFAIL reply from %s%s\n", from, next ? ", trying next server" : "");
+            if (next) {
+                if (tcp_sock >= 0) close(tcp_sock);
+                close_cached_tcp();
+                preamble_carry = preamble_done;
+                xfr_attempts = attempts - 1;
+                xfr_retry = true;
+                continue;
+            }
         }
         if (n <= 0) {
             if (!preamble_done) {
@@ -3791,13 +3846,20 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
         int total_records = 0;
         size_t total_bytes = 0;
         bool had_tsig_fail = false;
-        bool last_msg_had_tsig = false;
+        bool last_msg_had_tsig = false, last_msg_no_tsig = false;
         int unsigned_msg_count = 0;
         uint8_t unsigned_accum[262144];
         size_t unsigned_accum_len = 0;
         
         int start_index = g_server_count;
         bool bad_packet = false;
+        /* a transfer over a stream: it ends with its last SOA or with a message that dig takes for its end, and it is cut in every other case */
+        const bool xfr_stream = axfr_state.is_axfr && (use_tcp || eff_qo.use_tls || eff_qo.use_doh);
+        const char *xfr_cut = NULL;
+        bool xfr_id_told = false;
+        uint8_t sent_mac[64];
+        const size_t sent_mac_len = request_mac_len;
+        memcpy(sent_mac, request_mac, sizeof(sent_mac));
         sres = alloc_result_row();
 
         do {
@@ -3805,7 +3867,10 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
                 uint16_t resp_id = (resp[0] << 8) | resp[1];
                 /* the ID of the message actually sent (a --hex payload carries its own ID) */
                 uint16_t expected_id = pkt_len >= 2 ? (uint16_t)((pkt[0] << 8) | pkt[1]) : 0;
-                if (resp_id != expected_id) {
+                if (resp_id != expected_id && msg_index > 1) {
+                    if (!xfr_id_told && !dopt->yaml) printf(";; WARNING: ID mismatch: expected ID %u, got %u\n", expected_id, resp_id);   /* (dig: once) */
+                    xfr_id_told = true;
+                } else if (resp_id != expected_id) {
                     fprintf(stderr, ";; Warning: ID mismatch: expected %u, got %u\n", expected_id, resp_id);
                 }
             }
@@ -3841,6 +3906,7 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
                 int err = tsig_verify_packet(resp, (size_t)n, &qo->tsig_key, request_mac, request_mac_len,
                                              unsigned_accum, unsigned_accum_len, (msg_index > 1),
                                              resp_mac, &resp_mac_len);
+                last_msg_no_tsig = err == -1;
                 if (err == 0) {
                     if (resp_mac_len > 0 && resp_mac_len <= sizeof(request_mac)) {
                         memcpy(request_mac, resp_mac, resp_mac_len);
@@ -3892,6 +3958,7 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
                 preamble_done = true;
             }
 
+            const bool xfr_first = axfr_state.rr_count == 0;
             if (!dopt->short_mode) {
                 if (!dopt->yaml && !no_hexdump_response && dopt->show_comments) {
                     const char *resp_proto = "UDP";
@@ -3910,18 +3977,19 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
                     hexdump(resp, (size_t)n);
                     printf("\n");
                 }
-                if (dopt->yaml && axfr_state.is_axfr && response_full_rcode(resp, (size_t)n) != 0) {
+                if (dopt->yaml && axfr_state.is_axfr && ((resp[6] << 8) | resp[7]) == 0) {
                     /* dig +yaml: 失敗した転送はヘッダだけを出して "; Transfer failed." */
                     display_opts_t fail_dopt = *dopt;
-                    fail_dopt.show_comments = fail_dopt.show_question = fail_dopt.show_answer =
-                        fail_dopt.show_authority = fail_dopt.show_additional = false;
+                    fail_dopt.show_answer = fail_dopt.show_authority = fail_dopt.show_additional = false;
+                    fail_dopt.show_comments = dopt->xfr_comments;
+                    fail_dopt.show_question = dopt->xfr_question;
                     print_response_yaml(resp, (size_t)n, server, port, use_tcp, &fail_dopt);
-                    printf("; Transfer failed.\n");
-                    axfr_state.failed = axfr_state.axfr_complete = true;
                 } else if (dopt->yaml && axfr_state.is_axfr) {
                     /* dig +yaml は転送の応答を RR だけで出す (OPT 疑似セクションと質問は出さない) */
                     display_opts_t xfr_dopt = *dopt;
-                    xfr_dopt.show_comments = xfr_dopt.show_question = false;
+                    xfr_dopt.show_comments = dopt->xfr_comments;
+                    xfr_dopt.show_question = dopt->xfr_question;
+                    if (dopt->onesoa && !axfr_state.is_ixfr) xfr_dopt.yaml_soas = xfr_first ? 1 : 2;
                     axfr_scan_message(&axfr_state, resp, (size_t)n);   /* the end of the transfer (the other output modes find it while printing) */
                     print_response_yaml(resp, (size_t)n, server, port, use_tcp, &xfr_dopt);
                 } else if (dopt->yaml) {
@@ -3929,14 +3997,14 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
                 } else {
                     print_response(resp, (size_t)n, &axfr_state, &resp_dopt);
                 }
-            } else if (axfr_state.is_axfr && response_full_rcode(resp, (size_t)n) != 0) {
-                printf("; Transfer failed.\n");
-                axfr_state.failed = axfr_state.axfr_complete = true;
             } else {
                 /* X-44: like dig +short, only the answers that parsed (a malformed RR and what follows it are not
                  * shown; the warning was printed above) */
                 dag_parse_t short_ps;
                 dag_parse_message(resp, (size_t)n, &short_ps);
+                if (axfr_state.is_axfr) print_parse_diagnostics(resp, (size_t)n, &short_ps, xfr_first ? 1 : 2, dopt->query_header_only);   /* (of another answer: above) */
+                /* +short: as dig, a truncated UDP answer that is asked again over TCP is not shown (the other formats show both); it keeps its row */
+                const bool retry_follows = !use_tcp && !tc_retried && !eff_qo.ignore_tc && n >= 4 && (resp[2] & 0x02) != 0;
                 uint16_t ancount = short_ps.count[1];
                 size_t off = 12;
                 uint16_t qdcount = short_ps.count[0];
@@ -3950,12 +4018,10 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
                         uint32_t ttl = ((uint32_t)resp[nxt+4]<<24)|((uint32_t)resp[nxt+5]<<16)|((uint32_t)resp[nxt+6]<<8)|resp[nxt+7];
                         uint16_t rdlen = (resp[nxt+8]<<8)|resp[nxt+9];
                         axfr_count_rr(&axfr_state);
-                        if (type == 6) {
-                            check_axfr_soa(&axfr_state, resp, n, name, &resp[nxt], rdlen);
-                            if (axfr_state.is_axfr && axfr_state.soa_seen_count > 1 && dopt && dopt->onesoa) {
-                                off = nxt + 10 + rdlen;
-                                continue;
-                            }
+                        if (type == 6) check_axfr_soa(&axfr_state, resp, n, name, &resp[nxt], rdlen);   /* (dig +short: +onesoa counts for nothing) */
+                        if (!dopt->show_answer || retry_follows) {
+                            off = nxt + 10 + rdlen;
+                            continue;
                         }
                         if (dopt->explicit_ttlid) {
                             if (dopt->ttlunits) {
@@ -3977,21 +4043,31 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
             }
 
 
-            bool has_more = axfr_state.is_axfr && !axfr_state.axfr_complete &&
-                            (use_tcp || eff_qo.use_tls || eff_qo.use_doh);
+            if (axfr_state.is_axfr && (xfr_stream || response_full_rcode(resp, (size_t)n) != 0)) axfr_judge_message(&axfr_state, resp, (size_t)n, xfr_first && xfr_stream);
+            if (xfr_stream && dopt->yaml) {   /* (dig +yaml says nothing, and the records before look like a zone) */
+                dag_parse_t yaml_ps;
+                dag_parse_message(resp, (size_t)n, &yaml_ps);
+                if (yaml_ps.fatal) fprintf(stderr, ";; Got bad packet: %s: the zone transfer has ended before its last SOA\n", yaml_ps.fatal);
+            }
+            bool has_more = xfr_stream && !axfr_state.axfr_complete;
 
             if (has_more) {
-                if (msg_index >= 100000) {
-                    fprintf(stderr, ";; AXFR aborted: exceeded 100000 messages without a closing SOA\n");
-                    break;
-                }
                 if (sres) g_server_count++;
-                n = do_axfr_recv_next(tcp_sock, &eff_qo, resp, sizeof(resp));
-                if (n <= 0) {
+                /* dig: once a transfer has begun a message may take four times the time limit */
+                if (msg_index == 1) set_socket_timeouts(tcp_sock >= 0 ? tcp_sock : g_cached_conn.sock, eff_qo.timeout_sec * 4);
+                g_dag_suppress_stdout = saved_suppress || dopt->yaml;   /* (X-44: as for the first message) */
+                const int next = axfr_next_message(tcp_sock, &eff_qo, pkt, pkt_len, resp, sizeof(resp), &n);
+                g_dag_suppress_stdout = saved_suppress;
+                if (next != 0) {
                     sres = NULL;
+                    if (next < 0) xfr_cut = g_dag_recv_error ? g_dag_recv_error : "end of file";
+                    else {
+                        axfr_state.failed = true;
+                        if (dopt->yaml) fprintf(stderr, ";; A message that is too short or has another question: the zone transfer has ended before its last SOA\n");
+                    }
                     break;
                 }
-                msg_index++;
+                if (msg_index < INT_MAX) msg_index++;   /* (no limit but the user's, as in dig: a message takes no memory once MAX_DAG_RESULT_ROWS are kept) */
                 sres = alloc_result_row();
             } else {
                 break;
@@ -4002,14 +4078,30 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
             close(tcp_sock);
             tcp_sock = -1;
         }
-        if (!qo->keep_tcp_open && axfr_state.is_axfr) {
+        if ((!qo->keep_tcp_open || xfr_cut || axfr_state.failed) && axfr_state.is_axfr) {
             close_cached_tcp();
+        }
+        if (xfr_cut) {
+            if (!dopt->yaml)
+                printf(";; communications error to %s#%d: %s\n", g_last_server_ip[0] ? g_last_server_ip : server, port, xfr_cut);
+            xfr_begun |= axfr_state.rr_count > 0;
+            if (attempts < max_tries || (!xfr_begun && dag_server_next_address(server, eff_qo.pref_family))) {
+                preamble_carry = preamble_done;
+                g_server_count = start_index;   /* (the rows of the attempt that was cut) */
+                xfr_attempts = attempts < max_tries ? attempts : max_tries - 1;
+                xfr_retry = true;
+                memcpy(request_mac, sent_mac, sizeof(sent_mac));
+                request_mac_len = sent_mac_len;
+                continue;
+            }
+            if (dopt->yaml) printf("- type: DIG_ERROR\n  message: |\n    no servers could be reached\n");
+            else printf(";; no servers could be reached\n");
         }
 
         if (qo->want_tsig && axfr_state.is_axfr && axfr_state.axfr_complete && !axfr_state.failed) {
             if (!last_msg_had_tsig) {
                 had_tsig_fail = true;
-                fprintf(stderr, ";; WARNING: final AXFR message MUST contain TSIG but none was found (RFC 8945 §5.4 violation)\n");
+                if (last_msg_no_tsig) fprintf(stderr, ";; WARNING: final AXFR message MUST contain TSIG but none was found (RFC 8945 §5.4 violation)\n");
             }
         }
 
@@ -4026,11 +4118,12 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
             }
         }
 
-        if (!dopt->short_mode && !dopt->yaml && dopt->show_stats && !axfr_state.failed && !bad_packet) {
+        if (!dopt->short_mode && !dopt->yaml && dopt->show_stats && !axfr_state.failed && !xfr_cut && !bad_packet) {
             print_lookup_stats(dopt, qo, elapsed_usec, server, port, use_tcp, qtype == 252 || qtype == 251,
-                               total_records, msg_index, total_bytes, qo->want_tsig && had_tsig_fail);
+                               xfr_stream ? axfr_state.rr_count : (unsigned)total_records, msg_index, total_bytes, qo->want_tsig && had_tsig_fail);
         }
         if (tcp_sock >= 0) close(tcp_sock);
+        if (xfr_cut) return 9;
 
         /* Intentional difference from dig: the truncated UDP answer is printed and recorded (comparison table,
          * +ldnsz) before the TCP retry (RFC 7766 §5), so the transport fallback can be inspected. */
@@ -4049,7 +4142,7 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
                 tc_retried = true;
             }
         }
-    } while (retry_tcp);
+    } while (retry_tcp || xfr_retry);
 
     if (qo->check_dns64prefix) {
         run_dns64prefix_check(server, port, qo, use_tcp, no_hexdump_query, no_hexdump_response, dopt);
@@ -4072,10 +4165,10 @@ static bool results_comparable(const server_result_t *a, const server_result_t *
 
 /* show_table: +trace / +trace2 / +nssearch / +search の行はそれぞれ別の質問への応答なので、
  * 比較表は出さない (dig も出さない)。+ldnsz の URL は全行を使う。 */
-KARIDNS_TOOL_FN void print_multi_server_summary(bool use_ldnsz, bool is_yaml, bool is_trace, bool show_table) {
+KARIDNS_TOOL_FN void print_multi_server_summary(bool use_ldnsz, bool is_yaml, bool short_mode, bool is_trace, bool show_table) {
     if (is_yaml || g_server_count == 0) return;
 
-    if (g_server_count > 1 && show_table) {
+    if (g_server_count > 1 && show_table && (!short_mode || g_rows_of_list)) {   /* (+short: only the servers of a list are compared) */
 
     int max_server_len = 18;
     for (int i = 0; i < g_server_count; i++) {
@@ -4194,9 +4287,10 @@ void finish_query_tuple(const query_spec_t *s) {
     bool used_nofail = s->qo.nofail && !s->test_all && !s->do_trace && !s->do_trace2 && !s->do_nssearch &&
                        s->server_arg && strchr(s->server_arg, ',') != NULL;
     if (!used_nofail)
-        print_multi_server_summary(s->use_ldnsz, s->dopt.yaml, s->do_trace || s->do_trace2,
+        print_multi_server_summary(s->use_ldnsz, s->dopt.yaml, s->dopt.short_mode, s->do_trace || s->do_trace2,
                                    !(s->do_trace || s->do_trace2 || s->do_nssearch));
     g_server_count = 0;
+    g_rows_of_list = false;
 }
 
 
@@ -4524,6 +4618,55 @@ KARIDNS_TOOL_FN_INLINE void add_search_candidate(char candidates[8][512], int *c
     (*count)++;
 }
 
+/* One entry of an @ list: NAME, NAME:PORT, NAME#PORT, [IPv6] or [IPv6]:PORT.  Returns the name (in tok, which is changed) */
+static const char *split_server_entry(char *tok, int port, int *srv_port, bool quiet) {
+    *srv_port = port; // -p のデフォルト値
+    char *hash = strchr(tok, '#');
+    if (hash) {
+        *hash = '\0';
+        char *endptr;
+        long p = strtol(hash + 1, &endptr, 10);
+        if (*endptr == '\0' && p > 0 && p <= 65535) {
+            *srv_port = (int)p;
+        } else {
+            if (!quiet) fprintf(stderr, "warning: invalid port '%s' for server '%s'; using default %d\n", hash + 1, tok, port);
+        }
+    } else if (tok[0] == '[') {
+        // [IPv6]:port 記法
+        char *close = strchr(tok, ']');
+        if (close) {
+            *close = '\0';
+            tok++; // '[' をスキップ
+            if (close[1] == ':' && close[2] != '\0') {
+                char *endptr;
+                long p = strtol(close + 2, &endptr, 10);
+                if (*endptr == '\0' && p > 0 && p <= 65535) {
+                    *srv_port = (int)p;
+                } else {
+                    if (!quiet) fprintf(stderr, "warning: invalid port '%s' for server '%s'; using default %d\n", close + 2, tok, port);
+                }
+            }
+        } else {
+            if (!quiet) fprintf(stderr, "warning: unclosed IPv6 bracket in server entry '%s'\n", tok);
+        }
+    } else {
+        // IPv4/FQDN: 最後の ':' をポート区切りとして扱う
+        char *first_colon = strchr(tok, ':');
+        if (first_colon && !strchr(first_colon + 1, ':')) {
+            // ':' が1つだけ → IPv4:port
+            *first_colon = '\0';
+            char *endptr;
+            long p = strtol(first_colon + 1, &endptr, 10);
+            if (*endptr == '\0' && p > 0 && p <= 65535) {
+                *srv_port = (int)p;
+            } else {
+                if (!quiet) fprintf(stderr, "warning: invalid port '%s' for server '%s'; using default %d\n", first_colon + 1, tok, port);
+            }
+        }
+    }
+    return tok;
+}
+
 KARIDNS_TOOL_FN int run_single_job(const char *qname, const char *qtype_s, const char *server_arg, int port,
                           bool use_tcp, bool force_udp, bool test_all, bool norecurse,
                           bool adflag, bool cdflag, bool aaflag, bool tcflag, bool zflag,
@@ -4593,57 +4736,16 @@ KARIDNS_TOOL_FN int run_single_job(const char *qname, const char *qtype_s, const
                 fprintf(stderr, "warning: too many servers specified, only the first %d will be used\n", MAX_DAG_SERVERS);
                 break;
             } else {
-                int srv_port = port; // -p のデフォルト値
-                char *hash = strchr(tok, '#');
-                if (hash) {
-                    *hash = '\0';
-                    char *endptr;
-                    long p = strtol(hash + 1, &endptr, 10);
-                    if (*endptr == '\0' && p > 0 && p <= 65535) {
-                        srv_port = (int)p;
-                    } else {
-                        fprintf(stderr, "warning: invalid port '%s' for server '%s'; using default %d\n", hash + 1, tok, port);
-                    }
-                } else if (tok[0] == '[') {
-                    // [IPv6]:port 記法
-                    char *close = strchr(tok, ']');
-                    if (close) {
-                        *close = '\0';
-                        tok++; // '[' をスキップ
-                        if (close[1] == ':' && close[2] != '\0') {
-                            char *endptr;
-                            long p = strtol(close + 2, &endptr, 10);
-                            if (*endptr == '\0' && p > 0 && p <= 65535) {
-                                srv_port = (int)p;
-                            } else {
-                                fprintf(stderr, "warning: invalid port '%s' for server '%s'; using default %d\n", close + 2, tok, port);
-                            }
-                        }
-                    } else {
-                        fprintf(stderr, "warning: unclosed IPv6 bracket in server entry '%s'\n", tok);
-                    }
-                } else {
-                    // IPv4/FQDN: 最後の ':' をポート区切りとして扱う
-                    char *first_colon = strchr(tok, ':');
-                    if (first_colon && !strchr(first_colon + 1, ':')) {
-                        // ':' が1つだけ → IPv4:port
-                        *first_colon = '\0';
-                        char *endptr;
-                        long p = strtol(first_colon + 1, &endptr, 10);
-                        if (*endptr == '\0' && p > 0 && p <= 65535) {
-                            srv_port = (int)p;
-                        } else {
-                            fprintf(stderr, "warning: invalid port '%s' for server '%s'; using default %d\n", first_colon + 1, tok, port);
-                        }
-                    }
-                }
-                servers[server_count] = tok;
+                int srv_port = 0;
+                const char *name = split_server_entry(tok, port, &srv_port, false);
+                servers[server_count] = name;
                 server_ports[server_count] = srv_port;
                 server_count++;
             }
             tok = strtok_r(NULL, ",", &save);
         }
     }
+    if (server_count > 1) g_rows_of_list = true;
     if (server_count == 0) {
         fprintf(stderr, "Server must start with '@', e.g. @192.0.2.1 or @192.0.2.1:10053,192.0.2.2\n");
         free(server_list_buf);
@@ -4707,7 +4809,7 @@ KARIDNS_TOOL_FN int run_single_job(const char *qname, const char *qtype_s, const
                 const char *server = servers[si];
                 int srv_port = server_ports[si];
                 
-                if (server_count > 1) {
+                if (server_count > 1 && !dopt->yaml) {   /* (+yaml: a document) */
                     printf("\n;; ===============================================\n");
                     printf(";; Server: %s\n", server);
                     printf(";; ===============================================\n");
@@ -5036,6 +5138,16 @@ static const plus_bool_opt_t PLUS_BOOL_OPTS[] = {
     {"hexdump-response", offsetof(query_spec_t, no_hexdump_response), true},
 };
 
+/* The type of a query was given.  dig then hides header and question of a transfer, but for a +comments or +question before the first name; an option after the type counts again
+ * ("+all x AXFR" shows records, "x AXFR +all" everything) */
+static void xfr_type_given(query_spec_t *spec) {
+    uint16_t t = 0;
+    if (strncasecmp(spec->qtype_s, "IXFR", 4) == 0 || (resolve_qtype(spec->qtype_s, &t) && (t == 251 || t == 252))) {
+        spec->dopt.xfr_comments = spec->plus_comments;
+        spec->dopt.xfr_question = spec->plus_question;
+    }
+}
+
 /* Apply arg ("+X" or "+noX", already canonical) when it is in PLUS_BOOL_OPTS; false when it is not. */
 static bool apply_plus_bool_opt(const char *arg, query_spec_t *spec) {
     if (arg[0] != '+') return false;
@@ -5046,6 +5158,13 @@ static bool apply_plus_bool_opt(const char *arg, query_spec_t *spec) {
         else if (strncmp(arg + 1, "no", 2) == 0 && strcmp(arg + 3, o->name) == 0) on = false;
         else continue;
         *(bool *)((char *)spec + o->offset) = (on != o->inverted);
+        if (strcmp(o->name, "comments") == 0) {
+            spec->dopt.xfr_comments = on;
+            if (!spec->own_line) spec->plus_comments = on;
+        } else if (strcmp(o->name, "question") == 0) {
+            spec->dopt.xfr_question = on;
+            if (!spec->own_line) spec->plus_question = on;
+        }
         return true;
     }
     return false;
@@ -5109,6 +5228,7 @@ static int parse_query_arg(int argc, char **argv, int i, query_spec_t *spec) {
         return 1;
     } else if (strcmp(arg, "+short") == 0) {
         spec->dopt.short_mode = true;
+        spec->dopt.show_answer = true;   /* as dig: a +noall or +noanswer after it prints nothing */
         return 1;
     } else if (strcmp(arg, "+noshort") == 0) {
         spec->dopt.short_mode = false;
@@ -5162,6 +5282,7 @@ static int parse_query_arg(int argc, char **argv, int i, query_spec_t *spec) {
     }
     if (strcmp(arg, "-t") == 0 && i + 1 < argc) {
         spec->qtype_s = argv[i + 1];
+        xfr_type_given(spec);
         return 2;
     }
     if (strcmp(arg, "-q") == 0 && i + 1 < argc) {
@@ -5424,12 +5545,12 @@ static int parse_query_arg(int argc, char **argv, int i, query_spec_t *spec) {
             /* hex dumps are display output too: "+noall +answer" prints only the answer, like dig (T-07) */
             spec->dopt.show_question = spec->dopt.show_answer = spec->dopt.show_authority =
                 spec->dopt.show_additional = spec->dopt.show_comments = spec->dopt.show_stats =
-                spec->dopt.show_cmd = false;
+                spec->dopt.show_cmd = spec->dopt.xfr_comments = spec->dopt.xfr_question = false;
             spec->no_hexdump_query = spec->no_hexdump_response = true;
         } else if (strcmp(arg, "+all") == 0) {
             spec->dopt.show_question = spec->dopt.show_answer = spec->dopt.show_authority =
                 spec->dopt.show_additional = spec->dopt.show_comments = spec->dopt.show_stats =
-                spec->dopt.show_cmd = true;
+                spec->dopt.show_cmd = spec->dopt.xfr_comments = spec->dopt.xfr_question = true;
             spec->no_hexdump_query = spec->no_hexdump_response = false;
         } else if (strcmp(arg, "+multiline") == 0 || strcmp(arg, "+multi") == 0) {
             spec->dopt.multiline = true;
@@ -5948,6 +6069,7 @@ static int parse_query_arg(int argc, char **argv, int i, query_spec_t *spec) {
     } else if (is_qtype_syntax_or_known(arg)) {
         if (!spec->qtype_s) {
             spec->qtype_s = arg;
+            xfr_type_given(spec);
         } else if (!spec->qname) {
             spec->qname = arg;
         }
@@ -5956,6 +6078,7 @@ static int parse_query_arg(int argc, char **argv, int i, query_spec_t *spec) {
             spec->qname = arg;
         } else if (!spec->qtype_s) {
             spec->qtype_s = arg;
+            xfr_type_given(spec);
         }
     }
     return 1;
@@ -5968,6 +6091,41 @@ bool dag_tls_line_ok(int argc, char **argv) {
         if (dag_tls_value_missing(argv[i])) {
             fprintf(stderr, "Usage:  dag [@server] [-p port] [name] [type] [options]\n");
             return false;
+        }
+        const int n = get_arg_consume_count(argc, argv, i);
+        i += n > 0 ? n : 1;
+    }
+    return true;
+}
+
+/* The name after each @ of a line has an address, as in dig: else none of its queries is sent (the reason is printed; exit status 1).  A line of a batch file is passed over, and
+ * the next one is read.  In a list (@A,B,C: only dag has these) one name with an address is enough: the others are servers that cannot be reached, each with its row in the comparison.
+ * +trace2 looks a name up by itself, from the root. */
+bool dag_servers_ok(int argc, char **argv, const query_spec_t *spec, bool batch_line) {
+    int family = spec->qo.pref_family;
+    if (spec->do_trace2) return true;
+    for (int i = 1; i < argc; ) {
+        if (strcmp(argv[i], "-4") == 0) family = AF_INET;
+        else if (strcmp(argv[i], "-6") == 0) family = AF_INET6;
+        else if (strncmp(argv[i], "+trace2", 7) == 0) return true;
+        const int n = get_arg_consume_count(argc, argv, i);
+        i += n > 0 ? n : 1;
+    }
+    for (int i = 1; i < argc; ) {
+        for (int say = 0; argv[i][0] == '@' && say < 2; say++) {   /* (looked up once: the second turn finds the answers of the first) */
+            char *list = strdup(argv[i] + 1), *save = NULL;
+            int bad = 0, good = 0;
+            for (char *tok = list ? strtok_r(list, ", \t", &save) : NULL; tok && !good; tok = strtok_r(NULL, ", \t", &save)) {
+                int port;
+                const char *name = split_server_entry(tok, 0, &port, true);
+                const char *why = *name ? server_lookup_error(name, family) : NULL;
+                if (!why) good++;
+                else bad++;
+                if (say) fprintf(stderr, "%scouldn't get address for '%s': %s%s\n", batch_line ? "" : "dag: ", name, why, batch_line ? ": skipping lookup" : "");
+            }
+            free(list);
+            if (good || !bad) break;
+            if (say) return false;
         }
         const int n = get_arg_consume_count(argc, argv, i);
         i += n > 0 ? n : 1;
@@ -6419,10 +6577,15 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (!dag_servers_ok(argc, argv, &global_spec, false)) {
+        free_query_opts(&global_spec.qo);
+        return 1;
+    }
+
     // -f バッチファイルモードの処理
     if (global_spec.batch_file) {
         int batch_rc = execute_batch_spec(&global_spec);
-        print_multi_server_summary(global_spec.use_ldnsz, global_spec.dopt.yaml, global_spec.do_trace || global_spec.do_trace2,
+        print_multi_server_summary(global_spec.use_ldnsz, global_spec.dopt.yaml, global_spec.dopt.short_mode, global_spec.do_trace || global_spec.do_trace2,
                                    !(global_spec.do_trace || global_spec.do_trace2 || global_spec.do_nssearch));
 #ifndef _WIN32
         if (global_spec.qo.mem_debug) {
@@ -6450,6 +6613,7 @@ int main(int argc, char **argv) {
     bool any_nssearch = global_spec.do_nssearch;
     for (int q = 0; q < query_count; q++) {
         query_spec_t local_spec = global_spec;
+        local_spec.own_line = true;
         deep_copy_query_opts(&local_spec.qo, &global_spec.qo);
         if (q > 0) local_spec.qo.cmd_banner_style = CMD_BANNER_NONE; /* dig: one banner for the command line */
         if (queries[q].start < queries[q].end) {
@@ -6482,7 +6646,7 @@ int main(int argc, char **argv) {
     if (query_count <= 1) {
         bool used_nofail_failover = global_spec.qo.nofail && (!global_spec.test_all) && (!global_spec.do_trace) && (!global_spec.do_trace2) && (!global_spec.do_nssearch) && (!global_spec.batch_file) && (global_spec.server_arg && strchr(global_spec.server_arg, ',') != NULL);
         if (!used_nofail_failover) {
-            print_multi_server_summary(global_spec.use_ldnsz, global_spec.dopt.yaml, any_trace, !any_trace && !any_nssearch);
+            print_multi_server_summary(global_spec.use_ldnsz, global_spec.dopt.yaml, global_spec.dopt.short_mode, any_trace, !any_trace && !any_nssearch);
         }
     }
 

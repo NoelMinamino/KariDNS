@@ -91,8 +91,8 @@ async function browser(svc, { idb = fakeIdb(), jar = {}, languages = ['en'], hoo
     button: (re) => byText(root, 'button', re),
     form: (label) => findAll(root, (e) => e.tagName === 'FORM' && e.getAttribute('aria-label') === label)[0],
     has: (re) => until(() => re.test(root.textContent), re),
-    async signIn(password = svc.operator.password) {
-      input('operator').value = svc.operator.sealed;
+    async signIn(password = svc.operator.password, operator = svc.operator) {
+      input('operator').value = operator.sealed;
       input('password').value = password;
       ui.form('Sign in').submit();
     },
@@ -220,6 +220,123 @@ test('the page: a session that ends (in the live view, and at a request), a resu
     const down = await browser(svc, { hook: () => problem(500, 'internal') });
     assert.match(down.text(), /internal error/);
     assert.ok(down.input('operator'));
+  } finally {
+    await svc.close();
+  }
+});
+
+test('the cookie was replaced in another tab by the same person: the live view and what the person does go on, the sign-out too', async () => {
+  const svc = await service(answer);
+  try {
+    const [idb, jar, asked] = [fakeIdb(), {}, []];
+    const one = await browser(svc, { idb, jar, hook: (url) => { asked.push(url.split('/v1')[1]); } });
+    // (they wait at the form: a sign-out would end the session of the first tab as well)
+    const [two, three, four] = [await browser(svc, { idb, jar }), await browser(svc, { idb, jar }), await browser(svc, { idb, jar })];
+    await one.signIn();
+    await one.has(/no list/);
+    fillEntry(one, 'ns1', ['reload']);
+    await one.has(/Name ns1.*1 zones/);
+    await two.signIn();
+    await two.has(/Name ns1/);
+    // the session of the first sign-in ends (its idle time: nothing uses it any more), and the stream with it
+    asked.length = 0;
+    svc.app.sessions.end([...svc.app.sessions.map.keys()][0]);
+    await until(() => one.clock.pending() > 0, 'the answer to the question after the stream');
+    assert.deepEqual(asked, ['/fleet/status', '/auth/me', '/fleet/status'], 'the token was renewed and the question repeated');
+    assert.equal(one.input('operator'), undefined);
+    assert.ok(!/refused as unsafe/.test(one.text()));
+    for (let i = 0; i < 4; i++) { await until(() => one.clock.pending() > 0, 'the timer'); await one.clock.advance(15000); }
+    await until(() => asked.at(-1) === '/fleet/stream' && svc.app.fleet.streams.size === 2, 'the stream again');
+    // replaced once more, and now the person acts
+    await three.signIn();
+    await three.has(/Name ns1/);
+    one.input('pick-ns1').checked = true;
+    one.form('Action on the selected servers').submit();
+    await one.has(/Name ns1: OK - done/);
+    assert.equal(svc.calls.filter((c) => c[1] === 'reload').length, 1);
+    await four.signIn();
+    await four.has(/Name ns1/);
+    one.button(/^Log out$/).click();
+    await until(() => one.input('operator'), 'the form');
+    assert.ok(!/refused as unsafe/.test(one.text()));
+    assert.deepEqual([svc.app.sessions.map.size, jar.cookie], [2, ''], 'the session of the cookie is over');
+  } finally {
+    await svc.close();
+  }
+});
+
+test('another person signed in in another tab: the screen of the first goes, nothing is done as the second, and nothing of the first comes later', async () => {
+  const svc = await service(answer);
+  try {
+    const [idb, jar] = [fakeIdb(), {}];
+    const bob = await createOperator(svc.app.fleet.sealer, 'bob', svc.app.settings);
+    const names = () => [...svc.app.sessions.map.values()].map((s) => s.principal.name);
+    let late = null;
+    let views = 0;                                                     // the live views the first tab asked for: one for each time the list is shown
+    const one = await browser(svc, { idb, jar, hook: (url) => (url.endsWith('/fleet/stream') ? (views += 1, problem(503, 'busy')) : late && /\/fleet\/(seal|import)$/.test(url) ? new Promise((resolve) => { late.give = resolve; }) : undefined) });
+    const two = await browser(svc, { idb, jar });
+    await one.signIn();
+    await one.has(/no list/);
+    fillEntry(one, 'ns1', ['reload']);
+    await one.has(/Name ns1/);
+    fillEntry(one, 'BAD');
+    await one.has(/The request was not valid/);
+    await two.signIn(bob.password, bob);
+    await two.has(/Name ns1/);
+    // the live view finds it
+    await until(() => one.clock.pending() > 0, 'the timer');
+    await one.clock.advance(15000);
+    await one.has(/Your session has ended/);
+    assert.ok(one.input('operator'));
+    assert.ok(!/Name ns1|The request was not valid/.test(one.text()), one.text());
+    // what a person does finds it: the sign-out of bob is not the sign-out of alice
+    await one.signIn();
+    await one.has(/Name ns1/);
+    two.button(/^Log out$/).click();
+    await until(() => two.input('operator'), 'the form');
+    assert.ok(!/Name ns1/.test(two.text()));
+    assert.deepEqual(names(), ['alice', 'bob', 'alice']);
+    one.input('pick-ns1').checked = true;
+    one.form('Action on the selected servers').submit();
+    await one.has(/Name ns1: OK - done/);
+    // an answer that comes when the person is gone, good or bad, is not shown
+    const entry = { id: 'ns9', name: 'Name ns9', endpoint: '192.0.2.9:1', fingerprint: FP, rights: ['status'] };
+    for (const last of [problem(500, 'internal'), reply(200, { sealed: 'kfs1.z', servers: [entry] })]) {
+      late = {};
+      fillEntry(one, 'ns9');
+      await until(() => late.give, 'the request');
+      svc.app.sessions.map.clear();
+      await until(() => one.clock.pending() > 0, 'the timer');
+      await one.clock.advance(15000);
+      await one.has(/Your session has ended/);
+      const shown = views;
+      late.give(last);
+      if (last.ok) await until(() => idb.data.get('servers') === 'kfs1.z', 'the saving');
+      await new Promise((r) => { setTimeout(r, 50); });
+      assert.ok(one.input('operator'));
+      assert.ok(!/Name ns9|internal error/.test(one.text()), one.text());
+      assert.equal(views, shown, 'the list was not shown, not for a moment either');
+      late = null;
+      if (!last.ok) { await one.signIn(); await one.has(/Name ns1/); }
+    }
+    // the same for a list that does not open (the text above is none)
+    await one.signIn();
+    await one.has(/could not be opened/);
+    await until(() => two.input('operator'), 'the form');
+    await two.signIn(bob.password, bob);
+    await two.has(/could not be opened/);
+    one.button(/^Try again$/).click();
+    await until(() => one.input('operator'), 'the form');
+    await one.signIn();
+    await one.has(/could not be opened/);
+    late = {};
+    one.button(/^Try again$/).click();
+    await until(() => late.give, 'the request');
+    one.button(/^Log out$/).click();
+    await until(() => one.input('operator'), 'the form');
+    late.give(problem(400, 'seal-invalid'));
+    await new Promise((r) => { setTimeout(r, 50); });
+    assert.ok(one.input('operator'));
   } finally {
     await svc.close();
   }
@@ -412,10 +529,18 @@ test('watch: without a stream the state is asked again every interval; a problem
   // the stream: events in pieces, a problem, the end of the session; and a 401 at once
   told.length = 0;
   const stream = (...parts) => ({ ok: true, status: 200, body: new ReadableStream({ start(c) { for (const p of parts) c.enqueue(new TextEncoder().encode(p)); c.close(); } }) });
-  next = () => stream('event: status\nda', 'ta: {"n":1}\n\nevent: problem\ndata: {"code":"busy"}\n\n: a comment\n\n', 'event: end\ndata: {"code":"unauthenticated"}\n\nevent: status\ndata: {}\n\n');
+  const ending = () => stream('event: status\nda', 'ta: {"n":1}\n\nevent: problem\ndata: {"code":"busy"}\n\n: a comment\n\n', 'event: end\ndata: {"code":"unauthenticated"}\n\n');
+  next = (url) => (url.endsWith('/stream') ? ending() : problem(401, 'unauthenticated'));
   (await make()).watch(on);
   await wait(3);
   assert.deepEqual(told, [1, 'busy', 'end']);
+  // ... but the browser may have another session by now
+  told.length = 0;
+  next = (url) => (url.endsWith('/stream') ? ending() : reply(200, { n: 2 }));
+  const goesOn = (await make()).watch(on);
+  await wait(3);
+  assert.deepEqual(told, [1, 'busy', 2]);
+  goesOn();
   told.length = 0;
   next = () => problem(401, 'unauthenticated');
   (await make()).watch(on);

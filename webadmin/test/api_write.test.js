@@ -4,9 +4,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
-import { deploy, cast, makeRun, ok, exit, applyDoc, entry } from './helpers.js';
+import { ORIGIN, deploy, cast, makeRun, ok, exit, applyDoc, entry } from './helpers.js';
 import { EventEmitter } from 'node:events';
 import { listen, Router, readBody } from '../lib/http.js';
+import { authenticate } from '../lib/session.js';
 
 const KZ = '/opt/karidns-zone';
 const KCTL = '/opt/karictl';
@@ -844,6 +845,25 @@ test('readBody: the body, the limit, a stream that fails, a client that goes', a
   e.emit('end');
   assert.equal((await t).length, 0);
   await assert.rejects(readBody(fake(), 10, 20), (x) => x.status === 408);
+});
+
+test('a client that goes while the database is asked who it is: the request is over at once, not after the time for its body', async () => {
+  const d = await deploy();
+  const until = async (fn) => { for (let i = 0; i < 400; i++) { if (fn()) return; await new Promise((r) => { setTimeout(r, 5); }); } assert.fail('it did not happen'); };
+  try {
+    await cast(d);
+    const s = await d.login('root', 'correct horse battery');
+    const client = new AbortController();
+    d.app.authenticate = async (app, ctx, route) => {
+      await authenticate(app, ctx, route);
+      client.abort();
+      await until(() => ctx.res.closed);
+    };
+    await assert.rejects(fetch(`${d.base}/auth/logout`, { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: ORIGIN, Cookie: `karidns_session=${s.cookie}`, 'X-KariDNS-CSRF': s.csrf }, body: '{}', signal: client.signal }), { name: 'AbortError' });
+    await until(() => d.log.lines.some((l) => l.includes('POST /auth/logout')));
+  } finally {
+    await d.close();
+  }
 });
 
 // ---------------------------------------------------------------------------------------------------------------------------------- the request timeout
