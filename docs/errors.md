@@ -16,7 +16,9 @@ The code names the problem. Use it in alert rules and to find the line in the ta
 - `[Frontend]` stands for `[Frontend 0]`, `[Frontend 1]`, ... too: the number is the router.
 - An error at the start is also printed on standard error, there without the code in some cases.
 
-The messages of `karicheck` have codes of their own ([karicheck(8)](karicheck.md)). Codes for the network control channel will be added with that function.
+Which codes deserve an alarm, and how a person is told: [monitoring.md](monitoring.md).
+
+The messages of `karicheck` have codes of their own ([karicheck(8)](karicheck.md)).
 
 ## The start
 
@@ -42,7 +44,7 @@ The messages of `karicheck` have codes of their own ([karicheck(8)](karicheck.md
 
 | Code | Lines | Meaning | Likely cause | What to do |
 |---|---|---|---|---|
-| `proc.died` | critical; `[Manager]` | a process of the server ended by itself or was killed; the server stops | A crash (`proc.crashed` follows or precedes), a kill from outside, or an error the process has logged before. | Read the lines before it. The server starts again by itself only with `restart-on-crash yes;` and only after a crash (`proc.restart.scheduled` follows). **After a SIGKILL, which is also how the kernel ends a process when memory runs out, it stays down in every case: start it by hand.** For lack of memory see `db.memory`. |
+| `proc.died` | critical; `[Manager]` | a process of the server ended by itself or was killed; the server stops | A crash (`proc.crashed` follows), a kill from outside, or an error the process has logged before. | The line names the process and its signal or exit status; read the lines before it. The server starts again by itself only with `restart-on-crash yes;` and only after a crash (`proc.restart.scheduled` follows). **After a SIGKILL, which is also how the kernel ends a process when memory runs out, it stays down in every case: start it by hand.** For lack of memory see `db.memory`. |
 | `proc.crashed` | critical, warning; `[Manager]` | a process of the server crashed; the line says where its crash record is, or why there is none | A bug in the server, or a fault of the hardware. | Keep `karidns.crash` and report it (`karictl support-report`). When the record could not be written, make `options { directory }` writable for the user who starts the server. |
 | `proc.thread-lost` | critical, error; `[Backend]`, `[Frontend]` | a worker, a router or the thread for DNS over TLS could no longer wait for its events and gave up | `kevent` fails again and again: a lack of kernel resources, or a bug. | Restart the server; the line has the system error. Report it if it comes back. |
 | `proc.restart.scheduled` | warning; `[Manager]` | restart-on-crash starts the server again after a crash | See the `proc.crashed` or `proc.died` line before it. | Nothing at once: the server comes back by itself. Changes of dynamic updates (RFC 2136) are lost; find the cause of the crash. |
