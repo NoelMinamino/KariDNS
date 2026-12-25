@@ -1,7 +1,7 @@
 // tests/signzone_rollover_keys.mjs - what karidns-signer does between the export and karidns-signzone sign, for tests/run_signzone_rollover_test.sh: the signer's own functions
 // (signer/lib/pipeline.js) make the input and choose the keys and the mode.
 //   node signzone_rollover_keys.mjs PIPELINE.JS EXPORT INPUT NOW KEY...     KEY: FILE-STEM,FLAGS,ALGORITHM,TAG,ACTIVE(1|0),DNSKEY-RDATA
-// prints the mode options, then the stems of the keys that sign.
+// prints the mode options, then each key as the signer gives it to karidns-signzone sign: STEM,1 (it signs) or STEM,0 (it is published only).
 import { pathToFileURL } from 'node:url';
 const [lib, src, dst, now, ...words] = process.argv.slice(2);
 const p = await import(pathToFileURL(lib));
@@ -11,7 +11,6 @@ const keys = words.map((w) => {
 });
 const was = await p.prepareInput(src, dst, keys.map((k) => k.dnskey));
 const { signers } = p.signingKeys(keys, was);
-const mode = p.signingMode(signers);
-const anew = p.signAnew(mode, signers, was, Number(now));
+const { mode, anew } = p.signingPlan(signers, was, Number(now));
 console.log(`${mode === 'csk' ? '-z' : '-x'}${anew ? ' --no-reuse' : ''}`);
-console.log(signers.map((k) => k.stem).join(' '));
+console.log(keys.map((k) => `${k.stem},${signers.includes(k) ? 1 : 0}`).join(' '));

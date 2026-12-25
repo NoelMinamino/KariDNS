@@ -1,0 +1,28 @@
+. 300 IN SOA ns1. hm. 1 7200 3600 1209600 300
+. 300 IN RRSIG SOA 15 0 300 20261021131320 20260921131320 1403 . QUO3MJkysBTJOXJPjrzPRHNOusiYmo3bk1QyUn+NboGGb0gU3guFtg6E LdrzMZKkpxJxuihZrmJWrrfruvGOCw==
+. 300 IN NS ns1.
+. 300 IN RRSIG NS 15 0 300 20261021131320 20260921131320 1403 . VTydsfe9Ki9Qa7Yf4Iw5U4FkGc5JulwXshz8b6uIS81hvY2246sPdlU5 Xz+Z+HrzGN4+c4vJtV3MgeMsfyP1BQ==
+. 300 IN NSEC *. NS SOA RRSIG NSEC DNSKEY
+. 300 IN RRSIG NSEC 15 0 300 20261021131320 20260921131320 1403 . +j4pi9qVq2OgBfwJPPwtXuM5HN5k2leSsTFD1fKwA1EWgJJYjCY0Rg9S 7G+1YinzN9RoqrYgOH7AAo3JAQ8hBg==
+. 300 IN DNSKEY 257 3 15 7q/JD1+KWOuDlJhlluEqsGEMn2t+W7Shu32nHhMzCmU=
+. 300 IN RRSIG DNSKEY 15 0 300 20261021131320 20260921131320 1403 . bHLbYkrAFxWtV3dWkqIoWKiyzbANfk+7ZI5WKpwMWplnf4hQW5m56qn5 M1Jud9ih5ItkHAx4/y1T9ME4DeiBBg==
+*. 300 IN TXT "w"
+*. 300 IN RRSIG TXT 15 0 300 20261021131320 20260921131320 1403 . yHedVJnw4mtESuTSgbUYSejKWhl1v10UGbHsZbhlFFdDEWcU7rLPhRTc ADU8+GxtfhMdu40tbA/7EBBgPVcqAQ==
+*. 300 IN NSEC aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.com. TXT RRSIG NSEC
+*. 300 IN RRSIG NSEC 15 0 300 20261021131320 20260921131320 1403 . 3M64uIdov+ZhnHA17YbxHviCpmjZxiQx8v81JqiQZPRkMlbYLJlbSq1T R3yma/TnduaaPw4kH3TDToC6VUZJBw==
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.com. 300 IN TXT "w"
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.com. 300 IN RRSIG TXT 15 0 300 20261021131320 20260921131320 1403 . yHedVJnw4mtESuTSgbUYSejKWhl1v10UGbHsZbhlFFdDEWcU7rLPhRTc ADU8+GxtfhMdu40tbA/7EBBgPVcqAQ==
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.com. 300 IN NSEC foo. TXT RRSIG NSEC
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.com. 300 IN RRSIG NSEC 15 4 300 20261021131320 20260921131320 1403 . YvsLdghnweePPSzKrr1d0ANoCtuAoLmTd9tGIgNIIBNf9iYyVCA7YE4+ UzOB6tHiz/raIR10iyS7tIgO/CgYCw==
+foo. 300 IN TXT "w"
+foo. 300 IN RRSIG TXT 15 0 300 20261021131320 20260921131320 1403 . yHedVJnw4mtESuTSgbUYSejKWhl1v10UGbHsZbhlFFdDEWcU7rLPhRTc ADU8+GxtfhMdu40tbA/7EBBgPVcqAQ==
+foo. 300 IN NSEC ns1. TXT RRSIG NSEC
+foo. 300 IN RRSIG NSEC 15 1 300 20261021131320 20260921131320 1403 . W9j7Xuc/Y2qGaiAfD+HvNt9t+Wl7dTGOqN47zo25k7P1C+il+u9HUWKe fpnl0xXynESbBBMZxcQ53SGKQPu+Aw==
+ns1. 300 IN A 192.0.2.1
+ns1. 300 IN RRSIG A 15 1 300 20261021131320 20260921131320 1403 . VVc6PFr6jxAwaiUtrraGMFGH7+aAx45OHhQzUpJ4CKPuWXpUcRzrom1N VMLKvVAG4mWBIiYXj8O2qohDgJr7BA==
+ns1. 300 IN NSEC other. A RRSIG NSEC
+ns1. 300 IN RRSIG NSEC 15 1 300 20261021131320 20260921131320 1403 . 9t5ShKgD9JdafTvVunm0LRdQT3LqY89nNl3ZVCIuPUDgKCh6MhyaRnFt Vm7npmPY1/Hrhp2RTQbLTsUg/It8DA==
+other. 300 IN TXT "o"
+other. 300 IN RRSIG TXT 15 1 300 20261021131320 20260921131320 1403 . eN3uEZdxWEctbCCHUuTrM4TN5tcpgHcXiRXvS8vjz9CEcarZbTfY7o5U eXKvP82BhPb3aes7kXQJulE7gZQQAA==
+other. 300 IN NSEC . TXT RRSIG NSEC
+other. 300 IN RRSIG NSEC 15 1 300 20261021131320 20260921131320 1403 . V9XSCom6jD+6naBw5deE72VKQU2EvVaUv3YQ8Phjp5suz/sEbIJ5SdLn GxdorQcEvxOvIzQHQEbO3R3ADhztDQ==

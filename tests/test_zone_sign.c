@@ -802,8 +802,9 @@ static const uint8_t *g_kf_rd;
 static size_t g_kf_rdlen;
 static bool g_kf_priv;
 static bool g_kf_active = true;
-static bool kf_find(void *ud, uint8_t alg, uint16_t tag, uint8_t *rdata, size_t *rdlen, bool *has_private, bool *active) {
+static bool kf_find(void *ud, uint8_t alg, uint16_t tag, uint8_t *rdata, size_t *rdlen, bool *has_private, bool *elsewhere, bool *active) {
     (void)ud;
+    *elsewhere = false;
     if (alg != g_kf_alg || tag != g_kf_tag) return false;
     memcpy(rdata, g_kf_rd, g_kf_rdlen);
     *rdlen = g_kf_rdlen;
@@ -2429,6 +2430,22 @@ static void test_verify_bind_default(void) {
     size_t l3 = zd_signed_data(b3, &h, &expd, 1);
     size_t l4 = zd_signed_data_wild(b2, &h, &expd, 1);
     CHECK(l3 == l4 && memcmp(b3, b2, l3) == 0 && zd_signed_data_wild_size(&expd, 1, sizeof(apex), 4) == l3);
+    /* Labels 0 is the wildcard of the root (RFC 4034 section 3.1.3): "*." is the owner, of one label and of many (a long name before it: nothing is left from it) */
+    zone_arena_t ro;
+    CHECK(load_arena("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.c.d.e. 600 IN A 192.0.2.99\nfoo. 600 IN A 192.0.2.99\nx.y. 600 IN A 192.0.2.99\n"
+                     "*. 600 IN A 192.0.2.99\n", ".", &ro));
+    zone_canon_rr_t rr[4];
+    for (int i = 0; i < 4; i++) CHECK(zone_canon_rr(&ro.records[i], &rr[i]));
+    h.labels = 0;
+    h.signer = &apex[12];
+    h.signer_len = 1;
+    size_t lw = zd_signed_data(b1, &h, &rr[3], 1);
+    for (int i = 0; i < 4; i++) {
+        size_t le = zd_signed_data_wild(b2, &h, &rr[i], 1);
+        CHECK(le == lw && memcmp(b1, b2, le) == 0 && zd_signed_data_wild_size(&rr[i], 1, 1, 0) == lw);
+    }
+    for (int i = 0; i < 4; i++) free(rr[i].wire);
+    zone_arena_destroy(&ro);
     free(wild.wire);
     free(expd.wire);
     free(unrel.wire);
@@ -3464,6 +3481,62 @@ static void test_smart(void) {
     reset_keys();
 }
 
+/* a key of the DNSKEY RRset whose private key is not there is in BIND's key list all the same: the key file that is the same key revoked takes its place (dnssec-revoke -r), and
+ * syncupdate() looks at its CDS and CDNSKEY */
+static size_t g_gone;
+static bool kl_gone(void *ud, uint8_t alg, uint16_t tag, const uint8_t *dnskey, size_t dnskey_len, zs_key_t *out) {
+    return tag != g_zk[g_gone].tag && kl_smart(ud, alg, tag, dnskey, dnskey_len, out);
+}
+static void test_smart_public(void) {
+    printf("[TEST] smart signing: a key of the zone with no private key: revoked, CDS and CDNSKEY...\n");
+    reset_keys();
+    size_t k = add_gen(13, 257, false, false), z = add_gen(13, 256, false, false), r = add_gen(8, 257, false, false);
+    km(k, -10, -10, -1, UNSET, UNSET, UNSET, UNSET);                     /* Revoke has come */
+    km(z, -10, -10, UNSET, UNSET, UNSET, UNSET, UNSET);
+    km(r, -10, -10, UNSET, UNSET, UNSET, -100, UNSET);
+    zs_key_t rp[3];
+    memcpy(&rp[0], &g_zk[k], sizeof(rp[0])); memcpy(&rp[1], &g_zk[z], sizeof(rp[0]));
+    zs_params_t p;
+    sinkc_t sc;
+    zs_stats_t st;
+    char err[256] = "", want[200];
+    size_t in2[2] = { k, z };
+    char *zin = zone_with_dnskeys(in2, 2, 3600);
+    g_gone = k;
+    smart_params(&p, rp, 2);
+    p.keyload = kl_gone;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(zin, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(count(sc.out.p, " IN DNSKEY ") == 2 && count(sc.out.p, " IN DNSKEY 385 ") == 1 && count(sc.out.p, " IN DNSKEY 257 ") == 0);
+    snprintf(want, sizeof(want), "Removing revoked key example.com/%u/ECDSAP256SHA256 from DNSKEY RRset.\n", g_zk[k].tag);
+    CHECK(has(sc.allinfo, want));
+    free(sc.out.p);
+    free(zin);
+    /* an RSA key: its CDNSKEY is published too (a long RDATA) */
+    memcpy(&rp[0], &g_zk[r], sizeof(rp[0]));
+    smart_params(&p, rp, 2);
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(ZSMALL, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(count(sc.out.p, " IN CDNSKEY ") == 1 && count(sc.out.p, " IN CDS ") == 1);
+    char *signed1 = sc.out.p;
+    /* its private key is gone: the CDS and CDNSKEY stay while -G asks for them, and go when it does not */
+    g_gone = r;
+    smart_params(&p, rp + 1, 1);
+    p.keyload = kl_gone;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(signed1, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(count(sc.out.p, " IN CDNSKEY ") == 1 && count(sc.out.p, " IN CDS ") == 1);
+    free(sc.out.p);
+    p.sync_digests = 0;
+    p.sync_cdnskey = false;
+    memset(&sc, 0, sizeof(sc));
+    CHECK(do_sign(signed1, "example.com.", &p, &sc, &st, err, sizeof(err)) == 0);
+    CHECK(count(sc.out.p, " IN CDNSKEY ") == 0 && count(sc.out.p, " IN CDS ") == 0);
+    free(sc.out.p);
+    free(signed1);
+    reset_keys();
+}
+
 /* ---------------------------------------------------------------------------------------------- */
 /* the zone text of BIND (dns_zone_masterfmt.c): the expected text is what BIND 9.20.30 wrote for the same records (measured) */
 /* ---------------------------------------------------------------------------------------------- */
@@ -3692,8 +3765,9 @@ static size_t sigs_of(const char *text, const char *owner, uint16_t type, const 
 
 /* a key file that is there for (algorithm, key tag) but is the other key of the two */
 static const zs_key_t *g_eq_other;
-static bool kf_other(void *ud, uint8_t alg, uint16_t tag, uint8_t *rdata, size_t *rdlen, bool *has_private, bool *active) {
+static bool kf_other(void *ud, uint8_t alg, uint16_t tag, uint8_t *rdata, size_t *rdlen, bool *has_private, bool *elsewhere, bool *active) {
     (void)ud;
+    *elsewhere = false;
     if (alg != g_eq_other->alg || tag != g_eq_other->tag) return false;
     memcpy(rdata, g_eq_other->dnskey, g_eq_other->dnskey_len);
     *rdlen = g_eq_other->dnskey_len;
@@ -4321,6 +4395,7 @@ int main(void) {
     test_dnskey_input();
     test_dnskey_bind_load();
     test_smart();
+    test_smart_public();
     test_masterfmt();
     test_masterfmt_owner_case();
     test_chain_rules();

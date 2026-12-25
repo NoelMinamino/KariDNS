@@ -417,6 +417,15 @@ sg_phase_variants() {
     sg_wait 60 "split.test: the zone is signed again with the new key (three DNSKEYs)" 'sg_try_export split.test; [ "$(sg_ndnskey split.test)" = 3 ]'
     sg_verify split.test split
     sg_eq "split.test: the DNSKEY RRset has three keys" "$(sg_ndnskey split.test)" 3
+    # a CSK zone gets a ZSK of the same algorithm, active at once, and then a name: caches have the DNSKEY RRset without the ZSK for its TTL yet, so the CSK signs the new name too
+    ctag=$(sg_sig "$T/out/opt.test.zone" '@' DNSKEY tag)
+    sg_request opt.test add 13 zsk
+    sg_wait 60 "opt.test: a ZSK is added to the CSK" '[ "$(sg_req_state opt.test)" = done ]'
+    printf '$ORIGIN opt.test.\n$TTL 300\nnew IN A 192.0.2.130\n' > "$T/z/opt.part"; chmod 644 "$T/z/opt.part"
+    sg_import opt.test "$T/z/opt.part" --mode merge
+    sg_wait 60 "opt.test: signed with two DNSKEYs and the new name" 'sg_try_export opt.test; [ "$(sg_ndnskey opt.test)" = 2 ] && [ -n "$(sg_sig "$T/out/opt.test.zone" new A tag)" ]'
+    sg_has "opt.test: ...which has a signature of the CSK, the one key every cache has" "$(sg_sig "$T/out/opt.test.zone" new A tag)" "^$ctag\$"
+    sg_verify opt.test
     # requests that cannot be done are answered failed, with a reason, and change nothing
     sg_newzone plain.test
     sg_request plain.test add 13 zsk
@@ -500,8 +509,9 @@ sg_phase_powerdns_key() {
     sg_due_now ex.test
     sg_wait 60 "ex.test: signed again with the published-only key left out (the new serial)" '[ "$(sg_state ex.test signed_serial)" != "'"$s0"'" ]'
     sg_verify ex.test
-    # (a signature that the retired key made over an RRset that did not change stays until it expires; karidns-signzone sign keeps it, as dnssec-signzone did)
-    sg_has "ex.test: the new SOA is signed by the key that is active (the PowerDNS key, tag $(cat "$T/pdns.tag"))" "$(sg_sig "$T/out/ex.test.zone" '@' SOA tag)" "^$(cat "$T/pdns.tag")\$"
+    # a signature that the retired key made over an RRset that did not change stays (caches may have it with the RRset), one that fails goes: BIND takes only one of them for an answer
+    sg_eq "ex.test: the new SOA is signed by the key that is active and by no other (the PowerDNS key, tag $(cat "$T/pdns.tag"))" "$(sg_sig "$T/out/ex.test.zone" '@' SOA tag)" "$(cat "$T/pdns.tag")"
+    sg_eq "ex.test: ...and www A, which has not changed, by both" "$(sg_sig "$T/out/ex.test.zone" www A tag | sort -u | wc -l | tr -d ' ')" 2
     sg_eq "ex.test: both DNSKEYs are still in the zone" "$(sg_ndnskey ex.test)" 2
     sg_eq "ex.test: no failure" "$(sg_state ex.test "attempts || '|' || coalesce(last_error, '-')")" "0|-"
 }

@@ -453,6 +453,7 @@ tests/test_dnssec_key.c
 tests/test_sig0_sign.c
 tests/test_dag_tools.c
 tests/fuzz/fuzz_dnssec_key_text.c
+tests/fuzz/fuzz_key_file.c
 tools/admin/karidns_signzone.c
 src/zone/dns_zone_sign.c
 

@@ -1,4 +1,4 @@
-.TH KARIDNS\-SIGNER 8 "2026-12-25" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-SIGNER 8 "2026-12-26" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-signer.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-signer \- keeps the zones of a KariDNS database (PostgreSQL or SQLite3)
@@ -605,17 +605,18 @@ are kept. The DNSKEY lines are replaced by the ones of the keys.
 <dir> \-d <dir> \-e now+<validity> \-i <refresh+jitter> \-j <jitter> \-N
 increment \-R \-u [\-3 \- \-H 0 [\-A]] [\-P] (\-z | \-x) [\-\-no\-reuse]
 [\-\-zonemd sha384|sha512] \-\-keys\-fd 3 <in>\fR, the options of
-\fBdnssec\-signzone\fR 9.20 with the same meaning; the \fBactive\fR keys come on
-descriptor 3 (keys named, as key files on the command line were). A CSK or a
-lone key signs everything (\fB\-z\fR); with a KSK and a ZSK only the KSK signs
-the DNSKEY RRset (\fB\-x\fR), when every algorithm that has an active KSK has an
-active ZSK too; otherwise every key signs everything (an algorithm rollover from
-or to a CSK, KEY ROLLOVER below; \fB\-\-no\-reuse\fR once when it has
-ended). The SOA serial is increased by one (\fB\-N increment\fR). Signatures
-that have more than \fBrefresh + jitter\fR left are kept (\fB\-i\fR), so a
-change does not re-sign the whole zone; a kept signature must verify (one that
-does not is made again: the signatures of the export come from a database other
-roles write). \fB\-R\fR drops the signatures of keys that are no longer in the
+\fBdnssec\-signzone\fR 9.20 with the same meaning; the keys come on descriptor 3
+(keys named, as key files on the command line were), those that are published
+only marked as not active. A CSK or a lone key signs everything (\fB\-z\fR);
+with a KSK and a ZSK only the KSK signs the DNSKEY RRset (\fB\-x\fR), when every
+algorithm that has an active KSK has an active ZSK too; otherwise every key
+signs everything (a CSK that has just got a ZSK, an algorithm rollover from or
+to a CSK, KEY ROLLOVER below; \fB\-\-no\-reuse\fR once when it has ended). The
+SOA serial is increased by one (\fB\-N increment\fR). Signatures that have more
+than \fBrefresh + jitter\fR left are kept (\fB\-i\fR), so a change does not
+re-sign the whole zone; a kept signature must verify (one that does not is made
+again: the signatures of the export come from a database other roles
+write). \fB\-R\fR drops the signatures of keys that are no longer in the
 zone. \fB\-u\fR (0.6.1) builds the chain again from the parameters above (a new
 salt, opt-out or NSEC <-> NSEC3 takes effect; without \fB\-u\fR a chain with
 another salt is refused) and keeps every signature over it that still
@@ -665,8 +666,12 @@ importer needs 6 s instead of 12 s, the export 1.3 s and \fBdnssec\-signzone\fR
 3.5 s of CPU more, and the export 290 MB more memory). So the gain is mostly in
 what is written and what an IXFR and the audit log carry, not in time. A retired
 key (published, not active) keeps the signatures it made over RRsets that did
-not change until they expire; on a changed RRset its old signature (invalid,
-harmless) stays next to the new one.
+not change until they are due (\fBrefresh\fR + \fBjitter\fR before they expire);
+on a changed RRset its old signature goes. (0.7.x, and \fBdnssec\-signzone\fR
+when it does not have the private key: the old signature stays also when it
+fails. BIND 9.20 as a resolver takes one failing signature for an answer and no
+more, \fBmax\-validation\-failures\-per\-fetch\fR, and an NXDOMAIN answer has up
+to four signed RRsets: it answered SERVFAIL.)
 .PP
 \fBOn error\fR nothing is written: the zone keeps its last good signed
 data. \fBattempts\fR is increased, \fBlast_error\fR is set (cut to 1 KB, no key
@@ -684,15 +689,13 @@ dropped.
 time, so some of them expire earlier than the new ones.) It is never sooner than
 one hour after a signing (or \fBvalidity\fR \[u2212] \fBrefresh\fR \[u2212]
 \fBjitter\fR, when that is shorter): an earliest expiration that is already
-within \fBrefresh\fR after a successful run (a signature that \fBsign\fR keeps
-but does not make again, such as one of a key made inactive in a rollover, or a
-wrong clock) is logged as a warning, and signing again at once would not change
-it. An expiration that is not a believable time (more than a year after the end
-of a fresh signature, or not a number) is logged and not stored; the zone is
-then looked at after \fBvalidity\fR \[u2212] \fBrefresh\fR \[u2212]
-\fBjitter\fR. The due zones are read in \fBnext_due\fR order with a limit (an
-index), so a million zones cost no full scan. A signer zone without a state row
-is due at once.
+within \fBrefresh\fR after a successful run (a wrong clock, for instance) is
+logged as a warning, and signing again at once would not change it. An
+expiration that is not a believable time (more than a year after the end of a
+fresh signature, or not a number) is logged and not stored; the zone is then
+looked at after \fBvalidity\fR \[u2212] \fBrefresh\fR \[u2212] \fBjitter\fR. The
+due zones are read in \fBnext_due\fR order with a limit (an index), so a million
+zones cost no full scan. A signer zone without a state row is due at once.
 .IP \(bu 2
 \fBOn change.\fR PostgreSQL: \fBLISTEN karidns_changes\fR (and a look at the
 change log every 30 s as a safety net); a look reads only the rows of the log it
@@ -988,15 +991,20 @@ key import K<zone>.+013+<tag>.private K<zone>.+013+<tag>.key\fR. The insert is
 in the change log, the signer signs the zone again (the DNSKEY RRset now has the
 new key and is signed). \fIA request of kind \f(BIadd\fI makes a key that is
 active at once; that is a double-signature rollover, also valid, but not this
-one.\fR
+one: there the old key stays active until the largest TTL of the zone, that of
+the DNSKEY RRset included, has passed.\fR
 .IP 2. 4
-Wait at least the DNSKEY TTL plus the propagation delay.
+Wait at least the DNSKEY TTL plus the propagation delay, counted from the time
+the zone was signed with the new key (the first \fBsigned_at\fR in
+\fBkaridns_signer_state\fR after the \fBINSERT\fR), not from the \fBINSERT\fR:
+the signer may have been stopped.
 .IP 3. 4
 Switch: \fBUPDATE cryptokeys SET active = true WHERE id = <new>; UPDATE
 cryptokeys SET active = false WHERE id = <old>;\fR. The zone is signed again:
 the new key signs every RRset at once, and the signatures of the old key stay
-next to them until they expire (every RRset carries both for now; an RRset that
-changes later is signed by the new key only). The old key stays published.
+next to them until they are due (every RRset but the SOA carries both for now;
+an RRset that changes later is signed by the new key only). The old key stays
+published.
 .IP 4. 4
 Wait the largest TTL of the zone plus the propagation delay, so that every cache
 has seen the new signatures.
@@ -1016,7 +1024,11 @@ a KSK).
 File a request \fBadd\fR with \fBkey_type\fR \fBksk\fR (or insert a key with
 flags 257). The new KSK is active and published; both KSKs sign the DNSKEY
 RRset. (When the old key is a CSK, both keys sign the whole zone until the old
-one is retired, a double signature.)
+one is retired, a double signature. Before step 4, wait also the longer of the
+DNSKEY TTL and the largest TTL of the zone, plus the propagation delay, counted
+from the time the zone was signed with both keys: a cache that has the DNSKEY
+RRset without the new key cannot validate a name that only the new key has
+signed.)
 .IP 2. 4
 Compute the DS of the new key (\fBdag @server example.test DNSKEY +short\fR,
 then \fBkaridns\-signzone dsfromkey \-f <file> example.test\fR, or from the
@@ -1077,7 +1089,8 @@ When every algorithm has a ZSK again, the KSKs have to sign the DNSKEY RRset
 only: one run signs the whole zone anew, so that each RRset has the signature of
 its own key. It waits until every ZSK has signed the zone and the DNSKEY RRset
 has been served for its TTL, because until then a cache may need the signatures
-of the KSK; it is one of the next runs then (a change, or the one before the
+of the KSK; so until that run every active key goes on signing every RRset, also
+a new one; it is one of the next runs then (a change, or the one before the
 signatures expire). The time is counted from the newest signature of the DNSKEY
 RRset: with a DNSKEY TTL that is longer than the time between two signatures of
 it (with the default settings about 9.5 days) that run may never come, and the
@@ -1100,7 +1113,8 @@ the zone or at expiry, not by the change log (it cannot be told from the
 signer's own rows by time). The hourly scan compares the SOA serial and finds
 the usual cases.
 .IP \(bu 2
-\fBRetired keys\fR keep their old signatures until they expire (above).
+\fBRetired keys\fR keep their signatures that are still good until they are due
+(above).
 .IP \(bu 2
 \fBSQLite3: a row per changed row.\fR Its triggers write one change-log row per
 changed row (PostgreSQL: a few per write), and the signer reads 20,000 rows at a
