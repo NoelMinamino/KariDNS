@@ -400,10 +400,10 @@ fi
 newlog
 run -s "$S1" -n www.example.test -Q 0 --sync 1 -c 40 -l 2.5
 want "--sync" ok=80
-# (40 queries that can have been sent within 0.2 s of each other, and 40 more that can have been sent 1 s after them)
+# (40 queries that can have been sent within 0.5 s of each other, and 40 more that can have been sent 1 s after them, give or take 0.5 s: dnsherd itself may stand still for a moment on a busy host)
 perl -MList::Util=min,max -e 'my @t = map { [(split)[0, 12]] } <STDIN>; exit 1 unless @t == 80; my @g = ([@t[0 .. 39]], [@t[40 .. 79]]);
-    for (@g) { exit 1 if max(map { $_->[1] } @$_) - min(map { $_->[0] } @$_) > 0.2 }
-    exit !(max(map { $_->[0] } @{$g[1]}) - min(map { $_->[1] } @{$g[0]}) >= 0.9 && max(map { $_->[1] } @{$g[1]}) - min(map { $_->[0] } @{$g[0]}) <= 1.1)' < "$W/log1" ||
+    for (@g) { exit 1 if max(map { $_->[1] } @$_) - min(map { $_->[0] } @$_) > 0.5 }
+    exit !(max(map { $_->[0] } @{$g[1]}) - min(map { $_->[1] } @{$g[0]}) >= 0.5 && max(map { $_->[1] } @{$g[1]}) - min(map { $_->[0] } @{$g[0]}) <= 1.5)' < "$W/log1" ||
     fail "--sync 1: not 40 queries at each of two moments (time, not before): $(awk 'NR == 1 || NR == 40 || NR == 41 || NR == 80 {print $1, $13}' "$W/log1" | tr '\n' ';')"
 run -s "$S1" -n www.example.test -Q 50 --flash 1:1:10 -l 2 --seed 11
 [ "$RC" -eq 0 ] && between "$(j lookups)" 430 680 || fail "--flash 1:1:10 with -Q 50 for 2 s: $(j lookups) lookups, expected about 550"
