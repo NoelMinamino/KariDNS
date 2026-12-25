@@ -5123,6 +5123,8 @@ int parse_edns_opt(const uint8_t *req, size_t req_len,
                                 continue;
                             }
                             edns->has_keepalive_query = true;
+                        } else if (opt_code == 12) { // Padding (RFC 7830 s3: the octets are not looked at)
+                            edns->has_padding = true;
                         } else if (opt_code == 21) {
                             edns->saw_invalid_mqtype_response_in_query = true;
                         } else if (opt_code == 20) {

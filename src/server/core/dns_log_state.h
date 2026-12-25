@@ -7,7 +7,7 @@
  * The Backend owns `karictl trace` / `notrace` and `karictl reload`.  The manager, the Frontend routers and the connect broker were forked
  * with the start-up logging and level; after a change the Backend sends them one record ("KLS1") over a descriptor each already has:
  *
- *   manager          the plugin control pair (dns_plugin_sup.c g_plug_ctrl_fd), one datagram
+ *   manager          the pipe of the plugin requests (dns_plugin_sup.c g_plug_req_fd), in cells (dns_plugin_msg.h)
  *   Frontend router  the IPC pair of worker 0 (udp_ipc_t with sock_fd_idx UDP_IPC_LOGSTATE, the record as its payload)
  *   connect broker   its request stream (broker_req_t with family BROKER_REQ_LOGSTATE and the length in `type`, then the record)
  *
@@ -41,7 +41,7 @@
 
 #define KLS_MAGIC 0x4b4c5331u          /* "KLS1" */
 #define KLS_VERSION 1
-#define KLS_MAX 32768                  /* fits a datagram of each pair and a udp_ipc_t payload */
+#define KLS_MAX 32768                  /* fits a udp_ipc_t payload */
 #define KLS_HEADER_LEN 10
 #define KLS_CHANNELS_MAX 256           /* LOGC_COUNT categories of KLS_ROUTE_MAX channels each: no table has more distinct ones */
 #define KLS_ROUTE_MAX 8                /* LOG_ROUTE_MAX (dns_config_parser.h; dns_log.c asserts they are equal) */

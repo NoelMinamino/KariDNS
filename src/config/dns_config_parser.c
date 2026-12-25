@@ -1263,6 +1263,17 @@ static void logging_config_free(logging_config_t *lc) {
   memset(lc, 0, sizeof(*lc));
 }
 
+static void tls_profile_free_fields(tls_profile_t *t) {
+  free(t->cert_file);
+  free(t->key_file);
+  free(t->ca_file);
+  free(t->dhparam_file);
+  free(t->remote_hostname);
+  free(t->ciphers);
+  free(t->cipher_suites);
+  memset(t, 0, sizeof(*t));
+}
+
 void free_server_config_fields(server_config_t *cfg) {
   if (!cfg) return;
   cfg->zcfg_token = 0;     /* (its zone { } blocks are freed below: no entry may use a pointer it remembered with this token) */
@@ -1279,6 +1290,15 @@ void free_server_config_fields(server_config_t *cfg) {
   free(cfg->listen);
   cfg->listen = NULL;
   cfg->listen_count = 0;
+  for (int j = 0; j < cfg->tls_profile_count; j++) tls_profile_free_fields(&cfg->tls_profiles[j]);
+  free(cfg->tls_profiles);
+  cfg->tls_profiles = NULL;
+  cfg->tls_profile_count = 0;
+  free(cfg->tls_listen);
+  cfg->tls_listen = NULL;
+  cfg->tls_listen_count = 0;
+  free(cfg->tls_proxy_path);
+  cfg->tls_proxy_path = NULL;
   aml_unref(cfg->blackhole);
   cfg->blackhole = NULL;
 
@@ -1605,6 +1625,7 @@ static bool cfg_u32_in(token_ctx_t *ctx, const char *zone, const char *name, con
 static const char *tok_desc(const conf_token_t *t, char *buf, size_t n);
 static int cfg_expect_semi(token_ctx_t *ctx, const char *what, const char *after);
 static void conf_error(token_ctx_t *ctx, const char *what, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+static int read_block_open(token_ctx_t *ctx, const char *what);
 static int parse_bool_statement(token_ctx_t *ctx, const char *zone, const char *name, bool *out) {
   char db[80];
   conf_token_t tok = get_next_token(ctx);
@@ -2393,8 +2414,155 @@ static int chaos_finish(token_ctx_t *ctx, server_config_t *cfg) {
   return 0;
 }
 
+/* The value of a statement of tls { }: a string of 1..maxlen bytes without control characters.  *dst takes it; written twice is an error, as in BIND. */
+static int tls_take_string(token_ctx_t *ctx, const char *what, const char *key, size_t maxlen, char **dst) {
+  char db[96];
+  if (*dst) {
+    conf_error(ctx, what, "'%s' is given twice", key);
+    return -1;
+  }
+  conf_token_t tok = get_next_token(ctx);
+  size_t n = tok.type == TOKEN_STRING && tok.value ? strlen(tok.value) : 0;
+  if (n == 0 || n > maxlen || !dns_path_is_valid_utf8((const unsigned char *)tok.value, n)) {
+    conf_error(ctx, what, "%s: expected a text of 1..%zu bytes but found %s", key, maxlen, tok_desc(&tok, db, sizeof(db)));
+    free_token(&tok);
+    return -1;
+  }
+  *dst = tok.value;
+  tok.value = NULL;
+  free_token(&tok);
+  return cfg_expect_semi(ctx, what, key);
+}
+
+/* protocols { TLSv1.2; TLSv1.3; };  BIND 9.20 (lib/bind9/check.c, bind_check_tls_definition()): the two names, any other word is an error */
+static int tls_take_protocols(token_ctx_t *ctx, const char *what, const char *name, uint8_t *out) {
+  char db[96];
+  if (*out) {
+    conf_error(ctx, what, "'protocols' is given twice");
+    return -1;
+  }
+  conf_token_t tok = get_next_token(ctx);
+  bool open = tok.type == TOKEN_LBRACE;
+  if (!open) conf_error(ctx, what, "protocols: expected '{' but found %s", tok_desc(&tok, db, sizeof(db)));
+  free_token(&tok);
+  if (!open) return -1;
+  for (;;) {
+    tok = get_next_token(ctx);
+    if (tok.type == TOKEN_RBRACE) {
+      free_token(&tok);
+      break;
+    }
+    uint8_t p = 0;
+    if (tok.type == TOKEN_STRING && tok.value) p = strcasecmp(tok.value, "TLSv1.2") == 0 ? TLS_PROTO_1_2 : strcasecmp(tok.value, "TLSv1.3") == 0 ? TLS_PROTO_1_3 : 0;
+    /* (the texts of these errors, of the ones below and in listen_tls_check() are those of named-checkconf 9.20) */
+    if (!p && tok.type == TOKEN_STRING && tok.value) conf_error(ctx, what, "'%.64s' is not a valid TLS protocol version", tok.value);
+    else if (!p) conf_error(ctx, what, "protocols: expected TLSv1.2 or TLSv1.3 but found %s", tok_desc(&tok, db, sizeof(db)));
+    else if (*out & p) {
+      conf_error(ctx, what, "'%.64s' is specified more than once in '%s'", tok.value, name);
+      p = 0;
+    }
+    free_token(&tok);
+    if (!p || cfg_expect_semi(ctx, what, "a protocol") != 0) return -1;
+    *out |= p;
+  }
+  if (!*out) {
+    conf_error(ctx, "tls", "tls '%s' does not contain any valid TLS protocol versions definitions", name);
+    return -1;
+  }
+  return cfg_expect_semi(ctx, what, "'}'");
+}
+
+static int tls_take_bool(token_ctx_t *ctx, const char *what, const char *key, bool *set, bool *out) {
+  if (*set) {
+    conf_error(ctx, what, "'%s' is given twice", key);
+    return -1;
+  }
+  *set = true;
+  return parse_bool_statement(ctx, NULL, key, out);
+}
+
+static int parse_tls_option(token_ctx_t *ctx, tls_profile_t *t, const char *what, const char *key) {
+  if (strcmp(key, "cert-file") == 0) return tls_take_string(ctx, what, key, KARIDNS_DB_PATH_MAX, &t->cert_file);
+  if (strcmp(key, "key-file") == 0) return tls_take_string(ctx, what, key, KARIDNS_DB_PATH_MAX, &t->key_file);
+  if (strcmp(key, "ca-file") == 0) return tls_take_string(ctx, what, key, KARIDNS_DB_PATH_MAX, &t->ca_file);
+  if (strcmp(key, "ciphers") == 0) return tls_take_string(ctx, what, key, KARIDNS_TLS_CIPHERS_MAX, &t->ciphers);
+  if (strcmp(key, "cipher-suites") == 0) return tls_take_string(ctx, what, key, KARIDNS_TLS_CIPHERS_MAX, &t->cipher_suites);
+  if (strcmp(key, "remote-hostname") == 0) return tls_take_string(ctx, what, key, 255, &t->remote_hostname);   /* the client side (a transfer over TLS): no effect on a listener */
+  if (strcmp(key, "protocols") == 0) return tls_take_protocols(ctx, what, t->name, &t->protocols);
+  if (strcmp(key, "prefer-server-ciphers") == 0) return tls_take_bool(ctx, what, key, &t->prefer_server_ciphers_set, &t->prefer_server_ciphers);
+  if (strcmp(key, "session-tickets") == 0) return tls_take_bool(ctx, what, key, &t->session_tickets_set, &t->session_tickets);
+  if (strcmp(key, "dhparam-file") == 0) {
+    conf_warn_here(ctx, what, "dhparam-file is ignored: karidns-tls uses the built-in groups (RFC 7919, elliptic curves)");
+    return tls_take_string(ctx, what, key, KARIDNS_DB_PATH_MAX, &t->dhparam_file);
+  }
+  conf_error(ctx, what, "unknown option '%.64s' (expected cert-file, key-file, ca-file, protocols, ciphers, cipher-suites, prefer-server-ciphers, session-tickets, remote-hostname or dhparam-file)", key);
+  return -1;
+}
+
+static int tls_profile_find(const server_config_t *cfg, const char *name) {
+  for (int i = 0; i < cfg->tls_profile_count; i++)
+    if (strcasecmp(cfg->tls_profiles[i].name, name) == 0) return i;
+  return -1;
+}
+
+/* tls <name> { ... };  The keyword has been read. */
+static int parse_tls_statement(token_ctx_t *ctx, server_config_t *cfg) {
+  char db[96], loc[300], what[KARIDNS_TLS_NAME_MAX + 16];
+  ctx_location(ctx, loc, sizeof(loc));
+  conf_token_t tok = get_next_token(ctx);
+  size_t n = tok.type == TOKEN_STRING && tok.value ? strlen(tok.value) : 0;
+  if (n == 0 || n > KARIDNS_TLS_NAME_MAX) {
+    conf_error(ctx, "tls", "expected a name of 1..%d characters but found %s", KARIDNS_TLS_NAME_MAX, tok_desc(&tok, db, sizeof(db)));
+    free_token(&tok);
+    return -1;
+  }
+  snprintf(what, sizeof(what), "tls '%.*s'", KARIDNS_TLS_NAME_MAX, tok.value);
+  bool bad = true;
+  const int dup = tls_profile_find(cfg, tok.value);
+  /* BIND 9.20 lib/isccfg/check.c: the two built-in names cannot be defined */
+  if (strcasecmp(tok.value, "ephemeral") == 0 || strcasecmp(tok.value, "none") == 0) conf_error(ctx, "tls", "tls clause name '%s' is reserved for internal use", tok.value);
+  else if (dup >= 0) conf_error(ctx, "tls", "tls clause '%s' is duplicated: also defined at %s", tok.value, cfg->tls_profiles[dup].loc);
+  else if (cfg->tls_profile_count >= KARIDNS_TLS_PROFILES_MAX) conf_error(ctx, what, "too many tls statements (at most %d)", KARIDNS_TLS_PROFILES_MAX);
+  else bad = false;
+  tls_profile_t *np = bad ? NULL : realloc(cfg->tls_profiles, (size_t)(cfg->tls_profile_count + 1) * sizeof(*np));
+  if (!np) {
+    ctx->error_occurred = true;
+    free_token(&tok);
+    return -1;
+  }
+  cfg->tls_profiles = np;
+  tls_profile_t *t = &np[cfg->tls_profile_count++];
+  memset(t, 0, sizeof(*t));
+  snprintf(t->name, sizeof(t->name), "%s", tok.value);
+  snprintf(t->loc, sizeof(t->loc), "%.*s", (int)sizeof(t->loc) - 1, loc);
+  free_token(&tok);
+  if (read_block_open(ctx, what) != 0) return -1;
+  for (;;) {
+    tok = get_next_token(ctx);
+    if (tok.type == TOKEN_RBRACE) {
+      free_token(&tok);
+      break;
+    }
+    if (tok.type != TOKEN_STRING || !tok.value) {
+      conf_error(ctx, what, "expected an option or '}' but found %s", tok_desc(&tok, db, sizeof(db)));
+      free_token(&tok);
+      return -1;
+    }
+    int rc = parse_tls_option(ctx, t, what, tok.value);
+    free_token(&tok);
+    if (rc != 0) return -1;
+  }
+  if (cfg_expect_semi(ctx, what, "'}'") != 0) return -1;
+  if (!t->cert_file != !t->key_file) {
+    conf_error(ctx, what, "'cert-file' and 'key-file' must both be specified, or both omitted");
+    return -1;
+  }
+  return 0;
+}
+
 /* `listen-on [port n] [proxy x] [tls x] [http x] { list };`  The key has been read.  BIND 9.20 (lib/isccfg/namedconf.c, listenon_tuple_fields)
- * takes the four keywords in any order; `port` is an integer.  proxy (PROXYv2), tls (DoT) and http (DoH) need listeners this server does not
+ * takes them in this order only (`tls t port 853` is an error there, and here); `port` is an integer.  tls <name> makes it a DNS-over-TLS listener (0.8 A3); `tls none` is plain DNS as in BIND, and
+ * `tls ephemeral` (a certificate made at every start, which no client can verify) is refused.  proxy (PROXYv2) and http (DoH) need listeners this server does not
  * have: refusing the statement is safer than listening in plain DNS where the operator asked for an encrypted or proxied listener. */
 static int parse_listen_statement(token_ctx_t *ctx, server_config_t *cfg, bool v6) {
   const char *what = v6 ? "options listen-on-v6" : "options listen-on";
@@ -2402,6 +2570,8 @@ static int parse_listen_statement(token_ctx_t *ctx, server_config_t *cfg, bool v
   char loc[300];
   ctx_location(ctx, loc, sizeof(loc));
   int port = 0;
+  bool tls_set = false;
+  char tls[KARIDNS_TLS_NAME_MAX + 1] = "";
   conf_token_t tok;
   for (;;) {
     tok = get_next_token(ctx);
@@ -2420,6 +2590,10 @@ static int parse_listen_statement(token_ctx_t *ctx, server_config_t *cfg, bool v
         conf_error(ctx, what, "'port' is given twice");
         return -1;
       }
+      if (tls_set) {
+        conf_error(ctx, what, "'port' must come before 'tls': port <n> tls <name> { ... }");
+        return -1;
+      }
       tok = get_next_token(ctx);
       char *end = NULL;
       long p = (tok.type == TOKEN_STRING && tok.value && tok.value[0]) ? strtol(tok.value, &end, 10) : 0;
@@ -2430,8 +2604,28 @@ static int parse_listen_statement(token_ctx_t *ctx, server_config_t *cfg, bool v
       }
       free_token(&tok);
       port = (int)p;
-    } else if (strcmp(tok.value, "tls") == 0 || strcmp(tok.value, "http") == 0 || strcmp(tok.value, "proxy") == 0) {
-      conf_error(ctx, what, "'%s' is not supported: this server has no DNS-over-TLS, DNS-over-HTTPS or PROXYv2 listener", tok.value);
+    } else if (strcmp(tok.value, "tls") == 0) {
+      free_token(&tok);
+      if (tls_set) {
+        conf_error(ctx, what, "'tls' is given twice");
+        return -1;
+      }
+      tls_set = true;
+      tok = get_next_token(ctx);
+      if (tok.type != TOKEN_STRING || !tok.value || !tok.value[0] || strlen(tok.value) > KARIDNS_TLS_NAME_MAX) {
+        conf_error(ctx, what, "tls: expected the name of a tls statement but found %s", tok_desc(&tok, db, sizeof(db)));
+        free_token(&tok);
+        return -1;
+      }
+      if (strcasecmp(tok.value, "ephemeral") == 0) {
+        conf_error(ctx, what, "'tls ephemeral' is not supported: no client can verify a certificate that is new at every start; write a tls statement with cert-file and key-file");
+        free_token(&tok);
+        return -1;
+      }
+      if (strcasecmp(tok.value, "none") != 0) snprintf(tls, sizeof(tls), "%s", tok.value);
+      free_token(&tok);
+    } else if (strcmp(tok.value, "http") == 0 || strcmp(tok.value, "proxy") == 0) {
+      conf_error(ctx, what, "'%s' is not supported: this server has no DNS-over-HTTPS or PROXYv2 listener", tok.value);
       free_token(&tok);
       return -1;
     } else {
@@ -2463,6 +2657,7 @@ static int parse_listen_statement(token_ctx_t *ctx, server_config_t *cfg, bool v
   s->v6 = v6;
   s->port = port;
   s->list = l;
+  snprintf(s->tls, sizeof(s->tls), "%s", tls);
   snprintf(s->loc, sizeof(s->loc), "%.*s", (int)sizeof(s->loc) - 1, loc);
   return 0;
 }
@@ -2534,6 +2729,64 @@ static int listen_cand_add(token_ctx_t *ctx, listen_cand_t *v, int *n, uint8_t f
   return 0;
 }
 
+typedef struct {
+  tls_listen_t l[KARIDNS_TLS_LISTEN_MAX];
+  const char *loc[KARIDNS_TLS_LISTEN_MAX];
+  int n;
+} tls_cand_t;
+
+/* Adds one DNS-over-TLS address.  The same address, port and tls name again is the same socket; another name there is an error, because a socket has one certificate. */
+static int tls_cand_add(token_ctx_t *ctx, tls_cand_t *v, uint8_t family, const uint8_t *addr, int port, int profile, const listen_stmt_t *s, const char *what) {
+  size_t alen = family == AF_INET ? 4 : 16;
+  static const uint8_t zero[16];
+  bool wild = memcmp(addr, zero, alen) == 0;
+  for (int i = 0; i < v->n; i++) {
+    const listen_addr_t *a = &v->l[i].a;
+    if (a->family != family || a->port != port || !(a->wildcard || wild || memcmp(a->addr, addr, alen) == 0)) continue;
+    if (v->l[i].profile != profile) {
+      aml_report(ctx, s->loc, what, "port %d of address %s is already used by a listener with another tls name (%s)", port, a->text, v->loc[i]);
+      return -1;
+    }
+    if (a->wildcard || !wild) return 0;
+    v->l[i] = v->l[v->n - 1];        /* the wildcard that comes now covers it */
+    v->loc[i] = v->loc[v->n - 1];
+    v->n--;
+    i--;
+  }
+  if (v->n >= KARIDNS_TLS_LISTEN_MAX) {
+    aml_report(ctx, s->loc, what, "more than %d DNS-over-TLS addresses to listen on (the limit of this server); list fewer addresses or use 'any'", KARIDNS_TLS_LISTEN_MAX);
+    return -1;
+  }
+  tls_listen_t *c = &v->l[v->n];
+  memset(c, 0, sizeof(*c));
+  c->a.family = family;
+  memcpy(c->a.addr, addr, alen);
+  c->a.port = (uint16_t)port;
+  c->a.wildcard = wild;
+  inet_ntop(family, addr, c->a.text, sizeof(c->a.text));
+  c->profile = profile;
+  v->loc[v->n++] = s->loc;
+  return 0;
+}
+
+/* The tls name and the port of a DNS-over-TLS statement: the index of the profile, or -1 after reporting */
+static int listen_tls_check(token_ctx_t *ctx, const server_config_t *cfg, const listen_stmt_t *s, int port, const char *what) {
+  int p = tls_profile_find(cfg, s->tls);
+  if (p < 0) {
+    aml_report(ctx, s->loc, what, "tls '%s' is not defined", s->tls);
+    return -1;
+  }
+  if (!cfg->tls_profiles[p].cert_file) {
+    aml_report(ctx, s->loc, what, "tls '%s' (%s) has no cert-file and key-file: a listener needs them", s->tls, cfg->tls_profiles[p].loc);
+    return -1;
+  }
+  if (port == 53) {                  /* RFC 7858 3.1: "This port MUST NOT be port 53" */
+    aml_report(ctx, s->loc, what, "port 53 cannot be used with tls (RFC 7858 section 3.1)");
+    return -1;
+  }
+  return p;
+}
+
 /* A literal address in the list that cannot be listened on is the operator's mistake worth a line: an IPv6 address in listen-on is
  * ignored by BIND ("IPv6 addresses are ignored, with a logged warning", ARM), and BIND listens on an address only when an interface
  * has it (do_scan() matches the list against the interface addresses). */
@@ -2564,25 +2817,37 @@ static void listen_warn_elements(const listen_stmt_t *s, const aml_iface_t *ifs,
  *    same family and port already covers is dropped (binding both would need SO_REUSEADDR games for nothing);
  *  - a family that nothing mentions listens on its wildcard address when some listen-on / listen-on-v6 statement exists (BIND's default of
  *    listen-on-v6 is "all IPv6 interfaces"); with only bind-address the list is exactly bind-address (as before); with neither, 0.0.0.0 and ::.
- * -p (config_set_port_override) replaces every port.  IPv6 link-local addresses of the interfaces are not selected: the snapshot has no scope. */
+ *  - a statement with `tls <name>` adds its addresses to server_config_t.tls_listen instead, at its own port or else tls-port (853).  It mentions its family like any
+ *    other statement (BIND applies the default only when no listen-on is written): plain DNS next to it needs a statement of its own.
+ * -p (config_set_port_override) replaces every port except those of the tls statements.  IPv6 link-local addresses of the interfaces are not selected: the snapshot has no scope. */
 static int config_build_listen(token_ctx_t *ctx, server_config_t *cfg) {
   listen_cand_t v[KARIDNS_LISTEN_MAX];
   int n = 0;
+  tls_cand_t tv;
+  tv.n = 0;
   const aml_iface_t *ifs = NULL;
   size_t nif = aml_get_interfaces(&ifs);
   int defport = g_port_override ? g_port_override : (cfg->port > 0 ? cfg->port : 53);
   bool explicit_fam[2] = { false, false };   /* [0] IPv4, [1] IPv6 */
+  bool plain_fam[2] = { false, false };      /* a plain DNS statement or bind-address names it */
+  const listen_stmt_t *tls_stmt[2] = { NULL, NULL };
+  int plain_stmts = 0;
   static const uint8_t zero[16];
 
   for (int i = 0; i < cfg->listen_stmt_count; i++) {
     const listen_stmt_t *s = &cfg->listen_stmts[i];
     const char *what = s->v6 ? "options listen-on-v6" : "options listen-on";
     uint8_t fam = s->v6 ? AF_INET6 : AF_INET;
-    int port = g_port_override ? g_port_override : (s->port ? s->port : defport);
+    const bool tls = s->tls[0] != '\0';
+    int port = tls ? (s->port ? s->port : cfg->tls_port ? cfg->tls_port : KARIDNS_TLS_DEFAULT_PORT) : g_port_override ? g_port_override : (s->port ? s->port : defport);
+    int prof = tls ? listen_tls_check(ctx, cfg, s, port, what) : 0;
+    if (prof < 0) return -1;
     explicit_fam[s->v6 ? 1 : 0] = true;
+    if (tls) tls_stmt[s->v6 ? 1 : 0] = s;
+    else plain_stmts++, plain_fam[s->v6 ? 1 : 0] = true;
     listen_warn_elements(s, ifs, nif);
     if (aml_is_plain_any(s->list, 0)) {
-      if (listen_cand_add(ctx, v, &n, fam, zero, port, s->loc, what) != 0) return -1;
+      if ((tls ? tls_cand_add(ctx, &tv, fam, zero, port, prof, s, what) : listen_cand_add(ctx, v, &n, fam, zero, port, s->loc, what)) != 0) return -1;
       continue;
     }
     for (size_t k = 0; k < nif; k++) {
@@ -2590,7 +2855,7 @@ static int config_build_listen(token_ctx_t *ctx, server_config_t *cfg) {
       if (fam == AF_INET6 && ifs[k].addr[0] == 0xfe && (ifs[k].addr[1] & 0xc0) == 0x80) continue;   /* link-local: no scope in the snapshot */
       aml_subject_t subj = { .family = fam, .addr = ifs[k].addr, .key = NULL };
       if (!aml_allows(s->list, &subj)) continue;
-      if (listen_cand_add(ctx, v, &n, fam, ifs[k].addr, port, s->loc, what) != 0) return -1;
+      if ((tls ? tls_cand_add(ctx, &tv, fam, ifs[k].addr, port, prof, s, what) : listen_cand_add(ctx, v, &n, fam, ifs[k].addr, port, s->loc, what)) != 0) return -1;
     }
   }
   for (int i = 0; i < cfg->bind_address_count; i++) {
@@ -2605,10 +2870,14 @@ static int config_build_listen(token_ctx_t *ctx, server_config_t *cfg) {
       aml_report(ctx, bloc, "options bind-address", "'%.64s' is not an IPv4 or IPv6 address", cfg->bind_addresses[i]);
       return -1;
     }
-    explicit_fam[fam == AF_INET6 ? 1 : 0] = true;
+    explicit_fam[fam == AF_INET6 ? 1 : 0] = plain_fam[fam == AF_INET6 ? 1 : 0] = true;
     if (listen_cand_add(ctx, v, &n, fam, b, defport, bloc, "options bind-address") != 0) return -1;
   }
-  if (cfg->listen_stmt_count > 0 || cfg->bind_address_count == 0) {
+  for (int f = 0; f < 2; f++)
+    if (tls_stmt[f] && !plain_fam[f] && cfg->bind_address_count == 0)
+      conf_warn_loc(tls_stmt[f]->loc, f ? "options listen-on-v6" : "options listen-on", "the only %s statement has tls: there is no plain DNS (UDP and TCP) over %s, as in BIND; write another %s without tls to have it",
+                    f ? "listen-on-v6" : "listen-on", f ? "IPv6" : "IPv4", f ? "listen-on-v6" : "listen-on");
+  if (plain_stmts > 0 || cfg->bind_address_count == 0) {      /* (a tls statement next to bind-address opens nothing for plain DNS) */
     for (int f = 0; f < 2; f++)
       if (!explicit_fam[f] && listen_cand_add(ctx, v, &n, f ? AF_INET6 : AF_INET, zero, defport, k_listen_default_loc, "options listen-on") != 0)
         return -1;
@@ -2623,6 +2892,26 @@ static int config_build_listen(token_ctx_t *ctx, server_config_t *cfg) {
     if (!covered) v[m++] = v[i];
   }
   n = m;
+  /* no socket for both: the two would meet on the same TCP port */
+  for (int i = 0; i < tv.n; i++)
+    for (int j = 0; j < n; j++) {
+      const listen_addr_t *a = &tv.l[i].a, *b = &v[j].a;
+      if (a->family != b->family || a->port != b->port || !(a->wildcard || b->wildcard || memcmp(a->addr, b->addr, a->family == AF_INET ? 4 : 16) == 0)) continue;
+      aml_report(ctx, tv.loc[i], "options listen-on", "port %d of address %s is used for plain DNS (%s) and with tls", (int)a->port, a->text, v[j].loc);
+      return -1;
+    }
+  free(cfg->tls_listen);
+  cfg->tls_listen = NULL;
+  cfg->tls_listen_count = 0;
+  if (tv.n > 0) {
+    cfg->tls_listen = malloc((size_t)tv.n * sizeof(tls_listen_t));
+    if (!cfg->tls_listen) {
+      ctx->error_occurred = true;
+      return -1;
+    }
+    memcpy(cfg->tls_listen, tv.l, (size_t)tv.n * sizeof(tls_listen_t));
+    cfg->tls_listen_count = tv.n;
+  }
   free(cfg->listen);
   cfg->listen = NULL;
   cfg->listen_count = 0;
@@ -2634,7 +2923,7 @@ static int config_build_listen(token_ctx_t *ctx, server_config_t *cfg) {
     }
     for (int i = 0; i < n; i++) cfg->listen[i] = v[i].a;
     cfg->listen_count = n;
-  } else {
+  } else if (tv.n == 0) {
     char loc[300];
     ctx_location(ctx, loc, sizeof(loc));
     conf_warn_loc(loc, "options", "listen-on and listen-on-v6 select no address: the server would listen nowhere");
@@ -5142,7 +5431,7 @@ static const char *const k_bind_view_options[] = {
 /* 0.7.1: the options of these lists that an ordinary configuration may have, that BIND 9.20 takes without a message, and whose missing effect changes neither
  * the answers nor who may do what (checked against the 9.20 ARM and lib/isccfg/namedconf.c of 9.20.32).  They are named at debug 1 (conf_debug_loc()).
  * Not here, so still a warning: what changes answers, safety or what the operator gets (allow-new-zones, dnssec-policy, response-policy, sortlist,
- * rrset-order, no-case-compress, notify-defer, checkds, max-query-restarts: the length of a CNAME chain, ...), and what BIND 9.20 itself warns about (deprecated, obsolete, experimental: bind_stance()) or no
+ * rrset-order, no-case-compress, notify-defer, checkds, response-padding, max-query-restarts: the length of a CNAME chain, ...), and what BIND 9.20 itself warns about (deprecated, obsolete, experimental: bind_stance()) or no
  * longer takes.  Four are here for one of their values only (k_bind_loud_values).  trust-anchors is a top-level statement too. */
 static const char *const k_bind_quiet_options[] = {
   /* resolving, its cache, DNSSEC validation, the empty zones of a resolver, the files it writes at run time */
@@ -5159,10 +5448,10 @@ static const char *const k_bind_quiet_options[] = {
   "validate-except", "zero-no-soa-ttl-cache",
   /* limits, sockets and statistics of BIND's own making */
   "automatic-interface-scan", "http-listener-clients", "http-port", "http-streams-per-connection", "https-port", "interface-interval", "reuseport",
-  "tcp-clients", "tcp-listen-queue", "tls-port", "update-quota", "zone-statistics",
+  "tcp-clients", "tcp-listen-queue", "update-quota", "zone-statistics",
   /* how messages and files are written: the data are the same */
   "journal", "masterfile-style", "max-ixfr-ratio", "max-journal-size", "message-compression", "min-transfer-rate-in", "preferred-glue",
-  "response-padding", "transfer-format", "transfer-message-size",
+  "transfer-format", "transfer-message-size",
   /* parameters of something this server does not have (what would switch it on is a warning or an error of its own) */
   "answer-cookie", "dnsrps-enable", "dnsrps-library", "dnsrps-options", "geoip-directory", "lmdb-mapsize", "new-zones-directory", "nsec3-test-zone", "parental-agents", "parental-source",
   "parental-source-v6", "responselog", "sig-signing-nodes", "sig-signing-signatures", "sig-signing-type", "sig0key-checks-limit", "sig0message-checks-limit",
@@ -5296,7 +5585,7 @@ static const char *const k_bind_options_options[] = {
   "stale-cache-enable", "stale-refresh-time", "startup-notify-rate", "statistics-file", "suppress-initial-notify",
   "synth-from-dnssec", "tcp-advertised-timeout", "tcp-clients", "tcp-keepalive-timeout", "tcp-listen-queue",
   "tcp-receive-buffer", "tcp-reuse-timeout", "tcp-send-buffer", "tkey-dhkey", "tkey-domain", "tkey-gssapi-credential", "tkey-gssapi-keytab",
-  "tls-port", "topology", "transfer-format", "transfer-message-size", "transfer-source", "transfer-source-v6",
+  "topology", "transfer-format", "transfer-message-size", "transfer-source", "transfer-source-v6",
   "transfers-in", "transfers-out", "transfers-per-ns", "treat-cr-as-space", "trust-anchor-telemetry", "try-tcp-refresh",
   "udp-receive-buffer", "udp-send-buffer", "update-check-ksk", "update-quota", "use-alt-transfer-source",
   "use-id-pool", "use-ixfr", "use-queryport-pool", "use-v4-udp-ports", "use-v6-udp-ports", "v6-bias", "validate-except",
@@ -7674,6 +7963,10 @@ static int config_apply_directory(token_ctx_t *ctx, server_config_t *config) {
     ok = ok && dir_prefix_path(&config->database.loader_state_file, eff);
     ok = ok && dir_prefix_path(&config->database.store_dir, eff);
     ok = ok && dir_prefix_path(&config->zone_store_dir, eff);
+    for (int i = 0; ok && i < config->tls_profile_count; i++) {
+      tls_profile_t *t = &config->tls_profiles[i];
+      ok = dir_prefix_path(&t->cert_file, eff) && dir_prefix_path(&t->key_file, eff) && dir_prefix_path(&t->ca_file, eff);
+    }
     if (!ok) goto oom;
     logev_post(LOGC_CONFIG, 2, NULL, 0, "[Config] options { directory \"%s\" }: the relative paths of the configuration are taken from it; the built-in "
                "default_debug is %s", eff, config->logging.debug_file);
@@ -7687,6 +7980,13 @@ static int config_apply_directory(token_ctx_t *ctx, server_config_t *config) {
   if (path_absolutize(ctx, &config->database.loader_state_file, "database loader-state-file", KARIDNS_DB_PATH_MAX) != 0) goto out;
   if (path_absolutize(ctx, &config->database.store_dir, "database store", KARIDNS_DB_PATH_MAX) != 0) goto out;
   if (path_absolutize(ctx, &config->zone_store_dir, "zone-store", KARIDNS_DB_PATH_MAX) != 0) goto out;
+  /* the manager opens the files of tls { } again at every reload */
+  if (path_absolutize(ctx, &config->tls_proxy_path, "tls-proxy-path", KARIDNS_DB_PATH_MAX) != 0) goto out;
+  for (int i = 0; i < config->tls_profile_count; i++) {
+    tls_profile_t *t = &config->tls_profiles[i];
+    if (path_absolutize(ctx, &t->cert_file, "tls cert-file", KARIDNS_DB_PATH_MAX) != 0 || path_absolutize(ctx, &t->key_file, "tls key-file", KARIDNS_DB_PATH_MAX) != 0 ||
+        path_absolutize(ctx, &t->ca_file, "tls ca-file", KARIDNS_DB_PATH_MAX) != 0) goto out;
+  }
   /* 0.7 (D1): zone-store is a synonym of database { store }: both written and different is an error (the directory is one store) */
   if (config->zone_store_set && config->database.enabled && (config->database.store_dir || config->database.store_none)) {
     const bool same = config->zone_store_none ? config->database.store_none
@@ -8544,7 +8844,7 @@ uint32_t control_command_perm(const char *cmd, bool has_arg) {
   if (!cmd) return CTLP_OTHER;
   if (strcmp(cmd, "reload") == 0) return has_arg ? CTLP_RELOAD_ZONE : CTLP_RELOAD;
   if (strcmp(cmd, "status") == 0 || strcmp(cmd, "zonestatus") == 0 || strcmp(cmd, "observatory") == 0 || strcmp(cmd, "dbstatus") == 0 || strcmp(cmd, "store") == 0 ||
-      strcmp(cmd, "stats") == 0 || strcmp(cmd, "obspage") == 0 || strcmp(cmd, "ipcstats") == 0 || strcmp(cmd, "plugins") == 0)
+      strcmp(cmd, "stats") == 0 || strcmp(cmd, "obspage") == 0 || strcmp(cmd, "ipcstats") == 0 || strcmp(cmd, "tlsstats") == 0 || strcmp(cmd, "plugins") == 0)
     return CTLP_READ;
   if (strcmp(cmd, "notrace") == 0) return CTLP_TRACE;   /* (the name `trace` allows both, as rndc's trace / notrace are one switch) */
   uint32_t p = control_perm_from_name(cmd);
@@ -8928,6 +9228,25 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
             free(key);
             return -1;
           }
+        } else if (strcmp(key, "tls-port") == 0 || strcmp(key, "tls-clients") == 0) {
+          const bool is_port = key[4] == 'p';
+          int n = 0;
+          if (parse_transport_param(ctx, NULL, key, false, 1, is_port ? 65535 : KARIDNS_TLS_CLIENTS_MAX, &n) != 0) {
+            free(key);
+            return -1;
+          }
+          if (is_port) config->tls_port = (uint16_t)n;
+          else config->tls_clients = (uint32_t)n;
+        } else if (strcmp(key, "tls-idle-timeout") == 0) {   /* the unit of tcp-idle-timeout: 100 ms, or milliseconds with `ms` */
+          if (parse_tcp_timeout(ctx, key, TCP_IDLE_MIN_UNITS, TCP_IDLE_MAX_UNITS, true, &config->tls_idle_timeout) != 0) {
+            free(key);
+            return -1;
+          }
+        } else if (strcmp(key, "tls-proxy-path") == 0) {
+          if (db_take_string(ctx, "options", key, KARIDNS_DB_PATH_MAX, &config->tls_proxy_path) != 0) {
+            free(key);
+            return -1;
+          }
         } else if (strcmp(key, "blackhole") == 0) {
           aml_t *bh = parse_aml_statement(ctx, "options blackhole");
           if (!bh) {
@@ -9007,6 +9326,7 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
           /* BIND's unit (100 ms), or milliseconds with the suffix `ms` (parse_tcp_timeout()).  tcp-initial-timeout runs to the first
            * message, tcp-idle-timeout between messages (D-06, RFC 7766 §6.2.3).  `0ms` = the default of 10000 ms. */
           bool is_idle = strcmp(key, "tcp-idle-timeout") == 0;
+          *(is_idle ? &config->tcp_idle_set : &config->tcp_initial_set) = true;
           if (parse_tcp_timeout(ctx, key, is_idle ? TCP_IDLE_MIN_UNITS : TCP_INITIAL_MIN_UNITS, TCP_IDLE_MAX_UNITS, true,
                                 is_idle ? &config->tcp_idle_timeout : &config->tcp_initial_timeout) != 0) {
             free(key);
@@ -10077,6 +10397,9 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
         free(key_prop);
       }
       if (cfg_expect_semi(ctx, NULL, NULL) != 0) return -1;
+    } else if (strcmp(tok.value, "tls") == 0) {
+      free_token(&tok);
+      if (parse_tls_statement(ctx, config) != 0) return -1;
     } else if (strcmp(tok.value, "dnstap") == 0) {
       free_token(&tok);
       if (parse_dnstap_block(ctx, config) != 0) {

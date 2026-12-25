@@ -205,11 +205,10 @@ static void test_grammar_and_ports(void) {
     CHECK(fails_with("options { listen-on { 127.0.0.1; } };", "expected ';' after '}'"));
     CHECK(fails_with("options { listen-on { 127.0.0.1 }; };", "expected ';' after the element"));
     CHECK(fails_with("options {\n listen-on-v6 {\n ::1;\n", "end of file"));   /* unterminated */
-    /* tls, http and proxy: refused, not silently served in plain DNS */
-    CHECK(fails_with("options {\n listen-on port 853 tls ephemeral { 127.0.0.1; };\n};", "line 2: options listen-on: 'tls' is not supported"));
+    /* http and proxy: refused, not silently served in plain DNS (tls: test_tls()) */
     CHECK(fails_with("options { listen-on-v6 http default { ::1; }; };", "'http' is not supported"));
     CHECK(fails_with("options { listen-on proxy plain { 127.0.0.1; }; };", "'proxy' is not supported"));
-    CHECK(fails_with("options { listen-on tls none http local { 127.0.0.1; }; };", "'tls' is not supported"));
+    CHECK(fails_with("options { listen-on tls none http local { 127.0.0.1; }; };", "'http' is not supported"));
 }
 
 static void test_match_lists(void) {
@@ -401,8 +400,150 @@ static void test_blackhole(void) {
     CHECK(listen_is("options { blackhole { 192.0.2.0/24; }; bind-address { 127.0.0.1; }; };", "127.0.0.1:53"));
 }
 
+/* ---- 0.8 A3: DNS over TLS (RFC 7858; BIND 9.20 ARM "tls", "listen-on") ---- */
+#define T1 "tls t1 { cert-file \"c.pem\"; key-file \"k.pem\"; };\n"
+#define T2 "tls t2 { cert-file \"c2.pem\"; key-file \"k2.pem\"; };\n"
+
+/* the DNS-over-TLS listeners are exactly "addr:port=name ..." and the plain ones exactly `plain` */
+static bool tls_is(const char *text, const char *want, const char *plain) {
+    server_config_t c;
+    char err[2048], got[1024] = "";
+    if (!listen_is(text, plain)) return false;
+    if (!parse_cap(text, &c, err, sizeof(err))) return false;
+    for (int i = 0; i < c.tls_listen_count; i++) {
+        size_t n = strlen(got);
+        snprintf(got + n, sizeof(got) - n, "%s%s:%u=%s", i ? " " : "", c.tls_listen[i].a.text, (unsigned)c.tls_listen[i].a.port, c.tls_profiles[c.tls_listen[i].profile].name);
+    }
+    free_server_config_fields(&c);
+    if (strcmp(got, want) == 0) return true;
+    printf("  [info] tls listeners '%s', expected '%s': %s\n", got, want, text);
+    return false;
+}
+
+static void test_tls(void) {
+    printf("[TEST] listen-on tls, the tls statement...\n");
+    set_host();
+    /* 853 by default (RFC 7858 3.1), the port of the statement, tls-port; the plain listeners are another list; the name in any case, defined before or behind */
+    CHECK(tls_is(T1 "options { listen-on { 127.0.0.1; }; " V6NONE " listen-on tls t1 { 127.0.0.1; }; };", "127.0.0.1:853=t1", "127.0.0.1:53"));
+    CHECK(tls_is("options { listen-on { 127.0.0.1; }; " V6NONE " listen-on port 8853 tls T1 { 127.0.0.1; }; };\n" T1, "127.0.0.1:8853=t1", "127.0.0.1:53"));
+    CHECK(tls_is(T1 "options { listen-on { 127.0.0.1; }; " V6NONE " listen-on port 8853 tls t1 { any; }; listen-on tls t1 { 192.0.2.10; }; tls-port 9853; port 5300; };",
+                 "0.0.0.0:8853=t1 192.0.2.10:9853=t1", "127.0.0.1:5300"));
+    CHECK(tls_is(T1 "options { listen-on { 127.0.0.1; }; listen-on-v6 { ::1; }; listen-on-v6 tls t1 { any; }; };", ":::853=t1", "127.0.0.1:53 ::1:53"));
+    CHECK(tls_is(T1 "options { listen-on tls none { 127.0.0.1; }; " V6NONE " };", "", "127.0.0.1:53"));
+    /* the union: the same twice is one, a wildcard covers what comes before and after it */
+    CHECK(tls_is(T1 "options { listen-on { 127.0.0.1; }; " V6NONE " listen-on tls t1 { 127.0.0.1; 192.0.2.0/24; }; listen-on tls t1 { 192.0.2.10; }; };",
+                 "127.0.0.1:853=t1 192.0.2.10:853=t1 192.0.2.11:853=t1", "127.0.0.1:53"));
+    CHECK(tls_is(T1 "options { listen-on { 127.0.0.1; }; " V6NONE " listen-on tls t1 { 127.0.0.1; 192.0.2.10; }; listen-on tls t1 { any; }; listen-on tls t1 { 192.0.2.11; }; };",
+                 "0.0.0.0:853=t1", "127.0.0.1:53"));
+    /* tls listeners only: a server without plain DNS, as BIND takes it */
+    CHECK(tls_is(T1 "options { listen-on tls t1 { any; }; listen-on-v6 tls t1 { any; }; };", "0.0.0.0:853=t1 :::853=t1", ""));
+    CHECK(tls_is(T1 "options { listen-on tls t1 { 127.0.0.1; }; " V6NONE " };", "127.0.0.1:853=t1", ""));
+    /* a family that has only a tls statement has no plain DNS, as in BIND, and a warning says so; next to bind-address a tls statement changes nothing for plain DNS */
+    CHECK(tls_is(T1 "options { listen-on tls t1 { 127.0.0.1; }; };", "127.0.0.1:853=t1", ":::53"));
+    CHECK(tls_is(T1 "options { bind-address { 127.0.0.1; }; listen-on tls t1 { 127.0.0.1; }; };", "127.0.0.1:853=t1", "127.0.0.1:53"));
+    server_config_t c;
+    char err[2048];
+    CHECK(parse_cap(T1 "options {\n listen-on tls t1 { 127.0.0.1; };\n};", &c, err, sizeof(err)) && strstr(err, "line 3: options listen-on: the only listen-on statement has tls"));
+    free_server_config_fields(&c);
+    config_set_port_override(5999);                       /* -p is the port of plain DNS */
+    CHECK(tls_is(T1 "options { listen-on { 127.0.0.1; }; " V6NONE " listen-on tls t1 { 127.0.0.1; }; };", "127.0.0.1:853=t1", "127.0.0.1:5999"));
+    config_set_port_override(0);
+
+    static const struct { const char *text, *want; } bad[] = {
+        { T1 "options {\n listen-on port 53 tls t1 { 127.0.0.1; };\n};", "line 3: options listen-on: port 53 cannot be used with tls" },
+        { T1 "options { listen-on tls t1 { 127.0.0.1; }; tls-port 53; };", "port 53 cannot be used with tls" },
+        { "options {\n listen-on tls ephemeral { 127.0.0.1; };\n};", "line 2: options listen-on: 'tls ephemeral' is not supported" },
+        { T1 "options { listen-on { 127.0.0.1; }; listen-on tls t9 { 127.0.0.1; }; };", "tls 't9' is not defined" },
+        { "tls t1 { protocols { TLSv1.3; }; };\noptions { listen-on tls t1 { 127.0.0.1; }; };", "tls 't1' (line 1) has no cert-file and key-file" },
+        { T1 T2 "options { listen-on { 127.0.0.1; }; listen-on tls t1 { 127.0.0.1; }; listen-on tls t2 { any; }; };", "already used by a listener with another tls name" },
+        { T1 "options { listen-on port 8853 { 127.0.0.1; }; listen-on port 8853 tls t1 { any; }; };", "is used for plain DNS" },
+        { T1 "options { listen-on tls t1 tls t1 { 127.0.0.1; }; };", "'tls' is given twice" },
+        { T1 "options { listen-on tls { 127.0.0.1; }; };", "tls: expected the name of a tls statement but found '{'" },
+        { T1 "options { listen-on tls t1 port 8853 { 127.0.0.1; }; };", "options listen-on: 'port' must come before 'tls'" },      /* (named-checkconf 9.20: '{' expected near 'port') */
+        { "options { listen-on-v6 tls none port 53 { ::1; }; };", "options listen-on-v6: 'port' must come before 'tls'" },
+        { T1 T1 "options { };", "tls clause 't1' is duplicated: also defined at line 1" },
+        { "tls none { };", "tls clause name 'none' is reserved for internal use" },
+        { "tls Ephemeral { };", "tls clause name 'Ephemeral' is reserved for internal use" },
+        { "tls { };", "tls: expected a name" },
+        { "tls 0123456789012345678901234567890123456789012345678901234567890123 { };", "tls: expected a name of 1..63 characters" },
+        { "tls a ;", "tls 'a': expected '{'" },
+        { "tls a { cert-file \"c\"; };", "tls 'a': 'cert-file' and 'key-file' must both be specified, or both omitted" },
+        { "tls a { key-file \"c\"; };", "must both be specified, or both omitted" },
+        { "tls a { cert-file \"c\"; cert-file \"d\"; };", "'cert-file' is given twice" },
+        { "tls a { cert-file \"\"; };", "cert-file: expected a text" },
+        { "tls a { cert-file };", "cert-file: expected a text" },
+        { "tls a {\n cert-file \"c\"\n key-file \"k\"; };", "expected ';' after cert-file" },
+        { "tls a { protocols { TLSv1.1; }; };", "'TLSv1.1' is not a valid TLS protocol version" },
+        { "tls a { protocols { TLSv1.3; TLSv1.2; tlsv1.3; }; };", "'tlsv1.3' is specified more than once in 'a'" },
+        { "tls a { protocols { { TLSv1.3; }; }; };", "protocols: expected TLSv1.2 or TLSv1.3 but found '{'" },
+        { "tls a { protocols { }; };", "tls 'a' does not contain any valid TLS protocol versions definitions" },
+        { "tls a { protocols TLSv1.2; };", "protocols: expected '{'" },
+        { "tls a { protocols { TLSv1.2 }; };", "expected ';' after a protocol" },
+        { "tls a { protocols { TLSv1.2; }; protocols { TLSv1.3; }; };", "'protocols' is given twice" },
+        { "tls a { prefer-server-ciphers perhaps; };", "prefer-server-ciphers" },
+        { "tls a { session-tickets yes; session-tickets no; };", "'session-tickets' is given twice" },
+        { "tls a { certfile \"c\"; };", "unknown option 'certfile'" },
+        { "tls a { ; };", "expected an option or '}' but found ';'" },
+        { "tls a { }", "expected ';' after '}'" },
+        { "options { tls-port 0; };", "tls-port" },
+        { "options { tls-port 65536; };", "tls-port" },
+        { "options { tls-clients 0; };", "tls-clients" },
+        { "options { tls-clients 1001; };", "tls-clients" },
+        { "options { tls-idle-timeout 30000; };", "tls-idle-timeout: 30000 is more than the maximum" },
+        { "options { tls-proxy-path \"\"; };", "tls-proxy-path" },
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) CHECK(fails_with(bad[i].text, bad[i].want));
+    char many[2048] = "";
+    for (int i = 0; i < 17; i++) snprintf(many + strlen(many), sizeof(many) - strlen(many), "tls n%d { };\n", i);
+    CHECK(fails_with(many, "tls 'n16': too many tls statements"));
+
+    /* what the statement holds; the defaults; relative paths follow options { directory } */
+    CHECK(parse_cap("tls full { cert-file \"c.pem\"; key-file \"/k.pem\"; ca-file \"ca.pem\"; protocols { TLSv1.2; tlsv1.3; }; ciphers \"HIGH:!aNULL\"; cipher-suites \"TLS_AES_128_GCM_SHA256\";\n"
+                    " prefer-server-ciphers yes; session-tickets no; remote-hostname \"ns.example.test\"; dhparam-file \"dh.pem\"; };\n" T1
+                    "options { directory \"/etc/k\"; tls-clients 7; tls-idle-timeout 5000ms; tls-proxy-path \"/x/karidns-tls\"; };", &c, err, sizeof(err)));
+    CHECK(strstr(err, "dhparam-file is ignored") != NULL);
+    CHECK(c.tls_profile_count == 2 && c.tls_listen_count == 0);
+    const tls_profile_t *p = &c.tls_profiles[0];
+    CHECK(strcmp(p->cert_file, "/etc/k/c.pem") == 0 && strcmp(p->key_file, "/k.pem") == 0 && strcmp(p->ca_file, "/etc/k/ca.pem") == 0);
+    CHECK(p->protocols == (TLS_PROTO_1_2 | TLS_PROTO_1_3) && strcmp(p->ciphers, "HIGH:!aNULL") == 0 && strcmp(p->cipher_suites, "TLS_AES_128_GCM_SHA256") == 0);
+    CHECK(p->prefer_server_ciphers_set && p->prefer_server_ciphers && p->session_tickets_set && !p->session_tickets && strcmp(p->remote_hostname, "ns.example.test") == 0);
+    CHECK(c.tls_profiles[1].protocols == 0 && !c.tls_profiles[1].session_tickets_set && !c.tls_profiles[1].ciphers);
+    CHECK(cfg_tls_clients(&c) == 7 && cfg_tls_idle_ms(&c) == 5000 && strcmp(cfg_tls_proxy_path(&c), "/x/karidns-tls") == 0);
+    free_server_config_fields(&c);
+    CHECK(parse_cap("options { };", &c, err, sizeof(err)) && cfg_tls_clients(&c) == 200 && cfg_tls_idle_ms(&c) == 30000 && strstr(cfg_tls_proxy_path(&c), "/karidns-tls") != NULL);
+    free_server_config_fields(&c);
+    /* the time limits of TCP hold for TLS when they are written, and tls-idle-timeout goes before that of an idle connection */
+    static const struct { const char *text; uint32_t idle, initial, handshake; } limits[] = {
+        { "", 30000, 30000, 10000 }, { "tcp-idle-timeout 100;", 10000, 10000, 10000 }, { "tcp-initial-timeout 50;", 30000, 5000, 5000 }, { "tcp-initial-timeout 200;", 30000, 20000, 10000 },
+        { "tls-idle-timeout 70; tcp-idle-timeout 100;", 7000, 7000, 10000 }, { "tcp-idle-timeout 100; tcp-initial-timeout 30; tls-idle-timeout 70;", 7000, 3000, 3000 },
+        { "tcp-idle-timeout 0ms; tcp-initial-timeout 0ms;", 30000, 30000, 10000 },
+    };
+    for (size_t i = 0; i < sizeof(limits) / sizeof(limits[0]); i++) {
+        char text[200];
+        snprintf(text, sizeof(text), "options { %s };", limits[i].text);
+        CHECK(parse_cap(text, &c, err, sizeof(err)));
+        if (cfg_tls_idle_ms(&c) != limits[i].idle || cfg_tls_initial_ms(&c) != limits[i].initial || cfg_tls_handshake_ms(&c) != limits[i].handshake) {
+            printf("  [FAIL] '%s': %u %u %u\n", limits[i].text, cfg_tls_idle_ms(&c), cfg_tls_initial_ms(&c), cfg_tls_handshake_ms(&c));
+            CHECK(!"the time limits");
+        }
+        free_server_config_fields(&c);
+    }
+    config_set_base_cwd("/start");                        /* the manager opens them again at a reload, from another directory */
+    CHECK(parse_cap(T1 "options { tls-proxy-path \"karidns-tls\"; };", &c, err, sizeof(err)) && strcmp(c.tls_profiles[0].cert_file, "/start/c.pem") == 0 &&
+          strcmp(c.tls_profiles[0].key_file, "/start/k.pem") == 0 && strcmp(c.tls_proxy_path, "/start/karidns-tls") == 0);
+    free_server_config_fields(&c);
+    config_set_base_cwd(NULL);
+
+    /* more listeners than there may be: every address of the host on many ports */
+    char big[8192] = T1 "options { listen-on { 127.0.0.1; }; ";
+    for (int i = 0; i < 33; i++) snprintf(big + strlen(big), sizeof(big) - strlen(big), "listen-on port %d tls t1 { 127.0.0.1; }; ", 8000 + i);
+    strcat(big, "};");
+    CHECK(fails_with(big, "more than 32 DNS-over-TLS addresses"));
+}
+
 int main(void) {
     test_defaults();
+    test_tls();
     test_grammar_and_ports();
     test_match_lists();
     test_union_and_conflicts();

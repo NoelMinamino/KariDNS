@@ -69,6 +69,9 @@ static void bg_fetch_nonresident(const view_snapshot_t *view, const zref_t *pel)
   if (g_query_bg_fetch) g_query_bg_fetch(hv, zref_name(pel));
 }
 
+static _Atomic uint64_t g_tls_queries;
+uint64_t qe_tls_queries(void) { return atomic_load_explicit(&g_tls_queries, memory_order_relaxed); }
+
 /* allow-query / allow-query-on (BIND 9.20 ARM): what the ACL check needs besides the client address.  The transport sets the address
  * the query came to (query_set_local_addr()) right before it calls process_dns_query*(); the call reads it and clears it, so a caller
  * that does not set it (unit tests, fuzzers) gives "unknown".  t_qacl.key is the TSIG key the request was verified with. */
@@ -4126,7 +4129,7 @@ int process_dns_query_impl_cap_routed(const uint8_t *req, size_t req_len, uint8_
     if (logev_wanted(LOGC_CLIENT, 3)) qe_log_route(route, qname, qtype, req, res, plain, client_ip, false);
     t_qacl.local_valid = t_qacl.client_valid = false;   /* the address of the next query is set by its transport */
     t_qacl.key = NULL;
-    return plain;
+    return !is_tcp || plain < DNS_HEADER_SIZE ? plain : (int)edns_resp_pad(res, (size_t)plain, res_cap != 0 && max_res_len > res_cap ? res_cap : max_res_len, 0);
   }
   /* TSIG RR を除き ARCOUNT を 1 減らした要求 (RFC 8945 §5.2)。解釈できない TSIG はそのまま渡す。 */
   static _Thread_local uint8_t stripped[UINT16_MAX];
@@ -4158,7 +4161,7 @@ int process_dns_query_impl_cap_routed(const uint8_t *req, size_t req_len, uint8_
   size_t limit = tsig.res_limit;
   if (res_cap != 0 && limit > res_cap) limit = res_cap;
   t_query_tsig = tsig;
-  return tsig_finish_response(res, (size_t)ret, limit, &tsig);
+  return tsig_finish_response(res, is_tcp ? edns_resp_pad_signed(res, (size_t)ret, limit, &tsig) : (size_t)ret, limit, &tsig);   /* (the TSIG RR stays the last one, RFC 8945 §5.1) */
 }
 
 /* The rate-limit that applies: the zone's, else the one of the client's view (BIND: client->view->rrl), else options'.  Each replaces the next as a whole.  The view is
@@ -4266,6 +4269,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     zone_ctr_inc(db_entry, ZCTR_QUERIES);
     if (is_tcp) {
       zone_ctr_inc(db_entry, ZCTR_TCP);
+      if (edns_resp_is_tls()) atomic_fetch_add_explicit(&g_tls_queries, 1, memory_order_relaxed);      /* (after the one above: never more than that) */
     }
     if (edns.present) {
       ZONE_OBS_ADD(db_entry, edns_queries, 1);
@@ -4763,7 +4767,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
       /* update-policy replaces allow-update: the UPDATE must be signed, and the rules decide each change (handle_dynamic_update()) */
       if (zcfg) auth = zext(zcfg)->upd_policy ? tkey != NULL : zone_update_acl_allows_in_view(cfg, zcfg, view->name, client_ip, tkey ? tkey->name : NULL);
       /* 0.7 M3, debug 1: the rule that decides the UPDATE (allow-query is looked at before it, and logged in update-security when it refuses) */
-      if (logev_wanted(LOGC_UPDATE, 1)) {
+      if (logev_wanted(LOGC_UPDATE, 1) && !(auth && zone_is_master && update_is_not_here())) {      /* (that one is said where it is done) */
         const bool pol = zcfg && zext(zcfg)->upd_policy;
         logev_post(LOGC_UPDATE, 1, client_ip, qe_client_port(), "UPDATE of zone '%s' (view '%s')%s%s: %s", db_entry->domain, view->name ? view->name : "",
                    tkey ? ", signed with key " : ", unsigned", tkey && tkey->name ? tkey->name : "",
@@ -4785,7 +4789,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     } else if (qe_update_query_acl_denies(cfg, zone_cfg_any, view->name, client_ip, db_entry->domain)) {
       add_ede(&edns, send_ede, 18, "Query refused due to access control");   /* (allow-query, before allow-update / update-policy) */
     } else if (auth) {
-      qe_log_update_decision(client_ip, db_entry->domain, tkey ? tkey->name : NULL, true, cfg, zone_cfg_any, view->name);
+      if (!update_is_not_here()) qe_log_update_decision(client_ip, db_entry->domain, tkey ? tkey->name : NULL, true, cfg, zone_cfg_any, view->name);
       rcode = handle_dynamic_update(req, req_len, db_entry, client_ip, tkey ? tkey->name : "<none>");
     } else {
       add_ede(&edns, send_ede, 18, "Query refused due to access control");

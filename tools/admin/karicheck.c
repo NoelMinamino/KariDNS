@@ -27,6 +27,7 @@
 #include <sys/wait.h>
 #include <signal.h>
 #include <sys/types.h>
+#include <sys/resource.h>
 #if defined(__FreeBSD__)
 #include <sys/param.h>
 #include <sys/mount.h>
@@ -36,9 +37,14 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
 #include <openssl/sha.h>
 #include "karidns_tool_linkage.h"
+#include "tls_ctx.h"
 
 /* the klog hook of karicheck (main()): the syslog lines of the shared code are dropped */
 static void karicheck_klog_drop(int cat, int prio, const char *fmt, va_list ap, int saved_errno) {
@@ -1410,6 +1416,118 @@ static void kc_xfr_notes(const server_config_t *cfg) {
     }
 }
 
+#define KC_PEM_MAX (1024 * 1024)       /* PEM_MAX of tls_proxy.c */
+
+/* 0.8 A3: the text of a file of a tls statement (NUL terminated); NULL after reporting (`sev`, and `unused` behind the text) */
+static char *kc_tls_text(int sev, const char *unused, const char *name, const char *what, const char *path, size_t *n) {
+    struct stat st;
+    const char *why = NULL;
+    char *txt = NULL;
+    FILE *f = NULL;
+    *n = 0;
+    if (stat(path, &st) != 0) why = strerror(errno);
+    else if (!S_ISREG(st.st_mode)) why = "not a regular file";
+    else if (!(f = fopen(path, "r"))) why = strerror(errno);
+    else if (!(txt = malloc(KC_PEM_MAX + 1))) why = "out of memory";
+    else {
+        *n = fread(txt, 1, KC_PEM_MAX, f);
+        txt[*n] = '\0';
+        if (ferror(f)) why = strerror(errno);
+        else if (*n == KC_PEM_MAX) why = "the file is larger than 1 MB";
+    }
+    if (f) fclose(f);
+    if (!why) return txt;
+    free(txt);
+    dns_diag(sev, DC_CONF_TLS_FILE, NULL, 0, "tls '%s': %s '%s': %s%s\n", name, what, path, why, unused);
+    return NULL;
+}
+
+/* One tls statement, by what karidns-tls does with it (tls_ctx.c): the settings, every certificate of cert-file and ca-file, the key.  BIND 9.20: check_tls_defintion() of
+ * lib/isccfg/check.c, which looks at the two cipher strings of every statement, and the start of named, which reads the files of those that a listener uses: karidns starts
+ * without the others too, so what is wrong with their files is a warning */
+static bool kc_tls_profile(const tls_profile_t *t, bool used) {
+    const int sev = used ? DIAG_ERROR : DIAG_WARNING;
+    const char *const unused = used ? "" : " (no listener uses this statement)";
+    static const char *const file[3] = { "cert-file", "key-file", "ca-file" };
+    const char *const path[3] = { t->cert_file, t->key_file, t->ca_file };
+    char *txt[3] = { NULL, NULL, NULL };
+    size_t len[3] = { 0, 0, 0 };
+    bool ok = true;
+    for (int i = 0; i < 3; i++)
+        if (path[i] && !(txt[i] = kc_tls_text(sev, unused, t->name, file[i], path[i], &len[i]))) ok = !used && ok;
+    tls_ctx_msg_t m;
+    memset(&m, 0, sizeof(m));
+    m.protocols = t->protocols;
+    m.session_tickets = 1;
+    snprintf(m.ciphers, sizeof(m.ciphers), "%s", t->ciphers ? t->ciphers : "");
+    snprintf(m.cipher_suites, sizeof(m.cipher_suites), "%s", t->cipher_suites ? t->cipher_suites : "");
+    /* (a file that is missing was reported; the rest is looked at all the same) */
+    const tls_pem_t pem = { txt[0], txt[0] ? txt[1] : NULL, txt[2], len[0], len[1], len[2] };
+    char info[400], err[400];
+    tls_bad_t bad;
+    SSL_CTX *ctx = tls_ctx_build(&m, &pem, info, sizeof(info), &bad, err, sizeof(err));
+    if (!ctx) {
+        const bool files = bad == TLS_BAD_CERT || bad == TLS_BAD_KEY || bad == TLS_BAD_CA || bad == TLS_BAD_MATCH;
+        if (used || !files) ok = false;
+        if (bad == TLS_BAD_CERT || bad == TLS_BAD_KEY || bad == TLS_BAD_CA) {
+            const int i = bad == TLS_BAD_CERT ? 0 : bad == TLS_BAD_KEY ? 1 : 2;
+            dns_diag(sev, DC_CONF_TLS_FILE, NULL, 0, "tls '%s': %s '%s': %s%s\n", t->name, file[i], path[i], err, unused);
+        } else if (bad == TLS_BAD_MATCH) {
+            dns_diag(sev, DC_CONF_TLS_KEY_MISMATCH, NULL, 0, "tls '%s': the private key '%s' does not belong to the certificate '%s'%s\n", t->name, t->key_file, t->cert_file, unused);
+        } else {
+            dns_diag(DIAG_ERROR, DC_CONF_TLS_CIPHERS, NULL, 0, "tls '%s': %s\n", t->name, err);
+        }
+    }
+    X509 *crt = NULL;
+    BIO *b = txt[0] ? BIO_new_mem_buf(txt[0], (int)len[0]) : NULL;
+    if (b) crt = PEM_read_bio_X509_AUX(b, NULL, NULL, NULL);
+    if (crt && (X509_cmp_current_time(X509_get0_notAfter(crt)) < 0 || X509_cmp_current_time(X509_get0_notBefore(crt)) > 0))
+        dns_diag(DIAG_WARNING, DC_CONF_TLS_EXPIRED, NULL, 0, "tls '%s': the certificate '%s' has expired or is not valid yet (clients that verify it refuse the connection)\n", t->name, t->cert_file);
+    X509_free(crt);
+    BIO_free(b);
+    ERR_clear_error();
+    SSL_CTX_free(ctx);
+    for (int i = 0; i < 3; i++) {
+        if (txt[i]) OPENSSL_cleanse(txt[i], len[i]);
+        free(txt[i]);
+    }
+    return ok;
+}
+
+/* The certificates of the tls statements, as karidns-tls will find them, and the program itself.  false: an error was reported */
+static bool kc_tls_check(const server_config_t *cfg) {
+    bool ok = true;
+    for (int i = 0; i < cfg->tls_profile_count; i++) {
+        bool used = false;
+        for (int l = 0; l < cfg->tls_listen_count; l++) used = used || cfg->tls_listen[l].profile == i;
+        if (!kc_tls_profile(&cfg->tls_profiles[i], used)) ok = false;
+    }
+    if (cfg->tls_listen_count > 0) {
+        char err[600];
+        int fd = exec_file_open_checked(cfg_tls_proxy_path(cfg), geteuid(), "karidns-tls", "this user", err, sizeof(err));
+        if (fd >= 0) close(fd);
+        else {
+            dns_diag(DIAG_ERROR, DC_CONF_TLS_PROGRAM, NULL, 0, "%s; karidns refuses to start\n", err);
+            ok = false;
+        }
+        struct rlimit rl;
+        const unsigned long need = cfg_tls_clients(cfg) + 64ul;      /* (dns_tls_sup.c clients_possible(); the server says it itself with its own limit) */
+        if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_max != RLIM_INFINITY && (unsigned long)rl.rlim_max < need)
+            dns_diag(DIAG_WARNING, DC_CONF_TLS_CLIENTS, NULL, 0, "options: tls-clients %u needs %lu open files for karidns-tls, and the limit here is %lu: a server with that limit takes fewer clients over TLS\n",
+                     (unsigned)cfg_tls_clients(cfg), need, (unsigned long)rl.rlim_max);
+        char *line = NULL;
+        size_t ll = 0;
+        kc_catf(&line, &ll, "Listening (DNS over TLS) on:");
+        for (int i = 0; i < cfg->tls_listen_count; i++) {
+            const tls_listen_t *l = &cfg->tls_listen[i];
+            kc_catf(&line, &ll, l->a.family == AF_INET6 ? " [%s]:%u (tls '%s')" : " %s:%u (tls '%s')", l->a.text, (unsigned)l->a.port, cfg->tls_profiles[l->profile].name);
+        }
+        if (line) dns_diag(DIAG_INFO, DC_CONF_LISTEN, NULL, 0, "%s\n", line);
+        free(line);
+    }
+    return ok;
+}
+
 KARIDNS_TOOL_FN int check_config(const char *config_path, server_config_t *cfg) {
     dns_diag_set_file(config_path);
     dns_diag(DIAG_INFO, DC_CONF_LOADING, config_path, 0, "Loading config %s...\n", config_path);
@@ -1439,6 +1557,11 @@ KARIDNS_TOOL_FN int check_config(const char *config_path, server_config_t *cfg) 
         }
         if (line) dns_diag(DIAG_INFO, DC_CONF_LISTEN, NULL, 0, "%s\n", line);
         free(line);
+    }
+
+    if (!kc_tls_check(cfg)) {
+        free(buf);
+        return 1;
     }
 
     kc_xfr_notes(cfg);

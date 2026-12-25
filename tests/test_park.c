@@ -175,28 +175,28 @@ static void test_tcp(void) {
   printf("[parked TCP connections]\n");
   park_table_t t;
   CHECK(park_init(&t, 8));
-  int32_t a = park_tcp(&t, 0, 1500, "v1", "t.test.", 17, 5, 100);
-  int32_t b = park_tcp(&t, 0, 1500, "v1", "t.test.", 18, 6, 200);
+  int32_t a = park_msg(&t, 0, 1500, "v1", "t.test.", PARK_TCP, 5, 100);
+  int32_t b = park_msg(&t, 0, 1500, "v1", "t.test.", PARK_TLS, 6, 200);
   CHECK(a >= 0 && b >= 0 && t.nwait == 2 && t.nudp == 0);                         /* (0.7 #402: a TCP answer is not owed to a router's queue) */
   park_entry_t *ea = park_get(&t, a, t.e[a].gen);
-  CHECK(ea && ea->kind == PARK_TCP && ea->fd == 17 && ea->ctx_idx == 5 && ea->ctx_gen == 100);
+  CHECK(ea && ea->kind == PARK_TCP && ea->ctx_idx == 5 && ea->ctx_gen == 100);
   const uint32_t ga = ea->gen, gb = t.e[b].gen;
-  /* the connection keeps the handle (index, generation) of its entry (tcp_stream_ctx_t.park_idx / park_gen): a handle that names a free entry, or an entry that was given out again, cancels nothing */
-  CHECK(!park_cancel_tcp(&t, a, ga + 1));
-  CHECK(!park_cancel_tcp(&t, 7, 1));
-  CHECK(!park_cancel_tcp(&t, -1, ga));
+  /* the connection keeps the handle (index, generation) of its entry (msg_state_t.park_idx / park_gen): a handle that names a free entry, or an entry that was given out again, cancels nothing */
+  CHECK(!park_cancel_msg(&t, a, ga + 1));
+  CHECK(!park_cancel_msg(&t, 7, 1));
+  CHECK(!park_cancel_msg(&t, -1, ga));
   CHECK(t.nwait == 2);
-  CHECK(park_cancel_tcp(&t, a, ga) && t.nwait == 1 && t.n_cancelled == 1);
+  CHECK(park_cancel_msg(&t, a, ga) && t.nwait == 1 && t.n_cancelled == 1);
   CHECK(park_get(&t, a, ga) == NULL);
-  CHECK(!park_cancel_tcp(&t, a, ga));
+  CHECK(!park_cancel_msg(&t, a, ga));
   /* an awake entry is cancelled too (the connection closed before the worker served it) */
   CHECK(park_wake(&t, "v1", "t.test.") == 1);
-  CHECK(park_cancel_tcp(&t, b, gb) && t.nwait == 0 && t.nready == 0 && t.nfree == 8 && park_next_done(&t) == NULL);
+  CHECK(park_cancel_msg(&t, b, gb) && t.nwait == 0 && t.nready == 0 && t.nfree == 8 && park_next_done(&t) == NULL);
   /* a UDP entry is never cancelled by a TCP context */
   udp_ipc_t ipc = mk_ipc(1);
   uint8_t pay[20] = { 0 };
   int32_t u = park_udp(&t, 0, 1500, "v1", "u.test.", 3, &ipc, pay, 20);
-  CHECK(u >= 0 && !park_cancel_tcp(&t, u, t.e[u].gen) && t.nwait == 1);
+  CHECK(u >= 0 && !park_cancel_msg(&t, u, t.e[u].gen) && t.nwait == 1);
   park_free(&t);
 }
 
@@ -495,7 +495,7 @@ static void test_stats(void) {
   park_stats_get(&s0);
   CHECK(park_udp(&t1, 0, 100, "v0", "a.test.", 3, &ipc, pay, 20) == 0);
   CHECK(park_udp(&t1, 0, 100, "v0", "b.test.", 3, &ipc, pay, 20) == -1);            /* table 1 is full */
-  CHECK(park_tcp(&t1, 0, 100, "v0", "c.test.", 5, 1, 1) == -1);                      /* ... for TCP too */
+  CHECK(park_msg(&t1, 0, 100, "v0", "c.test.", PARK_TCP, 1, 1) == -1);                      /* ... for TCP too */
   CHECK(park_udp(&t2, 0, 100, "v0", "a.test.", 3, &ipc, pay, 20) == 0);
   CHECK(park_udp(&t2, 0, 100, "v0", "b.test.", 3, &ipc, pay, 20) == -1);            /* table 2 (another worker) is full */
   CHECK(park_expire(&t1, 50) == 0 && park_expire(&t1, 100) == 1 && park_expire(&t2, 100) == 1);

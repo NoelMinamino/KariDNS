@@ -77,6 +77,7 @@
 #include "dns_snapshot_rcu.h"
 #include "dns_db_supervisor.h"
 #include "dns_plugin_sup.h"
+#include "dns_tls_link.h"
 #include "dns_db_ingest.h"
 #include "dns_db_store.h"
 #include "dns_xfr_store.h"
@@ -337,6 +338,14 @@ STATIC_TEST void collect_restart_only_changes(const server_config_t *o, const se
       if (!strstr(buf, "source-address")) append_list_item(buf, sz, "source-address");
     }
   }
+  /* 0.8 A3: karidns-tls gets its listeners at its start.  The certificates and everything else of a tls statement are taken by the reload (tls_reload_request()) */
+  bool tls_differs = o->tls_listen_count != n->tls_listen_count;
+  for (int i = 0; !tls_differs && i < n->tls_listen_count; i++)
+    tls_differs = o->tls_listen[i].a.family != n->tls_listen[i].a.family || o->tls_listen[i].a.port != n->tls_listen[i].a.port ||
+                  memcmp(o->tls_listen[i].a.addr, n->tls_listen[i].a.addr, 16) != 0;
+  if (tls_differs) append_list_item(buf, sz, "listen-on tls");
+  if (cfg_tls_clients(o) != cfg_tls_clients(n)) append_list_item(buf, sz, "tls-clients");
+  if (str_differs(cfg_tls_proxy_path(o), cfg_tls_proxy_path(n))) append_list_item(buf, sz, "tls-proxy-path");
   if (str_differs(o->user, n->user)) append_list_item(buf, sz, "user");
   if (str_differs(o->group, n->group)) append_list_item(buf, sz, "group");
   if (str_differs(o->pid_file, n->pid_file)) append_list_item(buf, sz, "pid-file");
@@ -541,6 +550,7 @@ static config_reload_result_t perform_config_reload_wait(bool skip_unchanged, in
    * a changed fingerprint a new one (the old one answers until the new one is up), a removed zone's plugin is stopped, an unchanged one is
    * left alone and gets the RELOAD line with program-reload-line yes */
   plug_backend_reconfigure(standby);
+  tls_reload_request();     /* 0.8 A3: the manager opens the certificates of the tls statements again */
   if (res.restart_needed[0])
     syslog(LOG_WARNING, "[Config] (conf.reload.restart-needed) Reload: changed settings take effect only after a restart: %s", res.restart_needed);
   if (res.status == CONFIG_RELOAD_ZONE_ERRORS)
@@ -605,11 +615,11 @@ static config_reload_result_t run_config_reload(bool skip_unchanged, bool ask_db
   return r;
 }
 
-#define CTRL_RELOAD_REPLY_SIZE 768
+#define CTRL_RELOAD_REPLY_SIZE 1024
 
 /* ---- 0.7 M2: the debug level and the logging runtime in the other processes of the server ----
  * The Backend owns both (karictl trace / notrace / reload are commands of its control channel).  After a change the control thread sends the
- * KLS1 record (dns_log_state.h) to the manager (the plugin control pair), to every Frontend router (the IPC pair of worker 0) and to the
+ * KLS1 record (dns_log_state.h) to the manager (the pipe of the plugin requests), to every Frontend router (the IPC pair of worker 0) and to the
  * connect broker (its request stream): descriptors each of them has had since the start; nothing is opened (Rule 2).  A datagram that does not
  * go at once (a full queue) stays owed and the control thread's one-second timer sends it again (auxlog_push()): a router that is slow to read
  * never holds the control thread.  The manager keeps the level for the processes it starts later (karidns-dbloader --debug): it is the
@@ -636,7 +646,7 @@ STATIC_TEST bool auxlog_send_router(int r, const uint8_t *rec, size_t n) {
   return sendmsg(g_ipc_fds[r][0][1], &mh, MSG_DONTWAIT | MSG_NOSIGNAL) == (ssize_t)(sizeof(hdr) + n);
 }
 
-/* The most bytes of a record: the manager and the routers get it as one unix datagram, and the kernel refuses a datagram above net.local.dgram.maxdgram
+/* The most bytes of a record: the routers get it as one unix datagram, and the kernel refuses a datagram above net.local.dgram.maxdgram
  * whatever the buffers are (EMSGSIZE; 8192 on FreeBSD 15.1, below KLS_MAX).  g_ipc_pack_max is that sysctl, read by setup_ipc_tables() before the fork (the
  * Backend cannot read it in capability mode); a router's datagram has the udp_ipc_t header in front.  A larger record would stay owed for ever and be sent
  * again every second: it goes as the level alone instead (klog_state_encode(), the WARNING below). */
@@ -669,7 +679,8 @@ STATIC_TEST void auxlog_push(void) {
            cap, KLS_PATH_MAX);
   }
   if (g_auxlog_owed & AUXLOG_MANAGER) {
-    if (g_plug_ctrl_fd < 0 || send(g_plug_ctrl_fd, rec, n, MSG_DONTWAIT | MSG_NOSIGNAL) == (ssize_t)n || auxlog_gave_up("manager", errno))
+    /* (a record is up to 66 cells of the pipe: the manager is given a moment to read; one that is stopped holds the control thread no longer than that, once a second) */
+    if (g_plug_req_fd < 0 || plug_backend_write(rec, n, 20) || errno == EPIPE)
       g_auxlog_owed &= ~AUXLOG_MANAGER;
   }
   for (int r = 0; r < g_num_frontend_routers && r < MAX_FRONTEND_ROUTERS; r++)
@@ -712,17 +723,31 @@ STATIC_TEST int ctrl_trace_command(const char *cmd, const char *arg, const char 
   return r < 0 ? 0 : (size_t)r < n ? r : (int)n - 1;
 }
 
+/* 0.8 A3: what became of the certificates (karidns-tls loads them after the reload): waited for by `karictl reload` / `reconfig`, not by SIGHUP */
+#define RELOAD_TLS_WAIT_MS 3000
+static void reload_wait_tls(config_reload_result_t *r) {
+  if (r->status == CONFIG_RELOAD_OK || r->status == CONFIG_RELOAD_ZONE_ERRORS) r->tls_refused = tls_reload_wait(RELOAD_TLS_WAIT_MS);
+}
+
 /* D-13: reload / reconfig の応答。失敗は "ERROR ..." にして karictl が終了コード 3 を返せるようにする */
-static int format_reload_reply(const config_reload_result_t *r, const char *ok_text, char *buf, size_t sz) {
-  char note[sizeof(r->restart_needed) + 32] = "";
+STATIC_TEST int format_reload_reply(const config_reload_result_t *r, const char *ok_text, char *buf, size_t sz) {
+  char note[sizeof(r->restart_needed) + 220] = "";
   if (r->restart_needed[0])
     snprintf(note, sizeof(note), " (restart needed for: %s)", r->restart_needed);
+  if (r->tls_refused < 0)
+    snprintf(note + strlen(note), sizeof(note) - strlen(note), " (DNS over TLS: %s; see the log and karictl tlsstats)",
+             r->tls_refused == -2 ? "karidns-tls is not running, the certificates are loaded at its next start" : "karidns-tls has not loaded the certificates yet");
   int n;
   switch (r->status) {
   case CONFIG_RELOAD_OK:
+    if (r->tls_refused > 0) {
+      n = snprintf(buf, sz, "ERROR configuration applied, but the certificate, key or settings of %d tls statement(s) were refused; those in use stay, the log has the reason%s\n", r->tls_refused, note);
+      break;
+    }
     n = snprintf(buf, sz, "%s%s\n", ok_text, note);
     break;
   case CONFIG_RELOAD_ZONE_ERRORS:
+    if (r->tls_refused > 0) snprintf(note + strlen(note), sizeof(note) - strlen(note), " (and the certificate, key or settings of %d tls statement(s) were refused)", r->tls_refused);
     n = snprintf(buf, sz, "ERROR configuration applied, but %d zone(s) failed to load: %s%s\n", r->zones_failed,
                  r->detail, note);
     break;
@@ -2112,6 +2137,7 @@ void *control_thread_func(void *arg) {
                  * when the reload is postponed and the tick applies it); the answer is not waited for (karictl dbstatus shows the batch) */
                 uint64_t rid = 0;
                 config_reload_result_t rr = run_config_reload(false, true, false, &rid);
+                reload_wait_tls(&rr);
                 char reply[CTRL_RELOAD_REPLY_SIZE];
                 int rlen = format_reload_reply(&rr, "OK reloaded", reply, sizeof(reply));
                 if (rid && rlen > 0 && reply[rlen - 1] == '\n' && (size_t)rlen + 64 < sizeof(reply)) {
@@ -2124,6 +2150,7 @@ void *control_thread_func(void *arg) {
             } else if (strcmp(cmd, "reconfig") == 0) {
               syslog(LOG_NOTICE, "[Control] Received reconfig command");
               config_reload_result_t rr = run_config_reload(true, false, false, NULL);
+              reload_wait_tls(&rr);
               char reply[CTRL_RELOAD_REPLY_SIZE];
               int rlen = format_reload_reply(&rr, "OK", reply, sizeof(reply));
               (void)ctl_send_all(cfd, reply, (size_t)rlen);
@@ -2643,6 +2670,11 @@ void *control_thread_func(void *arg) {
               char ipbuf[65536];        /* (udp-receive backend: eight ipcworker lines per worker, up to 128: about 47 KB) */
               size_t iplen = ipcd_format(ipbuf, sizeof(ipbuf));
               (void)ctl_send_all(cfd, ipbuf, iplen);
+            } else if (strcmp(cmd, "tlsstats") == 0) {
+              /* 0.8 A3: the counters of karidns-tls as "tls.<name>=<n>" lines (a read command) */
+              char tlsbuf[1024];
+              const size_t tlslen = tls_format_stats(tlsbuf, sizeof(tlsbuf), qe_tls_queries());
+              (void)ctl_send_all(cfd, tlsbuf, tlslen);
             } else if (strcmp(cmd, "storeop") == 0) {
               /* 0.7 S6: karictl store compact | checkpoint | scrub start | scrub stop: they change the store, so a read-only key does not have them (control_command_perm(): not a read command) */
               char sobuf[512];

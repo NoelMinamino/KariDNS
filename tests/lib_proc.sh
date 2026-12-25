@@ -687,3 +687,7 @@ kari_poll() {
     eval "[ $(date +%s) -lt \"\${_kp_end_$1:-9999999999}\" ]" && return 0
     eval "$1=\$2"; return 1
 }
+
+# kari_has_file PID FILE: the process has the file (or directory) open (FreeBSD).  By the inode, with fstat(1): procstat -f gives the path only while the kernel's name
+# cache has it, and shows "-" on a host that opens many files.
+kari_has_file() { fstat -p "$1" "$2" 2>/dev/null | awk 'NR > 1 { f = 1 } END { exit !f }'; }

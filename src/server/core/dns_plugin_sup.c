@@ -51,6 +51,7 @@
 #endif
 
 int g_plug_ctrl_fd = -1;
+int g_plug_req_fd = -1;
 
 /* 0.8 A2: the limits of a guarded plugin (the user is its own: NPROC counts that user's processes only).  RLIMIT_CPU is not set: a long-lived plugin would die of
  * SIGXCPU in the end (cumulative CPU seconds); program-timeout bounds one answer.  Fixed in 0.8 (configurable later). */
@@ -120,6 +121,7 @@ void plug_sup_set_identities(plug_sup_t *s, bool has_server, uid_t server_uid, g
 void plug_sup_init(plug_sup_t *s, const server_config_t *cfg, const char *config_path) {
   memset(s, 0, sizeof(*s));
   s->fd = -1;
+  s->req_fd = -1;
   s->cfg = cfg;
   snprintf(s->config_path, sizeof(s->config_path), "%s", config_path ? config_path : "");
   for (int i = 0; i < PLUG_SLOTS; i++) s->s[i].pd = -1;
@@ -147,24 +149,46 @@ bool plug_sup_open_pair(plug_sup_t *s, char *err, size_t errlen) {
       return false;
     }
   }
+  /* The Backend's records come on a pipe, which carries no descriptor (dns_plugin_msg.h).  Its end of the pair cannot send at all.  (A pipe takes 128 records: the Backend waits for the manager to read when it has more at once, bk_turn_begin().) */
+  int q[2];
+  if (pipe2(q, O_CLOEXEC | O_NONBLOCK) != 0) {
+    snprintf(err, errlen, "cannot create the pipe for the plugin requests: %s", strerror(errno));
+    close(p[0]);
+    close(p[1]);
+    return false;
+  }
+  if (shutdown(p[1], SHUT_WR) != 0) {
+    snprintf(err, errlen, "cannot make the plugin control socket one-way: %s", strerror(errno));
+    for (int i = 0; i < 2; i++) {
+      close(p[i]);
+      close(q[i]);
+    }
+    return false;
+  }
   s->fd = p[0];
   g_plug_ctrl_fd = p[1];
+  s->req_fd = q[0];
+  g_plug_req_fd = q[1];
   return true;
 }
 
 void plug_sup_after_fork_manager(plug_sup_t *s) {
   if (g_plug_ctrl_fd >= 0) close(g_plug_ctrl_fd);
   g_plug_ctrl_fd = -1;
-  if (s->fd < 0) return;
+  if (g_plug_req_fd >= 0) close(g_plug_req_fd);
+  g_plug_req_fd = -1;
+  if (s->req_fd < 0) return;
   /* SIGIO when the Backend writes: the manager's loop takes it with sigtimedwait() and calls plug_sup_tick() at once */
-  int fl = fcntl(s->fd, F_GETFL, 0);
-  if (fcntl(s->fd, F_SETOWN, getpid()) != 0 || fl < 0 || fcntl(s->fd, F_SETFL, fl | O_ASYNC) != 0)
-    syslog(LOG_WARNING, "[Manager] Cannot arm SIGIO on the plugin control socket: %m; plugin requests wait for the next poll");
+  int fl = fcntl(s->req_fd, F_GETFL, 0);
+  if (fcntl(s->req_fd, F_SETOWN, getpid()) != 0 || fl < 0 || fcntl(s->req_fd, F_SETFL, fl | O_ASYNC) != 0)
+    syslog(LOG_WARNING, "[Manager] Cannot arm SIGIO on the pipe of the plugin requests: %m; plugin requests wait for the next poll");
 }
 
 void plug_sup_close_manager_end(plug_sup_t *s) {
   if (s->fd >= 0) close(s->fd);
   s->fd = -1;
+  if (s->req_fd >= 0) close(s->req_fd);
+  s->req_fd = -1;
 }
 
 static bool m_send(plug_sup_t *s, const plug_msg_t *m, const int *fds, int nfd) {
@@ -892,33 +916,30 @@ void plug_sup_handle(plug_sup_t *s, const plug_msg_t *m) {
 
 static void m_read(plug_sup_t *s) {
   static unsigned long refused;
-  /* a plugin record, or (0.7 M2) a KLS1 record: the room for the larger one and a byte more, so that a longer datagram shows as MSG_TRUNC */
-  static unsigned char buf[(sizeof(plug_msg_t) > KLS_MAX ? sizeof(plug_msg_t) : KLS_MAX) + 1];
   for (int k = 0; k < 4 * PLUG_SLOTS; k++) {
-    union {
-      struct cmsghdr h;
-      char c[CMSG_SPACE(sizeof(int) * 4)];
-    } u;
-    struct iovec iov = { buf, sizeof(buf) };
-    struct msghdr mh;
-    memset(&mh, 0, sizeof(mh));
-    mh.msg_iov = &iov;
-    mh.msg_iovlen = 1;
-    mh.msg_control = u.c;
-    mh.msg_controllen = sizeof(u.c);
-    ssize_t n = recvmsg(s->fd, &mh, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
-    if (n < 0 && errno == EINTR) continue;
-    if (n < 0) return;                            /* nothing more (or the Backend is gone: the manager's loop sees its exit) */
-    int nfds = recv_take_rights(&mh, NULL, 0);         /* the Backend sends no descriptor: whatever came is closed */
+    /* (an honest Backend writes whole cells; the part of one is kept for the next read) */
+    ssize_t r = read(s->req_fd, (unsigned char *)&s->cell + s->cell_have, sizeof(s->cell) - s->cell_have);
+    if (r < 0 && errno == EINTR) continue;
+    if (r == 0) {                                 /* no writer is left: the manager's loop sees the Backend's exit, and a Backend that only closed it gets nothing more */
+      close(s->req_fd);
+      s->req_fd = -1;
+    }
+    if (r <= 0) return;
+    s->cell_have += (size_t)r;
+    if (s->cell_have < sizeof(s->cell)) continue;
+    s->cell_have = 0;
+    const uint8_t *buf = NULL;
+    const ssize_t n = plug_cell_take(&s->cell, s->rec, sizeof(s->rec), &s->rec_have, &s->rec_total, &buf);
+    if (n == 0) continue;
     if (n >= 4 && memcmp(buf, "KLS1", 4) == 0) {
-      /* the Backend's debug level and logging runtime (dns_log_state.h): checked there as hostile input; cut or with descriptors: refused */
-      if (!s->logstate || (mh.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) || nfds != 0 || !s->logstate(buf, (size_t)n, "Manager")) {
+      /* the Backend's debug level and logging runtime (dns_log_state.h): checked there as hostile input */
+      if (!s->logstate || !s->logstate(buf, (size_t)n, "Manager")) {
         if (refused++ < 16) syslog(LOG_ERR, "[Manager] A logging state from the Backend was refused");
       }
       continue;
     }
     plug_msg_t m;
-    plug_err_t e = plug_check_from_backend(buf, (size_t)n, mh.msg_flags, nfds, &m);
+    plug_err_t e = plug_check_from_backend(buf, n > 0 ? (size_t)n : 0, 0, 0, &m);   /* (a cell that was refused: "not one record") */
     if (e != PLUG_OK) {
       if (refused++ < 16) syslog(LOG_ERR, "[Manager] A plugin message from the Backend was refused: %s", plug_err_text(e));
       continue;
@@ -928,7 +949,7 @@ static void m_read(plug_sup_t *s) {
 }
 
 void plug_sup_tick(plug_sup_t *s) {
-  if (s->fd >= 0) m_read(s);
+  if (s->req_fd >= 0) m_read(s);
   int64_t now = dns_mono_ms();
   for (uint32_t i = 0; i < PLUG_SLOTS; i++) {
     plug_mslot_t *sl = &s->s[i];
@@ -1064,6 +1085,28 @@ static bslot_t s_bs[PLUG_SLOTS];
 static uint32_t s_next_gen = 1;
 static retire_t *s_retire;
 static bool s_ctrl_eof;
+/* 0.8: one turn of the control thread (a reconfiguration, a tick of its timer; before the threads run: the start) waits for the manager once, however many records it has.  The pipe takes 128:
+ * a manager that does not read (stopped, swapped out) would otherwise hold the thread for as long as that for every record more.  What did not go is owed: a START is asked for again a
+ * second later, a STOP stays in the list of the retired */
+#define PLUG_TURN_MS 2000
+static struct {
+  int64_t until_ms;             /* 0: no turn, or one that does not wait */
+  int64_t said_ms;              /* the last line about it: one a minute */
+  int unsent;
+} s_turn;
+static void bk_turn_begin(int ms) {
+  s_turn.until_ms = ms > 0 ? dns_mono_ms() + ms : 0;
+  s_turn.unsent = 0;
+}
+static void bk_turn_end(void) {
+  const int64_t now = dns_mono_ms();
+  if (s_turn.unsent > 0 && g_plug_req_fd >= 0 && (s_turn.said_ms == 0 || now - s_turn.said_ms >= 60000)) {
+    s_turn.said_ms = now;
+    syslog(LOG_ERR, "[Plugin] %d request(s) about plugins could not be sent: the manager does not read them; they are sent again every second (a zone whose plugin is new answers SERVFAIL until then)",
+           s_turn.unsent);
+  }
+  s_turn.until_ms = 0;
+}
 
 /* ---- 0.8 A2: the counts of each plugin (karictl plugins, karictl stats), and the WARNING of the cap ---- */
 
@@ -1205,6 +1248,7 @@ size_t plug_format_status(char *buf, size_t cap, const char *only_view, const ch
 }
 
 static void bk_send_simple(uint32_t type, uint32_t slot, uint32_t gen, uint32_t seq);
+static bool bk_send_stop(uint32_t slot, uint32_t gen);
 
 static void obj_free(program_plugin_t *p) {
   if (!p) return;
@@ -1321,8 +1365,13 @@ void plug_backend_reap(void) {
     if (rcu_writer_is_safe(r->epoch)) {
       obj_free(r->obj);
       free(r->tab);
+      r->obj = NULL;
+      r->tab = NULL;
       if (r->stop_slot >= 0) {
-        bk_send_simple(PLUG_MSG_STOP, (uint32_t)r->stop_slot, r->stop_gen, 0);
+        if (!bk_send_stop((uint32_t)r->stop_slot, r->stop_gen)) {      /* (owed: the next turn; the slot stays taken) */
+          pp = &r->next;
+          continue;
+        }
         bslot_t *b = &s_bs[r->stop_slot];
         if (b->retiring && b->gen == r->stop_gen) memset(b, 0, sizeof(*b));   /* (not when the slot was taken again meanwhile) */
       }
@@ -1374,15 +1423,50 @@ static uint64_t publish_replacing(program_plugin_t *from, program_plugin_t *to) 
   return publish_table(t);
 }
 
-static bool bk_send(const plug_msg_t *m, int wait_ms) {
-  return send_record(g_plug_ctrl_fd, m, NULL, 0, wait_ms);
+bool plug_backend_write(const void *rec, size_t n, int wait_ms) {
+  if (g_plug_req_fd < 0) return false;
+  const int64_t deadline = dns_mono_ms() + wait_ms;
+  for (size_t off = 0; off < n;) {
+    plug_cell_t c;
+    plug_cell_make(&c, rec, n, off);
+    const ssize_t w = write(g_plug_req_fd, &c, sizeof(c));     /* (non-blocking: the whole cell or nothing) */
+    if (w == (ssize_t)sizeof(c)) {
+      off += PLUG_CELL_DATA;
+      continue;
+    }
+    if (w < 0 && errno == EINTR) continue;
+    if (w >= 0 || errno != EAGAIN) return false;
+    const int64_t left = deadline - dns_mono_ms();
+    if (left <= 0) {
+      errno = EAGAIN;
+      return false;
+    }
+    struct pollfd p = { .fd = g_plug_req_fd, .events = POLLOUT, .revents = 0 };
+    (void)poll(&p, 1, (int)left);
+  }
+  return true;
+}
+
+/* A record of the control thread, waiting no longer than its turn (bk_turn_begin()) */
+static bool bk_send(const plug_msg_t *m) {
+  const int64_t left = s_turn.until_ms ? s_turn.until_ms - dns_mono_ms() : 0;
+  return plug_backend_write(m, sizeof(*m), left > 0 ? (int)left : 0);
 }
 
 static void bk_send_simple(uint32_t type, uint32_t slot, uint32_t gen, uint32_t seq) {
   plug_msg_t m;
   plug_msg_init(&m, type, slot, gen, seq);
-  if (!bk_send(&m, type == PLUG_MSG_KILL ? 0 : 2000) && g_plug_ctrl_fd >= 0)
+  if (!bk_send(&m) && g_plug_req_fd >= 0)
     syslog(LOG_ERR, "[Plugin] Cannot send a message to the manager (type %u, slot %u): %m", (unsigned)type, (unsigned)slot);
+}
+
+/* false: the pipe is full, the STOP is still to be sent (any other failure is final: there is no manager) */
+static bool bk_send_stop(uint32_t slot, uint32_t gen) {
+  plug_msg_t m;
+  plug_msg_init(&m, PLUG_MSG_STOP, slot, gen, 0);
+  if (bk_send(&m) || g_plug_req_fd < 0 || errno != EAGAIN) return true;
+  s_turn.unsent++;
+  return false;
 }
 
 void plug_backend_expect(plug_expect_t *out, size_t n) {
@@ -1411,7 +1495,7 @@ static int alloc_slot(void) {
     if (s_bs[i].gen == 0) return i;
   for (int i = 0; i < PLUG_SLOTS; i++)
     if (s_bs[i].retiring) {
-      bk_send_simple(PLUG_MSG_STOP, (uint32_t)i, s_bs[i].gen, 0);
+      (void)bk_send_stop((uint32_t)i, s_bs[i].gen);      /* (its retire record sends it again) */
       memset(&s_bs[i], 0, sizeof(s_bs[i]));   /* (its retire record still frees the object; its late STOP names the old generation) */
       return i;
     }
@@ -1420,7 +1504,7 @@ static int alloc_slot(void) {
 
 /* A replacement that is no longer wanted: STOP, and its placeholder freed (no reader has seen it) */
 static void cancel_pending(int p) {
-  bk_send_simple(PLUG_MSG_STOP, (uint32_t)p, s_bs[p].gen, 0);
+  if (!bk_send_stop((uint32_t)p, s_bs[p].gen)) retire_add_stop(NULL, NULL, 0, p, s_bs[p].gen);      /* (owed; epoch 0: no reader to wait for) */
   obj_free(s_bs[p].obj);
   memset(&s_bs[p], 0, sizeof(s_bs[p]));
 }
@@ -1449,8 +1533,12 @@ static void bk_start(int i) {
   snprintf(m.fingerprint, sizeof(m.fingerprint), "%s", o->config_fingerprint);
   b->retry_at_ms = 0;
   b->answered = false;
-  if (bk_send(&m, 2000)) {
+  if (bk_send(&m)) {
     b->start_sent_ms = dns_mono_ms();
+  } else if (g_plug_req_fd >= 0 && errno == EAGAIN) {
+    s_turn.unsent++;            /* (said once for all of them: bk_turn_end()) */
+    b->start_sent_ms = 0;
+    b->retry_at_ms = dns_mono_ms() + 1000;
   } else {
     syslog(LOG_ERR, "[Plugin] zone '%s' in view '%s': cannot ask the manager to start the plugin: %m (the zone answers SERVFAIL)", o->domain,
            o->view_name);
@@ -1469,11 +1557,13 @@ static void bk_start_again_now(int i) {
  * Returns what was done to that zone (PLUG_ZR_NOT_PROGRAM for a reload of all) */
 static plug_zone_result_t plug_reconfigure(const server_config_t *cfg, const char *only_view, const char *only_zone) {
   plug_zone_result_t res = PLUG_ZR_NOT_PROGRAM;
+  bk_turn_begin(PLUG_TURN_MS);
   plug_backend_reap();
   /* 1. the table is allocated before anything is changed: a failure leaves everything as it was */
   program_plugin_table_t *t = table_alloc();
   if (!t) {
     syslog(LOG_ERR, "[Plugin] no memory for the table of the plugins; the program zones are left as they were");
+    bk_turn_end();
     return PLUG_ZR_NOMEM;
   }
   static struct {
@@ -1603,6 +1693,7 @@ static plug_zone_result_t plug_reconfigure(const server_config_t *cfg, const cha
     retire_slot(i, epoch);
   }
   for (int k = 0; k < nagain; k++) bk_start_again_now(again[k]);
+  bk_turn_end();
   for (int k = 0; k < nreload; k++) program_plugin_request_reload(s_bs[reload[k]].obj);
   return res;
 }
@@ -1653,9 +1744,10 @@ plug_zone_result_t plug_backend_reconfigure_zone(const server_config_t *cfg, con
 void plug_backend_start(const server_config_t *cfg) {
 #ifdef __FreeBSD__
   if (g_plug_ctrl_fd >= 0) {
-    cap_rights_t r;
-    cap_rights_init(&r, CAP_SEND, CAP_RECV, CAP_EVENT);
-    if (cap_rights_limit(g_plug_ctrl_fd, &r) != 0 && errno != ENOSYS) {
+    cap_rights_t r, w;
+    cap_rights_init(&r, CAP_RECV, CAP_EVENT);
+    cap_rights_init(&w, CAP_WRITE, CAP_EVENT);
+    if ((cap_rights_limit(g_plug_ctrl_fd, &r) != 0 || cap_rights_limit(g_plug_req_fd, &w) != 0) && errno != ENOSYS) {
       syslog(LOG_CRIT, "[Plugin] (start.sandbox) cap_rights_limit on the plugin control socket failed: %m");
       backend_exit(EXIT_FAILURE);
     }
@@ -1831,11 +1923,11 @@ void plug_backend_wait_startup(int ms) {
 }
 
 /* The KILL of p.  pdkill() stops the process at once where there is a process descriptor; the record tells the manager (and is the only
- * way without pdfork()).  A record that does not go (a full socket) stays owed and plug_backend_timer() sends it again. */
+ * way without pdfork()).  A record that does not go (a full pipe) stays owed and plug_backend_timer() sends it again. */
 static void bk_send_kill(program_plugin_t *p) {
   plug_msg_t m;
   plug_msg_init(&m, PLUG_MSG_KILL, p->slot, p->gen, p->seq);
-  if (bk_send(&m, 0)) atomic_store_explicit(&p->kill_owed, false, memory_order_release);
+  if (plug_backend_write(&m, sizeof(m), 0)) atomic_store_explicit(&p->kill_owed, false, memory_order_release);
 }
 
 void plug_backend_kill(program_plugin_t *p) {
@@ -1849,6 +1941,7 @@ void plug_backend_kill(program_plugin_t *p) {
 }
 
 void plug_backend_timer(void) {
+  bk_turn_begin(0);             /* (every second: it does not wait at all) */
   plug_backend_reap();
   int64_t now = dns_mono_ms();
   for (int i = 0; i < PLUG_SLOTS; i++) {
@@ -1857,6 +1950,7 @@ void plug_backend_timer(void) {
     if (b->retry_at_ms && b->retry_at_ms <= now) bk_start(i);                                      /* refused, or not sent */
     else if (!b->answered && b->start_sent_ms && now - b->start_sent_ms >= PLUG_START_ANSWER_MS) bk_start(i);   /* no answer */
   }
+  bk_turn_end();
   program_plugin_table_t *t = atomic_load_explicit(&g_program_plugin_table, memory_order_acquire);
   for (int i = 0; t && i < t->count; i++)
     if (atomic_load_explicit(&t->p[i]->kill_owed, memory_order_acquire)) bk_send_kill(t->p[i]);

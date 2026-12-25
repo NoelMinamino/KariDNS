@@ -203,7 +203,7 @@ conf_case "one address with two ports" "bad.conf:3: options listen-on: address 1
 conf_case "bind-address and listen-on with two ports" "listened on at port 5353 (.*bad.conf:3) and at port 53" \
 " bind-address { 127.0.0.1; };
  listen-on port 5353 { 127.0.0.1; };"
-conf_case "tls in listen-on" "bad.conf:2: options listen-on: 'tls' is not supported" \
+conf_case "tls in listen-on" "bad.conf:2: options listen-on: 'tls ephemeral' is not supported" \
 " listen-on port 853 tls ephemeral { 127.0.0.1; };"
 conf_case "http in listen-on-v6" "bad.conf:2: options listen-on-v6: 'http' is not supported" \
 " listen-on-v6 http default { ::1; };"
