@@ -69,6 +69,8 @@ chmod 755 "$T/in"; chmod 644 "$T"/in/*
 
 # ---- the database: the PowerDNS schema, the extension; the role has nothing yet
 pf tests/db/pdns_schema.pgsql.sql > /dev/null && pf db/karidns_ext.pgsql.sql > /dev/null || { echo "  [FAIL] cannot create the schema"; exit 1; }
+# no autovacuum of records: it takes the lock ANALYZE wants ("skipped") or analyzes first ("not needed")
+psql -X -q -v ON_ERROR_STOP=1 -c "ALTER TABLE records SET (autovacuum_enabled = false)" "$PGC" > /dev/null || { echo "  [FAIL] cannot turn autovacuum off"; exit 1; }
 printf '%s dbname=%s\n' "$RC" "$PGDB" > "$T/ci_role"
 [ -n "$PG_AS" ] && chown "$PG_AS" "$T/ci_role"
 chmod 600 "$T/ci_role"
