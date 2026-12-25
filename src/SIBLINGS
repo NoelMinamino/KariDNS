@@ -228,6 +228,7 @@ src/server/core/dns_control.c
 src/server/core/dns_plugin_sup.c
 src/server/core/dns_ctrl_sup.c
 src/server/core/dns_ctrl_link.h
+src/server/core/dns_ctrl_wire.c
 src/server/core/dns_dnstap.c
 src/server/core/dns_fd_guard.h
 src/server/core/dns_log.c
@@ -516,10 +517,13 @@ tests/fuzz/fuzz_ctl_txrec.c
 tests/fuzz/fuzz_ctrl_state.c
 tests/fuzz/fuzz_ctrl_json.c
 tests/fuzz/fuzz_ctrl_admin.c
+tests/fuzz/fuzz_ctrl_kcw_backend.c
 src/lib/dns_ctrl_admin.h
 src/server/core/dns_ctrl_sup.c
 src/server/core/dns_ctrl_sup.h
 src/server/core/dns_ctrl_link.h
+src/server/core/dns_ctrl_wire.c
+src/server/core/dns_ctrl_wire.h
 tools/admin/karictl_remote.c
 tests/test_ctrl_sup.c
 tests/test_karictl_remote.c

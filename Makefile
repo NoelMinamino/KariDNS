@@ -86,7 +86,7 @@ ENGINE_SANDBOX_SRCS = src/server/core/dns_priv_sandbox.c $(RCU_SRCS) $(RESP_CONF
 # the query engine tests
 ENGINE_TEST_SRCS = $(QUERY_ENGINE_SRCS) $(RCU_SRCS) $(WIRE_SRCS) src/server/query/dns_edns_resp.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c src/lib/dns_utils.c src/lib/dns_log_front.c src/server/query/dns_rrl.c src/server/core/dns_priv_sandbox.c $(SERVER_EXT_SRCS) $(UPDATE_SRCS) src/server/xfr/dns_axfr_ixfr.c src/zone/dns_zone_image.c
 # the server core: control, logs, database sync, zone store
-SERVER_STATE_SRCS = src/server/core/dns_control.c src/server/core/dns_child_log.c src/server/core/dns_child_sup.c src/server/core/dns_tls_link.c src/server/core/dns_tls_sup.c src/server/core/dns_ctrl_sup.c $(CTL_TXREC_SRCS) src/server/core/dns_tls_conn.c src/server/core/dns_tls_msg.c src/tls/tls_msg.c src/tls/tls_ring.c src/server/core/dns_crash_record.c src/server/core/dns_restart.c src/server/core/dns_log.c src/server/core/dns_log_state.c src/db/dns_db_stream.c src/server/dbsync/dns_db_ingest.c src/server/dbsync/dns_db_recon.c src/server/store/dns_db_store.c src/server/store/dns_xfr_store.c src/server/store/dns_xfr_state.c src/server/core/dns_park.c src/lib/dns_mem_advice.c src/server/store/dns_store_status.c src/server/store/dns_store.c src/server/dbsync/dns_db_install.c
+SERVER_STATE_SRCS = src/server/core/dns_control.c src/server/core/dns_child_log.c src/server/core/dns_child_sup.c src/server/core/dns_tls_link.c src/server/core/dns_tls_sup.c src/server/core/dns_ctrl_sup.c src/server/core/dns_ctrl_wire.c $(CTL_TXREC_SRCS) $(CTL_KCW_SRCS) src/server/core/dns_tls_conn.c src/server/core/dns_tls_msg.c src/tls/tls_msg.c src/tls/tls_ring.c src/server/core/dns_crash_record.c src/server/core/dns_restart.c src/server/core/dns_log.c src/server/core/dns_log_state.c src/db/dns_db_stream.c src/server/dbsync/dns_db_ingest.c src/server/dbsync/dns_db_recon.c src/server/store/dns_db_store.c src/server/store/dns_xfr_store.c src/server/store/dns_xfr_state.c src/server/core/dns_park.c src/lib/dns_mem_advice.c src/server/store/dns_store_status.c src/server/store/dns_store.c src/server/dbsync/dns_db_install.c
 # the server below it: queries, transfers, snapshots, libraries
 SERVER_ENGINE_SRCS = $(SERVER_EXT_SRCS) src/server/query/dns_rrl.c src/config/dns_tsig_acl.c src/server/core/dns_priv_sandbox.c $(UPDATE_SRCS) src/server/xfr/dns_axfr_ixfr.c $(QUERY_ENGINE_SRCS) $(RCU_SRCS) $(WIRE_SRCS) src/server/query/dns_edns_resp.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_log_front.c src/lib/dns_cidr.c src/zone/dns_zone_image.c
 # karidns without dns_server_core.c (its main())
@@ -323,6 +323,8 @@ FUZZ_CTRL_STATE_TARGET = tests/fuzz/fuzz_ctrl_state
 FUZZ_CTRL_STATE_SRCS = tests/fuzz/fuzz_ctrl_state.c src/ctrld/ctrl_client.c src/ctrld/ctrl_json.c src/lib/dns_json.c src/ctl/ctl_txrec.c $(CTL_NOKEYS_SRCS)
 FUZZ_CTRL_ADMIN_TARGET = tests/fuzz/fuzz_ctrl_admin
 FUZZ_CTRL_ADMIN_SRCS = tests/fuzz/fuzz_ctrl_admin.c src/ctrld/ctrl_state.c src/ctrld/ctrl_json.c src/lib/dns_json.c src/ctl/ctl_txrec.c $(CTL_NOKEYS_SRCS)
+FUZZ_CTRL_KCW_BACKEND_TARGET = tests/fuzz/fuzz_ctrl_kcw_backend
+FUZZ_CTRL_KCW_BACKEND_SRCS = tests/fuzz/fuzz_ctrl_kcw_backend.c src/ctl/ctl_wire.c $(CTL_KCW_SRCS)
 FUZZ_KARICTL_REPORT_TARGET = tests/fuzz/fuzz_karictl_report
 FUZZ_KARICTL_REPORT_SRCS = tests/fuzz/fuzz_karictl_report.c tools/admin/karictl_report.c
 FUZZ_TAPSTAT_TARGET = tests/fuzz/fuzz_tapstat
@@ -334,7 +336,7 @@ FUZZ_DAG_TCP_REASSEMBLY_SRCS = tests/fuzz/fuzz_dag_tcp_reassembly.c tools/dag/da
 .PHONY: distclean
 .PHONY: dnsqps_test fuzz_dnsqps_resp fuzz_dnsqps_args fuzz_dnsqps_msg fuzz_dnsqps_tcp
 .PHONY: dq_plat_test dnsherd_test fuzz_dnsherd_resp fuzz_dnsherd_msg fuzz_dnsherd_args
-.PHONY: set-version tapstat_test all clean run fuzz zone2kdb dbloader-check-drivers db_sqlite3_test db_pgsql_test fuzz_core fuzz_dnssec_key_text fuzz_signzone fuzz_dnssec_verify fuzz_query_engine fuzz_zone_image fuzz_zone_image_validate fuzz_xfr_packet fuzz_dynamic_update fuzz_db_stream fuzz_db_image_frames fuzz_pdns_content fuzz_pdns_metadata fuzz_db_checkline fuzz_json_escape fuzz_zone_text fuzz_zone_changes fuzz_db_logline fuzz_plugin_msg fuzz_nsec3_rebuild fuzz_pdns_catalog fuzz_alias_response fuzz_forward_response fuzz_xfr_state fuzz_ipc_frame fuzz_tls_frames_backend fuzz_tls_frames_proxy fuzz_ip_text fuzz_ctl_wire fuzz_ctl_hs fuzz_ctl_data fuzz_ctrl_admin fuzz_ctrl_state fuzz_ctrl_json fuzz_ctl_txrec clean-fuzz asan tsan fuzz_tsig fuzz_dag fuzz_tsig_verify tools response_cache_test \ fuzz_karictl_report
+.PHONY: set-version tapstat_test all clean run fuzz zone2kdb dbloader-check-drivers db_sqlite3_test db_pgsql_test fuzz_core fuzz_dnssec_key_text fuzz_signzone fuzz_dnssec_verify fuzz_query_engine fuzz_zone_image fuzz_zone_image_validate fuzz_xfr_packet fuzz_dynamic_update fuzz_db_stream fuzz_db_image_frames fuzz_pdns_content fuzz_pdns_metadata fuzz_db_checkline fuzz_json_escape fuzz_zone_text fuzz_zone_changes fuzz_db_logline fuzz_plugin_msg fuzz_nsec3_rebuild fuzz_pdns_catalog fuzz_alias_response fuzz_forward_response fuzz_xfr_state fuzz_ipc_frame fuzz_tls_frames_backend fuzz_tls_frames_proxy fuzz_ip_text fuzz_ctl_wire fuzz_ctl_hs fuzz_ctl_data fuzz_ctrl_admin fuzz_ctrl_kcw_backend fuzz_ctrl_state fuzz_ctrl_json fuzz_ctl_txrec clean-fuzz asan tsan fuzz_tsig fuzz_dag fuzz_tsig_verify tools response_cache_test \ fuzz_karictl_report
 	fuzz_dag_hash fuzz_dag_iter_classify fuzz_dag_chunked_http fuzz_dag_rdata_yaml fuzz_dag_axfr_stream fuzz_dag_cli_args fuzz_dag_batch_file \
 	fuzz_dag_replay_pcap_reader fuzz_dag_replay_diff fuzz_dag_tcp_reassembly \
 	fuzz_dag_all fuzz_dag_test fuzz_karidns fuzz_karidns_test fuzz_all fuzz_test \
@@ -1845,7 +1847,7 @@ COV_FUZZ_BINS += $(COV_FUZZ_DIR)/fuzz_dag_axfr_stream $(COV_FUZZ_DIR)/fuzz_dag_c
 COV_FUZZ_BINS += $(COV_FUZZ_DIR)/fuzz_dag_batch_file $(COV_FUZZ_DIR)/fuzz_dag_replay_pcap_reader
 COV_FUZZ_BINS += $(COV_FUZZ_DIR)/fuzz_dag_replay_diff $(COV_FUZZ_DIR)/fuzz_dag_tcp_reassembly
 COV_FUZZ_BINS += $(COV_FUZZ_DIR)/fuzz_dag_iter_classify
-COV_FUZZ_BINS += $(COV_FUZZ_DIR)/fuzz_ctl_wire $(COV_FUZZ_DIR)/fuzz_ctl_hs $(COV_FUZZ_DIR)/fuzz_ctl_data $(COV_FUZZ_DIR)/fuzz_ctl_txrec $(COV_FUZZ_DIR)/fuzz_ctrl_json $(COV_FUZZ_DIR)/fuzz_ctrl_state $(COV_FUZZ_DIR)/fuzz_ctrl_admin
+COV_FUZZ_BINS += $(COV_FUZZ_DIR)/fuzz_ctl_wire $(COV_FUZZ_DIR)/fuzz_ctl_hs $(COV_FUZZ_DIR)/fuzz_ctl_data $(COV_FUZZ_DIR)/fuzz_ctl_txrec $(COV_FUZZ_DIR)/fuzz_ctrl_json $(COV_FUZZ_DIR)/fuzz_ctrl_state $(COV_FUZZ_DIR)/fuzz_ctrl_admin $(COV_FUZZ_DIR)/fuzz_ctrl_kcw_backend
 
 COV_FUZZ_OBJS  = -object=$(COV_FUZZ_DIR)/fuzz_dns_wire -object=$(COV_FUZZ_DIR)/fuzz_dns_server_core
 COV_FUZZ_OBJS += -object=$(COV_FUZZ_DIR)/fuzz_query_engine -object=$(COV_FUZZ_DIR)/fuzz_xfr_packet -object=$(COV_FUZZ_DIR)/fuzz_dynamic_update
@@ -1864,7 +1866,7 @@ COV_FUZZ_OBJS += -object=$(COV_FUZZ_DIR)/fuzz_dag_axfr_stream -object=$(COV_FUZZ
 COV_FUZZ_OBJS += -object=$(COV_FUZZ_DIR)/fuzz_dag_batch_file -object=$(COV_FUZZ_DIR)/fuzz_dag_replay_pcap_reader
 COV_FUZZ_OBJS += -object=$(COV_FUZZ_DIR)/fuzz_dag_replay_diff -object=$(COV_FUZZ_DIR)/fuzz_dag_tcp_reassembly
 COV_FUZZ_OBJS += -object=$(COV_FUZZ_DIR)/fuzz_dag_iter_classify
-COV_FUZZ_OBJS += -object=$(COV_FUZZ_DIR)/fuzz_ctl_wire -object=$(COV_FUZZ_DIR)/fuzz_ctl_hs -object=$(COV_FUZZ_DIR)/fuzz_ctl_data -object=$(COV_FUZZ_DIR)/fuzz_ctl_txrec -object=$(COV_FUZZ_DIR)/fuzz_ctrl_json -object=$(COV_FUZZ_DIR)/fuzz_ctrl_state -object=$(COV_FUZZ_DIR)/fuzz_ctrl_admin
+COV_FUZZ_OBJS += -object=$(COV_FUZZ_DIR)/fuzz_ctl_wire -object=$(COV_FUZZ_DIR)/fuzz_ctl_hs -object=$(COV_FUZZ_DIR)/fuzz_ctl_data -object=$(COV_FUZZ_DIR)/fuzz_ctl_txrec -object=$(COV_FUZZ_DIR)/fuzz_ctrl_json -object=$(COV_FUZZ_DIR)/fuzz_ctrl_state -object=$(COV_FUZZ_DIR)/fuzz_ctrl_admin -object=$(COV_FUZZ_DIR)/fuzz_ctrl_kcw_backend
 
 $(COV_FUZZ_DIR)/fuzz_dns_wire: $(FUZZ_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
@@ -1977,6 +1979,10 @@ $(COV_FUZZ_DIR)/fuzz_ctrl_state: $(FUZZ_CTRL_STATE_SRCS)
 $(COV_FUZZ_DIR)/fuzz_ctrl_admin: $(FUZZ_CTRL_ADMIN_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
 	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_CTRL_ADMIN_SRCS) $(COV_FUZZ_LDFLAGS) -lcrypto
+
+$(COV_FUZZ_DIR)/fuzz_ctrl_kcw_backend: $(FUZZ_CTRL_KCW_BACKEND_SRCS)
+	@mkdir -p $(COV_FUZZ_DIR)
+	$(CC_DEPS) $(COV_FUZZ_CFLAGS) -o $@ $(FUZZ_CTRL_KCW_BACKEND_SRCS) $(COV_FUZZ_LDFLAGS)
 
 $(COV_FUZZ_DIR)/fuzz_tls_frames_backend: $(FUZZ_TLS_BACKEND_SRCS)
 	@mkdir -p $(COV_FUZZ_DIR)
@@ -2449,6 +2455,10 @@ $(FUZZ_IPC_FRAME_TARGET): $(FUZZ_IPC_FRAME_SRCS:.c=.fz.o)
 	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_IPC_FRAME_SRCS:.c=.fz.o) $(LDFLAGS)
 
 # 0.8 A3: the link between the Backend and karidns-tls, each side against a peer that has been taken over
+fuzz_ctrl_kcw_backend: $(FUZZ_CTRL_KCW_BACKEND_TARGET)
+$(FUZZ_CTRL_KCW_BACKEND_TARGET): $(FUZZ_CTRL_KCW_BACKEND_SRCS:.c=.fz.o)
+	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_CTRL_KCW_BACKEND_SRCS:.c=.fz.o) $(LDFLAGS)
+
 fuzz_tls_frames_backend: $(FUZZ_TLS_BACKEND_TARGET)
 $(FUZZ_TLS_BACKEND_TARGET): $(FUZZ_TLS_BACKEND_SRCS:.c=.fz.o)
 	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_TLS_BACKEND_SRCS:.c=.fz.o) $(LDFLAGS)
@@ -2668,7 +2678,7 @@ fuzz_karictl_report: $(FUZZ_KARICTL_REPORT_TARGET)
 $(FUZZ_KARICTL_REPORT_TARGET): $(FUZZ_KARICTL_REPORT_SRCS:.c=.fz.o)
 	$(CC) -O1 -g -fsanitize=fuzzer,address,undefined -fPIE -o $@ $(FUZZ_KARICTL_REPORT_SRCS:.c=.fz.o) $(LDFLAGS)
 
-fuzz_karidns: fuzz fuzz_core fuzz_signzone fuzz_dnssec_verify fuzz_zone fuzz_zone_image fuzz_zone_image_validate fuzz_conf fuzz_tsig fuzz_tsig_verify fuzz_query_engine fuzz_xfr_packet fuzz_dynamic_update fuzz_db_stream fuzz_db_image_frames fuzz_pdns_content fuzz_pdns_metadata fuzz_db_checkline fuzz_json_escape fuzz_zone_text fuzz_zone_changes fuzz_db_logline fuzz_plugin_msg fuzz_nsec3_rebuild fuzz_pdns_catalog fuzz_alias_response fuzz_forward_response fuzz_xfr_state fuzz_ipc_frame fuzz_tls_frames_backend fuzz_tls_frames_proxy fuzz_ip_text fuzz_dnssec_key_text fuzz_ctl_wire fuzz_ctl_hs fuzz_ctl_data fuzz_karictl_report fuzz_ctl_txrec fuzz_ctrl_json fuzz_ctrl_state fuzz_ctrl_admin
+fuzz_karidns: fuzz fuzz_core fuzz_signzone fuzz_dnssec_verify fuzz_zone fuzz_zone_image fuzz_zone_image_validate fuzz_conf fuzz_tsig fuzz_tsig_verify fuzz_query_engine fuzz_xfr_packet fuzz_dynamic_update fuzz_db_stream fuzz_db_image_frames fuzz_pdns_content fuzz_pdns_metadata fuzz_db_checkline fuzz_json_escape fuzz_zone_text fuzz_zone_changes fuzz_db_logline fuzz_plugin_msg fuzz_nsec3_rebuild fuzz_pdns_catalog fuzz_alias_response fuzz_forward_response fuzz_xfr_state fuzz_ipc_frame fuzz_tls_frames_backend fuzz_tls_frames_proxy fuzz_ip_text fuzz_dnssec_key_text fuzz_ctl_wire fuzz_ctl_hs fuzz_ctl_data fuzz_karictl_report fuzz_ctl_txrec fuzz_ctrl_json fuzz_ctrl_state fuzz_ctrl_admin fuzz_ctrl_kcw_backend
 
 fuzz_karidns_test: fuzz_karidns
 	@sh tests/run_fuzz_smoke_test.sh karidns
@@ -2686,7 +2696,7 @@ fuzz_test: fuzz_all
 
 clean-fuzz:
 	rm -f *.fz.o tests/fuzz/*.fz.o tools/*.fz.o tools/*/*.fz.o src/*/*.fz.o src/*/*/*.fz.o
-	rm -f $(FUZZ_CTL_WIRE_TARGET) $(FUZZ_CTL_HS_TARGET) $(FUZZ_CTL_DATA_TARGET) $(FUZZ_CTRL_ADMIN_TARGET) $(FUZZ_CTRL_STATE_TARGET) $(FUZZ_CTRL_JSON_TARGET) $(FUZZ_CTL_TXREC_TARGET)
+	rm -f $(FUZZ_CTL_WIRE_TARGET) $(FUZZ_CTL_HS_TARGET) $(FUZZ_CTL_DATA_TARGET) $(FUZZ_CTRL_ADMIN_TARGET) $(FUZZ_CTRL_KCW_BACKEND_TARGET) $(FUZZ_CTRL_STATE_TARGET) $(FUZZ_CTRL_JSON_TARGET) $(FUZZ_CTL_TXREC_TARGET)
 	rm -f $(FUZZ_XFR_STATE_TARGET) $(FUZZ_IPC_FRAME_TARGET) $(FUZZ_TLS_BACKEND_TARGET) $(FUZZ_TLS_PROXY_TARGET) $(FUZZ_IP_TEXT_TARGET) $(FUZZ_ALIAS_RESPONSE_TARGET) $(FUZZ_FORWARD_RESPONSE_TARGET) $(FUZZ_KARICTL_REPORT_TARGET)
 	rm -f $(FUZZ_TARGET) $(FUZZ_DNSSEC_KEY_TARGET) $(FUZZ_SIGNZONE_TARGET) $(FUZZ_DNSSEC_VERIFY_TARGET) $(FUZZ_CORE_TARGET) $(FUZZ_ZONE_TARGET) $(FUZZ_ZONE_IMAGE_TARGET) $(FUZZ_ZONE_IMAGE_VALIDATE_TARGET) tests/fuzz/generate_zone_image_corpus $(FUZZ_CONF_TARGET) $(FUZZ_JSON_ESCAPE_TARGET) $(FUZZ_ZONE_TEXT_TARGET) $(FUZZ_ZONE_CHANGES_TARGET) $(FUZZ_TSIG_TARGET) $(FUZZ_DAG_TARGET) $(FUZZ_TSIG_VERIFY_TARGET) $(FUZZ_DB_STREAM_TARGET) $(FUZZ_PDNS_CONTENT_TARGET) $(FUZZ_PDNS_METADATA_TARGET) $(FUZZ_DB_CHECKLINE_TARGET)
 	rm -f $(FUZZ_DAG_HASH_TARGET) $(FUZZ_DAG_CHUNKED_HTTP_TARGET) $(FUZZ_DAG_RDATA_YAML_TARGET) $(FUZZ_DAG_AXFR_STREAM_TARGET) $(FUZZ_DAG_CLI_ARGS_TARGET) $(FUZZ_DAG_BATCH_FILE_TARGET)
