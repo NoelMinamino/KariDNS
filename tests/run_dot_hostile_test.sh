@@ -2,7 +2,7 @@
 # run_dot_hostile_test.sh - the running server beside a karidns-tls that has been taken over (0.8 A3): tests/tls_hostile.c in the place of the real one, one server for each thing it does.
 #   A  what breaks a rule of the link (a position, random octets, an unknown connection, a query before the handshake, too many queries, an unknown frame, scribbling over all of the shared
 #      memory, a transfer channel with a position that cannot be or given back under a wrong number): the log says which rule, the program is killed and started again with a growing wait; with the real program in its place DNS over TLS works, without a restart of the server
-#   B  what breaks none: bells without end, false counters, a flood of valid queries, log lines without end, one that ends at once: nobody else gets less CPU than he needs, and the log
+#   B  what breaks none: bells without end, false counters, a flood of valid queries, log lines without end, one that ends at once, a client certificate that nobody has shown: nobody else gets less CPU than he needs, and the log
 #      stays small
 #   C  what is only found by its time: answers that are never taken, connections about which nothing is said, a transfer channel that is not given back: given up after half a minute
 # In all of them every query over UDP and TCP is answered meanwhile, by the same Backend, and no descriptor is left.  SKIP (exit 0, with the reason) without FreeBSD, a compiler or the
@@ -80,6 +80,8 @@ tls "$M" { cert-file "$W/a.crt"; key-file "$W/a.key"; };
 options { pid-file "none"; $USER_OPT port $P; tls-proxy-path "$D/karidns-tls"; listen-on { 127.0.0.1; }; listen-on-v6 { none; }; listen-on port $T tls "$M" { 127.0.0.1; }; worker-threads 1; };
 control-channel { socket "$D/c.sock"; secret "$SECRET"; algorithm hmac-sha256; };
 zone "ex.test" { type master; file "$W/ex.zone"; allow-transfer { any; }; };
+key "k1" { algorithm hmac-sha256; secret "$SECRET"; };
+zone "ct.test" { type master; file "$W/ex.zone"; allow-transfer transport tls { any; key "k1"; }; };
 zone "fwd.test" { type forward; forward only; forwarders { 127.0.0.1 port $(cat "$W/mute.port"); }; forward-timeout 500; };
 EOC
     "$KARIDNS" -f -c "$D/s.conf" > "$D/s.log" 2>&1 &
@@ -152,7 +154,7 @@ for one in "position:a position in a ring" "noise:a frame that is none\|a positi
 done
 
 # ---------------------------------------------------------------- B
-for M in bells counters flood talks; do
+for M in bells counters flood talks claims; do
     begin $M
     sleep 1; c0=$(cpu_of_kd_tls); w0=$(date +%s)
     quick "$M"
@@ -163,6 +165,7 @@ for M in bells counters flood talks; do
                   && pass "$M: karictl status, stats and reload come to an end: $(head -c 100 "$D/r.out")" || fail "$M: karictl reload took $(($(date +%s) - s)) s: $(cat "$D/r.out")" ;;
     flood) [ "$(stat_of queries)" -gt 2000 ] && pass "$M: $(stat_of queries) queries over the link meanwhile" || fail "$M: $(stat_of queries) queries" ;;
     talks) [ "$(wc -l < "$D/s.log")" -lt 2000 ] && ! grep -v '(tls\.\|\[TLS\]' "$D/s.log" | grep -q nonsense && pass "$M: $(wc -l < "$D/s.log" | tr -d ' ') lines in the log, each marked as its own" || fail "$M: $(wc -l < "$D/s.log") lines: $(grep nonsense "$D/s.log" | head -2)" ;;
+    claims) wait_for 10 grep -q 'claim: ' "$D/s.log"; grep -q 'claim: refused' "$D/s.log" && pass "$M: a client certificate on a listener without a ca-file gives nothing" || fail "$M: $(grep 'claim:' "$D/s.log" | head -2)" ;;
     esac
     [ $M = counters ] || ! grep -q 'tls.link.broken' "$D/s.log" && pass "$M: its link is not given up" || fail "$M: $(grep tls.link "$D/s.log" | head -2)"
     healed now

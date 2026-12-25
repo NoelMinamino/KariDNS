@@ -891,6 +891,7 @@ typedef struct {
   uint8_t addr[16];    /* network byte order */
   char text[48];       /* the address as text (messages, bind()) */
 } listen_addr_t;
+static inline bool listen_addr_same(const listen_addr_t *a, const listen_addr_t *b) { return a->family == b->family && a->port == b->port && memcmp(a->addr, b->addr, sizeof(a->addr)) == 0; }
 
 /* options { remote-control { } } (0.8 B1): the remote control channel, docs/kdctl1-spec.md 14.9 */
 #define KARIDNS_CTRL_LISTEN_MAX 8
@@ -956,6 +957,7 @@ typedef struct {
 typedef struct {
   listen_addr_t a;
   int profile;                 /* index into server_config_t.tls_profiles */
+  uint32_t ca_since;           /* the reload that gave the listener its present ca-file (another path than before, or one at all); 0: the start.  Set by the server (tls_ca_since()), not by the parse */
 } tls_listen_t;
 #define KARIDNS_TLS_DEFAULT_PORT 853          /* RFC 7858 3.1 */
 #define KARIDNS_TLS_CLIENTS_DEFAULT 200

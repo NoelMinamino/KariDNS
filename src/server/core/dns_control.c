@@ -342,8 +342,7 @@ STATIC_TEST void collect_restart_only_changes(const server_config_t *o, const se
   /* 0.8 A3: karidns-tls gets its listeners at its start.  The certificates and everything else of a tls statement are taken by the reload (tls_reload_request()) */
   bool tls_differs = o->tls_listen_count != n->tls_listen_count;
   for (int i = 0; !tls_differs && i < n->tls_listen_count; i++)
-    tls_differs = o->tls_listen[i].a.family != n->tls_listen[i].a.family || o->tls_listen[i].a.port != n->tls_listen[i].a.port ||
-                  memcmp(o->tls_listen[i].a.addr, n->tls_listen[i].a.addr, 16) != 0;
+    tls_differs = !listen_addr_same(&o->tls_listen[i].a, &n->tls_listen[i].a);
   if (tls_differs) append_list_item(buf, sz, "listen-on tls");
   if (cfg_tls_clients(o) != cfg_tls_clients(n)) append_list_item(buf, sz, "tls-clients");
   if (str_differs(cfg_tls_proxy_path(o), cfg_tls_proxy_path(n))) append_list_item(buf, sz, "tls-proxy-path");
@@ -526,6 +525,9 @@ static config_reload_result_t perform_config_reload_wait(bool skip_unchanged, in
   /* 応答キャッシュの鍵に入る: 設定が変われば以前の応答 (minimal-responses 等に依存) は引かれない */
   standby->generation = (active ? active->generation : 0) + 1;
   db_store_views_change(active, standby);               /* (before a query can see a view that is back) */
+  /* 0.8 A3: the manager opens the certificates of the tls statements again.  Before the configuration is in force: from then on a client certificate counts only when it was checked with the ca-file
+   * that this configuration names */
+  tls_ca_since(standby, active, tls_reload_request());
   g_config_db.retire_epoch = rcu_writer_publish(&g_config_db.active, standby);
   g_config_db.standby_pending = true; /* 退いた設定 (旧 active) は猶予期間の後で config_standby_reap() が解放する */
   g_last_configured_time = time(NULL);
@@ -558,7 +560,6 @@ static config_reload_result_t perform_config_reload_wait(bool skip_unchanged, in
    * a changed fingerprint a new one (the old one answers until the new one is up), a removed zone's plugin is stopped, an unchanged one is
    * left alone and gets the RELOAD line with program-reload-line yes */
   plug_backend_reconfigure(standby);
-  tls_reload_request();     /* 0.8 A3: the manager opens the certificates of the tls statements again */
   ctrl_reload_say();        /* 0.8 B1: the manager reads allow-from and the limits of remote-control again */
   if (res.restart_needed[0])
     syslog(LOG_WARNING, "[Config] (conf.reload.restart-needed) Reload: changed settings take effect only after a restart: %s", res.restart_needed);
@@ -2906,6 +2907,7 @@ void *control_thread_func(void *arg) {
         config_standby_reap(false);
         plug_backend_timer();           /* 0.6.2: freed plugin objects (and their STOPs), STARTs to ask again, owed KILLs */
         auxlog_push();                  /* 0.7 M2: a logging state a full queue did not take */
+        tls_reload_again();             /* 0.8 A3: a request for the certificates that has no answer yet */
         if (g_reload_pending) {
           /* O-10: 読み手が残っていて延期したリロードを捨てずにやり直す (run_config_reload() logs the postponement once, a reminder a minute, the outcome) */
           run_config_reload(!g_reload_pending_full, false, true, NULL);

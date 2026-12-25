@@ -1303,7 +1303,12 @@ static void kc_transfer_only(const server_config_t *cfg, const char *where, cons
     if (only->transport != XFR_OVER_TLS) return;
     if (n.listeners > 0 && n.with_tls13 == 0)
         dns_diag(DIAG_WARNING, DC_CONF_ACL_TRANSFER_TLS12, NULL, 0, "%s: '%s', but the tls statements of its listeners allow TLSv1.2 only, and a zone transfer needs TLSv1.3 (RFC 9103 section 7.2)\n", where, stmt);
-    if (!aml_lists_key(s->transfer)) return;
+    if (!aml_lists_key(s->transfer)) {
+        if (n.with_ca > 0)
+            dns_diag(DIAG_NOTE, DC_CONF_ACL_TRANSFER_TLS_CERT, NULL, 0, "%s: '%s' names no key: a client certificate is enough to transfer.  A list that asks for a key as well, { key \"k\"; } or { !{ !192.0.2.0/24; any; }; key \"k\"; }, "
+                            "keeps the zone secret even from somebody who has taken over karidns-tls, the process that checks the certificates\n", where, stmt);
+        return;
+    }
     if (aml_admits_unsigned(s->transfer))
         dns_diag(DIAG_WARNING, DC_CONF_ACL_TRANSFER_TLS_UNSIGNED, NULL, 0, "%s: '%s' lists addresses beside its keys: BIND lets a client at these addresses transfer unsigned, karidns wants a TSIG "
                         "with one of the keys (or a client certificate) from everybody\n", where, stmt);
@@ -1492,6 +1497,8 @@ static bool kc_tls_check(const server_config_t *cfg) {
         bool used = false;
         for (int l = 0; l < cfg->tls_listen_count; l++) used = used || cfg->tls_listen[l].profile == i;
         if (!kc_tls_profile(&cfg->tls_profiles[i], used)) ok = false;
+        if (used && cfg->tls_profiles[i].ca_file && cfg->tls_profiles[i].session_tickets_set && cfg->tls_profiles[i].session_tickets)
+            dns_diag(DIAG_NOTE, DC_CONF_TLS_TICKETS, NULL, 0, "tls '%s': session-tickets yes has no effect beside ca-file: the certificate of a client is checked at every connection\n", cfg->tls_profiles[i].name);
     }
     if (cfg->tls_listen_count > 0) {
         char err[600];

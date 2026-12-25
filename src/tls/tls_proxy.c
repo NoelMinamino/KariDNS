@@ -6,6 +6,7 @@
 #include <netinet/in.h>
 #include <openssl/crypto.h>
 #include <openssl/err.h>
+#include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
 #include <signal.h>
@@ -33,6 +34,7 @@
 #define ANSWERS 256
 #define EVENTS 128
 #define PEM_MAX (1024 * 1024)
+#define CA_DIGEST 32                       /* SHA-256 */
 #define LOG_PER_S 5                        /* lines about failed handshakes a second: anybody can cause them */
 #define TICK_MS 100                        /* the deadlines are looked at this often at most */
 #define TAIL_RATE 500                      /* octets a second.  A client may stand still for TLS_STALL_MS, and each octet that he takes makes good 2 ms of that: while there is more to send, while the kernel still has
@@ -52,6 +54,7 @@ typedef struct client {                    /* by slot, beside its tls_conn_t */
   SSL *ssl;
   int fd;
   uint32_t set;                            /* the number of the certificate set of its handshake */
+  uint32_t ca;                             /* ca_no of its listener then */
   uint16_t wlen;                           /* octets of a write that OpenSSL has begun: it wants the same ones again */
   bool shaking;                            /* on the list of handshakes that can go on */
   bool notified;                           /* a close_notify came (not only the end of the TCP connection) */
@@ -89,6 +92,8 @@ struct tls_proxy {
   bool openings;                           /* there may be more in the channel */
   SSL_CTX *ctx[TLS_MSG_LISTENERS_MAX];
   uint32_t ctx_set[TLS_MSG_LISTENERS_MAX]; /* the reload that named the files of each */
+  uint8_t ca[TLS_MSG_LISTENERS_MAX][CA_DIGEST];      /* of the text of its ca-file; all 0: it has none */
+  uint32_t ca_no[TLS_MSG_LISTENERS_MAX];   /* goes up when that changes */
   uint32_t set_refused;                    /* certificates refused since the last TLS_MSG_COMMIT */
   tls_front_t f;
   tls_conn_t *conn;
@@ -425,8 +430,11 @@ static void shake_step(tls_proxy_t *p, client_t *k, int64_t now) {
   const unsigned char *alpn = NULL;
   unsigned alpn_len = 0;
   SSL_get0_alpn_selected(k->ssl, &alpn, &alpn_len);
-  const uint8_t flags = (uint8_t)((alpn_len ? TLS_READY_ALPN_DOT : 0) | (SSL_get0_peer_certificate(k->ssl) ? TLS_READY_CLIENT_CERT : 0));      /* (tls_ctx.c takes no protocol but "dot") */
+  /* (a listener without a ca-file asks for no certificate, and one with a ca-file has refused the handshake when it is not good) */
+  const bool cert = (SSL_get_verify_mode(k->ssl) & SSL_VERIFY_PEER) && SSL_get0_peer_certificate(k->ssl) && SSL_get_verify_result(k->ssl) == X509_V_OK;
+  const uint8_t flags = (uint8_t)((alpn_len ? TLS_READY_ALPN_DOT : 0) | (cert ? TLS_READY_CLIENT_CERT : 0));      /* (tls_ctx.c takes no protocol but "dot") */
   tls_front_ready(&p->f, c, (uint16_t)SSL_version(k->ssl), flags, k->set, now);
+  if (k->ca != p->ca_no[c->listener]) tls_front_drain(&p->f, c);      /* (the ca-file has changed since the handshake began: the client has to come again.  The Backend never hears of a READY) */
   tls_front_again(&p->f, c);               /* (its first query may have come with the last octets of the handshake: no event says so) */
 }
 
@@ -565,7 +573,7 @@ static bool open_one(tls_proxy_t *p, const tls_open_msg_t *m, int fd, int64_t no
   socklen_t fl = sizeof(from);
   memset(&from, 0, sizeof(from));
   (void)getpeername(fd, (struct sockaddr *)&from, &fl);      /* (a client that is gone by now has none: all of those are one source) */
-  *k = (client_t){ .ssl = ssl, .fd = fd, .set = p->ctx_set[m->listener], .source = (uint16_t)tls_source_of(&p->sources, &from) };
+  *k = (client_t){ .ssl = ssl, .fd = fd, .set = p->ctx_set[m->listener], .ca = p->ca_no[m->listener], .source = (uint16_t)tls_source_of(&p->sources, &from) };
 #ifdef KARIDNS_UNIT_TEST
   if (atomic_load(&g_tls_test_source) >= 0) k->source = (uint16_t)atomic_load(&g_tls_test_source);
 #endif
@@ -650,8 +658,8 @@ static char *read_pem(int fd, size_t *n, const char **bad) {
   return NULL;
 }
 
-/* The context of a tls statement from its files; NULL: err */
-static SSL_CTX *make_ctx(const tls_ctx_msg_t *m, const int *fds, int nfd, char info[400], char err[400]) {
+/* The context of a tls statement from its files; NULL: err.  ca: the digest of its ca-file, all 0 when it has none */
+static SSL_CTX *make_ctx(const tls_ctx_msg_t *m, const int *fds, int nfd, uint8_t ca[CA_DIGEST], char info[400], char err[400]) {
   static const char *const what[3] = { "cert-file", "key-file", "ca-file" };
   char *txt[3] = { NULL, NULL, NULL };
   size_t len[3] = { 0, 0, 0 };
@@ -668,6 +676,12 @@ static SSL_CTX *make_ctx(const tls_ctx_msg_t *m, const int *fds, int nfd, char i
     const tls_pem_t pem = { txt[0], txt[1], txt[2], len[0], len[1], len[2] };
     tls_bad_t bad;
     ctx = tls_ctx_build(m, &pem, info, 400, &bad, err, 400);
+    memset(ca, 0, CA_DIGEST);
+    if (ctx && pem.ca && EVP_Digest(pem.ca, pem.ca_len, ca, NULL, EVP_sha256(), NULL) != 1) {
+      snprintf(err, 400, "ca-file: no digest");
+      SSL_CTX_free(ctx);
+      ctx = NULL;
+    }
   }
   for (int i = 0; i < 3; i++) {
     if (!txt[i]) continue;
@@ -677,9 +691,17 @@ static SSL_CTX *make_ctx(const tls_ctx_msg_t *m, const int *fds, int nfd, char i
   return ctx;
 }
 
+/* The clients of listener l were asked for another certificate than new ones are, or for none: they have to come again.  Their transfers and the queries that the Backend has are finished */
+static void other_ca(tls_proxy_t *p, int l) {
+  p->ca_no[l]++;                           /* (handshakes: shake_step() compares it) */
+  for (unsigned i = 0; i < p->c.max_clients; i++)
+    if (p->conn[i].listener == (uint32_t)l) tls_front_drain(&p->f, &p->conn[i]);
+}
+
 static void load_ctx(tls_proxy_t *p, const tls_ctx_msg_t *m, const int *fds, int nfd) {
   char err[400], info[400];
-  SSL_CTX *const ctx = make_ctx(m, fds, nfd, info, err);
+  uint8_t ca[CA_DIGEST];
+  SSL_CTX *const ctx = make_ctx(m, fds, nfd, ca, info, err);
   if (!ctx) {
     bool have = true;
     for (int l = 0; l < p->c.nlisten; l++)
@@ -691,6 +713,8 @@ static void load_ctx(tls_proxy_t *p, const tls_ctx_msg_t *m, const int *fds, int
   }
   for (int l = 0; l < p->c.nlisten; l++) {
     if (!(m->listeners & (1u << l))) continue;
+    if (memcmp(p->ca[l], ca, CA_DIGEST) != 0) other_ca(p, l);
+    memcpy(p->ca[l], ca, CA_DIGEST);
     SSL_CTX_free(p->ctx[l]);               /* (the open connections hold references of their own) */
     SSL_CTX_up_ref(ctx);
     p->ctx[l] = ctx;
@@ -728,8 +752,9 @@ int tls_proxy_check(int cert_fd) {
   while ((n = tls_recv_fds(cert_fd, &m, sizeof(m), fds, 3)) >= 0 && m.magic == TLS_MSG_MAGIC) {
     if (m.type == TLS_MSG_COMMIT) return rc;
     char err[400], info[400];
+    uint8_t ca[CA_DIGEST];
     end_texts(&m);
-    SSL_CTX *const ctx = make_ctx(&m, fds, n, info, err);      /* (listeners 0: a statement that no listener uses; it has its ciphers only) */
+    SSL_CTX *const ctx = make_ctx(&m, fds, n, ca, info, err);      /* (listeners 0: a statement that no listener uses; it has its ciphers only) */
     if (!ctx) {
       tls_log(LOG_ERR, "(tls.cert.refused) tls '%s': %s", m.name, err);
       rc = TLS_EXIT_CERT;

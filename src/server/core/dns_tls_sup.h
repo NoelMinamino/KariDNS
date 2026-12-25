@@ -60,7 +60,9 @@ typedef struct {
   child_reread_t reread;                   /* the reloads the Backend asks for */
   uint32_t down;                           /* listeners without a certificate, as logged */
   int64_t down_ms;                         /* when that was looked at last */
-  int64_t retry_ms;                        /* when their files were handed over last */
+  int64_t retry_ms;                        /* when files were handed over last */
+  bool again;                              /* not all of them could be: once more, with these arguments of send_profiles() */
+  uint32_t again_listeners, again_refused;
   int retry_every_ms;                      /* TLS_SUP_RETRY_MS (a test: less) */
 } tls_sup_t;
 

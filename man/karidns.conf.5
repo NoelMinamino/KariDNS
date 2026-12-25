@@ -1566,8 +1566,9 @@ cannot be used.
 \fBca\-file "<file>";\fR
 \fIDefault:\fR none
 .br
-\fIDescription:\fR On a listener: only clients with a certificate signed by one
-of these are served (mutual TLS).
+\fIDescription:\fR On a listener: only clients that show a certificate signed by
+one of these are served, whatever they ask (mutual TLS). See "Client
+certificates" below.
 .TP 8
 \fBprotocols { TLSv1.2; TLSv1.3; };\fR
 \fIDefault:\fR both
@@ -1591,7 +1592,8 @@ OpenSSL's syntax. See "Ciphers" below.
 \fIDescription:\fR Session resumption (RFC 7858 \[u00A7]3.4). The keys of the
 tickets are replaced every 24 hours, and at every reload (RFC 9325 \[u00A7]3.4:
 they MUST be changed regularly); a client with an older ticket does a full
-handshake. With \fBno\fR there is no resumption at all.
+handshake. With \fBno\fR there is no resumption at all, nor on a listener with a
+\fBca\-file\fR, whatever is written here.
 .TP 8
 \fBremote\-hostname\fR, \fBdhparam\-file\fR
 \fIDescription:\fR Taken for BIND's sake: the first is for a client and does
@@ -1650,11 +1652,12 @@ certbot renew \-\-deploy\-hook "karictl reload"
 .fi
 .RE
 .PP
-New connections get the new certificate, open ones go on. The server does not
-warn before a certificate ends (BIND does not either); \fBkaricheck conf\fR says
-when one has ended. Watch the date from outside, with what a client sees:
-\fBopenssl s_client \-connect ns1.example.com:853 </dev/null | openssl x509
-\-noout \-enddate\fR.
+New connections get the new certificate, open ones go on (but not when the
+\fBca\-file\fR has changed, see "Client certificates"). The server does not warn
+before a certificate ends (BIND does not either); \fBkaricheck conf\fR says when
+one has ended. Watch the date from outside, with what a client sees: \fBopenssl
+s_client \-connect ns1.example.com:853 </dev/null | openssl x509 \-noout
+\-enddate\fR.
 .RE
 .IP \(bu 2
 \fBKeep these files on a local file system.\fR While one does not answer (a hard
@@ -1862,6 +1865,58 @@ queries over TLS. 64 updates may wait, 4 of one connection; one more, and one
 that has waited for two minutes, is answered with SERVFAIL and was not done
 (\fBtls.updates_refused\fR).
 .IP \(bu 2
+\fBClient certificates\fR (\fBca\-file\fR on a listener, mutual TLS). A client
+without a certificate that a CA of this file has signed gets no answer, not even
+to a query: give the secondaries a listener of their own, with another port or
+address. Over a list with \fBallow\-transfer transport tls\fR such a certificate
+lets a client transfer the zone ("Port and transport of a transfer"):
+.RS 2
+.PP
+.RS 2
+.nf
+tls secondaries {
+    cert\-file "/usr/local/etc/karidns/tls/dot.crt";
+    key\-file "/usr/local/etc/karidns/tls/dot.key";
+    ca\-file "/usr/local/etc/karidns/tls/secondaries\-ca.crt";
+};
+options { listen\-on { any; }; listen\-on tls dot { any; }; listen\-on port 8853 tls secondaries { any; }; };
+zone "example.com" {
+    type master; file "example.com.zone";
+    allow\-transfer port 8853 transport tls { 192.0.2.53; };                       # certificate and address
+    # allow\-transfer port 8853 transport tls { !{ !192.0.2.53; any; }; key "k"; };   # certificate, address and TSIG
+};
+.fi
+.RE
+.IP \(bu 2
+\fBTake a CA of your own\fR that signs nobody but your secondaries. The names in
+a certificate are not looked at: with the certificate of a public CA in
+\fBca\-file\fR everybody who can get one from it is let in.
+.IP \(bu 2
+Checked are the signature, the dates and the purpose: a certificate with
+\fBextendedKeyUsage\fR needs \fBclientAuth\fR there. Revocation is not checked
+(as in BIND): to take one client out, take its address or key out of the list,
+or give the others certificates of a new CA.
+.IP \(bu 2
+It is checked \fBwhen the connection is made\fR. One that is open when the
+certificate ends goes on until it is idle. There are no session tickets on such
+a listener, because a resumed session is not checked again; BIND gives tickets
+there, and a client that comes back in time stays accepted after its certificate
+has expired.
+.IP \(bu 2
+\fBA reload that changes the \fBca\-file\fB\fR (another path, other contents, a
+first one, or none any more) ends the open connections of the listener: what
+runs is finished, and the client has to connect again. When a \fBca\-file\fR
+with a \fBnew path\fR cannot be loaded, \fBkaridns\-tls\fR goes on with what it
+had (\fBtls.cert.refused\fR), queries are answered, and no certificate counts
+for a transfer until the file is repaired. The same path with contents that
+cannot be loaded leaves the CA from before in force.
+.IP \(bu 2
+A transfer that is refused because neither a certificate nor a key was there has
+a line of its own at \fBinfo\fR in the category \fBxfer\-out\fR: \fB... refused
+by allow\-transfer transport tls: neither a client certificate that the ca\-file
+in force has accepted nor a TSIG with one of its keys\fR.
+.RE
+.IP \(bu 2
 \fBZone transfers to secondaries over TLS\fR (XoT, RFC 9103). An AXFR or IXFR
 that \fBallow\-transfer\fR admits is answered over TLS as over TCP, with the
 same limits, log lines, statistics and TSIG. \fBallow\-transfer transport tls
@@ -1909,8 +1964,9 @@ policy open); a refusal is, when the request was.
 TLS keeps a zone secret on its way, and \fBkaridns\-tls\fR sees it in
 clear. Somebody who has taken over that process can read the zones that are
 transferred meanwhile, but without a TSIG key he can neither ask for a zone that
-needs one nor change a zone that is signed with one. For zones that must stay
-secret or true even then, use TSIG as well.
+needs one nor change a zone that is signed with one. He can say that a client
+has shown a certificate, though: a zone that needs nothing else is his. For
+zones that must stay secret or true even then, use TSIG as well.
 .IP \(bu 2
 \fBNOTIFY messages are not sent over TLS\fR: \fBtls\fR in \fBalso\-notify\fR is
 a configuration error (BIND 9.20 has it). They go over UDP, or over TCP with

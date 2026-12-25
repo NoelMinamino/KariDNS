@@ -85,7 +85,7 @@ static void profiles_from(tls_sup_t *s, const server_config_t *cfg) {
     for (int l = 0; l < s->nlisten; l++)
       for (int i = 0; i < cfg->tls_listen_count; i++) {
         const tls_listen_t *n = &cfg->tls_listen[i];
-        if (n->profile == p && n->a.family == s->addr[l].family && n->a.port == s->addr[l].port && memcmp(n->a.addr, s->addr[l].addr, 16) == 0) bits |= 1u << l;
+        if (n->profile == p && listen_addr_same(&n->a, &s->addr[l])) bits |= 1u << l;
       }
     if (!bits || !t->cert_file || !t->key_file) continue;
     tls_sup_profile_t *q = &s->prof[s->nprof++];
@@ -120,11 +120,22 @@ static int profile_open(const tls_sup_profile_t *q, int fds[3], char *err, size_
   return n;
 }
 
+/* One message for karidns-tls.  false: it does not take it now.  Without this set the certificates of before would stay in use until the next reload, so all of it is sent again in a second, from the copy
+ * that we have: the configuration file is read once for each reload */
+static bool hand_over(tls_sup_t *s, const tls_ctx_msg_t *m, const int *fds, int n) {
+  if (child_send_fds(s->ctl_fd, m, sizeof(*m), fds, n)) return true;
+  if (!s->again) syslog(LOG_ERR, "[TLS] (tls.cert.refused) the certificates cannot be handed to karidns-tls: %m; they are sent again every second");
+  s->again = true;
+  return false;
+}
+
 /* What karidns-tls has to load for these listeners, and the end of the set.  refused: tls statements that failed before this */
 static void send_profiles(tls_sup_t *s, uint32_t listeners, uint32_t refused) {
   char err[KARIDNS_DB_PATH_MAX + 300];
   if (s->ctl_fd < 0) return;
   s->retry_ms = dns_mono_ms();
+  s->again_listeners = listeners;
+  s->again_refused = refused;
   for (int i = 0; i < s->nprof; i++) {
     int fds[3];
     if (!(s->prof[i].m.listeners & listeners)) continue;
@@ -135,11 +146,9 @@ static void send_profiles(tls_sup_t *s, uint32_t listeners, uint32_t refused) {
       refused++;
       continue;
     }
-    if (!child_send_fds(s->ctl_fd, &s->prof[i].m, sizeof(s->prof[i].m), fds, n)) {
-      syslog(LOG_ERR, "[TLS] (tls.cert.refused) tls '%s': cannot hand the files to karidns-tls: %m", s->prof[i].m.name);
-      refused++;
-    }
+    const bool sent = hand_over(s, &s->prof[i].m, fds, n);
     for (int k = 0; k < n; k++) close(fds[k]);
+    if (!sent) return;                     /* (no end of the set: it answers the reload) */
   }
   tls_ctx_msg_t end;
   memset(&end, 0, sizeof(end));
@@ -151,7 +160,7 @@ static void send_profiles(tls_sup_t *s, uint32_t listeners, uint32_t refused) {
   end.initial_ms = s->initial_ms;
   end.handshake_ms = s->handshake_ms;
   end.handshake_share = s->share;
-  if (!child_send_fds(s->ctl_fd, &end, sizeof(end), NULL, 0)) syslog(LOG_ERR, "[TLS] (tls.cert.refused) cannot tell karidns-tls to use the certificates: %m");
+  if (hand_over(s, &end, NULL, 0)) s->again = false;
 }
 
 /* The Backend has taken a new configuration: read the same file, and hand over the certificates it names */
@@ -186,7 +195,7 @@ static void check_down(tls_sup_t *s) {
       syslog(LOG_NOTICE, "[TLS] the listener %s#%d has a certificate again", s->addr[l].text, (int)s->addr[l].port);
   }
   s->down = down;
-  if (down && now - s->retry_ms >= s->retry_every_ms) send_profiles(s, down, 0);
+  if (down && !s->again && now - s->retry_ms >= s->retry_every_ms) send_profiles(s, down, 0);
 }
 
 /* ---- the link ---- */
@@ -450,7 +459,7 @@ static bool h_init(child_group_t *g, const child_env_t *env, char *err, size_t e
     return !child_group_check(g, no, sizeof(no)) || certificates_usable(s, cfg, err, errlen);
   }
   s->nlisten = cfg->tls_listen_count;
-  for (int i = 0; i < s->nlisten; i++) s->addr[i] = cfg->tls_listen[i].a;
+  for (int i = 0; i < s->nlisten; i++) g_tls_listen_addr[i] = s->addr[i] = cfg->tls_listen[i].a;
   s->max_clients = g_tls_max_clients = clients_possible(cfg_tls_clients(cfg));
   s->prog.lim.nofile.v = s->max_clients + TLS_FDS_BESIDE;
   g->id[0] = env->run_id;
@@ -630,6 +639,7 @@ static void h_ended(child_group_t *g) {
   tls_sup_t *const s = g->ctx;
   const int st = g->p[0].status;
   close_fd(&s->ctl_fd);
+  s->again = false;
   const int rc = WIFEXITED(st) ? WEXITSTATUS(st) : 0;
   if (s->bad_why)
     down_because(s->bad_why == TLS_LINK_LOST ? KARIDNS_TLS_DOWN_LOST : s->bad_why == TLS_BAD_STILL || s->bad_why == TLS_BAD_STUCK || s->bad_why == TLS_BAD_SILENT ? KARIDNS_TLS_DOWN_STILL : KARIDNS_TLS_DOWN_BROKEN,
@@ -649,7 +659,8 @@ static void h_tick(child_group_t *g) {
     if (n == 0) close_fd(&s->req_fd);      /* (the Backend has closed it: it would be readable for ever) */
     if (n <= 0) break;
     for (size_t k = 0; k < (size_t)n / sizeof(q[0]); k++) {
-      if (q[k].type == TLS_REQ_RELOAD) child_reread_ask(&s->reread, q[k].a);
+      /* (a number that is here already: the Backend asks every second until karidns-tls has answered, also while that does not run, and the file is read once) */
+      if (q[k].type == TLS_REQ_RELOAD && q[k].a != s->reread.asked) child_reread_ask(&s->reread, q[k].a);
       else if (q[k].type == TLS_REQ_BAD) link_bad(s, q[k].a, q[k].b);
       else if (q[k].type == TLS_REQ_LISTENER) closed_came(s, q[k].a);
       else if (q[k].type == TLS_REQ_OFF) s->closed = 0;
@@ -658,6 +669,7 @@ static void h_tick(child_group_t *g) {
   say_down(s);
   if (g->no_start) down_because(KARIDNS_TLS_DOWN_CANNOT_START, 0);
   if (child_reread_due(&s->reread)) reload(s);
+  else if (s->again && dns_mono_ms() - s->retry_ms >= CHILD_REREAD_MS) send_profiles(s, s->again_listeners, s->again_refused);
   check_down(s);
   closed_again(s);
 }

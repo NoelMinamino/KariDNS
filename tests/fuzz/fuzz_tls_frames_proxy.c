@@ -2,7 +2,7 @@
  * fuzz_tls_frames_proxy.c - the side of karidns-tls (src/tls/tls_conn.c, src/tls/tls_ring.c) against a Backend that has been taken over (0.8 A3): it must not get at the TLS keys.
  *
  * The input is a list of steps: raw octets and positions in the A ring, frames that are nearly right, opening messages, and between them what the clients do: octets, the end of their
- * side, resets, reading.  Zone transfers too: XFER, and messages, end marks and words in the channels.  After each step the pool must be what the queues say, and whatever the Backend did, what goes into the Q ring keeps the rules that an honest Backend checks: READY
+ * side, resets, reading, and another ca-file.  Zone transfers too: XFER, and messages, end marks and words in the channels.  After each step the pool must be what the queues say, and whatever the Backend did, what goes into the Q ring keeps the rules that an honest Backend checks: READY
  * first, never more than 16 queries open, CLOSED once and last; a channel is given back only under the number that XFER said.  A link that was called broken stays so and gives nothing.
  */
 #include <stdint.h>
@@ -258,6 +258,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                 if ((v >> 2 & 3) == 3) atomic_store(&g_mem->x[ch].end.v, (uint64_t)x << 32 | (uint64_t)xuse[ch] << 40 | NEXT);
                 break;
             }
+            case 24:                       /* the ca-file of the listener has changed: no octet of this client goes to the Backend any more */
+                tls_front_drain(&f, c);
+                must(c->state != TLS_C_UP && (c->state != TLS_C_DRAIN || (c->in.octets == 0 && !tls_front_reads(c))));
+                break;
             case 22: case 23: {
                 const bool work = tls_front_work(&f), any = tls_ring_any(&f.a) || f.send.head != NULL;
                 const int r = tls_front_transfers(&f, g_buf, now);
@@ -276,7 +280,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         check(&f);
         for (uint32_t k = 0; k < TLS_XFER_CHANNELS; k++) {      /* (what is given back is the use that ran here, or the one of an XFER that was read just now) */
             const uint32_t r = atomic_load(&g_mem->x[k].rel.v);
-            must(r == rel[k] || r == use[k] || (op & 31) == 15 || (op & 31) > 23);
+            must(r == rel[k] || r == use[k] || (op & 31) == 15 || (op & 31) > 24);
         }
         if (was != TLS_OK) must(f.broken == was && f.q.pos == tail);
         if (honest_head) read_queries(&f, &q, seen);

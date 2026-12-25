@@ -1555,6 +1555,7 @@ static void nrw_gone(void *ch) {
     g_nr_way.gone++;
 }
 static bool g_nr_recheck = false;                 /* axfr_worker_args_t.recheck_acl of the next nr_run() (0.7 H2) */
+static xfr_cert_t g_nr_cert;                      /* ... and .cert */
 /* run axfr_worker_thread for a request and read what the client gets */
 static void nr_run(nr_reply_t *out, const uint8_t *req, size_t req_len, uint16_t qtype, zone_db_entry_t *entry, zdir_elem_t *el,
                    zone_db_entry_t *(*aw)(zdir_elem_t *, const char *)) {
@@ -1585,6 +1586,7 @@ static void nr_run(nr_reply_t *out, const uint8_t *req, size_t req_len, uint16_t
     args->await = aw;
     strlcpy(args->view_name, "default", sizeof(args->view_name));
     args->recheck_acl = g_nr_recheck;
+    args->cert = g_nr_cert;
     strlcpy(args->acl_view, "default", sizeof(args->acl_view));
     memset(out, 0, sizeof(*out));
     if (g_nr_way.on) {
@@ -1666,7 +1668,7 @@ static void test_axfr_worker_recheck_acl(void) {
     printf("[TEST] AXFR/IXFR: a zone whose settings were not known is checked against its own allow-transfer when its entry is there (H2)...\n");
     server_config_t vcfg;
     memset(&vcfg, 0, sizeof(vcfg));
-    assert(parse_named_conf("options { database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; acl-ceiling { any; }; }; };\n"
+    assert(parse_named_conf("tls t { cert-file \"c\"; key-file \"k\"; ca-file \"ca\"; }; options { listen-on tls t { any; }; database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; acl-ceiling { any; }; }; };\n"
                             "view \"default\" { match-clients { any; }; allow-transfer { any; }; };\n", &vcfg) == 0);
     server_config_t *cfg0 = atomic_load(&g_config_db.active);
     atomic_store(&g_config_db.active, &vcfg);
@@ -1675,9 +1677,12 @@ static void test_axfr_worker_recheck_acl(void) {
     uint8_t req[1024];
     nr_reply_t rep;
     zone_db_entry_t entry;
-    for (int pass = 0; pass < 2; pass++) {                                          /* 0: the zone allows 192.0.2.1 only (denies the client); 1: the zone allows the client */
-        char err[200];
-        const char *text = pass == 0 ? "allow-transfer { 192.0.2.1; };" : "allow-transfer { 127.0.0.1; };";
+    vcfg.tls_listen[0].ca_since = 5;
+    for (int pass = 0; pass < 5; pass++) {                                          /* 0: the zone allows 192.0.2.1 only (denies the client); 1: the zone allows the client */
+        char err[200];                                                              /* 2, 3, 4: over TLS, without a certificate, with one of an older ca-file, with one that counts */
+        const char *text = pass == 0 ? "allow-transfer { 192.0.2.1; };" : pass == 1 ? "allow-transfer { 127.0.0.1; };" : "allow-transfer transport tls { 127.0.0.1; };";
+        g_nr_way.on = pass >= 2;
+        g_nr_cert = (xfr_cert_t){ .shown = pass >= 3, .set = pass == 3 ? 4 : 5, .listener = &vcfg.tls_listen[0].a };
         zone_ext_shared_t *sh = db_settings_parse(text, strlen(text), err, sizeof(err));
         assert(sh);
         zone_config_t *dc = db_zone_config_new("nr.example.com.", sh);
@@ -1697,7 +1702,7 @@ static void test_axfr_worker_recheck_acl(void) {
         g_nr_recheck = true;
         size_t n = nr_request(req, sizeof(req), "nr.example.com.", 252, -1, false, false);
         nr_run(&rep, req, n, 252, NULL, el, nr_await_stub);
-        if (pass == 0) {
+        if (pass == 0 || pass == 2 || pass == 3) {
             assert(rep.nmsgs == 1 && (rep.msg[3] & 0x0F) == 5 && rep.msg[7] == 0);       /* REFUSED, no zone data */
             n = nr_request(req, sizeof(req), "nr.example.com.", 251, 4241, false, false);
             nr_run(&rep, req, n, 251, NULL, el, nr_await_stub);                         /* (an IXFR the same: the apex is not read before the zone's own ACL is known) */
@@ -1707,6 +1712,8 @@ static void test_axfr_worker_recheck_acl(void) {
         }
         assert(atomic_load(&entry.active_axfr) == 0 && atomic_load(&entry.snapshot_refs) == 1);       /* (the thread gave its hold back either way) */
         g_nr_recheck = false;
+        g_nr_way.on = false;
+        g_nr_cert = (xfr_cert_t){ 0 };
         g_nr_await_entry = NULL;
         zone_arena_destroy(test_zone_slot(&entry, 0));
         pthread_mutex_destroy(&entry.writer_lock);

@@ -537,8 +537,31 @@ static void test_front_end(void) {
   tls_front_end(&w->f, c, false, 0);
   CHECK(c->state == TLS_C_DRAIN && tls_front_tick(&w->f, 1000000) == -1 && say(w, TLS_F_NONE, c, f.qid, 0) == 1 && tls_front_answers(&w->f, 9, w->buf, 0) == 1);
   ENDS(c, TLS_WHY_CLIENT, true);
+  /* the ca-file of the listener has changed: what the Backend has is answered, and nothing more goes to it; also when the client had ended its side before */
+  for (int k = 0; k < 2; k++) {
+    c = up(w, 0, 100 + (uint64_t)k, 0);
+    for (int i = 0; i < 18; i++) CHECK(ask(w, c, 12, 0));
+    CHECK(tls_front_queries(&w->f) == 16 && tls_front_received(&w->f, c, (const uint8_t *)"\0\5abc", 5, 0));
+    if (k) tls_front_end(&w->f, c, false, 0);
+    tls_front_drain(&w->f, c);
+    CHECK(c->state == TLS_C_DRAIN && c->in.octets == 0 && !tls_front_reads(c) && w->f.pool.used == 0);
+    for (int i = 0; i < 16; i++) CHECK(hear(w, &f) && say(w, TLS_F_ANSWER, c, f.qid, 12) == 1 && tls_front_answers(&w->f, 9, w->buf, 0) == 1 && tls_front_queries(&w->f) == 0);
+    CHECK(c->state == TLS_C_DRAIN && c->out.octets == 16 * 14);
+    tls_front_sent(&w->f, c, 16 * 14, 0);
+    ENDS(c, TLS_WHY_CLIENT, true);
+  }
+  /* ... before its READY went out: only CLOSED.  In the handshake, at its end and behind it: nothing */
+  c = opened(w, 0, 102, 0);
+  tls_front_drain(&w->f, c);
+  CHECK(c->state == TLS_C_HANDSHAKE);
+  tls_front_ready(&w->f, c, 0x0304, 0, 1, 0);
+  tls_front_drain(&w->f, c);
+  tls_front_drain(&w->f, c);
+  ENDS(c, TLS_WHY_CLIENT, true);
+  tls_front_drain(&w->f, c);
+  CHECK(c->state == TLS_C_FREE);
   /* a close_notify of TLS 1.2: what is queued goes away */
-  c = up(w, 0, 4, 0);
+  c = up(w, 0, 104, 0);
   CHECK(ask(w, c, 12, 0) && ask(w, c, 12, 0) && tls_front_queries(&w->f) == 2 && hear(w, &f) && say(w, TLS_F_ANSWER, c, f.qid, 500) == 1 && hear(w, &f) && tls_front_answers(&w->f, 9, w->buf, 0) == 1 && c->out.octets == 502);
   tls_front_end(&w->f, c, true, 0);
   CHECK(w->f.pool.used == 0);
@@ -547,7 +570,7 @@ static void test_front_end(void) {
 
   /* CLOSE: from UP and from DRAIN, with queries open, messages waiting and answers queued: these go out, 10 s in all */
   for (int drain = 0; drain < 2; drain++) {
-    c = up(w, 0, 5 + (uint64_t)drain, 0);
+    c = up(w, 0, 105 + (uint64_t)drain, 0);
     for (int i = 0; i < 20; i++) CHECK(ask(w, c, 12, 0));
     CHECK(tls_front_queries(&w->f) == 16);
     if (drain) tls_front_end(&w->f, c, false, 0);
@@ -565,22 +588,22 @@ static void test_front_end(void) {
   }
   /* nothing queued: at once */
   while (tls_front_next(&w->f)) {}
-  c = up(w, 0, 7, 0);
+  c = up(w, 0, 107, 0);
   CHECK(say(w, TLS_F_CLOSE, c, 0, 0) == 1 && tls_front_answers(&w->f, 9, w->buf, 0) == 1 && tls_front_next(&w->f) == c && c->awaited);
   ENDS(c, TLS_WHY_ASKED, true);
   /* the Backend counts the time (awaited): when its CLOSE meets a connection that is over, which is named again; for one of another generation it says nothing; and when no READY has gone out */
-  c = up(w, 0, 8, 0);
+  c = up(w, 0, 108, 0);
   tls_front_end(&w->f, c, true, 0);
   while (tls_front_next(&w->f)) {}
   CHECK(c->state == TLS_C_GONE && !c->awaited && say(w, TLS_F_ANSWER, c, 77, 100) == 1 && tls_front_answers(&w->f, 9, w->buf, 0) == 1 && !c->awaited && !tls_front_next(&w->f));
   CHECK(say(w, TLS_F_CLOSE, c, 0, 0) == 1 && tls_front_answers(&w->f, 9, w->buf, 0) == 1 && c->awaited && c->why == TLS_WHY_CLIENT && tls_front_next(&w->f) == c && !tls_front_next(&w->f));
   ENDS(c, TLS_WHY_CLIENT, true);
-  c = up(w, 0, 9, 0);
+  c = up(w, 0, 109, 0);
   c->say_ready = true;                     /* (it did not fit into the ring) */
   tls_front_end(&w->f, c, true, 0);
   CHECK(c->awaited);
   ENDS(c, TLS_WHY_CLIENT, true);
-  c = up(w, 0, 10, 0);
+  c = up(w, 0, 110, 0);
   tls_front_end(&w->f, c, true, 0);
   c->gen--;                                /* (a CLOSE for the one that had the place before) */
   CHECK(say(w, TLS_F_CLOSE, c, 0, 0) == 1);
@@ -617,8 +640,8 @@ static void test_front_room(void) {
   tls_front_closed(&w->f, b);
   CHECK(tls_front_queries(&w->f) == 1 && b->state == TLS_C_FREE && hear(w, &f) && f.slot == 0 && hear(w, &f) && f.type == TLS_F_CLOSED);
   /* the first in the row needs more room than there is, and the next one less: whatever takes the first away, there is work */
-  static const char *const what[] = { "it is over", "an answer closes its gate", "a CLOSE", "a new connection lowers the gate" };
-  for (int k = 0; k < 4; k++) {
+  static const char *const what[] = { "it is over", "an answer closes its gate", "a CLOSE", "a new connection lowers the gate", "its ca-file has changed" };
+  for (int k = 0; k < 5; k++) {
     world_t *const x = world_new(129, 512);
     tls_conn_t *const big = up(x, 0, 1, 0), *const small = up(x, 1, 2, 0);
     for (uint32_t i = 2; k == 3 && i < 128; i++) up(x, i, i + 1, 0);
@@ -633,6 +656,7 @@ static void test_front_room(void) {
     if (k == 1) CHECK(say(x, TLS_F_ANSWER, big, q0, 65535) == 1 && tls_front_work(&x->f) && tls_front_answers(&x->f, 9, x->buf, 0) == 1);
     if (k == 2) CHECK(say(x, TLS_F_CLOSE, big, 0, 0) == 1 && tls_front_answers(&x->f, 9, x->buf, 0) == 1);
     if (k == 3) tls_front_ready(&x->f, opened(x, 128, 200, 0), 0x0304, 0, 1, 0);
+    if (k == 4) tls_front_drain(&x->f, big);
     if (!tls_front_work(&x->f) || tls_front_queries(&x->f) < 1 || !hear(x, &f) || !hear(x, &f) || f.slot != 1 || f.len != 12) {
       printf("  (%s)\n", what[k]);
       CHECK(!"the next one goes");

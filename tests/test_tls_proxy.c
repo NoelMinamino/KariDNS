@@ -1790,6 +1790,153 @@ static void test_reload_between(void) {
   rig_stop(r, 0);
 }
 
+static BIO *text_bio(const char *s) { return BIO_new_mem_buf(s, -1); }
+
+/* A client with the certificate of p.  version: at most this one, 0: any */
+static SSL_CTX *client_with(const pem_pair_t *p, int version) {
+  SSL_CTX *const c = SSL_CTX_new(TLS_client_method());
+  BIO *const cb = text_bio(p->crt), *const kb = text_bio(p->key);
+  X509 *const x = PEM_read_bio_X509(cb, NULL, NULL, NULL);
+  EVP_PKEY *const k = PEM_read_bio_PrivateKey(kb, NULL, NULL, NULL);
+  if (version) SSL_CTX_set_max_proto_version(c, version);
+  CHECK(SSL_CTX_use_certificate(c, x) == 1 && SSL_CTX_use_PrivateKey(c, k) == 1);
+  X509_free(x);
+  EVP_PKEY_free(k);
+  BIO_free(cb);
+  BIO_free(kb);
+  return c;
+}
+
+/* A client that is let in: it is served, and what the Backend hears of its certificate */
+static bool served(rig_t *r, SSL *s, uint16_t id, uint32_t flags, uint32_t set) { return ask(s, id, 20) && hear(s, 12) == id && atomic_load(&r->flags) == flags && atomic_load(&r->set) == set; }
+/* ... or not.  (TLS 1.3: the client's own handshake ends before it hears that) */
+static bool turned_away(SSL *s) {
+  const bool no = !s || (ask(s, 1, 20), hear(s, 12) == -1);
+  hangup(s);
+  ERR_clear_error();
+  return no;
+}
+
+/* The ca-file of a listener changes: who was let in by the old rule has to come again, whatever it was, and gets what the Backend has of it.  Listener 1 is another one, which is not touched */
+static void test_ca_change(void) {
+  rig_t *const r = rig_start(2);
+  SSL_CTX *const leaf = client_with(&g_leaf, 0), *const b = client_with(&g_b, 0);
+  send_ctx(r, ctx_msg(3, 1), g_a.crt, g_a.key, NULL);
+  commit(r, 1, 0);
+  atomic_store(&r->listener, 1);
+  SSL *const other = tls_dial(r, NULL, NULL, NULL);
+  CHECK(served(r, other, 1, 0, 1));
+  atomic_store(&r->listener, 0);
+  /* one that does nothing; one with 18 queries, of which the Backend takes 16; one that gets a zone; one in its handshake */
+  SSL *const idle = tls_dial(r, leaf, NULL, NULL), *const busy = tls_dial(r, leaf, NULL, NULL), *const zone = tls_dial_small(r), *const shaking = SSL_new(leaf);
+  CHECK(served(r, idle, 2, 0, 1));         /* (a certificate that nobody asked for says nothing) */
+  atomic_store(&r->mode, XFER);
+  atomic_store(&r->xmsgs, 100);
+  atomic_store(&r->xsize, 60000);
+  CHECK(ask(zone, 4000, 40) && answered(zone, 5000));
+  atomic_store(&r->mode, HOLD);
+  for (int i = 0; i < 18; i++) CHECK(ask(busy, (uint16_t)(100 + i), 20));
+  CHECK(WAIT_FOR(atomic_load(&r->waiting) == TLS_OPEN_MAX, 5000));
+  SSL_set_fd(shaking, dial(r));
+  fcntl(SSL_get_fd(shaking), F_SETFL, O_NONBLOCK);
+  CHECK(SSL_connect(shaking) != 1 && poll(&(struct pollfd){ SSL_get_fd(shaking), POLLIN, 0 }, 1, 10000) == 1);
+  const unsigned before = atomic_load(&r->queries);
+  send_ctx(r, ctx_msg(1, 2), g_a.crt, g_a.key, g_ca.crt);
+  commit(r, 2, 0);
+  CHECK(clean_end(idle));
+  fcntl(SSL_get_fd(shaking), F_SETFL, 0);
+  CHECK(SSL_connect(shaking) == 1 && clean_end(shaking));
+  atomic_store(&r->release, true);
+  poke(r);
+  int got = 0;
+  for (int id; (id = hear(busy, 12)) >= 0; got++) CHECK(id >= 100 && id < 116);
+  CHECK(got == 16 && (SSL_get_shutdown(busy) & SSL_RECEIVED_SHUTDOWN));
+  unsigned others = 0;
+  CHECK(hear_transfer(zone, 4000, 100, &others) == 100 && others == 0 && clean_end(zone) && WAIT_FOR(atomic_load(&r->xended[1]) == 1, 5000));
+  CHECK(atomic_load(&r->queries) == before);      /* (the last two of busy, and nothing of shaking) */
+  hangup(idle);
+  hangup(busy);
+  hangup(zone);
+  hangup(shaking);
+  atomic_store(&r->mode, ECHO);
+  /* the same ca-file with another certificate of the server, and a set that is refused: nobody has to go */
+  CHECK(turned_away(tls_dial(r, NULL, NULL, NULL)));
+  SSL *s = tls_dial(r, leaf, NULL, NULL);
+  CHECK(served(r, s, 3, TLS_READY_CLIENT_CERT, 2));
+  send_ctx(r, ctx_msg(1, 3), g_b.crt, g_b.key, g_ca.crt);
+  commit(r, 3, 0);
+  send_ctx(r, ctx_msg(1, 4), g_b.crt, g_b.key, "x");
+  commit(r, 4, 0);
+  CHECK(atomic_load(&r->shm.set_refused) == 1 && served(r, s, 4, TLS_READY_CLIENT_CERT, 2));
+  SSL *t = tls_dial(r, leaf, NULL, NULL);
+  CHECK(served(r, t, 5, TLS_READY_CLIENT_CERT, 3));
+  /* another one: its clients are others */
+  send_ctx(r, ctx_msg(1, 5), g_a.crt, g_a.key, g_b.crt);
+  commit(r, 5, 0);
+  CHECK(clean_end(s) && clean_end(t) && turned_away(tls_dial(r, leaf, NULL, NULL)));
+  hangup(s);
+  hangup(t);
+  s = tls_dial(r, b, NULL, NULL);
+  CHECK(served(r, s, 6, TLS_READY_CLIENT_CERT, 5));
+  /* none any more */
+  send_ctx(r, ctx_msg(1, 6), g_a.crt, g_a.key, NULL);
+  commit(r, 6, 0);
+  CHECK(clean_end(s));
+  hangup(s);
+  s = tls_dial(r, b, NULL, NULL);
+  CHECK(served(r, s, 7, 0, 6));
+  hangup(s);
+  CHECK(served(r, other, 8, 0, 1) && sleeps(r, "after the changes"));
+  hangup(other);
+  SSL_CTX_free(leaf);
+  SSL_CTX_free(b);
+  rig_stop(r, 0);
+}
+
+/* A listener with a ca-file gives no tickets, although the setting says yes: a client whose certificate has expired is not let in by its old session */
+static void test_expired(void) {
+  rig_t *const r = rig_ready();
+  send_ctx(r, ctx_msg(1, 2), g_a.crt, g_a.key, g_ca.crt);
+  commit(r, 2, 0);
+  BIO *const cb = text_bio(g_ca.crt), *const kb = text_bio(g_ca.key);
+  X509 *const ca = PEM_read_bio_X509(cb, NULL, NULL, NULL);
+  EVP_PKEY *const cak = PEM_read_bio_PrivateKey(kb, NULL, NULL, NULL), *const k = EVP_EC_gen("P-256");
+  for (int v = 0; v < 2; v++) {
+    SSL_CTX *mine = NULL;
+    SSL *s = NULL;
+    time_t end = 0;
+    for (long life = 3; !s && life < 100; life *= 3) {      /* (a slow host: not in time for the first handshake) */
+      pem_pair_t p;
+      SSL_CTX_free(mine);
+      end = time(NULL) + life;
+      X509 *const x = make_cert(k, "short.example.test", ca, cak, -60, life);
+      to_pem(&p, x, k);
+      X509_free(x);
+      mine = client_with(&p, v ? TLS1_2_VERSION : 0);
+      s = tls_dial(r, mine, NULL, NULL);
+      if (s && served(r, s, 1, TLS_READY_CLIENT_CERT, 2)) break;
+      hangup(s);
+      s = NULL;
+    }
+    CHECK(s != NULL);
+    SSL_SESSION *const old = SSL_get1_session(s);
+    CHECK(!SSL_SESSION_has_ticket(old));
+    CHECK(WAIT_FOR(time(NULL) > end + 1, 40000));
+    CHECK(turned_away(tls_dial(r, mine, NULL, old)) && turned_away(tls_dial(r, mine, NULL, NULL)));
+    CHECK(served(r, s, 2, TLS_READY_CLIENT_CERT, 2));      /* (looked at when the connection is made, not later: docs/karidns.md) */
+    SSL_SESSION_free(old);
+    hangup(s);
+    SSL_CTX_free(mine);
+  }
+  X509_free(ca);
+  EVP_PKEY_free(cak);
+  EVP_PKEY_free(k);
+  BIO_free(cb);
+  BIO_free(kb);
+  ERR_clear_error();
+  rig_stop(r, 0);
+}
+
 /* What the manager asks before the first start (--role check) */
 static int verdict(const char *crt, const char *key, const char *ca, const char *ciphers, uint32_t listeners, bool end) {
   rig_t r;
@@ -2342,7 +2489,7 @@ int main(void) {
     { "queries and ends", test_basic }, { "octets one at a time, many messages at once", test_pieces }, { "clients that do not read", test_slow }, { "the end while queries are open", test_ends }, { "what is left of a connection", test_leave }, { "a slow client and the end of its answer", test_tail },
     { "garbage", test_garbage }, { "records without an end", test_no_end }, { "certificates", test_certificates }, { "curves and tickets", test_handshakes }, { "many clients", test_many }, { "a Backend that breaks the link", test_broken },
     { "zone transfers", test_transfers }, { "a Backend that misuses a transfer channel", test_hostile_channel },
-    { "sleep", test_sleeps }, { "no descriptor left", test_full_table }, { "reloads in between", test_reload_between }, { "time limits", test_time },
+    { "sleep", test_sleeps }, { "no descriptor left", test_full_table }, { "reloads in between", test_reload_between }, { "another ca-file", test_ca_change }, { "a client's certificate that expires", test_expired }, { "time limits", test_time },
     { "the share of the handshakes: the arithmetic", test_share_count }, { "... and who is next", test_share_sources }, { "... and with clients", test_share },
     { "clients that give up", test_give_up }, { "... and a crowd of them", test_crowd },
     { "the check before the first start", test_check },

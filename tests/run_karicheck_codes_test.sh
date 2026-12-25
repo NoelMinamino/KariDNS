@@ -150,6 +150,12 @@ tlsx 1 error conf.tls.file "a missing certificate of a listener" "tls t { cert-f
 tlsx 1 error conf.tls.key-mismatch "the wrong key of a listener" "tls t { cert-file \"$T/expired.crt\"; key-file \"$T/other.key\"; }; $LSN"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 -subj /CN=ns1.example.test -keyout "$T/good.key" -out "$T/good.crt" 2>/dev/null
 cfix conf.transfers-out-tls "tls t { cert-file \"$T/good.crt\"; key-file \"$T/good.key\"; }; options { transfers-out 33; listen-on port 8853 tls t { 127.0.0.1; }; tls-proxy-path \"/usr/bin/true\"; };"
+MTLS="key \"k\" { algorithm hmac-sha256; secret \"$SEC\"; }; tls t { cert-file \"$T/good.crt\"; key-file \"$T/good.key\"; ca-file \"$T/good.crt\";"
+cfix conf.tls.tickets "$MTLS session-tickets yes; }; $LSN"
+cfix conf.acl.transfer-tls-cert "$MTLS }; $LSN zone \"a.test\" { type master; file \"/x\"; allow-transfer transport tls { any; }; };"
+# neither is said when it does not hold
+printf '%s\n' "$MTLS }; $LSN zone \"a.test\" { type master; file \"/x\"; allow-transfer transport tls { key \"k\"; }; };" > "$T/f.conf"
+"$KC" conf "$T/f.conf" 2>&1 < /dev/null | grep -q 'session-tickets\|client certificate is enough' && bad "a note about tickets or certificates that does not hold" || ok "no note about tickets that nobody asked for, nor about a list with a key"
 cfix conf.acl.transfer-tls12 "key \"k\" { algorithm hmac-sha256; secret \"$SEC\"; }; tls t { cert-file \"$T/good.crt\"; key-file \"$T/good.key\"; protocols { TLSv1.2; }; }; $LSN zone \"a.test\" { type master; file \"/x\"; allow-transfer port 8853 transport tls { key \"k\"; }; };"
 cfix conf.zone.name 'zone "a..b" { type master; file "/x"; };'
 cfix conf.zone.type-resolver 'zone "a.test" { type stub; file "/x"; };'

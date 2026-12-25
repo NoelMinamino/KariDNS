@@ -181,18 +181,28 @@ static void test_reload_wait(void) {
   static tls_shm_t shm;
   int req[2];
   tls_req_msg_t q = { 0, 0, 0 };
-  CHECK(tls_reload_wait(1000) == 0);         /* no TLS listener */
+  CHECK(tls_reload_wait(1000) == 0 && tls_reload_request() == 0);      /* no TLS listener */
+  tls_reload_again();
   if (pipe2(req, O_CLOEXEC | O_NONBLOCK) != 0) abort();
   g_tls_shm = &shm;
   g_tls_req_fd = req[1];
-  tls_reload_request();
-  CHECK(read(req[0], &q, sizeof(q)) == sizeof(q) && q.type == TLS_REQ_RELOAD && q.a != 0 && q.b == 0);
+  const uint32_t no = tls_reload_request();
+  CHECK(read(req[0], &q, sizeof(q)) == sizeof(q) && q.type == TLS_REQ_RELOAD && q.a == no && no != 0 && q.b == 0);
+  /* the same number again until there is an answer to it, or to a later one */
+  tls_reload_again();
+  tls_reload_again();
+  CHECK(read(req[0], &q, sizeof(q)) == sizeof(q) && q.type == TLS_REQ_RELOAD && q.a == no && read(req[0], &q, sizeof(q)) == sizeof(q) && q.a == no);
   CHECK(tls_reload_wait(1000) == -2);        /* karidns-tls does not run */
   atomic_store(&shm.pid, 1);
   CHECK(tls_reload_wait(30) == -1);
   atomic_store(&shm.set_refused, 2);
   atomic_store(&shm.set_seq, q.a);
   CHECK(tls_reload_wait(1000) == 2);
+  tls_reload_again();
+  CHECK(read(req[0], &q, sizeof(q)) == -1 && errno == EAGAIN && tls_reload_request() == no + 1);
+  tls_reload_again();
+  CHECK(read(req[0], &q, sizeof(q)) == sizeof(q) && read(req[0], &q, sizeof(q)) == sizeof(q) && q.a == no + 1);
+  atomic_store(&shm.set_seq, q.a);
   atomic_store(&shm.set_refused, 0);
   CHECK(tls_reload_wait(0) == 0);
   /* the counters, each under its own name, and none lost in the buffer of the server's answer (dns_control.c) */
@@ -650,6 +660,28 @@ static void kid_kill(const tls_sup_t *s) {
   if (s->g.p[0].pid > 0) kill(s->g.p[0].pid, SIGKILL);
 }
 
+/* Fills a socket pair as large as the one of the certificates with messages that nobody reads, so that a message without a descriptor still finds room there, and one with two does not: what a karidns-tls
+ * that reads slowly can look like.  n messages of full size and one of *rest octets do that; -1: this kernel does not count descriptors */
+static int almost_full(size_t *rest) {
+  static tls_ctx_msg_t m;
+  uint8_t in[sizeof(m)];
+  int p[2], n = 0;
+  const int fds[2] = { 0, 1 };
+  if (!child_dgram_pair(p, (int)(sizeof(tls_ctx_msg_t) + 512) * (KARIDNS_TLS_PROFILES_MAX + 1) * 2)) abort();
+  while (child_send_fds(p[0], &m, sizeof(m), NULL, 0)) n++;
+  int found = -1;
+  for (*rest = 1; found < 0 && *rest <= sizeof(m); ++*rest) {
+    while (recv(p[1], in, sizeof(in), MSG_DONTWAIT) >= 0) {
+    }
+    for (int i = 0; i < n - 1; i++) CHECK(child_send_fds(p[0], &m, sizeof(m), NULL, 0));
+    if (child_send_fds(p[0], &m, *rest, NULL, 0) && !child_send_fds(p[0], &m, sizeof(m), fds, 2) && child_send_fds(p[0], &m, sizeof(m), NULL, 0)) found = n - 1;
+  }
+  --*rest;
+  close(p[0]);
+  close(p[1]);
+  return found;
+}
+
 static bool g_restarted;
 static bool sup_init(tls_sup_t *s, const server_config_t *c, const char *path, char *err, size_t errlen) {
   static run_identity_t id;                /* (not privileged: the test's own user) */
@@ -916,6 +948,60 @@ static void test_sup(void) {
   const unsigned long long done = v64(&g_tls_shm->reloads) - n0;
   CHECK(done >= 1 && done <= 1 + (unsigned long long)(ms_now() - f0) / 1000);
   CHECK(SUP_UNTIL(!s.reread.wanted && tls_reload_wait(0) == 0, 10000));
+  /* a request that is lost on its way: the Backend says it again.  One that was read is not read again, however often it is said while karidns-tls has not answered (it does not run) */
+  tls_req_msg_t lost[64];
+  tls_reload_request();
+  CHECK(read(s.req_fd, lost, sizeof(lost)) == sizeof(lost[0]) && !SUP_UNTIL(tls_reload_wait(0) != -1, 1500));
+  tls_reload_again();
+  CHECK(SUP_UNTIL(tls_reload_wait(0) == 0, 10000));
+  kid_kill(&s);
+  CHECK(SUP_UNTIL(!s.g.up, 10000));
+  s.g.restart_at_ms = INT64_MAX;
+  const uint32_t asked = tls_reload_request();
+  CHECK(SUP_UNTIL(s.reread.loaded == asked, 10000));
+  const int64_t read_at = s.reread.read_ms;
+  CHECK(!SUP_UNTIL((tls_reload_again(), s.reread.read_ms != read_at), 2500) && !s.reread.wanted);
+  s.g.restart_at_ms = 0;
+  CHECK(SUP_UNTIL(tls_reload_wait(0) == 0, 10000) && s.prof[0].m.seq == asked && s.reread.read_ms == read_at);
+  /* karidns-tls takes nothing for a while: the set waits here, is sent again, and the file (which is no good by then) is not read again */
+  tls_ctx_msg_t none;
+  memset(&none, 0, sizeof(none));
+  const pid_t slow_kid = s.g.p[0].pid;
+  g_lines = 0;
+  kill(slow_kid, SIGSTOP);
+  while (child_send_fds(s.ctl_fd, &none, sizeof(none), NULL, 0)) {
+  }
+  const uint32_t late = tls_reload_request();
+  CHECK(SUP_UNTIL(s.again, 10000) && s.reread.loaded == late);
+  put_file("t.conf", "options { nonsense");
+  CHECK(!SUP_UNTIL(!s.again, 2300) && logged("cannot be handed to karidns-tls") == 1 && tls_reload_wait(0) == -1);
+  kill(slow_kid, SIGCONT);
+  CHECK(SUP_UNTIL(tls_reload_wait(0) == 0, 10000) && !s.again && s.prof[0].m.seq == late && s.g.p[0].pid == slow_kid);
+  put_file("t.conf", conf);
+  /* ... it takes a message without descriptors, but not the certificate before that: this is not the end of the set, or the reload would be answered and nobody would send the certificate again */
+  size_t rest = 0;
+  const int full = almost_full(&rest);
+  CHECK(full > 0);
+  kill(slow_kid, SIGSTOP);
+  for (int i = 0; i < full; i++) CHECK(child_send_fds(s.ctl_fd, &none, sizeof(none), NULL, 0));
+  CHECK(child_send_fds(s.ctl_fd, &none, rest, NULL, 0));
+  const uint32_t part = tls_reload_request();
+  CHECK(SUP_UNTIL(s.reread.loaded == part, 10000) && s.again);
+  kill(slow_kid, SIGCONT);
+  snprintf(set, sizeof(set), "for 1, set %u: ", part);
+  CHECK(SUP_UNTIL(tls_reload_wait(0) == 0, 10000) && SUP_UNTIL(logged(set) == 1, 5000) && !s.again && s.g.p[0].pid == slow_kid);
+  /* ... and when it is killed meanwhile, the next one gets them by its start */
+  kill(slow_kid, SIGSTOP);
+  while (child_send_fds(s.ctl_fd, &none, sizeof(none), NULL, 0)) {
+  }
+  tls_reload_request();
+  CHECK(SUP_UNTIL(s.again, 10000));
+  kid_kill(&s);
+  CHECK(SUP_UNTIL(!s.g.up, 10000) && !s.again);
+  s.g.restart_at_ms = 0;
+  CHECK(SUP_UNTIL(tls_reload_wait(0) == 0, 10000));
+  while (tls_link_recv(&link, &epoch) != -1) {
+  }
   /* karidns-tls ends while the files are no good: TLS is down, and comes back by itself when they are repaired */
   s.retry_every_ms = 1500;
   put_file("a.key", g_a.key);

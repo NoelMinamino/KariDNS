@@ -136,6 +136,17 @@ typedef struct {
 uint16_t xfr_local_port(const server_config_t *cfg, const void *sa, bool udp);
 bool zone_transfer_acl_allows(const server_config_t *cfg, const zone_config_t *zcfg, const char *client_ip,
                               const char *key_name, const xfr_via_t *via);
+/* A client certificate as a connection has shown it.  Whether it counts depends on the configuration in force, so that is asked for each request */
+typedef struct {
+    bool shown;                    /* karidns-tls has checked one in the handshake, */
+    uint32_t set;                  /* with the files of this reload (0: of the start) */
+    const listen_addr_t *listener; /* where the connection was accepted */
+} xfr_cert_t;
+/* Does it count for `transport tls`?  When its listener has a ca-file in cfg, and the check was made with files not older than the reload that named it: karidns-tls keeps the files it has when the new
+ * ones cannot be loaded */
+bool xfr_cert_counts(const server_config_t *cfg, const xfr_cert_t *cert);
+/* Fills in tls_listen_t.ca_since of the new configuration, from the one in force (NULL: none) and the number of the reload */
+void tls_ca_since(server_config_t *next, const server_config_t *active, uint32_t reload);
 /* The listeners that a statement with this port and transport is for: how many there are, how many of them ask for a client certificate (ca-file), and how many take TLS 1.3 */
 typedef struct { int listeners, with_ca, with_tls13; } xfr_only_listeners_t;
 xfr_only_listeners_t xfr_only_listeners(const server_config_t *cfg, const xfr_only_t *only);

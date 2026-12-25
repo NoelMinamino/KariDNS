@@ -2,13 +2,15 @@
 # run_xot_test.sh - zone transfers to secondaries over TLS (RFC 9103, 0.8 A3): karidns with the real karidns-tls, asked with dag +tls and tests/xot_client.pl.
 #   A  AXFR and IXFR, IPv4 and IPv6, signed and not: the same records as over TCP; a client that is up to date; views, a zone that two views share; dnstap says DoT
 #   B  what is refused, with RCODE, EDE and log line: no key, another transport, another port, TLS 1.2, no ALPN; a zone for `transport tls` over TCP and UDP
+#   C  client certificates (a listener with ca-file): a good one, none, an expired one, one of another CA, one that is only for servers; and reloads: a ca-file for a listener that had none, one that cannot be
+#      loaded, another one, a karidns-tls that is killed after them.  A zone for `transport tls { any; }` is only ever given to a client whose certificate the ca-file of the configuration in force accepts
 #   D  one connection: 5 transfers of the same zone and 50 queries, all at once; the queries do not wait for the transfers
 #   E  clients that ask and leave at once, and one that reads the last octets slowly for longer than karidns-tls may keep a channel: nobody is called broken, and no channel is lost
 #   F  a client that reads nothing: DNS over TLS and TCP go on, max-transfer-idle-out ends it; more transfers than transfers-out, and more than the 32 channels: SERVFAIL
 #   G  during a transfer: a reload (it goes on, with the old zone), karidns-tls killed, karidns-tls stopped (SIGSTOP), a crash of the server with restart-on-crash, its end.  A transfer that was cut is
 #      seen as cut by its client, without a close_notify
-# Part C (client certificates) comes with them; the hostile programs are in run_dot_hostile_test.sh.  SKIP (exit 0, with the reason) without FreeBSD or the openssl command; without IO::Socket::SSL the
-# parts D to G say SKIP.  About 130 s.  As root the server runs as nobody.
+# The hostile programs are in run_dot_hostile_test.sh.  SKIP (exit 0, with the reason) without FreeBSD or the openssl command; without IO::Socket::SSL the
+# parts D to G and the connections that stay in C say SKIP.  About 130 s.  As root the server runs as nobody.
 set -u
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -28,6 +30,7 @@ USER_OPT=""
 [ "$(id -u)" -eq 0 ] && { USER_OPT='user "nobody"; group "nobody";'; chown nobody "$W/logs"; }
 P=$(kari_port 1 15931)      # plain DNS
 T=$(kari_port 2 15932)      # DNS over TLS
+C=$(kari_port 3 15933)      # ... with a ca-file, after a reload
 SECRET="cDEwLWFjbC10ZXN0LWNvbnRyb2wta2V5LXNlY3JldA=="
 TSECRET="ZG90LXRlc3QtdHNpZy1zZWNyZXQtMzItb2N0ZXRzISE="
 KEY="k1:$TSECRET"
@@ -45,7 +48,7 @@ cleanup() {
     rm -rf "${W:?}"
 }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
-for p in $P $T; do
+for p in $P $T $C; do
     if sockstat -46 -l -p "$p" 2>/dev/null | grep -q ":$p "; then echo "SKIP: port $p is in use"; exit 0; fi
 done
 HAVE_V6=0
@@ -54,8 +57,19 @@ HAVE_SSL=0
 perl -MIO::Socket::SSL -e 1 2>/dev/null && HAVE_SSL=1
 
 cp "$TLSBIN" "$W/karidns-tls" && chmod 755 "$W/karidns-tls"
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 -subj "/CN=xot.example.test" -keyout "$W/a.key" -out "$W/a.crt" >/dev/null 2>&1 || { echo "SKIP: openssl req cannot make an EC certificate"; exit 0; }
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 -subj "/CN=xot.example.test" -addext "subjectAltName=IP:127.0.0.1" -keyout "$W/a.key" -out "$W/a.crt" >/dev/null 2>&1 || { echo "SKIP: openssl req cannot make an EC certificate"; exit 0; }
 chmod 600 "$W/a.key"
+for z in 1 2; do openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 -subj "/CN=ca$z.example.test" -keyout "$W/ca$z.key" -out "$W/ca$z.crt" >/dev/null 2>&1; done
+printf '[ca]\ndefault_ca = d\n[d]\ndatabase = %s\nserial = %s\nnew_certs_dir = %s\ndefault_md = sha256\npolicy = p\nunique_subject = no\n[p]\ncommonName = supplied\n[cl]\nextendedKeyUsage = clientAuth\n[sv]\nextendedKeyUsage = serverAuth\n' \
+    "$W/ca.db" "$W/ca.sn" "$W" > "$W/ca.cnf"
+: > "$W/ca.db"; echo 1000 > "$W/ca.sn"
+cert() { # NAME CA USE FROM UNTIL: NAME.pem has the certificate and its key
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj "/CN=$1.example.test" -keyout "$W/$1.key" -out "$W/$1.csr" >/dev/null 2>&1 &&
+        openssl ca -batch -config "$W/ca.cnf" -extensions "$3" -cert "$W/ca$2.crt" -keyfile "$W/ca$2.key" -startdate "$4" -enddate "$5" -notext -in "$W/$1.csr" -out "$W/$1.crt" >/dev/null 2>&1 &&
+        cat "$W/$1.crt" "$W/$1.key" > "$W/$1.pem"
+}
+cert good 1 cl 20200101000000Z 20491231235959Z && cert old 1 cl 20200101000000Z 20210101000000Z && cert server 1 sv 20200101000000Z 20491231235959Z && cert other 2 cl 20200101000000Z 20491231235959Z \
+    || fail "openssl ca cannot make the certificates of the clients"
 zone_file() { # NAME SERIAL RECORDS [MORE]
     {
         printf '$TTL 300\n$ORIGIN %s.\n@ IN SOA ns1 hostmaster %s 3600 600 86400 60\n@ IN NS ns1\nns1 IN A 192.0.2.1\nwww IN A 192.0.2.80\n' "$1" "$2"
@@ -66,16 +80,19 @@ zone_file() { # NAME SERIAL RECORDS [MORE]
 }
 zone_file big.test 1 30000            # about 7 MB: more than the buffers on its way
 zone_file mid.test 1 3000
-for z in key tcp port none share; do zone_file $z.test 1 20; done
+for z in key tcp port none share cert; do zone_file $z.test 1 20; done
 echo "key \"karictl\" { algorithm hmac-sha256; secret \"$SECRET\"; };" > "$W/ctl.conf"
 chmod 600 "$W/ctl.conf"
+CAFILE=""; CACL="none;"      # the ca-file of the listener on port C, and who may have cert.test
 conf() { # TRANSFERS-OUT
     cat > "$W/s.conf" <<EOF
 key "k1" { algorithm hmac-sha256; secret "$TSECRET"; };
 tls main { cert-file "$W/a.crt"; key-file "$W/a.key"; };
+tls mutual { cert-file "$W/a.crt"; key-file "$W/a.key"; $CAFILE };
 options { directory "$W/logs"; pid-file "none"; $USER_OPT port $P; tls-proxy-path "$W/karidns-tls"; transfers-out $1; tls-handshake-share unlimited; restart-on-crash yes;
   listen-on { 127.0.0.1; }; listen-on-v6 { $( [ $HAVE_V6 = 1 ] && echo ::1 || echo none); };
   listen-on port $T tls main { 127.0.0.1; };
+  listen-on port $C tls mutual { 127.0.0.1; };
   $( [ $HAVE_V6 = 1 ] && echo "listen-on-v6 port $T tls main { ::1; };")
 };
 logging { channel xo { file "$W/logs/xo.log"; severity info; }; category xfer-out { xo; }; category security { xo; }; };
@@ -92,6 +109,7 @@ view "all" { match-clients { any; };
   zone "tcp.test" { type master; file "$W/tcp.test.zone"; allow-transfer transport tcp { any; }; };
   zone "port.test" { type master; file "$W/port.test.zone"; allow-transfer port $P { any; }; };
   zone "none.test" { type master; file "$W/none.test.zone"; };
+  zone "cert.test" { type master; file "$W/cert.test.zone"; allow-transfer transport tls { $CACL }; };
   zone "share.test" { in-view "v6"; };
 };
 EOF
@@ -186,6 +204,78 @@ if [ $HAVE_SSL = 1 ]; then
     is "TLS 1.2 (RFC 9103 7.2)" "rcode=5 ede=21 records=0" "zone transfers over TLS need TLS 1.3" ask mid.test tls12
     is "TLS 1.2, a zone that is not for this client" "rcode=5 ede=18 records=0" "zone transfer 'key.test/AXFR/IN' denied" ask key.test tls12
 
+fi
+
+# ---------------------------------------------------------------- C
+cdag() { # CLIENT (NAME.pem, or -) [dag options]
+    _c=$1; shift; _co=""; [ "$_c" = - ] || _co="+tls-certfile=$W/$_c.crt +tls-keyfile=$W/$_c.key"
+    "$DAG" @127.0.0.1 -p "$C" +tls "+tls-ca=$W/a.crt" $_co +nohexdump +time=5 +tries=1 "$@" 2>&1
+}
+crecs() { cdag "$1" cert.test AXFR +noall +answer | grep -c '[[:space:]]IN[[:space:]]'; }
+cdot() { [ "$(cdag "$1" www.mid.test A +short 2>&1)" = 192.0.2.80 ]; }
+gets() { _g=$(crecs "$1"); [ "$_g" = 25 ] && pass "$2: the zone is given" || fail "$2: $_g records: $(cdag "$1" cert.test AXFR | tail -3)"; }
+no_zone() { # CLIENT LABEL: it is a client of DNS over TLS all the same, and the log says what is missing
+    _l0=$(xo_lines); _g=$(crecs "$1")
+    [ "$_g" = 0 ] && cdot "$1" && wait_for 5 said "$_l0" 'neither a client certificate that the ca-file in force has accepted nor a TSIG' && pass "$2: queries are answered, the zone is refused, and the log says why" \
+        || fail "$2: $_g records; $(cdag "$1" www.mid.test A +short | tail -2); the log: $(tail -n "+$((_l0 + 1))" "$W/logs/xo.log" | head -2)"
+}
+no_way() { cdot "$1" && fail "$2: the client is served" || { _g=$(crecs "$1"); [ "$_g" = 0 ] && pass "$2: no handshake" || fail "$2: $_g records"; }; }
+stays() { # NAME [PEM]: a client that has had an answer, and asks for the zone when it is told to; each NAME once
+    [ $HAVE_SSL = 1 ] || return 0
+    perl "$DIR/xot_client.pl" "$C" stay cert.test www.mid.test "$W/$1" ${2:+"$2"} > "$W/$1.out" 2>&1 &
+    eval "ST_$1=$!"; BG="$BG $!"
+    wait_for 20 test -f "$W/$1" || fail "$1: no first answer: $(cat "$W/$1.out")"
+}
+stayed() { # NAME WANT LABEL
+    [ $HAVE_SSL = 1 ] || return 0
+    : > "$W/$1.go"; eval "wait \$ST_$1"; _o=$(cat "$W/$1.out")
+    [ "$_o" = "$2" ] && pass "$3: $_o" || fail "$3: $_o, not $2"
+}
+reloaded() { ctl reload > "$W/reload.out" 2>&1; }
+cdot good && [ "$(crecs good)" = 0 ] && pass "a listener without ca-file asks for no certificate, and serves queries" || fail "before the ca-file: $(cdag good www.mid.test A +short | tail -2)"
+# another ca-file for a listener that has none, whose file cannot be read: the old rule goes on in karidns-tls, and the Backend knows that it says nothing
+stays s2; CAFILE="ca-file \"$W/none.crt\";"; CACL="any;"; conf 40; reloaded
+wait_for 10 grep -q 'tls.cert.refused.*none.crt' "$W/s.log" || fail "no line about a ca-file that is not there"
+no_zone - "a new ca-file that cannot be read, a client without a certificate"
+no_zone good "... and one with a certificate that nobody has looked at"
+stayed s2 "rcode=5 ede=18 records=0" "... and one that was connected before"
+# it is there now
+stays s1; stays s1g "$W/good.pem"
+CAFILE="ca-file \"$W/ca1.crt\";"; conf 40; reloaded
+has_ca() { ! cdot -; }
+wait_for 10 has_ca || fail "the ca-file is not in force: $(cat "$W/reload.out")"
+stayed s1 closed "a listener has a ca-file now: a client that was connected before has to come again"
+stayed s1g closed "... also one that would have a good certificate"
+gets good "with a certificate of the CA"
+no_way - "without a certificate"
+no_way old "with one that has expired"
+no_way other "with one of another CA"
+no_way server "with one that is for servers only (extendedKeyUsage)"
+# the same ca-file again: nobody has to go, and what was accepted counts
+stays s3 "$W/good.pem"; reloaded
+stayed s3 "rcode=0 ede=-1 records=25" "a reload that changes nothing: a client that was connected before is given the zone"
+# another path that cannot be loaded: karidns-tls goes on with the first one, which says nothing about the second
+stays s4 "$W/good.pem"
+CAFILE="ca-file \"$W/a.key\";"; conf 40; reloaded
+wait_for 10 grep -q 'tls.cert.refused.*ca-file has no usable certificate' "$W/s.log" || fail "no line about a ca-file without a certificate"
+no_zone good "another ca-file that cannot be used, a client of the old one"
+stayed s4 "rcode=5 ede=18 records=0" "... and one that was connected before"
+stays s5 "$W/good.pem"
+CAFILE="ca-file \"$W/ca2.crt\";"; conf 40; reloaded
+wait_for 10 cdot other || fail "the second ca-file is not in force: $(cat "$W/reload.out")"
+gets other "another ca-file: a client of it"
+no_way good "... and a client of the old one"
+stayed s5 closed "... and one that was connected before"
+# the number of the set is still known when karidns-tls is killed
+_st=$(stat_of starts); kill -9 "$(tls_pid)"
+new_tls() { [ "$(stat_of starts)" -gt "$_st" ] && cdot other; }
+wait_for 20 new_tls || fail "karidns-tls did not come back"
+gets other "karidns-tls was killed and is there again"
+CAFILE=""; CACL="none;"; conf 40; reloaded
+wait_for 10 cdot - && pass "the ca-file is taken away: everybody is served again" || fail "without the ca-file: $(cdag - www.mid.test A +short | tail -2)"
+STARTS=$(stat_of starts)
+
+if [ $HAVE_SSL = 1 ]; then
     # ---------------------------------------------------------------- D
     o=$(xc mix big.test www.mid.test 5 50)
     [ "$o" = "whole=5 answers=50 early=50" ] && pass "5 transfers of one zone and 50 queries on one connection: all whole, and no query waits for the last transfer" || fail "one connection: $o"

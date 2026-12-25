@@ -39,6 +39,7 @@ enum { TLS_REQ_RELOAD = 1, TLS_REQ_BAD = 2, TLS_REQ_LISTENER = 3, TLS_REQ_OFF = 
 typedef struct { uint32_t type, a, b; } tls_req_msg_t;
 
 extern int g_tls_listen_fd[KARIDNS_TLS_LISTEN_MAX];   /* the DNS-over-TLS listeners, in the order of server_config_t.tls_listen at the start; -1: none */
+extern listen_addr_t g_tls_listen_addr[KARIDNS_TLS_LISTEN_MAX];      /* their addresses; set by the manager before the fork */
 extern int g_tls_ctl_fd;                   /* from the manager: tls_ctl_msg_t; -1: no TLS listener */
 extern int g_tls_req_fd;                   /* to the manager: tls_req_msg_t, a non-blocking pipe; -1: no TLS listener */
 extern uint32_t g_tls_max_clients;         /* tls-clients of the start: the slots of the Backend, and the places of karidns-tls */
@@ -76,8 +77,11 @@ int tls_accept(int fd, struct sockaddr_storage *peer, socklen_t *len);
 /* The client's socket goes to karidns-tls (the caller closes its own descriptor).  false: errno; the channel is full, or karidns-tls is gone */
 bool tls_pass_socket(int chan, const tls_open_msg_t *m, int fd);
 
-/* The manager is asked to load the certificates again (from the control thread) */
-void tls_reload_request(void);
+/* The control thread.  The manager is asked to read the configuration file and load the certificates again.  The number of the request: karidns-tls says it of each connection whose handshake began with
+ * these files or later ones.  Taken before the new configuration is in force (tls_ca_since()).  0: no TLS listener */
+uint32_t tls_reload_request(void);
+/* The same request once more, when it has no answer yet: it may have been lost.  Every second */
+void tls_reload_again(void);
 /* What came of the last request, waited for at most ms: how many tls statements were refused (0: none, or no TLS listener), -1: no word yet, -2: karidns-tls does not run */
 int tls_reload_wait(int ms);
 /* "tls.<name>=<n>" lines for karictl; without a TLS listener only tls.enabled=0.  queries: qe_tls_queries() */

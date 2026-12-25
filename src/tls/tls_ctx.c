@@ -104,7 +104,9 @@ static const char *use_key(SSL_CTX *ctx, const tls_pem_t *pem, tls_bad_t *what) 
   return bad;
 }
 
-/* ca-file on a listener (BIND 9.20 ARM "tls"): the client must show a certificate that one of these signed */
+/* ca-file on a listener (BIND 9.20 ARM "tls"): the client must show a certificate that one of these signed.  Without session tickets, whatever `session-tickets` says: a resumed session is not
+ * verified again and brings a new ticket, so a client that comes back in time would be let in long after its certificate has expired (BIND 9.20 does that).  So every connection has a whole handshake,
+ * which checks the dates */
 static const char *use_ca(SSL_CTX *ctx, const tls_pem_t *pem) {
   BIO *b = mem_bio(pem->ca, pem->ca_len);
   const char *bad = b ? NULL : "ca-file is empty";
@@ -120,8 +122,10 @@ static const char *use_ca(SSL_CTX *ctx, const tls_pem_t *pem) {
     n++;
   }
   BIO_free(b);
-  if (!bad) SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
-  return bad;
+  if (bad) return bad;
+  SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
+  SSL_CTX_set_options(ctx, SSL_OP_NO_TICKET);
+  return SSL_CTX_set_num_tickets(ctx, 0) == 1 ? NULL : "session tickets cannot be switched off";
 }
 
 static const char *use_settings(SSL_CTX *ctx, const tls_ctx_msg_t *m, tls_bad_t *what) {

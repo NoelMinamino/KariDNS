@@ -106,6 +106,34 @@ uint16_t xfr_local_port(const server_config_t *cfg, const void *sa, bool udp) {
     return port;
 }
 
+/* The listener at this address and port, and its ca-file.  NULL: there is no such listener, or it has none */
+static const tls_listen_t *listener_ca(const server_config_t *cfg, const listen_addr_t *a, const char **file) {
+    for (int i = 0; cfg && i < cfg->tls_listen_count; i++) {
+        const tls_listen_t *const l = &cfg->tls_listen[i];
+        if (!listen_addr_same(&l->a, a)) continue;
+        *file = cfg->tls_profiles[l->profile].ca_file;
+        return *file ? l : NULL;
+    }
+    return NULL;
+}
+
+bool xfr_cert_counts(const server_config_t *cfg, const xfr_cert_t *cert) {
+    const char *file;
+    if (!cert->shown || !cert->listener) return false;
+    const tls_listen_t *const l = listener_ca(cfg, cert->listener, &file);
+    return l && (int32_t)(cert->set - l->ca_since) >= 0;
+}
+
+void tls_ca_since(server_config_t *next, const server_config_t *active, uint32_t reload) {
+    for (int i = 0; i < next->tls_listen_count; i++) {
+        tls_listen_t *const l = &next->tls_listen[i];
+        const char *file, *before = NULL;
+        if (!listener_ca(next, &l->a, &file)) continue;
+        const tls_listen_t *const was = listener_ca(active, &l->a, &before);
+        l->ca_since = was && strcmp(before, file) == 0 ? was->ca_since : reload;
+    }
+}
+
 xfr_only_listeners_t xfr_only_listeners(const server_config_t *cfg, const xfr_only_t *only) {
     xfr_only_listeners_t n = { 0, 0, 0 };
     for (int i = 0; i < cfg->listen_count; i++)
@@ -125,8 +153,10 @@ xfr_only_listeners_t xfr_only_listeners(const server_config_t *cfg, const xfr_on
     return n;
 }
 
-bool zone_transfer_acl_allows(const server_config_t *cfg, const zone_config_t *zcfg, const char *client_ip,
-                              const char *key_name, const xfr_via_t *via) {
+static const char k_unproved[] = "allow-transfer transport tls: neither a client certificate that the ca-file in force has accepted nor a TSIG with one of its keys";
+
+/* *why: only changed for a request that `transport tls` alone refuses */
+static bool transfer_flat_decide(const server_config_t *cfg, const zone_config_t *zcfg, const char *client_ip, const char *key_name, const xfr_via_t *via, const char **why) {
     if (!zcfg || !client_ip) return false;
     const zone_ext_t *x = zext(zcfg);
     if (!xfr_only_fits(&x->allow_transfer_only, via)) return false;
@@ -150,9 +180,15 @@ bool zone_transfer_acl_allows(const server_config_t *cfg, const zone_config_t *z
         allowed = acl_ok;
     else if (has_keys)
         allowed = key_ok;
-    if (allowed && !xfr_tls_proved(&x->allow_transfer_only, via, key_name, has_keys, key_ok)) allowed = false;
     if (allowed && x->db_acl_ceiling) allowed = ceiling_allows(cfg, client_ip, key_name);
-    return allowed;
+    if (!allowed || xfr_tls_proved(&x->allow_transfer_only, via, key_name, has_keys, key_ok)) return allowed;
+    *why = k_unproved;
+    return false;
+}
+
+bool zone_transfer_acl_allows(const server_config_t *cfg, const zone_config_t *zcfg, const char *client_ip, const char *key_name, const xfr_via_t *via) {
+    const char *why = NULL;
+    return transfer_flat_decide(cfg, zcfg, client_ip, key_name, via, &why);
 }
 
 /* an allow-update entry is a key name when it is no address, prefix, any or none (the list keeps both kinds) */
@@ -900,7 +936,7 @@ static bool transfer_acl_decide(const server_config_t *cfg, const zone_config_t 
     bool flat_own = (x->allow_transfer_count > 0 || x->tsig_keys_count > 0) && !x->acl.transfer;
     if (!acl_in_view_own(cfg, zcfg, view_name, AML_ACL_TRANSFER) && (x->db_acl_ceiling || flat_own)) {
         *why = x->db_acl_ceiling ? "the zone's database ACL and the acl-ceiling" : "the zone's own address and key lists";
-        return zone_transfer_acl_allows(cfg, zcfg, client_ip, key_name, via);
+        return transfer_flat_decide(cfg, zcfg, client_ip, key_name, via, why);
     }
     xfr_only_t only;
     const aml_t *l = config_transfer_acl_for(cfg, zcfg, view_name, &only);
@@ -915,7 +951,7 @@ static bool transfer_acl_decide(const server_config_t *cfg, const zone_config_t 
     if (!transfer_list_decide(x, l, &s, key_name, why)) return false;
     const bool zk = x->tsig_key != NULL;
     if (xfr_tls_proved(&only, via, key_name, zk || aml_lists_key(l), aml_key_listed(l, key_name) || (zk && key_name && tsig_key_names_equal(key_name, x->tsig_key)))) return true;
-    *why = "allow-transfer transport tls: the request has neither a client certificate nor a TSIG with one of its keys";
+    *why = k_unproved;
     return false;
 }
 
@@ -956,8 +992,8 @@ bool zone_transfer_acl_allows_in_view(const server_config_t *cfg, const zone_con
     if (!zcfg || !client_ip) return false;
     const char *why = "";
     bool ok = transfer_acl_decide(cfg, zcfg, view_name, client_ip, key_name, via, &why);
-    /* (a worker thread posts it into its ring; the key is a configured one, by name) */
-    logev_post(LOGC_XFER_OUT, 1, client_ip, 0, "transfer of '%s' (view '%s')%s: %s by %s%s%s", zcfg->domain ? zcfg->domain : "", view_name ? view_name : "",
+    /* (a worker thread posts it into its ring; the key is a configured one, by name.  Info: the address may transfer, so this is the secondary, and its certificate or key is what its operator looks for) */
+    logev_post(LOGC_XFER_OUT, why == k_unproved ? LOG_LVL_INFO : 1, client_ip, 0, "transfer of '%s' (view '%s')%s: %s by %s%s%s", zcfg->domain ? zcfg->domain : "", view_name ? view_name : "",
                via->transport == XFR_OVER_TLS ? " over TLS" : "", ok ? "allowed" : "refused", why, key_name ? ", request signed with key " : ", unsigned request", key_name ? key_name : "");
     return ok;
 }

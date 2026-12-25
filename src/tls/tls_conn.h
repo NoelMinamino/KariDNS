@@ -8,6 +8,7 @@
  *
  *   FREE --open--> HANDSHAKE (at most 10 s) --ready--> UP
  *   UP    --the client has ended its side--> DRAIN      messages that are here are still sent to the Backend, answers still go out
+ *   UP    --the ca-file of its listener has changed--> DRAIN      what the Backend has not got yet is thrown away
  *   UP, DRAIN --CLOSE--> LAST                           no more queries; what is queued goes out, 10 s in all
  *   any   --over--> GONE --its socket is closed, CLOSED is in the ring--> FREE
  * A zone transfer (XFER) comes through a channel of its own, message by message: the next one is taken when the last one has gone to the client.  A connection with a transfer is not idle; how
@@ -122,6 +123,8 @@ bool tls_front_received(tls_front_t *f, tls_conn_t *c, const uint8_t *p, size_t 
 void tls_front_end(tls_front_t *f, tls_conn_t *c, bool discard, int64_t now);
 /* The client has taken something: that much (ms) of the time that he may stand still, or be idle, has not passed; all of it, when there is no more */
 void tls_front_taken(tls_conn_t *c, int64_t ms, int64_t now);
+/* No more from this client: what it has sent and the Backend has not got yet is thrown away.  What the Backend has is still answered, and then the connection ends well */
+void tls_front_drain(tls_front_t *f, tls_conn_t *c);
 /* Reset, a TLS error, no handshake: the connection is over */
 void tls_front_fail(tls_front_t *f, tls_conn_t *c, tls_why_t why);
 

@@ -506,6 +506,7 @@ static void query(srv_t *s, const tls_query_t *q, place_t *w, uint8_t *msg, uint
   s->env.update_room = s->nupdate < UPDATES_MAX && s->cl[q->slot].nupdate < UPDATES_CONN;
   s->env.tls_version = s->slot[q->slot].version;
   s->env.tls_dot = s->slot[q->slot].flags & TLS_READY_ALPN_DOT;
+  s->env.cert = (xfr_cert_t){ .shown = s->slot[q->slot].flags & TLS_READY_CLIENT_CERT, .set = s->slot[q->slot].set, .listener = &g_tls_listen_addr[s->slot[q->slot].listener] };
   s->asks = q;
   s->taken_way = -1;
   const msg_out_t out = msg_serve(&s->env, &s->cl[q->slot].peer, st, msg, (uint16_t)len, again, &alen, &task, MSG_TLS);

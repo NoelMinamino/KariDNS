@@ -369,7 +369,20 @@ my @m = (
     ['proxy', 'a socket that was full stays full', $P, '    else if (ev[i].filter == EVFILT_WRITE) k->full = false;', ''],
     ['proxy', 'a close_notify of TLS 1.2 is like a FIN', $P, 'k->notified && SSL_version(k->ssl) == TLS1_2_VERSION', 'false'],
     ['proxy', 'a FIN in TLS 1.2 is like a close_notify', $P, 'k->notified && SSL_version', 'SSL_version'],
-    ['proxy', 'the client\'s certificate is not reported', $P, ' | (SSL_get0_peer_certificate(k->ssl) ? TLS_READY_CLIENT_CERT : 0)', ''],
+    ['proxy', 'the client\'s certificate is not reported', $P, ' | (cert ? TLS_READY_CLIENT_CERT : 0)', ''],
+    # ---- another ca-file, and the clients that were let in by the old one
+    ['unit', 'drain: what was received still goes to the Backend', $F, "  c->in_need = 0;\n  queue_drop(&f->pool, &c->in);\n  drain_done(f, c);", '  drain_done(f, c);'],
+    ['model', 'drain: what was received still goes to the Backend', $F, "  c->in_need = 0;\n  queue_drop(&f->pool, &c->in);\n  drain_done(f, c);", '  drain_done(f, c);'],
+    ['unit', 'drain: one that drains still blocks the row', $F, "  f->blocked = 0;                          /* (it may have been the first in the row) */\n", ''],
+    ['unit', 'drain: one that has nothing left does not end', $F, "  queue_drop(&f->pool, &c->in);\n  drain_done(f, c);", '  queue_drop(&f->pool, &c->in);'],
+    ['unit', 'drain: not when the client has ended its side', $F, 'if (c->state != TLS_C_UP && c->state != TLS_C_DRAIN) return;', 'if (c->state != TLS_C_UP) return;'],
+    ['proxy', 'ca-file: a change says nothing to the clients there are', $P, "    if (p->conn[i].listener == (uint32_t)l) tls_front_drain(&p->f, &p->conn[i]);", '    ;'],
+    ['proxy', 'ca-file: the clients of all listeners go', $P, "    if (p->conn[i].listener == (uint32_t)l) tls_front_drain(", '    tls_front_drain('],
+    ['proxy', 'ca-file: a handshake that began before the change counts', $P, 'if (k->ca != p->ca_no[c->listener]) tls_front_drain', 'if (0) tls_front_drain'],
+    ['proxy', 'ca-file: every reload is a change', $P, 'if (memcmp(p->ca[l], ca, CA_DIGEST) != 0) other_ca(p, l);', 'other_ca(p, l);'],
+    ['proxy', 'ca-file: none any more is no change', $P, '    memset(ca, 0, CA_DIGEST);', '    if (pem.ca) memset(ca, 0, CA_DIGEST);', "  uint8_t ca[CA_DIGEST];\n  SSL_CTX *const ctx = make_ctx(m, fds", "  uint8_t ca[CA_DIGEST];\n  memcpy(ca, p->ca[0], CA_DIGEST);\n  SSL_CTX *const ctx = make_ctx(m, fds"],
+    ['proxy', 'ca-file: what is in force is not noted', $P, '    memcpy(p->ca[l], ca, CA_DIGEST);', '    ;'],
+    ['proxy', 'ca-file: tickets', $P, 'src/tls/tls_ctx.c:  SSL_CTX_set_options(ctx, SSL_OP_NO_TICKET);', '', 'src/tls/tls_ctx.c:  return SSL_CTX_set_num_tickets(ctx, 0) == 1 ? NULL : "session tickets cannot be switched off";', '  return NULL;'],
     ['proxy', 'the ticket keys stay for ever', $P, '    if (now - p->ticket_ms >= p->c.ticket_key_ms) new_ticket_keys(p, now);', ''],
     ['proxy', 'a file that was lost on the way does not matter', $P, 'if (m->listeners != 0 && nfd != (m->has_ca ? 3 : 2)) snprintf', 'if (0) snprintf'],
     ['proxy', 'a certificate goes to every listener', $P, "    if (!(m->listeners & (1u << l))) continue;\n", ''],
@@ -451,7 +464,7 @@ sub run_one {
         open STDOUT, '>', "$d/run.log";
         open STDERR, '>&', \*STDOUT;
         chdir $d;
-        alarm 90;
+        alarm($test eq "proxy" || $test eq "model" ? 240 : 90);      # (these two take a minute, on a slow host two)
         exec 'perl', 'tests/check_tls_layout.pl' if $test eq 'lint';
         exec './t', split(/ /, $args);
         exit 127;

@@ -3,6 +3,8 @@
 # middle, one without ALPN or with TLS 1.2 (tests/run_xot_test.sh).  Needs IO::Socket::SSL.  The server's certificate is not verified.
 #
 #   xot_client.pl PORT ask    ZONE [nodot] [tls12]        one AXFR: "rcode=N ede=N records=N"
+#   xot_client.pl PORT stay   ZONE NAME FILE [PEM]        a query for NAME A, then makes FILE and waits for FILE.go, and then the AXFR on the same connection: as with ask, or "closed".  PEM: the
+#                                                         client's certificate and key
 #   xot_client.pl PORT mix    ZONE NAME T Q               T transfers of ZONE and Q queries for NAME A, all asked at once on one connection: "whole=T answers=Q early=N": N of the answers came
 #                                                         before the end of the last transfer
 #   xot_client.pl PORT many   ZONE N                      N transfers on one connection, and nothing is read before the last one is asked: "whole=N refused=N" (refused: SERVFAIL)
@@ -29,7 +31,8 @@ sub dial {
     my $tcp = IO::Socket::INET->new(Proto => 'tcp') or die "socket: $!\n";
     setsockopt $tcp, SOL_SOCKET, SO_RCVBUF, pack('l', $o{rcvbuf}) if $o{rcvbuf};
     connect($tcp, Socket::sockaddr_in($port, Socket::inet_aton('127.0.0.1'))) or do { print "connect: $!\n"; exit 1 };
-    my $s = IO::Socket::SSL->start_SSL($tcp, SSL_verify_mode => 0, ($o{nodot} ? () : (SSL_alpn_protocols => ['dot'])), SSL_version => $o{tls12} ? 'TLSv12' : 'TLSv13')
+    my $s = IO::Socket::SSL->start_SSL($tcp, SSL_verify_mode => 0, ($o{nodot} ? () : (SSL_alpn_protocols => ['dot'])), SSL_version => $o{tls12} ? 'TLSv12' : 'TLSv13',
+                                              ($o{pem} ? (SSL_use_cert => 1, SSL_cert_file => $o{pem}, SSL_key_file => $o{pem}) : ()))
         or do { print "handshake: ", IO::Socket::SSL::errstr(), "\n"; exit 1 };
     return $s;
 }
@@ -86,6 +89,20 @@ eval {
     if ($mode eq 'ask') {
         my ($zone, %o) = (shift @arg, map { $_ => 1 } @arg);
         my $s = dial(%o);
+        put($s, query(7, $zone, 252));
+        my $m = message($s) // do { print "closed\n"; exit 0 };
+        my (undef, $rc, $an, undef, $ede) = look($m);
+        print "rcode=$rc ede=$ede records=$an\n";
+    } elsif ($mode eq 'stay') {
+        my ($zone, $name, $file, $pem) = @arg;
+        my $s = dial(pem => $pem);
+        put($s, query(5, $name, 1));
+        my $a = message($s) // do { print "no answer\n"; exit 0 };
+        (look($a))[1] == 0 or die "BAD first answer\n";
+        open my $f, '>', $file or die "BAD $file: $!\n";
+        close $f;
+        alarm 0;
+        sleep 0.05 until -e "$file.go";
         put($s, query(7, $zone, 252));
         my $m = message($s) // do { print "closed\n"; exit 0 };
         my (undef, $rc, $an, undef, $ede) = look($m);

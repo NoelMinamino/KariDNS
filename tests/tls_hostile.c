@@ -12,6 +12,7 @@
  * and with the channel of a zone transfer that it has asked for (the zone lets everybody have it):
  *   xhead     a position that cannot be                       xrel      gives back a use that never was
  *   xkeep     takes everything and never gives the channel back
+ *   claims    asks for a zone that needs a client certificate, and says that the client has shown one, on a listener that asks for none: "claim: refused" in the log, or "claim: given"
  * All of them but the last lines of the list give signs of life, so that only what they do is what is found.
  */
 #include <fcntl.h>
@@ -76,22 +77,24 @@ static const uint8_t k_query[] = { 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 3, 'w', '
 static const uint8_t k_slow[] = { 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 3, 'w', 'w', 'w', 3, 'f', 'w', 'd', 4, 't', 'e', 's', 't', 0, 0, 1, 0, 1 };      /* (a forward zone) */
 
 static const uint8_t k_axfr[] = { 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 2, 'e', 'x', 4, 't', 'e', 's', 't', 0, 0, 252, 0, 1 };
+static const uint8_t k_cert_axfr[] = { 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 2, 'c', 't', 4, 't', 'e', 's', 't', 0, 0, 252, 0, 1 };
 
-/* Asks for a zone transfer in the name of the next client.  The channel and the number of its use (TLS_F_XFER.aux) */
-static uint32_t transfer(void) {
+/* Asks for a zone transfer in the name of the next client (cert: which has shown a certificate, checked with the newest files that can be).  The channel and the number of its use (TLS_F_XFER.aux); 0:
+ * another answer */
+static uint32_t transfer(bool cert) {
   static uint8_t buf[TLS_FRAME_MAX];
   const tls_open_msg_t o = opened(true);
   tls_frame_t f = { 0 };
   tls_broken_t why;
-  g_flags = TLS_READY_ALPN_DOT;
-  frame(TLS_F_READY, o.slot, o.gen, 0, 0x0304, NULL, 0);
+  g_flags = TLS_READY_ALPN_DOT | (cert ? TLS_READY_CLIENT_CERT : 0);
+  frame(TLS_F_READY, o.slot, o.gen, cert ? 0x7fffffff : 0, 0x0304, NULL, 0);
   g_flags = 0;
-  frame(TLS_F_QUERY, o.slot, o.gen, 1, 0, k_axfr, sizeof(k_axfr));
-  while (f.type != TLS_F_XFER) {
+  frame(TLS_F_QUERY, o.slot, o.gen, 1, 0, cert ? k_cert_axfr : k_axfr, sizeof(k_axfr));
+  while (f.type != TLS_F_XFER && !(cert && f.type == TLS_F_ANSWER)) {
     if (tls_ring_get(&g_a, &f, buf, &why) != 1) nap(1);
     alive();
   }
-  return f.aux;
+  return f.type == TLS_F_XFER ? f.aux : 0;
 }
 
 /* valid queries on up to 64 connections, 16 open on each */
@@ -172,13 +175,16 @@ int main(int argc, char **argv) {
     frame(TLS_F_XFER, o.slot, o.gen, 1, 0, k_query, sizeof(k_query));
     stay();
   } else if (IS("xhead") || IS("xrel") || IS("xkeep")) {
-    const uint32_t aux = transfer();
+    const uint32_t aux = transfer(false);
     tls_xmem_t *const x = &g_mem->x[aux >> 24];
     while (atomic_load(&x->end.v) == 0) nap(1);      /* (all of the small zone is there) */
     if (IS("xhead")) atomic_store(&x->head.v, 0x40000000u);
     else if (IS("xrel")) atomic_store(&x->rel.v, (aux & TLS_X_USE_MAX) + 5);
     else atomic_store(&x->head.v, atomic_load(&x->tail.v));
     (void)!write(FD_XBELL + (int)(aux >> 24), &(uint64_t){ 1 }, 8);
+    stay();
+  } else if (IS("claims")) {
+    dprintf(2, "<6>[TLS] claim: %s\n", transfer(true) ? "given" : "refused");
     stay();
   } else if (IS("scribble") || IS("counters")) {
     const bool all = IS("scribble");

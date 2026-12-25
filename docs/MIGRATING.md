@@ -67,7 +67,7 @@ Read this first: if one point is a must for you, stop here.
   - An answer is padded when the query asks for it (the Padding option), to a multiple of 468 octets (RFC 8467 §4.1); `response-padding` is ignored with a warning.
   - A client that offers ALPN without `dot` is refused (RFC 7301 §3.2); one that offers none is served.
   - The handshake has 10 s at most. Without the two options a connection may be idle for 30 s, as in BIND.
-  - `session-tickets no;` means no resumption at all.
+  - `session-tickets no;` means no resumption at all. A listener with a `ca-file` gives no tickets either: BIND does, and a client that comes back in time is accepted after its certificate has expired.
   - Refused as configuration errors: `tls ephemeral`, `http` and `proxy` in `listen-on`, `tls` on port 53 (RFC 7858 §3.1), and one address and port for plain DNS and TLS or for two `tls` statements.
   - `allow-transfer transport tls { ... }`: BIND gives the zone unsigned to the addresses in the list. Here every request over such a list is signed or comes with a client certificate (RFC 9103 §7.5), and addresses alone without a `ca-file` on the listener are a configuration error.
   - A zone transfer needs TLS 1.3 and ALPN `dot` (RFC 9103 §7.1, §7.2): else REFUSED with EDE 21. `named` gives the zone over TLS 1.2, and answers SERVFAIL without ALPN. At most 32 transfers run over TLS at the same time.

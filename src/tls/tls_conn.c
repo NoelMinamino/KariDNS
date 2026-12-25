@@ -330,6 +330,15 @@ void tls_front_taken(tls_conn_t *c, int64_t ms, int64_t now) {
   c->progress = later(c->progress, ms, now);
 }
 
+void tls_front_drain(tls_front_t *f, tls_conn_t *c) {
+  if (c->state != TLS_C_UP && c->state != TLS_C_DRAIN) return;
+  c->state = TLS_C_DRAIN;
+  f->blocked = 0;                          /* (it may have been the first in the row) */
+  c->in_need = 0;
+  queue_drop(&f->pool, &c->in);
+  drain_done(f, c);
+}
+
 void tls_front_fail(tls_front_t *f, tls_conn_t *c, tls_why_t why) {
   if (c->state != TLS_C_FREE && c->state != TLS_C_GONE) over(f, c, why, false);
 }

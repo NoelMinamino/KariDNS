@@ -336,13 +336,17 @@ static pthread_t g_th;
 
 static server_config_t *load(const char *extra) {
   static char t[4000];
-  snprintf(t, sizeof(t), "options { directory \"%s\"; send-extended-errors yes; %s };\nview \"default\" { match-clients { any; };\n"
+  snprintf(t, sizeof(t), "options { directory \"%s\"; send-extended-errors yes; listen-on { any; }; listen-on tls t { any; }; %s };\nview \"default\" { match-clients { any; };\n"
            " zone \"ms.test\" { type master; file \"%s/ms.zone\"; allow-update { any; }; };\n zone \"park.test\" { type master; file \"%s/park.zone\"; };\n"
            " zone \"xl.test\" { type master; file \"%s/xl.zone\"; allow-transfer { any; }; };\n"
+           " zone \"xc.test\" { type master; file \"%s/ms.zone\"; allow-transfer transport tls { any; }; };\n"
            " zone \"fw.test\" { type forward; forwarders { 192.0.2.53; }; };\n};\n",
-           g_dir, extra, g_dir, g_dir, g_dir);
+           g_dir, extra, g_dir, g_dir, g_dir, g_dir);
+  /* a zone for those with a client certificate; the listener of this configuration stands for the one of the test (g_tls_listen_addr) */
+  static char u[5000];
+  snprintf(u, sizeof(u), "tls t { cert-file \"c\"; key-file \"k\"; ca-file \"ca\"; };\n%s", t);
   server_config_t *const c = calloc(1, sizeof(*c));
-  if (!c || parse_named_conf_ext(t, NULL, c) != 0) DIE();
+  if (!c || parse_named_conf_ext(u, NULL, c) != 0) DIE();
   return c;
 }
 
@@ -617,6 +621,33 @@ static void test_transfers(void) {
     leave(e, f);
   }
   CHECK(atomic_load(&total[XFR_OUT_REJECTED]) == 3 && atomic_load(&g_tls_transfers) == 0);
+
+  /* `transport tls { any; }`: with a client certificate that counts under the configuration in force, asked for each request; the connections have certificate set 1 */
+  server_config_t *const cur = atomic_load(&g_config_db.active), *step[4];
+  for (uint32_t i = 0; i < 4; i++) {       /* (each is as it is before the thread sees it) */
+    step[i] = load("transfers-out 0;");
+    step[i]->database.enabled = true;
+    step[i]->tls_listen[0].ca_since = i < 3 ? i : 0;
+  }
+  g_tls_listen_addr[0] = cur->tls_listen[0].a;
+  step[3]->tls_listen[0].a.port++;         /* (the listener is not in this one) */
+  const int fc = dial();
+  tls_conn_t *const with = taken_as(0x0304, TLS_READY_ALPN_DOT | TLS_READY_CLIENT_CERT);
+  CHECK(with != NULL);
+  if (!with) return;
+  for (uint32_t since = 0; since < 4; since++) {
+    CHECK(turn_over());
+    atomic_store(&g_config_db.active, step[since]);
+    ask_zone(with, (uint16_t)(0x7018 + since), "xc.test");
+    if (since < 2) CHECK(hear(with, a, sizeof(a), 5000) > 0 && id_of(a) == 0x7018 + since && (a[3] & 15) == 0 && answers_of(a) > 100);
+    else CHECK(refusal(with, (uint16_t)(0x7018 + since), 5, "Query refused due to access control"));
+    CHECK(NONE_RUNS(5000));
+    ask_zone(c, (uint16_t)(0x7028 + since), "xc.test");
+    CHECK(refusal(c, (uint16_t)(0x7028 + since), 5, "Query refused due to access control"));
+  }
+  CHECK(turn_over());
+  atomic_store(&g_config_db.active, cur);
+  leave(with, fc);
 
   /* over transfers-out: SERVFAIL, and the channel that was looked out for it is free again (below all 32 are used) */
   server_config_t *const was = atomic_load(&g_config_db.active), *const one = load("transfers-out 1;");

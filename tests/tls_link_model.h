@@ -39,6 +39,8 @@ typedef struct {
   uint32_t nmsg, len[M_MSGS], first[M_MSGS], octets;      /* the stream: first[i] = where message i begins */
   uint32_t wrote, taken;                   /* by the client; by karidns-tls */
   bool cut;                                /* closed by the Backend, as by a timer */
+  bool stale, drained;                     /* the ca-file of its listener has changed: in its handshake; later */
+  uint32_t handed;                         /* ... and so many queries were in the ring by then */
   bool fin, fin_told, reset, edge;         /* edge: the socket has something new for karidns-tls */
   int64_t shake_at, read_at;
   uint32_t asked;                          /* queries the Backend has seen */
@@ -97,7 +99,7 @@ typedef struct {
 } model_t;
 
 static long g_x_done, g_x_cut, g_x_gone, g_x_late, g_x_none, g_x_old, g_x_slept, g_x_twice, g_x_msgs;
-static long g_m_still, g_m_conns, g_m_clean, g_m_restarts, g_m_pauses, g_m_late, g_m_lost, g_m_mem, g_m_unopened, g_m_blocked, g_m_full, g_m_cut, g_m_why[TLS_WHY_N];
+static long g_m_drained, g_m_still, g_m_conns, g_m_clean, g_m_restarts, g_m_pauses, g_m_late, g_m_lost, g_m_mem, g_m_unopened, g_m_blocked, g_m_full, g_m_cut, g_m_why[TLS_WHY_N];
 
 static uint32_t m_rand(model_t *m, uint32_t n) {      /* 0 .. n - 1 */
   m->rng ^= m->rng << 13;
@@ -230,7 +232,11 @@ static void m_client_over(model_t *m, m_client_t *c, const tls_conn_t *k) {
   }
   MUST(!k->clean || complete || c->end == M_END_NOW12);
   if (why == TLS_WHY_CUT) MUST(c->xcut);
-  if (why == TLS_WHY_CLIENT && c->end != M_END_NOW12) {
+  if (why == TLS_WHY_CLIENT && c->drained) {
+    MUST(k->next_qid == c->handed && ended == c->handed && k->clean);
+    MUST(all == (there == 0));
+    g_m_drained++;
+  } else if (why == TLS_WHY_CLIENT && c->end != M_END_NOW12) {
     /* in order: every message that was here has its end, and every answer has gone out (the last ones may still be on their way) */
     MUST(ended == whole && c->taken == c->octets && k->clean);
     if (all) MUST(there == 0);
@@ -241,7 +247,7 @@ static void m_client_over(model_t *m, m_client_t *c, const tls_conn_t *k) {
   if (why == TLS_WHY_MEMORY) MUST(m->small_pool);
   if (why == TLS_WHY_HANDSHAKE_TIME) MUST(c->end == M_NO_HANDSHAKE || m->odd);
   if (why == TLS_WHY_ASKED) MUST(c->bad >= 0 || m->lose || c->cut);
-  if (!m->odd && !m->lose && !c->cut && !c->xcut && !m->small_pool && !m->closing && c->bad < 0 && c->reads == M_READS) {
+  if (!m->odd && !m->lose && !c->cut && !c->drained && !c->xcut && !m->small_pool && !m->closing && c->bad < 0 && c->reads == M_READS) {
     /* nothing out of the ordinary: each client gets where it wants */
     if (c->end <= M_END_NOW12) MUST(why == TLS_WHY_CLIENT);
     if (c->end == M_END_NEVER) MUST(why == TLS_WHY_IDLE && all);
@@ -296,6 +302,15 @@ static void m_serve(model_t *m, tls_conn_t *k) {
   }
 }
 
+/* No more from this client */
+static void m_drain(const model_t *m, m_client_t *c, tls_conn_t *k) {
+  if (k->state == TLS_C_HANDSHAKE) c->stale = true;
+  if (k->state != TLS_C_UP && k->state != TLS_C_DRAIN) return;
+  if (!c->drained) c->handed = k->next_qid;
+  c->drained = true;
+  tls_front_drain(&m->w->f, k);
+}
+
 /* The threads that karidns-tls wants to be rung */
 static void m_ring(model_t *m) {
   const uint32_t r = tls_front_rings(&m->w->f);
@@ -326,6 +341,7 @@ static void m_front_turn(model_t *m, bool asked) {
     if (k->state == TLS_C_HANDSHAKE && c->end != M_NO_HANDSHAKE && m->now >= c->shake_at) {
       if (c->end == M_BAD_HANDSHAKE) tls_front_fail(f, k, TLS_WHY_HANDSHAKE);
       else tls_front_ready(f, k, c->id % 2 ? 0x0303 : 0x0304, (uint8_t)(c->id % 4), c->id * 7, m->now);
+      if (c->stale) m_drain(m, c, k);
       c->edge = true;
     }
     if (c->edge && k->state != TLS_C_HANDSHAKE) {
@@ -716,6 +732,12 @@ static void m_run(uint64_t seed) {
       }
       if (m->link) m_restart(m);
     }
+    if (!calm && m->link && m->now >= m->f_until && !m_rand(m, 200)) {      /* a reload has changed the ca-file of a listener */
+      const uint32_t l = m_rand(m, 4);
+      for (int i = 0; i < M_CONNS; i++)
+        if (m->cl[i].front_has && m->w->conn[i].gen == m->cl[i].gen && m->w->conn[i].listener == l) m_drain(m, &m->cl[i], &m->w->conn[i]);
+      m->f_sleeps = false;                 /* (it was awake for it) */
+    }
     m_step(m);
   }
   /* no new clients; those that are there become quick; everything ends */
@@ -747,11 +769,11 @@ static void test_model(unsigned long runs, uint64_t seed) {
          g_m_restarts, g_m_pauses, g_m_late, g_m_lost, g_m_mem, g_m_unopened, g_m_blocked, g_m_full, g_m_cut);
   printf("  transfers: %ld complete, %ld given up, %ld whose client or link had gone (%ld ended after their link), %ld gone before XFER, %ld without a channel, %ld beside another one of the client; %ld messages read, %ld sleeps\n",
          g_x_done, g_x_cut, g_x_gone, g_x_old, g_x_late, g_x_none, g_x_twice, g_x_msgs, g_x_slept);
-  printf("  given up for want of a sign of life: %ld\n  ends:", g_m_still);
+  printf("  another ca-file: %ld; given up for want of a sign of life: %ld\n  ends:", g_m_drained, g_m_still);
   for (int i = 1; i < TLS_WHY_N; i++) printf(" %d: %ld", i, g_m_why[i]);
   printf("\n");
   /* the model has to come to all these places, or it shows nothing */
-  if (runs >= 300) CHECK(g_m_still && g_m_clean && g_m_restarts && g_m_pauses && g_m_late && g_m_lost && g_m_mem && g_m_unopened && g_m_blocked && g_m_full && g_m_cut && g_m_why[TLS_WHY_IDLE] && g_m_why[TLS_WHY_ASKED] &&
+  if (runs >= 300) CHECK(g_m_drained && g_m_still && g_m_clean && g_m_restarts && g_m_pauses && g_m_late && g_m_lost && g_m_mem && g_m_unopened && g_m_blocked && g_m_full && g_m_cut && g_m_why[TLS_WHY_IDLE] && g_m_why[TLS_WHY_ASKED] &&
                          g_m_why[TLS_WHY_HANDSHAKE] && g_m_why[TLS_WHY_HANDSHAKE_TIME] && g_m_why[TLS_WHY_LOST] && g_m_why[TLS_WHY_STALLED] && g_m_why[TLS_WHY_MEMORY] && g_m_why[TLS_WHY_NOT_TAKEN] && g_m_why[TLS_WHY_CUT] &&
                          g_x_done && g_x_cut && g_x_gone && g_x_old && g_x_late && g_x_none && g_x_twice && g_x_msgs && g_x_slept);
 }

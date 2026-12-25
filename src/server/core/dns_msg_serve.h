@@ -85,7 +85,8 @@ typedef struct {
   bool update_room;                  /* DNS over TLS: an UPDATE that has passed the checks can wait for its turn */
   _Atomic uint64_t *updates_refused; /* DNS over TLS: counts those that could not */
   uint16_t tls_version;              /* DNS over TLS: of the connection, 0x0303 or 0x0304 */
-  bool tls_dot;                      /* ... and whether its client has said ALPN "dot" */
+  bool tls_dot;                      /* ... whether its client has said ALPN "dot", */
+  xfr_cert_t cert;                   /* and its certificate */
   bool (*xfr_channel)(void *arg, xfr_out_t *out);      /* DNS over TLS: a way for a transfer (out->ops, out->ch); false: all g_tls_channels are in use.  When the transfer is not started after all (any
                                       * other end than MSG_XFER) the caller of msg_serve() has it back */
   void *xfr_arg;
@@ -316,7 +317,8 @@ static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t
     if (zcfg && !q_bad && edns_err == EDNS_REQ_OK && !badvers && !tsig_bad) {
       /* allow-transfer のアドレスと鍵 (鍵名は DNS 名として比較 D-03)、zone の tsig-key、transfer-acl-match、
        * DB ゾーンの acl-ceiling は zone_transfer_acl_allows() が見る (dns_tsig_acl.c) */
-      const xfr_via_t via = { .transport = is_tls ? XFR_OVER_TLS : XFR_OVER_TCP, .port = xfr_local_port(cfg, peer->has_server_addr ? &peer->server_addr : NULL, false) };
+      const xfr_via_t via = { .transport = is_tls ? XFR_OVER_TLS : XFR_OVER_TCP, .port = xfr_local_port(cfg, peer->has_server_addr ? &peer->server_addr : NULL, false),
+                              .client_cert = is_tls && xfr_cert_counts(cfg, &env->cert) };
       allowed = zone_transfer_acl_allows_in_view(cfg, zcfg, xfr_view ? xfr_view->name : NULL, peer->client_ip,
                                                  matched_key ? matched_key->name : NULL, &via);
     }
@@ -365,6 +367,7 @@ static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t
         .msg = msg, .msg_len = msg_len, .key = matched_key, .req_mac = tsig_mac, .req_mac_len = tsig_mac_len,
         .entry = entry, .elem = entry ? NULL : xfr_el, .await = db_ingest_xfr_await, .store_zone = of_store ? zref_name(&xfr_zr) : NULL, .await_zone = db_ingest_xfr_await_zone,
         .view_name = entry ? NULL : xfr_zr.hview ? xfr_zr.hview : xfr_view->name, .acl_view = xfr_view->name, .recheck_acl = !entry && xfr_recheck,
+        .cert = is_tls ? env->cert : (xfr_cert_t){ 0 },
         .limit = out_limit, .idle_out_secs = out_eff.xfer_idle_out, .time_out_secs = out_eff.xfer_time_out, .snap = snap,
       };
       const bool way = !is_tls || env->xfr_channel(env->xfr_arg, &xr.out);

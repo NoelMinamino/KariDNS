@@ -332,8 +332,8 @@ has a \fBca\-file\fR (RFC 9103 \[u00A7]7.5). Warnings: no listener has that port
 and transport (nobody could transfer); its listeners take TLS 1.2 only (a
 transfer needs TLS 1.3, RFC 9103 \[u00A7]7.2); addresses beside the keys of a
 \fBtransport tls\fR list, which BIND lets transfer unsigned and \fBkaridns\fR
-does not. A note: a key and no address, so that the key can be used from
-everywhere.
+does not. Notes: a key and no address, so that the key can be used from
+everywhere; no key, so that a client certificate alone is enough.
 .IP \(bu 2
 \fBWarnings when a list means something else since the first-match evaluation\fR
 (karidns(8) "Address match lists"): for a zone that writes its own
@@ -1614,6 +1614,12 @@ OpenSSL takes
 \fIMeaning:\fR the certificate of a tls statement has expired or is not valid
 yet
 .TP 8
+\fBconf.tls.tickets\fR
+\fISeverity:\fR note
+.br
+\fIMeaning:\fR session-tickets yes in a tls statement with a ca-file: a listener
+gives no tickets then
+.TP 8
 \fBconf.tls.clients\fR
 \fISeverity:\fR warning
 .br
@@ -1798,6 +1804,12 @@ address may ask with it
 .br
 \fIMeaning:\fR no listener has the port and the transport of an allow-transfer:
 nobody can transfer
+.TP 8
+\fBconf.acl.transfer\-tls\-cert\fR
+\fISeverity:\fR note
+.br
+\fIMeaning:\fR allow-transfer transport tls names no key: a client certificate
+alone lets the client transfer
 .TP 8
 \fBconf.acl.transfer\-tls12\fR
 \fISeverity:\fR warning

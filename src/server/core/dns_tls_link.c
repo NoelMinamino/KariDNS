@@ -14,6 +14,7 @@
 #include "dns_utils.h"
 
 int g_tls_listen_fd[KARIDNS_TLS_LISTEN_MAX] = { [0 ... KARIDNS_TLS_LISTEN_MAX - 1] = -1 };
+listen_addr_t g_tls_listen_addr[KARIDNS_TLS_LISTEN_MAX];
 int g_tls_ctl_fd = -1, g_tls_req_fd = -1;
 uint32_t g_tls_max_clients;
 tls_shm_t *g_tls_shm;
@@ -166,10 +167,17 @@ bool tls_pass_socket(int chan, const tls_open_msg_t *m, int fd) {
 
 static uint32_t g_reload_seq;              /* (the control thread's) */
 
-void tls_reload_request(void) {
-  if (g_tls_req_fd < 0) return;
+uint32_t tls_reload_request(void) {
+  if (g_tls_req_fd < 0) return 0;
   if (++g_reload_seq == 0) g_reload_seq = 1;
-  request(TLS_REQ_RELOAD, g_reload_seq, 0);            /* (full: requests wait there already; the last number is lost, not the reload) */
+  request(TLS_REQ_RELOAD, g_reload_seq, 0);            /* (full: tls_reload_again()) */
+  return g_reload_seq;
+}
+
+static bool reload_answered(void) { return (int32_t)(atomic_load_explicit(&g_tls_shm->set_seq, memory_order_acquire) - g_reload_seq) >= 0; }
+
+void tls_reload_again(void) {
+  if (g_tls_req_fd >= 0 && g_tls_shm && !reload_answered()) request(TLS_REQ_RELOAD, g_reload_seq, 0);
 }
 
 int tls_reload_wait(int ms) {
@@ -177,7 +185,7 @@ int tls_reload_wait(int ms) {
   const int64_t end = dns_mono_ms() + ms;
   static const struct timespec nap = { 0, 5000000 };
   for (;;) {
-    if ((int32_t)(atomic_load_explicit(&g_tls_shm->set_seq, memory_order_acquire) - g_reload_seq) >= 0) return (int)(atomic_load_explicit(&g_tls_shm->set_refused, memory_order_relaxed) & 0xff);
+    if (reload_answered()) return (int)(atomic_load_explicit(&g_tls_shm->set_refused, memory_order_relaxed) & 0xff);
     if (dns_mono_ms() >= end) return -1;
     if (atomic_load_explicit(&g_tls_shm->pid, memory_order_relaxed) == 0) return -2;
     nanosleep(&nap, NULL);

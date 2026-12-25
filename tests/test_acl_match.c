@@ -734,6 +734,54 @@ static void test_transfer_port_transport(void) {
     }
 }
 
+/* A client certificate counts by the configuration in force: the listener that the connection came by, its ca-file, and the reload that this ca-file is from */
+#define T(name, ca) "tls " name " { cert-file \"c\"; key-file \"k\"; " ca " }; "
+#define L(port, name) "listen-on port " port " tls " name " { any; }; "
+static void test_client_cert(void) {
+    printf("[TEST] client certificates: which one counts after which reloads\n");
+    /* the listeners: 853, 854; a reload each; and what ca_since is then for both (-1: no such listener) */
+    static const struct { const char *text; int64_t since[2]; } step[] = {
+        { T("a", "ca-file \"x\";") T("b", "") "options { " L("853", "a") L("854", "b") "};", { 0, 0 } },
+        { T("a", "ca-file \"x\";") T("b", "") "options { " L("854", "b") L("853", "a") "};", { 0, 0 } },      /* 1: nothing new */
+        { T("a", "ca-file \"x\";") T("b", "") "options { " L("853", "a") L("854", "a") "};", { 0, 2 } },      /* 2: 854 has one now */
+        { T("c", "ca-file \"x\";") T("b", "") "options { " L("853", "c") L("854", "c") "};", { 0, 2 } },      /* 3: another statement with the same file */
+        { T("a", "ca-file \"x\";") T("b", "ca-file \"y\";") "options { " L("853", "b") L("854", "a") "};", { 4, 2 } },      /* 4: another file */
+        { T("a", "ca-file \"x\";") T("b", "") "options { " L("853", "b") "};", { 0, -1 } },                /* 5: none any more; no listener any more */
+        { T("a", "ca-file \"x\";") T("b", "ca-file \"y\";") "options { " L("853", "b") L("854", "a") "};", { 6, 6 } },      /* 6: as in 4, and yet new */
+    };
+    static const bool has_ca[][2] = { { true, false }, { true, false }, { true, true }, { true, true }, { true, true }, { false, false }, { true, true } };
+    const listen_addr_t at[2] = { { .family = AF_INET, .port = 853 }, { .family = AF_INET, .port = 854 } }, other = { .family = AF_INET6, .port = 853 };
+    server_config_t cfg[2];
+    for (uint32_t n = 0; n < sizeof(step) / sizeof(step[0]); n++) {
+        server_config_t *const c = &cfg[n % 2], *const was = n ? &cfg[(n + 1) % 2] : NULL;
+        if (!parse_cfg(step[n].text, c)) {
+            CHECK(!"the step parses");
+            return;
+        }
+        if (n > 0) tls_ca_since(c, was, n);
+        for (int l = 0; l < 2; l++) {
+            int64_t since = -1;
+            for (int i = 0; i < c->tls_listen_count; i++)
+                if (listen_addr_same(&c->tls_listen[i].a, &at[l])) since = c->tls_listen[i].ca_since;
+            if (since != step[n].since[l]) printf("  reload %u, listener %d: %lld\n", n, l, (long long)since);
+            CHECK(since == step[n].since[l]);
+            for (uint32_t set = 0; set < 9; set++) {
+                const bool counts = has_ca[n][l] && (int64_t)set >= step[n].since[l];
+                CHECK(xfr_cert_counts(c, &(xfr_cert_t){ true, set, &at[l] }) == counts && !xfr_cert_counts(c, &(xfr_cert_t){ false, set, &at[l] }));
+            }
+        }
+        CHECK(!xfr_cert_counts(c, &(xfr_cert_t){ true, 9, &other }) && !xfr_cert_counts(c, &(xfr_cert_t){ true, 9, NULL }) && !xfr_cert_counts(NULL, &(xfr_cert_t){ true, 9, &at[0] }));
+        if (was) free_server_config_fields(was);
+    }
+    /* the number goes on behind 2^32 */
+    server_config_t *const c = &cfg[(sizeof(step) / sizeof(step[0]) - 1) % 2];
+    for (int i = 0; i < c->tls_listen_count; i++) c->tls_listen[i].ca_since = 0xfffffffeu;
+    CHECK(xfr_cert_counts(c, &(xfr_cert_t){ true, 1, &at[0] }) && !xfr_cert_counts(c, &(xfr_cert_t){ true, 0xfffffffdu, &at[0] }));
+    free_server_config_fields(c);
+}
+#undef T
+#undef L
+
 #define ZONE(st) "zone \"z.test\" { type master; file \"z\"; " st " };"
 static void test_transfer_front_errors(void) {
     printf("[TEST] allow-transfer port and transport: errors, listeners\n");
@@ -816,6 +864,7 @@ int main(void) {
     test_text_paths_agree();
     test_no_address_text();
     test_transfer_port_transport();
+    test_client_cert();
     test_transfer_front_errors();
     printf("[*] %d checks, %d failed\n", g_checks, g_failed);
     if (g_failed) {
