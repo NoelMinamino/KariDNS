@@ -172,6 +172,14 @@ static char *zone_abs(const char *z) {
     return r;
 }
 
+/* the same in the form in which the zone parser gives the owners (dns_name_normalize()): the engine and the verifier look for the apex by its text */
+static char *zone_norm(const char *z) {
+    char *a = zone_abs(z), n[DNS_NAME_TEXT_SIZE];
+    if (dns_name_normalize(a, n, sizeof(n)) == (size_t)-1) return a;       /* (no name: the caller says it) */
+    free(a);
+    return zone_abs(n);
+}
+
 static int parse_alg(const char *s) {
     char *e;
     long v = strtol(s, &e, 10);
@@ -1420,9 +1428,9 @@ static int cmd_dsfromkey(int argc, char **argv) {
         char path[2048];
         const char *src = file;
         if (usekeyset) {
-            char fn[512];
-            snprintf(fn, sizeof(fn), "keyset-%s", zone);
-            for (char *p = fn + 7; *p; p++) *p = (char)tolower((unsigned char)*p);
+            char zf[NAME_FILE_MAX], fn[NAME_FILE_MAX + 8];
+            if (!name_file_text(zone, zf, sizeof(zf))) die("could not initialize name %s", namestr);
+            snprintf(fn, sizeof(fn), "keyset-%s", zf);
             if (dir) snprintf(path, sizeof(path), "%s%s%s", dir, dir[strlen(dir) - 1] == '/' ? "" : "/", fn);
             else snprintf(path, sizeof(path), "%s", fn);
             src = path;
@@ -1683,7 +1691,7 @@ static void kf_free(keyfiles_t *k) {
 static uint32_t g_now;                      /* the clock, for the timing metadata of key files */
 static int g_kdfd = -1;                     /* the key directory (-K) */
 static const char *g_zone;                  /* the zone name, as -o gives it with the final dot */
-static char g_keyzone[NAME_FILE_MAX];       /* the zone name of the key file names (name_file_text()) */
+static char g_keyzone[NAME_FILE_MAX];       /* the zone name in the names of its files (name_file_text()) */
 static dns_dnssec_key_t g_dirpk[ZS_MAX_KEYS];   /* the keys keyload_dir() found */
 static size_t g_ndirpk;
 static zs_key_t g_keys[ZS_MAX_KEYS];
@@ -2152,7 +2160,7 @@ static struct {
     int fd[2];                          /* the open temporary files: [0] dsset, [1] keyset (-1: none) */
     FILE *fp[2];                        /* the same as streams (made before the sandbox: fdopen() needs fcntl) */
     char tmp[2][64];
-    char final[2][300];
+    char final[2][NAME_FILE_MAX + 8];
     int dirfd;
     bool pending[2];
     uint8_t keys[ZS_MAX_KEYS * 4][DNSSEC_DNSKEY_RDATA_MAX];
@@ -2403,11 +2411,11 @@ static void info_line(void *ud, const char *msg) {
 
 /* the DS file -g reads: dsset-<child> of the DS directory, else keyset-<child> (BIND loadds(); the TTL is set by the engine) */
 static char *ds_file_name(const char *prefix, const char *child) {
-    size_t n = strlen(prefix) + strlen(child) + 1;
-    char *r = malloc(n);
+    char cf[NAME_FILE_MAX];
+    char *r = malloc(strlen(prefix) + sizeof(cf));
     if (!r) die("out of memory");
-    snprintf(r, n, "%s%s", prefix, child);
-    for (char *p = r + strlen(prefix); *p; p++) *p = (char)tolower((unsigned char)*p);          /* dns_name_tofilenametext() */
+    if (!name_file_text(child, cf, sizeof(cf))) die("%s is no zone name", child);
+    sprintf(r, "%s%s", prefix, cf);
     return r;
 }
 
@@ -2668,7 +2676,7 @@ static int cmd_sign(int argc, char **argv) {
     if (nsec3 && iterations > 0) warnf("NSEC3 iterations %lu: RFC 9276 section 3.1 says 0 MUST be used", iterations);
     if (nsec3 && salt_len > 0) warnf("an NSEC3 salt: RFC 9276 section 3.1 says a salt SHOULD NOT be used");
     if (nsec3 && optout) warnf("opt-out: RFC 9276 recommends it only for very large, sparsely signed zones");
-    char *zone = zone_abs(origin);
+    char *zone = zone_norm(origin);
     g_zone = zone;
     if (!name_file_text(zone, g_keyzone, sizeof(g_keyzone))) die("failed converting name '%s' to dns format", origin);
     process_init();
@@ -2709,10 +2717,7 @@ static int cmd_sign(int argc, char **argv) {
         g_ds.zone = zone;
         g_ds.dirfd = g_dsfd;
         for (int f = 0; f < (opt_C ? 2 : 1) && g_dsfd >= 0; f++) {
-            char fn[300];
-            snprintf(fn, sizeof(fn), "%s%s", f == 0 ? "dsset-" : "keyset-", zone);
-            for (char *p = fn + 6 - (f == 0 ? 0 : -1); *p; p++) *p = (char)tolower((unsigned char)*p);
-            snprintf(g_ds.final[f], sizeof(g_ds.final[f]), "%s", fn);
+            snprintf(g_ds.final[f], sizeof(g_ds.final[f]), "%s%s", f == 0 ? "dsset-" : "keyset-", g_keyzone);
             for (int tries = 0; tries < 16 && g_ds.fd[f] < 0; tries++) {
                 uint8_t rb[4] = { 0 };
                 (void)RAND_bytes(rb, sizeof(rb));
@@ -3010,7 +3015,7 @@ static int cmd_verify(int argc, char **argv) {
     fbase = fbase ? fbase + 1 : file;
     const char *origin = origin_arg ? origin_arg : fbase;
     if (!have_now) now = (uint32_t)time(NULL);
-    char *zone = zone_abs(origin);
+    char *zone = zone_norm(origin);
     process_init();
     size_t len = 0;
     char *text = read_path_all(file, SZ_FILE_MAX, &len);

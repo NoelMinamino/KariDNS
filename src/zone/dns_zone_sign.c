@@ -171,6 +171,7 @@ typedef struct zs_ctx {
     const zs_params_t *p;
     const zone_arena_t *arena;
     const char *domain;
+    char apex_rec[DNS_NAME_TEXT_SIZE];   /* the apex as the owners of the records are written (dns_name_normalize()): domain has the escapes of BIND's text */
     uint8_t apex[256];
     size_t apex_len;
     char domain_abs[ZD_NAME_TEXT_MAX];
@@ -777,7 +778,7 @@ static void job_release(zs_job_t *j) {
 /* the zone                                                                                                        */
 /* ------------------------------------------------------------------------------------------------------------- */
 
-static bool is_apex_name(const zs_ctx_t *c, const dns_record_t *r) { return domain_names_match_ci(r->name, c->domain); }
+static bool is_apex_name(const zs_ctx_t *c, const dns_record_t *r) { return domain_names_match_ci(r->name, c->apex_rec); }
 
 static size_t rec_index(const zs_ctx_t *c, const dns_record_t *r) {
     if (r >= c->arena->records && r < c->arena->records + c->arena->count) return (size_t)(r - c->arena->records);
@@ -1858,6 +1859,7 @@ static bool prepare_names(zs_ctx_t *c) {
         return false;
     }
     c->domain = c->domain_abs;
+    if (dns_name_normalize(c->domain, c->apex_rec, sizeof(c->apex_rec)) == (size_t)-1) { emsg(c->err, c->errlen, "the zone name is not a domain name"); return false; }
     return true;
 }
 
