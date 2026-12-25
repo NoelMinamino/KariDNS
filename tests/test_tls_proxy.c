@@ -1498,7 +1498,10 @@ static unsigned hear_transfer(SSL *s, uint16_t first, unsigned n, unsigned *othe
 
 /* So many transfers have had their end, and no channel is in use any more */
 static bool channels_free(rig_t *r, unsigned uses) {
-  return WAIT_FOR(atomic_load(&r->xended[0]) + atomic_load(&r->xended[1]) == uses, 10000);
+  bool back = WAIT_FOR(atomic_load(&r->xended[0]) + atomic_load(&r->xended[1]) == uses, 10000);
+  /* (the use that has said its last word is the one that was given back) */
+  for (int i = 0; i < (int)TLS_XFER_CHANNELS; i++) back = back && WAIT_FOR((uint32_t)(atomic_load(&r->mem->x[i].end.v) >> 40) == atomic_load(&r->mem->x[i].rel.v), 10000);
+  return back;
 }
 
 /* Zone transfers: each through its channel, from a thread that waits for room and for the end */
@@ -1612,8 +1615,6 @@ static void test_transfers(void) {
   atomic_store(&g_tls_test_later_ms, 0);
 }
 
-/* A Backend that has been taken over names a channel.  What it puts there costs karidns-tls no time: it is taken, breaks the link, or is nothing to do (a state that is called work and that nobody
- * takes would keep it awake for ever).  No transfer of a channel lasts longer than its connection */
 /* What a transfer has written is an answer like any other: its thread has ended, and nobody but the time limits of the connection waits for the client.  All of the zone is in the kernel here */
 static void test_transfer_end(void) {
   rig_t *const r = rig_ready();
@@ -1622,27 +1623,23 @@ static void test_transfer_end(void) {
   atomic_store(&r->xmsgs, 5);
   atomic_store(&r->xsize, 12000);
   unsigned n = 0;
-  /* a client that stands still for 50 s, and one that takes 670 octets a second (90 s): everything arrives.  When it has said that it will ask no more there is no idle time before the 30 s: 25 s, and
-   * 1,000 octets a second; and the end is in order */
-  for (unsigned k = 0; k < 4; k++) {
+  /* a client that stands still for 50 s, or for 25 s when it has said that it will ask no more (there is no idle time before the 30 s then): everything arrives, and the end is in order.  One that is slow:
+   * test_tail() */
+  for (unsigned k = 0; k < 2; k++) {
     SSL *const s = tls_dial_small(r);
     const unsigned from = port_of(s);
     atomic_store(&r->mode, XFER);
-    CHECK(ask(s, 1000, 40) && (!(k & 1) || SSL_shutdown(s) == 0) && WAIT_FOR(stuck(r, from), 10000));
+    CHECK(ask(s, 1000, 40) && (k == 0 || SSL_shutdown(s) == 0) && WAIT_FOR(stuck(r, from), 10000));
     n++;
     CHECK(channels_free(r, n) && atomic_load(whole) == n && WAIT_FOR(atomic_load(&r->mem->x[0].rel.v) == n, 5000));      /* (it has read nothing) */
     CHECK(sleeps(r, "the end of a transfer that is not read"));
     uint8_t some[4000];
-    if (k < 2) {
-      atomic_fetch_add(&g_tls_test_later_ms, k ? 25000 : 50000);
-      usleep(1300000);
-    }
+    atomic_fetch_add(&g_tls_test_later_ms, k ? 25000 : 50000);
+    usleep(1300000);                       /* (a look at the deadlines) */
     for (size_t i = 0; i < all; i += sizeof(some)) {
-      if (k >= 2) atomic_fetch_add(&g_tls_test_later_ms, k == 2 ? 6000 : 4000);
-      if (k >= 2) usleep(250000);          /* (two looks at the deadlines) */
       CHECK(read_all(s, some, all - i < sizeof(some) ? all - i : sizeof(some)));
     }
-    if (k & 1) CHECK(ends_well(s));
+    if (k) CHECK(ends_well(s));
     hangup(s);
   }
   CHECK(atomic_load(&why[TLS_WHY_STALLED]) == 0 && atomic_load(cut) == 0);
@@ -1690,6 +1687,8 @@ static void test_transfer_end(void) {
   atomic_store(&g_tls_test_later_ms, 0);
 }
 
+/* A Backend that has been taken over names a channel.  What it puts there costs karidns-tls no time: it is taken, breaks the link, or is nothing to do (a state that is called work and that nobody
+ * takes would keep it awake for ever).  No transfer of a channel lasts longer than its connection */
 static void test_hostile_channel(void) {
   static const char *const name[] = { "a channel with nothing in it", "messages for a client that does not read", "an end mark that says that the transfer runs", "the end mark of another use",
                                       "a position that cannot be", "octets that are no frame", "the same channel twice", "an end mark with another position", "an end mark of no kind", "a frame of another use" };
