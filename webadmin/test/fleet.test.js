@@ -745,6 +745,40 @@ test('the sign-in with TOTP: a code once, none that could be used before the ser
   }
 });
 
+test('require-totp made stricter by SIGHUP ends the sessions that gave no code, their live views too; those that gave one go on', async () => {
+  for (const mode of ['global', 'all']) {
+    let t = 1_800_000_000_000;
+    const d = await start({ now: () => t });
+    try {
+      d.app.fleet.secondMs = 2;
+      const set = (v) => d.app.setConfig({ ...d.config, settings: { ...d.config.settings, 'require-totp': v } });
+      t += 60000;
+      const op = await createOperator(d.sealer, 'bob', { ...d.config.settings, 'require-totp': mode });
+      const secret = base32Decode(/secret=([A-Z2-7]+)/.exec(op.uri)[1]);
+      const bob = await d.login({ totp: hotp(secret, totpStep(t / 1000)) }, op);
+      const { sealed } = (await d.as('POST', '/fleet/seal', { servers: [server('a')] })).body;
+      const open = async (s) => events(await d.raw('POST', '/fleet/stream', { body: { sealed, interval: 5 }, cookie: s.cookie, csrf: s.csrf }));
+      const [without, passed] = [await open(d.s), await open(bob)];
+      await until(() => without.got.length > 0 && passed.got.length > 0);
+      set(mode);
+      await until(() => without.got.at(-1)[0] === 'end');
+      assert.deepEqual(without.got.at(-1), ['end', { code: 'unauthenticated' }]);
+      is(await d.as('GET', '/auth/me'), 401, 'unauthenticated');
+      const n = passed.got.length;
+      await until(() => passed.got.length > n + 2);
+      assert.ok(passed.got.every(([e]) => e === 'status'));
+      assert.equal((await d.request('GET', '/auth/me', { cookie: bob.cookie })).status, 200);
+      // a session that was refused does not come back; a new sign-in is judged by the setting of now
+      is(await d.login(), 403, 'totp-required');
+      set('none');
+      is(await d.as('GET', '/auth/me'), 401, 'unauthenticated');
+      assert.equal((await d.login()).status, 200);
+    } finally {
+      await d.close();
+    }
+  }
+});
+
 test('the pace of one operator and of its codes; the number of sessions; idle and absolute time', async () => {
   let t = 1_800_000_000_000;
   const d = await start({ settings: { 'session-idle': '10m', 'session-max': '30m' }, now: () => t });
