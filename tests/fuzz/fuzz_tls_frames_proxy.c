@@ -262,13 +262,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                 tls_front_drain(&f, c);
                 must(c->state != TLS_C_UP && (c->state != TLS_C_DRAIN || (c->in.octets == 0 && !tls_front_reads(c))));
                 break;
-            case 25: {                     /* how much the client's kernel has */
-                const uint32_t on_way = NEXT * 64u;
-                must(!tls_front_awaits(&f, c) || c->nended > 0);
-                tls_front_on_way(&f, c, on_way, now);
-                must(on_way || !tls_front_awaits(&f, c));
-                break;
-            }
             case 22: case 23: {
                 const bool work = tls_front_work(&f), any = tls_ring_any(&f.a) || f.send.head != NULL;
                 const int r = tls_front_transfers(&f, g_buf, now);
@@ -287,7 +280,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         check(&f);
         for (uint32_t k = 0; k < TLS_XFER_CHANNELS; k++) {      /* (what is given back is the use that ran here, or the one of an XFER that was read just now) */
             const uint32_t r = atomic_load(&g_mem->x[k].rel.v);
-            must(r == rel[k] || (r & ~TLS_X_CUT) == use[k] || (op & 31) == 15 || (op & 31) > 25);
+            must(r == rel[k] || r == use[k] || (op & 31) == 15 || (op & 31) > 24);
         }
         if (was != TLS_OK) must(f.broken == was && f.q.pos == tail);
         if (honest_head) read_queries(&f, &q, seen);

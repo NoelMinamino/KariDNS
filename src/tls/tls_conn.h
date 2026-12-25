@@ -12,8 +12,8 @@
  *   UP, DRAIN --CLOSE--> LAST                           no more queries; what is queued goes out, 10 s in all
  *   any   --over--> GONE --its socket is closed, CLOSED is in the ring--> FREE
  * A zone transfer (XFER) comes through a channel of its own, message by message: the next one is taken when the last one has gone to the client.  A connection with a transfer is not idle; how
- * long its client may keep it waiting the Backend decides, whose thread waits for room.  It is over when the client's kernel has the last octet of it (tls_front_on_way()): until then the client can
- * lose the end, and the log must not say that the zone was transferred.  Every channel that XFER has named is given back once, at the latest with the end of its connection.
+ * long its client may keep it waiting the Backend decides, whose thread waits for room.  When its last message is taken the channel goes back, and what is on
+ * its way is an answer like any other: a client can ask for his next zone only when he has this one, so he never holds more channels than he has transfers open.  Every channel that XFER has named is given back once, at the latest with the end of its connection.
  * Every opening gets exactly one CLOSED, whatever goes wrong; it waits for room in the ring, and the place is not given away before.
  *
  * What the Backend sends is hostile as well (an attacker there must not get the TLS keys): everything is checked, and tls_front_answers() says when the link is broken.
@@ -26,10 +26,8 @@
 #include "tls_ring.h"
 
 #define TLS_STALL_MS 30000                 /* octets wait for the client, and it takes none */
-/* With a transfer the thread has the limits (max-transfer-idle-out: an hour), and its place in transfers-out bounds how many of them there are.  From its last message on it has no place there, and
- * a single answer (an error, "up to date") not even a thread: then a client that takes nothing has TLS_STALL_MS as for any other answer, and TLS_X_LAST_MS when the kernel has everything for him (as
- * much as the idle time and the end of a connection come to by default).  So nobody keeps channels for longer who takes nothing.  What runs on the same connection ends with it */
-#define TLS_X_LAST_MS (2 * TLS_STALL_MS)
+#define TLS_X_STALL_MS 60000               /* the same when it is the end of a zone: a secondary can stand still for a while (it writes the zone to its disk), and plain TCP would wait for it.  As long as a
+                                            * client may stand still when the kernel has everything for him: his idle time, and then TLS_STALL_MS */
 #define TLS_X_TURN (128u * 1024)           /* octets of transfers that one turn takes, for all connections together: the queries of the others wait so long at most.  Measured on loopback, 10,000 queries/s
                                             * asked beside 32 transfers: 128 KB 9,990/s (p99 2.4 ms), 512 KB 2,460/s (7.8 ms), 2 MB 650/s (28 ms); it costs CPU, 2.2 s for a GB and not 1.5 */
 
@@ -62,8 +60,7 @@ typedef struct tls_conn {
   bool say_ready;                          /* READY is not in the ring yet */
   bool spoke;                              /* its first message has come: from then on idle_ms holds, not initial_ms */
   bool x_cut;                              /* LAST, and GONE behind it: it had a transfer that was not over: everything else goes out, and no close_notify */
-  uint8_t nx;                              /* its transfers that run, */
-  uint8_t nended;                          /* and those of them of which only the client's kernel does not have everything (as far as we know) */
+  uint8_t nx;                              /* its transfers whose channel is not given back */
   uint8_t x_last;                          /* the channel whose message was taken last: they take turns */
   uint8_t nopen;
   uint8_t version_minor, flags;            /* of READY */
@@ -74,7 +71,6 @@ typedef struct tls_conn {
   tls_queue_t in, out;                     /* [length][message]... from the client, and for it */
   uint32_t in_need;                        /* octets of the message at the front of `in` with its length (0: its length is not here yet) */
   uint32_t x_front, x_left;                /* the one message of a transfer in `out`: the octets before it, and what is left of it (0: none is there).  It does not count for the gate */
-  uint64_t went, taken;                    /* octets of `out` that went to the kernel, and how many of them the client's has at least */
   int64_t deadline;                        /* HANDSHAKE, LAST */
   int64_t idle_from;                       /* the last complete message, or the last octet of the last answer: when it went to the kernel, and then what tls_front_taken() says */
   int64_t progress;                        /* the client took something, or `out` was empty before */
@@ -89,8 +85,6 @@ typedef struct {                           /* a transfer channel */
   tls_ring_t r;
   uint32_t use;                            /* 0: nothing runs here, and nothing of the channel is looked at */
   uint32_t slot;                           /* its connection */
-  uint64_t end;                            /* where its last message ends in the octets of that (tls_conn_t.went) */
-  bool ended;                              /* that was the last one */
 } tls_xin_t;
 
 typedef struct {
@@ -134,10 +128,6 @@ bool tls_front_received(tls_front_t *f, tls_conn_t *c, const uint8_t *p, size_t 
 void tls_front_end(tls_front_t *f, tls_conn_t *c, bool discard, int64_t now);
 /* The client has taken something: that much (ms) of the time that he may stand still, or be idle, has not passed; all of it, when there is no more */
 void tls_front_taken(tls_conn_t *c, int64_t ms, int64_t now);
-/* So many octets of what has gone (tls_front_sent()) can still be on their way to the client's kernel.  Transfers whose last octet is there are over.  The caller finds it out as long as
- * tls_front_awaits() says that there is one whose last octet has gone */
-void tls_front_on_way(tls_front_t *f, tls_conn_t *c, uint64_t octets, int64_t now);
-bool tls_front_awaits(const tls_front_t *f, const tls_conn_t *c);
 /* No more from this client: what it has sent and the Backend has not got yet is thrown away.  What the Backend has is still answered, and then the connection ends well */
 void tls_front_drain(tls_front_t *f, tls_conn_t *c);
 /* Reset, a TLS error, no handshake: the connection is over */

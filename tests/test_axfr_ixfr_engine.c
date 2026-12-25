@@ -1528,11 +1528,11 @@ static const char *g_nr_qname = "nr.example.com.";   /* (the zone the thread is 
 static const char *g_nr_tsig_name;                    /* a verified request signed with this key (hmac-sha512): the thread signs its answers */
 /* the next nr_run() is a transfer over TLS: the thread has this channel in the place of a connection */
 static struct {
-    bool on, no_send, no_end;               /* a message, or the end, does not get through */
+    bool on, no_send;                       /* a message does not get through */
     nr_reply_t *out;
-    int limits, complete, answered;
+    int limits, complete;
     _Atomic int gone;
-    int rooms, place_room, place_first, place_last, place_end;      /* g_xfr_out_active when room() was asked for, at the first and the last send(), and while the client is waited for */
+    int rooms, place_room, place_first, place_last, place_end;      /* g_xfr_out_active when room() was asked for, at the first and the last send(), and at the end */
 } g_nr_way;
 static void nrw_limits(void *ch, int64_t idle_ms, int64_t until) {
     assert(ch == &g_nr_way && idle_ms == 60000 && until > 0);
@@ -1555,15 +1555,10 @@ static const char *nrw_send(void *ch, const uint8_t *m, size_t len) {
     }
     return NULL;
 }
-static const char *nrw_complete(void *ch) {
+static void nrw_complete(void *ch) {
     (void)ch;
     g_nr_way.complete++;
     g_nr_way.place_end = atomic_load(&g_xfr_out_active);
-    return g_nr_way.no_end ? "the test has gone" : NULL;
-}
-static void nrw_answered(void *ch) {
-    (void)ch;
-    g_nr_way.answered++;
 }
 static void nrw_gone(void *ch) {
     (void)ch;
@@ -1605,9 +1600,9 @@ static void nr_run(nr_reply_t *out, const uint8_t *req, size_t req_len, uint16_t
     strlcpy(args->acl_view, "default", sizeof(args->acl_view));
     memset(out, 0, sizeof(*out));
     if (g_nr_way.on) {
-        static const xfr_out_ops_t ops = { nrw_limits, nrw_room, nrw_send, nrw_complete, nrw_answered, nrw_gone };
+        static const xfr_out_ops_t ops = { nrw_limits, nrw_room, nrw_send, nrw_complete, nrw_gone };
         g_nr_way.out = out;
-        g_nr_way.limits = g_nr_way.complete = g_nr_way.answered = 0;
+        g_nr_way.limits = g_nr_way.complete = 0;
         g_nr_way.gone = 0;
         args->out = (xfr_out_t){ .transport = XFR_OVER_TLS, .fd = -1, .ops = &ops, .ch = &g_nr_way };
         args->idle_out_secs = 60;
@@ -1736,25 +1731,24 @@ static void test_axfr_worker_recheck_acl(void) {
             atomic_init(&none.reader_count, 1);
             nr_reply_t got;
             memset(&got, 0, sizeof(got));
-            const int complete = g_nr_way.complete, answered = g_nr_way.answered;
+            const int complete = g_nr_way.complete;
             g_nr_way.out = &got;
             g_nr_way.gone = 0;
             g_nr_way.rooms = 0;
             g_nr_way.place_room = g_nr_way.place_first = g_nr_way.place_last = g_nr_way.place_end = -1;
-            static const xfr_out_ops_t ops = { nrw_limits, nrw_room, nrw_send, nrw_complete, nrw_answered, nrw_gone };
+            static const xfr_out_ops_t ops = { nrw_limits, nrw_room, nrw_send, nrw_complete, nrw_gone };
             const xfr_out_req_t start = { .out = { .transport = XFR_OVER_TLS, .fd = -1, .ops = &ops, .ch = &g_nr_way }, .kq = -1, .peer = &peer, .client_port = 5, .qname = "nr.example.com.", .qclass = 1,
                                           .qtype = 252, .send_ede = true, .msg = req, .msg_len = (uint16_t)n, .elem = el, .await = nr_await_stub, .view_name = "default", .acl_view = "default", .recheck_acl = true,
                                           .cert = g_nr_cert, .limit = 10, .idle_out_secs = 60, .time_out_secs = 120, .snap = &none };
             assert(xfr_out_start(&start) == 0);
             for (int i = 0; i < 10000 && !(g_nr_way.gone && atomic_load(&g_xfers_running) == 0); i++) usleep(1000);      /* (its place it has given back long before that) */
             assert(atomic_load(&g_xfers_running) == 0 && atomic_load(&g_xfr_out_active) == 0 && g_nr_way.gone == 1 && got.nmsgs >= 1 && (got.msg[3] & 0x0F) == (pass >= 4 ? 0 : 5));
-            /* the place in transfers-out: held until there is room for the last message, given back before that can be seen, and not held while the client is waited for: his next request comes with the
-             * packet that ends this wait.  An error answer is a last message too */
-            assert(g_nr_way.rooms == 1 && g_nr_way.place_room == 1 && g_nr_way.place_last == 0 && g_nr_way.place_end == (pass >= 4 ? 0 : -1));
+            /* the place in transfers-out: held until there is room for the last message, given back before that can be seen: the next request of
+             * the client comes as soon as he has it.  An error answer is a last message too */
+            assert(g_nr_way.rooms == 1 && g_nr_way.place_room == 1 && g_nr_way.place_last == 0 && g_nr_way.place_end == 0);
             assert(pass == 5 ? got.nmsgs >= 2 && g_nr_way.place_first == 1 : got.nmsgs == 1);
             g_nr_way.out = &rep;
             g_nr_way.complete = complete;
-            g_nr_way.answered = answered;
         }
         if (pass == 0 || pass == 2 || pass == 3) {
             assert(rep.nmsgs == 1 && (rep.msg[3] & 0x0F) == 5 && rep.msg[7] == 0);       /* REFUSED, no zone data */
@@ -1763,14 +1757,7 @@ static void test_axfr_worker_recheck_acl(void) {
             assert(rep.nmsgs == 1 && (rep.msg[3] & 0x0F) == 5);
         } else {
             assert(rep.nmsgs >= 1 && (rep.msg[3] & 0x0F) == 0 && rep.msg[7] >= 2);        /* the transfer */
-            if (pass == 4) {                                                              /* over when the client has it: done, or aborted when it left before that */
-                const uint64_t done = atomic_load(&g_xfr_out_total[1][XFR_OUT_DONE]), cut = atomic_load(&g_xfr_out_total[1][XFR_OUT_ABORTED]);
-                assert(g_nr_way.complete == 1 && g_nr_way.answered == 0);
-                g_nr_way.no_end = true;
-                nr_run(&rep, req, n, 252, NULL, el, nr_await_stub);
-                g_nr_way.no_end = false;
-                assert(rep.nmsgs >= 1 && g_nr_way.complete == 1 && atomic_load(&g_xfr_out_total[1][XFR_OUT_DONE]) == done && atomic_load(&g_xfr_out_total[1][XFR_OUT_ABORTED]) == cut + 1);
-            }
+            if (pass == 4) assert(g_nr_way.complete == 1);
         }
         assert(atomic_load(&entry.active_axfr) == 0 && atomic_load(&entry.snapshot_refs) == 1);       /* (the thread gave its hold back either way) */
         g_nr_recheck = false;
@@ -2081,13 +2068,13 @@ static void test_axfr_worker_zone_out_of_memory(void) {
         n = nr_request(req, sizeof(req), "nr.example.com.", 251, 4242, true, true);
         req[n - 3] = 11;                                                 /* (the option: keepalive) */
         nr_run(&rep, req, n, 251, NULL, tel, nr_await_stub);
-        assert(rep.nmsgs == 1 && g_nr_way.complete == 0 && g_nr_way.answered == 1 && g_nr_way.gone == 1 && g_nr_way.limits == 1 && rep.msg[7] == 1 && rep.msg[11] == 1);
+        assert(rep.nmsgs == 1 && g_nr_way.complete == 1 && g_nr_way.gone == 1 && g_nr_way.limits == 1 && rep.msg[7] == 1 && rep.msg[11] == 1);
         assert(rep.msg[rep.len - 5] == 11 && (rep.msg[rep.len - 2] << 8 | rep.msg[rep.len - 1]) == 450);
         assert(atomic_load(&total[XFR_OUT_DONE]) == done + 1);
         /* it does not get through: aborted, and not called an answer */
         g_nr_way.no_send = true;
         nr_run(&rep, req, n, 251, NULL, tel, nr_await_stub);
-        assert(rep.nmsgs == 0 && g_nr_way.complete == 0 && g_nr_way.answered == 0 && g_nr_way.gone == 1 && atomic_load(&total[XFR_OUT_ABORTED]) == cut + 1 && atomic_load(&total[XFR_OUT_DONE]) == done + 1);
+        assert(rep.nmsgs == 0 && g_nr_way.complete == 0 && g_nr_way.gone == 1 && atomic_load(&total[XFR_OUT_ABORTED]) == cut + 1 && atomic_load(&total[XFR_OUT_DONE]) == done + 1);
         g_nr_way.no_send = false;
         /* the zone does not come: SERVFAIL */
         for (int k = 0; k < 3; k++) {
@@ -2095,7 +2082,7 @@ static void test_axfr_worker_zone_out_of_memory(void) {
             n = nr_request(req, sizeof(req), "nr.example.com.", 252, -1, true, true);
             req[n - 3] = k ? 12 : 11;                                    /* keepalive; Padding; Padding and signed */
             nr_run(&rep, req, n, 252, NULL, tel, nr_await_stub);
-            assert(rep.nmsgs == 1 && g_nr_way.complete == 0 && g_nr_way.answered == 1 && g_nr_way.gone == 1 && (rep.msg[3] & 0x0F) == 2 && rep.msg[11] == 1 + (k == 2));
+            assert(rep.nmsgs == 1 && g_nr_way.complete == 1 && g_nr_way.gone == 1 && (rep.msg[3] & 0x0F) == 2 && rep.msg[11] == 1 + (k == 2));
             assert((rep.len == EDNS_PAD_BLOCK) == (k > 0) && (memmem(rep.msg, rep.len, "\0\x0b\0\x02\x01\xc2", 6) != NULL) == (k == 0));
         }
         g_nr_tsig_name = NULL;
@@ -10390,7 +10377,7 @@ static void test_axfr_worker_no_apex_soa(void) {
         g_nr_way.on = tls;
         nr_run(&rep, req, n, 252, &entry, NULL, NULL);
         g_nr_way.on = false;
-        if (tls) assert(rep.nmsgs == 1 && (rep.msg[3] & 0x0F) == 2 && rep.msg[7] == 0 && g_nr_way.complete == 0 && g_nr_way.answered == 1 && g_nr_way.gone == 1 && atomic_load(&g_xfr_out_total[1][XFR_OUT_REJECTED]) == refused + 1);
+        if (tls) assert(rep.nmsgs == 1 && (rep.msg[3] & 0x0F) == 2 && rep.msg[7] == 0 && g_nr_way.complete == 1 && g_nr_way.gone == 1 && atomic_load(&g_xfr_out_total[1][XFR_OUT_REJECTED]) == refused + 1);
         else assert(rep.nmsgs == 0);
         zone_arena_destroy(test_zone_slot(&entry, 0));
         pthread_mutex_destroy(&entry.writer_lock);

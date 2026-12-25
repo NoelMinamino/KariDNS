@@ -34,13 +34,11 @@ void tls_xfers_down(tls_xfers_t *t) {
 /* Is there something that karidns-tls may still have to do for x?  (Never for a use on another link: its memory is not this one's) */
 static bool out(const tls_xfers_t *t, const tls_xout_t *x) { return x->named && x->epoch == t->epoch && !x->released; }
 
-static bool rel_is(uint32_t rel, uint32_t use) { return (rel & ~TLS_X_CUT) == use; }
-
 /* x_rel, looked at while something is out.  0: not given back, 1: given back, -1: a number that was never in use: the word was 0 when this use began, and only this use can be written since */
 static int look_at_release(tls_xout_t *x) {
   /* acquire: x_head is the last one when this is seen, and karidns-tls has done with the channel */
   const uint32_t rel = atomic_load_explicit(&x->m->rel.v, memory_order_acquire);
-  if (rel_is(rel, x->use)) x->released = true;
+  if (rel == x->use) x->released = true;
   return rel == 0 ? 0 : x->released ? 1 : -1;
 }
 
@@ -102,7 +100,7 @@ void tls_xfers_closed(tls_xfers_t *t, uint32_t slot, uint64_t gen) {
 static bool owes(const tls_xout_t *x) {
   const uint64_t said = atomic_load_explicit(&x->said, memory_order_acquire);
   const uint32_t kind = (uint32_t)(said >> 32) & 0xff;
-  return x->ended || kind == TLS_X_ABORTED || (kind == TLS_X_ANSWER && atomic_load_explicit(&x->m->head.v, memory_order_relaxed) == (uint32_t)said);
+  return x->ended || kind == TLS_X_ABORTED || (kind == TLS_X_COMPLETE && atomic_load_explicit(&x->m->head.v, memory_order_relaxed) == (uint32_t)said);
 }
 
 tls_broken_t tls_xfers_tick(tls_xfers_t *t, uint32_t tick) {
@@ -130,9 +128,8 @@ void tls_x_limits(tls_xout_t *x, int64_t idle_ms, int64_t until, int64_t now) {
   x->moved_at = now;
 }
 
-static bool given_back(const tls_xout_t *x) { return rel_is(atomic_load_explicit(&x->m->rel.v, memory_order_acquire), x->use); }
-
-static const char k_left[] = "the client has closed the connection, or took nothing at the end";      /* (karidns-tls does not say which) */
+/* (before its end: the connection has ended) */
+static bool given_back(const tls_xout_t *x) { return atomic_load_explicit(&x->m->rel.v, memory_order_acquire) == x->use; }
 
 static int over(tls_xout_t *x, const char *why) {
   x->why = why;
@@ -158,7 +155,7 @@ static int bad_position(tls_xout_t *x) {
 
 int tls_x_space(tls_xout_t *x, size_t len, int64_t now) {
   if (len < 12 || len > TLS_FRAME_MAX) return over(x, "a message that is none");
-  if (given_back(x)) return over(x, k_left);
+  if (given_back(x)) return over(x, "the client has closed the connection, or takes nothing");      /* (karidns-tls does not say which) */
   const int64_t room = tls_ring_room(&x->r);
   if (room < 0) return bad_position(x);
   x->need = tls_frame_size((uint32_t)len);
@@ -177,28 +174,15 @@ int tls_x_put(tls_xout_t *x, const uint8_t *msg, size_t len, int64_t now) {
 
 void tls_x_mark(tls_xout_t *x, uint32_t kind) {
   const uint64_t end = tls_x_end(x->use, kind, x->r.pos);
-  x->need = 0;
   /* release: the last position is there before the mark that names it (tls_ring_put() wrote it).  Argued, not shown: no test fails on amd64 or arm64 when this one, or the acquire of x_look()
    * (tls_conn.c), is relaxed; the same holds for the word of the release */
   atomic_store_explicit(&x->m->end.v, end, memory_order_release);
   atomic_store_explicit(&x->said, end, memory_order_release);
 }
 
-int tls_x_released(tls_xout_t *x, int64_t now) {
-  const uint32_t rel = atomic_load_explicit(&x->m->rel.v, memory_order_acquire);
-  if (rel_is(rel, x->use)) {
-    /* (karidns-tls gives a channel back in the middle when the client has gone) */
-    if (!(rel & TLS_X_CUT) && atomic_load_explicit(&x->m->head.v, memory_order_relaxed) == x->r.pos) return 1;
-    return over(x, k_left);
-  }
-  if (tls_ring_room(&x->r) < 0) return bad_position(x);
-  return limits(x, false, now);
-}
-
 bool tls_x_work(void *arg) {
   tls_xout_t *const x = arg;
   if (atomic_load_explicit(&x->stop, memory_order_acquire) || given_back(x)) return true;
-  if (x->need == 0) return false;
   const int64_t room = tls_ring_room(&x->r);
   return room < 0 || room >= (int64_t)x->need;
 }
@@ -230,21 +214,8 @@ bool tls_x_send(tls_xout_t *x, const uint8_t *msg, size_t len) {
   return r > 0;
 }
 
-bool tls_x_finish(tls_xout_t *x, bool complete) {
-  if (complete) {
-    int r;
-    tls_x_mark(x, TLS_X_COMPLETE);
-    ring(x);
-    do r = tls_x_released(x, dns_mono_ms()); while (r == 0 && (r = rest(x)) == 0);
-    if (r > 0) return true;
-  }
-  tls_x_mark(x, TLS_X_ABORTED);
-  ring(x);
-  return false;
-}
-
-void tls_x_answered(tls_xout_t *x) {
-  tls_x_mark(x, TLS_X_ANSWER);
+void tls_x_finish(tls_xout_t *x, bool complete) {
+  tls_x_mark(x, complete ? TLS_X_COMPLETE : TLS_X_ABORTED);
   ring(x);
 }
 

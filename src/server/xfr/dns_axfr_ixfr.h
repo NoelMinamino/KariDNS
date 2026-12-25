@@ -129,8 +129,7 @@ typedef struct {
   void (*limits)(void *ch, int64_t idle_ms, int64_t until);      /* the client takes nothing for so long; the end of the transfer (dns_mono_ms()); 0: no limit */
   const char *(*room)(void *ch, size_t len);                     /* waits for room only: the next send() of so many octets does not wait.  As send() */
   const char *(*send)(void *ch, const uint8_t *msg, size_t len); /* waits for room.  NULL: it is on its way; else why nothing goes out any more */
-  const char *(*complete)(void *ch);                             /* that was the last message: waits until the client has taken all of them.  NULL, or why it has not */
-  void (*answered)(void *ch);                                    /* the same for a single message, without a wait: an error, or the SOA for a client that is up to date */
+  void (*complete)(void *ch);                                    /* that was the last message: karidns-tls has them all, as the kernel has over TCP, and nothing is waited for */
   void (*gone)(void *ch);   /* the last call.  A transfer that was not complete is cut: the client sees the end of its connection (RFC 5936 §2.3) */
 } xfr_out_ops_t;
 typedef struct {

@@ -190,8 +190,6 @@ static void pump(void) {
   atomic_fetch_add(&p->mem->t_beat.v, 1);  /* (its deadlines are not looked at here) */
   while (tls_front_answers(&p->f, 64, buf, now) > 0) tls_bell(&p->mem->b_wait.v, TLS_WANT_ROOM, &p->mem->t_rings, p->bell_b);
   (void)tls_front_transfers(&p->f, buf, now);
-  for (unsigned i = 0; i < CLIENTS; i++)   /* (what hear() has read the client has) */
-    if (tls_front_awaits(&p->f, &p->conn[i])) tls_front_on_way(&p->f, &p->conn[i], 0, now);
   if (tls_front_queries(&p->f) > 0) tls_bell(&p->mem->b_wait.v, TLS_WANT_DATA, &p->mem->t_rings, p->bell_b);
   ring_threads();
   CHECK(p->f.broken == TLS_OK);

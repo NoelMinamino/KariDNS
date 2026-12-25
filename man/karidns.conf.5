@@ -1942,23 +1942,18 @@ another connection than for transfers (RFC 9103 \[u00A7]6.4).
 \fBtransfers\-out\fR says, also with \fBtransfers\-out 0\fR. One more is
 answered SERVFAIL with EDE 0, as one over \fBtransfers\-out\fR, and the log has
 \fBquota reached (32 transfers over TLS at the same time)\fR. The secondary
-tries again. A transfer counts here until the system of the secondary has the
-last octet, so one that keeps exactly 32 going can be refused now and then: stay
-below that. With a low limit on open files there are fewer, and a warning at the
-start says how many (\fBtls.transfers.limited\fR).
+tries again. A secondary that keeps exactly 32 going can be refused now and
+then, because the place of a transfer is free a moment after its end: stay below
+that. With a low limit on open files there are fewer, and a warning at the start
+says how many (\fBtls.transfers.limited\fR).
 .IP \(bu 2
-A transfer is over, and the log says \fBAXFR ended\fR, when the system of the
-secondary has the last octet of the zone; if the connection ends before that the
-line is \fBAXFR aborted\fR. (Over plain TCP it is said when the system here has
-it.) Its place in \fBtransfers\-out\fR is free before that, as soon as the last
-message is on its way.
-.IP \(bu 2
-From that message on a secondary has the time of a client that reads its last
-answer, whatever \fBmax\-transfer\-idle\-out\fR says: when it takes nothing for
-30 s (60 s when the kernel here has given everything on) the connection is
-reset, with the other transfers on it; 500 octets a second make good all of the
-time. The same holds for a connection that does not take an error or an "up to
-date".
+The log says \fBAXFR ended\fR when the last message is on its way, as over plain
+TCP: up to 256 KB, and what the kernel holds, can still be under way to the
+secondary then, and it does not say whether they arrive. From then on the limits
+are those of a client that reads its last answer ("a client that does not read
+its answers" above), but it may stand still for 60 s, whatever
+\fBmax\-transfer\-idle\-out\fR says. After that the connection is reset, with
+the other transfers on it.
 .IP \(bu 2
 Before the last message a secondary that takes nothing any more is cut after
 \fBmax\-transfer\-idle\-out\fR. A transfer that is cut ends the connection
@@ -1972,7 +1967,7 @@ over TCP are on their way to the secondary. One that takes less than about 1 KB
 a second can find the signatures older than its \fBfudge\fR (300 s) allows, and
 gives up ("clocks are unsynchronized").
 .IP \(bu 2
-Until then the kernel keeps what such a secondary has not taken, up to
+The kernel keeps what a secondary has not taken yet, up to
 \fBnet.inet.tcp.sendbuf_max\fR for each. On a small host write
 \fBtcp\-send\-buffer\fR.
 .IP \(bu 2

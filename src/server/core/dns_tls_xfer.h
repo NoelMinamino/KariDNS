@@ -5,20 +5,20 @@
  * dns_tls_xfer.h - zone transfers over TLS (0.8 A3 PR 2, RFC 9103): the Backend's side of the 32 channels to karidns-tls (tls_ring.h).
  *
  * Two parties here.  kd-tls hands out the channels and says when karidns-tls has not given one back in time.  The transfer thread (kd-axfr) writes its messages into the channel, waits for room,
- * says at the end whether the transfer is complete, and waits until the channel is given back.
+ * and says at the end whether the transfer is complete.  It does not wait for more: what lies in the channel then belongs to karidns-tls, as it would to the kernel over plain TCP.
  *
  *   kd-tls                                                       kd-axfr
  *   tls_xfers_take()   words of the channel 0
  *   the thread is started ----------------------------------->   tls_x_limits(), tls_x_send() ... tls_x_send()
- *   tls_back_xfer(), tls_xfers_named()                           tls_x_finish()  the end mark, then the wait for the release
+ *   tls_back_xfer(), tls_xfers_named()                           tls_x_finish()  the end mark
  *   tls_xfers_tick(), tls_xfers_closed(), tls_xfers_down() -->   tls_x_gone()    the last thing it does with the channel
  *
  * When has karidns-tls to give a channel back?  kd-tls decides that, from what it knows itself and from x_head.  From the moment when one of these holds the release is OWED, and stays so:
  *   - the connection of the transfer has ended (its CLOSED was read);
  *   - the thread has said "aborted", whatever still lies in the channel;
- *   - the thread has said that it was a single answer (TLS_X_ANSWER), and it was taken.
- * After "complete" karidns-tls has the time that the client needs to take the last octets, and only the thread's limits hold: it says "aborted" then.
- * While nothing is owed the thread runs, and its limits do too: so no channel is lost, and a client that does not read is never the reason for a broken link.  It is owed for a use on the
+ *   - the thread has said "complete", and everything was taken.
+ * While nothing is owed the thread runs, and its limits do too; or it has said "complete", and karidns-tls ends a client that takes nothing (tls_front_tick()).  So no channel is lost, and a client that
+ * does not read is never the reason for a broken link.  It is owed for a use on the
  * present link only: the memory of the next one is another.  A release before the end is no breach (the client has gone); the transfer is aborted then.
  *
  * karidns-tls may be run by an attacker: of the shared memory only x_head, x_moved, x_rel and x_wait are read, each once and checked.  With x_moved it can say that a client takes something which does
@@ -53,7 +53,7 @@ typedef struct {
   tls_sleeper_t sleeper;                   /* on the bell of this channel, and EVFILT_USER for the stop */
   _Atomic uint32_t *t_wait;                /* karidns-tls: its wish and its bell */
   int t_bell;
-  uint32_t need;                           /* sleeps for that much room; 0: for the release */
+  uint32_t need;                           /* sleeps for that much room */
   int64_t idle_ms, until;                  /* the limits (0: none): so long without a move of x_head or x_moved; the end of the transfer */
   uint32_t moved_to, moved;                /* x_head and x_moved when one of them moved last, */
   int64_t moved_at;                        /* and when that was seen */
@@ -94,19 +94,15 @@ void tls_x_limits(tls_xout_t *x, int64_t idle_ms, int64_t until, int64_t now);
 bool tls_x_send(tls_xout_t *x, const uint8_t *msg, size_t len);
 /* Waits for the room alone: the next tls_x_send() of so many octets does not wait (nobody else writes into the channel) */
 bool tls_x_room(tls_xout_t *x, size_t len);
-/* The end: complete, or not.  Returns when karidns-tls has given the channel back, or at once when the transfer is not complete, or a limit has run out.  true: complete, and the client's kernel
- * has every octet.  After false x->why says why */
-bool tls_x_finish(tls_xout_t *x, bool complete);
-/* ... of a single message that is not worth a wait: an error, or the SOA for a client that is up to date */
-void tls_x_answered(tls_xout_t *x);
+/* The end: complete, or not: then the client sees the end of its connection, whatever he has got.  The last message has to be written before; nothing is waited for */
+void tls_x_finish(tls_xout_t *x, bool complete);
 /* The thread is done with x (after tls_x_finish(), or it was never started): somebody else may have it from here on */
 void tls_x_gone(tls_xout_t *x);
 
 /* The steps of the two, without a wait, a bell and a clock.  1: done, 0: it has to wait, -1: over (x->why) */
 int tls_x_space(tls_xout_t *x, size_t len, int64_t now);
 int tls_x_put(tls_xout_t *x, const uint8_t *msg, size_t len, int64_t now);
-void tls_x_mark(tls_xout_t *x, uint32_t kind);      /* TLS_X_COMPLETE, TLS_X_ABORTED, TLS_X_ANSWER */
-int tls_x_released(tls_xout_t *x, int64_t now);
+void tls_x_mark(tls_xout_t *x, uint32_t kind);      /* TLS_X_COMPLETE, TLS_X_ABORTED */
 bool tls_x_work(void *x);                  /* for tls_sleep(): is there what the thread waits for? */
 int64_t tls_x_wait_ms(const tls_xout_t *x, int64_t now);      /* until its next limit, -1: there is none */
 

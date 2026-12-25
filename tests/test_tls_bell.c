@@ -6,7 +6,7 @@
  *   memory model   every execution of one waker (or two) and one sleeper that C11 allows (a view machine: release/acquire with fences, no load buffering, which the control dependency and the
  *                  acquire loads exclude): none is lost.  Controls: the first rule, and each of the two fences left out, lose
  *   tls_bell(), tls_sleep()   on real descriptors, one thread: who rings when, the net, the nap, a full counter
- *   the transfer thread       tls_x_send(), tls_x_finish(): it sleeps for room and for the release, rings, and ends when it is told to, when a limit is over or the client has gone
+ *   the transfer thread       tls_x_send(), tls_x_finish(): it sleeps for room, rings, and ends when it is told to, when a limit is over or the client has gone
  *   pairs          both sides with their real code as two processes (two threads under TSan), real bells, the window between look and exchange widened: every bell comes within 10 s;
  *                  the control with the first rule loses
  *   hostile        a peer that changes every word of the memory at any time, sends frames that are nearly right, floods the bell, or is killed at any point; for each side
@@ -740,7 +740,8 @@ static void *tx_thread(void *arg) {
   static uint8_t m[400];
   t->sent = true;
   for (int i = 0; t->sent && i < t->n; i++) t->sent = tls_x_send(t->x, m, sizeof(m));
-  t->done = tls_x_finish(t->x, t->sent);
+  tls_x_finish(t->x, t->sent);
+  t->done = t->sent;
   atomic_store(&t->over_us, now_us());
   tls_x_gone(t->x);
   return NULL;
@@ -753,7 +754,7 @@ static bool in_10s(_Atomic uint32_t *w, uint32_t v) {
 
 static void test_transfer_thread(void) {
   printf("[bells: the transfer thread]\n");
-  enum { WHOLE = 0, STOPPED, STOPPED_AT_END, TOO_SLOW, LEFT, NO_KQUEUE, N };
+  enum { WHOLE = 0, STOPPED, TOO_SLOW, LEFT, NO_KQUEUE, N };
   tls_link_mem_t *const mem = aligned_alloc(4096, sizeof(*mem));
   tls_xfers_t *const t = malloc(sizeof(*t));
   static uint8_t buf[TLS_FRAME_MAX];
@@ -777,18 +778,18 @@ static void test_transfer_thread(void) {
     x->t_wait = &mem->t_wait.v;
     x->t_bell = tbell;
     atomic_store(&mem->t_wait.v, TLS_WANT_DATA);
-    tx_t a = { .x = x, .n = k == STOPPED_AT_END ? 2 : 5 };
+    tx_t a = { .x = x, .n = 5 };
     pthread_t th;
     const int64_t t0 = now_us();
     /* those two end by themselves, after 150 ms and at once: a host that stands still in between must not make this test look at what is over */
     const bool alone = k == TOO_SLOW || k == NO_KQUEUE;
     if (pthread_create(&th, NULL, tx_thread, &a) != 0) DIE("pthread_create");
     if (!alone) {
-      CHECK(in_10s(&m->wait.v, TLS_WANT_ROOM) && rang(tkq) && atomic_load(&mem->t_wait.v) == 0 && atomic_load(&m->tail.v) == 864);      /* karidns-tls was rung; the thread sleeps for room, or for the release */
-      CHECK((atomic_load(&m->end.v) != 0) == (k == STOPPED_AT_END) && atomic_load(&x->runs));
+      CHECK(in_10s(&m->wait.v, TLS_WANT_ROOM) && rang(tkq) && atomic_load(&mem->t_wait.v) == 0 && atomic_load(&m->tail.v) == 864);      /* karidns-tls was rung; the thread sleeps for room */
+      CHECK(atomic_load(&m->end.v) == 0 && atomic_load(&x->runs));
       atomic_store(&mem->t_wait.v, TLS_WANT_DATA);      /* (karidns-tls sleeps again: it is rung for the end as well) */
     }
-    if (k == WHOLE) {                      /* karidns-tls takes one, rings, ...; at the end it gives the channel back */
+    if (k == WHOLE) {                      /* karidns-tls takes one, rings, ...; the thread ends with its last word, whatever karidns-tls does with the channel */
       tls_ring_t rd;
       tls_frame_t f;
       tls_broken_t why;
@@ -798,18 +799,15 @@ static void test_transfer_thread(void) {
         tls_bell(&m->wait.v, TLS_WANT_ROOM, &mine, xbell);
       }
       while (atomic_load(&m->end.v) == 0 && now_us() - t0 < 10000000) nap_us(1000);
-      nap_us(20000);
-      CHECK(atomic_load(&m->end.v) == tls_x_end(1, TLS_X_COMPLETE, 5 * 432) && atomic_load(&x->runs));      /* (it waits for the release) */
-      atomic_store(&m->rel.v, 1);
-      tls_bell(&m->wait.v, TLS_WANT_ROOM, &mine, xbell);
-    } else if (k == STOPPED || k == STOPPED_AT_END) {
+      CHECK(atomic_load(&m->end.v) == tls_x_end(1, TLS_X_COMPLETE, 5 * 432));
+    } else if (k == STOPPED) {
       tls_xfers_closed(t, 0, 1);
     } else if (k == LEFT) {
       atomic_store(&m->rel.v, 1);
       tls_bell(&m->wait.v, TLS_WANT_ROOM, &mine, xbell);
     }
     pthread_join(th, NULL);
-    CHECK(atomic_load(&a.over_us) - t0 < 15000000 && !atomic_load(&x->runs) && a.done == (k == WHOLE) && a.sent == (k == WHOLE || k == STOPPED_AT_END) && atomic_load(&late) == 0);
+    CHECK(atomic_load(&a.over_us) - t0 < 15000000 && !atomic_load(&x->runs) && a.done == (k == WHOLE) && a.sent == (k == WHOLE) && atomic_load(&late) == 0);
     CHECK(rang(tkq) && atomic_load(&mem->t_wait.v) == 0);
     if (k != WHOLE) CHECK(atomic_load(&m->end.v) == tls_x_end(1, TLS_X_ABORTED, 864) && x->why != NULL);
     if (k == NO_KQUEUE) CHECK(strstr(x->why, "kevent failed"));
@@ -1066,7 +1064,7 @@ static void *xfer_thread(void *arg) {
     if (i < h->n) m[1] = (uint8_t)~h->fill;
     ok = tls_x_send(h->x, m, len);
   }
-  ok = tls_x_finish(h->x, ok) && ok;
+  tls_x_finish(h->x, ok);
   atomic_fetch_add(ok ? &h->ctl->xfers : &h->ctl->xcut, 1);
   if (!ok && !strstr(h->x->why, "connection has ended") && !strstr(h->x->why, "client has closed")) atomic_fetch_add(&h->ctl->wrong, 1);
   free(m);
@@ -1265,7 +1263,6 @@ static void run_front(const link_t *l, const pair_t *p) {
         }
         tls_front_sent(&f, c, have, now);
         if (have && seq % 5003 == 0) tls_front_end(&f, c, false, now);
-        if (tls_front_awaits(&f, c)) tls_front_on_way(&f, c, 0, now);
       }
       const int k = tls_front_queries(&f);
       if (k < 0) break;

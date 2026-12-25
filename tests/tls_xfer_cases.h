@@ -61,12 +61,18 @@ static void test_xfer_front(void) {
   CHECK(!tls_front_work(f) && c->x_left == 1);
   tls_front_sent(f, c, 1, 7);
   CHECK(tls_front_work(f) && tls_front_transfers(f, w->buf, 7) == 1 && c->out.octets == 202 && tls_front_next(f) == c && tls_front_rings(f) == 1u << 3);
-  /* a single answer: given back as soon as it is taken, although it still waits for a client that does not read (H2) */
-  xw_end(w, &x, TLS_X_ANSWER);
+  /* complete, and everything taken: given back at once, although it still waits for a client that does not read (H2) */
+  xw_end(w, &x, TLS_X_COMPLETE);
   CHECK(tls_front_work(f) && rel_of(w, 3) == 0 && tls_front_transfers(f, w->buf, 90000) == 1 && rel_of(w, 3) == 7 && tls_front_rings(f) == 1u << 3 && c->nx == 0 && f->nx == 0 && f->x[3].use == 0);
   CHECK(c->state == TLS_C_UP && c->out.octets == 202 && !tls_front_work(f));
-  /* from then on the client has 30 s for the rest, however old its last progress is; before, no limit of karidns-tls held */
-  CHECK(tls_front_tick(f, 90000) == 120000 && tls_front_tick(f, 119999) == 120000 && c->state == TLS_C_UP && tls_front_tick(f, 120000) == -1);
+  /* from then on the client has 60 s for the rest, however old its last progress is; before, no limit of karidns-tls held.  For an answer behind that it has 30 s */
+  CHECK(tls_front_tick(f, 90000) == 150000 && c->x_left > 0 && c->state == TLS_C_UP);
+  tls_front_sent(f, c, 50, 100000);
+  CHECK(c->x_left > 0 && tls_front_tick(f, 100000) == 160000);
+  tls_frame_t q = { 0 };
+  CHECK(ask(w, c, 12, 100000) && tls_front_queries(f) == 1 && hear(w, &q) && say(w, TLS_F_ANSWER, c, q.qid, 48) == 1 && tls_front_answers(f, 9, w->buf, 100000) == 1);
+  tls_front_sent(f, c, 152, 100001);
+  CHECK(c->x_left == 0 && c->out.octets == 50 && tls_front_tick(f, 100001) == 130001 && tls_front_tick(f, 130000) == 130001 && c->state == TLS_C_UP && tls_front_tick(f, 130001) == -1);
   ENDS(c, TLS_WHY_STALLED, false);
 
   /* with a transfer: no idle time, no 30 s; the end of the client's side waits for the end of the transfer */
@@ -77,29 +83,21 @@ static void test_xfer_front(void) {
   tls_front_sent(f, c, 52, 3000000);
   CHECK(c->state == TLS_C_DRAIN && xw_data(&x, 60) == 1 && tls_front_transfers(f, w->buf, 3000001) == 1);
   xw_end(w, &x, TLS_X_COMPLETE);
-  CHECK(tls_front_transfers(f, w->buf, 3000002) == 1 && c->state == TLS_C_DRAIN);
+  CHECK(tls_front_transfers(f, w->buf, 3000002) == 1 && c->state == TLS_C_DRAIN && rel_of(w, 0) == 1);
   tls_front_sent(f, c, 62, 3000003);
-  tls_front_on_way(f, c, 1, 3000004);
-  CHECK(c->state == TLS_C_DRAIN && rel_of(w, 0) == 0 && tls_front_tick(f, 8999999) == 9059999);      /* (its thread has said its last word: test_xfer_last()) */
-  tls_front_on_way(f, c, 0, 9000000);
-  CHECK(rel_of(w, 0) == 1);
   ENDS(c, TLS_WHY_CLIENT, true);
   /* the same with nothing left to send when it is given back */
   c = up(w, 0, 3, 0);
   x = xfer(w, c, 0, 2, 0);
   tls_front_end(f, c, false, 0);
   xw_end(w, &x, TLS_X_COMPLETE);
-  CHECK(tls_front_transfers(f, w->buf, 9) == 1 && c->state == TLS_C_DRAIN && tls_front_awaits(f, c));
-  tls_front_on_way(f, c, 0, 9);
-  CHECK(rel_of(w, 0) == 2);
+  CHECK(tls_front_transfers(f, w->buf, 9) == 1 && rel_of(w, 0) == 2);
   ENDS(c, TLS_WHY_CLIENT, true);
   /* idle: from the end of the transfer */
   c = up(w, 0, 4, 0);
   x = xfer(w, c, 0, 3, 0);
   xw_end(w, &x, TLS_X_COMPLETE);
-  CHECK(tls_front_transfers(f, w->buf, 40000) == 1 && tls_front_tick(f, 50000) == 110000);
-  tls_front_on_way(f, c, 0, 50000);
-  CHECK(tls_front_tick(f, 50000) == 80000);
+  CHECK(tls_front_transfers(f, w->buf, 50000) == 1 && tls_front_tick(f, 50000) == 80000);
   tls_front_fail(f, c, TLS_WHY_LOST);
   ENDS(c, TLS_WHY_LOST, false);
 
@@ -109,7 +107,7 @@ static void test_xfer_front(void) {
   CHECK(xw_data(&x, 100) == 1 && xw_data(&x, 100) == 1 && tls_front_transfers(f, w->buf, 0) == 1 && c->out.octets == 102);
   (void)tls_front_rings(f);
   xw_end(w, &x, TLS_X_ABORTED);
-  CHECK(tls_front_work(f) && tls_front_transfers(f, w->buf, 0) == 1 && rel_of(w, 31) == (TLS_X_USE_MAX | TLS_X_CUT) && tls_front_rings(f) == 1u << 31 && f->pool.used == 0);
+  CHECK(tls_front_work(f) && tls_front_transfers(f, w->buf, 0) == 1 && rel_of(w, 31) == (TLS_X_USE_MAX) && tls_front_rings(f) == 1u << 31 && f->pool.used == 0);
   ENDS(c, TLS_WHY_CUT, false);
 
   /* the client leaves: every channel of its connection comes back, and no other */
@@ -120,7 +118,7 @@ static void test_xfer_front(void) {
   xfer(w, c, 4, 10, 0);
   CHECK(c->nx == 2 && d->nx == 1 && f->nx == 3);
   tls_front_fail(f, c, TLS_WHY_LOST);
-  CHECK(rel_of(w, 1) == (8 | TLS_X_CUT) && rel_of(w, 2) == 0 && rel_of(w, 4) == (10 | TLS_X_CUT) && tls_front_rings(f) == (1u << 1 | 1u << 4) && f->nx == 1 && c->nx == 0 && d->nx == 1);
+  CHECK(rel_of(w, 1) == (8) && rel_of(w, 2) == 0 && rel_of(w, 4) == (10) && tls_front_rings(f) == (1u << 1 | 1u << 4) && f->nx == 1 && c->nx == 0 && d->nx == 1);
   ENDS(c, TLS_WHY_LOST, false);
   /* XFER that crosses the end of its connection (H1): given back unseen, whether the place still waits for its CLOSED, is free, or has the next connection */
   uint64_t gen = 8;
@@ -133,72 +131,32 @@ static void test_xfer_front(void) {
     if (k == 2) c = up(w, 0, gen++, 0);
     (void)xw_begin(w, 5, 20 + k);
     tls_frame_t a = { .type = TLS_F_XFER, .slot = 0, .gen = h.gen, .qid = h.qid, .aux = 5u << 24 | (20 + k) };
-    CHECK(tls_ring_put(&w->b.a, &a, NULL, 0) == 1 && tls_front_answers(f, 9, w->buf, 0) == 1 && rel_of(w, 5) == ((20 + k) | TLS_X_CUT) && tls_front_rings(f) == 1u << 5 && c->nx == 0 && f->nx == 1);
+    CHECK(tls_ring_put(&w->b.a, &a, NULL, 0) == 1 && tls_front_answers(f, 9, w->buf, 0) == 1 && rel_of(w, 5) == ((20 + k)) && tls_front_rings(f) == 1u << 5 && c->nx == 0 && f->nx == 1);
     if (k == 0) ENDS(c, TLS_WHY_LOST, false);
   }
   CHECK(xw_data(&x, 70) == 1 && tls_front_transfers(f, w->buf, 0) == 1 && d->out.octets == 72);      /* (the other one goes on) */
   world_free(w);
 }
 
-static void test_xfer_end(void) {
-  printf("[karidns-tls: the end of a transfer]\n");
-  world_t *const w = world_new(1, 64);
+/* What the client takes is told to the threads of his transfers, also when it is a part of a message */
+static void test_xfer_moved(void) {
+  printf("[karidns-tls: the client takes a part of a message]\n");
+  world_t *const w = world_new(2, 64);
   tls_front_t *const f = &w->f;
-  tls_conn_t *c;
-  xw_t x;
-  /* complete: given back when the client's kernel has the last octet, whatever is behind it, and not before; a single number says that for two transfers */
-  c = up(w, 0, 41, 0);
-  x = xfer(w, c, 0, 4, 0);
-  xw_t y = xfer(w, c, 1, 5, 0);
-  tls_frame_t q = { 0 };
-  CHECK(ask(w, c, 12, 0) && tls_front_queries(f) == 1 && hear(w, &q) && xw_data(&x, 98) == 1);
-  xw_end(w, &x, TLS_X_COMPLETE);
-  CHECK(tls_front_transfers(f, w->buf, 0) == 1 && tls_front_transfers(f, w->buf, 0) == 1 && c->nended == 1 && c->nx == 2 && !tls_front_awaits(f, c) && !tls_front_work(f) && tls_front_transfers(f, w->buf, 0) == 0);
-  while (tls_front_next(f)) {}
-  uint32_t moved[2] = { atomic_load(&w->mem->x[0].moved.v), atomic_load(&w->mem->x[1].moved.v) };
-  tls_front_sent(f, c, 60, 0);             /* (a part of the message: the client takes something, and the threads hear of it) */
-  CHECK(!tls_front_awaits(f, c) && atomic_load(&w->mem->x[0].moved.v) == moved[0] + 1 && atomic_load(&w->mem->x[1].moved.v) == moved[1] + 1);
-  tls_front_sent(f, c, 40, 0);
-  CHECK(tls_front_awaits(f, c) && say(w, TLS_F_ANSWER, c, q.qid, 48) == 1 && tls_front_answers(f, 9, w->buf, 0) == 1);
-  tls_front_sent(f, c, 50, 0);
-  CHECK(tls_front_awaits(f, c) && xw_data(&y, 28) == 1 && tls_front_transfers(f, w->buf, 0) == 1);
-  xw_end(w, &y, TLS_X_COMPLETE);
-  CHECK(tls_front_transfers(f, w->buf, 0) == 1 && c->nended == 2 && tls_front_awaits(f, c));
-  tls_front_sent(f, c, 30, 0);
-  (void)tls_front_rings(f);
-  moved[0] = atomic_load(&w->mem->x[0].moved.v);
-  tls_front_on_way(f, c, 1000, 1);         /* (more than there ever was) */
-  CHECK(atomic_load(&w->mem->x[0].moved.v) == moved[0]);
-  tls_front_on_way(f, c, 81, 1);
-  CHECK(tls_front_awaits(f, c) && rel_of(w, 0) == 0 && tls_front_rings(f) == 0 && atomic_load(&w->mem->x[0].moved.v) == moved[0] + 1);
-  tls_front_on_way(f, c, 81, 1);           /* (nothing new) */
-  CHECK(atomic_load(&w->mem->x[0].moved.v) == moved[0] + 1);
-  tls_front_on_way(f, c, 80, 1);
-  CHECK(rel_of(w, 0) == 4 && rel_of(w, 1) == 0 && tls_front_rings(f) == 1 && tls_front_awaits(f, c) && c->nx == 1);
-  tls_front_on_way(f, c, 0, 7);
-  CHECK(rel_of(w, 1) == 5 && c->nx == 0 && c->nended == 0 && !tls_front_awaits(f, c) && tls_front_tick(f, 7) == 30007);
-  /* ... and the client leaves before that: the thread hears that it did not get it.  So it does when a limit of the thread is over */
-  for (int k = 0; k < 2; k++) {
-    if (k) c = up(w, 0, 42, 0);
-    x = xfer(w, c, 0, 6 + (uint32_t)k, 0);
-    CHECK(xw_data(&x, 98) == 1 && tls_front_transfers(f, w->buf, 0) == 1);
-    xw_end(w, &x, TLS_X_COMPLETE);
-    tls_front_sent(f, c, 100, 0);
-    tls_front_on_way(f, c, 1, 0);
-    CHECK(tls_front_transfers(f, w->buf, 0) == 1 && rel_of(w, 0) == 0);
-    if (k) xw_end(w, &x, TLS_X_ABORTED);
-    if (k) CHECK(tls_front_work(f) && tls_front_transfers(f, w->buf, 0) == 1);
-    else tls_front_fail(f, c, TLS_WHY_LOST);
-    CHECK(rel_of(w, 0) == ((6 + (uint32_t)k) | TLS_X_CUT) && f->nx == 0);
-    ENDS(c, k ? TLS_WHY_CUT : TLS_WHY_LOST, false);
-  }
+  tls_conn_t *const c = up(w, 0, 1, 0), *const d = up(w, 1, 2, 0);
+  xw_t x = xfer(w, c, 0, 1, 0);
+  (void)xfer(w, c, 1, 1, 0);
+  (void)xfer(w, d, 2, 1, 0);
+  CHECK(xw_data(&x, 98) == 1 && tls_front_transfers(f, w->buf, 0) == 1);
+  tls_front_sent(f, c, 60, 0);
+  CHECK(atomic_load(&w->mem->x[0].moved.v) == 1 && atomic_load(&w->mem->x[1].moved.v) == 1 && atomic_load(&w->mem->x[2].moved.v) == 0);
   world_free(w);
 }
 
-/* Who takes nothing keeps no channel that has no place in transfers-out (E1): 30 s, or 60 s when the kernel has everything for him */
+/* Who takes nothing keeps no channel that has no place in transfers-out (E1): 60 s */
 static void test_xfer_last(void) {
   printf("[karidns-tls: the last word of a transfer, and a client that takes nothing]\n");
-  for (int k = 0; k < 4; k++) {            /* 0: a single answer behind a message that is stuck, 1: a transfer that has said everything, 2: ... beside one that runs, 3: the kernel has all of it */
+  for (int k = 0; k < 2; k++) {            /* 0: a transfer that has said everything, 1: ... beside one that runs */
     world_t *const w = world_new(2, 64);
     tls_front_t *const f = &w->f;
     tls_conn_t *const c = up(w, 0, 1, 0), *const d = up(w, 1, 2, 0);
@@ -206,28 +164,18 @@ static void test_xfer_last(void) {
     CHECK(xw_data(&x, 98) == 1 && xw_data(&y, 98) == 1 && xw_data(&z, 98) == 1 && tls_front_transfers(f, w->buf, 5) == 2 && c->x_left == 100);
     /* as long as all of them run nobody here counts, for however long */
     CHECK(tls_front_tick(f, 5000000) == -1 && c->last_from == -1);
-    if (k == 2) CHECK(xw_data(&x, 98) == 1);
-    else xw_end(w, &x, k ? TLS_X_COMPLETE : TLS_X_ANSWER);
-    if (k == 2) xw_end(w, &y, TLS_X_COMPLETE);
-    if (k == 3) {
-      xw_end(w, &y, TLS_X_COMPLETE);
-      tls_front_sent(f, c, 100, 5000000);
-      CHECK(tls_front_transfers(f, w->buf, 5000000) == 2);
-      tls_front_sent(f, c, 100, 5000000);
-      while (tls_front_transfers(f, w->buf, 5000000) > 0) {}
-      CHECK(c->out.octets == 0 && c->nended == 2 && c->nx == 2);
-    }
+    if (k) CHECK(xw_data(&x, 98) == 1);
+    xw_end(w, k ? &y : &x, TLS_X_COMPLETE);
     /* from the first look that finds the last word: the time before that was the thread's */
-    const int64_t t = 5000100, ms = k == 3 ? 60000 : 30000;
-    CHECK(tls_front_tick(f, t) == t + ms - (k == 3 ? 0 : 0) && c->last_from == t);
-    CHECK(tls_front_tick(f, t + 9) == t + ms && c->last_from == t);
-    /* what he takes counts: 500 octets make good a second (tls_proxy.c says how many) */
+    const int64_t t = 5000100, ms = 60000;
+    CHECK(tls_front_tick(f, t) == t + ms && c->last_from == t && tls_front_tick(f, t + 9) == t + ms && c->last_from == t);
     CHECK(tls_front_tick(f, t + ms - 1) == t + ms && c->state == TLS_C_UP);
+    /* what he takes counts */
     c->progress = t;
     tls_front_taken(c, 20000, t + ms - 1);
     CHECK(tls_front_tick(f, t + ms) == t + 20000 + ms && c->state == TLS_C_UP);
     (void)tls_front_rings(f);
-    CHECK(tls_front_tick(f, t + 20000 + ms) == -1 && rel_of(w, 0) == (1 | TLS_X_CUT) && rel_of(w, 1) == (1 | TLS_X_CUT) && rel_of(w, 2) == 0 && tls_front_rings(f) == 3 && f->nx == 1 && d->state == TLS_C_UP);
+    CHECK(tls_front_tick(f, t + 20000 + ms) == -1 && rel_of(w, 0) == 1 && rel_of(w, 1) == 1 && rel_of(w, 2) == 0 && tls_front_rings(f) == 3 && f->nx == 1 && d->state == TLS_C_UP);
     ENDS(c, TLS_WHY_STALLED, false);
     /* the mark of the use before, and one that says "aborted", are no last word */
     atomic_store(&w->mem->x[2].end.v, tls_x_end(9, TLS_X_COMPLETE, 0));
@@ -236,14 +184,13 @@ static void test_xfer_last(void) {
     CHECK(tls_front_tick(f, 9000000) == -1 && d->last_from == -1);
     world_free(w);
   }
-  /* the last word is said, everything is taken, and the next transfer of the connection runs: the time begins again with its last word */
+  /* everything is taken, and the next transfer of the connection runs: the time begins again with its last word */
   world_t *const w = world_new(1, 64);
   tls_front_t *const f = &w->f;
   tls_conn_t *const c = up(w, 0, 1, 0);
   xw_t x = xfer(w, c, 0, 1, 0);
   xw_end(w, &x, TLS_X_COMPLETE);
   CHECK(tls_front_tick(f, 1000) == 61000 && tls_front_transfers(f, w->buf, 1000) == 1);
-  tls_front_on_way(f, c, 0, 1000);
   CHECK(rel_of(w, 0) == 1);
   x = xfer(w, c, 0, 2, 0);
   CHECK(tls_front_tick(f, 500000) == -1 && c->last_from == -1);
@@ -267,7 +214,7 @@ static void test_xfer_close(void) {
     else CHECK(ask(w, c, 12, 0) && tls_front_queries(f) == 1 && hear(w, &h));
     if (k == 3) CHECK(xw_data(&x, 300) == 1 && xw_data(&x, 300) == 1 && tls_front_transfers(f, w->buf, 0) == 1);
     if (k == 1) CHECK(say(w, TLS_F_ANSWER, c, h.qid, 300) == 1 && tls_front_answers(f, 9, w->buf, 0) == 1);
-    CHECK(say(w, TLS_F_CLOSE, c, 0, 0) == 1 && tls_front_answers(f, 9, w->buf, 0) == 1 && f->nx == 0 && c->nx == 0 && rel_of(w, 0) == (k & 2 ? 1u | TLS_X_CUT : 0u));
+    CHECK(say(w, TLS_F_CLOSE, c, 0, 0) == 1 && tls_front_answers(f, 9, w->buf, 0) == 1 && f->nx == 0 && c->nx == 0 && rel_of(w, 0) == (k & 2 ? 1u : 0u));
     if (k & 1) {
       CHECK(c->state == TLS_C_LAST && c->out.octets == 302 && !tls_front_work(f) && tls_front_transfers(f, w->buf, 0) == 0);
       tls_front_sent(f, c, 302, 0);
@@ -275,16 +222,16 @@ static void test_xfer_close(void) {
     ENDS(c, TLS_WHY_ASKED, !(k & 2));
     world_free(w);
   }
-  /* one whose last message is here: it goes out as well, but the thread was told that the transfer was cut, and the end says the same */
+  /* one whose last message is here: the client gets it whole, and an end in order */
   world_t *const w = world_new(1, 64);
   tls_conn_t *const c = up(w, 0, 1, 0);
   xw_t x = xfer(w, c, 0, 1, 0);
   CHECK(xw_data(&x, 300) == 1 && tls_front_transfers(&w->f, w->buf, 0) == 1);
   xw_end(w, &x, TLS_X_COMPLETE);
   CHECK(tls_front_transfers(&w->f, w->buf, 0) == 1 && say(w, TLS_F_CLOSE, c, 0, 0) == 1 && tls_front_answers(&w->f, 9, w->buf, 0) == 1 && c->state == TLS_C_LAST);
-  CHECK(rel_of(w, 0) == (1 | TLS_X_CUT) && c->nended == 0);
+  CHECK(rel_of(w, 0) == 1);
   tls_front_sent(&w->f, c, 302, 0);
-  ENDS(c, TLS_WHY_ASKED, false);
+  ENDS(c, TLS_WHY_ASKED, true);
   world_free(w);
 }
 
@@ -401,10 +348,8 @@ static void test_xfer_hostile(void) {
   g_gap_w = w;
   g_gap_x = &x;
   g_tls_test_x_gap = gap_writes;
-  CHECK(tls_front_transfers(&w->f, w->buf, 0) == 1 && !w->f.broken && c->out.octets == 42 && tls_front_transfers(&w->f, w->buf, 0) == 1 && c->nended == 1);
+  CHECK(tls_front_transfers(&w->f, w->buf, 0) == 1 && !w->f.broken && c->out.octets == 42 && tls_front_transfers(&w->f, w->buf, 0) == 1 && rel_of(w, 0) == 1);
   tls_front_sent(&w->f, c, 42, 0);
-  tls_front_on_way(&w->f, c, 0, 0);
-  CHECK(rel_of(w, 0) == 1);
   g_tls_test_x_gap = NULL;
   /* the next use of the channel begins at 0 again */
   x = xfer(w, c, 0, 2, 0);
@@ -450,8 +395,7 @@ static void test_xfer_hostile(void) {
   static const struct { const char *what; uint64_t end; uint32_t tail; int r; tls_broken_t why; } p[] = {
     { "an old mark", (uint64_t)8 << 40 | (uint64_t)TLS_X_ABORTED << 32, 0, 0, TLS_OK },
     { "a mark that says it runs", (uint64_t)9 << 40 | 77, 0, 0, TLS_OK },
-    { "an unknown mark", (uint64_t)9 << 40 | (uint64_t)4 << 32, 0, -1, TLS_BAD_CHANNEL },
-    { "an answer before its end", (uint64_t)9 << 40 | (uint64_t)TLS_X_ANSWER << 32 | 48, 0, -1, TLS_BAD_CHANNEL },
+    { "an unknown mark", (uint64_t)9 << 40 | (uint64_t)3 << 32, 0, -1, TLS_BAD_CHANNEL },
     { "complete before its end", (uint64_t)9 << 40 | (uint64_t)TLS_X_COMPLETE << 32 | 48, 0, -1, TLS_BAD_CHANNEL },
     { "complete, and more behind it", (uint64_t)9 << 40 | (uint64_t)TLS_X_COMPLETE << 32, 48, -1, TLS_BAD_CHANNEL },
     { "a position beyond the ring", 0, TLS_X_CAP + 8, -1, TLS_BAD_POSITION },
@@ -467,16 +411,6 @@ static void test_xfer_hostile(void) {
     const int r = tls_front_transfers(&w->f, w->buf, 0);
     if (r != p[i].r || w->f.broken != p[i].why) printf("  (%s: %d, %s)\n", p[i].what, r, tls_broken_text(w->f.broken));
     CHECK(r == p[i].r && w->f.broken == p[i].why);
-    world_free(w);
-  }
-  /* complete, and then more all the same */
-  for (int k = 0; k < 2; k++) {
-    w = world_new(1, 64);
-    x = xfer(w, up(w, 0, 1, 0), 2, 9, 0);
-    xw_end(w, &x, TLS_X_COMPLETE);
-    CHECK(tls_front_transfers(&w->f, w->buf, 0) == 1 && !tls_front_work(&w->f) && xw_data(&x, 30) == 1);
-    if (k) xw_end(w, &x, TLS_X_COMPLETE);
-    CHECK(tls_front_work(&w->f) && tls_front_transfers(&w->f, w->buf, 0) == -1 && w->f.broken == TLS_BAD_CHANNEL);
     world_free(w);
   }
 }
@@ -597,7 +531,7 @@ static void test_xfer_back(void) {
 
 static void test_xfer_owed(void) {
   printf("[Backend: when a channel is owed]\n");
-  enum { RUNS = 0, SENT_ALL, HAS_CLOSED, ABORTED, COMPLETE, COMPLETE_TAKEN, ANSWER, ANSWER_TAKEN, N };      /* (complete and taken: the client may not have it yet, and the thread waits) */
+  enum { RUNS = 0, SENT_ALL, HAS_CLOSED, ABORTED, COMPLETE, COMPLETE_TAKEN, N };
   for (int k = 0; k < N; k++) {
     world_t *const w = world_new(2, 1);
     tls_xfers_t *const t = &w->t;
@@ -606,18 +540,16 @@ static void test_xfer_owed(void) {
     CHECK(tls_x_put(x, g_x_msg, 100, 0) == 1);
     if (k == HAS_CLOSED) tls_xfers_closed(t, 0, 5);
     if (k == ABORTED) tls_x_mark(x, TLS_X_ABORTED);
-    if (k == COMPLETE || k == COMPLETE_TAKEN) tls_x_mark(x, TLS_X_COMPLETE);
-    if (k >= ANSWER) tls_x_mark(x, TLS_X_ANSWER);
-    if (k == SENT_ALL || k == COMPLETE_TAKEN || k == ANSWER_TAKEN) atomic_store(&w->mem->x[0].head.v, tls_frame_size(100));
-    if (k == ABORTED || k >= ANSWER) tls_x_gone(x);      /* (nobody but kd-tls waits) */
-    const bool owed = k == HAS_CLOSED || k == ABORTED || k == ANSWER_TAKEN;
+    if (k >= COMPLETE) tls_x_mark(x, TLS_X_COMPLETE);
+    if (k == SENT_ALL || k == COMPLETE_TAKEN) atomic_store(&w->mem->x[0].head.v, tls_frame_size(100));
+    if (k >= ABORTED) tls_x_gone(x);      /* (nobody but kd-tls waits) */
+    const bool owed = k == HAS_CLOSED || k == ABORTED || k == COMPLETE_TAKEN;
     for (int i = 0; i < 35; i++) CHECK(tls_xfers_tick(t, tick++) == TLS_OK && x->owed == owed);
     /* x_head goes somewhere else: no time is won by that */
-    if (k == ANSWER_TAKEN) atomic_store(&w->mem->x[0].head.v, 0);
+    if (k == COMPLETE_TAKEN) atomic_store(&w->mem->x[0].head.v, 0);
     CHECK(tls_xfers_tick(t, tick) == (owed ? TLS_BAD_SILENT : TLS_OK));
-    /* given back in the last moment, whether the client has got it or not */
+    /* given back in the last moment */
     give_back(w, x);
-    if (k & 1) atomic_fetch_or(&w->mem->x[0].rel.v, TLS_X_CUT);
     CHECK(tls_xfers_tick(t, tick) == TLS_OK && x->released && tls_xfers_tick(t, tick + 100) == TLS_OK);
     world_free(w);
   }
@@ -625,19 +557,13 @@ static void test_xfer_owed(void) {
   world_t *const w = world_new(2, 1);
   tls_xout_t *x = took(w, 0, 0, 5, 0, 0);
   CHECK(tls_x_put(x, g_x_msg, 100, 0) == 1);
-  tls_x_mark(x, TLS_X_ANSWER);
+  tls_x_mark(x, TLS_X_COMPLETE);
   for (uint32_t i = 0; i < 1000; i++) CHECK(tls_xfers_tick(&w->t, i) == TLS_OK);
   atomic_store(&w->mem->x[0].head.v, tls_frame_size(100));
   for (uint32_t i = 1000; i < 1035; i++) CHECK(tls_xfers_tick(&w->t, i) == TLS_OK);
   CHECK(tls_xfers_tick(&w->t, 1035) == TLS_BAD_SILENT);
-  /* the thread ran out of time and says aborted: from then on */
   give_back(w, x);
   x = took(w, 1, 0, 5, 0, 0);
-  CHECK(tls_x_put(x, g_x_msg, 100, 0) == 1);
-  tls_x_mark(x, TLS_X_COMPLETE);
-  CHECK(tls_xfers_tick(&w->t, 2000) == TLS_OK && !x->owed);
-  tls_x_mark(x, TLS_X_ABORTED);
-  CHECK(tls_xfers_tick(&w->t, 2001) == TLS_OK && x->owed && tls_xfers_tick(&w->t, 2035) == TLS_OK && tls_xfers_tick(&w->t, 2036) == TLS_BAD_SILENT);
   /* a number that was never in use here is no release */
   atomic_store(&w->mem->x[1].rel.v, x->use + 1);
   CHECK(tls_xfers_tick(&w->t, 2002) == TLS_BAD_CHANNEL && !x->released);
@@ -686,28 +612,17 @@ static void test_xfer_thread(void) {
   CHECK(tls_x_put(x, g_x_msg, 11, 0) == -1 && tls_x_put(x, g_x_msg, TLS_FRAME_MAX + 1, 0) == -1);
   /* told to stop: everywhere */
   tls_xfers_closed(&w->t, 0, 5);
-  CHECK(tls_x_work(x) && tls_x_put(x, g_x_msg, 12, 0) == -1 && tls_x_released(x, 0) == -1);
+  CHECK(tls_x_work(x) && tls_x_put(x, g_x_msg, 12, 0) == -1);
   atomic_store(&x->stop, false);
-  /* given back in the middle: the client has gone; at the end it is complete only when everything was taken (A4) */
+  /* its last word is where its last message ends; given back before that: the client has gone */
   tls_x_mark(x, TLS_X_COMPLETE);
-  CHECK(atomic_load(&m->end.v) == tls_x_end(1, TLS_X_COMPLETE, x->r.pos) && x->need == 0 && tls_x_released(x, 0) == 0 && !tls_x_work(x));
+  CHECK(atomic_load(&m->end.v) == tls_x_end(1, TLS_X_COMPLETE, x->r.pos) && atomic_load(&x->said) == atomic_load(&m->end.v));
   give_back(w, x);
-  CHECK(tls_x_work(x) && tls_x_released(x, 0) == -1 && strstr(x->why, "client") && tls_x_put(x, g_x_msg, 12, 0) == -1);
-  while (tls_ring_get(&rd, &f, w->buf, &why) == 1) {}
-  CHECK(rd.pos == x->r.pos && tls_x_released(x, 0) == 1);
-  atomic_store(&m->rel.v, 1 | TLS_X_CUT);  /* ... and the client has it */
-  CHECK(tls_x_work(x) && tls_x_released(x, 0) == -1 && strstr(x->why, "client"));
-  /* the wait for the release has the same limits */
+  CHECK(tls_x_work(x) && tls_x_put(x, g_x_msg, 12, 0) == -1 && strstr(x->why, "client"));
   tls_x_gone(x);
   x = took(w, 0, 0, 5, 1000, 0);
-  tls_x_mark(x, TLS_X_COMPLETE);
-  CHECK(tls_x_released(x, 999) == 0 && tls_x_released(x, 1000) == -1);
-  /* a client that takes a message in small pieces, or the last octets from the kernel: x_head stands still, x_moved does not */
-  x->moved_at = 0;
+  /* a client that takes a message in small pieces: x_head stands still, x_moved does not */
   atomic_fetch_add(&m->moved.v, 1);
-  CHECK(tls_x_released(x, 5000) == 0 && tls_x_wait_ms(x, 5000) == 1000 && tls_x_released(x, 5999) == 0 && tls_x_released(x, 6000) == -1);
-  atomic_fetch_add(&m->moved.v, 1);
-  x->need = 8;
   CHECK(tls_x_put(x, g_x_msg, 900, 6500) == 1 && tls_x_put(x, g_x_msg, 900, 7000) == 0 && tls_x_put(x, g_x_msg, 900, 7499) == 0);
   atomic_fetch_add(&m->moved.v, 1);
   CHECK(tls_x_put(x, g_x_msg, 900, 7499) == 0 && tls_x_put(x, g_x_msg, 900, 8498) == 0 && tls_x_put(x, g_x_msg, 900, 8499) == -1);
@@ -715,7 +630,7 @@ static void test_xfer_thread(void) {
   for (int k = 0; k < 2; k++) {
     x = took(w, 1 + k, 0, 5, 0, 0);
     atomic_store(&w->mem->x[1 + k].head.v, 8);
-    CHECK((k ? tls_x_released(x, 0) : tls_x_put(x, g_x_msg, 12, 0)) == -1 && atomic_load(&x->bad) == TLS_BAD_POSITION);
+    CHECK((k ? tls_x_space(x, 12, 0) : tls_x_put(x, g_x_msg, 12, 0)) == -1 && atomic_load(&x->bad) == TLS_BAD_POSITION);
     x->need = 40;
     CHECK(tls_x_work(x) && tls_xfers_tick(&w->t, 1) == TLS_BAD_POSITION);
     atomic_store(&x->bad, k ? TLS_BAD_POSITION : TLS_OK);
@@ -732,7 +647,7 @@ static void test_xfer_thread(void) {
 
 static void test_xfer(void) {
   test_xfer_front();
-  test_xfer_end();
+  test_xfer_moved();
   test_xfer_last();
   test_xfer_close();
   test_xfer_gate();

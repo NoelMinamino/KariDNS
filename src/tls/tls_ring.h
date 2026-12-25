@@ -80,16 +80,14 @@ typedef struct { _Alignas(128) _Atomic uint32_t v; } tls_word_t;      /* alone o
 typedef struct { _Alignas(128) _Atomic uint32_t taken, rung; } tls_rings_t;      /* of a waker, for a diagnosis: wishes it took away, bells it rang */
 typedef struct { _Alignas(128) _Atomic uint64_t v; } tls_word64_t;
 /* A channel.  All words are 0 when a use begins (the Backend, which starts a use only when the last one is given back).  A use has a number of 24 bits that is never 0 and counts up */
-/* COMPLETE: given back when the client's kernel has all of it.  ANSWER: a single message, which is no more than any other answer: given back when karidns-tls has taken it */
-enum { TLS_X_RUNS = 0, TLS_X_COMPLETE, TLS_X_ABORTED, TLS_X_ANSWER };
-#define TLS_X_CUT 0x80000000u              /* in rel: the connection has ended before the client had everything */
+enum { TLS_X_RUNS = 0, TLS_X_COMPLETE, TLS_X_ABORTED };
 typedef struct {
   tls_word_t tail, head;                   /* written by: kd-axfr, karidns-tls */
-  tls_word_t wait;                         /* what the sleeping kd-axfr waits for: TLS_WANT_ROOM, for the release as well */
+  tls_word_t wait;                         /* what the sleeping kd-axfr waits for: TLS_WANT_ROOM */
   tls_rings_t rings;                       /* of kd-axfr as a waker */
   tls_word_t moved;                        /* karidns-tls: goes up when the client has taken something */
-  tls_word64_t end;                        /* kd-axfr, after its last octet: use << 40 | TLS_X_COMPLETE, _ABORTED or _ANSWER << 32 | the last position */
-  tls_word_t rel;                          /* karidns-tls: the use that is given back, and TLS_X_CUT or not.  It touches nothing of the channel any more, but for a wish in `wait` */
+  tls_word64_t end;                        /* kd-axfr, after its last octet: use << 40 | TLS_X_COMPLETE or _ABORTED << 32 | the last position */
+  tls_word_t rel;                          /* karidns-tls: the use that is given back.  It touches nothing of the channel any more, but for a wish in `wait` */
   _Alignas(4096) uint8_t data[TLS_X_CAP];
 } tls_xmem_t;
 typedef struct {

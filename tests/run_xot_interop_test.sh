@@ -4,7 +4,7 @@
 #   2  what must not arrive: a zone for clients with a certificate, asked without one, with an expired one and with one of another CA; a zone for a key and a certificate, asked with the certificate only
 #   3  karidns has counted them as transfers over TLS, has blamed nobody, and none runs any more
 # NAMED and NSD name the programs (default: named and nsd of the PATH or /usr/local/sbin); each one that is not there: SKIP.  SKIP (exit 0, with the reason) without FreeBSD or the openssl command.
-# About 20 s.  Not as root: named and nsd keep the user of the test.
+# One or two seconds.  Not as root: named and nsd keep the user of the test.
 set -u
 
 DIR="$(cd "$(dirname "$0")" && pwd)"

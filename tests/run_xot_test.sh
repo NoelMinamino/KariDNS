@@ -6,9 +6,9 @@
 #      loaded, another one, a karidns-tls that is killed after them.  A zone for `transport tls { any; }` is only ever given to a client whose certificate the ca-file of the configuration in force accepts
 #   D  one connection: 5 transfers of the same zone and 50 queries, all at once; the queries do not wait for the transfers
 #   E  clients that ask and leave at once, and one that reads the last octets slowly for longer than karidns-tls may keep a channel: nobody is called broken, and no channel is lost; one that
-#      takes nothing for 45 s with 60 KB to come: it gets all of it, and the log calls the transfer ended only then; one that leaves instead: aborted
+#      takes nothing for 45 s with 60, 100 or 180 KB to come: it gets all of it; one that leaves in the middle: aborted
 #   F  a client that reads nothing: DNS over TLS and TCP go on, max-transfer-idle-out ends it; more transfers than transfers-out, and more than the 32 channels: SERVFAIL; as many as transfers-out
-#      and each next one asked for as soon as one has its end: none is refused; one connection that takes all channels and reads nothing: cut after half a minute
+#      and each next one asked for as soon as one has its end: none is refused; one connection that takes all channels and reads nothing: cut after a minute
 #   G  during a transfer: a reload (it goes on, with the old zone), karidns-tls killed, karidns-tls stopped (SIGSTOP), a crash of the server with restart-on-crash, its end.  A transfer that was cut is
 #      seen as cut by its client, without a close_notify
 # The hostile programs are in run_dot_hostile_test.sh.  SKIP (exit 0, with the reason) without FreeBSD or the openssl command; without IO::Socket::SSL the
@@ -293,52 +293,50 @@ if [ $HAVE_SSL = 1 ]; then
     wait_for 20 test -f "$W/idle" && wait_for 5 running 1 && dot_ok && tcp_ok && udp_ok && pass "beside a client that reads nothing DNS over TLS, TCP and UDP are answered" || fail "beside a client that reads nothing: $(cat "$W/idle.out")"
 
     # ---------------------------------------------------------------- E
-    ended() { tail -n "+$((_late0 + 1))" "$W/logs/xo.log" | grep -c "mid.test/IN'.*$1"; }
-    _late0=$(xo_lines); xc late mid.test 60000 45 "$W/late" > "$W/late.out" 2>&1 &
-    LATE=$!; BG="$BG $LATE"
-    wait_for 30 test -f "$W/late" || fail "a client that stops before the end: $(cat "$W/late.out")"
+    LATE=""
+    for n in 60000 100000 180000; do       # (the last ones are in karidns-tls and its channel, and not only in the kernel)
+        xc late mid.test $n 45 "$W/late$n" > "$W/late$n.out" 2>&1 &
+        LATE="$LATE $!"; BG="$BG $!"
+    done
+    for n in 60000 100000 180000; do wait_for 30 test -f "$W/late$n" || fail "a client that stops before the end: $(cat "$W/late$n.out")"; done
     xc slow big.test 131072 70 > "$W/slow.out" 2>&1 &
     SLOW=$!; BG="$BG $SLOW"
     o=$(xc leave big.test 150)
-    left() { [ "$(stat_of transfers)" -le 3 ]; }
+    left() { [ "$(stat_of transfers)" -le 5 ]; }
     [ "$o" = "left=150" ] && wait_for 20 left && [ "$(stat_of link_broken)" = 0 ] && [ "$(stat_of starts)" = "$STARTS" ] && pass "150 clients that ask and leave: no channel is lost, and karidns-tls is not blamed" \
         || fail "clients that leave: $o; running $(stat_of transfers), broken $(stat_of link_broken), starts $(stat_of starts)"
 
     # ---------------------------------------------------------------- F
-    # (on one connection: beside the ones that run already)
-    # (the log takes 50 lines a second, and the clients before have had them)
-    _s=$(($(date +%s) + 1)); later() { [ "$(date +%s)" -gt "$_s" ]; }
-    wait_for 5 later; was=$(stat_of transfers); o=$(xc many big.test 40)
-    [ "$o" = "whole=$((32 - was)) refused=$((8 + was))" ] && grep -q "quota reached (32 transfers over TLS at the same time)" "$W/logs/xo.log" && pass "40 more at once beside $was: 32 have a channel and are whole, the others are answered SERVFAIL ($o)" \
-        || fail "more than 32 at once, beside $was: $o; the log: $(grep -i quota "$W/logs/xo.log" | head -2)"
-    _early=$(ended 'AXFR ended'); [ ! -s "$W/late.out" ] || _early="(too late to say)"
+    wait $LATE
+    for n in 60000 100000 180000; do
+        o=$(cat "$W/late$n.out"); [ "$o" = whole ] && pass "a client that takes nothing for 45 s, with $((n / 1000)) KB to come, gets all of it" || fail "a client that takes nothing for 45 s, $n octets: $o"
+    done
     wait "$SLOW"; o=$(cat "$W/slow.out")
     [ "${o#whole seconds=}" -ge 65 ] 2>/dev/null && _o=slow || _o=$o
     case $_o in slow) pass "a client that reads the end of a zone at 800 octets a second for 70 s has the whole zone ($o)" ;; *) fail "a slow reader: $o" ;; esac
-    # (the other one began a moment before it, and goes on after 45 s too)
-    wait "$LATE"; o=$(cat "$W/late.out")
-    [ "$o" = whole ] && pass "a client that takes nothing for 45 s, with 60 KB to come, gets all of it" || fail "a client that takes nothing for 45 s: $o"
-    twice() { [ "$(ended 'AXFR ended')" = 2 ]; }
-    [ "$_early" = 1 ] && wait_for 10 twice && [ "$(ended aborted)" = 0 ] && pass "... and the log calls its transfer ended then, and not before" || fail "the log of that transfer: ended $_early times while it stood still (1: the one before it), $(ended 'AXFR ended') times at the end, aborted $(ended aborted) times"
-    _late0=$(xo_lines); o=$(xc late mid.test 60000 1 "$W/late2" leave)
-    gave_up() { [ "$(ended 'AXFR aborted: the client has closed the connection')" = 1 ]; }
-    [ "$o" = left ] && wait_for 10 gave_up && [ "$(ended 'AXFR ended')" = 1 ] && pass "one that leaves with 60 KB to come: aborted, and not called ended" || fail "one that leaves before the end: $o; ended $(ended 'AXFR ended') times (1: the one before it); $(tail -2 "$W/logs/xo.log")"
+    _l0=$(xo_lines); o=$(xc leave big.test 1)
+    [ "$o" = "left=1" ] && wait_for 10 said "$_l0" "big.test/IN'.*AXFR aborted: the client has closed the connection" && pass "one that leaves in the middle of a zone: aborted" || fail "one that leaves: $o; $(tail -2 "$W/logs/xo.log")"
     [ "$(stat_of link_broken)" = 0 ] && [ "$(stat_of starts)" = "$STARTS" ] && pass "... and karidns-tls is not blamed for it" || fail "after a slow reader: broken $(stat_of link_broken), starts $(stat_of starts)"
     wait_for 90 said "$_idle0" "big.test/IN'.*aborted: the client takes nothing (max-transfer-idle-out)" && pass "max-transfer-idle-out 1 ends the client that reads nothing" || fail "max-transfer-idle-out: $(tail -2 "$W/logs/xo.log")"
     : > "$W/idle.go"; wait "$IDLE"
     [ "$(cat "$W/idle.out")" = "cut close_notify=0" ] && wait_for 10 none_run && pass "... which sees that it was cut" || fail "the idle client: $(cat "$W/idle.out"); running $(stat_of transfers)"
+    # (nothing else runs now)
+    _l0=$(xo_lines); o=$(xc many big.test 40)
+    [ "$o" = "whole=32 refused=8" ] && said "$_l0" "quota reached (32 transfers over TLS at the same time)" && pass "40 at once on one connection: 32 have a channel and are whole, the others are answered SERVFAIL" \
+        || fail "more than 32 at once: $o; the log: $(grep -i quota "$W/logs/xo.log" | head -2)"
     conf 4; ctl reload >/dev/null 2>&1
     _l0=$(xo_lines); o=$(xc many big.test 6)
     [ "$o" = "whole=4 refused=2" ] && said "$_l0" "quota reached (transfers-out 4)" && pass "transfers-out 4, by a reload: 6 at once, 2 are answered SERVFAIL" || fail "transfers-out 4: $o"
-    # a transfer that the client has not acknowledged yet has no place in transfers-out any more: its next request comes with that acknowledgement, or before it on another connection
-    conf 10; ctl reload >/dev/null 2>&1
-    for one in "rounds tiny.test 1000 20" "turns tiny.test 10000 8" "turns tiny.test 10000 10" "turns big.test 40 10"; do
-        set -- $one; o=$(xc "$@")
+    # a transfer that the client has not acknowledged yet has neither a place in transfers-out nor a channel: the next request comes with that acknowledgement, or 40 ms before it on another connection
+    for one in "10 rounds tiny.test 1000 20" "10 rounds tiny.test 2000 60" "10 turns tiny.test 10000 8" "10 turns tiny.test 10000 10" "10 turns big.test 40 10" "16 turns tiny.test 10000 16"; do
+        set -- $one; _lim=$1; shift
+        conf $_lim; ctl reload >/dev/null 2>&1
+        o=$(xc "$@")
         [ $1 = rounds ] && _how="one at a time over $4 connections" || _how="$4 at a time"
-        [ "$o" = "whole=$3 refused=0" ] && pass "transfers-out 10: $3 transfers of $2, $_how: none is refused" || fail "transfers-out 10, $3 transfers of $2, $_how: $o; $(grep quota "$W/logs/xo.log" | tail -1)"
+        [ "$o" = "whole=$3 refused=0" ] && pass "transfers-out $_lim: $3 transfers of $2, $_how: none is refused" || fail "transfers-out $_lim, $3 transfers of $2, $_how: $o; $(grep quota "$W/logs/xo.log" | tail -1)"
     done
     # one connection that reads nothing and has asked for more than there are channels: small zones, which keep no place in transfers-out, and answers "up to date", which have no thread.  All 32 are
-    # its own then, and after half a minute they belong to the others again (max-transfer-idle-out has nothing to do with it)
+    # its own then, and after a minute they belong to the others again (max-transfer-idle-out has nothing to do with it)
     conf 10; ctl reload >/dev/null 2>&1
     for one in "fat.test 60 $W/h1" "tiny.test 60 $W/h2 ixfr all.fat.test"; do
         set -- $one; _n=$1; _f=$3
@@ -346,7 +344,7 @@ if [ $HAVE_SSL = 1 ]; then
         CL=$!; BG="$BG $CL"
         taken() { [ "$(xc ask tiny.test)" = "rcode=2 ede=0 records=0" ]; }
         free() { [ "$(xc ask tiny.test)" = "rcode=0 ede=-1 records=5" ]; }
-        wait_for 20 taken; _was=$?; _t0=$(date +%s); wait_for 70 free; _is=$?; _t1=$(date +%s)
+        wait_for 20 taken; _was=$?; _t0=$(date +%s); wait_for 100 free; _is=$?; _t1=$(date +%s)
         : > "$_f.go"; wait "$CL"; o=$(cat "$_f.out")
         [ "$_was$_is" = 00 ] && [ "$o" = cut ] && pass "a client that reads nothing and asks for $_n 60 times: it has all channels, and is cut after $((_t1 - _t0)) s" \
             || fail "a client that has all channels ($_n): taken $_was, free again $_is (0: yes) after $((_t1 - _t0)) s; it says $o; running $(stat_of transfers)"

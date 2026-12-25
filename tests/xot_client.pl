@@ -17,8 +17,7 @@
 #   xot_client.pl PORT stall  ZONE FILE                   asks, reads nothing, makes FILE when the answer has begun, and goes on when FILE.go is there (a client that is to be cut while it waits):
 #                                                         "whole", or "cut close_notify=0|1"
 #   xot_client.pl PORT slow   ZONE OCTETS SECONDS         reads up to the last OCTETS, and then 800 of them a second for SECONDS: "whole seconds=N"
-#   xot_client.pl PORT late   ZONE OCTETS SECONDS FILE [leave]    reads up to the last OCTETS, makes FILE and takes nothing for SECONDS; then the rest: "whole", or "cut N octets short";
-#                                                         leave: it closes instead: "left"
+#   xot_client.pl PORT late   ZONE OCTETS SECONDS FILE    reads up to the last OCTETS, makes FILE and takes nothing for SECONDS; then the rest: "whole", or "cut N octets short"
 # Exit status 1 when a connection cannot be made.  A message that is none, or not of this client, ends it with a line "BAD ...".
 use strict;
 use warnings;
@@ -231,7 +230,7 @@ eval {
         while (length $rest >= 2) { my $l = unpack 'n', $rest; last if length $rest < 2 + $l; $last = (look(substr $rest, 2, $l))[3]; substr($rest, 0, 2 + $l) = '' }
         print $got == $size && $last == 6 && $rest eq '' ? 'whole' : "BAD $got of $size octets", ' seconds=', int(time - $t0), "\n";
     } elsif ($mode eq 'late') {
-        my ($zone, $octets, $secs, $file, $leave) = @arg;
+        my ($zone, $octets, $secs, $file) = @arg;
         my $s = dial();
         put($s, query(7, $zone, 252));
         reads($s, { 7 => 'x' })->{whole} == 1 or die "BAD first transfer\n";
@@ -244,7 +243,6 @@ eval {
         close $f;
         alarm 0;
         sleep $secs;
-        if ($leave) { print "left\n"; exit 0 }
         alarm 60;
         while ($got < $size && sysread $s, my $c, 16384) { $got += length $c }
         print $got == $size ? "whole\n" : 'cut ' . ($size - $got) . " octets short\n";

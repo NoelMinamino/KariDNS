@@ -2319,9 +2319,8 @@ static void xfr_out_leave_place(void) {
 }
 
 /* One message of a transfer, or its one error answer, to the client.  NULL, or why it could not be sent.
- * last: over TLS the thread lives on after it, until the client has everything, but its place in transfers-out does not wait for that: a secondary asks for its next zone with the same packet that
- * says that it has this one, and would be refused although it keeps to the limit.  The place is given back just before the message can be seen, for the same reason, and not before there is room for
- * it.  (Over TCP it is at the end of the thread, which comes when the kernel has the message) */
+ * last: over TLS the client asks for its next zone on the same connection as soon as it has this message, and would be refused if this thread still had its place in transfers-out, although it keeps to
+ * the limit.  So the place is given back just before the message can be seen, and not before there is room for it.  (Over TCP it is at the end of the thread) */
 static const char *xfr_out_send(const xfr_out_t *out, const uint8_t *msg, size_t len, bool last) {
   if (out->ops) {
     const char *const why = last ? out->ops->room(out->ch, len) : NULL;
@@ -2332,10 +2331,9 @@ static const char *xfr_out_send(const xfr_out_t *out, const uint8_t *msg, size_t
   return send_tcp_dns_message(out->fd, msg, len) < 0 ? "the message could not be sent to the client (closed, or a time limit of the transfer)" : NULL;      /* RFC 7766 §8 */
 }
 
-/* That was the last one.  NULL, or why the client does not get them all.  (Over TCP the kernel has them, and the connection is closed behind them) */
-static const char *xfr_out_complete(const xfr_out_t *out) { return out->ops ? out->ops->complete(out->ch) : NULL; }
-static void xfr_out_answered(const xfr_out_t *out) {
-  if (out->ops) out->ops->answered(out->ch);
+/* That was the last one.  (Over TCP the kernel has them, and the connection is closed behind them) */
+static void xfr_out_complete(const xfr_out_t *out) {
+  if (out->ops) out->ops->complete(out->ch);
 }
 
 static uint8_t xfr_tap_proto(const xfr_out_t *out) { return out->transport == XFR_OVER_TLS ? DNSTAP_PROTO_DOT : IPPROTO_TCP; }
@@ -2541,7 +2539,7 @@ static void axfr_send_error(const xfr_out_t *out, const uint8_t *req, uint16_t r
                      (const struct sockaddr *)client_addr, client_len,
                      has_server_addr ? (const struct sockaddr *)server_addr : NULL,
                      has_server_addr, xfr_tap_proto(out));
-  if (!xfr_out_send(out, res_buf, copy_len, true)) xfr_out_answered(out);
+  if (!xfr_out_send(out, res_buf, copy_len, true)) xfr_out_complete(out);
 }
 
 /* Extended AXFR (KariDNS 拡張) でしか運べないデータがゾーンにあるか。無ければ拡張を求める
@@ -3276,8 +3274,7 @@ start_done:
     if (axfr_emit_item(&ec, NULL, current_zone, frame_rr) < 0) goto axfr_error;
   }
   if (axfr_ec_finish(&ec) < 0) goto axfr_error;
-  if (ixfr_asked && client_up_to_date) xfr_out_answered(out);
-  else if ((ec.why = xfr_out_complete(out)) != NULL) goto axfr_error;
+  xfr_out_complete(out);
 
   if (!(ixfr_asked && client_up_to_date))        /* (an up-to-date poll is the one line above) */
     xfr_log_ended(cip, cport, entry->domain, mn, &ec, &t0, current_serial);
@@ -3385,7 +3382,7 @@ static bool axfr_send_up_to_date_from_apex(axfr_worker_args_t *a, tsig_key_t *ts
   ec.answers = 1;
   xfr_arm_out_limits(a);
   const bool sent = axfr_ec_finish(&ec) == 0;
-  if (sent) xfr_out_answered(&a->out);
+  if (sent) xfr_out_complete(&a->out);
   xfr_out_count(a->out.transport, sent ? XFR_OUT_DONE : XFR_OUT_ABORTED);
   if (sent)                        /* (a failed send: the client is gone, the connection is closed below) */
     xfr_log_udp_ixfr(cip, cport, zname, client_serial, serial, true, true);
