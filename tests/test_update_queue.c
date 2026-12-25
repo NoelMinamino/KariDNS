@@ -21,6 +21,7 @@
 #include "dns_dynamic_update.h"
 #include "dns_epoch_rcu.h"
 #include "dns_log.h"
+#include "dns_long_work.h"
 #include "dns_query_engine.h"
 #include "dns_snapshot_rcu.h"
 #include "dns_update_queue.h"
@@ -49,6 +50,7 @@ static char g_log[512];
 _Atomic(worker_ctx_t *) g_worker_ctxs;     /* (dns_epoch_rcu.c) */
 _Atomic int g_worker_count;
 
+_Thread_local long_work_t *t_long_work;    /* (dns_zone_parser.c) */
 static _Thread_local bool t_elsewhere, t_passed;
 static _Thread_local time_t t_at;
 static _Thread_local int t_port;
@@ -118,7 +120,7 @@ int process_dns_update_again(const uint8_t *req, size_t req_len, uint8_t *res, s
                           bool is_tcp, const rate_limit_config_t **out_rrl_cfg, zone_db_snapshot_t *snap, zone_db_entry_t **entry) {
   *entry = NULL;
   (void)comp_ctx, (void)snap;
-  CHECK(qtype == 6 && qname[0] && strcmp(client_ip, "192.0.2.1") == 0);
+  CHECK(qtype == 6 && qname[0] && strcmp(client_ip, "192.0.2.1") == 0 && t_long_work && t_long_work->since_us == 0);
   CHECK(is_tcp ? max_res_len == 65535 && res_cap == 0 && !out_rrl_cfg : max_res_len == 512 && res_cap == 65535 && out_rrl_cfg != NULL);
   if (out_rrl_cfg) *out_rrl_cfg = &g_rrl;
   const unsigned n = (unsigned)req[0] << 8 | req[1];
@@ -157,7 +159,7 @@ static void answer(update_place_t *p, uint8_t *full, int len, bool keep) {
   CHECK(((uintptr_t)full & 63) == 0 && p->udp_frame == (p->udp ? 1234 : 0));
   const uint8_t *const res = full + sizeof(udp_ipc_t);
   const unsigned n = (unsigned)p->msg[0] << 8 | p->msg[1];
-  CHECK(t_at == 0 && !t_elsewhere);        /* (nothing of this update is left for the next one) */
+  CHECK(t_at == 0 && !t_elsewhere && !t_long_work);      /* (nothing of this update is left for the next one) */
   CHECK(len <= 0 || (len == (int)p->len && res[0] == p->msg[0] && res[1] == p->msg[1]));
   pthread_mutex_lock(&g_lock);
   g_keep[n] = keep;

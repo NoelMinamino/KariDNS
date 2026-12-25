@@ -1,4 +1,5 @@
 #include "dns_zone_parser.h"
+#include "dns_long_work.h"
 #include "dns_utils.h"
 #include "dns_diag.h"   /* the codes only (dns_diag_code_t): parse_error_t.diag_code */
 #include "dns_siphash.h"
@@ -3194,6 +3195,7 @@ static int cmp_canonical_nsec_ptr(const void *a, const void *b) {
 }
 
 static int cmp_canonical_name_ptr(const void *a, const void *b) {
+  long_work_step();
   const char *s1 = *(const char * const *)a;
   const char *s2 = *(const char * const *)b;
   return compare_canonical_name(s1, s2);
@@ -3551,6 +3553,7 @@ static void harmonize_rrset_ttls(zone_arena_t *arena) {
   for (size_t i = 0; i < tab_size; i++)
     tab[i] = -1;
   for (size_t i = 0; i < arena->count; i++) {
+    long_work_step();
     dns_record_t *ri = &arena->records[i];
     if (!ri->name || ri->type_code == 46) {
       rep[i] = -1;
@@ -3632,6 +3635,26 @@ void zone_arena_shrink_records(zone_arena_t *arena) {
   }
 }
 
+_Thread_local long_work_t *t_long_work;
+
+static int64_t long_work_now(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (int64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
+}
+
+void long_work_look(long_work_t *w) {
+  w->steps = 0;
+  const int64_t now = long_work_now();
+  if (w->since_us == 0) {
+    w->since_us = now;
+  } else if (now - w->since_us >= LONG_WORK_US) {
+    const struct timespec t = {0, LONG_WORK_SLEEP_US * 1000};
+    nanosleep(&t, NULL);
+    w->since_us = long_work_now();
+  }
+}
+
 int build_zone_index(zone_arena_t *arena, bool harmonize_ttls) {
   /* checked in every build (an assert() vanishes under NDEBUG): the wildcard lookup of the query engine relies on this constant */
   if (calc_fnv1a_str("*.") != FNV1A_WILDCARD_PREFIX_HASH) return -1;
@@ -3653,6 +3676,7 @@ int build_zone_index(zone_arena_t *arena, bool harmonize_ttls) {
 
   size_t nsec_cnt = 0;
   for (size_t i = arena->count; i-- > 0; ) {
+    long_work_step();
     dns_record_t *rec = &arena->records[i];
     if (!rec->name)
       continue;
@@ -3709,6 +3733,7 @@ int build_zone_index(zone_arena_t *arena, bool harmonize_ttls) {
         qsort(tmp_names, valid_cnt, sizeof(char *), cmp_canonical_name_ptr);
         size_t ucnt = 0;
         for (size_t i = 0; i < valid_cnt; i++) {
+          long_work_step();
           if (i == 0 || compare_canonical_name(tmp_names[i], tmp_names[ucnt - 1]) != 0) {
             tmp_names[ucnt++] = tmp_names[i];
           }

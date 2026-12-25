@@ -21,6 +21,7 @@
 #include <assert.h>
 
 #include "dns_zone_image.h"
+#include "dns_long_work.h"
 #include "dns_utils.h"
 #include "dns_cidr.h"
 
@@ -313,6 +314,7 @@ zone_image_t *zone_image_freeze(const zone_arena_t *a, const char *apex) {
 
     /* 1. owners: one name id per owner (case-insensitive, with or without the root dot), first appearance order */
     for (size_t i = 0; i < n; i++) {
+        long_work_step();
         const dns_record_t *r = &a->records[i];
         rec_name[i] = ZONE_IMAGE_NONE;
         rec_rr[i] = ZONE_IMAGE_NONE;
@@ -386,6 +388,7 @@ zone_image_t *zone_image_freeze(const zone_arena_t *a, const char *apex) {
 
     /* 3. owner strings (first record of each name) */
     for (uint32_t id = 0; id < n_names; id++) {
+        long_work_step();
         const dns_record_t *r = &a->records[ix.names[id].first_rec];
         names[id].text_off = sb_str(&sb, r->name);
         const uint8_t *w;
@@ -399,6 +402,7 @@ zone_image_t *zone_image_freeze(const zone_arena_t *a, const char *apex) {
 
     /* 4. RRs */
     for (uint32_t k = 0; k < n_rrs; k++) {
+        long_work_step();
         const dns_record_t *r = &a->records[rr_rec[k]];
         zone_image_rr_t *rr = &rrs[k];
         uint32_t id = rec_name[rr_rec[k]];
@@ -468,6 +472,7 @@ zone_image_t *zone_image_freeze(const zone_arena_t *a, const char *apex) {
 
     /* 5. name flags */
     for (uint32_t k = 0; k < n_rrs; k++) {
+        long_work_step();
         uint32_t id = rrs[k].name_id;
         if (rrs[k].type == 2 && id != apex_id) {
             names[id].rr_count_flags |= ZONE_IMAGE_NAME_CUT;
@@ -500,6 +505,7 @@ zone_image_t *zone_image_freeze(const zone_arena_t *a, const char *apex) {
         canon = malloc(a->sorted_unique_count * sizeof(uint32_t));
         if (!canon) IMG_FAIL();
         for (size_t i = 0; i < a->sorted_unique_count; i++) {
+            long_work_step();
             const char *t = a->sorted_unique_names[i];
             uint32_t id = t ? tmp_find(&ix, t, zone_build_hash(t, 0)) : ZONE_IMAGE_NONE;
             if (id == ZONE_IMAGE_NONE) {
@@ -620,6 +626,7 @@ zone_image_t *zone_image_freeze(const zone_arena_t *a, const char *apex) {
     /* Linear probing.  Names chosen to share a home would each walk over all before them (M6): after 16 slots the search follows the cursor (free since step 2) of the
      * name in a slot, a later slot with none empty in between, and leaves the place behind its own there.  The table is that of plain probing. */
     for (uint32_t id = 0; id < n_names; id++) {
+        long_work_step();
         const size_t mask = hash_size - 1;
         size_t s = names[id].hash & mask;
         for (int k = 0; k < 16 && hashtab[s]; k++) s = (s + 1) & mask;
@@ -1419,6 +1426,7 @@ int zone_image_thaw(const zone_image_t *img, zone_arena_t *a) {
     int rc = -1;
     /* file (builder) order: the order the zone had when it was frozen */
     for (uint32_t seq = 0; seq < n; seq++) {
+        long_work_step();
         if (thaw_one(img, zone_image_seq_rr(img, seq), a, pkt, chk, &a->records[a->count]) != 0) goto out;
         a->count++;
     }

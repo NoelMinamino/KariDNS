@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "dns_long_work.h"
 #include "dns_dnstap.h"
 #include "dns_dynamic_update.h"
 #include "dns_epoch_rcu.h"
@@ -140,7 +141,10 @@ static void *update_thread(void *arg) {
 
     const bool late = dns_mono_ms() - p->since_ms >= UPDATE_QUEUE_WAIT_MS;
     rcu_slot_reader_enter(slot);
+    long_work_t work = {0};
+    t_long_work = &work;
     const int len = update_run(p, full, &cc, late);
+    t_long_work = NULL;
     const server_config_t *const cfg = acquire_config_snapshot();
     const bool keep = len == DNS_NR_DROP || (cfg && cfg->tcp_connection_reuse);
     rcu_slot_reader_exit(slot);

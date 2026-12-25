@@ -8684,7 +8684,8 @@ TSIG keys; replaces the \fBview\fR and \fBoptions\fR statements. The list is
 evaluated in BIND's order (first match decides) unless \fBupdate\-acl\-match\fR
 is written. Updates are kept in memory only. An update makes the whole next
 version of its zone, which takes a second and more for some hundred thousand
-records; it is done by a thread of its own, so queries do not wait for it. The
+records; it is done by a thread of its own, which leaves the CPU to the workers
+again and again (1 ms after 2 ms of work), so queries do not wait for it. The
 updates of a zone are done one after the other, in the order in which they came;
 up to 4 zones, but no more than there are \fBworker\-threads\fR, are updated at
 the same time. An update that waits is checked again when its turn comes, with

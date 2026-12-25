@@ -39,6 +39,8 @@
 #include "dns_cidr.h"
 #include "zone_image_walk.h"
 #include "colliding_names.h"
+#include "dns_long_work.h"
+#include <sys/resource.h>
 #include <sys/wait.h>
 
 int open_via_dir_cache(const char *path, int flags, mode_t mode, bool writable) {
@@ -3164,8 +3166,69 @@ static void run_m6_colliding_names(void) {
     }
 }
 
+/* 0.8: a zone that is thawed, indexed and frozen by a thread that has set t_long_work is the same zone, and the thread has slept meanwhile, so that a worker on its CPU had its turns; another thread
+ * does not sleep (dns_long_work.h) */
+static zone_image_t *long_work_zone(const zone_image_t *from, bool pauses, long *slept, double *cpu) {
+    long_work_t work = {0};
+    zone_arena_t a;
+    zone_arena_init(&a);
+    long n0 = 0, n1 = 0;
+#ifdef RUSAGE_THREAD
+    struct rusage u;
+    getrusage(RUSAGE_THREAD, &u);
+    n0 = u.ru_nvcsw;
+#endif
+    const double t0 = m6_cpu();
+    t_long_work = pauses ? &work : NULL;
+    CHECK(zone_image_thaw(from, &a) == 0 && build_zone_index(&a, true) == 0);
+    zone_image_t *const img = zone_image_freeze(&a, "ex.test.");
+    t_long_work = NULL;
+    *cpu = m6_cpu() - t0;
+#ifdef RUSAGE_THREAD
+    getrusage(RUSAGE_THREAD, &u);
+    n1 = u.ru_nvcsw;
+#endif
+    CHECK((work.since_us != 0) == pauses);
+    *slept = n1 - n0;
+    zone_arena_destroy(&a);
+    return img;
+}
+static void run_long_work(void) {
+    enum { N = 60000 };
+    char *const txt = malloc(N * 40 + 200);
+    CHECK(txt != NULL);
+    if (!txt) return;
+    size_t o = (size_t)sprintf(txt, "$TTL 300\n@ IN SOA ns1 h 1 3600 600 86400 60\n@ IN NS ns1\nns1 IN A 192.0.2.1\n");
+    for (int i = 0; i < N; i++) o += (size_t)sprintf(txt + o, "h%d IN A 10.%d.%d.%d\n", (int)((unsigned)i * 7919u % N), i >> 16, i >> 8 & 255, i & 255);
+    zone_arena_t a;
+    zone_arena_init(&a);
+    parse_error_t err = {0};
+    parse_context_t ctx = { .base_dir = ".", .default_origin = "ex.test.", .is_standalone_mode = true, .err_out = &err };
+    CHECK(parse_zone_fast(txt, o, &a, &ctx) >= 0 && a.count == N + 3 && build_zone_index(&a, true) == 0);
+    zone_image_t *const first = zone_image_freeze(&a, "ex.test.");
+    CHECK(first != NULL);
+    if (first) {
+        long s0, s1;
+        double c0, c1;
+        zone_image_t *const plain = long_work_zone(first, false, &s0, &c0), *const paused = long_work_zone(first, true, &s1, &c1);
+        CHECK(plain && paused && plain->total_size == paused->total_size && memcmp(plain, paused, plain->total_size) == 0);
+        printf("  %d records: %.0f ms of CPU and %ld sleeps; with pauses %.0f ms and %ld\n", N, c0 * 1000, s0, c1 * 1000, s1);
+#ifdef RUSAGE_THREAD
+        CHECK((double)s1 >= c1 * 1000 / 12);     /* (one for 2 ms of work; the longest stretches without a step are some ms: memory that is cleared and given back) */
+        CHECK(s0 < s1 / 2);
+#endif
+        zone_image_free(plain);
+        zone_image_free(paused);
+    }
+    zone_image_free(first);
+    zone_arena_destroy(&a);
+    free(txt);
+}
+
 int main(void) {
     printf("=== test_zone_image ===\n");
+    printf("[TEST] 0.8: pauses while a zone is built\n");
+    run_long_work();
     run_m3_step1();
     printf("[TEST] review of M3: NSEC3 iterations, ALIAS / singleton rules, hash load, owner text, reassembly\n");
     m3_review_rules();
