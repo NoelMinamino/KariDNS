@@ -933,8 +933,10 @@ static void test_tail(void) {
   int n = 0;
   long got = 0;
   for (; n < 12 && atomic_load(&why[TLS_WHY_IDLE]) == 1; n++) {
-    CHECK(answered(s, 10000));             /* (all of it is read: then its kernel tells ours at once that there is room, and not when that asks, seconds later) */
-    for (ssize_t k; (k = recv(SSL_get_fd(s), raw, sizeof(raw), MSG_DONTWAIT)) > 0;) got += k;
+    CHECK(answered(s, 10000));             /* (all of it is read: then its kernel tells ours at once that there is room, and not when that asks, seconds later.  Once: more is on its way already) */
+    const ssize_t k = recv(SSL_get_fd(s), raw, sizeof(raw), MSG_DONTWAIT);
+    CHECK(k > 0);
+    got += k;
     for (int i = 0; i < 5; i++) LATER(5000);
     (void)WAIT_FOR(atomic_load(&why[TLS_WHY_IDLE]) != 1, 200);
   }
