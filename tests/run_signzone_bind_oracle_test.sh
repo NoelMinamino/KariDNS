@@ -697,6 +697,29 @@ esac
     done
     cp pz1.saved kd/$pz1.private
     mv kd kd1; mv kd.keep3 kd
+    # a key of dnssec-importkey (a KSK that is kept elsewhere): an "External:" line in the place of the key.  It is no private key here, and no damage
+    mkdir off kx
+    ek=$(dnssec-keygen -q -a $ALG -f KSK -K off $ZONE 2>/dev/null) || exit 3
+    dnssec-keygen -q -a $ALG -K kx -P now -A now $ZONE >/dev/null 2>&1 || exit 3
+    dnssec-importkey -K kx -f off/$ek.key $ZONE >/dev/null 2>&1 || exit 3
+    grep -q '^External:' kx/$ek.private || exit 3
+    mv kd kd.keep4; mv kx kd
+    { cat in0; grep -h -v '^;' kd/*.key | sed 's/ IN DNSKEY/ 3600 IN DNSKEY/'; } > inx
+    for o in "" "-z" "-P" "-x"; do
+        dnssec-signzone -K kd $o -o $ZONE -f ex.b -j 0 -n 1 -s $INC -e $EXP -N keep -O full inx >ex.b.out 2>&1; brc=$?
+        "$SZ" sign -K kd $o -o $ZONE -f ex.o -j 0 -n 1 -s $INC -e $EXP -N keep -O full inx >ex.o.out 2>&1; orc=$?
+        nc=$((nc + 1))
+        if [ "$brc" != "$orc" ]; then cmpfail "an external key, without -S $o: BIND exit $brc, ours $orc" ex.b.out ex.o.out
+        elif [ "$brc" = 0 ]; then perl "$HERE/signzone_compare.pl" ex.b ex.o >ex.cmp 2>&1 || cmpfail "an external key, without -S $o: the zones differ" ex.cmp; fi
+        case $o in -z|-P) [ "$brc" = 0 ] || cmpfail "an external key, without -S $o: BIND exit $brc" ex.b.out ;; esac
+    done
+    i=0
+    for o in "" "-z" "-P" "-x"; do
+        i=$((i + 1))
+        smart_cmp s17_external_keys$i inx "$o"
+        smart_cmp s17_external_none$i in0 "$o"
+    done
+    mv kd kx; mv kd.keep4 kd
     # bad -G
     for g in "cds:gost" "cds:foo" "cds" "cdns" "cdnskey,,cds:sha-256"; do
         dnssec-signzone -S -G "$g" -K kd -o $ZONE -f bg.b in0 >/dev/null 2>&1; brc=$?

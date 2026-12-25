@@ -1523,6 +1523,16 @@ static const char *split_out_path(const char *path, char **dir) {
  * before the sandbox; here the file is opened below it. */
 static const char *g_keyload_error;      /* BIND's words, when the .private file of a DNSKEY of the zone is damaged or holds another key: BIND stops there */
 
+/* A .private file of dnssec-importkey: an "External:" line instead of a key, which is kept elsewhere.  BIND takes such a key as one with no private key here.  (A file it refuses for
+ * another line is no such file.) */
+static bool key_file_external(const char *text, size_t len) {
+    char why[SZ_ERR];
+    for (size_t i = 0; i < len; i++) {
+        if ((i == 0 || text[i - 1] == '\n') && len - i >= 9 && memcmp(text + i, "External:", 9) == 0) return dns_dnssec_keyfile_check(text, len, why, sizeof(why));
+    }
+    return false;
+}
+
 static bool try_key_file(unsigned alg, unsigned tag, const uint8_t *rd, size_t rl, unsigned flags, dns_dnssec_key_t *k, dns_dnssec_keymeta_t *meta, int *open_errno) {
     char name[600];
     snprintf(name, sizeof(name), "K%s+%03u+%05u.private", g_keyzone, alg, tag);
@@ -1533,6 +1543,11 @@ static bool try_key_file(unsigned alg, unsigned tag, const uint8_t *rd, size_t r
     char *text = read_fd_all(fd, SZ_KEYS_MAX, &tl);
     close(fd);
     if (!text) return false;
+    if (key_file_external(text, tl)) {                       /* (no warning either: BIND has none) */
+        OPENSSL_cleanse(text, tl);
+        free(text);
+        return false;
+    }
     char err[SZ_ERR];
     bool ok = dns_dnssec_key_parse(text, tl, &bind_file, k, err, sizeof(err)) == 0;
     dns_dnssec_keymeta_parse(text, tl, meta);
@@ -1700,9 +1715,11 @@ static void load_repo(void) {
             g_repopk = realloc(g_repopk, rcap * sizeof(*g_repopk));
             if (!g_repo || !g_repopk) die("out of memory");
         }
-        if (dns_dnssec_key_parse(pt, pl, &bind_file, &pk, err, sizeof(err)) != 0) { warnf("%s: %s", name, err); goto next; }
+        bool external = key_file_external(pt, pl);           /* the key is published as its .key file says, and signs nothing here */
+        memset(&pk, 0, sizeof(pk));
+        if (!external && dns_dnssec_key_parse(pt, pl, &bind_file, &pk, err, sizeof(err)) != 0) { warnf("%s: %s", name, err); goto next; }
         zs_key_t zk;
-        if (!zs_key_init(&zk, pk.pkey, pk.algorithm, (uint16_t)((unsigned)krd[0] << 8 | krd[1]), NULL, 0, false, false, err, sizeof(err))) { warnf("%s: %s", name, err); dns_dnssec_key_free(&pk); goto next; }
+        if (!zs_key_init(&zk, pk.pkey, pk.algorithm, (uint16_t)((unsigned)krd[0] << 8 | krd[1]), external ? krd : NULL, external ? krl : 0, false, false, err, sizeof(err))) { warnf("%s: %s", name, err); dns_dnssec_key_free(&pk); goto next; }
         if (zk.dnskey_len != krl || memcmp(zk.dnskey, krd, krl) != 0) { warnf("%s: invalid private key", name); zs_key_clear(&zk); dns_dnssec_key_free(&pk); goto next; }
         dns_dnssec_keymeta_parse(pt, pl, &zk.meta);
         dns_dnssec_keymeta_t km;
@@ -1759,10 +1776,6 @@ static void parse_sync_records(const char *s, bool *cdnskey, unsigned *digests) 
 /* a private key into g_keys; false with the reason in eout ("<what>: <why>") */
 static bool add_private_key(const char *text, size_t tl, unsigned flags, bool active, bool published, bool file, const char *what, char *eout, size_t ecap) {
     if (g_nkeys >= ZS_MAX_KEYS) { snprintf(eout, ecap, "more than %d keys", ZS_MAX_KEYS); return false; }
-    if (!file) {                                          /* a database's text is read as it is; what BIND would refuse in a .private file is said */
-        char why[SZ_ERR];
-        if (!dns_dnssec_keyfile_check(text, tl, why, sizeof(why))) warnf("zone %s: %s: %s", g_keyzone ? g_keyzone : "?", what, why);
-    }
     dns_dnssec_keymeta_t meta;
     dns_dnssec_keymeta_parse(text, tl, &meta);
     char err[SZ_ERR];
@@ -1775,6 +1788,11 @@ static bool add_private_key(const char *text, size_t tl, unsigned flags, bool ac
     }
     g_keys[g_nkeys].meta = meta;
     g_keys[g_nkeys].inactive = !dns_dnssec_keymeta_active(&meta, g_now);
+    if (!file) {                                          /* a database's text is read as it is; what BIND would refuse in a .private file is said, with the key named */
+        char why[SZ_ERR];
+        if (!dns_dnssec_keyfile_check(text, tl, why, sizeof(why)))
+            warnf("zone %s: the key with algorithm %u and key tag %u: %s", g_keyzone ? g_keyzone : "?", (unsigned)g_keys[g_nkeys].alg, (unsigned)g_keys[g_nkeys].tag, why);
+    }
     g_nkeys++;
     return true;
 }

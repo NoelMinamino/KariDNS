@@ -211,7 +211,7 @@ test('a zone that is signed already: key dnskey, export, sign, check, import; th
 });
 
 test('what karidns-signzone says in a run that succeeds goes into warnings (the log) and the notice (last_warning)', async () => {
-  const said = 'karidns-signzone: warning: zone example.test: cryptokeys row 1: line 4 ("Activate:"): syntax error';
+  const said = 'karidns-signzone: warning: zone example.test.: the key with algorithm 13 and key tag 44544: line 7 ("Successor:"): private key is invalid';
   const advice = 'karidns-signzone: warning: opt-out: RFC 9276 recommends it only for very large, sparsely signed zones';
   const s = setup(SQLITE_CONF, { keys: [row(KSK, 257), row(ZSK, 256)], stderr: { signed: `${said}\n\n${advice}\nkaridns-signzone: warning: second\u0007 line\n` } });
   try {
