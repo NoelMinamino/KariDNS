@@ -1485,19 +1485,18 @@ static void share(rig_t *r, uint32_t seq, uint32_t percent) {
   m.handshake_share = percent;
   CHECK(send_msg(r, &m, sizeof(m), NULL, 0) && WAIT_FOR(atomic_load(&r->shm.set_seq) == seq, 10000));
 }
-/* A client that has sent its ClientHello, and the rest of its handshake */
+/* A client that has sent its ClientHello, and the rest of its handshake.  (It reads from an empty BIO at first: when this thread stands still after the ClientHello, the answer is in the socket already) */
 static SSL *tls_begin(const rig_t *r) {
   SSL *const s = SSL_new(g_cli);
-  SSL_set_fd(s, dial(r));
-  fcntl(SSL_get_fd(s), F_SETFL, O_NONBLOCK);
+  const int fd = dial(r);
+  SSL_set_wfd(s, fd);
+  SSL_set0_rbio(s, BIO_new(BIO_s_mem()));
   CHECK(SSL_connect(s) != 1);
   ERR_clear_error();
+  SSL_set_rfd(s, fd);
   return s;
 }
-static bool tls_end(SSL *s) {
-  fcntl(SSL_get_fd(s), F_SETFL, 0);
-  return SSL_connect(s) == 1;
-}
+static bool tls_end(SSL *s) { return SSL_connect(s) == 1; }
 
 /* New handshakes wait when their share is used up, and nobody else does.  The clock stands still, and each step in which karidns-tls sends something costs 400 ms: nothing here depends on the host.  A
  * handshake of TLS 1.3 has two of them, the answer to the ClientHello and the tickets */
@@ -1507,6 +1506,8 @@ static void test_share(void) {
   rig_t *const r = rig_ready();
   _Atomic uint64_t *const done = &r->shm.handshakes, *const cpu = &r->shm.handshake_cpu_us, *const delayed = &r->shm.handshakes_delayed;
 #define LATER(ms) do { atomic_store(&g_tls_test_clock_ms, now += (ms)); CHECK(ask(old, 7, 20) && hear(old, 12) == 7); } while (0)
+/* The steps that have been counted.  A step is over when it is: a client that goes on before that can be served in the same step */
+#define PAID(steps) (WAIT_FOR(v64(cpu) - c0 >= (steps) * 400000ull, 10000) && v64(cpu) - c0 == (steps) * 400000ull)
   SSL *const old = tls_dial(r, NULL, NULL, NULL);
   CHECK(ask(old, 1, 20) && hear(old, 12) == 1 && v64(done) == 1 && v64(cpu) > 0 && v64(delayed) == 0);
   atomic_store(&g_tls_test_step_us, 400000);
@@ -1515,26 +1516,26 @@ static void test_share(void) {
   const unsigned long long c0 = v64(cpu);
   /* the first step is paid with what was saved up; the second one has to wait: -300 ms at 10 % are 3 s and a moment */
   SSL *const a = tls_begin(r);
-  CHECK(answered(a, 10000) && tls_end(a) && ask(a, 21, 20) && WAIT_FOR(v64(delayed) == 1, 10000) && v64(done) == 1 && WAIT_FOR(v64(cpu) - c0 >= 400000, 10000) && v64(cpu) - c0 == 400000);
+  CHECK(answered(a, 10000) && PAID(1) && tls_end(a) && ask(a, 21, 20) && WAIT_FOR(v64(delayed) == 1, 10000) && v64(done) == 1 && PAID(1));
   int ok = 0;
   for (int i = 0; i < 50; i++) ok += ask(old, (uint16_t)i, 20) && hear(old, 12) == i;      /* (the connections that are there) */
   CHECK(ok == 50 && v64(done) == 1);
   LATER(3000);
   CHECK(v64(done) == 1);
   LATER(1);
-  CHECK(WAIT_FOR(v64(done) == 2, 10000) && hear(a, 12) == 21 && WAIT_FOR(v64(cpu) - c0 >= 800000, 10000) && v64(cpu) - c0 == 800000 && v64(delayed) == 1);
+  CHECK(WAIT_FOR(v64(done) == 2, 10000) && hear(a, 12) == 21 && PAID(2) && v64(delayed) == 1);
   /* two more: the first is ended before the second is begun, although that has waited longer by then */
   SSL *const b = tls_begin(r), *const c = tls_begin(r);
   CHECK(WAIT_FOR(v64(delayed) == 3, 10000) && !answered(b, 100) && !answered(c, 0));
   LATER(4000);
-  CHECK(answered(b, 10000) && tls_end(b) && ask(b, 22, 20) && ask(old, 8, 20) && hear(old, 12) == 8 && !answered(c, 100) && v64(done) == 2);
+  CHECK(answered(b, 10000) && PAID(3) && tls_end(b) && ask(b, 22, 20) && ask(old, 8, 20) && hear(old, 12) == 8 && !answered(c, 100) && v64(done) == 2);
   LATER(4000);
-  CHECK(WAIT_FOR(v64(done) == 3, 10000) && hear(b, 12) == 22 && !answered(c, 100) && WAIT_FOR(v64(cpu) - c0 >= 1600000, 10000) && v64(cpu) - c0 == 1600000);
+  CHECK(WAIT_FOR(v64(done) == 3, 10000) && hear(b, 12) == 22 && !answered(c, 100) && PAID(4));
   /* those who wait do not keep the thread awake */
   CHECK(sleeps(r, "handshakes that wait for their share"));
   /* a reload without a limit lets go of those who wait */
   share(r, 3, 100);
-  CHECK(answered(c, 10000) && tls_end(c) && ask(c, 23, 20) && hear(c, 12) == 23 && v64(done) == 4 && v64(delayed) == 3 && WAIT_FOR(v64(cpu) - c0 >= 2400000, 10000) && v64(cpu) - c0 == 2400000);
+  CHECK(answered(c, 10000) && PAID(5) && tls_end(c) && ask(c, 23, 20) && hear(c, 12) == 23 && v64(done) == 4 && v64(delayed) == 3 && PAID(6));
   /* a client of another source, which has used nothing, comes before one that has waited longer */
   share(r, 4, 10);
   SSL *const g = tls_begin(r);
@@ -1545,9 +1546,9 @@ static void test_share(void) {
   SSL *const f = tls_begin(r);
   CHECK(WAIT_FOR(v64(delayed) == 5, 10000));
   LATER(3001);
-  CHECK(answered(f, 10000) && !answered(h, 100) && WAIT_FOR(v64(cpu) - c0 >= 3200000, 10000) && v64(cpu) - c0 == 3200000);
+  CHECK(answered(f, 10000) && !answered(h, 100) && PAID(8));
   share(r, 5, 100);
-  CHECK(answered(h, 10000) && WAIT_FOR(v64(cpu) - c0 >= 3600000, 10000) && v64(cpu) - c0 == 3600000);
+  CHECK(answered(h, 10000) && PAID(9));
   hangup(f);
   hangup(g);
   hangup(h);
@@ -1559,13 +1560,15 @@ static void test_share(void) {
   SSL *const e = tls_begin(r);
   CHECK(WAIT_FOR(v64(delayed) == 6, 10000));
   LATER(10001);
-  CHECK(WAIT_FOR(atomic_load(&r->closed[TLS_WHY_HANDSHAKE_TIME]) == 2, 10000) && v64(done) == 4 && WAIT_FOR(v64(cpu) - c0 >= 4000000, 10000) && v64(cpu) - c0 == 4000000);
+  CHECK(WAIT_FOR(atomic_load(&r->closed[TLS_WHY_HANDSHAKE_TIME]) == 2, 10000) && v64(done) == 4 && PAID(10));
   atomic_store(&g_tls_test_source, -1);
   /* with the real clock: it wakes up when their time has come, and not at its next look at the deadlines.  A step costs all that can be saved up, so each one has to wait: 40 handshakes are 80 steps of
-   * 101 ms, 8 s in all (some 40 s when only the next client or the look at the deadlines wakes it) */
+   * 101 ms, 8 s in all (some 40 s when only the next client or the look at the deadlines wakes it).  When karidns-tls stands still after its answer, OpenSSL finds that of the client and ends the
+   * handshake in the same step: so the least time goes by what was counted, but for the first step, which was saved up, and the last one, which nobody waits for */
   atomic_store(&g_tls_test_step_us, 100000);
   atomic_store(&g_tls_test_clock_ms, -1);
   share(r, 7, 99);
+  const unsigned long long c1 = v64(cpu);
   const int64_t t0 = ms_now();
   ok = 0;
   for (int i = 0; i < 40; i++) {
@@ -1573,9 +1576,9 @@ static void test_share(void) {
     ok += ask(n, (uint16_t)i, 20) && hear(n, 12) == i;
     hangup(n);
   }
-  const int64_t took = ms_now() - t0;
-  if (took >= 25000) printf("  40 handshakes took %lld ms\n", (long long)took);
-  CHECK(ok == 40 && took >= 7800 && took < 25000);
+  const int64_t took = ms_now() - t0, counted = (int64_t)(v64(cpu) - c1) / 1000;
+  if (counted < 3900 || took * 99 / 100 < counted - 205 || took >= 25000) printf("  40 handshakes took %lld ms, %lld ms were counted\n", (long long)took, (long long)counted);
+  CHECK(ok == 40 && counted >= 3900 && counted <= 8000 && took * 99 / 100 >= counted - 205 && took < 25000);
   atomic_store(&g_tls_test_step_us, -1);
   hangup(a);
   hangup(b);
@@ -1585,6 +1588,7 @@ static void test_share(void) {
   hangup(old);
   rig_stop(r, 0);
 #undef LATER
+#undef PAID
 }
 
 /* The time limits, with a clock that is put forward; a handshake that was not finished in time is counted as failed */
