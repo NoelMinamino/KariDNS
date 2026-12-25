@@ -399,6 +399,10 @@ async function signRun(ctx, job, zone, settings, dir, t0, st) {
   // the keys that sign go on descriptor 3 (no key file, no key in an argv word)
   r = await ctx.run(ctx.tools.signzone, signArgv, { cwd: dir, timeoutMs, fd3: keyRecords(signers.map((k) => ({ ...k, active: true }))) });
   if (r.code !== 0) throw fail(toolMessage('karidns-signzone sign', r));
+  // what a run that succeeded has to say (a line of a key that BIND would refuse, a small RSA key, ...): into the log and last_warning, like the notices above
+  const said = r.stderr.split('\n').map((line) => clip(line, 300)).filter(Boolean);
+  notices.push(...said);
+  warnings.push(...said);
 
   r = await ctx.run(ctx.tools.karicheck, checkArgv(zone, out), { cwd: dir, timeoutMs });
   if (r.code !== 0) throw fail(toolMessage('karicheck', r));
