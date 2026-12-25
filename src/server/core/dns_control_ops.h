@@ -6,6 +6,7 @@
  * control_thread_func(); the code is the same.
  */
 
+#include "dns_ctrl_wire.h"
 #include "dns_server_internal.h"
 
 typedef enum {
@@ -46,8 +47,11 @@ typedef struct {
 } ctrl_cmd_t;
 /* answers the client, or parks it (CTRL_STATE_PARKED); the caller closes the connection of one that is not parked */
 void ctrl_command(const ctrl_cmd_t *x);
+/* the operations for a peer of karidns-ctrl (ctrl_wire_exec_fn) */
+uint16_t ctrl_remote_exec(void *arg, const ctrl_wire_req_t *q, ctrl_wire_answer_t *a);
 
 /* ---- of dns_control.c, for the operations (the control thread only) ---- */
+extern ctrl_wire_t g_ctrl_wire;
 extern int g_ctrl_parked;                 /* clients that wait for the loader: at most CTRL_PARK_MAX */
 extern bool g_db_reload_force;            /* 0.7 WP7b: the full reload that is being run (or postponed) is `reload -force` */
 void control_drop_clients(void);

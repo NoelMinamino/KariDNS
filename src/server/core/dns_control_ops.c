@@ -1297,6 +1297,13 @@ static void cmd_storeop(const ctrl_cmd_t *x) {
   (void)ctl_send_all(cfd, sobuf, solen);
 }
 
+uint16_t ctrl_remote_exec(void *arg, const ctrl_wire_req_t *q, ctrl_wire_answer_t *a) {
+  (void)arg;
+  (void)q;
+  (void)a;
+  return CTL_ST_UNKNOWN_OP;                /* (they are connected by the next commit) */
+}
+
 void ctrl_command(const ctrl_cmd_t *x) {
   const char *const cmd = x->cmd, *const arg = x->arg;
   if (strcmp(cmd, "reload") == 0) cmd_reload(x);

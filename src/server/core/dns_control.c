@@ -106,6 +106,9 @@ static ctrl_client_t *g_ctrl_clients = NULL;
 #define CTL_NOTIFY_RESP_BUDGET 64 /* (R2-9) the NOTIFY answers the control thread takes from the workers in one wake-up */
 #define CTRL_LISTEN_RESUME 2 /* (R2-2) the ident of the one-shot timer that turns the control socket on again after EMFILE / ENFILE (control_listen_pause(); the 1 s timer is ident 1) */
 int g_ctrl_parked = 0;
+ctrl_wire_t g_ctrl_wire;                  /* the connection to karidns-ctrl (0.8 B1); set up and used by the control thread */
+/* permissions-ceiling of a configuration: a peer has no right that is not in it, and none at all without a remote-control block */
+static uint32_t remote_ceiling(const server_config_t *cfg) { return cfg && cfg->remote.present ? cfg->remote.ceiling : 0; }
 
 static void free_ctrl_client(int fd) {
   ctrl_client_t **p = &g_ctrl_clients;
@@ -492,6 +495,7 @@ static config_reload_result_t perform_config_reload_wait(bool skip_unchanged, in
   plug_backend_reconfigure(standby);
   tls_reload_request();     /* 0.8 A3: the manager opens the certificates of the tls statements again */
   ctrl_reload_say();        /* 0.8 B1: the manager reads allow-from and the limits of remote-control again */
+  ctrl_wire_ceiling(&g_ctrl_wire, remote_ceiling(standby));      /* (here at once, whatever karidns-ctrl knows) */
   if (res.restart_needed[0])
     syslog(LOG_WARNING, "[Config] (conf.reload.restart-needed) Reload: changed settings take effect only after a restart: %s", res.restart_needed);
   if (res.status == CONFIG_RELOAD_ZONE_ERRORS)
@@ -1380,6 +1384,10 @@ void *control_thread_func(void *arg) {
       syslog(LOG_ERR, "[Control] Cannot watch the plugin control socket: %m (program zones are not restarted)");
   }
 
+  /* 0.8 B1: the pipes to every karidns-ctrl that is started (dns_ctrl_wire.c), and later the pipes themselves */
+  ctrl_wire_init(&g_ctrl_wire, g_ctrl_link_fd, remote_ceiling(atomic_load_explicit(&g_config_db.active, memory_order_acquire)), ctrl_remote_exec, NULL);
+  ctrl_wire_kqueue(&g_ctrl_wire, kq);
+
   /* O-18: main() の起動処理 (権限降格・Capsicum 突入) が終わるまで、制御コマンド・SIGHUP・
    * タイマーを処理しない。reload は設定の読み込みやログの所有者の引き渡しを行うので、
    * 起動途中の main() と並行して走らせない。kqueue の登録は済ませてあるので、その間の
@@ -1396,10 +1404,12 @@ void *control_thread_func(void *arg) {
   int test_kq_done = 0;
 #endif
   while (!TEST_THREADS_STOPPING()) {   /* (the timer above wakes the loop every second) */
+    const int wire_ms = ctrl_wire_wait_ms(&g_ctrl_wire);
+    const struct timespec wire_ts = { wire_ms / 1000, (long)(wire_ms % 1000) * 1000000L }, *const wire_to = wire_ms < 0 ? NULL : &wire_ts;
 #ifdef KARIDNS_TEST_EVICT
-    int n = test_kq_fail_now(&g_test_kq_fail_ctrl, 0, test_kq_start, &test_kq_done) ? -1 : kevent(kq, NULL, 0, ev_list, 4, NULL);
+    int n = test_kq_fail_now(&g_test_kq_fail_ctrl, 0, test_kq_start, &test_kq_done) ? -1 : kevent(kq, NULL, 0, ev_list, 4, wire_to);
 #else
-    int n = kevent(kq, NULL, 0, ev_list, 4, NULL);
+    int n = kevent(kq, NULL, 0, ev_list, 4, wire_to);
 #endif
     if (n < 0) {
       if (errno == EINTR)
@@ -1418,6 +1428,7 @@ void *control_thread_func(void *arg) {
       EV_SET(&t[0], CTL_NOTIFY_EVENT, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
       EV_SET(&t[1], DB_INGEST_CTL_EVENT, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
       (void)kevent(nkq, t, 2, NULL, 0, NULL);
+      ctrl_wire_kqueue(&g_ctrl_wire, nkq);
       kq_swap(&kq, nkq, err);
       syslog(LOG_WARNING, "[Control] watching the control socket on a new kqueue (%d control connection(s))", control_clients_open());
       continue;
@@ -1428,6 +1439,7 @@ void *control_thread_func(void *arg) {
       backend_shutdown(0);
     }
     for (int i = 0; i < n; i++) {
+      if (ctrl_wire_event(&g_ctrl_wire, &ev_list[i])) continue;
       if (ev_list[i].filter == EVFILT_USER && ev_list[i].ident == DB_INGEST_CTL_EVENT) {
         control_db_results();
         continue;
@@ -1919,6 +1931,7 @@ void *control_thread_func(void *arg) {
         release_config_snapshot(active);
       }
     }
+    ctrl_wire_turn(&g_ctrl_wire);        /* (one request of a remote peer at most, after everything local) */
   }
   atomic_store_explicit(&g_control_kq, -1, memory_order_release);   /* (the workers trigger events on it: not on a closed, reused descriptor) */
   close(kq);
