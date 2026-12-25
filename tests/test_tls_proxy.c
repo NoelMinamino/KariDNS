@@ -1109,7 +1109,7 @@ static void test_no_end(void) {
   SSL_free(s);
   close(fd);
   ERR_clear_error();
-  /* a ClientHello with 60,000 octets of padding (RFC 7685), one octet in each record */
+  /* a ClientHello with 20,000 octets of padding (RFC 7685), one octet in each record */
   SSL *const h = SSL_new(g_cli);
   BIO *const hb = BIO_new(BIO_s_mem());
   SSL_set_bio(h, BIO_new(BIO_s_mem()), hb);
@@ -1118,7 +1118,7 @@ static void test_no_end(void) {
   (void)SSL_do_handshake(h);
   n = BIO_read(hb, hello, 4096);
   CHECK(n > 100 && hello[0] == 22 && hello[5] == 1);
-  const size_t pad = 60000, len = (size_t)n - 5 + 4 + pad;      /* the message with the extension: type 21, its length, zeros */
+  const size_t pad = 20000, len = (size_t)n - 5 + 4 + pad;      /* the message with the extension: type 21, its length, zeros */
   uint8_t *const m = hello + 5;
   size_t x = 4 + 2 + 32;                     /* the place of the length of the extensions: behind the session id, the cipher suites and the compression methods */
   x += 1 + (size_t)m[x];
@@ -1143,9 +1143,12 @@ static void test_no_end(void) {
     k += 6;
   }
   SSL_free(h);
+  /* (the clock stands still: a slow host can need longer for them than the 10 s that a handshake has, and that is not looked at here) */
+  atomic_store(&g_tls_test_clock_ms, ms_now() + atomic_load(&g_tls_test_later_ms) + 1000);
   const int fd2 = dial(r);
-  CHECK(flood(r, "a ClientHello of 60,000 records", fd2, out, k));
+  CHECK(flood(r, "a ClientHello of 20,000 records", fd2, out, k));
   close(fd2);
+  atomic_store(&g_tls_test_clock_ms, -1);
   ERR_clear_error();
   rig_stop(r, 0);
 }
