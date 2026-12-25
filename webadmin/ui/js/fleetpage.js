@@ -26,7 +26,8 @@ export function createFleetPage(env) {
   const { t } = i18n;
   setLang(i18n.lang);
   const root = doc.getElementById('fleet');
-  const api = createApi({ fetch: env.fetch });
+  let who = null;                                 // the id of the person this tab shows as signed in
+  const api = createApi({ fetch: env.fetch, principal: () => who });
   const store = createStore(env.indexedDB);
   const fleet = createFleet({ api, store, timers });
   const error = message('error');                  // what a person did went wrong: it stays until the next thing the person does
@@ -34,14 +35,16 @@ export function createFleetPage(env) {
   const note = message();
   let unwatch = null;
 
-  // runs work with the button disabled; what goes wrong is shown (a session that ended: the sign-in form)
+  // runs work with the button disabled; what goes wrong is shown (a session that ended, or another person's in its place: the sign-in form)
   const act = (button, work) => busy(button, async () => {
+    const me = who;
     error.set(null);
     note.set(null);
     try {
       await work();
     } catch (e) {
-      if (e.status === 401 && e.code === 'unauthenticated') await signIn();
+      if (me !== null && who !== me) return;                           // (whoever did this is gone: it is nobody else's to read)
+      if ((e.status === 401 && e.code === 'unauthenticated') || e.otherPrincipal) await signIn();
       if (e.code === 'list-changed') await show();                     // (what the other tab saved)
       error.setNodes(...problemNodes(i18n, e));
     }
@@ -68,6 +71,8 @@ export function createFleetPage(env) {
   async function signIn() {
     endWatch();
     api.setCsrf(null);
+    who = null;
+    error.set(null);
     const saved = await store.get('operator').catch(() => null);
     const operator = field({ label: t('fleet.operator'), kind: 'textarea', name: 'operator', rows: 4, value: saved ?? '', hint: t('fleet.operator-hint'), required: true, spellcheck: false });
     const password = field({ label: t('login.password'), type: 'password', name: 'password', autocomplete: 'current-password', required: true, maxlength: 1024 });
@@ -76,6 +81,7 @@ export function createFleetPage(env) {
       const text = operator.input.value.trim();
       const r = await api.post('/auth/login', { operator: text, password: password.input.value, totp: code.input.value.trim() || undefined }, { quiet: true });
       api.setCsrf(r.csrf);
+      who = r.principal.id;
       await store.put('operator', text).catch(() => {});               // (kept for the next time only)
       await show();
     }, operator.node, password.node, code.node));
@@ -87,7 +93,8 @@ export function createFleetPage(env) {
     try {
       list = await fleet.open();
     } catch (e) {
-      if (e.status === 401) { await signIn(); error.setNodes(...problemNodes(i18n, e)); return; }
+      if (who === null) return;                                        // (signed out meanwhile)
+      if (e.status === 401 || e.otherPrincipal) { await signIn(); error.setNodes(...problemNodes(i18n, e)); return; }
       closed(e);
       return;
     }
@@ -114,6 +121,7 @@ export function createFleetPage(env) {
 
   // list: the servers of the list, or null when this browser has none yet
   function servers(list) {
+    if (who === null) return;                                          // (the answer to somebody who is signed out)
     endWatch();
     const all = list ?? [];
     const rows = new Map(all.map((s) => {
@@ -195,6 +203,7 @@ export function createFleetPage(env) {
     try {
       const me = await api.get('/auth/me', { quiet: true });
       api.setCsrf(me.session.csrf);
+      who = me.principal.id;
     } catch (e) {
       await signIn();
       if (e.status !== 401) error.setNodes(...problemNodes(i18n, e));
