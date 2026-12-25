@@ -9,6 +9,7 @@ set -u
 [ $# -ge 1 ] || { echo "usage: run_linux_pkg_owner_test.sh PACKAGE..." >&2; exit 2; }
 T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_pkgown.XXXXXX") || exit 1
 trap 'rm -rf "$T"' EXIT
+trap 'exit 129' HUP
 trap 'exit 130' INT TERM
 FAILS=0; PASS=0
 # list FILE: "MODE OWNER/GROUP NAME" for every file of the package, the numbers as the package holds them (rpm holds names)

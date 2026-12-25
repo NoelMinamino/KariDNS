@@ -27,6 +27,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 ZONE_SRC="$HERE/signzone/signzone_rich.zone"
 TMP=$(mktemp -d /tmp/kz_oracle.XXXXXX)
 trap 'rm -rf "$TMP"' EXIT
+trap 'exit 129' HUP
 FAILED=0
 pass() { echo "  PASS: $1"; }
 fail() { echo "  FAIL: $1"; FAILED=1; }

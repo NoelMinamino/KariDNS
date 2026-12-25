@@ -47,6 +47,7 @@ cleanup() {
     rm -rf "$T"
 }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+trap 'exit 129' HUP
 pg_setup rls || exit 0
 
 if ! psql -X -q -d "$PGMAINT" -c "CREATE ROLE kt_probe_$$ NOLOGIN" > /dev/null 2>&1; then

@@ -39,6 +39,7 @@ cleanup() {
     rm -rf "$T"
 }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 PASS=0; FAILS=0
 ok() { PASS=$((PASS + 1)); echo "  [ OK ] $1"; }

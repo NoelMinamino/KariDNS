@@ -23,6 +23,7 @@ command -v "$NODE" >/dev/null 2>&1 && "$NODE" -e 'process.exit(Number(process.ve
 T=$(pwd)/tests
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/kz_roll.XXXXXX") || exit 1
 trap 'rm -rf "$TMP"' EXIT
+trap 'exit 129' HUP
 cd "$TMP" || exit 1
 ZONE=example.com
 FAILED=0; CASES=0; RUNS=0

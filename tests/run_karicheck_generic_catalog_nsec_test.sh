@@ -12,6 +12,7 @@ KC=${KC:-./karicheck}
 [ -x "$KC" ] || { echo "SKIP: no $KC"; exit 0; }
 W=$(mktemp -d "${TMPDIR:-/tmp}/kc_r3pr3.XXXXXX")
 trap 'rm -rf "$W"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+trap 'exit 129' HUP
 FAILED=0
 fail() { echo "FAIL: $*"; FAILED=1; }
 pass() { echo "PASS: $*"; }

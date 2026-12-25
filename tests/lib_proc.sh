@@ -9,6 +9,11 @@
 # The configuration files a test writes may not be writable by the group (karidns-webadmin and karidns-signer refuse them): Ubuntu gives people the umask 0002.
 umask 022
 
+# A terminal or an ssh session that goes away (SIGHUP) ends a script through its EXIT trap, as INT and TERM do: without a trap sh dies of the signal and leaves the
+# servers, loopback aliases and directories of the test behind.  (A script's own HUP trap, set after this file is sourced, replaces this one.  A HUP that was ignored
+# when the script started -- nohup -- stays ignored.  tests/run_*.sh that do not source this file have the same line beside their EXIT trap.)
+trap 'exit 129' HUP
+
 # The servers a test starts write nothing to the host's system log (0.7 M4): with KARIDNS_NOSYSLOG=1 karidns prints what it would give
 # syslog(3) on its stderr only, in the form of the LOG_PERROR copy it prints anyway ("KariDNS <pid> - - <text>"), so a test that reads the
 # stderr of a foreground server sees the same lines.  A test that reads the system log on purpose sets KARIDNS_NOSYSLOG=0 after sourcing
