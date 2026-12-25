@@ -2583,6 +2583,8 @@ static void test_analyze(void) {
     if (!ro || !c) return;
     const char *cnt = "SELECT analyze_count FROM pg_stat_user_tables WHERE relid = 'public.records'::regclass";
     db_analyze_t ar = DB_ANALYZE_DONE;
+    /* an autovacuum of records would make ANALYZE skip: none from here on (a worker that is at it is waited for: the same lock) */
+    Q("ALTER TABLE records SET (autovacuum_enabled = off)");
     CHECK(D->w_analyze(ro, AN_MANY, &ar) == -1 && ar == DB_ANALYZE_DENIED);            /* the loader's connection is read only */
     CHECK_HAS(D->errmsg(ro), "writable connection outside a transaction");
     CHECK(D->w_begin(c, "an.test") == 0);

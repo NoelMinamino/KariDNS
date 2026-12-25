@@ -24,6 +24,7 @@ bad() { echo "  [FAIL] $1"; FAIL=1; }
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/layer_lint.XXXXXX") || exit 1
 trap 'rm -rf "$T"' EXIT
+trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 

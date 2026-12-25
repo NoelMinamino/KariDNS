@@ -25,6 +25,8 @@ fail() { printf 'FAIL: %s\n' "$*"; FAILED=1; }
 "$MOCK" --certs "$W" || { echo "FAIL: the certificates"; exit 1; }
 CA="+tls-ca=$W/ca.pem"; H="+tls-hostname=dns.example.test"
 
+DAG_TLS_PORT=$(kari_port_outside 0); export DAG_TLS_PORT
+
 # ---------------------------------------------------------------- 1. the table: OPTIONS: TRANSPORT: PORT (without -p; "-": not asked)
 perl tests/dag_tls_options_compare.pl "$DAG" - "$W/server.pem" "$W/server.key" > "$W/table" 2>&1 || { cat "$W/table"; fail "the comparison script"; }
 while IFS='|' read -r o t p; do
@@ -69,9 +71,39 @@ EOT
 "$DAG" -r @127.0.0.1 -p 53 +tls +tries=1 +time=1 +nohexdump x.test A 2>&1 | grep -q '127\.0\.0\.1#53' || fail "-p 53 +tls: the port that was given"
 [ "$FAILED" -eq 0 ] && echo "ok: the transport and the port of the options, in either order"
 
+# the comparison itself, with programs that are dag behind a script: a dag that sends nothing is found; a dig that sends nothing and says nothing is asked once more, 3 times in a run
+cat > "$W/fake" <<'EOF'
+#!/bin/sh
+# silent at the calls whose numbers are in $0.silent
+[ "$1" = -v ] && { echo "DiG 9.20.0"; exit 0; }
+n=$(($(cat "$0.n" 2>/dev/null || echo 0) + 1)); echo "$n" > "$0.n"
+grep -q -x "$n" "$0.silent" && exit 0
+exec "$DAG_REAL" "$@"
+EOF
+case "$DAG" in /*) DAG_REAL=$DAG ;; *) DAG_REAL=$PWD/$DAG ;; esac
+export DAG_REAL
+cp "$W/fake" "$W/fdag"; cp "$W/fake" "$W/fdig"; chmod +x "$W/fdag" "$W/fdig"
+# few DAG-SILENT DIG-SILENT STATUS AGAIN DIFFS WHAT
+few() {
+    rm -f "$W/fdag.n" "$W/fdig.n"
+    # shellcheck disable=SC2086
+    { printf '%s\n' $1 > "$W/fdag.silent"; printf '%s\n' $2 > "$W/fdig.silent"; }
+    perl tests/dag_tls_options_compare.pl "$W/fdag" "$W/fdig" "$W/server.pem" "$W/server.key" FEW > "$W/few" 2>&1; rc=$?
+    [ "$rc" -eq "$3" ] && [ "$(grep -c '^AGAIN ' "$W/few")" -eq "$4" ] && [ "$(grep -c '^DIFF transport' "$W/few")" -eq "$5" ] || fail "$6: status $rc: $(cat "$W/few")"
+}
+B=$FAILED
+few "" "" 0 0 0 "the same program twice"
+few "1" "" 1 0 1 "a dag that sends nothing once"
+few "" "1" 0 1 0 "a dig that is silent once"
+few "" "1 2" 1 1 1 "a dig that is silent when it is asked again"
+few "1" "1" 1 1 1 "both silent once"
+few "" "1 4 7" 0 3 0 "a dig that is silent 3 times"
+few "" "1 4 7 10" 1 4 0 "a dig that is silent 4 times"
+[ "$FAILED" -eq "$B" ] && echo "ok: the comparison finds a dag that sends nothing, and asks a silent dig once more, 3 times at most"
+
 # ---------------------------------------------------------------- 2. dig
 if "$DIG" -v 2>&1 | grep -q 'DiG 9\.20\.' && "$DIG" -r @127.0.0.1 -p 1 +https +tries=1 +time=1 x.test 2>&1 | grep -qv 'DoH support not enabled'; then
-    if perl tests/dag_tls_options_compare.pl "$DAG" "$DIG" "$W/server.pem" "$W/server.key" > "$W/cmp" 2>&1; then echo "ok: as $("$DIG" -v 2>&1): $(tail -1 "$W/cmp")"
+    if perl tests/dag_tls_options_compare.pl "$DAG" "$DIG" "$W/server.pem" "$W/server.key" > "$W/cmp" 2>&1; then echo "ok: as $("$DIG" -v 2>&1): $(tail -1 "$W/cmp")"; grep '^AGAIN' "$W/cmp"
     else fail "differences from dig: $(head -20 "$W/cmp")"; fi
 else
     echo "SKIP: no dig 9.20 with DNS over HTTPS: the options are not compared"

@@ -19,6 +19,7 @@ command -v timeout > /dev/null 2>&1 || { echo "  [SKIP] no timeout(1)"; exit 0; 
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_pkginst.XXXXXX") || exit 1
 trap 'rm -rf "$T"' EXIT
+trap 'exit 129' HUP
 mkdir "$T/bin" "$T/repos"
 cat > "$T/bin/pkg" <<'X'
 #!/bin/sh

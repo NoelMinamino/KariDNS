@@ -22,6 +22,7 @@ bad() { FAILS=$((FAILS + 1)); echo "  [FAIL] $1"; [ -n "${2:-}" ] && printf '%s\
 [ "$(uname -s)" = FreeBSD ] || { echo "SKIP: not FreeBSD (the rc scripts and stat -f)"; exit 0; }
 T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_rcdirs.XXXXXX") || exit 1
 trap 'kill ${SLP:-} 2>/dev/null; rm -rf "$T"' EXIT
+trap 'exit 129' HUP
 trap 'exit 130' INT TERM
 ME=$(id -u)
 TRUST=$ME

@@ -6,7 +6,7 @@ set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 . "$ROOT/tests/lib_proc.sh"
 T=$(mktemp -d "${TMPDIR:-/tmp}/kari_port.XXXXXX") || exit 1
-trap 'rm -rf "$T"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+trap 'pkill -P $$ 2>/dev/null; rm -rf "$T"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 unset KARI_PORT_BASE
 KARI_CLAIM_DIR=$T/claims
 export KARI_CLAIM_DIR
@@ -20,6 +20,20 @@ a=$(kari_port 0 11); b=$(kari_port 7 12); c=$( (kari_port 990) )
 [ $((a % 1000)) = 0 ] && [ "$b" = $((a + 7)) ] && [ "$c" = $((a + 990)) ] && pass "one window for the script: $a" || fail "ports of one script: $a $b $c"
 [ "$(ls "$KARI_CLAIM_DIR" | wc -l | tr -d ' ')" = 1 ] && pass "one claim" || fail "claims: $(ls "$KARI_CLAIM_DIR")"
 [ "$(KARI_PORT_BASE=30000 kari_port 5 11)" = 30005 ] && pass "KARI_PORT_BASE (the suite) is used as it is" || fail "KARI_PORT_BASE ignored"
+
+# a port that no client gets: outside the ephemeral ports also when the window is inside them, another one for another offset, and not one that is in use
+set -- $(kari_ephemeral); lo=$1; hi=$2
+outside() { [ "$1" -lt "$lo" ] || [ "$1" -gt "$hi" ]; }
+if [ "$lo" -gt 5000 ]; then
+    in=$((lo + 10)); p=$(KARI_PORT_BASE=$in kari_port_outside 0); q=$(KARI_PORT_BASE=$in kari_port_outside 1)
+    perl -MSocket -e 'socket(S, PF_INET, SOCK_DGRAM, 0) && bind(S, sockaddr_in($ARGV[0], inet_aton("127.0.0.1"))) or die "bind: $!\n"; open(F, ">", $ARGV[1]); close F; sleep 60' "$p" "$T/held" &
+    held=$!; i=0; while [ ! -e "$T/held" ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+    r=$(KARI_PORT_BASE=$in kari_port_outside 0); kill $held; wait $held 2>/dev/null
+    outside "$p" && outside "$q" && outside "$r" && [ "$p" != "$q" ] && [ "$r" != "$p" ] && [ "$r" != "$q" ] && pass "kari_port_outside beside the ephemeral ports $lo to $hi: $p, $q; $p in use: $r" || fail "kari_port_outside, ephemeral $lo to $hi: $p $q, $p in use: $r"
+    [ "$(KARI_PORT_BASE=3000 kari_port_outside 7)" = 3007 ] && pass "kari_port_outside: a window outside is used as it is" || fail "kari_port_outside of a window outside"
+else
+    echo "  (the ephemeral ports begin at $lo: kari_port_outside is not checked)"
+fi
 
 # scripts started at the same moment: every one has its own window.  Each holds its window until all of its round have one.
 cat > "$T/one.sh" <<'EOF'

@@ -44,6 +44,7 @@ fi
 
 list="${archive}.list.$$"
 trap 'rm -f "$list" "$list.all" "$list.sorted"' EXIT
+trap 'exit 129' HUP
 if [ -n "$stamp" ]; then
     [ -f "$stamp" ] || { echo "Error: stamp $stamp not found" >&2; exit 1; }
     find . -path ./.git -prune -o -type d -name node_modules -prune -o \( -type f -o -type l \) -newer "$stamp" -print | sed 's|^\./||' > "$list.all"

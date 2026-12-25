@@ -12,6 +12,7 @@ command -v "$NODE" >/dev/null 2>&1 || { echo "SKIP: node is not installed"; exit
 
 OUT=$(mktemp "${TMPDIR:-/tmp}/karidns_webadmin_unit.XXXXXX") || exit 1
 trap 'rm -f "$OUT"' EXIT
+trap 'exit 129' HUP
 "$NODE" --test --experimental-test-coverage "test/*.test.js" "../node/test/*.test.js" > "$OUT" 2>&1
 RC=$?
 grep -E '^(not ok|# (tests|pass|fail))|^ℹ (tests|pass|fail|skipped)|✖' "$OUT" | head -40
