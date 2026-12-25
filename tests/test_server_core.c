@@ -2812,10 +2812,13 @@ static void test_control_socket_thread_and_commands(void) {
     }
     mock_cfg.control.algorithm = NULL;
 
+    /* the NOTIFYs go out with the command, before those that wait for their turn: a mark of the zone (set here without a request for a walk, so no tick looks at it) is gone when it answers */
+    assert(atomic_load(&g_zone_notify_pending) == 0 && !atomic_load(&g_zone_notify_delayed));
+    atomic_store(&z_master.notify_now, true);
     len = run_ctrl_cmd(&sun, secret_key, "notify example.com.\n", out, sizeof(out));
     assert(len > 0);
     assert(strcmp(out, "OK\n") == 0);
-    assert(atomic_load_explicit(&z_master.notify_now, memory_order_relaxed) == true);
+    assert(!atomic_load(&z_master.notify_now) && atomic_load(&g_zone_notify_pending) == 0 && !atomic_load(&g_zone_notify_delayed));
 
     len = run_ctrl_cmd(&sun, secret_key, "retransfer slave.example.\n", out, sizeof(out));
     assert(len > 0);
