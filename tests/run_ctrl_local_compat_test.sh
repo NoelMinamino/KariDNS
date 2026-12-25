@@ -85,11 +85,12 @@ view "outside" {
     zone "prog.test" { type program; program "$T/prog.pl"; program-user "nobody"; program-timeout 2000; };
 };
 EOC
-# the primary of copied.test
+# the primary of copied.test, which also takes the NOTIFY for two.test
 cat > "$T/p.conf" <<EOC
 options { user "nobody"; pid-file "none"; bind-address { 127.0.0.1; }; port $PRIM; worker-threads 1; notify no; zone-store none; };
 control-channel { socket "$T/p.sock"; secret "$SECRET"; };
 zone "copied.test" { type master; file "$T/z/copied"; allow-transfer { any; }; notify explicit; also-notify { 127.0.0.1 port $PORT; }; };
+zone "two.test" { type secondary; masters { 127.0.0.1 port $DEAD; }; };
 EOC
 
 # ---- what differs from run to run and from host to host
@@ -151,7 +152,7 @@ done
 "$PERL" tests/lib/ctrl_replies_queries.pl "$PORT" || die "the queries are not answered as they should be" a
 until_says "^tcp clients: 0 " status
 ./karictl -c "$T/a.kc" notify two.test > /dev/null
-until_says '^karidns_notify_total{event="sent"} 2$' stats
+until_says '^karidns_notify_total{event="acknowledged"} 1$' stats      # (of the two that are sent, one is taken)
 D0=x      # (the thread that counts what dnstap could not send may be behind)
 i=0; while D1=$(./karictl -c "$T/a.kc" status | grep "^dnstap dropped (not connected)"); [ "$D0" != "$D1" ] && [ $i -lt 60 ]; do D0=$D1; i=$((i + 1)); sleep 0.5; done
 marked

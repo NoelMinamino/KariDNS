@@ -2571,10 +2571,20 @@ static zone_db_entry_t *nt_setup(const char *const *targets, int n, bool tcp_onl
     assert(snap != NULL);
     zone_db_entry_t *z = snapshot_get_zone(snap, "tcp.example.");
     assert(z);
+    atomic_store_explicit(&g_zone_db_active, snap, memory_order_release);      /* (an answer is counted at the zone that is served) */
     return z;
 }
 
-static void nt_teardown(void) { atomic_store_explicit(&g_config_db.active, NULL, memory_order_release); }
+static void nt_teardown(void) {
+    atomic_store_explicit(&g_config_db.active, NULL, memory_order_release);
+    atomic_store_explicit(&g_zone_db_active, NULL, memory_order_release);
+}
+static bool nt_counts(const zone_db_entry_t *z, uint64_t sent, uint64_t ack) {
+    zone_obs_view_t o;
+    zone_obs_read(z, &o);
+    if (o.notify_sent != sent || o.notify_ack != ack) printf("  sent %llu, acknowledged %llu\n", (unsigned long long)o.notify_sent, (unsigned long long)o.notify_ack);
+    return o.notify_sent == sent && o.notify_ack == ack;
+}
 
 /* the datagrams that send_notify_to_all() put on the NOTIFY IPC (the UDP ones); each is stored in dg[] */
 typedef struct { alignas(udp_ipc_t) uint8_t b[1200]; } nt_dgram_t;
@@ -2633,6 +2643,7 @@ static void test_notify_tcp_flow(void) {
     peer_serve(1, PB_OK_SIGNED, &nt_key, &nt_wrong, req, sizeof(req));
     wait_idle();
     assert(atomic_load(&g_peer_n) == 2);
+    assert(nt_counts(z, 2, 2));                            /* over TCP from the start, and over TCP after UDP */
     nt_teardown();
 
     /* tcp-only without a key: unsigned over TCP, an unsigned answer is fine; an answer with rcode REFUSED is logged and ends it */
@@ -2644,6 +2655,7 @@ static void test_notify_tcp_flow(void) {
     rl = peer_serve(0, PB_OK, &nt_key, &nt_wrong, req, sizeof(req));
     assert(req[11] == 0 && rl > DNS_HEADER_SIZE);
     wait_idle();
+    assert(nt_counts(z, 1, 1));
     nt_teardown();
 
     /* an NS host of the zone is reached the same way (the statement is looked up for every target); here: explicit mode keeps this test to
@@ -2655,6 +2667,7 @@ static void test_notify_tcp_flow(void) {
     peer_serve(0, PB_OK, &nt_key, &nt_wrong, req, sizeof(req));
     peer_serve(1, PB_OK, &nt_key, &nt_wrong, req, sizeof(req));
     wait_idle();
+    assert(nt_counts(z, 2, 2));
     nt_teardown();
     nt_ipc_close();
     printf("  -> NOTIFY over TCP flow passed.\n");
@@ -2675,7 +2688,7 @@ static void test_notify_tcp_failures(void) {
         peer_serve(0, beh[b], &nt_key, &nt_wrong, req, sizeof(req));
         peer_serve(1, beh[b], &nt_key, &nt_wrong, req, sizeof(req));
         wait_idle();
-        assert(atomic_load(&g_peer_n) == 2);
+        assert(atomic_load(&g_peer_n) == 2 && nt_counts(z, 1, 0));
         nt_teardown();
     }
     /* a stalled peer holds its thread, not the control thread; closing the connection ends the attempt */
@@ -2755,8 +2768,9 @@ static void test_notify_tcp_after_udp(void) {
     send_notify_to_all(z);
     assert(nt_drain_ipc(dg, dl, 8) == 1);
     nt_udp_answer(dg[0].b, dl[0], PB_OK_SIGNED);
+    nt_udp_answer(dg[0].b, dl[0], PB_OK_SIGNED);           /* (the datagram twice: one NOTIFY, counted once) */
     notify_retransmit_due(time(NULL) + 100000);
-    assert(nt_drain_ipc(dg, dl, 8) == 0 && atomic_load(&g_peer_n) == 0);
+    assert(nt_drain_ipc(dg, dl, 8) == 0 && atomic_load(&g_peer_n) == 0 && nt_counts(z, 1, 1));
     nt_teardown();
     z = nt_setup(t, 1, false, false, 3);
     send_notify_to_all(z);
@@ -2771,7 +2785,7 @@ static void test_notify_tcp_after_udp(void) {
         notify_handle_response(out, 5, (const struct sockaddr *)&ipc->client_addr);     /* not a message */
     }
     notify_retransmit_due(time(NULL) + 100000);
-    assert(nt_drain_ipc(dg, dl, 8) == 0 && atomic_load(&g_peer_n) == 0);
+    assert(nt_drain_ipc(dg, dl, 8) == 0 && atomic_load(&g_peer_n) == 0 && nt_counts(z, 1, 0));      /* (REFUSED acknowledges nothing) */
     nt_teardown();
 
     /* an unsigned or wrongly signed UDP answer to a signed NOTIFY: ignored, and the NOTIFY follows over TCP at once (BIND notify_done()) */
@@ -2790,7 +2804,7 @@ static void test_notify_tcp_after_udp(void) {
         /* a second bad answer to the same NOTIFY (late, over UDP) does not start another exchange */
         nt_udp_answer(dg[0].b, dl[0], bad[b]);
         notify_retransmit_due(time(NULL) + 100000);
-        assert(atomic_load(&g_peer_n) == 1);
+        assert(atomic_load(&g_peer_n) == 1 && nt_counts(z, 1, 1));
         nt_teardown();
     }
     nt_ipc_close();
