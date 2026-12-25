@@ -497,12 +497,15 @@ tests/test_karictl_report.c
 tests/run_karictl_support_report_test.sh
 
 [control-channel-programs]
-note: karidns-ctrl and karidns-ctrl-tx (src/ctrld/): the descriptors, arguments, records (ctl_txrec.h) and configuration sets between the manager and the two programs have a writer and a reader in different programs, and these can be of different versions (karidns-ctrl is a package of its own): a change needs a look at CTL_LINK_VERSION.  The state files have one writer and one reader (ctrl_state.c), and a new field needs a new version of the file.
+note: karidns-ctrl and karidns-ctrl-tx (src/ctrld/): the descriptors, arguments, records (ctl_txrec.h) and configuration sets between the manager and the two programs, and the frames between karidns-ctrl and the Backend (ctl_kcw.h), have a writer and a reader in different programs, and these can be of different versions (karidns-ctrl is a package of its own): a change needs a look at CTL_LINK_VERSION.  The state files have one writer and one reader (ctrl_state.c), and a new field needs a new version of the file.
 src/ctrld/
 src/ctl/ctl_txrec.c
 src/ctl/ctl_txrec.h
+src/ctl/ctl_kcw.c
+src/ctl/ctl_kcw.h
 docs/kdctl1-spec.md
 tests/test_ctl_txrec.c
+tests/test_ctl_kcw.c
 tests/test_ctrl_state.c
 tests/test_ctrl_json.c
 tests/test_ctrl_tx.c
