@@ -507,6 +507,7 @@ src/ctl/ctl_kcw.h
 docs/kdctl1-spec.md
 tests/test_ctl_txrec.c
 tests/test_ctl_kcw.c
+tests/test_ctrl_kcw.c
 tests/test_ctrl_state.c
 tests/test_ctrl_json.c
 tests/test_ctrl_tx.c
@@ -518,6 +519,7 @@ tests/fuzz/fuzz_ctrl_state.c
 tests/fuzz/fuzz_ctrl_json.c
 tests/fuzz/fuzz_ctrl_admin.c
 tests/fuzz/fuzz_ctrl_kcw_backend.c
+tests/fuzz/fuzz_ctrl_kcw_daemon.c
 src/lib/dns_ctrl_admin.h
 src/server/core/dns_ctrl_sup.c
 src/server/core/dns_ctrl_sup.h

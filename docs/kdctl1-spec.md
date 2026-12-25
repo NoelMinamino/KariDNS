@@ -1193,8 +1193,8 @@ The protocol process, every bound reached at once:
 | Send pool (11.5) | 1,024 small (at most 64 per peer) + 3,072 large (at most 1,024 per peer) | 4,096 |
 | Peer keys, imported | 256 x 2 x 12 KiB | 6,144 |
 | Locators: tag keys, budgets, `last_ts` | 513 x 512 bytes, rounded up | 257 |
-| KCW1 buffers at this end | 1,024 in + 64 out | 1,088 |
-| **Total** | | **28,041 = 27.4 MiB** |
+| KCW1 buffers at this end | 257 in (the longest answer) + 257 out (32 requests of at most 8) | 514 |
+| **Total** | | **27,467 = 26.8 MiB** |
 
 - A session's 56 KiB: 1,024 records of sent packets of 32 bytes (32; a sender has at most 1,024 packets in flight), the kept NEXT_KEY message (12), 36 stream records of 128 bytes (4.5; twice the 18 of 11.2), replay window, keys, congestion state (4), reserve (3.5).
 - With results of 4 KiB kept per request the idempotence tables alone could reach 256 x 64 x 4 KiB = 64 MiB; hence the 256-byte entries.
@@ -1204,9 +1204,22 @@ In normal use most of this is never touched, and a few MB are resident. This fit
 
 ### 14.7 Backend wire (KCW1)
 
-Two pipes between the Backend's control thread and `karidns-ctrl`, a byte stream in each direction. Frame: `"KCW1" || type (1) || reserved (3) || length (4)`, followed by the envelope of 12.2 and TLVs. The first frame each way carries the version and, from the Backend, the ceiling, which the Backend sends again after a reload. Peer name and rights travel in every request for the log.
+Two pipes between the Backend's control thread and `karidns-ctrl`, a byte stream in each direction. Frame: `"KCW1" || type (1) || reserved (3) || length of the body (4)`, then the body:
 
-- **Asynchronous in both directions.** The control thread never waits for this socket: input and output are buffered (64 KiB in, 1 MiB out), output continues on EVFILT_WRITE, and a request beyond 32 open ones gets BUSY. `karidns-ctrl` shares these 32 among the peers (12.4a) and does not normally exceed them. `ctl_send_all()` is not used here.
+| Type | Direction | Body |
+|---|---|---|
+| 1 HELLO | both, the first frame and only the first | version (2) = 1, reserved (2), ceiling (4): that of the Backend; 0 from `karidns-ctrl` |
+| 2 CEILING | Backend to `karidns-ctrl` | ceiling (4), after a reload that changed it, before the answer to a remote RELOAD or RECONFIG |
+| 3 REQUEST | `karidns-ctrl` to Backend | peer name (64), rights of the peer within the ceiling (4), reserved (4), envelope of 12.2 (40), TLVs; at most 8 KiB as a whole |
+| 4 RESPONSE | Backend to `karidns-ctrl` | envelope (40) without MORE, TLVs; at most what 12.3 gives the operation |
+| 16 to 31 | | reserved for bulk data; an error in this version, as every other type |
+
+- **Token.** The `request_id` of the inner envelope is not the peer's: it is `slot (4) || seq (8) || 0 (4)`, the place of the call and its number. A RESPONSE is taken only by the call in this slot, if it runs, has this number, and asked the Backend for this operation. Everything else is dropped, counted and logged once a minute. The answer to a call whose peer has already got TIMEOUT still arrives here: it frees the place.
+- **Whoever breaks the framing ends the connection,** since the next frame cannot be found. The Backend closes its pipes and goes on with DNS and `karictl`; `karidns-ctrl` ends, and both processes are started again with new pipes and the usual delays. An operation that runs in the Backend is not called back.
+- **The ceiling counts twice.** `karidns-ctrl` allows what the configuration pipe (14.3) and the Backend both allow. The Backend compares the rights in the request with its own ceiling again.
+- When the connection ends, the requests that wait for an answer get BACKEND_DOWN if they only read, and **TIMEOUT if they change something**: the outcome is unknown.
+
+- **Asynchronous in both directions.** The control thread never waits for `karidns-ctrl`: input and output are buffered (64 KiB in, 1 MiB out) and output continues on EVFILT_WRITE. **One request at most is started in a turn of the thread, after everything that `karictl` wants, and only when there is room for the longest answer of its operation;** until then it stays in the input, and `karidns-ctrl` shares the places among the peers (12.4a). An operation that ends later, such as RELOAD_ZONE for a zone of the database, has 4 KiB of the output reserved from its start; at most 24 of them wait at a time, a further one gets BUSY. If no octet is taken for 30 s while something waits, the Backend ends the connection. `ctl_send_all()` is not used here.
 - `reload` and `reconfig` run on the control thread as today. The answer is a later frame. While they run, `karidns-ctrl` keeps serving other peers and answers a repeated id with IN_PROGRESS.
 - Memory for these frames is taken in the control thread, not on the query path.
 - Each side treats the other's bytes as hostile: bounds checks, no trust in lengths, one fuzz harness per direction. The Backend cannot start an operation; it only answers.

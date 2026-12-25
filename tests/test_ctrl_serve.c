@@ -1,5 +1,5 @@
 /*
- * test_ctrl_serve.c - `karidns-ctrl serve` (src/ctrld/ctrl_serve.c, ctrl_admin.c): the test is the manager, the egress helper, root on the admin socket and the network.  The daemon is a child
+ * test_ctrl_serve.c - `karidns-ctrl serve` (src/ctrld/ctrl_serve.c, ctrl_admin.c): the test is the manager, the egress helper, the Backend, root on the admin socket and the network.  The daemon is a child
  * with the descriptors of a real start and real UDP sockets on loopback; its clock can be moved, and the writes of its state files can fail.  The algorithms are the toy ones of ctl_fake_pq.h.
  */
 #include <arpa/inet.h>
@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include "ctl_fake_pq.h"
+#include "ctl_kcw.h"
 #include "ctl_selftest.h"
 #include "ctl_test.h"
 
@@ -29,6 +30,10 @@ typedef struct {
     int sync_fails;                              /* the n-th fsync() from now: 2 is that of the directory, after the file has been replaced */
     bool deaf;                                   /* the helper does not read */
     bool no_answer;                              /* ... and does not answer FLUSH */
+    int be;                                      /* what the Backend does with the next request (BE_*) */
+    unsigned be_asked;
+    char be_peer[64];
+    uint32_t be_rights;
 } shared_t;
 static shared_t *X;
 
@@ -73,8 +78,9 @@ static ctl_crypto_t *C;
 static char g_top[] = "/tmp/ctrl_serve.XXXXXX", g_state[80], g_admin[80];
 
 typedef struct {
-    pid_t pid, helper;
+    pid_t pid, helper, backend;
     int set, flushed, log, rec;                  /* the ends of the test; rec and flushed: only when there is no helper */
+    int ask, answer;                             /* of the Backend: reads requests, writes answers */
     int udp4, udp6;
     uint16_t port4, port6;
     char said[60000];
@@ -131,9 +137,60 @@ static void give_set(uint32_t ceiling, bool allow, uint8_t net, uint64_t rate) {
     CHECK(write(D.set, b, n) == (ssize_t)n);
 }
 
+/* The Backend: it says HELLO with the ceiling, and does with a request what X->be says */
+enum { BE_OK = 0, BE_FALSE_FIRST, BE_CLOSE, BE_GARBAGE };
+static void backend(uint32_t ceiling) {
+    fflush(NULL);
+    D.backend = fork();
+    CHECK(D.backend >= 0);
+    if (D.backend) {
+        close(D.ask);
+        close(D.answer);
+        D.ask = D.answer = -1;
+        return;
+    }
+    static uint8_t b[2 * CTL_KCW_REQ_MAX];
+    uint8_t a[200];
+    size_t have = 0;
+    bool first = true;
+    (void)!write(D.answer, a, ctl_kcw_put_hello(a, ceiling));
+    for (;;) {
+        ctl_kcw_t f;
+        const int n = ctl_kcw_next(b, have, CTL_KCW_DAEMON, first, &f);
+        if (n < 0) _exit(9);
+        if (n == 0) {
+            const ssize_t k = read(D.ask, b + have, sizeof(b) - have);
+            if (k <= 0) _exit(0);
+            have += (size_t)k;
+            continue;
+        }
+        if (f.type == CTL_KCW_REQUEST) {
+            size_t o = 0;
+            snprintf(X->be_peer, sizeof(X->be_peer), "%s", f.peer);
+            X->be_rights = f.rights;
+            X->be_asked++;
+            if (X->be == BE_CLOSE) _exit(0);
+            if (X->be == BE_GARBAGE) (void)!write(D.answer, "garbage", 7);
+            CHECK(ctl_tlv_put(a + CTL_KCW_RESP_HDR, 100, &o, CTL_T_TEXT, "from the server", 15) == CTL_OK);
+            if (X->be == BE_FALSE_FIRST) {
+                uint8_t t[CTL_REQID_LEN];
+                memcpy(t, f.env.request_id, sizeof(t));
+                t[11]++;
+                ctl_kcw_put_response(a, f.env.op, CTL_ST_FAILED, t, o);
+                for (int i = 0; i < 3; i++) (void)!write(D.answer, a, CTL_KCW_RESP_HDR + o);
+            }
+            ctl_kcw_put_response(a, f.env.op, f.env.op == CTL_OP_NOTIFY ? CTL_ST_NOT_FOUND : CTL_ST_OK, f.env.request_id, o);
+            if (X->be < BE_CLOSE) (void)!write(D.answer, a, CTL_KCW_RESP_HDR + o);
+        }
+        first = false;
+        have -= (size_t)n;
+        memmove(b, b + n, have);
+    }
+}
+
 enum { NO_HELPER = 1, NO_SET = 2, NO_FD = 4, OTHER_PARENT = 8 };
 static void start(int how) {
-    int set[2], rec[2], fl[2], lg[2];
+    int set[2], rec[2], fl[2], lg[2], ask[2], ans[2];
     char a4[40], a6[40], pid[20];
     struct sockaddr_un un = { .sun_family = AF_UNIX };
     memset(&D, 0, sizeof(D));
@@ -146,7 +203,8 @@ static void start(int how) {
     snprintf(un.sun_path, sizeof(un.sun_path), "%s", g_admin);
     const int adm = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
     CHECK(adm >= 0 && bind(adm, (struct sockaddr *)&un, sizeof(un)) == 0 && listen(adm, 16) == 0);
-    CHECK(pipe2(set, O_NONBLOCK) == 0 && pipe2(rec, O_NONBLOCK) == 0 && pipe2(fl, O_NONBLOCK) == 0 && pipe(lg) == 0);
+    CHECK(pipe2(set, O_NONBLOCK) == 0 && pipe2(rec, O_NONBLOCK) == 0 && pipe2(fl, O_NONBLOCK) == 0 && pipe(lg) == 0 && pipe2(ask, O_NONBLOCK) == 0 && pipe2(ans, O_NONBLOCK) == 0);
+    CHECK(fcntl(ask[0], F_SETFL, 0) == 0);       /* (the Backend of the test waits in read()) */
     CHECK(fcntl(rec[0], F_SETFL, 0) == 0 && fcntl(lg[0], F_SETFL, O_NONBLOCK) == 0);
     fflush(NULL);
     D.set = set[1];
@@ -154,7 +212,7 @@ static void start(int how) {
     D.pid = fork();
     CHECK(D.pid >= 0);
     if (D.pid == 0) {
-        const int nul = open("/dev/null", O_RDWR), src[] = { set[0], adm, rec[1], fl[0], nul, nul, D.udp4, D.udp6 };
+        const int src[] = { set[0], adm, rec[1], fl[0], ans[0], ask[1], D.udp4, D.udp6 };
         const char *argv[] = { "--link", "2", "--name", "ns1", "--state-dir", g_state, "--addr", a4, "--addr", a6, "--manager-pid", pid };
         static ctrl_serve_t s;
         int up[8];
@@ -173,6 +231,7 @@ static void start(int how) {
             close(rec[1]);
             close(fl[0]);
             close(lg[1]);
+            close(ask[0]); close(ask[1]); close(ans[0]); close(ans[1]);
             helper(rec[0], fl[1], D.udp4, D.udp6);
         }
         close(rec[0]);
@@ -187,6 +246,10 @@ static void start(int how) {
     close(fl[0]);
     close(lg[1]);
     close(adm);
+    close(ask[1]);
+    close(ans[0]);
+    D.ask = ask[0];
+    D.answer = ans[1];
     D.log = lg[0];
 }
 
@@ -219,8 +282,10 @@ static int ended(int sig) {
         kill(D.helper, SIGKILL);
         CHECK(waitpid(D.helper, NULL, 0) == D.helper);
     }
-    int *const fd[] = { &D.set, &D.log, &D.udp4, &D.udp6, &D.rec, &D.flushed };
-    for (size_t i = 0; i < 6; i++) if (*fd[i] >= 0) close(*fd[i]);
+    int bs = 0;
+    if (D.backend) CHECK(waitpid(D.backend, &bs, 0) == D.backend && WIFEXITED(bs) && WEXITSTATUS(bs) == 0);      /* (its pipe has ended; 9: what came was no request) */
+    int *const fd[] = { &D.set, &D.log, &D.udp4, &D.udp6, &D.rec, &D.flushed, &D.ask, &D.answer };
+    for (size_t i = 0; i < 8; i++) if (*fd[i] >= 0) close(*fd[i]);
     return WIFEXITED(st) ? WEXITSTATUS(st) : -WTERMSIG(st);
 }
 
@@ -535,6 +600,74 @@ static void sessions(void) {
     give_set(0, false, 0, 200000000);
     CHECK(said("permissions-ceiling: none"));
     CHECK(ended(SIGTERM) == 0);
+}
+
+/* The Backend is there: what a peer asks goes to it and comes back; what it does wrong ends this process, and nobody waits for an answer that does not come */
+static void server_process(void) {
+    start(0);
+    wait_ready();
+    CHECK(shown("backend-link") == 0);
+    backend(CTL_R_ALL);
+    CHECK(one_status("web1", 5, CTL_OP_STATUS) == CTL_ST_OK && X->be_asked == 1 && strcmp(X->be_peer, "web1") == 0 && X->be_rights == (CTL_R_READ | CTL_R_NOTIFY));
+    CHECK(shown("backend-link") == 1 && one_status("web1", 5, CTL_OP_NOTIFY) == CTL_ST_NOT_FOUND && one_status("web1", 5, CTL_OP_RELOAD) == CTL_ST_DENIED && X->be_asked == 2);
+    /* answers that no request waits for are dropped, and said once a minute */
+    X->be = BE_FALSE_FIRST;
+    CHECK(one_status("web1", 5, CTL_OP_STATUS) == CTL_ST_OK && shown("backend-strays") == 3 && said("<4>[CTRL] 3 answers of the server that no request waits for: dropped"));
+    usleep(1100000);
+    CHECK(one_status("web1", 5, CTL_OP_STATUS) == CTL_ST_OK && shown("backend-strays") == 6);
+    take_log();
+    CHECK(!strstr(strstr(D.said, "that no request waits for") + 1, "that no request waits for"));
+    X->mono += 60 * CTL_SEC;
+    X->wall += 60 * CTL_SEC;
+    CHECK(shown("backend-link") == 1);
+    usleep(1300000);
+    take_log();
+    CHECK(strstr(strstr(D.said, "that no request waits for") + 1, "that no request waits for"));
+    X->be = BE_OK;
+    CHECK(ended(SIGTERM) == 0);
+    X->mono = X->wall = 0;
+    /* its ceiling counts beside the one that the manager has read */
+    start(0);
+    wait_ready();
+    client_t c;
+    char dir[200];
+    uint8_t *body = NULL;
+    size_t blen;
+    snprintf(dir, sizeof(dir), "%s/web1", g_top);
+    CHECK(cl_open(&c, dir, 9) == CL_OK && cl_key_load(&c, false) == CL_OK && cl_profile_disk(&c, "ns1") == CL_OK);
+    c.p.addr.port = D.port4;
+    CHECK(cl_connect(&c) == CL_OK && cl_session(&c) == CL_OK && cl_request(&c, CTL_OP_HELLO, NULL, 0, &body, &blen, NULL) == CTL_ST_OK && shown("sessions") == 1);
+    free(body);
+    CHECK(strstr(adm("show"), "ROW item=permissions-ceiling value=read,notify\n"));
+    backend(CTL_R_NOTIFY | CTL_R_RELOAD);
+    CHECK(said("1 open session ended: the address or a right is not allowed any more") && strstr(adm("show"), "ROW item=permissions-ceiling value=notify\n"));
+    cl_free(&c);
+    X->be_asked = 0;
+    usleep(1100000);
+    CHECK(one_status("web1", 5, CTL_OP_STATUS) == CTL_ST_DENIED && one_status("web1", 5, CTL_OP_NOTIFY) == CTL_ST_NOT_FOUND && X->be_asked == 1);
+    CHECK(ended(SIGTERM) == 0);
+    /* the end of the connection, and nonsense: the peer that waits is told, then both processes are started again */
+    for (int i = 0; i < 4; i++) {
+        start(0);
+        wait_ready();
+        X->be = i < 2 ? BE_CLOSE : BE_GARBAGE;
+        backend(CTL_R_ALL);
+        while (shown("backend-link") == 0) usleep(10000);
+        CHECK(one_status("web1", 5, i % 2 ? CTL_OP_NOTIFY : CTL_OP_STATUS) == (i % 2 ? CTL_ST_TIMEOUT : CTL_ST_BACKEND_DOWN));
+        CHECK(shown("backend-link") == 0);       /* it is there for another second: an answer that was lost is repeated */
+        CHECK(ended(0) == CTL_EXIT_BACKEND && strstr(D.said, i < 2 ? "<5>[CTRL] the server has closed its connection to karidns-ctrl" : "<3>[CTRL] (ctrl.link.broken) the server broke the rules of its connection to karidns-ctrl: what it sent is no answer."));
+        usleep(700000);
+    }
+    /* it closes the end on which it is asked: seen when there is something to write */
+    start(0);
+    wait_ready();
+    uint8_t h[CTL_KCW_HELLO_LEN];
+    CHECK(write(D.answer, h, ctl_kcw_put_hello(h, CTL_R_ALL)) == CTL_KCW_HELLO_LEN);
+    while (shown("backend-link") == 0) usleep(10000);
+    close(D.ask);
+    D.ask = -1;
+    CHECK(one_status("web1", 5, CTL_OP_STATUS) == CTL_ST_BACKEND_DOWN && ended(0) == CTL_EXIT_BACKEND);
+    X->be = BE_OK;
 }
 
 static void enrollment(void) {
@@ -981,6 +1114,7 @@ int main(void) {
     RUN(refused);
     RUN(life);
     RUN(sessions);
+    RUN(server_process);
     RUN(enrollment);
     RUN(revocation);
     RUN(rotation);

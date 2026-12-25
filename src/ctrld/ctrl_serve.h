@@ -10,6 +10,7 @@
 #include <sys/types.h>
 
 #include "../lib/dns_ctrl_admin.h"
+#include "ctrl_kcw.h"
 #include "ctl_txrec.h"
 #include "ctrl_state.h"
 
@@ -59,6 +60,11 @@ typedef struct ctrl_serve {
     bool rest_armed;
     flush_state_t flush;
     uint64_t flush_until;
+    /* the pipes to the Backend */
+    ctrl_kcw_t kcw;
+    bool kcw_writing;                            /* the filter for writing is there */
+    uint64_t kcw_until;                          /* it has ended: until then the answers go out, and then this process ends; 0: it stands */
+    struct { uint64_t at, strays; } stray;       /* when answers that nobody waits for were said last, and how many there were */
     uint64_t tx_full, tx_handshake, tx_session;  /* datagrams without room, and those that were handed over */
     /* reading */
     bool paused;                                 /* the governor: the UDP filters are off */
