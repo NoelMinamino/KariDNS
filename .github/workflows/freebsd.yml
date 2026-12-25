@@ -22,6 +22,10 @@ name: KariDNS FreeBSD build and test
 # ---------------------------------------------------------------------------
 on:
   workflow_call:
+    outputs:
+      gui:
+        description: "15.1: whether the browser tests ran (true / false)"
+        value: ${{ jobs.webadmin-gui.outputs.run }}
     inputs:
       release:
         description: 'FreeBSD release'
@@ -49,7 +53,7 @@ jobs:
       actions: write
     env:
       # 1: this run saves the package and compiler caches (tests/ci_cache_env.sh); a pull request only reads them, so it can never put anything in them
-      CI_SAVE_CACHE: ${{ github.event_name != 'pull_request' && '1' || '0' }}
+      CI_SAVE_CACHE: ${{ github.ref == 'refs/heads/main' && '1' || '0' }}
     # the attempt that made the build (artifact freebsd-bins-<release>-attempt-N): the artifacts of every attempt of a run stay, so a name alone can
     # find an old one.  A job that is not re-run keeps its outputs: the test jobs of any attempt download the build of the attempt that made it
     outputs:
@@ -57,6 +61,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false   # the VM action copies the workspace and _temp into the VM
 
       # the caches (tests/ci_cache_env.sh) before the VM step: the VM action copies the workspace into the VM when its step starts
       - name: Restore the package cache
@@ -209,6 +215,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false   # the VM action copies the workspace and _temp into the VM
 
       # before the VM step: the VM action copies the workspace into the VM when its step starts
       - name: Download the build
@@ -360,6 +368,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false   # the VM action copies the workspace and _temp into the VM
 
       - name: Download the build
         uses: actions/download-artifact@v8
@@ -426,6 +436,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false   # the VM action copies the workspace and _temp into the VM
 
       - name: Download the build
         uses: actions/download-artifact@v8
@@ -553,6 +565,8 @@ jobs:
   webadmin-gui:
     name: WebAdmin browser tests (FreeBSD 15.1)
     if: inputs.release == '15.1'
+    outputs:
+      run: ${{ steps.paths.outputs.run }}   # for "CI result" of ci.yml
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -560,6 +574,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
         with:
+          persist-credentials: false   # the VM action copies the workspace and _temp into the VM
           fetch-depth: 0
 
       - name: Does the change touch the web interface?
@@ -570,7 +585,7 @@ jobs:
         run: |
           run=true
           if [ "$EVENT" = "pull_request" ] && [ -n "$PR_BASE" ] && git cat-file -e "$PR_BASE^{commit}" 2>/dev/null; then
-            if ! git diff --name-only "$PR_BASE" HEAD | grep -Eq '^(webadmin/|node/|db/|tests/lib_webadmin_gui\.sh$|tests/run_webadmin_(gui|gui_pg|oidc|oidc_gui)_test\.sh$|tests/run_all_suite\.sh$|tests/lib_proc\.sh$|\.github/workflows/(ci|freebsd)\.yml$|tests/coverage_pack\.sh$|tests/freebsd_no_rebuild_check\.sh$|tools/(admin/(karidns_zone|karicheck|karictl(_report)?)|common/(karidns_tool_linkage|dag_idn|dnstap_decode)|dag/dag[a-z0-9_]*)\.[ch]$|src/[a-z/]+/(karidns_dbloader\.c|dns_(zone_(import|export|changes|render|msg|text|rows|lint|parser)|pdns_reader|presigned|db_[a-z0-9_]+|tinydns_parser|config_parser|tsig_acl|diag|wire|utils|cidr)\.[ch])$)'; then
+            if ! git -c core.quotePath=false diff --name-only --no-renames "$PR_BASE" HEAD | grep -Eq '^(webadmin/|node/|db/|tests/lib_webadmin_gui\.sh$|tests/run_webadmin_(gui|gui_pg|oidc|oidc_gui)_test\.sh$|tests/run_all_suite\.sh$|tests/lib_proc\.sh$|\.github/workflows/(ci|freebsd)\.yml$|tests/coverage_pack\.sh$|tests/freebsd_no_rebuild_check\.sh$|tests/ci_cache_env\.sh$|\.github/scripts/|Makefile$|configure$|tools/(admin/(karidns_zone|karicheck|karictl(_report)?)|common/(karidns_tool_linkage|dag_idn|dnstap_decode)|dag/dag[a-z0-9_]*)\.[ch]$|src/[a-z/]+/(karidns_dbloader\.c|dns_(zone_(import|export|changes|render|msg|text|rows|lint|parser)|pdns_reader|presigned|db_[a-z0-9_]+|tinydns_parser|config_parser|tsig_acl|diag|wire|utils|cidr)\.[ch])$)'; then
               run=false
               echo "the web interface, the service, the tools the scenarios run, their tests and the workflows are unchanged: the browser tests are not run"
             fi

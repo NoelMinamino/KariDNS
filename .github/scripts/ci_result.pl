@@ -11,6 +11,7 @@ my @jobs = qw(changes freebsd unit-tests-portable signer-node webadmin-node weba
               coverage-build coverage-shard coverage-gate coverage-pages);
 my %known = map { $_ => 1 } @jobs;
 my $coverage_cron = '17 18 * * *';
+my %mac_cron = map { $_ => 1 } '17 20 * * *', '47 22 * * *';   # (the lines of ci.yml: tests/run_ci_result_test.sh)
 
 my $needs = eval { decode_json($ENV{NEEDS} // '') };
 if (ref $needs ne 'HASH') {
@@ -25,7 +26,9 @@ sub out { my ($job, $key) = @_; return $needs->{$job}{outputs}{$key} // ''; }
 # the jobs this event must run
 my %due = %known;
 if ($event eq 'schedule') {
-    %due = map { $_ => 1 } $schedule eq $coverage_cron ? qw(coverage-build coverage-shard coverage-gate) : qw(changes macos);
+    if ($schedule eq $coverage_cron) { %due = map { $_ => 1 } qw(coverage-build coverage-shard coverage-gate) }
+    elsif ($mac_cron{$schedule}) { %due = map { $_ => 1 } qw(changes macos) }
+    # else: a cron line this file does not know: every job is due, and the skipped ones fail the check
 } else {
     # coverage-pages: only a push to main whose gate made a site
     delete $due{'coverage-pages'}
@@ -44,12 +47,17 @@ for my $job (@jobs, grep { !$known{$_} } sort keys %$needs) {
         push @failed, "$job: $result";
     } elsif ($job =~ /^(?:signer-node|webadmin-node|webadmin-deb)$/ && out($job, 'run') eq 'false') {
         push @not_needed, "$job (nothing it tests has changed)";
+    } elsif ($job =~ /^(?:signer-node|webadmin-node|webadmin-deb)$/ && out($job, 'run') ne 'true') {
+        push @failed, "$job: success, but it did not say whether it ran";
+    } elsif ($job eq 'freebsd' && (out($job, 'gui') ne 'true' && out($job, 'gui') ne 'false')) {
+        push @failed, "freebsd: success, but it did not say whether the browser tests ran";
     } elsif ($job eq 'macos' && out('changes', 'mac') eq 'false') {
         push @not_needed, "macos (" . (out('changes', 'why') || 'not needed') . ")";
     } elsif ($job eq 'macos' && out('macos', 'tested') ne 'true') {
         push @failed, "macos: success, but its last step did not say that the tests ran";
     } else {
         push @passed, $job eq 'macos' ? "macos (" . out('changes', 'label') . ")" : $job;
+        push @not_needed, "freebsd: the WebAdmin browser tests (nothing they test has changed)" if $job eq 'freebsd' && out($job, 'gui') eq 'false';
     }
 }
 

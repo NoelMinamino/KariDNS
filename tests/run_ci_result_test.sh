@@ -21,6 +21,8 @@ my %n = map { $_ => { result => 'success', outputs => {} } } qw(changes freebsd 
 $n{'coverage-pages'}{result} = 'skipped';
 $n{changes}{outputs} = { mac => 'true', shared => 'true', label => 'macOS 26 (ARM64)', why => 'docs only' };
 $n{macos}{outputs} = { tested => 'true' };
+$n{freebsd}{outputs} = { gui => 'true' };
+$n{$_}{outputs} = { run => 'true' } for qw(signer-node webadmin-node webadmin-deb);
 for (@ARGV) {
     my ($k, $v) = split /=/, $_, 2;
     if ($k =~ /^([^.]+)\.(.+)$/) { $n{$1}{outputs}{$2} = $v }
@@ -56,6 +58,9 @@ run 1 'coverage-pages: failure'            push '' coverage-pages=failure
 run 1 'freebsd: missing from needs'        pull_request '' freebsd=absent
 run 1 'a job ci_result.pl does not know'   pull_request '' new-job=success
 run 0 'signer-node (nothing'               pull_request '' signer-node.run=false
+run 0 'the WebAdmin browser tests (nothing' pull_request '' freebsd.gui=false
+run 1 'did not say whether the browser'      pull_request '' freebsd.gui=
+for j in signer-node webadmin-node webadmin-deb; do run 1 "$j: success, but it did not say" pull_request '' "$j.run="; done
 run 0 'macos (docs only)'                  pull_request '' changes.mac=false
 run 1 'did not say that the tests ran'     pull_request '' macos.tested=
 run 1 'touches neither dag'                pull_request '' macos=cancelled changes.shared=false
@@ -71,9 +76,13 @@ run 0 'CI result: OK'        schedule '17 18 * * *' $night changes=skipped macos
 # shellcheck disable=SC2086
 run 1 'coverage-gate: skipped' schedule '17 18 * * *' $night changes=skipped macos=skipped coverage-gate=skipped
 # shellcheck disable=SC2086
-run 0 'CI result: OK'        schedule '17 4 * * *' $night coverage-build=skipped coverage-shard=skipped coverage-gate=skipped
+run 0 'CI result: OK'        schedule '17 20 * * *' $night coverage-build=skipped coverage-shard=skipped coverage-gate=skipped
 # shellcheck disable=SC2086
-run 1 'macos: cancelled'     schedule '47 5 * * *' $night coverage-build=skipped coverage-shard=skipped coverage-gate=skipped macos=cancelled
+run 1 'macos: cancelled'     schedule '47 22 * * *' $night coverage-build=skipped coverage-shard=skipped coverage-gate=skipped macos=cancelled
+
+# a cron line the script does not know: nothing may be skipped
+# shellcheck disable=SC2086
+run 1 'freebsd: skipped'     schedule '0 0 * * *' $night coverage-build=skipped coverage-shard=skipped coverage-gate=skipped
 
 echo "[3/3] the job lists agree"
 y="$ROOT/.github/workflows/ci.yml"
@@ -82,6 +91,11 @@ needs=$(sed -n '/^  ci-result:/,$p' "$y" | sed -n 's/^    needs: \[\(.*\)\]$/\1/
 known=$(perl -0777 -ne 'print join("\n", split " ", $1), "\n" if /my \@jobs = qw\(([^)]*)\)/' "$ROOT/.github/scripts/ci_result.pl" | sort | tr '\n' ' ')
 [ "$jobs" = "$needs" ] && ok "ci-result needs every job of ci.yml" || bad "jobs of ci.yml: $jobs / needs of ci-result: $needs"
 [ "$jobs" = "$known" ] && ok "ci_result.pl knows every job of ci.yml" || bad "jobs of ci.yml: $jobs / ci_result.pl: $known"
+
+crons=$(sed -n "s/^    - cron: '\(.*\)'$/\1/p" "$y" | sort | tr '\n' ',')
+kcrons=$(sed -n "s/^my \(\$coverage_cron\|%mac_cron\) = \(.*\);.*/\2/p" "$ROOT/.github/scripts/ci_result.pl" | grep -o "'[^']*'" | tr -d "'" | sort | tr '\n' ',')
+[ "$crons" = "$kcrons" ] && ok "ci_result.pl knows the cron lines of ci.yml" || bad "cron lines of ci.yml: $crons / ci_result.pl: $kcrons"
+grep -q "'CI result' || format('CI result ({0})', github.event_name)" "$y" && ok "only a pull request run has a check named 'CI result'" || bad "the name of the job ci-result"
 
 [ "$FAIL" -eq 0 ] && echo "PASS: the CI result check" || echo "FAIL: the CI result check"
 exit "$FAIL"

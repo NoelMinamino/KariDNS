@@ -2,8 +2,9 @@
 # run_ci_changes_test.sh - when the macOS job of .github/workflows/ci.yml may be left out.
 #   1. .github/scripts/ci_changes.sh: "not needed" only when every changed path is on its list; an unknown path, the workflows, the
 #      Makefile, tests/lib_proc.sh, tests/run_all_suite.sh, a quoted name and an empty list need it; "shared" for dag / dnsqps / dnsherd;
-#   2. .github/scripts/ci_mac_night.sh with a fake gh: "done" only when a scheduled run has a macOS 15 job that ran to an end on a
-#      runner; no runner, no run, an API error: "run".
+#   2. .github/scripts/ci_mac_night.sh with a fake gh: "done" only when a scheduled run has a macOS 15 job that passed; a failure, no
+#      runner, no run, an API error: "run" (the fake gh gives the number the filter counts; that the filter asks for "success" alone
+#      is checked on the text).
 # Needs sh, sed, grep.  Writes only to a scratch directory.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -78,6 +79,8 @@ night run FAKE_RUNS="9" FAKE_JOBS_9=1          # its own run does not count
 night run FAKE_RUNS=""
 night run FAKE_MODE=error
 night done FAKE_RUNS="7 8" FAKE_JOBS_7=0 FAKE_JOBS_8=2
+if grep -q '\.conclusion == "success")' "$ROOT/.github/scripts/ci_mac_night.sh" && ! grep -q '"failure"' "$ROOT/.github/scripts/ci_mac_night.sh"
+then ok "only a passed job counts"; else bad "the filter of ci_mac_night.sh counts more than success"; fi
 
 [ "$FAIL" -eq 0 ] && echo "PASS: what a CI run needs" || echo "FAIL: what a CI run needs"
 exit "$FAIL"
