@@ -120,11 +120,11 @@ set_serial() { sq "UPDATE records SET content = 'ns1.$1 host.$1 $2 3600 600 8640
 
 # change ZONE SERIAL WHEN: the zone changes in the database and is read; WHEN: none, or the moment (0, 1) in which the query comes
 change() {
-    n0=$(acks "$1"); w0=$(grep -c "\[Test\] the commit of zone '$1.' waits" "$T/p.log")
+    n0=$(acks "$1"); w0=$(grep -c "\[DB\] test: the commit of zone '$1.' waits" "$T/p.log")
     $KCTL reload "$1" > "$T/reload.$1" 2>&1 & rp=$!
     if [ "$3" != none ]; then
-        i=0; while kari_poll i 300 60 && [ "$(grep -c "\[Test\] the commit of zone '$1.' waits" "$T/p.log")" -le "$w0" ]; do sleep 0.1; i=$((i + 1)); done
-        [ "$(grep -c "\[Test\] the commit of zone '$1.' waits" "$T/p.log")" -gt "$w0" ] || fail "$1: the commit did not come to the moment $3"
+        i=0; while kari_poll i 300 60 && [ "$(grep -c "\[DB\] test: the commit of zone '$1.' waits" "$T/p.log")" -le "$w0" ]; do sleep 0.1; i=$((i + 1)); done
+        [ "$(grep -c "\[DB\] test: the commit of zone '$1.' waits" "$T/p.log")" -gt "$w0" ] || fail "$1: the commit did not come to the moment $3"
         i=0; while kari_poll i 30 10 && [ -z "$(serial 127.0.0.1 "$PORT" "$1")" ]; do sleep 0.1; i=$((i + 1)); done
         out_of_memory "$1" && fail "$1: the query did not bring the zone into memory" || pass "$1: a query brought the zone into memory while its new version was committed (moment $3)"
     fi
@@ -159,7 +159,7 @@ for mode in map copy none; do
         sq "INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT id, name, 'SOA', 'ns1.' || name || ' host.' || name || ' 1 3600 600 86400 300', 300, 0, false FROM domains WHERE name = 'm$mode.test'"
         n0=$(acks cat.test)
         $KCTL reload cat.test > "$T/reload.cat" 2>&1 & rp=$!
-        kari_wait_log "$T/p.log" "\[Test\] the commit of zone 'cat.test.' waits" 30 || fail "cat.test: the commit did not come to the moment 0"
+        kari_wait_log "$T/p.log" "\[DB\] test: the commit of zone 'cat.test.' waits" 30 || fail "cat.test: the commit did not come to the moment 0"
         i=0; while kari_poll i 30 10 && [ -z "$(serial 127.0.0.1 "$PORT" cat.test)" ]; do sleep 0.1; i=$((i + 1)); done
         wait $rp
         i=0; while kari_poll i 150 40 && [ "$(serial $SIP "$PORT2" cat.test)" = "$C0" ]; do sleep 0.1; i=$((i + 1)); done

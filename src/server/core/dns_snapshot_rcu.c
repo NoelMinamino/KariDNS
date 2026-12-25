@@ -4951,7 +4951,7 @@ static void commit_window(int where, const char *view, const char *name) {      
     for (; e; e = strchr(e, ',') ? strchr(e, ',') + 1 : NULL)
         if (sscanf(e, "%d:%d:%255[^,]", &w, &ms, zn) == 3 && w == where && ms > 0 && ms <= 60000 && strcasecmp(zn, name) == 0) break;
     if (!e) return;
-    syslog(LOG_INFO, "[Test] the commit of zone '%s' waits for %d ms (moment %d)", name, ms, where);
+    syslog(LOG_INFO, "[DB] test: the commit of zone '%s' waits for %d ms (moment %d)", name, ms, where);
     const struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
     nanosleep(&ts, NULL);
 }

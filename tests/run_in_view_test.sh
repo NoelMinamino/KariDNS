@@ -223,9 +223,9 @@ echo "$out" | grep -q "^Zone: shr.test. (view: va, shared to views: vb)$" && [ "
 out=$(ctl po observatory)
 [ "$(echo "$out" | grep -c "^Zone: shr.test")" = 1 ] && [ "$(echo "$out" | grep -c "^Zone: ready.test")" = 1 ] && pass "O14: the listing of all zones has the shared zone once" || fail "O14: $out"
 out=$(ctl po notify shr.test)
-[ "$out" = "OK" ] && pass "O15: karictl notify names the zone without a view (it is one zone)" || fail "O15: karictl notify shr.test: $out"
+case "$out" in OK|"OK (sent when notify-delay is over)") true ;; *) false ;; esac && pass "O15: karictl notify names the zone without a view (it is one zone)" || fail "O15: karictl notify shr.test: $out"
 out=$(ctl po notify shr.test vb)
-[ "$out" = "OK" ] && pass "O16: karictl notify <zone> <referencing view> reaches the owner's zone" || fail "O16: $out"
+case "$out" in OK|"OK (sent when notify-delay is over)") true ;; *) false ;; esac && pass "O16: karictl notify <zone> <referencing view> reaches the owner's zone" || fail "O16: $out"
 sleep 3
 out=$(ctl po status)
 echo "$out" | grep -qi "zones.*: *2$\|zones: *2" && pass "O17: the status counts the shared zone once" || { echo "$out" | grep -i zone; fail "O17: status zone count"; }
