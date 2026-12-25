@@ -893,6 +893,17 @@ STATIC_TEST bool notify_zone_by_name(const char *view, const char *zone) {
 #ifdef KARIDNS_UNIT_TEST
 void (*ctl_test_notify_tick_hook)(void);                /* after the look at the mark, before what is done about it */
 #endif
+/* karictl notify: the NOTIFYs of the zone in memory go before all that wait for their turn.  false: notify-delay is not over, they go when it is */
+static bool notify_entry_first(zone_db_entry_t *entry) {
+  const dbreg_notify_claim_t c = dbreg_notify_claim(entry, time(NULL), true);
+  if (c == DBREG_NOTIFY_WAIT) {
+    if (!(entry->source == ZONE_SRC_DB && dbreg_notify_later(entry, zone_vname(entry), entry->domain))) atomic_fetch_add_explicit(&g_zone_notify_pending, 1, memory_order_release);
+    return false;
+  }
+  syslog(LOG_INFO, "[Control] Executing manual NOTIFY for %s", entry->domain);
+  send_notify_to_all(entry);
+  return true;
+}
 static void notify_entry(zone_db_entry_t *entry, time_t now, bool request) {
   if (!notify_room(now) && entry->source == ZONE_SRC_DB && dbreg_notify_later(entry, zone_vname(entry), entry->domain)) return;      /* (the table has it, not the mark: no walk of every zone in each tick until there is room) */
   if (!notify_room(now)) {
@@ -914,11 +925,23 @@ STATIC_TEST void tick_manual_notify(zone_db_entry_t *entry, time_t now) {
   notify_entry(entry, now, false);
 }
 
+/* the NOTIFYs of a zone that is not in memory, from an apex and settings that no element of a directory has (a read section is open) */
+static bool notify_from_apex(const char *view, const char *zone, zdir_apex_t *ap, zone_ext_shared_t *sh) {
+  union { zdir_elem_t z; uint8_t room[sizeof(zdir_elem_t) + 256]; } u;
+  memset(&u, 0, sizeof(u));
+  snprintf(u.z.name, sizeof(u.room) - offsetof(zdir_elem_t, name), "%s", zone);
+  atomic_store_explicit(&u.z.serial, ap->serial, memory_order_relaxed);
+  atomic_store_explicit(&u.z.sh, sh, memory_order_relaxed);
+  atomic_store_explicit(&u.z.apex, ap, memory_order_relaxed);
+  notify_send_nonresident(&u.z, view);
+  return true;
+}
 /* The NOTIFY of a zone that comes out of a queue.  In memory: as a request that its entry has, with notify-delay (and what the table of the zones out of memory knew of it).  Not in memory: from the apex its element
  * has (`store none`), when it is that of the version; else from the apex and the settings that went with the NOTIFY (ap, sh: dbreg_notify_due()), which nothing has to be read for.  Without one the zone is brought
  * in (notify_zone_by_name()).  false: no room to send, and no place to wait: it stays where it is. */
 static bool notify_queued(const char *view, const char *zone, time_t now, zdir_apex_t *ap, zone_ext_shared_t *sh) {
   bool done = false;
+  zone_ext_shared_t *zesh = NULL;
   rcu_aux_read_lock();
   zone_db_snapshot_t *snap = acquire_retained_zone_snapshot();
   view_snapshot_t *v = snap ? snapshot_find_view(snap, view) : NULL;
@@ -928,15 +951,10 @@ static bool notify_queued(const char *view, const char *zone, time_t now, zdir_a
     if (zr.entry) {
       notify_entry(zr.entry, now, true);
       done = true;
+    } else if (zr.el && ap && !(ea && ea->serial == zdir_serial(zr.el)) && (zesh = atomic_load_explicit(&((zdir_elem_t *)zr.el)->sh, memory_order_acquire)) != NULL && zesh != sh) {
+      done = notify_from_apex(v->name, zone, ap, zesh);        /* (its settings are newer than those that went with the NOTIFY) */
     } else if (ap && !(ea && ea->serial == zdir_serial(zr.el))) {
-      union { zdir_elem_t z; uint8_t room[sizeof(zdir_elem_t) + 256]; } u;
-      memset(&u, 0, sizeof(u));
-      snprintf(u.z.name, sizeof(u.room) - offsetof(zdir_elem_t, name), "%s", zone);
-      atomic_store_explicit(&u.z.serial, ap->serial, memory_order_relaxed);
-      atomic_store_explicit(&u.z.sh, sh, memory_order_relaxed);
-      atomic_store_explicit(&u.z.apex, ap, memory_order_relaxed);
-      notify_send_nonresident(&u.z, v->name);
-      done = true;
+      done = notify_from_apex(v->name, zone, ap, sh);
     }
   }
   if (snap) release_zone_snapshot(snap);
@@ -981,15 +999,19 @@ static void control_notify_send(time_t now) {
   }
 }
 
-/* The zones of the store whose NOTIFY found no place in the table (dbreg_notify_owed_next()): while the table has room again, some of them each tick are asked for from the store; the attach puts the NOTIFY into the
- * table.  One that is in memory gets the mark. */
-#define NOTIFY_OWED_TICK 64
+/* The zones of the store whose NOTIFY found no place in the table (dbreg_notify_owed_next()): while the table has room again, as many of them each tick as it has places for and as notify-rate lets go in the time (64 at
+ * least) are asked for from the store; the attach puts the NOTIFY into the table, and so does this function for one that is in memory. */
+STATIC_TEST int notify_owed_max(uint32_t rate, int places) {
+  const int n = rate > 1024 ? 1024 : rate < 64 ? 64 : (int)rate;
+  return n < places ? n : places;
+}
 static void control_notify_owed(void) {
   static uint32_t cur;
   char view[KARIDNS_VIEW_NAME_MAX], zone[256];
   uint32_t zid;
-  if (dbreg_notify_owed() == 0 || dbreg_notify_backlog() - dbreg_notify_owed() > 1024) return;
-  for (int n = 0; n < NOTIFY_OWED_TICK; n++) {
+  if (dbreg_notify_owed() == 0) return;
+  const int max = notify_owed_max(notify_rate_now(), dbreg_notify_places());
+  for (int n = 0; n < max; n++) {
     if (!dbreg_notify_owed_next(&cur, &zid, view, sizeof(view), zone, sizeof(zone))) {
       cur = 0;
       break;
@@ -1019,7 +1041,7 @@ STATIC_TEST void control_zone_notify_queue(time_t now) {
   /* zones change faster than their NOTIFYs may go out, and that lasts: what waits is bounded (one for a zone), but the secondaries are told late */
   static time_t since;
   static _Atomic int64_t said;
-  if (!g_notify_more) since = 0;
+  if (!g_notify_more && dbreg_notify_owed() == 0) since = 0;
   else if (!since) since = now;
   if (since && now - since >= 30 && dns_said_once_per(&said, dns_mono_ms(), 60000))
     syslog(LOG_WARNING, "[Notify] the NOTIFYs of %u zones wait: for %lld s zones have changed faster than notify-rate (%u a second) or the answers of the secondaries allow; each is sent when its turn comes",
@@ -1032,6 +1054,11 @@ static bool manual_notify_walk_fn(zdir_elem_t *ael, void *ud) {
   zone_db_entry_t *aentry = zdir_entry(ael);
   if (aentry) tick_manual_notify(aentry, mw->now);        /* (a request is taken once: a second look at the zone does nothing) */
   return true;
+}
+
+static void ctl_notify_ok(int cfd, bool sent) {
+  static const char later[] = "OK (sent when notify-delay is over)\n";
+  (void)ctl_send_all(cfd, sent ? "OK\n" : later, sent ? 3 : sizeof(later) - 1);
 }
 
 /* B6a: parked clients whose db-reload-timeout has passed get an error; the request is forgotten */
@@ -1226,16 +1253,32 @@ static bool db_zone_command(ctrl_client_t *c, const char *cmd, const char *zone,
   if (strcmp(cmd, "notify") == 0) {
     zone_db_snapshot_t *snap = acquire_retained_zone_snapshot();
     bool nheld = false;
+    zdir_apex_t *wap = NULL;
+    zone_ext_shared_t *wsh = NULL;
     zone_db_entry_t *e = snap ? dbreg_ctl_entry(snap, zi->view, zone, &nheld) : NULL;
     if (e) {
       syslog(LOG_NOTICE, "[Control] Received notify command for zone: %s (database zone, view %s)", zone, zi->view);
-      zone_notify_request(e);
+      const bool sent = notify_entry_first(e);
       if (nheld) xfr_entry_release(e);
-      (void)ctl_send_all(cfd, "OK\n", 3);
+      ctl_notify_ok(cfd, sent);
     } else if (zi->shadowed) {
       const char *msg = zi->shadow_by == DBREG_SH_VIEW ? "ERROR zone is not served from the database (the view says \"database none;\")\n"
                                                        : "ERROR zone is not served from the database (hidden by another zone of the same name)\n";
       (void)ctl_send_all(cfd, msg, strlen(msg));
+    } else if (dbreg_notify_pull(zi->view, zone, time(NULL), &wap, &wsh)) {
+      /* its NOTIFY waits for its turn (notify-rate, thousands of zones that changed): the operator's goes first */
+      syslog(LOG_NOTICE, "[Control] Received notify command for zone: %s (database zone, view %s, not in memory: its NOTIFY waited for its turn and goes now)", zone, zi->view);
+      bool now_sent = false;
+      if (wap) {
+        rcu_aux_read_lock();
+        now_sent = notify_from_apex(zi->view, zone, wap, wsh);
+        rcu_aux_read_unlock();
+      }
+      free(wap);
+      zone_ext_shared_unref(wsh);
+      if (!now_sent) notify_zone_by_name(zi->view, zone);
+      static const char okmsg[] = "OK (the zone is not in memory: its NOTIFY waited for its turn and goes now)\n";
+      (void)ctl_send_all(cfd, okmsg, sizeof(okmsg) - 1);
     } else if (dbreg_notify_hold(zi->view, zone, time(NULL))) {        /* (as for a zone in memory, where the request is a mark of the entry) */
       syslog(LOG_NOTICE, "[Control] Received notify command for zone: %s (database zone, view %s, not in memory: sent when notify-delay is over)", zone, zi->view);
       static const char okmsg[] = "OK (the zone is not in memory: sent when notify-delay is over)\n";
@@ -2652,8 +2695,7 @@ void *control_thread_func(void *arg) {
                 (void)ctl_send_all(cfd, multi, sizeof(multi) - 1);
               } else if (lr.entry) {
                 syslog(LOG_NOTICE, "[Control] Received notify command for zone: %s", canon_arg);
-                zone_notify_request(lr.entry);
-                (void)ctl_send_all(cfd, "OK\n", 3);
+                ctl_notify_ok(cfd, notify_entry_first(lr.entry));
               } else {
                 (void)ctl_send_all(cfd, "ERROR zone not found\n", 21);
               }

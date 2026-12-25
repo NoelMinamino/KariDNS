@@ -15262,6 +15262,7 @@ static void kwin_check(const char *what, const char *zone, uint64_t n0, int want
 /* 0.8: a zone in memory changes; its NOTIFY is a mark of the entry until the control thread's tick, or until notify-delay is over.  The zone may leave memory at any time, and the NOTIFY and the time do not go with it */
 void tick_manual_notify(zone_db_entry_t *entry, time_t now);              /* (dns_control.c: the control thread's tick for a zone) */
 void control_zone_notify_queue(time_t now);
+int notify_owed_max(uint32_t rate, int places);
 extern void (*ctl_test_notify_tick_hook)(void);
 static int klater_due(time_t now, const char *zone) {                    /* the NOTIFYs of the zone that wait and whose time has come (all that are due are taken) */
     char v[KARIDNS_VIEW_NAME_MAX], z[256];
@@ -15401,6 +15402,49 @@ static void klater_cases(void) {
     CHECK(nt_take(last, 8) == 0);
     control_zone_notify_queue(t0 + 6000);
     CHECK_MSG(nt_take(last, 8) == 1 && last[0] == 82 && !in_memory(zn) && notify_wait_count(false) == waits0, "the NOTIFY that waited lost what it is sent from: it was not sent, or its zone was asked for");
+    /* ... and gets the new one when the zone changes without a new serial meanwhile (here: a name server without an address, so that there is nobody to tell) */
+    CHECK(attach_mem(zn, 10000));
+    klater_mark(zn, t0 + 5000);
+    CHECK(evict_zone(zn));
+    g_zone_ns = "ns.elsewhere.example.";
+    kc_pri(zn, s, 3);
+    kc_send_pri(kc_want(zn, 10000), s, 2);
+    g_zone_ns = "www.nwm.test.";
+    {
+        store_zone_t rz;
+        bool st = false;
+        for (int i = 0; i < 2000 && !(st = kc_rec(zn, &rz) && rz.stamp_gen == 3 && !(rz.flags & STORE_F_STALE)); i++) kc_poll(5);
+        usleep(50000);
+        CHECK_MSG(st && !in_memory(zn), "the version without a new serial: %s, in memory %d", kc_recstr(zn), in_memory(zn));
+    }
+    control_zone_notify_queue(t0 + 5000);
+    CHECK_MSG(nt_take(last, 8) == 0, "the NOTIFY that waited was sent to a name server that the zone has no more");
+    kc_pri(zn, s, 4);
+    kc_send_pri(kc_want(zn, 10000), s, 2);
+    for (int i = 0; i < 2000; i++) {
+        store_zone_t rz;
+        if (kc_rec(zn, &rz) && rz.stamp_gen == 4 && !(rz.flags & STORE_F_STALE)) break;
+        kc_poll(5);
+    }
+    (void)klater_due(t0 + 1000000, zn);
+    notify_ring_empty();
+    while (nt_take(last, 8) > 0) {}
+    /* the bit of a zone id that no zone has (it left the database): it is cleared, not looked at for ever; and of a zone that is deleted */
+    {
+        uint32_t cur = 0, zid;
+        char ov[KARIDNS_VIEW_NAME_MAX], oz[256];
+        dbreg_test_notify_owe(900000);
+        CHECK(dbreg_notify_owed() == 1 && !dbreg_notify_owed_next(&cur, &zid, ov, sizeof(ov), oz, sizeof(oz)) && dbreg_notify_owed() == 0);
+        const int64_t sg = kc_new("nwg.test.", 1);
+        dbdir_rec_t gr;
+        CHECK(dbdir()->rec_get("default", "nwg.test.", &gr));
+        dbreg_test_notify_owe(gr.zid);
+        kc_change("nwg.test.", sg, KDB_CH_DELETE, 0, 0, false);
+        for (int i = 0; i < 2000 && dbreg_notify_owed() != 0; i++) kc_poll(5);
+        CHECK_MSG(dbreg_notify_owed() == 0, "a zone was deleted and is owed a NOTIFY still: the next zone with its id would send one");
+    }
+    /* as many of the owed as notify-rate lets go and the table has places for */
+    CHECK(notify_owed_max(20, 2048) == 64 && notify_owed_max(1000, 2048) == 1000 && notify_owed_max(100000, 2048) == 1024 && notify_owed_max(1000, 10) == 10 && notify_owed_max(20, 0) == 0);
     /* the control thread took the NOTIFY out of a queue and found the zone in memory, and it leaves before the claim: the NOTIFY is sent now, not left as a mark of an entry that nobody looks at again */
     CHECK(attach_mem(zn, 10000));
     klater_mark(zn, t0 + 5000);
@@ -15424,6 +15468,17 @@ static void klater_cases(void) {
     dbreg_notify_sent("default", zn, t0 + 6000);
     dbreg_notify_sent("default", zn, t0 + 4000);
     CHECK(dbreg_notify_hold("default", zn, t0 + 5999) && klater_due(t0 + 5999, zn) == 0 && klater_due(t0 + 6000, zn) == 1);
+    /* karictl notify takes a NOTIFY that waits for its turn, not one that waits for notify-delay */
+    {
+        zdir_apex_t *pa;
+        zone_ext_shared_t *ps;
+        dbreg_notify_sent("default", zn, t0 + 5000);
+        CHECK(!dbreg_notify_pull("default", zn, t0 + 6000, &pa, &ps));      /* (the time alone: no NOTIFY waits) */
+        CHECK(dbreg_notify_hold("default", zn, t0) && !dbreg_notify_pull("default", zn, t0 + 4999, &pa, &ps));
+        CHECK(dbreg_notify_pull("default", zn, t0 + 5000, &pa, &ps) && !dbreg_notify_pull("default", zn, t0 + 5000, &pa, &ps) && klater_due(t0 + 1000000, zn) == 0);
+        free(pa);
+        zone_ext_shared_unref(ps);
+    }
     /* a zone that is not in memory comes out of the ring before the end of notify-delay: it waits, and nothing is asked for */
     CHECK(evict_zone(zn) || !in_memory(zn));
     (void)klater_due(t0 + 1000000, zn);
@@ -15599,12 +15654,12 @@ static void kbulk_cases(void) {
 static void kwin_cases(void) {
     static const struct { const char *what; uint32_t from, to; int want; } cs[] = {
         { "a higher serial", 1, 2, 1 }, { "the same serial, another stamp", 2, 2, 0 }, { "a serial that goes back", 5, 3, 1 }, { "a serial that wraps", 4294967295u, 1, 1 } };
-    static const char *const when[] = { "no query", "a query before the record is written", "a query after it" };
+    static const char *const when[] = { "no query", "a query before the zone is looked at", "a query after the write", "a query between the look and the write" };
     char zn[32], what[160], v[KARIDNS_VIEW_NAME_MAX], z[256];
     store_zone_t rec;
     atomic_store(&dbreg_test_commit_window_hook, kwin_hook);
     for (int c = 0; c < 4; c++)
-        for (int w = -1; w <= 1; w++) {
+        for (int w = -1; w <= 2; w++) {
             snprintf(zn, sizeof(zn), "nw%d%d.test.", c, w + 1);
             snprintf(what, sizeof(what), "%s, %s", cs[c].what, when[w + 1]);
             atomic_store(&g_kwin_at, -1);
@@ -15625,6 +15680,43 @@ static void kwin_cases(void) {
             atomic_store(&g_kwin_at, -1);
             kc_change(zn, s, KDB_CH_DELETE, 0, 0, false);
         }
+    /* the data change and the serial does not: what a query brought into memory meanwhile is the version of before, and is replaced */
+    for (int w = 0; w <= 2; w++) {
+        const int nA0 = g_zone_nA;
+        snprintf(zn, sizeof(zn), "nws%d.test.", w);
+        atomic_store(&g_kwin_at, -1);
+        const int64_t s = kc_new(zn, 4);
+        kc_pri(zn, s, 2);
+        kc_req_t *const r = kc_want(zn, 10000);
+        g_kwin_zone = zn;
+        atomic_store(&g_kwin_hits, 0);
+        atomic_store(&g_kwin_at, w);
+        g_zone_nA = nA0 + 3;
+        if (r) {                                                         /* (the digest is another one, as the loader's would be) */
+            zone_image_t *img = zone_img(zn, 4);
+            r->done = true;
+            zi_zone_msgs(&g_ke, 0, zn, s, 4, img, r->id, NULL, NULL, 0, 77);
+            zone_image_free(img);
+            ch_send(g_kf[0], &g_ke);
+        }
+        g_zone_nA = nA0;
+        bool st = false;
+        for (int i = 0; i < 4000 && !((st = kc_rec(zn, &rec) && rec.state == STORE_STATE_STORED && rec.stamp_gen == 2 && !(rec.flags & STORE_F_STALE)) && atomic_load(&g_kwin_hits) != 0); i++) kc_poll(5);
+        uint32_t n_rrs = 0;
+        for (int i = 0; i < 1000 && n_rrs != (uint32_t)(3 + nA0 + 3); i++) {
+            rcu_aux_read_lock();
+            zone_db_entry_t *const e = dbreg_lookup_entry("default", zn);
+            const zone_version_t *const v1 = e ? atomic_load(&e->rcu.active) : NULL;
+            n_rrs = v1 && v1->image ? v1->image->n_rrs : 0;
+            rcu_aux_read_unlock();
+            usleep(5000);
+        }
+        CHECK_MSG(st && atomic_load(&g_kwin_hits) == 1 && n_rrs == (uint32_t)(3 + nA0 + 3), "other data with the same serial, %s: stored %d, the query brought the zone in: %d, it serves %u records (want %d)", when[w + 1], st,
+                  atomic_load(&g_kwin_hits), (unsigned)n_rrs, 3 + nA0 + 3);
+        kwin_check("other data with the same serial", zn, 0, 0);
+        atomic_store(&g_kwin_at, -1);
+        kc_change(zn, s, KDB_CH_DELETE, 0, 0, false);
+    }
     /* a zone that is new: its first version is no change, read for a query (an entry is made; the element waits for this body, and nothing else can attach the zone) or for nobody; and a name that was deleted is new again */
     for (int again = 0; again < 2; again++) {
         const int64_t s = ++g_ksid;

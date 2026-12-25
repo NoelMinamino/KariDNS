@@ -6909,9 +6909,19 @@ static void test_fetch_pick(void) {
     CHECK(fq_bg_limit(0) == 1 && fq_bg_limit(1) == 1 && fq_bg_limit(2) == 1 && fq_bg_limit(8) == 7);
     CHECK(fq_fg_cap_n(0) == FETCH_BATCH_MAX && fq_fg_cap_n(FETCH_BATCH_MAX) == FETCH_BATCH_MAX && fq_fg_cap_n(FETCH_BATCH_MAX + 1) == FETCH_QUEUED_BATCH_MAX);   /* (queries queue: larger batches) */
     /* the worker that may not read the fill takes the most urgent of the others (the oldest when it is aged), and none when only the fill is queued */
-    /* 0.8: the share of the fill: its oldest request, when it and the last read of the fill are 200 ms old */
-    CHECK_MSG(fq_pick_share(q, 4, q[0].at + 199, 0) == 4 && fq_pick_share(q, 4, q[0].at + 200, 0) == 0, "the share of the fill: %zu %zu", fq_pick_share(q, 4, q[0].at + 199, 0), fq_pick_share(q, 4, q[0].at + 200, 0));
-    CHECK(fq_pick_share(q, 4, q[0].at + 500, q[0].at + 301) == 4 && fq_pick_share(q, 4, q[0].at + 501, q[0].at + 301) == 0 && fq_pick_share(q + 1, 1, 99999999, 0) == 1 && fq_pick_share(q, 0, 99999999, 0) == 0);
+    /* 0.8: the share of the fill: its oldest request, when it has waited 200 ms, the last read of the fill has been over for 200 ms and for three times as long as it took, and a query was read since */
+    {
+        const int64_t t0 = q[0].at;
+        CHECK_MSG(fq_pick_share(q, 4, t0 + 199, 0, 0, true) == 4 && fq_pick_share(q, 4, t0 + 200, 0, 0, true) == 0, "the share of the fill: %zu %zu", fq_pick_share(q, 4, t0 + 199, 0, 0, true),
+                  fq_pick_share(q, 4, t0 + 200, 0, 0, true));
+        CHECK(fq_pick_share(q, 4, t0 + 500, t0 + 301, 10, true) == 4 && fq_pick_share(q, 4, t0 + 501, t0 + 301, 10, true) == 0);
+        CHECK_MSG(fq_pick_share(q, 4, t0 + 1299, t0 + 1000, 100, true) == 4 && fq_pick_share(q, 4, t0 + 1300, t0 + 1000, 100, true) == 0, "a read of 100 ms: the next one 300 ms after its end");
+        CHECK_MSG(fq_pick_share(q, 4, t0 + 1749, t0 + 1000, 250, true) == 4 && fq_pick_share(q, 4, t0 + 1750, t0 + 1000, 250, true) == 0, "a read of 250 ms: 750 ms after");
+        CHECK_MSG(fq_pick_share(q, 4, t0 + 30999, t0 + 1000, 300, true) == 4 && fq_pick_share(q, 4, t0 + 31000, t0 + 1000, 300, true) == 0, "a read of 300 ms: 30 s after");
+        CHECK_MSG(fq_pick_share(q, 4, t0 + 60999, t0 + 1000, 5000, true) == 4 && fq_pick_share(q, 4, t0 + 61000, t0 + 1000, 5000, true) == 0, "a read of 5 s: a minute after");
+        CHECK_MSG(fq_pick_share(q, 4, t0 + 99999, t0, 1, false) == 4, "no query was read since the last read of the fill: it goes first");
+        CHECK(fq_pick_share(q + 1, 1, 99999999, 0, 0, true) == 1 && fq_pick_share(q, 0, 99999999, 0, 0, true) == 0);
+    }
     CHECK(fq_pick_fg(q, 4, 1100, 200) == 2 && fq_pick_fg(q, 1, 1100, 200) == 1 && fq_pick_fg(q, 2, 1300, 200) == 1);
     {
         struct lio *io2 = calloc(1, sizeof(*io2));

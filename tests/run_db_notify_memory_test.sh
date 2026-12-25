@@ -24,7 +24,7 @@ id nobody >/dev/null 2>&1 || { echo "SKIP: no user nobody"; exit 0; }
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_notifym.XXXXXX") || exit 1
 chmod 755 "$T"
-SRV=""; SINK=""; SAMPLER=""; PASS=0; FAILS=0
+SRV=""; SINK=""; SINK2=""; SAMPLER=""; PASS=0; FAILS=0
 pass() { PASS=$((PASS + 1)); echo "  [ OK ] $1"; }
 fail() { FAILS=$((FAILS + 1)); echo "  [FAIL] $1"; }
 stop_pid() {   # stop_pid PID
@@ -36,7 +36,7 @@ stop_pid() {   # stop_pid PID
 cleanup() {
     rm -f "$T/sampling"
     if [ $FAILS -ne 0 ]; then echo "--- the server"; grep -E "ERR|WARN|\(db\.|before it|NOTIFY is sent" "$T/p.log" 2>/dev/null | tail -25 | cut -c1-260; fi
-    stop_pid "$SRV"; stop_pid "$SINK"
+    stop_pid "$SRV"; stop_pid "$SINK"; stop_pid "$SINK2"
     [ "$BACKEND" = postgresql ] && pg_cleanup
     rm -rf "$T"
 }
@@ -201,5 +201,26 @@ for mode in none map; do
     [ "${N:-0}" -gt 100 ] && [ "$OK" -ge $((N * 80 / 100)) ] && pass "the zones of the other view are answered: $(cat "$T/ask.out")" || fail "the zones of the other view: $(cat "$T/ask.out")"
     alive
 done
+echo "== store map ($BACKEND): the also-notify list changes without a new serial while the NOTIFYs of zones out of memory wait"
+perl "$T/sink.pl" $((PORT + 2)) > "$T/sink2.out" 2>&1 & SINK2=$!
+kari_wait_log "$T/sink2.out" "^ready" 20 || fail "the second responder did not start"
+rm -rf "$T/store"; conf "store \"$T/store\"; store-mode map; store-hot-list no;" "database none;" 25
+sq "DELETE FROM records WHERE name LIKE 'h%.w%.test'"; set_serial 1; more w
+start_server || { fail "the server did not start"; tail -20 "$T/p.log"; exit 1; }
+sleep 1; changes 2 2; serial_all 2 30 || fail "the zones did not get serial 2"
+i=0; while kari_poll i 60 30 && [ "$(late)" -lt $NZ ]; do sleep 0.5; i=$((i + 1)); done
+changes 3 3; serial_all 3 30 || fail "the zones did not get serial 3"
+sq "UPDATE domainmetadata SET content = '127.0.0.1:$((PORT + 2))' WHERE kind = 'ALSO-NOTIFY' AND domain_id % 2 = 0"
+sq "DELETE FROM domainmetadata WHERE kind = 'ALSO-NOTIFY' AND domain_id % 2 = 1"
+$KCTL reload > /dev/null 2>&1; sleep 3; T_META=$(date +%s); HALF=$(sq "SELECT count(*) FROM domainmetadata WHERE kind = 'ALSO-NOTIFY'")
+told2() { awk '$2 ~ /^w/ { z[$2] = 1 } END { n = 0; for (k in z) n++; print n }' "$T/sink2.out"; }
+[ "$(told2)" -eq 0 ] || fail "the NOTIFYs went out before the end of notify-delay ($(told2)): the test says nothing"
+i=0; while kari_poll i 100 60 && [ "$(told2)" -lt "$HALF" ]; do sleep 0.5; i=$((i + 1)); done
+sleep 3; old=$(awk -v t="$T_META" '$1 >= t && $2 ~ /^w/ { n++ } END { print n + 0 }' "$T/sink.out")
+[ "$(told2)" -eq "$HALF" ] && [ "$old" -eq 0 ] && pass "the $HALF zones with a new address were notified there, and nobody at the old one" || fail "$(told2) of $HALF zones were notified at the new address, $old NOTIFYs went to the old one"
+stop_pid "$SINK2"
+# karictl notify of an operator goes before what waits for its turn; inside notify-delay it says so
+r=$($KCTL notify c0.test a 2>&1); case "$r" in "OK (sent when notify-delay is over)"*|OK*) pass "karictl notify: $r" ;; *) fail "karictl notify: $r" ;; esac
+alive
 echo "run_db_notify_memory_test ($BACKEND): $PASS passed, $FAILS failed"
 [ $FAILS -eq 0 ]

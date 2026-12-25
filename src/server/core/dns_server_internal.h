@@ -1804,7 +1804,7 @@ extern _Atomic int dbreg_test_store_nomem;                         /* TEST ONLY:
 extern _Atomic int dbreg_test_commit_nomem;                        /* TEST ONLY: so many of the next commits into the heap directory have no memory */
 extern _Thread_local void (*dbreg_test_look_hook)(void);           /* TEST ONLY: the next look of this thread at the configuration (dbreg_config_shadows()) calls it once, after the look and before the registry lock is taken */
 extern void (*dbreg_test_store_fallback_hook)(const char *view, const char *name);   /* TEST ONLY: dbreg_commit() calls it, without the registry lock, after the store path said -2 (round 3 rcu-log#2) */
-extern void (*_Atomic dbreg_test_commit_window_hook)(int where, const char *view, const char *name);   /* TEST ONLY: the moments of dbreg_commit_store() in which a query may attach the zone */
+extern void (*_Atomic dbreg_test_commit_window_hook)(int where, const char *view, const char *name);   /* TEST ONLY: the moments of dbreg_commit_store() and dbreg_commit_store_only() in which a query may attach the zone (0: before the look, 2: between the look and the write, 1: after the write) */
 void dbreg_test_notify_ring_put(const char *view, const char *zone);   /* TEST ONLY: a zone in the ring of the NOTIFYs, in memory or not */
 extern _Atomic int dbreg_test_notify_noapex;                       /* TEST ONLY: the next this many apexes of zones that leave memory cannot be made */
 bool dbreg_test_queue_elem(const char *view, const char *name);   /* TEST ONLY (round 3 H3-1): the zone's element is queued for the heap index as a bug would queue it */
@@ -1941,6 +1941,12 @@ bool dbreg_notify_owed_next(uint32_t *cursor, uint32_t *zid, char *view, size_t 
 void dbreg_notify_owed_done(uint32_t zid);
 uint32_t dbreg_notify_owed(void);
 uint32_t dbreg_notify_backlog(void);
+int dbreg_notify_places(void);           /* so many more NOTIFYs may wait in the table before one is sent early */
+/* a NOTIFY of the zone that waits only for its turn is taken out of the table (karictl notify: it goes first); *ap, *sh as for _due() */
+bool dbreg_notify_pull(const char *view, const char *zone, time_t now, zdir_apex_t **ap, zone_ext_shared_t **sh);
+#ifdef KARIDNS_UNIT_TEST
+void dbreg_test_notify_owe(uint32_t zid);
+#endif
 bool dbreg_notify_due(int *cursor, time_t now, bool room, char *view, size_t vcap, char *zone, size_t zcap, zdir_apex_t **ap, zone_ext_shared_t **sh);
 zone_ext_shared_t *dbreg_settings_ref(const char *view, const char *zone);
 int dbreg_summary_check(const char *view, const char *zone, int64_t source_id, uint32_t serial);

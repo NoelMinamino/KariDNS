@@ -242,6 +242,8 @@ tests/run_db_signer_wait_pg_store_test.sh	72
 tests/run_db_signer_wait_pg_test.sh	65
 tests/run_db_signer_wait_store_test.sh	84
 tests/run_db_signer_wait_test.sh	75
+tests/run_db_slow_fill_pg_test.sh	60
+tests/run_db_slow_fill_test.sh	60
 tests/run_db_soa_set_test.sh	3
 tests/run_db_sqlite_basic_test.sh	10
 tests/run_db_sqlite_readonly_test.sh	1
