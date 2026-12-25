@@ -637,6 +637,89 @@ esac
     dnssec-settime -K kd -A -1h -P -1h $ps >/dev/null 2>&1
     [ -s inp ] && smart_cmp s12_pred inp ""
     mv kd kdp; mv kd.keep2 kd
+    # the same with a successor whose key tag has one digit ("Successor: 7" in the predecessor's file).  Such a tag comes once in some thousand keys, so the two keys
+    # are files of the test (tests/signzone/onedigit/: test keys, nothing else signs with them); their dates are set here
+    mkdir kd1; cp "$HERE"/signzone/onedigit/K* kd1/ && chmod 600 kd1/*.private || exit 3
+    pz1=Kexample.com.+013+05747; ps1=Kexample.com.+013+00007
+    dnssec-settime -K kd1 -P now -A now -I +30d -D +40d $pz1 >/dev/null 2>&1 || exit 3
+    dnssec-keygen -q -a $ALG -f KSK -K kd1 -P now -A now $ZONE >/dev/null 2>&1 || exit 3
+    mv kd kd.keep3; mv kd1 kd
+    smart_cmp s13_pre in0 "" && cp s13_pre.b inp1 || cp /dev/null inp1
+    dnssec-settime -K kd -P -1h -A -1h $ps1 >/dev/null 2>&1 || exit 3
+    [ -s inp1 ] && smart_cmp s13_pred_tag7 inp1 ""
+    # a line given twice counts as its later one: a number (another successor first), and a date (the predecessor is inactive after all)
+    cp kd/$pz1.private pz1.saved
+    { grep -v '^Successor:' pz1.saved; printf 'Successor: 9999\nSuccessor: 7\n'; } > kd/$pz1.private
+    [ -s inp1 ] && smart_cmp s14_twice_number inp1 ""
+    { cat pz1.saved; printf 'Inactive: 20200101000000\n'; } > kd/$pz1.private
+    [ -s inp1 ] && smart_cmp s14_twice_date inp1 ""
+    # what BIND refuses a private key for: a line without a blank behind the colon, a field of the key twice.  Named: both fail; in the key directory: both leave it out
+    for bad in 'Successor:7' 'Publish:20200101000000' 'Algorithm: 13' 'Successor: abc' 'Successor: 7x' 'Successor: 0x7' 'Predecessor: -1' 'Successor:' 'Successor: 99999999999' 'Activate: 2026' 'Activate: 20261301000000' 'Inactive: never'; do
+        { cat pz1.saved; printf '%s\n' "$bad"; } > kd/$pz1.private
+        smart_cmp s15_refused_dir in0 ""
+        smart_cmp s15_refused_named in0 "" "$PWD/kd/$pz1"
+        [ "$brc" != 0 ] && [ "$orc" != 0 ] || cmpfail "a named key with the line '$bad': BIND exit $brc, ours $orc"
+    done
+    cp pz1.saved kd/$pz1.private
+    # the same without -S: the private keys of the zone's DNSKEYs are looked for in the key directory
+    { cat pz1.saved; printf 'Activate: 2026\n'; } > kd/$pz1.private
+    if [ -s inp1 ]; then
+        dnssec-signzone -K kd -o $ZONE -f nk.b -s $INC -e $EXP inp1 >nk.b.out 2>&1; brc=$?
+        "$SZ" sign -K kd -o $ZONE -f nk.o -s $INC -e $EXP inp1 >nk.o.out 2>&1; orc=$?
+        nc=$((nc + 1)); [ "$brc" = "$orc" ] || cmpfail "a damaged private key of the zone, without -S: BIND exit $brc, ours $orc" nk.b.out nk.o.out
+    fi
+    # and with -S: a damaged private key of a key in the zone's DNSKEY RRset stops the run
+    [ -s inp1 ] && smart_cmp s15_refused_zonekey inp1 ""
+    [ -s inp1 ] && { [ "$brc" != 0 ] && [ "$orc" != 0 ] || cmpfail "a damaged private key of the zone, with -S: BIND exit $brc, ours $orc"; }
+    # any other damage of the private file of a key of the zone stops the run, without -S and with it: no "Name: value" line, an empty file, another major version, a key cut short
+    for dmg in notline comment empty v2 cut; do
+        case $dmg in
+            notline) { cat pz1.saved; echo 'hello world'; } > kd/$pz1.private ;;
+            comment) { cat pz1.saved; echo '; Successor: 7'; } > kd/$pz1.private ;;
+            empty)   : > kd/$pz1.private ;;
+            v2)      sed 's/v1\.[0-9]*/v2.0/' pz1.saved > kd/$pz1.private ;;
+            cut)     sed 's/^\(PrivateKey: .\{20\}\).*/\1/' pz1.saved > kd/$pz1.private ;;
+        esac
+        if [ -s inp1 ]; then
+            dnssec-signzone -K kd -o $ZONE -f dm.b -s $INC -e $EXP inp1 >dm.b.out 2>&1; brc=$?
+            "$SZ" sign -K kd -o $ZONE -f dm.o -s $INC -e $EXP inp1 >dm.o.out 2>&1; orc=$?
+            nc=$((nc + 1)); [ "$brc" != 0 ] && [ "$brc" = "$orc" ] || cmpfail "a damaged private key ($dmg), without -S: BIND exit $brc, ours $orc" dm.b.out dm.o.out
+            smart_cmp s15_damaged_$dmg inp1 ""
+            [ "$brc" != 0 ] && [ "$orc" != 0 ] || cmpfail "a damaged private key ($dmg), with -S: BIND exit $brc, ours $orc"
+        fi
+    done
+    # a later minor version of the format is read
+    sed 's/v1\.[0-9]*/v1.4/' pz1.saved > kd/$pz1.private
+    [ -s inp1 ] && smart_cmp s16_minor_version inp1 ""
+    for good in 'Successor: 7 8' 'Activate: 20200101000000 x'; do
+        { cat pz1.saved; printf '%s\n' "$good"; } > kd/$pz1.private
+        [ -s inp1 ] && smart_cmp s16_taken inp1 ""
+    done
+    cp pz1.saved kd/$pz1.private
+    mv kd kd1; mv kd.keep3 kd
+    # a key of dnssec-importkey (a KSK that is kept elsewhere): an "External:" line in the place of the key.  It is no private key here, and no damage
+    mkdir off kx
+    ek=$(dnssec-keygen -q -a $ALG -f KSK -K off $ZONE 2>/dev/null) || exit 3
+    dnssec-keygen -q -a $ALG -K kx -P now -A now $ZONE >/dev/null 2>&1 || exit 3
+    dnssec-importkey -K kx -f off/$ek.key $ZONE >/dev/null 2>&1 || exit 3
+    grep -q '^External:' kx/$ek.private || exit 3
+    mv kd kd.keep4; mv kx kd
+    { cat in0; grep -h -v '^;' kd/*.key | sed 's/ IN DNSKEY/ 3600 IN DNSKEY/'; } > inx
+    for o in "" "-z" "-P" "-x"; do
+        dnssec-signzone -K kd $o -o $ZONE -f ex.b -j 0 -n 1 -s $INC -e $EXP -N keep -O full inx >ex.b.out 2>&1; brc=$?
+        "$SZ" sign -K kd $o -o $ZONE -f ex.o -j 0 -n 1 -s $INC -e $EXP -N keep -O full inx >ex.o.out 2>&1; orc=$?
+        nc=$((nc + 1))
+        if [ "$brc" != "$orc" ]; then cmpfail "an external key, without -S $o: BIND exit $brc, ours $orc" ex.b.out ex.o.out
+        elif [ "$brc" = 0 ]; then perl "$HERE/signzone_compare.pl" ex.b ex.o >ex.cmp 2>&1 || cmpfail "an external key, without -S $o: the zones differ" ex.cmp; fi
+        case $o in -z|-P) [ "$brc" = 0 ] || cmpfail "an external key, without -S $o: BIND exit $brc" ex.b.out ;; esac
+    done
+    i=0
+    for o in "" "-z" "-P" "-x"; do
+        i=$((i + 1))
+        smart_cmp s17_external_keys$i inx "$o"
+        smart_cmp s17_external_none$i in0 "$o"
+    done
+    mv kd kx; mv kd.keep4 kd
     # bad -G
     for g in "cds:gost" "cds:foo" "cds" "cdns" "cdnskey,,cds:sha-256"; do
         dnssec-signzone -S -G "$g" -K kd -o $ZONE -f bg.b in0 >/dev/null 2>&1; brc=$?

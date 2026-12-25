@@ -360,6 +360,62 @@ static bool parse_algorithm_line(const kline_t *l, uint8_t *alg) {
     return true;
 }
 
+/* the lines of a .private file that BIND 9.20 knows and we read: a field of the key, a date, a number */
+enum { KW_KEY, KW_DATE, KW_NUMBER };
+static const struct { const char *name; int kind; } bind_words[] = {
+    { "Private-key-format", KW_KEY }, { "Algorithm", KW_KEY }, { "PrivateKey", KW_KEY }, { "Modulus", KW_KEY }, { "PublicExponent", KW_KEY }, { "PrivateExponent", KW_KEY },
+    { "Prime1", KW_KEY }, { "Prime2", KW_KEY }, { "Exponent1", KW_KEY }, { "Exponent2", KW_KEY }, { "Coefficient", KW_KEY },
+    { "Created", KW_DATE }, { "Publish", KW_DATE }, { "Activate", KW_DATE }, { "Revoke", KW_DATE }, { "Inactive", KW_DATE }, { "Delete", KW_DATE },
+    { "DSPublish", KW_DATE }, { "SyncPublish", KW_DATE }, { "SyncDelete", KW_DATE }, { "DSDelete", KW_DATE },
+    { "Predecessor", KW_NUMBER }, { "Successor", KW_NUMBER },
+};
+
+/* the value of a date or number line as BIND reads it (the first word; what follows a blank is not looked at): NULL, or BIND's words for what is wrong */
+static const char *bind_value_error(int kind, const char *v, size_t vlen) {
+    size_t n = 0;
+    while (n < vlen && v[n] != ' ' && v[n] != '\t' && v[n] != '\r') n++;
+    uint64_t num = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (v[i] < '0' || v[i] > '9') return kind == KW_DATE ? "syntax error" : "private key is invalid";
+        if (kind == KW_NUMBER && (num = num * 10 + (uint64_t)(v[i] - '0')) > UINT32_MAX) return "out of range";
+    }
+    if (kind == KW_NUMBER) return n ? NULL : "private key is invalid";
+    if (n != 14) return "syntax error";                                     /* YYYYMMDDHHMMSS */
+    #define D2(o) ((v[o] - '0') * 10 + (v[o + 1] - '0'))
+    const int y = D2(0) * 100 + D2(2), mo = D2(4), d = D2(6), hh = D2(8), mi = D2(10), ss = D2(12);
+    #undef D2
+    static const int mdays[12] = { 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    if (mo < 1 || mo > 12 || d < 1 || d > mdays[mo - 1] || (mo == 2 && d == 29 && !((y % 4 == 0 && y % 100 != 0) || y % 400 == 0)) || hh > 23 || mi > 59 || ss > 60) return "out of range";
+    return NULL;
+}
+
+/* A line that BIND 9.20 does not know is not looked at here (a newer BIND may write one): BIND refuses the file for it.  Text that is not "Name: value" lines is left to dns_dnssec_key_parse(). */
+bool dns_dnssec_keyfile_check(const char *text, size_t len, char *err, size_t errlen) {
+    if (err && errlen) err[0] = '\0';
+    kline_t lines[KEY_LINES_MAX];
+    size_t n = 0;
+    if (!text || len > DNSSEC_KEY_TEXT_MAX || memchr(text, 0, len) || !scan_lines(text, len, lines, &n)) return true;
+    unsigned seen = 0, number = 1;
+    const char *at = text;
+    for (size_t i = 0; i < n; i++) {
+        for (; at < lines[i].name; at++) number += *at == '\n';
+        size_t w = 0;
+        while (w < sizeof(bind_words) / sizeof(bind_words[0]) && (lines[i].nlen != strlen(bind_words[w].name) || strncasecmp(lines[i].name, bind_words[w].name, lines[i].nlen) != 0)) w++;
+        if (w == sizeof(bind_words) / sizeof(bind_words[0])) continue;
+        const size_t after = (size_t)(lines[i].name - text) + lines[i].nlen + 1;          /* behind the colon */
+        const char *why = NULL;
+        if (after >= len || (text[after] != ' ' && text[after] != '\t') || lines[i].vlen == 0) why = "private key is invalid";
+        else if (bind_words[w].kind != KW_KEY) why = bind_value_error(bind_words[w].kind, lines[i].val, lines[i].vlen);
+        else if (seen & (1u << w)) why = "private key is invalid";                        /* a field of the key twice (the dates and numbers may be: the later one counts) */
+        if (why) {                                                                          /* (the keyword, not the value: it can be the key) */
+            set_err(err, errlen, "line %u (\"%s:\"): %s", number, bind_words[w].name, why);
+            return false;
+        }
+        if (bind_words[w].kind == KW_KEY) seen |= 1u << w;
+    }
+    return true;
+}
+
 int dns_dnssec_key_parse(const char *text, size_t len, const dns_dnssec_key_opts_t *opts, dns_dnssec_key_t *out, char *err, size_t errlen) {
     if (err && errlen) err[0] = '\0';
     if (!out) return -1;
@@ -389,8 +445,14 @@ int dns_dnssec_key_parse(const char *text, size_t len, const dns_dnssec_key_opts
         set_err(err, errlen, "the key content is not in the private key file format (\"Key: value\" lines)");
         return -1;
     }
+    if ((flags & DNSSEC_KEY_BIND_FILE) && !dns_dnssec_keyfile_check(text, len, err, errlen)) return -1;
     const kline_t *fmt = find_line(lines, nl, "Private-key-format");
-    if (!fmt || !((fmt->vlen == 4) && (memcmp(fmt->val, "v1.2", 4) == 0 || memcmp(fmt->val, "v1.3", 4) == 0))) {
+    bool known = fmt && fmt->vlen == 4 && (memcmp(fmt->val, "v1.2", 4) == 0 || memcmp(fmt->val, "v1.3", 4) == 0);
+    if (fmt && !known && (flags & DNSSEC_KEY_BIND_FILE) && fmt->vlen >= 4 && memcmp(fmt->val, "v1.", 3) == 0) {       /* BIND reads any version of major 1 */
+        known = true;
+        for (size_t i = 3; i < fmt->vlen; i++) if (fmt->val[i] < '0' || fmt->val[i] > '9') known = false;
+    }
+    if (!known) {
         set_err(err, errlen, "the key content has no \"Private-key-format: v1.2\" or \"v1.3\" line");
         return -1;
     }
@@ -1057,6 +1119,7 @@ static bool meta_time(const char *v, uint32_t *out) {
     return true;
 }
 
+#define META_KW(kw) (ll >= sizeof(kw) - 1 && strncasecmp(q, kw, sizeof(kw) - 1) == 0)    /* the line at q begins with the keyword */
 void dns_dnssec_keymeta_parse(const char *text, size_t len, dns_dnssec_keymeta_t *m) {
     memset(m, 0, sizeof(*m));
     static const struct { const char *name; size_t has_off, val_off; } f[] = {
@@ -1076,23 +1139,27 @@ void dns_dnssec_keymeta_parse(const char *text, size_t len, dns_dnssec_keymeta_t
         p += ll + (eol ? 1 : 0);
         if (ll > 0 && *q == ';') { q++; ll--; }                                    /* a .key file has them as comments */
         while (ll > 0 && (*q == ' ' || *q == '\t')) { q++; ll--; }
-        if (ll > 22 && strncasecmp(q, "Private-key-format:", 19) == 0) {
-            int ma, mi;
-            if (m->major == 0 && sscanf(q + 19, " v%d.%d", &ma, &mi) == 2) { m->major = ma; m->minor = mi; }
-            continue;
-        }
-        if (ll > 12 && (strncasecmp(q, "Predecessor:", 12) == 0 || strncasecmp(q, "Successor:", 10) == 0)) {         /* a number */
-            bool pre = (q[0] | 0x20) == 'p';
-            size_t nl = pre ? 12 : 10;
-            char vbuf[24], *e;
-            size_t vl = ll - nl < sizeof(vbuf) - 1 ? ll - nl : sizeof(vbuf) - 1;
+        /* each keyword is as long as it is: a length in figures left "Successor: 7" unread (a key tag of one digit) */
+        if (META_KW("Private-key-format:")) {
+            char vbuf[24];
+            size_t nl = sizeof("Private-key-format:") - 1, vl = ll - nl < sizeof(vbuf) - 1 ? ll - nl : sizeof(vbuf) - 1;
             memcpy(vbuf, q + nl, vl);
             vbuf[vl] = '\0';
-            unsigned long v = strtoul(vbuf, &e, 10);
-            while (*e == ' ' || *e == '\t' || *e == '\r') e++;
-            if (e != vbuf && *e == '\0' && v <= 65535) {
-                if (pre && !m->has_pred) { m->has_pred = true; m->pred = (uint32_t)v; }
-                if (!pre && !m->has_succ) { m->has_succ = true; m->succ = (uint32_t)v; }
+            int ma, mi;
+            if (m->major == 0 && sscanf(vbuf, " v%d.%d", &ma, &mi) == 2) { m->major = ma; m->minor = mi; }
+            continue;
+        }
+        bool pre = META_KW("Predecessor:");
+        if (pre || META_KW("Successor:")) {                                         /* a number */
+            /* as BIND reads it: blanks, decimal digits (no sign), and what follows a blank is not looked at.  A number above 65535 is no key tag */
+            size_t i = pre ? sizeof("Predecessor:") - 1 : sizeof("Successor:") - 1;
+            while (i < ll && (q[i] == ' ' || q[i] == '\t')) i++;
+            size_t d = i;
+            uint32_t v = 0;
+            while (i < ll && q[i] >= '0' && q[i] <= '9' && v <= 65535) v = v * 10 + (uint32_t)(q[i++] - '0');
+            if (i > d && v <= 65535 && (i == ll || q[i] == ' ' || q[i] == '\t' || q[i] == '\r')) {
+                if (pre) { m->has_pred = true; m->pred = v; }                    /* given twice: the later one, as BIND */
+                else { m->has_succ = true; m->succ = v; }
             }
             continue;
         }
@@ -1100,16 +1167,16 @@ void dns_dnssec_keymeta_parse(const char *text, size_t len, dns_dnssec_keymeta_t
             size_t nl = strlen(f[i].name);
             if (ll <= nl || strncasecmp(q, f[i].name, nl) != 0 || q[nl] != ':') continue;
             bool *has = (bool *)((char *)m + f[i].has_off);
-            if (*has) break;                                                       /* the first occurrence wins */
             char vbuf[40];
             size_t vl = ll - nl - 1 < sizeof(vbuf) - 1 ? ll - nl - 1 : sizeof(vbuf) - 1;
             memcpy(vbuf, q + nl + 1, vl);
             vbuf[vl] = '\0';
-            if (meta_time(vbuf, (uint32_t *)((char *)m + f[i].val_off))) *has = true;
+            if (meta_time(vbuf, (uint32_t *)((char *)m + f[i].val_off))) *has = true;     /* given twice: the later one, as BIND */
             break;
         }
     }
 }
+#undef META_KW
 
 void dns_dnssec_keymeta_hints(const dns_dnssec_keymeta_t *m, uint32_t now, dns_dnssec_hints_t *h) {
     memset(h, 0, sizeof(*h));
