@@ -192,6 +192,29 @@ static char *after_notes(conn_t *c, int timeout_ms) {
 
 /* === enrollment ================================================================================================================================================================ */
 
+#define END_READS 16
+
+/* A read of the terminal has ended with 0 octets: is it gone, or was that the end of input that somebody has typed (^D)?  The systems show a hang-up in different ways, and macOS 15
+ * in none of the first two.  What holds on all of them: a terminal that is gone gives its 0 octets at once and for ever, and one that is there waits for the next key. */
+static bool tty_gone(int tty) {
+    struct termios t;
+    struct pollfd p = { .fd = tty, .events = POLLIN };
+    if (tcgetattr(tty, &t) != 0 || (poll(&p, 1, 0) == 1 && (p.revents & POLLHUP))) return true;
+    for (int i = 0; i < END_READS; i++) {            /* (^D can have been typed more than once) */
+        fd_set in;
+        struct timeval now = { 0, 0 };
+        char c;
+        FD_ZERO(&in);
+        FD_SET(tty, &in);
+        const int r = select(tty + 1, &in, NULL, NULL, &now);
+        if (r == 0) return false;
+        const ssize_t k = r > 0 ? read(tty, &c, 1) : -1;
+        if (k < 0 && errno == EINTR) continue;
+        if (k != 0) return k < 0;
+    }
+    return true;
+}
+
 /* The question (9.2 step 7).  Only y or yes is a yes; an empty line, another word, the end of the input are a no.  1 yes, 0 no, -1: the window has ended meanwhile,
  * -2: the terminal is gone, which is no answer */
 static int ask(int tty, int sock) {
@@ -204,13 +227,13 @@ static int ask(int tty, int sock) {
         FD_SET(sock, &in);
         if (select((tty > sock ? tty : sock) + 1, &in, NULL, NULL, NULL) < 0) {
             if (errno == EINTR) continue;
-            return 0;
+            return -2;
         }
         if (FD_ISSET(sock, &in)) return -1;
         char c;
         const ssize_t k = read(tty, &c, 1);
-        struct termios t;
-        if (k < 0 || (k == 0 && tcgetattr(tty, &t) != 0)) return -2;
+        if (k < 0 && errno == EINTR) continue;
+        if (k < 0 || (k == 0 && tty_gone(tty))) return -2;
         if (k == 0 || c == '\n') break;
         if (n < sizeof(a) - 1) a[n++] = c;
     }

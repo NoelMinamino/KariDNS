@@ -249,7 +249,7 @@ static void lost_terminal(void) {
   const int ptm = g_ptm;
   static char name[100];
   printf("[TEST] a terminal that is lost\n");
-  for (int i = 0; i < 3; i++) {
+  for (int i = 0; i < 4; i++) {
     g_ptm = posix_openpt(O_RDWR | O_NOCTTY);
     CHECK(g_ptm >= 0 && grantpt(g_ptm) == 0 && unlockpt(g_ptm) == 0);
     snprintf(name, sizeof(name), "%s", ptsname(g_ptm));
@@ -262,9 +262,9 @@ static void lost_terminal(void) {
     CHECK(on_terminal("[y/N] ", b, sizeof(b)));
     if (i == 0) CHECK(kill(g_pid, SIGHUP) == 0);
     else if (i == 1) close(g_ptm);
-    else CHECK(write(g_ptm, "\x04", 1) == 1);     /* (^D is an answer: a no) */
-    CHECK(strcmp(taken(), i == 2 ? "REJECT" : "") == 0);
-    if (i == 2) say("ERROR rejected not enrolled\n");
+    else CHECK(write(g_ptm, "\x04\x04\x04", i == 2 ? 1 : 3) == (i == 2 ? 1 : 3));      /* (^D is an answer: a no, also when it is typed again and again) */
+    CHECK(strcmp(taken(), i >= 2 ? "REJECT" : "") == 0);
+    if (i >= 2) say("ERROR rejected not enrolled\n");
     hang_up();
     const int rc = ended(), want = i == 0 ? 100 + SIGHUP : 1;
     if (rc != want) printf("  %d: status %d, not %d: %s\n", i, rc, want, g_text);
