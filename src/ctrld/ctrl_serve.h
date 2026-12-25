@@ -31,7 +31,7 @@ typedef struct {
     size_t have;
     char in[CTRL_ADMIN_LINE_MAX];
     char *out;
-    size_t out_len, out_at;
+    size_t out_cap, out_len, out_at;
     char name[CTL_NAME_LEN];                     /* enroll, revoke, remove: the peer */
     bool stored;                                 /* revoke, remove: `peers` was written */
     bool revoke;                                 /* it was revoke */

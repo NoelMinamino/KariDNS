@@ -23,10 +23,18 @@
 
 /* === answers =============================================================================================================================================================== */
 
+/* An answer can have held the code of an enrollment, which is wiped when it is not needed any more (6.8) */
+static void out_free(admin_conn_t *k) {
+    if (k->out) OPENSSL_cleanse(k->out, k->out_cap);
+    free(k->out);
+    k->out = NULL;
+    k->out_cap = 0;
+}
+
 static void conn_close(ctrl_serve_t *s, admin_conn_t *k) {
     if (s->adm_enroll == (int)(k - s->adm)) s->adm_enroll = -1;          /* the window stays open: root can decide on another connection (9.2) */
     close(k->fd);
-    free(k->out);
+    out_free(k);
     memset(k, 0, sizeof(*k));
     k->fd = -1;
 }
@@ -50,6 +58,7 @@ static void conn_write(ctrl_serve_t *s, admin_conn_t *k) {
         k->until = serve_now().mono + LINE_US;
     }
     k->out_at = k->out_len = 0;
+    out_free(k);
     filter(s, k, false);
     if (k->state == ADM_CLOSING) conn_close(s, k);
 }
@@ -66,6 +75,29 @@ static const char *esc(const char *in, size_t n, char *out) {
     return out;
 }
 
+static void add(admin_conn_t *k, const char *p, size_t n) {
+    if (k->out_len + n > ADMIN_OUT_MAX) return;
+    if (k->out_len + n > k->out_cap) {           /* (not realloc(): what it frees is not wiped) */
+        const size_t cap = 2 * (k->out_len + n);
+        char *const q = malloc(cap);
+        if (!q) return;
+        if (k->out_len) memcpy(q, k->out, k->out_len);
+        out_free(k);
+        k->out = q;
+        k->out_cap = cap;
+    }
+    memcpy(k->out + k->out_len, p, n);
+    k->out_len += n;
+}
+
+/* the code of an enrollment, without a buffer that keeps it: say() has one */
+static void say_code(admin_conn_t *k, char code[CTL_CODE_TEXT]) {
+    add(k, "CODE ", 5);
+    add(k, code, strlen(code));
+    add(k, "\n", 1);
+    OPENSSL_cleanse(code, CTL_CODE_TEXT);
+}
+
 /* adds to the answer; it is sent by conn_write() */
 static void say(admin_conn_t *k, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static void say(admin_conn_t *k, const char *fmt, ...) {
@@ -74,12 +106,7 @@ static void say(admin_conn_t *k, const char *fmt, ...) {
     va_start(ap, fmt);
     const int n = vsnprintf(b, sizeof(b), fmt, ap);
     va_end(ap);
-    if (n < 0 || (size_t)n >= sizeof(b) || k->out_len + (size_t)n > ADMIN_OUT_MAX) return;
-    char *const p = realloc(k->out, k->out_len + (size_t)n);
-    if (!p) return;
-    memcpy(p + k->out_len, b, (size_t)n);
-    k->out = p;
-    k->out_len += (size_t)n;
+    if (n > 0 && (size_t)n < sizeof(b)) add(k, b, (size_t)n);
 }
 
 /* the last line; what is written before it goes with it */
@@ -211,11 +238,8 @@ static void c_enroll(ctrl_serve_t *s, admin_conn_t *k, args_t *a) {
         rights_text(r & ~s->r->ceiling, rights);
         say(k, "NOTE permissions-ceiling of this server does not allow: %s.  The peer cannot do it until that is changed\n", rights);
     }
-    say(k, "CODE %s\n", code);
-    OPENSSL_cleanse(code, sizeof(code));
-    const size_t n = k->out_len;
+    say_code(k, code);
     conn_write(s, k);
-    if (k->out && k->out_len == 0) OPENSSL_cleanse(k->out, n);
 }
 
 /* approve, from any connection */

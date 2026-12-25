@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <malloc_np.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
@@ -65,7 +66,16 @@ static ssize_t f_pwrite(int fd, const void *p, size_t n, off_t o) { if (X->pwrit
 #define cap_enter() 0                            /* the sandbox is real in tests/run_ctrl_supervisor_test.sh; the rights of the descriptors are real here */
 #define ctl_selftest(c, w) (*(w) = "a part", X->selftest)
 #include "../src/ctrld/ctrl_serve.c"
+static const char g_code[] = "SEVENTEEN-OCTETS!";      /* what must not be left in memory that is freed */
+static unsigned g_frees, g_left;
+static void f_free(void *p) {
+    if (p) g_frees++;
+    if (p && memmem(p, malloc_usable_size(p), g_code, sizeof(g_code) - 1)) g_left++;
+    free(p);
+}
+#define free f_free
 #include "../src/ctrld/ctrl_admin.c"
+#undef free
 #undef clock_gettime
 #undef geteuid
 #undef getpeereid
@@ -1087,6 +1097,28 @@ static void long_answers(void) {
     CHECK(k->out_len <= ADMIN_OUT_MAX && k->out_len > ADMIN_OUT_MAX - 2000);
     free(k->out);
     close(s.kq);
+    /* the code of an enrollment is wiped wherever it was, sent or not (6.8) */
+    for (int way = 0; way < 3; way++) {
+        char code[CTL_CODE_TEXT];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, p) == 0);
+        memset(&s, 0, sizeof(s));
+        s.adm_enroll = -1;
+        s.kq = kqueue();
+        k->fd = p[0];
+        k->state = ADM_ENROLL;
+        snprintf(code, sizeof(code), "%s", g_code);
+        g_frees = 0;
+        say_code(k, code);
+        CHECK(ctl_is_zero((const uint8_t *)code, sizeof(code)) && k->out_len == 5 + sizeof(g_code));
+        for (int i = 0; way == 1 && i < 200; i++) say(k, "ROW item=x%d value=%d\n", i, i);      /* (it moves) */
+        if (way != 2) conn_write(&s, k);
+        else conn_close(&s, k);                  /* never sent */
+        CHECK(g_left == 0 && g_frees >= (way == 1 ? 3u : 1u) && !k->out);
+        if (way != 2) CHECK(read(p[1], b, sizeof(b)) >= 5 + (ssize_t)sizeof(g_code) && memcmp(b, "CODE SEVENTEEN-OCTETS!\n", 5 + sizeof(g_code)) == 0);
+        if (way != 2) conn_close(&s, k);
+        close(p[1]);
+        close(s.kq);
+    }
     char out[40];
     CHECK(strcmp(esc("a b%\x1b\xff~", 7, out), "a%20b%25%1B%FF~") == 0);
     static ctl_resp_t r;                         /* peers_with(): a long list is cut */

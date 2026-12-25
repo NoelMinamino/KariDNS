@@ -1034,7 +1034,11 @@ int ctl_resp_enroll(ctl_resp_t *r, ctl_now_t now, const char *name, uint32_t rig
         w->expect_key = true;
         ok = ctl_hash1(r->c, expect_pk, CTL_PK_LEN, w->h_pk) == CTL_OK;
     }
-    if (!ok) return CTL_ERR;
+    if (!ok) {
+        OPENSSL_cleanse(w, sizeof(*w));
+        OPENSSL_cleanse(code, CTL_CODE_TEXT);
+        return CTL_ERR;
+    }
     if (expect_fpr) {
         w->expect = true;
         memcpy(w->fpr, expect_fpr, CTL_FPR_LEN);
@@ -1159,7 +1163,10 @@ int ctl_resp_rotate_server(ctl_resp_t *r, bool drop_pending) {
     }
     int rc = ctl_rand(r->seed[1], CTL_SIGSEED_LEN);
     if (rc == CTL_OK) rc = ctl_sig_from_seed(r->c, r->seed[1], &r->server[1]);
-    if (rc != CTL_OK) return rc;
+    if (rc != CTL_OK) {
+        OPENSSL_cleanse(r->seed[1], CTL_SIGSEED_LEN);
+        return rc;
+    }
     server_state_clear(r);
     if (peers_save(r) != CTL_OK || r->cb.save_server(r->cb.arg, r->seed[0], r->seed[1]) != CTL_OK) {
         ctl_sig_free(&r->server[1]);
