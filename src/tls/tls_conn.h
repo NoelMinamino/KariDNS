@@ -30,7 +30,8 @@
  * a single answer (an error, "up to date") not even a thread: then a client that takes nothing has TLS_STALL_MS as for any other answer, and TLS_X_LAST_MS when the kernel has everything for him (as
  * much as the idle time and the end of a connection come to by default).  So nobody keeps channels for longer who takes nothing.  What runs on the same connection ends with it */
 #define TLS_X_LAST_MS (2 * TLS_STALL_MS)
-#define TLS_X_TURN (512u * 1024)           /* octets of transfers that one turn takes, for all connections together: the queries of the others wait so long at most */
+#define TLS_X_TURN (128u * 1024)           /* octets of transfers that one turn takes, for all connections together: the queries of the others wait so long at most.  Measured on loopback, 10,000 queries/s
+                                            * asked beside 32 transfers: 128 KB 9,990/s (p99 2.4 ms), 512 KB 2,460/s (7.8 ms), 2 MB 650/s (28 ms); it costs CPU, 2.2 s for a GB and not 1.5 */
 
 /* All octets that wait, in either direction, lie in chunks of one pool */
 #define TLS_CHUNK 1024u

@@ -360,12 +360,13 @@ static void test_xfer_gate(void) {
     z[i] = xfer(w, up(w, i, i + 1, 0), i, 1, 0);
     CHECK(xw_data(&z[i], 65000) == 1);
   }
+  const int per = (int)((TLS_X_TURN + 65001) / 65002);      /* (the last of them begins below it) */
   int turns = 0, n;
   while ((n = tls_front_transfers(&w->f, w->buf, 0)) > 0 && turns < 40) {
-    CHECK(n == 9 || turns == 3);           /* (the ninth begins below 512 KB) */
+    CHECK(n == per || turns == 31 / per);
     turns++;
   }
-  CHECK(turns == 4 && tls_front_rings(&w->f) == 0xffffffffu && !tls_front_work(&w->f));
+  CHECK(turns == 31 / per + 1 && tls_front_rings(&w->f) == 0xffffffffu && !tls_front_work(&w->f));
   /* all read as fast as they get it, and all channels are always full: each turn begins one channel further */
   uint32_t share[32] = { 0 };
   for (int k = 0; k < 64; k++) {
@@ -373,11 +374,11 @@ static void test_xfer_gate(void) {
       tls_front_sent(&w->f, &w->conn[i], w->conn[i].out.octets, k);
       while (xw_data(&z[i], 65000) == 1) {}
     }
-    CHECK(tls_front_transfers(&w->f, w->buf, k) == 9);
+    CHECK(tls_front_transfers(&w->f, w->buf, k) == per);
     const uint32_t r = tls_front_rings(&w->f);
     for (uint32_t i = 0; i < 32; i++) share[i] += r >> i & 1;
   }
-  for (uint32_t i = 0; i < 32; i++) CHECK(share[i] == 18);
+  for (uint32_t i = 0; i < 32; i++) CHECK(share[i] == 2 * (uint32_t)per);
   world_free(w);
 }
 

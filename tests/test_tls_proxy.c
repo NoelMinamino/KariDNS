@@ -1703,6 +1703,7 @@ static void test_transfer_end(void) {
       }
       CHECK(channels_free(r, 208) && atomic_load(whole) == 205 && atomic_load(&why[TLS_WHY_STALLED]) == 1);
     } else {
+      usleep(1300000);                     /* (it looks at its deadlines once a second when nothing happens, and the time begins with the first look) */
       atomic_fetch_add(&g_tls_test_later_ms, TLS_X_LAST_MS);
       CHECK(channels_free(r, 207) && atomic_load(cut) == 3 && WAIT_FOR(atomic_load(&why[TLS_WHY_STALLED]) == 1, 5000));
     }
