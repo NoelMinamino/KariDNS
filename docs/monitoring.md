@@ -38,13 +38,13 @@ The severity is the one the line is logged with: C critical, E error, W warning.
 | `conf.reload.failed` | E | today | the new configuration was refused, the old one runs. Correct, reload | `Configuration and zones reloaded successfully.` |
 | `conf.reload.restart-needed` | W | none | some settings wait for a restart | - |
 | `log.open` | E | today | a log file cannot be opened: lines are lost. Correct it, reload | - |
-| `proc.died` | C | now | a process ended, the server stops. Read the lines before; start it (not written in every such case, see below) | - |
+| `proc.died` | C | now | a process ended or was killed, the server stops. Read the lines around it; start it, unless `proc.restart.scheduled` follows | - |
 | `proc.crashed` | C W | today | a crash; keep the crash record, `karictl support-report` | - |
 | `proc.thread-lost` | C E | now | a worker or router gave up. Restart, report | - |
 | `proc.restart.scheduled` | W | none | `restart-on-crash` is starting the server again. Find the cause | `[Startup] Restarted after a crash (...)` |
 | `proc.restart.gave-up` | C | now | the server stays down. Correct the cause, start it by hand | - |
 
-**A killed server may leave no code.** With `restart-on-crash no` (the default), after `kill -9` of the Backend process, which is also what the kernel does when memory runs out, the only line may be `[Manager] Child process N (the connect broker) exited (status=0). Terminating all children.`: a NOTICE without a code, and no `proc.died`. With `restart-on-crash yes` the server writes `proc.restart.gave-up` (critical) then. In both cases probe from outside, or use the `KaridnsDown` rule.
+When the manager process itself is killed, nobody is left to write `proc.died`: the server stops without a code. Probe from outside, or use the `KaridnsDown` rule.
 
 ### Zones, database, store
 
