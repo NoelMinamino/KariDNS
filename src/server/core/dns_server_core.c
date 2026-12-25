@@ -2127,11 +2127,8 @@ static void tcp_own_note(const tcp_stream_ctx_t *c, bool on) {
   else t_tcp_own[i / 64] &= ~(1ull << (i % 64));
 }
 
-/* TCP クライアントのコンテキストをプールへ返す。同じ kevent() で受け取った後続のイベントの
- * うち、この接続のもの (ident と udata が一致) は無効にする (返したコンテキストを見ないように)。
- * kevent の登録は呼び出し側が先に外しておくこと。 */
-static void tcp_client_forget(int client_fd, tcp_stream_ctx_t *ctx_tcp,
-                              struct kevent *ev_list, int from, int n_events) {
+/* This worker has the connection no longer: the events for it that came with the same kevent() are void */
+static void tcp_client_not_ours(int client_fd, tcp_stream_ctx_t *ctx_tcp, struct kevent *ev_list, int from, int n_events) {
   tcp_own_note(ctx_tcp, false);
   for (int j = from + 1; j < n_events; j++) {
     if (ev_list[j].ident == (uintptr_t)client_fd && ev_list[j].udata == ctx_tcp &&
@@ -2140,7 +2137,24 @@ static void tcp_client_forget(int client_fd, tcp_stream_ctx_t *ctx_tcp,
       ev_list[j].filter = 0;
     }
   }
+}
+
+/* TCP クライアントのコンテキストをプールへ返す。同じ kevent() で受け取った後続のイベントの
+ * うち、この接続のもの (ident と udata が一致) は無効にする (返したコンテキストを見ないように)。
+ * kevent の登録は呼び出し側が先に外しておくこと。 */
+static void tcp_client_forget(int client_fd, tcp_stream_ctx_t *ctx_tcp,
+                              struct kevent *ev_list, int from, int n_events) {
+  tcp_client_not_ours(client_fd, ctx_tcp, ev_list, from, n_events);
   tcp_ctx_free(ctx_tcp);
+}
+
+/* The connection goes to another thread: the worker's kqueue does not watch it any more */
+static void tcp_client_unwatch(int kq, int client_fd) {
+  struct kevent ev_del[2];
+  /* READ を先に: 期限切れで消えた ONESHOT タイマーの削除が失敗しても READ は外れる */
+  EV_SET(&ev_del[0], client_fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+  EV_SET(&ev_del[1], client_fd, EVFILT_TIMER, EV_DELETE, 0, 0, NULL);
+  kevent(kq, ev_del, 2, NULL, 0, NULL);
 }
 
 /* D1a: the park table of this worker thread (NULL: none).  tcp_client_close() takes the entry of a connection that is closed while it is
@@ -2151,15 +2165,11 @@ static _Thread_local park_table_t *t_park_tbl;
  * 無効にしない箇所があった)。 */
 static void tcp_client_close(int kq, int client_fd, tcp_stream_ctx_t *ctx_tcp,
                              struct kevent *ev_list, int from, int n_events) {
-  struct kevent ev_del[2];
   if (ctx_tcp->st.parked) {
     if (t_park_tbl) (void)park_cancel_msg(t_park_tbl, ctx_tcp->st.park_idx, ctx_tcp->st.park_gen);
     ctx_tcp->st.parked = false;
   }
-  /* READ を先に: 期限切れで消えた ONESHOT タイマーの削除が失敗しても READ は外れる */
-  EV_SET(&ev_del[0], client_fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
-  EV_SET(&ev_del[1], client_fd, EVFILT_TIMER, EV_DELETE, 0, 0, NULL);
-  kevent(kq, ev_del, 2, NULL, 0, NULL);
+  tcp_client_unwatch(kq, client_fd);
   if (ctx_tcp->state == TCP_STATE_WRITE) tcp_reset_on_close(client_fd);   /* (a part of an answer is of no use; its EVFILT_WRITE goes with the descriptor) */
   close(client_fd);
   dec_tcp_clients();
@@ -2276,8 +2286,8 @@ static void tcp_client_watch(int kq, tcp_stream_ctx_t *c, int64_t now) {
   if (kevent(kq, evs, c->state == TCP_STATE_WRITE ? 3 : 2, NULL, 0, NULL) != 0) tcp_client_close(kq, c->fd, c, NULL, 0, 0);
 }
 
-/* What an async I/O thread (program and forward zones) could not send goes to the worker that had read the query: a list for each worker, linked through
- * g_tcp_pool_next (free while a context is in use).  top: 0 no worker takes any, 1 empty, else the context's index + 2 */
+/* What an async I/O thread (program and forward zones) could not send goes to the worker that had read the query, and so does a connection whose update is done (tcp_update_answer()): a list for
+ * each worker, linked through g_tcp_pool_next (free while a context is in use).  top: 0 no worker takes any, 1 empty, else the context's index + 2 */
 typedef struct {
   alignas(64) _Atomic uint32_t top;
   _Atomic int kq;
@@ -2295,6 +2305,20 @@ STATIC_TEST void tcp_rest_register(int w, int kq) {
   (void)kevent(kq, ev, 2, NULL, 0, NULL);
 }
 
+/* The connection of c goes to worker w, which watches it as c->state says.  false: that worker takes none any more */
+static bool tcp_rest_put(int w, tcp_stream_ctx_t *c) {
+  const uint32_t i = (uint32_t)(c - g_tcp_pool);
+  uint32_t top = atomic_load_explicit(&g_tcp_rest[w].top, memory_order_relaxed);
+  do {
+    if (top == 0) return false;
+    atomic_store_explicit(&g_tcp_pool_next[i], top, memory_order_relaxed);
+  } while (!atomic_compare_exchange_weak_explicit(&g_tcp_rest[w].top, &top, i + 2, memory_order_seq_cst, memory_order_relaxed));
+  struct kevent ev;
+  EV_SET(&ev, TCP_REST_IDENT, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+  (void)kevent(atomic_load_explicit(&g_tcp_rest[w].kq, memory_order_seq_cst), &ev, 1, NULL, 0, NULL);
+  return true;
+}
+
 /* The connection fd goes to worker w with the rest of its answer.  false: not possible, the caller closes it */
 STATIC_TEST bool tcp_rest_give(int w, int fd, const uint8_t *msg, size_t len, size_t sent, uint32_t limit_ms) {
   if (w < 0 || w >= KARIDNS_WORKER_THREADS_MAX) return false;
@@ -2302,19 +2326,28 @@ STATIC_TEST bool tcp_rest_give(int w, int fd, const uint8_t *msg, size_t len, si
   if (!c) return false;
   c->fd = fd;
   tcp_rest_keep(c, msg, len, sent, true, limit_ms);
-  const uint32_t i = (uint32_t)(c - g_tcp_pool);
-  uint32_t top = atomic_load_explicit(&g_tcp_rest[w].top, memory_order_relaxed);
-  do {
-    if (top == 0) {
-      tcp_ctx_free(c);
-      return false;
-    }
-    atomic_store_explicit(&g_tcp_pool_next[i], top, memory_order_relaxed);
-  } while (!atomic_compare_exchange_weak_explicit(&g_tcp_rest[w].top, &top, i + 2, memory_order_seq_cst, memory_order_relaxed));
-  struct kevent ev;
-  EV_SET(&ev, TCP_REST_IDENT, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
-  (void)kevent(atomic_load_explicit(&g_tcp_rest[w].kq, memory_order_seq_cst), &ev, 1, NULL, 0, NULL);
-  return true;
+  if (tcp_rest_put(w, c)) return true;
+  tcp_ctx_free(c);
+  return false;
+}
+
+/* An UPDATE is done (dns_update_queue.h; its thread calls this): the answer is sent, and the connection closed or given back to its worker, which reads on.  Meanwhile nothing was read from it, so what
+ * the client sent behind the update is answered after it.  A client that has gone does not matter: the update is done, the send fails */
+STATIC_TEST void tcp_update_answer(update_place_t *p, const uint8_t *res, int len, bool keep) {
+  tcp_stream_ctx_t *const c = p->tcp;
+  const ssize_t sent = len > 0 ? tcp_send_try(c->fd, res, (size_t)len) : 0;
+  const bool rest = len > 0 && sent >= 0 && sent < (ssize_t)len + 2;
+  if (rest) {
+    tcp_rest_keep(c, res, (size_t)len, (size_t)sent, !keep, p->tcp_limit_ms);
+  } else {
+    tcp_drop_message(c);                   /* (the message is over) */
+    c->idle_deadline_ms = dns_mono_ms() + p->tcp_limit_ms;
+  }
+  if (sent >= 0 && (rest || keep) && tcp_rest_put(p->tcp_w, c)) return;
+  if (rest) tcp_reset_on_close(c->fd);
+  close(c->fd);
+  dec_tcp_clients();
+  tcp_ctx_free(c);
 }
 
 /* The worker takes over the connections it was given, and watches them.  last: it leaves; nothing more is given to it */
@@ -5837,7 +5870,7 @@ process_tcp_client: ;
            * in ev_list is judged against idle_deadline_ms like any early one (above).  The paths that leave without that EV_ADD close the
            * connection (tcp_client_close() deletes the timer), hand it to a thread (which deletes it first) or park it (the timer handler skips it). */
           int answer_len = 0;
-          async_io_task_t task;               /* (written for MSG_TAKEN only) */
+          async_io_task_t task;               /* (written for MSG_TAKEN and MSG_UPDATE only) */
           const msg_out_t out = msg_serve(&env, &ctx_tcp->peer, &ctx_tcp->st, msg, msg_len, resumed, &answer_len, &task, MSG_TCP);
           if (out == MSG_ANSWER || out == MSG_ANSWER_CLOSE) {
             const bool last = out == MSG_ANSWER_CLOSE;
@@ -5863,12 +5896,21 @@ process_tcp_client: ;
             tcp_client_forget(client_fd, ctx_tcp, ev_list, i, n_events);
             client_closed = true;
             break;
+          } else if (out == MSG_UPDATE) {
+            /* the context goes along: the message stays in its buffer (tcp_update_answer()) */
+            tcp_hold(ctx_tcp, false);
+            tcp_client_unwatch(kq, client_fd);
+            tcp_client_not_ours(client_fd, ctx_tcp, ev_list, i, n_events);
+            task.update->tcp = ctx_tcp;
+            task.update->tcp_w = w;
+            task.update->tcp_limit_ms = tcp_idle_ms;
+            task.update->answer = tcp_update_answer;
+            update_queue(task.update);
+            client_closed = true;
+            break;
           } else if (out == MSG_TAKEN) {
             tcp_hold(ctx_tcp, false);
-            struct kevent ev_del_syn[2];
-            EV_SET(&ev_del_syn[0], client_fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
-            EV_SET(&ev_del_syn[1], client_fd, EVFILT_TIMER, EV_DELETE, 0, 0, NULL);
-            kevent(kq, ev_del_syn, 2, NULL, 0, NULL);
+            tcp_client_unwatch(kq, client_fd);
             task.tcp_send_limit_ms = tcp_idle_ms;
             task.tcp_w = (int16_t)w;
             task.client_fd = client_fd;
@@ -9057,6 +9099,11 @@ int main(int argc, char **argv) {
   // O-15: ここから先はスレッドが動いているので、致命的なエラーは backend_exit() (_exit) で終える
   if (!init_async_io_pool()) {
     fprintf(stderr, "[ERROR] [Backend] Failed to start the async I/O threads; aborting startup\n");
+    backend_exit(EXIT_FAILURE);
+  }
+  if (!update_queue_start(num_workers)) {
+    syslog(LOG_ERR, "[Backend] Failed to start the threads for dynamic updates; aborting startup");
+    fprintf(stderr, "[ERROR] [Backend] Failed to start the threads for dynamic updates; aborting startup\n");
     backend_exit(EXIT_FAILURE);
   }
   if (!tcp_pool_init()) { /* D-04 */

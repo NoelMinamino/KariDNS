@@ -28,6 +28,7 @@
 #include "dns_query_engine.h"
 #include "dns_server_internal.h"
 #include "dns_snapshot_rcu.h"
+#include "dns_update_queue.h"
 #include "dns_utils.h"
 
 /* ---- what msg_serve() and udp_one() share (dns_server_core.c, explained there) ---- */
@@ -67,6 +68,7 @@ typedef enum {                       /*                                         
   MSG_PARKED,                        /* it waits for its zone, *st says how (park_msg())                            one *st for each query that waits */
   MSG_TAKEN,                         /* an asynchronous thread is to answer it: *task is filled in, the caller adds its connection and queues it.  task->update_at: an UPDATE, which waits for its turn;
                                       * res_buf has the answer that says that it was not done, *answer_len octets */
+  MSG_UPDATE,                        /* plain TCP: an UPDATE that may be done.  task->update is its place in the queue (dns_update_queue.h): the caller adds the connection and queues it   (MSG_TAKEN) */
   MSG_XFER,                          /* a transfer thread runs and has the connection                               never: transfers are refused */
   MSG_CLOSE                          /* the connection is closed: malformed, or no memory */
 } msg_out_t;
@@ -120,7 +122,7 @@ static inline bool msg_task(async_io_task_t *task, const msg_peer_t *peer, const
   return true;
 }
 
-/* resumed: the message waited for its zone and comes back.  *answer_len: MSG_ANSWER and MSG_ANSWER_CLOSE only (> 0); *task: MSG_TAKEN only.  Always inlined: one call for each transport, once
+/* resumed: the message waited for its zone and comes back.  *answer_len: MSG_ANSWER and MSG_ANSWER_CLOSE only (> 0); *task: MSG_TAKEN and MSG_UPDATE only.  Always inlined: one call for each transport, once
  * per message */
 static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t *env, const msg_peer_t *peer, msg_state_t *st, uint8_t *msg, const uint16_t msg_len, const bool resumed,
                                                                  int *answer_len, async_io_task_t *task, const int transport) {
@@ -727,9 +729,26 @@ static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t
                                              qname, qtype, peer->client_ip,
                                              cc, true, NULL, snap, &route, &pel, false);
     } else {
+      const bool update = !is_tls && __builtin_expect(((msg[2] >> 3) & 0x0F) == 5, 0);
+      if (update) update_elsewhere(true);
       res_len = process_dns_query_cap_routed(msg, msg_len, res_buf, 65535, 0,
                                              qname, qtype, peer->client_ip,
                                              cc, true, NULL, snap, &route);
+      if (update) {
+        update_elsewhere(false);
+        if (update_passed()) {             /* 0.8: it may be done, but not by a worker */
+          rcu_reader_exit(ctx);
+          update_place_t *const u = update_place(qname, peer->client_ip, client_port);
+          if (!u) return MSG_DROPPED;
+          u->msg = msg;
+          u->len = msg_len;
+          u->peer = peer;
+          u->has_edns = has_edns;
+          u->dnssec_ok = dnssec_ok;
+          task->update = u;
+          return MSG_UPDATE;
+        }
+      }
     }
     if (is_tls) edns_resp_transport(false, false);
     if (is_tls && res_len > 0 && ((msg[2] >> 3) & 0x0F) == 5 && update_passed()) {      /* 0.8 A3: an UPDATE that may be done, but not by this thread (dns_dynamic_update.h) */

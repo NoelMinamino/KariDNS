@@ -123,7 +123,7 @@ static void *update_thread(void *arg) {
     g_uq.busy[me] = true;
     pthread_mutex_unlock(&g_uq.lock);
 
-    const bool late = dns_mono_ms() - p->since_ms >= UPDATE_WAIT_MS;
+    const bool late = dns_mono_ms() - p->since_ms >= UPDATE_QUEUE_WAIT_MS;
     rcu_slot_reader_enter(slot);
     const int len = update_run(p, res, &cc, late);
     const server_config_t *const cfg = acquire_config_snapshot();

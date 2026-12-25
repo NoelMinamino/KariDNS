@@ -12,9 +12,9 @@
  * again with the configuration in force, does it, and gives the answer back.
  * - The updates of a zone are done in the order they came, one at a time; those of different zones beside each other, one on each thread.
  * - A fixed number of places, nothing is allocated for an update (hard rule 1).  When all are taken the update is dropped, counted and logged, as BIND 9.20 does past its update-quota.
- * - One that has waited UPDATE_WAIT_MS for its turn is not done (SERVFAIL): its client gave up long ago. */
+ * - One that has waited UPDATE_QUEUE_WAIT_MS for its turn is not done (SERVFAIL): its client gave up long ago. */
 #define UPDATE_PLACES 100
-#define UPDATE_WAIT_MS 120000
+#define UPDATE_QUEUE_WAIT_MS 120000
 
 typedef struct update_place update_place_t;
 struct update_place {

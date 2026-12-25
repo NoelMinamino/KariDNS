@@ -274,8 +274,8 @@ static void test_late(void) {
   update_queue(late);
   update_queue(just);
   pthread_mutex_lock(&g_lock);             /* (the queue's thread is in update 1 and looks at neither) */
-  late->since_ms -= UPDATE_WAIT_MS;
-  just->since_ms -= UPDATE_WAIT_MS - 60000;
+  late->since_ms -= UPDATE_QUEUE_WAIT_MS;
+  just->since_ms -= UPDATE_QUEUE_WAIT_MS - 60000;
   pthread_mutex_unlock(&g_lock);
   go(2);
   AWAIT(g_ndone == 3);
