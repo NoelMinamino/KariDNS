@@ -94,7 +94,7 @@ SERVER_LIB_SRCS = $(SERVER_STATE_SRCS) src/server/dbsync/dns_db_supervisor.c $(S
 # DNS_LIB_SRCS and the configuration parser, for the dag tests
 DAG_TEST_LIB_SRCS = $(DNS_LIB_SRCS) src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_tinydns_parser.c src/config/dns_tsig_acl.c
 # dag --replay
-DAG_REPLAY_SRCS = tools/common/dq_plat.c tools/common/dq_close.c tools/dag/dag_replay.c tools/dag/dag_plus_opts.c tools/common/dnstap_decode.c tools/dag/dag_http.c tools/dag/dag_tls.c tools/dag/dag_send.c
+DAG_REPLAY_SRCS = tools/common/dq_plat.c tools/common/dq_close.c tools/dag/dag_replay.c tools/dag/dag_plus_opts.c tools/common/dnstap_decode.c tools/dag/dag_http.c tools/dag/dag_tls.c tools/dag/dag_send.c tools/dag/dag_xfr_scan.c
 # the PowerDNS-schema reader and the loader stream
 PDNS_DB_SRCS = src/db/dns_pdns_reader.c src/db/dns_presigned.c src/db/dns_db_stream.c
 
@@ -132,7 +132,7 @@ TLS_SRCS = src/tls/karidns_tls.c $(TLS_LIB_SRCS)
 TLS_HDRS = src/tls/tls_proxy.h src/tls/tls_conn.h src/tls/tls_ring.h src/tls/tls_ctx.h src/tls/tls_msg.h src/tls/tls_share.h src/lib/dns_parent_watch.h
 
 # dag を構成するモジュール (dag.c 以外)。fuzz / unit test / asan ビルドでも共有する
-DAG_MOD_SRCS = tools/common/dq_plat.c tools/common/dq_close.c tools/dag/dag_output_yaml.c tools/dag/dag_batch.c tools/dag/dag_plus_opts.c tools/dag/dag_axfr_client.c tools/dag/dag_trace.c tools/dag/dag_trace_common.c tools/dag/dag_iter.c tools/dag/dag_roothints.c tools/common/dag_idn.c tools/dag/dag_tsig_client.c tools/dag/dag_edns_client.c tools/dag/dag_transport.c tools/dag/dag_http.c tools/dag/dag_tls.c tools/dag/dag_send.c tools/dag/dag_replay.c tools/common/dnstap_decode.c tools/dag/dag_pcap_l4.c tools/dag/dag_tcp_reassembly.c
+DAG_MOD_SRCS = tools/common/dq_plat.c tools/common/dq_close.c tools/dag/dag_output_yaml.c tools/dag/dag_batch.c tools/dag/dag_plus_opts.c tools/dag/dag_axfr_client.c tools/dag/dag_xfr_scan.c tools/dag/dag_trace.c tools/dag/dag_trace_common.c tools/dag/dag_iter.c tools/dag/dag_roothints.c tools/common/dag_idn.c tools/dag/dag_tsig_client.c tools/dag/dag_edns_client.c tools/dag/dag_transport.c tools/dag/dag_http.c tools/dag/dag_tls.c tools/dag/dag_send.c tools/dag/dag_replay.c tools/common/dnstap_decode.c tools/dag/dag_pcap_l4.c tools/dag/dag_tcp_reassembly.c
 DAG_TARGET = dag
 DAG_SRCS = tools/dag/dag.c $(DAG_MOD_SRCS) $(DNS_LIB_SRCS)
 
@@ -441,7 +441,8 @@ $(ALL_C:.c=.o) $(ALL_C:.c=.uta.o) $(ALL_C:.c=.utn.o) $(ALL_C:.c=.fz.o) $(ALL_C:.
 tools/dag/dag.o: tools/dag/dag.c tools/dag/dag_internal.h tools/dag/dag_tls.h tools/dag/dag_plus_opts.h tools/dag/dag_output_yaml.h tools/dag/dag_batch.h tools/dag/dag_axfr_client.h tools/dag/dag_trace.h tools/dag/dag_iter.h tools/dag/dag_tsig_client.h tools/dag/dag_edns_client.h tools/dag/dag_transport.h
 tools/dag/dag_output_yaml.o: tools/dag/dag_output_yaml.c tools/dag/dag_output_yaml.h tools/dag/dag_internal.h
 tools/dag/dag_batch.o: tools/dag/dag_batch.c tools/dag/dag_batch.h tools/dag/dag_internal.h tools/dag/dag_plus_opts.h
-tools/dag/dag_axfr_client.o: tools/dag/dag_axfr_client.c tools/dag/dag_axfr_client.h tools/dag/dag_internal.h
+tools/dag/dag_axfr_client.o: tools/dag/dag_axfr_client.c tools/dag/dag_axfr_client.h tools/dag/dag_internal.h tools/dag/dag_xfr_scan.h
+tools/dag/dag_xfr_scan.o: tools/dag/dag_xfr_scan.c tools/dag/dag_xfr_scan.h
 tools/dag/dag_trace.o: tools/dag/dag_trace.c tools/dag/dag_trace.h tools/dag/dag_trace_common.h tools/dag/dag_internal.h tools/dag/dag_output_yaml.h tools/dag/dag_axfr_client.h
 tools/dag/dag_trace_common.o: tools/dag/dag_trace_common.c tools/dag/dag_trace_common.h tools/dag/dag_internal.h
 tools/dag/dag_iter.o: tools/dag/dag_iter.c tools/dag/dag_iter.h tools/dag/dag_roothints.h tools/dag/dag_trace_common.h tools/dag/dag_internal.h tools/dag/dag_output_yaml.h tools/dag/dag_axfr_client.h
@@ -456,7 +457,7 @@ tools/dag/dag_tcp_reassembly.o: tools/dag/dag_tcp_reassembly.c tools/dag/dag_tcp
 tools/dag/dag_tls.o: tools/dag/dag_tls.c tools/dag/dag_tls.h tools/dag/dag_internal.h tools/common/dq_close.h tools/common/dq_plat.h
 tools/dag/dag_send.o: tools/dag/dag_send.c tools/dag/dag_send.h tools/dag/dag_internal.h
 tools/dag/dag_http.o: tools/dag/dag_http.c tools/dag/dag_http.h tools/dag/dag_internal.h
-tools/dag/dag_replay.o: tools/dag/dag_replay.c tools/dag/dag_replay.h tools/dag/dag_plus_opts.h tools/dag/dag_pcap_l4.h tools/dag/dag_tcp_reassembly.h tools/dag/dag_http.h tools/dag/dag_tls.h tools/dag/dag_send.h
+tools/dag/dag_replay.o: tools/dag/dag_replay.c tools/dag/dag_replay.h tools/dag/dag_plus_opts.h tools/dag/dag_pcap_l4.h tools/dag/dag_tcp_reassembly.h tools/dag/dag_http.h tools/dag/dag_tls.h tools/dag/dag_send.h tools/dag/dag_xfr_scan.h
 
 # 0.6.2: the quiet syslog() of the unit tests (tests/test_syslog_quiet.c): their error paths do not fill the system log
 TEST_SYSLOG_QUIET = tests/test_syslog_quiet.c
@@ -507,7 +508,7 @@ TEST_COV_SWEEP_NET_SRCS = tests/test_coverage_sweep_net.c $(DAG_MOD_SRCS) $(DAG_
 TEST_COV_SWEEP_TOOLS_SRCS = tests/test_coverage_sweep_tools.c tests/test_coverage_sweep_karictl_main.c tools/admin/karictl_report.c tools/admin/karictl_remote.c $(CONF_ZFIRST_SRCS) $(CHECK_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_COV_SWEEP_DAG_SRCS = tests/test_coverage_sweep_dag.c $(DAG_MOD_SRCS) $(DAG_TEST_LIB_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_DAGREASM_SRCS = tests/test_dag_reassembly.c tools/dag/dag_pcap_l4.c tools/dag/dag_tcp_reassembly.c $(TEST_SYSLOG_QUIET)
-TEST_DAG_TOOLS_SRCS = tests/test_dag_tools.c tools/common/dq_plat.c tools/common/dq_close.c tools/dag/dag_tcp_reassembly.c tools/dag/dag_pcap_l4.c tools/dag/dag_tsig_client.c tools/dag/dag_replay.c tools/dag/dag_plus_opts.c tools/common/dnstap_decode.c tools/dag/dag_transport.c tools/dag/dag_http.c tools/dag/dag_tls.c tools/dag/dag_send.c src/lib/dns_zone_parser.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_tinydns_parser.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c $(WIRE_SRCS) src/lib/dns_utils.c src/lib/dns_log_front.c $(TEST_SYSLOG_QUIET)
+TEST_DAG_TOOLS_SRCS = tests/test_dag_tools.c tools/common/dq_plat.c tools/common/dq_close.c tools/dag/dag_tcp_reassembly.c tools/dag/dag_pcap_l4.c tools/dag/dag_tsig_client.c tools/dag/dag_replay.c tools/dag/dag_plus_opts.c tools/common/dnstap_decode.c tools/dag/dag_transport.c tools/dag/dag_http.c tools/dag/dag_tls.c tools/dag/dag_send.c tools/dag/dag_xfr_scan.c src/lib/dns_zone_parser.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_tinydns_parser.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c $(WIRE_SRCS) src/lib/dns_utils.c src/lib/dns_log_front.c $(TEST_SYSLOG_QUIET)
 TEST_SERVER_CORE_SRCS = tests/test_server_core.c src/server/core/dns_server_core.c $(SERVER_STATE_SRCS) $(ENGINE_SNAPSHOT_SRCS) $(TEST_SYSLOG_QUIET)
 
 FI_WRAP_LDFLAGS  = -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=strdup -Wl,--wrap=strndup -Wl,--wrap=posix_memalign
@@ -2220,7 +2221,12 @@ INST_VARDB = vardir:-:$(VARDB)
 INST_SERVER = $(INST_VARDB) $(BINMODE):karidns:$(SBINDIR)/karidns $(BINMODE):karidns-tls:$(LIBEXECDIR)/karidns-tls $(BINMODE):karictl:$(BINDIR)/karictl $(BINMODE):karicheck:$(BINDIR)/karicheck \
 	$(BINMODE):karidns-signzone:$(BINDIR)/karidns-signzone $(BINMODE):karidns-tapstat:$(BINDIR)/karidns-tapstat $(BINMODE):packaging/freebsd/rc.d/karidns:$(RCDIR)/karidns \
 	0644:karidns.conf.sample:$(SYSCONFDIR)/karidns/karidns.conf.sample 0644:karictl.conf.sample:$(SYSCONFDIR)/karidns/karictl.conf.sample \
-	0644:packaging/freebsd/zones/example.test.zone.sample:$(SYSCONFDIR)/karidns/zones/example.test.zone.sample
+	0644:packaging/freebsd/zones/example.test.zone.sample:$(SYSCONFDIR)/karidns/zones/example.test.zone.sample $(INST_MONITORING)
+# the scripts and configurations of docs/monitoring.md (0.8 B6)
+INST_MONITORING = $(BINMODE):contrib/monitoring/karidns-probe.sh:$(DATADIR)/monitoring/karidns-probe.sh $(BINMODE):contrib/monitoring/karidns-alert.sh:$(DATADIR)/monitoring/karidns-alert.sh \
+	$(BINMODE):contrib/monitoring/karidns-textfile.sh:$(DATADIR)/monitoring/karidns-textfile.sh 0444:contrib/monitoring/karidns-syslog.conf:$(DATADIR)/monitoring/karidns-syslog.conf \
+	0444:contrib/monitoring/karidns-rules.yml:$(DATADIR)/monitoring/karidns-rules.yml 0444:contrib/monitoring/fluent-bit.conf:$(DATADIR)/monitoring/fluent-bit.conf \
+	0444:contrib/monitoring/fluent-bit-parsers.conf:$(DATADIR)/monitoring/fluent-bit-parsers.conf
 # the remote control channel (0.8 B1): a package of its own, not a part of `make install`
 INST_CTRL = $(BINMODE):karidns-ctrl:$(BINDIR)/karidns-ctrl $(BINMODE):karidns-ctrl-tx:$(LIBEXECDIR)/karidns-ctrl-tx
 INST_DAG = $(BINMODE):dag:$(BINDIR)/dag $(BINMODE):dnsqps:$(BINDIR)/dnsqps $(BINMODE):dnsherd:$(BINDIR)/dnsherd
@@ -2256,7 +2262,7 @@ INST_MAN_DB = man:man/karidns-dbloader.8:$(MANDIR)/man8/karidns-dbloader.8 man:m
 INST_MAN_CTRL = man:man/karidns-ctrl.8:$(MANDIR)/man8/karidns-ctrl.8
 INST_MAN_SIGNER = man:man/karidns-signer.8:$(MANDIR)/man8/karidns-signer.8
 INST_MAN_WEBADMIN = man:man/karidns-webadmin.8:$(MANDIR)/man8/karidns-webadmin.8
-INST_DOCS_SERVER = 0444:docs/karidns.md:$(DOCDIR)/karidns.md 0444:docs/karictl.md:$(DOCDIR)/karictl.md 0444:docs/karicheck.md:$(DOCDIR)/karicheck.md 0444:docs/errors.md:$(DOCDIR)/errors.md \
+INST_DOCS_SERVER = 0444:docs/karidns.md:$(DOCDIR)/karidns.md 0444:docs/karictl.md:$(DOCDIR)/karictl.md 0444:docs/karicheck.md:$(DOCDIR)/karicheck.md 0444:docs/errors.md:$(DOCDIR)/errors.md 0444:docs/monitoring.md:$(DOCDIR)/monitoring.md \
 	0444:docs/karidns-signzone.md:$(DOCDIR)/karidns-signzone.md 0444:docs/karidns-tapstat.md:$(DOCDIR)/karidns-tapstat.md
 INST_DOCS_DAG = 0444:docs/dag.md:$(DOCDIR)/dag.md 0444:docs/dag_replay.md:$(DOCDIR)/dag_replay.md 0444:docs/dnsqps.md:$(DOCDIR)/dnsqps.md 0444:docs/dnsherd.md:$(DOCDIR)/dnsherd.md
 INST_DOCS_DB = 0444:docs/karidns-dbloader.md:$(DOCDIR)/karidns-dbloader.md 0444:docs/karidns-zone.md:$(DOCDIR)/karidns-zone.md

@@ -230,6 +230,7 @@ void print_response_yaml(const uint8_t *pkt, size_t pkt_len, const char *server,
 
         if (non_opt_count > 0 && show_sec[s]) {
             printf("      %s:\n", sec_defs[s].section_yaml_name);
+            bool soa_seen = false;
             for (int i = 0; i < sec_defs[s].count; i++) {
                 char *name = NULL; size_t next;
                 size_t rr_start = offset;
@@ -245,6 +246,14 @@ void print_response_yaml(const uint8_t *pkt, size_t pkt_len, const char *server,
                 if (s == 2 && (rr_start == ps.opt_off || (sig_label && rr_start == sig_off))) {
                     offset = rdata_start + rdlen;
                     continue;
+                }
+                if (s == 0 && type == 6 && dopt && dopt->yaml_soas) {
+                    const bool hide = soa_seen || dopt->yaml_soas == 2;
+                    soa_seen = true;
+                    if (hide) {
+                        offset = rdata_start + rdlen;
+                        continue;
+                    }
                 }
 
                 char tname_buf[32];

@@ -17,11 +17,6 @@ ROOT="$DIR/.."
 BIN="$ROOT/karidns-asan"
 DAG="$ROOT/dag"
 
-[ -x "$DAG" ] || kari_make -C "$ROOT" dag
-[ -x "$BIN" ] || kari_make -C "$ROOT" karidns-asan
-
-PPORT=$(kari_port 0 15493)
-SPORT=$(kari_port 100 15494)
 W=$(mktemp -d "${TMPDIR:-/tmp}/karidns-tsig.XXXXXX")
 chmod 755 "$W" # readable after the privilege drop when run as root
 USER_OPT=""
@@ -32,11 +27,19 @@ PRIMARY_PID=""
 SECONDARY_PID=""
 
 cleanup() {
+    rc=$?; { set +x; exec 2>&3; } 2>/dev/null
+    [ "$rc" -eq 0 ] || { echo "=== status $rc after these commands ==="; tail -n 20 "$W/trace"; }
     set +e  # trap handler: with set -e a failing command here would become the exit status of the test (FreeBSD sh)
     kari_kill_tree "$PRIMARY_PID" "$SECONDARY_PID"
     rm -rf "$W"
 }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+exec 3>&2 2>"$W/trace"; set -x   # (a command that ends the script by "set -e" says nothing: cleanup() shows the last ones)
+
+[ -x "$DAG" ] || kari_make -C "$ROOT" dag
+[ -x "$BIN" ] || kari_make -C "$ROOT" karidns-asan
+PPORT=$(kari_port 0 15493)
+SPORT=$(kari_port 100 15494)
 
 fail() {
     echo "[FAIL] $*"

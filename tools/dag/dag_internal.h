@@ -410,6 +410,8 @@ typedef struct {
     bool rrcomments;
     bool rrcomments_set;   /* +[no]rrcomments was given (otherwise +multiline shows key comments, like dig) */
     bool onesoa;
+    bool xfr_comments, xfr_question;   /* a transfer shows header and question of its messages only when asked to, as dig: see xfr_type_given() */
+    uint8_t yaml_soas;       /* the SOAs of an answer section that print_response_yaml() shows: 0 all, 1 the first (+onesoa), 2 none (+onesoa, a later message) */
     bool show_badcookie_msg;
     bool show_badvers_msg;
     bool expandaaaa;
@@ -463,6 +465,8 @@ typedef struct query_spec_s {
     const char *hex_payload;
     const char *qname;
     const char *qtype_s;
+    bool own_line;              /* the options of one query or of a line of a batch file, not those before the first name (dig: not the default lookup) */
+    bool plus_comments, plus_question;   /* the last +[no]comments, +[no]question before the first name (dig: pluscomm, plusquest) */
     char rev_name[128];
     query_opts_t qo;
     display_opts_t dopt;
@@ -574,6 +578,7 @@ typedef struct axfr_state_s axfr_state_t;
 void print_response(const uint8_t *pkt, size_t pkt_len, axfr_state_t *axfr_state, const display_opts_t *dopt);
 const char *get_system_resolver(void);
 bool dag_tls_line_ok(int argc, char **argv);
+bool dag_servers_ok(int argc, char **argv, const query_spec_t *spec, bool batch_line);
 
 extern int g_server_count;
 server_result_t *alloc_result_row(void);

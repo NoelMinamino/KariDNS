@@ -194,15 +194,20 @@ case $help in *"Abbreviation of +https"*) ok "--help: +http is an abbreviation o
 out=$("$DAG" -r example.com A @127.0.0.1 -p "$PORT" +noall +ans +shor +tries=1 +time=10 2>&1)
 case $out in *"Invalid option"*) fail "the --help example fails: $out" ;; *) ok "the --help example (+noall +ans +shor) is accepted" ;; esac
 
-echo "=== 11b. +ret / +retries are +retry (a server that never answers: +retry=1 is two attempts) ==="
+echo "=== 11b. +ret / +retries are +retry (a server that never answers: +retry=1 is two attempts); without them dag asks once ==="
+# (one attempt is dag's own default, on purpose: dig has three.  See +tries in docs/dag.md)
 SINK_PORT=$(kari_port 2 $((37000 + $$ % 5000)))
-perl -MIO::Socket::INET -e '$| = 1; $s = IO::Socket::INET->new(LocalAddr => "127.0.0.1", LocalPort => shift, Proto => "udp") or die; print "ready", chr(10); $t = time; while (time - $t < 60) { $s->recv($b, 512); }' "$SINK_PORT" >"$TMP_DIR/sink.log" 2>&1 &
+perl -MIO::Socket::INET -e '$| = 1; $s = IO::Socket::INET->new(LocalAddr => "127.0.0.1", LocalPort => shift, Proto => "udp") or die; print "ready", chr(10); $t = time; while (time - $t < 60) { defined $s->recv($b, 512) and print "query", chr(10); }' "$SINK_PORT" >"$TMP_DIR/sink.log" 2>&1 &
 SINK_PID=$!
 kari_wait_log "$TMP_DIR/sink.log" ready 10 || fail "the UDP sink did not start"
-for o in +retry=1 +ret=1 +retries=1 +tri=2 +tries=2 +tries=1 +ti=1; do
+for o in "" +retry=3 +retry=1 +ret=1 +retries=1 +tri=2 +tries=2 +tries=1 +ti=1; do
+    q0=$(grep -c query "$TMP_DIR/sink.log")
+    # shellcheck disable=SC2086
     n=$("$DAG" -r @127.0.0.1 -p "$SINK_PORT" +nohexdump +time=1 $o +noall . 2>&1 | grep -c "timed out")
-    case $o in +tries=1|+ti=1) want=1 ;; *) want=2 ;; esac
-    [ "$n" = "$want" ] && ok "$o: $n attempt(s) on the sink" || fail "$o: $n attempt(s), expected $want"
+    case $o in ""|+tries=1|+ti=1) want=1 ;; +retry=3) want=4 ;; *) want=2 ;; esac
+    i=0; while kari_poll i 100 10 && [ $(($(grep -c query "$TMP_DIR/sink.log") - q0)) -lt "$want" ]; do i=$((i + 1)); sleep 0.1; done   # (the sink can be later than dag)
+    q=$(($(grep -c query "$TMP_DIR/sink.log") - q0))
+    [ "$n" = "$want" ] && [ "$q" = "$want" ] && ok "${o:-the default}: $n attempt(s) on the sink" || fail "${o:-the default}: $n attempt(s), $q queries at the sink, expected $want"
 done
 kill "$SINK_PID" 2>/dev/null; wait "$SINK_PID" 2>/dev/null
 

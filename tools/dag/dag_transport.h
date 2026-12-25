@@ -11,6 +11,9 @@ void send_proxyv2_if_enabled(int sock, const query_opts_t *qo, bool is_tcp);
 bool resolve_server_addr(const char *server, int port, int pref_family,
                          struct sockaddr_storage *dest, socklen_t *dest_len,
                          int *family_out, bool update_global_ip);
+const char *server_lookup_error(const char *server, int pref_family);
+void dag_server_first_address(void);
+bool dag_server_next_address(const char *server, int pref_family);
 int get_server_addr_count(const char *server, int port, int pref_family);
 
 int connect_udp(const char *server, int port, int pref_family, const char *bind_addr, int bind_port, struct sockaddr_storage *dest, socklen_t *dest_len);
@@ -21,6 +24,7 @@ void close_cached_tcp(void);
 int dag_sockerr(void);
 const char *dag_sockerr_text(int e, char *buf, size_t n);   /* buf is for the Windows message; POSIX returns strerror(e) */
 void dag_sockerr_print(const char *what);                    /* perror() for a socket call */
+extern const char *g_dag_recv_error;   /* why the last receive of do_tcp_recv_response(), do_tls_recv_response() and the exchanges over them failed, in dig's words; NULL: it did not */
 bool dag_sockerr_is_timeout(int e);   /* the receive or send timeout ran out */
 bool dag_sockerr_is_refused(int e);   /* the peer refused: ECONNREFUSED; on Windows also WSAECONNRESET, which is what an ICMP port unreachable gives a UDP socket */
 

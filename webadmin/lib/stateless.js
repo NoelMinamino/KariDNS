@@ -40,29 +40,32 @@ export async function createOperator(sealer, name, settings) {
 export class Sessions {
   constructor(app) {
     this.app = app;
-    this.map = new Map();                             // the hash of the cookie -> { principal, created, seen, expires }, the oldest first
+    this.map = new Map();                             // the hash of the cookie -> { principal, totp, created, seen, expires }, the oldest first
     // The last TOTP step each operator used.  It is lost at a restart, so no code that may have been used before it is taken: that of the step in which this process started,
     // and that of the step after it (totpVerify() takes a code one step early).
     this.steps = new Map();
     this.floor = totpStep(app.now() / 1000) + 1;
   }
 
+  // (require-totp is judged here, at every use, as in session.js: a SIGHUP may have made it stricter.  There is nothing to enrol in this mode, so the session is over)
   live(id) {
     const s = this.map.get(id);
     const now = this.app.now();
-    if (s && now < s.expires && now <= s.seen + this.app.settings['session-idle'] * 1000) return s;
+    const { settings } = this.app;
+    if (s && now < s.expires && now <= s.seen + settings['session-idle'] * 1000 && (s.totp || !needsTotp(settings, GRANTS))) return s;
     this.map.delete(id);
     return null;
   }
 
-  make(principal) {
+  // totp: a code was given at this sign-in
+  make(principal, totp) {
     const now = this.app.now();
     for (const id of this.map.keys()) this.live(id);                                    // (drops those that are over)
     const own = [...this.map].filter(([, s]) => s.principal.id === principal.id);
     if (own.length >= SESSIONS_OF_ONE) this.map.delete(own[0][0]);
     if (this.map.size >= SESSIONS_MAX) this.map.delete(this.map.keys().next().value);
     const value = randomToken(32);
-    const s = { principal, created: now, seen: now, expires: now + this.app.settings['session-max'] * 1000 };
+    const s = { principal, totp, created: now, seen: now, expires: now + this.app.settings['session-max'] * 1000 };
     this.map.set(sessionHash(value).toString('hex'), s);
     return { value, ...s };
   }
@@ -135,7 +138,7 @@ export async function login(ctx) {
     throw new ApiError(403, 'totp-required', 'this operator file was made without TOTP and require-totp asks for it: make a new one (--create-admin)');
   }
   app.lockouts.succeed(doc.id, ctx.ip);
-  const made = app.sessions.make(Object.freeze({ id: doc.id, kind: 'user', name: doc.name }));
+  const made = app.sessions.make(Object.freeze({ id: doc.id, kind: 'user', name: doc.name }), Boolean(doc.totp));
   app.log.info(`auth: ${clean(doc.name)} logged in from ${ctx.ip}`);
   return reply(200, { principal: made.principal, csrf: csrfToken(made.value), expires_at: new Date(made.expires).toISOString() }, { headers: { 'Set-Cookie': cookieHeader(made.value, s['session-max'], secure(app)) } });
 }

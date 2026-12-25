@@ -122,6 +122,7 @@ export async function stream(ctx) {
   const me = { who, abort: () => stop.abort() };
   fleet.streams.add(me);
   res.on('close', me.abort);
+  if (res.closed) me.abort();                                        // (gone already: the event does not come again)
   const { signal } = stop;
   // a client that takes nothing for exportStallMs is cut off: its answers must not pile up here
   const put = async (event, data) => {
