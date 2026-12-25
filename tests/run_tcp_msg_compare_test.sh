@@ -1,5 +1,5 @@
 #!/bin/sh
-# run_tcp_msg_compare_test.sh - about two thousand messages over TCP: each has the same answer alone and in company, however the octets arrive (tests/tcp_msg_compare.pl says what is sent and
+# run_tcp_msg_compare_test.sh - about 1,500 messages over TCP: each has the same answer alone and in company, however the octets arrive (tests/tcp_msg_compare.pl says what is sent and
 # how to compare two builds of the server with it).  And the same answer over TLS, but for what is different on purpose.
 . "$(dirname "$0")/lib_proc.sh"
 cd "$(dirname "$0")/.." || exit 1

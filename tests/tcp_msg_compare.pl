@@ -1,6 +1,6 @@
 #!/usr/bin/env perl
 # ==============================================================================
-# tcp_msg_compare.pl - what the server says to about two thousand messages over TCP, whatever way they arrive, and whatever binary answers
+# tcp_msg_compare.pl - what the server says to about 1,500 messages over TCP, whatever way they arrive, and whatever binary answers
 #
 #   perl tests/tcp_msg_compare.pl [--new BIN] [--old BIN] [--tls KARIDNS-TLS] [--karictl BIN] [--port N] [--seed N] [--random N] [--keep]
 #
