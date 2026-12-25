@@ -762,6 +762,16 @@ if command -v dnssec-dsfromkey >/dev/null 2>&1; then
     cmp -s b2 o2 && pass "dsfromkey -A equals dnssec-dsfromkey -A -f" || { fail "dsfromkey -A differs from BIND"; cat b2 o2; }
 fi
 
+# what is written to standard output is there, or the status is 1: a file that may not grow (as a full file system), with an output shorter and longer than the buffers
+{ printf '$TTL 300\n@ IN SOA ns1 hm 1 7200 3600 1209600 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\n'; t kd/$ksk.key; } > wsmall.zone
+{ cat wsmall.zone; perl -e 'print "h$_ IN A 192.0.2.3\n" for 1..1500'; } > wlarge.zone
+for w in "sign -z -q -o example.com -f - wsmall.zone kd/$ksk" "sign -z -q -o example.com -f - wlarge.zone kd/$ksk" "sign --help" "--help"; do
+    "$SZ" $w > w.whole 2>/dev/null; wrc=$?
+    (trap '' XFSZ; ulimit -f 1; "$SZ" $w > w.cut 2>w.err); rc=$?
+    if [ $wrc = 0 ] && [ $rc = 1 ] && grep -q 'standard output: write error' w.err; then pass "standard output that cannot be written, status 1 ($(wc -c < w.whole | tr -d ' ') octets: ${w%% -z*})"
+    else fail "standard output cut at $(wc -c < w.cut | tr -d ' ') of $(wc -c < w.whole | tr -d ' ') octets: status $rc ($w)"; fi
+done
+
 # JSON stays valid UTF-8 (RFC 8259 8.1): a byte that is none is U+FFFD, a name in UTF-8 stays as it is
 z=$(printf 'caf\351.test'); u=$(printf 'caf\303\251.test')
 run j1 "$SZ" keygen -a 13 --json --dir kd "$z"

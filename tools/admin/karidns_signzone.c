@@ -1138,7 +1138,7 @@ static int cmd_keygen(int argc, char **argv) {
     free(text);
     dns_dnssec_key_free(&k);
     free(zone);
-    return fflush(stdout) == 0 ? 0 : 1;
+    return 0;
 }
 
 /* ------------------------------------------------------------------------------------------------------------- */
@@ -1238,7 +1238,7 @@ static int cmd_key_import(int argc, char **argv) {
     OPENSSL_cleanse(out, ol);
     free(text); free(out); free(dropped);
     dns_dnssec_key_free(&k);
-    return fflush(stdout) == 0 ? 0 : 1;
+    return 0;
 }
 
 static int cmd_key_export(int argc, char **argv) {
@@ -1286,7 +1286,7 @@ static int cmd_key_export(int argc, char **argv) {
     free(text);
     free(zone);
     dns_dnssec_key_free(&k);
-    return fflush(stdout) == 0 ? 0 : 1;
+    return 0;
 }
 
 /* ------------------------------------------------------------------------------------------------------------- */
@@ -1424,7 +1424,7 @@ static int cmd_dsfromkey(int argc, char **argv) {
         free(kp);
         free(zone);
     }
-    return fflush(stdout) == 0 ? 0 : 1;
+    return 0;
 }
 
 /* ------------------------------------------------------------------------------------------------------------- */
@@ -2094,7 +2094,7 @@ static int cmd_key_dnskey(int argc, char **argv) {
     /* the key text comes from the database (cryptokeys.content): it is read in capability mode, with no descriptor but stdout and stderr (write only) */
     const int wr[2] = { 1, 2 };
     keys_buf_each(b, n, keyrec_dnskey, (void *)enter_sandbox(NULL, 0, wr, 2, -1, -1, -1));
-    return fflush(stdout) == 0 ? 0 : 1;
+    return 0;
 }
 
 /* the DS directory (-d): where dsset-<zone> / keyset-<zone> are written and the dsset-<child> files of -g are read */
@@ -2930,7 +2930,7 @@ static int cmd_sign(int argc, char **argv) {
     free(zone);
     free(outdir);
     free(defout);
-    return vfailed ? 1 : (fflush(stdout) == 0 ? 0 : 1);
+    return vfailed ? 1 : 0;
 }
 
 static int cmd_verify(int argc, char **argv) {
@@ -2998,7 +2998,7 @@ static int cmd_verify(int argc, char **argv) {
     zone_arena_destroy(&arena);
     free(text);
     free(zone);
-    return r == 0 ? (fflush(stdout) == 0 ? 0 : 1) : 1;
+    return r == 0 ? 0 : 1;
 }
 
 /* A test of the sandbox: after entering it, opening a file by path must fail (ECAPMODE); prints what happened.  Exit 0 only when the sandbox holds. */
@@ -3027,8 +3027,7 @@ static void fill_std_fds(void) {
     }
 }
 
-int main(int argc, char **argv) {
-    fill_std_fds();
+static int run_command(int argc, char **argv) {
     /* the zone is read as dnssec-signzone and dnssec-verify read it: BIND's check of the NSEC3 owner is a check-names rule of named and
      * named-checkzone (master.c DNS_MASTER_CHECKNAMES), which these tools do not turn on (measured: dnssec-verify 9.20.31 takes such an owner) */
     zrows_nsec3_owner_check = false;
@@ -3049,4 +3048,16 @@ int main(int argc, char **argv) {
         usage_error("key needs import, export or dnskey");
     }
     usage_error("unknown command \"%s\"", cmd);
+}
+
+int main(int argc, char **argv) {
+    fill_std_fds();
+    int rc = run_command(argc, argv);
+    /* What a command wrote to standard output has to be there.  fflush() alone does not say it: a long output is written while it is printed, and when such a write failed the
+     * buffer is empty and fflush() succeeds; the error stays in ferror() */
+    if (fflush(stdout) != 0 || ferror(stdout)) {
+        fprintf(stderr, "%s: fatal: standard output: write error\n", g_prog);
+        if (rc == 0) rc = 1;
+    }
+    return rc;
 }
