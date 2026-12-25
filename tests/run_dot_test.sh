@@ -334,6 +334,7 @@ dot_ok; dot_ok; dot_ok; ask 127.0.0.1 "$P" +tcp >/dev/null
 [ "$(($(proto dot) - d0))" = 3 ] && [ "$(($(proto tcp) - t0))" = 1 ] && [ "$(stat_of queries)" = "$(proto dot)" ] && pass "karictl stats: queries over TLS and over TCP are told apart" \
     || fail "karictl stats: dot $d0 -> $(proto dot), tcp $t0 -> $(proto tcp)"
 ctl stats -f json 2>/dev/null | grep -q "\"queries\":{\"udp\":[0-9]*,\"tcp\":[0-9]*,\"dot\":$(proto dot)}" && pass "... in the JSON form too" || fail "karictl stats -f json: $(ctl stats -f json | grep -o '"queries":{[^}]*}' | head -1)"
+[ "$(ctl stats 2>/dev/null | sed -n 's/^karidns_transfers_out_total{proto="tls",result="rejected"} //p')" -ge 1 ] 2>/dev/null && pass "karictl stats counts the refused transfer over TLS" || fail "karidns_transfers_out_total: $(ctl stats | grep '^karidns_transfers_out_total')"
 ctl stats 2>/dev/null | grep -q '^karidns_tls_handshakes_total [1-9]' && pass "karictl stats has it" || fail "karictl stats"
 ctl stats -f json 2>/dev/null | grep -q '"tls":{"enabled":1,' && pass "karictl stats -f json has it" || fail "karictl stats -f json"
 

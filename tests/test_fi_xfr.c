@@ -75,6 +75,20 @@ size_t resolve_ip_port_to_sockaddr(const char *ip, int port, struct sockaddr_sto
     (void)ip; (void)port; (void)out; return 0;
 }
 
+/* What the client got: messages, and the RCODE of the first one */
+static int g_sent_n;
+static uint8_t g_sent_rcode;
+/* One transfer request: it counts once, as rejected exactly when the one message sent is an error answer, whose RCODE is the value returned.  Returns that RCODE */
+static uint8_t fi_transfer(uint8_t *req, size_t len, const char *zone, zone_db_entry_t *entry, const struct sockaddr_storage *ca) {
+    const uint64_t rejected = atomic_load(&g_xfr_out_total[0][XFR_OUT_REJECTED]), other = atomic_load(&g_xfr_out_total[0][XFR_OUT_DONE]) + atomic_load(&g_xfr_out_total[0][XFR_OUT_ABORTED]);
+    g_sent_n = 0;
+    const uint8_t rc = send_axfr_response(&(xfr_out_t){ XFR_OVER_TCP, 1 }, zone, req, (uint16_t)len, NULL, entry, NULL, 0, ca, ca ? sizeof(struct sockaddr_in) : 0, NULL, false);
+    assert(atomic_load(&g_xfr_out_total[0][XFR_OUT_REJECTED]) - rejected == (rc != 0));
+    assert(atomic_load(&g_xfr_out_total[0][XFR_OUT_DONE]) + atomic_load(&g_xfr_out_total[0][XFR_OUT_ABORTED]) - other == (rc == 0));
+    if (rc != 0) assert(g_sent_n == 1 && g_sent_rcode == rc);
+    return rc;
+}
+
 static void test_fi_xfr_parsing(void) {
     uint8_t pkt[512];
     memset(pkt, 0, sizeof(pkt));
@@ -147,18 +161,22 @@ static void test_fi_axfr_send_and_recv(void) {
     req[qoff++] = 0; req[qoff++] = 1;
 
     FI_SWEEP_KIND(FI_SEND, {
-        send_axfr_response(1, "fixfr.example.", req, qoff, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
+        send_axfr_response(&(xfr_out_t){ XFR_OVER_TCP, 1 }, "fixfr.example.", req, qoff, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
     });
 
     FI_SWEEP_KIND(FI_WRITE, {
-        send_axfr_response(1, "fixfr.example.", req, qoff, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
+        send_axfr_response(&(xfr_out_t){ XFR_OVER_TCP, 1 }, "fixfr.example.", req, qoff, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
     });
 
-    /* every allocation of the transfer fails in turn: the first one (the message buffer) is answered REFUSED + EDE 0 without a text (as the TCP dispatch
+    /* every allocation of the transfer fails in turn: the first one (the message buffer) is answered SERVFAIL + EDE 0 without a text (as the TCP dispatch
      * answers its own want of memory), the others end the transfer; nothing leaks or crashes */
+    int servfail = 0;
     FI_SWEEP({
-        send_axfr_response(1, "fixfr.example.", req, qoff, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
+        const uint8_t rc = fi_transfer(req, qoff, "fixfr.example.", &entry, NULL);
+        assert(rc == 0 || rc == 2);
+        servfail += rc == 2;
     });
+    assert(servfail == 1);
 
     pthread_mutex_destroy(&entry.writer_lock);
     pthread_mutex_destroy(&entry.ixfr_history.lock);
@@ -242,7 +260,7 @@ static void test_fi_axfr_install_failure_keeps_state(void) {
 }
 
 /* R11: every allocation of the start section of an Extended AXFR (version 3) fails in turn: the copies of the configuration (the settings text,
- * the tag definitions the zone's RRs use), the extended attributes, the message buffer.  The transfer is ended or refused, nothing leaks, and the
+ * the tag definitions the zone's RRs use), the extended attributes, the message buffer.  The request is answered SERVFAIL or the transfer ended, nothing leaks, and the
  * version's pin is given back every time. */
 static void test_fi_axfr_start_section_copies(void) {
     server_config_t *cfg = calloc(1, sizeof(*cfg));
@@ -290,14 +308,18 @@ static void test_fi_axfr_start_section_copies(void) {
     ((struct sockaddr_in *)&ca)->sin_family = AF_INET;
     inet_pton(AF_INET, "192.0.2.5", &((struct sockaddr_in *)&ca)->sin_addr);
 
+    int servfail = 0;                    /* the message buffer, and each copy of the start section: nothing was sent yet, so the client is told */
     FI_SWEEP({
-        send_axfr_response(1, "fiv3.example.", req, (uint16_t)q, NULL, &entry, NULL, 0, &ca, sizeof(struct sockaddr_in), NULL, false);
+        const uint8_t rc = fi_transfer(req, q, "fiv3.example.", &entry, &ca);
+        assert(rc == 0 || rc == 2);
+        servfail += rc == 2;
         assert(atomic_load(&arena.ver.xfr_refs) == 0);
     });
+    assert(servfail >= 4);
     /* version 2: the configuration's trusted resolvers are copied instead (version 3 carries them in the settings) */
     req[q - 5] = 2;
     FI_SWEEP({
-        send_axfr_response(1, "fiv3.example.", req, (uint16_t)q, NULL, &entry, NULL, 0, &ca, sizeof(struct sockaddr_in), NULL, false);
+        send_axfr_response(&(xfr_out_t){ XFR_OVER_TCP, 1 }, "fiv3.example.", req, (uint16_t)q, NULL, &entry, NULL, 0, &ca, sizeof(struct sockaddr_in), NULL, false);
         assert(atomic_load(&arena.ver.xfr_refs) == 0);
     });
 
@@ -330,6 +352,7 @@ int broker_connect_opts(int family, int type, struct sockaddr *addr, size_t addr
 
 /* send_tcp_dns_message(): goes through mock_tcp_send() above (length prefix, then message) */
 ssize_t send_tcp_dns_message(int fd, const uint8_t *msg, size_t len) {
+    if (g_sent_n++ == 0) g_sent_rcode = msg[3] & 0x0F;
     uint8_t prefix[2] = {(uint8_t)(len >> 8), (uint8_t)(len & 0xFF)};
     if (mock_tcp_send(fd, prefix, 2) < 0) return -1;
     if (mock_tcp_send(fd, msg, len) < 0) return -1;

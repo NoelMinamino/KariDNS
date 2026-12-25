@@ -4950,7 +4950,8 @@ static int parse_options_xfr_limit(token_ctx_t *ctx, server_config_t *config, co
 uint32_t xfr_cfg_limit(const server_config_t *cfg, int which) {
   switch (which) {
     case XL_TRANSFERS_IN: return cfg && cfg->transfers_in_set ? cfg->transfers_in : XFR_TRANSFERS_IN_DEFAULT;
-    case XL_TRANSFERS_OUT: return cfg && cfg->transfers_out_set ? cfg->transfers_out : XFR_TRANSFERS_OUT_DEFAULT;
+    /* 0 is no limit, as in BIND 9.20 (lib/isc/quota.c: `max != 0 && used >= max`); transfers-in and transfers-per-ns 0 mean none, there as here (lib/dns/zone.c zmgr_start_xfrin_ifquota()) */
+    case XL_TRANSFERS_OUT: return !cfg || !cfg->transfers_out_set ? XFR_TRANSFERS_OUT_DEFAULT : cfg->transfers_out ? cfg->transfers_out : UINT32_MAX;
     case XL_TRANSFERS_PER_NS: return cfg && cfg->transfers_per_ns_set ? cfg->transfers_per_ns : XFR_TRANSFERS_PER_NS_DEFAULT;
     case XL_SERIAL_QUERY_RATE: return xfr_rate_clamp(cfg && cfg->serial_query_rate_set ? cfg->serial_query_rate : XFR_RATE_DEFAULT);
     case XL_NOTIFY_RATE: return xfr_rate_clamp(cfg && cfg->notify_rate_set ? cfg->notify_rate : XFR_RATE_DEFAULT);

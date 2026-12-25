@@ -13,8 +13,10 @@
 #      gone / a secondary, and the stalled transfers still deliver the old data.
 #   C. a secondary that relays a zone: a downstream client is stalled; the primary's zone changes, the secondary transfers the new version in
 #      (the inbound swap is not refused or postponed), and the stalled downstream transfer delivers the old version.
-#   D. 140 transfers stalled at once (transfers-out 200; more than the 128 auxiliary reader slots): karictl status answers within 3 s and
+#   D. 140 transfers stalled at once (transfers-out 0, no limit as in BIND; more than the 128 auxiliary reader slots): karictl status answers within 3 s and
 #      counts them, a reload answers OK.
+#   G. transfers-out 0 and a server that may not have the memory for 140 transfers (ulimit -v): some run, the others are answered SERVFAIL (no thread or no memory), queries and karictl are
+#      answered meanwhile; when the clients have gone nothing is left of them and a transfer works.  Not with a sanitizer (its shadow memory has no bound).
 #   E. (root, a server with the test hooks: ./karidns of `make coverage` or ./karidns-evict, the loader with SQLite3, sqlite3) a database zone: its transfer stalled, `karictl evict` (TEST ONLY) is
 #      refused while the transfer runs; the loader replaces the zone (a new serial in the database, `karictl reload`); the transfer delivers
 #      the old version; after it the zone can be taken out of memory.
@@ -272,10 +274,10 @@ sanitizer_clean p
 sanitizer_clean s
 
 # ---------------------------------------------------------------------------------------------------------------- D
-echo "== D. 140 stalled transfers at once (transfers-out 200): the control channel still answers"
+echo "== D. 140 stalled transfers at once (transfers-out 0: no limit): the control channel still answers"
 PD=$(kari_port 5 $((PA + 5)))
 cat > "$T/d.conf" <<EOF
-options { port $PD; bind-address { 127.0.0.1; }; pid-file "none"; $USER_OPT transfers-out 200; };
+options { port $PD; bind-address { 127.0.0.1; }; pid-file "none"; $USER_OPT transfers-out 0; };
 control-channel { socket "$T/d.sock"; algorithm hmac-sha256; secret "$SECRET"; };
 zone "example.test" { type primary; file "$T/example.test.zone"; allow-transfer { 127.0.0.1; }; notify no; };
 EOF
@@ -295,6 +297,48 @@ wait "$MANY" 2>/dev/null
 i=0; while [ "$(status_num d "xfers running")" != "0" ] && kari_poll i 200; do sleep 0.1; i=$((i + 1)); done
 [ "$(status_num d "xfers running")" = "0" ] && pass "the clients gone, the transfers end" || fail "xfers running: $(status_num d "xfers running")"
 sanitizer_clean d
+
+# ---------------------------------------------------------------------------------------------------------------- G
+echo "== G. transfers-out 0 and not enough memory for all: SERVFAIL for the rest, everything else goes on"
+# the largest address space (KB) among the processes of the server: the Backend's
+vsz_max() { ps -ax -o pid= -o ppid= -o vsz= | awk -v r="$1" '{ p[$1] = $2; v[$1] = $3 } END { for (i in p) { j = i; while (j > 1 && j != r) j = p[j]; if (j == r && v[i] > m) m = v[i] } print m + 0 }'; }
+VD=$(vsz_max "$PID_d")
+if [ "$VD" -gt 67108864 ]; then
+    echo "  (part G is left out: a sanitizer build, $VD KB of address space)"
+else
+    PG=$(kari_port 8 $((PA + 8)))
+    sed "s/port $PD;/port $PG;/; s#$T/d.sock#$T/g.sock#" "$T/d.conf" > "$T/g.conf"; chmod 644 "$T/g.conf"
+    kari_kill_tree "$PID_d"
+    # started without a limit it needs VG KB; then it gets a little more than that, less and less until the memory does not do for 140 transfers.  Counted by the server (the log is limited to 50 lines a second)
+    start g "$T/g.conf" "$PG"; VG=$(vsz_max "$PID_g"); kari_kill_tree "$PID_g"
+    rejected() { ctl g stats | sed -n 's/^karidns_transfers_out_total{proto="tcp",result="rejected"} //p'; }
+    for MORE in 65536 32768 16384 8192 4096; do
+        ulimit -S -v $((VG + MORE))
+        start g "$T/g.conf" "$PG"
+        ulimit -S -v unlimited
+        rm -f "$T/g.ready" "$T/go.g"
+        $CLIENT --port "$PG" --zone example.test --count 140 --ready "$T/g.ready" --go "$T/go.g" > "$T/g.res" 2> "$T/g.err" &
+        GC=$!; CPIDS="$CPIDS $GC"
+        i=0; while [ ! -s "$T/g.ready" ] && kari_poll i 200; do sleep 0.05; i=$((i + 1)); done
+        GR=0; GD=0; i=0
+        while [ $((GR + GD)) -lt 140 ] && kari_poll i 200; do sleep 0.1; GR=$(status_num g "xfers running"); GD=$(rejected); GR=${GR:-0}; GD=${GD:-0}; i=$((i + 1)); done
+        [ "$GD" -ge 20 ] && break
+        : > "$T/go.g"; wait "$GC" 2>/dev/null; kari_kill_tree "$PID_g"
+    done
+    [ "$GR" -gt 0 ] && [ "$GD" -ge 20 ] && [ $((GR + GD)) -eq 140 ] && pass "140 requests, $MORE KB to spare: $GR transfers run, $GD were rejected (karidns_transfers_out_total)" \
+        || fail "140 requests, $MORE KB to spare: $GR run, $GD rejected ($(cat "$T/g.err"); $(tail -3 "$T/g.log"))"
+    sleep 1                              # (a new second: the limit on the log lines)
+    G=$($CLIENT --port "$PG" --zone example.test --edns)
+    case "$G" in *"RCODE=2 EDE=0"*) pass "one more is answered SERVFAIL with EDE 0" ;; *) fail "one more: $G" ;; esac
+    kari_wait_log "$T/g.log" "AXFR request denied: \(cannot start a thread for the transfer\|out of memory\)\|AXFR aborted: .*(SERVFAIL)" 20 && pass "the log says why" || fail "no reason in the log: $(grep AXFR "$T/g.log" | tail -3)"
+    [ "$(serial_of "$PG" example.test)" != "" ] && pass "queries are answered meanwhile" || fail "no answer to a query"
+    : > "$T/go.g"
+    wait "$GC" 2>/dev/null
+    wait_xfers g 0 && pass "the clients gone, nothing is left of the transfers" || fail "xfers running: $(status_num g "xfers running")"
+    G=$($CLIENT --port "$PG" --zone example.test --rcvbuf 262144)
+    case "$G" in *"RCODE=0"*) pass "a transfer works again ($G)" ;; *) fail "a transfer afterwards: $G" ;; esac
+    grep -qE "Backend process .*(signal|terminated)|crash" "$T/g.log" && fail "the Backend ended: $(grep -E 'Backend process' "$T/g.log" | head -2)" || pass "the Backend is the same process"
+fi
 
 # ---------------------------------------------------------------------------------------------------------------- E, F
 # (database zones: root, a server with the test hooks -- ./karidns of `make coverage` or ./karidns-evict --, the loader with SQLite3, sqlite3.  A part

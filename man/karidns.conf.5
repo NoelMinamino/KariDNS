@@ -3482,17 +3482,17 @@ EDE 0, and does not start a refresh of a secondary. An UPDATE whose zone section
 is not an SOA stays a FORMERR (RFC 2136 \[u00A7]3.1.1).
 .PP
 \fBRefusals of a transfer for a reason of the server.\fR A transfer request that
-the client may make but that the server cannot serve now is REFUSED with AA=0
-and Extended DNS Error 0 (Other, RFC 8914 \[u00A7]4.1), not 18 (Prohibited,
-which is for the ACL and TSIG refusals): over \fBtransfers\-out\fR the EDE has
-the text "Too many zone transfers in progress"; when the transfer cannot be
-started (no thread, no memory) the EDE has no text, so that the answer looks
-like any other refusal and tells the client nothing about the server's
-state. The reason is in the log of category \fBxfer\-out\fR (\fBAXFR request
-denied: quota reached (transfers\-out N)\fR, \fB... cannot start a thread for
-the transfer\fR, \fB... out of memory\fR). With \fBsend\-extended\-errors no;\fR
-none of the answers to a transfer request (the refusals, FORMERR, SERVFAIL Not
-Ready, over TCP and UDP) carries an EDE.
+the client may make but that the server cannot serve now is answered SERVFAIL,
+as by BIND (0.7.x: REFUSED), with AA=0 and Extended DNS Error 0 (Other, RFC 8914
+\[u00A7]4.1), not 18 (Prohibited, which is for the ACL and TSIG refusals): over
+\fBtransfers\-out\fR the EDE has the text "Too many zone transfers in progress";
+when the transfer cannot be started (no thread, no memory) the EDE has no text:
+the client is told nothing more about the server's state. The reason is in the
+log of category \fBxfer\-out\fR (\fBAXFR request denied: quota reached
+(transfers\-out N)\fR, \fB... cannot start a thread for the transfer\fR,
+\fB... out of memory\fR). With \fBsend\-extended\-errors no;\fR none of the
+answers to a transfer request (the refusals, FORMERR, SERVFAIL Not Ready, over
+TCP and UDP) carries an EDE.
 .PP
 \fBThe question section of a FORMERR.\fR A FORMERR (of a query, a transfer
 request, a NOTIFY or an UPDATE) repeats the question section as BIND 9.20 does
@@ -4202,12 +4202,19 @@ hook, like BIND's \fBnamed \-T transferinsecs\fR.)
 \fIDefault:\fR \fB10\fR, \fB10\fR, \fB2\fR
 .br
 \fIMeaning:\fR Concurrent inbound transfers, concurrent outbound transfers (a
-request over the limit is REFUSED with EDE 0 (Other) "Too many zone transfers in
-progress": a reason of the server, not EDE 18 Prohibited), inbound transfers
-from one primary address. A refresh over a limit waits for a later tick. \fB0\fR
-is accepted (no inbound transfer / every outbound one
-refused). \fBtransfers\-out\fR replaces the former fixed limit of 4 transfers of
-one zone. Each running outbound transfer is a thread and a TCP connection of its
+request over the limit is answered SERVFAIL, as by BIND, with EDE 0 (Other) "Too
+many zone transfers in progress"), inbound transfers from one primary address. A
+refresh over a limit waits for a later tick. \fBtransfers\-in 0\fR and
+\fBtransfers\-per\-ns 0\fR mean that no zone is transferred in;
+\fB\fBtransfers\-out 0\fB means no limit\fR (all as in BIND; 0.7.x refused every
+transfer with it: to forbid transfers write \fBallow\-transfer { none;
+};\fR). Without a limit the server itself is the bound: over TCP each transfer
+has one of the 1000 TCP connections there may be, so clients that do not read
+can take all of them from the other TCP clients until
+\fBmax\-transfer\-idle\-out\fR (60 minutes) ends them; and each takes a thread,
+a message buffer of 64 KB and holds the version of the zone it sends. A transfer
+for which there is no thread or memory is answered SERVFAIL (EDE 0), the server
+goes on. Each running outbound transfer is a thread and a TCP connection of its
 own; it holds no reader slot of the server while it waits for its client, so
 \fBtransfers\-out\fR may be raised above 128. \fBRaise the primary's
 \fBtransfers\-out\fB together with the secondaries' \fBtransfers\-in\fB /
@@ -8695,13 +8702,14 @@ ask for an address \fBand\fR a key write \fB{ !{ !192.0.2.0/24; any; }; key "k";
 key" / "address or key" combination: see Address match lists. The outbound
 transfers that run at the same time are bounded by \fBtransfers\-out\fR
 (server-wide, default 10; see Transfer and NOTIFY options); there is no per-zone
-limit. The first message of an answer carries an OPT when the request had one
-(RFC 5936 \[u00A7]2.2.5). An IXFR request needs the client's SOA in the
-Authority section (RFC 1995 \[u00A7]3), otherwise it gets FORMERR; a client
-whose serial is the same as or newer than the zone's (RFC 1982 comparison) gets
-the current SOA only (RFC 1995 \[u00A7]2), also over UDP. A transfer request for
-a zone that has no data yet (a secondary before its first transfer) gets
-SERVFAIL with EDE 14 (Not Ready).
+limit. Every message of an answer carries an OPT when the request had one (RFC
+9103 \[u00A7]6.3.4; as BIND); what the options say about the transfer (EXPIRE,
+Extended DNS Errors, the KariDNS extension) is in the first message. An IXFR
+request needs the client's SOA in the Authority section (RFC 1995 \[u00A7]3),
+otherwise it gets FORMERR; a client whose serial is the same as or newer than
+the zone's (RFC 1982 comparison) gets the current SOA only (RFC 1995 \[u00A7]2),
+also over UDP. A transfer request for a zone that has no data yet (a secondary
+before its first transfer) gets SERVFAIL with EDE 14 (Not Ready).
 .TP 8
 \fBalso\-notify [ port <n> ] { <addr> [port <n>] [key <name>]; <list>; ... };\fR
 \fIApplies to:\fR master

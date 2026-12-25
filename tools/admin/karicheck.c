@@ -1352,8 +1352,7 @@ static void kc_xfr_notes(const server_config_t *cfg) {
                         "zone has changed or a secondary has transferred it)\n", (unsigned)cfg->startup_notify_rate);
     if (cfg->transfers_in_set && cfg->transfers_in == 0)
         dns_diag(DIAG_WARNING, DC_CONF_TRANSFERS_IN_ZERO, NULL, 0, "options: transfers-in 0: no zone is transferred in\n");
-    if (cfg->transfers_out_set && cfg->transfers_out == 0)
-        dns_diag(DIAG_WARNING, DC_CONF_TRANSFERS_OUT_ZERO, NULL, 0, "options: transfers-out 0: every zone transfer request is refused\n");
+
     if (cfg->transfers_per_ns_set && cfg->transfers_per_ns == 0)
         dns_diag(DIAG_WARNING, DC_CONF_TRANSFERS_PER_NS_ZERO, NULL, 0, "options: transfers-per-ns 0: no zone is transferred in\n");
     if (cfg->xfr_source_count > 0) {

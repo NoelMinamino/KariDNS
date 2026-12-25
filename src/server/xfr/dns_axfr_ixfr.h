@@ -105,6 +105,11 @@ void xfr_log_denied(const char *client_ip, int client_port, const char *zone, ui
  * the transfer itself follows over TCP and is logged by the transfer thread). */
 void xfr_log_udp_ixfr(const char *client_ip, int client_port, const char *zone, uint32_t client_serial, uint32_t serial, bool up_to_date, bool from_summary);
 void xfr_counter_release(_Atomic int *c);
+/* What became of the requests for a transfer that came over TCP ([0]) and over TLS ([1]), since the start (BIND: XfrReqDone, XfrRej).  DONE: the client got the zone, the differences or the one SOA
+ * that says it is up to date; REJECTED: an error answer, whatever the reason; ABORTED: cut short.  A transfer over TLS counts under the transport of its connection. */
+enum { XFR_OUT_DONE = 0, XFR_OUT_REJECTED, XFR_OUT_ABORTED, XFR_OUT_RESULTS };
+extern _Atomic uint64_t g_xfr_out_total[2][XFR_OUT_RESULTS];
+void xfr_out_count(uint8_t transport, int result);      /* transport: XFR_OVER_TCP, XFR_OVER_TLS */
 extern _Atomic int g_xfr_in_active;    /* inbound transfers in progress (the threads of the secondary side) */
 extern _Atomic int g_xfr_out_active;   /* outbound AXFR / IXFR in progress */
 /* serial-query-rate / notify-rate: at most `rate` operations in a wall-clock second (BIND setrl() spaces them evenly; the control thread
@@ -119,8 +124,14 @@ uint32_t xfr_read_budget(time_t now, time_t deadline, uint32_t idle_secs, bool *
 /* The serial-behind test of a refresh (RFC 1982): the primary is behind when its serial is older than ours */
 bool xfr_serial_behind(uint32_t ours, uint32_t theirs);
 
+/* Where an outbound transfer goes */
 typedef struct {
-  int client_fd;
+  uint8_t transport;        /* XFR_OVER_TCP */
+  int fd;                   /* the client's connection; the transfer thread closes it */
+} xfr_out_t;
+
+typedef struct {
+  xfr_out_t out;
   char client_ip[INET6_ADDRSTRLEN];
   int client_port;
   struct sockaddr_storage client_addr;
@@ -200,12 +211,39 @@ uint8_t xfr_ext_learn(bool answered_extended, uint8_t answered_version); /* the 
 void *axfr_bg_thread_func(void *arg);
 
 /* the RCODE of the answer it sent (0 for a stream, also one that was cut short), for the response log (review of 2026-12-11) */
-uint8_t send_axfr_response(int client_fd, const char *qname __attribute__((unused)), uint8_t *req,
+uint8_t send_axfr_response(const xfr_out_t *out, const char *qname __attribute__((unused)), uint8_t *req,
                         uint16_t req_len, tsig_key_t *tsig_key, zone_db_entry_t *entry,
                         uint8_t *req_mac, size_t req_mac_len,
                         const struct sockaddr_storage *client_addr, socklen_t client_len,
                         const struct sockaddr_storage *server_addr, bool has_server_addr);
 
 void *axfr_worker_thread(void *arg);
+
+/* A transfer that has passed every check of msg_serve(): what its thread needs.  Everything is copied or held by xfr_out_start(). */
+typedef struct {
+  xfr_out_t out;
+  int kq;                                      /* the kqueue that watches out.fd (EVFILT_READ, EVFILT_TIMER): both events go before the thread starts */
+  const msg_peer_t *peer;
+  int client_port;
+  const char *qname;
+  uint16_t qclass, qtype;
+  bool has_edns, dnssec_ok, send_ede;
+  const uint8_t *msg;
+  uint16_t msg_len;
+  const tsig_key_t *key;                       /* NULL: not signed */
+  const uint8_t *req_mac;
+  size_t req_mac_len;
+  zone_db_entry_t *entry;                      /* the zone, or NULL and one of the next two (axfr_worker_args_t) */
+  zdir_elem_t *elem;
+  const char *store_zone;
+  zone_db_entry_t *(*await)(zdir_elem_t *elem, const char *view_name);
+  zone_db_entry_t *(*await_zone)(const char *zone, const char *view_name);
+  const char *view_name, *acl_view;
+  bool recheck_acl;
+  uint32_t limit, idle_out_secs, time_out_secs;     /* transfers-out, max-transfer-idle-out, max-transfer-time-out */
+  zone_db_snapshot_t *snap;
+} xfr_out_req_t;
+/* Takes a place of transfers-out and starts the thread, which then owns out.  0, or why not: XD_QUOTA, XD_NO_MEMORY, XD_NO_THREAD; nothing is held then, and out is still the caller's. */
+int xfr_out_start(const xfr_out_req_t *r);
 
 #endif /* DNS_AXFR_IXFR_H */

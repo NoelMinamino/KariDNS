@@ -447,7 +447,7 @@ Severity is the usual one of the code; a check whose severity the configuration 
 | `conf.xfr-source.list` | info | the transfer and NOTIFY source addresses |
 | `conf.startup-notify-rate` | note | startup-notify-rate is accepted but has no effect |
 | `conf.transfers-in-zero` | warning | transfers-in 0: no zone is transferred in |
-| `conf.transfers-out-zero` | warning | transfers-out 0: every zone transfer request is refused |
+| `conf.transfers-out-zero` | warning | transfers-out 0 refused every zone transfer (0.8: it is no limit, as in BIND) (retired: no longer printed) |
 | `conf.transfers-per-ns-zero` | warning | transfers-per-ns 0: no zone is transferred in |
 | `conf.view.servers-override` | note | a view with its own server statements does not use the top-level ones |
 | `conf.zone.secondary-options-on-primary` | note | refresh and inbound-transfer options have no effect in a primary zone |

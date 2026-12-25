@@ -566,33 +566,42 @@ outside every zone, FORMERR, NOTIMP, ...) belong to no zone: they are in
 \fBkaridns_unzoned_responses_total{rcode}\fR, and
 \fBkaridns_responses_total{rcode}\fR is the zones' responses plus
 those. \fBkaridns_queries_total{proto}\fR counts the queries answered for a
-zone. \fBstats <zone> [view]\fR prints one zone (the same as \fBobservatory
-<zone>\fR, without the other zones). Without a zone name every zone is listed,
-fetched in pages of 2000 (the server never builds one reply with all zones) in
-the order of its zone tables (the order of the names' hashes, not alphabetical;
-a zone added or removed while the listing runs may or may not be
-seen). \fB\-\-zones PATTERN\fR lists only the zones whose name matches the glob
-(\fB*\fR, \fB?\fR, \fB[a\-z]\fR, at most four \fB*\fR; case-insensitive;
-\fBexample.*\fR matches \fBexample.test.\fR), \fB\-\-limit N\fR stops after N
-zones and, if there are more, ends the output with \fB# more zones: karictl
-stats \-\-after <cursor>\fR (JSON: \fB"more":true,"after":"<cursor>"\fR), and
-\fB\-\-after CURSOR\fR continues there. A cursor is a position in the server's
-zone tables, so a page costs the server the page, not the number of zones (at
-most 65536 table slots are looked at for one page; a glob that matches little
-gives short pages that karictl asks for one after the other). A cursor from
-before a reload that rebuilt the tables is refused (\fBcursor is stale\fR, exit
-3); a text listing that meets this while it runs starts again (up to three
-times), a JSON listing, which is written as it comes, stops with the error. The
-totals of the zones' counters in the server part (queries by transport, NODATA,
-EDNS, NOTIFY, transfers) are summed with one walk of all zones per command (see
-the release notes for the time at 1,000,000 zones). Values with white space are
-refused (write a space in a name as \fB\e032\fR). The text format is valid
-exposition format whatever the number of zones: karictl collects the zones first
-(184 bytes and the zone name, about 25 bytes, per zone: about 210 MB for
-1,000,000 zones; use \fB\-\-zones\fR and \fB\-\-limit\fR to bound it) and writes
-every metric family once, in one piece, with \fB# HELP\fR and \fB# TYPE\fR
-once. \fB\-f json\fR is written as the pages come and keeps nothing. The command
-needs the read permission of a restricted control key, like \fBobservatory\fR.
+zone. \fBkaridns_transfers_out_total{proto,result}\fR (0.8; in JSON
+\fBtransfers_out\fR \fB{"tcp":{"done":N,"rejected":N,"aborted":N}}\fR) counts
+the requests of others for an AXFR or IXFR, for the whole server: \fBdone\fR
+(the zone, the differences, or the one SOA that says that the client is up to
+date), \fBrejected\fR (an error answer, whatever the reason:
+\fBallow\-transfer\fR, TSIG, \fBtransfers\-out\fR, a malformed request, a zone
+that is not here or has no data) and \fBaborted\fR (cut short: the client went
+away or a time limit ended it). An IXFR over UDP is not among
+them. \fBproto="tls"\fR is there with a DNS-over-TLS listener. \fBstats <zone>
+[view]\fR prints one zone (the same as \fBobservatory <zone>\fR, without the
+other zones). Without a zone name every zone is listed, fetched in pages of 2000
+(the server never builds one reply with all zones) in the order of its zone
+tables (the order of the names' hashes, not alphabetical; a zone added or
+removed while the listing runs may or may not be seen). \fB\-\-zones PATTERN\fR
+lists only the zones whose name matches the glob (\fB*\fR, \fB?\fR,
+\fB[a\-z]\fR, at most four \fB*\fR; case-insensitive; \fBexample.*\fR matches
+\fBexample.test.\fR), \fB\-\-limit N\fR stops after N zones and, if there are
+more, ends the output with \fB# more zones: karictl stats \-\-after <cursor>\fR
+(JSON: \fB"more":true,"after":"<cursor>"\fR), and \fB\-\-after CURSOR\fR
+continues there. A cursor is a position in the server's zone tables, so a page
+costs the server the page, not the number of zones (at most 65536 table slots
+are looked at for one page; a glob that matches little gives short pages that
+karictl asks for one after the other). A cursor from before a reload that
+rebuilt the tables is refused (\fBcursor is stale\fR, exit 3); a text listing
+that meets this while it runs starts again (up to three times), a JSON listing,
+which is written as it comes, stops with the error. The totals of the zones'
+counters in the server part (queries by transport, NODATA, EDNS, NOTIFY,
+transfers) are summed with one walk of all zones per command (see the release
+notes for the time at 1,000,000 zones). Values with white space are refused
+(write a space in a name as \fB\e032\fR). The text format is valid exposition
+format whatever the number of zones: karictl collects the zones first (184 bytes
+and the zone name, about 25 bytes, per zone: about 210 MB for 1,000,000 zones;
+use \fB\-\-zones\fR and \fB\-\-limit\fR to bound it) and writes every metric
+family once, in one piece, with \fB# HELP\fR and \fB# TYPE\fR once. \fB\-f
+json\fR is written as the pages come and keeps nothing. The command needs the
+read permission of a restricted control key, like \fBobservatory\fR.
 .RS 8
 .PP
 .RS 2

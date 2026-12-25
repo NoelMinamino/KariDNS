@@ -352,106 +352,22 @@ static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t
       xfr_opts_effective(cfg, zcfg, entry ? zone_vname(entry) : (xfr_zr.hview ? xfr_zr.hview : xfr_view->name), &out_eff);
       const bool out_send_ede = cfg ? cfg->send_extended_errors : false;   /* (read before the release, like the other values) */
       release_config_snapshot(cfg);
-      if (!xfr_counter_acquire(&g_xfr_out_active, out_limit)) {
-        allowed = false; /* "Zone transfer requests in excess of the limit are refused" (ARM transfers-out) */
-        xfr_deny = XD_QUOTA;
-        xfr_deny_limit = out_limit;
-      } else {
-        if (entry) xfr_entry_hold(entry);   /* R11: a reference and active_axfr (two atomics; the read section keeps the entry alive here) */
-        axfr_worker_args_t *args = malloc(sizeof(axfr_worker_args_t));
-#ifdef KARIDNS_TEST_EVICT
-        if (args && atomic_load_explicit(&g_test_xfr_fail, memory_order_relaxed) == XD_NO_MEMORY) {   /* TEST ONLY: as if malloc() had failed */
-          free(args);
-          args = NULL;
-        }
-#endif
-        if (args) {
-          const int client_fd = env->tcp->fd;
-          args->client_fd = client_fd;
-          strncpy(args->client_ip, peer->client_ip, INET6_ADDRSTRLEN - 1);
-          args->client_ip[INET6_ADDRSTRLEN - 1] = '\0';
-          args->client_port = client_port;
-          memcpy(&args->client_addr, &peer->client_addr, sizeof(peer->client_addr));
-          args->client_len = peer->client_len;
-          memcpy(&args->server_addr, &peer->server_addr, sizeof(peer->server_addr));
-          args->server_len = peer->server_len;
-          args->has_server_addr = peer->has_server_addr;
-          strlcpy(args->qname, qname, sizeof(args->qname));
-          args->qclass = qclass;
-          args->qtype = qtype;
-          args->has_edns = has_edns;
-          args->dnssec_ok = dnssec_ok;
-          args->send_ede = out_send_ede;
-          args->req_len = msg_len > sizeof(args->req) ? sizeof(args->req) : msg_len;
-          memcpy(args->req, msg, args->req_len);
-          if (matched_key) {
-            args->has_tsig = true;
-            strncpy(args->tsig_name, matched_key->name ? matched_key->name : "", sizeof(args->tsig_name) - 1);
-            args->tsig_name[sizeof(args->tsig_name) - 1] = '\0';
-            strncpy(args->tsig_algorithm, matched_key->algorithm ? matched_key->algorithm : "", sizeof(args->tsig_algorithm) - 1);
-            args->tsig_algorithm[sizeof(args->tsig_algorithm) - 1] = '\0';
-            args->tsig_secret_decoded_len = matched_key->secret_decoded_len;
-            if (args->tsig_secret_decoded_len > sizeof(args->tsig_secret_decoded))
-              args->tsig_secret_decoded_len = sizeof(args->tsig_secret_decoded);
-            memcpy(args->tsig_secret_decoded, matched_key->secret_decoded, args->tsig_secret_decoded_len);
-          } else {
-            args->has_tsig = false;
-            args->tsig_secret_decoded_len = 0;
-          }
-          args->tsig_mac_len = tsig_mac_len;
-          if (tsig_mac_len > 0) memcpy(args->tsig_mac, tsig_mac, tsig_mac_len);
-          args->entry = entry;
-          args->elem = entry ? NULL : xfr_el;
-          args->await = entry || !xfr_el ? NULL : db_ingest_xfr_await;
-          args->store_zone[0] = '\0';
-          args->await_zone = NULL;
-          args->recheck_acl = !entry && xfr_nr && xfr_recheck;
-          snprintf(args->acl_view, sizeof(args->acl_view), "%s", xfr_view->name ? xfr_view->name : "");
-          if (!entry && xfr_nr && !xfr_el) {                 /* 0.7 S3: a zone of the store that is not in memory: the thread has a store thread attach it */
-            snprintf(args->store_zone, sizeof(args->store_zone), "%s", zref_name(&xfr_zr));
-            args->await_zone = db_ingest_xfr_await_zone;
-          }
-          if (!entry && xfr_nr) snprintf(args->view_name, sizeof(args->view_name), "%s", xfr_zr.hview ? xfr_zr.hview : xfr_view->name);
-          args->idle_out_secs = out_eff.xfer_idle_out;
-          args->time_out_secs = out_eff.xfer_time_out;
-          args->snap = snap;
-          retain_zone_snapshot(args->snap);
-          /* the socket stays non-blocking: send_tcp_dns_message() waits with poll() up to the transfer's deadline (S-1; a blocking
-           * send that the client keeps feeding a byte at a time would not come back to check it) */
-
-          // Item 1: AXFR UAF防止 - pthread_create直前にkqueueのEVFILT_READ / EVFILT_TIMERを削除
-          struct kevent ev_del_axfr[2];
-          EV_SET(&ev_del_axfr[0], client_fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
-          EV_SET(&ev_del_axfr[1], client_fd, EVFILT_TIMER, EV_DELETE, 0, 0, NULL);
-          kevent(env->kq, ev_del_axfr, 2, NULL, 0, NULL);
-
-          pthread_t t;
-          int t_err;
-#ifdef KARIDNS_TEST_EVICT
-          if (atomic_load_explicit(&g_test_xfr_fail, memory_order_relaxed) == XD_NO_THREAD) t_err = EAGAIN;   /* TEST ONLY */
-          else
-#endif
-          t_err = pthread_create(&t, NULL, axfr_worker_thread, args);
-          if (t_err != 0) {
-            release_zone_snapshot(args->snap);
-            free(args);
-            if (entry) xfr_entry_release(entry);
-            xfr_counter_release(&g_xfr_out_active);
-            allowed = false;
-            xfr_deny = XD_NO_THREAD;
-          } else {
-            pthread_detach(t);
-            /* fd は AXFR スレッドのもの。kevent は上で外してある */
-            rcu_reader_exit(ctx);
-            return MSG_XFER;
-          }
-        } else {
-          if (entry) xfr_entry_release(entry);
-          xfr_counter_release(&g_xfr_out_active);
-          allowed = false;
-          xfr_deny = XD_NO_MEMORY;
-        }
+      const bool of_store = !entry && !xfr_el;        /* 0.7 S3: a zone of the store that is not in memory: the thread has a store thread attach it */
+      const xfr_out_req_t xr = {
+        .out = { .transport = XFR_OVER_TCP, .fd = env->tcp->fd }, .kq = env->kq,
+        .peer = peer, .client_port = client_port, .qname = qname, .qclass = qclass, .qtype = qtype, .has_edns = has_edns, .dnssec_ok = dnssec_ok, .send_ede = out_send_ede,
+        .msg = msg, .msg_len = msg_len, .key = matched_key, .req_mac = tsig_mac, .req_mac_len = tsig_mac_len,
+        .entry = entry, .elem = entry ? NULL : xfr_el, .await = db_ingest_xfr_await, .store_zone = of_store ? zref_name(&xfr_zr) : NULL, .await_zone = db_ingest_xfr_await_zone,
+        .view_name = entry ? NULL : xfr_zr.hview ? xfr_zr.hview : xfr_view->name, .acl_view = xfr_view->name, .recheck_acl = !entry && xfr_recheck,
+        .limit = out_limit, .idle_out_secs = out_eff.xfer_idle_out, .time_out_secs = out_eff.xfer_time_out, .snap = snap,
+      };
+      xfr_deny = xfr_out_start(&xr);
+      if (xfr_deny == 0) {                  /* the descriptor belongs to the transfer thread; its events are gone */
+        rcu_reader_exit(ctx);
+        return MSG_XFER;
       }
+      allowed = false;
+      xfr_deny_limit = out_limit;           /* ("Zone transfer requests in excess of the limit are refused", ARM transfers-out) */
     }
     if (!allowed || (!entry && !xfr_nr)) {
       /* batch 14 (category xfer-out): the reason, first match: a quota or resource failure, a malformed request or EDNS option above, an EDNS version we do not speak (BADVERS), a TSIG
@@ -459,6 +375,7 @@ static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t
       const int deny = xfr_deny ? xfr_deny : badvers ? XD_BADVERS : tsig.status == TSIG_REQ_FORMERR ? XD_TSIG_FORMERR
                      : tsig.status == TSIG_REQ_ERROR ? XD_TSIG_NOTAUTH : (!zcfg && !entry && !xfr_nr) ? XD_NOZONE : !allowed ? XD_ACL : XD_NOZONE;
       xfr_log_denied(peer->client_ip, client_port, qname, qclass, qtype, deny, xfr_deny_limit);
+      xfr_out_count(is_tls ? XFR_OVER_TLS : XFR_OVER_TCP, XFR_OUT_REJECTED);
       uint8_t rcode = 5; /* REFUSED: 方針による拒否 (RFC 1035 §4.1.1、RFC 5936 §5)。AA=0 (R-06) */
       uint16_t qd_echo = 1;
       int built;
@@ -489,13 +406,15 @@ static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t
         } else if (shape_bad) {
           rcode = 1;       /* RFC 5936 §2.2.1 note e: a malformed request is a FORMERR */
         } else if (deny == XD_QUOTA) {
-          /* transfers-out: a refusal for the server's own reason, not a policy about the client, so not 18 Prohibited: 0 Other (RFC 8914 §4.1) */
+          /* transfers-out: a reason of the server's own, which passes: SERVFAIL, as BIND (a client goes to its next primary, or asks again later).  Not 18 Prohibited, which is a policy about the
+           * client, but 0 Other (RFC 8914 §4.1) */
+          rcode = 2;
           add_ede(&edns, send_ede, 0, "Too many zone transfers in progress");
         } else if (is_tls && deny == XD_TLS) {
           add_ede(&edns, send_ede, 21, "Zone transfers over TLS are not supported");      /* RFC 8914 §4.22 Not Supported */
         } else if (deny == XD_NO_THREAD || deny == XD_NO_MEMORY) {
-          /* an internal failure: 0 Other without a text, so the answer looks like any refusal and tells the client nothing about the server's
-           * state; the reason is in the xfer-out log line above */
+          /* an internal failure: SERVFAIL, as BIND, and 0 Other without a text: the client is told nothing more about the state of the server; the reason is in the xfer-out log line above */
+          rcode = 2;
           add_ede(&edns, send_ede, 0, NULL);
         } else if (deny == XD_NOZONE && xfr_view) {
           /* a zone this server is not authoritative for (also a QCLASS other than IN): EDE 20 Not Authoritative (RFC 8914 §4.21), as the UDP IXFR and a

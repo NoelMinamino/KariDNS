@@ -98,8 +98,7 @@ cfix conf.acl.transfer-tls-anywhere "key \"k\" { algorithm hmac-sha256; secret \
 cfix conf.acl.transfer-listener 'options { port 53; }; view "v" { match-clients { any; }; allow-transfer port 5300 { any; }; };'
 cfix conf.acl.transfer-order "key \"k\" { algorithm hmac-sha256; secret \"$SEC\"; }; zone \"a.test\" { type master; file \"/x\"; allow-transfer { 192.0.2.1; key \"k\"; }; };"
 cfix conf.acl.update-order "key \"k\" { algorithm hmac-sha256; secret \"$SEC\"; }; zone \"a.test\" { type master; file \"/x\"; allow-update { !192.0.2.9; key \"k\"; }; };"
-cfix conf.transfers-out-zero 'options { transfers-out 0; transfers-per-ns 0; };'
-cfix conf.transfers-per-ns-zero 'options { transfers-out 0; transfers-per-ns 0; };'
+cfix conf.transfers-per-ns-zero 'options { transfers-per-ns 0; };'
 cfix conf.tsig.algorithm "key \"k\" { algorithm hmac-foo; secret \"$SEC\"; };"
 cfix conf.tsig.algorithm-deprecated "key \"k\" { algorithm hmac-sha1; secret \"$SEC\"; };"
 cfix io.read "include \"$T/no-such-include.conf\";"
