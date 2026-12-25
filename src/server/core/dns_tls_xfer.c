@@ -96,11 +96,14 @@ void tls_xfers_closed(tls_xfers_t *t, uint32_t slot, uint64_t gen) {
   }
 }
 
-/* The three reasons (see the header) */
-static bool owes(const tls_xout_t *x) {
+/* The three reasons (see the header).  -1: a position that cannot be: after "complete" nobody else looks at it */
+static int owes(const tls_xfers_t *t, const tls_xout_t *x) {
   const uint64_t said = atomic_load_explicit(&x->said, memory_order_acquire);
   const uint32_t kind = (uint32_t)(said >> 32) & 0xff;
-  return x->ended || kind == TLS_X_ABORTED || (kind == TLS_X_COMPLETE && atomic_load_explicit(&x->m->head.v, memory_order_relaxed) == (uint32_t)said);
+  if (x->ended || kind == TLS_X_ABORTED) return 1;
+  if (kind != TLS_X_COMPLETE) return 0;    /* (the thread looks at the position) */
+  const uint32_t left = (uint32_t)said - atomic_load_explicit(&x->m->head.v, memory_order_relaxed);
+  return left > t->cap ? -1 : left == 0;
 }
 
 tls_broken_t tls_xfers_tick(tls_xfers_t *t, uint32_t tick) {
@@ -111,7 +114,9 @@ tls_broken_t tls_xfers_tick(tls_xfers_t *t, uint32_t tick) {
     if (bad != TLS_OK) return (tls_broken_t)bad;
     if (rel < 0) return TLS_BAD_CHANNEL;
     if (rel > 0) continue;
-    if (!x->owed && owes(x)) {             /* once owed it stays so: a peer that moves x_head gets no more time */
+    const int now = x->owed ? 1 : owes(t, x);
+    if (now < 0) return TLS_BAD_POSITION;
+    if (!x->owed && now > 0) {             /* once owed it stays so: a peer that moves x_head gets no more time */
       x->owed = true;
       x->owed_at = tick;
     }

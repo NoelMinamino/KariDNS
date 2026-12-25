@@ -128,11 +128,12 @@ my @m = (
     ['unit', 'H2 a complete transfer is given back when the client has read it', $F, 'else if (what == X_ENDED) {', 'else if (what == X_ENDED && c->out.octets == 0) {'],
     ['unit', 'H2 an aborted one is cut when the client has read the last message', $F, 'if (what == X_CUT) {', 'if (what == X_CUT && c->out.octets == 0) {'],
     ['unit', 'M1 the octets of a transfer count for the gate', $F, 'return c->out.octets - (c->x_left < behind ? c->x_left : behind);', 'return c->out.octets + 0 * behind;'],
-    ['unit', 'M2 aborted is owed only when everything was taken', $X, 'return x->ended || kind == TLS_X_ABORTED || (kind == TLS_X_COMPLETE && ', 'return x->ended || ((kind == TLS_X_ABORTED || kind == TLS_X_COMPLETE) && '],
+    ['unit', 'M2 aborted is owed only when everything was taken', $X, 'if (x->ended || kind == TLS_X_ABORTED) return 1;', 'if (x->ended) return 1; if (kind == TLS_X_ABORTED) return atomic_load(&x->m->head.v) == (uint32_t)said;'],
     ['unit', 'A1 the position is read before the end mark', $F, "  const uint64_t end = atomic_load_explicit(&f->xmem[i].end.v, memory_order_acquire);\n  X_GAP();\n  const uint32_t tail = atomic_load_explicit(x->r.theirs, memory_order_acquire);",
         "  const uint32_t tail = atomic_load_explicit(x->r.theirs, memory_order_acquire);\n  X_GAP();\n  const uint64_t end = atomic_load_explicit(&f->xmem[i].end.v, memory_order_acquire);"],
     ['model', 'A2 a channel is owed for a use on an older link', $X, 'return x->named && x->epoch == t->epoch && !x->released;', 'return x->named && t->epoch && !x->released;', 'x->m = m;', 'x->m = m; x->ended = false;'],
-    ['unit', 'what is owed is forgotten when the head moves', $X, '    if (!x->owed && owes(x)) {', "    if (!owes(x)) x->owed = false;\n    else if (!x->owed) {"],
+    ['unit', 'what is owed is forgotten when the head moves', $X, '    if (!x->owed && now > 0) {', '    x->owed = x->owed && owes(t, x) > 0;
+    if (!x->owed && owes(t, x) > 0) {'],
     # ---- what the client takes
     ['unit', 'the end: a thread that gives up is not heard any more', $F, 'if (kind == TLS_X_ABORTED) return X_CUT;', ''],
     ['unit', 'the end: a client that takes a part of a message takes nothing', $F, "  c->progress = now;\n  x_moved(f, c);", '  c->progress = now;'],
@@ -205,6 +206,7 @@ my @m = (
     ['unit', 'last: 30 s while the channel has the end of the zone', $F, 'c->last_from) + TLS_X_STALL_MS;', 'c->last_from) + TLS_STALL_MS;'],
     ['unit', 'last: 30 s for the last message', $F, 'c->x_left > 0 ? TLS_X_STALL_MS : TLS_STALL_MS', 'TLS_STALL_MS'],
     ['unit', 'last: 60 s for every answer', $F, 'c->x_left > 0 ? TLS_X_STALL_MS : TLS_STALL_MS', 'TLS_X_STALL_MS'],
+    ['unit', 'nobody looks at the position after "complete"', $X, 'return left > t->cap ? -1 : left == 0;', 'return left == 0;'],
     ['unit', 'last: the time does not begin again', $F, '        c->last_from = -1;
         continue;', '        continue;'],
     ['unit', 'a thread believes that there is room', $X, '  return room >= (int64_t)x->need;

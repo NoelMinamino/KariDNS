@@ -28,8 +28,8 @@
 #define TLS_STALL_MS 30000                 /* octets wait for the client, and it takes none */
 #define TLS_X_STALL_MS 60000               /* the same when it is the end of a zone: a secondary can stand still for a while (it writes the zone to its disk), and plain TCP would wait for it.  As long as a
                                             * client may stand still when the kernel has everything for him: his idle time, and then TLS_STALL_MS */
-#define TLS_X_TURN (128u * 1024)           /* octets of transfers that one turn takes, for all connections together: the queries of the others wait so long at most.  Measured on loopback, 10,000 queries/s
-                                            * asked beside 32 transfers: 128 KB 9,990/s (p99 2.4 ms), 512 KB 2,460/s (7.8 ms), 2 MB 650/s (28 ms); it costs CPU, 2.2 s for a GB and not 1.5 */
+#define TLS_X_TURN (64u * 1024)            /* octets of transfers that one turn takes, for all connections together: the queries of the others wait so long at most.  Measured on loopback, queries
+                                            * beside 32 transfers: 64 KB p99 1.5 ms, 128 KB 2.4 ms, 512 KB 7.8 ms, 2 MB 28 ms, and the transfers are no slower; it costs CPU, 2.2 s for a GB with 64 KB, 1.5 s with 512 */
 
 /* All octets that wait, in either direction, lie in chunks of one pool */
 #define TLS_CHUNK 1024u

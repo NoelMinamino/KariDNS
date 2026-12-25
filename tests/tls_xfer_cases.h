@@ -564,6 +564,16 @@ static void test_xfer_owed(void) {
   CHECK(tls_xfers_tick(&w->t, 1035) == TLS_BAD_SILENT);
   give_back(w, x);
   x = took(w, 1, 0, 5, 0, 0);
+  /* the thread has said its last word, so nobody but kd-tls looks at the position: one that was never written, or lies further back than the channel is long */
+  CHECK(tls_x_put(x, g_x_msg, 100, 0) == 1);
+  tls_x_mark(x, TLS_X_COMPLETE);
+  CHECK(tls_xfers_tick(&w->t, 2000) == TLS_OK && !x->owed);
+  atomic_store(&w->mem->x[1].head.v, x->r.pos + 8);
+  CHECK(tls_xfers_tick(&w->t, 2001) == TLS_BAD_POSITION);
+  atomic_store(&w->mem->x[1].head.v, x->r.pos - TLS_X_CAP - 8);
+  CHECK(tls_xfers_tick(&w->t, 2001) == TLS_BAD_POSITION);
+  atomic_store(&w->mem->x[1].head.v, x->r.pos - TLS_X_CAP);
+  CHECK(tls_xfers_tick(&w->t, 2001) == TLS_OK && !x->owed);
   /* a number that was never in use here is no release */
   atomic_store(&w->mem->x[1].rel.v, x->use + 1);
   CHECK(tls_xfers_tick(&w->t, 2002) == TLS_BAD_CHANNEL && !x->released);
