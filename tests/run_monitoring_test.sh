@@ -114,6 +114,10 @@ if [ -x "$ROOT/karidns-signzone" ]; then
     # signatures that have ended
     (cd "$T" && "$ROOT/karidns-signzone" sign -P -o signed.test -K keys -d keys -s 20250101000000 -e 20250201000000 -f ended.zone s.zone "$zsk" "$ksk" > sign.log 2>&1) ||
         bad "signing with old dates failed" "$(cat "$T/sign.log")"
+    # signatures that begin next year
+    y=$(date -u +%Y)
+    (cd "$T" && "$ROOT/karidns-signzone" sign -P -o signed.test -K keys -d keys -s $((y + 1))1231000000 -e $((y + 2))1231000000 -f early.zone s.zone "$zsk" "$ksk" > sign.log 2>&1) ||
+        bad "signing with future dates failed" "$(cat "$T/sign.log")"
 fi
 TLS=""
 if [ -x "$ROOT/karidns-tls" ] && command -v openssl > /dev/null 2>&1; then
@@ -166,6 +170,8 @@ if [ -n "$SIGNED" ]; then
     probe 1 "within the warning days" "^WARNING .*within 20 days" rrsig -W 20 -C 3 signed.test SOA "$A"
     probe 2 "within the critical days" "^CRITICAL .*within 20 days" rrsig -W 30 -C 20 signed.test SOA "$A"
     probe 2 "a signature that has ended" "^CRITICAL .*EXPIRED 20250201000000" rrsig signed.test SOA "$B"
+    cp "$T/early.zone" "$T/ended.zone"; "$ROOT/karictl" -t 10 -s "$T/b.sock" -f "$T/ctl.key" reload > /dev/null 2>&1
+    probe 2 "a signature that is not valid yet" "^CRITICAL .*NOT YET VALID" rrsig signed.test SOA "$B"
     mkdir "$T/bin"; printf '#!/bin/sh\n[ "$1" = +%%s ] && exec /bin/date "$@"\nexit 1\n' > "$T/bin/date"; chmod 755 "$T/bin/date"
     OLDPATH=$PATH; PATH=$T/bin:$PATH; probe 3 "a date(1) that fails" "^UNKNOWN date" rrsig signed.test SOA "$B"; PATH=$OLDPATH
 else

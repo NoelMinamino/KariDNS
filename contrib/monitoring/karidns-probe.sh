@@ -128,8 +128,11 @@ rrsig)
     for s in "$@"; do
         ask "$s" "$name" "$type" +dnssec || continue
         # the signature that ends first of those over TYPE: name ttl class RRSIG covered alg labels ttl expiration inception ...
-        exp=$(rrs RRSIG | awk -v t="$type" '$5 == toupper(t) && (min == "" || $9 < min) { min = $9 } END { print min }')
+        # and the latest inception of them
+        exp=$(rrs RRSIG | awk -v t="$type" '$5 == toupper(t) { if (min == "" || $9 < min) min = $9; if ($10 > max) max = $10 } END { if (min != "") print min, max }')
+        inc=${exp#* } exp=${exp% *}
         if [ -z "$exp" ]; then worse 2 "$A $name $type: no RRSIG"
+        elif [ "$inc" -gt "$ncut" ]; then worse 2 "$A $name $type: signature is NOT YET VALID, begins $inc"
         elif [ "$exp" -le "$ncut" ]; then worse 2 "$A $name $type: signature EXPIRED $exp"
         elif [ "$exp" -le "$ccut" ]; then worse 2 "$A $name $type: signature ends $exp, within $crit days"
         elif [ "$exp" -le "$wcut" ]; then worse 1 "$A $name $type: signature ends $exp, within $warn days"

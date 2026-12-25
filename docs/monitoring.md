@@ -50,7 +50,7 @@ When the manager process itself is killed, nobody is left to write `proc.died`: 
 
 | Code | Severity | Class | Meaning, what to do | Ends with |
 |---|---|---|---|---|
-| `zone.load.failed` | E | today | some zones did not load. See the `zone.load.*` lines | `Configuration and zones reloaded successfully.` or `[Control] Targeted reload successful for ...` |
+| `zone.load.failed` | E | now | some zones did not load: one that was never loaded answers SERVFAIL. See the `zone.load.*` lines | `Configuration and zones reloaded successfully.` or `[Control] Targeted reload successful for ...` |
 | `zone.load.read` | E | today | zone file cannot be read. Permissions, path, reload | the same |
 | `zone.load.parse` | E | today | error in a zone file. `karicheck zone`, reload | the same |
 | `zone.load.limit` | E | today | a zone is over a `max-*` limit | the same |
@@ -59,7 +59,7 @@ When the manager process itself is killed, nobody is left to write `proc.died`: 
 | `catalog.broken` | E | today | a catalog zone is not processed. Correct it at its primary | - |
 | `db.source.failed` | E W | today | the database cannot be read. `karidns-dbloader --check` | `[DB] the database of view '...' can be read again` |
 | `db.starting` | W | none | the first load is slow. `karictl dbstatus` | `[DB] starting ended after ...` |
-| `db.queries.dropped` | W | today | queries got no answer. Database, memory | `[DB] the database is read again (...)` |
+| `db.queries.dropped` | W | now | queries got no answer. Database, memory | `[DB] the database is read again (...)` |
 | `db.zone.rejected` | E W | today | a zone of the database is refused. Correct its rows | - |
 | `db.memory` | C E W | today | zones do not fit in `memory-limit` or RAM | - |
 | `db.signer.stuck` | W | now | `karidns-signer` does not sign: signatures will run out | - |
@@ -97,7 +97,7 @@ When the manager process itself is killed, nobody is left to write `proc.died`: 
 | `ctrl.stopped` | E | repeat | the remote control processes ended, are started again | `[Manager] .../karidns-ctrl started (pid N, restart)` |
 | `ctrl.unusable` | E | today | they cannot be started. Read the line | the same |
 | `ctl.auth` | E | repeat | a `karictl` connection with a wrong key | - |
-| `program.start` | C E | today | a program zone's program was not started | `[Plugin] zone '...' ...: the plugin is up` |
+| `program.start` | C E | now | a program zone's program was not started: SERVFAIL. Read the line | `[Plugin] zone '...' ...: the plugin is up` |
 | `program.ended` | C W | repeat | it ended, is started again | the same |
 | `alert.raised` | W | today | a limit of your [`alerts { }`](karidns.md) block is passed | `[Control] alert cleared: ...` |
 
@@ -120,7 +120,7 @@ S=/usr/local/share/karidns/monitoring/karidns-probe.sh
 $S answer -e 192.0.2.10 www.example.test A 192.0.2.1 192.0.2.2
 # every server has the same SOA serial (asked again after 60 s: a change takes a moment to arrive)
 $S serial -w 60 example.test 192.0.2.1 192.0.2.2
-# the SOA signature of a signed zone does not end within 7 days (warning) or 3 days (critical)
+# the SOA signature of a signed zone is valid now and does not end within 7 days (warning) or 3 days (critical)
 $S rrsig -W 7 -C 3 example.test SOA 192.0.2.1
 # DNS over TLS answers with a certificate that is valid for the name and does not end soon
 $S cert -W 21 -C 7 -n ns.example.test -z example.test 192.0.2.1
@@ -208,7 +208,7 @@ Route `severity: now` and `severity: today` in Alertmanager to the receivers you
 
 | Alert | Fires when |
 |---|---|
-| `KaridnsDown` | `karictl` gets no answer, or the host cannot be scraped, for 2 minutes |
+| `KaridnsDown` | `karictl` gets no answer, the host cannot be scraped, or `karidns_up` is missing, for 2 minutes |
 | `KaridnsTextfileStale` | the file is older than 5 minutes |
 | `KaridnsSecondaryExpired` | a secondary zone is past EXPIRE |
 | `KaridnsTransferFailures` | more than 3 failed refreshes in an hour |

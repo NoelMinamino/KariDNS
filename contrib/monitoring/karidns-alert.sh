@@ -21,8 +21,8 @@ done
 classify() {
     case $1 in
         start.config|start.bind|start.control-socket|start.running|start.identity|start.directory|start.sandbox|\
-        proc.died|proc.thread-lost|proc.restart.gave-up|zone.expired|db.signer.stuck|store.delete-guard|\
-        tls.cert.none|tls.listener.closed|tls.off|tls.link.broken|ctrl.alert|ctrl.socket) class=now ;;
+        proc.died|proc.thread-lost|proc.restart.gave-up|zone.load.failed|zone.expired|db.queries.dropped|db.signer.stuck|store.delete-guard|\
+        tls.cert.none|tls.listener.closed|tls.off|tls.link.broken|ctrl.alert|ctrl.socket|program.start) class=now ;;
         db.loader.stopped|store.damaged|xfr.failed|notify.failed|tls.link.lost|tls.proxy.stopped|ctrl.flood|ctrl.stopped|\
         ctl.auth|program.ended) class=repeat ;;
         conf.reload.restart-needed|proc.restart.scheduled|db.starting|tls.clients.limited) class=none ;;
