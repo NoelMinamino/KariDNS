@@ -669,6 +669,9 @@ static void test_sup(void) {
   socklen_t ndl = sizeof(nd), acl = sizeof(ac);
   CHECK(getsockopt(g_tls_listen_fd[0], IPPROTO_TCP, TCP_NODELAY, &nd, &ndl) == 0 && nd != 0);       /* (nobody can set it on an accepted socket) */
   CHECK(getsockopt(g_tls_listen_fd[0], SOL_SOCKET, SO_ACCEPTCONN, &ac, &acl) == 0 && ac != 0);
+  struct linger cut = { 0, 77 };
+  socklen_t cutl = sizeof(cut);
+  CHECK(getsockopt(g_tls_listen_fd[0], SOL_SOCKET, SO_LINGER, &cut, &cutl) == 0 && cut.l_onoff != 0 && cut.l_linger == 0);      /* (a client that is cut leaves nothing in the kernel) */
   int far;
   const int peer = linger_peer(&far);
   CHECK(!linger_send(g_tls_req_fd, linger_sock(6, far)));    /* (a pipe: a Backend that has been taken over sends the manager numbers, and no descriptor) */

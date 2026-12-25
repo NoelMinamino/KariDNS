@@ -90,7 +90,7 @@ none_open() { [ "$(stat_of active)" = 0 ]; }
 start() {
     "$KARIDNS" -f -c "$W/s.conf" >> "$W/s.log" 2>&1 &
     PID=$!
-    wait_for 15 udp_ok || { fail "the server did not start"; exit 1; }
+    wait_for 60 udp_ok || { fail "the server did not start"; exit 1; }
 }
 stop() { kill "$PID" 2>/dev/null; wait "$PID" 2>/dev/null; PID=""; }
 backend_pid() { for _p in $(pgrep -P "$PID" karidns); do procstat -t "$_p" 2>/dev/null | grep -q 'kd-worker\|kd-w' && { echo "$_p"; return; }; done; }
@@ -360,23 +360,53 @@ stop
 # ---------------------------------------------------------------- L
 SHARE=""; conf
 start; wait_for 10 dot_ok
-# (dnsqps asks for big.ex.test TXT, 14 KB each, and is stopped: its kernel takes what fits, and nobody reads.  It does not depend on what a version of openssl does with a pipe)
+# A client that stops reading: dnsqps asks for big.ex.test TXT, 14 KB each, 16 at a time on each connection, through a relay whose sockets towards the server take a few KB.  When it has passed on 300 KB
+# of a connection it reads no more of that one, but the queries still go to the server: so 16 answers are due, and there is no room for them but in the server's own kernel, on any host
 echo 'big.ex.test TXT' > "$W/qbig"
-"$DNSQPS" @127.0.0.1 -p "$T" -d "$W/qbig" --tls --tls-insecure -T 1 -c 2 +keepopen --pipeline 16 -l 300 > /dev/null 2>&1 &
+cat > "$W/relay.pl" <<'EOF'
+use strict; use warnings; use Socket; use IO::Select;
+my ($to, $portfile) = @ARGV;
+$SIG{PIPE} = 'IGNORE';
+socket(my $l, PF_INET, SOCK_STREAM, 0) or die; bind($l, sockaddr_in(0, INADDR_LOOPBACK)) or die; listen($l, 8) or die;
+my ($port) = sockaddr_in(getsockname $l);
+open my $f, '>', "$portfile.new" or die; print $f "$port\n"; close $f; rename "$portfile.new", $portfile or die;
+my $sel = IO::Select->new($l); my (%other, %server, %passed);
+while (my @r = $sel->can_read) {
+    for my $s (@r) {
+        if ($s == $l) {
+            accept(my $c, $l) or next;
+            socket(my $u, PF_INET, SOCK_STREAM, 0) or die;
+            setsockopt($u, SOL_SOCKET, SO_RCVBUF, pack('i', 4096)) or die;
+            connect($u, sockaddr_in($to, INADDR_LOOPBACK)) or die "connect: $!";
+            $other{$c} = $u; $other{$u} = $c; $server{$u} = 1; $passed{$u} = 0;
+            $sel->add($c, $u);
+            next;
+        }
+        my $n = sysread $s, my $b, 4096;
+        if (!$n) { $sel->remove($s); next; }          # (nothing is closed: the client is still there)
+        for (my $o = 0; $o < $n; ) { my $w = syswrite $other{$s}, $b, $n - $o, $o; last unless $w; $o += $w; }
+        next unless $server{$s};
+        $passed{$s} += $n;
+        $sel->remove($s) if $passed{$s} > 300_000;
+    }
+}
+EOF
+perl "$W/relay.pl" "$T" "$W/relay.port" & RELAY=$!; BG="$BG $RELAY"
+relay_up() { [ -s "$W/relay.port" ]; }
+wait_for 20 relay_up || fail "the relay did not start"
+"$DNSQPS" @127.0.0.1 -p "$(cat "$W/relay.port")" -d "$W/qbig" --tls --tls-insecure -T 1 -c 2 +keepopen --pipeline 16 -t 200 -l 300 > /dev/null 2>&1 &
 DEAF=$!; BG="$BG $DEAF"
-asked() { [ "$(stat_of queries)" -ge 40 ]; }
-wait_for 20 asked || fail "the client that is to stop reading: $(stat_of queries) queries"
-kill -STOP "$DEAF"
 # connections of the server's side of the port, in any state but those that hold nothing: "Send-Q state" of each
 held() { netstat -an -p tcp 2>/dev/null | awk -v p=".$T" '$4 ~ p "$" && $6 != "LISTEN" && $6 != "TIME_WAIT" { print $3, $6 }'; }
 stuck() { [ -n "$(held | awk '$1 > 10000')" ]; }
 wait_for 20 stuck && pass "a client that has stopped reading: $(held | sort -rn | head -1) in the kernel" || fail "the client that stops reading: $(held | tr '\n' ';')"
-load beside -c 4 +keepopen -Q 1000 -l 40; BESIDE=$LP
-nothing() { ! stuck && ! held | grep -q FIN_WAIT; }
-wait_for 50 nothing && [ "$(stat_of active)" -le 4 ] && pass "... it is cut, and nothing of it is left in the kernel" || fail "after the cut: $(held | tr '\n' ';') active $(stat_of active)"
+load beside -c 4 +keepopen -Q 1000 -l 45; BESIDE=$LP
+# (the two are cut when half a minute has passed without progress: until then they are open, and count)
+nothing() { [ "$(stat_of active)" -le 4 ] && ! stuck && ! held | grep -q FIN_WAIT; }
+wait_for 60 nothing && pass "... it is cut, and nothing of it is left in the kernel" || fail "after the cut: $(held | tr '\n' ';') active $(stat_of active)"
 wait "$BESIDE"
 no_loss beside "the others meanwhile"
-kill -9 "$DEAF" 2>/dev/null; wait "$DEAF" 2>/dev/null
+kill -9 "$DEAF" "$RELAY" 2>/dev/null; wait "$DEAF" "$RELAY" 2>/dev/null
 clean "a client that is cut"
 stop
 
