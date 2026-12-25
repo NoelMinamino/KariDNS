@@ -1604,8 +1604,9 @@ static bool keyload_dir(void *ud, uint8_t alg, uint16_t tag, const uint8_t *rd, 
         un[1] = (uint8_t)(flags & ~(unsigned)ZD_KEYFLAG_REVOKE);
         found = try_key_file(alg, dns_dnssec_key_tag(un, rl), rd, rl, flags, k, &meta, &oe);
     }
-    /* BIND 9.20 dns_dnssec_keylistfromrdataset() says so of a key of an algorithm it implements (it goes on: the key is a public key of its key list), with the name of the key in the zone */
-    if (!found && (oe == ENOENT || oe == EACCES) && dns_dnssec_alg_bind_reads(alg))
+    /* BIND 9.20 dns_dnssec_keylistfromrdataset() says so of a key of an algorithm it implements (it goes on: the key is a public key of its key list), with the name of the key in the zone.
+     * ML-DSA-44 is said too: signatures of such a key may be dropped, and nothing else would name it */
+    if (!found && (oe == ENOENT || oe == EACCES) && (dns_dnssec_alg_bind_reads(alg) || dns_dnssec_alg_can_sign(alg)))
         warnf("dns_dnssec_keylistfromrdataset: error reading K%s+%03u+%05u.private: %s", g_keyzone, (unsigned)alg, (unsigned)tag, oe == ENOENT ? "file not found" : "permission denied");
     if (!found) return false;
     report_key_warnings(k);
