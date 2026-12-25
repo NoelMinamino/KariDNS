@@ -14,7 +14,7 @@ while IFS= read -r f || [ -n "$f" ]; do
     [ -n "$f" ] || continue
     n=$((n + 1))
     case "$f" in
-        src/lib/*|tools/dag*|tools/dnsqps/*|tools/dnsherd/*|tools/common/*|Makefile|configure) shared=true ;;
+        src/lib/*|tools/dag*|tools/dnsqps/*|tools/dnsherd/*|tools/common/*|tools/cc_deps.sh|Makefile|configure|VERSION) shared=true ;;
         \"*) shared=true ;;                     # a quoted name (core.quotePath): not looked into
     esac
     case "$f" in

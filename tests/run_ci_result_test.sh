@@ -86,7 +86,7 @@ run 1 'freebsd: skipped'     schedule '0 0 * * *' $night coverage-build=skipped 
 
 echo "[3/3] the job lists agree"
 y="$ROOT/.github/workflows/ci.yml"
-jobs=$(sed -n '/^jobs:/,$p' "$y" | sed -n 's/^  \([A-Za-z0-9_-]*\):[[:space:]]*$/\1/p' | grep -v '^ci-result$' | sort | tr '\n' ' ')
+jobs=$(sed -n '/^jobs:/,$p' "$y" | sed -n 's/^  \([A-Za-z0-9_-]*\):[[:space:]]*\(#.*\)\{0,1\}$/\1/p' | grep -v '^ci-result$' | sort | tr '\n' ' ')
 needs=$(sed -n '/^  ci-result:/,$p' "$y" | sed -n 's/^    needs: \[\(.*\)\]$/\1/p' | tr -d ' ' | tr ',' '\n' | sort | tr '\n' ' ')
 known=$(perl -0777 -ne 'print join("\n", split " ", $1), "\n" if /my \@jobs = qw\(([^)]*)\)/' "$ROOT/.github/scripts/ci_result.pl" | sort | tr '\n' ' ')
 [ "$jobs" = "$needs" ] && ok "ci-result needs every job of ci.yml" || bad "jobs of ci.yml: $jobs / needs of ci-result: $needs"

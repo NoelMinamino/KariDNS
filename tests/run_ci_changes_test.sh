@@ -42,7 +42,8 @@ expect true false tests/lib_proc.sh
 expect true false tests/run_all_suite.sh
 expect true false docs/dnsherd.md
 expect true false tests/run_dnsherd_test.sh
-expect true false VERSION
+expect true true VERSION
+expect true true tools/cc_deps.sh
 expect true false a_new_directory/file
 expect true false a_new_file
 expect true false packaging/macos/build_dmg.sh
