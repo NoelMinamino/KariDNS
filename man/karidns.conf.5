@@ -336,6 +336,15 @@ do not count against the 1000 connections of plain TCP. \fBkaridns\-tls\fR needs
 64 open files more than this: where the limit is lower, a warning
 (\fBtls.clients.limited\fR) says how many clients there can be.
 .TP 8
+\fBtls\-handshake\-share <n>%;\fR
+\fIDefault:\fR \fB25%\fR
+.br
+\fIDescription:\fR KariDNS: how much of \fBone\fR CPU the handshakes of new
+DNS-over-TLS clients may use, \fB1%\fR to \fB100%\fR, or \fBunlimited\fR (BIND
+has no such limit, and behaves as with \fBunlimited\fR). When they have used it
+up, new handshakes wait; connections that are up are not held back. See "DNS
+over TLS". A reload takes it up.
+.TP 8
 \fBtls\-idle\-timeout <n>;\fR
 \fIDefault:\fR \fBtcp\-idle\-timeout\fR when that is written, else \fB300\fR (30
 s)
@@ -1619,18 +1628,11 @@ be readable by root only. When \fBkaridns\-tls\fR ends unexpectedly, the manager
 starts it again after 1 s, 2 s, 4 s ... 60 s (1 s again after 10 minutes without
 an end); UDP and TCP are not affected, connections that were open are lost, and
 new ones are closed until it runs again. One that stands still for half a minute
-is killed and started again. It runs with \fBnice\fR 10, which is no limit: a
-flood of handshakes can take a whole CPU (\fBkaridns\-tls\fR has one thread, so
-never more), and what counts for plain DNS is whether the server has that CPU to
-spare. Measured beside a flood of 500 to 1,300 handshakes a second: nothing lost
-on 8 CPUs; on 4 CPUs nothing at 400,000 UDP queries/s, 3 to 4 % at 600,000/s and
-up to a quarter at 760,000/s; \fBon 2 CPUs a third\fR at 310,000/s, which is 70
-% of what they answer without the flood; on 1 CPU nothing at 240,000/s. With
-\fBnice\fR from 0 to 20 it was the same. Give the server one CPU more than plain
-DNS needs at its peak, or limit the new connections of each source to the TLS
-port in the firewall (\fBmax\-src\-conn\-rate\fR in pf.conf(5)). It needs about
-12 MB of memory, 60 KB more for each open connection, and at most 16 MB for
-messages that wait for the clients or the server.
+is killed and started again. It has one thread and runs with \fBnice\fR 10. How
+much CPU handshakes may take from plain DNS is what \fBtls\-handshake\-share\fR
+says, see "A flood of handshakes". It needs about 12 MB of memory, 60 KB more
+for each open connection, and at most 16 MB for messages that wait for the
+clients or the server.
 .IP \(bu 2
 \fBA new certificate\fR needs no restart: replace the files and run \fBkarictl
 reload\fR or \fBkarictl reconfig\fR, or send \fBSIGHUP\fR. \fBNothing else makes
@@ -1674,11 +1676,12 @@ certificate. \fBRepair it soon\fR: the certificate in use is in memory only, and
 a restart with these files is refused.
 .IP \(bu 2
 \fBWhat a reload changes.\fR The files and settings of the \fBtls\fR statements,
-which of them a listener uses, and the time limits (for new connections and, but
-for the handshake, for open ones). \fBlisten\-on ... tls\fR with another address
-or port, added or removed, \fBtls\-clients\fR and \fBtls\-proxy\-path\fR need a
-restart, as for plain listeners: the log and \fBkarictl reload\fR say so, and a
-listener that was taken out goes on with its certificate until then.
+which of them a listener uses, \fBtls\-handshake\-share\fR, and the time limits
+(for new connections and, but for the handshake, for open
+ones). \fBlisten\-on ... tls\fR with another address or port, added or removed,
+\fBtls\-clients\fR and \fBtls\-proxy\-path\fR need a restart, as for plain
+listeners: the log and \fBkarictl reload\fR say so, and a listener that was
+taken out goes on with its certificate until then.
 .IP \(bu 2
 \fBAfter a crash of the server\fR (\fBrestart\-on\-crash yes;\fR) UDP and TCP
 come back whatever becomes of DNS over TLS; what refuses a first start is logged
@@ -1703,35 +1706,42 @@ reload does it at once.
 .IP \(bu 2
 \fBTime limits\fR, as in BIND those of TCP when they are written:
 .RS 2
-.PP
-.TS
-lbw(34) lbw(35)
-lw(34) lw(35).
-\&	\&Limit
-_
-\&the TLS handshake	T{
+.TP 8
+the TLS handshake
 10 s, or \fBtcp\-initial\-timeout\fR when that is written and shorter. (BIND:
 \fBtcp\-initial\-timeout\fR, 30 s by default. A client without a handshake holds
 one of \fBtls\-clients\fR, and an honest one needs a second at most.)
-T}
-T{
+.TP 8
 from the handshake to the first query
-T}	T{
 \fBtcp\-initial\-timeout\fR when it is written, else the next one
-T}
-\&between queries	T{
+.TP 8
+between queries
 \fBtls\-idle\-timeout\fR; else \fBtcp\-idle\-timeout\fR when it is written; else
 30 s, the default of BIND (plain TCP has 10 s here: a new TLS connection costs
-both sides a handshake)
-T}
-T{
+both sides a handshake). It begins when the client has the last answer
+.TP 8
 a client that does not read its answers
-T}	\&30 s without progress
-\&\fBedns\-tcp\-keepalive\fR tells	T{
+it may stand still for 30 s; then the connection is reset, and what the client
+did not take is thrown away. What counts is what its kernel takes from ours,
+also a part of an answer: 500 octets a second make good all of the time, less of
+them a part. A program that reads 16 KB at a time and slower than that stands
+still for longer than 30 s in between
+.TP 8
+the end of a connection
+What is on its way to the client is waited for while the client takes it: by the
+same rule. Then it has 10 s to close its side too. (After a message that is
+none, 10 s hold for both: no client can make that longer.) It holds its place in
+\fBtls\-clients\fR for as long. (BIND, and plain TCP here, leave the rest to the
+kernel, which has no limit: a client that takes an octet now and then keeps the
+connection for as long as it likes.) 2 s when it has all answers, or none are
+due: a client that is gone without a word loses its place 32 s after the last
+answer, one that is gone with an answer on its way after 60 s. (It could keep
+its place with a query each half a minute.) When the server stops, 2 s for all
+clients together: one that does not read makes the stop take that long
+.TP 8
+\fBedns\-tcp\-keepalive\fR tells
 \fBtls\-idle\-timeout\fR; else \fBtcp\-advertised\-timeout\fR when it is
 written; else the time between queries
-T}
-.TE
 .RE
 .IP \(bu 2
 \fBConnections.\fR A connection is kept for further queries whatever
@@ -1749,10 +1759,93 @@ work with the client's address as over TCP; dnstap names the protocol \fBDOT\fR.
 .IP \(bu 2
 \fB\fBtls\-clients\fB is one number for everybody\fR, as \fBtcp\-clients\fR is
 in BIND: a single address can hold all of them until its time is over, and then
-new clients are closed at once; the log says so once a minute at most, and
-\fBtls.refused\fR counts them. UDP and plain TCP have places of their own and
-are not affected. Limit connections for each source with the packet filter where
-that matters (for example \fBmax\-src\-conn\fR of pf(4)).
+new clients are closed at once (reset); the log says so once a minute at most,
+and \fBtls.refused\fR counts them. UDP and plain TCP have places of their own
+and are not affected. A crowd that connects at the same moment, for example
+after a restart, meets the queue of the system before that: until the server
+takes them, FreeBSD holds no more than \fBkern.ipc.soacceptqueue\fR connections
+for a listener, 128 by default, and refuses the others, which have to try
+again. Where many clients can come at once, raise it before the server starts
+(\fBsysctl kern.ipc.soacceptqueue=1024\fR: more is not asked for). This holds
+for plain TCP on port 53 as well. Limit connections for each source with the
+packet filter where that matters (for example \fBmax\-src\-conn\fR of pf(4)).
+.IP \(bu 2
+\fBA flood of handshakes.\fR Anybody can ask for a TLS handshake, and one costs
+the server up to milliseconds of CPU time. BIND does all of them. Here new
+handshakes together get at most \fBtls\-handshake\-share\fR of one CPU, 25 % by
+default, because without a limit a flood takes a whole CPU, and a server that
+has none to spare loses plain DNS (\fBnice\fR does not help). Measured with a
+flood of full handshakes from one address, on 2 CPUs that 310,000 UDP queries/s
+and 10,000 queries/s on open DoT connections keep almost busy:
+.RS 2
+.PP
+.TS
+lb lbw(14) lbw(15) lbw(15)
+l lw(14) lw(15) lw(15).
+\&\fBtls\-handshake\-share\fR	T{
+UDP queries lost
+T}	T{
+A new client from another address waits
+T}	T{
+One from the address of the flood waits (mean, longest)
+T}
+_
+\&\fBunlimited\fR	\&32 %	\&0.09 s	\&0.09 s, 0.2 s
+\&\fB25%\fR	\&10.5 %	\&0.003 s	\&0.7 s, 0.7 s
+\&\fB10%\fR	\&3.9 %	\&0.005 s	\&1.7 s, 1.9 s
+\&\fB5%\fR	\&less than 1 %	\&0.008 s	\&1.5 s, 4.7 s
+.TE
+.PP
+Without the queries on open DoT connections these CPUs had enough to spare, and
+nothing was lost with \fB25%\fR.
+.IP \(bu 2
+\fBWhat to do.\fR Give the server a CPU more than plain DNS and DoT need at
+their peak: then a flood takes nothing from them. Where that cannot be, and
+plain DNS counts most, write \fB10%\fR. And limit the connections of each source
+in the firewall (\fBmax\-src\-conn\-rate\fR and \fBmax\-src\-conn\fR in
+pf.conf(5)).
+.IP \(bu 2
+It is a share of time and not a number of handshakes, so it fits every key and
+host. Resumed sessions and client certificates count as what they cost. Time
+that is not used is saved up, 100 ms of it.
+.IP \(bu 2
+Queries on connections that are up never wait for it. A handshake that has begun
+is finished before another one begins. Then clients whose address (IPv6: whose
+/64) has used little lately come before those of an address that has used much,
+so one address cannot keep the others waiting. An honest client behind the
+address of a crowd shares what that address gets: with 1,000 places full, and at
+\fB25%\fR, it got through about a tenth as often as without the limit with an EC
+key; with an RSA key of 4096 bits it got through at all only with the limit. Of
+several the oldest is next, until clients give up while they wait: from then on,
+for 10 s, the newest is, because with the oldest first each would get its turn
+when it has gone, and nobody would get through. One in four is the oldest all
+the same, so a client that has patience does not stay behind those that have
+none, unless there are many: with \fB5%\fR and an RSA key of 4096 bits the
+oldest get about 6 handshakes a second, and when more patient clients than that
+come, beside a crowd of impatient ones, some are not served within their 10 s. A
+client that has gone costs nothing more, and its place is free at once.
+.IP \(bu 2
+A client waits as long as the time for the handshake allows (10 s, see above),
+and holds one of \fBtls\-clients\fR meanwhile. When a flood holds all of them,
+new clients are closed at once, honest ones too, and places come free more
+slowly than without the limit: against that only the firewall helps. Those that
+are refused cost CPU time too, and are not in the share.
+.IP \(bu 2
+Connections that never begin TLS cost little and are not in the share: 5,000 of
+them a second took about 0.12 of a CPU.
+.IP \(bu 2
+A slow CPU, an RSA key and more than 200 clients that come at once: some of them
+can wait longer than the 10 s, and have to connect again. Take an EC key there,
+or a higher share. A signature with an RSA key of 4096 bits costs many times as
+much as one with an EC key (P-256), whatever the CPU.
+.IP \(bu 2
+\fBtls.handshakes_delayed\fR counts the clients that had to wait,
+\fBtls.handshake_cpu_ms\fR the CPU time of all handshakes, and the log says at
+most once a minute that new clients wait, when that has gone on for a second. If
+this happens without an attack, the server gets more new clients than the share
+allows (on the host of the table \fB25%\fR were 540 new clients a second with an
+EC key, and \fBunlimited\fR 2,000): raise it when there is CPU to spare.
+.RE
 .IP \(bu 2
 \fBPadding.\fR An answer to a query with the EDNS Padding option is padded to a
 multiple of 468 octets (RFC 7830, RFC 8467), the TSIG record included. (The
@@ -1781,9 +1874,9 @@ messages have the category \fBnetwork\fR and start with \fB[TLS]\fR; the codes
 \fBtls.*\fR are explained in errors.md.
 .IP \(bu 2
 \fB\fBnamed\-checkconf\fB\fR takes all of this but \fBtls\-clients\fR,
-\fBtls\-idle\-timeout\fR and \fBtls\-proxy\-path\fR, which are KariDNS's own: it
-calls them unknown options, and so does \fBnamed\fR. A configuration for both
-servers leaves them out.
+\fBtls\-handshake\-share\fR, \fBtls\-idle\-timeout\fR and
+\fBtls\-proxy\-path\fR, which are KariDNS's own: it calls them unknown options,
+and so does \fBnamed\fR. A configuration for both servers leaves them out.
 .SS Remote control: remote-control { ... } (in options)
 KariDNS only, 0.8. Lets other hosts control this server over UDP, with keys of
 their own and only as far as root allows: \fBkaridns\-ctrl(8)\fR describes both
@@ -4130,20 +4223,27 @@ twice the sum is ample.
 \fIMeaning:\fR Per second; 0 is raised to 1 (BIND). \fBserial\-query\-rate\fR
 limits how many refresh checks start in a second (KariDNS has no separate SOA
 query: the IXFR / SOA check is the query); \fBnotify\-rate\fR the first NOTIFY
-messages of a second, the rest follow at the next ticks.
+messages of a second, the rest wait their turn (one for each zone; "NOTIFY for a
+zone that is out of memory" below).
 .TP 8
 \fBstartup\-notify\-rate\fR
 \fIDefault:\fR \fB20\fR
 .br
 \fIMeaning:\fR Accepted and range-checked, \fBnot enforced\fR: KariDNS sends no
 NOTIFY when it starts (only after a zone changed or a secondary transferred), so
-there is nothing to limit. \fBkaricheck conf\fR says so.
+there is nothing to limit. \fBkaricheck conf\fR says so. BIND sends a NOTIFY for
+every zone at its start; here a NOTIFY that still waited when the server stopped
+(\fBnotify\-delay\fR, \fBnotify\-rate\fR) is not sent after the start:
+\fBkarictl notify <zone>\fR, or the secondary finds the change at its next
+refresh.
 .TP 8
 \fBnotify\-delay\fR
 \fIDefault:\fR \fB5\fR
 .br
 \fIMeaning:\fR Seconds between two sets of NOTIFY messages for one zone; a
-request inside the delay (also \fBkarictl notify\fR) waits for its end.
+request inside the delay (also \fBkarictl notify\fR) waits for its end, and the
+NOTIFY then sent is for the version served at that time. A database zone may
+leave memory meanwhile (\fBmemory\-limit\fR): the NOTIFY waits without it.
 .TP 8
 \fBnotify\-to\-soa yes|no;\fR
 \fIDefault:\fR \fBno\fR
@@ -5675,6 +5775,22 @@ dbstatus\fR and the process's own resident size for a few days before relying on
 a figure. The tables below show the measurements.
 .RS 2
 .PP
+\fBOn a small host (512 MB).\fR The fixed part comes first: with one zone and
+\fBmemory\-limit 4m\fR the Backend had 43 MB in memory and all processes of the
+server 109 MB (6 virtual CPUs, 3 worker threads); with 4,000 zones of 43 records
+83 MB and 150 MB, whether the limit was \fB4m\fR or \fB64m\fR. Under 20,000
+queries a second for all of those zones, with \fBmemory\-limit 4m\fR, the
+Backend had 155 MB: a zone that leaves memory is freed a moment later, and since
+0.8 at most about a quarter of the limit, and what leaves in 50 ms, waits for
+that (0.7: a second of it, up to 90 MB, and 200 MB in all). With the zone store
+in \fBmap\fR mode the resident size also counts the pages of the store's files
+that were read (266 MB with 40,000 such zones, right after the first fill), and
+with thousands of changes a second the pages that are written and not cleaned
+yet (at 5,000 changes a second of 4,000 zones the Backend had 640 MB for a
+moment, 36 MB of it heap) and the journal ring (up to 64 MB, "The journal ring"
+above): the kernel takes the pages of files back when memory is short, so look
+at the free and inactive memory of the host, not at the resident size alone.
+.PP
 \fBMemory by number of zones.\fR The resident size of the Backend (\fBps \-o
 rss\fR) 10 seconds after the load, in MB, one \fBkaridns\fR on an idle
 host. \fISmall\fR is a zone of 11 records (SOA, 2 NS, A, MX, 6 A hosts),
@@ -6241,16 +6357,24 @@ requests of queries wait (for a place, or for an attach) it falls with their
 number P, to the maximum times 4 / (4 + P) (one waiting request: 204 of 256;
 four: 128), never below its old share, a quarter of \fBfetch\-concurrency\fR (at
 least one, at most 32): the fill makes no new request above it then, so a flood
-of queries does not stop the fill (the zones the queries ask for then come out
-of the fill's sequential reads, which are much cheaper than reading a zone by
-name) and the fill does not stop the queries. \fBWhat bounds the load of the
-database during a fill is \fBloader\-threads\fB\fR: the loader's workers read
-(each one statement at a time); the requests in flight only wait in the loader's
-queue (1280 requests; more are answered "busy"). The loader takes every request
-of a query (or of the warm-up) before one of the fill, however long that one
-waited (a query whose zone is on its way as a body of the fill does not wait for
-it: the Backend asks for the zone itself, and the second body is dropped as
-unchanged); a flood of queries can stall the fill, which is counted
+of queries does not stop the fill, and the loader reads a small batch of it (up
+to 16 zones) every 200 ms even when requests of queries never stop - at least
+one of theirs is read between two such batches, and after a batch the loader
+leaves the fill aside for three times as long as it took; 100 times as long (a
+minute at most) while more queries wait than the workers of the loader read at
+once (16 for each: the database has no time to spare then, and the queries would
+lose it), or when one of the last reads took more than 250 ms, because the
+queries that wait for one read more would then wait longer than
+\fBpark\-timeout\fR (the zones the queries ask for then come out of the fill's
+sequential reads, which are much cheaper than reading a zone by name) and the
+fill does not stop the queries. \fBWhat bounds the load of the database during a
+fill is \fBloader\-threads\fB\fR: the loader's workers read (each one statement
+at a time); the requests in flight only wait in the loader's queue (1280
+requests; more are answered "busy"). The loader takes every request of a query
+(or of the warm-up) before one of the fill, however long that one waited (a
+query whose zone is on its way as a body of the fill does not wait for it: the
+Backend asks for the zone itself, and the second body is dropped as unchanged);
+a flood of queries can stall the fill, which is counted
 (\fBstore.ingest.fill_stalled_windows\fR) and said once a minute (\fB[DB] the
 fill of the store made no progress in the last 60 s ...\fR, WARNING), and the
 fill goes on by itself when the queries leave the loader room (a NOTICE says
@@ -6403,6 +6527,19 @@ written in an unlogged fill: a transfer that comes during it ends the fill first
 and its copy is stored once that end is on disk (the zone is served from memory
 meanwhile), so a crash never leaves a copy written in part; a copy that was not
 stored yet is transferred again after the restart.
+.PP
+\fBZones that change and that no query waits for (0.8).\fR The new version of a
+stored zone that is not in memory is read in the background and written to the
+store alone; the next query attaches it from there, as any zone that is not in
+memory, and its NOTIFY goes out without it. So a \fBmemory\-limit\fR that the
+zones the queries ask for exceed all the time does not hold the new versions
+back (0.7 kept such a version in memory, waited for room there first, and went
+on serving the old one). With \fBmemory\-limit\fR, the versions on their way
+take at most a sixteenth of it (one at least), and at most 8 at a time while the
+zones in memory are over the limit. A zone that is in memory is replaced there
+and in the store. With \fBstore none\fR the loader sends the serial, the
+settings and the name servers of such a zone; its old data is not served any
+more, and the next query reads it.
 .PP
 \fBThe state of the start (0.8).\fR The server has one state for the load of the
 database: \fBstarting\fR from the start of the Backend until the loader's first
@@ -7336,22 +7473,24 @@ zone is not taken out while cheaper ones that are only too young would cover
 what is left to free. The bytes of a zone that was taken out count against the
 limit until its entry is freed (a reader of the old snapshot may hold it: after
 the next publication of the zones and the drain of the older snapshot, typically
-100 ms to a second), and are discounted from what the next round has to take
-out. Pinned zones are never taken out (with \fBcache pin;\fR the pinned zones
-alone may exceed the limit: a warning is logged and every other zone is taken
-out). \fBWhat else always stays in memory:\fR the secondary zones and catalog
-zones of the database (\fBSLAVE\fR, \fBCONSUMER\fR: a transfer brings their
-data, no query does), a zone that a dynamic UPDATE or \fBkarictl rollback\fR
-changed, a zone that a zone of \fBkaridns.conf\fR hides while it is in memory, a
-version held for \fBkaridns\-signer\fR (\fBsigner\-wait\fR), and a version that
-the zone store could not write (no room, an I/O error), until it is
-written. They count against the limit with their IXFR differences, at once when
-a transfer makes them bigger. When they hold more than 90% of the limit, the
-line above which no zone is read for a query (the 110% below) moves up with
-them, so that the other zones go on being read, one after the other, and leave
-memory soon after; the server then uses more memory than \fBmemory\-limit\fR,
-and the warning (once a minute) says how much the secondary and catalog zones
-hold and how much the others: raise \fBmemory\-limit\fR above their sum.
+100 ms to a second; with the zone store the cache manager frees such zones
+itself as soon as they hold more than a quarter of the limit), and are
+discounted from what the next round has to take out. Pinned zones are never
+taken out (with \fBcache pin;\fR the pinned zones alone may exceed the limit: a
+warning is logged and every other zone is taken out). \fBWhat else always stays
+in memory:\fR the secondary zones and catalog zones of the database
+(\fBSLAVE\fR, \fBCONSUMER\fR: a transfer brings their data, no query does), a
+zone that a dynamic UPDATE or \fBkarictl rollback\fR changed, a zone that a zone
+of \fBkaridns.conf\fR hides while it is in memory, a version held for
+\fBkaridns\-signer\fR (\fBsigner\-wait\fR), and a version that the zone store
+could not write (no room, an I/O error), until it is written. They count against
+the limit with their IXFR differences, at once when a transfer makes them
+bigger. When they hold more than 90% of the limit, the line above which no zone
+is read for a query (the 110% below) moves up with them, so that the other zones
+go on being read, one after the other, and leave memory soon after; the server
+then uses more memory than \fBmemory\-limit\fR, and the warning (once a minute)
+says how much the secondary and catalog zones hold and how much the others:
+raise \fBmemory\-limit\fR above their sum.
 .IP \(bu 2
 \fBAdmission.\fR A zone that is read because a query waits for it is kept only
 if it is asked for at least as often as the zones the last round took out;
@@ -7594,7 +7733,7 @@ itself. The NOTIFY is asked for when the summary's apex of the new version is
 here (an apex of another version is never used); the ingest thread queues the
 zone (a ring of 1024; a zone that does not fit is marked and queued later by the
 control thread's sweep as the ring empties, so a change of more zones than the
-ring holds is notified in full, 256 zones a second at most; \fBkarictl
+ring holds is notified in full, as fast as \fBnotify\-rate\fR allows; \fBkarictl
 dbstatus\fR: \fBnotify of zones out of memory: queued= deferred=\fR) and the
 control thread, which owns the table of NOTIFYs that await an answer, sends it
 within a second: to the \fBalso\-notify\fR addresses (the zone's
@@ -7634,11 +7773,29 @@ names, or an apex the loader could not give) is read itself, since its NS hosts
 are not known without it (a zone read for a NOTIFY stays in memory afterwards
 and leaves it as any other under \fBmemory\-limit\fR, as with the zone store);
 \fBkarictl notify\fR of a zone out of memory works the same way (before, it
-answered that the zone was hidden and sent nothing). \fBnotify\-delay\fR does
-not apply to a zone that is out of memory (there is no per-zone state to keep it
-in), and the observatory counts of \fBnotify_sent\fR are not kept for it (the
-log line \fB[Notify] zone '...' (data out of memory): NOTIFY to N address(es)\fR
-is).
+answered that the zone was hidden and sent nothing). \fBnotify\-delay\fR applies
+to a zone that is out of memory too: the time of its last NOTIFY, and a NOTIFY
+that waits, are kept for 2048 zones that are out of memory, so a zone in memory
+may be taken out while its NOTIFY waits; its NS hosts, their glue and its
+settings are kept with the NOTIFY, which is sent from them without reading the
+zone. When more NOTIFYs than that wait, the ones that are due first are sent
+before the delay is over (\fB[Notify] more than 2048 NOTIFYs wait ...\fR, once a
+minute); when 3072 wait there is no place left, and the server only remembers
+that the zone is owed a NOTIFY: it reads the zone from the store for it when
+there is room again (up to \fBnotify\-rate\fR zones a second, 64 at least and
+1024 at most). So it is for a stored zone with more than 8 NS names or more than
+8 addresses for one of them; with \fBstore none\fR such a zone stays in memory
+until the next tick (a second), which sends its NOTIFY before the delay is
+over. NOTIFYs also wait there while \fBnotify\-rate\fR or the answers that are
+awaited (256 at a time) leave no room, one for each zone however often it
+changes; when that lasts 30 seconds, the log says once a minute how many wait
+(\fB[Notify] the NOTIFYs of N zones wait ...\fR: raise \fBnotify\-rate\fR). A
+zone that has nobody to notify does not wait, and the NOTIFY of a zone that is
+not served any more (\fBdatabase none;\fR) is dropped. A NOTIFY that waits is
+lost when the server stops, and can also be lost when memory runs out: the
+secondaries find the change at their next refresh. The observatory counts of
+\fBnotify_sent\fR are not kept for it (the log line \fB[Notify] zone '...' (data
+out of memory): NOTIFY to N address(es)\fR is).
 .IP \(bu 2
 \fBA CNAME or the glue of a name server that leads into a zone that is out of
 memory.\fR The answer is what it is without that zone, and the zone is asked for

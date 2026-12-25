@@ -38,6 +38,7 @@
 #include <unistd.h>
 
 #include "dns_tls_conn.h"
+#include "test_fork.h"
 #include "tls_conn.h"
 #include "tls_ring.h"
 
@@ -727,22 +728,82 @@ typedef struct {
   int chan[2];                             /* the opening messages */
 } link_t;
 
-static void *shared(size_t n) {
-  void *const p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
-  if (p == MAP_FAILED) DIE("mmap");
-  return p;
+/* ---- the watchman ----
+ * A part that does not end is ended by a process of its own, which says before that what everybody waits for.  It is there before any thread is: a fork() beside a thread that is just starting can stand still
+ * for ever in a sanitizer build (FreeBSD 15.1: the fork holds the lock of the allocator and wants that of rtld, the new thread the other way round) */
+static struct {
+  _Atomic int64_t end;                     /* of the part that runs (0: none) */
+  char part[160];
+  _Atomic bool linked;                     /* mem and ctl are in use */
+  _Atomic uint32_t still;                  /* parts that did not end in time: a failure, also when one goes on while it is looked at */
+  tls_shm_t stats;
+  ctl_t ctl;
+  _Alignas(4096) tls_link_mem_t mem;
+} *g_watch;
+
+static void watch_say(void) {
+  const tls_link_mem_t *const m = &g_watch->mem;
+  const ctl_t *const c = &g_watch->ctl;
+  printf("  STANDS STILL: %s\n", g_watch->part);
+  if (atomic_load(&g_watch->linked)) {
+    printf("    stop %d, answers %llu, broken %u %u, wrong %u\n", atomic_load(&c->stop), (unsigned long long)atomic_load(&c->answers), atomic_load(&c->bad[0]), atomic_load(&c->bad[1]), atomic_load(&c->wrong));
+    for (int i = 0; i < 2; i++) {
+      const tls_rings_t *const r = i ? &m->b_rings : &m->t_rings;
+      printf("    %-11s word %u, %llu sleeps, bells for it: taken %u, rung %u; LOST %llu\n", i ? "karidns-tls" : "Backend", atomic_load(i ? &m->t_wait.v : &m->b_wait.v), (unsigned long long)atomic_load(&c->sleeps[i]),
+             atomic_load(&r->taken), atomic_load(&r->rung), (unsigned long long)atomic_load(&c->lost[i]));
+    }
+    printf("    Q ring: tail %u, head %u; A ring: tail %u, head %u\n", atomic_load(&m->q_tail.v), atomic_load(&m->q_head.v), atomic_load(&m->a_tail.v), atomic_load(&m->a_head.v));
+  }
+  fflush(stdout);
+  char cmd[600];
+  const long t = (long)getppid();
+  snprintf(cmd, sizeof(cmd), "ps -o pid,ppid,state,time,wchan,command -p $(echo %ld $(pgrep -P %ld) | tr ' ' ','); for p in %ld $(pgrep -P %ld); do procstat -kk $p; done; command -v lldb >/dev/null && timeout -s KILL 60 lldb -b -p %ld -o 'thread backtrace all' -o detach 2>/dev/null | grep -E 'thread #|frame #' | cut -c1-200",
+           t, t, t, t, t);
+  if (system(cmd) != 0) printf("    (no ps or procstat)\n");
+  fflush(stdout);
+}
+
+static void watch_start(void) {
+  g_watch = mmap(NULL, sizeof(*g_watch), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+  if (g_watch == MAP_FAILED) DIE("mmap");
+  fflush(stdout);
+  const pid_t p = test_fork();             /* (it ends with the test) */
+  if (p < 0) DIE("fork");
+  if (p > 0) return;
+  for (;;) {
+    nap_us(100000);
+    const int64_t end = atomic_load(&g_watch->end);
+    if (end == 0 || now_us() < end || end != atomic_load(&g_watch->end)) continue;
+    atomic_fetch_add(&g_watch->still, 1);
+    watch_say();
+    kill(getppid(), SIGKILL);              /* (one that stands in a sanitizer hears no other signal) */
+    _exit(0);
+  }
+}
+
+/* The next part, and how long it may take: many times what it needs */
+static void part(int seconds, const char *fmt, ...) {
+  va_list ap;
+  atomic_store(&g_watch->end, 0);
+  va_start(ap, fmt);
+  vsnprintf(g_watch->part, sizeof(g_watch->part), fmt, ap);
+  va_end(ap);
+  atomic_store(&g_watch->end, now_us() + (int64_t)seconds * 1000000);
 }
 
 static link_t link_new(void) {
-  link_t l = { .mem = shared(sizeof(tls_link_mem_t)), .stats = shared(sizeof(tls_shm_t)), .ctl = shared(sizeof(ctl_t)), .bell = { bell_new(), bell_new() } };
+  if (atomic_load(&g_watch->linked)) DIE("one link at a time");
+  memset(&g_watch->mem, 0, sizeof(g_watch->mem));
+  memset(&g_watch->stats, 0, sizeof(g_watch->stats));
+  memset(&g_watch->ctl, 0, sizeof(g_watch->ctl));
+  atomic_store(&g_watch->linked, true);
+  link_t l = { .mem = &g_watch->mem, .stats = &g_watch->stats, .ctl = &g_watch->ctl, .bell = { bell_new(), bell_new() } };
   if (pipe2(l.chan, O_CLOEXEC | O_NONBLOCK) != 0) DIE("pipe2");
   return l;
 }
 
 static void link_free(link_t *l) {
-  munmap(l->mem, sizeof(tls_link_mem_t));
-  munmap(l->stats, sizeof(tls_shm_t));
-  munmap(l->ctl, sizeof(ctl_t));
+  atomic_store(&g_watch->linked, false);
   close(l->bell[0]);
   close(l->bell[1]);
   close(l->chan[0]);
@@ -971,26 +1032,28 @@ static bool pair_run(const pair_t *p, long ms, bool threads, bool quiet) {
   g_tls_test_late = late_look;
   g_tls_test_old_rule = p->first_rule;
   fflush(stdout);
+  part((int)(ms / 1000) + 120, "%ux%u, answers up to %u, %d us of work, gap %d us, net %d ms%s%s, as %s", p->conns, p->depth, p->alen, p->work_us, p->gap_us, p->net_ms, p->ticker ? ", ticker" : "",
+       p->first_rule ? ", THE FIRST RULE" : "", threads ? "threads" : "processes");
   pid_t child = 0;
   pthread_t th;
   const arg_t arg = { &l, p };
-  if (threads) {
-    if (pthread_create(&th, NULL, thread_backend, (void *)(uintptr_t)&arg) != 0) DIE("pthread_create");
-  } else if ((child = fork()) == 0) {
-    run_backend(&l, p);
-    fflush(stdout);
-    _exit(0);
-  } else if (child < 0) {
-    DIE("fork");
-  }
-  pid_t clock = 0;                         /* the clock of the test: a process of its own, both parties are busy */
-  if ((clock = fork()) == 0) {
+  pid_t clock = 0;                         /* the clock of the test: a process of its own, both parties are busy.  Before the thread: the watchman, above */
+  if ((clock = test_fork()) == 0) {
     const int64_t end = now_us() + ms * 1000;
     while ((now_us() < end || (!atomic_load(&l.ctl->answers) && now_us() < end + 60000000)) && !atomic_load(&l.ctl->stop)) nap_us(5000);
     atomic_store(&l.ctl->stop, true);
     const uint64_t one = 1;
     for (int i = 0; i < 2; i++) (void)!write(l.bell[i], &one, sizeof(one));
     _exit(0);
+  }
+  if (threads) {
+    if (pthread_create(&th, NULL, thread_backend, (void *)(uintptr_t)&arg) != 0) DIE("pthread_create");
+  } else if ((child = test_fork()) == 0) {
+    run_backend(&l, p);
+    fflush(stdout);
+    _exit(0);
+  } else if (child < 0) {
+    DIE("fork");
   }
   const int64_t t0 = now_us();
   run_front(&l, p);
@@ -1193,6 +1256,7 @@ static void hostile_backend(const link_t *l, int mode) {
 static void hostile_round(uint64_t seed, bool front, long seen[TLS_BAD_N], long *whole) {
   static const pair_t p = { .conns = 8, .depth = 4, .alen = 3000, .park = 2, .net_ms = 20, .lost_ms = 10000 };
   link_t l = link_new();
+  part(120, "a hostile peer: %s taken over, seed %llu", front ? "karidns-tls" : "the Backend", (unsigned long long)seed);
   g_rng = seed * 0x9e3779b97f4a7c15u + 12345;
   const int mode = (int)rnd(6);            /* 0 words, 1 frames, 2 both, 3 bells, 4 frames that are right nearly always, 5 an honest one that dies */
   g_pair = &p;
@@ -1200,7 +1264,7 @@ static void hostile_round(uint64_t seed, bool front, long seen[TLS_BAD_N], long 
   g_wait_of[0] = &l.mem->b_wait.v;
   g_wait_of[1] = &l.mem->t_wait.v;
   fflush(stdout);
-  const pid_t peer = fork();
+  const pid_t peer = test_fork();
   if (peer < 0) DIE("fork");
   if (peer == 0) {
     if (mode == 5 && front) run_front(&l, &p);
@@ -1210,7 +1274,7 @@ static void hostile_round(uint64_t seed, bool front, long seen[TLS_BAD_N], long 
     _exit(0);
   }
   const long ms = 2 + rnd(30);
-  const pid_t clock = fork();
+  const pid_t clock = test_fork();
   if (clock < 0) DIE("fork");
   if (clock == 0) {
     nap_us(ms * 1000);
@@ -1252,6 +1316,8 @@ static void test_hostile(long rounds, uint64_t seed) {
 
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
+  watch_start();
+  part(200, "the models, and the parts without a partner");
   if (argc == 3 && strcmp(argv[1], "soak") == 0) {
     const int64_t end = now_us() + atoll(argv[2]) * 1000000;
     /* the control first: a machine on which the first rule never loses would prove nothing */
@@ -1263,6 +1329,7 @@ int main(int argc, char **argv) {
     test_bell();
     test_sleep();
   } else if (argc == 3 && strcmp(argv[1], "fences") == 0) {
+    part(3600, "the fences");
     test_fences((uint32_t)strtoul(argv[2], NULL, 10));
   } else if (argc == 13 && strcmp(argv[1], "pair") == 0) {
     int v[11];
@@ -1285,6 +1352,7 @@ int main(int argc, char **argv) {
     test_hostile(150, 1);
 #endif
   }
+  CHECK(atomic_load(&g_watch->still) == 0);
   printf("%ld checks, %ld failed\n", g_checks, g_failed);
   return g_failed ? 1 : 0;
 }

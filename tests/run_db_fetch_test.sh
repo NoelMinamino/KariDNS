@@ -88,9 +88,9 @@ run reload hold:500
 has "the loader ended well when the Backend closed the first stream during a batch" '^DONE answers=0 loader=0$'
 
 echo "== priorities: 0 before 1 before 2 while the thread is busy (aging switched off: the queue waits a long time here)"
-KARIDNS_FETCH_AGING_MS=3600000; export KARIDNS_FETCH_AGING_MS
+KARIDNS_FETCH_AGING_MS=3600000; KARIDNS_FETCH_SHARE_MS=3600000; export KARIDNS_FETCH_AGING_MS KARIDNS_FETCH_SHARE_MS
 run req:1:big.test.:1:0 begin:1 req:2:small.test.:2:0 req:3:small.test.:1:0 req:4:small.test.:0:0 queued wait:4
-unset KARIDNS_FETCH_AGING_MS
+unset KARIDNS_FETCH_AGING_MS KARIDNS_FETCH_SHARE_MS
 order=$(grep -E '^(ANS|FAILED)' "$T/out" | sed -E 's/^[A-Z]+ id=([0-9]+).*/\1/' | tr '\n' ' ')
 [ "$order" = "1 4 3 2 " ] && pass "the answers come in the order 1 (busy), 4 (priority 0), 3 (1), 2 (2)" || { fail "answer order '$order'"; cat "$T/out"; }
 has "the big zone arrived whole" '^ANS id=1 zone=big.test. kind=primary summary=0 .* rr=30003 '
@@ -108,8 +108,14 @@ run req:1:big.test.:1:0 begin:1 req:2:small.test.:1:0 queued hold:600 req:3:smal
 unset KARIDNS_FETCH_AGING_MS
 order=$(fetch_order)
 [ "$order" = "1 3 4 2 " ] && pass "without aging the priority 1 request comes after the priority 0 ones" || { fail "answer order '$order'"; head -30 "$T/out"; }
-echo "== 0.7 first-fill latency: a request of the fill (priority 2) never goes first, however long it waited"
+echo "== a request of the fill (priority 2) that waited longer than its bound (200 ms) goes next: the share of the fill (0.8)"
 run req:1:big.test.:1:0 begin:1 req:2:small.test.:2:0 queued hold:600 req:3:small.test.:0:0 req:4:small.test.:0:0 flood:20:small.test. queued wait:24
+order=$(fetch_order | cut -d' ' -f1-3)
+[ "$order" = "1 2 3" ] && pass "the priority 2 request is read right after the busy one" || { fail "answer order '$order'"; head -30 "$T/out"; }
+echo "== the share switched off: it never goes first, however long it waited (0.7 first-fill latency)"
+KARIDNS_FETCH_SHARE_MS=3600000; export KARIDNS_FETCH_SHARE_MS
+run req:1:big.test.:1:0 begin:1 req:2:small.test.:2:0 queued hold:600 req:3:small.test.:0:0 req:4:small.test.:0:0 flood:20:small.test. queued wait:24
+unset KARIDNS_FETCH_SHARE_MS
 order=$(fetch_order | awk '{print $1, $NF}')
 [ "$order" = "1 2" ] && pass "the priority 2 request that waited 600 ms is the last one" || { fail "first and last answer '$order'"; head -30 "$T/out"; }
 

@@ -40,6 +40,7 @@
 #include "dns_tls_link.h"
 #include "dns_tls_sup.h"
 #include "linger_sock.h"
+#include "test_fork.h"
 #include "tls_ctx.h"
 #include "tls_msg.h"
 #include "tls_test_certs.h"
@@ -205,13 +206,15 @@ static void test_reload_wait(void) {
   atomic_store(&shm.listeners_down, 5);
   atomic_store(&shm.down_why, UINT32_MAX - 1);
   atomic_store(&shm.down_detail, UINT32_MAX - 2);
+  atomic_store(&shm.handshakes_delayed, UINT64_MAX - 15);
+  atomic_store(&shm.handshake_cpu_us, UINT64_MAX);
   const size_t sn = tls_format_stats(st, sizeof(st), UINT64_MAX - 14);
   CHECK(sn == strlen(st) && sn < sizeof(st) - 1);
 #define U(n) "18446744073709551" #n "\n"
   CHECK(strcmp(st, "tls.enabled=1\ntls.running=1\ntls.active=4294967295\ntls.accepted=" U(615) "tls.refused=" U(614) "tls.handshakes=" U(613) "tls.handshake_errors=" U(612)
                    "tls.memory_closes=" U(611) "tls.reloads=" U(610) "tls.reload_errors=" U(609) "tls.starts=" U(608) "tls.listeners_down=2\ntls.listeners_closed=0\ntls.late_wakes=" U(607)
                    "tls.unanswered=" U(606) "tls.late_answers=" U(605) "tls.link_broken=" U(604) "tls.channel_full=" U(603) "tls.updates_refused=" U(602)
-                   "tls.queries=" U(601) "tls.down_why=4294967294\ntls.down_detail=4294967293\n") == 0);
+                   "tls.queries=" U(601) "tls.down_why=4294967294\ntls.down_detail=4294967293\ntls.handshakes_delayed=" U(600) "tls.handshake_cpu_ms=18446744073709551\n") == 0);
 #undef U
   close(req[0]);
   close(req[1]);
@@ -546,7 +549,7 @@ static int kid_main(int argc, char **argv) {
         atomic_fetch_add(c ? &shm->reloads : &shm->reload_errors, 1);
         SSL_CTX_free(c);
       } else if (n == 0 && m.magic == TLS_MSG_MAGIC && m.type == TLS_MSG_COMMIT) {
-        kid_say("<6>[TLS] the set is complete, idle %u ms, first %u ms, handshake %u ms\n", m.idle_ms, m.initial_ms, m.handshake_ms);
+        kid_say("<6>[TLS] the set is complete, idle %u ms, first %u ms, handshake %u ms, share %u\n", m.idle_ms, m.initial_ms, m.handshake_ms, m.handshake_share);
         atomic_store(&shm->listeners_down, ~have & 1u);
         atomic_store(&shm->set_refused, m.refused + refused);
         atomic_store(&shm->set_seq, m.seq);
@@ -622,7 +625,7 @@ static void test_sup(void) {
   put_file("a.key", g_a.key);
   klog_set_hook(hook);
   static const char *const fmt = "tls t { cert-file \"%s/a.crt\"; key-file \"%s/%s\"; };\n"
-    "options { listen-on port 5399 { 127.0.0.1; }; listen-on-v6 { none; }; listen-on port %d tls t { 127.0.0.1; }; tls-proxy-path \"%s\"; tls-clients 7; tls-idle-timeout 50; tcp-initial-timeout 40; tcp-send-buffer 61440; tcp-receive-buffer 45056; };\n";
+    "options { listen-on port 5399 { 127.0.0.1; }; listen-on-v6 { none; }; listen-on port %d tls t { 127.0.0.1; }; tls-proxy-path \"%s\"; tls-clients 7; tls-idle-timeout 50; tls-handshake-share 33%%; tcp-initial-timeout 40; tcp-send-buffer 61440; tcp-receive-buffer 45056; };\n";
 #define CONF(key, prt, prog) (snprintf(conf, sizeof(conf), fmt, g_dir, g_dir, key, prt, prog), snprintf(cpath, sizeof(cpath), "%s", put_file("t.conf", conf)), load(conf))
 
   /* without a listener: nothing at all */
@@ -667,6 +670,9 @@ static void test_sup(void) {
   socklen_t ndl = sizeof(nd), acl = sizeof(ac);
   CHECK(getsockopt(g_tls_listen_fd[0], IPPROTO_TCP, TCP_NODELAY, &nd, &ndl) == 0 && nd != 0);       /* (nobody can set it on an accepted socket) */
   CHECK(getsockopt(g_tls_listen_fd[0], SOL_SOCKET, SO_ACCEPTCONN, &ac, &acl) == 0 && ac != 0);
+  struct linger cut = { 0, 77 };
+  socklen_t cutl = sizeof(cut);
+  CHECK(getsockopt(g_tls_listen_fd[0], SOL_SOCKET, SO_LINGER, &cut, &cutl) == 0 && cut.l_onoff != 0 && cut.l_linger == 0);      /* (a client that is cut leaves nothing in the kernel) */
   int far;
   const int peer = linger_peer(&far);
   CHECK(!linger_send(g_tls_req_fd, linger_sock(6, far)));    /* (a pipe: a Backend that has been taken over sends the manager numbers, and no descriptor) */
@@ -686,7 +692,7 @@ static void test_sup(void) {
   CHECK(child_sup_wait_ms() == 1000);
   child_sup_start_all();
   CHECK(s.g.p[0].pid > 0 && (pid_t)atomic_load(&g_tls_shm->pid) == s.g.p[0].pid && s.ctl_theirs == -1);
-  CHECK(SUP_UNTIL(v64(&g_tls_shm->reloads) == 1 && logged("CN=a.example.test") && logged("the set is complete, idle 5000 ms, first 4000 ms, handshake 4000 ms"), 10000));
+  CHECK(SUP_UNTIL(v64(&g_tls_shm->reloads) == 1 && logged("CN=a.example.test") && logged("the set is complete, idle 5000 ms, first 4000 ms, handshake 4000 ms, share 33"), 10000));
   CHECK(logged("[TLS] rights 1 1 1 1 1 1 1, more: 0") == 1 && logged("the memory of the link: 1") == 1);
   CHECK(logged("up, listeners 1, max-clients 7, nofile 71") == 1 && logged("more than readable") == 0 && logged("tls 't' for 1, set 0:") == 1);
   /* its link: the Backend's part came, and both have the same memory, channel and bell; nothing of it stays in the manager */
@@ -873,7 +879,7 @@ static void test_sup(void) {
   /* a process that is not the manager keeps nothing; the Backend its own ends */
   fflush(stdout);
   for (int role = CHILD_ROLE_BACKEND; role <= CHILD_ROLE_BROKER; role++) {
-    const pid_t p = fork();
+    const pid_t p = test_fork();
     if (p == 0) {
       child_sup_close_in_child((child_role_t)role);
       cap_rights_t w, have;

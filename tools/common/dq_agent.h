@@ -1,4 +1,4 @@
-/* one load generator drives others: the agent and the controller of the client tools (dnsqps, dnsherd).
+/* one load generator drives others: the agent and the controller of the client tools (dnsqps, dnsswarm).
  * One process (the controller, --agents) drives others (--agent ADDR:PORT) over TCP: the agents take the run parameters, set up, say READY, wait for GO, run,
  * and send the result, which the controller adds to its own.  A control message is a 4-byte big-endian length (1 .. DQ_MSG_MAX) and that many bytes of
  * lines: the first line is the verb, the others are key=value.  What the options are and what a result holds is the tool's: it gives the functions of

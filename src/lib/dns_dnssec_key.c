@@ -72,7 +72,7 @@ static int b64_val(char c) {
 
 /* A whole number of 4-character quanta, the alphabet only, '=' at the very end (at most 2).  0 and *olen; -1 when the text is not
  * base64 or the octets do not fit cap (a value longer than the buffer is refused, never cut: a cut RSA modulus is another key). */
-static int b64_decode(const char *v, size_t n, uint8_t *out, size_t cap, size_t *olen) {
+int dns_dnssec_b64_decode(const char *v, size_t n, uint8_t *out, size_t cap, size_t *olen) {
     if (n == 0 || n % 4 != 0) return -1;
     size_t pad = 0;
     if (v[n - 1] == '=') pad++;
@@ -158,7 +158,7 @@ static int field_octets(const kline_t *lines, size_t n, const char *name, uint8_
         set_err(err, errlen, "the key content has no \"%s:\" line", name);
         return -1;
     }
-    if (b64_decode(l->val, l->vlen, buf, cap, olen) != 0) {
+    if (dns_dnssec_b64_decode(l->val, l->vlen, buf, cap, olen) != 0) {
         set_err(err, errlen, "\"%s:\" is not base64 or is too long", name);
         return -1;
     }

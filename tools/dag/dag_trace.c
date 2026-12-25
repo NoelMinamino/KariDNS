@@ -1,6 +1,7 @@
 #include "dag_trace.h"
 #include "dag_output_yaml.h"
 #include "dag_trace_common.h"
+#include "dag_transport.h"
 
 typedef struct {
     const char *server;
@@ -26,39 +27,27 @@ static int shown_len(const char *name) {
     return (int)(len > 1 ? dns_name_len_no_root(name, len) : len);
 }
 
-/* Can this host use the family at all? (isc_net_probeipv4(), isc_net_probeipv6()) */
-static bool family_usable(int family) {
-    const int s = (int)socket(family, SOCK_DGRAM, 0);
-    if (s < 0) return false;
-    close(s);
-    return true;
-}
-
-/* The addresses of a host name from the system, as dig finds them (isc_getaddresses()): how many of them, at most cap, are in ips.  With neither -4 nor -6 the family that the host can
- * use; when it can use both, AI_ADDRCONFIG: a host without an IPv6 address does not ask for AAAA, and does not wait for a resolver that is silent once more for it */
+/* The addresses of a host name from the system (dag_host_addresses()): how many of them, at most cap, are in ips */
 static int system_addresses(const char *name, int family, char ips[][64], int cap) {
     char clean[256];
     snprintf(clean, sizeof(clean), "%.*s", shown_len(name), name);
-    struct addrinfo hints, *res = NULL;
-    memset(&hints, 0, sizeof(hints));
-    if (family == AF_UNSPEC && !family_usable(AF_INET6)) family = AF_INET;
-    else if (family == AF_UNSPEC && !family_usable(AF_INET)) family = AF_INET6;
-    hints.ai_family = family;
-    hints.ai_socktype = SOCK_STREAM;
-#ifdef AI_ADDRCONFIG
-    if (family == AF_UNSPEC) hints.ai_flags = AI_ADDRCONFIG;
-#endif
-    int n = 0, rc = getaddrinfo(clean, NULL, &hints, &res);
-    if (rc == EAI_BADFLAGS && hints.ai_flags) {   /* (a system that has the flag and does not know it) */
-        hints.ai_flags = 0;
-        rc = getaddrinfo(clean, NULL, &hints, &res);
-    }
-    if (rc != 0) return 0;
+    struct addrinfo *res = NULL;
+    int n = 0;
+    if (dag_host_addresses(clean, NULL, family, &res) != 0) return 0;
     for (struct addrinfo *p = res; p && n < cap; p = p->ai_next) {
         if (p->ai_family == AF_INET) inet_ntop(AF_INET, &((struct sockaddr_in *)p->ai_addr)->sin_addr, ips[n++], 64);
         else if (p->ai_family == AF_INET6) inet_ntop(AF_INET6, &((struct sockaddr_in6 *)p->ai_addr)->sin6_addr, ips[n++], 64);
     }
     if (res) freeaddrinfo(res);
+    return n;
+}
+
+/* a query for the server that was given: at every address of its name, one after the other, until one answers */
+static ssize_t exchange_with_server(const char *server, int port, const query_opts_t *qo, const uint8_t *pkt, size_t pkt_len, uint8_t *resp, size_t resp_cap, int timeout_sec, bool use_tcp) {
+    ssize_t n;
+    dag_server_first_address();
+    do n = do_dns_exchange_auto(server, port, qo, pkt, pkt_len, resp, resp_cap, timeout_sec, use_tcp);
+    while ((n <= 0 || (qo->nofail && n >= 12 && (resp[3] & 0x0F) == 2)) && dag_server_next_address(server, qo->pref_family));   /* (+nofail: SERVFAIL is no answer) */
     return n;
 }
 
@@ -73,7 +62,7 @@ static int resolve_ns_addr_type(const char *ns_name, uint16_t qtype, const ns_re
     size_t res_qlen = build_and_sign_query(res_qbuf, sizeof(res_qbuf), ns_name, qtype, &resolve_qo, res_req_mac, &res_req_mac_len);
     if (res_qlen == 0) return count;
     uint8_t res_resp[4096];
-    ssize_t res_n = do_dns_exchange_auto(rsv->server, rsv->port, &resolve_qo, res_qbuf, res_qlen, res_resp, sizeof(res_resp), resolve_qo.timeout_sec, use_tcp);
+    ssize_t res_n = exchange_with_server(rsv->server, rsv->port, &resolve_qo, res_qbuf, res_qlen, res_resp, sizeof(res_resp), resolve_qo.timeout_sec, use_tcp);
     if (res_n <= 12) return count;
     if (!trace_tsig_verified(resolve_qo.want_tsig, &resolve_qo.tsig_key, res_resp, (size_t)res_n, res_req_mac, res_req_mac_len, true))
         return count;   /* T1-M1: the addresses of a reply that does not verify are not used */
@@ -189,7 +178,7 @@ static int run_trace_query_impl(const char *qname, const char *server, const cha
 
     struct timespec start_ts, end_ts;
     clock_gettime(CLOCK_MONOTONIC, &start_ts);
-    ssize_t root_n = do_dns_exchange_auto(eff_server, port, &root_qo, root_qbuf, root_qlen, root_resp, 65535, root_qo.timeout_sec, eff_use_tcp);
+    ssize_t root_n = exchange_with_server(eff_server, port, &root_qo, root_qbuf, root_qlen, root_resp, 65535, root_qo.timeout_sec, eff_use_tcp);
     clock_gettime(CLOCK_MONOTONIC, &end_ts);
 
     if (root_n <= 0) {
@@ -454,7 +443,7 @@ int run_nssearch(const char *qname, const char *server, int port, bool use_tcp, 
     uint8_t resp[65535];
     struct timespec start_ts, end_ts;
     clock_gettime(CLOCK_MONOTONIC, &start_ts);
-    ssize_t n = do_dns_exchange_auto(eff_server, port, &ns_qo, qbuf, qlen, resp, sizeof(resp), ns_qo.timeout_sec, eff_use_tcp);
+    ssize_t n = exchange_with_server(eff_server, port, &ns_qo, qbuf, qlen, resp, sizeof(resp), ns_qo.timeout_sec, eff_use_tcp);
     clock_gettime(CLOCK_MONOTONIC, &end_ts);
     if (n > 0) {
         int dt_ms = timespec_diff_ms(&start_ts, &end_ts);

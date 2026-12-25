@@ -1,4 +1,4 @@
-.TH KARIDNS 8 "2026-12-24" "KariDNS" "KariDNS Manual"
+.TH KARIDNS 8 "2026-12-25" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns \- Authoritative DNS Server Daemon for FreeBSD
@@ -2196,10 +2196,13 @@ The SQL files for the databases (\fBkaridns_ext.*.sql\fR,
 \fBkaridns_writer_role.pgsql.sql\fR); \fBdb/\fR in a source tree. See
 \fBkaridns\-dbloader(8)\fR.
 .TP 8
+\fB/usr/local/share/karidns/monitoring/\fR
+The scripts and configurations of \fBmonitoring.md\fR.
+.TP 8
 \fB/usr/local/share/doc/karidns/\fR
 These manuals (\fBkaridns.md\fR, \fBkarictl.md\fR, \fBkaricheck.md\fR,
-\fBerrors.md\fR, \fBdag.md\fR, \fBdag_replay.md\fR and, with the loader,
-\fBkaridns\-dbloader.md\fR, \fBkaridns\-zone.md\fR and
+\fBerrors.md\fR, \fBmonitoring.md\fR, \fBdag.md\fR, \fBdag_replay.md\fR and,
+with the loader, \fBkaridns\-dbloader.md\fR, \fBkaridns\-zone.md\fR and
 \fBkaridns\-signer.md\fR).
 .SH SEE ALSO
 karidns.conf(5)
@@ -2224,6 +2227,9 @@ database (modes, serial rules, views, the writer role, backups)
 .IP \(bu 2
 \fBError codes\fR \[u2014] The error codes of the log: meaning, likely cause,
 what to do
+.IP \(bu 2
+\fBMonitoring\fR \[u2014] What to watch, probes from outside, syslogd,
+Prometheus, Fluent Bit
 .IP \(bu 2
 \fBMIGRATING\fR \[u2014] Moving to KariDNS from BIND, PowerDNS, tinydns, NSD or
 Knot DNS

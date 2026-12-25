@@ -40,6 +40,7 @@ typedef struct {
                                             * TLS_MSG_COMMIT: the reload this set answers (0: none), whatever became of it */
   uint32_t refused;                        /* TLS_MSG_COMMIT: how many profiles of the set the manager could not even open */
   uint32_t idle_ms, initial_ms, handshake_ms;      /* TLS_MSG_COMMIT: the time limits of a connection (cfg_tls_idle_ms() ...); 0: as they are */
+  uint32_t handshake_share;                /* TLS_MSG_COMMIT: tls-handshake-share, percent of a CPU, 100: no limit; 0: as it is */
 } tls_ctx_msg_t;
 
 /* How karidns-tls ends, when it is not a signal: 0 it was told to (--role check: everything can be used), 1 what its last line says */
@@ -60,6 +61,8 @@ typedef struct {
   _Atomic uint32_t pid;                    /* karidns-tls (0: not running); written by the manager */
   _Atomic uint64_t accepted, refused;      /* refused: closed at accept, tls-clients were open (or the listener had no certificate) */
   _Atomic uint64_t handshakes, handshake_errors;
+  _Atomic uint64_t handshakes_delayed;     /* connections whose handshake had to wait for tls-handshake-share */
+  _Atomic uint64_t handshake_cpu_us;       /* the CPU time of all handshakes */
   _Atomic uint64_t memory_closes;          /* connections closed because too many answers waited for clients that do not read */
   _Atomic uint64_t reloads, reload_errors; /* certificates loaded / refused, the ones of the start included */
   _Atomic uint64_t starts;                 /* of karidns-tls; written by the manager */

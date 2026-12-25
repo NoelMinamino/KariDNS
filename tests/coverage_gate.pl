@@ -78,13 +78,13 @@ my %tier_b_files = map { $_ => 1 } (
 
 my %tier_c_files = map { $_ => 1 } (
     "tools/dag/dag.c", "tools/dag/dag_output_yaml.c", "tools/dag/dag_batch.c", "tools/dag/dag_plus_opts.c",
-    "tools/dag/dag_axfr_client.c", "tools/dag/dag_trace.c", "tools/dag/dag_trace_common.c",
+    "tools/dag/dag_axfr_client.c", "tools/dag/dag_xfr_scan.c", "tools/dag/dag_trace.c", "tools/dag/dag_trace_common.c",
     "tools/dag/dag_iter.c", "tools/dag/dag_roothints.c", "tools/common/dag_idn.c", "tools/dag/dag_tsig_client.c",
     "tools/dag/dag_edns_client.c", "tools/dag/dag_transport.c", "tools/dag/dag_replay.c",
     "tools/dag/dag_pcap_l4.c", "tools/dag/dag_tcp_reassembly.c", "tools/dag/dag_http.c", "tools/dag/dag_tls.c", "tools/dag/dag_send.c",
-    "tools/common/dq_plat.c", "tools/common/dq_close.c", "tools/common/dq_text.c", "tools/common/dq_hist.c", "tools/common/dq_tcp_rx.c", "tools/common/dq_resp.c", "tools/common/dq_agent.c",   # shared by dnsqps and dnsherd
-    "tools/dnsherd/dnsherd.c", "tools/dnsherd/dnsherd_opts.c", "tools/dnsherd/dnsherd_client.c", "tools/dnsherd/dnsherd_cache.c", "tools/dnsherd/dnsherd_msg.c", "tools/dnsherd/dnsherd_load.c",
-    "tools/dnsherd/dnsherd_loop.c", "tools/dnsherd/dnsherd_io.c", "tools/dnsherd/dnsherd_report.c", "tools/dnsherd/dnsherd_agent.c",
+    "tools/common/dq_plat.c", "tools/common/dq_close.c", "tools/common/dq_text.c", "tools/common/dq_hist.c", "tools/common/dq_tcp_rx.c", "tools/common/dq_resp.c", "tools/common/dq_agent.c",   # shared by dnsqps and dnsswarm
+    "tools/dnsswarm/dnsswarm.c", "tools/dnsswarm/dnsswarm_opts.c", "tools/dnsswarm/dnsswarm_client.c", "tools/dnsswarm/dnsswarm_cache.c", "tools/dnsswarm/dnsswarm_msg.c", "tools/dnsswarm/dnsswarm_load.c",
+    "tools/dnsswarm/dnsswarm_loop.c", "tools/dnsswarm/dnsswarm_io.c", "tools/dnsswarm/dnsswarm_report.c", "tools/dnsswarm/dnsswarm_agent.c",
     "tools/common/dnstap_decode.c", "tools/tapstat/tapstat_core.c",   # 0.6.1 M3: the dnstap decoder shared by dag --replay and karidns-tapstat; the Frame Streams reader and the aggregator
     "tools/admin/karicheck.c", "tools/admin/karictl.c", "tools/admin/karictl_report.c", "tools/admin/karictl_remote.c", "tools/admin/karidns_zone.c", "tools/admin/karidns_signzone.c",
     "dns_zone_lint.c",   # the zone checks of karicheck (moved out of tools/admin/karicheck.c in B12; karidns-dbloader --check runs them too)

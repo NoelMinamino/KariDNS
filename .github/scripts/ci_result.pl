@@ -69,8 +69,8 @@ for (['ran and passed', \@passed], ['not needed for this change', \@not_needed],
 if (grep { /^macos:/ } @failed) {
     my $shared = out('changes', 'shared');
     push @text, $shared eq 'false'
-        ? 'note: macOS has no good result; this change touches neither dag, dnsqps, dnsherd nor code they build.  If the job got no runner (flake row 116) three times, the merge rule lets it pass; any other failure does not.'
-        : 'note: macOS has no good result and this change touches dag, dnsqps, dnsherd or code they build (or that is unknown): run the job again.';
+        ? 'note: macOS has no good result; this change touches neither dag, dnsqps, dnsswarm nor code they build.  If the job got no runner (flake row 116) three times, the merge rule lets it pass; any other failure does not.'
+        : 'note: macOS has no good result and this change touches dag, dnsqps, dnsswarm or code they build (or that is unknown): run the job again.';
 }
 push @text, @failed ? 'CI result: FAILED - do not merge' : 'CI result: OK - every job this change needs has passed';
 

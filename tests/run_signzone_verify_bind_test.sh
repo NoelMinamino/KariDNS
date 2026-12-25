@@ -36,5 +36,22 @@ for v in "nsec:" "nsec3:-3 -" "optout:-3 - -A"; do
 done
 perl "$HERE/signzone_verify_mutants.pl" "$TMP" "$SZ" $INC $EXP $NOW
 rc=$?
+# Labels 0: a wildcard of the root ("*."; RFC 4034 section 3.1.3).  The RRSIG of "*. TXT" over the same TXT RRset of another name is the signature of its expansion (section 3.1.8.3): good
+# at a name of one label and at a name of four long ones, and not good when the TXT is another one.
+L=$(perl -e 'print "a" x 63')
+RK=$(dnssec-keygen -q -a ED25519 -f KSK -K . . 2>/dev/null) || { echo "[-] FAIL: dnssec-keygen: no key for the root"; exit 1; }
+{ printf '$TTL 300\n. IN SOA ns1. hm. 1 7200 3600 1209600 300\n. IN NS ns1.\nns1. IN A 192.0.2.1\n*. IN TXT "w"\nfoo. IN TXT "w"\n%s.%s.%s.com. IN TXT "w"\nother. IN TXT "o"\n' $L $L $L
+  sed '/^;/d; s/ IN DNSKEY/ 300 IN DNSKEY/' $RK.key; } > root.in
+dnssec-signzone -q -z -o . -N keep -O full -f root.s -s $INC -e $EXP -j 0 root.in $RK >/dev/null 2>&1 || { echo "[-] FAIL: dnssec-signzone (the root)"; exit 1; }
+for c in "sanity 0 ^none" "expansion 0 ^(foo|a+[.]a+[.]a+[.]com)[.]" "wrong_txt 1 ^other[.]" "expansion_then_wrong 1 ^(a+[.]a+[.]a+[.]com|other)[.]"; do
+    set -- $c
+    perl -e 'my ($re, $f) = @ARGV; open my $h, "<", $f or die; my @l = <$h>; my ($w) = map { /RRSIG\s+(TXT .*)/ } grep { /^\*[.]\s/ } @l; $w =~ /^TXT \d+ 0 / or die "no RRSIG with Labels 0";
+             for (@l) { s/RRSIG\s+TXT .*/RRSIG $w/ if /$re/; print }' "$3" root.s > root.$1 || { echo "[-] FAIL: root-$1"; rc=1; }
+    dnssec-verify -z -o . root.$1 > root.b 2>&1; brc=$?
+    "$SZ" verify -z -o . root.$1 > root.o 2>&1; orc=$?
+    nb=$(grep -c "No correct ED25519 signature for" root.b); no=$(grep -c "No correct ED25519 signature for" root.o)
+    if [ $brc = $2 ] && [ $orc = $2 ] && [ "$nb" = "$no" ]; then echo "  PASS: root-$1: exit $brc, $nb bad signature(s), as BIND"
+    else echo "  FAIL: root-$1: BIND exits $brc ($nb bad signatures), we exit $orc ($no), $2 expected"; tail -3 root.o | cut -c1-200; rc=1; fi
+done
 [ $rc -eq 0 ] && echo "[+] PASS: karidns-signzone verify decides as BIND dnssec-verify does on the mutants" || echo "[-] FAIL: karidns-signzone verify differs from BIND on a mutant"
 exit $rc

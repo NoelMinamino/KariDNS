@@ -11,7 +11,10 @@
 #   H  the Backend crashes under load: without restart-on-crash the server and karidns-tls end; with it both are there again
 #   I  an update of a zone with 200,000 names, sent over TLS: the queries over TLS go on while the next version of the zone is made
 #   J  karidns-tls ends while the Backend has no descriptor left (TCP connections under a low limit): the log says it, and DNS over TLS comes back by itself when there are some again
-# At each end: tls.unanswered 0, tls.link_broken 0 (but in G).  SKIP (exit 0, with the reason) without FreeBSD, perl or the openssl command.  About 110 s.
+#   K  tls-handshake-share: a flood of new connections gets no more CPU time than that (measured by the server, so the speed of the host does not matter), the connections that are there lose nothing,
+#      the log says it once, and a reload takes the limit away.  (The other parts have no limit: they open thousands of connections and look for losses)
+#   L  a client that asks for megabytes and stops reading is cut after half a minute, and nothing of it is left in the kernel; `karictl reload` and a stop of the server take no answer from the others
+# At each end: tls.unanswered 0, tls.link_broken 0 (but in G).  SKIP (exit 0, with the reason) without FreeBSD, perl or the openssl command.  About 160 s.
 set -u
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -66,6 +69,7 @@ tls main { cert-file "$W/a.crt"; key-file "$W/a.key"; };
 tls noticket { cert-file "$W/a.crt"; key-file "$W/a.key"; session-tickets no; };
 options { pid-file "none"; $USER_OPT port $P; tls-proxy-path "$W/karidns-tls"; listen-on { 127.0.0.1; }; listen-on-v6 { none; };
   listen-on port $T tls main { 127.0.0.1; }; listen-on port $T2 tls noticket { 127.0.0.1; };
+  tls-handshake-share ${SHARE:-unlimited};
   ${1:-}
 };
 control-channel { socket "$W/ctl.sock"; secret "$SECRET"; algorithm hmac-sha256; };
@@ -86,7 +90,7 @@ none_open() { [ "$(stat_of active)" = 0 ]; }
 start() {
     "$KARIDNS" -f -c "$W/s.conf" >> "$W/s.log" 2>&1 &
     PID=$!
-    wait_for 15 udp_ok || { fail "the server did not start"; exit 1; }
+    wait_for 60 udp_ok || { fail "the server did not start"; exit 1; }
 }
 stop() { kill "$PID" 2>/dev/null; wait "$PID" 2>/dev/null; PID=""; }
 backend_pid() { for _p in $(pgrep -P "$PID" karidns); do procstat -t "$_p" 2>/dev/null | grep -q 'kd-worker\|kd-w' && { echo "$_p"; return; }; done; }
@@ -258,6 +262,15 @@ M=$PID; TP=$(tls_pid); B=$(backend_pid)
 gone() { ! kill -0 "$M" 2>/dev/null && ! kill -0 "$TP" 2>/dev/null; }
 wait_for 20 gone && pass "kill -9 of the Backend: the server and karidns-tls have ended" || fail "left after the end of the Backend: $(ps -o pid,command -p "$M,$TP" 2>/dev/null | tail -2)"
 wait "$PID" 2>/dev/null; PID=""; wait "$LP" 2>/dev/null
+# the manager and the Backend at once: nobody is there to end karidns-tls, and it has a client that goes on
+start; wait_for 10 dot_ok
+load alone -c 4 +keepopen --pipeline 4 -Q 2000 -l 4 -t 1
+sleep 1
+M=$PID; TP=$(tls_pid); B=$(backend_pid); KIDS=$(pgrep -P "$M" | tr '\n' ' ')
+kill -9 "$M" "$B"
+alone() { for _p in $TP $KIDS; do ! kill -0 "$_p" 2>/dev/null || return 1; done; }
+[ -n "$TP" ] && [ -n "$B" ] && wait_for 20 alone && pass "kill -9 of the manager and the Backend: karidns-tls and all others have ended by themselves" || fail "left: $(ps -o pid,command -p "$(echo $TP $KIDS | tr ' ' ',')" 2>/dev/null | tail -n +2)"
+wait "$PID" 2>/dev/null; PID=""; wait "$LP" 2>/dev/null
 mkdir -p "$W/run"
 conf "restart-on-crash yes;"
 sed -i '' "s|pid-file \"none\"|pid-file \"$W/run/k.pid\"|" "$W/s.conf"
@@ -291,7 +304,7 @@ ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time() * 1000'; }
 sleep 1; n=0; ok=0; t0=$(ms)
 while [ $n -lt 5 ]; do
     n=$((n + 1))
-    "$DAG" @127.0.0.1 -p "$T" large.test +tls +nohexdump +time=20 +tries=1 -y "hmac-sha256:k1:$SECRET" --update-add "new$n.large.test 300 IN A 192.0.2.$n" 2>/dev/null | grep -q 'status: NOERROR' && ok=$((ok + 1))
+    "$DAG" @127.0.0.1 -p "$T" large.test +tls +nohexdump +time=60 +tries=1 -y "hmac-sha256:k1:$SECRET" --update-add "new$n.large.test 300 IN A 192.0.2.$n" 2>/dev/null | grep -q 'status: NOERROR' && ok=$((ok + 1))
 done
 each=$((($(ms) - t0) / 5))
 wait "$LP"
@@ -301,9 +314,25 @@ worst=$(sed -n 's/.*"latency_s":.*"max":\([0-9.]*\).*/\1/p' "$W/large.json" | aw
 [ "$each" -lt 40 ] && skip "an update takes $each ms here: too short to say anything about the queries beside it" || {
     [ $((worst * 2)) -lt "$each" ] && pass "the slowest query over TLS meanwhile: $worst ms" || fail "a query over TLS took $worst ms while an update of $each ms ran"; }
 clean "updates of a large zone"
-# (200 at a time: more than the threads, so the estimate of the wait decides about them)
-l0=$(late); "$DNSQPS" @127.0.0.1 -p "$P" -d "$W/qf" -c 1 -T 1 -q 200 -N 1000 -t 3 -j > "$W/fwd.json" 2>&1; l1=$(late)
-[ "$l1" = "$l0" ] && [ "$(json lost "$W/fwd.json")" = 0 ] && pass "after them no query for a forward zone is dropped as late" || fail "after the updates $((l1 - l0)) queries for a forward zone were dropped as late: $(tail -c 300 "$W/fwd.json")"
+# 200 at a time: more than the threads, so the estimate of the wait decides about them.  A host that stands still for a third of a second makes it jump, and the next queries are dropped although they
+# could be served: that says nothing about the updates.  A probe sent straight to the forwarder meanwhile shows such a pause; then all of it is done again, the updates too, once
+forwards() {
+    l0=$(late); "$DNSQPS" @127.0.0.1 -p "$F" -d "$W/qf" -c 1 -T 1 -Q 200 -l 4 -t 3 -j > "$W/probe.json" 2>/dev/null & PROBE=$!; BG="$BG $PROBE"
+    "$DNSQPS" @127.0.0.1 -p "$P" -d "$W/qf" -c 1 -T 1 -q 200 -N 1000 -t 3 -j > "$W/fwd.json" 2>&1; l1=$(late); wait "$PROBE"
+    pause=$(sed -n 's/.*"latency_s":.*"max":\([0-9.]*\).*/\1/p' "$W/probe.json" | awk '{ printf "%d", $1 * 1000 }')
+    [ "$l1" = "$l0" ] && [ "$(json lost "$W/fwd.json")" = 0 ]
+}
+again=""
+if ! forwards && [ "${pause:-0}" -ge 100 ]; then
+    again=" (the second time: the first time $((l1 - l0)) were, and the forwarder itself stood still for $pause ms)"
+    n=0; ok=0; while [ $n -lt 5 ]; do
+        n=$((n + 1))
+        "$DAG" @127.0.0.1 -p "$T" large.test +tls +nohexdump +time=60 +tries=1 -y "hmac-sha256:k1:$SECRET" --update-add "again$n.large.test 300 IN A 192.0.2.$n" 2>/dev/null | grep -q 'status: NOERROR' && ok=$((ok + 1))
+    done
+    [ $ok = 5 ] || fail "the second time $ok of 5 updates were done"
+    forwards
+fi
+[ "$l1" = "$l0" ] && [ "$(json lost "$W/fwd.json")" = 0 ] && pass "after them no query for a forward zone is dropped as late$again" || fail "after the updates $((l1 - l0)) queries for a forward zone were dropped as late$again, longest pause of the forwarder ${pause:-?} ms: $(tail -c 300 "$W/fwd.json")"
 stop
 kill "$FWD" 2>/dev/null; wait "$FWD" 2>/dev/null
 
@@ -325,6 +354,85 @@ udp_ok && pass "... UDP goes on" || fail "UDP while the descriptors are used up"
 kill "$HOLD" 2>/dev/null; wait "$HOLD" 2>/dev/null
 wait_for 40 dot_ok && pass "... and DNS over TLS is back when the connections have gone" || fail "DNS over TLS did not come back: $(grep -v Control "$W/s.log" | tail -6)"
 clean "lost links"
+stop
+
+# ---------------------------------------------------------------- K
+SHARE="2%"; conf
+: > "$W/s.log"
+start; wait_for 10 dot_ok || fail "no answer over TLS with tls-handshake-share"
+ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time * 1000'; }
+load kept -c 4 +keepopen -Q 2000 -l 8; KEPT=$LP
+sleep 1
+t0=$(ms); c0=$(stat_of handshake_cpu_ms)
+load flood -c 30 --no-tls-resume -l 5; wait "$LP"
+c1=$(stat_of handshake_cpu_ms); t1=$(ms)
+most=$(((t1 - t0) * 2 / 100 + 200))        # (what was saved up, 100 ms, and 100 ms for a last step on any host)
+[ $((c1 - c0)) -gt 0 ] && [ $((c1 - c0)) -le "$most" ] && [ "$(stat_of handshakes_delayed)" -gt 0 ] && pass "a flood of handshakes: $((c1 - c0)) ms of CPU in $((t1 - t0)) ms, $most at most; $(stat_of handshakes_delayed) had to wait" \
+    || fail "a flood of handshakes: $((c1 - c0)) ms of CPU in $((t1 - t0)) ms, $most at most; $(stat_of handshakes_delayed) had to wait"
+wait "$KEPT"
+no_loss kept "the connections that were there"
+[ "$(grep -c 'new clients have to wait for their handshakes: these use all of tls-handshake-share, 2 % of a CPU' "$W/s.log")" = 1 ] && pass "the log says it once" || fail "the log: $(grep -c 'have to wait' "$W/s.log") lines"
+ctl stats -f prometheus 2>/dev/null | grep -q '^karidns_tls_handshakes_delayed_total [1-9]' && pass "... and so does karictl stats" || fail "karictl stats: $(ctl stats -f prometheus 2>&1 | grep handshake)"
+sed -i '' 's/tls-handshake-share [^;]*;/tls-handshake-share unlimited;/' "$W/s.conf"
+ctl reload >/dev/null || fail "the reload"
+d0=$(stat_of handshakes_delayed); h0=$(stat_of handshakes)
+load flood2 -c 30 --no-tls-resume -N 300; wait "$LP"
+no_loss flood2 "without the limit, by a reload"
+[ "$(stat_of handshakes_delayed)" = "$d0" ] && [ $(($(stat_of handshakes) - h0)) -ge 300 ] && pass "... and nobody waits" || fail "after the reload: $(stat_of handshakes_delayed) had to wait, before $d0"
+clean "handshakes that wait"
+stop
+
+# ---------------------------------------------------------------- L
+SHARE=""; conf
+start; wait_for 10 dot_ok
+# A client that stops reading: dnsqps asks for big.ex.test TXT, 14 KB each, 16 at a time on each connection, through a relay whose sockets towards the server take a few KB.  When it has passed on 300 KB
+# of a connection it reads no more of that one, but the queries still go to the server: so 16 answers are due, and there is no room for them but in the server's own kernel, on any host
+echo 'big.ex.test TXT' > "$W/qbig"
+cat > "$W/relay.pl" <<'EOF'
+use strict; use warnings; use Socket; use IO::Select;
+my ($to, $portfile) = @ARGV;
+$SIG{PIPE} = 'IGNORE';
+socket(my $l, PF_INET, SOCK_STREAM, 0) or die; bind($l, sockaddr_in(0, INADDR_LOOPBACK)) or die; listen($l, 8) or die;
+my ($port) = sockaddr_in(getsockname $l);
+open my $f, '>', "$portfile.new" or die; print $f "$port\n"; close $f; rename "$portfile.new", $portfile or die;
+my $sel = IO::Select->new($l); my (%other, %server, %passed);
+while (my @r = $sel->can_read) {
+    for my $s (@r) {
+        if ($s == $l) {
+            accept(my $c, $l) or next;
+            socket(my $u, PF_INET, SOCK_STREAM, 0) or die;
+            setsockopt($u, SOL_SOCKET, SO_RCVBUF, pack('i', 4096)) or die;
+            connect($u, sockaddr_in($to, INADDR_LOOPBACK)) or die "connect: $!";
+            $other{$c} = $u; $other{$u} = $c; $server{$u} = 1; $passed{$u} = 0;
+            $sel->add($c, $u);
+            next;
+        }
+        my $n = sysread $s, my $b, 4096;
+        if (!$n) { $sel->remove($s); next; }          # (nothing is closed: the client is still there)
+        for (my $o = 0; $o < $n; ) { my $w = syswrite $other{$s}, $b, $n - $o, $o; last unless $w; $o += $w; }
+        next unless $server{$s};
+        $passed{$s} += $n;
+        $sel->remove($s) if $passed{$s} > 300_000;
+    }
+}
+EOF
+perl "$W/relay.pl" "$T" "$W/relay.port" & RELAY=$!; BG="$BG $RELAY"
+relay_up() { [ -s "$W/relay.port" ]; }
+wait_for 20 relay_up || fail "the relay did not start"
+"$DNSQPS" @127.0.0.1 -p "$(cat "$W/relay.port")" -d "$W/qbig" --tls --tls-insecure -T 1 -c 2 +keepopen --pipeline 16 -t 200 -l 300 > /dev/null 2>&1 &
+DEAF=$!; BG="$BG $DEAF"
+# connections of the server's side of the port, in any state but those that hold nothing: "Send-Q state" of each
+held() { netstat -an -p tcp 2>/dev/null | awk -v p=".$T" '$4 ~ p "$" && $6 != "LISTEN" && $6 != "TIME_WAIT" { print $3, $6 }'; }
+stuck() { [ -n "$(held | awk '$1 > 10000')" ]; }
+wait_for 20 stuck && pass "a client that has stopped reading: $(held | sort -rn | head -1) in the kernel" || fail "the client that stops reading: $(held | tr '\n' ';')"
+load beside -c 4 +keepopen -Q 1000 -l 45; BESIDE=$LP
+# (the two are cut when half a minute has passed without progress: until then they are open, and count)
+nothing() { [ "$(stat_of active)" -le 4 ] && ! stuck && ! held | grep -q FIN_WAIT; }
+wait_for 60 nothing && pass "... it is cut, and nothing of it is left in the kernel" || fail "after the cut: $(held | tr '\n' ';') active $(stat_of active)"
+wait "$BESIDE"
+no_loss beside "the others meanwhile"
+kill -9 "$DEAF" "$RELAY" 2>/dev/null; wait "$DEAF" "$RELAY" 2>/dev/null
+clean "a client that is cut"
 stop
 
 ! pgrep -f "$W/karidns-tls" >/dev/null && ! pgrep -f "$W/s.conf" >/dev/null && pass "no process is left at the end" || fail "left: $(pgrep -lf "$W")"

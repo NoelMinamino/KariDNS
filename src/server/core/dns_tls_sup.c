@@ -79,6 +79,7 @@ static void profiles_from(tls_sup_t *s, const server_config_t *cfg) {
   s->idle_ms = cfg_tls_idle_ms(cfg);
   s->initial_ms = cfg_tls_initial_ms(cfg);
   s->handshake_ms = cfg_tls_handshake_ms(cfg);
+  s->share = cfg_tls_handshake_share(cfg);
   for (int p = 0; p < cfg->tls_profile_count && p < KARIDNS_TLS_PROFILES_MAX; p++) {
     const tls_profile_t *t = &cfg->tls_profiles[p];
     uint32_t bits = 0;
@@ -150,6 +151,7 @@ static void send_profiles(tls_sup_t *s, uint32_t listeners, uint32_t refused) {
   end.idle_ms = s->idle_ms;
   end.initial_ms = s->initial_ms;
   end.handshake_ms = s->handshake_ms;
+  end.handshake_share = s->share;
   if (!child_send_fds(s->ctl_fd, &end, sizeof(end), NULL, 0)) syslog(LOG_ERR, "[TLS] (tls.cert.refused) cannot tell karidns-tls to use the certificates: %m");
 }
 
@@ -286,6 +288,10 @@ static int listener_open(const tls_sup_t *s, int i, bool verbose) {
   (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
   (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));      /* (an accepted socket takes it over: nobody has the right to set an option on one) */
   if (la->family == AF_INET6) (void)setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one));
+  /* A client's socket takes this over: its last close() resets the connection.  Without it the kernel keeps what a client did not read, for as long as the client likes, and tls-clients does not count
+   * it.  karidns-tls waits before the close() of a connection that ends well (tls_proxy.c, client_close()) */
+  const struct linger cut = { 1, 0 };
+  (void)setsockopt(fd, SOL_SOCKET, SO_LINGER, &cut, sizeof(cut));
   if (s->start_cfg) {
     apply_tcp_listen_opts(fd, s->start_cfg, verbose);      /* tcp-receive-buffer, tcp-send-buffer: a client's socket takes them over */
   } else {

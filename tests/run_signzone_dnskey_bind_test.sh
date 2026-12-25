@@ -54,8 +54,9 @@ $TTL 300
 ns1 IN A 192.0.2.1
 www IN A 192.0.2.2'
 
-# what a tool printed, as compared: the program name and the output file name taken away; BIND's OpenSSL error lines (the place in its source) left out
-clean() { sed -e 's/^dnssec-signzone: //; s/^karidns-signzone: //; s/^dnssec-verify: //' -e "s|^$2\$|OUTPUT|" "$1" | grep -v '^warning: [A-Za-z_0-9]* ([a-z_0-9]*\.c:[0-9]*) failed (' ; }
+# what a tool printed, as compared: the program name and the output file name taken away; BIND's OpenSSL error lines (the place in its source) left out, and our line for an
+# ML-DSA-44 key without its private key (BIND 9.20 does not read algorithm 18 and has no such line)
+clean() { sed -e 's/^dnssec-signzone: //; s/^karidns-signzone: //; s/^dnssec-verify: //' -e "s|^$2\$|OUTPUT|" "$1" | grep -v -e '^warning: [A-Za-z_0-9]* ([a-z_0-9]*\.c:[0-9]*) failed (' -e '^warning: dns_dnssec_keylistfromrdataset: error reading K[^ ]*+018+' ; }
 
 # NAME ZONE OPTIONS ARGS...: sign with both, compare
 n=0
@@ -82,6 +83,7 @@ same() {
             cmp -s dsb/dsset-$ZONE. dso/dsset-$ZONE. || { fail "$tn: the dsset- file differs from BIND"; diff dsb/dsset-$ZONE. dso/dsset-$ZONE. | head -4 | cut -c1-200; return; }
         fi
     fi
+    case $tn in mldsa_10.nokeys) grep -q '+018+[0-9]*\.private: file not found' o.se || { fail "$tn: the ML-DSA-44 key without its private key is not named"; return; } ;; esac
     grep -q "failed to load the zone keys" b.se.c && NLOAD=$((NLOAD + 1))
     pass "$tn: exit $brc, as BIND ($(head -1 b.se.c))"
 }

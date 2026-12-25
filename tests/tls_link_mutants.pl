@@ -1,7 +1,7 @@
 #!/usr/bin/perl
 # tls_link_mutants.pl - every rule of the link between the Backend and karidns-tls (0.8 A3) has a test that fails without it.
 #
-# Each mutant leaves one rule out of tls_ring.c, tls_conn.c, dns_tls_conn.c, tls_proxy.c or karidns_tls.c, in a scratch copy, and the test named with it must fail:
+# Each mutant leaves one rule out of tls_ring.c, tls_conn.c, dns_tls_conn.c, tls_proxy.c, tls_share.c or karidns_tls.c, in a scratch copy, and the test named with it must fail:
 #   unit    test_tls_link (the cases, and a short model)
 #   model   test_tls_link model RUNS: found by both sides against each other alone, without a case that was written for it
 #   bell    test_tls_bell bells (one thread, real descriptors)
@@ -33,7 +33,79 @@ my $CC = $ENV{CC} || 'cc';
 my ($R, $F, $B, $P, $K) = ('src/tls/tls_ring.c', 'src/tls/tls_conn.c', 'src/server/core/dns_tls_conn.c', 'src/tls/tls_proxy.c', 'src/tls/karidns_tls.c');
 
 # [ test, name, file, text (exactly once in the file), its replacement, ... ]; a text "path:text" is one of another file
+my $S = 'src/tls/tls_share.c';
 my @m = (
+    # ---- the ends of the connections (tls_proxy.c; the sockets reset at close())
+    ['proxy', 'end: a slow client is waited for', $P, 'const bool owed = c->clean || ', 'const bool owed = c->why == TLS_WHY_STALLED || c->clean || '],
+    ['proxy', 'end: nothing is waited for', $P, 'const bool owed = c->clean || c->why == TLS_WHY_HANDSHAKE || c->why == TLS_WHY_LOST;', 'const bool owed = false;'],
+    ['proxy', 'end: the alert of the handshake is not waited for', $P, 'c->clean || c->why == TLS_WHY_HANDSHAKE || ', 'c->clean || '],
+    ['proxy', 'end: the alert behind the handshake is not waited for', $P, ' || c->why == TLS_WHY_LOST;', ';'],
+    ['proxy', 'end: the kernel may still have something', $P, '(k->empty && k->fin && k->eof)', '(k->fin && k->eof)'],
+    ['proxy', 'end: the client has not ended it', $P, '(k->empty && k->fin && k->eof)', '(k->empty && k->fin)'],
+    ['proxy', 'end: for ever', $P, '      if (k->leave_ms != 0 && now >= k->leave_ms) client_gone(p, &p->conn[i], k);', '      if (false) client_gone(p, &p->conn[i], k);', ' || now >= k->leave_ms) client_gone(p, c, k);', ') client_gone(p, c, k);'],
+    ['proxy', 'end: no close_notify', $P, '    k->notify = c->clean;', '    k->notify = false;'],
+    ['proxy', 'end: the end of the process waits for nothing', $P, "  leave_all(p);\n  return 0;", '  return 0;'],
+    ['proxy', 'end: ... or for everybody', $P, '#define STOP_MS 2000 ', '#define STOP_MS 20000 '],
+    # ---- the share of the handshakes (tls_share.c, and its use in tls_proxy.c)
+    ['proxy', 'share: the double', $S, '* 10 * (int64_t)s->percent;', '* 20 * (int64_t)s->percent;'],
+    ['proxy', 'share: what is saved up has no end', $S, '    if (s->credit_us > TLS_SHARE_BURST_US) s->credit_us = TLS_SHARE_BURST_US;', ''],
+    ['proxy', 'share: the same time counts again', $S, '    s->at_ms = now_ms;', ''],
+    ['proxy', 'share: a change holds for the time before it', $S, '  if (s->percent) (void)tls_share_count(s, now_ms);', '  if (s->percent) s->at_ms = s->at_ms;'],
+    ['proxy', 'share: a change makes good all debts', $S, "  else s->credit_us = TLS_SHARE_BURST_US;\n", "  s->credit_us = TLS_SHARE_BURST_US;\n"],
+    ['proxy', 'share: the wait ends too early', $S, '(10 * (int64_t)s->percent) + 1; }', '(10 * (int64_t)s->percent); }'],
+    ['proxy', 'share: a line at once', $S, 'now_ms - s->since_ms < TLS_SHARE_LONG_MS || ', ''],
+    ['proxy', 'share: a line at every step', $S, ' || (s->said_ms >= 0 && now_ms - s->said_ms < TLS_SHARE_SAY_MS)', ''],
+    ['proxy', 'share: the waiting is never over', $S, '  if (s->credit_us >= TLS_SHARE_BURST_US / 2) s->since_ms = -1;', '  '],
+    ['proxy', 'sources: each address of an IPv6 network by itself', $S, 'sin6_addr, 8);', 'sin6_addr.s6_addr[8], 8);'],
+    ['proxy', 'sources: no secret', $S, '  x ^= t->secret; ', '  '],
+    ['proxy', 'sources: nothing is forgotten', $S, 't->used_us[i] >> s : 0;', 't->used_us[i] : 0;'],
+    ['proxy', 'sources: the rest of a second is lost', $S, '  t->at_ms += s * 1000;', '  t->at_ms = now_ms;'],
+    ['proxy', 'sources: the number wraps', $S, '*u = us < (int64_t)(UINT32_MAX / 2 - *u) ? *u + (uint32_t)us : UINT32_MAX / 2;', '*u += (uint32_t)us;'],
+    ['proxy', 'next: begun or not is the same', $S, ' * 2 + !begun;', ' * 2;'],
+    ['proxy', 'next: every source is the same', $S, '  return (used > own_us ? used - own_us : 0) / TLS_SOURCE_STEP_US * 2', '  return (used > own_us ? 0 : 0)'],
+    ['proxy', 'next: what a client has cost itself puts it behind others', $S, '(used > own_us ? used - own_us : 0)', 'used'],
+    ['proxy', 'next: ... is not counted', $P, '    if (us > 0) k->own_us += (uint32_t)us;', ''],
+    ['proxy', 'next: always the oldest', $P, '(r == low && !newest)', 'r == low'],
+    ['proxy', 'next: always the newest', $P, '(r == low && !newest)', 'false'],
+    ['proxy', 'next: a patient client waits behind all others', $P, 'now < p->newest_ms && p->newest_n % OLDEST_EVERY != OLDEST_EVERY - 1;', 'now < p->newest_ms;'],
+    ['proxy', 'next: ... nobody counts', $P, '    if (wrote && !k->begun) p->newest_n++;', ''],
+    ['proxy', 'gone: it is done all the same', $P, '    if (!k->lost && !(k->eof && k->delayed && !k->begun)) continue;', '    if (true) continue;'],
+    ['proxy', 'gone: ... after a FIN', $P, '    if (!k->lost && !(k->eof && k->delayed && !k->begun)) continue;', '    if (!k->lost) continue;'],
+    ['proxy', 'gone: ... after a reset', $P, '    if (!k->lost && !(k->eof && k->delayed && !k->begun)) continue;', '    if (!(k->eof && k->delayed && !k->begun)) continue;'],
+    ['proxy', 'gone: a FIN behind the end of a handshake', $P, 'k->eof && k->delayed && !k->begun)', 'k->eof && k->delayed)'],
+    ['proxy', 'gone: a place is free when its turn has come', $P, "  shake_gone(p, now);\n  if (tls_share_say", '  if (tls_share_say'],
+    ['proxy', 'gone: nothing is learnt from it', $P, "    in_vain(p, k, now);\n    not_shaking(p, k);\n    k->lost = true;", "    not_shaking(p, k);\n    k->lost = true;"],
+    ['proxy', 'gone: ... from one whose time is over', $P, "    in_vain(p, k, now);\n    not_shaking(p, k);\n    ERR_clear_error();", "    not_shaking(p, k);\n    ERR_clear_error();"],
+    ['proxy', 'gone: ... at once', $P, ' || now - k->since_ms < PATIENCE_MS) return;', ') return;'],
+    ['proxy', 'gone: ... for ever', $P, 'p->newest_ms = now + TLS_HANDSHAKE_MS;', 'p->newest_ms = INT64_MAX;'],
+    ['proxy', 'sources: nobody halves them', $P, '  tls_sources_count(&p->sources, now);', ''],
+    ['proxy', 'end: an alert, or a close_notify alone, keeps its place for 10 s', $P, 'answers ? TLS_LEAVE_MS : SHORT_MS);', 'TLS_LEAVE_MS);'],
+    ['proxy', 'end: ... for 30 s', $P, 'k->patient = answers && !c->awaited;', 'k->patient = c->clean && !c->awaited;'],
+    ['proxy', 'end: a last answer does not matter', $P, 'const bool answers = c->clean && !k->lost && !all_taken(p, k);', 'const bool answers = false;'],
+    ['proxy', 'end: what is on its way has 10 s', $P, 'k->patient ? TLS_STALL_MS : answers', 'answers'],
+    ['proxy', 'tail: what the client takes does not count at the end', $P, '  else if (k->patient) k->leave_ms = k->leave_ms + ms <', '  else if (false) k->leave_ms = k->leave_ms + ms <'],
+    ['proxy', 'tail: ... nor for the idle time', $P, '  if (k->leave_ms == 0) tls_front_taken(conn_of(p, k), ms, now);', '  if (k->leave_ms == 0) (void)ms;'],
+    ['proxy', 'tail: any octet makes good everything', $P, '(room - k->room) * 1000 / TAIL_RATE : 0;', 'INT32_MAX : 0;'],
+    ['proxy', 'tail: the idle time runs while the last octets are on their way', $P, '      tls_front_taken(conn_of(p, k), INT64_MAX, now);', ''],
+    ['proxy', 'awaited: a CLOSE for a connection that is over is not heard', $F, "      c->awaited = true;                   /*", '      /*'],
+    ['unit', 'awaited: ... and nobody is told', $F, "it asked for it) */\n      serve(f, c);", 'it asked for it) */'],
+    ['proxy', 'awaited: the client can lengthen it', $P, '  if (k->patient && c->awaited) {', '  if (false) {'],
+    ['unit', 'awaited: READY has not gone out', $F, 'c->state == TLS_C_LAST || c->say_ready;', 'c->state == TLS_C_LAST;'],
+    ['unit', 'awaited: a CLOSE is forgotten at the end', $F, 'c->state == TLS_C_HANDSHAKE || c->state == TLS_C_LAST || c->say_ready;', 'c->state == TLS_C_HANDSHAKE || c->say_ready;'],
+    ['unit', 'awaited: a CLOSE for an older one', $F, 'if (h.gen == c->gen && c->state == TLS_C_GONE && h.type == TLS_F_CLOSE) {', 'if (c->state == TLS_C_GONE && h.type == TLS_F_CLOSE) {'],
+    ['proxy', 'tail: a part of a record is no progress', $P, '  tls_front_taken(c, (int64_t)(BIO_number_written', '  (void)((int64_t)(BIO_number_written', '* 1000 / TAIL_RATE, now);', '* 1000 / TAIL_RATE);'],
+    ['unit', 'tail: more is made good than has passed', $F, 'return ms < now - from ? from + ms : now;', 'return from + ms;'],
+    ['proxy', 'tail: nobody looks', $P, '      else if (k->look_ms != 0 && now >= k->look_ms) look(p, k, now);', ''],
+    ['proxy', 'tail: everything taken, and no end of the client: 30 s', $P, "    k->patient = false;\n    k->leave_ms = now + TLS_LEAVE_MS;", '    k->patient = false;'],
+    ['proxy', 'handshakes: the share is not looked at', $P, 'i < HANDSHAKES && p->shake && may; i++', 'i < HANDSHAKES && p->shake; i++'],
+    ['proxy', 'handshakes: a step costs nothing', $P, '    tls_share_spend(&p->share, us);', ''],
+    ['proxy', 'handshakes: a step is not counted for its source', $P, '    tls_source_spend(&p->sources, k->source, us);', ''],
+    ['proxy', 'handshakes: the oldest is next', $P, '    client_t *const k = shake_next(p, now);', '    client_t *const k = p->shake;'],
+    ['proxy', 'handshakes: nobody has begun', $P, '    if (wrote) k->begun = true;', ''],
+    ['proxy', 'handshakes: awake while they wait', $P, '(p->shake && tls_share_may(&p->share)) ||', 'p->shake ||'],
+    ['proxy', 'handshakes: asleep when their time has come', $P, '        if (ms < 0 || w < ms) ms = w;', '        (void)w;'],
+    ['proxy', 'handshakes: a client that waits is counted at every look', $P, '    k->delayed = true;', ''],
+    ['proxy', 'handshakes: the option is ignored', $P, '  if (m->handshake_share) tls_share_set(&p->share, m->handshake_share, now_ms());', ''],
     # ---- the mutants of the model of the design, 9.1 (the ones for zone transfers come with these)
     ['model', '1 a generation is used twice', $B, '.gen = ++b->gen, .from', '.gen = b->gen ? b->gen : ++b->gen, .from'],
     ['model', '2 a query is taken without room for its answer', $B, 'return b->broken || (c > 0 && room >= (int64_t)b->reserve);', 'return b->broken || c > 0;'],
@@ -207,13 +279,12 @@ my @m = (
     ['proxy', 'a datagram without its socket is dropped', $P, "    if (n < 0 && !known) continue; ", "    if (n != 1) continue; "],
     ['proxy', 'nobody looks for a query behind the handshake', $P, "  tls_front_again(&p->f, c);               /* (its first query", "  /* (its first query"],
     ['proxy', 'the end of the rounds is the end of the work', $P, "  tls_front_again(&p->f, c);\n}\n\nstatic void on_alert", "}\n\nstatic void on_alert"],
-    ['proxy', 'one client can keep the thread with records that give nothing', $P, "  if (k->reads > 0) {\n    k->reads--;", "  if (k->reads > 0) {"],
+    ['proxy', 'one client can keep the thread with records that give nothing', $P, "    k->reads--;\n", ''],
     ['proxy', 'nobody goes on with a socket whose reads were used up', $P, '&& !k->more) return;      /*', ') return;      /*'],
-    ['proxy', 'nobody goes on with a handshake whose reads were used up', $P, '      if (k->more) shake_later(p, k);', ''],
-    ['proxy', 'a socket that was full stays full', $P, '    if (ev[i].filter == EVFILT_WRITE) k->full = false;', ''],
+    ['proxy', 'nobody goes on with a handshake whose reads were used up', $P, '      if (k->more) shake_later(p, k, now);', ''],
+    ['proxy', 'a socket that was full stays full', $P, '    else if (ev[i].filter == EVFILT_WRITE) k->full = false;', ''],
     ['proxy', 'a close_notify of TLS 1.2 is like a FIN', $P, 'k->notified && SSL_version(k->ssl) == TLS1_2_VERSION', 'false'],
     ['proxy', 'a FIN in TLS 1.2 is like a close_notify', $P, 'k->notified && SSL_version', 'SSL_version'],
-    ['proxy', 'no close_notify at the end', $P, '  if (c->clean) (void)SSL_shutdown(k->ssl);', '  '],
     ['proxy', 'the client\'s certificate is not reported', $P, ' | (SSL_get0_peer_certificate(k->ssl) ? TLS_READY_CLIENT_CERT : 0)', ''],
     ['proxy', 'the ticket keys stay for ever', $P, '    if (now - p->ticket_ms >= p->c.ticket_key_ms) new_ticket_keys(p, now);', ''],
     ['proxy', 'a file that was lost on the way does not matter', $P, 'if (m->listeners != 0 && nfd != (m->has_ca ? 3 : 2)) snprintf', 'if (0) snprintf'],
@@ -234,7 +305,7 @@ my @m = (
     ['proxy', 'an argument that nobody knows', $K, '    else return TLS_EXIT_USAGE;', ''],
 );
 
-my @src = ('src/server/core/dns_tls_sup.c', 'tests/check_tls_layout.pl', 'tests/test_tls_link.c', 'tests/tls_link_model.h', 'tests/test_tls_bell.c', 'tests/test_tls_proxy.c', 'tests/tls_test_certs.h', glob_rel('src/tls/*.[ch]'), 'src/server/core/dns_tls_conn.c', 'src/server/core/dns_tls_conn.h', glob_rel('src/lib/*.[ch]'));
+my @src = ('src/server/core/dns_tls_sup.c', 'tests/check_tls_layout.pl', 'tests/test_tls_link.c', 'tests/tls_link_model.h', 'tests/test_tls_bell.c', 'tests/test_tls_proxy.c', 'tests/test_fork.h', 'tests/tls_test_certs.h', glob_rel('src/tls/*.[ch]'), 'src/server/core/dns_tls_conn.c', 'src/server/core/dns_tls_conn.h', glob_rel('src/lib/*.[ch]'));
 sub glob_rel { my ($p) = @_; return map { s{^\Q$root\E/}{}r } glob("$root/$p"); }
 
 my $dir = $keep;
@@ -243,6 +314,26 @@ else { $dir = tempdir('tls_mutants.XXXXXX', TMPDIR => 1, CLEANUP => 1); }
 
 sub slurp { my ($f) = @_; open my $h, '<:raw', $f or die "$f: $!\n"; local $/; my $t = <$h>; close $h; $t =~ s/\r\n/\n/g; return $t; }
 sub spew { my ($f, $t) = @_; open my $h, '>:raw', $f or die "$f: $!\n"; print $h $t; close $h or die "$f: $!\n"; }
+
+# A text that is not there exactly once makes no mutant.  This is looked at for all of them, also for those that NAME-REGEXP leaves out, before anything is built: a change of the sources can take the text of
+# a mutant away, and a run of some others would not show it
+{
+    my ($wrong, %text) = (0);
+    for my $m (@m) {
+        my ($test, $name, $file, @edit) = @$m;
+        my %t;
+        while (@edit) {
+            my ($from, $to) = splice @edit, 0, 2;
+            my $f = $file;
+            ($f, $from) = ($1, $2) if $from =~ m{^(src/[\w/.]+):(.*)$}s;
+            $t{$f} //= $text{$f} //= slurp("$root/$f");
+            my $n = () = $t{$f} =~ /\Q$from\E/g;
+            if ($n != 1) { print "BAD MUTANT  $name: the text is $n times in $f\n"; $wrong++; last; }
+            $t{$f} =~ s/\Q$from\E/$to/;
+        }
+    }
+    if ($wrong) { print "tls_link_mutants: $wrong mutants have nothing to change: nothing was run\n"; exit 1; }
+}
 
 # One mutant, in a process of its own: 0 found, 1 not found, 2 the mutant itself is no good
 sub run_one {
@@ -264,14 +355,15 @@ sub run_one {
         spew("$d/$f", $t);
     }
     my $prog = $test eq 'bell' ? 'test_tls_bell' : $test eq 'proxy' ? 'test_tls_proxy' : 'test_tls_link';
-    my $more = $test eq 'proxy' ? 'src/tls/karidns_tls.c src/tls/tls_proxy.c src/tls/tls_ctx.c src/tls/tls_msg.c -lssl -lcrypto' : '';
+    my $more = $test eq 'proxy' ? 'src/tls/karidns_tls.c src/tls/tls_proxy.c src/tls/tls_ctx.c src/tls/tls_msg.c src/tls/tls_share.c -lssl -lcrypto' : '';
     my $cmd = "cd '$d' && $CC -std=c11 -O1 -g -w -D_GNU_SOURCE -DKARIDNS_UNIT_TEST=1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -Isrc/lib -Isrc/tls -Isrc/server/core "
         . "tests/$prog.c src/tls/tls_ring.c src/tls/tls_conn.c src/server/core/dns_tls_conn.c src/lib/dns_log_front.c $more -o t -lpthread > build.log 2>&1";
     if ($test ne 'lint' && system($cmd) != 0) { print "BAD MUTANT  $name: does not build\n" . slurp("$d/build.log"); return 2; }
     my $args = $test eq 'bell' ? 'bells' : $test eq 'model' ? 'model 6000 1' : $test eq 'proxy' ? '' : '100';
-    # a mutant may hang: that is found, too
-    my $pid = fork();
+    # a mutant may hang: that is found, too.  The test has a process group of its own, and all of it is ended with the test: what it has started must not go on alone
+    my $pid = fork() // die "fork: $!\n";
     if (!$pid) {
+        POSIX::setpgid(0, 0);
         open STDOUT, '>', "$d/run.log";
         open STDERR, '>&', \*STDOUT;
         chdir $d;
@@ -280,8 +372,13 @@ sub run_one {
         exec './t', split(/ /, $args);
         exit 127;
     }
+    POSIX::setpgid($pid, $pid);              # (whoever of the two is first)
+    local $SIG{TERM} = sub { kill 'KILL', -$pid; system('rm', '-rf', $d) unless defined $keep; POSIX::_exit(3) };
     waitpid $pid, 0;
     my $rc = $?;
+    kill 'KILL', -$pid;
+    for (my $i = 0; $i < 50 && kill(0, -$pid); $i++) { select undef, undef, undef, 0.1 }
+    if (kill 0, -$pid) { print "BAD MUTANT  $name: processes of its test are left, group $pid\n"; return 2; }
     my $log = slurp("$d/run.log");
     my ($why) = $log =~ /(\[FAIL\][^\n]*|SUMMARY:[^\n]*|check_tls_layout: [^\n]*)/;
     $why = 'it hangs' if ($rc & 127) == 14;
@@ -299,11 +396,12 @@ $| = 1;
 my @todo = ((map { [$_, '', $R] } qw(unit model bell lint proxy)), grep { !defined $only || $_->[1] =~ /$only/ } @m);
 my (%run, @bad);
 my $n = 0;
+$SIG{INT} = $SIG{HUP} = $SIG{TERM} = sub { local $SIG{TERM} = 'IGNORE'; kill 'TERM', keys %run; 1 while waitpid(-1, 0) > 0; exit 130 };
 while (@todo || %run) {
     while (@todo && keys %run < $jobs) {
         my $m = shift @todo;
         my $pid = fork() // die "fork: $!\n";
-        if (!$pid) { my $rc = run_one($n, $m); POSIX::_exit($rc); }
+        if (!$pid) { $SIG{TERM} = 'DEFAULT'; my $rc = run_one($n, $m); POSIX::_exit($rc); }
         $run{$pid} = $m;
         $n++;
     }

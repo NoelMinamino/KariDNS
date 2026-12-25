@@ -8,16 +8,16 @@
 #   --start-karidns CONF  start karidns with CONF and stop it at the end; CONF must listen on --server
 #   --ctl-sock PATH       karictl control socket, for the counters
 #   --ctl-conf PATH       karictl key file (default: karictl's own)
-#   --client dnsqps|dnsherd   the load generator (default dnsqps); every interval is one run of it
-#   --qps N               queries (dnsqps) or lookups (dnsherd) per second (default 1000)
+#   --client dnsqps|dnsswarm   the load generator (default dnsqps); every interval is one run of it
+#   --qps N               queries (dnsqps) or lookups (dnsswarm) per second (default 1000)
 #   --duration SEC        how long (default 60; 14400 = 4 hours)
 #   --interval SEC        sample interval (default 60; 5 for a short run)
-#   --zones-file PATH     names, one per line; drawn with Zipf popularity (dnsqps -z, dnsherd -d)
-#   --query-file PATH     "name type" lines (dnsqps -d, dnsherd -d)
+#   --zones-file PATH     names, one per line; drawn with Zipf popularity (dnsqps -z, dnsswarm -d)
+#   --query-file PATH     "name type" lines (dnsqps -d, dnsswarm -d)
 #   --pressure-mb MB      hold MB of memory on THIS host and keep touching it (default 0 = off; needs cc)
 #   --pid PID             the server to take the RSS of, when it was not started here
 #   --out DIR             report directory (default ./t4_out)
-#   --karidns P --karictl P --dnsqps P --dnsherd P --dag P    binaries (default ./NAME)
+#   --karidns P --karictl P --dnsqps P --dnsswarm P --dag P    binaries (default ./NAME)
 # Exit status: 0; 1 when the server ended during the run; 2 for a usage or set-up error or a server that did not start.
 set -u
 
@@ -29,11 +29,11 @@ usage() { sed -n '/^# Usage:/,/^# Exit status:/p' "$0" | sed 's/^# \{0,1\}//'; }
 
 SERVER=127.0.0.1:53; CONF=""; CTLSOCK=""; CTLCONF=""; CLIENT=dnsqps; QPS=1000; DURATION=60; INTERVAL=60
 ZFILE=""; QFILE=""; PRESSURE=0; SPID=""; OUT=t4_out
-KARIDNS=./karidns; KARICTL=./karictl; DNSQPS=./dnsqps; DNSHERD=./dnsherd; DAG=./dag
+KARIDNS=./karidns; KARICTL=./karictl; DNSQPS=./dnsqps; DNSSWARM=./dnsswarm; DAG=./dag
 while [ $# -gt 0 ]; do
     case "$1" in
     -h|--help) usage; exit 0 ;;
-    --server|--start-karidns|--ctl-sock|--ctl-conf|--client|--qps|--duration|--interval|--zones-file|--query-file|--pressure-mb|--pid|--out|--karidns|--karictl|--dnsqps|--dnsherd|--dag)
+    --server|--start-karidns|--ctl-sock|--ctl-conf|--client|--qps|--duration|--interval|--zones-file|--query-file|--pressure-mb|--pid|--out|--karidns|--karictl|--dnsqps|--dnsswarm|--dag)
         [ $# -ge 2 ] || die "$1 needs a value" ;;
     *) die "unknown argument '$1' (--help)" ;;
     esac
@@ -41,7 +41,7 @@ while [ $# -gt 0 ]; do
     --server) SERVER=$2 ;; --start-karidns) CONF=$2 ;; --ctl-sock) CTLSOCK=$2 ;; --ctl-conf) CTLCONF=$2 ;; --client) CLIENT=$2 ;;
     --qps) QPS=$2 ;; --duration) DURATION=$2 ;; --interval) INTERVAL=$2 ;; --zones-file) ZFILE=$2 ;; --query-file) QFILE=$2 ;;
     --pressure-mb) PRESSURE=$2 ;; --pid) SPID=$2 ;; --out) OUT=$2 ;; --karidns) KARIDNS=$2 ;; --karictl) KARICTL=$2 ;;
-    --dnsqps) DNSQPS=$2 ;; --dnsherd) DNSHERD=$2 ;; --dag) DAG=$2 ;;
+    --dnsqps) DNSQPS=$2 ;; --dnsswarm) DNSSWARM=$2 ;; --dag) DAG=$2 ;;
     esac
     shift 2
 done
@@ -61,8 +61,8 @@ NAMES=${ZFILE:-$QFILE}
 [ -r "$NAMES" ] || die "cannot read $NAMES"
 case "$CLIENT" in
 dnsqps) [ -x "$DNSQPS" ] || die "$DNSQPS is not executable (make dnsqps)" ;;
-dnsherd) [ -x "$DNSHERD" ] || die "$DNSHERD is not executable (make dnsherd)" ;;
-*) die "--client is dnsqps or dnsherd" ;;
+dnsswarm) [ -x "$DNSSWARM" ] || die "$DNSSWARM is not executable (make dnsswarm)" ;;
+*) die "--client is dnsqps or dnsswarm" ;;
 esac
 [ -x "$DAG" ] || die "$DAG is not executable (make dag)"
 [ -z "$CTLSOCK" ] || [ -x "$KARICTL" ] || die "$KARICTL is not executable (make karictl)"
@@ -225,7 +225,7 @@ run_client() {  # run_client SECONDS : one run, its JSON in $W/json
         "$DNSQPS" -r -s "$HOST" -p "$PORT" -Q "$QPS" -t 2 --json "$@" > "$W/json" 2> "$W/client.err" &
     else
         _s=$SERVER
-        "$DNSHERD" -s "$_s" -d "$NAMES" -Q "$QPS" -l "$1" -j > "$W/json" 2> "$W/client.err" &
+        "$DNSSWARM" -s "$_s" -d "$NAMES" -Q "$QPS" -l "$1" -j > "$W/json" 2> "$W/client.err" &
     fi
     CPID=$!
     while kari_alive "$CPID"; do watch_server; sleep 0.5; done

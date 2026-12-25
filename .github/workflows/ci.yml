@@ -464,7 +464,7 @@ jobs:
         run: |
           KARIDNS_TEST_REQUIRE=1 KARIDNS_TEST_NO_DIG=1 sh tests/run_dag_idn_test.sh
 
-      - name: Build and test dnsqps and dnsherd (warnings fail; unit tests plain and under ASan/UBSan; CLI and engine test)
+      - name: Build and test dnsqps and dnsswarm (warnings fail; unit tests plain and under ASan/UBSan; CLI and engine test)
         run: |
           sh tests/run_ci_dnsqps.sh
 
@@ -482,7 +482,7 @@ jobs:
           sh tests/run_install_test.sh
 
   # ---------------------------------------------------------------------------
-  # macOS, one job: dag, dnsqps, dnsherd and the portable unit tests (what were three jobs; the steps after the build each run even when
+  # macOS, one job: dag, dnsqps, dnsswarm and the portable unit tests (what were three jobs; the steps after the build each run even when
   # one before them failed).  When job changes says it is not needed, the job runs on Linux, does nothing and says so in its name.
   # ---------------------------------------------------------------------------
   macos:
@@ -549,7 +549,7 @@ jobs:
           sh tests/run_configure_test.sh
 
       # (writes config.mk anew: after the steps that use the one of "Build dag" it does not matter, this script builds its own targets)
-      - name: Build and test dnsqps and dnsherd (warnings fail; unit tests plain and under ASan/UBSan; CLI and engine test)
+      - name: Build and test dnsqps and dnsswarm (warnings fail; unit tests plain and under ASan/UBSan; CLI and engine test)
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           sh tests/run_ci_dnsqps.sh
@@ -647,7 +647,7 @@ jobs:
         run: |
           DAG=./dag.exe KARIDNS_TEST_REQUIRE=1 KARIDNS_TEST_NO_DIG=1 sh tests/run_dag_idn_test.sh
 
-      - name: Build and test dnsqps.exe, build dnsherd.exe
+      - name: Build and test dnsqps.exe, build dnsswarm.exe
         shell: msys2 {0}
         run: |
           sh tests/run_ci_dnsqps.sh --no-unit

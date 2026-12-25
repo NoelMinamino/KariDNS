@@ -52,6 +52,7 @@ typedef struct {
   tls_sup_profile_t *prof;                 /* KARIDNS_TLS_PROFILES_MAX */
   int nprof;
   uint32_t idle_ms, initial_ms, handshake_ms;      /* the time limits of a connection (cfg_tls_idle_ms() ...) */
+  uint32_t share;                          /* tls-handshake-share */
   uint32_t bad_why;                        /* tls_broken_t: the running karidns-tls was killed for this (0: it was not) */
   unsigned max_clients;
   char config_path[PATH_MAX];

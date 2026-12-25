@@ -68,7 +68,7 @@ X (STORE_DELETE_GUARD, "store.delete-guard", "E", 1, "Store", "the database sudd
 X (XFR_FAILED, "xfr.failed", "EW", 2, "AXFR", "a secondary zone could not be transferred from its primaries")
 X (XFR_TSIG, "xfr.tsig", "EW", 7, "AXFR", "an answer of a primary has no valid TSIG, or the primary refused ours")
 X (XFR_LIMIT, "xfr.limit", "E", 5, "AXFR", "a transfer was given up: too slow, too many bytes or too many records")
-X (NOTIFY_FAILED, "notify.failed", "EW", 6, "Notify Frontend", "a NOTIFY could not be sent or was refused by its receiver")
+X (NOTIFY_FAILED, "notify.failed", "EW", 7, "Notify Frontend", "a NOTIFY could not be sent or was refused by its receiver")
 
 /* ---- DNS over TLS ---- */
 X (TLS_CERT_REFUSED, "tls.cert.refused", "E", 6, "TLS", "the certificate, the key or a setting of a tls statement cannot be used; what was in use stays")

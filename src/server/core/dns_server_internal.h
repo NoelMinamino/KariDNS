@@ -587,7 +587,8 @@ struct zone_x_s {
   uint64_t rx_gen;                              /* server_config_t.generation of that merge */
   char *rx_note;                                /* why part of the received settings is not in force (NULL or "" = all of it is); malloc, only when there is a note; under writer_lock, read by zone_rx_settings_status() */
   uint8_t xfr_ext_state;                        /* B8t-2: what the primary speaks (XFR_EXT_*, dns_axfr_ixfr.h); written by the transfer thread only */
-  time_t notify_next;                           /* notify-delay: the time before which the next set of NOTIFY messages for the zone is not sent (the control thread only) */
+  _Atomic(time_t) notify_next;                  /* notify-delay: the time before which the next set of NOTIFY messages for the zone is not sent (the control thread writes it; read when the zone leaves memory) */
+  bool notify_left;                             /* the zone was taken out of memory, and what its NOTIFY needs with it (dbreg_notify_claim(); under the lock of that table) */
   _Atomic(time_t) last_stale_log_time;
   /* 0.7 (secondary store D9): the `[Zone] (zone.expired) secondary-expired:` events of the control thread's tick (only it writes them): 0 not expired, 1 expired (the event was said), 2 the
    * secondary-stale-max limit was reached; exp_since is the deadline that passed.  xfr_refreshed: a refresh (transferred or up to date) ended since the start (the GC exemption of a
@@ -1119,6 +1120,7 @@ typedef struct dbdir_ops {
   int (*put)(const char *view, const char *zone, zone_db_entry_t *entry, int64_t source_id, uint32_t serial, const uint8_t digest[32], uint32_t settings, uint32_t *zid);
   int (*put_image)(const char *view, const char *zone, const struct zone_image_s *img, int64_t source_id, uint32_t serial, const uint8_t digest[32], uint32_t settings, uint32_t *zid);   /* 0.7 M3: the same for an image without an entry (a bulk body: store only) */
   int (*del)(const char *view, const char *zone, int64_t source_id, bool *had);   /* delete by name (when source_id is 0 or the record's) */
+  bool (*zid_name)(uint32_t zid, char *view, size_t vcap, char *zone, size_t zcap);   /* 0.8: the view and the name of a zone id (false: no zone has it now) */
   void (*set_known)(uint32_t zid);                                           /* the record loses its image (damaged, or the version is not trusted) */
   void (*note_flags)(uint32_t zid, uint16_t set, uint16_t clear);
   bool (*attach_reserve)(size_t n);                                          /* room for n more elements in the attach table (the registry lock is held): done before the registry changes anything, so that attach_put() cannot fail then */
@@ -1337,6 +1339,8 @@ static inline bool zone_entry_ticks(const zone_db_entry_t *e) { return e->is_sec
 /* NOTIFY requests (karictl notify, UPDATE) made since the control thread's tick last walked every zone: the flag
  * notify_now can be set on any zone, so a pending request makes the next tick walk all of them once */
 extern _Atomic uint32_t g_zone_notify_pending;
+/* ... and requests that wait with a mark (for the end of notify-delay, for a place in the table): looked for once a second, not at each wake of the control thread, of which thousands of changes a second make as many */
+extern _Atomic bool g_zone_notify_delayed;
 static inline void zone_notify_request(zone_db_entry_t *e) {
   atomic_store_explicit(&e->notify_now, true, memory_order_release);
   atomic_fetch_add_explicit(&g_zone_notify_pending, 1, memory_order_release);
@@ -1435,7 +1439,11 @@ void zone_publish(zone_db_entry_t *entry, zone_version_t *next);
  * that is replaced becomes entry->prev for that many seconds (0: none is kept, and the prev of an earlier publication goes), see "karictl rollback"
  * below.  The writer_lock is held. */
 void zone_publish_ex(zone_db_entry_t *entry, zone_version_t *next, int64_t keep_prev_secs);
-void zone_retire_process(bool wait);
+uint64_t zone_retire_process(bool wait);      /* how many nodes it kept (the upper half) and freed (the lower half) */
+void dbreg_cache_retire_early(void);         /* the thread of the cache manager, every 50 ms: frees what left memory when a quarter of memory-limit waits */
+#ifdef KARIDNS_UNIT_TEST
+extern _Atomic uint64_t dbreg_test_retire_passes;
+#endif
 void dbreg_sold_reap(void);       /* the elements of the store that a heap element replaced, once no query from before is left: called now and then, does not wait */
 bool zone_retire_object(zone_db_entry_t *entry, void *obj, void (*free_fn)(void *), uint64_t epoch);
 /* builder を新しい版として公開する (dns_axfr_ixfr.c)。entry->writer_lock を持って呼ぶ。約束は定義の前の注釈に */
@@ -1802,6 +1810,9 @@ extern _Atomic int dbreg_test_store_nomem;                         /* TEST ONLY:
 extern _Atomic int dbreg_test_commit_nomem;                        /* TEST ONLY: so many of the next commits into the heap directory have no memory */
 extern _Thread_local void (*dbreg_test_look_hook)(void);           /* TEST ONLY: the next look of this thread at the configuration (dbreg_config_shadows()) calls it once, after the look and before the registry lock is taken */
 extern void (*dbreg_test_store_fallback_hook)(const char *view, const char *name);   /* TEST ONLY: dbreg_commit() calls it, without the registry lock, after the store path said -2 (round 3 rcu-log#2) */
+extern void (*_Atomic dbreg_test_commit_window_hook)(int where, const char *view, const char *name);   /* TEST ONLY: the moments of dbreg_commit_store() and dbreg_commit_store_only() in which a query may attach the zone (0: before the look, 2: between the look and the write, 1: after the write) */
+void dbreg_test_notify_ring_put(const char *view, const char *zone);   /* TEST ONLY: a zone in the ring of the NOTIFYs, in memory or not */
+extern _Atomic int dbreg_test_notify_noapex;                       /* TEST ONLY: the next this many apexes of zones that leave memory cannot be made */
 bool dbreg_test_queue_elem(const char *view, const char *name);   /* TEST ONLY (round 3 H3-1): the zone's element is queued for the heap index as a bug would queue it */
 uint64_t dbreg_test_queued_defers(void);                           /* TEST ONLY (round 3 H3-1): the drops of the store that found an element queued and left it to the queue */
 #endif
@@ -1918,6 +1929,31 @@ bool dbreg_apex_notify_ns_wanted(const char *view, const char *zone, const zone_
 bool dbreg_notify_pop(char *view, size_t vcap, char *zone, size_t zcap);
 void dbreg_notify_sweep(void);          /* the control thread, every tick: queue the zones whose NOTIFY did not fit in the ring (ZDIR_F_NOTIFY_DEFER) */
 void dbreg_notify_stats(uint64_t *queued, uint64_t *dropped);
+/* notify-delay of the zones that are not in memory (a table of a fixed size; the control thread).  _sent(): NOTIFYs were sent, the next ones not before `until`.  _hold(): a zone that is not in memory: true: its
+ * delay is not over, the NOTIFY waits in the table.  _claim(): a zone in memory: is a NOTIFY to be sent now?  _due(): the next NOTIFY whose time has come; *ap, *sh: the apex and the settings it
+ * is sent from when the zone is not in memory (the caller frees the one and gives the reference of the other back), or NULL.
+ * _peek(): the next zone of the ring, which stays there until dbreg_notify_pop(). */
+typedef enum { DBREG_NOTIFY_NONE = 0, DBREG_NOTIFY_WAIT, DBREG_NOTIFY_SEND } dbreg_notify_claim_t;
+bool dbreg_notify_peek(char *view, size_t vcap, char *zone, size_t zcap);
+void dbreg_notify_sent(const char *view, const char *zone, time_t until);
+bool dbreg_notify_hold(const char *view, const char *zone, time_t now);
+dbreg_notify_claim_t dbreg_notify_claim(zone_db_entry_t *e, time_t now, bool request);
+/* The NOTIFY waits in the table, for the control thread, for room (notify-rate, the answers that are awaited) or for the end of notify-delay (e: the zone in memory, whose mark goes: a mark is found by a walk of every
+ * zone in memory, a place in the table is not; NULL: it is not in memory).  false: no place in the table */
+bool dbreg_notify_later(zone_db_entry_t *e, const char *view, const char *zone);
+/* The zones of the store whose NOTIFY found no place in the table: one bit for each zone id.  _owed_next(): the next one from *cursor (its bit stays until its NOTIFY is in the table or sent); false: the end.
+ * _owed_done(): it is.  _backlog(): how many NOTIFYs wait for room or for the end of notify-delay, the owed ones too. */
+bool dbreg_notify_owed_next(uint32_t *cursor, uint32_t *zid, char *view, size_t vcap, char *zone, size_t zcap);
+void dbreg_notify_owed_done(uint32_t zid);
+uint32_t dbreg_notify_owed(void);
+uint32_t dbreg_notify_backlog(void);
+int dbreg_notify_places(void);           /* so many more NOTIFYs may wait in the table before one is sent early */
+/* a NOTIFY of the zone that waits only for its turn is taken out of the table (karictl notify: it goes first); *ap, *sh as for _due() */
+bool dbreg_notify_pull(const char *view, const char *zone, time_t now, zdir_apex_t **ap, zone_ext_shared_t **sh);
+#ifdef KARIDNS_UNIT_TEST
+void dbreg_test_notify_owe(uint32_t zid);
+#endif
+bool dbreg_notify_due(time_t now, char *view, size_t vcap, char *zone, size_t zcap, zdir_apex_t **ap, zone_ext_shared_t **sh);
 zone_ext_shared_t *dbreg_settings_ref(const char *view, const char *zone);
 int dbreg_summary_check(const char *view, const char *zone, int64_t source_id, uint32_t serial);
 /* The entry of the DB zone (view, name) when it is in the active snapshot, i.e. served (not shadowed), else NULL.  Valid
@@ -2293,6 +2329,8 @@ typedef enum {
   IPCD_WASYNC_LATE,     /* worker (0.7 #402): program / forward zone queries dropped unanswered because their zone's budget (program-timeout / forward-timeout, from when the worker read them) could not be kept: the queue of the asynchronous threads predicted too long a wait, or less than ASYNC_MIN_CALL_MS was left when a thread took the query (async_io_admit()) */
   IPCD_WASYNC_BEHIND,   /* worker (0.7 #402): program / forward zone queries dropped unanswered because the async replies already waiting in the queue to the router were REPLY_ADMIT_MS (200) old (async_io_admit()): more would hold the normal zones' answers behind them */
   IPCD_WASYNC_CAP,      /* worker (0.8 A2): program zone queries dropped unanswered because program-max-waiting queries were already holding or waiting for that plugin (dispatch_to_program_zone()); the plugin answers one at a time.  Per plugin: karictl plugins */
+  IPCD_WNOTIFY_ANSWER,  /* worker (0.8): answers to NOTIFYs that the queue to the control thread refused (notify_answer_pass()): the NOTIFY is sent again; not in ipc.dropped.total */
+  IPCD_RNOTIFY,         /* router (0.8): NOTIFYs that a socket refused (notify_send_note()): sent again; not in ipc.dropped.total */
   IPCD_COUNT
 } ipcd_t;
 typedef struct {

@@ -60,11 +60,11 @@ Output in `--out`:
 
 ## t4_long_run.sh
 
-Sends a steady load with `dnsqps` or `dnsherd`, one run of the client per interval, and after each run records loss, latency, the server's RSS and its `karictl` counters. `--start-karidns CONF` starts and stops the server (with the default zone store, if `CONF` has a `database { }` block without `store`); otherwise it uses one that runs already. When that server, or the one of `--pid`, ends during the run, the run stops, the summary says when, and the exit status is 1. `--pressure-mb` holds memory on the host the script runs on, so it presses on the server only when both are on one host.
+Sends a steady load with `dnsqps` or `dnsswarm`, one run of the client per interval, and after each run records loss, latency, the server's RSS and its `karictl` counters. `--start-karidns CONF` starts and stops the server (with the default zone store, if `CONF` has a `database { }` block without `store`); otherwise it uses one that runs already. When that server, or the one of `--pid`, ends during the run, the run stops, the summary says when, and the exit status is 1. `--pressure-mb` holds memory on the host the script runs on, so it presses on the server only when both are on one host.
 
-Prerequisites: `make dnsqps dag` (and `dnsherd` for `--client dnsherd`, `karictl` for counters, `karidns` for `--start-karidns`); a C compiler for `--pressure-mb` (without one the pressure is skipped with a note).
+Prerequisites: `make dnsqps dag` (and `dnsswarm` for `--client dnsswarm`, `karictl` for counters, `karidns` for `--start-karidns`); a C compiler for `--pressure-mb` (without one the pressure is skipped with a note).
 
-Flags: `--server HOST:PORT` (127.0.0.1:53), `--start-karidns CONF`, `--ctl-sock PATH`, `--ctl-conf PATH`, `--client dnsqps|dnsherd`, `--qps N` (1000), `--duration SEC` (60), `--interval SEC` (60), `--zones-file PATH` or `--query-file PATH`, `--pressure-mb MB` (0), `--pid PID` (whose RSS to take), `--out DIR` (`./t4_out`), `--karidns`, `--karictl`, `--dnsqps`, `--dnsherd`, `--dag`.
+Flags: `--server HOST:PORT` (127.0.0.1:53), `--start-karidns CONF`, `--ctl-sock PATH`, `--ctl-conf PATH`, `--client dnsqps|dnsswarm`, `--qps N` (1000), `--duration SEC` (60), `--interval SEC` (60), `--zones-file PATH` or `--query-file PATH`, `--pressure-mb MB` (0), `--pid PID` (whose RSS to take), `--out DIR` (`./t4_out`), `--karidns`, `--karictl`, `--dnsqps`, `--dnsswarm`, `--dag`.
 
 ```sh
 # 10 seconds, to see that it works
@@ -79,5 +79,5 @@ Exit status: 0; 1 when the server ended during the run; 2 for a usage or set-up 
 Output in `--out`:
 
 - `t4_summary.md`: totals, loss, latency, RSS first / last / peak, and the counters before and after.
-- `t4_samples.tsv`, one line per interval: `time` (UTC), `elapsed_s`, `sent`, `answered`, `lost`, `loss_pct` (with `dnsherd`: lookups, not queries), `p50_ms`, `p99_ms`, `max_ms`, `rss_karidns_kb`, `rss_dbloader_kb`, `park_drop` (sum of `store.park.drop.*`), `lookup_drop` (`store.lookup.drop.*`), `cold_shed_admit` (`store.cold_page.shed_admit`), `hog` (`off`, `alive` or `dead`: the `--pressure-mb` process), `counters` (`key=value;...`, cumulative). `-` means the server does not have it, or it could not be read.
+- `t4_samples.tsv`, one line per interval: `time` (UTC), `elapsed_s`, `sent`, `answered`, `lost`, `loss_pct` (with `dnsswarm`: lookups, not queries), `p50_ms`, `p99_ms`, `max_ms`, `rss_karidns_kb`, `rss_dbloader_kb`, `park_drop` (sum of `store.park.drop.*`), `lookup_drop` (`store.lookup.drop.*`), `cold_shed_admit` (`store.cold_page.shed_admit`), `hog` (`off`, `alive` or `dead`: the `--pressure-mb` process), `counters` (`key=value;...`, cumulative). `-` means the server does not have it, or it could not be read.
 - `karidns.log` when the server was started here.

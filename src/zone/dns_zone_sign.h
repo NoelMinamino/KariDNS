@@ -41,6 +41,8 @@ typedef struct {
     uint16_t tag;
     bool active;               /* signs */
     bool inactive;             /* its timing metadata say it is no longer active (BIND dns_dnssec_keyactive() false): -Q drops its signatures */
+    bool elsewhere;            /* no pkey here, the key is kept elsewhere ("External:"): smart signing takes it for a signing key as its timing metadata say, as BIND does, and a signature it
+                                * would have to make stops the run */
     bool ksk_forced;           /* named with -k: a key-signing key whatever its flags say (BIND) */
     uint8_t place;             /* ZS_PLACE_*: the role of the key whose place in the key list it took (zs_key_replace()): it counts instead of the SEP flag */
     bool published;            /* in the DNSKEY RRset (an active key is published too) */
@@ -70,9 +72,9 @@ typedef enum { ZS_SERIAL_KEEP = 0, ZS_SERIAL_INCREMENT, ZS_SERIAL_UNIXTIME, ZS_S
  * process opened what it needs before). */
 typedef bool (*zs_keyload_t)(void *ud, uint8_t alg, uint16_t tag, const uint8_t *dnskey, size_t dnskey_len, zs_key_t *out);
 /* The key that an RRSIG of the input names by (algorithm, key tag), when it is neither named nor in the DNSKEY RRset: its key file in the key directory (BIND keythatsigned()).  Fills *rdata
- * (DNSKEY RDATA, at most DNSSEC_DNSKEY_RDATA_MAX), *has_private (the private key file is there too) and *active (its timing metadata do not say it is inactive) and returns true;
+ * (DNSKEY RDATA, at most DNSSEC_DNSKEY_RDATA_MAX), *has_private (the private key file is there too), *elsewhere (that file says the key is kept elsewhere, "External:") and *active (its timing metadata do not say it is inactive) and returns true;
  * false: no such key file. */
-typedef bool (*zs_keyfind_t)(void *ud, uint8_t alg, uint16_t tag, uint8_t *rdata, size_t *rdlen, bool *has_private, bool *active);
+typedef bool (*zs_keyfind_t)(void *ud, uint8_t alg, uint16_t tag, uint8_t *rdata, size_t *rdlen, bool *has_private, bool *elsewhere, bool *active);
 /* The DS records of a delegation (BIND -g: dsset-<child> of the DS directory, or keyset-<child>): the records are valid until zs_sign_zone() returns.  child is the absolute name of the
  * delegation as the input writes it.  Returns the number of records (0: none), *recs is an array of records of type DS (their TTL is set by the engine). */
 typedef size_t (*zs_dsload_t)(void *ud, const char *child, const dns_record_t *const **recs);

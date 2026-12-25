@@ -173,6 +173,52 @@ dag_discard_dump_fn g_dag_discard_dump = NULL;
 struct timespec g_dag_query_time;
 struct timespec g_dag_response_time;
 
+/* The name after @ is looked up once, as in dig, and not for the banner, the connection and every attempt again (each 15 s at a resolver that does not answer): the names are kept,
+ * also those that were not found.  *res belongs to this function. */
+static int server_addresses(const char *name, int family, const struct addrinfo **res) {
+    typedef struct looked_up { struct looked_up *next; int family, rc; struct addrinfo *res; char name[]; } looked_up_t;
+    static looked_up_t *all;
+    looked_up_t *l = all;
+    while (l && (l->family != family || strcmp(l->name, name) != 0)) l = l->next;
+    if (!l) {
+        const size_t len = strlen(name) + 1;
+        l = malloc(sizeof(*l) + len);
+        *res = NULL;
+        if (!l) return EAI_MEMORY;
+        memcpy(l->name, name, len);
+        l->family = family;
+        l->rc = dag_host_addresses(name, NULL, family, &l->res);
+        l->next = all;
+        all = l;
+    }
+    *res = l->rc == 0 ? l->res : NULL;
+    return l->rc;
+}
+
+/* Why the name after @ has no address, in the words of dig (isc_getaddresses()); NULL: it has one, or is an address */
+const char *server_lookup_error(const char *server, int pref_family) {
+    struct in6_addr a;
+    const struct addrinfo *res;
+    if (inet_pton(AF_INET, server, &a) == 1 || inet_pton(AF_INET6, server, &a) == 1) return NULL;
+    const int rc = server_addresses(server, pref_family, &res);
+    if (rc == 0 && res) return NULL;
+#ifdef EAI_NODATA
+    if (rc == EAI_NODATA) return "not found";
+#endif
+    return rc == EAI_NONAME ? "not found" : "failure";
+}
+
+/* Which address of the name after @ is asked: the first one, and the next one when that does not answer (not when it answers with an error), as in dig */
+static int g_server_addr_no;
+
+void dag_server_first_address(void) { g_server_addr_no = 0; }
+
+bool dag_server_next_address(const char *server, int pref_family) {
+    if (g_server_addr_no + 1 >= get_server_addr_count(server, 0, pref_family)) return false;
+    g_server_addr_no++;
+    return true;
+}
+
 /*
  * server引数(IPv4リテラル / IPv6リテラル / FQDN)をsockaddr_storageへ解決する。
  * まずinet_pton()でIPリテラルとしての解釈を試み(DNS解決を伴わない高速パス)、
@@ -201,26 +247,22 @@ bool resolve_server_addr(const char *server, int port, int pref_family,
     }
 
     /* IPリテラルとして解釈できなかった場合はFQDNとみなし、システムリゾルバへ問い合わせる */
-    struct addrinfo hints, *res = NULL;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = pref_family;
-    hints.ai_socktype = SOCK_DGRAM; /* UDP/TCPどちらでも使うアドレスなので0でも良いが、重複エントリ抑制のため指定 */
-    char portbuf[16];
-    snprintf(portbuf, sizeof(portbuf), "%d", port);
-    int rc = getaddrinfo(server, portbuf, &hints, &res);
+    const struct addrinfo *res = NULL;
+    int rc = server_addresses(server, pref_family, &res);
     if (rc != 0 || !res) {
+        if (update_global_ip) g_last_server_ip[0] = '\0';   /* (the messages and the row of this server show its name, not the address of the server before it) */
         fprintf(stderr, "Cannot resolve server '%s': %s\n", server,
                 rc != 0 ? gai_strerror(rc) : "no addresses returned");
-        if (res) freeaddrinfo(res);
         return false;
     }
     if (res->ai_addrlen > sizeof(*dest)) {
         fprintf(stderr, "Resolved address for '%s' is unexpectedly large\n", server);
-        freeaddrinfo(res);
         return false;
     }
-    /* 複数レコードが返る場合もあるが、digやBIND互換ツールと同様に先頭(リゾルバの優先順位)を採用する */
+    if (update_global_ip) for (int i = 0; i < g_server_addr_no && res->ai_next; i++) res = res->ai_next;   /* (the order is that of the system) */
     memcpy(dest, res->ai_addr, res->ai_addrlen);
+    if (res->ai_family == AF_INET) d4->sin_port = htons((uint16_t)port);
+    else if (res->ai_family == AF_INET6) d6->sin6_port = htons((uint16_t)port);
     *dest_len = (socklen_t)res->ai_addrlen;
     if (family_out) *family_out = res->ai_family;
     if (update_global_ip) {
@@ -230,7 +272,6 @@ bool resolve_server_addr(const char *server, int port, int pref_family,
             inet_ntop(AF_INET6, &((struct sockaddr_in6 *)res->ai_addr)->sin6_addr, g_last_server_ip, sizeof(g_last_server_ip));
         }
     }
-    freeaddrinfo(res);
     return true;
 }
 
@@ -239,16 +280,11 @@ int get_server_addr_count(const char *server, int port, int pref_family) {
     struct sockaddr_in6 d6;
     if (inet_pton(AF_INET, server, &d4.sin_addr) == 1) return 1;
     if (inet_pton(AF_INET6, server, &d6.sin6_addr) == 1) return 1;
-    struct addrinfo hints, *res = NULL;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = pref_family;
-    hints.ai_socktype = SOCK_DGRAM;
-    char portbuf[16];
-    snprintf(portbuf, sizeof(portbuf), "%d", port);
-    if (getaddrinfo(server, portbuf, &hints, &res) == 0 && res != NULL) {
+    const struct addrinfo *res = NULL;
+    (void)port;
+    if (server_addresses(server, pref_family, &res) == 0 && res != NULL) {
         int cnt = 0;
-        for (struct addrinfo *p = res; p != NULL; p = p->ai_next) cnt++;
-        freeaddrinfo(res);
+        for (const struct addrinfo *p = res; p != NULL; p = p->ai_next) cnt++;
         return cnt > 0 ? cnt : 1;
     }
     return 1;
@@ -298,7 +334,7 @@ int connect_udp(const char *server, int port, int pref_family, const char *bind_
      */
     if (connect(sock, (struct sockaddr *)dest, *dest_len) != 0) {
         char eb[256];
-        fprintf(stderr, ";; connect to %s#%d failed: %s\n", server, port, dag_sockerr_text(dag_sockerr(), eb, sizeof eb));
+        fprintf(stderr, ";; connect to %s#%d failed: %s\n", g_last_server_ip[0] ? g_last_server_ip : server, port, dag_sockerr_text(dag_sockerr(), eb, sizeof eb));
         close(sock);
         return -1;
     }
@@ -359,17 +395,17 @@ int connect_tcp(const char *server, int port, const query_opts_t *qo, int timeou
             struct timeval tv = { .tv_sec = (timeout_sec > 0) ? timeout_sec : 5, .tv_usec = 0 };
             int sel = select(sock + 1, NULL, &wfds, &efds, &tv);
             if (sel <= 0) {
-                fprintf(stderr, ";; connection to %s#%d timed out after %ds\n", server, port, (timeout_sec > 0) ? timeout_sec : 5);
+                fprintf(stderr, ";; connection to %s#%d timed out after %ds\n", g_last_server_ip[0] ? g_last_server_ip : server, port, (timeout_sec > 0) ? timeout_sec : 5);
                 close(sock); return -1;
             }
             int sock_err = 0; socklen_t err_len = sizeof(sock_err);
             if (getsockopt(sock, SOL_SOCKET, SO_ERROR, (char *)&sock_err, &err_len) < 0) sock_err = dag_sockerr();
             if (sock_err != 0) {
-                fprintf(stderr, ";; connect to %s#%d failed: %s\n", server, port, dag_sockerr_text(sock_err, eb, sizeof eb));
+                fprintf(stderr, ";; connect to %s#%d failed: %s\n", g_last_server_ip[0] ? g_last_server_ip : server, port, dag_sockerr_text(sock_err, eb, sizeof eb));
                 close(sock); return -1;
             }
         } else {
-            fprintf(stderr, ";; connect to %s#%d failed: %s\n", server, port, dag_sockerr_text(cerr, eb, sizeof eb));
+            fprintf(stderr, ";; connect to %s#%d failed: %s\n", g_last_server_ip[0] ? g_last_server_ip : server, port, dag_sockerr_text(cerr, eb, sizeof eb));
             close(sock); return -1;
         }
     }
@@ -466,7 +502,7 @@ ssize_t do_udp_exchange(const char *server, int port, const query_opts_t *qo,
         if (n < 0) {
             bool refused = dag_sockerr_is_refused(dag_sockerr());
             if (refused) {
-                printf(";; communications error to %s#%d: connection refused\n", server, port);
+                printf(";; communications error to %s#%d: connection refused\n", g_last_server_ip[0] ? g_last_server_ip : server, port);
             }
             close(sock);
             return refused ? -1 : DAG_EXCHANGE_TIMEOUT;
@@ -592,12 +628,45 @@ int do_tcp_send_request(const char *server, int port, const query_opts_t *qo, co
     return sock;
 }
 
+const char *g_dag_recv_error;
+
+/* After a receive that brought nothing (r: 0 at the end of the stream, else -1): its reason as dig names it (isc_result_totext()) */
+static const char *recv_error_text(ssize_t r) {
+    const int e = dag_sockerr();
+    if (r == 0) return "end of file";
+    if (dag_sockerr_is_timeout(e)) return "timed out";
+#ifdef _WIN32
+    if (e == WSAECONNRESET || e == WSAECONNABORTED) return "connection reset";
+#endif
+    if (e == ECONNRESET) return "connection reset";
+    static char buf[128];
+    return dag_sockerr_text(e, buf, sizeof(buf));
+}
+
+/* The same for SSL_read(); a close without close_notify is an end of file too */
+static void tls_recv_failed(SSL *ssl, int r) {
+    const int e = dag_sockerr(), why = SSL_get_error(ssl, r);
+    if (why == SSL_ERROR_ZERO_RETURN || why == SSL_ERROR_SSL || (why == SSL_ERROR_SYSCALL && e == 0)) g_dag_recv_error = "end of file";
+    else if (why == SSL_ERROR_WANT_READ || why == SSL_ERROR_WANT_WRITE) g_dag_recv_error = "timed out";
+    else g_dag_recv_error = recv_error_text(-1);
+    ERR_clear_error();
+}
+
+static void sockerr_clear(void) {
+    errno = 0;
+#ifdef _WIN32
+    WSASetLastError(0);
+#endif
+}
+
 ssize_t do_tcp_recv_response(int sock, uint8_t *resp, size_t resp_cap) {
+    g_dag_recv_error = NULL;
+    sockerr_clear();
     uint8_t rlen_buf[2];
     size_t got_len = 0;
     while (got_len < 2) {
         ssize_t n = recv(sock, rlen_buf + got_len, 2 - got_len, 0);
-        if (n <= 0) return -1;
+        if (n <= 0) { g_dag_recv_error = recv_error_text(n); return -1; }
         got_len += (size_t)n;
     }
     uint16_t rlen = (rlen_buf[0] << 8) | rlen_buf[1];
@@ -613,6 +682,7 @@ ssize_t do_tcp_recv_response(int sock, uint8_t *resp, size_t resp_cap) {
             // 宣言された長さに満たないまま受信が終了した。
             // ストリームの同期が崩れている可能性が高いため、
             // 呼び出し元が必ず接続を破棄できるよう -1 を返す。
+            g_dag_recv_error = recv_error_text(r);
             return -1;
         }
         got += r;
@@ -725,11 +795,13 @@ static SSL *establish_tls(int tcp_sock, const query_opts_t *qo, const char *serv
 
 ssize_t do_tls_recv_response(SSL *ssl, uint8_t *resp, size_t resp_cap) {
     if (!ssl) return -1;
+    g_dag_recv_error = NULL;
+    sockerr_clear();
     uint8_t rlen_buf[2];
     int got = 0;
     while (got < 2) {
         int r = SSL_read(ssl, rlen_buf + got, 2 - got);
-        if (r <= 0) return -1;
+        if (r <= 0) { tls_recv_failed(ssl, r); return -1; }
         got += r;
     }
     uint16_t rlen = (rlen_buf[0] << 8) | rlen_buf[1];
@@ -739,7 +811,7 @@ ssize_t do_tls_recv_response(SSL *ssl, uint8_t *resp, size_t resp_cap) {
     size_t total_read = 0;
     while (total_read < rlen) {
         int r = SSL_read(ssl, resp + total_read, (int)(rlen - total_read));
-        if (r <= 0) return -1;
+        if (r <= 0) { tls_recv_failed(ssl, r); return -1; }
         total_read += r;
     }
     return (ssize_t)total_read;
@@ -781,6 +853,8 @@ static void cache_key_set(const query_opts_t *qo, int kind) {
 ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
                                const uint8_t *pkt, size_t pkt_len,
                                uint8_t *resp, size_t resp_cap, int timeout_sec) {
+    g_dag_recv_error = NULL;
+    sockerr_clear();
     SSL *ssl = NULL;
     int sock = -1;
     bool reused = false;
@@ -864,13 +938,14 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
     int got = 0;
     while (got < 2) {
         int r = SSL_read(ssl, rlen_buf + got, 2 - got);
-        if (r <= 0) break;
+        if (r <= 0) { tls_recv_failed(ssl, r); break; }
         got += r;
     }
     if (got < 2) {
         if (reused) {
             close_cached_tcp();
-            printf(";; communications error to %s#%d: end of file\n", server, port);
+            printf(";; communications error to %s#%d: end of file\n", g_last_server_ip[0] ? g_last_server_ip : server, port);
+            g_dag_recv_error = NULL;
             sock = connect_tcp(server, port, qo, timeout_sec);
             if (sock < 0) return -1;
             set_socket_timeouts(sock, timeout_sec);
@@ -895,7 +970,7 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
             got = 0;
             while (got < 2) {
                 int r = SSL_read(ssl, rlen_buf + got, 2 - got);
-                if (r <= 0) { close_cached_tcp(); return -1; }
+                if (r <= 0) { tls_recv_failed(ssl, r); close_cached_tcp(); return -1; }
                 got += r;
             }
         } else {
@@ -914,14 +989,15 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
     size_t total_read = 0;
     while (total_read < rlen) {
         int r = SSL_read(ssl, resp + total_read, (int)(rlen - total_read));
-        if (r <= 0) break;
+        if (r <= 0) { tls_recv_failed(ssl, r); break; }
         total_read += r;
     }
 
     if (total_read < (size_t)rlen) {
         if (reused) {
             close_cached_tcp();
-            printf(";; communications error to %s#%d: end of file\n", server, port);
+            printf(";; communications error to %s#%d: end of file\n", g_last_server_ip[0] ? g_last_server_ip : server, port);
+            g_dag_recv_error = NULL;
             sock = connect_tcp(server, port, qo, timeout_sec);
             if (sock < 0) return -1;
             set_socket_timeouts(sock, timeout_sec);
@@ -947,7 +1023,7 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
             int got2 = 0;
             while (got2 < 2) {
                 int r = SSL_read(ssl, rlen_buf2 + got2, 2 - got2);
-                if (r <= 0) { close_cached_tcp(); return -1; }
+                if (r <= 0) { tls_recv_failed(ssl, r); close_cached_tcp(); return -1; }
                 got2 += r;
             }
             uint16_t rlen2 = (rlen_buf2[0] << 8) | rlen_buf2[1];
@@ -960,7 +1036,7 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
             total_read = 0;
             while (total_read < rlen2) {
                 int r = SSL_read(ssl, resp + total_read, (int)(rlen2 - total_read));
-                if (r <= 0) break;
+                if (r <= 0) { tls_recv_failed(ssl, r); break; }
                 total_read += r;
             }
             if (total_read < (size_t)rlen2) {
@@ -1233,7 +1309,8 @@ ssize_t do_tcp_exchange(const char *server, int port, const query_opts_t *qo,
 
     ssize_t n = do_tcp_recv_response(sock, resp, resp_cap);
     if (n < 0 && reused) {
-        printf(";; communications error to %s#%d: end of file\n", server, port);
+        printf(";; communications error to %s#%d: end of file\n", g_last_server_ip[0] ? g_last_server_ip : server, port);
+        g_dag_recv_error = NULL;
         close_cached_tcp();
         sock = connect_tcp(server, port, qo, timeout_sec);
         if (sock < 0) return -1;

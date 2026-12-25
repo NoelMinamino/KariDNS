@@ -94,7 +94,7 @@ KariDNS natively parses, validates, and serializes the following standard and ex
 ## Included Tools
 
 ### 1. `karidns`
-The main authoritative DNS server daemon. For detailed architecture and configuration options, see the **[karidns(8) Manual](docs/karidns.md)**. The error codes of its log, with causes and what to do: **[docs/errors.md](docs/errors.md)**.
+The main authoritative DNS server daemon. For detailed architecture and configuration options, see the **[karidns(8) Manual](docs/karidns.md)**. The error codes of its log, with causes and what to do: **[docs/errors.md](docs/errors.md)**. How an operator is told that something is wrong (probes, syslogd, Prometheus, Fluent Bit): **[docs/monitoring.md](docs/monitoring.md)**.
 
 ### 2. `karictl`
 An authenticated management tool (RNDC-style) that communicates with the server over a UNIX domain socket using an HMAC challenge-response (HMAC-SHA256 by default). Besides the commands below it provides `reconfig`, `zonestatus`, `observatory` (per-zone statistics), `stats` and `ipcstats` (counters), `dbstatus` (database zones), `store` (the zone store: state, `compact`, `checkpoint`, `scrub`), `rollback`, `trace` / `notrace` and `tsig-keygen`. For command reference and configuration details, see the **[karictl(8) Manual](docs/karictl.md)**.
@@ -165,10 +165,10 @@ karidns-webadmin --create-admin admin --bootstrap-conninfo-file /usr/local/etc/k
 karidns-webadmin --check -c /usr/local/etc/karidns/karidns-webadmin.conf
 ```
 
-### 3e. `dnsqps` and `dnsherd`
+### 3e. `dnsqps` and `dnsswarm`
 A DNS load generator (UDP and TCP, open and closed loop; sendto, `mmsg`, AF_XDP and netmap back ends; agents and a controller to drive several hosts), for measuring a server you operate. See the **[dnsqps(1) Manual](docs/dnsqps.md)**.
 
-`dnsherd` simulates many DNS clients that behave as real ones do (retries, server selection, EDNS and TCP fallback, cookies, a forwarder's cache) and reports how many queries they make of each lookup, for a restart, a dead secondary or a flash crowd on servers you operate. See the **[dnsherd(1) Manual](docs/dnsherd.md)**.
+`dnsswarm` simulates many DNS clients that behave as real ones do (retries, server selection, EDNS and TCP fallback, cookies, a forwarder's cache) and reports how many queries they make of each lookup, for a restart, a dead secondary or a flash crowd on servers you operate. See the **[dnsswarm(1) Manual](docs/dnsswarm.md)**.
 
 Measured figures of KariDNS beside NSD, Knot DNS, BIND and PowerDNS, with their conditions: **[docs/benchmarks.md](docs/benchmarks.md)**.
 
@@ -240,10 +240,10 @@ KariDNS and its tools are distributed as pre-built packages for FreeBSD, Linux, 
 
 > [!IMPORTANT]
 > **Platform Support Scope:**
-> - **FreeBSD (Full Suite):** Includes the authoritative server daemon (`karidns`), management tool (`karictl`), syntax validator (`karicheck`), `karidns-tapstat`, and the DNS tools `dag`, `dnsqps` and `dnsherd`, along with sample configs and `rc.d` service scripts. Packages with the database loader (`karidns-sqlite3`, `karidns-postgresql`, `karidns-db`) and the daemons `karidns-signer` and `karidns-webadmin` are described in the [Distribution Guide](docs/distribution.md).
+> - **FreeBSD (Full Suite):** Includes the authoritative server daemon (`karidns`), management tool (`karictl`), syntax validator (`karicheck`), `karidns-tapstat`, and the DNS tools `dag`, `dnsqps` and `dnsswarm`, along with sample configs and `rc.d` service scripts. Packages with the database loader (`karidns-sqlite3`, `karidns-postgresql`, `karidns-db`) and the daemons `karidns-signer` and `karidns-webadmin` are described in the [Distribution Guide](docs/distribution.md).
 > - **Debian 13, Ubuntu 24.04 and 26.04 (the WebAdmin, from 0.8):** `karidns-webadmin` with `karidns-zone` and `karicheck` as `.deb` packages for amd64 and arm64, for a WebAdmin host apart from the DNS servers on FreeBSD (it needs Node.js 22.13 or newer; [docs/distribution.md](docs/distribution.md#34-the-webadmin-on-debian-and-ubuntu)).
 > - **Debian 13 and Ubuntu 26.04 (remote control, from 0.8):** `karidns-ctrl`, the client that controls KariDNS servers on FreeBSD from another host, as a `.deb` for amd64 and arm64. It needs OpenSSL 3.5, which Ubuntu 24.04 does not have ([docs/distribution.md](docs/distribution.md#35-the-client-of-the-remote-control-channel-on-debian-and-ubuntu)).
-> - **Linux, macOS & Windows (Client Tools Only):** Since `karidns` relies on FreeBSD-native kernel features (`kqueue`, `Capsicum`), non-FreeBSD platforms distribute the client tools **`dag`** (an ultra-fast, feature-rich DNS query tool and fuzzer alternative to `dig`), **`dnsqps`** (the load generator) and **`dnsherd`** (many simulated DNS clients). Linux packages exist for x86_64 and aarch64. macOS packages are built for Apple Silicon (arm64) only; on Intel Macs use Homebrew or build from source.
+> - **Linux, macOS & Windows (Client Tools Only):** Since `karidns` relies on FreeBSD-native kernel features (`kqueue`, `Capsicum`), non-FreeBSD platforms distribute the client tools **`dag`** (an ultra-fast, feature-rich DNS query tool and fuzzer alternative to `dig`), **`dnsqps`** (the load generator) and **`dnsswarm`** (many simulated DNS clients). Linux packages exist for x86_64 and aarch64. macOS packages are built for Apple Silicon (arm64) only; on Intel Macs use Homebrew or build from source.
 
 ### 1. FreeBSD Installation (`karidns` Full Suite)
 
@@ -279,18 +279,18 @@ service karidns start
 
 ---
 
-### 2. macOS Installation (`dag`, `dnsqps` and `dnsherd`)
+### 2. macOS Installation (`dag`, `dnsqps` and `dnsswarm`)
 
 #### Option A: Generic Tarball (.tar.gz) [Apple Silicon]
 ```sh
 curl -LO https://github.com/NoelMinamino/KariDNS/releases/download/v?.?.?/dag-?.?.?-macos-arm64.tar.gz
 tar -xzf dag-?.?.?-macos-arm64.tar.gz
-sudo cp dag-?.?.?/dag dag-?.?.?/dnsqps dag-?.?.?/dnsherd /usr/local/bin/
+sudo cp dag-?.?.?/dag dag-?.?.?/dnsqps dag-?.?.?/dnsswarm /usr/local/bin/
 ```
 
 #### Option B: Standalone DMG (.dmg) [Apple Silicon]
 1. Download `dag-?.?.?-macos-arm64.dmg` from GitHub Releases.
-2. Double-click the DMG and copy `bin/dag`, `bin/dnsqps` and `bin/dnsherd` to `/usr/local/bin` (or your preferred `$PATH`).
+2. Double-click the DMG and copy `bin/dag`, `bin/dnsqps` and `bin/dnsswarm` to `/usr/local/bin` (or your preferred `$PATH`).
 
 #### Option C: Homebrew Tap (Apple Silicon and Intel; builds from source)
 ```sh
@@ -299,7 +299,7 @@ brew install NoelMinamino/tap/dag
 
 ---
 
-### 3. Linux Installation (`dag`, `dnsqps` and `dnsherd`)
+### 3. Linux Installation (`dag`, `dnsqps` and `dnsswarm`)
 
 #### RPM-based (RHEL 9, Rocky Linux 9, AlmaLinux 9, Fedora)
 ```sh
@@ -321,14 +321,14 @@ sudo apt-get install ./dag_?.?.?_amd64.deb
 ```sh
 curl -LO https://github.com/NoelMinamino/KariDNS/releases/download/v?.?.?/dag-?.?.?-linux-x86_64.tar.gz
 tar -xzf dag-?.?.?-linux-x86_64.tar.gz
-sudo cp dag-?.?.?/dag dag-?.?.?/dnsqps dag-?.?.?/dnsherd /usr/local/bin/
+sudo cp dag-?.?.?/dag dag-?.?.?/dnsqps dag-?.?.?/dnsswarm /usr/local/bin/
 ```
 
 On aarch64 use the files with `aarch64` (`dag-?.?.?-1.el9.aarch64.rpm`, `dag_?.?.?_arm64.deb`, `dag-?.?.?-linux-aarch64.tar.gz`).
 
 ---
 
-### 4. Windows Installation (`dag.exe`, `dnsqps.exe` and `dnsherd.exe`)
+### 4. Windows Installation (`dag.exe`, `dnsqps.exe` and `dnsswarm.exe`)
 
 Download `dag-?.?.?-windows-x86_64.zip` from [GitHub Releases](https://github.com/NoelMinamino/KariDNS/releases).
 
@@ -346,7 +346,7 @@ For complete packaging details and checksum verification, see the **[Distributio
 ## Building from Source
 
 ### Prerequisites
-- **Operating System:** FreeBSD (for full suite), Linux / macOS / Windows (MSYS2 UCRT64) (for the `dag`, `dnsqps` and `dnsherd` clients)
+- **Operating System:** FreeBSD (for full suite), Linux / macOS / Windows (MSYS2 UCRT64) (for the `dag`, `dnsqps` and `dnsswarm` clients)
 - **Compiler:** Clang or GCC (C11 support required)
 - **Libraries:** OpenSSL (`libcrypto`, `libssl`), `zlib`, `libidn2` (optional, for IDN support), `pthread`
 
@@ -358,7 +358,7 @@ make all
 ```
 `make` alone still works on FreeBSD and Linux (BSD make and GNU make 4), as it always did; GNU make 3.81 (macOS) needs `./configure` first.
 
-To compile all utilities on FreeBSD (`karidns`, `dag`, `karictl`, `karicheck`, `karidns-tapstat`, `dnsqps`, `dnsherd`):
+To compile all utilities on FreeBSD (`karidns`, `dag`, `karictl`, `karicheck`, `karidns-tapstat`, `dnsqps`, `dnsswarm`):
 ```sh
 make all
 ```
@@ -371,7 +371,7 @@ make karidns-dbloader karidns-zone DB_DRIVERS="sqlite3 postgresql"
 
 To compile only the client tools (on Linux, macOS, Windows MSYS2, or FreeBSD):
 ```sh
-make dag dnsqps dnsherd
+make dag dnsqps dnsswarm
 ```
 
 The default build uses `-march=native`; use `./configure --march=none` (or `make MARCH_FLAGS= ...`) for a binary that runs on other CPUs of the same architecture.

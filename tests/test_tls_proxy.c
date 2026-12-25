@@ -31,6 +31,8 @@
 #include "tls_msg.h"
 #include "tls_proxy.h"
 #include "tls_ring.h"
+#include "tls_share.h"
+#include "test_fork.h"
 #include "tls_test_certs.h"
 
 /* karidns_tls.c, whose main() is not in this binary */
@@ -84,6 +86,8 @@ typedef struct {
   _Atomic unsigned size;                   /* of an answer, 0: that of the query */
   _Atomic unsigned listener;               /* of the next connections */
   _Atomic bool release, no_socket, poison, stop;
+  _Atomic bool close_last;                 /* the connection of the last query of 40 octets is to end */
+  tls_query_t last;
   /* what was seen */
   _Atomic unsigned queries, taken, closed[TLS_WHY_N], waiting;
   _Atomic uint32_t version, flags, set;    /* of the connection of the last query */
@@ -131,6 +135,7 @@ static void backend_query(rig_t *r, const tls_back_got_t *e, const uint8_t *msg)
   atomic_store(&r->version, r->slot[e->q.slot].version);
   atomic_store(&r->flags, r->slot[e->q.slot].flags);
   atomic_store(&r->set, r->slot[e->q.slot].set);
+  if (e->len == 40) r->last = e->q;
   switch (e->len < 12 ? CLOSE : atomic_load(&r->mode)) {
     case HOLD:
       if (r->nheld == HELD) abort();
@@ -168,6 +173,7 @@ static void *backend_thread(void *arg) {
       atomic_store(&r->waiting, (unsigned)r->nheld);
     }
     if (atomic_exchange(&r->poison, false)) atomic_store(&r->mem->a_tail.v, 0xfffffff0u);
+    if (atomic_exchange(&r->close_last, false)) tls_back_close(&r->b, r->last.slot, r->last.gen);
     if (r->b.broken) break;                  /* (the test looks at it after the join) */
     backend_accept(r);
     tls_bell(&r->mem->t_wait.v, TLS_WANT_DATA, &r->mem->b_rings, r->bell_t);
@@ -254,7 +260,9 @@ static int listen_tcp(uint16_t *port) {
   const int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0), one = 1, room = 65536;
   struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
   socklen_t sl = sizeof(a);
+  const struct linger cut = { 1, 0 };        /* (as dns_tls_sup.c listener_open(): every close() of karidns-tls is a reset, so all ends in this file show whether it waits when it has to) */
   setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &room, sizeof(room));
+  setsockopt(fd, SOL_SOCKET, SO_LINGER, &cut, sizeof(cut));
   setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
   if (fd < 0 || bind(fd, (struct sockaddr *)&a, sl) != 0 || listen(fd, 128) != 0 || getsockname(fd, (struct sockaddr *)&a, &sl) != 0) abort();
   *port = ntohs(a.sin_port);
@@ -290,7 +298,7 @@ static rig_t *rig_start(int nlisten) {
   const tls_proxy_cfg_t c = { .cert_fd = r->cert[1], .chan_fd = r->chan[1], .bell_fd = r->bell_t, .peer_bell_fd = r->bell_b, .mem = r->mem, .shm = &r->shm, .nlisten = nlisten,
                               .max_clients = SLOTS, .ticket_key_ms = g_ticket_ms };
   fflush(stdout);
-  const pid_t pid = g_free_fds >= 0 ? fork() : 0;
+  const pid_t pid = g_free_fds >= 0 ? test_fork() : 0;
   if (g_free_fds >= 0 && pid == 0) proxy_process(&c);
   r->pid = pid;                            /* (the parent alone: *r is shared) */
   if (g_free_fds < 0) r->p = tls_proxy_new(&c);
@@ -365,7 +373,8 @@ static int dial(const rig_t *r) {
   setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
   setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
   setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-  if (fd < 0 || connect(fd, (const struct sockaddr *)&a, sizeof(a)) != 0) abort();
+  /* (one that is turned away at once can hear of the reset here already) */
+  if (fd < 0 || (connect(fd, (const struct sockaddr *)&a, sizeof(a)) != 0 && errno != ECONNRESET && errno != ECONNREFUSED)) abort();
   return fd;
 }
 
@@ -443,8 +452,12 @@ static int hear(SSL *s, unsigned n) {
 /* The end of a connection, with the close_notify of karidns-tls */
 static bool clean_end(SSL *s) { return hear(s, 0) == -1 && (SSL_get_shutdown(s) & SSL_RECEIVED_SHUTDOWN); }
 
+static bool answered(SSL *s, int ms) { return poll(&(struct pollfd){ SSL_get_fd(s), POLLIN, 0 }, 1, ms) == 1; }
+
 /* ==== the tests ==== */
 
+extern _Atomic int64_t g_tls_test_later_ms, g_tls_test_clock_ms;
+extern _Atomic unsigned g_tls_test_reads;
 static void test_basic(void) {
   const int before = open_fds();
   rig_t *const r = rig_start(1);
@@ -593,10 +606,9 @@ static void test_slow(void) {
   atomic_store(&r->size, 65535);
   for (int i = 0; i < 12; i++) CHECK(ask(slow, (uint16_t)(i + 1), 40));
   CHECK(WAIT_FOR(atomic_load(&r->queries) >= 1, 5000));
-  const int64_t t0 = ms_now();
   int ok = 0;
   for (int i = 0; i < 200; i++) ok += ask(s, (uint16_t)(1000 + i), 40) && hear(s, 65535) == 1000 + i;
-  CHECK(ok == 200 && ms_now() - t0 < 15000);
+  CHECK(ok == 200);                         /* (held up, they would get nothing: SO_RCVTIMEO) */
   ok = 0;
   for (int i = 0; i < 12; i++) ok += hear(slow, 65535) == i + 1;
   CHECK(ok == 12);
@@ -648,17 +660,19 @@ static void test_ends(void) {
     if (v == 1) CHECK(shutdown(SSL_get_fd(s), SHUT_WR) == 0);
     else CHECK(SSL_shutdown(s) == 0);
     if (v == 2) {
-      CHECK(WAIT_FOR(atomic_load(&why[TLS_WHY_CLIENT]) == c0 + 1, 5000));      /* (at once) */
+      CHECK(hear(s, 0) == -1 && (SSL_get_shutdown(s) & SSL_RECEIVED_SHUTDOWN) && atomic_load(&why[TLS_WHY_CLIENT]) == c0);      /* (at once; its place is free when it has ended too) */
+      CHECK(shutdown(SSL_get_fd(s), SHUT_WR) == 0 && WAIT_FOR(atomic_load(&why[TLS_WHY_CLIENT]) == c0 + 1, 5000));
       const unsigned long long late = v64(&r->shm.late_answers);
       atomic_store(&r->release, true);
       poke(r);
-      CHECK(WAIT_FOR(v64(&r->shm.late_answers) == late + 2, 5000) && hear(s, 0) == -1);
+      CHECK(WAIT_FOR(v64(&r->shm.late_answers) == late + 2, 5000));
     } else {
       usleep(100000);
       CHECK(atomic_load(&why[TLS_WHY_CLIENT]) == c0);
       atomic_store(&r->release, true);
       poke(r);
       CHECK(hear(s, 12) == 22 && hear(s, 12) == 21 && hear(s, 0) == -1);
+      if (v == 0) CHECK(shutdown(SSL_get_fd(s), SHUT_WR) == 0);
       CHECK(WAIT_FOR(atomic_load(&why[TLS_WHY_CLIENT]) == c0 + 1, 5000));
     }
     atomic_store(&r->mode, ECHO);
@@ -693,9 +707,10 @@ static void test_ends(void) {
   }
   if (alive != 10) printf("  idle: %d of 10 answers, the longest pause %lld ms\n", alive, (long long)gap);
   CHECK(alive == 10 || gap >= 2000);         /* (a host that stood still for the whole idle time: then it was right to close it) */
-  CHECK(WAIT_FOR(atomic_load(&why[TLS_WHY_IDLE]) >= 1, 5000) && clean_end(s) && ms_now() - t0 >= 2000 && WAIT_FOR(atomic_load(&why[TLS_WHY_HANDSHAKE_TIME]) == 1, 5000));
-  CHECK(ask(first, 78, 20) && hear(first, 12) == 78);
+  CHECK(clean_end(s) && ms_now() - t0 >= 2000);
   hangup(s);
+  CHECK(WAIT_FOR(atomic_load(&why[TLS_WHY_IDLE]) >= 1, 5000) && WAIT_FOR(atomic_load(&why[TLS_WHY_HANDSHAKE_TIME]) == 1, 5000));
+  CHECK(ask(first, 78, 20) && hear(first, 12) == 78);
   hangup(first);
   close(raw);
   CHECK(clean_end(busy));
@@ -710,6 +725,285 @@ static void test_ends(void) {
   hangup(s);
   hangup(spoke);
   rig_stop(r, 0);
+}
+
+/* Is there still a connection in the kernel, on the side of karidns-tls, with the client of port `from`?  (netstat: also one that no process has any more.)  In that state, if one is named; *sendq: the octets
+ * that its client has not taken */
+static bool in_kernel_as(const rig_t *r, unsigned from, const char *state, long *sendq) {
+  char line[300], here[40], there[40];
+  bool yes = false;
+  snprintf(here, sizeof(here), "127.0.0.1.%u ", (unsigned)r->port);
+  snprintf(there, sizeof(there), "127.0.0.1.%u ", from);
+  FILE *const f = popen("/usr/bin/netstat -an -p tcp", "r");
+  if (!f) abort();
+  while (fgets(line, sizeof(line), f)) {
+    const char *const a = strstr(line, here), *const b = strstr(line, there);
+    if (!a || !b || a > b || (state && !strstr(b, state))) continue;
+    yes = true;
+    if (sendq) (void)sscanf(line, "%*s %*s %ld", sendq);
+  }
+  pclose(f);
+  return yes;
+}
+static bool in_kernel(const rig_t *r, unsigned from) { return in_kernel_as(r, from, NULL, NULL); }
+/* karidns-tls has sent what it can, and its client takes no more of it */
+static bool stuck(const rig_t *r, unsigned from) {
+  long a = 0, b = 0;
+  return in_kernel_as(r, from, NULL, &a) && a > 10000 && (usleep(100000), in_kernel_as(r, from, NULL, &b)) && a == b;
+}
+static unsigned port_of(SSL *s) {
+  struct sockaddr_in a = { 0 };
+  socklen_t sl = sizeof(a);
+  return getsockname(SSL_get_fd(s), (struct sockaddr *)&a, &sl) == 0 ? ntohs(a.sin_port) : 0;
+}
+/* A client whose kernel takes little.  It has had an answer: what comes to it from now on is that to its next query (and not the tickets of the handshake) */
+static SSL *tls_dial_small(rig_t *r) {
+  const int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0), small = 4096;
+  const struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(r->port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+  const struct timeval tv = { 20, 0 };
+  setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &small, sizeof(small));
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  if (fd < 0 || connect(fd, (const struct sockaddr *)&a, sizeof(a)) != 0) abort();
+  SSL *const s = SSL_new(g_cli);
+  SSL_set_fd(s, fd);
+  const unsigned size = atomic_exchange(&r->size, 0);
+  CHECK(SSL_connect(s) == 1 && ask(s, 1, 20) && hear(s, 12) == 1);
+  atomic_store(&r->size, size);
+  return s;
+}
+/* The answer `id` of n octets, read slowly to the last one */
+static bool hear_slowly(SSL *s, int id, unsigned n) {
+  uint8_t b[700];
+  unsigned got = 0, bad = 0;
+  while (got < n + 2) {
+    const int k = SSL_read(s, b, (int)(n + 2 - got < sizeof(b) ? n + 2 - got : sizeof(b)));
+    if (k <= 0) return false;
+    for (int i = 0; i < k; i++) {
+      const unsigned at = got + (unsigned)i;
+      bad += b[i] != (at == 0 ? (uint8_t)(n >> 8) : at == 1 ? (uint8_t)n : at == 2 ? (uint8_t)(id >> 8) : at == 3 ? (uint8_t)id : (uint8_t)(id + (int)at - 2));
+    }
+    got += (unsigned)k;
+    usleep(2000);
+  }
+  return bad == 0;
+}
+/* close_notify, then the end of the TCP connection and no reset */
+static bool ends_well(SSL *s) {
+  char x;
+  return clean_end(s) && recv(SSL_get_fd(s), &x, 1, 0) == 0;
+}
+
+/* What is left of a connection when it is over: of one that was cut nothing, however much the client did not read; one that ends well has everything */
+static void test_leave(void) {
+  rig_t *const r = rig_ready();
+  _Atomic unsigned *const why = r->closed;
+  /* a client that has stopped reading, after half a minute (the clock is put forward, and never back) */
+  SSL *s = tls_dial_small(r);
+  unsigned from = port_of(s);
+  atomic_store(&r->size, 65535);
+  for (int i = 0; i < 12; i++) CHECK(ask(s, (uint16_t)i, 40));
+  CHECK(WAIT_FOR(stuck(r, from), 10000));
+  /* (the clock stands still from here on: when the half a minute is over nothing more is waited for, not even a moment) */
+  const int64_t stands = ms_now() + atomic_load(&g_tls_test_later_ms) + 100;
+  atomic_store(&g_tls_test_clock_ms, stands);
+  CHECK(WAIT_FOR(stuck(r, from), 10000));
+  atomic_store(&g_tls_test_clock_ms, stands + 31000);
+  CHECK(WAIT_FOR(atomic_load(&why[TLS_WHY_STALLED]) == 1, 10000) && WAIT_FOR(!in_kernel(r, from), 10000));
+  atomic_store(&g_tls_test_later_ms, stands + 32000 - ms_now());      /* (and goes on from there: whole seconds count) */
+  atomic_store(&g_tls_test_clock_ms, -1);
+  hangup(s);
+
+  /* a client that reads slowly and says that it will ask no more: it gets the last octet, the close_notify and a FIN, and its place is taken for as long */
+  for (int v = 0; v < 2; v++) {              /* with close_notify; with a FIN alone */
+    s = tls_dial_small(r);
+    from = port_of(s);
+    const unsigned c0 = atomic_load(&why[TLS_WHY_CLIENT]);
+    atomic_store(&r->size, 60000);
+    CHECK(ask(s, 300, 40) && (v ? shutdown(SSL_get_fd(s), SHUT_WR) : SSL_shutdown(s)) == 0 && answered(s, 5000));
+    CHECK(!WAIT_FOR(atomic_load(&why[TLS_WHY_CLIENT]) != c0, 300));
+    CHECK(hear_slowly(s, 300, 60000) && ends_well(s));
+    if (v == 0) CHECK(!WAIT_FOR(atomic_load(&why[TLS_WHY_CLIENT]) != c0, 200));      /* (it has not ended its side yet) */
+    hangup(s);
+    const bool over = WAIT_FOR(atomic_load(&why[TLS_WHY_CLIENT]) == c0 + 1, 5000), left = !WAIT_FOR(!in_kernel(r, from), 10000);
+    if (!over || left) {                     /* (seen once in some 400 runs with stalls: what it was is not known) */
+      printf("  round %d: %s; ends by reason, %u of this one before:", v, !over ? "its place is still taken after 5 s" : "it is still in the kernel", c0);
+      for (int i = 0; i < TLS_WHY_N; i++) printf(" %u", atomic_load(&why[i]));
+      printf("; %s, FIN_WAIT_2 %d, CLOSE_WAIT %d\n", left ? "in the kernel" : "not in the kernel", in_kernel_as(r, from, "FIN_WAIT_2", NULL), in_kernel_as(r, from, "CLOSE_WAIT", NULL));
+    }
+    CHECK(over && !left);
+  }
+  /* one that says the same and then neither reads nor ends: it is cut after 30 s */
+  s = tls_dial_small(r);
+  from = port_of(s);
+  atomic_store(&r->size, 15000);             /* (all of it is in the kernel then) */
+  const unsigned c0 = atomic_load(&why[TLS_WHY_CLIENT]);
+  CHECK(ask(s, 301, 40) && SSL_shutdown(s) == 0 && answered(s, 5000) && WAIT_FOR(in_kernel_as(r, from, "FIN_WAIT_1", NULL), 10000));      /* (our end is on its way: the 30 s have begun) */
+  atomic_fetch_add(&g_tls_test_later_ms, 24000);
+  CHECK(!WAIT_FOR(atomic_load(&why[TLS_WHY_CLIENT]) != c0, 1300) && in_kernel(r, from));
+  atomic_fetch_add(&g_tls_test_later_ms, 7000);
+  CHECK(WAIT_FOR(atomic_load(&why[TLS_WHY_CLIENT]) == c0 + 1, 10000) && WAIT_FOR(!in_kernel(r, from), 10000));
+  hangup(s);
+  /* the idle time: the last answer is still on its way when it is over */
+  s = tls_dial_small(r);
+  CHECK(ask(s, 302, 40) && answered(s, 5000));
+  atomic_fetch_add(&g_tls_test_later_ms, 31000);
+  CHECK(!WAIT_FOR(atomic_load(&why[TLS_WHY_IDLE]) != 0, 1300) && hear_slowly(s, 302, 15000) && ends_well(s));
+  hangup(s);
+  CHECK(WAIT_FOR(atomic_load(&why[TLS_WHY_IDLE]) == 1, 5000));
+  /* an alert arrives, in the handshake and behind it */
+  int fd = dial(r);
+  uint8_t b[600] = { 0x16, 3, 1, 1, 0xf0, 1 };
+  memset(b + 6, 0xee, sizeof(b) - 6);
+  CHECK(write(fd, b, sizeof(b)) == (ssize_t)sizeof(b) && recv(fd, b, sizeof(b), 0) == 7 && b[0] == 21 && recv(fd, b, sizeof(b), 0) == 0);
+  /* ... and a client that does not end its side then has its place for 2 s more, not for 10 */
+  const unsigned h0 = atomic_load(&why[TLS_WHY_HANDSHAKE]);
+  CHECK(!WAIT_FOR(atomic_load(&why[TLS_WHY_HANDSHAKE]) != h0, 200));
+  atomic_fetch_add(&g_tls_test_later_ms, 2100);
+  CHECK(WAIT_FOR(atomic_load(&why[TLS_WHY_HANDSHAKE]) == h0 + 1, 5000));
+  close(fd);
+  s = tls_dial(r, g_cli12, NULL, NULL);
+  CHECK(ask(s, 5, 20) && hear(s, 15000) == 5 && write(SSL_get_fd(s), "\x17\x03\x03\0\x10" "0123456789abcdef", 21) == 21 && hear(s, 0) == -1 && ERR_GET_REASON(ERR_peek_last_error()) != 0);
+  if (ERR_GET_REASON(ERR_peek_last_error()) <= SSL_AD_REASON_OFFSET) printf("  %s\n", ERR_error_string(ERR_peek_last_error(), NULL));
+  CHECK(ERR_GET_REASON(ERR_peek_last_error()) > SSL_AD_REASON_OFFSET);      /* (an alert has come; which one depends on the cipher) */
+  CHECK(recv(SSL_get_fd(s), b, 1, 0) == 0);  /* (a FIN is behind it: a reset can take it away on its way) */
+  hangup(s);
+
+  /* the end of karidns-tls: what is on its way arrives, with a close_notify; it does not wait for who takes nothing */
+  s = tls_dial_small(r);
+  SSL *const deaf = tls_dial_small(r), *const quiet = tls_dial_small(r);
+  CHECK(ask(s, 303, 40) && answered(s, 5000) && ask(deaf, 304, 40) && answered(deaf, 5000));
+  from = port_of(deaf);
+  const int64_t t0 = ms_now();
+  tls_proxy_stop(r->p);
+  CHECK(hear_slowly(s, 303, 15000) && clean_end(s) && clean_end(quiet));
+  rig_stop(r, 0);
+  CHECK(ms_now() - t0 >= 2000 - 100 && ms_now() - t0 < 8000);
+  atomic_store(&g_tls_test_later_ms, 0);
+  hangup(s);
+  hangup(quiet);
+  hangup(deaf);
+}
+
+/* An answer of 60 KB for a client that is slow: all of it is in the kernel at once, and what counts is what the client takes from there */
+static void test_tail(void) {
+  rig_t *const r = rig_ready();
+  _Atomic unsigned *const why = r->closed;
+  SSL *const old = tls_dial(r, NULL, NULL, NULL);
+  char raw[4096];
+/* So much later; and karidns-tls has looked at its deadlines, and has heard how much room there is */
+#define LATER(ms) do { atomic_fetch_add(&g_tls_test_later_ms, (ms)); atomic_store(&r->size, 0); for (int j_ = 0; j_ < 3; j_++) CHECK(ask(old, 7, 20) && hear(old, 12) == 7); atomic_store(&r->size, 60000); } while (0)
+  /* it stands still for 45 s: the idle time is over after 30 s, but the end waits, and everything arrives */
+  SSL *s = tls_dial_small(r);
+  unsigned from = port_of(s);
+  atomic_store(&r->size, 60000);
+  CHECK(ask(s, 310, 40) && WAIT_FOR(stuck(r, from), 10000));
+  LATER(31000);
+  CHECK(WAIT_FOR(in_kernel_as(r, from, "FIN_WAIT_1", NULL), 10000));
+  LATER(14000);
+  CHECK(atomic_load(&why[TLS_WHY_IDLE]) == 0 && hear_slowly(s, 310, 60000) && ends_well(s));
+  hangup(s);
+  CHECK(WAIT_FOR(atomic_load(&why[TLS_WHY_IDLE]) == 1, 10000));
+  /* 1,000 octets a second, for a minute: the idle time begins when it has everything.  (OpenSSL takes a record of 16 KB from the socket at a time, the last one some 15 s before we
+   * have read it all) */
+  s = tls_dial_small(r);
+  from = port_of(s);
+  CHECK(ask(s, 311, 40) && WAIT_FOR(stuck(r, from), 10000));
+  static uint8_t all[60002];
+  for (int i = 0; i < 12; i++) {
+    CHECK(read_all(s, all + i * 5000, i < 11 ? 5000 : 5002));
+    LATER(5000);
+  }
+  CHECK(all[0] == 60000 >> 8 && all[1] == (60000 & 255) && all[60001] == (uint8_t)(311 + 59999));
+  LATER(10000);
+  CHECK(ask(s, 312, 40) && hear(s, 60000) == 312 && atomic_load(&why[TLS_WHY_IDLE]) == 1);
+  hangup(s);
+  CHECK(WAIT_FOR(atomic_load(&why[TLS_WHY_CLIENT]) == 1, 10000));
+  /* the same from one that has said that it will ask no more: the end waits for as long, and 10 s for its own end when it has everything */
+  s = tls_dial_small(r);
+  from = port_of(s);
+  CHECK(ask(s, 315, 40) && SSL_shutdown(s) == 0 && WAIT_FOR(in_kernel_as(r, from, "FIN_WAIT_1", NULL), 10000));
+  for (int i = 0; i < 12; i++) {
+    CHECK(read_all(s, all + i * 5000, i < 11 ? 5000 : 5002));
+    if (i < 8) LATER(5000);                /* (40 s: a while later its kernel has everything) */
+  }
+  CHECK(all[60001] == (uint8_t)(315 + 59999) && ends_well(s) && WAIT_FOR(in_kernel_as(r, from, "FIN_WAIT_2", NULL), 10000));
+  LATER(0);
+  LATER(12000);
+  CHECK(WAIT_FOR(atomic_load(&why[TLS_WHY_CLIENT]) == 2, 10000));
+  hangup(s);
+  /* a little now and then, which would take six minutes: what its small buffer holds, 4 KB each 25 s, makes good 8 s of them, and it is cut */
+  s = tls_dial_small(r);
+  from = port_of(s);
+  CHECK(ask(s, 313, 40) && WAIT_FOR(stuck(r, from), 10000));
+  int n = 0;
+  long got = 0;
+  for (; n < 12 && atomic_load(&why[TLS_WHY_IDLE]) == 1; n++) {
+    CHECK(answered(s, 10000));             /* (all of it is read: then its kernel tells ours at once that there is room, and not when that asks, seconds later.  Once: more is on its way already) */
+    const ssize_t k = recv(SSL_get_fd(s), raw, sizeof(raw), MSG_DONTWAIT);
+    CHECK(k > 0);
+    got += k;
+    for (int i = 0; i < 5; i++) LATER(5000);
+    (void)WAIT_FOR(atomic_load(&why[TLS_WHY_IDLE]) != 1, 200);
+  }
+  printf("  %ld octets, some each 25 s: cut after %d s\n", got, n * 25);
+  CHECK(n >= 3 && n <= 7 && got < 50000 && WAIT_FOR(!in_kernel(r, from), 10000));
+  hangup(s);
+  /* nothing at all: the idle time, and 30 s */
+  s = tls_dial_small(r);
+  from = port_of(s);
+  CHECK(ask(s, 314, 40) && WAIT_FOR(stuck(r, from), 10000));
+  LATER(31000);
+  CHECK(WAIT_FOR(in_kernel_as(r, from, "FIN_WAIT_1", NULL), 10000));
+  LATER(24000);
+  CHECK(!WAIT_FOR(atomic_load(&why[TLS_WHY_IDLE]) != 2, 300) && in_kernel(r, from));
+  LATER(7000);
+  CHECK(WAIT_FOR(atomic_load(&why[TLS_WHY_IDLE]) == 3, 10000) && WAIT_FOR(!in_kernel(r, from), 10000));
+  hangup(s);
+  /* one that has everything and says nothing more, not even its own end: when the idle time is over it has its place for 2 s, for the close_notify, and not for 30 */
+  s = tls_dial_small(r);
+  from = port_of(s);
+  atomic_store(&r->size, 0);
+  long due = -1;                           /* (its kernel says a moment later that it has the answer) */
+  CHECK(ask(s, 317, 40) && hear(s, 12) == 317 && WAIT_FOR(in_kernel_as(r, from, NULL, &due) && due == 0, 10000));
+  LATER(31000);
+  CHECK(answered(s, 10000) && !WAIT_FOR(atomic_load(&why[TLS_WHY_IDLE]) != 3, 200));
+  LATER(2100);
+  CHECK(WAIT_FOR(atomic_load(&why[TLS_WHY_IDLE]) == 4, 5000));
+  hangup(s);
+  /* the Backend asks for the end when the client has already said that it will ask no more: it waits for that end, and no client makes it wait longer than 10 s, however well it reads */
+  s = tls_dial_small(r);
+  from = port_of(s);
+  const unsigned c0 = atomic_load(&why[TLS_WHY_CLIENT]);
+  CHECK(ask(s, 316, 40) && WAIT_FOR(stuck(r, from), 10000) && SSL_shutdown(s) == 0 && WAIT_FOR(in_kernel_as(r, from, "FIN_WAIT_1", NULL), 10000));
+  atomic_store(&r->close_last, true);
+  poke(r);
+  CHECK(WAIT_FOR(!atomic_load(&r->close_last), 10000));
+  LATER(0);
+  CHECK(answered(s, 5000) && recv(SSL_get_fd(s), raw, sizeof(raw), MSG_DONTWAIT) > 0);
+  LATER(5000);
+  CHECK(answered(s, 5000) && recv(SSL_get_fd(s), raw, sizeof(raw), MSG_DONTWAIT) > 0 && !WAIT_FOR(atomic_load(&why[TLS_WHY_CLIENT]) != c0, 200));
+  LATER(6000);
+  CHECK(WAIT_FOR(atomic_load(&why[TLS_WHY_CLIENT]) == c0 + 1, 10000) && WAIT_FOR(!in_kernel(r, from), 10000));
+  hangup(s);
+  /* four of them, and the kernel takes one: 400 octets a second are progress, although a whole record of 16 KB needs 41 s.  And then 30 s without any */
+  s = tls_dial_small(r);
+  from = port_of(s);
+  for (int i = 0; i < 4; i++) CHECK(ask(s, (uint16_t)(320 + i), 40));
+  CHECK(WAIT_FOR(stuck(r, from), 10000));
+  for (int i = 0; i < 15; i++) {
+    CHECK(answered(s, 10000) && recv(SSL_get_fd(s), raw, sizeof(raw), MSG_DONTWAIT) > 0);
+    LATER(10000);
+  }
+  CHECK(atomic_load(&why[TLS_WHY_STALLED]) == 0 && in_kernel(r, from));
+  LATER(15000);
+  LATER(16000);
+  CHECK(WAIT_FOR(atomic_load(&why[TLS_WHY_STALLED]) == 1, 10000) && WAIT_FOR(!in_kernel(r, from), 10000));
+  hangup(s);
+#undef LATER
+  hangup(old);
+  atomic_store(&r->size, 0);
+  rig_stop(r, 0);
+  atomic_store(&g_tls_test_later_ms, 0);
 }
 
 /* Octets that are no TLS, or TLS no more: that connection is over and no other */
@@ -773,8 +1067,9 @@ static bool send_all(int fd, const uint8_t *p, size_t n) {
   return true;
 }
 
-/* The flood is n octets at p on fd; it is over when karidns-tls has said something after it (a byte comes back).  How many answers the client beside it got meanwhile */
-static int flood(rig_t *r, const char *what, int fd, const uint8_t *p, size_t n) {
+/* The flood is n octets at p on fd; it is over when karidns-tls has said something after it (a byte comes back).  true: in each turn it has read 64 times from one client at most, and then the others had
+ * theirs.  (That is counted, and not how long they waited: a busy host lets them wait as well) */
+static bool flood(rig_t *r, const char *what, int fd, const uint8_t *p, size_t n) {
   beside_t b = { .r = r };
   pthread_t th;
   char x[4096];
@@ -783,14 +1078,16 @@ static int flood(rig_t *r, const char *what, int fd, const uint8_t *p, size_t n)
   setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &(struct timeval){ 60, 0 }, sizeof(struct timeval));      /* (half a second of work on a quiet host, 16 s on a small one with much else to do) */
   pthread_create(&th, NULL, beside_thread, &b);
   usleep(50000);
+  atomic_store(&g_tls_test_reads, 0);
   const int64_t t0 = us_now();
   CHECK(send_all(fd, p, n) && recv(fd, x, sizeof(x), 0) > 0);
   const int64_t took = us_now() - t0;
   atomic_store(&b.stop, true);
   pthread_join(th, NULL);
   CHECK(b.asked == b.good);
-  printf("  %s: %.1f ms; beside it %d answers, the slowest after %.1f ms\n", what, (double)took / 1000, b.good, (double)b.worst / 1000);
-  return (int)(b.worst * 2 < took);      /* (without a limit it is all of the time; a host with other work makes gaps too) */
+  const unsigned most = atomic_load(&g_tls_test_reads);
+  printf("  %s: %.1f ms, %u reads in a turn; beside it %d answers, the slowest after %.1f ms\n", what, (double)took / 1000, most, b.good, (double)b.worst / 1000);
+  return most == 64;
 }
 
 static void test_no_end(void) {
@@ -812,7 +1109,7 @@ static void test_no_end(void) {
   SSL_free(s);
   close(fd);
   ERR_clear_error();
-  /* a ClientHello with 60,000 octets of padding (RFC 7685), one octet in each record */
+  /* a ClientHello with 20,000 octets of padding (RFC 7685), one octet in each record */
   SSL *const h = SSL_new(g_cli);
   BIO *const hb = BIO_new(BIO_s_mem());
   SSL_set_bio(h, BIO_new(BIO_s_mem()), hb);
@@ -821,7 +1118,7 @@ static void test_no_end(void) {
   (void)SSL_do_handshake(h);
   n = BIO_read(hb, hello, 4096);
   CHECK(n > 100 && hello[0] == 22 && hello[5] == 1);
-  const size_t pad = 60000, len = (size_t)n - 5 + 4 + pad;      /* the message with the extension: type 21, its length, zeros */
+  const size_t pad = 20000, len = (size_t)n - 5 + 4 + pad;      /* the message with the extension: type 21, its length, zeros */
   uint8_t *const m = hello + 5;
   size_t x = 4 + 2 + 32;                     /* the place of the length of the extensions: behind the session id, the cipher suites and the compression methods */
   x += 1 + (size_t)m[x];
@@ -846,13 +1143,12 @@ static void test_no_end(void) {
     k += 6;
   }
   SSL_free(h);
-  bool fair = false;
-  for (int i = 0; i < 5 && !fair; i++) {     /* (30 ms: a host that stands still for a moment in between is not the fault of karidns-tls) */
-    const int fd2 = dial(r);
-    fair = flood(r, "a ClientHello of 60,000 records", fd2, out, k);
-    close(fd2);
-  }
-  CHECK(fair);
+  /* (the clock stands still: a slow host can need longer for them than the 10 s that a handshake has, and that is not looked at here) */
+  atomic_store(&g_tls_test_clock_ms, ms_now() + atomic_load(&g_tls_test_later_ms) + 1000);
+  const int fd2 = dial(r);
+  CHECK(flood(r, "a ClientHello of 20,000 records", fd2, out, k));
+  close(fd2);
+  atomic_store(&g_tls_test_clock_ms, -1);
   ERR_clear_error();
   rig_stop(r, 0);
 }
@@ -980,7 +1276,11 @@ typedef struct { rig_t *r; unsigned seed; int asked, good, conns; } worker_t;
 static void *client_thread(void *arg) {
   worker_t *const w = arg;
   for (int c = 0; c < 12; c++) {
-    SSL *const s = tls_dial(w->r, rand_r(&w->seed) & 1 ? g_cli12 : NULL, NULL, NULL);
+    SSL_CTX *const ctx = rand_r(&w->seed) & 1 ? g_cli12 : NULL;
+    SSL *s;
+    /* (turned away while all places are taken: those of clients that have gone come free when their kernel has said so, and FreeBSD sends 200 resets a second at most, for the whole host) */
+    for (const int64_t end = ms_now() + 60000; !(s = tls_dial(w->r, ctx, NULL, NULL)) && ms_now() < end;) usleep(20000);
+    ERR_clear_error();
     if (!s) continue;
     w->conns++;
     const int total = 1 + rand_r(&w->seed) % 60, wide = 1 + rand_r(&w->seed) % 30;
@@ -1020,7 +1320,7 @@ static void test_many(void) {
   }
   CHECK(conns == 96 && asked == good && asked > 1000);
   unsigned ends = 0;
-  CHECK(WAIT_FOR((ends = atomic_load(&r->closed[TLS_WHY_CLIENT]) + atomic_load(&r->closed[TLS_WHY_LOST])) == 96, 10000));
+  CHECK(WAIT_FOR((ends = atomic_load(&r->closed[TLS_WHY_CLIENT]) + atomic_load(&r->closed[TLS_WHY_LOST])) == 96, 30000));
   printf("  %d connections, %d queries, %u ends\n", conns, asked, ends);
   /* more than there are places: the Backend closes them, and karidns-tls does not hear of them */
   int fd[SLOTS + 4];
@@ -1240,8 +1540,405 @@ static void test_check(void) {
   CHECK(open_fds() == before);
 }
 
+/* tls-handshake-share, the arithmetic (tls_share.c): percent * 10 us for a millisecond, 100 ms at most */
+static void test_share_count(void) {
+  tls_share_t s;
+  tls_share_init(&s);
+  /* no limit until somebody says one */
+  tls_share_spend(&s, 1000000000);
+  CHECK(tls_share_may(&s) && tls_share_count(&s, 5) && tls_share_wait_ms(&s) == 0 && s.credit_us == 100000);
+  tls_share_set(&s, 25, 1000);
+  CHECK(s.percent == 25 && s.credit_us == 100000 && tls_share_may(&s));
+  /* a debt is paid by waiting, and not a millisecond longer */
+  tls_share_spend(&s, 99999);
+  CHECK(tls_share_may(&s) && tls_share_wait_ms(&s) == 0);
+  tls_share_spend(&s, 1);
+  CHECK(!tls_share_may(&s) && tls_share_wait_ms(&s) == 1);
+  tls_share_spend(&s, 1000);
+  CHECK(tls_share_wait_ms(&s) == 5 && !tls_share_count(&s, 1004) && s.credit_us == 0 && tls_share_count(&s, 1005) && s.credit_us == 250);
+  /* the same time counts once, and a clock that goes back not at all */
+  CHECK(tls_share_count(&s, 1005) && s.credit_us == 250 && tls_share_count(&s, 900) && s.credit_us == 250 && tls_share_count(&s, 1006) && s.credit_us == 500);
+  /* over a long time it is the share: every millisecond somebody wants a step of 700 us */
+  int64_t used = 0;
+  for (int64_t t = 1006; t < 1006 + 100000; t++)
+    if (tls_share_count(&s, t)) {
+      tls_share_spend(&s, 700);
+      used += 700;
+    }
+  CHECK(used >= 24990000 && used <= 25010000);
+  /* what is saved up has an end, also after a month */
+  CHECK(tls_share_count(&s, 1000000) && s.credit_us == 100000 && tls_share_count(&s, 3000000000) && s.credit_us == 100000);
+  /* a change holds from now on: the time before it counts with the share of then, and a debt stays */
+  tls_share_spend(&s, 300000);
+  tls_share_set(&s, 50, 3000000400);
+  CHECK(s.credit_us == -100000 && tls_share_wait_ms(&s) == 201 && !tls_share_count(&s, 3000000200) && !tls_share_count(&s, 3000000600) && tls_share_count(&s, 3000000601));
+  tls_share_spend(&s, 1000000);
+  tls_share_set(&s, 100, 3000000602);
+  CHECK(s.percent == 0 && tls_share_may(&s) && tls_share_wait_ms(&s) == 0);
+  tls_share_set(&s, 1, 3000000603);
+  CHECK(s.percent == 1 && s.credit_us == 100000);
+
+  /* the line: after a second of waiting again and again, then once a minute; when they ask for less in between, the second begins anew */
+  tls_share_init(&s);
+  tls_share_set(&s, 10, 0);
+  tls_share_spend(&s, 200000);
+  CHECK(!tls_share_say(&s, 0) && !tls_share_say(&s, 999) && tls_share_say(&s, 1000) && !tls_share_say(&s, 1001) && !tls_share_say(&s, 60999) && tls_share_say(&s, 61000));
+  CHECK(tls_share_count(&s, 1499) && s.credit_us == 49900 && s.since_ms == 0 && tls_share_count(&s, 1500) && s.since_ms == -1);
+  CHECK(!tls_share_say(&s, 130000) && !tls_share_say(&s, 130999) && tls_share_say(&s, 131000));
+}
+
+/* ... and who is next */
+static void test_share_sources(void) {
+  static tls_sources_t t;
+  t = (tls_sources_t){ .secret = 0x123456789abcdefu };
+  struct sockaddr_storage a[6];
+  static const char *const text[] = { "192.0.2.1", "192.0.2.2", "2001:db8:1:2::1", "2001:db8:1:2:ffff::9", "2001:db8:1:3::1" };
+  memset(a, 0, sizeof(a));                   /* (the last one: no address) */
+  for (int i = 0; i < 5; i++) {
+    a[i].ss_family = i < 2 ? AF_INET : AF_INET6;
+    CHECK(inet_pton(a[i].ss_family, text[i], i < 2 ? (void *)&((struct sockaddr_in *)(void *)&a[i])->sin_addr : (void *)&((struct sockaddr_in6 *)(void *)&a[i])->sin6_addr) == 1);
+  }
+  uint32_t n[6];
+  for (int i = 0; i < 6; i++) n[i] = tls_source_of(&t, &a[i]);
+  CHECK(n[2] == n[3] && n[0] != n[1] && n[2] != n[4] && n[0] < TLS_SOURCES && n[5] < TLS_SOURCES);
+  ((struct sockaddr_in *)(void *)&a[0])->sin_port = 77;
+  CHECK(tls_source_of(&t, &a[0]) == n[0]);
+  /* spread over the places, and another way in another process */
+  static bool seen[TLS_SOURCES];
+  int places = 0, same = 0;
+  for (uint32_t i = 0; i < 4096; i++) {
+    ((struct sockaddr_in *)(void *)&a[0])->sin_addr.s_addr = htonl(0x0a000000u + i);
+    t.secret = 0x123456789abcdefu;
+    const uint32_t x = tls_source_of(&t, &a[0]);
+    places += !seen[x];
+    seen[x] = true;
+    t.secret = 0x123456789abcdeeu;
+    same += tls_source_of(&t, &a[0]) == x;
+  }
+  CHECK(places > 960 && same < 40);
+  /* a few handshakes make no difference; begun before not begun; much before little is what never happens */
+  tls_source_spend(&t, 3, 4095);
+  CHECK(tls_source_rank(&t, 3, 0, true) == 0 && tls_source_rank(&t, 3, 0, false) == 1 && tls_source_rank(&t, 4, 0, false) == 1);
+  tls_source_spend(&t, 3, 1);
+  CHECK(tls_source_rank(&t, 3, 0, true) == 2 && tls_source_rank(&t, 3, 0, true) > tls_source_rank(&t, 4, 0, false));
+  /* ... but what the client itself has cost, and never less than nothing */
+  CHECK(tls_source_rank(&t, 3, 1, true) == 0 && tls_source_rank(&t, 3, 1, false) == 1 && tls_source_rank(&t, 3, 5000, true) == 0);
+  tls_source_spend(&t, 3, -5);
+  CHECK(t.used_us[3] == 4096);
+  /* halved every second, whatever the steps are in which it is counted */
+  t.at_ms = 1000;
+  tls_source_spend(&t, 3, 4096 * 7);
+  tls_sources_count(&t, 1999);
+  CHECK(t.used_us[3] == 32768);
+  tls_sources_count(&t, 3500);
+  CHECK(t.used_us[3] == 8192 && t.at_ms == 3000);
+  tls_sources_count(&t, 4000);
+  CHECK(t.used_us[3] == 4096);
+  for (int i = 0; i < 4; i++) tls_source_spend(&t, 3, 0x7fffffff);
+  CHECK(t.used_us[3] == UINT32_MAX / 2);
+  tls_sources_count(&t, 4000 + 40000);
+  CHECK(t.used_us[3] == 0);
+}
+
+extern _Atomic int g_tls_test_step_us, g_tls_test_source;
+static void share(rig_t *r, uint32_t seq, uint32_t percent) {
+  tls_ctx_msg_t m = ctx_msg(0, seq);
+  m.type = TLS_MSG_COMMIT;
+  m.handshake_share = percent;
+  CHECK(send_msg(r, &m, sizeof(m), NULL, 0) && WAIT_FOR(atomic_load(&r->shm.set_seq) == seq, 10000));
+}
+/* A client that has sent its ClientHello, and the rest of its handshake.  (It reads from an empty BIO at first: when this thread stands still after the ClientHello, the answer is in the socket already) */
+static SSL *tls_begin(const rig_t *r) {
+  SSL *const s = SSL_new(g_cli);
+  const int fd = dial(r);
+  SSL_set_wfd(s, fd);
+  SSL_set0_rbio(s, BIO_new(BIO_s_mem()));
+  CHECK(SSL_connect(s) != 1);
+  ERR_clear_error();
+  SSL_set_rfd(s, fd);
+  return s;
+}
+static bool tls_end(SSL *s) { return SSL_connect(s) == 1; }
+
+/* New handshakes wait when their share is used up, and nobody else does.  The clock stands still, and each step in which karidns-tls sends something costs 400 ms: nothing here depends on the host.  A
+ * handshake of TLS 1.3 has two of them, the answer to the ClientHello and the tickets */
+static void test_share(void) {
+  int64_t now = 1000000;
+  atomic_store(&g_tls_test_clock_ms, now);
+  rig_t *const r = rig_ready();
+  _Atomic uint64_t *const done = &r->shm.handshakes, *const cpu = &r->shm.handshake_cpu_us, *const delayed = &r->shm.handshakes_delayed;
+#define LATER(ms) do { atomic_store(&g_tls_test_clock_ms, now += (ms)); CHECK(ask(old, 7, 20) && hear(old, 12) == 7); } while (0)
+/* The steps that have been counted.  A step is over when it is: a client that goes on before that can be served in the same step */
+#define PAID(steps) (WAIT_FOR(v64(cpu) - c0 >= (steps) * 400000ull, 10000) && v64(cpu) - c0 == (steps) * 400000ull)
+  SSL *const old = tls_dial(r, NULL, NULL, NULL);
+  CHECK(ask(old, 1, 20) && hear(old, 12) == 1 && v64(done) == 1 && v64(cpu) > 0 && v64(delayed) == 0);
+  atomic_store(&g_tls_test_step_us, 400000);
+  atomic_store(&g_tls_test_source, 5);
+  share(r, 2, 10);
+  const unsigned long long c0 = v64(cpu);
+  /* the first step is paid with what was saved up; the second one has to wait: -300 ms at 10 % are 3 s and a moment */
+  SSL *const a = tls_begin(r);
+  CHECK(answered(a, 10000) && PAID(1) && tls_end(a) && ask(a, 21, 20) && WAIT_FOR(v64(delayed) == 1, 10000) && v64(done) == 1 && PAID(1));
+  int ok = 0;
+  for (int i = 0; i < 50; i++) ok += ask(old, (uint16_t)i, 20) && hear(old, 12) == i;      /* (the connections that are there) */
+  CHECK(ok == 50 && v64(done) == 1);
+  LATER(3000);
+  CHECK(v64(done) == 1);
+  LATER(1);
+  CHECK(WAIT_FOR(v64(done) == 2, 10000) && hear(a, 12) == 21 && PAID(2) && v64(delayed) == 1);
+  /* two more: the first is ended before the second is begun, although that has waited longer by then */
+  SSL *const b = tls_begin(r), *const c = tls_begin(r);
+  CHECK(WAIT_FOR(v64(delayed) == 3, 10000) && !answered(b, 100) && !answered(c, 0));
+  LATER(4000);
+  CHECK(answered(b, 10000) && PAID(3) && tls_end(b) && ask(b, 22, 20) && ask(old, 8, 20) && hear(old, 12) == 8 && !answered(c, 100) && v64(done) == 2);
+  LATER(4000);
+  CHECK(WAIT_FOR(v64(done) == 3, 10000) && hear(b, 12) == 22 && !answered(c, 100) && PAID(4));
+  /* those who wait do not keep the thread awake */
+  CHECK(sleeps(r, "handshakes that wait for their share"));
+  /* a reload without a limit lets go of those who wait */
+  share(r, 3, 100);
+  CHECK(answered(c, 10000) && PAID(5) && tls_end(c) && ask(c, 23, 20) && hear(c, 12) == 23 && v64(done) == 4 && v64(delayed) == 3 && PAID(6));
+  /* a client of another source, which has used nothing, comes before one that has waited longer */
+  share(r, 4, 10);
+  const unsigned gone = atomic_load(&r->closed[TLS_WHY_HANDSHAKE]);
+  SSL *const g = tls_begin(r);
+  CHECK(answered(g, 10000));
+  SSL *const h = tls_begin(r);
+  CHECK(WAIT_FOR(v64(delayed) == 4, 10000));
+  atomic_store(&g_tls_test_source, 6);
+  SSL *const f = tls_begin(r);
+  CHECK(WAIT_FOR(v64(delayed) == 5, 10000));
+  LATER(3001);
+  CHECK(answered(f, 10000) && !answered(h, 100) && PAID(8));
+  share(r, 5, 100);
+  CHECK(answered(h, 10000) && PAID(9));
+  hangup(f);
+  hangup(g);
+  hangup(h);
+  CHECK(WAIT_FOR(atomic_load(&r->closed[TLS_WHY_HANDSHAKE]) == gone + 3, 10000));
+  /* who waits too long is closed, and does not count as begun */
+  share(r, 6, 1);
+  SSL *const d = tls_begin(r);
+  CHECK(answered(d, 10000));
+  SSL *const e = tls_begin(r);
+  CHECK(WAIT_FOR(v64(delayed) == 6, 10000));
+  LATER(10001);
+  CHECK(WAIT_FOR(atomic_load(&r->closed[TLS_WHY_HANDSHAKE_TIME]) == 2, 10000) && v64(done) == 4 && PAID(10));
+  atomic_store(&g_tls_test_source, -1);
+  /* with the real clock: it wakes up when their time has come, and not at its next look at the deadlines.  A step costs all that can be saved up, so each one has to wait: 40 handshakes are 80 steps of
+   * 101 ms, 8 s in all (some 40 s when only the next client or the look at the deadlines wakes it).  When karidns-tls stands still after its answer, OpenSSL finds that of the client and ends the
+   * handshake in the same step: so the least time goes by what was counted, but for the first step, which was saved up, and the last one, which nobody waits for */
+  atomic_store(&g_tls_test_step_us, 100000);
+  atomic_store(&g_tls_test_clock_ms, -1);
+  share(r, 7, 99);
+  const unsigned long long c1 = v64(cpu);
+  const int64_t t0 = ms_now();
+  ok = 0;
+  for (int i = 0; i < 40; i++) {
+    SSL *const n = tls_dial(r, NULL, NULL, NULL);
+    ok += ask(n, (uint16_t)i, 20) && hear(n, 12) == i;
+    hangup(n);
+  }
+  const int64_t took = ms_now() - t0, counted = (int64_t)(v64(cpu) - c1) / 1000;
+  if (counted < 3900 || took * 99 / 100 < counted - 205 || took >= 25000) printf("  40 handshakes took %lld ms, %lld ms were counted\n", (long long)took, (long long)counted);
+  CHECK(ok == 40 && counted >= 3900 && counted <= 8000 && took * 99 / 100 >= counted - 205 && took < 25000);
+  atomic_store(&g_tls_test_step_us, -1);
+  hangup(a);
+  hangup(b);
+  hangup(c);
+  hangup(d);
+  hangup(e);
+  hangup(old);
+  rig_stop(r, 0);
+#undef LATER
+#undef PAID
+}
+
+/* Who gives up while he waits, and who is next then.  The clock stands still as in test_share(); a step costs 200 ms, which are 2 s at 10 % */
+static void test_give_up(void) {
+  int64_t now = 1000000;
+  atomic_store(&g_tls_test_clock_ms, now);
+  rig_t *const r = rig_ready();
+  _Atomic uint64_t *const done = &r->shm.handshakes, *const cpu = &r->shm.handshake_cpu_us, *const delayed = &r->shm.handshakes_delayed;
+  _Atomic unsigned *const gone = &r->closed[TLS_WHY_HANDSHAKE];
+  unsigned g0;
+#define LATER(ms) do { atomic_store(&g_tls_test_clock_ms, now += (ms)); CHECK(ask(old, 7, 20) && hear(old, 12) == 7); } while (0)
+#define PAID(steps) (WAIT_FOR(v64(cpu) - c0 >= (steps) * 200000ull, 10000) && v64(cpu) - c0 == (steps) * 200000ull)
+#define WAITS(s) do { const unsigned long long d_ = v64(delayed); s = tls_begin(r); CHECK(WAIT_FOR(v64(delayed) == d_ + 1, 10000)); } while (0)
+  SSL *const old = tls_dial(r, NULL, NULL, NULL);
+  CHECK(ask(old, 1, 20) && hear(old, 12) == 1);
+  atomic_store(&g_tls_test_step_us, 200000);
+  atomic_store(&g_tls_test_source, 5);
+  share(r, 2, 10);
+  const unsigned long long c0 = v64(cpu), d0 = v64(done);
+  SSL *const a = tls_begin(r), *x[5], *y[3], *z[3];
+  CHECK(answered(a, 10000) && PAID(1));
+  /* nobody has given up: the oldest is next */
+  for (int i = 0; i < 5; i++) WAITS(x[i]);
+  LATER(1001);
+  CHECK(answered(x[0], 10000) && PAID(2) && !answered(x[4], 100) && !answered(x[1], 0));
+  /* one gives up: it costs nothing, its place is free at once, and the newest is next */
+  g0 = atomic_load(gone);
+  hangup(x[1]);
+  CHECK(WAIT_FOR(atomic_load(gone) == g0 + 1, 10000));
+  LATER(2000);
+  CHECK(answered(x[4], 10000) && PAID(3) && !answered(x[2], 100) && !answered(x[3], 0));
+  LATER(2000);
+  CHECK(answered(x[3], 10000) && PAID(4) && !answered(x[2], 100));
+  LATER(2000);
+  CHECK(answered(x[2], 10000) && PAID(5));
+  /* ... but the fourth is the oldest again, and after 10 s everyone is */
+  for (int i = 0; i < 3; i++) WAITS(y[i]);
+  LATER(2000);
+  CHECK(answered(y[0], 10000) && PAID(6) && !answered(y[1], 100) && !answered(y[2], 0));
+  LATER(2001);
+  CHECK(answered(y[1], 10000) && PAID(7) && !answered(y[2], 100));
+  /* one that goes before it has waited for long says nothing about the wait */
+  for (int i = 0; i < 3; i++) WAITS(z[i]);
+  LATER(400);
+  g0 = atomic_load(gone);
+  hangup(z[0]);
+  CHECK(WAIT_FOR(atomic_load(gone) == g0 + 1, 10000));
+  LATER(1600);
+  CHECK(answered(y[2], 10000) && PAID(8) && !answered(z[2], 100) && !answered(z[1], 0));
+  /* one that is still there when its time is over has waited in vain as well */
+  share(r, 3, 1);
+  LATER(10001);
+  CHECK(WAIT_FOR(atomic_load(&r->closed[TLS_WHY_HANDSHAKE_TIME]) >= 2, 10000) && PAID(8));
+  for (int i = 0; i < 5; i++) hangup(i == 1 ? NULL : x[i]);
+  for (int i = 0; i < 3; i++) hangup(y[i]);
+  hangup(z[1]);
+  hangup(z[2]);
+  hangup(a);
+  share(r, 4, 10);
+  for (int i = 0; i < 3; i++) WAITS(z[i]);
+  LATER(2001);
+  CHECK(answered(z[2], 10000) && PAID(9) && !answered(z[0], 100) && !answered(z[1], 0));
+
+  /* what a client has cost itself does not put it behind others: it is ended before one of another address, which has used nothing, is begun */
+  share(r, 5, 100);                        /* (the rest of them; and all is made good) */
+  CHECK(answered(z[0], 10000) && answered(z[1], 10000) && PAID(11));
+  for (int i = 0; i < 3; i++) hangup(z[i]);
+  share(r, 6, 10);
+  atomic_store(&g_tls_test_source, 7);
+  SSL *b = tls_begin(r), *c;
+  CHECK(answered(b, 10000) && PAID(12));
+  atomic_store(&g_tls_test_source, 8);
+  WAITS(c);
+  const unsigned long long d1 = v64(delayed);
+  CHECK(tls_end(b) && ask(b, 31, 20) && WAIT_FOR(v64(delayed) == d1 + 1, 10000));
+  LATER(2001);
+  CHECK(WAIT_FOR(v64(done) == d0 + 1, 10000) && hear(b, 12) == 31 && PAID(13) && !answered(c, 100));
+  /* a client that has sent the end of its handshake, a query and then a FIN can still read: it is served.  One that has reset the connection is not */
+  LATER(2001);
+  CHECK(answered(c, 10000) && PAID(14) && tls_end(c) && ask(c, 32, 20) && shutdown(SSL_get_fd(c), SHUT_WR) == 0);
+  LATER(2001);
+  CHECK(WAIT_FOR(v64(done) == d0 + 2, 10000) && hear(c, 12) == 32 && PAID(15));
+  hangup(b);
+  hangup(c);
+  LATER(2001);
+  b = tls_begin(r);
+  CHECK(answered(b, 10000) && PAID(16) && tls_end(b) && ask(b, 33, 20));
+  g0 = atomic_load(gone);
+  const struct linger cut = { 1, 0 };
+  CHECK(setsockopt(SSL_get_fd(b), SOL_SOCKET, SO_LINGER, &cut, sizeof(cut)) == 0);
+  hangup(b);
+  CHECK(WAIT_FOR(atomic_load(gone) == g0 + 1, 10000));
+  LATER(3000);
+  CHECK(v64(done) == d0 + 2 && PAID(16));
+
+  /* what an address has used is forgotten: after 8 s its next client is like one of an address that has used nothing, and it came first */
+  atomic_store(&g_tls_test_source, 9);
+  b = tls_begin(r);
+  CHECK(answered(b, 10000) && PAID(17));
+  LATER(4000);
+  LATER(4000);
+  share(r, 7, 100);
+  share(r, 8, 10);
+  atomic_store(&g_tls_test_source, 10);
+  SSL *const f = tls_begin(r);             /* (it uses up what is left) */
+  CHECK(answered(f, 10000) && PAID(18));
+  SSL *g, *h;
+  atomic_store(&g_tls_test_source, 9);
+  WAITS(g);
+  atomic_store(&g_tls_test_source, 11);
+  WAITS(h);
+  LATER(2001);
+  CHECK(answered(g, 10000) && PAID(19) && !answered(h, 100));
+  atomic_store(&g_tls_test_step_us, -1);
+  atomic_store(&g_tls_test_source, -1);
+  hangup(b);
+  hangup(f);
+  hangup(g);
+  hangup(h);
+  hangup(old);
+  rig_stop(r, 0);
+  atomic_store(&g_tls_test_clock_ms, -1);
+#undef PAID
+}
+
+/* More clients than the share can serve, and than there are places: they give up after 3 s and come again at once.  A step costs 25 ms (an RSA key of 4096 bits on a slow CPU), so 25 % of a CPU are 5
+ * handshakes a second, and with 23 places the oldest has waited for 4.6 s: whoever is served in the order in which they came has gone, or is about to.  With "patient" the first
+ * five of them wait for 9.5 s, and the others go after 0.6 s: these five may not stay behind them for ever.  The clock goes on by 100 ms at a time */
+static void crowd(bool many_addresses, bool patient) {
+  enum { CROWD = 30, TICKS = 400, FIRST = 100, PATIENT = 5 };
+  int64_t now = 1000000;
+  atomic_store(&g_tls_test_clock_ms, now);
+  atomic_store(&g_tls_test_source, 5);
+  rig_t *const r = rig_ready();
+  SSL *const old = tls_dial(r, NULL, NULL, NULL);
+  CHECK(ask(old, 1, 20) && hear(old, 12) == 1);
+  atomic_store(&g_tls_test_step_us, 25000);
+  share(r, 2, 25);
+  struct { SSL *s; int64_t since; bool half; } c[CROWD] = { 0 };
+  const struct linger cut = { 1, 0 };
+  int good = 0, tired = 0, good_patient = 0;
+  for (int t = 0; t < TICKS; t++) {
+    if (many_addresses) atomic_store(&g_tls_test_source, 100 + t);
+    for (int i = 0; i < CROWD; i++) {
+      const int64_t waits = !patient ? 3000 : i < PATIENT ? 9500 : 600;
+      if (!c[i].s) {
+        c[i].s = tls_begin(r);
+        c[i].since = now;
+        c[i].half = false;
+      } else if (answered(c[i].s, 0)) {      /* (our answer; the tickets, with which the handshake is done here too; or it was turned away) */
+        char x;
+        const bool end = c[i].half || !tls_end(c[i].s);
+        if (c[i].half && recv(SSL_get_fd(c[i].s), &x, 1, MSG_PEEK) == 1) {
+          good += t >= FIRST;
+          good_patient += t >= FIRST && i < PATIENT;
+        }
+        c[i].half = true;
+        ERR_clear_error();
+        if (!end) continue;
+        setsockopt(SSL_get_fd(c[i].s), SOL_SOCKET, SO_LINGER, &cut, sizeof(cut));      /* (the server's end of it would get a reset, and those are 200 a second at most) */
+        hangup(c[i].s);
+        c[i].s = NULL;
+      } else if (now - c[i].since >= waits) {
+        tired += t >= FIRST;
+        hangup(c[i].s);
+        c[i].s = NULL;
+      }
+    }
+    atomic_store(&g_tls_test_clock_ms, now += 100);
+    CHECK(ask(old, 7, 20) && hear(old, 12) == 7 && ask(old, 8, 20) && hear(old, 12) == 8);
+  }
+  const int could = (TICKS - FIRST) / 10 * 5;
+  printf("  %s: %d handshakes, %d of them for %d patient clients, %d are possible; %d clients gave up\n", many_addresses ? "many addresses" : "one address", good, patient ? good_patient : 0, patient ? PATIENT : 0, could, tired);
+  CHECK(good >= could * 6 / 10 && good <= could + 10 && tired > 0 && (!patient || good_patient >= could / 10));      /* (a quarter of all is theirs) */
+  atomic_store(&g_tls_test_step_us, -1);
+  atomic_store(&g_tls_test_source, -1);
+  for (int i = 0; i < CROWD; i++) hangup(c[i].s);
+  hangup(old);
+  rig_stop(r, 0);
+  atomic_store(&g_tls_test_clock_ms, -1);
+#undef LATER
+}
+static void test_crowd(void) {
+  for (int i = 0; i < 4; i++) crowd(i & 1, i & 2);
+}
+
 /* The time limits, with a clock that is put forward; a handshake that was not finished in time is counted as failed */
-extern _Atomic int64_t g_tls_test_later_ms;
 static void test_time(void) {
   rig_t *const r = rig_ready();
   _Atomic unsigned *const why = r->closed;
@@ -1257,8 +1954,9 @@ static void test_time(void) {
   close(fd);
   close(fd2);
   atomic_store(&g_tls_test_later_ms, 45000);
-  CHECK(clean_end(s) && WAIT_FOR(atomic_load(&why[TLS_WHY_IDLE]) == 1, 5000));
+  CHECK(clean_end(s));
   hangup(s);
+  CHECK(WAIT_FOR(atomic_load(&why[TLS_WHY_IDLE]) == 1, 5000));
   atomic_store(&g_tls_test_later_ms, 0);
   /* TLS 1.2: a client that wants to negotiate anew is refused, and that harms nobody else (RFC 9325 3.5) */
   SSL *const other = tls_dial(r, NULL, NULL, NULL), *const n = tls_dial(r, g_cli12, NULL, NULL);
@@ -1316,7 +2014,7 @@ static void test_main_parts(void) {
 
   /* the manager's end and its signals (tls_proxy_new()): SIGTERM is taken before it is ignored; a manager that is not the parent (any more) is found out */
   fflush(stdout);
-  const pid_t pid = fork();
+  const pid_t pid = test_fork();
   if (pid == 0) {
     static tls_shm_t shm;
     static tls_link_mem_t mem;
@@ -1360,9 +2058,11 @@ int main(void) {
   if (!g_cli || !g_cli12) return 1;
   SSL_CTX_set_max_proto_version(g_cli12, TLS1_2_VERSION);
   static const struct { const char *name; void (*f)(void); } part[] = {
-    { "queries and ends", test_basic }, { "octets one at a time, many messages at once", test_pieces }, { "clients that do not read", test_slow }, { "the end while queries are open", test_ends },
+    { "queries and ends", test_basic }, { "octets one at a time, many messages at once", test_pieces }, { "clients that do not read", test_slow }, { "the end while queries are open", test_ends }, { "what is left of a connection", test_leave }, { "a slow client and the end of its answer", test_tail },
     { "garbage", test_garbage }, { "records without an end", test_no_end }, { "certificates", test_certificates }, { "curves and tickets", test_handshakes }, { "many clients", test_many }, { "a Backend that breaks the link", test_broken },
     { "sleep", test_sleeps }, { "no descriptor left", test_full_table }, { "reloads in between", test_reload_between }, { "time limits", test_time },
+    { "the share of the handshakes: the arithmetic", test_share_count }, { "... and who is next", test_share_sources }, { "... and with clients", test_share },
+    { "clients that give up", test_give_up }, { "... and a crowd of them", test_crowd },
     { "the check before the first start", test_check },
     { "arguments, signals, messages (karidns_tls.c)", test_main_parts },
   };

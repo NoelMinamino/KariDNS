@@ -34,6 +34,7 @@ static int run_batch_line_args(const query_spec_t *spec, int argc, char **argv, 
     query_spec_t line_spec = *spec;
     deep_copy_query_opts(&line_spec.qo, &spec->qo);
     line_spec.batch_file = NULL;
+    line_spec.own_line = true;
     if (!first) line_spec.qo.cmd_banner_style = CMD_BANNER_LINE;
     prescan_always_global_options(argc, argv, &line_spec);
     int last_rc = 0;
@@ -69,8 +70,8 @@ static int run_batch_line(const query_spec_t *spec, int argc, char **argv, int l
     for (int i = 0; i <= argc; i++) av[i] = argv[i];
     char *pool = dag_canon_plus_argv(argc, av, dag_arg_consume_count);
     int rc = 1;
-    if (dag_tls_line_ok(argc, av)) rc = run_batch_line_args(spec, argc, av, line_num, first);
-    else fprintf(stderr, "warning: failed to parse batch line %d\n", line_num);
+    if (!dag_tls_line_ok(argc, av)) fprintf(stderr, "warning: failed to parse batch line %d\n", line_num);
+    else if (dag_servers_ok(argc, av, spec, true)) rc = run_batch_line_args(spec, argc, av, line_num, first);
     free(pool);
     free(av);
     return rc;

@@ -105,8 +105,8 @@ udp_burst() {   # udp_burst N: one query for www.<zone> of N zones, all sent at 
         select(undef, undef, undef, 0.2)' "$PORT" "$1"
 }
 settle() {   # wait until no fetch is in flight (at most 15 s)
-    i=0; while kari_poll i 300 && [ "$(fq in_flight)" != "0" ]; do sleep 0.1; i=$((i + 1)); done
-    [ "$(fq in_flight)" = "0" ] || { fail "fetches still in flight after 15 s: '$(fq in_flight)'"; return 1; }
+    i=0; while n=$(fq in_flight); [ "$n" != "0" ] && kari_poll i 300; do sleep 0.1; i=$((i + 1)); done   # (the value that ended the loop: a late query starts another fetch)
+    [ "$n" = "0" ] || { fail "fetches still in flight after 15 s: '$n'"; return 1; }
 }
 wq_sum() { $KCTL ipcstats 2>/dev/null | sed -n 's/^ipcworker\.[0-9]*\.queries=//p' | awk '{ s += $1 } END { print s + 0 }'; }   # queries read by the workers
 iqd() { sysctl -n net.inet.ip.intr_queue_drops 2>/dev/null || echo 0; }   # datagrams the loopback netisr IP queue dropped, host-wide

@@ -6,6 +6,7 @@
 # 2. with it: a crash of a router, the Backend and the connect broker restarts the server with the same PID, after 1, 2, 4, 8 and 16 s; the PID file stays
 #    and stays locked while it waits; the sixth crash ends it
 # 3. a SIGTERM during the wait ends it at once (exit status 0); no restart after SIGKILL, `karictl stop` and a SIGTERM to the Backend
+#    In 1, 2, 3 and 5: one line (proc.died), of the process that ended the server, also when the manager collects another one first; none after a stop
 # 4. a daemon in `directory`, started with a relative configuration file; then with a configuration that was broken since: it stays down and leaves no PID
 #    file, and its last record goes to the directory of the start although the path is a symbolic link by then; another PID file in the configuration;
 #    a server whose directory was removed
@@ -71,6 +72,13 @@ ended() {
     wait "$SRV"; RC=$?; SRV=""
 }
 has() { grep -q -- "$1" "$2"; }
+# died COUNT [TEXT]: the log has COUNT lines (proc.died), and TEXT is in the last one
+died() {
+    _d=$(grep -F '(proc.died)' "$LOG")
+    [ "$(printf '%s' "$_d" | grep -c .)" = "$1" ] && printf '%s\n' "$_d" | tail -n 1 | grep -qF -- "${2:-}" && return 0
+    echo "         wanted $1 line(s) (proc.died) '${2:-}'; the manager's lines:"; grep -F 'Child process' "$LOG" | sed 's/^/         /'
+    return 1
+}
 mode_600() { [ "$(stat -f %Lp "$1" 2>/dev/null)" = 600 ]; }
 # clean_record FILE: lines of the format only (names, numbers, code addresses as module+offset), no text of the server's memory
 BADLINES=""
@@ -98,6 +106,7 @@ kill -SEGV "$B"
 check "a SIGSEGV of the Backend ends the server" ended 20
 [ "$RC" != 0 ] && ok "exit status $RC" || bad "exit status 0 after a crash"
 check "no restart" starts_are 1
+check "(proc.died) names the Backend" died 1 "Child process $B (the Backend) "
 if [ $SAN = no ]; then
     check "the record is there, mode 0600" mode_600 "$REC"
     for w in "^signal: *11 (SIGSEGV)" "^si_code: .*SI_USER" "^pc: *[a-z][^ ]*+0x" "^process: *Backend, pid $B\$" "^thread: *kd-" "^end: *killed by signal 11" "^  #0 "; do check "record: $w" has "$w" "$REC"; done
@@ -123,6 +132,7 @@ for c in "kd-router1 SEGV 1 router" "kd-backend ABRT 2 Backend" "kd-broker BUS 4
         kill -HUP "$P"
     fi
     check "the new image says so" kari_wait_log "$LOG" "Restarted after a crash (restart $n of" $(($3 + 20))
+    check "(proc.died) names the process, once" died $n "Child process $V ("
     d=$(($(date +%s) - t0))
     [ $d -ge $3 ] && ok "it waited ($d s)" || bad "it waited $d s only"
     check "the server answers again" wait_answers
@@ -151,19 +161,32 @@ check "it was not started again" starts_are 2
 check "the log says so" has "No restart" "$LOG"
 [ ! -e "$T/run/k.pid" ] && ok "the PID file is gone" || bad "the PID file is left"
 rm -f "$REC"*
-for how in "kill -KILL of the Backend" "kill -KILL of a router" "karictl stop" "kill -TERM of the Backend" "kill -TERM of the manager"; do
-    check "the server answers" start "$T/3b.log"
-    case $how in
-        "kill -KILL of the Backend") kill -KILL "$(wait_kid kd-backend)" ;;
-        "kill -KILL of a router") kill -KILL "$(wait_kid kd-router0)" ;;
-        "karictl stop") ctl stop > /dev/null ;;
-        "kill -TERM of the Backend") kill -TERM "$(wait_kid kd-backend)" ;;
-        *) kill -TERM "$SRV" ;;
-    esac
-    check "$how ends the server" ended 20
-    case $how in *KILL*) [ "$RC" != 0 ] ;; *) [ "$RC" = 0 ] ;; esac && ok "exit status $RC" || bad "exit status $RC"
-    check "no restart" starts_are 1
-    ! has "starts again" "$LOG" && [ ! -e "$REC" ] && ok "none was announced, and there is no record" || bad "a restart or a record" "$(tail -5 "$LOG")"
+for roc in yes no; do
+    conf "$T/k.conf" "pid-file \"$T/run/k.pid\"; restart-on-crash $roc;"
+    for how in "kill -KILL of the Backend" "kill -KILL of a router" "kill -TERM of a router alone" "kill -TERM of all, the children first" "karictl stop" "kill -TERM of the Backend" "a reload and kill -TERM of the manager"; do
+        check "restart-on-crash $roc: the server answers" start "$T/3b.log"
+        V=""; sig=9
+        case $how in
+            "kill -KILL of the Backend") V=$(wait_kid kd-backend); kill -KILL "$V" ;;
+            "kill -KILL of a router") V=$(wait_kid kd-router0); kill -KILL "$V" ;;
+            "kill -TERM of a router alone") V=$(wait_kid kd-router0); sig=15; kill -TERM "$V" ;;
+            "kill -TERM of all, the children first") kill -TERM $(pgrep -P "$SRV") "$SRV" ;;       # (the order of pkill)
+            "karictl stop") ctl stop > /dev/null ;;
+            "kill -TERM of the Backend") kill -TERM "$(wait_kid kd-backend)" ;;
+            *) check "a reload" ctl reload; kill -TERM "$SRV" ;;
+        esac
+        check "$how ends the server" ended 20
+        if [ -n "$V" ]; then
+            [ "$RC" = $((128 + sig)) ] && ok "exit status $RC" || bad "exit status $RC, wanted $((128 + sig))"
+            check "(proc.died) names the process, once" died 1 "Child process $V ("
+            check "...and the signal" died 1 ") killed by signal $sig "
+        else
+            [ "$RC" = 0 ] && ok "exit status 0" || bad "exit status $RC"
+            check "a stop: no (proc.died)" died 0
+        fi
+        check "no restart" starts_are 1
+        ! has "starts again" "$LOG" && [ ! -e "$REC" ] && ok "none was announced, and there is no record" || bad "a restart or a record" "$(tail -5 "$LOG")"
+    done
 done
 
 echo "=== 4. a daemon, with a relative configuration file and a directory ==="
@@ -246,6 +269,13 @@ else
         kill -TERM "$SRV"
         check "the server stops" ended 20
     fi
+    conf "$T/k.conf" "pid-file \"$T/run/k.pid\";"
+    check "restart-on-crash no: the server answers" start "$T/7.log"
+    V=$(wait_kid kd-backend)
+    ctl crash-test exit > /dev/null
+    check "a Backend that ends with status 3 ends the server" ended 20
+    [ "$RC" = 3 ] && ok "exit status 3" || bad "exit status $RC, wanted 3"
+    check "(proc.died) names it, once" died 1 "Child process $V (the Backend) exited (status=3)"
 fi
 left=$(kari_conf_pids "$T/k.conf" "k.conf.$$")
 [ -z "$left" ] && ok "no process is left" || bad "processes are left: $left"
