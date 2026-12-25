@@ -87,7 +87,7 @@ static int program(int argc, char **argv, const char *dir) {
   kid_note(dir, who, "start");
   for (int i = 1; i < argc; i++) kid_note(dir, who, " %s", argv[i]);
   kid_note(dir, who, "\nfds");
-  for (int fd = 3; fd < 64; fd++) {
+  for (int fd = 0; fd < 64; fd++) {
     cap_rights_t r;
     if (fcntl(fd, F_GETFD) < 0) continue;
     cap_rights_get(fd, &r);
@@ -267,9 +267,9 @@ static void a_start(void) {
   snprintf(want, sizeof(want), "start --link 2 --socks 46 --uid 70002 --gid 70002 --manager-pid %d\n", (int)getpid());
   CHECK(strstr(notes("tx"), want) != NULL);
   /* r w c(onnect) a(ccept) F(cntl) n(ames).  No right to change a flag, and the helper's sockets cannot be read */
-  CHECK(strstr(notes("serve"), "fds 3:r 4:rwa 5:w 6:r 7:r 8:w 9:rn 10:rn\n") != NULL);
-  CHECK(strstr(notes("tx"), "fds 3:r 4:r 5:w 6:wc 7:wc\n") != NULL);
-  if (!strstr(notes("serve"), "fds 3:r 4:rwa")) printf("%s", notes("serve"));
+  CHECK(strstr(notes("serve"), "fds 0:r 1:w 2:w 3:r 4:rwa 5:w 6:r 7:r 8:w 9:rn 10:rn\n") != NULL);
+  CHECK(strstr(notes("tx"), "fds 0:r 1:w 2:w 3:r 4:r 5:w 6:wc 7:wc\n") != NULL);
+  if (!strstr(notes("serve"), "fds 0:r 1:w 2:w 3:r 4:rwa")) printf("%s", notes("serve"));
   char nice_want[20];
   const int nice_of_it = getpriority(PRIO_PROCESS, 0) + 10;               /* (the test itself may run under nice(1); 20 is the largest) */
   snprintf(nice_want, sizeof(nice_want), "nice %d\n", nice_of_it > 20 ? 20 : nice_of_it);

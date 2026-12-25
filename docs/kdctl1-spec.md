@@ -1136,6 +1136,7 @@ This is the Backend/router pattern of 0.7 (`udp-receive backend`) on a small sca
 | KCW1, answers (read end) | CAP_READ, CAP_EVENT |
 | state directory | CAP_LOOKUP, CAP_READ, CAP_WRITE, CAP_SEEK, CAP_CREATE, CAP_FTRUNCATE, CAP_FSYNC, CAP_RENAMEAT_SOURCE, CAP_RENAMEAT_TARGET, CAP_UNLINKAT |
 | replay file | CAP_PREAD, CAP_PWRITE, CAP_FSYNC |
+| stdin and stdout (`/dev/null`) | CAP_READ, CAP_FSTAT; CAP_WRITE, CAP_FSTAT |
 | stderr (log pipe) | CAP_WRITE |
 
 A process that is trusted less writes to the one that is trusted more on a pipe, which carries nothing but octets. A unix socket is one-way, from the side that is trusted more; one that listens is not meant.
