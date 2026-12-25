@@ -1,4 +1,4 @@
-.TH KARIDNS\-SIGNZONE 8 "2026-12-25" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-SIGNZONE 8 "2026-12-26" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-signzone.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-signzone \- makes DNSSEC keys, signs a zone (RRSIG, NSEC or NSEC3,
@@ -199,9 +199,10 @@ LENGTH\fR and a line feed, then LENGTH octets of key text and a line feed. No
 key file is written anywhere. The keys of the descriptor are \fBkeys named\fR,
 as key files on the command line are: with no key argument the private keys of
 the zone's other DNSKEYs are not looked for in the key directory (that is what
-\fBkaridns\-signer(8)\fR does: it names every key that signs). A key of the
-descriptor is its text, not the name of a file: two keys with the same algorithm
-and key tag are two keys, and both sign; the same key twice is refused.
+\fBkaridns\-signer(8)\fR does: it gives every key of the zone, those that do not
+sign with ACTIVE 0). A key of the descriptor is its text, not the name of a
+file: two keys with the same algorithm and key tag are two keys, and both sign;
+the same key twice is refused.
 .PP
 The flags of a key must be 256 or 257 (and 384, 385 when it is revoked): the
 Zone Key bit must be set (RFC 4034 section 2.1.1) and no other bit than the SEP

@@ -7,6 +7,8 @@
 # insecure delegations, and a record changes in every second run.  After each run:
 #   - sign has accepted its own zone, and so does verify --strict at that time (with a ZONEMD: its digest too)
 #   - each RRset has, for each algorithm of the DNSKEY RRset, an RRSIG that is valid at that time and names a key of the DNSKEY RRset (RFC 4035 section 2.2; read from the text by perl, not by our code)
+#   - each RRset has such an RRSIG of a key of the DNSKEY RRset of the run before: a cache may have that one for its TTL yet
+#   - no RRSIG of a key that is published only has expired or is over the SOA RRset, which has changed: BIND 9.20 takes one failing signature for an answer and no more (max-validation-failures-per-fetch)
 # and at the end of a rollover from one algorithm to another, and when a CSK has got a ZSK, each RRset has one RRSIG, and none has expired.
 # BIND's dnssec-verify has no such clock: the same steps are made with a second zone on the real clock, signed twice in each (the second time all signatures are due), for it (where it is installed).
 # The rollovers: ZSK pre-publish, KSK double signature, KSK + ZSK and CSK to KSK + ZSK of another algorithm (at once, key by key, with keys that are published only on the way), CSK to CSK (the same
@@ -49,23 +51,31 @@ done
 # the pairs with one key tag: kz (KSK and ZSK), zz (ZSKs), kk (KSKs)
 for p in kz zz kk; do for w in a b; do eval "e${p}${w}13=$(stem $E/ecdsa/$p/$w) e${p}${w}15=$(stem $E/ed25519/$p/$w)"; done; done
 flags() { awk '/DNSKEY/ && !/^;/ { print $4 }' $1.key; }
-recs() { for f in "$@"; do printf '%s 1 1 %s\n' $(flags $f) "$(wc -c < $f.private | tr -d ' ')"; cat $f.private; echo; done; }
+recs() { for f in "$@"; do a=${f##*,}; f=${f%,*}; printf '%s %s 1 %s\n' $(flags $f) $a "$(wc -c < $f.private | tr -d ' ')"; cat $f.private; echo; done; }
 cat > check.pl <<'X'
-# check.pl FLAT-ZONE NOW: each RRset has an RRSIG valid at NOW by a key of the DNSKEY RRset for each algorithm of that RRset
+# check.pl NOW OLD-ZONE KEY,SIGNS... < FLAT-ZONE: each RRset has an RRSIG valid at NOW by a key of the DNSKEY RRset for each algorithm of that RRset, and one by a key of the DNSKEY RRset of OLD-ZONE
+# (when it has one); a key that does not sign (SIGNS 0) has no RRSIG over the SOA RRset and none that has expired
 use strict; use warnings; use Time::Local; use MIME::Base64;
-my ($now) = @ARGV; my (%set, %sig, %alg, %key); my $bad = 0;
+my ($now, $old, @keys) = @ARGV; my (%set, %sig, %alg, %key, %was, %signs); my $bad = 0;
+sub keyid { my @r = @_; my $rd = pack('nCC', @r[0 .. 2]) . decode_base64(join '', @r[3 .. $#r]); my ($s, $i) = (0, 0); $s += $i++ & 1 ? ord : ord() << 8 for split //, $rd; $s += $s >> 16; "$r[2] " . ($s & 0xffff) }
+for (@keys) { /\+0*(\d+)\+0*(\d+),([01])$/ or die "key $_"; $signs{"$1 $2"} ||= $3 }
+open my $f, '<', $old or die "$old: $!";
+while (<$f>) { my ($o, $ttl, $c, $t, @r) = split ' '; $was{ keyid(@r) } = 1 if ($t // '') eq 'DNSKEY' }
 while (my $l = <STDIN>) {
     my ($o, $ttl, $c, $t, @r) = split ' ', $l;
     if ($t eq 'RRSIG') { push @{ $sig{"$o $r[0]"} }, [@r[1, 4, 5, 6]]; next }
     next if $o =~ /^sub/ && $t eq 'NS';                               # (an insecure delegation: its NS RRset is not signed)
     $set{"$o $t"} = 1;
     next unless $t eq 'DNSKEY';
-    my $rd = pack('nCC', @r[0 .. 2]) . decode_base64(join '', @r[3 .. $#r]);
-    my $s = 0; my $i = 0; $s += $i++ & 1 ? ord : ord() << 8 for split //, $rd; $s += $s >> 16;
-    $alg{ $r[2] } = 1; $key{ "$r[2] " . ($s & 0xffff) } = 1;
+    $alg{ $r[2] } = 1; $key{ keyid(@r) } = 1;
 }
 sub at { $_[0] =~ /^(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)$/ or die "time $_[0]"; timegm($6, $5, $4, $3, $2 - 1, $1) }
 for my $s (sort keys %set) {
+    if (%was && !grep { $was{"$_->[0] $_->[3]"} && at($_->[2]) <= $now && $now < at($_->[1]) } @{ $sig{$s} || [] }) { print "$s has no valid signature by a key of the DNSKEY RRset of the run before\n"; $bad = 1 }
+    for (grep { !($signs{"$_->[0] $_->[3]"} // 1) } @{ $sig{$s} || [] }) {
+        next unless $s =~ / SOA$/ || at($_->[1]) <= $now;
+        print "$s has a signature of the key $_->[3], which does not sign, that fails\n"; $bad = 1;
+    }
     for my $a (sort keys %alg) {
         next if grep { $_->[0] == $a && $key{"$a $_->[3]"} && at($_->[2]) <= $now && $now < at($_->[1]) } @{ $sig{$s} || [] };
         print "$s has no valid signature of algorithm $a\n"; $bad = 1;
@@ -103,7 +113,8 @@ sign1() {
     "$SZ" sign -q -o $ZONE -f out -O full -d . -e now+864000 -i $iv -j 0 -N increment -R -u $OPT $m --now $now --keys-fd 3 in 3<recs >log 2>&1 || { why="sign $m: $(grep -v '^Zone\|^DNSSEC\|warning' log | head -2 | tr '\n' ' ')"; return 1; }
     RUNS=$((RUNS + 1)); m=${m%% *}
     perl "$T/signzone_flat.pl" out > flat
-    why=$(perl check.pl $now < flat | head -2 | tr '\n' ' '); [ -z "$why" ] || return 1
+    perl "$T/signzone_flat.pl" cur > flat.old
+    why=$(perl check.pl $now flat.old $(sed -n 2p how) < flat | head -2 | tr '\n' ' '); [ -z "$why" ] || return 1
     "$SZ" verify --strict $m --now $now -o $ZONE out >log 2>&1 || { why="verify: $(head -2 log | tr '\n' ' ')"; return 1; }
 }
 # roll NAME STEP...: a STEP is "ACTIVE KEYS | PUBLISHED ONLY"; END=1: at its end each RRset has one signature

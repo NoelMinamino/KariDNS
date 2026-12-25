@@ -139,14 +139,16 @@ export function signingKeys(keys, was) {
   return { signers: keys.filter((k) => signers.includes(k)), notices };
 }
 
-// Is the zone to be signed anew (--no-reuse), because the KSKs signed everything (-z) and need not any more?  A key makes the signatures it has made again when they are due, whatever its role is (as
-// dnssec-signzone does), so the KSKs would go on for ever.  Only when the keys of each role sign what is theirs (-x), a KSK has signed the SOA RRset, every ZSK has too, and the DNSKEY RRset
-// with these ZSKs was served for its TTL: before, a cache may have a DNSKEY RRset without the ZSK, and needs the KSK's signatures.  (Two keys may have one key tag: the signatures are counted.)
-export function signAnew(mode, signers, was, now) {
-  if (mode !== 'split' || now < was.cached) return false;
+// The mode of the run, and whether the zone is signed anew in it (--no-reuse) -> { mode, anew }.  When the KSKs signed everything until now (a KSK has signed the SOA RRset) and every algorithm
+// has a ZSK again, the KSKs go on signing everything (csk) until every ZSK has signed the zone and the DNSKEY RRset with these ZSKs was served for its TTL: before, a cache may have a DNSKEY
+// RRset without the ZSK, and needs a signature of the KSK over every RRset, also over a new one.  Then the zone is signed anew, once: a key makes the signatures it has made again when they
+// are due, whatever its role is (as dnssec-signzone does), so the KSKs would go on for ever.  (Two keys may have one key tag: the signatures are counted.)
+export function signingPlan(signers, was, now) {
+  const mode = signingMode(signers);
   const zsks = signers.filter((k) => k.flags === 256).map(keyId);
   const more = (id) => (was.SOA.get(id) ?? 0) > zsks.filter((z) => z === id).length;
-  return zsks.every((id) => was.SOA.has(id)) && signers.some((k) => k.flags === 257 && more(keyId(k)));
+  if (mode !== 'split' || !signers.some((k) => k.flags === 257 && more(keyId(k)))) return { mode, anew: false };
+  return now >= was.cached && zsks.every((id) => was.SOA.has(id)) ? { mode, anew: true } : { mode: 'csk', anew: false };
 }
 
 // the keys a request of kind enable asks for: a CSK, or a KSK and a ZSK
@@ -389,15 +391,16 @@ async function signRun(ctx, job, zone, settings, dir, t0, st) {
   if (r.code !== 0) throw fail(toolMessage('karidns-zone export', r));
   const was = await prepareInput(exp, inp, keys.map((k) => k.dnskey));
   const { signers, notices } = signingKeys(keys, was);
-  const mode = signingMode(signers);
+  const { mode, anew } = signingPlan(signers, was, Math.floor(t0 / 1000));
   warnings.push(...notices);
 
   const signArgv = signzoneArgv({
     zone, dir, inFile: inp, outFile: out, validity: settings.validity, refresh: settings.refresh, jitter: settings.jitter,
-    verify: settings.verify, mode, nsec3, zonemd: settings.zonemd, anew: signAnew(mode, signers, was, Math.floor(t0 / 1000)),
+    verify: settings.verify, mode, nsec3, zonemd: settings.zonemd, anew,
   });
-  // the keys that sign go on descriptor 3 (no key file, no key in an argv word)
-  r = await ctx.run(ctx.tools.signzone, signArgv, { cwd: dir, timeoutMs, fd3: keyRecords(signers.map((k) => ({ ...k, active: true }))) });
+  // the keys go on descriptor 3 (no key file, no key in an argv word), those that are published only too, as not active: of a key it knows from the DNSKEY RRset alone the tool keeps
+  // every signature, also one that has expired or does not verify any more, and a resolver may take only one failing signature for an answer (BIND: max-validation-failures-per-fetch)
+  r = await ctx.run(ctx.tools.signzone, signArgv, { cwd: dir, timeoutMs, fd3: keyRecords(keys.map((k) => ({ ...k, active: signers.includes(k) }))) });
   if (r.code !== 0) throw fail(toolMessage('karidns-signzone sign', r));
   // what a run that succeeded has to say (a line of a key that BIND would refuse, a small RSA key, ...): into the log, and into last_warning like the notices above -
   // but not the advice of RFC 9276 on the NSEC3 settings, which are the administrator's choice and would mark the zone for good

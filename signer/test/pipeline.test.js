@@ -8,7 +8,7 @@ import path from 'node:path';
 import { parseConfig } from '../lib/config.js';
 import { tools } from '../lib/argv.js';
 import { OwnWrites } from '../lib/scheduler.js';
-import { signZone, prepareInput, signingMode, signingKeys, signAnew, requestedKeys, generateKeys, insertKeysWithRetry, storedKeyIds, PipelineError, KEY_RETRY_DELAYS, defaultSleep, keyIdsOf, describeKeys, NAME_MAX } from '../lib/pipeline.js';
+import { signZone, prepareInput, signingMode, signingKeys, signingPlan, requestedKeys, generateKeys, insertKeysWithRetry, storedKeyIds, PipelineError, KEY_RETRY_DELAYS, defaultSleep, keyIdsOf, describeKeys, NAME_MAX } from '../lib/pipeline.js';
 
 const FX = JSON.parse(fs.readFileSync(new URL('./fixtures/keys.json', import.meta.url), 'utf8'));
 // "257 3 13 base64" of a .key file (the base64 in groups of 56 characters)
@@ -235,7 +235,7 @@ test('PostgreSQL: --reload in the import, no karictl', async () => {
   } finally { s.done(); }
 });
 
-test('keys: published only -> its DNSKEY in the zone, not passed to sign; neither active nor published -> ignored (even broken)', async () => {
+test('keys: published only -> its DNSKEY in the zone, passed to sign as not active; neither active nor published -> ignored (even broken)', async () => {
   const s = setup(SQLITE_CONF, {
     keys: [row(KSK, 257), row(ZSK, 256, false, true), { id: 3, flags: 256, active: false, published: false, content: 'rubbish that must not be parsed' }],
   });
@@ -243,7 +243,8 @@ test('keys: published only -> its DNSKEY in the zone, not passed to sign; neithe
     const out = await signZone(s.ctx, JOB);
     assert.equal(out.status, 'signed', out.error);
     const sign = s.calls.find((c) => c.name === 'sign');
-    assert.deepEqual(readRecords(sign.fd3).map((r) => [r.flags, r.content]), [[257, KSK.content]], 'only the active key signs');
+    // only the active key signs; the tool has to know the other one, or it keeps its signatures also when they fail
+    assert.deepEqual(readRecords(sign.fd3).map((r) => [r.flags, r.active, r.published, r.content]), [[257, true, true, KSK.content], [256, false, true, ZSK.content]]);
     assert.ok(sign.argv.includes('-z'));
     // key dnskey reads the published key too (its DNSKEY), not the one that is neither
     assert.deepEqual(readRecords(s.calls[0].fd3).map((r) => [r.flags, r.active, r.published]), [[257, true, true], [256, false, true]]);
@@ -1033,20 +1034,24 @@ test('the keys that sign: the active ones, and published ones of an algorithm th
   assert.deepEqual(signingKeys(all, WAS([['13+1', 1], ['15+4', 1]])).signers, [c13, k15, z15]);
 });
 
-test('signed anew, when the KSKs have signed everything and need not any more', () => {
+test('the KSKs sign everything until every cache can have the ZSKs, then the zone is signed anew', () => {
   const [k, z] = [RK(257, 15, 3), RK(256, 15, 4)];
   const both = [['15+3', 1], ['15+4', 1]];
-  assert.equal(signAnew('split', [k, z], WAS(both), 100), true);
-  assert.equal(signAnew('csk', [k], WAS(both), 100), false);
-  assert.equal(signAnew('split', [k, z], WAS([['15+4', 1]]), 100), false);                    // the KSK signed the DNSKEY RRset only
-  assert.equal(signAnew('split', [k, z], WAS([['15+3', 1]]), 100), false);                    // the ZSK is new: its DNSKEY is in no cache
-  assert.equal(signAnew('split', [k, z, RK(256, 13, 7)], WAS(both), 100), false);
-  assert.equal(signAnew('split', [k, z], WAS(both, [], 101), 100), false);                    // a cache may have a DNSKEY RRset without it
-  assert.equal(signAnew('split', [k, z], WAS(both, [], 100), 100), true);
+  const [split, wait, anew] = [{ mode: 'split', anew: false }, { mode: 'csk', anew: false }, { mode: 'split', anew: true }];
+  assert.deepEqual(signingPlan([k, z], WAS(both), 100), anew);
+  assert.deepEqual(signingPlan([k], WAS(both), 100), wait);                                   // (a CSK)
+  assert.deepEqual(signingPlan([k, z], WAS([]), 100), split);                                 // a first signature
+  assert.deepEqual(signingPlan([k, z], WAS([['15+4', 1]]), 100), split);                      // the KSK signed the DNSKEY RRset only
+  assert.deepEqual(signingPlan([k, z, RK(256, 15, 7)], WAS([['15+4', 1]]), 100), split);      // ...and a second ZSK is new
+  assert.deepEqual(signingPlan([k, z], WAS([['15+3', 1]]), 100), wait);                       // the ZSK is new: its DNSKEY is in no cache
+  assert.deepEqual(signingPlan([k, z, RK(256, 13, 7)], WAS(both), 100), wait);
+  assert.deepEqual(signingPlan([k, z], WAS(both, [], 101), 100), wait);                       // a cache may have a DNSKEY RRset without it
+  assert.deepEqual(signingPlan([k, z], WAS(both, [], 100), 100), anew);
   // a KSK and a ZSK with one key tag
   const t = RK(256, 15, 3);
-  assert.equal(signAnew('split', [k, t], WAS([['15+3', 2]]), 100), true);
-  assert.equal(signAnew('split', [k, t], WAS([['15+3', 1]]), 100), false);
+  assert.deepEqual(signingPlan([k, t], WAS([['15+3', 2]]), 100), anew);
+  assert.deepEqual(signingPlan([k, t], WAS([['15+3', 1]]), 100), split);
+  assert.throws(() => signingPlan([z], WAS(both), 100), /no active key-signing key/);
 });
 
 test('a rollover from a CSK to a KSK and a ZSK of another algorithm: -z, the old CSK signs until it is deleted, then -x and all signatures anew; the notices', async () => {
