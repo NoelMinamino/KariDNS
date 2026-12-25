@@ -51,6 +51,7 @@ SRV=""
 cleanup() {
     LP=$(loader_pid 2>/dev/null)
     [ -n "$LP" ] && kill -CONT "$LP" 2>/dev/null
+    [ -n "${_ks_pid:-}" ] && kill "$_ks_pid" 2>/dev/null      # (tcpdump: kari_tcp_segments)
     [ -n "$SRV" ] && kill -TERM "$SRV" 2>/dev/null
     i=0; while [ -n "$SRV" ] && [ $i -lt "$KARI_STOP_WAIT_TENTHS" ] && kill -0 "$SRV" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
     [ -n "$SRV" ] && kill -KILL "$SRV" 2>/dev/null
@@ -292,6 +293,15 @@ evicted a.test. "a.test is out of memory"
 got=$(perl tests/db/dns_tcp_probe.pl 127.0.0.1 "$PORT" pipeline www.a.test www.b.test www.a.test 2>&1)
 want=$(printf 'id=101 rcode=0 an=1\nid=102 rcode=0 an=1\nid=103 rcode=0 an=1')
 [ "$got" = "$want" ] && pass "three queries in one write: three answers, in order" || { fail "pipelined answers: $got"; }
+evicted a.test. "a.test is out of memory"
+kari_tcp_segments "$PORT" "$T" perl tests/db/dns_tcp_probe.pl 127.0.0.1 "$PORT" pipeline www.b.test www.a.test > "$T/probe.out" 2>&1
+case $? in
+0)  one=$(awk 'NR == 1' "$T/segments"); two=$(awk 'NR == 2' "$T/segments")      # (both answers have one length: the names have)
+    grep -c 'rcode=0 an=1' "$T/probe.out" | grep -q '^2$' && [ -n "$two" ] && [ "$one" = "$two" ] && pass "a query for a zone in memory, and one for a zone that is not, in one write: the first answer leaves before the second zone is brought into memory (a segment each)" ||
+        fail "the answers for a zone in memory and one that is not: segments of '$(tr '\n' ' ' < "$T/segments")' octets; $(tr '\n' ' ' < "$T/probe.out")" ;;
+2)  echo "  SKIP: no tcpdump here: the segments of two answers" ;;
+*)  fail "two queries in one write: $(cat "$T/probe.out")" ;;
+esac
 evicted a.test. "a.test is out of memory"
 perl tests/db/dns_tcp_probe.pl 127.0.0.1 "$PORT" eof www.a.test > /dev/null 2>&1
 sleep 2

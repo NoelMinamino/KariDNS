@@ -224,6 +224,7 @@ static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t
      * zone" (xfrout.c ns_xfr_start()) */
     zcfg = NULL;
   } else if (xfr_view && (qtype == 252 || qtype == 251)) {
+    if (!is_tls) tcp_hold(env->tcp, false);     /* the answers before it leave now: the lookup may read the store's tables from the disk, and the socket may go to a transfer's thread below (only from here) */
     /* The element of the zone is looked up once and its entry loaded once (one acquire): the memory cache (D1a) takes the data of a DB zone out of
      * memory and brings it back at any moment, so the settings, the "not in memory" path and the zone that is transferred are all decided from this
      * one reading.  (They were three readings: a zone evicted between them was answered "non-authoritative zone" (REFUSED), one that came into
@@ -582,6 +583,7 @@ static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t
           return MSG_DROPPED;
         }
       }
+      if (!is_tls) tcp_hold(env->tcp, false);              /* (the answers before this one do not wait for the disk) */
       nf_off = true;                                       /* (no hand-off: looked up again, waiting for the disk as before) */
       goto relookup_tcp;
     }
@@ -657,7 +659,11 @@ static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t
       int64_t pnow = dns_mono_ms();
       int64_t left = st->park_deadline_ms ? st->park_deadline_ms - pnow : (int64_t)park_timeout_ms;
       if (park_on && !st->not_ready_now && left > 0) {
-        if (!wa_tried && !pel.el && ((wa_tried = true)) && worker_attach_try_nf(route.view, &pel, ctx->thread_id, st->park_deadline_ms == 0)) goto relookup_tcp;      /* 0.7 fix 7: the image is in the page cache: attached here, no wait */
+        if (!wa_tried && !pel.el) {
+          wa_tried = true;
+          if (!is_tls) tcp_hold(env->tcp, false);          /* (nor for this: the time to validate the image grows with the zone) */
+          if (worker_attach_try_nf(route.view, &pel, ctx->thread_id, st->park_deadline_ms == 0)) goto relookup_tcp;      /* 0.7 fix 7: the image is in the page cache: attached here, no wait */
+        }
         park_plan_t pp = park_plan(park, route.view, &pel, st->park_deadline_ms != 0);       /* (as udp_park(): the view that holds the zone, the claim, the attach) */
         const char *hv = pp.hv, *zname = pp.name;
         const bool attach = pp.attach;

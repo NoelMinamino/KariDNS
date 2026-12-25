@@ -469,8 +469,8 @@ TUNING.
 \[u00A7]6.2.1). With \fBno\fR, the connection is closed after the first
 response. With \fByes\fR, pipelined queries are read and answered in the order
 they arrive (not concurrently, RFC 7766 \[u00A7]6.2.1.1 is a SHOULD), up to 16
-per turn of the event loop. Any TCP connection is closed 60 s after it was
-opened at the latest.
+per turn of the event loop; the answers of one turn are sent together. Any TCP
+connection is closed 60 s after it was opened at the latest.
 .TP 8
 \fBtcp\-initial\-timeout <n>;\fR
 \fIDefault:\fR \fB10000ms\fR

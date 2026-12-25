@@ -2182,6 +2182,19 @@ STATIC_TEST void tcp_rest_keep(tcp_stream_ctx_t *c, const uint8_t *msg, size_t l
   c->idle_deadline_ms = dns_mono_ms() + limit_ms;
 }
 
+/* The listeners have TCP_NODELAY: without it (Nagle) the second answer to pipelined queries waits until the client has acknowledged the first, which a client with nothing to
+ * send does after its delayed-ACK time (40 ms on FreeBSD).  So that the answers of one turn do not cost a segment each instead, they are held back (TCP_NOPUSH: full segments still
+ * leave) until the turn is over: on before the first answer when more than its query waits in the socket, else before the second, off (what is held leaves then) when the worker
+ * stops reading, hands the connection to another thread, or begins something that can take long (an opcode other than QUERY: an UPDATE rebuilds the zone; msg_serve(): a zone of
+ * the store that the worker attaches itself, a lookup that waits for the disk, that of the zone of a transfer).  Two system calls for a turn with several answers; none for a turn that finds one query and
+ * nothing behind it, or that closes the connection after its first answer (tcp-connection-reuse no).  A close needs no release: the kernel sends what is held with the FIN */
+STATIC_TEST void tcp_hold(tcp_stream_ctx_t *c, bool on) {
+  if (c->held == on) return;
+  const int v = on;
+  c->held = on;
+  (void)setsockopt(c->fd, IPPROTO_TCP, TCP_NOPUSH, &v, sizeof(v));
+}
+
 /* A worker's answer.  1: it is out, 0: the rest is kept (TCP_STATE_WRITE: the caller watches EVFILT_WRITE), -1: failed */
 static int tcp_answer_send(tcp_stream_ctx_t *c, const uint8_t *msg, size_t len, bool close_after, uint32_t limit_ms) {
   const ssize_t n = tcp_send_try(c->fd, msg, len);
@@ -5432,6 +5445,7 @@ void *worker_thread_func(void *arg) {
     int flags = fcntl(tcp_fd, F_GETFL, 0);
     fcntl(tcp_fd, F_SETFL, flags | O_NONBLOCK);
     setsockopt(tcp_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    setsockopt(tcp_fd, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));       /* (an accepted socket takes it over; tcp_hold() joins small answers) */
     if (la->family == AF_INET6) setsockopt(tcp_fd, IPPROTO_IPV6, IPV6_V6ONLY, &opt, sizeof(opt));
 #ifdef SO_REUSEPORT_LB
     setsockopt(tcp_fd, SOL_SOCKET, SO_REUSEPORT_LB, &opt, sizeof(opt));
@@ -5804,6 +5818,10 @@ process_tcp_client: ;
         }
 
         int processed_queries = 0;
+        int answers = 0;
+        /* the octets of this connection that this turn can read, with those of a message that was read in part before (0: not known, a timer event or a parked query) */
+        const size_t in_part = ctx_tcp->accumulated + (ctx_tcp->state == TCP_STATE_READ_BODY ? 2 : 0);
+        const size_t waiting = ev_list[i].filter == EVFILT_READ && ctx_tcp->st.resume_len == 0 ? (size_t)ev_list[i].data + in_part : 0;
         bool client_closed = false;
         bool parked_out = false;        /* D1a: the request is parked: nothing more is read from this connection now */
         const msg_env_t env = { .ctx = ctx, .park = park_on ? &park : NULL, .park_timeout_ms = park_timeout_ms, .res_buf = tcp_res_buf, .cc = &thread_compress_ctx,
@@ -5832,6 +5850,7 @@ process_tcp_client: ;
           }
 
           processed_queries++;
+          if (msg_len > 2 && ((msg[2] >> 3) & 0x0F) != 0) tcp_hold(ctx_tcp, false);
           /* メッセージを1つ受け取り終えたので、次のメッセージの期限を tcp-idle-timeout で決め直す
            * (RFC 7766 §6.2.3) */
           ctx_tcp->idle_deadline_ms = (int64_t)now_mono.tv_sec * 1000 + now_mono.tv_nsec / 1000000 + tcp_idle_ms;
@@ -5844,6 +5863,7 @@ process_tcp_client: ;
           const msg_out_t out = msg_serve(&env, &ctx_tcp->peer, &ctx_tcp->st, msg, msg_len, resumed, &answer_len, &task, MSG_TCP);
           if (out == MSG_ANSWER || out == MSG_ANSWER_CLOSE) {
             const bool last = out == MSG_ANSWER_CLOSE;
+            if (++answers >= 2 || (processed_queries == 1 && !last && waiting > (size_t)msg_len + 2)) tcp_hold(ctx_tcp, true);
             const int sent = tcp_answer_send(ctx_tcp, tcp_res_buf, (size_t)answer_len, last, tcp_idle_ms);
             if (sent == 0) break;                 /* TCP_STATE_WRITE: watched below */
             if (sent < 0 || last) {               /* 失敗しても閉じる */
@@ -5866,6 +5886,7 @@ process_tcp_client: ;
             client_closed = true;
             break;
           } else if (out == MSG_TAKEN) {
+            tcp_hold(ctx_tcp, false);
             struct kevent ev_del_syn[2];
             EV_SET(&ev_del_syn[0], client_fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
             EV_SET(&ev_del_syn[1], client_fd, EVFILT_TIMER, EV_DELETE, 0, 0, NULL);
@@ -5893,6 +5914,7 @@ process_tcp_client: ;
           }
         }
 
+        if (!client_closed) tcp_hold(ctx_tcp, false);
         if (!client_closed && !parked_out) {
           /* RFC 7766 §6.2.3: 期限はメッセージを受け取り終えたときにだけ延ばす (上で更新)。
            * メッセージの一部が届いても延ばさないので、少しずつ送り続けても居座れない。 */
