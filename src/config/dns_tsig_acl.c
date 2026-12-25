@@ -83,10 +83,53 @@ bool db_ceiling_allows_address(const server_config_t *cfg, const char *client_ip
     return addr_list_match(client_ip, d->acl_ceiling, d->acl_ceiling_parsed, d->acl_ceiling_count);
 }
 
+/* ---- `port` and `transport` in front of an allow-transfer list ---- */
+
+static bool xfr_only_fits(const xfr_only_t *only, const xfr_via_t *via) {
+    return (only->port == 0 || only->port == via->port) && (only->transport == XFR_OVER_ANY || only->transport == via->transport);
+}
+
+/* `transport tls`: the list alone is not enough (dns_tsig_acl.h).  names: the list or the zone names keys, listed: the request is signed with one of them */
+static bool xfr_tls_proved(const xfr_only_t *only, const xfr_via_t *via, const char *key_name, bool names, bool listed) {
+    return only->transport != XFR_OVER_TLS || via->client_cert || (key_name && (listed || !names));
+}
+
+uint16_t xfr_local_port(const server_config_t *cfg, const void *sa, bool udp) {
+    uint16_t port = 0;
+    if (sa && ((const struct sockaddr *)sa)->sa_family == AF_INET) port = ntohs(((const struct sockaddr_in *)sa)->sin_port);
+    else if (sa && ((const struct sockaddr *)sa)->sa_family == AF_INET6) port = ntohs(((const struct sockaddr_in6 *)sa)->sin6_port);
+    if (port != 0 || !udp || !cfg) return port;
+    for (int i = 0; i < cfg->listen_count; i++) {
+        if (i > 0 && cfg->listen[i].port != port) return 0;
+        port = cfg->listen[i].port;
+    }
+    return port;
+}
+
+xfr_only_listeners_t xfr_only_listeners(const server_config_t *cfg, const xfr_only_t *only) {
+    xfr_only_listeners_t n = { 0, 0, 0 };
+    for (int i = 0; i < cfg->listen_count; i++)
+        if (only->transport != XFR_OVER_TLS && (only->port == 0 || only->port == cfg->listen[i].port)) n.listeners++;
+    for (int i = 0; i < cfg->listen_stmt_count; i++) {      /* as written, not tls_listen: an address that no interface has (yet) does not make a configuration wrong */
+        const listen_stmt_t *const s = &cfg->listen_stmts[i];
+        const int port = s->port ? s->port : cfg->tls_port ? cfg->tls_port : KARIDNS_TLS_DEFAULT_PORT;
+        if (s->tls[0] == '\0' || only->transport == XFR_OVER_TCP || (only->port != 0 && only->port != port)) continue;
+        n.listeners++;
+        for (int p = 0; p < cfg->tls_profile_count; p++) {
+            const tls_profile_t *const t = &cfg->tls_profiles[p];
+            if (strcasecmp(t->name, s->tls) != 0) continue;
+            n.with_ca += t->ca_file != NULL;
+            n.with_tls13 += t->protocols == 0 || (t->protocols & TLS_PROTO_1_3);
+        }
+    }
+    return n;
+}
+
 bool zone_transfer_acl_allows(const server_config_t *cfg, const zone_config_t *zcfg, const char *client_ip,
-                              const char *key_name) {
+                              const char *key_name, const xfr_via_t *via) {
     if (!zcfg || !client_ip) return false;
     const zone_ext_t *x = zext(zcfg);
+    if (!xfr_only_fits(&x->allow_transfer_only, via)) return false;
     /* the zone's tsig-key is the key of the primary of a secondary zone; for a file zone it has always also been a key that
      * may transfer, for a DB zone (PowerDNS: AXFR-MASTER-TSIG) it is not */
     bool zone_key_counts = x->tsig_key != NULL && !x->db_acl_ceiling;
@@ -107,6 +150,7 @@ bool zone_transfer_acl_allows(const server_config_t *cfg, const zone_config_t *z
         allowed = acl_ok;
     else if (has_keys)
         allowed = key_ok;
+    if (allowed && !xfr_tls_proved(&x->allow_transfer_only, via, key_name, has_keys, key_ok)) allowed = false;
     if (allowed && x->db_acl_ceiling) allowed = ceiling_allows(cfg, client_ip, key_name);
     return allowed;
 }
@@ -676,6 +720,56 @@ bool aml_key_listed(const aml_t *l, const char *key_name) {
     return key_name && aml_key_listed_d(l, key_name, false, 0);
 }
 
+static bool aml_lists_key_d(const aml_t *l, bool neg, int depth) {
+    if (!l || depth > AML_MAX_DEPTH) return false;
+    for (int i = 0; i < l->count; i++) {
+        const aml_elem_t *e = &l->elems[i];
+        if (e->kind == AML_E_KEY && neg == e->neg) return true;
+        if (e->kind == AML_E_LIST && aml_lists_key_d(e->u.list, neg != e->neg, depth + 1)) return true;
+    }
+    return false;
+}
+
+bool aml_lists_key(const aml_t *l) { return aml_lists_key_d(l, false, 0); }
+
+/* Does the list let some address in without a key?  The list is evaluated with the addresses at which its answer can change: the lowest of each
+ * family, and for every network in it (and for localhost / localnets those of the interfaces) the first address and the one behind the last.  Between
+ * two of these the same elements match, so no other address needs a look.  root is the whole list, l the part whose networks are tried. */
+static bool aml_net_admits(const aml_t *root, int family, const uint8_t *addr, const uint8_t *mask) {
+    const int len = family == AF_INET ? 4 : 16;
+    uint8_t a[16];
+    const aml_subject_t s = { .family = family, .addr = a, .key = NULL };
+    for (int i = 0; i < len; i++) a[i] = addr[i] & mask[i];
+    if (aml_allows(root, &s)) return true;
+    int i = len - 1;
+    for (int k = 0; k < len; k++) a[k] = addr[k] | (uint8_t)~mask[k];
+    while (i >= 0 && ++a[i] == 0) i--;
+    return i >= 0 && aml_allows(root, &s);   /* (i < 0: the network ends with the last address of the family) */
+}
+
+static bool aml_addr_admits(const aml_t *root, const aml_t *l, int depth) {
+    static const uint8_t zero[16];
+    if (!l || depth > AML_MAX_DEPTH) return false;
+    if (depth == 0 && (aml_net_admits(root, AF_INET, zero, zero) || aml_net_admits(root, AF_INET6, zero, zero))) return true;
+    for (int i = 0; i < l->count; i++) {
+        const aml_elem_t *e = &l->elems[i];
+        if (e->kind == AML_E_NET && (e->u.net.family == AF_INET || e->u.net.family == AF_INET6) &&
+            aml_net_admits(root, e->u.net.family, e->u.net.addr, e->u.net.mask)) return true;
+        if (e->kind == AML_E_LIST && aml_addr_admits(root, e->u.list, depth + 1)) return true;
+        if (e->kind == AML_E_LOCALHOST || e->kind == AML_E_LOCALNETS) {
+            uint8_t all[16];
+            const aml_iface_t *ifs;
+            const size_t n = aml_get_interfaces(&ifs);
+            memset(all, 0xff, sizeof(all));
+            for (size_t k = 0; k < n; k++)
+                if (aml_net_admits(root, ifs[k].family, ifs[k].addr, e->kind == AML_E_LOCALHOST ? all : ifs[k].mask)) return true;
+        }
+    }
+    return false;
+}
+
+bool aml_admits_unsigned(const aml_t *l) { return aml_addr_admits(l, l, 0); }
+
 static aml_t *acl_set_get(const acl_set_t *s, int which) {
     switch (which) {
     case AML_ACL_QUERY: return s->query;
@@ -720,18 +814,30 @@ static void acl_chain_of(const server_config_t *cfg, const zone_config_t *zone, 
 }
 
 /* stub, else zone, else view, else options (BIND 9.20 ARM: the lower level "overrides" the higher one) */
+static const acl_set_t *acl_pick_set(const server_config_t *cfg, const acl_chain_t *ch, int which) {
+    if (ch->ss && acl_set_get(ch->ss, which)) return ch->ss;
+    if (acl_set_get(ch->zs, which)) return ch->zs;
+    if (ch->vs && acl_set_get(ch->vs, which)) return ch->vs;
+    return cfg && acl_set_get(&cfg->acl, which) ? &cfg->acl : NULL;
+}
+
 static const aml_t *acl_pick(const server_config_t *cfg, const acl_chain_t *ch, int which) {
-    aml_t *a;
-    if (ch->ss && (a = acl_set_get(ch->ss, which)) != NULL) return a;
-    if ((a = acl_set_get(ch->zs, which)) != NULL) return a;
-    if (ch->vs && (a = acl_set_get(ch->vs, which)) != NULL) return a;
-    return cfg ? acl_set_get(&cfg->acl, which) : NULL;
+    const acl_set_t *const s = acl_pick_set(cfg, ch, which);
+    return s ? acl_set_get(s, which) : NULL;
 }
 
 const aml_t *config_acl_for(const server_config_t *cfg, const zone_config_t *zone, const char *view_name, int which) {
     acl_chain_t ch;
     acl_chain_of(cfg, zone, view_name, &ch);
     return acl_pick(cfg, &ch, which);
+}
+
+const aml_t *config_transfer_acl_for(const server_config_t *cfg, const zone_config_t *zone, const char *view_name, xfr_only_t *only) {
+    acl_chain_t ch;
+    acl_chain_of(cfg, zone, view_name, &ch);
+    const acl_set_t *const s = acl_pick_set(cfg, &ch, AML_ACL_TRANSFER);
+    *only = s ? s->transfer_only : (xfr_only_t){ 0, XFR_OVER_ANY };
+    return s ? s->transfer : NULL;
 }
 
 /* Does the in-view zone's own statement `which` apply (the zone is shared with view_name and in-view-settings view is in force, and the
@@ -785,21 +891,36 @@ bool zone_notify_acl_allows(const server_config_t *cfg, const zone_config_t *zon
 }
 
 /* (0.7 M3) what decided, for the debug 1 line of zone_transfer_acl_allows_in_view() */
+static bool transfer_list_decide(const zone_ext_t *x, const aml_t *l, const aml_subject_t *s, const char *key_name, const char **why);
 static bool transfer_acl_decide(const server_config_t *cfg, const zone_config_t *zcfg, const char *view_name, const char *client_ip,
-                                const char *key_name, const char **why) {
+                                const char *key_name, const xfr_via_t *via, const char **why) {
     const zone_ext_t *x = zext(zcfg);
     /* the flat lists of a database zone, of settings received from a primary and of a zone built by hand are evaluated as before */
     /* (a list of the in-view zone itself, in-view-settings view, decides before any of them) */
     bool flat_own = (x->allow_transfer_count > 0 || x->tsig_keys_count > 0) && !x->acl.transfer;
     if (!acl_in_view_own(cfg, zcfg, view_name, AML_ACL_TRANSFER) && (x->db_acl_ceiling || flat_own)) {
         *why = x->db_acl_ceiling ? "the zone's database ACL and the acl-ceiling" : "the zone's own address and key lists";
-        return zone_transfer_acl_allows(cfg, zcfg, client_ip, key_name);
+        return zone_transfer_acl_allows(cfg, zcfg, client_ip, key_name, via);
     }
-    const aml_t *l = config_acl_for(cfg, zcfg, view_name, AML_ACL_TRANSFER);
+    xfr_only_t only;
+    const aml_t *l = config_transfer_acl_for(cfg, zcfg, view_name, &only);
     aml_subject_t s;
     uint8_t b[16];
     *why = "a client address that cannot be parsed";
     if (!aml_subject_from_ip(&s, b, client_ip, key_name)) return false;
+    if (!xfr_only_fits(&only, via)) {
+        *why = "the port or transport of allow-transfer, which is not the one the request came by";
+        return false;
+    }
+    if (!transfer_list_decide(x, l, &s, key_name, why)) return false;
+    const bool zk = x->tsig_key != NULL;
+    if (xfr_tls_proved(&only, via, key_name, zk || aml_lists_key(l), aml_key_listed(l, key_name) || (zk && key_name && tsig_key_names_equal(key_name, x->tsig_key)))) return true;
+    *why = "allow-transfer transport tls: the request has neither a client certificate nor a TSIG with one of its keys";
+    return false;
+}
+
+static bool transfer_list_decide(const zone_ext_t *x, const aml_t *l, const aml_subject_t *subj, const char *key_name, const char **why) {
+    const aml_subject_t s = *subj;
     /* the zone's tsig-key has always been a key that may transfer (a file zone), and with addresses in the list a request had to carry
      * one of the keys as well (address AND key).  That is not something BIND's lists say, so it is left as it was: the order of the
      * list decides who matches, and a zone that has a tsig-key and a list with addresses still needs a request signed with the
@@ -831,13 +952,13 @@ static bool transfer_acl_decide(const server_config_t *cfg, const zone_config_t 
 }
 
 bool zone_transfer_acl_allows_in_view(const server_config_t *cfg, const zone_config_t *zcfg, const char *view_name,
-                                      const char *client_ip, const char *key_name) {
+                                      const char *client_ip, const char *key_name, const xfr_via_t *via) {
     if (!zcfg || !client_ip) return false;
     const char *why = "";
-    bool ok = transfer_acl_decide(cfg, zcfg, view_name, client_ip, key_name, &why);
+    bool ok = transfer_acl_decide(cfg, zcfg, view_name, client_ip, key_name, via, &why);
     /* (a worker thread posts it into its ring; the key is a configured one, by name) */
-    logev_post(LOGC_XFER_OUT, 1, client_ip, 0, "transfer of '%s' (view '%s'): %s by %s%s%s", zcfg->domain ? zcfg->domain : "", view_name ? view_name : "",
-               ok ? "allowed" : "refused", why, key_name ? ", request signed with key " : ", unsigned request", key_name ? key_name : "");
+    logev_post(LOGC_XFER_OUT, 1, client_ip, 0, "transfer of '%s' (view '%s')%s: %s by %s%s%s", zcfg->domain ? zcfg->domain : "", view_name ? view_name : "",
+               via->transport == XFR_OVER_TLS ? " over TLS" : "", ok ? "allowed" : "refused", why, key_name ? ", request signed with key " : ", unsigned request", key_name ? key_name : "");
     return ok;
 }
 

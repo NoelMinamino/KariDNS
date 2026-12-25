@@ -20,6 +20,7 @@ check (6). Section 6 also has the roll back.
   Then let the program that renews the certificate run `karictl reload` ([karidns(8)](karidns.md) "DNS over TLS").
 - After every later update of the package restart the server: a `karidns-tls` of another version than the running server ends at once, and DNS over TLS stays down until then (UDP and TCP go on).
 - A `named.conf` with `response-padding` gets a warning now.
+- `allow-transfer` takes BIND's `port` and `transport` (0.7.x: configuration errors). **Upgrade the KariDNS secondaries of a zone before its primary gets such a statement**: a 0.7.x secondary drops all the settings the primary sends for that zone, not only this one, and goes on with those of its own configuration.
 
 ## From 0.7 to 0.8 (remote control)
 

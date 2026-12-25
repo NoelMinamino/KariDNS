@@ -3361,7 +3361,8 @@ static bool xfr_recheck_acl(const axfr_worker_args_t *a, zone_db_entry_t *entry)
   rcu_aux_read_lock();
   server_config_t *cfg = acquire_config_snapshot();
   const zone_config_t *zc = cfg ? zone_entry_config(cfg, entry) : NULL;
-  const bool ok = zc && zone_transfer_acl_allows_in_view(cfg, zc, a->acl_view[0] ? a->acl_view : NULL, a->client_ip, a->has_tsig ? a->tsig_name : NULL);
+  const xfr_via_t via = { .transport = XFR_OVER_TCP, .port = xfr_local_port(cfg, a->has_server_addr ? &a->server_addr : NULL, false) };
+  const bool ok = zc && zone_transfer_acl_allows_in_view(cfg, zc, a->acl_view[0] ? a->acl_view : NULL, a->client_ip, a->has_tsig ? a->tsig_name : NULL, &via);
   release_config_snapshot(cfg);
   rcu_aux_read_unlock();
   return ok;

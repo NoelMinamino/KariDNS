@@ -42,6 +42,7 @@ Read this first: if one point is a must for you, stop here.
 | `zone "x" { type primary; file "x.zone"; };` | the same (`master` too) |
 | `type secondary; primaries { 192.0.2.53 key k; }; file ...` | the same (`masters` too); the `file` is only the initial data, transfers go to the zone store |
 | `allow-transfer { key k; }` | the same; **without any `allow-transfer` transfers are refused** (the default of BIND 9.20 is `none` too) |
+| `allow-transfer port 853 transport tls { key k; }` | the same syntax (0.8); over such a list every client signs or shows a certificate, see "DNS over TLS" below |
 | `also-notify { 192.0.2.53 key k; }`, `notify yes\|no\|explicit` | the same |
 | `allow-notify`, `allow-query`, `allow-update`, `update-policy` | the same |
 | `view "v" { match-clients { office; }; match-destinations { 192.0.2.53; }; zone ...; };`, `in-view` | the same |
@@ -68,6 +69,7 @@ Read this first: if one point is a must for you, stop here.
   - The handshake has 10 s at most. Without the two options a connection may be idle for 30 s, as in BIND.
   - `session-tickets no;` means no resumption at all.
   - Refused as configuration errors: `tls ephemeral`, `http` and `proxy` in `listen-on`, `tls` on port 53 (RFC 7858 §3.1), and one address and port for plain DNS and TLS or for two `tls` statements.
+  - `allow-transfer transport tls { ... }`: BIND gives the zone unsigned to the addresses in the list. Here every request over such a list is signed or comes with a client certificate (RFC 9103 §7.5), and addresses alone without a `ca-file` on the listener are a configuration error.
   - `dhparam-file` is ignored with a warning; `remote-hostname` does nothing for a listener.
   - `tls-clients` (200) limits the connections over TLS, apart from those of TCP (`tcp-clients` counts both in BIND).
 - `allow-transfer` has the same default in both: nobody. `dnssec-policy` and the rest of section 1.

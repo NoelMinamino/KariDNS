@@ -731,13 +731,14 @@ the query was sent to (BIND 9.20 ARM "allow-query-on"). A query must be allowed
 by \fBallow\-query\fR \fBand\fR \fBallow\-query\-on\fR. Inherited like
 \fBallow\-query\fR.
 .TP 8
-\fBallow\-transfer { <acl>; ... };\fR
+\fBallow\-transfer [ port <n> ] [ transport tcp|tls ] { <acl>; ... };\fR
 \fIDefault:\fR none
 .br
 \fIDescription:\fR Who may transfer the zones (AXFR/IXFR over TCP). BIND 9.20
 ARM: "If allow-transfer is not specified, then the default is none". The default
 of every zone; a \fBview\fR or \fBzone\fR statement replaces it. \fBport\fR and
-\fBtransport\fR in front of the braces (BIND 9.20) are configuration errors.
+\fBtransport\fR limit it to one port of this server and to one transport: see
+"Port and transport of a transfer" in Address match lists.
 .TP 8
 \fBallow\-update { <acl>; ... };\fR
 \fIDefault:\fR none
@@ -8437,7 +8438,8 @@ is \fBany\fR. The answer is refused when either \fBallow\-query\fR or
 \fB\fBallow\-transfer\fB\fR may be written in \fBoptions\fR and \fBview\fR;
 \fBkey\fR elements, \fB!\fR, nested lists and named lists work as above. See
 "Order of evaluation and \fBtransfer\-acl\-match\fR" below for what changed for
-lists that mix addresses and keys.
+lists that mix addresses and keys, and "Port and transport of a transfer" for
+what may stand in front of the braces.
 .IP \(bu 2
 \fB\fBallow\-update\fB\fR may be written in \fBoptions\fR and \fBview\fR. A zone
 that is not a primary refuses updates whatever the lists say.
@@ -8459,6 +8461,48 @@ first one kept in the member is the fallback when the catalog zone is not in the
 view), with the key rule of a configured secondary (the key of the primaries
 element, else that of the \fBserver\fR statement), so a NOTIFY from the primary
 of the catalog starts the member's refresh at once.
+.PP
+\fBPort and transport of a transfer: \fBallow\-transfer [ port <n> ] [ transport
+tcp|tls ] { ... };\fB\fR (BIND 9.20, at every level). \fBport\fR is the port of
+this server the request came to (0 or not written: every port), \fBtransport\fR
+how it came: \fBtcp\fR, or \fBtls\fR (DNS over TLS). \fBport\fR stands in front
+of \fBtransport\fR, as in BIND. A request that does not fit is REFUSED (EDE 18)
+whatever the list says, an IXFR over UDP too: a list with \fBtransport\fR is
+never open to UDP. Without \fBtransport\fR the list holds for every transport
+alike. The statement that counts for a zone (its own, else the view's, else
+\fBoptions\fR') counts whole: port, transport and list. (Transfers over TLS
+themselves are still refused, see "DNS over TLS": \fBtransport tls\fR closes a
+zone for now.)
+.IP \(bu 2
+\fBOver a list with \fBtransport tls\fB every request is signed or comes with a
+client certificate\fR that the \fBca\-file\fR of the listener's \fBtls\fR
+statement accepts (RFC 9103 \[u00A7]7.5). When the list, or the zone's
+\fBtsig\-key\fR, names keys, the signature has to be made with one of them. The
+addresses of the list hold as well.
+.IP \(bu 2
+Such a list with addresses alone (\fB{ any; }\fR), no key and no \fBca\-file\fR
+on a listener it fits is a \fBconfiguration error\fR. BIND takes it and gives
+the zone to these addresses unsigned. For zones that come at run time it is a
+\fBwarning\fR (\fBkaricheck conf\fR, \fBkaricheck db\fR, and the log), and their
+transfers are refused: the members of a catalog zone, which take the list of
+their view or of \fBoptions\fR, and a database zone whose settings have such a
+list.
+.IP \(bu 2
+In \fBallow\-transfer transport tls { 192.0.2.1; key "k"; };\fR BIND gives the
+zone to 192.0.2.1 unsigned. KariDNS does not: that client signs too, or has a
+certificate. \fBkaricheck conf\fR warns.
+.IP \(bu 2
+\fBallow\-transfer transport tls { key "k"; };\fR is accepted, from every
+address. RFC 9103 \[u00A7]7.5 asks for an address list beside TSIG, because a
+request that was once seen in clear could be used from anywhere (\[u00A7]10):
+name the addresses where you can, \fB{ !{ !192.0.2.0/24; any; }; key "k"; }\fR
+(address \fBand\fR key). \fBkaricheck conf\fR has a note.
+.IP \(bu 2
+\fBOn a secondary that takes the settings from its primary\fR (Extended AXFR),
+\fBport\fR and \fBtransport\fR come with the list, and \fBport\fR is then a port
+of the \fIsecondary\fR. When the two servers listen on different ports nobody
+can transfer the zone from the secondary: write its own \fBallow\-transfer\fR
+there, or leave \fBport\fR out.
 .PP
 \fBOrder of evaluation and \fBtransfer\-acl\-match\fB /
 \fBupdate\-acl\-match\fB.\fR Before this release KariDNS read
@@ -8638,25 +8682,26 @@ REFUSED with EDE 18 otherwise. See Address match lists.
 \fIDescription:\fR Who may send NOTIFY for this zone in addition to its
 \fBprimaries\fR. Replaces the \fBview\fR and \fBoptions\fR statements.
 .TP 8
-\fBallow\-transfer { <acl>; key "<name>"; ... };\fR
+\fBallow\-transfer [ port <n> ] [ transport tcp|tls ] { <acl>; key "<name>"; ... };\fR
 \fIApplies to:\fR master, slave
 .br
-\fIDescription:\fR Who may transfer the zone (AXFR/IXFR over TCP); replaces the
-\fBview\fR and \fBoptions\fR statements (written \fB{ }\fR it allows
-nobody). \fBWithout an \fBallow\-transfer\fB at any level, transfers are
-refused.\fR The list is evaluated in BIND's order (first match decides; a
-\fBkey\fR element matches a request signed with that key; to ask for an address
-\fBand\fR a key write \fB{ !{ !192.0.2.0/24; any; }; key "k"; };\fR); with
-\fBtransfer\-acl\-match\fR written it is the older "address and key" / "address
-or key" combination: see Address match lists. The outbound transfers that run at
-the same time are bounded by \fBtransfers\-out\fR (server-wide, default 10; see
-Transfer and NOTIFY options); there is no per-zone limit. The first message of
-an answer carries an OPT when the request had one (RFC 5936 \[u00A7]2.2.5). An
-IXFR request needs the client's SOA in the Authority section (RFC 1995
-\[u00A7]3), otherwise it gets FORMERR; a client whose serial is the same as or
-newer than the zone's (RFC 1982 comparison) gets the current SOA only (RFC 1995
-\[u00A7]2), also over UDP. A transfer request for a zone that has no data yet (a
-secondary before its first transfer) gets SERVFAIL with EDE 14 (Not Ready).
+\fIDescription:\fR Who may transfer the zone (AXFR/IXFR over TCP), and by which
+port and transport; replaces the \fBview\fR and \fBoptions\fR statements
+(written \fB{ }\fR it allows nobody). \fBWithout an \fBallow\-transfer\fB at any
+level, transfers are refused.\fR The list is evaluated in BIND's order (first
+match decides; a \fBkey\fR element matches a request signed with that key; to
+ask for an address \fBand\fR a key write \fB{ !{ !192.0.2.0/24; any; }; key "k";
+};\fR); with \fBtransfer\-acl\-match\fR written it is the older "address and
+key" / "address or key" combination: see Address match lists. The outbound
+transfers that run at the same time are bounded by \fBtransfers\-out\fR
+(server-wide, default 10; see Transfer and NOTIFY options); there is no per-zone
+limit. The first message of an answer carries an OPT when the request had one
+(RFC 5936 \[u00A7]2.2.5). An IXFR request needs the client's SOA in the
+Authority section (RFC 1995 \[u00A7]3), otherwise it gets FORMERR; a client
+whose serial is the same as or newer than the zone's (RFC 1982 comparison) gets
+the current SOA only (RFC 1995 \[u00A7]2), also over UDP. A transfer request for
+a zone that has no data yet (a secondary before its first transfer) gets
+SERVFAIL with EDE 14 (Not Ready).
 .TP 8
 \fBalso\-notify [ port <n> ] { <addr> [port <n>] [key <name>]; <list>; ... };\fR
 \fIApplies to:\fR master
@@ -9275,7 +9320,7 @@ T{
 \fBtransfer\-acl\-match\fR
 T}	T{
 the zone has an \fBallow\-transfer\fR: the addresses (with their \fB!\fR), the
-key \fInames\fR
+key \fInames\fR, \fBport\fR and \fBtransport\fR
 T}
 \&\fBecs\-trusted\-resolvers { ... };\fR	T{
 the zone or \fBoptions\fR has the list and the zone's own data has none
@@ -9288,8 +9333,10 @@ T}	\&the zone or \fBoptions\fR sets them
 Only the zone's own \fBallow\-transfer\fR is sent: the one of its view or of
 \fBoptions\fR is not (the secondary has its own). A zone's list that has a
 negated key (\fB!key "k"\fR) is sent as \fBallow\-transfer { none; };\fR,
-because the flat form cannot say it. Never sent: \fBacl\-ceiling\fR, TSIG
-secrets (only key names), \fBmasters\fR, \fBalso\-notify\fR,
+because the flat form cannot say it. A secondary of 0.7.x does not know
+\fBport\fR and \fBtransport\fR: it drops the whole text of a zone that has them
+(with a warning) and keeps its own settings. Never sent: \fBacl\-ceiling\fR,
+TSIG secrets (only key names), \fBmasters\fR, \fBalso\-notify\fR,
 \fBallow\-update\fR, \fBallow\-query\fR or any other server-level policy. The
 ACLs of a \fIdatabase\fR zone are cut at the primary's \fBacl\-ceiling\fR before
 they are sent: an address or prefix that is not entirely inside the ceiling and

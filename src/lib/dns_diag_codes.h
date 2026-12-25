@@ -118,6 +118,12 @@ X (CONF_DIRECTORY_NOT_DIR, "conf.directory.not-dir", 'E', "options { directory }
 X (CONF_DIRECTORY_RELATIVE, "conf.directory.relative", 'W', "options { directory } is a relative path")
 X (CONF_ACL_TRANSFER_MATCH, "conf.acl.transfer-match", 'W', "transfer-acl-match has no effect")
 X (CONF_ACL_TRANSFER_ORDER, "conf.acl.transfer-order", 'W', "allow-transfer with addresses and keys is evaluated in BIND's first-match order")
+X (CONF_ACL_TRANSFER_TLS_OPEN, "conf.acl.transfer-tls-open", 'E', "allow-transfer transport tls admits clients without a TSIG and without a certificate")
+X (CONF_ACL_TRANSFER_TLS_MEMBERS, "conf.acl.transfer-tls-members", 'W', "the allow-transfer transport tls of the members of catalog zones names no key and no listener has a ca-file: no member can be transferred")
+X (CONF_ACL_TRANSFER_TLS_UNSIGNED, "conf.acl.transfer-tls-unsigned", 'W', "addresses in an allow-transfer transport tls with keys: BIND lets them transfer unsigned, karidns does not")
+X (CONF_ACL_TRANSFER_TLS_ANYWHERE, "conf.acl.transfer-tls-anywhere", 'N', "allow-transfer transport tls names a key and no address: every address may ask with it")
+X (CONF_ACL_TRANSFER_LISTENER, "conf.acl.transfer-listener", 'W', "no listener has the port and the transport of an allow-transfer: nobody can transfer")
+X (CONF_ACL_TRANSFER_TLS12, "conf.acl.transfer-tls12", 'W', "the listeners of an allow-transfer transport tls take TLS 1.2 only, and a transfer needs TLS 1.3")
 X (CONF_ACL_UPDATE_MATCH, "conf.acl.update-match", 'W', "update-acl-match has no effect")
 X (CONF_ACL_UPDATE_ORDER, "conf.acl.update-order", 'W', "allow-update with keys and negated entries is evaluated in BIND's first-match order")
 X (CONF_ZONE_PROGRAM_PATH, "conf.zone.program-path", 'E', "the program of a program zone is not an absolute path")
@@ -373,6 +379,7 @@ X (DB_SETTINGS_PROFILE, "db.settings.profile", 'E', "the settings text of a prof
 X (DB_SETTINGS_ZONE, "db.settings.zone", 'E', "the settings of a zone do not parse")
 X (DB_SETTINGS_COMBINED, "db.settings.combined", 'E', "the settings of a profile and of its zone together do not parse")
 X (DB_SETTINGS_KEY_UNDEFINED, "db.settings.key-undefined", 'E', "the settings name a TSIG key that is not defined")
+X (DB_SETTINGS_TRANSFER_TLS_OPEN, "db.settings.transfer-tls-open", 'W', "an allow-transfer transport tls without a key and no listener with a ca-file: every transfer of the zone is refused")
 
 /* ---- db: the ZoneImporter (dns_zone_import.c) and the ZoneExporter (dns_zone_export.c) ---- */
 X (DB_IMPORT_OPEN, "db.import.open", 'E', "the database could not be opened for writing")

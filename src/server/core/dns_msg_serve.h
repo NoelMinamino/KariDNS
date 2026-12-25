@@ -310,8 +310,9 @@ static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t
     if (zcfg && !q_bad && edns_err == EDNS_REQ_OK && !badvers && !tsig_bad) {
       /* allow-transfer のアドレスと鍵 (鍵名は DNS 名として比較 D-03)、zone の tsig-key、transfer-acl-match、
        * DB ゾーンの acl-ceiling は zone_transfer_acl_allows() が見る (dns_tsig_acl.c) */
+      const xfr_via_t via = { .transport = is_tls ? XFR_OVER_TLS : XFR_OVER_TCP, .port = xfr_local_port(cfg, peer->has_server_addr ? &peer->server_addr : NULL, false) };
       allowed = zone_transfer_acl_allows_in_view(cfg, zcfg, xfr_view ? xfr_view->name : NULL, peer->client_ip,
-                                                 matched_key ? matched_key->name : NULL);
+                                                 matched_key ? matched_key->name : NULL, &via);
     }
     uint8_t tsig_mac[64]; /* >= EVP_MAX_MD_SIZE */
     static_assert(sizeof(tsig_mac) >= sizeof(tsig.mac), "tsig_mac must hold the request MAC");

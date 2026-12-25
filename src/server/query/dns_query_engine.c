@@ -3860,7 +3860,8 @@ static size_t edns_udp_limit_nocookie(edns_info_t *edns, bool is_tcp, const serv
 /* May this client transfer the zone (allow-transfer, the TSIG key, the zone's tsig-key, transfer-acl-match, acl-ceiling of a database zone)?  The question of an IXFR
  * over UDP, which the zone transfer thread never sees.  False when there is no view, configuration or zone settings to say yes. */
 static bool udp_ixfr_allowed(const server_config_t *cfg, const zone_config_t *zcfg, const view_snapshot_t *view, const char *client_ip, const tsig_key_t *key) {
-  return cfg && zcfg && view && client_ip && zone_transfer_acl_allows_in_view(cfg, zcfg, view->name, client_ip, key ? key->name : NULL);
+  const xfr_via_t via = { .transport = XFR_OVER_UDP, .port = xfr_local_port(cfg, t_qacl.local_valid ? &t_qacl.local : NULL, true) };
+  return cfg && zcfg && view && client_ip && zone_transfer_acl_allows_in_view(cfg, zcfg, view->name, client_ip, key ? key->name : NULL, &via);
 }
 
 /* D1a step 6 (design 12-12): the answer to an SOA question at the apex of a zone that is not in memory, from the apex its summary brought.  It is what the
