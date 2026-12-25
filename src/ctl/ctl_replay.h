@@ -15,23 +15,15 @@
 #define CTL_REPLAY_REC 64
 #define CTL_REPLAY_AREA 32768                    /* 512 records; a multiple of 4,096 */
 #define CTL_REPLAY_FILE (2 * CTL_REPLAY_AREA)
-#define CTL_BLOCKS 4
 
 /* pwrite() of the whole record at this offset, and fdatasync(); CTL_OK only when both succeeded */
 typedef int (*ctl_replay_write_fn)(void *arg, size_t off, const uint8_t rec[CTL_REPLAY_REC]);
-
-/* timestamps in (lo, hi] are refused (10.4) */
-typedef struct {
-    uint64_t lo, hi;
-} ctl_block_t;
 
 typedef struct {
     uint8_t locator[CTL_LOCATOR_LEN];
     uint64_t last_ts;
     uint64_t seq;                                /* of the last copy written */
     uint64_t recover_until;                      /* monotonic; 0: not in recovery */
-    ctl_block_t block[CTL_BLOCKS];               /* disjoint, ascending; stored in `peers` */
-    uint8_t nblocks;
     uint8_t area;                                /* the next write goes here */
     bool used;
 } ctl_replay_rec_t;
@@ -66,12 +58,9 @@ int ctl_replay_persist(ctl_replay_t *r, int idx);                          /* S1
 enum { CTL_CLOCK_STEADY = 0, CTL_CLOCK_AHEAD = 1, CTL_CLOCK_BEHIND = 2 };
 int ctl_replay_tick(ctl_replay_t *r, ctl_now_t now);
 
-/* reset-clock (10.4): last_ts = now + W, and what may have been recorded above it is blocked.  save_peers writes `peers`, durably, with the
- * new blocks.  CTL_ERR_BUSY during recovery, CTL_ERR_IO: nothing has changed for S4 except that more may be blocked.
- * *locked_until: the end of a blocked interval that contains now, or 0. */
-int ctl_replay_reset_clock(ctl_replay_t *r, int idx, ctl_now_t now, int (*save_peers)(void *arg), void *arg, uint64_t *locked_until);
-/* the union with (lo, hi]; a fifth interval is merged with its nearest neighbour, together with the gap */
-void ctl_block_add(ctl_block_t *b, uint8_t *n, uint64_t lo, uint64_t hi);
+/* The wall clock from which on every handshake with a clock that is right passes S4 again: later than now when the clock was ahead at an earlier handshake, and during a
+ * recovery (10.4).  0: it does now */
+uint64_t ctl_replay_out_until(const ctl_replay_t *r, int idx, ctl_now_t now);
 
 int ctl_replay_rec_put(ctl_crypto_t *c, uint8_t out[CTL_REPLAY_REC], const uint8_t *locator, uint64_t last_ts, uint64_t seq);
 bool ctl_replay_rec_get(ctl_crypto_t *c, const uint8_t in[CTL_REPLAY_REC], const uint8_t **locator, uint64_t *last_ts, uint64_t *seq);

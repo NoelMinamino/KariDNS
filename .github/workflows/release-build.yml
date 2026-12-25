@@ -218,6 +218,23 @@ jobs:
             pkg delete -y karidns-webadmin karidns-tools
             echo "::endgroup::"
 
+            echo "::group::🧪 [Remote control] build and install karidns-ctrl on ${{ matrix.release }}"
+            # Last, because FreeBSD 14 gets the package openssl for it (3.5: its base system has 3.0, without ML-KEM and ML-DSA), and nothing else may link that one.
+            # build_ctrl_pkg.sh checks which libcrypto is loaded and runs the self-test
+            case "${{ matrix.release }}" in
+              14*) sh .github/scripts/pkg-install.sh security/openssl; sh packaging/freebsd/build_ctrl_pkg.sh --openssl /usr/local "$TAG_VER" ./dist-db ;;
+              *) sh packaging/freebsd/build_ctrl_pkg.sh "$TAG_VER" ./dist-db ;;
+            esac
+            pkg add dist-db/karidns-ctrl-[0-9]*.pkg
+            pkg info -d karidns-ctrl
+            /usr/local/bin/karidns-ctrl --self-test
+            pw usershow karidns-ctrl > /dev/null
+            pw usershow karidns-ctrl-tx > /dev/null
+            [ "$(stat -f '%Su %Lp' /var/db/karidns/ctrl)" = "karidns-ctrl 700" ]
+            pkg delete -y karidns-ctrl
+            test -d /var/db/karidns/ctrl
+            echo "::endgroup::"
+
       - name: Upload FreeBSD ${{ matrix.release }} Database Package Artifacts
         uses: actions/upload-artifact@v7
         with:
@@ -334,7 +351,8 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
-  # karidns-tools and karidns-webadmin (docs/distribution.md 3.4): built on Ubuntu 24.04 (the libraries of the package are its), amd64 and arm64 each on a native
+  # karidns-tools, karidns-webadmin (docs/distribution.md 3.4) and karidns-ctrl (3.5; it needs OpenSSL 3.5: used in test-webadmin-linux, refused here):
+  # built on Ubuntu 24.04 (the libraries of the package are its), amd64 and arm64 each on a native
   # runner, then installed, started by systemd and used in a fresh container (tests/run_webadmin_deb_test.sh); the other systems: test-webadmin-linux
   build-and-test-webadmin-linux:
     name: Build & Test WebAdmin Packages (DEB, Ubuntu 24.04) ${{ matrix.arch }}
@@ -367,10 +385,15 @@ jobs:
           JOBS=$(nproc) sh packaging/linux/build_webadmin_deb.sh "$TAG_VER" ./dist
           test -f "dist/karidns-tools_${TAG_VER}_${{ matrix.arch }}.deb"
           test -f "dist/karidns-webadmin_${TAG_VER}_${{ matrix.arch }}.deb"
+          JOBS=$(nproc) sh packaging/linux/build_ctrl_deb.sh "$TAG_VER" ./dist
+          test -f "dist/karidns-ctrl_${TAG_VER}_${{ matrix.arch }}.deb"
           sh tests/run_linux_pkg_owner_test.sh dist/*.deb
 
       - name: Install, start, log in, upgrade, remove and purge in a fresh Ubuntu container with systemd
         run: KARIDNS_TEST_REQUIRE=1 sh tests/run_webadmin_deb_container.sh ./dist
+
+      - name: Ubuntu 24.04 refuses karidns-ctrl (OpenSSL 3.0)
+        run: sh tests/run_ctrl_deb_container.sh ./dist ubuntu:24.04
 
       - name: Upload the WebAdmin Packages
         uses: actions/upload-artifact@v7
@@ -413,6 +436,9 @@ jobs:
 
       - name: Install and use the packages in a fresh container with systemd
         run: KARIDNS_TEST_REQUIRE=1 KARIDNS_DEB_IMAGE=${{ matrix.image }} KARIDNS_DEB_DAG=./dist-dag sh tests/run_webadmin_deb_container.sh ./dist
+
+      - name: karidns-ctrl in a fresh container
+        run: sh tests/run_ctrl_deb_container.sh ./dist ${{ matrix.image }}
 
   build-and-test-macos:
     name: Build & Test macOS (${{ matrix.os }}) Package (DMG, tar.gz)

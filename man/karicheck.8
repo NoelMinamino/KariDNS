@@ -1542,6 +1542,11 @@ server uses
 .br
 \fIMeaning:\fR an unknown option in control-channel { }
 .TP 8
+\fBconf.remote\-control.placement\fR
+\fISeverity:\fR error
+.br
+\fIMeaning:\fR remote-control is written outside options { }
+.TP 8
 \fBconf.view.name\-length\fR
 \fISeverity:\fR error
 .br
@@ -1609,6 +1614,52 @@ under the same limit karidns takes fewer clients over TLS
 .br
 \fIMeaning:\fR karidns-tls, the program of the DNS-over-TLS listeners, is
 missing or fails the ownership, mode or execute checks
+.TP 8
+\fBconf.remote\-control.user\fR
+\fISeverity:\fR error
+.br
+\fIMeaning:\fR user or tx-user of remote-control does not exist, is root, or is
+the user of something else
+.TP 8
+\fBconf.remote\-control.program\fR
+\fISeverity:\fR error
+.br
+\fIMeaning:\fR karidns-ctrl or karidns-ctrl-tx is missing or fails the
+ownership, mode or execute checks
+.TP 8
+\fBconf.remote\-control.self\-test\fR
+\fISeverity:\fR error
+.br
+\fIMeaning:\fR karidns-ctrl does not pass its self-test: its OpenSSL has no
+ML-KEM and ML-DSA
+.TP 8
+\fBconf.remote\-control.directory\fR
+\fISeverity:\fR error
+.br
+\fIMeaning:\fR state-dir, the directory of admin-socket or /var/empty is
+missing, or has the wrong owner, mode or contents
+.TP 8
+\fBconf.remote\-control.not\-run\fR
+\fISeverity:\fR note
+.br
+\fIMeaning:\fR a check of remote-control needs root or the user of karidns-ctrl,
+and was not made
+.TP 8
+\fBconf.remote\-control.ceiling\fR
+\fISeverity:\fR note
+.br
+\fIMeaning:\fR permissions-ceiling lets remote peers reload the configuration
+.TP 8
+\fBconf.remote\-control.allow\-from\fR
+\fISeverity:\fR note
+.br
+\fIMeaning:\fR remote-control has no allow-from: its port takes datagrams from
+everywhere
+.TP 8
+\fBconf.remote\-control.rate\fR
+\fISeverity:\fR note
+.br
+\fIMeaning:\fR bulk-rate-limit is above 1G
 .TP 8
 \fBconf.xfr\-source.list\fR
 \fISeverity:\fR info

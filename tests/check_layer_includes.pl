@@ -5,6 +5,7 @@
 #   rank 1  src/config/    named.conf parser, TSIG / ACL
 #   rank 1  src/ctl/       the KDCTL/1 protocol library of the control channel: an island, see 6.
 #   rank 1  src/tls/       karidns-tls, the TLS end of the server: an island too (it is a program of its own), see 6.
+#   rank 2  src/ctrld/     karidns-ctrl and karidns-ctrl-tx, the programs of the control channel: an island that nobody includes, see 6.
 #   rank 2  src/zone/      compiled zone image, zone lint
 #   rank 3  src/db/        database loader, drivers, KDB1 stream, PowerDNS reader
 #   rank 4  src/zoneio/    zone text / rows / render / changes / import / export (karidns-zone)
@@ -21,7 +22,8 @@
 #      and karicheck rank 3.  No tool includes a server header.  A tools/ header gets the lowest ceiling of the tools/ files that include
 #      it (transitively), so dag -> tools/common/x.h -> a config header is reported;
 #   6. src/ctl/ stands beside the other layers: it includes only src/ctl/ and src/lib/ (never the server or the configuration), and under src/ only
-#      src/server/ includes it.  The server and the control client link the same protocol code, and neither drags the other in.
+#      src/server/ and src/ctrld/ include it.  The server and the control client link the same protocol code, and neither drags the other in.
+#      src/ctrld/ includes src/ctrld/, src/ctl/ and src/lib/, and nobody includes it: the server only starts these programs.
 #      src/tls/ has the same rule: karidns-tls holds neither zones nor TSIG keys, and the server takes only the message format from it.  tools/admin/karicheck.c includes it too: it makes the
 #      SSL_CTX of karidns-tls to find out whether the files and settings are good (tls_ctx.c needs nothing of the server).
 #
@@ -48,7 +50,7 @@ while (@ARGV) {
 $root = abs_path(File::Spec->catdir(dirname($0), File::Spec->updir)) unless defined $root;
 -d "$root/src" or die "$root/src: no such directory\n";
 
-my @src_layers = (['src/lib', 0], ['src/config', 1], ['src/ctl', 1], ['src/tls', 1], ['src/zone', 2], ['src/db', 3], ['src/zoneio', 4], ['src/server', 5]);
+my @src_layers = (['src/lib', 0], ['src/config', 1], ['src/ctl', 1], ['src/tls', 1], ['src/ctrld', 2], ['src/zone', 2], ['src/db', 3], ['src/zoneio', 4], ['src/server', 5]);
 my %layer_name = (0 => 'lib', 1 => 'config', 2 => 'zone', 3 => 'db', 4 => 'zoneio', 5 => 'server');     # of a ceiling
 sub layer_of { return $_[0] =~ m{^src/([^/]+)/} ? $1 : ''; }
 
@@ -206,8 +208,12 @@ for my $rel (@files) {
             fail("$rel:$ln: includes $target (src/$to_layer, rank $to) from rank $from ($from_layer): an upward include");
         } elsif ($from_layer =~ /^(?:ctl|tls)$/ && $to_layer ne $from_layer && $to_layer ne 'lib') {
             fail("$rel:$ln: includes $target (src/$to_layer): src/$from_layer/ includes only src/$from_layer/ and src/lib/");
-        } elsif ($to_layer =~ /^(?:ctl|tls)$/ && defined $from && $from_layer ne $to_layer && $from_layer ne 'server') {
-            fail("$rel:$ln: includes $target (src/$to_layer): under src/ only src/server/ includes src/$to_layer/");
+        } elsif ($from_layer eq 'ctrld' && $to_layer !~ /^(?:ctrld|ctl|lib)$/) {
+            fail("$rel:$ln: includes $target (src/$to_layer): src/ctrld/ includes only src/ctrld/, src/ctl/ and src/lib/");
+        } elsif ($to_layer eq 'ctrld' && $from_layer ne 'ctrld') {
+            fail("$rel:$ln: includes $target (src/ctrld): nobody includes src/ctrld/, the programs of the control channel");
+        } elsif ($to_layer =~ /^(?:ctl|tls)$/ && defined $from && $from_layer ne $to_layer && $from_layer ne 'server' && !($from_layer eq 'ctrld' && $to_layer eq 'ctl')) {
+            fail("$rel:$ln: includes $target (src/$to_layer): under src/ only src/server/ includes src/$to_layer/", $to_layer eq 'ctl' ? ' (and src/ctrld/)' : '');
         } elsif (defined $ceil && $to > $ceil) {
             fail("$rel:$ln: includes $target (src/$to_layer, rank $to): over the $ceil_why");
         }

@@ -167,7 +167,7 @@ jobs:
         run: |
           ./configure --with-db-drivers=none
           make clean
-          make unit-tests-portable
+          make -k unit-tests-portable   # -k: one run shows every test that fails
 
       - name: Portable unit tests under ASan + UBSan
         run: |
@@ -317,6 +317,7 @@ jobs:
   # The WebAdmin on Ubuntu 24.04 (0.8): karidns-zone and karicheck built with gcc and clang (a warning fails) and their tests, then the two
   # Debian packages (packaging/linux/build_webadmin_deb.sh), installed, started by systemd, used over HTTP on SQLite3 and PostgreSQL, upgraded, removed and
   # purged in a fresh Ubuntu container.  The container takes Node.js with the tarball commands of the manual; Node.js 22 of the runner is for npm in the build.
+  # karidns-ctrl (build_ctrl_deb.sh) is built there too; it needs OpenSSL 3.5, so it is installed and used in containers of Debian 13 and Ubuntu 26.04.
   # arm64 is built and tested the same way by the release build (release-build.yml).  Skipped when nothing the packages are made of has changed.
   # ---------------------------------------------------------------------------
   webadmin-deb:
@@ -342,7 +343,7 @@ jobs:
           base=""
           [ "$EVENT" = "pull_request" ] && base="$PR_BASE"
           if [ -n "$base" ] && ! printf '%s' "$base" | grep -Eq '^0+$' && git cat-file -e "$base^{commit}" 2>/dev/null; then
-            if ! git -c core.quotePath=false diff --name-only --no-renames "$base" HEAD | grep -Eq '^(webadmin/|node/|db/|src/|tools/(admin/kari|common/|cc_deps\.sh$)|packaging/(linux/|install\.sh$|version\.sh$)|man/kari|docs/karidns-(webadmin|api)|LICENSE$|Makefile$|configure$|VERSION$|karidns-webadmin\.conf\.sample$|tests/(run_kari(check|dns_zone)_|run_webadmin_deb_|run_ci_tools_linux|ci_skip_allow_linux|test_zone_text|lib_proc|run_all_suite|lib/|db/|zones/)|\.github/)'; then
+            if ! git -c core.quotePath=false diff --name-only --no-renames "$base" HEAD | grep -Eq '^(webadmin/|node/|db/|src/|tools/(admin/kari|common/|cc_deps\.sh$)|packaging/(linux/|install\.sh$|version\.sh$)|man/kari|docs/karidns-(webadmin|api)|LICENSE$|Makefile$|configure$|VERSION$|karidns-webadmin\.conf\.sample$|tests/(run_kari(check|dns_zone)_|run_webadmin_deb_|run_ctrl_deb_|run_ci_tools_linux|ci_skip_allow_linux|test_zone_text|lib_proc|run_all_suite|lib/|db/|zones/)|\.github/)'; then
               run=false
               echo "nothing the packages are made of has changed: the job has nothing to do"
             fi
@@ -387,14 +388,21 @@ jobs:
       - name: Build the packages
         if: steps.paths.outputs.run == 'true'
         run: |
+          make -j"$(nproc)" karidns-ctrl
           sh packaging/linux/build_webadmin_deb.sh --no-build "" ./dist
+          sh packaging/linux/build_ctrl_deb.sh --no-build "" ./dist
           # the same tree gives the same packages
           sh packaging/linux/build_webadmin_deb.sh --no-build "" ./dist2
+          sh packaging/linux/build_ctrl_deb.sh --no-build "" ./dist2
           for f in dist/*.deb; do cmp "$f" "dist2/${f#dist/}"; done
 
       - name: Install, start, log in, upgrade, remove and purge in a fresh Ubuntu container with systemd
         if: steps.paths.outputs.run == 'true'
         run: KARIDNS_TEST_REQUIRE=1 sh tests/run_webadmin_deb_container.sh ./dist
+
+      - name: karidns-ctrl in Debian 13 and Ubuntu 26.04; Ubuntu 24.04 has to refuse it
+        if: steps.paths.outputs.run == 'true'
+        run: sh tests/run_ctrl_deb_container.sh ./dist
 
   build-dag-unix:
     name: Build & Smoke Test dag on ${{ matrix.name }}

@@ -71,7 +71,7 @@ done
 
 # the built programs report the number (a SKIP line for each one that is not built)
 for b in "karidns -v:KariDNS $V" "dag -v:KariDNS dag v$V" "karicheck --version:karicheck $V" "karictl --version:karictl $V" \
-         "karidns-dbloader --version:karidns-dbloader $V" "karidns-zone --version:karidns-zone $V "; do
+         "karidns-dbloader --version:karidns-dbloader $V" "karidns-zone --version:karidns-zone $V " "karidns-ctrl --version:karidns-ctrl $V,"; do
     cmd=${b%%:*}; want=${b#*:}; prog=${cmd%% *}
     if [ ! -x "./$prog" ]; then echo "  [SKIP] ./$prog is not built"; continue; fi
     got=$(./$cmd 2>&1 | head -1)

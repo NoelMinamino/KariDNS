@@ -1,0 +1,3 @@
+enroll name=web1 allow=read fpr=00112233445566778899aabbccddeeff
+approve name=web1 fpr=00112233445566778899aabbccddeeff
+cancel
