@@ -1,15 +1,15 @@
-/* dnsherd: what one client does with one lookup: which server it asks, when it asks again, over what, with which EDNS size and cookie.  A state machine
- * without I/O: the caller (dnsherd_io.c, tests/test_dnsherd.c) gives it the time and what arrived, and does what it returns. */
-#ifndef DNSHERD_CLIENT_H
-#define DNSHERD_CLIENT_H
+/* dnsswarm: what one client does with one lookup: which server it asks, when it asks again, over what, with which EDNS size and cookie.  A state machine
+ * without I/O: the caller (dnsswarm_io.c, tests/test_dnsswarm.c) gives it the time and what arrived, and does what it returns. */
+#ifndef DNSSWARM_CLIENT_H
+#define DNSSWARM_CLIENT_H
 
-#include "dnsherd_msg.h"
+#include "dnsswarm_msg.h"
 #include "dns_cookie_wire.h"
 
-#define HD_MAXSRV 16
+#define SW_MAXSRV 16
 
 /* the counters of a run; every one is a number of events.  A lookup is what a client was asked for; a query is one message on the wire. */
-#define HD_COUNTS(X) \
+#define SW_COUNTS(X) \
     X(lookups) X(ok) X(failed) X(abandoned) X(overrun)              /* ok: answered by a server; overrun: not started, too many outstanding */ \
     X(hit) X(neg_hit)                                               /* answered from the cache of a forwarder */ \
     X(udp) X(tcp) X(answers) X(timeouts) X(net_errors) X(local_errors) X(stray) X(malformed)   /* stray: not an answer to the query, or a bad cookie */ \
@@ -18,16 +18,16 @@
     X(sent_bytes) X(recv_bytes)
 typedef struct {
 #define X(n) uint64_t n;
-    HD_COUNTS(X)
+    SW_COUNTS(X)
 #undef X
-    struct { uint64_t queries, answers, timeouts, rtt_ns; } srv[HD_MAXSRV];   /* rtt_ns: the sum over the answers */
-} hd_counts_t;
+    struct { uint64_t queries, answers, timeouts, rtt_ns; } srv[SW_MAXSRV];   /* rtt_ns: the sum over the answers */
+} sw_counts_t;
 
-enum { HD_SEL_RTT = 0, HD_SEL_RR, HD_SEL_RANDOM };
+enum { SW_SEL_RTT = 0, SW_SEL_RR, SW_SEL_RANDOM };
 
 typedef struct {
     unsigned nsrv;
-    int select;                /* HD_SEL_* */
+    int select;                /* SW_SEL_* */
     uint64_t timeout_ns;       /* of the first try; each further try waits backoff times as long, max_timeout_ns at most */
     uint64_t max_timeout_ns;
     double backoff;
@@ -38,7 +38,7 @@ typedef struct {
     uint16_t bufsize;          /* the first step of the ladder: this size, 512 octets, no EDNS */
     unsigned edns_timeouts;    /* timeouts in a row that move a server one step down */
     uint64_t edns_hold_ns;     /* how long the step is remembered */
-} hd_ccfg_t;
+} sw_ccfg_t;
 
 /* what one client knows of one server */
 typedef struct {
@@ -50,15 +50,15 @@ typedef struct {
     uint8_t sc_len;            /* the server cookie, 0 = none */
     bool capable;              /* it sent a server cookie: its UDP answers must have one (RFC 7873 5.3) */
     uint8_t cc[8], sc[32];
-} hd_srv_t;
+} sw_srv_t;
 
 typedef struct {
-    hd_srv_t *srv;             /* nsrv of them, the caller's */
+    sw_srv_t *srv;             /* nsrv of them, the caller's */
     unsigned rr;
-} hd_client_t;
+} sw_client_t;
 
 /* what the clients of one thread share */
-typedef struct { const hd_ccfg_t *cfg; hd_counts_t *ct; uint64_t rng; } hd_mach_t;
+typedef struct { const sw_ccfg_t *cfg; sw_counts_t *ct; uint64_t rng; } sw_mach_t;
 
 typedef struct {
     uint8_t name[255], nlen;
@@ -72,21 +72,21 @@ typedef struct {
     /* the lookup */
     unsigned tries, redos, badcookies;
     uint32_t tried;            /* bit per server */
-} hd_lookup_t;
+} sw_lookup_t;
 
 /* what to do next */
-enum { HD_WAIT = 0,            /* go on waiting until l->deadline */
-       HD_SEND,                /* a new query: hd_lookup_query() from a new socket to server l->srv, over TCP when l->tcp; hd_lookup_sent() once it is out */
-       HD_OK, HD_FAIL };       /* the lookup is over */
+enum { SW_WAIT = 0,            /* go on waiting until l->deadline */
+       SW_SEND,                /* a new query: sw_lookup_query() from a new socket to server l->srv, over TCP when l->tcp; sw_lookup_sent() once it is out */
+       SW_OK, SW_FAIL };       /* the lookup is over */
 
-void hd_client_init(hd_mach_t *m, hd_client_t *c, hd_srv_t *srv);
+void sw_client_init(sw_mach_t *m, sw_client_t *c, sw_srv_t *srv);
 /* l->name, nlen, qtype, dobit and cd are set */
-int hd_lookup_start(hd_mach_t *m, hd_client_t *c, hd_lookup_t *l, uint64_t now);
-size_t hd_lookup_query(const hd_mach_t *m, const hd_client_t *c, hd_lookup_t *l, uint8_t *out, size_t cap);
-void hd_lookup_sent(hd_mach_t *m, const hd_lookup_t *l, size_t bytes);
-int hd_lookup_answer(hd_mach_t *m, hd_client_t *c, hd_lookup_t *l, uint64_t now, const uint8_t *p, size_t n);
-int hd_lookup_timeout(hd_mach_t *m, hd_client_t *c, hd_lookup_t *l, uint64_t now);
+int sw_lookup_start(sw_mach_t *m, sw_client_t *c, sw_lookup_t *l, uint64_t now);
+size_t sw_lookup_query(const sw_mach_t *m, const sw_client_t *c, sw_lookup_t *l, uint8_t *out, size_t cap);
+void sw_lookup_sent(sw_mach_t *m, const sw_lookup_t *l, size_t bytes);
+int sw_lookup_answer(sw_mach_t *m, sw_client_t *c, sw_lookup_t *l, uint64_t now, const uint8_t *p, size_t n);
+int sw_lookup_timeout(sw_mach_t *m, sw_client_t *c, sw_lookup_t *l, uint64_t now);
 /* the network said no: a port or host unreachable, a refused or closed connection */
-int hd_lookup_neterr(hd_mach_t *m, hd_client_t *c, hd_lookup_t *l, uint64_t now);
+int sw_lookup_neterr(sw_mach_t *m, sw_client_t *c, sw_lookup_t *l, uint64_t now);
 
 #endif

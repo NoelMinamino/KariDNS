@@ -1,6 +1,6 @@
-/* dnsherd: the cache of a forwarder (dnsherd_cache.h).  Entries are in a hash table and in a list from the most to the least recently used one; the arrays
+/* dnsswarm: the cache of a forwarder (dnsswarm_cache.h).  Entries are in a hash table and in a list from the most to the least recently used one; the arrays
  * grow as they fill, so that many small forwarders cost little. */
-#include "dnsherd_cache.h"
+#include "dnsswarm_cache.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -18,21 +18,21 @@ typedef struct {
     bool dobit, open;            /* open: the server's answer ended at this alias (the target is another server's) */
 } ent_t;
 
-struct hd_cache {
+struct sw_cache {
     ent_t *e;
     uint32_t *bucket;
     uint32_t cap, max, used, nbucket, head, tail, freel;
 };
 
-hd_cache_t *hd_cache_new(unsigned max) {
-    hd_cache_t *c = calloc(1, sizeof *c);
+sw_cache_t *sw_cache_new(unsigned max) {
+    sw_cache_t *c = calloc(1, sizeof *c);
     if (!c) return NULL;
     c->max = max ? max : 1;
     c->head = c->tail = c->freel = NIL;
     return c;
 }
 
-void hd_cache_free(hd_cache_t *c) {
+void sw_cache_free(sw_cache_t *c) {
     if (!c) return;
     for (uint32_t i = c->head; i != NIL; i = c->e[i].next) free(c->e[i].name);
     free(c->e);
@@ -40,7 +40,7 @@ void hd_cache_free(hd_cache_t *c) {
     free(c);
 }
 
-unsigned hd_cache_count(const hd_cache_t *c) { return c->used; }
+unsigned sw_cache_count(const sw_cache_t *c) { return c->used; }
 
 static uint32_t key_hash(const uint8_t *name, size_t n, uint16_t type, bool dobit) {   /* FNV-1a; an alias and an NXDOMAIN share type 0 */
     uint32_t h = 2166136261u;
@@ -49,13 +49,13 @@ static uint32_t key_hash(const uint8_t *name, size_t n, uint16_t type, bool dobi
     return (h ^ (dobit ? 1u : 0u)) * 16777619u;
 }
 
-static void lru_out(hd_cache_t *c, uint32_t i) {
+static void lru_out(sw_cache_t *c, uint32_t i) {
     ent_t *e = &c->e[i];
     if (e->prev != NIL) c->e[e->prev].next = e->next; else c->head = e->next;
     if (e->next != NIL) c->e[e->next].prev = e->prev; else c->tail = e->prev;
 }
 
-static void lru_front(hd_cache_t *c, uint32_t i) {
+static void lru_front(sw_cache_t *c, uint32_t i) {
     ent_t *e = &c->e[i];
     e->prev = NIL;
     e->next = c->head;
@@ -63,7 +63,7 @@ static void lru_front(hd_cache_t *c, uint32_t i) {
     c->head = i;
 }
 
-static void drop(hd_cache_t *c, uint32_t i) {
+static void drop(sw_cache_t *c, uint32_t i) {
     ent_t *e = &c->e[i];
     uint32_t *p = &c->bucket[e->hash & (c->nbucket - 1)];
     while (*p != i) p = &c->e[*p].hnext;
@@ -76,7 +76,7 @@ static void drop(hd_cache_t *c, uint32_t i) {
     c->used--;
 }
 
-static bool grow(hd_cache_t *c) {   /* room for more entries, and as many buckets as entries (a power of two) */
+static bool grow(sw_cache_t *c) {   /* room for more entries, and as many buckets as entries (a power of two) */
     uint32_t cap = c->cap ? c->cap * 2 : 16;
     ent_t *e = realloc(c->e, cap * sizeof *e);
     if (!e) return false;
@@ -94,7 +94,7 @@ static bool grow(hd_cache_t *c) {   /* room for more entries, and as many bucket
 }
 
 /* the entry of a key, still valid at now; an expired one is dropped.  NIL = none */
-static uint32_t find(hd_cache_t *c, uint64_t now, const uint8_t *name, size_t n, uint16_t type, bool dobit) {
+static uint32_t find(sw_cache_t *c, uint64_t now, const uint8_t *name, size_t n, uint16_t type, bool dobit) {
     if (!c->nbucket) return NIL;
     uint32_t h = key_hash(name, n, type, dobit);
     for (uint32_t i = c->bucket[h & (c->nbucket - 1)]; i != NIL; i = c->e[i].hnext) {
@@ -108,26 +108,26 @@ static uint32_t find(hd_cache_t *c, uint64_t now, const uint8_t *name, size_t n,
     return NIL;
 }
 
-int hd_cache_get(hd_cache_t *c, uint64_t now, const uint8_t *name, size_t nlen, uint16_t qtype, bool dobit) {
+int sw_cache_get(sw_cache_t *c, uint64_t now, const uint8_t *name, size_t nlen, uint16_t qtype, bool dobit) {
     uint8_t cur[255];
-    if (nlen > sizeof cur) return HD_MISS;
-    hd_name_lower(cur, name, nlen);
+    if (nlen > sizeof cur) return SW_MISS;
+    sw_name_lower(cur, name, nlen);
     bool open = false;
-    for (unsigned hop = 0; hop <= HD_MAXCHAIN; hop++) {
+    for (unsigned hop = 0; hop <= SW_MAXCHAIN; hop++) {
         uint32_t i = find(c, now, cur, nlen, qtype, dobit);
-        if (i != NIL) return c->e[i].kind == E_DATA ? HD_HIT : HD_HIT_NODATA;
+        if (i != NIL) return c->e[i].kind == E_DATA ? SW_HIT : SW_HIT_NODATA;
         i = find(c, now, cur, nlen, 0, dobit);
-        if (i == NIL) return open ? HD_HIT : HD_MISS;   /* (an answer that ended at the alias is the whole answer of this server) */
+        if (i == NIL) return open ? SW_HIT : SW_MISS;   /* (an answer that ended at the alias is the whole answer of this server) */
         const ent_t *e = &c->e[i];
-        if (e->kind == E_NXDOMAIN) return HD_HIT_NXDOMAIN;
+        if (e->kind == E_NXDOMAIN) return SW_HIT_NXDOMAIN;
         open = e->open;
         nlen = e->tlen;
         memcpy(cur, e->name + e->nlen, nlen);
     }
-    return HD_MISS;
+    return SW_MISS;
 }
 
-static void put(hd_cache_t *c, uint64_t now, int kind, const uint8_t *name, size_t n, uint16_t type, bool dobit, uint32_t ttl, const uint8_t *target, size_t tlen, bool open) {
+static void put(sw_cache_t *c, uint64_t now, int kind, const uint8_t *name, size_t n, uint16_t type, bool dobit, uint32_t ttl, const uint8_t *target, size_t tlen, bool open) {
     if (ttl == 0) return;   /* RFC 1035 3.2.1: for this transaction only */
     uint32_t i = find(c, now, name, n, type, dobit);
     if (i != NIL) drop(c, i);
@@ -149,14 +149,14 @@ static void put(hd_cache_t *c, uint64_t now, int kind, const uint8_t *name, size
     c->used++;
 }
 
-void hd_cache_put(hd_cache_t *c, uint64_t now, const hd_ans_t *a, uint16_t qtype, bool dobit) {
-    if (a->kind == HD_ANS_NONE) return;
+void sw_cache_put(sw_cache_t *c, uint64_t now, const sw_ans_t *a, uint16_t qtype, bool dobit) {
+    if (a->kind == SW_ANS_NONE) return;
     for (unsigned i = 0; i < a->n; i++)
-        put(c, now, E_ALIAS, a->name[i], a->nlen[i], 0, dobit, a->cttl[i], a->name[i + 1], a->nlen[i + 1], a->kind == HD_ANS_ALIAS && i + 1 == a->n);
+        put(c, now, E_ALIAS, a->name[i], a->nlen[i], 0, dobit, a->cttl[i], a->name[i + 1], a->nlen[i + 1], a->kind == SW_ANS_ALIAS && i + 1 == a->n);
     const uint8_t *end = a->name[a->n];
     size_t el = a->nlen[a->n];
     uint32_t neg = a->ttl > NEG_TTL_MAX ? NEG_TTL_MAX : a->ttl;
-    if (a->kind == HD_ANS_DATA) put(c, now, E_DATA, end, el, qtype, dobit, a->ttl, NULL, 0, false);
-    else if (a->kind == HD_ANS_NXDOMAIN) put(c, now, E_NXDOMAIN, end, el, 0, dobit, neg, NULL, 0, false);
-    else if (a->kind == HD_ANS_NODATA) put(c, now, E_NODATA, end, el, qtype, dobit, neg, NULL, 0, false);
+    if (a->kind == SW_ANS_DATA) put(c, now, E_DATA, end, el, qtype, dobit, a->ttl, NULL, 0, false);
+    else if (a->kind == SW_ANS_NXDOMAIN) put(c, now, E_NXDOMAIN, end, el, 0, dobit, neg, NULL, 0, false);
+    else if (a->kind == SW_ANS_NODATA) put(c, now, E_NODATA, end, el, qtype, dobit, neg, NULL, 0, false);
 }

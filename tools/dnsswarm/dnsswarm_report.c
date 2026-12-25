@@ -1,5 +1,5 @@
-/* dnsherd: the counters of a run: added up, printed, sent and received */
-#include "dnsherd.h"
+/* dnsswarm: the counters of a run: added up, printed, sent and received */
+#include "dnsswarm.h"
 #include "dns_json.h"
 #include <inttypes.h>
 #include <stdlib.h>
@@ -7,17 +7,17 @@
 
 /* the counters by name: the message of an agent and the JSON report use the same ones */
 static const struct { const char *name; size_t off; } FIELDS[] = {
-#define X(n) { #n, offsetof(hd_counts_t, n) },
-    HD_COUNTS(X)
+#define X(n) { #n, offsetof(sw_counts_t, n) },
+    SW_COUNTS(X)
 #undef X
 };
 #define NFIELDS (sizeof FIELDS / sizeof FIELDS[0])
-static uint64_t *field(hd_counts_t *c, size_t i) { return (uint64_t *)(void *)((char *)c + FIELDS[i].off); }
-static uint64_t value(const hd_counts_t *c, size_t i) { return *(const uint64_t *)(const void *)((const char *)c + FIELDS[i].off); }
+static uint64_t *field(sw_counts_t *c, size_t i) { return (uint64_t *)(void *)((char *)c + FIELDS[i].off); }
+static uint64_t value(const sw_counts_t *c, size_t i) { return *(const uint64_t *)(const void *)((const char *)c + FIELDS[i].off); }
 
-void hd_counts_add(hd_counts_t *d, const hd_counts_t *s) {
+void sw_counts_add(sw_counts_t *d, const sw_counts_t *s) {
     for (size_t i = 0; i < NFIELDS; i++) *field(d, i) = dq_sat_add(*field(d, i), value(s, i));
-    for (unsigned k = 0; k < HD_MAXSRV; k++) {
+    for (unsigned k = 0; k < SW_MAXSRV; k++) {
         d->srv[k].queries += s->srv[k].queries;
         d->srv[k].answers += s->srv[k].answers;
         d->srv[k].timeouts += s->srv[k].timeouts;
@@ -25,8 +25,8 @@ void hd_counts_add(hd_counts_t *d, const hd_counts_t *s) {
     }
 }
 
-void hd_report_merge(hd_report_t *d, const hd_report_t *s) {
-    hd_counts_add(&d->c, &s->c);
+void sw_report_merge(sw_report_t *d, const sw_report_t *s) {
+    sw_counts_add(&d->c, &s->c);
     dq_hist_merge(&d->h, &s->h);
     if (s->run_s > d->run_s) d->run_s = s->run_s;
     d->clients += s->clients;
@@ -38,12 +38,12 @@ void hd_report_merge(hd_report_t *d, const hd_report_t *s) {
 static double ratio(uint64_t a, uint64_t b) { return b ? (double)a / (double)b : 0.0; }
 static double ms(uint64_t ns) { return (double)ns / 1e6; }
 
-void hd_print_text(FILE *f, const hd_report_t *r) {
-    const hd_counts_t *c = &r->c;
+void sw_print_text(FILE *f, const sw_report_t *r) {
+    const sw_counts_t *c = &r->c;
     const dq_hist_t *h = &r->h;
     uint64_t wire = c->udp + c->tcp, miss = c->ok + c->failed + c->abandoned, good = c->ok + c->hit + c->neg_hit;
 #define P(label, ...) do { fprintf(f, "  %-24s", label); fprintf(f, __VA_ARGS__); fputc('\n', f); } while (0)
-    fprintf(f, "dnsherd: %u clients (%u stubs, %u forwarders)", r->clients, r->clients - r->forwarders, r->forwarders);
+    fprintf(f, "dnsswarm: %u clients (%u stubs, %u forwarders)", r->clients, r->clients - r->forwarders, r->forwarders);
     fprintf(f, r->senders > 1 ? ", %u threads on %u senders\n\n" : ", %u threads\n\n", r->threads, r->senders);
     P("Amplification:", "%.3f queries per lookup (%" PRIu64 " queries, %" PRIu64 " lookups)", ratio(wire, c->lookups), wire, c->lookups);
     if (r->forwarders) P("  without cache hits:", "%.3f", ratio(wire, miss));
@@ -78,11 +78,11 @@ void hd_print_text(FILE *f, const hd_report_t *r) {
                 100 * ratio(c->srv[k].queries, all), c->srv[k].answers, c->srv[k].timeouts, c->srv[k].answers ? ms(c->srv[k].rtt_ns / c->srv[k].answers) : 0.0);
 }
 
-void hd_print_json(FILE *f, const hd_report_t *r) {
-    const hd_counts_t *c = &r->c;
+void sw_print_json(FILE *f, const sw_report_t *r) {
+    const sw_counts_t *c = &r->c;
     const dq_hist_t *h = &r->h;
     uint64_t wire = c->udp + c->tcp, miss = c->ok + c->failed + c->abandoned, good = c->ok + c->hit + c->neg_hit;
-    fprintf(f, "{\"tool\":\"dnsherd\",\"clients\":%u,\"forwarders\":%u,\"threads\":%u,\"senders\":%u,\"run_s\":%.6f", r->clients, r->forwarders, r->threads, r->senders, r->run_s);
+    fprintf(f, "{\"tool\":\"dnsswarm\",\"clients\":%u,\"forwarders\":%u,\"threads\":%u,\"senders\":%u,\"run_s\":%.6f", r->clients, r->forwarders, r->threads, r->senders, r->run_s);
     fprintf(f, ",\"amplification\":%.6f,\"amplification_misses\":%.6f,\"success_ratio\":%.6f", ratio(wire, c->lookups), ratio(wire, miss), ratio(good, c->lookups));
     fprintf(f, ",\"queries\":%" PRIu64 ",\"cache_misses\":%" PRIu64, wire, r->forwarders ? miss : 0);
     for (size_t i = 0; i < NFIELDS; i++) fprintf(f, ",\"%s\":%" PRIu64, FIELDS[i].name, value(c, i));
@@ -100,7 +100,7 @@ void hd_print_json(FILE *f, const hd_report_t *r) {
     fprintf(f, "]}\n");
 }
 
-void hd_print_interval(FILE *f, double t, double dt, const dq_livesum_t *now, const dq_livesum_t *last) {
+void sw_print_interval(FILE *f, double t, double dt, const dq_livesum_t *now, const dq_livesum_t *last) {
     dq_hist_t d;   /* the lookups of this interval alone */
     dq_hist_init(&d);
     d.min_ns = 0;
@@ -116,7 +116,7 @@ void hd_print_interval(FILE *f, double t, double dt, const dq_livesum_t *now, co
 }
 
 /* ---------------------------------------------------------------- as a message */
-int hd_result_put(dq_msgb_t *b, const hd_report_t *r) {
+int sw_result_put(dq_msgb_t *b, const sw_report_t *r) {
     char k[32];
     for (size_t i = 0; i < NFIELDS; i++) dq_msgb_u64(b, FIELDS[i].name, value(&r->c, i));
     for (unsigned i = 0; i < r->nserver; i++) {
@@ -143,7 +143,7 @@ static bool msg_u32_max1m(const dq_msg_t *m, const char *k, unsigned *out) {
     return true;
 }
 
-int hd_result_get(const dq_msg_t *m, unsigned nserver, hd_report_t *r, char *err, size_t errlen) {
+int sw_result_get(const dq_msg_t *m, unsigned nserver, sw_report_t *r, char *err, size_t errlen) {
     char k[32];
     uint64_t run_ns, hsum, hmin, hmax;
     memset(r, 0, sizeof *r);
@@ -161,7 +161,7 @@ int hd_result_get(const dq_msg_t *m, unsigned nserver, hd_report_t *r, char *err
          dq_msg_sum(m, "hsum", &hsum) && dq_msg_sum(m, "hmin", &hmin) && dq_msg_sum(m, "hmax", &hmax) && hb;
     if (!ok) { snprintf(err, errlen, "a result field is missing or not a number"); return -1; }
     if (!dq_hist_decode(&r->h, hb)) { snprintf(err, errlen, "bad histogram"); return -1; }
-    const hd_counts_t *c = &r->c;
+    const sw_counts_t *c = &r->c;
     if (c->ok + c->failed + c->abandoned + c->hit + c->neg_hit != c->lookups || r->h.count != c->ok || c->answers > c->udp + c->tcp || r->forwarders > r->clients || hmin > hmax) {
         snprintf(err, errlen, "the counts of a result do not add up");
         return -1;

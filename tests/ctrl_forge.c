@@ -73,7 +73,10 @@ static int source(const char *from) {
   return s;
 }
 
+static bool g_flood;                       /* as fast as it can: what the kernel loses does not matter there */
 static void out(int s, const uint8_t *d, size_t n) {
+  static unsigned n_out;
+  if (!g_flood && ++n_out % 32 == 0) usleep(2000);     /* (the input queue of the loopback interface takes 256, and a loss there has no error) */
   for (int i = 0; i < 1000 && sendto(s, d, n, 0, (struct sockaddr *)&g_to, g_tolen) < 0; i++) {
     if (errno != ENOBUFS) break;           /* (a datagram that is too long, or an ICMP error of an earlier one) */
     usleep(1000);
@@ -310,13 +313,14 @@ int main(int argc, char **argv) {
   }
   signal(SIGPIPE, SIG_IGN);
   const int s = g_sock = source(g_from);
+  g_flood = IS("junk") || IS("tags") || IS("race");
   if (IS("probes")) probes(s);
   else if (IS("lengths_plain")) {          /* A1: nothing but noise */
-    for (int n = 0; n <= 1500; n++) { rnd(d, sizeof(d)); out(s, d, (size_t)n); if (n % 100 == 0) usleep(2000); }
+    for (int n = 0; n <= 1500; n++) { rnd(d, sizeof(d)); out(s, d, (size_t)n); }
     rnd(d, sizeof(d));
     out(s, d, 1);
   } else if (IS("lengths_real")) {         /* B1: the first octets of a real datagram, for a locator that nobody has */
-    for (int n = 0; n <= 1500; n += 3) { rnd(d, sizeof(d)); junk(d, NULL); out(s, d, (size_t)n); if (n % 100 == 0) usleep(2000); }
+    for (int n = 0; n <= 1500; n += 3) { rnd(d, sizeof(d)); junk(d, NULL); out(s, d, (size_t)n); }
   } else if (IS("junk") || IS("tags")) {   /* C4: NUMBER datagrams that differ from real ones in the locator / in the tag only */
     for (int n = 0; n < num; n++) { junk(d, IS("tags") ? g_cl.p.locator : NULL); out(s, d, CTL_DGRAM_MAX); if (n % 50 == 49) usleep(1000); }
   } else if (IS("good") || IS("save")) {   /* a genuine first message, once; nothing confirms the answer */

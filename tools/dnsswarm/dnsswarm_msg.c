@@ -1,5 +1,5 @@
-/* dnsherd: DNS messages as octets (dnsherd_msg.h).  Every offset of an answer is checked: it is untrusted input (tests/fuzz/fuzz_dnsherd_resp.c). */
-#include "dnsherd_msg.h"
+/* dnsswarm: DNS messages as octets (dnsswarm_msg.h).  Every offset of an answer is checked: it is untrusted input (tests/fuzz/fuzz_dnsswarm_resp.c). */
+#include "dnsswarm_msg.h"
 #include "dq_resp.h"
 #include <string.h>
 
@@ -15,11 +15,11 @@ static void wr16(uint8_t *p, unsigned v) { p[0] = (uint8_t)(v >> 8); p[1] = (uin
 static uint32_t ttl_of(const uint8_t *p) { uint32_t t = rd32(p); return t > TTL_MAX ? TTL_MAX : t; }
 static uint8_t lower(uint8_t c) { return c >= 'A' && c <= 'Z' ? (uint8_t)(c + 32) : c; }
 
-void hd_name_lower(uint8_t *out, const uint8_t *in, size_t n) {
+void sw_name_lower(uint8_t *out, const uint8_t *in, size_t n) {
     for (size_t i = 0; i < n; i++) out[i] = lower(in[i]);   /* (a length octet is at most 63, below 'A') */
 }
 
-size_t hd_query_build(uint8_t *out, size_t cap, const hd_query_t *q) {
+size_t sw_query_build(uint8_t *out, size_t cap, const sw_query_t *q) {
     size_t len = 12 + q->nlen + 4 + (q->edns ? 11 + q->optlen : 0);
     if (len > cap || q->nlen == 0) return 0;
     memset(out, 0, 12);
@@ -53,7 +53,7 @@ static size_t rr_fixed(const uint8_t *p, size_t n, size_t off) {
     return t;
 }
 
-int hd_resp_parse(const uint8_t *p, size_t n, hd_resp_t *r) {
+int sw_resp_parse(const uint8_t *p, size_t n, sw_resp_t *r) {
     memset(r, 0, sizeof *r);
     if (n < 12 || !(p[2] & 0x80)) return -1;
     r->id = rd16(p);
@@ -95,7 +95,7 @@ int hd_resp_parse(const uint8_t *p, size_t n, hd_resp_t *r) {
     return 0;
 }
 
-size_t hd_name_read(const uint8_t *p, size_t n, size_t off, uint8_t out[255], size_t *next) {
+size_t sw_name_read(const uint8_t *p, size_t n, size_t off, uint8_t out[255], size_t *next) {
     size_t len = 0, floor = off;   /* a pointer must go to before the part of the name it is in: no loops */
     bool jumped = false;
     for (;;) {
@@ -112,7 +112,7 @@ size_t hd_name_read(const uint8_t *p, size_t n, size_t off, uint8_t out[255], si
         }
         if (c & 0xC0) return 0;
         if ((size_t)c + 1 > n - off || len + c + 1 > 255) return 0;
-        hd_name_lower(out + len, p + off, (size_t)c + 1);
+        sw_name_lower(out + len, p + off, (size_t)c + 1);
         len += (size_t)c + 1;
         off += (size_t)c + 1;
         if (c == 0) {
@@ -122,12 +122,12 @@ size_t hd_name_read(const uint8_t *p, size_t n, size_t off, uint8_t out[255], si
     }
 }
 
-bool hd_resp_is_for(const uint8_t *p, size_t n, const hd_resp_t *r, const uint8_t *name, size_t nlen, uint16_t qtype) {
-    if (r->qd == 0) return r->rcode != 0 && r->rcode != HD_RC_NXDOMAIN;
+bool sw_resp_is_for(const uint8_t *p, size_t n, const sw_resp_t *r, const uint8_t *name, size_t nlen, uint16_t qtype) {
+    if (r->qd == 0) return r->rcode != 0 && r->rcode != SW_RC_NXDOMAIN;
     uint8_t got[255], want[255];
     size_t end = 0;
-    if (r->qd != 1 || nlen > sizeof want || hd_name_read(p, n, 12, got, &end) != nlen || n - end < 4) return false;
-    hd_name_lower(want, name, nlen);
+    if (r->qd != 1 || nlen > sizeof want || sw_name_read(p, n, 12, got, &end) != nlen || n - end < 4) return false;
+    sw_name_lower(want, name, nlen);
     return !memcmp(got, want, nlen) && rd16(p + end) == qtype && rd16(p + end + 2) == 1;
 }
 
@@ -143,13 +143,13 @@ static bool in_zone(const uint8_t *name, size_t nlen, const uint8_t *zone, size_
 
 /* the lower of the TTL and the MINIMUM of the SOA record in the authority section (RFC 2308 5); false = there is none.  The SOA is that of the zone the
  * denied name is in (RFC 2308 2, 5), so one of another class, or whose owner is not above the name (or the name itself), says nothing about it */
-static bool soa_ttl(const uint8_t *p, size_t n, const hd_resp_t *r, const uint8_t *name, size_t nlen, uint32_t *ttl) {
+static bool soa_ttl(const uint8_t *p, size_t n, const sw_resp_t *r, const uint8_t *name, size_t nlen, uint32_t *ttl) {
     size_t off = r->ns_off;
     for (unsigned i = 0; i < r->ns; i++) {
         uint8_t owner[255];
-        size_t t = 0, ol = hd_name_read(p, n, off, owner, &t);
+        size_t t = 0, ol = sw_name_read(p, n, off, owner, &t);
         if (!ol) return false;
-        size_t end = t + 10 + rd16(p + t + 8);   /* (inside the message: hd_resp_parse() looked at every record) */
+        size_t end = t + 10 + rd16(p + t + 8);   /* (inside the message: sw_resp_parse() looked at every record) */
         if (rd16(p + t) == T_SOA && rd16(p + t + 2) == 1 && in_zone(name, nlen, owner, ol)) {
             size_t q = dq_skip_name(p, end, t + 10);
             if (q) q = dq_skip_name(p, end, q);
@@ -163,12 +163,12 @@ static bool soa_ttl(const uint8_t *p, size_t n, const hd_resp_t *r, const uint8_
     return false;
 }
 
-void hd_resp_answer(const uint8_t *p, size_t n, const hd_resp_t *r, const uint8_t *name, size_t nlen, uint16_t qtype, hd_ans_t *a) {
-    a->kind = HD_ANS_NONE;
+void sw_resp_answer(const uint8_t *p, size_t n, const sw_resp_t *r, const uint8_t *name, size_t nlen, uint16_t qtype, sw_ans_t *a) {
+    a->kind = SW_ANS_NONE;
     a->n = 0;
     a->ttl = 0;
     if (r->bad || nlen > 255) return;
-    hd_name_lower(a->name[0], name, nlen);
+    sw_name_lower(a->name[0], name, nlen);
     a->nlen[0] = (uint8_t)nlen;
     if (qtype == T_ANY) return;
     for (;;) {   /* one pass over the answer section per name of the chain: the order of the records does not matter */
@@ -179,7 +179,7 @@ void hd_resp_answer(const uint8_t *p, size_t n, const hd_resp_t *r, const uint8_
         uint8_t owner[255], target[255];
         size_t tlen = 0;
         for (unsigned i = 0; i < r->an; i++) {
-            size_t t = 0, ol = hd_name_read(p, n, off, owner, &t);
+            size_t t = 0, ol = sw_name_read(p, n, off, owner, &t);
             if (!ol) return;
             size_t rl = rd16(p + t + 8);
             uint16_t type = rd16(p + t);
@@ -190,21 +190,21 @@ void hd_resp_answer(const uint8_t *p, size_t n, const hd_resp_t *r, const uint8_
                 if (!data || v < a->ttl) a->ttl = v;
                 data = true;
             } else if (type == T_CNAME && !alias) {
-                tlen = hd_name_read(p, off, t + 10, target, NULL);
+                tlen = sw_name_read(p, off, t + 10, target, NULL);
                 if (!tlen) return;
                 cttl = ttl_of(p + t + 4);
                 alias = true;
             }
         }
-        if (data) { a->kind = HD_ANS_DATA; return; }
+        if (data) { a->kind = SW_ANS_DATA; return; }
         if (!alias) break;
-        if (a->n >= HD_MAXCHAIN) return;   /* too long, or a loop: nothing is kept */
+        if (a->n >= SW_MAXCHAIN) return;   /* too long, or a loop: nothing is kept */
         a->cttl[a->n++] = cttl;
         memcpy(a->name[a->n], target, tlen);
         a->nlen[a->n] = (uint8_t)tlen;
     }
     bool soa = soa_ttl(p, n, r, a->name[a->n], a->nlen[a->n], &a->ttl);
-    if (r->rcode == HD_RC_NXDOMAIN) a->kind = HD_ANS_NXDOMAIN;
-    else if (soa) a->kind = HD_ANS_NODATA;
-    else if (a->n) a->kind = HD_ANS_ALIAS;
+    if (r->rcode == SW_RC_NXDOMAIN) a->kind = SW_ANS_NXDOMAIN;
+    else if (soa) a->kind = SW_ANS_NODATA;
+    else if (a->n) a->kind = SW_ANS_ALIAS;
 }

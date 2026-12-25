@@ -1,5 +1,5 @@
-/* dnsherd: the command line.  Every value is checked: on an agent the options come from the network. */
-#include "dnsherd.h"
+/* dnsswarm: the command line.  Every value is checked: on an agent the options come from the network. */
+#include "dnsswarm.h"
 #include "dns_wire.h"
 #include <inttypes.h>
 #include <stdlib.h>
@@ -31,7 +31,7 @@ static const opt_t OPTS[] = {
 };
 #define NOPTS (sizeof OPTS / sizeof OPTS[0])
 
-void hd_cfg_default(hd_cfg_t *c) {
+void sw_cfg_default(sw_cfg_t *c) {
     memset(c, 0, sizeof *c);
     c->port = 53;
     strcpy(c->qtypes, "A");
@@ -46,7 +46,7 @@ void hd_cfg_default(hd_cfg_t *c) {
     c->reprobe = 30;
     c->edns_hold = 300;
     c->agent_timeout = 60;
-    c->cc = (hd_ccfg_t){ .select = HD_SEL_RTT, .backoff = 2, .tries = 3, .dead_after = 5, .edns = true, .cookies = true, .rd = true, .bufsize = 1232, .edns_timeouts = 2 };
+    c->cc = (sw_ccfg_t){ .select = SW_SEL_RTT, .backoff = 2, .tries = 3, .dead_after = 5, .edns = true, .cookies = true, .rd = true, .bufsize = 1232, .edns_timeouts = 2 };
 }
 
 /* the option at argv[*j] and its value ("--name=V", "--name V", "-xV", "-x V", "@SERVER"); *j moves on to the last word of it.  NULL = error */
@@ -96,7 +96,7 @@ static bool nums(const char *s, double *out, unsigned n, double min, double max)
     return true;
 }
 
-static bool add_list(const char *s, bool (*add)(hd_cfg_t *c, const char *one), hd_cfg_t *c) {
+static bool add_list(const char *s, bool (*add)(sw_cfg_t *c, const char *one), sw_cfg_t *c) {
     char b[4096];
     if (!cpy(b, sizeof b, s)) return false;
     for (char *p = b; p; ) {
@@ -108,15 +108,15 @@ static bool add_list(const char *s, bool (*add)(hd_cfg_t *c, const char *one), h
     return true;
 }
 
-static bool add_server(hd_cfg_t *c, const char *s) {
+static bool add_server(sw_cfg_t *c, const char *s) {
     char h[256];
     int port;
-    return c->nserver < HD_MAXSRV && dq_split_hostport(s, h, sizeof h, &port) && cpy(c->server[c->nserver++], sizeof c->server[0], s);
+    return c->nserver < SW_MAXSRV && dq_split_hostport(s, h, sizeof h, &port) && cpy(c->server[c->nserver++], sizeof c->server[0], s);
 }
 
-static bool add_src(hd_cfg_t *c, const char *s) {
+static bool add_src(sw_cfg_t *c, const char *s) {
     int fam;
-    if (c->nsrc >= HD_MAXSRC || !dq_parse_ip(s, c->src[c->nsrc].ip, &fam)) return false;
+    if (c->nsrc >= SW_MAXSRC || !dq_parse_ip(s, c->src[c->nsrc].ip, &fam)) return false;
     c->src[c->nsrc++].v6 = fam == 2;
     return true;
 }
@@ -128,14 +128,14 @@ static bool uint_in(const char *v, unsigned *out, unsigned min, unsigned max) {
     return true;
 }
 
-static bool set_one(hd_cfg_t *c, int id, const char *v) {
+static bool set_one(sw_cfg_t *c, int id, const char *v) {
     unsigned u;
     double d[3];
     switch (id) {
     case OPT_SERVER: return add_list(v, add_server, c);
     case OPT_PORT: return uint_in(v, &u, 1, 65535) && (c->port = (int)u);
     case OPT_FILE: return cpy(c->file, sizeof c->file, v);
-    case OPT_NAME: return c->nname < HD_MAXNAMEOPT && cpy(c->name[c->nname++], sizeof c->name[0], v);
+    case OPT_NAME: return c->nname < SW_MAXNAMEOPT && cpy(c->name[c->nname++], sizeof c->name[0], v);
     case OPT_QTYPES: return cpy(c->qtypes, sizeof c->qtypes, v);
     case OPT_ZIPF: return dq_parse_dbl(v, &c->zipf, 0, 10);
     case OPT_MISS: return dq_parse_dbl(v, &c->miss, 0, 1);
@@ -170,8 +170,8 @@ static bool set_one(hd_cfg_t *c, int id, const char *v) {
     case OPT_INTERVAL: return dq_parse_dbl(v, &c->interval, 0.1, 86400);
     case OPT_JSON: c->json = true; return true;
     case OPT_SEED: return dns_parse_uint(v, UINT64_MAX, &c->seed);
-    case OPT_THREADS: return uint_in(v, &c->threads, 1, HD_MAXTHREADS);
-    case OPT_OUTST: return uint_in(v, &c->outstanding, 1, HD_SLOTS_MAX * HD_MAXTHREADS);
+    case OPT_THREADS: return uint_in(v, &c->threads, 1, SW_MAXTHREADS);
+    case OPT_OUTST: return uint_in(v, &c->outstanding, 1, SW_SLOTS_MAX * SW_MAXTHREADS);
     case OPT_BINDADDR: return add_src(c, v);
     case OPT_BINDADDRS: return add_list(v, add_src, c);
     case OPT_BINDIFACE: return cpy(c->iface, sizeof c->iface, v);
@@ -188,7 +188,7 @@ static bool set_one(hd_cfg_t *c, int id, const char *v) {
     }
 }
 
-int hd_parse_args(hd_cfg_t *c, int argc, char **argv, char *err, size_t errlen) {
+int sw_parse_args(sw_cfg_t *c, int argc, char **argv, char *err, size_t errlen) {
     for (int j = 0; j < argc; j++) {
         const char *v;
         const opt_t *o = opt_next(argc, argv, &j, &v, err, errlen);
@@ -199,7 +199,7 @@ int hd_parse_args(hd_cfg_t *c, int argc, char **argv, char *err, size_t errlen) 
     return 0;
 }
 
-static int check_agent(const hd_cfg_t *c, char *err, size_t errlen) {
+static int check_agent(const sw_cfg_t *c, char *err, size_t errlen) {
     char h[256];
     int port;
     if (c->agent[0]) {
@@ -237,14 +237,14 @@ static int check_agent(const hd_cfg_t *c, char *err, size_t errlen) {
 
 static uint64_t ns_of(double s) { return (uint64_t)(s * 1e9); }
 
-int hd_cfg_check(hd_cfg_t *c, char *err, size_t errlen) {
+int sw_cfg_check(sw_cfg_t *c, char *err, size_t errlen) {
     if (check_agent(c, err, errlen) < 0) return -1;
     if (c->pfx.on && (c->nsrc || c->iface[0])) { snprintf(err, errlen, "-b ADDR/LEN cannot be combined with --bind-addr, --bind-addrs or --bind-iface"); return -1; }
     if (c->pfx.on && !c->allow_any_source && !dq_prefix_reserved(&c->pfx) && (c->pfx.v6 || c->pfx.base[0] != 127 || c->pfx.len < 8)) {
         snprintf(err, errlen, "-b: only ranges for tests are taken (198.18.0.0/15, 240.0.0.0/4, 127.0.0.0/8, 2001:db8::/32); --allow-any-source if the range is yours");
         return -1;
     }
-    if (c->iface[0] && hd_src_iface(c, err, errlen) < 0) return -1;
+    if (c->iface[0] && sw_src_iface(c, err, errlen) < 0) return -1;
     c->iface[0] = '\0';   /* (its addresses are in src now: a second check does not add them again) */
     if (c->agent[0]) return 0;
     if (!c->nserver) { snprintf(err, errlen, "no server: name the server to test with -s (there is no default)"); return -1; }
@@ -262,7 +262,7 @@ int hd_cfg_check(hd_cfg_t *c, char *err, size_t errlen) {
     return 0;
 }
 
-int hd_agent_check_tokens(int argc, char **argv, char *err, size_t errlen) {
+int sw_agent_check_tokens(int argc, char **argv, char *err, size_t errlen) {
     for (int j = 0; j < argc; j++) {
         const char *v;
         const opt_t *o = opt_next(argc, argv, &j, &v, err, errlen);
@@ -272,7 +272,7 @@ int hd_agent_check_tokens(int argc, char **argv, char *err, size_t errlen) {
     return 0;
 }
 
-int hd_ctl_args(const hd_cfg_t *c, int argc, char **argv, unsigned k, unsigned i, dq_args_t *a, char *err, size_t errlen) {
+int sw_ctl_args(const sw_cfg_t *c, int argc, char **argv, unsigned k, unsigned i, dq_args_t *a, char *err, size_t errlen) {
     char b[1100];
     a->n = 0;
     for (int j = 0; j < argc; j++) {

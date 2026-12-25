@@ -1,17 +1,17 @@
-/* dnsherd: its agent and its controller (docs/dnsherd.md "SEVERAL SENDERS"); the protocol is tools/common/dq_agent.c.  The options an agent takes from a
+/* dnsswarm: its agent and its controller (docs/dnsswarm.md "SEVERAL SENDERS"); the protocol is tools/common/dq_agent.c.  The options an agent takes from a
  * controller are the load; its source addresses and its threads are its own, so a controller cannot make it send from an address its operator did not name. */
-#include "dnsherd.h"
+#include "dnsswarm.h"
 #include <stdlib.h>
 #include <string.h>
 
-#define TOOL "dnsherd"
-#define TAG  "dnsherd-agent-v1"
+#define TOOL "dnsswarm"
+#define TAG  "dnsswarm-agent-v1"
 
-typedef struct { const hd_cfg_t *host; hd_run_fn run; } agent_app_t;
+typedef struct { const sw_cfg_t *host; sw_run_fn run; } agent_app_t;
 
 /* the configuration a run of an agent starts from: the defaults, and what its operator said of this host (the HOST options, and -S for its own lines) */
-static void host_cfg(hd_cfg_t *c, const hd_cfg_t *host) {
-    hd_cfg_default(c);
+static void host_cfg(sw_cfg_t *c, const sw_cfg_t *host) {
+    sw_cfg_default(c);
     c->threads = host->threads;
     c->outstanding = host->outstanding;
     memcpy(c->src, host->src, sizeof c->src);   /* (the addresses of --bind-iface are in it) */
@@ -25,13 +25,13 @@ static int agent_one(void *app, char **toks, int nt, dq_sock_t ctl, const dq_run
     const agent_app_t *a = app;
     (void)ctl;
     int rc = -1;
-    hd_cfg_t *c = malloc(sizeof *c);
-    hd_report_t *rep = malloc(sizeof *rep);
+    sw_cfg_t *c = malloc(sizeof *c);
+    sw_report_t *rep = malloc(sizeof *rep);
     if (!c || !rep) { snprintf(err, errlen, "out of memory"); goto out; }
     host_cfg(c, a->host);
-    if (hd_agent_check_tokens(nt, toks, err, errlen) < 0 || hd_parse_args(c, nt, toks, err, errlen) < 0 || hd_cfg_check(c, err, errlen) < 0) goto out;
+    if (sw_agent_check_tokens(nt, toks, err, errlen) < 0 || sw_parse_args(c, nt, toks, err, errlen) < 0 || sw_cfg_check(c, err, errlen) < 0) goto out;
     if (a->run(c, hk, rep, err, errlen) < 0) goto out;
-    hd_result_put(res, rep);
+    sw_result_put(res, rep);
     rc = 0;
 out:
     free(c);
@@ -39,32 +39,32 @@ out:
     return rc;
 }
 
-int hd_agent_serve(const hd_cfg_t *c, hd_run_fn run, const atomic_bool *quit, atomic_bool *stop) {
+int sw_agent_serve(const sw_cfg_t *c, sw_run_fn run, const atomic_bool *quit, atomic_bool *stop) {
     agent_app_t a = { c, run };
     dq_srv_t v = { .tool = TOOL, .tag = TAG, .say_tool = true, .addr = c->agent, .keyfile = c->agent_key, .timeout = c->agent_timeout, .run = agent_one, .app = &a };
     return dq_srv_loop(&v, quit, stop);
 }
 
 typedef struct {
-    const hd_cfg_t *c;
+    const sw_cfg_t *c;
     int argc;
     char **argv;
     unsigned k, first;     /* the senders, and the number of the first agent among them */
-    hd_report_t *rep;      /* by agent, then the local one and the sum */
+    sw_report_t *rep;      /* by agent, then the local one and the sum */
 } ctl_app_t;
 
 static int app_args(void *app, unsigned i, dq_args_t *a, char *err, size_t errlen) {
     const ctl_app_t *p = app;
-    return hd_ctl_args(p->c, p->argc, p->argv, p->k, p->first + i, a, err, errlen);
+    return sw_ctl_args(p->c, p->argc, p->argv, p->k, p->first + i, a, err, errlen);
 }
 
 static int app_result(void *app, unsigned i, const dq_msg_t *m, char *err, size_t errlen) {
     const ctl_app_t *p = app;
-    return hd_result_get(m, p->c->nserver, &p->rep[i], err, errlen);
+    return sw_result_get(m, p->c->nserver, &p->rep[i], err, errlen);
 }
 
 /* no load from this host: only the interval lines, until every agent sent its result */
-static void watch(dq_ctl_t *x, const hd_cfg_t *c, FILE *st) {
+static void watch(dq_ctl_t *x, const sw_cfg_t *c, FILE *st) {
     static dq_hist_t h[2];
     dq_livesum_t last = { .hist = &h[1] };
     dq_hist_init(&h[1]);
@@ -75,7 +75,7 @@ static void watch(dq_ctl_t *x, const hd_cfg_t *c, FILE *st) {
         dq_ctl_tick(x, &s);
         uint64_t now = dq_now_ns();
         if (c->interval > 0 && now >= next) {
-            hd_print_interval(st, (double)(now - t0) / 1e9, (double)(now - tl) / 1e9, &s, &last);
+            sw_print_interval(st, (double)(now - t0) / 1e9, (double)(now - tl) / 1e9, &s, &last);
             h[1] = h[0];
             last = s;
             last.hist = &h[1];
@@ -86,28 +86,28 @@ static void watch(dq_ctl_t *x, const hd_cfg_t *c, FILE *st) {
     }
 }
 
-int hd_controller(const hd_cfg_t *c, int argc, char **argv, hd_run_fn run, atomic_bool *stop, FILE *st) {
+int sw_controller(const sw_cfg_t *c, int argc, char **argv, sw_run_fn run, atomic_bool *stop, FILE *st) {
     char err[300];
     int rc = 2;
     ctl_app_t app = { .c = c, .argc = argc, .argv = argv };
     dq_ctl_t x = { .tool = TOOL, .tag = TAG, .say_tool = true, .timeout = c->agent_timeout, .args = app_args, .result = app_result, .app = &app, .stop = stop };
-    hd_cfg_t *lc = malloc(sizeof *lc);
+    sw_cfg_t *lc = malloc(sizeof *lc);
     app.rep = calloc(DQ_MAXAGENTS + 2, sizeof *app.rep);
     if (!lc || !app.rep || dq_ctl_init(&x, c->agents) < 0) { fprintf(stderr, TOOL ": out of memory\n"); free(lc); free(app.rep); return 2; }
-    hd_report_t *local = &app.rep[DQ_MAXAGENTS], *sum = local + 1;
+    sw_report_t *local = &app.rep[DQ_MAXAGENTS], *sum = local + 1;
     app.first = c->no_local ? 0 : 1;
     app.k = x.n + app.first;
     *lc = *c;
     if (app.first) {   /* this host's share, by the same rule as the agents' */
         dq_args_t a;
-        int bad = hd_ctl_args(c, argc, argv, app.k, 0, &a, err, sizeof err);
+        int bad = sw_ctl_args(c, argc, argv, app.k, 0, &a, err, sizeof err);
         if (bad == 0) {
             lc->nserver = lc->nname = 0;   /* (they are lists: the options add to them) */
-            bad = hd_parse_args(lc, a.n, a.t, err, sizeof err);
+            bad = sw_parse_args(lc, a.n, a.t, err, sizeof err);
             dq_args_free(&a);
         }
         lc->agents[0] = lc->agent_key[0] = '\0';
-        if (bad < 0 || hd_cfg_check(lc, err, sizeof err) < 0) { fprintf(stderr, TOOL ": %s\n", err); goto done; }
+        if (bad < 0 || sw_cfg_check(lc, err, sizeof err) < 0) { fprintf(stderr, TOOL ": %s\n", err); goto done; }
     }
     if (dq_ctl_start(&x, c->agent_key) < 0) goto done;
     if (app.first) {
@@ -125,14 +125,14 @@ int hd_controller(const hd_cfg_t *c, int argc, char **argv, hd_run_fn run, atomi
     dq_hist_init(&sum->h);
     if (app.first) *sum = *local;
     for (unsigned i = 0; i < x.n; i++) {
-        hd_report_merge(sum, &app.rep[i]);
+        sw_report_merge(sum, &app.rep[i]);
         fprintf(st, "[Agent %s] %llu lookups, %llu failed, %llu queries\n", x.ag[i].name, (unsigned long long)app.rep[i].c.lookups, (unsigned long long)app.rep[i].c.failed,
                 (unsigned long long)(app.rep[i].c.udp + app.rep[i].c.tcp));
     }
     fflush(st);
     sum->nserver = c->nserver;
     memcpy(sum->server, c->server, sizeof sum->server);
-    rc = hd_finish(c, sum);
+    rc = sw_finish(c, sum);
     goto done;
 abort_all:
     atomic_store(stop, true);

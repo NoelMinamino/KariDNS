@@ -17,12 +17,12 @@ SPID=""
 trap '[ -z "$SPID" ] || kill "$SPID" 2>/dev/null; rm -rf "$LOGDIR" 2>/dev/null || true' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 trap 'exit 129' HUP
 
-build() { # make target...: the sources of dnsqps and dnsherd are rebuilt, and a warning in them is a failure
-    rm -f tools/dnsqps/dnsqps*.o tools/dnsherd/dnsherd*.o tools/common/dq_*.o tests/test_dnsqps*.o tests/test_dnsherd*.o test_dq_plat test_dq_plat.exe
+build() { # make target...: the sources of dnsqps and dnsswarm are rebuilt, and a warning in them is a failure
+    rm -f tools/dnsqps/dnsqps*.o tools/dnsswarm/dnsswarm*.o tools/common/dq_*.o tests/test_dnsqps*.o tests/test_dnsswarm*.o test_dq_plat test_dq_plat.exe
     make "$@" > "$LOG" 2>&1 || { cat "$LOG"; echo "FAIL: make $*"; exit 1; }
     cat "$LOG"
-    if grep -E '(dnsqps|dnsherd|dq_|dns_tls_mock)[a-z_]*\.c:[0-9]+(:[0-9]+)?: (warning|error)' "$LOG"; then
-        echo "FAIL: make $*: warnings in the dnsqps or dnsherd sources (above)"
+    if grep -E '(dnsqps|dnsswarm|dq_|dns_tls_mock)[a-z_]*\.c:[0-9]+(:[0-9]+)?: (warning|error)' "$LOG"; then
+        echo "FAIL: make $*: warnings in the dnsqps or dnsswarm sources (above)"
         exit 1
     fi
 }
@@ -84,20 +84,20 @@ EOF
     echo "ok: TLS handshakes with openssl s_server: verified, another CA, another name"
 }
 
-build dnsherd
-if [ "$UNIT" = "1" ]; then   # (Windows builds dnsherd and asks its version; its test needs signals and a perl server)
-    # the loop on poll() (tools/dnsherd/dnsherd_loop.c), which no platform of this step has as its own: built and tested here, then built again without it
-    rm -f test_dnsherd
-    (CFLAGS="${CFLAGS:-} -DHD_LOOP_POLL"; export CFLAGS; build test_dnsherd) || exit 1
-    ./test_dnsherd || { echo "FAIL: test_dnsherd with -DHD_LOOP_POLL"; exit 1; }
-    rm -f test_dnsherd
-    build test_dnsherd
-    ./test_dnsherd || { echo "FAIL: test_dnsherd"; exit 1; }
-    build test_dnsherd-asan
-    ASAN_OPTIONS="detect_leaks=0:abort_on_error=0" UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" ./test_dnsherd-asan || { echo "FAIL: test_dnsherd-asan"; exit 1; }
-    sh tests/run_dnsherd_test.sh || exit 1
+build dnsswarm
+if [ "$UNIT" = "1" ]; then   # (Windows builds dnsswarm and asks its version; its test needs signals and a perl server)
+    # the loop on poll() (tools/dnsswarm/dnsswarm_loop.c), which no platform of this step has as its own: built and tested here, then built again without it
+    rm -f test_dnsswarm
+    (CFLAGS="${CFLAGS:-} -DSW_LOOP_POLL"; export CFLAGS; build test_dnsswarm) || exit 1
+    ./test_dnsswarm || { echo "FAIL: test_dnsswarm with -DSW_LOOP_POLL"; exit 1; }
+    rm -f test_dnsswarm
+    build test_dnsswarm
+    ./test_dnsswarm || { echo "FAIL: test_dnsswarm"; exit 1; }
+    build test_dnsswarm-asan
+    ASAN_OPTIONS="detect_leaks=0:abort_on_error=0" UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" ./test_dnsswarm-asan || { echo "FAIL: test_dnsswarm-asan"; exit 1; }
+    sh tests/run_dnsswarm_test.sh || exit 1
 fi
-if [ -x ./dnsherd.exe ]; then ./dnsherd.exe --version; else ./dnsherd --version; fi || { echo "FAIL: dnsherd --version"; exit 1; }
+if [ -x ./dnsswarm.exe ]; then ./dnsswarm.exe --version; else ./dnsswarm --version; fi || { echo "FAIL: dnsswarm --version"; exit 1; }
 [ -x ./dnsqps.exe ] && export DNSQPS=./dnsqps.exe
 sh tests/run_dnsqps_test.sh || exit 1
 [ "$UNIT" = "1" ] || tls_smoke || exit 1

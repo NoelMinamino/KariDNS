@@ -4,7 +4,7 @@
 /*
  * dns_cookie_wire.h - the COOKIE option of DNS Cookies (RFC 7873 section 4) as a client writes and checks it.  Octets only: no state, no
  * allocation, no I/O.  Used by the queries the server sends upstream (src/server/query/dns_cookie_client.c, which has the state per server
- * address) and by tools/dnsherd.  The server side (the cookies this server hands to its own clients, their secret and their check, RFC 9018)
+ * address) and by tools/dnsswarm.  The server side (the cookies this server hands to its own clients, their secret and their check, RFC 9018)
  * is not here: src/server/query/dns_edns_ecs.c.
  */
 

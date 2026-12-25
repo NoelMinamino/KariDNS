@@ -1,13 +1,13 @@
-.TH DNSHERD 1 "2026-12-23" "KariDNS" "KariDNS Manual"
-.\" Generated from docs/dnsherd.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
+.TH DNSSWARM 1 "2026-12-26" "KariDNS" "KariDNS Manual"
+.\" Generated from docs/dnsswarm.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
-dnsherd \- many DNS clients that behave as real ones do
+dnsswarm \- a swarm of DNS clients that behave as real ones do
 .SH SYNOPSIS
 .RS 2
 .nf
-dnsherd \-s SERVER[:PORT][,...] {\-d FILE | \-n NAME} [options]
-dnsherd \-\-agent ADDR:PORT [\-\-agent\-key FILE | \-\-agent\-no\-key] [source options] [\-T N]
-dnsherd \-\-agents HOST:PORT[,...] [\-\-no\-local] \-s SERVER ... [options]
+dnsswarm \-s SERVER[:PORT][,...] {\-d FILE | \-n NAME} [options]
+dnsswarm \-\-agent ADDR:PORT [\-\-agent\-key FILE | \-\-agent\-no\-key] [source options] [\-T N]
+dnsswarm \-\-agents HOST:PORT[,...] [\-\-no\-local] \-s SERVER ... [options]
 .fi
 .RE
 .PP
@@ -15,20 +15,20 @@ Examples:
 .PP
 .RS 2
 .nf
-dnsherd \-s 192.0.2.53 \-n www.example.test \-c 50 \-Q 200 \-l 5                          # 50 stubs, 200 lookups a second for one name
-dnsherd \-s 192.0.2.53,192.0.2.54 \-d names.txt \-q A:70,AAAA:30 \-\-do 0.3 \-l 5 \-\-json   # two servers, names from a file, JSON report
-dnsherd \-s 192.0.2.53 \-d names.txt \-\-forwarders 0.4 \-\-miss 0.05 \-Q 500 \-l 5 \-S 1     # 40 % of the clients have a cache; a line every second
-dnsherd \-s 192.0.2.53 \-d names.txt \-Q 100 \-\-flash 2:1:10 \-l 5                        # a flash crowd for the first name in the third second
-dnsherd \-s 192.0.2.53 \-n www.example.test \-Q 0 \-\-sync 2 \-c 200 \-l 5                  # every client at once, every two seconds
+dnsswarm \-s 192.0.2.53 \-n www.example.test \-c 50 \-Q 200 \-l 5                          # 50 stubs, 200 lookups a second for one name
+dnsswarm \-s 192.0.2.53,192.0.2.54 \-d names.txt \-q A:70,AAAA:30 \-\-do 0.3 \-l 5 \-\-json   # two servers, names from a file, JSON report
+dnsswarm \-s 192.0.2.53 \-d names.txt \-\-forwarders 0.4 \-\-miss 0.05 \-Q 500 \-l 5 \-S 1     # 40 % of the clients have a cache; a line every second
+dnsswarm \-s 192.0.2.53 \-d names.txt \-Q 100 \-\-flash 2:1:10 \-l 5                        # a flash crowd for the first name in the third second
+dnsswarm \-s 192.0.2.53 \-n www.example.test \-Q 0 \-\-sync 2 \-c 200 \-l 5                  # every client at once, every two seconds
 .fi
 .RE
 .SH DESCRIPTION
-\fBdnsherd\fR simulates a population of DNS clients: stub resolvers and
+\fBdnsswarm\fR simulates a population of DNS clients: stub resolvers and
 forwarders that wait, retry, move to another server, fall back from EDNS and
 from UDP to TCP, answer from a cache and remember a server's cookie. A load
 generator such as \fBdnsqps\fR sends one query for each query it wants to send;
 a real client that gets no answer, or a truncated one, sends more. The headline
-of a \fBdnsherd\fR report is therefore the \fBamplification factor\fR: the
+of a \fBdnsswarm\fR report is therefore the \fBamplification factor\fR: the
 queries on the wire for each lookup a user wanted. It is near 1 while the
 servers answer, and it shows how much worse the clients make it when they do
 not.
@@ -38,21 +38,21 @@ or a full link does to the servers \fIwith the clients' reaction to it\fR. For
 the highest rate a server can answer, use \fBdnsqps\fR.
 .PP
 .RS 4
-\fBTest your own servers only.\fR \fBdnsherd\fR sends real load. Point it at
+\fBTest your own servers only.\fR \fBdnsswarm\fR sends real load. Point it at
 servers that you run, or whose operator gave you permission, over networks where
 the load does no harm. Do not send it to public resolvers or to the servers of
 others. The addresses and names below are the documentation ones (RFC 5737, RFC
 3849, RFC 6761): put your own in their place.
 .RE
 .PP
-\fBdnsherd\fR does not recurse: a client asks the servers it was given and takes
-their answers as they are. It runs on FreeBSD, Linux, macOS and Windows, over
-UDP and TCP sockets; it needs no root except for \fB\-b\fR on FreeBSD.
+\fBdnsswarm\fR does not recurse: a client asks the servers it was given and
+takes their answers as they are. It runs on FreeBSD, Linux, macOS and Windows,
+over UDP and TCP sockets; it needs no root except for \fB\-b\fR on FreeBSD.
 .SH BUILDING
-\fBmake dnsherd\fR (also part of \fBmake all\fR). \fBdnsherd \-\-version\fR
+\fBmake dnsswarm\fR (also part of \fBmake all\fR). \fBdnsswarm \-\-version\fR
 names the version and the event loop of the build: \fBkqueue\fR (FreeBSD,
 macOS), \fBepoll\fR (Linux) or \fBpoll\fR (\fBWSAPoll\fR on Windows). On Windows
-it is built as \fBdnsherd.exe\fR with MSYS2 (MinGW-w64 UCRT64), and the Windows
+it is built as \fBdnsswarm.exe\fR with MSYS2 (MinGW-w64 UCRT64), and the Windows
 zip of the releases holds it. There every wait looks at all the sockets, so use
 a \fB\-\-max\-outstanding\fR of a few thousand per thread and more threads
 (\fB\-T\fR).
@@ -186,7 +186,7 @@ test of these needs more than one.
 .PP
 \fBInterface aliases (the usual way).\fR Give the host more addresses and name
 them; the clients are spread over them. This works for UDP and TCP, IPv4 and
-IPv6, without root for \fBdnsherd\fR itself.
+IPv6, without root for \fBdnsswarm\fR itself.
 .PP
 .TS
 lb lbw(51)
@@ -215,10 +215,10 @@ each client takes an address of the range, whether or not the host has it
 which does not; macOS and Windows have no such option, and \fB\-b\fR is an error
 there). The option only \fIsends\fR from these addresses. \fBThe answers must be
 brought back to the host and to the socket, and that is the operator's work\fR:
-\fBdnsherd\fR changes no route, firewall rule or sysctl.
+\fBdnsswarm\fR changes no route, firewall rule or sysctl.
 .IP \(bu 2
 The server (or its router) needs a route for the range to the host that runs
-\fBdnsherd\fR.
+\fBdnsswarm\fR.
 .IP \(bu 2
 Linux: the range must be local, for example \fBip route add local 198.18.0.0/16
 dev lo\fR.
@@ -258,7 +258,7 @@ that ran out.
 .SH OUTPUT
 .RS 2
 .nf
-dnsherd: 50 clients (30 stubs, 20 forwarders), 1 threads
+dnsswarm: 50 clients (30 stubs, 20 forwarders), 1 threads
 \&
   Amplification:          0.803 queries per lookup (803 queries, 1000 lookups)
     without cache hits:   1.250
@@ -295,8 +295,8 @@ each other sending host, then the controller:
 .PP
 .RS 2
 .nf
-dnsherd \-\-agent 198.51.100.11:5301 \-\-agent\-key /etc/dnsherd.key \-\-bind\-iface em1 \-T 4
-dnsherd \-\-agents 198.51.100.11:5301,198.51.100.12:5301 \-\-agent\-key dnsherd.key \-s 192.0.2.53 \-d names.txt \-c 10000 \-Q 20000 \-l 60 \-S 5
+dnsswarm \-\-agent 198.51.100.11:5301 \-\-agent\-key /etc/dnsswarm.key \-\-bind\-iface em1 \-T 4
+dnsswarm \-\-agents 198.51.100.11:5301,198.51.100.12:5301 \-\-agent\-key dnsswarm.key \-s 192.0.2.53 \-d names.txt \-c 10000 \-Q 20000 \-l 60 \-S 5
 .fi
 .RE
 .PP
@@ -319,18 +319,18 @@ loopback therefore needs \fB\-\-agent\-key FILE\fR (a shared secret of at least
 16 characters; every message is authenticated with HMAC-SHA256, nothing is
 encrypted) or, on a closed network,
 \fB\-\-agent\-no\-key\fR. \fB\-\-agent\-timeout SEC\fR (60) bounds the wait for
-the other side. The agents of \fBdnsqps\fR and of \fBdnsherd\fR do not work with
-each other's controllers.
+the other side. The agents of \fBdnsqps\fR and of \fBdnsswarm\fR do not work
+with each other's controllers.
 .SH WHAT IT DOES NOT DO
 No recursion, no DNSSEC validation, no DNS over TLS, HTTPS or QUIC, no
 connection reuse over TCP (each TCP query has its own connection), and no
 kernel-bypass path. A client's behaviour is a model with common defaults, not a
 copy of one implementation: set the timers to those of the clients you have.
 .SH TESTS
-\fBtests/test_dnsherd.c\fR tests the client, the cache and the arrivals on a
-virtual clock; \fBtests/run_dnsherd_test.sh\fR runs the program against scripted
-servers; \fBtests/fuzz/fuzz_dnsherd_resp.c\fR feeds the answers,
-\fBfuzz_dnsherd_msg.c\fR the messages between agent and controller,
-\fBfuzz_dnsherd_args.c\fR the command line and the names file.
+\fBtests/test_dnsswarm.c\fR tests the client, the cache and the arrivals on a
+virtual clock; \fBtests/run_dnsswarm_test.sh\fR runs the program against
+scripted servers; \fBtests/fuzz/fuzz_dnsswarm_resp.c\fR feeds the answers,
+\fBfuzz_dnsswarm_msg.c\fR the messages between agent and controller,
+\fBfuzz_dnsswarm_args.c\fR the command line and the names file.
 .SH SEE ALSO
 \fBdnsqps(1)\fR, \fBdag(1)\fR

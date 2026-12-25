@@ -9,7 +9,7 @@
  *   dnsqps_tls.c    the TLS client of DNS over TLS (RFC 7858), under those connections (dnsqps_tls.h)
  *   dnsqps_xdp.c    AF_XDP (Linux, libxdp)        dnsqps_netmap.c  netmap (FreeBSD)
  *   dnsqps_agent.c  the options and the result an agent and a controller exchange
- * Shared with dnsherd, in tools/common/: dq_plat (clock, threads, sockets), dq_text (text parsers), dq_resp (the parser of an answer, untrusted input), dq_hist (the
+ * Shared with dnsswarm, in tools/common/: dq_plat (clock, threads, sockets), dq_text (text parsers), dq_resp (the parser of an answer, untrusted input), dq_hist (the
  * latency histogram), dq_tcp_rx (the TCP framing), dq_agent (the agent and controller protocol)
  * Everything here is written for this tool on top of dns_utils (type and rcode names); no code of dnsperf or resperf. */
 #ifndef DNSQPS_H

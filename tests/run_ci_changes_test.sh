@@ -1,7 +1,7 @@
 #!/bin/sh
 # run_ci_changes_test.sh - when the macOS job of .github/workflows/ci.yml may be left out.
 #   1. .github/scripts/ci_changes.sh: "not needed" only when every changed path is on its list; an unknown path, the workflows, the
-#      Makefile, tests/lib_proc.sh, tests/run_all_suite.sh, a quoted name and an empty list need it; "shared" for dag / dnsqps / dnsherd;
+#      Makefile, tests/lib_proc.sh, tests/run_all_suite.sh, a quoted name and an empty list need it; "shared" for dag / dnsqps / dnsswarm;
 #   2. .github/scripts/ci_mac_night.sh with a fake gh: "done" only when a scheduled run has a macOS 15 job that passed; a failure, no
 #      runner, no run, an API error: "run" (the fake gh gives the number the filter counts; that the filter asks for "success" alone
 #      is checked on the text).
@@ -30,7 +30,7 @@ expect false false tests/db/pg_lib.sh tests/run_db_cache_test.sh tests/run_signe
 expect true true src/lib/dns_wire.c
 expect true true tools/dag.c
 expect true true tools/dnsqps/dnsqps.c
-expect true true tools/dnsherd/dnsherd_loop.c
+expect true true tools/dnsswarm/dnsswarm_loop.c
 expect true true Makefile
 expect true true configure
 expect true false src/server/core/dns_server_core.c
@@ -40,8 +40,8 @@ expect true false .github/workflows/freebsd.yml
 expect true false .github/scripts/ci_changes.sh
 expect true false tests/lib_proc.sh
 expect true false tests/run_all_suite.sh
-expect true false docs/dnsherd.md
-expect true false tests/run_dnsherd_test.sh
+expect true false docs/dnsswarm.md
+expect true false tests/run_dnsswarm_test.sh
 expect true true VERSION
 expect true true tools/cc_deps.sh
 expect true false a_new_directory/file

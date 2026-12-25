@@ -1,5 +1,5 @@
-/* dnsherd: the names and the arrivals (dnsherd_load.h) */
-#include "dnsherd_load.h"
+/* dnsswarm: the names and the arrivals (dnsswarm_load.h) */
+#include "dnsswarm_load.h"
 #include "dns_utils.h"
 #include <math.h>
 #include <stdio.h>
@@ -10,7 +10,7 @@
 #define FILE_MAX_BYTES (512u << 20)
 
 /* ---------------------------------------------------------------- names */
-int hd_names_add(hd_names_t *t, const char *name, const char *type, char *err, size_t errlen) {
+int sw_names_add(sw_names_t *t, const char *name, const char *type, char *err, size_t errlen) {
     uint8_t w[255];
     size_t n = dq_name_to_wire(name, w, sizeof w);
     if (!n) { snprintf(err, errlen, "bad name '%.80s'", name); return -1; }
@@ -26,13 +26,13 @@ int hd_names_add(hd_names_t *t, const char *name, const char *type, char *err, s
     }
     if (t->count == t->ncap) {
         size_t c = t->ncap ? t->ncap * 2 : 64;
-        hd_name_t *e = realloc(t->n, c * sizeof *e);
+        sw_name_t *e = realloc(t->n, c * sizeof *e);
         if (!e) goto nomem;
         t->n = e;
         t->ncap = c;
     }
     memcpy(t->buf + t->len, w, n);
-    t->n[t->count++] = (hd_name_t){ .off = (uint32_t)t->len, .qtype = qt, .nlen = (uint8_t)n };
+    t->n[t->count++] = (sw_name_t){ .off = (uint32_t)t->len, .qtype = qt, .nlen = (uint8_t)n };
     t->len += n;
     return 0;
 nomem:
@@ -40,7 +40,7 @@ nomem:
     return -1;
 }
 
-int hd_names_text(hd_names_t *t, const char *s, size_t len, char *err, size_t errlen) {
+int sw_names_text(sw_names_t *t, const char *s, size_t len, char *err, size_t errlen) {
     unsigned line = 0;
     for (size_t i = 0; i < len; ) {
         char b[1100], why[160];
@@ -56,12 +56,12 @@ int hd_names_text(hd_names_t *t, const char *s, size_t len, char *err, size_t er
         if (!*name || *name == '#' || *name == ';') continue;
         char *type = name + strcspn(name, ws);
         if (*type) { *type++ = '\0'; type += strspn(type, ws); type[strcspn(type, ws)] = '\0'; }
-        if (hd_names_add(t, name, *type ? type : NULL, why, sizeof why) < 0) { snprintf(err, errlen, "line %u: %s", line, why); return -1; }
+        if (sw_names_add(t, name, *type ? type : NULL, why, sizeof why) < 0) { snprintf(err, errlen, "line %u: %s", line, why); return -1; }
     }
     return 0;
 }
 
-int hd_names_file(hd_names_t *t, const char *path, char *err, size_t errlen) {
+int sw_names_file(sw_names_t *t, const char *path, char *err, size_t errlen) {
     FILE *f = fopen(path, "rb");
     if (!f) { snprintf(err, errlen, "cannot read %.200s", path); return -1; }
     char *b = NULL, why[200];
@@ -78,7 +78,7 @@ int hd_names_file(hd_names_t *t, const char *path, char *err, size_t errlen) {
         n += r;
     } while (r);
     if (ferror(f)) { snprintf(err, errlen, "cannot read %.200s", path); goto out; }
-    if (hd_names_text(t, b, n, why, sizeof why) < 0) { snprintf(err, errlen, "%.150s: %s", path, why); goto out; }
+    if (sw_names_text(t, b, n, why, sizeof why) < 0) { snprintf(err, errlen, "%.150s: %s", path, why); goto out; }
     rc = 0;
 out:
     free(b);
@@ -86,7 +86,7 @@ out:
     return rc;
 }
 
-int hd_names_ready(hd_names_t *t, double zipf, const char *qtypes, double miss, char *err, size_t errlen) {
+int sw_names_ready(sw_names_t *t, double zipf, const char *qtypes, double miss, char *err, size_t errlen) {
     if (!t->count) { snprintf(err, errlen, "no names to ask for"); return -1; }
     int n = dq_parse_qtypes(qtypes, t->types, t->weights, err, errlen);
     if (n < 0) return -1;
@@ -101,7 +101,7 @@ int hd_names_ready(hd_names_t *t, double zipf, const char *qtypes, double miss, 
     return 0;
 }
 
-void hd_names_free(hd_names_t *t) {
+void sw_names_free(sw_names_t *t) {
     free(t->buf);
     free(t->n);
     free(t->cum);
@@ -110,7 +110,7 @@ void hd_names_free(hd_names_t *t) {
 
 static double unit(uint64_t *rng) { return (double)(dq_rng_next(rng) >> 11) / 9007199254740992.0; }   /* [0, 1) */
 
-size_t hd_names_draw(const hd_names_t *t, uint64_t *rng, bool hottest, uint8_t *out, uint16_t *qtype) {
+size_t sw_names_draw(const sw_names_t *t, uint64_t *rng, bool hottest, uint8_t *out, uint16_t *qtype) {
     size_t lo = 0, hi = t->count - 1;
     if (!hottest) {
         double x = unit(rng) * t->cum[hi];
@@ -119,7 +119,7 @@ size_t hd_names_draw(const hd_names_t *t, uint64_t *rng, bool hottest, uint8_t *
             if (t->cum[mid] > x) hi = mid; else lo = mid + 1;
         }
     }
-    const hd_name_t *e = &t->n[lo];
+    const sw_name_t *e = &t->n[lo];
     *qtype = e->qtype;
     if (!e->qtype) {
         uint32_t w = (uint32_t)(dq_rng_next(rng) >> 33) % t->wsum;
@@ -140,9 +140,9 @@ size_t hd_names_draw(const hd_names_t *t, uint64_t *rng, bool hottest, uint8_t *
 }
 
 /* ---------------------------------------------------------------- arrivals */
-static double gap(hd_arr_t *a, double rate) { return -log(1.0 - unit(&a->rng)) / rate * 1e9; }   /* Poisson: exponential gaps */
+static double gap(sw_arr_t *a, double rate) { return -log(1.0 - unit(&a->rng)) / rate * 1e9; }   /* Poisson: exponential gaps */
 
-void hd_arr_init(hd_arr_t *a, const hd_arrcfg_t *c, uint64_t seed) {
+void sw_arr_init(sw_arr_t *a, const sw_arrcfg_t *c, uint64_t seed) {
     memset(a, 0, sizeof *a);
     a->c = *c;
     a->rng = seed ? seed : 1;
@@ -153,7 +153,7 @@ void hd_arr_init(hd_arr_t *a, const hd_arrcfg_t *c, uint64_t seed) {
 
 /* The base process runs on a clock that stands still between the bursts: on_ns of it are on_ns + off_ns of real time, so at the average rate it must be
  * (on + off) / on times as fast. */
-static uint64_t base_real(const hd_arr_t *a) {
+static uint64_t base_real(const sw_arr_t *a) {
     double t = a->base_t;
     if (a->c.off_ns) {
         double all = (double)a->c.on_ns + (double)a->c.off_ns, on = (double)a->c.on_ns;
@@ -164,24 +164,24 @@ static uint64_t base_real(const hd_arr_t *a) {
     return t < 9e18 ? (uint64_t)t : UINT64_MAX;
 }
 
-uint64_t hd_arr_peek(const hd_arr_t *a, int *kind) {
+uint64_t sw_arr_peek(const sw_arr_t *a, int *kind) {
     uint64_t b = base_real(a), f = a->flash_t < (double)a->c.flash_len ? a->c.flash_at + (uint64_t)a->flash_t : UINT64_MAX, t = b;
-    *kind = b == UINT64_MAX ? HD_ARR_NONE : HD_ARR_BASE;
-    if (f < t) { t = f; *kind = HD_ARR_FLASH; }
-    if (a->sync_t < t) { t = a->sync_t; *kind = HD_ARR_SYNC; }
+    *kind = b == UINT64_MAX ? SW_ARR_NONE : SW_ARR_BASE;
+    if (f < t) { t = f; *kind = SW_ARR_FLASH; }
+    if (a->sync_t < t) { t = a->sync_t; *kind = SW_ARR_SYNC; }
     return t;
 }
 
-int hd_arr_take(hd_arr_t *a, unsigned *client) {
+int sw_arr_take(sw_arr_t *a, unsigned *client) {
     int kind;
-    hd_arr_peek(a, &kind);
-    if (kind == HD_ARR_SYNC) {
+    sw_arr_peek(a, &kind);
+    if (kind == SW_ARR_SYNC) {
         *client = a->sync_i++;
         if (a->sync_i >= a->c.nclients) { a->sync_i = 0; a->sync_t += a->c.sync_ns; }
         return kind;
     }
     *client = (unsigned)(dq_rng_next(&a->rng) >> 33) % a->c.nclients;
-    if (kind == HD_ARR_FLASH) a->flash_t += gap(a, a->c.rate * (a->c.flash_factor - 1));
-    else if (kind == HD_ARR_BASE) a->base_t += gap(a, a->c.rate);
+    if (kind == SW_ARR_FLASH) a->flash_t += gap(a, a->c.rate * (a->c.flash_factor - 1));
+    else if (kind == SW_ARR_BASE) a->base_t += gap(a, a->c.rate);
     return kind;
 }
