@@ -722,7 +722,7 @@ static void test_keymeta_numbers(void) {
         }
     }
     static const struct { const char *text; bool has; unsigned v; } more[] = {
-        { "  successor: 7\n", true, 7 }, { "; Successor: 7\n", true, 7 }, { "Successor: 007\n", true, 7 }, { "Successor:7\n", true, 7 }, { "Successor: 7\nSuccessor: 8\n", true, 7 },
+        { "  successor: 7\n", true, 7 }, { "; Successor: 7\n", true, 7 }, { "Successor: 007\n", true, 7 }, { "Successor:7\n", true, 7 }, { "Successor: 7\nSuccessor: 8\n", true, 8 }, { "Successor: 8\nSuccessor: 7\n", true, 7 }, { "Successor: 7\nSuccessor: x\n", true, 7 },
         { "Successor: 65536\n", false, 0 }, { "Successor: 4294967295\n", false, 0 }, { "Successor: 99999999999999999999\n", false, 0 }, { "Successor:\n", false, 0 }, { "Successor:   \n", false, 0 },
         { "Successor: abc\n", false, 0 }, { "Successor: 7x\n", false, 0 }, { "Successor: -1\n", false, 0 }, { "Successor: +7\n", false, 0 }, { "Successor: 0x10\n", false, 0 }, { "Successor", false, 0 },
     };
@@ -739,6 +739,34 @@ static void test_keymeta_numbers(void) {
     CHECK(m.major == 0 || (m.major == 1 && m.minor != 3));
 }
 
+/* DNSSEC_KEY_BIND_FILE: the lines dnssec-settime 9.20.31 refuses a .private file for */
+static void test_bind_file_lines(void) {
+    printf("[TEST] a .private file that BIND refuses...\n");
+    static const dns_dnssec_key_opts_t file = { .flags = DNSSEC_KEY_BIND_FILE };
+    dns_dnssec_key_t k;
+    char err[DNSSEC_KEY_ERR_LEN], good[2048], t[2300];
+    size_t gl = 0;
+    CHECK(dns_dnssec_key_generate(13, 0, &k, err, sizeof(err)) == 0);
+    CHECK(dns_dnssec_key_write(&k, good, sizeof(good), &gl, err, sizeof(err)) == 0);
+    good[gl] = '\0';
+    dns_dnssec_key_free(&k);
+    static const struct { const char *more; bool file_ok; } add[] = {
+        { "", true }, { "Publish: 20260101000000\nPublish: 20260102000000\n", true }, { "Successor: 7\nSuccessor: 8\n", true }, { "Successor:\t7\r\n", true },
+        { "Successor:7\n", false }, { "Predecessor:7\n", false }, { "Publish:20260101000000\n", false }, { "SyncDelete:20260101000000\n", false }, { "Successor:\n", false },
+        { "Successor:   \n", false }, { "Successor:", false }, { "Algorithm: 13\n", false }, { "Private-key-format: v1.3\n", false }, { "PrivateKey: AAAA\n", false },
+    };
+    for (size_t i = 0; i < sizeof(add) / sizeof(add[0]); i++) {
+        snprintf(t, sizeof(t), "%s%s", good, add[i].more);
+        int rc = dns_dnssec_key_parse(t, strlen(t), &file, &k, err, sizeof(err));
+        CHECK((rc == 0) == add[i].file_ok);
+        if (rc == 0) dns_dnssec_key_free(&k);
+        else CHECK(strstr(err, "the private key is invalid") != NULL);
+    }
+    snprintf(t, sizeof(t), "%sSuccessor:7\n", good);                       /* the text of a database is read as before */
+    CHECK(dns_dnssec_key_parse(t, strlen(t), NULL, &k, err, sizeof(err)) == 0);
+    dns_dnssec_key_free(&k);
+}
+
 /* the timing metadata of key files and the rules of BIND 9.20 (dst_api.c dst_key_is_*(), dnssec.c dns_dnssec_keyactive(), dns_dnssec_get_hints(), syncpublish(), syncdelete()) */
 static void test_keymeta(void) {
     printf("[TEST] timing metadata of a key file...\n");
@@ -747,11 +775,15 @@ static void test_keymeta(void) {
     const uint32_t NOW = 1790000000u;                          /* 2026-09-21 */
     /* a .private file: the 1.3 format with the lines; "Name: value" in a .key file is a comment */
     const char *t = "Private-key-format: v1.3\nAlgorithm: 13 (ECDSAP256SHA256)\nCreated: 20260101000000\nPublish: 20260102000000\nActivate: 20260103000000\n"
-                    "Inactive: 20260901000000\nDelete: 20261201000000\nRevoke: 20270101000000\nSyncPublish: 20260110000000\nSyncDelete: 20260915000000\nPublish: 20300101000000\n";
+                    "Inactive: 20260901000000\nDelete: 20261201000000\nRevoke: 20270101000000\nSyncPublish: 20260110000000\nSyncDelete: 20260915000000\nPublish: 20260102000000\n";
     dns_dnssec_keymeta_parse(t, strlen(t), &m);
     CHECK(m.major == 1 && m.minor == 3 && m.has_created && m.has_publish && m.has_activate && m.has_inactive && m.has_delete && m.has_revoke && m.has_syncpublish && m.has_syncdelete);
     uint32_t want;
-    CHECK(test_time("20260102000000", &want) && m.publish == want);                       /* the first occurrence wins */
+    CHECK(test_time("20260102000000", &want) && m.publish == want);
+    const char *twice = "Publish: 20300101000000\nPublish: 20260102000000\nPublish: never\n";
+    dns_dnssec_keymeta_parse(twice, strlen(twice), &m);
+    CHECK(m.has_publish && m.publish == want);                                            /* given twice: the later one (BIND); a line that is no time is not one */
+    dns_dnssec_keymeta_parse(t, strlen(t), &m);
     /* inactive: the key was active until 2026-09-01; deleted on 2026-12-01 (in the future) */
     CHECK(!dns_dnssec_keymeta_active(&m, NOW));
     dns_dnssec_keymeta_hints(&m, NOW, &h);
@@ -860,11 +892,11 @@ static void test_keymeta_merge(void) {
     dns_dnssec_keymeta_merge(&c, &d);
     CHECK(c.has_revoke && c.has_inactive && c.has_delete && c.has_syncdelete && c.has_publish);
     CHECK(test_time("20260203000000", &want) && c.del == want && test_time("20260201000000", &want) && c.revoke == want);
-    /* dnssec-keygen -S: "Predecessor: 42124" / "Successor: 53069" (the first one wins; a number that is no key id is no number) */
+    /* dnssec-keygen -S: "Predecessor: 42124" / "Successor: 53069" (the later one counts, as BIND; a number that is no key id is no number) */
     dns_dnssec_keymeta_t pm, pn, bad;
     const char *tp = "Private-key-format: v1.3\nAlgorithm: 15 (ED25519)\nSuccessor: 53069\nSuccessor: 7\nCreated: 20260101000000\n";
     dns_dnssec_keymeta_parse(tp, strlen(tp), &pm);
-    CHECK(pm.has_succ && pm.succ == 53069 && !pm.has_pred && pm.has_created);
+    CHECK(pm.has_succ && pm.succ == 7 && !pm.has_pred && pm.has_created);
     const char *tq = "Private-key-format: v1.3\nPredecessor: 42124\n";
     dns_dnssec_keymeta_parse(tq, strlen(tq), &pn);
     CHECK(pn.has_pred && pn.pred == 42124 && !pn.has_succ);
@@ -872,7 +904,7 @@ static void test_keymeta_merge(void) {
     dns_dnssec_keymeta_parse(tb, strlen(tb), &bad);
     CHECK(!bad.has_pred && !bad.has_succ);
     dns_dnssec_keymeta_merge(&pm, &pn);                                                                    /* the one file has what the other lacks */
-    CHECK(pm.has_pred && pm.pred == 42124 && pm.has_succ && pm.succ == 53069);
+    CHECK(pm.has_pred && pm.pred == 42124 && pm.has_succ && pm.succ == 7);
 }
 
 int main(void) {
@@ -889,6 +921,7 @@ int main(void) {
     test_nsec3();
     test_keymeta();
     test_keymeta_numbers();
+    test_bind_file_lines();
     test_keymeta_merge();
     printf("=== PASSED ===\n");
     return 0;

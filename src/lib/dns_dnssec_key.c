@@ -360,6 +360,27 @@ static bool parse_algorithm_line(const kline_t *l, uint8_t *alg) {
     return true;
 }
 
+/* DNSSEC_KEY_BIND_FILE, what dnssec-settime and dnssec-signzone 9.20 answer with "private key is invalid": "Name:value", "Name:", and a second line of a field of the key */
+static bool bind_file_lines(const char *text, size_t len, const kline_t *lines, size_t n, char *err, size_t errlen) {
+    static const char *const once[] = { "Private-key-format", "Algorithm", "PrivateKey", "Modulus", "PublicExponent", "PrivateExponent", "Prime1", "Prime2", "Exponent1", "Exponent2", "Coefficient" };
+    for (size_t i = 0; i < n; i++) {
+        size_t after = (size_t)(lines[i].name - text) + lines[i].nlen + 1;          /* behind the colon */
+        if (after >= len || (text[after] != ' ' && text[after] != '\t') || lines[i].vlen == 0) {
+            set_err(err, errlen, "the private key is invalid: \"%.*s:\" needs a blank and a value behind it", (int)lines[i].nlen, lines[i].name);
+            return false;
+        }
+        for (size_t o = 0; o < sizeof(once) / sizeof(once[0]); o++) {
+            if (lines[i].nlen != strlen(once[o]) || strncasecmp(lines[i].name, once[o], lines[i].nlen) != 0) continue;
+            for (size_t j = 0; j < i; j++)
+                if (lines[j].nlen == lines[i].nlen && strncasecmp(lines[j].name, once[o], lines[i].nlen) == 0) {
+                    set_err(err, errlen, "the private key is invalid: \"%s:\" is given twice", once[o]);
+                    return false;
+                }
+        }
+    }
+    return true;
+}
+
 int dns_dnssec_key_parse(const char *text, size_t len, const dns_dnssec_key_opts_t *opts, dns_dnssec_key_t *out, char *err, size_t errlen) {
     if (err && errlen) err[0] = '\0';
     if (!out) return -1;
@@ -389,6 +410,7 @@ int dns_dnssec_key_parse(const char *text, size_t len, const dns_dnssec_key_opts
         set_err(err, errlen, "the key content is not in the private key file format (\"Key: value\" lines)");
         return -1;
     }
+    if ((flags & DNSSEC_KEY_BIND_FILE) && !bind_file_lines(text, len, lines, nl, err, errlen)) return -1;
     const kline_t *fmt = find_line(lines, nl, "Private-key-format");
     if (!fmt || !((fmt->vlen == 4) && (memcmp(fmt->val, "v1.2", 4) == 0 || memcmp(fmt->val, "v1.3", 4) == 0))) {
         set_err(err, errlen, "the key content has no \"Private-key-format: v1.2\" or \"v1.3\" line");
@@ -1096,8 +1118,8 @@ void dns_dnssec_keymeta_parse(const char *text, size_t len, dns_dnssec_keymeta_t
             uint32_t v = 0;
             while (i < ll && q[i] >= '0' && q[i] <= '9' && v <= 65535) v = v * 10 + (uint32_t)(q[i++] - '0');
             if (i > d && v <= 65535 && (i == ll || q[i] == ' ' || q[i] == '\t' || q[i] == '\r')) {
-                if (pre && !m->has_pred) { m->has_pred = true; m->pred = v; }
-                if (!pre && !m->has_succ) { m->has_succ = true; m->succ = v; }
+                if (pre) { m->has_pred = true; m->pred = v; }                    /* given twice: the later one, as BIND */
+                else { m->has_succ = true; m->succ = v; }
             }
             continue;
         }
@@ -1105,12 +1127,11 @@ void dns_dnssec_keymeta_parse(const char *text, size_t len, dns_dnssec_keymeta_t
             size_t nl = strlen(f[i].name);
             if (ll <= nl || strncasecmp(q, f[i].name, nl) != 0 || q[nl] != ':') continue;
             bool *has = (bool *)((char *)m + f[i].has_off);
-            if (*has) break;                                                       /* the first occurrence wins */
             char vbuf[40];
             size_t vl = ll - nl - 1 < sizeof(vbuf) - 1 ? ll - nl - 1 : sizeof(vbuf) - 1;
             memcpy(vbuf, q + nl + 1, vl);
             vbuf[vl] = '\0';
-            if (meta_time(vbuf, (uint32_t *)((char *)m + f[i].val_off))) *has = true;
+            if (meta_time(vbuf, (uint32_t *)((char *)m + f[i].val_off))) *has = true;     /* given twice: the later one, as BIND */
             break;
         }
     }

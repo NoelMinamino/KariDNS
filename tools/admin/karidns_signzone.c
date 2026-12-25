@@ -697,6 +697,8 @@ static const char *kg_dated(const char *optarg_, const char *what, int argc, cha
     return argv[optind++];
 }
 
+static const dns_dnssec_key_opts_t bind_file = { .flags = DNSSEC_KEY_BIND_FILE };       /* a key file of BIND, not the text of a database */
+
 static int cmd_keygen(int argc, char **argv) {
     enum { O_STDOUT = 1000, O_AVOID, O_KSK, O_ZSK, O_DIR, O_JSON, O_BITS, O_NOW };
     static const struct option lo[] = { { "avoid", 1, 0, O_AVOID }, { "ksk", 0, 0, O_KSK }, { "zsk", 0, 0, O_ZSK }, { "dir", 1, 0, O_DIR }, { "json", 0, 0, O_JSON }, { "bits", 1, 0, O_BITS },
@@ -883,7 +885,7 @@ static int cmd_keygen(int argc, char **argv) {
         prevtext = read_path_all(pp, SZ_KEYS_MAX, &prevlen);
         if (!prevtext) die("%s is not a private key", pred_name);
         char err0[SZ_ERR];
-        if (dns_dnssec_key_parse(prevtext, prevlen, NULL, &prevk, err0, sizeof(err0)) != 0) die("Invalid keyfile %s: %s", pred_name, err0);
+        if (dns_dnssec_key_parse(prevtext, prevlen, &bind_file, &prevk, err0, sizeof(err0)) != 0) die("Invalid keyfile %s: %s", pred_name, err0);
         dns_dnssec_keymeta_t pm2;
         dns_dnssec_keymeta_parse(prevtext, prevlen, &pm2);
         dns_dnssec_keymeta_merge(&pm2, &pm);
@@ -1046,7 +1048,7 @@ static int cmd_key_import(int argc, char **argv) {
     if (!text) die("%s: %s", argv[optind], strerror(errno));
     char err[SZ_ERR];
     dns_dnssec_key_t k;
-    if (dns_dnssec_key_parse(text, tl, NULL, &k, err, sizeof(err)) != 0) die("%s: %s", argv[optind], err);
+    if (dns_dnssec_key_parse(text, tl, &bind_file, &k, err, sizeof(err)) != 0) die("%s: %s", argv[optind], err);
     report_key_warnings(&k);
     /* flags and the check against the .key file */
     unsigned flags = 257;
@@ -1530,7 +1532,7 @@ static bool try_key_file(unsigned alg, unsigned tag, const uint8_t *rd, size_t r
     close(fd);
     if (!text) return false;
     char err[SZ_ERR];
-    bool ok = dns_dnssec_key_parse(text, tl, NULL, k, err, sizeof(err)) == 0;
+    bool ok = dns_dnssec_key_parse(text, tl, &bind_file, k, err, sizeof(err)) == 0;
     dns_dnssec_keymeta_parse(text, tl, meta);
     OPENSSL_cleanse(text, tl);
     free(text);
@@ -1673,7 +1675,7 @@ static void load_repo(void) {
             g_repopk = realloc(g_repopk, rcap * sizeof(*g_repopk));
             if (!g_repo || !g_repopk) die("out of memory");
         }
-        if (dns_dnssec_key_parse(pt, pl, NULL, &pk, err, sizeof(err)) != 0) { warnf("%s: %s", name, err); goto next; }
+        if (dns_dnssec_key_parse(pt, pl, &bind_file, &pk, err, sizeof(err)) != 0) { warnf("%s: %s", name, err); goto next; }
         zs_key_t zk;
         if (!zs_key_init(&zk, pk.pkey, pk.algorithm, (uint16_t)((unsigned)krd[0] << 8 | krd[1]), NULL, 0, false, false, err, sizeof(err))) { warnf("%s: %s", name, err); dns_dnssec_key_free(&pk); goto next; }
         if (zk.dnskey_len != krl || memcmp(zk.dnskey, krd, krl) != 0) { warnf("%s: invalid private key", name); zs_key_clear(&zk); dns_dnssec_key_free(&pk); goto next; }
@@ -1730,12 +1732,12 @@ static void parse_sync_records(const char *s, bool *cdnskey, unsigned *digests) 
 }
 
 /* a private key into g_keys; false with the reason in eout ("<what>: <why>") */
-static bool add_private_key(const char *text, size_t tl, unsigned flags, bool active, bool published, const char *what, char *eout, size_t ecap) {
+static bool add_private_key(const char *text, size_t tl, unsigned flags, bool active, bool published, bool file, const char *what, char *eout, size_t ecap) {
     if (g_nkeys >= ZS_MAX_KEYS) { snprintf(eout, ecap, "more than %d keys", ZS_MAX_KEYS); return false; }
     dns_dnssec_keymeta_t meta;
     dns_dnssec_keymeta_parse(text, tl, &meta);
     char err[SZ_ERR];
-    if (dns_dnssec_key_parse(text, tl, NULL, &g_pk[g_nkeys], err, sizeof(err)) != 0) { snprintf(eout, ecap, "%s: %s", what, err); return false; }
+    if (dns_dnssec_key_parse(text, tl, file ? &bind_file : NULL, &g_pk[g_nkeys], err, sizeof(err)) != 0) { snprintf(eout, ecap, "%s: %s", what, err); return false; }
     report_key_warnings(&g_pk[g_nkeys]);
     if (!zs_key_init(&g_keys[g_nkeys], g_pk[g_nkeys].pkey, g_pk[g_nkeys].algorithm, (uint16_t)flags, NULL, 0, active, published, err, sizeof(err))) {
         dns_dnssec_key_free(&g_pk[g_nkeys]);
@@ -1780,7 +1782,7 @@ static void keys_buf_each(char *b, size_t n, keyrec_fn_t fn, void *ud) {
 static void keyrec_add(void *ud, const char *text, size_t len, unsigned flags, bool active, bool published) {
     (void)ud;
     char e[SZ_ERR + 64];
-    if (!add_private_key(text, len, flags, active, published, "the key descriptor", e, sizeof(e))) die("%s", e);
+    if (!add_private_key(text, len, flags, active, published, false, "the key descriptor", e, sizeof(e))) die("%s", e);
 }
 
 static void load_keys_fd(int fd) {
@@ -2045,7 +2047,7 @@ static bool load_named_key(const char *name, const char *dir, bool ksk, const ch
     char *text = read_path_all(pp, SZ_KEYS_MAX, &tl);
     if (!text) { snprintf(err, errlen, "cannot load dnskey %s: %s", name, errno == ENOENT ? "file not found" : strerror(errno)); goto out; }
     size_t before = g_nkeys;
-    bool added = add_private_key(text, tl, (unsigned)((krd[0] << 8) | krd[1]), true, true, name, err, errlen);
+    bool added = add_private_key(text, tl, (unsigned)((krd[0] << 8) | krd[1]), true, true, true, name, err, errlen);
     OPENSSL_cleanse(text, tl);
     free(text);
     if (!added) goto out;

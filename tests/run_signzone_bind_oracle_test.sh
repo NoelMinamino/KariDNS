@@ -647,6 +647,20 @@ esac
     smart_cmp s13_pre in0 "" && cp s13_pre.b inp1 || cp /dev/null inp1
     dnssec-settime -K kd -P -1h -A -1h $ps1 >/dev/null 2>&1 || exit 3
     [ -s inp1 ] && smart_cmp s13_pred_tag7 inp1 ""
+    # a line given twice counts as its later one: a number (another successor first), and a date (the predecessor is inactive after all)
+    cp kd/$pz1.private pz1.saved
+    { grep -v '^Successor:' pz1.saved; printf 'Successor: 9999\nSuccessor: 7\n'; } > kd/$pz1.private
+    [ -s inp1 ] && smart_cmp s14_twice_number inp1 ""
+    { cat pz1.saved; printf 'Inactive: 20200101000000\n'; } > kd/$pz1.private
+    [ -s inp1 ] && smart_cmp s14_twice_date inp1 ""
+    # what BIND refuses a private key for: a line without a blank behind the colon, a field of the key twice.  Named: both fail; in the key directory: both leave it out
+    for bad in 'Successor:7' 'Publish:20200101000000' 'Algorithm: 13'; do
+        { cat pz1.saved; printf '%s\n' "$bad"; } > kd/$pz1.private
+        smart_cmp s15_refused_dir in0 ""
+        smart_cmp s15_refused_named in0 "" "$PWD/kd/$pz1"
+        [ "$brc" != 0 ] && [ "$orc" != 0 ] || cmpfail "a named key with the line '$bad': BIND exit $brc, ours $orc"
+    done
+    cp pz1.saved kd/$pz1.private
     mv kd kd1; mv kd.keep3 kd
     # bad -G
     for g in "cds:gost" "cds:foo" "cds" "cdns" "cdnskey,,cds:sha-256"; do
