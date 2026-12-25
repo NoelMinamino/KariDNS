@@ -1514,10 +1514,14 @@ static void test_transfers(void) {
   atomic_store(&r->xmsgs, 100);
   atomic_store(&r->xsize, 60000);
   atomic_store(&r->mode, XFER);
+  const int64_t t0 = us_now();
   CHECK(ask(s, 2000, 40) && hear(s, 60000) == 2000);
   atomic_store(&r->mode, ECHO);
   for (int i = 0; i < 5; i++) CHECK(ask(s, (uint16_t)i, 20) && hear_transfer(s, (uint16_t)(2001 + 10 * i), 10, &others) == 10);
   CHECK(others >= 3 && hear_transfer(s, 2051, 49, &others) == 49);      /* (not behind the transfer) */
+  /* its thread was rung each time there was room: four messages lie in the channel, so 24 waits for the net of a second otherwise */
+  printf("  a transfer of 6 MB: %lld ms\n", (long long)(us_now() - t0) / 1000);
+  CHECK(us_now() - t0 < 12000000);
   while (others < 5 && hear(s, 12) >= 0) others++;
   CHECK(others == 5 && channels_free(r, 1) && atomic_load(&r->xended[1]) == 1 && WAIT_FOR(atomic_load(&r->mem->x[0].rel.v) == 1, 5000));
   CHECK(sleeps(r, "after a transfer"));
