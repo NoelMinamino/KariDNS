@@ -115,8 +115,8 @@ LIM=2097152
 [ "$MAXR" -le $((LIM / 100 * 115 + 262144)) ] && pass "resident stays bounded during the hold (largest seen $MAXR, limit $LIM)" || fail "resident reached $MAXR (limit $LIM)"
 [ "$(stat evictions)" -gt "$E0" ] && pass "zones are taken out for the zones that queries bring in ($(stat evictions) evictions)" || fail "no eviction for 620 more zones"
 echo "   (waiting for the end of the hold)"
-i=0; while [ "$(stat retired)" != "0" ] && kari_poll i 900 120; do sleep 0.1; i=$((i + 1)); done
-[ "$(stat retired)" = "0" ] && [ "$(stat held)" = "0" ] && pass "after the hold: retired 0, held 0" || fail "after the hold: $(ctl dbstatus | grep '^cache:')"
+i=0; while RE=$(stat retired); [ "$RE" != "0" ] && kari_poll i 900 120; do sleep 0.1; i=$((i + 1)); done   # (the value that ended the loop: the next round may retire again)
+[ "$RE" = "0" ] && [ "$(stat held)" = "0" ] && pass "after the hold: retired 0, held 0" || fail "after the hold: $(ctl dbstatus | grep '^cache:')"
 i=0; while [ "$(stat long_reader)" != "0" ] && kari_poll i 30; do sleep 0.1; i=$((i + 1)); done
 [ "$(stat long_reader)" = "0" ] && pass "after the hold: long_reader=0" || fail "long_reader after the hold: '$(stat long_reader)'"
 grep -q "ERROR: AddressSanitizer\|runtime error:" "$T/k.log" && fail "a sanitizer report: $(grep -m1 'ERROR: AddressSanitizer\|runtime error:' "$T/k.log")" || pass "no sanitizer report"
