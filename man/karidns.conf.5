@@ -1700,42 +1700,33 @@ reload does it at once.
 .IP \(bu 2
 \fBTime limits\fR, as in BIND those of TCP when they are written:
 .RS 2
-.PP
-.TS
-lbw(34) lbw(35)
-lw(34) lw(35).
-\&	\&Limit
-_
-\&the TLS handshake	T{
+.TP 8
+the TLS handshake
 10 s, or \fBtcp\-initial\-timeout\fR when that is written and shorter. (BIND:
 \fBtcp\-initial\-timeout\fR, 30 s by default. A client without a handshake holds
 one of \fBtls\-clients\fR, and an honest one needs a second at most.)
-T}
-T{
+.TP 8
 from the handshake to the first query
-T}	T{
 \fBtcp\-initial\-timeout\fR when it is written, else the next one
-T}
-\&between queries	T{
+.TP 8
+between queries
 \fBtls\-idle\-timeout\fR; else \fBtcp\-idle\-timeout\fR when it is written; else
 30 s, the default of BIND (plain TCP has 10 s here: a new TLS connection costs
 both sides a handshake)
-T}
-T{
+.TP 8
 a client that does not read its answers
-T}	T{
 30 s without progress; then the connection is reset, and what the client did not
 take is thrown away
-T}
-\&the end of a connection	T{
+.TP 8
+the end of a connection
 10 s for the client to take what is on its way and to close its side too; it
-holds its place in \fBtls\-clients\fR for as long
-T}
-\&\fBedns\-tcp\-keepalive\fR tells	T{
+holds its place in \fBtls\-clients\fR for as long. 2 s after a handshake that
+failed or an error of TLS. When the server stops, 2 s for all clients together:
+one that does not read makes the stop take that long
+.TP 8
+\fBedns\-tcp\-keepalive\fR tells
 \fBtls\-idle\-timeout\fR; else \fBtcp\-advertised\-timeout\fR when it is
 written; else the time between queries
-T}
-.TE
 .RE
 .IP \(bu 2
 \fBConnections.\fR A connection is kept for further queries whatever
@@ -1795,13 +1786,18 @@ pf.conf(5)).
 .IP \(bu 2
 It is a share of time and not a number of handshakes, so it fits every key and
 host. Resumed sessions and client certificates count as what they cost. Time
-that is not used is saved up, 100 ms of it: a few hundred clients at once do not
-wait.
+that is not used is saved up, a second of it, for a crowd: 1,000 clients with an
+EC key that come back at once after a restart cost less than that. A flood, too,
+has a whole CPU for the first second or so, and then its share.
 .IP \(bu 2
 Queries on connections that are up never wait for it. A handshake that has begun
 is finished before another one begins. Then clients whose address (IPv6: whose
 /64) has used little lately come before those of an address that has used much,
-so one address cannot keep the others waiting.
+so one address cannot keep the others waiting. Of several the oldest is next,
+until clients give up while they wait: from then on, for 10 s, the newest is,
+because with the oldest first each would get its turn when it has gone, and
+nobody would get through. A client that has gone costs nothing more, and its
+place is free at once.
 .IP \(bu 2
 A client waits as long as the time for the handshake allows (10 s, see above),
 and holds one of \fBtls\-clients\fR meanwhile. When a flood holds all of them,
@@ -1811,17 +1807,17 @@ slowly than without the limit: against that only the firewall helps.
 Connections that never begin TLS cost little and are not in the share: 5,000 of
 them a second took about 0.12 of a CPU.
 .IP \(bu 2
-A crowd of honest clients waits as well, for example after a restart: 1,000 at
-once are done after some 3 s where a handshake takes 0.8 ms of CPU time. Where
-it takes more than 2.5 ms (a slow CPU, an RSA key; 13 ms when 200 come, the
-default of \fBtls\-clients\fR), the last of them are not done within the 10 s
-and have to connect again: raise the share there if so many can come.
+A slow CPU, an RSA key and more than 200 clients that come at once: some of them
+can wait longer than the 10 s, and have to connect again. Take an EC key there,
+or a higher share. A signature with an RSA key of 4096 bits costs many times as
+much as one with an EC key (P-256), whatever the CPU.
 .IP \(bu 2
 \fBtls.handshakes_delayed\fR counts the clients that had to wait,
 \fBtls.handshake_cpu_ms\fR the CPU time of all handshakes, and the log says at
 most once a minute that new clients wait, when that has gone on for a second. If
 this happens without an attack, the server gets more new clients than the share
-allows: raise it when there is CPU to spare.
+allows (on the host of the table \fB25%\fR were 540 new clients a second with an
+EC key, and \fBunlimited\fR 2,000): raise it when there is CPU to spare.
 .RE
 .IP \(bu 2
 \fBPadding.\fR An answer to a query with the EDNS Padding option is padded to a

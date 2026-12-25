@@ -45,7 +45,7 @@ my @m = (
     ['proxy', 'end: for ever', $P, '    for (unsigned i = 0; p->nleave > 0 && i < p->c.max_clients; i++)', '    for (unsigned i = 0; false && i < p->c.max_clients; i++)', ' || now >= k->leave_ms) client_gone(p, c, k);', ') client_gone(p, c, k);'],
     ['proxy', 'end: no close_notify', $P, '    k->notify = c->clean;', '    k->notify = false;'],
     ['proxy', 'end: the end of the process waits for nothing', $P, "  leave_all(p);\n  return 0;", '  return 0;'],
-    ['proxy', 'end: ... or for everybody', $P, 'for (int64_t ms = STOP_MS; left > 0 && ms > 0;)', 'for (int64_t ms = STOP_MS; left > 0;)'],
+    ['proxy', 'end: ... or for everybody', $P, '#define STOP_MS 2000 ', '#define STOP_MS 20000 '],
     # ---- the share of the handshakes (tls_share.c, and its use in tls_proxy.c)
     ['proxy', 'share: the double', $S, '* 10 * (int64_t)s->percent;', '* 20 * (int64_t)s->percent;'],
     ['proxy', 'share: what is saved up has no end', $S, '    if (s->credit_us > TLS_SHARE_BURST_US) s->credit_us = TLS_SHARE_BURST_US;', ''],

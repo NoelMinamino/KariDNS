@@ -1554,6 +1554,7 @@ static void test_share(void) {
   CHECK(answered(c, 10000) && PAID(5) && tls_end(c) && ask(c, 23, 20) && hear(c, 12) == 23 && v64(done) == 4 && v64(delayed) == 3 && PAID(6));
   /* a client of another source, which has used nothing, comes before one that has waited longer */
   share(r, 4, 10);
+  const unsigned gone = atomic_load(&r->closed[TLS_WHY_HANDSHAKE]);
   SSL *const g = tls_begin(r);
   CHECK(answered(g, 10000));
   SSL *const h = tls_begin(r);
@@ -1568,7 +1569,7 @@ static void test_share(void) {
   hangup(f);
   hangup(g);
   hangup(h);
-  CHECK(WAIT_FOR(atomic_load(&r->closed[TLS_WHY_HANDSHAKE]) == 3, 10000));
+  CHECK(WAIT_FOR(atomic_load(&r->closed[TLS_WHY_HANDSHAKE]) == gone + 3, 10000));
   /* who waits too long is closed, and does not count as begun */
   share(r, 6, 1);
   SSL *const d = tls_begin(r);
@@ -1614,6 +1615,7 @@ static void test_give_up(void) {
   rig_t *const r = rig_ready();
   _Atomic uint64_t *const done = &r->shm.handshakes, *const cpu = &r->shm.handshake_cpu_us, *const delayed = &r->shm.handshakes_delayed;
   _Atomic unsigned *const gone = &r->closed[TLS_WHY_HANDSHAKE];
+  unsigned g0;
 #define LATER(ms) do { atomic_store(&g_tls_test_clock_ms, now += (ms)); CHECK(ask(old, 7, 20) && hear(old, 12) == 7); } while (0)
 #define PAID(steps) (WAIT_FOR(v64(cpu) - c0 >= (steps) * 200000ull, 10000) && v64(cpu) - c0 == (steps) * 200000ull)
 #define WAITS(s) do { const unsigned long long d_ = v64(delayed); s = tls_begin(r); CHECK(WAIT_FOR(v64(delayed) == d_ + 1, 10000)); } while (0)
@@ -1630,8 +1632,9 @@ static void test_give_up(void) {
   LATER(1001);
   CHECK(answered(x[0], 10000) && PAID(2) && !answered(x[4], 100) && !answered(x[1], 0));
   /* one gives up: it costs nothing, its place is free at once, and the newest is next */
+  g0 = atomic_load(gone);
   hangup(x[1]);
-  CHECK(WAIT_FOR(atomic_load(gone) == 1, 10000));
+  CHECK(WAIT_FOR(atomic_load(gone) == g0 + 1, 10000));
   LATER(2000);
   CHECK(answered(x[4], 10000) && PAID(3) && !answered(x[2], 100) && !answered(x[3], 0));
   LATER(2000);
@@ -1647,7 +1650,7 @@ static void test_give_up(void) {
   /* one that goes before it has waited for long says nothing about the wait */
   for (int i = 0; i < 3; i++) WAITS(z[i]);
   LATER(400);
-  const unsigned g0 = atomic_load(gone);
+  g0 = atomic_load(gone);
   hangup(z[0]);
   CHECK(WAIT_FOR(atomic_load(gone) == g0 + 1, 10000));
   LATER(1600);
@@ -1690,34 +1693,32 @@ static void test_give_up(void) {
   LATER(2001);
   b = tls_begin(r);
   CHECK(answered(b, 10000) && PAID(16) && tls_end(b) && ask(b, 33, 20));
-  const unsigned g1 = atomic_load(gone);
+  g0 = atomic_load(gone);
   const struct linger cut = { 1, 0 };
   CHECK(setsockopt(SSL_get_fd(b), SOL_SOCKET, SO_LINGER, &cut, sizeof(cut)) == 0);
   hangup(b);
-  CHECK(WAIT_FOR(atomic_load(gone) == g1 + 1, 10000));
+  CHECK(WAIT_FOR(atomic_load(gone) == g0 + 1, 10000));
   LATER(3000);
   CHECK(v64(done) == d0 + 2 && PAID(16));
 
-  /* what an address has used is forgotten: after 7 s its next client is like one of an address that has used nothing, and it came first */
+  /* what an address has used is forgotten: after 8 s its next client is like one of an address that has used nothing, and it came first */
   atomic_store(&g_tls_test_source, 9);
   b = tls_begin(r);
   CHECK(answered(b, 10000) && PAID(17));
   LATER(4000);
   LATER(4000);
-  SSL *const e = tls_begin(r);             /* (it uses up what was saved) */
-  CHECK(answered(e, 10000) && PAID(18));
-  hangup(e);
-  LATER(8000);
+  share(r, 7, 100);
+  share(r, 8, 10);
   atomic_store(&g_tls_test_source, 10);
-  SSL *const f = tls_begin(r);
-  CHECK(answered(f, 10000) && PAID(19));
+  SSL *const f = tls_begin(r);             /* (it uses up what is left) */
+  CHECK(answered(f, 10000) && PAID(18));
   SSL *g, *h;
   atomic_store(&g_tls_test_source, 9);
   WAITS(g);
   atomic_store(&g_tls_test_source, 11);
   WAITS(h);
   LATER(2001);
-  CHECK(answered(g, 10000) && PAID(20) && !answered(h, 100));
+  CHECK(answered(g, 10000) && PAID(19) && !answered(h, 100));
   atomic_store(&g_tls_test_step_us, -1);
   atomic_store(&g_tls_test_source, -1);
   hangup(b);
