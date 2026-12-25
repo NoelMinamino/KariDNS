@@ -20,6 +20,7 @@ skip() {
 for t in dnssec-signzone dnssec-keygen dnssec-revoke dnssec-settime dnssec-verify; do command -v $t >/dev/null 2>&1 || skip "$t not installed"; done
 TMP=$(mktemp -d /tmp/kz_keys_bind.XXXXXX)
 trap 'rm -rf "$TMP"' EXIT
+trap 'exit 129' HUP
 cd "$TMP" || exit 1
 FAILED=0
 pass() { echo "  PASS: $1"; }

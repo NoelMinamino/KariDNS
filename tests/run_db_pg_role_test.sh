@@ -34,6 +34,7 @@ cleanup() {
     rm -rf "$T"
 }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+trap 'exit 129' HUP
 pg_setup pgrole || exit 0
 
 PASS=0; FAILS=0

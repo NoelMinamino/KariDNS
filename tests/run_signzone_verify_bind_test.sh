@@ -20,6 +20,7 @@ done
 HERE=$(cd "$(dirname "$0")" && pwd)
 TMP=$(mktemp -d /tmp/kz_verify_bind.XXXXXX)
 trap 'rm -rf "$TMP"' EXIT
+trap 'exit 129' HUP
 cd "$TMP" || exit 1
 openssl pkeyutl -help 2>&1 | grep -q rawin || skip "openssl pkeyutl has no -rawin"
 ZONE=example.com

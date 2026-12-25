@@ -67,6 +67,7 @@ fi
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/ccsplit.XXXXXX") || exec "$real" "$@"
 trap 'rm -rf "$tmp"' EXIT
+trap 'exit 129' HUP
 i=0
 eval "set -- $srcs"
 for s in "$@"; do

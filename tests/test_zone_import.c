@@ -3391,6 +3391,9 @@ static void t_analyze(void) {
     printf("  ANALYZE records after a large import\n");
     be_fresh(false);                                    /* new tables: no statistics of an earlier scenario (TRUNCATE keeps last_analyze) */
     be_fresh(true);
+    /* an autovacuum would take the lock (ANALYZE is then skipped) or analyze first ("not needed"): none on records.  No worker can be at it yet, the
+     * table is new and empty; ALTER TABLE takes the lock a worker takes, so it would wait for one */
+    if (g_be == BE_PG) be_exec("ALTER TABLE records SET (autovacuum_enabled = false)");
     zi_opts_t o = base_opts();
     zi_result_t r;
     char *b996 = big_body(996, 0), *b997 = big_body(997, 0);

@@ -37,6 +37,7 @@ cleanup() {
     rm -rf "$T"
 }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # psql, as an unprivileged user when this test runs as root (PG_AS is chosen in the PostgreSQL section; empty = as
 # ourselves).  The arguments travel in the environment (PSQLA1, PSQLA2, ...) so that nothing has to be quoted for su.

@@ -24,6 +24,7 @@ fi
 
 TMP_DIR=$(mktemp -d /tmp/kc_zonemd_ldns.XXXXXX)
 trap 'rm -rf "$TMP_DIR"' EXIT
+trap 'exit 129' HUP
 FAILED=0
 pass() { echo "  PASS: $1"; }
 fail() { echo "  FAIL: $1"; FAILED=1; }

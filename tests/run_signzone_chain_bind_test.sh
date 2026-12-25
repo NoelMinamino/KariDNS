@@ -21,6 +21,7 @@ for t in dnssec-signzone dnssec-keygen perl; do command -v $t >/dev/null 2>&1 ||
 HERE=$(cd "$(dirname "$0")" && pwd)
 TMP=$(mktemp -d /tmp/kz_chain_bind.XXXXXX)
 trap 'rm -rf "$TMP"' EXIT
+trap 'exit 129' HUP
 cd "$TMP" || exit 1
 FAILED=0
 NCASES=0

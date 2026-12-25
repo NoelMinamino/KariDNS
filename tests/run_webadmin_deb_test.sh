@@ -67,6 +67,7 @@ cleanup() {
     rm -rf "$DROPIN" "$T"
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
 trap 'exit 130' INT TERM
 apti() { apt-get -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold install -y --no-install-recommends "$@"; }
 as() { (cd / && setpriv --reuid=$U --regid=$U --init-groups env HOME=$VAR "$@"); }      # (what `sudo -u` does; a minimal system has no sudo)

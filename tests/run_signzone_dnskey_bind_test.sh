@@ -28,6 +28,7 @@ for t in dnssec-signzone dnssec-keygen dnssec-verify openssl perl; do command -v
 HERE=$(cd "$(dirname "$0")" && pwd)
 TMP=$(mktemp -d /tmp/kz_dnskey_bind.XXXXXX)
 trap 'rm -rf "$TMP"' EXIT
+trap 'exit 129' HUP
 cd "$TMP" || exit 1
 openssl pkeyutl -help 2>&1 | grep -q rawin || skip "openssl pkeyutl has no -rawin"
 FAILED=0
