@@ -127,12 +127,12 @@ Karidns extensions: `--stdout` writes the key text to standard output instead of
 ### dsfromkey
 
 ```text
-karidns-signzone dsfromkey [-2|-a ALG]... [-A] [-C] [-T TTL] [-w] [-K DIR] <keyfile>
+karidns-signzone dsfromkey [-2|-a ALG]... [-A] [-C] [-T TTL] [-w] <keyfile>
 karidns-signzone dsfromkey [...] -f <zonefile|-> [<zone>]
 karidns-signzone dsfromkey [...] -s [-K DIR] <zone>
 ```
 
-As `dnssec-dsfromkey`: the DS (with `-C` CDS) records of a key file (a zone-signing key too), of the DNSKEY records of a zone file (`-f`: the keys with the SEP flag, `-A` every key of the zone) or of `keyset-<zone>` in `-K` (`-s`, the file `sign -C` writes). With `-f` and `-s` the file is read as a zone, as `sign` reads it (`$INCLUDE` too): one that does not load, in whatever record, is an error and no record is printed. The records come in the order of the RDATA of the DNSKEY records, each once, as from BIND. Digest type 2 (SHA-256) by default; `-a SHA-384` (repeatable). Never for a key with the REVOKE bit; nothing is printed and the status is 0 when no key qualifies. `-T TTL` puts a TTL in the records, `-w` splits the digest in words of 56 characters. SHA-1 (`-1`, `-a SHA-1`) is refused.
+As `dnssec-dsfromkey`: the DS (with `-C` CDS) records of a key file (a zone-signing key too), of the DNSKEY records of a zone file (`-f`: the keys with the SEP flag, `-A` every key of the zone) or of `keyset-<zone>` in `-K` (`-s`, the file `sign -C` writes). `-K` counts for `-s` only: a key file is named with its path, as in BIND. With `-f` and `-s` the file is read as a zone, as `sign` reads it (`$INCLUDE` too): one that does not load, in whatever record, is an error and no record is printed. The records come in the order of the RDATA of the DNSKEY records, each once, as from BIND. Digest type 2 (SHA-256) by default; `-a SHA-384` (repeatable). Never for a key with the REVOKE bit; nothing is printed and the status is 0 when no key qualifies. `-T TTL` puts a TTL in the records, `-w` splits the digest in words of 56 characters. SHA-1 (`-1`, `-a SHA-1`) is refused.
 
 ### sign
 

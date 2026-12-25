@@ -264,6 +264,8 @@ run ds6 "$SZ" dsfromkey -s -f x example.com; expect "dsfromkey: -s and -f togeth
 run ds7 "$SZ" dsfromkey; expect "dsfromkey: nothing" 1 ds7 'usage: karidns-signzone'
 run ds8 "$SZ" dsfromkey kd/$ksk kd/$zsk; expect "dsfromkey: two key files" 1 ds8 'extraneous arguments'
 if command -v dnssec-dsfromkey >/dev/null 2>&1; then
+    dnssec-dsfromkey -K kd $ksk > bd.out 2>/dev/null; brc=$?; "$SZ" dsfromkey -K kd $ksk > od.out 2>/dev/null; orc=$?
+    [ $brc = 1 ] && [ $orc = 1 ] && pass "dsfromkey -K DIR KEY: -K is for -s only, as BIND" || fail "dsfromkey -K DIR KEY: BIND exits $brc, we exit $orc"
     for args in "kd/$zsk" "-C -T 300 kd/$ksk.key" "-a SHA-384 -a SHA-256 kd/$ksk" "-w -a SHA-384 kd/$ksk"; do
         dnssec-dsfromkey $args 2>/dev/null > bd.out; "$SZ" dsfromkey $args > od.out 2>/dev/null
         [ "$(sed 's/  */ /g' bd.out)" = "$(sed 's/  */ /g' od.out)" ] && pass "dsfromkey $args equals BIND" || { fail "dsfromkey $args differs from BIND"; cat bd.out od.out; }

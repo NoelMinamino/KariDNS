@@ -358,7 +358,7 @@ capability mode, as \fBsign\fR parses the zone (FreeBSD; \fBS\fR is
 .SS dsfromkey
 .RS 2
 .nf
-karidns\-signzone dsfromkey [\-2|\-a ALG]... [\-A] [\-C] [\-T TTL] [\-w] [\-K DIR] <keyfile>
+karidns\-signzone dsfromkey [\-2|\-a ALG]... [\-A] [\-C] [\-T TTL] [\-w] <keyfile>
 karidns\-signzone dsfromkey [...] \-f <zonefile|\-> [<zone>]
 karidns\-signzone dsfromkey [...] \-s [\-K DIR] <zone>
 .fi
@@ -367,8 +367,9 @@ karidns\-signzone dsfromkey [...] \-s [\-K DIR] <zone>
 As \fBdnssec\-dsfromkey\fR: the DS (with \fB\-C\fR CDS) records of a key file (a
 zone-signing key too), of the DNSKEY records of a zone file (\fB\-f\fR: the keys
 with the SEP flag, \fB\-A\fR every key of the zone) or of \fBkeyset\-<zone>\fR
-in \fB\-K\fR (\fB\-s\fR, the file \fBsign \-C\fR writes). With \fB\-f\fR and
-\fB\-s\fR the file is read as a zone, as \fBsign\fR reads it (\fB$INCLUDE\fR
+in \fB\-K\fR (\fB\-s\fR, the file \fBsign \-C\fR writes). \fB\-K\fR counts for
+\fB\-s\fR only: a key file is named with its path, as in BIND. With \fB\-f\fR
+and \fB\-s\fR the file is read as a zone, as \fBsign\fR reads it (\fB$INCLUDE\fR
 too): one that does not load, in whatever record, is an error and no record is
 printed. The records come in the order of the RDATA of the DNSKEY records, each
 once, as from BIND. Digest type 2 (SHA-256) by default; \fB\-a SHA\-384\fR
