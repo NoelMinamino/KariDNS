@@ -13,7 +13,8 @@
 #   J  karidns-tls ends while the Backend has no descriptor left (TCP connections under a low limit): the log says it, and DNS over TLS comes back by itself when there are some again
 #   K  tls-handshake-share: a flood of new connections gets no more CPU time than that (measured by the server, so the speed of the host does not matter), the connections that are there lose nothing,
 #      the log says it once, and a reload takes the limit away.  (The other parts have no limit: they open thousands of connections and look for losses)
-# At each end: tls.unanswered 0, tls.link_broken 0 (but in G).  SKIP (exit 0, with the reason) without FreeBSD, perl or the openssl command.  About 120 s.
+#   L  a client that asks for megabytes and stops reading is cut after half a minute, and nothing of it is left in the kernel; `karictl reload` and a stop of the server take no answer from the others
+# At each end: tls.unanswered 0, tls.link_broken 0 (but in G).  SKIP (exit 0, with the reason) without FreeBSD, perl or the openssl command.  About 160 s.
 set -u
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -354,6 +355,29 @@ load flood2 -c 30 --no-tls-resume -N 300; wait "$LP"
 no_loss flood2 "without the limit, by a reload"
 [ "$(stat_of handshakes_delayed)" = "$d0" ] && [ $(($(stat_of handshakes) - h0)) -ge 300 ] && pass "... and nobody waits" || fail "after the reload: $(stat_of handshakes_delayed) had to wait, before $d0"
 clean "handshakes that wait"
+stop
+
+# ---------------------------------------------------------------- L
+SHARE=""; conf
+start; wait_for 10 dot_ok
+# (dnsqps asks for big.ex.test TXT, 14 KB each, and is stopped: its kernel takes what fits, and nobody reads.  It does not depend on what a version of openssl does with a pipe)
+echo 'big.ex.test TXT' > "$W/qbig"
+"$DNSQPS" @127.0.0.1 -p "$T" -d "$W/qbig" --tls --tls-insecure -T 1 -c 2 +keepopen --pipeline 16 -l 300 > /dev/null 2>&1 &
+DEAF=$!; BG="$BG $DEAF"
+asked() { [ "$(stat_of queries)" -ge 40 ]; }
+wait_for 20 asked || fail "the client that is to stop reading: $(stat_of queries) queries"
+kill -STOP "$DEAF"
+# connections of the server's side of the port, in any state but those that hold nothing: "Send-Q state" of each
+held() { netstat -an -p tcp 2>/dev/null | awk -v p=".$T" '$4 ~ p "$" && $6 != "LISTEN" && $6 != "TIME_WAIT" { print $3, $6 }'; }
+stuck() { [ -n "$(held | awk '$1 > 10000')" ]; }
+wait_for 20 stuck && pass "a client that has stopped reading: $(held | sort -rn | head -1) in the kernel" || fail "the client that stops reading: $(held | tr '\n' ';')"
+load beside -c 4 +keepopen -Q 1000 -l 40; BESIDE=$LP
+nothing() { ! stuck && ! held | grep -q FIN_WAIT; }
+wait_for 50 nothing && [ "$(stat_of active)" -le 4 ] && pass "... it is cut, and nothing of it is left in the kernel" || fail "after the cut: $(held | tr '\n' ';') active $(stat_of active)"
+wait "$BESIDE"
+no_loss beside "the others meanwhile"
+kill -9 "$DEAF" 2>/dev/null; wait "$DEAF" 2>/dev/null
+clean "a client that is cut"
 stop
 
 ! pgrep -f "$W/karidns-tls" >/dev/null && ! pgrep -f "$W/s.conf" >/dev/null && pass "no process is left at the end" || fail "left: $(pgrep -lf "$W")"

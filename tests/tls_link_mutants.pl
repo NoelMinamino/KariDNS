@@ -35,6 +35,17 @@ my ($R, $F, $B, $P, $K) = ('src/tls/tls_ring.c', 'src/tls/tls_conn.c', 'src/serv
 # [ test, name, file, text (exactly once in the file), its replacement, ... ]; a text "path:text" is one of another file
 my $S = 'src/tls/tls_share.c';
 my @m = (
+    # ---- the ends of the connections (tls_proxy.c; the sockets reset at close())
+    ['proxy', 'end: a slow client is waited for', $P, 'const bool owed = c->clean || ', 'const bool owed = c->why == TLS_WHY_STALLED || c->clean || '],
+    ['proxy', 'end: nothing is waited for', $P, 'const bool owed = c->clean || c->why == TLS_WHY_HANDSHAKE || c->why == TLS_WHY_LOST;', 'const bool owed = false;'],
+    ['proxy', 'end: the alert of the handshake is not waited for', $P, 'c->clean || c->why == TLS_WHY_HANDSHAKE || ', 'c->clean || '],
+    ['proxy', 'end: the alert behind the handshake is not waited for', $P, ' || c->why == TLS_WHY_LOST;', ';'],
+    ['proxy', 'end: the kernel may still have something', $P, '(k->empty && k->fin && k->eof)', '(k->fin && k->eof)'],
+    ['proxy', 'end: the client has not ended it', $P, '(k->empty && k->fin && k->eof)', '(k->empty && k->fin)'],
+    ['proxy', 'end: for ever', $P, '    for (unsigned i = 0; p->nleave > 0 && i < p->c.max_clients; i++)', '    for (unsigned i = 0; false && i < p->c.max_clients; i++)', ' || now >= k->leave_ms) client_gone(p, c, k);', ') client_gone(p, c, k);'],
+    ['proxy', 'end: no close_notify', $P, '    k->notify = c->clean;', '    k->notify = false;'],
+    ['proxy', 'end: the end of the process waits for nothing', $P, "  leave_all(p);\n  return 0;", '  return 0;'],
+    ['proxy', 'end: ... or for everybody', $P, 'for (int64_t ms = STOP_MS; left > 0 && ms > 0;)', 'for (int64_t ms = STOP_MS; left > 0;)'],
     # ---- the share of the handshakes (tls_share.c, and its use in tls_proxy.c)
     ['proxy', 'share: the double', $S, '* 10 * (int64_t)s->percent;', '* 20 * (int64_t)s->percent;'],
     ['proxy', 'share: what is saved up has no end', $S, '    if (s->credit_us > TLS_SHARE_BURST_US) s->credit_us = TLS_SHARE_BURST_US;', ''],

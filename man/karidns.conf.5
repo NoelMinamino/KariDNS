@@ -1723,7 +1723,14 @@ both sides a handshake)
 T}
 T{
 a client that does not read its answers
-T}	\&30 s without progress
+T}	T{
+30 s without progress; then the connection is reset, and what the client did not
+take is thrown away
+T}
+\&the end of a connection	T{
+10 s for the client to take what is on its way and to close its side too; it
+holds its place in \fBtls\-clients\fR for as long
+T}
 \&\fBedns\-tcp\-keepalive\fR tells	T{
 \fBtls\-idle\-timeout\fR; else \fBtcp\-advertised\-timeout\fR when it is
 written; else the time between queries
@@ -1746,10 +1753,10 @@ work with the client's address as over TCP; dnstap names the protocol \fBDOT\fR.
 .IP \(bu 2
 \fB\fBtls\-clients\fB is one number for everybody\fR, as \fBtcp\-clients\fR is
 in BIND: a single address can hold all of them until its time is over, and then
-new clients are closed at once; the log says so once a minute at most, and
-\fBtls.refused\fR counts them. UDP and plain TCP have places of their own and
-are not affected. Limit connections for each source with the packet filter where
-that matters (for example \fBmax\-src\-conn\fR of pf(4)).
+new clients are closed at once (reset); the log says so once a minute at most,
+and \fBtls.refused\fR counts them. UDP and plain TCP have places of their own
+and are not affected. Limit connections for each source with the packet filter
+where that matters (for example \fBmax\-src\-conn\fR of pf(4)).
 .IP \(bu 2
 \fBA flood of handshakes.\fR Anybody can ask for a TLS handshake, and one costs
 the server up to milliseconds of CPU time. BIND does all of them. Here new

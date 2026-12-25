@@ -66,7 +66,7 @@ typedef struct {                           /* 32 octets without a gap: nothing o
 
 /* What karidns-tls promises, and the Backend counts on (TLS_END_TICKS) */
 #define TLS_HANDSHAKE_MS 10000             /* a connection without a handshake is over */
-#define TLS_LAST_MS 10000                  /* after a CLOSE, absolute: progress does not extend it */
+#define TLS_LAST_MS 10000                  /* after a CLOSE, absolute: progress does not extend it.  After both of these the client has LEAVE_MS (tls_proxy.c, 10 s) for its own end */
 
 typedef struct { _Alignas(128) _Atomic uint32_t v; } tls_word_t;      /* alone on two cache lines: x86 fetches them in pairs */
 typedef struct { _Alignas(128) _Atomic uint32_t taken, rung; } tls_rings_t;      /* of a waker, for a diagnosis: wishes it took away, bells it rang */

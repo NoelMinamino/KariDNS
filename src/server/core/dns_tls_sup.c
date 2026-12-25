@@ -288,6 +288,10 @@ static int listener_open(const tls_sup_t *s, int i, bool verbose) {
   (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
   (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));      /* (an accepted socket takes it over: nobody has the right to set an option on one) */
   if (la->family == AF_INET6) (void)setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one));
+  /* A client's socket takes this over: its last close() resets the connection.  Without it the kernel keeps what a client did not read, for as long as the client likes, and tls-clients does not count
+   * it.  karidns-tls waits before the close() of a connection that ends well (tls_proxy.c, client_close()) */
+  const struct linger cut = { 1, 0 };
+  (void)setsockopt(fd, SOL_SOCKET, SO_LINGER, &cut, sizeof(cut));
   if (s->start_cfg) {
     apply_tcp_listen_opts(fd, s->start_cfg, verbose);      /* tcp-receive-buffer, tcp-send-buffer: a client's socket takes them over */
   } else {
