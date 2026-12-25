@@ -15578,6 +15578,22 @@ static void kbulk_cases(void) {
     CHECK_MSG(!in_memory(zn) && n == 1 && g_kwin_ring == 0, "a changed version that nobody waits for: in memory %d, %d NOTIFY(s), %d of the ring (want 0, 1, 0)", in_memory(zn), n, g_kwin_ring);
     int a = 0;
     CHECK_MSG(kc_until(zn, 82, 10000, &a), "the next query gets %s (want 192.0.2.82)", kc_str(a));
+    /* the zones in memory are over memory-limit, and that does not end (here: the manager is held; in a server: queries that never stop): the new version of a zone that is not in memory is read all the same */
+    const char *const zm = "nwx.test.";
+    const int64_t sm = kc_new(zm, 1);
+    CHECK(attach_mem(zn, 10000) && !in_memory(zm));
+    dbreg_cache_test_pause(true);
+    dbreg_cache_set_limit(1024);
+    CHECK_MSG(dbreg_cache_over_limit(), "the case shows nothing: the zones in memory are not over the limit");
+    kc_pri(zm, sm, 2);
+    kc_req_t *const r = kc_want(zm, 10000);
+    CHECK_MSG(r != NULL, "the new version of a zone is not asked for while the zones in memory are over memory-limit");
+    kc_send_pri(r, sm, 2);
+    CHECK_MSG(kw_stored(zm, 2, 10000) && !in_memory(zm) && dbreg_cache_over_limit(), "the new version is not stored: %s, in memory %d, over the limit %d", kc_recstr(zm), in_memory(zm), dbreg_cache_over_limit());
+    dbreg_cache_set_limit(0);
+    dbreg_cache_test_pause(false);
+    for (int i = 0; i < 2000 && kwin_told(zm, &other) < 1; i++) usleep(1000);
+    kc_change(zm, sm, KDB_CH_DELETE, 0, 0, false);
     kc_change(zn, s, KDB_CH_DELETE, 0, 0, false);
 }
 static void kwin_cases(void) {
