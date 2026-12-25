@@ -178,6 +178,8 @@ for mode in none map; do
     [ "${N:-0}" -gt 300 ] && [ "$OK" -ge $((N * 80 / 100)) ] && pass "the queries for the other zones are answered: $(cat "$T/ask.out")" || fail "the queries: $(cat "$T/ask.out")"
     late() { awk -v t="$T_LAST" '$1 >= t && $2 ~ /^w/ { z[$2] = 1 } END { n = 0; for (k in z) n++; print n }' "$T/sink.out"; }
     i=0; while kari_poll i 120 90 && [ "$(late)" -lt $NZ ]; do sleep 0.5; i=$((i + 1)); done
+    n=$($KCTL ipcstats 2>/dev/null | sed -n 's/^ipc\.worker\.notify\.answer_dropped=//p')
+    [ "$n" = 0 ] && pass "the answers to the NOTIFYs of one tick all reached the control thread" || fail "${n:-?} answers to NOTIFYs did not reach the control thread (their NOTIFYs are sent again)"
     [ "$(late)" -eq $NZ ] && pass "every zone was notified after its last change" || fail "$(late) of $NZ zones were notified after their last change"
     alive
 

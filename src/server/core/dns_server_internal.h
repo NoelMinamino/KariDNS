@@ -2265,6 +2265,8 @@ typedef enum {
   IPCD_WASYNC_LATE,     /* worker (0.7 #402): program / forward zone queries dropped unanswered because their zone's budget (program-timeout / forward-timeout, from when the worker read them) could not be kept: the queue of the asynchronous threads predicted too long a wait, or less than ASYNC_MIN_CALL_MS was left when a thread took the query (async_io_admit()) */
   IPCD_WASYNC_BEHIND,   /* worker (0.7 #402): program / forward zone queries dropped unanswered because the async replies already waiting in the queue to the router were REPLY_ADMIT_MS (200) old (async_io_admit()): more would hold the normal zones' answers behind them */
   IPCD_WASYNC_CAP,      /* worker (0.8 A2): program zone queries dropped unanswered because program-max-waiting queries were already holding or waiting for that plugin (dispatch_to_program_zone()); the plugin answers one at a time.  Per plugin: karictl plugins */
+  IPCD_WNOTIFY_ANSWER,  /* worker (0.8): answers to NOTIFYs that the queue to the control thread refused (notify_answer_pass()): the NOTIFY is sent again; not in ipc.dropped.total */
+  IPCD_RNOTIFY,         /* router (0.8): NOTIFYs that a socket refused (notify_send_note()): sent again; not in ipc.dropped.total */
   IPCD_COUNT
 } ipcd_t;
 typedef struct {
