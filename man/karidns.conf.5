@@ -332,9 +332,12 @@ errors (this server has no DNS-over-HTTPS or PROXYv2 listener).
 \fIDescription:\fR restart-only (KariDNS): how many DNS-over-TLS connections may
 be open at the same time, those in their handshake included, 1 to 1000. One more
 is closed at once and counted, and the log says so once a minute at most. They
-do not count against the 1000 connections of plain TCP. \fBkaridns\-tls\fR needs
-96 open files more than this: where the limit is lower, a warning
-(\fBtls.clients.limited\fR) says how many clients there can be.
+do not count against the 1000 connections of plain TCP. A client that closes
+without waiting for the end of the server can keep its place for up to 2 s more,
+when it makes hundreds of connections a second (a secondary that asks for the
+SOA of thousands of zones, with a connection for each): raise this number
+then. \fBkaridns\-tls\fR needs 96 open files more than this: where the limit is
+lower, a warning (\fBtls.clients.limited\fR) says how many clients there can be.
 .TP 8
 \fBtls\-handshake\-share <n>%;\fR
 \fIDefault:\fR \fB25%\fR
@@ -1939,8 +1942,10 @@ another connection than for transfers (RFC 9103 \[u00A7]6.4).
 \fBtransfers\-out\fR says, also with \fBtransfers\-out 0\fR. One more is
 answered SERVFAIL with EDE 0, as one over \fBtransfers\-out\fR, and the log has
 \fBquota reached (32 transfers over TLS at the same time)\fR. The secondary
-tries again. With a low limit on open files there are fewer, and a warning at
-the start says how many (\fBtls.transfers.limited\fR).
+tries again. A transfer counts here until the system of the secondary has the
+last octet, so one that keeps exactly 32 going can be refused now and then: stay
+below that. With a low limit on open files there are fewer, and a warning at the
+start says how many (\fBtls.transfers.limited\fR).
 .IP \(bu 2
 A transfer is over, and the log says \fBAXFR ended\fR, when the system of the
 secondary has the last octet of the zone; if the connection ends before that the
