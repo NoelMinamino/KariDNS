@@ -13,16 +13,16 @@ echo "==> Building dag binary for macOS (${ARCH}, version ${VERSION})..."
 mkdir -p "${OUT_DIR}"
 STAGE_DIR="$(mktemp -d -t dag-dmg-stage-XXXXXX)"
 
-if [ ! -f dag ] || [ ! -f dnsqps ] || [ ! -f dnsherd ]; then
+if [ ! -f dag ] || [ ! -f dnsqps ] || [ ! -f dnsswarm ]; then
     echo "==> Building dag binary for macOS (${ARCH}, version ${VERSION})..."
     ./configure --march=none --with-db-drivers=none
     make clean || true
-    make VERSION="${VERSION}" dag dnsqps dnsherd
+    make VERSION="${VERSION}" dag dnsqps dnsswarm
 else
     echo "==> Using existing dag binary for macOS (${ARCH}, version ${VERSION})..."
 fi
 
-cp dag dnsqps dnsherd "${STAGE_DIR}/"
+cp dag dnsqps dnsswarm "${STAGE_DIR}/"
 
 
 # 1. Create Standalone Binary Tarball
@@ -35,11 +35,11 @@ cp README.md "${TAR_STAGE}/dag-${VERSION}/" 2>/dev/null || true
 cp docs/dag.md "${TAR_STAGE}/dag-${VERSION}/" 2>/dev/null || true
 cp docs/dag_replay.md "${TAR_STAGE}/dag-${VERSION}/" 2>/dev/null || true
 cp docs/dnsqps.md "${TAR_STAGE}/dag-${VERSION}/" 2>/dev/null || true
-cp docs/dnsherd.md "${TAR_STAGE}/dag-${VERSION}/" 2>/dev/null || true
+cp docs/dnsswarm.md "${TAR_STAGE}/dag-${VERSION}/" 2>/dev/null || true
 cp "${STAGE_DIR}/dnsqps" "${TAR_STAGE}/dag-${VERSION}/"
-cp "${STAGE_DIR}/dnsherd" "${TAR_STAGE}/dag-${VERSION}/"
+cp "${STAGE_DIR}/dnsswarm" "${TAR_STAGE}/dag-${VERSION}/"
 cp man/dnsqps.1 "${TAR_STAGE}/dag-${VERSION}/"                   # dnsqps(1), generated from docs/dnsqps.md
-cp man/dnsherd.1 "${TAR_STAGE}/dag-${VERSION}/"
+cp man/dnsswarm.1 "${TAR_STAGE}/dag-${VERSION}/"
 cp man/dag-replay.1 "${TAR_STAGE}/dag-${VERSION}/"             # dag --replay (from docs/dag_replay.md)
 cp man/dag.1 "${TAR_STAGE}/dag-${VERSION}/"                    # the manual page (generated from docs/dag.md: make man)
 
@@ -53,17 +53,17 @@ DMG_STAGE="$(mktemp -d -t dag-dmg-root-XXXXXX)"
 mkdir -p "${DMG_STAGE}/bin"
 cp "${STAGE_DIR}/dag" "${DMG_STAGE}/bin/dag"
 cp "${STAGE_DIR}/dnsqps" "${DMG_STAGE}/bin/dnsqps"
-cp "${STAGE_DIR}/dnsherd" "${DMG_STAGE}/bin/dnsherd"
+cp "${STAGE_DIR}/dnsswarm" "${DMG_STAGE}/bin/dnsswarm"
 cp LICENSE "${DMG_STAGE}/" 2>/dev/null || true
 cp README.md "${DMG_STAGE}/" 2>/dev/null || true
 cp docs/dag.md "${DMG_STAGE}/" 2>/dev/null || true
 cp docs/dag_replay.md "${DMG_STAGE}/" 2>/dev/null || true
 cp docs/dnsqps.md "${DMG_STAGE}/" 2>/dev/null || true
-cp docs/dnsherd.md "${DMG_STAGE}/" 2>/dev/null || true
+cp docs/dnsswarm.md "${DMG_STAGE}/" 2>/dev/null || true
 cp man/dag.1 "${DMG_STAGE}/"
 cp man/dag-replay.1 "${DMG_STAGE}/"
 cp man/dnsqps.1 "${DMG_STAGE}/"
-cp man/dnsherd.1 "${DMG_STAGE}/"
+cp man/dnsswarm.1 "${DMG_STAGE}/"
 
 cat << 'EOF' > "${DMG_STAGE}/INSTALL.txt"
 DAG (DNS Anomaly Generator) - Installation Guide
@@ -74,14 +74,14 @@ To install the `dag` command into your system:
      sudo cp /Volumes/DAG/bin/dag /usr/local/bin/
   3. Ensure it is executable:
      sudo cp /Volumes/DAG/bin/dnsqps /usr/local/bin/
-     sudo cp /Volumes/DAG/bin/dnsherd /usr/local/bin/
-     sudo chmod +x /usr/local/bin/dag /usr/local/bin/dnsqps /usr/local/bin/dnsherd
-  4. The manual pages (man dag, man dag-replay, man dnsqps, man dnsherd):
+     sudo cp /Volumes/DAG/bin/dnsswarm /usr/local/bin/
+     sudo chmod +x /usr/local/bin/dag /usr/local/bin/dnsqps /usr/local/bin/dnsswarm
+  4. The manual pages (man dag, man dag-replay, man dnsqps, man dnsswarm):
      sudo mkdir -p /usr/local/share/man/man1
      sudo cp /Volumes/DAG/dag.1 /usr/local/share/man/man1/
      sudo cp /Volumes/DAG/dag-replay.1 /usr/local/share/man/man1/
      sudo cp /Volumes/DAG/dnsqps.1 /usr/local/share/man/man1/
-     sudo cp /Volumes/DAG/dnsherd.1 /usr/local/share/man/man1/
+     sudo cp /Volumes/DAG/dnsswarm.1 /usr/local/share/man/man1/
 
 To verify:
   dag www.google.com A @8.8.8.8

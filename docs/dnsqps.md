@@ -286,4 +286,4 @@ Exit status: 0 when the run was done and at least one answer came, 1 when querie
 
 ## SEE ALSO
 
-[`dnsherd(1)`](dnsherd.md), [`dag(1)`](dag.md), [`karidns(8)`](karidns.md), `dnsperf(1)`, `resperf(1)`.
+[`dnsswarm(1)`](dnsswarm.md), [`dag(1)`](dag.md), [`karidns(8)`](karidns.md), `dnsperf(1)`, `resperf(1)`.

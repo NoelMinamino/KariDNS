@@ -346,18 +346,18 @@ if wait_up 127.0.0.1 $PA m.test; then
         [ "${sz:-9999}" -le 1024 ] || { echo "q.log.0 is $sz bytes (over 1024)"; return; }
         grep -q "q[0-9]*\.m\.test" "$q0" "$TMP/alog/q.log" 2>/dev/null || echo "no query of q<N>.m.test in q.log.0 or q.log"
     }
-    qlog_rotated() { [ -z "$(qlog_state)" ]; }
+    # The state of the look that ended the loop is the result: a second look may land in a rotation.
     j=0
     qdeadline=$(( $(date +%s) + 30 ))
-    while ! qlog_rotated && [ "$(date +%s)" -lt "$qdeadline" ]; do
+    while qstate=$(qlog_state); [ -n "$qstate" ] && [ "$(date +%s)" -lt "$qdeadline" ]; do
         sleep 0.2
         answer 127.0.0.1 $PA q$((30 + j)).m.test A >/dev/null
         j=$((j + 1))
     done
-    if qlog_rotated; then
+    if [ -z "$qstate" ]; then
         ok "query log rotated (versions 2, size 1k)"
     else
-        fail "query log not rotated as configured ($(qlog_state); $j more queries): $(ls -l "$TMP/alog/" | tr '\n' ' ')"
+        fail "query log not rotated as configured ($qstate; $j more queries): $(ls -l "$TMP/alog/" | tr '\n' ' ')"
     fi
     # program zone over UDP/TCP, then enough to trip its rate limit (drop + slip)
     answer 127.0.0.1 $PA normal.prog.test A >/dev/null
