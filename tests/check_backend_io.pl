@@ -187,7 +187,7 @@ my @allow = (
 );
 
 # files that only the Backend runs, and headers whose functions only the manager calls (the calls in them are "manager" above)
-my @backend_only = qw(src/server/core/dns_tls_conn.c src/server/core/dns_tls_link.c src/server/core/dns_tls_msg.c src/server/core/dns_msg_serve.h src/server/core/dns_ctrl_wire.c);
+my @backend_only = qw(src/server/core/dns_tls_conn.c src/server/core/dns_tls_link.c src/server/core/dns_tls_msg.c src/server/core/dns_msg_serve.h src/server/core/dns_ctrl_wire.c src/server/core/dns_ctrl_enc.c);
 my @manager_only = qw(src/server/core/dns_ctrl_sup.h src/server/core/dns_tls_sup.h src/server/core/dns_child_sup.h);
 
 my ($root, $list);

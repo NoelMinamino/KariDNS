@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include "ctl_kcw.h"
+#include "dns_ctrl_enc.h"
 #include "dns_utils.h"
 #include "tls_msg.h"
 
@@ -71,6 +72,7 @@ static void f_syslog(int prio, const char *fmt, ...) {
     MUST(n > 0 && n < (int)sizeof(b));
     for (int i = 0; i < n; i++) MUST(b[i] >= ' ' && b[i] < 0x7f);      /* (a zone name of the peer is in it) */
 }
+int open_via_dir_cache(const char *path, int flags, mode_t mode, bool writable) { (void)path; (void)flags; (void)mode; (void)writable; errno = ENOENT; return -1; }      /* (linked with the names of zones, never called) */
 #define dns_mono_ms f_mono
 #define read f_read
 #define write f_write
@@ -100,12 +102,28 @@ static uint16_t op_run(void *arg, const ctrl_wire_req_t *q, ctrl_wire_answer_t *
     g_runs++;
     MUST(op && op->flags & CTL_OPF_BACKEND && (op->right & W.ceiling) == op->right && ctl_name_ok(q->peer) && ctl_tlv_check(q->tlv, q->len) == CTL_OK && a->len == 0 && a->cap == op->resp_max - CTL_ENV_LEN);
     a->tlv[0] = a->tlv[a->cap - 1] = 0;          /* (it is all there) */
+    ctrl_args_t g;
+    const char *why;
+    const uint16_t ok = ctrl_args_get(q, &g, &why);
+    MUST((ok == CTL_ST_OK) == (why[0] == 0) && (ok == CTL_ST_OK || ok == CTL_ST_BAD_REQUEST) && strlen(g.zone) < sizeof(g.zone) && strlen(g.view) < sizeof(g.view) && strlen(g.pattern) < sizeof(g.pattern) &&
+         strlen(g.cursor) < sizeof(g.cursor) && (ok != CTL_ST_OK || (g.limit >= 1 && g.limit <= CTRL_PAGE_MAX)));
     const uint8_t how = next();
     if (how & 1 && g_nlater) ctrl_wire_finish(&W, g_later[--g_nlater], CTL_ST_OK, NULL, 0);
     if (how & 2) ctrl_wire_ceiling(&W, next());
     if (how & 4 && q->later && g_nlater < 64) {
         g_later[g_nlater++] = q->later;
         return CTRL_WIRE_LATER;
+    }
+    if (how & 16) {                              /* text of the Backend as values, here with whatever is in the request */
+        char text[4096];
+        const size_t l = q->len < sizeof(text) ? q->len : sizeof(text) - 1;
+        memcpy(text, q->tlv, l);
+        text[l] = '\0';
+        if (how & 32) (void)ctrl_enc_rows(a, text);
+        else if (how & 64) (void)ctrl_enc_lines(a, text);
+        else (void)ctrl_enc_reply(a, text);
+        MUST(a->len <= a->cap && ctl_tlv_check(a->tlv, a->len) == CTL_OK);
+        a->len = 0;
     }
     const size_t n = how & 8 ? a->cap - CTL_TLV_HDR : (size_t)how * 7;
     MUST(ctl_tlv_put(a->tlv, a->cap, &a->len, CTL_T_TEXT, v, n) == CTL_OK);
