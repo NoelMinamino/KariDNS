@@ -1,0 +1,71 @@
+name: "karidns-ctrl"
+version: "__VERSION__"
+origin: "dns/karidns-ctrl"
+comment: "Remote control channel of KariDNS: the client, and the two processes of a server"
+arch: "__ARCH__"
+www: "https://github.com/NoelMinamino/KariDNS"
+maintainer: "NoelMinamino@users.noreply.github.com"
+prefix: "/usr/local"
+licenselogic: "single"
+licenses: [
+    "MIT"
+]
+desc: <<EOD
+karidns-ctrl controls a KariDNS server from another host, over UDP, with post-quantum keys (ML-KEM-1024 with P-384, ML-DSA-87).  On the
+host that controls it is a command; on the server karidns starts it and karidns-ctrl-tx when its configuration has a remote-control block.
+The package needs no other package of KariDNS: a host that only controls others has no server.
+EOD
+categories: [
+    "dns",
+    "net",
+    "sysutils"
+]
+provides: [ "karidns-ctrl" ]
+scripts: {
+    pre-install: <<EOD
+# pkg -r DIR: the users and the groups are made in DIR (pw -R), not on the host
+pw() { if [ -n "${PKG_ROOTDIR}" ]; then command pw -R "${PKG_ROOTDIR}" "$@"; else command pw "$@"; fi; }
+for u in karidns-ctrl karidns-ctrl-tx; do
+    pw groupshow $u >/dev/null 2>&1 || pw groupadd $u
+    pw usershow $u >/dev/null 2>&1 || pw useradd $u -g $u -h - -d /nonexistent -s /usr/sbin/nologin -c "KariDNS remote control"
+done
+EOD
+    post-install: <<EOD
+pw() { if [ -n "${PKG_ROOTDIR}" ]; then command pw -R "${PKG_ROOTDIR}" "$@"; else command pw "$@"; fi; }
+# the state directory of a server.  One that is there stays as it is: it has the key of the server and the list of the peers
+v="${PKG_ROOTDIR}/var/db/karidns"
+d="$v/ctrl"
+if [ ! -e "$v" ] && [ ! -L "$v" ]; then mkdir -p "$v" && chown root:wheel "$v" && chmod 0755 "$v"; fi
+if [ ! -e "$d" ] && [ ! -L "$d" ]; then
+    # as numbers: with pkg -r DIR the user is in the passwd of DIR, not in the host's
+    ids=$(pw usershow karidns-ctrl 2>/dev/null | cut -d: -f3,4)
+    [ -n "$ids" ] && mkdir -m 0700 "$d" && chown "$ids" "$d"
+fi
+EOD
+    post-deinstall: <<EOD
+echo "karidns-ctrl: the users karidns-ctrl and karidns-ctrl-tx and ${PKG_ROOTDIR}/var/db/karidns/ctrl (the key of this server and its peers) are left as they are."
+echo "Take the remote-control block out of karidns.conf: karidns does not start without the programs that it names."
+EOD
+}
+messages: [
+    {
+        type: "install"
+        message: <<EOD
+A server: write the block remote-control { ... } into options { } of karidns.conf (docs: karidns-ctrl(8)), then karicheck conf and a restart.
+A host that controls a server: karidns-ctrl enroll, with the code that `karictl remote enroll` prints on the server.
+The clocks of both hosts have to be right (ntpd).
+EOD
+    }
+    {
+        type: "upgrade"
+        message: <<EOD
+Update karidns and karidns-ctrl together, and restart karidns: remote control stays down while their versions do not fit.
+EOD
+    }
+]
+deps: {
+__DEPS__
+}
+files: {
+__FILES__
+}

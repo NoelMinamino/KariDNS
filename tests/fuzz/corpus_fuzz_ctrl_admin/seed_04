@@ -1,0 +1,5 @@
+rotate server-key=1
+rotate server-key=1 finish=1
+rotate server-key=1 finish=1 force=1
+remove name=a
+show

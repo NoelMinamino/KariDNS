@@ -13,13 +13,14 @@ ok()  { echo "  [OK] $1"; }
 bad() { echo "  [FAIL] $1"; FAIL=1; }
 T=$(mktemp -d "${TMPDIR:-/tmp}/ctl_lint.XXXXXX") || exit 1
 trap 'rm -rf "$T"' EXIT
+trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 LINT="perl $ROOT/tests/check_ctl_crypto_lint.pl"
 
 OUT=$($LINT 2>&1) && ok "this tree: $OUT" || bad "this tree: $OUT"
 
-mk() { rm -rf "$T/t"; mkdir -p "$T/t/src/ctl" "$T/t/tools/admin" "$T/t/src/server/core"; echo 'int x;' > "$T/t/src/ctl/ctl_a.c"; }
+mk() { rm -rf "$T/t"; mkdir -p "$T/t/src/ctl" "$T/t/src/ctrld" "$T/t/tools/admin" "$T/t/src/server/core"; echo 'int x;' > "$T/t/src/ctl/ctl_a.c"; }
 refused() {  # refused FILE 'CODE'
     mk; printf '%s\n' "int y;" "$2" >> "$T/t/$1"
     OUT=$($LINT --root "$T/t" 2>&1); RC=$?
@@ -38,6 +39,8 @@ for m in OSSL_KEM_PARAM_IKME OSSL_SIGNATURE_PARAM_DETERMINISTIC OSSL_SIGNATURE_P
     refused $A "f($m);"
 done
 refused src/ctl/ctl_selftest.c 'f("mu");'
+refused src/ctrld/ctrl_a.c 'f("ikme");'
+refused src/ctrld/ctrl_a.c 'x = rand();'
 refused src/ctl/ctl_selftest.c 'f(OSSL_SIGNATURE_PARAM_MESSAGE_ENCODING);'
 refused $A 'x = rand();'
 refused $A 'x = arc4random_uniform(5);'

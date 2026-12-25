@@ -15,6 +15,7 @@ LOGDIR=$(mktemp -d "${KARI_TMP:-${TMPDIR:-/tmp}}/ci_dnsqps.XXXXXX") || exit 1
 LOG="$LOGDIR/dnsqps_build.log"
 SPID=""
 trap '[ -z "$SPID" ] || kill "$SPID" 2>/dev/null; rm -rf "$LOGDIR" 2>/dev/null || true' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 build() { # make target...: the sources of dnsqps and dnsherd are rebuilt, and a warning in them is a failure
     rm -f tools/dnsqps/dnsqps*.o tools/dnsherd/dnsherd*.o tools/common/dq_*.o tests/test_dnsqps*.o tests/test_dnsherd*.o test_dq_plat test_dq_plat.exe

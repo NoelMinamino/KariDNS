@@ -75,16 +75,7 @@ FAILS=0
 ok()   { echo "  [OK] $1"; PASS=$((PASS + 1)); }
 fail() { echo "  [FAIL] $1"; FAILS=$((FAILS + 1)); }
 
-# free_port: print a free high port (UDP and TCP)
-free_port() {
-    perl -MIO::Socket::INET -e '
-        for (1..200) { my $p = 20000 + int(rand(20000));
-            my $u = IO::Socket::INET->new(Proto=>"udp", LocalAddr=>"127.0.0.1", LocalPort=>$p) or next;
-            my $t = IO::Socket::INET->new(Proto=>"tcp", LocalAddr=>"127.0.0.1", LocalPort=>$p, Listen=>1) or next;
-            print $p; exit 0 } exit 1'
-}
-if [ -n "${KARI_PORT_BASE:-}" ]; then PORT=$(kari_port 0); else PORT=$(free_port); fi
-[ -n "$PORT" ] || { echo "FAIL: no free port"; exit 1; }
+PORT=$(kari_port 0)
 
 # write_conf <file> <options-body> [extra top-level text]
 write_conf() {
@@ -191,7 +182,7 @@ expect_refused "port 53 (daemon mode)" "ports below 1024" "$TMP/p53d.conf"
 expect_refused "-p 53 override" "ports below 1024" -f -p 53 "$TMP/nouser.conf"
 
 # a TCP port held by another process (without SO_REUSEPORT)
-if [ -n "${KARI_PORT_BASE:-}" ]; then BUSY_PORT=$(kari_port 10); else BUSY_PORT=$(free_port); fi
+BUSY_PORT=$(kari_port 10)
 perl -MIO::Socket::INET -e '
     my $t = IO::Socket::INET->new(Proto=>"tcp", LocalAddr=>"127.0.0.1", LocalPort=>$ARGV[0], Listen=>1, ReuseAddr=>0) or exit 1;
     sleep 30' "$BUSY_PORT" &

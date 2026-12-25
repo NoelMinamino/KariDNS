@@ -36,6 +36,7 @@ cleanup() {
     rm -rf "$T"
 }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+trap 'exit 129' HUP
 pg_setup own16 || exit 0
 if [ "$(psql -X -q -At -d "$PGMAINT" -c "SELECT rolsuper FROM pg_roles WHERE rolname = current_user")" != t ]; then
     echo "SKIP: the PostgreSQL user is not a superuser (the test makes an owner and sessions as other roles)"

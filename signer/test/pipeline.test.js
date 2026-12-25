@@ -137,7 +137,7 @@ function setup(conf = SQLITE_CONF, over = {}) {
         if (code) return res(code, '', state.stderr.sign ?? 'karidns-signzone: fatal: boom');
         state.seen.push(['sign', argv, fs.readFileSync(argv[argv.length - 1], 'utf8'), readRecords(opts.fd3)]);
         fs.writeFileSync(argv[argv.indexOf('-f') + 1], '; signed zone\n');
-        return res(0);
+        return res(0, '', state.stderr.signed ?? '');
       }
       case 'karicheck':
         return code ? res(code, 'zone.dnssec.thing: error', '') : res(0, 'ok\n');
@@ -207,6 +207,18 @@ test('a zone that is signed already: key dnskey, export, sign, check, import; th
     empty(s.work);
     noSecrets(...s.logs, JSON.stringify(out));
     noKeyInArgv(s.calls);
+  } finally { s.done(); }
+});
+
+test('what karidns-signzone says in a run that succeeds goes into warnings (the log) and the notice (last_warning)', async () => {
+  const said = 'karidns-signzone: warning: zone example.test.: the key with algorithm 13 and key tag 44544: line 7 ("Successor:"): private key is invalid';
+  const advice = 'karidns-signzone: warning: opt-out: RFC 9276 recommends it only for very large, sparsely signed zones';
+  const s = setup(SQLITE_CONF, { keys: [row(KSK, 257), row(ZSK, 256)], stderr: { signed: `${said}\n\n${advice}\nkaridns-signzone: warning: second\u0007 line\n` } });
+  try {
+    const out = await signZone(s.ctx, JOB);
+    assert.equal(out.status, 'signed');
+    assert.deepEqual(out.warnings, [said, advice, 'karidns-signzone: warning: second? line']);
+    assert.equal(out.notice, `${said}; karidns-signzone: warning: second? line`);
   } finally { s.done(); }
 });
 

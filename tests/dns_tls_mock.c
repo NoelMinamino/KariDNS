@@ -6,6 +6,7 @@
  *                                      DIR/expired.pem and DIR/expired.key (the same, over since yesterday),
  *                                      DIR/cn-only.pem and DIR/cn-only.key (the name in the Subject only, no subjectAltName)
  *   dns_tls_mock --serve DIR [options] serves on 127.0.0.1, a port of its own ("port N" on stdout)
+ *     --port N           this port: for dig as the client, which can get the port of a server for itself when it is an ephemeral one (kari_port_outside() in tests/lib_proc.sh)
  *     --cert NAME        DIR/NAME.pem and DIR/NAME.key instead of server
  *     --tls12, --tls13   only that version
  *     --no-alpn          no protocol is selected            --no-tickets       no session can be resumed
@@ -126,7 +127,7 @@ static int make_certs(const char *dir) {
 /* ---------------------------------------------------------------- what was seen, and how to behave */
 static atomic_ulong n_conns, n_active, n_full, n_resumed, n_failed, n_v12, n_v13, n_alpn_dot, n_alpn_none, n_sni_ok, n_sni_none, n_sni_other, n_queries, n_unpadded, n_badpad, n_noopt, n_multiopt,
     n_maxdepth, n_maxconn, n_notify, n_bad_ends;
-static struct { bool tls12, tls13, no_alpn, no_tickets, dribble, abrupt, dup, spout, look_end, never_close, doh; unsigned long stall, hold, big, close_after, cut_after, garbage_after, key_update; const char *cert, *trace; } o = { .cert = "server" };
+static struct { bool tls12, tls13, no_alpn, no_tickets, dribble, abrupt, dup, spout, look_end, never_close, doh; unsigned long stall, hold, big, close_after, cut_after, garbage_after, key_update, port; const char *cert, *trace; } o = { .cert = "server" };
 static SSL_CTX *g_ctx;
 static atomic_flag g_spouting = ATOMIC_FLAG_INIT;
 static volatile sig_atomic_t g_stop;
@@ -454,6 +455,8 @@ static int serve_main(const char *dir) {
     memset(&sa, 0, sizeof sa);
     sa.sin_family = AF_INET;
     sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = htons((uint16_t)o.port);
+    if (o.port) setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &(int){ 1 }, sizeof(int));   /* (the connections of the run before) */
     if (ls < 0 || bind(ls, (struct sockaddr *)&sa, sizeof sa) < 0 || listen(ls, 1024) < 0 || getsockname(ls, (struct sockaddr *)&sa, &sl) < 0) die("the listener");
     signal(SIGPIPE, SIG_IGN);
     signal(SIGTERM, on_term);
@@ -493,7 +496,7 @@ int main(int argc, char **argv) {
         { "--tls12", &o.tls12, NULL }, { "--tls13", &o.tls13, NULL }, { "--no-alpn", &o.no_alpn, NULL }, { "--no-tickets", &o.no_tickets, NULL }, { "--dribble", &o.dribble, NULL }, { "--abrupt", &o.abrupt, NULL },
         { "--dup", &o.dup, NULL }, { "--spout", &o.spout, NULL }, { "--look-end", &o.look_end, NULL }, { "--never-close", &o.never_close, NULL }, { "--doh", &o.doh, NULL },
         { "--stall", NULL, &o.stall }, { "--hold", NULL, &o.hold }, { "--big", NULL, &o.big }, { "--close-after", NULL, &o.close_after }, { "--cut-after", NULL, &o.cut_after },
-        { "--garbage-after", NULL, &o.garbage_after }, { "--key-update", NULL, &o.key_update } };
+        { "--garbage-after", NULL, &o.garbage_after }, { "--key-update", NULL, &o.key_update }, { "--port", NULL, &o.port } };
     if (argc == 3 && !strcmp(argv[1], "--certs")) return make_certs(argv[2]);
     if (argc < 3 || strcmp(argv[1], "--serve")) { fprintf(stderr, "usage: dns_tls_mock --certs DIR | --serve DIR [options]\n"); return 2; }
     for (int i = 3; i < argc; i++) {

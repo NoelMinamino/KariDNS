@@ -112,6 +112,8 @@ EOF
 }
 ctl() { "$KARICTL" -f "$W/ctl.conf" -s "$W/ctl.sock" "$@"; }
 tls_pid() { pgrep -P "$PID" karidns-tls 2>/dev/null | head -1; }
+# the Backend: the child with the thread kd-tls.  Not "a child named karidns in capability mode": karidns-tls is one too, and pgrep lists the processes by the PID hash, not by age
+backend_pid() { for _p in $(pgrep -P "$PID" karidns); do procstat -t "$_p" 2>/dev/null | grep -q kd-tls && { echo "$_p"; return; }; done; }
 stat_of() { ctl tlsstats 2>/dev/null | sed -n "s/^tls\.$1=//p"; }
 # wait_for SECONDS COMMAND...: until it succeeds
 wait_for() {
@@ -242,10 +244,10 @@ holds() { # CORE: how many of the four are in it
     echo $_h
 }
 if [ "$(id -u)" -eq 0 ] && command -v gcore >/dev/null 2>&1; then
-    BE=$(pgrep -P "$PID" karidns 2>/dev/null | while read -r p; do procstat -s "$p" 2>/dev/null | awk -v p="$p" '$1 == p && $10 ~ /C/ { print p; exit }'; done | head -1)
+    BE=$(backend_pid)
     if gcore -c "$W/tls.core" "$TP" >/dev/null 2>&1 && [ -s "$W/tls.core" ] && gcore -c "$W/be.core" "${BE:-$PID}" >/dev/null 2>&1 && [ -s "$W/be.core" ]; then
         grep -aq 'BEGIN\|karidns-dot' "$W/tls.core" && [ "$(holds "$W/be.core")" -ge 2 ] && [ "$(holds "$W/tls.core")" = 0 ] && pass "no TSIG secret in the memory of karidns-tls (the Backend's has $(holds "$W/be.core") of 4)" \
-            || fail "TSIG secrets: $(holds "$W/tls.core") of 4 in the memory of karidns-tls, $(holds "$W/be.core") in the Backend's"
+            || fail "TSIG secrets: $(holds "$W/tls.core") of 4 in the memory of karidns-tls, $(holds "$W/be.core") in the Backend's (PID and name: $(ps -o pid=,comm= -p "$TP,${BE:-$PID}" | tr '\n' ';') karidns-tls $TP, Backend ${BE:-not found})"
     else
         skip "gcore gives no memory image here: the TSIG secrets are not looked for"
     fi
@@ -414,7 +416,7 @@ echo "$o" | grep -q ' 4\.0 secs' && pass "edns-tcp-keepalive tells 4.0 s" || fai
 new_cert one.crt two.key
 OLD=$(tls_pid)
 _l=$(wc -l < "$W/s.log")
-B=$(pgrep -P "$PID" karidns | while read -r p; do procstat -t "$p" 2>/dev/null | grep -q kd-tls && echo "$p"; done | head -1)
+B=$(backend_pid)
 [ -n "$B" ] && kill -SEGV "$B" || fail "no Backend to crash"
 other() { _tp=$(tls_pid); [ -n "$_tp" ] && [ "$_tp" != "$OLD" ]; }
 now_down() { tail -n "+$((_l + 1))" "$W/s.log" | grep -q "listener 127.0.0.1#$T has no usable certificate"; }
@@ -423,7 +425,7 @@ wait_for 30 other && wait_for 10 udp_ok && wait_for 10 now_down && serves "$T2" 
 new_cert one.crt one.key
 crash() {
     OLD=$(tls_pid); _l=$(wc -l < "$W/s.log")
-    B=$(pgrep -P "$PID" karidns | while read -r p; do procstat -t "$p" 2>/dev/null | grep -q kd-tls && echo "$p"; done | head -1)
+    B=$(backend_pid)
     [ -n "$B" ] && kill -SEGV "$B" || fail "no Backend to crash"
 }
 since() { tail -n "+$((_l + 1))" "$W/s.log" | grep -q "$1"; }

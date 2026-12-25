@@ -18,6 +18,15 @@ options {
     //   tls dot { cert-file "/usr/local/etc/karidns/tls/dot.crt"; key-file "/usr/local/etc/karidns/tls/dot.key"; };
     // 例: listen-on { 127.0.0.1; };  listen-on port 5353 { 192.0.2.1; };  listen-on-v6 { none; };
 
+    // リモート制御 (0.8、UDP ポート 954): 他のホストの karidns-ctrl からこのサーバーを制御する。書かなければ何も起動しない。
+    // パッケージ karidns-ctrl が必要。docs/karidns-ctrl.md を参照。変更の反映には再起動が必要 (allow-from と permissions-ceiling は reload でよい)
+    // remote-control {
+    //     listen-on { 192.0.2.1; };                       // このホストのアドレス (any は書けない)
+    //     allow-from { 198.51.100.0/24; };
+    //     permissions-ceiling { read; reload-zone; };
+    //     user "karidns-ctrl"; tx-user "karidns-ctrl-tx";
+    // };
+
     // blackhole: リストに一致する送信元からのリクエストは、応答せずに捨てる (UDP も TCP も)。
     // 先頭に一致した要素で決まる ("!192.0.2.1;" だけでは何も捨てない。それ以外を捨てるなら
     // "!192.0.2.1; any;")。reload で反映できる

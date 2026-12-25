@@ -289,6 +289,24 @@ static void say(ctl_resp_t *r, int level, const char *what, const char *peer) {
     r->cb.log(r->cb.arg, level, t);
 }
 
+/* what somebody outside can bring about again and again is said once a minute at most */
+static bool minute(uint64_t *last, uint64_t mono) {
+    if (*last && mono - *last < 60 * CTL_SEC) return false;
+    *last = mono ? mono : 1;
+    return true;
+}
+
+/* writes `peers`, for every change of it: whatever the change was, a revocation that could not be stored before is in the file now */
+static int peers_save(void *arg) {
+    ctl_resp_t *r = arg;
+    const int rc = r->cb.save_peers(r->cb.arg);
+    if (rc == CTL_OK && r->unsaved) {
+        r->unsaved = false;
+        say(r, CTL_LOG_NOTICE, "the revocation or removal that could not be stored before is stored now", NULL);
+    }
+    return rc;
+}
+
 static unsigned loc_slot(const ctl_resp_t *r, const uint8_t *locator) { return (unsigned)(dns_siphash24(locator, CTL_LOCATOR_LEN, r->hash_key) % CTL_LOC_HASH); }
 
 /* at most 512 of 1,024 places are used, so a probe always ends */
@@ -372,7 +390,7 @@ static int loc_retire(ctl_resp_t *r, int i, bool key_too, const ctl_session_t *k
     const uint8_t k = l->key, state = p->state[k];
     l->used = false;
     if (key_too) p->state[k] = CTL_KEY_NONE;
-    const int rc = r->cb.save_peers(r->cb.arg);
+    const int rc = peers_save(r);
     l->used = true;
     if (rc != CTL_OK) {
         p->state[k] = state;
@@ -383,15 +401,15 @@ static int loc_retire(ctl_resp_t *r, int i, bool key_too, const ctl_session_t *k
     return CTL_OK;
 }
 
-/* the key rules of 9.3 */
-static bool key_refused(const ctl_resp_t *r, const uint8_t h[CTL_HASH_LEN]) {
-    for (unsigned i = 0; i < r->nrevoked; i++) if (memcmp(r->revoked[i], h, CTL_HASH_LEN) == 0) return true;
-    if (memcmp(h, r->server[0].h, CTL_HASH_LEN) == 0 || (r->have_next && memcmp(h, r->server[1].h, CTL_HASH_LEN) == 0)) return true;
+/* the key rules of 9.3.  NULL: it can be used; else why not */
+static const char *key_refused(const ctl_resp_t *r, const uint8_t h[CTL_HASH_LEN]) {
+    for (unsigned i = 0; i < r->nrevoked; i++) if (memcmp(r->revoked[i], h, CTL_HASH_LEN) == 0) return "was revoked";
+    if (memcmp(h, r->server[0].h, CTL_HASH_LEN) == 0 || (r->have_next && memcmp(h, r->server[1].h, CTL_HASH_LEN) == 0)) return "is the key of this server";
     for (unsigned i = 0; i < CTL_PEERS; i++) {
         const ctl_peer_t *p = &r->peer[i];
-        for (int k = 0; p->used && k < 2; k++) if (p->state[k] && memcmp(p->key[k].h, h, CTL_HASH_LEN) == 0) return true;
+        for (int k = 0; p->used && k < 2; k++) if (p->state[k] && memcmp(p->key[k].h, h, CTL_HASH_LEN) == 0) return "belongs to a peer already";
     }
-    return false;
+    return NULL;
 }
 
 /* === responder: handshake (7.2) =================================================================================================================== */
@@ -457,7 +475,18 @@ static bool en1_genuine(ctl_resp_t *r, hs_in_t *h) {
     if (!ok || ctl_params_get(h->plain, false, &h->params_i) != CTL_OK || ctl_name_get(h->plain + CTL_E1_OFF_NAME, name) != CTL_OK) return false;
     if (ctl_sig_from_pub(r->c, h->plain + CTL_E1_OFF_PK, &k) != CTL_OK) return false;
     h->sig_i = h->plain + CTL_E1_OFF_SIG;
-    if (key_refused(r, k.h) || ctl_e1(r->c, h->hdr, r->server[0].h, h->body, h->plain, h->th1) != CTL_OK || ctl_verify(r->c, &k, h->th1, CTL_CTX_EN1, h->sig_i) != CTL_OK) {
+    if (ctl_e1(r->c, h->hdr, r->server[0].h, h->body, h->plain, h->th1) != CTL_OK || ctl_verify(r->c, &k, h->th1, CTL_CTX_EN1, h->sig_i) != CTL_OK) {
+        ctl_sig_free(&k);
+        return false;
+    }
+    const char *const refused = key_refused(r, k.h);
+    if (refused) {                                                       /* said here, where root waits for this client, and to nobody else */
+        if (!w->refused) {
+            char t[200];
+            snprintf(t, sizeof(t), "enrollment: a client has the right code, but its key %s: it gets no answer.  It needs a new key", refused);
+            say(r, CTL_LOG_NOTICE, t, NULL);
+        }
+        w->refused = refused;
         ctl_sig_free(&k);
         return false;
     }
@@ -542,7 +571,7 @@ static void answer(ctl_resp_t *r, hs_in_t *h) {
     const int place = ctl_sesstab_plan(&r->sess, h->peer, &replaces);
     const uint32_t index = new_index(r);
     if (place < 0 || !index) {
-        if (r->sess.full % 100 == 1) say(r, CTL_LOG_WARNING, "the session table is full, a handshake was dropped", NULL);
+        if (minute(&r->full_logged, mono)) say(r, CTL_LOG_WARNING, "the session table is full, a handshake was dropped", NULL);
         drop(r, CTL_D_LIMIT, mono);
         return;
     }
@@ -564,10 +593,7 @@ static void answer(ctl_resp_t *r, hs_in_t *h) {
         return;
     }
     if (l && ctl_replay_persist(&r->replay, l->replay) != CTL_OK) {      /* S14: without the record there is no answer */
-        if (!r->storage_logged || mono - r->storage_logged >= 60 * CTL_SEC) {
-            say(r, CTL_LOG_ERROR, "the replay file cannot be written; no handshake is answered", NULL);
-            r->storage_logged = mono ? mono : 1;
-        }
+        if (minute(&r->storage_logged, mono)) say(r, CTL_LOG_ERROR, "the replay file cannot be written; no handshake is answered", NULL);
         OPENSSL_cleanse(&t, sizeof(t));
         ctl_session_free(s);
         free(s);
@@ -583,6 +609,7 @@ static void answer(ctl_resp_t *r, hs_in_t *h) {
     ctl_rpc_attach(&r->rpc, s);
     ctl_sesstab_put(&r->sess, place, replaces, s);
     r->handshakes++;
+    if (l) l->met = h->now.wall;
     const uint8_t type = h->enroll ? CTL_EN2 : CTL_HS2;
     const uint8_t *ftk = h->enroll ? r->win.keys.ftk.r2i : l->ftk.r2i;
     for (unsigned k = 0; k < ctl_frag_count(type); k++) {
@@ -649,6 +676,7 @@ static void handshake(ctl_resp_t *r, ctl_now_t now, const ctl_addr_t *src, const
         return;
     }
     if (!ctl_budget_verify(&r->budget, b, src, now.mono)) {                                                 /* S8 */
+        if (minute(&r->verify_logged, now.mono)) say(r, CTL_LOG_WARNING, l ? ": more handshakes come than its budget allows; what is above that is dropped before the signature is checked" : "more handshakes come for the enrollment window than its budget allows; what is above that is dropped before the signature is checked", l ? r->peer[l->peer].name : NULL);
         drop(r, CTL_D_VERIFY_BUDGET, now.mono);
         return;
     }
@@ -700,7 +728,7 @@ static bool key_activate(ctl_resp_t *r, ctl_session_t *s) {
     if (p->state[k] != CTL_KEY_PENDING) return true;
     const int old = loc_of(r, l->peer, o, -1);
     p->state[k] = CTL_KEY_ACTIVE;
-    if (old >= 0 ? loc_retire(r, old, true, NULL) != CTL_OK : r->cb.save_peers(r->cb.arg) != CTL_OK) {
+    if (old >= 0 ? loc_retire(r, old, true, NULL) != CTL_OK : peers_save(r) != CTL_OK) {
         p->state[k] = CTL_KEY_PENDING;
         say(r, CTL_LOG_ERROR, ": the new key was used but could not be stored", p->name);
         return false;
@@ -816,7 +844,7 @@ static int next_locator(ctl_resp_t *r, unsigned peer, uint8_t key, uint64_t mono
     const int rec = ctl_replay_create(&r->replay, locator);
     if (rec < 0) return -1;
     const int l = loc_add(r, peer, key, 1, locator, rec, mono);
-    if (l >= 0 && r->cb.save_peers(r->cb.arg) == CTL_OK) return l;
+    if (l >= 0 && peers_save(r) == CTL_OK) return l;
     if (l >= 0) loc_drop(r, l, NULL);
     else ctl_replay_release(&r->replay, rec);
     return -1;
@@ -891,7 +919,7 @@ static uint16_t op_rotate(ctl_resp_t *r, ctl_session_t *s, ctl_now_t now, const 
     p->state[other] = CTL_KEY_PENDING;
     p->since[other] = now.wall;
     const int n = loc_add(r, s->peer, other, 0, locator, rec, now.mono);
-    if (n >= 0 && r->cb.save_peers(r->cb.arg) == CTL_OK) {
+    if (n >= 0 && peers_save(r) == CTL_OK) {
         say(r, CTL_LOG_NOTICE, ": a new key was stored; it becomes active when it is used", p->name);
         return CTL_ST_OK;
     }
@@ -907,9 +935,14 @@ static uint16_t op_next_ack(ctl_resp_t *r, unsigned peer) {
     if (!r->have_next || loc_of(r, peer, -1, 1) < 0) return CTL_ST_PRECONDITION;
     const bool was = p->next_acked;
     p->next_acked = true;
-    if (was || r->cb.save_peers(r->cb.arg) == CTL_OK) return CTL_ST_OK;
+    if (was || peers_save(r) == CTL_OK) return CTL_ST_OK;
     p->next_acked = false;
     return CTL_ST_FAILED;
+}
+
+static void unsaved_drop(ctl_resp_t *r, unsigned k) {
+    memmove(r->unsaved_peer + k, r->unsaved_peer + k + 1, (r->nunsaved - k - 1) * sizeof(r->unsaved_peer[0]));
+    r->nunsaved--;
 }
 
 /* the PENDING peer becomes a real one: record, `peers`, memory (9.2 step 8) */
@@ -931,7 +964,7 @@ static int window_approve(ctl_resp_t *r, ctl_now_t now) {
     p->key[0] = w->key;
     ctl_peer_budget_init(&p->budget, now.mono);
     const int l = loc_add(r, (unsigned)i, 0, 0, w->locator, rec, now.mono);
-    if (l < 0 || r->cb.save_peers(r->cb.arg) != CTL_OK) {
+    if (l < 0 || peers_save(r) != CTL_OK) {
         if (l >= 0) loc_drop(r, l, NULL);
         else ctl_replay_release(&r->replay, rec);
         memset(&p->key[0], 0, sizeof(p->key[0]));                        /* the window still owns it */
@@ -940,6 +973,11 @@ static int window_approve(ctl_resp_t *r, ctl_now_t now) {
         return CTL_ERR_IO;
     }
     memset(&w->key, 0, sizeof(w->key));
+    /* The name is another peer's from now on: what is noted about the last one (it is stored by now) would answer for this one after it has gone */
+    for (unsigned k = 0; k < r->nunsaved;) {
+        if (strcmp(r->unsaved_peer[k].name, p->name) == 0) unsaved_drop(r, k);
+        else k++;
+    }
     ctl_fpr_text(p->key[0].h, fpr);
     snprintf(t, sizeof(t), " enrolled and approved, key fingerprint %s", fpr);
     say(r, CTL_LOG_NOTICE, t, p->name);
@@ -1023,6 +1061,12 @@ int ctl_resp_cancel(ctl_resp_t *r, ctl_now_t now) {
 }
 
 int ctl_resp_load_revoked(ctl_resp_t *r, const uint8_t h_pk[CTL_HASH_LEN]) {
+    if (r->nrevoked == CTL_REVOKED_MAX) {                                /* a revocation never fails for want of room (10.3) */
+        memmove(r->revoked[0], r->revoked[1], (CTL_REVOKED_MAX - 1) * sizeof(r->revoked[0]));
+        memcpy(r->revoked[CTL_REVOKED_MAX - 1], h_pk, CTL_HASH_LEN);
+        say(r, CTL_LOG_WARNING, "the list of revoked keys is full; the oldest one is forgotten, and that key could be enrolled again", NULL);
+        return CTL_OK;
+    }
     uint8_t (*n)[CTL_HASH_LEN] = realloc(r->revoked, (r->nrevoked + 1) * sizeof(*n));
     if (!n) return CTL_ERR;
     r->revoked = n;
@@ -1034,41 +1078,66 @@ static void peer_locators_drop(ctl_resp_t *r, unsigned peer) {
     for (int i = 0; i < CTL_LOCATORS; i++) if (r->loc[i].used && r->loc[i].peer == peer) loc_drop(r, i, NULL);
 }
 
-int ctl_resp_revoke(ctl_resp_t *r, const char *name) {
+static int peer_out(ctl_resp_t *r, const char *name, bool revoke) {
     const int i = ctl_resp_find_peer(r, name);
-    if (i < 0) return CTL_ERR_NOT_FOUND;
+    if (i < 0) {                                                         /* once more, after the file could not be written */
+        unsigned k = 0;
+        while (k < r->nunsaved && (r->unsaved_peer[k].revoked != revoke || strcmp(r->unsaved_peer[k].name, name) != 0)) k++;
+        const bool was = k < r->nunsaved;
+        if (r->unsaved && peers_save(r) != CTL_OK) return was ? CTL_ERR_IO : CTL_ERR_NOT_FOUND;
+        if (!was) return CTL_ERR_NOT_FOUND;
+        unsaved_drop(r, k);
+        return CTL_OK;
+    }
     ctl_peer_t *p = &r->peer[i];
     int rc = CTL_OK;
-    for (int k = 0; k < 2; k++) if (p->state[k] && ctl_resp_load_revoked(r, p->key[k].h) != CTL_OK) rc = CTL_ERR_IO;
+    for (int k = 0; revoke && k < 2; k++) if (p->state[k] && ctl_resp_load_revoked(r, p->key[k].h) != CTL_OK) rc = CTL_ERR_IO;
     bool mine[CTL_LOCATORS];
     for (int l = 0; l < CTL_LOCATORS; l++) {                             /* `peers` is written first, without them (10.3 step 1) */
         mine[l] = r->loc[l].used && r->loc[l].peer == (unsigned)i;
         if (mine[l]) r->loc[l].used = false;
     }
     p->used = false;
-    if (r->cb.save_peers(r->cb.arg) != CTL_OK) rc = CTL_ERR_IO;
+    if (peers_save(r) != CTL_OK) {
+        rc = CTL_ERR_IO;
+        if (!r->unsaved) r->nunsaved = 0;                                /* (those of an earlier time are stored) */
+        r->unsaved = true;
+        if (r->nunsaved < CTL_UNSAVED) {
+            r->unsaved_peer[r->nunsaved].revoked = revoke;
+            memcpy(r->unsaved_peer[r->nunsaved++].name, p->name, CTL_NAME_LEN);
+        }
+    }
     p->used = true;
     for (int l = 0; l < CTL_LOCATORS; l++) if (mine[l]) r->loc[l].used = true;
-    if (rc == CTL_OK) say(r, CTL_LOG_NOTICE, " revoked", p->name);
-    else say(r, CTL_LOG_CRIT, " revoked in memory only: a restart would bring it back", p->name);
+    if (rc == CTL_OK) say(r, CTL_LOG_NOTICE, revoke ? " revoked" : " removed; its key is not revoked", p->name);
+    else if (revoke) say(r, CTL_LOG_CRIT, " revoked in memory only: a restart would bring it back.  Correct the state directory and revoke it once more before that", p->name);
+    else say(r, CTL_LOG_CRIT, " removed in memory only: a restart would bring it back.  Correct the state directory and remove it once more before that", p->name);
     peer_locators_drop(r, (unsigned)i);
     ctl_sesstab_drop_all(&r->sess, i, -1, NULL);
     peer_clear(r, (unsigned)i);
     return rc;
 }
 
-int ctl_resp_reset_clock(ctl_resp_t *r, ctl_now_t now, const char *name, uint64_t *locked_until) {
-    const int i = ctl_resp_find_peer(r, name);
-    *locked_until = 0;
-    if (i < 0) return CTL_ERR_NOT_FOUND;
-    for (int l = 0; l < CTL_LOCATORS; l++) {
-        uint64_t until;
-        if (!r->loc[l].used || r->loc[l].peer != (unsigned)i) continue;
-        const int rc = ctl_replay_reset_clock(&r->replay, r->loc[l].replay, now, r->cb.save_peers, r->cb.arg, &until);
-        if (rc != CTL_OK) return rc;
-        if (until > *locked_until) *locked_until = until;
+int ctl_resp_revoke(ctl_resp_t *r, const char *name) { return peer_out(r, name, true); }
+int ctl_resp_remove(ctl_resp_t *r, const char *name) { return peer_out(r, name, false); }
+
+unsigned ctl_resp_policy(ctl_resp_t *r, ctl_now_t now, uint32_t ceiling) {
+    const uint32_t lost = r->ceiling & ~ceiling;
+    unsigned n = 0;
+    r->ceiling = ceiling;
+    for (int i = 0; i < CTL_SESSIONS; i++) {
+        ctl_session_t *s = r->sess.s[i];
+        if (!s) continue;
+        const bool here = !r->cb.allowed || r->cb.allowed(r->cb.arg, &s->remote);
+        if (here && (s->enroll || !(r->peer[s->peer].rights & lost))) continue;
+        if (here) {
+            ctl_conn_close(&s->conn, CTL_CLOSE_SHUTDOWN);
+            flush(r, s, now.mono);
+        }
+        ctl_sesstab_drop(&r->sess, i);
+        n++;
     }
-    return CTL_OK;
+    return n;
 }
 
 static void server_state_clear(ctl_resp_t *r) {                          /* there is one server key, and nothing to confirm */
@@ -1092,7 +1161,7 @@ int ctl_resp_rotate_server(ctl_resp_t *r, bool drop_pending) {
     if (rc == CTL_OK) rc = ctl_sig_from_seed(r->c, r->seed[1], &r->server[1]);
     if (rc != CTL_OK) return rc;
     server_state_clear(r);
-    if (r->cb.save_peers(r->cb.arg) != CTL_OK || r->cb.save_server(r->cb.arg, r->seed[0], r->seed[1]) != CTL_OK) {
+    if (peers_save(r) != CTL_OK || r->cb.save_server(r->cb.arg, r->seed[0], r->seed[1]) != CTL_OK) {
         ctl_sig_free(&r->server[1]);
         OPENSSL_cleanse(r->seed[1], CTL_SIGSEED_LEN);
         return CTL_ERR_IO;
@@ -1120,7 +1189,7 @@ int ctl_resp_rotate_finish(ctl_resp_t *r, ctl_now_t now, bool force, unsigned *u
         gone[l] = r->loc[l].used && (r->loc[l].server == 0 || out[r->loc[l].peer]);
         if (gone[l]) r->loc[l].used = false;
     }
-    int rc = r->cb.save_peers(r->cb.arg);
+    int rc = peers_save(r);
     for (int i = 0; i < CTL_PEERS; i++) if (out[i]) r->peer[i].used = true;
     for (int l = 0; l < CTL_LOCATORS; l++) if (gone[l]) r->loc[l].used = true;
     if (rc != CTL_OK) return CTL_ERR_IO;
@@ -1210,12 +1279,8 @@ int ctl_resp_load_peer(ctl_resp_t *r, const ctl_peer_load_t *in, ctl_now_t now) 
     for (int l = 0; ok && l < CTL_LOCATORS_PER_PEER; l++) {
         if (!in->loc[l].used) continue;
         const uint8_t server = r->have_next ? in->loc[l].server : 0;     /* finish was interrupted after server.key: NEXT is the current key now */
-        ok = in->loc[l].key < 2 && server < 2 && p->state[in->loc[l].key] && in->loc[l].nblocks <= CTL_BLOCKS && loc_find(r, in->loc[l].locator) < 0;
-        const int at = ok ? loc_add(r, (unsigned)i, in->loc[l].key, server, in->loc[l].locator, -1, now.mono) : -1;
-        ok = at >= 0;
-        if (!ok) break;
-        r->loc[at].nblocks = in->loc[l].nblocks;
-        memcpy(r->loc[at].block, in->loc[l].block, sizeof(r->loc[at].block));
+        ok = in->loc[l].key < 2 && server < 2 && p->state[in->loc[l].key] && loc_find(r, in->loc[l].locator) < 0;
+        ok = ok && loc_add(r, (unsigned)i, in->loc[l].key, server, in->loc[l].locator, -1, now.mono) >= 0;
     }
     if (ok) return i;
     peer_locators_drop(r, (unsigned)i);
@@ -1235,11 +1300,12 @@ unsigned ctl_resp_load_replay(ctl_resp_t *r, const uint8_t *file, size_t len, ct
     const unsigned damaged = ctl_replay_load(&r->replay, file, len, (const uint8_t (*)[CTL_LOCATOR_LEN])locs, n, now, idx);
     for (unsigned i = 0; i < n; i++) {
         ctl_loc_t *l = &r->loc[at[i]];
-        ctl_replay_rec_t *e = &r->replay.rec[idx[i]];
         l->replay = idx[i];
-        memcpy(e->block, l->block, sizeof(e->block));
-        e->nblocks = l->nblocks;
-        if (e->recover_until) say(r, CTL_LOG_WARNING, ": its replay record is damaged; it is refused for 250 s, and the clock has to be right by then", r->peer[l->peer].name);
+        if (r->replay.rec[idx[i]].recover_until) {
+            char t[120];
+            snprintf(t, sizeof(t), ": its replay record is damaged; it is refused for %u s, and the clock has to be right by then", (unsigned)(CTL_RECOVERY_WAIT / CTL_SEC));
+            say(r, CTL_LOG_WARNING, t, r->peer[l->peer].name);
+        }
     }
     return damaged;
 }

@@ -1,4 +1,4 @@
-.TH KARIDNS\-WEBADMIN 8 "2026-12-23" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-WEBADMIN 8 "2026-12-25" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-webadmin.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-webadmin \- the service that gives people and programs an HTTP API for
@@ -664,10 +664,12 @@ host, so there is no \fBkarictl\fR to reload one: leave \fBkarictl\-config\fR
 out, and take the zones to the servers yourself (\fBkaridns\-zone
 export\fR). For servers that follow the database by themselves use PostgreSQL.
 .SS Several servers without a database, on Debian and Ubuntu
-\fBmode = stateless\fR works as far as it does on FreeBSD: signing in and
-keeping the sealed lists. The program that asks the servers,
-\fBkaridns\-ctrl\fR, is not in these packages (it needs OpenSSL 3.5, which
-Ubuntu 24.04, where they are built, does not have).
+\fBmode = stateless\fR works as it does on FreeBSD. The program that asks the
+servers is in a package of its own, \fBkaridns\-ctrl\fR (docs/distribution.md,
+3.5), for Debian 13 and Ubuntu 26.04: \fBsudo apt\-get
+install ./karidns\-ctrl_0.8.0_amd64.deb\fR. \fBOn Ubuntu 24.04 several servers
+cannot be managed: that needs OpenSSL 3.5, and this system has 3.0.\fR Signing
+in and keeping the sealed lists work there all the same.
 .SS The unit
 \fBkaridns\-webadmin.service\fR runs the service as \fBkaridns\-webadmin\fR
 without any capability, with \fBNoNewPrivileges\fR, a read-only file system
@@ -1364,8 +1366,8 @@ service karidns_webadmin start
 .RE
 .PP
 Sign in with the operator file, the password and a code; the browser keeps the
-operator file. Add a server with its address (\fB192.0.2.1:8530\fR or
-\fB[2001:db8::1]:8530\fR, no name) and its whole public key; compare the
+operator file. Add a server with its address (\fB192.0.2.1:954\fR or
+\fB[2001:db8::1]:954\fR, no name) and its whole public key; compare the
 fingerprint in the list with what the server shows. Asking the servers needs the
 program \fBkaridns\-ctrl\fR (setting \fBkaridns\-ctrl\fR) with the key pair of
 this host in \fBctrl\-state\-dir\fR; without them \fBconfigtest\fR warns, and

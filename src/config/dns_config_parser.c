@@ -1274,6 +1274,16 @@ static void tls_profile_free_fields(tls_profile_t *t) {
   memset(t, 0, sizeof(*t));
 }
 
+static void remote_control_free(remote_control_config_t *r) {
+  free(r->user);
+  free(r->tx_user);
+  free(r->state_dir);
+  free(r->admin_socket);
+  free(r->ctrl_path);
+  free(r->tx_path);
+  memset(r, 0, sizeof(*r));
+}
+
 void free_server_config_fields(server_config_t *cfg) {
   if (!cfg) return;
   cfg->zcfg_token = 0;     /* (its zone { } blocks are freed below: no entry may use a pointer it remembered with this token) */
@@ -1299,6 +1309,7 @@ void free_server_config_fields(server_config_t *cfg) {
   cfg->tls_listen_count = 0;
   free(cfg->tls_proxy_path);
   cfg->tls_proxy_path = NULL;
+  remote_control_free(&cfg->remote);
   aml_unref(cfg->blackhole);
   cfg->blackhole = NULL;
 
@@ -7397,6 +7408,229 @@ static int parse_database_option(token_ctx_t *ctx, database_config_t *db, const 
   return -1;
 }
 
+/* ---- options { remote-control { } } (0.8 B1, docs/kdctl1-spec.md 14.9) ---- */
+
+static const char k_remote[] = "remote-control";
+
+/* An address that the remote control channel can be bound to: an answer has to leave from the address that was asked, and only a socket that is bound to one address shows that it was
+ * tampered with (docs/kdctl1-spec.md 14.2) */
+static const char *remote_addr_wrong(uint8_t family, const uint8_t a[16]) {
+  static const uint8_t zero[16], mapped[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+  if (memcmp(a, zero, family == AF_INET ? 4 : 16) == 0) return "a wildcard address: name each address";
+  if (family == AF_INET ? a[0] >= 224 || a[0] == 0 : a[0] == 0xff) return "not a unicast address";
+  if (family == AF_INET6 && a[0] == 0xfe && (a[1] & 0xc0) == 0x80) return "a link-local address";
+  if (family == AF_INET6 && memcmp(a, mapped, 12) == 0) return "an IPv4-mapped address: write the IPv4 address";
+  return NULL;
+}
+
+/* listen-on [port N] { address; ... };  (may be repeated) */
+static int remote_listen(token_ctx_t *ctx, remote_control_config_t *r) {
+  char db[96];
+  int port = KARIDNS_CTRL_DEFAULT_PORT;
+  conf_token_t tok = get_next_token(ctx);
+  if (tok.type == TOKEN_STRING && tok.value && strcmp(tok.value, "port") == 0) {
+    free_token(&tok);
+    if (read_port(ctx, k_remote, &port) != 0) return -1;
+    tok = get_next_token(ctx);
+  }
+  const bool open = tok.type == TOKEN_LBRACE;
+  if (!open) conf_error(ctx, k_remote, "listen-on: expected 'port <number>' or '{' but found %s", tok_desc(&tok, db, sizeof(db)));
+  free_token(&tok);
+  if (!open) return -1;
+  for (int n = 0;; n++) {
+    tok = get_next_token(ctx);
+    if (tok.type == TOKEN_RBRACE) {
+      free_token(&tok);
+      if (n > 0) return cfg_expect_semi(ctx, k_remote, "'}'");
+      conf_error(ctx, k_remote, "listen-on has no address");
+      return -1;
+    }
+    listen_addr_t a;
+    memset(&a, 0, sizeof(a));
+    a.port = (uint16_t)port;
+    const char *const t = tok.type == TOKEN_STRING ? tok.value : NULL;
+    a.family = t && inet_pton(AF_INET, t, a.addr) == 1 ? AF_INET : t && inet_pton(AF_INET6, t, a.addr) == 1 ? AF_INET6 : 0;
+    const char *const wrong = a.family ? remote_addr_wrong(a.family, a.addr) : NULL;
+    bool twice = false;
+    for (int i = 0; i < r->listen_count; i++) twice = twice || (r->listen[i].family == a.family && r->listen[i].port == a.port && memcmp(r->listen[i].addr, a.addr, 16) == 0);
+    if (!a.family) conf_error(ctx, k_remote, "listen-on: expected an IPv4 or IPv6 address (no 'any', no names) but found %s", tok_desc(&tok, db, sizeof(db)));
+    else if (wrong) conf_error(ctx, k_remote, "listen-on: %.64s is %s", t, wrong);
+    else if (twice) conf_error(ctx, k_remote, "listen-on: %.64s port %d is given twice", t, port);
+    else if (r->listen_count == KARIDNS_CTRL_LISTEN_MAX) conf_error(ctx, k_remote, "listen-on: more than %d addresses", KARIDNS_CTRL_LISTEN_MAX);
+    const bool ok = a.family && !wrong && !twice && r->listen_count < KARIDNS_CTRL_LISTEN_MAX;
+    free_token(&tok);
+    if (!ok) return -1;
+    inet_ntop(a.family, a.addr, a.text, sizeof(a.text));
+    r->listen[r->listen_count++] = a;
+    if (cfg_expect_semi(ctx, k_remote, "an address") != 0) return -1;
+  }
+}
+
+/* "ADDRESS" or "ADDRESS/LENGTH", without a bit behind the prefix (as named refuses it) */
+static bool remote_prefix(const char *text, ctrl_allow_t *a) {
+  char t[64];
+  memset(a, 0, sizeof(*a));
+  if (snprintf(t, sizeof(t), "%s", text) >= (int)sizeof(t)) return false;
+  char *const slash = strchr(t, '/');
+  if (slash) *slash = '\0';
+  a->family = inet_pton(AF_INET, t, a->addr) == 1 ? AF_INET : inet_pton(AF_INET6, t, a->addr) == 1 ? AF_INET6 : 0;
+  const long max = a->family == AF_INET ? 32 : 128;
+  char *end = NULL;
+  const long n = slash ? strtol(slash + 1, &end, 10) : max;
+  if (!a->family || (slash && (!isdigit((unsigned char)slash[1]) || *end)) || n < 0 || n > max) return false;
+  a->prefix = (uint8_t)n;
+  for (long bit = n; bit < max; bit++)
+    if (a->addr[bit / 8] & (0x80 >> bit % 8)) return false;
+  return true;
+}
+
+/* allow-from { address or prefix; ... };  An empty list is nobody, which is not what "not written" means (everyone) */
+static int remote_allow(token_ctx_t *ctx, remote_control_config_t *r) {
+  char db[96];
+  if (r->allow_set) {
+    conf_error(ctx, k_remote, "'allow-from' is given twice");
+    return -1;
+  }
+  r->allow_set = true;
+  if (read_block_open(ctx, "remote-control allow-from") != 0) return -1;
+  for (;;) {
+    conf_token_t tok = get_next_token(ctx);
+    if (tok.type == TOKEN_RBRACE) {
+      free_token(&tok);
+      return cfg_expect_semi(ctx, k_remote, "'}'");
+    }
+    ctrl_allow_t a;
+    const bool good = tok.type == TOKEN_STRING && tok.value && remote_prefix(tok.value, &a), room = r->allow_count < KARIDNS_CTRL_ALLOW_MAX;
+    if (!good) conf_error(ctx, k_remote, "allow-from: expected an address or a prefix (192.0.2.0/24; no 'any', no acl name, no '!', no key) but found %s", tok_desc(&tok, db, sizeof(db)));
+    else if (!room) conf_error(ctx, k_remote, "allow-from: more than %d addresses and prefixes", KARIDNS_CTRL_ALLOW_MAX);
+    free_token(&tok);
+    if (!good || !room) return -1;
+    r->allow[r->allow_count++] = a;
+    if (cfg_expect_semi(ctx, k_remote, "an address") != 0) return -1;
+  }
+}
+
+static int remote_ceiling(token_ctx_t *ctx, remote_control_config_t *r) {
+  static const char *const NAME[] = { "read", "reload", "reload-zone", "reconfig", "notify", "retransfer", "rollback" };      /* the order of CTRL_CEIL_* */
+  char db[96];
+  if (r->ceiling_set) {
+    conf_error(ctx, k_remote, "'permissions-ceiling' is given twice");
+    return -1;
+  }
+  r->ceiling_set = true;
+  r->ceiling = 0;
+  if (read_block_open(ctx, "remote-control permissions-ceiling") != 0) return -1;
+  for (;;) {
+    conf_token_t tok = get_next_token(ctx);
+    if (tok.type == TOKEN_RBRACE) {
+      free_token(&tok);
+      return cfg_expect_semi(ctx, k_remote, "'}'");
+    }
+    uint32_t bit = 0;
+    for (size_t i = 0; tok.type == TOKEN_STRING && tok.value && i < sizeof(NAME) / sizeof(NAME[0]); i++)
+      if (strcmp(tok.value, NAME[i]) == 0) bit = 1u << i;
+    if (!bit) conf_error(ctx, k_remote, "permissions-ceiling: expected read, reload, reload-zone, reconfig, notify, retransfer or rollback but found %s", tok_desc(&tok, db, sizeof(db)));
+    free_token(&tok);
+    if (!bit || cfg_expect_semi(ctx, k_remote, "a right") != 0) return -1;
+    r->ceiling |= bit;
+  }
+}
+
+/* bulk-rate-limit N[K|M|G]: bits per second, so K, M and G are 1000, 10^6 and 10^9 here (elsewhere in this file sizes in octets have 1024) */
+static int remote_rate(token_ctx_t *ctx, remote_control_config_t *r) {
+  char db[96];
+  conf_token_t tok = get_next_token(ctx);
+  uint64_t v = 0;
+  bool ok = tok.type == TOKEN_STRING && tok.value && isdigit((unsigned char)tok.value[0]);
+  for (const char *p = ok ? tok.value : ""; ok && *p; p++) {
+    if (isdigit((unsigned char)*p) && v < 100000000000ull) v = v * 10 + (uint64_t)(*p - '0');
+    else {
+      const uint64_t by = *p == 'K' || *p == 'k' ? 1000 : *p == 'M' || *p == 'm' ? 1000000 : *p == 'G' || *p == 'g' ? 1000000000 : 0;
+      ok = by && p[1] == '\0' && v <= 10000000000ull / by;
+      v *= by;
+      break;
+    }
+  }
+  if (!ok || v < 1000000 || v > 10000000000ull) {
+    conf_error(ctx, k_remote, "bulk-rate-limit: expected 1M to 10G (bits per second, M = 1000000) but found %s", tok_desc(&tok, db, sizeof(db)));
+    free_token(&tok);
+    return -1;
+  }
+  free_token(&tok);
+  r->bulk_rate = v;
+  return cfg_expect_semi(ctx, k_remote, "bulk-rate-limit");
+}
+
+/* a user or an absolute path, written once */
+static int remote_string(token_ctx_t *ctx, const char *key, size_t max, bool path, char **dst) {
+  if (*dst) {
+    conf_error(ctx, k_remote, "'%s' is given twice", key);
+    return -1;
+  }
+  if (db_take_string(ctx, k_remote, key, max, dst) != 0) return -1;
+  if (!path || (*dst)[0] == '/') return 0;
+  conf_error(ctx, k_remote, "%s: expected an absolute path but found '%.64s'", key, *dst);
+  return -1;
+}
+
+static int remote_option(token_ctx_t *ctx, remote_control_config_t *r, const char *key) {
+  if (strcmp(key, "listen-on") == 0) return remote_listen(ctx, r);
+  if (strcmp(key, "allow-from") == 0) return remote_allow(ctx, r);
+  if (strcmp(key, "permissions-ceiling") == 0) return remote_ceiling(ctx, r);
+  if (strcmp(key, "bulk-rate-limit") == 0) return remote_rate(ctx, r);
+  if (strcmp(key, "user") == 0) return remote_string(ctx, key, 255, false, &r->user);
+  if (strcmp(key, "tx-user") == 0) return remote_string(ctx, key, 255, false, &r->tx_user);
+  if (strcmp(key, "state-dir") == 0) return remote_string(ctx, key, KARIDNS_DB_PATH_MAX, true, &r->state_dir);
+  if (strcmp(key, "admin-socket") == 0) return remote_string(ctx, key, 103, true, &r->admin_socket);
+  if (strcmp(key, "ctrl-path") == 0) return remote_string(ctx, key, KARIDNS_DB_PATH_MAX, true, &r->ctrl_path);
+  if (strcmp(key, "tx-path") == 0) return remote_string(ctx, key, KARIDNS_DB_PATH_MAX, true, &r->tx_path);
+  conf_error(ctx, k_remote, "unknown option '%.64s' (expected listen-on, allow-from, permissions-ceiling, user, tx-user, state-dir, admin-socket, bulk-rate-limit, ctrl-path or tx-path)", key);
+  return -1;
+}
+
+/* The keyword has been read */
+static int parse_remote_control(token_ctx_t *ctx, remote_control_config_t *r) {
+  char db[96];
+  if (r->present) {
+    conf_error(ctx, k_remote, "the block is given twice (first at %s)", r->loc);
+    return -1;
+  }
+  r->present = true;
+  r->ceiling = CTRL_CEIL_READ;
+  r->bulk_rate = KARIDNS_CTRL_DEFAULT_RATE;
+  ctx_location(ctx, r->loc, sizeof(r->loc));
+  if (read_block_open(ctx, k_remote) != 0) return -1;
+  for (;;) {
+    conf_token_t tok = get_next_token(ctx);
+    if (tok.type == TOKEN_RBRACE) {
+      free_token(&tok);
+      break;
+    }
+    const bool word = tok.type == TOKEN_STRING && tok.value;
+    if (!word) conf_error(ctx, k_remote, "expected an option or '}' but found %s", tok_desc(&tok, db, sizeof(db)));
+    const int rc = word ? remote_option(ctx, r, tok.value) : -1;
+    free_token(&tok);
+    if (rc != 0) return -1;
+  }
+  const char *const missing = r->listen_count == 0 ? "listen-on" : !r->user ? "user" : !r->tx_user ? "tx-user" : NULL;
+  if (missing) conf_error(ctx, k_remote, "'%s' has to be written", missing);
+  else if (strcmp(r->user, r->tx_user) == 0) conf_error(ctx, k_remote, "user and tx-user must be two users: what sends must not be able to read the keys");
+  if (missing || strcmp(r->user, r->tx_user) == 0) return -1;
+  return cfg_expect_semi(ctx, k_remote, "'}'");
+}
+
+/* After config_build_listen(): no address of the remote control channel is one of DNS over UDP */
+static int remote_listen_check(token_ctx_t *ctx, const server_config_t *cfg) {
+  for (int i = 0; i < cfg->remote.listen_count; i++)
+    for (int k = 0; k < cfg->listen_count; k++) {
+      const listen_addr_t *const a = &cfg->remote.listen[i], *const d = &cfg->listen[k];
+      if (a->family != d->family || a->port != d->port || !(d->wildcard || memcmp(a->addr, d->addr, a->family == AF_INET ? 4 : 16) == 0)) continue;
+      aml_report(ctx, cfg->remote.loc, k_remote, "listen-on: %s port %d is used for DNS (listen-on %s)", a->text, (int)a->port, d->text);
+      return -1;
+    }
+  return 0;
+}
+
 static int parse_database_block(token_ctx_t *ctx, server_config_t *config) {
   database_config_t *db = &config->database;
   conf_token_t tok = get_next_token(ctx);
@@ -9266,6 +9500,11 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
             free(key);
             return -1;
           }
+        } else if (strcmp(key, "remote-control") == 0) {
+          if (parse_remote_control(ctx, &config->remote) != 0) {
+            free(key);
+            return -1;
+          }
         } else if (strcmp(key, "blackhole") == 0) {
           aml_t *bh = parse_aml_statement(ctx, "options blackhole");
           if (!bh) {
@@ -10437,6 +10676,13 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
       conf_warn_loc(loc, "statistics-channels", "KariDNS has no statistics channel; the statement is accepted and ignored");
       free_token(&tok);
       skip_unknown_block(ctx);
+    } else if (strcmp(tok.value, "remote-control") == 0) {
+      /* skipped like another unknown statement it would leave the operator without the channel, and without a word why */
+      free_token(&tok);
+      syslog(LOG_ERR, "[Config] remote-control is written at the top level: it belongs inside options { }");
+      cfg_diag(ctx, DIAG_ERROR, DC_CONF_REMOTE_CONTROL_PLACEMENT, "remote-control is written at the top level: it belongs inside options { }\n");
+      if (ctx) ctx->error_occurred = true;
+      return -1;
     } else if (name_in_list(k_bind_anchor_statements, tok.value)) {
       char loc[300];
       ctx_location(ctx, loc, sizeof(loc));
@@ -10538,7 +10784,7 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
   if (resolve_all_acl_lists(ctx, config) != 0) return -1;
   /* listen-on, listen-on-v6, bind-address: the addresses to listen on (interface snapshot of start-up); blackhole's list */
   if (listen_lists_resolve(ctx, config) != 0) return -1;
-  if (config_build_listen(ctx, config) != 0) return -1;
+  if (config_build_listen(ctx, config) != 0 || remote_listen_check(ctx, config) != 0) return -1;
 
   /* D-22: 名前付き ACL の参照を展開し、アドレスでも ACL 名でもない要素を設定エラーにする。
    */
@@ -11224,10 +11470,47 @@ void program_guard_live_from_cfg(const server_config_t *cfg, program_ident_fn id
   memset(live, 0, sizeof(*live));
   guard_who_fill(&live->server, cfg->user, cfg->group, id, grp, arg);
   if (cfg->database.enabled) guard_who_fill(&live->loader, cfg->database.loader_user, cfg->database.loader_group, id, grp, arg);
+  if (cfg->remote.present) {
+    guard_who_fill(&live->ctrl[0], cfg->remote.user, NULL, id, grp, arg);
+    guard_who_fill(&live->ctrl[1], cfg->remote.tx_user, NULL, id, grp, arg);
+  }
 }
 
 static bool guard_who_same_uid(const program_guard_who_t *w, uid_t uid) {
   return w->present && w->uid_known && w->uid == uid;
+}
+
+bool remote_control_users_check(const server_config_t *cfg, const program_guard_live_t *live, program_ident_fn id, void *arg, program_guard_who_t who[2], char *err, size_t errlen) {
+  const char *const name[2] = { cfg->remote.user, cfg->remote.tx_user }, *const word[2] = { "user", "tx-user" };
+  for (int i = 0; i < 2; i++) {
+    program_guard_who_t *const w = &who[i];
+    memset(w, 0, sizeof(*w));
+    const char *other = NULL;
+    if (!id(name[i], &w->uid, &w->gid, arg)) {
+      snprintf(err, errlen, "remote-control: %s '%.64s' does not exist", word[i], name[i]);
+      return false;
+    }
+    w->present = w->uid_known = w->gid_known = true;
+    if (w->uid == 0 || w->gid == 0) {
+      snprintf(err, errlen, "remote-control: %s '%.64s' is root or has the group of root", word[i], name[i]);
+      return false;
+    }
+    if (i == 1 && who[0].uid == w->uid) other = "of 'user' of remote-control";
+    else if (guard_who_same_uid(&live->server, w->uid)) other = "karidns runs as (options { user })";
+    else if (guard_who_same_uid(&live->loader, w->uid)) other = "of the database loader (database { loader-user })";
+    for (const view_config_t *v = cfg->views; v && !other; v = v->next)
+      for (const zone_config_t *z = v->zones; z && !other; z = z->next) {
+        const char *const pu = z->type && strcasecmp(z->type, "program") == 0 ? zext(z)->program_user : NULL;
+        uid_t u;
+        gid_t g;
+        if (pu && (strcmp(pu, name[i]) == 0 || (id(pu, &u, &g, arg) && u == w->uid))) other = "of a plugin (program-user of a program zone)";
+      }
+    if (other) {
+      snprintf(err, errlen, "remote-control: %s '%.64s' is the user %s: it needs a user of its own", word[i], name[i], other);
+      return false;
+    }
+  }
+  return true;
 }
 
 program_guard_t program_zone_guard_check(const server_config_t *cfg, const zone_config_t *z, bool server_is_root, program_ident_fn id, void *arg,
@@ -11260,6 +11543,9 @@ program_guard_t program_zone_guard_check(const server_config_t *cfg, const zone_
     if (ld->present && ld->gid_known && ld->gid == gid)
       GUARD_FAIL(PROGRAM_GUARD_SAME_GID, "program-user '%.64s' has the group of the database loader (database { loader-group }, else the primary group of loader-user): a "
                                          "shared group gives the plugin access to the loader's group-readable files", x->program_user);
+    if (guard_who_same_uid(&live->ctrl[0], uid) || guard_who_same_uid(&live->ctrl[1], uid))
+      GUARD_FAIL(PROGRAM_GUARD_SAME_UID, "program-user '%.64s' is a user of the remote control channel (remote-control { user; tx-user }): the plugin could signal karidns-ctrl, and the end of the "
+                                         "plugin would kill it", x->program_user);
   }
   for (const view_config_t *v = cfg->views; v; v = v->next)
     for (const zone_config_t *w = v->zones; w; w = w->next) {

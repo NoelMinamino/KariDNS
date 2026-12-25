@@ -1217,6 +1217,110 @@ static void test_program_zone_guard(void) {
     #undef GUARD_CASE
 }
 
+/* 0.8 B1: options { remote-control { } } (docs/kdctl1-spec.md 14.9), and the rules for its two users */
+#define RC(body) "options { remote-control { " body " }; };"
+#define RC_MIN "listen-on { 192.0.2.1; }; user \"p3\"; tx-user \"p4\"; "
+static void test_remote_control(void) {
+    printf("[TEST] options { remote-control { } }...\n");
+    server_config_t cfg;
+    if (parse_ok("options { };", &cfg)) {
+        CHECK(!cfg.remote.present);
+        free_server_config_fields(&cfg);
+    }
+    if (parse_ok(RC(RC_MIN), &cfg)) {
+        const remote_control_config_t *r = &cfg.remote;
+        CHECK(r->present && r->listen_count == 1 && r->listen[0].port == 954 && r->listen[0].family == AF_INET);
+        CHECK_STR(r->listen[0].text, "192.0.2.1");
+        CHECK(!r->allow_set && r->ceiling == CTRL_CEIL_READ && r->bulk_rate == 100000000);
+        CHECK_STR(r->user, "p3");
+        CHECK_STR(r->tx_user, "p4");
+        CHECK_STR(cfg_ctrl_state_dir(&cfg), "/var/db/karidns/ctrl");
+        CHECK_STR(cfg_ctrl_socket(&cfg), "/var/run/karidns/ctrl-admin.sock");
+        CHECK(strstr(cfg_ctrl_path(&cfg), "/bin/karidns-ctrl") && strstr(cfg_ctrl_tx_path(&cfg), "/karidns-ctrl-tx"));
+        free_server_config_fields(&cfg);
+        CHECK(!cfg.remote.present && !cfg.remote.user);
+    }
+    if (parse_ok(RC("listen-on port 8530 { 192.0.2.1; 2001:db8::1; }; listen-on { 192.0.2.1; }; allow-from { 198.51.100.0/24; 203.0.113.7; 2001:db8:1::/48; ::/0; };"
+                    "permissions-ceiling { read; reload; reload-zone; reconfig; notify; retransfer; rollback; }; user \"p3\"; tx-user \"p4\"; state-dir \"/s\"; admin-socket \"/run/a.sock\";"
+                    "bulk-rate-limit 1500K; ctrl-path \"/c\"; tx-path \"/t\";"), &cfg)) {
+        const remote_control_config_t *r = &cfg.remote;
+        CHECK(r->listen_count == 3 && r->listen[0].port == 8530 && r->listen[1].family == AF_INET6 && r->listen[2].port == 954);
+        CHECK(r->allow_set && r->allow_count == 4 && r->allow[0].prefix == 24 && r->allow[1].prefix == 32 && r->allow[2].prefix == 48 && r->allow[2].family == AF_INET6 && r->allow[3].prefix == 0);
+        CHECK(r->ceiling == 0x7f && r->bulk_rate == 1500000);
+        CHECK_STR(cfg_ctrl_state_dir(&cfg), "/s");
+        CHECK_STR(cfg_ctrl_socket(&cfg), "/run/a.sock");
+        CHECK_STR(cfg_ctrl_path(&cfg), "/c");
+        CHECK_STR(cfg_ctrl_tx_path(&cfg), "/t");
+        free_server_config_fields(&cfg);
+    }
+    static const struct { const char *text; uint64_t bits; } rate[] = { { "1M", 1000000 }, { "1000000", 1000000 }, { "10G", 10000000000ull }, { "10000000000", 10000000000ull }, { "250m", 250000000 }, { "10000000k", 10000000000ull } };
+    for (size_t i = 0; i < sizeof(rate) / sizeof(rate[0]); i++) {
+        char txt[300];
+        snprintf(txt, sizeof(txt), RC(RC_MIN "bulk-rate-limit %s;"), rate[i].text);
+        if (parse_ok(txt, &cfg)) { CHECK(cfg.remote.bulk_rate == rate[i].bits); free_server_config_fields(&cfg); }
+    }
+    if (parse_ok(RC(RC_MIN "allow-from { };"), &cfg)) { CHECK(cfg.remote.allow_set && cfg.remote.allow_count == 0); free_server_config_fields(&cfg); }      /* nobody, which is not "not written" */
+    if (parse_ok(RC(RC_MIN "permissions-ceiling { };"), &cfg)) { CHECK(cfg.remote.ceiling == 0); free_server_config_fields(&cfg); }
+    static const char *const bad[][2] = {
+        { "without listen-on", RC("user \"a\"; tx-user \"b\";") }, { "without user", RC("listen-on { 192.0.2.1; }; tx-user \"b\";") }, { "without tx-user", RC("listen-on { 192.0.2.1; }; user \"a\";") },
+        { "one user for both", RC("listen-on { 192.0.2.1; }; user \"a\"; tx-user \"a\";") }, { "the block twice", "options { remote-control { " RC_MIN " }; remote-control { " RC_MIN " }; };" },
+        { "at the top level", "remote-control { " RC_MIN " };" }, { "an unknown word", RC(RC_MIN "alow-from { 192.0.2.1; };") }, { "no ';' at the end", "options { remote-control { " RC_MIN " } };" },
+        { "any", RC("listen-on { any; }; user \"a\"; tx-user \"b\";") }, { "a wildcard", RC("listen-on { 0.0.0.0; }; user \"a\"; tx-user \"b\";") }, { "the IPv6 wildcard", RC("listen-on { ::; }; user \"a\"; tx-user \"b\";") },
+        { "multicast", RC("listen-on { 224.0.0.1; }; user \"a\"; tx-user \"b\";") }, { "IPv6 multicast", RC("listen-on { ff02::1; }; user \"a\"; tx-user \"b\";") }, { "link-local", RC("listen-on { fe80::1; }; user \"a\"; tx-user \"b\";") },
+        { "IPv4-mapped", RC("listen-on { ::ffff:192.0.2.1; }; user \"a\"; tx-user \"b\";") }, { "a prefix to listen on", RC("listen-on { 192.0.2.0/24; }; user \"a\"; tx-user \"b\";") }, { "no address", RC("listen-on { }; user \"a\"; tx-user \"b\";") },
+        { "port 0", RC("listen-on port 0 { 192.0.2.1; }; user \"a\"; tx-user \"b\";") }, { "a word that is not port", RC("listen-on tls x { 192.0.2.1; }; user \"a\"; tx-user \"b\";") }, { "an address twice", RC(RC_MIN "listen-on { 192.0.2.1; };") },
+        { "nine addresses", RC("listen-on { 192.0.2.1; 192.0.2.2; 192.0.2.3; 192.0.2.4; 192.0.2.5; 192.0.2.6; 192.0.2.7; 192.0.2.8; 192.0.2.9; }; user \"a\"; tx-user \"b\";") },
+        { "allow-from any", RC(RC_MIN "allow-from { any; };") }, { "allow-from !", RC(RC_MIN "allow-from { !192.0.2.1; };") }, { "allow-from an acl", "acl x { 192.0.2.1; };" RC(RC_MIN "allow-from { x; };") },
+        { "allow-from with bits behind the prefix", RC(RC_MIN "allow-from { 192.0.2.1/24; };") }, { "allow-from /33", RC(RC_MIN "allow-from { 192.0.2.0/33; };") }, { "allow-from /", RC(RC_MIN "allow-from { 192.0.2.0/; };") },
+        { "allow-from twice", RC(RC_MIN "allow-from { 192.0.2.1; }; allow-from { 192.0.2.2; };") }, { "allow-from without braces", RC(RC_MIN "allow-from 192.0.2.1;") },
+        { "an unknown right", RC(RC_MIN "permissions-ceiling { read; stop; };") }, { "the ceiling twice", RC(RC_MIN "permissions-ceiling { read; }; permissions-ceiling { read; };") }, { "ceiling without ;", RC(RC_MIN "permissions-ceiling { read };") },
+        { "a rate below 1M", RC(RC_MIN "bulk-rate-limit 999K;") }, { "a rate above 10G", RC(RC_MIN "bulk-rate-limit 11G;") }, { "a rate of T", RC(RC_MIN "bulk-rate-limit 1T;") }, { "a rate with two suffixes", RC(RC_MIN "bulk-rate-limit 1MM;") },
+        { "a rate that overflows", RC(RC_MIN "bulk-rate-limit 99999999999999999999999G;") }, { "no rate", RC(RC_MIN "bulk-rate-limit;") }, { "a negative rate", RC(RC_MIN "bulk-rate-limit -5M;") },
+        { "user twice", RC(RC_MIN "user \"c\";") }, { "a relative path", RC(RC_MIN "state-dir \"ctrl\";") }, { "a relative program", RC(RC_MIN "ctrl-path \"karidns-ctrl\";") }, { "tx-path twice", RC(RC_MIN "tx-path \"/a\"; tx-path \"/b\";") },
+        { "a socket path that is too long", RC(RC_MIN "admin-socket \"/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\";") },
+        { "a word where an option is", RC(RC_MIN "{ };") }, { "the address of DNS", "options { port 954; listen-on { 127.0.0.1; }; remote-control { listen-on { 127.0.0.1; }; user \"a\"; tx-user \"b\"; }; };" },
+        { "the address of DNS as a wildcard", "options { port 954; bind-address 0.0.0.0; remote-control { " RC_MIN " }; };" },
+    };
+    aml_iface_t lo = { .family = AF_INET, .addr = { 127, 0, 0, 1 }, .mask = { 255 } };
+    aml_set_interfaces(&lo, 1);
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) expect_reject(bad[i][0], bad[i][1]);
+    aml_set_interfaces(NULL, 0);
+    char big[8000];
+    for (int n = 128; n <= 129; n++) {
+        size_t o = (size_t)snprintf(big, sizeof(big), "options { remote-control { " RC_MIN " allow-from { ");
+        for (int i = 0; i < n; i++) o += (size_t)snprintf(big + o, sizeof(big) - o, "192.0.2.%d; ", i);
+        snprintf(big + o, sizeof(big) - o, "}; }; };");
+        if (n == 129) expect_reject("129 prefixes", big);
+        else if (parse_ok(big, &cfg)) { CHECK(cfg.remote.allow_count == 128); free_server_config_fields(&cfg); }
+    }
+    /* the users: each case names one that is not possible */
+    static const struct { const char *user, *tx, *more, *why; } U[] = {
+        { "p3", "p4", "", NULL }, { "nobody-here", "p4", "", "user 'nobody-here' does not exist" }, { "p3", "nobody-here", "", "tx-user 'nobody-here' does not exist" }, { "uid0", "p4", "", "is root" }, { "p3", "gid0", "", "group of root" },
+        { "p1", "p1alias", "", "of 'user' of remote-control" }, { "run", "p4", "", "karidns runs as" }, { "p3", "run", "", "karidns runs as" }, { "p3", "loader", "database { driver sqlite3; database-file \"/x\"; loader-user \"loader\"; };", "database loader" },
+        { "p3", "p1alias", "", "of a plugin" }, { "p2", "p4", "", NULL },
+    };
+    int lookups = 0;
+    for (size_t i = 0; i < sizeof(U) / sizeof(U[0]); i++) {
+        char txt[900], err[300] = "";
+        program_guard_live_t live;
+        program_guard_who_t who[2];
+        snprintf(txt, sizeof(txt), "options { user \"run\"; allow-program-zones yes; %s remote-control { listen-on { 192.0.2.1; }; user \"%s\"; tx-user \"%s\"; }; };"
+                 "zone \"a.test\" { type program; program \"/bin/true\"; program-user \"%s\"; };", U[i].more, U[i].user, U[i].tx, strcmp(U[i].user, "p1") == 0 ? "p2" : "p1");
+        if (!parse_ok(txt, &cfg)) continue;
+        program_guard_live_from_cfg(&cfg, guard_lookup, guard_group_lookup, &lookups, &live);
+        const bool ok = remote_control_users_check(&cfg, &live, guard_lookup, &lookups, who, err, sizeof(err));
+        CHECK_MSG(ok == (U[i].why == NULL) && (ok || strstr(err, U[i].why)), "%s / %s: %d %s", U[i].user, U[i].tx, ok, err);
+        if (ok && i == 0) {
+            CHECK(who[0].uid == 202 && who[0].gid == 500 && who[1].uid == 203);
+            /* and the other way round: a plugin that is configured later with one of these users */
+            CHECK(live.ctrl[0].present && live.ctrl[0].uid == 202 && live.ctrl[1].uid == 203);
+            guard_set_user(first_zone(&cfg), "p4");
+            CHECK(program_zone_guard_check(&cfg, first_zone(&cfg), true, guard_lookup, &lookups, &live, err, sizeof(err)) == PROGRAM_GUARD_SAME_UID && strstr(err, "remote control channel"));
+        }
+        free_server_config_fields(&cfg);
+    }
+}
+
 static void test_zone_program_and_forward(void) {
     printf("[TEST] program zones (program-*), forward zones, program-user inheritance...\n");
     server_config_t cfg;
@@ -6326,6 +6430,7 @@ int main(void) {
     test_zone_types_and_files();
     test_zone_program_and_forward();
     test_program_zone_guard();
+    test_remote_control();
     test_zone_rate_limit();
     test_alerts_block();
     test_audit_gemini_config();

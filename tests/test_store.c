@@ -9385,7 +9385,10 @@ static void test_ahead_crash(int mode) {
       if ((k & 7) == 0) {
         if (store_commit(s) != 0) _exit(12);
         store_stats(s, &st);
-        if (st.seg_count >= 2 && st.segment_ready == 1) kill(getpid(), SIGKILL);     /* (the file of the next segment waits, unused) */
+        /* the file of the next number waits, unused.  "Ready" alone is not that: when the thread is late, the writer makes the next number itself and the one that then
+         * waits is a free number below the highest */
+        uint32_t top = 0;
+        if (st.seg_count >= 2 && st.segment_ready == 1 && seg_files(d.path, &top) && top == st.seg_count + 1) kill(getpid(), SIGKILL);
         usleep(200);
       }
       if (k > 200000) _exit(13);

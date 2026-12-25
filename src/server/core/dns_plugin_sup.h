@@ -101,6 +101,7 @@ typedef struct {
    * group / loader-user / loader-group are restart-only), the ones the rules of the plugin's user are checked against.  live_set = false: taken from the configuration */
   program_guard_live_t live;
   bool live_set;
+  const program_guard_who_t *ctrl;         /* the two users of the remote control channel, where dns_ctrl_sup.c has them: they can become known later */
   /* what has been read of the Backend's pipe: a cell, and a record of more than one (dns_plugin_msg.h) */
   size_t cell_have, rec_have, rec_total;
   plug_cell_t cell;
@@ -115,6 +116,8 @@ extern int g_plug_req_fd;
 void plug_sup_init(plug_sup_t *s, const server_config_t *cfg, const char *config_path);
 /* The identities the running server (uid and effective gid after the privilege drop; has_server = false: none) and the database loader (has_loader) were started with */
 void plug_sup_set_identities(plug_sup_t *s, bool has_server, uid_t server_uid, gid_t server_gid, bool has_loader, uid_t loader_uid, gid_t loader_gid);
+/* the two users of the remote control channel (0.8 B1); who stays valid */
+void plug_sup_set_ctrl(plug_sup_t *s, const program_guard_who_t *who);
 /* Create the pair and the pipe; call before forking the Backend.  false: err says why */
 bool plug_sup_open_pair(plug_sup_t *s, char *err, size_t errlen);
 /* In the manager after the fork: close the Backend's ends; arm SIGIO on the pipe (the loop takes it) */

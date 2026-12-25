@@ -46,6 +46,7 @@ done_() { echo; echo "=== run_install_test: $FAILS failed, $PASS passed ==="; [ 
 T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_install.XXXXXX") || exit 1
 cleanup() { if [ -n "${KEEP:-}" ]; then echo "(kept $T)"; else chmod -R u+rwX "$T" 2>/dev/null; rm -rf "$T"; fi; }
 trap cleanup EXIT
+trap 'exit 129' HUP
 trap 'exit 130' INT TERM
 OS=$(uname -s)
 fmode() { if [ "$OS" = FreeBSD ] || [ "$OS" = Darwin ]; then stat -f %Lp "$1"; else stat -c %a "$1"; fi; }
@@ -66,6 +67,7 @@ have() { for b in "$@"; do [ -x "$b" ] || return 1; done; }
 if have $SERVER_BINS $DAG_BINS; then COMPS="server dag"; cp -p $SERVER_BINS $DAG_BINS "$S/"; elif have $DAG_BINS; then COMPS="dag"; cp -p $DAG_BINS "$S/"; fi
 [ -n "$COMPS" ] || { echo "SKIP: neither the server nor dag is built (make all)"; exit 0; }
 case " $COMPS " in *" server "*) ;; *) note "the server is not built: only dag is installed (make all for the rest)" ;; esac
+HAVE_CTRL=no; if have karidns-ctrl karidns-ctrl-tx; then HAVE_CTRL=yes; cp -p karidns-ctrl karidns-ctrl-tx "$S/"; else note "karidns-ctrl is not built: not its parts"; fi
 HAVE_DB=no
 if have karidns-dbloader karidns-zone; then HAVE_DB=yes; cp -p karidns-dbloader karidns-zone "$S/"; else note "karidns-dbloader / karidns-zone are not built: no database parts"; fi
 # a node_modules of the test (npm is not needed to check where it goes): a package, a nested directory and the .bin of npm, which is left out
@@ -151,10 +153,12 @@ nsql() { _n=0; for d in $(DRV); do case $d in sqlite3) _n=$((_n + 7)) ;; postgre
 all_comps() {
     _c="$COMPS"
     for x in $COMPS; do _c="$_c man-$x docs-$x"; done
+    [ $HAVE_CTRL = no ] || _c="$_c ctrl man-ctrl docs-ctrl"
     echo "$_c signer webadmin man-signer man-webadmin docs-signer docs-webadmin $(db_comps)"
 }
 EXTRA="install-signer install-webadmin install-man-signer install-man-webadmin install-docs-signer install-docs-webadmin"
 UNEXTRA="uninstall-signer uninstall-webadmin uninstall-man-signer uninstall-man-webadmin uninstall-docs-signer uninstall-docs-webadmin"
+if [ $HAVE_CTRL = yes ]; then EXTRA="$EXTRA install-ctrl install-man-ctrl install-docs-ctrl"; UNEXTRA="$UNEXTRA uninstall-ctrl uninstall-man-ctrl uninstall-docs-ctrl"; fi
 if [ "$COMPS" = dag ]; then INST="install-dag install-man-dag install-docs-dag"; UNINST="uninstall-dag uninstall-man-dag uninstall-docs-dag"; else INST=install; UNINST=uninstall; fi
 WITH_DRV=$( [ $HAVE_DB = yes ] && "$ROOT/karidns-dbloader" --drivers | tr '\n' ' ' || echo none)
 
@@ -454,6 +458,19 @@ if [ $HAVE_DB = yes ] && [ -n "$V" ]; then
 else
     note "the built loader has no drivers of a package: the database packages"
 fi
+# 0.8 B1: karidns-ctrl, where this OpenSSL can do it (the script runs the self-test)
+if [ $HAVE_CTRL = no ]; then note "karidns-ctrl is not built: its package"
+elif ! ./karidns-ctrl --self-test > /dev/null 2>&1; then
+    sh packaging/freebsd/build_ctrl_pkg.sh --no-build 9.9.9 "$P/out" > "$T/b.out" 2>&1 && bad "build_ctrl_pkg.sh packages a karidns-ctrl that fails its self-test" || { grep -q 'cannot do it' "$T/b.out" && ok "build_ctrl_pkg.sh refuses an OpenSSL without ML-KEM and ML-DSA" || bad "build_ctrl_pkg.sh" "$(tail -5 "$T/b.out")"; }
+elif (env $HOSTILE_ENV sh packaging/freebsd/build_ctrl_pkg.sh --no-build 9.9.9 "$P/out") > "$T/b.out" 2>&1; then
+    ok "build_ctrl_pkg.sh builds karidns-ctrl"
+    make install-ctrl install-man-ctrl install-docs-ctrl DESTDIR="$P/s-ctrl" PREFIX=/usr/local MANCOMPRESS=yes > /dev/null 2>&1
+    pkgcheck karidns-ctrl "$(ls "$P"/out/karidns-ctrl-9.9.9-*.pkg)" "$P/s-ctrl"
+    pkg info -R -F "$P"/out/karidns-ctrl-9.9.9-*.pkg > "$T/raw" 2> /dev/null
+    sed -n '/^provides/,/]/p' "$T/raw" | grep -q '"karidns-ctrl"' && ! grep -q '^requires' "$T/raw" && ok "...provides karidns-ctrl and needs no other package of KariDNS" || bad "provides of karidns-ctrl" "$(grep -A3 '^provides\|^requires' "$T/raw")"
+    grep -q 'useradd $u' "$T/raw" && grep -q 'mkdir -m 0700' "$T/raw" && ! grep -q 'rc\.d' "$T/raw" && ok "...makes the two users and the state directory, and has no rc script" || bad "scripts of karidns-ctrl"
+    ldd ./karidns-ctrl-tx 2>/dev/null | grep -qE 'lib(crypto|ssl)' && bad "karidns-ctrl-tx links a crypto library" || ok "karidns-ctrl-tx links no crypto library"
+else bad "build_ctrl_pkg.sh failed" "$(tail -10 "$T/b.out")"; fi
 for p in node24; do pkg query '%n' "$p" > /dev/null 2>&1 || { note "$p is not installed: the signer and WebAdmin packages"; done_; }; done
 command -v npm > /dev/null 2>&1 || { note "npm is not installed: the signer and WebAdmin packages"; done_; }
 export npm_config_prefer_offline=true

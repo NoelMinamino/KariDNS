@@ -1404,6 +1404,7 @@ static bool zone_keys(zs_ctx_t *c, bool load) {
             continue;
         }
         if (c->p->keyload(c->p->keyload_ud, rd[3], tag, rd, rl, &c->own[c->nown])) c->nown++;
+        if (c->p->keyload_error && *c->p->keyload_error) { emsg(c->err, c->errlen, "failed to load the zone keys: %s", *c->p->keyload_error); ok = false; }
     }
     free(o);
     return ok;
@@ -1508,7 +1509,7 @@ static bool smart_keys(zs_ctx_t *c) {
         if (L[i].dead) continue;
         zs_key_t *k = &c->kcopy[m++];
         *k = L[i].k;
-        k->active = L[i].force_sign || L[i].hint_sign;
+        k->active = (L[i].force_sign || L[i].hint_sign) && k->pkey;        /* (a key file of dnssec-importkey has no private key) */
         k->published = L[i].force_pub || L[i].hint_pub;                  /* (BIND ispublishedkey() also says !hint_remove: a key with hint_remove has no hint_publish, and only a key of the repository has it) */
         k->inactive = !dns_dnssec_keymeta_active(&k->meta, p->now);
     }

@@ -26,6 +26,7 @@ chmod 755 "$T"
 PIDS=""
 cleanup() { for p in $PIDS; do kill -9 "$p" 2>/dev/null; done; rm -rf "$T"; }
 trap cleanup EXIT
+trap 'exit 129' HUP
 FAIL=0
 fail() { echo "FAIL: $*"; FAIL=1; }
 pass() { echo "PASS: $*"; }

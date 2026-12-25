@@ -67,6 +67,7 @@ cleanup() {
     if [ -n "${KEEP:-}" ]; then echo "(kept $T)"; else chmod -R u+rwX "$T" 2>/dev/null; rm -rf "$T"; fi
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
 trap "exit 130" INT TERM
 
 echo "-- the package"

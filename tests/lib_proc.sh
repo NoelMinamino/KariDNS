@@ -9,6 +9,13 @@
 # The configuration files a test writes may not be writable by the group (karidns-webadmin and karidns-signer refuse them): Ubuntu gives people the umask 0002.
 umask 022
 
+# A terminal or an ssh session that goes away (SIGHUP) ends a script through its EXIT trap, as INT and TERM do: without a trap sh dies of the signal and leaves the
+# servers, loopback aliases and directories of the test behind.  (A script's own HUP trap, set after this file is sourced, replaces this one.  A HUP that was ignored
+# when the script started -- nohup -- stays ignored.  tests/run_*.sh that do not source this file have the same line beside their EXIT trap.)
+# This helps when a terminal goes away (ssh -t).  Without a terminal (ssh host 'sh tests/...') no HUP comes: the script dies of SIGPIPE at its next write, without its EXIT
+# trap.  Send the output of such a run to a file.  (A PIPE trap that exits does not help: when the first write that fails is one of the cleanup, the exit ends the cleanup.)
+trap 'exit 129' HUP
+
 # The servers a test starts write nothing to the host's system log (0.7 M4): with KARIDNS_NOSYSLOG=1 karidns prints what it would give
 # syslog(3) on its stderr only, in the form of the LOG_PERROR copy it prints anyway ("KariDNS <pid> - - <text>"), so a test that reads the
 # stderr of a foreground server sees the same lines.  A test that reads the system log on purpose sets KARIDNS_NOSYSLOG=0 after sourcing
@@ -127,17 +134,43 @@ kari_started() {
     LC_ALL=C TZ=UTC0 ps -o stat= -o lstart= -p "$1" 2>/dev/null | awk '$1 !~ /^Z/ { $1 = ""; print }' | tr -cd '0-9'
 }
 
+# kari_ephemeral : the first and the last port that the kernel gives to a client that names none (IP_PORTRANGE_DEFAULT; dig and the other programs of BIND use it).
+kari_ephemeral() {
+    if [ -r /proc/sys/net/ipv4/ip_local_port_range ]; then
+        # (not read: that of dash reads one octet at a time, and this file gives only the first one so)
+        _ke_lo=$(cat /proc/sys/net/ipv4/ip_local_port_range | tr -s '\t ' '  '); _ke_hi=${_ke_lo#* }; _ke_lo=${_ke_lo% *}
+    else
+        _ke_lo=$(sysctl -n net.inet.ip.portrange.first 2>/dev/null)
+        _ke_hi=$(sysctl -n net.inet.ip.portrange.last 2>/dev/null)
+    fi
+    echo "${_ke_lo:-49152} ${_ke_hi:-65535}"
+}
+
+# kari_port_outside N : kari_port N, but never an ephemeral port: for a server that a program talks to over TCP which sets SO_REUSEADDR and binds port 0 before it connects.
+# FreeBSD can give such a client the port P of a server that listens at 127.0.0.1: it is then connected to itself, the server sees nothing, and the client reads its own octets
+# (one connection in as many as there are ephemeral ports).  dig, delv, nsupdate, and named as a secondary do so (libuv's uv_tcp_bind()); dag, dnsqps and karidns do
+# not, bound (-b, transfer-source) or not: they set no SO_REUSEADDR on the socket of a TCP client.  Where the window of kari_port is inside the ephemeral ports (the suite on a host with
+# FreeBSD's default range, 10000 to 65535) it is a port of 5000 to 6999 that nobody has: no window of kari_port is there.
+kari_port_outside() {
+    _ko_p=$(kari_port "$1"); set -- "$1" $(kari_ephemeral)
+    if [ "$_ko_p" -ge "$2" ] && [ "$_ko_p" -le "$3" ]; then
+        _ko_b=" $(kari_bound_ports | tr '\n' ' ') "
+        _ko_i=0
+        while [ "$_ko_i" -lt 2000 ]; do
+            _ko_q=$((5000 + ($$ * 13 + $1 + _ko_i * 151) % 2000)); _ko_i=$((_ko_i + 1))   # (steps of 151: past a port in use not onto that of the next offset)
+            [ "$_ko_q" -ge "$2" ] && [ "$_ko_q" -le "$3" ] && continue
+            case $_ko_b in *" $_ko_q "*) continue ;; esac
+            _ko_p=$_ko_q; break
+        done
+    fi
+    echo "$_ko_p"
+}
+
 # kari_windows : the bases of the windows, one a line.  None overlaps the default windows of run_all_suite.sh (20000 to 56999); those outside the
 # ephemeral port range of the host come first (a client's source port cannot be a test server's there), then 11000 to 19999, which is inside it
 # on a FreeBSD host with the default range (10000 to 65535).  10000 to 10999 is left out: the port of tests/karidns-test.conf, 10053.
 kari_windows() {
-    if [ -r /proc/sys/net/ipv4/ip_local_port_range ]; then
-        read -r _kw_lo _kw_hi < /proc/sys/net/ipv4/ip_local_port_range
-    else
-        _kw_lo=$(sysctl -n net.inet.ip.portrange.first 2>/dev/null)
-        _kw_hi=$(sysctl -n net.inet.ip.portrange.last 2>/dev/null)
-    fi
-    _kw_lo=${_kw_lo:-49152}; _kw_hi=${_kw_hi:-65535}
+    _kw_lo=$(kari_ephemeral); _kw_hi=${_kw_lo#* }; _kw_lo=${_kw_lo% *}
     for _kw_b in 11000 12000 13000 14000 15000 16000 17000 18000 19000 57000 58000 59000 60000 61000 62000 63000 64000 3000 4000 7000 8000 9000; do
         if [ $((_kw_b + 999)) -lt "$_kw_lo" ] || [ "$_kw_b" -gt "$_kw_hi" ]; then echo "$_kw_b"; fi
     done
