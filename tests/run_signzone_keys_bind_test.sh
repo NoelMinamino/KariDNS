@@ -8,6 +8,8 @@
 #     when the zone and the key file disagree; the verifier of BIND and ours both say so: "revoked KSK is not self signed")
 #   - the order of the RRSIG RRs of an RRset is the order of their RDATA (BIND keeps the RDATAs sorted), whatever the order of the keys on the command line is; the
 #     key directory of -S is read in any order and gives the same zone and the same dsset- file
+#   - the names of the key files (lower case, %XX) when -o has capital letters or special characters, and what a .key file may hold
+#   - dsfromkey -f: a zone file is read as BIND reads it (quotes, parentheses, $INCLUDE, the order of the RRset)
 # SKIP (exit 0) without dnssec-signzone / dnssec-keygen / dnssec-revoke; KARIDNS_REQUIRE_BIND_ORACLE=1 makes the SKIP a failure.
 
 SZ=${SIGNZONE:-./karidns-signzone}
@@ -17,7 +19,7 @@ skip() {
     if [ -n "${KARIDNS_REQUIRE_BIND_ORACLE:-}" ]; then echo "[-] FAIL: $1 (KARIDNS_REQUIRE_BIND_ORACLE is set)"; exit 1; fi
     echo "SKIP: $1"; exit 0
 }
-for t in dnssec-signzone dnssec-keygen dnssec-revoke dnssec-settime dnssec-verify; do command -v $t >/dev/null 2>&1 || skip "$t not installed"; done
+for t in dnssec-signzone dnssec-keygen dnssec-revoke dnssec-settime dnssec-verify dnssec-dsfromkey; do command -v $t >/dev/null 2>&1 || skip "$t not installed"; done
 TMP=$(mktemp -d /tmp/kz_keys_bind.XXXXXX)
 trap 'rm -rf "$TMP"' EXIT
 trap 'exit 129' HUP
@@ -133,5 +135,70 @@ done
 same k1_ksk_only_zone_keys_sign z.plain "-K kd -k $KSK"
 same k2_ksk_only_named_is_zone_key z.plain "-K kd -k $KSK2"
 same k3_ksk_only_not_in_zone z.revoked "-K kd -k $KSK"
+# The names of the key files (BIND dns_name_tofilenametext()): a zone whose signatures are due is signed again with the files of its keys, without -S, with it, and with the keys named
+IOLD=$(perl -MPOSIX -e 'print strftime("%Y%m%d%H%M%S", gmtime(time - 20*86400))'); EDUE=$(perl -MPOSIX -e 'print strftime("%Y%m%d%H%M%S", gmtime(time + 86400))')
+keep_zone=$ZONE; i=0
+for ZONE in EXAMPLE.com 'x+y.example' 'a\.b.example' '1a_-.Example' 'a\\b.example'; do
+    i=$((i + 1)); mkdir nb$i no$i
+    nk=$(dnssec-keygen -q -a ED25519 -f KSK -K nb$i "$ZONE" 2>/dev/null); nz=$(dnssec-keygen -q -a ED25519 -K nb$i "$ZONE" 2>/dev/null)
+    ok=$("$SZ" keygen -a ED25519 -f KSK -K no$i "$ZONE" 2>/dev/null); "$SZ" keygen -a ED25519 -K no$i "$ZONE" >/dev/null 2>&1
+    [ "${nk%+*}" = "${ok%+*}" ] && pass "keygen $ZONE: the file name is BIND's (${ok%+*})" || fail "keygen $ZONE: the file name is $ok, BIND's $nk"
+    for d in nb$i no$i; do
+        { printf '%s\n' "$HEAD" | sed '/^\$ORIGIN/d; s/ns1 hm/ns1.test. hm.test./; s/NS ns1$/NS ns1.test./'; sed '/^;/d; s/^.* IN DNSKEY/@ 300 IN DNSKEY/' $d/*.key; } > $d.in
+        dnssec-signzone -q -O full -o "$ZONE" -K $d -f $d.due -s $IOLD -e $EDUE -P $d.in >/dev/null 2>&1 || fail "$ZONE: BIND did not sign with the files of $d"
+    done
+    NOW=$(($(perl -e 'print time') + 2))
+    for t in "none " "S -S" "S_x -S -x" "R -R"; do same n${i}_${t%% *} nb$i.due "-K nb$i ${t#* }"; same n${i}_ours_${t%% *} no$i.due "-K no$i ${t#* }"; done
+    [ -f n${i}_S.o ] && [ "$(grep -c "RRSIG.* $EXP " n${i}_S.o)" = "$(grep -c " IN RRSIG" nb$i.due)" ] && pass "$ZONE: every signature is new" || fail "$ZONE: signatures of the input are left, or no output"
+    same n${i}_named nb$i.due "-K nb$i" "$nk" "$nz"
+done
+ZONE=$keep_zone
+# The owner in a .key file is compared as a name, not as text; a .key file with words of one character is read whole
+keyb=$(grep -v '^;' kd/$ZSK.key | sed 's/.*DNSKEY 256 3 15 //')
+for f in upper escaped nodot words comment; do
+    rm -rf kdf; cp -R kd2 kdf
+    case $f in
+        upper) echo "EXAMPLE.COM. IN DNSKEY 256 3 15 $keyb" ;;
+        escaped) echo "\\101xample.com. IN DNSKEY 256 3 15 $keyb" ;;
+        nodot) echo "example.com IN DNSKEY 256 3 15 $keyb" ;;
+        words) echo "example.com. IN DNSKEY 256 3 15 $(echo "$keyb" | sed 's/./& /g')" ;;
+        comment) echo "example.com. IN DNSKEY 256 3 15 $keyb ; \"x (" ;;
+    esac > kdf/$ZSK.key
+    same f_${f}_S z.plain "-S -K kdf"
+    same f_${f} z.plain "-K kdf"
+done
+
+# dsfromkey -f reads the file as a zone (BIND loadset()): each zone file gives the DS records of dnssec-dsfromkey, in its order, or fails where it fails
+B1=$(grep -v '^;' kd/$KSK.key | sed 's/.*DNSKEY //'); B2=$(grep -v '^;' kd/$KSK2.key | sed 's/.*DNSKEY //'); BZ="256 3 15 $keyb"
+printf '@ IN TXT "in (cluded"\n@ IN DNSKEY %s\n' "$B1" > inc.keys
+for c in txt_paren txt_first txt_semi txt_escape txt_many keyparens comment order twice blank origin generic include words other_zone quoted_key garbage unbalanced; do
+    { printf '%s\n' "$HEAD"
+      case $c in
+          txt_paren) printf '@ IN DNSKEY %s\n@ IN TXT "hello :("\n@ IN DNSKEY %s\n' "$B1" "$B2" ;;
+          txt_first) printf '@ IN TXT "hello :("\n@ IN DNSKEY %s\n@ IN DNSKEY %s\n@ IN DNSKEY %s\n' "$B1" "$B2" "$BZ" ;;
+          txt_semi) printf '@ IN DNSKEY %s\n@ IN TXT "v=DKIM1; (k=rsa; p="\n@ IN DNSKEY %s\n' "$B1" "$B2" ;;
+          txt_escape) printf '@ IN DNSKEY %s\n@ IN TXT "a \\" ( b" c\\(d\\;e\n@ IN DNSKEY %s\n' "$B1" "$B2" ;;
+          txt_many) printf '@ IN DNSKEY %s\n@ IN TXT (\n' "$B1"; perl -e 'print qq{ "(;"\n} x 400'; printf ')\n@ IN DNSKEY %s\n' "$B2" ;;
+          keyparens) printf '@ IN DNSKEY ( %s ; (\n ) ; )\n@ IN DNSKEY %s\n' "$B1" "$B2" ;;
+          comment) printf '@ IN DNSKEY %s ; KSK; alg = ED25519 ; "(\n@ IN DNSKEY %s\n' "$B1" "$B2" ;;
+          order) printf '@ IN DNSKEY %s\n@ IN DNSKEY %s\n@ IN DNSKEY %s\n' "$BZ" "$B2" "$B1" ;;
+          twice) printf '@ IN DNSKEY %s\n@ IN DNSKEY %s\n' "$B1" "$B1" ;;
+          blank) printf '@ IN TXT "("\n\tIN DNSKEY %s\nwww IN A 192.0.2.1\n\tIN DNSKEY %s\n' "$B1" "$B2" ;;
+          origin) printf '$ORIGIN com.\nexample IN DNSKEY %s\n$ORIGIN sub.example.com.\n@ IN DNSKEY %s\n' "$B1" "$B2" ;;
+          generic) printf '@ IN TYPE48 \\# 4 0101030f\n@ IN DNSKEY %s\n' "$B1" ;;
+          include) printf '$INCLUDE inc.keys\n@ IN DNSKEY %s\n' "$B2" ;;
+          words) printf '@ IN DNSKEY %s\n@ IN DNSKEY 257 3 15 %s\n' "$B1" "$(echo "${B2#257 3 15 }" | sed 's/./& /g')" ;;
+          other_zone) printf 'other.test. IN DNSKEY %s\n' "$B1" ;;
+          quoted_key) printf '@ IN DNSKEY %s\n@ IN DNSKEY 257 3 15 "%s"\n' "$B1" "${B2#257 3 15 }" ;;
+          garbage) printf '@ IN DNSKEY %s\nhello world\n' "$B1" ;;
+          unbalanced) printf '@ IN DNSKEY %s\n@ IN TXT ( a\n@ IN DNSKEY %s\n' "$B1" "$B2" ;;
+      esac; } > ds_$c.zone
+    for o in "" "-A" "-a SHA-384 -a SHA-256" "-C -T 60"; do
+        dnssec-dsfromkey $o -f ds_$c.zone $ZONE > ds.b 2>ds.be; brc=$?; "$SZ" dsfromkey $o -f ds_$c.zone $ZONE > ds.o 2>ds.oe; orc=$?
+        if [ $brc -eq $orc ] && cmp -s ds.b ds.o; then pass "dsfromkey $o -f, $c: exit $brc, $(grep -c . ds.b) records, as BIND"
+        else fail "dsfromkey $o -f, $c: BIND exits $brc, we exit $orc"; diff ds.b ds.o | head -4 | cut -c1-160; head -2 ds.oe; fi
+    done
+done
+[ "$(dnssec-dsfromkey -f ds_txt_first.zone $ZONE | grep -c ' DS ')" = 2 ] || fail "dsfromkey: the test zones have no two DS records"
 [ $FAILED -eq 0 ] && echo "[+] PASS: karidns-signzone keys: revoked keys and the order of the keys are BIND's" || echo "[-] FAIL: karidns-signzone keys differ from BIND"
 exit $FAILED

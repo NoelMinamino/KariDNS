@@ -765,9 +765,19 @@ fi
 # JSON stays valid UTF-8 (RFC 8259 8.1): a byte that is none is U+FFFD, a name in UTF-8 stays as it is
 z=$(printf 'caf\351.test'); u=$(printf 'caf\303\251.test')
 run j1 "$SZ" keygen -a 13 --json --dir kd "$z"
-[ "$(cat j1.rc)" = 0 ] && grep -q "\"stem\":\"Kcaf$(printf '\357\277\275').test.+013+" j1 && pass "json: a byte that is no UTF-8 is U+FFFD" || fail "json: $(cat j1)"
+[ "$(cat j1.rc)" = 0 ] && grep -q '"stem":"Kcaf%E9\.test\.+013+' j1 && pass "keygen: the name of a key file as BIND writes it (caf%E9.test.)" || fail "json: $(cat j1)"
 run j3 "$SZ" keygen -a 13 --json --dir kd "$u"
-[ "$(cat j3.rc)" = 0 ] && grep -q "\"stem\":\"K$u.+013+" j3 && pass "json: UTF-8 stays" || fail "json: $(cat j3)"
+[ "$(cat j3.rc)" = 0 ] && grep -q '"stem":"Kcaf%C3%A9\.test\.+013+' j3 && pass "keygen: the name of a key file as BIND writes it (caf%C3%A9.test.)" || fail "json: $(cat j3)"
+s1=$(sed 's/.*"stem":"\([^"]*\)".*/\1/' j1); s3=$(sed 's/.*"stem":"\([^"]*\)".*/\1/' j3)
+cp "kd/$s1.private" "kd/K$z.${s1#Kcaf%E9.test.}.private"; cp "kd/$s3.private" "kd/K$u.${s3#Kcaf%C3%A9.test.}.private"
+run j4 "$SZ" key import --json "kd/K$z.${s1#Kcaf%E9.test.}.private" "kd/$s1.key"
+[ "$(cat j4.rc)" = 0 ] && grep -q "\"zone\":\"caf$(printf '\357\277\275').test.\"" j4 && pass "json: a byte that is no UTF-8 is U+FFFD" || fail "json: $(cat j4)"
+run j5 "$SZ" key import --json "kd/K$u.${s3#Kcaf%C3%A9.test.}.private" "kd/$s3.key"
+[ "$(cat j5.rc)" = 0 ] && grep -q "\"zone\":\"$u.\"" j5 && pass "json: UTF-8 stays" || fail "json: $(cat j5)"
+run j6 "$SZ" keygen -a 13 --dir kd 'X+y\.z.Test'; s6=$(head -1 j6)
+run j7 "$SZ" key import --json "kd/$s6.private" "kd/$s6.key"
+case $s6 in Kx%2By%2Ez.test.+013+*) ;; *) fail "keygen: the key file is $s6" ;; esac
+grep -q '"zone":"x+y\\\\\.z\.test\."' j7 && pass "key import: the zone of a file name with %XX" || fail "key import: $(cat j7)"
 run j2 "$SZ" --help; expect "--help lists selftest-sandbox" 0 j2 'selftest-sandbox' 'dsfromkey \[-2\|-a ALG\]'
 
 echo "[TEST] the sandbox"

@@ -228,10 +228,39 @@ static bool b64_decode(const char *in, size_t n, uint8_t *out, size_t cap, size_
     return true;
 }
 
-/* One entry of a master file, as BIND's lexer reads it: the tokens of a line, and of the lines after it while a parenthesis is open; ';' starts a comment.  The tokens are appended
- * to tok[*nt] (their text in buf).  *blank: the entry starts with white space; *unbalanced: a ')' too many, or the text ends inside a parenthesis.  False at the end of the text. */
-#define RR_TOKENS 256
-typedef struct { char buf[16384]; size_t used; char *tok[RR_TOKENS]; int nt; bool blank, unbalanced; } rr_t;
+/* a zone name in a file name, as BIND dns_name_tofilenametext() writes it: lower case, an octet that is no letter, digit, '-' or '_' as %XX, the final dot.  False: name is no name */
+static bool name_file_text(const char *name, char *out, size_t cap) {
+    uint8_t w[256];
+    size_t o = 0;
+    if (write_uncompressed_name(w, 0, sizeof(w), name) < 0) return false;           /* (in lower case) */
+    for (size_t i = 0; w[i]; i += 1 + (size_t)w[i]) {
+        for (size_t k = 1; k <= w[i]; k++) {
+            uint8_t ch = w[i + k];
+            bool plain = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_';
+            if (o + 5 > cap) return false;
+            o += (size_t)snprintf(out + o, cap - o, plain ? "%c" : "%%%02X", ch);
+        }
+        out[o++] = '.';
+    }
+    if (o == 0) out[o++] = '.';
+    out[o] = '\0';
+    return true;
+}
+#define NAME_FILE_MAX 800           /* 255 octets, each at most three characters */
+
+/* the owner of a key file against the zone name: the same name, however it is written (letter case, escapes, the final dot); "@" is the zone */
+static bool name_is(const char *own, const char *zone) {
+    uint8_t a[256], b[256];
+    if (strcmp(own, "@") == 0) return true;
+    long al = write_uncompressed_name(a, 0, sizeof(a), own), bl = write_uncompressed_name(b, 0, sizeof(b), zone);       /* (in lower case) */
+    return al > 0 && al == bl && memcmp(a, b, (size_t)al) == 0;
+}
+
+/* One entry of a .key file, as BIND's lexer reads it: the tokens of a line, and of the lines after it while a parenthesis is open; ';' starts a comment, "..." is one token (it keeps
+ * its first quote), a backslash takes the character after it into the token.  The tokens are appended to tok[nt] (their text in buf).  blank: the entry starts with white space; bad:
+ * a ')' too many, a parenthesis or a quote that is not closed, more tokens than there is room for (nothing is left out in silence).  False at the end of the text. */
+#define RR_TOKENS 8192             /* (as many as fit in buf: each takes two octets of it at least) */
+typedef struct { char buf[16384]; size_t used; char *tok[RR_TOKENS]; int nt; bool blank; const char *bad; } rr_t;
 
 static bool rr_read(const char **pp, const char *end, rr_t *r) {
     const char *p = *pp;
@@ -248,25 +277,33 @@ static bool rr_read(const char **pp, const char *end, rr_t *r) {
             while (p < end && *p != '\n') p++;
         } else if (ch == '(' || ch == ')') {
             if (ch == '(') depth++;
-            else if (depth-- == 0) { r->unbalanced = true; depth = 0; }
+            else if (depth-- == 0) { r->bad = "unbalanced parentheses"; depth = 0; }
             p++;
         } else if (isspace((unsigned char)ch)) {
             if (start) blank = true;
             p++;
         } else {
             const char *t = p;
-            while (p < end && !isspace((unsigned char)*p) && *p != ';' && *p != '(' && *p != ')') p++;
+            if (ch == '"') {
+                for (p++; p < end && *p != '"' && *p != '\n'; p++) if (*p == '\\' && p + 1 < end && p[1] != '\n') p++;
+                if (p < end && *p == '"') p++;
+                else r->bad = "unbalanced quotes";
+            } else {
+                for (; p < end && !isspace((unsigned char)*p) && *p != ';' && *p != '(' && *p != ')' && *p != '"'; p++) if (*p == '\\' && p + 1 < end && p[1] != '\n' && p[1] != '\r') p++;
+            }
             size_t l = (size_t)(p - t);
             if (r->nt < RR_TOKENS && r->used + l + 1 <= sizeof(r->buf)) {
                 memcpy(r->buf + r->used, t, l);
                 r->buf[r->used + l] = '\0';
                 r->tok[r->nt++] = r->buf + r->used;
                 r->used += l + 1;
+            } else {
+                r->bad = "ran out of space";
             }
         }
         if (ch != '\n') start = false;
     }
-    if (depth > 0) r->unbalanced = true;
+    if (depth > 0) r->bad = "unbalanced parentheses";
     *pp = p;
     if (r->nt == first) return false;
     r->blank = blank;
@@ -303,29 +340,28 @@ static bool dnskey_tokens(char *const *tok, int nt, uint8_t *rdata, size_t cap, 
     return true;
 }
 
-/* the first DNSKEY RR of a text: flags, protocol, algorithm, key (the RDATA in wire form), and its owner (in/out: the owner of the line before, RFC 1035 section 5.1, where a line starts with white space; "" before the first owner).  *next is where the text goes on. */
+/* the first DNSKEY RR of a .key file: flags, protocol, algorithm, key (the RDATA in wire form), and its owner ("" when the file has none) */
 static uint32_t g_dnskey_ttl;            /* the TTL of the RR the last dnskey_from_text() found (0: none written) */
 
-static bool dnskey_from_text(const char *text, size_t len, uint8_t *rdata, size_t cap, size_t *rlen, const char **next, char *owner, size_t ocap) {
+static bool dnskey_from_text(const char *text, size_t len, uint8_t *rdata, size_t cap, size_t *rlen, char *owner, size_t ocap) {
     const char *p = text, *end = text + len;
     rr_t r;
     for (;;) {
         r.used = 0;
         r.nt = 0;
-        r.unbalanced = false;
+        r.bad = NULL;
         if (!rr_read(&p, end, &r)) return false;
         int k = -1;
         for (int i = 0; i < r.nt; i++)
             if (strcasecmp(r.tok[i], "DNSKEY") == 0) { k = i; break; }
         if (owner && ocap && !r.blank && k != 0 && r.tok[0][0] != '$') snprintf(owner, ocap, "%s", r.tok[0]);       /* every line sets the owner, not only a DNSKEY */
-        if (k < 0 || r.unbalanced || !dnskey_tokens(r.tok + k + 1, r.nt - k - 1, rdata, cap, rlen)) continue;
+        if (k < 0 || r.bad || !dnskey_tokens(r.tok + k + 1, r.nt - k - 1, rdata, cap, rlen)) continue;
         g_dnskey_ttl = 0;
         for (int i = r.blank ? 0 : 1; i < k; i++) {                  /* owner [ttl] [class] DNSKEY */
             char *et;
             unsigned long tv = strtoul(r.tok[i], &et, 10);
             if (*r.tok[i] && !*et && tv <= 0x7fffffffUL) g_dnskey_ttl = (uint32_t)tv;
         }
-        if (next) *next = p;
         return true;
     }
 }
@@ -336,9 +372,9 @@ static const char *key_file_read(const char *text, size_t len, const char *zone,
     rr_t r;
     r.used = 0;
     r.nt = 0;
-    r.unbalanced = false;
-    while (r.nt < 4 && rr_read(&p, end, &r)) { }         /* (the line ends before the type do not count) */
-    if (r.unbalanced) return "unbalanced parentheses";
+    r.bad = NULL;
+    while (r.nt < 4 && !(r.nt > 1 && strcasecmp(r.tok[r.nt - 1], "DNSKEY") == 0) && rr_read(&p, end, &r)) { }         /* (the line ends before the type do not count) */
+    if (r.bad) return r.bad;
     if (r.nt == 0) return "unexpected end of input";
     if (strcmp(r.tok[0], "@") == 0) return "unexpected token";
     int i = 1;
@@ -346,17 +382,13 @@ static const char *key_file_read(const char *text, size_t len, const char *zone,
     if (i < r.nt && (strcasecmp(r.tok[i], "IN") == 0 || strcasecmp(r.tok[i], "CH") == 0 || strcasecmp(r.tok[i], "HS") == 0)) i++;
     if (i < r.nt && strcasecmp(r.tok[i], "KEY") == 0) return "bad key type";
     if (i >= r.nt || strcasecmp(r.tok[i], "DNSKEY") != 0) return "unexpected token";
-    i++;
+    if (++i >= r.nt) return "unexpected end of input";
     for (int j = i; j < r.nt; j++) if (strchr(r.tok[j], '"')) return "unexpected token";
     if (!dnskey_tokens(r.tok + i, r.nt - i, rdata, cap, rlen)) {
         for (int j = i + 3; j + 1 < r.nt; j++) if (strchr(r.tok[j], '=')) return "extra input text";
         return "public key is invalid";
     }
-    size_t nl = strlen(r.tok[0]), zl = strlen(zone);
-    if (nl && r.tok[0][nl - 1] == '.') nl--;
-    if (zl && zone[zl - 1] == '.') zl--;
-    if (nl != zl || strncasecmp(r.tok[0], zone, nl) != 0) return "private key is invalid";
-    return NULL;
+    return name_is(r.tok[0], zone) ? NULL : "private key is invalid";
 }
 
 /* ---- key text ---- */
@@ -373,7 +405,9 @@ static bool is_timing_line(const char *line, size_t n) {
 }
 
 static void get_key_name(char *out, size_t cap, const char *zone, unsigned alg, unsigned tag) {
-    snprintf(out, cap, "K%s+%03u+%05u", zone, alg, tag);
+    char zf[NAME_FILE_MAX];
+    if (!name_file_text(zone, zf, sizeof(zf))) die("%s is no zone name", zone);
+    snprintf(out, cap, "K%s+%03u+%05u", zf, alg, tag);
 }
 
 static void report_key_warnings(const dns_dnssec_key_t *k) {
@@ -692,6 +726,10 @@ static void write_bind_files(const char *dir, const char *zone, const dns_dnssec
     if (rl == 0) die("the public key cannot be made");
     unsigned tag = dns_dnssec_key_tag(rd, rl);
     get_key_name(stem, stemcap, zone, k->algorithm, tag);
+    uint8_t zw[256];
+    char ztext[ZD_NAME_TEXT_MAX];                           /* the name as BIND writes it: a blank or another special character with its escape */
+    long zl = write_uncompressed_name_ext(zw, 0, sizeof(zw), zone, false);
+    if (zl > 0 && zd_name_text(zw, (size_t)zl, ztext, sizeof(ztext)) > 0) zone = ztext;
     char path[2048], pub[4 * DNSSEC_DNSKEY_RDATA_MAX / 3 + 8];
     zd_b64_encode(rd + 4, rl - 4, pub);
     char keytext[16384];
@@ -737,10 +775,12 @@ static bool key_collision(const char *dir, const char *zone, unsigned alg, unsig
     DIR *d = dir ? opendir(dir) : NULL;                                 /* (no directory: the key is not written, only the range counts) */
     if (!d) return false;
     bool conflict = false;
-    size_t zl = strlen(zone);
+    char zf[NAME_FILE_MAX];
+    if (!name_file_text(zone, zf, sizeof(zf))) die("%s is no zone name", zone);
+    size_t zl = strlen(zf);
     const struct dirent *de;
     while (!conflict && (de = readdir(d)) != NULL) {
-        if (!repo_name_ok(de->d_name, zone, zl)) continue;
+        if (!repo_name_ok(de->d_name, zf, zl)) continue;
         unsigned a = (unsigned)strtoul(de->d_name + zl + 2, NULL, 10), oldid = (unsigned)strtoul(de->d_name + zl + 6, NULL, 10);
         if (a != alg) continue;
         char kp[1024], pp[1024];
@@ -751,7 +791,7 @@ static bool key_collision(const char *dir, const char *zone, unsigned alg, unsig
         dns_dnssec_keymeta_t m;
         uint8_t krd[DNSSEC_DNSKEY_RDATA_MAX];
         size_t krl = 0;
-        if (pt && kt && (dns_dnssec_keymeta_parse(pt, pl, &m), !(m.major == 1 && m.minor <= 2)) && dnskey_from_text(kt, kl, krd, sizeof(krd), &krl, NULL, NULL, 0)) {
+        if (pt && kt && (dns_dnssec_keymeta_parse(pt, pl, &m), !(m.major == 1 && m.minor <= 2)) && dnskey_from_text(kt, kl, krd, sizeof(krd), &krl, NULL, 0)) {
             krd[1] ^= 0x80;
             unsigned roldid = dns_dnssec_key_tag(krd, krl);
             if (oldid == rid || roldid == id || id == oldid) conflict = true;
@@ -953,7 +993,7 @@ static int cmd_keygen(int argc, char **argv) {
         uint8_t krd[DNSSEC_DNSKEY_RDATA_MAX];
         size_t krl = 0;
         char owner[512] = "";
-        if (!dnskey_from_text(kt, kl, krd, sizeof(krd), &krl, NULL, owner, sizeof(owner))) die("Invalid keyfile %s: unexpected end of input", pred_name);
+        if (!dnskey_from_text(kt, kl, krd, sizeof(krd), &krl, owner, sizeof(owner))) die("Invalid keyfile %s: unexpected end of input", pred_name);
         dns_dnssec_keymeta_parse(kt, kl, &pm);
         free(kt);
         prevtext = read_path_all(pp, SZ_KEYS_MAX, &prevlen);
@@ -1133,7 +1173,7 @@ static int cmd_key_import(int argc, char **argv) {
         size_t kl = 0;
         char *kt = read_path_all(argv[optind + 1], SZ_KEYS_MAX, &kl);
         if (!kt) die("%s: %s", argv[optind + 1], strerror(errno));
-        if (!dnskey_from_text(kt, kl, krd, sizeof(krd), &krl, NULL, NULL, 0)) die("%s: no DNSKEY record", argv[optind + 1]);
+        if (!dnskey_from_text(kt, kl, krd, sizeof(krd), &krl, NULL, 0)) die("%s: no DNSKEY record", argv[optind + 1]);
         free(kt);
         flags = (unsigned)((krd[0] << 8) | krd[1]);
         if (krd[3] != k.algorithm) die("the .key file has algorithm %u, the private key %u", krd[3], k.algorithm);
@@ -1148,13 +1188,23 @@ static int cmd_key_import(int argc, char **argv) {
     /* the file name says zone, algorithm and tag */
     const char *base = strrchr(argv[optind], '/');
     base = base ? base + 1 : argv[optind];
-    char zone[256] = "";
+    char zone[DNS_NAME_TEXT_SIZE] = "";
     unsigned na, nt;
     if (base[0] == 'K') {
         const char *plus = strstr(base, ".+");
         if (plus && sscanf(plus + 2, "%u+%u", &na, &nt) == 2) {
             size_t zl = (size_t)(plus - base - 1) + 1;
             if (zl + 1 < sizeof(zone)) { memcpy(zone, base + 1, zl); zone[zl] = '\0'; }
+            if (strchr(zone, '%')) {                          /* (name_file_text()) */
+                char esc[2 * sizeof(zone)], *o = esc;
+                for (const char *p = zone; *p; p++) {
+                    unsigned v;
+                    if (*p == '%' && isxdigit((unsigned char)p[1]) && isxdigit((unsigned char)p[2]) && sscanf(p + 1, "%2x", &v) == 1) { o += sprintf(o, "\\%03u", v); p += 2; }
+                    else *o++ = *p;
+                }
+                *o = '\0';
+                (void)dns_name_normalize(esc, zone, sizeof(zone));
+            }
             if (na != k.algorithm || nt != tag) die("the file name says algorithm %u key tag %u, the key is algorithm %u key tag %u", na, nt, k.algorithm, tag);
         }
     }
@@ -1243,15 +1293,6 @@ static int cmd_key_export(int argc, char **argv) {
 /* dsfromkey                                                                                                       */
 /* ------------------------------------------------------------------------------------------------------------- */
 
-/* the owner as a file writes it against the zone name: case-insensitive, "@" is the zone, a missing final dot is the same name */
-static bool name_is(const char *own, const char *zone) {
-    if (strcmp(own, "@") == 0) return true;
-    size_t ol = strlen(own), zl = strlen(zone);
-    if (ol > 0 && own[ol - 1] == '.') ol--;
-    if (zl > 0 && zone[zl - 1] == '.') zl--;
-    return ol == zl && strncasecmp(own, zone, ol) == 0;
-}
-
 static int ds_digest_from_text(const char *t);
 
 /* dnssec-dsfromkey (BIND 9.20): the DS (or CDS) RRs of a key file (the key file named, a ZSK too), of the DNSKEY RRs of a zone file (-f: the SEP keys, -A: all), or of keyset-<name> (-s).  Never for a
@@ -1288,6 +1329,8 @@ static int ds_digest_arg(const char *s) {
     if (v != 2 && v != 4) die("unknown algorithm %s", s);
     return v;
 }
+
+static bool load_dnskeys(const char *text, size_t len, const char *zone, const char *what, zone_canon_rr_t **out, size_t *nout, char *err, size_t errlen);
 
 static int cmd_dsfromkey(int argc, char **argv) {
     unsigned digests = 0;
@@ -1348,22 +1391,19 @@ static int cmd_dsfromkey(int argc, char **argv) {
             src = path;
         }
         size_t tl = 0;
-        char *text = read_path_all(src, SZ_KEYS_MAX, &tl);
+        char *text = read_path_all(src, SZ_FILE_MAX, &tl);
         if (!text) die("can't load %s: %s", src, errno == ENOENT ? "file not found" : strerror(errno));
-        const char *p = text, *end = text + tl;
-        char own[512] = "";
-        int matched = 0;
-        while (p < end) {
-            uint8_t rd[DNSSEC_DNSKEY_RDATA_MAX + 8];
-            size_t rl = 0;
-            const char *next = end;
-            if (!dnskey_from_text(p, (size_t)(end - p), rd, sizeof(rd), &rl, &next, own, sizeof(own))) break;
-            p = next;
-            if (own[0] && !name_is(own, zone)) continue;            /* only the DNSKEY RRs of the name */
-            matched++;
+        zone_canon_rr_t *keys;
+        size_t nkeys;
+        char err[SZ_ERR];
+        if (!load_dnskeys(text, tl, zone, src, &keys, &nkeys, err, sizeof(err))) die("can't load %s: %s", src, err);
+        if (nkeys == 0) die("no DNSKEY RR for %s in %s", zone, strcmp(src, "-") == 0 ? "input" : src);
+        for (size_t i = 0; i < nkeys; i++) {
+            size_t rl;
+            const uint8_t *rd = zd_rr_rdata(&keys[i], &rl);
             ds_emit(zone, owner, (size_t)ol, rd, rl, digests, showall, cds, emitttl, ttl, wide, &printed);
         }
-        if (!matched) die("no DNSKEY RR for %s in %s", zone, strcmp(src, "-") == 0 ? "input" : src);
+        zone_canon_free(keys, nkeys);
         free(text);
         free(zone);
     } else {
@@ -1374,7 +1414,7 @@ static int cmd_dsfromkey(int argc, char **argv) {
         uint8_t rd[DNSSEC_DNSKEY_RDATA_MAX + 8];
         size_t rl = 0;
         char own[512] = "";
-        if (!dnskey_from_text(kt, kl, rd, sizeof(rd), &rl, NULL, own, sizeof(own))) die("can't load %s: unexpected end of input", arg1);
+        if (!dnskey_from_text(kt, kl, rd, sizeof(rd), &rl, own, sizeof(own))) die("can't load %s: unexpected end of input", arg1);
         char *zone = zone_abs(own[0] ? own : ".");
         uint8_t owner[256];
         long ol = write_uncompressed_name(owner, 0, sizeof(owner), zone);
@@ -1538,6 +1578,37 @@ static void load_zone_input(char *text, size_t len, const char *zone, zone_arena
     if (!zrows_load_zone_text_inc(text, len, shown, include_cb, zone, arena, apex, sizeof(apex), err, sizeof(err))) die("failed loading zone from '%s': %s", what, err);
 }
 
+/* The DNSKEY RRset of the zone in a zone file (BIND dnssec-dsfromkey loadset(): the file is read as a zone, the RRset in the order of its RDATA, a record that is there twice once).
+ * No sandbox here: the files of $INCLUDE are read as they are met.  False: err says why; else free *out with zone_canon_free() */
+static bool load_dnskeys(const char *text, size_t len, const char *zone, const char *what, zone_canon_rr_t **out, size_t *nout, char *err, size_t errlen) {
+    zone_arena_t arena;
+    char apex[DNS_NAME_TEXT_SIZE], origin[DNS_NAME_TEXT_SIZE];
+    size_t n = 0, m = 0;
+    if (dns_name_normalize(zone, origin, sizeof(origin)) == (size_t)-1) { snprintf(err, errlen, "could not initialize name %s", zone); return false; }     /* (the parser gives the owners in this form) */
+    g_inc_record = true;
+    bool ok = zrows_load_zone_text_inc(text, len, strcmp(what, "-") == 0 ? "standard input" : what, include_cb, origin, &arena, apex, sizeof(apex), err, errlen);
+    g_inc_record = false;
+    if (!ok) return false;
+    zone_canon_rr_t *v = malloc((arena.count + 1) * sizeof(*v));
+    if (!v) die("out of memory");
+    for (size_t i = 0; i < arena.count; i++) {
+        const dns_record_t *r = &arena.records[i];
+        if (r->type_code != 48 || !name_is(r->name, zone)) continue;
+        if (!zone_canon_rr(r, &v[n])) die("out of memory");             /* (the parser refused a record that has no wire form) */
+        n++;
+    }
+    qsort(v, n, sizeof(*v), zone_canon_cmp);
+    for (size_t i = 0; i < n; i++) {
+        if (m > 0 && zone_canon_cmp(&v[m - 1], &v[i]) == 0) free(v[i].wire);
+        else v[m++] = v[i];
+    }
+    for (size_t i = 0; i < m; i++) v[i].rec = NULL;                      /* (the records go with the arena; the wire forms are the array's own) */
+    zone_arena_destroy(&arena);
+    *out = v;
+    *nout = m;
+    return true;
+}
+
 static void report_cb(void *ud, const char *msg) {
     (void)ud;
     fprintf(stderr, "%s: %s\n", g_prog, msg);
@@ -1574,7 +1645,8 @@ static void kf_free(keyfiles_t *k) {
 
 static uint32_t g_now;                      /* the clock, for the timing metadata of key files */
 static int g_kdfd = -1;                     /* the key directory (-K) */
-static const char *g_keyzone;               /* the zone name of the key file names */
+static const char *g_zone;                  /* the zone name, as -o gives it with the final dot */
+static char g_keyzone[NAME_FILE_MAX];       /* the zone name of the key file names (name_file_text()) */
 static dns_dnssec_key_t g_dirpk[ZS_MAX_KEYS];   /* the keys keyload_dir() found */
 static size_t g_ndirpk;
 static zs_key_t g_keys[ZS_MAX_KEYS];
@@ -1691,7 +1763,7 @@ static void check_key_file(unsigned alg, unsigned tag) {
         uint8_t rd[DNSSEC_DNSKEY_RDATA_MAX];
         size_t rl = 0;
         if (kl == 0) why = "end of file";
-        else why = key_file_read(kt, kl, g_keyzone, rd, sizeof(rd), &rl);
+        else why = key_file_read(kt, kl, g_zone, rd, sizeof(rd), &rl);
         if (!why && (rd[3] != alg || dns_dnssec_dnskey_bind_error(rd, rl))) why = "public key is invalid";
         else if (!why && dns_dnssec_key_tag(rd, rl) != tag) why = "private key is invalid";
         free(kt);
@@ -1746,7 +1818,7 @@ static bool keyfind_dir(void *ud, uint8_t alg, uint16_t tag, uint8_t *rdata, siz
     if (!kt) return false;
     uint8_t krd[DNSSEC_DNSKEY_RDATA_MAX];
     size_t krl = 0;
-    bool ok = dnskey_from_text(kt, kl, krd, sizeof(krd), &krl, NULL, NULL, 0) && krd[3] == alg && dns_dnssec_key_tag(krd, krl) == tag;
+    bool ok = key_file_read(kt, kl, g_zone, krd, sizeof(krd), &krl) == NULL && krd[3] == alg && dns_dnssec_key_tag(krd, krl) == tag;
     dns_dnssec_keymeta_t meta;
     dns_dnssec_keymeta_parse(kt, kl, &meta);
     free(kt);
@@ -1822,7 +1894,7 @@ static void load_repo(void) {
         size_t krl = 0;
         char err[SZ_ERR];
         dns_dnssec_key_t pk;
-        bool ok = pt && kt && dnskey_from_text(kt, kl, krd, sizeof(krd), &krl, NULL, NULL, 0);
+        bool ok = pt && kt && dnskey_from_text(kt, kl, krd, sizeof(krd), &krl, NULL, 0);
         uint32_t kttl = g_dnskey_ttl;
         if (!ok) { warnf("%s: cannot load the key (%s)", name, !kt ? "no .key file" : !pt ? "no .private file" : "no DNSKEY record"); goto next; }
         if (g_nrepo == rcap) {
@@ -1908,7 +1980,7 @@ static bool add_private_key(const char *text, size_t tl, unsigned flags, bool ac
     if (!file) {                                          /* a database's text is read as it is; what BIND would refuse in a .private file is said, with the key named */
         char why[SZ_ERR];
         if (!dns_dnssec_keyfile_check(text, tl, why, sizeof(why)))
-            warnf("zone %s: the key with algorithm %u and key tag %u: %s", g_keyzone ? g_keyzone : "?", (unsigned)g_keys[g_nkeys].alg, (unsigned)g_keys[g_nkeys].tag, why);
+            warnf("zone %s: the key with algorithm %u and key tag %u: %s", g_zone ? g_zone : "?", (unsigned)g_keys[g_nkeys].alg, (unsigned)g_keys[g_nkeys].tag, why);
     }
     g_nkeys++;
     return true;
@@ -2198,7 +2270,7 @@ static bool load_named_key(const char *name, const char *dir, bool ksk, const ch
     uint8_t krd[DNSSEC_DNSKEY_RDATA_MAX];
     size_t krl = 0;
     char owner[512] = "";
-    if (!dnskey_from_text(kt, kl, krd, sizeof(krd), &krl, NULL, owner, sizeof(owner))) {
+    if (!dnskey_from_text(kt, kl, krd, sizeof(krd), &krl, owner, sizeof(owner))) {
         free(kt);
         snprintf(err, errlen, "cannot load dnskey %s: unexpected end of input", name);
         goto out;
@@ -2560,7 +2632,8 @@ static int cmd_sign(int argc, char **argv) {
     if (nsec3 && salt_len > 0) warnf("an NSEC3 salt: RFC 9276 section 3.1 says a salt SHOULD NOT be used");
     if (nsec3 && optout) warnf("opt-out: RFC 9276 recommends it only for very large, sparsely signed zones");
     char *zone = zone_abs(origin);
-    g_keyzone = zone;
+    g_zone = zone;
+    if (!name_file_text(zone, g_keyzone, sizeof(g_keyzone))) die("failed converting name '%s' to dns format", origin);
     process_init();
     atexit(sign_cleanup);                  /* the keys are wiped and the temporary output is removed on every way out, die() included */
 

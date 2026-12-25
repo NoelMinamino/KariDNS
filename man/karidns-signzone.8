@@ -211,7 +211,11 @@ Every buffer that held key text is wiped (\fBOPENSSL_cleanse()\fR), a message
 never contains key material, and the process takes no core file.
 .PP
 The \fB.key\fR file of a key of the zone is read as BIND reads it (comments,
-parentheses). A private key file without its \fB.key\fR file is not used.
+parentheses). A private key file without its \fB.key\fR file is not
+used. \fB<zone>\fR in the file name is the zone name as BIND writes it there,
+however \fB\-o\fR spells it: in lower case, and every character that is no
+letter, digit, \fB\-\fR or \fB_\fR as \fB%XX\fR (\fBx+y.example\fR:
+\fBKx%2By.example.+013+12345.key\fR).
 .PP
 \fBA key that is kept elsewhere\fR (its \fB.private\fR file has an
 \fBExternal:\fR line, as \fBdnssec\-importkey\fR writes it) signs nothing
@@ -225,8 +229,9 @@ stops with \fBdnskey 'example.com/ED25519/11995' failed to sign data: not a
 private key\fR (\fBfailure\fR for ECDSA) and nothing is written;
 .IP \(bu 2
 without \fB\-S\fR, or when the key is not active (only a \fBPublish\fR time), a
-due signature is dropped without a message (\fB\-v\fR prints none either), and
-the check after signing fails if nothing else covers the RRset.
+due signature is dropped without a message (BIND names it with \fB\-v 2\fR:
+\fBrrsig by ... dropped \- refresh\fR), and the check after signing fails if
+nothing else covers the RRset.
 .PP
 Renew its signatures where the private key is before they come within \fB\-i\fR
 of their expiry, and put them into the input.
@@ -362,11 +367,15 @@ karidns\-signzone dsfromkey [...] \-s [\-K DIR] <zone>
 As \fBdnssec\-dsfromkey\fR: the DS (with \fB\-C\fR CDS) records of a key file (a
 zone-signing key too), of the DNSKEY records of a zone file (\fB\-f\fR: the keys
 with the SEP flag, \fB\-A\fR every key of the zone) or of \fBkeyset\-<zone>\fR
-in \fB\-K\fR (\fB\-s\fR, the file \fBsign \-C\fR writes). Digest type 2
-(SHA-256) by default; \fB\-a SHA\-384\fR (repeatable). Never for a key with the
-REVOKE bit; nothing is printed and the status is 0 when no key qualifies. \fB\-T
-TTL\fR puts a TTL in the records, \fB\-w\fR splits the digest in words of 56
-characters. SHA-1 (\fB\-1\fR, \fB\-a SHA\-1\fR) is refused.
+in \fB\-K\fR (\fB\-s\fR, the file \fBsign \-C\fR writes). With \fB\-f\fR and
+\fB\-s\fR the file is read as a zone, as \fBsign\fR reads it (\fB$INCLUDE\fR
+too): one that does not load, in whatever record, is an error and no record is
+printed. The records come in the order of the RDATA of the DNSKEY records, each
+once, as from BIND. Digest type 2 (SHA-256) by default; \fB\-a SHA\-384\fR
+(repeatable). Never for a key with the REVOKE bit; nothing is printed and the
+status is 0 when no key qualifies. \fB\-T TTL\fR puts a TTL in the records,
+\fB\-w\fR splits the digest in words of 56 characters. SHA-1 (\fB\-1\fR, \fB\-a
+SHA\-1\fR) is refused.
 .SS sign
 .RS 2
 .nf

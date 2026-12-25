@@ -77,12 +77,12 @@ The flags of a key must be 256 or 257 (and 384, 385 when it is revoked): the Zon
 
 Every buffer that held key text is wiped (`OPENSSL_cleanse()`), a message never contains key material, and the process takes no core file.
 
-The `.key` file of a key of the zone is read as BIND reads it (comments, parentheses). A private key file without its `.key` file is not used.
+The `.key` file of a key of the zone is read as BIND reads it (comments, parentheses). A private key file without its `.key` file is not used. `<zone>` in the file name is the zone name as BIND writes it there, however `-o` spells it: in lower case, and every character that is no letter, digit, `-` or `_` as `%XX` (`x+y.example`: `Kx%2By.example.+013+12345.key`).
 
 **A key that is kept elsewhere** (its `.private` file has an `External:` line, as `dnssec-importkey` writes it) signs nothing here. Its signatures of the input stay while they are good and not due. When one has to be made again, `karidns-signzone` does what BIND does:
 
 - with `-S`, a key that its timing metadata make active counts as a signing key: as soon as a signature has to be made with it (a due one, one that no longer fits its RRset, a new RRset, a zone signed for the first time), the run stops with `dnskey 'example.com/ED25519/11995' failed to sign data: not a private key` (`failure` for ECDSA) and nothing is written;
-- without `-S`, or when the key is not active (only a `Publish` time), a due signature is dropped without a message (`-v` prints none either), and the check after signing fails if nothing else covers the RRset.
+- without `-S`, or when the key is not active (only a `Publish` time), a due signature is dropped without a message (BIND names it with `-v 2`: `rrsig by ... dropped - refresh`), and the check after signing fails if nothing else covers the RRset.
 
 Renew its signatures where the private key is before they come within `-i` of their expiry, and put them into the input.
 
@@ -132,7 +132,7 @@ karidns-signzone dsfromkey [...] -f <zonefile|-> [<zone>]
 karidns-signzone dsfromkey [...] -s [-K DIR] <zone>
 ```
 
-As `dnssec-dsfromkey`: the DS (with `-C` CDS) records of a key file (a zone-signing key too), of the DNSKEY records of a zone file (`-f`: the keys with the SEP flag, `-A` every key of the zone) or of `keyset-<zone>` in `-K` (`-s`, the file `sign -C` writes). Digest type 2 (SHA-256) by default; `-a SHA-384` (repeatable). Never for a key with the REVOKE bit; nothing is printed and the status is 0 when no key qualifies. `-T TTL` puts a TTL in the records, `-w` splits the digest in words of 56 characters. SHA-1 (`-1`, `-a SHA-1`) is refused.
+As `dnssec-dsfromkey`: the DS (with `-C` CDS) records of a key file (a zone-signing key too), of the DNSKEY records of a zone file (`-f`: the keys with the SEP flag, `-A` every key of the zone) or of `keyset-<zone>` in `-K` (`-s`, the file `sign -C` writes). With `-f` and `-s` the file is read as a zone, as `sign` reads it (`$INCLUDE` too): one that does not load, in whatever record, is an error and no record is printed. The records come in the order of the RDATA of the DNSKEY records, each once, as from BIND. Digest type 2 (SHA-256) by default; `-a SHA-384` (repeatable). Never for a key with the REVOKE bit; nothing is printed and the status is 0 when no key qualifies. `-T TTL` puts a TTL in the records, `-w` splits the digest in words of 56 characters. SHA-1 (`-1`, `-a SHA-1`) is refused.
 
 ### sign
 
