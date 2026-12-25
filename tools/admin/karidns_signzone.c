@@ -680,6 +680,47 @@ static int write_file_new(const char *path, const char *data, size_t len, mode_t
     return 0;
 }
 
+/* The contents of a file that is there, replaced whole or not at all: a new file beside it, flushed, renamed over it (a full disk or a crash leaves the old one).  Mode, owner and
+ * group stay; what a symbolic link names is replaced, not the link.  -1 with errno */
+static int replace_file(const char *path, const char *data, size_t len) {
+    char *real = realpath(path, NULL), *tmp = real ? malloc(strlen(real) + 8) : NULL;
+    struct stat old, sb;
+    int fd = -1, e;
+    if (!tmp || stat(real, &old) != 0) goto fail;
+    sprintf(tmp, "%s.XXXXXX", real);
+    if ((fd = mkstemp(tmp)) < 0) goto fail;                                /* (mode 0600) */
+    if (fstat(fd, &sb) != 0) goto fail_tmp;
+    if ((sb.st_uid != old.st_uid || sb.st_gid != old.st_gid) && fchown(fd, old.st_uid, old.st_gid) != 0) goto fail_tmp;
+    if (fchmod(fd, old.st_mode & 07777) != 0) goto fail_tmp;
+    for (size_t off = 0; off < len;) {
+        ssize_t w = write(fd, data + off, len - off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) goto fail_tmp;
+        off += (size_t)w;
+    }
+    if (fsync(fd) != 0) goto fail_tmp;
+    e = close(fd);
+    fd = -1;
+    if (e != 0 || rename(tmp, real) != 0) goto fail_tmp;
+    *strrchr(real, '/') = '\0';
+    fd = open(*real ? real : "/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);      /* (the rename itself on the disk; not every file system can) */
+    if (fd >= 0) { (void)fsync(fd); (void)close(fd); }
+    free(tmp);
+    free(real);
+    return 0;
+fail_tmp:
+    e = errno;
+    (void)unlink(tmp);
+    if (fd >= 0) (void)close(fd);
+    errno = e;
+fail:
+    e = errno;
+    free(tmp);
+    free(real);
+    errno = e;
+    return -1;
+}
+
 static bool repo_name_ok(const char *name, const char *zone, size_t zl);
 
 /* The key files as BIND 9.20 dnssec-keygen writes them (lib/dns/dst_api.c dst_key_tofile()): K<zone>+aaa+ttttt.private (0600: the key text, in format 1.3 with the numbers Predecessor / Successor and
@@ -1111,11 +1152,7 @@ static int cmd_keygen(int argc, char **argv) {
             prevlen = o;
         }
         write_bind_files(dir, zone, &k, flags, text, tl, stem, sizeof(stem), setttl, ttl, &tm, oldstyle, pred, succ);
-        if (pred_name) {
-            int fd = open(prevpath_priv, O_WRONLY | O_TRUNC);
-            if (fd < 0 || write(fd, prevtext, prevlen) != (ssize_t)prevlen) die("failed to update predecessor %s: %s", pred_name, strerror(errno));
-            close(fd);
-        }
+        if (pred_name && replace_file(prevpath_priv, prevtext, prevlen) != 0) die("failed to update predecessor %s: %s", pred_name, strerror(errno));
         if (json) {
             printf("{\"stem\":");
             dns_json_fput(stdout, stem);

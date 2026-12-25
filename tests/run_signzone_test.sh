@@ -169,6 +169,16 @@ run kg2 "$SZ" keygen -K kgd -S $stem -i 5d example.com
 stem2=$(cat kg2)
 expect "keygen -S: a successor key" 0 kg2 '^Kexample\.com\.\+013\+[0-9]{5}$'
 grep -q "^Successor: $(echo $stem2 | sed 's/.*+0*//')\$" kgd/$stem.private && grep -q "^Predecessor: $(echo $stem | sed 's/.*+0*//')\$" kgd/$stem2.private && pass "keygen -S: the key before names the successor and the other way round" || fail "keygen -S: Predecessor / Successor of $stem and $stem2" kgd/$stem.private kgd/$stem2.private
+# the private file of the key before is replaced whole or not at all: it is the only copy of a key in use.  A file that may not grow over 512 octets takes the new key, not that file
+mkdir kgp; ps=$("$SZ" keygen -a 15 -K kgp -A now -I +60d -D +90d example.com 2>/dev/null)
+perl -e 'print "Note: ", "x" x 3000, "\n"' >> kgp/$ps.private; chmod 640 kgp/$ps.private; cp kgp/$ps.private kgp.before
+(trap '' XFSZ; ulimit -f 1; "$SZ" keygen -K kgp -S $ps example.com > kg6 2>&1); echo $? > kg6.rc
+expect "keygen -S: the key before cannot be written" 1 kg6 "failed to update predecessor Kexample"
+cmp -s kgp.before kgp/$ps.private && pass "keygen -S: its private file is as it was" || fail "keygen -S: the private file of the key before is damaged ($(wc -c < kgp/$ps.private | tr -d ' ') of $(wc -c < kgp.before | tr -d ' ') octets)"
+ln -s $ps.private kgp/link.private; cp kgp/$ps.key kgp/link.key
+run kg7 "$SZ" keygen -K kgp -S link example.com; expect "keygen -S: the key before named by a symbolic link" 0 kg7 '^Kexample\.com\.\+015\+'
+[ -h kgp/link.private ] && grep -q '^Successor: ' kgp/$ps.private && [ "$(ls -l kgp/$ps.private | cut -c1-10)" = -rw-r----- ] && pass "keygen -S: the file is replaced, its mode and the link stay" || fail "keygen -S: $(ls -l kgp)"
+[ -z "$(ls kgp | grep -v -e '\.key$' -e '\.private$')" ] && pass "keygen -S: no temporary file is left" || fail "keygen -S: $(ls kgp)"
 run kg3 "$SZ" keygen -K kgd -S $stem -i 90d example.com; expect "keygen -S: the prepublication is longer than the key lives" 1 kg3 'becomes inactive|has a successor already'
 run kg5 "$SZ" keygen -K kgd -S nokey example.com; expect "keygen -S of a key that is not there" 1 kg5 'Invalid keyfile nokey'
 run kg4 "$SZ" keygen -a 13 -S $stem -K kgd example.com; expect "keygen -S with -a" 1 kg4 '-S and -a cannot be used together'
