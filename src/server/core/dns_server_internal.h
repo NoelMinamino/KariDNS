@@ -209,6 +209,7 @@ typedef struct {
   uint16_t msg_len;
   msg_peer_t peer;
   bool quota_yield;
+  bool held;         /* TCP_NOPUSH is on (tcp_hold()) */
   struct timespec connect_time;
   /* zone-tcp-* の適用状態 (apply_zone_tcp_opts)。0 = 未適用 / 未取得 */
   int applied_mss;
@@ -2181,6 +2182,7 @@ uint64_t steal_stolen(int w);                /* the queries worker w ran from ot
 uint64_t steal_lent(int w);                  /* the queries other workers ran from worker w's sockets (ipcworker.<w>.lent) */
 void setup_udp_socket_buffers(int fd, int desired_rcv, int desired_snd);
 void apply_tcp_mss(int fd, tcp_stream_ctx_t *c, int mss);
+void tcp_hold(tcp_stream_ctx_t *c, bool on);
 tcp_sockopts_t xfr_tcp_sockopts(const server_config_t *cfg, const zone_config_t *zcfg);
 void apply_zone_tcp_opts(int fd, tcp_stream_ctx_t *c, const zone_config_t *zcfg);
 
