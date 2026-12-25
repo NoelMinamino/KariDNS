@@ -220,6 +220,7 @@ static bool request(ctrl_wire_t *w, const ctl_kcw_t *f) {
 void ctrl_wire_turn(ctrl_wire_t *w) {
   size_t used = 0;
   bool one = false;
+  output(w);                               /* (first: this thread may have been in a reload for longer than that, and karidns-ctrl has read meanwhile) */
   if (w->in < 0) return;
   if (pending(w) && dns_mono_ms() - w->moved_ms >= CTRL_WIRE_STALL_MS) return broken(w, "has taken no answer for 30 s");
   w->again = false;

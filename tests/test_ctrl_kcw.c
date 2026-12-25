@@ -436,6 +436,11 @@ static void no_reader(void) {
         (void)backend_turn();
         CHECK(W.in >= 0);
     }
+    /* the control thread was away for longer, in a reload; what has been read meanwhile counts, although nobody could see it */
+    g_late += 45000;
+    CHECK(read(g_answer, b, sizeof(b)) > 4096);
+    ctrl_wire_turn(&W);
+    CHECK(W.in >= 0 && W.broken == 0 && pending(&W) > 0);
     g_late += 30000;
     CHECK(ctrl_wire_wait_ms(&W) == 0);
     (void)backend_turn();
