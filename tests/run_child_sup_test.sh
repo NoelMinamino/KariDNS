@@ -92,20 +92,20 @@ check "the program runs" kari_wait_log "$LOG" "\[HELPER\] \[KID\] up" 10
 H=$(helper)
 [ -n "$H" ] && ok "it is a child of the manager (pid $H)" || bad "no program" "$(ps -axo pid,ppid,command | grep "[t]est-helper")"
 [ "$(ps -o user= -p "$H" | tr -d ' ')" = "$([ "$(id -u)" = 0 ] && echo nobody || id -un)" ] && ok "as the run user" || bad "user $(ps -o user= -p "$H")"
-# who has a descriptor of the helper.  procstat names files by their path, and a UDP socket by its address
+# who has a descriptor of the helper: its files by kari_has_file, its UDP socket by the address that procstat gives
 holds() { procstat -f "$1" 2>/dev/null | grep -q -- "$2"; }
 UDP="UDP *127.0.0.1:$KARIDNS_CHILDTEST_PORT "
-holds "$SRV" "$T/h/mgr.mark" && holds "$SRV" "$T/h/init.mgr.mark" && ! holds "$SRV" "$T/h/be.mark" && holds "$SRV" "$UDP" && ok "the manager has its descriptors, and not the Backend's" || bad "the manager's descriptors" "$(procstat -f "$SRV")"
+kari_has_file "$SRV" "$T/h/mgr.mark" && kari_has_file "$SRV" "$T/h/init.mgr.mark" && ! kari_has_file "$SRV" "$T/h/be.mark" && holds "$SRV" "$UDP" && ok "the manager has its descriptors, and not the Backend's" || bad "the manager's descriptors" "$(procstat -f "$SRV"; fstat -p "$SRV")"
 B=$(kid kd-backend); n=0
 for k in $(pgrep -P "$SRV"); do
     [ "$k" = "$H" ] && continue
     n=$((n + 1)); w=0
-    if holds "$k" "mgr\.mark" || holds "$k" "$UDP"; then bad "process $k ($(procstat -t "$k" | awk 'NR == 2 { print $4 }')) has a descriptor of the manager" "$(procstat -f "$k")"; w=1; fi
-    if [ "$k" = "$B" ]; then holds "$k" "$T/h/be.mark" || { bad "the Backend lacks its end"; w=1; }
-    elif holds "$k" "$T/h/be.mark"; then bad "process $k ($(procstat -t "$k" | awk 'NR == 2 { print $4 }')) has the Backend's end" "$(procstat -f "$k")"; w=1; fi
+    if kari_has_file "$k" "$T/h/mgr.mark" || kari_has_file "$k" "$T/h/init.mgr.mark" || holds "$k" "$UDP"; then bad "process $k ($(procstat -t "$k" | awk 'NR == 2 { print $4 }')) has a descriptor of the manager" "$(procstat -f "$k")"; w=1; fi
+    if [ "$k" = "$B" ]; then kari_has_file "$k" "$T/h/be.mark" || { bad "the Backend lacks its end" "$(procstat -f "$k"; fstat -p "$k")"; w=1; }
+    elif kari_has_file "$k" "$T/h/be.mark"; then bad "process $k ($(procstat -t "$k" | awk 'NR == 2 { print $4 }')) has the Backend's end" "$(procstat -f "$k")"; w=1; fi
 done
 [ $n = 4 ] && [ $w = 0 ] && ok "the Backend, the broker and the routers keep nothing that is not theirs ($n processes)" || bad "$n processes"
-holds "$H" "$UDP" && ! holds "$H" mark && ok "the program has what it was given" || bad "the program's descriptors" "$(procstat -f "$H")"
+holds "$H" "$UDP" && ! kari_has_file "$H" "$T/h/mgr.mark" && ! kari_has_file "$H" "$T/h/init.mgr.mark" && ! kari_has_file "$H" "$T/h/be.mark" && ok "the program has what it was given" || bad "the program's descriptors" "$(procstat -f "$H")"
 
 echo "=== 3. the program ends ==="
 kill -9 "$H"
