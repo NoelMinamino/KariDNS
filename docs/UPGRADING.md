@@ -13,6 +13,14 @@ What changed is in [CHANGES.md](../CHANGES.md) (every entry names its pull reque
 of a database installation **before 0.7 starts** (2); install the packages and start (3); let a first fill of the zone store end (4);
 check (6). Section 6 also has the roll back.
 
+## From 0.7 to 0.8 (DNS over TLS)
+
+- **Nothing changes without a `listen-on ... tls` statement**: no port is opened and `karidns-tls`, a program that the server packages now install in `/usr/local/libexec`, is not started.
+- To serve DNS over TLS: a certificate and its key, a `tls` statement, `listen-on ... tls` beside the statements for plain DNS (**not in their place**), TCP port 853 open in the packet filter, `karicheck conf`, and a **restart**.
+  Then let the program that renews the certificate run `karictl reload` ([karidns(8)](karidns.md) "DNS over TLS").
+- After every later update of the package restart the server: a `karidns-tls` of another version than the running server ends at once, and DNS over TLS stays down until then (UDP and TCP go on).
+- A `named.conf` with `response-padding` gets a warning now.
+
 ## From 0.7 to 0.8 (the signer)
 
 - **`karidns-signer` runs no BIND tool.** It makes the keys and signs with `karidns-signzone`, which every server package installs (`karidns` too; `karidns-zone`,

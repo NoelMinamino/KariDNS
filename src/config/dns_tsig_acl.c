@@ -1,5 +1,6 @@
 #define OPENSSL_SUPPRESS_DEPRECATED 1
 #include "dns_tsig_acl.h"
+#include <openssl/evp.h>
 #include "dns_log.h"
 #include "dns_utils.h"
 
@@ -398,6 +399,14 @@ size_t tsig_response_reserve(const tsig_request_t *t) {
     if (!t->key) return 0;
     return tsig_rr_wire_size(t->key->name, t->key->algorithm ? t->key->algorithm : "hmac-sha256",
                              t->status == TSIG_REQ_VALID ? 0 : t->error);
+}
+
+size_t tsig_response_wire_size(const tsig_request_t *t) {
+    const size_t most = tsig_response_reserve(t);
+    if (most == 0) return 0;
+    if (t->status == TSIG_REQ_ERROR && (t->error == 16 || t->error == 17)) return most - EVP_MAX_MD_SIZE;    /* RFC 8945 §5.3.2: no MAC */
+    const EVP_MD *md = tsig_algorithm_evp_md(t->key->algorithm ? t->key->algorithm : "hmac-sha256");
+    return most - EVP_MAX_MD_SIZE + (md && t->key->secret_decoded_len > 0 ? (size_t)EVP_MD_size(md) : 0);
 }
 
 int tsig_finish_response(uint8_t *res, size_t res_len, size_t max_len, const tsig_request_t *t) {

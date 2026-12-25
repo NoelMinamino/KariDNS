@@ -90,7 +90,7 @@ conf "$T/k.conf" "pid-file \"$T/run/k.pid\";"
 check "the server answers" start "$T/1.log"
 B=$(wait_kid kd-backend)
 # has_dir PID: it has the directory of the PID file (here the one of the crash records too) open
-has_dir() { procstat -f "$1" 2>/dev/null | grep -q -- " $T/run\$"; }
+has_dir() { kari_has_file "$1" "$T/run"; }
 check "the manager has the directory of the crash records open" has_dir "$SRV"
 n=0; open=""; for k in $(pgrep -P "$SRV"); do n=$((n + 1)); has_dir "$k" && open="$open $k"; done
 [ $n -ge 4 ] && [ -z "$open" ] && ok "no child has it ($n children)" || bad "of $n children these have it open:$open"

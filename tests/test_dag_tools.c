@@ -878,6 +878,13 @@ static void test_dnstap_other_wire_types(void) {
     dnstap_frame_info_t info;
     assert(parse_dnstap_data_frame_full(frame, fl, &info) && info.message_type == 1 && info.protocol == 6 && info.client_port == 53);
     assert(info.client_addr[0] == 192 && info.client_addr[3] == 1 && info.wire_len == 12);
+    for (uint8_t sp = 1; sp <= 4; sp++) {                              /* UDP, TCP, and DOT and DOH, which run over TCP */
+        inner[3] = sp;
+        fl = dt_frame(frame, pre, sizeof(pre), inner, n);
+        assert(parse_dnstap_data_frame_full(frame, fl, &info) && info.protocol == (sp == 1 ? 17 : 6));
+    }
+    inner[3] = 2;
+    fl = dt_frame(frame, pre, sizeof(pre), inner, n);
 
     /* the outer message cut inside a fixed32 / a fixed64, or a group (wire type 3): no message found */
     static const uint8_t cut32[] = { 0x0D, 1, 2 };

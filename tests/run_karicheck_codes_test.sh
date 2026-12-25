@@ -106,6 +106,43 @@ cfix conf.view.name-length "view \"$(printf 'a%.0s' $(seq 1 250))\" { match-clie
 cfix conf.view.name-reserved 'view "_karidns-xfr" { match-clients { any; }; };'
 cfix conf.server.key-unknown 'server 192.0.2.1 { keys "nosuchkey"; };'
 cfix conf.zone.file-format 'zone "a.test" { type master; file "/x"; file-format foo; };'
+# DNS over TLS (0.8 A3): the files of a tls statement; the expired certificate is a fixed one (2020), its key is not here
+cat > "$T/expired.crt" <<'PEM'
+-----BEGIN CERTIFICATE-----
+MIIBkzCCATmgAwIBAgIUEX1/tKnZyeO49ER4UuJA7aoCkBwwCgYIKoZIzj0EAwIw
+HzEdMBsGA1UEAwwUZXhwaXJlZC5leGFtcGxlLnRlc3QwHhcNMjAwMTAxMDAwMDAw
+WhcNMjAwMTAyMDAwMDAwWjAfMR0wGwYDVQQDDBRleHBpcmVkLmV4YW1wbGUudGVz
+dDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABFrG1r9hOsLH2e3j+p/A9yUhwRLv
+B0QpUSLy/axyrtO6cE15FRMWygUVuONDu/hGpifDFlAwOdabICFHFrGMiDCjUzBR
+MB0GA1UdDgQWBBRwZFa4CqbXgh0pjn+EvRbPnGkVfTAfBgNVHSMEGDAWgBRwZFa4
+CqbXgh0pjn+EvRbPnGkVfTAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gA
+MEUCIFCtR/ii6NCSeS0QR9mZApPXYsUi4IcKKmSIEYjpK1F+AiEAtq5AzNUUpSxk
+RN8Dmuguowx3ZPY0M1c4Ed65Mk1RU24=
+-----END CERTIFICATE-----
+PEM
+openssl ecparam -name prime256v1 -genkey -noout -out "$T/other.key" 2>/dev/null
+chmod 600 "$T/other.key"
+cfix conf.tls.file "tls t { cert-file \"$T/no-such.crt\"; key-file \"$T/other.key\"; };"
+cfix conf.tls.key-mismatch "tls t { cert-file \"$T/expired.crt\"; key-file \"$T/other.key\"; };"
+cfix conf.tls.ciphers 'tls t { ciphers "NOSUCH"; };'
+cfix conf.tls.expired "tls t { cert-file \"$T/expired.crt\"; key-file \"$T/other.key\"; };"
+cfix conf.tls.program "tls t { cert-file \"$T/expired.crt\"; key-file \"$T/other.key\"; }; options { bind-address { 127.0.0.1; }; listen-on tls t { any; }; tls-proxy-path \"$T/no-such-program\"; };"
+(ulimit -n 300; cfix conf.tls.clients "tls t { cert-file \"$T/expired.crt\"; key-file \"$T/other.key\"; }; options { bind-address { 127.0.0.1; }; listen-on tls t { any; }; tls-clients 1000; tls-proxy-path \"$T/no-such-program\"; };")
+# the files of a statement that no listener uses: a warning, as named-checkconf says nothing of them; its ciphers: an error, as there
+tlsx() {            # tlsx RC LEVEL CODE DESC 'configuration'
+    printf '%s\n' "$5" > "$T/f.conf"
+    _o=$("$KC" conf "$T/f.conf" 2>&1 < /dev/null); _rc=$?
+    [ $JSONOK = 0 ] || "$KC" --json conf "$T/f.conf" > "$OUT" 2> /dev/null < /dev/null
+    if [ $_rc -eq "$1" ] && { [ $JSONOK = 0 ] || perl -MJSON::PP -e 'local $/; my $d = JSON::PP->new->decode(<STDIN>); my @m = grep { ($_->{code} // "") eq $ARGV[0] } @{$d->{messages}};
+            exit(@m && !(grep { $_->{severity} ne $ARGV[1] } @m) ? 0 : 1)' "$3" "$2" < "$OUT"; }; then ok "$4"; else bad "$4 (exit status $_rc)" "$_o"; fi
+}
+LSN='options { listen-on port 8853 tls t { 127.0.0.1; }; tls-proxy-path "/usr/bin/true"; };'
+tlsx 0 warning conf.tls.file "a missing certificate of a tls statement that is not used" "tls t { cert-file \"$T/no-such.crt\"; key-file \"$T/other.key\"; };"
+tlsx 0 warning conf.tls.file "a missing key of a tls statement that is not used" "tls t { cert-file \"$T/expired.crt\"; key-file \"$T/no-such.key\"; };"
+tlsx 0 warning conf.tls.key-mismatch "the wrong key of a tls statement that is not used" "tls t { cert-file \"$T/expired.crt\"; key-file \"$T/other.key\"; };"
+tlsx 1 error conf.tls.ciphers "the ciphers of a tls statement that is not used" 'tls t { ciphers "NOSUCH"; };'
+tlsx 1 error conf.tls.file "a missing certificate of a listener" "tls t { cert-file \"$T/no-such.crt\"; key-file \"$T/other.key\"; }; $LSN"
+tlsx 1 error conf.tls.key-mismatch "the wrong key of a listener" "tls t { cert-file \"$T/expired.crt\"; key-file \"$T/other.key\"; }; $LSN"
 cfix conf.zone.name 'zone "a..b" { type master; file "/x"; };'
 cfix conf.zone.type-resolver 'zone "a.test" { type stub; file "/x"; };'
 cfix conf.zone.type-unknown 'zone "a.test" { type bogus; file "/x"; };'

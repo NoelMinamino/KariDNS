@@ -2,7 +2,7 @@
 # run_query_log_dropped_test.sh - what the query log (and the response log) is missing is reported to the last query
 #
 # The log goes to stderr, a pipe whose reader does not read for a while: the logger thread stands still, the ring of a worker fills, and the query log is suspended until it is empty
-# again.  Afterwards: lines written + the numbers of "[QueryLog] Dropped N queries" = the queries that were answered, exactly, over UDP and TCP.  Before 0.8 only the queries that met
+# again.  Afterwards: lines written + the numbers of "[QueryLog] Dropped N queries" = the queries that were answered, exactly, over UDP, TCP and TLS.  Before 0.8 only the queries that met
 # the full ring were counted (one or two for each time), not those that came while the log was suspended.  The same for `category responses`, whose drops were not reported at all; and the
 # queries over query-log-max-qps have a line of their own.
 # Bounded waits only.
@@ -31,6 +31,14 @@ www IN A 192.0.2.10
 EOZ
 echo "www.example.test A" > "$W/q"
 Q=q     # the query file of load()
+# DNS over TLS, where the program and an openssl command are
+TLSBIN="${TLSBIN:-./karidns-tls}"; TPORT=$(kari_port 1); TLS_ST=""; TLS_L=""
+if [ -x "$TLSBIN" ] && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 -subj /CN=one.example.test -keyout "$W/t.key" -out "$W/t.crt" >/dev/null 2>&1; then
+    chmod 600 "$W/t.key"; cp "$TLSBIN" "$W/karidns-tls"; chmod 755 "$W/karidns-tls"
+    TLS_ST="tls t { cert-file \"$W/t.crt\"; key-file \"$W/t.key\"; };"; TLS_L="listen-on port $TPORT tls t { 127.0.0.1; }; tls-proxy-path \"$W/karidns-tls\";"
+else
+    echo "SKIP: karidns-tls not built, or no openssl command: nothing is asked over TLS"
+fi
 
 # start CATEGORY OPTIONS: the lines of CATEGORY go to stderr -> a fifo -> $W/lines, once $W/go exists; everything else to $W/gen.log
 start() {
@@ -39,7 +47,8 @@ start() {
     perl -e 'open(F, "<", $ARGV[0]) or die; open(O, ">", $ARGV[1]) or die; select(undef, undef, undef, 0.05) until -e $ARGV[2]; while (sysread(F, $b, 65536)) { syswrite(O, $b) }' "$W/fifo" "$W/lines" "$W/go" &
     RD=$!
     cat > "$W/conf" <<EOC
-options { port $PORT; bind-address { 127.0.0.1; }; directory "$W"; pid-file "none"; $USER_OPT query-log-buffer-size 1024; $2 };
+$TLS_ST
+options { port $PORT; listen-on { 127.0.0.1; }; listen-on-v6 { none; }; $TLS_L directory "$W"; pid-file "none"; $USER_OPT query-log-buffer-size 1024; $2 };
 logging {
     channel slow { stderr; print-category yes; };
     channel gen { file "$W/gen.log"; print-time yes; };
@@ -87,6 +96,7 @@ for cat in queries responses; do
     SENT=0
     load -N 20000 -q 16
     load -N 600 -q 4 +tcp -c 2   # (600 connections)
+    [ -z "$TLS_ST" ] || load -p "$TPORT" -N 3000 -q 16 -c 2 --tls --tls-insecure +keepopen --pipeline 8
     : > "$W/go"          # the reader reads: the logger goes on
     taken "$T"
     n=$(count "$P")

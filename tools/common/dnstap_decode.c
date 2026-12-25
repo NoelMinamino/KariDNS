@@ -157,7 +157,7 @@ bool parse_dnstap_data_frame_full(const uint8_t *data, size_t len, dnstap_frame_
     if (!dnstap_decode_message(data, len, &m)) return false;
 
     out->message_type = (uint8_t)m.message_type;
-    out->protocol = (m.socket_protocol == 2) ? 6 : 17; // 2=TCP, 1=UDP
+    out->protocol = (m.socket_protocol >= 2 && m.socket_protocol <= 4) ? 6 : 17; // 1=UDP, 2=TCP, 3=DOT, 4=DOH (both run over TCP)
 
     if (m.has_query_addr) {
         memcpy(out->client_addr, m.query_addr, m.query_addr_len);

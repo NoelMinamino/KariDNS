@@ -359,13 +359,13 @@ static void test_spawn_and_restart(void) {
     unlink(path);
 }
 
-/* ---- batch 14: the messages of the loader (db_logrd_t, the stderr pipe) ---- */
+/* ---- batch 14: the messages of the loader (child_logrd_t, the stderr pipe) ---- */
 
 typedef struct {
     int n;
     int prio[400];
     int level[400];
-    char text[400][DB_LOG_TEXT_MAX + 8];
+    char text[400][CHILD_LOG_TEXT_MAX + 8];
 } lines_t;
 
 static void collect(int prio, int level, const char *text, void *ud) {
@@ -378,8 +378,8 @@ static void collect(int prio, int level, const char *text, void *ud) {
     l->n++;
 }
 
-static void feed_str(db_logrd_t *rd, const char *s, size_t n, int64_t t, lines_t *l) {
-    db_logrd_feed(rd, s, n, t, collect, l);
+static void feed_str(child_logrd_t *rd, const char *s, size_t n, int64_t t, lines_t *l) {
+    child_logrd_feed(rd, s, n, t, collect, l);
 }
 
 /* the level hook of the event messages (logev_post()): the last line and its level */
@@ -392,13 +392,13 @@ static void ev_hook(int cat, int level, const char *msg) {
 }
 
 static void test_log_reader(void) {
-    printf("db_logrd: the loader's lines\n");
-    db_logrd_t rd;
+    printf("child_logrd: the loader's lines\n");
+    child_logrd_t rd;
     lines_t l;
 
     /* the priority, the text, no priority */
     memset(&l, 0, sizeof(l));
-    db_logrd_init(&rd);
+    child_logrd_init(&rd, &k_db_log_src);
     feed_str(&rd, "<3>[DB] hello\nplain\n<7>x\n", 25, 1000, &l);
     CHECK(l.n == 3);
     CHECK(l.prio[0] == 3 && strcmp(l.text[0], "[DB] hello") == 0);
@@ -407,7 +407,7 @@ static void test_log_reader(void) {
 
     /* a line in pieces; a piece ending in the middle of the "<N>" */
     memset(&l, 0, sizeof(l));
-    db_logrd_init(&rd);
+    child_logrd_init(&rd, &k_db_log_src);
     feed_str(&rd, "<", 1, 1000, &l);
     feed_str(&rd, "4", 1, 1000, &l);
     feed_str(&rd, ">par", 4, 1000, &l);
@@ -421,12 +421,12 @@ static void test_log_reader(void) {
         lines_t a, b;
         memset(&a, 0, sizeof(a));
         memset(&b, 0, sizeof(b));
-        db_logrd_init(&rd);
+        child_logrd_init(&rd, &k_db_log_src);
         feed_str(&rd, in, strlen(in), 1000, &a);
-        db_logrd_flush(&rd, 1000, collect, &a);
-        db_logrd_init(&rd);
+        child_logrd_flush(&rd, 1000, collect, &a);
+        child_logrd_init(&rd, &k_db_log_src);
         for (size_t i = 0; in[i]; i++) feed_str(&rd, in + i, 1, 1000, &b);
-        db_logrd_flush(&rd, 1000, collect, &b);
+        child_logrd_flush(&rd, 1000, collect, &b);
         CHECK(a.n == 3 && b.n == a.n);
         for (int i = 0; i < a.n && i < b.n; i++) CHECK(a.prio[i] == b.prio[i] && strcmp(a.text[i], b.text[i]) == 0);
         CHECK(strcmp(a.text[0], "[DB] one") == 0);                                   /* CRLF: the CR is part of the line end */
@@ -435,17 +435,17 @@ static void test_log_reader(void) {
 
     /* no newline at the end of the stream: the flush forwards the line, once */
     memset(&l, 0, sizeof(l));
-    db_logrd_init(&rd);
+    child_logrd_init(&rd, &k_db_log_src);
     feed_str(&rd, "<4>no newline", 13, 1000, &l);
     CHECK(l.n == 0);
-    db_logrd_flush(&rd, 1000, collect, &l);
+    child_logrd_flush(&rd, 1000, collect, &l);
     CHECK(l.n == 1 && l.prio[0] == 4 && strcmp(l.text[0], "no newline") == 0);
-    db_logrd_flush(&rd, 1000, collect, &l);
+    child_logrd_flush(&rd, 1000, collect, &l);
     CHECK(l.n == 1);
 
     /* NUL, CR inside a line, escape sequences, high bytes, tabs: nothing but printable ASCII reaches the sink */
     memset(&l, 0, sizeof(l));
-    db_logrd_init(&rd);
+    child_logrd_init(&rd, &k_db_log_src);
     feed_str(&rd, "a\0b\n", 4, 1000, &l);
     feed_str(&rd, "x\ry\n", 4, 1000, &l);
     feed_str(&rd, "\x1b[31mred\x07\n", 10, 1000, &l);
@@ -460,7 +460,7 @@ static void test_log_reader(void) {
 
     /* empty lines and a bare priority say nothing; "<9>" is not a priority */
     memset(&l, 0, sizeof(l));
-    db_logrd_init(&rd);
+    child_logrd_init(&rd, &k_db_log_src);
     feed_str(&rd, "\n\n<6>\n<6>   \n<9>x\n", 18, 1000, &l);
     CHECK(l.n == 1 && l.prio[0] == 5 && strcmp(l.text[0], "<9>x") == 0);
 
@@ -469,7 +469,7 @@ static void test_log_reader(void) {
     {
         const char *in = "<7:1>[DB] a\n<7:42>b\n<7:99>c\n<7:0>d\n<7:100>e\n<6:3>f\n<7:05>g\n<7:3x\n<7:>h\n<3>old\n<7>dbg\n";
         memset(&l, 0, sizeof(l));
-        db_logrd_init(&rd);
+        child_logrd_init(&rd, &k_db_log_src);
         feed_str(&rd, in, strlen(in), 1000, &l);
         CHECK(l.n == 11);
         CHECK(l.prio[0] == 7 && l.level[0] == 1 && strcmp(l.text[0], "[DB] a") == 0);
@@ -480,18 +480,18 @@ static void test_log_reader(void) {
         CHECK(l.prio[9] == 3 && l.level[9] == 0 && strcmp(l.text[9], "old") == 0);
         CHECK(l.prio[10] == 7 && l.level[10] == 0 && strcmp(l.text[10], "dbg") == 0);
         int p, lv;
-        CHECK(db_logrd_prefix("", &p, &lv) == 0 && p == 5 && lv == 0);
-        CHECK(db_logrd_prefix("<7:9>", &p, &lv) == 5 && p == 7 && lv == 9);
-        db_log_sink(7, 2, "[DB] a debug line nobody wants", NULL);          /* (no channel: dropped by logev_post()) */
+        CHECK(child_logrd_prefix("", &p, &lv) == 0 && p == 5 && lv == 0);
+        CHECK(child_logrd_prefix("<7:9>", &p, &lv) == 5 && p == 7 && lv == 9);
+        child_log_sink(7, 2, "[DB] a debug line nobody wants", (void *)(uintptr_t)&k_db_log_src);          /* (no channel: dropped by logev_post()) */
         /* 0.7: a level above 10 (LOGEV_LEVEL_MAX, the highest of the server's messages) is logged at debug 10, not dropped */
         logev_set_mask(LOGC_DATABASE, ~0u);
         klog_set_level_hook(ev_hook);
         g_ev_level = -100;
-        db_log_sink(7, 42, "[DB] a debug line at 42", NULL);
+        child_log_sink(7, 42, "[DB] a debug line at 42", (void *)(uintptr_t)&k_db_log_src);
         CHECK_MSG(g_ev_level == LOGEV_LEVEL_MAX && strstr(g_ev_text, "[DB] a debug line at 42"), "level %d", g_ev_level);
-        db_log_sink(7, 99, "x", NULL);
+        child_log_sink(7, 99, "x", (void *)(uintptr_t)&k_db_log_src);
         CHECK(g_ev_level == LOGEV_LEVEL_MAX && strcmp(g_ev_text, "[DB] x") == 0);
-        db_log_sink(7, 2, "[DB] at 2", NULL);
+        child_log_sink(7, 2, "[DB] at 2", (void *)(uintptr_t)&k_db_log_src);
         CHECK(g_ev_level == 2);
         klog_set_level_hook(NULL);
         logev_set_mask(LOGC_DATABASE, 0);
@@ -501,7 +501,7 @@ static void test_log_reader(void) {
     {
         static char big[20000];
         memset(&l, 0, sizeof(l));
-        db_logrd_init(&rd);
+        child_logrd_init(&rd, &k_db_log_src);
         memset(big, 'A', sizeof(big));
         big[sizeof(big) - 1] = '\n';
         feed_str(&rd, big, sizeof(big), 1000, &l);
@@ -512,7 +512,7 @@ static void test_log_reader(void) {
         CHECK(l.n == 3);
         for (int i = 0; i < 2 && i < l.n; i++) {
             size_t len = strlen(l.text[i]);
-            CHECK_MSG(len <= DB_LOG_TEXT_MAX && len > DB_LOG_TEXT_MAX - 8 && strcmp(l.text[i] + len - 3, "...") == 0, "cut line %d: %zu bytes", i, len);
+            CHECK_MSG(len <= CHILD_LOG_TEXT_MAX && len > CHILD_LOG_TEXT_MAX - 8 && strcmp(l.text[i] + len - 3, "...") == 0, "cut line %d: %zu bytes", i, len);
         }
         CHECK(strcmp(l.text[2], "after") == 0);
     }
@@ -521,66 +521,66 @@ static void test_log_reader(void) {
     {
         static char chunk[4096];
         memset(&l, 0, sizeof(l));
-        db_logrd_init(&rd);
+        child_logrd_init(&rd, &k_db_log_src);
         memset(chunk, 'B', sizeof(chunk));
         for (int i = 0; i < 256; i++) feed_str(&rd, chunk, sizeof(chunk), 1000, &l);
-        CHECK(l.n == 0 && rd.len <= DB_LOG_TEXT_MAX);
-        db_logrd_flush(&rd, 1000, collect, &l);
-        CHECK(l.n == 1 && strlen(l.text[0]) <= DB_LOG_TEXT_MAX);
+        CHECK(l.n == 0 && rd.len <= CHILD_LOG_TEXT_MAX);
+        child_logrd_flush(&rd, 1000, collect, &l);
+        CHECK(l.n == 1 && strlen(l.text[0]) <= CHILD_LOG_TEXT_MAX);
     }
 
-    /* a flood: DB_LOG_RATE_LINES lines pass in a second, the rest are counted and reported once, in front of the next line that passes */
+    /* a flood: CHILD_LOG_RATE_LINES lines pass in a second, the rest are counted and reported once, in front of the next line that passes */
     memset(&l, 0, sizeof(l));
-    db_logrd_init(&rd);
+    child_logrd_init(&rd, &k_db_log_src);
     for (int i = 0; i < 300; i++) feed_str(&rd, "<6>spam\n", 8, 5000 + i, &l);       /* 300 lines within 300 ms */
-    CHECK_MSG(l.n == DB_LOG_RATE_LINES, "%d lines passed", l.n);
+    CHECK_MSG(l.n == CHILD_LOG_RATE_LINES, "%d lines passed", l.n);
     feed_str(&rd, "<6>later\n", 9, 6500, &l);
-    CHECK(l.n == DB_LOG_RATE_LINES + 2);
-    CHECK_HAS(l.text[DB_LOG_RATE_LINES], "250 line(s) of the loader's output were not logged");
-    CHECK(l.prio[DB_LOG_RATE_LINES] == 4 && strcmp(l.text[DB_LOG_RATE_LINES + 1], "later") == 0);
-    /* ... a flood that stops is reported when its second is over, without waiting for another line (db_logrd_tick) */
+    CHECK(l.n == CHILD_LOG_RATE_LINES + 2);
+    CHECK_HAS(l.text[CHILD_LOG_RATE_LINES], "250 line(s) of the loader's output were not logged");
+    CHECK(l.prio[CHILD_LOG_RATE_LINES] == 4 && strcmp(l.text[CHILD_LOG_RATE_LINES + 1], "later") == 0);
+    /* ... a flood that stops is reported when its second is over, without waiting for another line (child_logrd_tick) */
     memset(&l, 0, sizeof(l));
-    db_logrd_init(&rd);
+    child_logrd_init(&rd, &k_db_log_src);
     for (int i = 0; i < 70; i++) feed_str(&rd, "<6>spam\n", 8, 5000, &l);
-    CHECK(l.n == DB_LOG_RATE_LINES);
-    db_logrd_tick(&rd, 5900, collect, &l);
-    CHECK(l.n == DB_LOG_RATE_LINES);                                         /* its second is not over */
-    db_logrd_tick(&rd, 6000, collect, &l);
-    CHECK(l.n == DB_LOG_RATE_LINES + 1);
-    CHECK_HAS(l.text[DB_LOG_RATE_LINES], "20 line(s) of the loader's output were not logged");
-    db_logrd_tick(&rd, 9000, collect, &l);
-    CHECK(l.n == DB_LOG_RATE_LINES + 1);                                     /* said once */
+    CHECK(l.n == CHILD_LOG_RATE_LINES);
+    child_logrd_tick(&rd, 5900, collect, &l);
+    CHECK(l.n == CHILD_LOG_RATE_LINES);                                         /* its second is not over */
+    child_logrd_tick(&rd, 6000, collect, &l);
+    CHECK(l.n == CHILD_LOG_RATE_LINES + 1);
+    CHECK_HAS(l.text[CHILD_LOG_RATE_LINES], "20 line(s) of the loader's output were not logged");
+    child_logrd_tick(&rd, 9000, collect, &l);
+    CHECK(l.n == CHILD_LOG_RATE_LINES + 1);                                     /* said once */
     /* 0.7: warnings and errors have a budget of their own: a flood of info lines (the shared zone code: one per presigned zone) does not drop
      * them; their budget is as small, and the debug lines are in the budget of the info lines */
     {
         static const char *const in[] = { "<6>[Zone] info\n", "<3>[DB] an error\n", "<4>[DB] a warning\n", "<3>e\n", "<7:2>d\n", "<7>d\n" };
         memset(&l, 0, sizeof(l));
-        db_logrd_init(&rd);
+        child_logrd_init(&rd, &k_db_log_src);
         for (int i = 0; i < 200; i++) feed_str(&rd, in[0], strlen(in[0]), 7000, &l);
         feed_str(&rd, in[1], strlen(in[1]), 7000, &l);
         feed_str(&rd, in[2], strlen(in[2]), 7000, &l);
-        CHECK_MSG(l.n == DB_LOG_RATE_LINES + 2, "%d lines passed", l.n);
-        CHECK(l.prio[DB_LOG_RATE_LINES] == 3 && strcmp(l.text[DB_LOG_RATE_LINES], "[DB] an error") == 0);
-        CHECK(l.prio[DB_LOG_RATE_LINES + 1] == 4 && strcmp(l.text[DB_LOG_RATE_LINES + 1], "[DB] a warning") == 0);
+        CHECK_MSG(l.n == CHILD_LOG_RATE_LINES + 2, "%d lines passed", l.n);
+        CHECK(l.prio[CHILD_LOG_RATE_LINES] == 3 && strcmp(l.text[CHILD_LOG_RATE_LINES], "[DB] an error") == 0);
+        CHECK(l.prio[CHILD_LOG_RATE_LINES + 1] == 4 && strcmp(l.text[CHILD_LOG_RATE_LINES + 1], "[DB] a warning") == 0);
         for (int i = 0; i < 100; i++) feed_str(&rd, in[3], strlen(in[3]), 7000, &l);
-        CHECK(l.n == 2 * DB_LOG_RATE_LINES);
+        CHECK(l.n == 2 * CHILD_LOG_RATE_LINES);
         feed_str(&rd, in[4], strlen(in[4]), 7000, &l);
         feed_str(&rd, in[5], strlen(in[5]), 7000, &l);
-        CHECK(l.n == 2 * DB_LOG_RATE_LINES);
-        db_logrd_tick(&rd, 8000, collect, &l);
-        CHECK(l.n == 2 * DB_LOG_RATE_LINES + 1);
-        CHECK_HAS(l.text[2 * DB_LOG_RATE_LINES], "204 line(s) of the loader's output were not logged");
+        CHECK(l.n == 2 * CHILD_LOG_RATE_LINES);
+        child_logrd_tick(&rd, 8000, collect, &l);
+        CHECK(l.n == 2 * CHILD_LOG_RATE_LINES + 1);
+        CHECK_HAS(l.text[2 * CHILD_LOG_RATE_LINES], "204 line(s) of the loader's output were not logged");
     }
     /* ... and a flood that ends with the stream is reported by the flush */
     memset(&l, 0, sizeof(l));
-    db_logrd_init(&rd);
+    child_logrd_init(&rd, &k_db_log_src);
     for (int i = 0; i < 80; i++) feed_str(&rd, "x\n", 2, 100, &l);
-    db_logrd_flush(&rd, 100, collect, &l);
-    CHECK(l.n == DB_LOG_RATE_LINES + 1);
-    CHECK_HAS(l.text[DB_LOG_RATE_LINES], "30 line(s)");
+    child_logrd_flush(&rd, 100, collect, &l);
+    CHECK(l.n == CHILD_LOG_RATE_LINES + 1);
+    CHECK_HAS(l.text[CHILD_LOG_RATE_LINES], "30 line(s)");
     /* the clock going back opens a new window instead of blocking for good */
     memset(&l, 0, sizeof(l));
-    db_logrd_init(&rd);
+    child_logrd_init(&rd, &k_db_log_src);
     for (int i = 0; i < 60; i++) feed_str(&rd, "y\n", 2, 900000, &l);
     feed_str(&rd, "z\n", 2, 10, &l);
     CHECK(strcmp(l.text[l.n - 1], "z") == 0);
@@ -588,28 +588,48 @@ static void test_log_reader(void) {
 
 /* the klog hook of the test: what the supervisor logs in the `database` category (and the rest of its messages, ignored) */
 static lines_t g_logged;
+static int g_hook_cat = LOGC_DATABASE;
 static void test_hook(int cat, int prio, const char *fmt, va_list ap, int saved_errno) {
     char msg[KLOG_MSG_MAX];
     klog_vformat(msg, sizeof(msg), fmt, ap, saved_errno);
-    if (cat != LOGC_DATABASE) return;
+    if (cat != g_hook_cat) return;
     collect(prio, 0, msg, &g_logged);
 }
 
 /* review 2026-11-23 D-L2: a loader line that does not start with "[DB] " gets one (it cannot pass for a line of the server), and no loader line is logged above LOG_ERR */
 static void test_log_sink_spoof(void) {
-    printf("db_log_sink: what the loader cannot pretend\n");
+    printf("child_log_sink: what the loader cannot pretend\n");
     memset(&g_logged, 0, sizeof(g_logged));
     klog_set_hook(test_hook);
-    db_log_sink(LOG_EMERG, 0, "[Sandbox] cap_enter failed", NULL);
-    db_log_sink(LOG_CRIT, 0, "[DB] a loader line", NULL);
-    db_log_sink(LOG_WARNING, 0, "[DB]x", NULL);
-    db_log_sink(LOG_ERR, 0, "plain", NULL);
+    child_log_sink(LOG_EMERG, 0, "[Sandbox] cap_enter failed", (void *)(uintptr_t)&k_db_log_src);
+    child_log_sink(LOG_CRIT, 0, "[DB] a loader line", (void *)(uintptr_t)&k_db_log_src);
+    child_log_sink(LOG_WARNING, 0, "[DB]x", (void *)(uintptr_t)&k_db_log_src);
+    child_log_sink(LOG_ERR, 0, "plain", (void *)(uintptr_t)&k_db_log_src);
     klog_set_hook(NULL);
     CHECK(g_logged.n == 4);
     CHECK_MSG(g_logged.prio[0] == LOG_ERR && strcmp(g_logged.text[0], "[DB] [Sandbox] cap_enter failed") == 0, "%d %s", g_logged.prio[0], g_logged.text[0]);
     CHECK_MSG(g_logged.prio[1] == LOG_ERR && strcmp(g_logged.text[1], "[DB] a loader line") == 0, "%d %s", g_logged.prio[1], g_logged.text[1]);
     CHECK_MSG(g_logged.prio[2] == LOG_WARNING && strcmp(g_logged.text[2], "[DB] [DB]x") == 0, "%d %s", g_logged.prio[2], g_logged.text[2]);
     CHECK_MSG(g_logged.prio[3] == LOG_ERR && strcmp(g_logged.text[3], "[DB] plain") == 0, "%d %s", g_logged.prio[3], g_logged.text[3]);
+
+    /* 0.8 A3: the reader is not the loader's alone: the tag, the name, the category and the highest priority are those of the source */
+    static const child_log_src_t other = { "[OTHER]", "a helper", LOGC_NETWORK, LOG_CRIT };
+    void *const ud = (void *)(uintptr_t)&other;
+    child_logrd_t rd;
+    memset(&g_logged, 0, sizeof(g_logged));
+    g_hook_cat = LOGC_NETWORK;
+    klog_set_hook(test_hook);
+    child_log_sink(LOG_EMERG, 0, "[DB] not the loader", ud);
+    child_log_sink(LOG_CRIT, 0, "[OTHER] own", ud);
+    child_logrd_init(&rd, &other);
+    for (int i = 0; i < CHILD_LOG_RATE_LINES + 7; i++) child_logrd_feed(&rd, "<6>x\n", 5, 1000, child_log_sink, ud);
+    child_logrd_tick(&rd, 2000, child_log_sink, ud);
+    klog_set_hook(NULL);
+    g_hook_cat = LOGC_DATABASE;
+    CHECK_MSG(g_logged.n == CHILD_LOG_RATE_LINES + 3, "%d lines", g_logged.n);
+    CHECK(g_logged.prio[0] == LOG_CRIT && strcmp(g_logged.text[0], "[OTHER] [DB] not the loader") == 0);
+    CHECK(g_logged.prio[1] == LOG_CRIT && strcmp(g_logged.text[1], "[OTHER] own") == 0);
+    CHECK_HAS(g_logged.text[CHILD_LOG_RATE_LINES + 2], "[OTHER] 7 line(s) of a helper's output were not logged");
 }
 
 static int count_open_fds(void) {
@@ -688,9 +708,9 @@ static void test_log_pipe(void) {
         if ((int)strlen(g_logged.text[i]) > longest) longest = (int)strlen(g_logged.text[i]);
         for (const char *p = g_logged.text[i]; *p; p++) CHECK((unsigned char)*p >= 0x20 && (unsigned char)*p < 0x7f);
     }
-    CHECK_MSG(flood <= 2 * DB_LOG_RATE_LINES + 10 && flood >= 1, "flood lines logged: %d", flood);
+    CHECK_MSG(flood <= 2 * CHILD_LOG_RATE_LINES + 10 && flood >= 1, "flood lines logged: %d", flood);
     CHECK_MSG(report >= 1, "the dropped lines were reported (%d)", report);
-    CHECK_MSG(longest <= DB_LOG_TEXT_MAX + 8, "longest line %d", longest);
+    CHECK_MSG(longest <= CHILD_LOG_TEXT_MAX + 8, "longest line %d", longest);
     CHECK_MSG(g_logged.n < 400, "%d lines logged for a flood", g_logged.n);
 
     /* the budget of one read: a file stands in for the pipe (a pipe never holds enough to show it) */
@@ -703,14 +723,14 @@ static void test_log_pipe(void) {
             fclose(bf);
         }
         memset(&g_logged, 0, sizeof(g_logged));
-        db_logrd_init(&s.log_rd);
+        child_logrd_init(&s.log_rd, &k_db_log_src);
         s.log_fd = open(big, O_RDONLY);
         CHECK(s.log_fd >= 0);
         CHECK(db_sup_log_read(&s));                                         /* 64 KiB taken, more is there */
         int calls = 1;
         while (db_sup_log_read(&s) && calls < 100) calls++;
         CHECK_MSG(calls >= 8 && calls <= 10 && s.log_fd == -1, "%d reads for 580000 bytes", calls);
-        CHECK_MSG(g_logged.n <= 2 * DB_LOG_RATE_LINES + 2 && g_logged.n >= DB_LOG_RATE_LINES, "%d lines logged", g_logged.n);
+        CHECK_MSG(g_logged.n <= 2 * CHILD_LOG_RATE_LINES + 2 && g_logged.n >= CHILD_LOG_RATE_LINES, "%d lines logged", g_logged.n);
         unlink(big);
     }
 
@@ -738,7 +758,7 @@ static void test_log_pipe(void) {
     {
         int ep[2];
         memset(&g_logged, 0, sizeof(g_logged));
-        db_logrd_init(&s.log_rd);
+        child_logrd_init(&s.log_rd, &k_db_log_src);
         s.log_fd = open("/dev/null", O_WRONLY);
         CHECK(s.log_fd >= 0);
         CHECK(!db_sup_log_read(&s));

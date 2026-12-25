@@ -1,4 +1,4 @@
-.TH KARICHECK 8 "2026-12-23" "KariDNS" "KariDNS Manual"
+.TH KARICHECK 8 "2026-12-24" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karicheck.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karicheck \- Configuration and Zone File Validation Utility for KariDNS
@@ -1573,6 +1573,42 @@ messages before it)
 \fISeverity:\fR info
 .br
 \fIMeaning:\fR the addresses the server listens on
+.TP 8
+\fBconf.tls.file\fR
+\fISeverity:\fR error
+.br
+\fIMeaning:\fR a certificate, key or CA file of a tls statement cannot be read,
+or holds nothing that can be used
+.TP 8
+\fBconf.tls.key\-mismatch\fR
+\fISeverity:\fR error
+.br
+\fIMeaning:\fR the private key of a tls statement does not belong to its
+certificate
+.TP 8
+\fBconf.tls.ciphers\fR
+\fISeverity:\fR error
+.br
+\fIMeaning:\fR ciphers or cipher-suites of a tls statement is not a list that
+OpenSSL takes
+.TP 8
+\fBconf.tls.expired\fR
+\fISeverity:\fR warning
+.br
+\fIMeaning:\fR the certificate of a tls statement has expired or is not valid
+yet
+.TP 8
+\fBconf.tls.clients\fR
+\fISeverity:\fR warning
+.br
+\fIMeaning:\fR tls-clients needs more open files than this process may have:
+under the same limit karidns takes fewer clients over TLS
+.TP 8
+\fBconf.tls.program\fR
+\fISeverity:\fR error
+.br
+\fIMeaning:\fR karidns-tls, the program of the DNS-over-TLS listeners, is
+missing or fails the ownership, mode or execute checks
 .TP 8
 \fBconf.xfr\-source.list\fR
 \fISeverity:\fR info

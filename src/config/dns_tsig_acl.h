@@ -177,6 +177,8 @@ void tsig_check_request_nolog(const server_config_t *cfg, const char *view_name,
 void tsig_log_request_error(const tsig_request_t *t, const char *client_ip);
 /* 応答に付ける TSIG RR の最大バイト数 (VALID と BADTIME/BADTRUNC のときに応答の上限から差し引く)。 */
 size_t tsig_response_reserve(const tsig_request_t *t);
+/* The octets the TSIG RR will have: the reserve counts the largest MAC, this the one of the algorithm (0.8 A3: the padding of an answer is computed with it) */
+size_t tsig_response_wire_size(const tsig_request_t *t);
 /* 応答 res[0..res_len) に t に従って TSIG を付ける。NONE と FORMERR はそのまま。
  * 入りきらないときは質問だけにして TC=1、NOERROR で署名する (RFC 8945 §5.3)。
  * 戻り値は新しい長さ。署名できなければ -1。 */
