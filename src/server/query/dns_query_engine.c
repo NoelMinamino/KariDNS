@@ -172,6 +172,7 @@ static inline void qe_log_failure(const server_config_t *cfg, const uint8_t *req
  * worker's ring, logev_post()).  The caller has checked logev_wanted(LOGC_CLIENT, 3): one atomic load for the query, nothing else at level 0. */
 static void qe_log_route(const query_route_t *route, const char *qname, uint16_t qtype, const uint8_t *req, const uint8_t *res, int len, const char *client_ip,
                          bool signed_req) {
+  if (len == DNS_UPDATE_PASSED) return;    /* (0.8: said when it is done, dns_update_queue.h) */
   char name[300], tn[32];
   logev_name_text(qname ? qname : "", name, sizeof(name));
   const view_snapshot_t *v = route ? route->view : NULL;
@@ -4074,6 +4075,24 @@ int process_dns_query_impl_cap(const uint8_t *req, size_t req_len, uint8_t *res,
 /* RFC 8945 §5.2、§5.3: TSIG の付いた要求は、どの OPCODE でも先に TSIG を検証し (鍵は要求の鍵名と
  * アルゴリズムで決める)、TSIG RR を除いた要求を処理して、応答に TSIG を付ける (検証できれば同じ鍵で
  * 署名、鍵と MAC のエラーは無署名)。TSIG のエラーは NOTAUTH、解釈できない TSIG は FORMERR。 */
+/* The route of a query whose transport has not looked for one.  *not_ready_zone is left alone, or points to *pel: the zone is in the directory and not in memory */
+static void qe_own_route(zone_db_snapshot_t *snap, server_config_t *cfg, const uint8_t *req, size_t req_len, const char *qname, uint16_t qtype, const char *client_ip, query_route_t *route,
+                         tsig_request_t *tsig, zref_t *pel, const zref_t **not_ready_zone) {
+    bool done = false;
+    route->view = select_view_req(snap, cfg, client_ip, t_qacl.local_valid ? &t_qacl.local : NULL, req, req_len, false, tsig, &done);
+    zref_clear(pel);
+    route->entry = route->view ? find_zone_for_query_zref(route->view, qname, ((req[2] >> 3) & 0x0F) == 0 ? qtype : 0, pel) : NULL;
+    /* D1a: a zone that is in the directory and not in memory (TLS, DoH and the other callers that do not park): "not ready", not REFUSED.  A zone of the store is asked for in the background (the
+     * next query finds it in memory) */
+    if (!route->entry && zref_present(pel) && !*not_ready_zone) {
+      *not_ready_zone = pel;
+      bg_fetch_nonresident(route->view, pel);
+    }
+    route->tsig = done ? tsig : NULL;
+    route->pre = NULL;                                     /* (C1-c: the caller of the transport parsed no question) */
+    route->no_tsig = false;                                /* (C1-d: and did not look for a TSIG) */
+}
+
 int process_dns_query_impl_cap_routed(const uint8_t *req, size_t req_len, uint8_t *res,
                                       size_t max_res_len, size_t res_cap, const char *qname, uint16_t qtype,
                                       const char *client_ip, compress_ctx_t *comp_ctx,
@@ -4099,19 +4118,7 @@ int process_dns_query_impl_cap_routed(const uint8_t *req, size_t req_len, uint8_
   query_route_t own_route;
   zref_t own_pel;                                        /* (the zone that is not in memory: not_ready_zone points to it, so it lives as long as the function) */
   if (snap && !route) {
-    bool done = false;
-    own_route.view = select_view_req(snap, cfg, client_ip, t_qacl.local_valid ? &t_qacl.local : NULL, req, req_len, false, &tsig, &done);
-    zref_clear(&own_pel);
-    own_route.entry = own_route.view ? find_zone_for_query_zref(own_route.view, qname, ((req[2] >> 3) & 0x0F) == 0 ? qtype : 0, &own_pel) : NULL;
-    /* D1a: a zone that is in the directory and not in memory (TLS, DoH and the other callers that do not park): "not ready", not REFUSED.  A zone of the store is asked for in the background (the
-     * next query finds it in memory) */
-    if (!own_route.entry && zref_present(&own_pel) && !not_ready_zone) {
-      not_ready_zone = &own_pel;
-      bg_fetch_nonresident(own_route.view, &own_pel);
-    }
-    own_route.tsig = done ? &tsig : NULL;
-    own_route.pre = NULL;                                  /* (C1-c: the caller of the transport parsed no question) */
-    own_route.no_tsig = false;                             /* (C1-d: and did not look for a TSIG) */
+    qe_own_route(snap, cfg, req, req_len, qname, qtype, client_ip, &own_route, &tsig, &own_pel, &not_ready_zone);
     route = &own_route;
   }
   if (route && route->tsig) {
@@ -4265,7 +4272,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   }
 
   if (out_matched_entry) *out_matched_entry = db_entry;
-  if (db_entry) {
+  if (db_entry && out_matched_entry) {     /* (NULL: counted when it came, process_dns_update_again()) */
     zone_ctr_inc(db_entry, ZCTR_QUERIES);
     if (is_tcp) {
       zone_ctr_inc(db_entry, ZCTR_TCP);
@@ -4756,6 +4763,8 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     tsig_key_t *tkey = (tsig && tsig->status == TSIG_REQ_VALID) ? tsig->key : NULL;
     bool auth = false;
     bool zone_is_master = false;
+    int prescan = 0;
+    update_result_t prescan_res;
     if (zone_rcode == 0) {
       const zone_config_t *zcfg = zone_cfg_any; /* zone_rcode == 0: db_entry and view are set */
       if (zcfg) {
@@ -4766,8 +4775,11 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
       /* the address list, the named keys, update-acl-match and (DB zones) acl-ceiling: dns_tsig_acl.c */
       /* update-policy replaces allow-update: the UPDATE must be signed, and the rules decide each change (handle_dynamic_update()) */
       if (zcfg) auth = zext(zcfg)->upd_policy ? tkey != NULL : zone_update_acl_allows_in_view(cfg, zcfg, view->name, client_ip, tkey ? tkey->name : NULL);
+      /* 0.8: not done here, but another thread will build the zone for it: first whether the policy grants what it asks for, as BIND does before update-quota */
+      if (auth && zone_is_master && zext(zcfg)->upd_policy && update_is_not_here())
+        prescan = update_prescan(req, req_len, db_entry, zext(zcfg)->upd_policy, tkey->name, &prescan_res);
       /* 0.7 M3, debug 1: the rule that decides the UPDATE (allow-query is looked at before it, and logged in update-security when it refuses) */
-      if (logev_wanted(LOGC_UPDATE, 1) && !(auth && zone_is_master && update_is_not_here())) {      /* (that one is said where it is done) */
+      if (logev_wanted(LOGC_UPDATE, 1) && !(auth && zone_is_master && update_is_not_here() && !prescan)) {      /* (that one is said where it is done) */
         const bool pol = zcfg && zext(zcfg)->upd_policy;
         logev_post(LOGC_UPDATE, 1, client_ip, qe_client_port(), "UPDATE of zone '%s' (view '%s')%s%s: %s", db_entry->domain, view->name ? view->name : "",
                    tkey ? ", signed with key " : ", unsigned", tkey && tkey->name ? tkey->name : "",
@@ -4789,9 +4801,10 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     } else if (qe_update_query_acl_denies(cfg, zone_cfg_any, view->name, client_ip, db_entry->domain)) {
       add_ede(&edns, send_ede, 18, "Query refused due to access control");   /* (allow-query, before allow-update / update-policy) */
     } else if (auth) {
-      if (update_is_handed_over()) return DNS_UPDATE_PASSED;
-      if (!update_is_not_here()) qe_log_update_decision(client_ip, db_entry->domain, tkey ? tkey->name : NULL, true, cfg, zone_cfg_any, view->name);
-      rcode = handle_dynamic_update(req, req_len, db_entry, client_ip, tkey ? tkey->name : "<none>");
+      if (!prescan && update_is_handed_over()) return DNS_UPDATE_PASSED;
+      if (prescan || !update_is_not_here()) qe_log_update_decision(client_ip, db_entry->domain, tkey ? tkey->name : NULL, true, cfg, zone_cfg_any, view->name);
+      if (prescan) update_log_failure(db_entry, client_ip, prescan, &prescan_res);
+      rcode = prescan ? prescan : handle_dynamic_update(req, req_len, db_entry, client_ip, tkey ? tkey->name : "<none>");
     } else {
       add_ede(&edns, send_ede, 18, "Query refused due to access control");
       qe_log_update_decision(client_ip, db_entry->domain, tkey ? tkey->name : NULL, false, cfg, zone_cfg_any, view->name);
@@ -5422,6 +5435,26 @@ int process_dns_query_cap_routed(const uint8_t *req, size_t req_len, uint8_t *re
     }
     /* the server-wide counters (karictl stats, the alerts of options { }): one add in this thread's own cache line */
     server_response_count(res[3] & 0x0F, is_tcp, matched_entry != NULL);
+  }
+  return ret;
+}
+
+int process_dns_update_again(const uint8_t *req, size_t req_len, uint8_t *res, size_t max_res_len, size_t res_cap, const char *qname, uint16_t qtype, const char *client_ip,
+                             compress_ctx_t *comp_ctx, bool is_tcp, const rate_limit_config_t **out_rrl_cfg, zone_db_snapshot_t *snap, zone_db_entry_t **entry) {
+  *entry = NULL;
+  if (!snap || req_len < DNS_HEADER_SIZE) return 0;
+  server_config_t *cfg = acquire_config_snapshot();
+  tsig_request_t tsig;
+  query_route_t route;
+  zref_t pel;
+  const zref_t *not_ready = NULL;
+  qe_own_route(snap, cfg, req, req_len, qname, qtype, client_ip, &route, &tsig, &pel, &not_ready);
+  const int ret = process_dns_query_impl_cap_routed(req, req_len, res, max_res_len, res_cap, qname, qtype, client_ip, comp_ctx, is_tcp, out_rrl_cfg, snap, cfg, NULL, &route, not_ready);
+  release_config_snapshot(cfg);
+  *entry = route.entry;
+  if (ret >= DNS_HEADER_SIZE) {
+    record_observatory_response(route.entry, res[3] & 0x0F, 0);
+    server_response_count(res[3] & 0x0F, is_tcp, route.entry != NULL);
   }
   return ret;
 }

@@ -99,8 +99,9 @@ static int update_run(update_place_t *p, uint8_t *full, compress_ctx_t *cc, bool
   query_set_local_addr(peer->has_server_addr ? &peer->server_addr : NULL);
   tsig_received_at(p->at);
   if (late) update_who(UPDATE_REFUSED);        /* (the answer that says that it was not done, signed as any other) */
-  const int len = process_dns_query_cap(p->msg, p->len, res, p->udp ? UDP_DEFAULT_MAX_RES_LEN : UDP_IPC_PAYLOAD_MAX, p->udp ? UDP_IPC_PAYLOAD_MAX : 0, qname, qtype, peer->client_ip, cc, !p->udp,
-                                        p->udp ? &rrl_cfg : NULL, acquire_zone_snapshot());
+  zone_db_entry_t *zone;
+  const int len = process_dns_update_again(p->msg, p->len, res, p->udp ? UDP_DEFAULT_MAX_RES_LEN : UDP_IPC_PAYLOAD_MAX, p->udp ? UDP_IPC_PAYLOAD_MAX : 0, qname, qtype, peer->client_ip, cc, !p->udp,
+                                           p->udp ? &rrl_cfg : NULL, acquire_zone_snapshot(), &zone);
   const int port = query_client_port();
   if (late) {
     update_who(UPDATE_HERE);
@@ -111,7 +112,7 @@ static int update_run(update_place_t *p, uint8_t *full, compress_ctx_t *cc, bool
     }
   }
   tsig_received_at(0);
-  if (p->udp) p->udp_frame = udp_late_frame(full, &p->udp_ipc, len, peer->client_ip, port, qname, qtype, qclass, p->has_edns, p->dnssec_ok, rrl_cfg);
+  if (p->udp) p->udp_frame = udp_late_frame(full, &p->udp_ipc, len, peer->client_ip, port, qname, qtype, qclass, p->has_edns, p->dnssec_ok, rrl_cfg, zone);
   else if (len > 0) submit_response_log(LOG_ACT_SENT, peer->client_ip, port, qname, qclass, qtype, res[3] & 0x0F, p->has_edns, p->dnssec_ok);
   else submit_unanswered_log(len, peer->client_ip, port, qname, qclass, qtype, p->has_edns, p->dnssec_ok);
   return len;

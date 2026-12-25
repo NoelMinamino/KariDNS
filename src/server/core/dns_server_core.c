@@ -3510,9 +3510,9 @@ static void async_tcp_res_free_from(int first) {
 }
 
 /* A UDP answer that no worker builds (an async thread, dns_update_queue.c): res_len octets of it behind room for the header at full, as process_dns_query() returned them; ipc is the header of the
- * request.  Rate limit, logs and dnstap as in udp_one().  Returns the length of the frame, 0: nothing is sent.  In the read section of the query: rrl_cfg points into the configuration */
+ * request.  Rate limit, logs and dnstap as in udp_one(); zone: that of an UPDATE, for its counters, else NULL.  Returns the length of the frame, 0: nothing is sent.  In the read section of the query: rrl_cfg points into the configuration */
 size_t udp_late_frame(uint8_t *full, const udp_ipc_t *ipc, int res_len, const char *client_ip, int client_port, const char *qname, uint16_t qtype, uint16_t qclass, bool has_edns, bool dnssec_ok,
-                      const rate_limit_config_t *rrl_cfg) {
+                      const rate_limit_config_t *rrl_cfg, zone_db_entry_t *zone) {
   uint8_t *const res = full + sizeof(udp_ipc_t);
   if (res_len <= 0) {
     submit_unanswered_log(res_len, client_ip, client_port, qname, qclass, qtype, has_edns, dnssec_ok);
@@ -3525,6 +3525,8 @@ size_t udp_late_frame(uint8_t *full, const udp_ipc_t *ipc, int res_len, const ch
   rrl_key.scope = t_query_rrl_info.scope;  /* the view counts apart */
   const bool sent = rrl_check_key(&ipc->client_addr, &rrl_key, rrl_cfg, &slip) || slip;
   submit_response_log(sent ? LOG_ACT_SENT : LOG_ACT_DROP_RRL, client_ip, client_port, qname, qclass, qtype, res[3] & 0x0F, has_edns, dnssec_ok);
+  if (zone && slip) ZONE_OBS_ADD(zone, rrl_slipped, 1);
+  else if (zone && !sent) ZONE_OBS_ADD(zone, rrl_dropped, 1);
   if (!sent) return 0;
   if (slip) res_len = (int)dns_rrl_slip_response(res, (size_t)res_len, UDP_IPC_BUFFER_SIZE - sizeof(udp_ipc_t));      /* TC=1、質問と OPT だけ。署名付きの要求なら署名し直す (X-20) */
   write_dnstap_event(NULL, 2 /*AUTH_RESPONSE*/, res, (size_t)res_len, &ipc->client_addr, ipc->addr_len, ipc->has_source_addr ? &ipc->source_addr : NULL, ipc->has_source_addr, IPPROTO_UDP);
@@ -3604,7 +3606,7 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
       // rrl_cfg は設定の中を指し、submit_response_log() も設定を読むので、応答を組み立てるまで読み取り区間を保つ。
       // IPC への送出は区間の外で行う: 満杯のキューは IPC_REPLY_BUDGET_US まで待つので、区間の中で待つと
       // 待つ間ずっと全ライタの grace period (readers_safe()) を止める (TCP の送出と同じ)。
-      const size_t send_len = udp_late_frame(res_buf_full, &task.ipc_hdr, res_len, task.client_ip, task.client_port, task.qname, task.qtype, task.qclass, task.has_edns, task.dnssec_ok, rrl_cfg);
+      const size_t send_len = udp_late_frame(res_buf_full, &task.ipc_hdr, res_len, task.client_ip, task.client_port, task.qname, task.qtype, task.qclass, task.has_edns, task.dnssec_ok, rrl_cfg, NULL);
       rcu_slot_reader_exit(&g_async_io_rcu_ctxs[thread_idx]);
       udp_late_send(task.active_fd, res_buf_full, send_len, task.rf, task.rw);
       release_zone_snapshot(task.snap);

@@ -116,10 +116,7 @@ static int update_append_record(zone_arena_t *standby, const dns_record_t *rec) 
 }
 
 /* RR の固定部 (NAME の後の TYPE, CLASS, TTL, RDLENGTH) を読み、offset を RR の次へ進める。*/
-static int update_read_rr_header(const uint8_t *req, size_t req_len, size_t *offset, zone_arena_t *arena,
-                                 char **name, uint16_t *type, uint16_t *class_val, uint32_t *ttl,
-                                 uint16_t *rdlen) {
-    if (expand_wire_name(req, req_len, *offset, offset, arena, name) != 0) return -1;
+static int update_read_rr_fixed(const uint8_t *req, size_t req_len, size_t *offset, uint16_t *type, uint16_t *class_val, uint32_t *ttl, uint16_t *rdlen) {
     if (*offset + 10 > req_len) return -1;
     const uint8_t *p = req + *offset;
     *type = (uint16_t)((p[0] << 8) | p[1]);
@@ -128,6 +125,21 @@ static int update_read_rr_header(const uint8_t *req, size_t req_len, size_t *off
     *rdlen = (uint16_t)((p[8] << 8) | p[9]);
     *offset += 10 + (size_t)*rdlen;
     return *offset > req_len ? -1 : 0;
+}
+static int update_read_rr_header(const uint8_t *req, size_t req_len, size_t *offset, zone_arena_t *arena,
+                                 char **name, uint16_t *type, uint16_t *class_val, uint32_t *ttl,
+                                 uint16_t *rdlen) {
+    if (expand_wire_name(req, req_len, *offset, offset, arena, name) != 0) return -1;
+    return update_read_rr_fixed(req, req_len, offset, type, class_val, ttl, rdlen);
+}
+
+/* The prescan of one RR of the update section (§3.4.1.3) but its RDATA: 0, or the RCODE */
+static int update_rr_rcode(const char *name, const char *zone_name, uint16_t type, uint16_t class_val, uint32_t ttl, uint16_t rdlen) {
+    if (!name_is_in_zone(name, zone_name)) return 10; // NOTZONE
+    if (class_val == 1) return update_type_is_meta(type) ? 1 : 0;                                                        /* the zone's class: an RR to add */
+    if (class_val == 255) return ttl != 0 || rdlen != 0 || (type != 255 && update_type_is_meta(type)) ? 1 : 0;           // ANY
+    if (class_val == 254) return ttl != 0 || update_type_is_meta(type) ? 1 : 0;                                          // NONE
+    return 1; // FORMERR
 }
 
 /* BIND 9.20 parses the whole request before it looks at the zone (ns_client_request(): dns_message_parse(), getsection()): an RR of the
@@ -204,6 +216,48 @@ static void update_deny(update_result_t *out, const char *name, uint16_t type) {
     out->why = UPD_WHY_POLICY;
     out->deny_type = type;
     snprintf(out->deny_name, sizeof(out->deny_name), "%s", name ? name : "");
+}
+
+int update_policy_prescan(const uint8_t *req, size_t req_len, const char *zone_name, const update_policy_t *pol, const char *signer, update_result_t *out,
+                          bool (*all_types)(void *zone, const char *name, const update_policy_t *pol, const char *signer, uint16_t *denied), void *zone) {
+    memset(out, 0, sizeof(*out));
+    if (req_len < DNS_HEADER_SIZE) return 1; // FORMERR
+    const uint16_t prcount = (uint16_t)(req[6] << 8 | req[7]), upcount = (uint16_t)(req[8] << 8 | req[9]);
+    out->prcount = prcount;
+    out->upcount = upcount;
+    if ((req[4] << 8 | req[5]) != 1) return 1;
+    if ((size_t)prcount + (size_t)upcount > 1000) {
+        out->why = UPD_WHY_TOO_MANY;
+        return 5; // REFUSED
+    }
+    char name[DNS_NAME_TEXT_SIZE];
+    size_t offset = DNS_HEADER_SIZE;
+    if (expand_wire_name_to_buffer(req, req_len, offset, &offset, name, sizeof(name)) < 0 || offset + 4 > req_len) return 1;
+    offset += 4;
+    const size_t first = offset;
+    int rcode = 0;
+    for (unsigned i = 0; i < (unsigned)prcount + upcount && !rcode; i++) {
+        uint16_t type, class_val, rdlen;
+        uint32_t ttl;
+        if (expand_wire_name_to_buffer(req, req_len, offset, &offset, name, sizeof(name)) < 0 || update_read_rr_fixed(req, req_len, &offset, &type, &class_val, &ttl, &rdlen) != 0) return 1;
+        if (i < prcount) continue;
+        rcode = update_rr_rcode(name, zone_name, type, class_val, ttl, rdlen);
+        if (rcode) break;
+        uint16_t denied = type;
+        if (class_val == 255 && type == 255 ? all_types(zone, name, pol, signer, &denied) : update_policy_allows(pol, signer, name, type)) continue;
+        update_deny(out, name, denied);
+        rcode = 5; // REFUSED
+    }
+    if (!rcode) return 0;
+    /* a message that BIND cannot parse gets that answer, whatever its policy says of an RR before the bad one (the arena: only for a message that is refused) */
+    zone_arena_t arena;
+    zone_arena_init(&arena);
+    const int parse_rcode = update_message_rdata_rcode(req, req_len, first, prcount, upcount, &arena);
+    zone_arena_destroy(&arena);
+    if (!parse_rcode) return rcode;
+    out->why = UPD_WHY_NONE;
+    out->deny_name[0] = '\0';
+    return parse_rcode;
 }
 
 int process_update_sections_policy(const uint8_t *req, size_t req_len,
@@ -314,16 +368,8 @@ int process_update_sections_policy(const uint8_t *req, size_t req_len,
         uint16_t type, class_val, rdlen;
         uint32_t ttl;
         if (update_read_rr_header(req, req_len, &offset, standby, &name, &type, &class_val, &ttl, &rdlen) != 0) return 1;
-        if (!name_is_in_zone(name, zone_name)) return 10; // NOTZONE
-        if (class_val == zone_class) {
-            if (update_type_is_meta(type)) return 1;
-        } else if (class_val == 255) { // ANY
-            if (ttl != 0 || rdlen != 0 || (type != 255 && update_type_is_meta(type))) return 1;
-        } else if (class_val == 254) { // NONE
-            if (ttl != 0 || update_type_is_meta(type)) return 1;
-        } else {
-            return 1; // FORMERR
-        }
+        const int rr_rcode = update_rr_rcode(name, zone_name, type, class_val, ttl, rdlen);
+        if (rr_rcode) return rr_rcode;
         /* (RDATA that does not have the structure of its type was refused before anything else, update_message_rdata_rcode()) */
         /* update-policy: nothing has been changed yet, so a refusal leaves the zone as it is (lib/ns/update.c: "denied by update-policy" is REFUSED) */
         if (pol) {

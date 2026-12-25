@@ -98,7 +98,7 @@ bool set_soa_serial_in_arena(zone_arena_t *arena, const char *zone_name, uint32_
 
 /* batch 14, category update (BIND lib/ns/update.c update_log(): "updating zone 'z/IN': update failed: <reason> (<RCODE>)", INFO): why an UPDATE
  * the zone is authoritative for was not applied.  Only the reasons the client causes; the server-side failures (SERVFAIL) log themselves. */
-static void update_log_failure(const zone_db_entry_t *entry, const char *client_ip, int rcode, const update_result_t *res) {
+void update_log_failure(const zone_db_entry_t *entry, const char *client_ip, int rcode, const update_result_t *res) {
   if (!logev_wanted(LOGC_UPDATE, LOG_LVL_INFO)) return;
   char zn[512], tn[32], what[320];
   logev_name_text(entry->domain, zn, sizeof(zn));
@@ -138,6 +138,31 @@ bool update_passed(void) {
   const bool passed = t_update_passed;
   t_update_passed = false;
   return passed;
+}
+
+/* update_policy_prescan(): the types at a name of the version that is served, but for the records that only some clients see, which such an UPDATE leaves alone */
+static bool update_all_types(void *zone, const char *name, const update_policy_t *pol, const char *signer, uint16_t *denied) {
+  const zone_image_t *const img = zone;
+  const uint32_t id = img ? zone_image_find_name(img, name) : ZONE_IMAGE_NONE;
+  if (id == ZONE_IMAGE_NONE) return true;
+  const uint32_t first = zone_image_name_first_rr(img, id), n = zone_image_name_rr_count(img, id);
+  uint32_t last = 0x10000;                 /* (no type) */
+  for (uint32_t rr = first; rr < first + n; rr++) {
+    const uint16_t type = zone_image_rr_type(img, rr);
+    const zone_image_ext_t *const x = zone_image_rr_ext(img, rr);
+    if (type == last || (x && (x->ttd != 0 || x->loc[0] || x->loc[1] || x->ecs_tag_off || x->loc_tag_off))) continue;
+    if (!update_policy_allows(pol, signer, name, type)) {
+      *denied = type;
+      return false;
+    }
+    last = type;
+  }
+  return true;
+}
+
+int update_prescan(const uint8_t *req, size_t req_len, zone_db_entry_t *entry, const update_policy_t *pol, const char *signer, update_result_t *res) {
+  const zone_version_t *const v = atomic_load_explicit(&entry->rcu.active, memory_order_acquire);
+  return update_policy_prescan(req, req_len, entry->domain, pol, signer, res, update_all_types, v ? (void *)(uintptr_t)v->image : NULL);
 }
 
 int handle_dynamic_update(const uint8_t *req, size_t req_len,

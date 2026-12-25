@@ -114,8 +114,9 @@ void async_ev_ring_use(int i) {
 }
 
 static const rate_limit_config_t g_rrl;
-int process_dns_query_cap(const uint8_t *req, size_t req_len, uint8_t *res, size_t max_res_len, size_t res_cap, const char *qname, uint16_t qtype, const char *client_ip, compress_ctx_t *comp_ctx,
-                          bool is_tcp, const rate_limit_config_t **out_rrl_cfg, zone_db_snapshot_t *snap) {
+int process_dns_update_again(const uint8_t *req, size_t req_len, uint8_t *res, size_t max_res_len, size_t res_cap, const char *qname, uint16_t qtype, const char *client_ip, compress_ctx_t *comp_ctx,
+                          bool is_tcp, const rate_limit_config_t **out_rrl_cfg, zone_db_snapshot_t *snap, zone_db_entry_t **entry) {
+  *entry = NULL;
   (void)comp_ctx, (void)snap;
   CHECK(qtype == 6 && qname[0] && strcmp(client_ip, "192.0.2.1") == 0);
   CHECK(is_tcp ? max_res_len == 65535 && res_cap == 0 && !out_rrl_cfg : max_res_len == 512 && res_cap == 65535 && out_rrl_cfg != NULL);
@@ -147,8 +148,8 @@ static msg_peer_t g_peer;
 static uint8_t g_msg[4096][64];
 
 size_t udp_late_frame(uint8_t *full, const udp_ipc_t *ipc, int res_len, const char *client_ip, int client_port, const char *qname, uint16_t qtype, uint16_t qclass, bool has_edns, bool dnssec_ok,
-                      const rate_limit_config_t *rrl_cfg) {
-  CHECK(full && ipc->sock_fd_idx == 77 && res_len == 24 && strcmp(client_ip, "192.0.2.1") == 0 && client_port == 5300 && qname[0] && qtype == 6 && qclass == 1 && has_edns && !dnssec_ok && rrl_cfg == &g_rrl);
+                      const rate_limit_config_t *rrl_cfg, zone_db_entry_t *zone) {
+  CHECK(full && ipc->sock_fd_idx == 77 && res_len == 24 && strcmp(client_ip, "192.0.2.1") == 0 && client_port == 5300 && qname[0] && qtype == 6 && qclass == 1 && has_edns && !dnssec_ok && rrl_cfg == &g_rrl && !zone);
   return 1234;
 }
 

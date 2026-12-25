@@ -7,6 +7,7 @@
 #include <sys/socket.h>
 #include <time.h>
 #include "dns_server_internal.h"
+#include "dns_update_apply.h"
 
 uint32_t bump_soa_serial_in_arena(zone_arena_t *arena, const char *zone_name);
 /* The serial an UPDATE gives a zone (serial-update-method, BIND dns_update_soaserial()); method is SUM_* (dns_config_parser.h), now the clock */
@@ -28,6 +29,9 @@ typedef enum { UPDATE_HERE = 0, UPDATE_HANDED_OVER, UPDATE_REFUSED } update_who_
 void update_who(update_who_t who);
 #define DNS_UPDATE_PASSED (-4)             /* (beside DNS_NR_DROP, dns_query_engine.h) */
 static inline void update_not_here(void) { update_who(UPDATE_REFUSED); }
+/* update_policy_prescan() (dns_update_apply.h) with the version of the zone that is served; in a read section.  And the line of the log about an UPDATE that is refused */
+int update_prescan(const uint8_t *req, size_t req_len, zone_db_entry_t *entry, const update_policy_t *pol, const char *signer, update_result_t *res);
+void update_log_failure(const zone_db_entry_t *entry, const char *client_ip, int rcode, const update_result_t *res);
 bool update_is_not_here(void);             /* not UPDATE_HERE */
 bool update_is_handed_over(void);
 bool update_passed(void);
