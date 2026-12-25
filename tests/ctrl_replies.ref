@@ -31,7 +31,7 @@
 < ipc.worker.async.dropped_behind=0
 < ipc.worker.async.dropped_cap=0
 < ipc.dropped.total=0
-< ipcworker.0.queries=0
+< ipcworker.0.queries=249
 < ipcworker.0.stolen=0
 < ipcworker.0.lent=0
 < ipcworker.0.admit_paused=0
@@ -39,14 +39,6 @@
 < ipcworker.0.admit_dropped_stale=0
 < ipcworker.0.async_dropped=0
 < ipcworker.0.reply_dropped_full=0
-< ipcworker.1.queries=0
-< ipcworker.1.stolen=0
-< ipcworker.1.lent=0
-< ipcworker.1.admit_paused=0
-< ipcworker.1.admit_paused_ms=0
-< ipcworker.1.admit_dropped_stale=0
-< ipcworker.1.async_dropped=0
-< ipcworker.1.reply_dropped_full=0
 < ipcbuf.queue.rcv.asked=<n>
 < ipcbuf.queue.rcv.got=<n>
 < ipcbuf.queue.snd.asked=<n>
@@ -67,12 +59,12 @@ last configured: <time>
 configuration file: <dir>/a.conf
 CPUs found: <n>
 worker threads: <n>
-number of zones: 6 (0 automatic)
+number of zones: 9 (0 automatic)
 debug level: 0
 xfers running: 0
 query logging is OFF
 response logging is OFF
-tcp clients: 0 (High-water: 0)
+tcp clients: 0 (High-water: 4)
 zone versions and IXFR deltas, database zones: <n> bytes resident, <n> bytes retired
 zone versions and IXFR deltas, other zones: <n> bytes resident, <n> bytes retired
 zone versions kept for rollback: database zones <n> bytes, other zones <n> bytes
@@ -80,20 +72,20 @@ retired zone snapshots waiting: 0 (oldest <n> ms)
 retired zone versions waiting: 0
 reclaim warnings (snapshot held over <n> s): 0
 secondaries expired: 0 (0 serving stale, 0 SERVFAIL)
-queries not answered while their data was being loaded (not-ready-answer drop): 0
+queries not answered while their data was being loaded (not-ready-answer drop): 12
 server is up and running
 
 --- Security & Rate Limit Stats ---
-RRL dropped: 0
-RRL slipped: 0
-EDE Prohibited (18): 0
-EDE NotAuthoritative (20): 0
-EDE NotSupported (21): 0
-EDE Other: 0
+RRL dropped: <two in three>
+RRL slipped: <one in three>
+EDE Prohibited (18): 5
+EDE NotAuthoritative (20): 10
+EDE NotSupported (21): 3
+EDE Other: 8
 dnstap truncated: 0
 dnstap dropped (queue full): 0
-dnstap dropped (not connected): 0
-dnstap connected: no (not configured)
+dnstap dropped (not connected): 472
+dnstap connected: no
 dnstap reconnects: 0
 IPC dropped (router/worker queues, see karictl ipcstats): 0
 -----------------------------------
@@ -110,10 +102,10 @@ karidns_boot_time_seconds <time>
 karidns_last_configured_time_seconds <time>
 # HELP karidns_zones Zones served (a zone shared between views counts once).
 # TYPE karidns_zones gauge
-karidns_zones 6
+karidns_zones 9
 # HELP karidns_worker_threads Worker threads of the Backend.
 # TYPE karidns_worker_threads gauge
-karidns_worker_threads 2
+karidns_worker_threads 1
 # HELP karidns_transfers_running Zone transfers running now.
 # TYPE karidns_transfers_running gauge
 karidns_transfers_running 0
@@ -122,7 +114,7 @@ karidns_transfers_running 0
 karidns_tcp_clients 0
 # HELP karidns_tcp_clients_high_water Most TCP clients connected at the same time.
 # TYPE karidns_tcp_clients_high_water gauge
-karidns_tcp_clients_high_water 0
+karidns_tcp_clients_high_water 4
 # HELP karidns_zone_bytes Bytes held by zone versions and IXFR differences (resident: served; retired: replaced, not freed yet; previous: kept for rollback).
 # TYPE karidns_zone_bytes gauge
 karidns_zone_bytes{source="database",state="resident"} <n>
@@ -149,7 +141,7 @@ karidns_secondaries_expired{answer="stale"} 0
 karidns_secondaries_expired{answer="servfail"} 0
 # HELP karidns_not_ready_dropped_total Ordinary queries not answered because the data of their answer was being loaded (not-ready-answer drop).
 # TYPE karidns_not_ready_dropped_total counter
-karidns_not_ready_dropped_total 0
+karidns_not_ready_dropped_total 12
 # HELP karidns_db_starting 1 while the zones of the database are being loaded after the start (a query whose zone has not come yet is not answered), else 0.
 # TYPE karidns_db_starting gauge
 karidns_db_starting 0
@@ -173,53 +165,53 @@ karidns_store_fill_blocked 0
 karidns_store_fill_since_seconds <time>
 # HELP karidns_queries_total Queries answered for a zone, by transport (queries no zone answered are in karidns_unzoned_responses_total).
 # TYPE karidns_queries_total counter
-karidns_queries_total{proto="udp"} 0
-karidns_queries_total{proto="tcp"} 0
+karidns_queries_total{proto="udp"} 232
+karidns_queries_total{proto="tcp"} 24
 # HELP karidns_responses_total Responses, by RCODE: the zones' (NOERROR includes NODATA) and those of queries no zone answered.
 # TYPE karidns_responses_total counter
-karidns_responses_total{rcode="NOERROR"} 0
-karidns_responses_total{rcode="FORMERR"} 0
+karidns_responses_total{rcode="NOERROR"} 205
+karidns_responses_total{rcode="FORMERR"} 6
 karidns_responses_total{rcode="SERVFAIL"} 0
-karidns_responses_total{rcode="NXDOMAIN"} 0
+karidns_responses_total{rcode="NXDOMAIN"} 23
 karidns_responses_total{rcode="NOTIMP"} 0
-karidns_responses_total{rcode="REFUSED"} 0
+karidns_responses_total{rcode="REFUSED"} 15
 # HELP karidns_nodata_responses_total NOERROR responses without data (part of the NOERROR count).
 # TYPE karidns_nodata_responses_total counter
-karidns_nodata_responses_total 0
+karidns_nodata_responses_total 19
 # HELP karidns_unzoned_responses_total Responses to queries no zone answered, by RCODE.
 # TYPE karidns_unzoned_responses_total counter
 karidns_unzoned_responses_total{rcode="NOERROR"} 0
-karidns_unzoned_responses_total{rcode="FORMERR"} 0
+karidns_unzoned_responses_total{rcode="FORMERR"} 6
 karidns_unzoned_responses_total{rcode="SERVFAIL"} 0
 karidns_unzoned_responses_total{rcode="NXDOMAIN"} 0
 karidns_unzoned_responses_total{rcode="NOTIMP"} 0
-karidns_unzoned_responses_total{rcode="REFUSED"} 0
+karidns_unzoned_responses_total{rcode="REFUSED"} 10
 # HELP karidns_edns_queries_total Queries with an OPT record.
 # TYPE karidns_edns_queries_total counter
-karidns_edns_queries_total 0
+karidns_edns_queries_total 47
 # HELP karidns_dnssec_ok_queries_total Queries with the DO bit.
 # TYPE karidns_dnssec_ok_queries_total counter
-karidns_dnssec_ok_queries_total 0
+karidns_dnssec_ok_queries_total 11
 # HELP karidns_ecs_queries_total Queries with an EDNS Client Subnet option.
 # TYPE karidns_ecs_queries_total counter
-karidns_ecs_queries_total 0
+karidns_ecs_queries_total 13
 # HELP karidns_rrl_responses_total Responses limited by rate-limit (the server's count, which includes queries no zone answered).
 # TYPE karidns_rrl_responses_total counter
-karidns_rrl_responses_total{action="dropped"} 0
-karidns_rrl_responses_total{action="slipped"} 0
+karidns_rrl_responses_total{action="dropped"} <two in three>
+karidns_rrl_responses_total{action="slipped"} <one in three>
 # HELP karidns_extended_errors_total Responses with an Extended DNS Error, by kind.
 # TYPE karidns_extended_errors_total counter
-karidns_extended_errors_total{kind="prohibited"} 0
-karidns_extended_errors_total{kind="not_authoritative"} 0
-karidns_extended_errors_total{kind="not_supported"} 0
-karidns_extended_errors_total{kind="other"} 0
+karidns_extended_errors_total{kind="prohibited"} 5
+karidns_extended_errors_total{kind="not_authoritative"} 10
+karidns_extended_errors_total{kind="not_supported"} 3
+karidns_extended_errors_total{kind="other"} 8
 # HELP karidns_dnstap_truncated_total dnstap messages cut because they did not fit.
 # TYPE karidns_dnstap_truncated_total counter
 karidns_dnstap_truncated_total 0
 # HELP karidns_dnstap_dropped_total dnstap messages recorded but not delivered to the collector (queue_full: a ring was full; not_connected: no collector connected).
 # TYPE karidns_dnstap_dropped_total counter
 karidns_dnstap_dropped_total{reason="queue_full"} 0
-karidns_dnstap_dropped_total{reason="not_connected"} 0
+karidns_dnstap_dropped_total{reason="not_connected"} 472
 # HELP karidns_dnstap_connected 1 when a dnstap collector is connected, 0 when not or when dnstap is not configured.
 # TYPE karidns_dnstap_connected gauge
 karidns_dnstap_connected 0
@@ -228,19 +220,19 @@ karidns_dnstap_connected 0
 karidns_dnstap_reconnects_total 0
 # HELP karidns_notify_total NOTIFY messages sent and acknowledged.
 # TYPE karidns_notify_total counter
-karidns_notify_total{event="sent"} 0
+karidns_notify_total{event="sent"} 2
 karidns_notify_total{event="acknowledged"} 0
 # HELP karidns_transfers_in_total Zone transfers received from primaries.
 # TYPE karidns_transfers_in_total counter
-karidns_transfers_in_total{type="axfr"} 0
-karidns_transfers_in_total{type="ixfr"} 0
+karidns_transfers_in_total{type="axfr"} 1
+karidns_transfers_in_total{type="ixfr"} 2
 # HELP karidns_transfer_failures_total Refreshes of secondary zones that failed at every primary asked.
 # TYPE karidns_transfer_failures_total counter
-karidns_transfer_failures_total 0
+karidns_transfer_failures_total <some>
 # HELP karidns_wirecache_total Response cache lookups.
 # TYPE karidns_wirecache_total counter
-karidns_wirecache_total{result="hit"} 0
-karidns_wirecache_total{result="miss"} 0
+karidns_wirecache_total{result="hit"} 159
+karidns_wirecache_total{result="miss"} 43
 # HELP karidns_reload_failures_total Configuration reloads that failed or left zones unloaded.
 # TYPE karidns_reload_failures_total counter
 karidns_reload_failures_total 0
@@ -306,186 +298,252 @@ karidns_alerts_build_seconds <time>
 # HELP karidns_zone_queries_total Queries answered for the zone, by transport.
 # TYPE karidns_zone_queries_total counter
 karidns_zone_queries_total{zone="shared.test.",view="inside",proto="udp"} 0
-karidns_zone_queries_total{zone="one.test.",view="outside",proto="udp"} 0
-karidns_zone_queries_total{zone="sec.test.",view="outside",proto="udp"} 0
+karidns_zone_queries_total{zone="one.test.",view="outside",proto="udp"} 87
+karidns_zone_queries_total{zone="closed.test.",view="outside",proto="udp"} 5
+karidns_zone_queries_total{zone="sec.test.",view="outside",proto="udp"} 12
 karidns_zone_queries_total{zone="prog.test.",view="outside",proto="udp"} 0
 karidns_zone_queries_total{zone="shared.test.",view="outside",proto="udp"} 0
-karidns_zone_queries_total{zone="two.test.",view="outside",proto="udp"} 0
+karidns_zone_queries_total{zone="two.test.",view="outside",proto="udp"} 36
+karidns_zone_queries_total{zone="copied.test.",view="outside",proto="udp"} 2
+karidns_zone_queries_total{zone="limited.test.",view="outside",proto="udp"} 90
 karidns_zone_queries_total{zone="shared.test.",view="inside",proto="tcp"} 0
 karidns_zone_queries_total{zone="one.test.",view="outside",proto="tcp"} 0
+karidns_zone_queries_total{zone="closed.test.",view="outside",proto="tcp"} 0
 karidns_zone_queries_total{zone="sec.test.",view="outside",proto="tcp"} 0
 karidns_zone_queries_total{zone="prog.test.",view="outside",proto="tcp"} 0
 karidns_zone_queries_total{zone="shared.test.",view="outside",proto="tcp"} 0
-karidns_zone_queries_total{zone="two.test.",view="outside",proto="tcp"} 0
+karidns_zone_queries_total{zone="two.test.",view="outside",proto="tcp"} 24
+karidns_zone_queries_total{zone="copied.test.",view="outside",proto="tcp"} 0
+karidns_zone_queries_total{zone="limited.test.",view="outside",proto="tcp"} 0
 # HELP karidns_zone_responses_total Responses of the zone, by RCODE (NOERROR includes NODATA).
 # TYPE karidns_zone_responses_total counter
 karidns_zone_responses_total{zone="shared.test.",view="inside",rcode="NOERROR"} 0
-karidns_zone_responses_total{zone="one.test.",view="outside",rcode="NOERROR"} 0
+karidns_zone_responses_total{zone="one.test.",view="outside",rcode="NOERROR"} 76
+karidns_zone_responses_total{zone="closed.test.",view="outside",rcode="NOERROR"} 0
 karidns_zone_responses_total{zone="sec.test.",view="outside",rcode="NOERROR"} 0
 karidns_zone_responses_total{zone="prog.test.",view="outside",rcode="NOERROR"} 0
 karidns_zone_responses_total{zone="shared.test.",view="outside",rcode="NOERROR"} 0
-karidns_zone_responses_total{zone="two.test.",view="outside",rcode="NOERROR"} 0
+karidns_zone_responses_total{zone="two.test.",view="outside",rcode="NOERROR"} 37
+karidns_zone_responses_total{zone="copied.test.",view="outside",rcode="NOERROR"} 2
+karidns_zone_responses_total{zone="limited.test.",view="outside",rcode="NOERROR"} 90
 karidns_zone_responses_total{zone="shared.test.",view="inside",rcode="NXDOMAIN"} 0
 karidns_zone_responses_total{zone="one.test.",view="outside",rcode="NXDOMAIN"} 0
+karidns_zone_responses_total{zone="closed.test.",view="outside",rcode="NXDOMAIN"} 0
 karidns_zone_responses_total{zone="sec.test.",view="outside",rcode="NXDOMAIN"} 0
 karidns_zone_responses_total{zone="prog.test.",view="outside",rcode="NXDOMAIN"} 0
 karidns_zone_responses_total{zone="shared.test.",view="outside",rcode="NXDOMAIN"} 0
-karidns_zone_responses_total{zone="two.test.",view="outside",rcode="NXDOMAIN"} 0
+karidns_zone_responses_total{zone="two.test.",view="outside",rcode="NXDOMAIN"} 23
+karidns_zone_responses_total{zone="copied.test.",view="outside",rcode="NXDOMAIN"} 0
+karidns_zone_responses_total{zone="limited.test.",view="outside",rcode="NXDOMAIN"} 0
 karidns_zone_responses_total{zone="shared.test.",view="inside",rcode="SERVFAIL"} 0
 karidns_zone_responses_total{zone="one.test.",view="outside",rcode="SERVFAIL"} 0
+karidns_zone_responses_total{zone="closed.test.",view="outside",rcode="SERVFAIL"} 0
 karidns_zone_responses_total{zone="sec.test.",view="outside",rcode="SERVFAIL"} 0
 karidns_zone_responses_total{zone="prog.test.",view="outside",rcode="SERVFAIL"} 0
 karidns_zone_responses_total{zone="shared.test.",view="outside",rcode="SERVFAIL"} 0
 karidns_zone_responses_total{zone="two.test.",view="outside",rcode="SERVFAIL"} 0
+karidns_zone_responses_total{zone="copied.test.",view="outside",rcode="SERVFAIL"} 0
+karidns_zone_responses_total{zone="limited.test.",view="outside",rcode="SERVFAIL"} 0
 karidns_zone_responses_total{zone="shared.test.",view="inside",rcode="REFUSED"} 0
 karidns_zone_responses_total{zone="one.test.",view="outside",rcode="REFUSED"} 0
+karidns_zone_responses_total{zone="closed.test.",view="outside",rcode="REFUSED"} 5
 karidns_zone_responses_total{zone="sec.test.",view="outside",rcode="REFUSED"} 0
 karidns_zone_responses_total{zone="prog.test.",view="outside",rcode="REFUSED"} 0
 karidns_zone_responses_total{zone="shared.test.",view="outside",rcode="REFUSED"} 0
 karidns_zone_responses_total{zone="two.test.",view="outside",rcode="REFUSED"} 0
+karidns_zone_responses_total{zone="copied.test.",view="outside",rcode="REFUSED"} 0
+karidns_zone_responses_total{zone="limited.test.",view="outside",rcode="REFUSED"} 0
 # HELP karidns_zone_nodata_responses_total NOERROR responses of the zone without data (part of the NOERROR count).
 # TYPE karidns_zone_nodata_responses_total counter
 karidns_zone_nodata_responses_total{zone="shared.test.",view="inside"} 0
-karidns_zone_nodata_responses_total{zone="one.test.",view="outside"} 0
+karidns_zone_nodata_responses_total{zone="one.test.",view="outside"} 17
+karidns_zone_nodata_responses_total{zone="closed.test.",view="outside"} 0
 karidns_zone_nodata_responses_total{zone="sec.test.",view="outside"} 0
 karidns_zone_nodata_responses_total{zone="prog.test.",view="outside"} 0
 karidns_zone_nodata_responses_total{zone="shared.test.",view="outside"} 0
 karidns_zone_nodata_responses_total{zone="two.test.",view="outside"} 0
+karidns_zone_nodata_responses_total{zone="copied.test.",view="outside"} 2
+karidns_zone_nodata_responses_total{zone="limited.test.",view="outside"} 0
 # HELP karidns_zone_edns_queries_total Queries for the zone with an OPT record.
 # TYPE karidns_zone_edns_queries_total counter
 karidns_zone_edns_queries_total{zone="shared.test.",view="inside"} 0
-karidns_zone_edns_queries_total{zone="one.test.",view="outside"} 0
+karidns_zone_edns_queries_total{zone="one.test.",view="outside"} 29
+karidns_zone_edns_queries_total{zone="closed.test.",view="outside"} 5
 karidns_zone_edns_queries_total{zone="sec.test.",view="outside"} 0
 karidns_zone_edns_queries_total{zone="prog.test.",view="outside"} 0
 karidns_zone_edns_queries_total{zone="shared.test.",view="outside"} 0
-karidns_zone_edns_queries_total{zone="two.test.",view="outside"} 0
+karidns_zone_edns_queries_total{zone="two.test.",view="outside"} 13
+karidns_zone_edns_queries_total{zone="copied.test.",view="outside"} 0
+karidns_zone_edns_queries_total{zone="limited.test.",view="outside"} 0
 # HELP karidns_zone_dnssec_ok_queries_total Queries for the zone with the DO bit.
 # TYPE karidns_zone_dnssec_ok_queries_total counter
 karidns_zone_dnssec_ok_queries_total{zone="shared.test.",view="inside"} 0
-karidns_zone_dnssec_ok_queries_total{zone="one.test.",view="outside"} 0
+karidns_zone_dnssec_ok_queries_total{zone="one.test.",view="outside"} 11
+karidns_zone_dnssec_ok_queries_total{zone="closed.test.",view="outside"} 0
 karidns_zone_dnssec_ok_queries_total{zone="sec.test.",view="outside"} 0
 karidns_zone_dnssec_ok_queries_total{zone="prog.test.",view="outside"} 0
 karidns_zone_dnssec_ok_queries_total{zone="shared.test.",view="outside"} 0
 karidns_zone_dnssec_ok_queries_total{zone="two.test.",view="outside"} 0
+karidns_zone_dnssec_ok_queries_total{zone="copied.test.",view="outside"} 0
+karidns_zone_dnssec_ok_queries_total{zone="limited.test.",view="outside"} 0
 # HELP karidns_zone_ecs_queries_total Queries for the zone with an EDNS Client Subnet option.
 # TYPE karidns_zone_ecs_queries_total counter
 karidns_zone_ecs_queries_total{zone="shared.test.",view="inside"} 0
 karidns_zone_ecs_queries_total{zone="one.test.",view="outside"} 0
+karidns_zone_ecs_queries_total{zone="closed.test.",view="outside"} 0
 karidns_zone_ecs_queries_total{zone="sec.test.",view="outside"} 0
 karidns_zone_ecs_queries_total{zone="prog.test.",view="outside"} 0
 karidns_zone_ecs_queries_total{zone="shared.test.",view="outside"} 0
-karidns_zone_ecs_queries_total{zone="two.test.",view="outside"} 0
+karidns_zone_ecs_queries_total{zone="two.test.",view="outside"} 13
+karidns_zone_ecs_queries_total{zone="copied.test.",view="outside"} 0
+karidns_zone_ecs_queries_total{zone="limited.test.",view="outside"} 0
 # HELP karidns_zone_rrl_responses_total Responses of the zone limited by rate-limit.
 # TYPE karidns_zone_rrl_responses_total counter
 karidns_zone_rrl_responses_total{zone="shared.test.",view="inside",action="dropped"} 0
 karidns_zone_rrl_responses_total{zone="one.test.",view="outside",action="dropped"} 0
+karidns_zone_rrl_responses_total{zone="closed.test.",view="outside",action="dropped"} 0
 karidns_zone_rrl_responses_total{zone="sec.test.",view="outside",action="dropped"} 0
 karidns_zone_rrl_responses_total{zone="prog.test.",view="outside",action="dropped"} 0
 karidns_zone_rrl_responses_total{zone="shared.test.",view="outside",action="dropped"} 0
 karidns_zone_rrl_responses_total{zone="two.test.",view="outside",action="dropped"} 0
+karidns_zone_rrl_responses_total{zone="copied.test.",view="outside",action="dropped"} 0
+karidns_zone_rrl_responses_total{zone="limited.test.",view="outside",action="dropped"} <two in three>
 karidns_zone_rrl_responses_total{zone="shared.test.",view="inside",action="slipped"} 0
 karidns_zone_rrl_responses_total{zone="one.test.",view="outside",action="slipped"} 0
+karidns_zone_rrl_responses_total{zone="closed.test.",view="outside",action="slipped"} 0
 karidns_zone_rrl_responses_total{zone="sec.test.",view="outside",action="slipped"} 0
 karidns_zone_rrl_responses_total{zone="prog.test.",view="outside",action="slipped"} 0
 karidns_zone_rrl_responses_total{zone="shared.test.",view="outside",action="slipped"} 0
 karidns_zone_rrl_responses_total{zone="two.test.",view="outside",action="slipped"} 0
+karidns_zone_rrl_responses_total{zone="copied.test.",view="outside",action="slipped"} 0
+karidns_zone_rrl_responses_total{zone="limited.test.",view="outside",action="slipped"} <one in three>
 # HELP karidns_zone_notify_total NOTIFY messages for the zone.
 # TYPE karidns_zone_notify_total counter
 karidns_zone_notify_total{zone="shared.test.",view="inside",event="sent"} 0
 karidns_zone_notify_total{zone="one.test.",view="outside",event="sent"} 0
+karidns_zone_notify_total{zone="closed.test.",view="outside",event="sent"} 0
 karidns_zone_notify_total{zone="sec.test.",view="outside",event="sent"} 0
 karidns_zone_notify_total{zone="prog.test.",view="outside",event="sent"} 0
 karidns_zone_notify_total{zone="shared.test.",view="outside",event="sent"} 0
-karidns_zone_notify_total{zone="two.test.",view="outside",event="sent"} 0
+karidns_zone_notify_total{zone="two.test.",view="outside",event="sent"} 2
+karidns_zone_notify_total{zone="copied.test.",view="outside",event="sent"} 0
+karidns_zone_notify_total{zone="limited.test.",view="outside",event="sent"} 0
 karidns_zone_notify_total{zone="shared.test.",view="inside",event="acknowledged"} 0
 karidns_zone_notify_total{zone="one.test.",view="outside",event="acknowledged"} 0
+karidns_zone_notify_total{zone="closed.test.",view="outside",event="acknowledged"} 0
 karidns_zone_notify_total{zone="sec.test.",view="outside",event="acknowledged"} 0
 karidns_zone_notify_total{zone="prog.test.",view="outside",event="acknowledged"} 0
 karidns_zone_notify_total{zone="shared.test.",view="outside",event="acknowledged"} 0
 karidns_zone_notify_total{zone="two.test.",view="outside",event="acknowledged"} 0
+karidns_zone_notify_total{zone="copied.test.",view="outside",event="acknowledged"} 0
+karidns_zone_notify_total{zone="limited.test.",view="outside",event="acknowledged"} 0
 # HELP karidns_zone_transfers_in_total Transfers of the zone received from a primary.
 # TYPE karidns_zone_transfers_in_total counter
 karidns_zone_transfers_in_total{zone="shared.test.",view="inside",type="axfr"} 0
 karidns_zone_transfers_in_total{zone="one.test.",view="outside",type="axfr"} 0
+karidns_zone_transfers_in_total{zone="closed.test.",view="outside",type="axfr"} 0
 karidns_zone_transfers_in_total{zone="sec.test.",view="outside",type="axfr"} 0
 karidns_zone_transfers_in_total{zone="prog.test.",view="outside",type="axfr"} 0
 karidns_zone_transfers_in_total{zone="shared.test.",view="outside",type="axfr"} 0
 karidns_zone_transfers_in_total{zone="two.test.",view="outside",type="axfr"} 0
+karidns_zone_transfers_in_total{zone="copied.test.",view="outside",type="axfr"} 1
+karidns_zone_transfers_in_total{zone="limited.test.",view="outside",type="axfr"} 0
 karidns_zone_transfers_in_total{zone="shared.test.",view="inside",type="ixfr"} 0
 karidns_zone_transfers_in_total{zone="one.test.",view="outside",type="ixfr"} 0
+karidns_zone_transfers_in_total{zone="closed.test.",view="outside",type="ixfr"} 0
 karidns_zone_transfers_in_total{zone="sec.test.",view="outside",type="ixfr"} 0
 karidns_zone_transfers_in_total{zone="prog.test.",view="outside",type="ixfr"} 0
 karidns_zone_transfers_in_total{zone="shared.test.",view="outside",type="ixfr"} 0
 karidns_zone_transfers_in_total{zone="two.test.",view="outside",type="ixfr"} 0
+karidns_zone_transfers_in_total{zone="copied.test.",view="outside",type="ixfr"} 2
+karidns_zone_transfers_in_total{zone="limited.test.",view="outside",type="ixfr"} 0
 # HELP karidns_zone_transfer_failures_total Refreshes of the secondary zone that failed at every primary asked.
 # TYPE karidns_zone_transfer_failures_total counter
 karidns_zone_transfer_failures_total{zone="shared.test.",view="inside"} 0
 karidns_zone_transfer_failures_total{zone="one.test.",view="outside"} 0
-karidns_zone_transfer_failures_total{zone="sec.test.",view="outside"} 0
+karidns_zone_transfer_failures_total{zone="closed.test.",view="outside"} 0
+karidns_zone_transfer_failures_total{zone="sec.test.",view="outside"} <some>
 karidns_zone_transfer_failures_total{zone="prog.test.",view="outside"} 0
 karidns_zone_transfer_failures_total{zone="shared.test.",view="outside"} 0
 karidns_zone_transfer_failures_total{zone="two.test.",view="outside"} 0
+karidns_zone_transfer_failures_total{zone="copied.test.",view="outside"} 0
+karidns_zone_transfer_failures_total{zone="limited.test.",view="outside"} 0
 # HELP karidns_zone_wirecache_total Response cache lookups for the zone.
 # TYPE karidns_zone_wirecache_total counter
 karidns_zone_wirecache_total{zone="shared.test.",view="inside",result="hit"} 0
-karidns_zone_wirecache_total{zone="one.test.",view="outside",result="hit"} 0
+karidns_zone_wirecache_total{zone="one.test.",view="outside",result="hit"} 47
+karidns_zone_wirecache_total{zone="closed.test.",view="outside",result="hit"} 0
 karidns_zone_wirecache_total{zone="sec.test.",view="outside",result="hit"} 0
 karidns_zone_wirecache_total{zone="prog.test.",view="outside",result="hit"} 0
 karidns_zone_wirecache_total{zone="shared.test.",view="outside",result="hit"} 0
-karidns_zone_wirecache_total{zone="two.test.",view="outside",result="hit"} 0
+karidns_zone_wirecache_total{zone="two.test.",view="outside",result="hit"} 23
+karidns_zone_wirecache_total{zone="copied.test.",view="outside",result="hit"} 0
+karidns_zone_wirecache_total{zone="limited.test.",view="outside",result="hit"} 89
 karidns_zone_wirecache_total{zone="shared.test.",view="inside",result="miss"} 0
-karidns_zone_wirecache_total{zone="one.test.",view="outside",result="miss"} 0
+karidns_zone_wirecache_total{zone="one.test.",view="outside",result="miss"} 18
+karidns_zone_wirecache_total{zone="closed.test.",view="outside",result="miss"} 0
 karidns_zone_wirecache_total{zone="sec.test.",view="outside",result="miss"} 0
 karidns_zone_wirecache_total{zone="prog.test.",view="outside",result="miss"} 0
 karidns_zone_wirecache_total{zone="shared.test.",view="outside",result="miss"} 0
-karidns_zone_wirecache_total{zone="two.test.",view="outside",result="miss"} 0
+karidns_zone_wirecache_total{zone="two.test.",view="outside",result="miss"} 24
+karidns_zone_wirecache_total{zone="copied.test.",view="outside",result="miss"} 0
+karidns_zone_wirecache_total{zone="limited.test.",view="outside",result="miss"} 1
 # HELP karidns_zone_serial SOA serial of the zone.
 # TYPE karidns_zone_serial gauge
 karidns_zone_serial{zone="shared.test.",view="inside"} 1
 karidns_zone_serial{zone="one.test.",view="outside"} 1
+karidns_zone_serial{zone="closed.test.",view="outside"} 1
 karidns_zone_serial{zone="sec.test.",view="outside"} 0
 karidns_zone_serial{zone="prog.test.",view="outside"} 0
 karidns_zone_serial{zone="shared.test.",view="outside"} 1
 karidns_zone_serial{zone="two.test.",view="outside"} 1
+karidns_zone_serial{zone="copied.test.",view="outside"} 3
+karidns_zone_serial{zone="limited.test.",view="outside"} 1
 # HELP karidns_zone_secondary 1 when the zone is a secondary (or a catalog member), 0 for a primary.
 # TYPE karidns_zone_secondary gauge
 karidns_zone_secondary{zone="shared.test.",view="inside"} 0
 karidns_zone_secondary{zone="one.test.",view="outside"} 0
+karidns_zone_secondary{zone="closed.test.",view="outside"} 0
 karidns_zone_secondary{zone="sec.test.",view="outside"} 1
 karidns_zone_secondary{zone="prog.test.",view="outside"} 0
 karidns_zone_secondary{zone="shared.test.",view="outside"} 0
 karidns_zone_secondary{zone="two.test.",view="outside"} 0
+karidns_zone_secondary{zone="copied.test.",view="outside"} 1
+karidns_zone_secondary{zone="limited.test.",view="outside"} 0
 # HELP karidns_zone_last_transfer_time_seconds Time of the last transfer received, seconds since the epoch (0: never).
 # TYPE karidns_zone_last_transfer_time_seconds gauge
 karidns_zone_last_transfer_time_seconds{zone="shared.test.",view="inside"} 0
 karidns_zone_last_transfer_time_seconds{zone="one.test.",view="outside"} 0
+karidns_zone_last_transfer_time_seconds{zone="closed.test.",view="outside"} 0
 karidns_zone_last_transfer_time_seconds{zone="sec.test.",view="outside"} 0
 karidns_zone_last_transfer_time_seconds{zone="prog.test.",view="outside"} 0
 karidns_zone_last_transfer_time_seconds{zone="shared.test.",view="outside"} 0
 karidns_zone_last_transfer_time_seconds{zone="two.test.",view="outside"} 0
+karidns_zone_last_transfer_time_seconds{zone="copied.test.",view="outside"} <epoch>
+karidns_zone_last_transfer_time_seconds{zone="limited.test.",view="outside"} 0
 # HELP karidns_view_zones Zones of the view (each zone in its owner view).
 # TYPE karidns_view_zones gauge
 karidns_view_zones{view="inside"} 1
-karidns_view_zones{view="outside"} 5
+karidns_view_zones{view="outside"} 8
 # HELP karidns_view_queries_total Queries answered for the zones of the view, by transport.
 # TYPE karidns_view_queries_total counter
 karidns_view_queries_total{view="inside",proto="udp"} 0
 karidns_view_queries_total{view="inside",proto="tcp"} 0
-karidns_view_queries_total{view="outside",proto="udp"} 0
-karidns_view_queries_total{view="outside",proto="tcp"} 0
+karidns_view_queries_total{view="outside",proto="udp"} 232
+karidns_view_queries_total{view="outside",proto="tcp"} 24
 # HELP karidns_view_responses_total Responses of the zones of the view, by RCODE (NOERROR includes NODATA).
 # TYPE karidns_view_responses_total counter
 karidns_view_responses_total{view="inside",rcode="NOERROR"} 0
 karidns_view_responses_total{view="inside",rcode="NXDOMAIN"} 0
 karidns_view_responses_total{view="inside",rcode="SERVFAIL"} 0
 karidns_view_responses_total{view="inside",rcode="REFUSED"} 0
-karidns_view_responses_total{view="outside",rcode="NOERROR"} 0
-karidns_view_responses_total{view="outside",rcode="NXDOMAIN"} 0
+karidns_view_responses_total{view="outside",rcode="NOERROR"} 205
+karidns_view_responses_total{view="outside",rcode="NXDOMAIN"} 23
 karidns_view_responses_total{view="outside",rcode="SERVFAIL"} 0
-karidns_view_responses_total{view="outside",rcode="REFUSED"} 0
+karidns_view_responses_total{view="outside",rcode="REFUSED"} 5
 = 0
 $ karictl stats -f json
-{"server":{"version":<version>,"boot_time":<n>,"last_configured_time":<n>,"zones":6,"worker_threads":2,"transfers_running":0,"tcp_clients":0,"tcp_clients_high_water":0,"zone_bytes":{"database":{"resident":<n>,"retired":<n>,"previous":<n>},"other":{"resident":<n>,"retired":<n>,"previous":<n>}},"reclaim":{"snapshots_waiting":<n>,"oldest_snapshot_age_ms":<n>,"zone_versions_waiting":<n>,"warnings":0},"secondaries_expired":{"total":0,"stale":0,"servfail":0},"not_ready_dropped":0,"db_state":"none","db_start_ms":<n>,"db_zones_unread":0,"db_start_dropped":0,"store_fill":"none","store_fill_since":0,"queries":{"udp":0,"tcp":0},"responses":{"NOERROR":0,"FORMERR":0,"SERVFAIL":0,"NXDOMAIN":0,"NOTIMP":0,"REFUSED":0},"nodata_responses":0,"unzoned_responses":{"NOERROR":0,"FORMERR":0,"SERVFAIL":0,"NXDOMAIN":0,"NOTIMP":0,"REFUSED":0},"edns_queries":0,"dnssec_ok_queries":0,"ecs_queries":0,"rrl":{"dropped":0,"slipped":0},"extended_errors":{"prohibited":0,"not_authoritative":0,"not_supported":0,"other":0},"dnstap_truncated":0,"dnstap_dropped":{"queue_full":0,"not_connected":0},"dnstap_connected":false,"dnstap_reconnects":0,"ipc":{"router.worker.spilled":0,"router.worker.dropped_full":0,"router.worker.dropped_error":0,"router.rx.truncated":0,"router.rx.short":0,"router.reply.short":0,"router.reply.bad_length":0,"router.reply.bad_socket":0,"router.client.dropped_full":0,"router.client.dropped_error":0,"worker.rx.short":0,"worker.rx.bad_length":0,"worker.reply.dropped_full":0,"worker.reply.dropped_error":0,"worker.async.dropped_full":0,"worker.udp.truncated":0,"worker.udp.short":0,"router.reply.cut":0,"router.client.retried":0,"worker.reply.retried":0,"worker.admit.paused":0,"worker.admit.paused_ms":0,"worker.admit.dropped_stale":0,"worker.async.dropped_late":0,"worker.async.dropped_behind":0,"worker.async.dropped_cap":0,"dropped.total":0},"plugins":[{"zone":"prog.test.","view":"outside","mode":"free","state":"up","user":"nobody","last_exit":"-","pid":<n>,"starts":1,"restarts":0,"waiting":0,"max_waiting":4,"dropped_cap":0,"timeouts":0,"failures":0,"breaker_open":false}],"notify":{"sent":0,"acknowledged":0},"transfers_in":{"axfr":0,"ixfr":0,"failures":0},"wirecache":{"hit":0,"miss":0},"reload_failures":0,"alerts_active":0,"alerts_zones":0,"alerts_check_us":<n>,"alerts_build_us":<n>},"zones":[{"zone":"shared.test.","view":"inside","role":"primary","serial":1,"last_transfer_time":0,"queries":{"udp":0,"tcp":0},"responses":{"NOERROR":0,"NXDOMAIN":0,"SERVFAIL":0,"REFUSED":0},"nodata_responses":0,"edns_queries":0,"dnssec_ok_queries":0,"ecs_queries":0,"rrl":{"dropped":0,"slipped":0},"notify":{"sent":0,"acknowledged":0},"transfers_in":{"axfr":0,"ixfr":0,"failures":0},"wirecache":{"hit":0,"miss":0}},{"zone":"one.test.","view":"outside","role":"primary","serial":1,"last_transfer_time":0,"queries":{"udp":0,"tcp":0},"responses":{"NOERROR":0,"NXDOMAIN":0,"SERVFAIL":0,"REFUSED":0},"nodata_responses":0,"edns_queries":0,"dnssec_ok_queries":0,"ecs_queries":0,"rrl":{"dropped":0,"slipped":0},"notify":{"sent":0,"acknowledged":0},"transfers_in":{"axfr":0,"ixfr":0,"failures":0},"wirecache":{"hit":0,"miss":0}},{"zone":"sec.test.","view":"outside","role":"secondary","serial":0,"last_transfer_time":0,"queries":{"udp":0,"tcp":0},"responses":{"NOERROR":0,"NXDOMAIN":0,"SERVFAIL":0,"REFUSED":0},"nodata_responses":0,"edns_queries":0,"dnssec_ok_queries":0,"ecs_queries":0,"rrl":{"dropped":0,"slipped":0},"notify":{"sent":0,"acknowledged":0},"transfers_in":{"axfr":0,"ixfr":0,"failures":0},"wirecache":{"hit":0,"miss":0}},{"zone":"prog.test.","view":"outside","role":"primary","serial":0,"last_transfer_time":0,"queries":{"udp":0,"tcp":0},"responses":{"NOERROR":0,"NXDOMAIN":0,"SERVFAIL":0,"REFUSED":0},"nodata_responses":0,"edns_queries":0,"dnssec_ok_queries":0,"ecs_queries":0,"rrl":{"dropped":0,"slipped":0},"notify":{"sent":0,"acknowledged":0},"transfers_in":{"axfr":0,"ixfr":0,"failures":0},"wirecache":{"hit":0,"miss":0}},{"zone":"shared.test.","view":"outside","role":"primary","serial":1,"last_transfer_time":0,"queries":{"udp":0,"tcp":0},"responses":{"NOERROR":0,"NXDOMAIN":0,"SERVFAIL":0,"REFUSED":0},"nodata_responses":0,"edns_queries":0,"dnssec_ok_queries":0,"ecs_queries":0,"rrl":{"dropped":0,"slipped":0},"notify":{"sent":0,"acknowledged":0},"transfers_in":{"axfr":0,"ixfr":0,"failures":0},"wirecache":{"hit":0,"miss":0}},{"zone":"two.test.","view":"outside","role":"primary","serial":1,"last_transfer_time":0,"queries":{"udp":0,"tcp":0},"responses":{"NOERROR":0,"NXDOMAIN":0,"SERVFAIL":0,"REFUSED":0},"nodata_responses":0,"edns_queries":0,"dnssec_ok_queries":0,"ecs_queries":0,"rrl":{"dropped":0,"slipped":0},"notify":{"sent":0,"acknowledged":0},"transfers_in":{"axfr":0,"ixfr":0,"failures":0},"wirecache":{"hit":0,"miss":0}}],"views":[{"view":"inside","zones":1,"queries":{"udp":0,"tcp":0},"responses":{"NOERROR":0,"NXDOMAIN":0,"SERVFAIL":0,"REFUSED":0},"nodata_responses":0},{"view":"outside","zones":5,"queries":{"udp":0,"tcp":0},"responses":{"NOERROR":0,"NXDOMAIN":0,"SERVFAIL":0,"REFUSED":0},"nodata_responses":0}]}
+{"server":{"version":<version>,"boot_time":<n>,"last_configured_time":<n>,"zones":9,"worker_threads":1,"transfers_running":0,"tcp_clients":0,"tcp_clients_high_water":4,"zone_bytes":{"database":{"resident":<n>,"retired":<n>,"previous":<n>},"other":{"resident":<n>,"retired":<n>,"previous":<n>}},"reclaim":{"snapshots_waiting":<n>,"oldest_snapshot_age_ms":<n>,"zone_versions_waiting":<n>,"warnings":0},"secondaries_expired":{"total":0,"stale":0,"servfail":0},"not_ready_dropped":12,"db_state":"none","db_start_ms":<n>,"db_zones_unread":0,"db_start_dropped":0,"store_fill":"none","store_fill_since":0,"queries":{"udp":232,"tcp":24},"responses":{"NOERROR":205,"FORMERR":6,"SERVFAIL":0,"NXDOMAIN":23,"NOTIMP":0,"REFUSED":15},"nodata_responses":19,"unzoned_responses":{"NOERROR":0,"FORMERR":6,"SERVFAIL":0,"NXDOMAIN":0,"NOTIMP":0,"REFUSED":10},"edns_queries":47,"dnssec_ok_queries":11,"ecs_queries":13,"rrl":{"dropped":<two in three>,"slipped":<one in three>},"extended_errors":{"prohibited":5,"not_authoritative":10,"not_supported":3,"other":8},"dnstap_truncated":0,"dnstap_dropped":{"queue_full":0,"not_connected":472},"dnstap_connected":false,"dnstap_reconnects":0,"ipc":{"router.worker.spilled":0,"router.worker.dropped_full":0,"router.worker.dropped_error":0,"router.rx.truncated":0,"router.rx.short":0,"router.reply.short":0,"router.reply.bad_length":0,"router.reply.bad_socket":0,"router.client.dropped_full":0,"router.client.dropped_error":0,"worker.rx.short":0,"worker.rx.bad_length":0,"worker.reply.dropped_full":0,"worker.reply.dropped_error":0,"worker.async.dropped_full":0,"worker.udp.truncated":0,"worker.udp.short":0,"router.reply.cut":0,"router.client.retried":0,"worker.reply.retried":0,"worker.admit.paused":0,"worker.admit.paused_ms":0,"worker.admit.dropped_stale":0,"worker.async.dropped_late":0,"worker.async.dropped_behind":0,"worker.async.dropped_cap":0,"dropped.total":0},"plugins":[{"zone":"prog.test.","view":"outside","mode":"free","state":"up","user":"nobody","last_exit":"-","pid":<n>,"starts":1,"restarts":0,"waiting":0,"max_waiting":4,"dropped_cap":0,"timeouts":0,"failures":0,"breaker_open":false}],"notify":{"sent":2,"acknowledged":0},"transfers_in":{"axfr":1,"ixfr":2,"failures":<some>},"wirecache":{"hit":159,"miss":43},"reload_failures":0,"alerts_active":0,"alerts_zones":0,"alerts_check_us":<n>,"alerts_build_us":<n>},"zones":[{"zone":"shared.test.","view":"inside","role":"primary","serial":1,"last_transfer_time":0,"queries":{"udp":0,"tcp":0},"responses":{"NOERROR":0,"NXDOMAIN":0,"SERVFAIL":0,"REFUSED":0},"nodata_responses":0,"edns_queries":0,"dnssec_ok_queries":0,"ecs_queries":0,"rrl":{"dropped":0,"slipped":0},"notify":{"sent":0,"acknowledged":0},"transfers_in":{"axfr":0,"ixfr":0,"failures":0},"wirecache":{"hit":0,"miss":0}},{"zone":"one.test.","view":"outside","role":"primary","serial":1,"last_transfer_time":0,"queries":{"udp":87,"tcp":0},"responses":{"NOERROR":76,"NXDOMAIN":0,"SERVFAIL":0,"REFUSED":0},"nodata_responses":17,"edns_queries":29,"dnssec_ok_queries":11,"ecs_queries":0,"rrl":{"dropped":0,"slipped":0},"notify":{"sent":0,"acknowledged":0},"transfers_in":{"axfr":0,"ixfr":0,"failures":0},"wirecache":{"hit":47,"miss":18}},{"zone":"closed.test.","view":"outside","role":"primary","serial":1,"last_transfer_time":0,"queries":{"udp":5,"tcp":0},"responses":{"NOERROR":0,"NXDOMAIN":0,"SERVFAIL":0,"REFUSED":5},"nodata_responses":0,"edns_queries":5,"dnssec_ok_queries":0,"ecs_queries":0,"rrl":{"dropped":0,"slipped":0},"notify":{"sent":0,"acknowledged":0},"transfers_in":{"axfr":0,"ixfr":0,"failures":0},"wirecache":{"hit":0,"miss":0}},{"zone":"sec.test.","view":"outside","role":"secondary","serial":0,"last_transfer_time":0,"queries":{"udp":12,"tcp":0},"responses":{"NOERROR":0,"NXDOMAIN":0,"SERVFAIL":0,"REFUSED":0},"nodata_responses":0,"edns_queries":0,"dnssec_ok_queries":0,"ecs_queries":0,"rrl":{"dropped":0,"slipped":0},"notify":{"sent":0,"acknowledged":0},"transfers_in":{"axfr":0,"ixfr":0,"failures":<some>},"wirecache":{"hit":0,"miss":0}},{"zone":"prog.test.","view":"outside","role":"primary","serial":0,"last_transfer_time":0,"queries":{"udp":0,"tcp":0},"responses":{"NOERROR":0,"NXDOMAIN":0,"SERVFAIL":0,"REFUSED":0},"nodata_responses":0,"edns_queries":0,"dnssec_ok_queries":0,"ecs_queries":0,"rrl":{"dropped":0,"slipped":0},"notify":{"sent":0,"acknowledged":0},"transfers_in":{"axfr":0,"ixfr":0,"failures":0},"wirecache":{"hit":0,"miss":0}},{"zone":"shared.test.","view":"outside","role":"primary","serial":1,"last_transfer_time":0,"queries":{"udp":0,"tcp":0},"responses":{"NOERROR":0,"NXDOMAIN":0,"SERVFAIL":0,"REFUSED":0},"nodata_responses":0,"edns_queries":0,"dnssec_ok_queries":0,"ecs_queries":0,"rrl":{"dropped":0,"slipped":0},"notify":{"sent":0,"acknowledged":0},"transfers_in":{"axfr":0,"ixfr":0,"failures":0},"wirecache":{"hit":0,"miss":0}},{"zone":"two.test.","view":"outside","role":"primary","serial":1,"last_transfer_time":0,"queries":{"udp":36,"tcp":24},"responses":{"NOERROR":37,"NXDOMAIN":23,"SERVFAIL":0,"REFUSED":0},"nodata_responses":0,"edns_queries":13,"dnssec_ok_queries":0,"ecs_queries":13,"rrl":{"dropped":0,"slipped":0},"notify":{"sent":2,"acknowledged":0},"transfers_in":{"axfr":0,"ixfr":0,"failures":0},"wirecache":{"hit":23,"miss":24}},{"zone":"copied.test.","view":"outside","role":"secondary","serial":3,"last_transfer_time":<epoch>,"queries":{"udp":2,"tcp":0},"responses":{"NOERROR":2,"NXDOMAIN":0,"SERVFAIL":0,"REFUSED":0},"nodata_responses":2,"edns_queries":0,"dnssec_ok_queries":0,"ecs_queries":0,"rrl":{"dropped":0,"slipped":0},"notify":{"sent":0,"acknowledged":0},"transfers_in":{"axfr":1,"ixfr":2,"failures":0},"wirecache":{"hit":0,"miss":0}},{"zone":"limited.test.","view":"outside","role":"primary","serial":1,"last_transfer_time":0,"queries":{"udp":90,"tcp":0},"responses":{"NOERROR":90,"NXDOMAIN":0,"SERVFAIL":0,"REFUSED":0},"nodata_responses":0,"edns_queries":0,"dnssec_ok_queries":0,"ecs_queries":0,"rrl":{"dropped":<two in three>,"slipped":<one in three>},"notify":{"sent":0,"acknowledged":0},"transfers_in":{"axfr":0,"ixfr":0,"failures":0},"wirecache":{"hit":89,"miss":1}}],"views":[{"view":"inside","zones":1,"queries":{"udp":0,"tcp":0},"responses":{"NOERROR":0,"NXDOMAIN":0,"SERVFAIL":0,"REFUSED":0},"nodata_responses":0},{"view":"outside","zones":8,"queries":{"udp":232,"tcp":24},"responses":{"NOERROR":205,"NXDOMAIN":23,"SERVFAIL":0,"REFUSED":5},"nodata_responses":19}]}
 = 0
 $ karictl stats one.test
 # HELP karidns_build_info The running KariDNS version (value 1).
@@ -499,10 +557,10 @@ karidns_boot_time_seconds <time>
 karidns_last_configured_time_seconds <time>
 # HELP karidns_zones Zones served (a zone shared between views counts once).
 # TYPE karidns_zones gauge
-karidns_zones 6
+karidns_zones 9
 # HELP karidns_worker_threads Worker threads of the Backend.
 # TYPE karidns_worker_threads gauge
-karidns_worker_threads 2
+karidns_worker_threads 1
 # HELP karidns_transfers_running Zone transfers running now.
 # TYPE karidns_transfers_running gauge
 karidns_transfers_running 0
@@ -511,7 +569,7 @@ karidns_transfers_running 0
 karidns_tcp_clients 0
 # HELP karidns_tcp_clients_high_water Most TCP clients connected at the same time.
 # TYPE karidns_tcp_clients_high_water gauge
-karidns_tcp_clients_high_water 0
+karidns_tcp_clients_high_water 4
 # HELP karidns_zone_bytes Bytes held by zone versions and IXFR differences (resident: served; retired: replaced, not freed yet; previous: kept for rollback).
 # TYPE karidns_zone_bytes gauge
 karidns_zone_bytes{source="database",state="resident"} <n>
@@ -538,7 +596,7 @@ karidns_secondaries_expired{answer="stale"} 0
 karidns_secondaries_expired{answer="servfail"} 0
 # HELP karidns_not_ready_dropped_total Ordinary queries not answered because the data of their answer was being loaded (not-ready-answer drop).
 # TYPE karidns_not_ready_dropped_total counter
-karidns_not_ready_dropped_total 0
+karidns_not_ready_dropped_total 12
 # HELP karidns_db_starting 1 while the zones of the database are being loaded after the start (a query whose zone has not come yet is not answered), else 0.
 # TYPE karidns_db_starting gauge
 karidns_db_starting 0
@@ -562,53 +620,53 @@ karidns_store_fill_blocked 0
 karidns_store_fill_since_seconds <time>
 # HELP karidns_queries_total Queries answered for a zone, by transport (queries no zone answered are in karidns_unzoned_responses_total).
 # TYPE karidns_queries_total counter
-karidns_queries_total{proto="udp"} 0
-karidns_queries_total{proto="tcp"} 0
+karidns_queries_total{proto="udp"} 232
+karidns_queries_total{proto="tcp"} 24
 # HELP karidns_responses_total Responses, by RCODE: the zones' (NOERROR includes NODATA) and those of queries no zone answered.
 # TYPE karidns_responses_total counter
-karidns_responses_total{rcode="NOERROR"} 0
-karidns_responses_total{rcode="FORMERR"} 0
+karidns_responses_total{rcode="NOERROR"} 205
+karidns_responses_total{rcode="FORMERR"} 6
 karidns_responses_total{rcode="SERVFAIL"} 0
-karidns_responses_total{rcode="NXDOMAIN"} 0
+karidns_responses_total{rcode="NXDOMAIN"} 23
 karidns_responses_total{rcode="NOTIMP"} 0
-karidns_responses_total{rcode="REFUSED"} 0
+karidns_responses_total{rcode="REFUSED"} 15
 # HELP karidns_nodata_responses_total NOERROR responses without data (part of the NOERROR count).
 # TYPE karidns_nodata_responses_total counter
-karidns_nodata_responses_total 0
+karidns_nodata_responses_total 19
 # HELP karidns_unzoned_responses_total Responses to queries no zone answered, by RCODE.
 # TYPE karidns_unzoned_responses_total counter
 karidns_unzoned_responses_total{rcode="NOERROR"} 0
-karidns_unzoned_responses_total{rcode="FORMERR"} 0
+karidns_unzoned_responses_total{rcode="FORMERR"} 6
 karidns_unzoned_responses_total{rcode="SERVFAIL"} 0
 karidns_unzoned_responses_total{rcode="NXDOMAIN"} 0
 karidns_unzoned_responses_total{rcode="NOTIMP"} 0
-karidns_unzoned_responses_total{rcode="REFUSED"} 0
+karidns_unzoned_responses_total{rcode="REFUSED"} 10
 # HELP karidns_edns_queries_total Queries with an OPT record.
 # TYPE karidns_edns_queries_total counter
-karidns_edns_queries_total 0
+karidns_edns_queries_total 47
 # HELP karidns_dnssec_ok_queries_total Queries with the DO bit.
 # TYPE karidns_dnssec_ok_queries_total counter
-karidns_dnssec_ok_queries_total 0
+karidns_dnssec_ok_queries_total 11
 # HELP karidns_ecs_queries_total Queries with an EDNS Client Subnet option.
 # TYPE karidns_ecs_queries_total counter
-karidns_ecs_queries_total 0
+karidns_ecs_queries_total 13
 # HELP karidns_rrl_responses_total Responses limited by rate-limit (the server's count, which includes queries no zone answered).
 # TYPE karidns_rrl_responses_total counter
-karidns_rrl_responses_total{action="dropped"} 0
-karidns_rrl_responses_total{action="slipped"} 0
+karidns_rrl_responses_total{action="dropped"} <two in three>
+karidns_rrl_responses_total{action="slipped"} <one in three>
 # HELP karidns_extended_errors_total Responses with an Extended DNS Error, by kind.
 # TYPE karidns_extended_errors_total counter
-karidns_extended_errors_total{kind="prohibited"} 0
-karidns_extended_errors_total{kind="not_authoritative"} 0
-karidns_extended_errors_total{kind="not_supported"} 0
-karidns_extended_errors_total{kind="other"} 0
+karidns_extended_errors_total{kind="prohibited"} 5
+karidns_extended_errors_total{kind="not_authoritative"} 10
+karidns_extended_errors_total{kind="not_supported"} 3
+karidns_extended_errors_total{kind="other"} 8
 # HELP karidns_dnstap_truncated_total dnstap messages cut because they did not fit.
 # TYPE karidns_dnstap_truncated_total counter
 karidns_dnstap_truncated_total 0
 # HELP karidns_dnstap_dropped_total dnstap messages recorded but not delivered to the collector (queue_full: a ring was full; not_connected: no collector connected).
 # TYPE karidns_dnstap_dropped_total counter
 karidns_dnstap_dropped_total{reason="queue_full"} 0
-karidns_dnstap_dropped_total{reason="not_connected"} 0
+karidns_dnstap_dropped_total{reason="not_connected"} 472
 # HELP karidns_dnstap_connected 1 when a dnstap collector is connected, 0 when not or when dnstap is not configured.
 # TYPE karidns_dnstap_connected gauge
 karidns_dnstap_connected 0
@@ -617,19 +675,19 @@ karidns_dnstap_connected 0
 karidns_dnstap_reconnects_total 0
 # HELP karidns_notify_total NOTIFY messages sent and acknowledged.
 # TYPE karidns_notify_total counter
-karidns_notify_total{event="sent"} 0
+karidns_notify_total{event="sent"} 2
 karidns_notify_total{event="acknowledged"} 0
 # HELP karidns_transfers_in_total Zone transfers received from primaries.
 # TYPE karidns_transfers_in_total counter
-karidns_transfers_in_total{type="axfr"} 0
-karidns_transfers_in_total{type="ixfr"} 0
+karidns_transfers_in_total{type="axfr"} 1
+karidns_transfers_in_total{type="ixfr"} 2
 # HELP karidns_transfer_failures_total Refreshes of secondary zones that failed at every primary asked.
 # TYPE karidns_transfer_failures_total counter
-karidns_transfer_failures_total 0
+karidns_transfer_failures_total <some>
 # HELP karidns_wirecache_total Response cache lookups.
 # TYPE karidns_wirecache_total counter
-karidns_wirecache_total{result="hit"} 0
-karidns_wirecache_total{result="miss"} 0
+karidns_wirecache_total{result="hit"} 159
+karidns_wirecache_total{result="miss"} 43
 # HELP karidns_reload_failures_total Configuration reloads that failed or left zones unloaded.
 # TYPE karidns_reload_failures_total counter
 karidns_reload_failures_total 0
@@ -694,23 +752,23 @@ karidns_alerts_check_seconds <time>
 karidns_alerts_build_seconds <time>
 # HELP karidns_zone_queries_total Queries answered for the zone, by transport.
 # TYPE karidns_zone_queries_total counter
-karidns_zone_queries_total{zone="one.test.",view="outside",proto="udp"} 0
+karidns_zone_queries_total{zone="one.test.",view="outside",proto="udp"} 87
 karidns_zone_queries_total{zone="one.test.",view="outside",proto="tcp"} 0
 # HELP karidns_zone_responses_total Responses of the zone, by RCODE (NOERROR includes NODATA).
 # TYPE karidns_zone_responses_total counter
-karidns_zone_responses_total{zone="one.test.",view="outside",rcode="NOERROR"} 0
+karidns_zone_responses_total{zone="one.test.",view="outside",rcode="NOERROR"} 76
 karidns_zone_responses_total{zone="one.test.",view="outside",rcode="NXDOMAIN"} 0
 karidns_zone_responses_total{zone="one.test.",view="outside",rcode="SERVFAIL"} 0
 karidns_zone_responses_total{zone="one.test.",view="outside",rcode="REFUSED"} 0
 # HELP karidns_zone_nodata_responses_total NOERROR responses of the zone without data (part of the NOERROR count).
 # TYPE karidns_zone_nodata_responses_total counter
-karidns_zone_nodata_responses_total{zone="one.test.",view="outside"} 0
+karidns_zone_nodata_responses_total{zone="one.test.",view="outside"} 17
 # HELP karidns_zone_edns_queries_total Queries for the zone with an OPT record.
 # TYPE karidns_zone_edns_queries_total counter
-karidns_zone_edns_queries_total{zone="one.test.",view="outside"} 0
+karidns_zone_edns_queries_total{zone="one.test.",view="outside"} 29
 # HELP karidns_zone_dnssec_ok_queries_total Queries for the zone with the DO bit.
 # TYPE karidns_zone_dnssec_ok_queries_total counter
-karidns_zone_dnssec_ok_queries_total{zone="one.test.",view="outside"} 0
+karidns_zone_dnssec_ok_queries_total{zone="one.test.",view="outside"} 11
 # HELP karidns_zone_ecs_queries_total Queries for the zone with an EDNS Client Subnet option.
 # TYPE karidns_zone_ecs_queries_total counter
 karidns_zone_ecs_queries_total{zone="one.test.",view="outside"} 0
@@ -731,8 +789,8 @@ karidns_zone_transfers_in_total{zone="one.test.",view="outside",type="ixfr"} 0
 karidns_zone_transfer_failures_total{zone="one.test.",view="outside"} 0
 # HELP karidns_zone_wirecache_total Response cache lookups for the zone.
 # TYPE karidns_zone_wirecache_total counter
-karidns_zone_wirecache_total{zone="one.test.",view="outside",result="hit"} 0
-karidns_zone_wirecache_total{zone="one.test.",view="outside",result="miss"} 0
+karidns_zone_wirecache_total{zone="one.test.",view="outside",result="hit"} 47
+karidns_zone_wirecache_total{zone="one.test.",view="outside",result="miss"} 18
 # HELP karidns_zone_serial SOA serial of the zone.
 # TYPE karidns_zone_serial gauge
 karidns_zone_serial{zone="one.test.",view="outside"} 1
@@ -779,7 +837,7 @@ $ karictl zonestatus nosuch.test
 ERROR zone not found
 = 3
 > observatory
-< OK 6+ 3936 octets
+< OK 9+ 5904 octets
 > observatory one.test
 < OK 1+ 656 octets
 > observatory shared.test
@@ -804,26 +862,26 @@ Zone: shared.test. (view: inside)
 Zone: one.test. (view: outside)
   Role:                  primary
   SOA Serial:            1
-  Queries Total:         0 (TCP: 0)
-  Responses:             NOERROR=0 NXDOMAIN=0 NODATA=0 SERVFAIL=0 REFUSED=0
-  EDNS / Extensions:     EDNS=0 DO=0 ECS=0
+  Queries Total:         87 (TCP: 0)
+  Responses:             NOERROR=59 NXDOMAIN=0 NODATA=17 SERVFAIL=0 REFUSED=0
+  EDNS / Extensions:     EDNS=29 DO=11 ECS=0
   Rate Limiting:         Dropped=0 Slipped=0
   NOTIFY (Out):          Sent=0 Configured-Slaves=0 (Last: never)
-  WireCache:             Hits=0 Misses=0 (shared response cache)
-                         HitRate: overall=0.0% / of-NOERROR=0.0% / cache-attempt-rate=0.0%
-                         Miss breakdown (approx): NXDOMAIN=0 NODATA=0 other-NOERROR=0
+  WireCache:             Hits=47 Misses=18 (shared response cache)
+                         HitRate: overall=72.3% / of-NOERROR=79.7% / cache-attempt-rate=74.7%
+                         Miss breakdown (approx): NXDOMAIN=0 NODATA=17 other-NOERROR=1
 
 Zone: two.test. (view: outside)
   Role:                  primary
   SOA Serial:            1
-  Queries Total:         0 (TCP: 0)
-  Responses:             NOERROR=0 NXDOMAIN=0 NODATA=0 SERVFAIL=0 REFUSED=0
-  EDNS / Extensions:     EDNS=0 DO=0 ECS=0
+  Queries Total:         60 (TCP: 24)
+  Responses:             NOERROR=37 NXDOMAIN=23 NODATA=0 SERVFAIL=0 REFUSED=0
+  EDNS / Extensions:     EDNS=13 DO=0 ECS=13
   Rate Limiting:         Dropped=0 Slipped=0
-  NOTIFY (Out):          Sent=0 Configured-Slaves=0 (Last: never)
-  WireCache:             Hits=0 Misses=0 (shared response cache)
-                         HitRate: overall=0.0% / of-NOERROR=0.0% / cache-attempt-rate=0.0%
-                         Miss breakdown (approx): NXDOMAIN=0 NODATA=0 other-NOERROR=0
+  NOTIFY (Out):          Sent=2 Configured-Slaves=2 (Last: <time>)
+  WireCache:             Hits=23 Misses=24 (shared response cache)
+                         HitRate: overall=48.9% / of-NOERROR=62.2% / cache-attempt-rate=78.3%
+                         Miss breakdown (approx): NXDOMAIN=23 NODATA=0 other-NOERROR=1
 
 Zone: shared.test. (view: outside)
   Role:                  primary
@@ -837,10 +895,46 @@ Zone: shared.test. (view: outside)
                          HitRate: overall=0.0% / of-NOERROR=0.0% / cache-attempt-rate=0.0%
                          Miss breakdown (approx): NXDOMAIN=0 NODATA=0 other-NOERROR=0
 
+Zone: copied.test. (view: outside)
+  Role:                  secondary
+  SOA Serial:            3
+  Queries Total:         2 (TCP: 0)
+  Responses:             NOERROR=0 NXDOMAIN=0 NODATA=2 SERVFAIL=0 REFUSED=0
+  EDNS / Extensions:     EDNS=0 DO=0 ECS=0
+  Rate Limiting:         Dropped=0 Slipped=0
+  Transfers (In):        AXFR=1 IXFR=2 (Last: <time>) Failed-refreshes=<n>
+  WireCache:             Hits=0 Misses=0 (shared response cache)
+                         HitRate: overall=0.0% / of-NOERROR=0.0% / cache-attempt-rate=0.0%
+                         Miss breakdown (approx): NXDOMAIN=0 NODATA=2 other-NOERROR=0
+
+Zone: closed.test. (view: outside)
+  Role:                  primary
+  SOA Serial:            1
+  Queries Total:         5 (TCP: 0)
+  Responses:             NOERROR=0 NXDOMAIN=0 NODATA=0 SERVFAIL=0 REFUSED=5
+  EDNS / Extensions:     EDNS=5 DO=0 ECS=0
+  Rate Limiting:         Dropped=0 Slipped=0
+  NOTIFY (Out):          Sent=0 Configured-Slaves=0 (Last: never)
+  WireCache:             Hits=0 Misses=0 (shared response cache)
+                         HitRate: overall=0.0% / of-NOERROR=0.0% / cache-attempt-rate=0.0%
+                         Miss breakdown (approx): NXDOMAIN=0 NODATA=0 other-NOERROR=0
+
+Zone: limited.test. (view: outside)
+  Role:                  primary
+  SOA Serial:            1
+  Queries Total:         90 (TCP: 0)
+  Responses:             NOERROR=90 NXDOMAIN=0 NODATA=0 SERVFAIL=0 REFUSED=0
+  EDNS / Extensions:     EDNS=0 DO=0 ECS=0
+  Rate Limiting:         Dropped=60 Slipped=29
+  NOTIFY (Out):          Sent=0 Configured-Slaves=0 (Last: never)
+  WireCache:             Hits=89 Misses=1 (shared response cache)
+                         HitRate: overall=98.9% / of-NOERROR=98.9% / cache-attempt-rate=100.0%
+                         Miss breakdown (approx): NXDOMAIN=0 NODATA=0 other-NOERROR=1
+
 Zone: sec.test. (view: outside)
   Role:                  secondary
   SOA Serial:            0
-  Queries Total:         0 (TCP: 0)
+  Queries Total:         12 (TCP: 0)
   Responses:             NOERROR=0 NXDOMAIN=0 NODATA=0 SERVFAIL=0 REFUSED=0
   EDNS / Extensions:     EDNS=0 DO=0 ECS=0
   Rate Limiting:         Dropped=0 Slipped=0
@@ -873,7 +967,7 @@ Zone: shared.test. (view: inside)
 > obspage 2 - -
 < OK 2 1.8.<version>+ 1312 octets
 > obspage 100 - -
-< OK 6 -+ 3936 octets
+< OK 9 -+ 5904 octets
 > obspage 100 s* -
 < OK 3 -+ 1968 octets
 > obspage 100 nosuch* -
@@ -977,6 +1071,18 @@ ERROR file read error
 < OK reloaded
 > zonestatus one.test
 < OK serial=3 refresh=7200 retry=3600 expire=1209600 previous version kept (serial 4, <n> bytes, <n> s left)
+> rollback one.test local
+< OK rolled back (local): serial 4 (was 3); the secondaries do not follow
+> zonestatus one.test
+< OK serial=4 refresh=7200 retry=3600 expire=1209600 rolled back (serial 4, from 3)
+> reload one.test force
+< OK reloaded
+> rollback one.test outside local
+< OK rolled back (local): serial 4 (was 3); the secondaries do not follow
+> reload one.test force
+< OK reloaded
+> rollback one.test local local
+< ERROR zone not found
 $ karictl rollback one.test
 OK rolled back: serial 4 (was 3)
 = 0
@@ -1041,6 +1147,7 @@ ERROR configuration not applied: configuration error in <dir>/a.conf (see syslog
 = 3
 > reconfig
 < ERROR configuration applied, but 1 zone(s) failed to load: two.test.
+karidns_reload_failures_total 6
 ==== no database, no store
 > dbstatus
 < ERROR no database block is configured
@@ -1389,6 +1496,264 @@ lookup:
 ==== stop
 > stop
 < OK stopping
+==== the log
+[Control] key "(main)": status
+[Control] key "(main)": stats
+[Control] key "(main)": ipcstats
+[Control] key "(main)": status x
+[Control] key "(main)": stats x
+[Control] key "(main)": status
+[Control] key "(main)": ipcstats
+[Control] key "(main)": tlsstats
+[Control] key "(main)": status
+[Control] key "(main)": tlsstats
+[Control] key "(main)": stats
+[Control] key "(main)": ipcstats
+[Control] key "(main)": plugins
+[Control] key "(main)": obspage 2000 - -
+[Control] key "(main)": status
+[Control] key "(main)": tlsstats
+[Control] key "(main)": stats
+[Control] key "(main)": ipcstats
+[Control] key "(main)": plugins
+[Control] key "(main)": obspage 2000 - -
+[Control] key "(main)": status
+[Control] key "(main)": tlsstats
+[Control] key "(main)": stats
+[Control] key "(main)": ipcstats
+[Control] key "(main)": plugins
+[Control] key "(main)": observatory one.test
+[Control] key "(main)": status
+[Control] key "(main)": tlsstats
+[Control] key "(main)": stats
+[Control] key "(main)": ipcstats
+[Control] key "(main)": plugins
+[Control] key "(main)": observatory nosuch.test
+[Control] key "(main)": zonestatus one.test
+[Control] key "(main)": zonestatus one.test outside
+[Control] key "(main)": zonestatus one.test inside
+[Control] Command 'zonestatus' failed: zone 'one.test.' not found
+[Control] key "(main)": zonestatus ONE.test.
+[Control] key "(main)": zonestatus one.test nosuch
+[Control] Command 'zonestatus' failed: zone 'one.test.' not found
+[Control] key "(main)": zonestatus nosuch.test
+[Control] Command 'zonestatus' failed: zone 'nosuch.test' not found
+[Control] key "(main)": zonestatus shared.test
+[Control] key "(main)": zonestatus shared.test inside
+[Control] key "(main)": zonestatus sec.test
+[Control] key "(main)": zonestatus
+[Control] Received unknown command: zonestatus
+[Control] key "(main)": zonestatus one.test
+[Control] key "(main)": zonestatus shared.test
+[Control] key "(main)": zonestatus nosuch.test
+[Control] Command 'zonestatus' failed: zone 'nosuch.test' not found
+[Control] key "(main)": observatory
+[Control] key "(main)": observatory one.test
+[Control] key "(main)": observatory shared.test
+[Control] key "(main)": observatory shared.test inside
+[Control] key "(main)": observatory nosuch.test
+[Control] key "(main)": observatory
+[Control] key "(main)": observatory shared.test inside
+[Control] key "(main)": obspage 2 - -
+[Control] key "(main)": obspage 100 - -
+[Control] key "(main)": obspage 100 s* -
+[Control] key "(main)": obspage 100 nosuch* -
+[Control] key "(main)": obspage 0 - -
+[Control] key "(main)": obspage 5001 - -
+[Control] key "(main)": obspage x - -
+[Control] key "(main)": obspage 5
+[Control] key "(main)": obspage 5 -
+[Control] key "(main)": obspage 5 *a*b*c*d*e* -
+[Control] key "(main)": obspage
+[Control] Received unknown command: obspage
+[Control] key "(main)": plugins
+[Control] key "(main)": plugins prog.test
+[Control] key "(main)": plugins prog.test outside
+[Control] key "(main)": plugins prog.test inside
+[Control] key "(main)": plugins one.test
+[Control] key "(main)": zonestatus prog.test
+[Control] key "(main)": reload prog.test
+[Control] Received targeted reload command for zone: prog.test.
+[Control] Targeted reload of program zone prog.test.: OK reloaded (program zone: no program-reload-line; a new plugin with the same settings was asked for, the old one answers until it is up)
+[Control] key "(main)": reload one.test
+[Control] Received targeted reload command for zone: one.test.
+[Control] Targeted reload successful for one.test.
+[Control] key "(main)": reload two.test outside
+[Control] Received targeted reload command for zone: two.test.
+[Control] Targeted reload successful for two.test.
+[Control] key "(main)": reload two.test inside
+[Control] Command 'reload' failed: zone 'two.test.' not found
+[Control] key "(main)": reload shared.test
+[Control] key "(main)": reload shared.test inside
+[Control] Received targeted reload command for zone: shared.test.
+[Control] Targeted reload successful for shared.test.
+[Control] key "(main)": reload nosuch.test
+[Control] Command 'reload' failed: zone 'nosuch.test' not found
+[Control] key "(main)": reload sec.test
+[Control] Received targeted reload command for zone: sec.test.
+[Control] Triggering retransfer for slave zone sec.test. on reload
+[Control] key "(main)": reload one.test outside force
+[Control] Received targeted reload command for zone: one.test.
+[Control] Targeted reload successful for one.test.
+[Control] key "(main)": reload one.test
+[Control] Received targeted reload command for zone: one.test.
+[Control] Targeted reload successful for one.test.
+[Control] key "(main)": reload nosuch.test
+[Control] Command 'reload' failed: zone 'nosuch.test' not found
+[Control] key "(main)": reload one.test
+[Control] Received targeted reload command for zone: one.test.
+[Control] Targeted reload successful for one.test.
+[Control] key "(main)": zonestatus one.test
+[Control] key "(main)": reload one.test
+[Control] Received targeted reload command for zone: one.test.
+[Control] key "(main)": reload one.test
+[Control] Received targeted reload command for zone: one.test.
+[Control] key "(main)": reload one.test
+[Control] Received targeted reload command for zone: one.test.
+[Control] key "(main)": reload one.test
+[Control] Received targeted reload command for zone: one.test.
+[Control] key "(main)": rollback
+[Control] key "(main)": rollback two.test
+[Control] key "(main)": rollback nosuch.test
+[Control] Command 'rollback' failed: zone 'nosuch.test' not found
+[Control] key "(main)": rollback shared.test
+[Control] key "(main)": rollback sec.test
+[Control] key "(main)": rollback prog.test
+[Control] key "(main)": reload one.test
+[Control] Received targeted reload command for zone: one.test.
+[Control] Targeted reload successful for one.test.
+[Control] key "(main)": zonestatus one.test
+[Control] key "(main)": rollback one.test
+[Control] key "(main)": zonestatus one.test
+[Control] key "(main)": rollback one.test
+[Control] key "(main)": reload one.test
+[Control] Received targeted reload command for zone: one.test.
+[Control] zone one.test. was rolled back and its file has not changed: keeping the rolled-back version
+[Control] key "(main)": reload one.test force
+[Control] Received targeted reload command for zone: one.test.
+[Control] Targeted reload successful for one.test.
+[Control] key "(main)": zonestatus one.test
+[Control] key "(main)": rollback one.test local
+[Control] key "(main)": zonestatus one.test
+[Control] key "(main)": reload one.test force
+[Control] Received targeted reload command for zone: one.test.
+[Control] Targeted reload successful for one.test.
+[Control] key "(main)": rollback one.test outside local
+[Control] key "(main)": reload one.test force
+[Control] Received targeted reload command for zone: one.test.
+[Control] Targeted reload successful for one.test.
+[Control] key "(main)": rollback one.test local local
+[Control] Command 'rollback' failed: zone 'one.test.' not found
+[Control] key "(main)": rollback one.test
+[Control] key "(main)": rollback one.test
+[Control] key "(main)": notify
+[Control] Received unknown command: notify
+[Control] key "(main)": notify one.test
+[Control] Received notify command for zone: one.test.
+[Control] key "(main)": notify one.test outside
+[Control] Received notify command for zone: one.test.
+[Control] key "(main)": notify shared.test
+[Control] key "(main)": notify nosuch.test
+[Control] Command 'notify' failed: zone 'nosuch.test' not found
+[Control] key "(main)": retransfer
+[Control] Received unknown command: retransfer
+[Control] key "(main)": retransfer one.test
+[Control] Command 'retransfer' failed: zone 'one.test.' is not a secondary
+[Control] key "(main)": retransfer sec.test
+[Control] Received retransfer command for zone: sec.test.
+[Control] key "(main)": retransfer sec.test outside
+[Control] Received retransfer command for zone: sec.test.
+[Control] key "(main)": retransfer nosuch.test
+[Control] Command 'retransfer' failed: zone 'nosuch.test' not found
+[Control] key "(main)": retransfer shared.test
+[Control] key "(main)": notify one.test
+[Control] Received notify command for zone: one.test.
+[Control] key "(main)": retransfer one.test
+[Control] Command 'retransfer' failed: zone 'one.test.' is not a secondary
+[Control] key "(main)": reload
+[Control] Received full reload command
+[Control] key "(main)": reload -force
+[Control] Received full reload command (-force: the loader lists every zone again, and the mass-delete guard does not hold the sweep back)
+[Control] key "(main)": reconfig
+[Control] Received reconfig command
+[Control] key "(main)": reconfig x
+[Control] Received reconfig command
+[Control] key "(main)": reload
+[Control] Received full reload command
+[Control] key "(main)": reconfig
+[Control] Received reconfig command
+[Control] key "(main)": reload
+[Control] Received full reload command
+[Control] key "(main)": reload
+[Control] Received full reload command
+[Control] key "(main)": reload
+[Control] Received full reload command
+[Control] key "(main)": reconfig
+[Control] Received reconfig command
+[Control] key "(main)": reconfig
+[Control] Received reconfig command
+[Control] key "(main)": reconfig
+[Control] Received reconfig command
+[Control] key "(main)": status
+[Control] key "(main)": tlsstats
+[Control] key "(main)": stats
+[Control] key "(main)": ipcstats
+[Control] key "(main)": plugins
+[Control] key "(main)": obspage 2000 - -
+[Control] key "(main)": dbstatus
+[Control] key "(main)": dbstatus one.test
+[Control] key "(main)": store
+[Control] key "(main)": store -j
+[Control] key "(main)": store -k
+[Control] key "(main)": store zone one.test
+[Control] key "(main)": store nonsense
+[Control] key "(main)": storeop
+[Control] key "(main)": storeop compact
+[Control] key "(main)": storeop checkpoint
+[Control] key "(main)": storeop scrub start
+[Control] key "(main)": storeop scrub stop
+[Control] key "(main)": storeop nonsense
+[Control] key "(main)": dbstatus
+[Control] key "(main)": store
+[Control] key "(main)": trace 1
+[Control] debug level is now 1
+[Control] key "(main)": status
+[Control] key "(main)": trace
+[Control] debug level is now 2
+[Control] key "(main)": trace 99
+[Control] debug level is now 99
+[Control] key "(main)": trace x
+[Control] key "(main)": notrace
+[Control] debug level is now 0
+[Control] key "(main)": trace 2 one.test
+[Control] key "(main)": notrace
+[Control] debug level is now 0
+[Control] key "(main)": 
+[Control] Received unknown command: 
+[Control] key "(main)": nonsense
+[Control] Received unknown command: nonsense
+[Control] key "(main)": nonsense x
+[Control] Received unknown command: nonsense
+[Control] key "(main)":  status
+[Control] Received unknown command: 
+[Control] key "(main)": STATUS
+[Control] Received unknown command: STATUS
+[Control] key "(main)": tlsstats
+[Control] key "reader": zonestatus one.test
+[Control] key "reader": refused: reload
+[Control] key "reader": refused: reload one.test
+[Control] key "reader": refused: reconfig
+[Control] key "reader": refused: notify one.test
+[Control] key "reader": refused: retransfer sec.test
+[Control] key "reader": refused: rollback one.test
+[Control] key "reader": refused: stop
+[Control] key "reader": refused: trace 1
+[Control] key "reader": refused: storeop compact
+[Control] key "reader": zonestatus one.test
+[Control] key "reader": plugins
+[Control] (ctl.auth) connection 13 of uid 0: authentication failed (the answer to the challenge matches no key of the control channel); the connection is closed
+[Control] key "(main)": stop
+[Control] Received stop command
 ==== database
 > zonestatus db1.test
 < OK serial=10 refresh=7200 source=database view=__default__ id=1 result=applied
@@ -1795,6 +2160,77 @@ ERROR zone not found (it is not in the database of view __default__)
 > reload db2.test
 < ERROR timeout: the database loader did not answer within db-reload-timeout; the reload may still be applied (see 'karictl dbstatus')
 ==== stop
+$ karictl stop
+OK stopping
+= 0
+==== the log
+[Control] key "(main)": zonestatus db1.test
+[Control] key "(main)": zonestatus file.test
+[Control] key "(main)": zonestatus nosuch.test
+[Control] Command 'zonestatus' failed: zone 'nosuch.test' not found
+[Control] key "(main)": dbstatus db1.test
+[Control] key "(main)": dbstatus nosuch.test
+[Control] key "(main)": dbstatus file.test
+[Control] key "(main)": obspage 100 - -
+[Control] key "(main)": observatory db1.test
+[Control] key "(main)": zonestatus db1.test
+[Control] key "(main)": reload db1.test
+[Control] Received reload command for database zone: db1.test (view __default__)
+[Control] reload of a database zone answered: zone db1.test. (view __default__): unchanged, serial 10
+[Control] key "(main)": reload db1.test force
+[Control] Received reload command for database zone: db1.test (view __default__), force
+[Control] reload of a database zone answered: zone db1.test. (view __default__): applied, serial 10
+[Control] key "(main)": reload nosuch.test
+[Control] Received reload command for database zone: nosuch.test (view __default__)
+[Control] reload of a database zone answered: zone not found (it is not in the database of view __default__)
+[Control] key "(main)": reload file.test
+[Control] Received targeted reload command for zone: file.test.
+[Control] Targeted reload successful for file.test.
+[Control] key "(main)": rollback db1.test
+[Control] key "(main)": notify db1.test
+[Control] Received notify command for zone: db1.test (database zone, view __default__)
+[Control] key "(main)": retransfer db1.test
+[Control] key "(main)": reload db1.test
+[Control] Received reload command for database zone: db1.test (view __default__)
+[Control] reload of a database zone answered: zone db1.test. (view __default__): unchanged, serial 10
+[Control] key "(main)": reload nosuch.test
+[Control] Received reload command for database zone: nosuch.test (view __default__)
+[Control] reload of a database zone answered: zone not found (it is not in the database of view __default__)
+[Control] key "(main)": reload db1.test
+[Control] Received reload command for database zone: db1.test (view __default__)
+[Control] reload of a database zone answered: zone db1.test. (view __default__): applied, serial 11
+[Control] key "(main)": zonestatus db1.test
+[Control] key "(main)": dbstatus db1.test
+[Control] key "(main)": rollback db1.test
+[Control] key "(main)": zonestatus db1.test
+[Control] key "(main)": rollback db1.test
+[Control] key "(main)": reload db1.test
+[Control] Received reload command for database zone: db1.test (view __default__)
+[Control] reload of a database zone answered: zone db1.test. (view __default__): unchanged, serial 12
+[Control] key "(main)": reload db1.test force
+[Control] Received reload command for database zone: db1.test (view __default__), force
+[Control] reload of a database zone answered: zone db1.test. (view __default__): applied, serial 11
+[Control] key "(main)": zonestatus db1.test
+[Control] key "(main)": reload
+[Control] Received full reload command
+[Control] key "(main)": store
+[Control] key "(main)": store -k
+[Control] key "(main)": storeop compact
+[Control] key "(main)": reload db2.test
+[Control] Received reload command for database zone: db2.test (view __default__)
+[Control] reload of a database zone timed out (request <n>)
+[Control] key "(main)": stop
+[Control] Received stop command
+==== reload, reload -force with a zone store
+store.recon.passes=1
+$ karictl reload
+OK reloaded; DB reload requested (request <n>)
+= 0
+store.recon.passes=1
+$ karictl reload -force
+OK reloaded; DB reload requested (request <n>)
+= 0
+store.recon.passes=2
 $ karictl stop
 OK stopping
 = 0
