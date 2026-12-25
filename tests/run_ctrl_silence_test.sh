@@ -71,7 +71,11 @@ good() {
 }
 
 state() { (cd "$W/state" && for f in peers server.key replay; do stat -f '%N %m %z' $f; md5 -q $f; done) 2>/dev/null; }
-overflow() { netstat -s -p udp | awk '/dropped due to full socket buffers/ { print $1 }'; }
+# what the kernel has lost: at a full socket, and before that at the full input queue of the loopback interface (256 datagrams for the whole host; netisr, "ip" and "ip6" of netstat -Q),
+# where no counter of UDP sees it.  A sender that is faster than the queue is emptied has no error for it
+overflow() {
+    { netstat -s -p udp; netstat -Q; } | awk '/dropped due to full socket buffers/ { n += $1 } /^Workstreams/ { w = 1 } w && ($3 == "ip" || $3 == "ip6") { n += $8 } END { print n + 0 }'
+}
 show_file() { remote show > "$1" 2>/dev/null; }
 item() { awk -v k="$2" '$1 == k { print $2 }' "$1"; }
 grew() { echo $(($(item "$W/s1" "$1") - $(item "$W/s0" "$1"))); }
