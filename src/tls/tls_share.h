@@ -50,7 +50,8 @@ typedef struct {
 uint32_t tls_source_of(const tls_sources_t *t, const struct sockaddr_storage *a);
 void tls_source_spend(tls_sources_t *t, uint32_t source, int64_t us);
 void tls_sources_count(tls_sources_t *t, int64_t now_ms);
-/* The lowest goes first, the oldest of several.  begun: our part of the handshake has been paid for: it is ended before another one is begun, or a flood from many addresses would let none end */
-uint32_t tls_source_rank(const tls_sources_t *t, uint32_t source, bool begun);
+/* The lowest goes first.  begun: our part of the handshake has been paid for, with own_us: it is ended before another one is begun, or a flood from many addresses would let none end.  What it has cost itself
+ * does not count against it: one step can cost more than TLS_SOURCE_STEP_US (an RSA key of 4096 bits, a slow CPU) */
+uint32_t tls_source_rank(const tls_sources_t *t, uint32_t source, uint32_t own_us, bool begun);
 
 #endif /* TLS_SHARE_H */

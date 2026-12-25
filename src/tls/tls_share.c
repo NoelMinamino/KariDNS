@@ -61,4 +61,7 @@ void tls_sources_count(tls_sources_t *t, int64_t now_ms) {
   for (uint32_t i = 0; i < TLS_SOURCES; i++) t->used_us[i] = s < 32 ? t->used_us[i] >> s : 0;
 }
 
-uint32_t tls_source_rank(const tls_sources_t *t, uint32_t source, bool begun) { return t->used_us[source % TLS_SOURCES] / TLS_SOURCE_STEP_US * 2 + !begun; }
+uint32_t tls_source_rank(const tls_sources_t *t, uint32_t source, uint32_t own_us, bool begun) {
+  const uint32_t used = t->used_us[source % TLS_SOURCES];
+  return (used > own_us ? used - own_us : 0) / TLS_SOURCE_STEP_US * 2 + !begun;
+}

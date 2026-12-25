@@ -37,6 +37,8 @@
 #define TICK_MS 100                        /* the deadlines are looked at this often at most */
 #define LEAVE_MS 10000                     /* what is on its way to a client whose connection has ended well gets this long, and the client to end it too.  With TLS_HANDSHAKE_MS or TLS_LAST_MS before it
                                             * this is within what the Backend waits for the end (TLS_END_TICKS) */
+#define ALERT_MS 2000                      /* ... and an alert this long: a client whose handshake failed, or that broke the rules of TLS, has no more to come */
+#define PATIENCE_MS 500                    /* a client that gives up after it has waited this long for its handshake shows that the wait is too long, and not that it changed its mind */
 #define STOP_MS 2000                       /* ... and this long at the end of this process, for all of them */
 #define IDLE_MS 30000                      /* until the manager says it (tls_ctx_msg_t.idle_ms) */
 
@@ -59,6 +61,8 @@ typedef struct client {                    /* by slot, beside its tls_conn_t */
   bool empty;                              /* the client's kernel has all that we have sent */
   bool eof;                                /* the client sends no more */
   int64_t leave_ms;                        /* the connection is over and waits for these two, not longer than until then (0: it does not) */
+  int64_t since_ms;                        /* on the list of handshakes since then */
+  uint32_t own_us;                         /* what its handshake has cost so far */
   uint16_t source;                         /* its place in tls_sources_t */
   uint8_t reads;                           /* left in this turn */
   struct client *next;
@@ -79,6 +83,7 @@ struct tls_proxy {
   client_t *shake, *shake_last;
   tls_share_t share;                       /* how much of the CPU they may have */
   tls_sources_t sources;
+  int64_t newest_ms;                       /* until then the newest is next: clients have given up while they waited */
   unsigned nopen;                          /* clients' sockets here */
   unsigned nleave;                         /* ... and those of them whose connection is over */
   tls_sleeper_t sleeper;
@@ -142,9 +147,10 @@ static bool may_log(tls_proxy_t *p) {
 static client_t *client_of(const tls_proxy_t *p, const tls_conn_t *c) { return &p->cl[c - p->conn]; }
 static tls_conn_t *conn_of(const tls_proxy_t *p, const client_t *k) { return &p->conn[k - p->cl]; }
 
-static void shake_later(tls_proxy_t *p, client_t *k) {
+static void shake_later(tls_proxy_t *p, client_t *k, int64_t now) {
   if (k->shaking) return;
   k->shaking = true;
+  k->since_ms = now;
   k->next = NULL;
   if (p->shake_last) p->shake_last->next = k;
   else p->shake = k;
@@ -180,6 +186,27 @@ static void shake_failed(tls_proxy_t *p, const client_t *k, const char *dflt) {
   tls_log(LOG_INFO, "handshake with %s failed: %s", ip, why);
 }
 
+/* A client that waits for its turn has gone, or its time is over.  From now on the newest is next, for as long as a handshake may take: the wait is longer than clients have patience, and with the oldest
+ * first the whole share would go to those who are about to give up: nobody would get through */
+static void in_vain(tls_proxy_t *p, const client_t *k, int64_t now) {
+  if (k->shaking && k->delayed && now - k->since_ms >= PATIENCE_MS) p->newest_ms = now + TLS_HANDSHAKE_MS;
+}
+
+/* Those who wait and have gone meanwhile: their handshakes are not done, and their places are free.  (A FIN: a client whose handshake we have begun can have sent the end of it before that, and it can still
+ * read.  Without a wait the handshake says itself what is wrong) */
+static void shake_gone(tls_proxy_t *p, int64_t now) {
+  for (client_t *k = p->shake, *next; k; k = next) {
+    next = k->next;
+    if (!k->lost && !(k->eof && k->delayed && !k->begun)) continue;
+    in_vain(p, k, now);
+    not_shaking(p, k);
+    k->lost = true;
+    ERR_clear_error();
+    shake_failed(p, k, "the client closed the connection");
+    tls_front_fail(&p->f, conn_of(p, k), TLS_WHY_HANDSHAKE);
+  }
+}
+
 /* The sockets have SO_LINGER {1, 0} from their listener (dns_tls_sup.c): this resets the connection, and nothing of it stays in the kernel, however much the client did not take.  When both sides have
  * ended it before, there is nothing to reset */
 static void client_gone(tls_proxy_t *p, tls_conn_t *c, client_t *k) {
@@ -205,6 +232,7 @@ static bool say_end(tls_proxy_t *p, client_t *k) {
  * would take away what is on its way, and on some systems what lies in the client's kernel.  All others are cut: the client was too slow, or is gone */
 static void client_close(tls_proxy_t *p, tls_conn_t *c, client_t *k, int64_t now) {
   if (k->leave_ms == 0) {
+    in_vain(p, k, now);
     not_shaking(p, k);
     ERR_clear_error();
     if (c->why == TLS_WHY_HANDSHAKE_TIME) shake_failed(p, k, "it was not finished in time");
@@ -214,7 +242,7 @@ static void client_close(tls_proxy_t *p, tls_conn_t *c, client_t *k, int64_t now
       client_gone(p, c, k);
       return;
     }
-    k->leave_ms = now + LEAVE_MS;
+    k->leave_ms = now + (c->clean ? LEAVE_MS : ALERT_MS);
     p->nleave++;
   }
   /* (what the client still sends is of no use, but its FIN is behind it) */
@@ -291,7 +319,7 @@ static void shake_step(tls_proxy_t *p, client_t *k, int64_t now) {
   if (r != 1) {
     const int e = SSL_get_error(k->ssl, r);
     if (e == SSL_ERROR_WANT_READ) {
-      if (k->more) shake_later(p, k);
+      if (k->more) shake_later(p, k, now);
       return;
     }
     if (e == SSL_ERROR_WANT_WRITE) {
@@ -316,14 +344,14 @@ static int64_t cpu_us(void) {
   return clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0 ? (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000 : 0;
 }
 
-/* Who is next.  When they do not wait for each other it does not matter, and it is the one that came first */
-static client_t *shake_next(const tls_proxy_t *p) {
+/* Who is next: by what his address has used lately, then the oldest (the newest: in_vain()).  When they do not wait for each other it does not matter, and it is the one that came first */
+static client_t *shake_next(const tls_proxy_t *p, int64_t now) {
   client_t *best = p->shake;
   if (p->share.percent == 0 || !best->next) return best;
   uint32_t low = UINT32_MAX;
   for (client_t *k = p->shake; k; k = k->next) {
-    const uint32_t r = tls_source_rank(&p->sources, k->source, k->begun);
-    if (r >= low) continue;
+    const uint32_t r = tls_source_rank(&p->sources, k->source, k->own_us, k->begun);
+    if (r > low || (r == low && now >= p->newest_ms)) continue;
     low = r;
     best = k;
   }
@@ -334,8 +362,9 @@ static client_t *shake_next(const tls_proxy_t *p) {
 static void shake(tls_proxy_t *p, int64_t now) {
   bool may = tls_share_count(&p->share, now);
   tls_sources_count(&p->sources, now);
+  if (may) shake_gone(p, now);
   for (int i = 0; i < HANDSHAKES && p->shake && may; i++) {
-    client_t *const k = shake_next(p);
+    client_t *const k = shake_next(p, now);
     not_shaking(p, k);
     const uint64_t w0 = BIO_number_written(SSL_get_wbio(k->ssl));
     const int64_t c0 = cpu_us();
@@ -348,6 +377,7 @@ static void shake(tls_proxy_t *p, int64_t now) {
     if (wrote) k->begun = true;
     tls_share_spend(&p->share, us);
     tls_source_spend(&p->sources, k->source, us);
+    if (us > 0) k->own_us += (uint32_t)us;
     atomic_fetch_add_explicit(&p->c.shm->handshake_cpu_us, (uint64_t)us, memory_order_relaxed);
     may = tls_share_may(&p->share);
   }
@@ -357,6 +387,7 @@ static void shake(tls_proxy_t *p, int64_t now) {
     if (!k->delayed) count(&p->c.shm->handshakes_delayed);
     k->delayed = true;
   }
+  shake_gone(p, now);
   if (tls_share_say(&p->share, now))
     tls_log(LOG_NOTICE, "new clients have to wait for their handshakes: these use all of tls-handshake-share, %u %% of a CPU; %u wait now (said once a minute at most)", p->share.percent, n);
 }
@@ -445,7 +476,7 @@ static bool open_one(tls_proxy_t *p, const tls_open_msg_t *m, int fd, int64_t no
   SSL_set_app_data(ssl, k);
   SSL_set_info_callback(ssl, on_alert);
   SSL_set_accept_state(ssl);
-  if (watch(p, (uintptr_t)fd, EVFILT_READ, EV_ADD | EV_CLEAR, k)) shake_later(p, k);
+  if (watch(p, (uintptr_t)fd, EVFILT_READ, EV_ADD | EV_CLEAR, k)) shake_later(p, k, now);
   else tls_front_fail(&p->f, c, TLS_WHY_NOT_TAKEN);
   return true;
 }
@@ -633,6 +664,7 @@ static void cert_messages(tls_proxy_t *p) {
 
 /* false: the end.  Nothing is closed here, so that no event of this turn can belong to another client than it says */
 static bool events(tls_proxy_t *p, const struct kevent *ev, int n) {
+  const int64_t now = n > 0 ? now_ms() : 0;
   for (int i = 0; i < n; i++) {
     client_t *const k = ev[i].udata;
     if (ev[i].filter == EVFILT_SIGNAL || ev[i].filter == EVFILT_PROC || (ev[i].filter == EVFILT_USER && ev[i].ident == ID_STOP)) return false;
@@ -645,7 +677,7 @@ static bool events(tls_proxy_t *p, const struct kevent *ev, int n) {
     if (ev[i].filter == EVFILT_EMPTY) k->empty = true;
     if (ev[i].flags & EV_EOF && ev[i].filter == EVFILT_READ) k->eof = true;
     if ((ev[i].flags & EV_EOF) && ev[i].fflags != 0) k->lost = true;
-    if (conn_of(p, k)->state == TLS_C_HANDSHAKE) shake_later(p, k);
+    if (conn_of(p, k)->state == TLS_C_HANDSHAKE) shake_later(p, k, now);
     else tls_front_again(&p->f, conn_of(p, k));
   }
   return true;
