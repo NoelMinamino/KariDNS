@@ -451,7 +451,7 @@ static bool answered(SSL *s, int ms) { return poll(&(struct pollfd){ SSL_get_fd(
 
 /* ==== the tests ==== */
 
-extern _Atomic int64_t g_tls_test_later_ms;
+extern _Atomic int64_t g_tls_test_later_ms, g_tls_test_clock_ms;
 static void test_basic(void) {
   const int before = open_fds();
   rig_t *const r = rig_start(1);
@@ -721,8 +721,9 @@ static void test_ends(void) {
   rig_stop(r, 0);
 }
 
-/* Is there still a connection in the kernel, on the side of karidns-tls, with the client of port `from`?  (netstat: also one that no process has any more) */
-static bool in_kernel(const rig_t *r, unsigned from) {
+/* Is there still a connection in the kernel, on the side of karidns-tls, with the client of port `from`?  (netstat: also one that no process has any more.)  In that state, if one is named; *sendq: the octets
+ * that its client has not taken */
+static bool in_kernel_as(const rig_t *r, unsigned from, const char *state, long *sendq) {
   char line[300], here[40], there[40];
   bool yes = false;
   snprintf(here, sizeof(here), "127.0.0.1.%u ", (unsigned)r->port);
@@ -731,10 +732,18 @@ static bool in_kernel(const rig_t *r, unsigned from) {
   if (!f) abort();
   while (fgets(line, sizeof(line), f)) {
     const char *const a = strstr(line, here), *const b = strstr(line, there);
-    yes = yes || (a && b && a < b);
+    if (!a || !b || a > b || (state && !strstr(b, state))) continue;
+    yes = true;
+    if (sendq) (void)sscanf(line, "%*s %*s %ld", sendq);
   }
   pclose(f);
   return yes;
+}
+static bool in_kernel(const rig_t *r, unsigned from) { return in_kernel_as(r, from, NULL, NULL); }
+/* karidns-tls has sent what it can, and its client takes no more of it */
+static bool stuck(const rig_t *r, unsigned from) {
+  long a = 0, b = 0;
+  return in_kernel_as(r, from, NULL, &a) && a > 10000 && (usleep(100000), in_kernel_as(r, from, NULL, &b)) && a == b;
 }
 static unsigned port_of(SSL *s) {
   struct sockaddr_in a = { 0 };
@@ -787,13 +796,15 @@ static void test_leave(void) {
   unsigned from = port_of(s);
   atomic_store(&r->size, 65535);
   for (int i = 0; i < 12; i++) CHECK(ask(s, (uint16_t)i, 40));
-  CHECK(WAIT_FOR(atomic_load(&r->queries) >= 3, 5000) && in_kernel(r, from));
-  /* (its half a minute begins when karidns-tls has the first answer for it, and nothing here says when: the clock is put forward until it is over) */
-  for (int i = 0; i < 20 && !atomic_load(&why[TLS_WHY_STALLED]); i++) {
-    atomic_fetch_add(&g_tls_test_later_ms, 31000);
-    (void)WAIT_FOR(atomic_load(&why[TLS_WHY_STALLED]) == 1, 2000);
-  }
-  CHECK(atomic_load(&why[TLS_WHY_STALLED]) == 1 && WAIT_FOR(!in_kernel(r, from), 10000));
+  CHECK(WAIT_FOR(stuck(r, from), 10000));
+  /* (the clock stands still from here on: when the half a minute is over nothing more is waited for, not even a moment) */
+  const int64_t stands = ms_now() + atomic_load(&g_tls_test_later_ms) + 100;
+  atomic_store(&g_tls_test_clock_ms, stands);
+  CHECK(WAIT_FOR(stuck(r, from), 10000));
+  atomic_store(&g_tls_test_clock_ms, stands + 31000);
+  CHECK(WAIT_FOR(atomic_load(&why[TLS_WHY_STALLED]) == 1, 10000) && WAIT_FOR(!in_kernel(r, from), 10000));
+  atomic_store(&g_tls_test_later_ms, stands + 32000 - ms_now());      /* (and goes on from there: whole seconds count) */
+  atomic_store(&g_tls_test_clock_ms, -1);
   hangup(s);
 
   /* a client that reads slowly and says that it will ask no more: it gets the last octet, the close_notify and a FIN, and its place is taken for as long */
@@ -814,7 +825,7 @@ static void test_leave(void) {
   from = port_of(s);
   atomic_store(&r->size, 15000);             /* (all of it is in the kernel then) */
   const unsigned c0 = atomic_load(&why[TLS_WHY_CLIENT]);
-  CHECK(ask(s, 301, 40) && SSL_shutdown(s) == 0 && answered(s, 5000));
+  CHECK(ask(s, 301, 40) && SSL_shutdown(s) == 0 && answered(s, 5000) && WAIT_FOR(in_kernel_as(r, from, "FIN_WAIT_1", NULL), 10000));      /* (our end is on its way: the 10 s have begun) */
   atomic_fetch_add(&g_tls_test_later_ms, 4000);
   CHECK(!WAIT_FOR(atomic_load(&why[TLS_WHY_CLIENT]) != c0, 1300) && in_kernel(r, from));
   atomic_fetch_add(&g_tls_test_later_ms, 7000);
@@ -1493,7 +1504,6 @@ static void test_share_sources(void) {
   CHECK(t.used_us[3] == 0);
 }
 
-extern _Atomic int64_t g_tls_test_clock_ms;
 extern _Atomic int g_tls_test_step_us, g_tls_test_source;
 static void share(rig_t *r, uint32_t seq, uint32_t percent) {
   tls_ctx_msg_t m = ctx_msg(0, seq);

@@ -61,7 +61,7 @@ my @m = (
     ['proxy', 'sources: nothing is forgotten', $S, 't->used_us[i] >> s : 0;', 't->used_us[i] : 0;'],
     ['proxy', 'sources: the rest of a second is lost', $S, '  t->at_ms += s * 1000;', '  t->at_ms = now_ms;'],
     ['proxy', 'sources: the number wraps', $S, '*u = us < (int64_t)(UINT32_MAX / 2 - *u) ? *u + (uint32_t)us : UINT32_MAX / 2;', '*u += (uint32_t)us;'],
-    ['proxy', 'next: begun or not is the same', $S, ' * 2 + !begun; }', ' * 2; }'],
+    ['proxy', 'next: begun or not is the same', $S, ' * 2 + !begun;', ' * 2;'],
     ['proxy', 'next: every source is the same', $S, '  return (used > own_us ? used - own_us : 0) / TLS_SOURCE_STEP_US * 2', '  return (used > own_us ? 0 : 0)'],
     ['proxy', 'next: what a client has cost itself puts it behind others', $S, '(used > own_us ? used - own_us : 0)', 'used'],
     ['proxy', 'next: ... is not counted', $P, '    if (us > 0) k->own_us += (uint32_t)us;', ''],
