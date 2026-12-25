@@ -702,6 +702,43 @@ static bool test_time(const char *s, uint32_t *out) {
     return false;
 }
 
+/* "Predecessor:" and "Successor:" (dnssec-keygen -S): key tags of 1 to 5 digits, and what BIND 9.20.31 accepts around the number (measured with dnssec-settime) */
+static void test_keymeta_numbers(void) {
+    printf("[TEST] the key tags of a predecessor and a successor in a key file...\n");
+    static const unsigned tags[] = { 0, 7, 9, 10, 99, 100, 999, 1000, 9999, 10000, 65535 };
+    static const char *const sep[] = { " ", "\t", "    " }, *const end[] = { "", "\n", "  \n", "\r\n", " 8\n" };
+    for (size_t i = 0; i < sizeof(tags) / sizeof(tags[0]); i++) {
+        for (size_t s = 0; s < sizeof(sep) / sizeof(sep[0]); s++) {
+            for (size_t e = 0; e < sizeof(end) / sizeof(end[0]); e++) {
+                char t[64];
+                dns_dnssec_keymeta_t m;
+                snprintf(t, sizeof(t), "Successor:%s%u%s", sep[s], tags[i], end[e]);
+                dns_dnssec_keymeta_parse(t, strlen(t), &m);
+                CHECK(m.has_succ && m.succ == tags[i] && !m.has_pred);
+                snprintf(t, sizeof(t), "Predecessor:%s%u%s", sep[s], tags[i], end[e]);
+                dns_dnssec_keymeta_parse(t, strlen(t), &m);
+                CHECK(m.has_pred && m.pred == tags[i] && !m.has_succ);
+            }
+        }
+    }
+    static const struct { const char *text; bool has; unsigned v; } more[] = {
+        { "  successor: 7\n", true, 7 }, { "; Successor: 7\n", true, 7 }, { "Successor: 007\n", true, 7 }, { "Successor:7\n", true, 7 }, { "Successor: 7\nSuccessor: 8\n", true, 7 },
+        { "Successor: 65536\n", false, 0 }, { "Successor: 4294967295\n", false, 0 }, { "Successor: 99999999999999999999\n", false, 0 }, { "Successor:\n", false, 0 }, { "Successor:   \n", false, 0 },
+        { "Successor: abc\n", false, 0 }, { "Successor: 7x\n", false, 0 }, { "Successor: -1\n", false, 0 }, { "Successor: +7\n", false, 0 }, { "Successor: 0x10\n", false, 0 }, { "Successor", false, 0 },
+    };
+    for (size_t i = 0; i < sizeof(more) / sizeof(more[0]); i++) {
+        dns_dnssec_keymeta_t m;
+        dns_dnssec_keymeta_parse(more[i].text, strlen(more[i].text), &m);
+        CHECK(m.has_succ == more[i].has && (!m.has_succ || m.succ == more[i].v));
+    }
+    /* the text ends at its length, not at a NUL: nothing behind it is read */
+    dns_dnssec_keymeta_t m;
+    dns_dnssec_keymeta_parse("Successor: 12345", 12, &m);
+    CHECK(m.has_succ && m.succ == 1);
+    dns_dnssec_keymeta_parse("Private-key-format: v1.3", 23, &m);
+    CHECK(m.major == 0 || (m.major == 1 && m.minor != 3));
+}
+
 /* the timing metadata of key files and the rules of BIND 9.20 (dst_api.c dst_key_is_*(), dnssec.c dns_dnssec_keyactive(), dns_dnssec_get_hints(), syncpublish(), syncdelete()) */
 static void test_keymeta(void) {
     printf("[TEST] timing metadata of a key file...\n");
@@ -851,6 +888,7 @@ int main(void) {
     test_primitives_negative();
     test_nsec3();
     test_keymeta();
+    test_keymeta_numbers();
     test_keymeta_merge();
     printf("=== PASSED ===\n");
     return 0;

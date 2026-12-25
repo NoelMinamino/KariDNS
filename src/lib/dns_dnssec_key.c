@@ -1057,6 +1057,7 @@ static bool meta_time(const char *v, uint32_t *out) {
     return true;
 }
 
+#define META_KW(kw) (ll >= sizeof(kw) - 1 && strncasecmp(q, kw, sizeof(kw) - 1) == 0)    /* the line at q begins with the keyword */
 void dns_dnssec_keymeta_parse(const char *text, size_t len, dns_dnssec_keymeta_t *m) {
     memset(m, 0, sizeof(*m));
     static const struct { const char *name; size_t has_off, val_off; } f[] = {
@@ -1076,23 +1077,27 @@ void dns_dnssec_keymeta_parse(const char *text, size_t len, dns_dnssec_keymeta_t
         p += ll + (eol ? 1 : 0);
         if (ll > 0 && *q == ';') { q++; ll--; }                                    /* a .key file has them as comments */
         while (ll > 0 && (*q == ' ' || *q == '\t')) { q++; ll--; }
-        if (ll > 22 && strncasecmp(q, "Private-key-format:", 19) == 0) {
-            int ma, mi;
-            if (m->major == 0 && sscanf(q + 19, " v%d.%d", &ma, &mi) == 2) { m->major = ma; m->minor = mi; }
-            continue;
-        }
-        if (ll > 12 && (strncasecmp(q, "Predecessor:", 12) == 0 || strncasecmp(q, "Successor:", 10) == 0)) {         /* a number */
-            bool pre = (q[0] | 0x20) == 'p';
-            size_t nl = pre ? 12 : 10;
-            char vbuf[24], *e;
-            size_t vl = ll - nl < sizeof(vbuf) - 1 ? ll - nl : sizeof(vbuf) - 1;
+        /* each keyword is as long as it is: a length in figures left "Successor: 7" unread (a key tag of one digit) */
+        if (META_KW("Private-key-format:")) {
+            char vbuf[24];
+            size_t nl = sizeof("Private-key-format:") - 1, vl = ll - nl < sizeof(vbuf) - 1 ? ll - nl : sizeof(vbuf) - 1;
             memcpy(vbuf, q + nl, vl);
             vbuf[vl] = '\0';
-            unsigned long v = strtoul(vbuf, &e, 10);
-            while (*e == ' ' || *e == '\t' || *e == '\r') e++;
-            if (e != vbuf && *e == '\0' && v <= 65535) {
-                if (pre && !m->has_pred) { m->has_pred = true; m->pred = (uint32_t)v; }
-                if (!pre && !m->has_succ) { m->has_succ = true; m->succ = (uint32_t)v; }
+            int ma, mi;
+            if (m->major == 0 && sscanf(vbuf, " v%d.%d", &ma, &mi) == 2) { m->major = ma; m->minor = mi; }
+            continue;
+        }
+        bool pre = META_KW("Predecessor:");
+        if (pre || META_KW("Successor:")) {                                         /* a number */
+            /* as BIND reads it: blanks, decimal digits (no sign), and what follows a blank is not looked at.  A number above 65535 is no key tag */
+            size_t i = pre ? sizeof("Predecessor:") - 1 : sizeof("Successor:") - 1;
+            while (i < ll && (q[i] == ' ' || q[i] == '\t')) i++;
+            size_t d = i;
+            uint32_t v = 0;
+            while (i < ll && q[i] >= '0' && q[i] <= '9' && v <= 65535) v = v * 10 + (uint32_t)(q[i++] - '0');
+            if (i > d && v <= 65535 && (i == ll || q[i] == ' ' || q[i] == '\t' || q[i] == '\r')) {
+                if (pre && !m->has_pred) { m->has_pred = true; m->pred = v; }
+                if (!pre && !m->has_succ) { m->has_succ = true; m->succ = v; }
             }
             continue;
         }
@@ -1110,6 +1115,7 @@ void dns_dnssec_keymeta_parse(const char *text, size_t len, dns_dnssec_keymeta_t
         }
     }
 }
+#undef META_KW
 
 void dns_dnssec_keymeta_hints(const dns_dnssec_keymeta_t *m, uint32_t now, dns_dnssec_hints_t *h) {
     memset(h, 0, sizeof(*h));

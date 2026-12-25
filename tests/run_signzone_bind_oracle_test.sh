@@ -637,6 +637,17 @@ esac
     dnssec-settime -K kd -A -1h -P -1h $ps >/dev/null 2>&1
     [ -s inp ] && smart_cmp s12_pred inp ""
     mv kd kdp; mv kd.keep2 kd
+    # the same with a successor whose key tag has one digit ("Successor: 7" in the predecessor's file).  Such a tag comes once in some thousand keys, so the two keys
+    # are files of the test (tests/signzone/onedigit/: test keys, nothing else signs with them); their dates are set here
+    mkdir kd1; cp "$HERE"/signzone/onedigit/K* kd1/ && chmod 600 kd1/*.private || exit 3
+    pz1=Kexample.com.+013+05747; ps1=Kexample.com.+013+00007
+    dnssec-settime -K kd1 -P now -A now -I +30d -D +40d $pz1 >/dev/null 2>&1 || exit 3
+    dnssec-keygen -q -a $ALG -f KSK -K kd1 -P now -A now $ZONE >/dev/null 2>&1 || exit 3
+    mv kd kd.keep3; mv kd1 kd
+    smart_cmp s13_pre in0 "" && cp s13_pre.b inp1 || cp /dev/null inp1
+    dnssec-settime -K kd -P -1h -A -1h $ps1 >/dev/null 2>&1 || exit 3
+    [ -s inp1 ] && smart_cmp s13_pred_tag7 inp1 ""
+    mv kd kd1; mv kd.keep3 kd
     # bad -G
     for g in "cds:gost" "cds:foo" "cds" "cdns" "cdnskey,,cds:sha-256"; do
         dnssec-signzone -S -G "$g" -K kd -o $ZONE -f bg.b in0 >/dev/null 2>&1; brc=$?
