@@ -15,7 +15,8 @@
 # 3. SQLite3: --check, --create-admin, the service under systemd (the user, no capability, what it can write), a login over HTTP, a zone made through
 #    the API, reload, a UNIX socket, a second start after a crash;
 # 4. PostgreSQL over TCP with sslmode=verify-full (as with a database on another host), when postgres is installed: the same with the API and the check role;
-# 5. mode = stateless: the sign-in with the operator file (no server can be asked: karidns-ctrl is not in the packages);
+# 5. mode = stateless: the sign-in with the operator file; when DIR holds the package karidns-ctrl too: apt refuses it where OpenSSL is older than 3.5, elsewhere
+#    it is installed, --check is silent about it, and it passes its self-test and makes its key under the unit of the service;
 # 6. upgrade (the edited configuration stays, a running service is restarted), remove (configuration and state stay), purge (both go; the files the
 #    administrator made in /etc/karidns stay).
 # SKIP, with the reason, for the parts that need a running systemd or postgres; KARIDNS_TEST_REQUIRE=1 makes that a failure.
@@ -301,6 +302,27 @@ if as karidns-webadmin --create-admin op > "$T/op.out" 2>&1; then ok "stateless:
 start_ stateless
 same "stateless: the page of this mode and the sign-in with the operator file" "$(probe operator $PORT "$T/op.out" 2>&1)" "true 200 signed-in"
 same "...the sealing key" "$(stat -c '%U %a' $VAR/seal.key)" "$U 600"
+CTRL=$(ls "$DIR"/karidns-ctrl_*_"$ARCH".deb 2> /dev/null | head -1)
+if [ -n "$CTRL" ]; then
+    has "karidns-webadmin suggests karidns-ctrl" "$(dpkg-deb -f "$WEB" Suggests)" '(^|, )karidns-ctrl(,|$)'
+    if ! dpkg --compare-versions "$(dpkg-query -W -f '${Version}' libssl3t64)" ge 3.5; then
+        if apti "$CTRL" > "$T/apt.out" 2>&1; then bad "apt-get installs karidns-ctrl without OpenSSL 3.5"; else has "apt-get refuses karidns-ctrl without OpenSSL 3.5" "$(cat "$T/apt.out")" 'libssl3t64 \(>= 3\.5\)'; fi
+    elif apti "$CTRL" > "$T/apt.out" 2>&1; then
+        ok "apt-get install karidns-ctrl"
+        same "...and --check has no warning about it" "$(as karidns-webadmin --check 2>&1 | grep -c 'warning: karidns-ctrl ')" 0
+        if [ $SD = yes ]; then
+            stop_ stateless
+            mkdir -p $DROPIN
+            printf '[Service]\nExecStartPre=/usr/bin/karidns-ctrl --self-test\nExecStartPre=/usr/bin/karidns-ctrl keygen --name web1 --state-dir %s/ctrl\n' $VAR > $DROPIN/ctrl.conf
+            systemctl daemon-reload
+            start_ "stateless, with karidns-ctrl run under the unit"
+            same "...where it has made its key" "$(stat -c '%U %a' $VAR/ctrl/client.key)" "$U 600"
+            rm $DROPIN/ctrl.conf; systemctl daemon-reload
+        fi
+    else
+        bad "apt-get install karidns-ctrl" "$(tail -15 "$T/apt.out")"
+    fi
+fi
 
 echo "-- upgrade, remove, purge"
 echo '# edited by the administrator' >> $CONF

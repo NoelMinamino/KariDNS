@@ -18,6 +18,7 @@ Report problems with a package as an issue at <https://github.com/NoelMinamino/K
 | **Linux (RPM)** RHEL 9 / Rocky / AlmaLinux / Fedora (aarch64) | `dag-?.?.?-1.el9.aarch64.rpm` | as the x86_64 rpm | `dnf install` / `rpm -ivh` |
 | **Linux (DEB)** Ubuntu / Debian (arm64) | `dag_?.?.?_arm64.deb` | as the amd64 deb | `apt-get install ./dag_...deb` |
 | **Debian 13, Ubuntu 24.04 and 26.04, the WebAdmin** (amd64, arm64; from 0.8) | `karidns-tools_?.?.?_amd64.deb`, `karidns-webadmin_?.?.?_amd64.deb`, and `..._arm64.deb` | `karidns-zone`, `karicheck`, the SQL files; the WebAdmin service with its systemd unit; manual pages ([§3.4](#34-the-webadmin-on-debian-and-ubuntu)) | `apt-get install` |
+| **Debian 13, Ubuntu 26.04, remote control** (amd64, arm64; from 0.8) | `karidns-ctrl_?.?.?_amd64.deb`, `karidns-ctrl_?.?.?_arm64.deb` | `karidns-ctrl` (the client commands) and its manual page ([§3.5](#35-the-client-of-the-remote-control-channel-on-debian-and-ubuntu)) | `apt-get install` |
 | **Linux (Generic)** aarch64 | `dag-?.?.?-linux-aarch64.tar.gz` | as the x86_64 tarball | Extract & copy to `/usr/local/bin` |
 | **Linux (Generic)** x86_64 | `dag-?.?.?-linux-x86_64.tar.gz` | `dag`, `dnsqps`, `dnsherd` (standalone binaries), `dag.1`, `dnsqps.1`, `dnsherd.1` | Extract & copy to `/usr/local/bin` |
 | **macOS** Apple Silicon (arm64) | `dag-?.?.?-macos-arm64.dmg`, `dag-?.?.?-macos-arm64.tar.gz` | `dag`, `dnsqps`, `dnsherd` (arm64 binaries), `dag.1`, `dnsqps.1`, `dnsherd.1` | Mount DMG / extract tarball |
@@ -194,7 +195,7 @@ So with files: `pkg add` the 0.7 database package first, then the signer (and th
 - **OpenSSL 3.5 or later.** On FreeBSD 15 the program uses the one of the base system. FreeBSD 14 has 3.0 there: the package for 14 depends on the port `security/openssl` (3.5), and only `karidns-ctrl` uses it; the server stays with the base system.
 - To build it: `packaging/freebsd/build_ctrl_pkg.sh`, on FreeBSD 14 with `--openssl /usr/local`.
 
-**Linux.** The client commands build and run on Linux (`make karidns-ctrl`), but no package is made for it in this version. They need OpenSSL 3.5 as well: Debian 13 and Ubuntu 26.04 have it, Ubuntu 24.04 has 3.0. There, build an OpenSSL 3.5 of your own and `make CTRL_OPENSSL=PREFIX karidns-ctrl`.
+**Linux.** The client has packages for Debian 13 and Ubuntu 26.04: [§3.5](#35-the-client-of-the-remote-control-channel-on-debian-and-ubuntu).
 
 ## 3. Linux Installation (`dag`)
 
@@ -250,9 +251,28 @@ sudo -u karidns-webadmin karidns-webadmin --check
 sudo systemctl enable --now karidns-webadmin
 ```
 
-The installation makes the user `karidns-webadmin` and `/var/lib/karidns-webadmin` (0700) and neither enables nor starts the service. An upgrade keeps your configuration and restarts the service only when it runs. `apt-get remove` keeps the configuration and `/var/lib/karidns-webadmin`; `apt-get purge` deletes both, the keys and SQLite3 databases in that directory with it, and leaves the user and the files you made in `/etc/karidns`. `karicheck db` does not work here (it needs `karidns-dbloader`). The multi-server mode (`mode = stateless`) needs `karidns-ctrl` to ask the servers, which is not in these packages.
+The installation makes the user `karidns-webadmin` and `/var/lib/karidns-webadmin` (0700) and neither enables nor starts the service. An upgrade keeps your configuration and restarts the service only when it runs. `apt-get remove` keeps the configuration and `/var/lib/karidns-webadmin`; `apt-get purge` deletes both, the keys and SQLite3 databases in that directory with it, and leaves the user and the files you made in `/etc/karidns`. `karicheck db` does not work here (it needs `karidns-dbloader`). To manage several servers without a database (`mode = stateless`) the service runs `karidns-ctrl`, a package of its own for Debian 13 and Ubuntu 26.04 ([§3.5](#35-the-client-of-the-remote-control-channel-on-debian-and-ubuntu)); **on Ubuntu 24.04 this mode cannot ask a server, because it needs OpenSSL 3.5.**
 
 `packaging/linux/build_webadmin_deb.sh [--no-build] [version] [output_dir]` builds both on Ubuntu 24.04, as an ordinary user. The libraries they are linked with are those of 24.04; the release build installs and uses the same files on Ubuntu 26.04 and Debian 13 too. Other releases of Ubuntu and Debian are not tested.
+
+### 3.5 The client of the remote control channel on Debian and Ubuntu
+
+`karidns-ctrl` (from 0.8, amd64 and arm64) holds `/usr/bin/karidns-ctrl` with the client commands (`enroll`, `call`, `keygen`, `rotate`, `reset-clock`) and the manual page [karidns-ctrl(8)](karidns-ctrl.md). It is for a host that controls KariDNS servers: a script, or a WebAdmin with `mode = stateless`. The part for a server is in the FreeBSD package of the same name ([§2.9](#29-the-remote-control-package)).
+
+| System | OpenSSL | |
+|---|---|---|
+| Debian 13, Ubuntu 26.04 | 3.5 | supported |
+| Ubuntu 24.04 | 3.0, without ML-KEM and ML-DSA | `apt-get` refuses the package (`libssl3t64 (>= 3.5)`) |
+
+```sh
+curl -fLO https://github.com/NoelMinamino/KariDNS/releases/download/v?.?.?/karidns-ctrl_?.?.?_amd64.deb          # _arm64.deb on arm64
+sudo apt-get install ./karidns-ctrl_?.?.?_amd64.deb
+karidns-ctrl --self-test
+```
+
+It depends on `libc6` and `libssl3t64` only, makes no user and starts nothing. The keys are in the home directory of the user who runs it (`~/.karidns-ctrl`); removing the package leaves them.
+
+`packaging/linux/build_ctrl_deb.sh [--no-build] [version] [output_dir]` builds it on Ubuntu 24.04, as an ordinary user. On another Linux build the program from source (`make karidns-ctrl`; with an OpenSSL 3.5 of your own: `make CTRL_OPENSSL=PREFIX karidns-ctrl`).
 
 ---
 

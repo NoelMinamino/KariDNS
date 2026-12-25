@@ -306,7 +306,7 @@ Put both files in `/var/lib/karidns-webadmin/`: it is the one place the service 
 
 ### Several servers without a database, on Debian and Ubuntu
 
-`mode = stateless` works as far as it does on FreeBSD: signing in and keeping the sealed lists. The program that asks the servers, `karidns-ctrl`, is not in these packages (it needs OpenSSL 3.5, which Ubuntu 24.04, where they are built, does not have).
+`mode = stateless` works as it does on FreeBSD. The program that asks the servers is in a package of its own, `karidns-ctrl` (docs/distribution.md, 3.5), for Debian 13 and Ubuntu 26.04: `sudo apt-get install ./karidns-ctrl_0.8.0_amd64.deb`. **On Ubuntu 24.04 several servers cannot be managed: that needs OpenSSL 3.5, and this system has 3.0.** Signing in and keeping the sealed lists work there all the same.
 
 ### The unit
 

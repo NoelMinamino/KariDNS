@@ -347,7 +347,8 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
-  # karidns-tools and karidns-webadmin (docs/distribution.md 3.4): built on Ubuntu 24.04 (the libraries of the package are its), amd64 and arm64 each on a native
+  # karidns-tools, karidns-webadmin (docs/distribution.md 3.4) and karidns-ctrl (3.5; it needs OpenSSL 3.5: used in test-webadmin-linux, refused here):
+  # built on Ubuntu 24.04 (the libraries of the package are its), amd64 and arm64 each on a native
   # runner, then installed, started by systemd and used in a fresh container (tests/run_webadmin_deb_test.sh); the other systems: test-webadmin-linux
   build-and-test-webadmin-linux:
     name: Build & Test WebAdmin Packages (DEB, Ubuntu 24.04) ${{ matrix.arch }}
@@ -380,10 +381,15 @@ jobs:
           JOBS=$(nproc) sh packaging/linux/build_webadmin_deb.sh "$TAG_VER" ./dist
           test -f "dist/karidns-tools_${TAG_VER}_${{ matrix.arch }}.deb"
           test -f "dist/karidns-webadmin_${TAG_VER}_${{ matrix.arch }}.deb"
+          JOBS=$(nproc) sh packaging/linux/build_ctrl_deb.sh "$TAG_VER" ./dist
+          test -f "dist/karidns-ctrl_${TAG_VER}_${{ matrix.arch }}.deb"
           sh tests/run_linux_pkg_owner_test.sh dist/*.deb
 
       - name: Install, start, log in, upgrade, remove and purge in a fresh Ubuntu container with systemd
         run: KARIDNS_TEST_REQUIRE=1 sh tests/run_webadmin_deb_container.sh ./dist
+
+      - name: Ubuntu 24.04 refuses karidns-ctrl (OpenSSL 3.0)
+        run: sh tests/run_ctrl_deb_container.sh ./dist ubuntu:24.04
 
       - name: Upload the WebAdmin Packages
         uses: actions/upload-artifact@v7
@@ -426,6 +432,9 @@ jobs:
 
       - name: Install and use the packages in a fresh container with systemd
         run: KARIDNS_TEST_REQUIRE=1 KARIDNS_DEB_IMAGE=${{ matrix.image }} KARIDNS_DEB_DAG=./dist-dag sh tests/run_webadmin_deb_container.sh ./dist
+
+      - name: karidns-ctrl in a fresh container
+        run: sh tests/run_ctrl_deb_container.sh ./dist ${{ matrix.image }}
 
   build-and-test-macos:
     name: Build & Test macOS (${{ matrix.os }}) Package (DMG, tar.gz)

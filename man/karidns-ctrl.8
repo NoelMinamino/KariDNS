@@ -29,7 +29,9 @@ told is encrypted.
 .PP
 It needs OpenSSL 3.5 or later at run time, because older ones have no ML-KEM and
 ML-DSA. \fBkaridns\-ctrl \-\-self\-test\fR says whether the OpenSSL of this host
-can do it. There is no fallback to other algorithms.
+can do it. There is no fallback to other algorithms. There are packages for
+FreeBSD 14 and 15, and, with the client commands only, for Debian 13 and Ubuntu
+26.04 (distribution.md 2.9 and 3.5).
 .PP
 \fBWhat this version can do.\fR The channel itself: enrollment, rights,
 rotation, revocation, \fBhello\fR and \fBresult\fR. The operations that need the
@@ -101,8 +103,6 @@ come first. \fBno state\fR needs a rule for the answers when the ruleset blocks
 what goes out: \fBpass out quick on em0 proto udp from 192.0.2.1 port 954 to
 198.51.100.0/24 no state\fR.
 .PP
-While no process has the port open the kernel would say so with an ICMP
-message. The manager keeps the port bound for as long as it runs, also when
 \fBA flood of the port.\fR DNS and the local \fBkarictl\fR do not suffer from
 it: \fBkaridns\-ctrl\fR reads at most about 20,000 useless datagrams a second
 and then pauses, with a warning in the log (\fBctrl.flood\fR). The peers do
@@ -119,6 +119,8 @@ them through, because it goes by addresses. The other peers are not
 affected. Such an attacker is on the path between the two hosts: a tunnel
 (\fBwg(4)\fR) or another path takes the peer out of its sight.
 .PP
+While no process has the port open the kernel would say so with an ICMP
+message. The manager keeps the port bound for as long as it runs, also when
 \fBkaridns\-ctrl\fR ends. Before the server starts and after it ends anybody can
 see that the port is closed.
 .SH ENROLLMENT

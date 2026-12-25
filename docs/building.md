@@ -113,6 +113,8 @@ Every target has an `uninstall-...` twin; `make uninstall` is the twin of `make 
 
 **`karidns-ctrl` needs OpenSSL 3.5 or later at run time.** With an older one it builds (OpenSSL 3.0 is enough for that), and `karidns-ctrl --self-test` and every command say what is missing. FreeBSD 15.1 has 3.5 in the base system. Elsewhere name the prefix of another OpenSSL: `make CTRL_OPENSSL=/usr/local karidns-ctrl`. Only `karidns-ctrl` uses it then; the server stays with the one of the system. `serve` and `karidns-ctrl-tx` are for FreeBSD; the client commands also build on Linux.
 
+`packaging/linux/build_ctrl_deb.sh [--no-build] [version] [output_dir]` (0.8) builds the Debian package `karidns-ctrl` with the client commands, for Debian 13 and Ubuntu 26.04 (docs/distribution.md 3.5). It is built on Ubuntu 24.04, which cannot run it.
+
 `packaging/linux/build_webadmin_deb.sh [--no-build] [version] [output_dir]` (0.8) builds the two Debian packages of a WebAdmin host (built on Ubuntu 24.04; also for Ubuntu 26.04 and Debian 13), `karidns-tools` and `karidns-webadmin` (docs/distribution.md 3.4). `karidns-zone` and `karicheck` build on Linux with gcc and clang (`./configure --prefix=/usr --sysconfdir=/etc --with-db-drivers="sqlite3 postgresql"`, `libsqlite3-dev`, `libpq-dev`, `libidn2-dev`); `karidns`, `karidns-dbloader` and `karictl` do not. `tests/run_ci_tools_linux.sh` builds them with both compilers and runs their tests.
 
 A package build (for example `packaging/freebsd/build_pkg.sh`) runs `./configure --march=none ...` instead of `MARCH_FLAGS=` on the `make` line.

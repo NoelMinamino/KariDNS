@@ -32,7 +32,7 @@ karidns-ctrl --self-test | --version | --help
 
 A host that may control a server is a **peer** of it. Root on the server lets each peer in once (*enrollment*), with rights of its own, and can throw it out at any time. The keys are post-quantum: ML-DSA-87 signatures, and a key exchange that is ML-KEM-1024 and P-384 together. The protocol, KDCTL/1, is described in [kdctl1-spec.md](kdctl1-spec.md). **The port answers nobody else**: a datagram that does not come from a peer gets no answer, not even an error, and what a peer is told is encrypted.
 
-It needs OpenSSL 3.5 or later at run time, because older ones have no ML-KEM and ML-DSA. `karidns-ctrl --self-test` says whether the OpenSSL of this host can do it. There is no fallback to other algorithms.
+It needs OpenSSL 3.5 or later at run time, because older ones have no ML-KEM and ML-DSA. `karidns-ctrl --self-test` says whether the OpenSSL of this host can do it. There is no fallback to other algorithms. There are packages for FreeBSD 14 and 15, and, with the client commands only, for Debian 13 and Ubuntu 26.04 ([distribution.md](distribution.md) 2.9 and 3.5).
 
 **What this version can do.** The channel itself: enrollment, rights, rotation, revocation, `hello` and `result`. The operations that need the DNS process (`status`, `reload-zone` and the others below) are accepted, checked against the rights, and answered with `backend-down`, because this version of the server does not connect the two processes yet.
 
