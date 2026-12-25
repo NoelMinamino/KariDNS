@@ -1521,6 +1521,8 @@ static const char *split_out_path(const char *path, char **dir) {
 
 /* The key directory (-K): the private key of a DNSKEY of the zone is K<zone>+aaa+ttttt.private there (BIND dnssec-signzone without keys on the command line).  The directory was opened
  * before the sandbox; here the file is opened below it. */
+static const char *g_keyload_error;      /* BIND's words, when a private key of the zone's DNSKEYs is in a file BIND would refuse */
+
 static bool try_key_file(unsigned alg, unsigned tag, const uint8_t *rd, size_t rl, unsigned flags, dns_dnssec_key_t *k, dns_dnssec_keymeta_t *meta, int *open_errno) {
     char name[600];
     snprintf(name, sizeof(name), "K%s+%03u+%05u.private", g_keyzone, alg, tag);
@@ -1534,6 +1536,11 @@ static bool try_key_file(unsigned alg, unsigned tag, const uint8_t *rd, size_t r
     char err[SZ_ERR];
     bool ok = dns_dnssec_key_parse(text, tl, &bind_file, k, err, sizeof(err)) == 0;
     dns_dnssec_keymeta_parse(text, tl, meta);
+    static char refused[SZ_ERR];
+    if (!ok && !dns_dnssec_keyfile_check(text, tl, refused, sizeof(refused))) {
+        const char *why = strrchr(refused, ':');          /* "line N (\"Name:\"): why" */
+        g_keyload_error = why ? why + 2 : refused;
+    }
     OPENSSL_cleanse(text, tl);
     free(text);
     if (!ok) { warnf("%s: %s", name, err); return false; }
@@ -1734,6 +1741,10 @@ static void parse_sync_records(const char *s, bool *cdnskey, unsigned *digests) 
 /* a private key into g_keys; false with the reason in eout ("<what>: <why>") */
 static bool add_private_key(const char *text, size_t tl, unsigned flags, bool active, bool published, bool file, const char *what, char *eout, size_t ecap) {
     if (g_nkeys >= ZS_MAX_KEYS) { snprintf(eout, ecap, "more than %d keys", ZS_MAX_KEYS); return false; }
+    if (!file) {                                          /* a database's text is read as it is; what BIND would refuse in a .private file is said */
+        char why[SZ_ERR];
+        if (!dns_dnssec_keyfile_check(text, tl, why, sizeof(why))) warnf("zone %s: %s: %s", g_keyzone ? g_keyzone : "?", what, why);
+    }
     dns_dnssec_keymeta_t meta;
     dns_dnssec_keymeta_parse(text, tl, &meta);
     char err[SZ_ERR];
@@ -2544,7 +2555,7 @@ static int cmd_sign(int argc, char **argv) {
     p.nrepo = g_nrepo;
     p.sync_cdnskey = sync_cdnskey;
     p.sync_digests = sync_digests;
-    if (g_kdfd >= 0) { p.keyload = keyload_dir; p.keyfind = keyfind_dir; }
+    if (g_kdfd >= 0) { p.keyload = keyload_dir; p.keyload_error = &g_keyload_error; p.keyfind = keyfind_dir; }
     p.remove_orphans = opt_R;
     p.remove_inactive = opt_Q;
     p.dnskey_ttl_set = have_keyttl;

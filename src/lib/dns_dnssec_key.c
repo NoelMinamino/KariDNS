@@ -360,23 +360,58 @@ static bool parse_algorithm_line(const kline_t *l, uint8_t *alg) {
     return true;
 }
 
-/* DNSSEC_KEY_BIND_FILE, what dnssec-settime and dnssec-signzone 9.20 answer with "private key is invalid": "Name:value", "Name:", and a second line of a field of the key */
-static bool bind_file_lines(const char *text, size_t len, const kline_t *lines, size_t n, char *err, size_t errlen) {
-    static const char *const once[] = { "Private-key-format", "Algorithm", "PrivateKey", "Modulus", "PublicExponent", "PrivateExponent", "Prime1", "Prime2", "Exponent1", "Exponent2", "Coefficient" };
+/* the lines of a .private file that BIND 9.20 knows and we read: a field of the key, a date, a number */
+enum { KW_KEY, KW_DATE, KW_NUMBER };
+static const struct { const char *name; int kind; } bind_words[] = {
+    { "Private-key-format", KW_KEY }, { "Algorithm", KW_KEY }, { "PrivateKey", KW_KEY }, { "Modulus", KW_KEY }, { "PublicExponent", KW_KEY }, { "PrivateExponent", KW_KEY },
+    { "Prime1", KW_KEY }, { "Prime2", KW_KEY }, { "Exponent1", KW_KEY }, { "Exponent2", KW_KEY }, { "Coefficient", KW_KEY },
+    { "Created", KW_DATE }, { "Publish", KW_DATE }, { "Activate", KW_DATE }, { "Revoke", KW_DATE }, { "Inactive", KW_DATE }, { "Delete", KW_DATE },
+    { "DSPublish", KW_DATE }, { "SyncPublish", KW_DATE }, { "SyncDelete", KW_DATE }, { "DSDelete", KW_DATE },
+    { "Predecessor", KW_NUMBER }, { "Successor", KW_NUMBER },
+};
+
+/* the value of a date or number line as BIND reads it (the first word; what follows a blank is not looked at): NULL, or BIND's words for what is wrong */
+static const char *bind_value_error(int kind, const char *v, size_t vlen) {
+    size_t n = 0;
+    while (n < vlen && v[n] != ' ' && v[n] != '\t' && v[n] != '\r') n++;
+    uint64_t num = 0;
     for (size_t i = 0; i < n; i++) {
-        size_t after = (size_t)(lines[i].name - text) + lines[i].nlen + 1;          /* behind the colon */
-        if (after >= len || (text[after] != ' ' && text[after] != '\t') || lines[i].vlen == 0) {
-            set_err(err, errlen, "the private key is invalid: \"%.*s:\" needs a blank and a value behind it", (int)lines[i].nlen, lines[i].name);
+        if (v[i] < '0' || v[i] > '9') return kind == KW_DATE ? "syntax error" : "private key is invalid";
+        if (kind == KW_NUMBER && (num = num * 10 + (uint64_t)(v[i] - '0')) > UINT32_MAX) return "out of range";
+    }
+    if (kind == KW_NUMBER) return n ? NULL : "private key is invalid";
+    if (n != 14) return "syntax error";                                     /* YYYYMMDDHHMMSS */
+    #define D2(o) ((v[o] - '0') * 10 + (v[o + 1] - '0'))
+    const int y = D2(0) * 100 + D2(2), mo = D2(4), d = D2(6), hh = D2(8), mi = D2(10), ss = D2(12);
+    #undef D2
+    static const int mdays[12] = { 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    if (mo < 1 || mo > 12 || d < 1 || d > mdays[mo - 1] || (mo == 2 && d == 29 && !((y % 4 == 0 && y % 100 != 0) || y % 400 == 0)) || hh > 23 || mi > 59 || ss > 60) return "out of range";
+    return NULL;
+}
+
+/* A line that BIND 9.20 does not know is not looked at here (a newer BIND may write one): BIND refuses the file for it.  Text that is not "Name: value" lines is left to dns_dnssec_key_parse(). */
+bool dns_dnssec_keyfile_check(const char *text, size_t len, char *err, size_t errlen) {
+    if (err && errlen) err[0] = '\0';
+    kline_t lines[KEY_LINES_MAX];
+    size_t n = 0;
+    if (!text || len > DNSSEC_KEY_TEXT_MAX || memchr(text, 0, len) || !scan_lines(text, len, lines, &n)) return true;
+    unsigned seen = 0, number = 1;
+    const char *at = text;
+    for (size_t i = 0; i < n; i++) {
+        for (; at < lines[i].name; at++) number += *at == '\n';
+        size_t w = 0;
+        while (w < sizeof(bind_words) / sizeof(bind_words[0]) && (lines[i].nlen != strlen(bind_words[w].name) || strncasecmp(lines[i].name, bind_words[w].name, lines[i].nlen) != 0)) w++;
+        if (w == sizeof(bind_words) / sizeof(bind_words[0])) continue;
+        const size_t after = (size_t)(lines[i].name - text) + lines[i].nlen + 1;          /* behind the colon */
+        const char *why = NULL;
+        if (after >= len || (text[after] != ' ' && text[after] != '\t') || lines[i].vlen == 0) why = "private key is invalid";
+        else if (bind_words[w].kind != KW_KEY) why = bind_value_error(bind_words[w].kind, lines[i].val, lines[i].vlen);
+        else if (seen & (1u << w)) why = "private key is invalid";                        /* a field of the key twice (the dates and numbers may be: the later one counts) */
+        if (why) {                                                                          /* (the keyword, not the value: it can be the key) */
+            set_err(err, errlen, "line %u (\"%s:\"): %s", number, bind_words[w].name, why);
             return false;
         }
-        for (size_t o = 0; o < sizeof(once) / sizeof(once[0]); o++) {
-            if (lines[i].nlen != strlen(once[o]) || strncasecmp(lines[i].name, once[o], lines[i].nlen) != 0) continue;
-            for (size_t j = 0; j < i; j++)
-                if (lines[j].nlen == lines[i].nlen && strncasecmp(lines[j].name, once[o], lines[i].nlen) == 0) {
-                    set_err(err, errlen, "the private key is invalid: \"%s:\" is given twice", once[o]);
-                    return false;
-                }
-        }
+        if (bind_words[w].kind == KW_KEY) seen |= 1u << w;
     }
     return true;
 }
@@ -410,7 +445,7 @@ int dns_dnssec_key_parse(const char *text, size_t len, const dns_dnssec_key_opts
         set_err(err, errlen, "the key content is not in the private key file format (\"Key: value\" lines)");
         return -1;
     }
-    if ((flags & DNSSEC_KEY_BIND_FILE) && !bind_file_lines(text, len, lines, nl, err, errlen)) return -1;
+    if ((flags & DNSSEC_KEY_BIND_FILE) && !dns_dnssec_keyfile_check(text, len, err, errlen)) return -1;
     const kline_t *fmt = find_line(lines, nl, "Private-key-format");
     if (!fmt || !((fmt->vlen == 4) && (memcmp(fmt->val, "v1.2", 4) == 0 || memcmp(fmt->val, "v1.3", 4) == 0))) {
         set_err(err, errlen, "the key content has no \"Private-key-format: v1.2\" or \"v1.3\" line");

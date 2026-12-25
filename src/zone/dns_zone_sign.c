@@ -1404,6 +1404,7 @@ static bool zone_keys(zs_ctx_t *c, bool load) {
             continue;
         }
         if (c->p->keyload(c->p->keyload_ud, rd[3], tag, rd, rl, &c->own[c->nown])) c->nown++;
+        if (c->p->keyload_error && *c->p->keyload_error) { emsg(c->err, c->errlen, "failed to load the zone keys: %s", *c->p->keyload_error); ok = false; }
     }
     free(o);
     return ok;

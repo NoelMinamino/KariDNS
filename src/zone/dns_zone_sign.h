@@ -90,6 +90,7 @@ typedef struct {
     const char *key_error;
     zs_keyload_t keyload;
     void *keyload_ud;
+    const char *const *keyload_error;   /* set by keyload when the private key of a zone key is there and BIND would refuse its file: the run fails ("failed to load the zone keys: <this>"), as BIND's loadzonekeys() */
     zs_keyfind_t keyfind;
     void *keyfind_ud;
     bool remove_orphans;       /* -R: the signatures of a key that is not in the zone (not published) are removed; else they are kept while they are valid (BIND) */

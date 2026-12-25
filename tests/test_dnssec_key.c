@@ -752,7 +752,10 @@ static void test_bind_file_lines(void) {
     dns_dnssec_key_free(&k);
     static const struct { const char *more; bool file_ok; } add[] = {
         { "", true }, { "Publish: 20260101000000\nPublish: 20260102000000\n", true }, { "Successor: 7\nSuccessor: 8\n", true }, { "Successor:\t7\r\n", true },
-        { "Successor:7\n", false }, { "Predecessor:7\n", false }, { "Publish:20260101000000\n", false }, { "SyncDelete:20260101000000\n", false }, { "Successor:\n", false },
+        { "Successor:7\n", false }, { "Predecessor:7\n", false }, { "Successor: abc\n", false }, { "Successor: 7x\n", false }, { "Successor: 0x7\n", false }, { "Predecessor: -1\n", false },
+        { "Successor: 99999999999\n", false }, { "Successor: 4294967295\n", true }, { "Successor: 7 8\n", true }, { "Activate: 2026\n", false }, { "Activate: 20261301000000\n", false }, { "Inactive: 20260230000000\n", false },
+        { "Delete: never\n", false }, { "Publish: 20260101000000x\n", false }, { "Revoke: 20260101000000 x\n", true }, { "DSPublish: 1\n", false }, { "SyncPublish: 19691231235959\n", true },
+        { "Foo: bar\n", true }, { "Foo:bar\n", true }, { "Publish:20260101000000\n", false }, { "SyncDelete:20260101000000\n", false }, { "Successor:\n", false },
         { "Successor:   \n", false }, { "Successor:", false }, { "Algorithm: 13\n", false }, { "Private-key-format: v1.3\n", false }, { "PrivateKey: AAAA\n", false },
     };
     for (size_t i = 0; i < sizeof(add) / sizeof(add[0]); i++) {
@@ -760,7 +763,7 @@ static void test_bind_file_lines(void) {
         int rc = dns_dnssec_key_parse(t, strlen(t), &file, &k, err, sizeof(err));
         CHECK((rc == 0) == add[i].file_ok);
         if (rc == 0) dns_dnssec_key_free(&k);
-        else CHECK(strstr(err, "the private key is invalid") != NULL);
+        else CHECK(strstr(err, "line ") != NULL && (strstr(err, "private key is invalid") || strstr(err, "syntax error") || strstr(err, "out of range")));
     }
     snprintf(t, sizeof(t), "%sSuccessor:7\n", good);                       /* the text of a database is read as before */
     CHECK(dns_dnssec_key_parse(t, strlen(t), NULL, &k, err, sizeof(err)) == 0);

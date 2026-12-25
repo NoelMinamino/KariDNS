@@ -1,4 +1,4 @@
-.TH KARIDNS\-SIGNZONE 8 "2026-12-23" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-SIGNZONE 8 "2026-12-25" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-signzone.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-signzone \- makes DNSSEC keys, signs a zone (RRSIG, NSEC or NSEC3,
@@ -686,6 +686,14 @@ SHA-1 is not used where BIND allows it: \fBdsfromkey \-1\fR, \fB\-a SHA\-1\fR,
 CDS of the input is taken out. \fBkeygen\fR refuses the RSA/SHA-1 algorithms 5
 and 7 and RSA keys below 2048 bits; \fBkey import\fR takes 1024-bit keys with a
 warning.
+.IP \(bu 2
+A line of a \fB.private\fR file that BIND does not know is ignored (BIND refuses
+the file; a newer BIND may write one). A date before 1970 or after 2106 is
+ignored (BIND takes it modulo 2^32). Otherwise a \fB.private\fR file that BIND
+refuses is refused, with the line: no blank behind a colon, a damaged date or
+number, a field of the key twice; a date or number given twice counts as its
+later one. Key text from \fB\-\-keys\-fd\fR is read as it is, with a warning
+that names the zone and the line.
 .IP \(bu 2
 What has no meaning here is refused with a message: raw zone files, journals
 (\fB\-O raw\fR, \fB\-I raw\fR, \fB\-J\fR), HSMs and FIPS (\fB\-E\fR, \fB\-F\fR),

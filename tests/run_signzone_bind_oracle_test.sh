@@ -654,11 +654,26 @@ esac
     { cat pz1.saved; printf 'Inactive: 20200101000000\n'; } > kd/$pz1.private
     [ -s inp1 ] && smart_cmp s14_twice_date inp1 ""
     # what BIND refuses a private key for: a line without a blank behind the colon, a field of the key twice.  Named: both fail; in the key directory: both leave it out
-    for bad in 'Successor:7' 'Publish:20200101000000' 'Algorithm: 13'; do
+    for bad in 'Successor:7' 'Publish:20200101000000' 'Algorithm: 13' 'Successor: abc' 'Successor: 7x' 'Successor: 0x7' 'Predecessor: -1' 'Successor:' 'Successor: 99999999999' 'Activate: 2026' 'Activate: 20261301000000' 'Inactive: never'; do
         { cat pz1.saved; printf '%s\n' "$bad"; } > kd/$pz1.private
         smart_cmp s15_refused_dir in0 ""
         smart_cmp s15_refused_named in0 "" "$PWD/kd/$pz1"
         [ "$brc" != 0 ] && [ "$orc" != 0 ] || cmpfail "a named key with the line '$bad': BIND exit $brc, ours $orc"
+    done
+    cp pz1.saved kd/$pz1.private
+    # the same without -S: the private keys of the zone's DNSKEYs are looked for in the key directory
+    { cat pz1.saved; printf 'Activate: 2026\n'; } > kd/$pz1.private
+    if [ -s inp1 ]; then
+        dnssec-signzone -K kd -o $ZONE -f nk.b -s $INC -e $EXP inp1 >nk.b.out 2>&1; brc=$?
+        "$SZ" sign -K kd -o $ZONE -f nk.o -s $INC -e $EXP inp1 >nk.o.out 2>&1; orc=$?
+        nc=$((nc + 1)); [ "$brc" = "$orc" ] || cmpfail "a damaged private key of the zone, without -S: BIND exit $brc, ours $orc" nk.b.out nk.o.out
+    fi
+    # and with -S: a damaged private key of a key in the zone's DNSKEY RRset stops the run
+    [ -s inp1 ] && smart_cmp s15_refused_zonekey inp1 ""
+    [ -s inp1 ] && { [ "$brc" != 0 ] && [ "$orc" != 0 ] || cmpfail "a damaged private key of the zone, with -S: BIND exit $brc, ours $orc"; }
+    for good in 'Successor: 7 8' 'Activate: 20200101000000 x'; do
+        { cat pz1.saved; printf '%s\n' "$good"; } > kd/$pz1.private
+        [ -s inp1 ] && smart_cmp s16_taken inp1 ""
     done
     cp pz1.saved kd/$pz1.private
     mv kd kd1; mv kd.keep3 kd

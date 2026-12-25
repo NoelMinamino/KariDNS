@@ -43,7 +43,7 @@
 
 /* dns_dnssec_key_opts_t.flags */
 #define DNSSEC_KEY_SIG0_COMPAT 0x1   /* the legacy-key reading of dag SIG(0): no RSA CRT consistency check, a missing CRT field is fine, no ECDSA scalar range check (the scalar must still have exactly the width of the curve), no RSA 1024-bit import floor (512 bits instead); the key-file format (v1.2 / v1.3), strict base64 and the 512-bit RSA floor still apply */
-#define DNSSEC_KEY_BIND_FILE 0x2     /* the text is a BIND .private file: refused as BIND 9.20 refuses it when a line has no blank and value behind the colon, or a field of the key is given twice (the timing lines and numbers may be: the later one counts) */
+#define DNSSEC_KEY_BIND_FILE 0x2     /* the text is a BIND .private file: refused when dns_dnssec_keyfile_check() says so */
 
 /* dns_dnssec_key_t.warnings */
 #define DNSSEC_KEYW_RSA_SMALL 0x1           /* an RSA modulus below 2048 bits */
@@ -68,6 +68,9 @@ typedef struct {
  * timing lines (Created, Publish, Activate, Revoke, Inactive, Delete, SyncPublish, ...) are ignored; the "Private-key-format:" line
  * must be v1.2 or v1.3; base64 is strict (alphabet, padding at the end only, a whole number of quanta) and every field is bounded. */
 int dns_dnssec_key_parse(const char *text, size_t len, const dns_dnssec_key_opts_t *opts, dns_dnssec_key_t *out, char *err, size_t errlen);
+/* false, with the line and BIND's words in err: BIND 9.20 would refuse this .private file (no blank and value behind a colon, a date or number that is none, a field of the key twice).
+ * A date or number given twice is taken (the later one counts); a line BIND does not know is not looked at. */
+bool dns_dnssec_keyfile_check(const char *text, size_t len, char *err, size_t errlen);
 void dns_dnssec_key_free(dns_dnssec_key_t *k);   /* EVP_PKEY_free() and a cleared struct; NULL-safe */
 
 /* A new key: RSA (8, 10) of rsa_bits (0: 2048; 2048 to 4096), the curves, Ed25519, Ed448 and ML-DSA-44 (needs OpenSSL 3.5). */
