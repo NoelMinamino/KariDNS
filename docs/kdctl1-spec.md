@@ -912,7 +912,7 @@ Limits, envelope included: request up to 64 KiB, response up to 1 MiB; 4,096 TLV
 | 0x0106 | DBSTATUS | read | no | `dbstatus` |
 | 0x0107 | STORE | read | no | `store` (reading forms) |
 | 0x0108 | IPCSTATS | read | no | `ipcstats` |
-| 0x0109 | PLUGINS | read | no | `plugins` |
+| 0x0109 | PLUGINS | read | no | `plugins [zone [view]]` |
 | 0x0201 | RELOAD | reload | yes | `reload` |
 | 0x0202 | RELOAD_ZONE | reload-zone | yes | `reload <zone> [view] [force]` |
 | 0x0203 | RECONFIG | reconfig | yes | `reconfig` |

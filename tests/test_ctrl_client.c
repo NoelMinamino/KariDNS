@@ -445,6 +445,8 @@ static void call_answers(void) {
     WANT(strstr(line_of("z"), "\"text\":\"done: example.test in in\"}") && strstr(line_of("n"), "\"text\":\"done: a.test in - if 7\"}"));
     WANT(strstr(line_of("f"), "with options") && strstr(line_of("l"), "with options") && !strstr(line_of("g"), "with options"));
     WANT(strstr(line_of("h"), "\"server-name\":\"ns1\"") && strstr(line_of("h"), "\"rights\":\"read,reload,") && strstr(R.out, "{\"id\":\"\xc3\xa9\\u0001\",\"op\":\"stats\""));
+    WANT(call("{\"id\":\"p\",\"op\":\"plugins\"}\n{\"id\":\"q\",\"op\":\"plugins\",\"zone\":\"a.test\",\"view\":\"my view\"}\n") == 0 && lines(R.out) == 2 && strstr(line_of("p"), "\"status\":\"ok\"") &&
+         strstr(line_of("q"), "\"text\":\"done: a.test in my view"));
     /* not ok: the exit status says so, and each line why */
     WANT(call("{\"id\":\"1\",\"op\":\"reload-zone\",\"zone\":\"fail.test\"}\n{\"id\":\"2\",\"op\":\"reload-zone\",\"zone\":\"missing.test\"}\n{\"id\":\"3\",\"op\":\"zonestatus\",\"zone\":\"name.test\"}\n"
               "{\"id\":\"4\",\"op\":\"zonestatus\",\"zone\":\"twice.test\"}\n{\"id\":\"5\",\"op\":\"status\"}\n{\"id\":\"6\",\"op\":\"result\",\"query_request_id\":\"00112233445566778899aabbccddeeff\"}\n"

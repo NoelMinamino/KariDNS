@@ -40,6 +40,8 @@ bool ctrl_enc_status(ctrl_wire_answer_t *a, const karidns_status_t *st);
 bool ctrl_enc_stats(ctrl_wire_answer_t *a, const karidns_stats_total_t *t, int64_t dot);
 /* one zone as a RECORD */
 bool ctrl_enc_zone(ctrl_wire_answer_t *a, const zone_observatory_snapshot_t *z);
+/* a zone of OBSERVATORY without a view that is in so many of them that the RECORDs do not fit: what was written is taken back, and the TEXT says what to do.  CTL_ST_TOO_LARGE */
+uint16_t ctrl_enc_too_many_views(ctrl_wire_answer_t *a);
 bool ctrl_enc_cursor(ctrl_wire_answer_t *a, const char *cursor);             /* "": this was the last page, and nothing is written */
 typedef struct {
   uint32_t serial, refresh, retry, expire;

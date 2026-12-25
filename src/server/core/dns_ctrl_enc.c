@@ -12,6 +12,7 @@ static unsigned has(uint16_t op) {
   switch (op) {
     case CTL_OP_ZONESTATUS:
     case CTL_OP_OBSERVATORY: return A_ZONE | A_VIEW | A_NEEDS_ZONE;
+    case CTL_OP_PLUGINS:
     case CTL_OP_STATS: return A_ZONE | A_VIEW;
     case CTL_OP_OBSPAGE: return A_PAGE;
     case CTL_OP_RELOAD_ZONE:
@@ -290,6 +291,12 @@ bool ctrl_enc_zone(ctrl_wire_answer_t *a, const zone_observatory_snapshot_t *z) 
   return end(a, &e);
 }
 
+uint16_t ctrl_enc_too_many_views(ctrl_wire_answer_t *a) {
+  a->len = 0;
+  (void)ctrl_enc_text(a, "the zone is in too many views for one answer: name a view");
+  return CTL_ST_TOO_LARGE;
+}
+
 bool ctrl_enc_cursor(ctrl_wire_answer_t *a, const char *cursor) { return !cursor[0] || ctl_tlv_put(a->tlv, a->cap, &a->len, CTL_T_CURSOR, cursor, strlen(cursor)) == CTL_OK; }
 
 bool ctrl_enc_zonestatus(ctrl_wire_answer_t *a, const ctrl_zonestatus_t *z) {
@@ -350,6 +357,13 @@ bool ctrl_enc_lines(ctrl_wire_answer_t *a, const char *text) {
   return end(a, &e);
 }
 
+/* Where the value of "view=" ends, v being its first octet and end the end of the line: a view can have any name, with spaces too, and "mode=" is what follows it */
+static size_t view_len(const char *v, const char *end) {
+  size_t n = strcspn(v, " \n");
+  for (const char *p = v; end - p >= 6; p++) if (memcmp(p, " mode=", 6) == 0) n = (size_t)(p - v);
+  return n;
+}
+
 bool ctrl_enc_rows(ctrl_wire_answer_t *a, const char *text) {
   static const char *const TEXTS[] = { "zone", "view", "mode", "state", "user", "last_exit", "breaker" };      /* (a user can be called 53) */
   enc_t e = begin(a);
@@ -361,7 +375,9 @@ bool ctrl_enc_rows(ctrl_wire_answer_t *a, const char *text) {
     }
     const size_t at = row_begin(&e);
     for (size_t i = 0; i < n && e.ok;) {
-      const size_t w = strcspn(text + i, " \n"), k = strcspn(text + i, "= \n");
+      const size_t k = strcspn(text + i, "= \n");
+      size_t w = strcspn(text + i, " \n");
+      if (k == 4 && w > k && memcmp(text + i, "view", 4) == 0) w = k + 1 + view_len(text + i + k + 1, text + n);
       bool as_text = false;
       for (size_t j = 0; j < sizeof(TEXTS) / sizeof(TEXTS[0]); j++) as_text |= strlen(TEXTS[j]) == k && memcmp(TEXTS[j], text + i, k) == 0;
       if (k < w) pair(&e, text + i, k, text + i + k + 1, w - k - 1, as_text);

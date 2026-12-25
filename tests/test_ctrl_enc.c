@@ -86,7 +86,7 @@ static void arguments(void) {
   static const uint16_t OP[] = { CTL_OP_STATUS, CTL_OP_ZONESTATUS, CTL_OP_OBSERVATORY, CTL_OP_STATS, CTL_OP_OBSPAGE, CTL_OP_DBSTATUS, CTL_OP_STORE, CTL_OP_IPCSTATS, CTL_OP_PLUGINS, CTL_OP_RELOAD,
                                  CTL_OP_RELOAD_ZONE, CTL_OP_RECONFIG, CTL_OP_NOTIFY, CTL_OP_RETRANSFER, CTL_OP_ROLLBACK };
   /* which operation has what: n(othing is needed), z(one, needed), o(ptional zone), v(iew), s(erial), f(lag), p(age) */
-  static const char *const HAS[] = { "n", "zv", "zv", "nov", "np", "n", "n", "n", "n", "n", "zvsf", "n", "zvs", "zvs", "zvsf" };
+  static const char *const HAS[] = { "n", "zv", "zv", "nov", "np", "n", "n", "n", "nov", "n", "zvsf", "n", "zvs", "zvs", "zvsf" };
   const uint8_t inst[16] = { 0 };
   for (size_t i = 0; i < sizeof(OP) / sizeof(OP[0]); i++) {
     const char *const h = HAS[i];
@@ -296,6 +296,9 @@ static void zones(void) {
   a = answer(CTL_OP_OBSERVATORY);              /* one zone in some views */
   for (int i = 0; i < 3; i++) CHECK(ctrl_enc_zone(&a, &z));
   right(&a);
+  while (ctrl_enc_zone(&a, &z)) { }            /* in too many */
+  CHECK(ctrl_enc_too_many_views(&a) == CTL_ST_TOO_LARGE && rows(&a) == 0 && tlv_is(&a, CTL_T_TEXT, "the zone is in too many views for one answer: name a view"));
+  right(&a);
 }
 
 static void zone_and_database(void) {
@@ -372,6 +375,19 @@ static void lines_and_rows(void) {
   CHECK(is_str(R, "zone", "a.test.") && is_str(R, "view", "-") && is_u64(R, "pid", 77) && is_str(R, "user", "53") && is_u64(R, "starts", 1) && is_str(R, "breaker", "closed"));
   t = row(&a, 1);
   CHECK(is_str(R, "zone", "b") && is_u64(R, "u", 5) && is_u64(R, "pid", 0));
+  /* names of views as the configuration allows them */
+  static const char *const VIEW[] = { "my view", "a  b ", " x", "v=1 state=up", "in mode=free", "mode=", "=" };
+  for (size_t i = 0; i < sizeof(VIEW) / sizeof(VIEW[0]); i++) {
+    char l[200];
+    snprintf(l, sizeof(l), "zone=a.test. view=%s mode=guarded state=down pid=5\nzone=b view=- mode=free pid=6\n", VIEW[i]);
+    a = answer(CTL_OP_PLUGINS);
+    CHECK(ctrl_enc_rows(&a, l) && rows(&a) == 2);
+    right(&a);
+    t = row(&a, 0);
+    CHECK(is_str(R, "zone", "a.test.") && is_str(R, "view", VIEW[i]) && is_str(R, "mode", "guarded") && is_str(R, "state", "down") && is_u64(R, "pid", 5));
+    t = row(&a, 1);
+    CHECK(is_str(R, "view", "-") && is_u64(R, "pid", 6));
+  }
   SHORT(CTL_OP_PLUGINS, ctrl_enc_rows(&a, "zone=a pid=1\nzone=b pid=2\n"));
   a = answer(CTL_OP_PLUGINS);
   CHECK(ctrl_enc_rows(&a, "") && a.len == 0);

@@ -72,7 +72,7 @@ static bool put32(req_t *q, uint16_t tag, uint32_t v) {
 enum { G_ZONE = 1, G_CHANGE = 2, G_PAGE = 4, G_RELOAD_ZONE = 8, G_ROLLBACK = 16, G_RESULT = 32, G_ANY = 64 };
 static unsigned group_of(uint16_t op) {
     switch (op) {
-    case CTL_OP_ZONESTATUS: case CTL_OP_OBSERVATORY: case CTL_OP_STATS: return G_ANY | G_ZONE;
+    case CTL_OP_ZONESTATUS: case CTL_OP_OBSERVATORY: case CTL_OP_STATS: case CTL_OP_PLUGINS: return G_ANY | G_ZONE;
     case CTL_OP_RELOAD_ZONE: return G_ANY | G_ZONE | G_CHANGE | G_RELOAD_ZONE;
     case CTL_OP_ROLLBACK: return G_ANY | G_ZONE | G_CHANGE | G_ROLLBACK;
     case CTL_OP_NOTIFY: case CTL_OP_RETRANSFER: return G_ANY | G_ZONE | G_CHANGE;
@@ -116,7 +116,7 @@ static bool request_get(run_t *u, int line, const cj_doc_t *d, req_t *q) {
     uint8_t b[1200];
     if ((m = cj_get(d, -1, "zone"))) {
         if (m->len < 1 || m->len > 1004 || !put(q, CTL_T_ZONE, m->str, m->len)) return complain(line, "\"zone\" has 1 to 1004 octets", NULL);
-    } else if (group & G_ZONE && q->op->op != CTL_OP_STATS) {
+    } else if (group & G_ZONE && q->op->op != CTL_OP_STATS && q->op->op != CTL_OP_PLUGINS) {
         return complain(line, "this operation needs a \"zone\"", NULL);
     }
     if ((m = cj_get(d, -1, "view")) && (m->len < 1 || m->len > 63 || !put(q, CTL_T_VIEW, m->str, m->len))) return complain(line, "\"view\" has 1 to 63 octets", NULL);

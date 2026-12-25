@@ -180,7 +180,7 @@ One JSON object per line, at most 1,024 lines, 64 KiB each and 1 MiB together:
 |---|---|---|
 | `id` | string of 1 to 64 characters, different on every line | all; the answer has it |
 | `op` | string | all |
-| `zone` | string | `zonestatus`, `observatory`, `reload-zone`, `notify`, `retransfer`, `rollback`; `stats` (optional) |
+| `zone` | string | `zonestatus`, `observatory`, `reload-zone`, `notify`, `retransfer`, `rollback`; `stats`, `plugins` (optional) |
 | `view` | string | the same, optional |
 | `force` | true / false | `reload-zone` |
 | `local` | true / false | `rollback` |
