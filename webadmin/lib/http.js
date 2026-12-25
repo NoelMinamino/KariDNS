@@ -134,6 +134,8 @@ export function readBody(req, limit, timeoutMs = REQUEST_MS) {
     req.on('end', onEnd);
     req.on('error', onError);
     req.on('close', onClose);
+    // (gone already, while the database was asked who it is: no event comes any more)
+    if (req.destroyed) done(reject, new Error('the client closed the connection'));
   });
 }
 

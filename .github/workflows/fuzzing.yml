@@ -36,6 +36,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Restore Fuzzer Corpus Cache
         uses: actions/cache/restore@v6
@@ -52,11 +54,12 @@ jobs:
         run: sh .github/scripts/apt-install.sh --no-install-recommends qemu-utils qemu-system-x86 ovmf
 
       - name: Run Continuous Fuzzing in FreeBSD VM
-        uses: vmactions/freebsd-vm@v1.4.8
+        uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915   # v1.6.1
         # a step that runs over its time fails (the steps below still run); the shard plan ends well before
         timeout-minutes: 330
         with:
-          release: '15.1'
+          token: ''
+          release: '15.1-zfs'   # ZFS root (freebsd.yml)
           mem: '12288'
           cpu: '4'
           run: |
