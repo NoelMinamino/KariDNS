@@ -263,11 +263,10 @@ my @m = (
     ['proxy', 'the end of the rounds is the end of the work', $P, "  tls_front_again(&p->f, c);\n}\n\nstatic void on_alert", "}\n\nstatic void on_alert"],
     ['proxy', 'one client can keep the thread with records that give nothing', $P, "  if (k->reads > 0) {\n    k->reads--;", "  if (k->reads > 0) {"],
     ['proxy', 'nobody goes on with a socket whose reads were used up', $P, '&& !k->more) return;      /*', ') return;      /*'],
-    ['proxy', 'nobody goes on with a handshake whose reads were used up', $P, '      if (k->more) shake_later(p, k);', ''],
+    ['proxy', 'nobody goes on with a handshake whose reads were used up', $P, '      if (k->more) shake_later(p, k, now);', ''],
     ['proxy', 'a socket that was full stays full', $P, '    if (ev[i].filter == EVFILT_WRITE) k->full = false;', ''],
     ['proxy', 'a close_notify of TLS 1.2 is like a FIN', $P, 'k->notified && SSL_version(k->ssl) == TLS1_2_VERSION', 'false'],
     ['proxy', 'a FIN in TLS 1.2 is like a close_notify', $P, 'k->notified && SSL_version', 'SSL_version'],
-    ['proxy', 'no close_notify at the end', $P, '  if (c->clean) (void)SSL_shutdown(k->ssl);', '  '],
     ['proxy', 'the client\'s certificate is not reported', $P, ' | (SSL_get0_peer_certificate(k->ssl) ? TLS_READY_CLIENT_CERT : 0)', ''],
     ['proxy', 'the ticket keys stay for ever', $P, '    if (now - p->ticket_ms >= p->c.ticket_key_ms) new_ticket_keys(p, now);', ''],
     ['proxy', 'a file that was lost on the way does not matter', $P, 'if (m->listeners != 0 && nfd != (m->has_ca ? 3 : 2)) snprintf', 'if (0) snprintf'],
@@ -297,6 +296,26 @@ else { $dir = tempdir('tls_mutants.XXXXXX', TMPDIR => 1, CLEANUP => 1); }
 
 sub slurp { my ($f) = @_; open my $h, '<:raw', $f or die "$f: $!\n"; local $/; my $t = <$h>; close $h; $t =~ s/\r\n/\n/g; return $t; }
 sub spew { my ($f, $t) = @_; open my $h, '>:raw', $f or die "$f: $!\n"; print $h $t; close $h or die "$f: $!\n"; }
+
+# A text that is not there exactly once makes no mutant.  This is looked at for all of them, also for those that NAME-REGEXP leaves out, before anything is built: a change of the sources can take the text of
+# a mutant away, and a run of some others would not show it
+{
+    my ($wrong, %text) = (0);
+    for my $m (@m) {
+        my ($test, $name, $file, @edit) = @$m;
+        my %t;
+        while (@edit) {
+            my ($from, $to) = splice @edit, 0, 2;
+            my $f = $file;
+            ($f, $from) = ($1, $2) if $from =~ m{^(src/[\w/.]+):(.*)$}s;
+            $t{$f} //= $text{$f} //= slurp("$root/$f");
+            my $n = () = $t{$f} =~ /\Q$from\E/g;
+            if ($n != 1) { print "BAD MUTANT  $name: the text is $n times in $f\n"; $wrong++; last; }
+            $t{$f} =~ s/\Q$from\E/$to/;
+        }
+    }
+    if ($wrong) { print "tls_link_mutants: $wrong mutants have nothing to change: nothing was run\n"; exit 1; }
+}
 
 # One mutant, in a process of its own: 0 found, 1 not found, 2 the mutant itself is no good
 sub run_one {

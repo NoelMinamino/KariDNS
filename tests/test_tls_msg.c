@@ -500,6 +500,13 @@ static void test_not_here(void) {
   CHECK(PUMP_UNTIL(atomic_load(&g_shm.active) == 0, 5000));
 }
 
+/* Clients in the queue of a listener, whom nobody has accepted */
+static int in_queue(int listener) {
+  int n = -1;
+  socklen_t l = sizeof(n);
+  return getsockopt(g_tls_listen_fd[listener], SOL_SOCKET, SO_LISTENQLEN, &n, &l) == 0 ? n : -1;
+}
+
 /* tls-clients, blackhole, a channel that is full */
 static void test_intake(void) {
   int fd[CLIENTS];
@@ -522,6 +529,8 @@ static void test_intake(void) {
   CHECK(turn_over() && pthread_suspend_np(g_th) == 0);
   for (int i = 0; i < CROWD; i++) td[i] = dial();
   td[CROWD] = dial_port(g_port2);
+  /* (a client is connected before the server's side is: the last ACK is still on its way, and on a busy host it can come after the crowd has been served) */
+  CHECK(WAIT_FOR(in_queue(0) == CROWD && in_queue(1) == 1, 10000));
   CHECK(pthread_resume_np(g_th) == 0);
   for (int i = 0; i <= CROWD; i++) {
     t[i] = taken();
@@ -557,9 +566,8 @@ static void test_intake(void) {
   CHECK(WAIT_FOR(v64(&g_shm.accepted) >= f0 + 100, 10000));
   for (int i = 0; i < 900; i++) close(many[i]);
   unsigned long long seen = 0;
-  int left = -1;                             /* (nobody waits in the queue of the listener, and nobody comes any more) */
-  socklen_t ll = sizeof(left);
-  CHECK(WAIT_FOR(({ const unsigned long long v = v64(&g_shm.accepted); usleep(100000); const bool same = v == seen && getsockopt(g_tls_listen_fd[0], SOL_SOCKET, SO_LISTENQLEN, &left, &ll) == 0 && left == 0;
+  /* (nobody waits in the queue of the listener, and nobody comes any more) */
+  CHECK(WAIT_FOR(({ const unsigned long long v = v64(&g_shm.accepted); usleep(100000); const bool same = v == seen && in_queue(0) == 0;
                     seen = v; same; }), 20000) && turn_over());
   CHECK(v64(&g_shm.accepted) - f0 == v64(&g_shm.refused) - f1 && atomic_load(&g_shm.active) == 0);
   atomic_store(&g_config_db.active, was);

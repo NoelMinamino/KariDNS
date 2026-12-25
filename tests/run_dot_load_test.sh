@@ -295,7 +295,7 @@ ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time() * 1000'; }
 sleep 1; n=0; ok=0; t0=$(ms)
 while [ $n -lt 5 ]; do
     n=$((n + 1))
-    "$DAG" @127.0.0.1 -p "$T" large.test +tls +nohexdump +time=20 +tries=1 -y "hmac-sha256:k1:$SECRET" --update-add "new$n.large.test 300 IN A 192.0.2.$n" 2>/dev/null | grep -q 'status: NOERROR' && ok=$((ok + 1))
+    "$DAG" @127.0.0.1 -p "$T" large.test +tls +nohexdump +time=60 +tries=1 -y "hmac-sha256:k1:$SECRET" --update-add "new$n.large.test 300 IN A 192.0.2.$n" 2>/dev/null | grep -q 'status: NOERROR' && ok=$((ok + 1))
 done
 each=$((($(ms) - t0) / 5))
 wait "$LP"

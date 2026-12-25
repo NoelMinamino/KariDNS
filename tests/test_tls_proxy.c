@@ -818,7 +818,13 @@ static void test_leave(void) {
     CHECK(hear_slowly(s, 300, 60000) && ends_well(s));
     if (v == 0) CHECK(!WAIT_FOR(atomic_load(&why[TLS_WHY_CLIENT]) != c0, 200));      /* (it has not ended its side yet) */
     hangup(s);
-    CHECK(WAIT_FOR(atomic_load(&why[TLS_WHY_CLIENT]) == c0 + 1, 5000) && WAIT_FOR(!in_kernel(r, from), 10000));
+    const bool over = WAIT_FOR(atomic_load(&why[TLS_WHY_CLIENT]) == c0 + 1, 5000), left = !WAIT_FOR(!in_kernel(r, from), 10000);
+    if (!over || left) {                     /* (seen once in some 400 runs with stalls: what it was is not known) */
+      printf("  round %d: %s; ends by reason, %u of this one before:", v, !over ? "its place is still taken after 5 s" : "it is still in the kernel", c0);
+      for (int i = 0; i < TLS_WHY_N; i++) printf(" %u", atomic_load(&why[i]));
+      printf("; %s, FIN_WAIT_2 %d, CLOSE_WAIT %d\n", left ? "in the kernel" : "not in the kernel", in_kernel_as(r, from, "FIN_WAIT_2", NULL), in_kernel_as(r, from, "CLOSE_WAIT", NULL));
+    }
+    CHECK(over && !left);
   }
   /* one that says the same and then neither reads nor ends: it is cut after 10 s */
   s = tls_dial_small(r);
