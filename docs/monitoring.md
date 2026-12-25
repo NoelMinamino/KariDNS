@@ -34,7 +34,7 @@ The severity is the one the line is logged with: C critical, E error, W warning.
 | `start.running` | E | now | another server uses the PID file or socket. Use `karictl reload` | - |
 | `start.identity` | E | now | `user` / `group` missing or not usable. Correct `options` | - |
 | `start.directory` | E | now | PID file or socket directory not usable. Correct owner and mode | - |
-| `start.sandbox` | C E | now | Capsicum not available, or a descriptor could not be limited | - |
+| `start.sandbox` | C E | now | Capsicum not available, or a descriptor could not be limited. Use a kernel with `CAPABILITY_MODE` (GENERIC has it) | - |
 | `conf.reload.failed` | E | today | the new configuration was refused, the old one runs. Correct, reload | `Configuration and zones reloaded successfully.` |
 | `conf.reload.restart-needed` | W | none | some settings wait for a restart | - |
 | `log.open` | E | today | a log file cannot be opened: lines are lost. Correct it, reload | - |
@@ -68,7 +68,7 @@ When the manager process itself is killed, nobody is left to write `proc.died`: 
 | `store.open` | C E W | today | the zone store was made again or is not used | - |
 | `store.new` | W | today | the store is empty. Fine at the first start; else check its file system | - |
 | `store.write` | E W | today | a write to the store failed. Disk, `karictl store` | - |
-| `store.full` | E W | today | the store or its file system is (nearly) full | `[Store] the store takes zone images again` (when zone images were refused) |
+| `store.full` | E W | today | the store or its file system is (nearly) full | `[Store] the store takes zone images again` (only at `debug 1`, and when zone images were refused) |
 | `store.damaged` | W | repeat | a stored zone was damaged and is made again. If it repeats, check the disk | - |
 | `store.delete-guard` | E | now | the database suddenly lists far fewer zones. Check it before anything | - |
 
@@ -104,7 +104,7 @@ When the manager process itself is killed, nobody is left to write `proc.died`: 
 ### What needs no alarm
 
 - The four codes of class **none**.
-- **Lines without a code.** Only messages to act on have one. The log also has refused queries and transfers, rate limiting, NOTIFY and reload reports: they are for reading, not for paging.
+- **Lines without a code**, apart from a few rare critical ones, such as no memory or no process at the start: a probe finds that server down. The log also has refused queries and transfers, rate limiting, NOTIFY and reload reports: they are for reading, not for paging.
 - One `xfr.failed` or `notify.failed`: a primary that restarts causes them.
 
 A code that these tables do not list is from a newer version: treat it as **today**.

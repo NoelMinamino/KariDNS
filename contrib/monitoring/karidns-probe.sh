@@ -20,6 +20,8 @@ usage() {
     echo "UNKNOWN usage: see the head of $0" >&2
     exit 3
 }
+# number VALUE...: digits only ("7d" would compare wrong and end in an OK)
+number() { for v in "$@"; do case $v in ''|*[!0-9]*) usage ;; esac; done; }
 # worse LEVEL TEXT: keeps the worst level and collects the texts
 worse() {
     [ "$1" -gt "$status" ] && status=$1
@@ -27,7 +29,7 @@ worse() {
 }
 finish() {
     case $status in 0) word=OK ;; 1) word=WARNING ;; *) word=CRITICAL ;; esac
-    echo "$word $msg"
+    printf '%s\n' "$word $msg"
     exit "$status"
 }
 # addr SERVER DEFAULT_PORT: sets A and P
@@ -77,7 +79,7 @@ answer)
         ask "$s" "$name" "$type" || continue
         if [ -z "$(rrs "$type")" ]; then
             worse 2 "$A $name $type: no record in the answer"
-        elif [ -n "$want" ] && ! rrs "$type" | awk -v w="$want" '{ sub(/^([^ \t]+[ \t]+){4}/, ""); if ($0 == w) f = 1 } END { exit !f }'; then
+        elif [ -n "$want" ] && ! rrs "$type" | WANT=$want awk '{ sub(/^[^ \t]+[ \t]+[^ \t]+[ \t]+[^ \t]+[ \t]+[^ \t]+[ \t]+/, ""); if ($0 == ENVIRON["WANT"]) f = 1 } END { exit !f }'; then
             worse 2 "$A $name $type: not the expected value"
         else
             worse 0 "$A $name $type"
@@ -87,6 +89,7 @@ answer)
 serial)
     wait=0
     while getopts w: o; do case $o in w) wait=$OPTARG ;; *) usage ;; esac; done
+    number "$wait"
     shift $((OPTIND - 1))
     [ $# -ge 2 ] || usage
     zone=$1
@@ -112,6 +115,7 @@ serial)
 rrsig)
     warn=7 crit=3
     while getopts W:C: o; do case $o in W) warn=$OPTARG ;; C) crit=$OPTARG ;; *) usage ;; esac; done
+    number "$warn" "$crit"
     shift $((OPTIND - 1))
     [ $# -ge 3 ] || usage
     name=$1 type=$2
@@ -120,6 +124,7 @@ rrsig)
     wcut=$(utc $((now + warn * 86400)))
     ccut=$(utc $((now + crit * 86400)))
     ncut=$(utc "$now")
+    [ -n "$wcut" ] && [ -n "$ccut" ] && [ -n "$ncut" ] || { echo "UNKNOWN date(1) failed"; exit 3; }
     for s in "$@"; do
         ask "$s" "$name" "$type" +dnssec || continue
         # the signature that ends first of those over TYPE: name ttl class RRSIG covered alg labels ttl expiration inception ...
@@ -139,12 +144,14 @@ cert)
     done
     shift $((OPTIND - 1))
     [ $# -ge 1 ] && [ -n "$tlsname" ] && [ -n "$zone" ] || usage
+    number "$warn" "$crit"
     command -v "$OPENSSL" > /dev/null 2>&1 || { echo "UNKNOWN $OPENSSL not found"; exit 3; }
     tlsopt="+tls-ca${ca:+=$ca}"
     for s in "$@"; do
         addr "$s" 853
         case $A in *:*) target="[$A]:$P" ;; *) target="$A:$P" ;; esac
-        cert=$("$OPENSSL" s_client -connect "$target" -servername "$tlsname" -alpn dot < /dev/null 2> /dev/null |
+        # (s_client waits without end for a server that takes the connection and says nothing)
+        cert=$(timeout 10 "$OPENSSL" s_client -connect "$target" -servername "$tlsname" -alpn dot < /dev/null 2> /dev/null |
                "$OPENSSL" x509 2> /dev/null)
         [ -n "$cert" ] || { worse 2 "$A port $P: no certificate (no TLS connection)"; continue; }
         end=$(printf '%s\n' "$cert" | "$OPENSSL" x509 -noout -enddate)

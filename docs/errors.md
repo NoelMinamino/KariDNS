@@ -18,7 +18,7 @@ The code names the problem. Use it in alert rules and to find the line in the ta
 
 Which codes deserve an alarm, and how a person is told: [monitoring.md](monitoring.md).
 
-The messages of `karicheck` have codes of their own ([karicheck(8)](karicheck.md)). Codes for the network control channel will be added with that function.
+The messages of `karicheck` have codes of their own ([karicheck(8)](karicheck.md)).
 
 ## The start
 

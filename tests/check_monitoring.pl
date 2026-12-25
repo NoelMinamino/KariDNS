@@ -69,12 +69,12 @@ if ($fb =~ /^\s*exclude\s+code\s+\^\((.*)\)\$\s*$/m) {
 # the expressions of syslogd and Fluent Bit
 my $line = "Jan  1 00:00:00 ns1 KariDNS[100]: [Frontend 0] (notify.failed) text";
 my $forged = "Jan  1 00:00:00 ns1 KariDNS[100]: [Zone] zone '[x] (zone.expired) y' not found";
-if (slurp("$mon/karidns-syslog.conf") =~ /^:msg, ereregex, "(.*)"$/m) {
-    my $re = $1 =~ s/\\(.)/$1/gr;
+if (slurp("$mon/karidns-syslog.conf") =~ /^:msg, regex, "(.*)"$/m) {
+    my $re = $1 =~ s/\\(.)/$1/gr =~ s/([()])/\\$1/gr;      # (a basic expression: its parentheses are plain characters)
     push @err, 'karidns-syslog.conf: the expression misses a coded line' unless '[Frontend 0] (notify.failed) text' =~ /$re/ && '[DB] (db.memory) t' =~ /$re/;
     push @err, 'karidns-syslog.conf: the expression takes a code that stands later' if "[Zone] zone '[x] (zone.expired) y' not found" =~ /$re/;
 } else {
-    push @err, 'karidns-syslog.conf: no :msg line';
+    push @err, 'karidns-syslog.conf: no ":msg, regex" line (ereregex is inverted in FreeBSD 15.1)';
 }
 if (slurp("$mon/fluent-bit-parsers.conf") =~ /^\s*Regex\s+(.*)$/m) {
     my $re = qr/$1/;

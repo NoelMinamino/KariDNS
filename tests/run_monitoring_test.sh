@@ -17,8 +17,10 @@ CHECK="$DIR/check_monitoring.pl"
 T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_mon.XXXXXX") || exit 1
 T=$(cd "$T" && pwd -P)
 chmod 755 "$T"
+SILENT=""
 cleanup() {
     kari_kill_conf "$T/a.conf" "$T/b.conf" 2>/dev/null
+    [ -n "$SILENT" ] && kill "$SILENT" 2>/dev/null
     rm -rf "$T"
 }
 trap cleanup EXIT
@@ -98,7 +100,7 @@ DAG="$ROOT/dag"; export DAG
 U=""; [ "$(id -u)" = 0 ] && U='user "nobody"; group "nobody";'
 SEC="bW9uaXRvcmluZy10ZXN0LWtleS0wMDAwMDAwMDAwMDA="
 printf 'key "ctl" { algorithm hmac-sha256; secret "%s"; };\n' "$SEC" > "$T/ctl.key"; chmod 600 "$T/ctl.key"
-zone() { printf '$TTL 300\n@ IN SOA ns1 hostmaster %s 7200 3600 1209600 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\nwww IN A 192.0.2.10\n' "$1"; }
+zone() { printf '$TTL 300\n@ IN SOA ns1 hostmaster %s 7200 3600 1209600 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\nwww IN A 192.0.2.10\nq IN TXT "say \\"hi\\" \\\\"\n' "$1"; }
 zone 1 > "$T/a.zone"; zone 2 > "$T/b.zone"; zone 5 > "$T/s.zone"
 SIGNED=""
 if [ -x "$ROOT/karidns-signzone" ]; then
@@ -109,17 +111,21 @@ if [ -x "$ROOT/karidns-signzone" ]; then
     # signatures that end in 10 days
     (cd "$T" && "$ROOT/karidns-signzone" sign -o signed.test -K keys -d keys -e +864000 -f signed.zone s.zone "$zsk" "$ksk" > sign.log 2>&1) &&
         SIGNED="zone \"signed.test\" { type primary; file \"$T/signed.zone\"; };" || bad "signing failed" "$(cat "$T/sign.log")"
+    # signatures that have ended
+    (cd "$T" && "$ROOT/karidns-signzone" sign -P -o signed.test -K keys -d keys -s 20250101000000 -e 20250201000000 -f ended.zone s.zone "$zsk" "$ksk" > sign.log 2>&1) ||
+        bad "signing with old dates failed" "$(cat "$T/sign.log")"
 fi
 TLS=""
 if [ -x "$ROOT/karidns-tls" ] && command -v openssl > /dev/null 2>&1; then
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$T/key.pem" -out "$T/cert.pem" -days 15 \
         -subj /CN=ns.example.test -addext subjectAltName=DNS:ns.example.test,IP:127.0.0.1 > /dev/null 2>&1
     chmod 644 "$T/cert.pem" "$T/key.pem"
-    TLS="listen-on port $PT tls \"t\" { 127.0.0.1; }; tls-proxy-path \"$ROOT/karidns-tls\";"
+    cp "$ROOT/karidns-tls" "$T/karidns-tls" && chmod 755 "$T/karidns-tls"      # (a server started by root wants it to belong to root)
+    TLS="listen-on port $PT tls \"t\" { 127.0.0.1; }; tls-proxy-path \"$T/karidns-tls\";"
 fi
 for s in a b; do
     [ $s = a ] && port=$PA extra=$TLS zfile=a.zone more=$SIGNED
-    [ $s = b ] && port=$PB extra="" zfile=b.zone more=""
+    [ $s = b ] && port=$PB extra="" zfile=b.zone more=$(printf '%s' "$SIGNED" | sed 's/signed\.zone/ended.zone/')
     cat > "$T/$s.conf" <<EOC
 options { $U listen-on port $port { 127.0.0.1; }; listen-on-v6 { none; }; $extra pid-file "$T/$s.pid"; };
 control-channel { socket "$T/$s.sock"; algorithm hmac-sha256; secret "$SEC"; };
@@ -139,7 +145,7 @@ done
 # probe EXPECTED-STATUS WHAT PATTERN ARGUMENTS...
 probe() {
     _ps=$1 _pw=$2 _pp=$3; shift 3
-    out=$(sh "$MON/karidns-probe.sh" "$@" 2>&1); _st=$?
+    out=$(timeout 60 sh "$MON/karidns-probe.sh" "$@" 2>&1); _st=$?
     [ $_st = "$_ps" ] && printf '%s\n' "$out" | grep -q -- "$_pp" && ok "$_pw: $out" || bad "$_pw: exit $_st, wanted $_ps and '$_pp'" "$out"
 }
 A="127.0.0.1#$PA"; B="127.0.0.1#$PB"
@@ -147,15 +153,21 @@ probe 0 "answer" "^OK " answer -e 192.0.2.10 www.example.test A "$A" "$B"
 probe 2 "another value" "not the expected value" answer -e 192.0.2.99 www.example.test A "$A"
 probe 2 "a name of no zone" "REFUSED" answer www.nosuch.invalid A "$A"
 probe 2 "no server" "no answer" answer www.example.test A "127.0.0.1#$DEAD"
+probe 0 "a value with quotes and a backslash" "^OK " answer -e '"say \"hi\" \\"' q.example.test TXT "$A"
 probe 2 "serials that differ" "the serials differ" serial example.test "$A" "$B"
+probe 2 "one of two servers is down" "serial 1; .*no answer" serial example.test "$A" "127.0.0.1#$DEAD"
 zone 1 > "$T/b.zone"; "$ROOT/karictl" -t 10 -s "$T/b.sock" -f "$T/ctl.key" reload > /dev/null 2>&1
 probe 0 "equal serials" "serial 1" serial -w 5 example.test "$A" "$B"
 probe 3 "usage" "usage" serial example.test
+probe 3 "days that are no number" "usage" rrsig -W 7d example.test SOA "$A"
 probe 2 "no signature" "no RRSIG" rrsig example.test SOA "$A"
 if [ -n "$SIGNED" ]; then
     probe 0 "a signature with 10 days left" "^OK " rrsig -W 7 -C 3 signed.test SOA "$A"
     probe 1 "within the warning days" "^WARNING .*within 20 days" rrsig -W 20 -C 3 signed.test SOA "$A"
     probe 2 "within the critical days" "^CRITICAL .*within 20 days" rrsig -W 30 -C 20 signed.test SOA "$A"
+    probe 2 "a signature that has ended" "^CRITICAL .*EXPIRED 20250201000000" rrsig signed.test SOA "$B"
+    mkdir "$T/bin"; printf '#!/bin/sh\n[ "$1" = +%%s ] && exec /bin/date "$@"\nexit 1\n' > "$T/bin/date"; chmod 755 "$T/bin/date"
+    OLDPATH=$PATH; PATH=$T/bin:$PATH; probe 3 "a date(1) that fails" "^UNKNOWN date" rrsig signed.test SOA "$B"; PATH=$OLDPATH
 else
     echo "  (rrsig with a signed zone is not run: no karidns-signzone)"
 fi
@@ -166,6 +178,11 @@ if [ -n "$TLS" ]; then
     probe 2 "within the critical days" "^CRITICAL .*within 20 days" cert -W 30 -C 20 -a "$T/cert.pem" -n ns.example.test -z example.test "$T8"
     probe 2 "another name" "checked certificate failed" cert -a "$T/cert.pem" -n other.example.test -z example.test "$T8"
     probe 2 "no TLS there" "no certificate" cert -n ns.example.test -z example.test "127.0.0.1#$DEAD"
+    # a server that takes the connection and says nothing: the probe ends by itself
+    perl -MIO::Socket::INET -e '$s = IO::Socket::INET->new(LocalAddr => "127.0.0.1", LocalPort => 0, Listen => 5) or die; open(P, ">", "$ARGV[0].n"); print P $s->sockport; close P; rename "$ARGV[0].n", $ARGV[0]; push @k, $c while $c = $s->accept' "$T/silent" & SILENT=$!
+    _wa=0; while kari_poll _wa 100; do [ -s "$T/silent" ] && break; sleep 0.1; _wa=$((_wa + 1)); done
+    probe 2 "a silent server" "no certificate" cert -n ns.example.test -z example.test "127.0.0.1#$(cat "$T/silent")"
+    kill "$SILENT" 2>/dev/null
 else
     echo "  (cert is not run: no karidns-tls or openssl)"
 fi
