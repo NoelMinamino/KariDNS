@@ -1721,16 +1721,19 @@ between queries
 both sides a handshake). It begins when the client has the last answer
 .TP 8
 a client that does not read its answers
-30 s without progress; then the connection is reset, and what the client did not
-take is thrown away
+it may stand still for 30 s; then the connection is reset, and what the client
+did not take is thrown away. What counts is what its kernel takes from ours,
+also a part of an answer: 500 octets a second make good all of the time, less of
+them a part. A program that reads 16 KB at a time and slower than that stands
+still for longer than 30 s in between
 .TP 8
 the end of a connection
-What is on its way to the client is waited for while the client takes it: it may
-stand still for 30 s, and a client that takes less than 500 octets a second for
-long uses these up. Then it has 10 s to close its side too. It holds its place
-in \fBtls\-clients\fR for as long. (BIND, and plain TCP here, leave the rest to
-the kernel, which has no limit: a client that takes an octet now and then keeps
-the connection for as long as it likes.) 2 s after a handshake that failed or an
+What is on its way to the client is waited for while the client takes it: by the
+same rule. Then it has 10 s to close its side too. (After a message that is
+none, 10 s hold for both: no client can make that longer.) It holds its place in
+\fBtls\-clients\fR for as long. (BIND, and plain TCP here, leave the rest to the
+kernel, which has no limit: a client that takes an octet now and then keeps the
+connection for as long as it likes.) 2 s after a handshake that failed or an
 error of TLS. When the server stops, 2 s for all clients together: one that does
 not read makes the stop take that long
 .TP 8
@@ -1811,8 +1814,11 @@ so one address cannot keep the others waiting. Of several the oldest is next,
 until clients give up while they wait: from then on, for 10 s, the newest is,
 because with the oldest first each would get its turn when it has gone, and
 nobody would get through. One in four is the oldest all the same, so a client
-that has patience does not stay behind those that have none. A client that has
-gone costs nothing more, and its place is free at once.
+that has patience does not stay behind those that have none, unless there are
+many: with \fB5%\fR and an RSA key of 4096 bits the oldest get about 6
+handshakes a second, and when more patient clients than that come, beside a
+crowd of impatient ones, some are not served within their 10 s. A client that
+has gone costs nothing more, and its place is free at once.
 .IP \(bu 2
 A client waits as long as the time for the handshake allows (10 s, see above),
 and holds one of \fBtls\-clients\fR meanwhile. When a flood holds all of them,

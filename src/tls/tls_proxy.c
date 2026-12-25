@@ -35,10 +35,8 @@
 #define PEM_MAX (1024 * 1024)
 #define LOG_PER_S 5                        /* lines about failed handshakes a second: anybody can cause them */
 #define TICK_MS 100                        /* the deadlines are looked at this often at most */
-#define LEAVE_MS 10000                     /* the client has everything, close_notify and FIN too: it gets this long to end the connection as well.  When the Backend has asked for the end, this holds for what is
-                                            * on its way too: with TLS_LAST_MS before it, it is within what the Backend waits (TLS_END_TICKS) */
-#define TAIL_RATE 500                      /* octets a second.  What the kernel still has for a client is waited for while he takes it: he may stand still for TLS_STALL_MS, and each octet that he takes makes
-                                            * good 2 ms of that.  So a client that is slow gets everything, and one that takes an octet now and then, to keep our memory, is cut */
+#define TAIL_RATE 500                      /* octets a second.  A client may stand still for TLS_STALL_MS, and each octet that he takes makes good 2 ms of that: while there is more to send, while the kernel still has
+                                            * something for him, and for his idle time.  So a client that is slow gets everything, and one that takes an octet now and then, to keep our memory, is cut */
 #define TAIL_SMALL 16384                   /* so much can be on its way without a look: most answers are smaller, and the end of the connection waits for them in any case */
 #define LOOK_MS 5000                       /* how much he has taken is looked at this often */
 #define UNKNOWN INT64_MIN
@@ -298,8 +296,8 @@ static void client_close(tls_proxy_t *p, tls_conn_t *c, client_t *k, int64_t now
       client_gone(p, c, k);
       return;
     }
-    k->patient = c->clean && c->why != TLS_WHY_ASKED;
-    k->leave_ms = now + (k->patient ? TLS_STALL_MS : c->clean ? LEAVE_MS : ALERT_MS);
+    k->patient = c->clean && !c->awaited;
+    k->leave_ms = now + (k->patient ? TLS_STALL_MS : c->clean ? TLS_LEAVE_MS : ALERT_MS);
     k->look_ms = k->patient ? now : 0;     /* (at the next look at the deadlines: most have taken everything by then) */
     k->room = UNKNOWN;
     p->nleave++;
@@ -311,9 +309,14 @@ static void client_close(tls_proxy_t *p, tls_conn_t *c, client_t *k, int64_t now
   if (n == 0) k->eof = true;
   if (n > 0 && !k->eof) tls_front_again(&p->f, c);
   if (k->empty && !k->fin && !say_end(p, k)) k->lost = true;
+  if (k->patient && c->awaited) {          /* (the rule: tls_ring.h) */
+    k->patient = false;
+    k->look_ms = 0;
+    if (k->leave_ms > now + TLS_LEAVE_MS) k->leave_ms = now + TLS_LEAVE_MS;
+  }
   if (k->patient && k->empty && k->fin) {
     k->patient = false;
-    k->leave_ms = now + LEAVE_MS;
+    k->leave_ms = now + TLS_LEAVE_MS;
     k->look_ms = 0;
   }
   if (k->lost || (k->empty && k->fin && k->eof) || now >= k->leave_ms) client_gone(p, c, k);
@@ -471,7 +474,11 @@ static bool serve_write(tls_proxy_t *p, tls_conn_t *c, client_t *k, int64_t now)
   size_t done = 0;
   if (n == 0) return false;
   ERR_clear_error();
-  if (SSL_write_ex(k->ssl, p->rec, n, &done) == 1) {
+  const uint64_t w0 = BIO_number_written(SSL_get_wbio(k->ssl));
+  const int r = SSL_write_ex(k->ssl, p->rec, n, &done);
+  /* (a part of a record too: the kernel takes 2 KB at a time when the client has made room) */
+  tls_front_taken(c, (int64_t)(BIO_number_written(SSL_get_wbio(k->ssl)) - w0) * 1000 / TAIL_RATE, now);
+  if (r == 1) {
     k->wlen = 0;
     k->sent += (uint32_t)done;
     tls_front_sent(&p->f, c, done, now);

@@ -85,6 +85,8 @@ typedef struct {
   _Atomic unsigned size;                   /* of an answer, 0: that of the query */
   _Atomic unsigned listener;               /* of the next connections */
   _Atomic bool release, no_socket, poison, stop;
+  _Atomic bool close_last;                 /* the connection of the last query of 40 octets is to end */
+  tls_query_t last;
   /* what was seen */
   _Atomic unsigned queries, taken, closed[TLS_WHY_N], waiting;
   _Atomic uint32_t version, flags, set;    /* of the connection of the last query */
@@ -132,6 +134,7 @@ static void backend_query(rig_t *r, const tls_back_got_t *e, const uint8_t *msg)
   atomic_store(&r->version, r->slot[e->q.slot].version);
   atomic_store(&r->flags, r->slot[e->q.slot].flags);
   atomic_store(&r->set, r->slot[e->q.slot].set);
+  if (e->len == 40) r->last = e->q;
   switch (e->len < 12 ? CLOSE : atomic_load(&r->mode)) {
     case HOLD:
       if (r->nheld == HELD) abort();
@@ -169,6 +172,7 @@ static void *backend_thread(void *arg) {
       atomic_store(&r->waiting, (unsigned)r->nheld);
     }
     if (atomic_exchange(&r->poison, false)) atomic_store(&r->mem->a_tail.v, 0xfffffff0u);
+    if (atomic_exchange(&r->close_last, false)) tls_back_close(&r->b, r->last.slot, r->last.gen);
     if (r->b.broken) break;                  /* (the test looks at it after the join) */
     backend_accept(r);
     tls_bell(&r->mem->t_wait.v, TLS_WANT_DATA, &r->mem->b_rings, r->bell_t);
@@ -953,6 +957,35 @@ static void test_tail(void) {
   CHECK(!WAIT_FOR(atomic_load(&why[TLS_WHY_IDLE]) != 2, 300) && in_kernel(r, from));
   LATER(7000);
   CHECK(WAIT_FOR(atomic_load(&why[TLS_WHY_IDLE]) == 3, 10000) && WAIT_FOR(!in_kernel(r, from), 10000));
+  hangup(s);
+  /* the Backend asks for the end when the client has already said that it will ask no more: it waits for that end, and no client makes it wait longer than 10 s, however well it reads */
+  s = tls_dial_small(r);
+  from = port_of(s);
+  const unsigned c0 = atomic_load(&why[TLS_WHY_CLIENT]);
+  CHECK(ask(s, 316, 40) && WAIT_FOR(stuck(r, from), 10000) && SSL_shutdown(s) == 0 && WAIT_FOR(in_kernel_as(r, from, "FIN_WAIT_1", NULL), 10000));
+  atomic_store(&r->close_last, true);
+  poke(r);
+  CHECK(WAIT_FOR(!atomic_load(&r->close_last), 10000));
+  LATER(0);
+  CHECK(answered(s, 5000) && recv(SSL_get_fd(s), raw, sizeof(raw), MSG_DONTWAIT) > 0);
+  LATER(5000);
+  CHECK(answered(s, 5000) && recv(SSL_get_fd(s), raw, sizeof(raw), MSG_DONTWAIT) > 0 && !WAIT_FOR(atomic_load(&why[TLS_WHY_CLIENT]) != c0, 200));
+  LATER(6000);
+  CHECK(WAIT_FOR(atomic_load(&why[TLS_WHY_CLIENT]) == c0 + 1, 10000) && WAIT_FOR(!in_kernel(r, from), 10000));
+  hangup(s);
+  /* four of them, and the kernel takes one: 400 octets a second are progress, although a whole record of 16 KB needs 41 s.  And then 30 s without any */
+  s = tls_dial_small(r);
+  from = port_of(s);
+  for (int i = 0; i < 4; i++) CHECK(ask(s, (uint16_t)(320 + i), 40));
+  CHECK(WAIT_FOR(stuck(r, from), 10000));
+  for (int i = 0; i < 15; i++) {
+    CHECK(answered(s, 10000) && recv(SSL_get_fd(s), raw, sizeof(raw), MSG_DONTWAIT) > 0);
+    LATER(10000);
+  }
+  CHECK(atomic_load(&why[TLS_WHY_STALLED]) == 0 && in_kernel(r, from));
+  LATER(15000);
+  LATER(16000);
+  CHECK(WAIT_FOR(atomic_load(&why[TLS_WHY_STALLED]) == 1, 10000) && WAIT_FOR(!in_kernel(r, from), 10000));
   hangup(s);
 #undef LATER
   hangup(old);
