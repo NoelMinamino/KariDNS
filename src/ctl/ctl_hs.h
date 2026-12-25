@@ -126,15 +126,15 @@ typedef struct {
     uint16_t peer;
     uint8_t key;                                 /* of the peer: 0 or 1 */
     uint8_t server;                              /* 0 the current key, 1 NEXT */
-    int replay;                                  /* its record; the blocked intervals that count are there */
-    uint8_t nblocks;                             /* from `peers`, until ctl_resp_load_replay() */
-    ctl_block_t block[CTL_BLOCKS];
+    int replay;                                  /* its record */
+    uint64_t met;                                /* wall clock of the last answered handshake since the start; 0: none */
     ctl_ftk_t ftk;
     ctl_loc_budget_t budget;
 } ctl_loc_t;
 
 typedef struct {
     bool open, bound, confirmed;
+    const char *refused;                         /* a client had the right code and a key that cannot be enrolled: why (9.3).  It hears nothing */
     char name[CTL_NAME_LEN];                     /* from root; the suggestion of the client is in `suggested` */
     char suggested[CTL_NAME_LEN];
     uint32_t rights;
@@ -156,7 +156,9 @@ enum {
 };
 
 #define CTL_LOC_HASH 1024
+#define CTL_REVOKED_MAX 16384
 #define CTL_ENROLL_MINUTES 10
+#define CTL_UNSAVED 16                           /* peers that are out, and it is not stored; what is beyond is stored all the same */
 typedef struct {
     ctl_crypto_t *c;
     ctl_resp_cb_t cb;
@@ -164,7 +166,7 @@ typedef struct {
     uint8_t seed[2][CTL_SIGSEED_LEN];
     ctl_sigkey_t server[2];
     bool have_next;
-    uint32_t ceiling;                            /* permissions-ceiling (12.4); the caller may change it */
+    uint32_t ceiling;                            /* permissions-ceiling (12.4): ctl_resp_policy() */
     uint64_t granularity;
     ctl_budget_t budget;
     ctl_reasm_t reasm;
@@ -176,10 +178,13 @@ typedef struct {
     ctl_loc_t loc[CTL_LOCATORS];
     uint16_t loc_hash[CTL_LOC_HASH];             /* index + 1 */
     uint64_t hash_key[2];
-    uint8_t (*revoked)[CTL_HASH_LEN];
+    uint8_t (*revoked)[CTL_HASH_LEN];            /* the oldest first, at most CTL_REVOKED_MAX */
     unsigned nrevoked;
+    bool unsaved;                                /* `peers` could not be written when a peer was revoked or removed: the file still has it */
+    struct { char name[CTL_NAME_LEN]; bool revoked; } unsaved_peer[CTL_UNSAVED];      /* which; they stay when another change has stored it, for the one who repeats the command, until a peer of that name is enrolled */
+    unsigned nunsaved;
     ctl_window_enroll_t win;
-    uint64_t storage_logged;
+    uint64_t storage_logged, full_logged, verify_logged;      /* when it was said last, monotonic; 0: never */
     uint64_t next_expiry;                        /* the next look at PENDING keys */
     uint64_t drops[CTL_D_COUNT], handshakes;
 } ctl_resp_t;
@@ -194,9 +199,10 @@ typedef struct {
     uint32_t rights;
     bool next_acked;
     struct { uint8_t state; uint64_t since; const uint8_t *pk; } key[2];
-    struct { bool used; uint8_t key, server; const uint8_t *locator; uint8_t nblocks; ctl_block_t block[CTL_BLOCKS]; } loc[CTL_LOCATORS_PER_PEER];
+    struct { bool used; uint8_t key, server; const uint8_t *locator; } loc[CTL_LOCATORS_PER_PEER];
 } ctl_peer_load_t;
 int ctl_resp_load_peer(ctl_resp_t *r, const ctl_peer_load_t *p, ctl_now_t now);     /* the peer's index */
+/* a full list loses its oldest hash, with a WARNING */
 int ctl_resp_load_revoked(ctl_resp_t *r, const uint8_t h_pk[CTL_HASH_LEN]);
 unsigned ctl_resp_load_replay(ctl_resp_t *r, const uint8_t *file, size_t len, ctl_now_t now);     /* how many locators went into recovery */
 
@@ -211,13 +217,17 @@ int ctl_resp_enroll(ctl_resp_t *r, ctl_now_t now, const char *name, uint32_t rig
  * peer has the key by now, or it was revoked; the window is closed. */
 int ctl_resp_approve(ctl_resp_t *r, ctl_now_t now, const char *name, const uint8_t fpr[CTL_FPR_LEN]);
 int ctl_resp_cancel(ctl_resp_t *r, ctl_now_t now);
-/* CTL_ERR_IO: the peer is gone from memory, but a restart would bring it back */
+/* CTL_ERR_IO: the peer is gone from memory, but a restart would bring it back.  The same name again stores it: CTL_OK then */
 int ctl_resp_revoke(ctl_resp_t *r, const char *name);
-int ctl_resp_reset_clock(ctl_resp_t *r, ctl_now_t now, const char *name, uint64_t *locked_until);
+/* The same without a word about its keys: with a new code they can be enrolled again.  Not when somebody else may have one of them */
+int ctl_resp_remove(ctl_resp_t *r, const char *name);
 /* CTL_ERR_BUSY: a peer has a PENDING key.  CTL_ERR_IO: `peers` or server.key could not be written, and there is no NEXT. */
 int ctl_resp_rotate_server(ctl_resp_t *r, bool drop_pending);
 /* CTL_ERR_BUSY: an enrollment window is open.  CTL_ERR_LIMIT: *unconfirmed peers have not confirmed NEXT, and force is not set. */
 int ctl_resp_rotate_finish(ctl_resp_t *r, ctl_now_t now, bool force, unsigned *unconfirmed);
 int ctl_resp_find_peer(const ctl_resp_t *r, const char *name);
+/* A new permissions-ceiling, or cb.allowed() has a new answer.  What has become narrower holds for open sessions as well: one from an address that is not allowed any more ends without
+ * an octet, one that has lost a right with CLOSE.  How many ended */
+unsigned ctl_resp_policy(ctl_resp_t *r, ctl_now_t now, uint32_t ceiling);
 
 #endif

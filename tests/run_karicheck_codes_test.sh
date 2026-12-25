@@ -185,6 +185,24 @@ cfix conf.zone.program-user-same 'options { user "nobody"; allow-program-zones y
 cfix conf.zone.program-user-unknown 'options { allow-program-zones yes; }; zone "p.test" { type program; program "/bin/sh"; program-user "no-such-user-karidns-test"; };'
 # a system account that other programs run as (the check is by name: the account need not exist on this host)
 cfix conf.zone.program-user-shared 'options { allow-program-zones yes; }; zone "p.test" { type program; program "/bin/sh"; program-user "www"; };'
+# 0.8 B1: the remote control channel.  /usr/bin/true passes every check that needs no OpenSSL, /usr/bin/false fails its "self-test"
+RCF="ctrl-path \"/usr/bin/true\"; tx-path \"/usr/bin/true\"; state-dir \"$T/rc-no-such\"; admin-socket \"$T/rc-no-such/a.sock\";"
+RCU='listen-on { 127.0.0.1; }; user "nobody"; tx-user "daemon";'
+cfix conf.remote-control.placement "remote-control { $RCU };"
+cfix conf.remote-control.user "options { remote-control { listen-on { 127.0.0.1; }; user \"no-such-user-karidns-test\"; tx-user \"daemon\"; $RCF }; };"
+cfix conf.remote-control.program "options { remote-control { $RCU ctrl-path \"$T/no-such-program\"; }; };"
+cfix conf.remote-control.self-test "options { remote-control { $RCU ctrl-path \"/usr/bin/false\"; tx-path \"/usr/bin/true\"; }; };"
+cfix conf.remote-control.directory "options { remote-control { $RCU $RCF }; };"
+cfix conf.remote-control.ceiling "options { remote-control { $RCU $RCF permissions-ceiling { read; reload; }; }; };"
+cfix conf.remote-control.allow-from "options { remote-control { $RCU $RCF }; };"
+cfix conf.remote-control.rate "options { remote-control { $RCU $RCF bulk-rate-limit 2G; }; };"
+if [ $IS_ROOT = 1 ]; then      # nobody to run the self-test as
+    cfix conf.remote-control.not-run "options { remote-control { listen-on { 127.0.0.1; }; user \"no-such-user-karidns-test\"; tx-user \"daemon\"; $RCF }; };"
+else                           # a directory that this user cannot look into
+    mkdir -p "$T/rc-closed/state"; chmod 000 "$T/rc-closed"
+    cfix conf.remote-control.not-run "options { remote-control { $RCU ctrl-path \"/usr/bin/true\"; tx-path \"/usr/bin/true\"; state-dir \"$T/rc-closed/state\"; }; };"
+    chmod 755 "$T/rc-closed"
+fi
 # the list of source addresses (karidns.conf.sample used to print it with its notify-source; the sample no longer sets one, review karidns.conf.sample [6])
 cfix conf.xfr-source.list 'options { notify-source 192.0.2.1; transfer-source 192.0.2.2; };'
 

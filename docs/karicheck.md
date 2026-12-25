@@ -422,6 +422,7 @@ Severity is the usual one of the code; a check whose severity the configuration 
 | `conf.wire-cache.max-records` | error | wire-cache-max-records is not a non-negative integer |
 | `conf.control-channel.placement` | error | control-channel is written inside options { } |
 | `conf.control-channel.option` | error | an unknown option in control-channel { } |
+| `conf.remote-control.placement` | error | remote-control is written outside options { } |
 | `conf.view.name-length` | error | a view name is too long |
 | `conf.view.name-reserved` | error | a view has the name the zone store keeps the secondaries' copies under (_karidns-xfr) |
 | `conf.view.duplicate` | error | a view is defined twice |
@@ -434,6 +435,14 @@ Severity is the usual one of the code; a check whose severity the configuration 
 | `conf.tls.expired` | warning | the certificate of a tls statement has expired or is not valid yet |
 | `conf.tls.clients` | warning | tls-clients needs more open files than this process may have: under the same limit karidns takes fewer clients over TLS |
 | `conf.tls.program` | error | karidns-tls, the program of the DNS-over-TLS listeners, is missing or fails the ownership, mode or execute checks |
+| `conf.remote-control.user` | error | user or tx-user of remote-control does not exist, is root, or is the user of something else |
+| `conf.remote-control.program` | error | karidns-ctrl or karidns-ctrl-tx is missing or fails the ownership, mode or execute checks |
+| `conf.remote-control.self-test` | error | karidns-ctrl does not pass its self-test: its OpenSSL has no ML-KEM and ML-DSA |
+| `conf.remote-control.directory` | error | state-dir, the directory of admin-socket or /var/empty is missing, or has the wrong owner, mode or contents |
+| `conf.remote-control.not-run` | note | a check of remote-control needs root or the user of karidns-ctrl, and was not made |
+| `conf.remote-control.ceiling` | note | permissions-ceiling lets remote peers reload the configuration |
+| `conf.remote-control.allow-from` | note | remote-control has no allow-from: its port takes datagrams from everywhere |
+| `conf.remote-control.rate` | note | bulk-rate-limit is above 1G |
 | `conf.xfr-source.list` | info | the transfer and NOTIFY source addresses |
 | `conf.startup-notify-rate` | note | startup-notify-rate is accepted but has no effect |
 | `conf.transfers-in-zero` | warning | transfers-in 0: no zone is transferred in |

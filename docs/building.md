@@ -9,7 +9,7 @@
 ```sh
 ./configure [--prefix=DIR] [--sysconfdir=DIR] [--libexecdir=DIR] [--with-db-drivers=auto|none|sqlite3|postgresql|"sqlite3 postgresql"]
             [--with-idn2=auto|yes|no] [--with-openssl=DIR] [--march=native|none|V] [CC=cc] [CFLAGS=...] [LDFLAGS=...]
-make                  # karidns, karidns-tls, dag, karictl, karicheck, karidns-tapstat, dnsqps, dnsherd
+make                  # karidns, karidns-tls, karidns-ctrl, karidns-ctrl-tx, dag, karictl, karicheck, karidns-tapstat, dnsqps, dnsherd
 make karidns-dbloader karidns-zone
 make distclean        # make clean, and remove config.mk and config.log
 ```
@@ -67,7 +67,7 @@ A few things are not in `config.mk` on purpose:
 
 ```sh
 ./configure                         # its summary shows the DB drivers it found ("DB drivers    sqlite3")
-make                                # karidns, karidns-tls, dag, karictl, karicheck, karidns-tapstat, dnsqps, dnsherd
+make                                # karidns, karidns-tls, karidns-ctrl, karidns-ctrl-tx, dag, karictl, karicheck, karidns-tapstat, dnsqps, dnsherd
 make karidns-dbloader karidns-zone  # only when ./configure found DB drivers: make install installs these too then
 make install                        # as root
 make install DESTDIR=/tmp/stage     # staged: the files land under /tmp/stage/usr/local/...
@@ -84,6 +84,7 @@ make uninstall                      # removes what make install put there
 | `install-db-sql` | those SQL files alone | `DATADIR/db` |
 | `install-webadmin-program` | the program of `karidns-webadmin` alone, without the wrapper, the rc script and the sample (the Debian package adds its own) | `LIBEXECDIR/karidns-webadmin` |
 | `install-signer`, `install-webadmin` | the Node.js programs with `node_modules` (run `npm ci --omit=dev --ignore-scripts` in `signer/` or `webadmin/` first), the wrapper, the rc script, the sample configuration | `LIBEXECDIR/karidns-signer/`, `LIBEXECDIR/karidns-webadmin/`; `SBINDIR`; `RCDIR`; `SYSCONFDIR/karidns` |
+| `install-ctrl` (0.8; not a part of `install`) | `karidns-ctrl`; `karidns-ctrl-tx` | `BINDIR`; `LIBEXECDIR` |
 | `install-man-X` | the manual pages of X (`server`: karidns(8), karidns.conf(5), karictl(8), karicheck(8), karidns-tapstat(1); `dag`: dag(1), dag-replay(1), dnsqps(1), dnsherd(1); `db`: karidns-dbloader(8), karidns-zone(8); `signer`, `webadmin`) | `MANDIR/manN` (`PREFIX/share/man`) |
 | `install-docs-X` | the Markdown manuals of X | `DOCDIR` (`PREFIX/share/doc/karidns`) |
 | `install` | `install-server`, `install-dag`, `install-man` and `install-docs` of both, and `install-db` with its pages and manuals when `DB_DRIVERS` is not empty | |
@@ -107,6 +108,12 @@ Every target has an `uninstall-...` twin; `make uninstall` is the twin of `make 
 ```
 
 `packaging/freebsd/build_tools_pkg.sh [--db sqlite3|postgresql|both] [--no-build] [version] [output_dir]` (0.8) builds the FreeBSD package `karidns-tools`: `karidns-zone`, `karicheck` and their manual pages, for a host that runs `karidns-webadmin` without the server. It provides what `karidns-webadmin` requires, as the server packages with a database do; install one of them, not both. It cannot be installed beside a server package, the plain `karidns` included (docs/distribution.md 2.8). `karicheck db` does not work with it: that check runs `karidns-dbloader`, which only the database packages hold.
+
+`packaging/freebsd/build_ctrl_pkg.sh [--openssl PREFIX] [--no-build] [version] [output_dir]` (0.8) builds the FreeBSD package `karidns-ctrl` (docs/distribution.md 2.9).
+
+**`karidns-ctrl` needs OpenSSL 3.5 or later at run time.** With an older one it builds (OpenSSL 3.0 is enough for that), and `karidns-ctrl --self-test` and every command say what is missing. FreeBSD 15.1 has 3.5 in the base system. Elsewhere name the prefix of another OpenSSL: `make CTRL_OPENSSL=/usr/local karidns-ctrl`. Only `karidns-ctrl` uses it then; the server stays with the one of the system. `serve` and `karidns-ctrl-tx` are for FreeBSD; the client commands also build on Linux.
+
+`packaging/linux/build_ctrl_deb.sh [--no-build] [version] [output_dir]` (0.8) builds the Debian package `karidns-ctrl` with the client commands, for Debian 13 and Ubuntu 26.04 (docs/distribution.md 3.5). It is built on Ubuntu 24.04, which cannot run it.
 
 `packaging/linux/build_webadmin_deb.sh [--no-build] [version] [output_dir]` (0.8) builds the two Debian packages of a WebAdmin host (built on Ubuntu 24.04; also for Ubuntu 26.04 and Debian 13), `karidns-tools` and `karidns-webadmin` (docs/distribution.md 3.4). `karidns-zone` and `karicheck` build on Linux with gcc and clang (`./configure --prefix=/usr --sysconfdir=/etc --with-db-drivers="sqlite3 postgresql"`, `libsqlite3-dev`, `libpq-dev`, `libidn2-dev`); `karidns`, `karidns-dbloader` and `karictl` do not. `tests/run_ci_tools_linux.sh` builds them with both compilers and runs their tests.
 

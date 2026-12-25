@@ -232,6 +232,7 @@ void ctl_rpc_finish(ctl_rpc_t *r, ctl_call_t *k, uint64_t mono, uint16_t status,
     if (k->op->flags & CTL_OPF_CHANGES) {
         len = ctl_rpc_shorten(tlv, len, cut);                            /* before the first answer, so that a repeated one is the same */
         tlv = cut;
+        if (status == CTL_ST_BUSY) idem_drop(r, k);                      /* it was not executed, and comes again with the same id (12.4a) */
         if (k->idem >= 0) {
             ctl_idem_t *e = &r->idem[k->peer][k->idem];
             e->state = IDEM_DONE;

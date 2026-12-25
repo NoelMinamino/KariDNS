@@ -136,11 +136,6 @@ static int w_save_peers(void *arg) {
             o->load.loc[n].key = x->key;
             o->load.loc[n].server = x->server;
             o->load.loc[n].locator = o->locator[n];
-            if (x->replay >= 0) {
-                const ctl_replay_rec_t *e = &W.r->replay.rec[x->replay];
-                o->load.loc[n].nblocks = e->nblocks;
-                memcpy(o->load.loc[n].block, e->block, sizeof(e->block));
-            }
             n++;
         }
     }

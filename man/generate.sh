@@ -37,6 +37,7 @@ page karidns.md 5 karidns.conf --only "$CONF" --name-desc 'the configuration fil
     --see-also 'karidns(8), karicheck(8), karictl(8)'
 page karictl.md 8 karictl
 page karicheck.md 8 karicheck
+page karidns-ctrl.md 8 karidns-ctrl --name-desc 'the remote control channel of KariDNS'
 page dag.md 1 dag
 page dag_replay.md 1 dag-replay
 page karidns-tapstat.md 1 karidns-tapstat

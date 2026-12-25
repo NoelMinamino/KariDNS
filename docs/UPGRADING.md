@@ -21,6 +21,13 @@ check (6). Section 6 also has the roll back.
 - After every later update of the package restart the server: a `karidns-tls` of another version than the running server ends at once, and DNS over TLS stays down until then (UDP and TCP go on).
 - A `named.conf` with `response-padding` gets a warning now.
 
+## From 0.7 to 0.8 (remote control)
+
+- **Nothing changes without a `remote-control` block** in `options`: no port is opened, and nothing is started.
+- To let another host control this server: install the package `karidns-ctrl` on both, write the block, open UDP port 954 for that host in the packet filter, run `ntpd` on both, `karicheck conf`, and a **restart**. Then `karictl remote enroll` ([karidns-ctrl(8)](karidns-ctrl.md)).
+- **Update the packages `karidns` and `karidns-ctrl` together**, and restart. With versions that do not fit, remote control stays down and the log says why; DNS is not affected.
+- `make` now also builds `karidns-ctrl` and `karidns-ctrl-tx`.
+
 ## From 0.7 to 0.8 (the signer)
 
 - **`karidns-signer` runs no BIND tool.** It makes the keys and signs with `karidns-signzone`, which every server package installs (`karidns` too; `karidns-zone`,
