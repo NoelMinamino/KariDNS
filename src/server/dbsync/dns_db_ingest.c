@@ -6343,10 +6343,6 @@ static void fetch_issue(ing_t *g) {
             if (!wq_wait(g, &q, &hold_place, &hold_tok, &hold_key, wq_deadline, wq_room, from_wq, dns_mono_ms())) wq_overflow(&q);
             continue;
           }
-          if (bulk) {                                       /* (0.7 WP7b: the scan stands before the zone again; it is asked for at the next pass) */
-            bulk_put_back(g, bulk_zid, bulk_back, bulk_np);
-            break;
-          }
           if (warm) {
             warm_add_ex(g, q.view, q.zone, hot, false);
             break;

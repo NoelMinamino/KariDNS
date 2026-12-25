@@ -15324,6 +15324,12 @@ static void klater_tick(const char *zone, time_t now, bool evict) {
     rcu_aux_read_unlock();
     CHECK_MSG(g_klater_out == evict, "%s was not taken out of memory in the middle of the tick", zone);
 }
+static char g_klater_asked[256];
+static int g_klater_asks;
+static void klater_ask(const char *view, const char *zone) {
+    g_klater_asks += strcmp(view, "default") == 0;
+    snprintf(g_klater_asked, sizeof(g_klater_asked), "%s", zone);
+}
 static void klater_cases(void) {
     const char *const zn = "nwm.test.";
     const int ipc0 = g_notify_ipc[0], ipc1 = g_notify_ipc[1];
@@ -15580,6 +15586,18 @@ static void klater_cases(void) {
             CHECK(dbreg_notify_owed_next(&cur, &zid, ov, sizeof(ov), oz, sizeof(oz)) && strcmp(ov, "default") == 0 && strcmp(oz, zo) == 0);
             CHECK(!dbreg_notify_owed_next(&cur, &zid, ov, sizeof(ov), oz, sizeof(oz)) && dbreg_notify_owed() == 1);
         }
+        if (!noapex) {                                                    /* the table has room: the control thread asks for the zone at each tick until it comes, and says it when that lasts */
+            void (*const ask0)(const char *, const char *) = g_query_bg_attach;
+            g_query_bg_attach = klater_ask;
+            g_klater_asks = 0;
+            log_count("zones have changed faster than notify-rate");
+            control_zone_notify_queue(t0 + 1);
+            CHECK_MSG(g_klater_asks == 1 && strcmp(g_klater_asked, zo) == 0 && dbreg_notify_owed() == 1 && atomic_load(&g_log_lines) == 0, "%d zone(s) asked for, the last %s (want 1, %s), %d line(s)", g_klater_asks, g_klater_asked, zo, atomic_load(&g_log_lines));
+            control_zone_notify_queue(t0 + 40);
+            CHECK_MSG(g_klater_asks == 2 && atomic_load(&g_log_lines) == 1, "after 39 s: asked for %d times (want 2), %d line(s) (want 1)", g_klater_asks, atomic_load(&g_log_lines));
+            log_count(NULL);
+            g_query_bg_attach = ask0;
+        }
         for (int again = 0; again < 1 + noapex; again++) {               /* (without an apex at the attach too the entry has the mark; memory-limit is faster than the tick: owed again) */
             if (noapex && !again) atomic_store(&dbreg_test_notify_noapex, 1000000);
             CHECK(attach_mem(zo, 10000));
@@ -15593,6 +15611,20 @@ static void klater_cases(void) {
         const int n = nt_take(last, 8);
         CHECK_MSG(n == 1 && last[0] == want && !in_memory(zo), "%s: %d NOTIFY(s) when there was room, the first to 192.0.2.%d (want 1, 192.0.2.%d)", zo, n, n > 0 ? last[0] : 0, want);
         (void)klater_due(t0 + 1000000, zo);
+    }
+    /* owed, and in memory when the control thread looks: its NOTIFY goes into the table and is sent */
+    {
+        dbdir_rec_t rec;
+        CHECK(attach_mem(zl, 10000) && dbdir()->rec_get("default", zl, &rec));
+        dbreg_test_notify_owe(rec.zid);
+        CHECK(dbreg_notify_owed() == 1);
+        control_zone_notify_queue(t0 + 41);
+        CHECK(dbreg_notify_owed() == 0);
+        control_zone_notify_queue(t0 + 42);
+        const int n = nt_take(last, 8);
+        CHECK_MSG(n == 1 && last[0] == 83, "a zone in memory that is owed a NOTIFY: %d sent (want 1)", n);
+        CHECK(evict_zone(zl));
+        (void)klater_due(t0 + 1000000, zl);
     }
     /* notify-rate holds the NOTIFYs back: they wait in the table, not as marks and not in the ring, and none is lost */
     {
@@ -15645,6 +15677,14 @@ static void klater_cases(void) {
     kc_change(zn, s, KDB_CH_DELETE, 0, 0, false);
 }
 /* 0.8: a changed version that nobody waits for goes to the store alone; how many may be on their way */
+static _Atomic bool g_kbulk_drain;
+static void *kbulk_drain(void *a) {                                       /* (the bucket of fetch-rate stays empty while this runs) */
+    while (atomic_load(&g_kbulk_drain)) {
+        (void)park_rate_take(dns_mono_ms(), false);
+        (void)poll(NULL, 0, 1);
+    }
+    return a;
+}
 static void kbulk_cases(void) {
     CHECK(db_ingest_test_bulk_mem_limit(0, 5000, false) == UINT32_MAX && db_ingest_test_bulk_mem_limit(4u << 20, 0, false) == UINT32_MAX);        /* (no limit; no size known yet) */
     CHECK(db_ingest_test_bulk_mem_limit(4u << 20, 5000, false) == 52 && db_ingest_test_bulk_mem_limit(4u << 20, 5000, true) == 8);
@@ -15678,6 +15718,36 @@ static void kbulk_cases(void) {
     CHECK_MSG(kw_stored(zm, 2, 10000) && !in_memory(zm) && dbreg_cache_over_limit(), "the new version is not stored: %s, in memory %d, over the limit %d", kc_recstr(zm), in_memory(zm), dbreg_cache_over_limit());
     dbreg_cache_set_limit(0);
     dbreg_cache_test_pause(false);
+    for (int i = 0; i < 2000 && kwin_told(zm, &other) < 1; i++) usleep(1000);
+    /* fetch-rate: no token is left for a version that no query waits for: it is not asked for, and it is once there are tokens again */
+    if (in_memory(zm)) CHECK(evict_zone(zm));
+    {
+        server_config_t *const cfg = acquire_config_snapshot();              /* (the cache thread takes it from here) */
+        CHECK(cfg != NULL);
+        if (cfg) cfg->database.fetch_rate = 1;
+        release_config_snapshot(cfg);
+        for (int i = 0; i < 500 && st_field("fetch", "rate") != 1; i++) usleep(10000);
+        CHECK(st_field("fetch", "rate") == 1);
+    }
+    pthread_t dt;
+    atomic_store(&g_kbulk_drain, true);
+    const bool d_on = pthread_create(&dt, NULL, kbulk_drain, NULL) == 0;
+    CHECK(d_on);
+    kc_pri(zm, sm, 3);
+    for (int i = 0; i < 20; i++) kc_poll(20);
+    CHECK_MSG(!kc_open(zm), "the new version was asked for without a token of fetch-rate");
+    atomic_store(&g_kbulk_drain, false);
+    if (d_on) pthread_join(dt, NULL);
+    kc_req_t *const r3 = kc_want(zm, 20000);
+    CHECK_MSG(r3 != NULL, "the new version is not asked for once there are tokens again");
+    {
+        server_config_t *const cfg = acquire_config_snapshot();
+        if (cfg) cfg->database.fetch_rate = 0;
+        release_config_snapshot(cfg);
+        for (int i = 0; i < 500 && st_field("fetch", "rate") != 0; i++) usleep(10000);
+    }
+    kc_send_pri(r3, sm, 3);
+    CHECK_MSG(kw_stored(zm, 3, 10000), "the new version is not stored: %s", kc_recstr(zm));
     for (int i = 0; i < 2000 && kwin_told(zm, &other) < 1; i++) usleep(1000);
     kc_change(zm, sm, KDB_CH_DELETE, 0, 0, false);
     kc_change(zn, s, KDB_CH_DELETE, 0, 0, false);
