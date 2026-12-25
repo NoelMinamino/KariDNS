@@ -12,6 +12,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -241,6 +242,7 @@ char *extract_socket_from_config(const char *path);
 char *extract_algorithm_from_config(const char *path);
 static char g_sock[200];
 static volatile int g_ctl_mode;
+static _Atomic int g_ctl_up;   /* the server thread runs */
 static const char *CTL_SECRET_B64 = "c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0";
 static const char *CTL_SECRET_RAW = "secretsecretsecretsecret";     /* CTL_SECRET_B64 decoded */
 static volatile int g_ctl_auth_ok;                                  /* mode 9: result of the HMAC check */
@@ -248,6 +250,7 @@ static const char *g_ctl_raw;                                         /* mode 9:
 
 static void *ctl_server(void *arg) {
     int ls = *(int *)arg;
+    atomic_store(&g_ctl_up, 1);
     for (;;) {
         int c = accept(ls, NULL, NULL);
         if (c < 0) break;
@@ -344,7 +347,11 @@ static void test_karictl(void) {
     struct sockaddr_un un; memset(&un, 0, sizeof(un)); un.sun_family = AF_UNIX;
     snprintf(un.sun_path, sizeof(un.sun_path), "%.100s", g_sock);
     if (bind(ls, (struct sockaddr *)&un, sizeof(un)) != 0 || listen(ls, 16) != 0) { perror("bind/listen (control socket)"); abort(); }
-    pthread_t t; pthread_create(&t, NULL, ctl_server, &ls);
+    atomic_store(&g_ctl_up, 0);
+    pthread_t t; assert(pthread_create(&t, NULL, ctl_server, &ls) == 0);
+    /* run_tool() fork()s: not beside a thread that is starting (under ASan the fork() can stand still for ever) */
+    for (int i = 0; i < 60000 && !atomic_load(&g_ctl_up); i++) usleep(1000);
+    assert(atomic_load(&g_ctl_up));
     char conf[600];
     snprintf(conf, sizeof(conf), "control-channel {\n  socket \"%s\";\n  algorithm \"hmac-sha256\";\n  secret \"%s\";\n};\n", g_sock, CTL_SECRET_B64);
     const char *cp = wfile("karictl.conf", conf);
