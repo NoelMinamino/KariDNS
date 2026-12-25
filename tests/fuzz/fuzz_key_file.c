@@ -1,10 +1,10 @@
 /*
  * fuzz_key_file.c - libFuzzer harness for what karidns-signzone reads DNSKEY records from (tools/admin/karidns_signzone.c, included, main renamed): a .key file (rr_read(),
- * key_file_read(), dnskey_from_text()) and the zone file of dsfromkey -f (load_dnskeys()).
+ * key_file_read()) and the zone file of dsfromkey -f (load_dnskeys()).
  *
  * The first octet chooses the zone name (plain, capital letters, special characters), the rest is the text.  Properties, besides no crash, no hang and no out-of-bounds access:
- *   - a .key file that key_file_read() accepts gives the same RDATA to dnskey_from_text(), and the DNSKEY RR written from it reads back as the same RDATA, by both readers and as a
- *     zone file with that one record (when the zone parser takes such a key)
+ *   - the DNSKEY RR written from a .key file that key_file_read() accepts reads back as the same RDATA, owner and TTL, and as a zone file with that one record (when the owner is the
+ *     zone and the zone parser takes such a key)
  *   - the DNSKEY records of a zone file are in canonical order, none twice (BIND's DNSKEY RRset)
  */
 #define main karidns_signzone_main
@@ -44,28 +44,22 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (!text) return 0;
     memcpy(text, data + 1, len);
     text[len] = '\0';
-    uint8_t rd[DNSSEC_DNSKEY_RDATA_MAX], rd2[DNSSEC_DNSKEY_RDATA_MAX];
-    size_t rl = 0, rl2 = 0;
-    char owner[512] = "";
-    const char *why = key_file_read(text, len, zone, rd, sizeof(rd), &rl);
-    bool found = dnskey_from_text(text, len, rd2, sizeof(rd2), &rl2, owner, sizeof(owner));
-    if (found && (rl2 < 5 || rl2 > sizeof(rd2) || rd2[2] != 3)) abort();
-    if (!why) {
-        if (!found || rl != rl2 || memcmp(rd, rd2, rl) != 0) abort();
-        static char line[2 * 4 * DNSSEC_DNSKEY_RDATA_MAX / 3 + 256];
-        int o = snprintf(line, sizeof(line), "%s 300 IN DNSKEY %u 3 %u ", zone, (unsigned)(rd[0] << 8 | rd[1]), rd[3]);
-        zd_b64_encode(rd + 4, rl - 4, line + o);
+    static keyfile_t k, k2;
+    if (key_file_read(text, len, &k) == NULL) {
+        char zf[NAME_FILE_MAX], nt[ZD_NAME_TEXT_MAX];
+        if (k.rl < 5 || k.rl > sizeof(k.rd) || k.rd[2] != 3 || !name_file_text(k.owner, zf, sizeof(zf))) abort();
+        for (const char *p = zf; *p; p++)               /* a file name has no other characters than these */
+            if (!isdigit((unsigned char)*p) && !islower((unsigned char)*p) && !strchr("-_.%", *p) && !(isxdigit((unsigned char)*p) && isupper((unsigned char)*p))) abort();
+        static char line[2 * 4 * DNSSEC_DNSKEY_RDATA_MAX / 3 + ZD_NAME_TEXT_MAX + 64];
+        int o = snprintf(line, sizeof(line), "%s %u IN DNSKEY %u 3 %u ", name_bind_text(k.owner, nt), k.ttl, (unsigned)(k.rd[0] << 8 | k.rd[1]), k.rd[3]);
+        zd_b64_encode(k.rd + 4, k.rl - 4, line + o);
         strcat(line, "\n");
-        if (key_file_read(line, strlen(line), zone, rd2, sizeof(rd2), &rl2) != NULL || rl != rl2 || memcmp(rd, rd2, rl) != 0 || g_dnskey_ttl > 0x7fffffffU) abort();
-        check_zone_file(line, strlen(line), zone, rd, rl);
+        if (key_file_read(line, strlen(line), &k2) != NULL || k.rl != k2.rl || memcmp(k.rd, k2.rd, k.rl) != 0 || k.ttl != k2.ttl || !name_is(k2.owner, k.owner)) abort();
+        if (name_is(k.owner, zone)) check_zone_file(line, strlen(line), zone, k.rd, k.rl);
     }
     bool include = false;                              /* ($INCLUDE reads files: not here) */
     for (size_t i = 0; i + 8 <= len && !include; i++) include = strncasecmp(text + i, "$INCLUDE", 8) == 0;
     if (!include) check_zone_file(text, len, zone, NULL, 0);
-    char zf[NAME_FILE_MAX];
-    if (owner[0] && name_file_text(owner, zf, sizeof(zf)))              /* a file name has no other characters than these */
-        for (const char *p = zf; *p; p++)
-            if (!isdigit((unsigned char)*p) && !islower((unsigned char)*p) && !strchr("-_.%", *p) && !(isxdigit((unsigned char)*p) && isupper((unsigned char)*p))) abort();
     free(text);
     return 0;
 }
