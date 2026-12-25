@@ -80,6 +80,10 @@ printf '%s\n' "$L [AXFR] (xfr.failed) 1" "$L [AXFR] (xfr.failed) 2" "$L [AXFR] (
 printf '%s\n' "$L [Zone] (zone.load.read) 1" "$L [Zone] (zone.load.read) 2" | alerts "today zone.load.read," "one message per code and window"
 printf '%s\n' "$L [Zone] (zone.load.read) 1" "$L [Zone] (zone.load.read) 2" |
     alerts "today zone.load.read,today zone.load.read," "-w 0: every line" -w 0
+for o in "-w 1h" "-n x"; do
+    out=$(printf '%s\n' "$L [Zone] (zone.load.read) 1" | sh "$MON/karidns-alert.sh" -x "$T/hook.sh" $o 2>&1); _st=$?
+    [ $_st = 64 ] && ok "$o: refused" || bad "$o: exit $_st, wanted 64" "$out"
+done
 
 echo "=== 3. karidns-textfile.sh ==="
 printf '#!/bin/sh\necho "karidns_zones 2"\nexit ${STUB_EXIT:-0}\n' > "$T/stub"; chmod 755 "$T/stub"

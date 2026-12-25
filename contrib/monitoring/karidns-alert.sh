@@ -18,6 +18,11 @@ while getopts t:x:w:n: o; do
     case $o in t) to=$OPTARG ;; x) prog=$OPTARG ;; w) window=$OPTARG ;; n) repeat=$OPTARG ;; *) exit 64 ;; esac
 done
 
+# digits only: with "1h" the comparisons below fail and nothing would ever be sent
+for v in "$window" "$repeat"; do
+    case $v in ''|*[!0-9]*) echo "$0: -w and -n take a whole number, not '$v'" >&2; exit 64 ;; esac
+done
+
 classify() {
     case $1 in
         start.config|start.bind|start.control-socket|start.running|start.identity|start.directory|start.sandbox|\
