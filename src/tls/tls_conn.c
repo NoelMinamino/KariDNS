@@ -288,6 +288,8 @@ void tls_front_end(tls_front_t *f, tls_conn_t *c, bool discard, int64_t now) {
   }
 }
 
+void tls_front_taken(tls_conn_t *c, int64_t ms, int64_t now) { c->idle_from = ms < now - c->idle_from ? c->idle_from + ms : now; }
+
 void tls_front_fail(tls_front_t *f, tls_conn_t *c, tls_why_t why) {
   if (c->state != TLS_C_FREE && c->state != TLS_C_GONE) over(f, c, why, false);
 }

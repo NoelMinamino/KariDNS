@@ -827,13 +827,13 @@ static void test_leave(void) {
     }
     CHECK(over && !left);
   }
-  /* one that says the same and then neither reads nor ends: it is cut after 10 s */
+  /* one that says the same and then neither reads nor ends: it is cut after 30 s */
   s = tls_dial_small(r);
   from = port_of(s);
   atomic_store(&r->size, 15000);             /* (all of it is in the kernel then) */
   const unsigned c0 = atomic_load(&why[TLS_WHY_CLIENT]);
-  CHECK(ask(s, 301, 40) && SSL_shutdown(s) == 0 && answered(s, 5000) && WAIT_FOR(in_kernel_as(r, from, "FIN_WAIT_1", NULL), 10000));      /* (our end is on its way: the 10 s have begun) */
-  atomic_fetch_add(&g_tls_test_later_ms, 4000);
+  CHECK(ask(s, 301, 40) && SSL_shutdown(s) == 0 && answered(s, 5000) && WAIT_FOR(in_kernel_as(r, from, "FIN_WAIT_1", NULL), 10000));      /* (our end is on its way: the 30 s have begun) */
+  atomic_fetch_add(&g_tls_test_later_ms, 24000);
   CHECK(!WAIT_FOR(atomic_load(&why[TLS_WHY_CLIENT]) != c0, 1300) && in_kernel(r, from));
   atomic_fetch_add(&g_tls_test_later_ms, 7000);
   CHECK(WAIT_FOR(atomic_load(&why[TLS_WHY_CLIENT]) == c0 + 1, 10000) && WAIT_FOR(!in_kernel(r, from), 10000));
@@ -877,6 +877,86 @@ static void test_leave(void) {
   hangup(s);
   hangup(quiet);
   hangup(deaf);
+}
+
+/* An answer of 60 KB for a client that is slow: all of it is in the kernel at once, and what counts is what the client takes from there */
+static void test_tail(void) {
+  rig_t *const r = rig_ready();
+  _Atomic unsigned *const why = r->closed;
+  SSL *const old = tls_dial(r, NULL, NULL, NULL);
+  char raw[4096];
+/* So much later; and karidns-tls has looked at its deadlines, and has heard how much room there is */
+#define LATER(ms) do { atomic_fetch_add(&g_tls_test_later_ms, (ms)); atomic_store(&r->size, 0); for (int j_ = 0; j_ < 3; j_++) CHECK(ask(old, 7, 20) && hear(old, 12) == 7); atomic_store(&r->size, 60000); } while (0)
+  /* it stands still for 45 s: the idle time is over after 30 s, but the end waits, and everything arrives */
+  SSL *s = tls_dial_small(r);
+  unsigned from = port_of(s);
+  atomic_store(&r->size, 60000);
+  CHECK(ask(s, 310, 40) && WAIT_FOR(stuck(r, from), 10000));
+  LATER(31000);
+  CHECK(WAIT_FOR(in_kernel_as(r, from, "FIN_WAIT_1", NULL), 10000));
+  LATER(14000);
+  CHECK(atomic_load(&why[TLS_WHY_IDLE]) == 0 && hear_slowly(s, 310, 60000) && ends_well(s));
+  hangup(s);
+  CHECK(WAIT_FOR(atomic_load(&why[TLS_WHY_IDLE]) == 1, 10000));
+  /* 1,000 octets a second, for a minute: the idle time begins when it has everything.  (OpenSSL takes a record of 16 KB from the socket at a time, the last one some 15 s before we
+   * have read it all) */
+  s = tls_dial_small(r);
+  from = port_of(s);
+  CHECK(ask(s, 311, 40) && WAIT_FOR(stuck(r, from), 10000));
+  static uint8_t all[60002];
+  for (int i = 0; i < 12; i++) {
+    CHECK(read_all(s, all + i * 5000, i < 11 ? 5000 : 5002));
+    LATER(5000);
+  }
+  CHECK(all[0] == 60000 >> 8 && all[1] == (60000 & 255) && all[60001] == (uint8_t)(311 + 59999));
+  LATER(10000);
+  CHECK(ask(s, 312, 40) && hear(s, 60000) == 312 && atomic_load(&why[TLS_WHY_IDLE]) == 1);
+  hangup(s);
+  CHECK(WAIT_FOR(atomic_load(&why[TLS_WHY_CLIENT]) == 1, 10000));
+  /* the same from one that has said that it will ask no more: the end waits for as long, and 10 s for its own end when it has everything */
+  s = tls_dial_small(r);
+  from = port_of(s);
+  CHECK(ask(s, 315, 40) && SSL_shutdown(s) == 0 && WAIT_FOR(in_kernel_as(r, from, "FIN_WAIT_1", NULL), 10000));
+  for (int i = 0; i < 12; i++) {
+    CHECK(read_all(s, all + i * 5000, i < 11 ? 5000 : 5002));
+    if (i < 8) LATER(5000);                /* (40 s: a while later its kernel has everything) */
+  }
+  CHECK(all[60001] == (uint8_t)(315 + 59999) && ends_well(s) && WAIT_FOR(in_kernel_as(r, from, "FIN_WAIT_2", NULL), 10000));
+  LATER(0);
+  LATER(12000);
+  CHECK(WAIT_FOR(atomic_load(&why[TLS_WHY_CLIENT]) == 2, 10000));
+  hangup(s);
+  /* a little now and then, which would take six minutes: what its small buffer holds, 4 KB each 25 s, makes good 8 s of them, and it is cut */
+  s = tls_dial_small(r);
+  from = port_of(s);
+  CHECK(ask(s, 313, 40) && WAIT_FOR(stuck(r, from), 10000));
+  int n = 0;
+  long got = 0;
+  for (; n < 12 && atomic_load(&why[TLS_WHY_IDLE]) == 1; n++) {
+    CHECK(answered(s, 10000));             /* (all of it is read: then its kernel tells ours at once that there is room, and not when that asks, seconds later) */
+    for (ssize_t k; (k = recv(SSL_get_fd(s), raw, sizeof(raw), MSG_DONTWAIT)) > 0;) got += k;
+    for (int i = 0; i < 5; i++) LATER(5000);
+    (void)WAIT_FOR(atomic_load(&why[TLS_WHY_IDLE]) != 1, 200);
+  }
+  printf("  %ld octets, some each 25 s: cut after %d s\n", got, n * 25);
+  CHECK(n >= 3 && n <= 7 && got < 50000 && WAIT_FOR(!in_kernel(r, from), 10000));
+  hangup(s);
+  /* nothing at all: the idle time, and 30 s */
+  s = tls_dial_small(r);
+  from = port_of(s);
+  CHECK(ask(s, 314, 40) && WAIT_FOR(stuck(r, from), 10000));
+  LATER(31000);
+  CHECK(WAIT_FOR(in_kernel_as(r, from, "FIN_WAIT_1", NULL), 10000));
+  LATER(24000);
+  CHECK(!WAIT_FOR(atomic_load(&why[TLS_WHY_IDLE]) != 2, 300) && in_kernel(r, from));
+  LATER(7000);
+  CHECK(WAIT_FOR(atomic_load(&why[TLS_WHY_IDLE]) == 3, 10000) && WAIT_FOR(!in_kernel(r, from), 10000));
+  hangup(s);
+#undef LATER
+  hangup(old);
+  atomic_store(&r->size, 0);
+  rig_stop(r, 0);
+  atomic_store(&g_tls_test_later_ms, 0);
 }
 
 /* Octets that are no TLS, or TLS no more: that connection is over and no other */
@@ -1928,7 +2008,7 @@ int main(void) {
   if (!g_cli || !g_cli12) return 1;
   SSL_CTX_set_max_proto_version(g_cli12, TLS1_2_VERSION);
   static const struct { const char *name; void (*f)(void); } part[] = {
-    { "queries and ends", test_basic }, { "octets one at a time, many messages at once", test_pieces }, { "clients that do not read", test_slow }, { "the end while queries are open", test_ends }, { "what is left of a connection", test_leave },
+    { "queries and ends", test_basic }, { "octets one at a time, many messages at once", test_pieces }, { "clients that do not read", test_slow }, { "the end while queries are open", test_ends }, { "what is left of a connection", test_leave }, { "a slow client and the end of its answer", test_tail },
     { "garbage", test_garbage }, { "records without an end", test_no_end }, { "certificates", test_certificates }, { "curves and tickets", test_handshakes }, { "many clients", test_many }, { "a Backend that breaks the link", test_broken },
     { "sleep", test_sleeps }, { "no descriptor left", test_full_table }, { "reloads in between", test_reload_between }, { "time limits", test_time },
     { "the share of the handshakes: the arithmetic", test_share_count }, { "... and who is next", test_share_sources }, { "... and with clients", test_share },

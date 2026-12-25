@@ -35,8 +35,13 @@
 #define PEM_MAX (1024 * 1024)
 #define LOG_PER_S 5                        /* lines about failed handshakes a second: anybody can cause them */
 #define TICK_MS 100                        /* the deadlines are looked at this often at most */
-#define LEAVE_MS 10000                     /* what is on its way to a client whose connection has ended well gets this long, and the client to end it too.  With TLS_HANDSHAKE_MS or TLS_LAST_MS before it
-                                            * this is within what the Backend waits for the end (TLS_END_TICKS) */
+#define LEAVE_MS 10000                     /* the client has everything, close_notify and FIN too: it gets this long to end the connection as well.  When the Backend has asked for the end, this holds for what is
+                                            * on its way too: with TLS_LAST_MS before it, it is within what the Backend waits (TLS_END_TICKS) */
+#define TAIL_RATE 500                      /* octets a second.  What the kernel still has for a client is waited for while he takes it: he may stand still for TLS_STALL_MS, and each octet that he takes makes
+                                            * good 2 ms of that.  So a client that is slow gets everything, and one that takes an octet now and then, to keep our memory, is cut */
+#define TAIL_SMALL 16384                   /* so much can be on its way without a look: most answers are smaller, and the end of the connection waits for them in any case */
+#define LOOK_MS 5000                       /* how much he has taken is looked at this often */
+#define UNKNOWN INT64_MIN
 #define ALERT_MS 2000                      /* ... and an alert this long: a client whose handshake failed, or that broke the rules of TLS, has no more to come */
 #define PATIENCE_MS 500                    /* a client that gives up after it has waited this long for its handshake shows that the wait is too long, and not that it changed its mind */
 #define OLDEST_EVERY 4                     /* while the newest is next: of so many handshakes that are begun one is that of the oldest, or a client that has patience would wait for nothing behind those that have none */
@@ -62,6 +67,12 @@ typedef struct client {                    /* by slot, beside its tls_conn_t */
   bool empty;                              /* the client's kernel has all that we have sent */
   bool eof;                                /* the client sends no more */
   int64_t leave_ms;                        /* the connection is over and waits for these two, not longer than until then (0: it does not) */
+  bool patient;                            /* ... which is put off while the client takes what is on its way */
+  bool tail;                               /* EVFILT_EMPTY is to say when the client's kernel has the last answers */
+  bool looking;                            /* the next EVFILT_WRITE says how much room there is, and not that there is some again */
+  uint32_t sent;                           /* octets since all was taken, as far as we know */
+  int64_t look_ms;                         /* when the room is looked at next (0: never) */
+  int64_t room;                            /* what it was then; UNKNOWN: something was sent since */
   int64_t since_ms;                        /* on the list of handshakes since then */
   uint32_t own_us;                         /* what its handshake has cost so far */
   uint16_t source;                         /* its place in tls_sources_t */
@@ -91,6 +102,7 @@ struct tls_proxy {
   unsigned newest_n;                       /* ... and how many have been begun since: every OLDEST_EVERY-th is the oldest all the same */
   unsigned nopen;                          /* clients' sockets here */
   unsigned nleave;                         /* ... and those of them whose connection is over */
+  unsigned ntail;                          /* ... and those with a tail */
   tls_sleeper_t sleeper;
   int64_t tick_ms, deadline_ms;            /* the last look at the deadlines, and the next one of them (-1: none) */
   int64_t ticket_ms;                       /* when the ticket keys were made */
@@ -221,14 +233,50 @@ static void client_gone(tls_proxy_t *p, tls_conn_t *c, client_t *k) {
   SSL_free(k->ssl);
   close(k->fd);                            /* (its events go with it) */
   p->nleave -= k->leave_ms != 0;
+  p->ntail -= k->tail;
   *k = (client_t){ .fd = -1 };
   p->nopen--;
   tls_front_closed(&p->f, c);
 }
 
+/* How much of the socket's buffer is free?  (An event says it: the socket has no right to ioctl().)  A client that takes something makes room */
+static void look(tls_proxy_t *p, client_t *k, int64_t now) {
+  k->look_ms = now + LOOK_MS;
+  if (k->full || (k->leave_ms == 0 && conn_of(p, k)->out.octets > 0)) return;      /* (there is more to send: its own limit holds) */
+  struct kevent ev;
+  EV_SET(&ev, (uintptr_t)k->fd, EVFILT_WRITE, EV_ADD | EV_ONESHOT, NOTE_LOWAT, 0, k);
+  k->looking = kevent(p->kq, &ev, 1, NULL, 0, NULL) == 0;
+}
+
+static void looked(tls_proxy_t *p, client_t *k, int64_t room, int64_t now) {
+  const int64_t ms = k->room != UNKNOWN && room > k->room ? (room - k->room) * 1000 / TAIL_RATE : 0;
+  k->looking = false;
+  k->room = room;
+  if (k->leave_ms == 0) tls_front_taken(conn_of(p, k), ms, now);
+  else if (k->patient) k->leave_ms = k->leave_ms + ms < now + TLS_STALL_MS ? k->leave_ms + ms : now + TLS_STALL_MS;
+}
+
+/* The last answer has gone to the kernel: the client is idle when his has it */
+static void tail(tls_proxy_t *p, const tls_conn_t *c, client_t *k, int64_t now) {
+  k->room = UNKNOWN;
+  if (k->tail || k->sent <= TAIL_SMALL || c->out.octets > 0 || c->state != TLS_C_UP || !watch(p, (uintptr_t)k->fd, EVFILT_EMPTY, EV_ADD | EV_ONESHOT, k)) return;
+  k->tail = true;
+  k->look_ms = now + LOOK_MS;
+  p->ntail++;
+}
+
+static void tail_over(tls_proxy_t *p, client_t *k) {
+  p->ntail -= k->tail;
+  k->tail = false;
+  if (k->leave_ms == 0) k->look_ms = 0;
+  k->sent = 0;
+}
+
 /* Our end of a connection: close_notify (RFC 7858 3.4, RFC 8446 6.1), a FIN, and EVFILT_EMPTY says when the client's kernel has all of it.  false: the kernel cannot do that now */
 static bool say_end(tls_proxy_t *p, client_t *k) {
   ERR_clear_error();
+  if (k->tail) (void)watch(p, (uintptr_t)k->fd, EVFILT_EMPTY, EV_DELETE, k);      /* (it may have fired already, and what follows is not taken yet) */
+  tail_over(p, k);
   k->empty = false;
   if (k->notify && SSL_shutdown(k->ssl) < 0 && SSL_get_error(k->ssl, -1) == SSL_ERROR_WANT_WRITE) return watch(p, (uintptr_t)k->fd, EVFILT_EMPTY, EV_ADD | EV_ONESHOT, k);      /* (no room: when it is empty) */
   k->notify = false;
@@ -250,7 +298,10 @@ static void client_close(tls_proxy_t *p, tls_conn_t *c, client_t *k, int64_t now
       client_gone(p, c, k);
       return;
     }
-    k->leave_ms = now + (c->clean ? LEAVE_MS : ALERT_MS);
+    k->patient = c->clean && c->why != TLS_WHY_ASKED;
+    k->leave_ms = now + (k->patient ? TLS_STALL_MS : c->clean ? LEAVE_MS : ALERT_MS);
+    k->look_ms = k->patient ? now : 0;     /* (at the next look at the deadlines: most have taken everything by then) */
+    k->room = UNKNOWN;
     p->nleave++;
   }
   /* (what the client still sends is of no use, but its FIN is behind it) */
@@ -260,6 +311,11 @@ static void client_close(tls_proxy_t *p, tls_conn_t *c, client_t *k, int64_t now
   if (n == 0) k->eof = true;
   if (n > 0 && !k->eof) tls_front_again(&p->f, c);
   if (k->empty && !k->fin && !say_end(p, k)) k->lost = true;
+  if (k->patient && k->empty && k->fin) {
+    k->patient = false;
+    k->leave_ms = now + LEAVE_MS;
+    k->look_ms = 0;
+  }
   if (k->lost || (k->empty && k->fin && k->eof) || now >= k->leave_ms) client_gone(p, c, k);
 }
 
@@ -296,6 +352,7 @@ static void leave_all(tls_proxy_t *p) {
 /* The socket is full: go on when it is not.  A kernel without memory for that ends the connection */
 static void when_writable(tls_proxy_t *p, tls_conn_t *c, client_t *k) {
   k->full = true;
+  k->looking = false;
   if (!watch(p, (uintptr_t)k->fd, EVFILT_WRITE, EV_ADD | EV_ONESHOT, k)) tls_front_fail(&p->f, c, TLS_WHY_LOST);
 }
 
@@ -416,7 +473,9 @@ static bool serve_write(tls_proxy_t *p, tls_conn_t *c, client_t *k, int64_t now)
   ERR_clear_error();
   if (SSL_write_ex(k->ssl, p->rec, n, &done) == 1) {
     k->wlen = 0;
+    k->sent += (uint32_t)done;
     tls_front_sent(&p->f, c, done, now);
+    tail(p, c, k, now);
     return true;
   }
   const int e = SSL_get_error(k->ssl, 0);
@@ -689,8 +748,14 @@ static bool events(tls_proxy_t *p, const struct kevent *ev, int n) {
       else if (ev[i].ident == (uintptr_t)p->c.chan_fd) p->openings = true;
       continue;
     }
-    if (ev[i].filter == EVFILT_WRITE) k->full = false;
-    if (ev[i].filter == EVFILT_EMPTY) k->empty = true;
+    if (ev[i].filter == EVFILT_WRITE && k->looking) looked(p, k, ev[i].data, now);
+    else if (ev[i].filter == EVFILT_WRITE) k->full = false;
+    if (ev[i].filter == EVFILT_EMPTY && k->tail) {
+      tail_over(p, k);
+      tls_front_taken(conn_of(p, k), INT64_MAX, now);
+    } else if (ev[i].filter == EVFILT_EMPTY) {
+      k->empty = true;
+    }
     if (ev[i].flags & EV_EOF && ev[i].filter == EVFILT_READ) k->eof = true;
     if ((ev[i].flags & EV_EOF) && ev[i].fflags != 0) k->lost = true;
     if (conn_of(p, k)->state == TLS_C_HANDSHAKE) shake_later(p, k, now);
@@ -715,8 +780,11 @@ static bool turn(tls_proxy_t *p) {
     p->tick_ms = now;
     p->deadline_ms = tls_front_tick(f, now);
     if (now - p->ticket_ms >= p->c.ticket_key_ms) new_ticket_keys(p, now);
-    for (unsigned i = 0; p->nleave > 0 && i < p->c.max_clients; i++)
-      if (p->cl[i].leave_ms != 0 && now >= p->cl[i].leave_ms) client_gone(p, &p->conn[i], &p->cl[i]);
+    for (unsigned i = 0; p->nleave + p->ntail > 0 && i < p->c.max_clients; i++) {
+      client_t *const k = &p->cl[i];
+      if (k->leave_ms != 0 && now >= k->leave_ms) client_gone(p, &p->conn[i], k);
+      else if (k->look_ms != 0 && now >= k->look_ms) look(p, k, now);
+    }
   }
   if (tls_front_queries(f) > 0) tls_bell(&p->c.mem->b_wait.v, TLS_WANT_DATA, &p->c.mem->t_rings, p->c.peer_bell_fd);
   return f->serve.head || (p->shake && tls_share_may(&p->share)) || (p->openings && p->committed);

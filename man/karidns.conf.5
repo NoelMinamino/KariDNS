@@ -1712,17 +1712,21 @@ from the handshake to the first query
 between queries
 \fBtls\-idle\-timeout\fR; else \fBtcp\-idle\-timeout\fR when it is written; else
 30 s, the default of BIND (plain TCP has 10 s here: a new TLS connection costs
-both sides a handshake)
+both sides a handshake). It begins when the client has the last answer
 .TP 8
 a client that does not read its answers
 30 s without progress; then the connection is reset, and what the client did not
 take is thrown away
 .TP 8
 the end of a connection
-10 s for the client to take what is on its way and to close its side too; it
-holds its place in \fBtls\-clients\fR for as long. 2 s after a handshake that
-failed or an error of TLS. When the server stops, 2 s for all clients together:
-one that does not read makes the stop take that long
+What is on its way to the client is waited for while the client takes it: it may
+stand still for 30 s, and a client that takes less than 500 octets a second for
+long uses these up. Then it has 10 s to close its side too. It holds its place
+in \fBtls\-clients\fR for as long. (BIND, and plain TCP here, leave the rest to
+the kernel, which has no limit: a client that takes an octet now and then keeps
+the connection for as long as it likes.) 2 s after a handshake that failed or an
+error of TLS. When the server stops, 2 s for all clients together: one that does
+not read makes the stop take that long
 .TP 8
 \fBedns\-tcp\-keepalive\fR tells
 \fBtls\-idle\-timeout\fR; else \fBtcp\-advertised\-timeout\fR when it is
@@ -1746,8 +1750,14 @@ work with the client's address as over TCP; dnstap names the protocol \fBDOT\fR.
 in BIND: a single address can hold all of them until its time is over, and then
 new clients are closed at once (reset); the log says so once a minute at most,
 and \fBtls.refused\fR counts them. UDP and plain TCP have places of their own
-and are not affected. Limit connections for each source with the packet filter
-where that matters (for example \fBmax\-src\-conn\fR of pf(4)).
+and are not affected. A crowd that connects at the same moment, for example
+after a restart, meets the queue of the system before that: until the server
+takes them, FreeBSD holds no more than \fBkern.ipc.soacceptqueue\fR connections
+for a listener, 128 by default, and refuses the others, which have to try
+again. Where many clients can come at once, raise it before the server starts
+(\fBsysctl kern.ipc.soacceptqueue=1024\fR: more is not asked for). This holds
+for plain TCP on port 53 as well. Limit connections for each source with the
+packet filter where that matters (for example \fBmax\-src\-conn\fR of pf(4)).
 .IP \(bu 2
 \fBA flood of handshakes.\fR Anybody can ask for a TLS handshake, and one costs
 the server up to milliseconds of CPU time. BIND does all of them. Here new
@@ -1786,9 +1796,7 @@ pf.conf(5)).
 .IP \(bu 2
 It is a share of time and not a number of handshakes, so it fits every key and
 host. Resumed sessions and client certificates count as what they cost. Time
-that is not used is saved up, a second of it, for a crowd: 1,000 clients with an
-EC key that come back at once after a restart cost less than that. A flood, too,
-has a whole CPU for the first second or so, and then its share.
+that is not used is saved up, 100 ms of it.
 .IP \(bu 2
 Queries on connections that are up never wait for it. A handshake that has begun
 is finished before another one begins. Then clients whose address (IPv6: whose
