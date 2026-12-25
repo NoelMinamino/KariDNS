@@ -66,7 +66,7 @@ done
 COMMON="user \"nobody\"; pid-file \"none\"; bind-address { 127.0.0.1; }; port $PORT; worker-threads 1;"
 KEYS="key \"reader\" { algorithm hmac-sha256; secret \"$RSECRET\"; };"
 cat > "$T/a.conf" <<EOC
-options { $COMMON allow-program-zones yes; program-zone-mode free; notify no; zone-store none; tcp-connection-reuse yes; dnstap { auth; }; dnstap-output unix "$T/no-collector"; };
+options { $COMMON allow-program-zones yes; program-zone-mode free; notify no; zone-store none; tcp-connection-reuse yes; querylog yes; dnstap { auth; }; dnstap-output unix "$T/no-collector"; };
 $KEYS
 control-channel { socket "$T/a.sock"; secret "$SECRET"; keys { "reader" read-only yes; }; };
 view "inside" {

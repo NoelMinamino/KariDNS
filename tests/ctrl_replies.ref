@@ -62,7 +62,7 @@ worker threads: <n>
 number of zones: 9 (0 automatic)
 debug level: 0
 xfers running: 0
-query logging is OFF
+query logging is ON
 response logging is OFF
 tcp clients: 0 (High-water: 4)
 zone versions and IXFR deltas, database zones: <n> bytes resident, <n> bytes retired
