@@ -1,0 +1,5 @@
+peers
+show
+cancel
+revoke name=a
+peers

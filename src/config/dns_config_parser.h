@@ -881,6 +881,37 @@ typedef struct {
   char text[48];       /* the address as text (messages, bind()) */
 } listen_addr_t;
 
+/* options { remote-control { } } (0.8 B1): the remote control channel, docs/kdctl1-spec.md 14.9 */
+#define KARIDNS_CTRL_LISTEN_MAX 8
+#define KARIDNS_CTRL_ALLOW_MAX 128
+#define KARIDNS_CTRL_DEFAULT_PORT 954
+#define KARIDNS_CTRL_DEFAULT_STATE_DIR "/var/db/karidns/ctrl"
+#define KARIDNS_CTRL_DEFAULT_SOCKET "/var/run/karidns/ctrl-admin.sock"
+#define KARIDNS_CTRL_DEFAULT_RATE 100000000u     /* bit/s */
+#define KARIDNS_CTRL_DEFAULT_PATH KARIDNS_PREFIX "/bin/karidns-ctrl"
+#define KARIDNS_CTRL_DEFAULT_TX_PATH KARIDNS_LIBEXECDIR "/karidns-ctrl-tx"
+/* the rights of permissions-ceiling: the bits of the wire (CTL_R_* of src/ctl/ctl_rpc.h; dns_ctrl_sup.c asserts that they are), not the CTLP_* of control-channel */
+enum { CTRL_CEIL_READ = 1, CTRL_CEIL_RELOAD = 2, CTRL_CEIL_RELOAD_ZONE = 4, CTRL_CEIL_RECONFIG = 8, CTRL_CEIL_NOTIFY = 16, CTRL_CEIL_RETRANSFER = 32, CTRL_CEIL_ROLLBACK = 64 };
+typedef struct {
+  uint8_t family;                /* AF_INET / AF_INET6 */
+  uint8_t prefix;
+  uint8_t addr[16];              /* network byte order, no bit behind the prefix */
+} ctrl_allow_t;
+typedef struct {
+  bool present;                  /* the block is there: karidns-ctrl is started */
+  char loc[300];
+  int listen_count;              /* restart-only, as the users and the paths */
+  listen_addr_t listen[KARIDNS_CTRL_LISTEN_MAX];
+  bool allow_set;                /* allow-from is written (reload) */
+  int allow_count;
+  ctrl_allow_t allow[KARIDNS_CTRL_ALLOW_MAX];
+  bool ceiling_set;
+  uint32_t ceiling;              /* CTRL_CEIL_*: read when it is not written (reload) */
+  uint64_t bulk_rate;            /* bit/s (reload) */
+  char *user, *tx_user;          /* required */
+  char *state_dir, *admin_socket, *ctrl_path, *tx_path;      /* NULL: the default */
+} remote_control_config_t;
+
 #define KARIDNS_TLS_NAME_MAX 63
 /* One listen-on / listen-on-v6 statement as written (kept until the configuration is freed): the list is matched against the interface
  * addresses of the start-up snapshot when the parse ends. */
@@ -961,6 +992,7 @@ typedef struct server_config_s {
   uint32_t tls_clients;         /* options { tls-clients } (restart-only): DNS-over-TLS connections at the same time; 0 = 200 */
   uint32_t tls_idle_timeout;    /* options { tls-idle-timeout }: ms; 0 = not written (cfg_tls_idle_ms()) */
   char *tls_proxy_path;         /* options { tls-proxy-path } (restart-only): the karidns-tls program; NULL = KARIDNS_TLS_DEFAULT_PROXY_PATH */
+  remote_control_config_t remote;      /* options { remote-control { } } */
   aml_t *blackhole;             /* options { blackhole }: requests from a matching address are dropped; NULL = not written (BIND default none) */
   char *user;
   char *group;
@@ -1103,6 +1135,10 @@ static inline uint32_t cfg_tls_initial_ms(const server_config_t *c) { return c->
 static inline uint32_t cfg_tls_handshake_ms(const server_config_t *c) {
   return c->tcp_initial_set && c->tcp_initial_timeout && c->tcp_initial_timeout < KARIDNS_TLS_HANDSHAKE_MAX_MS ? c->tcp_initial_timeout : KARIDNS_TLS_HANDSHAKE_MAX_MS;
 }
+static inline const char *cfg_ctrl_state_dir(const server_config_t *c) { return c->remote.state_dir ? c->remote.state_dir : KARIDNS_CTRL_DEFAULT_STATE_DIR; }
+static inline const char *cfg_ctrl_socket(const server_config_t *c) { return c->remote.admin_socket ? c->remote.admin_socket : KARIDNS_CTRL_DEFAULT_SOCKET; }
+static inline const char *cfg_ctrl_path(const server_config_t *c) { return c->remote.ctrl_path ? c->remote.ctrl_path : KARIDNS_CTRL_DEFAULT_PATH; }
+static inline const char *cfg_ctrl_tx_path(const server_config_t *c) { return c->remote.tx_path ? c->remote.tx_path : KARIDNS_CTRL_DEFAULT_TX_PATH; }
 static inline const char *cfg_tls_proxy_path(const server_config_t *c) { return c->tls_proxy_path ? c->tls_proxy_path : KARIDNS_TLS_DEFAULT_PROXY_PATH; }
 /* The view of that name (NULL = none, or name NULL / empty) */
 const view_config_t *config_find_view(const server_config_t *cfg, const char *name);
@@ -1361,9 +1397,13 @@ typedef struct {
 typedef struct {
   program_guard_who_t server;
   program_guard_who_t loader;
+  program_guard_who_t ctrl[2];  /* remote-control { user } and { tx-user } (0.8 B1): the end of a plugin kills every process of its user, theirs would be among them */
 } program_guard_live_t;
 /* The identities of cfg's options { user / group } and database { loader-user / loader-group } (the loader only with the database block on), looked up with `id` and `grp` */
 void program_guard_live_from_cfg(const server_config_t *cfg, program_ident_fn id, program_group_fn grp, void *arg, program_guard_live_t *live);
+/* 0.8 B1: remote-control { user; tx-user } can be used: they exist, are not root and not in group 0, and are no user of anything else: not of each other, the server, the loader (live) or
+ * a program zone of cfg.  Said in one place for the manager (ops->init() of dns_ctrl_sup.c) and karicheck.  who: [0] user, [1] tx-user, filled when it is true.  false: err */
+bool remote_control_users_check(const server_config_t *cfg, const program_guard_live_t *live, program_ident_fn id, void *arg, program_guard_who_t who[2], char *err, size_t errlen);
 typedef enum {
   PROGRAM_GUARD_OK = 0,
   PROGRAM_GUARD_NOT_ROOT,       /* karidns is not started by root: no plugin can run as a user of its own */

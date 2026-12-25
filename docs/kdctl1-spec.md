@@ -1,6 +1,6 @@
 # KariDNS Control Channel Protocol, version 1 (KDCTL/1): specification and threat model
 
-This document defines KDCTL/1, the remote control protocol of KariDNS, and the processes that will speak it. The protocol library is `src/ctl/`: wire formats, key schedule, handshake, enrollment, rotation, sessions, streams, RPC and bulk transfer, without a process or a socket. **No daemon and no command use it yet.** What sections 9.1, 12.7, 14 and 15 say about `karidns-ctrl`, `karidns-ctrl-tx`, `karictl remote` and the configuration describes the design they will follow.
+This document defines KDCTL/1, the remote control protocol of KariDNS, and the processes that speak it. The protocol library is `src/ctl/`: wire formats, key schedule, handshake, enrollment, rotation, sessions, streams, RPC and bulk transfer, without a process or a socket. `karidns-ctrl` and `karidns-ctrl-tx` are in `src/ctrld/`; their manual is [karidns-ctrl.md](karidns-ctrl.md). **The link between `karidns-ctrl` and the DNS process (KCW1, section 14.7) is not there yet:** every operation that needs the DNS process is answered with BACKEND_DOWN. Section 14.7 describes the design it will follow.
 
 The byte layouts, the transcript, the key schedule, the state machines and the limits are normative. Appendix B lists the points where the text leaves room and says what `src/ctl/` does; appendix A holds the constants. Sections 17, 19 and 20 of the design draft are not part of this document. The other sections keep their numbers, because the source code and the tests cite them.
 
@@ -417,7 +417,7 @@ The order is normative. Each step runs only if all earlier steps passed. Every f
 | S1 | Length is 1,200; type is 1 or 4; version, suite, `frag_count`, `msg_len`, `reserved` are the constants; `frag_index < frag_count` | ns | none |
 | S2 | Locator known and not revoked (keyed hash table). Type 4: equals the id of the open enrollment window | ns | none |
 | S3 | Source address allowed by `allow-from`, if configured | ns | none |
-| S4 | `abs(timestamp - now) <= W` (W = 120 s), `timestamp > last_ts[locator]`, not in a blocked interval of the locator (10.4), and the locator is not in recovery (7.3). EN1: only the first condition; `timestamp > last_ts` is checked after S9 (9.3) | ns | none |
+| S4 | `abs(timestamp - now) <= W` (W = 120 s), `timestamp > last_ts[locator]`, and the locator is not in recovery (7.3). EN1: only the first condition; `timestamp > last_ts` is checked after S9 (9.3) | ns | none |
 | S5 | MAC budget (8.3), then the datagram tag in constant time | ~5 us | budget |
 | S6 | Reassembly slot: find, or allocate within the caps (8.2) | ns | slot |
 | S7 | Message complete; padding is zero; HS1: params valid | <1 us | slot |
@@ -464,7 +464,7 @@ There is no periodic high-water mark of the wall clock on disk: it would help on
 
 *Price.* A damaged record locks out its peer for about 4 minutes. A crash in the middle of S14 can cause this. Records are 64 bytes, so damage to a whole sector affects every peer with a record in it: 8 records in 512 bytes, 64 in 4,096. Peers whose records are intact in both copies are not affected. WARNING in the log for each affected peer, with the end of the wait and the reminder that the clock has to be right by then.
 
-*Clock ahead during recovery.* If the wall clock was far *ahead* in step 1 or 3 and is corrected afterwards, `last_ts` lies in the future, and the peer stays locked out after the wait. Remedy: `karictl remote reset-clock NAME` (10.4).
+*Clock ahead during recovery.* If the wall clock was far *ahead* in step 1 or 3 and is corrected afterwards, `last_ts` lies in the future, and the peer stays locked out after the wait. `karictl remote peers` says until when; `karictl remote remove NAME` and a new enrollment end it at once (10.4).
 
 An HS1 that was *not* answered (lost, or over budget) can be delivered later by someone else within W. See section 16.4, L2.
 
@@ -589,6 +589,8 @@ This is intended: the control channel yields, DNS does not. **The price is that 
 | 40,000/s | 0.5 | 1.6 % | 18 % |
 | 200,000/s | 0.1 | 0.0001 % | 0.005 % |
 
+**Measured** (4 CPUs of an x86-64 server, plain DNS at 600,000 queries/s beside it, `call --timeout 5`, which repeats its attempt): all calls succeeded up to 20,000/s, 8 of 11 at 40,000/s and 4 of 9 at 200,000/s with short datagrams. This is better than the table, because the kernel does not drop at random: the six datagrams of a message come together, and there is room for a time after each reading. A larger socket buffer does not help. Above 20,000/s it is full whatever its size, and only the waiting time grows. The flood cost DNS what the same flood of a closed port costs; `karidns-ctrl` used at most 0.09 of a core.
+
 Confirmed sessions share the socket and lose the same share of their packets. The remedy is a packet filter in front of the port that admits only the peers' addresses (L1). Local `karictl` is not affected.
 
 ### 8.5 Protection of DNS
@@ -621,7 +623,7 @@ A responder sends handshake bytes only in S15. By then it has received six datag
 
 The manager creates `/var/run/karidns/ctrl-admin.sock` before the forks: owner root, mode 0600, in a directory that only root can write. It passes the listening descriptor to `karidns-ctrl` only. `karidns-ctrl` checks `getpeereid()` = uid 0 on every connection.
 
-`karictl remote enroll | approve | cancel | peers | revoke | rotate | reset-clock | show` connects to **this** socket, never to `control.sock`. The Backend has no descriptor, path or message for enrollment. A compromised Backend cannot open a window, approve or add a peer, or change rights.
+`karictl remote enroll | approve | cancel | peers | revoke | remove | rotate | show` connects to **this** socket, never to `control.sock`. The Backend has no descriptor, path or message for enrollment. A compromised Backend cannot open a window, approve or add a peer, or change rights.
 
 ### 9.2 Procedure
 
@@ -652,7 +654,7 @@ If the terminal of step 7 is lost, the window stays open for the rest of its tim
 - **There is no option that switches the approval off.** `--no-approve`, `--auto-approve` or anything with that effect MUST NOT be added: it would end up in scripts and undo the default. Automation uses 9.4, which loses no security.
 - The window stays open until the decision, not only until ENROLL_CONFIRM. Before the binding any valid EN1 is accepted. After it, only EN1 with the same pk_I and a larger timestamp (EN2 may have been lost). A valid EN1 with **another** key means that two parties know the code: the window closes at once, a PENDING peer is discarded, nothing is enrolled, and CRIT is logged. **This holds for every valid EN1 within W, also when its timestamp is not above `last_ts`.** Otherwise a thief who enrolls first with a timestamp ahead of the clock would keep the genuine client's EN1 from being looked at. Such an EN1 passes the budgets of S5 and S8 and the checks of S9 like any other. With the bound key, or if it is not valid, it is dropped silently and changes neither `last_ts` nor the window.
 - Invalid EN1 datagrams do not close the window. Otherwise an observer, who sees the enrollment id, could cancel every enrollment.
-- Key rules, for pk_I here and for pk_new in 10.1. Refused are: a key whose hash is in the revoked list; **the server's own key, current or NEXT (self-enrollment, pk_I = pk_R)**; a key that another peer already has. They are checked again when the peer is approved, because another peer can have got the key meanwhile; then the window closes and nothing is enrolled. KEY_ROTATE also refuses the key to which an open window is bound. The client in turn refuses an EN2 whose pk_R is its own key.
+- Key rules, for pk_I here and for pk_new in 10.1. Refused are: a key whose hash is in the revoked list; **the server's own key, current or NEXT (self-enrollment, pk_I = pk_R)**; a key that another peer already has. An EN1 with the right code, a valid signature and a refused key gets 0 bytes like any other, but the server logs a NOTICE once per window and says it on the socket of `enroll`: root waits for this client, and nobody else could tell it why nothing happens. Such an EN1 neither binds nor closes the window. They are checked again when the peer is approved, because another peer can have got the key meanwhile; then the window closes and nothing is enrolled. KEY_ROTATE also refuses the key to which an open window is bound. The client in turn refuses an EN2 whose pk_R is its own key.
 - The window and a PENDING peer are never written to disk. A restart discards both.
 - While a window is open, `rotate --server-key --finish` is refused with BUSY (10.2): the code and EN2 name the server key that `--finish` would delete.
 - After expiry, cancellation, rejection or success, EN1 is an unknown locator: 0 bytes.
@@ -692,13 +694,19 @@ A peer has at most two keys. KEY_ROTATE while one is PENDING replaces the PENDIN
 
 If the *server's* key may have been compromised, the same rule as above applies: the thief can sign as this server. Close an open enrollment window with `cancel`, create a new key with `rotate --server-key --finish --force` at once, and enroll all peers again.
 
-### 10.3 Revocation
+### 10.3 Revocation and removal
 
 `karictl remote revoke NAME`, local only, in this order: (1) write the peer table without the peer and with H(pk) of all its keys in the revoked list, `fsync`, rename, `fsync` the directory; (2) delete locators, slots and sessions in memory; (3) send FLUSH to the egress helper and wait for its answer, at most 1 s (14.2); (4) report success. No CLOSE is sent, also not in an open session.
 
 **From the end of (3) on the peer gets 0 bytes.** Between (2) and (3) datagrams that were already in the queue to the helper may still leave. If the helper does not answer in time, both processes are restarted, which empties the queue. A command that the Backend has already accepted is not recalled; `revoke` prints any such command.
 
-If (1) fails, the peer is still removed from memory, the command reports an ERROR, and the daemon logs CRIT, because a restart would bring the peer back.
+If (1) fails, the peer is still removed from memory, the command reports an ERROR, and the daemon logs CRIT, because a restart would bring the peer back. The daemon remembers that the file is behind: the same command again writes it, and so does every other change of `peers` that succeeds, with a NOTICE. The repeated command reports success in both cases, until another peer is enrolled under that name.
+
+The revoked list holds at most 16,384 hashes. A revocation MUST NOT fail for want of room: when the list is full the oldest hash goes, with a WARNING. That key could then be enrolled again, but only with a new code and a new approval.
+
+`karictl remote remove NAME` does the same in the same order, but puts nothing on the revoked list. It is for a host that is given up, and for a peer that is locked out because a clock was ahead (10.4). The same key can be enrolled again with a new code and a new approval. The peer then has a new locator, and whatever was recorded for the old one fails S2. If the change cannot be stored, the same command is repeated: `remove` after `remove`, `revoke` after `revoke`.
+
+**If somebody else may have the key, `revoke` is the right command, not `remove`.** Without a new code nobody gets in with a removed key either, but nothing would stop that key from being enrolled again.
 
 ### 10.4 Clock problems
 
@@ -708,21 +716,17 @@ If (1) fails, the peer is still removed from memory, the command reports an ERRO
 | Peer clock was ahead by less than W, then corrected | none: the peer uses `last_sent + 1`, which 7.1 allows up to W ahead. Close to W the server may stay silent until its clock has moved on; the retries cover that | - |
 | Peer clock was ahead by more than W (no handshake succeeded), then corrected | the client refuses to send (7.1 step 2) | `karidns-ctrl reset-clock --server NAME` **on the client** |
 | Server clock wrong | all peers silent | correct the clock; nothing else is needed if no handshake succeeded meanwhile |
-| Server **and** peer were both far ahead, handshakes succeeded, then both were corrected | `last_ts` and `last_sent` lie in the future: long lockout | **both**: `karictl remote reset-clock NAME` on the server and `karidns-ctrl reset-clock` on the client |
+| Server **and** peer were both far ahead, handshakes succeeded, then both were corrected | `last_ts` and `last_sent` lie in the future: long lockout | `karidns-ctrl reset-clock` on the client; on the server wait until that time has passed (`karictl remote peers` says until when), or `karictl remote remove NAME` and a new enrollment, with the same key |
 | Server clock jumps back while running | peers rejected until corrected | WARNING when wall time falls behind monotonic time by more than 5 s |
 | `replay` record damaged | the peers whose records are damaged wait about 4 minutes (7.3) | none needed, **if the clock error sum `e + b < 10 s`** (clock was not far ahead at the lost answer and is right by the end of the wait; otherwise a replay can occur if the newer copy was lost to storage corruption) |
-| The same, but the server's clock was far ahead at the start or during the wait, and was corrected later | recovery has written a `last_ts` in the future: long lockout after the wait | `karictl remote reset-clock NAME` on the server, for each affected peer |
+| The same, but the server's clock was far ahead at the start or during the wait, and was corrected later | recovery has written a `last_ts` in the future: long lockout after the wait | the same, for each affected peer |
 
 **Client side.** `karidns-ctrl reset-clock --server NAME` removes `last_sent`, under the lock of 7.1. This is safe: the responder alone decides what is new, and every attempt has fresh ephemeral keys. The worst result is silence.
 
-**Server side.** `reset-clock` sets `last_ts = now + W`. The old value stays relevant: genuine packets with timestamps in `(now + W, old last_ts]` may have been recorded and would become valid when that time comes. The interval is therefore stored as **blocked** for that locator, and S4 checks it. The order is normative:
-1. Write `peers` with the new blocked interval, durably.
-2. Only then lower `last_ts`: write both copies of the `replay` record, one after the other, durably.
-3. Only then use the new values in memory.
+**Server side.** There is no command that lowers `last_ts`. When it lies in the future, handshakes with timestamps up to it may have been recorded, and each of them would become valid when its time comes. They would have to stay refused until then, and the peer with them, so such a command could not let it in any earlier. Two things help instead:
 
-A crash after 1 leaves the peer locked out, not exposed; the command is repeated. A crash inside 2 leaves the higher or the lower value, and the interval covers both.
-
-Repeated resets take the **union** of the intervals. Overlapping ones are merged. At most 4 separate ones are kept per locator; a fifth is merged with its nearest neighbour together with the gap between them, which blocks more, never less. If `now` lies in a blocked interval, `reset-clock` says until when the peer stays locked out, and that enrolling it again is the way around. Blocked intervals disappear with their locator, that is, when a key is rotated; the command says so, and `show` lists them as "rotation due".
+- `karictl remote peers` shows until when a peer is out: `last_ts` if it is more than W ahead of the clock, or the end of the recovery wait (7.3), whichever is later. From then on a client whose clock is right gets in.
+- `karictl remote remove NAME` and a new enrollment (10.3) let it in at once. The new locator starts with `last_ts` = 0, and nothing can have been recorded for it.
 
 NTP is a documented requirement, on both sides. The boot order SHOULD start `ntpd` with an initial step before `karidns`. On the server the clock MUST be right at the latest when a recovery wait ends (7.3).
 
@@ -920,7 +924,7 @@ Limits, envelope included: request up to 64 KiB, response up to 1 MiB; 4,096 TLV
 | 0x0303 | ENROLL_CONFIRM | enrollment session, and nothing else there (9.2) | yes | new |
 | 0x0400-0x04ff | reserved for bulk operations | bulk-* | | |
 
-**Local only. No operation number exists for these, so they cannot be expressed on the wire:** `stop`, `trace` / `notrace`, `store compact | checkpoint | scrub`, `enroll`, `approve`, `cancel`, `peers`, `revoke`, `rotate --server-key`, `reset-clock`, and the test-only commands (`evict`, `xfr-delay`, `xfr-fail`, `rcu-hold`). `reload -force` is also local only: it releases the zone store's guard against mass deletion.
+**Local only. No operation number exists for these, so they cannot be expressed on the wire:** `stop`, `trace` / `notrace`, `store compact | checkpoint | scrub`, `enroll`, `approve`, `cancel`, `peers`, `revoke`, `remove`, `rotate --server-key`, and the test-only commands (`evict`, `xfr-delay`, `xfr-fail`, `rcu-hold`). `reload -force` is also local only: it releases the zone store's guard against mass deletion.
 
 A remote `reload` or `reconfig` reads the files on the server's disk. It carries no configuration data.
 
@@ -971,15 +975,20 @@ Every state-changing request is logged by the server at NOTICE with peer, operat
 ```
 karidns-ctrl call --server NAME [--timeout SEC] < requests.jsonl > responses.jsonl
 {"id":"1","op":"reload-zone","zone":"example.test","view":"internal"}
-{"id":"1","status":"ok","text":"reloaded"}
+{"id":"1","op":"reload-zone","status":"ok","request_id":"9f...","instance":"41...","text":"reloaded"}
 ```
+
+The complete contract (every field, status and exit code) is in [karidns-ctrl.md](karidns-ctrl.md).
 
 - One JSON object per line. All lines of one run share one session, in parallel up to the limits of 12.4a. **A caller should send its requests for a server in one run**: a handshake costs each side about 2.2 ms of CPU, and a peer gets one handshake per second (burst 4).
 - No key, code or secret appears in argv or in the output.
 - Exit codes: 0 all answered OK, 1 at least one answer is not OK, 2 usage or local error, 9 no answer (as `dag`).
 - The client connects its UDP socket before `cap_enter()` and then uses `send()` without an address, which capability mode allows. It needs no helper.
 - `--timeout` is the total time, including the wait for the lock of 7.1.
-- Other forms: `keygen` (9.4), `enroll` (9.2), `reset-clock` (10.4), `--self-test` (14.8).
+- What the client knows about a server (address, public key, locator) is its *profile*. It is a file in the client's state directory, or comes and goes over two descriptors (`--profile-fd`, `--profile-out-fd`) for a caller that keeps the profiles of its users elsewhere. A profile holds no private key, but it holds what the datagram tag is made of (6.6), so it is confidential.
+- **NEXT_KEY (10.2) and a profile over descriptors.** The client MUST have stored the new key before it confirms, and cannot know whether its caller has. So one run hands the profile out with the new key in it and does not confirm; a later run that gets this profile confirms, and only if the server still offers exactly this key: KEY_NEXT_ACK names no key.
+- Other forms: `keygen` (9.4), `enroll` (9.2), `rotate` (10.1), `reset-clock` (10.4), `--self-test` (14.8).
+- The client commands also run on Linux. There the program does not enter a sandbox after `connect()`; it says so in its manual.
 
 ## 13. Bulk transfer
 
@@ -1046,11 +1055,11 @@ Reserved now so that they need no wire change: operations 0x0400-0x04ff, object 
 ### 14.1 Processes
 
 ```
-manager (root) -- creates UDP sockets, admin socket, socketpairs; starts and restarts
-  |-- Backend (capability mode)      <== KCW1 socketpair ==>  karidns-ctrl serve
+manager (root) -- creates UDP sockets, admin socket, pipes; starts and restarts
+  |-- Backend (capability mode)      <== KCW1: two pipes, one for each direction ==>  karidns-ctrl serve
   |-- routers, broker, dbloader ...
   |-- karidns-ctrl serve   user karidns-ctrl      capability mode; keys, parsing, sessions
-  |        || SOCK_SEQPACKET pair, made by the manager
+  |        || a pipe for the records, a second one for the answers to FLUSH
   `-- karidns-ctrl-tx      user karidns-ctrl-tx   egress helper: chroot to an empty directory,
                                                   no keys; sends datagrams it is given
 ```
@@ -1065,9 +1074,25 @@ Both are children of the manager, each with its own binary, its own `fork` + `ex
 - The manager starts it directly. It is not a child of `karidns-ctrl`.
 - It begins as root and, before it reads any input: `closefrom()` above its descriptors, `chroot("/var/empty")` and `chdir("/")`, drops all groups, sets its GID and UID to `karidns-ctrl-tx`, and sets `RLIMIT_NOFILE`, `RLIMIT_NPROC` and `RLIMIT_CORE` to the minimum. It exits if any step fails, or if it can become root again.
 - The UID MUST differ from those of `karidns-ctrl`, the Backend and the DB loader. The manager and `karicheck` check this. The state directory is 0700 and owned by `karidns-ctrl`, and it is not reachable from the `chroot`.
-- Its descriptors: the UDP socket(s) with `CAP_SEND | CAP_CONNECT | CAP_EVENT`, its end of the socketpair, a pipe from the manager for `allow-from` and rates, and the log pipe.
+- Its descriptors: the UDP socket(s) with `CAP_SEND | CAP_CONNECT | CAP_EVENT`, the read end of the record pipe (`CAP_READ | CAP_EVENT`), the write end of the flush pipe (`CAP_WRITE`), a pipe from the manager for `allow-from` and rates, and the log pipe.
 
-**Records** on the socketpair: `kind (1) || family (1) || port (2) || address (16) || payload`. Kind 0 is SEND. Kind 1 is FLUSH, without payload: the helper answers one byte when every earlier record has been sent or dropped (used by 10.3). A send that gives EAGAIN is dropped; loss recovery handles it.
+**Records.** The protocol process writes them to the record pipe, one after the other. A pipe keeps no boundaries, so the header has the length:
+
+```
+ 0   1  kind       0 SEND, 1 FLUSH
+ 1   1  sock       index of the UDP socket, 0 to 7: the one that the client's datagram arrived on
+ 2   1  family     4 or 6: that of the socket
+ 3   1  reserved = 0
+ 4   2  port
+ 6   2  length     of the payload: 33 to 1,200 for SEND, 0 for FLUSH
+ 8  16  address    IPv4 in the first 4 bytes, the rest zero
+24   n  payload
+```
+
+- FLUSH: the helper writes one byte to the flush pipe when every earlier record has been sent or dropped (used by 10.3). There is one FLUSH at a time; any other byte on the flush pipe ends the pair.
+- A datagram for which the pipe has no room is dropped; loss recovery handles it. A write can also take a part of a record, because a record is longer than `PIPE_BUF`. The writer then finishes this record before anything else, and drops new datagrams until it is out.
+- A header that is not valid ends the helper: there is no place at which the stream could be picked up again.
+- A send that gives EAGAIN is dropped as well.
 
 **Independent guards.** The helper does not trust the protocol process. It checks each SEND itself and drops and counts what fails:
 
@@ -1075,7 +1100,7 @@ Both are children of the manager, each with its own binary, its own `fork` + `ex
 |---|---|
 | Length | payload 33 to 1,200 bytes |
 | Type | first byte 2, 3 or 5, the types a responder may send; second byte 1 |
-| Destination | port not 0; inside `allow-from` if configured; never the unspecified address, 0.0.0.0/8, 224.0.0.0/4, 240.0.0.0/4 (with 255.255.255.255) or ff00::/8. `SO_BROADCAST` is never set, so the kernel refuses the broadcast addresses of local networks |
+| Destination | port not 0; family of the socket; inside `allow-from` if configured; never the unspecified address, 0.0.0.0/8, 224.0.0.0/4, 240.0.0.0/4 (with 255.255.255.255), ff00::/8, fe80::/10 (a record has no scope id) or an IPv4-mapped address. `SO_BROADCAST` is never set, so the kernel refuses the broadcast addresses of local networks |
 | Rate, types 2 and 5 | 160 datagrams/s, burst 160 (20 answers/s of 8.3, at most 8 datagrams each) |
 | Rate, all | bytes: `bulk-rate-limit` + 10 %; datagrams: **the larger of 20,000/s and 1.5 x `bulk-rate-limit` / 9,600 bit** |
 
@@ -1085,30 +1110,35 @@ Both are children of the manager, each with its own binary, its own `fork` + `ex
 
 **The shared socket.** A send with a destination needs `CAP_CONNECT` as well as `CAP_SEND`, and the same right permits `connect()`. Both processes have descriptors of *one* socket. A compromised helper could connect it to some address. The kernel would then no longer find a socket for datagrams from anyone else and **would answer them with ICMP port unreachable** (`udp_usrreq.c`): a denial of service and a violation of R1 at once. **A second `connect()` with AF_UNSPEC makes it worse, not better:** `in_pcbdisconnect()` takes the socket out of the lookup hash and clears its local address, so it receives nothing any more, while `getpeername()` says ENOTCONN as on a healthy socket. The right cannot be withheld, so the state is watched:
 - The protocol process checks each UDP socket once per second and before each HS2 or EN2, with **two calls: `getpeername()` MUST fail with ENOTCONN, and `getsockname()` MUST return exactly the address and port that the manager bound.** Anything else: CRIT, and exit with a code of its own.
-- **The socket is never repaired, it is replaced.** `connect()` with AF_UNSPEC MUST NOT be used for this. The state belongs to the socket and not to the process, so the manager ends the helper too, closes every descriptor of the old socket, binds a **new** one, and starts the pair with it. Whether the new one can be bound before the old one is closed (no gap), or whether there is a short moment with a closed port, is open. The clean restart with that moment is the fallback.
+- **The socket is never repaired, it is replaced.** `connect()` with AF_UNSPEC MUST NOT be used for this. The state belongs to the socket and not to the process, so the manager ends the helper too, binds a **new** socket with `SO_REUSEPORT`, closes every descriptor of the old one, and starts the pair with the new one. The new one can be bound before the old one is closed, so the port is never closed. The two checks decide whether a socket has to be replaced, never whether a second `bind()` succeeds: beside a socket with `SO_REUSEPORT` it succeeds although that socket is sound. If the address is in use, another user has taken the port: CRIT, and the next try after the restart delay, never another address.
+- This cannot be seen on a socket that is bound to a wildcard address, whose local address is the unspecified one before and after. Therefore wildcard addresses are refused (14.9).
 - The manager makes the same two checks before every start of the pair.
 - From the `connect()` until the new socket is bound, others can get ICMP answers or lose datagrams. See 16.3.
 
-If either process ends, the other one ends too (EOF on the socketpair), and the manager restarts the pair.
+If either process ends, the other one ends too, and the manager restarts the pair: the helper reads the end of the record pipe, the protocol process sees the end of the flush pipe, or EPIPE when it writes. This works also when the manager is slow or stopped, and it needs every other copy of these ends to be closed: the manager closes its own as soon as both processes run, and no other process keeps one.
 
 This is the Backend/router pattern of 0.7 (`udp-receive backend`) on a small scale. Considered and not chosen: one connected socket per session, passed from the manager (more descriptors, root code in the path of every handshake), and leaving the protocol process outside capability mode (gives up the sandbox).
 
 ### 14.3 Start and descriptors
 
-1. The manager, as root, before the forks: binds the UDP sockets, sets `IP_DONTFRAG`, buffer sizes and non-blocking mode; creates the admin socket; creates the KCW1 pair, the helper pair and one configuration pipe for each of the two processes.
-2. For each of the two processes `fork`, then in the child: signals, `/dev/null`, log pipe on 2, descriptors from 3 up, `closefrom()`, `nice`, checked binary opened and run by descriptor: the steps of `child_exec()` in `dns_db_supervisor.c`. The user change of `karidns-ctrl` comes before `exec`, that of the helper after it, because `chroot` needs root and the binary must be loaded first.
+1. The manager, as root, before the forks: binds the UDP sockets, sets `IP_DONTFRAG`, buffer sizes and non-blocking mode; creates the admin socket, the one-way control pair to the Backend, and the pipe on which the Backend says that it has taken a new configuration (14.9). The pipes of KCW1, those between the two processes and the configuration pipes are made for **every start** of the pair.
+2. For each of the two processes `fork`, then in the child: signals, `/dev/null`, log pipe on 2, descriptors from 3 up, `closefrom()`, the rights of every descriptor, `nice`, checked binary opened and run by descriptor: the steps of `dns_child_sup.c`. The rights are limited **before** the `exec`, so no mistake at the start of a program can skip them. The user change of `karidns-ctrl` comes before `exec`, that of the helper after it, because `chroot` needs root and the binary must be loaded first.
 3. `karidns-ctrl serve` opens its state directory (0700, own user), checks OpenSSL (14.8), loads the keys, warms up (RNG, all fetches, `gmtime_r()`, `strerror()` (both needed)), limits every descriptor, calls `cap_enter()`, and reports ready.
 
 | Descriptor (protocol process) | Rights |
 |---|---|
 | UDP socket(s) | CAP_RECV, CAP_EVENT, CAP_GETPEERNAME, CAP_GETSOCKNAME (both for the check of 14.2) |
-| configuration pipe from the manager (read end) | CAP_READ, CAP_EVENT. Carries `allow-from` and `bulk-rate-limit`, at start and after each reload, as complete, length-prefixed sets: a new set replaces the old one as a whole. One way; the helper has its own pipe (14.2) |
-| helper socketpair | CAP_SEND, CAP_RECV (FLUSH answers), CAP_EVENT |
-| admin listen socket | CAP_ACCEPT, CAP_EVENT, CAP_GETPEERNAME (`getpeereid`); accepted: CAP_READ, CAP_WRITE, CAP_EVENT, CAP_GETSOCKOPT |
-| KCW1 | CAP_READ, CAP_WRITE, CAP_EVENT |
+| configuration pipe from the manager (read end) | CAP_READ, CAP_EVENT. Carries the ceiling, `allow-from` and `bulk-rate-limit`, at start and after each reload, as complete, length-prefixed sets: a new set replaces the old one as a whole. One way; the helper has its own pipe (14.2) |
+| record pipe to the helper (write end) | CAP_WRITE, CAP_EVENT |
+| flush pipe from the helper (read end) | CAP_READ, CAP_EVENT |
+| admin listen socket | CAP_ACCEPT, CAP_EVENT, and what an accepted socket takes over from it: CAP_READ, CAP_WRITE, CAP_GETSOCKOPT (`getpeereid`); accepted: CAP_READ, CAP_WRITE, CAP_EVENT, CAP_GETSOCKOPT |
+| KCW1, requests (write end) | CAP_WRITE, CAP_EVENT |
+| KCW1, answers (read end) | CAP_READ, CAP_EVENT |
 | state directory | CAP_LOOKUP, CAP_READ, CAP_WRITE, CAP_SEEK, CAP_CREATE, CAP_FTRUNCATE, CAP_FSYNC, CAP_RENAMEAT_SOURCE, CAP_RENAMEAT_TARGET, CAP_UNLINKAT |
 | replay file | CAP_PREAD, CAP_PWRITE, CAP_FSYNC |
 | stderr (log pipe) | CAP_WRITE |
+
+A process that is trusted less writes to the one that is trusted more on a pipe, which carries nothing but octets. A unix socket is one-way, from the side that is trusted more; one that listens is not meant.
 
 `PROC_TRAPCAP` is enabled in test builds, so a missing warm-up is a crash in CI and not a surprise in production.
 
@@ -1116,7 +1146,8 @@ This is the Backend/router pattern of 0.7 (`udp-receive backend`) on a small sca
 
 - As for `karidns-dbloader`: the pair is restarted alone, delay 1, 2, 4 ... 60 s, reset after 10 minutes of uptime, no hard stop.
 - **The manager keeps the UDP descriptors open the whole time** (the one exception is a socket that has to be replaced, 14.2). While the daemon is down, datagrams wait in or overflow the socket buffer, and no ICMP port unreachable is sent. A scan does not see the restart.
-- A new KCW1 pair is made for each start. The Backend's end goes to it with `SCM_RIGHTS` over a control pair that exists since before the forks, and the Backend limits it at once, as for the loader's stream.
+- New KCW1 pipes are made for each start. The Backend's **two** ends go to it in one message with `SCM_RIGHTS`, over a control pair that exists since before the forks and is one-way (manager to Backend). The manager limits them before it sends them, and the Backend checks their rights before the first use.
+- **`restart-on-crash`.** When the whole server is started again after a crash, every descriptor is closed for the time of the delay (1 to 16 s). During it the port is closed and the kernel answers with ICMP. This is the same as for a server that is not running (L1).
 - Datagrams that waited in the buffer are judged as usual; old ones fail S4.
 
 ### 14.5 State files
@@ -1126,7 +1157,7 @@ In `/var/db/karidns/ctrl`, 0700, owned by `karidns-ctrl`:
 | File | Contents | Written |
 |---|---|---|
 | `server.key` | current seed, optional NEXT seed | temporary file, `fsync`, rename, `fsync` of the directory |
-| `peers` | versioned TLV: name, rights, keys with state and locator, blocked intervals, revoked hashes, SHA-384 over everything. A peer that is not approved yet is never in this file | the same |
+| `peers` | versioned TLV: name, rights, keys with state and locator, revoked hashes, SHA-384 over everything. A peer that is not approved yet is never in this file | the same |
 | `replay` | fixed-size records in two areas | in place, below |
 
 `replay` has 512 records (256 peers with at most 2 locators each, 10.2) of 64 bytes, in area A and again in area B, each area aligned to 4,096 bytes. A record is `locator (16) || last_ts (8) || seq (8) || reserved (16) || T16(H(the first 48 bytes))`.
@@ -1142,6 +1173,8 @@ In `/var/db/karidns/ctrl`, 0700, owned by `karidns-ctrl`:
 
   A crash after 1 or 2 leaves the peer with its ACTIVE key and no PENDING one; the record written in 2 is free. A crash after 3 leaves the new PENDING key in place without the peer knowing its locator; the peer goes on with the ACTIVE key and calls KEY_ROTATE again. If a write fails, the answer is FAILED and the state is that of a crash at this point.
 - A full disk cannot block the update, because the file has its full size from the start (on ZFS, copy-on-write still needs free space).
+
+**An error after the rename.** `server.key` and `peers` are replaced by rename. An error up to and including the `rename()` leaves the old file as it was, and is reported as "not stored". When the `fsync` of the directory fails after it, neither answer is true: the new file is there, but a crash may bring back the old one. The daemon logs CRIT and exits (code 81). The next start reads whichever complete file is there.
 
 `fdatasync` runs on the event loop. A slow disk delays the control channel, not DNS. Stalls of 3 s have been seen on loaded VMs; the client's retry covers that.
 
@@ -1159,7 +1192,7 @@ The protocol process, every bound reached at once:
 | Receive pool (11.5) | 4,608 fixed for 64 sessions + 3,584 for bulk transfers (at most 1,280 per peer) | 8,192 |
 | Send pool (11.5) | 1,024 small (at most 64 per peer) + 3,072 large (at most 1,024 per peer) | 4,096 |
 | Peer keys, imported | 256 x 2 x 12 KiB | 6,144 |
-| Locators: tag keys, budgets, `last_ts`, blocked intervals | 513 x 512 bytes, rounded up | 257 |
+| Locators: tag keys, budgets, `last_ts` | 513 x 512 bytes, rounded up | 257 |
 | KCW1 buffers at this end | 1,024 in + 64 out | 1,088 |
 | **Total** | | **28,041 = 27.4 MiB** |
 
@@ -1171,7 +1204,7 @@ In normal use most of this is never touched, and a few MB are resident. This fit
 
 ### 14.7 Backend wire (KCW1)
 
-A stream socketpair between the Backend's control thread and `karidns-ctrl`. Frame: `"KCW1" || type (1) || reserved (3) || length (4)`, followed by the envelope of 12.2 and TLVs. The first frame each way carries the version and, from the Backend, the ceiling, which the Backend sends again after a reload. Peer name and rights travel in every request for the log.
+Two pipes between the Backend's control thread and `karidns-ctrl`, a byte stream in each direction. Frame: `"KCW1" || type (1) || reserved (3) || length (4)`, followed by the envelope of 12.2 and TLVs. The first frame each way carries the version and, from the Backend, the ceiling, which the Backend sends again after a reload. Peer name and rights travel in every request for the log.
 
 - **Asynchronous in both directions.** The control thread never waits for this socket: input and output are buffered (64 KiB in, 1 MiB out), output continues on EVFILT_WRITE, and a request beyond 32 open ones gets BUSY. `karidns-ctrl` shares these 32 among the peers (12.4a) and does not normally exceed them. `ctl_send_all()` is not used here.
 - `reload` and `reconfig` run on the control thread as today. The answer is a later frame. While they run, `karidns-ctrl` keeps serving other peers and answers a repeated id with IN_PROGRESS.
@@ -1182,8 +1215,9 @@ A relay needs `serve` to be an initiator as well. Its sockets would be made and 
 
 ### 14.8 OpenSSL and packages
 
-- FreeBSD 15.x: base OpenSSL 3.5; `karidns-ctrl` is in the server package.
-- FreeBSD 14.x: separate package `karidns-ctrl`, linked to an OpenSSL 3.5+ package with an rpath. The server package stays on base OpenSSL.
+- Both programs are in a package of their own, `karidns-ctrl`, on 14.x and 15.x: a host with only the WebAdmin does not need the server. The server package does not contain them.
+- FreeBSD 15.x: base OpenSSL 3.5.
+- FreeBSD 14.x: the package is linked to an OpenSSL 3.5+ package with an rpath. The server package stays on base OpenSSL.
 - The version reported by `pkg-config` is never trusted (FreeBSD-EN-26:21). At **run time** the daemon fetches ML-KEM-1024, ML-DSA-87, P-384 ECDH, AES-256-GCM, HKDF, HMAC and SHA-384 and runs a self-test:
   1. ML-KEM-1024: keygen from seed, encapsulation with fixed `ikme`, compare with the stored answer; decapsulate; decapsulate a changed ciphertext and require *success with a different secret*.
   2. ML-DSA-87: key from seed, verify a stored signature, reject a changed one and one with another context.
@@ -1196,30 +1230,34 @@ A relay needs `serve` to be an initiator as well. Its sockets would be made and 
 ```
 options {
   remote-control {
-    listen-on port 8530 { 192.0.2.1; 2001:db8::1; };   // required, no default port
+    listen-on { 192.0.2.1; 2001:db8::1; };              // required; UDP port 954 unless "port N"
     allow-from { 198.51.100.0/24; };                    // optional
     permissions-ceiling { read; reload-zone; notify; }; // default: read
     user "karidns-ctrl";                                 // required
     tx-user "karidns-ctrl-tx";                           // required, another UID (14.2)
     state-dir "/var/db/karidns/ctrl";
     admin-socket "/var/run/karidns/ctrl-admin.sock";
-    bulk-rate-limit 100M;
+    bulk-rate-limit 100M;                                // bit/s, M = 10^6
+    ctrl-path "/usr/local/bin/karidns-ctrl";             // where the two programs are
+    tx-path "/usr/local/libexec/karidns-ctrl-tx";
   };
 };
 ```
 
 - Without the block nothing is started and no socket is opened (default). With it, `karidns` has to be started as root: the two processes need two different UIDs. Test builds may run both under one user, with a WARNING.
-- Addresses are explicit; `any` is an error, so that an answer always leaves from the address that was asked.
-- `listen-on`, `user`, `tx-user` and the paths need a restart. `allow-from`, the ceiling and the rate limit follow a reload. The manager passes `allow-from` and the rate limit to both processes over their configuration pipes (14.2, 14.3); the ceiling comes from the Backend (14.7).
+- **The port is UDP 954 when `port` is left out**, on the server and in the address that a client is given. It is below 1024, so no local user without root can take it while `karidns` is down. IANA has not assigned it.
+- Addresses are explicit; `any`, wildcard, multicast, link-local and IPv4-mapped addresses are errors, so that an answer always leaves from the address that was asked, and a socket that was tampered with can be recognised (14.2).
+- `listen-on`, `user`, `tx-user` and the paths need a restart. `allow-from`, the ceiling and the rate limit follow a reload. **What becomes narrower ends open sessions**: one from an address outside the new `allow-from` ends without an octet, and one of a peer that has lost a right ends with CLOSE. The manager passes them to both processes over their configuration pipes (14.2, 14.3). The Backend has the ceiling from the configuration that it read itself, and applies it on its own (14.7).
+- **After a reload** the Backend writes a number to a pipe, and nothing else. The manager then reads the configuration file itself, at most once a second, and takes only these three values. A compromised Backend can cause a needless reading of the file; it cannot widen `allow-from`.
 - `bulk-rate-limit` is never cut silently: the helper's ceilings are computed from it (14.2), and `karidns-ctrl` logs all of them at start and after a reload.
 - Peers are not in `karidns.conf`. A remote `reload` can therefore never change who has access, and neither can the Backend.
 - `permissions-ceiling` with `reload` or `reconfig` gives a `karicheck` note.
 
 ## 15. Logs and counters
 
-- NOTICE: enrollment opened, waiting for approval, approved, rejected, expired; revocation; rotation; `reset-clock`; state-changing requests; start with the budgets.
-- WARNING, each at most once a minute per peer or in total: clock difference (possibly unverified); replay record damaged, with the end of the wait; verify budget used up; governor active; session table full; NEXT key not confirmed.
-- CRIT: two keys for one enrollment code; a key that does not match `--expect-fingerprint`; UDP socket found connected or without its bound address; self-test failure; `peers` damaged; revocation not durable.
+- NOTICE: enrollment opened, waiting for approval, approved, rejected, expired; revocation; removal; rotation; state-changing requests; start with the budgets.
+- WARNING, each at most once a minute per peer or in total: clock difference (possibly unverified); replay record damaged, with the end of the wait; verify budget used up; governor active (at once when it takes hold, then with the counts since the last message); session table full. (Peers that have not confirmed the NEXT key are in `karictl remote show`.)
+- CRIT: two keys for one enrollment code; a key that does not match `--expect-fingerprint`; UDP socket found connected or without its bound address; self-test failure; `peers` damaged; revocation or removal not durable.
 - Datagrams that fail S1 to S3 are only counted. An attacker must not be able to write the log.
 - Counters, one per row of 7.2 and per budget, plus `tx_datagrams_handshake`, `tx_datagrams_session` and `hs2_bad`: in `karictl remote show` and STATUS. The adversarial tests check both silence and these counters.
 - No log line contains a code, a seed, a shared secret or a full public key. Fingerprints are the first 16 bytes of H(pk) in hexadecimal.
@@ -1287,7 +1325,7 @@ options {
 
 ### 16.4 Known limits
 
-- **L1. The port is silent, not invisible.** FreeBSD answers a datagram to a *closed* UDP port with ICMP port unreachable (rate-limited; `net.inet.udp.blackhole` is 0 by default). The open control port answers nothing. A scan of a host without a packet filter therefore sees "open or filtered" on this one port. To make it look like the others, drop unsolicited UDP in the firewall or set `net.inet.udp.blackhole=1`. The documentation gives a `pf` example with `allow-from` addresses. What a scan can never learn is what the port is.
+- **L1. The port is silent, not invisible, and it is silent while `karidns` runs.** Before the start, after the end and during the delay of `restart-on-crash` (14.4) it is a closed port like any other. FreeBSD answers a datagram to a *closed* UDP port with ICMP port unreachable (rate-limited; `net.inet.udp.blackhole` is 0 by default). The open control port answers nothing. A scan of a host without a packet filter therefore sees "open or filtered" on this one port. To make it look like the others, drop unsolicited UDP in the firewall or set `net.inet.udp.blackhole=1`. The documentation gives a `pf` example with `allow-from` addresses. What a scan can never learn is what the port is.
 - **L2. Delivering a genuine packet 1 first.** An attacker who sees an HS1 pass can send a copy of all six datagrams from its own or a victim's address. It does not have to hold anything back; it only has to be faster. The packet is genuine and new, so the server answers **once**, with 6,724 bytes for the 7,200 received. The attacker cannot use the session: it lacks the ephemeral keys. The genuine copy that arrives later is a replay and gets silence. The peer's next attempt works **if the attacker does not win again**; one who wins every time keeps the peer out (L6). This is the one case in which bytes go to a party that is not authenticated. It cannot be prevented without knowing the initiator's address in advance. `allow-from` limits the destinations to those addresses; it does not stop someone who spoofs the peer's address with another port.
 - **L3. Clocks.** Authentication depends on time. A wrong clock locks peers out silently. The log line of 7.2 and the table in 10.4 are the answer. Local `karictl` always works.
 - **L4. Rolling back the disk.** Restoring a snapshot or backup of the state directory brings back an older `last_ts` in two valid copies, which the check of 14.5 cannot notice, and possibly a revoked peer. For replays the exposure is limited to packets not older than W at that moment. For revocation it is not limited: after a restore, check `karictl remote peers`. The documentation says so.
@@ -1298,7 +1336,7 @@ options {
 
   **Other peers.** Their guaranteed tags and verifications cannot be taken by anyone, and DNS is not affected. Their place in the reassembly table is safe as long as at most 62 other locators are used at the same time. **An attacker who holds the public keys of 63 or more other pairs (for example from a stolen state directory or backup of the server) and uses them simultaneously can evict the slots of peers that it does not attack directly**, above all with a burst (8.2). Attempts of those peers then fail with some probability, and are repeated.
 
-  For the attacked peer, the part reserved for the last good address (8.3) helps only while the attacker does not spoof that address and does not empty the shared pool. Remedies: `allow-from` and a packet filter against attackers who cannot spoof; or a rotation of the peer's key, which changes locator and tag keys. A rotation needs an open session, but not the verify budget of S8; false DATA can still disturb that session (8.3). If the public keys of many peers are known, rotating the server's key (10.2) changes every locator and every tag key; after a theft of the state directory the stricter rule at the end of 10.2 applies. Without a session, enroll the peer again. If the key itself may be known to the attacker: revoke, never rotate (10.1).
+  For the attacked peer, the part reserved for the last good address (8.3) helps only while the attacker does not spoof that address and does not empty the shared pool. Measured: with false tags from another address at 20,000/s all calls of the peer succeeded; with its own address spoofed 1,000/s were enough to stop 5 of 7. A higher cap per locator would only move that number, and it would give an A2 more slots to push out (8.2). Remedies: `allow-from` and a packet filter against attackers who cannot spoof; or a rotation of the peer's key, which changes locator and tag keys. A rotation needs an open session, but not the verify budget of S8; false DATA can still disturb that session (8.3). If the public keys of many peers are known, rotating the server's key (10.2) changes every locator and every tag key; after a theft of the state directory the stricter rule at the end of 10.2 applies. Without a session, enroll the peer again. If the key itself may be known to the attacker: revoke, never rotate (10.1).
 - **L7. ML-DSA-87 is alone.** If it is broken, an active attacker can impersonate either side. Recorded traffic stays safe. A second signature was not chosen. A P-384 signature (96 bytes) would fit into the padding of HS1 (492 bytes) but **not of EN1 (92 bytes)**, and EN2 would grow to 9,620 bytes, more than the 9,600 received. It is possible as suite 0x02 with one more datagram in EN1.
 - **L8. Snapshots of a running VM** repeat RNG state and, worse, live sessions: AES-GCM nonce reuse. Sessions MUST be discarded after a restore (6.7). The protocol cannot enforce this by itself.
 - **L9. Side channels.** Constant-time behaviour is that of OpenSSL. Local attackers on the same CPU are not considered beyond this.
@@ -1337,7 +1375,7 @@ These tests need the daemon and come with it: a Perl script drives a small C sen
 | D4 | `replay` file deleted, truncated; **the newer copy damaged, the older copy damaged**, both damaged; each time replay an HS1 that was answered less than 1 s before the stop | 0 bytes for every replay; the affected peer connects again after 2W + 10 s; other peers connect at once. One whole sector of one area damaged: the same for every peer with a record in it, and only for these |
 | D5 | Replay of DATA; packet numbers below and inside the window | no effect, 0 bytes |
 | D6 | Genuine HS1 captured before delivery and sent from another address (L2) | exactly one HS2, ratio below 1; the genuine peer succeeds on its next attempt |
-| D7 | (a) D4 with a clock that is behind at the start and is set right **during** the wait; (b) D4 with a clock that is still behind by 5 s when the wait ends; (c) **a write torn in S14 (test hook) and a clock that stays 1 h behind for good**; (d) restart during the wait; (e) S14 made to fail once and then a crash (test hook); (f) S14 fails permanently; (g) clock 1 h ahead at the start of the recovery, corrected later | (a) 0 bytes; the wait starts again. (b) 0 bytes. (c) 0 bytes for every HS1 that was ever answered: the intact copy holds its timestamp. (d) the wait begins again. (e) the failed write is repeated in the same area. (f) 0 bytes, ERROR in the log, DNS answers as before. (g) lockout until `reset-clock`, then the peer connects. **Not a pass criterion:** the newer copy corrupted *and* `e + b >= 10 s` (either the clock set right only after the wait, or both server and peer were far ahead at the lost answer and corrected before restart). This is outside the assumption of 7.3; the test records the behaviour |
+| D7 | (a) D4 with a clock that is behind at the start and is set right **during** the wait; (b) D4 with a clock that is still behind by 5 s when the wait ends; (c) **a write torn in S14 (test hook) and a clock that stays 1 h behind for good**; (d) restart during the wait; (e) S14 made to fail once and then a crash (test hook); (f) S14 fails permanently; (g) clock 1 h ahead at the start of the recovery, corrected later | (a) 0 bytes; the wait starts again. (b) 0 bytes. (c) 0 bytes for every HS1 that was ever answered: the intact copy holds its timestamp. (d) the wait begins again. (e) the failed write is repeated in the same area. (f) 0 bytes, ERROR in the log, DNS answers as before. (g) lockout until the time that `karictl remote peers` shows; removed and enrolled again, the peer connects at once. **Not a pass criterion:** the newer copy corrupted *and* `e + b >= 10 s` (either the clock set right only after the wait, or both server and peer were far ahead at the lost answer and corrected before restart). This is outside the assumption of 7.3; the test records the behaviour |
 | D8 | **Copies in a race:** every fragment of a genuine HS1 sent again from 1 and from 16 other addresses, before and after the original | at most one HS2 for this HS1 in all; slots within the cap per locator; no effect on other peers |
 | E1 | Wrong key; key of another peer with this locator; signature with another context | 0 bytes |
 | E2 | Revoked key: new handshake, open session with a bulk transfer running, after restart | 0 bytes in all three; in the open session from the return of `revoke` on (FLUSH) |
@@ -1350,8 +1388,8 @@ These tests need the daemon and come with it: a Perl script drives a small C sen
 | **E9** | `--expect-fingerprint` and `--pubkey`: matching key; other key; one digit changed. The options `--no-approve` and `--auto-approve` | approved without a question; 0 bytes, window closed, CRIT, error exit; unknown option |
 | E10 | pk_I equal to the server's current or NEXT key, to another peer's key, to a revoked key; `name_I` with control characters | 0 bytes, not enrolled |
 | F1 | Bytes sent / bytes received for every case above and for a genuine handshake, IPv4 and IPv6 | <= 1 before confirmation: **6,724 / 7,200 and 9,524 / 9,600** exactly |
-| G1 | Clock of the peer +/- 119 s, +/- 121 s; server clock back 1 h; `reset-clock` and a replay from the blocked interval | as 10.4 |
-| G2 | Client `last_sent` 90 s and 1 h ahead, before and after the client's `reset-clock`; kill between the two writes of the server's `reset-clock`; five resets in a row | as 7.1 and 10.4; replays from every blocked interval get 0 bytes |
+| G1 | Clock of the peer +/- 119 s, +/- 121 s; server clock back 1 h | as 10.4 |
+| G2 | Client `last_sent` 90 s and 1 h ahead, before and after the client's `reset-clock`; a handshake while both clocks are 1 h ahead, then both set right; `remove` and a new enrollment with the same key; then what was made for the old locator, also when its time has come | as 7.1 and 10.4; 0 bytes for the old locator |
 | H1 | **DNS under attack:** a NIC-to-NIC query load, uniform and skewed, with A0, A1 and A2 floods on the control port; `main` against branch, interleaved | no measurable change against the same packets sent to a closed port |
 | H2 | The same with a bulk transfer at `bulk-rate-limit` | reported; no loss of answers |
 | I1 | Bulk: loss 0 to 10 %, reordering, duplication, delay (`dummynet`), rekey and `kill -9` in the middle | object hash correct; resume at a chunk |
@@ -1375,7 +1413,7 @@ In group H counters must prove that the attacked path was active.
 
 - The state machine in `src/ctl/` does no I/O: datagrams, time and randomness come in as arguments. Unit tests use a virtual clock and a simulated network.
 - Fuzz harnesses, each with a corpus from the vectors: handshake datagram and reassembly; HS1/EN1 after the tag (signature check stubbed); HS2/EN2 with the candidate table; frames; ACK ranges; RPC envelope and TLV; bulk messages; KCW1 in both directions; the helper's records; `peers` and `replay` files; the enrollment code; the JSON input of `call`.
-- Unit tests for the parts that are pure logic: every combination of valid, older, newer and damaged copies of a `replay` record with the clock cases of 7.3; the two-level budgets; the credit and pool arithmetic (**among them: a small request followed by one of the largest size, a small response followed by one of 1 MiB, the same with MORE on one stream, and a PING after a lost limit, which has to bring the recomputed value**); the choice of the slot to evict; the idempotence table when full; the union of blocked intervals.
+- Unit tests for the parts that are pure logic: every combination of valid, older, newer and damaged copies of a `replay` record with the clock cases of 7.3; the two-level budgets; the credit and pool arithmetic (**among them: a small request followed by one of the largest size, a small response followed by one of 1 MiB, the same with MORE on one stream, and a PING after a lost limit, which has to bring the recomputed value**); the choice of the slot to evict; the idempotence table when full; until when a peer is out (10.4).
 - Clean under ASan and UBSan. 100 % function coverage as for all gated files. TSan is not needed for the daemon (one thread per process) but is for the changes to the control thread.
 - A lint test over `src/ctl/` and `karidns-ctrl`: no `ikme`, `deterministic`, `test-entropy`, `mu` or `message-encoding` (as string or as `OSSL_*_PARAM_*` macro) outside the self-test file; **no `EVP_PKEY_derive_set_peer_ex`** at all; no option name `no-approve` or `auto-approve`.
 - ktrace after `cap_enter()`: no denied call and no path lookup in a full test run, as in the pre-check.
@@ -1422,6 +1460,7 @@ Sizes, ratios and probabilities in sections 5, 7.1, 8.2 and 8.4, and the sums in
 | REPLAY_WINDOW | 4,096 packets |
 | HS resend, new attempts after | 1 s; 3, 6, 12 s |
 | PEERS, KEYS_PER_PEER, LOCATORS_PER_PEER, REPLAY_RECORDS | 256, 2, 2, 512 (twice) |
+| Hashes of revoked keys | 16,384; then the oldest goes |
 | ENROLL_WINDOW, PENDING_KEY_TTL | 600 s, 7 days |
 | RPC_CREDIT per session; BULK_CREDIT at the start; bulk window | 64 KiB; 8 KiB; 128 KiB to 1 MiB |
 | RECV_POOL, bulk part, bulk per peer | 8 MiB, 3,584 KiB, 1,280 KiB (transfers together at most 1,224 KiB, the rest is kept for new sessions) |

@@ -6,6 +6,8 @@
 //
 // コントロールソケットのパスを変更する場合:
 // socket "/var/run/karidns/control.sock";
+// `karictl remote` (リモート制御チャネル) 用のソケット。karidns.conf の remote-control { admin-socket } を変えたときだけ指定してください。
+// admin-socket "/var/run/karidns/ctrl-admin.sock";
 
 key "karictl" {
     algorithm "hmac-sha256";

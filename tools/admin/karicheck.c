@@ -19,6 +19,7 @@
 #include "dns_log.h"
 #undef syslog   /* karicheck calls no syslog() of its own; dns_log.h is here for klog_set_hook() */
 #include <sys/stat.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <limits.h>
@@ -1528,6 +1529,130 @@ static bool kc_tls_check(const server_config_t *cfg) {
     return ok;
 }
 
+/* A directory of the remote control channel.  why NULL: it is right; "": it cannot be looked at with these rights */
+static const char *kc_remote_dir(const char *path, uid_t owner, mode_t forbidden, mode_t exact, bool empty) {
+    struct stat st;
+    if (stat(path, &st) != 0) return errno == EACCES ? "" : errno == ENOENT ? "does not exist" : strerror(errno);
+    if (!S_ISDIR(st.st_mode)) return "is not a directory";
+    if (st.st_uid != owner) return "has the wrong owner";
+    if (exact && (st.st_mode & 07777) != exact) return "must have mode 0700";
+    if (st.st_mode & forbidden) return "can be written by others";
+    DIR *const d = empty ? opendir(path) : NULL;
+    int n = 0;
+    while (d && readdir(d)) n++;
+    if (d) closedir(d);
+    return n > 2 ? "is not empty" : NULL;
+}
+
+/* Root can open any directory; the user that the program runs as needs a way to it.  0, or the errno of that user; -1: it was not tried */
+static int kc_remote_reach(const char *path, const program_guard_who_t *who) {
+    int st = 0;
+    fflush(NULL);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        if (setgroups(0, NULL) != 0 || setgid(who->gid) != 0 || setuid(who->uid) != 0) _exit(255);
+        const int fd = open(path, O_RDONLY | O_DIRECTORY);
+        _exit(fd >= 0 ? 0 : errno > 0 && errno < 255 ? errno : 255);
+    }
+    while (pid > 0 && waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    return pid > 0 && WIFEXITED(st) && WEXITSTATUS(st) != 255 ? WEXITSTATUS(st) : -1;
+}
+
+/* `karidns-ctrl --self-test`, as the user that it runs as: its last line in out.  false: it was not run, or failed */
+static bool kc_remote_self_test(const char *path, bool drop, const program_guard_who_t *who, char *out, size_t cap) {
+    static const char *const argv[] = { "karidns-ctrl", "--self-test", NULL };
+    int fds[2], st = 0;
+    size_t n = 0;
+    ssize_t r;
+    snprintf(out, cap, "it said nothing");
+    if (pipe(fds) != 0) return false;
+    const pid_t pid = kc_loader_spawn(path, argv, drop, who->uid, who->gid, fds[1], true);
+    close(fds[1]);
+    while (pid > 0 && (r = read(fds[0], out + n, cap - 1 - n)) > 0 && (n += (size_t)r) < cap - 1) {}
+    close(fds[0]);
+    if (pid <= 0) return false;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    if (n > 0) out[n] = '\0';
+    char *const nl = strchr(out, '\n');
+    if (nl) *nl = '\0';
+    return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+}
+
+/* options { remote-control { } } (0.8 B1), as dns_ctrl_sup.c and karidns-ctrl will find it.  false: an error was reported */
+static bool kc_remote_check(const server_config_t *cfg) {
+    const remote_control_config_t *const r = &cfg->remote;
+    program_guard_live_t live;
+    program_guard_who_t who[2];
+    char err[700], dir[KARIDNS_DB_PATH_MAX + 1];
+    bool ok = true;
+    if (!r->present) return true;
+    program_guard_live_from_cfg(cfg, kc_ident_lookup, kc_group_lookup, NULL, &live);
+    const bool users = remote_control_users_check(cfg, &live, kc_ident_lookup, NULL, who, err, sizeof(err));
+    if (!users) {
+        dns_diag(DIAG_ERROR, DC_CONF_REMOTE_CONTROL_USER, NULL, 0, "%s; karidns refuses to start\n", err);
+        ok = false;
+    }
+    const char *const path[2] = { cfg_ctrl_path(cfg), cfg_ctrl_tx_path(cfg) };
+    bool file = false;
+    for (int i = 0; i < 2; i++) {
+        const int fd = exec_file_open_checked(path[i], geteuid(), i ? "karidns-ctrl-tx" : "karidns-ctrl", "this user", err, sizeof(err));
+        if (fd >= 0) {
+            close(fd);
+            file = file || i == 0;
+            continue;
+        }
+        dns_diag(DIAG_ERROR, DC_CONF_REMOTE_CONTROL_PROGRAM, NULL, 0, "%s (package karidns-ctrl); karidns refuses to start\n", err);
+        ok = false;
+    }
+    /* never as root, and as nobody else either than who it will be */
+    const bool root = geteuid() == 0;
+    if (file && root && !users) dns_diag(DIAG_NOTE, DC_CONF_REMOTE_CONTROL_NOT_RUN, NULL, 0, "remote-control: karidns-ctrl --self-test was not run: there is no user to run it as\n");
+    else if (file && !kc_remote_self_test(path[0], root, &who[0], err, sizeof(err))) {
+        dns_diag(DIAG_ERROR, DC_CONF_REMOTE_CONTROL_SELF_TEST, NULL, 0, "remote-control: '%s --self-test': %s; the server starts, but without remote control\n", path[0], err);
+        ok = false;
+    }
+    if (users) {
+        const char *why = kc_remote_dir(cfg_ctrl_state_dir(cfg), who[0].uid, 0, 0700, false);
+        const int e = !why && root ? kc_remote_reach(cfg_ctrl_state_dir(cfg), &who[0]) : 0;
+        if (e > 0) {
+            snprintf(err, sizeof(err), "cannot be opened by its user: %s (look at the directories above it)", strerror(e));
+            why = err;
+        }
+        if (why && why[0]) {
+            dns_diag(DIAG_ERROR, DC_CONF_REMOTE_CONTROL_DIRECTORY, NULL, 0, "remote-control: state-dir '%s' %s (owner '%s', mode 0700); there will be no remote control\n", cfg_ctrl_state_dir(cfg), why, r->user);
+            ok = false;
+        } else if (why) {
+            dns_diag(DIAG_NOTE, DC_CONF_REMOTE_CONTROL_NOT_RUN, NULL, 0, "remote-control: state-dir '%s' cannot be looked at by this user\n", cfg_ctrl_state_dir(cfg));
+        }
+    }
+    const char *const empty = kc_remote_dir("/var/empty", 0, 022, 0, true);
+    if (empty && empty[0]) {
+        dns_diag(DIAG_ERROR, DC_CONF_REMOTE_CONTROL_DIRECTORY, NULL, 0, "remote-control: /var/empty %s: karidns-ctrl-tx is locked into it and does not start\n", empty);
+        ok = false;
+    }
+    snprintf(dir, sizeof(dir), "%s", cfg_ctrl_socket(cfg));
+    char *const slash = strrchr(dir, '/');
+    slash[slash == dir ? 1 : 0] = '\0';
+    const char *const sd = kc_remote_dir(dir, 0, 022, 0, false);
+    if (sd && sd[0] && !(errno == ENOENT && strcmp(dir, "/var/run/karidns") == 0)) {      /* (made by the server at its start) */
+        dns_diag(DIAG_ERROR, DC_CONF_REMOTE_CONTROL_DIRECTORY, NULL, 0, "remote-control: the directory of admin-socket, '%s', %s: it must belong to root and only root may write there; karidns refuses to start\n", dir, sd);
+        ok = false;
+    }
+    if (r->ceiling & (CTRL_CEIL_RELOAD | CTRL_CEIL_RECONFIG))
+        dns_diag(DIAG_NOTE, DC_CONF_REMOTE_CONTROL_CEILING, NULL, 0, "remote-control: permissions-ceiling allows %s: a peer with that right can make the server read its files again (it cannot change them)\n",
+                 r->ceiling & CTRL_CEIL_RELOAD ? "reload" : "reconfig");
+    if (!r->allow_set)
+        dns_diag(DIAG_NOTE, DC_CONF_REMOTE_CONTROL_ALLOW_FROM, NULL, 0, "remote-control: no allow-from: the port takes datagrams from everywhere (it answers enrolled peers only)\n");
+    if (r->bulk_rate > 1000000000u) dns_diag(DIAG_NOTE, DC_CONF_REMOTE_CONTROL_RATE, NULL, 0, "remote-control: bulk-rate-limit is above 1G: it exists to leave room for DNS on the same interface\n");
+    char *line = NULL;
+    size_t ll = 0;
+    kc_catf(&line, &ll, "Listening (remote control, UDP) on:");
+    for (int i = 0; i < r->listen_count; i++) kc_catf(&line, &ll, r->listen[i].family == AF_INET6 ? " [%s]:%u" : " %s:%u", r->listen[i].text, (unsigned)r->listen[i].port);
+    if (line) dns_diag(DIAG_INFO, DC_CONF_LISTEN, NULL, 0, "%s\n", line);
+    free(line);
+    return ok;
+}
+
 KARIDNS_TOOL_FN int check_config(const char *config_path, server_config_t *cfg) {
     dns_diag_set_file(config_path);
     dns_diag(DIAG_INFO, DC_CONF_LOADING, config_path, 0, "Loading config %s...\n", config_path);
@@ -1559,7 +1684,7 @@ KARIDNS_TOOL_FN int check_config(const char *config_path, server_config_t *cfg) 
         free(line);
     }
 
-    if (!kc_tls_check(cfg)) {
+    if (!kc_tls_check(cfg) || !kc_remote_check(cfg)) {
         free(buf);
         return 1;
     }

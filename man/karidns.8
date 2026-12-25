@@ -26,8 +26,9 @@ yes;\fR, see "Crashes: restart and crash record"). The exceptions are
 \fBkaridns\-dbloader\fR (the database loader, see \fBdatabase { ... }\fR below)
 and, since 0.6.2, the plugins of \fBtype program\fR zones (PROGRAM ZONE
 PLUGINS): they are restarted after 1 s, 2 s, 4 s ... 60 s while the Backend
-keeps answering. The same goes for \fBkaridns\-tls\fR (0.8). \fBSIGHUP\fR is
-forwarded to the backend.
+keeps answering. The same goes for \fBkaridns\-tls\fR (0.8) and for the two
+processes of the remote control channel (0.8). \fBSIGHUP\fR is forwarded to the
+backend.
 .IP \(bu 2
 \fBFrontend Router Processes\fR: Send every UDP reply, and the NOTIFY messages
 (router 0). The manager creates every UDP socket, as root and before any process
@@ -178,6 +179,13 @@ messages, one at a time and without looking into them, to a thread of the
 Backend (\fBkd\-tls\fR) through a piece of shared memory. Nothing but such
 messages comes back from it: no descriptor. See "DNS over TLS".
 .IP \(bu 2
+\fB\fBkaridns\-ctrl\fB and \fBkaridns\-ctrl\-tx\fB\fR (0.8, only with a
+\fBremote\-control\fR block): the remote control channel, two programs of a
+package of their own. \fBkaridns\-ctrl\fR holds the keys and speaks the
+protocol; it cannot send. \fBkaridns\-ctrl\-tx\fR sends what it is given and has
+no key. They have users of their own, and none of the other processes has their
+descriptors. See "Remote control".
+.IP \(bu 2
 \fBStartup order\fR: user and group are looked up once, before any thread is
 started, and the same identity is used by all processes and for log and
 control-socket ownership. Control commands (\fBkarictl\fR), \fBSIGHUP\fR and the
@@ -301,6 +309,27 @@ the Backend from its own socket. What is left to a \fBkaridns\-tls\fR that was
 taken over: the TLS keys and the plain text of the clients; and it can use up
 the memory of the host, which no limit of FreeBSD prevents by default. It never
 gets a zone or a TSIG key.
+.TP 8
+\fBkaridns\-ctrl\fR
+\fICapability mode:\fR \fByes\fR
+.br
+\fIConfinement:\fR a user of its own; an empty environment; capability mode
+before the first datagram is read; its UDP sockets may only receive; no child
+processes, no core file, no tracing
+.br
+\fITrusted with:\fR who may control the server: it has the key of this server
+and the list of peers. It has no descriptor of the Backend yet (0.8)
+.TP 8
+\fBkaridns\-ctrl\-tx\fR
+\fICapability mode:\fR no: a UDP socket cannot send to an address in capability
+mode
+.br
+\fIConfinement:\fR another user of its own, locked into the empty directory
+\fB/var/empty\fR; it starts as root and gives that up before it reads anything;
+no file, no key, no crypto library; its UDP sockets may only send
+.br
+\fITrusted with:\fR what leaves the port: it sends datagrams of this protocol
+only, to \fBallow\-from\fR only, and no more than \fBbulk\-rate\-limit\fR
 .TP 8
 \fBkaridns\-dbloader\fR
 \fICapability mode:\fR no (by design)
@@ -2142,6 +2171,14 @@ directory }\fR, else in the directory of the PID file.
 \fB/usr/local/libexec/karidns\-tls\fR
 The program of the DNS-over-TLS listeners (the default \fBtls\-proxy\-path\fR).
 .TP 8
+\fB/usr/local/bin/karidns\-ctrl\fR, \fB/usr/local/libexec/karidns\-ctrl\-tx\fR
+The programs of the remote control channel (the package \fBkaridns\-ctrl\fR; the
+defaults of \fBctrl\-path\fR and \fBtx\-path\fR).
+.TP 8
+\fB/var/db/karidns/ctrl/\fR, \fB/var/run/karidns/ctrl\-admin.sock\fR
+The state directory of the remote control channel and the socket of \fBkarictl
+remote\fR.
+.TP 8
 \fB/usr/local/libexec/karidns\-dbloader\fR
 The database loader (the packages \fBkaridns\-sqlite3\fR,
 \fBkaridns\-postgresql\fR and \fBkaridns\-db\fR; the default
@@ -2170,6 +2207,9 @@ karidns.conf(5)
 \fBkarictl(8)\fR \[u2014] KariDNS server management and control utility
 .IP \(bu 2
 \fBkaricheck(8)\fR \[u2014] Configuration and zone file validation utility
+.IP \(bu 2
+\fBkaridns\-ctrl(8)\fR \[u2014] The remote control channel: enrollment, the
+client, the two processes of the server
 .IP \(bu 2
 \fBkaridns\-dbloader(8)\fR \[u2014] The database loader: drivers, SQL files,
 privileges, packages, measurements

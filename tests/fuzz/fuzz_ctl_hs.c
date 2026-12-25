@@ -43,13 +43,12 @@ static void root(in_t *in, w_client_t *k) {
     static const char *const NAMES[] = { "a", "b", "c" };
     const char *name = NAMES[u8(in) % 3];
     unsigned left;
-    uint64_t locked;
     switch (u8(in) % 9) {
     case 0: (void)ctl_resp_enroll(W.r, W.now, name, CTL_R_READ, 1 + u8(in) % 10, u8(in) % 4 == 0 ? k->key.h : NULL, NULL, g_code); break;
     case 1: (void)ctl_resp_approve(W.r, W.now, name, k->key.h); break;
     case 2: (void)ctl_resp_cancel(W.r, W.now); break;
     case 3: if (u8(in) % 4 == 0) (void)ctl_resp_revoke(W.r, name); break;
-    case 4: (void)ctl_resp_reset_clock(W.r, W.now, name, &locked); break;
+    case 4: if (u8(in) % 4 == 0) (void)ctl_resp_remove(W.r, name); break;
     case 5: (void)ctl_resp_rotate_server(W.r, u8(in) & 1); break;
     case 6: (void)ctl_resp_rotate_finish(W.r, W.now, u8(in) & 1, &left); break;
     case 7: W.peers_fail = (int)(u8(in) % 3); break;
