@@ -7084,6 +7084,7 @@ static void *cache_thread(void *arg) {
     if (!lim) {
       ts.tv_sec = 1;
     } else {
+      dbreg_cache_retire_early();
       int64_t t0 = dns_mono_ms();
       uint32_t n = dbreg_cache_manager_paused() ? 0 : dbreg_cache_round();   /* (a unit test that paused the manager makes the rounds itself: two of them at once would take out more and fight for the lock, CI flakes row 79) */
       int64_t dt = dns_mono_ms() - t0;

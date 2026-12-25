@@ -177,6 +177,11 @@ for mode in ${CHLOAD_MODES:-none map copy}; do
     n=$(told); kill -0 $LOAD 2>/dev/null || fail "the load ended before the look at the NOTIFYs: the test says nothing"
     [ "$n" -eq $NZ ] && pass "every zone was notified after its last change while the queries go on" || fail "$n of $NZ zones were notified after their last change while the queries go on"
     rm -f "$T/sampling"; wait "$SAMPLER"; wait $LOAD
+    # what left memory is freed when a quarter of the limit waits, 20 times a second at most: that and what comes in 50 ms, not in the second between two ticks (about 25 MB here)
+    if [ $mode != none ]; then
+        PK=$($KCTL dbstatus 2>/dev/null | sed -n 's/^cache:.* peak=\([0-9]*\).*/\1/p')
+        [ "${PK:-0}" -gt 0 ] && [ "$PK" -le $(((LIMIT_MB * 2 + 8) * 1048576)) ] && pass "with the zones that left memory and are not freed yet: at most $PK bytes" || fail "with the zones that left memory and are not freed yet: ${PK:-?} bytes"
+    fi
     MAX=$(sort -n "$T/samples" | tail -1)
     [ "${MAX:-0}" -gt 0 ] && [ "$MAX" -le $((LIMIT_MB * 2 * 1048576)) ] && pass "the zones in memory hold at most $MAX bytes (memory-limit ${LIMIT_MB}m)" || fail "the zones in memory hold ${MAX:-?} bytes (memory-limit ${LIMIT_MB}m)"
     a=$(perl -ne '$s = $1 if /"sent"\s*:\s*(\d+)/; $c = $1 if /"completed"\s*:\s*(\d+)/; END { printf "%d %d", $s, $c }' "$T/load.json"); sent=${a% *}; got=${a#* }

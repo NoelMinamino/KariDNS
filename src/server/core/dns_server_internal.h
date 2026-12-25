@@ -1437,7 +1437,11 @@ void zone_publish(zone_db_entry_t *entry, zone_version_t *next);
  * that is replaced becomes entry->prev for that many seconds (0: none is kept, and the prev of an earlier publication goes), see "karictl rollback"
  * below.  The writer_lock is held. */
 void zone_publish_ex(zone_db_entry_t *entry, zone_version_t *next, int64_t keep_prev_secs);
-void zone_retire_process(bool wait);
+uint64_t zone_retire_process(bool wait);      /* how many nodes it kept (the upper half) and freed (the lower half) */
+void dbreg_cache_retire_early(void);         /* the thread of the cache manager, every 50 ms: frees what left memory when a quarter of memory-limit waits */
+#ifdef KARIDNS_UNIT_TEST
+extern _Atomic uint64_t dbreg_test_retire_passes;
+#endif
 void dbreg_sold_reap(void);       /* the elements of the store that a heap element replaced, once no query from before is left: called now and then, does not wait */
 bool zone_retire_object(zone_db_entry_t *entry, void *obj, void (*free_fn)(void *), uint64_t epoch);
 /* builder を新しい版として公開する (dns_axfr_ixfr.c)。entry->writer_lock を持って呼ぶ。約束は定義の前の注釈に */

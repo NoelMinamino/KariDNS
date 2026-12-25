@@ -3442,6 +3442,148 @@ static void test_prev_concurrent(void) {
     CHECK(d.previous == 0 && d.retired == 0 && zone_bytes_underflows() == 0);
 }
 
+/* ---- 0.8: what left memory is freed when a quarter of memory-limit waits (dbreg_cache_retire_early()) ---- */
+#define CHECK_MSG(c, ...) do { const bool ok_ = (c); if (!ok_) { printf("  "); printf(__VA_ARGS__); printf("\n"); } CHECK(ok_); } while (0)
+static _Atomic int g_re_state;                                                 /* 0: the reader comes, 1: it is in its section, 2: it may leave, 3: it has left */
+static _Atomic int g_re_bad;
+static zone_db_entry_t *g_re_zone;
+static uint64_t re_sum(const zone_version_t *v) {
+    const uint8_t *const p = (const uint8_t *)v->image;
+    uint64_t s = 1469598103934665603ull;
+    for (size_t i = 0; i < v->image->total_size; i++) s = (s ^ p[i]) * 1099511628211ull;
+    return s;
+}
+static void *re_reader(void *arg) {
+    (void)arg;
+    rcu_aux_read_lock();
+    const zone_version_t *const v = atomic_load(&g_re_zone->rcu.active);
+    const uint64_t s = re_sum(v);
+    atomic_store(&g_re_state, 1);
+    while (atomic_load(&g_re_state) != 2) usleep(500);
+    if (re_sum(v) != s) atomic_store(&g_re_bad, 1);
+    rcu_aux_read_unlock();
+    atomic_store(&g_re_state, 3);
+    return NULL;
+}
+static _Atomic bool g_re_stop;
+static void *re_readers(void *arg) {
+    (void)arg;
+    uint64_t n = 0;
+    while (!atomic_load(&g_re_stop)) {
+        rcu_aux_read_lock();
+        const zone_version_t *const v = atomic_load(&g_re_zone->rcu.active);
+        const uint64_t s = re_sum(v);
+        if (++n % 16 == 0) usleep(300);
+        if (re_sum(v) != s) atomic_store(&g_re_bad, 1);
+        rcu_aux_read_unlock();
+    }
+    return NULL;
+}
+static void *re_freer(void *arg) {
+    (void)arg;
+    while (!atomic_load(&g_re_stop)) {
+        dbreg_cache_retire_early();
+        usleep(200);
+    }
+    return NULL;
+}
+static uint64_t re_retired(void) {
+    zone_bytes_t d;
+    zone_bytes_get(ZBYTES_DB, &d);
+    return d.retired;
+}
+static void test_retire_early(void) {
+    printf("[TEST] what left memory is freed when a quarter of memory-limit waits, not under a reader...\n");
+    dbreg_reset();
+    rebuild(load_conf("view \"default\" { match-clients { any; }; };\n"));
+    gc_snapshot_wait_idle();
+    zone_retire_process(true);
+    CHECK(re_retired() == 0);
+    dbreg_cache_test_pause(true);
+    zone_db_entry_t *const z = g_re_zone = add_zone("default", "re.test.", 1, 60, 9600);
+    CHECK(z != NULL && snapshot_apply_db_delta() == 1);
+    const uint64_t one = atomic_load(&z->rcu.active)->bytes;
+    uint32_t sr = 1;
+    /* no limit: nothing is done, the tick frees */
+    dbreg_cache_set_limit(0);
+    uint64_t p0 = atomic_load(&dbreg_test_retire_passes);
+    for (int i = 0; i < 20; i++) {
+        CHECK(add_zone("default", "re.test.", ++sr, 60, 9600) == z);
+        dbreg_cache_retire_early();
+    }
+    CHECK(atomic_load(&dbreg_test_retire_passes) == p0 && re_retired() >= one * 10);
+    zone_retire_process(true);
+    zone_prev_expire(time(NULL) + 1000000);
+    zone_retire_process(true);
+    CHECK(re_retired() == 0);
+    /* with one: the versions that wait never hold more than a quarter of it and one version, however many come */
+    dbreg_cache_set_limit(one * 40);
+    uint64_t peak = 0;
+    for (int i = 0; i < 400; i++) {
+        CHECK(add_zone("default", "re.test.", ++sr, 60, 9600) == z);
+        if (re_retired() > peak) peak = re_retired();
+        dbreg_cache_retire_early();
+        if (i == 0) CHECK_MSG(re_retired() <= one * 2, "%llu bytes wait", (unsigned long long)re_retired());
+    }
+    p0 = atomic_load(&dbreg_test_retire_passes) - p0;
+    CHECK_MSG(peak <= one * 12 && peak >= one * 5 && p0 >= 10 && p0 <= 100, "400 versions of %llu bytes, a quarter of the limit is ten of them: at most %llu bytes waited, %llu passes", (unsigned long long)one,
+              (unsigned long long)peak, (unsigned long long)p0);
+    /* a reader in its section: what it may see stays, and the list is not made anew at every look */
+    zone_retire_process(true);
+    pthread_t th;
+    atomic_store(&g_re_state, 0);
+    atomic_store(&g_re_bad, 0);
+    CHECK(pthread_create(&th, NULL, re_reader, NULL) == 0);
+    while (atomic_load(&g_re_state) != 1) usleep(500);
+    p0 = atomic_load(&dbreg_test_retire_passes);
+    const int64_t m0 = dns_mono_ms();
+    for (int i = 0; i < 60; i++) {
+        CHECK(add_zone("default", "re.test.", ++sr, 60, 9600) == z);
+        dbreg_cache_retire_early();
+    }
+    const int64_t secs = (dns_mono_ms() - m0) / 1000;
+    p0 = atomic_load(&dbreg_test_retire_passes) - p0;
+    CHECK_MSG(p0 >= 1 && p0 <= (uint64_t)(2 + secs), "a reader stays in its section: %llu passes in 60 looks of %lld s (want one a second)", (unsigned long long)p0, (long long)secs);
+    CHECK(re_retired() >= one * 40);
+    if (secs == 0) CHECK(zone_bytes_retired_held(ZBYTES_DB) == 0);             /* (no pass waited for the reader: one that does marks what stays as held) */
+    atomic_store(&g_re_state, 2);
+    pthread_join(th, NULL);
+    CHECK_MSG(!atomic_load(&g_re_bad), "a version was freed or changed under a reader");
+    /* it has left: all of it goes, at the latest a second later */
+    for (int i = 0; i < 3000 && re_retired() > one * 10; i++) {
+        usleep(1000);
+        dbreg_cache_retire_early();
+    }
+    CHECK_MSG(re_retired() <= one * 10, "the reader has left and %llu bytes wait still", (unsigned long long)re_retired());
+    /* a transfer that reads a version outside of any section */
+    zone_retire_process(true);
+    zone_version_t *const v = atomic_load(&z->rcu.active);
+    atomic_fetch_add(&v->xfr_refs, 1);
+    const uint64_t s = re_sum(v);
+    for (int i = 0; i < 60; i++) {
+        CHECK(add_zone("default", "re.test.", ++sr, 60, 9600) == z);
+        zone_prev_expire(time(NULL) + 1000000);
+        dbreg_cache_retire_early();
+    }
+    CHECK_MSG(re_sum(v) == s && re_retired() >= v->bytes && re_retired() <= one * 13, "a transfer reads a version: %llu bytes wait", (unsigned long long)re_retired());
+    atomic_fetch_sub(&v->xfr_refs, 1);
+    /* readers, new versions and two threads that free, at the same time */
+    pthread_t rt[5];
+    atomic_store(&g_re_stop, false);
+    for (int i = 0; i < 5; i++) CHECK(pthread_create(&rt[i], NULL, i < 3 ? re_readers : re_freer, NULL) == 0);
+    for (int i = 0; i < 1500; i++) CHECK(add_zone("default", "re.test.", ++sr, 60, 9600) == z);
+    atomic_store(&g_re_stop, true);
+    for (int i = 0; i < 5; i++) pthread_join(rt[i], NULL);
+    CHECK_MSG(!atomic_load(&g_re_bad), "a version was freed or changed under a reader");
+    dbreg_cache_set_limit(0);
+    dbreg_cache_test_pause(false);
+    CHECK(dbreg_delete("default", "re.test.", 9600) == 1);
+    (void)snapshot_apply_db_delta();
+    gc_snapshot_wait_idle();
+    zone_retire_process(true);
+    CHECK(re_retired() == 0 && zone_bytes_underflows() == 0);
+}
+
 /* ---- 0.7 B2: the IXFR history of a zone that is taken out of memory is released with it ---- */
 static uint64_t history_charge(const zone_db_entry_t *e) {
     uint64_t n = 0;
@@ -4001,6 +4143,7 @@ int main(void) {
     test_walk_empty();                                                             /* (before the next one, which leaves a pinned total that only a round over the limit would correct) */
     test_stay_in_memory();
     test_prev_concurrent();
+    test_retire_early();
     test_evict_drops_ixfr_history();
     test_zone_fixed_charge();
     test_entry_core_ext();

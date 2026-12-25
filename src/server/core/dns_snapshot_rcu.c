@@ -2001,11 +2001,11 @@ static void zone_retire_mark_held(zone_retire_t *r) {
 }
 /* the (kept, freed) counts of the last debug-2 line of zone_retire_process(), shared by its callers; UINT64_MAX: none since the stack was empty */
 static _Atomic uint64_t g_retire_last_counts = UINT64_MAX;
-void zone_retire_process(bool wait) {
+uint64_t zone_retire_process(bool wait) {
   zone_retire_t *list = atomic_exchange_explicit(&g_zone_retire_head, NULL, memory_order_acquire);
   if (!list) {
     atomic_store_explicit(&g_retire_last_counts, UINT64_MAX, memory_order_relaxed);   /* (the next non-empty state is logged) */
-    return;
+    return 0;
   }
   uint64_t max_epoch = 0;
   for (zone_retire_t *r = list; r; r = r->next) {
@@ -2064,6 +2064,7 @@ void zone_retire_process(bool wait) {
   if (atomic_exchange_explicit(&g_retire_last_counts, counts, memory_order_relaxed) != counts)
     logev_post(LOGC_GENERAL, 2, NULL, 0, "[GC] retired zone versions: %u freed (%llu bytes), %u kept for readers or a running transfer (epoch %llu, %s)", n_freed,
                (unsigned long long)freed_bytes, n_kept, (unsigned long long)max_epoch, how);
+  return counts;
 }
 
 /* entry に属する物 obj を、世代 epoch の猶予期間が過ぎ、かつ entry が転送の受信中でなくなってから free_fn(obj) で解放する
@@ -6958,6 +6959,32 @@ void dbreg_cache_stats(dbreg_cache_stats_t *o) {
     o->room_relaxed = atomic_load_explicit(&g_room_relaxed, memory_order_relaxed);
     o->sampled = atomic_load_explicit(&g_sampled_evictions, memory_order_relaxed);
     o->evict_yields = atomic_load_explicit(&g_evict_yields, memory_order_relaxed);
+}
+
+/* 0.8: what left memory is freed by the control thread's tick, once a second.  With queries for more zones than memory-limit holds the zones come and go thousands of times a second (attached from the store, used, taken
+ * out), and a second of that was up to 90 MB at memory-limit 4m.  So the thread of the cache manager looks every 50 ms and frees when a quarter of the limit waits.  It never waits for a reader: the pass takes the
+ * whole list and puts back what a reader may still see (zone_retire_process(false)).  When that is most of it, a long reader is in its section or a transfer holds its version, and the list would be made anew each time
+ * for nothing: the next look is a second later.  Not in a read section, and not with the registry's lock held.  Without a limit nothing is done. */
+#define RETIRE_EARLY_DIV 4
+#define RETIRE_EARLY_REST_MS 1000
+static _Atomic int64_t g_retire_rest_until;
+#ifdef KARIDNS_UNIT_TEST
+_Atomic uint64_t dbreg_test_retire_passes;
+#endif
+void dbreg_cache_retire_early(void) {
+    const uint64_t lim = atomic_load_explicit(&g_cache_limit, memory_order_relaxed);
+    if (!lim) return;
+    zone_bytes_t zb;
+    zone_bytes_get(ZBYTES_DB, &zb);
+    const uint64_t held = zone_bytes_retired_held(ZBYTES_DB);       /* (known to be a reader's: they do not go now) */
+    if (zb.retired <= held || zb.retired - held <= lim / RETIRE_EARLY_DIV) return;
+    const int64_t now = dns_mono_ms();
+    if (now < atomic_load_explicit(&g_retire_rest_until, memory_order_relaxed)) return;
+#ifdef KARIDNS_UNIT_TEST
+    atomic_fetch_add_explicit(&dbreg_test_retire_passes, 1, memory_order_relaxed);
+#endif
+    const uint64_t counts = zone_retire_process(false);
+    if ((uint32_t)(counts >> 32) > (uint32_t)counts) atomic_store_explicit(&g_retire_rest_until, now + RETIRE_EARLY_REST_MS, memory_order_relaxed);
 }
 
 typedef struct {
