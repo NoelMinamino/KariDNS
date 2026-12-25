@@ -14,6 +14,7 @@
  * - A fixed number of places, nothing is allocated for an update (hard rule 1).  When all are taken the update is dropped, counted and logged, as BIND 9.20 does past its update-quota.
  * - One that has waited UPDATE_QUEUE_WAIT_MS for its turn is not done (SERVFAIL): its client gave up long ago. */
 #define UPDATE_PLACES 100
+#define UPDATE_UDP_MAX BUFFER_SIZE         /* the longest datagram that is read */
 #define UPDATE_QUEUE_WAIT_MS 120000
 
 typedef struct update_place update_place_t;
@@ -27,12 +28,20 @@ struct update_place {
   size_t len;
   const msg_peer_t *peer;
   bool has_edns, dnssec_ok;                /* (for the response log) */
-  /* Called on the queue's thread, once for each update, outside of any read section.  len <= 0: no answer (as process_dns_query() returns it).  keep: the connection stays open */
-  void (*answer)(update_place_t *p, const uint8_t *res, int len, bool keep);
+  /* Called on the queue's thread, once for each update, outside of any read section.  The answer is behind sizeof(udp_ipc_t) octets of full.  len <= 0: none (as process_dns_query() returns it).
+   * keep: the connection stays open */
+  void (*answer)(update_place_t *p, uint8_t *full, int len, bool keep);
   /* plain TCP (dns_server_core.c) */
   tcp_stream_ctx_t *tcp;
   int tcp_w;                               /* the worker the connection goes back to */
   uint32_t tcp_limit_ms;                   /* tcp-idle-timeout of its worker */
+  /* UDP (dns_server_core.c): the answer is a frame on the queue udp_fd of worker udp_w to router udp_f */
+  bool udp;
+  int udp_fd, udp_f, udp_w;
+  size_t udp_frame;                        /* its length, set by the queue's thread; 0: nothing is sent (the rate limit) */
+  udp_ipc_t udp_ipc;                       /* the header of the request */
+  msg_peer_t udp_peer;
+  uint8_t udp_msg[UPDATE_UDP_MAX];         /* (the last one: not cleared for each update) */
 };
 
 /* n threads (1 to UPDATE_THREADS_MAX), once, at the start of the Backend.  false: no memory or no thread */

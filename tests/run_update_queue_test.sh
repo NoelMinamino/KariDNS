@@ -12,6 +12,8 @@
 #   6. the zone is loaded again while updates of it wait: they are done; it is taken out of the configuration: NOTAUTH
 #   7. 110 updates of one zone at once: one that runs and 100 places (BIND 9.20: update-quota); the others are dropped and logged, and the server goes on
 #   8. the server is stopped while updates wait: it ends as ever
+#   9. nsupdate of BIND, when it is installed, over UDP and TCP, signed and not
+# Updates over UDP and over TCP in 1, 5 and 7.
 # KARIDNS, KARICTL: other binaries (a sanitizer build).  Needs perl with Digest::SHA.
 # ==============================================================================
 set -u
@@ -24,7 +26,7 @@ KARICTL=${KARICTL:-$ROOT_DIR/karictl}
 DAG=${DAG:-$ROOT_DIR/dag}
 [ -x "$KARIDNS" ] && [ -x "$KARICTL" ] && [ -x "$DAG" ] || kari_make -C "$ROOT_DIR" karidns karictl dag >/dev/null || exit 1
 
-PORT=$(kari_port 0 $((30000 + $$ % 3000)))
+PORT=$(kari_port_outside 0)                  # (nsupdate over TCP)
 PC=$(kari_port 1 $((33100 + $$ % 3000)))     # the server that closes after each answer
 W="$(mktemp -d "${TMPDIR:-/tmp}/karidns-updq.XXXXXX")"
 chmod 755 "$W"
@@ -80,6 +82,9 @@ sub sign { my ($m, $time, $fudge) = @_;     # TSIG (RFC 8945) with the key "k"
     return substr($m, 0, 10) . pack('n', 1 + unpack('x10 n', $m)) . substr($m, 12) . $k . pack('nnNn', 250, 255, 0, length $rd) . $rd; }
 sub client { my $p = shift || $port; socket(my $s, PF_INET, SOCK_STREAM, 0) or die "socket: $!"; connect($s, pack_sockaddr_in($p, inet_aton('127.0.0.1'))) or die "connect: $!"; return $s; }
 sub put { my $s = shift; my $q = join '', map { pack('n', length $_) . $_ } @_; syswrite($s, $q) == length $q or die "write: $!"; }
+sub uclient { socket(my $s, PF_INET, SOCK_DGRAM, 0) or die "socket: $!"; connect($s, pack_sockaddr_in($port, inet_aton('127.0.0.1'))) or die "connect: $!"; return $s; }
+sub uput { my ($s, $m) = @_; defined syswrite($s, $m) or die "send: $!"; }
+sub uanswer { my ($s, $secs) = @_; my $r = ''; vec($r, fileno $s, 1) = 1; select($r, undef, undef, $secs || 120) or return; my $m; return sysread($s, $m, 65536) ? $m : (); }
 # reads until N messages are there (or the end of the stream, or SECONDS); $eof: the stream ended
 our $eof;
 sub answers { my ($s, $n, $secs) = @_; my ($buf, @m) = (''); my $end = now() + ($secs || 120); $eof = 0;
@@ -107,12 +112,20 @@ sub ask { my ($udp) = @_; my $pid = fork(); return push @ask, $pid if $pid;
 my $s = client(); my $t = now(); put($s, update(1, 'big.test', 'first', 1)); my $a = said(answers($s, 1)); my $T = now() - $t;
 check($a eq '1:0' && has($port, 'first.big.test'), sprintf('an update of 200,000 records is done: %.2f s', $T), $a);
 
-ask(1); ask(0); sleep 0.3;
-$t = now(); my $n = 0; while ($n < 4) { put($s, update(10 + $n, 'big.test', "b$n", 1)); $a = said(answers($s, 1)); last if $a ne (10 + $n) . ':0'; $n++ }
+my $u = uclient(); my $n;
+for my $over ('TCP', 'UDP') {
+@ask = (); ask(1); ask(0); sleep 0.3;
+$t = now(); $n = 0; while ($n < 4) { my $m = update(10 + $n, 'big.test', "b$n$over", 1); if ($over eq 'UDP') { uput($u, $m); $a = said(uanswer($u)) } else { put($s, $m); $a = said(answers($s, 1)) } last if $a ne (10 + $n) . ':0'; $n++ }
 $T = (now() - $t) / 4 if $n == 4;
 kill 'TERM', @ask; waitpid $_, 0 for @ask;
 for my $udp (1, 0) { open my $f, '<', "$w/ask.$udp" or die; my ($worst, $asked, $lost) = split ' ', <$f>;
-    my $what = sprintf '%d queries over %s beside 4 updates of %.2f s: the longest took %.3f s', $asked, $udp ? 'UDP' : 'TCP', $T, $worst; check($n == 4 && !$lost && $worst < $T / 2, $what, "$what, $lost lost, $n updates done"); }
+    my $what = sprintf '%d queries over %s beside 4 updates of %.2f s over %s: the longest took %.3f s', $asked, $udp ? 'UDP' : 'TCP', $T, $over, $worst;
+    check($n == 4 && !$lost && $worst < $T / 2, $what, "$what, $lost lost, $n updates done"); }
+}
+uput($u, update(1, 'big.test', 'u1', 1)); uput($u, query(2, 'ns1.small.test')); $a = said(map { uanswer($u) } 1, 2);
+check($a eq '2:0 1:0' && has($port, 'u1.big.test'), 'UDP: an update, then a query: the query is answered while the update is done', $a);
+$a = said(map { uput($u, $_); uanswer($u) } update(3, 'other.test', 'x', 1), update(4, 'small.test', 'u2', 1), sign(update(5, 'small.test', 'u3', 1), time() - 1000, 300), sign(update(6, 'small.test', 'u4', 1), time(), 300));
+check($a eq '3:9 4:0 5:9 6:0', 'UDP: no zone of ours, a good one, an old signature, a good signature: NOTAUTH, done, NOTAUTH, done', $a);
 
 put($s, query(1, 'ns1.small.test'), update(2, 'big.test', 'p1', 1), query(3, 'p1.big.test'), update(4, 'small.test', 'p2', 1), query(5, 'p2.small.test'));
 my @m = answers($s, 5); check(said(@m) eq '1:0 2:0 3:0 4:0 5:0' && unpack('x6 n', $m[2]) == 1 && unpack('x6 n', $m[4]) == 1, 'queries and updates in one write: each is answered in its turn', said(@m));
@@ -136,8 +149,9 @@ close $_ for @c[0, 3];
 
 # as many updates of big.test, each on its own connection, as take SECONDS and more
 sub fill { my ($zone, $secs) = @_; my $k = int($secs / $T) + 2; my @f = map { client() } 1 .. $k; put($f[$_], update(1, $zone, "f$_", 1)) for 0 .. $k - 1; return @f }
-my @f = fill('big.test', 3); my $x = client(); $t = now(); put($x, sign(update(7, 'big.test', 'sig', 1), time(), 1)); $a = said(answers($x, 1)); $d = now() - $t;
-check($a eq '7:0' && $d > 2.2 && has($port, 'sig.big.test'), sprintf('a signature with a fudge of 1 s, looked at after %.1f s: held against the time it came', $d), sprintf '%s after %.1f s', $a, $d);
+my @f = fill('big.test', 3); my $x = client(); $t = now(); uput($u, sign(update(8, 'big.test', 'usig', 1), time(), 1)); put($x, sign(update(7, 'big.test', 'sig', 1), time(), 1));
+$a = said(uanswer($u), answers($x, 1)); $d = now() - $t;
+check($a eq '8:0 7:0' && $d > 2.2 && has($port, 'sig.big.test') && has($port, 'usig.big.test'), sprintf('a signature with a fudge of 1 s, looked at after %.1f s: held against the time it came', $d), sprintf '%s after %.1f s', $a, $d);
 $x = client(); put($x, sign(update(8, 'big.test', 'old', 1), time() - 5, 1)); $a = said(answers($x, 1)); check($a eq '8:9', 'one that was too old when it came: NOTAUTH', $a);
 
 @f = fill('big.test', 1); my $o = `$ctl reload big.test 2>&1`; $a = join ' ', map { said(answers($_, 1)) } @f;
@@ -147,10 +161,11 @@ $o = `$ctl reconfig 2>&1`; $a = join ' ', map { said(answers($_, 1)) } @f;
 check($a =~ /^1:0(?: 1:0)*(?: 1:9)+$/, 'updates that wait when the zone is taken out of the configuration: NOTAUTH', "$o $a");
 
 sleep 1.1;                                  # (the log takes 20 lines of a category a second)
-@f = map { client() } 1 .. 110; put($f[$_], update($_, 'mid.test', "m$_", 1)) for 0 .. 109;
+@f = map { $_ & 1 ? client() : uclient() } 1 .. 110; for (0 .. 109) { my $m = update($_, 'mid.test', "m$_", 1); $_ & 1 ? uput($f[$_], $m) : put($f[$_], $m) }
 my $q = client(); put($q, update(1, 'mid.test', 'none', 1), query(2, 'ns1.small.test')); $a = said(answers($q, 1));
 check($a eq '2:0', 'an update beyond the places is dropped, the connection stays and the next message is answered', $a);
-my %n; $n{answers($f[$_], 1, $_ > 90 ? 1 + $T : 120) ? 'done' : 'dropped'}++ for 0 .. 109;
+uput($u, update(1, 'mid.test', 'none', 1)); uput($u, query(2, 'ns1.small.test')); $a = said(uanswer($u)); check($a eq '2:0', '... over UDP too', $a);
+my %n; my $end = now() + 120; for (0 .. 109) { my $secs = $_ > 90 || now() > $end ? 1 + $T : $end - now(); $n{($_ & 1 ? uanswer($f[$_], $secs) : answers($f[$_], 1, $secs)) ? 'done' : 'dropped'}++ }
 open my $l, '<', "$w/karidns.log" or die; my $drops = grep { /mid\.test\/IN': update failed: too many DNS UPDATEs queued \(dropped\)/ } <$l>;
 check(($n{done} || 0) >= 100 && ($n{dropped} || 0) >= 5 && $n{done} + $n{dropped} == 110 && $drops > 0, "110 updates at once: $n{done} done, @{[$n{dropped} || 0]} dropped, $drops lines in the log", "done @{[$n{done} || 0]}, dropped @{[$n{dropped} || 0]}, $drops lines");
 
@@ -165,6 +180,16 @@ MAIN=$!
 SERVER_PID="$MAIN $!"
 kari_wait_answer "$DAG" "$PORT" small.test 60 && kari_wait_answer "$DAG" "$PC" small.test 60 || { echo "FAIL: the server did not start"; exit 1; }
 FAILED=0
+if command -v nsupdate >/dev/null 2>&1; then
+    n=0
+    for o in "" "-v" "-y hmac-sha256:k:$SECRET" "-v -y hmac-sha256:k:$SECRET"; do
+        n=$((n + 1))
+        r=$(printf 'server 127.0.0.1 %s\nzone small.test\nprereq nxdomain ns%s.small.test\nupdate add ns%s.small.test 300 A 192.0.2.%s\nsend\n' "$PORT" "$n$n" "$n$n" "$n" | nsupdate $o 2>&1)
+        a=$("$DAG" @127.0.0.1 -p "$PORT" "ns$n$n.small.test" A +short)
+        case $o in *-v*) p=TCP ;; *) p=UDP ;; esac; case $o in *-y*) p="$p, signed" ;; esac
+        if [ -z "$r" ] && [ "$a" = "192.0.2.$n" ]; then echo "  PASS: nsupdate over $p"; else echo "  FAIL: nsupdate over $p: '$r', the name has '$a'"; FAILED=1; fi
+    done
+else echo "  SKIP: nsupdate is not installed"; fi
 perl "$W/t.pl" "$PORT" "$PC" "$W" "$KARICTL -c $W/karictl.conf" || FAILED=1
 
 t0=$(date +%s); kill -TERM "$MAIN"

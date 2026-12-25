@@ -2333,8 +2333,9 @@ STATIC_TEST bool tcp_rest_give(int w, int fd, const uint8_t *msg, size_t len, si
 
 /* An UPDATE is done (dns_update_queue.h; its thread calls this): the answer is sent, and the connection closed or given back to its worker, which reads on.  Meanwhile nothing was read from it, so what
  * the client sent behind the update is answered after it.  A client that has gone does not matter: the update is done, the send fails */
-STATIC_TEST void tcp_update_answer(update_place_t *p, const uint8_t *res, int len, bool keep) {
+STATIC_TEST void tcp_update_answer(update_place_t *p, uint8_t *full, int len, bool keep) {
   tcp_stream_ctx_t *const c = p->tcp;
+  const uint8_t *const res = full + sizeof(udp_ipc_t);
   const ssize_t sent = len > 0 ? tcp_send_try(c->fd, res, (size_t)len) : 0;
   const bool rest = len > 0 && sent >= 0 && sent < (ssize_t)len + 2;
   if (rest) {
@@ -3508,6 +3509,38 @@ static void async_tcp_res_free_from(int first) {
   }
 }
 
+/* A UDP answer that no worker builds (an async thread, dns_update_queue.c): res_len octets of it behind room for the header at full, as process_dns_query() returned them; ipc is the header of the
+ * request.  Rate limit, logs and dnstap as in udp_one().  Returns the length of the frame, 0: nothing is sent.  In the read section of the query: rrl_cfg points into the configuration */
+size_t udp_late_frame(uint8_t *full, const udp_ipc_t *ipc, int res_len, const char *client_ip, int client_port, const char *qname, uint16_t qtype, uint16_t qclass, bool has_edns, bool dnssec_ok,
+                      const rate_limit_config_t *rrl_cfg) {
+  uint8_t *const res = full + sizeof(udp_ipc_t);
+  if (res_len <= 0) {
+    submit_unanswered_log(res_len, client_ip, client_port, qname, qclass, qtype, has_edns, dnssec_ok);
+    return 0;
+  }
+  bool slip = false;
+  rrl_key_t rrl_key;                       /* D-05: ワーカーの UDP 経路と同じキー */
+  char rrl_name[DNS_NAME_TEXT_SIZE];
+  rrl_make_key(&rrl_key, res, (size_t)res_len, qname, qtype, qclass, t_query_rrl_info.zone, t_query_rrl_info.wildcard, rrl_name, sizeof(rrl_name));
+  rrl_key.scope = t_query_rrl_info.scope;  /* the view counts apart */
+  const bool sent = rrl_check_key(&ipc->client_addr, &rrl_key, rrl_cfg, &slip) || slip;
+  submit_response_log(sent ? LOG_ACT_SENT : LOG_ACT_DROP_RRL, client_ip, client_port, qname, qclass, qtype, res[3] & 0x0F, has_edns, dnssec_ok);
+  if (!sent) return 0;
+  if (slip) res_len = (int)dns_rrl_slip_response(res, (size_t)res_len, UDP_IPC_BUFFER_SIZE - sizeof(udp_ipc_t));      /* TC=1、質問と OPT だけ。署名付きの要求なら署名し直す (X-20) */
+  write_dnstap_event(NULL, 2 /*AUTH_RESPONSE*/, res, (size_t)res_len, &ipc->client_addr, ipc->addr_len, ipc->has_source_addr ? &ipc->source_addr : NULL, ipc->has_source_addr, IPPROTO_UDP);
+  udp_ipc_t *const h = (udp_ipc_t *)full;
+  *h = *ipc;
+  h->payload_len = (uint16_t)res_len;
+  return sizeof(udp_ipc_t) + (size_t)res_len;
+}
+
+/* ... and sent on fd, the queue of worker w to router f.  Not in a read section: a full queue is waited for, as the workers' batches are */
+static void udp_late_send(int fd, uint8_t *full, size_t len, int f, int w) {
+  if (len == 0) return;
+  struct iovec rv = { full, len };
+  if (ipc_reply_flush(fd, &rv, 1) == 0) async_seen_sent(f, w, ((const udp_ipc_t *)full)->sent_ms);
+}
+
 STATIC_TEST void *async_io_worker_func(void *arg) {
   dns_thread_namef("kd-aio", (unsigned)(uintptr_t)arg);
   int thread_idx = (int)(uintptr_t)arg;
@@ -3571,49 +3604,9 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
       // rrl_cfg は設定の中を指し、submit_response_log() も設定を読むので、応答を組み立てるまで読み取り区間を保つ。
       // IPC への送出は区間の外で行う: 満杯のキューは IPC_REPLY_BUDGET_US まで待つので、区間の中で待つと
       // 待つ間ずっと全ライタの grace period (readers_safe()) を止める (TCP の送出と同じ)。
-      size_t send_len = 0;                                  /* octets of res_buf_full to send (udp_ipc_t + payload); 0: nothing */
-      if (res_len > 0) {
-        bool slip_triggered = false;
-        /* D-05: ワーカーの UDP 経路と同じキー */
-        rrl_key_t rrl_key;
-        char rrl_name[DNS_NAME_TEXT_SIZE];
-        rrl_make_key(&rrl_key, res_buf, (size_t)res_len, task.qname, task.qtype, task.qclass,
-                     t_query_rrl_info.zone, t_query_rrl_info.wildcard, rrl_name, sizeof(rrl_name));
-        rrl_key.scope = t_query_rrl_info.scope;               /* the view counts apart */
-        if (rrl_check_key(&task.ipc_hdr.client_addr, &rrl_key, rrl_cfg, &slip_triggered)) {
-          submit_response_log(LOG_ACT_SENT, task.client_ip, task.client_port, task.qname, task.qclass, task.qtype,
-                              res_buf[3] & 0x0F, task.has_edns, task.dnssec_ok);
-          write_dnstap_event(NULL, 2 /*AUTH_RESPONSE*/, res_buf, res_len,
-                             &task.client_addr, task.client_len,
-                             task.has_server_addr ? &task.server_addr : NULL, task.has_server_addr, IPPROTO_UDP);
-          udp_ipc_t *res_msg = (udp_ipc_t *)res_buf_full;
-          *res_msg = task.ipc_hdr;
-          res_msg->payload_len = res_len;
-          send_len = sizeof(udp_ipc_t) + (size_t)res_len;
-        } else if (slip_triggered) {
-          submit_response_log(LOG_ACT_SENT, task.client_ip, task.client_port, task.qname, task.qclass, task.qtype,
-                              res_buf[3] & 0x0F, task.has_edns, task.dnssec_ok);
-          /* TC=1、質問と OPT だけ。署名付きの要求なら署名し直す (X-20) */
-          int qlen = (int)dns_rrl_slip_response(res_buf, (size_t)res_len, UDP_IPC_BUFFER_SIZE - sizeof(udp_ipc_t));
-          write_dnstap_event(NULL, 2 /*AUTH_RESPONSE*/, res_buf, qlen,
-                             &task.client_addr, task.client_len,
-                             task.has_server_addr ? &task.server_addr : NULL, task.has_server_addr, IPPROTO_UDP);
-          udp_ipc_t *res_msg = (udp_ipc_t *)res_buf_full;
-          *res_msg = task.ipc_hdr;
-          res_msg->payload_len = qlen;
-          send_len = sizeof(udp_ipc_t) + (size_t)qlen;
-        } else {
-          submit_response_log(LOG_ACT_DROP_RRL, task.client_ip, task.client_port, task.qname,
-                              task.qclass, task.qtype, res_buf[3] & 0x0F, task.has_edns, task.dnssec_ok);
-        }
-      } else {
-        submit_unanswered_log(res_len, task.client_ip, task.client_port, task.qname, task.qclass, task.qtype, task.has_edns, task.dnssec_ok);
-      }
+      const size_t send_len = udp_late_frame(res_buf_full, &task.ipc_hdr, res_len, task.client_ip, task.client_port, task.qname, task.qtype, task.qclass, task.has_edns, task.dnssec_ok, rrl_cfg);
       rcu_slot_reader_exit(&g_async_io_rcu_ctxs[thread_idx]);
-      if (send_len > 0) {                                   /* (a full queue is waited for, as the workers' batches are: outside the read section) */
-        struct iovec rv = { res_buf_full, send_len };
-        if (ipc_reply_flush(task.active_fd, &rv, 1) == 0) async_seen_sent(task.rf, task.rw, ((const udp_ipc_t *)res_buf_full)->sent_ms);
-      }
+      udp_late_send(task.active_fd, res_buf_full, send_len, task.rf, task.rw);
       release_zone_snapshot(task.snap);
       t_async_deadline_ms = 0;
       if (t_async_late) async_drop_note(ASYNC_ADMIT_LATE, task.rw);
@@ -4233,6 +4226,46 @@ bool worker_attach_try_nf(const view_snapshot_t *view, const zref_t *pel, int wi
 }
 
 
+/* The answer of an UPDATE that came over UDP goes to its client over the queue of the worker that read it (dns_update_queue.h; its thread calls this) */
+STATIC_TEST void udp_update_answer(update_place_t *p, uint8_t *full, int len, bool keep) {
+  (void)len, (void)keep;
+  t_ipcw_worker = p->udp_w;                /* (a reply that is dropped counts for that worker, ipcw_add()) */
+  udp_late_send(p->udp_fd, full, p->udp_frame, p->udp_f, p->udp_w);
+}
+
+/* 0.8: an UPDATE over UDP.  One that may be done gets a place in the queue, with a copy of the datagram: UDP_UPDATE_TAKEN, also when all places are taken (it is dropped then, counted and logged).
+ * Else the length of the answer, which udp_one() sends as any other */
+#define UDP_UPDATE_TAKEN (-100)
+static __attribute__((noinline)) int udp_update(udp_pass_t *w, const udp_ipc_t *ipc, const uint8_t *req, size_t len, uint8_t *res, const char *qname, uint16_t qtype, const char *client_ip,
+                                                int client_port, bool has_edns, bool dnssec_ok, const rate_limit_config_t **rrl_cfg, zone_db_snapshot_t *snap, const query_route_t *route) {
+  update_elsewhere(true);
+  const int res_len = process_dns_query_cap_routed(req, len, res, UDP_DEFAULT_MAX_RES_LEN, UDP_IPC_BUFFER_SIZE - sizeof(udp_ipc_t), qname, qtype, client_ip, &(*w->cc), false, rrl_cfg, snap, route);
+  update_elsewhere(false);
+  if (!update_passed()) return res_len;
+  update_place_t *const u = len <= sizeof(u->udp_msg) ? update_place(qname, client_ip, client_port) : NULL;      /* (never larger: UPDATE_UDP_MAX is what a router reads) */
+  if (!u) return UDP_UPDATE_TAKEN;
+  memcpy(u->udp_msg, req, len);
+  u->msg = u->udp_msg;
+  u->len = len;
+  u->udp = true;
+  u->udp_ipc = *ipc;
+  u->udp_fd = w->active_fd;
+  u->udp_f = reply_router_of(w->worker_idx, w->active_fd);
+  u->udp_w = w->worker_idx;
+  msg_peer_t *const peer = &u->udp_peer;
+  strlcpy(peer->client_ip, client_ip, sizeof(peer->client_ip));
+  peer->client_len = udp_ipc_addr_len(ipc);
+  memcpy(&peer->client_addr, &ipc->client_addr, peer->client_len);
+  peer->has_server_addr = ipc->has_source_addr;
+  if (ipc->has_source_addr) memcpy(&peer->server_addr, &ipc->source_addr, sizeof(ipc->source_addr));
+  u->peer = peer;
+  u->has_edns = has_edns;
+  u->dnssec_ok = dnssec_ok;
+  u->answer = udp_update_answer;
+  update_queue(u);
+  return UDP_UPDATE_TAKEN;
+}
+
 /* One request of the UDP loop of the worker, from the question to the answer in the batch of datagrams to send (or the park table: a zone that
  * is in the directory without its data parks the query).  The first pass and the second one, after a wake-up or a time-out, are the same
  * code: w->woken says which.  C1-f: the CALLER holds the read section (rcu_reader_enter() once per batch of up to UDP_BATCH_SIZE requests, or for the
@@ -4471,6 +4504,9 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
               res_len = process_dns_not_ready_routed(req_buf, payload_received, res_buf, UDP_DEFAULT_MAX_RES_LEN,
                                                      UDP_IPC_BUFFER_SIZE - sizeof(udp_ipc_t), qname,
                                                      qtype, client_ip, &(*w->cc), false, &rrl_cfg, snap, &route, &pel, false);
+            } else if (__builtin_expect(((flags >> 3) & 0x0F) == 5, 0)) {
+              res_len = udp_update(w, ipc_msg, req_buf, (size_t)payload_received, res_buf, qname, qtype, client_ip, client_port, has_edns, dnssec_ok, &rrl_cfg, snap, &route);
+              if (res_len == UDP_UPDATE_TAKEN) return;
             } else {
               res_len = process_dns_query_cap_routed(req_buf, payload_received, res_buf, UDP_DEFAULT_MAX_RES_LEN,
                                                      UDP_IPC_BUFFER_SIZE - sizeof(udp_ipc_t), qname,

@@ -103,10 +103,13 @@ void async_ev_ring_use(int i) {
   logev_set_thread_sink(log_sink, NULL);
 }
 
-int process_dns_query(const uint8_t *req, size_t req_len, uint8_t *res, size_t max_res_len, const char *qname, uint16_t qtype, const char *client_ip, compress_ctx_t *comp_ctx, bool is_tcp,
-                      const rate_limit_config_t **out_rrl_cfg, zone_db_snapshot_t *snap) {
-  (void)comp_ctx, (void)out_rrl_cfg, (void)snap;
-  CHECK(max_res_len == 65535 && qtype == 6 && qname[0] && is_tcp && strcmp(client_ip, "192.0.2.1") == 0);
+static const rate_limit_config_t g_rrl;
+int process_dns_query_cap(const uint8_t *req, size_t req_len, uint8_t *res, size_t max_res_len, size_t res_cap, const char *qname, uint16_t qtype, const char *client_ip, compress_ctx_t *comp_ctx,
+                          bool is_tcp, const rate_limit_config_t **out_rrl_cfg, zone_db_snapshot_t *snap) {
+  (void)comp_ctx, (void)snap;
+  CHECK(qtype == 6 && qname[0] && strcmp(client_ip, "192.0.2.1") == 0);
+  CHECK(is_tcp ? max_res_len == 65535 && res_cap == 0 && !out_rrl_cfg : max_res_len == 512 && res_cap == 65535 && out_rrl_cfg != NULL);
+  if (out_rrl_cfg) *out_rrl_cfg = &g_rrl;
   const unsigned n = (unsigned)req[0] << 8 | req[1];
   pthread_mutex_lock(&g_lock);
   g_begun[g_nbegun++] = n;
@@ -133,7 +136,15 @@ int process_dns_query(const uint8_t *req, size_t req_len, uint8_t *res, size_t m
 static msg_peer_t g_peer;
 static uint8_t g_msg[4096][64];
 
-static void answer(update_place_t *p, const uint8_t *res, int len, bool keep) {
+size_t udp_late_frame(uint8_t *full, const udp_ipc_t *ipc, int res_len, const char *client_ip, int client_port, const char *qname, uint16_t qtype, uint16_t qclass, bool has_edns, bool dnssec_ok,
+                      const rate_limit_config_t *rrl_cfg) {
+  CHECK(full && ipc->sock_fd_idx == 77 && res_len == 24 && strcmp(client_ip, "192.0.2.1") == 0 && client_port == 5300 && qname[0] && qtype == 6 && qclass == 1 && has_edns && !dnssec_ok && rrl_cfg == &g_rrl);
+  return 1234;
+}
+
+static void answer(update_place_t *p, uint8_t *full, int len, bool keep) {
+  CHECK(((uintptr_t)full & 63) == 0 && p->udp_frame == (p->udp ? 1234 : 0));
+  const uint8_t *const res = full + sizeof(udp_ipc_t);
   const unsigned n = (unsigned)p->msg[0] << 8 | p->msg[1];
   CHECK(len <= 0 || (len == (int)p->len && res[0] == p->msg[0] && res[1] == p->msg[1]));
   pthread_mutex_lock(&g_lock);
@@ -307,6 +318,15 @@ static void test_answer(void) {
   CHECK(g_keep[3] && g_len[3] == DNS_NR_DROP);
   update_queue_stop();
   g_answer_none = false;
+  begin(1, false);                         /* over UDP: the frame of the reply is made in the read section; no log and no dnstap here (udp_late_frame() has them) */
+  update_place_t *const p = place(4, 'a');
+  CHECK(p);
+  p->udp = true;
+  p->udp_ipc.sock_fd_idx = 77;
+  update_queue(p);
+  AWAIT(g_ndone == 1);
+  CHECK(g_len[4] == 0);
+  update_queue_stop();
   CHECK(atomic_load(&g_sent) == sent + 2 && atomic_load(&g_tapped) == tapped + 2 && atomic_load(&g_unanswered) == un + 1);
 }
 

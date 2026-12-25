@@ -1017,7 +1017,8 @@ static void test_tcp_rest_hand_over(void) {
 static void test_tcp_update_answer(void) {
     printf("[TEST] Server Core: the answer of an update, and its connection after it...\n");
     enum { W = 3, WHOLE = 100, LARGE = 65000 };
-    static uint8_t msg[LARGE], in[LARGE + 2];
+    static uint8_t full[sizeof(udp_ipc_t) + LARGE], in[LARGE + 2];
+    uint8_t *const msg = full + sizeof(udp_ipc_t);
     for (int i = 0; i < LARGE; i++) msg[i] = (uint8_t)(i * 7);
     assert(tcp_pool_init());
     const int clients0 = atomic_load(&g_tcp_clients);
@@ -1050,7 +1051,7 @@ static void test_tcp_update_answer(void) {
         if (c[i].no_worker) tcp_rest_take(W, kq, true);
         update_place_t p = { .tcp = t, .tcp_w = W, .tcp_limit_ms = 4000 };
         const int64_t t0 = dns_mono_ms();
-        tcp_update_answer(&p, msg, c[i].len, c[i].keep);
+        tcp_update_answer(&p, full, c[i].len, c[i].keep);
         size_t got = 0;
         if (c[i].then == CLOSED) {
             assert(atomic_load(&g_tcp_clients) == clients0);

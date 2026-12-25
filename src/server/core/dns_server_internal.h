@@ -1960,6 +1960,8 @@ void inc_tcp_clients(void);
 void submit_response_log(log_action_t action, const char *client_ip, int client_port, const char *qname,
                         uint16_t qclass, uint16_t qtype, uint8_t rcode,
                         bool has_edns, bool dnssec_ok);
+size_t udp_late_frame(uint8_t *full, const udp_ipc_t *ipc, int res_len, const char *client_ip, int client_port, const char *qname, uint16_t qtype, uint16_t qclass, bool has_edns, bool dnssec_ok,
+                      const rate_limit_config_t *rrl_cfg);
 void submit_unanswered_log(int res_len, const char *client_ip, int client_port, const char *qname, uint16_t qclass, uint16_t qtype, bool has_edns, bool dnssec_ok);
 /* broker_connect_opts() がブローカー側で TCP ソケットへ設定する値 (0 = 未指定)。
  * rcvbuf / sndbuf は connect() 前に設定するので SYN で通知する初期ウィンドウから効く。
@@ -2373,7 +2375,8 @@ void tcp_rest_register(int w, int kq);
 bool tcp_rest_give(int w, int fd, const uint8_t *msg, size_t len, size_t sent, uint32_t limit_ms);
 void tcp_rest_take(int w, int kq, bool last);
 struct update_place;
-void tcp_update_answer(struct update_place *p, const uint8_t *res, int len, bool keep);
+void tcp_update_answer(struct update_place *p, uint8_t *full, int len, bool keep);
+void udp_update_answer(struct update_place *p, uint8_t *full, int len, bool keep);
 int async_io_admit(const async_io_task_t *t, int64_t now_ms, size_t queued);
 void async_seen_sent(int f, int w, uint32_t s);
 uint32_t async_seen_age(int f, int w, uint32_t now);
