@@ -46,6 +46,7 @@ int g_pending_coo_capacity = 0;
 _Atomic(zone_db_snapshot_t *) g_zone_db_active = ATOMIC_VAR_INIT(NULL);
 _Atomic uint64_t g_zone_db_rebuild_gen = ATOMIC_VAR_INIT(0);
 _Atomic uint32_t g_zone_notify_pending = ATOMIC_VAR_INIT(0);
+_Atomic bool g_zone_notify_delayed;       /* (dns_server_internal.h) */
 
 zone_db_snapshot_t *acquire_zone_snapshot(void) {
   return atomic_load_explicit(&g_zone_db_active, memory_order_acquire);
@@ -3394,18 +3395,24 @@ void dbreg_test_notify_ring_put(const char *view, const char *zone) {
 #define NLATER_WAIT 2048
 #define NLATER_MAX (NLATER_WAIT + 1024)
 #define NLATER_HASH 1024
-typedef struct {
+typedef struct {                              /* (small: the table is looked through for a place, and for the ones that are due) */
+    time_t at;
     uint32_t hash;
     int16_t next;                             /* the chain of the bucket, index + 1 (0: the end) */
-    bool used, send, early;                   /* send: a NOTIFY waits for the time; early: it is sent at the next tick, whatever the time says */
-    time_t at;
-    zdir_apex_t *apex;                        /* with send: the apex of the version that left memory (NULL: `karictl notify` of a zone that was not in memory: it is looked up by its name) ... */
+    int16_t rnext, rprev;                     /* the list of the NOTIFYs that are ready, the same way */
+    bool used, send, early, ready;            /* send: a NOTIFY waits for the time; early: it is sent at the next tick, whatever the time says; ready: early, or its time has come */
+} nlater_t;
+typedef struct {
+    zdir_apex_t *apex;                        /* with send: the apex of the version that left memory (NULL: the zone is in memory, or `karictl notify` of one that was not: it is looked up by its name) ... */
     zone_ext_shared_t *sh;                    /* ... and its settings (a reference; NULL: none) */
     char view[KARIDNS_VIEW_NAME_MAX];
     char zone[256];
-} nlater_t;
+} nlater_what_t;
 static pthread_mutex_t g_nlater_lock = PTHREAD_MUTEX_INITIALIZER;
 static nlater_t g_nlater[NLATER_MAX];
+static nlater_what_t g_nlater_x[NLATER_MAX];
+static int16_t g_nlater_first, g_nlater_last;  /* the list of the ready ones, in the order in which they became so (index + 1) */
+static time_t g_nlater_looked;                /* the second up to which the table was looked through for NOTIFYs whose time has come */
 static int16_t g_nlater_tab[NLATER_HASH];
 static int g_nlater_waits;                    /* the places with send and not early */
 static _Atomic uint32_t g_nlater_n;           /* (read without the lock: 0, nothing to look for) */
@@ -3481,17 +3488,36 @@ static bool nlater_is_full(void) { return atomic_load_explicit(&g_nlater_n, memo
 static int nlater_find(const char *view, const char *zone, uint32_t h) {
     for (int i = g_nlater_tab[h % NLATER_HASH]; i; i = g_nlater[i - 1].next) {
         const nlater_t *const w = &g_nlater[i - 1];
-        if (w->hash == h && domain_names_match_ci(w->zone, zone) && strcasecmp(w->view, view) == 0) return i - 1;
+        if (w->hash == h && domain_names_match_ci(g_nlater_x[i - 1].zone, zone) && strcasecmp(g_nlater_x[i - 1].view, view) == 0) return i - 1;
     }
     return -1;
 }
 static void nlater_what(int i, zdir_apex_t *ap, zone_ext_shared_t *sh) {       /* (what the place had goes) */
-    free(g_nlater[i].apex);
-    zone_ext_shared_unref(g_nlater[i].sh);
-    g_nlater[i].apex = ap;
-    g_nlater[i].sh = sh;
+    free(g_nlater_x[i].apex);
+    zone_ext_shared_unref(g_nlater_x[i].sh);
+    g_nlater_x[i].apex = ap;
+    g_nlater_x[i].sh = sh;
+}
+static void nlater_ready(int i) {
+    if (g_nlater[i].ready) return;
+    g_nlater[i].ready = true;
+    g_nlater[i].rnext = 0;
+    g_nlater[i].rprev = g_nlater_last;
+    if (g_nlater_last) g_nlater[g_nlater_last - 1].rnext = (int16_t)(i + 1);
+    else g_nlater_first = (int16_t)(i + 1);
+    g_nlater_last = (int16_t)(i + 1);
+}
+static void nlater_unready(int i) {
+    nlater_t *const w = &g_nlater[i];
+    if (!w->ready) return;
+    w->ready = false;
+    if (w->rprev) g_nlater[w->rprev - 1].rnext = w->rnext;
+    else g_nlater_first = w->rnext;
+    if (w->rnext) g_nlater[w->rnext - 1].rprev = w->rprev;
+    else g_nlater_last = w->rprev;
 }
 static void nlater_free(int i) {
+    nlater_unready(i);
     int16_t *p = &g_nlater_tab[g_nlater[i].hash % NLATER_HASH];
     while (*p != i + 1) p = &g_nlater[*p - 1].next;
     *p = g_nlater[i].next;
@@ -3504,20 +3530,22 @@ static void nlater_free(int i) {
 static void nlater_wait(int i) {
     if (g_nlater[i].send) return;
     g_nlater[i].send = true;
+    if (g_nlater[i].at <= g_nlater_looked || g_nlater[i].at <= time(NULL)) nlater_ready(i);      /* (else the look of the second in which its time comes finds it) */
     if (++g_nlater_waits <= NLATER_WAIT) return;
     int first = -1;
     for (int k = 0; k < NLATER_MAX; k++)
         if (k != i && g_nlater[k].send && !g_nlater[k].early && (first < 0 || g_nlater[k].at < g_nlater[first].at)) first = k;
     g_nlater[first].early = true;
+    nlater_ready(first);
     g_nlater_waits--;
     if (dns_said_once_per(&g_nlater_said_ms, dns_mono_ms(), 60000))
-        syslog(LOG_WARNING, "[Notify] more than %d NOTIFYs of zones that left memory wait for the end of notify-delay: the ones that are due first are sent before it", NLATER_WAIT);
+        syslog(LOG_WARNING, "[Notify] more than %d NOTIFYs wait for the end of notify-delay: the ones that are due first are sent before it", NLATER_WAIT);
 }
 /* The place of the zone, a new one when it has none; the lock is held.  -1: a NOTIFY in every place (or a name that does not fit, which no zone has).  Then ap and sh are the caller's still, else the table's */
 static int nlater_put(const char *view, const char *zone, time_t at, zdir_apex_t *ap, zone_ext_shared_t *sh) {
     static int hint;
     const uint32_t h = zdir_name_hash(zone);
-    if (strlen(view) >= sizeof(g_nlater[0].view) || strlen(zone) >= sizeof(g_nlater[0].zone)) return -1;
+    if (strlen(view) >= sizeof(g_nlater_x[0].view) || strlen(zone) >= sizeof(g_nlater_x[0].zone)) return -1;
     int i = nlater_find(view, zone, h);
     if (i >= 0) {
         if (at > g_nlater[i].at) g_nlater[i].at = at;
@@ -3541,8 +3569,8 @@ static int nlater_put(const char *view, const char *zone, time_t at, zdir_apex_t
     w->used = true;
     w->at = at;
     nlater_what(i, ap, sh);
-    strcpy(w->view, view);
-    strcpy(w->zone, zone);
+    strcpy(g_nlater_x[i].view, view);
+    strcpy(g_nlater_x[i].zone, zone);
     w->next = g_nlater_tab[h % NLATER_HASH];
     g_nlater_tab[h % NLATER_HASH] = (int16_t)(i + 1);
     atomic_fetch_add_explicit(&g_nlater_n, 1, memory_order_relaxed);
@@ -3578,10 +3606,10 @@ bool dbreg_notify_pull(const char *view, const char *zone, time_t now, zdir_apex
     const int i = nlater_find(view, zone, zdir_name_hash(zone));
     const bool ok = i >= 0 && g_nlater[i].send && (g_nlater[i].early || g_nlater[i].at <= now);
     if (ok) {
-        *ap = g_nlater[i].apex;
-        *sh = g_nlater[i].sh;
-        g_nlater[i].apex = NULL;
-        g_nlater[i].sh = NULL;
+        *ap = g_nlater_x[i].apex;
+        *sh = g_nlater_x[i].sh;
+        g_nlater_x[i].apex = NULL;
+        g_nlater_x[i].sh = NULL;
         nlater_free(i);
     }
     pthread_mutex_unlock(&g_nlater_lock);
@@ -3630,25 +3658,34 @@ dbreg_notify_claim_t dbreg_notify_claim(zone_db_entry_t *e, time_t now, bool req
     pthread_mutex_unlock(&g_nlater_lock);
     return r;
 }
-bool dbreg_notify_due(int *cursor, time_t now, bool room, char *view, size_t vcap, char *zone, size_t zcap, zdir_apex_t **ap, zone_ext_shared_t **sh) {
+bool dbreg_notify_due(time_t now, char *view, size_t vcap, char *zone, size_t zcap, zdir_apex_t **ap, zone_ext_shared_t **sh) {
     *ap = NULL;
     *sh = NULL;
     if (atomic_load_explicit(&g_nlater_n, memory_order_relaxed) == 0) return false;
     bool found = false;
     pthread_mutex_lock(&g_nlater_lock);
-    for (; *cursor < NLATER_MAX && !found; ++*cursor) {
-        nlater_t *const w = &g_nlater[*cursor];
-        if (!w->used || (w->at > now && !w->early) || (w->send && !w->apex && !room)) continue;
-        if (w->send) {
-            snprintf(view, vcap, "%s", w->view);
-            snprintf(zone, zcap, "%s", w->zone);
-            *ap = w->apex;
-            *sh = w->sh;
-            w->apex = NULL;
-            w->sh = NULL;
-            found = true;
+    if (now != g_nlater_looked) {                          /* (once a second: this is asked for at each wake of the control thread) */
+        g_nlater_looked = now;
+        for (int i = 0; i < NLATER_MAX; i++) {
+            if (!g_nlater[i].used || g_nlater[i].at > now) continue;
+            if (g_nlater[i].send) nlater_ready(i);
+            else nlater_free(i);
         }
-        nlater_free(*cursor);
+    }
+    while (!found && g_nlater_first) {
+        const int i = g_nlater_first - 1;
+        if (g_nlater[i].at > now && !g_nlater[i].early) {  /* (a NOTIFY was sent since: notify-delay begins anew) */
+            nlater_unready(i);
+            continue;
+        }
+        snprintf(view, vcap, "%s", g_nlater_x[i].view);
+        snprintf(zone, zcap, "%s", g_nlater_x[i].zone);
+        *ap = g_nlater_x[i].apex;
+        *sh = g_nlater_x[i].sh;
+        g_nlater_x[i].apex = NULL;
+        g_nlater_x[i].sh = NULL;
+        nlater_free(i);
+        found = true;
     }
     pthread_mutex_unlock(&g_nlater_lock);
     return found;

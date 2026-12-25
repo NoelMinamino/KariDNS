@@ -897,7 +897,7 @@ void (*ctl_test_notify_tick_hook)(void);                /* after the look at the
 static bool notify_entry_first(zone_db_entry_t *entry) {
   const dbreg_notify_claim_t c = dbreg_notify_claim(entry, time(NULL), true);
   if (c == DBREG_NOTIFY_WAIT) {
-    if (!(entry->source == ZONE_SRC_DB && dbreg_notify_later(entry, zone_vname(entry), entry->domain))) atomic_fetch_add_explicit(&g_zone_notify_pending, 1, memory_order_release);
+    if (!(entry->source == ZONE_SRC_DB && dbreg_notify_later(entry, zone_vname(entry), entry->domain))) atomic_store_explicit(&g_zone_notify_delayed, true, memory_order_release);
     return false;
   }
   syslog(LOG_INFO, "[Control] Executing manual NOTIFY for %s", entry->domain);
@@ -905,14 +905,15 @@ static bool notify_entry_first(zone_db_entry_t *entry) {
   return true;
 }
 static void notify_entry(zone_db_entry_t *entry, time_t now, bool request) {
-  if (!notify_room(now) && entry->source == ZONE_SRC_DB && dbreg_notify_later(entry, zone_vname(entry), entry->domain)) return;      /* (the table has it, not the mark: no walk of every zone in each tick until there is room) */
-  if (!notify_room(now)) {
+  const bool room = notify_room(now);
+  if (!room && entry->source == ZONE_SRC_DB && dbreg_notify_later(entry, zone_vname(entry), entry->domain)) return;      /* (the table has it, not the mark: no walk of every zone in each tick until there is room) */
+  if (!room) {
     if (request) atomic_store_explicit(&entry->notify_now, true, memory_order_release);
-    atomic_fetch_add_explicit(&g_zone_notify_pending, 1, memory_order_release);
+    atomic_store_explicit(&g_zone_notify_delayed, true, memory_order_release);
     return;
   }
   const dbreg_notify_claim_t c = dbreg_notify_claim(entry, now, request);
-  if (c == DBREG_NOTIFY_WAIT && !(entry->source == ZONE_SRC_DB && dbreg_notify_later(entry, zone_vname(entry), entry->domain))) atomic_fetch_add_explicit(&g_zone_notify_pending, 1, memory_order_release);
+  if (c == DBREG_NOTIFY_WAIT && !(entry->source == ZONE_SRC_DB && dbreg_notify_later(entry, zone_vname(entry), entry->domain))) atomic_store_explicit(&g_zone_notify_delayed, true, memory_order_release);
   if (c != DBREG_NOTIFY_SEND) return;
   syslog(LOG_INFO, "[Control] Executing manual NOTIFY for %s", entry->domain);
   send_notify_to_all(entry);
@@ -978,8 +979,6 @@ static void control_notify_send(time_t now) {
     }
     (void)dbreg_notify_pop(view, sizeof(view), zone, sizeof(zone));
   }
-  static int cur;                                          /* (goes round: with little room every zone has its turn) */
-  bool round = false;
   zdir_apex_t *ap;
   zone_ext_shared_t *sh;
   for (int n = 0; n < 1024; n++) {
@@ -987,12 +986,7 @@ static void control_notify_send(time_t now) {
       g_notify_more = true;
       break;
     }
-    if (!dbreg_notify_due(&cur, now, true, view, sizeof(view), zone, sizeof(zone), &ap, &sh)) {
-      cur = 0;
-      if (round) break;
-      round = true;
-      continue;
-    }
+    if (!dbreg_notify_due(now, view, sizeof(view), zone, sizeof(zone), &ap, &sh)) break;
     (void)notify_queued(view, zone, now, ap, sh);
     free(ap);
     zone_ext_shared_unref(sh);
@@ -2946,7 +2940,13 @@ void *control_thread_func(void *arg) {
              * only when a NOTIFY was requested since the last full walk (notify_now can be set on any zone).  A walk of every
              * entry costs about 100-250 ms with 1,000,000 database zones, during which this thread answers no karictl and the
              * read section held here blocks the grace period of the ingest thread's batch (zone_retire_process(true)). */
+            static time_t walked;                           /* the second of the last walk */
             bool walk_all = atomic_exchange_explicit(&g_zone_notify_pending, 0, memory_order_acq_rel) != 0;
+            if (!walk_all && now != walked && atomic_load_explicit(&g_zone_notify_delayed, memory_order_acquire)) walk_all = true;
+            if (walk_all) {
+              walked = now;
+              atomic_store_explicit(&g_zone_notify_delayed, false, memory_order_release);      /* (the walk sets it again for what still waits) */
+            }
             const bool xfr_stuck = xfr_restore_stuck();     /* 0.7 (R2'): the restore thread made no progress for 30 s while entries wait for it */
             uint64_t xfr_timeouts = 0;
             xfr_expiry_begin(now);

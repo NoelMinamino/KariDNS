@@ -5596,9 +5596,12 @@ Backend had 155 MB: a zone that leaves memory is freed a moment later, and since
 0.8 at most about a quarter of the limit, and what leaves in 50 ms, waits for
 that (0.7: a second of it, up to 90 MB, and 200 MB in all). With the zone store
 in \fBmap\fR mode the resident size also counts the pages of the store's files
-that were read (266 MB with 40,000 such zones, right after the first fill): the
-kernel takes these back when memory is short, so look at the free and inactive
-memory of the host, not at the resident size alone.
+that were read (266 MB with 40,000 such zones, right after the first fill), and
+with thousands of changes a second the pages that are written and not cleaned
+yet (at 5,000 changes a second of 4,000 zones the Backend had 640 MB for a
+moment, 36 MB of it heap) and the journal ring (up to 64 MB, "The journal ring"
+above): the kernel takes the pages of files back when memory is short, so look
+at the free and inactive memory of the host, not at the resident size alone.
 .PP
 \fBMemory by number of zones.\fR The resident size of the Backend (\fBps \-o
 rss\fR) 10 seconds after the load, in MB, one \fBkaridns\fR on an idle
@@ -7586,23 +7589,23 @@ that waits, are kept for 2048 zones that are out of memory, so a zone in memory
 may be taken out while its NOTIFY waits; its NS hosts, their glue and its
 settings are kept with the NOTIFY, which is sent from them without reading the
 zone. When more NOTIFYs than that wait, the ones that are due first are sent
-before the delay is over (\fB[Notify] more than 2048 NOTIFYs of zones that left
-memory wait ...\fR, once a minute); when 3072 wait there is no place left, and
-the server only remembers that the zone is owed a NOTIFY: it reads the zone from
-the store for it when there is room again (up to \fBnotify\-rate\fR zones a
-second, 64 at least and 1024 at most). So it is for a stored zone with more than
-8 NS names or more than 8 addresses for one of them; with \fBstore none\fR such
-a zone stays in memory until the next tick (a second), which sends its NOTIFY
-before the delay is over. NOTIFYs also wait there while \fBnotify\-rate\fR or
-the answers that are awaited (256 at a time) leave no room, one for each zone
-however often it changes; when that lasts 30 seconds, the log says once a minute
-how many wait (\fB[Notify] the NOTIFYs of N zones wait ...\fR: raise
-\fBnotify\-rate\fR). A zone that has nobody to notify does not wait, and the
-NOTIFY of a zone that is not served any more (\fBdatabase none;\fR) is
-dropped. A NOTIFY that waits is lost when the server stops, and can also be lost
-when memory runs out: the secondaries find the change at their next refresh. The
-observatory counts of \fBnotify_sent\fR are not kept for it (the log line
-\fB[Notify] zone '...' (data out of memory): NOTIFY to N address(es)\fR is).
+before the delay is over (\fB[Notify] more than 2048 NOTIFYs wait ...\fR, once a
+minute); when 3072 wait there is no place left, and the server only remembers
+that the zone is owed a NOTIFY: it reads the zone from the store for it when
+there is room again (up to \fBnotify\-rate\fR zones a second, 64 at least and
+1024 at most). So it is for a stored zone with more than 8 NS names or more than
+8 addresses for one of them; with \fBstore none\fR such a zone stays in memory
+until the next tick (a second), which sends its NOTIFY before the delay is
+over. NOTIFYs also wait there while \fBnotify\-rate\fR or the answers that are
+awaited (256 at a time) leave no room, one for each zone however often it
+changes; when that lasts 30 seconds, the log says once a minute how many wait
+(\fB[Notify] the NOTIFYs of N zones wait ...\fR: raise \fBnotify\-rate\fR). A
+zone that has nobody to notify does not wait, and the NOTIFY of a zone that is
+not served any more (\fBdatabase none;\fR) is dropped. A NOTIFY that waits is
+lost when the server stops, and can also be lost when memory runs out: the
+secondaries find the change at their next refresh. The observatory counts of
+\fBnotify_sent\fR are not kept for it (the log line \fB[Notify] zone '...' (data
+out of memory): NOTIFY to N address(es)\fR is).
 .IP \(bu 2
 \fBA CNAME or the glue of a name server that leads into a zone that is out of
 memory.\fR The answer is what it is without that zone, and the zone is asked for

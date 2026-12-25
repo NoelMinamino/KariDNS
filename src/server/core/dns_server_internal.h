@@ -1339,6 +1339,8 @@ static inline bool zone_entry_ticks(const zone_db_entry_t *e) { return e->is_sec
 /* NOTIFY requests (karictl notify, UPDATE) made since the control thread's tick last walked every zone: the flag
  * notify_now can be set on any zone, so a pending request makes the next tick walk all of them once */
 extern _Atomic uint32_t g_zone_notify_pending;
+/* ... and requests that wait with a mark (for the end of notify-delay, for a place in the table): looked for once a second, not at each wake of the control thread, of which thousands of changes a second make as many */
+extern _Atomic bool g_zone_notify_delayed;
 static inline void zone_notify_request(zone_db_entry_t *e) {
   atomic_store_explicit(&e->notify_now, true, memory_order_release);
   atomic_fetch_add_explicit(&g_zone_notify_pending, 1, memory_order_release);
@@ -1928,8 +1930,8 @@ bool dbreg_notify_pop(char *view, size_t vcap, char *zone, size_t zcap);
 void dbreg_notify_sweep(void);          /* the control thread, every tick: queue the zones whose NOTIFY did not fit in the ring (ZDIR_F_NOTIFY_DEFER) */
 void dbreg_notify_stats(uint64_t *queued, uint64_t *dropped);
 /* notify-delay of the zones that are not in memory (a table of a fixed size; the control thread).  _sent(): NOTIFYs were sent, the next ones not before `until`.  _hold(): a zone that is not in memory: true: its
- * delay is not over, the NOTIFY waits in the table.  _claim(): a zone in memory: is a NOTIFY to be sent now?  _due(): the next NOTIFY whose time has come, *cursor from 0; *ap, *sh: the apex and the settings it
- * is sent from when the zone is not in memory (the caller frees the one and gives the reference of the other back), or NULL; without room (notify_wait_room()) only those that have them.
+ * delay is not over, the NOTIFY waits in the table.  _claim(): a zone in memory: is a NOTIFY to be sent now?  _due(): the next NOTIFY whose time has come; *ap, *sh: the apex and the settings it
+ * is sent from when the zone is not in memory (the caller frees the one and gives the reference of the other back), or NULL.
  * _peek(): the next zone of the ring, which stays there until dbreg_notify_pop(). */
 typedef enum { DBREG_NOTIFY_NONE = 0, DBREG_NOTIFY_WAIT, DBREG_NOTIFY_SEND } dbreg_notify_claim_t;
 bool dbreg_notify_peek(char *view, size_t vcap, char *zone, size_t zcap);
@@ -1951,7 +1953,7 @@ bool dbreg_notify_pull(const char *view, const char *zone, time_t now, zdir_apex
 #ifdef KARIDNS_UNIT_TEST
 void dbreg_test_notify_owe(uint32_t zid);
 #endif
-bool dbreg_notify_due(int *cursor, time_t now, bool room, char *view, size_t vcap, char *zone, size_t zcap, zdir_apex_t **ap, zone_ext_shared_t **sh);
+bool dbreg_notify_due(time_t now, char *view, size_t vcap, char *zone, size_t zcap, zdir_apex_t **ap, zone_ext_shared_t **sh);
 zone_ext_shared_t *dbreg_settings_ref(const char *view, const char *zone);
 int dbreg_summary_check(const char *view, const char *zone, int64_t source_id, uint32_t serial);
 /* The entry of the DB zone (view, name) when it is in the active snapshot, i.e. served (not shadowed), else NULL.  Valid

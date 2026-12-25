@@ -352,10 +352,10 @@ static bool name_in_index(const char *view, const char *name) {
 /* the NOTIFYs of the zone that wait among the zones that are not in memory (notify-delay) and whose time has come at `now`; all that are due are taken */
 static int later_due(time_t now, const char *view, const char *zone) {
     char v[KARIDNS_VIEW_NAME_MAX], z[256];
-    int c = 0, n = 0;
+    int n = 0;
     zdir_apex_t *ap;
     zone_ext_shared_t *sh;
-    while (dbreg_notify_due(&c, now, true, v, sizeof(v), z, sizeof(z), &ap, &sh)) {
+    while (dbreg_notify_due(now, v, sizeof(v), z, sizeof(z), &ap, &sh)) {
         n += strcmp(v, view) == 0 && strcmp(z, zone) == 0;
         free(ap);
         zone_ext_shared_unref(sh);

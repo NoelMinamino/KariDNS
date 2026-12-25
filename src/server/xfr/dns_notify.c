@@ -51,7 +51,10 @@ void notify_request_send(zone_db_entry_t *entry) {
 /* The same for a zone of the database that a new version was installed in, on the threads that do that (never on a worker: a lock is taken): the request goes into the table of the NOTIFYs that wait, where the
  * control thread finds it without a walk of every zone in memory (thousands of changes a second made it walk without end).  No place there: a mark, as above */
 void notify_request_db(zone_db_entry_t *entry) {
-  if (!dbreg_notify_later(entry, zone_vname(entry), entry->domain)) zone_notify_request(entry);
+  if (!dbreg_notify_later(entry, zone_vname(entry), entry->domain)) {
+    atomic_store_explicit(&entry->notify_now, true, memory_order_release);
+    atomic_store_explicit(&g_zone_notify_delayed, true, memory_order_release);
+  }
   notify_wake();
 }
 

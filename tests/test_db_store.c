@@ -15266,10 +15266,10 @@ int notify_owed_max(uint32_t rate, int places);
 extern void (*ctl_test_notify_tick_hook)(void);
 static int klater_due(time_t now, const char *zone) {                    /* the NOTIFYs of the zone that wait and whose time has come (all that are due are taken) */
     char v[KARIDNS_VIEW_NAME_MAX], z[256];
-    int c = 0, n = 0;
+    int n = 0;
     zdir_apex_t *ap;
     zone_ext_shared_t *sh;
-    while (dbreg_notify_due(&c, now, true, v, sizeof(v), z, sizeof(z), &ap, &sh)) {
+    while (dbreg_notify_due(now, v, sizeof(v), z, sizeof(z), &ap, &sh)) {
         n += strcmp(v, "default") == 0 && strcmp(z, zone) == 0;
         free(ap);
         zone_ext_shared_unref(sh);
@@ -15344,6 +15344,7 @@ static void klater_cases(void) {
         CHECK_MSG(n == 1 && last[0] == 82, "the zone is out of memory, notify-delay is over: %d NOTIFY(s), the first to 192.0.2.%d (want 1, 192.0.2.82)", n, n > 0 ? last[0] : 0);
     }
     CHECK_MSG(!in_memory(zn) && notify_wait_count(false) == waits0, "the zone was brought into memory for its NOTIFY");
+    (void)klater_due(t0 + 1000000, zn);                                  /* (the time of the NOTIFY just sent) */
     CHECK(attach_mem(zn, 10000));
     klater_mark(zn, t0 - 5);
     CHECK(evict_zone(zn));
@@ -15513,6 +15514,23 @@ static void klater_cases(void) {
     }
     control_zone_notify_queue(t0);
     CHECK_MSG(nt_take(last, 8) == 0, "the table has room for the NOTIFYs that wait, and one was sent early");
+    /* a zone in memory that changes now waits with a mark: it pushes none out, and no walk of every zone is asked for at each wake of the control thread, only once a second */
+    CHECK(attach_mem(zn, 10000));
+    klater_mark(zn, t0 + 5000);
+    (void)notify_tick(zn);
+    {
+        zone_db_entry_t *const e = dbreg_pin_entry("default", zn);
+        const uint32_t p0 = atomic_load(&g_zone_notify_pending);
+        atomic_store(&g_zone_notify_delayed, false);
+        CHECK(e != NULL);
+        if (e) notify_request_db(e);
+        CHECK_MSG(e && atomic_load(&e->notify_now) && atomic_load(&g_zone_notify_delayed) && atomic_load(&g_zone_notify_pending) == p0, "a change of a zone in memory with a full table: %u walks asked for at once",
+                  atomic_load(&g_zone_notify_pending) - p0);
+        if (e) xfr_entry_release(e);
+    }
+    control_zone_notify_queue(t0);
+    CHECK_MSG(nt_take(last, 8) == 0, "a zone in memory pushed the NOTIFY of another one out before its time");
+    (void)notify_tick(zn);
     log_count("the ones that are due first are sent before it");
     CHECK(attach_mem(zn, 10000));
     klater_mark(zn, t0 + 5000);
