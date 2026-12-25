@@ -41,6 +41,8 @@ typedef struct {
     uint16_t tag;
     bool active;               /* signs */
     bool inactive;             /* its timing metadata say it is no longer active (BIND dns_dnssec_keyactive() false): -Q drops its signatures */
+    bool elsewhere;            /* no pkey here, the key is kept elsewhere ("External:"): smart signing takes it for a signing key as its timing metadata say, as BIND does, and a signature it
+                                * would have to make stops the run */
     bool ksk_forced;           /* named with -k: a key-signing key whatever its flags say (BIND) */
     uint8_t place;             /* ZS_PLACE_*: the role of the key whose place in the key list it took (zs_key_replace()): it counts instead of the SEP flag */
     bool published;            /* in the DNSKEY RRset (an active key is published too) */

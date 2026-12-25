@@ -680,19 +680,31 @@ esac
         done
     done
     # the KSK, or the ZSK, has signed the zone and is then kept elsewhere ("External:"): -R and -Q must not take its signatures away, with a Publish time in its file and without
-    for pub in "-P now" ""; do
+    # An active one that would have to sign stops the run, with BIND's words
+    for pub in "-P now" "" active; do
         rm -rf off kd; mkdir off kd
         ek=$(dnssec-keygen -q -a $ALG -f KSK -K kd -P now -A now $ZONE 2>/dev/null) || exit 3
         zk=$(dnssec-keygen -q -a $ALG -K kd -P now -A now $ZONE 2>/dev/null) || exit 3
         for who in $ek $zk; do
-        q=held${pub:+p}; [ $who = $ek ] || { q=${q}z; cp -R kd.both/. kd/; rm -f off/*; }
+        case $pub in "") q=held ;; active) q=helda ;; *) q=heldp ;; esac; [ $who = $ek ] || { q=${q}z; cp -R kd.both/. kd/; rm -f off/*; }
         [ $who = $zk ] || cp -R kd kd.both
         smart_cmp ${q}_first in0 "" || continue
         mv kd/$who.key kd/$who.private off/
-        dnssec-importkey -K kd $pub -f off/$who.key $ZONE >/dev/null 2>&1 || exit 3
+        if [ "$pub" = active ]; then
+            dnssec-importkey -K kd -P now -f off/$who.key $ZONE >/dev/null 2>&1 && dnssec-settime -K kd -A now $who >/dev/null 2>&1 || exit 3
+        else
+            dnssec-importkey -K kd $pub -f off/$who.key $ZONE >/dev/null 2>&1 || exit 3
+        fi
         i=0
-        for o in "" "-R" "-Q" "-R -Q" "-x -R" "-z -R" "-R -i 9000000"; do
-            i=$((i + 1)); smart_cmp ${q}_$i ${q}_first.b "$o"
+        for o in "" "-R" "-Q" "-R -Q" "-x -R" "-z -R" "-R -i 9000000" new; do
+            i=$((i + 1))
+            if [ "$o" = new ]; then smart_cmp ${q}_$i in0 ""; else smart_cmp ${q}_$i ${q}_first.b "$o"; fi
+            if grep -q 'failed to sign data' ${q}_$i.b.err 2>/dev/null; then
+                bf=$(sed -n 's/^dnssec-signzone: fatal: //p' ${q}_$i.b.err); of=$(sed -n 's/^karidns-signzone: fatal: //p' ${q}_$i.o.err)
+                [ "$bf" = "$of" ] || cmpfail "${q}_$i: BIND says '$bf', we '$of'" ${q}_$i.o.err
+            elif [ $pub = active ] 2>/dev/null && { [ "$o" = "-R -i 9000000" ] || [ "$o" = new ]; }; then
+                cmpfail "${q}_$i: an active key kept elsewhere had to sign, and BIND did not stop" ${q}_$i.b.err
+            fi
         done
         done
         rm -rf kd.both
@@ -721,6 +733,41 @@ esac
                 "$SZ" sign $o -K kd -o $ZONE -f dk.o -s $INC -e $EXP dk_first.b >dk.o.out 2>&1; orc=$?
                 nc=$((nc + 1)); [ "$brc" = 1 ] && [ "$orc" = 1 ] || cmpfail "a .key file that is $dmg, private file $priv, $o: BIND exit $brc, ours $orc" dk.b.out dk.o.out
             done
+        done
+    done
+    # without its .key file a private key file is not looked at: the key is one of the DNSKEY RRset only
+    rm -rf kd; cp -R kd.whole kd; rm kd/$zk.key
+    i=0
+    for o in "" "-x" "-Q" "-R -i 9000000" "-P" "-P -Q"; do
+        i=$((i + 1)); smart_cmp nokey_$i dk_first.b "$o"
+        dnssec-signzone -K kd $o -o $ZONE -f nk.b -j 0 -n 1 -s $INC -e $EXP -N keep -O full dk_first.b >nk.b.out 2>&1; brc=$?
+        "$SZ" sign -K kd $o -o $ZONE -f nk.o -j 0 -n 1 -s $INC -e $EXP -N keep -O full dk_first.b >nk.o.out 2>&1; orc=$?
+        nc=$((nc + 1))
+        if [ "$brc" != "$orc" ]; then cmpfail "a zone key without its .key file, $o: BIND exit $brc, ours $orc" nk.b.out nk.o.out
+        elif [ "$brc" = 0 ]; then perl "$HERE/signzone_compare.pl" nk.b nk.o >nk.cmp 2>&1 || cmpfail "a zone key without its .key file, $o: the zones differ" nk.cmp; fi
+    done
+    # the forms of a .key file that BIND reads (ldns-keygen writes a comment behind the record), and those it refuses
+    set -- $(grep -v '^;' kd.whole/$zk.key); own=$1; shift 6; b64=$(echo "$*" | tr -d ' ')     # (the key text may have a blank)
+    for form in comment parens comments_parens mnemonic ldns garbage_first ttl_directive other_owner quoted directory; do
+        rm -rf kd; cp -R kd.whole kd; want=0
+        case $form in
+            comment)         echo "$own IN DNSKEY 256 3 13 $b64 ;{id = 1 (zsk), size = 256b}" > kd/$zk.key ;;
+            parens)          printf '%s IN DNSKEY ( 256 3 13\n %s\n )\n' "$own" "$b64" > kd/$zk.key ;;
+            comments_parens) printf '; a key\n\n%s IN DNSKEY 256 3 13 ( ; (\n %s ; )\n ) ; end\n' "$own" "$b64" > kd/$zk.key ;;
+            mnemonic)        echo "$own IN DNSKEY 0x100 3 ECDSAP256SHA256 $b64" > kd/$zk.key ;;
+            ldns)            command -v ldns-keygen >/dev/null 2>&1 || continue
+                             rm -rf kd; mkdir kd; (cd kd && ldns-keygen -a ECDSAP256SHA256 -k $ZONE >/dev/null && ldns-keygen -a ECDSAP256SHA256 $ZONE >/dev/null) || exit 3 ;;
+            garbage_first)   { echo 'hello world'; cat kd.whole/$zk.key; } > kd/$zk.key; want=1 ;;
+            ttl_directive)   { echo '$TTL 300'; cat kd.whole/$zk.key; } > kd/$zk.key; want=1 ;;
+            other_owner)     echo "other.test. IN DNSKEY 256 3 13 $b64" > kd/$zk.key; want=1 ;;
+            quoted)          echo "$own IN DNSKEY 256 3 13 \"$b64\"" > kd/$zk.key; want=1 ;;
+            directory)       rm kd/$zk.key; mkdir kd/$zk.key; want=1 ;;
+        esac
+        if [ $form = ldns ]; then { cat in0; cat kd/*.key; } > in.key; else cp dk_first.b in.key; fi
+        for o in "" "-S" "-P"; do
+            dnssec-signzone $o -K kd -o $ZONE -f dk.b -s $INC -e $EXP in.key >dk.b.out 2>&1; brc=$?
+            "$SZ" sign $o -K kd -o $ZONE -f dk.o -s $INC -e $EXP in.key >dk.o.out 2>&1; orc=$?
+            nc=$((nc + 1)); [ "$brc" = $want ] && [ "$orc" = $want ] || cmpfail "a .key file of the form $form, $o: BIND exit $brc, ours $orc, expected $want" dk.b.out dk.o.out
         done
     done
     # long records: a CDNSKEY of 9000 octets and a TXT of 10000 in the input are written as they are

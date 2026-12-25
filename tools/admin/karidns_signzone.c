@@ -228,61 +228,135 @@ static bool b64_decode(const char *in, size_t n, uint8_t *out, size_t cap, size_
     return true;
 }
 
-/* the first DNSKEY RR of a text: flags, protocol, algorithm, key (the RDATA in wire form), and its owner (in/out: the owner of the line before, RFC 1035 section 5.1, where a line starts with white space; "" before the first owner).  One RR on a line (the key may be split into
- * several words); a line that starts with ';' is a comment.  *next is where the text goes on. */
+/* One entry of a master file, as BIND's lexer reads it: the tokens of a line, and of the lines after it while a parenthesis is open; ';' starts a comment.  The tokens are appended
+ * to tok[*nt] (their text in buf).  *blank: the entry starts with white space; *unbalanced: a ')' too many, or the text ends inside a parenthesis.  False at the end of the text. */
+#define RR_TOKENS 256
+typedef struct { char buf[16384]; size_t used; char *tok[RR_TOKENS]; int nt; bool blank, unbalanced; } rr_t;
+
+static bool rr_read(const char **pp, const char *end, rr_t *r) {
+    const char *p = *pp;
+    const int first = r->nt;
+    int depth = 0;
+    bool start = true, blank = false;
+    while (p < end) {
+        char ch = *p;
+        if (ch == '\n') {
+            p++;
+            if (depth == 0 && r->nt > first) break;
+            if (r->nt == first && depth == 0) { start = true; blank = false; }
+        } else if (ch == ';') {
+            while (p < end && *p != '\n') p++;
+        } else if (ch == '(' || ch == ')') {
+            if (ch == '(') depth++;
+            else if (depth-- == 0) { r->unbalanced = true; depth = 0; }
+            p++;
+        } else if (isspace((unsigned char)ch)) {
+            if (start) blank = true;
+            p++;
+        } else {
+            const char *t = p;
+            while (p < end && !isspace((unsigned char)*p) && *p != ';' && *p != '(' && *p != ')') p++;
+            size_t l = (size_t)(p - t);
+            if (r->nt < RR_TOKENS && r->used + l + 1 <= sizeof(r->buf)) {
+                memcpy(r->buf + r->used, t, l);
+                r->buf[r->used + l] = '\0';
+                r->tok[r->nt++] = r->buf + r->used;
+                r->used += l + 1;
+            }
+        }
+        if (ch != '\n') start = false;
+    }
+    if (depth > 0) r->unbalanced = true;
+    *pp = p;
+    if (r->nt == first) return false;
+    r->blank = blank;
+    return true;
+}
+
+/* the flags, protocol, algorithm and key of a DNSKEY, from the tokens after the type; false when they are no DNSKEY */
+static bool dnskey_tokens(char *const *tok, int nt, uint8_t *rdata, size_t cap, size_t *rlen) {
+    if (nt < 4) return false;
+    char *e1, *e2, *e3;
+    long fv = strtol(tok[0], &e1, strncasecmp(tok[0], "0x", 2) == 0 ? 16 : 10), pv = strtol(tok[1], &e2, 10), av = strtol(tok[2], &e3, 10);
+    if (*e3) {                                              /* the mnemonic of the algorithm */
+        for (av = 1; av < 256; av++) {
+            const char *m = dns_dnssec_alg_mnemonic((unsigned)av);
+            if (m && strcasecmp(m, tok[2]) == 0) break;
+        }
+    }
+    if (*e1 || *e2 || fv < 0 || fv > 65535 || pv != 3 || av < 1 || av > 255) return false;
+    char b64[8192];
+    size_t bl = 0;
+    for (int i = 3; i < nt; i++) {
+        size_t tl = strlen(tok[i]);
+        if (bl + tl >= sizeof(b64)) return false;
+        memcpy(b64 + bl, tok[i], tl);
+        bl += tl;
+    }
+    size_t kl = 0;
+    if (cap < 5 || !b64_decode(b64, bl, rdata + 4, cap - 4, &kl) || kl == 0) return false;
+    rdata[0] = (uint8_t)(fv >> 8);
+    rdata[1] = (uint8_t)fv;
+    rdata[2] = 3;
+    rdata[3] = (uint8_t)av;
+    *rlen = 4 + kl;
+    return true;
+}
+
+/* the first DNSKEY RR of a text: flags, protocol, algorithm, key (the RDATA in wire form), and its owner (in/out: the owner of the line before, RFC 1035 section 5.1, where a line starts with white space; "" before the first owner).  *next is where the text goes on. */
 static uint32_t g_dnskey_ttl;            /* the TTL of the RR the last dnskey_from_text() found (0: none written) */
 
 static bool dnskey_from_text(const char *text, size_t len, uint8_t *rdata, size_t cap, size_t *rlen, const char **next, char *owner, size_t ocap) {
     const char *p = text, *end = text + len;
-    while (p < end) {
-        const char *eol = memchr(p, '\n', (size_t)(end - p));
-        if (!eol) eol = end;
-        const char *q = p;
-        while (q < eol && isspace((unsigned char)*q)) q++;
-        bool blank_owner = q > p;                       /* the line starts with white space: the owner of the line before (RFC 1035 section 5.1) */
-        p = eol < end ? eol + 1 : end;
-        if (q >= eol || *q == ';') continue;
-        char line[8192];
-        size_t ll = (size_t)(eol - q);
-        if (ll >= sizeof(line)) ll = sizeof(line) - 1;
-        memcpy(line, q, ll);
-        line[ll] = '\0';
-        char *tok[64], *save = NULL;
-        int nt = 0;
-        for (char *t = strtok_r(line, " \t\r", &save); t && nt < 64; t = strtok_r(NULL, " \t\r", &save)) tok[nt++] = t;
+    rr_t r;
+    for (;;) {
+        r.used = 0;
+        r.nt = 0;
+        r.unbalanced = false;
+        if (!rr_read(&p, end, &r)) return false;
         int k = -1;
-        for (int i = 0; i < nt; i++)
-            if (strcasecmp(tok[i], "DNSKEY") == 0) { k = i; break; }
-        if (owner && ocap && nt > 0 && !blank_owner && k != 0 && tok[0][0] != '$') snprintf(owner, ocap, "%s", tok[0]);       /* every line sets the owner, not only a DNSKEY */
-        if (k < 0 || k + 4 >= nt) continue;
-        char *e1, *e2, *e3;
-        long fv = strtol(tok[k + 1], &e1, 10), pv = strtol(tok[k + 2], &e2, 10), av = strtol(tok[k + 3], &e3, 10);
-        if (*e1 || *e2 || *e3 || fv < 0 || fv > 65535 || pv != 3 || av < 1 || av > 255) continue;
-        char b64[8192];
-        size_t bl = 0;
-        for (int i = k + 4; i < nt; i++) {
-            size_t tl = strlen(tok[i]);
-            if (bl + tl >= sizeof(b64)) { bl = sizeof(b64); break; }
-            memcpy(b64 + bl, tok[i], tl);
-            bl += tl;
-        }
-        size_t kl = 0;
-        if (bl >= sizeof(b64) || cap < 5 || !b64_decode(b64, bl, rdata + 4, cap - 4, &kl) || kl == 0) continue;
-        rdata[0] = (uint8_t)(fv >> 8);
-        rdata[1] = (uint8_t)fv;
-        rdata[2] = 3;
-        rdata[3] = (uint8_t)av;
-        *rlen = 4 + kl;
+        for (int i = 0; i < r.nt; i++)
+            if (strcasecmp(r.tok[i], "DNSKEY") == 0) { k = i; break; }
+        if (owner && ocap && !r.blank && k != 0 && r.tok[0][0] != '$') snprintf(owner, ocap, "%s", r.tok[0]);       /* every line sets the owner, not only a DNSKEY */
+        if (k < 0 || r.unbalanced || !dnskey_tokens(r.tok + k + 1, r.nt - k - 1, rdata, cap, rlen)) continue;
         g_dnskey_ttl = 0;
-        for (int i = blank_owner ? 0 : 1; i < k; i++) {                  /* owner [ttl] [class] DNSKEY */
+        for (int i = r.blank ? 0 : 1; i < k; i++) {                  /* owner [ttl] [class] DNSKEY */
             char *et;
-            unsigned long tv = strtoul(tok[i], &et, 10);
-            if (*tok[i] && !*et && tv <= 0x7fffffffUL) g_dnskey_ttl = (uint32_t)tv;
+            unsigned long tv = strtoul(r.tok[i], &et, 10);
+            if (*r.tok[i] && !*et && tv <= 0x7fffffffUL) g_dnskey_ttl = (uint32_t)tv;
         }
         if (next) *next = p;
         return true;
     }
-    return false;
+}
+
+/* A .key file as BIND's dst_key_read_public() reads it: name [ttl] [class] DNSKEY rdata, the first record of the file only, nothing before it.  NULL and the RDATA, or BIND's words. */
+static const char *key_file_read(const char *text, size_t len, const char *zone, uint8_t *rdata, size_t cap, size_t *rlen) {
+    const char *p = text, *end = text + len;
+    rr_t r;
+    r.used = 0;
+    r.nt = 0;
+    r.unbalanced = false;
+    while (r.nt < 4 && rr_read(&p, end, &r)) { }         /* (the line ends before the type do not count) */
+    if (r.unbalanced) return "unbalanced parentheses";
+    if (r.nt == 0) return "unexpected end of input";
+    if (strcmp(r.tok[0], "@") == 0) return "unexpected token";
+    int i = 1;
+    if (i < r.nt && isdigit((unsigned char)r.tok[i][0]) && r.tok[i][strspn(r.tok[i], "0123456789wWdDhHmMsS")] == '\0') i++;
+    if (i < r.nt && (strcasecmp(r.tok[i], "IN") == 0 || strcasecmp(r.tok[i], "CH") == 0 || strcasecmp(r.tok[i], "HS") == 0)) i++;
+    if (i < r.nt && strcasecmp(r.tok[i], "KEY") == 0) return "bad key type";
+    if (i >= r.nt || strcasecmp(r.tok[i], "DNSKEY") != 0) return "unexpected token";
+    i++;
+    for (int j = i; j < r.nt; j++) if (strchr(r.tok[j], '"')) return "unexpected token";
+    if (!dnskey_tokens(r.tok + i, r.nt - i, rdata, cap, rlen)) {
+        for (int j = i + 3; j + 1 < r.nt; j++) if (strchr(r.tok[j], '=')) return "extra input text";
+        return "public key is invalid";
+    }
+    size_t nl = strlen(r.tok[0]), zl = strlen(zone);
+    if (nl && r.tok[0][nl - 1] == '.') nl--;
+    if (zl && zone[zl - 1] == '.') zl--;
+    if (nl != zl || strncasecmp(r.tok[0], zone, nl) != 0) return "private key is invalid";
+    return NULL;
 }
 
 /* ---- key text ---- */
@@ -1542,8 +1616,13 @@ static bool key_file_external(const char *text, size_t len) {
 
 static bool try_key_file(unsigned alg, unsigned tag, const uint8_t *rd, size_t rl, unsigned flags, dns_dnssec_key_t *k, dns_dnssec_keymeta_t *meta, int *open_errno) {
     char name[600];
-    snprintf(name, sizeof(name), "K%s+%03u+%05u.private", g_keyzone, alg, tag);
+    snprintf(name, sizeof(name), "K%s+%03u+%05u.key", g_keyzone, alg, tag);      /* BIND reads it first: without it the private file is not looked at */
     int fd = openat(g_kdfd, name, O_RDONLY | O_CLOEXEC);
+    *open_errno = fd < 0 ? errno : 0;
+    if (fd < 0) return false;
+    close(fd);
+    snprintf(name, sizeof(name), "K%s+%03u+%05u.private", g_keyzone, alg, tag);
+    fd = openat(g_kdfd, name, O_RDONLY | O_CLOEXEC);
     *open_errno = fd < 0 ? errno : 0;
     if (fd < 0) return false;
     size_t tl = 0;
@@ -1601,18 +1680,22 @@ static void check_key_file(unsigned alg, unsigned tag) {
     snprintf(name, sizeof(name), "K%s+%03u+%05u.key", g_keyzone, alg, tag);
     int fd = openat(g_kdfd, name, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return;
-    size_t kl = 0;
-    char *kt = read_fd_all(fd, SZ_KEYS_MAX, &kl);
-    close(fd);
-    if (!kt) return;
-    uint8_t rd[DNSSEC_DNSKEY_RDATA_MAX];
-    size_t rl = 0;
+    struct stat st;
     const char *why = NULL;
-    if (kl == 0) why = "end of file";
-    else if (!dnskey_from_text(kt, kl, rd, sizeof(rd), &rl, NULL, NULL, 0)) why = strstr(kt, "DNSKEY") ? "public key is invalid" : "unexpected token";
-    else if (rd[3] != alg || dns_dnssec_dnskey_bind_error(rd, rl)) why = "public key is invalid";
-    else if (dns_dnssec_key_tag(rd, rl) != tag) why = "private key is invalid";
-    free(kt);
+    char *kt = NULL;
+    size_t kl = 0;
+    if (fstat(fd, &st) == 0 && !S_ISREG(st.st_mode)) why = "not a file";
+    else kt = read_fd_all(fd, SZ_KEYS_MAX, &kl);
+    close(fd);
+    if (kt) {
+        uint8_t rd[DNSSEC_DNSKEY_RDATA_MAX];
+        size_t rl = 0;
+        if (kl == 0) why = "end of file";
+        else why = key_file_read(kt, kl, g_keyzone, rd, sizeof(rd), &rl);
+        if (!why && (rd[3] != alg || dns_dnssec_dnskey_bind_error(rd, rl))) why = "public key is invalid";
+        else if (!why && dns_dnssec_key_tag(rd, rl) != tag) why = "private key is invalid";
+        free(kt);
+    }
     if (why) { warnf("%s: %s", name, why); g_keyload_error = why; }
 }
 
@@ -1754,6 +1837,7 @@ static void load_repo(void) {
         zs_key_t zk;
         if (!zs_key_init(&zk, pk.pkey, pk.algorithm, (uint16_t)((unsigned)krd[0] << 8 | krd[1]), external ? krd : NULL, external ? krl : 0, false, false, err, sizeof(err))) { warnf("%s: %s", name, err); dns_dnssec_key_free(&pk); goto next; }
         if (zk.dnskey_len != krl || memcmp(zk.dnskey, krd, krl) != 0) { warnf("%s: invalid private key", name); zs_key_clear(&zk); dns_dnssec_key_free(&pk); goto next; }
+        zk.elsewhere = external;
         dns_dnssec_keymeta_parse(pt, pl, &zk.meta);
         dns_dnssec_keymeta_t km;
         dns_dnssec_keymeta_parse(kt, kl, &km);

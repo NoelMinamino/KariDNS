@@ -209,6 +209,27 @@ and REVOKE bits is free.
 .PP
 Every buffer that held key text is wiped (\fBOPENSSL_cleanse()\fR), a message
 never contains key material, and the process takes no core file.
+.PP
+The \fB.key\fR file of a key of the zone is read as BIND reads it (comments,
+parentheses). A private key file without its \fB.key\fR file is not used.
+.PP
+\fBA key that is kept elsewhere\fR (its \fB.private\fR file has an
+\fBExternal:\fR line, as \fBdnssec\-importkey\fR writes it) signs nothing
+here. Its signatures of the input stay while they are good and not due. When one
+has to be made again, \fBkaridns\-signzone\fR does what BIND does:
+.IP \(bu 2
+with \fB\-S\fR, a key that its timing metadata make active counts as a signing
+key: as soon as a signature has to be made with it (a due one, one that no
+longer fits its RRset, a new RRset, a zone signed for the first time), the run
+stops with \fBdnskey 'example.com/ED25519/11995' failed to sign data: not a
+private key\fR (\fBfailure\fR for ECDSA) and nothing is written;
+.IP \(bu 2
+without \fB\-S\fR, or when the key is not active (only a \fBPublish\fR time), a
+due signature is dropped without a message (\fB\-v\fR prints none either), and
+the check after signing fails if nothing else covers the RRset.
+.PP
+Renew its signatures where the private key is before they come within \fB\-i\fR
+of their expiry, and put them into the input.
 .SS Algorithms
 .TS
 lbw(9) lb lbw(8) lbw(33)
@@ -659,13 +680,12 @@ only published, also with \fB\-\-keys\-fd\fR (the answers are larger, the zone
 is valid). (A key without its private key whose key tag no signing key has is an
 offline key: its signatures stay, whatever they are, as in BIND. With \fB\-S\fR,
 or with no key named, that holds only while its \fB.key\fR file is in the key
-directory, so keep that file. Without it, and for a key whose \fB.private\fR
-file says that it is kept elsewhere (\fBExternal:\fR), its signatures stay only
-while they are good and not due: one that is due or no longer fits its RRset is
-dropped, as in BIND.) A key makes no new signature in place of one of the other
-key when it has a good one of its own. (BIND does: when one of two such keys is
-withdrawn, the key that stays gets a second signature of each RRset, with ECDSA,
-whose signatures differ each time, also in every later signing.)
+directory, so keep that file; without it, its signatures stay only while they
+are good and not due. For a key that is kept elsewhere see "Keys".) A key makes
+no new signature in place of one of the other key when it has a good one of its
+own. (BIND does: when one of two such keys is withdrawn, the key that stays gets
+a second signature of each RRset, with ECDSA, whose signatures differ each time,
+also in every later signing.)
 .IP \(bu 2
 \fBSeveral due signatures of one key:\fR when a key has several signatures of an
 RRset and all of them are due or no longer fit the RRset,
@@ -711,9 +731,14 @@ The header says \fB; karidns\-signzone version X\fR where BIND says \fB;
 dnssec\-signzone version 9.20.30\fR.
 .IP \(bu 2
 \fB\-S\fR reads the key files in the order of their names, BIND in the order of
-the directory. Nothing of the output depends on it (the DNSKEY RRset, the RRSIGs
-of an RRset and the \fBdsset\-\fR file are in the order of their RDATA, in BIND
-and here; measured with eight keys of two algorithms in two directory orders).
+the directory. The DNSKEY RRset, the RRSIGs of an RRset and the \fBdsset\-\fR
+file do not depend on it (they are in the order of their RDATA, in BIND and
+here; measured with eight keys of two algorithms in two directory orders). Two
+things do: with the files of a zone-signing key from before and from after its
+revocation and \fB\-x\fR, BIND signs the DNSKEY RRset of an unsigned zone with
+the revoked key only when the directory lists the old file first, and
+\fBkaridns\-signzone\fR does that always; and which of several keys kept
+elsewhere the \fBfailed to sign data\fR message names.
 .IP \(bu 2
 \fB\-D\fR writes the records in the order of the zone (BIND: see \fB\-D\fR; it
 is not an order that can be copied).
