@@ -299,6 +299,21 @@ kari_wait_log "$W/s.log" "secondaries: [0-9]* restored (1 expired while stopped)
 ctl zonestatus sec.test > "$W/zs.txt"
 grep -q "^Store: copy serial 1" "$W/zs.txt" || { cat "$W/zs.txt"; fail "1: zonestatus after the restart"; }
 pass "1: restart with the primary down: the copy is answered at once, no transfer"
+# 5: the EXPIRE option is the time left of the restored deadline (RFC 7314 §3).  Asked right after the restart, before the checks that wait: the deadline is 20 s after a
+# refresh before the stop.  The value is compared with the deadline zonestatus shows and the clock around the query, not with the time of the start: a start can take seconds
+# (a loaded disk: 7.6 s in store_open() was seen), and in the last second the time left is 0.
+ctl zonestatus sec.test > "$W/zs.txt"
+DL=$(sed -n 's/.* Expires: \([0-9TZ:-]*\).*/\1/p' "$W/zs.txt" | perl -MTime::Local=timegm -ne 'print timegm($6, $5, $4, $3, $2 - 1, $1) if /^(\d+)-(\d+)-(\d+)T(\d+):(\d+):(\d+)Z/')
+[ -n "$DL" ] && [ "$DL" -ge $((TSTART + 20)) ] && [ "$DL" -le $((TKILLP + 20)) ] ||
+    { cat "$W/zs.txt"; fail "5: the deadline after the restart ($DL) is not that of a refresh before the stop ($((TSTART + 20))..$((TKILLP + 20))): the restart reset the clock?"; }
+TQ0=$(date +%s)
+q sec.test SOA +expire
+TQ1=$(date +%s)
+EXP=$(sed -n 's/^; EXPIRE: \([0-9]*\).*/\1/p' "$W/q.txt")
+LO=$((DL - TQ1)); [ "$LO" -ge 0 ] || LO=0
+[ -n "$EXP" ] && [ "$EXP" -ge "$LO" ] && [ "$EXP" -le $((DL - TQ0)) ] ||
+    { grep -E "status:|EXPIRE|EDE" "$W/q.txt"; fail "5: EXPIRE option '$EXP' after the restart (time left $((DL - TQ1))..$((DL - TQ0)) s; deadline $DL, queried $TQ0..$TQ1, restart at $T0)"; }
+pass "5: the EXPIRE option after the restart is the time left ($EXP s)"
 # R1 (P4): exp.test took the settings of its primary (Extended AXFR v3); they were kept in settings.dat with the copy and are in force at once, the primary down
 ctl zonestatus exp.test > "$W/zs.txt"
 grep -q "settings=primary" "$W/zs.txt" && grep -q "^Store: copy serial 1, .*, the settings of the primary kept$" "$W/zs.txt" || { cat "$W/zs.txt"; fail "R1: the settings of the primary of exp.test are not in force after the restart"; }
@@ -315,13 +330,11 @@ pass "status: secondaries expired: 1 (0 serving stale, 1 SERVFAIL)"
 q file.test SOA
 grep -q "status: NOERROR" "$W/q.txt" || fail "3: the up-to-date-only zone lost its expire clock (its file is two days old)"
 pass "3: the up-to-date-only zone keeps its expire clock across the restart"
-# 5: the EXPIRE option is the time left of the restored deadline (RFC 7314 §3)
-q sec.test SOA +expire
-EXP=$(sed -n 's/^; EXPIRE: \([0-9]*\).*/\1/p' "$W/q.txt")
-[ -n "$EXP" ] && [ "$EXP" -gt 0 ] && [ "$EXP" -le $((20 - (T0 - TKILLP) + 1)) ] || fail "5: EXPIRE option $EXP after the restart (left: at most $((20 - (T0 - TKILLP))))"
-pass "5: the EXPIRE option after the restart is the time left ($EXP s)"
 kari_wait_log "$W/s.log" "secondary-expired: still-expired zone 'exp.test.'" 6 || fail "D9: no hourly still-expired line (interval 2 s for the test)"
 # 2b: sec.test expires on its original schedule: 20 s after the last refresh, not 20 s after the restart
+# (the deadline is DL of check 5; when the checks above took past it, the expiry is seen at the first query of this loop)
+TL=$(date +%s)
+DUE=$DL; [ "$TL" -le "$DUE" ] || DUE=$TL
 i=0
 while :; do
     q www.sec.test A +time=1                                 # (the time of the expiry is measured here: a lost query must not add 10 s to it)
@@ -331,7 +344,7 @@ while :; do
     sleep 0.2
 done
 T1=$(date +%s)
-[ $((T1 - TKILLP)) -le 23 ] || fail "2b: sec.test expired $((T1 - TKILLP)) s after the last refresh (EXPIRE 20): the restart reset the clock"
+[ "$T1" -ge "$DL" ] && [ "$T1" -le $((DUE + 3)) ] || fail "2b: sec.test expired at $T1, $((T1 - TKILLP)) s after the primary went away (deadline $DL, watched from $TL)"
 # (the lower bound, #203 review: no expiry before the deadline of the last successful refresh, which came after the first start: EXPIRE 20 from then at the earliest, a second of rounding)
 [ $((T1 - TSTART)) -ge 19 ] || fail "2b: sec.test expired $((T1 - TSTART)) s after the first start (EXPIRE 20 after its last refresh): too early"
 pass "2b: a zone not yet expired at the restart expires on its original schedule ($((T1 - TKILLP)) s after the primary went away, $((T1 - TSTART)) s after the first start)"
