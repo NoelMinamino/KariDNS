@@ -70,7 +70,10 @@ wait_exit() { # PID SECONDS
 }
 
 # ---------------------------------------------------------------- the server
-# A log line: time, proto, source address, source port, ID, qname, qtype, EDNS size (0: none), DO, RD, client cookie, server cookie.
+# A log line: time, proto, source address, source port, ID, qname, qtype, EDNS size (0: none), DO, RD, client cookie, server cookie, not before.
+# "time" is when the query was read, which on a busy host is any time late; "not before" is the last moment the UDP socket was seen empty: the query arrived between the
+# two.  A check of a wait of dnsherd fails only when these bounds show it (two queries were at most "time of the second - not before of the first" apart), so a late
+# read cannot fail a client that waits rightly.  The loop looks at the socket every few milliseconds, which keeps the bounds close.
 # The first label that is one of the words below says what happens; the rest answer with an A record.  COUNTERS are by the whole name.
 cat > "$W/mock.pl" <<'PERL'
 use strict; use warnings; use IO::Socket::INET; use IO::Select; use Time::HiRes 'time'; use Socket;
@@ -79,6 +82,7 @@ my $u = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => $port, Prot
 my $t = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => $port, Proto => 'tcp', Listen => 100, ReuseAddr => 1) or die "tcp: $!";
 setsockopt($u, SOL_SOCKET, SO_RCVBUF, 1 << 18);
 open my $lf, '>>', $log or die; $lf->autoflush(1);
+my $empty = time;   # the UDP socket held nothing then
 my (%n, @later, %conn);
 $SIG{PIPE} = 'IGNORE';
 sub name { join('', map { chr(length) . $_ } split /\./, $_[0]) . "\0" }
@@ -102,7 +106,7 @@ sub answer {
         my $opt = substr($q, $r + 11);
         while (length $opt >= 4) { my ($c, $l) = unpack 'nn', $opt; ($cc, $sc) = (substr($opt, 4, 8), substr($opt, 12, $l - 8)) if $c == 10; $opt = substr($opt, 4 + $l) }
     }
-    printf $lf "%.4f %s %s %d %d %s %d %d %d %d %s %s\n", time, $proto, $ip, $pt, $id, $qn, $qt, $size, $do, ($fl >> 8) & 1, unpack('H*', $cc) || '-', unpack('H*', $sc) || '-';
+    printf $lf "%.4f %s %s %d %d %s %d %d %d %d %s %s %.4f\n", time, $proto, $ip, $pt, $id, $qn, $qt, $size, $do, ($fl >> 8) & 1, unpack('H*', $cc) || '-', unpack('H*', $sc) || '-', $empty;
     my $mode = ''; if (open my $c, '<', $ctl) { $mode = <$c> // ''; chomp $mode }
     return if $mode eq 'down';
     my ($w) = grep { /^(drop\d|tc|noedns|smalledns|badvers|cookie|cookietcp|servfail|refused|stray|junk|nx|nosoa|nodata|cname)$/ } @l; $w //= '';
@@ -135,7 +139,10 @@ print STDERR "serving\n";
 while (1) {
     my $now = time;
     while (@later && $later[0][0] <= $now) { my $x = shift @later; send $u, $x->[1], 0, $x->[2] }
-    for my $h ($sel->can_read(@later ? 0.002 : 0.5)) {
+    my $looked = time;
+    my @ready = $sel->can_read(@later ? 0.002 : 0.005);
+    $empty = $looked unless grep { $_ == $u } @ready;
+    for my $h (@ready) {
         if ($h == $u) {
             my $from = recv $u, my $q, 4096, 0; next unless $from;
             my ($pt, $ip) = sockaddr_in $from;
@@ -204,15 +211,19 @@ echo "ok: 200 lookups are 200 queries, with fresh ports and IDs; a dead port is 
 newlog
 run -s "$S1" -n drop2.example.test --miss 1 -N 10 -Q 50 -c 10 -t 0.2 --edns-timeouts 9
 want "two of three queries lost" lookups=10 ok=10 udp=30 timeouts=20 retries=20 amplification=3.000000
-perl -e 'my %t; while (<STDIN>) { my @f = split; push @{$t{$f[5]}}, $f[0] } my $bad = keys %t != 10;
-    for (values %t) { $bad = 1 if @$_ != 3 || $_->[1] - $_->[0] < 0.19 || $_->[2] - $_->[1] < 0.39 || $_->[2] - $_->[1] <= $_->[1] - $_->[0] } exit $bad' < "$W/log1" || fail "the waits are not 0.2 s, then 0.4 s: $(sort -k6,6 -k1,1 "$W/log1" | head -6)"
+# (none of the twenty waits may be shown to be too short: 0.2 s, then 0.4 s; and at least one of the ten first waits must be possible below 0.35 s, so the second is longer)
+perl -e 'my %t; while (<STDIN>) { my @f = split; push @{$t{$f[5]}}, [$f[0], $f[12]] } my $bad = keys %t != 10; my $short = 0;
+    for (values %t) { if (@$_ != 3) { $bad = 1; next } my ($x, $y, $z) = @$_;
+        $bad = 1 if $y->[0] - $x->[1] < 0.19 || $z->[0] - $y->[1] < 0.39; $short = 1 if $y->[1] - $x->[0] < 0.35 } exit($bad || !$short)' < "$W/log1" ||
+    fail "the waits are not 0.2 s, then 0.4 s (time, name, not before): $(awk '{print $1, $6, $13}' "$W/log1" | sort -k2,2 -k1,1 | tr '\n' ';')"
 between "$(sed -n 's/.*"min":\([0-9.]*\).*/\1/p' "$OUT")" 0.59 5 || fail "the latency leaves the lost tries out: $(cat "$OUT")"
 run -s "$S1" -n drop3.example.test --miss 1 -N 4 -Q 50 -c 4 -t 0.05 --edns-timeouts 9
 [ "$RC" -eq 1 ] && [ "$(j failed)" = 4 ] && [ "$(j udp)" = 12 ] || fail "three tries and no more: exit $RC $(cat "$OUT")"
-run -s "$S1" -n drop3.example.test --miss 1 -N 4 -Q 50 -c 4 -t 0.05 --edns-timeouts 9 --tries 4 --max-timeout 0.05
+# (the query that is answered waits 0.2 s or more for its answer, here and below: with 0.05 s a server that was late made one more try)
+run -s "$S1" -n drop3.example.test --miss 1 -N 4 -Q 50 -c 4 -t 0.2 --edns-timeouts 9 --tries 4 --max-timeout 0.2
 want "four tries" ok=4 udp=16
 newlog
-run -s "$S1" -n drop3.example.test --miss 1 -N 1 -c 1 -t 0.05 --tries 5
+run -s "$S1" -n drop3.example.test --miss 1 -N 1 -c 1 -t 0.2 --tries 5
 want "EDNS after timeouts" ok=1 edns_fallbacks=1
 [ "$(awk '{print $8}' "$W/log1" | tr '\n' ' ')" = "1232 1232 512 512 " ] || fail "the EDNS sizes after timeouts: $(awk '{print $8}' "$W/log1" | tr '\n' ' ')"
 echo "ok: retries with backoff, the limit of the tries, the EDNS steps after timeouts"
@@ -287,9 +298,11 @@ echo "ok: errors go on to the next try at once, a wrong ID is ignored, a broken 
 echo down > "$W/ctl1"
 newlog
 # shellcheck disable=SC2086
-"$DH" -j -s "$S1,$S2" -n www.example.test $SEQ -l 10 -t 0.1 --select rr --dead-after 2 --reprobe 1 --edns-timeouts 9 > "$OUT" 2> "$ERR" &
+"$DH" -j -s "$S1,$S2" -n www.example.test $SEQ -l 10 -t 0.25 --select rr --dead-after 2 --reprobe 1 --edns-timeouts 9 > "$OUT" 2> "$ERR" &
 HP=$!; PIDS="$PIDS $HP"
 # dead after two timeouts; then a probe a second, each of one lookup; then the server is back
+# (-t 0.25: with 0.1 s a short stall of the second server marked that one dead too, and when all are dead the first one is probed before its time.  The timeout stays below the
+# time between two lookups for the first server, so that the third one already finds it dead)
 kari_wait_log "$W/log1" ' udp ' 15 5 || fail "the dead server was not probed: $(cat "$W/log1")"
 : > "$W/ctl1"
 down=$(lines log1); back=$(perl -MTime::HiRes=time -e 'printf "%.3f", time')
@@ -297,8 +310,9 @@ wait_exit "$HP" 30 || fail "the run did not end"
 wait "$HP"; RC=$?
 want "a server that is down for a while" failed=0
 between "$down" 5 5 || fail "the dead server got $down queries while it was down"
-# (the times are the server's: one line logged late by a stalled host makes the next gap short, so two of the three gaps must show the wait)
-perl -e 'my @t = map { (split)[0] } <STDIN>; my @g = map { $t[$_] - $t[$_ - 1] } 1 .. $ARGV[0] - 1; shift @g; exit !(@g == 3 && (grep { $_ >= 0.95 } @g) >= 2)' "$down" < "$W/log1" || fail "the probes are not --reprobe apart: $(cut -d' ' -f1 "$W/log1" | head -5 | tr '\n' ' ')"
+# (the server's times with their bounds, see above: none of the gaps between the probes may be shown to be shorter than --reprobe, 1 s, less 50 ms: it counts from when a probe is sent)
+perl -e 'my @t = map { [(split)[0, 12]] } <STDIN>; my @g = map { $t[$_][0] - $t[$_ - 1][1] } 1 .. $ARGV[0] - 1; shift @g; exit !(@g == 3 && !grep { $_ < 0.95 } @g)' "$down" < "$W/log1" ||
+    fail "the probes are not --reprobe apart (time, not before): $(awk 'NR <= 5 {print $1, $13}' "$W/log1" | tr '\n' ';')"
 [ "$(srv 0 answers)" -ge 4 ] || fail "the server that came back is not used again ($(srv 0 answers) answers since $back): $(cat "$OUT")"
 [ "$(j dead_marks)" -ge 1 ] || fail "no server was given up: $(cat "$OUT")"
 echo slow > "$W/ctl1"
@@ -386,7 +400,11 @@ fi
 newlog
 run -s "$S1" -n www.example.test -Q 0 --sync 1 -c 40 -l 2.5
 want "--sync" ok=80
-perl -e 'my %s; my $t0; while (<STDIN>) { my $t = (split)[0]; $t0 //= $t; $s{int($t - $t0 + 0.5)}++ } exit !(keys %s == 2 && $s{0} == 40 && $s{1} == 40)' < "$W/log1" || fail "--sync 1: not 40 queries at each of two moments"
+# (40 queries that can have been sent within 0.2 s of each other, and 40 more that can have been sent 1 s after them)
+perl -MList::Util=min,max -e 'my @t = map { [(split)[0, 12]] } <STDIN>; exit 1 unless @t == 80; my @g = ([@t[0 .. 39]], [@t[40 .. 79]]);
+    for (@g) { exit 1 if max(map { $_->[1] } @$_) - min(map { $_->[0] } @$_) > 0.2 }
+    exit !(max(map { $_->[0] } @{$g[1]}) - min(map { $_->[1] } @{$g[0]}) >= 0.9 && max(map { $_->[1] } @{$g[1]}) - min(map { $_->[0] } @{$g[0]}) <= 1.1)' < "$W/log1" ||
+    fail "--sync 1: not 40 queries at each of two moments (time, not before): $(awk 'NR == 1 || NR == 40 || NR == 41 || NR == 80 {print $1, $13}' "$W/log1" | tr '\n' ';')"
 run -s "$S1" -n www.example.test -Q 50 --flash 1:1:10 -l 2 --seed 11
 [ "$RC" -eq 0 ] && between "$(j lookups)" 430 680 || fail "--flash 1:1:10 with -Q 50 for 2 s: $(j lookups) lookups, expected about 550"
 run -s "$S1" -n www.example.test -Q 200 --burst 0.2:0.8 -l 2 --seed 11
