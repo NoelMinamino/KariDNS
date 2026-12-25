@@ -207,8 +207,11 @@ kari_wait_log "$T/sink2.out" "^ready" 20 || fail "the second responder did not s
 rm -rf "$T/store"; conf "store \"$T/store\"; store-mode map; store-hot-list no;" "database none;" 25
 sq "DELETE FROM records WHERE name LIKE 'h%.w%.test'"; set_serial 1; more w
 start_server || { fail "the server did not start"; tail -20 "$T/p.log"; exit 1; }
+# (a zone that is not stored yet when it changes is a new one with that version: nobody is told of it)
+i=0; while kari_poll i 300 90 && [ "$($KCTL store -k 2>/dev/null | sed -n 's/^store\.zones\.stored=//p')" != $((NZ + NCOLD)) ]; do sleep 0.2; i=$((i + 1)); done
 sleep 1; changes 2 2; serial_all 2 30 || fail "the zones did not get serial 2"
 i=0; while kari_poll i 60 30 && [ "$(late)" -lt $NZ ]; do sleep 0.5; i=$((i + 1)); done
+[ "$(late)" -eq $NZ ] || fail "$(late) of $NZ zones were notified of serial 2"
 changes 3 3; serial_all 3 30 || fail "the zones did not get serial 3"
 sq "UPDATE domainmetadata SET content = '127.0.0.1:$((PORT + 2))' WHERE kind = 'ALSO-NOTIFY' AND domain_id % 2 = 0"
 sq "DELETE FROM domainmetadata WHERE kind = 'ALSO-NOTIFY' AND domain_id % 2 = 1"

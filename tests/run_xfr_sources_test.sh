@@ -173,6 +173,7 @@ EOF
 CD="$KARICTL -s $W/d.sock -f $W/ctl.conf"
 start d
 kari_wait_answer "$DAG" "$PD" dn1.test. || true
+kari_wait_port "$D5" 30 || true
 : > "$W/dsink.log"
 $CD notify dn1.test >/dev/null; $CD notify dn2.test >/dev/null; $CD notify dn3.test >/dev/null; $CD notify dn4.test >/dev/null
 sleep 6
@@ -243,6 +244,7 @@ EOF
     CN="$KARICTL -s $W/n.sock -f $W/ctl.conf"
     start n
     kari_wait_answer "$DAG" "$PN" zb.test. || true
+    kari_wait_port "$SF" 30 || true      # (the sink: karictl notify sends at once, and what comes before the sink is there comes again after 5 s only)
     : > "$W/sink.log"
     for z in zb zc zd ze zf; do $CN notify $z.test >/dev/null; done
     [ "$HAVE_V6" -eq 1 ] && $CN notify zg.test >/dev/null
