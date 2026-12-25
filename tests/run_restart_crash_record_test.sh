@@ -163,21 +163,23 @@ check "the log says so" has "No restart" "$LOG"
 rm -f "$REC"*
 for roc in yes no; do
     conf "$T/k.conf" "pid-file \"$T/run/k.pid\"; restart-on-crash $roc;"
-    for how in "kill -KILL of the Backend" "kill -KILL of a router" "karictl stop" "kill -TERM of the Backend" "a reload and kill -TERM of the manager"; do
+    for how in "kill -KILL of the Backend" "kill -KILL of a router" "kill -TERM of a router alone" "kill -TERM of all, the children first" "karictl stop" "kill -TERM of the Backend" "a reload and kill -TERM of the manager"; do
         check "restart-on-crash $roc: the server answers" start "$T/3b.log"
-        V=""
+        V=""; sig=9
         case $how in
             "kill -KILL of the Backend") V=$(wait_kid kd-backend); kill -KILL "$V" ;;
             "kill -KILL of a router") V=$(wait_kid kd-router0); kill -KILL "$V" ;;
+            "kill -TERM of a router alone") V=$(wait_kid kd-router0); sig=15; kill -TERM "$V" ;;
+            "kill -TERM of all, the children first") kill -TERM $(pgrep -P "$SRV") "$SRV" ;;       # (the order of pkill)
             "karictl stop") ctl stop > /dev/null ;;
             "kill -TERM of the Backend") kill -TERM "$(wait_kid kd-backend)" ;;
             *) check "a reload" ctl reload; kill -TERM "$SRV" ;;
         esac
         check "$how ends the server" ended 20
         if [ -n "$V" ]; then
-            [ "$RC" = 137 ] && ok "exit status 137" || bad "exit status $RC, wanted 137"
+            [ "$RC" = $((128 + sig)) ] && ok "exit status $RC" || bad "exit status $RC, wanted $((128 + sig))"
             check "(proc.died) names the process, once" died 1 "Child process $V ("
-            check "...and the signal" died 1 ") killed by signal 9 "
+            check "...and the signal" died 1 ") killed by signal $sig "
         else
             [ "$RC" = 0 ] && ok "exit status 0" || bad "exit status $RC"
             check "a stop: no (proc.died)" died 0
