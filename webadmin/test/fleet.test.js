@@ -56,8 +56,8 @@ async function start({ settings, answer = () => good(10), now, sealer = new Seal
   srv.unref();                                                         // (a test that fails before close() must not keep the process)
   const { port } = srv.address();
   const base = `http://127.0.0.1:${port}/api/v1`;
-  const raw = (method, p, { body, cookie, csrf, origin = ORIGIN, token } = {}) => fetch(base + p, {
-    method, body: body === undefined ? undefined : JSON.stringify(body),
+  const raw = (method, p, { body, cookie, csrf, origin = ORIGIN, token, signal } = {}) => fetch(base + p, {
+    method, signal, body: body === undefined ? undefined : JSON.stringify(body),
     headers: {
       ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), ...(cookie ? { Cookie: `karidns_session=${cookie}` } : {}), ...(csrf ? { 'X-KariDNS-CSRF': csrf } : {}),
       ...(origin ? { Origin: origin } : {}), ...(token ? { Authorization: `Bearer ${token}` } : {}),
@@ -873,6 +873,20 @@ test('stream: a round every interval, a round that fails, the end with the sessi
     await d.close();
   }
 });
+
+test('stream: a client that is gone before the stream starts holds no place, and no server is asked for it', withService({}, async (d) => {
+  const { fleet } = d.app;
+  const { sealed } = (await d.as('POST', '/fleet/seal', { servers: [server('a')] })).body;
+  let res;
+  const { authenticate } = d.app;
+  d.app.authenticate = (app, ctx, route) => { res = ctx.res; return authenticate(app, ctx, route); };
+  const client = new AbortController();
+  const { withList } = fleet;
+  fleet.withList = async (...a) => { fleet.withList = withList; client.abort(); await until(() => res.closed); return withList.apply(fleet, a); };
+  await assert.rejects(d.raw('POST', '/fleet/stream', { body: { sealed }, cookie: d.s.cookie, csrf: d.s.csrf, signal: client.signal }), { name: 'AbortError' });
+  await until(() => d.log.lines.some((l) => l.includes('POST /fleet/stream')));                // (the line of a request that is over)
+  assert.deepEqual([d.calls, fleet.streams.size], [[], 0]);
+}));
 
 test('stream: a client that takes nothing is cut off; a bug ends the stream and is logged', async () => {
   const status = Object.fromEntries(Array.from({ length: 200 }, (_, i) => [`k${i}`, 'x'.repeat(250)]));
