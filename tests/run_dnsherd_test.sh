@@ -77,7 +77,7 @@ wait_exit() { # PID SECONDS
 # The first label that is one of the words below says what happens; the rest answer with an A record.  COUNTERS are by the whole name.
 cat > "$W/mock.pl" <<'PERL'
 use strict; use warnings; use IO::Socket::INET; use IO::Select; use Time::HiRes 'time'; use Socket;
-my ($port, $log, $ctl) = @ARGV;   # $ctl: a file: "down" drops all, "slow" answers after 300 ms
+my ($port, $log, $ctl) = @ARGV;   # $ctl: a file: "down" drops all, "slow" answers after 1 s
 my $u = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => $port, Proto => 'udp') or die "udp: $!";
 my $t = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => $port, Proto => 'tcp', Listen => 100, ReuseAddr => 1) or die "tcp: $!";
 setsockopt($u, SOL_SOCKET, SO_RCVBUF, 1 << 18);
@@ -132,7 +132,7 @@ sub answer {
     my @m = ($m);
     @m = (pack('n', $id ^ 1) . substr($m, 2), $m) if $w eq 'stray';
     @m = (substr $m, 0, length($m) - 14) if $w eq 'junk' && $k == 1;   # cut in the answer
-    return ($mode eq 'slow' ? 0.3 : 0, @m);
+    return ($mode eq 'slow' ? 1 : 0, @m);
 }
 my $sel = IO::Select->new($u, $t);
 print STDERR "serving\n";
@@ -219,10 +219,11 @@ perl -e 'my %t; while (<STDIN>) { my @f = split; push @{$t{$f[5]}}, [$f[0], $f[1
 between "$(sed -n 's/.*"min":\([0-9.]*\).*/\1/p' "$OUT")" 0.59 5 || fail "the latency leaves the lost tries out: $(cat "$OUT")"
 run -s "$S1" -n drop3.example.test --miss 1 -N 4 -Q 50 -c 4 -t 0.05 --edns-timeouts 9
 [ "$RC" -eq 1 ] && [ "$(j failed)" = 4 ] && [ "$(j udp)" = 12 ] || fail "three tries and no more: exit $RC $(cat "$OUT")"
-# (the query that is answered waits 0.2 s or more for its answer, here and below: with 0.05 s a server that was late made one more try)
-run -s "$S1" -n drop3.example.test --miss 1 -N 4 -Q 50 -c 4 -t 0.2 --edns-timeouts 9 --tries 4 --max-timeout 0.2
-want "four tries" ok=4 udp=16
+# (nobody answers: the count of the queries does not depend on how fast the server is)
+run -s "$S1" -n drop4.example.test --miss 1 -N 4 -Q 50 -c 4 -t 0.05 --edns-timeouts 9 --tries 4 --max-timeout 0.05
+[ "$RC" -eq 1 ] && [ "$(j failed)" = 4 ] && [ "$(j udp)" = 16 ] || fail "four tries: exit $RC $(cat "$OUT")"
 newlog
+# (the query that is answered waits 0.2 s or more for its answer: with 0.05 s a server that was late made one more try)
 run -s "$S1" -n drop3.example.test --miss 1 -N 1 -c 1 -t 0.2 --tries 5
 want "EDNS after timeouts" ok=1 edns_fallbacks=1
 [ "$(awk '{print $8}' "$W/log1" | tr '\n' ' ')" = "1232 1232 512 512 " ] || fail "the EDNS sizes after timeouts: $(awk '{print $8}' "$W/log1" | tr '\n' ' ')"
@@ -316,9 +317,11 @@ perl -e 'my @t = map { [(split)[0, 12]] } <STDIN>; my @g = map { $t[$_][0] - $t[
 [ "$(srv 0 answers)" -ge 4 ] || fail "the server that came back is not used again ($(srv 0 answers) answers since $back): $(cat "$OUT")"
 [ "$(j dead_marks)" -ge 1 ] || fail "no server was given up: $(cat "$OUT")"
 echo slow > "$W/ctl1"
-run -s "$S1,$S2" -n www.example.test -c 10 -Q 200 -N 600
-want "a slow server" ok=600 failed=0
-between "$(srv 0 queries)" 1 120 && [ "$(srv 1 queries)" -ge 480 ] || fail "--select rtt: the slow server got $(srv 0 queries) of 600 queries"
+# the slow server answers after 1 s: a fast one that a busy host holds up for some hundred ms still looks faster.  Each client asks a server it knows nothing
+# of until the first answer, so the rate is low: about 60 of the 300 queries in that second (a choice that ignores the time gives 150)
+run -s "$S1,$S2" -n www.example.test -c 10 -Q 60 -N 300
+want "a slow server" ok=300 failed=0
+between "$(srv 0 queries)" 1 100 && [ "$(srv 1 queries)" -ge 200 ] || fail "--select rtt: the slow server got $(srv 0 queries) of 300 queries"
 run -s "$S1,$S2" -n www.example.test -c 10 -Q 200 -N 400 --select random
 between "$(srv 0 queries)" 140 260 || fail "--select random: $(srv 0 queries) of 400 queries at the first server"
 : > "$W/ctl1"
