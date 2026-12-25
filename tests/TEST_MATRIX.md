@@ -821,7 +821,7 @@ These targets are not registered in `tests/run_all_suite.sh`: the libFuzzer harn
 ### 4.0 Which job of `ci.yml` runs what, and the check "CI result"
 
 - **One check before a merge: "CI result".** It needs every other job of `.github/workflows/ci.yml` and fails when one that the event has did not end with success (a skipped or cancelled job is not a passed one). Its log and summary say what ran, what was not needed and what failed.
-- **macOS** is one job (dag, dnsqps, dnsherd, portable unit tests, `run_configure_test.sh`): on macos-26 for a pull request and a push to `main`, on macos-15 every night (06:17 Japan time; a second try at 07:47 when the first got no runner). In a pull request it is left out, with the name "macOS: not needed", only when every changed file is one that cannot change what it builds or runs (`.github/scripts/ci_changes.sh`).
+- **macOS** is one job (dag, dnsqps, dnsherd, portable unit tests, `run_configure_test.sh`): on macos-26 for a pull request and a push to `main`, on macos-15 every day (13:17 Japan time; a second try at 14:47 when the first got no runner). In a pull request it is left out, with the name "macOS: not needed", only when every changed file is one that cannot change what it builds or runs (`.github/scripts/ci_changes.sh`).
 - **FreeBSD:** the job `build` builds; "Build and Test (unit)" runs the unit tests, the dag smoke test, `run_configure_test.sh`, `run_md2man_test.sh`, `run_install_test.sh` and dnsqps / dnsherd under ASan/UBSan and TSan; "(asan)" the unit tests under ASan/UBSan and the sanitizer smoke tests.
 
 ### 4.1 Running Tests

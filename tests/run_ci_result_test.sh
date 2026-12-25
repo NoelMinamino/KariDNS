@@ -71,9 +71,9 @@ run 0 'CI result: OK'        schedule '17 18 * * *' $night changes=skipped macos
 # shellcheck disable=SC2086
 run 1 'coverage-gate: skipped' schedule '17 18 * * *' $night changes=skipped macos=skipped coverage-gate=skipped
 # shellcheck disable=SC2086
-run 0 'CI result: OK'        schedule '17 21 * * *' $night coverage-build=skipped coverage-shard=skipped coverage-gate=skipped
+run 0 'CI result: OK'        schedule '17 4 * * *' $night coverage-build=skipped coverage-shard=skipped coverage-gate=skipped
 # shellcheck disable=SC2086
-run 1 'macos: cancelled'     schedule '47 22 * * *' $night coverage-build=skipped coverage-shard=skipped coverage-gate=skipped macos=cancelled
+run 1 'macos: cancelled'     schedule '47 5 * * *' $night coverage-build=skipped coverage-shard=skipped coverage-gate=skipped macos=cancelled
 
 echo "[3/3] the job lists agree"
 y="$ROOT/.github/workflows/ci.yml"

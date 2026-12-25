@@ -14,9 +14,9 @@ on:
   schedule:
     # nightly coverage gate (03:17 JST)
     - cron: '17 18 * * *'
-    # 06:17 and, when that job got no runner, 07:47 Japan time: macOS 15 (job macos; .github/scripts/ci_mac_night.sh)
-    - cron: '17 21 * * *'
-    - cron: '47 22 * * *'
+    # 13:17 and, when that job got no runner, 14:47 Japan time (the hours with the most macOS jobs taken, 2026-12-02..25): macOS 15 (job macos; .github/scripts/ci_mac_night.sh)
+    - cron: '17 4 * * *'
+    - cron: '47 5 * * *'
   workflow_dispatch:
     inputs:
       mac:
@@ -81,7 +81,7 @@ jobs:
           [ "$EVENT" = workflow_dispatch ] && [ -n "$DISPATCH_OS" ] && os=$DISPATCH_OS
           if [ "$EVENT" = schedule ]; then
             os=macos-15
-            if [ "$SCHEDULE" = '47 22 * * *' ] && [ "$(sh .github/scripts/ci_mac_night.sh)" = done ]; then
+            if [ "$SCHEDULE" = '47 5 * * *' ] && [ "$(sh .github/scripts/ci_mac_night.sh)" = done ]; then
               mac=false
               why="the first try of this night already ran the job"
             fi
@@ -705,7 +705,7 @@ jobs:
         uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915   # v1.6.1
         with:
           token: ''
-          release: '15.1'
+          release: '15.1-zfs'   # ZFS root, as the plain 15.1 image was up to vmactions v1.4.8 (freebsd.yml)
           copyback: true
           envs: 'CI_SAVE_CACHE'
           run: |
@@ -808,7 +808,7 @@ jobs:
         uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915   # v1.6.1
         with:
           token: ''
-          release: '15.1'
+          release: '15.1-zfs'   # ZFS root, as the plain 15.1 image was up to vmactions v1.4.8 (freebsd.yml)
           copyback: true
           run: |
             set -e
@@ -966,7 +966,7 @@ jobs:
           GATE_NOTE: "commit ${{ github.sha }} (${{ github.ref_name }}), run ${{ github.run_id }} attempt ${{ github.run_attempt }}"
         with:
           token: ''
-          release: '15.1'
+          release: '15.1-zfs'   # ZFS root, as the plain 15.1 image was up to vmactions v1.4.8 (freebsd.yml)
           copyback: true
           envs: 'GATE_NOTE'
           run: |

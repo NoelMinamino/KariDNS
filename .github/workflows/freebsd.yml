@@ -16,6 +16,8 @@ name: KariDNS FreeBSD build and test
 # The PostgreSQL tests (the unit tests test_db_pgsql and test_zone_import, the functional tests) run with --pg-clusters: one PostgreSQL cluster per test slot,
 # started and stopped by tests/run_all_suite.sh, so that the VM needs only the server package, not a started service (and the tests of the group pg no
 # longer wait for each other).
+# The 15.1 VMs are the image "15.1-zfs": since vmactions v1.5 the plain "15.1" image has a UFS root (the one of v1.4.8 had ZFS), and the tests of the zone
+# store on ZFS (run_db_zfs_copy_test.sh, a part of run_db_memadvice_test.sh) need the pool.  14.4 has a UFS root, as before.
 # A hung test must fail the job instead of blocking it for hours: every test has a timeout (--test-timeout), the job has timeout-minutes.
 # ---------------------------------------------------------------------------
 on:
@@ -79,7 +81,7 @@ jobs:
         uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915   # v1.6.1
         with:
           token: ''
-          release: ${{ inputs.release }}
+          release: ${{ inputs.release == '15.1' && '15.1-zfs' || inputs.release }}
           copyback: true
           envs: 'CI_SAVE_CACHE'
           run: |
@@ -225,7 +227,7 @@ jobs:
         uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915   # v1.6.1
         with:
           token: ''
-          release: ${{ inputs.release }}
+          release: ${{ inputs.release == '15.1' && '15.1-zfs' || inputs.release }}
           copyback: false
           run: |
             set -e
@@ -375,7 +377,7 @@ jobs:
         uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915   # v1.6.1
         with:
           token: ''
-          release: ${{ inputs.release }}
+          release: ${{ inputs.release == '15.1' && '15.1-zfs' || inputs.release }}
           copyback: false
           run: |
             set -e
@@ -441,7 +443,7 @@ jobs:
         uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915   # v1.6.1
         with:
           token: ''
-          release: ${{ inputs.release }}
+          release: ${{ inputs.release == '15.1' && '15.1-zfs' || inputs.release }}
           copyback: false
           run: |
             set -e
@@ -595,7 +597,7 @@ jobs:
         uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915   # v1.6.1
         with:
           token: ''
-          release: ${{ inputs.release }}
+          release: ${{ inputs.release == '15.1' && '15.1-zfs' || inputs.release }}
           copyback: false
           run: |
             set -e
