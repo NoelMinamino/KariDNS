@@ -12,6 +12,8 @@ umask 022
 # A terminal or an ssh session that goes away (SIGHUP) ends a script through its EXIT trap, as INT and TERM do: without a trap sh dies of the signal and leaves the
 # servers, loopback aliases and directories of the test behind.  (A script's own HUP trap, set after this file is sourced, replaces this one.  A HUP that was ignored
 # when the script started -- nohup -- stays ignored.  tests/run_*.sh that do not source this file have the same line beside their EXIT trap.)
+# This helps when a terminal goes away (ssh -t).  Without a terminal (ssh host 'sh tests/...') no HUP comes: the script dies of SIGPIPE at its next write, without its EXIT
+# trap.  Send the output of such a run to a file.  (A PIPE trap that exits does not help: when the first write that fails is one of the cleanup, the exit ends the cleanup.)
 trap 'exit 129' HUP
 
 # The servers a test starts write nothing to the host's system log (0.7 M4): with KARIDNS_NOSYSLOG=1 karidns prints what it would give

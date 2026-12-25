@@ -6,7 +6,7 @@ set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 . "$ROOT/tests/lib_proc.sh"
 T=$(mktemp -d "${TMPDIR:-/tmp}/kari_port.XXXXXX") || exit 1
-trap 'rm -rf "$T"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+trap 'pkill -P $$ 2>/dev/null; rm -rf "$T"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 unset KARI_PORT_BASE
 KARI_CLAIM_DIR=$T/claims
 export KARI_CLAIM_DIR

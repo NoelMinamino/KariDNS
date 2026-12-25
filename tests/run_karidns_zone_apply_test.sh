@@ -32,6 +32,7 @@ chmod 755 "$T"
 . "$ROOT/tests/db/pg_lib.sh"
 ROLES=""
 cleanup() {
+    pkill -P $$ 2>/dev/null
     pg_cleanup
     for r in $ROLES; do psql -X -q -d "$PGMAINT" -c "DROP ROLE IF EXISTS $r" > /dev/null 2>&1; done
     jobs -p 2>/dev/null | xargs kill 2>/dev/null
@@ -417,7 +418,7 @@ same "a zone that is deleted takes its generation and its versions" "$(q "SELECT
 
 echo "-- a busy database"
 printf 'rr busy.example.test. 60 A 192.0.2.40\n' > "$CH"
-( echo "BEGIN IMMEDIATE;"; sleep 9 ) | sqlite3 "$DB" > /dev/null 2>&1 &
+( echo "BEGIN IMMEDIATE;"; exec sleep 9 ) | sqlite3 "$DB" > /dev/null 2>&1 &
 holder=$!
 sleep 1
 ka --changes "$CH" example.test
