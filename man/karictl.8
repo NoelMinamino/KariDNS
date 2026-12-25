@@ -343,13 +343,15 @@ Every \fBERROR\fR reply makes \fBkarictl\fR exit with status 3.
 Stop the \fBkaridns\fR daemon.
 .TP 8
 \fBnotify <zone> [view]\fR
-Send DNS NOTIFY messages for \fB<zone>\fR now: to the \fBalso\-notify\fR servers
-and to the addresses of the zone's apex NS hosts, except the host named in the
-SOA MNAME field (RFC 1996 \[u00A7]3.2). Zones served from a database are found
-too; one that is hidden by a configured zone of the same name answers \fBERROR
-zone is not served from the database ...\fR, and one with no version loaded
-(rejected before any was applied) \fBERROR the zone has no version loaded from
-the database ...\fR. A database zone whose data \fBmemory\-limit\fR took out of
+Send DNS NOTIFY messages for \fB<zone>\fR now, before those of other zones that
+wait for \fBnotify\-rate\fR (inside \fBnotify\-delay\fR it answers \fBOK (sent
+when notify\-delay is over)\fR): to the \fBalso\-notify\fR servers and to the
+addresses of the zone's apex NS hosts, except the host named in the SOA MNAME
+field (RFC 1996 \[u00A7]3.2). Zones served from a database are found too; one
+that is hidden by a configured zone of the same name answers \fBERROR zone is
+not served from the database ...\fR, and one with no version loaded (rejected
+before any was applied) \fBERROR the zone has no version loaded from the
+database ...\fR. A database zone whose data \fBmemory\-limit\fR took out of
 memory is sent from the apex the server keeps for it (the answer is \fBOK (the
 zone is not in memory: sent from its apex)\fR); a name server whose address the
 apex does not give is sent to once the zone that holds the address has been
@@ -723,9 +725,15 @@ more would only hold more of the asynchronous threads. A loss, in
 \fBipc.dropped.total\fR; per plugin in \fBkarictl plugins\fR
 (\fBdropped_cap\fR), and one WARNING a minute names the zone
 .TP 8
+\fBipc.worker.notify.answer_dropped\fR, \fBipc.router.notify.dropped\fR
+answers to NOTIFY messages that did not reach the thread that matches them, and
+NOTIFY messages that a socket did not take (0.8): the NOTIFY is sent again after
+a while (5 seconds by default), so the secondary gets it twice, or later; not in
 \fBipc.dropped.total\fR
-the sum of all of them but \fBspilled\fR, \fBcut\fR, the two \fBretried\fR and
-\fBadmit.paused\fR / \fBadmit.paused_ms\fR
+.TP 8
+\fBipc.dropped.total\fR
+the sum of all of them but \fBspilled\fR, \fBcut\fR, the two \fBretried\fR,
+\fBadmit.paused\fR / \fBadmit.paused_ms\fR and the two \fBnotify\fR counters
 .PP
 After the totals come the queries that each Frontend router read from its UDP
 sockets and handed to the workers, as lines \fBipcrouter.<n>.queries=<number>\fR

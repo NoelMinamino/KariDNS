@@ -4223,20 +4223,27 @@ twice the sum is ample.
 \fIMeaning:\fR Per second; 0 is raised to 1 (BIND). \fBserial\-query\-rate\fR
 limits how many refresh checks start in a second (KariDNS has no separate SOA
 query: the IXFR / SOA check is the query); \fBnotify\-rate\fR the first NOTIFY
-messages of a second, the rest follow at the next ticks.
+messages of a second, the rest wait their turn (one for each zone; "NOTIFY for a
+zone that is out of memory" below).
 .TP 8
 \fBstartup\-notify\-rate\fR
 \fIDefault:\fR \fB20\fR
 .br
 \fIMeaning:\fR Accepted and range-checked, \fBnot enforced\fR: KariDNS sends no
 NOTIFY when it starts (only after a zone changed or a secondary transferred), so
-there is nothing to limit. \fBkaricheck conf\fR says so.
+there is nothing to limit. \fBkaricheck conf\fR says so. BIND sends a NOTIFY for
+every zone at its start; here a NOTIFY that still waited when the server stopped
+(\fBnotify\-delay\fR, \fBnotify\-rate\fR) is not sent after the start:
+\fBkarictl notify <zone>\fR, or the secondary finds the change at its next
+refresh.
 .TP 8
 \fBnotify\-delay\fR
 \fIDefault:\fR \fB5\fR
 .br
 \fIMeaning:\fR Seconds between two sets of NOTIFY messages for one zone; a
-request inside the delay (also \fBkarictl notify\fR) waits for its end.
+request inside the delay (also \fBkarictl notify\fR) waits for its end, and the
+NOTIFY then sent is for the version served at that time. A database zone may
+leave memory meanwhile (\fBmemory\-limit\fR): the NOTIFY waits without it.
 .TP 8
 \fBnotify\-to\-soa yes|no;\fR
 \fIDefault:\fR \fBno\fR
@@ -5768,6 +5775,22 @@ dbstatus\fR and the process's own resident size for a few days before relying on
 a figure. The tables below show the measurements.
 .RS 2
 .PP
+\fBOn a small host (512 MB).\fR The fixed part comes first: with one zone and
+\fBmemory\-limit 4m\fR the Backend had 43 MB in memory and all processes of the
+server 109 MB (6 virtual CPUs, 3 worker threads); with 4,000 zones of 43 records
+83 MB and 150 MB, whether the limit was \fB4m\fR or \fB64m\fR. Under 20,000
+queries a second for all of those zones, with \fBmemory\-limit 4m\fR, the
+Backend had 155 MB: a zone that leaves memory is freed a moment later, and since
+0.8 at most about a quarter of the limit, and what leaves in 50 ms, waits for
+that (0.7: a second of it, up to 90 MB, and 200 MB in all). With the zone store
+in \fBmap\fR mode the resident size also counts the pages of the store's files
+that were read (266 MB with 40,000 such zones, right after the first fill), and
+with thousands of changes a second the pages that are written and not cleaned
+yet (at 5,000 changes a second of 4,000 zones the Backend had 640 MB for a
+moment, 36 MB of it heap) and the journal ring (up to 64 MB, "The journal ring"
+above): the kernel takes the pages of files back when memory is short, so look
+at the free and inactive memory of the host, not at the resident size alone.
+.PP
 \fBMemory by number of zones.\fR The resident size of the Backend (\fBps \-o
 rss\fR) 10 seconds after the load, in MB, one \fBkaridns\fR on an idle
 host. \fISmall\fR is a zone of 11 records (SOA, 2 NS, A, MX, 6 A hosts),
@@ -6334,16 +6357,24 @@ requests of queries wait (for a place, or for an attach) it falls with their
 number P, to the maximum times 4 / (4 + P) (one waiting request: 204 of 256;
 four: 128), never below its old share, a quarter of \fBfetch\-concurrency\fR (at
 least one, at most 32): the fill makes no new request above it then, so a flood
-of queries does not stop the fill (the zones the queries ask for then come out
-of the fill's sequential reads, which are much cheaper than reading a zone by
-name) and the fill does not stop the queries. \fBWhat bounds the load of the
-database during a fill is \fBloader\-threads\fB\fR: the loader's workers read
-(each one statement at a time); the requests in flight only wait in the loader's
-queue (1280 requests; more are answered "busy"). The loader takes every request
-of a query (or of the warm-up) before one of the fill, however long that one
-waited (a query whose zone is on its way as a body of the fill does not wait for
-it: the Backend asks for the zone itself, and the second body is dropped as
-unchanged); a flood of queries can stall the fill, which is counted
+of queries does not stop the fill, and the loader reads a small batch of it (up
+to 16 zones) every 200 ms even when requests of queries never stop - at least
+one of theirs is read between two such batches, and after a batch the loader
+leaves the fill aside for three times as long as it took; 100 times as long (a
+minute at most) while more queries wait than the workers of the loader read at
+once (16 for each: the database has no time to spare then, and the queries would
+lose it), or when one of the last reads took more than 250 ms, because the
+queries that wait for one read more would then wait longer than
+\fBpark\-timeout\fR (the zones the queries ask for then come out of the fill's
+sequential reads, which are much cheaper than reading a zone by name) and the
+fill does not stop the queries. \fBWhat bounds the load of the database during a
+fill is \fBloader\-threads\fB\fR: the loader's workers read (each one statement
+at a time); the requests in flight only wait in the loader's queue (1280
+requests; more are answered "busy"). The loader takes every request of a query
+(or of the warm-up) before one of the fill, however long that one waited (a
+query whose zone is on its way as a body of the fill does not wait for it: the
+Backend asks for the zone itself, and the second body is dropped as unchanged);
+a flood of queries can stall the fill, which is counted
 (\fBstore.ingest.fill_stalled_windows\fR) and said once a minute (\fB[DB] the
 fill of the store made no progress in the last 60 s ...\fR, WARNING), and the
 fill goes on by itself when the queries leave the loader room (a NOTICE says
@@ -6496,6 +6527,19 @@ written in an unlogged fill: a transfer that comes during it ends the fill first
 and its copy is stored once that end is on disk (the zone is served from memory
 meanwhile), so a crash never leaves a copy written in part; a copy that was not
 stored yet is transferred again after the restart.
+.PP
+\fBZones that change and that no query waits for (0.8).\fR The new version of a
+stored zone that is not in memory is read in the background and written to the
+store alone; the next query attaches it from there, as any zone that is not in
+memory, and its NOTIFY goes out without it. So a \fBmemory\-limit\fR that the
+zones the queries ask for exceed all the time does not hold the new versions
+back (0.7 kept such a version in memory, waited for room there first, and went
+on serving the old one). With \fBmemory\-limit\fR, the versions on their way
+take at most a sixteenth of it (one at least), and at most 8 at a time while the
+zones in memory are over the limit. A zone that is in memory is replaced there
+and in the store. With \fBstore none\fR the loader sends the serial, the
+settings and the name servers of such a zone; its old data is not served any
+more, and the next query reads it.
 .PP
 \fBThe state of the start (0.8).\fR The server has one state for the load of the
 database: \fBstarting\fR from the start of the Backend until the loader's first
@@ -7429,22 +7473,24 @@ zone is not taken out while cheaper ones that are only too young would cover
 what is left to free. The bytes of a zone that was taken out count against the
 limit until its entry is freed (a reader of the old snapshot may hold it: after
 the next publication of the zones and the drain of the older snapshot, typically
-100 ms to a second), and are discounted from what the next round has to take
-out. Pinned zones are never taken out (with \fBcache pin;\fR the pinned zones
-alone may exceed the limit: a warning is logged and every other zone is taken
-out). \fBWhat else always stays in memory:\fR the secondary zones and catalog
-zones of the database (\fBSLAVE\fR, \fBCONSUMER\fR: a transfer brings their
-data, no query does), a zone that a dynamic UPDATE or \fBkarictl rollback\fR
-changed, a zone that a zone of \fBkaridns.conf\fR hides while it is in memory, a
-version held for \fBkaridns\-signer\fR (\fBsigner\-wait\fR), and a version that
-the zone store could not write (no room, an I/O error), until it is
-written. They count against the limit with their IXFR differences, at once when
-a transfer makes them bigger. When they hold more than 90% of the limit, the
-line above which no zone is read for a query (the 110% below) moves up with
-them, so that the other zones go on being read, one after the other, and leave
-memory soon after; the server then uses more memory than \fBmemory\-limit\fR,
-and the warning (once a minute) says how much the secondary and catalog zones
-hold and how much the others: raise \fBmemory\-limit\fR above their sum.
+100 ms to a second; with the zone store the cache manager frees such zones
+itself as soon as they hold more than a quarter of the limit), and are
+discounted from what the next round has to take out. Pinned zones are never
+taken out (with \fBcache pin;\fR the pinned zones alone may exceed the limit: a
+warning is logged and every other zone is taken out). \fBWhat else always stays
+in memory:\fR the secondary zones and catalog zones of the database
+(\fBSLAVE\fR, \fBCONSUMER\fR: a transfer brings their data, no query does), a
+zone that a dynamic UPDATE or \fBkarictl rollback\fR changed, a zone that a zone
+of \fBkaridns.conf\fR hides while it is in memory, a version held for
+\fBkaridns\-signer\fR (\fBsigner\-wait\fR), and a version that the zone store
+could not write (no room, an I/O error), until it is written. They count against
+the limit with their IXFR differences, at once when a transfer makes them
+bigger. When they hold more than 90% of the limit, the line above which no zone
+is read for a query (the 110% below) moves up with them, so that the other zones
+go on being read, one after the other, and leave memory soon after; the server
+then uses more memory than \fBmemory\-limit\fR, and the warning (once a minute)
+says how much the secondary and catalog zones hold and how much the others:
+raise \fBmemory\-limit\fR above their sum.
 .IP \(bu 2
 \fBAdmission.\fR A zone that is read because a query waits for it is kept only
 if it is asked for at least as often as the zones the last round took out;
@@ -7687,7 +7733,7 @@ itself. The NOTIFY is asked for when the summary's apex of the new version is
 here (an apex of another version is never used); the ingest thread queues the
 zone (a ring of 1024; a zone that does not fit is marked and queued later by the
 control thread's sweep as the ring empties, so a change of more zones than the
-ring holds is notified in full, 256 zones a second at most; \fBkarictl
+ring holds is notified in full, as fast as \fBnotify\-rate\fR allows; \fBkarictl
 dbstatus\fR: \fBnotify of zones out of memory: queued= deferred=\fR) and the
 control thread, which owns the table of NOTIFYs that await an answer, sends it
 within a second: to the \fBalso\-notify\fR addresses (the zone's
@@ -7727,11 +7773,29 @@ names, or an apex the loader could not give) is read itself, since its NS hosts
 are not known without it (a zone read for a NOTIFY stays in memory afterwards
 and leaves it as any other under \fBmemory\-limit\fR, as with the zone store);
 \fBkarictl notify\fR of a zone out of memory works the same way (before, it
-answered that the zone was hidden and sent nothing). \fBnotify\-delay\fR does
-not apply to a zone that is out of memory (there is no per-zone state to keep it
-in), and the observatory counts of \fBnotify_sent\fR are not kept for it (the
-log line \fB[Notify] zone '...' (data out of memory): NOTIFY to N address(es)\fR
-is).
+answered that the zone was hidden and sent nothing). \fBnotify\-delay\fR applies
+to a zone that is out of memory too: the time of its last NOTIFY, and a NOTIFY
+that waits, are kept for 2048 zones that are out of memory, so a zone in memory
+may be taken out while its NOTIFY waits; its NS hosts, their glue and its
+settings are kept with the NOTIFY, which is sent from them without reading the
+zone. When more NOTIFYs than that wait, the ones that are due first are sent
+before the delay is over (\fB[Notify] more than 2048 NOTIFYs wait ...\fR, once a
+minute); when 3072 wait there is no place left, and the server only remembers
+that the zone is owed a NOTIFY: it reads the zone from the store for it when
+there is room again (up to \fBnotify\-rate\fR zones a second, 64 at least and
+1024 at most). So it is for a stored zone with more than 8 NS names or more than
+8 addresses for one of them; with \fBstore none\fR such a zone stays in memory
+until the next tick (a second), which sends its NOTIFY before the delay is
+over. NOTIFYs also wait there while \fBnotify\-rate\fR or the answers that are
+awaited (256 at a time) leave no room, one for each zone however often it
+changes; when that lasts 30 seconds, the log says once a minute how many wait
+(\fB[Notify] the NOTIFYs of N zones wait ...\fR: raise \fBnotify\-rate\fR). A
+zone that has nobody to notify does not wait, and the NOTIFY of a zone that is
+not served any more (\fBdatabase none;\fR) is dropped. A NOTIFY that waits is
+lost when the server stops, and can also be lost when memory runs out: the
+secondaries find the change at their next refresh. The observatory counts of
+\fBnotify_sent\fR are not kept for it (the log line \fB[Notify] zone '...' (data
+out of memory): NOTIFY to N address(es)\fR is).
 .IP \(bu 2
 \fBA CNAME or the glue of a name server that leads into a zone that is out of
 memory.\fR The answer is what it is without that zone, and the zone is asked for

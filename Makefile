@@ -622,7 +622,7 @@ test_db_fetch-tsan: $(TEST_DB_FETCH_SRCS)
 
 # 0.7 store S2: the zone store in the server (write-through, attach, accounting; MAP and COPY in two processes)
 TEST_DB_STORE_SRCS = $(TEST_SERVER_CORE_SRCS:tests/test_server_core.c=tests/test_db_store.c)
-DB_STORE_WRAP_LDFLAGS = -Wl,--wrap=calloc -Wl,--wrap=clock_gettime
+DB_STORE_WRAP_LDFLAGS = -Wl,--wrap=calloc -Wl,--wrap=clock_gettime -Wl,--wrap=pthread_cond_timedwait -Wl,--wrap=kevent -Wl,--wrap=fsync -Wl,--wrap=pwrite -Wl,--wrap=pwritev -Wl,--wrap=pread -Wl,--wrap=posix_fallocate -Wl,--wrap=ftruncate -Wl,--wrap=renameat -Wl,--wrap=unlinkat
 
 test_db_store: $(TEST_DB_STORE_SRCS)
 	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_DB_STORE_SRCS) -o test_db_store $(LDFLAGS) $(DB_STORE_WRAP_LDFLAGS) -lcrypto -lpthread -lm

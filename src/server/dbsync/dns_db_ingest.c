@@ -347,6 +347,7 @@ typedef struct {
   uint64_t all_force_id;       /* the request id of the last `reload -force` of everything */
   bool ch_failed;                /* an entry of this pass / drain could not be recorded: its cursor is not kept */
   uint32_t nbulk;                /* fetches of the wanted bodies in flight */
+  uint64_t bulk_avg;             /* ... and the size of their images, an average of the last ones (octets; 0: none came yet) */
   uint32_t nblate;               /* ... of which late (fetch_late()): they do not count in the limits of the fill (fill_room()) */
   uint32_t nqlate;               /* the late ones that are not the fill's: they are no pressure and hold no limit (fetch_fg()) */
   bool qonly;                    /* 0.7 first-fill latency: fetch_issue() makes the requests of queries only (no fill, no warm-up): the ingest thread waits for the store's journal (ing_journal_wait()) */
@@ -5205,7 +5206,26 @@ static void freq_stamp(ing_freq_t *r, const char *view, const char *zone) {
 #ifdef KARIDNS_UNIT_TEST
 _Atomic uint32_t db_ingest_test_fill_max;
 #endif
+/* 0.8: with memory-limit, the bodies on their way (which are not in the total that the limit bounds) take at most a sixteenth of it, one at least; and while the zones in memory are over the limit, which steady
+ * queries can make last for ever, at most ING_BULK_OVER of them are on their way: a body does not stay in memory (dbreg_commit_store_only()), but its read is one more beside those of the queries */
+#ifndef ING_BULK_OVER
+#define ING_BULK_OVER 8
+#endif
+static uint32_t bulk_mem_limit_of(uint64_t lim, uint64_t avg, bool over) {
+  uint64_t n = lim && avg ? lim / 16 / avg : UINT32_MAX;
+  if (n < 1) n = 1;
+  if (over && n > ING_BULK_OVER) n = ING_BULK_OVER;
+  return n > UINT32_MAX ? UINT32_MAX : (uint32_t)n;
+}
+#ifdef KARIDNS_UNIT_TEST
+uint32_t db_ingest_test_bulk_mem_limit(uint64_t lim, uint64_t avg, bool over) { return bulk_mem_limit_of(lim, avg, over); }
+#endif
 static bool fill_room(const ing_t *g, uint32_t limit) {
+  const uint64_t ml = dbreg_cache_limit();
+  if (ml) {
+    const uint32_t m = bulk_mem_limit_of(ml, g->bulk_avg, dbreg_cache_over_limit());
+    if (m < limit) limit = m;
+  }
 #ifdef KARIDNS_UNIT_TEST
   const uint32_t t = atomic_load_explicit(&db_ingest_test_fill_max, memory_order_relaxed);
   if (t && t < limit) limit = t;
@@ -6302,7 +6322,7 @@ static void fetch_issue(ing_t *g) {
       {
         /* the places of fetch-concurrency are one pool (park_place_take()): only this thread takes them (a fetch keeps its place until it is over), so that fetches in flight
          * stay within the limit */
-        bool over = dbreg_cache_over_limit();
+        bool over = !bulk && dbreg_cache_over_limit();      /* (0.8: a body that nobody waits for is not kept in memory; fill_room() bounds them) */
         if (over && can_wait) {
           /* (0.7 B2 W8) room on demand: with none waiting before it, room is made now (the zones that the cache manager would take at its next round, the coldest first); if that
            * does not bring the zones in memory under the hard line the request waits for it (wq_head_ready() makes room again) */
@@ -6322,10 +6342,6 @@ static void fetch_issue(ing_t *g) {
           if (can_wait) {                                /* every place is taken */
             if (!wq_wait(g, &q, &hold_place, &hold_tok, &hold_key, wq_deadline, wq_room, from_wq, dns_mono_ms())) wq_overflow(&q);
             continue;
-          }
-          if (bulk) {                                       /* (0.7 WP7b: the scan stands before the zone again; it is asked for at the next pass) */
-            bulk_put_back(g, bulk_zid, bulk_back, bulk_np);
-            break;
           }
           if (warm) {
             warm_add_ex(g, q.view, q.zone, hot, false);
@@ -6579,6 +6595,7 @@ static void on_fetch_begin(ing_t *g, const kdb_zone_begin_t *zb) {
     return;
   }
   j->fill = r && r->bulk;
+  if (j->fill && j->img_size) g->bulk_avg = g->bulk_avg ? (g->bulk_avg * 7 + j->img_size) / 8 : j->img_size;
   if (r && r->v_valid) {
     j->iv_valid = true;
     j->iv_sid = r->v_sid;
@@ -7063,6 +7080,7 @@ static void *cache_thread(void *arg) {
     if (!lim) {
       ts.tv_sec = 1;
     } else {
+      dbreg_cache_retire_early();
       int64_t t0 = dns_mono_ms();
       uint32_t n = dbreg_cache_manager_paused() ? 0 : dbreg_cache_round();   /* (a unit test that paused the manager makes the rounds itself: two of them at once would take out more and fight for the lock, CI flakes row 79) */
       int64_t dt = dns_mono_ms() - t0;
@@ -7269,6 +7287,40 @@ static void zone_stall_check(ing_t *g) {
     fetch_protocol_error(g, why);
   }
 }
+
+/* The time limits (zone_stall_check(), fetch_expire()) judge the silence of the loader by what was read of it.  After a pass that held this thread for long (the commit of a batch waits for the disk) the answers of
+ * that time are still in the sockets: the loader was taken for silent, its stream closed or its database said to be unreadable.  So the streams are read once more before that; of a loader that does stand still
+ * nothing is there, and it is found in the same pass.  A stream that is paused is left as it is (the limits know that: zone_stalled()). */
+#define ING_LOOK_NS 250000000LL
+#ifdef KARIDNS_UNIT_TEST
+void (*_Atomic db_ingest_test_turn_hook)(int where);       /* called by the ingest thread in every pass (a test holds it there): 0: after the events, before zone_stall_check(); 1: after again_run(), before fetch_expire() */
+#endif
+static void streams_look_once(ing_t *g) {
+  if (g->stream_fd >= 0 && g->cur && !g->read_off && !g->held_valid && !g->sresume) {
+    on_stream_readable(g);
+    if (g->need_cleanup) cleanup_stream_state(g);
+  }
+  if (g->fetch_fd >= 0 && (g->fcur || g->nfreq > 0)) {     /* (last: what the other stream brought may have taken long) */
+    on_fetch_readable(g);
+    if (g->need_cleanup) cleanup_stream_state(g);
+  }
+  wake_flush(g);
+}
+/* *t: when the streams were last read.  (What a look brings may take long itself: again, a few times) */
+static void streams_look(ing_t *g, int64_t *t) {
+  for (int i = 0; i < 3 && dns_mono_ns() - *t >= ING_LOOK_NS; i++) {
+    *t = dns_mono_ns();
+    streams_look_once(g);
+  }
+}
+#ifdef KARIDNS_UNIT_TEST
+static void turn_hook(int where) {
+  void (*th)(int) = atomic_load_explicit(&db_ingest_test_turn_hook, memory_order_acquire);
+  if (th) th(where);
+}
+#else
+#define turn_hook(where) ((void)0)
+#endif
 
 /* 0.7 first-fill latency (W1): the bound of the store's journal (4 x its limit) at the end of a pass of the loop.  It used to be one wait for the checkpoint (seconds on ZFS during a first fill),
  * with no request of a query made meanwhile: the lookups and the fetches of the queries waited behind the fill's writes.  Now the wait is cut into ING_JW_SLICE_MS slices, and between them the
@@ -7479,14 +7531,19 @@ static void *ingest_thread(void *arg) {
     if (g->sresume && !ran_s && g->stream_fd >= 0) on_stream_readable(g);        /* (what the last pass left, when no event of the stream came) */
     if (g->fresume && !ran_f && g->fetch_fd >= 0) on_fetch_readable(g);
     if (g->inv_active) pump_inventory(g);
+    turn_hook(0);
+    int64_t t_look = t_wake;
+    streams_look(g, &t_look);
     zone_stall_check(g);
     if (g->need_cleanup) cleanup_stream_state(g);
     again_run(g);
+    turn_hook(1);
     wr_run(g);
     maybe_apply_delta(g);
     if (g->nwarm > 0 || g->fmore || g->nwq > 0 || g->nlq > 0 || g->bg_on || later_wait(g) == 0 || park_fetch_pending()) fetch_issue(g);
     shed_release_check(g);
     apex_walk_step(g);
+    streams_look(g, &t_look);                                /* (what came in between, a zone whose install is made again above all, may have taken long) */
     fetch_expire(g);
     dd_tick(g, dns_mono_ms());                               /* (0.7 first-fill latency: the line of the queries a database that cannot be read left unanswered) */
     k6_tick(g, dns_mono_ms());                               /* (0.8 K6: the end of the start, the line of one that lasts; every 100 ms at the most) */

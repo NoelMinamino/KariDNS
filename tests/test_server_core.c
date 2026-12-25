@@ -2457,6 +2457,7 @@ static void *r29_feeder(void *arg) {
 }
 
 void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ssize_t payload_received);
+void notify_answer_pass(const udp_ipc_t *m);
 
 static void test_notify_answer_flood(void) {
     printf("[TEST] Server Core: R2-9 answers to NOTIFY: dropped in the worker unless one is pending; a flood does not hold the control thread...\n");
@@ -2532,11 +2533,30 @@ static void test_notify_answer_flood(void) {
     printf("  -> %d of 3 control connections got their challenge during the flood\n", got);
     assert(got == 3);
 
+    /* 0.8: an answer that the queue does not take is counted (nobody reads the queue now), and is no lost query */
+    {
+        alignas(udp_ipc_t) uint8_t pm[sizeof(udp_ipc_t) + 64];
+        size_t pl;
+        r29_answer(pm, &pl);
+        const uint64_t c0 = ipcd_total(IPCD_WNOTIFY_ANSWER);
+        int sent = 0;
+        while (ipcd_total(IPCD_WNOTIFY_ANSWER) == c0 && sent < 100000) {
+            notify_answer_pass((const udp_ipc_t *)pm);
+            sent++;
+        }
+        notify_answer_pass((const udp_ipc_t *)pm);
+        assert(ipcd_total(IPCD_WNOTIFY_ANSWER) == c0 + 2 && !ipcd_is_loss(IPCD_WNOTIFY_ANSWER) && !ipcd_is_loss(IPCD_RNOTIFY));
+        while (recv(g_notify_resp_ipc[0], pm, sizeof(pm), MSG_DONTWAIT) > 0) {}
+        notify_answer_pass((const udp_ipc_t *)pm);                          /* (room again) */
+        assert(ipcd_total(IPCD_WNOTIFY_ANSWER) == c0 + 2);
+    }
+
     atomic_store(&g_privilege_drop_complete, saved_drop);
     close(lfd);
     unlink(sock_path);
     g_control_sock = -1;
     close(g_notify_resp_ipc[0]);
+
     close(g_notify_resp_ipc[1]);
     g_notify_resp_ipc[0] = saved_nr[0];
     g_notify_resp_ipc[1] = saved_nr[1];
@@ -2792,10 +2812,13 @@ static void test_control_socket_thread_and_commands(void) {
     }
     mock_cfg.control.algorithm = NULL;
 
+    /* the NOTIFYs go out with the command, before those that wait for their turn: a mark of the zone (set here without a request for a walk, so no tick looks at it) is gone when it answers */
+    assert(atomic_load(&g_zone_notify_pending) == 0 && !atomic_load(&g_zone_notify_delayed));
+    atomic_store(&z_master.notify_now, true);
     len = run_ctrl_cmd(&sun, secret_key, "notify example.com.\n", out, sizeof(out));
     assert(len > 0);
     assert(strcmp(out, "OK\n") == 0);
-    assert(atomic_load_explicit(&z_master.notify_now, memory_order_relaxed) == true);
+    assert(!atomic_load(&z_master.notify_now) && atomic_load(&g_zone_notify_pending) == 0 && !atomic_load(&g_zone_notify_delayed));
 
     len = run_ctrl_cmd(&sun, secret_key, "retransfer slave.example.\n", out, sizeof(out));
     assert(len > 0);
