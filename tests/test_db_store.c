@@ -395,11 +395,19 @@ static bool ch_next(ch_t *c, kdb_msg_t *m, int ms) {
     }
 }
 
+#define CH_SEND_MS 120000                                              /* (a Backend that does not read is a FAIL line, not a test that stands still) */
 static void ch_send(int fd, kdb_enc_t *e) {
     CHECK(!e->err);
     size_t off = 0;
     while (off < e->len) {
-        ssize_t n = write(fd, e->buf + off, e->len - off);
+        struct pollfd p = { fd, POLLOUT, 0 };
+        ssize_t n = send(fd, e->buf + off, e->len - off, MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            const int r = poll(&p, 1, CH_SEND_MS);
+            CHECK_MSG(r != 0, "the Backend has not read its stream for %d s", CH_SEND_MS / 1000);
+            if (r > 0 || (r < 0 && errno == EINTR)) continue;
+            break;
+        }
         if (n > 0) {
             off += (size_t)n;
             continue;
@@ -1033,6 +1041,7 @@ extern int g_notify_ipc[2];                                                  /* 
 extern int g_notify_test_fail;                                               /* (dns_notify.c: the next this many NOTIFY messages cannot be made) */
 
 /* the NOTIFY messages that the control thread put on the NOTIFY pair since the last call: the last octet of each IPv4 destination (192.0.2.x) in last[], at most max; returns how many there were */
+static uint64_t g_nt_nr;                                                /* ... of the zones nr00.test. to nr59.test.: which were there (a NOTIFY without an answer goes out again after some seconds) */
 static int nt_take(int *last, int max) {
     int n = 0;
     for (;;) {
@@ -1040,6 +1049,8 @@ static int nt_take(int *last, int max) {
         ssize_t k = recv(g_notify_ipc[0], buf, sizeof(buf), MSG_DONTWAIT);
         if (k <= 0) break;
         const udp_ipc_t *m = (const udp_ipc_t *)buf;
+        const uint8_t *const q = buf + sizeof(udp_ipc_t) + 12;             /* (the question) */
+        if ((size_t)k > sizeof(udp_ipc_t) + 17 && q[0] == 4 && q[1] == 'n' && q[2] == 'r') g_nt_nr |= (uint64_t)1 << (((q[3] - '0') * 10 + q[4] - '0') & 63);
         if (n < max) last[n] = m->client_addr.ss_family == AF_INET ? (int)(ntohl(m->client_addr.sin.sin_addr.s_addr) & 0xFF) : -1;
         n++;
     }
@@ -8862,8 +8873,10 @@ static void recon_equivalence(store_t *st) {
 }
 
 static _Atomic bool g_slow_hold;                                         /* the thread of the reconcile stays in the entry it is at */
+static _Atomic bool g_slow_late;                                         /* ... and nobody let it go in time */
 static void slow_entry(void) {
-    for (int i = 0; i < 60000 && atomic_load(&g_slow_hold); i++) usleep(1000);
+    for (int i = 0; i < 30000 && atomic_load(&g_slow_hold); i++) usleep(1000);
+    if (atomic_exchange(&g_slow_hold, false)) atomic_store(&g_slow_late, true);      /* (30 s in all, not for each of the entries: the test fails then, and does not stand still for hours) */
     usleep(1000);
 }
 static bool st_text_has(const char *needle, int ms) {
@@ -8922,6 +8935,10 @@ static int run_recon_thread(const char *dir) {
 
     int a[2], f[2], cs[2];
     CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, a) == 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, f) == 0 && socketpair(AF_UNIX, SOCK_SEQPACKET, 0, cs) == 0);
+    {   /* (B2 writes a whole pass, about 40 KB, while the pass stands at its first entry: what the ring does not take has to fit the socket, and FreeBSD 14 gives one 8 KB each way, 15 gives 64) */
+        const int sz = 256 * 1024;
+        for (int i = 0; i < 2; i++) CHECK(setsockopt(a[i], SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz)) == 0 && setsockopt(a[i], SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz)) == 0);
+    }
     int ends[3] = { a[1], f[1], cs[1] };
     for (int i = 0; i < 3; i++) fcntl(ends[i], F_SETFL, fcntl(ends[i], F_GETFL, 0) | O_NONBLOCK);
     park_register_worker(0, -1);
@@ -9023,6 +9040,7 @@ static int run_recon_thread(const char *dir) {
         const int64_t dt = now_us() - t0;
         db_recon_status(&r);
         CHECK_MSG(r.active ? r.entries < 600 : r.passes == r0.passes, "the pass was over when the lookup request came (%llu entries, %llu passes, %llu before)", (unsigned long long)r.entries, (unsigned long long)r.passes, (unsigned long long)r0.passes);   /* (the request did not wait for the pass: the pass runs, or the thread has not begun it while its pages wait) */
+        CHECK_MSG(!atomic_load(&g_slow_late), "the pass was not held until the lookup came: the test stood still for 30 s before (does the whole pass fit the socket?)");
         atomic_store(&g_slow_hold, false);
         printf("    the request of a lookup was on the fetch stream %lld us after it was made, with %llu pages of the slow pass waiting\n", (long long)dt, (unsigned long long)maxq);
         {
@@ -9197,10 +9215,49 @@ static int run_recon_thread(const char *dir) {
 }
 
 
-/* a part of the test in a process of its own: a part that ends without its "checks" line (a signal, an exit from a thread) says how it ended */
+/* a part of the test in a process of its own: a part that ends without its "checks" line (a signal, an exit from a thread) says how it ended, and one that does not end shows its stacks (those of
+ * whoever waits for the whole test show only this process, which waits).  PART_LIMIT_S: less than the limits of the whole test (900 s, 1200 s), some times what the longest part takes */
+#define PART_LIMIT_S 400
+extern char **environ;
+static void part_stacks(pid_t pid) {
+    char sh[1024];
+    snprintf(sh, sizeof(sh),
+             "w() { echo $1; for c in $(pgrep -P $1); do w $c; done; }; l=$(w %d); for p in $l; do echo \"  -- process $p: $(ps -ww -o command= -p $p)\"; "
+             "command -v procstat > /dev/null 2>&1 && procstat -kk $p; "
+             "if command -v lldb > /dev/null 2>&1; then lldb -p $p --batch -o 'thread backtrace all' -o detach 2>&1 | head -300; "
+             "elif command -v gdb > /dev/null 2>&1; then gdb -p $p -batch -ex 'thread apply all bt' 2>&1 | head -300; fi; done; kill -KILL $l", (int)pid);
+    (void)!system(sh);
+}
 static int run_part(const char *cmd) {
-    const int rc = system(cmd);
-    if (rc == -1) printf("  [FAIL] %s: system() failed\n", cmd);
+    const char *const env = getenv("KARIDNS_TEST_PART_LIMIT_S");
+    const int64_t limit = env && atoi(env) > 0 ? atoi(env) : PART_LIMIT_S, end = pace_real() + limit * 1000000000LL;
+    char line[2048];
+    snprintf(line, sizeof(line), "exec %s", cmd);                         /* (the pid is the part's, not a shell's) */
+    char *const av[] = { (char *)"sh", (char *)"-c", line, NULL };
+    pid_t pid;
+    int rc = 0;
+    fflush(stdout);
+    if (posix_spawn(&pid, "/bin/sh", NULL, NULL, av, environ) != 0) {
+        printf("  [FAIL] %s: it cannot be started\n", cmd);
+        return -1;
+    }
+    for (;;) {
+        const pid_t w = waitpid(pid, &rc, WNOHANG);
+        if (w == pid) break;
+        if (w < 0 && errno != EINTR) {
+            rc = -1;
+            break;
+        }
+        if (pace_real() > end) {
+            printf("  [FAIL] %s: it has not ended after %d s; the stacks of the part (process %d) and of what it started:\n", cmd, (int)limit, (int)pid);
+            fflush(stdout);
+            part_stacks(pid);
+            while (waitpid(pid, &rc, 0) < 0 && errno == EINTR) {}
+            return -1;
+        }
+        (void)poll(NULL, 0, 20);
+    }
+    if (rc == -1) printf("  [FAIL] %s: waitpid() failed\n", cmd);
     else if (WIFSIGNALED(rc)) printf("  [FAIL] %s: killed by signal %d\n", cmd, WTERMSIG(rc));
     else if (WIFEXITED(rc) && WEXITSTATUS(rc) != 0) printf("  [FAIL] %s: exit status %d\n", cmd, WEXITSTATUS(rc));
     return rc;
@@ -15641,6 +15698,7 @@ static void klater_cases(void) {
         (void)klater_due(t0 + 1000000, wn[0]);
         notify_ring_empty();
         while (nt_take(last, 8) > 0) {}
+        g_nt_nr = 0;
         const time_t r0 = time(NULL) + 100000;                           /* (a second of its own for notify-rate: 20, the default) */
         rcu_aux_read_lock();
         for (int i = 0; i < N; i++) {
@@ -15655,13 +15713,13 @@ static void klater_cases(void) {
         for (int i = 0; i < N; i++) marks += notify_tick(wn[i]);
         CHECK_MSG(sent <= 21 && marks == 0 && dbreg_notify_backlog() > 0, "notify-rate 20: %d NOTIFYs at once, %d marks left, %u wait in the table", sent, marks, dbreg_notify_backlog());
         for (int i = 0; i < N; i++) CHECK_MSG(evict_zone(wn[i]), "%s stays in memory while notify-rate holds its NOTIFY back", wn[i]);
-        for (int s1 = 0; s1 < 200 && sent < N; s1++) {                   /* (each second; the answers do not come: the table of pending NOTIFYs has room for all of these) */
+        for (int s1 = 0; s1 < 200 && __builtin_popcountll(g_nt_nr) < N; s1++) {                   /* (each second; the answers do not come: the table of pending NOTIFYs has room for all of these) */
             notify_retransmit_due(time(NULL));
             control_zone_notify_queue(time(NULL));
             sent += nt_take(last, 8);
             usleep(50000);
         }
-        CHECK_MSG(sent == N && dbreg_notify_backlog() == 0, "%d of %d zones notified, %u wait still", sent, N, dbreg_notify_backlog());
+        CHECK_MSG(__builtin_popcountll(g_nt_nr) == N && dbreg_notify_backlog() == 0, "%d of %d zones notified (%d NOTIFYs), %u wait still", __builtin_popcountll(g_nt_nr), N, sent, dbreg_notify_backlog());
         for (int i = 0; i < N; i++) CHECK(!in_memory(wn[i]));
         for (int i = 0; i < N; i++) kc_change(wn[i], ws[i], KDB_CH_DELETE, 0, 0, false);
         while (nt_take(last, 8) > 0) {}
