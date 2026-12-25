@@ -1,0 +1,64 @@
+# karidns-rules.yml - Prometheus alert rules for the counters that karidns-textfile.sh writes (docs/monitoring.md).
+# The job that scrapes node_exporter on the DNS hosts is called "karidns" here.
+groups:
+  - name: karidns
+    rules:
+      - alert: KaridnsDown
+        # (also a host that has never written karidns_up, and no host in the job at all)
+        expr: karidns_up == 0 or up{job="karidns"} == 0 or up{job="karidns"} unless on (instance) karidns_up or absent(up{job="karidns"})
+        for: 2m
+        labels: { severity: now }
+        annotations: { summary: "karidns on {{ $labels.instance }} does not answer karictl, the host cannot be scraped, or karidns_up is missing" }
+      - alert: KaridnsTextfileStale
+        expr: time() - node_textfile_mtime_seconds{file=~".*karidns[.]prom"} > 300
+        for: 1m
+        labels: { severity: today }
+        annotations: { summary: "the counters of {{ $labels.instance }} are old: the cron job of karidns-textfile.sh does not run" }
+      - alert: KaridnsSecondaryExpired
+        expr: sum by (instance) (karidns_secondaries_expired) > 0
+        labels: { severity: now }
+        annotations: { summary: "{{ $value }} secondary zone(s) past SOA EXPIRE on {{ $labels.instance }} (zone.expired)" }
+      - alert: KaridnsTransferFailures
+        expr: increase(karidns_transfer_failures_total[1h]) > 3
+        labels: { severity: today }
+        annotations: { summary: "zone refreshes keep failing on {{ $labels.instance }} (xfr.failed)" }
+      - alert: KaridnsReloadFailed
+        expr: increase(karidns_reload_failures_total[15m]) > 0
+        labels: { severity: today }
+        annotations: { summary: "a reload failed or left zones unloaded on {{ $labels.instance }} (conf.reload.failed, zone.load.*)" }
+      - alert: KaridnsTlsDown
+        expr: karidns_tls_up == 0
+        for: 2m
+        labels: { severity: today }
+        annotations: { summary: "karidns-tls does not run on {{ $labels.instance }} (tls.proxy.*)" }
+      - alert: KaridnsTlsListener
+        expr: karidns_tls_listeners_without_certificate + karidns_tls_listeners_closed > 0
+        for: 1m
+        labels: { severity: now }
+        annotations: { summary: "a DNS over TLS listener of {{ $labels.instance }} has no certificate or is closed (tls.cert.none, tls.listener.closed)" }
+      - alert: KaridnsSerialDiffers
+        expr: max by (zone, view) (karidns_zone_serial{job="karidns"}) != min by (zone, view) (karidns_zone_serial{job="karidns"})
+        for: 15m
+        labels: { severity: today }
+        annotations: { summary: "the servers have different serials of {{ $labels.zone }} for 15 minutes" }
+      - alert: KaridnsServfail
+        expr: >
+          sum by (instance) (rate(karidns_responses_total{rcode="SERVFAIL"}[5m]))
+          > 0.05 * sum by (instance) (rate(karidns_responses_total[5m]))
+          and sum by (instance) (rate(karidns_responses_total[5m])) > 1
+        for: 5m
+        labels: { severity: now }
+        annotations: { summary: "more than 5% of the answers of {{ $labels.instance }} are SERVFAIL" }
+      - alert: KaridnsQueriesLost
+        expr: increase(karidns_ipc_events_total{event="dropped.total"}[5m]) > 100
+        labels: { severity: today }
+        annotations: { summary: "{{ $labels.instance }} loses queries or replies inside the server (karictl ipcstats)" }
+      - alert: KaridnsLimitPassed
+        expr: karidns_alerts_active > 0
+        labels: { severity: today }
+        annotations: { summary: "a limit of an alerts block is passed on {{ $labels.instance }} (alert.raised)" }
+      - alert: KaridnsStoreFillBlocked
+        expr: karidns_store_fill_blocked == 1
+        for: 5m
+        labels: { severity: today }
+        annotations: { summary: "the first fill of the zone store cannot be written on {{ $labels.instance }} (store.full, store.write)" }

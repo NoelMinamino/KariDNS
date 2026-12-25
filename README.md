@@ -94,7 +94,7 @@ KariDNS natively parses, validates, and serializes the following standard and ex
 ## Included Tools
 
 ### 1. `karidns`
-The main authoritative DNS server daemon. For detailed architecture and configuration options, see the **[karidns(8) Manual](docs/karidns.md)**. The error codes of its log, with causes and what to do: **[docs/errors.md](docs/errors.md)**.
+The main authoritative DNS server daemon. For detailed architecture and configuration options, see the **[karidns(8) Manual](docs/karidns.md)**. The error codes of its log, with causes and what to do: **[docs/errors.md](docs/errors.md)**. How an operator is told that something is wrong (probes, syslogd, Prometheus, Fluent Bit): **[docs/monitoring.md](docs/monitoring.md)**.
 
 ### 2. `karictl`
 An authenticated management tool (RNDC-style) that communicates with the server over a UNIX domain socket using an HMAC challenge-response (HMAC-SHA256 by default). Besides the commands below it provides `reconfig`, `zonestatus`, `observatory` (per-zone statistics), `stats` and `ipcstats` (counters), `dbstatus` (database zones), `store` (the zone store: state, `compact`, `checkpoint`, `scrub`), `rollback`, `trace` / `notrace` and `tsig-keygen`. For command reference and configuration details, see the **[karictl(8) Manual](docs/karictl.md)**.

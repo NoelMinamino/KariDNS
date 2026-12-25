@@ -5,6 +5,13 @@
 #   MODE       the mode with the default BINMODE (0555); "tree" is every file under the directory SOURCE of the repository, mode 0444
 #   PATH       ${PREFIX}, ${SYSCONFDIR} and ${LIBEXECDIR} are the directories of ./configure; a man page is PATH or PATH.gz (MANCOMPRESS)
 #   SOURCE     the file of the tree it is a copy of (default: the name of PATH at the top of the tree; man/NAME for a page)
+server 0555 ${PREFIX}/share/karidns/monitoring/karidns-probe.sh contrib/monitoring/karidns-probe.sh
+server 0555 ${PREFIX}/share/karidns/monitoring/karidns-alert.sh contrib/monitoring/karidns-alert.sh
+server 0555 ${PREFIX}/share/karidns/monitoring/karidns-textfile.sh contrib/monitoring/karidns-textfile.sh
+server 0444 ${PREFIX}/share/karidns/monitoring/karidns-syslog.conf contrib/monitoring/karidns-syslog.conf
+server 0444 ${PREFIX}/share/karidns/monitoring/karidns-rules.yml contrib/monitoring/karidns-rules.yml
+server 0444 ${PREFIX}/share/karidns/monitoring/fluent-bit.conf contrib/monitoring/fluent-bit.conf
+server 0444 ${PREFIX}/share/karidns/monitoring/fluent-bit-parsers.conf contrib/monitoring/fluent-bit-parsers.conf
 server 0555 ${PREFIX}/sbin/karidns
 server 0555 ${LIBEXECDIR}/karidns-tls
 server 0555 ${PREFIX}/bin/karictl
@@ -76,6 +83,7 @@ docs-server 0444 ${PREFIX}/share/doc/karidns/karidns.md docs/karidns.md
 docs-server 0444 ${PREFIX}/share/doc/karidns/karictl.md docs/karictl.md
 docs-server 0444 ${PREFIX}/share/doc/karidns/karicheck.md docs/karicheck.md
 docs-server 0444 ${PREFIX}/share/doc/karidns/errors.md docs/errors.md
+docs-server 0444 ${PREFIX}/share/doc/karidns/monitoring.md docs/monitoring.md
 docs-server 0444 ${PREFIX}/share/doc/karidns/karidns-signzone.md docs/karidns-signzone.md
 docs-server 0444 ${PREFIX}/share/doc/karidns/karidns-tapstat.md docs/karidns-tapstat.md
 docs-dag 0444 ${PREFIX}/share/doc/karidns/dag.md docs/dag.md
