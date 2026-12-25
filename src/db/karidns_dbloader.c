@@ -732,11 +732,12 @@ struct fbatch {
 #define FQ_AGING_MS 200
 static int64_t g_fq_aging_ms = FQ_AGING_MS;
 /* 0.8: queries that never stop must not hold the background class back for ever: the versions of changed zones come with it, and until then the old ones are served.  Queries first is the rule still: while they wait,
- * a read of the background goes before them only when at least one of theirs was read since the last one, and when that one has been over for FQ_BG_SHARE_MS and for FQ_BG_SHARE_REST times as long as it took: a
- * quarter of a worker's time at the most.  One such read at a time, of FETCH_BATCH_MAX zones at the most.
- * Such a turn makes the queries that came during it wait for one read more, three in all.  With reads of more than FQ_BG_SLOW_MS that is longer than a query waits by default (park-timeout, 800 ms), and queries are lost by
- * each turn: then the rest is FQ_BG_SLOW_REST times the read, a minute at the most: the background does not stand still, and about one query in a hundred pays for it.  (A worker with no query to read for reads the
- * background as ever.) */
+ * a read of the background goes before them only when at least one of theirs was read since the last one, and when that one has been over for FQ_BG_SHARE_MS and for FQ_BG_SHARE_REST times as long as it took.
+ * One such read at a time, of FETCH_BATCH_MAX zones at the most.
+ * Such a turn makes the queries that came during it wait for one read more, three in all, and it takes from the queries what they may need: with fetch-concurrency 16 (the default with one worker) a worker reads for 16 of
+ * them at a time, and one that reads for 13 each time has not a quarter of its time to give (reads of 100 ms, 130 queries a second: a third of them and more were lost, the queue only grew).  So the rest is FQ_BG_SLOW_REST times
+ * the read, a minute at the most, while more queries wait than one read of each worker takes (fq_crowded(): the Backend says with each request how many it has), and when the last read of the background or one of the queries
+ * since then took more than FQ_BG_SLOW_MS (that one counts then: the next may be as long), where three are longer than a query waits by default (park-timeout, 800 ms): the background does not stand still, and about one query in a hundred pays for it.  (A worker with no query to read for reads the background as ever.) */
 #define FQ_BG_SHARE_MS 200
 #define FQ_BG_SHARE_REST 3
 #define FQ_BG_SLOW_MS 250
@@ -866,6 +867,7 @@ struct lio {
     size_t fq_bg_active;                     /* 0.7: workers reading requests of the fill now (at most fq_bg_limit(): the others are the queries') */
     int64_t fq_bg_end, fq_bg_took;           /* 0.8: when the last read of the fill was over, and how long it took (FQ_BG_SHARE_MS) */
     bool fq_fg_since;                        /* ... and whether a request of the queries was read since */
+    int64_t fq_fg_took;                      /* ... and how long the longest of them took */
     uint32_t fq_fgp;                         /* 0.7 plan A: the foreground pressure the Backend sent last (FETCH_REQ tag 9, <= KDB_FGP_MAX) ... */
     int64_t fq_fgp_at;                       /* ... and when (CLOCK_MONOTONIC ms, 0 = never): fq_bg_cap() */
     _Atomic bool wstop;
@@ -8363,11 +8365,13 @@ static size_t fq_pick(const freq_t *fq, size_t n, int64_t now, int64_t aging) {
     const size_t fg = fq_pick_fg(fq, n, now, aging);
     return fg < n ? fg : 0;                                  /* (only the fill is queued: the oldest of it) */
 }
-/* the request of the fill whose share is due (FQ_BG_SHARE_MS): the oldest of them; n: none.  end, took: the last read of the fill; fg_since: a request of the queries was read after it */
-static size_t fq_pick_share(const freq_t *fq, size_t n, int64_t now, int64_t end, int64_t took, bool fg_since) {
+/* do more queries wait at the Backend and here than the workers take in one read each?  p, age_ms: as for fq_bg_cap() */
+static bool fq_crowded(size_t workers, uint32_t p, int64_t age_ms) { return age_ms >= 0 && age_ms < KDB_FGP_STALE_MS && p > FETCH_BATCH_MAX * (workers ? workers : 1); }
+/* the request of the fill whose share is due (FQ_BG_SHARE_MS): the oldest of them; n: none.  end: of the last read of the fill; took: how long it was, or a longer one of the queries since; fg_since: a request of the queries was read after it; crowded: fq_crowded() */
+static size_t fq_pick_share(const freq_t *fq, size_t n, int64_t now, int64_t end, int64_t took, bool fg_since, bool crowded) {
     if (!fg_since) return n;
     int64_t rest = took * FQ_BG_SHARE_REST;
-    if (took > FQ_BG_SLOW_MS) rest = took * FQ_BG_SLOW_REST < FQ_BG_SLOW_REST_MAX_MS ? took * FQ_BG_SLOW_REST : FQ_BG_SLOW_REST_MAX_MS;
+    if (crowded || took > FQ_BG_SLOW_MS) rest = took * FQ_BG_SLOW_REST < FQ_BG_SLOW_REST_MAX_MS ? took * FQ_BG_SLOW_REST : FQ_BG_SLOW_REST_MAX_MS;
     if (rest < g_fq_bg_share_ms) rest = g_fq_bg_share_ms;
     if (now - end < rest) return n;
     for (size_t i = 0; i < n; i++)
@@ -8380,6 +8384,12 @@ static void fq_bg_over(struct lio *io, int64_t began) {
     io->fq_bg_end = dns_mono_ms();
     io->fq_bg_took = io->fq_bg_end - began;
     io->fq_fg_since = false;
+    io->fq_fg_took = 0;
+}
+/* a read of the queries is over (fq_lock held) */
+static void fq_fg_over(struct lio *io, int64_t began) {
+    const int64_t took = dns_mono_ms() - began;
+    if (took > io->fq_fg_took) io->fq_fg_took = took;
 }
 /* the most urgent among the requests that are not of the fill (priority < KDB_FETCH_PRIO_BACKGROUND): the first of them in arrival order when it has waited `aging` ms, else the lowest
  * priority, the oldest first; n when there is none */
@@ -8532,8 +8542,9 @@ static void *fetch_worker(void *arg) {
         }
         const int64_t tnow = dns_mono_ms();
         const bool fill_ok = io->fq_bg_active < fq_bg_limit(io->fq_allowed);
+        const int64_t fgp_age = io->fq_fgp_at ? tnow - io->fq_fgp_at : -1;
         size_t best = fill_ok ? fq_pick(io->fq, io->nfq, tnow, g_fq_aging_ms) : fq_pick_fg(io->fq, io->nfq, tnow, g_fq_aging_ms);
-        const size_t due = io->fq_bg_active == 0 && io->fq[best].prio < KDB_FETCH_PRIO_BACKGROUND ? fq_pick_share(io->fq, io->nfq, tnow, io->fq_bg_end, io->fq_bg_took, io->fq_fg_since) : io->nfq;
+        const size_t due = io->fq_bg_active == 0 && io->fq[best].prio < KDB_FETCH_PRIO_BACKGROUND ? fq_pick_share(io->fq, io->nfq, tnow, io->fq_bg_end, io->fq_bg_took > io->fq_fg_took ? io->fq_bg_took : io->fq_fg_took, io->fq_fg_since, fq_crowded(io->fq_allowed, io->fq_fgp, fgp_age)) : io->nfq;
         const bool share = due < io->nfq;
         if (share) best = due;
         freq_t r = io->fq[best];                                  /* (fq_takeable(): there is one) */
@@ -8543,7 +8554,7 @@ static void *fetch_worker(void *arg) {
         const bool bg = r.prio >= KDB_FETCH_PRIO_BACKGROUND;      /* (this worker reads the fill: one place of fq_bg_active until the read is over) */
         if (bg) io->fq_bg_active++;
         else io->fq_fg_since = true;
-        if (fb) fetch_take(io, fb, &r, queued, share ? FETCH_BATCH_MAX : bg ? fq_bg_cap(io->fq_allowed, io->fq_fgp, io->fq_fgp_at ? tnow - io->fq_fgp_at : -1) : fq_fg_cap(io));
+        if (fb) fetch_take(io, fb, &r, queued, share ? FETCH_BATCH_MAX : bg ? fq_bg_cap(io->fq_allowed, io->fq_fgp, fgp_age) : fq_fg_cap(io));
         pthread_mutex_lock(&g_fcfg_lock);                         /* (before fq_lock is given back: the request is read with the CONFIG that stands before it in the stream, fetch_take_cfg()) */
         if (g_fcfg_seq != seen) {
             cfg_free(&lc);
@@ -8576,12 +8587,14 @@ static void *fetch_worker(void *arg) {
         }
 #endif
         const int frc = fb && fb->n >= 2 ? fetch_batch(&x, &lc, fb) : fetch_one(&x, &lc, &r);
+        pthread_mutex_lock(&io->fq_lock);
         if (bg) {
-            pthread_mutex_lock(&io->fq_lock);
             fq_bg_over(io, tnow);
             pthread_cond_broadcast(&io->fq_cond);                 /* (a worker that waited because the fill had its workers may take it now) */
-            pthread_mutex_unlock(&io->fq_lock);
+        } else {
+            fq_fg_over(io, tnow);
         }
+        pthread_mutex_unlock(&io->fq_lock);
         if (frc != 0) {
             atomic_store(&g_fetch_died, true);                    /* (the stream or the memory is gone: this process does not serve the fetch stream again) */
             fetch_workers_stop(io);

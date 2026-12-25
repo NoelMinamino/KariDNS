@@ -6912,15 +6912,32 @@ static void test_fetch_pick(void) {
     /* 0.8: the share of the fill: its oldest request, when it has waited 200 ms, the last read of the fill has been over for 200 ms and for three times as long as it took, and a query was read since */
     {
         const int64_t t0 = q[0].at;
-        CHECK_MSG(fq_pick_share(q, 4, t0 + 199, 0, 0, true) == 4 && fq_pick_share(q, 4, t0 + 200, 0, 0, true) == 0, "the share of the fill: %zu %zu", fq_pick_share(q, 4, t0 + 199, 0, 0, true),
-                  fq_pick_share(q, 4, t0 + 200, 0, 0, true));
-        CHECK(fq_pick_share(q, 4, t0 + 500, t0 + 301, 10, true) == 4 && fq_pick_share(q, 4, t0 + 501, t0 + 301, 10, true) == 0);
-        CHECK_MSG(fq_pick_share(q, 4, t0 + 1299, t0 + 1000, 100, true) == 4 && fq_pick_share(q, 4, t0 + 1300, t0 + 1000, 100, true) == 0, "a read of 100 ms: the next one 300 ms after its end");
-        CHECK_MSG(fq_pick_share(q, 4, t0 + 1749, t0 + 1000, 250, true) == 4 && fq_pick_share(q, 4, t0 + 1750, t0 + 1000, 250, true) == 0, "a read of 250 ms: 750 ms after");
-        CHECK_MSG(fq_pick_share(q, 4, t0 + 30999, t0 + 1000, 300, true) == 4 && fq_pick_share(q, 4, t0 + 31000, t0 + 1000, 300, true) == 0, "a read of 300 ms: 30 s after");
-        CHECK_MSG(fq_pick_share(q, 4, t0 + 60999, t0 + 1000, 5000, true) == 4 && fq_pick_share(q, 4, t0 + 61000, t0 + 1000, 5000, true) == 0, "a read of 5 s: a minute after");
-        CHECK_MSG(fq_pick_share(q, 4, t0 + 99999, t0, 1, false) == 4, "no query was read since the last read of the fill: it goes first");
-        CHECK(fq_pick_share(q + 1, 1, 99999999, 0, 0, true) == 1 && fq_pick_share(q, 0, 99999999, 0, 0, true) == 0);
+        CHECK_MSG(fq_pick_share(q, 4, t0 + 199, 0, 0, true, false) == 4 && fq_pick_share(q, 4, t0 + 200, 0, 0, true, false) == 0, "the share of the fill: %zu %zu", fq_pick_share(q, 4, t0 + 199, 0, 0, true, false),
+                  fq_pick_share(q, 4, t0 + 200, 0, 0, true, false));
+        CHECK(fq_pick_share(q, 4, t0 + 500, t0 + 301, 10, true, false) == 4 && fq_pick_share(q, 4, t0 + 501, t0 + 301, 10, true, false) == 0);
+        CHECK_MSG(fq_pick_share(q, 4, t0 + 1299, t0 + 1000, 100, true, false) == 4 && fq_pick_share(q, 4, t0 + 1300, t0 + 1000, 100, true, false) == 0, "a read of 100 ms: the next one 300 ms after its end");
+        CHECK_MSG(fq_pick_share(q, 4, t0 + 1749, t0 + 1000, 250, true, false) == 4 && fq_pick_share(q, 4, t0 + 1750, t0 + 1000, 250, true, false) == 0, "a read of 250 ms: 750 ms after");
+        CHECK_MSG(fq_pick_share(q, 4, t0 + 30999, t0 + 1000, 300, true, false) == 4 && fq_pick_share(q, 4, t0 + 31000, t0 + 1000, 300, true, false) == 0, "a read of 300 ms: 30 s after");
+        CHECK_MSG(fq_pick_share(q, 4, t0 + 60999, t0 + 1000, 5000, true, false) == 4 && fq_pick_share(q, 4, t0 + 61000, t0 + 1000, 5000, true, false) == 0, "a read of 5 s: a minute after");
+        CHECK_MSG(fq_pick_share(q, 4, t0 + 99999, t0, 1, false, false) == 4, "no query was read since the last read of the fill: it goes first");
+        /* more queries wait than one read of each worker takes (the database has no time to spare): 100 times the read, however short it was */
+        CHECK_MSG(fq_pick_share(q, 4, t0 + 10999, t0 + 1000, 100, true, true) == 4 && fq_pick_share(q, 4, t0 + 11000, t0 + 1000, 100, true, true) == 0, "a read of 100 ms and a crowd of queries: 10 s after");
+        CHECK_MSG(fq_pick_share(q, 4, t0 + 1199, t0 + 1000, 1, true, true) == 4 && fq_pick_share(q, 4, t0 + 1200, t0 + 1000, 1, true, true) == 0, "a read of 1 ms and a crowd of queries: 200 ms after");
+        CHECK(!fq_crowded(1, 16, 0) && fq_crowded(1, 17, 0) && fq_crowded(0, 17, KDB_FGP_STALE_MS - 1) && !fq_crowded(1, 17, KDB_FGP_STALE_MS) && !fq_crowded(1, 17, -1) && !fq_crowded(2, 32, 0) && fq_crowded(2, 33, 0));
+        {                                                                /* the longest read of the queries since the last one of the fill */
+            struct lio *io3 = calloc(1, sizeof(*io3));
+            CHECK(io3 != NULL);
+            if (io3) {
+                fq_fg_over(io3, dns_mono_ms() - 400);
+                fq_fg_over(io3, dns_mono_ms() - 20);
+                CHECK(io3->fq_fg_took >= 400 && io3->fq_fg_took < 10000);
+                io3->fq_bg_active = 1;
+                fq_bg_over(io3, dns_mono_ms() - 30);
+                CHECK(io3->fq_fg_took == 0 && io3->fq_bg_took >= 30 && io3->fq_bg_active == 0);
+            }
+            free(io3);
+        }
+        CHECK(fq_pick_share(q + 1, 1, 99999999, 0, 0, true, false) == 1 && fq_pick_share(q, 0, 99999999, 0, 0, true, false) == 0);
     }
     CHECK(fq_pick_fg(q, 4, 1100, 200) == 2 && fq_pick_fg(q, 1, 1100, 200) == 1 && fq_pick_fg(q, 2, 1300, 200) == 1);
     {

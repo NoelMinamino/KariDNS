@@ -4,6 +4,7 @@
 # The loader gives the background reads (the first fill, the versions of changed zones) a share, so that queries that never stop do not hold them back for ever.  With reads that take longer than the pause between two
 # such reads, the background took every turn of the one worker and 62 of 600 queries were answered.  Checked, loader-threads 1 (the default), an empty store, 40 queries a second for all zones, for reads of 50, 200 and 350 ms:
 #   - the queries are answered (park-timeout 800, the default)
+#   - 130 queries a second with reads of 100 ms: the one worker reads for 16 queries at a time (fetch-concurrency 16), 160 a second, and has not a quarter of its time to give away; the fill still goes on, slowly
 #   - the fill goes on meanwhile: more zones are stored than the queries asked for (not for 350 ms: queries would be lost by it, and the fill has a turn every 35 s only)
 # DB_BACKEND=postgresql (run_db_slow_fill_pg_test.sh): the same with PostgreSQL.
 # Needs root (the loader runs as another user) and karidns-dbloader-evict.
@@ -116,7 +117,7 @@ while (time < $end + 5 && (time < $end || %open)) {
 }
 printf "sent=%d ok=%d other=%d none=%d\n", $sent, $ok, $bad, scalar keys %open;
 EOT
-W=$(perl -e 'srand(5); print join(" ", map { "w" . int(rand($ARGV[0])) . ".test" } 1 .. 2000)' $NZ)
+W=$(perl -e 'srand(5); print join(" ", map { "w" . int(rand($ARGV[0])) . ".test" } 1 .. 6000)' $NZ)
 stat() { sed -n "s/.*$1=\([0-9]*\).*/\1/p" "$2"; }
 start_server() {
     stop_pid "$SRV"; SRV=""; : > "$T/p.log"
@@ -127,21 +128,26 @@ alive() { kill -0 "$SRV" 2>/dev/null && ! grep -qE "ERROR: AddressSanitizer|runt
 
 
 stored() { $KCTL store -k 2>/dev/null | sed -n 's/^store\.zones\.stored=//p'; }
-for delay in ${SLOWFILL_DELAYS:-50 200 350}; do
-    echo "== a read takes $delay ms ($BACKEND), loader-threads ${THREADS:-1}"
+SECS=${SLOWFILL_SECS:-15}
+# DELAY:GAP: a read takes DELAY ms, a query every GAP ms
+for dg in ${SLOWFILL_DELAYS:-50:25 200:25 350:25 100:7.7}; do
+    delay=${dg%:*}; gap=${dg#*:}
+    echo "== a read takes $delay ms, a query every $gap ms ($BACKEND), loader-threads ${THREADS:-1}"
     printf '#!/bin/sh\nKARIDNS_TEST_FETCH_DELAY_MS=%s; export KARIDNS_TEST_FETCH_DELAY_MS\nexec %s "$@"\n' "$delay" "$T/karidns-dbloader.real" > "$T/karidns-dbloader"; chmod 755 "$T/karidns-dbloader"
     stop_pid "$SRV"; SRV=""; rm -rf "$T/store"; conf "store \"$T/store\"; store-hot-list no;" "database none;" 5
     start_server || { fail "the server did not start"; tail -20 "$T/p.log"; exit 1; }
     i=0; while kari_poll i 200 40 && [ "$($KCTL store -k 2>/dev/null | sed -n 's/^store\.zones\.known=//p')" = "" ]; do sleep 0.1; i=$((i + 1)); done
     i=0; while kari_poll i 300 60 && ! $KCTL store -k 2>/dev/null | awk -F= -v n=$NZ '/^store\.zones\.(known|stored)=/ { t += $2 } END { exit !(t >= n) }'; do sleep 0.1; i=$((i + 1)); done
     s0=$(stored)
-    perl "$T/ask.pl" 127.0.0.1 $PORT 15 25 $W > "$T/ask.out"
+    perl "$T/ask.pl" 127.0.0.1 $PORT $SECS $gap $W > "$T/ask.out"
     s1=$(stored); N=$(stat sent "$T/ask.out"); OK=$(stat ok "$T/ask.out")
     [ "${s0:-$NZ}" -lt $((NZ / 2)) ] || fail "the fill was nearly over before the queries came ($s0 of $NZ stored): the test says nothing"
     [ "${N:-0}" -gt 300 ] && [ "$OK" -ge $((N * 90 / 100)) ] && pass "the queries are answered during the fill: $(cat "$T/ask.out")" || fail "the queries during the fill: $(cat "$T/ask.out")"
     # (each query asks for one zone at the most)
-    [ $delay -gt 250 ] ||
+    if [ $gap != 25 ]; then [ $((s1 - s0)) -gt 0 ] && pass "the fill goes on: $((s1 - s0)) zones stored in the time of $N queries" || fail "the fill stands still"
+    else [ $delay -gt 250 ] ||
     [ $((s1 - s0)) -gt $((N + 30)) ] && pass "the fill goes on while they come: $((s1 - s0)) zones stored in the time of $N queries" || fail "the fill stands still while queries come: $((s1 - s0)) zones stored in the time of $N queries"
+    fi
     alive
 done
 echo "run_db_slow_fill_test ($BACKEND): $PASS passed, $FAILS failed"

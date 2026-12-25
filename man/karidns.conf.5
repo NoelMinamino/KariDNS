@@ -6172,19 +6172,21 @@ least one, at most 32): the fill makes no new request above it then, so a flood
 of queries does not stop the fill, and the loader reads a small batch of it (up
 to 16 zones) every 200 ms even when requests of queries never stop - at least
 one of theirs is read between two such batches, and after a batch the loader
-leaves the fill aside for three times as long as it took, so that the fill gets
-a quarter of the time at most; when a read takes more than 250 ms, 100 times as
-long (a minute at most), because the queries that wait for one read more would
-then wait longer than \fBpark\-timeout\fR (the zones the queries ask for then
-come out of the fill's sequential reads, which are much cheaper than reading a
-zone by name) and the fill does not stop the queries. \fBWhat bounds the load of
-the database during a fill is \fBloader\-threads\fB\fR: the loader's workers
-read (each one statement at a time); the requests in flight only wait in the
-loader's queue (1280 requests; more are answered "busy"). The loader takes every
-request of a query (or of the warm-up) before one of the fill, however long that
-one waited (a query whose zone is on its way as a body of the fill does not wait
-for it: the Backend asks for the zone itself, and the second body is dropped as
-unchanged); a flood of queries can stall the fill, which is counted
+leaves the fill aside for three times as long as it took; 100 times as long (a
+minute at most) while more queries wait than the workers of the loader read at
+once (16 for each: the database has no time to spare then, and the queries would
+lose it), or when one of the last reads took more than 250 ms, because the
+queries that wait for one read more would then wait longer than
+\fBpark\-timeout\fR (the zones the queries ask for then come out of the fill's
+sequential reads, which are much cheaper than reading a zone by name) and the
+fill does not stop the queries. \fBWhat bounds the load of the database during a
+fill is \fBloader\-threads\fB\fR: the loader's workers read (each one statement
+at a time); the requests in flight only wait in the loader's queue (1280
+requests; more are answered "busy"). The loader takes every request of a query
+(or of the warm-up) before one of the fill, however long that one waited (a
+query whose zone is on its way as a body of the fill does not wait for it: the
+Backend asks for the zone itself, and the second body is dropped as unchanged);
+a flood of queries can stall the fill, which is counted
 (\fBstore.ingest.fill_stalled_windows\fR) and said once a minute (\fB[DB] the
 fill of the store made no progress in the last 60 s ...\fR, WARNING), and the
 fill goes on by itself when the queries leave the loader room (a NOTICE says
