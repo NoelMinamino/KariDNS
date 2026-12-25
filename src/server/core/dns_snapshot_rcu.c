@@ -5584,8 +5584,8 @@ int dbreg_commit_store_only(const char *view, const char *name, const zone_image
         dbreg_view_t *rv = dbreg_view_get(view, false);
         dbreg_zone_t *z = rv ? dbreg_find(rv, name, zdir_name_hash(name)) : NULL;
         const bool resident = z && zdir_entry(z) != NULL;
-        /* (attached or fetched from the older record while the image was written.  The serial does not tell: the data or the settings of a zone can change without it) */
-        old = resident && (zdir_serial(z) != serial || !z->digest || memcmp(z->digest, digest, 32) != 0 || store_entry_settings(zdir_entry(z)) != shared);
+        /* (attached or fetched from the older record while the image was written.  The serial does not tell: the data or the settings of a zone can change without it; the digest has both, image_digest() of dns_pdns_reader.c) */
+        old = resident && (zdir_serial(z) != serial || !z->digest || memcmp(z->digest, digest, 32) != 0);
         member = !resident && dbreg_catalog_member_locked(view, name);
         if (zid != ZREF_NOZID) rec_told_drop_locked(zid);
         /* the NOTIFY is due whatever a query did meanwhile: the record has the new version from here on, and the commit of an entry would find no change any more */

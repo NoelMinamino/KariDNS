@@ -4274,6 +4274,10 @@ static void hot_order_hook(uint32_t zid) {
 }
 
 extern void (*db_ingest_test_fetch_req_hook)(const char *zone);
+static void *hot_start_late(void *a) {
+    db_store_hot_start();
+    return a;
+}
 /* the list ends: it is waited for as long as it goes on (a loaded machine takes its time for 1500 zones) */
 static void hot_wait_end(void) {
     db_store_counters_t c;
@@ -4455,7 +4459,16 @@ static int run_hot(const char *dir, int phase) {
         atomic_store(&db_store_test_hot_pending, false);
         atomic_store(&db_store_test_hot_stuck, false);
         db_store_test_hot_hook = NULL;
+        /* a stop that comes while the server starts: the control thread stops the store, the main thread starts the list (a race for ThreadSanitizer before 0.8: the stop freed the list, and joined what it saw) */
+        pthread_t late;
+        const bool l_on = pthread_create(&late, NULL, hot_start_late, NULL) == 0;
+        CHECK(l_on);
         db_store_stop();
+        if (l_on) pthread_join(late, NULL);
+        db_store_hot_start();                                                /* (after the stop: nothing is started) */
+        const uint64_t hstate = c.hot_state;
+        db_store_counters(&c);
+        CHECK(c.hot_state == hstate);
         free(want);
         printf("%d checks, %d failed\n", g_checks, g_failed);
         return g_failed ? 1 : 0;
@@ -15698,6 +15711,40 @@ static void kwin_cases(void) {
             atomic_store(&g_kwin_at, -1);
             kc_change(zn, s, KDB_CH_DELETE, 0, 0, false);
         }
+    /* the settings change and the serial does not, while a NOTIFY of the zone waits: it is sent as before, or not at all when nothing is sent for the zone any more (`notify explicit` and no also-notify list) */
+    for (int off = 0; off < 2; off++) {
+        snprintf(zn, sizeof(zn), "nwn%d.test.", off);
+        atomic_store(&g_kwin_at, -1);
+        const int64_t s = kc_new(zn, 4);
+        const time_t t0 = time(NULL);
+        (void)klater_due(t0 + 1000000, zn);
+        CHECK(attach_mem(zn, 10000));
+        klater_mark(zn, t0 + 5000);
+        CHECK(evict_zone(zn));
+        server_config_t *const cfg = acquire_config_snapshot();
+        CHECK(cfg != NULL);
+        const int mode0 = cfg ? (int)cfg->notify_mode : 0;
+        if (cfg && off) cfg->notify_mode = NOTIFY_MODE_EXPLICIT;
+        kc_pri(zn, s, 2);
+        kc_req_t *const r = kc_want(zn, 10000);
+        CHECK_MSG(r != NULL, "%s was not asked for", zn);
+        if (r) {
+            zone_image_t *img = zone_img(zn, 4);
+            r->done = true;
+            zi_zone_msgs(&g_ke, 0, zn, s, 4, img, r->id, NULL, NULL, 0, 78);
+            zone_image_free(img);
+            ch_send(g_kf[0], &g_ke);
+        }
+        bool st = false;
+        for (int i = 0; i < 4000 && !(st = kc_rec(zn, &rec) && rec.state == STORE_STATE_STORED && rec.stamp_gen == 2 && !(rec.flags & STORE_F_STALE)); i++) kc_poll(5);
+        CHECK_MSG(st && !in_memory(zn), "%s: %s, in memory %d", zn, kc_recstr(zn), in_memory(zn));
+        for (int i = 0; off && i < 5000 && dbreg_notify_hold("default", zn, t0); i++) usleep(1000);        /* (the commit goes on for a moment after the record is written) */
+        const int due = klater_due(t0 + 1000000, zn);
+        if (cfg) cfg->notify_mode = mode0;
+        release_config_snapshot(cfg);
+        CHECK_MSG(due == !off, "%s: %d NOTIFY(s) wait after the settings changed (want %d)", off ? "nothing to tell any more" : "as before", due, !off);
+        kc_change(zn, s, KDB_CH_DELETE, 0, 0, false);
+    }
     /* the data change and the serial does not: what a query brought into memory meanwhile is the version of before, and is replaced */
     for (int w = 0; w <= 2; w++) {
         const int nA0 = g_zone_nA;

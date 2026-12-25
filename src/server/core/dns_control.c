@@ -2942,10 +2942,9 @@ void *control_thread_func(void *arg) {
              * read section held here blocks the grace period of the ingest thread's batch (zone_retire_process(true)). */
             static time_t walked;                           /* the second of the last walk */
             bool walk_all = atomic_exchange_explicit(&g_zone_notify_pending, 0, memory_order_acq_rel) != 0;
-            if (!walk_all && now != walked && atomic_load_explicit(&g_zone_notify_delayed, memory_order_acquire)) walk_all = true;
-            if (walk_all) {
-              walked = now;
-              atomic_store_explicit(&g_zone_notify_delayed, false, memory_order_release);      /* (the walk sets it again for what still waits) */
+            if (walk_all || now != walked) {
+              if (atomic_exchange_explicit(&g_zone_notify_delayed, false, memory_order_acq_rel)) walk_all = true;      /* (the walk sets it again for what still waits.  An exchange: a mark made before the flag is seen by the walk, one after it finds the flag down and puts it up) */
+              if (walk_all) walked = now;
             }
             const bool xfr_stuck = xfr_restore_stuck();     /* 0.7 (R2'): the restore thread made no progress for 30 s while entries wait for it */
             uint64_t xfr_timeouts = 0;
