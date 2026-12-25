@@ -434,8 +434,10 @@ else
 fi
 
 echo -n "Test 9.2: IXFR without +udp automatically promotes to TCP transport ... "
+> "$TMP_DIR/queries.log"
+# (what the mock was asked: its answer is no transfer, so no statistics name the transport)
 OUT_IXFR_TCP=$("$DAG" @127.0.0.1 -p $PORT example.com IXFR=100 +timeout=10 2>&1 || true)
-if echo "$OUT_IXFR_TCP" | grep -q "(TCP)"; then
+if grep -q "proto=TCP .*hex=.*00fb0001" "$TMP_DIR/queries.log" && ! grep -q "proto=UDP" "$TMP_DIR/queries.log"; then
     echo "OK"
 else
     echo "FAILED"

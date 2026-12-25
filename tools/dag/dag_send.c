@@ -36,3 +36,30 @@ void dag_tcp_nodelay(int sock) {
     int one = 1;
     (void)setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one));
 }
+
+/* Can this host use the family at all? (isc_net_probeipv4(), isc_net_probeipv6()) */
+static bool family_usable(int family) {
+    const int s = (int)socket(family, SOCK_DGRAM, 0);
+    if (s < 0) return false;
+    close(s);
+    return true;
+}
+
+int dag_host_addresses(const char *name, const char *port, int family, struct addrinfo **res) {
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    if (family == AF_UNSPEC && !family_usable(AF_INET6)) family = AF_INET;
+    else if (family == AF_UNSPEC && !family_usable(AF_INET)) family = AF_INET6;
+    hints.ai_family = family;
+    hints.ai_socktype = SOCK_STREAM;
+#ifdef AI_ADDRCONFIG
+    if (family == AF_UNSPEC) hints.ai_flags = AI_ADDRCONFIG;
+#endif
+    *res = NULL;
+    int rc = getaddrinfo(name, port, &hints, res);
+    if (rc == EAI_BADFLAGS && hints.ai_flags) {   /* (a system that has the flag and does not know it) */
+        hints.ai_flags = 0;
+        rc = getaddrinfo(name, port, &hints, res);
+    }
+    return rc;
+}

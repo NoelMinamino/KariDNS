@@ -1,0 +1,206 @@
+#!/bin/sh
+# run_dag_axfr_cut_test.sh - a zone transfer that is cut before its last SOA is no success: dag says so and ends with status 9, as dig 9.20
+#
+# dag printed the records that had come, its statistics, and ended with status 0: a script took a part of a zone for the zone.
+#   1. the servers of tests/mock_xfr_cut.pl (a transfer that goes wrong in one way each): the exit status and the last words of dag, over TCP; needs no dig
+#   2. the same, and what is printed, against dig 9.20 for TCP and TLS, AXFR and IXFR, +short, +yaml, +onesoa, +tries=2, a TSIG key (SKIP without dig 9.20; TLS without IO::Socket::SSL)
+#   3. dag -f, two queries on a line, --replay
+# Bounded waits only.  SKIP without perl.
+#
+# Usage: sh tests/run_dag_axfr_cut_test.sh      (DAG=./dag-asan, DIG=..., DNS_TLS_MOCK=... for other builds)
+set -u
+. "$(dirname "$0")/lib_proc.sh"
+cd "$(dirname "$0")/.." || exit 1
+DAG="${DAG:-./dag}"; DIG="${DIG:-dig}"; MOCK="${DNS_TLS_MOCK:-./dns_tls_mock}"
+command -v perl >/dev/null 2>&1 || { echo "SKIP: no perl"; exit 0; }
+[ -x "$DAG" ] || kari_make dag >/dev/null 2>&1 || { echo "FAIL: no $DAG"; exit 1; }
+W=$(mktemp -d "${TMPDIR:-/tmp}/dag_xfrcut.XXXXXX") || exit 1
+PIDS=""
+cleanup() { for p in $PIDS; do pkill -9 -P "$p" 2>/dev/null; kill -9 "$p" 2>/dev/null; done; rm -rf "$W"; }
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+FAILED=0
+fail() { printf 'FAIL: %s\n' "$*"; FAILED=1; }
+perl tests/mock_xfr_cut.pl "$(kari_port_outside 0)" > "$W/tcp" 2>&1 & PIDS="$!"
+kari_wait_log "$W/tcp" '^port ' 10 || { cat "$W/tcp"; echo "FAIL: mock_xfr_cut.pl did not start"; exit 1; }
+P=$(sed -n 's/^port //p' "$W/tcp"); PT=""
+if perl -MIO::Socket::SSL -e 1 2>/dev/null; then
+    [ -x "$MOCK" ] || kari_make dns_tls_mock >/dev/null 2>&1
+    "$MOCK" --certs "$W" && { perl tests/mock_xfr_cut.pl "$(kari_port_outside 1)" "$W/server.pem" "$W/server.key" > "$W/tls" 2>&1 & PIDS="$PIDS $!"; }
+    kari_wait_log "$W/tls" '^port ' 10 && PT=$(sed -n 's/^port //p' "$W/tls") || fail "mock_xfr_cut.pl with TLS: $(cat "$W/tls")"
+else
+    echo "SKIP: no IO::Socket::SSL: nothing over TLS"
+fi
+perl tests/mock_xfr_cut.pl "$(kari_port_outside 2)" http > "$W/http" 2>&1 & PIDS="$PIDS $!"
+kari_wait_log "$W/http" '^port ' 10 || { cat "$W/http"; echo "FAIL: mock_xfr_cut.pl http did not start"; exit 1; }
+PH=$(sed -n 's/^port //p' "$W/http")
+O="+nocookie +tries=1 +noall +answer +time=10"
+# time_of ZONE: a short limit only where the server is silent: a host that is busy is late, too
+time_of() { case $1 in stall*) echo +time=1 ;; *) echo +time=10 ;; esac; }
+
+# ---------------------------------------------------------------- 1. ZONE|TYPE|STATUS|the last line
+while IFS='|' read -r z t want last; do
+    # shellcheck disable=SC2086
+    "$DAG" -r @127.0.0.1 -p "$P" +nohexdump $O "$(time_of "$z")" "$z.zone.test" "$t" > "$W/out" 2> "$W/err" < /dev/null; rc=$?
+    l=$(grep -v '^$\|^;; ===\|^SERVER \|^---\|(msg ' "$W/out" | tail -1)
+    [ "$rc" -eq "$want" ] && case "$l" in *"$last") true ;; *) false ;; esac || fail "$z $t: status $rc, $want expected; the end: '$l', '$last' expected"
+done <<'EOT'
+ok|AXFR|0|3 1 2 3 4
+one|AXFR|0|3 1 2 3 4
+eof0|AXFR|9|;; no servers could be reached
+eof1|AXFR|9|;; no servers could be reached
+eof2|AXFR|9|;; no servers could be reached
+rst1|AXFR|9|;; no servers could be reached
+len1|AXFR|9|;; no servers could be reached
+half1|AXFR|9|;; no servers could be reached
+stall1|AXFR|9|;; no servers could be reached
+ref0|AXFR|0|; Transfer failed.
+ref1|AXFR|0|; Transfer failed.
+none1|AXFR|0|; Transfer failed.
+nosoa|AXFR|0|; Transfer failed.  Didn't start with SOA answer.
+incr|IXFR=1|0|3 1 2 3 4
+incrcut|IXFR=1|9|;; no servers could be reached
+uptodate|IXFR=3|0|3 1 2 3 4
+eof1|IXFR=1|9|;; no servers could be reached
+EOT
+# over HTTPS the one message has to be the whole zone
+for z in "one 0 2" "eof1 9 1" "ref0 0 0"; do
+    # shellcheck disable=SC2086
+    set -- $z
+    # shellcheck disable=SC2086
+    "$DAG" -r @127.0.0.1 -p "$PH" +http-plain +nohexdump $O "$1.zone.test" AXFR > "$W/out" 2>&1 < /dev/null; rc=$?
+    [ "$rc" -eq "$2" ] && [ "$(grep -c SOA "$W/out")" -eq "$3" ] || fail "$1 over HTTP: status $rc, $2 expected: $(cat "$W/out")"
+done
+[ "$FAILED" -eq 0 ] && echo "ok: a transfer that is cut ends with status 9"
+
+# ---------------------------------------------------------------- 2. dig
+# plain FILE: without what differs from run to run and what only dag has (its table of the messages)
+plain() { sed -e 's/, id: [0-9]*$//' -e '/^$/d' -e '/^; <<>>/d' -e '/^; (1 server/d' -e '/^;; global options/d' -e '/=== MULTI-SERVER/d' -e '/^SERVER  /d' -e '/^---*+/d' -e '/(msg [0-9]*\/[0-9]*)/d' -e '/^127.*|/d' \
+    -e '/^;; Query time/d' -e '/^;; SERVER/d' -e '/^;; WHEN/d' -e '/_time: /d' -e '/ id: /d' -e '/message_size: /d' -e '/_port: /d' -e 's/ID [0-9]*, got [0-9]*/ID N, got M/' \
+    -e 's/hmac-sha256\. .*/hmac-sha256. MAC/' -e 's/#[0-9][0-9]*: /#P: /' -e 's/^.. .. \(8[0-9a-f] .. .*  \).*/\1/' "$1"; }
+N=0; AGAIN=0
+# ask_dig FILE ARGS: dig, its output in FILE.  dig binds its source port with SO_REUSEADDR before it connects, so FreeBSD can give it one whose last connection to this server is
+# still in TIME_WAIT: connect() then fails with "address in use" (1 of some 10,000 here).  Only then it is asked again, 3 times at most.
+# (+yaml has no reason: there it is a dig that failed while the server saw no connection)
+seen() { cat "$W/tcp" "$W/tls" 2>/dev/null | grep -c '^connection'; }
+ask_dig() {
+    f=$1; shift
+    for try in 1 2 3; do
+        c0=$(seen); "$DIG" "$@" > "$f" 2>&1 < /dev/null; r1=$?
+        grep -q '^;; Connection to .* failed: address in use\.$' "$f" || { [ "$r1" -eq 9 ] && grep -q '^- type: DIG_ERROR' "$f" && [ "$(seen)" -eq "$c0" ]; } || return "$r1"
+        AGAIN=$((AGAIN + 1))
+    done
+    return "$r1"
+}
+# same OPTIONS -- ZONES: both programs on every zone (NAME or NAME,TYPE); $AFTER: options behind the type
+AFTER=""
+same() {
+    o=""; while [ "$1" != -- ]; do o="$o $1"; shift; done; shift
+    for zt in "$@"; do
+        z=${zt%%,*}; t=AXFR; [ "$z" = "$zt" ] || t=${zt#*,}
+        # shellcheck disable=SC2086
+        { ask_dig "$W/o1" -r @127.0.0.1 $o "$(time_of "$z")" "$z.zone.test" "$t" $AFTER; r1=$?; "$DAG" -r @127.0.0.1 $o "$(time_of "$z")" "$z.zone.test" "$t" $AFTER +nohexdump > "$W/o2" 2> "$W/err" < /dev/null; r2=$?; }
+        plain "$W/o1" > "$W/p1"; plain "$W/o2" > "$W/p2"; N=$((N + 1))
+        [ "$r1" -eq "$r2" ] && cmp -s "$W/p1" "$W/p2" || fail "$o $z $t $AFTER: dig status $r1, dag status $r2: $(diff "$W/p1" "$W/p2" | head -12)"
+    done
+}
+if "$DIG" -v 2>&1 | grep -q 'DiG 9\.20\.'; then
+    B=$FAILED
+    Z="ok one eof0 eof1 eof2 rst1 len1 half1 ref0 ref1 sfd1 nosoa none0 none1 id1 bad1 junk1 short1 opcode1 quest1 incr,IXFR=1 incrcut,IXFR=1 uptodate,IXFR=3 eof1,IXFR=1 eof0,IXFR=1 one,IXFR=1"
+    X="+nocookie +tries=1"
+    # shellcheck disable=SC2086
+    {
+    same -p "$P" $X -- $Z stall0 stall1
+    same -p "$P" $X +tcp -- eof0,A rst0,A half0,A stall0,A ok,A
+    same -p "$P" $X +short -- $Z
+    same -p "$P" $X +yaml -- $Z
+    same -p "$P" $X +onesoa -- ok one eof2 eof1 behind incr,IXFR=1 one,IXFR=1
+    same -p "$P" $X +onesoa +short -- ok one behind incr,IXFR=1
+    same -p "$P" $X +onesoa +yaml -- ok one incr,IXFR=1
+    same -p "$P" $X -- behind behind,IXFR=1 many
+    for o in "+noall" "+noall +answer" "+noanswer" "+noall +stats" "+noall +additional" "+noadditional" "+noall +short" "+short +noall" "+noall +yaml" "+noall +comments" "+noall +question" "+noall +answer +comments +question" "+comments +noall" "+comments" \
+        "+question +comments +nocomments" "+all" "+yaml +question" "+yaml +comments" "+onesoa +comments"; do
+        same -p "$P" $X $o -- ok eof1 ref0 ref1 nosoa none1 incr,IXFR=1
+        same -p "$P" $X +tcp $o -- ok,A
+        same -p "$P" $X $o -y hmac-sha256:k.test:c2VjcmV0c2VjcmV0c2VjcmV0 -- ok
+    done
+    same -p "$P" +nocookie +tries=2 -- ok eof0 eof1 rst1 ref1 nosoa incrcut,IXFR=1
+    same -p "$P" +nocookie +tries=2 +tcp -- eof0,A stall0,A
+    same -p "$P" $X -y hmac-sha256:k.test:c2VjcmV0c2VjcmV0c2VjcmV0 -- ok nosig0 nosig1 badsig1 badsig2 eof1 eof2 ref0 ref1
+    [ -z "$PT" ] || same -p "$PT" $X +tls -- eof0,A stall0,A ok eof0 eof1 eof2 rst1 len1 half1 stall1 ref1 none1 incrcut,IXFR=1
+    }
+    for AFTER in +all +comments +question "+comments +noall" "+noall +comments" "+all +nocomments"; do
+        same -p "$P" $X -- ok ref0 eof1 incr,IXFR=1
+    done
+    AFTER=""
+    for o in +qr "+qr +comments" "+qr +question" "+qr +noall +comments"; do same -p "$P" $X $o -- ok eof1; done
+    # the empty lines too (a transfer of one message: dag has no table of the messages)
+    for o in +comments +question "+comments +question" "+noall +comments" "+noall +question"; do for t in AXFR A; do
+        # shellcheck disable=SC2086
+        {
+        ask_dig "$W/o1" -r @127.0.0.1 -p "$P" $X +time=10 +tcp $o +nocmd +nostats one.zone.test $t; sed 's/, id: .*//' "$W/o1" > "$W/p1"
+        "$DAG" -r @127.0.0.1 -p "$P" $X +time=10 +tcp $o +nocmd +nostats +nohexdump one.zone.test $t 2>&1 < /dev/null | sed 's/, id: .*//' > "$W/p2"
+        }
+        cmp -s "$W/p1" "$W/p2" || fail "$t $o, with the empty lines: $(diff "$W/p1" "$W/p2" | head -12)"
+    done; done
+    [ "$FAILED" -eq "$B" ] && echo "ok: as $("$DIG" -v 2>&1): $N transfers, the same output and status"
+    [ "$AGAIN" -eq 0 ] || echo "NOTE: dig could not connect from its source port (address in use) $AGAIN times and was asked again"
+else
+    echo "SKIP: no dig 9.20: not compared"
+fi
+
+# ---------------------------------------------------------------- 3. several queries, --replay
+B=$FAILED
+# the status is that of the last query that failed (docs/dag.md)
+# shellcheck disable=SC2086
+{
+"$DAG" -r @127.0.0.1 -p "$P" +nohexdump $O eof1.zone.test AXFR ok.zone.test AXFR > "$W/out" 2>&1 < /dev/null; rc=$?
+[ "$rc" -eq 9 ] && [ "$(grep -c SOA "$W/out")" -eq 3 ] || fail "two transfers on a line, the first is cut: status $rc: $(cat "$W/out")"
+printf 'ok.zone.test AXFR\neof1.zone.test AXFR\nok.zone.test AXFR\n' > "$W/batch"
+"$DAG" -r @127.0.0.1 -p "$P" +nohexdump $O -f "$W/batch" > "$W/out" 2>&1 < /dev/null; rc=$?
+[ "$rc" -eq 9 ] && [ "$(grep -c SOA "$W/out")" -eq 5 ] || fail "dag -f, the second of three is cut: status $rc: $(cat "$W/out")"
+printf 'eof1.zone.test AXFR\nok.zone.test AXFR\n' > "$W/batch"
+"$DAG" -r @127.0.0.1 -p "$P" +nohexdump +keepopen $O -f "$W/batch" > "$W/out" 2>&1 < /dev/null; rc=$?
+[ "$rc" -eq 9 ] && [ "$(grep -c SOA "$W/out")" -eq 3 ] || fail "dag -f +keepopen, the first is cut: status $rc: $(cat "$W/out")"
+}
+# one server: +short prints data only; +yaml documents only, for a list of servers too
+for a in "ok.zone.test AXFR" "ok.zone.test A +tcp @127.0.0.1,127.0.0.1" "ok.zone.test AXFR one.zone.test AXFR" "-f $W/batch"; do
+    # shellcheck disable=SC2086
+    "$DAG" -r @127.0.0.1 -p "$P" +nocookie +time=10 +short $a 2>/dev/null < /dev/null | grep -v '^[0-9.]*$\|^ns\.[a-z0-9]*\.zone\.test\. h\.' | grep -v 'communications error\|no servers' > "$W/out"
+    [ ! -s "$W/out" ] || [ "$a" != "${a#*127.0.0.1,}" ] || fail "+short $a prints more than data: $(cat "$W/out")"
+    # shellcheck disable=SC2086
+    "$DAG" -r @127.0.0.1 -p "$P" +nocookie +time=10 +yaml $a 2>/dev/null < /dev/null | grep '^;\|^SERVER\|^--' > "$W/out"
+    [ ! -s "$W/out" ] || fail "+yaml $a prints more than documents: $(cat "$W/out")"
+done
+# +yaml: what ends or spoils a transfer without a word in the documents (as dig) is said on stderr, once, and nothing of it on stdout
+# said ZONE WORDS ARGS
+said() {
+    z=$1; words=$2; shift 2
+    "$DAG" -r @127.0.0.1 -p "$P" +nocookie +time=10 +yaml "$z.zone.test" AXFR "$@" > "$W/out" 2> "$W/err" < /dev/null; rc=$?
+    [ "$rc" -eq 0 ] && [ "$(grep -c "$words" "$W/err")" -eq 1 ] && [ "$(wc -l < "$W/err")" -eq 1 ] && ! grep -q '^;;' "$W/out" || fail "+yaml $z $*: status $rc: $(cat "$W/err"; grep '^;;' "$W/out")"
+}
+K=hmac-sha256:k.test:c2VjcmV0c2VjcmV0c2VjcmV0
+said junk1 'Got bad packet: .*: the zone transfer has ended before its last SOA'
+said short1 'too short or has another question: the zone transfer has ended'
+said quest1 'too short or has another question: the zone transfer has ended'
+said badsig2 "^;; Couldn't verify signature: tsig verify failure" -y "$K"
+said nosig2 'MUST contain TSIG but none was found' -y "$K"
+# replay TRANSPORT PORT ZONE RECEIVED
+replay() {
+    echo "$3.zone.test AXFR" > "$W/one"
+    "$DAG" --replay "$W/one" --server1 "127.0.0.1:$2" --transport "$1" --timeout-ms 2000 > "$W/out" 2> "$W/err" < /dev/null
+    grep -q "Received: *$4" "$W/out" || fail "--replay $1 $3: $(cat "$W/out" "$W/err")"
+    [ "$4" -eq 1 ] || grep -q 'ended before its last SOA' "$W/err" || fail "--replay $1 $3: not said: $(cat "$W/err")"
+}
+for z in "ok 1" "one 1" "ref0 1" "eof1 0" "eof2 0" "half1 0"; do
+    replay tcp "$P" ${z% *} ${z#* }
+    [ -z "$PT" ] || replay tls "$PT" ${z% *} ${z#* }
+done
+# a transfer that never ends: 60 times --timeout-ms for all of it
+for z in endless drip; do
+    echo "$z.zone.test AXFR" > "$W/one"; t0=$(date +%s)
+    timeout 60 "$DAG" --replay "$W/one" --server1 "127.0.0.1:$P" --transport tcp --timeout-ms 100 > "$W/out" 2> "$W/err" < /dev/null; rc=$?; t1=$(date +%s)
+    [ "$rc" -ne 124 ] && [ $((t1 - t0)) -ge 5 ] && grep -q "Received: *0" "$W/out" && grep -q 'was given up: no last SOA within 6000 ms' "$W/err" || fail "--replay $z: status $rc after $((t1 - t0)) s: $(cat "$W/out" "$W/err")"
+done
+[ "$FAILED" -eq "$B" ] && echo "ok: several queries, dag -f and --replay"
+[ "$FAILED" -eq 0 ] && echo "PASS: a zone transfer that is cut"
+exit "$FAILED"
