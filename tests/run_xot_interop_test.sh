@@ -71,6 +71,8 @@ N_ZONES="none old other nokey"
 port_of() { case $1 in tsig) echo "$T" ;; *) echo "$C" ;; esac; }
 key_of() { case $1 in tsig|both) echo key ;; *) echo - ;; esac; }
 cert_of() { case $1 in tsig|none) echo - ;; old|other) echo "$1" ;; *) echo good ;; esac; }
+# (NSD 4.15 shows the certificate of another tls-auth for a zone whose tls-auth has none, so it has no zone without a certificate here)
+n_zones() { [ "$1" = nsd ] && echo "${N_ZONES#none }" || echo "$N_ZONES"; }
 acl_of() { case $1 in tsig|both|nokey) echo 'key "k1";' ;; *) echo 'any;' ;; esac; }
 zone_files() { # SERIAL [MORE]
     for _z in $G_ZONES $N_ZONES; do
@@ -131,7 +133,7 @@ key:
   algorithm: hmac-sha256
   secret: "$TSECRET"
 EOF2
-    for z in $G_ZONES $N_ZONES; do
+    for z in $G_ZONES $(n_zones nsd); do
         c=$(cert_of $z); k=NOKEY; [ "$(key_of $z)" = - ] || k=k1
         printf 'tls-auth:\n  name: "t%s"\n  auth-domain-name: "primary.example.test"\n' "$z"
         [ "$c" = - ] || printf '  client-cert: "%s"\n  client-key: "%s"\n' "$W/$c.crt" "$W/$c.key"
@@ -203,14 +205,15 @@ tried() { # it has asked, and has heard why it gets nothing (NSD says it for a R
 }
 for who in $WHO; do
     case $who in named) q=$B ;; nsd) q=$N ;; esac
-    for z in $N_ZONES; do
+    for z in $(n_zones $who); do
         case $z in none) w="without a certificate" ;; old) w="with one that has expired" ;; other) w="with one of another CA" ;; nokey) w="with a certificate and without the key" ;; esac
         wait_for 20 tried $who $z && nothing "$q" $z && pass "$who, $w: no zone" || fail "$who, $w: serial '$(serial_at "$q" $z)'; $(grep "$z.test" "$W/$who/log" | tail -2)"
     done
 done
 wait_for 10 said "zone transfer 'nokey.test/[AI]XFR/IN' denied" && pass "... the one without the key was refused" || fail "no refusal of nokey.test in the log"
 # (counted and not looked for in the log, which takes five lines a second about failed handshakes)
-turned_away() { [ "$(stat_of handshake_errors)" -ge $((3 * $(echo $WHO | wc -w))) ]; }
+bad=$(for who in $WHO; do n_zones $who; done | tr ' ' '\n' | grep -vc nokey)
+turned_away() { [ "$(stat_of handshake_errors)" -ge "$bad" ]; }
 wait_for 10 turned_away && pass "... the others did not get through the handshake ($(stat_of handshake_errors) times)" || fail "handshakes that failed: $(stat_of handshake_errors); $(grep 'handshake with' "$W/s.log" | sort | uniq -c | head -5)"
 for z in none old other; do said "transfer of '$z.test" && fail "a transfer of $z.test began: $(grep "$z.test" "$W/logs/xo.log" | head -2)"; done
 
