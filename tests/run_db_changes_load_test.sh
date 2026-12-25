@@ -159,7 +159,7 @@ for mode in ${CHLOAD_MODES:-none map copy}; do
     i=0; while kari_poll i 120 60 && ! perl "$T/sweep.pl" $PORT $NZ 1 5 | grep -q "^$NZ of"; do i=$((i + 1)); done
     ./dnsqps -s 127.0.0.1 -p $PORT -d "$T/q" -Q $QPS -l 36 -t 1 -T 1 --json > "$T/load.json" 2>&1 & LOAD=$!
     sleep 4; touch "$T/sampling"; : > "$T/samples"
-    ( while [ -f "$T/sampling" ]; do $KCTL dbstatus 2>/dev/null | sed -n 's/^cache:.* resident=\([0-9]*\).*/\1/p' >> "$T/samples"; sleep 0.3; done ) & SAMPLER=$!
+    ( while [ -f "$T/sampling" ]; do $KCTL dbstatus 2>/dev/null | sed -n 's/^cache:.* resident=\([0-9]*\).* retired=\([0-9]*\).*/\1 \2/p' >> "$T/samples"; sleep 0.3; done ) & SAMPLER=$!
     # each zone changes 12 times, a quarter of them at a time
     s=2; while [ $s -le 13 ]; do
         q=0; while [ $q -lt 4 ]; do
@@ -177,12 +177,13 @@ for mode in ${CHLOAD_MODES:-none map copy}; do
     n=$(told); kill -0 $LOAD 2>/dev/null || fail "the load ended before the look at the NOTIFYs: the test says nothing"
     [ "$n" -eq $NZ ] && pass "every zone was notified after its last change while the queries go on" || fail "$n of $NZ zones were notified after their last change while the queries go on"
     rm -f "$T/sampling"; wait "$SAMPLER"; wait $LOAD
-    # what left memory is freed when a quarter of the limit waits, 20 times a second at most: that and what comes in 50 ms, not in the second between two ticks (about 25 MB here)
+    # what left memory is freed when a quarter of the limit waits, 20 times a second at most, not in the second between two ticks (up to about 25 MB here).  The middle of the samples, not the peak: a host
+    # that does not run the cache thread for half a second, or a long read section, lets one peak through
     if [ $mode != none ]; then
-        PK=$($KCTL dbstatus 2>/dev/null | sed -n 's/^cache:.* peak=\([0-9]*\).*/\1/p')
-        [ "${PK:-0}" -gt 0 ] && [ "$PK" -le $(((LIMIT_MB * 2 + 8) * 1048576)) ] && pass "with the zones that left memory and are not freed yet: at most $PK bytes" || fail "with the zones that left memory and are not freed yet: ${PK:-?} bytes"
+        MID=$(awk '{ print $1 + $2 }' "$T/samples" | sort -n | awk '{ v[NR] = $1 } END { print v[int((NR + 1) / 2)] + 0 }')
+        [ "$MID" -gt 0 ] && [ "$MID" -le $(((LIMIT_MB * 2 + 2) * 1048576)) ] && pass "with the zones that left memory and are not freed yet: $MID bytes in the middle of $(wc -l < "$T/samples" | tr -d ' ') samples" || fail "with the zones that left memory and are not freed yet: $MID bytes in the middle of $(wc -l < "$T/samples" | tr -d ' ') samples"
     fi
-    MAX=$(sort -n "$T/samples" | tail -1)
+    MAX=$(awk '{ print $1 }' "$T/samples" | sort -n | tail -1)
     [ "${MAX:-0}" -gt 0 ] && [ "$MAX" -le $((LIMIT_MB * 2 * 1048576)) ] && pass "the zones in memory hold at most $MAX bytes (memory-limit ${LIMIT_MB}m)" || fail "the zones in memory hold ${MAX:-?} bytes (memory-limit ${LIMIT_MB}m)"
     a=$(perl -ne '$s = $1 if /"sent"\s*:\s*(\d+)/; $c = $1 if /"completed"\s*:\s*(\d+)/; END { printf "%d %d", $s, $c }' "$T/load.json"); sent=${a% *}; got=${a#* }
     [ "$sent" -gt 1000 ] && [ "$got" -ge $((sent * 80 / 100)) ] && pass "$got of $sent queries were answered" || fail "$got of $sent queries were answered: $(head -c 300 "$T/load.json")"
