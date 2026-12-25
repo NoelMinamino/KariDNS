@@ -169,7 +169,7 @@ kari_kill_tree $S1; PIDS=""
 wait_free $P1
 perl -e 'print "\$TTL 300\n\$ORIGIN big.test.\n\@ IN SOA ns1 hostmaster 1 3600 600 86400 60\n\@ IN NS ns1\nns1 IN A 192.0.2.1\n"; for my $i (1..30000) { printf "h%d IN TXT \"%s\"\n", $i, "x" x 200 }' > "$W/big.zone"
 cat > "$W/s2.conf" <<EOF
-options { port $P1; listen-on { 127.0.0.1; }; pid-file "none"; transfers-out 1; max-transfer-idle-out 1; $USER_OPT };
+options { port $P1; listen-on { 127.0.0.1; }; pid-file "none"; transfers-out 1; max-transfer-idle-out 5; $USER_OPT };
 key "upd" { algorithm hmac-sha256; secret "$SECRET"; };
 logging {
 $(chan xf "$LG/xfer.log")
@@ -218,15 +218,16 @@ has "X: TSIG that does not verify" "$LG/xfer.log" "transfer of 'key\.test/IN': b
 d x.test AXFR +notcp | grep -qi "FORMERR\|Transfer failed\|truncated" ; pass "X: AXFR over UDP was sent"
 has "X: AXFR over UDP is a bad request" "$LG/xfer.log" "transfer of 'x\.test/IN': bad zone transfer request: attempted AXFR over UDP (FORMERR)"
 
-# transfers-out 1 and a client that does not read: the second transfer is refused (quota), the first one is aborted by max-transfer-idle-out
-perl "$DIR/lib_slow_axfr_client.pl" "$P1" big.test 6 > "$W/slow.out" 2>&1 &
+# transfers-out 1 and a client that does not read: the second transfer is refused (quota), the first one is aborted by max-transfer-idle-out (5 "minutes" of 1 s: the
+# second request is made while the first transfer is certainly running -- it is in the log -- and has seconds left.  The client holds longer than that, and is ended afterwards.)
+perl "$DIR/lib_slow_axfr_client.pl" "$P1" big.test 30 > "$W/slow.out" 2>&1 &
 SLOWPID=$!
-sleep 1
+wait_grep "transfer of 'big\.test/IN': AXFR started" "$LG/xfer.log" 30 || { cat "$W/slow.out"; fail "X: the transfer of the client that does not read did not start"; }
 d big.test AXFR +time=3 | head -5 | grep -qi "refused\|Transfer failed" && pass "X: a second transfer over transfers-out is refused" || fail "X: quota"
 has "X: quota reached (warning)" "$LG/xfer.log" "xfer-out: warning: client 127\.0\.0\.1#[0-9]*: transfer of 'big\.test/IN': AXFR request denied: quota reached (transfers-out 1)"
-wait_grep "transfer of 'big.test/IN': AXFR aborted: the message could not be sent to the client" "$LG/xfer.log" 12 && pass "X: the transfer to the client that does not read is aborted (max-transfer-idle-out 1)" || fail "X: no abort line"
+wait_grep "transfer of 'big.test/IN': AXFR aborted: the message could not be sent to the client" "$LG/xfer.log" 30 && pass "X: the transfer to the client that does not read is aborted (max-transfer-idle-out)" || fail "X: no abort line"
 has "X: the abort line has the statistics" "$LG/xfer.log" "AXFR aborted: .* ([0-9]* messages, [0-9]* records, [0-9]* bytes were sent)"
-wait $SLOWPID 2>/dev/null
+kill $SLOWPID 2>/dev/null; wait $SLOWPID 2>/dev/null
 hasnt "X: no debug 4 line without provide-ixfr no" "$LG/xfer_dbg4.log" "provide-ixfr"
 kari_kill_tree $S2; PIDS=""
 wait_free $P1

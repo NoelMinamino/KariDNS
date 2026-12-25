@@ -44,6 +44,7 @@ D=$(sed -n '/^## 3\./,/^## 4\./p' tests/TEST_MATRIX.md | tr -d '\r' | sed -n 's/
 # set_version.sh on a scratch copy
 T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_version.XXXXXX") || exit 1
 trap 'rm -rf "$T"' EXIT
+trap 'exit 129' HUP
 mkdir -p "$T/tools" "$T/signer" "$T/webadmin/ui/js"
 cp tools/set_version.sh "$T/tools/"
 cp VERSION "$T/"

@@ -1,9 +1,12 @@
 #!/usr/bin/env perl
-# dag_tls_options_compare.pl DAG DIG CERT KEY [FULL]
+# dag_tls_options_compare.pl DAG DIG CERT KEY [FULL|FEW]
 #
 # Which transport do dag and dig 9.20 choose for a list of +tls, +tls-*, +https, +http-plain and +tcp options, in every order?  Both run every single option and every pair of
-# options, and a choice of longer lists (FULL or DAG_TLS_FULL=1: every list of three), against a server here that says what came: UDP, TCP, TLS (with the ALPN: DoT or DoH, and the
+# options, and a choice of longer lists (FULL or DAG_TLS_FULL=1: every list of three; FEW: the single options, type A), against a server here that says what came: UDP, TCP, TLS (with the ALPN: DoT or DoH, and the
 # name in the SNI), HTTP, or nothing at all.  The same for AXFR, IXFR and ANY, which go over a stream by themselves.  Then the port: the same lists without -p, where the error of the refused connection names it (single options, and all that do not come to UDP).
+# A dig that sends nothing and prints nothing is asked once more: a line says so, and more than 3 of them in a run are a failure.  dag is never asked twice.
+# DAG_TLS_PORT: the port of the server, from kari_port_outside() of tests/lib_proc.sh; without it an ephemeral port, which dig on FreeBSD can get for itself: it is then connected to
+# itself, and the server here sees nothing.
 # Exit status 0: no difference; 1: differences (listed); 2: dig is not 9.20.  DIG "-" prints what dag does and compares nothing.
 use strict;
 use warnings;
@@ -13,15 +16,18 @@ use POSIX ();
 
 my ($dag, $dig, $cert, $key, $full) = @ARGV;
 die "usage: $0 DAG DIG CERT KEY [FULL]\n" unless defined $key;
-$full = 1 if $ENV{DAG_TLS_FULL};
+my $few = ($full // '') eq 'FEW';
+$full = 0 if $few;
+$full = 1 if $ENV{DAG_TLS_FULL} && !$few;
 if ($dig ne '-') {
     my $ver = `"$dig" -v 2>&1`;
     if ($ver !~ /DiG 9\.20\./) { print "dig is not 9.20 ($ver)\n"; exit 2; }
 }
 
 my ($tcp, $udp);
-for (1 .. 50) {   # one port for both
-    $tcp = IO::Socket::INET->new(Listen => 32, LocalAddr => '127.0.0.1', LocalPort => 0, Proto => 'tcp') or die "listen: $!";
+for (1 .. 50) {   # one port for both; (ReuseAddr: the connections of a run before may be in TIME_WAIT)
+    my $p = $ENV{DAG_TLS_PORT} || 0;
+    $tcp = IO::Socket::INET->new(Listen => 32, LocalAddr => '127.0.0.1', LocalPort => $p, Proto => 'tcp', ReuseAddr => 1) or die "listen on port $p: $!\n";
     $udp = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => $tcp->sockport, Proto => 'udp') and last;
 }
 die "no port\n" unless $udp;
@@ -84,36 +90,41 @@ sub run {
 
 # dag speaks HTTP/1.1 and names no protocol, dig HTTP/2: the one kind of ClientHello without "dot" is DoH in both
 my @base = qw(-r @127.0.0.1 +tries=1 +time=2 +nocookie);
-sub transport { my ($prog, $type, @o) = @_; return (run($prog, @base, '-p', $port, @o, 'x.test', $type))[0]; }
+sub transport { my ($prog, $type, @o) = @_; return run($prog, @base, '-p', $port, @o, 'x.test', $type); }
 sub default_port {   # (nobody listens there; when somebody does, the answer names the port too)
     my ($prog, undef, @o) = @_;
     my $out = (run($prog, @base, @o, 'x.test', 'A'))[1];
-    return $out =~ /127\.0\.0\.1#(\d+)/ ? $1 : 'none';
+    return ($out =~ /127\.0\.0\.1#(\d+)/ ? $1 : 'none', $out);
 }
 
 my @opt = ('+tls', '+notls', '+tls-ca', "+tls-ca=$cert", '+notls-ca', '+tls-hostname=h.test', '+notls-hostname', "+tls-certfile=$cert", '+notls-certfile', "+tls-keyfile=$key", '+notls-keyfile',
            '+https', '+nohttps', '+http-plain', '+tcp', '+notcp');
 my @lists = ([], map({ [$_] } @opt));
-for my $a (@opt) { push @lists, [$a, $_] for @opt; }
+for my $a ($few ? () : @opt) { push @lists, [$a, $_] for @opt; }
 if ($full) {
     for my $a (@opt) { for my $b (@opt) { push @lists, [$a, $b, $_] for @opt; } }
-} else {
+} elsif (!$few) {
     my $ck = ["+tls-certfile=$cert", "+tls-keyfile=$key"];
     push @lists, [@$ck, $_], [$_, @$ck] for @opt;
     push @lists, ['+tls-ca', '+notls', '+tls'], ['+tls-hostname=h.test', '+notls-ca', '+tls'], ['+tls-hostname=h.test', '+notls-ca', '+https'], ['+https', '+tls-ca', '+nohttps'],
         ['+tls-hostname=h.test', '+notls-hostname', '+tcp'], ['+notcp', '+tls-ca', '+tls-hostname=h.test'], ['+tls', '+tls-ca', '+notls'], ['+tls-ca', '+notls-ca', '+tls-ca'];
 }
 
-my ($n, $bad) = (0, 0);
-for my $job (map { my $t = $_; map { [$t, $_] } @lists } qw(A AXFR IXFR=1 ANY)) {
+my ($n, $bad, $again) = (0, 0, 0);
+for my $job (map { my $t = $_; map { [$t, $_] } @lists } $few ? 'A' : qw(A AXFR IXFR=1 ANY)) {
     my ($type, $l) = @$job;
     my $udp;
     for my $what (['transport', \&transport], ['port', \&default_port]) {
         next if $what->[0] eq 'port' && $type ne 'A';
         # a pair that comes to UDP in both: not asked for its port, which is 53 as for one option (a closed UDP port can take the whole time limit: the kernel limits its ICMP errors)
         next if $what->[0] eq 'port' && $udp && @$l > 1;
-        my $a = $what->[1]->($dag, $type, @$l);
-        my $b = $dig eq '-' ? $a : $what->[1]->($dig, $type, @$l);
+        my ($a) = $what->[1]->($dag, $type, @$l);
+        my ($b, $said) = $dig eq '-' ? ($a, '-') : $what->[1]->($dig, $type, @$l);
+        if ($b eq 'nothing' && $said !~ /\S/) {
+            $again++;
+            print 'AGAIN ', join(' ', @$l), " $type: dig sent nothing and printed nothing (", $last{$dig} =~ s/:.*//sr, "): asked once more\n";
+            ($b) = $what->[1]->($dig, $type, @$l);
+        }
         $udp = $a eq 'UDP' && $b eq 'UDP' if $what->[0] eq 'transport';
         $n++;
         (my $o = join(' ', @$l) || '(no option)') =~ s/=\/\S*\//=.../g;
@@ -128,5 +139,6 @@ for my $job (map { my $t = $_; map { [$t, $_] } @lists } qw(A AXFR IXFR=1 ANY)) 
         print "DIFF $what->[0], $o: dig $b, dag $a\n", map { "  $_: " . substr($last{$_} =~ s/\s+/ /gr, 0, 400) . "\n" } $dig, $dag;
     }
 }
-print "$n comparisons, $bad differences\n";
-exit($bad ? 1 : 0);
+print "FAIL: dig sent nothing and printed nothing $again times, 3 are the limit\n" if $again > 3;
+print "$n comparisons, $bad differences", $again ? ", dig asked again $again times" : '', "\n";
+exit($bad || $again > 3 ? 1 : 0);

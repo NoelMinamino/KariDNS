@@ -15,6 +15,7 @@ ROOT=$(cd "$HERE/.." && pwd)
 KC=${KARICHECK:-$ROOT/karicheck}
 TMP=$(mktemp -d /tmp/kz_cli.XXXXXX)
 trap 'rm -rf "$TMP"' EXIT
+trap 'exit 129' HUP
 FAILED=0
 pass() { echo "  PASS: $1"; }
 # fail LABEL [FILE...]: the label, then what explains it, indented (one failure in the CI, where the files are gone with the VM, must be enough): the files named; without

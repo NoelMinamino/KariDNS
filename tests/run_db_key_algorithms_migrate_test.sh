@@ -27,6 +27,7 @@ chmod 755 "$T"
 . "$ROOT/tests/db/sqlite_lib.sh"
 cleanup() { pg_cleanup; rm -rf "$T"; }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 PASS=0; FAILS=0; SKIPS=0
 pass() { PASS=$((PASS + 1)); echo "  [ OK ] $1"; }

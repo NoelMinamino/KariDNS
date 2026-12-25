@@ -29,12 +29,13 @@ trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 FAILED=0
 fail() { printf 'FAIL: %s\n' "$*"; FAILED=$((FAILED + 1)); }
 "$MOCK" --certs "$W" || { echo "FAIL: the certificates"; exit 1; }
+PT=$(kari_port_outside 0); PD=$(kari_port_outside 1)   # (dig is a client of them)
 # servers NAME: DNS over TLS on port $P, HTTPS on port $PH: without recursion, NAME is the name server of everything
 servers() {
     for p in $MPID $HPID; do kill "$p"; wait "$p" 2>/dev/null; done
     rm -f "$W/tls.log" "$W/doh.log"
-    "$MOCK" --serve "$W" --trace "$1" > "$W/tls.log" 2>&1 & MPID=$!
-    "$MOCK" --serve "$W" --trace "$1" --doh > "$W/doh.log" 2>&1 & HPID=$!
+    "$MOCK" --serve "$W" --port "$PT" --trace "$1" > "$W/tls.log" 2>&1 & MPID=$!
+    "$MOCK" --serve "$W" --port "$PD" --trace "$1" --doh > "$W/doh.log" 2>&1 & HPID=$!
     kari_wait_log "$W/tls.log" '^port ' 10 && kari_wait_log "$W/doh.log" '^port ' 10 || { echo "FAIL: dns_tls_mock did not start"; cat "$W/tls.log" "$W/doh.log"; exit 1; }
     P=$(sed -n 's/^port //p' "$W/tls.log"); PH=$(sed -n 's/^port //p' "$W/doh.log")
 }

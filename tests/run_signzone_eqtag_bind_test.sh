@@ -28,6 +28,7 @@ for t in dnssec-signzone dnssec-keygen dnssec-settime dnssec-verify dnssec-dsfro
 T=$(pwd)/tests
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/kz_eqtag.XXXXXX") || exit 1
 trap 'rm -rf "$TMP"' EXIT
+trap 'exit 129' HUP
 cd "$TMP" || exit 1
 FAILED=0
 pass() { echo "  PASS: $1"; }
