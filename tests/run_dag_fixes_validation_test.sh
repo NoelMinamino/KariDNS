@@ -42,7 +42,7 @@ fi
 
 FAILED=0
 
-# mock_port NAME: a mock binds a port that the kernel gives it and writes "port N" into $TMP_DIR/NAME.  (A port made of the PID can belong to a server of another test: the bind of the
+# mock_port NAME: a mock binds its port (of kari_port_outside, because DAG=dig runs this test too) or dies, and writes "port N" into $TMP_DIR/NAME.  (A port made of the PID can belong to a server of another test: the bind of the
 # mock failed then, the wait for the port found that server, and dag asked it: the LOC check got the REFUSED of a karidns.)
 mock_port() {
     kari_wait_log "$TMP_DIR/$1" '^port ' 10 || { echo "FAILED: the mock server for $1 did not start" >&2; exit 1; }
@@ -260,7 +260,7 @@ while (my $paddr = accept(my $client, $srv)) {
 }
 PL_EOF
 
-    perl "$TMP_DIR/mock_tcp_oversize.pl" 0 > "$TMP_DIR/PORT_TCP" &
+    perl "$TMP_DIR/mock_tcp_oversize.pl" "$(kari_port_outside 0)" > "$TMP_DIR/PORT_TCP" &
     TCP_PID=$!
     PORT_TCP=$(mock_port PORT_TCP)
 
@@ -342,7 +342,7 @@ while (my $paddr = accept(my $client, $srv)) {
 }
 PL_EOF
 
-    perl "$TMP_DIR/mock_doh_server.pl" 0 > "$TMP_DIR/PORT_DOH" &
+    perl "$TMP_DIR/mock_doh_server.pl" "$(kari_port_outside 100)" > "$TMP_DIR/PORT_DOH" &
     DOH_PID=$!
     PORT_DOH=$(mock_port PORT_DOH)
 
@@ -393,7 +393,7 @@ while (1) {
 }
 PL_EOF
 
-    perl "$TMP_DIR/mock_malformed_rdata.pl" 0 > "$TMP_DIR/PORT_UDP" &
+    perl "$TMP_DIR/mock_malformed_rdata.pl" "$(kari_port_outside 200)" > "$TMP_DIR/PORT_UDP" &
     UDP_PID=$!
     PORT_UDP=$(mock_port PORT_UDP)
 
@@ -434,7 +434,7 @@ while (1) {
 }
 PL_EOF
 
-    perl "$TMP_DIR/mock_short_ttl.pl" 0 > "$TMP_DIR/PORT_SHORT" &
+    perl "$TMP_DIR/mock_short_ttl.pl" "$(kari_port_outside 300)" > "$TMP_DIR/PORT_SHORT" &
     SHORT_PID=$!
     PORT_SHORT=$(mock_port PORT_SHORT)
 
@@ -492,7 +492,7 @@ while (1) {
 }
 PL_EOF
 
-    perl "$TMP_DIR/mock_loc.pl" 0 > "$TMP_DIR/PORT_LOC" &
+    perl "$TMP_DIR/mock_loc.pl" "$(kari_port_outside 400)" > "$TMP_DIR/PORT_LOC" &
     LOC_PID=$!
     PORT_LOC=$(mock_port PORT_LOC)
 
@@ -538,7 +538,7 @@ while (my $client = accept(my $conn, $srv)) {
 }
 PL_EOF
 
-    perl "$TMP_DIR/mock_tcp.pl" 0 > "$TMP_DIR/PORT_TLS" &
+    perl "$TMP_DIR/mock_tcp.pl" "$(kari_port_outside 500)" > "$TMP_DIR/PORT_TLS" &
     TLS_PID=$!
     PORT_TLS=$(mock_port PORT_TLS)
 
@@ -577,7 +577,7 @@ while (1) {
 }
 PL_EOF
 
-    perl "$TMP_DIR/mock_caa.pl" 0 > "$TMP_DIR/PORT_CAA" &
+    perl "$TMP_DIR/mock_caa.pl" "$(kari_port_outside 600)" > "$TMP_DIR/PORT_CAA" &
     CAA_PID=$!
     PORT_CAA=$(mock_port PORT_CAA)
 
@@ -629,7 +629,7 @@ while (1) {
 }
 PL_EOF
 
-    perl "$TMP_DIR/mock_apl.pl" 0 > "$TMP_DIR/PORT_APL" &
+    perl "$TMP_DIR/mock_apl.pl" "$(kari_port_outside 700)" > "$TMP_DIR/PORT_APL" &
     APL_PID=$!
     PORT_APL=$(mock_port PORT_APL)
 

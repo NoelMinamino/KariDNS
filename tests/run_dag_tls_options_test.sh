@@ -25,8 +25,7 @@ fail() { printf 'FAIL: %s\n' "$*"; FAILED=1; }
 "$MOCK" --certs "$W" || { echo "FAIL: the certificates"; exit 1; }
 CA="+tls-ca=$W/ca.pem"; H="+tls-hostname=dns.example.test"
 
-# (a port that the kernel gives to no client, or dig may get it and talk to itself: tests/dag_tls_options_compare.pl)
-DAG_TLS_PORT=$(kari_port 0); export DAG_TLS_PORT
+DAG_TLS_PORT=$(kari_port_outside 0); export DAG_TLS_PORT
 
 # ---------------------------------------------------------------- 1. the table: OPTIONS: TRANSPORT: PORT (without -p; "-": not asked)
 perl tests/dag_tls_options_compare.pl "$DAG" - "$W/server.pem" "$W/server.key" > "$W/table" 2>&1 || { cat "$W/table"; fail "the comparison script"; }
@@ -104,7 +103,7 @@ few "" "1 4 7 10" 1 4 0 "a dig that is silent 4 times"
 
 # ---------------------------------------------------------------- 2. dig
 if "$DIG" -v 2>&1 | grep -q 'DiG 9\.20\.' && "$DIG" -r @127.0.0.1 -p 1 +https +tries=1 +time=1 x.test 2>&1 | grep -qv 'DoH support not enabled'; then
-    if perl tests/dag_tls_options_compare.pl "$DAG" "$DIG" "$W/server.pem" "$W/server.key" > "$W/cmp" 2>&1; then echo "ok: as $("$DIG" -v 2>&1): $(tail -1 "$W/cmp")"; grep '^NOTE\|^AGAIN' "$W/cmp"
+    if perl tests/dag_tls_options_compare.pl "$DAG" "$DIG" "$W/server.pem" "$W/server.key" > "$W/cmp" 2>&1; then echo "ok: as $("$DIG" -v 2>&1): $(tail -1 "$W/cmp")"; grep '^AGAIN' "$W/cmp"
     else fail "differences from dig: $(head -20 "$W/cmp")"; fi
 else
     echo "SKIP: no dig 9.20 with DNS over HTTPS: the options are not compared"

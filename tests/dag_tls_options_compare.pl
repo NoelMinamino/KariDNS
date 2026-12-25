@@ -5,7 +5,8 @@
 # options, and a choice of longer lists (FULL or DAG_TLS_FULL=1: every list of three; FEW: the single options, type A), against a server here that says what came: UDP, TCP, TLS (with the ALPN: DoT or DoH, and the
 # name in the SNI), HTTP, or nothing at all.  The same for AXFR, IXFR and ANY, which go over a stream by themselves.  Then the port: the same lists without -p, where the error of the refused connection names it (single options, and all that do not come to UDP).
 # A dig that sends nothing and prints nothing is asked once more: a line says so, and more than 3 of them in a run are a failure.  dag is never asked twice.
-# DAG_TLS_PORT: the port of the server, when it is outside the ephemeral ports of the host.
+# DAG_TLS_PORT: the port of the server, from kari_port_outside() of tests/lib_proc.sh; without it an ephemeral port, which dig on FreeBSD can get for itself: it is then connected to
+# itself, and the server here sees nothing.
 # Exit status 0: no difference; 1: differences (listed); 2: dig is not 9.20.  DIG "-" prints what dag does and compares nothing.
 use strict;
 use warnings;
@@ -23,25 +24,14 @@ if ($dig ne '-') {
     if ($ver !~ /DiG 9\.20\./) { print "dig is not 9.20 ($ver)\n"; exit 2; }
 }
 
-# The port of the server is not one that the kernel gives to a client.  dig binds its socket (SO_REUSEADDR, 0.0.0.0, port 0) before it connects, and FreeBSD may give it the port on which
-# the server here listens at 127.0.0.1: dig is then connected to itself (127.0.0.1#P to 127.0.0.1#P), reads its own octets and never comes to the server.  With +tls it ends with status 0
-# and prints nothing.  One TCP query in as many as there are ephemeral ports.
-sub ephemeral {
-    my ($lo, $hi);
-    if (open my $h, '<', '/proc/sys/net/ipv4/ip_local_port_range') { ($lo, $hi) = split ' ', <$h> }
-    else { my @v = map { `sysctl -n net.inet.ip.portrange.$_ 2>/dev/null` =~ /(\d+)/ ? $1 : () } qw(first last hifirst hilast); ($lo, $hi) = (sort { $a <=> $b } @v)[0, -1] if @v == 4 }
-    return ($lo // 49152, $hi // 65535);
-}
-my ($lo, $hi) = ephemeral();
 my ($tcp, $udp);
-# (5000 to 6999: no port window of tests/lib_proc.sh; the last one is any port, for a host whose ephemeral ports are all there is)
-for my $p ((grep { $_ < $lo || $_ > $hi } $ENV{DAG_TLS_PORT} || (), map { 5000 + int rand 2000 } 1 .. 200), 0) {   # one port for both
-    $tcp = IO::Socket::INET->new(Listen => 32, LocalAddr => '127.0.0.1', LocalPort => $p, Proto => 'tcp', ReuseAddr => 1) or next;   # (ReuseAddr: the connections of a run before may be in TIME_WAIT)
+for (1 .. 50) {   # one port for both; (ReuseAddr: the connections of a run before may be in TIME_WAIT)
+    my $p = $ENV{DAG_TLS_PORT} || 0;
+    $tcp = IO::Socket::INET->new(Listen => 32, LocalAddr => '127.0.0.1', LocalPort => $p, Proto => 'tcp', ReuseAddr => 1) or die "listen on port $p: $!\n";
     $udp = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => $tcp->sockport, Proto => 'udp') and last;
 }
 die "no port\n" unless $udp;
 my $port = $tcp->sockport;
-print "NOTE: the server is on port $port, one of the ephemeral ports ($lo to $hi): a client can get it and talk to itself\n" if $port >= $lo && $port <= $hi;
 
 sub hello {   # a TLS ClientHello: the ALPN and the SNI
     my $b = shift;
