@@ -423,7 +423,7 @@ static size_t wild_owner(const uint8_t *owner, size_t olen, uint8_t labels, uint
     uint16_t offs[ZD_MAX_LABELS + 1];
     size_t n = label_offsets(owner, olen, offs);
     if (labels >= n) { memcpy(w, owner, olen); return olen; }
-    size_t from = offs[n - labels];
+    size_t from = labels ? offs[n - labels] : olen - 1;                /* Labels 0: the wildcard of the root, "*." */
     w[0] = 1;
     w[1] = '*';
     memcpy(w + 2, owner + from, olen - from);

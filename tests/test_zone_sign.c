@@ -2430,6 +2430,22 @@ static void test_verify_bind_default(void) {
     size_t l3 = zd_signed_data(b3, &h, &expd, 1);
     size_t l4 = zd_signed_data_wild(b2, &h, &expd, 1);
     CHECK(l3 == l4 && memcmp(b3, b2, l3) == 0 && zd_signed_data_wild_size(&expd, 1, sizeof(apex), 4) == l3);
+    /* Labels 0 is the wildcard of the root (RFC 4034 section 3.1.3): "*." is the owner, of one label and of many (a long name before it: nothing is left from it) */
+    zone_arena_t ro;
+    CHECK(load_arena("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.c.d.e. 600 IN A 192.0.2.99\nfoo. 600 IN A 192.0.2.99\nx.y. 600 IN A 192.0.2.99\n"
+                     "*. 600 IN A 192.0.2.99\n", ".", &ro));
+    zone_canon_rr_t rr[4];
+    for (int i = 0; i < 4; i++) CHECK(zone_canon_rr(&ro.records[i], &rr[i]));
+    h.labels = 0;
+    h.signer = &apex[12];
+    h.signer_len = 1;
+    size_t lw = zd_signed_data(b1, &h, &rr[3], 1);
+    for (int i = 0; i < 4; i++) {
+        size_t le = zd_signed_data_wild(b2, &h, &rr[i], 1);
+        CHECK(le == lw && memcmp(b1, b2, le) == 0 && zd_signed_data_wild_size(&rr[i], 1, 1, 0) == lw);
+    }
+    for (int i = 0; i < 4; i++) free(rr[i].wire);
+    zone_arena_destroy(&ro);
     free(wild.wire);
     free(expd.wire);
     free(unrel.wire);
