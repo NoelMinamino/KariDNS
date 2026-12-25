@@ -15677,6 +15677,18 @@ static void klater_cases(void) {
     kc_change(zn, s, KDB_CH_DELETE, 0, 0, false);
 }
 /* 0.8: a changed version that nobody waits for goes to the store alone; how many may be on their way */
+/* the active configuration with another fetch-rate or notify mode: a copy that is published in its place, as a reload does (its readers are other threads); back with kcfg_back() */
+static server_config_t *kcfg_other(uint32_t fetch_rate, uint8_t notify_mode) {
+    static server_config_t pool[8];
+    static int used;
+    server_config_t *const o = atomic_load_explicit(&g_config_db.active, memory_order_acquire), *const n = &pool[used++ % 8];
+    memcpy(n, o, sizeof(*n));
+    n->database.fetch_rate = fetch_rate;
+    n->notify_mode = notify_mode;
+    atomic_store_explicit(&g_config_db.active, n, memory_order_release);
+    return o;
+}
+static void kcfg_back(server_config_t *o) { atomic_store_explicit(&g_config_db.active, o, memory_order_release); }
 static _Atomic bool g_kbulk_drain;
 static void *kbulk_drain(void *a) {                                       /* (the bucket of fetch-rate stays empty while this runs) */
     while (atomic_load(&g_kbulk_drain)) {
@@ -15721,11 +15733,8 @@ static void kbulk_cases(void) {
     for (int i = 0; i < 2000 && kwin_told(zm, &other) < 1; i++) usleep(1000);
     /* fetch-rate: no token is left for a version that no query waits for: it is not asked for, and it is once there are tokens again */
     if (in_memory(zm)) CHECK(evict_zone(zm));
+    server_config_t *const cfg0 = kcfg_other(1, 0);
     {
-        server_config_t *const cfg = acquire_config_snapshot();              /* (the cache thread takes it from here) */
-        CHECK(cfg != NULL);
-        if (cfg) cfg->database.fetch_rate = 1;
-        release_config_snapshot(cfg);
         for (int i = 0; i < 500 && st_field("fetch", "rate") != 1; i++) usleep(10000);
         CHECK(st_field("fetch", "rate") == 1);
     }
@@ -15741,9 +15750,7 @@ static void kbulk_cases(void) {
     kc_req_t *const r3 = kc_want(zm, 20000);
     CHECK_MSG(r3 != NULL, "the new version is not asked for once there are tokens again");
     {
-        server_config_t *const cfg = acquire_config_snapshot();
-        if (cfg) cfg->database.fetch_rate = 0;
-        release_config_snapshot(cfg);
+        kcfg_back(cfg0);
         for (int i = 0; i < 500 && st_field("fetch", "rate") != 0; i++) usleep(10000);
     }
     kc_send_pri(r3, sm, 3);
@@ -15791,10 +15798,7 @@ static void kwin_cases(void) {
         CHECK(attach_mem(zn, 10000));
         klater_mark(zn, t0 + 5000);
         CHECK(evict_zone(zn));
-        server_config_t *const cfg = acquire_config_snapshot();
-        CHECK(cfg != NULL);
-        const int mode0 = cfg ? (int)cfg->notify_mode : 0;
-        if (cfg && off) cfg->notify_mode = NOTIFY_MODE_EXPLICIT;
+        server_config_t *const cfg0 = off ? kcfg_other(0, NOTIFY_MODE_EXPLICIT) : NULL;
         kc_pri(zn, s, 2);
         kc_req_t *const r = kc_want(zn, 10000);
         CHECK_MSG(r != NULL, "%s was not asked for", zn);
@@ -15810,8 +15814,7 @@ static void kwin_cases(void) {
         CHECK_MSG(st && !in_memory(zn), "%s: %s, in memory %d", zn, kc_recstr(zn), in_memory(zn));
         for (int i = 0; off && i < 5000 && dbreg_notify_hold("default", zn, t0); i++) usleep(1000);        /* (the commit goes on for a moment after the record is written) */
         const int due = klater_due(t0 + 1000000, zn);
-        if (cfg) cfg->notify_mode = mode0;
-        release_config_snapshot(cfg);
+        if (cfg0) kcfg_back(cfg0);
         CHECK_MSG(due == !off, "%s: %d NOTIFY(s) wait after the settings changed (want %d)", off ? "nothing to tell any more" : "as before", due, !off);
         kc_change(zn, s, KDB_CH_DELETE, 0, 0, false);
     }
