@@ -571,5 +571,6 @@ tests/run_dot_test.sh
 tests/run_dot_load_test.sh
 tests/run_dot_hostile_test.sh
 tests/run_xot_test.sh
+tests/run_xot_interop_test.sh
 tests/xot_client.pl
 tests/tls_hostile.c
