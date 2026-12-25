@@ -447,7 +447,12 @@ int dns_dnssec_key_parse(const char *text, size_t len, const dns_dnssec_key_opts
     }
     if ((flags & DNSSEC_KEY_BIND_FILE) && !dns_dnssec_keyfile_check(text, len, err, errlen)) return -1;
     const kline_t *fmt = find_line(lines, nl, "Private-key-format");
-    if (!fmt || !((fmt->vlen == 4) && (memcmp(fmt->val, "v1.2", 4) == 0 || memcmp(fmt->val, "v1.3", 4) == 0))) {
+    bool known = fmt && fmt->vlen == 4 && (memcmp(fmt->val, "v1.2", 4) == 0 || memcmp(fmt->val, "v1.3", 4) == 0);
+    if (fmt && !known && (flags & DNSSEC_KEY_BIND_FILE) && fmt->vlen >= 4 && memcmp(fmt->val, "v1.", 3) == 0) {       /* BIND reads any version of major 1 */
+        known = true;
+        for (size_t i = 3; i < fmt->vlen; i++) if (fmt->val[i] < '0' || fmt->val[i] > '9') known = false;
+    }
+    if (!known) {
         set_err(err, errlen, "the key content has no \"Private-key-format: v1.2\" or \"v1.3\" line");
         return -1;
     }

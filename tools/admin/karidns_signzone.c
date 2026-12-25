@@ -1521,7 +1521,7 @@ static const char *split_out_path(const char *path, char **dir) {
 
 /* The key directory (-K): the private key of a DNSKEY of the zone is K<zone>+aaa+ttttt.private there (BIND dnssec-signzone without keys on the command line).  The directory was opened
  * before the sandbox; here the file is opened below it. */
-static const char *g_keyload_error;      /* BIND's words, when a private key of the zone's DNSKEYs is in a file BIND would refuse */
+static const char *g_keyload_error;      /* BIND's words, when the .private file of a DNSKEY of the zone is damaged or holds another key: BIND stops there */
 
 static bool try_key_file(unsigned alg, unsigned tag, const uint8_t *rd, size_t rl, unsigned flags, dns_dnssec_key_t *k, dns_dnssec_keymeta_t *meta, int *open_errno) {
     char name[600];
@@ -1536,10 +1536,18 @@ static bool try_key_file(unsigned alg, unsigned tag, const uint8_t *rd, size_t r
     char err[SZ_ERR];
     bool ok = dns_dnssec_key_parse(text, tl, &bind_file, k, err, sizeof(err)) == 0;
     dns_dnssec_keymeta_parse(text, tl, meta);
+    /* (a key of an algorithm this program does not sign with - RSA/SHA-1 - is not used and not an error: BIND signs with it) */
+    const dns_dnssec_alg_t *a = dns_dnssec_alg_find(alg);
+    bool used = a && a->sign != DNSSEC_SIGN_REFUSE;
     static char refused[SZ_ERR];
-    if (!ok && !dns_dnssec_keyfile_check(text, tl, refused, sizeof(refused))) {
-        const char *why = strrchr(refused, ':');          /* "line N (\"Name:\"): why" */
-        g_keyload_error = why ? why + 2 : refused;
+    if (!ok && used) {
+        const char *why = "private key is invalid";
+        if (tl == 0) why = "end of file";
+        else if (!dns_dnssec_keyfile_check(text, tl, refused, sizeof(refused))) {
+            const char *colon = strrchr(refused, ':');    /* "line N (\"Name:\"): why" */
+            why = colon ? colon + 2 : refused;
+        }
+        g_keyload_error = why;
     }
     OPENSSL_cleanse(text, tl);
     free(text);
@@ -1548,6 +1556,16 @@ static bool try_key_file(unsigned alg, unsigned tag, const uint8_t *rd, size_t r
     size_t ml = dns_dnssec_dnskey_rdata(k->pkey, k->algorithm, (uint16_t)flags, mine, sizeof(mine));
     if (k->algorithm != alg || ml != rl || memcmp(mine + 4, rd + 4, rl - 4) != 0) {         /* (the flags may differ: the key is the key by its public part) */
         warnf("%s: it is not the key of the DNSKEY of the zone", name);
+        /* two keys may have one tag: the file is then the other one's, and BIND goes on without it; a key that has another tag means the file is damaged.  The other one may be a KSK
+         * where this DNSKEY is a ZSK, or revoked: the flags are part of the tag. */
+        bool same_tag = false;
+        for (unsigned v = 0; v < 4 && k->algorithm == alg && ml >= 4 && !same_tag; v++) {
+            unsigned f = (flags & ~(unsigned)(ZD_KEYFLAG_SEP | ZD_KEYFLAG_REVOKE)) | (v & 1 ? ZD_KEYFLAG_SEP : 0) | (v & 2 ? ZD_KEYFLAG_REVOKE : 0);
+            mine[0] = (uint8_t)(f >> 8);
+            mine[1] = (uint8_t)f;
+            same_tag = dns_dnssec_key_tag(mine, ml) == tag;
+        }
+        if (used && !same_tag) g_keyload_error = "private key is invalid";
         dns_dnssec_key_free(k);
         return false;
     }

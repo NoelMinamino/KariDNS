@@ -768,6 +768,20 @@ static void test_bind_file_lines(void) {
     snprintf(t, sizeof(t), "%sSuccessor:7\n", good);                       /* the text of a database is read as before */
     CHECK(dns_dnssec_key_parse(t, strlen(t), NULL, &k, err, sizeof(err)) == 0);
     dns_dnssec_key_free(&k);
+    static const struct { const char *version; bool file_ok, db_ok; } ver[] = {          /* a file: any version of major 1, as BIND; else v1.2 and v1.3 */
+        { "v1.3", true, true }, { "v1.4", true, false }, { "v1.0", true, false }, { "v1.10", true, false }, { "v2.0", false, false }, { "v1.", false, false }, { "v1.x", false, false },
+    };
+    char *rest = strchr(good, '\n');
+    CHECK(rest != NULL);
+    for (size_t i = 0; rest && i < sizeof(ver) / sizeof(ver[0]); i++) {
+        snprintf(t, sizeof(t), "Private-key-format: %s%s", ver[i].version, rest);
+        int rc = dns_dnssec_key_parse(t, strlen(t), &file, &k, err, sizeof(err));
+        CHECK((rc == 0) == ver[i].file_ok);
+        if (rc == 0) dns_dnssec_key_free(&k);
+        rc = dns_dnssec_key_parse(t, strlen(t), NULL, &k, err, sizeof(err));
+        CHECK((rc == 0) == ver[i].db_ok);
+        if (rc == 0) dns_dnssec_key_free(&k);
+    }
 }
 
 /* the timing metadata of key files and the rules of BIND 9.20 (dst_api.c dst_key_is_*(), dnssec.c dns_dnssec_keyactive(), dns_dnssec_get_hints(), syncpublish(), syncdelete()) */

@@ -671,6 +671,26 @@ esac
     # and with -S: a damaged private key of a key in the zone's DNSKEY RRset stops the run
     [ -s inp1 ] && smart_cmp s15_refused_zonekey inp1 ""
     [ -s inp1 ] && { [ "$brc" != 0 ] && [ "$orc" != 0 ] || cmpfail "a damaged private key of the zone, with -S: BIND exit $brc, ours $orc"; }
+    # any other damage of the private file of a key of the zone stops the run, without -S and with it: no "Name: value" line, an empty file, another major version, a key cut short
+    for dmg in notline comment empty v2 cut; do
+        case $dmg in
+            notline) { cat pz1.saved; echo 'hello world'; } > kd/$pz1.private ;;
+            comment) { cat pz1.saved; echo '; Successor: 7'; } > kd/$pz1.private ;;
+            empty)   : > kd/$pz1.private ;;
+            v2)      sed 's/v1\.[0-9]*/v2.0/' pz1.saved > kd/$pz1.private ;;
+            cut)     sed 's/^\(PrivateKey: .\{20\}\).*/\1/' pz1.saved > kd/$pz1.private ;;
+        esac
+        if [ -s inp1 ]; then
+            dnssec-signzone -K kd -o $ZONE -f dm.b -s $INC -e $EXP inp1 >dm.b.out 2>&1; brc=$?
+            "$SZ" sign -K kd -o $ZONE -f dm.o -s $INC -e $EXP inp1 >dm.o.out 2>&1; orc=$?
+            nc=$((nc + 1)); [ "$brc" != 0 ] && [ "$brc" = "$orc" ] || cmpfail "a damaged private key ($dmg), without -S: BIND exit $brc, ours $orc" dm.b.out dm.o.out
+            smart_cmp s15_damaged_$dmg inp1 ""
+            [ "$brc" != 0 ] && [ "$orc" != 0 ] || cmpfail "a damaged private key ($dmg), with -S: BIND exit $brc, ours $orc"
+        fi
+    done
+    # a later minor version of the format is read
+    sed 's/v1\.[0-9]*/v1.4/' pz1.saved > kd/$pz1.private
+    [ -s inp1 ] && smart_cmp s16_minor_version inp1 ""
     for good in 'Successor: 7 8' 'Activate: 20200101000000 x'; do
         { cat pz1.saved; printf '%s\n' "$good"; } > kd/$pz1.private
         [ -s inp1 ] && smart_cmp s16_taken inp1 ""
