@@ -1,7 +1,7 @@
 #!/usr/bin/perl
 # tls_link_mutants.pl - every rule of the link between the Backend and karidns-tls (0.8 A3) has a test that fails without it.
 #
-# Each mutant leaves one rule out of tls_ring.c, tls_conn.c, dns_tls_conn.c, tls_proxy.c or karidns_tls.c, in a scratch copy, and the test named with it must fail:
+# Each mutant leaves one rule out of tls_ring.c, tls_conn.c, dns_tls_conn.c, tls_proxy.c, tls_share.c or karidns_tls.c, in a scratch copy, and the test named with it must fail:
 #   unit    test_tls_link (the cases, and a short model)
 #   model   test_tls_link model RUNS: found by both sides against each other alone, without a case that was written for it
 #   bell    test_tls_bell bells (one thread, real descriptors)
@@ -33,7 +33,34 @@ my $CC = $ENV{CC} || 'cc';
 my ($R, $F, $B, $P, $K) = ('src/tls/tls_ring.c', 'src/tls/tls_conn.c', 'src/server/core/dns_tls_conn.c', 'src/tls/tls_proxy.c', 'src/tls/karidns_tls.c');
 
 # [ test, name, file, text (exactly once in the file), its replacement, ... ]; a text "path:text" is one of another file
+my $S = 'src/tls/tls_share.c';
 my @m = (
+    # ---- the share of the handshakes (tls_share.c, and its use in tls_proxy.c)
+    ['proxy', 'share: the double', $S, '* 10 * (int64_t)s->percent;', '* 20 * (int64_t)s->percent;'],
+    ['proxy', 'share: what is saved up has no end', $S, '    if (s->credit_us > TLS_SHARE_BURST_US) s->credit_us = TLS_SHARE_BURST_US;', ''],
+    ['proxy', 'share: the same time counts again', $S, '    s->at_ms = now_ms;', ''],
+    ['proxy', 'share: a change holds for the time before it', $S, '  if (s->percent) (void)tls_share_count(s, now_ms);', '  if (s->percent) s->at_ms = s->at_ms;'],
+    ['proxy', 'share: a change makes good all debts', $S, "  else s->credit_us = TLS_SHARE_BURST_US;\n", "  s->credit_us = TLS_SHARE_BURST_US;\n"],
+    ['proxy', 'share: the wait ends too early', $S, '(10 * (int64_t)s->percent) + 1; }', '(10 * (int64_t)s->percent); }'],
+    ['proxy', 'share: a line at once', $S, 'now_ms - s->since_ms < TLS_SHARE_LONG_MS || ', ''],
+    ['proxy', 'share: a line at every step', $S, ' || (s->said_ms >= 0 && now_ms - s->said_ms < TLS_SHARE_SAY_MS)', ''],
+    ['proxy', 'share: the waiting is never over', $S, '  if (s->credit_us >= TLS_SHARE_BURST_US / 2) s->since_ms = -1;', '  '],
+    ['proxy', 'sources: each address of an IPv6 network by itself', $S, 'sin6_addr, 8);', 'sin6_addr.s6_addr[8], 8);'],
+    ['proxy', 'sources: no secret', $S, '  x ^= t->secret; ', '  '],
+    ['proxy', 'sources: nothing is forgotten', $S, 't->used_us[i] >> s : 0;', 't->used_us[i] : 0;'],
+    ['proxy', 'sources: the rest of a second is lost', $S, '  t->at_ms += s * 1000;', '  t->at_ms = now_ms;'],
+    ['proxy', 'sources: the number wraps', $S, '*u = us < (int64_t)(UINT32_MAX / 2 - *u) ? *u + (uint32_t)us : UINT32_MAX / 2;', '*u += (uint32_t)us;'],
+    ['proxy', 'next: begun or not is the same', $S, ' * 2 + !begun; }', ' * 2; }'],
+    ['proxy', 'next: every source is the same', $S, 'return t->used_us[source % TLS_SOURCES] / TLS_SOURCE_STEP_US * 2', 'return 0'],
+    ['proxy', 'handshakes: the share is not looked at', $P, 'i < HANDSHAKES && p->shake && may; i++', 'i < HANDSHAKES && p->shake; i++'],
+    ['proxy', 'handshakes: a step costs nothing', $P, '    tls_share_spend(&p->share, us);', ''],
+    ['proxy', 'handshakes: a step is not counted for its source', $P, '    tls_source_spend(&p->sources, k->source, us);', ''],
+    ['proxy', 'handshakes: the oldest is next', $P, '    client_t *const k = shake_next(p);', '    client_t *const k = p->shake;'],
+    ['proxy', 'handshakes: nobody has begun', $P, '    if (wrote) k->begun = true;', ''],
+    ['proxy', 'handshakes: awake while they wait', $P, '(p->shake && tls_share_may(&p->share)) ||', 'p->shake ||'],
+    ['proxy', 'handshakes: asleep when their time has come', $P, '        if (ms < 0 || w < ms) ms = w;', '        (void)w;'],
+    ['proxy', 'handshakes: a client that waits is counted at every look', $P, '    k->delayed = true;', ''],
+    ['proxy', 'handshakes: the option is ignored', $P, '  if (m->handshake_share) tls_share_set(&p->share, m->handshake_share, now_ms());', ''],
     # ---- the mutants of the model of the design, 9.1 (the ones for zone transfers come with these)
     ['model', '1 a generation is used twice', $B, '.gen = ++b->gen, .from', '.gen = b->gen ? b->gen : ++b->gen, .from'],
     ['model', '2 a query is taken without room for its answer', $B, 'return b->broken || (c > 0 && room >= (int64_t)b->reserve);', 'return b->broken || c > 0;'],
@@ -264,7 +291,7 @@ sub run_one {
         spew("$d/$f", $t);
     }
     my $prog = $test eq 'bell' ? 'test_tls_bell' : $test eq 'proxy' ? 'test_tls_proxy' : 'test_tls_link';
-    my $more = $test eq 'proxy' ? 'src/tls/karidns_tls.c src/tls/tls_proxy.c src/tls/tls_ctx.c src/tls/tls_msg.c -lssl -lcrypto' : '';
+    my $more = $test eq 'proxy' ? 'src/tls/karidns_tls.c src/tls/tls_proxy.c src/tls/tls_ctx.c src/tls/tls_msg.c src/tls/tls_share.c -lssl -lcrypto' : '';
     my $cmd = "cd '$d' && $CC -std=c11 -O1 -g -w -D_GNU_SOURCE -DKARIDNS_UNIT_TEST=1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -Isrc/lib -Isrc/tls -Isrc/server/core "
         . "tests/$prog.c src/tls/tls_ring.c src/tls/tls_conn.c src/server/core/dns_tls_conn.c src/lib/dns_log_front.c $more -o t -lpthread > build.log 2>&1";
     if ($test ne 'lint' && system($cmd) != 0) { print "BAD MUTANT  $name: does not build\n" . slurp("$d/build.log"); return 2; }

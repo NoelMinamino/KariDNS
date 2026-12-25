@@ -11,7 +11,9 @@
 #   H  the Backend crashes under load: without restart-on-crash the server and karidns-tls end; with it both are there again
 #   I  an update of a zone with 200,000 names, sent over TLS: the queries over TLS go on while the next version of the zone is made
 #   J  karidns-tls ends while the Backend has no descriptor left (TCP connections under a low limit): the log says it, and DNS over TLS comes back by itself when there are some again
-# At each end: tls.unanswered 0, tls.link_broken 0 (but in G).  SKIP (exit 0, with the reason) without FreeBSD, perl or the openssl command.  About 110 s.
+#   K  tls-handshake-share: a flood of new connections gets no more CPU time than that (measured by the server, so the speed of the host does not matter), the connections that are there lose nothing,
+#      the log says it once, and a reload takes the limit away.  (The other parts have no limit: they open thousands of connections and look for losses)
+# At each end: tls.unanswered 0, tls.link_broken 0 (but in G).  SKIP (exit 0, with the reason) without FreeBSD, perl or the openssl command.  About 120 s.
 set -u
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -66,6 +68,7 @@ tls main { cert-file "$W/a.crt"; key-file "$W/a.key"; };
 tls noticket { cert-file "$W/a.crt"; key-file "$W/a.key"; session-tickets no; };
 options { pid-file "none"; $USER_OPT port $P; tls-proxy-path "$W/karidns-tls"; listen-on { 127.0.0.1; }; listen-on-v6 { none; };
   listen-on port $T tls main { 127.0.0.1; }; listen-on port $T2 tls noticket { 127.0.0.1; };
+  tls-handshake-share ${SHARE:-unlimited};
   ${1:-}
 };
 control-channel { socket "$W/ctl.sock"; secret "$SECRET"; algorithm hmac-sha256; };
@@ -325,6 +328,32 @@ udp_ok && pass "... UDP goes on" || fail "UDP while the descriptors are used up"
 kill "$HOLD" 2>/dev/null; wait "$HOLD" 2>/dev/null
 wait_for 40 dot_ok && pass "... and DNS over TLS is back when the connections have gone" || fail "DNS over TLS did not come back: $(grep -v Control "$W/s.log" | tail -6)"
 clean "lost links"
+stop
+
+# ---------------------------------------------------------------- K
+SHARE="2%"; conf
+: > "$W/s.log"
+start; wait_for 10 dot_ok || fail "no answer over TLS with tls-handshake-share"
+ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time * 1000'; }
+load kept -c 4 +keepopen -Q 2000 -l 8; KEPT=$LP
+sleep 1
+t0=$(ms); c0=$(stat_of handshake_cpu_ms)
+load flood -c 30 --no-tls-resume -l 5; wait "$LP"
+c1=$(stat_of handshake_cpu_ms); t1=$(ms)
+most=$(((t1 - t0) * 2 / 100 + 200))        # (what was saved up, 100 ms, and 100 ms for a last step on any host)
+[ $((c1 - c0)) -gt 0 ] && [ $((c1 - c0)) -le "$most" ] && [ "$(stat_of handshakes_delayed)" -gt 0 ] && pass "a flood of handshakes: $((c1 - c0)) ms of CPU in $((t1 - t0)) ms, $most at most; $(stat_of handshakes_delayed) had to wait" \
+    || fail "a flood of handshakes: $((c1 - c0)) ms of CPU in $((t1 - t0)) ms, $most at most; $(stat_of handshakes_delayed) had to wait"
+wait "$KEPT"
+no_loss kept "the connections that were there"
+[ "$(grep -c 'new clients have to wait for their handshakes: these use all of tls-handshake-share, 2 % of a CPU' "$W/s.log")" = 1 ] && pass "the log says it once" || fail "the log: $(grep -c 'have to wait' "$W/s.log") lines"
+ctl stats -f prometheus 2>/dev/null | grep -q '^karidns_tls_handshakes_delayed_total [1-9]' && pass "... and so does karictl stats" || fail "karictl stats: $(ctl stats -f prometheus 2>&1 | grep handshake)"
+sed -i '' 's/tls-handshake-share [^;]*;/tls-handshake-share unlimited;/' "$W/s.conf"
+ctl reload >/dev/null || fail "the reload"
+d0=$(stat_of handshakes_delayed); h0=$(stat_of handshakes)
+load flood2 -c 30 --no-tls-resume -N 300; wait "$LP"
+no_loss flood2 "without the limit, by a reload"
+[ "$(stat_of handshakes_delayed)" = "$d0" ] && [ $(($(stat_of handshakes) - h0)) -ge 300 ] && pass "... and nobody waits" || fail "after the reload: $(stat_of handshakes_delayed) had to wait, before $d0"
+clean "handshakes that wait"
 stop
 
 ! pgrep -f "$W/karidns-tls" >/dev/null && ! pgrep -f "$W/s.conf" >/dev/null && pass "no process is left at the end" || fail "left: $(pgrep -lf "$W")"

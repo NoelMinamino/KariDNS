@@ -380,5 +380,6 @@
 "ephemeral"
 "tls-port"
 "tls-clients"
+"tls-handshake-share"
 "tls-idle-timeout"
 "tls-proxy-path"

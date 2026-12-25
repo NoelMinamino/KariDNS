@@ -917,6 +917,7 @@ typedef struct {
 } tls_listen_t;
 #define KARIDNS_TLS_DEFAULT_PORT 853          /* RFC 7858 3.1 */
 #define KARIDNS_TLS_CLIENTS_DEFAULT 200
+#define KARIDNS_TLS_SHARE_DEFAULT 25   /* percent of a CPU */
 #define KARIDNS_TLS_CLIENTS_MAX 1000
 #define KARIDNS_TLS_IDLE_DEFAULT_MS 30000
 #define KARIDNS_TLS_HANDSHAKE_MAX_MS 10000
@@ -960,6 +961,7 @@ typedef struct server_config_s {
   uint16_t tls_port;            /* options { tls-port }: the port of a `listen-on tls` without one; 0 = 853 */
   uint32_t tls_clients;         /* options { tls-clients } (restart-only): DNS-over-TLS connections at the same time; 0 = 200 */
   uint32_t tls_idle_timeout;    /* options { tls-idle-timeout }: ms; 0 = not written (cfg_tls_idle_ms()) */
+  uint32_t tls_handshake_share; /* options { tls-handshake-share }: the CPU time that new TLS handshakes may use, percent of one CPU; 100 = unlimited; 0 = not written */
   char *tls_proxy_path;         /* options { tls-proxy-path } (restart-only): the karidns-tls program; NULL = KARIDNS_TLS_DEFAULT_PROXY_PATH */
   aml_t *blackhole;             /* options { blackhole }: requests from a matching address are dropped; NULL = not written (BIND default none) */
   char *user;
@@ -1092,6 +1094,7 @@ static inline int cfg_tcp_rcvbuf(const server_config_t *c) { return c->tcp_rcvbu
 static inline int cfg_tcp_sndbuf(const server_config_t *c) { return c->tcp_sndbuf_set ? c->tcp_sndbuf : c->tcp_window; }
 /* the DNS-over-TLS settings with their defaults */
 static inline uint32_t cfg_tls_clients(const server_config_t *c) { return c->tls_clients ? c->tls_clients : KARIDNS_TLS_CLIENTS_DEFAULT; }
+static inline uint32_t cfg_tls_handshake_share(const server_config_t *c) { return c->tls_handshake_share ? c->tls_handshake_share : KARIDNS_TLS_SHARE_DEFAULT; }
 /* The time limits of BIND 9.20 hold for its TLS connections as for TCP: tcp-idle-timeout and tcp-initial-timeout, when they are written; tls-idle-timeout goes before.  Not written: 30 s, BIND's default
  * for both (plain TCP has 10 s here: a new TLS connection costs both sides a handshake) */
 static inline uint32_t cfg_tls_idle_ms(const server_config_t *c) {

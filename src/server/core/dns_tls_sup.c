@@ -79,6 +79,7 @@ static void profiles_from(tls_sup_t *s, const server_config_t *cfg) {
   s->idle_ms = cfg_tls_idle_ms(cfg);
   s->initial_ms = cfg_tls_initial_ms(cfg);
   s->handshake_ms = cfg_tls_handshake_ms(cfg);
+  s->share = cfg_tls_handshake_share(cfg);
   for (int p = 0; p < cfg->tls_profile_count && p < KARIDNS_TLS_PROFILES_MAX; p++) {
     const tls_profile_t *t = &cfg->tls_profiles[p];
     uint32_t bits = 0;
@@ -150,6 +151,7 @@ static void send_profiles(tls_sup_t *s, uint32_t listeners, uint32_t refused) {
   end.idle_ms = s->idle_ms;
   end.initial_ms = s->initial_ms;
   end.handshake_ms = s->handshake_ms;
+  end.handshake_share = s->share;
   if (!child_send_fds(s->ctl_fd, &end, sizeof(end), NULL, 0)) syslog(LOG_ERR, "[TLS] (tls.cert.refused) cannot tell karidns-tls to use the certificates: %m");
 }
 

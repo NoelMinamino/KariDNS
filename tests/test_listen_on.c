@@ -491,6 +491,10 @@ static void test_tls(void) {
         { "options { tls-clients 1001; };", "tls-clients" },
         { "options { tls-idle-timeout 30000; };", "tls-idle-timeout: 30000 is more than the maximum" },
         { "options { tls-proxy-path \"\"; };", "tls-proxy-path" },
+        { "options { tls-handshake-share 0; };", "tls-handshake-share takes 'unlimited' or 1% to 100%" }, { "options { tls-handshake-share 101%; };", "tls-handshake-share takes" },
+        { "options { tls-handshake-share 25%%; };", "tls-handshake-share takes" }, { "options { tls-handshake-share -5; };", "tls-handshake-share takes" },
+        { "options { tls-handshake-share 99999999999999999999; };", "tls-handshake-share takes" }, { "options { tls-handshake-share many; };", "tls-handshake-share takes" },
+        { "options { tls-handshake-share; };", "tls-handshake-share takes" }, { "options { tls-handshake-share 25 }", "" }, { "view v { tls-handshake-share 25; };", "tls-handshake-share" },
     };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) CHECK(fails_with(bad[i].text, bad[i].want));
     char many[2048] = "";
@@ -512,6 +516,15 @@ static void test_tls(void) {
     free_server_config_fields(&c);
     CHECK(parse_cap("options { };", &c, err, sizeof(err)) && cfg_tls_clients(&c) == 200 && cfg_tls_idle_ms(&c) == 30000 && strstr(cfg_tls_proxy_path(&c), "/karidns-tls") != NULL);
     free_server_config_fields(&c);
+    static const struct { const char *text; uint32_t share; } share[] = {
+        { "", 25 }, { "tls-handshake-share 1;", 1 }, { "tls-handshake-share 40%;", 40 }, { "tls-handshake-share 100%;", 100 }, { "tls-handshake-share unlimited;", 100 },
+    };
+    for (size_t i = 0; i < sizeof(share) / sizeof(share[0]); i++) {
+        char text[200];
+        snprintf(text, sizeof(text), "options { %s };", share[i].text);
+        CHECK(parse_cap(text, &c, err, sizeof(err)) && cfg_tls_handshake_share(&c) == share[i].share);
+        free_server_config_fields(&c);
+    }
     /* the time limits of TCP hold for TLS when they are written, and tls-idle-timeout goes before that of an idle connection */
     static const struct { const char *text; uint32_t idle, initial, handshake; } limits[] = {
         { "", 30000, 30000, 10000 }, { "tcp-idle-timeout 100;", 10000, 10000, 10000 }, { "tcp-initial-timeout 50;", 30000, 5000, 5000 }, { "tcp-initial-timeout 200;", 30000, 20000, 10000 },

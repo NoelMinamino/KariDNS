@@ -86,7 +86,7 @@ static const char k_vocab[] =
     "store-scrub-interval store-segment-size store-table-memory store-threads storeop stub subdomain suffix support-ixfr suppress-initial-notify svcb "
     "synth-from-dnssec syslog tag tcp-advertised-timeout tcp-clients tcp-connection-reuse tcp-idle-timeout tcp-initial-timeout tcp-keepalive "
     "tcp-keepalive-timeout tcp-listen-queue tcp-mss tcp-only tcp-receive-buffer tcp-reuse-timeout tcp-self tcp-send-buffer tcp-window text timestamp tinydns tkey "
-    "tkey-dhkey tkey-domain tkey-gssapi-credential tkey-gssapi-keytab tls tls-clients tls-idle-timeout tls-port tls-proxy-path tlsa tlsstats tlsv1.2 tlsv1.3 topology trace transfer-acl-match transfer-failures-above "
+    "tkey-dhkey tkey-domain tkey-gssapi-credential tkey-gssapi-keytab tls tls-clients tls-handshake-share tls-idle-timeout tls-port tls-proxy-path tlsa tlsstats tlsv1.2 tlsv1.3 topology trace transfer-acl-match transfer-failures-above "
     "transfer-fetch-timeout transfer-format transfer-message-size transfer-source transfer-source-v6 transfers transfers-in transfers-out "
     "transfers-per-ns transport treat-cr-as-space true trust-anchor-telemetry trust-anchors trusted-keys try-tcp-refresh tsig tsig-key txt type "
     "udp-bufsize udp-receive udp-receive-buffer udp-recvbuf-size udp-send-buffer udp-sndbuf-size unix unixtime unlimited unmatched update "

@@ -22,6 +22,7 @@
 #include "dns_parent_watch.h"
 #include "tls_conn.h"
 #include "tls_ctx.h"
+#include "tls_share.h"
 
 #define RECORD 16384                       /* one TLS record of plain text */
 #define ROUNDS 8                           /* reads and writes of one connection before the others get their turn */
@@ -48,6 +49,9 @@ typedef struct client {                    /* by slot, beside its tls_conn_t */
   bool lost;                               /* the TCP connection was reset */
   bool full;                               /* the socket takes no more: EVFILT_WRITE says when */
   bool more;                               /* the reads of this turn were used up: there may be more in the socket, and no event will say so */
+  bool begun;                              /* the handshake: we have answered the ClientHello */
+  bool delayed;                            /* ... and it has had to wait for its share of the CPU */
+  uint16_t source;                         /* its place in tls_sources_t */
   uint8_t reads;                           /* left in this turn */
   struct client *next;
 } client_t;
@@ -65,6 +69,8 @@ struct tls_proxy {
   client_t *cl;
   tls_chunk_t *chunk;
   client_t *shake, *shake_last;
+  tls_share_t share;                       /* how much of the CPU they may have */
+  tls_sources_t sources;
   unsigned nopen;                          /* clients' sockets here */
   tls_sleeper_t sleeper;
   int64_t tick_ms, deadline_ms;            /* the last look at the deadlines, and the next one of them (-1: none) */
@@ -89,9 +95,15 @@ void tls_log(int prio, const char *fmt, ...) {
 
 #ifdef KARIDNS_UNIT_TEST
 _Atomic int64_t g_tls_test_later_ms;       /* so much later than it is (never less) */
+_Atomic int64_t g_tls_test_clock_ms = -1;  /* it is this late, until the test says something else; -1: the real time */
+_Atomic int g_tls_test_step_us = -1;       /* what each step of a handshake costs in which we send something; -1: the real cost */
+_Atomic int g_tls_test_source = -1;        /* the source of the next clients; -1: that of their address */
 #endif
 static int64_t now_ms(void) {
   struct timespec ts;
+#ifdef KARIDNS_UNIT_TEST
+  if (atomic_load(&g_tls_test_clock_ms) >= 0) return atomic_load(&g_tls_test_clock_ms);
+#endif
   clock_gettime(CLOCK_MONOTONIC, &ts);
 #ifdef KARIDNS_UNIT_TEST
   ts.tv_sec += (time_t)(atomic_load(&g_tls_test_later_ms) / 1000);
@@ -225,6 +237,56 @@ static void shake_step(tls_proxy_t *p, client_t *k, int64_t now) {
   tls_front_again(&p->f, c);               /* (its first query may have come with the last octets of the handshake: no event says so) */
 }
 
+static int64_t cpu_us(void) {
+  struct timespec ts;
+  return clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0 ? (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000 : 0;
+}
+
+/* Who is next.  When they do not wait for each other it does not matter, and it is the one that came first */
+static client_t *shake_next(const tls_proxy_t *p) {
+  client_t *best = p->shake;
+  if (p->share.percent == 0 || !best->next) return best;
+  uint32_t low = UINT32_MAX;
+  for (client_t *k = p->shake; k; k = k->next) {
+    const uint32_t r = tls_source_rank(&p->sources, k->source, k->begun);
+    if (r >= low) continue;
+    low = r;
+    best = k;
+  }
+  return best;
+}
+
+/* The handshakes that can go on, as many as a turn and tls-handshake-share allow.  Resumption, tickets and the certificate of a client are a part of them and cost what they cost */
+static void shake(tls_proxy_t *p, int64_t now) {
+  bool may = tls_share_count(&p->share, now);
+  tls_sources_count(&p->sources, now);
+  for (int i = 0; i < HANDSHAKES && p->shake && may; i++) {
+    client_t *const k = shake_next(p);
+    not_shaking(p, k);
+    const uint64_t w0 = BIO_number_written(SSL_get_wbio(k->ssl));
+    const int64_t c0 = cpu_us();
+    shake_step(p, k, now);
+    int64_t us = cpu_us() - c0;
+    const bool wrote = BIO_number_written(SSL_get_wbio(k->ssl)) != w0;
+#ifdef KARIDNS_UNIT_TEST
+    if (atomic_load(&g_tls_test_step_us) >= 0) us = wrote ? atomic_load(&g_tls_test_step_us) : 0;
+#endif
+    if (wrote) k->begun = true;
+    tls_share_spend(&p->share, us);
+    tls_source_spend(&p->sources, k->source, us);
+    atomic_fetch_add_explicit(&p->c.shm->handshake_cpu_us, (uint64_t)us, memory_order_relaxed);
+    may = tls_share_may(&p->share);
+  }
+  if (may || !p->shake) return;
+  unsigned n = 0;
+  for (client_t *k = p->shake; k; k = k->next, n++) {
+    if (!k->delayed) count(&p->c.shm->handshakes_delayed);
+    k->delayed = true;
+  }
+  if (tls_share_say(&p->share, now))
+    tls_log(LOG_NOTICE, "new clients have to wait for their handshakes: these use all of tls-handshake-share, %u %% of a CPU; %u wait now (said once a minute at most)", p->share.percent, n);
+}
+
 /* What is queued for the client.  true: some of it went */
 static bool serve_write(tls_proxy_t *p, tls_conn_t *c, client_t *k, int64_t now) {
   const size_t n = k->full ? 0 : tls_front_gather(&p->f, c, p->rec, k->wlen ? k->wlen : sizeof(p->rec));
@@ -295,7 +357,14 @@ static bool open_one(tls_proxy_t *p, const tls_open_msg_t *m, int fd, int64_t no
     return c != NULL;                      /* (not taken: its CLOSED goes to the Backend) */
   }
   client_t *const k = client_of(p, c);
-  *k = (client_t){ .ssl = ssl, .fd = fd, .set = p->ctx_set[m->listener] };
+  struct sockaddr_storage from;
+  socklen_t fl = sizeof(from);
+  memset(&from, 0, sizeof(from));
+  (void)getpeername(fd, (struct sockaddr *)&from, &fl);      /* (a client that is gone by now has none: all of those are one source) */
+  *k = (client_t){ .ssl = ssl, .fd = fd, .set = p->ctx_set[m->listener], .source = (uint16_t)tls_source_of(&p->sources, &from) };
+#ifdef KARIDNS_UNIT_TEST
+  if (atomic_load(&g_tls_test_source) >= 0) k->source = (uint16_t)atomic_load(&g_tls_test_source);
+#endif
   p->nopen++;
   BIO_set_callback_ex(SSL_get_rbio(ssl), on_socket);
   BIO_set_callback_arg(SSL_get_rbio(ssl), (char *)k);
@@ -436,6 +505,7 @@ static void end_of_set(tls_proxy_t *p, const tls_ctx_msg_t *m) {
   if (m->idle_ms) p->f.idle_ms = m->idle_ms;
   if (m->initial_ms) p->f.initial_ms = m->initial_ms;
   if (m->handshake_ms) p->f.handshake_ms = m->handshake_ms;
+  if (m->handshake_share) tls_share_set(&p->share, m->handshake_share, now_ms());
   atomic_store_explicit(&p->c.shm->listeners_down, down, memory_order_relaxed);
   atomic_store_explicit(&p->c.shm->set_refused, m->refused + p->set_refused, memory_order_relaxed);
   atomic_store_explicit(&p->c.shm->set_seq, m->seq, memory_order_release);
@@ -515,11 +585,7 @@ static bool turn(tls_proxy_t *p) {
   tls_conn_t *c;
   /* (about once each: one that is named again is behind the others.  One more than are open: a connection that was not taken is not among them, and its name must go too) */
   for (unsigned i = p->nopen + 1; i > 0 && (c = tls_front_next(f)) != NULL; i--) serve(p, c, now);
-  for (int i = 0; i < HANDSHAKES && p->shake; i++) {
-    client_t *const k = p->shake;
-    not_shaking(p, k);
-    shake_step(p, k, now);
-  }
+  if (p->shake) shake(p, now);
   if (p->openings && p->committed) open_some(p, now);
   if (now - p->tick_ms >= TICK_MS || (p->deadline_ms >= 0 && now >= p->deadline_ms)) {
     p->tick_ms = now;
@@ -527,7 +593,7 @@ static bool turn(tls_proxy_t *p) {
     if (now - p->ticket_ms >= p->c.ticket_key_ms) new_ticket_keys(p, now);
   }
   if (tls_front_queries(f) > 0) tls_bell(&p->c.mem->b_wait.v, TLS_WANT_DATA, &p->c.mem->t_rings, p->c.peer_bell_fd);
-  return f->serve.head || p->shake || (p->openings && p->committed);
+  return f->serve.head || (p->shake && tls_share_may(&p->share)) || (p->openings && p->committed);
 }
 
 int tls_proxy_run(tls_proxy_t *p) {
@@ -545,7 +611,12 @@ int tls_proxy_run(tls_proxy_t *p) {
     } else {
       /* (a deadline that is newer than the last look at them is found by the net: with a connection no sleep is longer than a second) */
       const int64_t left = p->deadline_ms - now_ms();
-      n = tls_sleep(&p->sleeper, tls_front_wants(&p->f), tls_front_work, &p->f, p->deadline_ms < 0 ? -1 : left > 0 ? left : 0, p->nopen > 0, ev, EVENTS);
+      int64_t ms = p->deadline_ms < 0 ? -1 : left > 0 ? left : 0;
+      if (p->shake) {                      /* (they wait for their share) */
+        const int64_t w = tls_share_wait_ms(&p->share);
+        if (ms < 0 || w < ms) ms = w;
+      }
+      n = tls_sleep(&p->sleeper, tls_front_wants(&p->f), tls_front_work, &p->f, ms, p->nopen > 0, ev, EVENTS);
     }
     if (n >= 0) {
       fails = 0;
@@ -599,9 +670,12 @@ tls_proxy_t *tls_proxy_new(const tls_proxy_cfg_t *cfg) {
     tls_sleeper_init(&p->sleeper, p->kq, cfg->bell_fd, &cfg->mem->t_wait.v, &cfg->shm->late_wakes);
     p->ticket_ms = now_ms();
     p->deadline_ms = -1;
+    tls_share_init(&p->share);
+    p->sources.at_ms = p->ticket_ms;
+    ok = RAND_bytes((unsigned char *)&p->sources.secret, sizeof(p->sources.secret)) == 1;
     cap_rights_t rk;
     cap_rights_init(&rk, CAP_KQUEUE);
-    ok = limit(p->kq, &rk) && watch(p, (uintptr_t)cfg->cert_fd, EVFILT_READ, EV_ADD, NULL) && watch(p, (uintptr_t)cfg->bell_fd, EVFILT_READ, EV_ADD | EV_CLEAR, NULL) &&
+    ok = ok && limit(p->kq, &rk) && watch(p, (uintptr_t)cfg->cert_fd, EVFILT_READ, EV_ADD, NULL) && watch(p, (uintptr_t)cfg->bell_fd, EVFILT_READ, EV_ADD | EV_CLEAR, NULL) &&
          watch(p, ID_STOP, EVFILT_USER, EV_ADD | EV_CLEAR, NULL);
   }
   if (ok && cfg->manager > 0) {

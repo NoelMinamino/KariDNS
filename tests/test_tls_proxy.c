@@ -31,6 +31,7 @@
 #include "tls_msg.h"
 #include "tls_proxy.h"
 #include "tls_ring.h"
+#include "tls_share.h"
 #include "tls_test_certs.h"
 
 /* karidns_tls.c, whose main() is not in this binary */
@@ -593,10 +594,9 @@ static void test_slow(void) {
   atomic_store(&r->size, 65535);
   for (int i = 0; i < 12; i++) CHECK(ask(slow, (uint16_t)(i + 1), 40));
   CHECK(WAIT_FOR(atomic_load(&r->queries) >= 1, 5000));
-  const int64_t t0 = ms_now();
   int ok = 0;
   for (int i = 0; i < 200; i++) ok += ask(s, (uint16_t)(1000 + i), 40) && hear(s, 65535) == 1000 + i;
-  CHECK(ok == 200 && ms_now() - t0 < 15000);
+  CHECK(ok == 200);                         /* (held up, they would get nothing: SO_RCVTIMEO) */
   ok = 0;
   for (int i = 0; i < 12; i++) ok += hear(slow, 65535) == i + 1;
   CHECK(ok == 12);
@@ -1240,6 +1240,215 @@ static void test_check(void) {
   CHECK(open_fds() == before);
 }
 
+/* tls-handshake-share, the arithmetic (tls_share.c): percent * 10 us for a millisecond, 100 ms at most */
+static void test_share_count(void) {
+  tls_share_t s;
+  tls_share_init(&s);
+  /* no limit until somebody says one */
+  tls_share_spend(&s, 1000000000);
+  CHECK(tls_share_may(&s) && tls_share_count(&s, 5) && tls_share_wait_ms(&s) == 0 && s.credit_us == 100000);
+  tls_share_set(&s, 25, 1000);
+  CHECK(s.percent == 25 && s.credit_us == 100000 && tls_share_may(&s));
+  /* a debt is paid by waiting, and not a millisecond longer */
+  tls_share_spend(&s, 99999);
+  CHECK(tls_share_may(&s) && tls_share_wait_ms(&s) == 0);
+  tls_share_spend(&s, 1);
+  CHECK(!tls_share_may(&s) && tls_share_wait_ms(&s) == 1);
+  tls_share_spend(&s, 1000);
+  CHECK(tls_share_wait_ms(&s) == 5 && !tls_share_count(&s, 1004) && s.credit_us == 0 && tls_share_count(&s, 1005) && s.credit_us == 250);
+  /* the same time counts once, and a clock that goes back not at all */
+  CHECK(tls_share_count(&s, 1005) && s.credit_us == 250 && tls_share_count(&s, 900) && s.credit_us == 250 && tls_share_count(&s, 1006) && s.credit_us == 500);
+  /* over a long time it is the share: every millisecond somebody wants a step of 700 us */
+  int64_t used = 0;
+  for (int64_t t = 1006; t < 1006 + 100000; t++)
+    if (tls_share_count(&s, t)) {
+      tls_share_spend(&s, 700);
+      used += 700;
+    }
+  CHECK(used >= 24990000 && used <= 25010000);
+  /* what is saved up has an end, also after a month */
+  CHECK(tls_share_count(&s, 1000000) && s.credit_us == 100000 && tls_share_count(&s, 3000000000) && s.credit_us == 100000);
+  /* a change holds from now on: the time before it counts with the share of then, and a debt stays */
+  tls_share_spend(&s, 300000);
+  tls_share_set(&s, 50, 3000000400);
+  CHECK(s.credit_us == -100000 && tls_share_wait_ms(&s) == 201 && !tls_share_count(&s, 3000000200) && !tls_share_count(&s, 3000000600) && tls_share_count(&s, 3000000601));
+  tls_share_spend(&s, 1000000);
+  tls_share_set(&s, 100, 3000000602);
+  CHECK(s.percent == 0 && tls_share_may(&s) && tls_share_wait_ms(&s) == 0);
+  tls_share_set(&s, 1, 3000000603);
+  CHECK(s.percent == 1 && s.credit_us == 100000);
+
+  /* the line: after a second of waiting again and again, then once a minute; when they ask for less in between, the second begins anew */
+  tls_share_init(&s);
+  tls_share_set(&s, 10, 0);
+  tls_share_spend(&s, 200000);
+  CHECK(!tls_share_say(&s, 0) && !tls_share_say(&s, 999) && tls_share_say(&s, 1000) && !tls_share_say(&s, 1001) && !tls_share_say(&s, 60999) && tls_share_say(&s, 61000));
+  CHECK(tls_share_count(&s, 1499) && s.credit_us == 49900 && s.since_ms == 0 && tls_share_count(&s, 1500) && s.since_ms == -1);
+  CHECK(!tls_share_say(&s, 130000) && !tls_share_say(&s, 130999) && tls_share_say(&s, 131000));
+}
+
+/* ... and who is next */
+static void test_share_sources(void) {
+  static tls_sources_t t;
+  t = (tls_sources_t){ .secret = 0x123456789abcdefu };
+  struct sockaddr_storage a[6];
+  static const char *const text[] = { "192.0.2.1", "192.0.2.2", "2001:db8:1:2::1", "2001:db8:1:2:ffff::9", "2001:db8:1:3::1" };
+  memset(a, 0, sizeof(a));                   /* (the last one: no address) */
+  for (int i = 0; i < 5; i++) {
+    a[i].ss_family = i < 2 ? AF_INET : AF_INET6;
+    CHECK(inet_pton(a[i].ss_family, text[i], i < 2 ? (void *)&((struct sockaddr_in *)(void *)&a[i])->sin_addr : (void *)&((struct sockaddr_in6 *)(void *)&a[i])->sin6_addr) == 1);
+  }
+  uint32_t n[6];
+  for (int i = 0; i < 6; i++) n[i] = tls_source_of(&t, &a[i]);
+  CHECK(n[2] == n[3] && n[0] != n[1] && n[2] != n[4] && n[0] < TLS_SOURCES && n[5] < TLS_SOURCES);
+  ((struct sockaddr_in *)(void *)&a[0])->sin_port = 77;
+  CHECK(tls_source_of(&t, &a[0]) == n[0]);
+  /* spread over the places, and another way in another process */
+  static bool seen[TLS_SOURCES];
+  int places = 0, same = 0;
+  for (uint32_t i = 0; i < 4096; i++) {
+    ((struct sockaddr_in *)(void *)&a[0])->sin_addr.s_addr = htonl(0x0a000000u + i);
+    t.secret = 0x123456789abcdefu;
+    const uint32_t x = tls_source_of(&t, &a[0]);
+    places += !seen[x];
+    seen[x] = true;
+    t.secret = 0x123456789abcdeeu;
+    same += tls_source_of(&t, &a[0]) == x;
+  }
+  CHECK(places > 960 && same < 40);
+  /* a few handshakes make no difference; begun before not begun; much before little is what never happens */
+  tls_source_spend(&t, 3, 4095);
+  CHECK(tls_source_rank(&t, 3, true) == 0 && tls_source_rank(&t, 3, false) == 1 && tls_source_rank(&t, 4, false) == 1);
+  tls_source_spend(&t, 3, 1);
+  CHECK(tls_source_rank(&t, 3, true) == 2 && tls_source_rank(&t, 3, true) > tls_source_rank(&t, 4, false));
+  tls_source_spend(&t, 3, -5);
+  CHECK(t.used_us[3] == 4096);
+  /* halved every second, whatever the steps are in which it is counted */
+  t.at_ms = 1000;
+  tls_source_spend(&t, 3, 4096 * 7);
+  tls_sources_count(&t, 1999);
+  CHECK(t.used_us[3] == 32768);
+  tls_sources_count(&t, 3500);
+  CHECK(t.used_us[3] == 8192 && t.at_ms == 3000);
+  tls_sources_count(&t, 4000);
+  CHECK(t.used_us[3] == 4096);
+  for (int i = 0; i < 4; i++) tls_source_spend(&t, 3, 0x7fffffff);
+  CHECK(t.used_us[3] == UINT32_MAX / 2);
+  tls_sources_count(&t, 4000 + 40000);
+  CHECK(t.used_us[3] == 0);
+}
+
+extern _Atomic int64_t g_tls_test_clock_ms;
+extern _Atomic int g_tls_test_step_us, g_tls_test_source;
+static void share(rig_t *r, uint32_t seq, uint32_t percent) {
+  tls_ctx_msg_t m = ctx_msg(0, seq);
+  m.type = TLS_MSG_COMMIT;
+  m.handshake_share = percent;
+  CHECK(send_msg(r, &m, sizeof(m), NULL, 0) && WAIT_FOR(atomic_load(&r->shm.set_seq) == seq, 10000));
+}
+/* A client that has sent its ClientHello, and the rest of its handshake */
+static SSL *tls_begin(const rig_t *r) {
+  SSL *const s = SSL_new(g_cli);
+  SSL_set_fd(s, dial(r));
+  fcntl(SSL_get_fd(s), F_SETFL, O_NONBLOCK);
+  CHECK(SSL_connect(s) != 1);
+  ERR_clear_error();
+  return s;
+}
+static bool answered(SSL *s, int ms) { return poll(&(struct pollfd){ SSL_get_fd(s), POLLIN, 0 }, 1, ms) == 1; }
+static bool tls_end(SSL *s) {
+  fcntl(SSL_get_fd(s), F_SETFL, 0);
+  return SSL_connect(s) == 1;
+}
+
+/* New handshakes wait when their share is used up, and nobody else does.  The clock stands still, and each step in which karidns-tls sends something costs 400 ms: nothing here depends on the host.  A
+ * handshake of TLS 1.3 has two of them, the answer to the ClientHello and the tickets */
+static void test_share(void) {
+  int64_t now = 1000000;
+  atomic_store(&g_tls_test_clock_ms, now);
+  rig_t *const r = rig_ready();
+  _Atomic uint64_t *const done = &r->shm.handshakes, *const cpu = &r->shm.handshake_cpu_us, *const delayed = &r->shm.handshakes_delayed;
+#define LATER(ms) do { atomic_store(&g_tls_test_clock_ms, now += (ms)); CHECK(ask(old, 7, 20) && hear(old, 12) == 7); } while (0)
+  SSL *const old = tls_dial(r, NULL, NULL, NULL);
+  CHECK(ask(old, 1, 20) && hear(old, 12) == 1 && v64(done) == 1 && v64(cpu) > 0 && v64(delayed) == 0);
+  atomic_store(&g_tls_test_step_us, 400000);
+  atomic_store(&g_tls_test_source, 5);
+  share(r, 2, 10);
+  const unsigned long long c0 = v64(cpu);
+  /* the first step is paid with what was saved up; the second one has to wait: -300 ms at 10 % are 3 s and a moment */
+  SSL *const a = tls_begin(r);
+  CHECK(answered(a, 10000) && tls_end(a) && ask(a, 21, 20) && WAIT_FOR(v64(delayed) == 1, 10000) && v64(done) == 1 && WAIT_FOR(v64(cpu) - c0 >= 400000, 10000) && v64(cpu) - c0 == 400000);
+  int ok = 0;
+  for (int i = 0; i < 50; i++) ok += ask(old, (uint16_t)i, 20) && hear(old, 12) == i;      /* (the connections that are there) */
+  CHECK(ok == 50 && v64(done) == 1);
+  LATER(3000);
+  CHECK(v64(done) == 1);
+  LATER(1);
+  CHECK(WAIT_FOR(v64(done) == 2, 10000) && hear(a, 12) == 21 && WAIT_FOR(v64(cpu) - c0 >= 800000, 10000) && v64(cpu) - c0 == 800000 && v64(delayed) == 1);
+  /* two more: the first is ended before the second is begun, although that has waited longer by then */
+  SSL *const b = tls_begin(r), *const c = tls_begin(r);
+  CHECK(WAIT_FOR(v64(delayed) == 3, 10000) && !answered(b, 100) && !answered(c, 0));
+  LATER(4000);
+  CHECK(answered(b, 10000) && tls_end(b) && ask(b, 22, 20) && ask(old, 8, 20) && hear(old, 12) == 8 && !answered(c, 100) && v64(done) == 2);
+  LATER(4000);
+  CHECK(WAIT_FOR(v64(done) == 3, 10000) && hear(b, 12) == 22 && !answered(c, 100) && WAIT_FOR(v64(cpu) - c0 >= 1600000, 10000) && v64(cpu) - c0 == 1600000);
+  /* those who wait do not keep the thread awake */
+  CHECK(sleeps(r, "handshakes that wait for their share"));
+  /* a reload without a limit lets go of those who wait */
+  share(r, 3, 100);
+  CHECK(answered(c, 10000) && tls_end(c) && ask(c, 23, 20) && hear(c, 12) == 23 && v64(done) == 4 && v64(delayed) == 3 && WAIT_FOR(v64(cpu) - c0 >= 2400000, 10000) && v64(cpu) - c0 == 2400000);
+  /* a client of another source, which has used nothing, comes before one that has waited longer */
+  share(r, 4, 10);
+  SSL *const g = tls_begin(r);
+  CHECK(answered(g, 10000));
+  SSL *const h = tls_begin(r);
+  CHECK(WAIT_FOR(v64(delayed) == 4, 10000));
+  atomic_store(&g_tls_test_source, 6);
+  SSL *const f = tls_begin(r);
+  CHECK(WAIT_FOR(v64(delayed) == 5, 10000));
+  LATER(3001);
+  CHECK(answered(f, 10000) && !answered(h, 100) && WAIT_FOR(v64(cpu) - c0 >= 3200000, 10000) && v64(cpu) - c0 == 3200000);
+  share(r, 5, 100);
+  CHECK(answered(h, 10000) && WAIT_FOR(v64(cpu) - c0 >= 3600000, 10000) && v64(cpu) - c0 == 3600000);
+  hangup(f);
+  hangup(g);
+  hangup(h);
+  CHECK(WAIT_FOR(atomic_load(&r->closed[TLS_WHY_HANDSHAKE]) == 3, 10000));
+  /* who waits too long is closed, and does not count as begun */
+  share(r, 6, 1);
+  SSL *const d = tls_begin(r);
+  CHECK(answered(d, 10000));
+  SSL *const e = tls_begin(r);
+  CHECK(WAIT_FOR(v64(delayed) == 6, 10000));
+  LATER(10001);
+  CHECK(WAIT_FOR(atomic_load(&r->closed[TLS_WHY_HANDSHAKE_TIME]) == 2, 10000) && v64(done) == 4 && WAIT_FOR(v64(cpu) - c0 >= 4000000, 10000) && v64(cpu) - c0 == 4000000);
+  atomic_store(&g_tls_test_source, -1);
+  /* with the real clock: it wakes up when their time has come, and not at its next look at the deadlines.  A step costs all that can be saved up, so each one has to wait: 40 handshakes are 80 steps of
+   * 101 ms, 8 s in all (some 40 s when only the next client or the look at the deadlines wakes it) */
+  atomic_store(&g_tls_test_step_us, 100000);
+  atomic_store(&g_tls_test_clock_ms, -1);
+  share(r, 7, 99);
+  const int64_t t0 = ms_now();
+  ok = 0;
+  for (int i = 0; i < 40; i++) {
+    SSL *const n = tls_dial(r, NULL, NULL, NULL);
+    ok += ask(n, (uint16_t)i, 20) && hear(n, 12) == i;
+    hangup(n);
+  }
+  const int64_t took = ms_now() - t0;
+  if (took >= 25000) printf("  40 handshakes took %lld ms\n", (long long)took);
+  CHECK(ok == 40 && took >= 7800 && took < 25000);
+  atomic_store(&g_tls_test_step_us, -1);
+  hangup(a);
+  hangup(b);
+  hangup(c);
+  hangup(d);
+  hangup(e);
+  hangup(old);
+  rig_stop(r, 0);
+#undef LATER
+}
+
 /* The time limits, with a clock that is put forward; a handshake that was not finished in time is counted as failed */
 extern _Atomic int64_t g_tls_test_later_ms;
 static void test_time(void) {
@@ -1363,6 +1572,7 @@ int main(void) {
     { "queries and ends", test_basic }, { "octets one at a time, many messages at once", test_pieces }, { "clients that do not read", test_slow }, { "the end while queries are open", test_ends },
     { "garbage", test_garbage }, { "records without an end", test_no_end }, { "certificates", test_certificates }, { "curves and tickets", test_handshakes }, { "many clients", test_many }, { "a Backend that breaks the link", test_broken },
     { "sleep", test_sleeps }, { "no descriptor left", test_full_table }, { "reloads in between", test_reload_between }, { "time limits", test_time },
+    { "the share of the handshakes: the arithmetic", test_share_count }, { "... and who is next", test_share_sources }, { "... and with clients", test_share },
     { "the check before the first start", test_check },
     { "arguments, signals, messages (karidns_tls.c)", test_main_parts },
   };

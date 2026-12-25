@@ -335,6 +335,15 @@ do not count against the 1000 connections of plain TCP. \fBkaridns\-tls\fR needs
 64 open files more than this: where the limit is lower, a warning
 (\fBtls.clients.limited\fR) says how many clients there can be.
 .TP 8
+\fBtls\-handshake\-share <n>%;\fR
+\fIDefault:\fR \fB25%\fR
+.br
+\fIDescription:\fR KariDNS: how much of \fBone\fR CPU the handshakes of new
+DNS-over-TLS clients may use, \fB1%\fR to \fB100%\fR, or \fBunlimited\fR (BIND
+has no such limit, and behaves as with \fBunlimited\fR). When they have used it
+up, new handshakes wait; connections that are up are not held back. See "DNS
+over TLS". A reload takes it up.
+.TP 8
 \fBtls\-idle\-timeout <n>;\fR
 \fIDefault:\fR \fBtcp\-idle\-timeout\fR when that is written, else \fB300\fR (30
 s)
@@ -1613,18 +1622,11 @@ be readable by root only. When \fBkaridns\-tls\fR ends unexpectedly, the manager
 starts it again after 1 s, 2 s, 4 s ... 60 s (1 s again after 10 minutes without
 an end); UDP and TCP are not affected, connections that were open are lost, and
 new ones are closed until it runs again. One that stands still for half a minute
-is killed and started again. It runs with \fBnice\fR 10, which is no limit: a
-flood of handshakes can take a whole CPU (\fBkaridns\-tls\fR has one thread, so
-never more), and what counts for plain DNS is whether the server has that CPU to
-spare. Measured beside a flood of 500 to 1,300 handshakes a second: nothing lost
-on 8 CPUs; on 4 CPUs nothing at 400,000 UDP queries/s, 3 to 4 % at 600,000/s and
-up to a quarter at 760,000/s; \fBon 2 CPUs a third\fR at 310,000/s, which is 70
-% of what they answer without the flood; on 1 CPU nothing at 240,000/s. With
-\fBnice\fR from 0 to 20 it was the same. Give the server one CPU more than plain
-DNS needs at its peak, or limit the new connections of each source to the TLS
-port in the firewall (\fBmax\-src\-conn\-rate\fR in pf.conf(5)). It needs about
-12 MB of memory, 60 KB more for each open connection, and at most 16 MB for
-messages that wait for the clients or the server.
+is killed and started again. It has one thread and runs with \fBnice\fR 10. How
+much CPU handshakes may take from plain DNS is what \fBtls\-handshake\-share\fR
+says, see "A flood of handshakes". It needs about 12 MB of memory, 60 KB more
+for each open connection, and at most 16 MB for messages that wait for the
+clients or the server.
 .IP \(bu 2
 \fBA new certificate\fR needs no restart: replace the files and run \fBkarictl
 reload\fR or \fBkarictl reconfig\fR, or send \fBSIGHUP\fR. \fBNothing else makes
@@ -1668,11 +1670,12 @@ certificate. \fBRepair it soon\fR: the certificate in use is in memory only, and
 a restart with these files is refused.
 .IP \(bu 2
 \fBWhat a reload changes.\fR The files and settings of the \fBtls\fR statements,
-which of them a listener uses, and the time limits (for new connections and, but
-for the handshake, for open ones). \fBlisten\-on ... tls\fR with another address
-or port, added or removed, \fBtls\-clients\fR and \fBtls\-proxy\-path\fR need a
-restart, as for plain listeners: the log and \fBkarictl reload\fR say so, and a
-listener that was taken out goes on with its certificate until then.
+which of them a listener uses, \fBtls\-handshake\-share\fR, and the time limits
+(for new connections and, but for the handshake, for open
+ones). \fBlisten\-on ... tls\fR with another address or port, added or removed,
+\fBtls\-clients\fR and \fBtls\-proxy\-path\fR need a restart, as for plain
+listeners: the log and \fBkarictl reload\fR say so, and a listener that was
+taken out goes on with its certificate until then.
 .IP \(bu 2
 \fBAfter a crash of the server\fR (\fBrestart\-on\-crash yes;\fR) UDP and TCP
 come back whatever becomes of DNS over TLS; what refuses a first start is logged
@@ -1748,6 +1751,39 @@ new clients are closed at once; the log says so once a minute at most, and
 are not affected. Limit connections for each source with the packet filter where
 that matters (for example \fBmax\-src\-conn\fR of pf(4)).
 .IP \(bu 2
+\fBA flood of handshakes.\fR Anybody can ask for a TLS handshake, and one costs
+the server up to milliseconds of CPU time. BIND does all of them. Here new
+handshakes together get at most \fBtls\-handshake\-share\fR of one CPU, 25 % by
+default, because without a limit a flood takes a whole CPU, and a server that
+has none to spare loses plain DNS (\fBnice\fR does not help): with
+\fBunlimited\fR a third of the UDP queries were lost on 2 CPUs at 70 % of what
+they can answer, and up to a quarter on 4 CPUs at 760,000 queries/s.
+.RS 2
+.IP \(bu 2
+It is a share of time and not a number of handshakes, so it fits every key and
+host. Resumed sessions and client certificates count as what they cost. Time
+that is not used is saved up, 100 ms of it: a few hundred clients at once do not
+wait.
+.IP \(bu 2
+Queries on connections that are up never wait for it. A handshake that has begun
+is finished before another one begins. Then clients whose address (IPv6: whose
+/64) has used little lately come before those of an address that has used much,
+so one address cannot keep the others waiting.
+.IP \(bu 2
+A client waits as long as the time for the handshake allows (10 s, see above),
+and holds one of \fBtls\-clients\fR meanwhile. When a flood holds all of them,
+new clients are closed at once, honest ones too, and places come free more
+slowly than without the limit: for that limit the connections of each source in
+the firewall (\fBmax\-src\-conn\-rate\fR and \fBmax\-src\-conn\fR in
+pf.conf(5)).
+.IP \(bu 2
+\fBtls.handshakes_delayed\fR counts the clients that had to wait,
+\fBtls.handshake_cpu_ms\fR the CPU time of all handshakes, and the log says at
+most once a minute that new clients wait, when that has gone on for a second. If
+this happens without an attack, the server gets more new clients than the share
+allows: raise it when there is CPU to spare.
+.RE
+.IP \(bu 2
 \fBPadding.\fR An answer to a query with the EDNS Padding option is padded to a
 multiple of 468 octets (RFC 7830, RFC 8467), the TSIG record included. (The
 answer of a \fBtype program\fR zone is padded when the program put an OPT record
@@ -1775,9 +1811,9 @@ messages have the category \fBnetwork\fR and start with \fB[TLS]\fR; the codes
 \fBtls.*\fR are explained in errors.md.
 .IP \(bu 2
 \fB\fBnamed\-checkconf\fB\fR takes all of this but \fBtls\-clients\fR,
-\fBtls\-idle\-timeout\fR and \fBtls\-proxy\-path\fR, which are KariDNS's own: it
-calls them unknown options, and so does \fBnamed\fR. A configuration for both
-servers leaves them out.
+\fBtls\-handshake\-share\fR, \fBtls\-idle\-timeout\fR and
+\fBtls\-proxy\-path\fR, which are KariDNS's own: it calls them unknown options,
+and so does \fBnamed\fR. A configuration for both servers leaves them out.
 .SS ANY and RRSIG queries
 .SS ANY and RRSIG queries
 KariDNS follows the changes ISC announced on 2026-11-24 for BIND 9 ("Upcoming

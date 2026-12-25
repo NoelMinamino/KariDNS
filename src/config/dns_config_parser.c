@@ -3964,6 +3964,20 @@ static int parse_transport_param(token_ctx_t *ctx, const char *zone_domain, cons
   return 0;
 }
 
+/* tls-handshake-share ( unlimited | <percentage> );  the percentage as BIND writes one (max-ixfr-ratio): 25%, or 25 */
+static int parse_tls_share(token_ctx_t *ctx, server_config_t *cfg) {
+  conf_token_t tok = get_next_token(ctx);
+  const char *const s = tok.type == TOKEN_STRING && tok.value ? tok.value : "";
+  char *end = NULL;
+  const long v = strcasecmp(s, "unlimited") == 0 ? 100 : isdigit((unsigned char)s[0]) ? strtol(s, &end, 10) : 0;
+  const bool ok = v >= 1 && v <= 100 && (!end || *end == '\0' || strcmp(end, "%") == 0);
+  if (!ok) conf_error(ctx, "options", "tls-handshake-share takes 'unlimited' or 1%% to 100%% (of one CPU)");
+  free_token(&tok);
+  if (!ok || cfg_expect_semi(ctx, NULL, NULL) != 0) return -1;
+  cfg->tls_handshake_share = (uint32_t)v;
+  return 0;
+}
+
 /* ---- Batch 7: BIND names for settings KariDNS already has, max-udp-size at the options / view level, require-server-cookie.
  *   udp-receive-buffer / udp-send-buffer = udp-recvbuf-size / udp-sndbuf-size (the same value written under both names is fine, two values are
  *   a mistake: which one would win?);  max-udp-size = udp-bufsize (BIND 9.20 bin/named/server.c: the value is held to 512..4096);
@@ -9237,6 +9251,11 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
           }
           if (is_port) config->tls_port = (uint16_t)n;
           else config->tls_clients = (uint32_t)n;
+        } else if (strcmp(key, "tls-handshake-share") == 0) {
+          if (parse_tls_share(ctx, config) != 0) {
+            free(key);
+            return -1;
+          }
         } else if (strcmp(key, "tls-idle-timeout") == 0) {   /* the unit of tcp-idle-timeout: 100 ms, or milliseconds with `ms` */
           if (parse_tcp_timeout(ctx, key, TCP_IDLE_MIN_UNITS, TCP_IDLE_MAX_UNITS, true, &config->tls_idle_timeout) != 0) {
             free(key);

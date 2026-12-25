@@ -174,10 +174,11 @@ size_t tls_format_stats(char *buf, size_t cap, uint64_t queries) {
                  "tls.enabled=1\ntls.running=%d\ntls.active=%llu\ntls.accepted=%llu\ntls.refused=%llu\ntls.handshakes=%llu\ntls.handshake_errors=%llu\n"
                  "tls.memory_closes=%llu\ntls.reloads=%llu\ntls.reload_errors=%llu\ntls.starts=%llu\ntls.listeners_down=%d\ntls.listeners_closed=%d\n"
                  "tls.late_wakes=%llu\ntls.unanswered=%llu\ntls.late_answers=%llu\ntls.link_broken=%llu\ntls.channel_full=%llu\ntls.updates_refused=%llu\n"
-                 "tls.queries=%llu\ntls.down_why=%llu\ntls.down_detail=%llu\n",
+                 "tls.queries=%llu\ntls.down_why=%llu\ntls.down_detail=%llu\ntls.handshakes_delayed=%llu\ntls.handshake_cpu_ms=%llu\n",
                  V(pid) != 0, V(active), V(accepted), V(refused), V(handshakes), V(handshake_errors), V(memory_closes), V(reloads), V(reload_errors), V(starts),
                  __builtin_popcount(atomic_load_explicit(&t->listeners_down, memory_order_relaxed)), atomic_load_explicit(&g_tls_listen_closed, memory_order_relaxed),
-                 V(late_wakes), V(unanswered), V(late_answers), V(link_broken), V(channel_full), V(updates_refused), (unsigned long long)queries, V(down_why), V(down_detail));
+                 V(late_wakes), V(unanswered), V(late_answers), V(link_broken), V(channel_full), V(updates_refused), (unsigned long long)queries, V(down_why), V(down_detail),
+                 V(handshakes_delayed), V(handshake_cpu_us) / 1000);
 #undef V
   }
   return snprintf_len(n, cap);
