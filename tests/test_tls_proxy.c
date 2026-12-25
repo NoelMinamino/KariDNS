@@ -1686,22 +1686,23 @@ static void test_transfer_end(void) {
   }
   printf("  200 small transfers: %lld ms\n", (long long)(us_now() - t0) / 1000);
   CHECK(us_now() - t0 < 20000000 && atomic_load(whole) == 4 + 200);
-  /* one that takes nothing for longer than that is cut; one that takes 800 octets a second is not, however long it needs */
-  for (int k = 0; k < 2; k++) {
+  /* one that takes nothing for longer than that is cut; one that takes 670 octets a second is not, however long it needs (90 s), also when it has said before that it will
+   * ask no more (what it takes is counted in another place then: followed(), not looked()) */
+  for (unsigned k = 0; k < 3; k++) {
     hangup(s);
     s = tls_dial_small(r);
     from = port_of(s);
     atomic_store(&r->xmsgs, 5);
     atomic_store(&r->xsize, 12000);
-    CHECK(ask(s, 1000, 40) && WAIT_FOR(stuck(r, from), 10000));
+    CHECK(ask(s, 1000, 40) && (k < 2 || SSL_shutdown(s) == 0) && WAIT_FOR(stuck(r, from), 10000));
     if (k) {
       uint8_t some[4000];
       for (size_t i = 0; i < 5 * 12002; i += sizeof(some)) {
-        atomic_fetch_add(&g_tls_test_later_ms, 5000);
+        atomic_fetch_add(&g_tls_test_later_ms, 6000);
         usleep(250000);                    /* (two looks at the deadlines) */
         CHECK(read_all(s, some, 5 * 12002 - i < sizeof(some) ? 5 * 12002 - i : sizeof(some)));
       }
-      CHECK(channels_free(r, 208) && atomic_load(whole) == 205 && atomic_load(&why[TLS_WHY_STALLED]) == 1);
+      CHECK(channels_free(r, 207 + k) && atomic_load(whole) == 204 + k && atomic_load(&why[TLS_WHY_STALLED]) == 1);
     } else {
       usleep(1300000);                     /* (it looks at its deadlines once a second when nothing happens, and the time begins with the first look) */
       atomic_fetch_add(&g_tls_test_later_ms, TLS_X_LAST_MS);
@@ -1720,7 +1721,7 @@ static void test_transfer_end(void) {
     long got = 0, had = -1;
     char b[500];
     for (int quiet = 0; quiet < 30;) {
-      const bool over = atomic_load(whole) == 206 + k;
+      const bool over = atomic_load(whole) == 207 + k;
       int here = 0;
       if (over && had < 0 && ioctl(fd, FIONREAD, &here) == 0) had = got + here;
       const ssize_t n = recv(fd, b, sizeof(b), MSG_DONTWAIT);
