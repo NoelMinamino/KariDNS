@@ -1354,6 +1354,7 @@ typedef struct {
     unsigned agains;
     unsigned dry_reads, dry_writes;              /* after so many successful calls (0: never) only AGAIN comes ... */
     uint64_t dry_for, dry_since;                 /* ... for this time */
+    uint64_t pace, last;                         /* between two reads there is this time, with AGAIN */
 } obj_t;
 static obj_t S, D;                               /* the source and the destination */
 static bool g_sender_is_a;
@@ -1370,10 +1371,16 @@ static bool obj_waits(obj_t *o, unsigned done, unsigned dry) {
     return w;
 }
 
+static bool obj_early(obj_t *o) {
+    if (o->pace && N.now - o->last < o->pace) return true;
+    o->last = N.now;
+    return false;
+}
+
 static int obj_read(void *arg, uint64_t off, uint8_t *p, size_t n) {
     obj_t *o = arg;
     CHECK(off + n <= o->len);
-    if (obj_waits(o, o->reads, o->dry_reads)) {
+    if (obj_waits(o, o->reads, o->dry_reads) || obj_early(o)) {
         memset(p, 0xee, n);
         return CTL_ERR_AGAIN;
     }
@@ -1426,10 +1433,13 @@ static void bulk_accept(void) {
         } else {
             ctl_bulk_desc_t have = { .object_type = d.object_type, .chunk_size = d.chunk_size, .total_len = S.len, .start_chunk = d.start_chunk };
             const unsigned again = S.again, dry = S.dry_reads;           /* (all of it is there when it is described) */
+            const uint64_t pace = S.pace;
             S.again = S.dry_reads = 0;
+            S.pace = 0;
             CHECK(ctl_bulk_describe(C, &S_IO, &have) == CTL_OK);
             S.again = again;
             S.dry_reads = dry;
+            S.pace = pace;
             S.reads = 0;
             CHECK(!S.used && ctl_bulk_give(&S.b, C, &N.b.conn, s, N.now, &have, &S_IO) == CTL_OK);
             S.used = true;
@@ -1713,6 +1723,57 @@ static void bulk_dry(void) {
         CHECK(P.large == 0 && P.small == 0 && P.recv_bulk == 0);
         bulk_end();
     }
+}
+
+/* The object is slow, and steady: 4 KiB in 5.5 s, so that the hash of one chunk alone takes 22 s.  It has not said AGAIN for 20 s without a byte, and nobody ends the transfer; at the
+ * sender, and at a receiver that reads back what it has kept */
+static void bulk_slow_object(void) {
+    enum { CHUNK = 16384 };
+    for (int back = 0; back < 2; back++) for (int put = 0; put < 2; put++) {
+        bulk_begin(4 * CHUNK, 1000000000, 0);
+        ctl_bulk_desc_t d = { .object_type = CTL_BULK_TYPE_TEST, .chunk_size = CHUNK, .total_len = S.len };
+        CHECK(ctl_bulk_describe(C, &S_IO, &d) == CTL_OK);
+        if (back) {
+            memcpy(D.data, S.data, 3 * CHUNK);
+            g_kept = d;
+            g_have = 3;
+        }
+        *(back ? &D.pace : &S.pace) = 5500 * CTL_MSEC;
+        const uint64_t t0 = N.now;
+        if (put) {
+            CHECK(ctl_bulk_put(&S.b, C, &N.a.conn, N.now, &d, &S_IO) == CTL_OK);
+            S.used = true;
+        } else {
+            const ctl_bulk_desc_t have = d;
+            d.start_chunk = g_have;
+            CHECK(ctl_bulk_get(&D.b, C, &N.a.conn, N.now, &d, back ? &have : NULL, g_total_max, &D_IO) == CTL_OK);
+            D.used = true;
+        }
+        bulk_wait(300 * CTL_SEC);
+        CHECK(S.b.result == CTL_BULK_COMPLETE && D.b.result == CTL_BULK_COMPLETE && memcmp(S.data, D.data, S.len) == 0 && N.now - t0 > (back ? 60 : 160) * CTL_SEC);
+        bulk_end();
+    }
+}
+
+/* A transfer that is given up while it still has kept chunks to hash: its stream does not go on asking to be called at once */
+static void bulk_free_at_work(void) {
+    enum { CHUNK = 16384, KEPT = 200 };
+    bulk_begin((KEPT + 1) * CHUNK, 1000000000, 0);
+    ctl_bulk_desc_t d = { .object_type = CTL_BULK_TYPE_TEST, .chunk_size = CHUNK, .total_len = S.len };
+    CHECK(ctl_bulk_describe(C, &S_IO, &d) == CTL_OK);
+    memcpy(D.data, S.data, KEPT * CHUNK);
+    const ctl_bulk_desc_t have = d;
+    d.start_chunk = KEPT;
+    CHECK(ctl_bulk_get(&D.b, C, &N.a.conn, N.now, &d, &have, g_total_max, &D_IO) == CTL_OK);
+    D.used = true;
+    const ctl_stream_t *const s = ctl_stream_find(D.b.conn, D.b.stream);
+    for (int i = 0; i < 10000 && !s->work; i++) net_step();
+    CHECK(s->used && s->work && D.b.result == CTL_BULK_RUNNING && ctl_conn_deadline(&N.a.conn, N.now) == N.now);
+    ctl_bulk_free(&D.b);
+    D.used = false;
+    net_run(200 * CTL_MSEC);
+    CHECK(s->used && !s->work && ctl_conn_deadline(&N.a.conn, N.now) > N.now);
+    bulk_end();
 }
 
 /* The sender stops while the receiver cannot store a chunk: its last word is read when the chunk is stored */
@@ -2085,6 +2146,8 @@ int main(void) {
     RUN(bulk_resume_by_timer);
     RUN(bulk_again);
     RUN(bulk_dry);
+    RUN(bulk_slow_object);
+    RUN(bulk_free_at_work);
     RUN(bulk_dry_stop);
     RUN(bulk_errors);
     RUN(bulk_refusals);
