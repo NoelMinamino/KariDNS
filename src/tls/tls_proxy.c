@@ -39,6 +39,7 @@
                                             * this is within what the Backend waits for the end (TLS_END_TICKS) */
 #define ALERT_MS 2000                      /* ... and an alert this long: a client whose handshake failed, or that broke the rules of TLS, has no more to come */
 #define PATIENCE_MS 500                    /* a client that gives up after it has waited this long for its handshake shows that the wait is too long, and not that it changed its mind */
+#define OLDEST_EVERY 4                     /* while the newest is next: of so many handshakes that are begun one is that of the oldest, or a client that has patience would wait for nothing behind those that have none */
 #define STOP_MS 2000                       /* ... and this long at the end of this process, for all of them */
 #define IDLE_MS 30000                      /* until the manager says it (tls_ctx_msg_t.idle_ms) */
 
@@ -65,6 +66,9 @@ typedef struct client {                    /* by slot, beside its tls_conn_t */
   uint32_t own_us;                         /* what its handshake has cost so far */
   uint16_t source;                         /* its place in tls_sources_t */
   uint8_t reads;                           /* left in this turn */
+#ifdef KARIDNS_UNIT_TEST
+  unsigned test_reads;                     /* done in it */
+#endif
   struct client *next;
 } client_t;
 
@@ -84,6 +88,7 @@ struct tls_proxy {
   tls_share_t share;                       /* how much of the CPU they may have */
   tls_sources_t sources;
   int64_t newest_ms;                       /* until then the newest is next: clients have given up while they waited */
+  unsigned newest_n;                       /* ... and how many have been begun since: every OLDEST_EVERY-th is the oldest all the same */
   unsigned nopen;                          /* clients' sockets here */
   unsigned nleave;                         /* ... and those of them whose connection is over */
   tls_sleeper_t sleeper;
@@ -112,6 +117,7 @@ _Atomic int64_t g_tls_test_later_ms;       /* so much later than it is (never le
 _Atomic int64_t g_tls_test_clock_ms = -1;  /* it is this late, until the test says something else; -1: the real time */
 _Atomic int g_tls_test_step_us = -1;       /* what each step of a handshake costs in which we send something; -1: the real cost */
 _Atomic int g_tls_test_source = -1;        /* the source of the next clients; -1: that of their address */
+_Atomic unsigned g_tls_test_reads;         /* the most reads from one client's socket in one turn so far */
 #endif
 static int64_t now_ms(void) {
   struct timespec ts;
@@ -189,7 +195,9 @@ static void shake_failed(tls_proxy_t *p, const client_t *k, const char *dflt) {
 /* A client that waits for its turn has gone, or its time is over.  From now on the newest is next, for as long as a handshake may take: the wait is longer than clients have patience, and with the oldest
  * first the whole share would go to those who are about to give up: nobody would get through */
 static void in_vain(tls_proxy_t *p, const client_t *k, int64_t now) {
-  if (k->shaking && k->delayed && now - k->since_ms >= PATIENCE_MS) p->newest_ms = now + TLS_HANDSHAKE_MS;
+  if (!k->shaking || !k->delayed || now - k->since_ms < PATIENCE_MS) return;
+  if (now >= p->newest_ms) p->newest_n = 0;
+  p->newest_ms = now + TLS_HANDSHAKE_MS;
 }
 
 /* Those who wait and have gone meanwhile: their handshakes are not done, and their places are free.  (A FIN: a client whose handshake we have begun can have sent the end of it before that, and it can still
@@ -297,6 +305,9 @@ static long on_socket(BIO *b, int oper, const char *data, size_t len, int argi, 
   client_t *const k = (client_t *)(void *)BIO_get_callback_arg(b);
   if (oper != BIO_CB_READ) return ret;
   if (k->reads > 0) {
+#ifdef KARIDNS_UNIT_TEST
+    if (++k->test_reads > atomic_load(&g_tls_test_reads)) atomic_store(&g_tls_test_reads, k->test_reads);
+#endif
     k->reads--;
     return ret;
   }
@@ -307,6 +318,9 @@ static long on_socket(BIO *b, int oper, const char *data, size_t len, int argi, 
 
 static void new_turn(client_t *k) {
   k->reads = SOCKET_READS;
+#ifdef KARIDNS_UNIT_TEST
+  k->test_reads = 0;
+#endif
   k->more = false;
 }
 
@@ -344,14 +358,15 @@ static int64_t cpu_us(void) {
   return clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0 ? (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000 : 0;
 }
 
-/* Who is next: by what his address has used lately, then the oldest (the newest: in_vain()).  When they do not wait for each other it does not matter, and it is the one that came first */
+/* Who is next: by what his address has used lately, then the oldest (mostly the newest: in_vain()).  When they do not wait for each other it does not matter, and it is the one that came first */
 static client_t *shake_next(const tls_proxy_t *p, int64_t now) {
   client_t *best = p->shake;
   if (p->share.percent == 0 || !best->next) return best;
   uint32_t low = UINT32_MAX;
+  const bool newest = now < p->newest_ms && p->newest_n % OLDEST_EVERY != OLDEST_EVERY - 1;
   for (client_t *k = p->shake; k; k = k->next) {
     const uint32_t r = tls_source_rank(&p->sources, k->source, k->own_us, k->begun);
-    if (r > low || (r == low && now >= p->newest_ms)) continue;
+    if (r > low || (r == low && !newest)) continue;
     low = r;
     best = k;
   }
@@ -374,6 +389,7 @@ static void shake(tls_proxy_t *p, int64_t now) {
 #ifdef KARIDNS_UNIT_TEST
     if (atomic_load(&g_tls_test_step_us) >= 0) us = wrote ? atomic_load(&g_tls_test_step_us) : 0;
 #endif
+    if (wrote && !k->begun) p->newest_n++;      /* (not one that has sent no ClientHello: it costs nothing, and takes nobody's turn) */
     if (wrote) k->begun = true;
     tls_share_spend(&p->share, us);
     tls_source_spend(&p->sources, k->source, us);

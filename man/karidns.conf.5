@@ -1796,8 +1796,9 @@ is finished before another one begins. Then clients whose address (IPv6: whose
 so one address cannot keep the others waiting. Of several the oldest is next,
 until clients give up while they wait: from then on, for 10 s, the newest is,
 because with the oldest first each would get its turn when it has gone, and
-nobody would get through. A client that has gone costs nothing more, and its
-place is free at once.
+nobody would get through. One in four is the oldest all the same, so a client
+that has patience does not stay behind those that have none. A client that has
+gone costs nothing more, and its place is free at once.
 .IP \(bu 2
 A client waits as long as the time for the handshake allows (10 s, see above),
 and holds one of \fBtls\-clients\fR meanwhile. When a flood holds all of them,

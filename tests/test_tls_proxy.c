@@ -452,6 +452,7 @@ static bool answered(SSL *s, int ms) { return poll(&(struct pollfd){ SSL_get_fd(
 /* ==== the tests ==== */
 
 extern _Atomic int64_t g_tls_test_later_ms, g_tls_test_clock_ms;
+extern _Atomic unsigned g_tls_test_reads;
 static void test_basic(void) {
   const int before = open_fds();
   rig_t *const r = rig_start(1);
@@ -939,8 +940,9 @@ static bool send_all(int fd, const uint8_t *p, size_t n) {
   return true;
 }
 
-/* The flood is n octets at p on fd; it is over when karidns-tls has said something after it (a byte comes back).  How many answers the client beside it got meanwhile */
-static int flood(rig_t *r, const char *what, int fd, const uint8_t *p, size_t n) {
+/* The flood is n octets at p on fd; it is over when karidns-tls has said something after it (a byte comes back).  true: in each turn it has read 64 times from one client at most, and then the others had
+ * theirs.  (That is counted, and not how long they waited: a busy host lets them wait as well) */
+static bool flood(rig_t *r, const char *what, int fd, const uint8_t *p, size_t n) {
   beside_t b = { .r = r };
   pthread_t th;
   char x[4096];
@@ -949,14 +951,16 @@ static int flood(rig_t *r, const char *what, int fd, const uint8_t *p, size_t n)
   setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &(struct timeval){ 60, 0 }, sizeof(struct timeval));      /* (half a second of work on a quiet host, 16 s on a small one with much else to do) */
   pthread_create(&th, NULL, beside_thread, &b);
   usleep(50000);
+  atomic_store(&g_tls_test_reads, 0);
   const int64_t t0 = us_now();
   CHECK(send_all(fd, p, n) && recv(fd, x, sizeof(x), 0) > 0);
   const int64_t took = us_now() - t0;
   atomic_store(&b.stop, true);
   pthread_join(th, NULL);
   CHECK(b.asked == b.good);
-  printf("  %s: %.1f ms; beside it %d answers, the slowest after %.1f ms\n", what, (double)took / 1000, b.good, (double)b.worst / 1000);
-  return (int)(b.worst * 2 < took);      /* (without a limit it is all of the time; a host with other work makes gaps too) */
+  const unsigned most = atomic_load(&g_tls_test_reads);
+  printf("  %s: %.1f ms, %u reads in a turn; beside it %d answers, the slowest after %.1f ms\n", what, (double)took / 1000, most, b.good, (double)b.worst / 1000);
+  return most == 64;
 }
 
 static void test_no_end(void) {
@@ -1012,13 +1016,9 @@ static void test_no_end(void) {
     k += 6;
   }
   SSL_free(h);
-  bool fair = false;
-  for (int i = 0; i < 5 && !fair; i++) {     /* (30 ms: a host that stands still for a moment in between is not the fault of karidns-tls) */
-    const int fd2 = dial(r);
-    fair = flood(r, "a ClientHello of 60,000 records", fd2, out, k);
-    close(fd2);
-  }
-  CHECK(fair);
+  const int fd2 = dial(r);
+  CHECK(flood(r, "a ClientHello of 60,000 records", fd2, out, k));
+  close(fd2);
   ERR_clear_error();
   rig_stop(r, 0);
 }
@@ -1657,12 +1657,12 @@ static void test_give_up(void) {
   CHECK(answered(x[3], 10000) && PAID(4) && !answered(x[2], 100));
   LATER(2000);
   CHECK(answered(x[2], 10000) && PAID(5));
-  /* ... for 10 s */
+  /* ... but the fourth is the oldest again, and after 10 s everyone is */
   for (int i = 0; i < 3; i++) WAITS(y[i]);
   LATER(2000);
-  CHECK(answered(y[2], 10000) && PAID(6) && !answered(y[0], 100) && !answered(y[1], 0));
+  CHECK(answered(y[0], 10000) && PAID(6) && !answered(y[1], 100) && !answered(y[2], 0));
   LATER(2001);
-  CHECK(answered(y[0], 10000) && PAID(7) && !answered(y[1], 100));
+  CHECK(answered(y[1], 10000) && PAID(7) && !answered(y[2], 100));
   /* one that goes before it has waited for long says nothing about the wait */
   for (int i = 0; i < 3; i++) WAITS(z[i]);
   LATER(400);
@@ -1670,7 +1670,7 @@ static void test_give_up(void) {
   hangup(z[0]);
   CHECK(WAIT_FOR(atomic_load(gone) == g0 + 1, 10000));
   LATER(1600);
-  CHECK(answered(y[1], 10000) && PAID(8) && !answered(z[2], 100) && !answered(z[1], 0));
+  CHECK(answered(y[2], 10000) && PAID(8) && !answered(z[2], 100) && !answered(z[1], 0));
   /* one that is still there when its time is over has waited in vain as well */
   share(r, 3, 1);
   LATER(10001);
@@ -1748,9 +1748,10 @@ static void test_give_up(void) {
 }
 
 /* More clients than the share can serve, and than there are places: they give up after 3 s and come again at once.  A step costs 25 ms (an RSA key of 4096 bits on a slow CPU), so 25 % of a CPU are 5
- * handshakes a second, and with 23 places the oldest has waited for 4.6 s: whoever is served in the order in which they came has gone, or is about to.  The clock goes on by 100 ms at a time */
-static void crowd(bool many_addresses) {
-  enum { CROWD = 30, TICKS = 400, FIRST = 100 };
+ * handshakes a second, and with 23 places the oldest has waited for 4.6 s: whoever is served in the order in which they came has gone, or is about to.  With "patient" the first
+ * five of them wait for 9.5 s, and the others go after 0.6 s: these five may not stay behind them for ever.  The clock goes on by 100 ms at a time */
+static void crowd(bool many_addresses, bool patient) {
+  enum { CROWD = 30, TICKS = 400, FIRST = 100, PATIENT = 5 };
   int64_t now = 1000000;
   atomic_store(&g_tls_test_clock_ms, now);
   atomic_store(&g_tls_test_source, 5);
@@ -1761,10 +1762,11 @@ static void crowd(bool many_addresses) {
   share(r, 2, 25);
   struct { SSL *s; int64_t since; bool half; } c[CROWD] = { 0 };
   const struct linger cut = { 1, 0 };
-  int good = 0, tired = 0;
+  int good = 0, tired = 0, good_patient = 0;
   for (int t = 0; t < TICKS; t++) {
     if (many_addresses) atomic_store(&g_tls_test_source, 100 + t);
     for (int i = 0; i < CROWD; i++) {
+      const int64_t waits = !patient ? 3000 : i < PATIENT ? 9500 : 600;
       if (!c[i].s) {
         c[i].s = tls_begin(r);
         c[i].since = now;
@@ -1772,14 +1774,17 @@ static void crowd(bool many_addresses) {
       } else if (answered(c[i].s, 0)) {      /* (our answer; the tickets, with which the handshake is done here too; or it was turned away) */
         char x;
         const bool end = c[i].half || !tls_end(c[i].s);
-        if (c[i].half && recv(SSL_get_fd(c[i].s), &x, 1, MSG_PEEK) == 1) good += t >= FIRST;
+        if (c[i].half && recv(SSL_get_fd(c[i].s), &x, 1, MSG_PEEK) == 1) {
+          good += t >= FIRST;
+          good_patient += t >= FIRST && i < PATIENT;
+        }
         c[i].half = true;
         ERR_clear_error();
         if (!end) continue;
         setsockopt(SSL_get_fd(c[i].s), SOL_SOCKET, SO_LINGER, &cut, sizeof(cut));      /* (the server's end of it would get a reset, and those are 200 a second at most) */
         hangup(c[i].s);
         c[i].s = NULL;
-      } else if (now - c[i].since >= 3000) {
+      } else if (now - c[i].since >= waits) {
         tired += t >= FIRST;
         hangup(c[i].s);
         c[i].s = NULL;
@@ -1789,8 +1794,8 @@ static void crowd(bool many_addresses) {
     CHECK(ask(old, 7, 20) && hear(old, 12) == 7 && ask(old, 8, 20) && hear(old, 12) == 8);
   }
   const int could = (TICKS - FIRST) / 10 * 5;
-  printf("  %s: %d handshakes, %d are possible; %d clients gave up\n", many_addresses ? "many addresses" : "one address", good, could, tired);
-  CHECK(good >= could * 6 / 10 && good <= could + 10 && tired > 0);
+  printf("  %s: %d handshakes, %d of them for %d patient clients, %d are possible; %d clients gave up\n", many_addresses ? "many addresses" : "one address", good, patient ? good_patient : 0, patient ? PATIENT : 0, could, tired);
+  CHECK(good >= could * 6 / 10 && good <= could + 10 && tired > 0 && (!patient || good_patient >= could / 10));      /* (a quarter of all is theirs) */
   atomic_store(&g_tls_test_step_us, -1);
   atomic_store(&g_tls_test_source, -1);
   for (int i = 0; i < CROWD; i++) hangup(c[i].s);
@@ -1800,8 +1805,7 @@ static void crowd(bool many_addresses) {
 #undef LATER
 }
 static void test_crowd(void) {
-  crowd(false);
-  crowd(true);
+  for (int i = 0; i < 4; i++) crowd(i & 1, i & 2);
 }
 
 /* The time limits, with a clock that is put forward; a handshake that was not finished in time is counted as failed */
