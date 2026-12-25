@@ -1026,10 +1026,10 @@ test_tls_bell-tsan: $(TEST_TLS_BELL_SRCS)
 
 # 0.8 A3: karidns-tls with real TLS clients; the Backend is a thread with the real code of its side of the link
 TEST_TLS_PROXY_SRCS = tests/test_tls_proxy.c $(TLS_SRCS) src/server/core/dns_tls_conn.c src/lib/dns_log_front.c
-test_tls_proxy: $(TEST_TLS_PROXY_SRCS) $(TLS_HDRS) tests/tls_test_certs.h
+test_tls_proxy: $(TEST_TLS_PROXY_SRCS) $(TLS_HDRS) tests/tls_test_certs.h tests/test_fork.h
 	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_TLS_PROXY_SRCS) -o $@ $(LDFLAGS) -lssl -lcrypto -lpthread
 
-test_tls_proxy-tsan: $(TEST_TLS_PROXY_SRCS) $(TLS_HDRS) tests/tls_test_certs.h
+test_tls_proxy-tsan: $(TEST_TLS_PROXY_SRCS) $(TLS_HDRS) tests/tls_test_certs.h tests/test_fork.h
 	$(CC_DEPS) $(TSAN_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_TLS_PROXY_SRCS) -o $@ $(LDFLAGS) $(TSAN_LDFLAGS) -lssl -lcrypto -lpthread
 
 # 0.8 A3: the thread kd-tls of the Backend with the query engine; the test plays the manager, karidns-tls, the ingest thread and the asynchronous threads

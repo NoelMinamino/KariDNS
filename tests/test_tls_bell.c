@@ -38,6 +38,7 @@
 #include <unistd.h>
 
 #include "dns_tls_conn.h"
+#include "test_fork.h"
 #include "tls_conn.h"
 #include "tls_ring.h"
 
@@ -976,7 +977,7 @@ static bool pair_run(const pair_t *p, long ms, bool threads, bool quiet) {
   const arg_t arg = { &l, p };
   if (threads) {
     if (pthread_create(&th, NULL, thread_backend, (void *)(uintptr_t)&arg) != 0) DIE("pthread_create");
-  } else if ((child = fork()) == 0) {
+  } else if ((child = test_fork()) == 0) {
     run_backend(&l, p);
     fflush(stdout);
     _exit(0);
@@ -984,7 +985,7 @@ static bool pair_run(const pair_t *p, long ms, bool threads, bool quiet) {
     DIE("fork");
   }
   pid_t clock = 0;                         /* the clock of the test: a process of its own, both parties are busy */
-  if ((clock = fork()) == 0) {
+  if ((clock = test_fork()) == 0) {
     const int64_t end = now_us() + ms * 1000;
     while ((now_us() < end || (!atomic_load(&l.ctl->answers) && now_us() < end + 60000000)) && !atomic_load(&l.ctl->stop)) nap_us(5000);
     atomic_store(&l.ctl->stop, true);
@@ -1200,7 +1201,7 @@ static void hostile_round(uint64_t seed, bool front, long seen[TLS_BAD_N], long 
   g_wait_of[0] = &l.mem->b_wait.v;
   g_wait_of[1] = &l.mem->t_wait.v;
   fflush(stdout);
-  const pid_t peer = fork();
+  const pid_t peer = test_fork();
   if (peer < 0) DIE("fork");
   if (peer == 0) {
     if (mode == 5 && front) run_front(&l, &p);
@@ -1210,7 +1211,7 @@ static void hostile_round(uint64_t seed, bool front, long seen[TLS_BAD_N], long 
     _exit(0);
   }
   const long ms = 2 + rnd(30);
-  const pid_t clock = fork();
+  const pid_t clock = test_fork();
   if (clock < 0) DIE("fork");
   if (clock == 0) {
     nap_us(ms * 1000);

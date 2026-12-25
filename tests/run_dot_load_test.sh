@@ -262,6 +262,15 @@ M=$PID; TP=$(tls_pid); B=$(backend_pid)
 gone() { ! kill -0 "$M" 2>/dev/null && ! kill -0 "$TP" 2>/dev/null; }
 wait_for 20 gone && pass "kill -9 of the Backend: the server and karidns-tls have ended" || fail "left after the end of the Backend: $(ps -o pid,command -p "$M,$TP" 2>/dev/null | tail -2)"
 wait "$PID" 2>/dev/null; PID=""; wait "$LP" 2>/dev/null
+# the manager and the Backend at once: nobody is there to end karidns-tls, and it has a client that goes on
+start; wait_for 10 dot_ok
+load alone -c 4 +keepopen --pipeline 4 -Q 2000 -l 4 -t 1
+sleep 1
+M=$PID; TP=$(tls_pid); B=$(backend_pid); KIDS=$(pgrep -P "$M" | tr '\n' ' ')
+kill -9 "$M" "$B"
+alone() { for _p in $TP $KIDS; do ! kill -0 "$_p" 2>/dev/null || return 1; done; }
+[ -n "$TP" ] && [ -n "$B" ] && wait_for 20 alone && pass "kill -9 of the manager and the Backend: karidns-tls and all others have ended by themselves" || fail "left: $(ps -o pid,command -p "$(echo $TP $KIDS | tr ' ' ',')" 2>/dev/null | tail -n +2)"
+wait "$PID" 2>/dev/null; PID=""; wait "$LP" 2>/dev/null
 mkdir -p "$W/run"
 conf "restart-on-crash yes;"
 sed -i '' "s|pid-file \"none\"|pid-file \"$W/run/k.pid\"|" "$W/s.conf"

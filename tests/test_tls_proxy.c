@@ -32,6 +32,7 @@
 #include "tls_proxy.h"
 #include "tls_ring.h"
 #include "tls_share.h"
+#include "test_fork.h"
 #include "tls_test_certs.h"
 
 /* karidns_tls.c, whose main() is not in this binary */
@@ -297,7 +298,7 @@ static rig_t *rig_start(int nlisten) {
   const tls_proxy_cfg_t c = { .cert_fd = r->cert[1], .chan_fd = r->chan[1], .bell_fd = r->bell_t, .peer_bell_fd = r->bell_b, .mem = r->mem, .shm = &r->shm, .nlisten = nlisten,
                               .max_clients = SLOTS, .ticket_key_ms = g_ticket_ms };
   fflush(stdout);
-  const pid_t pid = g_free_fds >= 0 ? fork() : 0;
+  const pid_t pid = g_free_fds >= 0 ? test_fork() : 0;
   if (g_free_fds >= 0 && pid == 0) proxy_process(&c);
   r->pid = pid;                            /* (the parent alone: *r is shared) */
   if (g_free_fds < 0) r->p = tls_proxy_new(&c);
@@ -957,6 +958,17 @@ static void test_tail(void) {
   CHECK(!WAIT_FOR(atomic_load(&why[TLS_WHY_IDLE]) != 2, 300) && in_kernel(r, from));
   LATER(7000);
   CHECK(WAIT_FOR(atomic_load(&why[TLS_WHY_IDLE]) == 3, 10000) && WAIT_FOR(!in_kernel(r, from), 10000));
+  hangup(s);
+  /* one that has everything and says nothing more, not even its own end: when the idle time is over it has its place for 2 s, for the close_notify, and not for 30 */
+  s = tls_dial_small(r);
+  from = port_of(s);
+  atomic_store(&r->size, 0);
+  long due = -1;                           /* (its kernel says a moment later that it has the answer) */
+  CHECK(ask(s, 317, 40) && hear(s, 12) == 317 && WAIT_FOR(in_kernel_as(r, from, NULL, &due) && due == 0, 10000));
+  LATER(31000);
+  CHECK(answered(s, 10000) && !WAIT_FOR(atomic_load(&why[TLS_WHY_IDLE]) != 3, 200));
+  LATER(2100);
+  CHECK(WAIT_FOR(atomic_load(&why[TLS_WHY_IDLE]) == 4, 5000));
   hangup(s);
   /* the Backend asks for the end when the client has already said that it will ask no more: it waits for that end, and no client makes it wait longer than 10 s, however well it reads */
   s = tls_dial_small(r);
@@ -1999,7 +2011,7 @@ static void test_main_parts(void) {
 
   /* the manager's end and its signals (tls_proxy_new()): SIGTERM is taken before it is ignored; a manager that is not the parent (any more) is found out */
   fflush(stdout);
-  const pid_t pid = fork();
+  const pid_t pid = test_fork();
   if (pid == 0) {
     static tls_shm_t shm;
     static tls_link_mem_t mem;

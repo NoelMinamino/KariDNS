@@ -79,8 +79,10 @@ my @m = (
     ['proxy', 'gone: ... at once', $P, ' || now - k->since_ms < PATIENCE_MS) return;', ') return;'],
     ['proxy', 'gone: ... for ever', $P, 'p->newest_ms = now + TLS_HANDSHAKE_MS;', 'p->newest_ms = INT64_MAX;'],
     ['proxy', 'sources: nobody halves them', $P, '  tls_sources_count(&p->sources, now);', ''],
-    ['proxy', 'end: an alert keeps its place for 10 s', $P, 'c->clean ? TLS_LEAVE_MS : ALERT_MS);', 'TLS_LEAVE_MS);'],
-    ['proxy', 'end: what is on its way has 10 s', $P, 'k->patient ? TLS_STALL_MS : c->clean', 'c->clean'],
+    ['proxy', 'end: an alert, or a close_notify alone, keeps its place for 10 s', $P, 'answers ? TLS_LEAVE_MS : SHORT_MS);', 'TLS_LEAVE_MS);'],
+    ['proxy', 'end: ... for 30 s', $P, 'k->patient = answers && !c->awaited;', 'k->patient = c->clean && !c->awaited;'],
+    ['proxy', 'end: a last answer does not matter', $P, 'const bool answers = c->clean && !k->lost && !all_taken(p, k);', 'const bool answers = false;'],
+    ['proxy', 'end: what is on its way has 10 s', $P, 'k->patient ? TLS_STALL_MS : answers', 'answers'],
     ['proxy', 'tail: what the client takes does not count at the end', $P, '  else if (k->patient) k->leave_ms = k->leave_ms + ms <', '  else if (false) k->leave_ms = k->leave_ms + ms <'],
     ['proxy', 'tail: ... nor for the idle time', $P, '  if (k->leave_ms == 0) tls_front_taken(conn_of(p, k), ms, now);', '  if (k->leave_ms == 0) (void)ms;'],
     ['proxy', 'tail: any octet makes good everything', $P, '(room - k->room) * 1000 / TAIL_RATE : 0;', 'INT32_MAX : 0;'],
@@ -303,7 +305,7 @@ my @m = (
     ['proxy', 'an argument that nobody knows', $K, '    else return TLS_EXIT_USAGE;', ''],
 );
 
-my @src = ('src/server/core/dns_tls_sup.c', 'tests/check_tls_layout.pl', 'tests/test_tls_link.c', 'tests/tls_link_model.h', 'tests/test_tls_bell.c', 'tests/test_tls_proxy.c', 'tests/tls_test_certs.h', glob_rel('src/tls/*.[ch]'), 'src/server/core/dns_tls_conn.c', 'src/server/core/dns_tls_conn.h', glob_rel('src/lib/*.[ch]'));
+my @src = ('src/server/core/dns_tls_sup.c', 'tests/check_tls_layout.pl', 'tests/test_tls_link.c', 'tests/tls_link_model.h', 'tests/test_tls_bell.c', 'tests/test_tls_proxy.c', 'tests/test_fork.h', 'tests/tls_test_certs.h', glob_rel('src/tls/*.[ch]'), 'src/server/core/dns_tls_conn.c', 'src/server/core/dns_tls_conn.h', glob_rel('src/lib/*.[ch]'));
 sub glob_rel { my ($p) = @_; return map { s{^\Q$root\E/}{}r } glob("$root/$p"); }
 
 my $dir = $keep;
@@ -358,9 +360,10 @@ sub run_one {
         . "tests/$prog.c src/tls/tls_ring.c src/tls/tls_conn.c src/server/core/dns_tls_conn.c src/lib/dns_log_front.c $more -o t -lpthread > build.log 2>&1";
     if ($test ne 'lint' && system($cmd) != 0) { print "BAD MUTANT  $name: does not build\n" . slurp("$d/build.log"); return 2; }
     my $args = $test eq 'bell' ? 'bells' : $test eq 'model' ? 'model 6000 1' : $test eq 'proxy' ? '' : '100';
-    # a mutant may hang: that is found, too
-    my $pid = fork();
+    # a mutant may hang: that is found, too.  The test has a process group of its own, and all of it is ended with the test: what it has started must not go on alone
+    my $pid = fork() // die "fork: $!\n";
     if (!$pid) {
+        POSIX::setpgid(0, 0);
         open STDOUT, '>', "$d/run.log";
         open STDERR, '>&', \*STDOUT;
         chdir $d;
@@ -369,8 +372,13 @@ sub run_one {
         exec './t', split(/ /, $args);
         exit 127;
     }
+    POSIX::setpgid($pid, $pid);              # (whoever of the two is first)
+    local $SIG{TERM} = sub { kill 'KILL', -$pid; system('rm', '-rf', $d) unless defined $keep; POSIX::_exit(3) };
     waitpid $pid, 0;
     my $rc = $?;
+    kill 'KILL', -$pid;
+    for (my $i = 0; $i < 50 && kill(0, -$pid); $i++) { select undef, undef, undef, 0.1 }
+    if (kill 0, -$pid) { print "BAD MUTANT  $name: processes of its test are left, group $pid\n"; return 2; }
     my $log = slurp("$d/run.log");
     my ($why) = $log =~ /(\[FAIL\][^\n]*|SUMMARY:[^\n]*|check_tls_layout: [^\n]*)/;
     $why = 'it hangs' if ($rc & 127) == 14;
@@ -388,11 +396,12 @@ $| = 1;
 my @todo = ((map { [$_, '', $R] } qw(unit model bell lint proxy)), grep { !defined $only || $_->[1] =~ /$only/ } @m);
 my (%run, @bad);
 my $n = 0;
+$SIG{INT} = $SIG{HUP} = $SIG{TERM} = sub { local $SIG{TERM} = 'IGNORE'; kill 'TERM', keys %run; 1 while waitpid(-1, 0) > 0; exit 130 };
 while (@todo || %run) {
     while (@todo && keys %run < $jobs) {
         my $m = shift @todo;
         my $pid = fork() // die "fork: $!\n";
-        if (!$pid) { my $rc = run_one($n, $m); POSIX::_exit($rc); }
+        if (!$pid) { $SIG{TERM} = 'DEFAULT'; my $rc = run_one($n, $m); POSIX::_exit($rc); }
         $run{$pid} = $m;
         $n++;
     }

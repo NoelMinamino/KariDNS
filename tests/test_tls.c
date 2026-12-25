@@ -40,6 +40,7 @@
 #include "dns_tls_link.h"
 #include "dns_tls_sup.h"
 #include "linger_sock.h"
+#include "test_fork.h"
 #include "tls_ctx.h"
 #include "tls_msg.h"
 #include "tls_test_certs.h"
@@ -878,7 +879,7 @@ static void test_sup(void) {
   /* a process that is not the manager keeps nothing; the Backend its own ends */
   fflush(stdout);
   for (int role = CHILD_ROLE_BACKEND; role <= CHILD_ROLE_BROKER; role++) {
-    const pid_t p = fork();
+    const pid_t p = test_fork();
     if (p == 0) {
       child_sup_close_in_child((child_role_t)role);
       cap_rights_t w, have;
