@@ -12,6 +12,7 @@
 #   6. the zone is loaded again while updates of it wait: they are done; it is taken out of the configuration: NOTAUTH
 #   7. 110 updates of one zone at once and update-quota 20 (which came with the reconfig of 6): the others are dropped, logged and counted (karictl stats), and the server goes on
 #   8. the server is stopped while updates wait: it ends as ever
+#      and with a rate-limit the answers over UDP are counted, cut (TC) and dropped as those of a worker, and signed
 #   9. nsupdate of BIND, when it is installed, over UDP and TCP, signed and not
 # Updates over UDP and over TCP in 1, 5 and 7.
 # KARIDNS, KARICTL: other binaries (a sanitizer build).  Needs perl with Digest::SHA.
@@ -28,6 +29,7 @@ DAG=${DAG:-$ROOT_DIR/dag}
 
 PORT=$(kari_port_outside 0)                  # (nsupdate over TCP)
 PC=$(kari_port 1 $((33100 + $$ % 3000)))     # the server that closes after each answer
+PL=$(kari_port 2 $((36200 + $$ % 3000)))     # the one with a rate limit
 W="$(mktemp -d "${TMPDIR:-/tmp}/karidns-updq.XXXXXX")"
 chmod 755 "$W"
 SERVER_PID=""
@@ -57,6 +59,7 @@ CONF
 { conf "$PORT" yes "$W/ctl.sock" 1; zones "big big2 mid small"; } > "$W/karidns.conf"
 { conf "$PORT" yes "$W/ctl.sock" 1 | sed 's/worker-threads/update-quota 20; &/'; zones "big mid small"; } > "$W/without.conf"
 { conf "$PC" no "$W/ctl2.sock" 2; zones "big small"; } > "$W/close.conf"
+{ conf "$PL" no "$W/ctl3.sock" 1 | sed 's/worker-threads/rate-limit { responses-per-second 2; slip 2; }; &/'; zones "small"; } > "$W/limit.conf"
 chmod 644 "$W"/*; chmod 600 "$W/karictl.conf"
 
 cat > "$W/t.pl" <<'PERL'
@@ -66,7 +69,7 @@ use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC sleep);
 use Digest::SHA qw(hmac_sha256);
 $| = 1;
 $SIG{PIPE} = 'IGNORE';
-my ($port, $pc, $w, $ctl) = @ARGV;
+my ($port, $pc, $w, $ctl, $pl) = @ARGV;
 my $fails = 0;
 sub check { my ($ok, $what, $why) = @_; print $ok ? "  PASS: $what\n" : "  FAIL: $what ($why)\n"; $fails++ unless $ok; }
 sub now { return clock_gettime(CLOCK_MONOTONIC) }
@@ -82,7 +85,7 @@ sub sign { my ($m, $time, $fudge) = @_;     # TSIG (RFC 8945) with the key "k"
     return substr($m, 0, 10) . pack('n', 1 + unpack('x10 n', $m)) . substr($m, 12) . $k . pack('nnNn', 250, 255, 0, length $rd) . $rd; }
 sub client { my $p = shift || $port; socket(my $s, PF_INET, SOCK_STREAM, 0) or die "socket: $!"; connect($s, pack_sockaddr_in($p, inet_aton('127.0.0.1'))) or die "connect: $!"; return $s; }
 sub put { my $s = shift; my $q = join '', map { pack('n', length $_) . $_ } @_; syswrite($s, $q) == length $q or die "write: $!"; }
-sub uclient { socket(my $s, PF_INET, SOCK_DGRAM, 0) or die "socket: $!"; connect($s, pack_sockaddr_in($port, inet_aton('127.0.0.1'))) or die "connect: $!"; return $s; }
+sub uclient { my $p = shift || $port; socket(my $s, PF_INET, SOCK_DGRAM, 0) or die "socket: $!"; connect($s, pack_sockaddr_in($p, inet_aton('127.0.0.1'))) or die "connect: $!"; return $s; }
 sub uput { my ($s, $m) = @_; defined syswrite($s, $m) or die "send: $!"; }
 sub uanswer { my ($s, $secs) = @_; my $r = ''; vec($r, fileno $s, 1) = 1; select($r, undef, undef, $secs || 120) or return; my $m; return sysread($s, $m, 65536) ? $m : (); }
 # reads until N messages are there (or the end of the stream, or SECONDS); $eof: the stream ended
@@ -127,6 +130,11 @@ check($a eq '2:0 1:0' && has($port, 'u1.big.test'), 'UDP: an update, then a quer
 $a = said(map { uput($u, $_); uanswer($u) } update(3, 'other.test', 'x', 1), update(4, 'small.test', 'u2', 1), sign(update(5, 'small.test', 'u3', 1), time() - 1000, 300), sign(update(6, 'small.test', 'u4', 1), time(), 300));
 check($a eq '3:9 4:0 5:9 6:0', 'UDP: no zone of ours, a good one, an old signature, a good signature: NOTAUTH, done, NOTAUTH, done', $a);
 
+my ($full, $slip, $none, $unsigned) = (0, 0, 0, 0); my $l3 = uclient($pl);
+for my $i (1 .. 12) { uput($l3, sign(update($i, 'small.test', "l$i", 1), time(), 300)); my $m = uanswer($l3, 0.5); if (!defined $m) { $none++; next }
+    unpack('x2 C', $m) & 2 ? $slip++ : $full++; $unsigned++ unless unpack('n', $m) == $i && unpack('x10 n', $m) == 1 && $m =~ /\x01k\x00\x00\xfa\x00\xff/ }
+check($full > 0 && $slip > 0 && $none > 0 && !$unsigned && 12 == grep({ has($pl, "l$_.small.test") } 1 .. 12), "rate-limit counts the answers of updates over UDP: $full whole, $slip with TC, $none dropped, all signed; the 12 updates are done",
+    "$full whole, $slip with TC, $none dropped, $unsigned not signed");
 $s = client(); put($s, query(1, 'ns1.small.test'), update(2, 'big.test', 'p1', 1), query(3, 'p1.big.test'), update(4, 'small.test', 'p2', 1), query(5, 'p2.small.test'));
 my @m = answers($s, 5); check(said(@m) eq '1:0 2:0 3:0 4:0 5:0' && unpack('x6 n', $m[2]) == 1 && unpack('x6 n', $m[4]) == 1, 'queries and updates in one write: each is answered in its turn', said(@m));
 my $c = client($pc); put($c, update(1, 'big.test', 'c1', 1), query(2, 'ns1.small.test'));
@@ -180,7 +188,9 @@ echo "=== Dynamic updates in threads of their own ==="
 MAIN=$!
 "$KARIDNS" -f "$W/close.conf" > "$W/close.log" 2>&1 &
 SERVER_PID="$MAIN $!"
-kari_wait_answer "$DAG" "$PORT" small.test 60 && kari_wait_answer "$DAG" "$PC" small.test 60 || { echo "FAIL: the server did not start"; exit 1; }
+"$KARIDNS" -f "$W/limit.conf" > "$W/limit.log" 2>&1 &
+SERVER_PID="$SERVER_PID $!"
+kari_wait_answer "$DAG" "$PORT" small.test 60 && kari_wait_answer "$DAG" "$PC" small.test 60 && kari_wait_tcp_port "$PL" 60 || { echo "FAIL: the server did not start"; exit 1; }
 FAILED=0
 if command -v nsupdate >/dev/null 2>&1; then
     n=0
@@ -192,12 +202,12 @@ if command -v nsupdate >/dev/null 2>&1; then
         if [ -z "$r" ] && [ "$a" = "192.0.2.$n" ]; then echo "  PASS: nsupdate over $p"; else echo "  FAIL: nsupdate over $p: '$r', the name has '$a'"; FAILED=1; fi
     done
 else echo "  SKIP: nsupdate is not installed"; fi
-perl "$W/t.pl" "$PORT" "$PC" "$W" "$KARICTL -c $W/karictl.conf" || FAILED=1
+perl "$W/t.pl" "$PORT" "$PC" "$W" "$KARICTL -c $W/karictl.conf" "$PL" || FAILED=1
 
 t0=$(date +%s); kill -TERM "$MAIN"
 i=0; while kari_alive "$MAIN" && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
 if kari_alive "$MAIN"; then echo "  FAIL: the server did not stop in 30 s while updates waited"; FAILED=1; else echo "  PASS: the server was stopped while updates waited: $(($(date +%s) - t0)) s"; fi
-if grep -qE "AddressSanitizer|ThreadSanitizer|runtime error|proc\.crash" "$W/karidns.log" "$W/close.log"; then echo "  FAIL: a report in the log"; grep -E "Sanitizer|runtime error|crash" "$W/karidns.log" "$W/close.log" | head; FAILED=1; fi
+if grep -qE "AddressSanitizer|ThreadSanitizer|runtime error|proc\.crash" "$W/karidns.log" "$W/close.log" "$W/limit.log"; then echo "  FAIL: a report in the log"; grep -E "Sanitizer|runtime error|crash" "$W/karidns.log" "$W/close.log" "$W/limit.log" | head; FAILED=1; fi
 
 RC=$FAILED
 [ "$RC" -eq 0 ] && echo "=== PASS ===" || echo "=== FAIL ==="
