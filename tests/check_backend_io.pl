@@ -47,7 +47,7 @@ my @allow = (
     ['src/server/core/dns_control.c', 'control_kq_rebuild', 'kqueue', 1, 'given', 'a kqueue in place of one that failed'],
     ['src/server/core/dns_control.c', 'control_thread_func', 'accept', 1, 'given', 'karictl\'s connections, on the control socket the manager bound'],
     ['src/server/core/dns_control.c', 'control_thread_func', 'kqueue', 1, 'start', 'the control thread\'s kqueue'],
-    ['src/server/core/dns_control.c', 'test_crash', 'open', 1, 'test', 'a Capsicum violation on purpose, to end the process (test builds)'],
+    ['src/server/core/dns_control_ops.c', 'test_crash', 'open', 1, 'test', 'a Capsicum violation on purpose, to end the process (test builds)'],
     ['src/server/core/dns_ctrl_sup.c', 'admin_dir_open', 'open', 1, 'manager', 'the directory of the admin socket of karidns-ctrl; the Backend gets nothing of it'],
     ['src/server/core/dns_ctrl_sup.c', 'admin_open', 'bindat', 1, 'manager', 'the admin socket of karidns-ctrl'],
     ['src/server/core/dns_ctrl_sup.c', 'admin_open', 'connectat', 1, 'manager', 'is a socket that is there already answered by somebody?'],
