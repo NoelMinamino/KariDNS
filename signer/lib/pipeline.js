@@ -399,6 +399,11 @@ async function signRun(ctx, job, zone, settings, dir, t0, st) {
   // the keys that sign go on descriptor 3 (no key file, no key in an argv word)
   r = await ctx.run(ctx.tools.signzone, signArgv, { cwd: dir, timeoutMs, fd3: keyRecords(signers.map((k) => ({ ...k, active: true }))) });
   if (r.code !== 0) throw fail(toolMessage('karidns-signzone sign', r));
+  // what a run that succeeded has to say (a line of a key that BIND would refuse, a small RSA key, ...): into the log, and into last_warning like the notices above -
+  // but not the advice of RFC 9276 on the NSEC3 settings, which are the administrator's choice and would mark the zone for good
+  const said = r.stderr.split('\n').map((line) => clip(line, 300)).filter(Boolean);
+  notices.push(...said.filter((line) => !line.includes('RFC 9276')));
+  warnings.push(...said);
 
   r = await ctx.run(ctx.tools.karicheck, checkArgv(zone, out), { cwd: dir, timeoutMs });
   if (r.code !== 0) throw fail(toolMessage('karicheck', r));

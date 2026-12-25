@@ -17,6 +17,7 @@ if ! "$LOADER" --drivers | grep -qx sqlite3; then echo "SKIP: karidns-dbloader h
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/karicheck_dbconf.XXXXXX") || exit 1
 trap 'rm -rf "$T"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+trap 'exit 129' HUP
 FAILS=0
 ok() { echo "  [ OK ] $1"; }
 bad() { FAILS=$((FAILS + 1)); echo "  [FAIL] $1"; [ -n "${2:-}" ] && printf '%s\n' "$2" | head -12 | sed 's/^/         /'; }

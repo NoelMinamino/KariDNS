@@ -15,6 +15,7 @@ ok() { PASS=$((PASS + 1)); echo "  [ OK ] $1"; }
 bad() { FAILS=$((FAILS + 1)); echo "  [FAIL] $1"; [ -n "${2:-}" ] && printf '%s\n' "$2" | head -10 | sed 's/^/         /'; }
 T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_pkgroot.XXXXXX") || exit 1
 trap 'rm -rf "$T"' EXIT
+trap 'exit 129' HUP
 trap 'exit 130' INT TERM
 R=$T/root
 LOG=$T/log

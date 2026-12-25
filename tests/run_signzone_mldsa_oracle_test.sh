@@ -15,6 +15,7 @@ skip() { if [ -n "${KARIDNS_REQUIRE_MLDSA:-}" ]; then echo "[-] FAIL: $1 (KARIDN
 $OSSL list -signature-algorithms 2>/dev/null | grep -qi 'ML-DSA-44' || skip "the openssl command has no ML-DSA-44"
 TMP=$(mktemp -d /tmp/kz_mldsa.XXXXXX)
 trap 'rm -rf "$TMP"' EXIT
+trap 'exit 129' HUP
 cd "$TMP" || exit 1
 "$SZ" keygen -a 18 --dir . example.com >/dev/null 2>k.err || { grep -q 'no ML-DSA-44' k.err && skip "the library of karidns-signzone has no ML-DSA-44"; cat k.err; exit 1; }
 FAILED=0

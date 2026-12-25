@@ -33,6 +33,7 @@ cleanup() {
     rm -rf "$WORK"
 }
 trap cleanup EXIT; trap "exit 130" INT; trap "exit 143" TERM
+trap 'exit 129' HUP
 
 $PM -c "CREATE DATABASE $DB" > /dev/null
 $PM -c "CREATE ROLE $WR LOGIN" > /dev/null

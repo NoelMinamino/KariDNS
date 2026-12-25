@@ -46,6 +46,7 @@ done_() { echo; echo "=== run_install_test: $FAILS failed, $PASS passed ==="; [ 
 T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_install.XXXXXX") || exit 1
 cleanup() { if [ -n "${KEEP:-}" ]; then echo "(kept $T)"; else chmod -R u+rwX "$T" 2>/dev/null; rm -rf "$T"; fi; }
 trap cleanup EXIT
+trap 'exit 129' HUP
 trap 'exit 130' INT TERM
 OS=$(uname -s)
 fmode() { if [ "$OS" = FreeBSD ] || [ "$OS" = Darwin ]; then stat -f %Lp "$1"; else stat -c %a "$1"; fi; }

@@ -43,6 +43,7 @@ perl -MJSON::PP -e 1 >/dev/null 2>&1 || HAVE_JSON=0
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_zone.XXXXXX") || exit 1
 trap 'if [ -n "${KEEP:-}" ]; then echo "(kept $T)"; else chmod -R u+rwx "$T" 2>/dev/null; rm -rf "$T"; fi' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 PASS=0; FAILS=0
 ok() { PASS=$((PASS + 1)); echo "  [ OK ] $1"; }

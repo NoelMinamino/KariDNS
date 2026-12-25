@@ -15,6 +15,8 @@
 #include "dns_dnssec_key.h"
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+    dns_dnssec_keymeta_t meta;                                       /* the timing lines and numbers of a key file: any octets, no NUL behind them */
+    dns_dnssec_keymeta_parse((const char *)data, size, &meta);
     if (size < 2) return 0;
     const bool compat = (data[0] & 1) != 0;
     dns_dnssec_key_opts_t o = { compat ? DNSSEC_KEY_SIG0_COMPAT : 0, 0, 0 };

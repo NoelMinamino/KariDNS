@@ -50,6 +50,7 @@ fi
 
 NAME=karidns-deb-$$
 trap 'docker rm -f "$NAME" > /dev/null 2>&1 || true; docker rmi -f "$NAME" > /dev/null 2>&1 || true' EXIT
+trap 'exit 129' HUP
 trap 'exit 130' INT TERM
 
 # (the package lists stay in the image: the test installs with apt-get.  A mirror that fails is tried again.)

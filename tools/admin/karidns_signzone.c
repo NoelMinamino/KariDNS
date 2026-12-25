@@ -697,6 +697,8 @@ static const char *kg_dated(const char *optarg_, const char *what, int argc, cha
     return argv[optind++];
 }
 
+static const dns_dnssec_key_opts_t bind_file = { .flags = DNSSEC_KEY_BIND_FILE };       /* a key file of BIND, not the text of a database */
+
 static int cmd_keygen(int argc, char **argv) {
     enum { O_STDOUT = 1000, O_AVOID, O_KSK, O_ZSK, O_DIR, O_JSON, O_BITS, O_NOW };
     static const struct option lo[] = { { "avoid", 1, 0, O_AVOID }, { "ksk", 0, 0, O_KSK }, { "zsk", 0, 0, O_ZSK }, { "dir", 1, 0, O_DIR }, { "json", 0, 0, O_JSON }, { "bits", 1, 0, O_BITS },
@@ -883,7 +885,7 @@ static int cmd_keygen(int argc, char **argv) {
         prevtext = read_path_all(pp, SZ_KEYS_MAX, &prevlen);
         if (!prevtext) die("%s is not a private key", pred_name);
         char err0[SZ_ERR];
-        if (dns_dnssec_key_parse(prevtext, prevlen, NULL, &prevk, err0, sizeof(err0)) != 0) die("Invalid keyfile %s: %s", pred_name, err0);
+        if (dns_dnssec_key_parse(prevtext, prevlen, &bind_file, &prevk, err0, sizeof(err0)) != 0) die("Invalid keyfile %s: %s", pred_name, err0);
         dns_dnssec_keymeta_t pm2;
         dns_dnssec_keymeta_parse(prevtext, prevlen, &pm2);
         dns_dnssec_keymeta_merge(&pm2, &pm);
@@ -1046,7 +1048,7 @@ static int cmd_key_import(int argc, char **argv) {
     if (!text) die("%s: %s", argv[optind], strerror(errno));
     char err[SZ_ERR];
     dns_dnssec_key_t k;
-    if (dns_dnssec_key_parse(text, tl, NULL, &k, err, sizeof(err)) != 0) die("%s: %s", argv[optind], err);
+    if (dns_dnssec_key_parse(text, tl, &bind_file, &k, err, sizeof(err)) != 0) die("%s: %s", argv[optind], err);
     report_key_warnings(&k);
     /* flags and the check against the .key file */
     unsigned flags = 257;
@@ -1519,6 +1521,18 @@ static const char *split_out_path(const char *path, char **dir) {
 
 /* The key directory (-K): the private key of a DNSKEY of the zone is K<zone>+aaa+ttttt.private there (BIND dnssec-signzone without keys on the command line).  The directory was opened
  * before the sandbox; here the file is opened below it. */
+static const char *g_keyload_error;      /* BIND's words, when the .private file of a DNSKEY of the zone is damaged or holds another key: BIND stops there */
+
+/* A .private file of dnssec-importkey: an "External:" line instead of a key, which is kept elsewhere.  BIND takes such a key as one with no private key here.  (A file it refuses for
+ * another line is no such file.) */
+static bool key_file_external(const char *text, size_t len) {
+    char why[SZ_ERR];
+    for (size_t i = 0; i < len; i++) {
+        if ((i == 0 || text[i - 1] == '\n') && len - i >= 9 && memcmp(text + i, "External:", 9) == 0) return dns_dnssec_keyfile_check(text, len, why, sizeof(why));
+    }
+    return false;
+}
+
 static bool try_key_file(unsigned alg, unsigned tag, const uint8_t *rd, size_t rl, unsigned flags, dns_dnssec_key_t *k, dns_dnssec_keymeta_t *meta, int *open_errno) {
     char name[600];
     snprintf(name, sizeof(name), "K%s+%03u+%05u.private", g_keyzone, alg, tag);
@@ -1529,9 +1543,27 @@ static bool try_key_file(unsigned alg, unsigned tag, const uint8_t *rd, size_t r
     char *text = read_fd_all(fd, SZ_KEYS_MAX, &tl);
     close(fd);
     if (!text) return false;
+    if (key_file_external(text, tl)) {                       /* (no warning either: BIND has none) */
+        OPENSSL_cleanse(text, tl);
+        free(text);
+        return false;
+    }
     char err[SZ_ERR];
-    bool ok = dns_dnssec_key_parse(text, tl, NULL, k, err, sizeof(err)) == 0;
+    bool ok = dns_dnssec_key_parse(text, tl, &bind_file, k, err, sizeof(err)) == 0;
     dns_dnssec_keymeta_parse(text, tl, meta);
+    /* (a key of an algorithm this program does not sign with - RSA/SHA-1 - is not used and not an error: BIND signs with it) */
+    const dns_dnssec_alg_t *a = dns_dnssec_alg_find(alg);
+    bool used = a && a->sign != DNSSEC_SIGN_REFUSE;
+    static char refused[SZ_ERR];
+    if (!ok && used) {
+        const char *why = "private key is invalid";
+        if (tl == 0) why = "end of file";
+        else if (!dns_dnssec_keyfile_check(text, tl, refused, sizeof(refused))) {
+            const char *colon = strrchr(refused, ':');    /* "line N (\"Name:\"): why" */
+            why = colon ? colon + 2 : refused;
+        }
+        g_keyload_error = why;
+    }
     OPENSSL_cleanse(text, tl);
     free(text);
     if (!ok) { warnf("%s: %s", name, err); return false; }
@@ -1539,6 +1571,16 @@ static bool try_key_file(unsigned alg, unsigned tag, const uint8_t *rd, size_t r
     size_t ml = dns_dnssec_dnskey_rdata(k->pkey, k->algorithm, (uint16_t)flags, mine, sizeof(mine));
     if (k->algorithm != alg || ml != rl || memcmp(mine + 4, rd + 4, rl - 4) != 0) {         /* (the flags may differ: the key is the key by its public part) */
         warnf("%s: it is not the key of the DNSKEY of the zone", name);
+        /* two keys may have one tag: the file is then the other one's, and BIND goes on without it; a key that has another tag means the file is damaged.  The other one may be a KSK
+         * where this DNSKEY is a ZSK, or revoked: the flags are part of the tag. */
+        bool same_tag = false;
+        for (unsigned v = 0; v < 4 && k->algorithm == alg && ml >= 4 && !same_tag; v++) {
+            unsigned f = (flags & ~(unsigned)(ZD_KEYFLAG_SEP | ZD_KEYFLAG_REVOKE)) | (v & 1 ? ZD_KEYFLAG_SEP : 0) | (v & 2 ? ZD_KEYFLAG_REVOKE : 0);
+            mine[0] = (uint8_t)(f >> 8);
+            mine[1] = (uint8_t)f;
+            same_tag = dns_dnssec_key_tag(mine, ml) == tag;
+        }
+        if (used && !same_tag) g_keyload_error = "private key is invalid";
         dns_dnssec_key_free(k);
         return false;
     }
@@ -1673,9 +1715,11 @@ static void load_repo(void) {
             g_repopk = realloc(g_repopk, rcap * sizeof(*g_repopk));
             if (!g_repo || !g_repopk) die("out of memory");
         }
-        if (dns_dnssec_key_parse(pt, pl, NULL, &pk, err, sizeof(err)) != 0) { warnf("%s: %s", name, err); goto next; }
+        bool external = key_file_external(pt, pl);           /* the key is published as its .key file says, and signs nothing here */
+        memset(&pk, 0, sizeof(pk));
+        if (!external && dns_dnssec_key_parse(pt, pl, &bind_file, &pk, err, sizeof(err)) != 0) { warnf("%s: %s", name, err); goto next; }
         zs_key_t zk;
-        if (!zs_key_init(&zk, pk.pkey, pk.algorithm, (uint16_t)((unsigned)krd[0] << 8 | krd[1]), NULL, 0, false, false, err, sizeof(err))) { warnf("%s: %s", name, err); dns_dnssec_key_free(&pk); goto next; }
+        if (!zs_key_init(&zk, pk.pkey, pk.algorithm, (uint16_t)((unsigned)krd[0] << 8 | krd[1]), external ? krd : NULL, external ? krl : 0, false, false, err, sizeof(err))) { warnf("%s: %s", name, err); dns_dnssec_key_free(&pk); goto next; }
         if (zk.dnskey_len != krl || memcmp(zk.dnskey, krd, krl) != 0) { warnf("%s: invalid private key", name); zs_key_clear(&zk); dns_dnssec_key_free(&pk); goto next; }
         dns_dnssec_keymeta_parse(pt, pl, &zk.meta);
         dns_dnssec_keymeta_t km;
@@ -1730,12 +1774,12 @@ static void parse_sync_records(const char *s, bool *cdnskey, unsigned *digests) 
 }
 
 /* a private key into g_keys; false with the reason in eout ("<what>: <why>") */
-static bool add_private_key(const char *text, size_t tl, unsigned flags, bool active, bool published, const char *what, char *eout, size_t ecap) {
+static bool add_private_key(const char *text, size_t tl, unsigned flags, bool active, bool published, bool file, const char *what, char *eout, size_t ecap) {
     if (g_nkeys >= ZS_MAX_KEYS) { snprintf(eout, ecap, "more than %d keys", ZS_MAX_KEYS); return false; }
     dns_dnssec_keymeta_t meta;
     dns_dnssec_keymeta_parse(text, tl, &meta);
     char err[SZ_ERR];
-    if (dns_dnssec_key_parse(text, tl, NULL, &g_pk[g_nkeys], err, sizeof(err)) != 0) { snprintf(eout, ecap, "%s: %s", what, err); return false; }
+    if (dns_dnssec_key_parse(text, tl, file ? &bind_file : NULL, &g_pk[g_nkeys], err, sizeof(err)) != 0) { snprintf(eout, ecap, "%s: %s", what, err); return false; }
     report_key_warnings(&g_pk[g_nkeys]);
     if (!zs_key_init(&g_keys[g_nkeys], g_pk[g_nkeys].pkey, g_pk[g_nkeys].algorithm, (uint16_t)flags, NULL, 0, active, published, err, sizeof(err))) {
         dns_dnssec_key_free(&g_pk[g_nkeys]);
@@ -1744,6 +1788,11 @@ static bool add_private_key(const char *text, size_t tl, unsigned flags, bool ac
     }
     g_keys[g_nkeys].meta = meta;
     g_keys[g_nkeys].inactive = !dns_dnssec_keymeta_active(&meta, g_now);
+    if (!file) {                                          /* a database's text is read as it is; what BIND would refuse in a .private file is said, with the key named */
+        char why[SZ_ERR];
+        if (!dns_dnssec_keyfile_check(text, tl, why, sizeof(why)))
+            warnf("zone %s: the key with algorithm %u and key tag %u: %s", g_keyzone ? g_keyzone : "?", (unsigned)g_keys[g_nkeys].alg, (unsigned)g_keys[g_nkeys].tag, why);
+    }
     g_nkeys++;
     return true;
 }
@@ -1780,7 +1829,7 @@ static void keys_buf_each(char *b, size_t n, keyrec_fn_t fn, void *ud) {
 static void keyrec_add(void *ud, const char *text, size_t len, unsigned flags, bool active, bool published) {
     (void)ud;
     char e[SZ_ERR + 64];
-    if (!add_private_key(text, len, flags, active, published, "the key descriptor", e, sizeof(e))) die("%s", e);
+    if (!add_private_key(text, len, flags, active, published, false, "the key descriptor", e, sizeof(e))) die("%s", e);
 }
 
 static void load_keys_fd(int fd) {
@@ -2045,7 +2094,7 @@ static bool load_named_key(const char *name, const char *dir, bool ksk, const ch
     char *text = read_path_all(pp, SZ_KEYS_MAX, &tl);
     if (!text) { snprintf(err, errlen, "cannot load dnskey %s: %s", name, errno == ENOENT ? "file not found" : strerror(errno)); goto out; }
     size_t before = g_nkeys;
-    bool added = add_private_key(text, tl, (unsigned)((krd[0] << 8) | krd[1]), true, true, name, err, errlen);
+    bool added = add_private_key(text, tl, (unsigned)((krd[0] << 8) | krd[1]), true, true, true, name, err, errlen);
     OPENSSL_cleanse(text, tl);
     free(text);
     if (!added) goto out;
@@ -2542,7 +2591,7 @@ static int cmd_sign(int argc, char **argv) {
     p.nrepo = g_nrepo;
     p.sync_cdnskey = sync_cdnskey;
     p.sync_digests = sync_digests;
-    if (g_kdfd >= 0) { p.keyload = keyload_dir; p.keyfind = keyfind_dir; }
+    if (g_kdfd >= 0) { p.keyload = keyload_dir; p.keyload_error = &g_keyload_error; p.keyfind = keyfind_dir; }
     p.remove_orphans = opt_R;
     p.remove_inactive = opt_Q;
     p.dnskey_ttl_set = have_keyttl;
