@@ -1960,6 +1960,7 @@ void inc_tcp_clients(void);
 void submit_response_log(log_action_t action, const char *client_ip, int client_port, const char *qname,
                         uint16_t qclass, uint16_t qtype, uint8_t rcode,
                         bool has_edns, bool dnssec_ok);
+void submit_unanswered_log(int res_len, const char *client_ip, int client_port, const char *qname, uint16_t qclass, uint16_t qtype, bool has_edns, bool dnssec_ok);
 /* broker_connect_opts() がブローカー側で TCP ソケットへ設定する値 (0 = 未指定)。
  * rcvbuf / sndbuf は connect() 前に設定するので SYN で通知する初期ウィンドウから効く。
  * mss は FreeBSD では未接続ソケットに mssdflt (既定 536) を超える値を設定できないため、
@@ -2100,6 +2101,10 @@ void control_listen_pause(int kq, int err);   /* (dns_control.c; the control thr
 void *response_logger_thread_func(void *arg);
 void *query_logger_thread_func(void *arg);
 bool init_async_io_pool(void);
+/* the event ring of a thread that is on the query path and no worker (0 to ASYNC_IO_POOL_SIZE - 1: async I/O, then UPDATE_THREADS_MAX for the updates): made before the thread, false: no memory; and
+ * the calling thread's log lines go there from here on */
+bool async_ev_ring_make(int i);
+void async_ev_ring_use(int i);
 int open_router_udp_sockets(server_config_t *cfg, int out_fds[MAX_BIND_ADDRS], bool out_is_wildcard[MAX_BIND_ADDRS], router_src_t out_src[MAX_BIND_ADDRS]);
 int open_router_udp_sockets_given(server_config_t *cfg, int n_given, int *listeners, int out_fds[MAX_BIND_ADDRS], bool out_is_wildcard[MAX_BIND_ADDRS], router_src_t out_src[MAX_BIND_ADDRS]);
 int open_notify_only_sockets(const server_config_t *cfg, int n, int out_fds[MAX_BIND_ADDRS], bool out_is_wildcard[MAX_BIND_ADDRS], router_src_t out_src[MAX_BIND_ADDRS]);
@@ -2187,6 +2192,7 @@ tcp_sockopts_t xfr_tcp_sockopts(const server_config_t *cfg, const zone_config_t 
 void apply_zone_tcp_opts(int fd, tcp_stream_ctx_t *c, const zone_config_t *zcfg);
 
 #define ASYNC_IO_POOL_SIZE 16
+#define UPDATE_THREADS_MAX 4     /* dns_update_queue.h */
 #define ASYNC_IO_QUEUE_CAPACITY 4096
 _Static_assert(KARIDNS_PROGRAM_MAX_WAITING_MAX <= ASYNC_IO_POOL_SIZE, "program-max-waiting must not exceed the asynchronous threads");
 

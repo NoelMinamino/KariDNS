@@ -19,9 +19,10 @@ int handle_dynamic_update(const uint8_t *req, size_t req_len,
                           const char *client_ip,
                           const char *matched_key_name);
 
-/* 0.8 A3: the calling thread changes no zone, from here on.  An UPDATE that has passed every check there (TSIG, zone, allow-query, allow-update or update-policy) is answered SERVFAIL, and
- * update_passed() says so once: the caller sees to it that another thread does it, where all is checked again.  For the thread of DNS over TLS (dns_tls_msg.c), which every connection waits
- * for: an UPDATE builds the whole next version of its zone */
+/* 0.8: the calling thread changes no zone while this is on.  An UPDATE that has passed every check there (TSIG, zone, allow-query, allow-update or update-policy) is answered SERVFAIL, and
+ * update_passed() says so once: the caller sees to it that another thread does it, where all is checked again (dns_update_queue.h; DNS over TLS: dns_tls_msg.c).  An UPDATE builds the whole
+ * next version of its zone, and the threads that answer queries have others who wait for them.  update_not_here(): on for good */
+void update_elsewhere(bool on);
 void update_not_here(void);
 bool update_is_not_here(void);
 bool update_passed(void);

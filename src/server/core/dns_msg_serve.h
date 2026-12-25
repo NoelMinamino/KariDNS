@@ -45,7 +45,6 @@ void cold_ask(park_table_t *pt, int32_t pi, int sid, bool joined);
 bool worker_attach_try_nf(const view_snapshot_t *view, const zref_t *pel, int widx, bool nf);
 bool not_ready_servfail(void);
 uint32_t async_zone_budget_ms(const zone_db_entry_t *e);
-void submit_unanswered_log(int res_len, const char *client_ip, int client_port, const char *qname, uint16_t qclass, uint16_t qtype, bool has_edns, bool dnssec_ok);
 #ifdef KARIDNS_TEST_EVICT
 void xfr_test_delay(void);
 #endif

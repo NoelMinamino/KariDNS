@@ -130,7 +130,8 @@ static void update_log_failure(const zone_db_entry_t *entry, const char *client_
  * immutable image design (readers never see a half-built zone, no lock on the query path); an incremental image update would be a change of that
  * design, not of this function.  Dynamic Update is transient in KariDNS (lost on reload), meant for small, infrequent changes. */
 static _Thread_local bool t_update_not_here, t_update_passed;
-void update_not_here(void) { t_update_not_here = true; }
+void update_elsewhere(bool on) { t_update_not_here = on; }
+void update_not_here(void) { update_elsewhere(true); }
 bool update_is_not_here(void) { return t_update_not_here; }
 bool update_passed(void) {
   const bool passed = t_update_passed;

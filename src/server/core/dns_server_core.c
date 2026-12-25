@@ -1495,10 +1495,25 @@ void qlog_event_sink(void *vctx, int cat, int level, const char *client_ip, int 
 /* 0.7 review M-3: the threads of the async I/O pool (program and forward zones, dns_query_engine.c) are on the query path as well: each has an
  * event ring of its own (one producer, the query logger thread the consumer, as a worker's), made by init_async_io_pool() before the threads */
 #define ASYNC_EV_RING_SIZE 64
-static qlog_ring_t g_async_ev_rings[ASYNC_IO_POOL_SIZE];
+#define ASYNC_EV_RINGS (ASYNC_IO_POOL_SIZE + UPDATE_THREADS_MAX)
+static qlog_ring_t g_async_ev_rings[ASYNC_EV_RINGS];
 
 static void async_event_sink(void *vctx, int cat, int level, const char *client_ip, int client_port, const char *msg) {
     qlog_ring_post_event((qlog_ring_t *)vctx, cat, level, client_ip, client_port, msg);
+}
+
+bool async_ev_ring_make(int i) {
+    qlog_ring_t *const r = &g_async_ev_rings[i];
+    if (r->events) return true;                                 /* (never freed: it lives as long as the process) */
+    r->events = calloc(ASYNC_EV_RING_SIZE, sizeof(qlog_event_t));
+    if (!r->events) return false;
+    r->size = ASYNC_EV_RING_SIZE;
+    r->mask = ASYNC_EV_RING_SIZE - 1;
+    return true;
+}
+
+void async_ev_ring_use(int i) {
+    if (i < ASYNC_EV_RINGS && g_async_ev_rings[i].events) logev_set_thread_sink(async_event_sink, &g_async_ev_rings[i]);
 }
 
 static void qlog_ring_post_event(qlog_ring_t *ring, int cat, int level, const char *client_ip, int client_port, const char *msg) {
@@ -1773,7 +1788,7 @@ void *query_logger_thread_func(void *arg) {
         int num_workers = atomic_load_explicit(&g_worker_count, memory_order_acquire);
         worker_ctx_t *workers = atomic_load_explicit(&g_worker_ctxs, memory_order_acquire);
         bool any_work = false;
-        for (int i = 0; i < ASYNC_IO_POOL_SIZE; i++) any_work |= qlog_drain_event_ring(rt, &g_async_ev_rings[i]);   /* (no runtime: the records go to syslog) */
+        for (int i = 0; i < ASYNC_EV_RINGS; i++) any_work |= qlog_drain_event_ring(rt, &g_async_ev_rings[i]);   /* (no runtime: the records go to syslog) */
 
         if (rt && num_workers > 0 && workers) {
             /* 0.7 (K-11): two rings per worker, each with one producer (the worker) and this one consumer.  Each pass takes, worker by worker, the
@@ -1880,7 +1895,7 @@ void *query_logger_thread_func(void *arg) {
                 qlog_report_dropped(over_too);
                 uint64_t ev_total = 0;
                 for (int w = 0; w < num_workers; w++) ev_total += atomic_load_explicit(&workers[w].ev_ring.ev_dropped, memory_order_relaxed);
-                for (int i = 0; i < ASYNC_IO_POOL_SIZE; i++) ev_total += atomic_load_explicit(&g_async_ev_rings[i].ev_dropped, memory_order_relaxed);
+                for (int i = 0; i < ASYNC_EV_RINGS; i++) ev_total += atomic_load_explicit(&g_async_ev_rings[i].ev_dropped, memory_order_relaxed);
                 if (ev_total > last_reported_ev_dropped) {
                     uint64_t diff = ev_total - last_reported_ev_dropped;
                     last_reported_ev_dropped = ev_total;
@@ -1914,7 +1929,7 @@ void *query_logger_thread_func(void *arg) {
         const int num_workers = atomic_load_explicit(&g_worker_count, memory_order_acquire);
         worker_ctx_t *workers = atomic_load_explicit(&g_worker_ctxs, memory_order_acquire);
         for (int w = 0; workers && w < num_workers; w++) (void)qlog_drain_event_ring(rt, &workers[w].ev_ring);
-        for (int i = 0; i < ASYNC_IO_POOL_SIZE; i++) (void)qlog_drain_event_ring(rt, &g_async_ev_rings[i]);
+        for (int i = 0; i < ASYNC_EV_RINGS; i++) (void)qlog_drain_event_ring(rt, &g_async_ev_rings[i]);
         if (rt) log_runtime_release(rt);
     }
     return NULL;
@@ -3468,7 +3483,7 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
   }
   /* 0.7 review M-3: the log lines of this thread (events and kdns_syslog()) go to its ring, never to a write() here (an index past the rings, which
    * init_async_io_pool() does not make, keeps the thread without a sink) */
-  if (thread_idx < ASYNC_IO_POOL_SIZE && g_async_ev_rings[thread_idx].events) logev_set_thread_sink(async_event_sink, &g_async_ev_rings[thread_idx]);
+  if (thread_idx < ASYNC_IO_POOL_SIZE) async_ev_ring_use(thread_idx);
   compress_ctx_t thread_compress_ctx = {0};
   /* Rule 1 / D-04: the answer buffer of the TCP queries was taken by init_async_io_pool() before this thread started, and is freed when the thread
    * ends: never per query */
@@ -3642,15 +3657,9 @@ bool init_async_io_pool(void) {
   pthread_cond_init(&g_async_io_pool.cond_not_empty, NULL);
   g_async_io_pool.running = true;
   for (int i = 0; i < ASYNC_IO_POOL_SIZE; i++) {   /* 0.7 review M-3: the event rings of the threads, before the threads (never freed: they live as long as the process) */
-    qlog_ring_t *r = &g_async_ev_rings[i];
-    if (!r->events) {
-      r->events = calloc(ASYNC_EV_RING_SIZE, sizeof(qlog_event_t));
-      if (!r->events) {
-        syslog(LOG_ERR, "[Backend] Failed to allocate the event ring of async I/O thread %d", i);
-        return false;
-      }
-      r->size = ASYNC_EV_RING_SIZE;
-      r->mask = ASYNC_EV_RING_SIZE - 1;
+    if (!async_ev_ring_make(i)) {
+      syslog(LOG_ERR, "[Backend] Failed to allocate the event ring of async I/O thread %d", i);
+      return false;
     }
   }
   for (int i = 0; i < ASYNC_IO_POOL_SIZE; i++) {   /* the TCP answer buffers of the threads, before the threads: out of memory stops the start, as a thread that cannot start does */
