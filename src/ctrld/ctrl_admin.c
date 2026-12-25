@@ -340,7 +340,6 @@ static void c_show(ctrl_serve_t *s, admin_conn_t *k) {
     row(k, "removals-not-stored", s->r->unsaved ? s->r->nunsaved : 0);
     row(k, "replay-write-errors", r->replay.write_errors);
     row(k, "backend-link", s->kcw.up);
-    row(k, "backend-strays", s->kcw.strays);
     for (int i = 0; r->have_next && i < CTL_PEERS; i++) if (r->peer[i].used && !r->peer[i].next_acked) say(k, "ROW item=next-key-unconfirmed value=%s\n", r->peer[i].name);
     for (int l = 0; l < CTL_LOCATORS; l++) {
         const ctl_loc_t *const x = &r->loc[l];

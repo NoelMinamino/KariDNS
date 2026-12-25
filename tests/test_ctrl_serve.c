@@ -187,7 +187,9 @@ static void backend(uint32_t ceiling) {
                 memcpy(t, f.env.request_id, sizeof(t));
                 t[11]++;
                 ctl_kcw_put_response(a, f.env.op, CTL_ST_FAILED, t, o);
-                for (int i = 0; i < 3; i++) (void)!write(D.answer, a, CTL_KCW_RESP_HDR + o);
+                uint8_t three[3 * sizeof(a)];     /* (in one write: they are read, and counted, together) */
+                for (size_t i = 0; i < 3; i++) memcpy(three + i * (CTL_KCW_RESP_HDR + o), a, CTL_KCW_RESP_HDR + o);
+                (void)!write(D.answer, three, 3 * (CTL_KCW_RESP_HDR + o));
             }
             ctl_kcw_put_response(a, f.env.op, f.env.op == CTL_OP_NOTIFY ? CTL_ST_NOT_FOUND : CTL_ST_OK, f.env.request_id, o);
             if (X->be < BE_CLOSE) (void)!write(D.answer, a, CTL_KCW_RESP_HDR + o);
@@ -622,9 +624,9 @@ static void server_process(void) {
     CHECK(shown("backend-link") == 1 && one_status("web1", 5, CTL_OP_NOTIFY) == CTL_ST_NOT_FOUND && one_status("web1", 5, CTL_OP_RELOAD) == CTL_ST_DENIED && X->be_asked == 2);
     /* answers that no request waits for are dropped, and said once a minute */
     X->be = BE_FALSE_FIRST;
-    CHECK(one_status("web1", 5, CTL_OP_STATUS) == CTL_ST_OK && shown("backend-strays") == 3 && said("<4>[CTRL] 3 answers of the server that no request waits for: dropped"));
+    CHECK(one_status("web1", 5, CTL_OP_STATUS) == CTL_ST_OK && said("<4>[CTRL] 3 answers of the server that no request waits for: dropped"));
     usleep(1100000);
-    CHECK(one_status("web1", 5, CTL_OP_STATUS) == CTL_ST_OK && shown("backend-strays") == 6);
+    CHECK(one_status("web1", 5, CTL_OP_STATUS) == CTL_ST_OK);
     take_log();
     CHECK(!strstr(strstr(D.said, "that no request waits for") + 1, "that no request waits for"));
     X->mono += 60 * CTL_SEC;
@@ -632,7 +634,7 @@ static void server_process(void) {
     CHECK(shown("backend-link") == 1);
     usleep(1300000);
     take_log();
-    CHECK(strstr(strstr(D.said, "that no request waits for") + 1, "that no request waits for"));
+    CHECK(strstr(strstr(D.said, "that no request waits for") + 1, "3 answers of the server that no request waits for"));
     X->be = BE_OK;
     CHECK(ended(SIGTERM) == 0);
     X->mono = X->wall = 0;
