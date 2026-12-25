@@ -93,7 +93,7 @@ known=$(perl -0777 -ne 'print join("\n", split " ", $1), "\n" if /my \@jobs = qw
 [ "$jobs" = "$known" ] && ok "ci_result.pl knows every job of ci.yml" || bad "jobs of ci.yml: $jobs / ci_result.pl: $known"
 
 crons=$(sed -n "s/^    - cron: '\(.*\)'$/\1/p" "$y" | sort | tr '\n' ',')
-kcrons=$(sed -n "s/^my \(\$coverage_cron\|%mac_cron\) = \(.*\);.*/\2/p" "$ROOT/.github/scripts/ci_result.pl" | grep -o "'[^']*'" | tr -d "'" | sort | tr '\n' ',')
+kcrons=$(perl -ne 'if (/^my (\$coverage_cron|%mac_cron) =/) { print "$_\n" for /\047([0-9*]+(?: [0-9*]+){4})\047/g }' "$ROOT/.github/scripts/ci_result.pl" | sort | tr '\n' ',')
 [ "$crons" = "$kcrons" ] && ok "ci_result.pl knows the cron lines of ci.yml" || bad "cron lines of ci.yml: $crons / ci_result.pl: $kcrons"
 grep -q "'CI result' || format('CI result ({0})', github.event_name)" "$y" && ok "only a pull request run has a check named 'CI result'" || bad "the name of the job ci-result"
 
