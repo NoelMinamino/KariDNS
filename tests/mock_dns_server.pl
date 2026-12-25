@@ -372,7 +372,7 @@ sub process_dns_query {
                         pack('N5', 2026082201, 3600, 600, 604800, 300);
         my $soa_rr = encode_name($qname) . pack('nnNn', 6, 1, 3600, length($soa_rdata)) . $soa_rdata;
         my $a_rr = encode_name("host1." . $qname) . pack('nnNn', 1, 1, 300, 4) . pack('C4', 192, 0, 2, 50);
-        my $txt_payload = "\x0chello world";
+        my $txt_payload = "\x0bhello world";
         my $txt_rr = encode_name("host1." . $qname) . pack('nnNn', 16, 1, 300, length($txt_payload)) . $txt_payload;
 
         # AXFR sequence: SOA -> A -> TXT -> SOA
