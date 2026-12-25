@@ -1,4 +1,4 @@
-.TH KARICTL 8 "2026-12-24" "KariDNS" "KariDNS Manual"
+.TH KARICTL 8 "2026-12-25" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karictl.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karictl \- Remote Control and Management Utility for KariDNS
@@ -711,9 +711,15 @@ more would only hold more of the asynchronous threads. A loss, in
 \fBipc.dropped.total\fR; per plugin in \fBkarictl plugins\fR
 (\fBdropped_cap\fR), and one WARNING a minute names the zone
 .TP 8
+\fBipc.worker.notify.answer_dropped\fR, \fBipc.router.notify.dropped\fR
+answers to NOTIFY messages that did not reach the thread that matches them, and
+NOTIFY messages that a socket did not take (0.8): the NOTIFY is sent again after
+a while (5 seconds by default), so the secondary gets it twice, or later; not in
 \fBipc.dropped.total\fR
-the sum of all of them but \fBspilled\fR, \fBcut\fR, the two \fBretried\fR and
-\fBadmit.paused\fR / \fBadmit.paused_ms\fR
+.TP 8
+\fBipc.dropped.total\fR
+the sum of all of them but \fBspilled\fR, \fBcut\fR, the two \fBretried\fR,
+\fBadmit.paused\fR / \fBadmit.paused_ms\fR and the two \fBnotify\fR counters
 .PP
 After the totals come the queries that each Frontend router read from its UDP
 sockets and handed to the workers, as lines \fBipcrouter.<n>.queries=<number>\fR

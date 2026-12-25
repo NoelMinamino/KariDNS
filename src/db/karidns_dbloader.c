@@ -724,13 +724,17 @@ struct fbatch {
     char lk_name[FB_MAX][DNS_NAME_TEXT_SIZE];
 };
 /* A request of a query or of the warm-up that has waited this long in fq goes before the priorities between them (the oldest first), so that neither starves the other;
- * a request of the fill (the background class) never goes before them, however long it waited (0.7 first-fill latency, fq_pick()).
+ * a request of the fill (the background class) never goes before them for its age (0.7 first-fill latency, fq_pick()); it has a small share of its own (FQ_BG_SHARE_MS).
  * KARIDNS_FETCH_AGING_MS in the environment replaces it (a test switch: the supervisor starts the loader with a cleared environment).
  * Why it is kept (measured 2026-11-29 on a FreeBSD VM: 60000 zones, a hot list of 8000, loader-threads 1, a test read delay of 5 ms, a sustained cold flood of 1000 qps): the warm-up went on at about
  * 15 zones/s with the aging and about 1.5 zones/s without it, i.e. without it the warm-up starves for as long as the flood lasts.  It costs about 3 ms of the flood's p99 (14.7 ms
  * instead of 11.5 ms). */
 #define FQ_AGING_MS 200
 static int64_t g_fq_aging_ms = FQ_AGING_MS;
+/* 0.8: queries that never stop must not hold the background class back for ever: the versions of changed zones come with it, and until then the old ones are served.  When it has waited this long, since its oldest
+ * request came and since its last read began, its oldest request goes next, in one batch of FETCH_BATCH_MAX: at most five small reads a second beside the queries, one at a time. */
+#define FQ_BG_SHARE_MS 200
+static int64_t g_fq_bg_share_ms = FQ_BG_SHARE_MS;             /* (KARIDNS_FETCH_SHARE_MS in the environment replaces it, a test switch as KARIDNS_FETCH_AGING_MS) */
 #ifdef KARIDNS_TEST_EVICT
 /* the test builds only (tests/run_db_signer_restart_test.sh R7, R10): KARIDNS_TEST_SIGW_PAUSE=<file> (a pass that holds, after it read the signer's state and before it reads a zone),
  * KARIDNS_TEST_FETCH_PAUSE=<file> (a read of the fetch pool, before its snapshot): while <file> exists the loader waits there (at most 30 s), and makes <file>.on (new, O_EXCL,
@@ -852,6 +856,7 @@ struct lio {
     pthread_cond_t fq_cond;
     size_t fq_idle, fq_allowed;
     size_t fq_bg_active;                     /* 0.7: workers reading requests of the fill now (at most fq_bg_limit(): the others are the queries') */
+    int64_t fq_bg_last;                      /* 0.8: when the last read of the fill began (FQ_BG_SHARE_MS) */
     uint32_t fq_fgp;                         /* 0.7 plan A: the foreground pressure the Backend sent last (FETCH_REQ tag 9, <= KDB_FGP_MAX) ... */
     int64_t fq_fgp_at;                       /* ... and when (CLOCK_MONOTONIC ms, 0 = never): fq_bg_cap() */
     _Atomic bool wstop;
@@ -8349,6 +8354,12 @@ static size_t fq_pick(const freq_t *fq, size_t n, int64_t now, int64_t aging) {
     const size_t fg = fq_pick_fg(fq, n, now, aging);
     return fg < n ? fg : 0;                                  /* (only the fill is queued: the oldest of it) */
 }
+/* the request of the fill whose share is due (FQ_BG_SHARE_MS): the oldest of them; n: none */
+static size_t fq_pick_share(const freq_t *fq, size_t n, int64_t now, int64_t last) {
+    for (size_t i = 0; i < n; i++)
+        if (fq[i].prio >= KDB_FETCH_PRIO_BACKGROUND) return now - (fq[i].at > last ? fq[i].at : last) >= g_fq_bg_share_ms ? i : n;
+    return n;
+}
 /* the most urgent among the requests that are not of the fill (priority < KDB_FETCH_PRIO_BACKGROUND): the first of them in arrival order when it has waited `aging` ms, else the lowest
  * priority, the oldest first; n when there is none */
 static size_t fq_pick_fg(const freq_t *fq, size_t n, int64_t now, int64_t aging) {
@@ -8500,14 +8511,20 @@ static void *fetch_worker(void *arg) {
         }
         const int64_t tnow = dns_mono_ms();
         const bool fill_ok = io->fq_bg_active < fq_bg_limit(io->fq_allowed);
-        const size_t best = fill_ok ? fq_pick(io->fq, io->nfq, tnow, g_fq_aging_ms) : fq_pick_fg(io->fq, io->nfq, tnow, g_fq_aging_ms);
+        size_t best = fill_ok ? fq_pick(io->fq, io->nfq, tnow, g_fq_aging_ms) : fq_pick_fg(io->fq, io->nfq, tnow, g_fq_aging_ms);
+        const size_t due = io->fq_bg_active == 0 && io->fq[best].prio < KDB_FETCH_PRIO_BACKGROUND ? fq_pick_share(io->fq, io->nfq, tnow, io->fq_bg_last) : io->nfq;
+        const bool share = due < io->nfq;
+        if (share) best = due;
         freq_t r = io->fq[best];                                  /* (fq_takeable(): there is one) */
         const size_t queued = io->nfq;
         memmove(&io->fq[best], &io->fq[best + 1], (io->nfq - best - 1) * sizeof(io->fq[0]));
         io->nfq--;
         const bool bg = r.prio >= KDB_FETCH_PRIO_BACKGROUND;      /* (this worker reads the fill: one place of fq_bg_active until the read is over) */
-        if (bg) io->fq_bg_active++;
-        if (fb) fetch_take(io, fb, &r, queued, bg ? fq_bg_cap(io->fq_allowed, io->fq_fgp, io->fq_fgp_at ? tnow - io->fq_fgp_at : -1) : fq_fg_cap(io));
+        if (bg) {
+            io->fq_bg_active++;
+            io->fq_bg_last = tnow;
+        }
+        if (fb) fetch_take(io, fb, &r, queued, share ? FETCH_BATCH_MAX : bg ? fq_bg_cap(io->fq_allowed, io->fq_fgp, io->fq_fgp_at ? tnow - io->fq_fgp_at : -1) : fq_fg_cap(io));
         pthread_mutex_lock(&g_fcfg_lock);                         /* (before fq_lock is given back: the request is read with the CONFIG that stands before it in the stream, fetch_take_cfg()) */
         if (g_fcfg_seq != seen) {
             cfg_free(&lc);
@@ -9947,6 +9964,11 @@ int main(int argc, char **argv) {
      * in dump and check mode).  A supervised loader has a cleared environment and --log-stderr: it is not affected. */
     klog_nosyslog_from_env("karidns-dbloader");
     const char *aging_env = getenv("KARIDNS_FETCH_AGING_MS");                 /* (a test switch, see FQ_AGING_MS) */
+    const char *share_env = getenv("KARIDNS_FETCH_SHARE_MS");
+    if (share_env) {
+        unsigned long sv = 0;
+        if (parse_uint(share_env, 0, 86400000, &sv)) g_fq_bg_share_ms = (int64_t)sv;
+    }
     if (aging_env) {
         unsigned long av;
         if (parse_uint(aging_env, 1, 3600000, &av)) g_fq_aging_ms = (int64_t)av;

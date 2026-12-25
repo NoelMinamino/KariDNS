@@ -673,7 +673,7 @@ case " $PHASES " in *" 3 "*)
 # queries first (0.7, fq_pick()): a flood of queries that keeps the one worker of loader-threads 1 busy stalls the fill; the stall is counted and said once a window, and the fill goes on by
 # itself when the flood stops (a NOTICE), to the end
 echo "== a flood of queries stalls the fill (loader-threads 1, 20 ms a read), which goes on when it stops"
-printf '#!/bin/sh\nKARIDNS_TEST_FETCH_DELAY_MS=20; export KARIDNS_TEST_FETCH_DELAY_MS\nexec %s "$@"\n' "$T/karidns-dbloader.real" > "$T/karidns-dbloader"
+printf '#!/bin/sh\nKARIDNS_FETCH_SHARE_MS=86400000; KARIDNS_TEST_FETCH_DELAY_MS=20; export KARIDNS_FETCH_SHARE_MS KARIDNS_TEST_FETCH_DELAY_MS\nexec %s "$@"\n' "$T/karidns-dbloader.real" > "$T/karidns-dbloader"     # (0.8: without the share of its own that the fill has, FQ_BG_SHARE_MS: with it the fill goes on slowly, below)
 rm -rf "$T/store"
 conf "$T/db/z.db" "loader-threads 1; store \"$T/store\"; memory-limit 4g;"
 SRV_ENV="KARIDNS_TEST_FETCH_TIMEOUT_MS=1500"          # (review #279, A: the bodies of the fill that wait behind the flood expire, as they do in 30 s in production; the stall stays the queries')
@@ -692,6 +692,16 @@ FF=$(sf store.ingest.fill_failed_windows); FT=$(sf store.ingest.fetch_timeouts)
     || fail "the stall is not told apart: store.ingest.fill_failed_windows ${FF:-?}, fetch_timeouts ${FT:-?}; $(grep 'made no progress' "$T/a.log" | tail -1)"
 waitfor 30 grep -q 'the fill of the store goes on' "$T/a.log" && pass "the NOTICE that the fill goes on" || fail "no NOTICE that the fill goes on"
 waitfor "$MAXS" stored_all && pass "the fill went on to the end: the store holds all $NZ zones" || { fail "the fill did not end: $(sf store.zones.stored) of $NZ zones"; store_diag; }
+stop_srv
+# 0.8: the same with the share of the fill (a small read every 200 ms whatever queries wait): it goes on while the flood lasts
+printf '#!/bin/sh\nKARIDNS_TEST_FETCH_DELAY_MS=20; export KARIDNS_TEST_FETCH_DELAY_MS\nexec %s "$@"\n' "$T/karidns-dbloader.real" > "$T/karidns-dbloader"
+rm -rf "$T/store"
+start_srv
+waitfor 60 ctl_up || fail "the control channel did not answer"
+./dnsqps -s 127.0.0.1 -p "$PA" -d "$T/qf_flood" -Q 4000 -l 10 -t 1 -T 1 --json > "$T/flood2.json" 2>/dev/null & FP=$!
+sleep 3; S1=$(sf store.zones.stored); sleep 5; S2=$(sf store.zones.stored)
+wait $FP
+[ "${S2:-0}" -gt "${S1:-0}" ] && pass "with its share the fill goes on under the flood (zones stored in 5 s: $((S2 - S1)))" || fail "the fill stands under the flood although it has a share: ${S1:-?} -> ${S2:-?}"
 stop_srv
 printf '#!/bin/sh\nKARIDNS_TEST_FETCH_DELAY_MS=%s; export KARIDNS_TEST_FETCH_DELAY_MS\nexec %s "$@"\n' "$DELAY" "$T/karidns-dbloader.real" > "$T/karidns-dbloader"
 ;; esac

@@ -2128,6 +2128,20 @@ static bool xfr_status_cb(store_xfr_t *x) {
 
 static bool worker_attach(const view_snapshot_t *vs, const zref_t *pel, int widx);       /* (0.7 fix 7, below) */
 
+/* the view and the name (with its trailing dot) of the zone that has this id now */
+static bool dir_zid_name(uint32_t zid, char *view, size_t vcap, char *zone, size_t zcap) {
+  store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+  if (!st) return false;
+  store_zone_t z;
+  store_read_lock();
+  const bool ok = store_zone_get(st, zid, &z) == 0;
+  const char *vn = ok ? store_view_name(st, z.view) : NULL;
+  if (vn) snprintf(view, vcap, "%s", vn);
+  store_read_unlock();
+  if (!vn) return false;
+  snprintf(zone, zcap, "%s.", strcmp(z.name, ".") == 0 ? "" : z.name);
+  return true;
+}
 static const dbdir_ops_t g_ops = {
   .view_sid = dir_view_sid,
   .view_gen = dir_view_gen,
@@ -2141,6 +2155,7 @@ static const dbdir_ops_t g_ops = {
   .rec_unchanged = dir_rec_unchanged,
   .put = dir_put,
   .put_image = dir_put_img,
+  .zid_name = dir_zid_name,
   .del = dir_del,
   .note_flags = dir_note_flags,
   .attach_reserve = dir_attach_reserve,

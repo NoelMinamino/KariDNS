@@ -347,6 +347,7 @@ typedef struct {
   uint64_t all_force_id;       /* the request id of the last `reload -force` of everything */
   bool ch_failed;                /* an entry of this pass / drain could not be recorded: its cursor is not kept */
   uint32_t nbulk;                /* fetches of the wanted bodies in flight */
+  uint64_t bulk_avg;             /* ... and the size of their images, an average of the last ones (octets; 0: none came yet) */
   uint32_t nblate;               /* ... of which late (fetch_late()): they do not count in the limits of the fill (fill_room()) */
   uint32_t nqlate;               /* the late ones that are not the fill's: they are no pressure and hold no limit (fetch_fg()) */
   bool qonly;                    /* 0.7 first-fill latency: fetch_issue() makes the requests of queries only (no fill, no warm-up): the ingest thread waits for the store's journal (ing_journal_wait()) */
@@ -5205,7 +5206,26 @@ static void freq_stamp(ing_freq_t *r, const char *view, const char *zone) {
 #ifdef KARIDNS_UNIT_TEST
 _Atomic uint32_t db_ingest_test_fill_max;
 #endif
+/* 0.8: with memory-limit, the bodies on their way (which are not in the total that the limit bounds) take at most a sixteenth of it, one at least; and while the zones in memory are over the limit, which steady
+ * queries can make last for ever, at most ING_BULK_OVER of them are on their way: a body does not stay in memory (dbreg_commit_store_only()), but its read is one more beside those of the queries */
+#ifndef ING_BULK_OVER
+#define ING_BULK_OVER 8
+#endif
+static uint32_t bulk_mem_limit_of(uint64_t lim, uint64_t avg, bool over) {
+  uint64_t n = lim && avg ? lim / 16 / avg : UINT32_MAX;
+  if (n < 1) n = 1;
+  if (over && n > ING_BULK_OVER) n = ING_BULK_OVER;
+  return n > UINT32_MAX ? UINT32_MAX : (uint32_t)n;
+}
+#ifdef KARIDNS_UNIT_TEST
+uint32_t db_ingest_test_bulk_mem_limit(uint64_t lim, uint64_t avg, bool over) { return bulk_mem_limit_of(lim, avg, over); }
+#endif
 static bool fill_room(const ing_t *g, uint32_t limit) {
+  const uint64_t ml = dbreg_cache_limit();
+  if (ml) {
+    const uint32_t m = bulk_mem_limit_of(ml, g->bulk_avg, dbreg_cache_over_limit());
+    if (m < limit) limit = m;
+  }
 #ifdef KARIDNS_UNIT_TEST
   const uint32_t t = atomic_load_explicit(&db_ingest_test_fill_max, memory_order_relaxed);
   if (t && t < limit) limit = t;
@@ -6302,7 +6322,7 @@ static void fetch_issue(ing_t *g) {
       {
         /* the places of fetch-concurrency are one pool (park_place_take()): only this thread takes them (a fetch keeps its place until it is over), so that fetches in flight
          * stay within the limit */
-        bool over = dbreg_cache_over_limit();
+        bool over = !bulk && dbreg_cache_over_limit();      /* (0.8: a body that nobody waits for is not kept in memory; fill_room() bounds them) */
         if (over && can_wait) {
           /* (0.7 B2 W8) room on demand: with none waiting before it, room is made now (the zones that the cache manager would take at its next round, the coldest first); if that
            * does not bring the zones in memory under the hard line the request waits for it (wq_head_ready() makes room again) */
@@ -6579,6 +6599,7 @@ static void on_fetch_begin(ing_t *g, const kdb_zone_begin_t *zb) {
     return;
   }
   j->fill = r && r->bulk;
+  if (j->fill && j->img_size) g->bulk_avg = g->bulk_avg ? (g->bulk_avg * 7 + j->img_size) / 8 : j->img_size;
   if (r && r->v_valid) {
     j->iv_valid = true;
     j->iv_sid = r->v_sid;

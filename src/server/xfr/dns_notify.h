@@ -13,6 +13,7 @@
  * 応答待ちの表を持つ制御スレッドだけが呼ぶ。他のスレッドは notify_request_send() で制御スレッドに頼む。 */
 void send_notify_to_all(zone_db_entry_t *entry);
 void notify_request_send(zone_db_entry_t *entry);
+void notify_request_db(zone_db_entry_t *entry);      /* a new version from the database was installed (the ingest thread and its builders) */
 /* D1a step 7: the NOTIFY messages of a zone whose data is out of memory (el: its directory element; view_name: the view of the directory).  Control thread only. */
 void notify_send_nonresident(const zdir_elem_t *el, const char *view_name);
 /* 0.7 L3, L4: a NOTIFY that needs a zone of the store that is not in memory yet (a name server's address is in it, or the zone itself was detached after its NOTIFY was queued) is sent at once to the addresses
@@ -29,6 +30,8 @@ int notify_wait_count(bool make_due);
 int notify_wait_done(const char *view, const char *zone, int *tries);       /* the destinations done in the zone's round (-1: no wait) and the tries used */
 #endif
 void notify_retransmit_due(time_t now);
+bool notify_room(time_t now);                /* the NOTIFYs of one more zone may go out now (notify-rate, the table of pending ones) */
+uint32_t notify_rate_now(void);              /* the notify-rate of the last NOTIFY */
 void notify_handle_response(const uint8_t *msg, size_t len, const struct sockaddr *from);
 /* Review of 2026-12-11, R2-9: the NOTIFY messages in the table of pending ones (sent, or held by notify-rate, and not answered or given up yet).  Written by the
  * control thread only; a UDP worker reads it (one atomic load) and drops an answer to a NOTIFY (QR=1, opcode 4) while it is 0 instead of handing it to the

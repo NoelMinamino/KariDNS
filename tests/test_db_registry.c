@@ -349,6 +349,19 @@ static bool name_in_index(const char *view, const char *name) {
 }
 
 /* ---------------------------------------------------------------- 1. install */
+/* the NOTIFYs of the zone that wait among the zones that are not in memory (notify-delay) and whose time has come at `now`; all that are due are taken */
+static int later_due(time_t now, const char *view, const char *zone) {
+    char v[KARIDNS_VIEW_NAME_MAX], z[256];
+    int c = 0, n = 0;
+    zdir_apex_t *ap;
+    zone_ext_shared_t *sh;
+    while (dbreg_notify_due(&c, now, true, v, sizeof(v), z, sizeof(z), &ap, &sh)) {
+        n += strcmp(v, view) == 0 && strcmp(z, zone) == 0;
+        free(ap);
+        zone_ext_shared_unref(sh);
+    }
+    return n;
+}
 static void test_install(void) {
     printf("[TEST] DB install: a zone image made of AXFR-format messages, the rejections that are the install's...\n");
     zone_db_entry_t *e = new_entry("default", "a.test.");
@@ -367,7 +380,7 @@ static void test_install(void) {
     /* a new serial of a loaded zone: published, NOTIFY requested */
     zone_msg(&m, "a.test.", 11, 4);
     CHECK(install_msgs(e, "a.test.", 4 + 3, &m, 1, why, sizeof(why), &notified) == 0);
-    CHECK(notified && atomic_load(&e->notify_now));
+    CHECK(notified && !atomic_load(&e->notify_now) && later_due(time(NULL), zone_vname(e), "a.test.") == 1);      /* (it waits in the table of the control thread) */
     CHECK(e->serial == 11);
     v = atomic_load(&e->rcu.active);
     CHECK(v->image && v->image->n_rrs == 6);
@@ -899,19 +912,6 @@ static void test_own_zone_wins(void) {
 
 /* "database none;" by a reconfiguration: the zones of the database that the view has are not found any more, nor one that is committed after it, and they are back when the line goes */
 static zone_db_entry_t *new_secondary_entry(const char *view, const char *zone, zone_ext_shared_t *sh, int kind);
-/* the NOTIFYs of the zone that wait among the zones that are not in memory (notify-delay) and whose time has come at `now`; all that are due are taken */
-static int later_due(time_t now, const char *view, const char *zone) {
-    char v[KARIDNS_VIEW_NAME_MAX], z[256];
-    int c = 0, n = 0;
-    zdir_apex_t *ap;
-    zone_ext_shared_t *sh;
-    while (dbreg_notify_due(&c, now, true, v, sizeof(v), z, sizeof(z), &ap, &sh)) {
-        n += strcmp(v, view) == 0 && strcmp(z, zone) == 0;
-        free(ap);
-        zone_ext_shared_unref(sh);
-    }
-    return n;
-}
 static void test_view_database_none(void) {
     printf("[TEST] DB registry: a view that gets \"database none;\" serves none of its DB zones, and all of them when it loses it...\n");
     dbreg_reset();
@@ -3477,7 +3477,7 @@ static void test_evict_drops_ixfr_history(void) {
         CHECK(d1.resident - d0.resident <= resident_one + 2048);               /* the same zone, the same figure: no drift from cycle to cycle */
         zone_prev_expire(time(NULL) + 1000000);                                /* (the version kept for rollback and the replaced ones hold the entry: it is evicted only when nothing else does) */
         zone_retire_process(true);
-        CHECK(atomic_load(&e->notify_now) && dbreg_test_evict("default", nm));     /* (a NOTIFY that waits for the control thread does not keep it ...) */
+        CHECK(dbreg_test_evict("default", nm));     /* (a NOTIFY that waits for the control thread does not keep it ...) */
         CHECK(later_due(time(NULL), "default", nm) == 1);                    /* (... and does not go with it) */
         CHECK(e->ixfr_history.count == 0 && history_charge(e) == 0);           /* the differences went with the data, not with the entry */
         zone_bytes_get(ZBYTES_DB, &d1);

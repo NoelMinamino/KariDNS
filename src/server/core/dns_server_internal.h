@@ -1086,6 +1086,7 @@ typedef struct dbdir_ops {
   int (*put)(const char *view, const char *zone, zone_db_entry_t *entry, int64_t source_id, uint32_t serial, const uint8_t digest[32], uint32_t settings, uint32_t *zid);
   int (*put_image)(const char *view, const char *zone, const struct zone_image_s *img, int64_t source_id, uint32_t serial, const uint8_t digest[32], uint32_t settings, uint32_t *zid);   /* 0.7 M3: the same for an image without an entry (a bulk body: store only) */
   int (*del)(const char *view, const char *zone, int64_t source_id, bool *had);   /* delete by name (when source_id is 0 or the record's) */
+  bool (*zid_name)(uint32_t zid, char *view, size_t vcap, char *zone, size_t zcap);   /* 0.8: the view and the name of a zone id (false: no zone has it now) */
   void (*set_known)(uint32_t zid);                                           /* the record loses its image (damaged, or the version is not trusted) */
   void (*note_flags)(uint32_t zid, uint16_t set, uint16_t clear);
   bool (*attach_reserve)(size_t n);                                          /* room for n more elements in the attach table (the registry lock is held): done before the registry changes anything, so that attach_put() cannot fail then */
@@ -1897,6 +1898,15 @@ bool dbreg_notify_peek(char *view, size_t vcap, char *zone, size_t zcap);
 void dbreg_notify_sent(const char *view, const char *zone, time_t until);
 bool dbreg_notify_hold(const char *view, const char *zone, time_t now);
 dbreg_notify_claim_t dbreg_notify_claim(zone_db_entry_t *e, time_t now, bool request);
+/* The NOTIFY waits in the table, for the control thread, for room (notify-rate, the answers that are awaited) or for the end of notify-delay (e: the zone in memory, whose mark goes: a mark is found by a walk of every
+ * zone in memory, a place in the table is not; NULL: it is not in memory).  false: no place in the table */
+bool dbreg_notify_later(zone_db_entry_t *e, const char *view, const char *zone);
+/* The zones of the store whose NOTIFY found no place in the table: one bit for each zone id.  _owed_next(): the next one from *cursor (its bit stays until its NOTIFY is in the table or sent); false: the end.
+ * _owed_done(): it is.  _backlog(): how many NOTIFYs wait for room or for the end of notify-delay, the owed ones too. */
+bool dbreg_notify_owed_next(uint32_t *cursor, uint32_t *zid, char *view, size_t vcap, char *zone, size_t zcap);
+void dbreg_notify_owed_done(uint32_t zid);
+uint32_t dbreg_notify_owed(void);
+uint32_t dbreg_notify_backlog(void);
 bool dbreg_notify_due(int *cursor, time_t now, bool room, char *view, size_t vcap, char *zone, size_t zcap, zdir_apex_t **ap, zone_ext_shared_t **sh);
 zone_ext_shared_t *dbreg_settings_ref(const char *view, const char *zone);
 int dbreg_summary_check(const char *view, const char *zone, int64_t source_id, uint32_t serial);

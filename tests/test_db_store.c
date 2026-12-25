@@ -744,6 +744,7 @@ static uint64_t versions_at_most(uint64_t want) {
 }
 
 /* what the control thread does at its tick: it takes the request for the NOTIFYs of a zone in memory that changed; was there one? */
+static int klater_due(time_t now, const char *zone);
 static bool notify_tick(const char *zone) {
     zone_db_entry_t *const e = dbreg_pin_entry("default", zone);
     const bool was = e && atomic_exchange(&e->notify_now, false);
@@ -5415,6 +5416,7 @@ static int run_proto(int phase, const char *dir) {
             bool m10 = false;
             for (int t = 0; t < 100 && !m10; t++) {
                 while (dbreg_notify_pop(nv, sizeof(nv), nz, sizeof(nz))) { if (strcmp(nz, "m0010.test.") == 0) m10 = true; }
+                if (klater_due(time(NULL), "m0010.test.") > 0) m10 = true;      /* (0.8: the version went to the store alone, the NOTIFY into the table) */
                 if (!m10) usleep(20000);
             }
             CHECK(m10);                                                  /* (the NOTIFY of a zone that changed while it was out of memory is queued) */
@@ -15234,16 +15236,28 @@ static uint64_t kwin_queued(void) {
     return q;
 }
 /* the NOTIFYs since n0: `want` of them are waited for, then nothing more may come for a while; all are for the zone */
-static void kwin_check(const char *what, const char *zone, uint64_t n0, int want) {
+/* the NOTIFYs that the control thread would send for the zone now: one of the ring each; what is in the table, or a mark of the entry, is one with it (dbreg_notify_claim()) */
+static int g_kwin_ring;
+static bool g_kwin_tab;
+static int kwin_told(const char *zone, int *other) {
     char v[KARIDNS_VIEW_NAME_MAX], z[256];
-    for (int i = 0; i < 2000 && kwin_queued() - n0 < (uint64_t)want; i++) usleep(5000);
-    kc_poll(300);
-    int n = 0, other = 0;
     while (dbreg_notify_pop(v, sizeof(v), z, sizeof(z))) {
-        if (strcmp(z, zone) == 0 && strcmp(v, "default") == 0) n++;
-        else other++;
+        if (strcmp(z, zone) == 0 && strcmp(v, "default") == 0) g_kwin_ring++;
+        else ++*other;
     }
-    CHECK_MSG(n == want && other == 0 && kwin_queued() - n0 == (uint64_t)want, "%s: %d NOTIFY(s) for %s (want %d), %d for others", what, n, zone, want, other);
+    if (klater_due(time(NULL), zone) > 0) g_kwin_tab = true;
+    if (notify_tick(zone)) g_kwin_tab = true;
+    return g_kwin_ring > 0 ? g_kwin_ring : g_kwin_tab ? 1 : 0;
+}
+static void kwin_check(const char *what, const char *zone, uint64_t n0, int want) {
+    int n = 0, other = 0;
+    (void)n0;
+    g_kwin_ring = 0;
+    g_kwin_tab = false;
+    for (int i = 0; i < 2000 && (n = kwin_told(zone, &other)) < want; i++) usleep(5000);
+    kc_poll(300);
+    n = kwin_told(zone, &other);
+    CHECK_MSG(n == want && other == 0, "%s: %d NOTIFY(s) for %s (want %d), %d for others", what, n, zone, want, other);
 }
 /* 0.8: a zone in memory changes; its NOTIFY is a mark of the entry until the control thread's tick, or until notify-delay is over.  The zone may leave memory at any time, and the NOTIFY and the time do not go with it */
 void tick_manual_notify(zone_db_entry_t *entry, time_t now);              /* (dns_control.c: the control thread's tick for a zone) */
@@ -15355,18 +15369,19 @@ static void klater_cases(void) {
     klater_mark(zn, t0 + 5000);
     CHECK(notify_tick(zn) && evict_zone(zn) && klater_due(t0 + 4000, zn) == 0);
     CHECK(dbreg_notify_hold("default", zn, t0 + 4999) && klater_due(t0 + 5000, zn) == 1);
-    /* the zone comes back and changes in memory: the entry takes the time over, and the table forgets it */
+    /* the zone comes back and changes in memory: the entry takes the time over, and its request waits in the table (a mark would be looked for in every zone at each tick) */
     CHECK(attach_mem(zn, 10000));
     klater_mark(zn, t0 + 5000);
     CHECK(evict_zone(zn) && attach_mem(zn, 10000));
     klater_mark(zn, 0);
     klater_tick(zn, t0 + 4999, false);
-    CHECK(klater_due(t0 + 1000000, zn) == 0);
     {
         zone_db_entry_t *const e = dbreg_pin_entry("default", zn);
-        CHECK(e && atomic_load(&e->notify_now) && atomic_load(&zone_xr(e)->notify_next) == t0 + 5000);
+        CHECK(e && !atomic_load(&e->notify_now) && atomic_load(&zone_xr(e)->notify_next) == t0 + 5000);
         if (e) xfr_entry_release(e);
     }
+    CHECK(klater_due(t0 + 4999, zn) == 0 && klater_due(t0 + 5000, zn) == 1);
+    klater_mark(zn, t0 + 5000);
     /* memory-limit takes the zone while the tick looks at it: the NOTIFY goes out once, from one of the two */
     klater_tick(zn, t0 + 4999, true);
     CHECK_MSG(klater_due(t0 + 5000, zn) == 1, "the zone left memory in the middle of a tick, before the end of notify-delay: the NOTIFY went with it");
@@ -15455,29 +15470,83 @@ static void klater_cases(void) {
         CHECK_MSG(atomic_load(&g_log_lines) == 1, "%d line(s) that NOTIFYs are sent early (want 1)", atomic_load(&g_log_lines));
         log_count(NULL);
     }
-    /* no place at all: the zone stays until the next tick, which sends its NOTIFY from memory; the same when the apex cannot be made */
+    /* no place at all, or no apex to send it from: the zone leaves memory all the same and its NOTIFY is owed, until the zone is attached again (the control thread asks for that when the table has room) */
     for (int noapex = 0; noapex < 2; noapex++) {
+        const char *const zo = noapex ? zn : zl;
+        const int want = noapex ? 82 : 83;
+        CHECK(attach_mem(zo, 10000));
         if (!noapex)
             for (int i = 0; i < 3072; i++) {
                 snprintf(z, sizeof(z), "g%d.test.", i);
                 dbreg_notify_sent("default", z, t0 + 9000);
                 (void)dbreg_notify_hold("default", z, t0);
             }
-        const char *const zo = noapex ? zn : zl;
-        CHECK(attach_mem(zo, 10000));
         klater_mark(zo, t0 + 5000);
         if (noapex) atomic_store(&dbreg_test_notify_noapex, 1000000);
-        for (int i = 0; i < 20; i++) {
-            zone_retire_process(true);
-            CHECK_MSG(!dbreg_test_evict("default", zo), "%s left memory with a NOTIFY that nobody can send", zo);
-            usleep(2000);
-        }
-        klater_tick(zo, time(NULL), false);
-        const int n = nt_take(last, 8);
-        CHECK_MSG(n == 1 && last[0] == (noapex ? 82 : 83), "%s: %d NOTIFY(s) at the next tick, the first to 192.0.2.%d", zo, n, n > 0 ? last[0] : 0);
-        CHECK_MSG(evict_zone(zo), "%s does not leave memory after its NOTIFY", zo);
+        CHECK_MSG(evict_zone(zo), "%s stays in memory because its NOTIFY found no place", zo);
+        CHECK_MSG(dbreg_notify_owed() == 1, "%u zones are owed a NOTIFY (want 1)", dbreg_notify_owed());
         atomic_store(&dbreg_test_notify_noapex, 0);
         (void)klater_due(t0 + 1000000, zo);
+        while (nt_take(last, 8) > 0) {}
+        {
+            uint32_t cur = 0, zid;
+            char ov[KARIDNS_VIEW_NAME_MAX], oz[256];
+            CHECK(dbreg_notify_owed_next(&cur, &zid, ov, sizeof(ov), oz, sizeof(oz)) && strcmp(ov, "default") == 0 && strcmp(oz, zo) == 0);
+            CHECK(!dbreg_notify_owed_next(&cur, &zid, ov, sizeof(ov), oz, sizeof(oz)) && dbreg_notify_owed() == 1);
+        }
+        for (int again = 0; again < 1 + noapex; again++) {               /* (without an apex at the attach too the entry has the mark; memory-limit is faster than the tick: owed again) */
+            if (noapex && !again) atomic_store(&dbreg_test_notify_noapex, 1000000);
+            CHECK(attach_mem(zo, 10000));
+            for (int i = 0; i < 2000 && dbreg_notify_owed() != 0; i++) usleep(1000);
+            CHECK_MSG(dbreg_notify_owed() == 0, "%s was attached and its NOTIFY is owed still", zo);
+            CHECK(evict_zone(zo));
+            CHECK_MSG(dbreg_notify_owed() == (noapex && !again ? 1u : 0u), "%s left memory: %u owed", zo, dbreg_notify_owed());
+            atomic_store(&dbreg_test_notify_noapex, 0);
+        }
+        control_zone_notify_queue(time(NULL));
+        const int n = nt_take(last, 8);
+        CHECK_MSG(n == 1 && last[0] == want && !in_memory(zo), "%s: %d NOTIFY(s) when there was room, the first to 192.0.2.%d (want 1, 192.0.2.%d)", zo, n, n > 0 ? last[0] : 0, want);
+        (void)klater_due(t0 + 1000000, zo);
+    }
+    /* notify-rate holds the NOTIFYs back: they wait in the table, not as marks and not in the ring, and none is lost */
+    {
+        enum { N = 60 };
+        char wn[N][32];
+        int64_t ws[N];
+        for (int i = 0; i < N; i++) {
+            snprintf(wn[i], sizeof(wn[i]), "nr%02d.test.", i);
+            snprintf(z, sizeof(z), "www.%s", wn[i]);
+            g_zone_ns = z;
+            ws[i] = kc_new(wn[i], 5);
+            CHECK(attach_mem(wn[i], 10000));
+        }
+        (void)klater_due(t0 + 1000000, wn[0]);
+        notify_ring_empty();
+        while (nt_take(last, 8) > 0) {}
+        const time_t r0 = time(NULL) + 100000;                           /* (a second of its own for notify-rate: 20, the default) */
+        rcu_aux_read_lock();
+        for (int i = 0; i < N; i++) {
+            zone_db_entry_t *const e = dbreg_lookup_entry("default", wn[i]);
+            if (e) {
+                zone_notify_request(e);
+                tick_manual_notify(e, r0);
+            }
+        }
+        rcu_aux_read_unlock();
+        int sent = nt_take(last, 8), marks = 0;
+        for (int i = 0; i < N; i++) marks += notify_tick(wn[i]);
+        CHECK_MSG(sent <= 21 && marks == 0 && dbreg_notify_backlog() > 0, "notify-rate 20: %d NOTIFYs at once, %d marks left, %u wait in the table", sent, marks, dbreg_notify_backlog());
+        for (int i = 0; i < N; i++) CHECK_MSG(evict_zone(wn[i]), "%s stays in memory while notify-rate holds its NOTIFY back", wn[i]);
+        for (int s1 = 0; s1 < 200 && sent < N; s1++) {                   /* (each second; the answers do not come: the table of pending NOTIFYs has room for all of these) */
+            notify_retransmit_due(time(NULL));
+            control_zone_notify_queue(time(NULL));
+            sent += nt_take(last, 8);
+            usleep(50000);
+        }
+        CHECK_MSG(sent == N && dbreg_notify_backlog() == 0, "%d of %d zones notified, %u wait still", sent, N, dbreg_notify_backlog());
+        for (int i = 0; i < N; i++) CHECK(!in_memory(wn[i]));
+        for (int i = 0; i < N; i++) kc_change(wn[i], ws[i], KDB_CH_DELETE, 0, 0, false);
+        while (nt_take(last, 8) > 0) {}
     }
     CHECK(!dbreg_notify_hold("default", "f7.test.", 0) && klater_due(t0 + 1000000, zn) == 0);
     kc_change(zl, s2, KDB_CH_DELETE, 0, 0, false);
@@ -15487,6 +15556,28 @@ static void klater_cases(void) {
     close(g_notify_ipc[1]);
     g_notify_ipc[0] = ipc0;
     g_notify_ipc[1] = ipc1;
+    kc_change(zn, s, KDB_CH_DELETE, 0, 0, false);
+}
+/* 0.8: a changed version that nobody waits for goes to the store alone; how many may be on their way */
+static void kbulk_cases(void) {
+    CHECK(db_ingest_test_bulk_mem_limit(0, 5000, false) == UINT32_MAX && db_ingest_test_bulk_mem_limit(4u << 20, 0, false) == UINT32_MAX);        /* (no limit; no size known yet) */
+    CHECK(db_ingest_test_bulk_mem_limit(4u << 20, 5000, false) == 52 && db_ingest_test_bulk_mem_limit(4u << 20, 5000, true) == 8);
+    CHECK(db_ingest_test_bulk_mem_limit(4u << 20, 1u << 20, false) == 1 && db_ingest_test_bulk_mem_limit(4u << 20, 100000, true) == 2 && db_ingest_test_bulk_mem_limit(0, 5000, true) == 8);
+    const char *const zn = "nwb.test.";
+    const int64_t s = kc_new(zn, 1);
+    int other = 0;
+    (void)klater_due(time(NULL) + 1000000, zn);
+    CHECK(!in_memory(zn));
+    kc_pri(zn, s, 2);
+    kc_send_pri(kc_want(zn, 10000), s, 2);
+    CHECK_MSG(kw_stored(zn, 2, 10000), "the new version is not stored: %s", kc_recstr(zn));
+    g_kwin_ring = 0;
+    g_kwin_tab = false;
+    int n = 0;
+    for (int i = 0; i < 2000 && (n = kwin_told(zn, &other)) < 1; i++) usleep(5000);
+    CHECK_MSG(!in_memory(zn) && n == 1 && g_kwin_ring == 0, "a changed version that nobody waits for: in memory %d, %d NOTIFY(s), %d of the ring (want 0, 1, 0)", in_memory(zn), n, g_kwin_ring);
+    int a = 0;
+    CHECK_MSG(kc_until(zn, 82, 10000, &a), "the next query gets %s (want 192.0.2.82)", kc_str(a));
     kc_change(zn, s, KDB_CH_DELETE, 0, 0, false);
 }
 static void kwin_cases(void) {
@@ -15558,6 +15649,7 @@ static void kwin_cases(void) {
         kc_change("nwe.test.", s, KDB_CH_DELETE, 0, 0, false);
     }
     atomic_store(&dbreg_test_commit_window_hook, NULL);
+    kbulk_cases();
     klater_cases();
 }
 

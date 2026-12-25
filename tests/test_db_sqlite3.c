@@ -6909,6 +6909,9 @@ static void test_fetch_pick(void) {
     CHECK(fq_bg_limit(0) == 1 && fq_bg_limit(1) == 1 && fq_bg_limit(2) == 1 && fq_bg_limit(8) == 7);
     CHECK(fq_fg_cap_n(0) == FETCH_BATCH_MAX && fq_fg_cap_n(FETCH_BATCH_MAX) == FETCH_BATCH_MAX && fq_fg_cap_n(FETCH_BATCH_MAX + 1) == FETCH_QUEUED_BATCH_MAX);   /* (queries queue: larger batches) */
     /* the worker that may not read the fill takes the most urgent of the others (the oldest when it is aged), and none when only the fill is queued */
+    /* 0.8: the share of the fill: its oldest request, when it and the last read of the fill are 200 ms old */
+    CHECK_MSG(fq_pick_share(q, 4, q[0].at + 199, 0) == 4 && fq_pick_share(q, 4, q[0].at + 200, 0) == 0, "the share of the fill: %zu %zu", fq_pick_share(q, 4, q[0].at + 199, 0), fq_pick_share(q, 4, q[0].at + 200, 0));
+    CHECK(fq_pick_share(q, 4, q[0].at + 500, q[0].at + 301) == 4 && fq_pick_share(q, 4, q[0].at + 501, q[0].at + 301) == 0 && fq_pick_share(q + 1, 1, 99999999, 0) == 1 && fq_pick_share(q, 0, 99999999, 0) == 0);
     CHECK(fq_pick_fg(q, 4, 1100, 200) == 2 && fq_pick_fg(q, 1, 1100, 200) == 1 && fq_pick_fg(q, 2, 1300, 200) == 1);
     {
         struct lio *io2 = calloc(1, sizeof(*io2));

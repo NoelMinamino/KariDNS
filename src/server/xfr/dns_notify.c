@@ -29,13 +29,13 @@
 #include <sys/event.h>
 #include <sys/socket.h>
 #include "dns_log.h"
+#include "dns_said_once.h"
 #include <time.h>
 #include <unistd.h>
 
 /* NOTIFY is not sent per UPDATE: the zone is marked (zone_notify_request()) and the control thread, woken here, sends one NOTIFY round for all
  * the marks at its next tick (one-second tick), so several UPDATEs inside a tick give one NOTIFY (BIND waits a little before it notifies, too). */
-void notify_request_send(zone_db_entry_t *entry) {
-  zone_notify_request(entry);
+static void notify_wake(void) {
   int kq = atomic_load_explicit(&g_control_kq, memory_order_acquire);
   if (kq != -1) {
     struct kevent ev;
@@ -43,6 +43,16 @@ void notify_request_send(zone_db_entry_t *entry) {
     /* the wake-up is only a hint: the mark is picked up at the next one-second tick anyway */
     if (kevent(kq, &ev, 1, NULL, 0, NULL) < 0) syslog(LOG_WARNING, "[Notify] cannot wake the control thread: %m (the NOTIFY follows at the next tick)");
   }
+}
+void notify_request_send(zone_db_entry_t *entry) {
+  zone_notify_request(entry);
+  notify_wake();
+}
+/* The same for a zone of the database that a new version was installed in, on the threads that do that (never on a worker: a lock is taken): the request goes into the table of the NOTIFYs that wait, where the
+ * control thread finds it without a walk of every zone in memory (thousands of changes a second made it walk without end).  No place there: a mark, as above */
+void notify_request_db(zone_db_entry_t *entry) {
+  if (!dbreg_notify_later(entry, zone_vname(entry), entry->domain)) zone_notify_request(entry);
+  notify_wake();
 }
 
 /* 送信して応答を待っている NOTIFY (RFC 1996 §3.6)。制御スレッドだけが読み書きするので
@@ -563,7 +573,8 @@ static bool notify_send_to(const char *domain, const char *view_name, const stru
   }
   slot->used = tracked;
   if (tracked) atomic_fetch_add_explicit(&g_notify_pending_count, 1, memory_order_release);   /* (R2-9: before the message goes out, so a worker sees it when the answer comes) */
-  if (!tracked || (room && xfr_rl_take(&g_notify_rl, rate, now))) {
+  const bool token = room && xfr_rl_take(&g_notify_rl, rate, now);       /* (one that cannot wait counts too: notify_room()) */
+  if (!tracked || token) {
     slot->sends = 1;
     slot->next_time = now + slot->interval;
     notify_xmit(slot, now);
@@ -572,14 +583,30 @@ static bool notify_send_to(const char *domain, const char *view_name, const stru
     slot->next_time = now + 1;
   }
   if (!tracked) {
-    char a[INET6_ADDRSTRLEN + 16];
-    sockaddr_to_text(dest, a, sizeof(a));
-    syslog(LOG_WARNING, "[Notify] zone '%s': too many NOTIFYs awaiting an answer; NOTIFY to %s is not retransmitted",
-           domain, a);
+    static _Atomic int64_t said;                           /* (a secondary that does not answer fills the table: a line for each NOTIFY would fill the log) */
+    if (dns_said_once_per(&said, dns_mono_ms(), 60000)) {
+      char a[INET6_ADDRSTRLEN + 16];
+      sockaddr_to_text(dest, a, sizeof(a));
+      syslog(LOG_WARNING, "[Notify] zone '%s': too many NOTIFYs awaiting an answer; NOTIFY to %s is not retransmitted (said once a minute)", domain, a);
+    }
     OPENSSL_cleanse(slot->key_secret, sizeof(slot->key_secret));   /* slot is the stack copy: nothing keeps it */
   }
   return true;
 }
+
+/* May the NOTIFYs of one more zone go out now?  Not while NOTIFYs that were made wait for notify-rate in the table of pending ones: more would only push it over, and one that finds the table full goes out past the rate.
+ * With the table full of NOTIFYs that await their answers (a secondary that is away) the others still go, as far as notify-rate allows. */
+#define NOTIFY_HELD_MAX 32
+bool notify_room(time_t now) {
+  int held = 0, nfree = 0;
+  for (int i = 0; i < NOTIFY_PENDING_MAX; i++) {
+    if (!g_notify_pending[i].used) nfree++;
+    else if (g_notify_pending[i].sends == 0) held++;
+  }
+  if (held >= NOTIFY_HELD_MAX) return false;
+  return nfree > 0 || g_notify_rl.sec != now || g_notify_rl.used < (g_notify_rate ? g_notify_rate : 1);
+}
+uint32_t notify_rate_now(void) { return g_notify_rate; }
 
 void notify_retransmit_due(time_t now) {
   for (int i = 0; i < NOTIFY_PENDING_MAX; i++) {

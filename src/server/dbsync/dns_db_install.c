@@ -55,7 +55,7 @@ int db_zone_install_image(zone_db_entry_t *entry, zone_image_t *img, bool *notif
   atomic_store_explicit(&entry->updated, false, memory_order_release);                    /* what an UPDATE changed is replaced by the database's version */
   pthread_mutex_unlock(&entry->writer_lock);
   if (was_loaded && n.serial != old_serial) {
-    notify_request_send(entry);
+    notify_request_db(entry);
     if (notified) *notified = true;
   }
   return 0;

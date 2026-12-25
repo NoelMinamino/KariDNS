@@ -3722,7 +3722,8 @@ twice the sum is ample.
 \fIMeaning:\fR Per second; 0 is raised to 1 (BIND). \fBserial\-query\-rate\fR
 limits how many refresh checks start in a second (KariDNS has no separate SOA
 query: the IXFR / SOA check is the query); \fBnotify\-rate\fR the first NOTIFY
-messages of a second, the rest follow at the next ticks.
+messages of a second, the rest wait their turn (one for each zone; "NOTIFY for a
+zone that is out of memory" below).
 .TP 8
 \fBstartup\-notify\-rate\fR
 \fIDefault:\fR \fB20\fR
@@ -5839,16 +5840,18 @@ requests of queries wait (for a place, or for an attach) it falls with their
 number P, to the maximum times 4 / (4 + P) (one waiting request: 204 of 256;
 four: 128), never below its old share, a quarter of \fBfetch\-concurrency\fR (at
 least one, at most 32): the fill makes no new request above it then, so a flood
-of queries does not stop the fill (the zones the queries ask for then come out
-of the fill's sequential reads, which are much cheaper than reading a zone by
-name) and the fill does not stop the queries. \fBWhat bounds the load of the
-database during a fill is \fBloader\-threads\fB\fR: the loader's workers read
-(each one statement at a time); the requests in flight only wait in the loader's
-queue (1280 requests; more are answered "busy"). The loader takes every request
-of a query (or of the warm-up) before one of the fill, however long that one
-waited (a query whose zone is on its way as a body of the fill does not wait for
-it: the Backend asks for the zone itself, and the second body is dropped as
-unchanged); a flood of queries can stall the fill, which is counted
+of queries does not stop the fill, and the loader reads a small batch of it (up
+to 16 zones) every 200 ms even when requests of queries never stop (the zones
+the queries ask for then come out of the fill's sequential reads, which are much
+cheaper than reading a zone by name) and the fill does not stop the
+queries. \fBWhat bounds the load of the database during a fill is
+\fBloader\-threads\fB\fR: the loader's workers read (each one statement at a
+time); the requests in flight only wait in the loader's queue (1280 requests;
+more are answered "busy"). The loader takes every request of a query (or of the
+warm-up) before one of the fill, however long that one waited (a query whose
+zone is on its way as a body of the fill does not wait for it: the Backend asks
+for the zone itself, and the second body is dropped as unchanged); a flood of
+queries can stall the fill, which is counted
 (\fBstore.ingest.fill_stalled_windows\fR) and said once a minute (\fB[DB] the
 fill of the store made no progress in the last 60 s ...\fR, WARNING), and the
 fill goes on by itself when the queries leave the loader room (a NOTICE says
@@ -6001,6 +6004,19 @@ written in an unlogged fill: a transfer that comes during it ends the fill first
 and its copy is stored once that end is on disk (the zone is served from memory
 meanwhile), so a crash never leaves a copy written in part; a copy that was not
 stored yet is transferred again after the restart.
+.PP
+\fBZones that change and that no query waits for (0.8).\fR The new version of a
+stored zone that is not in memory is read in the background and written to the
+store alone; the next query attaches it from there, as any zone that is not in
+memory, and its NOTIFY goes out without it. So a \fBmemory\-limit\fR that the
+zones the queries ask for exceed all the time does not hold the new versions
+back (0.7 kept such a version in memory, waited for room there first, and went
+on serving the old one). With \fBmemory\-limit\fR, the versions on their way
+take at most a sixteenth of it (one at least), and at most 8 at a time while the
+zones in memory are over the limit. A zone that is in memory is replaced there
+and in the store. With \fBstore none\fR the loader sends the serial, the
+settings and the name servers of such a zone; its old data is not served any
+more, and the next query reads it.
 .PP
 \fBThe state of the start (0.8).\fR The server has one state for the load of the
 database: \fBstarting\fR from the start of the Backend until the loader's first
@@ -7239,15 +7255,22 @@ may be taken out while its NOTIFY waits; its NS hosts, their glue and its
 settings are kept with the NOTIFY, which is sent from them without reading the
 zone. When more NOTIFYs than that wait, the ones that are due first are sent
 before the delay is over (\fB[Notify] more than 2048 NOTIFYs of zones that left
-memory wait ...\fR, once a minute); a zone with more than 8 NS names or more
-than 8 addresses for one of them, and one that finds no place at all, is
-notified at the next tick (a second), before the delay is over, and leaves
-memory then. A zone that has nobody to notify does not wait, and the NOTIFY of a
-zone that is not served any more (\fBdatabase none;\fR) is dropped. A NOTIFY
-that waits is lost when the server stops, and can also be lost when memory runs
-out: the secondaries find the change at their next refresh. The observatory
-counts of \fBnotify_sent\fR are not kept for it (the log line \fB[Notify]
-zone '...' (data out of memory): NOTIFY to N address(es)\fR is).
+memory wait ...\fR, once a minute); when 3072 wait there is no place left, and
+the server only remembers that the zone is owed a NOTIFY: it reads the zone from
+the store for it when there is room again. So it is for a stored zone with more
+than 8 NS names or more than 8 addresses for one of them; with \fBstore none\fR
+such a zone stays in memory until the next tick (a second), which sends its
+NOTIFY before the delay is over. NOTIFYs also wait there while
+\fBnotify\-rate\fR or the answers that are awaited (256 at a time) leave no
+room, one for each zone however often it changes; when that lasts 30 seconds,
+the log says once a minute how many wait (\fB[Notify] the NOTIFYs of N zones
+wait ...\fR: raise \fBnotify\-rate\fR). A zone that has nobody to notify does
+not wait, and the NOTIFY of a zone that is not served any more (\fBdatabase
+none;\fR) is dropped. A NOTIFY that waits is lost when the server stops, and can
+also be lost when memory runs out: the secondaries find the change at their next
+refresh. The observatory counts of \fBnotify_sent\fR are not kept for it (the
+log line \fB[Notify] zone '...' (data out of memory): NOTIFY to N address(es)\fR
+is).
 .IP \(bu 2
 \fBA CNAME or the glue of a name server that leads into a zone that is out of
 memory.\fR The answer is what it is without that zone, and the zone is asked for
