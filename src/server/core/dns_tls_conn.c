@@ -6,7 +6,7 @@
 #include "dns_log.h"
 
 /* karidns-tls ends both by itself; the rest is for one that got no CPU for a while */
-_Static_assert(TLS_END_TICKS * TLS_TICK_MS >= TLS_HANDSHAKE_MS + 20000 && TLS_END_TICKS * TLS_TICK_MS >= TLS_LAST_MS + 20000, "the limits of both sides fit");
+_Static_assert(TLS_END_TICKS * TLS_TICK_MS >= TLS_HANDSHAKE_MS + TLS_LEAVE_MS + 10000 && TLS_END_TICKS * TLS_TICK_MS >= TLS_LAST_MS + TLS_LEAVE_MS + 10000, "the limits of both sides fit");
 
 static void count(_Atomic uint64_t *c, uint32_t n) { atomic_fetch_add_explicit(c, n, memory_order_relaxed); }
 

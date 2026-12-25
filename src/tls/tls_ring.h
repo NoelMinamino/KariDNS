@@ -64,9 +64,11 @@ typedef struct {                           /* 32 octets without a gap: nothing o
 
 #define TLS_OPEN_MAX 16u                   /* queries of one connection that wait for their end */
 
-/* What karidns-tls promises, and the Backend counts on (TLS_END_TICKS) */
+/* What karidns-tls promises, and the Backend counts on (TLS_END_TICKS): it gives up the link when an end that it waits for does not come.  It waits from the opening to READY or CLOSED, and from its CLOSE
+ * to CLOSED.  THE RULE: from when the Backend waits, no client can lengthen this, whatever he takes or does not take: tls_conn_t.awaited */
 #define TLS_HANDSHAKE_MS 10000             /* a connection without a handshake is over */
-#define TLS_LAST_MS 10000                  /* after a CLOSE, absolute: progress does not extend it */
+#define TLS_LAST_MS 10000                  /* after a CLOSE what is queued has this long to go out, absolute: progress does not extend it */
+#define TLS_LEAVE_MS 10000                 /* after either of them, or after a CLOSE for a connection that is over already: for what is on its way to the client, and for his own end */
 
 typedef struct { _Alignas(128) _Atomic uint32_t v; } tls_word_t;      /* alone on two cache lines: x86 fetches them in pairs */
 typedef struct { _Alignas(128) _Atomic uint32_t taken, rung; } tls_rings_t;      /* of a waker, for a diagnosis: wishes it took away, bells it rang */

@@ -425,6 +425,13 @@ static void test_front_messages(void) {
   CHECK(c->out.octets == 1);
   tls_front_sent(&w->f, c, 1, 1060000);
   CHECK(c->out.octets == 0 && tls_front_out(&w->f, c, &p) == 0 && w->f.pool.used == 0 && tls_front_tick(&w->f, 1060000) == 1090000);
+  /* what the client has taken makes good a part of the time, and never more than has passed */
+  tls_front_taken(c, 700, 1061000);
+  CHECK(c->idle_from == 1060700 && tls_front_tick(&w->f, 1061000) == 1090700);
+  tls_front_taken(c, 301, 1061000);
+  CHECK(c->idle_from == 1061000 && c->progress <= 1061000);
+  tls_front_taken(c, INT64_MAX, 1062000);
+  CHECK(c->idle_from == 1062000 && c->progress == 1062000);
   /* a whole message moves it, and NONE is an end as well */
   CHECK(ask(w, c, 12, 1070000) && c->idle_from == 1070000 && tls_front_queries(&w->f) == 1 && hear(w, &f) && f.qid != q1);
   CHECK(say(w, TLS_F_NONE, c, f.qid, 0) == 1 && tls_front_answers(&w->f, 9, w->buf, 1080000) == 1 && c->nopen == 0 && tls_front_tick(&w->f, 1109999) == 1110000 && !tls_front_over(c));
@@ -553,8 +560,27 @@ static void test_front_end(void) {
   /* nothing queued: at once */
   while (tls_front_next(&w->f)) {}
   c = up(w, 0, 7, 0);
-  CHECK(say(w, TLS_F_CLOSE, c, 0, 0) == 1 && tls_front_answers(&w->f, 9, w->buf, 0) == 1 && tls_front_next(&w->f) == c);
+  CHECK(say(w, TLS_F_CLOSE, c, 0, 0) == 1 && tls_front_answers(&w->f, 9, w->buf, 0) == 1 && tls_front_next(&w->f) == c && c->awaited);
   ENDS(c, TLS_WHY_ASKED, true);
+  /* the Backend counts the time (awaited): when its CLOSE meets a connection that is over, which is named again; for one of another generation it says nothing; and when no READY has gone out */
+  c = up(w, 0, 8, 0);
+  tls_front_end(&w->f, c, true, 0);
+  while (tls_front_next(&w->f)) {}
+  CHECK(c->state == TLS_C_GONE && !c->awaited && say(w, TLS_F_ANSWER, c, 77, 100) == 1 && tls_front_answers(&w->f, 9, w->buf, 0) == 1 && !c->awaited && !tls_front_next(&w->f));
+  CHECK(say(w, TLS_F_CLOSE, c, 0, 0) == 1 && tls_front_answers(&w->f, 9, w->buf, 0) == 1 && c->awaited && c->why == TLS_WHY_CLIENT && tls_front_next(&w->f) == c && !tls_front_next(&w->f));
+  ENDS(c, TLS_WHY_CLIENT, true);
+  c = up(w, 0, 9, 0);
+  c->say_ready = true;                     /* (it did not fit into the ring) */
+  tls_front_end(&w->f, c, true, 0);
+  CHECK(c->awaited);
+  ENDS(c, TLS_WHY_CLIENT, true);
+  c = up(w, 0, 10, 0);
+  tls_front_end(&w->f, c, true, 0);
+  c->gen--;                                /* (a CLOSE for the one that had the place before) */
+  CHECK(say(w, TLS_F_CLOSE, c, 0, 0) == 1);
+  c->gen++;
+  CHECK(tls_front_answers(&w->f, 9, w->buf, 0) == 1 && !c->awaited);
+  ENDS(c, TLS_WHY_CLIENT, true);
   world_free(w);
 }
 

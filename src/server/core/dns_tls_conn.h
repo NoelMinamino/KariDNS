@@ -18,7 +18,7 @@
 #include "tls_ring.h"
 
 #define TLS_TICK_MS 1000
-#define TLS_END_TICKS 30                   /* OPEN or CLOSING without an end: karidns-tls ends a handshake and a CLOSE after 10 s */
+#define TLS_END_TICKS 30                   /* OPEN or CLOSING without an end: karidns-tls ends a handshake and a CLOSE after 10 s, and the client has 10 s more to end it too */
 #define TLS_GRACE_TICKS 5                  /* and then, after the Q ring was read until it was empty, this much more */
 #define TLS_STUCK_TICKS 30                 /* there are answers, and karidns-tls takes none */
 #define TLS_BEAT_TICKS 10                  /* connections, and no sign of life: ring (it may sleep without a reason) ... */

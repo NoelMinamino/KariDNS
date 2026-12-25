@@ -140,6 +140,7 @@ static void send_later(tls_front_t *f, tls_conn_t *c) {
 /* The connection is over: its octets go at once, its place when CLOSED is in the ring */
 static void over(tls_front_t *f, tls_conn_t *c, tls_why_t why, bool clean) {
   if (c->state == TLS_C_UP || c->state == TLS_C_DRAIN || c->state == TLS_C_LAST) f->up--;
+  c->awaited = c->state == TLS_C_HANDSHAKE || c->state == TLS_C_LAST || c->say_ready;
   c->state = TLS_C_GONE;
   c->why = (uint8_t)why;
   c->clean = clean;
@@ -288,6 +289,13 @@ void tls_front_end(tls_front_t *f, tls_conn_t *c, bool discard, int64_t now) {
   }
 }
 
+static int64_t later(int64_t from, int64_t ms, int64_t now) { return ms < now - from ? from + ms : now; }
+
+void tls_front_taken(tls_conn_t *c, int64_t ms, int64_t now) {
+  c->idle_from = later(c->idle_from, ms, now);
+  c->progress = later(c->progress, ms, now);
+}
+
 void tls_front_fail(tls_front_t *f, tls_conn_t *c, tls_why_t why) {
   if (c->state != TLS_C_FREE && c->state != TLS_C_GONE) over(f, c, why, false);
 }
@@ -355,6 +363,10 @@ int tls_front_answers(tls_front_t *f, int max, uint8_t *buf, int64_t now) {
     if (h.slot >= f->nconn) return broken(f, TLS_BAD_SLOT);
     tls_conn_t *const c = &f->conn[h.slot];
     if (h.gen == 0 || h.gen > c->gen) return broken(f, TLS_BAD_SLOT);      /* (an older one is the answer to a connection that has ended meanwhile) */
+    if (h.gen == c->gen && c->state == TLS_C_GONE && h.type == TLS_F_CLOSE) {
+      c->awaited = true;                   /* (it had not heard of the end when it asked for it) */
+      serve(f, c);
+    }
     if (h.gen < c->gen || c->state == TLS_C_GONE || c->state == TLS_C_FREE) continue;
     if (c->state == TLS_C_HANDSHAKE || c->state == TLS_C_LAST || c->say_ready) return broken(f, TLS_BAD_STATE);      /* before our READY, behind its CLOSE */
     if (h.type == TLS_F_CLOSE) {

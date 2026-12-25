@@ -127,9 +127,9 @@ CTRL_SSL_LIBS != [ -z "$(CTRL_OPENSSL)" ] && echo "-lcrypto" || echo "$(CTRL_OPE
 
 # karidns-tls (0.8 A3): DNS over TLS in a process of its own.  The only program of the server that links libssl; karidns does not
 TLS_TARGET = karidns-tls
-TLS_LIB_SRCS = src/tls/tls_proxy.c src/tls/tls_conn.c src/tls/tls_ring.c src/tls/tls_ctx.c src/tls/tls_msg.c
+TLS_LIB_SRCS = src/tls/tls_proxy.c src/tls/tls_conn.c src/tls/tls_ring.c src/tls/tls_ctx.c src/tls/tls_msg.c src/tls/tls_share.c
 TLS_SRCS = src/tls/karidns_tls.c $(TLS_LIB_SRCS)
-TLS_HDRS = src/tls/tls_proxy.h src/tls/tls_conn.h src/tls/tls_ring.h src/tls/tls_ctx.h src/tls/tls_msg.h src/lib/dns_parent_watch.h
+TLS_HDRS = src/tls/tls_proxy.h src/tls/tls_conn.h src/tls/tls_ring.h src/tls/tls_ctx.h src/tls/tls_msg.h src/tls/tls_share.h src/lib/dns_parent_watch.h
 
 # dag を構成するモジュール (dag.c 以外)。fuzz / unit test / asan ビルドでも共有する
 DAG_MOD_SRCS = tools/common/dq_plat.c tools/common/dq_close.c tools/dag/dag_output_yaml.c tools/dag/dag_batch.c tools/dag/dag_plus_opts.c tools/dag/dag_axfr_client.c tools/dag/dag_xfr_scan.c tools/dag/dag_trace.c tools/dag/dag_trace_common.c tools/dag/dag_iter.c tools/dag/dag_roothints.c tools/common/dag_idn.c tools/dag/dag_tsig_client.c tools/dag/dag_edns_client.c tools/dag/dag_transport.c tools/dag/dag_http.c tools/dag/dag_tls.c tools/dag/dag_send.c tools/dag/dag_replay.c tools/common/dnstap_decode.c tools/dag/dag_pcap_l4.c tools/dag/dag_tcp_reassembly.c
@@ -1029,10 +1029,10 @@ test_tls_bell-tsan: $(TEST_TLS_BELL_SRCS)
 
 # 0.8 A3: karidns-tls with real TLS clients; the Backend is a thread with the real code of its side of the link
 TEST_TLS_PROXY_SRCS = tests/test_tls_proxy.c $(TLS_SRCS) src/server/core/dns_tls_conn.c src/lib/dns_log_front.c
-test_tls_proxy: $(TEST_TLS_PROXY_SRCS) $(TLS_HDRS) tests/tls_test_certs.h
+test_tls_proxy: $(TEST_TLS_PROXY_SRCS) $(TLS_HDRS) tests/tls_test_certs.h tests/test_fork.h
 	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_TLS_PROXY_SRCS) -o $@ $(LDFLAGS) -lssl -lcrypto -lpthread
 
-test_tls_proxy-tsan: $(TEST_TLS_PROXY_SRCS) $(TLS_HDRS) tests/tls_test_certs.h
+test_tls_proxy-tsan: $(TEST_TLS_PROXY_SRCS) $(TLS_HDRS) tests/tls_test_certs.h tests/test_fork.h
 	$(CC_DEPS) $(TSAN_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_TLS_PROXY_SRCS) -o $@ $(LDFLAGS) $(TSAN_LDFLAGS) -lssl -lcrypto -lpthread
 
 # 0.8 A3: the thread kd-tls of the Backend with the query engine; the test plays the manager, karidns-tls, the ingest thread and the asynchronous threads
