@@ -7,6 +7,7 @@
 #      2.9.3, "'pkg update' required"): the script updates again with -f and the install succeeds, and no override is written;
 #   4. a second call in the same VM does not update again; -f does;
 #   5. every mirror fails: the install still runs with the catalogue that is there, and "-f" alone exits 1.
+# Every update must have PKG_RWHICH_DATABASE=false (no "files" database, 70-95 s of a VM): the fake pkg fails without it.
 # Needs sh, timeout, awk, sed.  Writes only to a scratch directory.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -40,6 +41,7 @@ Repositories:
 Y
     ;;
   update)
+    [ "${PKG_RWHICH_DATABASE:-}" = false ] || { echo "update without PKG_RWHICH_DATABASE=false"; exit 1; }
     case "$FAKE_MODE" in
       mirror-down) [ -f "$FAKE_REPOS/zz-karidns-ci-mirror.conf" ] || { echo "Error updating repositories!"; exit 1; } ;;
       all-down) echo "Error updating repositories!"; exit 1 ;;

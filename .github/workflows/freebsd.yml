@@ -4,9 +4,9 @@ name: KariDNS FreeBSD build and test
 # The build and the tests of one FreeBSD release.  ci.yml calls this workflow for 14.4 and 15.1 (job freebsd); it can also be started alone from the
 # Actions page (workflow_dispatch, input: release).
 #
-# One job builds everything once (build: ./configure --march=none, the server, the tools, the sanitizer and fuzz builds, the unit test binaries) and checks
-# ./configure, the manual pages and make install.  It packs what the build made into one archive (tests/coverage_pack.sh, the same as the coverage jobs of
-# ci.yml use for cov-bins) and uploads it.  The test jobs (build-and-test: unit tests plain and under ASan/UBSan, smoke tests; functional: the functional
+# One job builds everything once (build: ./configure --march=none, the server, the tools, the sanitizer and fuzz builds, the unit test binaries).  It packs what the build made into one archive (tests/coverage_pack.sh, the same as the coverage jobs of
+# ci.yml use for cov-bins) and uploads it.  The test jobs (build-and-test: unit tests plain and under ASan/UBSan, smoke tests, ./configure, the manual pages and make
+# install, dnsqps and dnsherd under ASan/UBSan and TSan; functional: the functional
 # and protocol tests and the signer / WebAdmin tests; webadmin-gui: the browser tests, 15.1 only) download it, unpack it (the files are newer than the
 # sources, so no make target rebuilds anything) and only run tests.  A test job fails when its run made an object file or a program (tests/coverage_pack.sh
 # unpack leaves every file older than .unpack_stamp: whatever is newer than the stamp was built by a test).
@@ -76,8 +76,9 @@ jobs:
         run: sh .github/scripts/apt-install.sh --no-install-recommends qemu-utils qemu-system-x86 ovmf
 
       - name: Build and checks inside FreeBSD VM
-        uses: vmactions/freebsd-vm@v1.4.8
+        uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915   # v1.6.1
         with:
+          token: ''
           release: ${{ inputs.release }}
           copyback: true
           envs: 'CI_SAVE_CACHE'
@@ -137,24 +138,6 @@ jobs:
             ls -l freebsd-bins.tar.zst
             echo "::endgroup::"
 
-            echo "::group::🔧 [Configure] ./configure and config.mk: the same compile lines with and without it (BSD make and GNU make)"
-            # tests/run_configure_test.sh works in a copy of the sources; gmake is not installed here, so GNU make is checked by the Linux job
-            sh tests/run_configure_test.sh < /dev/null
-            echo "::endgroup::"
-
-            echo "::group::📖 [Manual pages] man/ is what make man makes of docs/*.md; mandoc -T lint"
-            # tests/run_md2man_test.sh: the converter's fixtures, the committed pages against a fresh man/generate.sh, no mandoc message at WARNING
-            # or worse (perl5 is installed above, mandoc is in the base system; KARIDNS_TEST_REQUIRE=1: a missing perl or mandoc is a failure, not a SKIP).
-            # A stale page fails here: run make man and commit the pages
-            KARIDNS_TEST_REQUIRE=1 sh tests/run_md2man_test.sh < /dev/null
-            echo "::endgroup::"
-
-            echo "::group::📦 [Install] make install against tests/install_manifest.txt; the packages list what make install stages"
-            # tests/run_install_test.sh in a copy with the binaries built above: make install / uninstall (BSD make), other directories, and
-            # build_pkg.sh --no-build for karidns and karidns-db plus the signer and WebAdmin packages (npm ci): their file lists, modes and metadata
-            sh tests/run_install_test.sh < /dev/null
-            echo "::endgroup::"
-
             echo "::group::📦 [Pack] remove the build from the workspace (the copyback of the VM action takes the archive, not the build)"
             sh tests/coverage_pack.sh clean freebsd-bins.tar.zst
             rm -f .build_stamp
@@ -203,9 +186,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: sh tests/ci_cache_prune.sh "freebsd-pkg-${{ inputs.release }}-" "ccache-${{ inputs.release }}-build-"
 
-  # Two VMs at the same time with the same setup (they were one after the other in one job, about 13 minutes): part unit runs the plain unit tests
-  # and the dag smoke test, part asan the unit tests under ASan/UBSan, dnsqps under ASan/UBSan and TSan, and the sanitizer smoke tests.  Each part
-  # ends with the no-rebuild check.
+  # Two VMs at the same time with the same setup (they were one after the other in one job, about 13 minutes): part unit runs the plain unit tests,
+  # the dag smoke test, the checks of ./configure, the manual pages and make install, and dnsqps and dnsherd under ASan/UBSan and TSan; part asan the unit
+  # tests under ASan/UBSan and the sanitizer smoke tests.  Each part ends with the no-rebuild check.
   build-and-test:
     name: Build and Test (${{ matrix.part }}) on FreeBSD ${{ inputs.release }}
     needs: build
@@ -239,8 +222,9 @@ jobs:
         run: sh .github/scripts/apt-install.sh --no-install-recommends qemu-utils qemu-system-x86 ovmf
 
       - name: Unit tests and smoke tests inside FreeBSD VM
-        uses: vmactions/freebsd-vm@v1.4.8
+        uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915   # v1.6.1
         with:
+          token: ''
           release: ${{ inputs.release }}
           copyback: false
           run: |
@@ -300,6 +284,34 @@ jobs:
             sh ./tests/run_ci_dag_smoke.sh
             echo "::endgroup::"
 
+            echo "::group::🔧 [Configure] ./configure and config.mk: the same compile lines with and without it (BSD make and GNU make)"
+            # tests/run_configure_test.sh works in a copy of the sources; gmake is not installed here, so GNU make is checked by the Linux job
+            sh tests/run_configure_test.sh < /dev/null
+            echo "::endgroup::"
+
+            echo "::group::📖 [Manual pages] man/ is what make man makes of docs/*.md; mandoc -T lint"
+            # tests/run_md2man_test.sh: the converter's fixtures, the committed pages against a fresh man/generate.sh, no mandoc message at WARNING
+            # or worse (perl5 is installed above, mandoc is in the base system; KARIDNS_TEST_REQUIRE=1: a missing perl or mandoc is a failure, not a SKIP).
+            # A stale page fails here: run make man and commit the pages
+            KARIDNS_TEST_REQUIRE=1 sh tests/run_md2man_test.sh < /dev/null
+            echo "::endgroup::"
+
+            echo "::group::📦 [Install] make install against tests/install_manifest.txt; the packages list what make install stages"
+            # tests/run_install_test.sh in a copy with the binaries built above: make install / uninstall (BSD make), other directories, and
+            # build_pkg.sh --no-build for karidns and karidns-db plus the signer and WebAdmin packages (npm ci): their file lists, modes and metadata
+            sh tests/run_install_test.sh < /dev/null
+            echo "::endgroup::"
+
+            # here and not in the asan part, to even out the two parts: the binaries are the sanitized ones all the same
+            echo "::group::🛡️ [Sanitizers] dnsqps and dnsherd under ASan/UBSan and TSan: the engines, their threads and the I/O paths"
+            DNSQPS=./dnsqps-asan sh ./tests/run_dnsqps_test.sh
+            DNSQPS=./dnsqps-tsan sh ./tests/run_dnsqps_test.sh
+            DNSQPS=./dnsqps-asan sh ./tests/run_dnsqps_tls_test.sh
+            DNSQPS=./dnsqps-tsan sh ./tests/run_dnsqps_tls_test.sh
+            DNSHERD=./dnsherd-asan sh ./tests/run_dnsherd_test.sh
+            DNSHERD=./dnsherd-tsan sh ./tests/run_dnsherd_test.sh
+            echo "::endgroup::"
+
             fi
 
             if [ "${{ matrix.part }}" = asan ]; then
@@ -312,15 +324,6 @@ jobs:
             # --asan runs the same binaries as make unit-tests-asan does (tests/run_unit_with_watchdog.sh, UT_TIMEOUT 300 s each, 900 s for the store tests: tests/ut_limit.sh), 4 at a time;
             # like it, not the test_fi_* fault-injection tests (no -asan build)
             sh tests/run_all_suite.sh -j 4 --test-timeout 1200 --full-log --pg-clusters --asan -e coverage_sweep,test_fi_ < /dev/null
-            echo "::endgroup::"
-
-            echo "::group::🛡️ [Sanitizers] dnsqps and dnsherd under ASan/UBSan and TSan: the engines, their threads and the I/O paths"
-            DNSQPS=./dnsqps-asan sh ./tests/run_dnsqps_test.sh
-            DNSQPS=./dnsqps-tsan sh ./tests/run_dnsqps_test.sh
-            DNSQPS=./dnsqps-asan sh ./tests/run_dnsqps_tls_test.sh
-            DNSQPS=./dnsqps-tsan sh ./tests/run_dnsqps_tls_test.sh
-            DNSHERD=./dnsherd-asan sh ./tests/run_dnsherd_test.sh
-            DNSHERD=./dnsherd-tsan sh ./tests/run_dnsherd_test.sh
             echo "::endgroup::"
 
             echo "::group::🛡️ [Sanitizer & Fuzzing] Run Comprehensive Smoke Tests"
@@ -369,8 +372,9 @@ jobs:
         run: sh .github/scripts/apt-install.sh --no-install-recommends qemu-utils qemu-system-x86 ovmf
 
       - name: TSan tests inside FreeBSD VM
-        uses: vmactions/freebsd-vm@v1.4.8
+        uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915   # v1.6.1
         with:
+          token: ''
           release: ${{ inputs.release }}
           copyback: false
           run: |
@@ -434,8 +438,9 @@ jobs:
         run: sh .github/scripts/apt-install.sh --no-install-recommends qemu-utils qemu-system-x86 ovmf
 
       - name: Functional tests inside FreeBSD VM
-        uses: vmactions/freebsd-vm@v1.4.8
+        uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915   # v1.6.1
         with:
+          token: ''
           release: ${{ inputs.release }}
           copyback: false
           run: |
@@ -587,8 +592,9 @@ jobs:
 
       - name: Browser tests inside FreeBSD VM
         if: steps.paths.outputs.run == 'true'
-        uses: vmactions/freebsd-vm@v1.4.8
+        uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915   # v1.6.1
         with:
+          token: ''
           release: ${{ inputs.release }}
           copyback: false
           run: |

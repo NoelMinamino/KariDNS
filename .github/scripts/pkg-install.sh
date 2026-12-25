@@ -26,6 +26,11 @@ MARK=${PKG_UPDATE_MARK:-/var/tmp/karidns-pkg-updated}
 OVERRIDE="$PKG_REPOS_DIR/zz-karidns-ci-mirror.conf"
 log() { echo "pkg-install.sh: $*"; }
 
+# pkg 2.9 fetches and indexes a "files" database with every catalogue (for "pkg which -g" of packages not installed): no job asks for that, and it was
+# 70-95 s of each VM (the runs of 2026-12-24/25).
+PKG_RWHICH_DATABASE=false
+export PKG_RWHICH_DATABASE
+
 # The pkg of the VM image (2.7.5) is older than the one of the repository (2.9.4): the first pkg install upgrades pkg itself, and the new pkg cannot read the catalogue
 # of the old one ("need to re-create repo ... 'pkg update' required"), so the whole catalogue (and the files database of pkg 2.9) was fetched twice: 5 minutes on a
 # mirror of 100 KB/s.  The new pkg is put in before the first catalogue is fetched (pkg bootstrap -f takes pkg itself from the repository, no catalogue needed).
