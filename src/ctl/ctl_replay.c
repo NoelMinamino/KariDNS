@@ -1,5 +1,5 @@
 /*
- * ctl_replay.c - replay records, recovery and blocked intervals (docs/kdctl1-spec.md 7.3, 10.4, 14.5).  See ctl_replay.h.
+ * ctl_replay.c - replay records, recovery (docs/kdctl1-spec.md 7.3, 10.4, 14.5).  See ctl_replay.h.
  */
 #include "ctl_replay.h"
 
@@ -133,9 +133,7 @@ bool ctl_replay_in_window(uint64_t ts, uint64_t wall) { return (ts > wall ? ts -
 
 bool ctl_replay_ok(const ctl_replay_t *r, int idx, uint64_t ts, ctl_now_t now) {
     const ctl_replay_rec_t *e = &r->rec[idx];
-    if (e->recover_until || ts <= e->last_ts || !ctl_replay_in_window(ts, now.wall)) return false;
-    for (unsigned i = 0; i < e->nblocks; i++) if (ts > e->block[i].lo && ts <= e->block[i].hi) return false;
-    return true;
+    return !e->recover_until && ts > e->last_ts && ctl_replay_in_window(ts, now.wall);
 }
 
 void ctl_replay_note(ctl_replay_t *r, int idx, uint64_t ts) {
@@ -166,50 +164,10 @@ int ctl_replay_tick(ctl_replay_t *r, ctl_now_t now) {
     return ret;
 }
 
-void ctl_block_add(ctl_block_t *b, uint8_t *n, uint64_t lo, uint64_t hi) {
-    if (lo >= hi) return;
-    ctl_block_t v[CTL_BLOCKS + 1];
-    unsigned m = 0;
-    bool placed = false;
-    for (unsigned i = 0; i < *n; i++) {
-        if (b[i].hi < lo) {
-            v[m++] = b[i];
-        } else if (b[i].lo > hi) {
-            if (!placed) v[m++] = (ctl_block_t){ lo, hi };
-            placed = true;
-            v[m++] = b[i];
-        } else {                                                         /* they overlap or touch */
-            if (b[i].lo < lo) lo = b[i].lo;
-            if (b[i].hi > hi) hi = b[i].hi;
-        }
-    }
-    if (!placed) v[m++] = (ctl_block_t){ lo, hi };
-    if (m > CTL_BLOCKS) {
-        unsigned at = 0;                                                 /* the new one, and the smaller of the gaps beside it */
-        while (v[at].lo != lo) at++;
-        if (at == m - 1 || (at > 0 && v[at].lo - v[at - 1].hi <= v[at + 1].lo - v[at].hi)) at--;
-        v[at].hi = v[at + 1].hi;
-        for (unsigned i = at + 1; i + 1 < m; i++) v[i] = v[i + 1];
-        m--;
-    }
-    memcpy(b, v, m * sizeof(*b));
-    *n = (uint8_t)m;
-}
-
-int ctl_replay_reset_clock(ctl_replay_t *r, int idx, ctl_now_t now, int (*save_peers)(void *arg), void *arg, uint64_t *locked_until) {
-    ctl_replay_rec_t *e = &r->rec[idx];
-    *locked_until = 0;
-    if (e->recover_until) return CTL_ERR_BUSY;
-    const uint64_t ts = now.wall + CTL_CLOCK_WINDOW;
-    const ctl_replay_rec_t old = *e;
-    ctl_block_add(e->block, &e->nblocks, ts, e->last_ts);
-    if (save_peers(arg) != CTL_OK) {
-        memcpy(e->block, old.block, sizeof(old.block));
-        e->nblocks = old.nblocks;
-        return CTL_ERR_IO;
-    }
-    if (write_both(r, e, ts) != CTL_OK) return CTL_ERR_IO;
-    e->last_ts = ts;
-    for (unsigned i = 0; i < e->nblocks; i++) if (now.wall > e->block[i].lo && now.wall <= e->block[i].hi) *locked_until = e->block[i].hi;
-    return CTL_OK;
+uint64_t ctl_replay_out_until(const ctl_replay_t *r, int idx, ctl_now_t now) {
+    const ctl_replay_rec_t *e = &r->rec[idx];
+    const uint64_t wait = e->recover_until > now.mono ? now.wall + (e->recover_until - now.mono) : 0;
+    /* (up to W ahead is no lockout: the peer goes on from its own last timestamp, 7.1) */
+    const uint64_t ahead = e->last_ts > now.wall + CTL_CLOCK_WINDOW ? e->last_ts : 0;
+    return wait > ahead ? wait : ahead;
 }

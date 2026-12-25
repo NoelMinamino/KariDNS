@@ -78,6 +78,7 @@
 #include "dns_db_supervisor.h"
 #include "dns_plugin_sup.h"
 #include "dns_tls_link.h"
+#include "dns_ctrl_link.h"
 #include "dns_db_ingest.h"
 #include "dns_db_store.h"
 #include "dns_xfr_store.h"
@@ -346,6 +347,13 @@ STATIC_TEST void collect_restart_only_changes(const server_config_t *o, const se
   if (tls_differs) append_list_item(buf, sz, "listen-on tls");
   if (cfg_tls_clients(o) != cfg_tls_clients(n)) append_list_item(buf, sz, "tls-clients");
   if (str_differs(cfg_tls_proxy_path(o), cfg_tls_proxy_path(n))) append_list_item(buf, sz, "tls-proxy-path");
+  /* 0.8 B1: allow-from, permissions-ceiling and bulk-rate-limit are taken by the reload (ctrl_reload_say()) */
+  const remote_control_config_t *const ro = &o->remote, *const rn = &n->remote;
+  bool remote_differs = ro->present != rn->present || ro->listen_count != rn->listen_count;
+  for (int i = 0; !remote_differs && i < rn->listen_count; i++) remote_differs = ro->listen[i].port != rn->listen[i].port || strcmp(ro->listen[i].text, rn->listen[i].text) != 0;
+  if (remote_differs || str_differs(ro->user, rn->user) || str_differs(ro->tx_user, rn->tx_user) || str_differs(cfg_ctrl_state_dir(o), cfg_ctrl_state_dir(n)) ||
+      str_differs(cfg_ctrl_socket(o), cfg_ctrl_socket(n)) || str_differs(cfg_ctrl_path(o), cfg_ctrl_path(n)) || str_differs(cfg_ctrl_tx_path(o), cfg_ctrl_tx_path(n)))
+    append_list_item(buf, sz, "remote-control");
   if (str_differs(o->user, n->user)) append_list_item(buf, sz, "user");
   if (str_differs(o->group, n->group)) append_list_item(buf, sz, "group");
   if (str_differs(o->pid_file, n->pid_file)) append_list_item(buf, sz, "pid-file");
@@ -551,6 +559,7 @@ static config_reload_result_t perform_config_reload_wait(bool skip_unchanged, in
    * left alone and gets the RELOAD line with program-reload-line yes */
   plug_backend_reconfigure(standby);
   tls_reload_request();     /* 0.8 A3: the manager opens the certificates of the tls statements again */
+  ctrl_reload_say();        /* 0.8 B1: the manager reads allow-from and the limits of remote-control again */
   if (res.restart_needed[0])
     syslog(LOG_WARNING, "[Config] (conf.reload.restart-needed) Reload: changed settings take effect only after a restart: %s", res.restart_needed);
   if (res.status == CONFIG_RELOAD_ZONE_ERRORS)

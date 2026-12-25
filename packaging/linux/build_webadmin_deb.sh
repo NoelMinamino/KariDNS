@@ -25,12 +25,8 @@ while [ $# -gt 0 ]; do
 done
 VERSION_ARG="${1:-}"; . packaging/version.sh   # the file VERSION when no number is given
 OUT_DIR="${2:-./dist}"
-umask 022                                      # (Ubuntu gives people 0002: the directories of the packages would be writable by the group)
-for c in dpkg-deb dpkg-shlibdeps npm; do command -v "$c" >/dev/null || { echo "ERROR: $c is not installed" >&2; exit 1; }; done
-ARCH=$(dpkg --print-architecture)
-# the time in the packages is that of the commit (of the file VERSION without git), so that the same tree gives the same packages: dpkg-deb gives no file a later one
-SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct 2>/dev/null || stat -c %Y VERSION)}
-export SOURCE_DATE_EPOCH
+. packaging/linux/deb_common.sh
+command -v npm >/dev/null || { echo "ERROR: npm is not installed" >&2; exit 1; }
 DRIVERS="sqlite3 postgresql"
 PROGRAMS="karidns-zone karicheck"
 
@@ -47,9 +43,6 @@ GOT=$(./karidns-zone --version | sed -n 's/.*(drivers: \(.*\))$/\1/p' | tr -d ',
 grep -q '/etc/karidns.conf' karidns-zone && ! grep -q '/usr/local/etc' karidns-zone || { echo "ERROR: karidns-zone was not built with --sysconfdir=/etc" >&2; exit 1; }
 (cd webadmin && npm ci --omit=dev --ignore-scripts) || { echo "ERROR: npm ci in webadmin/ failed" >&2; exit 1; }
 
-W=$(mktemp -d "${TMPDIR:-/tmp}/karidns-deb.XXXXXX")
-trap 'rm -rf "$W"' EXIT
-mkdir -p "${OUT_DIR}"
 L=packaging/linux/webadmin
 
 # stage DIR TARGET...: make TARGET... with the paths of Debian (every directory is given: they are ?= in the Makefile)
@@ -58,24 +51,6 @@ stage() {
     make DESTDIR="$_d" PREFIX=/usr SYSCONFDIR=/etc LIBEXECDIR=/usr/lib BINDIR=/usr/bin SBINDIR=/usr/sbin DATADIR=/usr/share/karidns DOCDIR="$_doc" \
         MANDIR=/usr/share/man BINMODE=0755 MANCOMPRESS=yes DB_DRIVERS="${DRIVERS}" "$@"
 }
-# finish PACKAGE FIELDS: the documents every package has, the control files, the package.  The description is standard input.
-finish() {
-    _p=$1; _d=$W/debian/$1
-    install -D -m 0644 LICENSE "$_d/usr/share/doc/$_p/copyright"
-    printf '%s (%s) unstable; urgency=medium\n\n  * The changes are in CHANGES.md of the source repository.\n\n -- Noel Minamino <NoelMinamino@users.noreply.github.com>  %s\n' \
-        "$_p" "$VERSION" "$(date -u -R -d "@$SOURCE_DATE_EPOCH")" | gzip -9n > "$W/changelog.gz"
-    install -m 0644 "$W/changelog.gz" "$_d/usr/share/doc/$_p/changelog.gz"
-    find "$_d" -type f -perm 0444 -exec chmod 0644 {} +
-    (cd "$_d" && find usr -type f -print0 | LC_ALL=C sort -z | xargs -0 md5sum) > "$W/md5sums"
-    install -D -m 0644 "$W/md5sums" "$_d/DEBIAN/md5sums"
-    {
-        printf 'Package: %s\nVersion: %s\nArchitecture: %s\nSection: net\nPriority: optional\n' "$_p" "$VERSION" "$ARCH"
-        printf 'Installed-Size: %s\nMaintainer: Noel Minamino <NoelMinamino@users.noreply.github.com>\nHomepage: https://github.com/NoelMinamino/KariDNS\n' "$(du -sk --exclude=DEBIAN "$_d" | cut -f1)"
-        printf '%s\n' "$2"
-        cat
-    } > "$_d/DEBIAN/control"
-    dpkg-deb --root-owner-group --build "$_d" "${OUT_DIR}/${_p}_${VERSION}_${ARCH}.deb"
-}
 
 echo "==> karidns-tools..."
 T=$W/debian/karidns-tools
@@ -83,10 +58,7 @@ stage "$T" /usr/share/doc/karidns-tools install-db-sql
 MANCOMPRESS=yes sh packaging/install.sh install "$T" 0755:karidns-zone:/usr/bin/karidns-zone 0755:karicheck:/usr/bin/karicheck \
     man:man/karidns-zone.8:/usr/share/man/man8/karidns-zone.8 man:man/karicheck.8:/usr/share/man/man8/karicheck.8
 strip --strip-unneeded "$T/usr/bin/karidns-zone" "$T/usr/bin/karicheck"
-mkdir -p "$T/DEBIAN"      # (dpkg-shlibdeps knows the package by it)
-printf 'Source: karidns\n\nPackage: karidns-tools\nArchitecture: any\n' > "$W/debian/control"      # (dpkg-shlibdeps reads one; it writes nothing with -O)
-DEPS=$(cd "$W" && dpkg-shlibdeps -O debian/karidns-tools/usr/bin/karidns-zone debian/karidns-tools/usr/bin/karicheck | sed -n 's/^shlibs:Depends=//p')
-[ -n "$DEPS" ] || { echo "ERROR: dpkg-shlibdeps found no dependency" >&2; exit 1; }
+DEPS=$(depends karidns-tools /usr/bin/karidns-zone /usr/bin/karicheck)
 finish karidns-tools "Depends: ${DEPS}
 Suggests: sqlite3, postgresql-client" <<'EOD'
 Description: zone database and configuration tools of KariDNS, without the server
@@ -118,7 +90,7 @@ mkdir -p "$A/DEBIAN"
 echo /etc/karidns/karidns-webadmin.conf > "$A/DEBIAN/conffiles"; chmod 0644 "$A/DEBIAN/conffiles"
 for s in postinst prerm postrm; do install -m 0755 "$L/$s" "$A/DEBIAN/$s"; done
 finish karidns-webadmin "Depends: karidns-tools (>= ${VERSION}), nodejs (>= 22.13), adduser
-Suggests: nginx, postgresql-client, sqlite3" <<'EOD'
+Suggests: karidns-ctrl, nginx, postgresql-client, sqlite3" <<'EOD'
 Description: HTTP API and web interface for the zones of a KariDNS database
  Logins with TOTP or an OpenID Connect provider, users, groups and grants, the
  zones and their records, zone versions and rollback, and templates, for a
@@ -129,6 +101,9 @@ Description: HTTP API and web interface for the zones of a KariDNS database
  of the official tarball (the manual page karidns-webadmin(8), "DEBIAN AND
  UBUNTU"). The service is not started before /etc/karidns/karidns-webadmin.conf
  is written.
+ .
+ To manage several servers without a database it runs karidns-ctrl, whose package
+ needs OpenSSL 3.5: Debian 13 and Ubuntu 26.04 have it, Ubuntu 24.04 does not.
 EOD
 echo "==> Successfully created Debian packages in ${OUT_DIR}:"
 ls -lh "${OUT_DIR}"/karidns-tools_"${VERSION}"_*.deb "${OUT_DIR}"/karidns-webadmin_"${VERSION}"_*.deb

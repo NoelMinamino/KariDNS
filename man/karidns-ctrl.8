@@ -1,0 +1,464 @@
+.TH KARIDNS\-CTRL 8 "2026-12-25" "KariDNS" "KariDNS Manual"
+.\" Generated from docs/karidns-ctrl.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
+.SH NAME
+karidns\-ctrl \- the remote control channel of KariDNS
+.SH SYNOPSIS
+.RS 2
+.nf
+karidns\-ctrl call    \-\-server NAME [\-\-state\-dir DIR] [\-\-timeout SEC]
+karidns\-ctrl call    \-\-profile\-fd N [\-\-profile\-out\-fd M] [\-\-state\-dir DIR] [\-\-timeout SEC]
+karidns\-ctrl enroll  \-\-server ADDR[:PORT] \-\-name NAME [\-\-profile\-out\-fd M] [\-\-state\-dir DIR] [\-\-timeout SEC]
+karidns\-ctrl keygen  \-\-name NAME [\-\-pubkey\-out FILE] [\-\-state\-dir DIR]
+karidns\-ctrl rotate  \-\-server NAME [\-\-state\-dir DIR] [\-\-timeout SEC]
+karidns\-ctrl reset\-clock \-\-server NAME | \-\-profile\-fd N [\-\-state\-dir DIR]
+karidns\-ctrl \-\-self\-test | \-\-version | \-\-help
+.fi
+.RE
+.SH DESCRIPTION
+\fBkaridns\-ctrl\fR controls a \fBkaridns(8)\fR server from another host, over
+UDP. It is for programs (the web administration, scripts) and for a management
+host. On the server itself use \fBkarictl(8)\fR, which needs none of this.
+.PP
+A host that may control a server is a \fBpeer\fR of it. Root on the server lets
+each peer in once (\fIenrollment\fR), with rights of its own, and can throw it
+out at any time. The keys are post-quantum: ML-DSA-87 signatures, and a key
+exchange that is ML-KEM-1024 and P-384 together. The protocol, KDCTL/1, is
+described in kdctl1-spec.md. \fBThe port answers nobody else\fR: a datagram that
+does not come from a peer gets no answer, not even an error, and what a peer is
+told is encrypted.
+.PP
+It needs OpenSSL 3.5 or later at run time, because older ones have no ML-KEM and
+ML-DSA. \fBkaridns\-ctrl \-\-self\-test\fR says whether the OpenSSL of this host
+can do it. There is no fallback to other algorithms. There are packages for
+FreeBSD 14 and 15, and, with the client commands only, for Debian 13 and Ubuntu
+26.04 (distribution.md 2.9 and 3.5).
+.PP
+\fBWhat this version can do.\fR The channel itself: enrollment, rights,
+rotation, revocation, \fBhello\fR and \fBresult\fR. The operations that need the
+DNS process (\fBstatus\fR, \fBreload\-zone\fR and the others below) are
+accepted, checked against the rights, and answered with \fBbackend\-down\fR,
+because this version of the server does not connect the two processes yet.
+.SH THE SERVER SIDE
+The package \fBkaridns\-ctrl\fR has to be installed on the server too. The
+channel is configured in \fBkaridns.conf(5)\fR and is off without this block:
+.PP
+.RS 2
+.nf
+options {
+    remote\-control {
+        listen\-on { 192.0.2.1; };                 // UDP port 954
+        allow\-from { 198.51.100.0/24; };
+        permissions\-ceiling { read; reload\-zone; notify; };
+        user "karidns\-ctrl"; tx\-user "karidns\-ctrl\-tx";
+    };
+};
+.fi
+.RE
+.PP
+\fBkaricheck conf\fR checks all of it, the self-test of the program
+included. The manager of \fBkaridns\fR starts two processes and starts them
+again when one ends; UDP and TCP are not affected by either:
+.IP \(bu 2
+\fB\fBkaridns\-ctrl serve\fB\fR has the keys and speaks the protocol. It runs as
+\fBuser\fR, in capability mode, and cannot send to an address by itself.
+.IP \(bu 2
+\fB\fBkaridns\-ctrl\-tx\fB\fR sends what the other one gives it. It has no key
+and no cryptography, runs as \fBtx\-user\fR locked into \fB/var/empty\fR, and
+refuses everything that is not a datagram of this protocol to an allowed
+address, and more than \fBbulk\-rate\-limit\fR.
+.PP
+Neither is started by hand. The keys, peers and replay records are in
+\fBstate\-dir\fR (\fB/var/db/karidns/ctrl\fR), which belongs to \fBuser\fR and
+has mode 0700. Peers are managed with \fBkarictl remote\fR.
+.PP
+\fBThe clocks of both hosts have to be right\fR (within 120 s): run \fBntpd\fR
+on both, and let it set the clock before \fBkaridns\fR starts. A server whose
+clock is wrong is silent to every peer.
+.PP
+\fBBackup and virtual machines.\fR
+.IP \(bu 2
+An old copy of \fBstate\-dir\fR brings back a peer that was revoked or removed
+after the copy was made. After a restore look at \fBkarictl remote peers\fR, and
+do it again.
+.IP \(bu 2
+After a snapshot of a virtual machine was restored or cloned, restart
+\fBkaridns\fR before that machine gets its network back. Two running copies of
+one session would encrypt different data with the same key and number.
+.IP \(bu 2
+A replay record that is damaged or missing makes the peers wait for 250 s after
+the start; nothing has to be done.
+.PP
+\fBThe firewall.\fR \fBallow\-from\fR is checked by the program. A packet filter
+in front of it keeps a flood away from the program too. With \fBpf(4)\fR:
+.PP
+.RS 2
+.nf
+pass in quick on em0 proto udp from 198.51.100.0/24 to 192.0.2.1 port 954 no state
+block in quick on em0 proto udp to port 954
+.fi
+.RE
+.PP
+The first rule that matches decides (\fBquick\fR), so the hosts that are allowed
+come first. \fBno state\fR needs a rule for the answers when the ruleset blocks
+what goes out: \fBpass out quick on em0 proto udp from 192.0.2.1 port 954 to
+198.51.100.0/24 no state\fR.
+.PP
+\fBA flood of the port.\fR DNS and the local \fBkarictl\fR do not suffer from
+it: \fBkaridns\-ctrl\fR reads at most about 20,000 useless datagrams a second
+and then pauses, with a warning in the log (\fBctrl.flood\fR). The peers do
+suffer:
+.IP \(bu 2
+\fBFrom about 20,000 datagrams a second on a \fBcall\fB can fail\fR, whoever
+sends them, because the buffer of the socket runs over. Only the packet filter
+above prevents that: \fBallow\-from\fR alone is checked after the reading. A
+longer \fB\-\-timeout\fR gives a call more attempts.
+.IP \(bu 2
+\fBSomebody who sees the traffic of a peer and can send with its address needs
+about 1,000 datagrams a second to keep this one peer out\fR; the filter lets
+them through, because it goes by addresses. The other peers are not
+affected. Such an attacker is on the path between the two hosts: a tunnel
+(\fBwg(4)\fR) or another path takes the peer out of its sight.
+.PP
+While no process has the port open the kernel would say so with an ICMP
+message. The manager keeps the port bound for as long as it runs, also when
+\fBkaridns\-ctrl\fR ends. Before the server starts and after it ends anybody can
+see that the port is closed.
+.SH ENROLLMENT
+.IP 1. 4
+On the server, as root: \fBkarictl remote enroll \-\-name web1 \-\-allow
+read,reload\-zone\fR. It prints a code, which is good for one use within 10
+minutes. Bring it to the other host on a way that nobody else can read.
+.IP 2. 4
+On the other host: \fBkaridns\-ctrl enroll \-\-server 192.0.2.1 \-\-name ns1\fR,
+and type the code. (\fB\-\-name\fR is what this host calls the server. The name
+of the peer is chosen on the server.)
+.IP 3. 4
+Both hosts show the fingerprint of the key of the new peer. \fBCompare them\fR,
+then answer \fBy\fR on the server.
+.PP
+Whoever learns the code before step 2 could use it, and the comparison is what
+finds that out. When nobody can sit at both hosts, give the fingerprint in
+advance, and there is no question:
+.PP
+.RS 2
+.nf
+karidns\-ctrl keygen \-\-name web1
+karictl remote enroll \-\-name web1 \-\-allow read \-\-expect\-fingerprint 0123456789abcdef0123456789abcdef
+karidns\-ctrl enroll \-\-server 192.0.2.1 \-\-name ns1
+.fi
+.RE
+.PP
+The first and the last command run on the client, the second one on the
+server. \fBkeygen\fR prints the command for the server.
+.PP
+When the terminal of \fBkarictl remote enroll\fR shows a note that the key of
+the client was revoked or belongs to a peer already, the code was right, but
+this key cannot be enrolled. The client is told nothing and waits. See \fBNEW
+KEY\fR.
+.SH NEW KEY
+A host has one key, and shows it to all of its servers. A server that has
+revoked it does not take it again, so the host needs another one there. A state
+directory of its own is the way to have a second key: the other servers go on
+with the first one.
+.PP
+.RS 2
+.nf
+karidns\-ctrl enroll \-\-server 192.0.2.1 \-\-name ns1 \-\-state\-dir $HOME/.karidns\-ctrl\-ns1
+karidns\-ctrl call   \-\-server ns1 \-\-state\-dir $HOME/.karidns\-ctrl\-ns1 < requests.jsonl
+.fi
+.RE
+.PP
+The first command makes the key, if there is none in that directory. Remove
+\fBservers/ns1\fR from the old directory: it is of no use any more. When the key
+was revoked on all servers, because somebody else may have it, remove the whole
+old directory instead and enroll everywhere again.
+.PP
+When the note says that the key belongs to a peer already, and that peer is this
+host (\fBservers/\fR was lost, for example), no new key is needed: \fBkarictl
+remote remove NAME\fR on the server, then enroll again with the same key. Not
+when somebody else may have the key: then \fBkarictl remote revoke\fR, and a new
+key.
+.SH COMMANDS
+.TP 8
+\fBcall\fR
+Reads requests from standard input, sends them to the server in one session, and
+writes the answers to standard output. See \fBREQUESTS\fR and \fBANSWERS\fR.
+.TP 8
+\fBenroll\fR
+Makes this host a peer of a server. The code is read from the terminal without
+echo, or from standard input. It waits for the approval on the server, 600 s
+unless \fB\-\-timeout\fR says otherwise.
+.TP 8
+\fBkeygen\fR
+Makes the key of this host, if there is none yet, and prints its
+fingerprint. \fB\-\-pubkey\-out\fR writes the public key to a file, for
+\fBkarictl remote enroll \-\-pubkey\fR.
+.TP 8
+\fBrotate\fR
+Gives this host a new key, for one server after the other: the old key goes when
+the last server that knows it has the new one. \fBIf somebody else may know the
+key, do not rotate it\fR: whoever has it could rotate it first. Revoke the peer
+(\fBkarictl remote revoke\fR) on every server that knows the key, and enroll
+again with a new one (\fBNEW KEY\fR).
+.TP 8
+\fBreset\-clock\fR
+Forgets the time of the last connection. Only for the case that the clock of
+this host was far ahead when it connected and has been set back: \fBcall\fR then
+says that the last time stamp is ahead of the clock. When the clock of the
+server was ahead as well, the server stays silent all the same: \fBkarictl
+remote peers\fR there says until when, and \fBkarictl remote remove\fR with a
+new enrollment ends it at once.
+.TP 8
+\fBserve\fR
+For the manager of \fBkaridns\fR only.
+.TP 8
+\fB\-\-self\-test\fR
+Known-answer tests of every algorithm. 0: this OpenSSL can do it.
+.SH OPTIONS
+.TP 8
+\fB\-\-server NAME\fR
+The name that this host gave the server when it enrolled. For \fBenroll\fR: its
+address, \fB192.0.2.1\fR, \fB192.0.2.1:954\fR or
+\fB[2001:db8::1]:954\fR. Without a port: UDP 954. No host names: a name server
+under repair should not be needed to repair it.
+.TP 8
+\fB\-\-name NAME\fR
+1 to 63 characters of \fBA\-Z a\-z 0\-9 . _ \-\fR.
+.TP 8
+\fB\-\-state\-dir DIR\fR
+Where the key and the servers of this host are kept (default
+\fB$HOME/.karidns\-ctrl\fR). It is made with mode 0700, and has to belong to the
+caller.
+.TP 8
+\fB\-\-timeout SEC\fR
+1 to 600: how long the whole run may take (15).
+.TP 8
+\fB\-\-profile\-fd N\fR, \fB\-\-profile\-out\-fd M\fR
+The profile of the server is read from descriptor N, not from the state
+directory. One that has changed is written to descriptor M. See
+\fBPROFILES\fR. N and M are 3 or more.
+.SH REQUESTS
+One JSON object per line, at most 1,024 lines, 64 KiB each and 1 MiB together:
+.PP
+.RS 2
+.nf
+{"id":"1","op":"reload\-zone","zone":"example.test","view":"internal"}
+{"id":"2","op":"zonestatus","zone":"example.net"}
+.fi
+.RE
+.PP
+\fBAll lines are checked before anything is sent.\fR One that is wrong ends the
+run with status 2 and \fBline N: reason\fR, and nothing was done. An unknown
+member, a member twice or one that the operation does not have is an error too.
+.PP
+.TS
+lbw(22) lbw(23) lbw(23)
+lw(22) lw(23) lw(23).
+\&Member	\&Type	\&For
+_
+\&\fBid\fR	T{
+string of 1 to 64 characters, different on every line
+T}	\&all; the answer has it
+\&\fBop\fR	\&string	\&all
+\&\fBzone\fR	\&string	T{
+\fBzonestatus\fR, \fBobservatory\fR, \fBreload\-zone\fR, \fBnotify\fR,
+\fBretransfer\fR, \fBrollback\fR; \fBstats\fR (optional)
+T}
+\&\fBview\fR	\&string	\&the same, optional
+\&\fBforce\fR	\&true / false	\&\fBreload\-zone\fR
+\&\fBlocal\fR	\&true / false	\&\fBrollback\fR
+\&\fBif_serial\fR	\&number	T{
+\fBreload\-zone\fR, \fBnotify\fR, \fBretransfer\fR, \fBrollback\fR: only if the
+zone has this serial
+T}
+\&\fBpattern\fR, \fBlimit\fR, \fBcursor\fR	\&string, number, string	T{
+\fBobspage\fR: which zones, how many, and where to go on (\fBnext_cursor\fR of
+the last answer)
+T}
+\&\fBall\fR	\&true / false	T{
+\fBobspage\fR: all pages, one after the other, up to \fBlimit\fR rows (100,000)
+T}
+T{
+\fBrequest_id\fR, \fBif_instance\fR
+T}	T{
+32 hexadecimal digits each
+T}	T{
+to repeat an earlier request: both, from the line that came back
+T}
+\&\fBquery_request_id\fR	\&32 hexadecimal digits	\&\fBresult\fR
+.TE
+.PP
+.TS
+lbw(45) lb
+lw(45) l.
+\&Operation	\&Right
+_
+\&\fBhello\fR, \fBresult\fR	\&any peer
+T{
+\fBstatus\fR, \fBzonestatus\fR, \fBobservatory\fR, \fBstats\fR, \fBobspage\fR,
+\fBdbstatus\fR, \fBstore\fR, \fBipcstats\fR, \fBplugins\fR
+T}	\&\fBread\fR
+T{
+\fBreload\fR, \fBreload\-zone\fR, \fBreconfig\fR, \fBnotify\fR,
+\fBretransfer\fR, \fBrollback\fR
+T}	\&the right of the same name
+.TE
+.PP
+They do what the commands of \fBkarictl(8)\fR do. A peer needs the right, and
+\fBpermissions\-ceiling\fR of the server has to allow it. What is not in this
+list cannot be asked for from afar at all: \fBstop\fR, \fBtrace\fR, changes of
+the store, \fBreload \-force\fR, and everything about peers.
+.PP
+\fBresult\fR asks what became of a request whose answer was lost
+(\fBquery_request_id\fR).
+.SH ANSWERS
+One line per request, as soon as it is there, not in the order of the requests:
+.PP
+.RS 2
+.nf
+{"id":"2","op":"zonestatus","status":"not\-found","request_id":"07...","instance":"41...","text":"zone not found"}
+{"id":"1","op":"reload\-zone","status":"ok","request_id":"9f...","instance":"41...","text":"reloaded"}
+.fi
+.RE
+.PP
+.TS
+lb lbw(61)
+l lw(61).
+\&Member	\&
+_
+\&\fBid\fR, \fBop\fR	\&those of the request
+\&\fBstatus\fR	\&below. Programs decide on this one, and on \fBcode\fR
+\&\fBrequest_id\fR	\&names this request; for \fBresult\fR and for a repetition
+\&\fBinstance\fR	T{
+names this run of \fBkaridns\-ctrl\fR on the server; missing when there was no
+session
+T}
+\&\fBcode\fR	\&the stable code of an error (errors.md), when there is one
+\&\fBtext\fR	\&for people; may change in any version
+\&\fBdata\fR	T{
+what was asked for. Counters are numbers up to 2^64-1. Lists are in
+\fBdata.rows\fR; \fBdata.next_cursor\fR says that there is more
+T}
+\&\fBmore\fR	T{
+only with \fBall\fR: \fBtrue\fR on every page but the last. All pages have the
+same \fBid\fR
+T}
+.TE
+.PP
+.TS
+lbw(35) lbw(36)
+lw(35) lw(36).
+\&\fBstatus\fR	\&Was it done?
+_
+\&\fBok\fR	\&yes
+T{
+\fBdenied\fR, \fBunknown\-op\fR, \fBbad\-request\fR, \fBnot\-found\fR,
+\fBambiguous\-view\fR, \fBprecondition\fR, \fBfailed\fR, \fBtoo\-large\fR
+T}	\&no
+\&\fBbusy\fR	T{
+no. \fBcall\fR repeated it until the time was up
+T}
+\&\fBinstance\-changed\fR	T{
+no. \fBkaridns\-ctrl\fR was started again on the server: look at the state first
+T}
+\&\fBpostponed\fR	\&accepted, and done later
+\&\fBin\-progress\fR	\&only as an answer to \fBresult\fR
+\&\fBbackend\-down\fR	T{
+no: the DNS process does not answer the control channel
+T}
+\&\fBtimeout\fR, \fBlost\fR	T{
+\fBnot known\fR: \fBresult\fR, or a look at the state, says more. \fBcall\fR
+never repeats something that changes the server
+T}
+\&\fBno\-answer\fR	T{
+no: there was no session, and nothing was sent
+T}
+.TE
+.PP
+Everything that comes from the server is escaped: no control character reaches a
+terminal or a log.
+.SH PROFILES
+What a host knows about a server is its profile, one JSON object:
+\fBservers/NAME\fR in the state directory, or \fB\-\-profile\-fd\fR for a
+program that keeps the profiles of its users somewhere else.
+.PP
+.RS 2
+.nf
+{"v":1,"name":"ns1","addr":"192.0.2.1:954","pk":"...","locator":"...","key_fpr":"...","approved":true}
+.fi
+.RE
+.IP \(bu 2
+There is no private key in it, but \fBit is confidential\fR: whoever has it can
+disturb the connections of this peer.
+.IP \(bu 2
+\fBkey_fpr\fR names the key of this host that the server knows. The profile is
+of no use with another key.
+.IP \(bu 2
+When the server gets a new key, the profile gets a member \fBnext\fR. With
+\fB\-\-profile\-fd\fR that takes two runs: the first one writes the profile with
+\fBnext\fR to \fB\-\-profile\-out\-fd\fR, and the next run that is given this
+profile tells the server that the key has arrived. Until then the server says
+that this peer has not confirmed the new key.
+.IP \(bu 2
+A profile that has changed is written as a whole, and more than one can come in
+a run: each is a line, and \fBthe last line counts\fR. Without
+\fB\-\-profile\-out\-fd\fR there is a warning.
+.IP \(bu 2
+\fBenroll\fR writes the profile twice: with \fB"approved":false\fR before the
+question is asked on the server, and with \fBtrue\fR afterwards. A caller that
+has only the first one can use it: if the peer was approved after all, it works.
+.PP
+\fBclient.key\fR and \fBseq/\fR stay in the state directory in any
+case. \fBseq/\fR has the time of the last connection to each server. One run at
+a time connects with the same key to the same server; others wait for it.
+.SH EXIT STATUS
+.TS
+lb lbw(65)
+l lw(65).
+\&Status	\&
+_
+\&0	\&done; \fBcall\fR: every answer is \fBok\fR
+\&1	\&\fBcall\fR: at least one answer is not \fBok\fR; \fBenroll\fR: not approved
+\&2	T{
+usage, a wrong request, or an error on this host. Nothing was sent, and standard
+output is empty
+T}
+\&9	T{
+no answer from the server: a wrong address, a firewall, a clock that is wrong, a
+key that is not known or was revoked, or the server is down. They all look the
+same
+T}
+.TE
+.SH SECURITY NOTES
+.IP \(bu 2
+On FreeBSD the client enters capability mode before it reads the first
+datagram. \fBOn Linux there is no such sandbox\fR: run it as a user of its own.
+.IP \(bu 2
+No key, code or secret is in the arguments or in an output. \fBkaridns\-ctrl\fR
+sees to it that it leaves no core file.
+.IP \(bu 2
+A peer with \fBreload\fR or \fBreconfig\fR makes the server read its own files
+again. It cannot change them.
+.IP \(bu 2
+Revocation is immediate, also for a session that is open. A request that the DNS
+process has accepted before goes on, and \fBkarictl remote revoke\fR names it. A
+revoked key is refused from then on, also with a new code. (The list has room
+for 16,384 keys; when it is full the oldest one is forgotten, with a warning.)
+.SH FILES
+.TP 8
+\fB$HOME/.karidns\-ctrl/\fR
+\fBclient.key\fR, \fBservers/NAME\fR, \fBseq/\fR.
+.TP 8
+\fB/var/db/karidns/ctrl/\fR
+On the server: \fBserver.key\fR, \fBpeers\fR, \fBreplay\fR.
+.TP 8
+\fB/var/run/karidns/ctrl\-admin.sock\fR
+On the server: the socket of \fBkarictl remote\fR.
+.TP 8
+\fB/usr/local/libexec/karidns\-ctrl\-tx\fR
+The program that sends for \fBkaridns\-ctrl serve\fR.
+.SH SEE ALSO
+\fBkaridns(8)\fR, \fBkarictl(8)\fR, \fBkaricheck(8)\fR, kdctl1-spec.md,
+errors.md
+.SH AUTHORS
+Copyright (c) 2026 Noel Minamino. Made with AI Assistance(Gemini, Claude)

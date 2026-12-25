@@ -20,6 +20,7 @@ karictl -v | --version
 karictl -h | --help
 karictl tsig-keygen [keyname]
 karictl [-c karictl_conf] [-s socket_path] [-t seconds] support-report [-o file] [-c karidns_conf] [--names]
+karictl [-c karictl_conf] [-s admin_socket] [-t seconds] remote <command> [arguments...]
 ```
 
 ---
@@ -444,9 +445,39 @@ Commands that take a zone name accept an optional view name as the next argument
   karictl tsig-keygen transfer-key
   ```
 
+### `remote ...`: who may control this server from afar
+
+Manages the peers of the remote control channel ([`karidns-ctrl(8)`](karidns-ctrl.md)). It needs root and no secret: it speaks with `karidns-ctrl` on `admin-socket` (`/var/run/karidns/ctrl-admin.sock`), not with the DNS process. `-s` before the command, or `admin-socket "PATH";` in `karictl.conf`, names another one.
+
+`remote enroll --name NAME [--allow RIGHT,...] [--minutes N] [--expect-fingerprint FPR | --pubkey FILE]`
+: Lets a new peer in. Prints a code for `karidns-ctrl enroll` on the other host, which is good for one use within N minutes (1 to 10, default 10). When that host has used it, its address and the fingerprint of its key are shown, and the question whether to let it in is asked on the terminal: only `y` or `yes` is a yes. `--allow`: `read` (the default), `reload`, `reload-zone`, `reconfig`, `notify`, `retransfer`, `rollback`. With the fingerprint or the public key of the peer given in advance (`karidns-ctrl keygen` shows it) there is no question, and another key is refused. Without a terminal and without a fingerprint the command is refused. A note is shown when `permissions-ceiling` does not allow a right that was given, and when a client has the right code but a key that cannot be enrolled (it was revoked, or belongs to a peer already): it hears nothing and needs a new key ([`karidns-ctrl(8)`](karidns-ctrl.md) "NEW KEY").
+  ```sh
+  karictl remote enroll --name web1 --allow read,reload-zone
+  ```
+
+`remote approve NAME FPR`, `remote cancel`
+: Decides about an enrollment whose terminal was lost: the fingerprint has to be typed in full. `cancel` closes the window.
+
+`remote peers`
+: The peers: rights, the fingerprint of the key, the last connection, open sessions, and during a rotation of the server key whether the peer has confirmed the new one. `out until` is shown when a peer cannot connect at the moment although its key is right: a clock was far ahead when it connected and has been set back, or its replay record was damaged and is being recovered (250 s after the start). It gets in again by itself at that time; `remote remove` is the way to have it earlier.
+
+`remote show`
+: The state of the channel: name and fingerprint of the server, what is in force of `remote-control`, and the counters. `drop-*` say why datagrams were dropped: a port that is open to everybody drops many, and nothing has to be done. `governor-pauses` counts how often a flood has stopped the reading ([`karidns-ctrl(8)`](karidns-ctrl.md), "A flood of the port").
+
+`remote revoke NAME`
+: The peer is out at once, also with an open session, and its key is refused from then on, also with a new code. If the answer is that this could not be stored, correct the state directory and repeat the command **before the next restart**: until then only the running process knows it. **When somebody else may have the key of a peer, always do this and never a rotation**: whoever has the key could rotate it first. Commands that the DNS process had accepted before are named; they go on.
+
+`remote remove NAME`
+: The peer is out at once, as with `revoke`, but its key is not put on the list of revoked keys. For a host that is given up, and for a peer that is `out until` a time far ahead because the clocks of both hosts were wrong: remove it, remove `servers/NAME` from the state directory of the client, and enroll it again; it keeps its key. Until it is enrolled again nobody gets in with that key. **When somebody else may have the key, `revoke` is the right command**: only then is the key refused for good, also when somebody enrolls it again by mistake. What is said above about an answer that this could not be stored holds here too; repeat `remove`, not `revoke`.
+
+`remote rotate --server-key [--drop-pending]`, `remote rotate --server-key --finish [--force]`
+: A new key for this server, in two steps. After the first one both keys work, and each peer gets the new one with its next connection; `remote peers` shows who has it. `--finish` deletes the old key. It is refused while a peer has not confirmed the new one, unless `--force`: such a peer has to be enrolled again. `--drop-pending`: also when a peer is changing its own key at this moment; it goes on with its old one.
+
+The exit status of `remote`: 0 done, 1 not done, 2 a usage error or no connection.
+
 ### `support-report [-o file] [-c karidns_conf] [--names]`
 
-Writes one text file for a bug report: the versions and the system, the replies of `status`, `stats --limit 20`, `ipcstats`, `tlsstats`, `store -k`, `dbstatus` and `plugins`, the configuration, and the names of the crash records. **Nothing is sent anywhere**: it is a local file, and what happens to it is your decision. Read it before you give it to anyone.
+Writes one text file for a bug report: the versions and the system, the replies of `status`, `stats --limit 20`, `ipcstats`, `tlsstats`, `store -k`, `dbstatus` and `plugins`, that of `remote show` without names and fingerprints (as root, with `remote-control`), the configuration, and the names of the crash records. **Nothing is sent anywhere**: it is a local file, and what happens to it is your decision. Read it before you give it to anyone.
 
 ```sh
 karictl support-report
@@ -517,6 +548,9 @@ The file is not parsed as a full configuration file: `karictl` takes the quoted 
 
 `/var/run/karidns/control.sock`
 : Default UNIX domain socket endpoint monitored by the `karidns` daemon.
+
+`/var/run/karidns/ctrl-admin.sock`
+: The socket of `karictl remote`.
 
 `karidns-support-report-YYYYmmdd-HHMMSS.txt`
 : What `support-report` writes in the current directory (mode 0600).

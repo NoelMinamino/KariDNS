@@ -1,0 +1,9 @@
+enroll name=web1 allow=read,reload-zone minutes=5
+enroll name=b allow=read
+x
+x
+x
+x
+x
+x
+REJECT

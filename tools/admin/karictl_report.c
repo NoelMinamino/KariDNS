@@ -28,16 +28,16 @@
  * words that are written as they are.  A new option belongs here (src/SIBLINGS [config-vocabulary]); tests/run_karictl_support_report_test.sh
  * compares the list with the parser. */
 static const char k_vocab[] =
-    "__default__ _default _karidns-xfr a aaaa acache-cleaning-interval acache-enable acl acl-ceiling acl-ceiling-match additional-from-auth aes afsdb "
-    "alert alerts algorithm alias alias-max-refresh-time alias-resolver all all-per-second allow allow-commands allow-group allow-new-zones "
+    "__default__ _default _karidns-xfr a aaaa acache-cleaning-interval acache-enable acl acl-ceiling acl-ceiling-match additional-from-auth admin-socket aes afsdb "
+    "alert alerts algorithm alias alias-max-refresh-time alias-resolver all all-per-second allow allow-commands allow-from allow-group allow-new-zones "
     "allow-notify allow-program-zones allow-proxy allow-proxy-on allow-query allow-query-cache allow-query-cache-on allow-query-on allow-recursion "
     "allow-recursion-on allow-transfer allow-update allow-update-forwarding allow-v6-synthesis also-notify alt-transfer-source alt-transfer-source-v6 "
     "answer-cookie answer-rrsig-queries any apl attach-cache auth auth-nxdomain auth-query auth-response authpriv auto auto-dnssec auto-reload "
     "automatic-interface-scan avoid-v4-udp-ports avoid-v6-udp-ports axfr backend bind bind-address bindkeys-file blackhole bogus buffered "
-    "bulk-threshold ca-file caa cache cache-file cap_enter catalog-zone catalog-zones category cdnskey cds cert cert-file ch channel chaos check-dup-records check-integrity "
+    "bulk-rate-limit bulk-threshold ca-file caa cache cache-file cap_enter catalog-zone catalog-zones category cdnskey cds cert cert-file ch channel chaos check-dup-records check-integrity "
     "check-mx check-mx-cname check-names check-sibling check-spf check-srv-cname check-svcb check-wildcard checkds cipher-suites ciphers cleaning-interval client clients-per-query "
     "cname coalesce config configuration conninfo-file console control-channel controls cookie-algorithm cookie-secret copy coresize crit critical cron "
-    "csync daemon database database-file database-schema datasize date db-reload-timeout dbstatus deallocate-on-exit debug default default-masters "
+    "csync ctrl-path daemon database database-file database-schema datasize date db-reload-timeout dbstatus deallocate-on-exit debug default default-masters "
     "default-primaries default-ttl default_debug default_stderr default_syslog delegation-only deny deny-answer-addresses deny-answer-aliases dhparam-file dialup "
     "directory disable-algorithms disable-auto-tc-flag disable-ds-digests disable-empty-zone dispatch dlz dname dns64 dns64-contact dns64-server dnskey "
     "dnskey-sig-validity dnsrps-enable dnsrps-library dnsrps-options dnssec dnssec-accept-expired dnssec-dnskey-kskonly dnssec-enable "
@@ -67,12 +67,12 @@ static const char k_vocab[] =
     "nocookie-udp-size nodata-per-second none nosit-udp-size not-ready-answer notice notify notify-defer notify-delay notify-rate notify-retr notify-retries "
     "notify-retry-backoff notify-retry-interval notify-source notify-source-v6 notify-tcp-timeout notify-to-soa notrace ns nsec nsec3 nsec3-test-zone "
     "nsec3param nsid nta-lifetime nta-recheck null nxdomain-redirect nxdomains-per-second observatory obspage off on one-answer only openpgpkey "
-    "operator opt options owner padding parental-agents parental-source parental-source-v6 park-max park-timeout pid-file pin plugin plugins poll-interval "
+    "operator opt options owner padding parental-agents parental-source parental-source-v6 park-max park-timeout permissions-ceiling pid-file pin plugin plugins poll-interval "
     "port postgresql prefer-server-ciphers preferred-glue prefetch primaries primary primary-only primary-settings print-category print-severity print-time program "
     "program-args program-max-failures program-max-waiting program-reload-line program-timeout program-user program-zone-mode protocols provide-ixfr proxy ptr "
     "qname-minimization qps-above qps-scale queries query query-errors query-log-buffer-size query-log-max-qps query-source query-source-v6 querylog "
-    "queryport-pool-ports queryport-pool-updateinterval queue-size queue_size random-device rate-limit raw rb read-only reconfig recursing-file "
-    "recursion recursive-clients redirect referrals-per-second reload reload-failures-above reload-zone remote-hostname remote-servers request-expire request-ixfr "
+    "queryport-pool-ports queryport-pool-updateinterval queue-size queue_size random-device rate-limit raw rb read read-only reconfig recursing-file "
+    "recursion recursive-clients redirect referrals-per-second reload reload-failures-above reload-zone remote-control remote-hostname remote-servers request-expire request-ixfr "
     "request-nsid request-sit require-connect require-cookie require-server-cookie reserved-sockets resolver resolver-nonbackoff-tries "
     "resolver-query-timeout resolver-retry-interval resolver-use-dns64 response response-cache-size response-padding response-policy responselog responses "
     "responses-per-second restart-on-crash retransfer reuseport rfc10029-mqtype rfc2308-type1 rollback rollback-window root root-delegation-only "
@@ -81,14 +81,14 @@ static const char k_vocab[] =
     "server-addresses server-id server-names servfail servfail-ratio-above servfail-ttl session-keyalg session-keyfile session-keyname session-tickets severity sha1 "
     "sig sig-signing-nodes sig-signing-signatures sig-signing-type sig-validity-interval sig0checks-quota sig0checks-quota-exempt sig0key-checks-limit sig0message-checks-limit signer-wait siphash24 "
     "sit-secret size slave slip smimea soa socket socket-path sortlist source source-v6 spf spill spsc sqlite3 srv sshfp sslkeylog stacksize "
-    "stale-answer-client-timeout stale-answer-enable stale-answer-ttl stale-cache-enable stale-refresh-time startup-notify-rate static-stub "
+    "stale-answer-client-timeout stale-answer-enable stale-answer-ttl stale-cache-enable stale-refresh-time startup-notify-rate state-dir static-stub "
     "statistics-channels statistics-file stats status stderr stop store store-align store-hot-list store-max-zones store-mode store-scrub "
     "store-scrub-interval store-segment-size store-table-memory store-threads storeop stub subdomain suffix support-ixfr suppress-initial-notify svcb "
     "synth-from-dnssec syslog tag tcp-advertised-timeout tcp-clients tcp-connection-reuse tcp-idle-timeout tcp-initial-timeout tcp-keepalive "
     "tcp-keepalive-timeout tcp-listen-queue tcp-mss tcp-only tcp-receive-buffer tcp-reuse-timeout tcp-self tcp-send-buffer tcp-window text timestamp tinydns tkey "
     "tkey-dhkey tkey-domain tkey-gssapi-credential tkey-gssapi-keytab tls tls-clients tls-idle-timeout tls-port tls-proxy-path tlsa tlsstats tlsv1.2 tlsv1.3 topology trace transfer-acl-match transfer-failures-above "
     "transfer-fetch-timeout transfer-format transfer-message-size transfer-source transfer-source-v6 transfers transfers-in transfers-out "
-    "transfers-per-ns transport treat-cr-as-space true trust-anchor-telemetry trust-anchors trusted-keys try-tcp-refresh tsig tsig-key txt type "
+    "transfers-per-ns transport treat-cr-as-space true trust-anchor-telemetry trust-anchors trusted-keys try-tcp-refresh tsig tsig-key tx-path tx-user txt type "
     "udp-bufsize udp-receive udp-receive-buffer udp-recvbuf-size udp-send-buffer udp-sndbuf-size unix unixtime unlimited unmatched update "
     "update-acl-match update-check-ksk update-policy update-quota update-security uri use-alt-transfer-source use-id-pool use-ixfr use-queryport-pool "
     "use-v4-udp-ports use-v6-udp-ports user uucp v6-bias validate-except version version.bind versions view warm-before-serve warn warning wheel window "
@@ -103,7 +103,7 @@ static const char k_vocab[] =
 /* directory and file names that say nothing about who runs the server */
 static const char k_paths[] =
     "usr local etc var run db log logs lib libexec share bin sbin home root tmp opt srv mnt dev null data state store zones zone master slave primary secondary "
-    "keys ssl certs private public conf conf.d karidns karictl named namedb bind dbloader karidns-dbloader karidns-tls tls karidns-zone karidns-signer karidns-webadmin control dnstap "
+    "keys ssl certs private public conf conf.d karidns karictl named namedb bind dbloader karidns-dbloader karidns-tls tls karidns-ctrl karidns-ctrl-tx ctrl ctrl-admin empty karidns-zone karidns-signer karidns-webadmin control dnstap "
     "queries query responses notify xfer general default security example sample hot hot-list include includes acl acls views rndc plugins plugin ";
 /* endings of file names that are kept (a pseudonym takes the part before them) */
 static const char k_exts[] =

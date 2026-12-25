@@ -84,6 +84,7 @@
 #include "dns_tls_msg.h"
 #ifndef KARIDNS_UNIT_TEST
 #include "dns_tls_sup.h"
+#include "dns_ctrl_sup.h"
 #endif
 #include "dns_db_ingest.h"
 #include "dns_db_store.h"
@@ -8138,6 +8139,11 @@ int main(int argc, char **argv) {
     tls_sup_setup(&tls_sup);
     (void)child_sup_register(&tls_sup.g);
   }
+  static ctrl_sup_t ctrl_sup;              /* 0.8 B1: the remote control channel */
+  if (g_config_db.config_a.remote.present) {
+    ctrl_sup_setup(&ctrl_sup);
+    (void)child_sup_register(&ctrl_sup.g);
+  }
   {
     char sup_err[PATH_MAX + 400];
     const child_env_t sup_env = { &g_config_db.config_a, g_config_path, &g_run_identity, dbsup.enabled ? &dbsup.id : NULL, restarted };
@@ -8582,6 +8588,7 @@ int main(int argc, char **argv) {
   /* 0.8 A2: the identities the server and the loader were resolved to at this start; the manager checks every plugin's user against them, never against a later reading of
    * the file (user / group / loader-user / loader-group take a restart) */
   plug_sup_set_identities(&g_plug_sup, g_run_identity.has_user, g_run_identity.uid, g_run_identity.gid, dbsup.enabled, dbsup.id.uid, dbsup.id.gid);
+  if (ctrl_sup.g.enabled) plug_sup_set_ctrl(&g_plug_sup, ctrl_sup.who);      /* (and those of the remote control channel: the end of a plugin kills every process of its user) */
   {
     char plug_err[256];
     if (!plug_sup_open_pair(&g_plug_sup, plug_err, sizeof(plug_err))) {
