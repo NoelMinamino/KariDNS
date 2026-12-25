@@ -169,6 +169,45 @@ run kg2 "$SZ" keygen -K kgd -S $stem -i 5d example.com
 stem2=$(cat kg2)
 expect "keygen -S: a successor key" 0 kg2 '^Kexample\.com\.\+013\+[0-9]{5}$'
 grep -q "^Successor: $(echo $stem2 | sed 's/.*+0*//')\$" kgd/$stem.private && grep -q "^Predecessor: $(echo $stem | sed 's/.*+0*//')\$" kgd/$stem2.private && pass "keygen -S: the key before names the successor and the other way round" || fail "keygen -S: Predecessor / Successor of $stem and $stem2" kgd/$stem.private kgd/$stem2.private
+# the private file of the key before is replaced whole or not at all: it is the only copy of a key in use.  A file that may not grow over 512 octets takes the new key, not that file
+mkdir kgp; ps=$("$SZ" keygen -a 15 -K kgp -A now -I +60d -D +90d example.com 2>/dev/null)
+perl -e 'print "Note: ", "x" x 3000, "\n"' >> kgp/$ps.private; chmod 640 kgp/$ps.private; cp kgp/$ps.private kgp.before
+(trap '' XFSZ; ulimit -f 1; "$SZ" keygen -K kgp -S $ps example.com > kg6 2>&1); echo $? > kg6.rc
+expect "keygen -S: the key before cannot be written" 1 kg6 "failed to update predecessor Kexample"
+cmp -s kgp.before kgp/$ps.private && pass "keygen -S: its private file is as it was" || fail "keygen -S: the private file of the key before is damaged ($(wc -c < kgp/$ps.private | tr -d ' ') of $(wc -c < kgp.before | tr -d ' ') octets)"
+[ "$(ls kgp | wc -l | tr -d ' ')" = 2 ] && pass "keygen -S: the new key is taken away again" || fail "keygen -S: a key that the key before does not name is left: $(ls kgp | tr '\n' ' ')"
+# a .private whose .key cannot be written goes too (the zone name makes the .key file longer than 512 octets), and a zone name so long that no suffix fits behind the name of the file
+long=$(perl -e 'print join(".", ("a" x 63) x 3, "b" x 37)'); mkdir kgl
+(trap '' XFSZ; ulimit -f 1; "$SZ" keygen -a 15 -K kgl $long > kg8 2>&1); echo $? > kg8.rc
+[ "$(cat kg8.rc)" = 1 ] && [ -z "$(ls kgl)" ] && pass "keygen: no .private is left when the .key file cannot be written" || fail "keygen: status $(cat kg8.rc), left: $(ls kgl)"
+pl=$("$SZ" keygen -a 15 -K kgl -A now -I +60d -D +90d $long 2>/dev/null)
+run kg9 "$SZ" keygen -K kgl -S $pl; expect "keygen -S: a zone name of 229 octets" 0 kg9 '^Ka'
+[ "$(ls -A kgl | wc -l | tr -d ' ')" = 4 ] && grep -q '^Successor: ' kgl/$pl.private && pass "keygen -S: the key before with a long name is updated" || fail "keygen -S: $(ls -A kgl)"
+# the key before is another user's, and the group may write it: the file goes to the user who runs keygen (as BIND does), the group and the mode stay
+if [ "$(id -u)" = 0 ] && id nobody >/dev/null 2>&1; then
+    kgo=$(mktemp -d /tmp/kz_owner.XXXXXX); po=$("$SZ" keygen -a 15 -K $kgo -A now -I +60d -D +90d example.com 2>/dev/null); chown nobody $kgo; chgrp $(id -gn nobody) $kgo/*; chmod 660 $kgo/$po.private
+    if su -m nobody -c "test -x '$SZ' && cd $kgo" 2>/dev/null; then
+        su -m nobody -c "cd $kgo && '$SZ' keygen -K . -S $po" > kg10 2>&1; echo $? > kg10.rc; expect "keygen -S: the key before is another user's" 0 kg10 "it is now that of the user who runs"
+        ls -l $kgo/$po.private | grep -q "^-rw-rw----.* nobody " && grep -q '^Successor: ' $kgo/$po.private && pass "keygen -S: the group and the mode stay" || fail "keygen -S: $(ls -l $kgo)"
+    else echo "  SKIP: the user nobody cannot run $SZ"; fi
+    rm -rf $kgo
+fi
+# a private key of mode 0400 is one's own all the same: the file is replaced, the mode stays.  Another user's file that may only be read is left alone, and no new key is left
+p4=$("$SZ" keygen -a 15 -K kgl -A now -I +60d -D +90d example.com 2>/dev/null); chmod 400 kgl/$p4.private
+run kg11 "$SZ" keygen -K kgl -S $p4; expect "keygen -S: the key before has mode 0400" 0 kg11 '^Kexample'
+[ "$(ls -l kgl/$p4.private | cut -c1-10)" = -r-------- ] && grep -q '^Successor: ' kgl/$p4.private && pass "keygen -S: it is updated and keeps mode 0400" || fail "keygen -S: $(ls -l kgl/$p4.private)"
+if [ "$(id -u)" = 0 ] && id nobody >/dev/null 2>&1; then
+    kgo=$(mktemp -d /tmp/kz_owner.XXXXXX); po=$("$SZ" keygen -a 15 -K $kgo -A now -I +60d -D +90d example.com 2>/dev/null); chown nobody $kgo; chmod 644 $kgo/$po.private; cp $kgo/$po.private kgo.before
+    if su -m nobody -c "test -x '$SZ' && cd $kgo" 2>/dev/null; then
+        su -m nobody -c "cd $kgo && '$SZ' keygen -K . -S $po" > kg12 2>&1; echo $? > kg12.rc; expect "keygen -S: the key before is another user's and may not be written" 1 kg12 "failed to update predecessor"
+        cmp -s kgo.before $kgo/$po.private && [ "$(ls -A $kgo | wc -l | tr -d ' ')" = 2 ] && pass "keygen -S: it is as it was, and no new key is left" || fail "keygen -S: $(ls -lA $kgo)"
+    fi
+    rm -rf $kgo
+fi
+ln -s $ps.private kgp/link.private; cp kgp/$ps.key kgp/link.key
+run kg7 "$SZ" keygen -K kgp -S link example.com; expect "keygen -S: the key before named by a symbolic link" 0 kg7 '^Kexample\.com\.\+015\+'
+[ -h kgp/link.private ] && grep -q '^Successor: ' kgp/$ps.private && [ "$(ls -l kgp/$ps.private | cut -c1-10)" = -rw-r----- ] && pass "keygen -S: the file is replaced, its mode and the link stay" || fail "keygen -S: $(ls -l kgp)"
+[ -z "$(ls kgp | grep -v -e '\.key$' -e '\.private$')" ] && pass "keygen -S: no temporary file is left" || fail "keygen -S: $(ls kgp)"
 run kg3 "$SZ" keygen -K kgd -S $stem -i 90d example.com; expect "keygen -S: the prepublication is longer than the key lives" 1 kg3 'becomes inactive|has a successor already'
 run kg5 "$SZ" keygen -K kgd -S nokey example.com; expect "keygen -S of a key that is not there" 1 kg5 'Invalid keyfile nokey'
 run kg4 "$SZ" keygen -a 13 -S $stem -K kgd example.com; expect "keygen -S with -a" 1 kg4 '-S and -a cannot be used together'
@@ -254,6 +293,8 @@ run ds6 "$SZ" dsfromkey -s -f x example.com; expect "dsfromkey: -s and -f togeth
 run ds7 "$SZ" dsfromkey; expect "dsfromkey: nothing" 1 ds7 'usage: karidns-signzone'
 run ds8 "$SZ" dsfromkey kd/$ksk kd/$zsk; expect "dsfromkey: two key files" 1 ds8 'extraneous arguments'
 if command -v dnssec-dsfromkey >/dev/null 2>&1; then
+    dnssec-dsfromkey -K kd $ksk > bd.out 2>/dev/null; brc=$?; "$SZ" dsfromkey -K kd $ksk > od.out 2>/dev/null; orc=$?
+    [ $brc = 1 ] && [ $orc = 1 ] && pass "dsfromkey -K DIR KEY: -K is for -s only, as BIND" || fail "dsfromkey -K DIR KEY: BIND exits $brc, we exit $orc"
     for args in "kd/$zsk" "-C -T 300 kd/$ksk.key" "-a SHA-384 -a SHA-256 kd/$ksk" "-w -a SHA-384 kd/$ksk"; do
         dnssec-dsfromkey $args 2>/dev/null > bd.out; "$SZ" dsfromkey $args > od.out 2>/dev/null
         [ "$(sed 's/  */ /g' bd.out)" = "$(sed 's/  */ /g' od.out)" ] && pass "dsfromkey $args equals BIND" || { fail "dsfromkey $args differs from BIND"; cat bd.out od.out; }
@@ -762,12 +803,32 @@ if command -v dnssec-dsfromkey >/dev/null 2>&1; then
     cmp -s b2 o2 && pass "dsfromkey -A equals dnssec-dsfromkey -A -f" || { fail "dsfromkey -A differs from BIND"; cat b2 o2; }
 fi
 
+# what is written to standard output is there, or the status is 1: a file that may not grow (as a full file system), with an output shorter and longer than the buffers
+{ printf '$TTL 300\n@ IN SOA ns1 hm 1 7200 3600 1209600 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\n'; t kd/$ksk.key; } > wsmall.zone
+{ cat wsmall.zone; perl -e 'print "h$_ IN A 192.0.2.3\n" for 1..1500'; } > wlarge.zone
+for w in "sign -z -q -o example.com -f - wsmall.zone kd/$ksk" "sign -z -q -o example.com -f - wlarge.zone kd/$ksk" "sign --help" "--help"; do
+    "$SZ" $w > w.whole 2>/dev/null; wrc=$?
+    (trap '' XFSZ; ulimit -f 1; "$SZ" $w > w.cut 2>w.err); rc=$?
+    if [ $wrc = 0 ] && [ $rc = 1 ] && grep -q 'standard output: write error' w.err; then pass "standard output that cannot be written, status 1 ($(wc -c < w.whole | tr -d ' ') octets: ${w%% -z*})"
+    else fail "standard output cut at $(wc -c < w.cut | tr -d ' ') of $(wc -c < w.whole | tr -d ' ') octets: status $rc ($w)"; fi
+done
+
 # JSON stays valid UTF-8 (RFC 8259 8.1): a byte that is none is U+FFFD, a name in UTF-8 stays as it is
 z=$(printf 'caf\351.test'); u=$(printf 'caf\303\251.test')
 run j1 "$SZ" keygen -a 13 --json --dir kd "$z"
-[ "$(cat j1.rc)" = 0 ] && grep -q "\"stem\":\"Kcaf$(printf '\357\277\275').test.+013+" j1 && pass "json: a byte that is no UTF-8 is U+FFFD" || fail "json: $(cat j1)"
+[ "$(cat j1.rc)" = 0 ] && grep -q '"stem":"Kcaf%E9\.test\.+013+' j1 && pass "keygen: the name of a key file as BIND writes it (caf%E9.test.)" || fail "json: $(cat j1)"
 run j3 "$SZ" keygen -a 13 --json --dir kd "$u"
-[ "$(cat j3.rc)" = 0 ] && grep -q "\"stem\":\"K$u.+013+" j3 && pass "json: UTF-8 stays" || fail "json: $(cat j3)"
+[ "$(cat j3.rc)" = 0 ] && grep -q '"stem":"Kcaf%C3%A9\.test\.+013+' j3 && pass "keygen: the name of a key file as BIND writes it (caf%C3%A9.test.)" || fail "json: $(cat j3)"
+s1=$(sed 's/.*"stem":"\([^"]*\)".*/\1/' j1); s3=$(sed 's/.*"stem":"\([^"]*\)".*/\1/' j3)
+cp "kd/$s1.private" "kd/K$z.${s1#Kcaf%E9.test.}.private"; cp "kd/$s3.private" "kd/K$u.${s3#Kcaf%C3%A9.test.}.private"
+run j4 "$SZ" key import --json "kd/K$z.${s1#Kcaf%E9.test.}.private" "kd/$s1.key"
+[ "$(cat j4.rc)" = 0 ] && grep -q "\"zone\":\"caf$(printf '\357\277\275').test.\"" j4 && pass "json: a byte that is no UTF-8 is U+FFFD" || fail "json: $(cat j4)"
+run j5 "$SZ" key import --json "kd/K$u.${s3#Kcaf%C3%A9.test.}.private" "kd/$s3.key"
+[ "$(cat j5.rc)" = 0 ] && grep -q "\"zone\":\"$u.\"" j5 && pass "json: UTF-8 stays" || fail "json: $(cat j5)"
+run j6 "$SZ" keygen -a 13 --dir kd 'X+y\.z.Test'; s6=$(head -1 j6)
+run j7 "$SZ" key import --json "kd/$s6.private" "kd/$s6.key"
+case $s6 in Kx%2By%2Ez.test.+013+*) ;; *) fail "keygen: the key file is $s6" ;; esac
+grep -q '"zone":"x+y\\\\\.z\.test\."' j7 && pass "key import: the zone of a file name with %XX" || fail "key import: $(cat j7)"
 run j2 "$SZ" --help; expect "--help lists selftest-sandbox" 0 j2 'selftest-sandbox' 'dsfromkey \[-2\|-a ALG\]'
 
 echo "[TEST] the sandbox"
