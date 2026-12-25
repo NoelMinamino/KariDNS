@@ -1,4 +1,4 @@
-.TH KARIDNS\-SIGNZONE 8 "2026-12-25" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-SIGNZONE 8 "2026-12-26" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-signzone.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-signzone \- makes DNSSEC keys, signs a zone (RRSIG, NSEC or NSEC3,
@@ -211,11 +211,17 @@ Every buffer that held key text is wiped (\fBOPENSSL_cleanse()\fR), a message
 never contains key material, and the process takes no core file.
 .PP
 The \fB.key\fR file of a key of the zone is read as BIND reads it (comments,
-parentheses). A private key file without its \fB.key\fR file is not
-used. \fB<zone>\fR in the file name is the zone name as BIND writes it there,
-however \fB\-o\fR spells it: in lower case, and every character that is no
-letter, digit, \fB\-\fR or \fB_\fR as \fB%XX\fR (\fBx+y.example\fR:
-\fBKx%2By.example.+013+12345.key\fR).
+parentheses). A \fB.key\fR file that BIND refuses is refused everywhere
+(\fBsign\fR, \fBdsfromkey\fR, \fBkeygen \-S\fR, \fBkey import\fR): a record or a
+word before the DNSKEY, a quoted name, a wrong TTL, base64 without its
+padding. In the key directory of \fB\-S\fR such a file, or one of another zone,
+is a warning and the key is not used. A private key file without its \fB.key\fR
+file is not used. \fB<zone>\fR in the file name is the zone name as BIND writes
+it there, however \fB\-o\fR spells it: in lower case, and every character that
+is no letter, digit, \fB\-\fR or \fB_\fR as \fB%XX\fR (\fBx+y.example\fR:
+\fBKx%2By.example.+013+12345.key\fR). The names of the \fBdsset\-\fR and
+\fBkeyset\-\fR files are made so too
+(\fBdsset\-0%2F25.2.0.192.in\-addr.arpa.\fR).
 .PP
 \fBA key that is kept elsewhere\fR (its \fB.private\fR file has an
 \fBExternal:\fR line, as \fBdnssec\-importkey\fR writes it) signs nothing
@@ -317,13 +323,15 @@ format 1.2 without times. \fB\-i\fR is the prepublication interval
 (\fBPublish\fR is \fBActivate\fR minus it). \fB\-S KEY\fR makes the successor of
 a key: it is published 30 days (\fB\-i\fR) before the other becomes inactive and
 active when it does, and the two files name each other (\fBSuccessor\fR,
-\fBPredecessor\fR). \fB\-f KSK\fR sets the SEP flag, \fB\-f REVOKE\fR the REVOKE
-bit. \fB\-L TTL\fR is the TTL of the DNSKEY RR in the \fB.key\fR file. \fB\-M
-MIN:MAX\fR keeps the key tag in the range, as does a collision check against the
-keys of the zone in the directory (a key tag that could collide with the tag of
-a revoked key is made again). Dates are \fBYYYYMMDD[HHMMSS]\fR, \fBnow\fR,
-\fB+offset\fR (\fB30d\fR, \fB1y\fR, \fB2h\fR, \fBmi\fR minutes, \fBmo\fR
-months), \fBnone\fR.
+\fBPredecessor\fR); when the private file of the other key cannot be replaced,
+no new key is left. A private file of another user that may be written becomes
+the file of the user who runs \fBkeygen\fR (with a warning). \fB\-f KSK\fR sets
+the SEP flag, \fB\-f REVOKE\fR the REVOKE bit. \fB\-L TTL\fR is the TTL of the
+DNSKEY RR in the \fB.key\fR file. \fB\-M MIN:MAX\fR keeps the key tag in the
+range, as does a collision check against the keys of the zone in the directory
+(a key tag that could collide with the tag of a revoked key is made
+again). Dates are \fBYYYYMMDD[HHMMSS]\fR, \fBnow\fR, \fB+offset\fR (\fB30d\fR,
+\fB1y\fR, \fB2h\fR, \fBmi\fR minutes, \fBmo\fR months), \fBnone\fR.
 .PP
 Karidns extensions: \fB\-\-stdout\fR writes the key text to standard output
 instead of files (the line \fBkey tag N, algorithm A, flags F\fR goes to
