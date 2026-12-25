@@ -508,6 +508,7 @@ docs/kdctl1-spec.md
 tests/test_ctl_txrec.c
 tests/test_ctl_kcw.c
 tests/test_ctrl_kcw.c
+tests/test_ctrl_bulk.c
 tests/test_ctrl_state.c
 tests/test_ctrl_json.c
 tests/test_ctrl_tx.c

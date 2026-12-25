@@ -100,7 +100,8 @@ typedef struct {
     int (*save_server)(void *arg, const uint8_t *seed, const uint8_t *next);      /* server.key; next NULL: none */
     ctl_replay_write_fn write_replay;
     ctl_exec_fn exec;                                            /* the operations of the server process */
-    void (*bulk)(void *arg, ctl_session_t *s, ctl_now_t now);    /* bulk streams; NULL: every transfer is refused */
+    void (*bulk)(void *arg, ctl_session_t *s, ctl_now_t now);    /* bulk streams, after each packet and at least once a second; NULL: every transfer is refused */
+    void (*session_end)(void *arg, ctl_session_t *s);            /* it is freed next, whatever ends it: every transfer of it has to be freed now.  No call of ctl_resp_*() from here */
     void (*log)(void *arg, int level, const char *text);
     void *arg;
 } ctl_resp_cb_t;

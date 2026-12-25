@@ -335,6 +335,14 @@ static int cb_write_replay(void *arg, size_t off, const uint8_t rec[CTL_REPLAY_R
 #endif
 }
 
+static void cb_bulk(void *arg, ctl_session_t *x, ctl_now_t now) {
+    ctrl_serve_t *const s = arg;
+    const ctl_peer_t *const p = &s->r->peer[x->peer];
+    ctrl_bulk_serve(&s->bulk, x, p->name, p->rights & s->r->ceiling, now);
+}
+
+static void cb_session_end(void *arg, ctl_session_t *x) { ctrl_bulk_session_end(&((ctrl_serve_t *)arg)->bulk, x); }
+
 static void cb_log(void *arg, int level, const char *text) {
     ctrl_serve_t *const s = arg;
     if (strncmp(text, "enrollment: ", 12) == 0) snprintf(s->window_text, sizeof(s->window_text), "%s", text + 12);
@@ -637,7 +645,7 @@ static int peers_load(ctrl_serve_t *s, ctl_now_t now) {
 
 static int state_load(ctrl_serve_t *s) {
     static uint8_t replay[CTL_REPLAY_FILE];
-    static const ctl_resp_cb_t CB = { .send = cb_send, .allowed = cb_allowed, .save_peers = cb_save_peers, .save_server = cb_save_server, .write_replay = cb_write_replay, .exec = cb_exec, .log = cb_log };
+    static const ctl_resp_cb_t CB = { .send = cb_send, .allowed = cb_allowed, .save_peers = cb_save_peers, .save_server = cb_save_server, .write_replay = cb_write_replay, .exec = cb_exec, .session_end = cb_session_end, .log = cb_log };
     char err[PATH_MAX + 200];
     st_key_t k;
     size_t have;
@@ -653,6 +661,8 @@ static int state_load(ctrl_serve_t *s) {
     const ctl_now_t now = serve_now();
     ctl_resp_cb_t cb = CB;
     cb.arg = s;
+    s->bulk.c = s->c;
+    if (s->bulk.ntypes) cb.bulk = cb_bulk;       /* (without one the library refuses every transfer) */
     rc = ctl_resp_new(&s->r, s->c, &cb, s->name, k.seed, k.have_next ? k.next : NULL, CTL_RATE_MIN, step, now);
     OPENSSL_cleanse(&k, sizeof(k));
     if (rc != CTL_OK) {

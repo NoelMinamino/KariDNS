@@ -1224,6 +1224,8 @@ int ctl_resp_new(ctl_resp_t **out, ctl_crypto_t *c, const ctl_resp_cb_t *cb, con
     r->cb = *cb;
     r->granularity = granularity;
     r->ceiling = CTL_R_ALL;
+    r->sess.ended = cb->session_end;
+    r->sess.arg = cb->arg;
     memcpy(r->name, name, strlen(name));
     const uint64_t bkey[2] = { ctl_get64(rnd), ctl_get64(rnd + 8) };
     ctl_budget_init(&r->budget, bkey, now.mono);

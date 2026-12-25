@@ -182,7 +182,7 @@ static void w_log(void *arg, int level, const char *text) {
     snprintf(W.last_log, sizeof(W.last_log), "%s", text);
 }
 
-static const ctl_resp_cb_t W_CB = { .send = w_server_send, .allowed = w_allowed, .save_peers = w_save_peers, .save_server = w_save_server,
+static ctl_resp_cb_t W_CB = { .send = w_server_send, .allowed = w_allowed, .save_peers = w_save_peers, .save_server = w_save_server,
                                     .write_replay = w_write_replay, .exec = w_exec, .log = w_log };
 
 static void w_advance(uint64_t us) {
