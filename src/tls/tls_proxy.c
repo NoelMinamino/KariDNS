@@ -40,7 +40,7 @@
 #define TAIL_SMALL 16384                   /* so much can be on its way without a look: most answers are smaller, and the end of the connection waits for them in any case */
 #define LOOK_MS 5000                       /* how much he has taken is looked at this often */
 #define UNKNOWN INT64_MIN
-#define ALERT_MS 2000                      /* ... and an alert this long: a client whose handshake failed, or that broke the rules of TLS, has no more to come */
+#define SHORT_MS 2000                      /* ... and this long when there is no answer on its way, only a close_notify or an alert: a client that is simply gone does not keep its place for that */
 #define PATIENCE_MS 500                    /* a client that gives up after it has waited this long for its handshake shows that the wait is too long, and not that it changed its mind */
 #define OLDEST_EVERY 4                     /* while the newest is next: of so many handshakes that are begun one is that of the oldest, or a client that has patience would wait for nothing behind those that have none */
 #define STOP_MS 2000                       /* ... and this long at the end of this process, for all of them */
@@ -84,6 +84,7 @@ typedef struct client {                    /* by slot, beside its tls_conn_t */
 struct tls_proxy {
   tls_proxy_cfg_t c;
   int kq;
+  int ask_kq;                              /* for a question that is answered at once: all_taken() */
   bool committed;                          /* the first set of certificates is complete: from then on connections are taken */
   bool openings;                           /* there may be more in the channel */
   SSL_CTX *ctx[TLS_MSG_LISTENERS_MAX];
@@ -270,6 +271,17 @@ static void tail_over(tls_proxy_t *p, client_t *k) {
   k->sent = 0;
 }
 
+/* Has the client's kernel everything that ours was given? */
+static bool all_taken(const tls_proxy_t *p, const client_t *k) {
+  static const struct timespec zero = { 0, 0 };
+  struct kevent ev;
+  EV_SET(&ev, (uintptr_t)k->fd, EVFILT_EMPTY, EV_ADD | EV_ONESHOT, 0, 0, NULL);
+  if (kevent(p->ask_kq, &ev, 1, &ev, 1, &zero) == 1) return !(ev.flags & EV_ERROR);
+  EV_SET(&ev, (uintptr_t)k->fd, EVFILT_EMPTY, EV_DELETE, 0, 0, NULL);
+  (void)kevent(p->ask_kq, &ev, 1, NULL, 0, NULL);
+  return false;
+}
+
 /* Our end of a connection: close_notify (RFC 7858 3.4, RFC 8446 6.1), a FIN, and EVFILT_EMPTY says when the client's kernel has all of it.  false: the kernel cannot do that now */
 static bool say_end(tls_proxy_t *p, client_t *k) {
   ERR_clear_error();
@@ -292,12 +304,13 @@ static void client_close(tls_proxy_t *p, tls_conn_t *c, client_t *k, int64_t now
     if (c->why == TLS_WHY_HANDSHAKE_TIME) shake_failed(p, k, "it was not finished in time");
     k->notify = c->clean;
     const bool owed = c->clean || c->why == TLS_WHY_HANDSHAKE || c->why == TLS_WHY_LOST;      /* (the last two without a reset: an error of TLS, and OpenSSL has sent an alert) */
+    const bool answers = c->clean && !k->lost && !all_taken(p, k);
     if (k->lost || !owed || !say_end(p, k)) {
       client_gone(p, c, k);
       return;
     }
-    k->patient = c->clean && !c->awaited;
-    k->leave_ms = now + (k->patient ? TLS_STALL_MS : c->clean ? TLS_LEAVE_MS : ALERT_MS);
+    k->patient = answers && !c->awaited;
+    k->leave_ms = now + (k->patient ? TLS_STALL_MS : answers ? TLS_LEAVE_MS : SHORT_MS);
     k->look_ms = k->patient ? now : 0;     /* (at the next look at the deadlines: most have taken everything by then) */
     k->room = UNKNOWN;
     p->nleave++;
@@ -850,6 +863,7 @@ void tls_proxy_free(tls_proxy_t *p) {
   }
   for (int l = 0; l < TLS_MSG_LISTENERS_MAX; l++) SSL_CTX_free(p->ctx[l]);
   if (p->kq >= 0) close(p->kq);
+  if (p->ask_kq >= 0) close(p->ask_kq);
   free(p->conn);
   free(p->cl);
   free(p->chunk);
@@ -863,10 +877,11 @@ tls_proxy_t *tls_proxy_new(const tls_proxy_cfg_t *cfg) {
   if (!p) return NULL;
   p->c = *cfg;
   p->kq = kqueue();
+  p->ask_kq = kqueue();
   p->conn = calloc(cfg->max_clients, sizeof(tls_conn_t));
   p->cl = calloc(cfg->max_clients, sizeof(client_t));
   p->chunk = malloc(TLS_POOL_CHUNKS * sizeof(tls_chunk_t));      /* (address space: a page is touched when octets wait there) */
-  bool ok = p->kq >= 0 && p->conn && p->cl && p->chunk;
+  bool ok = p->kq >= 0 && p->ask_kq >= 0 && p->conn && p->cl && p->chunk;
   if (ok) {
     tls_front_init(&p->f, cfg->mem, p->conn, cfg->max_clients, (uint32_t)cfg->nlisten, p->chunk, TLS_POOL_CHUNKS, IDLE_MS, cfg->shm);
     tls_sleeper_init(&p->sleeper, p->kq, cfg->bell_fd, &cfg->mem->t_wait.v, &cfg->shm->late_wakes);
@@ -877,7 +892,7 @@ tls_proxy_t *tls_proxy_new(const tls_proxy_cfg_t *cfg) {
     ok = RAND_bytes((unsigned char *)&p->sources.secret, sizeof(p->sources.secret)) == 1;
     cap_rights_t rk;
     cap_rights_init(&rk, CAP_KQUEUE);
-    ok = ok && limit(p->kq, &rk) && watch(p, (uintptr_t)cfg->cert_fd, EVFILT_READ, EV_ADD, NULL) && watch(p, (uintptr_t)cfg->bell_fd, EVFILT_READ, EV_ADD | EV_CLEAR, NULL) &&
+    ok = ok && limit(p->kq, &rk) && limit(p->ask_kq, &rk) && watch(p, (uintptr_t)cfg->cert_fd, EVFILT_READ, EV_ADD, NULL) && watch(p, (uintptr_t)cfg->bell_fd, EVFILT_READ, EV_ADD | EV_CLEAR, NULL) &&
          watch(p, ID_STOP, EVFILT_USER, EV_ADD | EV_CLEAR, NULL);
   }
   if (ok && cfg->manager > 0) {

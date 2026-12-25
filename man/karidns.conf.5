@@ -1733,9 +1733,11 @@ same rule. Then it has 10 s to close its side too. (After a message that is
 none, 10 s hold for both: no client can make that longer.) It holds its place in
 \fBtls\-clients\fR for as long. (BIND, and plain TCP here, leave the rest to the
 kernel, which has no limit: a client that takes an octet now and then keeps the
-connection for as long as it likes.) 2 s after a handshake that failed or an
-error of TLS. When the server stops, 2 s for all clients together: one that does
-not read makes the stop take that long
+connection for as long as it likes.) 2 s when it has all answers, or none are
+due: a client that is gone without a word loses its place 32 s after the last
+answer, one that is gone with an answer on its way after 60 s. (It could keep
+its place with a query each half a minute.) When the server stops, 2 s for all
+clients together: one that does not read makes the stop take that long
 .TP 8
 \fBedns\-tcp\-keepalive\fR tells
 \fBtls\-idle\-timeout\fR; else \fBtcp\-advertised\-timeout\fR when it is
@@ -1810,20 +1812,24 @@ that is not used is saved up, 100 ms of it.
 Queries on connections that are up never wait for it. A handshake that has begun
 is finished before another one begins. Then clients whose address (IPv6: whose
 /64) has used little lately come before those of an address that has used much,
-so one address cannot keep the others waiting. Of several the oldest is next,
-until clients give up while they wait: from then on, for 10 s, the newest is,
-because with the oldest first each would get its turn when it has gone, and
-nobody would get through. One in four is the oldest all the same, so a client
-that has patience does not stay behind those that have none, unless there are
-many: with \fB5%\fR and an RSA key of 4096 bits the oldest get about 6
-handshakes a second, and when more patient clients than that come, beside a
-crowd of impatient ones, some are not served within their 10 s. A client that
-has gone costs nothing more, and its place is free at once.
+so one address cannot keep the others waiting. An honest client behind the
+address of a crowd shares what that address gets: with 1,000 places full, and at
+\fB25%\fR, it got through about a tenth as often as without the limit with an EC
+key; with an RSA key of 4096 bits it got through at all only with the limit. Of
+several the oldest is next, until clients give up while they wait: from then on,
+for 10 s, the newest is, because with the oldest first each would get its turn
+when it has gone, and nobody would get through. One in four is the oldest all
+the same, so a client that has patience does not stay behind those that have
+none, unless there are many: with \fB5%\fR and an RSA key of 4096 bits the
+oldest get about 6 handshakes a second, and when more patient clients than that
+come, beside a crowd of impatient ones, some are not served within their 10 s. A
+client that has gone costs nothing more, and its place is free at once.
 .IP \(bu 2
 A client waits as long as the time for the handshake allows (10 s, see above),
 and holds one of \fBtls\-clients\fR meanwhile. When a flood holds all of them,
 new clients are closed at once, honest ones too, and places come free more
-slowly than without the limit: against that only the firewall helps.
+slowly than without the limit: against that only the firewall helps. Those that
+are refused cost CPU time too, and are not in the share.
 .IP \(bu 2
 Connections that never begin TLS cost little and are not in the share: 5,000 of
 them a second took about 0.12 of a CPU.
