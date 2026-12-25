@@ -650,7 +650,7 @@ static int replace_file(const char *path, const char *data, size_t len) {
     struct stat old, sb;
     int fd = -1, e;
     if (!tmp || stat(real, &old) != 0) goto fail;
-    if (access(real, W_OK) != 0) goto fail;                                /* (rename() does not ask for it) */
+    if (old.st_uid != geteuid() && access(real, W_OK) != 0) goto fail;     /* (rename() does not ask for it: another user's file is taken over only when it may be written; one's own may be 0400) */
     strcpy(tmp, real);
     strcpy(strrchr(tmp, '/') + 1, tname);
     if ((fd = mkstemp(tmp)) < 0) goto fail;                                /* (mode 0600) */

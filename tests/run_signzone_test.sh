@@ -192,6 +192,18 @@ if [ "$(id -u)" = 0 ] && id nobody >/dev/null 2>&1; then
     else echo "  SKIP: the user nobody cannot run $SZ"; fi
     rm -rf $kgo
 fi
+# a private key of mode 0400 is one's own all the same: the file is replaced, the mode stays.  Another user's file that may only be read is left alone, and no new key is left
+p4=$("$SZ" keygen -a 15 -K kgl -A now -I +60d -D +90d example.com 2>/dev/null); chmod 400 kgl/$p4.private
+run kg11 "$SZ" keygen -K kgl -S $p4; expect "keygen -S: the key before has mode 0400" 0 kg11 '^Kexample'
+[ "$(ls -l kgl/$p4.private | cut -c1-10)" = -r-------- ] && grep -q '^Successor: ' kgl/$p4.private && pass "keygen -S: it is updated and keeps mode 0400" || fail "keygen -S: $(ls -l kgl/$p4.private)"
+if [ "$(id -u)" = 0 ] && id nobody >/dev/null 2>&1; then
+    kgo=$(mktemp -d /tmp/kz_owner.XXXXXX); po=$("$SZ" keygen -a 15 -K $kgo -A now -I +60d -D +90d example.com 2>/dev/null); chown nobody $kgo; chmod 644 $kgo/$po.private; cp $kgo/$po.private kgo.before
+    if su -m nobody -c "test -x '$SZ' && cd $kgo" 2>/dev/null; then
+        su -m nobody -c "cd $kgo && '$SZ' keygen -K . -S $po" > kg12 2>&1; echo $? > kg12.rc; expect "keygen -S: the key before is another user's and may not be written" 1 kg12 "failed to update predecessor"
+        cmp -s kgo.before $kgo/$po.private && [ "$(ls -A $kgo | wc -l | tr -d ' ')" = 2 ] && pass "keygen -S: it is as it was, and no new key is left" || fail "keygen -S: $(ls -lA $kgo)"
+    fi
+    rm -rf $kgo
+fi
 ln -s $ps.private kgp/link.private; cp kgp/$ps.key kgp/link.key
 run kg7 "$SZ" keygen -K kgp -S link example.com; expect "keygen -S: the key before named by a symbolic link" 0 kg7 '^Kexample\.com\.\+015\+'
 [ -h kgp/link.private ] && grep -q '^Successor: ' kgp/$ps.private && [ "$(ls -l kgp/$ps.private | cut -c1-10)" = -rw-r----- ] && pass "keygen -S: the file is replaced, its mode and the link stay" || fail "keygen -S: $(ls -l kgp)"
