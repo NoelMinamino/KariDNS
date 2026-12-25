@@ -132,6 +132,8 @@ void tls_x_limits(tls_xout_t *x, int64_t idle_ms, int64_t until, int64_t now) {
 
 static bool given_back(const tls_xout_t *x) { return rel_is(atomic_load_explicit(&x->m->rel.v, memory_order_acquire), x->use); }
 
+static const char k_left[] = "the client has closed the connection, or took nothing at the end";      /* (karidns-tls does not say which) */
+
 static int over(tls_xout_t *x, const char *why) {
   x->why = why;
   return -1;
@@ -156,7 +158,7 @@ static int bad_position(tls_xout_t *x) {
 
 int tls_x_space(tls_xout_t *x, size_t len, int64_t now) {
   if (len < 12 || len > TLS_FRAME_MAX) return over(x, "a message that is none");
-  if (given_back(x)) return over(x, "the client has closed the connection");
+  if (given_back(x)) return over(x, k_left);
   const int64_t room = tls_ring_room(&x->r);
   if (room < 0) return bad_position(x);
   x->need = tls_frame_size((uint32_t)len);
@@ -187,7 +189,7 @@ int tls_x_released(tls_xout_t *x, int64_t now) {
   if (rel_is(rel, x->use)) {
     /* (karidns-tls gives a channel back in the middle when the client has gone) */
     if (!(rel & TLS_X_CUT) && atomic_load_explicit(&x->m->head.v, memory_order_relaxed) == x->r.pos) return 1;
-    return over(x, "the client has closed the connection");
+    return over(x, k_left);
   }
   if (tls_ring_room(&x->r) < 0) return bad_position(x);
   return limits(x, false, now);

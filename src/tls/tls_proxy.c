@@ -556,7 +556,9 @@ static void followed(tls_proxy_t *p, tls_conn_t *c, client_t *k, const struct ke
   if (c->nx == 0 || (ev->flags & EV_EOF)) return;
   k->follow_room = ev->data;
   const int64_t used = buffer_of(k) - ev->data;
+  const uint64_t before = c->taken;
   tls_front_on_way(&p->f, c, used > 0 ? (uint64_t)used : 0, now);
+  if (!k->tail) tls_front_taken(c, 1000 * (int64_t)(c->taken - before) / TAIL_RATE, now);      /* (else looked() counts it) */
 }
 
 /* A connection that has something to do.  Each direction goes on until it cannot, or the rounds are over */

@@ -1945,12 +1945,17 @@ the start says how many (\fBtls.transfers.limited\fR).
 A transfer is over, and the log says \fBAXFR ended\fR, when the system of the
 secondary has the last octet of the zone; if the connection ends before that the
 line is \fBAXFR aborted\fR. (Over plain TCP it is said when the system here has
-it.) Until then \fBmax\-transfer\-idle\-out\fR and
-\fBmax\-transfer\-time\-out\fR hold, and no other time limit of the
-connection. Its place in \fBtransfers\-out\fR is free before that, as soon as
-the last message is on its way.
+it.) Its place in \fBtransfers\-out\fR is free before that, as soon as the last
+message is on its way.
 .IP \(bu 2
-A secondary that takes nothing any more is cut after
+From that message on a secondary has the time of a client that reads its last
+answer, whatever \fBmax\-transfer\-idle\-out\fR says: when it takes nothing for
+30 s (60 s when the kernel here has given everything on) the connection is
+reset, with the other transfers on it; 500 octets a second make good all of the
+time. The same holds for a connection that does not take an error or an "up to
+date".
+.IP \(bu 2
+Before the last message a secondary that takes nothing any more is cut after
 \fBmax\-transfer\-idle\-out\fR. A transfer that is cut ends the connection
 without a \fBclose_notify\fR, so that nobody takes a part of a zone for the
 whole (RFC 5936 \[u00A7]2.3). The other transfers on that connection end with

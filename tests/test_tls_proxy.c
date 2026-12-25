@@ -20,6 +20,7 @@
 #include <string.h>
 #include <sys/event.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -29,6 +30,7 @@
 
 #include "dns_tls_conn.h"
 #include "dns_tls_xfer.h"
+#include "tls_conn.h"
 #include "tls_msg.h"
 #include "tls_proxy.h"
 #include "tls_ring.h"
@@ -1617,7 +1619,7 @@ static void test_transfer_end(void) {
   rig_t *const r = rig_ready();
   _Atomic unsigned *const why = r->closed, *const cut = &r->xended[0], *const whole = &r->xended[1];
 #define NOT_YET(n) (!WAIT_FOR(atomic_load(cut) + atomic_load(whole) != (n), 1300))
-  /* it stands still for longer than any time limit of karidns-tls, also when it has said that it will ask no more: everything arrives, and the end is in order */
+  /* it stands still for less than TLS_X_LAST_MS, also when it has said that it will ask no more: everything arrives, and the end is in order */
   for (unsigned k = 0; k < 2; k++) {
     SSL *const s = tls_dial_small(r);
     const unsigned from = port_of(s);
@@ -1626,7 +1628,7 @@ static void test_transfer_end(void) {
     atomic_store(&r->xsize, k ? 6000 : 12000);
     atomic_store(&r->mode, XFER);
     CHECK(ask(s, 1000, 40) && (k == 0 || SSL_shutdown(s) == 0) && WAIT_FOR(stuck(r, from), 10000));
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 2; i++) {
       atomic_fetch_add(&g_tls_test_later_ms, 25000);
       CHECK(NOT_YET(k));
     }
@@ -1684,6 +1686,50 @@ static void test_transfer_end(void) {
   }
   printf("  200 small transfers: %lld ms\n", (long long)(us_now() - t0) / 1000);
   CHECK(us_now() - t0 < 20000000 && atomic_load(whole) == 4 + 200);
+  /* one that takes nothing for longer than that is cut; one that takes 800 octets a second is not, however long it needs */
+  for (int k = 0; k < 2; k++) {
+    hangup(s);
+    s = tls_dial_small(r);
+    from = port_of(s);
+    atomic_store(&r->xmsgs, 5);
+    atomic_store(&r->xsize, 12000);
+    CHECK(ask(s, 1000, 40) && WAIT_FOR(stuck(r, from), 10000));
+    if (k) {
+      uint8_t some[4000];
+      for (size_t i = 0; i < 5 * 12002; i += sizeof(some)) {
+        atomic_fetch_add(&g_tls_test_later_ms, 5000);
+        usleep(250000);                    /* (two looks at the deadlines) */
+        CHECK(read_all(s, some, 5 * 12002 - i < sizeof(some) ? 5 * 12002 - i : sizeof(some)));
+      }
+      CHECK(channels_free(r, 208) && atomic_load(whole) == 205 && atomic_load(&why[TLS_WHY_STALLED]) == 1);
+    } else {
+      atomic_fetch_add(&g_tls_test_later_ms, TLS_X_LAST_MS);
+      CHECK(channels_free(r, 207) && atomic_load(cut) == 3 && WAIT_FOR(atomic_load(&why[TLS_WHY_STALLED]) == 1, 5000));
+    }
+  }
+  /* never too early: when the thread is told, the client's kernel has the last octet.  It takes 500 at a time; the lengths differ, so that what is left in the kernel here at the end does as well */
+  for (unsigned k = 0; k < 6; k++) {
+    hangup(s);
+    s = tls_dial_small(r);
+    from = port_of(s);
+    atomic_store(&r->xmsgs, 1);
+    atomic_store(&r->xsize, 30000 + 700 * k);
+    CHECK(ask(s, 1000, 40) && WAIT_FOR(stuck(r, from), 10000));
+    const int fd = SSL_get_fd(s);
+    long got = 0, had = -1;
+    char b[500];
+    for (int quiet = 0; quiet < 30;) {
+      const bool over = atomic_load(whole) == 206 + k;
+      int here = 0;
+      if (over && had < 0 && ioctl(fd, FIONREAD, &here) == 0) had = got + here;
+      const ssize_t n = recv(fd, b, sizeof(b), MSG_DONTWAIT);
+      quiet = n > 0 ? 0 : quiet + 1;
+      got += n > 0 ? n : 0;
+      usleep(n > 0 ? 3000 : 10000);
+    }
+    if (had != got) printf("  %u: told when it had %ld of %ld octets\n", k, had, got);
+    CHECK(had == got && got > 30000);
+  }
   /* karidns-tls ends while the last octets are on their way: they are waited for, as those of an answer are, and the client sees an end in order */
   SSL *const last = tls_dial_small(r);
   from = port_of(last);

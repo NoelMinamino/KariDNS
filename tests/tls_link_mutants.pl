@@ -207,7 +207,22 @@ my @m = (
     ['unit', 'a client that goes on reading runs out of time', $X, 'if (room || x->r.seen != x->moved_to || moved', 'if (room || moved'],
     ['unit', 'the own work of the thread counts as the client\'s time', $X, 'if (room || x->r.seen != x->moved_to || moved', 'if (x->r.seen != x->moved_to || moved'],
     ['unit', 'a thread that is told to stop goes on', $X, "  if (atomic_load_explicit(&x->stop, memory_order_acquire)) return over", '  if (0) return over'],
-    ['unit', 'a thread writes on for a client that has gone', $X, "  if (given_back(x)) return over(x, \"the client has closed the connection\");", ''],
+    ['unit', 'a thread writes on for a client that has gone', $X, "  if (given_back(x)) return over(x, k_left);", ''],
+    ['unit', 'last: a transfer that has said everything has no time limit here', $F, '(kind == TLS_X_COMPLETE || kind == TLS_X_ANSWER)', '(kind == TLS_X_ANSWER)'],
+    ['unit', 'last: ... nor has a single answer', $F, '(kind == TLS_X_COMPLETE || kind == TLS_X_ANSWER)', '(kind == TLS_X_COMPLETE)'],
+    ['unit', 'last: every transfer has one', $F, '      if (!x_said_all(f, c)) {', '      if (false) {'],
+    ['unit', 'last: the mark of another use counts', $F, 'if (end >> 40 == f->x[i].use && (kind', 'if ((kind'],
+    ['unit', 'last: a transfer of somebody else counts', $F, '|| f->x[i].slot != c->slot) continue;
+    const uint64_t end', ') continue;
+    const uint64_t end'],
+    ['unit', 'last: the time before it counts', $F, '(c->progress > c->last_from ? c->progress : c->last_from)', 'c->progress'],
+    ['unit', 'last: what the client takes does not count', $F, '(c->progress > c->last_from ? c->progress : c->last_from)', 'c->last_from'],
+    ['unit', 'last: the time does not begin again', $F, '        c->last_from = -1;
+        continue;', '        continue;'],
+    ['unit', 'last: 60 s while there is more to send', $F, 'c->out.octets > 0 ? TLS_STALL_MS : TLS_X_LAST_MS', 'TLS_X_LAST_MS'],
+    ['unit', 'last: 30 s when the kernel has everything', $F, 'c->out.octets > 0 ? TLS_STALL_MS : TLS_X_LAST_MS', 'TLS_STALL_MS'],
+    ['proxy', 'last: what is taken from the kernel does not count', $P, '  if (!k->tail) tls_front_taken(c,', '  if (false) tls_front_taken(c,'],
+    ['proxy', 'follow: 4 KB on their way are none', $P, 'const int64_t used = buffer_of(k) - ev->data;', 'const int64_t used = buffer_of(k) - ev->data - 4096;'],
     ['unit', 'a thread believes that there is room', $X, '  return room >= (int64_t)x->need;
 }', '  return 1;
 }'],

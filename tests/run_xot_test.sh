@@ -8,7 +8,7 @@
 #   E  clients that ask and leave at once, and one that reads the last octets slowly for longer than karidns-tls may keep a channel: nobody is called broken, and no channel is lost; one that
 #      takes nothing for 45 s with 60 KB to come: it gets all of it, and the log calls the transfer ended only then; one that leaves instead: aborted
 #   F  a client that reads nothing: DNS over TLS and TCP go on, max-transfer-idle-out ends it; more transfers than transfers-out, and more than the 32 channels: SERVFAIL; as many as transfers-out
-#      and each next one asked for as soon as one has its end: none is refused
+#      and each next one asked for as soon as one has its end: none is refused; one connection that takes all channels and reads nothing: cut after half a minute
 #   G  during a transfer: a reload (it goes on, with the old zone), karidns-tls killed, karidns-tls stopped (SIGSTOP), a crash of the server with restart-on-crash, its end.  A transfer that was cut is
 #      seen as cut by its client, without a close_notify
 # The hostile programs are in run_dot_hostile_test.sh.  SKIP (exit 0, with the reason) without FreeBSD or the openssl command; without IO::Socket::SSL the
@@ -83,6 +83,7 @@ zone_file() { # NAME SERIAL RECORDS [MORE]
 zone_file big.test 1 30000            # about 7 MB: more than the buffers on its way
 zone_file mid.test 1 3000
 zone_file tiny.test 1 0
+zone_file fat.test 1 200 "$(awk 'BEGIN { for (i = 0; i < 230; i++) printf "all IN TXT \"%0200d\"\n", i }')"      # (about 50 KB in one answer, and as a zone 100 KB)
 for z in key tcp port none share cert; do zone_file $z.test 1 20; done
 echo "key \"karictl\" { algorithm hmac-sha256; secret \"$SECRET\"; };" > "$W/ctl.conf"
 chmod 600 "$W/ctl.conf"
@@ -109,6 +110,7 @@ view "all" { match-clients { any; };
   zone "big.test" { type master; file "$W/big.test.zone"; allow-transfer { any; }; max-transfer-idle-out 1; };
   zone "mid.test" { type master; file "$W/mid.test.zone"; allow-transfer { any; }; };
   zone "tiny.test" { type master; file "$W/tiny.test.zone"; allow-transfer { any; }; };
+  zone "fat.test" { type master; file "$W/fat.test.zone"; allow-transfer { any; }; };
   zone "key.test" { type master; file "$W/key.test.zone"; allow-transfer port $T transport tls { key "k1"; }; };
   zone "tcp.test" { type master; file "$W/tcp.test.zone"; allow-transfer transport tcp { any; }; };
   zone "port.test" { type master; file "$W/port.test.zone"; allow-transfer port $P { any; }; };
@@ -295,7 +297,7 @@ if [ $HAVE_SSL = 1 ]; then
     _late0=$(xo_lines); xc late mid.test 60000 45 "$W/late" > "$W/late.out" 2>&1 &
     LATE=$!; BG="$BG $LATE"
     wait_for 30 test -f "$W/late" || fail "a client that stops before the end: $(cat "$W/late.out")"
-    xc slow big.test 131072 45 > "$W/slow.out" 2>&1 &
+    xc slow big.test 131072 70 > "$W/slow.out" 2>&1 &
     SLOW=$!; BG="$BG $SLOW"
     o=$(xc leave big.test 150)
     left() { [ "$(stat_of transfers)" -le 3 ]; }
@@ -311,8 +313,8 @@ if [ $HAVE_SSL = 1 ]; then
         || fail "more than 32 at once, beside $was: $o; the log: $(grep -i quota "$W/logs/xo.log" | head -2)"
     _early=$(ended 'AXFR ended'); [ ! -s "$W/late.out" ] || _early="(too late to say)"
     wait "$SLOW"; o=$(cat "$W/slow.out")
-    [ "${o#whole seconds=}" -ge 40 ] 2>/dev/null && _o=slow || _o=$o
-    case $_o in slow) pass "a client that reads the end of a zone at 1000 octets a second for 45 s has the whole zone ($o)" ;; *) fail "a slow reader: $o" ;; esac
+    [ "${o#whole seconds=}" -ge 65 ] 2>/dev/null && _o=slow || _o=$o
+    case $_o in slow) pass "a client that reads the end of a zone at 800 octets a second for 70 s has the whole zone ($o)" ;; *) fail "a slow reader: $o" ;; esac
     # (the other one began a moment before it, and goes on after 45 s too)
     wait "$LATE"; o=$(cat "$W/late.out")
     [ "$o" = whole ] && pass "a client that takes nothing for 45 s, with 60 KB to come, gets all of it" || fail "a client that takes nothing for 45 s: $o"
@@ -335,6 +337,21 @@ if [ $HAVE_SSL = 1 ]; then
         [ $1 = rounds ] && _how="one at a time over $4 connections" || _how="$4 at a time"
         [ "$o" = "whole=$3 refused=0" ] && pass "transfers-out 10: $3 transfers of $2, $_how: none is refused" || fail "transfers-out 10, $3 transfers of $2, $_how: $o; $(grep quota "$W/logs/xo.log" | tail -1)"
     done
+    # one connection that reads nothing and has asked for more than there are channels: small zones, which keep no place in transfers-out, and answers "up to date", which have no thread.  All 32 are
+    # its own then, and after half a minute they belong to the others again (max-transfer-idle-out has nothing to do with it)
+    conf 10; ctl reload >/dev/null 2>&1
+    for one in "fat.test 60 $W/h1" "tiny.test 60 $W/h2 ixfr all.fat.test"; do
+        set -- $one; _n=$1; _f=$3
+        wait_for 10 none_run; xc hoard "$@" > "$_f.out" 2>&1 &
+        CL=$!; BG="$BG $CL"
+        taken() { [ "$(xc ask tiny.test)" = "rcode=2 ede=0 records=0" ]; }
+        free() { [ "$(xc ask tiny.test)" = "rcode=0 ede=-1 records=5" ]; }
+        wait_for 20 taken; _was=$?; _t0=$(date +%s); wait_for 70 free; _is=$?; _t1=$(date +%s)
+        : > "$_f.go"; wait "$CL"; o=$(cat "$_f.out")
+        [ "$_was$_is" = 00 ] && [ "$o" = cut ] && pass "a client that reads nothing and asks for $_n 60 times: it has all channels, and is cut after $((_t1 - _t0)) s" \
+            || fail "a client that has all channels ($_n): taken $_was, free again $_is (0: yes) after $((_t1 - _t0)) s; it says $o; running $(stat_of transfers)"
+    done
+    [ "$(stat_of link_broken)" = 0 ] && [ "$(stat_of starts)" = "$STARTS" ] || fail "after a client that had all channels: broken $(stat_of link_broken), starts $(stat_of starts)"
     conf 40; ctl reload >/dev/null 2>&1
 
     # ---------------------------------------------------------------- G

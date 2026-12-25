@@ -280,7 +280,7 @@ tls_conn_t *tls_front_open(tls_front_t *f, const tls_open_msg_t *m, bool taken, 
   c->slot = m->slot;
   c->listener = m->listener;
   c->gen = f->last_gen = m->gen;
-  c->over_from = -1;
+  c->over_from = c->last_from = -1;
   c->state = TLS_C_HANDSHAKE;
   c->deadline = now + (f->handshake_ms < TLS_HANDSHAKE_MS ? f->handshake_ms : TLS_HANDSHAKE_MS);
   if (!taken) {
@@ -657,6 +657,17 @@ uint32_t tls_front_wants(const tls_front_t *f) { return TLS_WANT_DATA | (f->send
 
 /* ---- deadlines ---- */
 
+/* Is there a channel of c whose thread has written everything?  (Its mark is looked at here only for the time limit; what it says is judged when the channel is at its end) */
+static bool x_said_all(const tls_front_t *f, const tls_conn_t *c) {
+  for (uint32_t i = 0; i < TLS_XFER_CHANNELS; i++) {
+    if (!f->x[i].use || f->x[i].slot != c->slot) continue;
+    const uint64_t end = atomic_load_explicit(&f->xmem[i].end.v, memory_order_relaxed);
+    const uint32_t kind = (uint32_t)(end >> 32) & 0xff;
+    if (end >> 40 == f->x[i].use && (kind == TLS_X_COMPLETE || kind == TLS_X_ANSWER)) return true;
+  }
+  return false;
+}
+
 int64_t tls_front_tick(tls_front_t *f, int64_t now) {
   int64_t next = -1;
   atomic_fetch_add_explicit(f->beat, 1, memory_order_relaxed);
@@ -675,7 +686,13 @@ int64_t tls_front_tick(tls_front_t *f, int64_t now) {
       continue;
     } else if (c->nx > 0) {
       look_at_gate(f, c, now);
-      continue;                            /* (the thread of the transfer has the limits: max-transfer-idle-out, max-transfer-time-out) */
+      if (!x_said_all(f, c)) {             /* (the threads of the transfers have the limits: max-transfer-idle-out, max-transfer-time-out) */
+        c->last_from = -1;
+        continue;
+      }
+      if (c->last_from < 0) c->last_from = now;
+      end = (c->progress > c->last_from ? c->progress : c->last_from) + (c->out.octets > 0 ? TLS_STALL_MS : TLS_X_LAST_MS);
+      why = TLS_WHY_STALLED;
     } else if (c->out.octets > 0) {
       look_at_gate(f, c, now);
       end = c->progress + TLS_STALL_MS;

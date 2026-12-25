@@ -26,6 +26,10 @@
 #include "tls_ring.h"
 
 #define TLS_STALL_MS 30000                 /* octets wait for the client, and it takes none */
+/* With a transfer the thread has the limits (max-transfer-idle-out: an hour), and its place in transfers-out bounds how many of them there are.  From its last message on it has no place there, and
+ * a single answer (an error, "up to date") not even a thread: then a client that takes nothing has TLS_STALL_MS as for any other answer, and TLS_X_LAST_MS when the kernel has everything for him (as
+ * much as the idle time and the end of a connection come to by default).  So nobody keeps channels for longer who takes nothing.  What runs on the same connection ends with it */
+#define TLS_X_LAST_MS (2 * TLS_STALL_MS)
 #define TLS_X_TURN (512u * 1024)           /* octets of transfers that one turn takes, for all connections together: the queries of the others wait so long at most */
 
 /* All octets that wait, in either direction, lie in chunks of one pool */
@@ -74,6 +78,7 @@ typedef struct tls_conn {
   int64_t idle_from;                       /* the last complete message, or the last octet of the last answer: when it went to the kernel, and then what tls_front_taken() says */
   int64_t progress;                        /* the client took something, or `out` was empty before */
   int64_t over_from;                       /* over its gate since; -1: it is not */
+  int64_t last_from;                       /* a transfer of it has said its last word, and its channel is still here, since; -1: none has */
   /* (from here on kept when the place is used again) */
   bool in_send, in_serve;                  /* on f->send, f->serve */
   struct tls_conn *next_send, *next_serve;

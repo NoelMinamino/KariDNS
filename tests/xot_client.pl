@@ -11,10 +11,12 @@
 #   xot_client.pl PORT turns  ZONE N K                    N transfers on one connection, K open at a time: the next one is asked for as soon as one has its end: "whole=N refused=N"
 #   xot_client.pl PORT rounds ZONE N C                    N transfers, one after the other, each on the next one of C connections: the client's kernel says some 40 ms later (or with the next request on
 #                                                         that connection) that it has a transfer, as nothing else is sent there: "whole=N refused=N"
+#   xot_client.pl PORT hoard  ZONE N FILE [ixfr NAME]    asks for ZONE N times (ixfr: with a serial that is up to date, behind two queries for NAME TXT), reads nothing at all, makes FILE and stays until
+#                                                         FILE.go is there: "cut", or "open" when nobody has ended the connection
 #   xot_client.pl PORT leave  ZONE N                      N clients one after the other, which ask and close at once, every second one after the first octets: "left=N"
 #   xot_client.pl PORT stall  ZONE FILE                   asks, reads nothing, makes FILE when the answer has begun, and goes on when FILE.go is there (a client that is to be cut while it waits):
 #                                                         "whole", or "cut close_notify=0|1"
-#   xot_client.pl PORT slow   ZONE OCTETS SECONDS         reads up to the last OCTETS, and then a thousand of them a second for SECONDS: "whole seconds=N"
+#   xot_client.pl PORT slow   ZONE OCTETS SECONDS         reads up to the last OCTETS, and then 800 of them a second for SECONDS: "whole seconds=N"
 #   xot_client.pl PORT late   ZONE OCTETS SECONDS FILE [leave]    reads up to the last OCTETS, makes FILE and takes nothing for SECONDS; then the rest: "whole", or "cut N octets short";
 #                                                         leave: it closes instead: "left"
 # Exit status 1 when a connection cannot be made.  A message that is none, or not of this client, ends it with a line "BAD ...".
@@ -159,6 +161,24 @@ eval {
             $refused += $r->{refused};
         }
         print "whole=$whole refused=$refused\n";
+    } elsif ($mode eq 'hoard') {
+        my ($zone, $n, $file, $ixfr, $name) = @arg;
+        my $s = dial(rcvbuf => 8192);
+        my $soa = "\0" . pack('nnNn', 6, 1, 0, 22) . "\0\0" . pack('N5', 4000000, 0, 0, 0, 0);      # (serial 4000000: newer than any here)
+        my $up = sub { my $m = pack('nnnnnn', shift, 0, 1, 0, 1, 0) . wire($zone) . pack('nn', 251, 1) . $soa; return pack('n', length $m) . $m };
+        put($s, join '', map { query($_, $name, 16) } 1, 2) or print "BAD write\n" if $ixfr;
+        for (1 .. $n) {
+            put($s, $ixfr ? $up->(100 + $_) : query(100 + $_, $zone, 252)) or last;
+            sleep 0.05;                  # (a transfer needs a place in transfers-out for a moment: all at once, most would be refused)
+        }
+        open my $f, '>', $file or die "BAD $file: $!\n";
+        close $f;
+        alarm 0;
+        sleep 0.05 until -e "$file.go";
+        # (what lies in the kernel comes first, and then the end, or nothing)
+        my $r = 1;
+        eval { local $SIG{ALRM} = sub { die "open\n" }; alarm 3; while ($r) { $r = sysread $s, my $c, 16384 } alarm 0; 1 } or do { print 'open'; print "\n"; exit 0 };
+        print "cut\n";
     } elsif ($mode eq 'leave') {
         my ($zone, $n) = @arg;
         my $done = 0;
@@ -205,7 +225,7 @@ eval {
         while ($got < $size - $octets) { my $m = message($s) // last; (look($m))[1] == 0 or die "BAD rcode\n" }
         my $t0 = time;
         my $rest = '';
-        while ($got < $size && time - $t0 < $secs) { alarm 60; my $c = take($s, $size - $got < 250 ? $size - $got : 250) // last; $rest .= $c; sleep 0.25 }
+        while ($got < $size && time - $t0 < $secs) { alarm 60; my $c = take($s, $size - $got < 200 ? $size - $got : 200) // last; $rest .= $c; sleep 0.25 }
         while ($got < $size) { alarm 60; $rest .= take($s, $size - $got < 4000 ? $size - $got : 4000) // last }
         my $last = 0;
         while (length $rest >= 2) { my $l = unpack 'n', $rest; last if length $rest < 2 + $l; $last = (look(substr $rest, 2, $l))[3]; substr($rest, 0, 2 + $l) = '' }

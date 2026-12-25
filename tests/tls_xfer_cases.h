@@ -80,7 +80,7 @@ static void test_xfer_front(void) {
   CHECK(tls_front_transfers(f, w->buf, 3000002) == 1 && c->state == TLS_C_DRAIN);
   tls_front_sent(f, c, 62, 3000003);
   tls_front_on_way(f, c, 1, 3000004);
-  CHECK(c->state == TLS_C_DRAIN && rel_of(w, 0) == 0 && tls_front_tick(f, 9000000) == -1);
+  CHECK(c->state == TLS_C_DRAIN && rel_of(w, 0) == 0 && tls_front_tick(f, 8999999) == 9059999);      /* (its thread has said its last word: test_xfer_last()) */
   tls_front_on_way(f, c, 0, 9000000);
   CHECK(rel_of(w, 0) == 1);
   ENDS(c, TLS_WHY_CLIENT, true);
@@ -97,7 +97,7 @@ static void test_xfer_front(void) {
   c = up(w, 0, 4, 0);
   x = xfer(w, c, 0, 3, 0);
   xw_end(w, &x, TLS_X_COMPLETE);
-  CHECK(tls_front_transfers(f, w->buf, 40000) == 1 && tls_front_tick(f, 50000) == -1);
+  CHECK(tls_front_transfers(f, w->buf, 40000) == 1 && tls_front_tick(f, 50000) == 110000);
   tls_front_on_way(f, c, 0, 50000);
   CHECK(tls_front_tick(f, 50000) == 80000);
   tls_front_fail(f, c, TLS_WHY_LOST);
@@ -192,6 +192,65 @@ static void test_xfer_end(void) {
     CHECK(rel_of(w, 0) == ((6 + (uint32_t)k) | TLS_X_CUT) && f->nx == 0);
     ENDS(c, k ? TLS_WHY_CUT : TLS_WHY_LOST, false);
   }
+  world_free(w);
+}
+
+/* Who takes nothing keeps no channel that has no place in transfers-out (E1): 30 s, or 60 s when the kernel has everything for him */
+static void test_xfer_last(void) {
+  printf("[karidns-tls: the last word of a transfer, and a client that takes nothing]\n");
+  for (int k = 0; k < 4; k++) {            /* 0: a single answer behind a message that is stuck, 1: a transfer that has said everything, 2: ... beside one that runs, 3: the kernel has all of it */
+    world_t *const w = world_new(2, 64);
+    tls_front_t *const f = &w->f;
+    tls_conn_t *const c = up(w, 0, 1, 0), *const d = up(w, 1, 2, 0);
+    xw_t x = xfer(w, c, 0, 1, 0), y = xfer(w, c, 1, 1, 0), z = xfer(w, d, 2, 1, 0);
+    CHECK(xw_data(&x, 98) == 1 && xw_data(&y, 98) == 1 && xw_data(&z, 98) == 1 && tls_front_transfers(f, w->buf, 5) == 2 && c->x_left == 100);
+    /* as long as all of them run nobody here counts, for however long */
+    CHECK(tls_front_tick(f, 5000000) == -1 && c->last_from == -1);
+    if (k == 2) CHECK(xw_data(&x, 98) == 1);
+    else xw_end(w, &x, k ? TLS_X_COMPLETE : TLS_X_ANSWER);
+    if (k == 2) xw_end(w, &y, TLS_X_COMPLETE);
+    if (k == 3) {
+      xw_end(w, &y, TLS_X_COMPLETE);
+      tls_front_sent(f, c, 100, 5000000);
+      CHECK(tls_front_transfers(f, w->buf, 5000000) == 2);
+      tls_front_sent(f, c, 100, 5000000);
+      while (tls_front_transfers(f, w->buf, 5000000) > 0) {}
+      CHECK(c->out.octets == 0 && c->nended == 2 && c->nx == 2);
+    }
+    /* from the first look that finds the last word: the time before that was the thread's */
+    const int64_t t = 5000100, ms = k == 3 ? 60000 : 30000;
+    CHECK(tls_front_tick(f, t) == t + ms - (k == 3 ? 0 : 0) && c->last_from == t);
+    CHECK(tls_front_tick(f, t + 9) == t + ms && c->last_from == t);
+    /* what he takes counts: 500 octets make good a second (tls_proxy.c says how many) */
+    CHECK(tls_front_tick(f, t + ms - 1) == t + ms && c->state == TLS_C_UP);
+    c->progress = t;
+    tls_front_taken(c, 20000, t + ms - 1);
+    CHECK(tls_front_tick(f, t + ms) == t + 20000 + ms && c->state == TLS_C_UP);
+    (void)tls_front_rings(f);
+    CHECK(tls_front_tick(f, t + 20000 + ms) == -1 && rel_of(w, 0) == (1 | TLS_X_CUT) && rel_of(w, 1) == (1 | TLS_X_CUT) && rel_of(w, 2) == 0 && tls_front_rings(f) == 3 && f->nx == 1 && d->state == TLS_C_UP);
+    ENDS(c, TLS_WHY_STALLED, false);
+    /* the mark of the use before, and one that says "aborted", are no last word */
+    atomic_store(&w->mem->x[2].end.v, tls_x_end(9, TLS_X_COMPLETE, 0));
+    CHECK(tls_front_tick(f, 9000000) == -1);
+    atomic_store(&w->mem->x[2].end.v, tls_x_end(1, TLS_X_ABORTED, 0));
+    CHECK(tls_front_tick(f, 9000000) == -1 && d->last_from == -1);
+    world_free(w);
+  }
+  /* the last word is said, everything is taken, and the next transfer of the connection runs: the time begins again with its last word */
+  world_t *const w = world_new(1, 64);
+  tls_front_t *const f = &w->f;
+  tls_conn_t *const c = up(w, 0, 1, 0);
+  xw_t x = xfer(w, c, 0, 1, 0);
+  xw_end(w, &x, TLS_X_COMPLETE);
+  CHECK(tls_front_tick(f, 1000) == 61000 && tls_front_transfers(f, w->buf, 1000) == 1);
+  tls_front_on_way(f, c, 0, 1000);
+  CHECK(rel_of(w, 0) == 1);
+  x = xfer(w, c, 0, 2, 0);
+  CHECK(tls_front_tick(f, 500000) == -1 && c->last_from == -1);
+  xw_end(w, &x, TLS_X_COMPLETE);
+  CHECK(tls_front_tick(f, 600000) == 660000 && tls_front_transfers(f, w->buf, 600000) == 1);
+  tls_front_fail(f, c, TLS_WHY_LOST);
+  ENDS(c, TLS_WHY_LOST, false);
   world_free(w);
 }
 
@@ -673,6 +732,7 @@ static void test_xfer_thread(void) {
 static void test_xfer(void) {
   test_xfer_front();
   test_xfer_end();
+  test_xfer_last();
   test_xfer_close();
   test_xfer_gate();
   test_xfer_hostile();
