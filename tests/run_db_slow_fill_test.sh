@@ -15,9 +15,13 @@ cd "$ROOT" || exit 1
 
 if [ "$(id -u)" != "0" ]; then echo "SKIP: needs root (the loader runs as another user)"; exit 0; fi
 KARIDNS=${KARIDNS:-./karidns}
-LOADER=${LOADER:-./karidns-dbloader-evict}
+# (the loader of `make coverage` has the test switches too)
+has_ldr_knob() { [ -x "$1" ] && grep -q KARIDNS_TEST_FETCH_DELAY_MS "$1" 2>/dev/null; }
+if [ -z "${LOADER:-}" ]; then
+    if has_ldr_knob ./karidns-dbloader; then LOADER=./karidns-dbloader; else LOADER=./karidns-dbloader-evict; fi
+fi
 for b in "$KARIDNS" ./dag ./karictl "$LOADER"; do [ -x "$b" ] || { echo "SKIP: $b is not built"; exit 0; }; done
-grep -q KARIDNS_TEST_FETCH_DELAY_MS "$LOADER" || { echo "SKIP: $LOADER has no test switches (make karidns-dbloader-evict)"; exit 0; }
+has_ldr_knob "$LOADER" || { echo "SKIP: $LOADER has no test switches (make karidns-dbloader-evict)"; exit 0; }
 command -v perl >/dev/null 2>&1 || { echo "SKIP: perl is not installed"; exit 0; }
 BACKEND=${DB_BACKEND:-sqlite3}
 if [ "$BACKEND" = sqlite3 ]; then command -v sqlite3 >/dev/null 2>&1 || { echo "SKIP: the sqlite3 command line tool is not installed"; exit 0; }; fi
