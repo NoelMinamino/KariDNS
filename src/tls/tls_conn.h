@@ -10,6 +10,8 @@
  *   UP    --the client has ended its side--> DRAIN      messages that are here are still sent to the Backend, answers still go out
  *   UP, DRAIN --CLOSE--> LAST                           no more queries; what is queued goes out, 10 s in all
  *   any   --over--> GONE --its socket is closed, CLOSED is in the ring--> FREE
+ * A zone transfer (XFER) comes through a channel of its own, message by message: the next one is taken when the last one has gone to the client.  A connection with a transfer is not idle; how
+ * long its client may keep it waiting the Backend decides, whose thread waits for room.  Every channel that XFER has named is given back once, at the latest with the end of its connection.
  * Every opening gets exactly one CLOSED, whatever goes wrong; it waits for room in the ring, and the place is not given away before.
  *
  * What the Backend sends is hostile as well (an attacker there must not get the TLS keys): everything is checked, and tls_front_answers() says when the link is broken.
@@ -22,6 +24,7 @@
 #include "tls_ring.h"
 
 #define TLS_STALL_MS 30000                 /* octets wait for the client, and it takes none */
+#define TLS_X_TURN (512u * 1024)           /* octets of transfers that one turn takes, for all connections together: the queries of the others wait so long at most */
 
 /* All octets that wait, in either direction, lie in chunks of one pool */
 #define TLS_CHUNK 1024u
@@ -51,6 +54,9 @@ typedef struct tls_conn {
   bool sock_closed;                        /* GONE: the caller has closed the socket: CLOSED may go */
   bool say_ready;                          /* READY is not in the ring yet */
   bool spoke;                              /* its first message has come: from then on idle_ms holds, not initial_ms */
+  bool x_cut;                              /* LAST: it had a transfer that was not over: no close_notify */
+  uint8_t nx;                              /* its transfers that run */
+  uint8_t x_last;                          /* the channel whose message was taken last: they take turns */
   uint8_t nopen;
   uint8_t version_minor, flags;            /* of READY */
   uint32_t set;
@@ -59,6 +65,7 @@ typedef struct tls_conn {
   uint32_t next_qid, open_qid[TLS_OPEN_MAX];
   tls_queue_t in, out;                     /* [length][message]... from the client, and for it */
   uint32_t in_need;                        /* octets of the message at the front of `in` with its length (0: its length is not here yet) */
+  uint32_t x_front, x_left;                /* the one message of a transfer in `out`: the octets before it, and what is left of it (0: none is there).  It does not count for the gate */
   int64_t deadline;                        /* HANDSHAKE, LAST */
   int64_t idle_from;                       /* the last complete message, or the last octet of the last answer: when it went to the kernel, and then what tls_front_taken() says */
   int64_t progress;                        /* the client took something, or `out` was empty before */
@@ -68,6 +75,11 @@ typedef struct tls_conn {
   struct tls_conn *next_send, *next_serve;
 } tls_conn_t;
 typedef struct { tls_conn_t *head, *tail; } tls_list_t;
+typedef struct {                           /* a transfer channel */
+  tls_ring_t r;
+  uint32_t use;                            /* 0: nothing runs here, and nothing of the channel is looked at */
+  uint32_t slot;                           /* its connection */
+} tls_xin_t;
 
 typedef struct {
   tls_ring_t q, a;
@@ -82,6 +94,12 @@ typedef struct {
   tls_list_t send;                         /* those that have something for the Backend, in turn */
   tls_list_t serve;                        /* those that the caller has to look at */
   uint32_t blocked;                        /* the first of them needs that many octets of room in the Q ring; 0: not known, tls_front_queries() has to look */
+  tls_xmem_t *xmem;
+  tls_xin_t x[TLS_XFER_CHANNELS];
+  uint32_t nx;                             /* channels that run */
+  uint32_t x_cap;                          /* TLS_X_CAP (a test: less) */
+  uint32_t x_first;                        /* the channel that the next turn begins with */
+  uint32_t x_rings;                        /* tls_front_rings() */
   tls_shm_t *stats;
   tls_broken_t broken;                     /* why the Backend's side of the link cannot be trusted any more */
 } tls_front_t;
@@ -123,6 +141,11 @@ void tls_front_again(tls_front_t *f, tls_conn_t *c);
 
 /* Takes up to max frames from the A ring; buf: TLS_FRAME_MAX octets.  How many, or -1: f->broken */
 int tls_front_answers(tls_front_t *f, int max, uint8_t *buf, int64_t now);
+/* Takes messages from the channels, at most one for each connection and TLS_X_TURN octets in all, and gives back those that are at their end; buf: TLS_FRAME_MAX octets.  Once in each turn:
+ * tls_front_work() says whether there is more.  How much was done, or -1: f->broken */
+int tls_front_transfers(tls_front_t *f, uint8_t *buf, int64_t now);
+/* The channels, a bit for each, in which something has happened since the last call: their writers are to be rung (tls_bell() with TLS_WANT_ROOM) */
+uint32_t tls_front_rings(tls_front_t *f);
 /* Puts what there is into the Q ring, one frame of each connection in turn.  How many frames, or -1: f->broken */
 int tls_front_queries(tls_front_t *f);
 /* Something to do for the link (tls_sleep()): answers are there, or room for what waits */
@@ -131,5 +154,9 @@ uint32_t tls_front_wants(const tls_front_t *f);      /* TLS_WANT_* */
 
 /* The deadlines: connections that ran out of time are over.  The time of the next one, -1: none */
 int64_t tls_front_tick(tls_front_t *f, int64_t now);
+
+#ifdef KARIDNS_UNIT_TEST
+extern void (*g_tls_test_x_gap)(void);     /* between the look at the end mark of a channel and the look at its position */
+#endif
 
 #endif /* TLS_CONN_H */

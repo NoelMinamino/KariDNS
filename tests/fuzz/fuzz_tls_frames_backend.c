@@ -2,8 +2,8 @@
  * fuzz_tls_frames_backend.c - the Backend's side of the link (src/server/core/dns_tls_conn.c, src/tls/tls_ring.c) against a karidns-tls that has been taken over (0.8 A3).
  *
  * The input is a list of steps: raw octets and positions in the Q ring, frames that are nearly right, positions of the A ring, and between them what the Backend does by itself: connections,
- * answers now and later, closes, ticks.  After each step the slots must be consistent, and whatever the peer did, what the Backend writes into the A ring keeps the rules that an honest
- * karidns-tls checks: only ANSWER, NONE and CLOSE, for a connection that said READY, one end for each query, nothing after CLOSE.  A link that was called broken stays so and gives nothing.
+ * answers now and later, closes, ticks, zone transfers with the steps of their threads; and any word of their channels.  After each step the slots must be consistent, and whatever the peer did, what the Backend writes into the A ring keeps the rules that an honest
+ * karidns-tls checks: only ANSWER, NONE, XFER and CLOSE, for a connection that said READY, one end for each query, nothing after CLOSE; and no channel is handed out while its thread runs.  A link that was called broken stays so and gives nothing.
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "dns_tls_conn.h"
+#include "dns_tls_xfer.h"
 
 #define SLOTS 4u
 #define CAP 4096u
@@ -61,9 +62,9 @@ static void read_answers(tls_ring_t *a, seen_t *seen, int max) {
         const int r = tls_ring_get(a, &f, g_buf, &why);
         must(r >= 0);
         if (r == 0) return;
-        must(f.slot < SLOTS && f.flags == 0 && f.aux == 0 && f.gen != 0);
+        must(f.slot < SLOTS && f.flags == 0 && f.gen != 0 && (f.type == TLS_F_XFER ? f.aux >> 24 < TLS_XFER_CHANNELS && (f.aux & TLS_X_USE_MAX) != 0 : f.aux == 0));
         must(f.type == TLS_F_ANSWER ? f.len >= 12 : f.len == 0);
-        must(f.type == TLS_F_ANSWER || f.type == TLS_F_NONE || (f.type == TLS_F_CLOSE && f.qid == 0));
+        must(f.type == TLS_F_ANSWER || f.type == TLS_F_NONE || f.type == TLS_F_XFER || (f.type == TLS_F_CLOSE && f.qid == 0));
         seen_t *const s = &seen[f.slot];
         if (f.gen != s->gen) {
             must(f.gen > s->gen);
@@ -80,6 +81,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     tls_slot_t slot[SLOTS];
     tls_back_t b;
     tls_ring_t a;
+    static tls_xfers_t t;
+    struct { bool runs, marked; } th[TLS_XFER_CHANNELS] = { 0 };
+    uint32_t tick = 0;
     uint32_t tail_pos = 0;                 /* of the peer */
     seen_t seen[SLOTS];
     tls_query_t parked[8];
@@ -93,11 +97,16 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         memset(g_mem, 0, sizeof(*g_mem));
     }
     memset(g_mem, 0, offsetof(tls_link_mem_t, q) + CAP);
+    for (uint32_t k = 0; k < TLS_XFER_CHANNELS; k++) memset(&g_mem->x[k], 0, 4096);
+    tls_xfers_init(&t);
+    for (uint32_t k = 0; k < TLS_XFER_CHANNELS; k++) t.x[k].sleeper.kq = -1;
+    t.cap = CAP;
     memset(seen, 0, sizeof(seen));
     memset(slot, 0, sizeof(slot));
     tls_back_init(&b, slot, SLOTS, &stats);
     must(b.reserve == 65536 + 64);
     tls_back_link(&b, g_mem, 1, 0);
+    tls_xfers_link(&t, g_mem, 1);
     tls_ring_a_reader(&a, g_mem);
     b.q.cap = b.a.cap = a.cap = CAP;
     b.reserve = 1000;
@@ -105,11 +114,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 #define NEXT (i < size ? data[i++] : 0)
     while (i < size) {
         const uint8_t op = NEXT;
-        const uint32_t s = op >> 6;
+        const uint32_t s = op >> 5 & 3;
         const uint64_t late = atomic_load(&stats.late_answers);
-        const uint32_t tail = b.a.pos;
+        uint32_t tail = b.a.pos;
         const tls_broken_t was = b.broken;
-        switch (op & 15) {
+        switch (op & 31) {
             case 0: {                      /* raw octets behind the tail, and any new tail */
                 uint32_t n = NEXT;
                 for (uint32_t k = 0; k < n && i < size; k++) g_mem->q[(tail_pos + k) % CAP] = data[i++];
@@ -121,7 +130,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             case 1: case 2: case 3: case 4: case 5: {      /* a frame, right but for one thing at most */
                 static const uint16_t type[] = { TLS_F_READY, TLS_F_QUERY, TLS_F_QUERY, TLS_F_CLOSED, TLS_F_QUERY };
                 const uint8_t v = NEXT, twist = NEXT;
-                tls_frame_t f = { .type = type[(op & 15) - 1], .slot = s, .gen = slot[s].gen, .qid = v };
+                tls_frame_t f = { .type = type[(op & 31) - 1], .slot = s, .gen = slot[s].gen, .qid = v };
                 if (f.type == TLS_F_READY) f.aux = 0x0303 + (v & 1), f.flags = v >> 1 & 3;
                 if (f.type == TLS_F_CLOSED) f.aux = 1 + v % (TLS_WHY_N - 1), f.qid = 0;
                 if (f.type == TLS_F_QUERY) f.len = NEXT;
@@ -166,7 +175,70 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             case 11: case 12:
                 now += NEXT * (s ? 1000 : 10);
                 must(tls_back_tick(&b, now) == !b.broken);
+                if (b.tick != tick && !b.broken) {
+                    tick = b.tick;
+                    const tls_broken_t bad = tls_xfers_tick(&t, tick);
+                    if (bad != TLS_OK) tls_back_break(&b, bad);
+                    must(b.broken == bad);
+                }
                 break;
+            case 16: case 17: {            /* the answer to a parked query is a transfer */
+                const int c = tls_xfers_free(&t);
+                if (np == 0 || c < 0) break;
+                must(!th[c].runs);
+                const uint8_t v = NEXT;
+                const tls_query_t q = parked[v % np];
+                if (!tls_back_room(&b)) break;
+                tail = b.a.pos;            /* (it may have written a CLOSE that waited) */
+                const tls_xout_t *const x = tls_xfers_take(&t, c, q.slot, q.gen, (v & 0x40) * 100, v & 0x80 ? now + 5000 : 0, now);
+                must(x->use > 0 && x->use <= TLS_X_USE_MAX && x->epoch == 1);
+                th[c].runs = v & 0x20;
+                th[c].marked = false;
+                const int r = th[c].runs ? tls_back_xfer(&b, &q, (uint32_t)c, x->use) : 0;
+                must(r >= 0);
+                if (r > 0) tls_xfers_named(&t, c);
+                else tls_xfers_unnamed(&t, c, th[c].runs);
+                if (r > 0 || b.broken) parked[v % np] = parked[np - 1], np--;
+                break;
+            }
+            case 18: case 19: case 20: {   /* a step of a thread */
+                const uint8_t v = NEXT;
+                const uint32_t c = v & 3;
+                tls_xout_t *const x = &t.x[c];
+                if (!th[c].runs) break;
+                const bool work = tls_x_work(x);
+                int r;
+                if (th[c].marked) {
+                    r = tls_x_released(x, now);
+                    must(r <= 0 || work);
+                } else if (v & 0x80) {
+                    tls_x_mark(x, TLS_X_COMPLETE);
+                    th[c].marked = true;
+                    r = 0;
+                } else {
+                    r = tls_x_put(x, text, 12 + (v >> 2) * 40u, now);
+                }
+                if (r < 0) must(x->why != NULL);
+                if (r < 0) tls_x_mark(x, TLS_X_ABORTED);
+                if (r < 0 || (r > 0 && th[c].marked)) {
+                    tls_x_gone(x);
+                    th[c].runs = false;
+                }
+                must(x->r.pos - x->r.seen <= CAP);
+                (void)tls_x_wait_ms(x, now);
+                break;
+            }
+            case 21: case 22: {            /* a word of a channel: what an honest karidns-tls would write, or anything */
+                const uint8_t v = NEXT, w = NEXT;
+                tls_xmem_t *const m = &g_mem->x[v & 3];
+                const uint32_t to = t.x[v & 3].r.pos, x = v & 0x80 ? w : v & 0x40 ? to : t.x[v & 3].use;
+                if ((v >> 2 & 7) == 0) atomic_store(&m->tail.v, x);
+                if ((v >> 2 & 7) == 1) atomic_store(&m->end.v, (uint64_t)x << 32 | w);
+                if ((v >> 2 & 7) == 2) atomic_store(&m->wait.v, x);
+                if ((v >> 2 & 7) == 3 || (v >> 2 & 7) == 4) atomic_store(&m->head.v, x);
+                if ((v >> 2 & 7) >= 5) atomic_store(&m->rel.v, x);
+                break;
+            }
             default: {                     /* a turn */
                 tls_back_got_t e;
                 memset(&e, 0, sizeof(e));
@@ -184,6 +256,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                     if (np < 8 && s) parked[np++] = e.q;
                     else must(tls_back_end(&b, &e.q, text, 12 + s * 100));      /* (there is room: it was looked at before the query was taken) */
                 }
+                if (r == TLS_B_CLOSED) tls_xfers_closed(&t, e.q.slot, e.q.gen);
                 if (r == TLS_B_CLOSED) must(e.why >= 1 && e.why < TLS_WHY_N && slot[e.q.slot].state == TLS_S_FREE);
                 break;
             }
@@ -197,9 +270,18 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (honest_head) read_answers(&a, seen, 1000);
     /* a new link: nothing of the old one counts */
     tls_back_down(&b);
+    tls_xfers_down(&t);
+    must(tls_xfers_free(&t) == -1);
     for (uint32_t k = 0; k < np; k++) must(tls_back_end(&b, &parked[k], text, 12));
     memset(g_mem, 0, offsetof(tls_link_mem_t, q));
     tls_back_link(&b, g_mem, 2, now);
+    tls_xfers_link(&t, g_mem, 2);
+    for (uint32_t k = 0; k < 100; k++) must(tls_xfers_tick(&t, tick + k) == TLS_OK);
+    for (uint32_t k = 0; k < TLS_XFER_CHANNELS; k++) {
+        if (th[k].runs) must(tls_x_put(&t.x[k], text, 12, now) == -1);
+        if (th[k].runs) tls_x_gone(&t.x[k]);
+    }
+    must(tls_xfers_free(&t) == 0);
     for (uint32_t k = 0; k < np; k++) must(tls_back_end(&b, &parked[k], text, 12) && b.a.pos == 0);
     check(&b);
     return 0;

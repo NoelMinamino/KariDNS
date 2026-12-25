@@ -2,15 +2,17 @@
  * test_tls_bell.c - the bells of the link between the Backend and karidns-tls (0.8 A3, src/tls/tls_ring.c), and the link with a peer that lives, lies or dies.
  *
  *   interleavings  every order of the steps of both sides (sequential consistency): no state in which both sleep and work is left.  Control: the first rule ("ring for my bit") has such states
- *   memory model   every execution of one waker and one sleeper that C11 allows (a view machine: release/acquire with fences, no load buffering, which the control dependency and the
+ *   several wakers the same with 1, 2 and 4 wakers of one sleeper: kd-tls and the threads of the zone transfers ring karidns-tls
+ *   memory model   every execution of one waker (or two) and one sleeper that C11 allows (a view machine: release/acquire with fences, no load buffering, which the control dependency and the
  *                  acquire loads exclude): none is lost.  Controls: the first rule, and each of the two fences left out, lose
  *   tls_bell(), tls_sleep()   on real descriptors, one thread: who rings when, the net, the nap, a full counter
+ *   the transfer thread       tls_x_send(), tls_x_finish(): it sleeps for room and for the release, rings, and ends when it is told to, when a limit is over or the client has gone
  *   pairs          both sides with their real code as two processes (two threads under TSan), real bells, the window between look and exchange widened: every bell comes within 10 s;
  *                  the control with the first rule loses
  *   hostile        a peer that changes every word of the memory at any time, sends frames that are nearly right, floods the bell, or is killed at any point; for each side
  *
  *   test_tls_bell                         everything, short
- *   test_tls_bell bells                   only tls_bell() and tls_sleep()
+ *   test_tls_bell bells                   only tls_bell(), tls_sleep() and the transfer thread
  *   test_tls_bell soak SECONDS            only the pairs, all settings in turn; ends at once with 1 when a bell does not come within 10 s
  *   test_tls_bell fences ROUNDS           by hand: tls_bell() against the last look of tls_sleep(), at the same moment, ROUNDS times for each of three delays.  A build of tls_ring.c
  *                                         without one of its two fences loses some (arm64: 7 of 40,000 without that of the waker); check_tls_layout.pl is what always looks for them
@@ -38,6 +40,7 @@
 #include <unistd.h>
 
 #include "dns_tls_conn.h"
+#include "dns_tls_xfer.h"
 #include "test_fork.h"
 #include "tls_conn.h"
 #include "tls_ring.h"
@@ -228,21 +231,106 @@ static void test_interleavings(void) {
   }
 }
 
+/* Several wakers for one word (kd-tls and the transfer threads ring karidns-tls): each publishes twice in a place of its own.  The sleeper takes one place after the other, wishes, looks at
+ * all of them once more, and sleeps.  Control: without the last look */
+enum { NW_MAX = 4, NW_PUB = 2, NW_CAP = 1 << 21 };
+typedef struct { uint8_t n, wait, bell, s_pc, pub[NW_MAX], seen[NW_MAX], pc[NW_MAX]; } nw_t;
+_Static_assert(sizeof(nw_t) == 16, "no gaps");
+static nw_t *g_nw;
+static unsigned *g_nw_hash, g_nw_n;
+
+static void nw_add(const nw_t *s) {
+  uint64_t v[2];
+  memcpy(v, s, sizeof(v));
+  uint64_t h = (v[0] * 0x9e3779b97f4a7c15u) ^ (v[1] * 0xc2b2ae3d27d4eb4fu);
+  unsigned i = (unsigned)(h ^ h >> 29) & (2 * NW_CAP - 1);
+  for (; g_nw_hash[i]; i = (i + 1) & (2 * NW_CAP - 1)) {
+    if (memcmp(&g_nw[g_nw_hash[i] - 1], s, sizeof(*s)) == 0) return;
+  }
+  if (g_nw_n >= NW_CAP) DIE("table full");
+  g_nw[g_nw_n] = *s;
+  g_nw_hash[i] = ++g_nw_n;
+}
+
+static bool nw_waker(nw_t *s, int i) {     /* 0 publishes, 1 looks at the wish, 2 takes it away and rings */
+  if (s->pc[i] == 0) {
+    if (i >= s->n || s->pub[i] == NW_PUB) return false;
+    s->pub[i]++;
+    s->pc[i] = 1;
+  } else if (s->pc[i] == 1) {
+    s->pc[i] = s->wait ? 2 : 0;
+  } else {
+    s->bell |= s->wait;
+    s->wait = s->pc[i] = 0;
+  }
+  return true;
+}
+
+static bool nw_sleeper(nw_t *s, bool no_look) {      /* 0 .. n - 1 takes, n wishes, n + 1 .. 2n looks once more, 2n + 1 asleep */
+  const uint8_t p = s->s_pc, n = s->n, asleep = (uint8_t)(2 * n + 1);
+  if (p == asleep) {
+    if (!s->bell) return false;
+    s->bell = s->s_pc = 0;
+  } else if (p < n) {
+    s->seen[p] = s->pub[p];
+    s->s_pc++;
+  } else if (p == n) {
+    s->wait = 1;
+    s->s_pc = no_look ? asleep : (uint8_t)(p + 1);
+  } else if (s->seen[p - n - 1] != s->pub[p - n - 1]) {
+    s->wait = s->s_pc = 0;
+  } else {
+    s->s_pc++;
+  }
+  return true;
+}
+
+static void test_wakers(void) {
+  printf("[bells: every interleaving with several wakers]\n");
+  for (uint8_t n = 1; n <= NW_MAX; n *= 2) {
+    for (int no_look = 0; no_look < 2; no_look++) {
+      g_nw = malloc(sizeof(*g_nw) * NW_CAP);
+      g_nw_hash = calloc(2 * NW_CAP, sizeof(*g_nw_hash));
+      if (!g_nw || !g_nw_hash) DIE("malloc");
+      g_nw_n = 0;
+      const nw_t first = { .n = n };
+      nw_add(&first);
+      unsigned lost = 0;
+      for (unsigned i = 0; i < g_nw_n; i++) {
+        bool any = false;
+        for (int k = 0; k <= n; k++) {
+          nw_t s = g_nw[i];
+          if (!(k < n ? nw_waker(&s, k) : nw_sleeper(&s, no_look))) continue;
+          any = true;
+          nw_add(&s);
+        }
+        if (!any && memcmp(g_nw[i].seen, g_nw[i].pub, NW_MAX) != 0) lost++;
+      }
+      printf("  %d waker(s)%s: %u states, %u lost\n", n, no_look ? ", no last look" : "", g_nw_n, lost);
+      CHECK((lost > 0) == no_look && g_nw_n > 20);
+      free(g_nw);
+      free(g_nw_hash);
+    }
+  }
+}
+
 /* ---- every execution of the memory model ----
  * Locations: the writer's position (T), the reader's (H), the wait word (W).  A message carries its view; W is a list, because both sides write it (an exchange takes the place directly
  * behind the message it reads).  Views per thread: current, acquired with the next fence, released by the last fence; one view for the seq_cst fences; one that the kernel's lock carries
- * (0: the bell orders nothing).  The waker publishes twice, each time DATA or ROOM, and rings.  The sleeper reads both, wishes for either or both, looks again, sleeps.
+ * (0: the bell orders nothing).  The waker publishes twice, each time DATA or ROOM, and rings.  Or there
+ * are two of them, with one publication each, for different bits or (as the transfer threads do) for the same one.  The sleeper reads both, wishes for either or both, looks again, sleeps.
  * Lost: the waker is done, the sleeper sleeps, no bell, and it has not seen something that it wished for */
+enum { MM_S = 2 };                        /* the sleeper among the threads; 0 and 1: the wakers */
 enum { MM_T, MM_H, MM_W, MM_LOCS, MM_WMAX = 14, MM_PMAX = 6, MM_CAP = 1 << 20 };
 typedef struct { uint8_t p[MM_LOCS]; } mm_view_t;
 typedef struct { uint8_t v, rmw; mm_view_t w; } mm_msg_t;
 typedef struct {
-  uint8_t nt, nh, nw, bell, k_pc, k_bit, left, s_pc, wish, seen_t, seen_h, pad;
+  uint8_t nt, nh, nw, bell, k_pc[2], k_bit[2], left[2], s_pc, wish, seen_t, seen_h, pad;
   mm_view_t t[MM_PMAX], h[MM_PMAX];
   mm_msg_t m[MM_WMAX];
-  mm_view_t cur[2], acq[2], rel[2], sc, kern;
+  mm_view_t cur[3], acq[3], rel[3], sc, kern;
 } mm_t;
-typedef struct { bool first_rule, no_fence_sleeper, no_fence_waker, bell_orders; } mm_opt_t;
+typedef struct { bool first_rule, no_fence_sleeper, no_fence_waker, bell_orders, two, same; } mm_opt_t;
 static mm_t *g_mm;
 static unsigned *g_mm_hash, g_mm_n;
 static mm_opt_t g_mmo;
@@ -284,7 +372,7 @@ static void mm_insert(mm_t *s, int p) {
   for (int i = 0; i < s->nw; i++) {
     if (i != p) MOVE(s->m[i].w);
   }
-  for (int t = 0; t < 2; t++) {
+  for (int t = 0; t < 3; t++) {
     MOVE(s->cur[t]);
     MOVE(s->acq[t]);
     MOVE(s->rel[t]);
@@ -300,64 +388,65 @@ static void mm_raise(mm_view_t *v, int loc, int p) {
 
 /* The sleeper writes its word: at any place behind what it has seen, but not between a message and the exchange that read it */
 static void mm_store(const mm_t *o, uint8_t v, bool release, uint8_t next) {
-  for (int p = o->cur[1].p[MM_W] + 1; p <= o->nw; p++) {
+  for (int p = o->cur[MM_S].p[MM_W] + 1; p <= o->nw; p++) {
     if (p < o->nw && o->m[p].rmw) continue;
     mm_t s = *o;
     mm_insert(&s, p);
-    s.cur[1].p[MM_W] = (uint8_t)p;
-    mm_raise(&s.acq[1], MM_W, p);
+    s.cur[MM_S].p[MM_W] = (uint8_t)p;
+    mm_raise(&s.acq[MM_S], MM_W, p);
     s.m[p].v = v;
-    s.m[p].w = release ? s.cur[1] : s.rel[1];
+    s.m[p].w = release ? s.cur[MM_S] : s.rel[MM_S];
     mm_raise(&s.m[p].w, MM_W, p);
     s.s_pc = next;
     mm_add(&s);
   }
 }
 
-static void mm_waker(const mm_t *o) {
+static void mm_waker(const mm_t *o, int t) {
   mm_t s;
-  switch (o->k_pc) {
+  switch (o->k_pc[t]) {
     case 0:                                /* publishes: a release store of a position */
-      for (int bit = 1; o->left && bit <= 2; bit++) {
+      for (int bit = 1; o->left[t] && bit <= 2; bit++) {
+        if (g_mmo.two && bit != t + 1) continue;      /* (each has a position of its own) */
         s = *o;
-        s.left--;
-        s.k_bit = (uint8_t)bit;
+        s.left[t]--;
+        s.k_bit[t] = g_mmo.same ? 3 : (uint8_t)bit;
         const int loc = bit == TLS_WANT_DATA ? MM_T : MM_H, p = loc == MM_T ? s.nt++ : s.nh++;
-        s.cur[0].p[loc] = (uint8_t)p;
-        mm_raise(&s.acq[0], loc, p);
-        (loc == MM_T ? s.t : s.h)[p] = s.cur[0];
-        s.k_pc = 1;
+        s.cur[t].p[loc] = (uint8_t)p;
+        mm_raise(&s.acq[t], loc, p);
+        (loc == MM_T ? s.t : s.h)[p] = s.cur[t];
+        s.k_pc[t] = 1;
         mm_add(&s);
       }
       break;
     case 1:
       s = *o;
-      if (!g_mmo.no_fence_waker) mm_fence(&s, 0);
-      s.k_pc = 2;
+      if (!g_mmo.no_fence_waker) mm_fence(&s, t);
+      s.k_pc[t] = 2;
       mm_add(&s);
       break;
     case 2:                                /* the relaxed look */
-      for (int p = o->cur[0].p[MM_W]; p < o->nw; p++) {
+      for (int p = o->cur[t].p[MM_W]; p < o->nw; p++) {
         s = *o;
-        s.cur[0].p[MM_W] = (uint8_t)p;
-        s.acq[0] = mm_join(s.acq[0], s.m[p].w);
-        mm_raise(&s.acq[0], MM_W, p);
-        s.k_pc = s.m[p].v & s.k_bit ? 3 : 0;
+        s.cur[t].p[MM_W] = (uint8_t)p;
+        s.acq[t] = mm_join(s.acq[t], s.m[p].w);
+        mm_raise(&s.acq[t], MM_W, p);
+        s.k_pc[t] = s.m[p].v & s.k_bit[t] ? 3 : 0;
         mm_add(&s);
       }
       break;
     case 3:                                /* the exchange, acq_rel */
-      for (int p = o->cur[0].p[MM_W]; p < o->nw; p++) {
+      for (int p = o->cur[t].p[MM_W]; p < o->nw; p++) {
         if (p + 1 < o->nw && o->m[p + 1].rmw) continue;
         s = *o;
         const uint8_t old = s.m[p].v;
         const mm_view_t w = s.m[p].w;
         mm_insert(&s, p + 1);
-        s.cur[0] = mm_join(s.cur[0], w);
-        s.cur[0].p[MM_W] = (uint8_t)(p + 1);
-        s.acq[0] = mm_join(s.acq[0], s.cur[0]);
-        s.m[p + 1] = (mm_msg_t){ .v = 0, .rmw = 1, .w = mm_join(s.cur[0], w) };
-        s.k_pc = (g_mmo.first_rule ? (old & s.k_bit) != 0 : old != 0) ? 4 : 0;
+        s.cur[t] = mm_join(s.cur[t], w);
+        s.cur[t].p[MM_W] = (uint8_t)(p + 1);
+        s.acq[t] = mm_join(s.acq[t], s.cur[t]);
+        s.m[p + 1] = (mm_msg_t){ .v = 0, .rmw = 1, .w = mm_join(s.cur[t], w) };
+        s.k_pc[t] = (g_mmo.first_rule ? (old & s.k_bit[t]) != 0 : old != 0) ? 4 : 0;
         mm_add(&s);
       }
       break;
@@ -365,20 +454,20 @@ static void mm_waker(const mm_t *o) {
       s = *o;
       s.bell = 1;
       if (g_mmo.bell_orders) {
-        s.kern = s.cur[0] = mm_join(s.cur[0], s.kern);
-        s.acq[0] = mm_join(s.acq[0], s.cur[0]);
+        s.kern = s.cur[t] = mm_join(s.cur[t], s.kern);
+        s.acq[t] = mm_join(s.acq[t], s.cur[t]);
       }
-      s.k_pc = 0;
+      s.k_pc[t] = 0;
       mm_add(&s);
   }
 }
 
 /* An acquire load of a position by the sleeper */
 static bool mm_look(mm_t *s, int loc, int p) {
-  if (p < s->cur[1].p[loc]) return false;
-  s->cur[1].p[loc] = (uint8_t)p;
-  s->cur[1] = mm_join(s->cur[1], (loc == MM_T ? s->t : s->h)[p]);
-  s->acq[1] = mm_join(s->acq[1], s->cur[1]);
+  if (p < s->cur[MM_S].p[loc]) return false;
+  s->cur[MM_S].p[loc] = (uint8_t)p;
+  s->cur[MM_S] = mm_join(s->cur[MM_S], (loc == MM_T ? s->t : s->h)[p]);
+  s->acq[MM_S] = mm_join(s->acq[MM_S], s->cur[MM_S]);
   return true;
 }
 
@@ -388,7 +477,7 @@ static void mm_sleeper(const mm_t *o) {
     case 0:                                /* does all work that it sees; then any wish */
       for (int p = 0; p < o->nt; p++) {
         for (int q = 0; q < o->nh; q++) {
-          for (uint8_t wish = 1; wish <= 3; wish++) {
+          for (uint8_t wish = g_mmo.same ? 3 : 1; wish <= 3; wish++) {
             s = *o;
             if (!mm_look(&s, MM_T, p) || !mm_look(&s, MM_H, q)) continue;
             s.seen_t = (uint8_t)p;
@@ -403,7 +492,7 @@ static void mm_sleeper(const mm_t *o) {
     case 1: mm_store(o, o->wish, true, 2); break;
     case 2:
       s = *o;
-      if (!g_mmo.no_fence_sleeper) mm_fence(&s, 1);
+      if (!g_mmo.no_fence_sleeper) mm_fence(&s, MM_S);
       s.s_pc = 3;
       mm_add(&s);
       break;
@@ -430,8 +519,8 @@ static void mm_sleeper(const mm_t *o) {
       s = *o;
       s.bell = 0;
       if (g_mmo.bell_orders) {
-        s.kern = s.cur[1] = mm_join(s.cur[1], s.kern);
-        s.acq[1] = mm_join(s.acq[1], s.cur[1]);
+        s.kern = s.cur[MM_S] = mm_join(s.cur[MM_S], s.kern);
+        s.acq[MM_S] = mm_join(s.acq[MM_S], s.cur[MM_S]);
       }
       s.s_pc = 0;
       mm_add(&s);
@@ -446,15 +535,17 @@ static unsigned mm_run(mm_opt_t opt, unsigned *states) {
   g_mmo = opt;
   mm_t s;
   memset(&s, 0, sizeof(s));
-  s.left = 2;
+  s.left[0] = opt.two ? 1 : 2;
+  s.left[1] = opt.two;
   s.nt = s.nh = s.nw = 1;
   mm_add(&s);
   unsigned lost = 0;
   for (unsigned i = 0; i < g_mm_n; i++) {
     const mm_t o = g_mm[i];
-    mm_waker(&o);
+    mm_waker(&o, 0);
+    mm_waker(&o, 1);
     mm_sleeper(&o);
-    if (o.s_pc == 6 && !o.bell && !o.left && o.k_pc == 0 && (((o.wish & TLS_WANT_DATA) && o.nt - 1 > o.seen_t) || ((o.wish & TLS_WANT_ROOM) && o.nh - 1 > o.seen_h))) lost++;
+    if (o.s_pc == 6 && !o.bell && !o.left[0] && !o.left[1] && o.k_pc[0] == 0 && o.k_pc[1] == 0 && (((o.wish & TLS_WANT_DATA) && o.nt - 1 > o.seen_t) || ((o.wish & TLS_WANT_ROOM) && o.nh - 1 > o.seen_h))) lost++;
   }
   *states = g_mm_n;
   free(g_mm);
@@ -470,12 +561,16 @@ static void test_memory_model(void) {
     { "the first rule", { .first_rule = true, .bell_orders = true }, true },
     { "no fence of the sleeper", { .no_fence_sleeper = true, .bell_orders = true }, true },
     { "no fence of the waker", { .no_fence_waker = true, .bell_orders = true }, true },
+    { "two wakers", { .bell_orders = true, .two = true }, false },
+    { "two wakers for one bit", { .bell_orders = false, .two = true, .same = true }, false },
+    { "two wakers, the first rule", { .first_rule = true, .bell_orders = true, .two = true }, true },
+    { "two wakers for one bit, no fence of theirs", { .no_fence_waker = true, .bell_orders = true, .two = true, .same = true }, true },
   };
   for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
     unsigned n;
     const unsigned lost = mm_run(t[i].o, &n);
     printf("  %s: %u states, %u lost\n", t[i].what, n, lost);
-    CHECK((lost > 0) == t[i].loses && n > 100000);
+    CHECK((lost > 0) == t[i].loses && n > 10000);
   }
 }
 
@@ -637,6 +732,98 @@ static void test_sleep(void) {
   close(bell);
 }
 
+/* ---- the transfer thread with its bell ---- */
+
+typedef struct { tls_xout_t *x; int n; bool sent, done; _Atomic int64_t over_us; } tx_t;
+static void *tx_thread(void *arg) {
+  tx_t *const t = arg;
+  static uint8_t m[400];
+  t->sent = true;
+  for (int i = 0; t->sent && i < t->n; i++) t->sent = tls_x_send(t->x, m, sizeof(m));
+  t->done = tls_x_finish(t->x, t->sent);
+  atomic_store(&t->over_us, now_us());
+  tls_x_gone(t->x);
+  return NULL;
+}
+
+static bool in_10s(_Atomic uint32_t *w, uint32_t v) {
+  for (int i = 0; i < 10000 && atomic_load(w) != v; i++) nap_us(1000);
+  return atomic_load(w) == v;
+}
+
+static void test_transfer_thread(void) {
+  printf("[bells: the transfer thread]\n");
+  enum { WHOLE = 0, STOPPED, STOPPED_AT_END, TOO_SLOW, LEFT, NO_KQUEUE, N };
+  tls_link_mem_t *const mem = aligned_alloc(4096, sizeof(*mem));
+  tls_xfers_t *const t = malloc(sizeof(*t));
+  static uint8_t buf[TLS_FRAME_MAX];
+  const int xbell = bell_new(), tbell = bell_new(), kq = kq_new(xbell), tkq = kq_new(tbell);
+  struct kevent u;
+  EV_SET(&u, 1, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+  CHECK(kevent(kq, &u, 1, NULL, 0, NULL) == 0);
+  for (int k = 0; k < N; k++) {
+    memset(mem, 0, sizeof(*mem));
+    tls_xfers_init(t);
+    tls_xfers_link(t, mem, 1);
+    t->cap = 1024;                         /* two messages */
+    tls_xmem_t *const m = &mem->x[0];
+    _Atomic uint64_t late = 0;
+    tls_rings_t mine = { 0 };
+    tls_xout_t *const x = tls_xfers_take(t, 0, 0, 1, k == TOO_SLOW ? 150 : 0, 0, now_us() / 1000);
+    tls_xfers_named(t, 0);
+    tls_sleeper_init(&x->sleeper, k == NO_KQUEUE ? xbell : kq, xbell, &m->wait.v, &late);
+    x->sleeper.net_ms = 20000;             /* (what follows comes by the bell or not at all) */
+    x->t_wait = &mem->t_wait.v;
+    x->t_bell = tbell;
+    atomic_store(&mem->t_wait.v, TLS_WANT_DATA);
+    tx_t a = { .x = x, .n = k == STOPPED_AT_END ? 2 : 5 };
+    pthread_t th;
+    const int64_t t0 = now_us();
+    /* those two end by themselves, after 150 ms and at once: a host that stands still in between must not make this test look at what is over */
+    const bool alone = k == TOO_SLOW || k == NO_KQUEUE;
+    if (pthread_create(&th, NULL, tx_thread, &a) != 0) DIE("pthread_create");
+    if (!alone) {
+      CHECK(in_10s(&m->wait.v, TLS_WANT_ROOM) && rang(tkq) && atomic_load(&mem->t_wait.v) == 0 && atomic_load(&m->tail.v) == 864);      /* karidns-tls was rung; the thread sleeps for room, or for the release */
+      CHECK((atomic_load(&m->end.v) != 0) == (k == STOPPED_AT_END) && atomic_load(&x->runs));
+      atomic_store(&mem->t_wait.v, TLS_WANT_DATA);      /* (karidns-tls sleeps again: it is rung for the end as well) */
+    }
+    if (k == WHOLE) {                      /* karidns-tls takes one, rings, ...; at the end it gives the channel back */
+      tls_ring_t rd;
+      tls_frame_t f;
+      tls_broken_t why;
+      tls_ring_x_reader(&rd, m, 1024);
+      for (int got = 0; got < 5 && now_us() - t0 < 10000000;) {
+        if (tls_ring_get(&rd, &f, buf, &why) == 1) got++;
+        tls_bell(&m->wait.v, TLS_WANT_ROOM, &mine, xbell);
+      }
+      while (atomic_load(&m->end.v) == 0 && now_us() - t0 < 10000000) nap_us(1000);
+      nap_us(20000);
+      CHECK(atomic_load(&m->end.v) == tls_x_end(1, TLS_X_COMPLETE, 5 * 432) && atomic_load(&x->runs));      /* (it waits for the release) */
+      atomic_store(&m->rel.v, 1);
+      tls_bell(&m->wait.v, TLS_WANT_ROOM, &mine, xbell);
+    } else if (k == STOPPED || k == STOPPED_AT_END) {
+      tls_xfers_closed(t, 0, 1);
+    } else if (k == LEFT) {
+      atomic_store(&m->rel.v, 1);
+      tls_bell(&m->wait.v, TLS_WANT_ROOM, &mine, xbell);
+    }
+    pthread_join(th, NULL);
+    CHECK(atomic_load(&a.over_us) - t0 < 15000000 && !atomic_load(&x->runs) && a.done == (k == WHOLE) && a.sent == (k == WHOLE || k == STOPPED_AT_END) && atomic_load(&late) == 0);
+    CHECK(rang(tkq) && atomic_load(&mem->t_wait.v) == 0);
+    if (k != WHOLE) CHECK(atomic_load(&m->end.v) == tls_x_end(1, TLS_X_ABORTED, 864) && x->why != NULL);
+    if (k == NO_KQUEUE) CHECK(strstr(x->why, "kevent failed"));
+    if (k == TOO_SLOW) CHECK(atomic_load(&a.over_us) - t0 > 50000 && strstr(x->why, "idle"));
+    while (rang(kq)) {}
+    while (rang(tkq)) {}
+  }
+  close(kq);
+  close(tkq);
+  close(xbell);
+  close(tbell);
+  free(t);
+  free(mem);
+}
+
 /* ---- the two fences ----
  * One thread publishes and rings, the other one wishes and looks, both as soon as a round begins.  Lost: 2 s later there is work, and there was no bell */
 static struct {
@@ -707,6 +894,7 @@ typedef struct {                           /* of the test, shared by both partie
   _Atomic uint64_t word[2], bell[2], onway[2], lost[2], max_us[2];      /* what a sleep that the net ended found */
   _Atomic uint32_t bad[2];                 /* tls_broken_t + 1 of the party that called the link broken */
   _Atomic uint32_t wrong;                  /* contents that are not what was sent */
+  _Atomic uint64_t xfers, xmsgs, xcut;     /* transfers that were complete, their messages, those whose client had gone */
 } ctl_t;
 
 typedef struct {
@@ -717,6 +905,7 @@ typedef struct {
   int net_ms;
   bool ticker;                             /* the Backend also wakes up after 50 us, for another reason, while it waits for queries */
   bool first_rule;
+  uint32_t xfer, xlen;                     /* every n-th query is answered by a transfer, a thread of its own: up to 40 messages of up to xlen octets */
   int lost_ms;                             /* a bell that does not come for so long is lost */
 } pair_t;
 
@@ -726,6 +915,7 @@ typedef struct {
   ctl_t *ctl;
   int bell[2];                             /* 0: wakes the Backend, 1: karidns-tls */
   int chan[2];                             /* the opening messages */
+  int xbell[TLS_XFER_CHANNELS];            /* wake the transfer threads */
 } link_t;
 
 /* ---- the watchman ----
@@ -799,6 +989,7 @@ static link_t link_new(void) {
   atomic_store(&g_watch->linked, true);
   link_t l = { .mem = &g_watch->mem, .stats = &g_watch->stats, .ctl = &g_watch->ctl, .bell = { bell_new(), bell_new() } };
   if (pipe2(l.chan, O_CLOEXEC | O_NONBLOCK) != 0) DIE("pipe2");
+  for (uint32_t i = 0; i < TLS_XFER_CHANNELS; i++) l.xbell[i] = bell_new();
   return l;
 }
 
@@ -806,6 +997,7 @@ static void link_free(link_t *l) {
   atomic_store(&g_watch->linked, false);
   close(l->bell[0]);
   close(l->bell[1]);
+  for (uint32_t i = 0; i < TLS_XFER_CHANNELS; i++) close(l->xbell[i]);
   close(l->chan[0]);
   close(l->chan[1]);
 }
@@ -861,6 +1053,45 @@ static bool answer(tls_back_t *b, const tls_query_t *q, uint8_t size, uint8_t fi
   return tls_back_end(b, q, ans, len);
 }
 
+/* The transfer threads: messages of one octet over and over, but for the second one, which says that more will come */
+typedef struct { pthread_t th; bool there; tls_xout_t *x; uint32_t n, len; uint8_t fill; ctl_t *ctl; } xthread_t;
+static void *xfer_thread(void *arg) {
+  xthread_t *const h = arg;
+  uint8_t *const m = malloc(TLS_FRAME_MAX);
+  bool ok = true;
+  for (uint32_t i = 1; ok && i <= h->n; i++) {
+    const uint32_t len = 12 + (h->len * i / h->n);
+    memset(m, h->fill, len);
+    if (i < h->n) m[1] = (uint8_t)~h->fill;
+    ok = tls_x_send(h->x, m, len);
+  }
+  ok = tls_x_finish(h->x, ok) && ok;
+  atomic_fetch_add(ok ? &h->ctl->xfers : &h->ctl->xcut, 1);
+  if (!ok && !strstr(h->x->why, "connection has ended") && !strstr(h->x->why, "client has closed")) atomic_fetch_add(&h->ctl->wrong, 1);
+  free(m);
+  tls_x_gone(h->x);
+  return NULL;
+}
+
+/* The answer to q is a transfer.  false: no channel */
+static bool answer_xfer(const link_t *l, const pair_t *p, tls_back_t *b, tls_xfers_t *t, xthread_t *th, const int *kq, const tls_query_t *q, uint8_t fill) {
+  const int i = tls_xfers_free(t);
+  if (i < 0) return false;
+  if (th[i].there) pthread_join(th[i].th, NULL);
+  tls_xout_t *const x = tls_xfers_take(t, i, q->slot, q->gen, 60000, 0, now_us() / 1000);
+  tls_sleeper_init(&x->sleeper, kq[i], l->xbell[i], &l->mem->x[i].wait.v, &l->stats->late_wakes);
+  x->sleeper.net_ms = p->net_ms;
+  x->t_wait = &l->mem->t_wait.v;
+  x->t_bell = l->bell[1];
+  th[i] = (xthread_t){ .x = x, .n = 1 + q->qid * 7 % 40, .len = p->xlen, .fill = fill, .ctl = l->ctl };
+  th[i].there = pthread_create(&th[i].th, NULL, xfer_thread, &th[i]) == 0;
+  const int r = th[i].there ? tls_back_xfer(b, q, (uint32_t)i, x->use) : 0;
+  if (r < 0) atomic_fetch_add(&l->ctl->wrong, 1);
+  if (r > 0) tls_xfers_named(t, i);
+  else tls_xfers_unnamed(t, i, th[i].there);
+  return true;
+}
+
 /* The loop of kd-tls, with answers of its own */
 enum { PARKED = 4096 };
 typedef struct { tls_query_t q; uint8_t size, fill; } parked_t;
@@ -869,7 +1100,18 @@ static void run_backend(const link_t *l, const pair_t *p) {
   tls_slot_t *const slot = calloc(p->conns, sizeof(*slot));
   uint8_t *const buf = malloc(TLS_FRAME_MAX), *const ans = malloc(TLS_FRAME_MAX);
   parked_t *const parked = malloc(PARKED * sizeof(*parked));
-  uint32_t nparked = 0, asked = 0;
+  uint32_t nparked = 0, asked = 0, xasked = 0, tick = 0;
+  tls_xfers_t *const t = malloc(sizeof(*t));
+  xthread_t *const th = calloc(TLS_XFER_CHANNELS, sizeof(*th));
+  int xkq[TLS_XFER_CHANNELS];
+  tls_xfers_init(t);
+  tls_xfers_link(t, l->mem, 1);
+  for (uint32_t i = 0; i < TLS_XFER_CHANNELS; i++) {
+    struct kevent u;
+    xkq[i] = kq_new(l->xbell[i]);
+    EV_SET(&u, 1, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    if (kevent(xkq[i], &u, 1, NULL, 0, NULL) < 0) DIE("kevent");
+  }
   tls_sleeper_t s;
   struct kevent ev[4];
   const int kq = kq_new(l->bell[0]);
@@ -882,13 +1124,23 @@ static void run_backend(const link_t *l, const pair_t *p) {
     tls_back_event_t r = TLS_B_NONE;
     int n = 0;
     if (!tls_back_tick(&b, now_us() / 1000)) break;
+    if (tick != b.tick) {
+      tick = b.tick;
+      const tls_broken_t bad = tls_xfers_tick(t, tick);
+      if (bad != TLS_OK) {
+        tls_back_break(&b, bad);
+        break;
+      }
+    }
     for (; n < 64; n++) {
       r = tls_back_next(&b, &e, buf);
       if (r <= TLS_B_FULL) break;
+      if (r == TLS_B_CLOSED) tls_xfers_closed(t, e.q.slot, e.q.gen);
       if (r != TLS_B_QUERY) continue;
       spin(p->work_us);
       if (e.len != 60 || buf[59] != (uint8_t)e.q.slot) atomic_fetch_add(&l->ctl->wrong, 1);
-      if (p->park && ++asked % p->park == 0 && nparked < PARKED) parked[nparked++] = (parked_t){ e.q, buf[0], buf[1] };
+      if (p->xfer && ++xasked % p->xfer == 0 && answer_xfer(l, p, &b, t, th, xkq, &e.q, buf[1])) {}
+      else if (p->park && ++asked % p->park == 0 && nparked < PARKED) parked[nparked++] = (parked_t){ e.q, buf[0], buf[1] };
       else if (!answer(&b, &e.q, buf[0], buf[1], p->alen, ans)) atomic_fetch_add(&l->ctl->wrong, 1);
       if (n % 16 == 15) tls_bell(&l->mem->t_wait.v, TLS_WANT_DATA, &l->mem->b_rings, l->bell[1]);
     }
@@ -921,11 +1173,24 @@ static void run_backend(const link_t *l, const pair_t *p) {
   }
   atomic_store(&l->ctl->naps[0], s.naps);
   if (b.broken) atomic_store(&l->ctl->bad[0], b.broken + 1u);
+  tls_xfers_down(t);
+  for (uint32_t i = 0; i < TLS_XFER_CHANNELS; i++) {
+    if (th[i].there) pthread_join(th[i].th, NULL);
+    close(xkq[i]);
+  }
+  free(t);
+  free(th);
   close(kq);
   free(slot);
   free(buf);
   free(ans);
   free(parked);
+}
+
+static void ring_threads(const link_t *l, tls_front_t *f) {
+  for (uint32_t r = tls_front_rings(f), i = 0; r; r >>= 1, i++) {
+    if (r & 1) tls_bell(&l->mem->x[i].wait.v, TLS_WANT_ROOM, &l->mem->t_rings, l->xbell[i]);
+  }
 }
 
 /* The loop of karidns-tls, with clients that ask `depth` questions at once and the next one with each answer; now and then one leaves */
@@ -951,6 +1216,8 @@ static void run_front(const link_t *l, const pair_t *p) {
     const int n = tls_front_answers(&f, 64, buf, now);
     if (n < 0) break;
     if (n > 0) tls_bell(&l->mem->b_wait.v, TLS_WANT_ROOM, &l->mem->t_rings, l->bell[0]);
+    if (tls_front_transfers(&f, buf, now) < 0) break;
+    ring_threads(l, &f);
     tls_open_msg_t m;
     while (read(l->chan[0], &m, sizeof(m)) == sizeof(m)) {
       tls_conn_t *const c = tls_front_open(&f, &m, true, now);
@@ -985,7 +1252,12 @@ static void run_front(const link_t *l, const pair_t *p) {
             break;
           }
           spin(p->work_us);
+          const bool more = out[at + 3] != out[at + 2];      /* (a transfer that goes on) */
           at += 2 + len;
+          if (more) {
+            atomic_fetch_add_explicit(&l->ctl->xmsgs, 1, memory_order_relaxed);
+            continue;
+          }
           owed[c->slot]++;
           atomic_fetch_add_explicit(&l->ctl->answers, 1, memory_order_relaxed);
         }
@@ -999,6 +1271,7 @@ static void run_front(const link_t *l, const pair_t *p) {
     if (f.broken) break;
     if (put) tls_bell(&l->mem->b_wait.v, TLS_WANT_DATA, &l->mem->t_rings, l->bell[0]);
     const int64_t next = tls_front_tick(&f, now);
+    ring_threads(l, &f);
     bool more = n == 64 || f.serve.head;
     for (uint32_t i = 0; i < p->conns && !more; i++) more = owed[i] && tls_front_reads(&conn[i]);
     if (more) continue;
@@ -1040,7 +1313,10 @@ static bool pair_run(const pair_t *p, long ms, bool threads, bool quiet) {
   pid_t clock = 0;                         /* the clock of the test: a process of its own, both parties are busy.  Before the thread: the watchman, above */
   if ((clock = test_fork()) == 0) {
     const int64_t end = now_us() + ms * 1000;
-    while ((now_us() < end || (!atomic_load(&l.ctl->answers) && now_us() < end + 60000000)) && !atomic_load(&l.ctl->stop)) nap_us(5000);
+    ctl_t *const c = l.ctl;                /* (on a host that stands still nothing has happened by then: what the test looks for is waited for) */
+#define NOTHING_YET (!atomic_load(&c->answers) || (p->xfer && (!atomic_load(&c->xfers) || !atomic_load(&c->xmsgs))))
+    while ((now_us() < end || (NOTHING_YET && now_us() < end + 60000000)) && !atomic_load(&c->stop)) nap_us(5000);
+#undef NOTHING_YET
     atomic_store(&l.ctl->stop, true);
     const uint64_t one = 1;
     for (int i = 0; i < 2; i++) (void)!write(l.bell[i], &one, sizeof(one));
@@ -1074,6 +1350,11 @@ static bool pair_run(const pair_t *p, long ms, bool threads, bool quiet) {
              (unsigned long long)atomic_load(&c->onway[i]), (unsigned long long)atomic_load(&c->max_us[i]), (unsigned long long)atomic_load(&c->lost[i]));
     }
   }
+  if (p->xfer) {
+    if (!quiet) printf("    transfers: %llu complete, %llu whose client had gone, %llu messages\n", (unsigned long long)atomic_load(&c->xfers), (unsigned long long)atomic_load(&c->xcut), (unsigned long long)atomic_load(&c->xmsgs));
+    CHECK(atomic_load(&c->xfers) > 0 && atomic_load(&c->xmsgs) > 0);
+    for (uint32_t i = 0; i < TLS_XFER_CHANNELS; i++) CHECK(atomic_load(&l.mem->x[i].rings.taken) == atomic_load(&l.mem->x[i].rings.rung));
+  }
   const bool kept = atomic_load(&c->lost[0]) + atomic_load(&c->lost[1]) == 0;
   CHECK(st == 0 && atomic_load(&c->bad[0]) == 0 && atomic_load(&c->bad[1]) == 0 && atomic_load(&c->wrong) == 0 && atomic_load(&c->answers) > 0);
   CHECK(atomic_load(&l.stats->memory_closes) == 0 && atomic_load(&l.stats->unanswered) == 0);
@@ -1096,6 +1377,10 @@ static const pair_t k_pairs[] = {
   { .conns = 200, .depth = 16, .alen = 20000, .work_us = 2, .net_ms = 20, .lost_ms = 10000, .ticker = true, .gap_us = 1000, .gap_every = 7 },
   { .conns = 200, .depth = 16, .alen = 60000, .park = 3, .net_ms = 20, .lost_ms = 10000, .ticker = true, .gap_us = 300, .gap_every = 2 },
   { .conns = 40, .depth = 1, .alen = 60000, .net_ms = 20, .lost_ms = 10000, .ticker = true, .gap_us = 1000, .gap_every = 1 },      /* that of the control */
+  /* transfers: up to 32 threads, kd-tls and karidns-tls on one word, and each thread on its own */
+  { .conns = 40, .depth = 2, .alen = 200, .net_ms = 1000, .lost_ms = 10000, .xfer = 3, .xlen = 20000 },
+  { .conns = 2, .depth = 2, .alen = 100, .net_ms = 2, .lost_ms = 10000, .ticker = true, .xfer = 1, .xlen = 100 },
+  { .conns = 8, .depth = 4, .alen = 100, .net_ms = 20, .lost_ms = 10000, .ticker = true, .gap_us = 300, .gap_every = 2, .xfer = 2, .xlen = 60000 },
 };
 #define PAIRS (sizeof(k_pairs) / sizeof(k_pairs[0]))
 /* the setting in which the first rule must lose: the Backend wakes up for other reasons while karidns-tls stands between look and exchange, fills the A ring, and sleeps for ROOM */
@@ -1328,6 +1613,7 @@ int main(int argc, char **argv) {
   } else if (argc == 2 && strcmp(argv[1], "bells") == 0) {
     test_bell();
     test_sleep();
+    test_transfer_thread();
   } else if (argc == 3 && strcmp(argv[1], "fences") == 0) {
     part(3600, "the fences");
     test_fences((uint32_t)strtoul(argv[2], NULL, 10));
@@ -1342,9 +1628,11 @@ int main(int argc, char **argv) {
 #endif
   } else {
     test_interleavings();
+    test_wakers();
     if (!THREADS_ONLY) test_memory_model();
     test_bell();
     test_sleep();
+    test_transfer_thread();
     test_pairs(700);
 #if !THREADS_ONLY
     printf("[both sides alive: the control with the first rule]\n");

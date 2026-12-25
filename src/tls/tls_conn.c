@@ -127,8 +127,15 @@ static uint32_t gate(const tls_front_t *f) {
   return g > TLS_GATE_MAX ? TLS_GATE_MAX : g < TLS_GATE_MIN ? TLS_GATE_MIN : g;
 }
 
+/* What waits for the client besides the message of a transfer, which has a limit of its own (one for each connection).  Would that count, no query would be sent beside a transfer: with many
+ * connections a gate is less than such a message.  (While the message is being put into `out` there is less of it than x_left says) */
+static uint32_t own_octets(const tls_conn_t *c) {
+  const uint32_t behind = c->out.octets - c->x_front;
+  return c->out.octets - (c->x_left < behind ? c->x_left : behind);
+}
+
 static bool has_query(const tls_front_t *f, const tls_conn_t *c) {
-  return (c->state == TLS_C_UP || c->state == TLS_C_DRAIN) && tls_front_whole(c) && c->nopen < TLS_OPEN_MAX && c->out.octets < gate(f);
+  return (c->state == TLS_C_UP || c->state == TLS_C_DRAIN) && tls_front_whole(c) && c->nopen < TLS_OPEN_MAX && own_octets(c) < gate(f);
 }
 
 static bool has_frame(const tls_front_t *f, const tls_conn_t *c) { return c->state == TLS_C_GONE ? c->sock_closed : c->say_ready || has_query(f, c); }
@@ -137,8 +144,31 @@ static void send_later(tls_front_t *f, tls_conn_t *c) {
   if (has_frame(f, c)) LIST_ADD(&f->send, c, in_send, next_send);
 }
 
+/* ---- transfer channels ---- */
+
+/* The use of a channel is given back, once for each XFER.  Release: the head as we left it is seen by whoever sees this.  The Backend may begin the next use at once */
+static void x_release(tls_front_t *f, uint32_t i, uint32_t use) {
+  atomic_store_explicit(&f->xmem[i].rel.v, use, memory_order_release);
+  f->x_rings |= 1u << i;
+}
+
+static void x_over(tls_front_t *f, uint32_t i) {
+  tls_xin_t *const x = &f->x[i];
+  x_release(f, i, x->use);
+  x->use = 0;
+  f->nx--;
+  f->conn[x->slot].nx--;
+}
+
+static void x_all_over(tls_front_t *f, const tls_conn_t *c) {
+  for (uint32_t i = 0; c->nx > 0 && i < TLS_XFER_CHANNELS; i++) {
+    if (f->x[i].use && f->x[i].slot == c->slot) x_over(f, i);
+  }
+}
+
 /* The connection is over: its octets go at once, its place when CLOSED is in the ring */
 static void over(tls_front_t *f, tls_conn_t *c, tls_why_t why, bool clean) {
+  x_all_over(f, c);                        /* (before CLOSED: behind it nothing of this connection comes any more) */
   if (c->state == TLS_C_UP || c->state == TLS_C_DRAIN || c->state == TLS_C_LAST) f->up--;
   c->awaited = c->state == TLS_C_HANDSHAKE || c->state == TLS_C_LAST || c->say_ready;
   c->state = TLS_C_GONE;
@@ -147,6 +177,7 @@ static void over(tls_front_t *f, tls_conn_t *c, tls_why_t why, bool clean) {
   c->say_ready = false;
   c->nopen = 0;
   c->in_need = 0;
+  c->x_front = c->x_left = 0;
   queue_drop(&f->pool, &c->in);
   queue_drop(&f->pool, &c->out);
   f->blocked = 0;                          /* (it may have been the first in the row, and the next one needs less room) */
@@ -155,11 +186,11 @@ static void over(tls_front_t *f, tls_conn_t *c, tls_why_t why, bool clean) {
 
 /* After every change of what lies here for c */
 static void look_at_gate(const tls_front_t *f, tls_conn_t *c, int64_t now) {
-  if (c->in.octets + c->out.octets <= gate(f)) c->over_from = -1;
+  if (c->in.octets + own_octets(c) <= gate(f)) c->over_from = -1;
   else if (c->over_from < 0) c->over_from = now;
 }
 
-/* The pool is empty.  All gates together are half of it, so somebody is over his gate; the one who has been for the longest time goes.  Not the one with the most: that can be a client in the
+/* The pool is empty.  All gates together are half of it, and the messages of all transfers an eighth, so somebody is over his gate; the one who has been for the longest time goes.  Not the one with the most: that can be a client in the
  * middle of its one large answer, which is under its gate again after some round trips.  Those who fill the pool on purpose never are, because that means reading what they hold */
 static void evict(tls_front_t *f, int64_t now) {
   tls_conn_t *v = NULL;
@@ -208,7 +239,7 @@ static void next_message(const tls_front_t *f, tls_conn_t *c) {
 }
 
 static void drain_done(tls_front_t *f, tls_conn_t *c) {
-  if (c->state == TLS_C_DRAIN && !tls_front_whole(c) && c->nopen == 0 && c->out.octets == 0) over(f, c, TLS_WHY_CLIENT, true);
+  if (c->state == TLS_C_DRAIN && !tls_front_whole(c) && c->nopen == 0 && c->nx == 0 && c->out.octets == 0) over(f, c, TLS_WHY_CLIENT, true);
 }
 
 void tls_front_init(tls_front_t *f, tls_link_mem_t *mem, tls_conn_t *conn, uint32_t nconn, uint32_t nlisten, tls_chunk_t *chunk, uint32_t nchunk, uint32_t idle_ms, tls_shm_t *stats) {
@@ -221,6 +252,8 @@ void tls_front_init(tls_front_t *f, tls_link_mem_t *mem, tls_conn_t *conn, uint3
   f->pool.c = chunk;
   f->pool.n = nchunk;
   f->beat = &mem->t_beat.v;
+  f->xmem = mem->x;
+  f->x_cap = TLS_X_CAP;
   f->idle_ms = f->initial_ms = idle_ms;
   f->handshake_ms = TLS_HANDSHAKE_MS;
   f->stats = stats;
@@ -327,12 +360,16 @@ size_t tls_front_gather(const tls_front_t *f, const tls_conn_t *c, uint8_t *buf,
 void tls_front_sent(tls_front_t *f, tls_conn_t *c, size_t n, int64_t now) {
   if (n == 0 || n > c->out.octets) return;
   queue_eat(&f->pool, &c->out, n);
+  const uint32_t before = n < c->x_front ? (uint32_t)n : c->x_front, of_x = (uint32_t)n - before;
+  c->x_front -= before;
+  c->x_left -= of_x < c->x_left ? of_x : c->x_left;      /* (0: the next one may come, tls_front_work()) */
+  if (c->x_left == 0) c->x_front = 0;
   c->progress = now;
   look_at_gate(f, c, now);
   if (c->out.octets == 0) {
     c->idle_from = now;
     if (c->state == TLS_C_LAST) {
-      over(f, c, TLS_WHY_ASKED, true);
+      over(f, c, TLS_WHY_ASKED, !c->x_cut);
       return;
     }
     drain_done(f, c);
@@ -358,24 +395,32 @@ int tls_front_answers(tls_front_t *f, int max, uint8_t *buf, int64_t now) {
     if (r == 0) break;
     f->blocked = 0;                        /* (it may close the gate of the first in the row, or end it) */
     /* what the header must be, whatever the connection is */
-    if (h.type != TLS_F_ANSWER && h.type != TLS_F_NONE && h.type != TLS_F_CLOSE) return broken(f, TLS_BAD_FRAME);
-    if (h.flags != 0 || h.aux != 0 || (h.type == TLS_F_ANSWER ? h.len < 12 : h.len != 0) || (h.type == TLS_F_CLOSE && h.qid != 0)) return broken(f, TLS_BAD_FRAME);
+    const bool xfer = h.type == TLS_F_XFER;
+    const uint32_t ch = h.aux >> 24, use = h.aux & TLS_X_USE_MAX;
+    if (h.type != TLS_F_ANSWER && h.type != TLS_F_NONE && h.type != TLS_F_CLOSE && !xfer) return broken(f, TLS_BAD_FRAME);
+    if (h.flags != 0 || (xfer ? ch >= TLS_XFER_CHANNELS || use == 0 : h.aux != 0) || (h.type == TLS_F_ANSWER ? h.len < 12 : h.len != 0) || (h.type == TLS_F_CLOSE && h.qid != 0)) return broken(f, TLS_BAD_FRAME);
     if (h.slot >= f->nconn) return broken(f, TLS_BAD_SLOT);
+    if (xfer && f->x[ch].use) return broken(f, TLS_BAD_CHANNEL);      /* (a channel is used again only after we gave it back) */
     tls_conn_t *const c = &f->conn[h.slot];
     if (h.gen == 0 || h.gen > c->gen) return broken(f, TLS_BAD_SLOT);      /* (an older one is the answer to a connection that has ended meanwhile) */
     if (h.gen == c->gen && c->state == TLS_C_GONE && h.type == TLS_F_CLOSE) {
       c->awaited = true;                   /* (it had not heard of the end when it asked for it) */
       serve(f, c);
     }
-    if (h.gen < c->gen || c->state == TLS_C_GONE || c->state == TLS_C_FREE) continue;
+    if (h.gen < c->gen || c->state == TLS_C_GONE || c->state == TLS_C_FREE) {
+      if (xfer) x_release(f, ch, use);     /* (it crossed our CLOSED, or will: the thread is told, and the channel comes back) */
+      continue;
+    }
     if (c->state == TLS_C_HANDSHAKE || c->state == TLS_C_LAST || c->say_ready) return broken(f, TLS_BAD_STATE);      /* before our READY, behind its CLOSE */
     if (h.type == TLS_F_CLOSE) {
+      c->x_cut = c->nx > 0;                /* transfers are given up, but the message of one that lies in `out` goes out whole */
+      x_all_over(f, c);
       c->nopen = 0;
       c->state = TLS_C_LAST;
       c->deadline = now + TLS_LAST_MS;
       c->in_need = 0;
       queue_drop(&f->pool, &c->in);
-      if (c->out.octets == 0) over(f, c, TLS_WHY_ASKED, true);
+      if (c->out.octets == 0) over(f, c, TLS_WHY_ASKED, !c->x_cut);
       continue;
     }
     uint8_t k = 0;
@@ -387,6 +432,13 @@ int tls_front_answers(tls_front_t *f, int max, uint8_t *buf, int64_t now) {
       if (c->out.octets == 0) c->progress = now;
       if (!append(f, c, &c->out, l, 2, now) || !append(f, c, &c->out, buf, h.len, now)) continue;
       look_at_gate(f, c, now);
+    } else if (xfer) {
+      tls_xin_t *const x = &f->x[ch];
+      x->use = use;
+      x->slot = c->slot;
+      tls_ring_x_reader(&x->r, &f->xmem[ch], f->x_cap);
+      f->nx++;
+      c->nx++;
     } else {
       c->idle_from = now;
       drain_done(f, c);
@@ -395,6 +447,99 @@ int tls_front_answers(tls_front_t *f, int max, uint8_t *buf, int64_t now) {
     send_later(f, c);
   }
   return n;
+}
+
+#ifdef KARIDNS_UNIT_TEST
+void (*g_tls_test_x_gap)(void);
+#define X_GAP() do { if (g_tls_test_x_gap) g_tls_test_x_gap(); } while (0)
+#else
+#define X_GAP() do { } while (0)
+#endif
+
+typedef enum { X_BAD = -1, X_NOTHING = 0, X_DATA, X_CUT, X_ENDED } x_state_t;
+
+/* What there is in a channel that runs */
+static x_state_t x_look(const tls_front_t *f, uint32_t i) {
+  const tls_xin_t *const x = &f->x[i];
+  /* The end mark first (acquire), and only then the position: the thread writes them the other way round (release), so a mark that is here has the last position before it.  Looked at in the other
+   * order the position can be one from before the last message, and an honest Backend would be called broken */
+  const uint64_t end = atomic_load_explicit(&f->xmem[i].end.v, memory_order_acquire);
+  X_GAP();
+  const uint32_t tail = atomic_load_explicit(x->r.theirs, memory_order_acquire);
+  const uint32_t kind = end >> 40 == x->use ? (uint32_t)(end >> 32) & 0xff : (uint32_t)TLS_X_RUNS;
+  if (kind > TLS_X_ABORTED || (kind == TLS_X_COMPLETE && tail != (uint32_t)end)) return X_BAD;
+  if (kind == TLS_X_ABORTED) return X_CUT;
+  if (tail != x->r.pos) return X_DATA;
+  return kind == TLS_X_COMPLETE ? X_ENDED : X_NOTHING;
+}
+
+/* Of the channels of c that have a message, is it the turn of i? */
+static bool x_turn(const tls_front_t *f, const tls_conn_t *c, uint32_t i) {
+  uint32_t k = i;
+  for (uint32_t n = 1; c->nx > 1 && n <= TLS_XFER_CHANNELS; n++) {
+    k = (c->x_last + n) % TLS_XFER_CHANNELS;
+    if (f->x[k].use && f->x[k].slot == c->slot && tls_ring_any(&f->x[k].r)) break;
+  }
+  return k == i;
+}
+
+int tls_front_transfers(tls_front_t *f, uint8_t *buf, int64_t now) {
+  int n = 0;
+  uint32_t taken = 0;
+  if (f->broken) return -1;
+  const uint32_t first = f->x_first++;
+  for (uint32_t k = 0; f->nx > 0 && k < TLS_XFER_CHANNELS; k++) {
+    const uint32_t i = (first + k) % TLS_XFER_CHANNELS;
+    tls_xin_t *const x = &f->x[i];
+    if (!x->use) continue;
+    tls_conn_t *const c = &f->conn[x->slot];
+    const x_state_t what = x_look(f, i);
+    if (what == X_BAD) return broken(f, TLS_BAD_CHANNEL);
+    /* an end is acted on at once, whatever still waits for the client: the Backend counts on it */
+    if (what == X_CUT) {                   /* RFC 5936 2.3: the client considers the session terminated only when it sees that */
+      over(f, c, TLS_WHY_CUT, false);
+      n++;
+    } else if (what == X_ENDED) {
+      x_over(f, i);
+      c->progress = now;                   /* (from here on the 30 s of a client that does not read count for its last message) */
+      if (c->out.octets == 0) c->idle_from = now;
+      drain_done(f, c);
+      n++;
+    } else if (what == X_DATA && c->x_left == 0 && taken < TLS_X_TURN && x_turn(f, c, i)) {
+      tls_frame_t h;
+      tls_broken_t why = TLS_BAD_CHANNEL;
+      if (tls_ring_get(&x->r, &h, buf, &why) != 1) return broken(f, why);
+      if (h.type != TLS_F_DATA || h.flags != 0 || h.len < 12 || h.slot != i || h.gen != x->use || h.qid != 0 || h.aux != 0) return broken(f, TLS_BAD_FRAME);
+      f->x_rings |= 1u << i;
+      c->x_last = (uint8_t)i;
+      taken += 2 + h.len;
+      n++;
+      const uint8_t l[2] = { (uint8_t)(h.len >> 8), (uint8_t)h.len };
+      if (c->out.octets == 0) c->progress = now;
+      c->x_front = c->out.octets;
+      c->x_left = 2 + h.len;
+      if (!append(f, c, &c->out, l, 2, now) || !append(f, c, &c->out, buf, h.len, now)) continue;
+      look_at_gate(f, c, now);
+      serve(f, c);
+    }
+  }
+  return n;
+}
+
+/* Is there something for tls_front_transfers()? */
+static bool x_work(const tls_front_t *f) {
+  for (uint32_t i = 0; f->nx > 0 && i < TLS_XFER_CHANNELS; i++) {
+    if (!f->x[i].use) continue;
+    const x_state_t what = x_look(f, i);
+    if (what != X_NOTHING && (what != X_DATA || f->conn[f->x[i].slot].x_left == 0)) return true;
+  }
+  return false;
+}
+
+uint32_t tls_front_rings(tls_front_t *f) {
+  const uint32_t r = f->x_rings;
+  f->x_rings = 0;
+  return r;
 }
 
 int tls_front_queries(tls_front_t *f) {
@@ -450,7 +595,7 @@ int tls_front_queries(tls_front_t *f) {
 
 bool tls_front_work(void *arg) {
   tls_front_t *const f = arg;
-  if (f->broken || tls_ring_any(&f->a)) return true;
+  if (f->broken || tls_ring_any(&f->a) || x_work(f)) return true;
   if (!f->send.head) return false;
   const int64_t room = tls_ring_room(&f->q);
   return room < 0 || room >= (int64_t)f->blocked;
@@ -476,6 +621,9 @@ int64_t tls_front_tick(tls_front_t *f, int64_t now) {
       why = TLS_WHY_ASKED;
     } else if (c->state != TLS_C_UP && c->state != TLS_C_DRAIN) {
       continue;
+    } else if (c->nx > 0) {
+      look_at_gate(f, c, now);
+      continue;                            /* (the thread of the transfer has the limits: max-transfer-idle-out, max-transfer-time-out) */
     } else if (c->out.octets > 0) {
       look_at_gate(f, c, now);
       end = c->progress + TLS_STALL_MS;

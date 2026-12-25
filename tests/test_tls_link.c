@@ -5,6 +5,7 @@
  *   rings        every size of a message, round the end and round 2^32; full and empty; every position and every header that cannot be
  *   karidns-tls  every state and every deadline to the millisecond, the gate, the pool, who goes when it is empty; every rule for what the Backend sends
  *   Backend      every state and every limit to the tick, a CLOSE without room, the end of a query in every state; every rule for what karidns-tls sends
+ *   transfers    tls_xfer_cases.h: the channels, both sides (dns_tls_xfer.c)
  *   model        tls_link_model.h: both sides, the real code, against each other
  * Each check is there because a build without the rule fails it: tests/tls_link_mutants.pl.  The bells are in test_tls_bell.c.
  *
@@ -21,6 +22,7 @@
 #include <syslog.h>
 
 #include "dns_tls_conn.h"
+#include "dns_tls_xfer.h"
 #include "tls_conn.h"
 #include "tls_ring.h"
 
@@ -47,6 +49,7 @@ typedef struct {
   tls_chunk_t *chunk;
   tls_back_t b;
   tls_slot_t *slot;
+  tls_xfers_t t;
   uint8_t buf[TLS_FRAME_MAX];
 } world_t;
 
@@ -60,6 +63,9 @@ static world_t *world_new(uint32_t n, uint32_t chunks) {
   tls_front_init(&w->f, w->mem, w->conn, n, 4, w->chunk, chunks, 30000, &w->stats);
   tls_back_init(&w->b, w->slot, n, &w->stats);
   tls_back_link(&w->b, w->mem, 1, 0);
+  tls_xfers_init(&w->t);
+  for (uint32_t i = 0; i < TLS_XFER_CHANNELS; i++) w->t.x[i].sleeper.kq = -1;      /* (no thread sleeps here) */
+  tls_xfers_link(&w->t, w->mem, 1);
   return w;
 }
 
@@ -726,8 +732,20 @@ static void test_front_hostile(void) {
     { "READY", UP_1, TLS_F_READY, 0, 0, 0, 0, true, 0, TLS_BAD_FRAME },
     { "QUERY", UP_1, TLS_F_QUERY, 0, 12, 0, 0, true, 0, TLS_BAD_FRAME },
     { "CLOSED", UP_1, TLS_F_CLOSED, 0, 0, 0, 0, true, 0, TLS_BAD_FRAME },
-    { "XFER", UP_1, TLS_F_XFER, 0, 0, 0, 0, true, 0, TLS_BAD_FRAME },
-    { "type 8", UP_1, 8, 0, 0, 0, 0, true, 0, TLS_BAD_FRAME },
+    { "XFER", UP_1, TLS_F_XFER, 0, 0, 0, 0, true, 0x1f000001, TLS_OK },
+    { "XFER in channel 32", UP_1, TLS_F_XFER, 0, 0, 0, 0, true, 0x20000001, TLS_BAD_FRAME },
+    { "XFER of use 0", UP_1, TLS_F_XFER, 0, 0, 0, 0, true, 0x01000000, TLS_BAD_FRAME },
+    { "XFER with a flag", UP_1, TLS_F_XFER, 1, 0, 0, 0, true, 1, TLS_BAD_FRAME },
+    { "XFER with a payload", UP_1, TLS_F_XFER, 0, 12, 0, 0, true, 1, TLS_BAD_FRAME },
+    { "XFER for no query", UP_1, TLS_F_XFER, 0, 0, 0, 0, false, 1, TLS_BAD_QUERY },
+    { "XFER for a slot that is none", UP_1, TLS_F_XFER, 0, 0, 3, 0, true, 1, TLS_BAD_SLOT },
+    { "XFER for a later generation", UP_1, TLS_F_XFER, 0, 0, 0, 1, true, 1, TLS_BAD_SLOT },
+    { "XFER for an older generation", UP_1, TLS_F_XFER, 0, 0, 0, -1, true, 1, TLS_OK },
+    { "XFER for one that is over", OVER, TLS_F_XFER, 0, 0, 0, 0, true, 1, TLS_OK },
+    { "XFER in the handshake", SHAKING, TLS_F_XFER, 0, 0, 0, 0, false, 1, TLS_BAD_STATE },
+    { "XFER after the close", LAST, TLS_F_XFER, 0, 0, 0, 0, true, 1, TLS_BAD_STATE },
+    { "DATA", UP_1, TLS_F_DATA, 0, 12, 0, 0, true, 0, TLS_BAD_FRAME },
+    { "type 9", UP_1, 9, 0, 0, 0, 0, true, 0, TLS_BAD_FRAME },
     { "a flag", UP_1, TLS_F_ANSWER, 1, 12, 0, 0, true, 0, TLS_BAD_FRAME },
     { "aux", UP_1, TLS_F_ANSWER, 0, 12, 0, 0, true, 1, TLS_BAD_FRAME },
     { "an answer of 11 octets", UP_1, TLS_F_ANSWER, 0, 11, 0, 0, true, 0, TLS_BAD_FRAME },
@@ -1159,6 +1177,7 @@ static void test_back_hostile(void) {
   }
 }
 
+#include "tls_xfer_cases.h"
 #include "tls_link_model.h"
 
 int main(int argc, char **argv) {
@@ -1181,6 +1200,7 @@ int main(int argc, char **argv) {
     test_back_time();
     test_back_still();
     test_back_hostile();
+    test_xfer();
     test_model(argc > 1 ? strtoul(argv[1], NULL, 10) : 400, 1);
   }
   printf("%ld checks, %ld failed\n", g_checks, g_failed);
