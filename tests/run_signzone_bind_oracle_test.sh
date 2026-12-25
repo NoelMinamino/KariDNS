@@ -651,7 +651,7 @@ esac
                 smart_cmp ${q}_first in0 "-G cds:sha-256,cds:sha-384,cdnskey" || continue
                 dnssec-revoke $r -K kd $rk >/dev/null 2>&1 || exit 3
                 i=0
-                for o in "" "-x" "-z" "-P" "-G cds:sha-256,cds:sha-384,cdnskey" "-x -G cdnskey"; do
+                for o in "" "-x" "-z" "-P" "-G cds:sha-256,cds:sha-384,cdnskey" "-x -G cdnskey" "-R" "-Q"; do
                     i=$((i + 1)); smart_cmp ${q}_$i ${q}_first.b "$o"
                 done
                 [ -f ${q}_1.b ] && smart_cmp ${q}_again ${q}_1.b ""
@@ -662,22 +662,82 @@ esac
     for gone in private both; do
         rm -rf kd; mkdir kd
         ok_=$(dnssec-keygen -q -a $ALG -f KSK -K kd -P now -A now -P sync now $ZONE 2>/dev/null) || exit 3
-        dnssec-keygen -q -a $ALG -f KSK -K kd -P now -A now -P sync now $ZONE >/dev/null 2>&1 || exit 3
+        ok2=$(dnssec-keygen -q -a $ALG -f KSK -K kd -P now -A now -P sync now $ZONE 2>/dev/null) || exit 3
         dnssec-keygen -q -a $ALG -K kd -P now -A now $ZONE >/dev/null 2>&1 || exit 3
         smart_cmp off_${gone}_first in0 "-G cds:sha-256,cds:sha-384,cdnskey" || continue
         if [ $gone = private ]; then rm kd/$ok_.private; else rm kd/$ok_.private kd/$ok_.key; fi
         i=0
-        for o in "" "-P" "-G cds:sha-256" "-G cds:sha-384,cdnskey" "-G cds:sha-256,cds:sha-384,cdnskey" "-x" "-z"; do
+        for o in "" "-P" "-G cds:sha-256" "-G cds:sha-384,cdnskey" "-G cds:sha-256,cds:sha-384,cdnskey" "-x" "-z" "-R" "-Q"; do
             i=$((i + 1)); smart_cmp off_${gone}_$i off_${gone}_first.b "$o"
         done
         # and without -S, also when every signature is due: a signature of the KSK that is gone stays when its .key file is there, and not otherwise
-        for o in "" "-x" "-i 9000000" "-x -i 9000000" "-P"; do
+        for o in "" "-x" "-i 9000000" "-x -i 9000000" "-P" "-k kd/$ok2" "-k kd/$ok2 -i 9000000" "-k kd/$ok2 -x -i 9000000"; do
             dnssec-signzone -K kd $o -o $ZONE -f nf.b -j 0 -n 1 -s $INC -e $EXP -N keep -O full off_${gone}_first.b >nf.b.out 2>&1; brc=$?
             "$SZ" sign -K kd $o -o $ZONE -f nf.o -j 0 -n 1 -s $INC -e $EXP -N keep -O full off_${gone}_first.b >nf.o.out 2>&1; orc=$?
             nc=$((nc + 1))
             if [ "$brc" != "$orc" ]; then cmpfail "a KSK that is gone ($gone), without -S $o: BIND exit $brc, ours $orc" nf.b.out nf.o.out
             elif [ "$brc" = 0 ]; then perl "$HERE/signzone_compare.pl" nf.b nf.o >nf.cmp 2>&1 || cmpfail "a KSK that is gone ($gone), without -S $o: the zones differ" nf.cmp; fi
         done
+    done
+    # the KSK, or the ZSK, has signed the zone and is then kept elsewhere ("External:"): -R and -Q must not take its signatures away, with a Publish time in its file and without
+    for pub in "-P now" ""; do
+        rm -rf off kd; mkdir off kd
+        ek=$(dnssec-keygen -q -a $ALG -f KSK -K kd -P now -A now $ZONE 2>/dev/null) || exit 3
+        zk=$(dnssec-keygen -q -a $ALG -K kd -P now -A now $ZONE 2>/dev/null) || exit 3
+        for who in $ek $zk; do
+        q=held${pub:+p}; [ $who = $ek ] || { q=${q}z; cp -R kd.both/. kd/; rm -f off/*; }
+        [ $who = $zk ] || cp -R kd kd.both
+        smart_cmp ${q}_first in0 "" || continue
+        mv kd/$who.key kd/$who.private off/
+        dnssec-importkey -K kd $pub -f off/$who.key $ZONE >/dev/null 2>&1 || exit 3
+        i=0
+        for o in "" "-R" "-Q" "-R -Q" "-x -R" "-z -R" "-R -i 9000000"; do
+            i=$((i + 1)); smart_cmp ${q}_$i ${q}_first.b "$o"
+        done
+        done
+        rm -rf kd.both
+    done
+    rm -rf off
+    # the .key file of a zone key that is damaged, or another key's, stops the run, with its private file and without
+    rm -rf kd; mkdir kd
+    ek=$(dnssec-keygen -q -a $ALG -f KSK -K kd -P now -A now $ZONE 2>/dev/null) || exit 3
+    zk=$(dnssec-keygen -q -a $ALG -K kd -P now -A now $ZONE 2>/dev/null) || exit 3
+    mkdir other; ot=$(dnssec-keygen -q -a $ALG -K other $ZONE 2>/dev/null) || exit 3
+    smart_cmp dk_first in0 ""
+    cp -R kd kd.whole
+    for dmg in garbage empty foreign algorithm cut; do
+        for priv in there gone; do
+            rm -rf kd; cp -R kd.whole kd
+            case $dmg in
+                garbage)   echo 'hello world' > kd/$zk.key ;;
+                empty)     : > kd/$zk.key ;;
+                foreign)   cp other/$ot.key kd/$zk.key ;;
+                algorithm) sed 's/ 256 3 13 / 256 3 15 /' kd.whole/$zk.key > kd/$zk.key ;;
+                cut)       sed 's/....................$//' kd.whole/$zk.key > kd/$zk.key ;;
+            esac
+            [ $priv = there ] || rm kd/$zk.private
+            for o in "" "-S" "-P"; do
+                dnssec-signzone $o -K kd -o $ZONE -f dk.b -s $INC -e $EXP dk_first.b >dk.b.out 2>&1; brc=$?
+                "$SZ" sign $o -K kd -o $ZONE -f dk.o -s $INC -e $EXP dk_first.b >dk.o.out 2>&1; orc=$?
+                nc=$((nc + 1)); [ "$brc" = 1 ] && [ "$orc" = 1 ] || cmpfail "a .key file that is $dmg, private file $priv, $o: BIND exit $brc, ours $orc" dk.b.out dk.o.out
+            done
+        done
+    done
+    # long records: a CDNSKEY of 9000 octets and a TXT of 10000 in the input are written as they are
+    rm -rf kd; cp -R kd.whole kd; rm -rf kd.whole other
+    for big in cdnskey txt; do
+        { cat dk_first.b
+          case $big in
+              cdnskey) perl -MMIME::Base64 -e 'print "example.com. 300 IN CDNSKEY 257 3 13 ", encode_base64("x" x 9000, ""), "\n"' ;;
+              txt)     perl -e 'print "long.example.com. 300 IN TXT", (" \"" . ("a" x 250) . "\"") x 40, "\n"' ;;
+          esac
+        } > in.big
+        smart_cmp big_$big in.big ""
+        [ "$brc" = 0 ] && [ "$orc" = 0 ] || cmpfail "a long $big record, with -S: BIND exit $brc, ours $orc" big_$big.o.err
+        dnssec-signzone -K kd -o $ZONE -f big.b -j 0 -n 1 -s $INC -e $EXP -N keep -O full in.big >big.b.out 2>&1; brc=$?
+        "$SZ" sign -K kd -o $ZONE -f big.o -j 0 -n 1 -s $INC -e $EXP -N keep -O full in.big >big.o.out 2>&1; orc=$?
+        nc=$((nc + 1))
+        { [ "$brc" = 0 ] && [ "$orc" = 0 ] && perl "$HERE/signzone_compare.pl" big.b big.o >big.cmp 2>&1; } || cmpfail "a long $big record: BIND exit $brc, ours $orc" big.o.out big.cmp
     done
     rm -rf kd; mv kd.keep5 kd
     # the same with a successor whose key tag has one digit ("Successor: 7" in the predecessor's file).  Such a tag comes once in some thousand keys, so the two keys
@@ -784,7 +844,7 @@ esac
             fi
             dnssec-settime -K kd $c $ek >/dev/null 2>&1 || exit 3
             i=0
-            for o in "" "-G cds:sha-384,cdnskey"; do
+            for o in "" "-G cds:sha-384,cdnskey" "-R" "-Q"; do
                 i=$((i + 1))
                 smart_cmp xs${x}_${from}_$i $in "$o"
                 case $c in "-R now") ;; *) [ "$brc" = 0 ] || cmpfail "an external key with $c: BIND exit $brc" xs${x}_${from}_$i.b.err ;; esac

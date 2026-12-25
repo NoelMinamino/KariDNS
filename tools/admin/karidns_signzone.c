@@ -1341,8 +1341,15 @@ static int sink_put(sink_ctx_t *s, const char *owner, uint32_t ttl, const char *
 /* "TTL IN TYPE RDATA" (after the owner) */
 static int sink_text_line(sink_ctx_t *s, const char *owner, const char *line, size_t ll) {
     if (g_out_errno) die("failed to open temporary output file: %s", isc_errno_text(g_out_errno));
-    char buf[SZ_ERR + 4096];
-    if (ll >= sizeof(buf)) return -1;
+    static char *buf;                                        /* (a record has no bound but that of its RDATA: a long TXT, a CDNSKEY of an ML-DSA key) */
+    static size_t cap;
+    if (ll >= cap) {
+        size_t nc = ll + 4096;
+        char *nb = realloc(buf, nc);
+        if (!nb) die("out of memory");
+        buf = nb;
+        cap = nc;
+    }
     memcpy(buf, line, ll);
     buf[ll] = '\0';
     char *p = buf, *e;
@@ -1587,10 +1594,34 @@ static bool try_key_file(unsigned alg, unsigned tag, const uint8_t *rd, size_t r
     return true;
 }
 
+/* BIND reads K<zone>+aaa+ttttt.key of every DNSKEY of the zone before its private key: one that is there and is not the file of that key stops the run (no file, or one that cannot be
+ * opened, does not) */
+static void check_key_file(unsigned alg, unsigned tag) {
+    char name[600];
+    snprintf(name, sizeof(name), "K%s+%03u+%05u.key", g_keyzone, alg, tag);
+    int fd = openat(g_kdfd, name, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    size_t kl = 0;
+    char *kt = read_fd_all(fd, SZ_KEYS_MAX, &kl);
+    close(fd);
+    if (!kt) return;
+    uint8_t rd[DNSSEC_DNSKEY_RDATA_MAX];
+    size_t rl = 0;
+    const char *why = NULL;
+    if (kl == 0) why = "end of file";
+    else if (!dnskey_from_text(kt, kl, rd, sizeof(rd), &rl, NULL, NULL, 0)) why = strstr(kt, "DNSKEY") ? "public key is invalid" : "unexpected token";
+    else if (rd[3] != alg || dns_dnssec_dnskey_bind_error(rd, rl)) why = "public key is invalid";
+    else if (dns_dnssec_key_tag(rd, rl) != tag) why = "private key is invalid";
+    free(kt);
+    if (why) { warnf("%s: %s", name, why); g_keyload_error = why; }
+}
+
 static bool keyload_dir(void *ud, uint8_t alg, uint16_t tag, const uint8_t *rd, size_t rl, zs_key_t *out) {
     (void)ud;
     if (g_kdfd < 0 || g_ndirpk >= ZS_MAX_KEYS) return false;
     if (rl < 5 || rl > DNSSEC_DNSKEY_RDATA_MAX) return false;        /* (the RDATA is the zone's: no key of an algorithm has more) */
+    if (dns_dnssec_alg_bind_reads(alg) || dns_dnssec_alg_can_sign(alg)) check_key_file(alg, tag);
+    if (g_keyload_error) return false;
     unsigned flags = (unsigned)rd[0] << 8 | rd[1];
     dns_dnssec_key_t *k = &g_dirpk[g_ndirpk];
     dns_dnssec_keymeta_t meta;
@@ -1619,7 +1650,7 @@ static bool keyload_dir(void *ud, uint8_t alg, uint16_t tag, const uint8_t *rd, 
 }
 
 /* The key file of a key that a signature of the input names (BIND keythatsigned()): K<zone>+aaa+ttttt.key says what the key is, the .private file next to it that it is not only a public key */
-static bool keyfind_dir(void *ud, uint8_t alg, uint16_t tag, uint8_t *rdata, size_t *rdlen, bool *has_private, bool *active) {
+static bool keyfind_dir(void *ud, uint8_t alg, uint16_t tag, uint8_t *rdata, size_t *rdlen, bool *has_private, bool *elsewhere, bool *active) {
     (void)ud;
     if (g_kdfd < 0) return false;
     char name[600];
@@ -1642,11 +1673,12 @@ static bool keyfind_dir(void *ud, uint8_t alg, uint16_t tag, uint8_t *rdata, siz
     snprintf(name, sizeof(name), "K%s+%03u+%05u.private", g_keyzone, alg, tag);
     int pf = openat(g_kdfd, name, O_RDONLY | O_CLOEXEC);
     *has_private = pf >= 0;
+    *elsewhere = false;
     if (pf >= 0) {                                      /* the metadata of the private file win (a .key file has them as comments too) */
         size_t pl = 0;
         char *pt = read_fd_all(pf, SZ_KEYS_MAX, &pl);
         close(pf);
-        if (pt) { dns_dnssec_keymeta_parse(pt, pl, &meta); OPENSSL_cleanse(pt, pl); free(pt); }
+        if (pt) { *elsewhere = key_file_external(pt, pl); dns_dnssec_keymeta_parse(pt, pl, &meta); OPENSSL_cleanse(pt, pl); free(pt); }
     }
     *active = dns_dnssec_keymeta_active(&meta, g_now);
     return true;

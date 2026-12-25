@@ -802,8 +802,9 @@ static const uint8_t *g_kf_rd;
 static size_t g_kf_rdlen;
 static bool g_kf_priv;
 static bool g_kf_active = true;
-static bool kf_find(void *ud, uint8_t alg, uint16_t tag, uint8_t *rdata, size_t *rdlen, bool *has_private, bool *active) {
+static bool kf_find(void *ud, uint8_t alg, uint16_t tag, uint8_t *rdata, size_t *rdlen, bool *has_private, bool *elsewhere, bool *active) {
     (void)ud;
+    *elsewhere = false;
     if (alg != g_kf_alg || tag != g_kf_tag) return false;
     memcpy(rdata, g_kf_rd, g_kf_rdlen);
     *rdlen = g_kf_rdlen;
@@ -3748,8 +3749,9 @@ static size_t sigs_of(const char *text, const char *owner, uint16_t type, const 
 
 /* a key file that is there for (algorithm, key tag) but is the other key of the two */
 static const zs_key_t *g_eq_other;
-static bool kf_other(void *ud, uint8_t alg, uint16_t tag, uint8_t *rdata, size_t *rdlen, bool *has_private, bool *active) {
+static bool kf_other(void *ud, uint8_t alg, uint16_t tag, uint8_t *rdata, size_t *rdlen, bool *has_private, bool *elsewhere, bool *active) {
     (void)ud;
+    *elsewhere = false;
     if (alg != g_eq_other->alg || tag != g_eq_other->tag) return false;
     memcpy(rdata, g_eq_other->dnskey, g_eq_other->dnskey_len);
     *rdlen = g_eq_other->dnskey_len;
