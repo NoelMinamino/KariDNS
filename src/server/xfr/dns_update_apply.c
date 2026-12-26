@@ -146,19 +146,21 @@ static int update_rr_rcode(const char *name, const char *zone_name, uint16_t typ
  * prerequisite or the update section whose RDATA its decoder refuses ends the request with the RCODE of that error (dns_result_torcode():
  * FORMERR mostly, dns_rdata_bind_rcode()), and so does RDATA where the section takes none (a prerequisite of class ANY / NONE, a delete of
  * class ANY: FORMERR, RFC 2136 2.4, 2.5.2) and an NSEC3 whose owner is not a base32hex hash (checkowner_nsec3(): "bad owner name", SERVFAIL).
- * The names of the RDATA may be compressed, as in any message (dns_rdata_message_form()).  0, or the RCODE.  No allocation but the arena. */
-static int update_message_rdata_rcode(const uint8_t *req, size_t req_len, size_t offset, unsigned prcount, unsigned upcount, zone_arena_t *arena) {
+ * The names of the RDATA may be compressed, as in any message (dns_rdata_message_form()).  0, or the RCODE.  No allocation (hard rule 1: a worker asks
+ * as well, update_policy_prescan()): one RR at a time in buffers of the stack, and in a frame of its own, so that only a message that is looked at so closely needs them. */
+static __attribute__((noinline)) int update_message_rdata_rcode(const uint8_t *req, size_t req_len, size_t offset, unsigned prcount, unsigned upcount) {
+    char name[DNS_NAME_TEXT_SIZE];
+    uint8_t buf[65535];
     for (unsigned i = 0; i < prcount + upcount; i++) {
-        char *name;
         uint16_t type, class_val, rdlen;
         uint32_t ttl;
-        if (update_read_rr_header(req, req_len, &offset, arena, &name, &type, &class_val, &ttl, &rdlen) != 0) return 1;
+        if (expand_wire_name_to_buffer(req, req_len, offset, &offset, name, sizeof(name)) < 0 || update_read_rr_fixed(req, req_len, &offset, &type, &class_val, &ttl, &rdlen) != 0) return 1;
         const bool no_rdata = i < prcount ? (class_val == 255 || class_val == 254) : class_val == 255;   /* (message.c update()) */
         if (no_rdata) {
             if (rdlen != 0) return 1;
         } else {
             size_t mlen;
-            const uint8_t *mrd = dns_rdata_message_form(type, req, req_len, offset - rdlen, rdlen, arena, &mlen);
+            const uint8_t *mrd = dns_rdata_message_form_buf(type, req, req_len, offset - rdlen, rdlen, buf, sizeof(buf), &mlen);
             if (!mrd) return 1;
             if (dns_rdata_structure_check(type, mrd, mlen, NULL) != DNS_RDF_OK) return dns_rdata_bind_rcode(type, mrd, mlen);
         }
@@ -249,11 +251,8 @@ int update_policy_prescan(const uint8_t *req, size_t req_len, const char *zone_n
         rcode = 5; // REFUSED
     }
     if (!rcode) return 0;
-    /* a message that BIND cannot parse gets that answer, whatever its policy says of an RR before the bad one (the arena: only for a message that is refused) */
-    zone_arena_t arena;
-    zone_arena_init(&arena);
-    const int parse_rcode = update_message_rdata_rcode(req, req_len, first, prcount, upcount, &arena);
-    zone_arena_destroy(&arena);
+    /* a message that BIND cannot parse gets that answer, whatever its policy says of an RR before the bad one */
+    const int parse_rcode = update_message_rdata_rcode(req, req_len, first, prcount, upcount);
     if (!parse_rcode) return rcode;
     out->why = UPD_WHY_NONE;
     out->deny_name[0] = '\0';
@@ -293,7 +292,7 @@ int process_update_sections_policy(const uint8_t *req, size_t req_len,
     uint16_t ztype = (req[offset] << 8) | req[offset + 1];
     uint16_t zone_class = (req[offset + 2] << 8) | req[offset + 3];
     offset += 4;
-    const int parse_rcode = update_message_rdata_rcode(req, req_len, offset, prcount, upcount, standby);
+    const int parse_rcode = update_message_rdata_rcode(req, req_len, offset, prcount, upcount);
     if (parse_rcode) return parse_rcode;
 
     if (ztype != 6) return 1; // SOA

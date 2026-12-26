@@ -68,9 +68,10 @@ my @t = (['k1', 'all', 'w.all.test', 'A', 0], ['a.dyn', 'all', 'w.all.test', 'A'
     ['k1', 'dot', 'w.dot.test', 'TXT', 5], ['k1', 'deny', 'keep.deny.test', 'A', 5], ['k1', 'deny', 'keep.deny.test', 'TXT', 5], ['k1', 'deny', 'w.deny.test', 'A', 0], ['a.dyn', 'deny', 'w.deny.test', 'A', 5],
     ['a.dyn', 'below', 'w.below.test', 'A', 0], ['b.a.dyn', 'below', 'w.below.test', 'A', 0], ['dyn', 'below', 'w.below.test', 'A', 5], ['k1', 'below', 'w.below.test', 'A', 5], ['dyn', 'name', 'name.test', 'A', 0],
     ['dyn', 'name', 'w.name.test', 'A', 0], ['dyn', 'name', 'y.sub.name.test', 'TXT', 5], ['k1', 'name', 'y.sub.name.test', 'TXT', 0], ['k1', 'name', 'sub.name.test', 'TXT', 5], ['k1', 'self', 'w.self.test', 'A', 5]);
+@t = map { [split /,/] } split / /, $ARGV[3] if $ARGV[3];      # (other ones: "key,zone,name,type,RCODE ...")
 open my $f, '>', $out or die;
 for (@t) { my ($k, $z, $n, $ty, $want) = @$_; my $rc = ask($k, $z, $n, $ty); print $f "$rc\n"; if ($rc ne $want) { print "  FAIL: $who: key '$k', $n $ty: $rc, not $want\n"; $fails++ } }
-print "  PASS: $who: " . @t . " updates of four keys are answered as BIND's rules say\n" unless $fails; exit($fails != 0);
+print "  PASS: $who: " . @t . " updates are answered as BIND's rules say\n" unless $fails; exit($fails != 0);
 PERL
 
 echo "=== update-policy: * is every key, and every name ==="
@@ -117,6 +118,23 @@ if [ $r -eq 0 ] && ! grep -i "policy\|unknown\|not defined" "$W/check.out"; then
 "$KARIDNS" -f "$W/karidns.conf" > "$W/karidns.log" 2>&1 & PIDS="${PIDS:-} $!"
 kari_wait_answer "$DAG" "$PORT" self.test 30 || { echo "FAIL: the server did not start"; exit 1; }
 perl "$W/t.pl" "$PORT" KariDNS "$W/ours" || FAILED=1
+# allow-query comes before the policy, as in BIND: who may not ask costs no look at the changes, and the log does not say that the rules decide.  And the logs have the port of the client
+mkdir "$W/l"; chmod 777 "$W/l"
+{ echo "options { port $PB; bind-address { 127.0.0.1; }; pid-file \"none\"; $USER_OPT };"; echo "key \"k1\" { algorithm hmac-sha256; secret \"$SECRET\"; };"
+  echo "logging { channel u { file \"$W/l/u.log\"; severity debug 2; print-category yes; }; category update { u; }; category update-security { u; }; category responses { u; }; };"
+  echo "zone \"all.test\" { type primary; file \"$W/all.zone\"; update-policy { grant k1 zonesub A; }; };"
+  echo "zone \"self.test\" { type primary; file \"$W/self.zone\"; allow-query { none; }; update-policy { grant k1 zonesub A; }; };"; } > "$W/aq.conf"
+chmod 644 "$W/aq.conf"
+"$KARIDNS" -f "$W/aq.conf" > "$W/aq.log" 2>&1 & AQ=$!; PIDS="$PIDS $AQ"
+if kari_wait_answer "$DAG" "$PB" all.test 30; then
+    perl "$W/t.pl" "$PB" "allow-query" "$W/aq.out" "k1,self,w.self.test,A,5 k1,self,w.self.test,TXT,5 k1,all,w.all.test,A,0 k1,all,w.all.test,TXT,5" || FAILED=1
+    sleep 1; kill "$AQ"; wait "$AQ" 2>/dev/null
+    grep "self.test" "$W/l/u.log" | grep -q "denied due to allow-query" && ! grep "self.test" "$W/l/u.log" | grep -q "update-policy\|secure update" && grep "all.test" "$W/l/u.log" | grep -q "its rules decide" \
+        && echo "  PASS: allow-query refuses before the policy is asked, and the log says so" || { echo "  FAIL: the log of an update that allow-query refuses"; cat "$W/l/u.log"; FAILED=1; }
+    n=$(grep -c "client 127.0.0.1#[1-9]" "$W/l/u.log"); z=$(grep -c "127.0.0.1#0" "$W/l/u.log"); r=$(grep -c "^.*responses.*all.test" "$W/l/u.log")
+    [ "$n" -ge 4 ] && [ "$z" -eq 0 ] && [ "$r" -ge 2 ] && echo "  PASS: $n lines of the log have the port of the client, also those of the answers from the queue ($r)" \
+        || { echo "  FAIL: $n lines with a port, $z with #0, $r about answers"; cat "$W/l/u.log"; FAILED=1; }
+else echo "  FAIL: the server did not start"; tail -5 "$W/aq.log"; FAILED=1; fi
 if [ -n "$NAMED" ]; then
     "$NAMED" -g -c "$W/b/named.conf" > "$W/named.log" 2>&1 & PIDS="$PIDS $!"
     if kari_wait_answer "$DAG" "$PB" self.test 30; then

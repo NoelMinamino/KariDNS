@@ -3733,6 +3733,11 @@ static void test_message_rdata_decompression(void) {
         size_t ml = 0;
         const uint8_t *mf = dns_rdata_message_form(C[i].type, m, o, rdl_at + 2, rdl, &a, &ml);
         bool form = mf && mf != m + rdl_at + 2 && ml == wl && memcmp(mf, want, wl) == 0;
+        uint8_t fb[256];                     /* into a buffer: the same; one that is an octet too small is not overrun */
+        size_t fl = 0;
+        form = form && dns_rdata_message_form_buf(C[i].type, m, o, rdl_at + 2, rdl, fb, wl, &fl) == fb && fl == wl && memcmp(fb, want, wl) == 0;
+        fb[wl - 1] = 0xA5;
+        form = form && !dns_rdata_message_form_buf(C[i].type, m, o, rdl_at + 2, rdl, fb, wl - 1, &fl) && fb[wl - 1] == 0xA5;
         dns_record_t rec;
         memset(&rec, 0, sizeof(rec));
         size_t off = rr;

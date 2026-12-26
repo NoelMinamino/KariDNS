@@ -3190,6 +3190,47 @@ static uint32_t prescan_rnd(uint32_t n) {
     seed = seed * 1103515245u + 12345u;
     return (seed >> 16) % n;
 }
+/* A worker makes the prescan: no memory for it, whatever the message (hard rule 1).  FreeBSD says how much this thread has asked for so far */
+#if defined(__FreeBSD__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if defined(__has_feature)
+#if !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer) && !__has_feature(memory_sanitizer)
+#define COUNTS_MEMORY 1
+#endif
+#endif
+#endif
+#ifdef COUNTS_MEMORY
+#include <malloc_np.h>
+static uint64_t memory_asked_for(void) {
+    uint64_t v = 0;
+    size_t l = sizeof(v);
+    assert(mallctl("thread.allocated", &v, &l, NULL, 0) == 0);
+    return v;
+}
+#else
+static uint64_t memory_asked_for(void) { return 0; }
+#endif
+static void prescan_without_memory(zone_db_entry_t *entry, const update_policy_t *pol) {
+    enum { RRS = 1000 };
+    static uint8_t m[65535];
+    static const uint8_t head[] = { 0, 1, 5 << 3, 0, 0, 1, 0, 0, RRS >> 8, RRS & 255, 0, 0, 3, 'u', 'p', 'd', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0, 0, 6, 0, 1 };
+    for (int last = 0; last < 3; last++) {      /* 1,000 HTTPS, whose names are written out for the check (dns_rdata_message_form()), with a compressed one.  All good; the last one an A of one octet; a name in the second one that points at itself */
+        size_t o = sizeof(head);
+        memcpy(m, head, o);
+        for (int i = 0; i < RRS; i++) {
+            const uint8_t rr[] = { 1, 'a', 0xc0, 12, 0, (uint8_t)(last == 1 && i == RRS - 1 ? 1 : 65), 0, 1, 0, 0, 1, 44, 0, (uint8_t)(last == 1 && i == RRS - 1 ? 1 : 4), 0, 10, 0xc0, (uint8_t)(last == 2 && i == 1 ? sizeof(head) + 18 + 16 : 12) };
+            const size_t n = last == 1 && i == RRS - 1 ? sizeof(rr) - 3 : sizeof(rr);
+            memcpy(m + o, rr, n);
+            o += n;
+        }
+        update_result_t res;
+        const uint64_t before = memory_asked_for();
+        const int rc = update_prescan(m, o, entry, pol, "other", &res);
+        const uint64_t asked = memory_asked_for() - before;
+        if (asked) fprintf(stderr, "  %llu octets asked for\n", (unsigned long long)asked);
+        assert(asked == 0 && rc == (last ? 1 : 5));
+        assert(prescan_compare(entry, pol, "other", m, o) == rc);
+    }
+}
 static void test_update_prescan(void) {
     printf("[TEST] Dynamic Update: the prescan of the policy says what the update would...\n");
     static const char zone[] = "$ORIGIN upd.example.\n$TTL 300\n$LOCATION-TAG in 192.0.2.0/24\n@ IN SOA ns1 h 100 3600 600 86400 60\n@ IN NS ns1\nns1 IN A 192.0.2.1\na IN A 192.0.2.30\n"
@@ -3229,6 +3270,8 @@ static void test_update_prescan(void) {
     upd_rr(&m, true, "none." UZ, 255, 255, 0, NULL, 0);
     upd_rr(&m, false, "a." UZ, 1, 255, 0, NULL, 0);
     assert(prescan_compare(&entry, pol, "other", m.b, m.len) == 5 && prescan_compare(&entry, pol, "upd", m.b, m.len) == 0);
+
+    prescan_without_memory(&entry, pol);
 
     static const char *const N[] = { UZ, "a." UZ, "both." UZ, "tag." UZ, "none." UZ, "ns1." UZ, "x.other.", "." };
     static const uint16_t T[] = { 1, 1, 1, 16, 2, 6, 255, 255, 252, 41, 50, 0 }, C[] = { 1, 1, 255, 255, 254, 3 };

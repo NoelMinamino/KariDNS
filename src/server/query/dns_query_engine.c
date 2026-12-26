@@ -4762,7 +4762,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
      * 許可されない更新は REFUSED (RFC 2136 §3.3)。署名は呼び出し側で付ける。 */
     tsig_key_t *tkey = (tsig && tsig->status == TSIG_REQ_VALID) ? tsig->key : NULL;
     bool auth = false;
-    bool zone_is_master = false;
+    bool zone_is_master = false, query_denied = false;
     int prescan = 0;
     update_result_t prescan_res;
     if (zone_rcode == 0) {
@@ -4772,14 +4772,16 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
           zone_is_master = true;
         }
       }
+      /* allow-query first, as BIND (lib/ns/update.c checkqueryacl()): who may not ask costs no look at the changes, and nothing is said about a rule that decides (it logs the refusal itself) */
+      query_denied = zone_is_master && qe_update_query_acl_denies(cfg, zcfg, view->name, client_ip, db_entry->domain);
       /* the address list, the named keys, update-acl-match and (DB zones) acl-ceiling: dns_tsig_acl.c */
       /* update-policy replaces allow-update: the UPDATE must be signed, and the rules decide each change (handle_dynamic_update()) */
       if (zcfg) auth = zext(zcfg)->upd_policy ? tkey != NULL : zone_update_acl_allows_in_view(cfg, zcfg, view->name, client_ip, tkey ? tkey->name : NULL);
       /* 0.8: not done here, but another thread will build the zone for it: first whether the policy grants what it asks for, as BIND does before update-quota */
-      if (auth && zone_is_master && zext(zcfg)->upd_policy && update_is_not_here())
+      if (auth && zone_is_master && !query_denied && zext(zcfg)->upd_policy && update_is_not_here())
         prescan = update_prescan(req, req_len, db_entry, zext(zcfg)->upd_policy, tkey->name, &prescan_res);
-      /* 0.7 M3, debug 1: the rule that decides the UPDATE (allow-query is looked at before it, and logged in update-security when it refuses) */
-      if (logev_wanted(LOGC_UPDATE, 1) && !(auth && zone_is_master && update_is_not_here() && !prescan)) {      /* (that one is said where it is done) */
+      /* 0.7 M3, debug 1: the rule that decides the UPDATE */
+      if (!query_denied && logev_wanted(LOGC_UPDATE, 1) && !(auth && zone_is_master && update_is_not_here() && !prescan)) {      /* (that one is said where it is done) */
         const bool pol = zcfg && zext(zcfg)->upd_policy;
         logev_post(LOGC_UPDATE, 1, client_ip, qe_client_port(), "UPDATE of zone '%s' (view '%s')%s%s: %s", db_entry->domain, view->name ? view->name : "",
                    tkey ? ", signed with key " : ", unsigned", tkey && tkey->name ? tkey->name : "",
@@ -4798,7 +4800,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
        * ので、方針による拒否 (RFC 1035 §4.1.1 REFUSED) を返す。allow-update を満たしていても同じ。*/
       add_ede(&edns, send_ede, 18, "Updates are not accepted for a secondary zone");
       qe_log_update_secondary(client_ip, db_entry->domain);
-    } else if (qe_update_query_acl_denies(cfg, zone_cfg_any, view->name, client_ip, db_entry->domain)) {
+    } else if (query_denied) {
       add_ede(&edns, send_ede, 18, "Query refused due to access control");   /* (allow-query, before allow-update / update-policy) */
     } else if (auth) {
       if (!prescan && update_is_handed_over()) return DNS_UPDATE_PASSED;

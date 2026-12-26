@@ -43,6 +43,7 @@ static int g_port[4096];
 static bool g_keep[4096];
 static int g_len[4096];
 static bool g_answer_none;                 /* the engine says DNS_NR_DROP */
+static _Atomic bool g_no_rights;           /* ... and REFUSED, whether the update is late or not */
 static server_config_t g_cfg;
 static _Atomic int g_logged, g_sent, g_unanswered, g_rings, g_ring_fail_at = -1;
 static char g_log[512];
@@ -82,12 +83,12 @@ static update_queue_stats_t stats(void) {
 }
 zone_db_snapshot_t *acquire_zone_snapshot(void) { return NULL; }
 void submit_response_log(log_action_t action, const char *client_ip, int client_port, const char *qname, uint16_t qclass, uint16_t qtype, uint8_t rcode, bool has_edns, bool dnssec_ok) {
-  CHECK(action == LOG_ACT_SENT && strcmp(client_ip, "192.0.2.1") == 0 && client_port == t_port && qname[0] && qclass == 1 && qtype == 6 && (rcode == 0 || rcode == 2) && has_edns && !dnssec_ok);
+  CHECK(action == LOG_ACT_SENT && strcmp(client_ip, "192.0.2.1") == 0 && client_port == 5300 && qname[0] && qclass == 1 && qtype == 6 && (rcode == 0 || rcode == 2 || rcode == 5) && has_edns && !dnssec_ok);
   atomic_fetch_add(&g_sent, 1);
 }
 void submit_unanswered_log(int res_len, const char *client_ip, int client_port, const char *qname, uint16_t qclass, uint16_t qtype, bool has_edns, bool dnssec_ok) {
-  (void)client_ip, (void)client_port, (void)qname, (void)qclass, (void)qtype, (void)has_edns, (void)dnssec_ok;
-  CHECK(res_len == DNS_NR_DROP);
+  (void)client_ip, (void)qname, (void)qclass, (void)qtype, (void)has_edns, (void)dnssec_ok;
+  CHECK(res_len == DNS_NR_DROP && client_port == 5300);
   atomic_fetch_add(&g_unanswered, 1);
 }
 bool async_ev_ring_make(int i) {
@@ -104,7 +105,7 @@ void dnstap_write_event(worker_ctx_t *ctx, uint8_t message_type, const uint8_t *
 
 static void log_sink(void *ctx, int cat, int level, const char *client_ip, int client_port, const char *msg) {
   (void)ctx;
-  CHECK(cat == LOGC_UPDATE && level == LOG_LVL_WARNING && strcmp(client_ip, "192.0.2.1") == 0 && client_port > 0);
+  CHECK(cat == LOGC_UPDATE && level == LOG_LVL_WARNING && strcmp(client_ip, "192.0.2.1") == 0 && client_port == 5300);
   pthread_mutex_lock(&g_lock);
   snprintf(g_log, sizeof(g_log), "%s", msg);
   pthread_mutex_unlock(&g_lock);
@@ -137,10 +138,11 @@ int process_dns_update_again(const uint8_t *req, size_t req_len, uint8_t *res, s
   }
   g_runs--;
   pthread_mutex_unlock(&g_lock);
-  if (t_elsewhere) t_passed = true;
+  t_port = 0;                              /* (as the engine: when it has the answer it forgets the client) */
+  if (t_elsewhere && !g_no_rights) t_passed = true;
   if (g_answer_none) return DNS_NR_DROP;
   memcpy(res, req, req_len);
-  res[3] = t_elsewhere ? 2 : 0;
+  res[3] = g_no_rights ? 5 : t_elsewhere ? 2 : 0;
   return (int)req_len;
 }
 
@@ -337,6 +339,26 @@ static void test_late(void) {
   CHECK(atomic_load(&g_logged) == logged + 1 && strcmp(g_log, "updating zone 'a.test/IN': update failed: it waited too long for its turn (SERVFAIL)") == 0);
   update_queue_stop();
   CHECK(stats().expired == s0.expired + 1 && stats().done == s0.done + 2);
+
+  /* one that is late and may not be done any more in any case (the zone or the key has gone meanwhile): the answer says that, and it is not one that has expired */
+  const update_queue_stats_t s1 = stats();
+  const int logged1 = atomic_load(&g_logged);
+  begin(1, true);
+  put(1, 'a');
+  AWAIT(g_nbegun == 1);
+  update_place_t *const gone = place(2, 'a');
+  CHECK(gone);
+  update_queue(gone);
+  pthread_mutex_lock(&g_lock);
+  gone->since_ms -= UPDATE_QUEUE_WAIT_MS;
+  pthread_mutex_unlock(&g_lock);
+  atomic_store(&g_no_rights, true);
+  go(1);
+  AWAIT(g_ndone == 2);
+  CHECK(g_elsewhere_at[2] && g_len[2] == 5 && atomic_load(&g_logged) == logged1);
+  update_queue_stop();
+  atomic_store(&g_no_rights, false);
+  CHECK(stats().expired == s1.expired && stats().done == s1.done + 2);
 }
 
 static void test_answer(void) {

@@ -87,7 +87,7 @@ static update_place_t *update_next(void) {
 }
 
 /* Does it.  Every check is made again: the configuration, the zone and its keys may be others than when it came.  The signature is held against the clock of its arrival */
-static int update_run(update_place_t *p, uint8_t *full, compress_ctx_t *cc, bool late) {
+static int update_run(update_place_t *p, uint8_t *full, compress_ctx_t *cc, bool late, bool *expired) {
   uint8_t *const res = full + sizeof(udp_ipc_t);
   const rate_limit_config_t *rrl_cfg = NULL;
   char qname[DNS_NAME_TEXT_SIZE];
@@ -97,6 +97,7 @@ static int update_run(update_place_t *p, uint8_t *full, compress_ctx_t *cc, bool
   parse_query_question_fast(p->msg, p->len, qname, sizeof(qname), &qtype, &qclass, &question_end);
   const msg_peer_t *const peer = p->peer;
   query_set_client_addr(&peer->client_addr);
+  const int port = query_client_port();      /* (now: the engine forgets the address when it has the answer, and the logs below come after that) */
   query_set_local_addr(peer->has_server_addr ? &peer->server_addr : NULL);
   tsig_received_at(p->at);
   if (late) update_who(UPDATE_REFUSED);        /* (the answer that says that it was not done, signed as any other) */
@@ -112,10 +113,10 @@ static int update_run(update_place_t *p, uint8_t *full, compress_ctx_t *cc, bool
   zone_db_entry_t *zone;
   const int len = process_dns_update_again(p->msg, p->len, res, p->udp ? UDP_DEFAULT_MAX_RES_LEN : UDP_IPC_PAYLOAD_MAX, p->udp ? UDP_IPC_PAYLOAD_MAX : 0, qname, qtype, peer->client_ip, cc, !p->udp,
                                            p->udp ? &rrl_cfg : NULL, acquire_zone_snapshot(), &zone);
-  const int port = query_client_port();
   if (late) {
     update_who(UPDATE_HERE);
-    if (update_passed()) {
+    *expired = update_passed();              /* (not when it would have been refused in any case: that is an answer like any other) */
+    if (*expired) {
       char zn[DNS_NAME_TEXT_SIZE];
       logev_name_text(qname, zn, sizeof(zn));
       logev_post(LOGC_UPDATE, LOG_LVL_WARNING, peer->client_ip, port, "updating zone '%s/IN': update failed: it waited too long for its turn (SERVFAIL)", zn);
@@ -152,7 +153,8 @@ static void *update_thread(void *arg) {
     rcu_slot_reader_enter(slot);
     long_work_t work = {0};
     t_long_work = &work;
-    const int len = update_run(p, full, &cc, late);
+    bool expired = false;
+    const int len = update_run(p, full, &cc, late, &expired);
     t_long_work = NULL;
     const server_config_t *const cfg = acquire_config_snapshot();
     const bool keep = len == DNS_NR_DROP || (cfg && cfg->tcp_connection_reuse);
@@ -169,7 +171,7 @@ static void *update_thread(void *arg) {
     g_uq.free = p;
     g_uq.used--;
     g_uq.nrun--;
-    if (late) g_uq.expired++;
+    if (expired) g_uq.expired++;
     else g_uq.done++;
   }
   pthread_mutex_unlock(&g_uq.lock);

@@ -504,6 +504,8 @@ int parse_resource_record_flat(const uint8_t *packet, size_t packet_len, size_t 
  * the arena (*out_len its length).  NULL when a compressed name cannot be read (a pointer outside the message, a loop, more than 255 octets) or the
  * RDATA would be longer than 65535 octets, or out of memory. */
 const uint8_t *dns_rdata_message_form(uint16_t type, const uint8_t *msg, size_t msg_len, size_t rdoff, size_t rdlen, zone_arena_t *arena, size_t *out_len);
+/* The same without memory: the copy, when one is needed, is made in buf.  65535 octets are enough for every RDATA; NULL also when cap is not */
+const uint8_t *dns_rdata_message_form_buf(uint16_t type, const uint8_t *msg, size_t msg_len, size_t rdoff, size_t rdlen, uint8_t *buf, size_t cap, size_t *out_len);
 /* The RDATA size of a type whose RDATA has a fixed size (A 4, AAAA 16, NID 10, L32 6, L64 10, EUI48 6, EUI64 8: RFC 1035 3.4.1,
  * RFC 3596 2.2, RFC 6742 2.1-2.3, RFC 7043 3.1/4.1), else 0.  The one table for the checks of RDATA from outside:
  * dns_generic_rdata_check() ("\#", tinydns ':'), parse_resource_record() (AXFR/IXFR, UPDATE, the loader's own row check) and

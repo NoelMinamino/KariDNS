@@ -55,7 +55,7 @@ void update_queue(update_place_t *p);
 
 typedef struct {
   uint32_t waiting, running;
-  uint64_t done, dropped, expired;         /* since the start: done (whatever the RCODE), dropped past the quota, waited too long */
+  uint64_t done, dropped, expired;         /* since the start: done (whatever the RCODE), dropped past the quota, answered SERVFAIL because it waited too long */
 } update_queue_stats_t;
 void update_queue_stats(update_queue_stats_t *s);
 

@@ -553,8 +553,9 @@ disk); in JSON \fBstore_fill\fR (\fBnone\fR: no store, \fBon\-disk\fR,
 \fBstore_fill_since\fR. Dynamic updates over UDP and TCP (0.8): the gauges
 \fBkaridns_updates_waiting\fR and \fBkaridns_updates_running\fR, and the counter
 \fBkaridns_updates_total\fR with \fBresult\fR \fBdone\fR (whatever the answer),
-\fBdropped\fR (past \fBupdate\-quota\fR) or \fBexpired\fR (waited for two
-minutes, answered with SERVFAIL); in JSON
+\fBdropped\fR (past \fBupdate\-quota\fR) or \fBexpired\fR (answered with
+SERVFAIL because it had waited for two minutes; one that would have been refused
+by then in any case is \fBdone\fR); in JSON
 \fBupdates\fR. \fBkaridns_db_start_dropped_total\fR is the sum of counters that
 several threads write: a read that races the end of the start may differ by a
 few queries from the number the end line \fB[DB] starting ended ...\fR and the
