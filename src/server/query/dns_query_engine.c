@@ -1920,6 +1920,9 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
         *db_entry_ptr = new_db_entry;
         *current_zone_ptr = atomic_load_explicit(&new_db_entry->rcu.active, memory_order_acquire);
         t_resolve_crossed_zone = true;
+        /* whether the client's ECS counts is said by ecs-trusted-resolvers of the zone that answers, as if it had been asked for by name (RFC 7871 §7.1.3 leaves whom to trust to the operator) */
+        const zone_version_t *const nv = *current_zone_ptr;
+        ecs_trusted = ecs_addr && client_ip && cfg && cfg->ecs_enable && nv && nv->image && is_ecs_trusted_resolver(nv->image, cfg, zone_entry_config(cfg, new_db_entry), client_ip);
       }
       /* the 16th step: the chain ends here (chain_exhausted below) */
       if (depth == 15) WC_PROOFS_AT_STOP();
@@ -5314,7 +5317,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
                cfg_for_ede ? (int)cfg_for_ede->minimal_any : MINIMAL_ANY_NO,
                cfg_for_ede ? cfg_for_ede->minimal_any_ttl : 86400,
                edns.dnssec_ok, view, &qtx_included, client_ip,
-               cfg, ecs_trusted, edns.ecs_addr, edns.ecs_family,
+               cfg, ecs_trusted, edns.has_ecs ? edns.ecs_addr : NULL, edns.ecs_family,
                edns.ecs_source_prefix,
                &edns.ecs_scope_prefix);
   if (t_resolve_alias_failed && (res[3] & 0x0F) == 2) add_ede(&edns, send_ede, 22, "ALIAS target could not be resolved");   // 22: No Reachable Authority (RFC 8914)
