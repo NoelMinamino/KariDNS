@@ -502,6 +502,36 @@ static void test_rrl_bind_balance(void) {
     printf("  -> BIND balance model, LRU eviction and early-drop refill passed.\n");
 }
 
+/* What the kind of the answer decides (docs/karidns.md "rate-limit"): only_all (a valid server cookie) leaves all-per-second alone; an error is dropped and never slipped, but for a program zone */
+static void test_rrl_only_all_and_errors(void) {
+    printf("[TEST] RRL: the rates that a valid cookie lifts, errors are not slipped...\n");
+    rate_limit_config_t cfg = { .configured = true, .responses_per_second = 1, .errors_per_second = 1, .window_seconds = 60, .slip = 1 };
+    struct sockaddr_in c = { .sin_family = AF_INET };
+    assert(inet_pton(AF_INET, "198.18.77.1", &c.sin_addr) == 1);
+    rrl_key_t k = { .cls = RRL_RESP_NOERROR, .name = "only-all.example", .qtype = 1, .qclass = 1, .only_all = true };
+    bool slip, all;
+    for (int i = 0; i < 50; i++) assert(rrl_check_key_ex(&c, &k, &cfg, &slip, &all) && !slip && !all);
+    k.only_all = false;                                      /* (nothing was counted for the name) */
+    assert(rrl_check_key_ex(&c, &k, &cfg, &slip, &all));
+    int limited = 0;
+    for (int i = 0; i < 5; i++) limited += !rrl_check_key_ex(&c, &k, &cfg, &slip, &all) && slip && !all;
+    assert(limited >= 4);
+    cfg.all_per_second = 1;
+    k.only_all = true;
+    limited = 0;
+    for (int i = 0; i < 6; i++) limited += !rrl_check_key_ex(&c, &k, &cfg, &slip, &all) && slip && all;
+    assert(limited >= 4);
+    cfg.all_per_second = 0;
+    rrl_key_t e = { .cls = RRL_RESP_ERROR };
+    limited = 0;
+    for (int i = 0; i < 6; i++) limited += !rrl_check_key_ex(&c, &e, &cfg, &slip, &all) && !slip;
+    assert(limited >= 4);
+    e.plugin = true;
+    limited = 0;
+    for (int i = 0; i < 6; i++) limited += !rrl_check_key_ex(&c, &e, &cfg, &slip, &all) && slip;
+    assert(limited >= 5);
+}
+
 /* ---------------------------------------------------------------------------
  * rate-limit of a view: each view counts apart (BIND has one table per view), with its own limits
  * ------------------------------------------------------------------------- */
@@ -590,6 +620,7 @@ int main(void) {
     test_rrl_client_exhaustion_and_shutdown();
     test_rrl_bind_keys();
     test_rrl_bind_balance();
+    test_rrl_only_all_and_errors();
     test_rrl_view_scope();
     printf("=== All RRL Engine Unit Tests PASSED ===\n");
     return 0;
