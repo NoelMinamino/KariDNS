@@ -646,7 +646,7 @@ static void h_ended(child_group_t *g) {
   s->again = false;
   const int rc = WIFEXITED(st) ? WEXITSTATUS(st) : 0;
   if (s->bad_why)
-    down_because(s->bad_why == TLS_LINK_LOST ? KARIDNS_TLS_DOWN_LOST : s->bad_why == TLS_BAD_STILL || s->bad_why == TLS_BAD_STUCK || s->bad_why == TLS_BAD_SILENT ? KARIDNS_TLS_DOWN_STILL : KARIDNS_TLS_DOWN_BROKEN,
+    down_because(s->bad_why == TLS_LINK_LOST ? KARIDNS_TLS_DOWN_LOST : s->bad_why == TLS_BAD_STILL || s->bad_why == TLS_BAD_STUCK ? KARIDNS_TLS_DOWN_STILL : KARIDNS_TLS_DOWN_BROKEN,
                  s->bad_why);
   else if (WIFSIGNALED(st)) down_because(KARIDNS_TLS_DOWN_SIGNAL, (uint32_t)WTERMSIG(st));
   else down_because(rc == 127 ? KARIDNS_TLS_DOWN_CANNOT_START : rc == TLS_EXIT_USAGE || rc == TLS_EXIT_LAYOUT ? KARIDNS_TLS_DOWN_VERSION : KARIDNS_TLS_DOWN_EXIT, (uint32_t)rc);
