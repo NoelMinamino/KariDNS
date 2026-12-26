@@ -2454,6 +2454,46 @@ static void crowd(bool many_addresses, bool patient) {
   atomic_store(&g_tls_test_clock_ms, -1);
 #undef LATER
 }
+/* Those who wait for their handshake cost nothing in the turns of the others: each one is looked at once when it begins to wait, and once when it leaves */
+extern _Atomic unsigned g_tls_test_looked;
+static void test_waiting(void) {
+  enum { WAIT = 20, LEAVE = 10 };
+  int64_t now = 1000000;
+  atomic_store(&g_tls_test_clock_ms, now);
+  rig_t *const r = rig_ready();
+  SSL *const old = tls_dial(r, NULL, NULL, NULL), *w[WAIT];
+  CHECK(ask(old, 1, 20) && hear(old, 12) == 1);
+  atomic_store(&g_tls_test_step_us, 400000);
+  share(r, 2, 1);
+  SSL *const first = tls_begin(r);          /* (it uses up the share for half a minute) */
+  CHECK(answered(first, 10000));
+  atomic_store(&g_tls_test_looked, 0);
+  const unsigned long long d0 = v64(&r->shm.handshakes_delayed);
+  for (int i = 0; i < WAIT; i++) w[i] = tls_begin(r);
+  CHECK(WAIT_FOR(v64(&r->shm.handshakes_delayed) == d0 + WAIT, 10000) && atomic_load(&g_tls_test_looked) == WAIT);
+  for (int i = 0; i < 100; i++) CHECK(ask(old, (uint16_t)i, 20) && hear(old, 12) == i);
+  CHECK(atomic_load(&g_tls_test_looked) == WAIT);
+  /* some leave, from the front, the middle and the end: they are found, and nobody else is looked at */
+  const unsigned gone = atomic_load(&r->closed[TLS_WHY_HANDSHAKE]);
+  for (int i = 0; i < LEAVE; i++) {
+    const int k = i < 3 ? i : i < 7 ? 5 + i : WAIT - 1 - (i - 7);
+    hangup(w[k]);
+    w[k] = NULL;
+  }
+  CHECK(WAIT_FOR(atomic_load(&r->closed[TLS_WHY_HANDSHAKE]) == gone + LEAVE, 10000) && atomic_load(&g_tls_test_looked) == WAIT + LEAVE);
+  /* the others are all served when they may */
+  atomic_store(&g_tls_test_step_us, 0);
+  share(r, 3, 100);
+  int good = 0;
+  for (int i = 0; i < WAIT; i++) good += w[i] && tls_end(w[i]) && ask(w[i], (uint16_t)(i + 1), 20) && hear(w[i], 12) == i + 1;
+  CHECK(good == WAIT - LEAVE && tls_end(first) && ask(first, 9, 20) && hear(first, 12) == 9);
+  for (int i = 0; i < WAIT; i++) hangup(w[i]);
+  hangup(first);
+  hangup(old);
+  atomic_store(&g_tls_test_step_us, -1);
+  rig_stop(r, 0);
+  atomic_store(&g_tls_test_clock_ms, -1);
+}
 static void test_crowd(void) {
   for (int i = 0; i < 4; i++) crowd(i & 1, i & 2);
 }
@@ -2584,7 +2624,7 @@ int main(void) {
     { "zone transfers", test_transfers }, { "the end of a zone transfer", test_transfer_end }, { "a Backend that misuses a transfer channel", test_hostile_channel },
     { "sleep", test_sleeps }, { "no descriptor left", test_full_table }, { "reloads in between", test_reload_between }, { "another ca-file", test_ca_change }, { "a client's certificate that expires", test_expired }, { "time limits", test_time },
     { "the share of the handshakes: the arithmetic", test_share_count }, { "... and who is next", test_share_sources }, { "... and with clients", test_share },
-    { "clients that give up", test_give_up }, { "... and a crowd of them", test_crowd },
+    { "clients that give up", test_give_up }, { "... and a crowd of them", test_crowd }, { "... and those who wait", test_waiting },
     { "the check before the first start", test_check },
     { "arguments, signals, messages (karidns_tls.c)", test_main_parts },
   };

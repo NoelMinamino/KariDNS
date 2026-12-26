@@ -16,6 +16,7 @@
 #include <string.h>
 #include <sys/capsicum.h>
 #include <sys/event.h>
+#include <sys/queue.h>
 #include <sys/socket.h>
 #include <syslog.h>
 #include <time.h>
@@ -81,7 +82,8 @@ typedef struct client {                    /* by slot, beside its tls_conn_t */
 #ifdef KARIDNS_UNIT_TEST
   unsigned test_reads;                     /* done in it */
 #endif
-  struct client *next;
+  bool gone;                               /* on the list of those who have gone while they waited */
+  TAILQ_ENTRY(client) in_shake, in_gone;
 } client_t;
 
 struct tls_proxy {
@@ -99,7 +101,9 @@ struct tls_proxy {
   tls_conn_t *conn;
   client_t *cl;
   tls_chunk_t *chunk;
-  client_t *shake, *shake_last;
+  TAILQ_HEAD(, client) shake, gone;        /* in the order in which they came; those of them who have gone meanwhile */
+  client_t *unmarked;                      /* on `shake`: from this one on they may not have been marked as delayed yet (NULL: all are).  In no turn all of them are looked at only because they wait */
+  unsigned nshake;
   tls_share_t share;                       /* how much of the CPU they may have */
   tls_sources_t sources;
   int64_t newest_ms;                       /* until then the newest is next: clients have given up while they waited */
@@ -134,6 +138,10 @@ _Atomic int64_t g_tls_test_clock_ms = -1;  /* it is this late, until the test sa
 _Atomic int g_tls_test_step_us = -1;       /* what each step of a handshake costs in which we send something; -1: the real cost */
 _Atomic int g_tls_test_source = -1;        /* the source of the next clients; -1: that of their address */
 _Atomic unsigned g_tls_test_reads;         /* the most reads from one client's socket in one turn so far */
+_Atomic unsigned g_tls_test_looked;        /* clients that were looked at because they wait for their handshake */
+#define LOOKED_AT() atomic_fetch_add(&g_tls_test_looked, 1)
+#else
+#define LOOKED_AT() do { } while (0)
 #endif
 static int64_t now_ms(void) {
   struct timespec ts;
@@ -169,23 +177,37 @@ static bool may_log(tls_proxy_t *p) {
 static client_t *client_of(const tls_proxy_t *p, const tls_conn_t *c) { return &p->cl[c - p->conn]; }
 static tls_conn_t *conn_of(const tls_proxy_t *p, const client_t *k) { return &p->conn[k - p->cl]; }
 
+/* Has k gone while it waited?  (A FIN: a client whose handshake we have begun can have sent the end of it before that, and it can still read.  Without a wait the handshake says itself what is wrong.)
+ * To be asked again whenever one of these changes */
+static bool has_gone(const client_t *k) { return k->lost || (k->eof && k->delayed && !k->begun); }
+static void note_gone(tls_proxy_t *p, client_t *k) {
+  if (!k->shaking || k->gone || !has_gone(k)) return;
+  k->gone = true;
+  TAILQ_INSERT_TAIL(&p->gone, k, in_gone);
+}
+
+static void not_gone(tls_proxy_t *p, client_t *k) {
+  if (k->gone) TAILQ_REMOVE(&p->gone, k, in_gone);
+  k->gone = false;
+}
+
 static void shake_later(tls_proxy_t *p, client_t *k, int64_t now) {
-  if (k->shaking) return;
-  k->shaking = true;
-  k->since_ms = now;
-  k->next = NULL;
-  if (p->shake_last) p->shake_last->next = k;
-  else p->shake = k;
-  p->shake_last = k;
+  if (!k->shaking) {
+    k->shaking = true;
+    k->since_ms = now;
+    TAILQ_INSERT_TAIL(&p->shake, k, in_shake);
+    if (!p->unmarked) p->unmarked = k;
+    p->nshake++;
+  }
+  note_gone(p, k);
 }
 
 static void not_shaking(tls_proxy_t *p, client_t *k) {
   if (!k->shaking) return;
-  client_t *prev = NULL;
-  for (client_t *q = p->shake; q != k; q = q->next) prev = q;
-  if (prev) prev->next = k->next;
-  else p->shake = k->next;
-  if (p->shake_last == k) p->shake_last = prev;
+  not_gone(p, k);
+  if (p->unmarked == k) p->unmarked = TAILQ_NEXT(k, in_shake);
+  TAILQ_REMOVE(&p->shake, k, in_shake);
+  p->nshake--;
   k->shaking = false;
 }
 
@@ -216,12 +238,14 @@ static void in_vain(tls_proxy_t *p, const client_t *k, int64_t now) {
   p->newest_ms = now + TLS_HANDSHAKE_MS;
 }
 
-/* Those who wait and have gone meanwhile: their handshakes are not done, and their places are free.  (A FIN: a client whose handshake we have begun can have sent the end of it before that, and it can still
- * read.  Without a wait the handshake says itself what is wrong) */
+/* Those who wait and have gone meanwhile: their handshakes are not done, and their places are free */
 static void shake_gone(tls_proxy_t *p, int64_t now) {
-  for (client_t *k = p->shake, *next; k; k = next) {
-    next = k->next;
-    if (!k->lost && !(k->eof && k->delayed && !k->begun)) continue;
+  for (client_t *k; (k = TAILQ_FIRST(&p->gone)) != NULL;) {
+    LOOKED_AT();
+    if (!has_gone(k)) {                    /* (its handshake has begun since) */
+      not_gone(p, k);
+      continue;
+    }
     in_vain(p, k, now);
     not_shaking(p, k);
     k->lost = true;
@@ -445,11 +469,11 @@ static int64_t cpu_us(void) {
 
 /* Who is next: by what his address has used lately, then the oldest (mostly the newest: in_vain()).  When they do not wait for each other it does not matter, and it is the one that came first */
 static client_t *shake_next(const tls_proxy_t *p, int64_t now) {
-  client_t *best = p->shake;
-  if (p->share.percent == 0 || !best->next) return best;
+  client_t *best = TAILQ_FIRST(&p->shake);
+  if (p->share.percent == 0 || p->nshake == 1) return best;
   uint32_t low = UINT32_MAX;
   const bool newest = now < p->newest_ms && p->newest_n % OLDEST_EVERY != OLDEST_EVERY - 1;
-  for (client_t *k = p->shake; k; k = k->next) {
+  for (client_t *k = best; k; k = TAILQ_NEXT(k, in_shake)) {
     const uint32_t r = tls_source_rank(&p->sources, k->source, k->own_us, k->begun);
     if (r > low || (r == low && !newest)) continue;
     low = r;
@@ -463,7 +487,7 @@ static void shake(tls_proxy_t *p, int64_t now) {
   bool may = tls_share_count(&p->share, now);
   tls_sources_count(&p->sources, now);
   if (may) shake_gone(p, now);
-  for (int i = 0; i < HANDSHAKES && p->shake && may; i++) {
+  for (int i = 0; i < HANDSHAKES && p->nshake > 0 && may; i++) {
     client_t *const k = shake_next(p, now);
     not_shaking(p, k);
     const uint64_t w0 = BIO_number_written(SSL_get_wbio(k->ssl));
@@ -482,12 +506,15 @@ static void shake(tls_proxy_t *p, int64_t now) {
     atomic_fetch_add_explicit(&p->c.shm->handshake_cpu_us, (uint64_t)us, memory_order_relaxed);
     may = tls_share_may(&p->share);
   }
-  if (may || !p->shake) return;
-  unsigned n = 0;
-  for (client_t *k = p->shake; k; k = k->next, n++) {
+  if (may || p->nshake == 0) return;
+  const unsigned n = p->nshake;
+  for (client_t *k = p->unmarked; k; k = TAILQ_NEXT(k, in_shake)) {
+    LOOKED_AT();
     if (!k->delayed) count(&p->c.shm->handshakes_delayed);
     k->delayed = true;
+    note_gone(p, k);
   }
+  p->unmarked = NULL;
   shake_gone(p, now);
   if (tls_share_say(&p->share, now))
     tls_log(LOG_NOTICE, "new clients have to wait for their handshakes: these use all of tls-handshake-share, %u %% of a CPU; %u wait now (said once a minute at most)", p->share.percent, n);
@@ -834,7 +861,7 @@ static bool turn(tls_proxy_t *p) {
   tls_conn_t *c;
   /* (about once each: one that is named again is behind the others.  One more than are open: a connection that was not taken is not among them, and its name must go too) */
   for (unsigned i = p->nopen + 1; i > 0 && (c = tls_front_next(f)) != NULL; i--) serve(p, c, now);
-  if (p->shake) shake(p, now);
+  if (p->nshake > 0) shake(p, now);
   if (p->openings && p->committed) open_some(p, now);
   if (now - p->tick_ms >= TICK_MS || (p->deadline_ms >= 0 && now >= p->deadline_ms)) {
     p->tick_ms = now;
@@ -848,7 +875,7 @@ static bool turn(tls_proxy_t *p) {
   }
   if (tls_front_queries(f) > 0) tls_bell(&p->c.mem->b_wait.v, TLS_WANT_DATA, &p->c.mem->t_rings, p->c.peer_bell_fd);
   ring_threads(p);                         /* (those whose connection has ended in this turn) */
-  return f->serve.head || (p->shake && tls_share_may(&p->share)) || (p->openings && p->committed);
+  return f->serve.head || (p->nshake > 0 && tls_share_may(&p->share)) || (p->openings && p->committed);
 }
 
 int tls_proxy_run(tls_proxy_t *p) {
@@ -868,7 +895,7 @@ int tls_proxy_run(tls_proxy_t *p) {
       /* (a deadline that is newer than the last look at them is found by the net: with a connection no sleep is longer than a second) */
       const int64_t left = p->deadline_ms - now_ms();
       int64_t ms = p->deadline_ms < 0 ? -1 : left > 0 ? left : 0;
-      if (p->shake) {                      /* (they wait for their share) */
+      if (p->nshake > 0) {                 /* (they wait for their share) */
         const int64_t w = tls_share_wait_ms(&p->share);
         if (ms < 0 || w < ms) ms = w;
       }
@@ -917,6 +944,8 @@ tls_proxy_t *tls_proxy_new(const tls_proxy_cfg_t *cfg) {
   tls_proxy_t *p = calloc(1, sizeof(*p));
   if (!p) return NULL;
   p->c = *cfg;
+  TAILQ_INIT(&p->shake);
+  TAILQ_INIT(&p->gone);
   p->kq = kqueue();
   p->ask_kq = kqueue();
   p->conn = calloc(cfg->max_clients, sizeof(tls_conn_t));
