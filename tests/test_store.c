@@ -2939,6 +2939,9 @@ static void test_reader_nofault(void) {
 #endif
 }
 
+/* the grace period of every delete so far is over: this process has other readers than the test, for a moment each (the residency thread looks at the pages of the store in read sections).  Bounded */
+static void grace_over(void) { CHECK(rcu_writer_try_wait(rcu_writer_advance_epoch(), 60000)); }
+
 /* L6: a zone id that a delete frees is not reused while a reader that could have found the zone is still in its read section */
 static void test_reuse_after_grace(void) {
   printf("[a zone id is reused after the grace period]\n");
@@ -2954,6 +2957,7 @@ static void test_reuse_after_grace(void) {
   uint32_t a = find_i(s, 0, 4);
   /* no reader: the next zone takes the cell at once */
   CHECK_EQ(store_delete(s, a), 0);
+  grace_over();
   uint32_t z0 = STORE_NONE;
   CHECK_EQ(put_i(s, 0, 20, 1, &z0), 0);
   CHECK_EQ(z0, a);
@@ -2966,6 +2970,7 @@ static void test_reuse_after_grace(void) {
   CHECK_EQ(put_i(s, 0, 22, 1, &z2), 0);
   CHECK(z2 != z0 && z2 != z1);
   store_read_unlock();
+  grace_over();
   uint32_t z3 = STORE_NONE;
   CHECK_EQ(put_i(s, 0, 23, 1, &z3), 0);
   CHECK_EQ(z3, z0);                                                      /* the reader is gone: the cell is free to use */
