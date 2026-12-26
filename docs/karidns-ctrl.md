@@ -223,7 +223,8 @@ One line per request, as soon as it is there, not in the order of the requests:
 | `status` | Was it done? |
 |---|---|
 | `ok` | yes |
-| `denied`, `unknown-op`, `bad-request`, `not-found`, `ambiguous-view`, `precondition`, `failed`, `too-large` | no |
+| `denied`, `unknown-op`, `bad-request`, `not-found`, `ambiguous-view`, `precondition`, `too-large` | no |
+| `failed` | no; **but with the `code` `zone.load.failed` or `tls.cert.refused` the new configuration is applied**: only the zones, or the certificates, that `text` counts were not taken, and the log names them |
 | `busy` | no. `call` repeated it until the time was up |
 | `instance-changed` | no. `karidns-ctrl` was started again on the server: look at the state first |
 | `postponed` | accepted, and done later |
@@ -233,8 +234,10 @@ One line per request, as soon as it is there, not in the order of the requests:
 | `no-answer` | no: there was no session, and nothing was sent |
 
 - `status` has the counters of `karictl status`, and behind them those of `karidns-ctrl` on the server (`ctrl_handshakes`, `ctrl_drop_...`, as in `karictl remote show`).
-- `zonestatus` of a secondary has `expired`. The lines that `karictl zonestatus` shows are in `text`.
+- `zonestatus` of a secondary has `expired`. The lines that `karictl zonestatus` shows are in `text`. A secondary that never had its zone has `"expired":false` and serial 0.
+- `observatory` answers `not-found` also for a zone that exists and is not in memory (zones of a database). Whether a zone exists is a question for `zonestatus`.
 - `obspage` gives at most 128 zones at a time. `observatory` needs a `zone`; when that is in too many views for one answer (`too-large`), name a `view`.
+- `stats` and `observatory` look at every zone, in the thread of the server that also answers `karictl`: with 100,000 zones about 40 ms and 26 ms each time, and more with more zones. A peer that asked for `stats` without a pause made `karictl` wait for about 0.12 s. DNS is answered by other threads.
 - A `reload` whose `permissions-ceiling` takes a right away from the peer that asked for it ends the session of this peer. Its answer can be `lost` then; `result` has it.
 
 Everything that comes from the server is escaped: no control character reaches a terminal or a log.

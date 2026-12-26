@@ -1199,7 +1199,8 @@ The protocol process, every bound reached at once:
 | Peer keys, imported | 256 x 2 x 12 KiB | 6,144 |
 | Locators: tag keys, budgets, `last_ts` | 513 x 512 bytes, rounded up | 257 |
 | KCW1 buffers at this end | 257 in (the longest answer) + 257 out (32 requests of at most 8) | 514 |
-| **Total** | | **27,467 = 26.8 MiB** |
+| An answer that gets the counters of this process (15) | the longest answer | 257 |
+| **Total** | | **27,724 = 27.1 MiB** |
 
 - A session's 56 KiB: 1,024 records of sent packets of 32 bytes (32; a sender has at most 1,024 packets in flight), the kept NEXT_KEY message (12), 36 stream records of 128 bytes (4.5; twice the 18 of 11.2), replay window, keys, congestion state (4), reserve (3.5).
 - With results of 4 KiB kept per request the idempotence tables alone could reach 256 x 64 x 4 KiB = 64 MiB; hence the 256-byte entries.
