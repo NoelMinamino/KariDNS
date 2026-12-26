@@ -1195,6 +1195,35 @@ static int rrl_exempt_resolve(token_ctx_t *ctx, server_config_t *cfg, rate_limit
 /* After the parse: every list resolved, acl_query_active set, and transfer-acl-match / update-acl-match any / all refused where the
  * list that applies has a negated key (the flat evaluation of those settings cannot say "not signed with k"). */
 static void view_shadow_warn(const server_config_t *cfg);
+/* update-policy: can rule r, a grant whose identity is a wildcard, let the key `key` change something in the zone?  (The secret of the sample is known to everybody: a key that has it still may be there, but may
+ * not change a zone.)  Not when the key is not below the wildcard; not when the rule is about the names of the key itself and the zone has none of those, which is the usual way to give each host its own
+ * key; and not when a deny before it covers every name of the zone and every type for this key.  Matching as update_policy_allows() */
+static bool update_rule_has_key(const update_rule_t *r, const char *key) {
+  if (!r->ident_wild) return domain_names_match_ci(key, r->identity);
+  const char *const suffix = update_wildcard_suffix(r->identity);
+  return domain_name_is_at_or_below(key, suffix) && !domain_names_match_ci(key, suffix);
+}
+
+static bool update_deny_is_whole(const update_rule_t *r, const char *key, const char *zone) {
+  bool any = false;
+  for (int k = 0; k < r->ntypes; k++) any |= r->types[k] == 255;      /* (no type is not every type: update_policy_allows()) */
+  if (!any) return false;
+  const char *const top = r->mtype == UPD_SUBDOMAIN ? r->name : r->mtype == UPD_WILDCARD ? update_wildcard_suffix(r->name) : r->mtype == UPD_SELFSUB || r->mtype == UPD_SELFWILD ? key : NULL;
+  if (!top || !domain_name_is_at_or_below(zone, top)) return false;
+  return (r->mtype != UPD_WILDCARD && r->mtype != UPD_SELFWILD) || !domain_names_match_ci(zone, top);      /* (these two do not have the name itself) */
+}
+
+static bool update_grant_reaches(const update_policy_t *pol, int r, const char *key, const char *zone) {
+  const update_rule_t *const g = &pol->rules[r];
+  if (!update_rule_has_key(g, key)) return false;
+  const bool below = domain_name_is_at_or_below(key, zone);
+  if (g->mtype == UPD_SELF && !below) return false;
+  if ((g->mtype == UPD_SELFSUB || g->mtype == UPD_SELFWILD) && !below && !domain_name_is_at_or_below(zone, key)) return false;
+  for (int i = 0; i < r; i++)
+    if (!pol->rules[i].grant && update_rule_has_key(&pol->rules[i], key) && update_deny_is_whole(&pol->rules[i], key, zone)) return false;
+  return true;
+}
+
 static int resolve_all_acl_lists(token_ctx_t *ctx, server_config_t *cfg) {
   for (acl_def_t *a = cfg->acls; a; a = a->next)
     if (acl_def_resolve(ctx, cfg, a, NULL) != 0) return -1;
@@ -1221,14 +1250,14 @@ static int resolve_all_acl_lists(token_ctx_t *ctx, server_config_t *cfg) {
       if (zx->upd_policy)   /* update-policy: the identity of a rule is a key name */
         for (int r = 0; r < zx->upd_policy->count; r++) {
           const update_rule_t *const ur = &zx->upd_policy->rules[r];
-          if (!ur->ident_wild) {
+          if (!ur->grant) continue;              /* (a deny trusts nobody) */
+          if (!ur->ident_wild) {                 /* (the key is named to be used) */
             if (key_placeholder_used(ctx, cfg, "update-policy", ur->identity)) return -1;
-          } else if (ur->grant) {                /* (a wildcard trusts every key below its suffix) */
-            const char *const suffix = update_wildcard_suffix(ur->identity);
-            for (int scope = 0; scope < 2; scope++)
-              for (const tsig_key_t *k = scope ? ctx->scope_keys : cfg->keys; k; k = k->next)
-                if (k->name && domain_name_is_at_or_below(k->name, suffix) && !domain_names_match_ci(k->name, suffix) && key_placeholder_used(ctx, cfg, "update-policy", k->name)) return -1;
+            continue;
           }
+          for (int scope = 0; scope < 2; scope++)
+            for (const tsig_key_t *k = scope ? ctx->scope_keys : cfg->keys; k; k = k->next)
+              if (k->name && update_grant_reaches(zx->upd_policy, r, k->name, z->domain) && key_placeholder_used(ctx, cfg, "update-policy", k->name)) return -1;
         }
       if (zx->transfer_acl_match != ACL_MATCH_DEFAULT) {
         const aml_t *l = config_acl_for(cfg, z, v->name, AML_ACL_TRANSFER);

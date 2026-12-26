@@ -7203,6 +7203,8 @@ STATIC_TEST void backend_sig_handler(int sig) {
   backend_profile_flush();
   _exit(0);
 }
+/* A SIGTERM / SIGINT has come, or the manager has ended: the control thread stops the server as soon as it is back in its loop */
+bool backend_is_to_stop(void) { return atomic_load_explicit(&g_backend_should_exit, memory_order_acquire) || atomic_load_explicit(&g_manager_ended, memory_order_acquire); }
 
 /* P5: バックエンドの SIGHUP。保留させるためだけのハンドラ (sighup_from_manager())。SIG_IGN だと届いた時点で捨てられて
  * 送信元が取り出せず、SIG_DFL だとブロックしていないスレッドに届いたときにプロセスが終わる。全スレッドがブロックして

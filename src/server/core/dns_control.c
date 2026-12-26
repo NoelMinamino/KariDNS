@@ -444,6 +444,15 @@ STATIC_TEST config_reload_result_t perform_config_reload_ext(bool skip_unchanged
   return perform_config_reload_wait(skip_unchanged, reload_previous_readers_wait_ms());
 }
 
+/* rcu_writer_try_wait(), but a server that is to stop does not wait: this thread is the one that stops it (0.8: the wait can be RELOAD_WAIT_MAX_MS) */
+static bool previous_readers_left(uint64_t retire_epoch, int wait_ms) {
+  const int64_t end = dns_mono_ms() + wait_ms;
+  for (int64_t left = wait_ms;; left = end - dns_mono_ms()) {
+    if (rcu_writer_try_wait(retire_epoch, left < 50 ? (left > 0 ? (int)left : 0) : 50)) return true;
+    if (left <= 50 || backend_is_to_stop()) return false;
+  }
+}
+
 static config_reload_result_t perform_config_reload_wait(bool skip_unchanged, int readers_wait_ms) {
   config_reload_result_t res;
   memset(&res, 0, sizeof(res));
@@ -469,7 +478,7 @@ static config_reload_result_t perform_config_reload_wait(bool skip_unchanged, in
    * may still hold, so this check guards that reuse and stays.  0.7: an explicit reload waits readers_wait_ms (reload_readers_wait_ms(): the
    * readers of normal operation), the tick's retry a short try; a reader that stays longer makes the reload "postponed" (run_config_reload()
    * writes the log lines and remembers what the reload is to do). */
-  if (!rcu_writer_try_wait(g_config_db.retire_epoch, readers_wait_ms)) {
+  if (!previous_readers_left(g_config_db.retire_epoch, readers_wait_ms)) {
     res.status = CONFIG_RELOAD_POSTPONED;
     snprintf(res.detail, sizeof(res.detail), "readers of the previous configuration are still active");
     free(config_str);

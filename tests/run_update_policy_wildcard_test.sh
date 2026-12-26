@@ -75,9 +75,38 @@ PERL
 
 echo "=== update-policy: * is every key, and every name ==="
 FAILED=0
+# The key of the sample configuration, whose secret everybody knows, and a grant for every key: an error only where that key could change the zone.  karicheck and the server say the same
+PH=$(sed -n 's/.*secret "\(UkVQTEFD[^"]*\)".*/\1/p' "$ROOT_DIR/karidns.conf.sample" | head -1)
+[ -n "$PH" ] || { echo "  FAIL: no placeholder in karidns.conf.sample"; FAILED=1; }
+while IFS='|' read -r key want policy; do
+    { echo "options { port $PB; bind-address { 127.0.0.1; }; pid-file \"none\"; $USER_OPT };"; echo "key \"$key\" { algorithm hmac-sha256; secret \"$PH\"; };"
+      echo "zone \"all.test\" { type primary; file \"$W/all.zone\"; update-policy { $policy }; };"; } > "$W/ph.conf"
+    chmod 644 "$W/ph.conf"
+    "$KARICHECK" conf "$W/ph.conf" > "$W/ph.out" 2>&1 && c=ok || c=error
+    "$KARIDNS" -f "$W/ph.conf" > "$W/ph.log" 2>&1 & p=$!; PIDS="${PIDS:-} $p"
+    s=error; i=0
+    while kill -0 "$p" 2>/dev/null && [ "$i" -lt 300 ]; do
+        [ -n "$("$DAG" @127.0.0.1 -p "$PB" all.test SOA +short +time=1 +tries=1 2>/dev/null | grep hostmaster\\\|ns1)" ] && { s=ok; break; }
+        sleep 0.1; i=$((i + 1))
+    done
+    kill "$p" 2>/dev/null; wait "$p" 2>/dev/null
+    if [ "$c $s" = "$want $want" ]; then echo "  PASS: key $key, $policy: $want"; else echo "  FAIL: key $key, $policy: karicheck $c, the server $s, not $want"; tail -3 "$W/ph.out" "$W/ph.log"; FAILED=1; fi
+done <<'ROWS'
+tsig-key-example|error|grant * zonesub A;
+tsig-key-example|ok|grant * self * A;
+tsig-key-example|ok|grant * selfsub * A;
+tsig-key-example|ok|grant * selfwild * A;
+h.all.test|error|grant * self * A;
+test|ok|grant * self * A;
+test|error|grant * selfsub * A;
+test|error|grant * selfwild * A;
+tsig-key-example|ok|deny tsig-key-example zonesub ANY; grant * zonesub A;
+tsig-key-example|ok|deny * zonesub ANY; grant * zonesub A;
+tsig-key-example|error|deny tsig-key-example zonesub A; grant * zonesub A;
+ROWS
 "$KARICHECK" conf "$W/karidns.conf" > "$W/check.out" 2>&1; r=$?
 if [ $r -eq 0 ] && ! grep -i "policy\|unknown\|not defined" "$W/check.out"; then echo "  PASS: karicheck has nothing to say about it"; else echo "  FAIL: karicheck conf: exit $r"; cat "$W/check.out"; FAILED=1; fi
-"$KARIDNS" -f "$W/karidns.conf" > "$W/karidns.log" 2>&1 & PIDS=$!
+"$KARIDNS" -f "$W/karidns.conf" > "$W/karidns.log" 2>&1 & PIDS="${PIDS:-} $!"
 kari_wait_answer "$DAG" "$PORT" self.test 30 || { echo "FAIL: the server did not start"; exit 1; }
 perl "$W/t.pl" "$PORT" KariDNS "$W/ours" || FAILED=1
 if [ -n "$NAMED" ]; then

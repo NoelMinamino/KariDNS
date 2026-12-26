@@ -2476,6 +2476,7 @@ extern _Atomic bool g_privilege_drop_complete;
 /* Backend の通常の終了 (dnstap の STOP/FINISH の後に _exit)。O-03 / O-15 */
 __attribute__((noreturn)) void backend_shutdown(int code);
 void backend_note_stop(void);
+bool backend_is_to_stop(void);
 extern _Atomic bool g_qlog_circuit_broken;
 void qlog_count_skipped(worker_ctx_t *ctx, uint32_t max_qps);
 /* true: the query log is suspended (a ring was 80 % full), and the query is counted as missing from it.  Asked before write_query_log(), so that a worker in

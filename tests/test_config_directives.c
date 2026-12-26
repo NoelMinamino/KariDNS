@@ -5405,8 +5405,44 @@ static void test_bind_option_values_update_policy(void) {
 #define PLACEHOLDER_KEY "key \"a.b\" { algorithm hmac-sha256; secret \"" KARIDNS_SAMPLE_SECRET_PLACEHOLDER "\"; };\n"
     expect_an_error("grant * and the sample's secret", PLACEHOLDER_KEY "zone \"z.test\" { type master; file \"z\"; update-policy { grant * zonesub A; }; };", "key 'a.b' is used here but its secret is still the sample");
     expect_an_error("grant *.b and the sample's secret", PLACEHOLDER_KEY "zone \"z.test\" { type master; file \"z\"; update-policy { grant *.b zonesub A; }; };", "key 'a.b' is used here");
-    if (ok_with("deny * and the sample's secret", PLACEHOLDER_KEY "zone \"z.test\" { type master; file \"z\"; update-policy { deny * zonesub A; grant *.c zonesub A; }; };", "placeholder", &cfg))
-        free_server_config_fields(&cfg);
+    /* ... if it can change something in the zone with that: not by the names of the key itself when the zone has none of them, and not behind a deny for the whole zone and every type */
+    static const struct { const char *key, *zone, *policy; bool bad; } reach[] = {
+      { "a.b", "z.test", "grant * self * A;", false }, { "a.b", "z.test", "grant * selfsub * A;", false }, { "a.b", "z.test", "grant * selfwild * A;", false },
+      { "h.z.test", "z.test", "grant * self * A;", true }, { "H.Z.Test.", "z.test", "grant * self * A;", true }, { "z.test", "z.test", "grant * self * A;", true },
+      { "h.z.test", "z.test", "grant * selfsub * A;", true }, { "h.z.test", "z.test", "grant * selfwild * A;", true }, { "xz.test", "z.test", "grant * selfsub * A;", false },
+      { "test", "z.test", "grant * self * A;", false }, { "test", "z.test", "grant * selfsub * A;", true }, { "test", "z.test", "grant * selfwild * A;", true },      /* (a key above the zone) */
+      { "est", "z.test", "grant * selfsub * A;", false }, { "h.z.test", "z.test", "grant *.other self * A;", false },
+      { "a.b", "z.test", "deny a.b zonesub ANY; grant * zonesub A;", false }, { "a.b", "z.test", "deny * zonesub ANY; grant * zonesub A;", false },
+      { "a.b", "z.test", "deny *.b zonesub ANY; grant * zonesub ANY;", false }, { "a.b", "z.test", "deny *.c zonesub ANY; grant * zonesub A;", true },
+      { "a.b", "z.test", "grant * zonesub A; deny * zonesub ANY;", true }, { "a.b", "z.test", "deny a.b zonesub A; grant * zonesub A;", true },
+      { "a.b", "z.test", "deny a.b zonesub; grant * zonesub;", true }, { "a.b", "z.test", "deny a.b zonesub A ANY; grant * zonesub A;", false },
+      { "a.b", "z.test", "deny a.b subdomain test ANY; grant * zonesub A;", false }, { "a.b", "z.test", "deny a.b subdomain x.z.test ANY; grant * zonesub A;", true },
+      { "a.b", "z.test", "deny a.b name z.test ANY; grant * zonesub A;", true }, { "a.b", "z.test", "deny a.b wildcard *.z.test ANY; grant * zonesub A;", true },
+      { "a.b", "z.test", "deny a.b wildcard *.test ANY; grant * zonesub A;", false }, { "a.b", "z.test", "deny a.b wildcard * ANY; grant * zonesub A;", false },
+      { "a.b", "z.test", "deny a.b self * ANY; grant * zonesub A;", true }, { "a.b", "z.test", "deny a.b selfsub * ANY; grant * zonesub A;", true },
+      { "test", "z.test", "deny * selfsub * ANY; grant * zonesub A;", false }, { "test", "z.test", "deny * selfwild * ANY; grant * zonesub A;", false },
+      { "z.test", "z.test", "deny * selfsub * ANY; grant * zonesub A;", false }, { "z.test", "z.test", "deny * selfwild * ANY; grant * zonesub A;", true },
+      { "a.b", "z.test", "deny a.b zonesub A;", false }, { "a.b", "z.test", "deny * zonesub A; grant *.c zonesub A;", false },
+      { "a.b", "z.test", "deny a.b zonesub ANY; grant a.b zonesub A;", true },      /* (named to be used) */
+      { "a.b", "z.test", "deny a.b zonesub ANY; grant * zonesub A; grant *.b name x.z.test A;", false },
+    };
+    for (size_t i = 0; i < sizeof(reach) / sizeof(reach[0]); i++) {
+        char txt[1024], what[300];
+        snprintf(what, sizeof(what), "key %s: %s", reach[i].key, reach[i].policy);
+        snprintf(txt, sizeof(txt), "key \"%s\" { algorithm hmac-sha256; secret \"" KARIDNS_SAMPLE_SECRET_PLACEHOLDER "\"; };\nzone \"%s\" { type master; file \"z\"; update-policy { %s }; };", reach[i].key, reach[i].zone, reach[i].policy);
+        if (reach[i].bad) expect_an_error(what, txt, "is used here but its secret is still the sample");
+        else if (ok_with(what, txt, "placeholder", &cfg)) {      /* (the warning for a key with this secret) */
+            /* and it is so: the key may change nothing */
+            const update_policy_t *const p = zext(first_zone(&cfg))->upd_policy;
+            const char *const names[] = { "z.test.", "x.z.test.", "a.x.z.test.", "h.z.test.", "a.h.z.test.", "*.z.test.", "b.z.test." };
+            static const uint16_t types[] = { 1, 2, 5, 6, 16, 28, 46, 65 };
+            int may = 0;
+            for (size_t n = 0; n < sizeof(names) / sizeof(names[0]); n++)
+                for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); t++) may += update_policy_allows(p, reach[i].key, names[n], types[t]);
+            CHECK_MSG(may == 0, "%s: %d changes are allowed", what, may);
+            free_server_config_fields(&cfg);
+        }
+    }
     /* an empty policy refuses everything; a zone without one has none */
     if (ok_with("empty", "zone \"up.test\" { type master; file \"u\"; update-policy { }; };\nzone \"none.test\" { type master; file \"n\"; };", "", &cfg)) {
         const update_policy_t *p = zext(view_find_zone_config(cfg.views, "up.test"))->upd_policy;

@@ -1270,19 +1270,24 @@ its alpn names HTTP; ZONE FILE FORMAT below)
 \fB\fBupdate\-policy\fB\fR (primary zones; \fBgrant\fR / \fBdeny\fR \fB<key>\fR
 \fB<match type>\fR \fB[<name>]\fR \fB<types>;\fR). The identity is the TSIG key
 that signed the UPDATE (\fB*.suffix\fR matches any key below the suffix, \fB*\fR
-every key; in \fBdeny * ...\fR too). Match types: \fBname\fR, \fBsubdomain\fR,
-\fBzonesub\fR, \fBwildcard\fR (its name is \fB*.suffix\fR, the names below the
-suffix, or \fB*\fR, every name), \fBself\fR, \fBselfsub\fR, \fBselfwild\fR; the
-first rule that matches decides; with no type list a rule covers every type
-except NS, SOA and RRSIG; \fBANY\fR covers all. The UPDATE must be signed; one
-change that no rule grants makes the whole UPDATE REFUSED before anything is
-applied; a delete of every RRset of a name checks each type found
-there. \fBkrb5\-*\fR, \fBms\-*\fR, \fBtcp\-self\fR, \fB6to4\-self\fR and
-\fBexternal\fR need Kerberos, the transport address or a helper: such a
-\fBgrant\fR is dropped with a warning (it can only refuse more than BIND), such
-a \fBdeny\fR is an error. \fBupdate\-policy local;\fR and type counts such as
-\fBA(3)\fR are errors. \fBallow\-update\fR in the same zone is an error (BIND
-\fBcheck.c\fR).
+every key; in \fBdeny * ...\fR too). A \fBgrant\fR for such an identity is an
+error when one of the keys has the placeholder secret of the sample
+configuration and could change the zone with it: not with \fBself\fR,
+\fBselfsub\fR or \fBselfwild\fR when the zone has no name of that key, and not
+when a \fBdeny\fR before it covers the whole zone and every type (\fBzonesub
+ANY\fR) for that key; a \fBdeny\fR that covers less does not help. Match types:
+\fBname\fR, \fBsubdomain\fR, \fBzonesub\fR, \fBwildcard\fR (its name is
+\fB*.suffix\fR, the names below the suffix, or \fB*\fR, every name), \fBself\fR,
+\fBselfsub\fR, \fBselfwild\fR; the first rule that matches decides; with no type
+list a rule covers every type except NS, SOA and RRSIG; \fBANY\fR covers
+all. The UPDATE must be signed; one change that no rule grants makes the whole
+UPDATE REFUSED before anything is applied; a delete of every RRset of a name
+checks each type found there. \fBkrb5\-*\fR, \fBms\-*\fR, \fBtcp\-self\fR,
+\fB6to4\-self\fR and \fBexternal\fR need Kerberos, the transport address or a
+helper: such a \fBgrant\fR is dropped with a warning (it can only refuse more
+than BIND), such a \fBdeny\fR is an error. \fBupdate\-policy local;\fR and type
+counts such as \fBA(3)\fR are errors. \fBallow\-update\fR in the same zone is an
+error (BIND \fBcheck.c\fR).
 .PP
 \fBdnstap in BIND's grammar.\fR \fBdnstap { auth; };\fR \fBdnstap { auth query;
 };\fR with \fBdnstap\-output unix "<socket>";\fR, \fBdnstap\-identity ( "<text>"
@@ -3359,8 +3364,8 @@ Shared secret. Invalid base64 is an error (white space around the text is
 ignored). The placeholder of \fBkaridns.conf.sample\fR (\fBUkVQTEFD...\fR) is an
 error when the key is used by an ACL (\fBallow\-transfer\fR,
 \fBallow\-update\fR, \fBallow\-query\fR, \fBallow\-notify\fR,
-\fBmatch\-clients\fR, an \fBacl { }\fR, \fBacl\-ceiling\fR), by an
-\fBupdate\-policy\fR rule or by \fBcontrol\-channel { keys }\fR, at start-up, on
+\fBmatch\-clients\fR, an \fBacl { }\fR, \fBacl\-ceiling\fR), by a \fBgrant\fR of
+an \fBupdate\-policy\fR or by \fBcontrol\-channel { keys }\fR, at start-up, on
 reload and in \fBkaricheck conf\fR (\fBconf.tsig.secret\-placeholder\-used\fR);
 a key nobody uses only gets a warning (\fBconf.tsig.secret\-placeholder\fR). The
 name of a key is at most 255 bytes.
