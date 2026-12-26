@@ -557,7 +557,7 @@ One line per request, to syslog (`logger(1)`, tag `karidns-webadmin`, `notice`):
 | `<id>: row level security refused what the API allowed (a bug)` | PostgreSQL: the database refused a statement the service had allowed; the answer was 500. Report it with the id |
 | `<id>: karidns-zone apply failed (exit status N): ...` | a tool broke or is not the version the service expects |
 | `<id>: karictl reload <zone> failed: ...` | SQLite3: the reload did not happen; the change is in the database |
-| `<id>: karictl reload <zone>: the server did not answer within its db-reload-timeout ...` | SQLite3: the server goes on with the reload; the change is served when it is done |
+| `<id>: karictl reload <zone>: the server did not answer within its db-reload-timeout ...` | SQLite3: the server goes on with the reload; the change is served when it is done (it can still fail: `karictl dbstatus`) |
 | `webhooks: <event> <id> was not delivered to destination N after M attempt(s): ...` | the receiver did not answer with a 2xx status in time; the delivery is `failed` |
 | `webhooks: N event(s) were not sent, the queue of their destination was full ...` | a receiver has been away for long, or many zones changed at once; the line has the number for each destination; `webhook-queue` |
 

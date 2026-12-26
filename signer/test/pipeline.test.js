@@ -686,7 +686,7 @@ test('the server gives up the answer to karictl: the warning does not say that t
     const out = await signZone(s.ctx, JOB);
     assert.equal(out.status, 'signed', out.error);
     assert.equal(out.warnings.length, 1);
-    assert.match(out.warnings[0], /karictl reload example\.test: the server did not answer within its db-reload-timeout; it goes on with the reload/);
+    assert.match(out.warnings[0], /karictl reload example\.test: the server did not answer within its db-reload-timeout; it goes on with the reload .*karictl dbstatus/);
     assert.doesNotMatch(out.warnings[0], /failed/);
   } finally { s.done(); }
 });

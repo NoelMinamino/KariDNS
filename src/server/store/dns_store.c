@@ -810,6 +810,7 @@ struct store {
 void (*_Atomic store_test_ckpt_hook)(int step);
 void (*_Atomic store_test_regrow_hook)(int step);
 void (*_Atomic store_test_commit_hook)(int step);
+void (*_Atomic store_test_sync_hook)(int what);
 void (*_Atomic store_test_prewrite_hook)(store_t *s);
 _Atomic bool store_test_no_flusher;
 _Atomic uint32_t store_test_align_rs;
@@ -3772,19 +3773,30 @@ static void commit_unmark(store_t *s, seg_t *const *seg, uint32_t nseg, bool dir
   if (dir) atomic_store_explicit(&s->dir_dirty, true, memory_order_relaxed);
 }
 static bool commit_off(const store_t *s) { return atomic_load_explicit(&s->no_commits, memory_order_acquire); }
-static int commit_sync(store_t *s, uint64_t target, seg_t *const *seg, uint32_t nseg, bool dir, int fd, bool may_stop) {
-  int r = FAIL_COMMIT() ? -EIO : 0;
+/* the first part of every sync: the images and their directory entries, then the journal file whose sync had failed or was left at a stop (jold), whose records point at them */
+static int images_sync(store_t *s, seg_t *const *seg, uint32_t nseg, bool dir, bool may_stop) {
+  int r = 0;
   for (uint32_t k = 0; k < nseg && r == 0; k++) {
-    if (may_stop && commit_off(s)) r = -ECANCELED;       /* (store_stop_commits(): what is left is synced by the checkpoint that comes) */
-    else if (fsync(seg[k]->fd) != 0) r = -errno;
+    if (may_stop && commit_off(s)) return -ECANCELED;    /* (store_stop_commits(): what is left is synced by the checkpoint that comes) */
+    st_hook(&store_test_sync_hook, 1);
+    if (fsync(seg[k]->fd) != 0) r = -errno;
   }
   CRASH_POINT();
   if (r == 0 && may_stop && commit_off(s)) r = -ECANCELED;
-  if (r == 0 && dir && fsync(s->dirfd) != 0 && errno != EINVAL && errno != ENOTSUP) r = -errno;
+  if (r == 0 && dir) {
+    st_hook(&store_test_sync_hook, 2);
+    if (fsync(s->dirfd) != 0 && errno != EINVAL && errno != ENOTSUP) r = -errno;
+  }
   if (r == 0 && s->jold >= 0) {                      /* (rule F: the callers waited for a position past jold_end) */
+    st_hook(&store_test_sync_hook, 3);
     if (fsync(s->jold) != 0) r = -errno;
     else { close(s->jold); s->jold = -1; }
   }
+  return r;
+}
+static int commit_sync(store_t *s, uint64_t target, seg_t *const *seg, uint32_t nseg, bool dir, int fd, bool may_stop) {
+  int r = FAIL_COMMIT() ? -EIO : 0;
+  if (r == 0) r = images_sync(s, seg, nseg, dir, may_stop);
   if (r == 0 && may_stop && commit_off(s)) r = -ECANCELED;
   if (r == 0 && fd >= 0 && fsync(fd) != 0) r = -errno;
   if (r < 0) {
@@ -3800,12 +3812,18 @@ static int commit_sync(store_t *s, uint64_t target, seg_t *const *seg, uint32_t 
 
 static void note_error(store_t *s, int r);
 static void ck_precreate(store_t *s);
-/* a journal whose sync failed (the baton held): its bytes are written (rule F), then it is synced and closed */
-static int jold_sync(store_t *s) {
+/* a journal whose sync failed or was left at a stop (the baton held; locked: the writer mutex too): its bytes are written (rule F), then the images its records can point at are synced (the
+ * commit that kept it has marked them dirty again), then it, and it is closed */
+static int jold_sync(store_t *s, bool locked) {
   if (s->jold < 0) return 0;
+  bool dir;
+  if (!locked) wr_lock_raw(s);
+  const uint32_t n = commit_capture_locked(s, s->cm.seg, &dir);           /* (io_hold + 1) */
+  if (!locked) wr_unlock_raw(s);
   int r = jw_wait(s, s->jold_end, NULL);
-  if (r == 0 && fsync(s->jold) != 0) r = -errno;
-  if (r == 0) { close(s->jold); s->jold = -1; }
+  if (r == 0) r = images_sync(s, s->cm.seg, n, dir, false);
+  if (r < 0) commit_unmark(s, s->cm.seg, n, dir);
+  atomic_fetch_sub_explicit(&s->io_hold, 1, memory_order_acq_rel);
   return r;
 }
 
@@ -4686,7 +4704,7 @@ static int unclean_now_locked(store_t *s) {
  * open, the one of a repair, and the rare one a writer needs at once (the emergency cleaning, the nx pass).  The steps of the fuzzy one, in the same order. */
 static int ck_full_locked(store_t *s, bool clean) {
   int r = jw_drain_locked(s);                         /* (the ring first: in the states that write nothing this fails, and no table page is written: N1) */
-  if (r == 0) r = jold_sync(s);
+  if (r == 0) r = jold_sync(s, true);
   if (r == 0) r = ck_begin_locked(s, clean, false);
   if (r < 0) { atomic_store_explicit(&s->ck_left, 0, memory_order_relaxed); return r; }
   r = ck_io_commit(s, true);
@@ -4767,7 +4785,7 @@ static int st_ckpt(store_t *s, bool force, bool fl) {
   bool room = false;
   uint64_t need_b = 0;
   if (end) fs_probe(s);                               /* (the end of a bulk fill: is there room for what it writes?  A fresh estimate, outside the mutex) */
-  r = jold_sync(s);                                   /* (a journal whose sync failed: synced first, with no lock held) */
+  r = jold_sync(s, false);                                   /* (a journal whose sync failed: synced first, with no lock held) */
   if (r == 0) {
     wr_lock_raw(s);
     /* (not forced: the caller found it due (the flusher, bg_due()) before it waited for the flags, and another checkpoint may have been made meanwhile and taken the reason away (the

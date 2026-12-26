@@ -642,8 +642,8 @@ transaction after its own writes; karidns-zone.md).
 signatures. SQLite3: \fBkarictl reload <zone>\fR with the signer's restricted
 key. A failed reload is a warning (the zone is signed; the server serves the old
 version until it reloads). So is a reload the server did not confirm within its
-\fBdb\-reload\-timeout\fR (a slow disk): the server goes on with it, there is
-nothing to do.
+\fBdb\-reload\-timeout\fR (a slow disk): the server goes on with it, and
+\fBkarictl dbstatus\fR tells whether it failed after all.
 .IP 8. 4
 \fBState.\fR \fBkaridns_signer_state\fR: \fBsigned_at\fR, \fBsigned_serial\fR,
 \fBsigned_generation\fR, \fBmin_expire\fR, \fBnext_due\fR, \fBattempts\fR = 0,

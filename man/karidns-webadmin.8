@@ -1474,7 +1474,7 @@ SQLite3: the reload did not happen; the change is in the database
 .TP 8
 \fB<id>: karictl reload <zone>: the server did not answer within its db\-reload\-timeout ...\fR
 SQLite3: the server goes on with the reload; the change is served when it is
-done
+done (it can still fail: \fBkarictl dbstatus\fR)
 .TP 8
 \fBwebhooks: <event> <id> was not delivered to destination N after M attempt(s): ...\fR
 the receiver did not answer with a 2xx status in time; the delivery is

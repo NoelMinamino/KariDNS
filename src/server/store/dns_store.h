@@ -770,6 +770,8 @@ extern void (*_Atomic store_test_ckpt_hook)(int step);
 extern void (*_Atomic store_test_regrow_hook)(int step);
 /* ... and by a commit (0.7): 1: the journal was switched to the file made ahead (writer mutex held), 2: the file before is synced (not closed yet), 3: the next file is made ahead */
 extern void (*_Atomic store_test_commit_hook)(int step);
+/* ... and before each sync of a commit's first part: 1: a segment, 2: the directory, 3: the journal file that an earlier commit kept */
+extern void (*_Atomic store_test_sync_hook)(int what);
 /* ... and by store_put() after it wrote the record before the writer mutex (no lock held but the writers of images'): a test changes the zone there */
 extern void (*_Atomic store_test_prewrite_hook)(store_t *s);
 /* the stores opened while this is set start no flusher thread (the writers make the due commits and checkpoints after the mutex) */

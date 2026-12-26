@@ -2944,6 +2944,11 @@ static _Atomic(store_t *) g_stopc;
 static void stopc_hook(int step) {
   if (step == 1 && atomic_load(&g_stopc)) store_stop_commits(atomic_load(&g_stopc));      /* (the journal has been switched, nothing is synced yet) */
 }
+static _Atomic uint32_t g_so_seen, g_so_before;                          /* bits: what was synced; what was synced before the kept journal */
+static void sync_order_hook(int what) {
+  if (what == 3) atomic_store(&g_so_before, atomic_load(&g_so_seen));
+  atomic_fetch_or(&g_so_seen, 1u << what);
+}
 static void test_stop_commits(void) {
   printf("[a stop: no commit is waited for but the last checkpoint]\n");
   tdir_t d;
@@ -2951,7 +2956,7 @@ static void test_stop_commits(void) {
   store_opts_t o;
   small_opts(&o);
   o.sync_policy = STORE_SYNC_BATCH;
-  for (int k = 0; k < 2; k++) {                                          /* 1: the stop comes while a commit runs */
+  for (int k = 0; k < 3; k++) {                                          /* 1, 2: the stop comes while a commit runs; 2: a checkpoint that is not the clean one comes first */
     store_t *s = NULL;
     CHECK_EQ(store_open(d.fd, &o, &s), 0);
     if (!s) break;
@@ -2979,7 +2984,16 @@ static void test_stop_commits(void) {
     CHECK_EQ(store_commit(s), -ECANCELED);
     store_stats(s, &s1);
     CHECK_EQ(s1.write_errors, s0.write_errors);                          /* (no error of the disk) */
+    atomic_store(&g_so_seen, 0);
+    atomic_store(&g_so_before, 0);
+    atomic_store(&store_test_sync_hook, sync_order_hook);
+    if (k == 2) CHECK_EQ(store_checkpoint(s), 0);
     CHECK_EQ(store_checkpoint_clean(s), 0);
+    atomic_store(&store_test_sync_hook, NULL);
+    if (k) {                                                             /* (the journal of the commit that was left is synced after the images its records point at: a power cut between the two loses nothing) */
+      CHECK(atomic_load(&g_so_seen) & (1u << 3));
+      CHECK_EQ(atomic_load(&g_so_before), (1u << 1) | (1u << 2));
+    }
     CHECK_EQ(store_close(s), 0);
     CHECK_EQ(store_open(d.fd, &o, &s), 0);
     if (!s) break;
