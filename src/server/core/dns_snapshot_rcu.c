@@ -1840,6 +1840,7 @@ void zone_glue_track_build(zone_version_t *ver, const char *zone_domain, view_sn
       g->bytes = dns_alloc_size(g, gbytes);
       g->built_at = atomic_load_explicit(&g_publish_counter, memory_order_seq_cst);
       g->count = n;
+      g->cut = n == MAX_PRELINK_TARGETS;
       g->ids = (uint64_t *)(void *)((char *)g + head);
       g->targets = (const char **)(void *)(g->ids + n);
       char *strs = (char *)(g->targets + n);
