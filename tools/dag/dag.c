@@ -4053,8 +4053,6 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
 
             if (has_more) {
                 if (sres) g_server_count++;
-                /* dig: once a transfer has begun a message may take four times the time limit */
-                if (msg_index == 1) set_socket_timeouts(tcp_sock >= 0 ? tcp_sock : g_cached_conn.sock, eff_qo.timeout_sec * 4);
                 g_dag_suppress_stdout = saved_suppress || dopt->yaml;   /* (X-44: as for the first message) */
                 const int next = axfr_next_message(tcp_sock, &eff_qo, pkt, pkt_len, resp, sizeof(resp), &n);
                 g_dag_suppress_stdout = saved_suppress;
@@ -4847,6 +4845,7 @@ KARIDNS_TOOL_FN int run_single_job(const char *qname, const char *qtype_s, const
                     };
 
                     qo.timeout_sec = 1;
+                    qo.time_default = false;
                     qo.tries = 1;
 
                     for (size_t t = 0; t < sizeof(all_tests)/sizeof(all_tests[0]); t++) {
@@ -4966,6 +4965,7 @@ void init_query_spec(query_spec_t *spec) {
     spec->qo.qclass = 1;
     spec->qo.udp_payload_size = 1232;
     spec->qo.timeout_sec = 5;
+    spec->qo.time_default = true;
     spec->qo.tries = 1;
     spec->qo.pref_family = AF_UNSPEC;
     spec->qo.bind_addr[0] = '\0';
@@ -5878,7 +5878,10 @@ static int parse_query_arg(int argc, char **argv, int i, query_spec_t *spec) {
             const char *val = (arg[5] == '=') ? arg + 6 : arg + 9;
             char *endptr;
             long to = strtol(val, &endptr, 10);
-            if (*endptr == '\0' && to >= 0) spec->qo.timeout_sec = (int)to;
+            if (*endptr == '\0' && to >= 0) {
+                spec->qo.timeout_sec = to ? (int)to : 1;   /* (+time=0 is 1, as in dig) */
+                spec->qo.time_default = false;
+            }
         } else if (strncmp(arg, "+tries=", 7) == 0) {
             char *endptr;
             long tr = strtol(arg + 7, &endptr, 10);

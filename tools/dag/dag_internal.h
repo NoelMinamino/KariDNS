@@ -290,6 +290,7 @@ typedef struct {
     int padding_size;
 
     int timeout_sec;
+    bool time_default;   /* no +time was given: TCP, TLS and HTTPS wait 10 s then, as dig (timeout_sec is what UDP waits) */
     int tries;
 
     bool is_ixfr;

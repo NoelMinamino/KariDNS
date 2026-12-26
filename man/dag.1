@@ -1,4 +1,4 @@
-.TH DAG 1 "2026-12-25" "KariDNS" "KariDNS Manual"
+.TH DAG 1 "2026-12-26" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/dag.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 dag \- DNS Anomaly Generator, Protocol Inspector, and Multi-Server Verification
@@ -407,7 +407,11 @@ DNS64 prefixes (RFC 7050). Known difference: \fBdig +dns64prefix\fR ignores
 \fB+noedns\fR and \fB+qr\fR for its lookups; \fBdag\fR applies them.
 .TP 8
 \fB+timeout=N\fR, \fB+time=N\fR
-Set query network timeout in seconds (default: 5 seconds). \fB+time=N\fR
+How long to wait, in seconds, as \fBdig\fR 9.20: without it 5 seconds over UDP
+and 10 over TCP, TLS and HTTPS; \fB+time=0\fR is 1. It holds for each attempt:
+over TCP, TLS and HTTPS for the connection, and then for each message as a
+whole, however slowly it comes (the later messages of a zone transfer have no
+more). A TLS handshake has 30 seconds whatever \fB+time\fR says. \fB+time=N\fR
 functions as a synonym/alias.
 .TP 8
 \fB+tries=N\fR
@@ -1338,18 +1342,18 @@ document), as in \fBdig\fR. With \fB+tries=N\fR the transfer is asked for again
 from its beginning, up to N times, and the records are printed again. Once
 records have come, a transfer that is cut is not looked for at the next address
 of a name with several (\fBdig\fR 9.20.31 asks it): two transfers in one output,
-perhaps of two versions of the zone, are no zone. After the first message
-\fBdag\fR waits four times \fB+time\fR for each next one; there is no limit on
-the messages or on the whole transfer. Over DNS over HTTPS the one answer has to
-hold the whole zone. A transfer that the server refuses or ends with an answer
-without records (\fB; Transfer failed.\fR), or that does not begin with an SOA
-(\fB; Transfer failed.  Didn't start with SOA answer.\fR), or that ends at a
-message that cannot be read (\fB;; Got bad packet: ...\fR), is too short or has
-another question, has the exit status 0, and so has one whose TSIG is wrong or
-missing (\fB;; Couldn't verify signature: ...\fR, \fB;; WARNING \-\- Some TSIG
-could not be validated\fR), as in \fBdig\fR: a script has to look at these
-lines. With \fB+yaml\fR \fBdig\fR says nothing in the last cases; \fBdag\fR says
-it on standard error.
+perhaps of two versions of the zone, are no zone. Each message has \fB+time\fR
+for itself (see \fB+timeout\fR); there is no limit on the messages or on the
+whole transfer. Over DNS over HTTPS the one answer has to hold the whole zone. A
+transfer that the server refuses or ends with an answer without records (\fB;
+Transfer failed.\fR), or that does not begin with an SOA (\fB; Transfer
+failed.  Didn't start with SOA answer.\fR), or that ends at a message that
+cannot be read (\fB;; Got bad packet: ...\fR), is too short or has another
+question, has the exit status 0, and so has one whose TSIG is wrong or missing
+(\fB;; Couldn't verify signature: ...\fR, \fB;; WARNING \-\- Some TSIG could not
+be validated\fR), as in \fBdig\fR: a script has to look at these lines. With
+\fB+yaml\fR \fBdig\fR says nothing in the last cases; \fBdag\fR says it on
+standard error.
 .IP \(bu 2
 An empty line precedes the command banner, the first section after the OPT
 pseudosection has no empty line before it, and an empty line follows the

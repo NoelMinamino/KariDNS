@@ -5,6 +5,7 @@
 #   1. the servers of tests/mock_xfr_cut.pl (a transfer that goes wrong in one way each): the exit status and the last words of dag, over TCP; needs no dig
 #   2. the same, and what is printed, against dig 9.20 for TCP and TLS, AXFR and IXFR, +short, +yaml, +onesoa, +tries=2, a TSIG key (SKIP without dig 9.20; TLS without IO::Socket::SSL)
 #   3. dag -f, two queries on a line, --replay
+#   4. how long dag waits, as dig 9.20: +time for each message as a whole (10 s without it), 30 s for a TLS handshake
 # Bounded waits only.  SKIP without perl.
 #
 # Usage: sh tests/run_dag_axfr_cut_test.sh      (DAG=./dag-asan, DIG=..., DNS_TLS_MOCK=... for other builds)
@@ -19,7 +20,7 @@ PIDS=""
 cleanup() { for p in $PIDS; do pkill -9 -P "$p" 2>/dev/null; kill -9 "$p" 2>/dev/null; done; rm -rf "$W"; }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 FAILED=0
-fail() { printf 'FAIL: %s\n' "$*"; FAILED=1; }
+fail() { printf 'FAIL: %s\n' "$*"; FAILED=$((FAILED + 1)); }
 perl tests/mock_xfr_cut.pl "$(kari_port_outside 0)" > "$W/tcp" 2>&1 & PIDS="$!"
 kari_wait_log "$W/tcp" '^port ' 10 || { cat "$W/tcp"; echo "FAIL: mock_xfr_cut.pl did not start"; exit 1; }
 P=$(sed -n 's/^port //p' "$W/tcp"); PT=""
@@ -35,7 +36,7 @@ kari_wait_log "$W/http" '^port ' 10 || { cat "$W/http"; echo "FAIL: mock_xfr_cut
 PH=$(sed -n 's/^port //p' "$W/http")
 O="+nocookie +tries=1 +noall +answer +time=10"
 # time_of ZONE: a short limit only where the server is silent: a host that is busy is late, too
-time_of() { case $1 in stall*|hstall*) echo +time=1 ;; *) echo +time=10 ;; esac; }
+time_of() { case $1 in stall*|hstall*|slow*) echo +time=1 ;; *) echo +time=10 ;; esac; }
 
 # ---------------------------------------------------------------- 1. ZONE|TYPE|STATUS|the last line|why it was cut, in dig's words
 while IFS='|' read -r z t want last why; do
@@ -116,6 +117,9 @@ if "$DIG" -v 2>&1 | grep -q 'DiG 9\.20\.'; then
     same -p "$P" $X +tcp -- eof0,A rst0,A half0,A stall0,A ok,A
     same -p "$P" $X +short -- $Z hstall1
     same -p "$P" $X +yaml -- $Z stall1
+    same -p "$P" $X -- slow0 slow1
+    same -p "$P" $X +tcp -- slow0,A
+    [ -z "$PT" ] || same -p "$PT" $X +tls -- slow0 slow1
     same -p "$P" $X +onesoa -- ok one eof2 eof1 behind incr,IXFR=1 one,IXFR=1
     same -p "$P" $X +onesoa +short -- ok one behind incr,IXFR=1
     same -p "$P" $X +onesoa +yaml -- ok one incr,IXFR=1
@@ -224,5 +228,47 @@ for z in endless drip; do
     [ "$rc" -ne 124 ] && [ $((t1 - t0)) -ge 5 ] && grep -q "Received: *0" "$W/out" && grep -q 'was given up: no last SOA within 6000 ms' "$W/err" || fail "--replay $z: status $rc after $((t1 - t0)) s: $(cat "$W/out" "$W/err")"
 done
 [ "$FAILED" -eq "$B" ] && echo "ok: several queries, dag -f and --replay"
+
+# ---------------------------------------------------------------- 4. how long dag waits
+# The values are those of dig 9.20.31, measured with +time=1 and 3.  The limits here leave room for a busy host.
+B=$FAILED
+# took LOW HIGH PORT ARGS: dag ends with status 9 after LOW to HIGH seconds (whole seconds of date: one more or less)
+took() {
+    lo=$1; hi=$2; port=$3; shift 3; t0=$(date +%s)
+    timeout 60 "$DAG" -r @127.0.0.1 -p "$port" +nocookie +tries=1 +nohexdump "$@" > "$W/out" 2>&1 < /dev/null; rc=$?; t=$(($(date +%s) - t0))
+    [ "$rc" -eq 9 ] && [ "$t" -ge "$lo" ] && [ "$t" -le "$hi" ] && grep -q "^;; communications error to 127\.0\.0\.1#$port: timed out\$\|^;; no servers could be reached\$" "$W/out" ||
+        fail "dag -p $port $*: status $rc after $t s, status 9 after $lo to $hi s expected: $(cat "$W/out")"
+}
+# a TLS handshake has 30 s whatever +time says; it runs beside the rest
+if [ -n "$PT" ]; then
+    { t0=$(date +%s); timeout 90 "$DAG" -r @127.0.0.1 -p "$P" +nocookie +tries=1 +time=1 +tls ok.zone.test A > "$W/hs" 2>&1 < /dev/null; echo "$? $(($(date +%s) - t0))" > "$W/hsrc"; } &
+    HS=$!
+else
+    HS=""
+fi
+# a message that comes octet by octet has the limit for all of it (dag started it again with each octet and took the answer)
+took 0 9 "$P" +time=1 slow0.zone.test AXFR
+took 0 9 "$P" +time=1 slow1.zone.test AXFR
+took 0 9 "$P" +time=1 +tcp slow0.zone.test A
+took 0 9 "$P" +time=0 +tcp slow0.zone.test A
+took 0 9 "$PH" +time=1 +http-plain slow0.zone.test A
+[ -z "$PT" ] || { took 0 9 "$PT" +time=1 +tls slow0.zone.test AXFR; took 0 9 "$PT" +time=1 +tls slow1.zone.test AXFR; }
+took 0 9 "$PH" +time=1 +http-plain stall0.zone.test A
+grep -q "^;; communications error to 127\.0\.0\.1#$PH: timed out\$" "$W/out" || fail "+http-plain with a silent server: not said: $(cat "$W/out")"
+# a later message of a transfer has no more time than the first (dag gave it 4 times +time)
+took 2 8 "$P" +time=3 stall1.zone.test AXFR
+took 2 8 "$P" +time=3 hstall1.zone.test AXFR
+[ -z "$PT" ] || took 2 8 "$PT" +time=3 +tls stall1.zone.test AXFR
+# without +time a message over TCP has 10 s (dag waited 5 s, and 20 s for a later message of a transfer)
+took 9 16 "$P" stall1.zone.test AXFR
+# each message has the limit for itself: a transfer may take longer
+"$DAG" -r @127.0.0.1 -p "$P" +nocookie +tries=1 +time=6 +nohexdump +short pace.zone.test AXFR > "$W/out" 2>&1 < /dev/null; rc=$?
+[ "$rc" -eq 0 ] && [ "$(grep -c . "$W/out")" -eq 5 ] || fail "a transfer of 8 s with 4 s between two messages and +time=6: status $rc: $(cat "$W/out")"
+if [ -n "$HS" ]; then
+    wait "$HS"
+    read -r rc t < "$W/hsrc"
+    [ "$rc" -eq 9 ] && [ "$t" -ge 29 ] && [ "$t" -le 45 ] || fail "+tls +time=1 with a server that says nothing: status $rc after $t s, status 9 after 30 s expected: $(cat "$W/hs")"
+fi
+[ "$FAILED" -eq "$B" ] && echo "ok: dag waits as long as dig"
 [ "$FAILED" -eq 0 ] && echo "PASS: a zone transfer that is cut"
-exit "$FAILED"
+[ "$FAILED" -eq 0 ]

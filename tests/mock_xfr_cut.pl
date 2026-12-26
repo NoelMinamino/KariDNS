@@ -16,6 +16,7 @@
 #   badsig1   ... a wrong MAC in the second message      badsig0, badsig2  ... in the first, last
 #   incr      (IXFR=1) SOA3 SOA1 a SOA3 b SOA3, a record group a message           incrcut   ... ends before the last SOA
 #   uptodate  one SOA                                    junk1     a second message that dig calls a bad packet
+#   slow0, slow1  the first (the only one, with the whole zone), the second message comes one octet in 0.4 s    pace   three messages, 4 s between two
 #   sf0       SERVFAIL for every query
 #   behind    two records behind the last SOA                                  many      100,050 messages of one record
 #   endless   records without an end                   drip      one octet every 10 ms (TCP_NODELAY), without an end
@@ -87,6 +88,13 @@ sub serve {
         my $put = sub { my $b = shift; $b = sprintf("HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: %d\r\n\r\n", length($b) - 2) . substr $b, 2 if $http; while (length $b) { my $r = syswrite $c, $b; return unless $r; substr $b, 0, $r, '' } exit 0 if $http };
         my $end = sub { select undef, undef, undef, 0.05; if ($_[0]) { my $raw = $c; setsockopt $raw, SOL_SOCKET, SO_LINGER, pack 'ii', 1, 0; } close $c; exit 0 };
         my ($s, $x, $y, $z) = (soa(3), a('a', 1), a('b', 2), a('c', 3));
+        my $slow = sub {
+            my $b = shift;
+            setsockopt $c, Socket::IPPROTO_TCP(), Socket::TCP_NODELAY(), 1;
+            if ($http) { syswrite $c, sprintf("HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: %d\r\n\r\n", length($b) - 2); substr $b, 0, 2, '' }
+            for (split //, $b) { syswrite $c, $_ or last; select undef, undef, undef, 0.4 }
+        };
+        if ($how =~ /^slow0/) { $slow->($msg->(0, [$s, $x, $y, $z, $s])); next }
         $how =~ /^eof0/ and $end->();
         $how =~ /^rst0/ and $end->(1);
         $how =~ /^half0/ and do { $put->(substr $msg->(0, [$s]), 0, 20); $end->() };
@@ -95,6 +103,7 @@ sub serve {
         if ($type != 252 && $type != 251) { $put->($msg->(0, [$s])); next }
         if ($how =~ /^one/) { $put->($msg->(0, [$s, $x, $y, $z, $s])); next }
         if ($how =~ /^uptodate/) { $put->($msg->(0, [$s])); next }
+        if ($how =~ /^pace/) { $put->($msg->(0, [$s, $x])); sleep 4; $put->($msg->(0, [$y])); sleep 4; $put->($msg->(0, [$z, $s])); next }
         if ($how =~ /^ref0/) { $put->($msg->(5, [])); next }
         if ($how =~ /^nosoa/) { $put->($msg->(0, [$x, $y])); $put->($msg->(0, [$s])); next }
         if ($how =~ /^none0/) { $put->($msg->(0, [])); $put->($msg->(0, [$s, $x, $s])); next }
@@ -129,6 +138,7 @@ sub serve {
         $how =~ /^len1/ and do { $put->(substr $two, 0, 1); $end->() };
         $how =~ /^half1/ and do { $put->(substr $two, 0, length($two) >> 1); $end->() };
         $how =~ /^h(rst|stall)1/ and do { $put->(substr $two, 0, length($two) >> 1); $1 eq 'rst' and $end->(1); sleep 60 };
+        $how =~ /^slow1/ and do { $slow->($two); $two = '' };
         $put->($two);
         $how =~ /^eof2/ and do { $put->($msg->(0, [$z])); $end->() };
         $put->($msg->(0, [$z, $s], sig => $sig{2}));
