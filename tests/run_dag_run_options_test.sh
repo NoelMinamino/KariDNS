@@ -30,8 +30,10 @@ V6=""; grep -q '^ready 6' "$W/log" && V6=1 || echo "SKIP: no ::1: the lists of t
 for k in 1 2; do eval "K$k=hmac-sha256:k$k:c2VjcmV0c2VjcmV0c2VjcmV0"; done
 printf 'key k3 { algorithm hmac-sha256; secret "c2VjcmV0c2VjcmV0c2VjcmV0"; };\n' > "$W/k3"
 SERVER=@127.0.0.1
+DIGRC=""
 
 # one CASE: WHO LABEL STATUS "what reaches the server" "lines of the batch file, ; between them" arguments...   (the word FILE: that file)
+# DIGRC, when set: the lines of ~/.digrc (; between them), read; else -r
 one() {
     who=$1; label=$2; want=$3; got=$4; batch=$5; shift 5
     [ -z "$batch" ] || printf '%s\n' "$batch" | tr ';' '\n' > "$W/batch"
@@ -41,10 +43,14 @@ one() {
         set -- "$@" "$a"; n=$((n - 1))
     done
     : > "$W/log"
+    r=-r; home=$HOME
+    if [ -n "$DIGRC" ]; then
+        r=""; home=$W/home; mkdir -p "$home"; printf '%s\n' "$DIGRC" | tr ';' '\n' > "$home/.digrc"
+    fi
     if [ "$who" = dig ]; then
-        timeout 60 "$DIG" -r "$SERVER" +tries=1 +time=2 +nocookie +noedns "$@" > "$W/out" 2>&1 < /dev/null; rc=$?
+        HOME=$home timeout 60 "$DIG" $r "$SERVER" +tries=1 +time=2 +nocookie +noedns "$@" > "$W/out" 2>&1 < /dev/null; rc=$?
     else
-        timeout 60 "$DAG" -r "$SERVER" +tries=1 +time=2 +nocookie +noedns +nohexdump "$@" > "$W/out" 2>&1 < /dev/null; rc=$?
+        HOME=$home timeout 60 "$DAG" $r "$SERVER" +tries=1 +time=2 +nocookie +noedns +nohexdump "$@" > "$W/out" 2>&1 < /dev/null; rc=$?
     fi
     seen=$(tr '\n' ' ' < "$W/log"); seen=${seen% }
     CHECKS=$((CHECKS + 1))
@@ -151,6 +157,29 @@ cases() {
     one "$w" "batch: IXFR=5 before two names" 0 "a.test:p1:t251:tcp b.test:p1:t1" "IXFR=5 a.test b.test" -p "$P1" -f FILE
     one "$w" "batch: +tcp before two names does nothing" 0 "a.test:p1:t1 b.test:p1:t1" "+tcp a.test b.test" -p "$P1" -f FILE
     one "$w" "a global ANY and -f: every name over TCP" 0 "a.test:p1:t15:tcp b.test:p1:t255:tcp" "MX a.test b.test" -p "$P1" ANY -f FILE
+    # -c before the name: a word behind the name is a name; a type that is meant stands before -c
+    one "$w" "-c ANY before a name, a word behind it" 0 "a.test:p1:t1:c255 RRSIG:p1:t1:c255" "" -p "$P1" -c ANY a.test RRSIG
+    one "$w" "a type behind the name, then -c ANY" 0 "a.test:p1:t46:c255" "" -p "$P1" a.test RRSIG -c ANY
+    # ~/.digrc: each of its lines is a list of its own, its names are passed over, and its -t is no type that was given
+    DIGRC="-c CH"
+    one "$w" "digrc -c: the command line's words stay types" 0 "a.test:p1:t15:c3 b.test:p1:t1:c3" "" -p "$P1" a.test MX b.test
+    DIGRC="-c ANY;MX"
+    one "$w" "digrc -c, a type on the next line" 0 "a.test:p1:t15:c255 b.test:p1:t15:c255" "" -p "$P1" a.test b.test
+    DIGRC="x.test;-q y.test;-c CH z.test TXT"
+    one "$w" "digrc names are passed over" 0 "a.test:p1:t1:c3" "" -p "$P1" a.test
+    DIGRC="-t MX"
+    one "$w" "digrc -t: the default type" 0 "a.test:p1:t16 b.test:p1:t15" "" -p "$P1" a.test TXT b.test
+    said "$w" "digrc -t: the default type" 0 "extra type option"
+    one "$w" "digrc -t and -x: PTR" 0 "1.2.0.192.in-addr.arpa:p1:t12" "" -p "$P1" -x 192.0.2.1
+    one "$w" "digrc -t and a batch file" 0 "a.test:p1:t15 b.test:p1:t16" "a.test;b.test TXT" -p "$P1" -f FILE
+    said "$w" "digrc -t and a batch file" 0 "extra type option"
+    DIGRC="MX"
+    one "$w" "digrc word and -x: that type" 0 "1.2.0.192.in-addr.arpa:p1:t15" "" -p "$P1" -x 192.0.2.1
+    one "$w" "digrc word, then a type" 0 "a.test:p1:t16" "" -p "$P1" a.test TXT
+    said "$w" "digrc word, then a type" 1 "extra type option"
+    DIGRC="-t ANY"
+    one "$w" "digrc -t ANY and -x: PTR over TCP" 0 "1.2.0.192.in-addr.arpa:p1:t12:tcp" "" -p "$P1" -x 192.0.2.1
+    DIGRC=""
     # no limit of names on a command line
     many=""; asked=""; i=1
     while [ "$i" -le 70 ]; do many="$many n$i.test"; asked="$asked n$i.test:p1:t1"; i=$((i + 1)); done

@@ -5383,6 +5383,16 @@ static bool is_ixfr_without_serial(const char *s) {
     return resolve_qtype(s, &t) && t == 251 && strncasecmp(s, "IXFR=", 5) != 0;
 }
 
+/* The words of ~/.digrc stand before the command line's.  dig reads each line of it, and then the command line, as a list of its own: -t / -c close the reading of
+ * bare words as type and class for that list alone */
+static char **g_rc_argv;        /* the argv made of both */
+static bool *g_rc_list_start;   /* [0 .. g_rc_end]: argv[i] is the first word of a list */
+static int g_rc_end;            /* the command line's first word */
+
+static bool dag_starts_list(char **argv, int i) {
+    return argv == g_rc_argv && i <= g_rc_end && g_rc_list_start[i];
+}
+
 /* A type, by -t or as a word: the last one holds, as in dig */
 static void dag_take_type(query_spec_t *spec, const char *type) {
     if (spec->qtype_given) fprintf(stderr, ";; Warning, extra type option\n");
@@ -5524,8 +5534,11 @@ static int parse_query_arg(int argc, char **argv, int i, query_spec_t *spec) {
     }
     if (strcmp(arg, "-t") == 0 && i + 1 < argc) {
         spec->type_class_closed = true;
+        const bool given = spec->qtype_given;
         if (is_qtype_syntax_or_known(argv[i + 1]) && !is_ixfr_without_serial(argv[i + 1])) dag_take_type(spec, argv[i + 1]);
         else fprintf(stderr, ";; Warning, ignoring invalid type %s\n", argv[i + 1]);   /* (dig: the type stays) */
+        /* dig: -t in ~/.digrc (not IXFR=N) is the default type, not a type that was given: -x asks PTR, and a later type is no extra one */
+        if (argv == g_rc_argv && i < g_rc_end && strncasecmp(argv[i + 1], "IXFR=", 5) != 0) spec->qtype_given = given;
         return 2;
     }
     if (strcmp(arg, "-q") == 0 && i + 1 < argc) {
@@ -6414,6 +6427,7 @@ int dag_check_run_args(int argc, char **argv) {
 
 int parse_arg_slice(int start, int end, int argc, char **argv, query_spec_t *spec) {
     for (int i = start; i < end; ) {
+        if (dag_starts_list(argv, i)) spec->type_class_closed = false;
         int rc = parse_query_arg_token(argc, argv, i, spec);
         if (rc < 0) return -1;
         i += rc;
@@ -6668,6 +6682,7 @@ int split_query_tuples(int argc, char **argv, arg_slice_t *queries, int *global_
         int count = get_arg_consume_count(argc, argv, i);
         const char *arg = argv[i];
         bool is_name_arg = false;
+        if (dag_starts_list(argv, i)) closed = false;
 
         if (arg[0] == '@' || arg[0] == '-' || arg[0] == '+') {
             is_name_arg = strcmp(arg, "-x") == 0 || strcmp(arg, "-q") == 0 || strcmp(arg, "--hex") == 0 || strncmp(arg, "--hex=", 6) == 0;
@@ -6759,6 +6774,26 @@ static void free_cmdline_queries(cmdline_queries_t *c) {
     c->parsed = NULL;
 }
 
+/* dig takes no name from ~/.digrc: a bare word that is none of its types and classes, any bare word behind -t / -c, and -q with its name are passed over (and
+ * freed).  words[1 .. n - 1] are one line's; returns the new n */
+static int dag_rc_drop_names(int n, char **words) {
+    int kept = 1;
+    bool closed = false;
+    for (int i = 1; i < n; ) {
+        const char *w = words[i];
+        int count = get_arg_consume_count(n, words, i);
+        if (count < 1) count = 1;
+        if (count > n - i) count = n - i;
+        if (strcmp(w, "-t") == 0 || strcmp(w, "-c") == 0) closed = true;
+        const bool name = strcmp(w, "-q") == 0 || (w[0] != '@' && w[0] != '-' && w[0] != '+' && (closed || (!is_known_qclass_str(w, NULL) && !is_qtype_syntax_or_known(w))));
+        for (; count > 0; count--, i++) {
+            if (name) free(words[i]);
+            else words[kept++] = words[i];
+        }
+    }
+    return kept;
+}
+
 int main(int argc, char **argv) {
 #ifndef _WIN32
     // サーバーからのTCP切断時におけるSIGPIPEによるプロセス強制終了を防止
@@ -6821,14 +6856,25 @@ int main(int argc, char **argv) {
                     if (*p == '#' || *p == ';' || *p == '\0') continue;
                     char *saveptr = NULL;
                     char *tok = strtok_r(p, " \t\r\n", &saveptr);
+                    char *words[sizeof(line) / 2 + 2];
+                    int n = 1;
+                    words[0] = argv[0];
                     while (tok) {
-                        char **tmp = realloc(prepend_argv, sizeof(char*) * (prepend_count + 1));
-                        if (!tmp) { fclose(f); exit(10); }
-                        prepend_argv = tmp;
-                        char *dup = strdup(tok);
-                        if (!dup) { fclose(f); exit(10); }
-                        prepend_argv[prepend_count++] = dup;
+                        words[n] = strdup(tok);
+                        if (!words[n++]) { fclose(f); exit(10); }
                         tok = strtok_r(NULL, " \t\r\n", &saveptr);
+                    }
+                    words[n] = NULL;
+                    n = dag_rc_drop_names(n, words);
+                    if (n == 1) continue;
+                    char **tmp = realloc(prepend_argv, sizeof(char*) * (size_t)(prepend_count + n - 1));
+                    bool *starts = realloc(g_rc_list_start, sizeof(bool) * (size_t)(prepend_count + n + 1));   /* (+ argv[0], and the command line's first word) */
+                    if (!tmp || !starts) { fclose(f); exit(10); }
+                    prepend_argv = tmp;
+                    g_rc_list_start = starts;
+                    for (int k = 1; k < n; k++) {
+                        g_rc_list_start[prepend_count + 1] = k == 1;
+                        prepend_argv[prepend_count++] = words[k];
                     }
                 }
                 fclose(f);
@@ -6842,6 +6888,10 @@ int main(int argc, char **argv) {
                     new_argv[new_argc] = NULL;
                     argc = new_argc;
                     argv = new_argv;
+                    g_rc_list_start[0] = false;
+                    g_rc_list_start[prepend_count + 1] = true;
+                    g_rc_end = prepend_count + 1;
+                    g_rc_argv = new_argv;
                     /* argv and the specs point into both to the end of the process: kept, so that they are no leak.  volatile: the optimizer drops a plain
                      * static that is only written */
                     static char **volatile digrc_words, **volatile digrc_argv;

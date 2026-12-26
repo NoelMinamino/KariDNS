@@ -167,11 +167,13 @@ OUT=$(ask $OPORT host.ar.test ANY +tcp +nodnssec)
 expect "minimal-any yes (default), ANY over TCP: HINFO RFC8482" "$OUT" "" "ANSWER: 1," 'HINFO[[:space:]]+"RFC8482"'
 
 # --- RRSIG ---
+# (the class behind the name: a bare word after -c would be a second name, as in dig)
 for a in "host.ar.test RRSIG +notcp" "host.ar.test RRSIG +tcp +dnssec" "alias.ar.test RRSIG +dnssec" "www.td.test RRSIG" \
-         "nosuch.example RRSIG +notcp" "-c ANY host.ar.test RRSIG +tcp"; do
+         "nosuch.example RRSIG +notcp" "host.ar.test RRSIG -c ANY +tcp"; do
     # shellcheck disable=SC2086
     OUT=$(ask $PORT $a)
-    expect "RRSIG ($a): FORMERR, EDE 30, question echoed, AA=0, no answer" "$OUT" " aa[ ;]" "status: FORMERR" "EDE: 30" "QUERY: 1, ANSWER: 0" "IN[[:space:]]+RRSIG$"
+    class=IN; case $a in *"-c ANY"*) class=ANY ;; esac
+    expect "RRSIG ($a): FORMERR, EDE 30, question echoed, AA=0, no answer" "$OUT" " aa[ ;]" "status: FORMERR" "EDE: 30" "QUERY: 1, ANSWER: 0" "$class[[:space:]]+RRSIG$"
 done
 # --- NXNAME (RFC 9824 3.5): FORMERR (MUST), EDE 30 (MAY), for zone files, tinydns zones and no zone, with answer-rrsig-queries yes too ---
 for a in "$PORT host.ar.test NXNAME +notcp" "$PORT host.ar.test NXNAME +tcp +dnssec" "$PORT www.td.test NXNAME" \

@@ -162,7 +162,12 @@ response and does not retry.
 .IP \(bu 2
 Per-user defaults can be configured via \fB${HOME}/.digrc\fR. This file is read
 and its options applied before command-line arguments, unless the \fB\-r\fR
-option is supplied.
+option is supplied. As in \fBdig\fR, each of its lines is read on its own
+(\fB\-t\fR / \fB\-c\fR on one line say nothing about the next or about the
+command line), a name in it is passed over, and \fB\-t\fR there sets the default
+type only (\fB\-x\fR still asks \fBPTR\fR, a type given later is no extra one),
+except \fBIXFR=serial\fR. Unlike \fBdig\fR 9.20, a line that starts with \fB#\fR
+or \fB;\fR is a comment, and \fB+[no]tcp\fR / \fB+[no]vc\fR in it apply.
 .IP \(bu 2
 The \fB+\fR options are spelled as in \fBdig\fR 9.20 (see \fB+\fR option
 spelling).
@@ -251,9 +256,10 @@ include \fBCH\fR / \fBCHAOS\fR, \fBHS\fR / \fBHESIOD\fR, or numeric
 \fBCLASSnn\fR syntax (e.g., \fBCLASS3\fR). Before the first name it holds for
 every query, after a name for that one; after \fB\-c\fR (or \fB\-t\fR) a later
 word of the command line or batch line is a name, never a type or class, as in
-\fBdig\fR. \fBANY\fR, \fBNONE\fR and \fBRESERVED0\fR are classes too (a bare
-word \fBany\fR is the type). After \fB\-c\fR, a word that is no class is ignored
-with \fB;; Warning, ignoring invalid class X\fR.
+\fBdig\fR: \fBversion.bind TXT \-c CH\fR, not \fB\-c CH version.bind
+TXT\fR. \fBANY\fR, \fBNONE\fR and \fBRESERVED0\fR are classes too (a bare word
+\fBany\fR is the type). After \fB\-c\fR, a word that is no class is ignored with
+\fB;; Warning, ignoring invalid class X\fR.
 .TP 8
 \fB\-f filename\fR
 Batch mode. Reads a list of query requests from \fBfilename\fR line by

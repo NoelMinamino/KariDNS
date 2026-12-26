@@ -118,6 +118,8 @@ Differences from 0.7.2.
   As `dig`: `-b` turns the other family off, like `-4`/`-6` (0.7.x: an error per server); `IXFR` without a serial is no type, `A` is asked (0.7.x: serial 0);
   with `+search`, a name with `ndots` dots or more is asked only as given (0.7.x: then with the search domains).
   As `dig`: `-4` also passes over an IPv6 server given before it (0.7.x: asked over IPv6); `ANY` / `IXFR=N` keep TCP under another type or without a name; any number of queries on a line (0.7.x: 64).
+- **After `-c` or `-t` a word is a name, as in `dig`:** `dag -c CH version.bind TXT` asks `version.bind` and then `TXT`; write `version.bind TXT -c CH` (0.7.x: `TXT` was the type).
+- `~/.digrc`, as `dig`: a name in it is passed over (0.7.x: asked), and its `-t` sets the default type, so `-x` still asks `PTR`.
 - `dag` asks a name again at most 64 times and then says `too many lookups`, as `dig`, so a huge `+tries` ends.
 - `dag @name` asks the next address of the name when the first does not answer, with `+nofail` also after a SERVFAIL, as `dig` (0.7.x: only the first).
 - `dag +short` with one server prints data only: no comparison summary, and after a truncated UDP answer the TCP answer alone, as `dig` (0.7.x: both; a list `@a,b` has the summary as before). `BADCOOKIE` / `BADVERS` remarks are hidden by `+short`, `+yaml`, `+nocomments` and `+noall`, as `dig`; `+yaml` has no headline for each server of a list.
