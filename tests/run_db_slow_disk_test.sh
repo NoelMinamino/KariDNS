@@ -2,8 +2,9 @@
 # run_db_slow_disk_test.sh - a disk whose fsync() takes seconds, with the zone store (0.8), real karidns and karidns-dbloader.
 #
 # The records of a batch of changes are made durable at its end, with up to three fsync()s, before the loader hears that the batch was taken.  The thread that brings the bodies of the zones did that itself: until it was
-# over a changed zone was served in its old version, a new one was not answered, and no NOTIFY went out (0.7.0 to 0.7.2).  Every fsync() takes 8 s here (LD_PRELOAD, slow_fsync.c), and what is expected has 6 s:
-#   1  a zone in memory changes; a new zone comes; the NOTIFYs
+# over a changed zone was served in its old version, a new one was not answered, and no NOTIFY went out (0.7.0 to 0.7.2).  Every fsync() takes 8 s here (LD_PRELOAD, slow_fsync.c):
+#   1  a zone in memory changes; a new zone comes; the NOTIFYs: within 6 s
+#   1b the same on a file system that holds a write to a file while the file is being synced, as UFS does: a body may meet one fsync(): within 14 s
 #   2  the loader is killed while the records are made durable: the next one goes on, the next change is served
 #   3  the server is killed there: the next start serves what the database has
 # Needs cc and sqlite3; no root (as root the server and the loader run as nobody).
@@ -30,9 +31,9 @@ cleanup() {
     kari_kill_conf "$T/k.conf"
     rm -rf "$T"
 }
-slow() { perl -e 'open(F, "+<", $ARGV[0]) or exit 1; syswrite F, pack("i", $ARGV[1])' "$T/ms" "$1"; }      # slow MS: every fsync() from now on
+slow() { perl -e 'open(F, "+<", $ARGV[0]) or exit 1; syswrite F, pack("i2", $ARGV[1], $ARGV[2])' "$T/ms" "$1" "${2:-0}"; }      # slow MS [1]: every fsync() from now on; 1: it holds the writes to its file
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
-perl -e 'print pack("i", 0)' > "$T/ms"; chmod 644 "$T/ms"
+perl -e 'print pack("i2", 0, 0)' > "$T/ms"; chmod 644 "$T/ms"
 cc -shared -fPIC -o "$T/slow_fsync.so" tests/slow_fsync.c > "$T/cc.out" 2>&1 || { echo "SKIP: cc makes no shared library: $(head -1 "$T/cc.out")"; exit 0; }
 PORT=$(kari_port 0); PORT2=$((PORT + 1))
 ME=$(id -un); [ "$(id -u)" = 0 ] && ME=nobody
@@ -96,20 +97,25 @@ grep -qx 'a.test' "$T/sink.out" && pass "its NOTIFY went out" || fail "its NOTIF
 settle; slow 8000; new n1
 if within 6 n1 1; then pass "a new zone is answered after $W s"; else fail "a new zone is not answered after $W s"; fi
 
+settle; slow 8000 1; version a 4
+if within 14 a 4; then pass "with writes that wait for the fsync() of their file, a changed zone is served after $W s"; else fail "with writes that wait for the fsync() of their file, a changed zone is not served after $W s"; fi
+settle; slow 8000 1; new n3
+if within 14 n3 1; then pass "... and a new zone is answered after $W s"; else fail "... and a new zone is not answered after $W s"; fi
+
 echo "== 2: the loader is killed while the records are made durable"
-settle; slow 8000; version b 2; sleep 3
+settle; slow 8000 1; version b 2; sleep 3
 LP=$(pgrep -P "$SRV" -f karidns-dbloader | head -1); [ -n "$LP" ] && kill -KILL "$LP" || fail "no loader to kill"
 sleep 1; slow 500; version c 2
 if within 60 b 2 && within 60 c 2; then pass "the next loader goes on: both changes are served"; else fail "after the loader was killed: b $(q b), c $(q c)"; fi
 
 echo "== 3: the server is killed while the records are made durable"
-settle; slow 8000; version d 2; new n2; sleep 3
+settle; slow 8000 1; version d 2; new n2; sleep 3
 LP=$(pgrep -P "$SRV" -f karidns-dbloader | head -1)
 kill -KILL "$SRV" $LP $(pgrep -f -- "-c $T/k.conf") 2>/dev/null; wait "$SRV" 2>/dev/null; SRV=""
 slow 0; start 2
-if within 30 d 2 && within 30 n2 1 && within 30 a 2 && within 30 n1 1; then pass "the next start serves what the database has"
+if within 30 d 2 && within 30 n2 1 && within 30 a 4 && within 30 n1 1; then pass "the next start serves what the database has"
 else fail "after the server was killed: d $(q d), n2 $(q n2), a $(q a), n1 $(q n1)"; fi
-version a 3; within 20 a 3 && pass "... and follows the changes" || fail "a change after the start: $(q a)"
+version a 5; within 20 a 5 && pass "... and follows the changes" || fail "a change after the start: $(q a)"
 grep -qE "ERROR: AddressSanitizer|runtime error:|WARNING: ThreadSanitizer" "$T/k.log" && fail "a sanitizer report"
 echo "run_db_slow_disk_test: $PASS passed, $FAILS failed"
 [ $FAILS -eq 0 ]

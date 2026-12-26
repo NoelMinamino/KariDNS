@@ -2939,6 +2939,60 @@ static void test_reader_nofault(void) {
 #endif
 }
 
+/* the stop of the server (store_stop_commits()): a commit is refused and says so, also one that is on its way (after the fsync() it is in); the clean checkpoint makes everything durable all the same */
+static _Atomic(store_t *) g_stopc;
+static void stopc_hook(int step) {
+  if (step == 1 && atomic_load(&g_stopc)) store_stop_commits(atomic_load(&g_stopc));      /* (the journal has been switched, nothing is synced yet) */
+}
+static void test_stop_commits(void) {
+  printf("[a stop: no commit is waited for but the last checkpoint]\n");
+  tdir_t d;
+  tdir_new(&d, "stopc");
+  store_opts_t o;
+  small_opts(&o);
+  o.sync_policy = STORE_SYNC_BATCH;
+  for (int k = 0; k < 2; k++) {                                          /* 1: the stop comes while a commit runs */
+    store_t *s = NULL;
+    CHECK_EQ(store_open(d.fd, &o, &s), 0);
+    if (!s) break;
+    store_view_add(s, "default");
+    CHECK_EQ(put_i(s, 0, (uint32_t)(10 * k), 1, NULL), 0);
+    CHECK_EQ(store_commit(s), 0);
+    CHECK_EQ(put_i(s, 0, (uint32_t)(10 * k + 1), 1, NULL), 0);
+    store_stats_t s0, s1;
+    store_stats(s, &s0);
+    if (k) {
+      atomic_store(&g_stopc, s);
+      atomic_store(&store_test_commit_hook, stopc_hook);
+    } else {
+      store_stop_commits(s);
+    }
+    int r = store_commit(s);
+    for (int i = 0; i < 100 && k && r == 0; i++) {                       /* (the periodic commit was quicker, or the journal was not switched: again) */
+      CHECK_EQ(put_i(s, 0, (uint32_t)(10 * k + 1), 1, NULL), 0);
+      r = store_commit(s);
+    }
+    CHECK_EQ(r, -ECANCELED);
+    atomic_store(&store_test_commit_hook, NULL);
+    atomic_store(&g_stopc, NULL);
+    CHECK_EQ(put_i(s, 0, (uint32_t)(10 * k + 2), 1, NULL), 0);           /* (writes go on) */
+    CHECK_EQ(store_commit(s), -ECANCELED);
+    store_stats(s, &s1);
+    CHECK_EQ(s1.write_errors, s0.write_errors);                          /* (no error of the disk) */
+    CHECK_EQ(store_checkpoint_clean(s), 0);
+    CHECK_EQ(store_close(s), 0);
+    CHECK_EQ(store_open(d.fd, &o, &s), 0);
+    if (!s) break;
+    store_stats(s, &s1);
+    CHECK(s1.recovery.was_clean);
+    for (uint32_t i = 0; i < 3; i++) CHECK(verify_i(s, 0, (uint32_t)(10 * k) + i, 1));
+    CHECK_EQ(put_i(s, 0, (uint32_t)(10 * k + 3), 1, NULL), 0);
+    CHECK_EQ(store_commit(s), 0);                                        /* (the next start commits as ever) */
+    CHECK_EQ(store_close(s), 0);
+  }
+  tdir_free(&d);
+}
+
 /* L6: a zone id that a delete frees is not reused while a reader that could have found the zone is still in its read section */
 static void test_reuse_after_grace(void) {
   printf("[a zone id is reused after the grace period]\n");
@@ -12287,6 +12341,7 @@ int main(void) {
   if (WANT("forge")) { test_forged_superblock(); test_forged_journal(); test_free_list_head(); }
   if (WANT("vis")) test_visibility();
   if (WANT("reuse")) test_reuse_after_grace();
+  if (WANT("stopc")) test_stop_commits();
   if (WANT("nosleep")) test_reader_nosleep();
   if (WANT("nofault")) test_reader_nofault();
   if (WANT("review")) test_review_fixes();

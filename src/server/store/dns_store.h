@@ -626,6 +626,9 @@ int  store_reserve(store_t *s, uint64_t zones);
 /* group commit point: fsync the segments written and the journal.  After it every writer call made before is durable.  It waits for the disk without the writer mutex
  * (writers go on meanwhile); concurrent callers share one sync. */
 int  store_commit(store_t *s);
+/* The server stops: its last checkpoint (store_checkpoint_clean()) makes everything durable that is written, so the commits before it only make it wait for the disk.  From here on a commit returns -ECANCELED, one
+ * that runs too, after the fsync() it is in: nobody is told that something is durable which is not.  (Not the commit inside a checkpoint, nor with STORE_SYNC_EVERY.) */
+void store_stop_commits(store_t *s);
 /* 0.7: the bound of the journal.  A writer that holds no lock of its own (the caller's locks: a thread that waits for one of them would wait with it) calls this between its writes:
  * while the journal is at factor x journal_max_bytes or more, it wakes the flusher and waits until the journal was switched or a checkpoint ended (one that failed too), and returns
  * the microseconds it waited (0: no wait).  The bulk writer (the reconcile thread of a pass) uses 2, the thread that also answers lookups 4: the journal stays below 2 x

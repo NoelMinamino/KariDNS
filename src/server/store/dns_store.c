@@ -598,6 +598,7 @@ struct store {
   _Atomic bool df_off;                                /* deferral ends with the flusher (bg_stop_join()): no background leader is left */
   _Atomic bool jw_kick;                               /* a deferred call asked the flusher to write the ring (one wake-up per round, wr_ack()) */
   _Atomic uint64_t n_df_busy;                         /* store_defer() found no free slot */
+  _Atomic bool no_commits;                            /* store_stop_commits() */
   _Atomic bool bg_stop_a;                             /* bg_stop for the waits outside bg_mu (the flusher's lead of the ring) */
   _Atomic bool cow;                                   /* the file system allocates on every write (ZFS): a checkpoint's overwrites take space too */
   _Atomic uint64_t ck_left;                           /* the bytes the running checkpoint may still allocate (jr_floor()) */
@@ -3770,16 +3771,21 @@ static void commit_unmark(store_t *s, seg_t *const *seg, uint32_t nseg, bool dir
   for (uint32_t k = 0; k < nseg; k++) atomic_store_explicit(&s->seg_dirty[seg[k]->num], 1, memory_order_relaxed);
   if (dir) atomic_store_explicit(&s->dir_dirty, true, memory_order_relaxed);
 }
-static int commit_sync(store_t *s, uint64_t target, seg_t *const *seg, uint32_t nseg, bool dir, int fd) {
+static bool commit_off(const store_t *s) { return atomic_load_explicit(&s->no_commits, memory_order_acquire); }
+static int commit_sync(store_t *s, uint64_t target, seg_t *const *seg, uint32_t nseg, bool dir, int fd, bool may_stop) {
   int r = FAIL_COMMIT() ? -EIO : 0;
-  for (uint32_t k = 0; k < nseg && r == 0; k++)
-    if (fsync(seg[k]->fd) != 0) r = -errno;
+  for (uint32_t k = 0; k < nseg && r == 0; k++) {
+    if (may_stop && commit_off(s)) r = -ECANCELED;       /* (store_stop_commits(): what is left is synced by the checkpoint that comes) */
+    else if (fsync(seg[k]->fd) != 0) r = -errno;
+  }
   CRASH_POINT();
+  if (r == 0 && may_stop && commit_off(s)) r = -ECANCELED;
   if (r == 0 && dir && fsync(s->dirfd) != 0 && errno != EINVAL && errno != ENOTSUP) r = -errno;
   if (r == 0 && s->jold >= 0) {                      /* (rule F: the callers waited for a position past jold_end) */
     if (fsync(s->jold) != 0) r = -errno;
     else { close(s->jold); s->jold = -1; }
   }
+  if (r == 0 && may_stop && commit_off(s)) r = -ECANCELED;
   if (r == 0 && fd >= 0 && fsync(fd) != 0) r = -errno;
   if (r < 0) {
     commit_unmark(s, seg, nseg, dir);
@@ -3817,7 +3823,13 @@ static bool commit_switches(const store_t *s) {
  * the commit switches the journal on even with no record in it (if it can), so that the sync is of a file that nobody appends to. */
 static int st_commit_ex(store_t *s, uint64_t target, uint32_t need_gen) {
   if (!need_gen && atomic_load_explicit(&s->committed_lsn, memory_order_acquire) >= target) return 0;
+  const bool may_stop = !need_gen && s->o.sync_policy == STORE_SYNC_BATCH;
+  if (may_stop && commit_off(s)) return -ECANCELED;
   baton_take(s);
+  if (may_stop && commit_off(s)) {                       /* (the stop came while this one waited for its turn) */
+    bg_release(s, true, false);
+    return -ECANCELED;
+  }
   int r = 0;
   if (need_gen ? s->jrn_synced < need_gen : atomic_load_explicit(&s->committed_lsn, memory_order_acquire) < target) {
     wr_lock_raw(s);
@@ -3839,7 +3851,7 @@ static int st_commit_ex(store_t *s, uint64_t target, uint32_t need_gen) {
     wr_unlock_raw(s);
     r = jw_wait(s, E, need_gen ? &s->ck_cancel : &s->bg_stop_a);   /* (-ENOSPC / -EIO at once in the states that write nothing; -ECANCELED at a stop: no sync of bytes that are not written) */
     if (r < 0) commit_unmark(s, s->cm.seg, n, dir);
-    else r = commit_sync(s, t, s->cm.seg, n, dir, fd);
+    else r = commit_sync(s, t, s->cm.seg, n, dir, fd, may_stop);
     if (r == 0 && gen > s->jrn_synced) s->jrn_synced = gen;     /* (a kept jold, an older file, was synced first by commit_sync()) */
     if (oldfd >= 0) {
       st_hook(&store_test_commit_hook, 2);
@@ -3853,7 +3865,7 @@ static int st_commit_ex(store_t *s, uint64_t target, uint32_t need_gen) {
     st_hook(&store_test_commit_hook, 3);
   }
   bg_release(s, true, false);
-  if (r < 0) note_error(s, r);
+  if (r < 0 && !(r == -ECANCELED && may_stop && commit_off(s))) note_error(s, r);
   return r;
 }
 static int st_commit(store_t *s, uint64_t target) { return st_commit_ex(s, target, 0); }
@@ -4113,7 +4125,7 @@ static int ck_begin_locked(store_t *s, bool clean, bool fuzzy) {
 static int ck_io_commit(store_t *s, bool full) {
   int r = jw_wait(s, s->ck.epos, full ? NULL : &s->ck_cancel);
   if (r < 0) commit_unmark(s, s->ck.seg, s->ck.nseg, s->ck.dir);
-  else r = commit_sync(s, s->ck.lsn, s->ck.seg, s->ck.nseg, s->ck.dir, s->ck.oldfd);
+  else r = commit_sync(s, s->ck.lsn, s->ck.seg, s->ck.nseg, s->ck.dir, s->ck.oldfd, false);
   if (s->ck.oldfd >= 0) {
     if (r == 0) close(s->ck.oldfd);
     else { s->jold = s->ck.oldfd; s->jold_end = s->ck.epos; }   /* (jold was free: a checkpoint does not begin while one is kept) */
@@ -9034,6 +9046,9 @@ static void maintenance(store_t *s) {
   bad_drain(s);
 }
 
+void store_stop_commits(store_t *s) {
+  if (s) atomic_store_explicit(&s->no_commits, true, memory_order_release);
+}
 int store_commit(store_t *s) {
   if (!s) return -EINVAL;
   return st_commit(s, atomic_load_explicit(&s->lsn, memory_order_acquire));

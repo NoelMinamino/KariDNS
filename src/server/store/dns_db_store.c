@@ -2313,7 +2313,9 @@ static _Atomic int g_batch_store_last;
 int db_store_batch_end(void) {
   store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
   if (!st) return 0;
-  int r = store_commit(st);                            /* what the batch wrote to the store is made durable (group commit); the acknowledgement of the deferred calls */
+  int r = store_commit(st);
+  if (r == -ECANCELED) return r;                       /* (the server stops, db_store_stop(): the loader is not told that the batch was taken, and reads it again at the next start) */
+                                                       /* what the batch wrote to the store is made durable (group commit); the acknowledgement of the deferred calls */
   if (atomic_exchange_explicit(&g_settle_failed, false, memory_order_acq_rel) && r == 0) r = -EIO;
   atomic_store_explicit(&g_batch_store_last, r, memory_order_relaxed);
   if (r < 0) {
@@ -5918,6 +5920,7 @@ void db_store_stop(void) {
   /* (0.7: the time of each part of the stop: the Manager kills a Backend that has not ended in SHUTDOWN_KILL_MS, and a kill before the clean checkpoint is a crash of the store (an unlogged first
    * fill goes back to its last bulk checkpoint; run_db_store_test 2026-11-25: a stop of 10.1 s and an empty store at the next start).  Said when the stop takes a second or more) */
   const int64_t t0 = dns_mono_ns();
+  store_stop_commits(st);                                     /* (0.8: with an fsync() of seconds the clean checkpoint below waited for one commit after the other of the batches and bodies that still came) */
   xfr_store_stop();                                           /* 0.7 (secondary store 10): the restore thread first */
   pthread_mutex_lock(&G_hot_mu);
   atomic_store(&G.hstop, true);                               /* 0.7 fix 8: the background attach of hot.list ends first */

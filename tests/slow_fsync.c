@@ -1,38 +1,54 @@
-/* slow_fsync.c - LD_PRELOAD library of run_db_slow_disk_test.sh: every fsync() and fdatasync() takes as many milliseconds longer as the first int of the file SLOW_FSYNC says (mapped at the start, before a
- * sandbox; the test changes it while the program runs). */
+/* slow_fsync.c - LD_PRELOAD library of run_db_slow_disk_test.sh.  The file SLOW_FSYNC has two ints (mapped at the start, before a sandbox; the test changes them while the program runs):
+ *   the milliseconds that every fsync() and fdatasync() takes longer
+ *   not 0: a write to a file waits while the file is being synced, as on UFS (kern_fsync() holds the lock of the vnode) */
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
-static int zero;
-static volatile int *ms = &zero;
+static int zero[2];
+static volatile int *conf = zero;
+#define NLOCK 64
+static pthread_mutex_t lock[NLOCK];                          /* by inode */
 
 __attribute__((constructor)) static void slow_fsync_init(void) {
+    for (int i = 0; i < NLOCK; i++) pthread_mutex_init(&lock[i], NULL);
     const char *f = getenv("SLOW_FSYNC");
     const int fd = f ? open(f, O_RDONLY | O_CLOEXEC) : -1;
     if (fd < 0) return;
-    void *p = mmap(NULL, sizeof(int), PROT_READ, MAP_SHARED, fd, 0);
-    if (p != MAP_FAILED) ms = p;
+    void *p = mmap(NULL, sizeof(zero), PROT_READ, MAP_SHARED, fd, 0);
+    if (p != MAP_FAILED) conf = p;
     close(fd);
 }
-static void wait_ms(void) {
-    const int m = *ms;
-    if (m <= 0) return;
-    struct timespec t = { m / 1000, (long)(m % 1000) * 1000000L };
-    nanosleep(&t, NULL);
+/* the lock of the file, NULL: none (not wanted, or no regular file) */
+static pthread_mutex_t *file_lock(int fd) {
+    struct stat st;
+    if (conf[1] == 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return NULL;
+    pthread_mutex_t *l = &lock[(unsigned long)st.st_ino % NLOCK];
+    pthread_mutex_lock(l);
+    return l;
 }
-int fsync(int fd) {
-    static int (*real)(int);
-    if (!real) real = (int (*)(int))dlsym(RTLD_NEXT, "fsync");
-    wait_ms();
-    return real(fd);
+#define REAL(name) static __typeof__(name) *real; if (!real) real = (__typeof__(name) *)dlsym(RTLD_NEXT, #name)
+static int slow_sync(int fd, int (*real)(int)) {
+    pthread_mutex_t *l = file_lock(fd);
+    const int m = conf[0];
+    if (m > 0) {
+        struct timespec t = { m / 1000, (long)(m % 1000) * 1000000L };
+        nanosleep(&t, NULL);
+    }
+    const int r = real(fd);
+    if (l) pthread_mutex_unlock(l);
+    return r;
 }
-int fdatasync(int fd) {
-    static int (*real)(int);
-    if (!real) real = (int (*)(int))dlsym(RTLD_NEXT, "fdatasync");
-    wait_ms();
-    return real(fd);
-}
+int fsync(int fd) { REAL(fsync); return slow_sync(fd, real); }
+int fdatasync(int fd) { REAL(fdatasync); return slow_sync(fd, real); }
+#define HELD(call) do { pthread_mutex_t *l = file_lock(fd); const ssize_t r = call; if (l) pthread_mutex_unlock(l); return r; } while (0)
+ssize_t write(int fd, const void *b, size_t n) { REAL(write); HELD(real(fd, b, n)); }
+ssize_t pwrite(int fd, const void *b, size_t n, off_t o) { REAL(pwrite); HELD(real(fd, b, n, o)); }
+ssize_t writev(int fd, const struct iovec *v, int n) { REAL(writev); HELD(real(fd, v, n)); }
+ssize_t pwritev(int fd, const struct iovec *v, int n, off_t o) { REAL(pwritev); HELD(real(fd, v, n, o)); }
