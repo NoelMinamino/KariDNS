@@ -21,8 +21,8 @@
 
 /* Opens a state directory: no symbolic link, owned by this user, mode 0700.  make: it is created when it does not exist.  -1: err */
 int st_dir_open(int at, const char *path, bool make, char *err, size_t errlen);
-/* write() of everything, also when it comes back early (a pipe, a signal).  false: errno */
-bool st_write_all(int fd, const void *p, size_t n);
+/* write() of everything, also when it comes back early (a pipe, a signal).  On a non-blocking descriptor that is full it waits until `until` (monotonic, in microseconds).  false: errno */
+bool st_write_all(int fd, const void *p, size_t n, uint64_t until);
 /* Replaces the file as a whole: temporary file, fsync, rename, fsync of the directory.  CTL_OK; CTL_ERR_IO: the old file is as it was; CTRL_ERR_TORN */
 int st_write(int dir, const char *name, const void *p, size_t n);
 /* The whole file in memory of malloc() (free with st_free(), which wipes it).  CTL_ERR_NOT_FOUND; CTL_ERR_LIMIT: more than max; CTL_ERR_IO */

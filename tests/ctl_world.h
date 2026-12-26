@@ -227,8 +227,8 @@ static void w_begin(void) {
     CHECK(w_start() == 0);
 }
 
-static int w_store_last(void *arg, uint64_t ts) {
-    (void)arg;
+static int w_store_last(void *arg, uint64_t ts, uint64_t *mono) {
+    (void)mono;
     for (int i = 0; i < W_CLIENTS; i++) {
         w_client_t *k = &W.cl[i];
         if (!k->used || &k->in != (ctl_init_t *)arg) continue;

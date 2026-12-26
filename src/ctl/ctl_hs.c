@@ -106,13 +106,14 @@ static int attempt_new(ctl_init_t *i, ctl_now_t now, uint64_t *ahead) {
         *ahead = ts - now.wall;
         return CTL_ERR_LIMIT;
     }
-    if (i->save_last_sent && i->save_last_sent(i->arg, ts) != CTL_OK) return CTL_ERR_IO;
+    uint64_t mono = now.mono;                                            /* the times to wait begin when the message leaves */
+    if (i->save_last_sent && i->save_last_sent(i->arg, ts, &mono) != CTL_OK) return CTL_ERR_IO;
     i->last_sent = ts;
     ctl_attempt_t *a = calloc(1, sizeof(*a));
     if (!a) return CTL_ERR;
     a->used = true;
     a->ts = ts;
-    a->sent = now.mono;
+    a->sent = mono;
     ctl_cand_init(&a->cand, i->enroll ? CTL_EN2 : CTL_HS2);
     uint8_t body[CTL_BODY_MAX], idx[4];
     int r = ctl_rand_reseed() == CTL_OK && fresh_index(idx) && ctl_rand(a->hs_id, CTL_HSID_LEN) == CTL_OK ? CTL_OK : CTL_ERR;
@@ -131,7 +132,7 @@ static int attempt_new(ctl_init_t *i, ctl_now_t now, uint64_t *ahead) {
     i->att[1] = i->att[0];
     i->att[0] = a;
     i->attempts++;
-    i->next_attempt = now.mono + (i->attempts == 1 ? 3 : i->attempts == 2 ? 6 : 12) * CTL_SEC;
+    i->next_attempt = mono + (i->attempts == 1 ? 3 : i->attempts == 2 ? 6 : 12) * CTL_SEC;
     attempt_send(i, a);
     return CTL_OK;
 }

@@ -19,7 +19,15 @@
 /* The sandbox is real in tests/run_ctrl_supervisor_test.sh.  Here it would keep the coverage from being written */
 #define cap_enter() 0
 #define cap_rights_limit(a, b) ((void)(a), (void)(b), 0)
+/* the disk of a busy host */
+static unsigned g_fsync_ms;
+static int slow_fsync(int fd) {
+    if (g_fsync_ms) usleep(g_fsync_ms * 1000);
+    return fsync(fd);
+}
+#define fsync(fd) slow_fsync(fd)
 #include "../src/ctrld/ctrl_client.c"
+#undef fsync
 #include "../src/ctrld/ctrl_call.c"
 #define usage main_usage
 #define number main_number
@@ -39,6 +47,8 @@ typedef struct {
 } result_t;
 static result_t R;
 
+static bool g_out_full;                          /* standard output of the next one does not block, and is full */
+
 typedef struct {
     pid_t pid;
     int in, out, err, prof_in, prof;
@@ -49,6 +59,12 @@ static proc_t begin(const char *args) {
     proc_t p;
     int in[2], out[2], err[2], pi[2], po[2];
     CHECK(pipe(in) == 0 && pipe(out) == 0 && pipe(err) == 0 && pipe(pi) == 0 && pipe(po) == 0);
+    if (g_out_full) {
+        char fill[1024];
+        memset(fill, '-', sizeof(fill));
+        CHECK(fcntl(out[1], F_SETFL, O_NONBLOCK) == 0);
+        while (write(out[1], fill, sizeof(fill)) > 0) { }
+    }
     fflush(NULL);
     p.pid = fork();
     CHECK(p.pid >= 0);
@@ -226,9 +242,9 @@ static void profiles(void) {
 }
 
 /* the code is typed on a terminal: no echo, and the echo is there again whatever ends the program */
-/* a profile goes into a pipe that is nearly full, and signals come while it waits: write() writes a part, and then nothing (EINTR) */
+/* A profile goes into a pipe that is nearly full.  Signals come while it waits: write() writes a part, and then nothing (EINTR).  Or the pipe does not block: EAGAIN */
 static void on_alarm(int sig) { (void)sig; }
-static void profile_into_a_pipe(void) {
+static void profile_into(int flags) {
     static client_t cl;
     char a[PROFILE_MAX];
     int p[2], st;
@@ -243,7 +259,7 @@ static void profile_into_a_pipe(void) {
     CHECK(pipe(p) == 0 && fcntl(p[1], F_SETFL, O_NONBLOCK) == 0);
     memset(a, '-', sizeof(a));
     while ((k = write(p[1], a, 4096)) > 0) before += (size_t)k;
-    CHECK(fcntl(p[1], F_SETFL, 0) == 0 && read(p[0], a, 4096) == 4096);
+    CHECK(fcntl(p[1], F_SETFL, flags) == 0 && read(p[0], a, 4096) == 4096);
     before -= 4096;
     cj_out_init(&o, PROFILE_MAX);
     profile_put(&cl.p, &o);
@@ -266,11 +282,16 @@ static void profile_into_a_pipe(void) {
     const struct itimerval on = { { 0, 20000 }, { 0, 20000 } }, off = { { 0, 0 }, { 0, 0 } };
     CHECK(sigaction(SIGALRM, &sa, &was) == 0 && setitimer(ITIMER_REAL, &on, NULL) == 0);
     cl.out_fd = p[1];
+    cl.end = cl_now().mono + 20 * CTL_SEC;
     const int rc = cl_profile_save(&cl);
     CHECK(setitimer(ITIMER_REAL, &off, NULL) == 0 && sigaction(SIGALRM, &was, NULL) == 0);
     close(p[1]);
     CHECK(rc == CL_OK && waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
     cj_out_free(&o);
+}
+static void profile_into_a_pipe(void) {
+    profile_into(0);
+    profile_into(O_NONBLOCK);
 }
 
 static bool echo_is(int fd, bool on) {
@@ -547,6 +568,33 @@ static void call_pages(void) {
     WANT(call("{\"id\":\"1\",\"op\":\"obspage\",\"all\":true,\"pattern\":\"still\"}") == 1 && lines(R.out) == 1 && strstr(R.out, "\"status\":\"failed\"") && strstr(R.out, "does not go on"));
 }
 
+/* a program that reads late, from a pipe that does not block */
+static void call_slow_reader(void) {
+    char args[300];
+    for (int k = 0; k < 2; k++) {
+        (void)z("quota");
+        snprintf(args, sizeof(args), "call --server ns1 --state-dir %s --timeout %d", g_dir, k ? 1 : 20);
+        g_out_full = true;
+        proc_t p = begin(args);
+        g_out_full = false;
+        give(&p.in, "{\"id\":\"1\",\"op\":\"obspage\",\"all\":true}\n");
+        if (k) {                                 /* nobody reads: it ends by itself */
+            int st = 0, i = 0;
+            while (waitpid(p.pid, &st, WNOHANG) == 0 && i++ < 100) usleep(100000);
+            CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 1 && i < 100);
+            close(p.out);
+            close(p.err);
+            close(p.prof);
+            close(p.prof_in);
+            continue;
+        }
+        usleep(700000);
+        const int rc = end(&p);
+        const char *const at = R.out + strspn(R.out, "-");
+        WANT(rc == 0 && lines(at) == 3 && at[0] == '{' && strstr(at, "\"z0.example\"") && strstr(at, "\"z299.example\"") && at[strlen(at) - 1] == '\n');
+    }
+}
+
 static void call_losses(void) {
     /* the session ends in the middle: what changes something is lost and not repeated, what reads is asked again in a new session */
     (void)z("execs");
@@ -560,9 +608,13 @@ static void call_losses(void) {
     }
     /* no answer until the time is up */
     WANT(call("{\"id\":\"1\",\"op\":\"reload-zone\",\"zone\":\"hold.test\"}") == 1 && (strstr(R.out, "\"status\":\"timeout\"") || strstr(R.out, "\"status\":\"lost\"")));
-    /* the server is there, and its first datagrams are lost: the same bytes come once more after a second */
+    /* the server is there, and its first datagrams are lost: the same bytes come once more after a second (the time is for a slow disk) */
     (void)z("lose 3");
+    WANT(runf("{\"id\":\"1\",\"op\":\"status\"}", NULL, "call --server ns1 --state-dir %s --timeout 30", g_dir) == 0);
+    /* the timestamp takes 3.2 s to reach the disk: the client waits for the answer from then on, and does not make its next attempt instead */
+    g_fsync_ms = 3200;
     WANT(call("{\"id\":\"1\",\"op\":\"status\"}") == 0);
+    g_fsync_ms = 0;
     /* nobody is there */
     (void)z("deaf 1");
     WANT(runf("{\"id\":\"1\",\"op\":\"status\"}\n{\"id\":\"2\",\"op\":\"reload\"}", NULL, "call --server ns1 --state-dir %s --timeout 2", g_dir) == 9 && lines(R.out) == 2);
@@ -607,13 +659,14 @@ static void lock_and_clock(void) {
     CHECK(pread(fd, b, sizeof(b), 0) == SEQ_LEN && ctl_get64(b) > before);
     /* a last timestamp far ahead: said, and mended by reset-clock.  One that is damaged says nothing */
     cl.lock = dup(fd);
-    CHECK(save_last_sent(&cl, wall + 3600 * CTL_SEC) == CTL_OK);
+    uint64_t after = 0;
+    CHECK(save_last_sent(&cl, wall + 3600 * CTL_SEC, &after) == CTL_OK && after > 0);
     WANT(call("{\"id\":\"1\",\"op\":\"status\"}") == 2 && R.nout == 0 && strstr(R.err, "s ahead of this clock"));
     WANT(runf(NULL, NULL, "reset-clock --server ns1 --state-dir %s", g_dir) == 0 && strstr(R.out, "is forgotten"));
     struct stat st;
     CHECK(fstat(fd, &st) == 0 && st.st_size == 0);
     WANT(call("{\"id\":\"1\",\"op\":\"status\"}") == 0);
-    CHECK(save_last_sent(&cl, wall + 3600 * CTL_SEC) == CTL_OK && flip(fd, 12));
+    CHECK(save_last_sent(&cl, wall + 3600 * CTL_SEC, &after) == CTL_OK && flip(fd, 12));
     WANT(call("{\"id\":\"1\",\"op\":\"status\"}") == 0);
     close(fd);
     cl_free(&cl);
@@ -770,6 +823,7 @@ int main(void) {
     RUN(call_input);
     RUN(call_answers);
     RUN(call_pages);
+    RUN(call_slow_reader);
     RUN(call_losses);
     RUN(lock_and_clock);
     RUN(rotate_own_key);

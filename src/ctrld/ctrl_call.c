@@ -236,7 +236,7 @@ static void line_open(const run_t *u, const req_t *q, const char *status, cj_out
 static void line_write(run_t *u, cj_out_t *o) {
     cj_close(o, '}');
     cj_raw(o, "\n");
-    if (!u->stdout_gone && !st_write_all(STDOUT_FILENO, o->p, o->len)) u->stdout_gone = u->not_ok = true;
+    if (!u->stdout_gone && !cl_out(&u->cl, STDOUT_FILENO, o->p, o->len)) u->stdout_gone = u->not_ok = true;
     cj_out_free(o);
 }
 

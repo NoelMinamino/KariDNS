@@ -51,7 +51,7 @@ typedef struct {
     uint8_t name_i[CTL_NAME_LEN];
     ctl_addr_t remote, local;
     uint64_t last_sent;                          /* the largest timestamp used so far; the caller loads it */
-    int (*save_last_sent)(void *arg, uint64_t ts);       /* durable */
+    int (*save_last_sent)(void *arg, uint64_t ts, uint64_t *mono);       /* durable; *mono: the time after that, a slow disk takes seconds */
     ctl_send_fn send;
     void *arg;
     ctl_attempt_t *att[2];                       /* the newest first: an answer to either is accepted */

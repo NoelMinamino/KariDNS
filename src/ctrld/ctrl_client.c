@@ -291,13 +291,18 @@ int cl_profile_fd(client_t *cl, int fd) {
     return rc;
 }
 
+bool cl_out(const client_t *cl, int fd, const void *p, size_t n) {
+    const uint64_t least = cl_now().mono + 2 * CTL_SEC;
+    return st_write_all(fd, p, n, cl->end > least ? cl->end : least);
+}
+
 int cl_profile_save(client_t *cl) {
     cj_out_t o;
     cj_out_init(&o, PROFILE_MAX);
     profile_put(&cl->p, &o);
     bool ok = !o.bad;
     if (ok && cl->on_disk) ok = st_write(cl->servers, cl->p.name, o.p, o.len) == CTL_OK;
-    if (ok && cl->out_fd >= 0) ok = st_write_all(cl->out_fd, o.p, o.len);
+    if (ok && cl->out_fd >= 0) ok = cl_out(cl, cl->out_fd, o.p, o.len);
     if (ok && !cl->on_disk && cl->out_fd < 0) cl_say("WARNING: the profile of %s has changed, and there is no --profile-out-fd to give it to", cl->p.name);
     if (!ok) cl_say("the profile of %s cannot be written: %s", cl->p.name, strerror(errno));
     cj_out_free(&o);
@@ -339,13 +344,15 @@ int cl_lock(client_t *cl, const uint8_t h_self[CTL_HASH_LEN], const uint8_t h_se
 
 void cl_unlock(client_t *cl) { fd_close(&cl->lock); }
 
-static int save_last_sent(void *arg, uint64_t ts) {
+static int save_last_sent(void *arg, uint64_t ts, uint64_t *mono) {
     client_t *const cl = arg;
     uint8_t b[SEQ_LEN], h[CTL_HASH_LEN];
     ctl_put64(b, ts);
     if (ctl_hash1(cl->c, b, 8, h) != CTL_OK) return CTL_ERR_IO;
     memcpy(b + 8, h, 8);
-    return pwrite(cl->lock, b, sizeof(b), 0) == SEQ_LEN && fsync(cl->lock) == 0 ? CTL_OK : CTL_ERR_IO;       /* in place: the lock is on this file */
+    if (pwrite(cl->lock, b, sizeof(b), 0) != SEQ_LEN || fsync(cl->lock) != 0) return CTL_ERR_IO;       /* in place: the lock is on this file */
+    *mono = cl_now().mono;
+    return CTL_OK;
 }
 
 /* === the network ============================================================================================================================================================================ */
@@ -692,7 +699,7 @@ int cl_cmd_keygen(const char *state_dir, const char *name, const char *pubkey_ou
     if (rc == CL_OK) rc = cl_key_load(&cl, true);
     if (rc == CL_OK && pubkey_out) {
         const int fd = open(pubkey_out, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-        const bool ok = fd >= 0 && st_write_all(fd, cl.own[0].pk, CTL_PK_LEN);
+        const bool ok = fd >= 0 && cl_out(&cl, fd, cl.own[0].pk, CTL_PK_LEN);
         if ((fd >= 0 && close(fd) != 0) || !ok) {
             cl_say("%s cannot be written: %s", pubkey_out, strerror(errno));
             rc = CL_LOCAL;
