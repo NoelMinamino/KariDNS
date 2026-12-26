@@ -95,6 +95,15 @@ t "tcp: AXFR, a second name, EDNS version 1: FORMERR, not BADVERS" "$FE0" --tcp 
 t "udp: IXFR, a second name"                         "$FE0" --name ax.test --type IXFR --ixfr-serial 1 --q2-name www.ax.test --edns-version 0
 t "a good section (two types of one name): the FORMERR keeps its OPT" '^rcode=1 tc=0 aa=0 qd=2 an=0 ns=0 ar=1 opt=0' --name ax.test --type A --q2-type AAAA --edns-version 0
 
+echo "== a second question whose name is a pointer (RFC 1035 4.1.4: to a prior name; the question section is copied, so any other would be another name in the answer)"
+QN=0261780474657374000001 # ax.test, type A
+for tr in "" --tcp; do
+    w=${tr:-udp}; w=${w#--}
+    t "$w: to the first question: both are echoed (named: the same)" '^rcode=1 tc=0 aa=0 qd=2 an=0 ns=0 ar=0 opt=none' $tr --hex 003900000002000000000000${QN}0001c00c001c0001
+    t "$w: behind the questions, to the same name (named: the same)" "$FE0" $tr --hex 003900000002000000000000${QN}0001c01f001c0001026178047465737400
+    t "$w: into the header (named reads the root there and writes it out)" "$FE0" $tr --hex 0039000000020000000000000000020001c00200010001
+done
+
 echo "== NOTIMP: no question, the OPT stays"
 for op in 1 2 3 6 15; do
     t "opcode $op"                                   '^rcode=4 tc=0 aa=0 qd=0 an=0 ns=0 ar=1 opt=0' --name ax.test --type A --opcode $op --edns-version 0

@@ -5596,6 +5596,23 @@ bool wire_question_name_compressed(const uint8_t *buf, size_t len) {
     return false;
 }
 
+/* Does the name at p (one that expand_wire_name_to_buffer() has read) lie in the questions before it, wherever its pointers lead?  RFC 1035 §4.1.4: a pointer is to a PRIOR occurrence of a
+ * name.  An error answer copies the questions octet for octet: a pointer into the header would lead to the header of the answer, and one to what follows to octets that the answer
+ * does not have. */
+static bool question_name_prior(const uint8_t *req, size_t p) {
+    size_t before = p;
+    while (req[p] != 0) {
+        if ((req[p] & 0xC0) == 0xC0) {
+            p = (size_t)((req[p] & 0x3F) << 8 | req[p + 1]);
+            if (p < DNS_HEADER_SIZE || p >= before) return false;
+            before = p;
+        } else {
+            p += 1 + (size_t)req[p];
+        }
+    }
+    return true;
+}
+
 /* BIND 9.20 getquestions() (lib/dns/message.c) over the question section of req: true when it is good; *n_read is the number of questions read before
  * the first bad one (all of them when it is good), *end (when not NULL) the offset after them.  The header is there (req_len >= 12). */
 static bool question_section_walk(const uint8_t *req, size_t req_len, uint16_t *n_read, size_t *end) {
@@ -5635,7 +5652,7 @@ static bool question_section_walk(const uint8_t *req, size_t req_len, uint16_t *
     for (uint16_t i = 0; i < qd; i++) {
         size_t next;
         char *nb = i == 0 ? first : name;
-        if (expand_wire_name_to_buffer(req, req_len, p, &next, nb, DNS_NAME_TEXT_SIZE) < 0 || next + 4 > req_len) return false;
+        if (expand_wire_name_to_buffer(req, req_len, p, &next, nb, DNS_NAME_TEXT_SIZE) < 0 || next + 4 > req_len || !question_name_prior(req, p)) return false;
         const uint16_t type = (uint16_t)((req[next] << 8) | req[next + 1]);
         const uint16_t cls = (uint16_t)((req[next + 2] << 8) | req[next + 3]);
         bool ok = !((opcode == 4 || opcode == 5) && (cls == 254 || cls == 255));   /* getquestions(): NOTIFY and UPDATE ask for no class NONE or ANY */

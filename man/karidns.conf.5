@@ -3690,8 +3690,10 @@ of any opcode with more than 64 questions is a FORMERR that echoes none: the
 questions are not read (BIND reads them all). A message whose opcode is not
 QUERY, NOTIFY or UPDATE echoes no question; an UPDATE echoes the zone names it
 read before the bad one (BIND clears the message from the prerequisite
-section). A first question whose name is compressed is never echoed (RFC 1035
-\[u00A7]4.1.4). A FORMERR for an option carries the OPT record (RFC 6891
+section). A first question whose name is compressed is never echoed, and a later
+one only when its pointer leads to a question before it (RFC 1035 \[u00A7]4.1.4;
+BIND also takes a pointer into the header, reads the octets there as a name and
+writes that name out). A FORMERR for an option carries the OPT record (RFC 6891
 \[u00A7]7); one for an unusable OPT does not. A QUERY with no question (QDCOUNT
 0) is answered NOERROR only when it carries a COOKIE option (a cookie-only
 query, RFC 7873 \[u00A7]5.4: the client cookie and a new server cookie come

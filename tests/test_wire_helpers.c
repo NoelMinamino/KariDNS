@@ -823,6 +823,27 @@ static void test_error_qd_echo(void) {
     b[q1] = 0xC0; b[q1 + 1] = 12; Q(q1 + 2, 28, 1);
     n = qe_msg(m, 0, 2, b, q1 + 6);
     CHECK(dns_error_qd_echo(m, n) == 2);
+    /* RFC 1035 §4.1.4: a pointer is to a prior name.  Into the header, whose octets are others in the answer: none (QUERY), the first (UPDATE) */
+    {
+        uint8_t r[32] = { 0 };                                                      /* the root, type A; then a pointer */
+        r[2] = 1; r[4] = 1; r[5] = 0xC0; r[8] = 2; r[10] = 1;
+        r[6] = 12;                                                                  /* ... to the first question: good */
+        CHECK(dns_error_qd_echo(m, qe_msg(m, 0, 2, r, 11)) == 2);
+        for (uint8_t at = 6; at < 12; at++) {                                       /* (octets of the header that are 0: the root, for the request) */
+            r[6] = at;
+            CHECK(dns_error_qd_echo(m, qe_msg(m, 0, 2, r, 11)) == 0 && !dns_question_section_ok(m, qe_msg(m, 0, 2, r, 11)));
+            CHECK(dns_error_qd_echo(m, qe_msg(m, 5, 2, r, 11)) == 1);
+        }
+        r[6] = 12 + 11;                                                             /* ... behind the questions, where the root is too */
+        CHECK(dns_error_qd_echo(m, qe_msg(m, 0, 2, r, 12)) == 0 && dns_error_qd_echo(m, qe_msg(m, 5, 2, r, 12)) == 1);
+        /* a pointer to a pointer: to a prior one good, and not when the last of them leads into the header */
+        r[6] = 12; r[11] = 0xC0; r[12] = 12 + 5; r[14] = 28; r[16] = 1;
+        CHECK(dns_error_qd_echo(m, qe_msg(m, 0, 3, r, 17)) == 3);
+        uint8_t w[40];                                                              /* "\300\006" in the type and class of the first question, and a pointer there */
+        memset(w, 0, sizeof(w));
+        w[1] = 0xC0; w[2] = 6; w[4] = 1; w[5] = 0xC0; w[6] = 13; w[8] = 2; w[10] = 1;
+        CHECK(dns_error_qd_echo(m, qe_msg(m, 0, 2, w, 11)) == 0);
+    }
     /* the same name spelt out in upper case: one name (compared without case) */
     uint8_t up[sizeof(WWW_EXAMPLE_COM)];
     memcpy(up, WWW_EXAMPLE_COM, wl);
