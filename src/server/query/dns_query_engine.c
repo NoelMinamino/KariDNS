@@ -253,15 +253,17 @@ static inline uint32_t ttl_with_override(uint32_t ttl, uint32_t override_ttl) {
 }
 
 /* RRSIG RRs of the owner `name_id` that cover `type_covered`, in zone order (a key rollover leaves several, so no
- * break). owner_override is the QNAME of a wildcard expansion. false only when one does not fit. */
+ * break). owner_override is the QNAME of a wildcard expansion. false only when one does not fit.  f: only those that this client sees, as the set they cover (NULL: a proof of denial, all) */
+struct rr_filter;
+static bool rr_seen(const zone_image_t *img, uint32_t rr, const struct rr_filter *f);
 static bool attach_covering_rrsig_ext(const zone_image_t *img, uint32_t name_id, const char *owner_override,
                                       uint16_t type_covered, uint8_t *res, size_t max_res_len, uint16_t *offset,
-                                      compress_ctx_t *comp_ctx, uint16_t *count, uint32_t override_ttl) {
+                                      compress_ctx_t *comp_ctx, uint16_t *count, uint32_t override_ttl, const struct rr_filter *f) {
   const zone_image_rr_t *rrs = zone_image_rrs(img);
   uint32_t k = zone_image_name_first_rr(img, name_id);
   uint32_t end = k + zone_image_name_rr_count(img, name_id);
   for (; k < end; k++) {
-    if (rrs[k].type != 46 /* RRSIG */) continue;
+    if (rrs[k].type != 46 /* RRSIG */ || (f && rrs[k].ext_idx != 0 && !rr_seen(img, k, f))) continue;
     uint16_t covered;
     if (zone_image_rrsig_covered(img, k, &covered) != 0 || covered != type_covered)
       continue; // a malformed RRSIG is skipped, not fatal
@@ -275,9 +277,9 @@ static bool attach_covering_rrsig_ext(const zone_image_t *img, uint32_t name_id,
 
 static inline bool attach_covering_rrsig(const zone_image_t *img, uint32_t name_id, const char *owner_override,
                                          uint16_t type_covered, uint8_t *res, size_t max_res_len, uint16_t *offset,
-                                         compress_ctx_t *comp_ctx, uint16_t *count) {
+                                         compress_ctx_t *comp_ctx, uint16_t *count, const struct rr_filter *f) {
   return attach_covering_rrsig_ext(img, name_id, owner_override, type_covered, res, max_res_len, offset, comp_ctx,
-                                   count, 0xFFFFFFFF);
+                                   count, 0xFFFFFFFF, f);
 }
 
 /* R-31: NSEC3 parameters of the zone's denial proofs, chosen once by build_zone_index() and kept in the image
@@ -410,13 +412,18 @@ STATIC_TEST void collect_additional_rr_glue(const zone_image_t *img, uint32_t rr
 
 /* 応答に載せるRRの絞り込み条件 (tinydns の location / 時刻、ECS / location タグ)。answer_scope が
  * NULL でなければ、見たRRごとに note_ecs_variant() で ECS SCOPE を記録する (Answer セクション用)。 */
-typedef struct {
+typedef struct rr_filter {
   const char *client_loc;     /* char[2] */
   const char *client_ecs_tag;
   const char *client_loc_tag;
   uint8_t zone_scope;
   uint8_t *answer_scope;
 } rr_filter_t;
+
+static bool rr_seen(const zone_image_t *img, uint32_t rr, const struct rr_filter *f) {
+  uint32_t ttl;
+  return rr_valid(img, rr, (img->flags & ZONE_IMAGE_F_TINYDNS) ? time(NULL) : 0, f->client_loc, f->client_ecs_tag, f->client_loc_tag, &ttl);
+}
 
 enum { RRSIG_NONE, RRSIG_REQUIRED, RRSIG_OPTIONAL };
 
@@ -464,7 +471,7 @@ static int emit_rrset(const zone_image_t *img, uint32_t name_id, const char *own
   }
   if (written == 0 || rrsig_mode == RRSIG_NONE || type == 46) return written;
   uint16_t rrset_offset = *offset, rrset_count = *count;
-  if (!attach_covering_rrsig(img, name_id, owner_override, type, res, max_res_len, offset, comp_ctx, count)) {
+  if (!attach_covering_rrsig(img, name_id, owner_override, type, res, max_res_len, offset, comp_ctx, count, f)) {
     *offset = rrset_offset;
     *count = rrset_count;
     if (rrsig_mode == RRSIG_REQUIRED) return -1;
@@ -658,6 +665,24 @@ static const char *common_ancestor(const char *name, const char *other) {
   return (i == 0 || j == 0) && name_ends && other_ends ? name + i : best;
 }
 
+/* Is something below `name` there for this client?  pos: the first owner behind it in the canonical order, which is below it; those below it follow one another.  The first record decides nearly always: only
+ * names that this client does not see are passed over (a LUA record counts: the name above it is there).  After ENT_LOOK_MAX records of such names the answer is yes, so that a large hidden part of a zone does not make
+ * each question for its top a walk through all of it (then the client learns that there is something, and not what) */
+#define ENT_LOOK_MAX 1000
+static bool below_visible(const zone_image_t *img, const char *name, uint32_t pos, time_t now, const char client_loc[2], const char *client_ecs_tag, const char *client_loc_tag) {
+  unsigned looks = 0;
+  for (const uint32_t n = zone_image_canon_count(img); pos < n; pos++) {
+    const uint32_t id = zone_image_canon_name(img, pos);
+    if (looks > 0 && !domain_name_is_at_or_below(zone_image_name_text(img, id), name)) return false;
+    uint32_t k = zone_image_name_first_rr(img, id), ttl;
+    for (const uint32_t end = k + zone_image_name_rr_count(img, id); k < end; k++) {
+      if (++looks > ENT_LOOK_MAX) return true;
+      if (rr_valid(img, k, now, client_loc, client_ecs_tag, client_loc_tag, &ttl)) return true;
+    }
+  }
+  return false;
+}
+
 /* Does `name` exist for this client?  With up: *up is where a walk towards the apex goes on, the closest ancestor that can exist (it, or a name below it, has an RR;
  * NULL: none, the root only with to_root).  The owners at or below an ancestor are one run in the canonical order and `name` sorts into it, so the owner
  * before `name` or the one after it is in the run of every ancestor that exists: the one search that looks for an empty non-terminal also tells
@@ -686,8 +711,8 @@ STATIC_TEST bool name_exists_up(const zone_image_t *img, const char *name, const
   const char *before = floor_pos == ZONE_IMAGE_NONE ? NULL : zone_image_name_text(img, zone_image_canon_name(img, floor_pos));
   const char *after = pos >= zone_image_canon_count(img) ? NULL : zone_image_name_text(img, zone_image_canon_name(img, pos));
 
-  // 正規順序で name の次に来る名前が name の下にあれば、name は空の非終端 (ENT)
-  if (after && domain_name_is_at_or_below(after, name) && !domain_names_match_ci(after, name)) return true;
+  // 正規順序で name の次に来る名前が name の下にあれば、name は空の非終端 (ENT).  (one whose names below are all hidden from this client does not exist for it, RFC 4592 2.2.2; *up is the parent then)
+  if (after && domain_name_is_at_or_below(after, name) && !domain_names_match_ci(after, name)) return below_visible(img, name, pos, tinydns_now, client_loc, client_ecs_tag, client_loc_tag);
   if (up && id == ZONE_IMAGE_NONE) {
     const char *a = before ? common_ancestor(name, before) : NULL, *b = after ? common_ancestor(name, after) : NULL;
     if (!a || (b && b < a)) a = b;                        /* (both point into name: the one further left has more labels) */
@@ -862,7 +887,7 @@ static bool attach_denial_record(const zone_image_t *img, uint32_t rr, uint32_t 
         return false;
     }
     (*nscount)++;
-    return attach_covering_rrsig(img, key->name_id, NULL, key->type, res, max_res_len, offset, comp_ctx, nscount);
+    return attach_covering_rrsig(img, key->name_id, NULL, key->type, res, max_res_len, offset, comp_ctx, nscount, NULL);
 }
 
 STATIC_TEST bool attach_nsec3_record(const zone_image_t *img, uint32_t rr,
@@ -1082,7 +1107,7 @@ static bool find_delegation_dd(const zone_image_t *img, const char *qname,
           }
         }
 
-        /* glue for every NS of the delegation (the NS RRs are not filtered: as before).
+        /* glue for every NS of the delegation that this client sees (chosen as those of the Authority section above).
          * A1, RFC 9471: the glue of a name server inside the delegated zone (target at or below the cut, "in-domain") is required
          * (§3.1: MUST include all of it, else set TC=1; §3.3 the same for RFC 1034's algorithm).  The glue of the other name
          * servers (sibling, §3.2) SHOULD be included, but when it does not fit the server MAY set TC=1 and is not obliged to, and
@@ -1095,7 +1120,8 @@ static bool find_delegation_dd(const zone_image_t *img, const char *qname,
         bool optional_full = false;
         for (; k < end; k++) {
           char target[DNS_NAME_TEXT_SIZE];
-          if (rrs[k].type == 2 && rr_target_text(img, k, target, sizeof(target))) {
+          uint32_t ns_ttl;
+          if (rrs[k].type == 2 && rr_valid(img, k, tinydns_now, client_loc, NULL, client_loc_tag, &ns_ttl) && rr_target_text(img, k, target, sizeof(target))) {
             bool in_domain = domain_name_is_at_or_below(target, name);
             if (!in_domain && optional_full) continue;
             if (!append_glue_records(img, target, zone_apex, res,
@@ -1148,12 +1174,26 @@ static bool rrset_type_seen(uint16_t types[64], int *count, uint16_t t) {
   return false;
 }
 
+/* Is there an ALIAS RR at the name that this client sees?  (Asked only for a name that has one.)  Without one the name is as if it had none: the ALIAS is neither expanded nor does it stand before the other
+ * records.  The answer depends on the client's subnet in either case (RFC 7871 §7.2.1) */
+static bool alias_visible(const zone_image_t *img, uint32_t first, uint32_t end, time_t now, const rr_filter_t *f) {
+  const zone_image_rr_t *rrs = zone_image_rrs(img);
+  bool seen = false;
+  uint32_t ttl;
+  for (uint32_t k = first; k < end; k++) {
+    if (rrs[k].type != DNS_TYPE_PDNS_ALIAS || rrs[k].class_val != 1) continue;
+    if (f->answer_scope) note_ecs_variant(img, k, 255, f->zone_scope, f->answer_scope);
+    seen |= rr_valid(img, k, now, f->client_loc, f->client_ecs_tag, f->client_loc_tag, &ttl);
+  }
+  return seen;
+}
+
 /* B9a (design 3.6b): the A / AAAA RRsets that the ALIAS RRs of owner `name_id` stand for, from the result table of dns_alias.c (no allocation, no
  * waiting).  qtype 1, 28 or 255 (ANY: A then AAAA).  The TTL is the smaller of the ALIAS RR's and what is left of the upstream TTL.
  * Returns the RRs written (0 = NODATA), or -1 when they do not fit (nothing is left of them: the caller sets TC); *ok_types counts the
  * (ALIAS RR, type) pairs that had a usable result: when it stays 0 the caller answers SERVFAIL (PowerDNS does when it cannot resolve). */
 static int answer_alias(const zone_image_t *img, uint32_t name_id, uint64_t key, const char *owner, uint16_t qtype, uint8_t *res,
-                        size_t max_res_len, uint16_t *offset, compress_ctx_t *comp_ctx, uint16_t *ancount, int *ok_types) {
+                        size_t max_res_len, uint16_t *offset, compress_ctx_t *comp_ctx, uint16_t *ancount, int *ok_types, time_t now, const rr_filter_t *f) {
   static const uint16_t types[2] = { 1, 28 };
   const zone_image_rr_t *rrs = zone_image_rrs(img);
   uint16_t start_offset = *offset, start_count = *ancount;
@@ -1162,7 +1202,8 @@ static int answer_alias(const zone_image_t *img, uint32_t name_id, uint64_t key,
   uint32_t k = zone_image_name_first_rr(img, name_id);
   uint32_t end = k + zone_image_name_rr_count(img, name_id);
   for (; k < end; k++) {
-    if (rrs[k].type != DNS_TYPE_PDNS_ALIAS || rrs[k].class_val != 1) continue;
+    uint32_t own_ttl;
+    if (rrs[k].type != DNS_TYPE_PDNS_ALIAS || rrs[k].class_val != 1 || !rr_valid(img, k, now, f->client_loc, f->client_ecs_tag, f->client_loc_tag, &own_ttl)) continue;
     uint8_t target[256];
     size_t tlen;
     if (!alias_wire_lower(zone_image_rr_rdata(img, k), zone_image_rr_rdlen(img, k), target, &tlen)) continue;
@@ -1171,7 +1212,7 @@ static int answer_alias(const zone_image_t *img, uint32_t name_id, uint64_t key,
       alias_answer_t a;
       if (!alias_lookup(key, target, tlen, types[t], &a)) continue;
       (*ok_types)++;
-      uint32_t ttl = a.ttl < rrs[k].ttl ? a.ttl : rrs[k].ttl;
+      uint32_t ttl = a.ttl < own_ttl ? a.ttl : own_ttl;
       for (uint8_t i = 0; i < a.n; i++) {
         dns_record_t r;
         memset(&r, 0, sizeof(r));
@@ -1520,6 +1561,7 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
     uint16_t written_types[64];
     int written_count = 0;
     rr_filter_t flt = { client_loc, client_ecs_tag, client_loc_tag, zone_scope, answer_scope };
+    if (alias_key && (img->flags & (ZONE_IMAGE_F_VIEW | ZONE_IMAGE_F_TINYDNS)) && !alias_visible(img, q_first, q_end, tinydns_now, &flt)) alias_key = 0;
     bool has_any = (qtypes[0] == 255);
     bool skip_synthesis = false;
     if (has_any && minimal_any) {
@@ -1583,7 +1625,7 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
         } else
           (*ancount)++;
         if (dnssec_ok) {
-          if (!attach_covering_rrsig(img, qname_id, NULL, 5, res, max_res_len, offset, comp_ctx, ancount)) {
+          if (!attach_covering_rrsig(img, qname_id, NULL, 5, res, max_res_len, offset, comp_ctx, ancount, &flt)) {
             res[2] |= 0x02;
             return;
           }
@@ -1636,7 +1678,7 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
     if (alias_key && found && !type_matched && !cname_followed && (qtypes[0] == 1 || qtypes[0] == 28 || has_any)) {
       int ok_types = 0;
       t_resolve_alias_expanded = true;
-      int w = answer_alias(img, qname_id, alias_key, current_qname, qtypes[0], res, max_res_len, offset, comp_ctx, ancount, &ok_types);
+      int w = answer_alias(img, qname_id, alias_key, current_qname, qtypes[0], res, max_res_len, offset, comp_ctx, ancount, &ok_types, tinydns_now, &flt);
       if (w < 0) {
         res[2] |= 0x02;
         return;
@@ -1683,7 +1725,7 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
               }
               (*ancount)++;
               if (dnssec_ok) {
-                if (!attach_covering_rrsig(img, pid, NULL, 39, res, max_res_len, offset, comp_ctx, ancount)) {
+                if (!attach_covering_rrsig(img, pid, NULL, 39, res, max_res_len, offset, comp_ctx, ancount, &flt)) {
                   res[2] |= 0x02;
                   return;
                 }
@@ -1821,7 +1863,7 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
                 } else
                   (*ancount)++;
                 if (dnssec_ok) {
-                  if (!attach_covering_rrsig(img, wc_id, current_qname, 5, res, max_res_len, offset, comp_ctx, ancount)) {
+                  if (!attach_covering_rrsig(img, wc_id, current_qname, 5, res, max_res_len, offset, comp_ctx, ancount, &flt)) {
                     res[2] |= 0x02;
                     return;
                   }
@@ -1955,7 +1997,7 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
         if (!qtx_matched && !this_qtx_failed && alias_key && (qtx == 1 || qtx == 28) && final_id == qname_id) {
           int ok_x = 0;
           t_resolve_alias_expanded = true;
-          int wa = answer_alias(img, final_id, alias_key, current_qname, qtx, res, max_res_len, offset, comp_ctx, ancount, &ok_x);
+          int wa = answer_alias(img, final_id, alias_key, current_qname, qtx, res, max_res_len, offset, comp_ctx, ancount, &ok_x, tinydns_now, &flt);
           if (wa < 0) this_qtx_failed = true;
           else if (wa > 0) qtx_matched = true;
         }
@@ -2032,7 +2074,7 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
           if (dnssec_ok) {
             // RFC 2181 §5.2 / RFC 4035 §3.1.5: RRSIG TTL must match covered SOA minimum_ttl
             if (!attach_covering_rrsig_ext(img, apex_id, NULL, 6, res, max_res_len, offset, comp_ctx, nscount,
-                                           minimum_ttl)) {
+                                           minimum_ttl, &flt)) {
               res[2] |= 0x02;
               return;
             }
@@ -2070,6 +2112,7 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
                                                                                                : ZONE_IMAGE_NONE;
             if (wc_id != ZONE_IMAGE_NONE) {
               uint32_t rk = zone_image_rrset_next(img, wc_id, 47, zone_image_name_first_rr(img, wc_id));
+              if (rk != ZONE_IMAGE_NONE && !rr_seen(img, rk, &flt)) rk = ZONE_IMAGE_NONE;
               if (rk == ZONE_IMAGE_NONE && nsec_signed) note_denial_gap(db_entry, wc_name, "NSEC of the wildcard owner (RFC 4035 3.1.3.4)");
               if (rk != ZONE_IMAGE_NONE) {
                 if (!attach_denial_record(img, rk, 0xFFFFFFFF, res, max_res_len, offset, comp_ctx,

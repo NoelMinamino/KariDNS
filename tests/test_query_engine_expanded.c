@@ -7624,7 +7624,7 @@ static void test_name_exists_up_random(void) {
                 for (int i = 0; i < n; i++) {
                     if (!domain_name_is_at_or_below(own[i], p)) continue;
                     c = true;
-                    if (!domain_names_match_ci(own[i], p) || !tagged[i] || (tagged[i] == 1 ? tag : lt)) e = true;
+                    if (!tagged[i] || (tagged[i] == 1 ? tag : lt)) e = true;      /* (0.8: also for an empty non-terminal: a name whose names below are all hidden is not there for this client) */
                 }
                 if (p == name) { self = e; self_can = c; }
                 else {
@@ -7707,7 +7707,9 @@ static void test_wildcard_past_hidden_ancestor(void) {
         { "x.b.w.z.test.", "192.0.2.9", "192.0.2.9", 2, { 1, 16 }, 0, 2 },             /* the same with the location */
         { "x.b.w.z.test.", "203.0.113.7", "192.0.2.9", 2, { 1, 16 }, 3, 0 },
         { "x.b.w.z.test.", "203.0.113.7", "192.0.2.9", 1, { 1 }, 3, 0 },
-        { "x.c.d.w.z.test.", "192.0.2.9", "192.0.2.9", 2, { 1, 16 }, 3, 0 },           /* c.d.w is hidden, but d.w is an empty non-terminal for everybody */
+        { "x.c.d.w.z.test.", "192.0.2.9", "192.0.2.9", 2, { 1, 16 }, 0, 2 },           /* c.d.w is hidden, and so d.w is not there either (0.8; an empty non-terminal for everybody before) */
+        { "x.d.w.z.test.", "192.0.2.9", "192.0.2.9", 1, { 1 }, 0, 1 },
+        { "x.d.w.z.test.", "192.0.2.9", "198.51.100.7", 1, { 1 }, 3, 0 },              /* for this one it is */
     };
     for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
         static compress_ctx_t comp;
@@ -7733,6 +7735,44 @@ static void test_wildcard_past_hidden_ancestor(void) {
         }
         if (c[i].nt > 1 && c[i].rcode == 0) assert(included == (c[i].nt == 3 ? 6u : 2u));
     }
+    zone_arena_destroy(&g_gr.arena);
+}
+
+/* One question of a client at `client`: RCODE; *an, *ar: the records */
+static int hidden_ask(const char *qname, uint16_t type, const char *client, uint8_t *res, size_t cap, uint16_t *len, uint16_t *an) {
+    static compress_ctx_t comp;
+    compress_ctx_init(&comp);
+    compress_ctx_init_packet(&comp);
+    zone_db_entry_t *ep = &g_gr.entry;
+    zone_version_t *cz = &g_gr.arena.ver;
+    uint8_t scope = 0;
+    uint16_t ns = 0, ar = 0;
+    memset(res, 0, cap);
+    *len = DNS_HEADER_SIZE;
+    *an = 0;
+    resolve_name(qname, 1, &type, 1, &ep, &cz, res, cap, len, &comp, an, &ns, &ar, true, false, 0, true, NULL, NULL, client, NULL, false, NULL, 0, 0, &scope);
+    return res[3] & 15;
+}
+
+/* A signature that the client does not see does not come with the set that it covers; and a name with nothing but hidden names below it is not there, however the search is bounded */
+static void test_hidden_signature_and_bound(void) {
+    printf("[TEST] Query Engine: RRSIG records and names below that the client does not see...\n");
+    static char zone[200000];
+    size_t o = (size_t)snprintf(zone, sizeof(zone), "$TTL 300\n@ IN SOA ns1 h 1 3600 600 86400 60\n@ IN NS ns1\nns1 IN A 192.0.2.1\n$LOCATION-TAG home 203.0.113.0/24\n"
+        "www IN A 192.0.2.2\nwww IN RRSIG A 13 3 300 20380101000000 20200101000000 11111 z.test. QUFBQUFBQUE=\n"
+        "$LOCATION home\nwww IN RRSIG A 13 3 300 20380101000000 20200101000000 22222 z.test. QkJCQkJCQkI=\n");
+    for (int i = 0; i < 3 * 700; i++) o += (size_t)snprintf(zone + o, sizeof(zone) - o, "n%04d.%s IN A 192.0.2.3\n", i, i < 700 ? "few" : "many");
+    assert(o < sizeof(zone) - 1);
+    gr_setup("z.test.", zone);
+    uint8_t res[1232];
+    uint16_t len, an;
+    static const uint8_t sig[] = "BBBBBBBB";
+    assert(hidden_ask("www.z.test.", 1, "192.0.2.9", res, sizeof(res), &len, &an) == 0 && an == 2 && !memmem(res, len, sig, 8) && memmem(res, len, "AAAAAAAA", 8));
+    assert(hidden_ask("www.z.test.", 1, "203.0.113.7", res, sizeof(res), &len, &an) == 0 && an == 3 && memmem(res, len, sig, 8));
+    /* 700 hidden names below: all looked at.  1400: after ENT_LOOK_MAX the name is taken as one that is there (no data) */
+    assert(hidden_ask("few.z.test.", 1, "192.0.2.9", res, sizeof(res), &len, &an) == 3 && an == 0);
+    assert(hidden_ask("few.z.test.", 1, "203.0.113.7", res, sizeof(res), &len, &an) == 0 && an == 0);
+    assert(hidden_ask("many.z.test.", 1, "192.0.2.9", res, sizeof(res), &len, &an) == 0 && an == 0);
     zone_arena_destroy(&g_gr.arena);
 }
 
@@ -13900,6 +13940,7 @@ int main(void) {
     test_name_exists_up_random();
     test_deep_name_cost();
     test_wildcard_past_hidden_ancestor();
+    test_hidden_signature_and_bound();
     test_mqtype_rollback_names();
     test_query_engine_feature_case_186();
     test_query_engine_feature_case_187();
