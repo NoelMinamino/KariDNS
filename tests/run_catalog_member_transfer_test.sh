@@ -1,6 +1,6 @@
 #!/bin/sh
 # run_catalog_member_transfer_test.sh - who may transfer a member of a catalog zone (RFC 9432) from a secondary that has made it.  A member has no zone { }: the allow-transfer of its view, else that of options,
-# holds for it, as for a secondary zone { } without a list, and as in BIND 9.20.  (0.7.x and before: a member was given to nobody, whatever the lists said.)
+# holds for it, as for a secondary zone { } without a list, and as in BIND 9.20.  An allow-transfer that a KariDNS primary has sent with the member (Extended AXFR) decides first; in 0.7.x only then a member could be transferred.  The primary of this test sends none: its list is in options.
 #   1  one table of lists in options and in the view: AXFR of an ordinary secondary zone and of a member, unsigned, with a key of the list and with another one; IXFR over UDP; allow-query.  With named: BIND, the same table
 #   2  a member that another view shares (in-view), with in-view-settings owner and view: KariDNS only
 #   3  `transport tls` in options: a member goes out over TLS with the key, and not over TCP (SKIP without karidns-tls or the openssl command)

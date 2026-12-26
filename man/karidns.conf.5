@@ -8589,11 +8589,16 @@ is \fBany\fR. The answer is refused when either \fBallow\-query\fR or
 holds there for the members of a catalog zone too (one of \fBkaridns.conf\fR or
 a \fBCONSUMER\fR of the database), which have no \fBzone { }\fR of their own: as
 in BIND a member is given to the clients that the list of its view, else that of
-\fBoptions\fR, admits, and to nobody without a list (0.7.x: to nobody, whatever
-the lists said). \fBkey\fR elements, \fB!\fR, nested lists and named lists work
-as above. See "Order of evaluation and \fBtransfer\-acl\-match\fR" below for
-what changed for lists that mix addresses and keys, and "Port and transport of a
-transfer" for what may stand in front of the braces.
+\fBoptions\fR, admits, and to nobody without a list. An \fBallow\-transfer\fR
+that a KariDNS primary has sent with the member ("Secondary zones: Extended AXFR
+version 3 and the settings of the primary") decides first, before both:
+\fBallow\-transfer { none; };\fR in \fBoptions\fR does not stop it, and a member
+has no \fBzone { }\fR for \fBprimary\-settings no;\fR. In 0.7.x a member could
+be transferred only with such a list of its primary. \fBkey\fR elements,
+\fB!\fR, nested lists and named lists work as above. See "Order of evaluation
+and \fBtransfer\-acl\-match\fR" below for what changed for lists that mix
+addresses and keys, and "Port and transport of a transfer" for what may stand in
+front of the braces.
 .IP \(bu 2
 \fB\fBallow\-update\fB\fR may be written in \fBoptions\fR and \fBview\fR. A zone
 that is not a primary refuses updates whatever the lists say.
@@ -8638,8 +8643,8 @@ on a listener it fits is a \fBconfiguration error\fR. BIND takes it and gives
 the zone to these addresses unsigned. For zones that come at run time it is a
 \fBwarning\fR (\fBkaricheck conf\fR, \fBkaricheck db\fR, and the log), and their
 transfers are refused: the members of a catalog zone, which take the list of
-their view or of \fBoptions\fR, and a database zone whose settings have such a
-list.
+their view or of \fBoptions\fR when their primary has sent none, and a database
+zone whose settings have such a list.
 .IP \(bu 2
 In \fBallow\-transfer transport tls { 192.0.2.1; key "k"; };\fR BIND gives the
 zone to 192.0.2.1 unsigned. KariDNS does not: that client signs too, or has a
