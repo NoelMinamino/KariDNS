@@ -3164,6 +3164,94 @@ static void run_m6_colliding_names(void) {
     }
 }
 
+/* ---- zone_image_tag_ranges(): with the ranges it returns every client gets the records it gets with all definitions ---- */
+#define TR_MAX 40
+static bool tr_covers(const cidr_entry_t *c, int family, const uint8_t *addr) { return c->valid && (c->is_any || cidr_entry_match(c, family, addr)); }
+static bool tr_overlap(const cidr_entry_t *a, const cidr_entry_t *b) {      /* two prefixes have an address in common when one has the first address of the other */
+    if (!a->valid || !b->valid) return false;
+    if (a->is_any || b->is_any) return true;
+    return a->family == b->family && (tr_covers(a, b->family, b->addr) || tr_covers(b, a->family, a->addr));
+}
+
+static void run_tag_ranges(void) {
+    printf("[TEST] zone_image_tag_ranges(): the definitions that decide something for a zone...\n");
+    static const char *const tag_name[] = { "t0", "t1", "t2", "t3", "t4", "t5", "T1", "t0" };      /* (without regard to case; a tag defined twice) */
+    int kept = 0, total = 0;
+    for (int it = 0; it < 1500; it++) {
+        const int kind = (int)(prng() % 2);
+        const char *dir = kind == ZONE_IMAGE_TAGS_ECS ? "$ECS-SUBNET" : "$LOCATION";
+        char text[1024];
+        int len = snprintf(text, sizeof(text), "$TTL 300\n@ IN SOA ns1 host 1 2 3 4 5\n@ IN NS ns1\nns1 IN A 192.0.2.1\n");
+        bool used[6] = { false };
+        for (int t = 0; t < 6; t++)
+            if (prng() % 3 == 0) {
+                used[t] = true;
+                len += snprintf(text + len, sizeof(text) - (size_t)len, "%s t%d\nwww IN A 192.0.2.%d\n%s none\n", dir, t, 10 + t, dir);
+            }
+        zone_image_t *img = m3_image_of(text, "tr.test.", false, false);
+        if (!img) { CHECK(img != NULL); continue; }
+        ecs_tag_def_t defs[8];
+        ecs_cidr_entry_t c[TR_MAX];
+        char ctext[TR_MAX][48];
+        const int nd = (int)(prng() % 9);
+        int nc = 0;
+        for (int d = 0; d < nd; d++) {
+            defs[d] = (ecs_tag_def_t){ .tag = (char *)(uintptr_t)tag_name[prng() % 8], .cidrs = &c[nc], .cidr_count = (int)(prng() % 6) };
+            for (int j = 0; j < defs[d].cidr_count; j++, nc++) {
+                const uint32_t w = prng() % 20;
+                if (w == 0) snprintf(ctext[nc], sizeof(ctext[nc]), "any");
+                else if (w == 1) snprintf(ctext[nc], sizeof(ctext[nc]), "no-address");
+                else if (w < 6) snprintf(ctext[nc], sizeof(ctext[nc]), "2001:db8:%x::/%d", prng() % 4, 30 + (int)(prng() % 19));
+                else snprintf(ctext[nc], sizeof(ctext[nc]), "10.%u.%u.0/%d", prng() % 3, (prng() % 4) * 64, 6 + (int)(prng() % 19));
+                memset(&c[nc], 0, sizeof(c[nc]));
+                c[nc].cidr = ctext[nc];
+                (void)cidr_entry_parse(&c[nc].parsed, ctext[nc]);
+            }
+        }
+        zone_tag_range_t *r = NULL;
+        size_t n = 99;
+        const int rc = zone_image_tag_ranges(img, kind, defs, nd, &r, &n);
+        const bool any_used = used[0] || used[1] || used[2] || used[3] || used[4] || used[5];
+        CHECK(rc == (any_used ? 1 : 0) && (n == 0) == (r == NULL));
+        /* the rule itself: a used range, or one that has an address in common with a later used one */
+        size_t at = 0;
+        int i = 0;
+        for (int d = 0; any_used && d < nd; d++)
+            for (int j = 0; j < defs[d].cidr_count; j++, i++) {
+                bool want = c[i].parsed.valid && used[defs[d].tag[1] - '0'];
+                int k = i + 1;
+                for (int d2 = d, j2 = j + 1; !want && d2 < nd; d2++, j2 = 0)
+                    for (; !want && j2 < defs[d2].cidr_count; j2++, k++) want = used[defs[d2].tag[1] - '0'] && tr_overlap(&c[i].parsed, &c[k].parsed);
+                total++;
+                if (!want) continue;
+                kept++;
+                CHECK(at < n && r[at].cidr == &c[i] && r[at].def == &defs[d]);
+                at++;
+            }
+        CHECK(at == n);
+        /* what it is for */
+        for (int p = 0; any_used && p < 40; p++) {
+            uint8_t a[16] = { 0 };
+            const int fam = prng() % 4 ? AF_INET : AF_INET6;
+            if (fam == AF_INET) { a[0] = prng() % 8 ? 10 : 11; a[1] = (uint8_t)(prng() % 4); a[2] = (uint8_t)prng(); a[3] = (uint8_t)prng(); }
+            else { a[0] = 0x20; a[1] = 0x01; a[2] = 0x0d; a[3] = 0xb8; a[5] = (uint8_t)(prng() % 5); a[6] = (uint8_t)prng(); }
+            int all = -1, some = -1;
+            for (int d = 0, q = 0; d < nd && all < 0; d++)
+                for (int j = 0; j < defs[d].cidr_count; j++, q++)
+                    if (all < 0 && tr_covers(&c[q].parsed, fam, a)) all = defs[d].tag[1] - '0';
+            for (size_t q = 0; q < n && some < 0; q++)
+                if (tr_covers(&r[q].cidr->parsed, fam, a)) some = r[q].def->tag[1] - '0';
+            if (all >= 0 && !used[all]) all = -1;
+            if (some >= 0 && !used[some]) some = -1;
+            CHECK(all == some);
+        }
+        free(r);
+        zone_image_free(img);
+    }
+    printf("  -> %d of %d ranges matter\n", kept, total);
+    CHECK(kept > 1000 && kept < total);
+}
+
 int main(void) {
     printf("=== test_zone_image ===\n");
     run_m3_step1();
@@ -3181,6 +3269,7 @@ int main(void) {
     run_tinydns();
     printf("[TEST] BIND $LOCATION / $ECS-SUBNET tags\n");
     run_tags();
+    run_tag_ranges();
     printf("[TEST] engine hints: wildcard / DNAME flags, prelinked glue targets (B-1)\n");
     run_glue_flags();
     printf("[TEST] file order of interleaved owners (B-2)\n");

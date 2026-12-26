@@ -454,6 +454,7 @@ static void test_compute_ixfr_diff_generic_and_edge_cases(void) {
 
     // Clean up
     ixfr_history_clear(&entry.ixfr_history);
+    free(zone_x(&entry));
     zone_arena_destroy(&arena_v1);
     zone_arena_destroy(&arena_v2);
     zone_arena_destroy(&arena_wrap_old);
@@ -2695,6 +2696,9 @@ static void test_compute_ixfr_diff_exhaustive(void) {
     build_zone_index(&new_a, true);
 
     // Compute diff: should populate entry.ixfr_history
+    /* (the first version with tags that the server publishes: what definitions the secondaries have is not known, so its difference is not kept) */
+    compute_ixfr_diff(&entry, &old_a, &new_a);
+    assert(entry.ixfr_history.count == 0);
     compute_ixfr_diff(&entry, &old_a, &new_a);
     assert(entry.ixfr_history.count == 1);
     assert(entry.ixfr_history.entries[0] != NULL);
@@ -7909,7 +7913,70 @@ static void test_v3_config_tagdefs_many_rrs(void) {
     zone_arena_destroy(test_zone_slot(&e, 0));
     pthread_mutex_destroy(&e.writer_lock);
     pthread_mutex_destroy(&e.ixfr_history.lock);
+    free(zone_x(&e));
     printf("  -> configuration tag definitions passed.\n");
+}
+
+/* A definition with more ranges than one record holds is sent as several records of the same tag, in order and complete. */
+static void test_v3_config_tagdef_split(void) {
+    printf("[TEST] Extended AXFR v3: a definition of 2,500 ranges...\n");
+    server_config_t *cfg = calloc(1, sizeof(*cfg));
+    const size_t cap = 200000;
+    char *conf = malloc(cap);
+    assert(cfg && conf);
+    size_t at = (size_t)snprintf(conf, cap, "options { location-tags { tag \"big\" {");
+    for (int i = 0; i < 2500; i++) at += (size_t)snprintf(conf + at, cap - at, " 10.%d.%d.0/24;", i / 250, i % 250);
+    snprintf(conf + at, cap - at, " }; }; };\nzone \"sp.example\" { type master; file \"sp.zone\"; };\n");
+    assert(parse_named_conf(conf, cfg) == 0);
+    free(conf);
+    server_config_t *cfg0 = atomic_load(&g_config_db.active);
+    atomic_store(&g_config_db.active, cfg);
+    zone_db_entry_t e;
+    memset(&e, 0, sizeof(e));
+    e.domain = "sp.example.";
+    e.view_name = "default";
+    pthread_mutex_init(&e.writer_lock, NULL);
+    pthread_mutex_init(&e.ixfr_history.lock, NULL);
+    r11_init_zone(test_zone_slot(&e, 0), "sp.example.", "100", "$LOCATION big\nwww IN A 192.0.2.1\n$LOCATION\n");
+    atomic_store_explicit(&e.rcu.active, &test_zone_slot(&e, 0)->ver, memory_order_release);
+    uint8_t q[512];
+    size_t ql = b8_query(q, sizeof(q), "sp.example.", 3);
+    p10_send(&e, q, ql);
+    int ndef = 0, nranges = 0;
+    for (size_t mo = 0; mo + 2 <= g_tcp_out_len;) {
+        const size_t len = ((size_t)g_tcp_out[mo] << 8) | g_tcp_out[mo + 1];
+        const uint8_t *p = g_tcp_out + mo + 2;
+        const unsigned qd = (p[4] << 8) | p[5], an = (p[6] << 8) | p[7];
+        size_t o = DNS_HEADER_SIZE, n;
+        for (unsigned i = 0; i < qd; i++) { assert(skip_wire_name(p, len, o, &n) == 0); o = n + 4; }
+        for (unsigned i = 0; i < an; i++) {
+            assert(skip_wire_name(p, len, o, &n) == 0);
+            const size_t rdlen = (p[n + 8] << 8) | p[n + 9];
+            if (((p[n] << 8) | p[n + 1]) == DNS_TYPE_KARIDNS_LOC_TAGDEF) {
+                const uint8_t *r = p + n + 10;
+                assert(strcmp((const char *)r, "big") == 0);
+                const int cnt = (r[4] << 8) | r[5];
+                const char *c = (const char *)r + 6;
+                for (int k = 0; k < cnt; k++, nranges++, c += strlen(c) + 1) {
+                    char want[32];
+                    snprintf(want, sizeof(want), "10.%d.%d.0/24", nranges / 250, nranges % 250);
+                    assert(strcmp(c, want) == 0);
+                }
+                ndef++;
+            }
+            o = n + 10 + rdlen;
+        }
+        mo += 2 + len;
+    }
+    assert(ndef == 3 && nranges == 2500);
+    atomic_store(&g_config_db.active, cfg0);
+    free_server_config_fields(cfg);
+    free(cfg);
+    zone_arena_destroy(test_zone_slot(&e, 0));
+    pthread_mutex_destroy(&e.writer_lock);
+    pthread_mutex_destroy(&e.ixfr_history.lock);
+    free(zone_x(&e));
+    printf("  -> split definitions passed.\n");
 }
 
 static void test_p10_ixfr_request_client_serial(void) {
@@ -10456,6 +10523,7 @@ int main(void) {
     test_ixfr_restricted_history_falls_back();
     test_xfr_error_cookie();
     test_v3_config_tagdefs_many_rrs();
+    test_v3_config_tagdef_split();
     test_p10_ixfr_request_client_serial();
     test_p10_xfr_check_response_header();
     test_compute_ixfr_diff();

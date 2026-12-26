@@ -25,7 +25,7 @@ check (6). Section 6 also has the roll back.
 - **`transfers-out 0;` is no limit now, as in BIND** (0.7.x: every transfer was refused). To forbid transfers write `allow-transfer { none; };`, which is also what a server without any `allow-transfer` does.
 - **A `zone` with two `allow-transfer` or two `allow-update` statements is a configuration error now**, as in BIND, and the server does not start with it (0.7.x: the later one counted). `karicheck conf` of 0.8 names the zone.
 - **The members of a catalog zone can be transferred from this server** when the `allow-transfer` of their view, else that of `options`, admits the client, as in BIND. Look at these lists on a secondary with `catalog-zones`: whoever they admit gets the members too. An `allow-transfer` that a KariDNS primary has sent with the member decides first, as before; in 0.7.x a member could be transferred only then.
-- `allow-transfer` takes BIND's `port` and `transport` (0.7.x: configuration errors). **Upgrade the KariDNS secondaries of a zone before its primary gets such a statement**: a 0.7.x secondary drops all the settings the primary sends for that zone, not only this one, and goes on with those of its own configuration.
+- `allow-transfer` takes BIND's `port` and `transport` (0.7.x: configuration errors). **Upgrade the KariDNS secondaries of a zone before its primary gets such a statement**: a 0.7.x secondary drops all the settings the primary sends for that zone, not only this one (with a line in its log), and goes on with those of its own configuration. An `allow-transfer` in its `options` then decides about the zone, whatever the primary says. This is also so when the statement stands in the `options` or the `view` of the primary and the zone has a `tsig-key`. Until the secondary is upgraded, write an `allow-transfer` in its own `zone { }`.
 
 ## From 0.7 to 0.8 (remote control)
 
@@ -65,6 +65,19 @@ check (6). Section 6 also has the roll back.
   `CREATE INDEX CONCURRENTLY IF NOT EXISTS audit_log_xid_idx ON karidns_auth.audit_log (xid)`. If a concurrent build is interrupted it leaves an invalid index that
   `IF NOT EXISTS` would skip; drop it with `DROP INDEX IF EXISTS karidns_auth.audit_log_xid_idx` and run the statement again.
 - **New RSA keys** have 2048 to 4096 bits: a request for another size fails (the API refuses it).
+
+## From 0.7 to 0.8 (zone transfers between KariDNS servers)
+
+- **Update the servers that send zones first**: the primaries, and the secondaries that other secondaries take zones from. What a secondary receives with a zone
+  (the tag definitions, the settings of the primary) is written by the sender; a secondary of 0.6 or 0.7 understands the new text. Update the secondaries whose zones
+  have a `tsig-key` as well (next point). A zone that is already there
+  gets it with the next transfer: raise the serial, or run `karictl retransfer <zone>` at the secondary.
+- **A secondary whose zone has a `tsig-key` and uses the received `allow-transfer` now decides as its primary does.** The key it fetches the zone with is no longer
+  mixed into that list: it lets nobody in whom the primary refuses, and a client that the primary lets in by its address alone needs no key. To keep the key as a condition write the
+  list at the secondary: `allow-transfer { 192.0.2.1; };` beside the `tsig-key` asks for both, as before.
+- **One case lets more clients in than before.** For a primary's `allow-transfer { 192.0.2.1; key "k"; };` (without `transfer-acl-match` and `tsig-key`) an address of the list
+  **or** the key is enough at the primary; a secondary that uses the settings of its primary asked for both, and now decides as the primary does. To ask for both, write
+  `transfer-acl-match all;` in the zone at the primary, or an `allow-transfer` in the secondary's own `zone { }`, which wins over the received one.
 
 ## From 0.7.1 to 0.7.2
 

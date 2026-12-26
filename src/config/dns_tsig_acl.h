@@ -104,6 +104,9 @@ enum { AML_ACL_QUERY = 0, AML_ACL_QUERY_ON, AML_ACL_TRANSFER, AML_ACL_UPDATE, AM
 const aml_t *config_acl_for(const server_config_t *cfg, const zone_config_t *zone, const char *view_name, int which);
 /* config_acl_for(AML_ACL_TRANSFER), and the port and transport that this list is for */
 const aml_t *config_transfer_acl_for(const server_config_t *cfg, const zone_config_t *zone, const char *view_name, xfr_only_t *only);
+/* The list the in-view zone itself writes for the view (in-view-settings view), else NULL: it decides before every other one.
+ * only: with AML_ACL_TRANSFER the port and transport it is for (untouched when there is none; NULL: not asked for) */
+const aml_t *config_acl_in_view_own(const server_config_t *cfg, const zone_config_t *zone, const char *view_name, int which, xfr_only_t *only);
 /* Is the query allowed by allow-query and allow-query-on?  key: the TSIG key the request was signed with, local: the address the
  * query came to (sockaddr, or NULL when unknown: allow-query-on then only matches "any").  Always true when none is written. */
 bool query_acl_permits(const server_config_t *cfg, const zone_config_t *zone, const char *view_name, const char *client_ip,

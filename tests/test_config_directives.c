@@ -3166,13 +3166,13 @@ static void test_db_settings_and_acl_match(void) {
             z = db_zone_from("allow-transfer { 192.0.2.0/24; 198.51.100.0/24; key \"xfr\"; key \"upd\"; };");
             size_t rn = z ? zone_settings_render(&cc, z, false, out, sizeof(out)) : 0;
             CHECK(rn > 0 && rn == strlen(out));
-            CHECK(strstr(out, "allow-transfer { 192.0.2.0/24; key \"xfr\"; };\n") != NULL);   /* 198.51.100.0/24 and key "upd" are cut */
+            CHECK(strstr(out, "allow-transfer { 192.0.2.0/24; 198.51.100.0/24; key \"xfr\"; };\n") != NULL);   /* key "upd" is cut; an address and the key are needed, and the key alone is inside */
             rn = z ? zone_settings_render(&nc, z, false, out, sizeof(out)) : 0;
             CHECK(rn > 0 && strstr(out, "allow-transfer { none; };\n") != NULL);
             free_zone_config(z);
             z = db_zone_from("allow-transfer { key \"upd\"; };");
             rn = z ? zone_settings_render(&cc, z, false, out, sizeof(out)) : 0;
-            CHECK(rn > 0 && strstr(out, "allow-transfer { none; };\n") != NULL);
+            CHECK(rn > 0 && strstr(out, "allow-transfer { 192.0.2.0/24; key \"upd\"; };\ntransfer-acl-match all;\n") != NULL);   /* the ceiling asks for one of its addresses then */
             free_zone_config(z);
         }
 
@@ -6462,6 +6462,224 @@ static void test_view_rate_limit(void) {
     expect_reject("view rate-limit without ;", "view \"v\" { rate-limit { responses-per-second 5; } };");
 }
 
+/* ---- the settings a secondary receives: primary and secondary decide alike about a transfer ---- */
+#define DECIDE_KEYS "key \"k\" { algorithm hmac-sha256; secret \"" SECRET_OK "\"; };\nkey \"j\" { algorithm hmac-sha256; secret \"" SECRET_OK "\"; };\n"
+#define DECIDE_KEY_K "key \"k\" { algorithm hmac-sha256; secret \"" SECRET_OK "\"; };\n"
+
+/* The settings the primary sends for the zone go to a secondary with the keys skeys, which fetches the zone with the key `fetch` (its tsig-key; NULL: none) and
+ * has no list of its own; every client is then asked at both.  Returns the number of clients that only the primary lets in; *open_n: those that only the
+ * secondary does (must be 0).  The secondary after it, which gets the settings from this one, is asked too. */
+static int decide_compare(const server_config_t *p, const zone_config_t *zp, const char *view, const char *skeys, const char *fetch, char *text, size_t cap, int *open_n) {
+    static const char *const clients[] = { "10.1.1.1", "10.1.2.2", "10.2.2.2", "192.0.2.5", "198.51.100.1", "2001:db8::1" };
+    static const char *const signer[] = { NULL, "k", "j", "f" };
+    static const xfr_via_t vias[] = { { XFR_OVER_TCP, 53, false }, { XFR_OVER_TCP, 54, false }, { XFR_OVER_TLS, 853, false }, { XFR_OVER_TLS, 853, true }, { XFR_OVER_UDP, 53, false } };
+    char sconf[1500], own[80] = "", text2[4096], err[200];
+    if (fetch) snprintf(own, sizeof(own), "tsig-key \"%s\";", fetch);
+    snprintf(sconf, sizeof(sconf), "%skey \"f\" { algorithm hmac-sha256; secret \"" SECRET_OK "\"; };\nzone \"z.test\" { type slave; masters { 192.0.2.1; }; %s };", skeys, own);
+    int strict = 0;
+    *open_n = 0;
+    size_t n = zone_settings_render_in_view(p, zp, view, false, text, cap);
+    CHECK(n != (size_t)-1 && n == strlen(text));
+    if (n == (size_t)-1 || !strstr(text, "allow-transfer")) return -1;            /* nothing is said about transfers: the secondary's own lists decide */
+    CHECK_MSG(!strstr(text, "allow-transfer { none; }") || !strstr(text, "-match any"), "%s", text);
+    server_config_t s;
+    zone_ext_shared_t *rx = db_parse_quiet(text, err, sizeof(err));
+    CHECK_MSG(rx != NULL, "%s: %s", err, text);
+    if (!rx || !parse_ok(sconf, &s)) return -1;
+    zone_config_t *zs = zone_config_with_received("z.test.", first_zone(&s), &rx->ext, &s, err, sizeof(err));
+    CHECK(zs != NULL);
+    CHECK(zs && (zext(zs)->tsig_key != NULL) == (fetch != NULL));               /* (it still fetches the zone with the key) */
+    n = zs ? zone_settings_render(&s, zs, false, text2, sizeof(text2)) : 0;
+    zone_ext_shared_t *rx2 = db_parse_quiet(text2, err, sizeof(err));
+    zone_config_t *zn = rx2 ? zone_config_with_received("z.test.", first_zone(&s), &rx2->ext, &s, err, sizeof(err)) : NULL;
+    CHECK_MSG(n > 0 && zn && strstr(text2, "allow-transfer"), "%s", text2);
+    for (size_t c = 0; zs && zn && c < sizeof(clients) / sizeof(clients[0]); c++)
+        for (size_t kv = 0; kv < sizeof(signer) / sizeof(signer[0]) * (sizeof(vias) / sizeof(vias[0])); kv++) {
+            const size_t k = kv % (sizeof(signer) / sizeof(signer[0]));
+            const xfr_via_t *const via = &vias[kv / (sizeof(signer) / sizeof(signer[0]))];
+            bool a = zone_transfer_acl_allows_in_view(p, zp, view, clients[c], signer[k], via);
+            bool b = zone_transfer_acl_allows_in_view(&s, zs, NULL, clients[c], signer[k], via);
+            CHECK_MSG(b == zone_transfer_acl_allows_in_view(&s, zn, NULL, clients[c], signer[k], via), "%s passed on as %s", text, text2);
+            if (b && !a) (*open_n)++;
+            if (a && !b) strict++;
+        }
+    free_zone_config(zs);
+    free_zone_config(zn);
+    zone_ext_shared_unref(rx);
+    if (rx2) zone_ext_shared_unref(rx2);
+    free_server_config_fields(&s);
+    return strict;
+}
+
+static uint32_t decide_rnd(uint32_t *s, uint32_t n) {
+    *s ^= *s << 13; *s ^= *s >> 17; *s ^= *s << 5;
+    return *s % n;
+}
+
+static void test_secondary_decides_as_primary(void) {
+    printf("[TEST] settings for the secondaries: primary and secondary decide alike about allow-transfer...\n");
+    char text[4096], conf[4096];
+    server_config_t p;
+    int open_n;
+    static const char *const own[] = { NULL, "k", "f" };       /* the tsig-key of the secondary: none, a key of the lists, a key of no list */
+
+    /* database zones: { zone's statements, ceiling, further database statements, what is sent, the same decision for every client } */
+    static const struct { const char *zone, *ceiling, *more, *sent; bool same; } db[] = {
+        { "allow-transfer { 10.0.0.0/8; key k; };", "192.0.2.0/24; key \"k\";", "", "allow-transfer { 10.0.0.0/8; key \"k\"; };\n", true },
+        { "allow-transfer { 10.0.0.0/8; key k; };", "10.0.0.0/8;", "", "allow-transfer { 10.0.0.0/8; key \"k\"; };\n", true },
+        { "allow-transfer { 10.0.0.0/8; key k; };", "192.0.2.0/24; key \"j\";", "", "allow-transfer { none; };\n", true },
+        { "allow-transfer { 10.0.0.0/8; key k; key j; };", "192.0.2.0/24; key \"k\";", "", "allow-transfer { 10.0.0.0/8; key \"k\"; };\n", true },
+        { "allow-transfer { 10.0.0.0/8; key k; key j; };", "10.0.0.0/8; key \"k\";", "", "allow-transfer { 10.0.0.0/8; key \"k\"; key \"j\"; };\n", true },
+        { "allow-transfer { 10.0.0.0/8; 192.0.2.0/24; key k; key j; };", "192.0.2.0/24;", "", "allow-transfer { 192.0.2.0/24; key \"k\"; key \"j\"; };\n", true },
+        { "allow-transfer { 10.0.0.0/8; key k; }; transfer-acl-match any;", "10.0.0.0/8; key \"k\";", "", "allow-transfer { 10.0.0.0/8; key \"k\"; };\ntransfer-acl-match any;\n", true },
+        { "allow-transfer { 10.0.0.0/8; };", "192.0.2.0/24; key \"k\";", "", "allow-transfer { 10.0.0.0/8; key \"k\"; };\ntransfer-acl-match all;\n", true },
+        { "allow-transfer { key k; };", "192.0.2.0/24; key \"j\";", "", "allow-transfer { 192.0.2.0/24; key \"k\"; };\ntransfer-acl-match all;\n", true },
+        { "allow-transfer { 10.0.0.0/8; };", "10.0.0.0/8; key \"k\";", "acl-ceiling-match all;", "allow-transfer { 10.0.0.0/8; key \"k\"; };\ntransfer-acl-match all;\n", true },
+        { "allow-transfer { key k; };", "10.0.0.0/8; key \"k\"; key \"j\";", "acl-ceiling-match all;", "allow-transfer { 10.0.0.0/8; key \"k\"; };\ntransfer-acl-match all;\n", true },
+        { "allow-transfer { 10.0.0.0/8; key k; }; transfer-acl-match any;", "any; key \"k\";", "acl-ceiling-match all;", "allow-transfer { any; key \"k\"; };\ntransfer-acl-match all;\n", true },
+        { "allow-transfer { 10.0.0.0/8; key k; }; transfer-acl-match any;", "any; key \"k\"; key \"j\";", "acl-ceiling-match all;", "allow-transfer { 10.0.0.0/8; key \"k\"; key \"j\"; };\ntransfer-acl-match all;\n", false },
+        { "allow-transfer { 10.0.0.0/8; key k; };", "10.0.0.0/8; key \"j\";", "acl-ceiling-match all;", "allow-transfer { none; };\n", true },
+        { "also-notify { 192.0.2.7; };", "10.0.0.0/8; key \"k\";", "", "allow-transfer { none; };\n", true },
+        { "also-notify { 192.0.2.7; };", "10.0.0.0/8; key \"k\";", "acl-ceiling-match all;", "allow-transfer { none; };\n", true },
+        { "allow-transfer { 10.0.0.0/8; key k; }; transfer-acl-match any;", "192.0.2.0/24; key \"j\";", "", "allow-transfer { none; };\n", false },
+        { "allow-transfer { 10.0.0.0/8; key ghost; };", "10.0.0.0/8;", "", "allow-transfer { none; };\n", true },
+        { "allow-transfer { 10.0.0.0/8; key ghost; }; transfer-acl-match any;", "10.0.0.0/8;", "", "allow-transfer { none; };\n", true },
+    };
+    for (size_t i = 0; i < sizeof(db) / sizeof(db[0]); i++) {
+        snprintf(conf, sizeof(conf), "%soptions { database { driver sqlite3; database-file \"/nonexistent\"; acl-ceiling { %s }; %s }; };", DECIDE_KEYS, db[i].ceiling, db[i].more);
+        if (!parse_ok(conf, &p)) continue;
+        zone_config_t *z = db_zone_from(db[i].zone);
+        for (int k = 0; k < 3; k++) {
+            int strict = z ? decide_compare(&p, z, NULL, DECIDE_KEYS, own[k], text, sizeof(text), &open_n) : -1;
+            CHECK_MSG(strict >= 0 && open_n == 0 && (strict == 0) == db[i].same, "%s ceiling { %s } %s: %d only at the primary, %d only at the secondary: %s", db[i].zone, db[i].ceiling, db[i].more, strict, open_n, text);
+            CHECK_MSG(strncmp(text, db[i].sent, strlen(db[i].sent)) == 0, "%s ceiling { %s } %s: sent %s", db[i].zone, db[i].ceiling, db[i].more, text);
+        }
+        free_zone_config(z);
+        free_server_config_fields(&p);
+    }
+
+    /* zones of the file: what is written in options, in the view and in the zone, and what is sent */
+    static const aml_iface_t ifs[1] = { { .family = AF_INET, .addr = { 10, 1, 1, 1 }, .mask = { 255, 255 } } };
+    aml_set_interfaces(ifs, 1);      /* localhost, localnets */
+    static const struct { const char *options, *view, *zone, *sent; bool same; } fz[] = {
+        { "", "", "type slave; masters { 192.0.2.1; }; tsig-key \"k\"; allow-transfer { 10.0.0.0/8; };", "allow-transfer { 10.0.0.0/8; key \"k\"; };\n", true },
+        { "", "", "type master; tsig-key \"k\"; allow-transfer { 10.0.0.0/8; };", "allow-transfer { 10.0.0.0/8; key \"k\"; };\n", true },
+        { "allow-transfer { 10.0.0.0/8; };", "", "type master; tsig-key \"k\";", "allow-transfer { 10.0.0.0/8; key \"k\"; };\n", true },
+        { "", "allow-transfer { { !10.1.1.1; 10.0.0.0/8; }; };", "type master; tsig-key \"k\";", "allow-transfer { !10.1.1.1; 10.0.0.0/8; key \"k\"; };\n", true },
+        { "allow-transfer { !key \"j\"; any; };", "", "type master; tsig-key \"k\";", "allow-transfer { none; };\n", false },
+        { "allow-transfer { !{ localhost; }; localnets; };", "", "type master; tsig-key \"k\";", "allow-transfer { !10.1.1.1/32; 10.1.1.1/16; key \"k\"; };\n", true },
+        { "allow-transfer { 10.0.0.0/8; };", "", "type master; tsig-key \"k\"; transfer-acl-match any;", "allow-transfer { 10.0.0.0/8; key \"k\"; };\ntransfer-acl-match any;\n", true },
+        { "", "", "type master; tsig-key \"k\";", "allow-transfer { key \"k\"; };\n", true },
+        { "allow-transfer { any; };", "", "type master; allow-transfer { };", "allow-transfer { none; };\n", true },
+        { "allow-transfer { any; };", "", "type master; allow-transfer { !key \"k\"; };", "allow-transfer { none; };\n", true },
+        { "allow-transfer { any; };", "", "type master; allow-transfer { !{ any; }; };", "allow-transfer { none; };\n", true },
+        { "", "", "type master; allow-transfer { }; tsig-key \"k\";", "allow-transfer { none; };\n", true },
+        /* `none` ends the list; it is not written in front of the keys, where it would end the list of the secondary */
+        { "", "", "type master; allow-transfer { none; key \"k\"; 10.0.0.0/8; };", "allow-transfer { none; };\n", true },
+        { "", "", "type master; allow-transfer { key \"k\"; none; 10.0.0.0/8; };", "allow-transfer { key \"k\"; };\ntransfer-acl-match any;\n", true },
+        { "", "", "type master; allow-transfer { 10.0.0.0/8; none; }; tsig-key \"k\";", "allow-transfer { 10.0.0.0/8; key \"k\"; };\n", true },
+        { "allow-transfer { none; 10.0.0.0/8; };", "", "type master; tsig-key \"k\";", "allow-transfer { none; };\n", true },
+        { "", "allow-transfer { { none; key \"j\"; }; 10.0.0.0/8; none; key \"j\"; };", "type master; tsig-key \"k\"; transfer-acl-match any;", "allow-transfer { 10.0.0.0/8; key \"k\"; };\ntransfer-acl-match any;\n", true },
+        /* the port and the transport of the list that decides, wherever it is written */
+        { "", "", "type master; allow-transfer transport tls { key \"k\"; };", "allow-transfer transport tls { key \"k\"; };\n", true },
+        { "allow-transfer port 853 transport tls { key \"j\"; };", "", "type master; tsig-key \"k\";", "allow-transfer port 853 transport tls { key \"j\"; key \"k\"; };\n", true },
+        { "allow-transfer { any; };", "allow-transfer transport tcp { 10.0.0.0/8; };", "type master; tsig-key \"k\";", "allow-transfer transport tcp { 10.0.0.0/8; key \"k\"; };\n", true },
+        { "allow-transfer transport tls { any; key \"k\"; };", "", "type master; allow-transfer { };", "allow-transfer { none; };\n", true },
+        { "", "", "type master; allow-transfer { 10.0.0.0/8; key \"k\"; };", "allow-transfer { 10.0.0.0/8; key \"k\"; };\ntransfer-acl-match any;\n", true },
+        { "", "", "type master; allow-transfer { 10.0.0.0/8; key \"k\"; }; transfer-acl-match all;", "allow-transfer { 10.0.0.0/8; key \"k\"; };\ntransfer-acl-match all;\n", true },
+        { "", "", "type master; allow-transfer { !10.1.1.1; 10.0.0.0/8; key \"k\"; };", "allow-transfer { !10.1.1.1; 10.0.0.0/8; key \"k\"; };\n", false },
+    };
+    for (size_t i = 0; i < sizeof(fz) / sizeof(fz[0]); i++) {
+        snprintf(conf, sizeof(conf), "%soptions { %s };\nview \"w\" { match-clients { any; }; %s zone \"z.test\" { file \"z\"; %s }; };", DECIDE_KEYS, fz[i].options, fz[i].view, fz[i].zone);
+        if (!parse_ok(conf, &p)) continue;
+        for (int k = 0; k < 3; k++) {
+            int strict = decide_compare(&p, first_zone(&p), "w", DECIDE_KEYS, own[k], text, sizeof(text), &open_n);
+            CHECK_MSG(strict >= 0 && open_n == 0 && (strict == 0) == fz[i].same, "%s: %d only at the primary, %d only at the secondary: %s", conf, strict, open_n, text);
+            CHECK_MSG(strncmp(text, fz[i].sent, strlen(fz[i].sent)) == 0, "%s: sent %s", conf, text);
+        }
+        free_server_config_fields(&p);
+    }
+    aml_set_interfaces(NULL, 0);
+    /* nothing is written in the zone: nothing is said */
+    if (parse_ok("options { allow-transfer { 10.0.0.0/8; }; }; " ZONE_MIN, &p)) {
+        CHECK(decide_compare(&p, first_zone(&p), NULL, DECIDE_KEYS, NULL, text, sizeof(text), &open_n) == -1 && !strstr(text, "transfer"));
+        free_server_config_fields(&p);
+    }
+    /* a zone shared with a view that has a list of its own there (in-view-settings view), and with one that has none */
+    snprintf(conf, sizeof(conf), "%sview \"v1\" { match-clients { 10.0.0.0/8; }; zone \"z.test\" { type master; file \"z\"; allow-transfer { any; }; }; };\n"
+             "view \"v2\" { match-clients { any; }; in-view-settings view; zone \"z.test\" { in-view \"v1\"; allow-transfer transport tcp { 192.0.2.0/24; key \"j\"; }; }; };\n"
+             "view \"v3\" { match-clients { any; }; zone \"z.test\" { in-view \"v1\"; }; };", DECIDE_KEYS);
+    if (parse_ok(conf, &p)) {
+        CHECK(decide_compare(&p, first_zone(&p), "v1", DECIDE_KEYS, NULL, text, sizeof(text), &open_n) == 0 && open_n == 0 && strstr(text, "allow-transfer { any; };\n"));
+        CHECK(decide_compare(&p, first_zone(&p), "v2", DECIDE_KEYS, NULL, text, sizeof(text), &open_n) == 0 && open_n == 0 && strstr(text, "allow-transfer transport tcp { 192.0.2.0/24; key \"j\"; };\ntransfer-acl-match any;\n"));
+        CHECK(decide_compare(&p, first_zone(&p), "v3", DECIDE_KEYS, NULL, text, sizeof(text), &open_n) == 0 && open_n == 0 && strstr(text, "allow-transfer { any; };\n"));
+        /* a text that does not fit: the list is not left out without a word */
+        CHECK(zone_settings_render_in_view(&p, first_zone(&p), "v2", false, text, 30) == (size_t)-1 && strcmp(text, "allow-transfer { none; };\n") == 0);
+        CHECK(zone_settings_render(&p, first_zone(&p), false, text, 20) == (size_t)-1 && text[0] == '\0');
+        free_server_config_fields(&p);
+    }
+
+    /* lists, ceilings and options by chance; a key that the primary or the secondary does not have */
+    static const char *const el[] = { "10.0.0.0/8;", "10.1.0.0/16;", "!10.1.0.0/16;", "!10.1.1.1;", "192.0.2.0/24;", "any;", "none;", "key \"k\";", "key \"j\";",   /* (a ceiling takes these) */
+                                      "!key \"k\";", "{ 10.1.0.0/16; key \"j\"; };", "!{ 10.1.0.0/16; };", "{ !10.1.1.1; 10.0.0.0/8; };", "nn;", "!nn;", "2001:db8::/32;", "none;", "!none;", "{ none; key \"k\"; };", "{ key \"j\"; !any; 10.0.0.0/8; };", "!{ none; };" };
+    /* (the listeners are there for transport tls: an address in such a list needs one that asks for a certificate) */
+    static const char *const front[] = { "", "", "", "transport tcp", "transport tls", "port 853 transport tls", "port 53" };
+#define DECIDE_LISTEN "listen-on { any; }; listen-on tls t { any; }; "
+#define DECIDE_TLS "tls t { cert-file \"c\"; key-file \"k\"; ca-file \"ca\"; };\n"
+    static const char *const match[] = { "", "transfer-acl-match any;", "transfer-acl-match all;" };
+    uint32_t seed = 20261226;
+    int compared = 0, same = 0, only_primary = 0, only_secondary = 0;
+    for (int it = 0; it < 4000; it++) {
+        char l[400] = "", c[400] = "", st[600];
+        for (uint32_t i = 0, n = decide_rnd(&seed, 5); i < n; i++) strcat(l, el[decide_rnd(&seed, sizeof(el) / sizeof(el[0]))]);
+        const char *const fr = front[decide_rnd(&seed, sizeof(front) / sizeof(front[0]))];
+        for (uint32_t i = 0, n = 1 + decide_rnd(&seed, 3); i < n; i++) strcat(c, el[decide_rnd(&seed, 9)]);
+        const char *m = match[decide_rnd(&seed, 3)], *skeys = decide_rnd(&seed, 8) ? DECIDE_KEYS : DECIDE_KEY_K;
+        const uint32_t where = decide_rnd(&seed, 6);        /* 0-2: a database zone; else the list is the zone's, the view's or that of options */
+        const bool tk = decide_rnd(&seed, 2), slave = decide_rnd(&seed, 2);
+        const char *const fetch = own[decide_rnd(&seed, 3)];
+        snprintf(st, sizeof(st), "allow-transfer %s { %s };", fr, l);
+        if (where < 3)
+            snprintf(conf, sizeof(conf), "%s" DECIDE_TLS "options { " DECIDE_LISTEN "database { driver sqlite3; database-file \"/nonexistent\"; acl-ceiling { %s }; %s }; };", decide_rnd(&seed, 6) ? DECIDE_KEYS : DECIDE_KEY_K, c,
+                     decide_rnd(&seed, 2) ? "acl-ceiling-match all;" : "");
+        else
+            snprintf(conf, sizeof(conf), "%s" DECIDE_TLS "acl nn { 192.0.2.0/24; key \"k\"; };\noptions { " DECIDE_LISTEN "%s };\nview \"w\" { match-clients { any; }; %s zone \"z.test\" { type %s file \"z\"; %s %s %s }; };", DECIDE_KEYS,
+                     where == 5 ? st : "", where == 4 ? st : "", slave ? "slave; masters { 192.0.2.1; };" : "master;", where == 3 ? st : "", m, tk ? "tsig-key \"k\";" : "");
+        if (parse_quiet(conf, &p) != 0) continue;
+        zone_config_t *z = NULL;
+        if (where < 3) {
+            char err[200];
+            snprintf(st, sizeof(st), "allow-transfer %s { %s }; %s", fr, l, m);
+            zone_ext_shared_t *sh = db_parse_quiet(st, err, sizeof(err));
+            if (sh && (z = calloc(1, sizeof(*z))) != NULL) {
+                z->domain = strdup("z.test.");
+                z->type = strdup("master");
+                z->ext = &sh->ext;
+                z->ext_shared = true;
+            }
+        }
+        const zone_config_t *zp = where < 3 ? z : first_zone(&p);
+        int strict = zp ? decide_compare(&p, zp, where < 3 ? NULL : "w", skeys, fetch, text, sizeof(text), &open_n) : -1;
+        if (strict >= 0) {
+            compared++;
+            if (open_n) {
+                only_secondary++;
+                printf("  [FAIL] a client the primary refuses: %s zone { %s } sent %s\n", conf, st, text);
+            } else if (strict) {
+                only_primary++;
+            } else {
+                same++;
+            }
+        }
+        free_zone_config(z);
+        free_server_config_fields(&p);
+    }
+    printf("  -> %d zones by chance: %d decide alike, %d refuse somebody at the secondary, %d let somebody in\n", compared, same, only_primary, only_secondary);
+    CHECK(only_secondary == 0);
+    CHECK(compared > 1500 && same > compared * 7 / 10);
+}
+
+
 int main(void) {
     printf("=== Starting Config Directive Tests ===\n");
     test_bind_920_options();
@@ -6536,6 +6754,7 @@ int main(void) {
     test_low_l1();
     test_low_l1_ceiling();
     test_low_l1_config_body();
+    test_secondary_decides_as_primary();
 
     printf("[*] %d checks, %d failed\n", g_checks, g_failed);
     if (g_failed) {

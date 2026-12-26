@@ -1573,7 +1573,7 @@ An element is an IPv4/IPv6 address, a prefix, `any`, `none`, `localhost`, `local
 | `allow-update { !192.0.2.9; 192.0.2.0/24; key "k"; };` | the address list matched **or** the request was signed with a listed key (`!` entries only ever removed addresses) | first match: a request from 192.0.2.9 is refused even when it is signed with k -- stricter | `update-acl-match any;` |
 | addresses only, or keys only | unchanged | unchanged | |
 
-`karicheck conf` warns about the first and the second row for every zone that writes its own list (see karicheck(8)), so a configuration that has become more permissive is found before it is loaded. Writing `transfer-acl-match any|all;` / `update-acl-match any|all;` keeps the meaning of the earlier releases exactly (`any`/`all` as described in the zone table): the list is then split into its address entries (evaluated in order, as above) and its key entries, and combined as the option says; the options cannot be used with a negated key (`!key "k"`), which is a configuration error there. The lists of **database zones** are not affected: the settings the database loader writes (see "Settings of database zones") are evaluated as before, with `transfer-acl-match any` / `update-acl-match all` written by the loader, `acl-ceiling` as the bound, and no `acl` names, `localhost`, `localnets` or nesting in them; the same holds for the settings a secondary receives from its primary (they replace what `options` or the view say, but not a statement written in the secondary's own `zone { }`; the settings a primary sends contain only the zone's own `allow-transfer`, not the one of its view or of `options`).
+`karicheck conf` warns about the first and the second row for every zone that writes its own list (see karicheck(8)), so a configuration that has become more permissive is found before it is loaded. Writing `transfer-acl-match any|all;` / `update-acl-match any|all;` keeps the meaning of the earlier releases exactly (`any`/`all` as described in the zone table): the list is then split into its address entries (evaluated in order, as above) and its key entries, and combined as the option says; the options cannot be used with a negated key (`!key "k"`), which is a configuration error there. The lists of **database zones** are not affected: the settings the database loader writes (see "Settings of database zones") are evaluated as before, with `transfer-acl-match any` / `update-acl-match all` written by the loader, `acl-ceiling` as the bound, and no `acl` names, `localhost`, `localnets` or nesting in them; the same holds for the settings a secondary receives from its primary (they replace what `options` or the view say, but not a statement written in the secondary's own `zone { }`; the list of the view or of `options` is sent only for a zone with a `tsig-key`).
 
 **`localhost` and `localnets`** (BIND 9.20 ARM, `acl`): `localhost` matches the IPv4 and IPv6 addresses of all network interfaces of the host, `localnets` any host on an IPv4 or IPv6 network for which the host has an interface (the address and netmask of the interface; for IPv6 the prefix length the system reports). The Backend runs in capability mode and cannot ask the kernel for its interfaces, so the server takes **one snapshot of the interfaces at start-up** (`getifaddrs(3)`, before the privileges are dropped) and evaluates the two names against it. **A reload does not take a new snapshot, and BIND's periodic re-scan (`interface-interval`) does not exist: an address added or removed after start-up is noticed after a restart.** Interfaces that are down are not part of the snapshot. In the flat lists that `match-clients`, `ecs-trusted-resolvers` and the settings sent to secondaries use, `localhost`/`localnets` stand for the addresses/networks of the same snapshot.
 
@@ -1837,18 +1837,48 @@ with the value the primary applies (the zone's own, else `options`'):
 
 | Statement | Sent when |
 |---|---|
-| `allow-transfer { <addresses> key "<name>"; ... };` and `transfer-acl-match` | the zone has an `allow-transfer`: the addresses (with their `!`), the key *names*, `port` and `transport` |
+| `allow-transfer { <addresses> key "<name>"; ... };` and `transfer-acl-match` | the zone has an `allow-transfer` or a `tsig-key`: the addresses (with their `!`), the key *names*, `port` and `transport` |
 | `ecs-trusted-resolvers { ... };` | the zone or `options` has the list and the zone's own data has none |
 | `additional-from-auth`, `zone-udp-bufsize` | the zone or `options` sets them |
 
-Only the zone's own `allow-transfer` is sent: the one of its view or of `options` is not (the secondary has its own). A zone's list that has a negated key (`!key "k"`) is sent as `allow-transfer { none; };`, because the flat form cannot say it. A secondary of 0.7.x does not know `port` and `transport`: it drops the whole text of a zone that has them (with a warning) and keeps its own settings. Never sent: `acl-ceiling`, TSIG secrets (only key names), `masters`, `also-notify`, `allow-update`, `allow-query` or any other server-level policy.
-The ACLs of a *database* zone are cut at the primary's `acl-ceiling` before they are sent: an address or prefix that is not
-entirely inside the ceiling and a key that the ceiling does not name are left out, and a database zone's ACL without a configured
-ceiling is sent as `none` (the secondary must never get a wider list than the primary applies). A text longer than 32,768 octets is
-not sent (logged). The same record is sent in an IXFR (right after the opening SOA) and in an AXFR, and a secondary that serves
-the zone to others sends the settings in force on it. The tag definitions of the configuration (`location-tags` / `ecs-tags` of the
-zone, else `options`) that the records of the zone use are sent as tag definitions (65403 / 65404) when the zone data defines no
-tags of its own; the secondary then resolves tags as the primary does and needs no `location-tags` of its own for the zone.
+**A secondary never lets a client transfer the zone that its primary refuses**, as long as it uses the received list:
+
+- The zone's `tsig-key` is a condition of the list and is sent with it (its name). A list of the view or of `options` alone is not sent (the
+  secondary has its own); it is sent when the zone has a `tsig-key`, which counts together with that list. A zone's empty list (`allow-transfer { };`), and a
+  database zone without one, are sent as `none`.
+- The received list decides alone, as at the primary. The secondary's own `tsig-key` is the key it fetches the zone with (and signs NOTIFY with); it is a condition
+  only of a list that is written at the secondary.
+- A list that lets a client in by an address **or** by a key goes with `transfer-acl-match any;`; one with a negated address among them is sent without it, and the
+  secondary then asks for both.
+- For a zone that is shared with a view and has an `allow-transfer` of its own there (`in-view-settings view`), the list of the view that the transfer
+  came through is sent.
+- `port` and `transport` go with the list that decides. A secondary of 0.7.x does not know `port` and `transport`: it drops the whole text of a zone that has them (with a warning) and keeps its own settings.
+- What the text cannot say is sent as `allow-transfer { none; };`: a list with a negated key (`!key "k"`), for example. Then write an `allow-transfer` in the
+  secondary's own `zone {}`; it wins.
+- `transfer-acl-match any;` in the secondary's own `zone {}` wins over the received value too: without an `allow-transfer` beside it, it applies to the received list.
+
+Never sent: `acl-ceiling`, TSIG secrets (only key names), `masters`, `also-notify`, `allow-update`, `allow-query` or any other server-level policy.
+The `allow-transfer` of a *database* zone is sent together with the primary's `acl-ceiling`, as one list that lets in nobody whom the two together
+refuse: an address or prefix that is not entirely inside the ceiling and a key that the ceiling does not name are left out, unless the client
+has to pass the other kind of entry as well; where the ceiling asks for an address or a key that the zone does not, the entries of the ceiling are in the list, with
+`transfer-acl-match all;`. Without a configured ceiling, or with a key that is not defined at the primary, it is `none`. The `ecs-trusted-resolvers` are cut at the
+ceiling. Of a text longer than 32,768 octets only `allow-transfer { none; };` is sent (logged). The same record is sent in an IXFR (right after the opening SOA) and in an AXFR, and a secondary that serves
+the zone to others sends the settings in force on it.
+
+**The tag definitions of the primary.** When the zone data defines no tags of its own, the primary sends the definitions of its
+configuration (`location-tags` / `ecs-tags` of the zone, else `options`) as tag definitions (65403 / 65404): those of the tags that the
+records of the zone use, and of the definitions before them the ranges that take a client away from them (the first definition that
+covers a client decides). The secondary then shows every client the records that the primary shows it and needs no `location-tags` of its
+own for the zone. The SCOPE of its answers to queries with a client subnet can be shorter than the primary's, since it does not know
+the ranges that make no difference to the zone; every client inside the scope it returns gets the same answer. Four things to know:
+
+- A definition that is changed without a new serial does not reach the secondaries: raise the serial of the zone, or run
+  `karictl retransfer <zone>` at the secondary.
+- An IXFR carries no definitions. The first change after a start of the primary, after a change of the definitions that count for the
+  zone, or with a tag that brings new ones, is therefore sent as the whole zone; the changes after it go by IXFR again.
+- A record with a tag that the primary's configuration does not define is shown to nobody, at the secondary either, as long as the
+  primary has definitions of that kind (`location-tags` or `ecs-tags`). When it has none at all, the secondary uses its own, if it has any.
+- A secondary takes at most 4,096 definitions and 65,536 ranges with a zone; a transfer with more fails (logged).
 
 **On the secondary.** The text is parsed with the restricted parser (`file`, `type`, `include`, unknown statements are errors; a
 text that does not parse is dropped with a warning), and merged with the zone as the secondary has it:
@@ -2227,7 +2257,8 @@ The default format is the master file format of RFC 1035 §5 as BIND reads it.
 - **Case of names**: owner names and the domain names inside RDATA are answered and transferred with the letters as
   written (RFC 4343 §4.1), for every type, from a zone file and from a database alike. The only exception is name
   compression (types NS, CNAME, PTR, MX, SOA, MINFO and the owner): a name that is compressed against an earlier name of the
-  same message that differs only in case shows the case of the earlier one, as RFC 4343 §4.1 allows. The lower-case form
+  same message that differs only in case shows the case of the earlier one, as RFC 4343 §4.1 allows. A zone transfer (AXFR, IXFR) is
+  different: every name in it has the letters of the zone (RFC 5936 §3.4). The lower-case form
   of RFC 4034 §6.2 is used only where DNSSEC needs the canonical form (ZONEMD digests, UPDATE and IXFR comparisons,
   `karicheck`).
 - **Classes**: `IN` (the default when the class is omitted), `CH`, `HS` and `CLASSnn` are kept with the record. The

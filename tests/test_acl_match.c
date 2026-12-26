@@ -559,7 +559,7 @@ static void test_none_ends_the_list(void) {
                 CHECK(file || sh);
                 const bool k[2] = { zone_transfer_acl_allows_in_view(&cfg, z, NULL, "198.51.100.1", "k1", &tcp), zone_update_acl_allows_in_view(&cfg, z, NULL, "198.51.100.1", "k1") };
                 const bool a[2] = { zone_transfer_acl_allows_in_view(&cfg, z, NULL, "192.0.2.1", NULL, &tcp), zone_update_acl_allows_in_view(&cfg, z, NULL, "192.0.2.1", NULL) };
-                for (int u = 0; u < 2 && !(file && m == 2); u++) {        /* (a zone of the file with `all` asks for both kinds as soon as both are written, wherever: it lets nobody in here) */
+                for (int u = 0; u < 2 && !(file && m == 2 && strstr(c[i].l, "}; key")); u++) {        /* (a zone of the file with `all` asks for both kinds; a nested list with nothing but `none` is one of addresses) */
                     g_checks++;
                     if (k[u] == c[i].key && a[u] == c[i].addr) continue;
                     g_failed++;
