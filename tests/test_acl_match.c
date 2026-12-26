@@ -904,6 +904,48 @@ static void test_refused_key_is_not_listed(void) {
     CHECK(!aml_key_listed(NULL, "k1") && !aml_lists_key(NULL));
 }
 
+/* "This address and this key" as BIND writes it, both ways round, nested and by name: the key is asked for, though one of them has it in a negated element only.  So it is right beside another tsig-key of the zone, it is a proof over
+ * TLS, and karicheck and the configuration take the list for one with a key */
+static void test_address_and_key(void) {
+    printf("[TEST] address and key in one list, beside a tsig-key and over TLS\n");
+    static const struct { const char *l; bool in, in_k1, k1, unsigned_too; } c[] = {      /* from IN unsigned / signed with k1 in a plain list; is k1 a key of the list; does it let IN in unsigned */
+        { "!{ !key k1; any; }; 192.0.2.0/24;", false, true, true, false }, { "!{ !192.0.2.0/24; any; }; key k1;", false, true, true, false }, { "{ !{ !key k1; any; }; 192.0.2.0/24; };", false, true, true, false },
+        { "both;", false, true, true, false }, { "!notk1; 192.0.2.0/24;", false, true, true, false }, { "!{ !{ key k1; }; any; }; { 192.0.2.7; };", false, true, true, false },
+        { "192.0.2.7; !key k1; key k1;", true, true, false, true }, { "!key k1; 192.0.2.0/24;", true, false, false, true }, { "!{ !key k1; }; 192.0.2.0/24;", true, true, false, true }, { "!{ key k1; any; }; 192.0.2.0/24;", false, false, false, false },
+    };
+    for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        char txt[4096], where[200];
+        server_config_t cfg;
+        /* in options and in a view: the list of a zone cannot name an acl with a negated key */
+        snprintf(txt, sizeof(txt), KEYS "acl both { !{ !key k1; any; }; 192.0.2.0/24; }; acl notk1 { !key k1; any; }; tls t { cert-file \"c\"; key-file \"k\"; ca-file \"ca\"; }; options { listen-on { any; }; listen-on tls t { any; }; allow-transfer { %s }; };"
+                 "view \"v1\" { match-clients { none; }; zone \"p.test\" { type master; file \"z\"; }; zone \"k.test\" { type master; file \"z\"; tsig-key k2; }; };"
+                 "view \"v2\" { match-clients { none; }; in-view-settings view; allow-transfer transport tls { %s }; zone \"t.test\" { type master; file \"z\"; }; zone \"k.test\" { in-view \"v1\"; allow-transfer { %s }; }; };", c[i].l, c[i].l, c[i].l);
+        const bool parsed = parse_cfg(txt, &cfg);
+        CHECK(parsed);
+        if (!parsed) continue;
+        const zone_config_t *const p = config_find_zone_any_view(&cfg, "p.test"), *const k = config_find_zone_any_view(&cfg, "k.test"), *const t = config_find_zone_any_view(&cfg, "t.test");
+        const bool got[] = {
+            zone_transfer_acl_allows_in_view(&cfg, p, "v1", IN, NULL, &k_via[T53]) == c[i].in, zone_transfer_acl_allows_in_view(&cfg, p, "v1", IN, "k1", &k_via[T53]) == c[i].in_k1,
+            !zone_transfer_acl_allows_in_view(&cfg, p, "v1", OUT, "k1", &k_via[T53]),
+            /* the zone has another tsig-key: its own list there and the list of an in-view zone */
+            !zone_transfer_acl_allows_in_view(&cfg, k, "v1", IN, NULL, &k_via[T53]), zone_transfer_acl_allows_in_view(&cfg, k, "v1", IN, "k1", &k_via[T53]) == c[i].k1,
+            !zone_transfer_acl_allows_in_view(&cfg, k, "v2", IN, NULL, &k_via[T53]), zone_transfer_acl_allows_in_view(&cfg, k, "v2", IN, "k1", &k_via[T53]) == c[i].k1,
+            /* over TLS */
+            !zone_transfer_acl_allows_in_view(&cfg, t, "v2", IN, NULL, &k_via[S853]), zone_transfer_acl_allows_in_view(&cfg, t, "v2", IN, "k1", &k_via[S853]) == c[i].k1,
+            zone_transfer_acl_allows_in_view(&cfg, t, "v2", IN, NULL, &k_via[S853C]) == c[i].in, !zone_transfer_acl_allows_in_view(&cfg, t, "v2", OUT, "k1", &k_via[S853]),
+            aml_takes_key(cfg.acl.transfer, "k1") == c[i].k1, aml_lists_key(cfg.acl.transfer) == c[i].k1, aml_admits_unsigned(cfg.acl.transfer) == c[i].unsigned_too, !aml_takes_key(cfg.acl.transfer, "k2"),
+            config_tsig_key_used(&cfg, "k1", where, sizeof(where)),
+        };
+        for (size_t g = 0; g < sizeof(got) / sizeof(got[0]); g++) {
+            g_checks++;
+            if (got[g]) continue;
+            g_failed++;
+            printf("  [FAIL] { %s }: check %zu\n", c[i].l, g);
+        }
+        free_server_config_fields(&cfg);
+    }
+}
+
 /* in-view-settings view, a list of the stub's own: over a database zone it decides alone.  Over a zone of the file the zone's tsig-key is no way in by itself, but what a request that comes by an address of the list has to be signed
  * with, as in 0.7 (or a key of the list).  A stub without a list leaves the zone's list and key as they are */
 static void test_stub_list(void) {
@@ -1155,6 +1197,7 @@ int main(void) {
     test_no_address_text();
     test_transfer_port_transport();
     test_refused_key_is_not_listed();
+    test_address_and_key();
     test_stub_list();
     test_client_cert();
     test_transfer_front_errors();

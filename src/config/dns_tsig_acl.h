@@ -79,7 +79,11 @@ bool aml_allows_addr(const aml_t *l, const aml_subject_t *s);
 bool aml_allows_ip(const aml_t *l, const char *ip, const char *key);
 /* does the list take this TSIG key?  The first element about it decides, as in aml_match(); the addresses are not asked */
 bool aml_key_listed(const aml_t *l, const char *key_name);
-/* does it take any TSIG key? */
+/* the same for a request from s->addr, and also when the list lets this address in signed with s->key and not without: { !{ !key k; any; }; 192.0.2.0/24; }, address and key, names k in a negated element only */
+bool aml_key_asked(const aml_t *l, const aml_subject_t *s);
+/* is there an address for which that is so?  (Not for a query, as aml_admits_unsigned()) */
+bool aml_takes_key(const aml_t *l, const char *key_name);
+/* ... for any TSIG key of the list? */
 bool aml_lists_key(const aml_t *l);
 /* does it let some address in without a key?  (Not for a query: it tries the ends of every network of the list) */
 bool aml_admits_unsigned(const aml_t *l);

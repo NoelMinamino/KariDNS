@@ -117,7 +117,7 @@ Differences from 0.7.2.
 - An address match list without an element (`{ }`, or an `acl` that is empty) matches nobody, as in BIND 9.20, also in `match-clients`, in `allow-transfer` beside a `tsig-key` and in the `ecs-trusted-resolvers` of a zone (0.7.x: as if the statement were not there).
 - `none` in an address match list is `!any`, as in BIND 9.20: what comes behind it does not count, and `!none` is `any` (0.7.x: `none` was passed over, and `{ none; any; }` let everybody in).
 - **Behaviour change:** beside the `allow-transfer` of an in-view zone (`in-view-settings view`) the `tsig-key` of the zone is no way in by itself; over a database zone that list decides alone, as the manual says (docs/UPGRADING.md).
-- Beside a `tsig-key` or with `transfer-acl-match` / `update-acl-match`, a key that the list refuses first (`!key "k"`, also in a nested list) is not one of its keys (0.7.x: it could be).
+- Beside a `tsig-key` or with `transfer-acl-match` / `update-acl-match`, a key that the list refuses (`!key "k"` in front of it, also in a nested list) is not one of its keys (0.7.x: it could be). Address and key as BIND writes it, `{ !{ !key "k"; any; }; 192.0.2.0/24; }`, works as before.
 - The `ecs-trusted-resolvers` that a secondary of 0.5 gets with a database zone are cut at `acl-ceiling`, as those for newer ones.
 - The settings that a secondary gets with a database zone take the entries of `acl-ceiling` in their order: a `!` or `none` behind an entry that covers the whole prefix does not count (0.7.x: the prefix was left out).
 - Whether the ECS option of a query counts is decided by the zone that answers, also behind a CNAME or DNAME from another zone (0.7.x: by the first zone).

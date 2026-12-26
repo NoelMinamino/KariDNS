@@ -6534,6 +6534,9 @@ static int decide_compare(const server_config_t *p, const zone_config_t *zp, con
  * One list, *p behind its brace: > 0 the first element that matches is not negated, < 0 it is, 0 none.  what: REF_ALL, REF_ADDR (no key matches), REF_KEY (neither an address nor `any` does) or REF_LIVE (> 0: there is a key that is not behind `none`, negated or not) */
 enum { REF_ALL, REF_ADDR, REF_KEY, REF_LIVE };
 #define REF_NN "192.0.2.0/24; key \"k\"; }"
+#define REF_KK "!{ !key \"k\"; any; }; 10.0.0.0/8; }"          /* an address of 10.0.0.0/8 and the key k */
+#define REF_NK "!key \"k\"; any; }"
+#define REF_ACLS "acl nn { " REF_NN ";\nacl kk { " REF_KK ";\nacl nk { " REF_NK ";\n"
 static int ref_match(const char **p, const char *ip, const char *key, int what) {
     int r = 0;
     for (;;) {
@@ -6551,8 +6554,8 @@ static int ref_match(const char **p, const char *ip, const char *key, int what) 
             size_t n = strcspn(*p, ";");
             snprintf(w, sizeof(w), "%.*s", (int)n, *p);
             *p += n;
-            if (strcmp(w, "nn") == 0) {
-                const char *nn = REF_NN;
+            if (strcmp(w, "nn") == 0 || strcmp(w, "kk") == 0 || strcmp(w, "nk") == 0) {
+                const char *nn = strcmp(w, "nn") == 0 ? REF_NN : w[0] == 'k' ? REF_KK : REF_NK;
                 m = ref_match(&nn, ip, key, what) > 0;
                 if (what == REF_LIVE) neg = false;
             } else if (sscanf(w, "key \"%7[^\"]\"", kn) == 1) {
@@ -6570,19 +6573,19 @@ static int ref_match(const char **p, const char *ip, const char *key, int what) 
     }
 }
 
-static bool ref_addrs(const char *list) { return !list[strspn(list, " ")] || strpbrk(list, "0123456789") || strstr(list, "any") || strstr(list, "none") || strstr(list, "nn"); }
+static bool ref_addrs(const char *list) { return !list[strspn(list, " ")] || strpbrk(list, "0123456789") || strstr(list, "any") || strstr(list, "none") || strstr(list, "nn") || strstr(list, "kk") || strstr(list, "nk"); }
 
 /* list: of the statement in force, front: what stands before it, match: transfer-acl-match any (1), all (2); zk: the tsig-key of the zone where it counts */
 static bool ref_allows(const char *list, const char *front, int match, const char *zk, const char *ip, const char *key, const xfr_via_t *via) {
-    const char *p1 = list, *p2 = list, *p3 = list;
+    const char *p1 = list, *p2 = list, *p3 = list, *p5 = list;
     const int m = ref_match(&p1, ip, key, REF_ALL), a = ref_match(&p2, ip, key, REF_ADDR);
-    const bool zs = zk && key && strcmp(zk, key) == 0, k = zs || (key && ref_match(&p3, ip, key, REF_KEY) > 0);
+    const bool zs = zk && key && strcmp(zk, key) == 0, k = zs || (key && (ref_match(&p3, ip, key, REF_KEY) > 0 || (m > 0 && ref_match(&p5, ip, NULL, REF_ALL) <= 0)));      /* a key of the list, or one that the list asks this address for */
     const bool addrs = ref_addrs(list);
     if ((strstr(front, "port 53") && via->port != 53) || (strstr(front, "port 853") && via->port != 853)) return false;
     if (strstr(front, "tcp") && via->transport != XFR_OVER_TCP) return false;
     if (strstr(front, "tls") && (via->transport != XFR_OVER_TLS || !(via->client_cert || k))) return false;
     /* `any` does not split a list with a negated key into addresses and keys */
-    if (match == 0 || (match == 1 && (strstr(list, "!key") || strstr(list, "!{ key") || strstr(list, "!nn")))) return zk && addrs ? m > 0 && k : m > 0 || zs;
+    if (match == 0 || (match == 1 && (strstr(list, "!key") || strstr(list, "!{ key") || strstr(list, "!nn") || strstr(list, "kk") || strstr(list, "nk")))) return zk && addrs ? m > 0 && k : m > 0 || zs;
     const char *p4 = list;
     const bool keys = zk || ref_match(&p4, ip, NULL, REF_LIVE) > 0;      /* a kind of entry that is not there is not asked for */
     if (addrs && keys) return match == 1 ? a > 0 || k : a > 0 && k;
@@ -6790,6 +6793,7 @@ static void test_secondary_decides_as_primary(void) {
 
     /* lists, ceilings and options by chance; a key that the primary or the secondary does not have */
     static const char *const el[] = { "10.0.0.0/8;", "10.1.0.0/16;", "!10.1.0.0/16;", "!10.1.1.1;", "192.0.2.0/24;", "any;", "none;", "key \"k\";", "key \"j\";", "!none;",   /* (a ceiling takes these) */
+                                      "!{ !key \"k\"; any; }; 10.0.0.0/8;", "!{ !key \"j\"; any; }; 192.0.2.0/24;", "!{ !10.0.0.0/8; any; }; key \"j\";", "{ !{ !key \"j\"; any; }; 10.0.0.0/8; };", "kk;", "!nk; 10.0.0.0/8;", "!nk;",
                                       "!key \"k\";", "!key \"j\";", "!{ !key \"k\"; };", "!{ key \"j\"; };", "{ !key \"k\"; key \"j\"; };", "!{ !10.1.0.0/16; any; };",
                                       "{ 10.1.0.0/16; key \"j\"; };", "!{ 10.1.0.0/16; };", "{ !10.1.1.1; 10.0.0.0/8; };", "nn;", "!nn;", "2001:db8::/32;", "none;", "{ none; key \"k\"; };", "{ key \"j\"; !any; 10.0.0.0/8; };", "!{ none; };" };
     enum { EL_CEILING = 10 };
@@ -6816,7 +6820,7 @@ static void test_secondary_decides_as_primary(void) {
         snprintf(st2, sizeof(st2), "allow-transfer %s { %s };", fr2, l2);
         const bool own2 = stub && decide_rnd(&seed, 2);     /* the zone behind the stub has a list too */
         if (stub)
-            snprintf(conf, sizeof(conf), "%s" DECIDE_TLS "acl nn { " REF_NN ";\noptions { " DECIDE_LISTEN "%s };\nview \"v\" { match-clients { none; }; %s%s%s%s%s%s };\n"
+            snprintf(conf, sizeof(conf), "%s" DECIDE_TLS REF_ACLS "options { " DECIDE_LISTEN "%s };\nview \"v\" { match-clients { none; }; %s%s%s%s%s%s };\n"
                      "view \"w\" { match-clients { any; }; in-view-settings view; zone \"z.test\" { in-view \"v\"; %s }; };", DECIDE_KEYS,
                      db_zone ? "database { driver sqlite3; database-file \"/nonexistent\"; acl-ceiling { 10.0.0.0/8; key \"k\"; }; };" : "",
                      db_zone ? "" : "zone \"z.test\" { file \"z\"; type ", db_zone ? "" : slave ? "slave; masters { 192.0.2.1; };" : "master;", !db_zone && own2 ? st2 : "", db_zone ? "" : m,
@@ -6825,7 +6829,7 @@ static void test_secondary_decides_as_primary(void) {
             snprintf(conf, sizeof(conf), "%s" DECIDE_TLS "options { " DECIDE_LISTEN "database { driver sqlite3; database-file \"/nonexistent\"; acl-ceiling { %s }; %s }; };", decide_rnd(&seed, 6) ? DECIDE_KEYS : DECIDE_KEY_K, c,
                      decide_rnd(&seed, 2) ? "acl-ceiling-match all;" : "");
         else
-            snprintf(conf, sizeof(conf), "%s" DECIDE_TLS "acl nn { " REF_NN ";\noptions { " DECIDE_LISTEN "%s };\nview \"w\" { match-clients { any; }; %s zone \"z.test\" { type %s file \"z\"; %s %s %s }; };", DECIDE_KEYS,
+            snprintf(conf, sizeof(conf), "%s" DECIDE_TLS REF_ACLS "options { " DECIDE_LISTEN "%s };\nview \"w\" { match-clients { any; }; %s zone \"z.test\" { type %s file \"z\"; %s %s %s }; };", DECIDE_KEYS,
                      where == 5 ? st : "", where == 4 ? st : "", slave ? "slave; masters { 192.0.2.1; };" : "master;", where == 3 ? st : "", m, tk ? "tsig-key \"k\";" : "");
         if (parse_quiet(conf, &p) != 0) continue;
         zone_config_t *z = NULL;

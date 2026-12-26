@@ -256,7 +256,7 @@ bool tsig_key_names_equal(const char *a, const char *b) {
 
 /* config_tsig_key_used(): the places that name a TSIG key.  Each helper returns true at the first one and writes its description. */
 static bool kuse_aml(const aml_t *l, const char *key, char *where, size_t wsz, const char *what, const char *scope) {
-    if (!l || !aml_key_listed(l, key)) return false;
+    if (!l || !aml_takes_key(l, key)) return false;
     snprintf(where, wsz, "%s%s%s", scope, scope[0] ? " " : "", what);
     return true;
 }
@@ -327,7 +327,7 @@ bool config_tsig_key_used(const server_config_t *cfg, const char *key, char *whe
         return true;
     for (const acl_def_t *a = cfg->acls; a; a = a->next) {
         snprintf(scope, sizeof(scope), "acl '%.80s'", a->name ? a->name : "");
-        if (a->aml && aml_key_listed(a->aml, key)) {
+        if (a->aml && aml_takes_key(a->aml, key)) {
             snprintf(where, wsz, "%s", scope);
             return true;
         }
@@ -757,57 +757,65 @@ bool aml_key_listed(const aml_t *l, const char *key_name) {
     return key_name && aml_key_match_depth(l, key_name, 0) > 0;
 }
 
-/* some key of the part l that the whole list `root` takes */
-static bool aml_lists_key_d(const aml_t *root, const aml_t *l, int depth) {
-    if (!l || depth > AML_MAX_DEPTH) return false;
-    for (int i = 0; i < l->count; i++) {
-        const aml_elem_t *e = &l->elems[i];
-        if (e->neg) continue;
-        if (e->kind == AML_E_KEY && aml_key_listed(root, e->text)) return true;
-        if (e->kind == AML_E_LIST && aml_lists_key_d(root, e->u.list, depth + 1)) return true;
-    }
-    return false;
+bool aml_key_asked(const aml_t *l, const aml_subject_t *s) {
+    aml_subject_t u = *s;
+    if (!s->key) return false;
+    if (aml_key_listed(l, s->key)) return true;
+    u.key = NULL;
+    return aml_allows(l, s) && !aml_allows(l, &u);
 }
 
-bool aml_lists_key(const aml_t *l) { return aml_lists_key_d(l, l, 0); }
-
-/* Does the list let some address in without a key?  The list is evaluated with the addresses at which its answer can change: the lowest of each
+/* key NULL: does the list let some address in without a key?  Else: is there an address that it lets in with this key alone (aml_key_asked())?  The list is evaluated with the addresses at which its answer can change: the lowest of each
  * family, and for every network in it (and for localhost / localnets those of the interfaces) the first address and the one behind the last.  Between
  * two of these the same elements match, so no other address needs a look.  root is the whole list, l the part whose networks are tried. */
-static bool aml_net_admits(const aml_t *root, int family, const uint8_t *addr, const uint8_t *mask) {
+static bool aml_net_admits(const aml_t *root, const char *key, int family, const uint8_t *addr, const uint8_t *mask) {
     const int len = family == AF_INET ? 4 : 16;
     uint8_t a[16];
-    const aml_subject_t s = { .family = family, .addr = a, .key = NULL };
+    const aml_subject_t s = { .family = family, .addr = a, .key = key };
     for (int i = 0; i < len; i++) a[i] = addr[i] & mask[i];
-    if (aml_allows(root, &s)) return true;
+    if (key ? aml_key_asked(root, &s) : aml_allows(root, &s)) return true;
     int i = len - 1;
     for (int k = 0; k < len; k++) a[k] = addr[k] | (uint8_t)~mask[k];
     while (i >= 0 && ++a[i] == 0) i--;
-    return i >= 0 && aml_allows(root, &s);   /* (i < 0: the network ends with the last address of the family) */
+    return i >= 0 && (key ? aml_key_asked(root, &s) : aml_allows(root, &s));   /* (i < 0: the network ends with the last address of the family) */
 }
 
-static bool aml_addr_admits(const aml_t *root, const aml_t *l, int depth) {
+static bool aml_addr_admits(const aml_t *root, const char *key, const aml_t *l, int depth) {
     static const uint8_t zero[16];
     if (!l || depth > AML_MAX_DEPTH) return false;
-    if (depth == 0 && (aml_net_admits(root, AF_INET, zero, zero) || aml_net_admits(root, AF_INET6, zero, zero))) return true;
+    if (depth == 0 && (aml_net_admits(root, key, AF_INET, zero, zero) || aml_net_admits(root, key, AF_INET6, zero, zero))) return true;
     for (int i = 0; i < l->count; i++) {
         const aml_elem_t *e = &l->elems[i];
         if (e->kind == AML_E_NET && (e->u.net.family == AF_INET || e->u.net.family == AF_INET6) &&
-            aml_net_admits(root, e->u.net.family, e->u.net.addr, e->u.net.mask)) return true;
-        if (e->kind == AML_E_LIST && aml_addr_admits(root, e->u.list, depth + 1)) return true;
+            aml_net_admits(root, key, e->u.net.family, e->u.net.addr, e->u.net.mask)) return true;
+        if (e->kind == AML_E_LIST && aml_addr_admits(root, key, e->u.list, depth + 1)) return true;
         if (e->kind == AML_E_LOCALHOST || e->kind == AML_E_LOCALNETS) {
             uint8_t all[16];
             const aml_iface_t *ifs;
             const size_t n = aml_get_interfaces(&ifs);
             memset(all, 0xff, sizeof(all));
             for (size_t k = 0; k < n; k++)
-                if (aml_net_admits(root, ifs[k].family, ifs[k].addr, e->kind == AML_E_LOCALHOST ? all : ifs[k].mask)) return true;
+                if (aml_net_admits(root, key, ifs[k].family, ifs[k].addr, e->kind == AML_E_LOCALHOST ? all : ifs[k].mask)) return true;
         }
     }
     return false;
 }
 
-bool aml_admits_unsigned(const aml_t *l) { return aml_addr_admits(l, l, 0); }
+bool aml_admits_unsigned(const aml_t *l) { return aml_addr_admits(l, NULL, l, 0); }
+
+bool aml_takes_key(const aml_t *l, const char *key_name) { return aml_addr_admits(l, key_name, l, 0); }
+
+static bool aml_lists_key_d(const aml_t *root, const aml_t *l, int depth) {
+    if (!l || depth > AML_MAX_DEPTH) return false;
+    for (int i = 0; i < l->count; i++) {
+        const aml_elem_t *e = &l->elems[i];
+        if (e->kind == AML_E_KEY && aml_takes_key(root, e->text)) return true;
+        if (e->kind == AML_E_LIST && aml_lists_key_d(root, e->u.list, depth + 1)) return true;
+    }
+    return false;
+}
+
+bool aml_lists_key(const aml_t *l) { return aml_lists_key_d(l, l, 0); }
 
 static aml_t *acl_set_get(const acl_set_t *s, int which) {
     switch (which) {
@@ -982,7 +990,7 @@ static bool transfer_acl_decide(const server_config_t *cfg, const zone_config_t 
     }
     const char *const zk = config_transfer_zone_key(cfg, zcfg, view_name);
     if (!transfer_list_decide(config_transfer_match(cfg, zcfg, view_name), zk, l, &s, key_name, why)) return false;
-    if (xfr_tls_proved(&only, via, aml_key_listed(l, key_name) || (zk && key_name && tsig_key_names_equal(key_name, zk)))) return true;
+    if (xfr_tls_proved(&only, via, aml_key_asked(l, &s) || (zk && key_name && tsig_key_names_equal(key_name, zk)))) return true;
     *why = k_unproved;
     return false;
 }
@@ -1003,8 +1011,9 @@ static bool transfer_list_decide(int mode, const char *zk, const aml_t *l, const
                                                                                                     : "no element of allow-transfer matched";
         if (!zk) return m > 0;
         if (l && l->has_addr) {
-            if (m > 0 && !(zk_signed || aml_key_listed(l, key_name))) *why = "allow-transfer with addresses and the zone's tsig-key: the request is not signed with one of the keys";
-            return m > 0 && (zk_signed || aml_key_listed(l, key_name));
+            const bool signed_right = zk_signed || aml_key_asked(l, &s);
+            if (m > 0 && !signed_right) *why = "allow-transfer with addresses and the zone's tsig-key: the request is not signed with one of the keys";
+            return m > 0 && signed_right;
         }
         if (m <= 0 && zk_signed) *why = "the zone's tsig-key";
         return m > 0 || zk_signed;

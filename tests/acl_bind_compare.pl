@@ -20,6 +20,10 @@ sub gen {
     my @l;
     for (1 .. int(rand 5) + (rand() < 0.08 ? 0 : 1)) {
         my $neg = rand() < 0.35 ? '!' : '';
+        if (rand() < 0.1) {                         # "address and key", both ways round
+            my @e = ([ 'key', any_of('k1', 'k2') ], [ 'net', any_of(@net) ]); @e = reverse @e if rand() < 0.5;
+            push @l, [ '!', 'list', [ [ '!', @{ $e[0] } ], [ '', 'any' ] ] ], [ '', @{ $e[1] } ]; next;
+        }
         my $r = rand;
         if ($r < 0.42) { push @l, [ $neg, 'net', any_of(@net) ] }
         elsif ($r < 0.50) { push @l, [ $neg, 'any' ] }
