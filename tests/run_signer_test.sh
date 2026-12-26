@@ -141,7 +141,9 @@ sg_phase_check
 
 echo "== the signer's reloads"
 if [ $SERVER = 1 ]; then
-    sg_eq "the restricted key reloaded the zones (no 'karictl reload' failure in the log)" "$(grep -c 'karictl reload .* failed' "$SG_LOG")" 0
+    W=$(grep 'karictl reload .* failed' "$SG_LOG")
+    if [ -z "$W" ]; then pass "the restricted key reloaded the zones (no 'karictl reload' failure in the log)"
+    else fail "the restricted key did not reload every zone" "$W"; echo "         the server's log about reloads, and its end:"; { grep -i reload "$T/server.log" | tail -n 25; echo ...; tail -n 25 "$T/server.log"; } | cut -c1-300 | sed 's/^/         | /'; fi
     OUT=$(./karictl -c "$T/signer-karictl.conf" stop 2>&1); RC=$?
     if [ $RC -ne 0 ] && printf '%s' "$OUT" | grep -q 'command not allowed for key "signer"'; then pass "the signer's control key may reload a zone and nothing else (stop is refused)"; else fail "the signer's key: rc $RC '$OUT'"; fi
 else

@@ -32,6 +32,7 @@
 #define FLUSH_US CTL_SEC
 #define CHECK_US CTL_SEC                         /* the sockets are looked at this often */
 #define FLOOD_US (60 * CTL_SEC)                  /* between two messages about a flood */
+#define KCW_LAST_US CTL_SEC                      /* what the peers are told when the connection to the Backend has ended still goes out */
 
 void ctrl_log(int prio, const char *fmt, ...) {
     char b[600];
@@ -87,6 +88,68 @@ static void hook_forbidden(ctrl_serve_t *s) {
         cb_send(s, &to, &s->addr[0], d, T[i].len);
     }
     H.forbidden = 0;
+}
+
+/* Bulk transfers (docs/kdctl1-spec.md 13): version 1 has no type, so the type of the tests is here.  An object that is fetched is made from its id; one object that was brought is kept, whole
+ * or in part, and says in the log how it went */
+#include "../../tests/ctrl_bulk_object.h"
+static struct { uint8_t *data; ctl_bulk_desc_t d; uint64_t have; bool busy; } B;
+static int hook_put_read(void *arg, uint64_t off, uint8_t *p, size_t n) {
+    (void)arg;
+    memcpy(p, B.data + off, n);
+    return CTL_OK;
+}
+static int hook_put_write(void *arg, uint64_t off, const uint8_t *p, size_t n) {
+    (void)arg;
+    memcpy(B.data + off, p, n);
+    return CTL_OK;
+}
+static int hook_get_open(void *arg, const char *peer, const uint8_t id[CTL_HASH_LEN], ctl_bulk_desc_t *d, ctl_bulk_io_t *io, void **obj) {
+    (void)peer;
+    bulk_object_t *const o = malloc(sizeof(*o));
+    if (!o) return CTL_ERR_BUSY;
+    *o = (bulk_object_t){ ctl_get64(id), ctl_get64(id + 8) };
+    if (o->size > BULK_OBJECT_MAX) {
+        free(o);
+        return CTL_ERR_NOT_FOUND;
+    }
+    if (d->chunk_size > CTL_CHUNK_DEFAULT) d->chunk_size = CTL_CHUNK_DEFAULT;
+    d->total_len = o->size;
+    *io = (ctl_bulk_io_t){ bulk_object_read, NULL, o };
+    *obj = o;
+    return ctl_bulk_describe(((ctrl_serve_t *)arg)->c, io, d);
+}
+static int hook_put_open(void *arg, const char *peer, const ctl_bulk_desc_t *d, ctl_bulk_io_t *io, void **obj, uint64_t *have) {
+    (void)arg;
+    (void)peer;
+    if (B.busy || d->total_len > BULK_OBJECT_MAX) return CTL_ERR_BUSY;
+    *have = B.data ? ctl_bulk_resume_at(d, &B.d, B.have) : 0;
+    if (*have == 0) {
+        free(B.data);
+        if (!(B.data = malloc((size_t)d->total_len + 1))) return CTL_ERR_BUSY;
+    }
+    B.d = *d;
+    B.busy = true;
+    *io = (ctl_bulk_io_t){ hook_put_read, hook_put_write, NULL };
+    *obj = &B;
+    return CTL_OK;
+}
+static void hook_bulk_end(void *arg, void *obj, ctl_bulk_result_t result, uint64_t resume) {
+    static const char *const R[] = { "running", "complete", "partial", "aborted" };
+    (void)arg;
+    if (obj == &B) {
+        B.busy = false;
+        B.have = resume;
+    } else {
+        free(obj);
+    }
+    ctrl_log(LOG_NOTICE, "test: bulk %s ended: %s, resume at %llu", obj == &B ? "put" : "get", R[result], (unsigned long long)resume);
+}
+static void hook_bulk(ctrl_serve_t *s) {
+    static ctrl_bulk_type_t t = { .type = CTL_BULK_TYPE_TEST, .right_get = CTL_R_READ, .right_put = CTL_R_NOTIFY, .total_max = BULK_OBJECT_MAX, .get_open = hook_get_open, .put_open = hook_put_open,
+                                  .end = hook_bulk_end };
+    t.arg = s;
+    (void)ctrl_bulk_register(&s->bulk, &t);
 }
 #endif
 
@@ -229,6 +292,78 @@ static void flush_answer(ctrl_serve_t *s) {
     admin_flushed(s);
 }
 
+/* === the Backend (14.7) ===================================================================================================================================== */
+
+/* What a peer may do: what the manager has read, and no more than the Backend itself allows */
+static uint32_t ceiling_of(const ctrl_serve_t *s) { return s->set.ceiling & (s->kcw.up ? s->kcw.ceiling : (uint32_t)CTL_R_ALL); }
+
+static void policy(ctrl_serve_t *s) {
+    const unsigned ended = ctl_resp_policy(s->r, serve_now(), ceiling_of(s));      /* (allow-from is asked for in cb_allowed()) */
+    if (ended) ctrl_log(LOG_NOTICE, "%u open session%s ended: the address or a right is not allowed any more", ended, ended == 1 ? "" : "s");
+}
+
+/* The request is written when the turn goes on: a pipe that has ended ends other calls too, and not from here */
+static void cb_exec(void *arg, ctl_call_t *k, ctl_now_t now, const uint8_t *body, size_t len) {
+    ctrl_serve_t *const s = arg;
+    const ctl_peer_t *const p = &s->r->peer[k->peer];
+    ctrl_kcw_exec(&s->kcw, &s->r->rpc, k, now, p->name, p->rights & s->r->ceiling, body, len);
+}
+
+/* STATUS: the counters of this process behind the values of the server, under the names of `karictl remote show` ("ctrl_drop_format") */
+typedef struct { uint8_t *b; size_t cap, *len; } more_t;
+static void more_put(void *arg, const char *item, uint64_t v) {
+    const more_t *const m = arg;
+    char name[64];
+    uint8_t x[8];
+    size_t n = (size_t)snprintf(name, sizeof(name), "ctrl_%s", item);
+    while (n--) if (name[n] == '-') name[n] = '_';
+    ctl_put64(x, v);
+    (void)ctl_tlv_put_named(m->b, m->cap, m->len, CTL_T_NAMED_U64, name, x, sizeof(x));      /* (there is room for all of them: test_ctrl_enc, test_ctrl_serve) */
+}
+static void cb_more(void *arg, uint16_t op, uint8_t *tlv, size_t cap, size_t *len) {
+    more_t m = { tlv, cap, len };
+    if (op == CTL_OP_STATUS) ctrl_counters(arg, more_put, &m);
+}
+
+static void kcw_arm(ctrl_serve_t *s, bool on) {
+    if (s->kcw_writing == on) return;
+    s->kcw_writing = on;
+    watch(s, CTL_FD_KCW_OUT, EVFILT_WRITE, on ? EV_ADD : EV_DELETE);
+}
+
+/* It has ended just now, and every call that waited has its answer.  Those go out first; then this process ends, and the manager starts it with new pipes */
+static void kcw_ended(ctrl_serve_t *s) {
+    if (s->kcw.why) ctrl_log(LOG_ERR, "(ctrl.link.broken) the server broke the rules of its connection to karidns-ctrl: %s.  Both processes of the remote control channel are started again", s->kcw.why);
+    else ctrl_log(LOG_NOTICE, "the server has closed its connection to karidns-ctrl");
+    s->kcw_until = serve_now().mono + KCW_LAST_US;
+    kcw_arm(s, false);
+    watch(s, CTL_FD_KCW_IN, EVFILT_READ, EV_DELETE);
+}
+
+static void kcw_read(ctrl_serve_t *s) {
+    if (s->kcw.over) return;
+    ctrl_kcw_read(&s->kcw, &s->r->rpc, serve_now());
+    if (s->kcw.over) kcw_ended(s);
+    if (s->r->ceiling != ceiling_of(s)) policy(s);
+}
+
+/* Once in a turn, before it waits.  true: answers have been made */
+static bool kcw_go_on(ctrl_serve_t *s, uint64_t mono) {
+    if (s->kcw_until) {
+        if (mono >= s->kcw_until) serve_end(s, CTL_EXIT_BACKEND);
+        return false;
+    }
+    if (s->kcw.strays != s->stray.strays && (!s->stray.at || mono - s->stray.at >= FLOOD_US)) {
+        ctrl_log(LOG_WARNING, "%llu answer%s of the server that no request waits for: dropped", (unsigned long long)(s->kcw.strays - s->stray.strays), s->kcw.strays - s->stray.strays == 1 ? "" : "s");
+        s->stray.at = mono;
+        s->stray.strays = s->kcw.strays;
+    }
+    ctrl_kcw_write(&s->kcw, &s->r->rpc, serve_now());
+    if (s->kcw.over) kcw_ended(s);
+    else kcw_arm(s, ctrl_kcw_waiting(&s->kcw));
+    return s->kcw.over;
+}
+
 /* === what the library asks for ===================================================================================================================================== */
 
 static bool cb_allowed(void *arg, const ctl_addr_t *src) { return ctl_set_allowed(&((const ctrl_serve_t *)arg)->set, src); }
@@ -278,6 +413,14 @@ static int cb_write_replay(void *arg, size_t off, const uint8_t rec[CTL_REPLAY_R
 #endif
 }
 
+static void cb_bulk(void *arg, ctl_session_t *x, ctl_now_t now) {
+    ctrl_serve_t *const s = arg;
+    const ctl_peer_t *const p = &s->r->peer[x->peer];
+    ctrl_bulk_serve(&s->bulk, x, p->name, p->rights & s->r->ceiling, now);
+}
+
+static void cb_session_end(void *arg, ctl_session_t *x) { ctrl_bulk_session_end(&((ctrl_serve_t *)arg)->bulk, x); }
+
 static void cb_log(void *arg, int level, const char *text) {
     ctrl_serve_t *const s = arg;
     if (strncmp(text, "enrollment: ", 12) == 0) snprintf(s->window_text, sizeof(s->window_text), "%s", text + 12);
@@ -293,11 +436,10 @@ static void set_apply(ctrl_serve_t *s, bool rate_too) {
     size_t n = 0;
     for (uint32_t bit = 1; ctl_right_name(bit); bit <<= 1) if (s->set.ceiling & bit) n += (size_t)snprintf(rights + n, sizeof(rights) - n, "%s%s", n ? " " : "", ctl_right_name(bit));
     if (rate_too) ctl_pool_set_rate(&s->r->pool, s->set.rate, serve_now().mono);
-    const unsigned ended = ctl_resp_policy(s->r, serve_now(), s->set.ceiling);      /* (allow-from is asked for in cb_allowed()) */
     char from[60] = "not set, datagrams are taken from everywhere";
     if (s->set.allow_set) snprintf(from, sizeof(from), "addresses and prefixes: %u", (unsigned)s->set.nallow);
     ctrl_log(LOG_NOTICE, "permissions-ceiling: %s; allow-from: %s; bulk-rate-limit %llu bit/s, at most %u datagrams/s", n ? rights : "none", from, (unsigned long long)s->set.rate, (unsigned)s->set.dgrams);
-    if (ended) ctrl_log(LOG_NOTICE, "%u open session%s ended: the address or a right is not allowed any more", ended, ended == 1 ? "" : "s");
+    policy(s);
 }
 
 /* every set that waits; true: one has come */
@@ -427,7 +569,9 @@ void serve_turn(ctrl_serve_t *s) {
         serve_end(s, CTL_EXIT_PARTNER);
     }
     if (s->paused && ctl_gov_may_read(&s->r->budget, now.mono)) udp_pause(s, false);
+    if (kcw_go_on(s, now.mono)) next = now.mono;
     if (s->over) return;
+    if (s->kcw_until) sooner(&next, s->kcw_until);
     sooner(&next, s->next_check);
     sooner(&next, admin_deadline(s));
     if (s->paused) sooner(&next, s->r->budget.paused_until);
@@ -448,6 +592,7 @@ void serve_turn(ctrl_serve_t *s) {
     for (int i = 0; i < n && !s->over; i++) {
         if (ev[i].filter == EVFILT_READ && ev[i].ident == CTL_FD_FLUSHED) flush_answer(s);
         else if (ev[i].filter == EVFILT_WRITE && ev[i].ident == CTL_FD_RECORDS) records_go_on(s);
+        else if (ev[i].filter == EVFILT_READ && ev[i].ident == CTL_FD_KCW_IN) kcw_read(s);
     }
     for (int i = 0; i < n && !s->over; i++) {
         if (ev[i].filter != EVFILT_READ && ev[i].filter != EVFILT_WRITE) continue;
@@ -578,7 +723,7 @@ static int peers_load(ctrl_serve_t *s, ctl_now_t now) {
 
 static int state_load(ctrl_serve_t *s) {
     static uint8_t replay[CTL_REPLAY_FILE];
-    static const ctl_resp_cb_t CB = { .send = cb_send, .allowed = cb_allowed, .save_peers = cb_save_peers, .save_server = cb_save_server, .write_replay = cb_write_replay, .log = cb_log };
+    static const ctl_resp_cb_t CB = { .send = cb_send, .allowed = cb_allowed, .save_peers = cb_save_peers, .save_server = cb_save_server, .write_replay = cb_write_replay, .exec = cb_exec, .session_end = cb_session_end, .log = cb_log };
     char err[PATH_MAX + 200];
     st_key_t k;
     size_t have;
@@ -594,6 +739,11 @@ static int state_load(ctrl_serve_t *s) {
     const ctl_now_t now = serve_now();
     ctl_resp_cb_t cb = CB;
     cb.arg = s;
+    s->bulk.c = s->c;
+#ifdef KARIDNS_CTRL_TEST
+    hook_bulk(s);
+#endif
+    if (s->bulk.ntypes) cb.bulk = cb_bulk;       /* (without one the library refuses every transfer) */
     rc = ctl_resp_new(&s->r, s->c, &cb, s->name, k.seed, k.have_next ? k.next : NULL, CTL_RATE_MIN, step, now);
     OPENSSL_cleanse(&k, sizeof(k));
     if (rc != CTL_OK) {
@@ -658,12 +808,16 @@ static int sandbox(ctrl_serve_t *s) {
 static int events_start(ctrl_serve_t *s) {
     s->kq = kqueue();
     if (s->kq < 0) return fail(1, "kqueue");
+    if (!ctrl_kcw_open(&s->kcw, CTL_FD_KCW_IN, CTL_FD_KCW_OUT)) return fail(1, "the connection to the server");
+    s->kcw.more = cb_more;
+    s->kcw.arg = s;
     if (!dns_parent_watch(s->kq, s->manager, NULL)) return fail(CTL_EXIT_PARTNER, "the manager");
     watch(s, SIGTERM, EVFILT_SIGNAL, EV_ADD);
     signal(SIGTERM, SIG_IGN);                    /* (the kqueue sees it all the same; one that came before ended the process) */
     watch(s, CTL_FD_SET, EVFILT_READ, EV_ADD);
     watch(s, CTL_FD_FLUSHED, EVFILT_READ, EV_ADD);
     watch(s, CTL_FD_ADMIN, EVFILT_READ, EV_ADD);
+    watch(s, CTL_FD_KCW_IN, EVFILT_READ, EV_ADD);
     for (unsigned i = 0; i < s->nsock; i++) watch(s, CTL_FD_UDP + i, EVFILT_READ, EV_ADD);
     return s->over ? s->status : 0;
 }
@@ -690,6 +844,7 @@ int serve_main(ctrl_serve_t *s) {
         while (!s->over) serve_turn(s);
         rc = s->status;
     }
+    ctrl_kcw_free(&s->kcw);
     ctl_resp_free(s->r);                         /* the keys are wiped */
     ctl_crypto_free(s->c);
     s->r = NULL;

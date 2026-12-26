@@ -244,8 +244,138 @@ kari_window_problem() {
     elif [ -d "$KARI_CLAIM_DIR" ] && [ ! -w "$KARI_CLAIM_DIR" ]; then echo "$KARI_CLAIM_DIR cannot be written"
     fi
 }
+# ---- tests/run_all_suite.sh: the port windows of a whole suite
+
+# kari_suite_take ME WINDOW... : claims every WINDOW (the base of 1000 ports) for this script (ME: kari_started $$), or none of them.
+kari_suite_take() {
+    _kst_me=$1; shift; _kst_got=""
+    for _kst_w; do
+        _kst_mine="$KARI_CLAIM_DIR/w$_kst_w-$$-$_kst_me"
+        kari_claimed "$_kst_w" "$_kst_mine" && break
+        mkdir "$_kst_mine" 2>/dev/null || [ -d "$_kst_mine" ] || break
+        _kst_got="$_kst_got $_kst_mine"
+        # (two may have claimed it at the same moment: whoever sees the other one gives it up)
+        kari_claimed "$_kst_w" "$_kst_mine" && break
+        shift
+    done
+    [ "$#" -eq 0 ] && return 0
+    for _kst_mine in $_kst_got; do rmdir "$_kst_mine" 2>/dev/null; done
+    return 1
+}
+
+# kari_suite_claim GIVEN JOBS EXTRAS : the windows of a suite, claimed as a script's own one is: those of the slots (BASE + slot * 1000, slot < JOBS) and,
+# with EXTRAS 1, the 8 extra windows (run_dag_ci_test.sh), those of them that end at or below 65535.  BASE is GIVEN (KARI_PORT_BASE_MIN of the caller) or,
+# with "" for it, the first from 20000 whose slot windows nobody holds.  Prints "BASE EXTRA": the extra windows are at BASE + 29000, where those are
+# held right behind the slots, and EXTRA is 0 when that is held too.  Status 2: GIVEN (or every base) is held by a script that runs; 1: nothing can be claimed
+# on this host.
+kari_suite_claim() (
+    set +euf
+    unset IFS
+    given=$1; jobs=$2
+    me=$(kari_started $$)
+    [ -n "$me" ] || exit 1
+    [ -d "$KARI_CLAIM_DIR" ] || (umask 0; mkdir -m 1777 "$KARI_CLAIM_DIR") 2>/dev/null
+    [ -d "$KARI_CLAIM_DIR" ] && [ ! -L "$KARI_CLAIM_DIR" ] && [ -w "$KARI_CLAIM_DIR" ] || exit 1
+    bases=$given
+    if [ -z "$bases" ]; then
+        b=20000
+        while [ $((b + jobs * 1000)) -le 65536 ]; do bases="$bases $b"; b=$((b + 1000)); done
+    fi
+    for round in 1 2 3; do
+        for b in $bases; do
+            slots=""; s=0
+            while [ "$s" -lt "$jobs" ]; do slots="$slots $((b + s * 1000))"; s=$((s + 1)); done
+            kari_suite_take "$me" $slots || continue
+            extra=0
+            if [ "$3" = 1 ]; then
+                for x in $((b + 29000)) $((b + jobs * 1000)); do
+                    list=""; k=0
+                    while [ "$k" -lt 8 ]; do
+                        [ $((x + k * 1000 + 1000)) -le 65536 ] && list="$list $((x + k * 1000))"
+                        k=$((k + 1))
+                    done
+                    kari_suite_take "$me" $list && { extra=$x; break; }
+                done
+            fi
+            echo "$b $extra"
+            exit 0
+        done
+        sleep "0.$(($$ % 9 + 1))"
+    done
+    exit 2
+)
+
+# kari_suite_release : the claims of this script are given up.
+kari_suite_release() {
+    rmdir "$KARI_CLAIM_DIR"/w*-$$-* 2>/dev/null
+    return 0
+}
+
+# ---- the loopback aliases are the host's: one run at a time
+
+KARI_ALIAS_LOCK=${KARI_ALIAS_LOCK:-/tmp/kari-alias.lock}
+
+# kari_alias_held : this script runs under the lock already (lockf -k /tmp/kari-alias.lock sh tests/..., or flock): to wait for it would not end.
+kari_alias_held() (
+    set -f
+    unset IFS
+    p=$$
+    while [ "${p:-0}" -gt 1 ]; do
+        set -- x $(ps -o args= -p "$p" 2>/dev/null)
+        _kah_c=${2:-}
+        case ${_kah_c##*/} in
+            lockf|flock) case " $* " in *" $KARI_ALIAS_LOCK "*) exit 0 ;; esac ;;
+        esac
+        p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -cd '0-9')
+    done
+    exit 1
+)
+
+# kari_alias_lock DIR : waits for the lock KARI_ALIAS_LOCK (lockf(1) or flock(1)); a helper keeps it until kari_alias_unlock DIR, or until this script is
+# gone (its files are in DIR).  A wait ends the shell when DIR is removed or the script is gone (an interrupted suite: no test starts after it).  Nothing where there is neither, or when this script runs under that lock already.
+kari_alias_lock() {
+    _kal_pid=""
+    [ "${KARI_ALIAS_LOCKED:-}" = "$KARI_ALIAS_LOCK" ] && return 0
+    kari_alias_held && return 0
+    [ -e "$KARI_ALIAS_LOCK" ] || (umask 0; : >> "$KARI_ALIAS_LOCK") 2>/dev/null
+    mkdir -p "$1" && : > "$1/alias.hold" || return 0
+    rm -f "$1/alias.got"
+    _kal_keep=': > "$1/alias.got"; while [ -e "$1/alias.hold" ] && kill -0 "$2" 2>/dev/null; do sleep 0.2; done'
+    if command -v lockf >/dev/null 2>&1; then
+        lockf -k "$KARI_ALIAS_LOCK" sh -c "$_kal_keep" kari-alias-lock "$1" "$$" &
+    elif command -v flock >/dev/null 2>&1; then
+        sh -c 'exec 9< "$3" && flock 9 || exit 1; '"$_kal_keep" kari-alias-lock "$1" "$$" "$KARI_ALIAS_LOCK" &
+    else
+        return 0
+    fi
+    _kal_pid=$!
+    _kal_i=0
+    while [ ! -e "$1/alias.got" ]; do
+        if ! kari_alive "$_kal_pid" && [ ! -e "$1/alias.got" ]; then
+            echo "lib_proc.sh: no lock on $KARI_ALIAS_LOCK: the test runs without it" >&2
+            return 0
+        fi
+        if [ ! -e "$1/alias.hold" ] || ! kill -0 $$ 2>/dev/null; then
+            kill "$_kal_pid" 2>/dev/null
+            exit 1
+        fi
+        _kal_i=$((_kal_i + 1))
+        [ "$_kal_i" -eq 20 ] && echo "waiting for $KARI_ALIAS_LOCK: another run has the loopback aliases"
+        sleep 0.1
+    done
+    return 0
+}
+
+# kari_alias_unlock DIR : gives up the lock of kari_alias_lock DIR.
+kari_alias_unlock() {
+    rm -f "$1/alias.hold"
+    [ -z "${_kal_pid:-}" ] || wait "$_kal_pid" 2>/dev/null
+    _kal_pid=""
+    return 0
+}
+
 # Said once, when the script reads this file: kari_port runs in $(...), which keeps nothing.
-if [ -z "${KARI_PORT_BASE:-}" ]; then
+if [ -z "${KARI_PORT_BASE:-}${KARI_SUITE_RUNNER:-}" ]; then
     _kwp=$(kari_window_problem)
     [ -z "$_kwp" ] || echo "lib_proc.sh: $_kwp: no port window of its own for this script, its fixed ports are used" >&2
 fi

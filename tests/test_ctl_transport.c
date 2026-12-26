@@ -1297,6 +1297,45 @@ static void rpc_deadlines(void) {
     CHECK(!k->used);
 }
 
+/* A client that cancels takes nothing with it: far more of them than there are streams, with far more octets than the window has.  The STOP comes after its request, with it, before the end of it,
+ * and (with loss) before any part of it */
+static void rpc_cancels(void) {
+    static uint8_t small[10000], big[62000], name[61000];
+    size_t ns = 0, nb = 0;
+    uint8_t id[16];
+    memset(name, 'x', sizeof(name));
+    CHECK(ctl_tlv_put(small, sizeof(small), &ns, CTL_T_ZONE, "example.test", 12) == CTL_OK && ctl_tlv_put(small, sizeof(small), &ns, CTL_T_TEXT, name, 9000) == CTL_OK);
+    CHECK(ctl_tlv_put(big, sizeof(big), &nb, CTL_T_ZONE, "example.test", 12) == CTL_OK && ctl_tlv_put(big, sizeof(big), &nb, CTL_T_TEXT, name, sizeof(name)) == CTL_OK);
+    for (unsigned loss = 0; loss <= 300; loss += 300) {
+        net_new(1000000000, loss, 500, loss ? 2000 : 0);
+        R.backend = CTL_BACKEND_PLACES;                                  /* no request starts */
+        for (int i = 0; i < 90; i++) {
+            const int way = i % 3;                                       /* 0: it waits at the server; 1: both together; 2: it is longer than what is sent at once */
+            uint32_t st;
+            t_fill(id, 16);
+            for (int k = 0; ctl_rpc_send(&N.a.conn, N.now, CTL_OP_RELOAD_ZONE, id, 60000, way == 2 ? big : small, way == 2 ? nb : ns, &st) != CTL_OK; k++) {
+                CHECK(k < 20000);                                        /* (with loss a stream before it has to end first; without it there is always room) */
+                CHECK(loss);
+                net_step();
+            }
+            if (way == 0) net_run(5 * CTL_MSEC);
+            CHECK(loss || way || ctl_rpc_in_progress(&R, 3) == 1);
+            ctl_stream_stop(&N.a.conn, ctl_stream_find(&N.a.conn, st), CTL_ST_TIMEOUT);
+            net_run(25 * CTL_MSEC);
+            CHECK(loss || (ctl_rpc_in_progress(&R, 3) == 0 && N.b.conn.rx[0].consumed == N.b.conn.rx[0].sum));
+        }
+        if (loss) {
+            N.loss = N.dup = 0;
+            net_run(10 * CTL_SEC);
+        }
+        CHECK(ctl_rpc_in_progress(&R, 3) == 0 && N.b.conn.rx[0].consumed == N.b.conn.rx[0].sum && !N.end_a && !N.end_b);
+        for (int i = 0; i < CTL_STREAMS; i++) CHECK(!N.b.conn.st[i].used && !N.a.conn.st[i].used);
+        R.backend = 0;
+        CHECK(call(CTL_OP_STATUS, NULL, 0) == CTL_ST_OK);
+        net_end();
+    }
+}
+
 /* places of the server process go to the peer that holds the fewest (12.4a) */
 static void rpc_fairness(void) {
     static ctl_session_t a[5], b[5];
@@ -1350,6 +1389,11 @@ typedef struct {
     bool hash_read;
     unsigned skip;
     uint64_t cost;                               /* a read takes this long per KiB: the clock moves */
+    unsigned again;                              /* so many of 100 calls say AGAIN */
+    unsigned agains;
+    unsigned dry_reads, dry_writes;              /* after so many successful calls (0: never) only AGAIN comes ... */
+    uint64_t dry_for, dry_since;                 /* ... for this time */
+    uint64_t pace, last;                         /* between two reads there is this time, with AGAIN */
 } obj_t;
 static obj_t S, D;                               /* the source and the destination */
 static bool g_sender_is_a;
@@ -1359,9 +1403,26 @@ static uint16_t g_refuse;
 static uint32_t g_refuse_chunk;
 static uint64_t g_total_max;
 
+static bool obj_waits(obj_t *o, unsigned done, unsigned dry) {
+    if (dry && done == dry && !o->dry_since) o->dry_since = N.now;
+    const bool w = (dry && done == dry && N.now - o->dry_since < o->dry_for) || t_rand() % 100 < o->again;
+    o->agains += w;
+    return w;
+}
+
+static bool obj_early(obj_t *o) {
+    if (o->pace && N.now - o->last < o->pace) return true;
+    o->last = N.now;
+    return false;
+}
+
 static int obj_read(void *arg, uint64_t off, uint8_t *p, size_t n) {
     obj_t *o = arg;
     CHECK(off + n <= o->len);
+    if (obj_waits(o, o->reads, o->dry_reads) || obj_early(o)) {
+        memset(p, 0xee, n);
+        return CTL_ERR_AGAIN;
+    }
     o->reads++;
     N.now += o->cost * n / 1024;
     if (o->read_fails) return CTL_ERR;
@@ -1379,6 +1440,7 @@ static int obj_read(void *arg, uint64_t off, uint8_t *p, size_t n) {
 static int obj_write(void *arg, uint64_t off, const uint8_t *p, size_t n) {
     obj_t *o = arg;
     CHECK(off + n <= o->len);
+    if (obj_waits(o, o->writes, o->dry_writes)) return CTL_ERR_AGAIN;
     o->writes++;
     if (o->write_fails) return CTL_ERR;
     memcpy(o->data + off, p, n);
@@ -1409,7 +1471,15 @@ static void bulk_accept(void) {
             D.used = true;
         } else {
             ctl_bulk_desc_t have = { .object_type = d.object_type, .chunk_size = d.chunk_size, .total_len = S.len, .start_chunk = d.start_chunk };
+            const unsigned again = S.again, dry = S.dry_reads;           /* (all of it is there when it is described) */
+            const uint64_t pace = S.pace;
+            S.again = S.dry_reads = 0;
+            S.pace = 0;
             CHECK(ctl_bulk_describe(C, &S_IO, &have) == CTL_OK);
+            S.again = again;
+            S.dry_reads = dry;
+            S.pace = pace;
+            S.reads = 0;
             CHECK(!S.used && ctl_bulk_give(&S.b, C, &N.b.conn, s, N.now, &have, &S_IO) == CTL_OK);
             S.used = true;
         }
@@ -1583,6 +1653,182 @@ static void bulk_resume_by_timer(void) {
         const uint64_t took = N.now - t0;
         CHECK(S.b.result == CTL_BULK_COMPLETE && D.b.result == CTL_BULK_COMPLETE && memcmp(S.data, D.data, S.len) == 0 && D.writes == 1);
         CHECK(slow ? took > 2 * CTL_STREAM_STALL && took < 90 * CTL_SEC : took < 5 * CTL_SEC);
+        bulk_end();
+    }
+}
+
+/* The object says AGAIN now and then, at every place where it is asked: nothing is lost and nothing is hashed, sent or stored twice, also when chunks are repeated */
+static void bulk_again(void) {
+    enum { CHUNK = 16384, KEPT = 7 };
+    for (int k = 0; k < 24; k++) {
+        const bool put = k & 1, kept = k & 2;
+        bulk_begin(20 * CHUNK + 5, 1000000000, k >= 16 ? 60 : 0);
+        ctl_bulk_desc_t d = { .object_type = CTL_BULK_TYPE_TEST, .chunk_size = CHUNK, .total_len = S.len };
+        CHECK(ctl_bulk_describe(C, &S_IO, &d) == CTL_OK);
+        S.reads = 0;
+        if (kept) {
+            memcpy(D.data, S.data, KEPT * CHUNK);
+            g_kept = d;
+            g_have = KEPT;
+        }
+        if (put) {
+            CHECK(ctl_bulk_put(&S.b, C, &N.a.conn, N.now, &d, &S_IO) == CTL_OK);
+            S.used = true;
+        } else {
+            const ctl_bulk_desc_t have = d;
+            d.start_chunk = kept ? KEPT : 0;
+            CHECK(ctl_bulk_get(&D.b, C, &N.a.conn, N.now, &d, kept ? &have : NULL, g_total_max, &D_IO) == CTL_OK);
+            D.used = true;
+        }
+        S.again = 10 + 3 * (unsigned)k;
+        D.again = 80 - 3 * (unsigned)k;
+        if (k & 4) {                                                     /* three octets are sent wrong */
+            S.bad_off = 10 * CHUNK + 77;
+            S.bad_n = 2;
+            S.skip = !put;
+        }
+        bulk_wait(100 * CTL_SEC);
+        CHECK(S.b.result == CTL_BULK_COMPLETE && D.b.result == CTL_BULK_COMPLETE && memcmp(S.data, D.data, S.len) == 0);
+        CHECK(S.agains > 10 && D.agains > 0 && D.writes == (kept ? 21 - KEPT : 21) && !S.b.part.h && !D.b.part.h && !D.b.held && S.b.idle_since == 0 && D.b.idle_since == 0);
+        unsigned tries = 0;                                              /* a chunk is repeated when it came wrong, and only then */
+        for (unsigned i = 0; i < S.b.nagain; i++) tries += S.b.again[i].tries;
+        CHECK(tries == (k & 4 ? 2 : 0));
+        bulk_end();
+    }
+    /* a description needs all of the object */
+    bulk_begin(5 * CHUNK, 1000000000, 0);
+    ctl_bulk_desc_t d = { .object_type = CTL_BULK_TYPE_TEST, .chunk_size = CHUNK, .total_len = S.len };
+    S.dry_reads = 6;
+    S.dry_for = CTL_SEC;
+    CHECK(ctl_bulk_describe(C, &S_IO, &d) == CTL_ERR);
+    bulk_end();
+}
+
+/* The object gives nothing for a while, or not at all.  1 chunk = 4 reads for its hash and 4 to send it */
+static void bulk_dry(void) {
+    enum { CHUNK = 16384 };
+    enum { S_BOUNDARY = 0, S_IN_HASH, S_IN_CHUNK, S_REPEAT, D_WRITE, D_LAST_WRITE, D_BACK, CASES };
+    for (int k = 0; k < CASES; k++) for (int put = 0; put < 2; put++) for (int ever = 0; ever < 2; ever++) {
+        bulk_begin(6 * CHUNK, 1000000000, 0);
+        ctl_bulk_desc_t d = { .object_type = CTL_BULK_TYPE_TEST, .chunk_size = CHUNK, .total_len = S.len };
+        CHECK(ctl_bulk_describe(C, &S_IO, &d) == CTL_OK);
+        S.reads = 0;
+        S.dry_for = D.dry_for = ever ? 1000 * CTL_SEC : 15 * CTL_SEC;
+        if (k == S_BOUNDARY) S.dry_reads = 3 * 8;
+        if (k == S_IN_HASH) S.dry_reads = 3 * 8 + 2;
+        if (k == S_IN_CHUNK) S.dry_reads = 3 * 8 + 6;
+        if (k == S_REPEAT) {                                             /* the last octet goes out wrong: it is repeated after COMPLETE */
+            S.bad_off = 6 * CHUNK - 1;
+            S.bad_n = 1;
+            S.skip = !put;
+            S.dry_reads = 6 * 8 + 1;
+        }
+        if (k == D_WRITE) D.dry_writes = 3;
+        if (k == D_LAST_WRITE) D.dry_writes = 5;                         /* (END has come already) */
+        if (k == D_BACK) {
+            memcpy(D.data, S.data, 4 * CHUNK);
+            g_kept = d;
+            g_have = 4;
+            D.dry_reads = 9;
+        }
+        const uint64_t t0 = N.now;
+        if (put) {
+            CHECK(ctl_bulk_put(&S.b, C, &N.a.conn, N.now, &d, &S_IO) == CTL_OK);
+            S.used = true;
+        } else {
+            const ctl_bulk_desc_t have = d;
+            d.start_chunk = g_have;
+            CHECK(ctl_bulk_get(&D.b, C, &N.a.conn, N.now, &d, g_have ? &have : NULL, g_total_max, &D_IO) == CTL_OK);
+            D.used = true;
+        }
+        if (k == D_BACK) {                                               /* it waits, and does not ask to be called at once */
+            for (int i = 0; i < 2000; i++) net_step();
+            CHECK(D.b.idle_since && ctl_conn_deadline(D.b.conn, N.now) > N.now);
+        }
+        bulk_wait(100 * CTL_SEC);
+        const uint64_t took = N.now - t0;
+        if (!ever) {
+            CHECK(S.b.result == CTL_BULK_COMPLETE && D.b.result == CTL_BULK_COMPLETE && memcmp(S.data, D.data, S.len) == 0 && took > 14 * CTL_SEC && took < 17 * CTL_SEC);
+        } else {
+            CHECK(took > 19 * CTL_SEC && took < 22 * CTL_SEC);           /* told by the side whose object it is, before the other one gives up */
+            if (k == S_BOUNDARY || k == S_IN_HASH) CHECK(S.b.result == CTL_BULK_PARTIAL && D.b.result == CTL_BULK_PARTIAL && S.b.resume == 3 && D.b.resume == 3);
+            else CHECK(S.b.result == CTL_BULK_ABORTED && D.b.result == CTL_BULK_ABORTED && S.b.status == CTL_ST_BUSY && D.b.status == CTL_ST_BUSY);
+            static const uint64_t RESUME[CASES] = { 3, 3, 3, 5, 3, 5, 6 };
+            CHECK(D.b.resume == RESUME[k]);
+        }
+        net_run(200 * CTL_MSEC);
+        bulk_release();
+        for (int i = 0; i < CTL_STREAMS; i++) CHECK(!N.a.conn.st[i].used && !N.b.conn.st[i].used);
+        CHECK(P.large == 0 && P.small == 0 && P.recv_bulk == 0);
+        bulk_end();
+    }
+}
+
+/* The object is slow, and steady: 4 KiB in 5.5 s, so that the hash of one chunk alone takes 22 s.  It has not said AGAIN for 20 s without a byte, and nobody ends the transfer; at the
+ * sender, and at a receiver that reads back what it has kept */
+static void bulk_slow_object(void) {
+    enum { CHUNK = 16384 };
+    for (int back = 0; back < 2; back++) for (int put = 0; put < 2; put++) {
+        bulk_begin(4 * CHUNK, 1000000000, 0);
+        ctl_bulk_desc_t d = { .object_type = CTL_BULK_TYPE_TEST, .chunk_size = CHUNK, .total_len = S.len };
+        CHECK(ctl_bulk_describe(C, &S_IO, &d) == CTL_OK);
+        if (back) {
+            memcpy(D.data, S.data, 3 * CHUNK);
+            g_kept = d;
+            g_have = 3;
+        }
+        *(back ? &D.pace : &S.pace) = 5500 * CTL_MSEC;
+        const uint64_t t0 = N.now;
+        if (put) {
+            CHECK(ctl_bulk_put(&S.b, C, &N.a.conn, N.now, &d, &S_IO) == CTL_OK);
+            S.used = true;
+        } else {
+            const ctl_bulk_desc_t have = d;
+            d.start_chunk = g_have;
+            CHECK(ctl_bulk_get(&D.b, C, &N.a.conn, N.now, &d, back ? &have : NULL, g_total_max, &D_IO) == CTL_OK);
+            D.used = true;
+        }
+        bulk_wait(300 * CTL_SEC);
+        CHECK(S.b.result == CTL_BULK_COMPLETE && D.b.result == CTL_BULK_COMPLETE && memcmp(S.data, D.data, S.len) == 0 && N.now - t0 > (back ? 60 : 160) * CTL_SEC);
+        bulk_end();
+    }
+}
+
+/* A transfer that is given up while it still has kept chunks to hash: its stream does not go on asking to be called at once */
+static void bulk_free_at_work(void) {
+    enum { CHUNK = 16384, KEPT = 200 };
+    bulk_begin((KEPT + 1) * CHUNK, 1000000000, 0);
+    ctl_bulk_desc_t d = { .object_type = CTL_BULK_TYPE_TEST, .chunk_size = CHUNK, .total_len = S.len };
+    CHECK(ctl_bulk_describe(C, &S_IO, &d) == CTL_OK);
+    memcpy(D.data, S.data, KEPT * CHUNK);
+    const ctl_bulk_desc_t have = d;
+    d.start_chunk = KEPT;
+    CHECK(ctl_bulk_get(&D.b, C, &N.a.conn, N.now, &d, &have, g_total_max, &D_IO) == CTL_OK);
+    D.used = true;
+    const ctl_stream_t *const s = ctl_stream_find(D.b.conn, D.b.stream);
+    for (int i = 0; i < 10000 && !s->work; i++) net_step();
+    CHECK(s->used && s->work && D.b.result == CTL_BULK_RUNNING && ctl_conn_deadline(&N.a.conn, N.now) == N.now);
+    ctl_bulk_free(&D.b);
+    D.used = false;
+    net_run(200 * CTL_MSEC);
+    CHECK(s->used && !s->work && ctl_conn_deadline(&N.a.conn, N.now) > N.now);
+    bulk_end();
+}
+
+/* The sender stops while the receiver cannot store a chunk: its last word is read when the chunk is stored */
+static void bulk_dry_stop(void) {
+    for (int put = 0; put < 2; put++) {
+        bulk_begin(40 * 16384, 2000000, 0);                              /* (slow: the end of the stream has come too when the chunk is still held) */
+        D.dry_writes = 3;
+        D.dry_for = 5 * CTL_SEC;
+        bulk_start(put, 16384);
+        while (!(D.used && D.b.next > 0)) net_step();
+        S.b.stop = true;
+        while (!D.b.held) net_step();
+        for (int i = 0; i < 3000; i++) net_step();
+        CHECK(D.b.held && D.b.result == CTL_BULK_RUNNING && S.b.result == CTL_BULK_PARTIAL && ctl_stream_ended(ctl_stream_find(D.b.conn, D.b.stream)));
+        bulk_wait(60 * CTL_SEC);
+        CHECK(D.b.result == CTL_BULK_PARTIAL && D.b.resume == S.b.resume && D.b.resume > 3 && D.b.resume < 40 && memcmp(S.data, D.data, D.b.resume * 16384) == 0);
         bulk_end();
     }
 }
@@ -1932,11 +2178,17 @@ int main(void) {
     RUN(rpc_answers);
     RUN(rpc_idempotence);
     RUN(rpc_deadlines);
+    RUN(rpc_cancels);
     RUN(rpc_fairness);
     RUN(bulk_whole);
     RUN(bulk_loss);
     RUN(bulk_resume);
     RUN(bulk_resume_by_timer);
+    RUN(bulk_again);
+    RUN(bulk_dry);
+    RUN(bulk_slow_object);
+    RUN(bulk_free_at_work);
+    RUN(bulk_dry_stop);
     RUN(bulk_errors);
     RUN(bulk_refusals);
     RUN(bulk_repeat_limits);

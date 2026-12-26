@@ -2046,11 +2046,11 @@ uint32_t get_effective_query_log_max_qps(const server_config_t *cfg);
 void log_write_rotated(log_channel_t *ch, const char *log_buf, int len, struct tm *tm_info);
 void fill_observatory_snapshot(const zone_db_entry_t *e, server_config_t *cfg, zone_observatory_snapshot_t *out);
 
-/* ---- 0.6.1: karictl stats and threshold alerts (dns_control.c, control thread) ---- */
+/* ---- 0.6.1: karictl stats and threshold alerts (dns_control_ops.c, dns_control.c, control thread) ---- */
 /* Sums the counters of every zone of the snapshot (a shared zone once) and adds the counters that belong to no zone. */
 void stats_collect_totals(zone_db_snapshot_t *snap, karidns_stats_total_t *t);
 /* One page of zones from the cursor (NULL = the start) that match the glob `pattern` (NULL = all), in directory order (see obspage_select() in
- * dns_control.c): at most `limit` entries of `snap` (valid while snap is held) in *out (free() it), their number in *n, and in cursor_out the
+ * dns_control_ops.c): at most `limit` entries of `snap` (valid while snap is held) in *out (free() it), their number in *n, and in cursor_out the
  * cursor of the next page ("" = the end).  Cost O(page + OBSPAGE_SCAN_MAX at the most).  OBSPAGE_STALE: the cursor does not fit the directories now. */
 enum { OBSPAGE_OOM = -1, OBSPAGE_STALE = -2 };
 int obspage_select(zone_db_snapshot_t *snap, const char *pattern, const char *cursor, size_t limit, const zone_db_entry_t ***out, size_t *n,

@@ -458,9 +458,9 @@ PL_EOF
 # ==============================================================================
     echo "=== 7. Testing IXFR serial default, LOC version != 0, and search absolute name ==="
 
-    run_check "IXFR without explicit serial defaults to serial 0 (+qr)" \
+    run_check "IXFR without a serial is no type, as in dig" \
         "$DAG @127.0.0.1 -p ${DEAD_PORT} example.com IXFR +qr +timeout=1" \
-        "(IXFR|Query \([0-9]+ bytes\))"
+        "Warning, ixfr requires a serial number"
 
     run_check "+search with absolute domain name (trailing dot) does not expand" \
         "$DAG @127.0.0.1 -p ${DEAD_PORT} example.com. A +search +domain=sub.example.net +qr +timeout=1" \

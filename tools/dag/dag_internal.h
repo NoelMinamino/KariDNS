@@ -157,6 +157,10 @@ extern size_t g_dag_pseudo_opt_off;
 extern bool g_dag_show_stray_opt;
 extern uint16_t g_dag_rdata_class;
 
+/* The exit status of several queries (command line, -f) as in dig, which starts over with 0 when a server is reached and
+ * sets 9 when none was or the answer was cut: the last query tells; any other failure stays. */
+static inline int dag_exit_after(int so_far, int rc) { return so_far == 0 || so_far == 9 ? rc : so_far; }
+
 /* dag_parse_message(): outcome of parsing a response the way BIND (dig) does */
 typedef struct {
     const char *fatal;  /* "Got bad packet" reason (the message is not shown), NULL if parsed */
@@ -169,6 +173,8 @@ void dag_parse_message(const uint8_t *pkt, size_t len, dag_parse_t *out);
 bool print_parse_diagnostics(const uint8_t *pkt, size_t len, const dag_parse_t *ps, int xfr_msg, bool header_only);
 /* dig (bin/dig/dighost.c recv_done()) retries a BADCOOKIE only when the lookup is not in TCP mode; dig.c sets that mode for +tcp, +tls and +https */
 static inline bool dag_badcookie_retry_allowed(bool use_tcp, bool use_tls, bool use_doh) { return !(use_tcp || use_tls || use_doh); }
+/* (with _FORTIFY_SOURCE, as on Ubuntu, clang's <stdio.h> has a printf macro of its own) */
+#undef printf
 #define printf(...) do { if (!g_dag_suppress_stdout) { fprintf(stdout, __VA_ARGS__); } } while(0)
 
 extern zone_arena_t g_dag_arena;
@@ -271,6 +277,7 @@ typedef struct {
     bool retry_on_badcookie;
 
     int pref_family;
+    bool family_from_bind;   /* pref_family is that of -b, no -4 / -6 was given */
     char bind_addr[64];
     int bind_port;
 
@@ -290,6 +297,7 @@ typedef struct {
     int padding_size;
 
     int timeout_sec;
+    bool time_default;   /* no +time was given: TCP, TLS and HTTPS wait 10 s then, as dig (timeout_sec is what UDP waits) */
     int tries;
 
     bool is_ixfr;
@@ -339,6 +347,7 @@ typedef struct {
     bool mem_debug;
     bool check_dns64prefix;
     bool server_explicit;
+    const char *server_set;   /* the list the server asked is one of (several @: run_test()), for the banner; not owned */
 
     bool use_search_list;
     bool search_more;     /* 検索リストにまだ候補がある (NXDOMAIN なら次へ進む; +showsearch でなければ表示しない) */
@@ -445,6 +454,7 @@ typedef struct query_spec_s {
     int port;                   /* of -p (port_set), else the default of the transport: dag_resolve_transport() */
     bool port_set;
     bool tcp_mode, tcp_mode_set;   /* dig's lookup->tcp_mode: a stream, not UDP.  set: +[no]tcp was given, and the +[no]tls* and +https options leave it alone */
+    bool tcp_by_type;           /* tcp_mode is on for a type (ANY, IXFR=N) alone: a later name of a batch line has neither */
     const char *batch_file;
     bool use_tcp;
     bool force_udp;
@@ -468,6 +478,9 @@ typedef struct query_spec_s {
     bool own_line;              /* the options of one query or of a line of a batch file, not those before the first name (dig: not the default lookup) */
     bool plus_comments, plus_question;   /* the last +[no]comments, +[no]question before the first name (dig: pluscomm, plusquest) */
     char rev_name[128];
+    bool run_options_done;            /* -p -4 -6 -b -y -k -f are already in (dag_apply_run_options()): the parser passes over them */
+    bool qtype_given, qclass_given;   /* a type / class was given here or before the first name (dig: rdtypeset, rdclassset) */
+    bool type_class_closed;           /* after -t or -c a word is a name, never a type or class, to the end of the command line / batch line, as in dig */
     query_opts_t qo;
     display_opts_t dopt;
 } query_spec_t;
@@ -516,12 +529,24 @@ int dag_arg_consume_count(int argc, char **argv, int i);
 int parse_arg_slice(int start, int end, int argc, char **argv, query_spec_t *spec);
 int execute_query_spec(query_spec_t *spec);
 void finish_query_tuple(const query_spec_t *spec);
-#define MAX_DAG_QUERIES 64
+#define DAG_BATCH_WORDS 64   /* of a batch-file line, dag's name included */
+/* A query that has been read and not yet asked: all of a command line or of a batch-file line are read before the first of them goes out, as in dig */
+typedef struct {
+    query_spec_t spec;
+    break_opt_t breaks[MAX_BREAKS];   /* --break: what held when this query was read */
+    int break_count;
+} dag_parsed_query_t;
 typedef struct {
     int start;
     int end;
 } arg_slice_t;
 int split_query_tuples(int argc, char **argv, arg_slice_t *queries, int *global_end);
+/* The options dig has once for the whole run.  first: of the command line or of the first line of a batch file, so -y, -k and +domain count too.  -1: -4 with -6, or a bad key (the
+ * message is printed) */
+int dag_apply_run_options(int argc, char **argv, query_spec_t *spec, bool first, bool batch_line);
+/* The -y and -b values dig cannot read: 0, 1 (dig: fatal()) or -1 (dig: usage, exit status 1 whatever came before); the message is printed */
+int dag_check_run_args(int argc, char **argv);
+extern bool g_dag_no_connection;   /* the last connection was not made (dag_transport.c) */
 enum { CMD_BANNER_FULL = 0, CMD_BANNER_LINE = 1, CMD_BANNER_NONE = 2 };
 
 /* Break helpers */
@@ -576,7 +601,6 @@ static inline void set_socket_timeouts(int sock, int timeout_sec) {
 typedef struct axfr_state_s axfr_state_t;
 
 void print_response(const uint8_t *pkt, size_t pkt_len, axfr_state_t *axfr_state, const display_opts_t *dopt);
-const char *get_system_resolver(void);
 bool dag_tls_line_ok(int argc, char **argv);
 bool dag_servers_ok(int argc, char **argv, const query_spec_t *spec, bool batch_line);
 

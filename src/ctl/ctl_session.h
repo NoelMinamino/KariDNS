@@ -71,6 +71,8 @@ bool ctl_session_expired(const ctl_session_t *s, uint64_t mono);
 typedef struct {
     ctl_session_t *s[CTL_SESSIONS];
     uint64_t full;                               /* handshakes dropped for want of a place */
+    void (*ended)(void *arg, ctl_session_t *s);  /* before a session of the table is freed, whatever the reason: the last moment for what points to it.  Changes nothing here */
+    void *arg;
 } ctl_sesstab_t;
 
 ctl_session_t *ctl_sesstab_find(const ctl_sesstab_t *t, uint32_t index);

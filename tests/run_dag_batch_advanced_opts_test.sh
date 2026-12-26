@@ -183,7 +183,7 @@ EOF
 
 echo -n "Test: Batch mode continues execution when lines contain invalid qtype or CLI-only opts ... "
 OUT=$("$DAG" @127.0.0.1 -p $PORT -f "$TMP_DIR/batch_resilience.txt" 2>&1 || true)
-if echo "$OUT" | grep -q ";test\.internal\.test\..*IN.*A" && echo "$OUT" | grep -q ";test\.internal\.test\..*IN.*TXT" && echo "$OUT" | grep -qi "unknown query type 'INVALIDQTYPE'" && echo "$OUT" | grep -qi "ignores CLI-only option '-h'"; then
+if echo "$OUT" | grep -q ";test\.internal\.test\..*IN.*A" && echo "$OUT" | grep -q ";test\.internal\.test\..*IN.*TXT" && echo "$OUT" | grep -qi "ignoring invalid type INVALIDQTYPE" && echo "$OUT" | grep -qi "ignores CLI-only option '-h'"; then
     echo "OK"
 else
     echo "FAILED"

@@ -257,7 +257,7 @@ static void session(const char *line_end) {
 
 /* EN1 for a code; how: 0 as it is, 1 with another key, 2 with a name that has control characters */
 static void nowhere(void *arg, const ctl_addr_t *to, const ctl_addr_t *from, const uint8_t *d, size_t len) { (void)arg; (void)to; (void)from; out(g_sock, d, len); }
-static int no_save(void *arg, uint64_t ts) { (void)arg; (void)ts; return CTL_OK; }
+static int no_save(void *arg, uint64_t ts, uint64_t *mono) { (void)arg; (void)ts; (void)mono; return CTL_OK; }
 static void enroll(const char *code, bool other) {
   static ctl_init_t i;
   static ctl_sigkey_t k;
