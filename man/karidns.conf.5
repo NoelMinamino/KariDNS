@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-25" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-26" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -842,15 +842,16 @@ program zones.
 .br
 \fIDescription:\fR BIND 9.20 limits, in \fBoptions\fR, \fBview\fR and \fBzone\fR
 (the zone's value wins, then the view's, then options'). \fBmax\-records\fR: RRs
-in the zone; \fBmax\-records\-per\-type\fR: RRs in one RRset;
-\fBmax\-types\-per\-name\fR: RR types at one name; \fBmax\-zone\-ttl\fR: the
-largest TTL of a primary zone (\fBunlimited\fR or 0 = no limit; seconds or a TTL
-with \fBs m h d w\fR; an ISO 8601 duration is refused). A zone file, a transfer
-or a database zone that breaks one is not loaded (the version in service stays,
-the log names the owner), and \fBkaricheck zones\fR reports it as an error. A
-dynamic update that would break one is refused with SERVFAIL; an update's TTL
-above \fBmax\-zone\-ttl\fR is lowered to it. \fBThe defaults are no limit\fR;
-BIND's own defaults are 0 / 100 / 100 / unlimited.
+in the zone (the same record twice is one); \fBmax\-records\-per\-type\fR: RRs
+in one RRset; \fBmax\-types\-per\-name\fR: RR types at one name;
+\fBmax\-zone\-ttl\fR: the largest TTL of a primary zone (\fBunlimited\fR or 0 =
+no limit; seconds or a TTL with \fBs m h d w\fR; an ISO 8601 duration is
+refused). A zone file, a transfer or a database zone that breaks one is not
+loaded (the version in service stays, the log names the owner), and \fBkaricheck
+zones\fR reports it as an error. A dynamic update that would break one is
+refused with SERVFAIL; an update's TTL above \fBmax\-zone\-ttl\fR is lowered to
+it. \fBThe defaults are no limit\fR; BIND's own defaults are 0 / 100 / 100 /
+unlimited.
 .TP 8
 \fBserial\-update\-method increment|unixtime|date;\fR
 \fIDefault:\fR \fBincrement\fR

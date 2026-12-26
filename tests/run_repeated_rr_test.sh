@@ -6,7 +6,8 @@
 # its RDATA); it is answered, transferred and counted once, as by BIND 9.20.
 #  1. a zone file: the answers, the first spelling and the lowest TTL; two RRs of two tinydns locations stay two; no line of an AXFR comes twice.
 #  2. the same SOA twice: karicheck takes the zone; a second, different SOA is an error.
-#  3. a secondary (tests/mock_xfr_notify.pl, mode repeat): the AXFR, an IXFR that adds an RR that is there and a new one twice, an IXFR that deletes an RR twice.
+#  3. a secondary (tests/mock_xfr_notify.pl, mode repeat): the AXFR, an IXFR that adds an RR that is there and a new one twice, an IXFR that deletes an RR twice;
+#     max-records 5, as many RRs as the zone has with each once.
 #  4. a catalog zone with the PTR of a member twice: the member is taken (two different PTRs: run_catalog_zone_test.sh).
 # Needs perl.
 # ==============================================================================
@@ -86,7 +87,7 @@ options { port $PS; bind-address { 127.0.0.1; }; pid-file "none"; zone-store non
 zone "f.test" { type master; file "$W/f.zone"; };
 zone "t.test" { type master; file "$W/t.data"; file-format tinydns; };
 zone "cat.test" { type master; file "$W/cat.zone"; catalog-zone yes; };
-zone "s.test" { type slave; masters { 127.0.0.1 port $PM; }; primary-settings no; };
+zone "s.test" { type slave; masters { 127.0.0.1 port $PM; }; primary-settings no; max-records 5; };
 EOF
 
 q() { "$DAG" @127.0.0.1 -p "$PS" "$1" "$2" +noall +answer +nohexdump +time=${3:-10} +tries=2 2>/dev/null | grep -v '^;' | awk 'NF { $1 = ""; $3 = ""; print }' | tr -s ' ' | sed 's/^ //' | sort | tr '\n' '|'; }

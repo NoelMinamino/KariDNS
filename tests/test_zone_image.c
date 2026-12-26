@@ -1780,9 +1780,14 @@ static void m3_limits_generated(void) {
         }
         zone_t z;
         if (load_zone(&z, text, "g.test.", NULL, false)) {
-            (void)ref_drop_twins(&z.a);
             zone_image_t *img = zone_image_freeze(&z.a, "g.test.");
             CHECK(img != NULL);
+            if (img) {                              /* max-records counts the RRs of the image, also while the builder has some twice */
+                zone_limits_t lim;
+                memset(&lim, 0, sizeof(lim));
+                for (uint32_t d = 0; d < 3; d++) { lim.max_records = img->n_rrs - 1 + d; m3_limits_cmp(&z.a, img, &lim); }
+            }
+            (void)ref_drop_twins(&z.a);
             if (img) {
                 m3_limits_all(&z.a, img);
                 zone_image_free(img);

@@ -1595,11 +1595,12 @@ ignores them (RFC 4034 \[u00A7]6.2: \fBNS\fR, \fBMX\fR, \fBCNAME\fR, \fBPTR\fR,
 kept. Records that different clients see (location, tag, time stamp) stay
 apart. The TTL does not make another record: \fBthe lowest one counts\fR (RFC
 2181 \[u00A7]5.2), where BIND 9.20 takes that of the first or of the last
-line. \fBcheck\-dup\-records\fR reports such
-records. \fBmax\-records\-per\-type\fR counts a record each time a zone file or
-a transfer brings it, as in BIND, and so does \fBmax\-records\fR (BIND counts it
-once). The copy of a zone that 0.7 wrote into the zone store is served as it is
-until the zone changes.
+line. \fBcheck\-dup\-records\fR reports such records. \fBmax\-records\fR counts
+a record once and \fBmax\-records\-per\-type\fR each time a zone file or a
+transfer brings it, both as in BIND; a zone file with more than twice as many
+records as \fBmax\-records\fR (above 65536: with 65536 more) is refused while it
+is read, whatever they are. The copy of a zone that 0.7 wrote into the zone
+store is served as it is until the zone changes.
 .IP \(bu 2
 \fBSingleton types\fR: \fBRESINFO\fR (RFC 9606 \[u00A7]3; BIND marks it
 \fBDNS_RDATATYPEATTR_SINGLETON\fR) may have only one record at a name. Two

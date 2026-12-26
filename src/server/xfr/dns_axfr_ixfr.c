@@ -711,25 +711,6 @@ static bool ixfr_index_make(zone_arena_t *a) {
 
 /* The records of a name with many records, by a keyed hash of all that compare_records() looks at but the TTL (struct ixfr_same): a record is in the chain of its name or in one of these.  A chain that a deletion
  * would have to look through for more than IXFR_FEW records goes over, without its SOA records (parse_xfr_packet() replaces them in place); what is added later starts in the chain of the name again. */
-static bool ixfr_rec_hash(const dns_record_t *r, uint64_t *out) {
-  uint8_t small[512], *buf = small;
-  long len = dns_record_canonical_rdata(r, small, sizeof(small));
-  if (len < 0) {
-    buf = malloc(65535);
-    if (!buf) return false;
-    len = dns_record_canonical_rdata(r, buf, 65535);
-  }
-  const uint64_t w[3] = { (uint64_t)r->type_code << 32 | (uint64_t)(uint8_t)r->tinydns_loc[0] << 16 | (uint64_t)(uint8_t)r->tinydns_loc[1] << 8 | (r->tinydns_ttl_countdown ? 1 : 0), (uint64_t)r->tinydns_ttd,
-                          (uint64_t)len };
-  uint64_t h = zone_build_hash(r->name, 0);
-  if (r->ecs_subnet_tag) h = zone_build_hash(r->ecs_subnet_tag, h ^ 1);
-  if (r->bind_location_tag) h = zone_build_hash(r->bind_location_tag, h ^ 2);
-  h = zone_build_hash_data(w, sizeof(w), h);
-  if (len > 0) h = zone_build_hash_data(buf, (size_t)len, h);
-  if (buf != small) free(buf);
-  *out = h;
-  return true;
-}
 /* room for n more: 1, or 0 = no memory for it; -1 = no memory half way, the transfer cannot go on.  The table is of the zone's arena, which goes with the transfer */
 static int ixfr_same_room(zone_arena_t *a, struct ixfr_same *s, size_t n) {
   if (s->tab && s->n + n <= s->size) return 1;
@@ -742,7 +723,7 @@ static int ixfr_same_room(zone_arena_t *a, struct ixfr_same *s, size_t n) {
     while (s->tab[i] != -1) {
       uint64_t h;
       const int k = s->tab[i];
-      if (!ixfr_rec_hash(&a->records[k], &h)) return -1;
+      if (!dns_record_same_hash(&a->records[k], &h)) return -1;
       s->tab[i] = a->records[k].next_record;
       a->records[k].next_record = tab[h & (size - 1)];
       tab[h & (size - 1)] = k;
@@ -770,7 +751,7 @@ static bool ixfr_chain_split(zone_arena_t *a, struct ixfr_same *s, const char *n
       l = &r->next_record;
       continue;
     }
-    if (!ixfr_rec_hash(r, &h)) return false;
+    if (!dns_record_same_hash(r, &h)) return false;
     *l = r->next_record;
     r->next_record = s->tab[h & (s->size - 1)];
     s->tab[h & (s->size - 1)] = k;
@@ -793,7 +774,7 @@ static int ixfr_delete_record(zone_arena_t *a, struct ixfr_same *s, const dns_re
     if ((!at || *l < *at) && compare_records(&a->records[*l], rec, true)) at = l;
   if (s->n) {
     uint64_t h;
-    if (!ixfr_rec_hash(rec, &h)) return -1;
+    if (!dns_record_same_hash(rec, &h)) return -1;
     const int *const in_chain = at;
     for (int *l = &s->tab[h & (s->size - 1)]; *l != -1; l = &a->records[*l].next_record)
       if ((!at || *l < *at) && compare_records(&a->records[*l], rec, true)) at = l;
@@ -807,7 +788,7 @@ static int ixfr_delete_record(zone_arena_t *a, struct ixfr_same *s, const dns_re
     while (*l != -1 && *l != last) l = &a->records[*l].next_record;
     if (*l != last && s->n) {
       uint64_t h;
-      if (!ixfr_rec_hash(&a->records[last], &h)) return -1;
+      if (!dns_record_same_hash(&a->records[last], &h)) return -1;
       l = &s->tab[h & (s->size - 1)];
       while (*l != -1 && *l != last) l = &a->records[*l].next_record;
     }
@@ -815,6 +796,15 @@ static int ixfr_delete_record(zone_arena_t *a, struct ixfr_same *s, const dns_re
     a->records[k] = a->records[last];
   }
   return 1;
+}
+
+/* The same for every record that equals rec: a zone transferred by 0.7 can hold one RR twice (RFC 2181 section 5 knows it once), and its primary deletes it once.
+ * 1 = done, 0 = the zone has no such record, -1 = out of memory. */
+static int ixfr_delete_equal(zone_arena_t *a, struct ixfr_same *s, const dns_record_t *rec) {
+  const int first = ixfr_delete_record(a, s, rec);
+  int more = first;
+  while (more == 1) more = ixfr_delete_record(a, s, rec);
+  return more < 0 ? -1 : first;
 }
 
 int parse_xfr_packet(const uint8_t *packet, size_t packet_len,
@@ -1184,10 +1174,16 @@ int parse_xfr_packet(const uint8_t *packet, size_t packet_len,
         for (size_t k = 0; k < standby->count - 1; k++) {
           if (standby->records[k].type_code == 6 &&
               domain_names_match_ci(standby->records[k].name, domain)) {
-            const int next = standby->records[k].next_record;      /* (the same name: the record keeps its place in the chain, ixfr_delete_record()) */
+            const dns_record_t old = standby->records[k];
+            const int next = old.next_record;      /* (the same name: the record keeps its place in the chain, ixfr_delete_record()) */
             standby->records[k] = standby->records[standby->count - 1];
             standby->records[k].next_record = next;
             standby->count--;
+            /* a second copy of the old SOA (a zone of 0.7) goes too: it would stay with the old serial */
+            if (!compare_records(&old, &standby->records[k], true) && ixfr_delete_equal(standby, &session->ixfr_same, &old) < 0) {
+              syslog(LOG_ERR, "[AXFR] zone '%s': out of memory applying the IXFR (%zu records)", domain, standby->count);
+              return -1;
+            }
             break;
           }
         }
@@ -1224,7 +1220,7 @@ int parse_xfr_packet(const uint8_t *packet, size_t packet_len,
         session->is_ixfr = false;
       if (session->is_ixfr && session->is_deleting) {
         standby->count--;                                /* (rec stays in its slot, behind the zone) */
-        const int dr = ixfr_delete_record(standby, &session->ixfr_same, rec);
+        const int dr = ixfr_delete_equal(standby, &session->ixfr_same, rec);
         if (dr < 0) {
           syslog(LOG_ERR, "[AXFR] zone '%s': out of memory applying the IXFR (%zu records)", domain, standby->count);
           return -1;
@@ -1287,7 +1283,7 @@ time_t xfr_expire_deadline(bool transferred, bool has_expire, uint32_t expire_op
  * 戻り値 -1: 何も公開していない (ログ済み。what は "after %s" に入る)。image はここで解放しないので builder に残る。
  * どちらの場合も builder は呼ぶ側が zone_arena_destroy() する (二重に呼んでも安全)。*/
 /* batch 7: max-records, max-records-per-type, max-types-per-name (and max-zone-ttl of a primary zone) apply to a zone that arrives by transfer or
- * from a database as they do to a zone file (BIND: xfrin.c and zone.c both fail on DNS_R_TOOMANYRECORDS).  The transfer calls it before it records
+ * from a database as they do to a zone file (BIND: xfrin.c fails on DNS_R_TOOMANYRECORDS; it does not look at max-records for a file).  The transfer calls it before it records
  * the new serial and timers of the zone, so a refused zone leaves the old version, its serial and its refresh schedule as they were (the primary is
  * asked again at the retry interval).  0 = within the limits, -1 = refused (logged) or out of memory. */
 int zone_limits_gate(zone_db_entry_t *entry, zone_arena_t *builder, const char *what) {

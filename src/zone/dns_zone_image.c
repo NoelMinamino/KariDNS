@@ -133,19 +133,6 @@ static int rec_owner_wire(const dns_record_t *rec, const uint8_t **wire, uint8_t
     return (int)w;
 }
 
-static uint16_t rec_class(const dns_record_t *rec) {
-    uint16_t class_val = rec->class_val;
-    if (class_val == 0) {
-        class_val = 1;
-        if (rec->class_str) {
-            if (strcasecmp(rec->class_str, "CH") == 0) class_val = 3;
-            else if (strcasecmp(rec->class_str, "NONE") == 0) class_val = 254;
-            else if (strcasecmp(rec->class_str, "ANY") == 0) class_val = 255;
-        }
-    }
-    return class_val;
-}
-
 /* the TTL serialize_dns_record() writes for rec with no override */
 static uint32_t rec_ttl(const dns_record_t *rec) {
     uint32_t ttl = rec->ttl_value;
@@ -456,7 +443,7 @@ zone_image_t *zone_image_freeze(const zone_arena_t *a, const char *apex) {
         }
         rr->name_id = id;
         rr->type = r->type_code;
-        rr->class_val = rec_class(r);
+        rr->class_val = dns_record_class(r);
         rr->ttl = rec_ttl(r);
         bool raw = r->generic_data != NULL || r->class_val == DNS_CLASS_KARIDNS_EXT;
         if (raw) rr->flags |= ZONE_IMAGE_RR_RAW;
