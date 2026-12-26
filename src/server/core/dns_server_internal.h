@@ -960,7 +960,7 @@ struct zdir_elem {
   _Atomic(zdir_apex_t *) apex;       /* D1a step 6: the apex of the zone, from a summary (NULL: none).  Replaced under g_zone_db_rebuild_lock; the old block is given back with the garbage of the retired snapshot (a worker may be reading it). */
   _Atomic(zone_ext_shared_t *) sh;   /* DB: the interned settings of the zone (one reference), set when its data leaves memory: a query for the zone while it is out of memory
                                       * is checked against the zone's allow-query from it, before it parks (a zone in memory has its settings in the entry, dbcfg).  Replaced
-                                      * by the next eviction; the old one is given back with the garbage of the retired snapshot, as a reader may hold it. */
+                                      * by the next eviction; the old one is given back with the garbage of the retired snapshot, as a reader may hold it.  Read with zdir_settings() only */
   char name[];                 /* canonical absolute name, lower case, with the trailing dot */
 };
 /* Where a zone's settings (dbcfg) live when its data is not in memory (D1a, decision of milestone 2): the zone_config_t of an entry (169 bytes of
@@ -1086,7 +1086,16 @@ static inline uint8_t zref_state(const zref_t *z) {
   return z->el ? atomic_load_explicit((const _Atomic uint8_t *)&z->el->state, memory_order_acquire) : (uint8_t)ZDIR_ST_ABSENT;
 }
 /* the settings (allow-query, allow-transfer ...) of a zone that is not in memory: the element's, or the interned block of the store's settings id; NULL: none.  Read section only. */
-zone_ext_shared_t *zref_settings(const zref_t *z);
+/* The settings of an element (zdir_elem_t.sh).  NULL and *known: the zone has none.  NULL and not *known: they have not been seen yet (nothing of the zone but its name has come from the database), which
+ * says nothing about who may transfer or change it.  The word has a mark of its own for "none" (zdir_settings_word()), so that one load tells the two apart */
+extern zone_ext_shared_t g_zdir_no_settings;
+static inline zone_ext_shared_t *zdir_settings(const zdir_elem_t *e, bool *known) {
+  zone_ext_shared_t *const sh = atomic_load_explicit(&((zdir_elem_t *)(uintptr_t)e)->sh, memory_order_acquire);
+  if (known) *known = sh != NULL;
+  return sh == &g_zdir_no_settings ? NULL : sh;
+}
+static inline zone_ext_shared_t *zdir_settings_word(zone_ext_shared_t *sh) { return sh ? sh : &g_zdir_no_settings; }
+zone_ext_shared_t *zref_settings(const zref_t *z, bool *known);
 /* a walk of the attach table in a read section that starts again when the table grows (fn returns false: stop, the walk returns false) */
 bool attach_walk(bool (*fn)(zdir_elem_t *el, void *ud), void (*reset)(void *ud), void *ud);
 #ifdef KARIDNS_UNIT_TEST

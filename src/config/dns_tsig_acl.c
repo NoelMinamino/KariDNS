@@ -695,12 +695,14 @@ static aml_t *acl_set_get(const acl_set_t *s, int which) {
  * `zone` is the configuration of the zone that holds the data (the owner's); view_name is the view the client was matched to. */
 typedef struct {
     const acl_set_t *ss, *zs, *vs;
+    bool db;                                 /* a zone of the database */
 } acl_chain_t;
 
 static void acl_chain_of(const server_config_t *cfg, const zone_config_t *zone, const char *view_name, acl_chain_t *ch) {
     ch->ss = NULL;
     ch->zs = &zext(zone)->acl;
     ch->vs = NULL;
+    ch->db = zone && zone->db != ZONE_DB_NOT;
     if (!cfg || !view_name || !view_name[0]) return;
     const view_config_t *v = NULL;
     for (v = cfg->views; v; v = v->next)
@@ -719,11 +721,13 @@ static void acl_chain_of(const server_config_t *cfg, const zone_config_t *zone, 
     }
 }
 
-/* stub, else zone, else view, else options (BIND 9.20 ARM: the lower level "overrides" the higher one) */
+/* stub, else zone, else view, else options (BIND 9.20 ARM: the lower level "overrides" the higher one).  Who may transfer or change a zone of the database is said by its settings alone, within acl-ceiling:
+ * one without a list there refuses everybody, whether it has other settings or none at all */
 static const aml_t *acl_pick(const server_config_t *cfg, const acl_chain_t *ch, int which) {
     aml_t *a;
     if (ch->ss && (a = acl_set_get(ch->ss, which)) != NULL) return a;
     if ((a = acl_set_get(ch->zs, which)) != NULL) return a;
+    if (ch->db && (which == AML_ACL_TRANSFER || which == AML_ACL_UPDATE)) return NULL;
     if (ch->vs && (a = acl_set_get(ch->vs, which)) != NULL) return a;
     return cfg ? acl_set_get(&cfg->acl, which) : NULL;
 }
@@ -795,6 +799,10 @@ static bool transfer_acl_decide(const server_config_t *cfg, const zone_config_t 
         *why = x->db_acl_ceiling ? "the zone's database ACL and the acl-ceiling" : "the zone's own address and key lists";
         return zone_transfer_acl_allows(cfg, zcfg, client_ip, key_name);
     }
+    if (zcfg->db == ZONE_DB_UNSEEN && !acl_in_view_own(cfg, zcfg, view_name, AML_ACL_TRANSFER)) {
+        *why = "the acl-ceiling alone (the settings of the zone are not known yet)";      /* (whatever they allow is within it, and they are asked when they are here) */
+        return ceiling_allows(cfg, client_ip, key_name);
+    }
     const aml_t *l = config_acl_for(cfg, zcfg, view_name, AML_ACL_TRANSFER);
     aml_subject_t s;
     uint8_t b[16];
@@ -847,6 +855,7 @@ bool zone_update_acl_allows_in_view(const server_config_t *cfg, const zone_confi
     const zone_ext_t *x = zext(zcfg);
     bool flat_own = x->allow_update_count > 0 && !x->acl.update;
     if (!acl_in_view_own(cfg, zcfg, view_name, AML_ACL_UPDATE) && (x->db_acl_ceiling || flat_own)) return zone_update_acl_allows(cfg, zcfg, client_ip, key_name);
+    if (zcfg->db == ZONE_DB_UNSEEN && !acl_in_view_own(cfg, zcfg, view_name, AML_ACL_UPDATE)) return ceiling_allows(cfg, client_ip, key_name);      /* (as for a transfer) */
     const aml_t *l = config_acl_for(cfg, zcfg, view_name, AML_ACL_UPDATE);
     if (!l) return false;
     aml_subject_t s;

@@ -300,6 +300,53 @@ static bool up_allowed(const server_config_t *cfg, const char *zone, const char 
     return z && zone_update_acl_allows_in_view(cfg, z, view, ip, key);
 }
 
+/* A zone of the database takes allow-transfer and allow-update from its settings only (docs/karidns.md): the lists of options and the view are no default for it, whether it has other settings or none at all.
+ * What its settings are is not known for one that has only been named: then acl-ceiling decides */
+static void test_database_zones(void) {
+    printf("[TEST] zones of the database: no default from options and the view\n");
+    server_config_t cfg;
+    char txt[2048];
+    static const char fmt[] = KEYS
+        "options { allow-transfer { any; }; allow-update { any; }; allow-query { 192.0.2.7; }; allow-notify { 192.0.2.8; }; database { driver sqlite3; database-file \"/x.db\"; %s }; };"
+        "view \"v1\" { match-clients { 127.0.0.0/8; }; allow-transfer { 192.0.2.0/24; }; allow-update { 192.0.2.0/24; }; };"
+        "view \"v2\" { match-clients { any; }; in-view-settings view; zone \"f.test\" { type master; file \"z\"; }; };";
+    snprintf(txt, sizeof(txt), fmt, "acl-ceiling { 192.0.2.1; key k1; };");
+    CHECK(parse_cfg(txt, &cfg));
+    zone_ext_t other;                        /* settings without a list */
+    memset(&other, 0, sizeof(other));
+    other.db_acl_ceiling = true;
+    const zone_config_t none = { .domain = "d.test.", .type = "master", .db = ZONE_DB_YES }, some = { .domain = "d.test.", .type = "master", .db = ZONE_DB_YES, .ext = &other },
+                        unseen = { .domain = "d.test.", .db = ZONE_DB_UNSEEN }, file = { .domain = "d.test.", .type = "master" };
+    static const char *const views[] = { "v1", "v2", NULL };
+    for (size_t v = 0; v < 3; v++) {
+        for (int k = 0; k < 2; k++) {
+            const char *const key = k ? "k1" : NULL;
+            CHECK(!zone_transfer_acl_allows_in_view(&cfg, &none, views[v], "192.0.2.1", key) && !zone_update_acl_allows_in_view(&cfg, &none, views[v], "192.0.2.1", key));
+            CHECK(!zone_transfer_acl_allows_in_view(&cfg, &some, views[v], "192.0.2.1", key) && !zone_update_acl_allows_in_view(&cfg, &some, views[v], "192.0.2.1", key));
+        }
+        CHECK(!config_acl_for(&cfg, &none, views[v], AML_ACL_TRANSFER) && !config_acl_for(&cfg, &none, views[v], AML_ACL_UPDATE));
+        CHECK(config_acl_for(&cfg, &none, views[v], AML_ACL_QUERY) == cfg.acl.query && config_acl_for(&cfg, &none, views[v], AML_ACL_NOTIFY) == cfg.acl.notify);      /* (these are) */
+        /* not known yet: within the ceiling it is worth reading the zone, and nobody else */
+        CHECK(zone_transfer_acl_allows_in_view(&cfg, &unseen, views[v], "192.0.2.1", NULL) && zone_update_acl_allows_in_view(&cfg, &unseen, views[v], "192.0.2.1", NULL));
+        CHECK(zone_transfer_acl_allows_in_view(&cfg, &unseen, views[v], "198.51.100.1", "k1") && !zone_transfer_acl_allows_in_view(&cfg, &unseen, views[v], "192.0.2.2", NULL));
+        CHECK(!zone_update_acl_allows_in_view(&cfg, &unseen, views[v], "192.0.2.2", "k2"));
+    }
+    /* a zone of the file as before */
+    CHECK(zone_transfer_acl_allows_in_view(&cfg, &file, "v1", "192.0.2.2", NULL) && zone_transfer_acl_allows_in_view(&cfg, &file, "v2", "198.51.100.1", NULL) &&
+          zone_update_acl_allows_in_view(&cfg, &file, "v1", "192.0.2.2", NULL));
+    /* what a secondary of the database has received from its primary is on top of the same zone */
+    zone_config_t *const rx = zone_config_with_received_in_view("d.test.", "v1", &none, &other, &cfg, NULL, 0);
+    CHECK(rx && rx->db == ZONE_DB_YES && !zone_transfer_acl_allows_in_view(&cfg, rx, "v1", "192.0.2.1", NULL));
+    free_zone_config(rx);
+    free_server_config_fields(&cfg);
+    /* no ceiling: nobody, known or not */
+    snprintf(txt, sizeof(txt), fmt, "");
+    CHECK(parse_cfg(txt, &cfg));
+    CHECK(!zone_transfer_acl_allows_in_view(&cfg, &none, "v1", "192.0.2.1", NULL) && !zone_transfer_acl_allows_in_view(&cfg, &unseen, "v1", "192.0.2.1", "k1") &&
+          !zone_update_acl_allows_in_view(&cfg, &unseen, "v1", "192.0.2.1", "k1"));
+    free_server_config_fields(&cfg);
+}
+
 static void test_inheritance(void) {
     printf("[TEST] zone > view > options\n");
     server_config_t cfg;
@@ -605,6 +652,7 @@ int main(void) {
     test_localhost_localnets();
     test_errors();
     test_inheritance();
+    test_database_zones();
     test_flat_and_refs();
     test_text_paths_agree();
     test_no_address_text();

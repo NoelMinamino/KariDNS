@@ -4461,8 +4461,10 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     zone_config_t zc;
     memset(&zc, 0, sizeof(zc));
     zc.domain = (char *)zref_name(not_ready_zone);
-    zone_ext_shared_t *nrsh = zref_settings(not_ready_zone);
+    bool nr_seen;
+    zone_ext_shared_t *nrsh = zref_settings(not_ready_zone, &nr_seen);
     zc.ext = nrsh ? &nrsh->ext : NULL;
+    zc.db = nr_seen ? ZONE_DB_YES : ZONE_DB_UNSEEN;
     tsig_key_t *nr_tkey = (tsig && tsig->status == TSIG_REQ_VALID) ? tsig->key : NULL;
     if (opcode == 4) {
       /* NOTIFY: the zone is a primary (a zone that is a secondary is never taken out of memory), so as for a primary zone in memory (below, BIND
@@ -4595,7 +4597,8 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
         xfr_log_denied(client_ip, qe_client_port(), zref_name(not_ready_zone), 1, 251, XD_BAD_REQUEST, (uint32_t)shape);
         return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, qs.echo, &edns, is_tcp, cfg);
       }
-      const zdir_apex_t *iap = (not_ready_zone->el ? atomic_load_explicit(&not_ready_zone->el->apex, memory_order_acquire) : NULL);
+      /* (nothing is answered from the summary for a zone whose settings are not known: only acl-ceiling was asked above) */
+      const zdir_apex_t *iap = (nr_seen && not_ready_zone->el ? atomic_load_explicit(&not_ready_zone->el->apex, memory_order_acquire) : NULL);
       if (iap) {
         const size_t alimit = edns_udp_limit_nocookie(&edns, is_tcp, cfg, view, client_ip, max_res_len, res_cap);
         const size_t tsig_limit = tsig ? tsig->res_limit : 0;

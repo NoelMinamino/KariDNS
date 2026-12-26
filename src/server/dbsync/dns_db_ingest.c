@@ -4698,7 +4698,7 @@ static bool reeval_cb(void *ud, const char *view, const dbreg_zone_t *z) {
     const zone_config_t *dc = atomic_load_explicit(&zdir_entry(z)->dbcfg, memory_order_acquire);
     if (dc && dc->ext_shared) x = dc->ext;
   } else {
-    zone_ext_shared_t *sh = atomic_load_explicit(&((dbreg_zone_t *)z)->sh, memory_order_acquire);
+    zone_ext_shared_t *sh = zdir_settings(z, NULL);
     if (sh) x = &sh->ext;
   }
   if (!x) return true;
@@ -4733,7 +4733,7 @@ static bool apexw_cb(void *ud, const char *view, const dbreg_zone_t *z) {
   if ((z->kind & ZDIR_K_STORED) || zdir_entry(z) || atomic_load_explicit((_Atomic(zdir_apex_t *) *)&z->apex, memory_order_relaxed) || (z->flags & (ZDIR_F_DELETED | ZDIR_F_WARM | ZDIR_F_NOAPEX)) || !z->digest || z->shadowed ||
       atomic_load_explicit((_Atomic uint8_t *)&z->state, memory_order_relaxed) == ZDIR_ST_ERROR || strlen(z->name) > PARK_ZONE_MAX || strlen(view) > PARK_VIEW_MAX)
     return true;
-  if (!dbreg_apex_wanted_cfg(c->cfg, view, z->name, atomic_load_explicit((_Atomic(zone_ext_shared_t *) *)&z->sh, memory_order_acquire))) return true;
+  if (!dbreg_apex_wanted_cfg(c->cfg, view, z->name, zdir_settings(z, NULL))) return true;
   snprintf(c->item[c->n].view, sizeof(c->item[0].view), "%s", view);
   snprintf(c->item[c->n].zone, sizeof(c->item[0].zone), "%s", z->name);
   c->n++;

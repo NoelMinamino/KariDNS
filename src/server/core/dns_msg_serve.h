@@ -246,17 +246,19 @@ static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t
       /* a zone of the database that is in the directory without its data (memory-limit): the allow-transfer / TSIG checks below are made with the
        * settings the element kept, before anything is read for the transfer (the same order as allow-query for a parked query: a client that is
        * refused costs no fetch).  If the data comes into memory meanwhile, the transfer thread finds it there (db_ingest_xfr_await()). */
-      zone_ext_shared_t *nsh = zref_settings(&xfr_zr);
+      bool seen;
+      zone_ext_shared_t *nsh = zref_settings(&xfr_zr, &seen);
       memset(&xfr_nr_zc, 0, sizeof(xfr_nr_zc));
       xfr_nr_zc.domain = (char *)zref_name(&xfr_zr);
       xfr_nr_zc.ext = nsh ? &nsh->ext : NULL;
+      xfr_nr_zc.db = seen ? ZONE_DB_YES : ZONE_DB_UNSEEN;
       zcfg = &xfr_nr_zc;
       xfr_el = xfr_zr.el;
       xfr_nr = true;
-      /* A zone whose settings are not known here (a record that is known and has no body yet, a settings id the store has no text for, an element without settings) has been judged by the view's and
-       * options' allow-transfer alone, and the zone's own (a profile that denies, acl-ceiling) is not in that check.  Whatever the zone is allowed by the view is checked again against the zone's own settings
+      /* A zone whose settings are not known here (a record that is known and has no body yet, a settings id the store has no text for, an element that has been named only) has been judged by
+       * acl-ceiling alone (ZONE_DB_UNSEEN), which nothing that a zone of the database allows can pass.  Whoever is within it is checked again against the zone's own settings
        * when its entry is there, before a byte of it is sent (axfr_worker_thread()). */
-      xfr_recheck = nsh == NULL;
+      xfr_recheck = !seen;
     }
   }
   bool is_synthetic_zone = (zcfg && zcfg->type &&

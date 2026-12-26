@@ -11407,6 +11407,7 @@ zone_config_t *zone_config_with_received_in_view(const char *domain, const char 
   c->type = strdup(base && base->type ? base->type : "slave");
   c->file = base && base->file ? strdup(base->file) : NULL;
   c->is_catalog = base ? base->is_catalog : false;
+  c->db = base ? base->db : ZONE_DB_NOT;
   zone_ext_t *x = zone_ext_clone(zext(base));
   if (!c->domain || !c->type || (base && base->file && !c->file) || !x) {
     if (x) free_zone_ext(x);

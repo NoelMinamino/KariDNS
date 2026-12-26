@@ -506,12 +506,20 @@ typedef struct zone_ext {
 /* transfer-acl-match / update-acl-match values (zone_ext_t) */
 enum { ACL_MATCH_DEFAULT = 0, ACL_MATCH_ANY = 1, ACL_MATCH_ALL = 2 };
 
+/* zone_config_t.db */
+enum {
+  ZONE_DB_NOT = 0,
+  ZONE_DB_YES,
+  ZONE_DB_UNSEEN   /* its data is not in memory, and its settings are not known: ext == NULL does not say that it has none.  Until they are, acl-ceiling says who may not */
+};
+
 typedef struct zone_config {
   char *domain;
   char *file;
   char *type;
   bool is_catalog;
   bool ext_shared; /* ext points to the zone_ext_t at the start of a zone_ext_shared_t (reference counted, DB zones) */
+  uint8_t db;      /* ZONE_DB_*: a zone of the database, whether it has settings of its own (ext) or none.  allow-transfer and allow-update of options and the view are no default for it */
   uint32_t alloc_bytes; /* 0.7 B2: what the allocator holds for this block and its two strings, when db_zone_config_new_kind() made it (0: any other; zone_entry_fixed_now() adds it).  In the padding: sizeof stays 48 */
   zone_ext_t *ext; /* NULL = 全オプション既定。直接読まず zext() を使う */
   struct zone_config *next;
