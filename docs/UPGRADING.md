@@ -38,7 +38,7 @@ check (6). Section 6 also has the roll back.
 
 - **An empty address match list matches nobody**, as in BIND: look for `{ }` and for an `acl` without an element in `match-clients`, in `allow-transfer` beside a `tsig-key` and in the `ecs-trusted-resolvers` of a zone, where 0.7 took it as if the statement were not there.
 - **A database zone takes no `allow-transfer` and `allow-update` from `options` or `view`**: secondaries that relied on them need the metadata of the zone (`ALLOW-AXFR-FROM`, `TSIG-ALLOW-AXFR`) or a profile, and `acl-ceiling`.
-- **`none` in a list is `!any`**, as in BIND: nothing behind it counts. Write it only where nobody is meant, or take it out.
+- **`none` in a list is `!any`**, as in BIND: nothing behind it counts. Write it only where nobody is meant, or take it out. `!none` is `any`: a list with it lets everybody in at that place (0.7.x: it matched nobody).
 - **Beside the `allow-transfer` of an in-view zone (`in-view-settings view`) the `tsig-key` of the zone behind it is no way in any more**: when a secondary uses that key and the list has no addresses, name the key in the list.
   Over a zone of the database such a list decides alone, as the manual says; 0.7 asked for the key of its metadata (`AXFR-MASTER-TSIG`) beside addresses.
 
