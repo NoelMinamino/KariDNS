@@ -13,7 +13,11 @@
 #                                                         that connection) that it has a transfer, as nothing else is sent there: "whole=N refused=N"
 #   xot_client.pl PORT hoard  ZONE N FILE [ixfr NAME]    asks for ZONE N times (ixfr: with a serial that is up to date, behind two queries for NAME TXT), reads nothing at all, makes FILE and stays until
 #                                                         FILE.go is there: "cut", or "open" when nobody has ended the connection
-#   xot_client.pl PORT leave  ZONE N                      N clients one after the other, which ask and close at once, every second one after the first octets: "left=N"
+#   xot_client.pl PORT leave  ZONE N                      N clients one after the other, which ask and close at once, every second one after the first octets: "left=N".  They leave as
+#                                                         one does whose process ends: a FIN, two of three with a close_notify before it, and then a reset.  The reset is their own (SO_LINGER).  Else
+#                                                         the kernel here sends it, when the next octets of the zone come for the closed socket, and that one sends 200 a second at most for the
+#                                                         whole host (net.inet.icmp.icmplim): a program beside the test that connects to a closed port again and again uses them up, and the server
+#                                                         has half open connections, and transfers that run, until its kernel gives them up, some minutes later
 #   xot_client.pl PORT stall  ZONE FILE                   asks, reads nothing, makes FILE when the answer has begun, and goes on when FILE.go is there (a client that is to be cut while it waits):
 #                                                         "whole", or "cut close_notify=0|1"
 #   xot_client.pl PORT slow   ZONE OCTETS SECONDS         reads up to the last OCTETS, and then 800 of them a second for SECONDS: "whole seconds=N"
@@ -21,7 +25,7 @@
 # Exit status 1 when a connection cannot be made.  A message that is none, or not of this client, ends it with a line "BAD ...".
 use strict;
 use warnings;
-use Socket qw(SOL_SOCKET SO_RCVBUF);
+use Socket qw(SOL_SOCKET SO_RCVBUF SO_LINGER);
 use Time::HiRes qw(sleep time);
 BEGIN { eval { require IO::Socket::SSL; IO::Socket::SSL->import(); 1 } or do { print "SKIP: no IO::Socket::SSL\n"; exit 0 } }
 
@@ -185,7 +189,10 @@ eval {
             my $s = dial(rcvbuf => 8192);
             put($s, query(7, $zone, 252));
             sysread $s, my $some, 100 if $i % 2;      # (as many as come: a refusal is shorter)
-            $s->close(SSL_no_shutdown => $i % 3 == 0);
+            setsockopt $s, SOL_SOCKET, SO_LINGER, pack('ii', 1, 0) or die "BAD SO_LINGER: $!\n";
+            Net::SSLeay::shutdown($s->_get_ssl_object) if $i % 3;
+            shutdown $s, 1;                           # (the server's kernel acknowledges a FIN at once, and only then the reset behind it is the one it expects: RFC 5961 3.2)
+            $s->close(SSL_no_shutdown => 1);
             $done++;
         }
         print "left=$done\n";
