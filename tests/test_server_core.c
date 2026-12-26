@@ -6113,6 +6113,13 @@ static ssize_t aio_probe_sendmsg(int fd, const struct msghdr *m, int flags) {
 
 // 16. async_io_pool & enqueue_async_io_task Test
 // ----------------------------------------------------------------------------
+/* A thread of the pool writes down how long its query took after the answer has gone (async_svc_note(): 1 ms at least).  Until it has, a value stored here can be changed by it */
+static void aio_wait_noted(void) {
+    for (int i = 0; i < 10000 && atomic_load(&g_async_svc_ms) == 0; i++) usleep(1000);
+    assert(atomic_load(&g_async_svc_ms) > 0);
+    atomic_store(&g_async_svc_ms, 0);
+}
+
 static void test_async_io_pool_and_tasks(void) {
     printf("[TEST] Server Core: async_io_pool & enqueue_async_io_task...\n");
 
@@ -6211,6 +6218,7 @@ static void test_async_io_pool_and_tasks(void) {
     atomic_store(&g_aio_probe_sends, 0);
     atomic_store(&g_aio_probe_in_rcu, 0);
     g_ipc_sendmsg_fn = aio_probe_sendmsg;
+    atomic_store(&g_async_svc_ms, 0);
     bool enq_ok = enqueue_async_io_task(&udp_task) == ASYNC_ADMIT_OK;
     assert(enq_ok == true);
 
@@ -6227,6 +6235,7 @@ static void test_async_io_pool_and_tasks(void) {
     g_ipc_sendmsg_fn = saved_send;
     assert(atomic_load(&g_aio_probe_sends) == 1);
     assert(atomic_load(&g_aio_probe_in_rcu) == 0);   /* 0 sends inside the read section */
+    aio_wait_noted();
     close(sp_udp[0]);
     close(sp_udp[1]);
 
@@ -6274,6 +6283,7 @@ static void test_async_io_pool_and_tasks(void) {
     assert(tcp_got > 2); // 2-byte prefix + DNS message
     assert(tcp_got == 2 + (((size_t)tcp_rx[0] << 8) | tcp_rx[1]));
     close(sp_tcp[1]);
+    aio_wait_noted();
 
     /* 0.7 #402: a task whose zone budget is already over (it waited in KariDNS) is not queued: ASYNC_ADMIT_LATE, nothing taken (b21495d: queued and
      * answered late) */
@@ -6292,7 +6302,6 @@ static void test_async_io_pool_and_tasks(void) {
 
     /* 0.8 A3: the time of a query counts for the estimate of how long the others wait; that of an update (DNS over TLS) does not: it can take seconds, and queries that would be in time were
      * dropped after it */
-    assert(atomic_load(&g_async_svc_ms) > 0);
     for (int upd = 0; upd < 2; upd++) {
         int sp[2];
         assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
