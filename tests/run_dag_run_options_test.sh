@@ -1,0 +1,128 @@
+#!/bin/sh
+# run_dag_run_options_test.sh - the options that hold for every query, and the end of a huge +tries, as dig 9.20
+#
+# dag took -p, -4, -6, -b, -y and -k as options of one query, a type or class after -t / -c or before the first name in its own way, and dropped the names of the
+# command line with -f; with +tries=4294967295 at a port nobody listens on it did not end.
+#   1. which queries reach the server (tests/mock_dns_log.pl), with what port, type, class, key and source port, and the exit status
+#   2. the same command lines with dig 9.20 (SKIP without it)
+#   3. "too many lookups" after 64 repeats, its status, and what is not counted
+# Bounded waits only.  SKIP without perl.
+#
+# Usage: sh tests/run_dag_run_options_test.sh      (DAG=./dag-asan, DIG=... for other builds)
+set -u
+. "$(dirname "$0")/lib_proc.sh"
+cd "$(dirname "$0")/.." || exit 1
+DAG="${DAG:-./dag}"; DIG="${DIG:-dig}"
+command -v perl >/dev/null 2>&1 || { echo "SKIP: no perl"; exit 0; }
+[ -x "$DAG" ] || kari_make dag >/dev/null 2>&1 || { echo "FAIL: no $DAG"; exit 1; }
+W=$(mktemp -d "${TMPDIR:-/tmp}/dag_runopt.XXXXXX") || exit 1
+PIDS=""
+cleanup() { for p in $PIDS; do pkill -9 -P "$p" 2>/dev/null; kill -9 "$p" 2>/dev/null; done; rm -rf "$W"; }
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+FAILED=0
+CHECKS=0
+fail() { printf 'FAIL: %s\n' "$*"; FAILED=$((FAILED + 1)); }
+P1=$(kari_port 1); P2=$(kari_port 2); BP=$(kari_port 3); NOBODY=$(kari_port 4)
+perl tests/mock_dns_log.pl "$P1" "$P2" "$BP" >> "$W/log" 2>&1 & PIDS="$!"
+kari_wait_log "$W/log" '^ready' 10 || { cat "$W/log"; echo "FAIL: mock_dns_log.pl did not start"; exit 1; }
+for k in 1 2; do eval "K$k=hmac-sha256:k$k:c2VjcmV0c2VjcmV0c2VjcmV0"; done
+printf 'key k3 { algorithm hmac-sha256; secret "c2VjcmV0c2VjcmV0c2VjcmV0"; };\n' > "$W/k3"
+SERVER=@127.0.0.1
+
+# one CASE: WHO LABEL STATUS "what reaches the server" "lines of the batch file, ; between them" arguments...   (the word FILE: that file)
+one() {
+    who=$1; label=$2; want=$3; got=$4; batch=$5; shift 5
+    [ -z "$batch" ] || printf '%s\n' "$batch" | tr ';' '\n' > "$W/batch"
+    n=$#
+    while [ "$n" -gt 0 ]; do
+        a=$1; shift; [ "$a" = FILE ] && a="$W/batch"
+        set -- "$@" "$a"; n=$((n - 1))
+    done
+    : > "$W/log"
+    if [ "$who" = dig ]; then
+        timeout 60 "$DIG" -r "$SERVER" +tries=1 +time=2 +nocookie +noedns "$@" > "$W/out" 2>&1 < /dev/null; rc=$?
+    else
+        timeout 60 "$DAG" -r "$SERVER" +tries=1 +time=2 +nocookie +noedns +nohexdump "$@" > "$W/out" 2>&1 < /dev/null; rc=$?
+    fi
+    seen=$(tr '\n' ' ' < "$W/log"); seen=${seen% }
+    CHECKS=$((CHECKS + 1))
+    [ "$rc" -eq "$want" ] && [ "$seen" = "$got" ] || fail "$who, $label: status $rc ($want), '$seen' ('$got' expected): $(grep -v '^;\|^$' "$W/out" | head -3)"
+}
+
+# cases WHO: the command lines that dag and dig run alike
+cases() {
+    w=$1
+    one "$w" "-p holds for the query before it" 0 "a.test:p1:t1 b.test:p1:t1" "" -p "$P2" a.test -p "$P1" b.test
+    one "$w" "-k after a query" 0 "a.test:p1:t1:key=k3 b.test:p1:t1:key=k3" "" -p "$P1" a.test -k "$W/k3" b.test
+    one "$w" "-k beats -y" 0 "a.test:p1:t1:key=k3" "" -p "$P1" -k "$W/k3" -y "$K1" a.test
+    one "$w" "the last -y" 0 "a.test:p1:t1:key=k2 b.test:p1:t1:key=k2" "" -p "$P1" -y "$K1" a.test -y "$K2" b.test
+    one "$w" "-c, -t before -q" 0 "a.test:p1:t15:c3 b.test:p1:t15:c3" "" -p "$P1" -c CH -t MX -q a.test -q b.test
+    one "$w" "a type before, one after a name" 0 "a.test:p1:t2 b.test:p1:t15 c.test:p1:t15" "" -p "$P1" MX a.test NS b.test c.test
+    one "$w" "type and class after a name" 0 "a.test:p1:t15:c3 b.test:p1:t1" "" -p "$P1" a.test MX CH b.test
+    one "$w" "a word after -t is a name" 0 "a.test:p1:t15 NS:p1:t1" "" -p "$P1" a.test -t MX NS
+    one "$w" "-x keeps -c and -t" 0 "1.2.0.192.in-addr.arpa:p1:t16:c3" "" -p "$P1" -c CH -t TXT -x 192.0.2.1
+    one "$w" "no name: . NS" 0 ".:p1:t2" "" -p "$P1" MX
+    one "$w" "-4 holds for the query before it" 0 "a.test:p1:t1 b.test:p1:t1" "" -p "$P1" a.test -4 b.test
+    one "$w" "-4 with -6" 1 "" "" -p "$P1" a.test -4 -6
+    one "$w" "a name and -f" 0 "z.test:p1:t1 a.test:p1:t1" "a.test" -p "$P1" -f FILE z.test
+    one "$w" "a global type and -f" 0 "a.test:p1:t15 b.test:p1:t16 c.test:p1:t15" "a.test;b.test TXT;c.test" -p "$P1" -t MX -f FILE
+    one "$w" "-p of the first line: all" 0 "z.test:p2:t1 a.test:p2:t1 b.test:p2:t1" "-p $P2 a.test;b.test" -p "$P1" z.test -f FILE
+    one "$w" "-p of a later line stays" 0 "z.test:p1:t1 a.test:p1:t1 b.test:p2:t1 c.test:p2:t1" "a.test;-p $P2 b.test;c.test" -p "$P1" z.test -f FILE
+    one "$w" "-k on a later line: nothing" 0 "a.test:p1:t1 b.test:p1:t1" "a.test;-k $W/k3 b.test" -p "$P1" -f FILE
+    one "$w" "-y of the command line stays" 0 "a.test:p1:t1:key=k2 b.test:p1:t1:key=k2" "-y $K2 a.test;b.test" -p "$P1" -y "$K1" -f FILE
+    one "$w" "a type before the first name of a line" 0 "a.test:p1:t15 b.test:p1:t1" "MX a.test b.test" -p "$P1" -f FILE
+    one "$w" "-t closes its line only" 0 "a.test:p1:t15 NS:p1:t1 b.test:p1:t2" "-t MX a.test NS;b.test NS" -p "$P1" -f FILE
+    one "$w" "the other family on a later line" 1 "a.test:p1:t1 b.test:p1:t1" "a.test;-4 b.test;-6 c.test;d.test" -p "$P1" -f FILE
+    one "$w" "a bad value on the first line" 1 "" "-p x a.test;b.test" -p "$P1" z.test -f FILE
+    one "$w" "no such file" 8 "" "" -p "$P1" z.test -f "$W/none"
+    one "$w" "the last -f" 0 "a.test:p1:t1" "a.test" -p "$P1" -f "$W/none" -f FILE
+}
+
+# ---------------------------------------------------------------- 1. dag
+cases dag
+# -b: every query from that port (dig cannot send the second one from the same port while its first socket is open)
+one dag "-b holds for the query before it" 0 "a.test:p1:t1:src b.test:p1:t1:src" "" -p "$P1" a.test -b "127.0.0.1#$BP" b.test
+one dag "-b of a later line stays" 0 "a.test:p1:t1 b.test:p1:t1:src c.test:p1:t1:src" "a.test;-b 127.0.0.1#$BP b.test;c.test" -p "$P1" -f FILE
+one dag "-k on a later line is said" 0 "a.test:p1:t1 b.test:p1:t1" "a.test;-k $W/k3 b.test" -p "$P1" -f FILE
+grep -q "^dag: -k on line 2 of the batch file has no effect" "$W/out" || fail "-k on line 2: $(cat "$W/out")"
+SERVER=@localhost
+one dag "-4 after a name" 0 "a.test:p1:t1 b.test:p1:t1" "" -p "$P1" a.test -4 b.test
+SERVER=@127.0.0.1
+
+# ---------------------------------------------------------------- 2. dig
+if "$DIG" -v 2>&1 | grep -q '^DiG 9\.20'; then
+    cases dig
+else
+    echo "SKIP: no dig 9.20: not compared"
+fi
+
+# ---------------------------------------------------------------- 3. WHO LABEL STATUS ATTEMPTS arguments...: the lines about a failed attempt, and "too many lookups" at the end when ATTEMPTS is 65
+limit() {
+    who=$1; label=$2; want=$3; attempts=$4; shift 4
+    if [ "$who" = dig ]; then
+        timeout 60 "$DIG" -r @127.0.0.1 +nocookie +time=1 "$@" > "$W/out" 2>&1 < /dev/null; rc=$?; end="dig: too many lookups"
+    else
+        timeout 60 "$DAG" -r @127.0.0.1 +nocookie +time=1 +nohexdump "$@" > "$W/out" 2>&1 < /dev/null; rc=$?; end="dag: too many lookups"
+    fi
+    n=$(grep -c 'refused\|end of file' "$W/out")
+    CHECKS=$((CHECKS + 1))
+    [ "$attempts" -eq 65 ] || end=""
+    last=$(grep -c 'too many lookups' "$W/out")
+    [ "$rc" -eq "$want" ] && [ "$n" -eq "$attempts" ] && { [ -z "$end" ] && [ "$last" -eq 0 ] || [ "$(tail -1 "$W/out")" = "$end" ]; } ||
+        fail "$who, $label: status $rc ($want), $n attempts ($attempts): $(tail -2 "$W/out")"
+}
+perl tests/mock_xfr_cut.pl "$(kari_port_outside 5)" > "$W/cut" 2>&1 & PIDS="$PIDS $!"
+kari_wait_log "$W/cut" '^port ' 10 || { cat "$W/cut"; echo "FAIL: mock_xfr_cut.pl did not start"; exit 1; }
+CP=$(sed -n 's/^port //p' "$W/cut")
+HUGE=+tries=4294967295
+limits() {
+    w=$1
+    limit "$w" "refused over TCP, the next query is not asked" 9 65 -p "$NOBODY" +tcp "$HUGE" a.test A b.test A
+    limit "$w" "a cut transfer" 1 65 -p "$CP" "$HUGE" eof1.zone.test AXFR
+    limit "$w" "a UDP answer that is refused is not counted" 9 70 -p "$NOBODY" +notcp +tries=70 a.test A
+}
+limits dag
+if "$DIG" -v 2>&1 | grep -q '^DiG 9\.20'; then limits dig; fi
+
+if [ "$FAILED" -eq 0 ]; then echo "PASS: run_dag_run_options_test ($CHECKS checks)"; else echo "FAILED: $FAILED of $CHECKS"; fi
+[ "$FAILED" -eq 0 ]

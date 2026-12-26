@@ -1016,6 +1016,7 @@ register_test "dag" "sh" "tests/run_dag_trace_nssearch_opts_test.sh" "dag +trace
 register_test "dag" "sh" "tests/run_dag_trace_nssearch_tcp_test.sh" "dag +trace / +nssearch TCP validation suite"
 register_test "dag" "sh" "tests/run_dag_system_resolver_test.sh" "the names that dag looks up at the resolver of the system (+trace, +nssearch, @name, --replay) are asked in plain DNS whatever +tls or +https says, as dig 9.20; the chroot part needs root on FreeBSD and 127.0.0.53" "group:alias"   # a loopback alias
 register_test "dag" "sh" "tests/run_dag_axfr_cut_test.sh" "A zone transfer that is cut before its last SOA (over TCP, TLS and HTTP, with -f, +short, +yaml, a TSIG, --replay) is no success of dag: status 9 and the words of dig 9.20"
+register_test "dag" "sh" "tests/run_dag_run_options_test.sh" "-p, -4, -6, -b, -y, -k, a type or class before the first name and -f hold as in dig 9.20; a huge +tries ends with too many lookups"
 register_test "dag" "sh" "tests/run_dag_trace2_test.sh" "dag +trace2 iterative resolution over a KariDNS delegation tree (needs 127.0.0.2-5)" "group:alias"   # loopback aliases (ifconfig lo0 alias): one at a time
 register_test "dag" "sh" "tests/run_dag_udp_id_mismatch_discard_test.sh" "dag UDP transaction ID mismatch packet discard and retry"
 register_test "dag" "sh" "tests/run_dag_udp_spoofing_source_test.sh" "dag UDP spoofing source rejection per RFC 5452"

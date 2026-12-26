@@ -106,6 +106,8 @@ Differences from 0.7.2.
 - `dag +keepopen`: a kept connection that says nothing in time is not opened again (0.7.x: `end of file` and a second wait), as `dig`.
 - `dag` refuses a value that is no number or too large (`+time=x`, `+tries=-1`, `-p 65536`, `+ednsopt=65536`, ...) as `dig`: exit status 10, or 1, and no query (0.7.x: the option was passed over). `+ednsopt=NSID` is option 3 (0.7.x: 0).
 - With several queries (a command line, `-f`) `dag` exits as `dig`: with 9 only when the last one got no server or a cut answer (0.7.x: when any did).
+- As `dig`: `-p`, `-4`, `-6`, `-b`, `-y`, `-k` hold for every query (also of later `-f` lines); a type or class before the first name too, after a name it is that one's; no name means `. NS`; `-f` keeps the command line's queries (0.7.x: each per query).
+- `dag` asks a name again at most 64 times and then says `too many lookups`, as `dig`, so a huge `+tries` ends.
 - `dag @name` asks the next address of the name when the first does not answer, with `+nofail` also after a SERVFAIL, as `dig` (0.7.x: only the first).
 - `dag +short` with one server prints data only: no comparison summary, and after a truncated UDP answer the TCP answer alone, as `dig` (0.7.x: both; a list `@a,b` has the summary as before). `BADCOOKIE` / `BADVERS` remarks are hidden by `+short`, `+yaml`, `+nocomments` and `+noall`, as `dig`; `+yaml` has no headline for each server of a list.
 - `dag @name` looks the name up once, as `dig`: with a system resolver that does not answer it gives up after 15 seconds on FreeBSD (0.7.x: 60).

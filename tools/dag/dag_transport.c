@@ -168,6 +168,7 @@ void send_proxyv2_if_enabled(int sock, const query_opts_t *qo, bool is_tcp) {
  * 6. Networking
  * ==================================================================== */
 int g_last_socket_family = AF_INET;
+bool g_dag_no_connection;   /* the last connection (UDP, TCP or the TLS handshake) was not made */
 dag_answer_check_fn g_dag_answer_check = NULL;
 dag_discard_dump_fn g_dag_discard_dump = NULL;
 struct timespec g_dag_query_time;
@@ -319,6 +320,7 @@ static int bind_local_source(int sock, int family, const char *server, int port,
 
 int connect_udp(const char *server, int port, int pref_family, const char *bind_addr, int bind_port, struct sockaddr_storage *dest, socklen_t *dest_len) {
     int family = AF_INET;
+    g_dag_no_connection = true;
     if (!resolve_server_addr(server, port, pref_family, dest, dest_len, &family, true)) return -1;
     g_last_socket_family = family;
     int sock = socket(family, SOCK_DGRAM, 0);
@@ -338,6 +340,7 @@ int connect_udp(const char *server, int port, int pref_family, const char *bind_
         close(sock);
         return -1;
     }
+    g_dag_no_connection = false;
     return sock;
 }
 
@@ -356,6 +359,7 @@ int connect_tcp(const char *server, int port, const query_opts_t *qo, int timeou
     int bind_port = qo ? qo->bind_port : 0;
     int pref_family = qo ? qo->pref_family : AF_UNSPEC;
     struct sockaddr_storage dest; socklen_t dest_len; int family = AF_INET;
+    g_dag_no_connection = true;
     if (!resolve_server_addr(server, port, pref_family, (struct sockaddr_storage *)&dest, &dest_len, &family, true)) return -1;
     g_last_socket_family = family;
     int sock = socket(family, SOCK_STREAM, 0);
@@ -428,6 +432,7 @@ int connect_tcp(const char *server, int port, const query_opts_t *qo, int timeou
 #endif
 
     set_socket_timeouts(sock, timeout_sec);
+    g_dag_no_connection = false;
     return sock;
 }
 
@@ -767,6 +772,7 @@ static SSL *establish_tls(int tcp_sock, const query_opts_t *qo, const char *serv
     }
     SSL *ssl = SSL_new(ctx);
     if (!ssl) return NULL;
+    g_dag_no_connection = true;   /* (until the handshake and the certificate are through) */
     SSL_set_fd(ssl, tcp_sock);
 
     // RFC 7858 §3.1: DoT クライアントは ALPN "dot" を送信する (DoH時は除く)
@@ -814,6 +820,7 @@ static SSL *establish_tls(int tcp_sock, const query_opts_t *qo, const char *serv
         SSL_free(ssl);
         return NULL;
     }
+    g_dag_no_connection = false;
     return ssl;
 }
 

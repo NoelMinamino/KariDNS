@@ -3546,6 +3546,18 @@ static int axfr_next_message(int tcp_sock, const query_opts_t *qo, const uint8_t
     }
 }
 
+/* dig (LOOKUP_LIMIT): a name is asked again at most 64 times - a repeat over TCP, TLS or HTTPS or after a connection that was not made, a retry after an answer
+ * (TC, BADCOOKIE, BADVERS), the next name of the search list; a UDP query that timed out is not counted - and then the whole run ends.  The status: 9 when there
+ * was no connection, else 1.  So +tries=4294967295 ends */
+#define DAG_LOOKUP_LIMIT 64
+static int g_lookups;
+static void dag_another_lookup(void) {
+    if (++g_lookups <= DAG_LOOKUP_LIMIT) return;
+    fflush(stdout);
+    fprintf(stderr, "dag: too many lookups\n");
+    exit(g_dag_no_connection ? 9 : 1);
+}
+
 KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const char *qtype_s, const char *server, int port,
                     bool use_tcp, bool norecurse,
                     bool adflag, bool cdflag, bool aaflag, bool tcflag, bool zflag,
@@ -3644,6 +3656,7 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
     const bool show_notes = !dopt->short_mode && !dopt->yaml && (qtype == 252 || qtype == 251 ? dopt->xfr_comments : dopt->show_comments);   /* the remarks between two attempts, as in dig */
     dag_server_first_address();
 
+    bool repeat = false;   /* the next attempt asks the same address again (dig: a new lookup) */
     do {
         retry_tcp = false;
         xfr_retry = false;
@@ -3686,6 +3699,9 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
         /* dig: the first address of the name has all of +tries, each one after it has one */
         while (attempts < max_tries || (!xfr_begun && dag_server_next_address(server, eff_qo.pref_family) && (attempts = max_tries - 1, true))) {
             attempts++;
+            if (repeat && (use_tcp || eff_qo.use_tls || eff_qo.use_doh || g_dag_no_connection)) dag_another_lookup();
+            repeat = attempts < max_tries;
+            g_dag_no_connection = false;
             bool tcp_eof_reported = false; /* X-43: dig prints no "retrying" line after a TCP end of file */
             g_dag_recv_error = NULL;
             if (eff_qo.use_doh) {
@@ -3758,6 +3774,7 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
                                       pkt, pkt_len, no_hexdump_query, &preamble_done, &start_ts);
             }
             if (show_notes) printf(";; BADCOOKIE, retrying%s.\n", bc_round ? " in TCP mode" : "");
+            dag_another_lookup();
             if (bc_round) use_tcp = true;
             eff_qo.server_cookie_len = bc_edns.server_cookie_len;
             memcpy(eff_qo.server_cookie, bc_edns.server_cookie, bc_edns.server_cookie_len);
@@ -3779,6 +3796,7 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
                     if (show_notes) printf(";; BADVERS, retrying with EDNS version %d.\n", eff_qo.edns_version - 1);
                 }
                 eff_qo.edns_version -= 1;
+                dag_another_lookup();
                 pkt_len = build_and_sign_query(pkt, sizeof(pkt), qname, qtype, &eff_qo, request_mac, &request_mac_len);
                 /* dig は再送を新しい問い合わせとして送る: +keepopen でなければ前の TCP 接続は使わない */
                 if (!qo->keep_tcp_open) close_cached_tcp();
@@ -3810,6 +3828,7 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
                 preamble_carry = preamble_done;
                 xfr_attempts = attempts - 1;
                 xfr_retry = true;
+                repeat = false;   /* (the next address, not the same again) */
                 continue;
             }
         }
@@ -4141,6 +4160,7 @@ KARIDNS_TOOL_FN int run_test(const char *test_name, const char *qname, const cha
                 use_tcp = true;
                 retry_tcp = true;
                 tc_retried = true;
+                repeat = true;
             }
         }
     } while (retry_tcp || xfr_retry);
@@ -4778,6 +4798,7 @@ KARIDNS_TOOL_FN int run_single_job(const char *qname, const char *qtype_s, const
     for (int ci = 0; ci < candidate_count; ci++) {
         const char *cur_qname = search_candidates[ci];
         int cand_row_start = g_server_count;
+        if (ci > 0) dag_another_lookup();   /* (the answer before it came: the status of one too many is 1) */
         qo.search_more = (ci < candidate_count - 1);
         qo.no_cmd_banner = (ci > 0 && dopt->show_query_message);
 
@@ -4786,6 +4807,7 @@ KARIDNS_TOOL_FN int run_single_job(const char *qname, const char *qtype_s, const
                 const char *server = servers[si];
                 int srv_port = server_ports[si];
                 bool is_last = (si == server_count - 1);
+                if (si > 0) g_lookups = 0;
 
                 int rc = run_test(NULL, cur_qname, qtype_s, server, srv_port, use_tcp, norecurse,
                                   adflag, cdflag, aaflag, tcflag, zflag,
@@ -4809,7 +4831,8 @@ KARIDNS_TOOL_FN int run_single_job(const char *qname, const char *qtype_s, const
             for (int si = 0; si < server_count; si++) {
                 const char *server = servers[si];
                 int srv_port = server_ports[si];
-                
+                if (si > 0) g_lookups = 0;
+
                 if (server_count > 1 && !dopt->yaml) {   /* (+yaml: a document) */
                     printf("\n;; ===============================================\n");
                     printf(";; Server: %s\n", server);
@@ -5213,6 +5236,14 @@ void dag_resolve_transport(query_spec_t *spec) {
     if (!spec->port_set) spec->port = qo->use_tls ? 853 : qo->use_doh ? (qo->doh_tls ? 443 : 80) : 53;
 }
 
+/* A type, by -t or as a word: the last one holds, as in dig */
+static void dag_take_type(query_spec_t *spec, const char *type) {
+    if (spec->qtype_given) fprintf(stderr, ";; Warning, extra type option\n");
+    spec->qtype_s = type;
+    spec->qtype_given = true;
+    xfr_type_given(spec);
+}
+
 static int parse_query_arg(int argc, char **argv, int i, query_spec_t *spec);
 KARIDNS_TOOL_FN int parse_query_arg_token(int argc, char **argv, int i, query_spec_t *spec) {
     int n = parse_query_arg(argc, argv, i, spec);
@@ -5220,8 +5251,39 @@ KARIDNS_TOOL_FN int parse_query_arg_token(int argc, char **argv, int i, query_sp
     return n;
 }
 
+/* -p, -4, -6, -b, -y, -k and -f are global variables in dig: they hold for every query, those before them on the line too, and the last one wins.  Those of one argument
+ * list are taken in their order; -k beats -y wherever it stands.  A batch file's lines after the first have no say over the key (dig sets it up once) */
+int dag_apply_run_options(int argc, char **argv, query_spec_t *spec, bool keys, bool batch_line) {
+    int last_y = 0, last_k = 0;
+    spec->run_options_done = false;
+    for (int i = 1; i < argc; ) {
+        const int n = get_arg_consume_count(argc, argv, i);
+        const int family = strcmp(argv[i], "-4") == 0 ? AF_INET : strcmp(argv[i], "-6") == 0 ? AF_INET6 : AF_UNSPEC;
+        if (family != AF_UNSPEC && spec->qo.pref_family != AF_UNSPEC && spec->qo.pref_family != family) {
+            if (batch_line) fprintf(stderr, "dag: can't find IPv%c networking\n", argv[i][1]);
+            else fprintf(stderr, "dag: only one of -4 and -6 allowed\n");
+            return -1;
+        }
+        if (family != AF_UNSPEC || strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "-b") == 0 || strcmp(argv[i], "-f") == 0) {
+            if (parse_query_arg_token(argc, argv, i, spec) < 0) return -1;
+        } else if (strcmp(argv[i], "-y") == 0) last_y = i;
+        else if (strcmp(argv[i], "-k") == 0) last_k = i;
+        i += n > 0 ? n : 1;
+    }
+    if (keys && last_y && parse_query_arg_token(argc, argv, last_y, spec) < 0) return -1;
+    if (keys && last_k && parse_query_arg_token(argc, argv, last_k, spec) < 0) return -1;
+    spec->run_options_done = true;
+    return 0;
+}
+
 static int parse_query_arg(int argc, char **argv, int i, query_spec_t *spec) {
     const char *arg = argv[i];
+
+    if (spec->run_options_done) {
+        if (strcmp(arg, "-4") == 0 || strcmp(arg, "-6") == 0) return 1;
+        if (i + 1 < argc && (strcmp(arg, "-p") == 0 || strcmp(arg, "-b") == 0 || strcmp(arg, "-f") == 0 || strcmp(arg, "-y") == 0 || strcmp(arg, "-k") == 0))
+            return 2;
+    }
 
     if (strcmp(arg, "+cmd") == 0) {
         spec->dopt.show_cmd = true;
@@ -5268,24 +5330,26 @@ static int parse_query_arg(int argc, char **argv, int i, query_spec_t *spec) {
             return -1;
         }
         spec->qname = spec->rev_name;
-        spec->qtype_s = "PTR";
-        spec->qo.qclass = 1;
+        if (!spec->qtype_given) spec->qtype_s = "PTR";   /* (dig: the type and class given before the first name stay) */
+        if (!spec->qclass_given) spec->qo.qclass = 1;
         return 2;
     }
     if (strcmp(arg, "-c") == 0 && i + 1 < argc) {
         const char *c = argv[i + 1];
         uint16_t cls = 0;
+        spec->type_class_closed = true;
+        if (spec->qclass_given) fprintf(stderr, ";; Warning, extra class option\n");
         if (is_known_qclass_str(c, &cls)) {
             spec->qo.qclass = cls;
+            spec->qclass_given = true;
         } else {
             printf(";; Warning, ignoring invalid class %s\n", c);
-            spec->qo.qclass = 1;
         }
         return 2;
     }
     if (strcmp(arg, "-t") == 0 && i + 1 < argc) {
-        spec->qtype_s = argv[i + 1];
-        xfr_type_given(spec);
+        spec->type_class_closed = true;
+        dag_take_type(spec, argv[i + 1]);
         return 2;
     }
     if (strcmp(arg, "-q") == 0 && i + 1 < argc) {
@@ -6071,15 +6135,12 @@ static int parse_query_arg(int argc, char **argv, int i, query_spec_t *spec) {
 
     // 位置引数: CLASS / TYPE / NAME (任意順序対応)
     uint16_t cls_val = 0;
-    if (is_known_qclass_str(arg, &cls_val)) {
+    if (!spec->type_class_closed && is_known_qclass_str(arg, &cls_val)) {
+        if (spec->qclass_given) fprintf(stderr, ";; Warning, extra class option\n");
         spec->qo.qclass = cls_val;
-    } else if (is_qtype_syntax_or_known(arg)) {
-        if (!spec->qtype_s) {
-            spec->qtype_s = arg;
-            xfr_type_given(spec);
-        } else if (!spec->qname) {
-            spec->qname = arg;
-        }
+        spec->qclass_given = true;
+    } else if (!spec->type_class_closed && is_qtype_syntax_or_known(arg)) {
+        dag_take_type(spec, arg);
     } else {
         if (!spec->qname) {
             spec->qname = arg;
@@ -6257,6 +6318,7 @@ void dag_hex_query_opts(query_opts_t *qo, const char *hex_payload) {
 }
 
 int execute_query_spec(query_spec_t *spec) {
+    g_lookups = 0;   /* dig: the lookups of each name of the command line are counted by themselves */
     dag_resolve_transport(spec);
     dag_apply_dig_defaults(&spec->qo);
     /* RFC 2136 §2.2: in an UPDATE header everything between Opcode and RCODE (the bits of AA/TC/RD/
@@ -6352,111 +6414,39 @@ int execute_query_spec(query_spec_t *spec) {
     return exit_code;
 }
 
-/* Splits argv[1..argc) into the global options (argv[1..*global_end)) and query tuples (name / type / class
- * with their options), as dig does for several queries on one command line or one batch-file line. Returns the
- * number of tuples, or -1 (message printed) when there are more than MAX_DAG_QUERIES. */
+/* Splits argv[1..argc) into the global options (argv[1..*global_end)) and query tuples (a name with what follows it), as dig does for several queries on one
+ * command line or one batch-file line: only a name (-x, -q, --hex) starts a query.  A type or class belongs to the name before it, and before the first name to
+ * every query; after -t or -c a word is always a name.  Returns the number of tuples, or -1 (message printed) when there are more than MAX_DAG_QUERIES. */
 int split_query_tuples(int argc, char **argv, arg_slice_t *queries, int *global_end) {
     int query_count = 0;
-    *global_end = 1;
-
-    bool in_queries = false;
-    bool cur_has_name = false;
-    bool cur_has_type = false;
-    bool cur_has_class = false;
-    int cur_start = 1;
+    bool closed = false;   /* (dig: open_type_class) */
+    *global_end = argc;
 
     for (int i = 1; i < argc; ) {
         int count = get_arg_consume_count(argc, argv, i);
         const char *arg = argv[i];
-
         bool is_name_arg = false;
-        bool is_type_arg = false;
-        bool is_class_arg = false;
-        bool is_reverse = false;
 
         if (arg[0] == '@' || arg[0] == '-' || arg[0] == '+') {
-            if (strcmp(arg, "-x") == 0) {
-                is_reverse = true;
-                is_name_arg = true;
-                is_type_arg = true;
-                is_class_arg = true;
-            } else if (strcmp(arg, "-q") == 0) {
-                is_name_arg = true;
-            } else if (strcmp(arg, "-t") == 0) {
-                is_type_arg = true;
-            } else if (strcmp(arg, "-c") == 0) {
-                is_class_arg = true;
-            } else if (strcmp(arg, "--hex") == 0 || strncmp(arg, "--hex=", 6) == 0) {
-                is_name_arg = true;
-                is_type_arg = true;
-            }
+            is_name_arg = strcmp(arg, "-x") == 0 || strcmp(arg, "-q") == 0 || strcmp(arg, "--hex") == 0 || strncmp(arg, "--hex=", 6) == 0;
+            if (strcmp(arg, "-t") == 0 || strcmp(arg, "-c") == 0) closed = true;
         } else {
             // 位置引数
-            if (is_known_qclass_str(arg, NULL)) {
-                is_class_arg = true;
-            } else if (is_qtype_syntax_or_known(arg)) {
-                is_type_arg = true;
-            } else {
-                is_name_arg = true;
-            }
+            is_name_arg = closed || (!is_known_qclass_str(arg, NULL) && !is_qtype_syntax_or_known(arg));
         }
 
-        if (!in_queries) {
-            if (is_name_arg || is_type_arg || is_class_arg) {
-                in_queries = true;
-                cur_start = i;
-                cur_has_name = is_name_arg;
-                cur_has_type = is_type_arg;
-                cur_has_class = is_class_arg;
-                *global_end = i;
+        if (is_name_arg) {
+            if (query_count >= MAX_DAG_QUERIES) {
+                fprintf(stderr, "error: too many queries specified (max %d)\n", MAX_DAG_QUERIES);
+                return -1;
             }
-        } else {
-            bool start_new_query = false;
-            if (is_reverse) {
-                if (cur_has_name || cur_has_type || cur_has_class) {
-                    start_new_query = true;
-                }
-            } else if (is_name_arg && cur_has_name) {
-                start_new_query = true;
-            } else if (is_type_arg && cur_has_name && cur_has_type) {
-                start_new_query = true;
-            } else if (is_class_arg && cur_has_name && cur_has_class) {
-                start_new_query = true;
-            }
-
-            if (start_new_query) {
-                if (query_count >= MAX_DAG_QUERIES) {
-                    fprintf(stderr, "error: too many queries specified (max %d)\n", MAX_DAG_QUERIES);
-                    return -1;
-                }
-                queries[query_count].start = cur_start;
-                queries[query_count].end = i;
-                query_count++;
-
-                cur_start = i;
-                cur_has_name = is_name_arg;
-                cur_has_type = is_type_arg;
-                cur_has_class = is_class_arg;
-            } else {
-                if (is_name_arg) cur_has_name = true;
-                if (is_type_arg) cur_has_type = true;
-                if (is_class_arg) cur_has_class = true;
-            }
+            if (query_count == 0) *global_end = i;
+            else queries[query_count - 1].end = i;
+            queries[query_count].start = i;
+            queries[query_count].end = argc;
+            query_count++;
         }
-
-        i += count;
-    }
-
-    if (in_queries) {
-        if (query_count >= MAX_DAG_QUERIES) {
-            fprintf(stderr, "error: too many queries specified (max %d)\n", MAX_DAG_QUERIES);
-            return -1;
-        }
-        queries[query_count].start = cur_start;
-        queries[query_count].end = argc;
-        query_count++;
-    } else {
-        *global_end = argc;
+        i += count > 0 ? count : 1;
     }
     return query_count;
 }
@@ -6469,6 +6459,53 @@ int dag_main(int argc, char **argv);
 int main(int argc, char **argv) { return dag_main(argc, argv); }
 #define main dag_main
 #endif
+/* The queries of the command line, for main() and, with -f, for execute_batch_spec(): base holds what the first line of the file set for the run */
+typedef struct {
+    int argc;
+    char **argv;
+    const arg_slice_t *queries;
+    int query_count;
+    query_spec_t *global_spec;
+    bool any_trace, any_nssearch;
+    bool finish_each;   /* every query prints its own summary (several queries, or a batch file after them) */
+} cmdline_queries_t;
+
+static int run_cmdline_queries(void *ctx, const query_spec_t *base) {
+    cmdline_queries_t *c = ctx;
+    query_spec_t *global_spec = c->global_spec;
+    int last_exit_code = 0;
+    bool closed = base->type_class_closed;
+    for (int q = 0; q < c->query_count; q++) {
+        query_spec_t local_spec = *base;
+        local_spec.batch_file = NULL;
+        local_spec.own_line = true;
+        local_spec.type_class_closed = closed;
+        deep_copy_query_opts(&local_spec.qo, &base->qo);
+        if (q > 0) local_spec.qo.cmd_banner_style = CMD_BANNER_NONE; /* dig: one banner for the command line */
+        if (c->queries[q].start < c->queries[q].end) {
+            const int parsed = parse_arg_slice(c->queries[q].start, c->queries[q].end, c->argc, c->argv, &local_spec);
+            closed = local_spec.type_class_closed;
+            if (parsed < 0) {
+                last_exit_code = 1;
+                free_query_opts(&local_spec.qo);
+                continue;
+            }
+        } else {
+            local_spec.qtype_s = NULL;   /* no name: ". NS", whatever type was given, as in dig */
+        }
+
+        if (local_spec.qo.mem_debug) global_spec->qo.mem_debug = true;
+        if (local_spec.use_ldnsz) global_spec->use_ldnsz = true;
+        if (local_spec.do_trace || local_spec.do_trace2) c->any_trace = true;
+        if (local_spec.do_nssearch) c->any_nssearch = true;
+        last_exit_code = dag_exit_after(last_exit_code, execute_query_spec(&local_spec));
+        free_query_opts(&local_spec.qo);
+
+        if (c->finish_each) finish_query_tuple(&local_spec);
+    }
+    return last_exit_code;
+}
+
 int main(int argc, char **argv) {
 #ifndef _WIN32
     // サーバーからのTCP切断時におけるSIGPIPEによるプロセス強制終了を防止
@@ -6573,6 +6610,12 @@ int main(int argc, char **argv) {
     // 全域グローバルオプションのプレスキャン
     prescan_always_global_options(argc, argv, &global_spec);
 
+    /* -p, -4, -6, -b, -y, -k, -f: of the whole command line, for every query */
+    if (dag_apply_run_options(argc, argv, &global_spec, true, false) < 0) {
+        free_query_opts(&global_spec.qo);
+        return 1;
+    }
+
     // クエリタプルの境界検出 (Token Slicing)
     int global_end = 1;
     arg_slice_t queries[MAX_DAG_QUERIES];
@@ -6593,69 +6636,31 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    // -f バッチファイルモードの処理
+    cmdline_queries_t cmd = {
+        .argc = argc, .argv = argv, .queries = queries, .query_count = query_count, .global_spec = &global_spec,
+        .any_trace = global_spec.do_trace || global_spec.do_trace2, .any_nssearch = global_spec.do_nssearch,
+    };
+    int last_exit_code = 0;
     if (global_spec.batch_file) {
-        int batch_rc = execute_batch_spec(&global_spec);
+        /* the queries of the command line first, then the file's, as in dig; no default query when there is a file */
+        cmd.finish_each = true;
+        last_exit_code = execute_batch_spec(&global_spec, query_count ? run_cmdline_queries : NULL, &cmd);
         print_multi_server_summary(global_spec.use_ldnsz, global_spec.dopt.yaml, global_spec.dopt.short_mode, global_spec.do_trace || global_spec.do_trace2,
                                    !(global_spec.do_trace || global_spec.do_trace2 || global_spec.do_nssearch));
-#ifndef _WIN32
-        if (global_spec.qo.mem_debug) {
-            struct rusage ru;
-            getrusage(RUSAGE_SELF, &ru);
-            fprintf(stderr, ";; Memory usage: maxrss=%ld KB\n", (long)ru.ru_maxrss);
+    } else {
+        // クエリタプルが0個の場合はデフォルトクエリを1個作成
+        if (query_count == 0) {
+            queries[0].start = 0;
+            queries[0].end = 0;
+            cmd.query_count = 1;
         }
-#endif
-        close_cached_tcp();
-        zone_arena_destroy(&g_dag_arena);
-        free_query_opts(&global_spec.qo);
-        free_result_rows();
-        return batch_rc;
-    }
-
-    // クエリタプルが0個の場合はデフォルトクエリを1個作成
-    if (query_count == 0) {
-        queries[0].start = 0;
-        queries[0].end = 0;
-        query_count = 1;
-    }
-
-    int last_exit_code = 0;
-    bool any_trace = global_spec.do_trace || global_spec.do_trace2;
-    bool any_nssearch = global_spec.do_nssearch;
-    for (int q = 0; q < query_count; q++) {
-        query_spec_t local_spec = global_spec;
-        local_spec.own_line = true;
-        deep_copy_query_opts(&local_spec.qo, &global_spec.qo);
-        if (q > 0) local_spec.qo.cmd_banner_style = CMD_BANNER_NONE; /* dig: one banner for the command line */
-        if (queries[q].start < queries[q].end) {
-            if (parse_arg_slice(queries[q].start, queries[q].end, argc, argv, &local_spec) < 0) {
-                last_exit_code = 1;
-                free_query_opts(&local_spec.qo);
-                continue;
+        cmd.finish_each = cmd.query_count > 1;
+        last_exit_code = run_cmdline_queries(&cmd, &global_spec);
+        if (!cmd.finish_each) {
+            bool used_nofail_failover = global_spec.qo.nofail && (!global_spec.test_all) && (!global_spec.do_trace) && (!global_spec.do_trace2) && (!global_spec.do_nssearch) && (global_spec.server_arg && strchr(global_spec.server_arg, ',') != NULL);
+            if (!used_nofail_failover) {
+                print_multi_server_summary(global_spec.use_ldnsz, global_spec.dopt.yaml, global_spec.dopt.short_mode, cmd.any_trace, !cmd.any_trace && !cmd.any_nssearch);
             }
-        }
-
-        // タプル内で -f が指定された場合
-        if (local_spec.batch_file) {
-            last_exit_code = dag_exit_after(last_exit_code, execute_batch_spec(&local_spec));
-            free_query_opts(&local_spec.qo);
-            continue;
-        }
-
-        if (local_spec.qo.mem_debug) global_spec.qo.mem_debug = true;
-        if (local_spec.use_ldnsz) global_spec.use_ldnsz = true;
-        if (local_spec.do_trace || local_spec.do_trace2) any_trace = true;
-        if (local_spec.do_nssearch) any_nssearch = true;
-        last_exit_code = dag_exit_after(last_exit_code, execute_query_spec(&local_spec));
-        free_query_opts(&local_spec.qo);
-
-        if (query_count > 1) finish_query_tuple(&local_spec);
-    }
-
-    if (query_count <= 1) {
-        bool used_nofail_failover = global_spec.qo.nofail && (!global_spec.test_all) && (!global_spec.do_trace) && (!global_spec.do_trace2) && (!global_spec.do_nssearch) && (!global_spec.batch_file) && (global_spec.server_arg && strchr(global_spec.server_arg, ',') != NULL);
-        if (!used_nofail_failover) {
-            print_multi_server_summary(global_spec.use_ldnsz, global_spec.dopt.yaml, global_spec.dopt.short_mode, any_trace, !any_trace && !any_nssearch);
         }
     }
 

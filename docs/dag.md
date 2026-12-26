@@ -84,19 +84,19 @@ The same rules apply on the command line, in `~/.digrc`, in `-f` batch lines and
 ### Query Target & General Options
 
 `-4`
-: Force query transport over IPv4 only.
+: Force query transport over IPv4 only. Holds for [every query](#options-that-hold-for-every-query); `-4` with `-6` is refused.
 
 `-6`
-: Force query transport over IPv6 only.
+: Force query transport over IPv6 only. Holds for every query.
 
 `-b address[#port]`
-: Set the source IP address and optional source port for the query. `address` must be a valid interface address on the local host.
+: Set the source IP address and optional source port for the queries (every query). `address` must be a valid interface address on the local host.
 
 `-c class`
-: Set the query class. The default is `IN` (Internet). Other supported classes include `CH` / `CHAOS`, `HS` / `HESIOD`, or numeric `CLASSnn` syntax (e.g., `CLASS3`).
+: Set the query class. The default is `IN` (Internet). Other supported classes include `CH` / `CHAOS`, `HS` / `HESIOD`, or numeric `CLASSnn` syntax (e.g., `CLASS3`). Before the first name it holds for every query, after a name for that one; after `-c` (or `-t`) a later word of the command line or batch line is a name, never a type or class, as in `dig`.
 
 `-f filename`
-: Batch mode. Reads a list of query requests from `filename` line by line. Blank lines and lines beginning with `#` or `;` are ignored. Each line is processed as an independent set of query arguments.
+: Batch mode. Reads a list of query requests from `filename` line by line. Blank lines and lines beginning with `#` or `;` are ignored. Each line is processed as an independent set of query arguments. The queries of the command line are asked first.
 
 `-h`, `--help`
 : Print a comprehensive usage summary and exit.
@@ -111,7 +111,7 @@ The same rules apply on the command line, in `~/.digrc`, in `-f` batch lines and
 : Enable memory usage debugging. Upon completion, `dag` prints process maximum resident set size (`ru_maxrss`) via `getrusage(2)`. *(Not available on Windows)*
 
 `-p port`
-: Send queries to the specified port instead of the default port 53 (or 853 for DoT, 443 for DoH, 80 for Plain HTTP).
+: Send queries to the specified port instead of the default port 53 (or 853 for DoT, 443 for DoH, 80 for Plain HTTP). Holds for every query, those before it on the line too; the last `-p` wins (a port in `@server` still holds for that server).
 
 `-q name`
 : Explicitly specify the domain name to query. Useful to distinguish domain names that overlap with record types or options.
@@ -120,7 +120,7 @@ The same rules apply on the command line, in `~/.digrc`, in `-f` batch lines and
 : Do not read options from `${HOME}/.digrc`.
 
 `-t type`
-: Explicitly specify the resource record type. Supports standard mnemonics (`A`, `AAAA`, `NS`, `SOA`, `MX`, `TXT`, `SRV`, `HTTPS`, `SVCB`, `DS`, `DNSKEY`, `ANY`, `AXFR`, `IXFR=serial`, etc.) as well as generic `TYPEnn` syntax (RFC 3597). `RESINFO` (RFC 9606) and `WALLET` are printed like `TXT` (quoted character-strings), `EID` and `NIMLOC` as one hex string, and `NULL`, `UINFO`, `UID`, `GID` and `UNSPEC` in the RFC 3597 `\# <length> <hex>` form, as dig 9.20 does.
+: Explicitly specify the resource record type. Supports standard mnemonics (`A`, `AAAA`, `NS`, `SOA`, `MX`, `TXT`, `SRV`, `HTTPS`, `SVCB`, `DS`, `DNSKEY`, `ANY`, `AXFR`, `IXFR=serial`, etc.) as well as generic `TYPEnn` syntax (RFC 3597). `RESINFO` (RFC 9606) and `WALLET` are printed like `TXT` (quoted character-strings), `EID` and `NIMLOC` as one hex string, and `NULL`, `UINFO`, `UID`, `GID` and `UNSPEC` in the RFC 3597 `\# <length> <hex>` form, as dig 9.20 does. Before the first name it holds for every query, after a name for that one. Without any name the query is `. NS`, whatever type is given, as in `dig`.
 
 `-u`
 : Display query elapsed times in microseconds (µs) instead of milliseconds (ms).
@@ -129,10 +129,10 @@ The same rules apply on the command line, in `~/.digrc`, in `-f` batch lines and
 : Display the version string (`KariDNS dag v...`) and exit.
 
 `-x addr`
-: Simplified reverse DNS lookup for IPv4 and IPv6 addresses. Automatically converts dotted-decimal IPv4 addresses into `in-addr.arpa` and colon-delimited IPv6 addresses into `ip6.arpa` (nibble format), setting the query type to `PTR` and class to `IN`.
+: Simplified reverse DNS lookup for IPv4 and IPv6 addresses. Automatically converts dotted-decimal IPv4 addresses into `in-addr.arpa` and colon-delimited IPv6 addresses into `ip6.arpa` (nibble format), setting the query type to `PTR` and class to `IN` (a type or class given before the first name stays, as in `dig`).
 
 `-y [hmac:]name:secret`
-: Sign queries using TSIG with the provided base64-encoded shared secret. The algorithm prefix can be `hmac-md5`, `hmac-sha1`, `hmac-sha224`, `hmac-sha256` (default), `hmac-sha384`, or `hmac-sha512`.
+: Sign queries using TSIG with the provided base64-encoded shared secret. The algorithm prefix can be `hmac-md5`, `hmac-sha1`, `hmac-sha224`, `hmac-sha256` (default), `hmac-sha384`, or `hmac-sha512`. `-y` and `-k` hold for every query: the last of each wins, `-k` over `-y` wherever it stands.
 
 `--hex <hex>`, `--hex=<hex>`
 : Transmit an arbitrary raw DNS wire-format packet provided as a hexadecimal string (up to 65,535 bytes). Allows direct crafting and replay of custom or malformed DNS messages. The EDNS/OPT record is sent as the packet has it: the dig defaults (EDNS, a random client COOKIE), `+cookie` and the other EDNS options do not change it. The header flags `+norecurse`, `+adflag`, `+cdflag`, `+aaflag`, `+tcflag` and `+zflag` are still applied to the packet header, and `-y` / `-k` still sign it with TSIG. With `+trace` or `+nssearch` only the `--hex` exchange follows the packet: the queries `dag` builds from names (the priming query of `+trace`, the NS query of `+nssearch`) keep the dig defaults. What `dag` expects of the answer follows the packet: the client cookie an answer must echo is the COOKIE in the packet (none without one), `+qr` shows its OPT record, and a BADCOOKIE or BADVERS answer is shown as it is, not retried (a retry would be a query built from the name and type, not the packet; RFC 7873 section 5.3).
@@ -200,7 +200,7 @@ DoH notes: like `dig`, the DNS message ID is random (RFC 8484 §4.1 recommends 0
 : How long to wait, in seconds, as `dig` 9.20: without it 5 seconds over UDP and 10 over TCP, TLS and HTTPS; `+time=0` is 1. It holds for each attempt: over TCP, TLS and HTTPS for the connection, and then for each message as a whole, however slowly it comes (the later messages of a zone transfer have no more). A TLS handshake has 30 seconds whatever `+time` says. `+time=N` functions as a synonym/alias.
 
 `+tries=N`
-: Set the total number of transmission attempts to `N` (default: 1 attempt). An intentional difference from `dig`, whose default is 3: `dag` sends one query and shows what became of it. `+tries=3` does as `dig`.
+: Set the total number of transmission attempts to `N` (default: 1 attempt). An intentional difference from `dig`, whose default is 3: `dag` sends one query and shows what became of it. `+tries=3` does as `dig`. As in `dig`, a name is asked again at most 64 times (a repeat over TCP, TLS or HTTPS or after a connection that was not made, a retry after an answer, the next name of the search list; a UDP query that timed out is not counted): then `dag: too many lookups` ends the run, with status 9 when there was no connection and 1 otherwise.
 
 `+retry=N`
 : Set the number of transmission retries to `N` (total attempts will be `N + 1`).
@@ -663,17 +663,27 @@ dag +qr example.com A @192.0.2.53 +subnet=192.0.2.0/24 -x 192.0.2.1 @198.51.100.
 ```
 
 In this mode:
-- Options preceding the first domain name tuple act as **global defaults**.
+- Only a name (also `-q`, `-x`, `--hex`) starts a query. A type, class, `+option` or `@server` belongs to the name before it.
+- What precedes the first name acts as **global defaults**.
 - Query-specific options override the global options for that particular query.
 - Options like `+cmd` and `+short` maintain global effect across all queries.
 - As in `dig`, the `; <<>> dag <<>>` banner is printed once, for the first query.
 
+### Options that hold for every query
+
+`-4`, `-6`, `-b`, `-p`, `-y`, `-k` and `-f` are not options of one query, wherever they stand (they are global variables in `dig`): the last one wins, also for the queries before it (`-k` wins over `-y`; `-4` with `-6` is refused). In a batch file:
+
+- `-p`, `-4`, `-6` and `-b` of a line hold for that line and every later one. A line that asks for the other address family ends the run (`can't find IPv4/IPv6 networking`).
+- Those of the **first** line hold for the queries of the command line too, and so do its `-y` and `-k`: `dig` reads that line before it asks anything.
+- `-y` and `-k` on a later line have no effect (`dag` says so on standard error).
+
 `-f <file>` reads queries from a file, one line at a time, exactly as `dig` 9.20 does: lines starting with `#` or
 `;` and empty lines are skipped only before the first query; every later line is parsed as a query line (a later
 `; note` line queries `;.` and `note.`, a later empty line queries `. NS`, the default query). A line may hold
-several queries (name / type / class tuples, as on the command line). Every line starts from all the
-options given on the command line (transport, display, EDNS, TSIG, `@server`, `-p`, ...) and the options on the
-line override them, except `+[no]tcp` and `+[no]vc`, which `dig` 9.20 ignores on batch lines (the transport is the
+several queries, split as on the command line. Every line starts from all the
+options given on the command line (transport, display, EDNS, TSIG, `@server`, ...) and the options on the
+line override them (`-p`, `-4`, `-6`, `-b`, `-y`, `-k`: see above; a type or class before the first name of a line
+is that name's only), except `+[no]tcp` and `+[no]vc`, which `dig` 9.20 ignores on batch lines (the transport is the
 one given on the command line); the lines run in one process, so `+keepopen` keeps the TCP/TLS/HTTPS connection open across
 lines. A line with an invalid option is not sent, or only the queries before that option, and the next lines are (`dig` ends there). A value that is no number ends the run at its line, as in `dig`. The first query prints the full banner, later lines only the `; <<>> dag <<>> ...` line.
 The exit status of several queries (of a batch file, and of a command line) is as in `dig`: 9 when the last one could not reach a server or its answer was cut, 0 when it did, whatever came before; any other failure (1, 10) stays.

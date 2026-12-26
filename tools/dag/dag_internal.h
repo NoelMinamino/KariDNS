@@ -475,6 +475,9 @@ typedef struct query_spec_s {
     bool own_line;              /* the options of one query or of a line of a batch file, not those before the first name (dig: not the default lookup) */
     bool plus_comments, plus_question;   /* the last +[no]comments, +[no]question before the first name (dig: pluscomm, plusquest) */
     char rev_name[128];
+    bool run_options_done;            /* -p -4 -6 -b -y -k -f are already in (dag_apply_run_options()): the parser passes over them */
+    bool qtype_given, qclass_given;   /* a type / class was given here or before the first name (dig: rdtypeset, rdclassset) */
+    bool type_class_closed;           /* after -t or -c a word is a name, never a type or class, to the end of the command line / batch line, as in dig */
     query_opts_t qo;
     display_opts_t dopt;
 } query_spec_t;
@@ -529,6 +532,9 @@ typedef struct {
     int end;
 } arg_slice_t;
 int split_query_tuples(int argc, char **argv, arg_slice_t *queries, int *global_end);
+/* The options dig has once for the whole run.  keys: -y and -k count too.  -1: -4 with -6, or a bad key (the message is printed) */
+int dag_apply_run_options(int argc, char **argv, query_spec_t *spec, bool keys, bool batch_line);
+extern bool g_dag_no_connection;   /* the last connection was not made (dag_transport.c) */
 enum { CMD_BANNER_FULL = 0, CMD_BANNER_LINE = 1, CMD_BANNER_NONE = 2 };
 
 /* Break helpers */
