@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #ifdef __FreeBSD__
 #include <sys/capsicum.h>
 #endif
@@ -225,6 +226,53 @@ static void profiles(void) {
 }
 
 /* the code is typed on a terminal: no echo, and the echo is there again whatever ends the program */
+/* a profile goes into a pipe that is nearly full, and signals come while it waits: write() writes a part, and then nothing (EINTR) */
+static void on_alarm(int sig) { (void)sig; }
+static void profile_into_a_pipe(void) {
+    static client_t cl;
+    char a[PROFILE_MAX];
+    int p[2], st;
+    size_t before = 0;
+    ssize_t k;
+    cj_out_t o;
+    memset(&cl, 0, sizeof(cl));
+    t_fill(&cl.p, sizeof(cl.p));
+    snprintf(cl.p.name, sizeof(cl.p.name), "ns1");
+    cl.p.addr = (ctl_addr_t){ .family = 4, .addr = { 192, 0, 2, 1 }, .port = 954 };
+    cl.p.approved = cl.p.have_next = cl.p.have_rotate = true;
+    CHECK(pipe(p) == 0 && fcntl(p[1], F_SETFL, O_NONBLOCK) == 0);
+    memset(a, '-', sizeof(a));
+    while ((k = write(p[1], a, 4096)) > 0) before += (size_t)k;
+    CHECK(fcntl(p[1], F_SETFL, 0) == 0 && read(p[0], a, 4096) == 4096);
+    before -= 4096;
+    cj_out_init(&o, PROFILE_MAX);
+    profile_put(&cl.p, &o);
+    CHECK(!o.bad && o.len > 4096 + 1000);
+    fflush(NULL);
+    const pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {                              /* the reader comes late, and wants the whole profile */
+        size_t n = 0;
+        close(p[1]);
+        usleep(200000);
+        while (before > 0 && (k = read(p[0], a, before < sizeof(a) ? before : sizeof(a))) > 0) before -= (size_t)k;
+        while ((k = read(p[0], a + n, sizeof(a) - n)) > 0) n += (size_t)k;
+        _exit(before == 0 && n == o.len && memcmp(a, o.p, n) == 0 ? 0 : 1);
+    }
+    close(p[0]);
+    struct sigaction sa, was;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_alarm;
+    const struct itimerval on = { { 0, 20000 }, { 0, 20000 } }, off = { { 0, 0 }, { 0, 0 } };
+    CHECK(sigaction(SIGALRM, &sa, &was) == 0 && setitimer(ITIMER_REAL, &on, NULL) == 0);
+    cl.out_fd = p[1];
+    const int rc = cl_profile_save(&cl);
+    CHECK(setitimer(ITIMER_REAL, &off, NULL) == 0 && sigaction(SIGALRM, &was, NULL) == 0);
+    close(p[1]);
+    CHECK(rc == CL_OK && waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    cj_out_free(&o);
+}
+
 static bool echo_is(int fd, bool on) {
     struct termios t;
     for (int i = 0; i < 500; i++) {
@@ -492,6 +540,11 @@ static void call_pages(void) {
     WANT(zones == 130 && strstr(R.out, "\"next_cursor\":\"AAAAgg==\""));
     /* the zones have changed: the pages before are not mixed with those of another state */
     WANT(call("{\"id\":\"1\",\"op\":\"obspage\",\"all\":true,\"pattern\":\"gone\"}") == 1 && lines(R.out) == 2 && strstr(strchr(R.out, '\n'), "\"status\":\"precondition\""));
+    /* a page without a zone is not the end: the server looks at a part of its zones for each */
+    WANT(call("{\"id\":\"1\",\"op\":\"obspage\",\"all\":true,\"pattern\":\"rare\"}") == 0 && lines(R.out) == 2 && strstr(R.out, "\"z0.example\"") && strstr(strchr(R.out, '\n'), "\"z290.example\"") &&
+         !strstr(strchr(R.out, '\n'), "\"more\"") && !strstr(R.out, "next_cursor"));
+    /* ... but the list has to go on */
+    WANT(call("{\"id\":\"1\",\"op\":\"obspage\",\"all\":true,\"pattern\":\"still\"}") == 1 && lines(R.out) == 1 && strstr(R.out, "\"status\":\"failed\"") && strstr(R.out, "does not go on"));
 }
 
 static void call_losses(void) {
@@ -499,6 +552,12 @@ static void call_losses(void) {
     (void)z("execs");
     WANT(call("{\"id\":\"r\",\"op\":\"reload-zone\",\"zone\":\"hold.test\"}\n{\"id\":\"d\",\"op\":\"notify\",\"zone\":\"die.test\"}\n{\"id\":\"s\",\"op\":\"zonestatus\",\"zone\":\"hold.test\"}\n") == 1 && lines(R.out) == 3);
     WANT(strstr(line_of("r"), "\"status\":\"lost\"") || strstr(line_of("r"), "\"status\":\"timeout\""));
+    /* the server ends the session right after its answer: the answer counts, and the rest goes over a new session */
+    for (int i = 0; i < 5; i++) {
+        (void)z("execs");
+        WANT(call("{\"id\":\"1\",\"op\":\"notify\",\"zone\":\"bye.test\"}") == 0 && lines(R.out) == 1 && strstr(R.out, "\"status\":\"ok\""));
+        CHECK(strcmp(z("execs"), "1") == 0);
+    }
     /* no answer until the time is up */
     WANT(call("{\"id\":\"1\",\"op\":\"reload-zone\",\"zone\":\"hold.test\"}") == 1 && (strstr(R.out, "\"status\":\"timeout\"") || strstr(R.out, "\"status\":\"lost\"")));
     /* the server is there, and its first datagrams are lost: the same bytes come once more after a second */
@@ -704,6 +763,7 @@ int main(void) {
     RUN(main_arguments);
     RUN(addresses);
     RUN(profiles);
+    RUN(profile_into_a_pipe);
     RUN(state_directory);
     RUN(terminal);
     RUN(enrollment);

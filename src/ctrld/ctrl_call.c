@@ -39,6 +39,7 @@ typedef struct {
     uint32_t limit, rows;                        /* of `all` */
     uint8_t *cursor;                             /* where `all` goes on */
     size_t cursor_len;
+    unsigned still;                              /* pages in a row without a row and with the cursor before */
 } req_t;
 
 typedef struct {
@@ -235,12 +236,7 @@ static void line_open(const run_t *u, const req_t *q, const char *status, cj_out
 static void line_write(run_t *u, cj_out_t *o) {
     cj_close(o, '}');
     cj_raw(o, "\n");
-    for (size_t at = 0; !u->stdout_gone && at < o->len;) {
-        const ssize_t k = write(STDOUT_FILENO, o->p + at, o->len - at);
-        if (k < 0 && errno == EINTR) continue;
-        if (k <= 0) u->stdout_gone = u->not_ok = true;
-        else at += (size_t)k;
-    }
+    if (!u->stdout_gone && !st_write_all(STDOUT_FILENO, o->p, o->len)) u->stdout_gone = u->not_ok = true;
     cj_out_free(o);
 }
 
@@ -357,24 +353,26 @@ static bool send_one(run_t *u, req_t *q, uint64_t mono) {
     return true;
 }
 
-/* one page of `all`: true, another one is to be asked for */
+/* one page of `all`: true, another one is to be asked for, or it was said why not.  The server looks at a part of its zones for each page, so one without a row is not the end: that is a page
+ * without a cursor.  Such a page is not written */
 static bool page_next(run_t *u, req_t *q, const uint8_t *b, size_t len) {
     ctl_tlv_t t;
     uint32_t rows = 0;
     size_t off = 0;
     while (ctl_tlv_next(b, len, &off, &t) == 1) rows += t.tag == CTL_T_RECORD;
-    const bool more = ctl_tlv_find(b, len, CTL_T_CURSOR, &t) && rows > 0 && rows < q->limit - q->rows;
-    if (!more) return false;
+    if (!ctl_tlv_find(b, len, CTL_T_CURSOR, &t) || rows >= q->limit - q->rows) return false;
+    q->still = rows == 0 && q->cursor && t.len == q->cursor_len && memcmp(t.val, q->cursor, t.len) == 0 ? q->still + 1 : 0;
     uint8_t *const c = malloc(t.len);
-    if (!c || ctl_rand(q->req, sizeof(q->req)) != CTL_OK) {
+    if (q->still > 2 || !c || ctl_rand(q->req, sizeof(q->req)) != CTL_OK) {
         free(c);
-        return false;
+        line_local(u, q, "failed", q->still > 2 ? "the list of the server does not go on" : "out of memory");
+        return true;
     }
     memcpy(c, t.val, t.len);
     free(q->cursor);
     q->cursor = c;
     q->cursor_len = t.len;
-    line_answer(u, q, CTL_ST_OK, b, len, true, false, &rows);
+    if (rows) line_answer(u, q, CTL_ST_OK, b, len, true, false, &rows);
     if (q->state == R_DONE) return true;         /* the page was not valid, and that was said */
     q->rows += rows;
     q->state = R_WAITS;

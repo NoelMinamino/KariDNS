@@ -184,7 +184,7 @@ One JSON object per line, at most 1,024 lines, 64 KiB each and 1 MiB together:
 | `local` | true / false | `rollback` |
 | `if_serial` | number | `reload-zone`, `notify`, `retransfer`, `rollback`: only if the zone has this serial |
 | `pattern`, `limit`, `cursor` | string, number, string | `obspage`: which zones, how many, and where to go on (`next_cursor` of the last answer) |
-| `all` | true / false | `obspage`: all pages, one after the other, up to `limit` rows (100,000) |
+| `all` | true / false | `obspage`: all pages that have rows, one after the other, up to `limit` rows (100,000) |
 | `request_id`, `if_instance` | 32 hexadecimal digits each | to repeat an earlier request: both, from the line that came back |
 | `query_request_id` | 32 hexadecimal digits | `result` |
 

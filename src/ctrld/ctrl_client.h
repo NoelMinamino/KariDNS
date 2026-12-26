@@ -52,6 +52,7 @@ typedef struct {
     uint64_t step;                               /* of the clock */
     uint64_t refused;                            /* ICMP errors that came: anybody can send one, so they decide nothing */
     bool up;
+    bool last;                                   /* the server has closed the session; what came before that can be read until the next cl_pump() */
     ctl_session_t s;
     ctl_sigkey_t server;                         /* the key that the server used in this session */
     int self;                                    /* the own key of this session: 0 or 1 */

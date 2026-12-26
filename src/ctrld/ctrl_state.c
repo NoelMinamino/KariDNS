@@ -34,7 +34,8 @@ int st_dir_open(int at, const char *path, bool make, char *err, size_t errlen) {
     return -1;
 }
 
-static bool write_all(int fd, const uint8_t *p, size_t n) {
+bool st_write_all(int fd, const void *v, size_t n) {
+    const uint8_t *p = v;
     while (n > 0) {
         const ssize_t k = write(fd, p, n);
         if (k < 0 && errno == EINTR) continue;
@@ -51,7 +52,7 @@ int st_write(int dir, const char *name, const void *p, size_t n) {
     (void)unlinkat(dir, tmp, 0);                                         /* of a run that was cut off */
     const int fd = openat(dir, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return CTL_ERR_IO;
-    bool ok = write_all(fd, p, n) && fsync(fd) == 0;
+    bool ok = st_write_all(fd, p, n) && fsync(fd) == 0;
     ok = close(fd) == 0 && ok;
     if (!ok || renameat(dir, tmp, dir, name) != 0) {
         (void)unlinkat(dir, tmp, 0);
