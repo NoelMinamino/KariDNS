@@ -84,7 +84,7 @@ static const char k_vocab[] =
     "stale-answer-client-timeout stale-answer-enable stale-answer-ttl stale-cache-enable stale-refresh-time startup-notify-rate state-dir static-stub "
     "statistics-channels statistics-file stats status stderr stop store store-align store-hot-list store-max-zones store-mode store-scrub "
     "store-scrub-interval store-segment-size store-table-memory store-threads storeop stub subdomain suffix support-ixfr suppress-initial-notify svcb "
-    "synth-from-dnssec syslog tag tcp-advertised-timeout tcp-clients tcp-connection-reuse tcp-idle-timeout tcp-initial-timeout tcp-keepalive "
+    "synth-from-dnssec syslog tag tcp tcp-advertised-timeout tcp-clients tcp-connection-reuse tcp-idle-timeout tcp-initial-timeout tcp-keepalive "
     "tcp-keepalive-timeout tcp-listen-queue tcp-mss tcp-only tcp-receive-buffer tcp-reuse-timeout tcp-self tcp-send-buffer tcp-window text timestamp tinydns tkey "
     "tkey-dhkey tkey-domain tkey-gssapi-credential tkey-gssapi-keytab tls tls-clients tls-handshake-share tls-idle-timeout tls-port tls-proxy-path tlsa tlsstats tlsv1.2 tlsv1.3 topology trace transfer-acl-match transfer-failures-above "
     "transfer-fetch-timeout transfer-format transfer-message-size transfer-source transfer-source-v6 transfers transfers-in transfers-out "

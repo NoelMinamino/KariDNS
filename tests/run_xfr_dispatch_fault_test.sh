@@ -3,7 +3,7 @@
 # run_xfr_dispatch_fault_test.sh - the TCP zone transfer dispatch when the transfer cannot be started
 #
 # The dispatch (dns_server_core.c) starts a thread for each allowed AXFR / IXFR; when the thread cannot be created (XD_NO_THREAD) or its arguments
-# cannot be allocated (XD_NO_MEMORY) the request is refused: REFUSED, AA=0, EDE 0 Other without a text (an internal failure tells the client nothing
+# cannot be allocated (XD_NO_MEMORY) the request is answered SERVFAIL as by BIND, AA=0, EDE 0 Other without a text (an internal failure tells the client nothing
 # about the server's state, RFC 8914 §4.1), and the reason is logged in category xfer-out ("AXFR request denied: cannot start a thread for the
 # transfer" / "... out of memory", at error).  The failures are acted out with the TEST-ONLY control command `karictl xfr-fail thread|memory|off`
 # (karidns-evict and the coverage build; it does not exist in any other build).  Checked: both failures, AXFR and IXFR, with send-extended-errors
@@ -79,7 +79,7 @@ t() {
     _o=$($TQ --port "$PORT" --tcp --show-ede-text "$@" | head -1)
     if echo "$_o" | grep -Eq "$_w"; then pass "$_n ($_o)"; else fail "$_n: got '$_o', expected /$_w/"; fi
 }
-REFUSED_E0='^rcode=5 tc=0 aa=0 qd=1 an=0 ns=0 ar=1 opt=0 tsig=none ede=0 ede-text=-$'
+SERVFAIL_E0='^rcode=2 tc=0 aa=0 qd=1 an=0 ns=0 ar=1 opt=0 tsig=none ede=0 ede-text=-$'
 # xlog TEXT: a line of category xfer-out at error has TEXT (the logger writes it a moment after the answer)
 xlog() {
     i=0; while [ $i -lt 300 ] && ! grep -q "$1" "$T/logs/xfer.log" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
@@ -92,16 +92,16 @@ t "AXFR"                                            '^rcode=0 tc=0 aa=1 qd=1 an=
 
 echo "== no thread for the transfer (XD_NO_THREAD)"
 $KCTL xfr-fail thread | grep -q '^OK' && pass "karictl xfr-fail thread (the test hook)" || fail "xfr-fail thread: $($KCTL xfr-fail thread 2>&1)"
-t "AXFR: REFUSED, EDE 0 without a text"             "$REFUSED_E0" --name ax.test --type AXFR --edns-version 0
-t "IXFR: REFUSED, EDE 0 without a text"             "$REFUSED_E0" --name ax.test --type IXFR --ixfr-serial 1 --edns-version 0
-t "without OPT: REFUSED, no OPT"                    '^rcode=5 tc=0 aa=0 qd=1 an=0 ns=0 ar=0 opt=none' --name ax.test --type AXFR
+t "AXFR: SERVFAIL, EDE 0 without a text"             "$SERVFAIL_E0" --name ax.test --type AXFR --edns-version 0
+t "IXFR: SERVFAIL, EDE 0 without a text"             "$SERVFAIL_E0" --name ax.test --type IXFR --ixfr-serial 1 --edns-version 0
+t "without OPT: SERVFAIL, no OPT"                   '^rcode=2 tc=0 aa=0 qd=1 an=0 ns=0 ar=0 opt=none' --name ax.test --type AXFR
 xlog "AXFR request denied: cannot start a thread for the transfer"
 xlog "IXFR request denied: cannot start a thread for the transfer"
 
 echo "== no memory for the transfer (XD_NO_MEMORY)"
 $KCTL xfr-fail memory | grep -q '^OK' && pass "karictl xfr-fail memory" || fail "xfr-fail memory"
-t "AXFR: REFUSED, EDE 0 without a text"             "$REFUSED_E0" --name ax.test --type AXFR --edns-version 0
-t "IXFR: REFUSED, EDE 0 without a text"             "$REFUSED_E0" --name ax.test --type IXFR --ixfr-serial 1 --edns-version 0
+t "AXFR: SERVFAIL, EDE 0 without a text"             "$SERVFAIL_E0" --name ax.test --type AXFR --edns-version 0
+t "IXFR: SERVFAIL, EDE 0 without a text"             "$SERVFAIL_E0" --name ax.test --type IXFR --ixfr-serial 1 --edns-version 0
 xlog "AXFR request denied: out of memory"
 xlog "IXFR request denied: out of memory"
 

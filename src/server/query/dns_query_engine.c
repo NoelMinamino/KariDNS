@@ -3896,7 +3896,8 @@ static size_t edns_udp_limit_nocookie(edns_info_t *edns, bool is_tcp, const serv
 /* May this client transfer the zone (allow-transfer, the TSIG key, the zone's tsig-key, transfer-acl-match, acl-ceiling of a database zone)?  The question of an IXFR
  * over UDP, which the zone transfer thread never sees.  False when there is no view, configuration or zone settings to say yes. */
 static bool udp_ixfr_allowed(const server_config_t *cfg, const zone_config_t *zcfg, const view_snapshot_t *view, const char *client_ip, const tsig_key_t *key) {
-  return cfg && zcfg && view && client_ip && zone_transfer_acl_allows_in_view(cfg, zcfg, view->name, client_ip, key ? key->name : NULL);
+  const xfr_via_t via = { .transport = XFR_OVER_UDP, .port = xfr_local_port(cfg, t_qacl.local_valid ? &t_qacl.local : NULL, true) };
+  return cfg && zcfg && view && client_ip && zone_transfer_acl_allows_in_view(cfg, zcfg, view->name, client_ip, key ? key->name : NULL, &via);
 }
 
 /* D1a step 6 (design 12-12): the answer to an SOA question at the apex of a zone that is not in memory, from the apex its summary brought.  It is what the
@@ -5172,7 +5173,8 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     }
     /* allow-transfer applies to an IXFR over UDP as well (BIND xfrout.c ns_xfr_start() checks the transfer ACL first, whatever the transport): the one SOA of a
      * zone that is up to date, or the TC answer, are not for a client that may not transfer.  It used to be answered to anybody who may ask (allow-query). */
-    if (!udp_ixfr_allowed(cfg, zone_cfg_any, view, client_ip, tsig && tsig->status == TSIG_REQ_VALID ? tsig->key : NULL)) {
+    zone_config_t member;
+    if (!udp_ixfr_allowed(cfg, zone_transfer_config(cfg, db_entry, &member), view, client_ip, tsig && tsig->status == TSIG_REQ_VALID ? tsig->key : NULL)) {
       xfr_log_denied(client_ip, qe_client_port(), db_entry->domain, 1, qtype, XD_ACL, 0);
       add_ede(&edns, send_ede, 18, "Query refused due to access control");
       return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 5, 0, 1, &edns, is_tcp, cfg);
