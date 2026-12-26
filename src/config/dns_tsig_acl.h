@@ -124,7 +124,7 @@ bool zone_notify_acl_allows(const server_config_t *cfg, const zone_config_t *zon
  * ceiling = its address matches or the request is signed with a listed key (acl-ceiling-match any, the default); with
  * acl-ceiling-match all and both kinds listed, both (B7b).
  * A transfer list with `port` or `transport` in front of it is for requests that come that way and refuses all others.  With `transport tls` the request also needs a client
- * certificate, or a TSIG with a key that the list or the zone's tsig-key names (any key that verified when they name none): RFC 9103 7.5.  Which addresses may ask is what the list
+ * certificate, or a TSIG with a key that the list or the zone's tsig-key names: RFC 9103 7.5.  Another key of the configuration is not enough.  Which addresses may ask is what the list
  * says, so `{ key k; }` lets every address in that signs with k: that is less than 7.5 asks for (an IP-based ACL and TSIG), as in BIND. */
 /* How the request for a transfer came.  Whoever asks has to say it: a list can be for one local port or one transport only */
 typedef struct {

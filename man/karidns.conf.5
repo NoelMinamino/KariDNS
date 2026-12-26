@@ -1920,7 +1920,8 @@ path with contents that cannot be loaded leaves the CA from before in force.
 A transfer that is refused because neither a certificate nor a key was there has
 a line of its own at \fBinfo\fR in the category \fBxfer\-out\fR: \fB... refused
 by allow\-transfer transport tls: neither a client certificate that the ca\-file
-in force has accepted nor a TSIG with one of its keys\fR.
+in force has accepted nor a TSIG with a key that the list or the zone's
+tsig\-key names\fR.
 .RE
 .IP \(bu 2
 \fBZone transfers to secondaries over TLS\fR (XoT, RFC 9103). An AXFR or IXFR
@@ -8533,11 +8534,15 @@ evaluated like \fBallow\-query\fR, with the TSIG key of the request (see
 applies to a zone is the zone's own, else its view's, else the one in
 \fBoptions\fR (BIND 9.20 ARM: the zone statement "overrides" the options
 statement); the lists are never merged, and \fB{ }\fR written at a lower level
-matches nobody. Defaults: \fBallow\-query\fR and \fBallow\-query\-on\fR allow
-everybody (so a configuration that has no \fBallow\-query\fR anywhere is exactly
-as before); \fBallow\-transfer\fR and \fBallow\-update\fR allow nobody ("If
-allow-transfer is not specified, then the default is none"); \fBallow\-notify\fR
-adds nobody to the zone's primaries and applies to secondary zones only.
+matches nobody. A statement written twice in the same block is a configuration
+error, as in BIND (0.7.x: of two \fBallow\-transfer\fR or \fBallow\-update\fR in
+one \fBzone\fR the later one counted). In the settings of a database zone the
+later one replaces the earlier one ("Profiles"). Defaults: \fBallow\-query\fR
+and \fBallow\-query\-on\fR allow everybody (so a configuration that has no
+\fBallow\-query\fR anywhere is exactly as before); \fBallow\-transfer\fR and
+\fBallow\-update\fR allow nobody ("If allow-transfer is not specified, then the
+default is none"); \fBallow\-notify\fR adds nobody to the zone's primaries and
+applies to secondary zones only.
 .IP \(bu 2
 \fB\fBallow\-query\fB\fR is checked for every QUERY (opcode 0) for a name in a
 zone, \fBbefore\fR anything is looked up and \fBbefore\fR the shared response
@@ -8620,9 +8625,9 @@ TLS needs besides, see "DNS over TLS".
 .IP \(bu 2
 \fBOver a list with \fBtransport tls\fB every request is signed or comes with a
 client certificate\fR that the \fBca\-file\fR of the listener's \fBtls\fR
-statement accepts (RFC 9103 \[u00A7]7.5). When the list, or the zone's
-\fBtsig\-key\fR, names keys, the signature has to be made with one of them. The
-addresses of the list hold as well.
+statement accepts (RFC 9103 \[u00A7]7.5). The key has to be one that the list,
+or the zone's \fBtsig\-key\fR, names; another \fBkey\fR of the configuration is
+not enough. The addresses of the list hold as well.
 .IP \(bu 2
 Such a list with addresses alone (\fB{ any; }\fR), no key and no \fBca\-file\fR
 on a listener it fits is a \fBconfiguration error\fR. BIND takes it and gives

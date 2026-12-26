@@ -3020,20 +3020,20 @@ static void test_db_settings_and_acl_match(void) {
     /* RFC 9103 7.5: a list for TLS that rests on addresses alone, and no listener that asks for a certificate: in the settings of a database zone, and in the list that the members of a catalog zone take
      * from their view or from options (a zone of the configuration with such a list is an error) */
     {
-        static const char k_tls[] = "tls c { cert-file \"/c\"; key-file \"/k\"; %s };\noptions { listen-on port 53 { 127.0.0.1; }; listen-on port 853 tls c { 127.0.0.1; }; database { driver sqlite3; database-file \"/x.db\"; }; };";
+        static const char k_tls[] = "tls c { cert-file \"/c\"; key-file \"/k\"; %s };\noptions { listen-on port 53 { 127.0.0.1; }; listen-on port 853 tls c { %s; }; database { driver sqlite3; database-file \"/x.db\"; }; };";
         static const struct { const char *text; bool open; } st[] = {
             { "allow-transfer transport tls { 192.0.2.1; };", true }, { "allow-transfer transport tls { !192.0.2.1; any; };", true }, { "allow-transfer transport tls { none; };", false },
-            { "allow-transfer transport tls { !192.0.2.1; };", false }, { "allow-transfer transport tls { 192.0.2.1; key \"k\"; };", false }, { "allow-transfer transport tls { any; }; tsig-key \"k\";", false },
+            { "allow-transfer transport tls { !192.0.2.1; };", false }, { "allow-transfer transport tls { 192.0.2.1; key \"k\"; };", false }, { "allow-transfer transport tls { any; }; tsig-key \"k\";", true },      /* (the key of its primaries: it lets nobody transfer) */
             { "allow-transfer transport tcp { any; };", false }, { "allow-transfer { any; };", false }, { "ixfr-history 3;", false },
         };
-        for (int ca = 0; ca < 2; ca++) {
+        for (int ca = 0; ca < 3; ca++) {      /* 0: no ca-file; 1: one; 2: one, of a listener that listens nowhere */
             server_config_t lc;
-            snprintf(txt, sizeof(txt), k_tls, ca ? "ca-file \"/a\";" : "");
+            snprintf(txt, sizeof(txt), k_tls, ca ? "ca-file \"/a\";" : "", ca == 2 ? "none" : "127.0.0.1");
             if (!parse_ok(txt, &lc)) continue;
             for (size_t i = 0; i < sizeof(st) / sizeof(st[0]); i++) {
                 char err[200];
                 zone_ext_shared_t *const sh = db_parse_quiet(st[i].text, err, sizeof(err));
-                CHECK(sh && db_settings_transfer_open(&sh->ext, &lc) == (st[i].open && !ca));
+                CHECK(sh && db_settings_transfer_open(&sh->ext, &lc) == (st[i].open && ca != 1));
                 zone_ext_shared_unref(sh);
             }
             CHECK(!db_settings_transfer_open(NULL, &lc));

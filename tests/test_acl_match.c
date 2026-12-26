@@ -640,8 +640,8 @@ static void via_check(const server_config_t *cfg, const zone_config_t *z, const 
     };
     for (size_t w = 0; w < sizeof(who) / sizeof(who[0]); w++) {
         for (int v = 0; v < NVIA; v++) {
-            /* over a list with transport tls everybody has a certificate or has signed, with a key that the list names if it names one (RFC 9103 7.5) */
-            const bool proved = !k_front[f].tls || k_via[v].client_cert || (who[w].key && (!k_lists[l].names || strcmp(who[w].key, "k1") == 0));
+            /* over a list with transport tls everybody has a certificate or has signed with a key that the list or the zone names (RFC 9103 7.5); another key of the configuration, k2, is none */
+            const bool proved = !k_front[f].tls || k_via[v].client_cert || (who[w].key && k_lists[l].names && strcmp(who[w].key, "k1") == 0);
             const bool want = k_front[f].fits[v] && who[w].list && proved;
             const bool got = flat ? zone_transfer_acl_allows(cfg, z, who[w].ip, who[w].key, &k_via[v]) : zone_transfer_acl_allows_in_view(cfg, z, view, who[w].ip, who[w].key, &k_via[v]);
             g_checks++;
@@ -802,6 +802,14 @@ static void test_transfer_front_errors(void) {
         /* ... a ca-file, but of a listener on another port */
         LISTEN "};" ZONE("allow-transfer port 855 transport tls { any; };"),
         "tls t { cert-file \"c\"; key-file \"k\"; }; options { listen-on tls t { 127.0.0.1; }; };" ZONE("allow-transfer transport tls { any; };"),
+        /* ... or one that listens nowhere */
+        "tls t { cert-file \"c\"; key-file \"k\"; ca-file \"ca\"; }; options { listen-on-v6 tls t { none; }; };" ZONE("allow-transfer transport tls { any; };"),
+        "tls t { cert-file \"c\"; key-file \"k\"; ca-file \"ca\"; }; options { listen-on tls t { !10.0.0.0/8; }; listen-on tls t { }; };" ZONE("allow-transfer transport tls { any; };"),
+        /* written twice in one zone: an error as in options, in a view and in BIND ("'allow-transfer' redefined"); the later one replaced the earlier one without a word */
+        ZONE("allow-transfer { none; }; allow-transfer { any; };"), ZONE("allow-transfer { any; }; allow-transfer { any; };"), ZONE("allow-transfer { }; allow-transfer port 53 { any; };"),
+        ZONE("allow-transfer transport tls { none; }; notify no; allow-transfer { 192.0.2.1; };"), ZONE("allow-update { none; }; allow-update { 192.0.2.1; };"), ZONE("allow-update { }; allow-update { };"),
+        "view \"a\" { match-clients { none; }; zone \"z.test\" { type master; file \"z\"; }; }; view \"b\" { match-clients { any; }; in-view-settings view; zone \"z.test\" { in-view \"a\"; allow-transfer { none; }; allow-transfer { any; }; }; };",
+        "options { allow-transfer { none; }; allow-transfer { any; }; };", "view \"v\" { match-clients { any; }; allow-transfer { none; }; allow-transfer { any; }; };",
     };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         const bool r = rejects(bad[i]);
@@ -815,7 +823,7 @@ static void test_transfer_front_errors(void) {
         "options { allow-transfer transport tls { any; }; }; zone \"z.test\" { type master; file \"z\"; allow-transfer { any; }; };",      /* no zone uses it */
         /* the address of the listener is of no interface of this host: another host, or an interface that comes later */
         "tls t { cert-file \"c\"; key-file \"k\"; ca-file \"ca\"; }; options { listen-on tls t { 192.0.2.53; }; };" ZONE("allow-transfer transport tls { any; };"),
-        ZONE("allow-transfer transport tls { any; }; allow-transfer { any; };"),                                                           /* the later one counts */
+        ZONE("allow-transfer { any; }; allow-update { none; };"), "options { allow-transfer { any; }; allow-update { any; }; };" ZONE("allow-transfer { none; }; allow-update { none; };"),
     };
     for (size_t i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
         server_config_t cfg;
@@ -827,10 +835,10 @@ static void test_transfer_front_errors(void) {
 
     server_config_t cfg;
     if (parse_cfg("tls a { cert-file \"c\"; key-file \"k\"; protocols { TLSv1.2; }; }; tls b { cert-file \"c\"; key-file \"k\"; ca-file \"x\"; protocols { TLSv1.3; }; };"
-                  "options { listen-on port 5353 { any; }; listen-on tls a { any; }; listen-on port 854 tls b { any; }; listen-on-v6 { none; }; };", &cfg)) {
+                  "options { listen-on port 5353 { any; }; listen-on tls a { any; }; listen-on port 854 tls b { any; }; listen-on-v6 { none; }; listen-on-v6 port 855 tls b { none; }; listen-on port 855 tls b { !any; }; listen-on port 856 tls b { 192.0.2.53; }; };", &cfg)) {
         const struct { xfr_only_t only; int n, ca, t13; } w[] = {
-            { { 0, XFR_OVER_ANY }, 3, 1, 1 }, { { 0, XFR_OVER_TCP }, 1, 0, 0 }, { { 0, XFR_OVER_TLS }, 2, 1, 1 }, { { 853, XFR_OVER_TLS }, 1, 0, 0 }, { { 854, XFR_OVER_ANY }, 1, 1, 1 },
-            { { 5353, XFR_OVER_TLS }, 0, 0, 0 }, { { 5353, XFR_OVER_TCP }, 1, 0, 0 },
+            { { 0, XFR_OVER_ANY }, 4, 2, 2 }, { { 0, XFR_OVER_TCP }, 1, 0, 0 }, { { 0, XFR_OVER_TLS }, 3, 2, 2 }, { { 853, XFR_OVER_TLS }, 1, 0, 0 }, { { 854, XFR_OVER_ANY }, 1, 1, 1 },
+            { { 5353, XFR_OVER_TLS }, 0, 0, 0 }, { { 5353, XFR_OVER_TCP }, 1, 0, 0 }, { { 855, XFR_OVER_TLS }, 0, 0, 0 }, { { 856, XFR_OVER_TLS }, 1, 1, 1 },
         };
         for (size_t i = 0; i < sizeof(w) / sizeof(w[0]); i++) {
             const xfr_only_listeners_t n = xfr_only_listeners(&cfg, &w[i].only);

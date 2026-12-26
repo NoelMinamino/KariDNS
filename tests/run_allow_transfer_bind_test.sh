@@ -78,6 +78,11 @@ z 'port 5300 { any; }' > "$W/c.conf"
 "$KARICHECK" conf "$W/c.conf" 2>&1 | grep -q "nobody can transfer" && { PASS=$((PASS + 1)); echo "PASS: ... and one for a list that does"; } || { FAILS=$((FAILS + 1)); echo "FAIL: allow-transfer port 5300 { any; }: no warning"; }
 both error "allow-query has no port" "$(z '{ none; }; allow-query port 53 { any; }')"
 both error "allow-update has no transport" "$(z '{ none; }; allow-update transport tcp { any; }')"
+for l in allow-transfer allow-update; do
+    both error "$l twice in a zone" "zone \"z.test\" { type primary; file \"$W/z.zone\"; $l { none; }; $l { 192.0.2.1; }; };"
+    both error "$l twice in options" "options { $l { none; }; $l { 192.0.2.1; }; };"
+    both error "$l twice in a view" "view \"v\" { match-clients { any; }; $l { none; }; $l { 192.0.2.1; }; };"
+done
 both error "allow-notify has no port" "options { allow-notify port 53 { any; }; };"
 
 echo "$PASS passed, $FAILS failed"

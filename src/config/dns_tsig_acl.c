@@ -89,9 +89,9 @@ static bool xfr_only_fits(const xfr_only_t *only, const xfr_via_t *via) {
     return (only->port == 0 || only->port == via->port) && (only->transport == XFR_OVER_ANY || only->transport == via->transport);
 }
 
-/* `transport tls`: the list alone is not enough (dns_tsig_acl.h).  names: the list or the zone names keys, listed: the request is signed with one of them */
-static bool xfr_tls_proved(const xfr_only_t *only, const xfr_via_t *via, const char *key_name, bool names, bool listed) {
-    return only->transport != XFR_OVER_TLS || via->client_cert || (key_name && (listed || !names));
+/* `transport tls`: the list alone is not enough (dns_tsig_acl.h).  signed_as_named: the request is signed with a key that the list or the zone names */
+static bool xfr_tls_proved(const xfr_only_t *only, const xfr_via_t *via, bool signed_as_named) {
+    return only->transport != XFR_OVER_TLS || via->client_cert || signed_as_named;
 }
 
 uint16_t xfr_local_port(const server_config_t *cfg, const void *sa, bool udp) {
@@ -141,7 +141,7 @@ xfr_only_listeners_t xfr_only_listeners(const server_config_t *cfg, const xfr_on
     for (int i = 0; i < cfg->listen_stmt_count; i++) {      /* as written, not tls_listen: an address that no interface has (yet) does not make a configuration wrong */
         const listen_stmt_t *const s = &cfg->listen_stmts[i];
         const int port = s->port ? s->port : cfg->tls_port ? cfg->tls_port : KARIDNS_TLS_DEFAULT_PORT;
-        if (s->tls[0] == '\0' || only->transport == XFR_OVER_TCP || (only->port != 0 && only->port != port)) continue;
+        if (s->tls[0] == '\0' || only->transport == XFR_OVER_TCP || (only->port != 0 && only->port != port) || !aml_admits_unsigned(s->list)) continue;      /* ({ none; }: no listener) */
         n.listeners++;
         for (int p = 0; p < cfg->tls_profile_count; p++) {
             const tls_profile_t *const t = &cfg->tls_profiles[p];
@@ -153,7 +153,7 @@ xfr_only_listeners_t xfr_only_listeners(const server_config_t *cfg, const xfr_on
     return n;
 }
 
-static const char k_unproved[] = "allow-transfer transport tls: neither a client certificate that the ca-file in force has accepted nor a TSIG with one of its keys";
+static const char k_unproved[] = "allow-transfer transport tls: neither a client certificate that the ca-file in force has accepted nor a TSIG with a key that the list or the zone's tsig-key names";
 
 /* *why: only changed for a request that `transport tls` alone refuses */
 static bool transfer_flat_decide(const server_config_t *cfg, const zone_config_t *zcfg, const char *client_ip, const char *key_name, const xfr_via_t *via, const char **why) {
@@ -181,7 +181,7 @@ static bool transfer_flat_decide(const server_config_t *cfg, const zone_config_t
     else if (has_keys)
         allowed = key_ok;
     if (allowed && x->db_acl_ceiling) allowed = ceiling_allows(cfg, client_ip, key_name);
-    if (!allowed || xfr_tls_proved(&x->allow_transfer_only, via, key_name, has_keys, key_ok)) return allowed;
+    if (!allowed || xfr_tls_proved(&x->allow_transfer_only, via, key_ok)) return allowed;
     *why = k_unproved;
     return false;
 }
@@ -949,8 +949,7 @@ static bool transfer_acl_decide(const server_config_t *cfg, const zone_config_t 
         return false;
     }
     if (!transfer_list_decide(x, l, &s, key_name, why)) return false;
-    const bool zk = x->tsig_key != NULL;
-    if (xfr_tls_proved(&only, via, key_name, zk || aml_lists_key(l), aml_key_listed(l, key_name) || (zk && key_name && tsig_key_names_equal(key_name, x->tsig_key)))) return true;
+    if (xfr_tls_proved(&only, via, aml_key_listed(l, key_name) || (x->tsig_key && key_name && tsig_key_names_equal(key_name, x->tsig_key)))) return true;
     *why = k_unproved;
     return false;
 }

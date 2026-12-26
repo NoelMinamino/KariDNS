@@ -3091,9 +3091,10 @@ static bool aml_tree_has_key(const aml_t *l, int depth) {
 
 /* allow-query, allow-query-on, allow-notify at any level, and the lists of options / view: one statement into *slot.  A second
  * statement in the same block is an error, as in BIND. */
+static const char k_aml_twice[] = "is written twice in the same block";
 static int parse_aml_slot(token_ctx_t *ctx, const char *what, aml_t **slot, xfr_only_t *only) {
   if (*slot) {
-    conf_error(ctx, what, "is written twice in the same block");
+    conf_error(ctx, what, "%s", k_aml_twice);
     return -1;
   }
   aml_t *l = parse_aml_statement(ctx, what, only);
@@ -3102,10 +3103,15 @@ static int parse_aml_slot(token_ctx_t *ctx, const char *what, aml_t **slot, xfr_
   return 0;
 }
 
-/* allow-transfer / allow-update of a zone: the BIND list and the flat lists.  A later statement replaces the earlier one. */
+/* allow-transfer / allow-update of a zone: the BIND list and the flat lists.  A second statement in the same zone { } is an error, as in BIND and at the other levels; in the settings text of a database
+ * zone, where the text of the zone follows that of its profile, the later one replaces the earlier one. */
 static int parse_zone_acl_stmt(token_ctx_t *ctx, zone_config_t *zone, zone_ext_t *x, bool transfer) {
   char what[DNS_NAME_TEXT_SIZE + 32];
   snprintf(what, sizeof(what), "zone '%.255s' %s", zone->domain ? zone->domain : "", transfer ? "allow-transfer" : "allow-update");
+  if (!ctx->restricted && (transfer ? x->acl.transfer : x->acl.update)) {
+    conf_error(ctx, what, "%s", k_aml_twice);
+    return -1;
+  }
   xfr_only_t only = { 0, XFR_OVER_ANY };
   aml_t *l = parse_aml_statement(ctx, what, transfer ? &only : NULL);
   if (!l) return -1;
@@ -6869,8 +6875,9 @@ const char *db_settings_missing_key(const zone_ext_t *x, const server_config_t *
   return NULL;
 }
 
+/* (the tsig-key of a database zone is the key of its primaries and lets nobody transfer it from here: transfer_flat_decide()) */
 bool db_settings_transfer_open(const zone_ext_t *x, const server_config_t *cfg) {
-  if (!x || !cfg || x->allow_transfer_only.transport != XFR_OVER_TLS || x->tsig_keys_count > 0 || x->tsig_key || xfr_only_listeners(cfg, &x->allow_transfer_only).with_ca > 0) return false;
+  if (!x || !cfg || x->allow_transfer_only.transport != XFR_OVER_TLS || x->tsig_keys_count > 0 || xfr_only_listeners(cfg, &x->allow_transfer_only).with_ca > 0) return false;
   for (int i = 0; i < x->allow_transfer_count; i++) {
     const char *const e = x->allow_transfer[i];
     if (e && e[0] != '!' && strcasecmp(e, "none") != 0) return true;

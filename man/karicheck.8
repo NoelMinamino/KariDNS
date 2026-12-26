@@ -1,4 +1,4 @@
-.TH KARICHECK 8 "2026-12-25" "KariDNS" "KariDNS Manual"
+.TH KARICHECK 8 "2026-12-26" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karicheck.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karicheck \- Configuration and Zone File Validation Utility for KariDNS
@@ -306,9 +306,9 @@ a prefix, \fBany\fR, \fBnone\fR, \fBlocalhost\fR, \fBlocalnets\fR, \fBkey
 \fB{ ... }\fR list, each optionally negated with \fB!\fR; in \fBallow\-update\fR
 the bare name of a defined key is accepted as well. Anything else is an error,
 and so is a statement written twice in the same block, \fBport\fR /
-\fBtransport\fR in front of the braces of \fBallow\-transfer\fR, an \fBacl\fR
-that contains itself, lists nested more than 8 deep, and
-\fBtransfer\-acl\-match\fR / \fBupdate\-acl\-match\fR with an
+\fBtransport\fR in front of the braces of another statement than
+\fBallow\-transfer\fR, an \fBacl\fR that contains itself, lists nested more than
+8 deep, and \fBtransfer\-acl\-match\fR / \fBupdate\-acl\-match\fR with an
 \fBallow\-transfer\fR / \fBallow\-update\fR that has a negated key (the flat
 evaluation they ask for cannot say that). Errors name the place of the element
 (\fB[ERROR] karidns.conf:12: zone 'example.test.' allow\-query: entry 'internal'

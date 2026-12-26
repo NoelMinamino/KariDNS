@@ -91,6 +91,7 @@ CAFILE=""; CACL="none;"      # the ca-file of the listener on port C, and who ma
 conf() { # TRANSFERS-OUT
     cat > "$W/s.conf" <<EOF
 key "k1" { algorithm hmac-sha256; secret "$TSECRET"; };
+key "k2" { algorithm hmac-sha256; secret "$TSECRET"; };
 tls main { cert-file "$W/a.crt"; key-file "$W/a.key"; };
 tls mutual { cert-file "$W/a.crt"; key-file "$W/a.key"; $CAFILE };
 options { directory "$W/logs"; pid-file "none"; $USER_OPT port $P; tls-proxy-path "$W/karidns-tls"; transfers-out $1; tls-handshake-share unlimited; restart-on-crash yes;
@@ -244,6 +245,9 @@ stays s2; CAFILE="ca-file \"$W/none.crt\";"; CACL="any;"; conf 40; reloaded
 wait_for 10 grep -q 'tls.cert.refused.*none.crt' "$W/s.log" || fail "no line about a ca-file that is not there"
 no_zone - "a new ca-file that cannot be read, a client without a certificate"
 no_zone good "... and one with a certificate that nobody has looked at"
+_l0=$(xo_lines); n=$(cdag - cert.test AXFR +noall +answer -y "hmac-sha256:k2:$TSECRET" | grep -c "[[:space:]]IN[[:space:]].*TXT")
+[ "$n" = 0 ] && wait_for 5 said "$_l0" "nor a TSIG with a key that the list or the zone.s tsig-key names, request signed with key k2" && pass "... and one that signs with a key of the configuration that neither the list nor the zone names" \
+    || fail "signed with a key that nobody named: $n records; the log: $(tail -n "+$((_l0 + 1))" "$W/logs/xo.log" | head -2)"
 stayed s2 "rcode=5 ede=18 records=0" "... and one that was connected before"
 # it is there now
 stays s1; stays s1g "$W/good.pem"
