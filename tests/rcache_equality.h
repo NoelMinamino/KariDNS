@@ -18,6 +18,7 @@ typedef struct {
 } eq_zone_t;
 
 enum { EQ_UNSIGNED, EQ_NSEC, EQ_NSEC3 };
+enum { EQ_AAAA_FIRST, EQ_A_FIRST, EQ_MANY_ADDRESSES, EQ_TWO_KEYS };   /* the addresses of ns1 and mail (A_FIRST: in the order in which DO writes them); two signatures for each set (a key change) */
 
 static void eq_line(eq_zone_t *z, const char *owner, const char *type, const char *rdata) {
     const size_t need = strlen(owner) + strlen(type) + strlen(rdata) + 32;
@@ -35,14 +36,14 @@ static void eq_add(eq_zone_t *z, const char *owner, const char *type, const char
     snprintf(r->type, sizeof(r->type), "%s", type);
     snprintf(r->rdata, sizeof(r->rdata), "%s", rdata);
 }
-static void eq_rrsig(eq_zone_t *z, const char *owner, const char *type, int siglen) {
+static void eq_rrsig_of(eq_zone_t *z, const char *owner, const char *type, int siglen, int tag) {
     static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     char rd[1200];
     int labels = 0;
     for (const char *p = owner; *p; p++) labels += *p == '.';
     if (owner[0] == '*') labels--;
-    int o = snprintf(rd, sizeof(rd), "%s %d %d 300 20300101000000 20260101000000 4711 eq.test. ", type, siglen == 64 ? 13 : 8, labels);
-    uint32_t h = 2166136261u;
+    int o = snprintf(rd, sizeof(rd), "%s %d %d 300 20300101000000 20260101000000 %d eq.test. ", type, siglen == 64 ? 13 : 8, labels, tag);
+    uint32_t h = 2166136261u + (uint32_t)tag;
     for (const char *p = owner; *p; p++) h = (h ^ (uint8_t)*p) * 16777619u;
     for (const char *p = type; *p; p++) h = (h ^ (uint8_t)*p) * 16777619u;
     const int full = siglen / 3 * 4;                      /* 64 octets: 84 characters and "xx=="; 256: 340 and "xx==" (one octet is left over in both) */
@@ -51,7 +52,12 @@ static void eq_rrsig(eq_zone_t *z, const char *owner, const char *type, int sigl
     snprintf(rd + o, sizeof(rd) - (size_t)o, "QQ==");
     eq_line(z, owner, "RRSIG", rd);
 }
-static bool eq_below_cut(const char *owner) { return strstr(owner, "sub.eq.test.") != NULL && strcmp(owner, "sub.eq.test.") != 0; }
+static bool eq_two_keys;
+static void eq_rrsig(eq_zone_t *z, const char *owner, const char *type, int siglen) {
+    eq_rrsig_of(z, owner, type, siglen, 4711);
+    if (eq_two_keys) eq_rrsig_of(z, owner, type, siglen, 815);
+}
+static bool eq_below_cut(const char *owner) { return strcmp(owner, "ns.sub.eq.test.") == 0 || strcmp(owner, "h.sub.eq.test.") == 0 || strcmp(owner, "ns.child.eq.test.") == 0; }
 static int eq_cmp_name(const void *a, const void *b) { return compare_canonical_name(*(const char *const *)a, *(const char *const *)b); }
 static int eq_cmp_str(const void *a, const void *b) { return strcmp((const char *)a, (const char *)b); }
 
@@ -68,12 +74,11 @@ static void eq_type_list(const eq_zone_t *z, const char *owner, const char *more
 }
 
 /* the zone text: the RRs in the order they were added, with their signatures and the chain of denial records */
-static void eq_build(eq_zone_t *z, int kind, int siglen) {
+static void eq_build(eq_zone_t *z, int kind, int siglen, int variant) {
     static const char *const base[][3] = {
         { "", "SOA", "ns1.eq.test. host.eq.test. 1 3600 600 86400 300" },
         { "", "NS", "ns1.eq.test." }, { "", "NS", "ns2.eq.test." }, { "", "NS", "ns.other.test." },
         { "", "A", "192.0.2.80" }, { "", "MX", "10 mail.eq.test." }, { "", "MX", "20 mail.other.test." }, { "", "TXT", "\"v=spf1 -all\"" },
-        { "ns1", "AAAA", "2001:db8::1" }, { "ns1", "A", "192.0.2.1" },                         /* (the AAAA first: glue is written in the order of the zone without DO) */
         { "ns2", "A", "192.0.2.2" }, { "ns2", "AAAA", "2001:db8::2" },
         { "mail", "A", "192.0.2.25" }, { "mail", "AAAA", "2001:db8::25" },
         { "www", "A", "192.0.2.81" }, { "www", "A", "192.0.2.82" }, { "www", "AAAA", "2001:db8::81" },
@@ -83,11 +88,19 @@ static void eq_build(eq_zone_t *z, int kind, int siglen) {
         { "*.wild", "A", "192.0.2.91" }, { "*.wild", "MX", "10 mail.eq.test." }, { "*.cwild", "CNAME", "www.eq.test." }, { "*.ccwild", "CNAME", "x.cwild.eq.test." },
         { "dn", "DNAME", "eq.test." }, { "dnout", "DNAME", "outside.example." },
         { "sub", "NS", "ns.sub.eq.test." }, { "sub", "NS", "ns1.eq.test." }, { "ns.sub", "A", "192.0.2.53" }, { "h.sub", "A", "192.0.2.54" }, { "deep.ent", "A", "192.0.2.92" },
+        { "child", "NS", "ns.child.eq.test." }, { "child", "DS", "4711 13 2 0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF" }, { "ns.child", "A", "192.0.2.93" },
     };
     z->n = 0;
     z->len = 0;
+    eq_two_keys = variant == EQ_TWO_KEYS;
     for (size_t i = 0; i < sizeof(base) / sizeof(base[0]); i++) eq_add(z, base[i][0], base[i][1], base[i][2]);
     char rd[1200];
+    /* glue is written in the order of the zone without DO, and 32 addresses of a name at most */
+    if (variant == EQ_AAAA_FIRST) eq_add(z, "ns1", "AAAA", "2001:db8::1");
+    eq_add(z, "ns1", "A", "192.0.2.1");
+    if (variant != EQ_AAAA_FIRST) eq_add(z, "ns1", "AAAA", "2001:db8::1");
+    for (int i = 0; i < 33 && variant == EQ_MANY_ADDRESSES; i++) { snprintf(rd, sizeof(rd), "2001:db8:1::%x", i + 1); eq_add(z, "mail", "AAAA", rd); }
+    for (int i = 0; i < 12; i++) { snprintf(rd, sizeof(rd), "\"%d%0130d\"", i, 0); eq_add(z, "large", "TXT", rd); }  /* about 1700 octets */
     for (int i = 0; i < 24; i++) { snprintf(rd, sizeof(rd), "198.51.100.%d", i + 1); eq_add(z, "some", "A", rd); }      /* about 400 octets */
     for (int i = 0; i < 60; i++) { snprintf(rd, sizeof(rd), "203.0.113.%d", i + 1); eq_add(z, "many", "A", rd); }       /* about 1000 */
     for (int i = 0; i < 6; i++) {                                                                                   /* about 900 */
@@ -115,7 +128,7 @@ static void eq_build(eq_zone_t *z, int kind, int siglen) {
         }
         if (kind == EQ_UNSIGNED || eq_below_cut(z->rr[i].owner)) continue;
         if (!name_seen) names[nn++] = z->rr[i].owner;
-        if (!set_seen && !(strcmp(z->rr[i].owner, "sub.eq.test.") == 0)) eq_rrsig(z, z->rr[i].owner, z->rr[i].type, siglen);
+        if (!set_seen && !(strcmp(z->rr[i].type, "NS") == 0 && strcmp(z->rr[i].owner, "eq.test.") != 0)) eq_rrsig(z, z->rr[i].owner, z->rr[i].type, siglen);
     }
     char types[256], line[1400];
     if (kind == EQ_NSEC) {
@@ -259,11 +272,10 @@ static void eq_pair(eq_world_t *w, const char *name, uint16_t qtype, const eq_co
 
 static void eq_zone_run(eq_world_t *w) {
     static const char *const names[] = { "eq.test.", "www.eq.test.", "ns1.eq.test.", "mail.eq.test.", "alias.eq.test.", "two.eq.test.", "top.eq.test.", "out.eq.test.", "loop1.eq.test.", "gone.eq.test.", "tomany.eq.test.",
-        "intosub.eq.test.", "_sip._tcp.eq.test.", "mixed.eq.test.", "x.wild.eq.test.", "y.cwild.eq.test.", "z.ccwild.eq.test.", "www.dn.eq.test.", "a.dnout.eq.test.", "dn.eq.test.", "sub.eq.test.",
-        "h.sub.eq.test.", "ent.eq.test.", "deep.ent.eq.test.", "none.eq.test.", "some.eq.test.", "many.eq.test.", "text.eq.test." };
+        "intosub.eq.test.", "_sip._tcp.eq.test.", "mixed.eq.test.", "x.wild.eq.test.", "y.cwild.eq.test.", "z.ccwild.eq.test.", "www.dn.eq.test.", "a.dnout.eq.test.", "dn.eq.test.", "sub.eq.test.", "child.eq.test.",
+        "h.sub.eq.test.", "ent.eq.test.", "deep.ent.eq.test.", "none.eq.test.", "some.eq.test.", "many.eq.test.", "text.eq.test.", "large.eq.test." };
     static const uint16_t types[] = { 1, 28, 2, 6, 15, 16, 5, 33, 39, 43, 48, 255, 47, 65 };
     static eq_ans_t ref[EQ_NCOND], at[4];
-    w->gen = zone_data_generation_next() + ((uint64_t)1 << 40);
     for (size_t n = 0; n < sizeof(names) / sizeof(names[0]); n++) {
         for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); t++) {
             for (size_t c = 0; c < EQ_NCOND; c++) eq_ask(w, names[n], types[t], &eq_conds[c], false, &ref[c]);
@@ -287,85 +299,150 @@ static void eq_zone_run(eq_world_t *w) {
     }
 }
 
+typedef struct { const char *what; uint8_t mr, mr2; uint8_t any; additional_from_auth_t aa; uint16_t bufsize; } eq_cfg_t;
+
+static void eq_world_make(eq_world_t *w, eq_zone_t *z, int kind, int siglen, int variant, const eq_cfg_t *cf) {
+    memset(w, 0, sizeof(*w));
+    eq_build(z, kind, siglen, variant);
+    zone_arena_init(&w->arena);
+    parse_error_t err = {0};
+    parse_context_t ctx = { .base_dir = ".", .default_origin = "eq.test.", .is_standalone_mode = true, .err_out = &err };
+    assert(parse_zone_fast(z->text, z->len, &w->arena, &ctx) >= 0);
+    assert(test_build_index(&w->arena, true) == 0);
+    w->cfg.minimal_responses = cf->mr;
+    w->cfg.minimal_any = cf->any;
+    w->cfg.minimal_any_ttl = 86400;
+    w->cfg.additional_from_auth = cf->aa;
+    w->cfg.udp_bufsize = cf->bufsize ? cf->bufsize : 1232;
+    w->cfg.send_extended_errors = true;
+    w->cfg.ecs_enable = true;
+    w->cfg.rfc10029_mqtype_enable = true;
+    w->cfg.max_mqtypes = 4;
+    w->cfg.tcp_connection_reuse = true;
+    w->cfg.nsid_string = (char *)"eq-nsid";
+    w->cfg.cookie_secret_count = 1;
+    w->vcfg[0].name = (char *)"v1";
+    w->vcfg[1].name = (char *)"v2";
+    w->vcfg[0].next = &w->vcfg[1];
+    w->vcfg[1].minimal_set = true;
+    w->vcfg[1].minimal_responses = cf->mr2;
+    w->cfg.views = &w->vcfg[0];
+    w->cfg.any_view_minimal = true;
+    w->ent.domain = "eq.test.";
+    w->ent.view_name = "v1";
+    w->entries[0] = &w->ent;
+    w->acl1[0] = (char *)"192.0.2.0/24";
+    w->acl2[0] = (char *)"any";
+    for (int v = 0; v < 2; v++) {
+        w->view[v].name = v ? (char *)"v2" : (char *)"v1";
+        view_set_entries(&w->view[v], w->entries, 1);
+        w->view[v].match_clients = v ? w->acl2 : w->acl1;
+        w->view[v].match_clients_count = 1;
+    }
+    w->snap.views = w->view;
+    w->snap.view_count = 2;
+    zone_glue_track_build(&w->arena.ver, "eq.test.", &w->view[0], cf->aa);
+    build_zone_response_cache(&w->arena.ver, &w->cfg, &w->ent);
+    assert(w->arena.rcache_ok);
+    atomic_store(&w->ent.rcu.active, &w->arena.ver);
+    w->gen = zone_data_generation_next() + ((uint64_t)1 << 40);
+}
+static void eq_world_free(eq_world_t *w, eq_zone_t *z) {
+    for (int v = 0; v < 2; v++) view_clear_dir(&w->view[v]);
+    zone_arena_destroy(&w->arena);
+    free(w);
+    free(z->text);
+    free(z);
+}
+
+static const eq_cfg_t eq_cfgs[] = {
+    { "default", MINIMAL_NO, MINIMAL_NO, MINIMAL_ANY_NO, ADDITIONAL_AUTH_YES, 0 },
+    { "minimal yes, view2 no, 4096", MINIMAL_YES, MINIMAL_NO, MINIMAL_ANY_HINFO, ADDITIONAL_AUTH_YES, 4096 },
+    { "no-auth-recursive, view2 no-auth, 4096", MINIMAL_NO_AUTH_RECURSIVE, MINIMAL_NO_AUTH, MINIMAL_ANY_RRSET, ADDITIONAL_AUTH_IN_DOMAIN, 4096 },
+    { "additional no, 700", MINIMAL_NO, MINIMAL_YES, MINIMAL_ANY_NO, ADDITIONAL_AUTH_NO, 700 },
+};
+static const struct { const char *what; int kind, siglen, variant; } eq_kinds[] = {
+    { "unsigned", EQ_UNSIGNED, 0, EQ_A_FIRST }, { "unsigned, AAAA first", EQ_UNSIGNED, 0, EQ_AAAA_FIRST }, { "unsigned, 34 addresses", EQ_UNSIGNED, 0, EQ_MANY_ADDRESSES },
+    { "NSEC, 64", EQ_NSEC, 64, EQ_AAAA_FIRST }, { "NSEC3, 256", EQ_NSEC3, 256, EQ_A_FIRST }, { "NSEC, 64, two keys", EQ_NSEC, 64, EQ_TWO_KEYS },
+};
+#define EQ_NCFG (sizeof(eq_cfgs) / sizeof(eq_cfgs[0]))
+#define EQ_NKIND (sizeof(eq_kinds) / sizeof(eq_kinds[0]))
+
 static void test_rcache_equals_uncached(void) {
     printf("[TEST] Shared response cache: the octets are those of the answer without it, whoever filled it...\n");
-    static const struct { const char *what; uint8_t mr, mr2; uint8_t any; additional_from_auth_t aa; uint16_t bufsize; } cf[] = {
-        { "default", MINIMAL_NO, MINIMAL_NO, MINIMAL_ANY_NO, ADDITIONAL_AUTH_YES, 0 },
-        { "minimal yes, view2 no, 4096", MINIMAL_YES, MINIMAL_NO, MINIMAL_ANY_HINFO, ADDITIONAL_AUTH_YES, 4096 },
-        { "no-auth-recursive, view2 no-auth, 4096", MINIMAL_NO_AUTH_RECURSIVE, MINIMAL_NO_AUTH, MINIMAL_ANY_RRSET, ADDITIONAL_AUTH_IN_DOMAIN, 4096 },
-        { "additional no, 700", MINIMAL_NO, MINIMAL_YES, MINIMAL_ANY_NO, ADDITIONAL_AUTH_NO, 700 },
-    };
-    static const struct { const char *what; int kind, siglen; } zk[] = { { "unsigned", EQ_UNSIGNED, 0 }, { "NSEC, 64", EQ_NSEC, 64 }, { "NSEC3, 256", EQ_NSEC3, 256 } };
     uint64_t pairs = 0, hits = 0, diffs = 0, spelling = 0;
-    eq_zone_t *z = calloc(1, sizeof(*z));
-    eq_world_t *w = calloc(1, sizeof(*w));
-    assert(z && w);
-    for (size_t k = 0; k < sizeof(zk) / sizeof(zk[0]); k++) {
-        for (size_t c = 0; c < sizeof(cf) / sizeof(cf[0]); c++) {
-            memset(w, 0, sizeof(*w));
-            eq_build(z, zk[k].kind, zk[k].siglen);
-            zone_arena_init(&w->arena);
-            parse_error_t err = {0};
-            parse_context_t ctx = { .base_dir = ".", .default_origin = "eq.test.", .is_standalone_mode = true, .err_out = &err };
-            char *text = strdup(z->text);
-            assert(text && parse_zone_fast(text, strlen(text), &w->arena, &ctx) >= 0);
-            assert(test_build_index(&w->arena, true) == 0);
-            w->cfg.minimal_responses = cf[c].mr;
-            w->cfg.minimal_any = cf[c].any;
-            w->cfg.minimal_any_ttl = 86400;
-            w->cfg.additional_from_auth = cf[c].aa;
-            w->cfg.udp_bufsize = cf[c].bufsize ? cf[c].bufsize : 1232;
-            w->cfg.send_extended_errors = true;
-            w->cfg.ecs_enable = true;
-            w->cfg.rfc10029_mqtype_enable = true;
-            w->cfg.max_mqtypes = 4;
-            w->cfg.tcp_connection_reuse = true;
-            w->cfg.nsid_string = (char *)"eq-nsid";
-            w->cfg.cookie_secret_count = 1;
-            w->vcfg[0].name = (char *)"v1";
-            w->vcfg[1].name = (char *)"v2";
-            w->vcfg[0].next = &w->vcfg[1];
-            w->vcfg[1].minimal_set = true;
-            w->vcfg[1].minimal_responses = cf[c].mr2;
-            w->cfg.views = &w->vcfg[0];
-            w->cfg.any_view_minimal = true;
-            w->ent.domain = "eq.test.";
-            w->ent.view_name = "v1";
-            build_zone_response_cache(&w->arena.ver, &w->cfg, &w->ent);
-            assert(w->arena.rcache_ok);
-            atomic_store(&w->ent.rcu.active, &w->arena.ver);
-            w->entries[0] = &w->ent;
-            w->acl1[0] = (char *)"192.0.2.0/24";
-            w->acl2[0] = (char *)"any";
-            for (int v = 0; v < 2; v++) {
-                w->view[v].name = v ? (char *)"v2" : (char *)"v1";
-                view_set_entries(&w->view[v], w->entries, 1);
-                w->view[v].match_clients = v ? w->acl2 : w->acl1;
-                w->view[v].match_clients_count = 1;
-            }
-            w->snap.views = w->view;
-            w->snap.view_count = 2;
+    for (size_t k = 0; k < EQ_NKIND; k++) {
+        for (size_t c = 0; c < EQ_NCFG; c++) {
+            eq_zone_t *z = calloc(1, sizeof(*z));
+            eq_world_t *w = calloc(1, sizeof(*w));
+            assert(z && w);
+            eq_world_make(w, z, eq_kinds[k].kind, eq_kinds[k].siglen, eq_kinds[k].variant, &eq_cfgs[c]);
             char what[128];
-            snprintf(what, sizeof(what), "%s / %s", zk[k].what, cf[c].what);
+            snprintf(what, sizeof(what), "%s / %s", eq_kinds[k].what, eq_cfgs[c].what);
             w->what = what;
             eq_zone_run(w);
-            printf("  %-55s %8llu pairs, %7llu answered from another condition's entry, %llu differ\n", what, (unsigned long long)w->pairs, (unsigned long long)w->cross_hits, (unsigned long long)w->diffs);
-            assert(w->cross_hits > w->pairs / 50);              /* (the comparison is of cached answers) */
+            printf("  %-65s %7llu pairs, %6llu from another condition's entry, %llu differ\n", what, (unsigned long long)w->pairs, (unsigned long long)w->cross_hits, (unsigned long long)w->diffs);
+            assert(w->cross_hits > w->pairs / 25);              /* (the comparison is of cached answers) */
             pairs += w->pairs;
             hits += w->cross_hits;
             diffs += w->diffs;
             spelling += w->dname_case;
-            for (int v = 0; v < 2; v++) view_clear_dir(&w->view[v]);
-            zone_arena_destroy(&w->arena);
-            free(text);
+            eq_world_free(w, z);
         }
     }
-    free(z->text);
-    free(z);
-    free(w);
     printf("  %llu pairs, %llu hits across conditions, %llu differ, %llu differ only in the spelling of a DNAME's CNAME\n", (unsigned long long)pairs, (unsigned long long)hits, (unsigned long long)diffs,
            (unsigned long long)spelling);
     assert(diffs == 0);
     printf("  [PASS] cached and uncached answers have the same octets\n");
+}
+
+static size_t eq_rnd(uint64_t *s, size_t n) { *s ^= *s << 13; *s ^= *s >> 7; *s ^= *s << 17; return (size_t)((*s >> 20) % n); }
+/* The same by chance: a cache of a few sets that is never emptied, any question under any condition and size, now and then a new version of the zone */
+static void test_rcache_equals_uncached_random(void) {
+    static const char *const names[] = { "eq.test.", "www.eq.test.", "ns1.eq.test.", "ns2.eq.test.", "mail.eq.test.", "alias.eq.test.", "two.eq.test.", "top.eq.test.", "out.eq.test.", "loop1.eq.test.",
+        "gone.eq.test.", "tomany.eq.test.", "_sip._tcp.eq.test.", "mixed.eq.test.", "wild.eq.test.", "cwild.eq.test.", "www.dn.eq.test.", "a.dnout.eq.test.", "dn.eq.test.", "sub.eq.test.", "child.eq.test.", "h.sub.eq.test.",
+        "ent.eq.test.", "deep.ent.eq.test.", "none.eq.test.", "some.eq.test.", "many.eq.test.", "text.eq.test.", "large.eq.test." };
+    static const uint16_t types[] = { 1, 1, 1, 1, 28, 28, 28, 2, 6, 15, 16, 5, 33, 39, 43, 48, 255, 47, 65, 46 };
+    uint64_t seed = 0;
+    if (getenv("KARI_SEED")) seed = strtoull(getenv("KARI_SEED"), NULL, 0);
+    else arc4random_buf(&seed, sizeof(seed));
+    seed |= 1;
+    printf("[TEST] Shared response cache: the same by chance (KARI_SEED=%llu)...\n", (unsigned long long)seed);
+    assert(response_cache_init(20 * 2304 + 63) > 0);
+    uint64_t asked = 0, hits = 0, diffs = 0;
+    for (size_t k = 0; k < EQ_NKIND; k++) {
+        for (size_t c = 0; c < EQ_NCFG; c++) {
+            eq_zone_t *z = calloc(1, sizeof(*z));
+            eq_world_t *w = calloc(1, sizeof(*w));
+            assert(z && w);
+            eq_world_make(w, z, eq_kinds[k].kind, eq_kinds[k].siglen, eq_kinds[k].variant, &eq_cfgs[c]);
+            const uint64_t h0 = eq_hits(w);
+            for (int i = 0; i < 40000; i++) {
+                static eq_ans_t a, b;
+                eq_cond_t cond = eq_conds[eq_rnd(&seed, EQ_NCOND)];
+                if (cond.edns && eq_rnd(&seed, 3) == 0) cond.size = (uint16_t)(400 + eq_rnd(&seed, 1700));
+                char name[128];
+                const char *n = names[eq_rnd(&seed, sizeof(names) / sizeof(names[0]))];
+                const unsigned r = (unsigned)eq_rnd(&seed, 400);
+                if (r < 50) snprintf(name, sizeof(name), "r%u.%s", r, n);
+                else snprintf(name, sizeof(name), "%s", n);
+                const uint16_t type = eq_rnd(&seed, 30) == 0 ? (uint16_t)(1000 + eq_rnd(&seed, 40)) : types[eq_rnd(&seed, sizeof(types) / sizeof(types[0]))];
+                if (eq_rnd(&seed, 2000) == 0) atomic_store(&w->arena.ver.generation, ++w->gen);
+                eq_ask(w, name, type, &cond, false, &a);
+                eq_ask(w, name, type, &cond, true, &b);
+                asked++;
+                bool same = a.len == b.len && a.wild == b.wild;
+                const bool dname = strstr(name, ".dn") != NULL;      /* (the spelling: eq_pair()) */
+                for (int o = 0; same && o < a.len; o++) same = a.b[o] == b.b[o] || (dname && tolower(a.b[o]) == tolower(b.b[o]));
+                if (!same && diffs++ < 20) printf("  DIFF %s / %s: %s type %u, '%s' (%u): %d octets, %d without the cache\n", eq_kinds[k].what, eq_cfgs[c].what, name, type, cond.name, cond.size, b.len, a.len);
+            }
+            hits += eq_hits(w) - h0;
+            eq_world_free(w, z);
+        }
+    }
+    assert(response_cache_init(1u << 20) > 0);
+    printf("  %llu questions, %llu hits, %llu differ\n", (unsigned long long)asked, (unsigned long long)hits, (unsigned long long)diffs);
+    assert(diffs == 0 && hits > asked / 20);
+    printf("  [PASS] the same octets\n");
 }
 #endif
