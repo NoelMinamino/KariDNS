@@ -456,6 +456,7 @@ static void acl_set_copy(acl_set_t *d, const acl_set_t *s) {
   d->notify = aml_ref(s->notify);
   d->match = aml_ref(s->match);
   d->match_dst = aml_ref(s->match_dst);
+  d->transfer_only = s->transfer_only;
 }
 
 static void xo_free_fields(xfr_opts_t *xo);
@@ -2119,13 +2120,94 @@ static aml_t *parse_aml_body(token_ctx_t *ctx, const char *what, int depth) {
   }
 }
 
-/* `{ list };`  (a BIND 9.20 allow-transfer may also carry `port <n>` and `transport <name>` in front of the braces: they restrict the
- * transfer to a port or a transport, which this server has no way to honour; refusing the statement is safer than ignoring them) */
-static aml_t *parse_aml_statement(token_ctx_t *ctx, const char *what) {
+/* `[ port <n> ] [ transport tcp|tls ]` in front of the list of an allow-transfer (BIND 9.20: lib/isccfg/namedconf.c cfg_transport_acl_tuple, the values: check.c checkacl()).  *tok is the token
+ * after the name of the statement, and then the one behind this.  Port 0 is any port, as in BIND.  *only is zero before (any port, any transport).  false: reported */
+static bool parse_transfer_only(token_ctx_t *ctx, const char *what, conf_token_t *tok, xfr_only_t *only) {
+  char db[96];
+  if (tok->type == TOKEN_STRING && strcasecmp(tok->value, "port") == 0) {
+    free_token(tok);
+    *tok = get_next_token(ctx);
+    if (tok->type != TOKEN_STRING || tok->is_quoted || tok->value[0] == '\0' || tok->value[strspn(tok->value, "0123456789")] != '\0') {      /* (BIND: "expected number" for "853" too) */
+      conf_error(ctx, what, "expected a port number after 'port' but found %s", tok_desc(tok, db, sizeof(db)));
+      return false;
+    }
+    const long v = strtol(tok->value, NULL, 10);
+    if (v > 65535) {
+      conf_error(ctx, what, "port value '%.64s' is out of range", tok->value);
+      return false;
+    }
+    only->port = (uint16_t)v;
+    free_token(tok);
+    *tok = get_next_token(ctx);
+  }
+  if (tok->type == TOKEN_STRING && strcasecmp(tok->value, "transport") == 0) {
+    free_token(tok);
+    *tok = get_next_token(ctx);
+    if (tok->type != TOKEN_STRING) {
+      conf_error(ctx, what, "expected tcp or tls after 'transport' but found %s", tok_desc(tok, db, sizeof(db)));
+      return false;
+    }
+    only->transport = strcasecmp(tok->value, "tcp") == 0 ? XFR_OVER_TCP : strcasecmp(tok->value, "tls") == 0 ? XFR_OVER_TLS : XFR_OVER_ANY;
+    if (only->transport == XFR_OVER_ANY) {
+      conf_error(ctx, what, "'%.64s' is not a valid transport protocol for zone transfers. Please specify either 'tcp' or 'tls'", tok->value);
+      return false;
+    }
+    free_token(tok);
+    *tok = get_next_token(ctx);
+  }
+  if (tok->type == TOKEN_STRING && (strcasecmp(tok->value, "port") == 0 || strcasecmp(tok->value, "transport") == 0)) {
+    conf_error(ctx, what, "unexpected '%.64s' (each at most once, 'port' in front of 'transport')", tok->value);
+    return false;
+  }
+  return true;
+}
+
+char *xfr_only_text(const xfr_only_t *only, char *buf, size_t cap) {
+  char port[16] = "";
+  if (only->port) snprintf(port, sizeof(port), " port %u", (unsigned)only->port);
+  snprintf(buf, cap, "allow-transfer%s%s", port, only->transport == XFR_OVER_TCP ? " transport tcp" : only->transport == XFR_OVER_TLS ? " transport tls" : "");
+  return buf;
+}
+
+/* RFC 9103 7.5: over TLS the client has to show who it is.  An allow-transfer with `transport tls` that admits an address, names no key and has no listener that asks for a certificate would
+ * allow nothing (dns_tsig_acl.h), or everybody were it taken as BIND takes it: an error.  Every zone is looked at with the list that applies to it.  The members of a catalog zone come at run time, and
+ * the list of their view or of options applies to them: a warning, because there may be none, or only such as nobody transfers from here */
+static int transfer_tls_check(token_ctx_t *ctx, const server_config_t *cfg) {
+  for (const view_config_t *v = cfg->views; v; v = v->next) {
+    bool catalog = false;
+    for (const zone_config_t *z = v->zones; z; z = z->next) catalog = catalog || z->is_catalog;
+    xfr_only_t members;
+    const aml_t *const ml = catalog ? config_transfer_acl_for(cfg, NULL, v->name, &members) : NULL;
+    if (ml && members.transport == XFR_OVER_TLS && !aml_lists_key(ml) && xfr_only_listeners(cfg, &members).with_ca == 0 && aml_admits_unsigned(ml)) {
+      static const char k_members[] = "the allow-transfer transport tls that holds for the members of its catalog zones names no key, and no listener has a ca-file: every transfer of a member is refused "
+                                      "(RFC 9103 section 7.5); name a key in the list, or give the tls statement of the listener a ca-file";
+      syslog(LOG_WARNING, "[Config] view '%s': %s", v->name, k_members);
+      cfg_diag(ctx, DIAG_WARNING, DC_CONF_ACL_TRANSFER_TLS_MEMBERS, "view '%s': %s\n", v->name, k_members);
+    }
+    for (int stubs = 0; stubs < 2; stubs++) {
+      for (const zone_config_t *z = stubs ? v->in_view_zones : v->zones; z; z = z->next) {
+        const zone_config_t *const own = stubs ? z->ext->iv->target : z;       /* (NULL: a zone that is found at run time; the list decides then) */
+        if (!own || !own->type || (strcmp(own->type, "master") != 0 && strcmp(own->type, "slave") != 0)) continue;
+        xfr_only_t only;
+        const aml_t *const l = config_transfer_acl_for(cfg, own, v->name, &only);
+        if (only.transport != XFR_OVER_TLS || zext(own)->tsig_key || aml_lists_key(l) || xfr_only_listeners(cfg, &only).with_ca > 0 || !aml_admits_unsigned(l)) continue;
+        static const char k_text[] = "allow-transfer transport tls admits clients that show neither a TSIG nor a certificate (RFC 9103 section 7.5): name a key in the list, "
+                                     "or give the tls statement of the listener a ca-file";
+        syslog(LOG_ERR, "[Config] zone '%s' (view '%s'): %s", z->domain, v->name, k_text);
+        cfg_diag(ctx, DIAG_ERROR, DC_CONF_ACL_TRANSFER_TLS_OPEN, "zone '%s' (view '%s'): %s\n", z->domain, v->name, k_text);
+        ctx->error_occurred = true;
+        return -1;
+      }
+    }
+  }
+  return 0;
+}
+
+/* `{ list };`  only: not NULL for allow-transfer, the one statement that may have a port and a transport in front of the braces */
+static aml_t *parse_aml_statement(token_ctx_t *ctx, const char *what, xfr_only_t *only) {
   char db[96];
   conf_token_t tok = get_next_token(ctx);
-  if (tok.type == TOKEN_STRING && tok.value && (strcmp(tok.value, "port") == 0 || strcmp(tok.value, "transport") == 0)) {
-    conf_error(ctx, what, "'%s' in front of the address list is not supported", tok.value);
+  if (only && !parse_transfer_only(ctx, what, &tok, only)) {
     free_token(&tok);
     return NULL;
   }
@@ -3009,23 +3091,31 @@ static bool aml_tree_has_key(const aml_t *l, int depth) {
 
 /* allow-query, allow-query-on, allow-notify at any level, and the lists of options / view: one statement into *slot.  A second
  * statement in the same block is an error, as in BIND. */
-static int parse_aml_slot(token_ctx_t *ctx, const char *what, aml_t **slot) {
+static const char k_aml_twice[] = "is written twice in the same block";
+static int parse_aml_slot(token_ctx_t *ctx, const char *what, aml_t **slot, xfr_only_t *only) {
   if (*slot) {
-    conf_error(ctx, what, "is written twice in the same block");
+    conf_error(ctx, what, "%s", k_aml_twice);
     return -1;
   }
-  aml_t *l = parse_aml_statement(ctx, what);
+  aml_t *l = parse_aml_statement(ctx, what, only);
   if (!l) return -1;
   *slot = l;
   return 0;
 }
 
-/* allow-transfer / allow-update of a zone: the BIND list and the flat lists.  A later statement replaces the earlier one. */
+/* allow-transfer / allow-update of a zone: the BIND list and the flat lists.  A second statement in the same zone { } is an error, as in BIND and at the other levels; in the settings text of a database
+ * zone, where the text of the zone follows that of its profile, the later one replaces the earlier one. */
 static int parse_zone_acl_stmt(token_ctx_t *ctx, zone_config_t *zone, zone_ext_t *x, bool transfer) {
   char what[DNS_NAME_TEXT_SIZE + 32];
   snprintf(what, sizeof(what), "zone '%.255s' %s", zone->domain ? zone->domain : "", transfer ? "allow-transfer" : "allow-update");
-  aml_t *l = parse_aml_statement(ctx, what);
+  if (!ctx->restricted && (transfer ? x->acl.transfer : x->acl.update)) {
+    conf_error(ctx, what, "%s", k_aml_twice);
+    return -1;
+  }
+  xfr_only_t only = { 0, XFR_OVER_ANY };
+  aml_t *l = parse_aml_statement(ctx, what, transfer ? &only : NULL);
   if (!l) return -1;
+  if (transfer) x->allow_transfer_only = x->acl.transfer_only = only;
   char ***list = transfer ? &x->allow_transfer : &x->allow_update;
   int *count = transfer ? &x->allow_transfer_count : &x->allow_update_count;
   acl_entry_t **parsed = transfer ? &x->allow_transfer_parsed : &x->allow_update_parsed;
@@ -3473,7 +3563,7 @@ static void rrl_ignored(token_ctx_t *ctx, const char *fmt, ...) {
  * BIND refuses stay accepted, as up to 0.7.0: `port <n>` after an address (no effect), and a second statement in the block, which adds to the first. */
 static int parse_exempt_clients(token_ctx_t *ctx, rate_limit_config_t *rrl) {
   ctx->aml_port_ok = true;
-  aml_t *l = parse_aml_statement(ctx, "rate-limit exempt-clients");
+  aml_t *l = parse_aml_statement(ctx, "rate-limit exempt-clients", NULL);
   ctx->aml_port_ok = false;
   if (!l) return -1;
   if (!rrl->exempt_clients) {
@@ -4866,7 +4956,8 @@ static int parse_options_xfr_limit(token_ctx_t *ctx, server_config_t *config, co
 uint32_t xfr_cfg_limit(const server_config_t *cfg, int which) {
   switch (which) {
     case XL_TRANSFERS_IN: return cfg && cfg->transfers_in_set ? cfg->transfers_in : XFR_TRANSFERS_IN_DEFAULT;
-    case XL_TRANSFERS_OUT: return cfg && cfg->transfers_out_set ? cfg->transfers_out : XFR_TRANSFERS_OUT_DEFAULT;
+    /* 0 is no limit, as in BIND 9.20 (lib/isc/quota.c: `max != 0 && used >= max`); transfers-in and transfers-per-ns 0 mean none, there as here (lib/dns/zone.c zmgr_start_xfrin_ifquota()) */
+    case XL_TRANSFERS_OUT: return !cfg || !cfg->transfers_out_set ? XFR_TRANSFERS_OUT_DEFAULT : cfg->transfers_out ? cfg->transfers_out : UINT32_MAX;
     case XL_TRANSFERS_PER_NS: return cfg && cfg->transfers_per_ns_set ? cfg->transfers_per_ns : XFR_TRANSFERS_PER_NS_DEFAULT;
     case XL_SERIAL_QUERY_RATE: return xfr_rate_clamp(cfg && cfg->serial_query_rate_set ? cfg->serial_query_rate : XFR_RATE_DEFAULT);
     case XL_NOTIFY_RATE: return xfr_rate_clamp(cfg && cfg->notify_rate_set ? cfg->notify_rate : XFR_RATE_DEFAULT);
@@ -5877,6 +5968,7 @@ static bool restricted_statement(token_ctx_t *ctx, zone_ext_t *x, const char *ke
     x->allow_transfer = NULL;
     x->allow_transfer_parsed = NULL;
     x->allow_transfer_count = 0;
+    x->allow_transfer_only = (xfr_only_t){ 0, XFR_OVER_ANY };
     for (int i = 0; i < x->tsig_keys_count; i++) free(x->tsig_keys[i]);
     free(x->tsig_keys);
     x->tsig_keys = NULL;
@@ -6151,7 +6243,7 @@ static int parse_zone_body(token_ctx_t *ctx, zone_config_t *zone, zone_config_t 
       snprintf(awhat, sizeof(awhat), "zone '%.255s' %s", zone->domain ? zone->domain : "", key);
       aml_t **slot = strcmp(key, "allow-query") == 0 ? &x->acl.query
                      : strcmp(key, "allow-query-on") == 0 ? &x->acl.query_on : &x->acl.notify;
-      if (parse_aml_slot(ctx, awhat, slot) != 0) {
+      if (parse_aml_slot(ctx, awhat, slot, NULL) != 0) {
         free(key); free_zone_config(zone); return -1;
       }
     } else if (strcmp(key, "update-policy") == 0) {
@@ -6781,6 +6873,16 @@ const char *db_settings_missing_key(const zone_ext_t *x, const server_config_t *
     if (!cfg || !key_name_is_defined(cfg->keys, e)) return e;
   }
   return NULL;
+}
+
+/* (the tsig-key of a database zone is the key of its primaries and lets nobody transfer it from here: transfer_flat_decide()) */
+bool db_settings_transfer_open(const zone_ext_t *x, const server_config_t *cfg) {
+  if (!x || !cfg || x->allow_transfer_only.transport != XFR_OVER_TLS || x->tsig_keys_count > 0 || xfr_only_listeners(cfg, &x->allow_transfer_only).with_ca > 0) return false;
+  for (int i = 0; i < x->allow_transfer_count; i++) {
+    const char *const e = x->allow_transfer[i];
+    if (e && e[0] != '!' && strcasecmp(e, "none") != 0) return true;
+  }
+  return false;
 }
 
 bool db_acl_ceiling_configured(const server_config_t *cfg) {
@@ -9506,7 +9608,7 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
             return -1;
           }
         } else if (strcmp(key, "blackhole") == 0) {
-          aml_t *bh = parse_aml_statement(ctx, "options blackhole");
+          aml_t *bh = parse_aml_statement(ctx, "options blackhole", NULL);
           if (!bh) {
             free(key);
             return -1;
@@ -10105,7 +10207,7 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
                          : strcmp(key, "allow-query-on") == 0 ? &config->acl.query_on
                          : strcmp(key, "allow-transfer") == 0 ? &config->acl.transfer
                          : strcmp(key, "allow-update") == 0 ? &config->acl.update : &config->acl.notify;
-          if (parse_aml_slot(ctx, owhat, slot) != 0) {
+          if (parse_aml_slot(ctx, owhat, slot, slot == &config->acl.transfer ? &config->acl.transfer_only : NULL) != 0) {
             free(key);
             return -1;
           }
@@ -10169,7 +10271,7 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
           char mwhat[KARIDNS_VIEW_NAME_MAX + 32];
           snprintf(mwhat, sizeof(mwhat), "view '%s' match-clients", view->name);
           ctx_location(ctx, view->match_loc, sizeof(view->match_loc));
-          if (parse_aml_slot(ctx, mwhat, &view->acl.match) != 0) {
+          if (parse_aml_slot(ctx, mwhat, &view->acl.match, NULL) != 0) {
             free_partial_view(view);
             return -1;
           }
@@ -10204,7 +10306,7 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
           char mdwhat[KARIDNS_VIEW_NAME_MAX + 32];
           snprintf(mdwhat, sizeof(mdwhat), "view '%s' match-destinations", view->name);
           ctx_location(ctx, view->match_dst_loc, sizeof(view->match_dst_loc));
-          if (parse_aml_slot(ctx, mdwhat, &view->acl.match_dst) != 0) {
+          if (parse_aml_slot(ctx, mdwhat, &view->acl.match_dst, NULL) != 0) {
             free_partial_view(view);
             return -1;
           }
@@ -10240,7 +10342,7 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
                          : strcmp(tok.value, "allow-transfer") == 0 ? &view->acl.transfer
                          : strcmp(tok.value, "allow-update") == 0 ? &view->acl.update : &view->acl.notify;
           free_token(&tok);
-          if (parse_aml_slot(ctx, vawhat, slot) != 0) {
+          if (parse_aml_slot(ctx, vawhat, slot, slot == &view->acl.transfer ? &view->acl.transfer_only : NULL) != 0) {
             free_partial_view(view);
             return -1;
           }
@@ -10492,7 +10594,7 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
       {
         char awhat[DNS_NAME_TEXT_SIZE + 16];
         snprintf(awhat, sizeof(awhat), "acl '%.255s'", acl->name);
-        acl->aml = parse_aml_statement(ctx, awhat);
+        acl->aml = parse_aml_statement(ctx, awhat, NULL);
         if (!acl->aml) return -1;
         bool inexact = false;
         if (aml_flatten(ctx, acl->aml, false, ACL_KEY_MARKED, &acl->entries, &acl->count, NULL, NULL, &inexact, NULL, 0, true) != 0) return -1;
@@ -10785,6 +10887,7 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
   /* listen-on, listen-on-v6, bind-address: the addresses to listen on (interface snapshot of start-up); blackhole's list */
   if (listen_lists_resolve(ctx, config) != 0) return -1;
   if (config_build_listen(ctx, config) != 0 || remote_listen_check(ctx, config) != 0) return -1;
+  if (transfer_tls_check(ctx, config) != 0) return -1;
 
   /* D-22: 名前付き ACL の参照を展開し、アドレスでも ACL 名でもない要素を設定エラーにする。
    */
@@ -11164,7 +11267,10 @@ size_t zone_settings_render(const server_config_t *cfg, const zone_config_t *zcf
     if (no_ceiling || (x->acl.transfer && (x->acl.transfer->has_neg_key || x->acl.transfer->has_neg_any || x->acl.transfer->flat_inexact))) {   /* a negated key, an any inside a negated list, or inexact flattening cannot be written in the flat form: nobody (R2 config#1) */
       rs_add(&r, "allow-transfer { none; };\n");
     } else {
-      rs_acl(&r, "allow-transfer", x->allow_transfer, x->allow_transfer_count, x->tsig_keys, x->tsig_keys_count, zone_key, ceil, cfg);
+      /* (the port and the transport go with the list: without them the secondary would give the zone away over plain TCP.  RFC 9103 11: one policy in the whole group) */
+      char stmt[64];
+      (void)xfr_only_text(&x->allow_transfer_only, stmt, sizeof(stmt));
+      rs_acl(&r, stmt, x->allow_transfer, x->allow_transfer_count, x->tsig_keys, x->tsig_keys_count, zone_key, ceil, cfg);
     }
     if (x->transfer_acl_match == ACL_MATCH_ANY) rs_add(&r, "transfer-acl-match any;\n");
     else if (x->transfer_acl_match == ACL_MATCH_ALL) rs_add(&r, "transfer-acl-match all;\n");
@@ -11375,6 +11481,7 @@ static bool zx_take_acl(zone_ext_t *d, const zone_ext_t *rx, char *note, size_t 
   free(d->tsig_keys);
   d->allow_transfer = NULL; d->allow_transfer_parsed = NULL; d->allow_transfer_count = 0;
   d->tsig_keys = NULL; d->tsig_keys_count = 0;
+  d->allow_transfer_only = rx->allow_transfer_only;
   /* a key the secondary does not have: the ACL fails closed (as for a database zone), whatever else it lists */
   const char *missing = NULL;
   for (int i = 0; i < rx->tsig_keys_count && !missing; i++)

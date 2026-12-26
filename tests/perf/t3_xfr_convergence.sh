@@ -17,7 +17,7 @@
 #   --options STMTS    extra statements for options { } of every KariDNS server, e.g. 'serial-query-rate 200;'
 #   --transfers-out N  transfers-out of the primary.  Default: twice what the secondaries may ask for at a time, 2 * secondaries * (the smaller of transfers-in
 #                      and transfers-per-ns in --options; 10 and 2 without them) + 4, at least 10; a transfers-out in --options is used as it is.  Over
-#                      transfers-out a request is REFUSED and its zone waits for the SOA retry time (600 s here)
+#                      transfers-out a request is answered SERVFAIL and its zone waits for the SOA retry time (600 s here)
 #   --karidns P --karictl P --dag P    binaries (default ./karidns ./karictl ./dag)
 #   --bind-named P     add a BIND secondary run with this named
 #   --nsd P            add an NSD secondary run with this nsd

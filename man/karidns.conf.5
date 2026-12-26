@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-25" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-26" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -332,9 +332,12 @@ errors (this server has no DNS-over-HTTPS or PROXYv2 listener).
 \fIDescription:\fR restart-only (KariDNS): how many DNS-over-TLS connections may
 be open at the same time, those in their handshake included, 1 to 1000. One more
 is closed at once and counted, and the log says so once a minute at most. They
-do not count against the 1000 connections of plain TCP. \fBkaridns\-tls\fR needs
-64 open files more than this: where the limit is lower, a warning
-(\fBtls.clients.limited\fR) says how many clients there can be.
+do not count against the 1000 connections of plain TCP. A client that closes
+without waiting for the end of the server can keep its place for up to 2 s more,
+when it makes hundreds of connections a second (a secondary that asks for the
+SOA of thousands of zones, with a connection for each): raise this number
+then. \fBkaridns\-tls\fR needs 96 open files more than this: where the limit is
+lower, a warning (\fBtls.clients.limited\fR) says how many clients there can be.
 .TP 8
 \fBtls\-handshake\-share <n>%;\fR
 \fIDefault:\fR \fB25%\fR
@@ -342,8 +345,11 @@ do not count against the 1000 connections of plain TCP. \fBkaridns\-tls\fR needs
 \fIDescription:\fR KariDNS: how much of \fBone\fR CPU the handshakes of new
 DNS-over-TLS clients may use, \fB1%\fR to \fB100%\fR, or \fBunlimited\fR (BIND
 has no such limit, and behaves as with \fBunlimited\fR). When they have used it
-up, new handshakes wait; connections that are up are not held back. See "DNS
-over TLS". A reload takes it up.
+up, new handshakes wait; connections that are up are not held back. A secondary
+that makes a connection for each of very many small zones is slowed down by it
+(measured: 530 zones a second with \fB25%\fR, 1,800 with \fB100%\fR); one that
+asks for them on one connection is not. See "DNS over TLS". A reload takes it
+up.
 .TP 8
 \fBtls\-idle\-timeout <n>;\fR
 \fIDefault:\fR \fBtcp\-idle\-timeout\fR when that is written, else \fB300\fR (30
@@ -731,13 +737,14 @@ the query was sent to (BIND 9.20 ARM "allow-query-on"). A query must be allowed
 by \fBallow\-query\fR \fBand\fR \fBallow\-query\-on\fR. Inherited like
 \fBallow\-query\fR.
 .TP 8
-\fBallow\-transfer { <acl>; ... };\fR
+\fBallow\-transfer [ port <n> ] [ transport tcp|tls ] { <acl>; ... };\fR
 \fIDefault:\fR none
 .br
 \fIDescription:\fR Who may transfer the zones (AXFR/IXFR over TCP). BIND 9.20
 ARM: "If allow-transfer is not specified, then the default is none". The default
 of every zone; a \fBview\fR or \fBzone\fR statement replaces it. \fBport\fR and
-\fBtransport\fR in front of the braces (BIND 9.20) are configuration errors.
+\fBtransport\fR limit it to one port of this server and to one transport: see
+"Port and transport of a transfer" in Address match lists.
 .TP 8
 \fBallow\-update { <acl>; ... };\fR
 \fIDefault:\fR none
@@ -1565,8 +1572,9 @@ cannot be used.
 \fBca\-file "<file>";\fR
 \fIDefault:\fR none
 .br
-\fIDescription:\fR On a listener: only clients with a certificate signed by one
-of these are served (mutual TLS).
+\fIDescription:\fR On a listener: only clients that show a certificate signed by
+one of these are served, whatever they ask (mutual TLS). See "Client
+certificates" below.
 .TP 8
 \fBprotocols { TLSv1.2; TLSv1.3; };\fR
 \fIDefault:\fR both
@@ -1590,7 +1598,8 @@ OpenSSL's syntax. See "Ciphers" below.
 \fIDescription:\fR Session resumption (RFC 7858 \[u00A7]3.4). The keys of the
 tickets are replaced every 24 hours, and at every reload (RFC 9325 \[u00A7]3.4:
 they MUST be changed regularly); a client with an older ticket does a full
-handshake. With \fBno\fR there is no resumption at all.
+handshake. With \fBno\fR there is no resumption at all, nor on a listener with a
+\fBca\-file\fR, whatever is written here.
 .TP 8
 \fBremote\-hostname\fR, \fBdhparam\-file\fR
 \fIDescription:\fR Taken for BIND's sake: the first is for a client and does
@@ -1649,11 +1658,12 @@ certbot renew \-\-deploy\-hook "karictl reload"
 .fi
 .RE
 .PP
-New connections get the new certificate, open ones go on. The server does not
-warn before a certificate ends (BIND does not either); \fBkaricheck conf\fR says
-when one has ended. Watch the date from outside, with what a client sees:
-\fBopenssl s_client \-connect ns1.example.com:853 </dev/null | openssl x509
-\-noout \-enddate\fR.
+New connections get the new certificate, open ones go on (but not when the
+\fBca\-file\fR has changed, see "Client certificates"). The server does not warn
+before a certificate ends (BIND does not either); \fBkaricheck conf\fR says when
+one has ended. Watch the date from outside, with what a client sees: \fBopenssl
+s_client \-connect ns1.example.com:853 </dev/null | openssl x509 \-noout
+\-enddate\fR.
 .RE
 .IP \(bu 2
 \fBKeep these files on a local file system.\fR While one does not answer (a hard
@@ -1861,9 +1871,137 @@ queries over TLS. 64 updates may wait, 4 of one connection; one more, and one
 that has waited for two minutes, is answered with SERVFAIL and was not done
 (\fBtls.updates_refused\fR).
 .IP \(bu 2
-\fBZone transfers over TLS\fR (XoT, RFC 9103) are not supported yet: an AXFR or
-IXFR on such a connection is REFUSED (EDE 21), and \fBtls\fR in \fBprimaries\fR
-or \fBalso\-notify\fR is a configuration error.
+\fBClient certificates\fR (\fBca\-file\fR on a listener, mutual TLS). A client
+without a certificate that a CA of this file has signed gets no answer, not even
+to a query: give the secondaries a listener of their own, with another port or
+address. Over a list with \fBallow\-transfer transport tls\fR such a certificate
+lets a client transfer the zone ("Port and transport of a transfer"):
+.RS 2
+.PP
+.RS 2
+.nf
+tls secondaries {
+    cert\-file "/usr/local/etc/karidns/tls/dot.crt";
+    key\-file "/usr/local/etc/karidns/tls/dot.key";
+    ca\-file "/usr/local/etc/karidns/tls/secondaries\-ca.crt";
+};
+options { listen\-on { any; }; listen\-on tls dot { any; }; listen\-on port 8853 tls secondaries { any; }; };
+zone "example.com" {
+    type master; file "example.com.zone";
+    allow\-transfer port 8853 transport tls { 192.0.2.53; };                       # certificate and address
+    # allow\-transfer port 8853 transport tls { !{ !192.0.2.53; any; }; key "k"; };   # certificate, address and TSIG
+};
+.fi
+.RE
+.IP \(bu 2
+\fBTake a CA of your own\fR that signs nobody but your secondaries. The names in
+a certificate are not looked at: with the certificate of a public CA in
+\fBca\-file\fR everybody who can get one from it is let in.
+.IP \(bu 2
+Checked are the signature, the dates and the purpose: a certificate with
+\fBextendedKeyUsage\fR needs \fBclientAuth\fR there. Revocation is not checked
+(as in BIND): to take one client out, take its address or key out of the list,
+or give the others certificates of a new CA.
+.IP \(bu 2
+It is checked \fBwhen the connection is made\fR. One that is open when the
+certificate ends goes on until it is idle. There are no session tickets on such
+a listener, because a resumed session is not checked again; BIND gives tickets
+there, and a client that comes back in time stays accepted after its certificate
+has expired.
+.IP \(bu 2
+\fBA reload that changes the \fBca\-file\fB\fR (another path, other contents, a
+first one, or none any more) ends the open connections of the listener: what
+runs is finished, and the client has to connect again. When a \fBca\-file\fR
+with a \fBnew path\fR cannot be loaded, \fBkaridns\-tls\fR goes on with what it
+had (\fBtls.cert.refused\fR), queries are answered, and no certificate counts
+for a transfer until the file is repaired and a reload has loaded it. The same
+path with contents that cannot be loaded leaves the CA from before in force.
+.IP \(bu 2
+A transfer that is refused because neither a certificate nor a key was there has
+a line of its own at \fBinfo\fR in the category \fBxfer\-out\fR: \fB... refused
+by allow\-transfer transport tls: neither a client certificate that the ca\-file
+in force has accepted nor a TSIG with a key that the list or the zone's
+tsig\-key names\fR.
+.RE
+.IP \(bu 2
+\fBZone transfers to secondaries over TLS\fR (XoT, RFC 9103). An AXFR or IXFR
+that \fBallow\-transfer\fR admits is answered over TLS as over TCP, with the
+same limits, log lines, statistics and TSIG. \fBallow\-transfer transport tls
+{ ... };\fR gives a zone over TLS only ("Port and transport of a transfer").
+.RS 2
+.IP \(bu 2
+A transfer needs \fBTLS 1.3\fR and a client that says ALPN \fBdot\fR (RFC 9103
+\[u00A7]7.2, \[u00A7]7.1). Without them it is REFUSED with EDE 21 (Not
+Supported), and the log says which one is missing (\fBzone transfers over TLS
+need TLS 1.3 (REFUSED)\fR); queries on the same connection are answered. BIND
+gives a zone over TLS 1.2 too.
+.IP \(bu 2
+Several transfers and queries can run on one connection at the same time (RFC
+9103 \[u00A7]6). A large zone, a slow secondary or a zone that has to come from
+the disk does not hold up the others. What is already in the send buffer of a
+connection goes out first, though: for queries that must not wait at all use
+another connection than for transfers (RFC 9103 \[u00A7]6.4).
+.IP \(bu 2
+\fBAt most 32 transfers over TLS\fR run at the same time, whatever
+\fBtransfers\-out\fR says, also with \fBtransfers\-out 0\fR. One more is
+answered SERVFAIL with EDE 0, as one over \fBtransfers\-out\fR, and the log has
+\fBquota reached (32 transfers over TLS at the same time)\fR. The secondary
+tries again. A secondary that keeps exactly 32 going can be refused now and
+then, because the place of a transfer is free a moment after its end: stay below
+that. With a low limit on open files there are fewer, and a warning at the start
+says how many (\fBtls.transfers.limited\fR).
+.IP \(bu 2
+The log says \fBAXFR ended\fR when the last message is on its way, as over plain
+TCP: up to 256 KB, and what the kernel holds, can still be under way to the
+secondary then, and it does not say whether they arrive. From then on
+\fBmax\-transfer\-idle\-out\fR does not count: a secondary may stand still for
+60 s while a part of the zone is still in \fBkaridns\-tls\fR. When the kernel
+has all of it, it is \fBtls\-idle\-timeout\fR and 30 s more (60 s by default),
+and only 30 s when the secondary has closed its sending side. After that the
+connection is reset, with the other transfers on it. One that goes on reading
+slowly is not cut, and may keep some of the 32 places meanwhile, as it may keep
+places of \fBtransfers\-out\fR over plain TCP.
+.IP \(bu 2
+Before the last message a secondary that takes nothing any more is cut after
+\fBmax\-transfer\-idle\-out\fR. A transfer that is cut ends the connection
+without a \fBclose_notify\fR, so that nobody takes a part of a zone for the
+whole (RFC 5936 \[u00A7]2.3). The other transfers on that connection end with
+it. When the server stops, or \fBkaridns\-tls\fR ends or is started again, the
+transfers that run are cut, and the secondaries begin them again; among them can
+be some that the log has called ended already, and the secondary notices that as
+well.
+.IP \(bu 2
+A transfer is signed (TSIG) as it is made, and over TLS up to 256 KB more than
+over TCP are on their way to the secondary. One that takes less than about 1 KB
+a second can find the signatures older than its \fBfudge\fR (300 s) allows, and
+gives up ("clocks are unsynchronized").
+.IP \(bu 2
+The kernel keeps what a secondary has not taken yet, up to
+\fBnet.inet.tcp.sendbuf_max\fR for each. On a small host write
+\fBtcp\-send\-buffer\fR.
+.IP \(bu 2
+The messages of a transfer are not padded (RFC 9103 \[u00A7]7.9.1 leaves the
+policy open); a refusal is, when the request was.
+.IP \(bu 2
+TLS keeps a zone secret on its way, and \fBkaridns\-tls\fR sees it in
+clear. Somebody who has taken over that process can read the zones that are
+transferred meanwhile, but without a TSIG key he can neither ask for a zone that
+needs one nor change a zone that is signed with one. He can say that a client
+has shown a certificate, though: a zone that needs nothing else is his. For
+zones that must stay secret or true even then, use TSIG as well.
+.IP \(bu 2
+\fBNOTIFY messages are not sent over TLS\fR: \fBtls\fR in \fBalso\-notify\fR is
+a configuration error (BIND 9.20 has it). They go over UDP, or over TCP with
+\fBtcp\-only\fR, to port 53 or the \fBport\fR of the entry. A secondary that can
+be reached on its TLS port only gets none, and finds a change when its SOA
+refresh is due: open the plain port for the address of this server, or lower the
+refresh time. A NOTIFY in clear shows that the two servers share the zone (RFC
+9103 \[u00A7]5.3.1), and nothing of its contents; give the entry a \fBkey\fR so
+that it can be verified.
+.IP \(bu 2
+This server does not transfer a zone \fIin\fR over TLS yet: \fBtls\fR in
+\fBprimaries\fR is a configuration error.
+.RE
 .IP \(bu 2
 \fBWhat to look at.\fR \fBkarictl status\fR says whether \fBkaridns\-tls\fR runs
 and why it ended last; \fBkarictl stats\fR counts the queries over TLS
@@ -3481,17 +3619,18 @@ EDE 0, and does not start a refresh of a secondary. An UPDATE whose zone section
 is not an SOA stays a FORMERR (RFC 2136 \[u00A7]3.1.1).
 .PP
 \fBRefusals of a transfer for a reason of the server.\fR A transfer request that
-the client may make but that the server cannot serve now is REFUSED with AA=0
-and Extended DNS Error 0 (Other, RFC 8914 \[u00A7]4.1), not 18 (Prohibited,
-which is for the ACL and TSIG refusals): over \fBtransfers\-out\fR the EDE has
-the text "Too many zone transfers in progress"; when the transfer cannot be
-started (no thread, no memory) the EDE has no text, so that the answer looks
-like any other refusal and tells the client nothing about the server's
-state. The reason is in the log of category \fBxfer\-out\fR (\fBAXFR request
-denied: quota reached (transfers\-out N)\fR, \fB... cannot start a thread for
-the transfer\fR, \fB... out of memory\fR). With \fBsend\-extended\-errors no;\fR
-none of the answers to a transfer request (the refusals, FORMERR, SERVFAIL Not
-Ready, over TCP and UDP) carries an EDE.
+the client may make but that the server cannot serve now is answered SERVFAIL,
+as by BIND (0.7.x: REFUSED), with AA=0 and Extended DNS Error 0 (Other, RFC 8914
+\[u00A7]4.1), not 18 (Prohibited, which is for the ACL and TSIG refusals): over
+\fBtransfers\-out\fR, or when 32 transfers over TLS run already, the EDE has the
+text "Too many zone transfers in progress"; when the transfer cannot be started
+(no thread, no memory) the EDE has no text: the client is told nothing more
+about the server's state. The reason is in the log of category \fBxfer\-out\fR
+(\fBAXFR request denied: quota reached (transfers\-out N)\fR, \fB... quota
+reached (32 transfers over TLS at the same time)\fR, \fB... cannot start a
+thread for the transfer\fR, \fB... out of memory\fR). With
+\fBsend\-extended\-errors no;\fR none of the answers to a transfer request (the
+refusals, FORMERR, SERVFAIL Not Ready, over TCP and UDP) carries an EDE.
 .PP
 \fBThe question section of a FORMERR.\fR A FORMERR (of a query, a transfer
 request, a NOTIFY or an UPDATE) repeats the question section as BIND 9.20 does
@@ -4201,21 +4340,29 @@ hook, like BIND's \fBnamed \-T transferinsecs\fR.)
 \fIDefault:\fR \fB10\fR, \fB10\fR, \fB2\fR
 .br
 \fIMeaning:\fR Concurrent inbound transfers, concurrent outbound transfers (a
-request over the limit is REFUSED with EDE 0 (Other) "Too many zone transfers in
-progress": a reason of the server, not EDE 18 Prohibited), inbound transfers
-from one primary address. A refresh over a limit waits for a later tick. \fB0\fR
-is accepted (no inbound transfer / every outbound one
-refused). \fBtransfers\-out\fR replaces the former fixed limit of 4 transfers of
-one zone. Each running outbound transfer is a thread and a TCP connection of its
-own; it holds no reader slot of the server while it waits for its client, so
-\fBtransfers\-out\fR may be raised above 128. \fBRaise the primary's
-\fBtransfers\-out\fB together with the secondaries' \fBtransfers\-in\fB /
-\fBtransfers\-per\-ns\fB\fR: a refused transfer is not tried again at once but,
-unless another primary has the zone or a new NOTIFY comes, after the SOA RETRY
-time of the zone (\fBmin\-retry\-time\fR / \fBmax\-retry\-time\fR). A primary
-frees the place of a transfer a moment after the secondary has received it, so
-allow more than the sum over the secondaries of the smaller of the two limits;
-twice the sum is ample.
+request over the limit is answered SERVFAIL, as by BIND, with EDE 0 (Other) "Too
+many zone transfers in progress"), inbound transfers from one primary address. A
+refresh over a limit waits for a later tick. \fBtransfers\-in 0\fR and
+\fBtransfers\-per\-ns 0\fR mean that no zone is transferred in;
+\fB\fBtransfers\-out 0\fB means no limit\fR (all as in BIND; 0.7.x refused every
+transfer with it: to forbid transfers write \fBallow\-transfer { none;
+};\fR). Over TLS at most 32 run at the same time, whatever \fBtransfers\-out\fR
+says. Without a limit the server itself is the bound: over TCP each transfer has
+one of the 1000 TCP connections there may be, so clients that do not read can
+take all of them from the other TCP clients until \fBmax\-transfer\-idle\-out\fR
+(60 minutes) ends them; and each takes a thread, a message buffer of 64 KB and
+holds the version of the zone it sends. A transfer for which there is no thread
+or memory is answered SERVFAIL (EDE 0), the server goes on. Each running
+outbound transfer is a thread and a TCP connection of its own; it holds no
+reader slot of the server while it waits for its client, so \fBtransfers\-out\fR
+may be raised above 128. \fBRaise the primary's \fBtransfers\-out\fB together
+with the secondaries' \fBtransfers\-in\fB / \fBtransfers\-per\-ns\fB\fR: a
+refused transfer is not tried again at once but, unless another primary has the
+zone or a new NOTIFY comes, after the SOA RETRY time of the zone
+(\fBmin\-retry\-time\fR / \fBmax\-retry\-time\fR). A primary frees the place of
+a transfer a moment after the secondary has received it, so allow more than the
+sum over the secondaries of the smaller of the two limits; twice the sum is
+ample.
 .TP 8
 \fBserial\-query\-rate\fR, \fBnotify\-rate\fR
 \fIDefault:\fR \fB20\fR
@@ -8387,11 +8534,15 @@ evaluated like \fBallow\-query\fR, with the TSIG key of the request (see
 applies to a zone is the zone's own, else its view's, else the one in
 \fBoptions\fR (BIND 9.20 ARM: the zone statement "overrides" the options
 statement); the lists are never merged, and \fB{ }\fR written at a lower level
-matches nobody. Defaults: \fBallow\-query\fR and \fBallow\-query\-on\fR allow
-everybody (so a configuration that has no \fBallow\-query\fR anywhere is exactly
-as before); \fBallow\-transfer\fR and \fBallow\-update\fR allow nobody ("If
-allow-transfer is not specified, then the default is none"); \fBallow\-notify\fR
-adds nobody to the zone's primaries and applies to secondary zones only.
+matches nobody. A statement written twice in the same block is a configuration
+error, as in BIND (0.7.x: of two \fBallow\-transfer\fR or \fBallow\-update\fR in
+one \fBzone\fR the later one counted). In the settings of a database zone the
+later one replaces the earlier one ("Profiles"). Defaults: \fBallow\-query\fR
+and \fBallow\-query\-on\fR allow everybody (so a configuration that has no
+\fBallow\-query\fR anywhere is exactly as before); \fBallow\-transfer\fR and
+\fBallow\-update\fR allow nobody ("If allow-transfer is not specified, then the
+default is none"); \fBallow\-notify\fR adds nobody to the zone's primaries and
+applies to secondary zones only.
 .IP \(bu 2
 \fB\fBallow\-query\fB\fR is checked for every QUERY (opcode 0) for a name in a
 zone, \fBbefore\fR anything is looked up and \fBbefore\fR the shared response
@@ -8434,10 +8585,20 @@ for every datagram). If the address is unknown the only element that can match
 is \fBany\fR. The answer is refused when either \fBallow\-query\fR or
 \fBallow\-query\-on\fR does not allow the query.
 .IP \(bu 2
-\fB\fBallow\-transfer\fB\fR may be written in \fBoptions\fR and \fBview\fR;
-\fBkey\fR elements, \fB!\fR, nested lists and named lists work as above. See
-"Order of evaluation and \fBtransfer\-acl\-match\fR" below for what changed for
-lists that mix addresses and keys.
+\fB\fBallow\-transfer\fB\fR may be written in \fBoptions\fR and \fBview\fR, and
+holds there for the members of a catalog zone too (one of \fBkaridns.conf\fR or
+a \fBCONSUMER\fR of the database), which have no \fBzone { }\fR of their own: as
+in BIND a member is given to the clients that the list of its view, else that of
+\fBoptions\fR, admits, and to nobody without a list. An \fBallow\-transfer\fR
+that a KariDNS primary has sent with the member ("Secondary zones: Extended AXFR
+version 3 and the settings of the primary") decides first, before both:
+\fBallow\-transfer { none; };\fR in \fBoptions\fR does not stop it, and a member
+has no \fBzone { }\fR for \fBprimary\-settings no;\fR. In 0.7.x a member could
+be transferred only with such a list of its primary. \fBkey\fR elements,
+\fB!\fR, nested lists and named lists work as above. See "Order of evaluation
+and \fBtransfer\-acl\-match\fR" below for what changed for lists that mix
+addresses and keys, and "Port and transport of a transfer" for what may stand in
+front of the braces.
 .IP \(bu 2
 \fB\fBallow\-update\fB\fR may be written in \fBoptions\fR and \fBview\fR. A zone
 that is not a primary refuses updates whatever the lists say.
@@ -8459,6 +8620,47 @@ first one kept in the member is the fallback when the catalog zone is not in the
 view), with the key rule of a configured secondary (the key of the primaries
 element, else that of the \fBserver\fR statement), so a NOTIFY from the primary
 of the catalog starts the member's refresh at once.
+.PP
+\fBPort and transport of a transfer: \fBallow\-transfer [ port <n> ] [ transport
+tcp|tls ] { ... };\fB\fR (BIND 9.20, at every level). \fBport\fR is the port of
+this server the request came to (0 or not written: every port), \fBtransport\fR
+how it came: \fBtcp\fR, or \fBtls\fR (DNS over TLS). \fBport\fR stands in front
+of \fBtransport\fR, as in BIND. A request that does not fit is REFUSED (EDE 18)
+whatever the list says, an IXFR over UDP too: a list with \fBtransport\fR is
+never open to UDP. Without \fBtransport\fR the list holds for every transport
+alike. The statement that counts for a zone (its own, else the view's, else
+\fBoptions\fR') counts whole: port, transport and list. For what a transfer over
+TLS needs besides, see "DNS over TLS".
+.IP \(bu 2
+\fBOver a list with \fBtransport tls\fB every request is signed or comes with a
+client certificate\fR that the \fBca\-file\fR of the listener's \fBtls\fR
+statement accepts (RFC 9103 \[u00A7]7.5). The key has to be one that the list,
+or the zone's \fBtsig\-key\fR, names; another \fBkey\fR of the configuration is
+not enough. The addresses of the list hold as well.
+.IP \(bu 2
+Such a list with addresses alone (\fB{ any; }\fR), no key and no \fBca\-file\fR
+on a listener it fits is a \fBconfiguration error\fR. BIND takes it and gives
+the zone to these addresses unsigned. For zones that come at run time it is a
+\fBwarning\fR (\fBkaricheck conf\fR, \fBkaricheck db\fR, and the log), and their
+transfers are refused: the members of a catalog zone, which take the list of
+their view or of \fBoptions\fR when their primary has sent none, and a database
+zone whose settings have such a list.
+.IP \(bu 2
+In \fBallow\-transfer transport tls { 192.0.2.1; key "k"; };\fR BIND gives the
+zone to 192.0.2.1 unsigned. KariDNS does not: that client signs too, or has a
+certificate. \fBkaricheck conf\fR warns.
+.IP \(bu 2
+\fBallow\-transfer transport tls { key "k"; };\fR is accepted, from every
+address. RFC 9103 \[u00A7]7.5 asks for an address list beside TSIG, because a
+request that was once seen in clear could be used from anywhere (\[u00A7]10):
+name the addresses where you can, \fB{ !{ !192.0.2.0/24; any; }; key "k"; }\fR
+(address \fBand\fR key). \fBkaricheck conf\fR has a note.
+.IP \(bu 2
+\fBOn a secondary that takes the settings from its primary\fR (Extended AXFR),
+\fBport\fR and \fBtransport\fR come with the list, and \fBport\fR is then a port
+of the \fIsecondary\fR. When the two servers listen on different ports nobody
+can transfer the zone from the secondary: write its own \fBallow\-transfer\fR
+there, or leave \fBport\fR out.
 .PP
 \fBOrder of evaluation and \fBtransfer\-acl\-match\fB /
 \fBupdate\-acl\-match\fB.\fR Before this release KariDNS read
@@ -8638,25 +8840,28 @@ REFUSED with EDE 18 otherwise. See Address match lists.
 \fIDescription:\fR Who may send NOTIFY for this zone in addition to its
 \fBprimaries\fR. Replaces the \fBview\fR and \fBoptions\fR statements.
 .TP 8
-\fBallow\-transfer { <acl>; key "<name>"; ... };\fR
+\fBallow\-transfer [ port <n> ] [ transport tcp|tls ] { <acl>; key "<name>"; ... };\fR
 \fIApplies to:\fR master, slave
 .br
-\fIDescription:\fR Who may transfer the zone (AXFR/IXFR over TCP); replaces the
-\fBview\fR and \fBoptions\fR statements (written \fB{ }\fR it allows
-nobody). \fBWithout an \fBallow\-transfer\fB at any level, transfers are
-refused.\fR The list is evaluated in BIND's order (first match decides; a
-\fBkey\fR element matches a request signed with that key; to ask for an address
-\fBand\fR a key write \fB{ !{ !192.0.2.0/24; any; }; key "k"; };\fR); with
-\fBtransfer\-acl\-match\fR written it is the older "address and key" / "address
-or key" combination: see Address match lists. The outbound transfers that run at
-the same time are bounded by \fBtransfers\-out\fR (server-wide, default 10; see
-Transfer and NOTIFY options); there is no per-zone limit. The first message of
-an answer carries an OPT when the request had one (RFC 5936 \[u00A7]2.2.5). An
-IXFR request needs the client's SOA in the Authority section (RFC 1995
-\[u00A7]3), otherwise it gets FORMERR; a client whose serial is the same as or
-newer than the zone's (RFC 1982 comparison) gets the current SOA only (RFC 1995
-\[u00A7]2), also over UDP. A transfer request for a zone that has no data yet (a
-secondary before its first transfer) gets SERVFAIL with EDE 14 (Not Ready).
+\fIDescription:\fR Who may transfer the zone (AXFR/IXFR over TCP and TLS), and
+by which port and transport; replaces the \fBview\fR and \fBoptions\fR
+statements (written \fB{ }\fR it allows nobody). \fBWithout an
+\fBallow\-transfer\fB at any level, transfers are refused.\fR The list is
+evaluated in BIND's order (first match decides; a \fBkey\fR element matches a
+request signed with that key; to ask for an address \fBand\fR a key write \fB{
+!{ !192.0.2.0/24; any; }; key "k"; };\fR); with \fBtransfer\-acl\-match\fR
+written it is the older "address and key" / "address or key" combination: see
+Address match lists. The outbound transfers that run at the same time are
+bounded by \fBtransfers\-out\fR (server-wide, default 10; see Transfer and
+NOTIFY options); there is no per-zone limit. Every message of an answer carries
+an OPT when the request had one (RFC 9103 \[u00A7]6.3.4; as BIND); what the
+options say about the transfer (EXPIRE, Extended DNS Errors, the KariDNS
+extension) is in the first message. An IXFR request needs the client's SOA in
+the Authority section (RFC 1995 \[u00A7]3), otherwise it gets FORMERR; a client
+whose serial is the same as or newer than the zone's (RFC 1982 comparison) gets
+the current SOA only (RFC 1995 \[u00A7]2), also over UDP. A transfer request for
+a zone that has no data yet (a secondary before its first transfer) gets
+SERVFAIL with EDE 14 (Not Ready).
 .TP 8
 \fBalso\-notify [ port <n> ] { <addr> [port <n>] [key <name>]; <list>; ... };\fR
 \fIApplies to:\fR master
@@ -9275,7 +9480,7 @@ T{
 \fBtransfer\-acl\-match\fR
 T}	T{
 the zone has an \fBallow\-transfer\fR: the addresses (with their \fB!\fR), the
-key \fInames\fR
+key \fInames\fR, \fBport\fR and \fBtransport\fR
 T}
 \&\fBecs\-trusted\-resolvers { ... };\fR	T{
 the zone or \fBoptions\fR has the list and the zone's own data has none
@@ -9288,8 +9493,10 @@ T}	\&the zone or \fBoptions\fR sets them
 Only the zone's own \fBallow\-transfer\fR is sent: the one of its view or of
 \fBoptions\fR is not (the secondary has its own). A zone's list that has a
 negated key (\fB!key "k"\fR) is sent as \fBallow\-transfer { none; };\fR,
-because the flat form cannot say it. Never sent: \fBacl\-ceiling\fR, TSIG
-secrets (only key names), \fBmasters\fR, \fBalso\-notify\fR,
+because the flat form cannot say it. A secondary of 0.7.x does not know
+\fBport\fR and \fBtransport\fR: it drops the whole text of a zone that has them
+(with a warning) and keeps its own settings. Never sent: \fBacl\-ceiling\fR,
+TSIG secrets (only key names), \fBmasters\fR, \fBalso\-notify\fR,
 \fBallow\-update\fR, \fBallow\-query\fR or any other server-level policy. The
 ACLs of a \fIdatabase\fR zone are cut at the primary's \fBacl\-ceiling\fR before
 they are sent: an address or prefix that is not entirely inside the ceiling and
