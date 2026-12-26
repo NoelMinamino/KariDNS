@@ -172,18 +172,18 @@ conf_a
 start_a
 RATE=200
 
-# served NAME: the primary's answer to NAME SOA ("NOERROR 7"; "none": nothing within 2 s), asked once more when the host's loopback queue lost datagrams in
-# that time (CI flake row 104, lib_proc.sh)
+# served NAME: the primary's answer to NAME SOA ("NOERROR 7").  "none": no answer to any of four questions of 1 s, about 6 s in all (soa, kari_soa_status).
+# No excuse for that: a lost datagram loses one question, not four in a row.  The counters and the state of the server are printed, against the snapshot.
 served() {
-    kari_try_snap "$W/soa.snap"
+    kari_try_snap "$W/soa.snap" "ctl a"
     _sv=$(soa "$P1" "$1")
-    if [ "$_sv" = none ] && kari_kernel_lost "$W/soa.snap" "ctl a"; then
-        echo "  note: a query was lost in the host's loopback queue; asked again" >&2
-        _sv=$(soa "$P1" "$1")
-    fi
+    [ "$_sv" != none ] || kari_noanswer_diag "$W/soa.snap" "ctl a" "$W/a.log" "$P1" "$1" SOA "$W/a.conf" >&2
     echo "$_sv"
 }
-iqd() { sysctl -n net.inet.ip.intr_queue_drops 2>/dev/null || echo '?'; }
+# lost_in_queue N: N queries of the last run (kari_try_snap "$W/snap" before it) can be the host's: its loopback queue dropped at least N datagrams meanwhile
+# and the server counted no loss of its own (CI flake row 104, lib_proc.sh)
+iqd() { sysctl -n net.inet.ip.intr_queue_drops 2>/dev/null; }
+lost_in_queue() { kari_kernel_lost "$W/snap" "ctl a" && [ $(($(iqd) - $(cat "$W/snap/iqd"))) -ge "$1" ]; }
 
 # ---------------------------------------------------------------- 1a. reload and reconfig
 # Both put a new configuration and new zones in place while the old ones are still read (RCU): no query is lost and none is answered differently, so no lookup
@@ -195,18 +195,17 @@ for i in 1 2 3 4 5 6 7 8; do
     write_zone $((i + 1))
     out=$(ctl a reload 2>&1); [ "$out" = "OK reloaded" ] || die "reload $i: $out"
     _z=$(served example.test)
-    [ "$_z" = "NOERROR $((i + 1))" ] || die "reload $i: the new zone is not served: $_z (intr_queue_drops $(iqd))"
+    [ "$_z" = "NOERROR $((i + 1))" ] || die "reload $i: the new zone is not served: $_z"
     zones="$zones zone \"z$i.test\" { type primary; file \"$W/a.zone\"; };"
     conf_a "" "$zones"
     out=$(ctl a reconfig 2>&1); [ "$out" = "OK" ] || die "reconfig $i: $out"
     _z=$(served "z$i.test")
-    [ "$_z" = "NOERROR $((i + 1))" ] || die "reconfig $i: the new zone is not served: $_z (intr_queue_drops $(iqd))"
+    [ "$_z" = "NOERROR $((i + 1))" ] || die "reconfig $i: the new zone is not served: $_z"
 done
 intervals_reach $(($(intervals) + 4))
 swarm_stop
-# (the one excuse: the host's loopback input queue dropped datagrams while the server counted no loss of its own, CI flake row 104, lib_proc.sh; no lookup may
-# fail all the same)
-if [ "$(j timeouts)" != 0 ] && [ "$(j timeouts)" -le $(($(j lookups) / 20)) ] && kari_kernel_lost "$W/snap" "ctl a"; then
+# (the one excuse: datagrams that the host's loopback queue lost, one dropped datagram counted for each query asked again; no lookup may fail all the same)
+if [ "$(j timeouts)" != 0 ] && [ "$(j timeouts)" -le $(($(j lookups) / 20)) ] && lost_in_queue "$(j timeouts)"; then
     echo "  note: $(j timeouts) queries were lost in the host's loopback queue and asked again"
     want "reload and reconfig" failed=0
 else
@@ -263,12 +262,14 @@ sleep 1.5      # the outage
 start_a
 t1=$(now_ms)
 kill "$HOLD"; wait "$HOLD" 2>/dev/null; HOLD=""
+# (what the new server has answered so far, start_a's own questions among it: what follows are the clients')
+u0=$(counter a 'karidns_queries_total{proto="udp"}')
 n=$(intervals)
 wait_calm "$n" "restart, port silent"
 swarm_stop
 want "restart, port silent" failed=0 net_errors=0 servfail=0 refused=0
 check "restart, port silent: the clients waited in vain (the pause was $((t1 - t0)) ms)" "$(j timeouts)" -ge $((RATE / 2))
-check "restart, port silent: the restarted server answered" "$(counter a 'karidns_queries_total{proto="udp"}')" -ge 1
+check "restart, port silent: the clients came back to the restarted server" $(($(counter a 'karidns_queries_total{proto="udp"}') - u0)) -ge $((RATE / 2))
 echo "ok: stop and start, port silent (answering again within $((t1 - t0)) ms): $(result), $(j timeouts) timeouts"
 
 # ---------------------------------------------------------------- 2. a primary and a secondary
@@ -311,14 +312,14 @@ counters() {
 delta() { counters; DDROP=$((DROP - DROP0)); DSLIP=$((SLIP - SLIP0)); DTCP=$((TCPQ - TCPQ0)); }
 base() { counters; DROP0=$DROP; SLIP0=$SLIP; TCPQ0=$TCPQ; }
 # exact ARGS: a run whose counts are expected to the query: no query is sent twice.  One excuse, as in 1a: datagrams that the host's loopback queue lost
-# (a busy host loses several in a run).  Then LOST queries, at most one lookup in 20, were asked again, and the checks count them; no lookup may fail all the
-# same.  The counters of the server before the run are in DROP0, SLIP0, TCPQ0.
+# (a busy host loses several in a run).  Then LOST queries, at most one lookup in 20 and no more than the host counted as dropped, were asked again, and the
+# checks count them; no lookup may fail all the same.  The counters of the server before the run are in DROP0, SLIP0, TCPQ0.
 exact() {
     base
     kari_try_snap "$W/snap"
     run "$@"
     LOST=0
-    if [ "$(j retries)" != 0 ] && [ "$(j retries)" = "$(j timeouts)" ] && [ "$(j retries)" -le $(($(j lookups) / 20)) ] && kari_kernel_lost "$W/snap" "ctl a"; then
+    if [ "$(j retries)" != 0 ] && [ "$(j retries)" = "$(j timeouts)" ] && [ "$(j retries)" -le $(($(j lookups) / 20)) ] && lost_in_queue "$(j retries)"; then
         LOST=$(j retries)
         echo "  note: $LOST queries or answers were lost in the host's loopback queue and asked again"
     fi
