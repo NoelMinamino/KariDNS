@@ -1285,6 +1285,20 @@ static void rpc_deadlines(void) {
     net_run(20 * CTL_MSEC);
     memcpy(q + 6, id, 16);
     CHECK(ctl_rpc_in_progress(&R, 3) == 0 && call(CTL_OP_RESULT, q, o) == CTL_ST_NOT_FOUND);
+    /* ... and it takes nothing with it: more of them than there are streams, with more octets than the window has */
+    static uint8_t big[10000];
+    size_t bn = 0;
+    CHECK(ctl_tlv_put(big, sizeof(big), &bn, CTL_T_ZONE, "example.test", 12) == CTL_OK);
+    for (int i = 0; i < 40; i++) {
+        t_fill(id, 16);
+        st = ask(CTL_OP_RELOAD_ZONE, id, 5000, big, bn);
+        net_run(5 * CTL_MSEC);
+        CHECK(ctl_rpc_in_progress(&R, 3) == 1);
+        ctl_stream_stop(&N.a.conn, ctl_stream_find(&N.a.conn, st), CTL_ST_TIMEOUT);
+        net_run(20 * CTL_MSEC);
+        CHECK(ctl_rpc_in_progress(&R, 3) == 0 && N.b.conn.rx[0].consumed == N.b.conn.rx[0].sum);
+    }
+    for (int i = 0; i < CTL_STREAMS; i++) CHECK(!N.b.conn.st[i].used);
     R.backend = 0;
     /* a session that ends under a running operation */
     N.nheld = 0;
