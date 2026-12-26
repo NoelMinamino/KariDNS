@@ -28,6 +28,12 @@ check (6). Section 6 also has the roll back.
 - **Update the packages `karidns` and `karidns-ctrl` together**, and restart. With versions that do not fit, remote control stays down and the log says why; DNS is not affected.
 - `make` now also builds `karidns-ctrl` and `karidns-ctrl-tx`.
 
+## From 0.7 to 0.8 (access lists)
+
+- **An empty address match list matches nobody**, as in BIND: look for `{ }` and for an `acl` without an element in `match-clients`, in `allow-transfer` beside a `tsig-key` and in the `ecs-trusted-resolvers` of a zone, where 0.7 took it as if the statement were not there.
+- **A database zone takes no `allow-transfer` and `allow-update` from `options` or `view`**: secondaries that relied on them need the metadata of the zone (`ALLOW-AXFR-FROM`, `TSIG-ALLOW-AXFR`) or a profile, and `acl-ceiling`.
+- **`none` in a list is `!any`**, as in BIND: nothing behind it counts. Write it only where nobody is meant, or take it out.
+
 ## From 0.7 to 0.8 (the signer)
 
 - **`karidns-signer` runs no BIND tool.** It makes the keys and signs with `karidns-signzone`, which every server package installs (`karidns` too; `karidns-zone`,

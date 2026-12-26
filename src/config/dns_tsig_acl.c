@@ -25,8 +25,8 @@ bool check_acl(const char *client_ip, char **acl_list, int acl_count) {
         char *rule = acl_list[i];
         /* [L-2] NULL エントリーに対する防御的チェック */
         if (!rule) continue;
-        bool is_deny = (rule[0] == '!');
-        const char *target = is_deny ? rule + 1 : rule;
+        bool is_deny;
+        const char *target = acl_rule_split(rule, &is_deny);
         if (match_cidr(client_ip, target)) {
             return !is_deny;
         }
@@ -630,7 +630,7 @@ static int aml_match_depth(const aml_t *l, const aml_subject_t *s, int depth) {
         case AML_E_LOCALNETS:
             m = aml_iface_match(s, true);
             break;
-        default:   /* none, and a name that was never resolved: nothing */
+        default:   /* a name that was never resolved: nothing */
             break;
         }
         if (m) return e->neg ? -1 : 1;

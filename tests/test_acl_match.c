@@ -99,7 +99,19 @@ static void test_first_match(void) {
     M("", "! 192.0.2.5; any;", "192.0.2.5", NULL, -1);              /* "!" as a word of its own */
     M("", "!192.0.2.5; any;", "203.0.113.9", NULL, 1);
     M("", "any;", "203.0.113.9", NULL, 1);
-    M("", "none;", "203.0.113.9", NULL, 0);
+    /* `none` is `!any` and `!none` is `any` (BIND 9.20 lib/isccfg/aclconf.c): nothing behind it counts.  In a nested or named list that is no match of that list, and what follows it is looked at */
+    M("", "none;", "203.0.113.9", NULL, -1);
+    M("", "none; 203.0.113.9; any;", "203.0.113.9", NULL, -1);
+    M("", "none; key k1;", "203.0.113.9", "k1", -1);
+    M("", "NONE; any;", "203.0.113.9", NULL, -1);
+    M("", "203.0.113.9; none; any;", "203.0.113.9", NULL, 1);
+    M("", "!none;", "203.0.113.9", NULL, 1);
+    M("", "{ none; }; any;", "203.0.113.9", NULL, 1);
+    M("", "{ none; 203.0.113.9; };", "203.0.113.9", NULL, 0);
+    M("", "!{ none; 203.0.113.9; }; any;", "203.0.113.9", NULL, 1);
+    M("", "!{ !none; }; any;", "203.0.113.9", NULL, -1);
+    M("acl nobody { none; }; acl one { 203.0.113.9; nobody; none; any; };", "nobody; !nobody; one;", "203.0.113.9", NULL, 1);
+    M("acl nobody { none; }; acl one { 203.0.113.9; nobody; none; any; };", "nobody; !nobody; one;", "203.0.113.8", NULL, 0);
     M("", "", "203.0.113.9", NULL, 0);                              /* an empty list matches nobody */
     M("", "!any;", "203.0.113.9", NULL, -1);
     M("", "ANY;", "203.0.113.9", NULL, 1);                          /* the built-in names are not case sensitive */
@@ -502,6 +514,25 @@ static void test_inheritance(void) {
     free_server_config_fields(&cfg);
 }
 
+/* `none` in the flat lists (ecs-trusted-resolvers, acl-ceiling, the settings of database zones and received ones): `!any`, too */
+static void test_flat_none(void) {
+    printf("[TEST] none in the flat lists\n");
+    static const struct { const char *l[3]; int n; bool want; } c[] = {
+        { { "none" }, 1, false }, { { "none", "any" }, 2, false }, { { "none", "192.0.2.1" }, 2, false }, { { "192.0.2.1", "none" }, 2, true }, { { "!none" }, 1, true }, { { "!192.0.2.1", "!none" }, 2, false },
+    };
+    for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        acl_entry_t *p = acl_list_parse((char **)c[i].l, c[i].n);
+        CHECK(p && check_acl("192.0.2.1", (char **)c[i].l, c[i].n) == c[i].want && check_acl_bin("192.0.2.1", p, c[i].n) == c[i].want);
+        free(p);
+    }
+    server_config_t cfg;
+    CHECK(parse_cfg("acl nobody { none; }; acl one { 192.0.2.1; none; any; }; options { ecs-trusted-resolvers { !nobody; nobody; one; 192.0.2.3; }; };", &cfg));
+    CHECK(check_acl("192.0.2.1", cfg.ecs_trusted_resolvers, cfg.ecs_trusted_resolvers_count) && !check_acl("192.0.2.2", cfg.ecs_trusted_resolvers, cfg.ecs_trusted_resolvers_count) &&
+          check_acl("192.0.2.3", cfg.ecs_trusted_resolvers, cfg.ecs_trusted_resolvers_count));
+    free_server_config_fields(&cfg);
+    CHECK(rejects("options { database { driver sqlite3; database-file \"/x.db\"; acl-ceiling { !{ none; }; 192.0.2.1; }; }; };"));
+}
+
 static void test_flat_and_refs(void) {
     printf("[TEST] flat lists, reference counting, received settings\n");
     server_config_t cfg;
@@ -653,6 +684,7 @@ int main(void) {
     test_errors();
     test_inheritance();
     test_database_zones();
+    test_flat_none();
     test_flat_and_refs();
     test_text_paths_agree();
     test_no_address_text();

@@ -8359,15 +8359,19 @@ block or a nested \fB{ ... }\fR list; a leading \fB!\fR negates it. \fBThe
 elements are tried in order and the first one that matches decides\fR: a
 non-negated match allows, a negated match denies, and a client that matches
 nothing is denied (ARM: "If there is no match, access is denied"; "Order of
-insertion is significant"). \fBnone\fR matches nothing. A \fBkey\fR element
-matches a request that is signed with a TSIG key of that name and whose
-signature verified (RFC 8945 \[u00A7]5.2), whatever the client's address; key
-names are compared as domain names (case and a trailing dot do not matter), and
-a key must be defined in a \fBkey { }\fR block. A nested list matches when
-\fIits own\fR first match is a non-negated one; a negative match inside it
-counts as "no match" for the element that holds it (BIND's \fBlib/dns/acl.c\fR
-does the same), which is what makes \fB!{ !192.0.2.1; any; }; key "k1";\fR
-BIND's idiom for "from 192.0.2.1 \fBand\fR signed with k1". In
+insertion is significant"). \fBnone\fR is \fB!any\fR, as in BIND
+(\fBlib/isccfg/aclconf.c\fR): it matches every client and denies it, so nothing
+behind it in the list counts (\fB{ none; 192.0.2.1; }\fR allows nobody), and
+\fB!none\fR is \fBany\fR; inside a nested or named list it is "no match" of that
+list, and the element behind the list is tried. An empty list matches nothing. A
+\fBkey\fR element matches a request that is signed with a TSIG key of that name
+and whose signature verified (RFC 8945 \[u00A7]5.2), whatever the client's
+address; key names are compared as domain names (case and a trailing dot do not
+matter), and a key must be defined in a \fBkey { }\fR block. A nested list
+matches when \fIits own\fR first match is a non-negated one; a negative match
+inside it counts as "no match" for the element that holds it (BIND's
+\fBlib/dns/acl.c\fR does the same), which is what makes \fB!{ !192.0.2.1; any;
+}; key "k1";\fR BIND's idiom for "from 192.0.2.1 \fBand\fR signed with k1". In
 \fBallow\-update\fR the bare name of a defined key is accepted as well
 (\fBallow\-update { k1; };\fR is \fBkey "k1"\fR).
 .PP

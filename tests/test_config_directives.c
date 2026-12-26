@@ -3509,7 +3509,7 @@ static void test_refusals_and_limits(void) {
     if (parse_ok("zone \"n.test\" { type master; file \"z\"; allow-transfer { !{ ! 192.0.2.1; ! any; 198.51.100.0/24; }; }; };", &cfg)) {
         const zone_config_t *z = first_zone(&cfg);
         CHECK(z != NULL);
-        if (z) CHECK_MSG(zext(z)->allow_transfer_count == 2, "%d entries", zext(z)->allow_transfer_count);
+        if (z) CHECK_MSG(zext(z)->allow_transfer_count == 1, "%d entries", zext(z)->allow_transfer_count);
         free_server_config_fields(&cfg);
     }
     /* the text of a database zone: at most 262144 bytes, no empty key name */

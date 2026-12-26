@@ -861,7 +861,7 @@ static bool acl_name_is_builtin(const char *name) {
          strcasecmp(name, "localhost") == 0 || strcasecmp(name, "localnets") == 0;
 }
 
-/* アドレス、プレフィックス、any、none のどれか (none は何にも一致しない) */
+/* アドレス、プレフィックス、any、none のどれか (none は !any: acl_rule_split()) */
 static bool acl_entry_is_address(const char *t) {
   if (strcmp(t, "any") == 0 || strcmp(t, "none") == 0) return true;
   cidr_entry_t e;
@@ -901,6 +901,7 @@ static int acl_expand_into(token_ctx_t *ctx, const server_config_t *cfg, const c
   for (int i = 0; i < src_count; i++) {
     const char *e = src[i];
     if (!e) continue;
+    if (depth > 0 && (strcmp(e, "!any") == 0 || strcmp(e, "none") == 0)) return 0;   /* (as in aml_flatten(): it ends the acl that is named here) */
     if (flat_only && negate && e[0] == '!')   /* a negative match in a nested list is no match (lib/dns/acl.c): "!x" with "!y" in x is not "y" */
       return acl_reject(ctx, where, e, "is negated inside a negated list, which a flat list cannot say (list the addresses that are allowed)");
     bool neg = negate != (e[0] == '!');
@@ -1065,7 +1066,7 @@ static int aml_resolve(token_ctx_t *ctx, server_config_t *cfg, aml_t *l, const c
     }
     free(e->loc);
     e->loc = NULL;
-    if (e->neg) l->has_neg_elem = true;
+    if (e->neg && e->kind != AML_E_ANY) l->has_neg_elem = true;
     switch (e->kind) {
     case AML_E_KEY:
       l->has_key = true;
@@ -1091,7 +1092,7 @@ static int aml_resolve(token_ctx_t *ctx, server_config_t *cfg, aml_t *l, const c
     }
     default:
       l->has_addr = true;
-      if (e->kind == AML_E_ANY) l->has_any = true;
+      if (e->kind == AML_E_ANY && !e->neg) l->has_any = true;
       break;
     }
   }
@@ -1883,10 +1884,10 @@ static int parse_acl_list(token_ctx_t *ctx, char ***list, int *count,
                 conf_error(ctx, "database acl-ceiling", "a negated element inside a negated list (!{ !X; }) is not supported; list the addresses that are allowed");
                 return -1;
             }
-            if (neg_depth > 0 && strcmp(val, "any") == 0) {
+            if (neg_depth > 0 && (strcmp(val, "any") == 0 || strcmp(val, "none") == 0)) {
                 /* dropping it would let the entries after the list match what the list kept out (and "!{ any; }" matches nobody) */
                 free(val);
-                conf_error(ctx, "database acl-ceiling", "an any inside a negated list (!{ ... }) is not supported; list the addresses that are allowed");
+                conf_error(ctx, "database acl-ceiling", "an any or none inside a negated list (!{ ... }) is not supported; list the addresses that are allowed");
                 return -1;
             } else if (neg_depth > 0) {
                 size_t buflen = strlen(val) + 2;
@@ -2061,8 +2062,10 @@ static aml_t *parse_aml_body(token_ctx_t *ctx, const char *what, int depth) {
         e.kind = AML_E_KEY;
       } else if (aml_text_is(tok.value, "any")) {
         e.kind = AML_E_ANY;
-      } else if (aml_text_is(tok.value, "none")) {
-        e.kind = AML_E_NONE;
+      } else if (aml_text_is(tok.value, "none")) {      /* BIND lib/isccfg/aclconf.c cfg_acl_fromconfig(): "none == !any", and `!none` is `any` */
+        e.kind = AML_E_ANY;
+        e.neg = !e.neg;
+        memcpy(tok.value, "any", 4);
       } else if (aml_text_is(tok.value, "localhost")) {
         e.kind = AML_E_LOCALHOST;
       } else if (aml_text_is(tok.value, "localnets")) {
@@ -2079,7 +2082,7 @@ static aml_t *parse_aml_body(token_ctx_t *ctx, const char *what, int depth) {
       } else {
         e.kind = AML_E_NAME;
       }
-      if (e.kind == AML_E_ANY || e.kind == AML_E_NONE || e.kind == AML_E_LOCALHOST || e.kind == AML_E_LOCALNETS) {
+      if (e.kind == AML_E_ANY || e.kind == AML_E_LOCALHOST || e.kind == AML_E_LOCALNETS) {
         for (char *p = tok.value; *p; p++) *p = (char)tolower((unsigned char)*p);
       }
       e.text = tok.value;
@@ -2957,6 +2960,7 @@ static int aml_flatten(token_ctx_t *ctx, const aml_t *l, bool negate, acl_key_mo
   if (depth > AML_PARSE_DEPTH_MAX) return -1;
   for (int i = 0; i < l->count; i++) {
     const aml_elem_t *e = &l->elems[i];
+    if (depth > 0 && e->kind == AML_E_ANY && e->neg) return 0;   /* `none` or `!any` in a nested list: no match of that list, and nothing behind it in there is looked at */
     if (negate && e->neg) *inexact = true;   /* a negative match inside a negated list is no match, not a match of the element: the flat list is not the list */
     /* tail: nothing follows this list in any list around it.  A negated element of a nested list is "no match" there, so something after the
      * nested list may match what the flat list denies (config#1): *narrower, which is not *inexact (the flat list allows less); at the tail both deny it */
@@ -11127,6 +11131,7 @@ static void rs_acl(rs_t *r, const char *stmt, char *const *list, int n, char *co
   if (zone_key && !settings_key_name_ok(zone_key)) bad = true;
   rs_add(r, stmt);
   rs_add(r, " {");
+  const size_t start = r->len;
   int written = 0;
   for (int i = 0; !bad && i < n; i++) {
     const char *e = list[i];
@@ -11156,7 +11161,10 @@ static void rs_acl(rs_t *r, const char *stmt, char *const *list, int n, char *co
     rs_add(r, "\";");
     written++;
   }
-  if (bad || written == 0) rs_add(r, " none;");
+  if (bad || written == 0) {              /* (negated elements alone let nobody in) */
+    if (!r->ovf) r->buf[r->len = start] = '\0';
+    rs_add(r, " none;");
+  }
   rs_add(r, " };\n");
 }
 

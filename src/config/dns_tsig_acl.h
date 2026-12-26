@@ -17,13 +17,13 @@ tsig_key_t *find_tsig_key_in_view(const server_config_t *cfg, const char *view_n
 /* ---- BIND address match lists (BIND 9.20 ARM, "Address Match Lists" and "acl Block Definition and Usage") ----
  * An aml_t is a list of elements.  Elements are tried in order and the first one that matches decides: a non-negated match allows,
  * a negated match denies, and a list in which nothing matches denies ("If there is no match, access is denied").  An element is
- * an address or prefix, any, none, localhost, localnets, `key <name>` (the request is signed with a TSIG key of that name,
+ * an address or prefix, any, none (`!any`, as in BIND: lib/isccfg/aclconf.c; the parser reads it so), localhost, localnets, `key <name>` (the request is signed with a TSIG key of that name,
  * RFC 8945), the name of an acl { } block, or a nested { } list; each can be negated with "!".  A nested list matches only when
  * its own first match is a non-negated one (a negative match inside it counts as "no match", so `!{ !a; any; }; any;` is the usual way
  * to say "only a": the first element denies everyone but a, and a falls through to `any`; the first element alone denies everyone, as
  * "no match" is a denial.  BIND's lib/dns/acl.c does the same).  Lists are immutable once the configuration is published and are
  * shared by reference counting (the settings of a zone, a view and options all point to the lists they were written with). */
-enum { AML_E_ANY = 0, AML_E_NONE, AML_E_NET, AML_E_KEY, AML_E_LIST, AML_E_LOCALHOST, AML_E_LOCALNETS, AML_E_NAME };
+enum { AML_E_ANY = 0, AML_E_NET, AML_E_KEY, AML_E_LIST, AML_E_LOCALHOST, AML_E_LOCALNETS, AML_E_NAME };
 typedef struct {
     uint8_t kind;
     bool neg;
@@ -42,12 +42,12 @@ struct aml {
     int cap;
     aml_elem_t *elems;
     uint8_t depth;     /* 1 + the deepest nested list (set when the names are resolved) */
-    bool has_addr;     /* some non-key element can match (an address, any, none, localhost ... or a nested list that has one) */
+    bool has_addr;     /* some non-key element can match (an address, any, localhost ... or a nested list that has one) */
     bool has_key;      /* some key element, also inside nested lists */
     bool has_neg_key;  /* a negated key element somewhere (the flat lists of transfer-acl-match cannot say that) */
-    bool has_any;      /* an `any` element, also inside nested lists */
+    bool has_any;      /* an `any` element that is not negated, also inside nested lists */
     bool has_neg_any;  /* an `any` inside a negated nested list somewhere: the flat lists cannot say that (aml_flatten() sets *inexact) */
-    bool has_neg_elem; /* some negated element, also inside nested lists */
+    bool has_neg_elem; /* some negated element other than `!any`, also inside nested lists (`!any` ends a list: aml_flatten()) */
     bool flat_inexact; /* the flat list of its elements (aml_flatten()) is not the list: a negated key, or a negative match inside a negated list (no match, lib/dns/acl.c); a view is then matched by the list itself */
     bool flat_narrower; /* a negated element of a nested list is followed by another element (config#1): the flat list denies where the list does not, never the other way, so it stays good for allow-transfer and the like; a view is still matched by the list itself */
 };
