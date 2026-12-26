@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-26" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-27" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -4142,7 +4142,14 @@ T}
 .PP
 Requests through the owner view are not affected (owner zone, owner view,
 \fBoptions\fR). \fBtransfer\-acl\-match\fR, \fBupdate\-acl\-match\fR and
-\fBupdate\-policy\fR are the owner zone's in both modes. Transfers, NOTIFY
+\fBupdate\-policy\fR are the owner zone's in both modes; with a list of the
+in-view zone that has a negated key (\fB!key "k"\fR) the two \fB*\-acl\-match\fR
+do not count, and the list is evaluated in its order. \fBAn
+\fBallow\-transfer\fB that the in-view zone writes decides alone\fR: the
+\fBtsig\-key\fR of the owner zone is then neither one more way in nor a
+condition beside the addresses, whether the zone is a primary, a secondary or
+one of the database. To ask for the key as well, write it in the list:
+\fBallow\-transfer { !{ !192.0.2.0/24; any; }; key "k"; };\fR. Transfers, NOTIFY
 targets and sources (\fBalso\-notify\fR, \fBnotify\fR, \fBnotify\-source\fR),
 \fBixfr\-history\fR and the other transfer options are those of the owner zone
 and the owner view: the zone is one object.
@@ -9543,14 +9550,18 @@ T}	\&the zone or \fBoptions\fR sets them
 refuses\fR, as long as it uses the received list:
 .IP \(bu 2
 The zone's \fBtsig\-key\fR is a condition of the list and is sent with it (its
-name). A list of the view or of \fBoptions\fR alone is not sent (the secondary
-has its own); it is sent when the zone has a \fBtsig\-key\fR, which counts
-together with that list. A zone's empty list (\fBallow\-transfer { };\fR), and a
-database zone without one, are sent as \fBnone\fR.
+name), except beside a list that an in-view zone writes (below). A list of the
+view or of \fBoptions\fR alone is not sent (the secondary has its own); it is
+sent when the zone has a \fBtsig\-key\fR, which counts together with that
+list. A zone's empty list (\fBallow\-transfer { };\fR), and a database zone
+without one, are sent as \fBnone\fR.
 .IP \(bu 2
 The received list decides alone, as at the primary. The secondary's own
 \fBtsig\-key\fR is the key it fetches the zone with (and signs NOTIFY with); it
-is a condition only of a list that is written at the secondary.
+is a condition only of a list that is written at the secondary, and of one that
+came from KariDNS 0.7 or before, which did not send every condition of the
+primary. (Since 0.8 a text with an \fBallow\-transfer\fR ends in the comment
+\fB# allow\-transfer is complete\fR.)
 .IP \(bu 2
 A list that lets a client in by an address \fBor\fR by a key goes with
 \fBtransfer\-acl\-match any;\fR; one with a negated address among them is sent
@@ -9558,7 +9569,7 @@ without it, and the secondary then asks for both.
 .IP \(bu 2
 For a zone that is shared with a view and has an \fBallow\-transfer\fR of its
 own there (\fBin\-view\-settings view\fR), the list of the view that the
-transfer came through is sent.
+transfer came through is sent, without the zone's \fBtsig\-key\fR.
 .IP \(bu 2
 \fBport\fR and \fBtransport\fR go with the list that decides. A secondary of
 0.7.x does not know \fBport\fR and \fBtransport\fR: it drops the whole text of a

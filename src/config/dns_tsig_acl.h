@@ -77,9 +77,9 @@ bool aml_allows(const aml_t *l, const aml_subject_t *s);   /* aml_match() > 0 */
 bool aml_allows_addr(const aml_t *l, const aml_subject_t *s);
 /* aml_allows() for the client address as text (NULL or not an address: no address) and the TSIG key it was verified with (NULL: not signed) */
 bool aml_allows_ip(const aml_t *l, const char *ip, const char *key);
-/* does the list name this TSIG key in a non-negated key element? */
+/* does the list take this TSIG key?  The first element about it decides, as in aml_match(); the addresses are not asked */
 bool aml_key_listed(const aml_t *l, const char *key_name);
-/* does it name any TSIG key in a non-negated element? */
+/* does it take any TSIG key? */
 bool aml_lists_key(const aml_t *l);
 /* does it let some address in without a key?  (Not for a query: it tries the ends of every network of the list) */
 bool aml_admits_unsigned(const aml_t *l);
@@ -108,6 +108,9 @@ const aml_t *config_transfer_acl_for(const server_config_t *cfg, const zone_conf
 /* The list the in-view zone itself writes for the view (in-view-settings view), else NULL: it decides before every other one.
  * only: with AML_ACL_TRANSFER the port and transport it is for (untouched when there is none; NULL: not asked for) */
 const aml_t *config_acl_in_view_own(const server_config_t *cfg, const zone_config_t *zone, const char *view_name, int which, xfr_only_t *only);
+/* The zone's tsig-key where it has a part in the decision about a transfer through the view, else NULL.  A file zone's always had one, beside the zone's list, the view's or that of options.  It is only the key of the primary
+ * for a database zone (PowerDNS: AXFR-MASTER-TSIG), beside a list that came from the primary, and where the in-view zone's own list decides alone (config_acl_in_view_own()) */
+char *config_transfer_zone_key(const server_config_t *cfg, const zone_config_t *zone, const char *view_name);
 /* Is the query allowed by allow-query and allow-query-on?  key: the TSIG key the request was signed with, local: the address the
  * query came to (sockaddr, or NULL when unknown: allow-query-on then only matches "any").  Always true when none is written. */
 bool query_acl_permits(const server_config_t *cfg, const zone_config_t *zone, const char *view_name, const char *client_ip,

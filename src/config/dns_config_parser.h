@@ -502,8 +502,9 @@ typedef struct zone_ext {
   /* --- set by the code that installs the settings of a DB zone, never by text: the ACLs of this zone also have to pass
    * options { database { acl-ceiling } } (dns_tsig_acl.c) --- */
   bool db_acl_ceiling;
-  /* --- set by zone_config_with_received(), never by text: allow_transfer and tsig_keys came from the primary.  They decide alone, as they do there: tsig_key is the
-   * key this server fetches the zone with, and no condition of a list that somebody else wrote --- */
+  /* --- allow_transfer and tsig_keys came from the primary, and the text ended with KARIDNS_SETTINGS_WHOLE.  They decide alone, as they do there: tsig_key is the key this server fetches the
+   * zone with, and no condition of a list that somebody else wrote.  Without that line the text is one of 0.7 or before, which leaves conditions of the primary out: the tsig_key then stays the
+   * condition it was there, until the zone comes from a newer sender --- */
   bool rx_allow_transfer;
   /* --- B8t-2: primary-settings no; ignores the settings the primary sends with the zone (Extended AXFR v3).  Default: they are used. --- */
   bool primary_settings_off;
@@ -1197,6 +1198,8 @@ bool db_settings_transfer_open(const zone_ext_t *x, const server_config_t *cfg);
  * Returns the length (0 = nothing to send), (size_t)-1 when it does not fit cap: `out` then has what is sent in its place, allow-transfer
  * { none; }, or is empty for a zone that has no allow-transfer to send. */
 size_t zone_settings_render(const server_config_t *cfg, const zone_config_t *zcfg, bool omit_trusted, char *out, size_t cap);
+/* The end of a text with an allow-transfer (since 0.8): the list has every condition of the primary (rx_allow_transfer).  A comment for the earlier versions. */
+#define KARIDNS_SETTINGS_WHOLE "# allow-transfer is complete\n"
 /* the same for a transfer asked for through a view: a shared zone (in-view) can have an allow-transfer of its own there */
 size_t zone_settings_render_in_view(const server_config_t *cfg, const zone_config_t *zcfg, const char *view_name, bool omit_trusted, char *out, size_t cap);
 /* B8t-2: the zone configuration a secondary uses for a zone that received settings rx (a db_settings_parse() result) from its primary:

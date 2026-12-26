@@ -2183,12 +2183,14 @@ KARIDNS_TOOL_FN bool kc_ceiling_covers(const database_config_t *db, const cidr_e
 KARIDNS_TOOL_FN void kc_db_acl_list(kc_dbrun_t *r, const char *what, char *const *entries, int count, bool keys_too) {
     const database_config_t *db = &r->cfg->database;
     for (int i = 0; i < count; i++) {
-        const char *e = entries[i];
-        if (!e || !*e || e[0] == '!' || strcmp(e, "none") == 0) continue;
+        bool deny;
+        if (!entries[i] || !entries[i][0]) continue;
+        const char *const e = acl_rule_split(entries[i], &deny);
+        if (deny) continue;
         cidr_entry_t ce;
         if (cidr_entry_parse(&ce, e)) {
             if (!kc_ceiling_covers(db, &ce))
-                kc_db_sayf(r, 'W', DC_DB_SETTINGS_CEILING_ENTRY, "%s entry '%s' is outside acl-ceiling; a client there is refused", what, kc_pr(e));
+                kc_db_sayf(r, 'W', DC_DB_SETTINGS_CEILING_ENTRY, "%s entry '%s' is outside acl-ceiling; a client there is refused", what, kc_pr(entries[i]));
         } else if (keys_too) {
             bool listed = false;
             for (int k = 0; k < db->acl_ceiling_keys_count; k++)

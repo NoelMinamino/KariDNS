@@ -525,6 +525,9 @@ warn "a list for TLS with addresses alone, and no listener that asks for a certi
 sql "UPDATE karidns_profiles SET settings = 'allow-transfer transport tls { none; };'"
 conf; run
 nowarn "... for nobody" "names no key"
+sql "UPDATE karidns_profiles SET settings = 'ecs-trusted-resolvers { !none; };'"
+conf; run
+warn "!none is any, and outside acl-ceiling" "ecs-trusted-resolvers entry '!none' is outside acl-ceiling"
 db_reset
 sql "$(zone 51 nopro.test)
 $(meta 51 X-KARIDNS-PROFILE nosuch)"

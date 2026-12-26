@@ -39,6 +39,8 @@ check (6). Section 6 also has the roll back.
 - **An empty address match list matches nobody**, as in BIND: look for `{ }` and for an `acl` without an element in `match-clients`, in `allow-transfer` beside a `tsig-key` and in the `ecs-trusted-resolvers` of a zone, where 0.7 took it as if the statement were not there.
 - **A database zone takes no `allow-transfer` and `allow-update` from `options` or `view`**: secondaries that relied on them need the metadata of the zone (`ALLOW-AXFR-FROM`, `TSIG-ALLOW-AXFR`) or a profile, and `acl-ceiling`.
 - **`none` in a list is `!any`**, as in BIND: nothing behind it counts. Write it only where nobody is meant, or take it out.
+- **The `allow-transfer` of an in-view zone (`in-view-settings view`) decides alone**; 0.7 counted the `tsig-key` of the zone behind it too. The key lets nobody in any more whom the list does not name,
+  and **the addresses of the list need no key any more**: for address and key write `allow-transfer { !{ !192.0.2.0/24; any; }; key "k"; };` in the in-view zone.
 
 ## From 0.7 to 0.8 (zones that hold the same record twice)
 
@@ -81,8 +83,9 @@ check (6). Section 6 also has the roll back.
   (the tag definitions, the settings of the primary) is written by the sender; a secondary of 0.6 or 0.7 understands the new text. Update the secondaries whose zones
   have a `tsig-key` as well (next point). A zone that is already there
   gets it with the next transfer: raise the serial, or run `karictl retransfer <zone>` at the secondary.
-- **A secondary whose zone has a `tsig-key` and uses the received `allow-transfer` now decides as its primary does.** The key it fetches the zone with is no longer
-  mixed into that list: it lets nobody in whom the primary refuses, and a client that the primary lets in by its address alone needs no key. To keep the key as a condition write the
+- **A secondary whose zone has a `tsig-key` and uses the received `allow-transfer` now decides as its primary does**, as soon as it has the zone from a sender of 0.8. Until then, also with the copy
+  in its zone store, the key stays a condition as in 0.7: that sender did not say whether its list has one. After that the key it fetches the zone with is no longer
+  mixed into the list: it lets nobody in whom the primary refuses, and a client that the primary lets in by its address alone needs no key. To keep the key as a condition write the
   list at the secondary: `allow-transfer { 192.0.2.1; };` beside the `tsig-key` asks for both, as before.
 - **One case lets more clients in than before.** For a primary's `allow-transfer { 192.0.2.1; key "k"; };` (without `transfer-acl-match` and `tsig-key`) an address of the list
   **or** the key is enough at the primary; a secondary that uses the settings of its primary asked for both, and now decides as the primary does. To ask for both, write

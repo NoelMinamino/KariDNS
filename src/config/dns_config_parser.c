@@ -921,11 +921,12 @@ static int acl_expand_into(token_ctx_t *ctx, const server_config_t *cfg, const c
   for (int i = 0; i < src_count; i++) {
     const char *e = src[i];
     if (!e) continue;
-    if (depth > 0 && (strcmp(e, "!any") == 0 || strcmp(e, "none") == 0)) return 0;   /* (as in aml_flatten(): it ends the acl that is named here) */
-    if (flat_only && negate && e[0] == '!')   /* a negative match in a nested list is no match (lib/dns/acl.c): "!x" with "!y" in x is not "y" */
+    bool deny;
+    const char *t = acl_rule_split(e, &deny);
+    if (depth > 0 && deny && strcmp(t, "any") == 0) return 0;   /* (as in aml_flatten(): it ends the acl that is named here) */
+    if (flat_only && negate && deny)   /* a negative match in a nested list is no match (lib/dns/acl.c): "!x" with "!y" in x is not "y" */
       return acl_reject(ctx, where, e, "is negated inside a negated list, which a flat list cannot say (list the addresses that are allowed)");
-    bool neg = negate != (e[0] == '!');
-    const char *t = (e[0] == '!') ? e + 1 : e;
+    bool neg = negate != deny;
     if (t[0] == ACL_KEY_MARK) {
       const char *kname = t + 1;
       if (neg) return acl_reject(ctx, where, kname, "is a negated key, which is not supported");
@@ -2219,7 +2220,7 @@ static int transfer_tls_check(token_ctx_t *ctx, const server_config_t *cfg) {
         if (!own || !own->type || (strcmp(own->type, "master") != 0 && strcmp(own->type, "slave") != 0)) continue;
         xfr_only_t only;
         const aml_t *const l = config_transfer_acl_for(cfg, own, v->name, &only);
-        if (only.transport != XFR_OVER_TLS || zext(own)->tsig_key || aml_lists_key(l) || xfr_only_listeners(cfg, &only).with_ca > 0 || !aml_admits_unsigned(l)) continue;
+        if (only.transport != XFR_OVER_TLS || config_transfer_zone_key(cfg, own, v->name) || aml_lists_key(l) || xfr_only_listeners(cfg, &only).with_ca > 0 || !aml_admits_unsigned(l)) continue;
         static const char k_text[] = "allow-transfer transport tls admits clients that show neither a TSIG nor a certificate (RFC 9103 section 7.5): name a key in the list, "
                                      "or give the tls statement of the listener a ca-file";
         syslog(LOG_ERR, "[Config] zone '%s' (view '%s'): %s", z->domain, v->name, k_text);
@@ -6877,6 +6878,8 @@ zone_ext_shared_t *db_settings_parse(const char *text, size_t len, char *err, si
         if (!sh) {
           db_set_err(err, errlen, "out of memory");
         } else {
+          const size_t wl = sizeof(KARIDNS_SETTINGS_WHOLE) - 1;
+          ox->rx_allow_transfer = len >= wl && memcmp(text + len - wl, KARIDNS_SETTINGS_WHOLE, wl) == 0;
           sh->ext = *ox;                            /* the pointers move to the shared object */
           free(ox);
           out->ext = NULL;
@@ -6913,8 +6916,9 @@ const char *db_settings_missing_key(const zone_ext_t *x, const server_config_t *
 bool db_settings_transfer_open(const zone_ext_t *x, const server_config_t *cfg) {
   if (!x || !cfg || x->allow_transfer_only.transport != XFR_OVER_TLS || x->tsig_keys_count > 0 || xfr_only_listeners(cfg, &x->allow_transfer_only).with_ca > 0) return false;
   for (int i = 0; i < x->allow_transfer_count; i++) {
-    const char *const e = x->allow_transfer[i];
-    if (e && e[0] != '!' && strcasecmp(e, "none") != 0) return true;
+    bool deny = true;
+    if (x->allow_transfer[i]) (void)acl_rule_split(x->allow_transfer[i], &deny);
+    if (!deny) return true;
   }
   return false;
 }
@@ -11245,13 +11249,14 @@ static bool key_in_list(char *const *keys, int n, const char *name) {
 static int rs_addrs(rs_t *r, char *const *list, int n, const server_config_t *ceiling) {
   int positive = 0;
   for (int i = 0; i < n; i++) {
-    const char *e = list[i] ? list[i] : "";
-    bool neg = e[0] == '!';
-    if (strcmp(e, "none") == 0 || strcmp(e, "!any") == 0) break;      /* nothing behind it counts.  Not written: the keys come behind the addresses, and there it would end the list */
-    if (!acl_entry_is_address(neg ? e + 1 : e)) return -1;
+    bool neg;
+    const char *const e = acl_rule_split(list[i] ? list[i] : "", &neg);
+    const bool any = strcmp(e, "any") == 0;
+    if (any && neg) break;      /* nothing behind it counts.  Not written: the keys come behind the addresses, and there it would end the list */
+    if (!acl_entry_is_address(e)) return -1;
     if (ceiling && !neg) {
       cidr_entry_t c;
-      if (strcmp(e, "any") == 0) {
+      if (any) {
         memset(&c, 0, sizeof(c));
         c.is_any = true;
       } else if (!cidr_entry_parse(&c, e)) {
@@ -11261,7 +11266,7 @@ static int rs_addrs(rs_t *r, char *const *list, int n, const server_config_t *ce
     }
     if (!neg) positive++;
     if (!r) continue;
-    rs_add(r, " ");
+    rs_add(r, neg ? " !" : " ");
     rs_add(r, e);
     rs_add(r, ";");
   }
@@ -11389,8 +11394,7 @@ static void rs_transfer_db(rs_t *r, const zone_ext_t *x, const server_config_t *
 
 /* allow-transfer and transfer-acl-match, so that the secondary decides as transfer_acl_decide() (dns_tsig_acl.c) does here for a client of the view.
  * Never a wider list: what cannot be said is `none`.  Nothing when the zone has neither a list of its own nor a tsig-key: the lists of options and
- * the view are this server's, and the secondary has its own.  The zone's tsig-key is a condition of the list in force, wherever that is written, but not of one
- * that came from a primary. */
+ * the view are this server's, and the secondary has its own.  The zone's tsig-key is a condition of the list in force where config_transfer_zone_key() says so. */
 static void rs_transfer(rs_t *r, const server_config_t *cfg, const zone_config_t *zcfg, const char *view_name) {
   const zone_ext_t *x = zext(zcfg);
   xfr_only_t only = x->allow_transfer_only;
@@ -11404,7 +11408,7 @@ static void rs_transfer(rs_t *r, const server_config_t *cfg, const zone_config_t
     rs_add(r, "allow-transfer { none; };\n");
     return;
   }
-  char *const zone_key = x->rx_allow_transfer ? NULL : x->tsig_key;
+  char *const zone_key = config_transfer_zone_key(cfg, zcfg, view_name);
   if (!l && !flat && !x->acl.transfer && !zone_key) return;
   if (!l && !flat) l = config_transfer_acl_for(cfg, zcfg, view_name, &only);
   char stmt[64];
@@ -11472,8 +11476,10 @@ size_t zone_settings_render_in_view(const server_config_t *cfg, const zone_confi
     snprintf(tmp, sizeof(tmp), "zone-udp-bufsize %u;\n", bs);
     rs_add(&r, tmp);
   }
+  if (transfer) rs_add(&r, KARIDNS_SETTINGS_WHOLE);
   if (r.ovf) {
-    snprintf(out, cap, "%s", transfer && cap > sizeof("allow-transfer { none; };\n") ? "allow-transfer { none; };\n" : "");
+    static const char nobody[] = "allow-transfer { none; };\n" KARIDNS_SETTINGS_WHOLE;
+    snprintf(out, cap, "%s", transfer && cap >= sizeof(nobody) ? nobody : "");
     return (size_t)-1;
   }
   return r.len;
@@ -11706,7 +11712,7 @@ zone_config_t *zone_config_with_received_in_view(const char *domain, const char 
       free_zone_config(c);
       return NULL;
     }
-    x->rx_allow_transfer = true;
+    x->rx_allow_transfer = rx->rx_allow_transfer;
     if (b->transfer_acl_match == ACL_MATCH_DEFAULT) x->transfer_acl_match = rx->transfer_acl_match;
   }
   if (rx && b->ecs_trusted_resolvers_count == 0 && rx->ecs_trusted_resolvers_count > 0) {

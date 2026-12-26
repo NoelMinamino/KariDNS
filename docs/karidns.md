@@ -1079,7 +1079,7 @@ BIND 9.20 (`lib/isccfg/check.c` `check_zoneconf()`, `bin/named/server.c` `config
 | `owner` (BIND) | The owner zone's statement, else the **owner view's**, else `options`'. The referencing view's own statements are not used. The in-view zone cannot have ACL statements. |
 | `view` | The in-view zone's own statement, else the owner zone's, else the **referencing view's**, else `options`'. The in-view zone may also contain `allow-query`, `allow-query-on`, `allow-transfer`, `allow-update` and `allow-notify`. |
 
-Requests through the owner view are not affected (owner zone, owner view, `options`). `transfer-acl-match`, `update-acl-match` and `update-policy` are the owner zone's in both modes. Transfers, NOTIFY targets and sources (`also-notify`, `notify`, `notify-source`), `ixfr-history` and the other transfer options are those of the owner zone and the owner view: the zone is one object.
+Requests through the owner view are not affected (owner zone, owner view, `options`). `transfer-acl-match`, `update-acl-match` and `update-policy` are the owner zone's in both modes; with a list of the in-view zone that has a negated key (`!key "k"`) the two `*-acl-match` do not count, and the list is evaluated in its order. **An `allow-transfer` that the in-view zone writes decides alone**: the `tsig-key` of the owner zone is then neither one more way in nor a condition beside the addresses, whether the zone is a primary, a secondary or one of the database. To ask for the key as well, write it in the list: `allow-transfer { !{ !192.0.2.0/24; any; }; key "k"; };`. Transfers, NOTIFY targets and sources (`also-notify`, `notify`, `notify-source`), `ixfr-history` and the other transfer options are those of the owner zone and the owner view: the zone is one object.
 
 **Zones of the database and members of a catalog.** `zone "x.test" { in-view "v1"; };` where x.test is a zone of the database of v1 (or a member of a catalog zone of v1) shares that zone with the view. The sharing view does not copy the zone: its directory has only the name, written in the configuration, and a lookup that does not find a name in the view's own directory goes on in the directory of v1 (RFC 1034 4.3.2: the zone that holds the name, the longest match over both). So a zone that comes into the database of v1, or leaves it, changes nothing in the sharing view: only the names written are shared (there is no "every database zone of v1", which BIND does not have either), a name that is no zone of v1 at the moment is not a zone of the sharing view (a query below it is answered by the zone above it, or REFUSED), and the zone is served again when it returns. A zone of the database of v1 that is out of memory is asked for in the name of v1: the query waits for it (UDP and TCP) and the zone is read once for both views; an AXFR / IXFR waits for it in the transfer thread, a NOTIFY or an UPDATE is handled as in v1. The glue of the NS targets in another zone comes from the **view the query came through**, and the ACLs follow `in-view-settings` as for any shared zone (the settings of a database zone -- `ALLOW-AXFR-FROM`, `acl-ceiling` -- are the zone's own). A database zone of the sharing view's own source with the name of a stub is hidden by it (D-PRIO, as by a `zone { }` block). `karictl zonestatus` and `reload` for such a zone take the name of the owner view.
 
@@ -1851,15 +1851,16 @@ with the value the primary applies (the zone's own, else `options`'):
 
 **A secondary never lets a client transfer the zone that its primary refuses**, as long as it uses the received list:
 
-- The zone's `tsig-key` is a condition of the list and is sent with it (its name). A list of the view or of `options` alone is not sent (the
+- The zone's `tsig-key` is a condition of the list and is sent with it (its name), except beside a list that an in-view zone writes (below). A list of the view or of `options` alone is not sent (the
   secondary has its own); it is sent when the zone has a `tsig-key`, which counts together with that list. A zone's empty list (`allow-transfer { };`), and a
   database zone without one, are sent as `none`.
 - The received list decides alone, as at the primary. The secondary's own `tsig-key` is the key it fetches the zone with (and signs NOTIFY with); it is a condition
-  only of a list that is written at the secondary.
+  only of a list that is written at the secondary, and of one that came from KariDNS 0.7 or before, which did not send every condition of the primary. (Since 0.8 a text
+  with an `allow-transfer` ends in the comment `# allow-transfer is complete`.)
 - A list that lets a client in by an address **or** by a key goes with `transfer-acl-match any;`; one with a negated address among them is sent without it, and the
   secondary then asks for both.
 - For a zone that is shared with a view and has an `allow-transfer` of its own there (`in-view-settings view`), the list of the view that the transfer
-  came through is sent.
+  came through is sent, without the zone's `tsig-key`.
 - `port` and `transport` go with the list that decides. A secondary of 0.7.x does not know `port` and `transport`: it drops the whole text of a zone that has them (with a warning) and keeps its own settings.
 - What the text cannot say is sent as `allow-transfer { none; };`: a list with a negated key (`!key "k"`), for example. Then write an `allow-transfer` in the
   secondary's own `zone {}`; it wins.
