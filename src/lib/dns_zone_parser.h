@@ -111,6 +111,7 @@ typedef struct zone_glue_s {
   uint64_t *ids;         /* per target: id of the zone it resolved to in the view (0 = none / the zone itself) */
   const char **targets;  /* per target: name of an NS / MX / SRV target (first MAX_PRELINK_TARGETS distinct, in file order) */
   size_t bytes;          /* the size of the block (zone_version_t.bytes counts it) */
+  bool cut;              /* the list is full (MAX_PRELINK_TARGETS): the zone may have targets that are not in it */
 } zone_glue_t;
 
 /* RFC 5155 §3.1.7: one NSEC3 RR of a chain, keyed by the hashed owner name (the owner's first label, base32hex;
