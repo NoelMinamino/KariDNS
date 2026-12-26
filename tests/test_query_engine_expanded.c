@@ -7698,18 +7698,24 @@ static void test_wildcard_past_hidden_ancestor(void) {
              "*.w IN A 192.0.2.2\n*.w IN TXT \"wild\"\n"
              "$ECS-SUBNET eu\na.w IN A 192.0.2.3\nc.d.w IN A 192.0.2.5\n$ECS-SUBNET \"\"\n"
              "$LOCATION home\nb.w IN A 192.0.2.4\n$LOCATION \"\"\n");
-    static const struct { const char *name; const char *client, *ecs; int nt; uint16_t types[3]; int rcode, an; } c[] = {
-        { "x.a.w.z.test.", "192.0.2.9", "192.0.2.9", 1, { 1 }, 0, 1 },                 /* a.w is hidden: *.w */
-        { "x.a.w.z.test.", "192.0.2.9", "192.0.2.9", 2, { 1, 16 }, 0, 2 },             /* (the extra type the same way) */
-        { "x.a.w.z.test.", "192.0.2.9", "192.0.2.9", 3, { 1, 15, 16 }, 0, 2 },         /* (no MX at *.w: w exists, the walk ends) */
-        { "y.x.a.w.z.test.", "192.0.2.9", "192.0.2.9", 2, { 16, 1 }, 0, 2 },
-        { "x.a.w.z.test.", "192.0.2.9", "198.51.100.7", 2, { 1, 16 }, 3, 0 },          /* a.w exists for this one: NXDOMAIN */
-        { "x.b.w.z.test.", "192.0.2.9", "192.0.2.9", 2, { 1, 16 }, 0, 2 },             /* the same with the location */
-        { "x.b.w.z.test.", "203.0.113.7", "192.0.2.9", 2, { 1, 16 }, 3, 0 },
-        { "x.b.w.z.test.", "203.0.113.7", "192.0.2.9", 1, { 1 }, 3, 0 },
-        { "x.c.d.w.z.test.", "192.0.2.9", "192.0.2.9", 2, { 1, 16 }, 0, 2 },           /* c.d.w is hidden, and so d.w is not there either (0.8; an empty non-terminal for everybody before) */
-        { "x.d.w.z.test.", "192.0.2.9", "192.0.2.9", 1, { 1 }, 0, 1 },
-        { "x.d.w.z.test.", "192.0.2.9", "198.51.100.7", 1, { 1 }, 3, 0 },              /* for this one it is */
+    static const struct { const char *name; const char *client, *ecs; int nt; uint16_t types[3]; int rcode, an, scope; } c[] = {
+        { "x.a.w.z.test.", "192.0.2.9", "192.0.2.9", 1, { 1 }, 0, 1, 6 },                 /* a.w is hidden: *.w */
+        { "x.a.w.z.test.", "192.0.2.9", "192.0.2.9", 2, { 1, 16 }, 0, 2, 6 },             /* (the extra type the same way) */
+        { "x.a.w.z.test.", "192.0.2.9", "192.0.2.9", 3, { 1, 15, 16 }, 0, 2, 6 },         /* (no MX at *.w: w exists, the walk ends) */
+        { "y.x.a.w.z.test.", "192.0.2.9", "192.0.2.9", 2, { 16, 1 }, 0, 2, 6 },
+        { "x.a.w.z.test.", "192.0.2.9", "198.51.100.7", 2, { 1, 16 }, 3, 0, 0 },          /* a.w exists for this one: NXDOMAIN */
+        { "x.b.w.z.test.", "192.0.2.9", "192.0.2.9", 2, { 1, 16 }, 0, 2, 0 },             /* the same with the location */
+        { "x.b.w.z.test.", "203.0.113.7", "192.0.2.9", 2, { 1, 16 }, 3, 0, 0 },
+        { "x.b.w.z.test.", "203.0.113.7", "192.0.2.9", 1, { 1 }, 3, 0, 0 },
+        { "x.c.d.w.z.test.", "192.0.2.9", "192.0.2.9", 2, { 1, 16 }, 0, 2, 6 },           /* c.d.w is hidden, and so d.w is not there either (0.8; an empty non-terminal for everybody before) */
+        { "x.d.w.z.test.", "192.0.2.9", "192.0.2.9", 1, { 1 }, 0, 1, 6 },
+        { "x.d.w.z.test.", "192.0.2.9", "198.51.100.7", 1, { 1 }, 3, 0, 0 },              /* for this one it is */
+        /* the SCOPE (RFC 7871 §7.2.1): whether the wildcard answers depends on the subnet, whatever type the hidden record has; 198.51.100.0/24 and 192.0.2.9 differ in the sixth bit */
+        { "a.w.z.test.", "192.0.2.9", "192.0.2.9", 1, { 16 }, 0, 1, 6 },
+        { "d.w.z.test.", "192.0.2.9", "192.0.2.9", 1, { 1 }, 0, 1, 6 },
+        { "a.w.z.test.", "192.0.2.9", "198.51.100.7", 1, { 16 }, 0, 0, 0 },            /* (NODATA) */
+        { "x.b.w.z.test.", "192.0.2.9", "198.51.100.7", 1, { 1 }, 0, 1, 0 },           /* a location is not the subnet's */
+        { "q.w.z.test.", "192.0.2.9", "192.0.2.9", 1, { 1 }, 0, 1, 0 },                /* nothing hidden on the way */
     };
     for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
         static compress_ctx_t comp;
@@ -7725,6 +7731,8 @@ static void test_wildcard_past_hidden_ancestor(void) {
                      c[i].client, NULL, true, ecs, 1, 32, &scope);
         if ((res[3] & 15) != c[i].rcode || an != c[i].an) printf("  case %zu (%s): RCODE %d, %u answers\n", i, c[i].name, res[3] & 15, an);
         assert((res[3] & 15) == c[i].rcode && an == c[i].an);
+        if (scope != c[i].scope) printf("  case %zu (%s): SCOPE %u\n", i, c[i].name, scope);
+        assert(scope == c[i].scope);
         size_t p = DNS_HEADER_SIZE, next;
         for (int k = 0; k < an; k++) {                          /* the records of *.w with the name of the question */
             char name[DNS_NAME_TEXT_SIZE];
@@ -7735,6 +7743,27 @@ static void test_wildcard_past_hidden_ancestor(void) {
         }
         if (c[i].nt > 1 && c[i].rcode == 0) assert(included == (c[i].nt == 3 ? 6u : 2u));
     }
+    zone_arena_destroy(&g_gr.arena);
+}
+
+/* A zone whose SOA has a subnet tag is served to some subnets only: every answer from it depends on the subnet */
+static void test_scope_of_a_zone_for_some_subnets(void) {
+    printf("[TEST] Query Engine: the ECS SCOPE of a zone whose SOA is for some subnets...\n");
+    gr_setup("z.test.",
+             "$TTL 300\n$ECS-SUBNET-TAG eu 198.51.100.0/24\n$ECS-SUBNET eu\n@ IN SOA ns1 h 1 3600 600 86400 60\n$ECS-SUBNET \"\"\n@ IN NS ns1\nns1 IN A 192.0.2.1\nwww IN A 192.0.2.2\n");
+    static compress_ctx_t comp;
+    compress_ctx_init(&comp);
+    compress_ctx_init_packet(&comp);
+    zone_db_entry_t *ep = &g_gr.entry;
+    zone_version_t *cz = &g_gr.arena.ver;
+    uint8_t res[1024] = { 0 }, scope = 0;
+    static const uint8_t ecs[16] = { 198, 51, 100, 7 };
+    uint16_t off = DNS_HEADER_SIZE, an = 0, ns = 0, ar = 0;
+    const uint16_t type = 1;
+    assert(g_gr.arena.image->flags & ZONE_IMAGE_F_SOA_ATTR);
+    resolve_name("www.z.test.", 1, &type, 1, &ep, &cz, res, sizeof(res), &off, &comp, &an, &ns, &ar, true, false, 0, false, NULL, NULL, "192.0.2.9", NULL, true, ecs, 1, 32, &scope);
+    printf("  SCOPE %u\n", scope);
+    assert(an == 1 && scope == 24);
     zone_arena_destroy(&g_gr.arena);
 }
 
@@ -13940,6 +13969,7 @@ int main(void) {
     test_name_exists_up_random();
     test_deep_name_cost();
     test_wildcard_past_hidden_ancestor();
+    test_scope_of_a_zone_for_some_subnets();
     test_hidden_signature_and_bound();
     test_mqtype_rollback_names();
     test_query_engine_feature_case_186();
