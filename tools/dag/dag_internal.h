@@ -454,6 +454,7 @@ typedef struct query_spec_s {
     int port;                   /* of -p (port_set), else the default of the transport: dag_resolve_transport() */
     bool port_set;
     bool tcp_mode, tcp_mode_set;   /* dig's lookup->tcp_mode: a stream, not UDP.  set: +[no]tcp was given, and the +[no]tls* and +https options leave it alone */
+    bool tcp_by_type;           /* tcp_mode is on for a type (ANY, IXFR=N) alone: a later name of a batch line has neither */
     const char *batch_file;
     bool use_tcp;
     bool force_udp;

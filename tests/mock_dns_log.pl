@@ -2,8 +2,8 @@
 # mock_dns_log.pl PORT1 PORT2 BINDPORT - a server that says what reaches it (tests/run_dag_run_options_test.sh): UDP on 127.0.0.1 and ::1 (where there is
 # one) at both ports, TCP on 127.0.0.1 at PORT1 (one query a connection).  "ready" on stdout when it listens, then a line a query: NAME:p1|p2:tTYPE, with
 # :cCLASS when it is not IN, :v6 over IPv6, :src when it comes from BINDPORT, :key=NAME when it is signed (TSIG) and :tcp over TCP.  Every query gets an
-# empty NOERROR answer (NXDOMAIN for a name that starts with "nx"), but a name that starts with "mute4" none over IPv4.
-# "ready 6" says that it listens on ::1 too.
+# empty NOERROR answer (NXDOMAIN for a name that starts with "nx"), but a name that starts with "mute4" none over IPv4.  A TCP connection that opens
+# with a TLS handshake (+tls, +https) is the line "tls" and is closed.  "ready 6" says that it listens on ::1 too.
 use strict;
 use warnings;
 use Socket qw(PF_INET PF_INET6 AF_INET6 SOCK_DGRAM SOCK_STREAM SOL_SOCKET SO_REUSEADDR sockaddr_in sockaddr_in6 unpack_sockaddr_in unpack_sockaddr_in6 inet_aton inet_pton);
@@ -64,8 +64,11 @@ while (1) {
         vec($readable, fileno($c), 1) = 1;
         while (length $data < 2 || length $data < 2 + unpack('n', $data)) {
             last unless select(my $ready = $readable, undef, undef, 5) > 0 && sysread($c, $data, 4096, length $data);
+            last if ord($data) == 0x16;    # a TLS record: no query to read
         }
-        if (length $data >= 14) {
+        if (length $data && ord($data) == 0x16) {
+            print "tls\n";
+        } elsif (length $data >= 14) {
             my ($line, undef, $answer) = query(substr($data, 2), $p1, 4, (unpack_sockaddr_in($from))[0]);
             print "$line:tcp\n";
             syswrite($c, pack('n', length $answer) . $answer);

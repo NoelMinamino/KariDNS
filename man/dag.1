@@ -1588,18 +1588,19 @@ queries \fB. NS\fR, the default query). A line may hold several queries, split
 as on the command line. Every line starts from all the options given on the
 command line (transport, display, EDNS, TSIG, \fB@server\fR, ...) and the
 options on the line override them (\fB\-p\fR, \fB\-4\fR, \fB\-6\fR, \fB\-b\fR,
-\fB\-y\fR, \fB\-k\fR: see above; a type or class before the first name of a line
-is that name's only), except \fB+[no]tcp\fR and \fB+[no]vc\fR, which \fBdig\fR
-9.20 ignores on batch lines (the transport is the one given on the command
-line); the lines run in one process, so \fB+keepopen\fR keeps the TCP/TLS/HTTPS
-connection open across lines. A line with an invalid option is not sent, and the
-next lines are (\fBdig\fR ends there, and so does \fBdag\fR when it is the first
-line and the command line has a query). A value that is no number ends the run
-at its line, as in \fBdig\fR. The first query prints the full banner, later
-lines only the \fB; <<>> dag <<>> ...\fR line. The exit status of several
-queries (of a batch file, and of a command line) is as in \fBdig\fR: 9 when the
-last one could not reach a server or its answer was cut, 0 when it did, whatever
-came before; any other failure (1, 10) stays.
+\fB\-y\fR, \fB\-k\fR: see above; a type or class before the first name of a
+line, with the TCP that \fBANY\fR / \fBIXFR=N\fR ask for, is that name's only),
+except \fB+[no]tcp\fR and \fB+[no]vc\fR, which \fBdig\fR 9.20 ignores on batch
+lines (the transport is the one given on the command line); the lines run in one
+process, so \fB+keepopen\fR keeps the TCP/TLS/HTTPS connection open across
+lines. A line with an invalid option is not sent, and the next lines are
+(\fBdig\fR ends there, and so does \fBdag\fR when it is the first line and the
+command line has a query). A value that is no number ends the run at its line,
+as in \fBdig\fR. The first query prints the full banner, later lines only the
+\fB; <<>> dag <<>> ...\fR line. The exit status of several queries (of a batch
+file, and of a command line) is as in \fBdig\fR: 9 when the last one could not
+reach a server or its answer was cut, 0 when it did, whatever came before; any
+other failure (1, 10) stays.
 .PP
 .RS 2
 .nf

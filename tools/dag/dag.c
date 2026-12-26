@@ -5343,18 +5343,19 @@ static bool apply_plus_bool_opt(const char *arg, query_spec_t *spec) {
  *   tls_ca_set   every +tls-* option asks for a verified certificate, and that alone is DNS over TLS, unless +https is given
  * Without a stream it is UDP; else TLS (also before +https, when +tls is given), HTTPS or plain HTTP, TCP. */
 static void tls_opt(query_spec_t *spec, bool on, bool verify) {
-    if (!spec->tcp_mode_set) spec->tcp_mode = on;
+    if (!spec->tcp_mode_set) spec->tcp_mode = on, spec->tcp_by_type = false;
     if (verify) spec->qo.tls_ca_set = true;
 }
 
 static void https_opt(query_spec_t *spec) {
-    if (!spec->tcp_mode_set) spec->tcp_mode = true;
+    if (!spec->tcp_mode_set) spec->tcp_mode = true, spec->tcp_by_type = false;
     spec->qo.https_mode = true;
 }
 
 static void tcp_opt(query_spec_t *spec, bool on) {
     spec->tcp_mode = on;
     spec->tcp_mode_set = true;
+    spec->tcp_by_type = false;
 }
 
 static void set_str(char **s, const char *v) {
@@ -5388,7 +5389,7 @@ static void dag_take_type(query_spec_t *spec, const char *type) {
     spec->qtype_s = type;
     spec->qtype_given = true;
     uint16_t t = 0;   /* dig: ixfr=N and any ask for a stream where they are read, whatever type comes after (+notcp leaves it) */
-    if (resolve_qtype(type, &t) && (t == 251 || t == 255) && !spec->tcp_mode_set) spec->tcp_mode = true;
+    if (resolve_qtype(type, &t) && (t == 251 || t == 255) && !spec->tcp_mode_set && !spec->tcp_mode) spec->tcp_mode = spec->tcp_by_type = true;
     xfr_type_given(spec);
 }
 
@@ -6712,7 +6713,7 @@ typedef struct {
 static int read_cmdline_queries(void *ctx, const query_spec_t *base) {
     cmdline_queries_t *c = ctx;
     c->parsed = calloc((size_t)c->query_count, sizeof(*c->parsed));
-    if (!c->parsed) return -1;
+    if (!c->parsed) { fprintf(stderr, "dag: out of memory\n"); return -1; }
     bool closed = base->type_class_closed;
     for (int q = 0; q < c->query_count; q++) {
         dag_parsed_query_t *p = &c->parsed[q];
@@ -6877,7 +6878,7 @@ int main(int argc, char **argv) {
     // クエリタプルの境界検出 (Token Slicing)
     int global_end = 1;
     arg_slice_t *queries = calloc((size_t)argc + 1, sizeof(*queries));   /* (as many as there are words: dig has no limit) */
-    if (!queries) { free_query_opts(&global_spec.qo); return 1; }
+    if (!queries) { fprintf(stderr, "dag: out of memory\n"); free_query_opts(&global_spec.qo); return 1; }
     int query_count = split_query_tuples(argc, argv, queries, &global_end);
 
     // グローバル引数区間のパース

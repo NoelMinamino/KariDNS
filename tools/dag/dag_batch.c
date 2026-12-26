@@ -71,7 +71,7 @@ static int parse_batch_line(const query_spec_t *spec, batch_line_t *l, bool firs
     int rc = parse_arg_slice(1, global_end, argc, argv, &line_spec) < 0 ? LINE_BAD : LINE_READ;
     if (rc == LINE_READ && !nothing) {
         l->queries = calloc((size_t)query_count, sizeof(*l->queries));
-        if (!l->queries) rc = LINE_BAD;
+        if (!l->queries) { fprintf(stderr, "dag: out of memory\n"); rc = LINE_BAD; }
     }
     bool closed = line_spec.type_class_closed;
     for (int q = 0; rc == LINE_READ && !nothing && q < query_count; q++) {
@@ -82,11 +82,13 @@ static int parse_batch_line(const query_spec_t *spec, batch_line_t *l, bool firs
         l->count = q + 1;
         if (q > 0) {
             p->spec.qo.cmd_banner_style = CMD_BANNER_NONE;
-            /* a type or class before the line's first name is that name's only (dig: on a batch line it does not go into the default lookup) */
+            /* a type or class before the line's first name, and the TCP that type asks for, are that name's only (dig: on a batch line they do not go into the
+             * default lookup) */
             p->spec.qtype_s = spec->qtype_s;
             p->spec.qtype_given = spec->qtype_given;
             p->spec.qo.qclass = spec->qo.qclass;
             p->spec.qclass_given = spec->qclass_given;
+            if (line_spec.tcp_by_type) p->spec.tcp_mode = spec->tcp_mode, p->spec.tcp_by_type = spec->tcp_by_type;
         }
         if (queries[q].start == queries[q].end) p->spec.qtype_s = NULL;   /* no name: ". NS", as in dig */
         else if (parse_arg_slice(queries[q].start, queries[q].end, argc, argv, &p->spec) < 0) rc = LINE_BAD;

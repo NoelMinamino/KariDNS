@@ -689,7 +689,7 @@ In this mode:
 `; note` line queries `;.` and `note.`, a later empty line queries `. NS`, the default query). A line may hold
 several queries, split as on the command line. Every line starts from all the
 options given on the command line (transport, display, EDNS, TSIG, `@server`, ...) and the options on the
-line override them (`-p`, `-4`, `-6`, `-b`, `-y`, `-k`: see above; a type or class before the first name of a line
+line override them (`-p`, `-4`, `-6`, `-b`, `-y`, `-k`: see above; a type or class before the first name of a line, with the TCP that `ANY` / `IXFR=N` ask for,
 is that name's only), except `+[no]tcp` and `+[no]vc`, which `dig` 9.20 ignores on batch lines (the transport is the
 one given on the command line); the lines run in one process, so `+keepopen` keeps the TCP/TLS/HTTPS connection open across
 lines. A line with an invalid option is not sent, and the next lines are (`dig` ends there, and so does `dag` when it is the first line and the command line has a query). A value that is no number ends the run at its line, as in `dig`. The first query prints the full banner, later lines only the `; <<>> dag <<>> ...` line.

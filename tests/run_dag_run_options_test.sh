@@ -141,6 +141,16 @@ cases() {
     one "$w" "-t any without a name" 0 ".:p1:t2:tcp" "" -p "$P1" -t any
     one "$w" "ANY of one name only" 0 "a.test:p1:t255:tcp b.test:p1:t1" "" -p "$P1" a.test ANY b.test
     one "$w" "ANY +notcp" 0 ".:p1:t2" "" -p "$P1" ANY +notcp
+    # on the command line that TCP, and +tcp, hold for every name; on a batch line a type before the first name is that name's only, with its TCP
+    one "$w" "ANY before two names" 0 "a.test:p1:t255:tcp b.test:p1:t255:tcp" "" -p "$P1" ANY a.test b.test
+    one "$w" "+tcp before two names" 0 "a.test:p1:t1:tcp b.test:p1:t1:tcp" "" -p "$P1" +tcp a.test b.test
+    one "$w" "+notcp, then ANY before two names" 0 "a.test:p1:t255 b.test:p1:t255" "" -p "$P1" +notcp ANY a.test b.test
+    for o in "ANY" "-t ANY" "+notls ANY" "+notcp ANY" "ANY +tcp"; do
+        one "$w" "batch: $o before two names" 0 "a.test:p1:t255:tcp b.test:p1:t1" "$o a.test b.test" -p "$P1" -f FILE
+    done
+    one "$w" "batch: IXFR=5 before two names" 0 "a.test:p1:t251:tcp b.test:p1:t1" "IXFR=5 a.test b.test" -p "$P1" -f FILE
+    one "$w" "batch: +tcp before two names does nothing" 0 "a.test:p1:t1 b.test:p1:t1" "+tcp a.test b.test" -p "$P1" -f FILE
+    one "$w" "a global ANY and -f: every name over TCP" 0 "a.test:p1:t15:tcp b.test:p1:t255:tcp" "MX a.test b.test" -p "$P1" ANY -f FILE
     # no limit of names on a command line
     many=""; asked=""; i=1
     while [ "$i" -le 70 ]; do many="$many n$i.test"; asked="$asked n$i.test:p1:t1"; i=$((i + 1)); done
@@ -226,10 +236,22 @@ if [ -n "$V6" ]; then
     done
     SERVER=@127.0.0.1
 fi
+# +tls and +https before the first name of a batch line stay for the later names, ANY or not (dig: the first name alone, below)
+for o in +tls +https; do
+    one dag "$o before two names" 9 "tls tls" "" -p "$P1" $o a.test b.test
+    for line in "$o" "$o ANY" "ANY $o"; do
+        one dag "batch: $line before two names" 9 "tls tls" "$line a.test b.test" -p "$P1" -f FILE
+    done
+done
 
 # ---------------------------------------------------------------- 2. dig
 if "$DIG" -v 2>&1 | grep -q '^DiG 9\.20'; then
     cases dig
+    one dig "+tls before two names" 0 "tls tls" "" -p "$P1" +tls a.test b.test
+    one dig "+https before two names" 9 "tls tls" "" -p "$P1" +https a.test b.test
+    for o in +tls +https; do
+        one dig "batch: $o before two names: the first only" 0 "tls b.test:p1:t1" "$o ANY a.test b.test" -p "$P1" -f FILE
+    done
 else
     echo "SKIP: no dig 9.20: not compared"
 fi
