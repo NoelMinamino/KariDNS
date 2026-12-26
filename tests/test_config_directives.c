@@ -5199,6 +5199,25 @@ static void test_bind_option_values_limits(void) {
     l.max_zone_ttl = 3600;
     CHECK(zone_arena_check_limits(&arena, &l, e, sizeof(e)) == -1 && strstr(e, "long.lim.test.") && strstr(e, "TTL 7200") && strstr(e, "max-zone-ttl 3600"));
     zone_arena_destroy(&arena);
+    /* max-records counts an RR that the zone holds more than once once (BIND: the RRs of the database), with or without an index; max-records-per-type each time */
+    static char repeated[] =
+        "$ORIGIN lim.test.\n$TTL 3600\n@ IN SOA ns1 admin 1 3600 1800 604800 86400\n@ IN NS ns1\n@ IN NS NS1\nns1 IN A 192.0.2.1\n"
+        "www IN A 192.0.2.10\nwww 300 IN A 192.0.2.10\nWWW IN A 192.0.2.10\nwww IN TXT \"x\"\nwww IN TXT \"X\"\n";
+    for (int index = 0; index < 2; index++) {
+        zone_arena_init(&arena);
+        char *copy = arena_strdup(&arena, repeated);                                 /* 9 records, 6 RRs: SOA NS A A TXT TXT */
+        CHECK(copy && parse_zone_fast(copy, strlen(copy), &arena, &pc) >= 0 && arena.count == 9);
+        if (index) CHECK(build_zone_index(&arena, true) == 0);
+        memset(&l, 0, sizeof(l));
+        l.max_records = 6;
+        CHECK(zone_arena_check_limits(&arena, &l, e, sizeof(e)) == 0);
+        l.max_records = 5;
+        CHECK(zone_arena_check_limits(&arena, &l, e, sizeof(e)) == -1 && strstr(e, "6 records") && strstr(e, "max-records 5"));
+        l.max_records = 0;
+        l.max_per_type = 2;
+        CHECK(!index || (zone_arena_check_limits(&arena, &l, e, sizeof(e)) == -1 && strstr(e, "3 records of type 1")));
+        zone_arena_destroy(&arena);
+    }
     /* an arena without an index (no hash table): the per-name limits cannot be checked and are skipped; the counts still are */
     zone_arena_t bare;
     memset(&bare, 0, sizeof(bare));

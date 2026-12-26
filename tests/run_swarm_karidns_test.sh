@@ -3,7 +3,7 @@
 # clients sent (amplification, queries per lookup).  Loopback, a few hundred lookups a second, one source address.
 #   1. reload and reconfig while lookups run; a stop and start with the port closed (ICMP port unreachable) and with the port silent
 #   2. a primary and a secondary (AXFR): the primary is stopped and comes back
-#   3. rate-limit with slip: the clients get their answer over TCP (docs/karidns.md: a server cookie does not exempt a client)
+#   3. rate-limit with slip: clients without cookies get their answer over TCP; clients with cookies are not limited (docs/karidns.md "rate-limit", as BIND)
 #   4. answers above the EDNS size: TC, then TCP; --bufsize and --no-edns
 # The expected values are from the manuals and from reasoning (in the comments).  That a scenario happened at all is checked with the server's counters (karictl
 # stats) and with what the clients saw.  Bounded waits; the only fixed sleeps are the outages, which are what is tested.  Server names are example.test.
@@ -302,8 +302,8 @@ stop "$PID_B" "$W/b.conf"; PID_B=""
 
 # ---------------------------------------------------------------- 3. rate-limit
 # responses-per-second 20 and one source address: 20 answers and 20 more each second go over UDP, the rest are limited.  300 lookups in 3 s: at least 100
-# are limited, however the host stalls.  A limited answer is truncated (TC=1, slip) or dropped.  A valid server cookie does not exempt a client (docs/karidns.md
-# "rate-limit": a difference from BIND), so with and without cookies the client gets there over TCP.
+# are limited, however the host stalls.  A limited answer is truncated (TC=1, slip) or dropped.  That is without cookies.  A client with a valid server cookie is
+# not limited (docs/karidns.md "rate-limit", as BIND): each of the 20 clients has one after its first answer, and the 20 first queries are within the 20 a second.
 limited() { conf_a "rate-limit { responses-per-second 20; slip $1; };"; out=$(ctl a reconfig 2>&1); [ "$out" = "OK" ] || die "reconfig: $out"; }
 counters() {
     DROP=$(counter a 'karidns_rrl_responses_total{action="dropped"}'); SLIP=$(counter a 'karidns_rrl_responses_total{action="slipped"}')
@@ -326,27 +326,32 @@ exact() {
 }
 # slip 1: every limited answer is TC=1, so no lookup fails and each one costs exactly one query more.  -t 5: no retry.
 limited 1
-for how in "www.example.test --cookies" "www2.example.test --no-cookie"; do
-    name=${how%% *} opt=${how#* }
-    [ "$opt" = --cookies ] && opt=""
-    # shellcheck disable=SC2086
-    exact -s "127.0.0.1:$P1" -n "$name" -c 20 -Q 100 -N 300 -t 5 --seed 5 $opt
+exact -s "127.0.0.1:$P1" -n www2.example.test -c 20 -Q 100 -N 300 -t 5 --seed 5 --no-cookie
+delta
+w="slip 1 --no-cookie"
+want "$w" lookups=300 ok=300 failed=0 udp=$((300 + LOST)) retries="$LOST" stray=0 badcookies=0
+check "$w: the server limited" "$DSLIP" -ge 100
+check "$w: and dropped nothing" "$DDROP" -eq 0
+# (a slipped answer may be one of the lost)
+check "$w: every TC=1 is a slipped answer" $((DSLIP - $(j truncated))) -ge 0
+check "$w: every slipped answer came as TC=1" $((DSLIP - $(j truncated))) -le "$LOST"
+check "$w: and was asked again over TCP" "$(j tcp)" -eq "$(j truncated)"
+check "$w: which the server counted" "$DTCP" -eq "$(j tcp)"
+echo "ok: rate-limit, $w: $(result), $DSLIP slipped, $DTCP over TCP"
+# with cookies the same lookups cost one query each, whatever slip is
+for slip in 1 2; do
+    limited $slip
+    exact -s "127.0.0.1:$P1" -n "www.example.test" -c 20 -Q 100 -N 300 -t 5 --seed 5
     delta
-    w="slip 1${opt:+ $opt}"
-    want "$w" lookups=300 ok=300 failed=0 udp=$((300 + LOST)) retries="$LOST" stray=0 badcookies=0
-    check "$w: the server limited" "$DSLIP" -ge 100
-    check "$w: and dropped nothing" "$DDROP" -eq 0
-    # (a slipped answer may be one of the lost)
-    check "$w: every TC=1 is a slipped answer" $((DSLIP - $(j truncated))) -ge 0
-    check "$w: every slipped answer came as TC=1" $((DSLIP - $(j truncated))) -le "$LOST"
-    check "$w: and was asked again over TCP" "$(j tcp)" -eq "$(j truncated)"
-    check "$w: which the server counted" "$DTCP" -eq "$(j tcp)"
+    w="slip $slip, cookies"
+    want "$w" lookups=300 ok=300 failed=0 udp=$((300 + LOST)) tcp=0 truncated=0 retries="$LOST" stray=0 badcookies=0
+    check "$w: nothing was slipped or dropped" $((DSLIP + DDROP)) -eq 0
     echo "ok: rate-limit, $w: $(result), $DSLIP slipped, $DTCP over TCP"
 done
 # slip 2 (the default): every second limited answer is dropped.  A lookup whose three tries all meet a dropped one fails: about one limited lookup in eight.
 limited 2
 base
-run -s "127.0.0.1:$P1" -n www3.example.test -c 20 -Q 100 -N 300 -t 1 --backoff 1 --seed 6
+run -s "127.0.0.1:$P1" -n www3.example.test -c 20 -Q 100 -N 300 -t 1 --backoff 1 --seed 6 --no-cookie
 delta
 check "slip 2: the server dropped" "$DDROP" -ge 50
 check "slip 2: and slipped as often" $((DDROP - DSLIP)) -ge -2

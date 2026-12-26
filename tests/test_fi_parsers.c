@@ -147,10 +147,31 @@ static void test_fi_arena_pool_failure(void) {
     zone_arena_destroy(&a);
 }
 
+/* max-records without the memory to count the RRs: refused, and the reason is not the limit */
+static void test_fi_limit_count(void) {
+    zone_arena_t a;
+    zone_arena_init(&a);
+    parse_error_t err = {0};
+    parse_context_t ctx = { .base_dir = ".", .default_origin = "x.test.", .is_standalone_mode = true, .err_out = &err };
+    char *text = arena_strdup(&a, "$ORIGIN x.test.\n$TTL 60\n@ SOA ns h 1 2 3 4 5\n@ NS ns\n@ NS ns\n");
+    assert(text && parse_zone_fast(text, strlen(text), &a, &ctx) >= 0 && a.count == 3);
+    const zone_limits_t lim = { .max_records = 2 };
+    char why[320] = "";
+    fi_reset();
+    fi_arm_nth(FI_ALLOC, 1);
+    assert(zone_arena_check_limits(&a, &lim, why, sizeof(why)) == -1);
+    assert(fi_fired_kind(FI_ALLOC) && strstr(why, "out of memory") && !strstr(why, "more than"));
+    fi_reset();
+    assert(zone_arena_check_limits(&a, &lim, why, sizeof(why)) == 0);
+    zone_arena_destroy(&a);
+}
+
 int main(void) {
     printf("[*] Running test_fi_parsers...\n");
     printf("  -> test_fi_arena_pool_failure\n");
     test_fi_arena_pool_failure();
+    printf("  -> test_fi_limit_count\n");
+    test_fi_limit_count();
     printf("  -> test_fi_zone_parser\n");
     test_fi_zone_parser();
     printf("  -> test_fi_conf_parser\n");

@@ -654,7 +654,8 @@ restricted (or accompanied by another SOA) in a zone that holds DNSSEC records
 hold for every client), and a SOA restricted to a tinydns location the zone does
 not define, or whose countdown time stamp is over, is seen by nobody
 (warning). Several SOA records that every client sees are an error as
-before. See karidns(8) "Several SOA records".
+before. The same SOA record twice is one record (RFC 2181 \[u00A7]5). See
+karidns(8) "Several SOA records".
 .IP \(bu 2
 CNAME exclusivity (CNAME must not co-exist with other record types at the same
 owner name, except DNSSEC RRs), CNAME loops, CNAME chains (warning), NS/MX
