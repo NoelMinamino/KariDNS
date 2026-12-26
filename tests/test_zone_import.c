@@ -726,6 +726,7 @@ static void t_bad_input(void) {
     /* an error of the zone checks */
     log_reset();
     CHECK(imp_zone(&o, "example.test", 11, "www IN CNAME mx\nwww IN A 192.0.2.5\n", &r) == ZI_FAIL);
+    CHECK(imp(&o, "$ORIGIN x.test.\n$TTL 300\n@ SOA ns1 h 1 7200 3600 1209600 300\n@ SOA ns1 h 1 7200 3600 1209600 300\n@ NS ns1\nns1 A 192.0.2.1\n", NULL, &r) == ZI_FAIL);      /* one RR for the server, two rows here */
     LOG_HAS("zone.cname.coexists");
     LOG_HAS("db.import.checks");
     CHECK(nrec("example.test") == 6 && serial_of("example.test") == 10 && nchg() == chg);

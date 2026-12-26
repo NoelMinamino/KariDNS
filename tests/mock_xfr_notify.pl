@@ -24,6 +24,9 @@
 #                      SOA; while DIR/hold exists a transfer stops after its first message ("HELD serial=<n>" in the log) and goes on when the file is gone
 #         missing      the zone that is asked for (any name), its serial from DIR/serial as in hold: an IXFR deletes www A 192.0.2.80, gone A and gone2 A, which
 #                      no version has, and adds www A 192.0.2.81; an AXFR of a serial above 10 has www A 192.0.2.81 and full A 192.0.2.99
+#         repeat       a primary that holds and sends RRs twice (RFC 2181 section 5 knows them once), any zone, its serial from DIR/serial as in hold.  AXFR: twice
+#                      www A 192.0.2.80, twice the MX of the apex (the letter case of its name differs), other A 192.0.2.9.  IXFR to an even serial: adds www A 192.0.2.80, which is
+#                      there, and twice new A 192.0.2.81; to an odd one: deletes www A 192.0.2.80 twice
 #       Logs "REQ qtype=<n>" per request.
 #   xfr-rdata  --port P [--log FILE]
 #       Primary on 127.0.0.1:P, UDP and TCP, for any zone <case>.<rest>: an SOA query is answered with the SOA (UDP or TCP, the refresh of a
@@ -260,6 +263,30 @@ if ($cmd eq 'notify-sink') {
                     $an = 4;
                 }
                 send_tcp_msg($c, pack('n6', $id, 0x8400, 1, $an, 0, 0) . $question . $body);
+                logline("SENT zone=$z qtype=$qtype serial=$serial");
+                next;
+            }
+            if ($m eq 'repeat') {
+                open my $sf, '<', "$o{state}/serial" or die "$o{state}/serial: $!";
+                chomp($serial = <$sf>);
+                close $sf;
+                (my $z = $qn) =~ s/\.$//;
+                my @www = (a_rr("www.$z", '192.0.2.80')) x 2;
+                my @rr = (soa_rr($z, $serial));
+                my $theirs = 0;
+                if ($qtype == 251) {
+                    my ($sn, $se) = dec_name($q, $qe + 4);                  # the SOA in the authority section: the client's serial
+                    (undef, $se) = dec_name($q, $se + 10);
+                    (undef, $se) = dec_name($q, $se);
+                    $theirs = unpack 'N', substr($q, $se, 4);
+                }
+                if ($theirs && $theirs < $serial) {
+                    push @rr, soa_rr($z, $theirs), $serial % 2 ? @www : (), soa_rr($z, $serial), $serial % 2 ? () : ($www[0], (a_rr("new.$z", '192.0.2.81')) x 2), $rr[0];
+                } elsif (!$theirs) {
+                    push @rr, @www, (map { my $rd = pack('n', 10) . enc_name("$_.$z"); enc_name($z) . pack('nnNn', 15, 1, 300, length $rd) . $rd } 'Mail', 'mail'),
+                        a_rr("other.$z", '192.0.2.9'), $rr[0];
+                }
+                send_tcp_msg($c, pack('n6', $id, 0x8400, 1, scalar @rr, 0, 0) . $question . join('', @rr));
                 logline("SENT zone=$z qtype=$qtype serial=$serial");
                 next;
             }
