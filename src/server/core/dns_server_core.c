@@ -23,6 +23,7 @@
 #include <openssl/sha.h>
 #include <poll.h>
 #include <pthread.h>
+#include "dns_long_work.h"
 #include "dns_thread_name.h"
 #include <sched.h>
 #ifdef __FreeBSD__
@@ -7223,6 +7224,7 @@ __attribute__((noreturn)) void backend_shutdown(int code) {
   }
   if (code == 0) backend_note_stop();
   syslog(LOG_NOTICE, "[Backend] Shutting down");
+  long_work_hurry();                     // 0.8: an update that is being done does not pause any more (the store waits for the readers before it closes)
   dnstap_shutdown(DNSTAP_SHUTDOWN_WAIT_MS);
   qlog_report_dropped(true);             // what the query log and the response log are missing since their last lines about it
   resp_log_report_dropped();

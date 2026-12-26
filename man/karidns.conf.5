@@ -193,10 +193,11 @@ A reload that cannot be applied (the file cannot be read, a configuration error,
 a log file that cannot be opened) keeps the running configuration. A reload
 whose zone files fail to load applies the configuration; a zone that was loaded
 before goes on answering with its old version, one that was never loaded answers
-SERVFAIL, and the failed zones are logged. If readers of the previous
-configuration are still active after 10 seconds, the reload is postponed and
-retried every second until it runs. \fBSIGHUP\fR signals that arrive while a
-reload is running are merged into one reload.
+SERVFAIL, and the failed zones are logged. If a thread still reads the
+configuration before the last one after the wait for it (1 to 5 seconds, see
+"Reloads and long readers"), the reload is postponed and tried again every
+second until it runs. \fBSIGHUP\fR signals that arrive while a reload is running
+are merged into one reload.
 .SS Top-level statements
 .TS
 lbw(35) lbw(36)
@@ -1268,18 +1269,20 @@ its alpn names HTTP; ZONE FILE FORMAT below)
 .PP
 \fB\fBupdate\-policy\fB\fR (primary zones; \fBgrant\fR / \fBdeny\fR \fB<key>\fR
 \fB<match type>\fR \fB[<name>]\fR \fB<types>;\fR). The identity is the TSIG key
-that signed the UPDATE (\fB*.suffix\fR matches any key below the suffix). Match
-types: \fBname\fR, \fBsubdomain\fR, \fBzonesub\fR, \fBwildcard\fR, \fBself\fR,
-\fBselfsub\fR, \fBselfwild\fR; the first rule that matches decides; with no type
-list a rule covers every type except NS, SOA and RRSIG; \fBANY\fR covers
-all. The UPDATE must be signed; one change that no rule grants makes the whole
-UPDATE REFUSED before anything is applied; a delete of every RRset of a name
-checks each type found there. \fBkrb5\-*\fR, \fBms\-*\fR, \fBtcp\-self\fR,
-\fB6to4\-self\fR and \fBexternal\fR need Kerberos, the transport address or a
-helper: such a \fBgrant\fR is dropped with a warning (it can only refuse more
-than BIND), such a \fBdeny\fR is an error. \fBupdate\-policy local;\fR and type
-counts such as \fBA(3)\fR are errors. \fBallow\-update\fR in the same zone is an
-error (BIND \fBcheck.c\fR).
+that signed the UPDATE (\fB*.suffix\fR matches any key below the suffix, \fB*\fR
+every key; in \fBdeny * ...\fR too). Match types: \fBname\fR, \fBsubdomain\fR,
+\fBzonesub\fR, \fBwildcard\fR (its name is \fB*.suffix\fR, the names below the
+suffix, or \fB*\fR, every name), \fBself\fR, \fBselfsub\fR, \fBselfwild\fR; the
+first rule that matches decides; with no type list a rule covers every type
+except NS, SOA and RRSIG; \fBANY\fR covers all. The UPDATE must be signed; one
+change that no rule grants makes the whole UPDATE REFUSED before anything is
+applied; a delete of every RRset of a name checks each type found
+there. \fBkrb5\-*\fR, \fBms\-*\fR, \fBtcp\-self\fR, \fB6to4\-self\fR and
+\fBexternal\fR need Kerberos, the transport address or a helper: such a
+\fBgrant\fR is dropped with a warning (it can only refuse more than BIND), such
+a \fBdeny\fR is an error. \fBupdate\-policy local;\fR and type counts such as
+\fBA(3)\fR are errors. \fBallow\-update\fR in the same zone is an error (BIND
+\fBcheck.c\fR).
 .PP
 \fBdnstap in BIND's grammar.\fR \fBdnstap { auth; };\fR \fBdnstap { auth query;
 };\fR with \fBdnstap\-output unix "<socket>";\fR, \fBdnstap\-identity ( "<text>"

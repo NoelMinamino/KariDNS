@@ -3637,21 +3637,21 @@ void zone_arena_shrink_records(zone_arena_t *arena) {
 
 _Thread_local long_work_t *t_long_work;
 
-static int64_t long_work_now(void) {
-  struct timespec t;
-  clock_gettime(CLOCK_MONOTONIC, &t);
-  return (int64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
-}
+static _Atomic bool g_long_work_hurry;
+void long_work_hurry(void) { atomic_store_explicit(&g_long_work_hurry, true, memory_order_relaxed); }
 
 void long_work_look(long_work_t *w) {
   w->steps = 0;
-  const int64_t now = long_work_now();
-  if (w->since_us == 0) {
-    w->since_us = now;
-  } else if (now - w->since_us >= LONG_WORK_US) {
-    const struct timespec t = {0, LONG_WORK_SLEEP_US * 1000};
+  struct timespec t;
+  if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) != 0) return;
+  const int64_t cpu = (int64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
+  if (w->cpu_us == 0) {
+    w->cpu_us = cpu;
+  } else if (cpu - w->cpu_us >= LONG_WORK_US) {
+    w->cpu_us = cpu;
+    if (atomic_load_explicit(&g_long_work_hurry, memory_order_relaxed)) return;
+    t = (struct timespec){0, LONG_WORK_SLEEP_US * 1000};
     nanosleep(&t, NULL);
-    w->since_us = long_work_now();
   }
 }
 

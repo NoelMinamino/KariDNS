@@ -17,6 +17,8 @@
 #   3. A program zone whose plugin takes 1.5 s (program-timeout 3000): with such a query in flight, `reconfig` and `reload` back to back both
 #      answer OK; the reload, once the query has reached the plugin, takes at least 0.8 s (it waits for the query, at most program-timeout
 #      + 0.5 s; it answered "postponed" after 0.1 s before).
+#   4. A dynamic update that takes 2.5 s: `reconfig` and `reload` during it both answer OK; the reload waits for the update (at most 5 s, not the 1 s of the
+#      readers of a server without slow zones), whose thread reads the configuration of before the reconfig while it builds the zone.
 # SKIP without perl or the test hooks; part 2 prints "SKIP: part 2: ..." without its prerequisites.
 # ==============================================================================
 
@@ -216,6 +218,36 @@ case "$*" in *"OK reloaded"*) [ "$1" -ge 800 ] && pass "reload right after it: O
 wait "$SLOW"
 grep -q 192.0.2.7 "$T/slow.out" && pass "the slow query is answered" || fail "the slow query: $(cat "$T/slow.out")"
 sanitizer_clean c
+
+echo "== 4. a dynamic update that takes 2.5 s (KARIDNS_TEST_UPDATE_MS): two reloads during it answer OK, the second waits for it"
+P4=$(kari_port 3 $((P1 + 3)))
+printf '$TTL 300\n@ IN SOA ns1 h 1 3600 600 86400 60\n@ IN NS ns1\nns1 IN A 192.0.2.1\n' > "$T/u.zone"
+cat > "$T/d.conf" <<EOF
+options { port $P4; bind-address { 127.0.0.1; }; pid-file "none"; $USER_OPT };
+control-channel { socket "$T/d.sock"; algorithm hmac-sha256; secret "$SECRET"; };
+zone "u.test" { type primary; file "$T/u.zone"; allow-update { 127.0.0.1; }; notify no; };
+EOF
+chmod 644 "$T/d.conf" "$T/u.zone"
+KARIDNS_TEST_UPDATE_MS=2500 "$KARIDNS" -f "$T/d.conf" > "$T/d.log" 2>&1 &
+PIDS="$PIDS $!"
+kari_wait_answer ./dag "$P4" u.test 60 || { fail "the server did not start"; tail -20 "$T/d.log"; exit 1; }
+set -- $(timed d reload)
+case "$*" in *"OK reloaded"*) pass "a reload without an update: OK in $1 ms" ;; *) fail "the reload without an update: $*" ;; esac
+perl -MSocket -e 'my ($p) = @ARGV; my $m = pack("nnnnnn", 7, 5 << 11, 1, 0, 1, 0) . "\1u\4test\0" . pack("nn", 6, 1) . "\3new\xc0\x0c" . pack("nnNnC4", 1, 1, 300, 4, 192, 0, 2, 9);
+    socket(my $s, PF_INET, SOCK_DGRAM, 0) or die; connect($s, pack_sockaddr_in($p, inet_aton("127.0.0.1"))) or die; syswrite($s, $m); my $r = ""; vec($r, fileno $s, 1) = 1;
+    select($r, undef, undef, 20) > 0 and sysread($s, my $a, 512); print defined $a ? "rcode " . (unpack("x3 C", $a) & 15) : "no answer", "\n"' "$P4" > "$T/upd.out" &
+UPD=$!
+i=0; while [ "$(ctl d stats | sed -n 's/^karidns_updates_running //p')" != 1 ] && kari_poll i 100; do sleep 0.02; i=$((i + 1)); done
+set -- $(timed d reconfig)
+case "$*" in *" OK"*) pass "reconfig during the update: OK ($1 ms)" ;; *) fail "reconfig during the update: $*" ;; esac
+set -- $(timed d reload)
+# (it waits for the update, which reads the configuration of before the reconfig; without the longer wait it is given up after 1 s)
+case "$*" in *"OK reloaded"*) [ "$1" -ge 1000 ] && pass "a second reload during the same update: OK after $1 ms (it waited for the update)" || fail "the second reload did not wait for the update ($1 ms)" ;;
+    *) fail "a second reload during the same update: $*" ;; esac
+wait "$UPD"
+grep -q "^rcode 0$" "$T/upd.out" && pass "the update is done" || fail "the update: $(cat "$T/upd.out")"
+grep -qi "postponed" "$T/d.log" && fail "the log: $(grep -i postponed "$T/d.log" | head -1)" || pass "no postponed reload in the log"
+sanitizer_clean d
 
 if [ "$FAILED" -eq 0 ]; then
     echo "=== run_reload_long_reader_test: all checks passed ==="

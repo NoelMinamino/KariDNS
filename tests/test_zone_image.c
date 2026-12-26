@@ -3188,10 +3188,27 @@ static zone_image_t *long_work_zone(const zone_image_t *from, bool pauses, long 
     getrusage(RUSAGE_THREAD, &u);
     n1 = u.ru_nvcsw;
 #endif
-    CHECK((work.since_us != 0) == pauses);
+    CHECK((work.cpu_us != 0) == pauses);
     *slept = n1 - n0;
     zone_arena_destroy(&a);
     return img;
+}
+/* only the thread's own CPU time counts as work: one that has waited (for its CPU, beside a busy worker) does not pause for that too, or an update takes many times as long */
+static void run_long_work_waited(void) {
+    long_work_t w = {0};
+    long_work_look(&w);
+    const int64_t begun = w.cpu_us;
+    const struct timespec ten_ms = {0, 10000000};
+    nanosleep(&ten_ms, NULL);
+    long_work_look(&w);
+    CHECK(begun != 0 && w.cpu_us == begun);
+    const double t0 = m6_cpu();
+    while (m6_cpu() - t0 < 1.5e-6 * LONG_WORK_US) { }
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    long_work_look(&w);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    CHECK(w.cpu_us >= begun + LONG_WORK_US && (b.tv_sec - a.tv_sec) * 1000000 + (b.tv_nsec - a.tv_nsec) / 1000 >= LONG_WORK_SLEEP_US);
 }
 static void run_long_work(void) {
     enum { N = 60000 };
@@ -3225,9 +3242,41 @@ static void run_long_work(void) {
     free(txt);
 }
 
+/* (the last one: there is no way back) when the server stops the thread does not pause any more */
+static void run_long_work_hurry(void) {
+    long slept;
+    double cpu;
+    char *const txt = malloc(20000 * 40 + 200);
+    CHECK(txt != NULL);
+    if (!txt) return;
+    size_t o = (size_t)sprintf(txt, "$TTL 300\n@ IN SOA ns1 h 1 3600 600 86400 60\n@ IN NS ns1\nns1 IN A 192.0.2.1\n");
+    for (int i = 0; i < 20000; i++) o += (size_t)sprintf(txt + o, "h%d IN A 10.0.%d.%d\n", i, i >> 8, i & 255);
+    zone_arena_t a;
+    zone_arena_init(&a);
+    parse_error_t err = {0};
+    parse_context_t ctx = { .base_dir = ".", .default_origin = "ex.test.", .is_standalone_mode = true, .err_out = &err };
+    CHECK(parse_zone_fast(txt, o, &a, &ctx) >= 0 && build_zone_index(&a, true) == 0);
+    zone_image_t *const img = zone_image_freeze(&a, "ex.test.");
+    CHECK(img != NULL);
+    if (img) {
+        zone_image_free(long_work_zone(img, true, &slept, &cpu));
+        const long before = slept;
+        long_work_hurry();
+        zone_image_free(long_work_zone(img, true, &slept, &cpu));
+        printf("  20000 records: %ld sleeps, %ld when the server stops\n", before, slept);
+#ifdef RUSAGE_THREAD
+        CHECK(before > 5 && slept < before / 2);
+#endif
+        zone_image_free(img);
+    }
+    zone_arena_destroy(&a);
+    free(txt);
+}
+
 int main(void) {
     printf("=== test_zone_image ===\n");
     printf("[TEST] 0.8: pauses while a zone is built\n");
+    run_long_work_waited();
     run_long_work();
     run_m3_step1();
     printf("[TEST] review of M3: NSEC3 iterations, ALIAS / singleton rules, hash load, owner text, reassembly\n");
@@ -3269,6 +3318,7 @@ int main(void) {
         run_zone_files(dirs[i]);
         break;
     }
+    run_long_work_hurry();
     unsigned types = 0;
     for (size_t i = 0; i < sizeof(g_types_seen) / sizeof(g_types_seen[0]); i++) types += (unsigned)__builtin_popcount(g_types_seen[i]);
     printf("zones checked: %d, RRs: %lu, distinct RR types: %u, checks: %d, failed: %d\n", g_zones_checked, g_rrs_checked, types,

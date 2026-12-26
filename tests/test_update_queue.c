@@ -120,7 +120,7 @@ int process_dns_update_again(const uint8_t *req, size_t req_len, uint8_t *res, s
                           bool is_tcp, const rate_limit_config_t **out_rrl_cfg, zone_db_snapshot_t *snap, zone_db_entry_t **entry) {
   *entry = NULL;
   (void)comp_ctx, (void)snap;
-  CHECK(qtype == 6 && qname[0] && strcmp(client_ip, "192.0.2.1") == 0 && t_long_work && t_long_work->since_us == 0);
+  CHECK(qtype == 6 && qname[0] && strcmp(client_ip, "192.0.2.1") == 0 && t_long_work && t_long_work->cpu_us == 0);
   CHECK(is_tcp ? max_res_len == 65535 && res_cap == 0 && !out_rrl_cfg : max_res_len == 512 && res_cap == 65535 && out_rrl_cfg != NULL);
   if (out_rrl_cfg) *out_rrl_cfg = &g_rrl;
   const unsigned n = (unsigned)req[0] << 8 | req[1];

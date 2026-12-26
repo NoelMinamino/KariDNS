@@ -100,6 +100,15 @@ static int update_run(update_place_t *p, uint8_t *full, compress_ctx_t *cc, bool
   query_set_local_addr(peer->has_server_addr ? &peer->server_addr : NULL);
   tsig_received_at(p->at);
   if (late) update_who(UPDATE_REFUSED);        /* (the answer that says that it was not done, signed as any other) */
+#ifdef KARIDNS_TEST_EVICT
+  {
+    /* TEST ONLY (karidns-evict, and ./karidns of `make coverage`): an update takes this long (tests/run_reload_long_reader_test.sh) */
+    const char *const d = getenv("KARIDNS_TEST_UPDATE_MS");
+    const long ms = d ? atol(d) : 0;
+    struct timespec ts = {.tv_sec = ms / 1000, .tv_nsec = (ms % 1000) * 1000000L};
+    if (ms > 0) nanosleep(&ts, NULL);
+  }
+#endif
   zone_db_entry_t *zone;
   const int len = process_dns_update_again(p->msg, p->len, res, p->udp ? UDP_DEFAULT_MAX_RES_LEN : UDP_IPC_PAYLOAD_MAX, p->udp ? UDP_IPC_PAYLOAD_MAX : 0, qname, qtype, peer->client_ip, cc, !p->udp,
                                            p->udp ? &rrl_cfg : NULL, acquire_zone_snapshot(), &zone);

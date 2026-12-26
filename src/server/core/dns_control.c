@@ -397,7 +397,8 @@ STATIC_TEST void collect_restart_only_changes(const server_config_t *o, const se
 
 /* The readers of the configuration before (perform_config_reload_wait()).  An explicit reload (control channel, SIGHUP) waits for them as long as a
  * reader may stay in its section in normal operation: a worker that waits for a program zone's plugin (program-timeout) or for a forward zone's
- * forwarders (forward-timeout, one budget for all of them), plus a margin; at least RELOAD_WAIT_MIN_MS, at most RELOAD_WAIT_MAX_MS (a reader that
+ * forwarders (forward-timeout, one budget for all of them), plus a margin; at least RELOAD_WAIT_MIN_MS, at most RELOAD_WAIT_MAX_MS, which is also the
+ * wait while a dynamic update is being done (a reader that
  * stays longer than that is not a normal one: the reload is postponed).  The control tick's retry of a postponed reload only tries
  * (RELOAD_RETRY_TRY_MS): it runs every second until the readers have left. */
 #define RELOAD_WAIT_MIN_MS 1000
@@ -421,8 +422,13 @@ STATIC_TEST int reload_readers_wait_ms(const server_config_t *cfg) {
 }
 
 /* The readers an explicit reload waits for began under the configuration before the active one (the standby buffer, intact while it is not reaped):
- * the wait is sized from the larger of the two (a reload that removed a slow program zone still waits for its queries) */
+ * the wait is sized from the larger of the two (a reload that removed a slow program zone still waits for its queries).
+ * 0.8: a dynamic update that is being done is such a reader for as long as it builds its zone, pauses included (dns_long_work.h): seconds for some hundred thousand records.  Nobody knows how many
+ * are left, so the wait is the longest there is; it ends when the update that began under that configuration ends, and those behind it are not waited for */
 STATIC_TEST int reload_previous_readers_wait_ms(void) {
+  update_queue_stats_t updates;
+  update_queue_stats(&updates);
+  if (updates.running) return RELOAD_WAIT_MAX_MS;
   const server_config_t *active = atomic_load_explicit(&g_config_db.active, memory_order_acquire);
   int ms = reload_readers_wait_ms(active);
   if (g_config_db.standby_pending) {

@@ -328,13 +328,14 @@ not done now. \fBreload\fR and \fBreconfig\fR first wait for such readers as
 long as they last in normal operation: the longest \fBprogram\-timeout\fR or
 \fBforward\-timeout\fR of the configuration plus 0.5 s, at least 1 s and at most
 5 s (a worker that waits for a program zone's plugin or a forward zone's
-forwarders reads the configuration meanwhile). Only a reader that stays longer
-gives this reply, within that time. The server then applies the reload by
-itself, with what the command was to do (\fBreload\fR: every zone file and the
-request to the database loader), within a second of the reader leaving; the log
-says when (\fBThe postponed reload was applied\fR). karictl exits with status 3
-for this reply, as for every \fBERROR\fR. A zone transfer that waits for a slow
-client is not such a reader.
+forwarders reads the configuration meanwhile); 5 s while a dynamic update is
+being done, which takes a second or more in a zone of some hundred thousand
+records. Only a reader that stays longer gives this reply, within that time. The
+server then applies the reload by itself, with what the command was to do
+(\fBreload\fR: every zone file and the request to the database loader), within a
+second of the reader leaving; the log says when (\fBThe postponed reload was
+applied\fR). karictl exits with status 3 for this reply, as for every
+\fBERROR\fR. A zone transfer that waits for a slow client is not such a reader.
 .PP
 Every \fBERROR\fR reply makes \fBkarictl\fR exit with status 3.
 .RE
