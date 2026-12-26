@@ -211,8 +211,8 @@ tests/run_db_manifest_test.sh	20
 tests/run_db_memadvice_test.sh	48
 tests/run_db_memdefault_test.sh	61
 tests/run_db_memlimit_reader_test.sh	63
-tests/run_db_changes_load_pg_test.sh	160
-tests/run_db_changes_load_test.sh	160
+tests/run_db_changes_load_pg_test.sh	210
+tests/run_db_changes_load_test.sh	210
 tests/run_db_notify_memory_pg_test.sh	150
 tests/run_db_notify_memory_test.sh	150
 tests/run_db_notify_query_pg_test.sh	170
