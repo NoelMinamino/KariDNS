@@ -168,7 +168,7 @@ static void set_errors(void) {
 #define BAD(i, v) do { static ctl_set_rd_t rd; memset(&rd, 0, sizeof(rd)); const uint8_t was = out[i]; out[i] = (v); CHECK(set_feed(&rd, out, len, 5, &t) == -1); out[i] = was; \
                        CHECK(memcmp(&t, &before, sizeof(t)) == 0); } while (0)
     BAD(0, 'X');
-    BAD(4, 2);                                   /* the version */
+    BAD(4, CTL_LINK_VERSION + 1);                /* the version */
     BAD(5, 2);                                   /* a flag without a meaning */
     BAD(5, 0);                                   /* prefixes, and "not configured" */
     BAD(7, 1);
