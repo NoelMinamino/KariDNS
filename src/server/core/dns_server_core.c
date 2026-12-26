@@ -1444,7 +1444,7 @@ void *response_logger_thread_func(void *arg) {
                 if (entry->has_edns) snprintf(edns_str, sizeof(edns_str), "+E(0)%s", entry->dnssec_ok ? "D" : "");   /* (no K: that is a cookie in BIND's lines) */
 
                 const char *rcode_strs[] = {"NOERROR", "FORMERR", "SERVFAIL", "NXDOMAIN", "NOTIMP", "REFUSED", "YXDOMAIN", "YXRRSET", "NXRRSET", "NOTAUTH", "NOTZONE"};
-                const char *rcode_str = (entry->rcode <= 10) ? rcode_strs[entry->rcode] : "UNKNOWN";
+                const char *rcode_str = (entry->rcode <= 10) ? rcode_strs[entry->rcode] : entry->rcode == 16 ? "BADVERS" : entry->rcode == 23 ? "BADCOOKIE" : "UNKNOWN";
 
                 const char *action_str = "";
                 if (entry->action == LOG_ACT_DROP_RRL) action_str = " [DROP:RRL]";
@@ -3555,15 +3555,9 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
       size_t send_len = 0;                                  /* octets of res_buf_full to send (udp_ipc_t + payload); 0: nothing */
       if (res_len > 0) {
         bool slip_triggered = false;
-        /* D-05: ワーカーの UDP 経路と同じキー */
-        rrl_key_t rrl_key;
-        char rrl_name[DNS_NAME_TEXT_SIZE];
-        rrl_make_key(&rrl_key, res_buf, (size_t)res_len, task.qname, task.qtype, task.qclass,
-                     t_query_rrl_info.zone, t_query_rrl_info.wildcard, rrl_name, sizeof(rrl_name));
-        rrl_key.scope = t_query_rrl_info.scope;               /* the view counts apart */
-        if (rrl_check_key(&task.ipc_hdr.client_addr, &rrl_key, rrl_cfg, &slip_triggered)) {
+        if (qe_rrl_allows(&task.ipc_hdr.client_addr, res_buf, (size_t)res_len, task.qname, task.qtype, task.qclass, rrl_cfg, &slip_triggered)) {
           submit_response_log(LOG_ACT_SENT, task.client_ip, task.client_port, task.qname, task.qclass, task.qtype,
-                              res_buf[3] & 0x0F, task.has_edns, task.dnssec_ok);
+                              (uint8_t)dns_response_rcode(res_buf, (size_t)res_len), task.has_edns, task.dnssec_ok);
           write_dnstap_event(NULL, 2 /*AUTH_RESPONSE*/, res_buf, res_len,
                              &task.client_addr, task.client_len,
                              task.has_server_addr ? &task.server_addr : NULL, task.has_server_addr, IPPROTO_UDP);
@@ -3572,10 +3566,10 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
           res_msg->payload_len = res_len;
           send_len = sizeof(udp_ipc_t) + (size_t)res_len;
         } else if (slip_triggered) {
-          submit_response_log(LOG_ACT_SENT, task.client_ip, task.client_port, task.qname, task.qclass, task.qtype,
-                              res_buf[3] & 0x0F, task.has_edns, task.dnssec_ok);
           /* TC=1、質問と OPT だけ。署名付きの要求なら署名し直す (X-20) */
           int qlen = (int)dns_rrl_slip_response(res_buf, (size_t)res_len, UDP_IPC_BUFFER_SIZE - sizeof(udp_ipc_t));
+          submit_response_log(LOG_ACT_SENT, task.client_ip, task.client_port, task.qname, task.qclass, task.qtype,
+                              (uint8_t)dns_response_rcode(res_buf, (size_t)qlen), task.has_edns, task.dnssec_ok);
           write_dnstap_event(NULL, 2 /*AUTH_RESPONSE*/, res_buf, qlen,
                              &task.client_addr, task.client_len,
                              task.has_server_addr ? &task.server_addr : NULL, task.has_server_addr, IPPROTO_UDP);
@@ -3585,7 +3579,7 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
           send_len = sizeof(udp_ipc_t) + (size_t)qlen;
         } else {
           submit_response_log(LOG_ACT_DROP_RRL, task.client_ip, task.client_port, task.qname,
-                              task.qclass, task.qtype, res_buf[3] & 0x0F, task.has_edns, task.dnssec_ok);
+                              task.qclass, task.qtype, (uint8_t)dns_response_rcode(res_buf, (size_t)res_len), task.has_edns, task.dnssec_ok);
         }
       } else {
         submit_unanswered_log(res_len, task.client_ip, task.client_port, task.qname, task.qclass, task.qtype, task.has_edns, task.dnssec_ok);
@@ -3621,7 +3615,7 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
       // 送信は区間の外で行う。
       if (res_len > 0) {
         submit_response_log(LOG_ACT_SENT, task.client_ip, task.client_port, task.qname, task.qclass, task.qtype,
-                            tcp_res[3] & 0x0F, task.has_edns, task.dnssec_ok);
+                            (uint8_t)dns_response_rcode(tcp_res, (size_t)res_len), task.has_edns, task.dnssec_ok);
       } else {
         submit_unanswered_log(res_len, task.client_ip, task.client_port, task.qname, task.qclass, task.qtype, task.has_edns, task.dnssec_ok);
       }
@@ -4475,13 +4469,7 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
 
               if (__builtin_expect(rrl_cfg != NULL && rrl_cfg->configured, 0)) {
                 bool slip_triggered = false;
-                /* D-05: BIND と同じキー (クライアントのプレフィックス + 応答の種類 + 名前) */
-                rrl_key_t rrl_key;
-                char rrl_name[DNS_NAME_TEXT_SIZE];
-                rrl_make_key(&rrl_key, res_buf, (size_t)res_len, qname, qtype, qclass, t_query_rrl_info.zone,
-                             t_query_rrl_info.wildcard, rrl_name, sizeof(rrl_name));
-                rrl_key.scope = t_query_rrl_info.scope;       /* the view counts apart */
-                if (!rrl_check_key(&ipc_msg->client_addr, &rrl_key, rrl_cfg, &slip_triggered)) {
+                if (!qe_rrl_allows(&ipc_msg->client_addr, res_buf, (size_t)res_len, qname, qtype, qclass, rrl_cfg, &slip_triggered)) {
                   if (slip_triggered) {
                     tc_packet = true;
                   } else {
@@ -4501,17 +4489,12 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
               if (__builtin_expect(drop_packet, 0)) {
                 if (rlog_enabled) {
                   submit_response_log(LOG_ACT_DROP_RRL, client_ip, client_port, qname, 
-                                      qclass, qtype, res_buf[3] & 0x0F, has_edns, dnssec_ok);
+                                      qclass, qtype, (uint8_t)dns_response_rcode(res_buf, (size_t)res_len), has_edns, dnssec_ok);
                 }
                 return;
               }
               /* A FORMERR repeated to one client, port and ID is answered every time (UDP and TCP), as named 9.20 does: its ns_client_error()
                * formerrcache is set up again with every request (ns__client_setup()), so it never drops one.  No loop guard here on purpose. */
-
-              if (rlog_enabled) {
-                submit_response_log(LOG_ACT_SENT, client_ip, client_port, qname, qclass, qtype,
-                                    res_buf[3] & 0x0F, has_edns, dnssec_ok);
-              }
 
               udp_ipc_t *res_msg = (udp_ipc_t *)batch->tx_buffers[w->n_tx];
               res_msg->sock_fd_idx = ipc_msg->sock_fd_idx;
@@ -4532,6 +4515,10 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
               } else {
                 res_msg->payload_len = res_len;
                 batch->tx_iov[w->n_tx].iov_len = sizeof(udp_ipc_t) + res_len;
+              }
+              if (rlog_enabled) {                           /* (what is sent: a slipped answer is another one) */
+                submit_response_log(LOG_ACT_SENT, client_ip, client_port, qname, qclass, qtype,
+                                    (uint8_t)dns_response_rcode(res_buf, (size_t)res_msg->payload_len), has_edns, dnssec_ok);
               }
 
               write_dnstap_event(ctx, 2 /*AUTH_RESPONSE*/, res_buf, res_msg->payload_len, client_addr, ipc_msg->addr_len,

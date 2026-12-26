@@ -2836,8 +2836,8 @@ reload_result_t reload_master_zone(zone_db_entry_t *entry, zone_config_t *zcfg) 
              entry->domain, file, parse_err.error_message);
       return RELOAD_ERR_PARSE;
   }
-  /* batch 7: max-records, max-records-per-type, max-types-per-name, max-zone-ttl.  BIND fails the load of a zone that breaks one of them
-   * (lib/dns/zone.c, master.c); the version in service stays. */
+  /* batch 7: max-records, max-records-per-type, max-types-per-name, max-zone-ttl: a zone that breaks one of them is not loaded, the version in
+   * service stays.  BIND 9.20 does the same for all but max-records, which it checks in a transfer and not in a zone file. */
   {
       char lim_err[320];
       if (zone_arena_check_limits(z_standby, &limits, lim_err, sizeof(lim_err)) < 0) {

@@ -849,15 +849,16 @@ program zones.
 .br
 \fIDescription:\fR BIND 9.20 limits, in \fBoptions\fR, \fBview\fR and \fBzone\fR
 (the zone's value wins, then the view's, then options'). \fBmax\-records\fR: RRs
-in the zone; \fBmax\-records\-per\-type\fR: RRs in one RRset;
-\fBmax\-types\-per\-name\fR: RR types at one name; \fBmax\-zone\-ttl\fR: the
-largest TTL of a primary zone (\fBunlimited\fR or 0 = no limit; seconds or a TTL
-with \fBs m h d w\fR; an ISO 8601 duration is refused). A zone file, a transfer
-or a database zone that breaks one is not loaded (the version in service stays,
-the log names the owner), and \fBkaricheck zones\fR reports it as an error. A
-dynamic update that would break one is refused with SERVFAIL; an update's TTL
-above \fBmax\-zone\-ttl\fR is lowered to it. \fBThe defaults are no limit\fR;
-BIND's own defaults are 0 / 100 / 100 / unlimited.
+in the zone (the same record twice is one); \fBmax\-records\-per\-type\fR: RRs
+in one RRset; \fBmax\-types\-per\-name\fR: RR types at one name;
+\fBmax\-zone\-ttl\fR: the largest TTL of a primary zone (\fBunlimited\fR or 0 =
+no limit; seconds or a TTL with \fBs m h d w\fR; an ISO 8601 duration is
+refused). A zone file, a transfer or a database zone that breaks one is not
+loaded (the version in service stays, the log names the owner), and \fBkaricheck
+zones\fR reports it as an error. A dynamic update that would break one is
+refused with SERVFAIL; an update's TTL above \fBmax\-zone\-ttl\fR is lowered to
+it. \fBThe defaults are no limit\fR; BIND's own defaults are 0 / 100 / 100 /
+unlimited.
 .TP 8
 \fBserial\-update\-method increment|unixtime|date;\fR
 \fIDefault:\fR \fBincrement\fR
@@ -2215,8 +2216,41 @@ ignored); when the four slots a key can use are taken by other keys, the one
 used least recently is taken over (BIND reuses the oldest entry of its table);
 \fBqps\-scale\fR is accepted and ignored; \fBnxdomains\-per\-second\fR and
 \fBerrors\-per\-second\fR default to \fB0\fR (no limit) instead of
-\fBresponses\-per\-second\fR; responses that carry a valid server cookie are
-limited like any other.
+\fBresponses\-per\-second\fR; \fBall\-per\-second\fR holds for clients with a
+valid cookie too, and its limited responses can be slipped; program zones (both
+below).
+.PP
+\fBDNS cookies (RFC 7873), as in BIND 9.20.\fR An answer to a query with a valid
+server cookie of this server (or of one that shares its \fBcookie\-secret\fR) is
+not limited by the rate of its kind, and not counted there. A client with a
+valid server cookie has shown its address, so it is not limited; against a flood
+from real addresses use the firewall, or \fBall\-per\-second\fR. A cookie that
+was made for another address, or that is too old, is no valid one. Errors are
+limited whatever the cookie, and a limited error is always dropped, never
+slipped. A query with a client cookie and no server cookie is limited like one
+without; its slipped answer is BADCOOKIE with a server cookie instead of TC=1,
+so the client asks again over UDP and is not limited then. BADCOOKIE for a wrong
+server cookie (and that of \fBrequire\-server\-cookie\fR), BADVERS and the
+answer to a query for a cookie alone are not limited either: they are about as
+large as the query. \fBanswer\-cookie no;\fR has no effect in this server (a
+warning says so; BIND then takes no notice of cookies and limits every client):
+the server goes on giving cookies, and a client with a valid one is not limited.
+.PP
+\fBNOTIFY and UPDATE\fR are not limited, by \fBall\-per\-second\fR neither, as
+in BIND 9.20: an UPDATE that was applied and answered as limited would be sent
+again. Errors in the message itself (its TSIG, its class) are limited as errors.
+.PP
+\fB\fBall\-per\-second\fB is a ceiling for every answer to a query\fR, with a
+cookie or without, and for BADCOOKIE, BADVERS and the answer to a query for a
+cookie alone too (BIND lifts it for a valid cookie). It is there for the flood
+from real addresses, which can get cookies; without it (the default) the rules
+are those of BIND. At the ceiling a client with a cookie gets what every client
+gets: each \fBslip\fR\-th limited answer with TC=1, so that it can ask over TCP,
+and nothing for the others.
+.PP
+\fBProgram zones\fR have no counterpart in BIND: their limit also protects the
+plugin (\fBearly\-drop\fR), so their answers are limited with or without a
+cookie, and slipped ones, errors too, have TC=1.
 .PP
 Every value is an integer from 0 to 2147483647 (\fBwindow\fR from 1, the prefix
 lengths in their ranges); any other value is a configuration error with
@@ -2255,7 +2289,8 @@ block in the same scope replaces the first completely (every option,
 \fIDefault:\fR \fB0\fR
 .br
 \fIDescription:\fR Limit for all responses to one client prefix, whatever the
-name. When both limits apply, this one decides.
+name and with a valid cookie or without (see above). When both limits apply,
+this one decides.
 .TP 8
 \fBipv4\-prefix\-length <n>;\fR
 \fIDefault:\fR \fB24\fR
@@ -2295,7 +2330,8 @@ window starts again at the rate.
 \fIDefault:\fR \fB2\fR
 .br
 \fIDescription:\fR Every \fIn\fR\-th limited UDP response is sent truncated
-(TC=1) instead of being dropped; \fB0\fR drops all.
+(TC=1; BADCOOKIE to a client that sent a client cookie alone, see above) instead
+of being dropped; \fB0\fR drops all. Errors are never slipped.
 .TP 8
 \fBlog\-only yes|no;\fR
 \fIDefault:\fR \fBno\fR
