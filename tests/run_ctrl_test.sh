@@ -110,7 +110,7 @@ expect() { [ "$RC" = "$1" ] && grep -q "$2" "$W/call.out" && pass "$3" || fail "
 echo '{"id":"1","op":"hello"}' | call web1; got; expect 0 '"status":"ok"' "hello"
 printf '{"id":"1","op":"hello"}\n{"id":"b","op":"status"}\n{"id":"c","op":"reload"}\n' | call web1; got
 expect 1 '"id":"1".*"status":"ok"' "three requests in one run"
-grep -q '"id":"b".*"status":"backend-down"' "$W/call.out" && pass "an operation of the DNS process: backend-down (this version has no connection to it)" || fail "status: $(cat "$W/call.out")"
+grep -q '"id":"b".*"status":"ok".*"zones":1,.*"ctrl_handshakes":' "$W/call.out" && pass "an operation of the DNS process, with the counters of karidns-ctrl" || fail "status: $(cat "$W/call.out")"
 grep -q '"id":"c".*"status":"denied"' "$W/call.out" && pass "a right that the peer does not have: denied" || fail "reload: $(cat "$W/call.out")"
 _h=$(ctrl_show handshakes)
 printf '{"id":"1","op":"hello"}\n{"id":"2","op":"stop"}\n' | call web1; got
@@ -125,7 +125,7 @@ sed "s/\"permissions-ceiling\"//; s/permissions-ceiling { [^}]*}/permissions-cei
 "$KARICTL" -c "$W/ctl.conf" reload > /dev/null 2>&1; _i=0; while [ "$(ctrl_show permissions-ceiling)" != notify ] && [ $_i -lt 50 ]; do sleep 0.1; _i=$((_i + 1)); done
 echo '{"id":"1","op":"status"}' | call web1; got; expect 1 '"status":"denied"' "a lower permissions-ceiling after a reload: denied"
 ctrl_conf; "$KARICTL" -c "$W/ctl.conf" reload > /dev/null 2>&1; _i=0; while [ "$(ctrl_show permissions-ceiling)" = notify ] && [ $_i -lt 50 ]; do sleep 0.1; _i=$((_i + 1)); done
-echo '{"id":"1","op":"status"}' | call web1; got; expect 1 '"status":"backend-down"' "... and back"
+echo '{"id":"1","op":"status"}' | call web1; got; expect 0 '"status":"ok"' "... and back"
 _seed=$(perl -e 'local $/; open F, "<", $ARGV[0]; binmode F; my $d = <F>; print unpack("H*", substr($d, 8, 32))' "$W/cl/web1/client.key")
 _code=$(echo "$CODE" | tr -d ' ')
 [ ${#_seed} = 64 ] && ! grep -riq "$_seed" "$W/s.log" "$W/call.out" "$W/client.out" "$W/two.a" && ! tr -d ' ' < "$W/s.log" | grep -q "$_code" && pass "no key and no code in the log or in an output" || fail "a key or a code is in a log"

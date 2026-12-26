@@ -239,8 +239,11 @@ static void child_exec(const child_group_t *g, int i, const child_start_t *st, i
     child_fail(pr, "a descriptor cannot be given to it: ", strerror(bad_fd));
   }
   closefrom(total);                        /* before anything else: until the change of user this is root with the manager's memory */
-  for (int k = STDERR_FILENO; k < total; k++) {
-    const cap_rights_t *const r = k == STDERR_FILENO ? st->log_rights : st->fd[k - CHILD_FD_FIRST].rights;
+  cap_rights_t in, out;                    /* (/dev/null, opened for both; stdio asks what kind of file it has) */
+  cap_rights_init(&in, CAP_READ, CAP_FSTAT);
+  cap_rights_init(&out, CAP_WRITE, CAP_FSTAT);
+  for (int k = STDIN_FILENO; k < total; k++) {
+    const cap_rights_t *const r = k == STDIN_FILENO ? &in : k == STDOUT_FILENO ? &out : k == STDERR_FILENO ? st->log_rights : st->fd[k - CHILD_FD_FIRST].rights;
     if (r && cap_rights_limit(k, r) != 0 && errno != ENOSYS) child_fail(pr, "the rights of a descriptor cannot be limited: ", strerror(errno));
   }
   /* the file that is checked is the file that runs: opened and checked here (as the manager's user, before the change), executed by its descriptor afterwards */

@@ -52,6 +52,7 @@ typedef struct {
     uint64_t step;                               /* of the clock */
     uint64_t refused;                            /* ICMP errors that came: anybody can send one, so they decide nothing */
     bool up;
+    bool last;                                   /* the server has closed the session; what came before that can be read until the next cl_pump() */
     ctl_session_t s;
     ctl_sigkey_t server;                         /* the key that the server used in this session */
     int self;                                    /* the own key of this session: 0 or 1 */
@@ -82,6 +83,8 @@ int cl_session(client_t *cl);
 int cl_hello(client_t *cl);
 /* Sends what waits, waits for a datagram until `until` at most, and takes what has come.  false: the session is over */
 bool cl_pump(client_t *cl, uint64_t until);
+/* st_write_all() to a program that reads: it has the rest of the time, and 2 s at least (what is said when the time is up) */
+bool cl_out(const client_t *cl, int fd, const void *p, size_t n);
 /* One request and its last answer; *body is of malloc().  A code of 12.6, or -1: the session ended or the time is up */
 int cl_request(client_t *cl, uint16_t op, const uint8_t *tlv, size_t len, uint8_t **body, size_t *blen, void (*progress)(client_t *cl));
 void cl_close(client_t *cl);

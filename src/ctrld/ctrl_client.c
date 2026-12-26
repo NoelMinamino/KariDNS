@@ -291,13 +291,18 @@ int cl_profile_fd(client_t *cl, int fd) {
     return rc;
 }
 
+bool cl_out(const client_t *cl, int fd, const void *p, size_t n) {
+    const uint64_t least = cl_now().mono + 2 * CTL_SEC;
+    return st_write_all(fd, p, n, cl->end > least ? cl->end : least);
+}
+
 int cl_profile_save(client_t *cl) {
     cj_out_t o;
     cj_out_init(&o, PROFILE_MAX);
     profile_put(&cl->p, &o);
     bool ok = !o.bad;
     if (ok && cl->on_disk) ok = st_write(cl->servers, cl->p.name, o.p, o.len) == CTL_OK;
-    if (ok && cl->out_fd >= 0) ok = write(cl->out_fd, o.p, o.len) == (ssize_t)o.len;
+    if (ok && cl->out_fd >= 0) ok = cl_out(cl, cl->out_fd, o.p, o.len);
     if (ok && !cl->on_disk && cl->out_fd < 0) cl_say("WARNING: the profile of %s has changed, and there is no --profile-out-fd to give it to", cl->p.name);
     if (!ok) cl_say("the profile of %s cannot be written: %s", cl->p.name, strerror(errno));
     cj_out_free(&o);
@@ -339,13 +344,15 @@ int cl_lock(client_t *cl, const uint8_t h_self[CTL_HASH_LEN], const uint8_t h_se
 
 void cl_unlock(client_t *cl) { fd_close(&cl->lock); }
 
-static int save_last_sent(void *arg, uint64_t ts) {
+static int save_last_sent(void *arg, uint64_t ts, uint64_t *mono) {
     client_t *const cl = arg;
     uint8_t b[SEQ_LEN], h[CTL_HASH_LEN];
     ctl_put64(b, ts);
     if (ctl_hash1(cl->c, b, 8, h) != CTL_OK) return CTL_ERR_IO;
     memcpy(b + 8, h, 8);
-    return pwrite(cl->lock, b, sizeof(b), 0) == SEQ_LEN && fsync(cl->lock) == 0 ? CTL_OK : CTL_ERR_IO;       /* in place: the lock is on this file */
+    if (pwrite(cl->lock, b, sizeof(b), 0) != SEQ_LEN || fsync(cl->lock) != 0) return CTL_ERR_IO;       /* in place: the lock is on this file */
+    *mono = cl_now().mono;
+    return CTL_OK;
 }
 
 /* === the network ============================================================================================================================================================================ */
@@ -477,6 +484,7 @@ static int handshake(client_t *cl, ctl_init_t *i, uint64_t until) {
         return CL_LOCAL;
     }
     cl->up = true;
+    cl->last = false;
     cl->hello = false;
     return CL_OK;
 }
@@ -556,10 +564,17 @@ void cl_no_answer(const client_t *cl) {
            (unsigned)(CTL_CLOCK_WINDOW / CTL_SEC), cl->refused ? ".  (ICMP errors came: perhaps nothing listens on this port; anybody can send such an error)" : "");
 }
 
+static bool pump_end(client_t *cl) {
+    ctl_session_free(&cl->s);
+    cl->up = false;
+    return false;
+}
+
 bool cl_pump(client_t *cl, uint64_t until) {
     uint8_t d[CTL_DGRAM_RX_MAX + 1];
     size_t n;
     if (!cl->up) return false;
+    if (cl->last) return pump_end(cl);
     uint64_t mono = cl_now().mono;
     ctl_conn_tick(&cl->s.conn, mono);
     for (int k = 0; k < CTL_GOV_BATCH && (n = ctl_session_tx(cl->c, &cl->s, mono, d)) > 0; k++) net_send(cl, d, n);
@@ -573,9 +588,8 @@ bool cl_pump(client_t *cl, uint64_t until) {
     mono = cl_now().mono;
     for (int k = 0; k < CTL_GOV_BATCH && (n = ctl_session_tx(cl->c, &cl->s, mono, d)) > 0; k++) net_send(cl, d, n);
     if (!ctl_session_expired(&cl->s, mono)) return true;
-    ctl_session_free(&cl->s);
-    cl->up = false;
-    return false;
+    cl->last = cl->s.conn.closed;                /* an answer may have come just before the CLOSE: the caller looks for it first */
+    return cl->last || pump_end(cl);
 }
 
 void cl_close(client_t *cl) {
@@ -685,7 +699,7 @@ int cl_cmd_keygen(const char *state_dir, const char *name, const char *pubkey_ou
     if (rc == CL_OK) rc = cl_key_load(&cl, true);
     if (rc == CL_OK && pubkey_out) {
         const int fd = open(pubkey_out, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-        const bool ok = fd >= 0 && write(fd, cl.own[0].pk, CTL_PK_LEN) == CTL_PK_LEN;
+        const bool ok = fd >= 0 && cl_out(&cl, fd, cl.own[0].pk, CTL_PK_LEN);
         if ((fd >= 0 && close(fd) != 0) || !ok) {
             cl_say("%s cannot be written: %s", pubkey_out, strerror(errno));
             rc = CL_LOCAL;

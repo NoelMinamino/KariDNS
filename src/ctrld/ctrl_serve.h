@@ -10,6 +10,8 @@
 #include <sys/types.h>
 
 #include "../lib/dns_ctrl_admin.h"
+#include "ctrl_bulk_reg.h"
+#include "ctrl_kcw.h"
 #include "ctl_txrec.h"
 #include "ctrl_state.h"
 
@@ -29,7 +31,7 @@ typedef struct {
     size_t have;
     char in[CTRL_ADMIN_LINE_MAX];
     char *out;
-    size_t out_len, out_at;
+    size_t out_cap, out_len, out_at;
     char name[CTL_NAME_LEN];                     /* enroll, revoke, remove: the peer */
     bool stored;                                 /* revoke, remove: `peers` was written */
     bool revoke;                                 /* it was revoke */
@@ -59,6 +61,12 @@ typedef struct ctrl_serve {
     bool rest_armed;
     flush_state_t flush;
     uint64_t flush_until;
+    ctrl_bulk_reg_t bulk;                        /* no type is registered in version 1 */
+    /* the pipes to the Backend */
+    ctrl_kcw_t kcw;
+    bool kcw_writing;                            /* the filter for writing is there */
+    uint64_t kcw_until;                          /* it has ended: until then the answers go out, and then this process ends; 0: it stands */
+    struct { uint64_t at, strays; } stray;       /* when answers that nobody waits for were said last, and how many there were */
     uint64_t tx_full, tx_handshake, tx_session;  /* datagrams without room, and those that were handed over */
     /* reading */
     bool paused;                                 /* the governor: the UDP filters are off */
@@ -74,6 +82,9 @@ typedef struct ctrl_serve {
     bool over;
     int status;
 } ctrl_serve_t;
+
+/* the counters of this process, by name (ctrl_admin.c) */
+void ctrl_counters(ctrl_serve_t *s, void (*put)(void *arg, const char *name, uint64_t v), void *arg);
 
 /* the arguments after "serve"; 0, or the exit status */
 int serve_args(int argc, char **argv, ctrl_serve_t *s);

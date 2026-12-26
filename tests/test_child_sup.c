@@ -103,6 +103,8 @@ static void kid_report(int argc, char **argv) {
   kid_say("<6>[KID] fds%s\n", b);
   struct stat a, n;
   kid_say("<6>[KID] null %d\n", stat("/dev/null", &n) == 0 && fstat(0, &a) == 0 && a.st_rdev == n.st_rdev && fstat(1, &a) == 0 && a.st_rdev == n.st_rdev);
+  const bool reads = read(0, cwd, 1) == 0 && read(1, cwd, 1) == -1 && errno == ENOTCAPABLE, writes = write(1, "x", 1) == 1 && write(0, "x", 1) == -1 && errno == ENOTCAPABLE;
+  kid_say("<6>[KID] std %d %d\n", reads, writes);
   /* (the kernel makes RLIMIT_NPROC 0 a 1: the process itself; fork() is refused all the same, test_fork()) */
   kid_say("<6>[KID] limits %d %d %d", limit_is(RLIMIT_NPROC, 0) || limit_is(RLIMIT_NPROC, 1), limit_is(RLIMIT_NOFILE, 77), limit_is(RLIMIT_CORE, 0));
 #ifdef SANITIZER_BUILD
@@ -507,7 +509,7 @@ static void test_report(void) {
   snprintf(b, sizeof(b), "[KID] argv kid --child report --manager-pid %d", (int)getpid());
   CHECK(logged(b) == 1);
   CHECK(logged("[KID] env TZ=Asia/Tokyo") == 1 && logged("SECRET") == 0);
-  CHECK(logged("[KID] cwd /.") == 1 && logged("[KID] fds 0 1 2 3") == 1 && logged("[KID] fds 0 1 2 3 ") == 0 && logged("[KID] null 1") == 1);
+  CHECK(logged("[KID] cwd /.") == 1 && logged("[KID] fds 0 1 2 3") == 1 && logged("[KID] fds 0 1 2 3 ") == 0 && logged("[KID] null 1") == 1 && logged("[KID] std 1 1") == 1);
   CHECK(logged("[KID] limits 1 1 1 1") == 1);
   struct passwd *pw = getpwnam("nobody");
   const int uid = geteuid() == 0 && pw ? (int)pw->pw_uid : (int)getuid();

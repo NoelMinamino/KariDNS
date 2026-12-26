@@ -117,11 +117,15 @@ static void z_exec(void *arg, ctl_call_t *k, ctl_now_t now, const uint8_t *body,
         if (ctl_tlv_find(body, len, CTL_T_CURSOR, &t) && t.len == 4) from = ctl_get32(t.val);
         if (ctl_tlv_find(body, len, CTL_T_LIMIT, &t) && ctl_get32(t.val) < limit) limit = ctl_get32(t.val);
         if (ctl_tlv_find(body, len, CTL_T_PATTERN, &t) && t.len == 4 && memcmp(t.val, "gone", 4) == 0 && from) st = CTL_ST_PRECONDITION;      /* the zones have changed between two pages */
+        const bool rare = ctl_tlv_find(body, len, CTL_T_PATTERN, &t) && t.len == 4 && memcmp(t.val, "rare", 4) == 0;      /* z0 and z290: the page between them is empty */
+        const bool still = ctl_tlv_find(body, len, CTL_T_PATTERN, &t) && t.len == 5 && memcmp(t.val, "still", 5) == 0;    /* no page has a zone, and the cursor stays where it is */
         uint32_t i = from;
-        for (; st == CTL_ST_OK && i < total && i < from + limit; i++) {
+        if (still) total = UINT32_MAX;
+        for (; st == CTL_ST_OK && !still && i < total && i < from + limit; i++) {
             uint8_t rec[200];
             char name[30];
             size_t n = 0;
+            if (rare && i % 290) continue;
             snprintf(name, sizeof(name), "z%u.example", i);
             CHECK(ctl_tlv_put_named(rec, sizeof(rec), &n, CTL_T_NAMED_TEXT, "zone", name, strlen(name)) == CTL_OK);
             z_u64(rec, sizeof(rec), &n, "serial", i, CTL_T_NAMED_U64);
@@ -133,6 +137,16 @@ static void z_exec(void *arg, ctl_call_t *k, ctl_now_t now, const uint8_t *body,
         return;
     } else if (strcmp(zone, "die.test") == 0) {
         for (int i = 0; i < CTL_SESSIONS; i++) if (Z.r->sess.s[i]) Z.r->sess.s[i]->die_at = now.mono;       /* every session ends without a word */
+        return;
+    } else if (strcmp(zone, "bye.test") == 0) {  /* the answer, and the end of the session right after it */
+        uint8_t d[CTL_DGRAM_MAX];
+        ctl_session_t *const s = k->s;
+        size_t n;
+        ctl_rpc_finish(&Z.r->rpc, k, now.mono, CTL_ST_OK, NULL, 0);
+        for (int i = 0; i < 2; i++) {
+            while ((n = ctl_session_tx(Z.c, s, now.mono, d)) > 0) z_send(NULL, &s->remote, &Z.me, d, n);
+            ctl_conn_close(&s->conn, CTL_CLOSE_SHUTDOWN);
+        }
         return;
     } else if (strcmp(zone, "fail.test") == 0) {
         st = CTL_ST_FAILED;

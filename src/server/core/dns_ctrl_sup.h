@@ -5,8 +5,9 @@
  * dns_ctrl_sup.h - the manager's side of the remote control channel (0.8 B1, docs/kdctl1-spec.md 14): karidns-ctrl and karidns-ctrl-tx, a pair of dns_child_sup.h.
  *
  * The manager owns the UDP sockets (it keeps them while the two processes are down, so a scan does not see a restart), the admin socket for `karictl remote`, and what the
- * configuration says.  Each start gets new pipes: the records to the helper, its answers to FLUSH, and one for the configuration sets to each of the two.  Neither program
- * can send on a unix socket (the rule of dns_child_sup.h).  The Backend has nothing of this but the pipe of dns_ctrl_link.h.
+ * configuration says.  Each start gets new pipes: the records to the helper, its answers to FLUSH, one for the configuration sets to each of the two, and the two between
+ * karidns-ctrl and the Backend, which gets its ends as soon as the programs run.  Neither program can send on a unix socket (the rule of dns_child_sup.h).  The Backend has nothing
+ * else of this than what is in dns_ctrl_link.h.
  */
 
 #include <limits.h>
@@ -37,8 +38,8 @@ typedef struct {
   int udp[KARIDNS_CTRL_LISTEN_MAX];        /* -1: it could not be bound yet (after a restart of the server) */
   int admin_fd;
   int req_fd;                              /* the Backend's word that it has a new configuration; -1: it has closed it */
-  int null_fd;
-  struct { int set[2], rec[2], flushed[2]; } start;      /* the ends that the programs of a start get: rec[0] and flushed[1] for the helper */
+  int link_fd;                             /* to the Backend: ctrl_link_msg_t, one way; -1: it could not be made (only after a restart of the server) */
+  struct { int set[2], rec[2], flushed[2], ask[2], answer[2]; } start;      /* the pipes of a start: rec[0] and flushed[1] are for the helper, ask[0] and answer[1] for the Backend */
   ctrl_feed_t feed[2];
   ctl_set_t set;                           /* what is in force */
   child_reread_t reread;

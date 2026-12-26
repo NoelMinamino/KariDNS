@@ -318,7 +318,9 @@ before the first datagram is read; its UDP sockets may only receive; no child
 processes, no core file, no tracing
 .br
 \fITrusted with:\fR who may control the server: it has the key of this server
-and the list of peers. It has no descriptor of the Backend yet (0.8)
+and the list of peers. To the Backend it has two pipes, which carry nothing but
+requests and answers; the Backend looks at the rights and at
+\fBpermissions\-ceiling\fR again
 .TP 8
 \fBkaridns\-ctrl\-tx\fR
 \fICapability mode:\fR no: a UDP socket cannot send to an address in capability

@@ -1,6 +1,6 @@
 # KariDNS Control Channel Protocol, version 1 (KDCTL/1): specification and threat model
 
-This document defines KDCTL/1, the remote control protocol of KariDNS, and the processes that speak it. The protocol library is `src/ctl/`: wire formats, key schedule, handshake, enrollment, rotation, sessions, streams, RPC and bulk transfer, without a process or a socket. `karidns-ctrl` and `karidns-ctrl-tx` are in `src/ctrld/`; their manual is [karidns-ctrl.md](karidns-ctrl.md). **The link between `karidns-ctrl` and the DNS process (KCW1, section 14.7) is not there yet:** every operation that needs the DNS process is answered with BACKEND_DOWN. Section 14.7 describes the design it will follow.
+This document defines KDCTL/1, the remote control protocol of KariDNS, and the processes that speak it. The protocol library is `src/ctl/`: wire formats, key schedule, handshake, enrollment, rotation, sessions, streams, RPC and bulk transfer, without a process or a socket. `karidns-ctrl` and `karidns-ctrl-tx` are in `src/ctrld/`; their manual is [karidns-ctrl.md](karidns-ctrl.md). The connection between `karidns-ctrl` and the DNS process (KCW1) is section 14.7. Bulk transfer has no type of object yet: every request for one is refused.
 
 The byte layouts, the transcript, the key schedule, the state machines and the limits are normative. Appendix B lists the points where the text leaves room and says what `src/ctl/` does; appendix A holds the constants. Sections 17, 19 and 20 of the design draft are not part of this document. The other sections keep their numbers, because the source code and the tests cite them.
 
@@ -371,7 +371,7 @@ enrollment: ftk_* = KL(PRK_E, "frag i2r" / "frag r2i", eid, 48)
 - The process is started with `fork` + `exec` and does not fork after seeding. The egress helper is a separate program started by the manager and uses no randomness.
 - **Snapshots of a running VM** (clone, restore) repeat two things:
   1. *DRBG state.* The implementation MUST reseed the DRBG with fresh kernel entropy before each handshake (`EVP_RAND_reseed`, prediction resistance).
-  2. *Live sessions.* Two running copies of one session continue with the same key and the same packet numbers. That is **AES-GCM nonce reuse**: it exposes the XOR of plaintexts and the authentication key of that direction. Reseeding does not help. **After a restore or clone all live sessions MUST be discarded on the restored side**, by restarting `karidns-ctrl serve` (or `karidns`) and any running `call`, before the machine gets its network back. As a safety net the endpoint discards all sessions when the wall clock runs ahead of the monotonic clock by more than 5 s, or when the kernel reports a new VM generation id where it can. Neither is certain to come before the first packet, so the operator's rule stands.
+  2. *Live sessions.* Two running copies of one session continue with the same key and the same packet numbers. That is **AES-GCM nonce reuse**: it exposes the XOR of plaintexts and the authentication key of that direction. Reseeding does not help. **After a restore or clone all live sessions MUST be discarded on the restored side**, by restarting `karidns-ctrl serve` (or `karidns`) and any running `call`, before the machine gets its network back. As a safety net the endpoint discards all sessions when the wall clock runs ahead of the monotonic clock by more than 5 s. That is not certain to come before the first packet, so the operator's rule stands.
 
 ### 6.8 Erasure
 
@@ -761,7 +761,7 @@ A full packet carries 1,152 bytes of stream data (1,168 - 4 - 12).
 | `max_rpc_streams` | **16** | **0**: in version 1 the responder opens no RPC stream |
 | `max_bulk_streams` | **2** (the 8 KiB of starting credit are 2 x 4 KiB, 11.5) | **0**: streams that the responder opens are reserved for later object types |
 
-- **End of a stream.** Each direction ends with FIN (and all bytes up to the final size received) or with RESET_STREAM. A stream is closed, and no longer counts, when the endpoint has the end of the other direction and an ACK for the end of its own. STOP_STREAM asks the other side to end its direction; it MUST answer with RESET_STREAM unless it has already sent FIN. An RPC request that is incomplete, or a bulk stream, without any new byte or ACK for 30 s is ended with RESET_STREAM and STOP_STREAM, code TIMEOUT. The time during which an operation runs does not count; `deadline_ms` limits it. The end of the session ends all its streams.
+- **End of a stream.** Each direction ends with FIN (and all bytes up to the final size received) or with RESET_STREAM. A stream is closed, and no longer counts, when the endpoint has the end of the other direction and an ACK for the end of its own. STOP_STREAM asks the other side to end its direction; it MUST answer with RESET_STREAM unless it has already sent FIN. A responder that resets an RPC stream for this reason also discards the request: its bytes count as consumed, also those that arrive later, and it is not executed if it has not started. An RPC request that is incomplete, or a bulk stream, without any new byte or ACK for 30 s is ended with RESET_STREAM and STOP_STREAM, code TIMEOUT. The time during which an operation runs does not count; `deadline_ms` limits it. The end of the session ends all its streams.
 - **Above the limit.** An opener MUST NOT exceed the announced number. The two sides can see the end of a stream at slightly different times, so one stream too many is not an error of the session: the receiver discards its data, executes nothing, and answers RESET_STREAM and STOP_STREAM with code BUSY. The opener may repeat the request on a new stream with the same request_id. More than twice the announced number open at once closes the session with FLOW_ERROR. With an announced 0, any such stream does so.
 - The code in RESET_STREAM and STOP_STREAM is a status code of 12.6.
 - The bytes of a stream that was reset or refused count as consumed up to its final size (11.5).
@@ -906,13 +906,13 @@ Limits, envelope included: request up to 64 KiB, response up to 1 MiB; 4,096 TLV
 | 0x0002 | RESULT | any peer | no | new: the outcome of an earlier request_id |
 | 0x0101 | STATUS | read | no | `status` |
 | 0x0102 | ZONESTATUS | read | no | `zonestatus` |
-| 0x0103 | OBSERVATORY | read | no | `observatory` |
-| 0x0104 | STATS | read | no | `stats` |
+| 0x0103 | OBSERVATORY | read | no | `observatory <zone> [view]`: a zone is required |
+| 0x0104 | STATS | read | no | `stats`; with a zone the RECORDs of OBSERVATORY |
 | 0x0105 | OBSPAGE | read | no | `obspage` |
 | 0x0106 | DBSTATUS | read | no | `dbstatus` |
 | 0x0107 | STORE | read | no | `store` (reading forms) |
 | 0x0108 | IPCSTATS | read | no | `ipcstats` |
-| 0x0109 | PLUGINS | read | no | `plugins` |
+| 0x0109 | PLUGINS | read | no | `plugins [zone [view]]` |
 | 0x0201 | RELOAD | reload | yes | `reload` |
 | 0x0202 | RELOAD_ZONE | reload-zone | yes | `reload <zone> [view] [force]` |
 | 0x0203 | RECONFIG | reconfig | yes | `reconfig` |
@@ -923,6 +923,10 @@ Limits, envelope included: request up to 64 KiB, response up to 1 MiB; 4,096 TLV
 | 0x0302 | KEY_NEXT_ACK | any peer | yes | new |
 | 0x0303 | ENROLL_CONFIRM | enrollment session, and nothing else there (9.2) | yes | new |
 | 0x0400-0x04ff | reserved for bulk operations | bulk-* | | |
+
+**What fits.** An answer is whole or TOO_LARGE. A RECORD of a zone has about 25 TLVs, and a message 4,096: a page of OBSPAGE has 128 zones at most, whatever LIMIT asks for. OBSERVATORY has 4 KiB, enough for a zone in about five views; for more the answer is TOO_LARGE with a TEXT that says to name a view. STATUS has 4 KiB: at most 2,300 octets from the Backend, and behind them the counters of `karidns-ctrl` (15).
+
+**ZONESTATUS** has the numbers as NAMED_* and behind them, as TEXT, the lines of `karictl zonestatus`: rolled back, the settings of the primary, the refresh times, the last error, the plugin. A secondary also has `expired`: a zone that has expired must not look healthy to a program.
 
 **Local only. No operation number exists for these, so they cannot be expressed on the wire:** `stop`, `trace` / `notrace`, `store compact | checkpoint | scrub`, `enroll`, `approve`, `cancel`, `peers`, `revoke`, `remove`, `rotate --server-key`, and the test-only commands (`evict`, `xfr-delay`, `xfr-fail`, `rcu-hold`). `reload -force` is also local only: it releases the zone store's guard against mass deletion.
 
@@ -1136,6 +1140,7 @@ This is the Backend/router pattern of 0.7 (`udp-receive backend`) on a small sca
 | KCW1, answers (read end) | CAP_READ, CAP_EVENT |
 | state directory | CAP_LOOKUP, CAP_READ, CAP_WRITE, CAP_SEEK, CAP_CREATE, CAP_FTRUNCATE, CAP_FSYNC, CAP_RENAMEAT_SOURCE, CAP_RENAMEAT_TARGET, CAP_UNLINKAT |
 | replay file | CAP_PREAD, CAP_PWRITE, CAP_FSYNC |
+| stdin and stdout (`/dev/null`) | CAP_READ, CAP_FSTAT; CAP_WRITE, CAP_FSTAT |
 | stderr (log pipe) | CAP_WRITE |
 
 A process that is trusted less writes to the one that is trusted more on a pipe, which carries nothing but octets. A unix socket is one-way, from the side that is trusted more; one that listens is not meant.
@@ -1193,8 +1198,9 @@ The protocol process, every bound reached at once:
 | Send pool (11.5) | 1,024 small (at most 64 per peer) + 3,072 large (at most 1,024 per peer) | 4,096 |
 | Peer keys, imported | 256 x 2 x 12 KiB | 6,144 |
 | Locators: tag keys, budgets, `last_ts` | 513 x 512 bytes, rounded up | 257 |
-| KCW1 buffers at this end | 1,024 in + 64 out | 1,088 |
-| **Total** | | **28,041 = 27.4 MiB** |
+| KCW1 buffers at this end | 257 in (the longest answer) + 257 out (32 requests of at most 8) | 514 |
+| An answer that gets the counters of this process (15) | the longest answer | 257 |
+| **Total** | | **27,724 = 27.1 MiB** |
 
 - A session's 56 KiB: 1,024 records of sent packets of 32 bytes (32; a sender has at most 1,024 packets in flight), the kept NEXT_KEY message (12), 36 stream records of 128 bytes (4.5; twice the 18 of 11.2), replay window, keys, congestion state (4), reserve (3.5).
 - With results of 4 KiB kept per request the idempotence tables alone could reach 256 x 64 x 4 KiB = 64 MiB; hence the 256-byte entries.
@@ -1204,9 +1210,22 @@ In normal use most of this is never touched, and a few MB are resident. This fit
 
 ### 14.7 Backend wire (KCW1)
 
-Two pipes between the Backend's control thread and `karidns-ctrl`, a byte stream in each direction. Frame: `"KCW1" || type (1) || reserved (3) || length (4)`, followed by the envelope of 12.2 and TLVs. The first frame each way carries the version and, from the Backend, the ceiling, which the Backend sends again after a reload. Peer name and rights travel in every request for the log.
+Two pipes between the Backend's control thread and `karidns-ctrl`, a byte stream in each direction. Frame: `"KCW1" || type (1) || reserved (3) || length of the body (4)`, then the body:
 
-- **Asynchronous in both directions.** The control thread never waits for this socket: input and output are buffered (64 KiB in, 1 MiB out), output continues on EVFILT_WRITE, and a request beyond 32 open ones gets BUSY. `karidns-ctrl` shares these 32 among the peers (12.4a) and does not normally exceed them. `ctl_send_all()` is not used here.
+| Type | Direction | Body |
+|---|---|---|
+| 1 HELLO | both, the first frame and only the first | version (2) = 1, reserved (2), ceiling (4): that of the Backend; 0 from `karidns-ctrl` |
+| 2 CEILING | Backend to `karidns-ctrl` | ceiling (4), after a reload that changed it, before the answer to a remote RELOAD or RECONFIG |
+| 3 REQUEST | `karidns-ctrl` to Backend | peer name (64), rights of the peer within the ceiling (4), reserved (4), envelope of 12.2 (40), TLVs; at most 8 KiB as a whole |
+| 4 RESPONSE | Backend to `karidns-ctrl` | envelope (40) without MORE, TLVs; at most what 12.3 gives the operation |
+| 16 to 31 | | reserved for bulk data; an error in this version, as every other type |
+
+- **Token.** The `request_id` of the inner envelope is not the peer's: it is `slot (4) || seq (8) || 0 (4)`, the place of the call and its number. A RESPONSE is taken only by the call in this slot, if it runs, has this number, and asked the Backend for this operation. Everything else is dropped, counted and logged once a minute. The answer to a call whose peer has already got TIMEOUT still arrives here: it frees the place.
+- **Whoever breaks the framing ends the connection,** since the next frame cannot be found. The Backend closes its pipes and goes on with DNS and `karictl`; `karidns-ctrl` ends, and both processes are started again with new pipes and the usual delays. An operation that runs in the Backend is not called back.
+- **The ceiling counts twice.** `karidns-ctrl` allows what the configuration pipe (14.3) and the Backend both allow. The Backend compares the rights in the request with its own ceiling again.
+- When the connection ends, the requests that wait for an answer get BACKEND_DOWN if they only read, and **TIMEOUT if they change something**: the outcome is unknown.
+
+- **Asynchronous in both directions.** The control thread never waits for `karidns-ctrl`: input and output are buffered (64 KiB in, 1 MiB out) and output continues on EVFILT_WRITE. **One request at most is started in a turn of the thread, after everything that `karictl` wants, and only when there is room for the longest answer of its operation;** until then it stays in the input, and `karidns-ctrl` shares the places among the peers (12.4a). An operation that ends later, such as RELOAD_ZONE for a zone of the database, has 4 KiB of the output reserved from its start; at most 24 of them wait at a time, a further one gets BUSY. If no octet is taken for 30 s while something waits, the Backend ends the connection. `ctl_send_all()` is not used here.
 - `reload` and `reconfig` run on the control thread as today. The answer is a later frame. While they run, `karidns-ctrl` keeps serving other peers and answers a repeated id with IN_PROGRESS.
 - Memory for these frames is taken in the control thread, not on the query path.
 - Each side treats the other's bytes as hostile: bounds checks, no trust in lengths, one fuzz harness per direction. The Backend cannot start an operation; it only answers.

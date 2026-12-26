@@ -257,8 +257,22 @@ static const char *notify_tsig_why(int tv) {
   return n ? n : "malformed TSIG";
 }
 
+/* A NOTIFY was acknowledged: counted at the zone, as notify_sent (`karictl stats`).  A zone that is not in memory has no counters.  The control thread, or the thread of the TCP exchange;
+ * one time for each NOTIFY: its place in the table is given back, or the exchange ends, with the answer */
+static void notify_count_ack(const notify_pending_t *p) {
+  zref_t zr;
+  rcu_aux_read_lock();
+  zone_db_snapshot_t *snap = acquire_retained_zone_snapshot();
+  const view_snapshot_t *v = snap ? snapshot_find_view(snap, p->view) : NULL;
+  zone_x_t *x = v && zref_find_exact(v, p->domain, &zr) && zr.entry ? zone_x_need(zr.entry) : NULL;
+  if (x) atomic_fetch_add_explicit(&x->obs.notify_ack, 1, memory_order_relaxed);
+  if (snap) release_zone_snapshot(snap);
+  rcu_aux_read_unlock();
+}
+
 /* An answer that was accepted: log it (the same words over UDP and TCP) */
 static void notify_log_answer(const notify_pending_t *p, const char *a, unsigned rcode, const char *via) {
+  if (rcode == 0) notify_count_ack(p);
   if (rcode != 0) syslog(LOG_WARNING, "[Notify] (notify.failed) zone '%s': %s answered NOTIFY%s with rcode %u", p->domain, a, via, rcode);
   else syslog(LOG_INFO, "[Notify] zone '%s': NOTIFY acknowledged by %s%s", p->domain, a, via);
 }

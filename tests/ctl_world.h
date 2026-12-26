@@ -182,7 +182,7 @@ static void w_log(void *arg, int level, const char *text) {
     snprintf(W.last_log, sizeof(W.last_log), "%s", text);
 }
 
-static const ctl_resp_cb_t W_CB = { .send = w_server_send, .allowed = w_allowed, .save_peers = w_save_peers, .save_server = w_save_server,
+static ctl_resp_cb_t W_CB = { .send = w_server_send, .allowed = w_allowed, .save_peers = w_save_peers, .save_server = w_save_server,
                                     .write_replay = w_write_replay, .exec = w_exec, .log = w_log };
 
 static void w_advance(uint64_t us) {
@@ -227,8 +227,8 @@ static void w_begin(void) {
     CHECK(w_start() == 0);
 }
 
-static int w_store_last(void *arg, uint64_t ts) {
-    (void)arg;
+static int w_store_last(void *arg, uint64_t ts, uint64_t *mono) {
+    (void)mono;
     for (int i = 0; i < W_CLIENTS; i++) {
         w_client_t *k = &W.cl[i];
         if (!k->used || &k->in != (ctl_init_t *)arg) continue;
