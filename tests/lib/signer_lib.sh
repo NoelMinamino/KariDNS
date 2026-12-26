@@ -160,6 +160,13 @@ sg_kill_tree() {
 sg_hard_kill() { sg_kill_tree "$SG_PID"; wait "$SG_SHELL" 2>/dev/null; SG_PID=""; }
 
 sg_workdir_empty() { [ -z "$(ls -A "$T/work" 2>/dev/null)" ]; }
+# sg_workdir_goes WHEN: every directory that is there now goes.  Not "it is empty": the signer can be at work on another zone at any moment (fast.test and twinfast.test are due every few seconds)
+sg_workdir_left() { for _wd in $1; do [ -e "$T/work/$_wd" ] && echo "$_wd"; done; }
+sg_workdir_goes() {
+    _wn=$(ls -A "$T/work" 2>/dev/null)
+    if sg_quiet_wait 20 '[ -z "$(sg_workdir_left "$_wn")" ]'; then pass "nothing stays in the work directory $1"
+    else fail "nothing stays in the work directory $1: $(sg_workdir_left "$_wn" | tr "\n" " ")after 20 s"; sg_logtail; fi
+}
 
 # --- zones ---------------------------------------------------------------------------------------------------------------------------------
 mkdir -p "$T/z" "$T/out"
@@ -285,7 +292,7 @@ sg_phase_algorithms() {
         sg_has "alg$a.test: the DNSKEY has algorithm $a" "$(grep -E 'DNSKEY 257 3 ' "$T/out/alg$a.test.zone" | head -1)" "DNSKEY 257 3 $a "
     done
     sg_has "ex.test: the DNSKEY has algorithm 13" "$(grep -E 'DNSKEY 257 3 ' "$T/out/ex.test.zone" | head -1)" "DNSKEY 257 3 13 "
-    if sg_workdir_empty; then pass "the work directory is empty after the zones"; else fail "work directory not empty: $(ls -A "$T/work")"; fi
+    sg_workdir_goes "after the zones"
 }
 
 # --- phase B: no loop (our own writes are not changes), a record added with `import --mode merge` is signed ---------------------------------
@@ -647,7 +654,7 @@ PrivateKey: SECRET-NOT-BASE64!' WHERE id = $kid" > /dev/null
     sg_hasnt "no key material in the state" "$(sg_state broken.test last_error)" 'SECRET-NOT-BASE64'
     sg_eq "broken.test: the signed data is the old data (every RRSIG row is unchanged)" "$(sg_sigs broken.test)" "$sig0"
     sg_eq "broken.test: the SOA serial was not touched by the signer" "$(sg_serial broken.test)" "$ser0"
-    if sg_workdir_empty; then pass "the work directory is empty after the failure"; else fail "work directory not empty: $(ls -A "$T/work")"; fi
+    sg_workdir_goes "after the failure"
     # the operator puts the key back and resets the schedule: the zone is signed, the failure is forgotten
     dbq "UPDATE cryptokeys SET content = '$orig' WHERE id = $kid" > /dev/null
     sg_due_now broken.test
