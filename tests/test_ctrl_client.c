@@ -606,6 +606,8 @@ static void call_losses(void) {
         WANT(call("{\"id\":\"1\",\"op\":\"notify\",\"zone\":\"bye.test\"}") == 0 && lines(R.out) == 1 && strstr(R.out, "\"status\":\"ok\""));
         CHECK(strcmp(z("execs"), "1") == 0);
     }
+    WANT(call("{\"id\":\"1\",\"op\":\"notify\",\"zone\":\"bye.test\"}\n{\"id\":\"2\",\"op\":\"status\"}\n{\"id\":\"3\",\"op\":\"status\"}\n{\"id\":\"4\",\"op\":\"status\"}\n{\"id\":\"5\",\"op\":\"status\"}\n{\"id\":\"6\",\"op\":\"status\"}\n"
+              "{\"id\":\"7\",\"op\":\"status\"}\n{\"id\":\"8\",\"op\":\"status\"}\n{\"id\":\"9\",\"op\":\"status\"}\n{\"id\":\"10\",\"op\":\"status\"}\n") == 0 && lines(R.out) == 10);
     /* no answer until the time is up */
     WANT(call("{\"id\":\"1\",\"op\":\"reload-zone\",\"zone\":\"hold.test\"}") == 1 && (strstr(R.out, "\"status\":\"timeout\"") || strstr(R.out, "\"status\":\"lost\"")));
     /* the server is there, and its first datagrams are lost: the same bytes come once more after a second (the time is for a slow disk) */
