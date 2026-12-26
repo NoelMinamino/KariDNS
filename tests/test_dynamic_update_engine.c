@@ -40,8 +40,15 @@ _Atomic(worker_ctx_t *) g_worker_ctxs = ATOMIC_VAR_INIT(NULL);
 int g_cwd_fd = -1;
 char g_startup_cwd[PATH_MAX] = "";
 
+static _Atomic int g_log_not_sent;         /* lines that say how many NOTIFYs a target did not get */
 void syslog(int priority, const char *format, ...) {
     (void)priority;
+    char line[1024];
+    va_list la;
+    va_start(la, format);
+    vsnprintf(line, sizeof(line), format, la);
+    va_end(la);
+    if (strstr(line, "were not sent to it")) atomic_fetch_add(&g_log_not_sent, 1);
     if (getenv("NT_DEBUG")) { /* NT_DEBUG=1 ./test_dynamic_update_engine shows what the server would have logged */
         va_list ap;
         va_start(ap, format);
@@ -2608,7 +2615,10 @@ static void nt_drain_pending(void) {
     atomic_store(&g_broker_on, 0);
     for (int k = 1; k <= 20; k++) notify_retransmit_due(tick + 1000 * k);
     tick += 1000 * 20 + 1;
-    wait_idle();
+    do {                                                   /* (a target that fails has one exchange at a time) */
+        wait_idle();
+        notify_retransmit_due(tick++);
+    } while (notify_tcp_in_flight() != 0);
     atomic_store(&g_broker_on, 1);
     peers_reset();
 }
@@ -2875,18 +2885,17 @@ static void test_notify_tcp_busy(void) {
     tzx(&nt_zone)->also_notify = big;
     tzx(&nt_zone)->also_notify_count = 64;
     send_notify_to_all(z);
-    for (int i = 0; i < 6000 && notify_tcp_in_flight() < 64; i++) usleep(1000);
-    assert(notify_tcp_in_flight() == 64);
+    assert(notify_tcp_in_flight() == 48);                  /* (16 places are for targets that have answered) */
     tzx(&nt_zone)->also_notify = nt_an;
     tzx(&nt_zone)->also_notify_count = 1;
     nt_an[0].ip = (char *)(uintptr_t)"192.0.2.200";
     nt_an[0].port = 53;
-    send_notify_to_all(z);                                 /* no room: held in the table */
-    assert(notify_tcp_in_flight() == 64);
+    send_notify_to_all(z);                                 /* no room: it waits, behind 16 others */
+    assert(notify_tcp_in_flight() == 48);
     int next = 0;
-    for (int i = 0; i < 64; i++) assert(peer_wait(i) >= 0);
+    for (int i = 0; i < 48; i++) assert(peer_wait(i) >= 0);
     notify_retransmit_due(time(NULL) + 1);                 /* still no room: held again */
-    assert(notify_tcp_in_flight() == 64);
+    assert(notify_tcp_in_flight() == 48);
     peers_close_until_idle(&next);                         /* every exchange ends (two attempts each) */
     int before = atomic_load(&g_peer_n);
     notify_retransmit_due(time(NULL) + 2);                 /* the held one starts now */
@@ -2898,88 +2907,183 @@ static void test_notify_tcp_busy(void) {
     printf("  -> NOTIFY over TCP busy passed.\n");
 }
 
-/* One target has 12 exchanges at most, and one at a time once it is quiet (nothing answered for 3 s, or a failure) until it answers; 32 wait for it then, and what waits for it holds nobody else back */
-static void nt_notify_zone(zone_db_entry_t *z, int n) {
-    static char name[64][24];
-    assert(n < 64);
-    snprintf(name[n], sizeof(name[n]), "z%d.example.", n);
-    z->domain = nt_zone.domain = name[n];
-    send_notify_to_all(z);
+/* What waits for TCP waits in the list of its target.  A target has 4 exchanges until it has answered, then 12, or 48 when no other waits; one that is late holds nobody else back, one that is quiet (nothing answered for
+ * notify-tcp-timeout, or three failures in a row) has one at a time; only when it is quiet and 1024 wait is something not sent to it, and only what has waited for a quiet one for 10 minutes is given up */
+extern int64_t g_notify_test_ahead_ms;
+static void nt_notify_zones(zone_db_entry_t *z, const char *target, int from, int n) {
+    static char name[24];
+    nt_an[0].ip = (char *)(uintptr_t)target;
+    for (int i = from; i < from + n; i++) {
+        snprintf(name, sizeof(name), "z%d.example.", i);
+        z->domain = nt_zone.domain = name;
+        send_notify_to_all(z);
+    }
+    z->domain = nt_zone.domain = "tcp.example.";
+}
+/* answers every exchange from peer k on until nothing is left; the number of the last peer and one */
+static int nt_answer_all(int k) {
+    uint8_t req[1024];
+    for (int n; (n = notify_tcp_in_flight()) > 0; k += n) {
+        for (int i = 0; i < n; i++) peer_serve(k + i, PB_OK, &nt_key, &nt_wrong, req, sizeof(req));
+        wait_idle();
+        notify_retransmit_due(time(NULL));
+    }
+    return k;
+}
+/* n exchanges that fail at once */
+static void nt_fail(int n) {
+    atomic_store(&g_broker_on, 0);
+    while (n-- > 0) {
+        notify_retransmit_due(time(NULL));
+        wait_idle();
+    }
+    atomic_store(&g_broker_on, 1);
 }
 static void test_notify_tcp_share(void) {
-    printf("[TEST] NOTIFY over TCP: the share of one target...\n");
+    printf("[TEST] NOTIFY over TCP: the list of each target...\n");
+    static const char *const A = "192.0.2.50", *const B = "192.0.2.51", *const C = "192.0.2.52", *const D = "192.0.2.53";
+    uint8_t req[1024];
     nt_ipc_open();
     nt_drain_pending();
     peers_reset();
-    const char *t[] = {"192.0.2.50"};
-    zone_db_entry_t *z = nt_setup(t, 1, true, false, 0);
-    int n = 0;
-    while (n < 43) nt_notify_zone(z, n++);
-    assert(notify_tcp_in_flight() == 12);
+    zone_db_entry_t *z = nt_setup(&A, 1, true, true, 0);
+    tzx(&nt_zone)->tsig_key = "tcpkey.example.";
+    g_log_not_sent = 0;
+    nt_notify_zones(z, A, 0, 35);
+    assert(notify_tcp_in_flight() == 4);
     assert(notify_room(time(NULL)));
-    nt_notify_zone(z, n++);                                /* 32 wait: the next zones wait too, until it is known whether the target answers */
-    assert(!notify_room(time(NULL)));
-    for (int i = 0; i < 6000 && !notify_room(time(NULL)); i++) usleep(1000);
-    assert(notify_room(time(NULL)));                       /* it does not */
-    nt_notify_zone(z, n++);                                /* the 33rd is not sent ... */
-    nt_notify_zone(z, 20);                                 /* ... and a zone that waits already keeps its turn */
+    nt_notify_zones(z, A, 35, 1);
+    nt_notify_zones(z, A, 20, 1);                          /* (it waits already) */
+    assert(!notify_room(time(NULL)));                      /* 32 wait: the next zones wait too, for a moment */
+    g_notify_test_ahead_ms = 3500;
+    assert(notify_room(time(NULL)));                       /* it is late: nobody waits for it */
+    nt_notify_zones(z, B, 0, 5);                           /* another target has its own places */
+    assert(notify_tcp_in_flight() == 8);
+    for (int i = 0; i < 8; i++) assert(peer_wait(i) >= 0);
+    /* A answers one: 12, for B waits too; the one that has waited longest is the next */
+    peer_serve(0, PB_OK_SIGNED, &nt_key, &nt_wrong, req, sizeof(req));
+    for (int i = 0; i < 6000 && notify_tcp_in_flight() > 7; i++) usleep(1000);
+    assert(notify_tcp_in_flight() == 7);
     notify_retransmit_due(time(NULL));
-    assert(notify_tcp_in_flight() == 12);
-
-    nt_an[0].ip = (char *)(uintptr_t)"192.0.2.51";         /* another target has its own share */
-    nt_notify_zone(z, n++);
-    assert(notify_tcp_in_flight() == 13);
-    uint8_t req[1024];
-    for (int i = 0; i < 13; i++) assert(peer_wait(i) >= 0);
-    nt_an[0].ip = (char *)(uintptr_t)"192.0.2.50";
-
-    /* its exchanges fail: from now on one at a time */
-    atomic_store(&g_broker_on, 0);
-    int next = 0;
-    peers_close_until_idle(&next);
-    atomic_store(&g_broker_on, 1);
-    notify_retransmit_due(time(NULL));
-    assert(notify_tcp_in_flight() == 1);
-    notify_retransmit_due(time(NULL));
-    assert(notify_tcp_in_flight() == 1);
-    /* it answers one: 12 again, in the order in which they came.  (32 waited, the first is gone, zone 20 has kept its turn) */
-    peer_serve(13, PB_OK, &nt_key, &nt_wrong, req, sizeof(req));
-    assert(memcmp(req + DNS_HEADER_SIZE, "\3z12\7example", 12) == 0);
+    assert(notify_tcp_in_flight() == 16);
+    int zones = 0;
+    for (int i = 8; i < 17; i++) {
+        const size_t rl = peer_serve(i, PB_OK_SIGNED, &nt_key, &nt_wrong, req, sizeof(req));
+        assert(tsig_verify_packet(req, rl, &nt_key, NULL, 0, NULL, 0, false, (uint8_t[64]){0}, &(size_t){0}) == 0);      /* (the key has come through the list) */
+        const int zone = atoi((const char *)req + DNS_HEADER_SIZE + 2);
+        assert(zone >= 4 && zone <= 12);
+        zones += zone;
+    }
+    assert(zones == 4 + 5 + 6 + 7 + 8 + 9 + 10 + 11 + 12);
+    for (int i = 1; i < 8; i++) peer_serve(i, PB_OK_SIGNED, &nt_key, &nt_wrong, req, sizeof(req));
     wait_idle();
     notify_retransmit_due(time(NULL));
-    assert(notify_tcp_in_flight() == 12);
-    for (int k = 14, inflight = 12; inflight > 0; k += inflight, inflight = notify_tcp_in_flight()) {
-        for (int i = 0; i < inflight; i++) {
-            peer_serve(k + i, PB_OK, &nt_key, &nt_wrong, req, sizeof(req));
-            const int zone = atoi((const char *)req + DNS_HEADER_SIZE + 2);      /* ("\3z13...") */
-            assert(k > 14 || (zone >= 13 && zone <= 24));                       /* (zone 20 is among them) */
-        }
-        wait_idle();
-        notify_retransmit_due(time(NULL));
-    }
-    assert(atomic_load(&g_peer_n) == 13 + 32);             /* the 32 that waited, each once */
+    assert(notify_tcp_in_flight() == 24);                  /* the last of B, and all 23 of A: nobody else waits */
+    for (int i = 17; i < 41; i++) peer_serve(i, PB_OK_SIGNED, &nt_key, &nt_wrong, req, sizeof(req));
+    wait_idle();
+    assert(atomic_load(&g_peer_n) == 36 + 5);              /* each zone once */
+    nt_teardown();
 
-    /* a failure says it at once, before the 3 s are over */
+    /* two failures and an answer between them do not make a target quiet, three in a row do */
     peers_reset();
-    nt_an[0].ip = (char *)(uintptr_t)"192.0.2.52";
-    for (n = 0; n < 20; n++) nt_notify_zone(z, n);
-    for (int i = 0; i < 12; i++) assert(peer_wait(i) >= 0);
+    z = nt_setup(&C, 1, true, false, 0);
     atomic_store(&g_broker_on, 0);
-    next = 0;
-    peers_close_until_idle(&next);
+    nt_notify_zones(z, C, 0, 1);
+    wait_idle();
+    nt_notify_zones(z, C, 1, 1);
+    wait_idle();
     atomic_store(&g_broker_on, 1);
+    nt_notify_zones(z, C, 2, 10);
+    assert(notify_tcp_in_flight() == 4);
+    int k = nt_answer_all(0);
+    atomic_store(&g_broker_on, 0);
+    nt_notify_zones(z, C, 0, 4);                           /* (they end while the last ones come) */
+    wait_idle();
+    nt_notify_zones(z, C, 4, 1);
+    wait_idle();
+    atomic_store(&g_broker_on, 1);
+    nt_notify_zones(z, C, 5, 10);
+    assert(notify_tcp_in_flight() == 1);
+    k = nt_answer_all(k);
+
+    /* a quiet one: silent for longer than notify-tcp-timeout, 15 s */
+    nt_notify_zones(z, D, 0, 8);
+    for (int i = 0; i < 4; i++) assert(peer_wait(k + i) >= 0);
+    g_notify_test_ahead_ms += 14000;
+    int next = k;
+    close(atomic_load(&g_peer_fd[next++]));                /* (one attempt of two) */
+    assert(peer_wait(k + 4) >= 0);
     notify_retransmit_due(time(NULL));
-    const int one = notify_tcp_in_flight();
-    assert(one == 1);
-    for (int k = 12, inflight = one; inflight > 0; k += inflight, inflight = notify_tcp_in_flight()) {
-        for (int i = 0; i < inflight; i++) peer_serve(k + i, PB_OK, &nt_key, &nt_wrong, req, sizeof(req));
-        wait_idle();
-        notify_retransmit_due(time(NULL));
-    }
-    z->domain = nt_zone.domain = "tcp.example.";
+    assert(notify_tcp_in_flight() == 4);
+    nt_notify_zones(z, D, 8, 1024 - 4);                    /* its list is full, and it is not known yet that it does not answer: the zones wait, and nothing is left out */
+    assert(!notify_room(time(NULL)));
+    nt_notify_zones(z, D, 4000, 1);
+    assert(!notify_room(time(NULL)) && g_log_not_sent == 0);
+    g_notify_test_ahead_ms += 2000;
+    assert(notify_room(time(NULL)) && g_log_not_sent == 0);
+    nt_notify_zones(z, D, 5000, 3);
+    assert(g_log_not_sent == 1);                           /* 3 are not sent to it, and a line says so, once a minute */
+    assert(notify_room(time(NULL)));
+    /* it answers: nothing more is left out, and the zones wait for it */
+    peer_serve(k + 1, PB_OK, &nt_key, &nt_wrong, req, sizeof(req));
+    for (int i = 0; i < 6000 && notify_tcp_in_flight() > 3; i++) usleep(1000);
+    assert(!notify_room(time(NULL)));
+    assert(notify_tcp_in_flight() == 48);
+
+    /* its peers go away again: three failures, one at a time.  What has waited for 10 minutes is given up, with the number in a line */
+    atomic_store(&g_broker_on, 0);
+    for (int i = k + 2; i < atomic_load(&g_peer_n); i++) if (peer_wait(i) >= 0) close(atomic_load(&g_peer_fd[i]));
+    wait_idle();
+    nt_fail(1);
+    atomic_store(&g_broker_on, 0);
+    assert(notify_room(time(NULL)));                       /* (it starts the next one) */
+    wait_idle();
+    atomic_store(&g_broker_on, 1);
+    const int seen = atomic_load(&g_peer_n);
+    notify_retransmit_due(time(NULL));
+    assert(notify_tcp_in_flight() == 1 && g_log_not_sent == 1);
+    g_notify_test_ahead_ms += 10 * 60 * 1000 + 1000;
+    assert(peer_wait(seen) >= 0);
+    atomic_store(&g_broker_on, 0);
+    close(atomic_load(&g_peer_fd[seen]));
+    wait_idle();
+    notify_retransmit_due(time(NULL));
+    assert(notify_tcp_in_flight() == 0 && g_log_not_sent == 2);
+    atomic_store(&g_broker_on, 1);
+    nt_teardown();
+
+    /* 4096 wait in all: a quiet target gives its places in the lists to the others; without one the zones wait */
+    peers_reset();
+    static const char *const many[4] = {"192.0.2.61", "192.0.2.62", "192.0.2.63", "192.0.2.64"};
+    z = nt_setup(many, 1, true, false, 0);
+    for (int i = 0; i < 4; i++) nt_notify_zones(z, many[i], 0, 1023);
+    g_notify_test_ahead_ms += 4000;
+    assert(notify_room(time(NULL)));
+    nt_notify_zones(z, B, 0, 23);                          /* 4 * 1019 + 19 */
+    assert(notify_room(time(NULL)));
+    nt_notify_zones(z, B, 23, 1);
+    assert(!notify_room(time(NULL)));
+    g_notify_test_ahead_ms += 12000;                       /* the four are quiet now */
+    g_log_not_sent = 0;
+    assert(notify_room(time(NULL)));
+    nt_notify_zones(z, C, 0, 5);                           /* 4 in flight, and one that takes the place of another's */
+    assert(notify_room(time(NULL)) && g_log_not_sent == 1);
+    /* all of it goes: failures, and 10 minutes */
+    atomic_store(&g_broker_on, 0);
+    for (int i = 0; i < atomic_load(&g_peer_n); i++) if (atomic_load(&g_peer_fd[i]) >= 0) close(atomic_load(&g_peer_fd[i]));
+    wait_idle();
+    nt_fail(4);
+    g_notify_test_ahead_ms += 10 * 60 * 1000 + 1000;
+    nt_fail(4);
+    atomic_store(&g_broker_on, 1);
+    assert(notify_tcp_in_flight() == 0 && notify_room(time(NULL)));
+    const int before = atomic_load(&g_peer_n);
+    notify_retransmit_due(time(NULL));
+    assert(notify_tcp_in_flight() == 0 && atomic_load(&g_peer_n) == before);
+    g_notify_test_ahead_ms = 0;
     nt_teardown();
     nt_ipc_close();
-    printf("  -> NOTIFY over TCP share passed.\n");
+    printf("  -> NOTIFY over TCP lists passed.\n");
 }
 
 /* L2: the list of NOTIFY destinations holds 64 addresses; a longer one leaves the others out and says so (it used to drop them without a

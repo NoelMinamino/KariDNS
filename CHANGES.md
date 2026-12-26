@@ -99,7 +99,7 @@ Differences from 0.7.2.
 - With a small `memory-limit` and steady queries, the new versions of changed database zones are served, and secondaries told, within seconds (0.7: only when the queries stopped); `notify-rate` is kept also when very many zones change, and a log line says when NOTIFYs wait for it for long.
 - With `store none`, a database zone that changed while it was being read for a query is served in its last version within seconds (0.6.0 to 0.7.2: the older version could stay until the zone changed again or left memory, also after `karictl reload`).
 - With the zone store and queries for more zones than `memory-limit` holds, the Backend needs less memory: the zones that left memory are freed at once, not once a second (4,000 zones, `memory-limit 4m`, 20,000 queries a second: 155 MB, 0.7.x: 200 MB).
-- A secondary that does not answer no longer takes the NOTIFY exchanges over TCP from the others: each has 12 of the 64 at most, and one while it is silent (0.7.x: one silent secondary could hold all 64).
+- A secondary that does not answer no longer takes the NOTIFY exchanges over TCP from the others (0.7.x: one silent secondary could hold all 64); what waits for it is sent when it answers again.
 - `karictl stats` counts the NOTIFYs that were acknowledged, also those over TCP (0.7.x: always 0).
 - A postponed `karictl reload -force` stays one when another reload comes before it is applied (0.7.x: it became an ordinary reload).
 - With a high `notify-rate`, a NOTIFY is no longer sent twice because the server lost the answer to it (about 100 answers at a time fitted); `karictl ipcstats` counts answers and NOTIFYs that were lost inside (`ipc.worker.notify.answer_dropped`, `ipc.router.notify.dropped`).

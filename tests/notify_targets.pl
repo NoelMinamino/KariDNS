@@ -1,9 +1,10 @@
 #!/usr/bin/perl
 # notify_targets.pl DIR ZONES SECONDS NAME=KIND:ADDRESS:PORT... - targets of NOTIFY for run_notify_silent_target_test.sh.  KIND:
 #   good  answers over UDP and TCP
-#   slow  answers over TCP after 200 ms
+#   slowMS     answers over TCP after MS milliseconds
+#   slowMSfN   the same, but closes the connection without an answer for every Nth zone (z<number>.test), each time; those do not count
 #   mute  takes every datagram and every connection, and never says anything; from the moment DIR/back exists it is good
-# DIR/ready is made when all of them listen.  Ends when every good one has heard of ZONES zones (DIR/back: the mute one too, counted from then), or after SECONDS; prints a line for each of them:
+# DIR/ready is made when all of them listen.  Ends when every good one has heard of ZONES zones (not while DIR/hold exists; DIR/back: the mute one too, counted from then), or after SECONDS; prints a line for each of them:
 # NAME, the zones it has heard of, the seconds from the first NOTIFY that any target got (DIR/back: from that moment) to the last new zone.
 use strict;
 use warnings;
@@ -25,7 +26,8 @@ for (@spec) {
     setsockopt($l, SOL_SOCKET, SO_REUSEADDR, 1);
     bind($l, $sa) or die "bind $_: $!";
     listen($l, 512) or die "listen: $!";
-    push @t, { name => $name, kind => $kind, u => $u, l => $l, seen => {}, last => 0 };
+    my ($ms, $nth) = $kind =~ /^slow(\d+)(?:f(\d+))?$/;
+    push @t, { name => $name, kind => $kind, u => $u, l => $l, seen => {}, last => 0, late => ($ms || 0) / 1000, nth => $nth, want => $nth ? $want - int($want / $nth) : $want };
 }
 open(my $r, '>', "$dir/ready") or die; close $r;
 
@@ -53,7 +55,7 @@ while (time < $end) {
         $t0 = time;
         for (@t) { $_->{kind} = 'good' if $_->{kind} eq 'mute'; $_->{seen} = {} }
     }
-    last if !grep { $_->{kind} ne 'mute' && keys(%{ $_->{seen} }) < $want } @t;
+    last if !-e "$dir/hold" && !grep { $_->{kind} ne 'mute' && keys(%{ $_->{seen} }) < $_->{want} } @t;
     my $rd = '';
     for (@t) { vec($rd, fileno($_->{u}), 1) = 1; vec($rd, fileno($_->{l}), 1) = 1 }
     vec($rd, $_, 1) = 1 for keys %conn;
@@ -81,9 +83,9 @@ while (time < $end) {
         next if $x->{kind} eq 'mute' || length($conn{$n}[2]) < 2 || length($conn{$n}[2]) < 2 + unpack('n', $conn{$n}[2]);
         my ($z, $ans) = notify(substr($conn{$n}[2], 2));
         delete $conn{$n};
-        if (!defined $z) { close $c; next }
+        if (!defined $z || ($x->{nth} && $z =~ /^z(\d+)\./ && $1 % $x->{nth} == 0)) { close $c; next }
         heard($x, $z);
-        push @late, [time + ($x->{kind} eq 'slow' ? 0.2 : 0), $c, pack("n", length $ans) . $ans];
+        push @late, [time + $x->{late}, $c, pack("n", length $ans) . $ans];
         @late = sort { $a->[0] <=> $b->[0] } @late;
     }
 }

@@ -83,11 +83,7 @@ typedef struct {
   size_t req_mac_len;
   uint8_t prev_mac[64];  /* その前の送信の MAC (遅れて届いた前回への応答も検証できるように) */
   size_t prev_mac_len;
-  bool tcp_stage;     /* NOTIFY over TCP: the message goes out over a TCP connection (tcp-only, or the UDP attempts are used up), see notify_tcp_start() */
-  int tcp_tries;      /* TCP attempts the stage makes: 2 for tcp-only, 1 after UDP (BIND notify_done(), see the comment above notify_tcp_start()) */
   int tcp_timeout_ms; /* notify-tcp-timeout: the time one TCP attempt (connection and answer together) may take */
-  uint64_t tcp_order; /* while it waits for a TCP exchange (tcp_waits()): the first that came is the first that goes */
-  int64_t tcp_since;  /* ... and since when its target has answered nothing over TCP while NOTIFYs wait for it (dns_mono_ms(); 0: an exchange failed) */
   int sends;          /* 送信した回数 (最初の1回を含む) */
   int max_sends;      /* 1 + notify-retries */
   int interval;       /* 次の再送までの秒数 */
@@ -298,24 +294,23 @@ static void notify_log_answer(const notify_pending_t *p, const char *a, unsigned
  * binds it before connect(), config_xfr_source_allowed()).  The Backend may not connect() itself (Capsicum): the connection comes from the
  * broker (broker_connect_opts()) like the SOA check and the transfers of a secondary, and the exchange runs in a detached thread of its own
  * (as the refresh of a secondary does, axfr_bg_thread_func()) because it waits up to notify-tcp-timeout (15 s) for a peer that is not under our control: the
- * thread works on a copy of the pending entry and logs the outcome, nothing else is shared with the control thread except the counter of
+ * thread works on a copy of the NOTIFY and logs the outcome, nothing else is shared with the control thread except the counter of
  * the threads in flight (g_notify_tcp_active), the state of its place (g_tcp_place) and g_tcp_wanted, all atomic, so no lock is needed. */
-#define NOTIFY_TCP_MAX 64         /* threads in flight; one more waits in the pending table for a free place */
-#define NOTIFY_TCP_SHARE 12       /* ... of them for one target: one that does not answer holds each for notify-tcp-timeout, and must not take them from the others */
-#define NOTIFY_TCP_QUIET_MS 3000  /* a target is quiet when its NOTIFYs have waited this long and it has answered none, or when an exchange failed: it has one at a time until it answers, */
-#define NOTIFY_TCP_QUEUE 32       /* ... and so many wait for it; the others are not sent to it (it finds the change at its next refresh) */
+#define NOTIFY_TCP_MAX 64         /* threads in flight; what finds no free place waits in the list of its target (tcp_target_t) */
 #define NOTIFY_TCP_RESP_MAX 4096  /* an answer to a NOTIFY is a header, the question and perhaps a TSIG: a longer one is not an answer */
 static _Atomic int g_notify_tcp_active;
-/* The target of each exchange in flight.  The control thread writes dest while the place is not BUSY, and reads it; the thread of the exchange only ends BUSY */
-enum { TCP_PLACE_FREE = 0, TCP_PLACE_BUSY, TCP_PLACE_FAILED, TCP_PLACE_ANSWERED /* these two: free, and notify_tcp_ends() has not seen it yet */ };
-static struct { _Atomic int state; struct sockaddr_storage dest; } g_tcp_place[NOTIFY_TCP_MAX];
-static _Atomic bool g_tcp_wanted; /* a NOTIFY waits for a place: the end of an exchange wakes the control thread */
 
 typedef struct {
-  notify_pending_t p; /* a copy: the table slot may be reused while the thread runs */
+  notify_pending_t p;
   int tries;
   int place;          /* g_tcp_place */
 } notify_tcp_job_t;
+
+/* The exchanges in flight: the thread of one only ends BUSY, everything else belongs to the control thread */
+typedef struct tcp_target_s tcp_target_t;
+enum { TCP_PLACE_FREE = 0, TCP_PLACE_BUSY, TCP_PLACE_FAILED, TCP_PLACE_ANSWERED /* these two: over, and notify_tcp_ends() has not seen it yet */ };
+static struct { _Atomic int state; tcp_target_t *target; } g_tcp_place[NOTIFY_TCP_MAX];
+static _Atomic bool g_tcp_wanted; /* a NOTIFY waits for a place: the end of an exchange wakes the control thread */
 
 int notify_tcp_in_flight(void) { return atomic_load_explicit(&g_notify_tcp_active, memory_order_acquire); }
 
@@ -448,37 +443,177 @@ static void *notify_tcp_thread(void *arg) {
   OPENSSL_cleanse(job, sizeof(*job));   /* (job->p holds the TSIG secret, as every other holder of a notify_pending_t wipes it) */
   free(job);
   const bool wanted = atomic_load_explicit(&g_tcp_wanted, memory_order_relaxed);      /* (one that is missed waits for the next tick) */
-  atomic_store_explicit(&g_tcp_place[place].state, end, memory_order_release);        /* (before the count: who is counted in finds a place) */
+  atomic_store_explicit(&g_tcp_place[place].state, end, memory_order_release);
   atomic_fetch_sub_explicit(&g_notify_tcp_active, 1, memory_order_acq_rel);
   if (wanted) notify_wake();
   return NULL;
 }
 
-/* A NOTIFY of the table that waits for its exchange over TCP */
-static bool tcp_waits(const notify_pending_t *p) { return p->used && p->tcp_stage && p->sends == 0; }
-static bool tcp_quiet(int64_t since) { return dns_mono_ms() - since >= NOTIFY_TCP_QUIET_MS; }
+/* ---- the NOTIFYs that wait for TCP: a list for each target (address and port), the control thread only ----
+ * One target that does not answer holds each thread for notify-tcp-timeout, up to two times.  So that it takes neither the threads nor the time of the others:
+ *  - a target has few places until it has answered (PROBE), then SHARE, and more when no other target waits.  Some of the 64 stay free for targets that have answered, and some for those that are asked for the first time;
+ *  - what waits for a target that is late holds back no other (notify_room());
+ *  - a target is quiet when it has answered nothing since a request was sent to it notify-tcp-timeout ago (5 s at least), or since FAILS exchanges in a row have failed.  Only the time of what was sent counts, never the wait
+ *    in the list.  It has one exchange at a time then.  Only when a quiet target has a full list is something not sent to it, and only what has waited for a quiet one for KEEP is given up.
+ * So a target that answers gets every NOTIFY, however slow it is and also when an exchange fails now and then. */
+#define NOTIFY_TCP_PROBE 4
+#define NOTIFY_TCP_SHARE 12
+#define NOTIFY_TCP_KNOWN 16         /* places that only targets which have answered may have */
+#define NOTIFY_TCP_FRESH 16         /* places that quiet targets may not have, beside those */
+#define NOTIFY_TCP_FAILS 3
+#define NOTIFY_TCP_STALL_MS 3000
+#define NOTIFY_TCP_QUIET_MS 5000
+#define NOTIFY_TCP_KEEP_MS (10 * 60 * 1000)
+#define NOTIFY_TCP_IDLE_MS (60 * 1000)
+#define NOTIFY_TCP_LIST 1024        /* for one target (some 200 octets each) */
+#define NOTIFY_TCP_LISTS 4096       /* for all */
 
-/* How many wait for this target, and since when it is asked in vain (now: nothing waits) */
-static int notify_tcp_queue(const struct sockaddr_storage *dest, int64_t *since) {
-  int n = 0;
-  *since = dns_mono_ms();
-  for (int i = 0; i < NOTIFY_PENDING_MAX; i++) {
-    const notify_pending_t *const p = &g_notify_pending[i];
-    if (!tcp_waits(p) || !sockaddr_equal(&p->dest, (const struct sockaddr *)dest)) continue;
-    if (p->tcp_since < *since) *since = p->tcp_since;
-    n++;
+typedef struct tcp_wait_s {
+  struct tcp_wait_s *next;
+  uint64_t order;
+  int64_t at_ms;
+  size_t size;                      /* of the allocation: it holds a TSIG secret, and is wiped */
+  uint32_t hash;                    /* dns_name_hash_ci() of the zone */
+  int tries, timeout_ms;            /* tries: 2 for tcp-only, 1 after UDP (BIND notify_done(), see above) */
+  bool has_src, is_signed;
+  uint8_t src[16];
+  uint16_t pkt_len, secret_len;
+  uint8_t b[];                      /* the unsigned message, the secret, then with a NUL each: zone, view, key name, algorithm */
+} tcp_wait_t;
+
+struct tcp_target_s {
+  tcp_target_t *next;
+  struct sockaddr_storage dest;
+  socklen_t dest_len;
+  tcp_wait_t *first, **last;
+  int waiting, busy;                /* in the list, in flight */
+  int fails;                        /* in a row, without an answer between them */
+  bool answered;
+  int timeout_ms;
+  int64_t asked_ms;                 /* it has been asked since then and has not answered (0: nothing is open) */
+  int64_t quiet_ms;                 /* when it was first seen to be quiet, 0: it is not */
+  int64_t used_ms;                  /* when something waited or was in flight last */
+  unsigned not_sent;                /* since the last line about it */
+  int64_t said_ms;
+};
+static tcp_target_t *g_tcp_targets;
+static int g_tcp_waiting;           /* in all lists */
+
+#ifdef KARIDNS_UNIT_TEST
+int64_t g_notify_test_ahead_ms;                          /* tests: the clock of the lists is so much ahead */
+static int64_t tcp_now(void) { return dns_mono_ms() + g_notify_test_ahead_ms; }
+#else
+static int64_t tcp_now(void) { return dns_mono_ms(); }
+#endif
+
+static bool tcp_open_for(const tcp_target_t *t, int64_t ms) { return t->asked_ms != 0 && tcp_now() - t->asked_ms >= ms; }
+static bool tcp_quiet(const tcp_target_t *t) { return t->fails >= NOTIFY_TCP_FAILS || tcp_open_for(t, t->timeout_ms > NOTIFY_TCP_QUIET_MS ? t->timeout_ms : NOTIFY_TCP_QUIET_MS); }
+static bool tcp_stalled(const tcp_target_t *t) { return tcp_open_for(t, NOTIFY_TCP_STALL_MS) || tcp_quiet(t); }
+
+/* The first of the list of t leaves it.  The caller frees it with tcp_wait_free() */
+static tcp_wait_t *tcp_wait_pop(tcp_target_t *t) {
+  tcp_wait_t *const w = t->first;
+  t->first = w->next;
+  if (!t->first) t->last = &t->first;
+  t->waiting--;
+  g_tcp_waiting--;
+  return w;
+}
+static void tcp_wait_free(tcp_wait_t *w) {
+  OPENSSL_cleanse(w, w->size);
+  free(w);
+}
+
+/* So many NOTIFYs are not sent to t.  A line with the number, once a minute, and one when the target is forgotten (end) */
+static void tcp_not_sent(tcp_target_t *t, unsigned n, bool end) {
+  t->not_sent += n;
+  if (t->not_sent == 0 || (!end && t->said_ms != 0 && tcp_now() - t->said_ms < 60000)) return;
+  char a[INET6_ADDRSTRLEN + 16];
+  sockaddr_to_text(&t->dest, a, sizeof(a));
+  syslog(LOG_WARNING, "[Notify] (notify.failed) %s does not answer: %u NOTIFY(s) over TCP were not sent to it, %d wait (said once a minute); it finds those changes at its next refresh", a, t->not_sent, t->waiting);
+  t->not_sent = 0;
+  t->said_ms = tcp_now();
+}
+
+static tcp_target_t *tcp_longest_quiet(void) {
+  tcp_target_t *q = NULL;
+  for (tcp_target_t *t = g_tcp_targets; t; t = t->next)
+    if (t->waiting > (q ? q->waiting : 0) && tcp_quiet(t)) q = t;
+  return q;
+}
+
+static tcp_target_t *tcp_target_of(const notify_pending_t *p, bool silent) {
+  tcp_target_t *t = g_tcp_targets;
+  while (t && !sockaddr_equal(&t->dest, (const struct sockaddr *)&p->dest)) t = t->next;
+  if (!t && (t = calloc(1, sizeof(*t))) != NULL) {
+    t->dest = p->dest;
+    t->dest_len = p->dest_len;
+    t->last = &t->first;
+    t->used_ms = tcp_now();
+    t->fails = silent ? NOTIFY_TCP_FAILS : 0;
+    t->next = g_tcp_targets;
+    g_tcp_targets = t;
   }
-  return n;
+  if (t && p->tcp_timeout_ms > t->timeout_ms) t->timeout_ms = p->tcp_timeout_ms;
+  return t;
 }
 
-/* p begins to wait: behind the others of its target */
-static void notify_tcp_wait_begin(notify_pending_t *p) {
+/* The NOTIFY in p joins the list of its target; silent: that has not answered it over UDP.  The same zone waits there once.  false: it is not sent (logged) */
+static bool notify_tcp_add(const notify_pending_t *p, int tries, time_t now, bool silent) {
   static uint64_t order;
-  (void)notify_tcp_queue(&p->dest, &p->tcp_since);
-  p->tcp_order = ++order;
+  tcp_target_t *const t = tcp_target_of(p, silent);
+  const uint32_t hash = dns_name_hash_ci(p->domain);
+  if (t) {
+    for (const tcp_wait_t *w = t->first; w; w = w->next) {
+      const char *const zone = (const char *)w->b + w->pkt_len + w->secret_len;
+      if (w->hash == hash && domain_names_match_ci(zone, p->domain) && strcmp(zone + strlen(zone) + 1, p->view) == 0) return true;
+    }
+    if (tcp_quiet(t) && (t->waiting >= NOTIFY_TCP_LIST || g_tcp_waiting >= NOTIFY_TCP_LISTS)) {
+      (void)xfr_rl_take(&g_notify_rl, g_notify_rate, now);      /* (what is not sent goes no faster than what is: notify_room()) */
+      tcp_not_sent(t, 1, false);
+      return false;
+    }
+    tcp_target_t *const q = g_tcp_waiting >= NOTIFY_TCP_LISTS ? tcp_longest_quiet() : NULL;
+    if (q) {
+      tcp_wait_free(tcp_wait_pop(q));
+      tcp_not_sent(q, 1, false);
+    }
+  }
+  const char *const text[] = { p->domain, p->view, p->key_name, p->key_alg };
+  size_t size = sizeof(tcp_wait_t) + p->unsigned_len + p->key_secret_len;
+  for (int i = 0; i < 4; i++) size += strlen(text[i]) + 1;
+  tcp_wait_t *const w = t ? calloc(1, size) : NULL;
+  if (!w) {
+    syslog(LOG_ERR, "[Notify] (notify.failed) zone '%s': out of memory; NOTIFY over TCP not sent", p->domain);
+    return false;
+  }
+  w->order = ++order;
+  w->at_ms = tcp_now();
+  w->size = size;
+  w->hash = hash;
+  w->tries = tries;
+  w->timeout_ms = p->tcp_timeout_ms;
+  w->has_src = p->has_src;
+  w->is_signed = p->is_signed;
+  memcpy(w->src, p->src, sizeof(w->src));
+  w->pkt_len = (uint16_t)p->unsigned_len;
+  w->secret_len = (uint16_t)p->key_secret_len;
+  memcpy(w->b, p->pkt, p->unsigned_len);
+  memcpy(w->b + p->unsigned_len, p->key_secret, p->key_secret_len);
+  char *b = (char *)w->b + p->unsigned_len + p->key_secret_len;
+  for (int i = 0; i < 4; i++) {
+    const size_t n = strlen(text[i]) + 1;
+    memcpy(b, text[i], n);
+    b += n;
+  }
+  *t->last = w;
+  t->last = &w->next;
+  t->waiting++;
+  g_tcp_waiting++;
+  return true;
 }
 
-/* The exchanges that have ended since the last call: a target that has answered one is not quiet, one that has only failed is.  false: none */
+/* The exchanges that have ended since the last call; first the failed ones: an answer beside them counts more.  false: none has ended */
 static bool notify_tcp_ends(void) {
   bool any = false;
   for (int end = TCP_PLACE_FAILED; end <= TCP_PLACE_ANSWERED; end++)
@@ -486,39 +621,73 @@ static bool notify_tcp_ends(void) {
       if (atomic_load_explicit(&g_tcp_place[k].state, memory_order_acquire) != end) continue;
       atomic_store_explicit(&g_tcp_place[k].state, TCP_PLACE_FREE, memory_order_relaxed);
       any = true;
-      for (int i = 0; i < NOTIFY_PENDING_MAX; i++) {
-        notify_pending_t *const p = &g_notify_pending[i];
-        if (tcp_waits(p) && sockaddr_equal(&p->dest, (const struct sockaddr *)&g_tcp_place[k].dest)) p->tcp_since = end == TCP_PLACE_ANSWERED ? dns_mono_ms() : 0;
+      tcp_target_t *const t = g_tcp_place[k].target;
+      t->busy--;
+      if (end == TCP_PLACE_ANSWERED) {
+        t->answered = true;
+        t->fails = 0;
+        t->quiet_ms = 0;
+        t->asked_ms = t->busy > 0 ? tcp_now() : 0;
+        continue;
       }
+      if (t->fails < NOTIFY_TCP_FAILS) t->fails++;
+      if (t->busy == 0) t->asked_ms = 0;
     }
   return any;
 }
 
-/* Room for one more TCP exchange with this target (only the control thread adds to the count, so a true answer holds until it calls notify_tcp_start()) */
-static bool notify_tcp_room(const struct sockaddr_storage *dest, int64_t since) {
-  if (atomic_load_explicit(&g_notify_tcp_active, memory_order_acquire) >= NOTIFY_TCP_MAX) return false;
-  int n = 0;
-  for (int k = 0; k < NOTIFY_TCP_MAX; k++)
-    n += atomic_load_explicit(&g_tcp_place[k].state, memory_order_acquire) == TCP_PLACE_BUSY && sockaddr_equal(&g_tcp_place[k].dest, (const struct sockaddr *)dest);
-  return n < (tcp_quiet(since) ? 1 : NOTIFY_TCP_SHARE);
+/* Once a second: what has waited too long for a quiet target, and the targets that nothing was sent to for IDLE (until then it is known how they answer) */
+static void notify_tcp_sweep(void) {
+  const int64_t now = tcp_now();
+  for (tcp_target_t **pp = &g_tcp_targets; *pp;) {
+    tcp_target_t *const t = *pp;
+    if (!tcp_quiet(t)) t->quiet_ms = 0;
+    else if (t->quiet_ms == 0) t->quiet_ms = now;
+    unsigned old = 0;
+    while (t->quiet_ms != 0 && now - t->quiet_ms >= NOTIFY_TCP_KEEP_MS && t->first && now - t->first->at_ms >= NOTIFY_TCP_KEEP_MS) {
+      tcp_wait_free(tcp_wait_pop(t));
+      old++;
+    }
+    if (t->waiting > 0 || t->busy > 0) t->used_ms = now;
+    const bool gone = now - t->used_ms >= NOTIFY_TCP_IDLE_MS;
+    tcp_not_sent(t, old, gone);
+    if (!gone) {
+      pp = &t->next;
+      continue;
+    }
+    *pp = t->next;
+    free(t);
+  }
 }
 
-/* Start the TCP exchange for the NOTIFY in p.  1 = started (the thread logs the outcome); 0 = no room, try again later; -1 = could not start (logged). */
-static int notify_tcp_start(const notify_pending_t *p) {
-  if (!xfr_counter_acquire(&g_notify_tcp_active, NOTIFY_TCP_MAX)) return 0;
-  notify_tcp_job_t *job = malloc(sizeof(*job));
+/* Start the exchange for w with t; place k is free.  false: it could not be started (logged) */
+static bool notify_tcp_start(tcp_target_t *t, const tcp_wait_t *w, int k) {
+  const char *const zone = (const char *)w->b + w->pkt_len + w->secret_len, *const view = zone + strlen(zone) + 1, *const key = view + strlen(view) + 1, *const alg = key + strlen(key) + 1;
+  notify_tcp_job_t *job = calloc(1, sizeof(*job));
   if (!job) {
-    atomic_fetch_sub_explicit(&g_notify_tcp_active, 1, memory_order_acq_rel);
-    syslog(LOG_ERR, "[Notify] (notify.failed) zone '%s': out of memory; NOTIFY over TCP not sent", p->domain);
-    return -1;
+    syslog(LOG_ERR, "[Notify] (notify.failed) zone '%s': out of memory; NOTIFY over TCP not sent", zone);
+    return false;
   }
-  job->p = *p;
-  job->tries = p->tcp_tries > 0 ? p->tcp_tries : 1;
-  int k = 0;
-  while (atomic_load_explicit(&g_tcp_place[k].state, memory_order_acquire) == TCP_PLACE_BUSY) k++;      /* (there is one: see the end of notify_tcp_thread()) */
-  g_tcp_place[k].dest = p->dest;
-  atomic_store_explicit(&g_tcp_place[k].state, TCP_PLACE_BUSY, memory_order_relaxed);
+  notify_pending_t *const p = &job->p;
+  p->dest = t->dest;
+  p->dest_len = t->dest_len;
+  p->has_src = w->has_src;
+  memcpy(p->src, w->src, sizeof(p->src));
+  memcpy(p->pkt, w->b, w->pkt_len);
+  p->pkt_len = p->unsigned_len = w->pkt_len;
+  p->is_signed = w->is_signed;
+  memcpy(p->key_secret, w->b + w->pkt_len, w->secret_len);
+  p->key_secret_len = w->secret_len;
+  (void)strlcpy(p->domain, zone, sizeof(p->domain));
+  (void)strlcpy(p->view, view, sizeof(p->view));
+  (void)strlcpy(p->key_name, key, sizeof(p->key_name));
+  (void)strlcpy(p->key_alg, alg, sizeof(p->key_alg));
+  p->tcp_timeout_ms = w->timeout_ms;
+  job->tries = w->tries;
   job->place = k;
+  g_tcp_place[k].target = t;
+  atomic_store_explicit(&g_tcp_place[k].state, TCP_PLACE_BUSY, memory_order_relaxed);
+  atomic_fetch_add_explicit(&g_notify_tcp_active, 1, memory_order_acq_rel);
   pthread_attr_t attr;
   pthread_attr_init(&attr);
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
@@ -531,55 +700,61 @@ static int notify_tcp_start(const notify_pending_t *p) {
     free(job);
     atomic_store_explicit(&g_tcp_place[k].state, TCP_PLACE_FREE, memory_order_relaxed);
     atomic_fetch_sub_explicit(&g_notify_tcp_active, 1, memory_order_acq_rel);
-    syslog(LOG_ERR, "[Notify] (notify.failed) zone '%s': cannot start a thread; NOTIFY over TCP not sent", p->domain);
-    return -1;
+    syslog(LOG_ERR, "[Notify] (notify.failed) zone '%s': cannot start a thread; NOTIFY over TCP not sent", zone);
+    return false;
   }
-  return 1;
+  t->busy++;
+  if (t->asked_ms == 0) t->asked_ms = tcp_now();
+  return true;
 }
 
-/* The NOTIFY of p goes out now: a UDP datagram, or the TCP exchange (p leaves the table: the thread has a copy).  The caller has taken the
- * notify-rate token and, for TCP, checked notify_tcp_room(). */
-static void notify_xmit(notify_pending_t *p, time_t now) {
-  if (!p->tcp_stage) {
-    send_single_notify(p->pkt, p->pkt_len, (const struct sockaddr *)&p->dest, p->dest_len, p->has_src, p->src);
-    return;
+/* The target whose turn it is: of those that may have one more place, the one whose first NOTIFY has waited longest.  NULL: none */
+static tcp_target_t *tcp_next_target(void) {
+  int busy = 0, unknown = 0, quiet = 0, want = 0;      /* unknown: with those that have not answered, quiet ones or not; want: targets that wait and are not quiet */
+  for (const tcp_target_t *t = g_tcp_targets; t; t = t->next) {
+    const bool q = tcp_quiet(t);
+    busy += t->busy;
+    if (q) quiet += t->busy;
+    if (q || !t->answered) unknown += t->busy;
+    want += t->waiting > 0 && !q;
   }
-  if (notify_tcp_start(p) == 0) { /* cannot happen after notify_tcp_room(); held for the next tick */
-    p->sends = 0;
-    p->next_time = now + 1;
-    return;
+  tcp_target_t *best = NULL;
+  for (tcp_target_t *t = g_tcp_targets; t; t = t->next) {
+    if (t->waiting == 0 || busy >= NOTIFY_TCP_MAX || (best && best->first->order < t->first->order)) continue;
+    const bool q = tcp_quiet(t);
+    if ((q || !t->answered) && unknown >= NOTIFY_TCP_MAX - NOTIFY_TCP_KNOWN) continue;
+    if (q && quiet >= NOTIFY_TCP_MAX - NOTIFY_TCP_KNOWN - NOTIFY_TCP_FRESH) continue;
+    if (t->busy < (q ? 1 : !t->answered ? NOTIFY_TCP_PROBE : want == 1 ? NOTIFY_TCP_MAX - NOTIFY_TCP_KNOWN : NOTIFY_TCP_SHARE)) best = t;
   }
-  notify_slot_release(p);
+  return best;
 }
 
-/* The UDP attempts did not get the NOTIFY answered (or the answer was no good): the message is made over TCP once (BIND notify_done()) */
+/* The NOTIFYs that wait for TCP, as far as there are places for their targets and notify-rate allows */
+static void notify_tcp_due(time_t now) {
+  (void)notify_tcp_ends();
+  for (;;) {
+    tcp_target_t *const t = tcp_next_target();
+    int k = 0;
+    while (k < NOTIFY_TCP_MAX && atomic_load_explicit(&g_tcp_place[k].state, memory_order_acquire) != TCP_PLACE_FREE) k++;
+    if (!t || k == NOTIFY_TCP_MAX || !xfr_rl_take(&g_notify_rl, g_notify_rate, now)) break;
+    tcp_wait_t *const w = tcp_wait_pop(t);
+    (void)notify_tcp_start(t, w, k);
+    tcp_wait_free(w);
+  }
+  atomic_store_explicit(&g_tcp_wanted, g_tcp_waiting > 0, memory_order_relaxed);
+}
+
+/* The NOTIFY of p goes out now.  The caller has taken the notify-rate token. */
+static void notify_xmit(notify_pending_t *p) { send_single_notify(p->pkt, p->pkt_len, (const struct sockaddr *)&p->dest, p->dest_len, p->has_src, p->src); }
+
+/* The UDP attempts did not get the NOTIFY answered (or the answer was no good): the message is made over TCP once (BIND notify_done()).  It leaves the table; the caller calls notify_tcp_due() */
 static void notify_to_tcp(notify_pending_t *p, time_t now, bool bad_answer) {
   char a[INET6_ADDRSTRLEN + 16];
   sockaddr_to_text(&p->dest, a, sizeof(a));
-  int64_t since;
-  if (notify_tcp_queue(&p->dest, &since) >= NOTIFY_TCP_QUEUE) {
-    syslog(LOG_WARNING, "[Notify] (notify.failed) zone '%s': no usable answer from %s after %d NOTIFY message(s); it is not tried over TCP, where %d others wait for this address", p->domain, a, p->sends, NOTIFY_TCP_QUEUE);
-    notify_slot_release(p);
-    return;
-  }
   if (bad_answer) syslog(LOG_NOTICE, "[Notify] zone '%s': the answer from %s was no good; retrying over TCP", p->domain, a);
   else syslog(LOG_NOTICE, "[Notify] zone '%s': no answer from %s after %d NOTIFY message(s); retrying over TCP", p->domain, a, p->sends);
-  notify_tcp_wait_begin(p);
-  p->tcp_stage = true;
-  p->tcp_tries = 1;
-  p->sends = 0; /* "not sent yet": notify_retransmit_due() sends it with the notify-rate budget */
-  p->next_time = now;
-}
-
-/* false, for notify_send_to(): this target gets no NOTIFY of the zone */
-static bool notify_tcp_not_sent(const char *domain, const struct sockaddr_storage *dest) {
-  static _Atomic int64_t said;
-  if (dns_said_once_per(&said, dns_mono_ms(), 60000)) {
-    char a[INET6_ADDRSTRLEN + 16];
-    sockaddr_to_text(dest, a, sizeof(a));
-    syslog(LOG_WARNING, "[Notify] zone '%s': too many NOTIFYs awaiting an answer; NOTIFY to %s over TCP is not sent (said once a minute)", domain, a);
-  }
-  return false;
+  (void)notify_tcp_add(p, 1, now, !bad_answer);
+  notify_slot_release(p);
 }
 
 #ifdef KARIDNS_UNIT_TEST
@@ -599,7 +774,7 @@ static bool notify_send_to(const char *domain, const char *view_name, const stru
 #endif
   socklen_t dlen = dest->ss_family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6);
   notify_pending_t *slot = NULL;
-  for (int i = 0; i < NOTIFY_PENDING_MAX; i++) {
+  for (int i = 0; i < NOTIFY_PENDING_MAX && !tcp_only; i++) {
     notify_pending_t *p = &g_notify_pending[i];
     if (p->used && sockaddr_equal(&p->dest, (const struct sockaddr *)dest) && domain_names_match_ci(p->domain, domain) &&
         strcmp(p->view, view_name ? view_name : "") == 0) {
@@ -610,18 +785,7 @@ static bool notify_send_to(const char *domain, const char *view_name, const stru
   }
   notify_pending_t tmp;
   bool tracked = slot != NULL;
-  /* tcp-only: behind those that wait for this target already.  When it is quiet, only so many wait */
-  int64_t since = 0;
-  uint64_t order = 0;
-  bool alone = true;
-  if (tcp_only) {
-    (void)notify_tcp_ends();
-    const int queue = notify_tcp_queue(dest, &since);
-    if (slot && tcp_waits(slot)) order = slot->tcp_order;      /* (the same zone: it keeps its turn) */
-    else if (queue >= NOTIFY_TCP_QUEUE && tcp_quiet(since)) return notify_tcp_not_sent(domain, dest);
-    alone = queue == (order ? 1 : 0);
-  }
-  if (!slot) slot = &tmp; /* 表が一杯: 1回だけ送る */
+  if (!slot) slot = &tmp; /* 表が一杯: 1回だけ送る (tcp-only: it waits in the list of its target, not in the table) */
   /* (R2-9) a slot of the table that is made again is counted again when it is used; tmp is not in the table (and not set yet) */
   if (tracked && slot->used) notify_count_dec();
   memset(slot, 0, sizeof(*slot));
@@ -670,33 +834,23 @@ static bool notify_send_to(const char *domain, const char *view_name, const stru
   slot->interval = nr->interval;
   slot->exponential = nr->backoff == NOTIFY_BACKOFF_EXPONENTIAL;
   time_t now = time(NULL);
-  /* tcp-only (the `server` statement): the NOTIFY goes over TCP from the start, two attempts (see the comment above notify_tcp_start()) */
-  slot->tcp_stage = tcp_only;
-  slot->tcp_tries = tcp_only ? 2 : 1;
   slot->tcp_timeout_ms = (nr->tcp_timeout > 0 ? nr->tcp_timeout : NOTIFY_TCP_TIMEOUT_DEFAULT) * 1000;
-  /* notify-rate: at most that many NOTIFY messages a second.  One over the budget is sent by notify_retransmit_due() at a later tick, with
-   * sends == 0 ("not sent yet"); when the table of pending NOTIFYs is full (not tracked) it cannot wait and goes now.  A TCP exchange also
-   * waits for a free place among the threads in flight. */
-  bool room = !slot->tcp_stage || (alone && notify_tcp_room(dest, since));
-  if (!tracked && !room) {
+  /* tcp-only (the `server` statement): the NOTIFY goes over TCP from the start, two attempts ("NOTIFY over TCP" above) */
+  if (tcp_only) {
+    const bool taken = notify_tcp_add(slot, 2, now, false);
     OPENSSL_cleanse(slot->key_secret, sizeof(slot->key_secret));
-    return notify_tcp_not_sent(domain, dest);
+    notify_tcp_due(now);
+    return taken;
   }
-  if (tcp_only && tracked) {
-    notify_tcp_wait_begin(slot);
-    if (order) {
-      slot->tcp_order = order;
-      slot->tcp_since = since;
-    }
-    if (!room) atomic_store_explicit(&g_tcp_wanted, true, memory_order_relaxed);
-  }
+  /* notify-rate: at most that many NOTIFY messages a second.  One over the budget is sent by notify_retransmit_due() at a later tick, with
+   * sends == 0 ("not sent yet"); when the table of pending NOTIFYs is full (not tracked) it cannot wait and goes now. */
   slot->used = tracked;
   if (tracked) atomic_fetch_add_explicit(&g_notify_pending_count, 1, memory_order_release);   /* (R2-9: before the message goes out, so a worker sees it when the answer comes) */
-  const bool token = room && xfr_rl_take(&g_notify_rl, rate, now);       /* (one that cannot wait counts too: notify_room()) */
+  const bool token = xfr_rl_take(&g_notify_rl, rate, now);       /* (one that cannot wait counts too: notify_room()) */
   if (!tracked || token) {
     slot->sends = 1;
     slot->next_time = now + slot->interval;
-    notify_xmit(slot, now);
+    notify_xmit(slot);
   } else {
     slot->sends = 0;
     slot->next_time = now + 1;
@@ -713,61 +867,38 @@ static bool notify_send_to(const char *domain, const char *view_name, const stru
   return true;
 }
 
-static void notify_tcp_due(time_t now);
 /* May the NOTIFYs of one more zone go out now?  Not while NOTIFYs that were made wait for notify-rate in the table of pending ones: more would only push it over, and one that finds the table full goes out past the rate.
- * With the table full of NOTIFYs that await their answers (a secondary that is away) the others still go, as far as notify-rate allows.  So they do while a target that does not answer has NOTIFYs waiting for TCP:
- * those of a tcp-only target that is quiet, and those that had no answer over UDP. */
+ * With the table full of NOTIFYs that await their answers (a secondary that is away) the others still go, as far as notify-rate allows.
+ * The same for what waits for TCP, as long as its target answers: a slow one gets the NOTIFY of every zone, and the zones wait where there is room for them.  One that does not (tcp_stalled()) holds nobody up: up to
+ * NOTIFY_TCP_LIST wait for it aside.  When that is not enough either, the zones wait until it is known (tcp_quiet()), and what is then not sent to it takes its share of notify-rate. */
 #define NOTIFY_HELD_MAX 32
 bool notify_room(time_t now) {
   int held = 0, nfree = 0;
+  bool skips = false;
   if (notify_tcp_ends()) notify_tcp_due(now);      /* (those that wait go first: a zone more would wait behind them) */
+  for (const tcp_target_t *t = g_tcp_targets; t; t = t->next) {
+    if (!tcp_stalled(t)) held += t->waiting;
+    if (t->waiting < NOTIFY_TCP_LIST) continue;
+    if (!tcp_quiet(t)) return false;
+    skips = true;
+  }
+  if (g_tcp_waiting >= NOTIFY_TCP_LISTS && !tcp_longest_quiet()) return false;
+  if (skips && g_notify_rl.sec == now && g_notify_rl.used >= (g_notify_rate ? g_notify_rate : 1)) return false;
   for (int i = 0; i < NOTIFY_PENDING_MAX; i++) {
-    const notify_pending_t *const p = &g_notify_pending[i];
-    if (!p->used) nfree++;
-    else if (p->sends == 0) held += !p->tcp_stage || (p->tcp_tries > 1 && !tcp_quiet(p->tcp_since));
+    if (!g_notify_pending[i].used) nfree++;
+    else if (g_notify_pending[i].sends == 0) held++;
   }
   if (held >= NOTIFY_HELD_MAX) return false;
   return nfree > 0 || g_notify_rl.sec != now || g_notify_rl.used < (g_notify_rate ? g_notify_rate : 1);
 }
 uint32_t notify_rate_now(void) { return g_notify_rate; }
 
-/* The NOTIFYs that wait for TCP, in their order, as far as there are places for their targets and notify-rate allows */
-static void notify_tcp_due(time_t now) {
-  atomic_store_explicit(&g_tcp_wanted, false, memory_order_relaxed);
-  (void)notify_tcp_ends();
-  for (;;) {
-    notify_pending_t *first = NULL;
-    bool waits = false;
-    for (int i = 0; i < NOTIFY_PENDING_MAX; i++) {
-      notify_pending_t *const p = &g_notify_pending[i];
-      if (!tcp_waits(p)) continue;
-      waits = true;
-      if ((!first || p->tcp_order < first->tcp_order) && notify_tcp_room(&p->dest, p->tcp_since)) first = p;
-    }
-    if (!first) {
-      if (waits) atomic_store_explicit(&g_tcp_wanted, true, memory_order_relaxed);
-      return;
-    }
-    if (!xfr_rl_take(&g_notify_rl, g_notify_rate, now)) {      /* (it is notify-rate that they wait for, not their targets) */
-      for (int i = 0; i < NOTIFY_PENDING_MAX; i++) {
-        notify_pending_t *const p = &g_notify_pending[i];
-        if (tcp_waits(p) && !tcp_quiet(p->tcp_since) && notify_tcp_room(&p->dest, p->tcp_since)) p->tcp_since = dns_mono_ms();
-      }
-      return;
-    }
-    first->sends = 1;
-    notify_xmit(first, now);
-    if (tcp_waits(first)) return;          /* (it could not start) */
-  }
-}
-
 void notify_retransmit_due(time_t now) {
   for (int i = 0; i < NOTIFY_PENDING_MAX; i++) {
     notify_pending_t *p = &g_notify_pending[i];
-    if (!p->used || tcp_waits(p) || now < p->next_time) continue;
+    if (!p->used || now < p->next_time) continue;
     if (p->sends > 0 && p->sends >= p->max_sends) {
-      /* BIND notify_done(): a NOTIFY that got no answer over UDP is made once more over TCP; one that was over TCP already is gone with its
-       * thread (notify_xmit()), so this is the end of the UDP attempts */
+      /* BIND notify_done(): a NOTIFY that got no answer over UDP is made once more over TCP */
       notify_to_tcp(p, now, false);
       continue;
     }
@@ -783,7 +914,7 @@ void notify_retransmit_due(time_t now) {
       }
       p->sends = 1;
       p->next_time = now + p->interval;
-      notify_xmit(p, now);
+      notify_xmit(p);
       continue;
     }
     /* 同じ ID で送り直す (RFC 1996 §3.6 の照合は ID で行う)。署名は今の時刻で付け直す */
@@ -798,6 +929,7 @@ void notify_retransmit_due(time_t now) {
     }
     p->next_time = now + p->interval;
   }
+  notify_tcp_sweep();
   notify_tcp_due(now);
 }
 
@@ -821,7 +953,8 @@ void notify_handle_response(const uint8_t *msg, size_t len, const struct sockadd
       if (tv != 0) {
         syslog(LOG_WARNING, "[Notify] zone '%s': ignoring NOTIFY answer from %s that fails TSIG verification "
                "with key '%s' (%s, rcode %u)", p->domain, a, p->key_name, notify_tsig_why(tv), rcode);
-        if (!p->tcp_stage) notify_to_tcp(p, time(NULL), true);
+        notify_to_tcp(p, time(NULL), true);
+        notify_tcp_due(time(NULL));
         return;
       }
     }

@@ -1,10 +1,10 @@
 #!/bin/sh
 # run_notify_silent_target_test.sh - one NOTIFY target that does not answer must not hold back the others (0.8).
 #   ZONES zones change at once (karictl reload), notify-rate RATE, `notify explicit`.  The healthy target hears of every zone in about the time that notify-rate needs for all first messages, beside
-#   a second healthy one, one that is silent over UDP (each NOTIFY is then tried once over TCP), one that is silent and `tcp-only`, one where nobody listens, and with two silent ones of three.
-#   A target with `tcp-only` that answers slowly gets all of them too, none is left out.
-#   A target that comes back gets its NOTIFYs again.  The log does not grow with what is not sent.
-# The targets are tests/notify_targets.pl on 127.0.0.1 and ::1 (`tcp-only` of the server statement is a matter of the address).  SKIP (exit 0) without ::1 or perl.  About 2 minutes.
+#   a second healthy one, one that is silent over UDP (each NOTIFY is then tried once over TCP), one that is silent and `tcp-only`, one where nobody listens, and with two and six silent ones.
+#   A target with `tcp-only` that answers gets all of them, none is left out: one that needs 200 ms, 1 s or 3.5 s, and one where every 25th exchange fails.
+#   A target that comes back gets what has waited for it.  What is not sent to a silent one (more than 1024 wait) is counted in the log, not told zone by zone.
+# The targets are tests/notify_targets.pl on 127.0.0.1 and ::1 (`tcp-only` of the server statement is a matter of the address).  SKIP (exit 0) without ::1 or perl.  About 3 minutes.
 set -u
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -40,7 +40,7 @@ zones() { # SERIAL
 }
 begin() { # also-notify list, more statements, seconds for the targets, targets...
     _an=$1; _st=$2; _max=$3; shift 3
-    rm -rf "$W/z" "$W/ready" "$W/back" "$W/out"; mkdir "$W/z"; zones 1
+    rm -rf "$W/z" "$W/ready" "$W/back" "$W/hold" "$W/out"; mkdir "$W/z"; zones 1
     { echo "options { directory \"$W\"; pid-file \"none\"; $USER_OPT port $P; listen-on { 127.0.0.1; }; listen-on-v6 { ::1; }; notify explicit; notify-rate $RATE; also-notify { $_an }; $_st"
       echo "control-channel { socket \"$W/c.sock\"; secret \"$SECRET\"; algorithm hmac-sha256; };"
       perl -e 'print "zone \"z$_.test\" { type master; file \"$ARGV[0]/z/$_\"; };\n" for 1 .. $ARGV[1]' "$W" "$ZONES"; } > "$W/s.conf"
@@ -63,7 +63,17 @@ EOT
             { fail "$_l: the healthy target ($_h) has heard of ${_n:-no} of $ZONES zones, of the last after ${_t:-?} s (at most $_max)"; grep '\[Notify\]' "$W/s.log" | grep -v acknowledged | tail -5; }
     done
 }
-once() { _c=$(grep -c 'is not sent (said once a minute)' "$W/s.log"); [ "$_c" -le "$2" ] && pass "$1: $_c line(s) say that NOTIFYs are not sent" || fail "$1: $_c lines say that NOTIFYs are not sent"; }
+NOTSENT='(notify.failed) ::1 port .* does not answer: [0-9]* NOTIFY(s) over TCP were not sent to it'
+# LABEL, seconds, target...: they answer, so they get every zone, in this time
+whole() {
+    _l=$1; _max=$2; shift 2
+    wait "$TGT"; TGT=""
+    while read -r _name _n _t; do
+        _w=$ZONES; case "$_l" in *25th*) _w=$((ZONES - ZONES / 25)) ;; esac
+        [ "$_n" = "$_w" ] && [ "${_t%.*}" -le "$_max" ] && ! grep -q "$NOTSENT" "$W/s.log" && pass "$_l: all $_n zones after $_t s (at most $_max), none left out" ||
+            fail "$_l: $_n of $_w zones after $_t s (at most $_max); $(grep "$NOTSENT" "$W/s.log" | tail -1)"
+    done < "$W/out"
+}
 
 begin "127.0.0.1 port $H; ::1 port $A;" "};" 60 "h=good:127.0.0.1:$H" "a=good:::1:$A"
 healthy "two healthy targets" 2 h a; stop
@@ -71,30 +81,46 @@ healthy "two healthy targets" 2 h a; stop
 begin "::1 port $A; 127.0.0.1 port $H;" "notify-retries 1; notify-retry-interval 1; };" 120 "h=good:127.0.0.1:$H" "a=mute:::1:$A"
 healthy "beside one that is silent over UDP" 2 h; stop
 
+ZONES=1500
 begin "::1 port $A; 127.0.0.1 port $H;" "}; server ::1 { tcp-only yes; };" 120 "h=good:127.0.0.1:$H" "a=mute:::1:$A"
-healthy "beside a silent one with tcp-only" 2 h; once "a silent one with tcp-only" 3; stop
+healthy "beside a silent one with tcp-only" 2 h
+# (1024 wait for it; it is quiet after 15 s, and the zones that waited for that go on without it)
+wait_for 30 grep -q "$NOTSENT" "$W/s.log"; n=$(grep -c "$NOTSENT" "$W/s.log")
+[ "$n" -ge 1 ] && [ "$n" -le 2 ] && pass "what is not sent to it: $(sed -n 's/.*(notify.failed) \(::1 port .*\)/\1/p' "$W/s.log" | grep 'were not sent' | head -1)" || fail "$n lines say what is not sent to a silent one"
+stop
+ZONES=1000
 
 begin "::1 port $A; 127.0.0.1 port $H;" "}; server ::1 { tcp-only yes; };" 120 "h=good:127.0.0.1:$H"
-healthy "beside one where nobody listens" 2 h; once "one where nobody listens" 3; stop
+healthy "beside one where nobody listens" 2 h; stop
 
 begin "::1 port $A; ::1 port $B; ::1 port $H;" "}; server ::1 { tcp-only yes; };" 120 "h=good:::1:$H" "a=mute:::1:$A" "b=mute:::1:$B"
 healthy "two of three are silent, all with tcp-only" 3 h; stop
 
-# 12 exchanges at a time and 200 ms each: 60 a second at most, less than notify-rate.  The zones wait for it, as long as it answers
-begin "::1 port $A;" "}; server ::1 { tcp-only yes; };" 120 "a=slow:::1:$A"
-wait "$TGT"; TGT=""; read -r _name _n _t < "$W/out"
-[ "$_n" = "$ZONES" ] && ! grep -q 'is not sent' "$W/s.log" && pass "a slow one with tcp-only that answers: all $_n zones after $_t s, none left out" || fail "a slow one with tcp-only: $_n of $ZONES zones after $_t s; $(grep 'is not sent' "$W/s.log" | head -1)"
-stop
+ports=""; set -- "h=slow50:::1:$H"
+for i in 3 4 5 6 7 8; do q=$(kari_port $i $((16300 + i))); ports="$ports ::1 port $q;"; set -- "$@" "m$i=mute:::1:$q"; done
+begin "$ports ::1 port $H;" "}; server ::1 { tcp-only yes; };" 120 "$@"
+healthy "six of seven are silent, all with tcp-only" 7 h; stop
 
-# the silent one comes back: what still waits goes out, and all zones that change from then on.  (notify-tcp-timeout 2: its last exchange ends soon)
+# A target that answers loses nothing.  (12 exchanges at a time, 48 when no other target waits)
+begin "::1 port $A;" "}; server ::1 { tcp-only yes; };" 120 "a=slow200:::1:$A"
+whole "a tcp-only target that answers after 200 ms" 40; stop
+begin "::1 port $A;" "}; server ::1 { tcp-only yes; };" 120 "a=slow200f25:::1:$A"
+whole "one that answers after 200 ms and fails for every 25th zone" 40; stop
+ZONES=500
+begin "::1 port $A;" "}; server ::1 { tcp-only yes; };" 120 "a=slow1000:::1:$A"
+whole "one that answers after 1 s" 40; stop
+begin "::1 port $A;" "}; server ::1 { tcp-only yes; };" 150 "a=slow3500:::1:$A"
+whole "one that answers after 3.5 s" 90; stop
+ZONES=1000
+
+# the silent one comes back: what has waited for it goes out, without a change.  (notify-tcp-timeout 2: its last exchange ends soon)
 begin "::1 port $A; 127.0.0.1 port $H;" "notify-tcp-timeout 2; }; server ::1 { tcp-only yes; };" 90 "h=good:127.0.0.1:$H" "a=mute:::1:$A"
-wait_for 30 grep -q 'is not sent (said once a minute)' "$W/s.log" || fail "comes back: it was never quiet"
+touch "$W/hold"
+quiet() { [ "$(grep -c 'NOTIFY to ::1 port .* over TCP failed: timed out$' "$W/s.log")" -ge 5 ]; }
+wait_for 40 quiet || fail "comes back: it was never quiet: $(grep -c 'over TCP failed' "$W/s.log") failures"
 touch "$W/back"
-# (quiet until its first answer, which its next exchange brings)
-wait_for 15 grep -q 'NOTIFY acknowledged by ::1 port .* over TCP' "$W/s.log" || fail "comes back: it gets no NOTIFY"
-zones 3; ctl reload > /dev/null
-all() { [ "$(grep -c 'NOTIFY acknowledged by ::1 port .* over TCP' "$W/s.log")" -ge "$ZONES" ]; }
-wait_for $((4 * ZONES / RATE + 20)) all && pass "a target that comes back gets the NOTIFYs of all zones again" ||
+all() { [ "$(grep -c 'NOTIFY acknowledged by ::1 port .* over TCP' "$W/s.log")" -ge $((ZONES - 20)) ]; }
+wait_for $((4 * ZONES / RATE + 20)) all && pass "a target that comes back gets what has waited for it: $(grep -c 'NOTIFY acknowledged by ::1 port .* over TCP' "$W/s.log") of $ZONES zones (the others failed while it was silent)" ||
     fail "comes back: $(grep -c 'NOTIFY acknowledged by ::1 port .* over TCP' "$W/s.log") NOTIFYs of $ZONES zones answered"
 stop
 
