@@ -878,12 +878,16 @@ const char *edns_req_err_text(edns_req_err_t e);
  * for the zone), wildcard, self, selfsub, selfwild; the others (krb5-*, ms-*, tcp-self, 6to4-self, external) need Kerberos, the transport
  * address or a helper program and are not read as rules (a grant is dropped, which can only deny more, a deny is an error). ---- */
 enum { UPD_NAME = 0, UPD_SUBDOMAIN, UPD_WILDCARD, UPD_SELF, UPD_SELFSUB, UPD_SELFWILD };
+/* A wildcard as BIND sees one (dns_name_iswildcard()): the first label is `*`.  `*` and `*.` are the wildcard under the root, which every name but the root is below (dns_name_matcheswildcard()).
+ * The suffix is what follows, "" for the root */
+static inline bool update_name_is_wildcard(const char *s) { return s[0] == '*' && (s[1] == '\0' || s[1] == '.'); }
+static inline const char *update_wildcard_suffix(const char *s) { return s + (s[1] == '.' ? 2 : 1); }
 #define UPD_RULES_MAX 64
 #define UPD_TYPES_MAX 16
 typedef struct {
     bool grant;
     uint8_t mtype;                  /* UPD_* */
-    bool ident_wild;                /* the identity is *.suffix: any signer below suffix */
+    bool ident_wild;                /* the identity is a wildcard (update_name_is_wildcard()): any signer below its suffix */
     char identity[256];
     char name[256];                 /* the name a rule applies to (the zone for zonesub); for wildcard the *.suffix pattern */
     uint8_t ntypes;                 /* 0 = every type except NS, SOA and RRSIG; 255 in types = ANY */

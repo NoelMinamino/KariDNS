@@ -5378,6 +5378,35 @@ static void test_bind_option_values_update_policy(void) {
         CHECK(p && !update_policy_allows(p, "k7", "k7", 1));       /* the dropped grant allows nothing */
         free_server_config_fields(&cfg);
     }
+    /* `*` alone (and `*.`) is the wildcard under the root: every key, and as the name of a wildcard rule every name (BIND lib/dns/name.c dns_name_matcheswildcard()).  It was taken for a key of that
+     * name: a grant for all refused them, and a deny for all let them in */
+    if (ok_with("every key",
+                "zone \"g.test\" { type master; file \"u\"; update-policy { grant * zonesub A; }; };\n"
+                "zone \"d.test\" { type master; file \"u\"; update-policy { deny * name keep.d.test. ANY; grant k1 zonesub ANY; }; };\n"
+                "zone \"dot.test\" { type master; file \"u\"; update-policy { deny *. name keep.dot.test. ANY; grant \"*\" wildcard * TXT; grant *. wildcard *. AAAA; }; };\n"
+                "zone \"self.test\" { type master; file \"u\"; update-policy { grant * self * A; grant * selfsub . AAAA; grant * selfwild . TXT; }; };\n", "", &cfg)) {
+        const update_policy_t *g = zext(view_find_zone_config(cfg.views, "g.test"))->upd_policy, *d = zext(view_find_zone_config(cfg.views, "d.test"))->upd_policy;
+        const update_policy_t *t = zext(view_find_zone_config(cfg.views, "dot.test"))->upd_policy, *s = zext(view_find_zone_config(cfg.views, "self.test"))->upd_policy;
+        CHECK(g && update_policy_allows(g, "k1", "www.g.test.", 1) && update_policy_allows(g, "a.b.c.", "www.g.test.", 1) && !update_policy_allows(g, "k1", "www.g.test.", 16));
+        CHECK(g && !update_policy_allows(g, NULL, "www.g.test.", 1) && !update_policy_allows(g, ".", "www.g.test.", 1));      /* (the root is not below itself) */
+        CHECK(d && !update_policy_allows(d, "k1", "keep.d.test.", 1) && update_policy_allows(d, "k1", "www.d.test.", 1) && !update_policy_allows(d, "k2", "www.d.test.", 1));
+        CHECK(t && !update_policy_allows(t, "k1", "keep.dot.test.", 16) && update_policy_allows(t, "k1", "x.dot.test.", 16) && update_policy_allows(t, "k1.x", "dot.test.", 28));
+        CHECK(s && update_policy_allows(s, "h.self.test.", "h.self.test.", 1) && !update_policy_allows(s, "h.self.test.", "i.self.test.", 1));
+        CHECK(s && update_policy_allows(s, "h.self.test.", "a.h.self.test.", 28) && update_policy_allows(s, "h.self.test.", "a.h.self.test.", 16) && !update_policy_allows(s, "h.self.test.", "h.self.test.", 16));
+        free_server_config_fields(&cfg);
+    }
+    /* (a label that only begins with a star is none) */
+    if (ok_with("a star in a label", "zone \"g.test\" { type master; file \"u\"; update-policy { grant *x zonesub A; grant x.* zonesub A; }; };", "", &cfg)) {
+        const update_policy_t *g = zext(first_zone(&cfg))->upd_policy;
+        CHECK(g && !update_policy_allows(g, "k1", "www.g.test.", 1) && !update_policy_allows(g, "x.k1", "www.g.test.", 1) && update_policy_allows(g, "*x", "www.g.test.", 1));
+        free_server_config_fields(&cfg);
+    }
+    /* a grant for a wildcard trusts every key below it: none of them may have the secret of the sample; a deny trusts nobody */
+#define PLACEHOLDER_KEY "key \"a.b\" { algorithm hmac-sha256; secret \"" KARIDNS_SAMPLE_SECRET_PLACEHOLDER "\"; };\n"
+    expect_an_error("grant * and the sample's secret", PLACEHOLDER_KEY "zone \"z.test\" { type master; file \"z\"; update-policy { grant * zonesub A; }; };", "key 'a.b' is used here but its secret is still the sample");
+    expect_an_error("grant *.b and the sample's secret", PLACEHOLDER_KEY "zone \"z.test\" { type master; file \"z\"; update-policy { grant *.b zonesub A; }; };", "key 'a.b' is used here");
+    if (ok_with("deny * and the sample's secret", PLACEHOLDER_KEY "zone \"z.test\" { type master; file \"z\"; update-policy { deny * zonesub A; grant *.c zonesub A; }; };", "placeholder", &cfg))
+        free_server_config_fields(&cfg);
     /* an empty policy refuses everything; a zone without one has none */
     if (ok_with("empty", "zone \"up.test\" { type master; file \"u\"; update-policy { }; };\nzone \"none.test\" { type master; file \"n\"; };", "", &cfg)) {
         const update_policy_t *p = zext(view_find_zone_config(cfg.views, "up.test"))->upd_policy;

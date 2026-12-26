@@ -185,13 +185,13 @@ bool update_policy_allows(const update_policy_t *pol, const char *signer, const 
     if (!pol || !signer || !name) return false;
     for (int i = 0; i < pol->count; i++) {
         const update_rule_t *r = &pol->rules[i];
-        /* the identity: the signer's name, or *.suffix for a signer below suffix (dns_name_matcheswildcard() is a proper subdomain) */
-        if (r->ident_wild ? !upd_proper_below(signer, r->identity + 2) : !domain_names_match_ci(signer, r->identity)) continue;
+        /* the identity: the signer's name, or *.suffix for a signer below suffix (dns_name_matcheswildcard() is a proper subdomain), or * for every signer */
+        if (r->ident_wild ? !upd_proper_below(signer, update_wildcard_suffix(r->identity)) : !domain_names_match_ci(signer, r->identity)) continue;
         bool m = false;
         switch (r->mtype) {
             case UPD_NAME: m = domain_names_match_ci(name, r->name); break;
             case UPD_SUBDOMAIN: m = upd_below(name, r->name); break;
-            case UPD_WILDCARD: m = upd_proper_below(name, r->name + 2); break;
+            case UPD_WILDCARD: m = upd_proper_below(name, update_wildcard_suffix(r->name)); break;
             case UPD_SELF: m = domain_names_match_ci(name, signer); break;
             case UPD_SELFSUB: m = upd_below(name, signer); break;
             case UPD_SELFWILD: m = upd_proper_below(name, signer); break;

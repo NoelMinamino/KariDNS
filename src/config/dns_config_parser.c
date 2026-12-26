@@ -1219,8 +1219,17 @@ static int resolve_all_acl_lists(token_ctx_t *ctx, server_config_t *cfg) {
       if (acl_set_resolve(ctx, cfg, &zx->acl, label) != 0 || rrl_exempt_resolve(ctx, cfg, &zx->rrl, label) != 0) return -1;
       if (zx->acl.query || zx->acl.query_on) cfg->acl_query_active = true;
       if (zx->upd_policy)   /* update-policy: the identity of a rule is a key name */
-        for (int r = 0; r < zx->upd_policy->count; r++)
-          if (key_placeholder_used(ctx, cfg, "update-policy", zx->upd_policy->rules[r].identity)) return -1;
+        for (int r = 0; r < zx->upd_policy->count; r++) {
+          const update_rule_t *const ur = &zx->upd_policy->rules[r];
+          if (!ur->ident_wild) {
+            if (key_placeholder_used(ctx, cfg, "update-policy", ur->identity)) return -1;
+          } else if (ur->grant) {                /* (a wildcard trusts every key below its suffix) */
+            const char *const suffix = update_wildcard_suffix(ur->identity);
+            for (int scope = 0; scope < 2; scope++)
+              for (const tsig_key_t *k = scope ? ctx->scope_keys : cfg->keys; k; k = k->next)
+                if (k->name && domain_name_is_at_or_below(k->name, suffix) && !domain_names_match_ci(k->name, suffix) && key_placeholder_used(ctx, cfg, "update-policy", k->name)) return -1;
+          }
+        }
       if (zx->transfer_acl_match != ACL_MATCH_DEFAULT) {
         const aml_t *l = config_acl_for(cfg, z, v->name, AML_ACL_TRANSFER);
         if (l && l->has_neg_key) {
@@ -4594,9 +4603,9 @@ static int parse_update_policy(token_ctx_t *ctx, const char *what, const char *z
       return -1;
     }
     rule.mtype = (uint8_t)(mtype < 0 ? 0 : mtype);
-    rule.ident_wild = rule.identity[0] == '*' && rule.identity[1] == '.' && rule.identity[2];
-    if (mtype == UPD_WILDCARD && !(rule.name[0] == '*' && rule.name[1] == '.' && rule.name[2])) {
-      conf_error(ctx, what, "update-policy: a wildcard rule needs a name of the form *.suffix, found '%.64s'", rule.name);
+    rule.ident_wild = update_name_is_wildcard(rule.identity);
+    if (mtype == UPD_WILDCARD && !update_name_is_wildcard(rule.name)) {
+      conf_error(ctx, what, "update-policy: a wildcard rule needs a name of the form *.suffix, or *, found '%.64s'", rule.name);
       free(pol);
       return -1;
     }
