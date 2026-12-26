@@ -192,7 +192,7 @@ export function makeClock(start = 1_700_000_000_000) {
   return {
     timers,
     now: () => t,
-    pending: () => jobs.size,
+    pending: (within = Infinity) => [...jobs.values()].filter((j) => j.at <= t + within).length,
     // moves the clock, running what falls due on the way, in order
     async advance(ms) {
       const end = t + ms;

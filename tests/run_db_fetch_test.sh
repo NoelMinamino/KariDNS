@@ -112,6 +112,32 @@ echo "== a request of the fill (priority 2) that waited longer than its bound (2
 run req:1:big.test.:1:0 begin:1 req:2:small.test.:2:0 queued hold:600 req:3:small.test.:0:0 req:4:small.test.:0:0 flood:20:small.test. queued wait:24
 order=$(fetch_order | cut -d' ' -f1-3)
 [ "$order" = "1 2 3" ] && pass "the priority 2 request is read right after the busy one" || { fail "answer order '$order'"; head -30 "$T/out"; }
+echo "== the same on a host that started 20 s ago (its monotonic clock begins there): the fill was not read yet, so there is nothing it has to rest from"
+# (the read of big.test, which the harness holds up for 600 ms, asks for a rest of a minute after the last read of the fill)
+cat > "$T/young.c" <<'EOC'
+#include <stdlib.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+int clock_gettime(clockid_t id, struct timespec *ts) {          /* KARI_YOUNG_BASE: the second of the real clock that is 0 here */
+    const int r = (int)syscall(SYS_clock_gettime, id, ts);
+    const char *b = id == CLOCK_MONOTONIC ? getenv("KARI_YOUNG_BASE") : NULL;
+    if (r == 0 && b) ts->tv_sec -= (time_t)atoll(b);
+    return r;
+}
+EOC
+up=$(perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'print int(clock_gettime(CLOCK_MONOTONIC))')
+if [ "$up" -gt 20 ] && ${CC:-cc} -shared -fPIC -o "$T/young.so" "$T/young.c" 2> "$T/cc.err"; then
+    LD_PRELOAD="$T/young.so"; KARI_YOUNG_BASE=$((up - 20)); export LD_PRELOAD KARI_YOUNG_BASE
+    young=$(perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'print int(clock_gettime(CLOCK_MONOTONIC))')
+    run req:1:big.test.:1:0 begin:1 req:2:small.test.:2:0 queued hold:600 req:3:small.test.:0:0 req:4:small.test.:0:0 flood:20:small.test. queued wait:24
+    unset LD_PRELOAD KARI_YOUNG_BASE
+    order=$(fetch_order | cut -d' ' -f1-3)
+    [ "$young" -lt 40 ] || fail "the clock of the young host says $young s: the test says nothing"
+    [ "$order" = "1 2 3" ] && pass "the priority 2 request is read right after the busy one there too" || { fail "answer order '$order'"; head -30 "$T/out"; }
+else
+    echo "  SKIP: no shared object can be made here, or this host has just started ($up s): $(head -1 "$T/cc.err" 2>/dev/null)"
+fi
 echo "== the share switched off: it never goes first, however long it waited (0.7 first-fill latency)"
 KARIDNS_FETCH_SHARE_MS=3600000; export KARIDNS_FETCH_SHARE_MS
 run req:1:big.test.:1:0 begin:1 req:2:small.test.:2:0 queued hold:600 req:3:small.test.:0:0 req:4:small.test.:0:0 flood:20:small.test. queued wait:24

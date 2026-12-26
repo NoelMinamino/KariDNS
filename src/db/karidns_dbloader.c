@@ -870,7 +870,7 @@ struct lio {
     pthread_cond_t fq_cond;
     size_t fq_idle, fq_allowed;
     size_t fq_bg_active;                     /* 0.7: workers reading requests of the fill now (at most fq_bg_limit(): the others are the queries') */
-    int64_t fq_bg_end, fq_bg_took;           /* 0.8: when the last read of the fill was over, and how long it took (FQ_BG_SHARE_MS) */
+    int64_t fq_bg_end, fq_bg_took;           /* 0.8: when the last read of the fill was over (0 = none yet), and how long it took (FQ_BG_SHARE_MS) */
     bool fq_fg_since;                        /* ... and whether a request of the queries was read since */
     int64_t fq_fg_took;                      /* ... and how long the longest of them took */
     uint32_t fq_fgp;                         /* 0.7 plan A: the foreground pressure the Backend sent last (FETCH_REQ tag 9, <= KDB_FGP_MAX) ... */
@@ -8418,7 +8418,7 @@ static size_t fq_pick_share(const freq_t *fq, size_t n, int64_t now, int64_t end
     int64_t rest = took * FQ_BG_SHARE_REST;
     if (crowded || took > FQ_BG_SLOW_MS) rest = took * FQ_BG_SLOW_REST < FQ_BG_SLOW_REST_MAX_MS ? took * FQ_BG_SLOW_REST : FQ_BG_SLOW_REST_MAX_MS;
     if (rest < g_fq_bg_share_ms) rest = g_fq_bg_share_ms;
-    if (now - end < rest) return n;
+    if (end && now - end < rest) return n;                  /* (0: the fill was not read yet.  It would be the start of the host, and a loader that starts with it waited a minute) */
     for (size_t i = 0; i < n; i++)
         if (fq[i].prio >= KDB_FETCH_PRIO_BACKGROUND) return now - fq[i].at >= g_fq_bg_share_ms ? i : n;
     return n;
