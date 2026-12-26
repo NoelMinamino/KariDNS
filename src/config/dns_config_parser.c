@@ -888,6 +888,25 @@ static int acl_reject(token_ctx_t *ctx, const char *where, const char *entry, co
   return -1;
 }
 
+/* The address of an interface (localhost) or its network (localnets) as an entry of a flat list. */
+static bool iface_cidr_text(const aml_iface_t *f, bool nets, bool neg, char *out, size_t cap) {
+  char ip[INET6_ADDRSTRLEN];
+  if (!inet_ntop(f->family, f->addr, ip, sizeof(ip))) return false;
+  const int octets = f->family == AF_INET ? 4 : 16;
+  int prefix = 8 * octets;
+  if (nets) {
+    prefix = 0;
+    for (int b = 0; b < octets; b++) {
+      uint8_t m = f->mask[b];
+      if (m == 0xff) { prefix += 8; continue; }
+      while (m & 0x80) { prefix++; m = (uint8_t)(m << 1); }
+      break;
+    }
+  }
+  snprintf(out, cap, "%s%s/%d", neg ? "!" : "", ip, prefix);
+  return true;
+}
+
 /* src の要素を out へ展開する。名前付き ACL の参照は同じ内容を波括弧で書いたものとして
  * 展開する (否定は parse_acl_list() の "! { ... }" と同じ規則: 各要素を否定し、二重否定は肯定)。
  * key 要素は allow-transfer では keys_out へ、allow-update では鍵名として out へ入れる。 */
@@ -935,20 +954,8 @@ static int acl_expand_into(token_ctx_t *ctx, const server_config_t *cfg, const c
       size_t nif = aml_get_interfaces(&ifs);
       bool nets = strcasecmp(t, "localnets") == 0;
       for (size_t k = 0; k < nif; k++) {
-        char ip[INET6_ADDRSTRLEN];
-        if (!inet_ntop(ifs[k].family, ifs[k].addr, ip, sizeof(ip))) continue;
-        int prefix = ifs[k].family == AF_INET ? 32 : 128;
-        if (nets) {
-          prefix = 0;
-          for (int b = 0; b < (ifs[k].family == AF_INET ? 4 : 16); b++) {
-            uint8_t m = ifs[k].mask[b];
-            if (m == 0xff) { prefix += 8; continue; }
-            while (m & 0x80) { prefix++; m = (uint8_t)(m << 1); }
-            break;
-          }
-        }
         char ent[INET6_ADDRSTRLEN + 8];
-        snprintf(ent, sizeof(ent), "%s%s/%d", neg ? "!" : "", ip, prefix);
+        if (!iface_cidr_text(&ifs[k], nets, neg, ent, sizeof(ent))) continue;
         if (append_str(ctx, out, out_count, strdup(ent)) != 0) return -1;
       }
       continue;
@@ -11093,62 +11100,191 @@ static bool cidr_inside_ceiling(const server_config_t *cfg, const cidr_entry_t *
   return true;
 }
 
-static bool ceiling_has_key(const server_config_t *cfg, const char *name) {
-  const database_config_t *d = &cfg->database;
-  for (int i = 0; i < d->acl_ceiling_keys_count; i++)
-    if (d->acl_ceiling_keys[i] && domain_names_match_ci(d->acl_ceiling_keys[i], name)) return true;
+static bool key_in_list(char *const *keys, int n, const char *name) {
+  for (int i = 0; i < n; i++)
+    if (keys[i] && domain_names_match_ci(keys[i], name)) return true;
   return false;
 }
 
-/* "stmt { entries; key "k"; };": the ACL as the primary applies it.  For the ACL of a database zone (ceiling) only what lies inside
- * the ceiling is written; an entry this module cannot write (not an address, a key name with odd octets) makes the whole ACL
- * "none": the secondary must never get a wider list than the primary has. */
-static void rs_acl(rs_t *r, const char *stmt, char *const *list, int n, char *const *keys, int nkeys, const char *zone_key,
-                   bool ceiling, const server_config_t *cfg) {
-  bool bad = false;
+/* The address elements / the keys of an ACL as text.  ceiling: only those inside its acl-ceiling (NULL: all of them; a negated element always stays).
+ * Returns how many let a client in (not `none`, not a negated one), -1 when one cannot be written.  r NULL: count only. */
+static int rs_addrs(rs_t *r, char *const *list, int n, const server_config_t *ceiling) {
+  int positive = 0;
   for (int i = 0; i < n; i++) {
     const char *e = list[i] ? list[i] : "";
-    if (!acl_entry_is_address(e[0] == '!' ? e + 1 : e)) bad = true;
-  }
-  for (int i = 0; i < nkeys; i++)
-    if (!settings_key_name_ok(keys[i])) bad = true;
-  if (zone_key && !settings_key_name_ok(zone_key)) bad = true;
-  rs_add(r, stmt);
-  rs_add(r, " {");
-  int written = 0;
-  for (int i = 0; !bad && i < n; i++) {
-    const char *e = list[i];
-    bool neg = e[0] == '!';
-    const char *t = neg ? e + 1 : e;
-    if (ceiling && !neg && strcmp(t, "none") != 0) {
+    bool neg = e[0] == '!', none = strcmp(e, "none") == 0;
+    if (!acl_entry_is_address(neg ? e + 1 : e)) return -1;
+    if (ceiling && !neg && !none) {
       cidr_entry_t c;
-      if (strcmp(t, "any") == 0) {
+      if (strcmp(e, "any") == 0) {
         memset(&c, 0, sizeof(c));
         c.is_any = true;
-      } else if (!cidr_entry_parse(&c, t)) {
+      } else if (!cidr_entry_parse(&c, e)) {
         continue;
       }
-      if (!cidr_inside_ceiling(cfg, &c)) continue;
+      if (!cidr_inside_ceiling(ceiling, &c)) continue;
     }
+    if (!neg && !none) positive++;
+    if (!r) continue;
     rs_add(r, " ");
     rs_add(r, e);
     rs_add(r, ";");
-    if (!neg) written++;
   }
-  for (int i = 0; !bad && i <= nkeys; i++) {
-    const char *k = i < nkeys ? keys[i] : zone_key;
-    if (!k) continue;
-    if (ceiling && !ceiling_has_key(cfg, k)) continue;
-    rs_add(r, " key \"");
-    rs_add(r, k);
-    rs_add(r, "\";");
+  return positive;
+}
+
+static int rs_keys(rs_t *r, char *const *keys, int n, const server_config_t *ceiling) {
+  int written = 0;
+  for (int i = 0; i < n; i++) {
+    if (!settings_key_name_ok(keys[i])) return -1;
+    if (ceiling && !key_in_list(ceiling->database.acl_ceiling_keys, ceiling->database.acl_ceiling_keys_count, keys[i])) continue;
     written++;
+    if (!r) continue;
+    rs_add(r, " key \"");
+    rs_add(r, keys[i]);
+    rs_add(r, "\";");
   }
-  if (bad || written == 0) rs_add(r, " none;");
+  return written;
+}
+
+/* The same for a list that has no flat form (the one of options, a view or an in-view zone): its keys, or everything else.  The caller has refused a
+ * list that the flat form cannot say (flat_inexact). */
+static int rs_aml(rs_t *r, const aml_t *l, bool negate, bool keys) {
+  int positive = 0;
+  for (int i = 0; i < l->count; i++) {
+    const aml_elem_t *e = &l->elems[i];
+    bool neg = negate != e->neg;
+    if (e->kind == AML_E_LIST) {
+      int n = rs_aml(r, e->u.list, neg, keys);
+      if (n < 0) return -1;
+      positive += n;
+    } else if (e->kind == AML_E_KEY) {
+      if (!keys) continue;
+      char *const one[1] = { e->text };
+      if (neg || rs_keys(r, one, 1, NULL) < 0) return -1;
+      positive++;
+    } else if (keys) {
+      continue;
+    } else if (e->kind == AML_E_LOCALHOST || e->kind == AML_E_LOCALNETS) {
+      const aml_iface_t *ifs;
+      size_t nif = aml_get_interfaces(&ifs);
+      for (size_t k = 0; k < nif; k++) {
+        char ent[INET6_ADDRSTRLEN + 8];
+        if (!iface_cidr_text(&ifs[k], e->kind == AML_E_LOCALNETS, neg, ent, sizeof(ent))) continue;
+        char *const one[1] = { ent };
+        positive += rs_addrs(r, one, 1, NULL);
+      }
+    } else {
+      char ent[INET6_ADDRSTRLEN + 8];
+      if (!e->text || strlen(e->text) + 2 > sizeof(ent)) return -1;
+      snprintf(ent, sizeof(ent), "%s%s", neg ? "!" : "", e->text);
+      char *const one[1] = { ent };
+      int n = rs_addrs(r, one, 1, NULL);
+      if (n < 0) return -1;
+      positive += n;
+    }
+  }
+  return positive;
+}
+
+/* The end of a list that began at `start`: `none` in place of a list that cannot be written (bad) or lets nobody in. */
+static void rs_list_end(rs_t *r, size_t start, bool nobody) {
+  if (nobody && !r->ovf) {
+    r->len = start;
+    r->buf[start] = '\0';
+    rs_add(r, " none;");
+  }
   rs_add(r, " };\n");
 }
 
+/* allow-transfer (and transfer-acl-match) of a database zone.  The primary lets a client in that passes the zone's list and acl-ceiling
+ * (zone_transfer_acl_allows()); the secondary has one list of addresses and one of keys and needs a match in both ("all") or in either ("any").  So
+ * the text is a pair of lists which lets in every client the primary does where a pair can say that, and never another one:
+ *   the zone needs address and key, the ceiling either:  the whole of one kind and of the other kind what is inside the ceiling
+ *   the zone needs either, the ceiling either:           of each kind what is inside the ceiling
+ *   the ceiling needs address and key:                   of each kind what is inside the ceiling; a kind the zone does not ask for comes from the ceiling */
+static void rs_transfer_db(rs_t *r, const zone_ext_t *x, const server_config_t *cfg) {
+  typedef struct { char *const *list; int n; const server_config_t *ceiling; } part_t;
+  const database_config_t *d = &cfg->database;
+  const int na = x->allow_transfer_count, nk = x->tsig_keys_count, nca = d->acl_ceiling_count, nck = d->acl_ceiling_keys_count;
+  const part_t a_all = { x->allow_transfer, na, NULL }, k_all = { x->tsig_keys, nk, NULL }, c_addrs = { d->acl_ceiling, nca, NULL }, c_keys = { d->acl_ceiling_keys, nck, NULL };
+  part_t a = { x->allow_transfer, na, cfg }, k = { x->tsig_keys, nk, cfg };
+  bool nobody = !db_acl_ceiling_configured(cfg) || na + nk == 0;
+  for (int i = 0; i < nk; i++)                      /* a key that is not defined closes the list */
+    if (!key_name_is_defined(cfg->keys, x->tsig_keys[i])) nobody = true;
+  const int a_in = rs_addrs(NULL, a.list, na, cfg), k_in = rs_keys(NULL, k.list, nk, cfg);
+  bool both = na > 0 && nk > 0 && x->transfer_acl_match != ACL_MATCH_ANY;
+  if (d->acl_ceiling_match == ACL_MATCH_ALL && nca > 0 && nck > 0) {
+    bool every_ceiling_key = true;
+    for (int i = 0; i < nck; i++)
+      if (!key_in_list(x->tsig_keys, nk, d->acl_ceiling_keys[i])) every_ceiling_key = false;
+    if (na == 0) a = c_addrs;
+    else if (!both && (a_in == 0 || every_ceiling_key)) a = c_addrs;
+    else if (!both) k = c_keys;                     /* (also for a zone that asks for no key) */
+    both = true;
+  } else if (both) {
+    if (a_in == rs_addrs(NULL, a.list, na, NULL)) k = k_all;
+    else if (k_in > 0) a = a_all;
+    else k = k_all;
+  } else if (nk == 0 && a_in == 0 && nck > 0) {     /* no address of the list is inside: the client needs a key of the ceiling */
+    a = a_all;
+    k = c_keys;
+    both = true;
+  } else if (na == 0 && k_in == 0 && nca > 0) {
+    a = c_addrs;
+    k = k_all;
+    both = true;
+  }
+  rs_add(r, "allow-transfer {");
+  const size_t start = r->len;
+  const int wa = nobody ? 0 : rs_addrs(r, a.list, a.n, a.ceiling), wk = nobody ? 0 : rs_keys(r, k.list, k.n, k.ceiling);
+  nobody = wa < 0 || wk < 0 || (both ? wa == 0 || wk == 0 : wa + wk == 0);
+  rs_list_end(r, start, nobody);
+  if (nobody) return;
+  if (both ? x->transfer_acl_match != ACL_MATCH_DEFAULT || na == 0 || nk == 0 : x->transfer_acl_match != ACL_MATCH_DEFAULT)
+    rs_add(r, both ? "transfer-acl-match all;\n" : "transfer-acl-match any;\n");
+}
+
+/* allow-transfer and transfer-acl-match, so that the secondary decides as transfer_acl_decide() (dns_tsig_acl.c) does here for a client of the view.
+ * Never a wider list: what cannot be said is `none`.  Nothing when the zone has neither a list of its own nor a tsig-key: the lists of options and
+ * the view are this server's, and the secondary has its own.  The zone's tsig-key is a condition of the list in force, wherever that is written, but not of one
+ * that came from a primary. */
+static void rs_transfer(rs_t *r, const server_config_t *cfg, const zone_config_t *zcfg, const char *view_name) {
+  const zone_ext_t *x = zext(zcfg);
+  const aml_t *l = config_acl_in_view_own(cfg, zcfg, view_name, AML_ACL_TRANSFER);
+  const bool flat = !l && (x->allow_transfer_count > 0 || x->tsig_keys_count > 0);
+  if (!l && x->db_acl_ceiling) {
+    rs_transfer_db(r, x, cfg);              /* (a database zone without a list lets nobody in) */
+    return;
+  }
+  char *const zone_key = x->rx_allow_transfer ? NULL : x->tsig_key;
+  if (!l && !flat && !x->acl.transfer && !zone_key) return;
+  if (!l && !flat) l = config_acl_for(cfg, zcfg, view_name, AML_ACL_TRANSFER);
+  const aml_t *decides = l ? l : x->acl.transfer;   /* NULL: flat lists alone (settings received from a primary), or the tsig-key alone */
+  rs_add(r, "allow-transfer {");
+  const size_t start = r->len;
+  bool bad = decides && (decides->has_neg_key || decides->has_neg_any || decides->flat_inexact);
+  int wa = 0, wk = 0, wz = 0;
+  if (!bad) {
+    wa = l ? rs_aml(r, l, false, false) : rs_addrs(r, x->allow_transfer, x->allow_transfer_count, NULL);
+    wk = l ? rs_aml(r, l, false, true) : rs_keys(r, x->tsig_keys, x->tsig_keys_count, NULL);
+    wz = zone_key ? rs_keys(r, &zone_key, 1, NULL) : 0;
+  }
+  const bool nobody = bad || wa < 0 || wk < 0 || wz < 0 || wa + wk + wz == 0;
+  rs_list_end(r, start, nobody);
+  if (nobody) return;                       /* (`any` beside `none` would let the key of a secondary in that counts its tsig-key) */
+  /* a BIND list lets a client in by its address or by its key; the flat lists of the secondary would ask for both */
+  const bool either = x->transfer_acl_match == ACL_MATCH_ANY ||
+                      (x->transfer_acl_match == ACL_MATCH_DEFAULT && decides && decides->has_addr && decides->has_key && !decides->has_neg_elem && !zone_key);
+  if (either) rs_add(r, "transfer-acl-match any;\n");
+  else if (x->transfer_acl_match == ACL_MATCH_ALL) rs_add(r, "transfer-acl-match all;\n");
+}
+
 size_t zone_settings_render(const server_config_t *cfg, const zone_config_t *zcfg, bool omit_trusted, char *out, size_t cap) {
+  return zone_settings_render_in_view(cfg, zcfg, NULL, omit_trusted, out, cap);
+}
+
+size_t zone_settings_render_in_view(const server_config_t *cfg, const zone_config_t *zcfg, const char *view_name, bool omit_trusted, char *out, size_t cap) {
   if (!cfg || !out || cap < 16) return 0;
   out[0] = '\0';
   const zone_ext_t *x = zext(zcfg);
@@ -11156,19 +11292,9 @@ size_t zone_settings_render(const server_config_t *cfg, const zone_config_t *zcf
   /* a database zone's ACLs also have to pass the ceiling (dns_tsig_acl.c); without a ceiling they refuse everybody */
   bool ceil = x->db_acl_ceiling;
   bool no_ceiling = ceil && !db_acl_ceiling_configured(cfg);
-  bool is_master = zcfg && zcfg->type && strcasecmp(zcfg->type, "master") == 0;
 
-  /* allow-transfer: the addresses, the keys, and (file zone of type master) the zone's tsig-key, which also may transfer */
-  const char *zone_key = (is_master && !ceil && x->tsig_key) ? x->tsig_key : NULL;
-  if (x->allow_transfer_count > 0 || x->tsig_keys_count > 0 || zone_key) {
-    if (no_ceiling || (x->acl.transfer && (x->acl.transfer->has_neg_key || x->acl.transfer->has_neg_any || x->acl.transfer->flat_inexact))) {   /* a negated key, an any inside a negated list, or inexact flattening cannot be written in the flat form: nobody (R2 config#1) */
-      rs_add(&r, "allow-transfer { none; };\n");
-    } else {
-      rs_acl(&r, "allow-transfer", x->allow_transfer, x->allow_transfer_count, x->tsig_keys, x->tsig_keys_count, zone_key, ceil, cfg);
-    }
-    if (x->transfer_acl_match == ACL_MATCH_ANY) rs_add(&r, "transfer-acl-match any;\n");
-    else if (x->transfer_acl_match == ACL_MATCH_ALL) rs_add(&r, "transfer-acl-match all;\n");
-  }
+  rs_transfer(&r, cfg, zcfg, view_name);
+  const bool transfer = r.len > 0 || r.ovf;
 
   /* ecs-trusted-resolvers: the list the zone has, else options' (the zone's data may carry its own list: omit_trusted) */
   if (!omit_trusted) {
@@ -11176,7 +11302,11 @@ size_t zone_settings_render(const server_config_t *cfg, const zone_config_t *zcf
     int tn = x->ecs_trusted_resolvers_count > 0 ? x->ecs_trusted_resolvers_count : cfg->ecs_trusted_resolvers_count;
     if (tn > 0 && tl) {
       if (no_ceiling) rs_add(&r, "ecs-trusted-resolvers { none; };\n");
-      else rs_acl(&r, "ecs-trusted-resolvers", tl, tn, NULL, 0, NULL, ceil && x->ecs_trusted_resolvers_count > 0, cfg);
+      else {
+        rs_add(&r, "ecs-trusted-resolvers {");
+        const size_t start = r.len;
+        rs_list_end(&r, start, rs_addrs(&r, tl, tn, ceil && x->ecs_trusted_resolvers_count > 0 ? cfg : NULL) <= 0);
+      }
     }
   }
 
@@ -11192,7 +11322,7 @@ size_t zone_settings_render(const server_config_t *cfg, const zone_config_t *zcf
     rs_add(&r, tmp);
   }
   if (r.ovf) {
-    out[0] = '\0';
+    snprintf(out, cap, "%s", transfer && cap > sizeof("allow-transfer { none; };\n") ? "allow-transfer { none; };\n" : "");
     return (size_t)-1;
   }
   return r.len;
@@ -11423,6 +11553,7 @@ zone_config_t *zone_config_with_received_in_view(const char *domain, const char 
       free_zone_config(c);
       return NULL;
     }
+    x->rx_allow_transfer = true;
     if (b->transfer_acl_match == ACL_MATCH_DEFAULT) x->transfer_acl_match = rx->transfer_acl_match;
   }
   if (rx && b->ecs_trusted_resolvers_count == 0 && rx->ecs_trusted_resolvers_count > 0) {

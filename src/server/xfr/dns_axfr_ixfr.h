@@ -206,6 +206,13 @@ uint8_t send_axfr_response(int client_fd, const char *qname __attribute__((unuse
                         const struct sockaddr_storage *client_addr, socklen_t client_len,
                         const struct sockaddr_storage *server_addr, bool has_server_addr);
 
+/* the same for a client of the view view_name (NULL: none), whose allow-transfer the settings of an Extended AXFR carry */
+uint8_t send_axfr_response_in_view(int client_fd, const char *qname, uint8_t *req,
+                        uint16_t req_len, tsig_key_t *tsig_key, zone_db_entry_t *entry, const char *view_name,
+                        uint8_t *req_mac, size_t req_mac_len,
+                        const struct sockaddr_storage *client_addr, socklen_t client_len,
+                        const struct sockaddr_storage *server_addr, bool has_server_addr);
+
 void *axfr_worker_thread(void *arg);
 
 #endif /* DNS_AXFR_IXFR_H */

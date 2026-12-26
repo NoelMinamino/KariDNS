@@ -491,6 +491,9 @@ typedef struct zone_ext {
   /* --- set by the code that installs the settings of a DB zone, never by text: the ACLs of this zone also have to pass
    * options { database { acl-ceiling } } (dns_tsig_acl.c) --- */
   bool db_acl_ceiling;
+  /* --- set by zone_config_with_received(), never by text: allow_transfer and tsig_keys came from the primary.  They decide alone, as they do there: tsig_key is the
+   * key this server fetches the zone with, and no condition of a list that somebody else wrote --- */
+  bool rx_allow_transfer;
   /* --- B8t-2: primary-settings no; ignores the settings the primary sends with the zone (Extended AXFR v3).  Default: they are used. --- */
   bool primary_settings_off;
   /* --- B9a: alias-resolver { <ip> [port <n>]; ... };  the resolvers that expand the ALIAS records of this zone (dns_alias.h).  A zone value
@@ -1161,12 +1164,16 @@ static inline uint16_t config_nocookie_udp_size(const server_config_t *cfg, cons
 const char *db_settings_missing_key(const zone_ext_t *x, const server_config_t *cfg);
 
 /* B8t-2: the settings of a zone as its primary sends them to the secondaries (Extended AXFR v3, TYPE 65408), in the syntax of
- * db_settings_parse(): allow-transfer (addresses and keys; the zone's tsig-key of a master zone), transfer-acl-match,
+ * db_settings_parse(): allow-transfer (addresses and keys, with the zone's tsig-key), transfer-acl-match,
  * ecs-trusted-resolvers (the zone's list, else options'; not when omit_trusted: the zone data carries its own), additional-from-auth
  * and zone-udp-bufsize, each with the value the primary applies (the zone's, else options').  The ACLs of a database zone are cut at
  * acl-ceiling (only what lies inside it is written; no ceiling configured = none).  Never acl-ceiling itself, TSIG secrets or any other
- * server-level policy.  Returns the length (0 = nothing to send), (size_t)-1 when it does not fit cap. */
+ * server-level policy.  The secondary never lets a client in that this server refuses: an allow-transfer that the text cannot say is `none`.
+ * Returns the length (0 = nothing to send), (size_t)-1 when it does not fit cap: `out` then has what is sent in its place, allow-transfer
+ * { none; }, or is empty for a zone that has no allow-transfer to send. */
 size_t zone_settings_render(const server_config_t *cfg, const zone_config_t *zcfg, bool omit_trusted, char *out, size_t cap);
+/* the same for a transfer asked for through a view: a shared zone (in-view) can have an allow-transfer of its own there */
+size_t zone_settings_render_in_view(const server_config_t *cfg, const zone_config_t *zcfg, const char *view_name, bool omit_trusted, char *out, size_t cap);
 /* B8t-2: the zone configuration a secondary uses for a zone that received settings rx (a db_settings_parse() result) from its primary:
  * a copy of base (the zone {} of karidns.conf, or the settings block of a database zone; NULL for a catalog member) in which a
  * statement the secondary did not write itself is taken from rx; the rest falls back to options as always.  A TSIG key the received

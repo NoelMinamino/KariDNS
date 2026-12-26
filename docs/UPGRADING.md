@@ -54,6 +54,19 @@ check (6). Section 6 also has the roll back.
   `IF NOT EXISTS` would skip; drop it with `DROP INDEX IF EXISTS karidns_auth.audit_log_xid_idx` and run the statement again.
 - **New RSA keys** have 2048 to 4096 bits: a request for another size fails (the API refuses it).
 
+## From 0.7 to 0.8 (zone transfers between KariDNS servers)
+
+- **Update the servers that send zones first**: the primaries, and the secondaries that other secondaries take zones from. What a secondary receives with a zone
+  (the tag definitions, the settings of the primary) is written by the sender; a secondary of 0.6 or 0.7 understands the new text. Update the secondaries whose zones
+  have a `tsig-key` as well (next point). A zone that is already there
+  gets it with the next transfer: raise the serial, or run `karictl retransfer <zone>` at the secondary.
+- **A secondary whose zone has a `tsig-key` and uses the received `allow-transfer` now decides as its primary does.** The key it fetches the zone with is no longer
+  mixed into that list: it lets nobody in whom the primary refuses, and a client that the primary lets in by its address alone needs no key. To keep the key as a condition write the
+  list at the secondary: `allow-transfer { 192.0.2.1; };` beside the `tsig-key` asks for both, as before.
+- **One case lets more clients in than before.** For a primary's `allow-transfer { 192.0.2.1; key "k"; };` (without `transfer-acl-match` and `tsig-key`) an address of the list
+  **or** the key is enough at the primary; a secondary that uses the settings of its primary asked for both, and now decides as the primary does. To ask for both, write
+  `transfer-acl-match all;` in the zone at the primary, or an `allow-transfer` in the secondary's own `zone { }`, which wins over the received one.
+
 ## From 0.7.1 to 0.7.2
 
 Only the Linux `dag` deb and tarball change. A server of 0.7.1 gains nothing from 0.7.2; the configuration, the zone store and the database stay as they are.

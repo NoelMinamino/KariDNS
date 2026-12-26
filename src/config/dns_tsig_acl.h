@@ -98,6 +98,8 @@ enum { AML_ACL_QUERY = 0, AML_ACL_QUERY_ON, AML_ACL_TRANSFER, AML_ACL_UPDATE, AM
 /* The list that applies to a zone for a statement: the zone's own, else its view's (view_name; NULL or "" = no view), else options'.
  * NULL = written nowhere.  zone may be NULL. */
 const aml_t *config_acl_for(const server_config_t *cfg, const zone_config_t *zone, const char *view_name, int which);
+/* The list the in-view zone itself writes for the view (in-view-settings view), else NULL: it decides before every other one. */
+const aml_t *config_acl_in_view_own(const server_config_t *cfg, const zone_config_t *zone, const char *view_name, int which);
 /* Is the query allowed by allow-query and allow-query-on?  key: the TSIG key the request was signed with, local: the address the
  * query came to (sockaddr, or NULL when unknown: allow-query-on then only matches "any").  Always true when none is written. */
 bool query_acl_permits(const server_config_t *cfg, const zone_config_t *zone, const char *view_name, const char *client_ip,

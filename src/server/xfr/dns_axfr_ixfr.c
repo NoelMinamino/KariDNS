@@ -2613,17 +2613,20 @@ static void xfr_copies_free(xfr_copies_t *c) {
   memset(c, 0, sizeof(*c));
 }
 
-/* B8t-2 (v3): the settings of the zone as this server applies them, as a TYPE 65408 record; nothing when there are none.  A zone whose data
- * carries its own trusted resolvers does not repeat them.  A text that does not fit the record is not sent (logged).  Read section held.
+/* B8t-2 (v3): the settings of the zone as this server applies them to a client of the view, as a TYPE 65408 record; nothing when there are none.  A zone whose data
+ * carries its own trusted resolvers does not repeat them.  Of a text that does not fit the record only `allow-transfer { none; }` is sent (logged).  Read section held.
  * -1: out of memory. */
-static int xfr_copy_settings(xfr_copies_t *c, server_config_t *cfg, const zone_db_entry_t *entry, bool omit_trusted) {
+static int xfr_copy_settings(xfr_copies_t *c, server_config_t *cfg, const zone_db_entry_t *entry, const char *view_name, bool omit_trusted) {
   if (!cfg) return 0;
   char *text = malloc(KARIDNS_SETTINGS_MAX + 1);
   if (!text) return -1;
-  size_t len = zone_settings_render(cfg, zone_entry_config(cfg, entry), omit_trusted, text, KARIDNS_SETTINGS_MAX + 1);
-  if (len == (size_t)-1)
-    kdns_logc(LOGC_XFER_OUT, LOG_WARNING, "[AXFR] zone '%s': the settings of the zone are longer than %u octets and are not sent", entry->domain, KARIDNS_SETTINGS_MAX);
-  if (len == (size_t)-1 || len == 0) {
+  size_t len = zone_settings_render_in_view(cfg, zone_entry_config(cfg, entry), view_name, omit_trusted, text, KARIDNS_SETTINGS_MAX + 1);
+  if (len == (size_t)-1) {
+    kdns_logc(LOGC_XFER_OUT, LOG_WARNING, "[AXFR] zone '%s': the settings of the zone are longer than %u octets and are not sent%s", entry->domain, KARIDNS_SETTINGS_MAX,
+              text[0] ? ", the secondary is told allow-transfer { none; }" : "");
+    len = strlen(text);
+  }
+  if (len == 0) {
     free(text);
     return 0;
   }
@@ -2853,6 +2856,14 @@ static void xfr_log_aborted(const char *client_ip, int client_port, const char *
  * The error answers that are decided in the start section (FORMERR, REFUSED, SERVFAIL) are sent after it. */
 uint8_t send_axfr_response(int client_fd, const char *qname, uint8_t *req,
                         uint16_t req_len, tsig_key_t *tsig_key, zone_db_entry_t *entry,
+                        uint8_t *req_mac, size_t req_mac_len,
+                        const struct sockaddr_storage *client_addr, socklen_t client_len,
+                        const struct sockaddr_storage *server_addr, bool has_server_addr) {
+  return send_axfr_response_in_view(client_fd, qname, req, req_len, tsig_key, entry, NULL, req_mac, req_mac_len, client_addr, client_len, server_addr, has_server_addr);
+}
+
+uint8_t send_axfr_response_in_view(int client_fd, const char *qname, uint8_t *req,
+                        uint16_t req_len, tsig_key_t *tsig_key, zone_db_entry_t *entry, const char *view_name,
                         uint8_t *req_mac, size_t req_mac_len,
                         const struct sockaddr_storage *client_addr, socklen_t client_len,
                         const struct sockaddr_storage *server_addr, bool has_server_addr) {
@@ -3186,7 +3197,7 @@ uint8_t send_axfr_response(int client_fd, const char *qname, uint8_t *req,
   if (!start_why && !send_ixfr && is_extended_axfr && zone_image_zattr_load(current_zone, &zattr) != 0) start_why = "the extended data of the zone could not be read";
   if (!start_why && v3 && ((send_ixfr && txn_count > 0) || !send_ixfr)) {
     server_config_t *scfg = acquire_config_snapshot();
-    if (xfr_copy_settings(&cp, scfg, entry, zattr.bind_ecs_trusted_resolver_count > 0) != 0 ||
+    if (xfr_copy_settings(&cp, scfg, entry, view_name, zattr.bind_ecs_trusted_resolver_count > 0) != 0 ||
         (!send_ixfr && xfr_copy_config_tags(&cp, current_zone, entry, scfg) != 0))
       start_why = "out of memory copying the settings of the zone for the transfer";
     if (scfg) release_config_snapshot(scfg);
@@ -3521,8 +3532,8 @@ void *axfr_worker_thread(void *arg) {
   args->snap = NULL;
   if (!answered) {
     xfr_arm_out_limits(args);
-    log_rcode = send_axfr_response(args->client_fd, args->qname, args->req, args->req_len,   /* (its error answers: FORMERR, REFUSED, SERVFAIL) */
-                       pkey, entry, args->tsig_mac, args->tsig_mac_len,
+    log_rcode = send_axfr_response_in_view(args->client_fd, args->qname, args->req, args->req_len,   /* (its error answers: FORMERR, REFUSED, SERVFAIL) */
+                       pkey, entry, args->acl_view[0] ? args->acl_view : NULL, args->tsig_mac, args->tsig_mac_len,
                        &args->client_addr, args->client_len,
                        args->has_server_addr ? &args->server_addr : NULL, args->has_server_addr);
   }

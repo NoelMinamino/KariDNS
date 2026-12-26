@@ -88,8 +88,8 @@ bool zone_transfer_acl_allows(const server_config_t *cfg, const zone_config_t *z
     if (!zcfg || !client_ip) return false;
     const zone_ext_t *x = zext(zcfg);
     /* the zone's tsig-key is the key of the primary of a secondary zone; for a file zone it has always also been a key that
-     * may transfer, for a DB zone (PowerDNS: AXFR-MASTER-TSIG) it is not */
-    bool zone_key_counts = x->tsig_key != NULL && !x->db_acl_ceiling;
+     * may transfer, for a DB zone (PowerDNS: AXFR-MASTER-TSIG) it is not, nor beside a list that came from the primary */
+    bool zone_key_counts = x->tsig_key != NULL && !x->db_acl_ceiling && !x->rx_allow_transfer;
     /* a database ACL that names a key karidns.conf does not (or no longer) define refuses everybody (design 1.3) */
     for (int i = 0; x->db_acl_ceiling && i < x->tsig_keys_count; i++)
         if (!find_tsig_key_by_name(cfg, x->tsig_keys[i])) return false;
@@ -736,10 +736,10 @@ const aml_t *config_acl_for(const server_config_t *cfg, const zone_config_t *zon
 
 /* Does the in-view zone's own statement `which` apply (the zone is shared with view_name and in-view-settings view is in force, and the
  * stub writes the statement)?  Then a flat list of the owner zone does not decide. */
-static bool acl_in_view_own(const server_config_t *cfg, const zone_config_t *zone, const char *view_name, int which) {
+const aml_t *config_acl_in_view_own(const server_config_t *cfg, const zone_config_t *zone, const char *view_name, int which) {
     acl_chain_t ch;
     acl_chain_of(cfg, zone, view_name, &ch);
-    return ch.ss && acl_set_get(ch.ss, which) != NULL;
+    return ch.ss ? acl_set_get(ch.ss, which) : NULL;
 }
 
 bool query_acl_permits_sa(const server_config_t *cfg, const zone_config_t *zone, const char *view_name, const char *client_ip,
@@ -791,7 +791,7 @@ static bool transfer_acl_decide(const server_config_t *cfg, const zone_config_t 
     /* the flat lists of a database zone, of settings received from a primary and of a zone built by hand are evaluated as before */
     /* (a list of the in-view zone itself, in-view-settings view, decides before any of them) */
     bool flat_own = (x->allow_transfer_count > 0 || x->tsig_keys_count > 0) && !x->acl.transfer;
-    if (!acl_in_view_own(cfg, zcfg, view_name, AML_ACL_TRANSFER) && (x->db_acl_ceiling || flat_own)) {
+    if (!config_acl_in_view_own(cfg, zcfg, view_name, AML_ACL_TRANSFER) && (x->db_acl_ceiling || flat_own)) {
         *why = x->db_acl_ceiling ? "the zone's database ACL and the acl-ceiling" : "the zone's own address and key lists";
         return zone_transfer_acl_allows(cfg, zcfg, client_ip, key_name);
     }
@@ -846,7 +846,7 @@ bool zone_update_acl_allows_in_view(const server_config_t *cfg, const zone_confi
     if (!zcfg || !client_ip) return false;
     const zone_ext_t *x = zext(zcfg);
     bool flat_own = x->allow_update_count > 0 && !x->acl.update;
-    if (!acl_in_view_own(cfg, zcfg, view_name, AML_ACL_UPDATE) && (x->db_acl_ceiling || flat_own)) return zone_update_acl_allows(cfg, zcfg, client_ip, key_name);
+    if (!config_acl_in_view_own(cfg, zcfg, view_name, AML_ACL_UPDATE) && (x->db_acl_ceiling || flat_own)) return zone_update_acl_allows(cfg, zcfg, client_ip, key_name);
     const aml_t *l = config_acl_for(cfg, zcfg, view_name, AML_ACL_UPDATE);
     if (!l) return false;
     aml_subject_t s;

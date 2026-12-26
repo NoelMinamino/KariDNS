@@ -105,6 +105,9 @@ Differences from 0.7.2.
 - The query log is written in batches to a file with `size` too (0.7.x: one system call for each line); the files are the same.
 - A KariDNS secondary of a zone whose tags are defined in the primary's `karidns.conf` (`location-tags`, `ecs-tags`) gives every client the records that the primary gives it (0.7.x: not all definitions that count were sent); update the primaries.
   After a start of the primary or a change of these definitions the next change of such a zone goes to the secondaries as the whole zone, not as an IXFR.
+- The settings a secondary receives from its primary keep every condition of the primary's `allow-transfer`: the zone's `tsig-key`, `acl-ceiling`, the list of the view the transfer came through; what they cannot say is sent as `none`. Update every server that sends zones, also a secondary that other secondaries take zones from.
+- **Behaviour change:** a secondary with the settings of its primary lets a client in by an address **or** by a key of an `allow-transfer { <address>; key ...; }`, as the primary does (0.7.x: it asked for both); an `allow-transfer` in its own `zone { }` still wins (docs/UPGRADING.md).
+- **Behaviour change:** a secondary with a `tsig-key` and the `allow-transfer` of its primary decides as the primary does; the key it fetches the zone with is no longer a part of that list (docs/UPGRADING.md).
 
 ## 0.7.2
 

@@ -8507,8 +8507,8 @@ loader, \fBacl\-ceiling\fR as the bound, and no \fBacl\fR names,
 \fBlocalhost\fR, \fBlocalnets\fR or nesting in them; the same holds for the
 settings a secondary receives from its primary (they replace what \fBoptions\fR
 or the view say, but not a statement written in the secondary's own \fBzone {
-}\fR; the settings a primary sends contain only the zone's own
-\fBallow\-transfer\fR, not the one of its view or of \fBoptions\fR).
+}\fR; the list of the view or of \fBoptions\fR is sent only for a zone with a
+\fBtsig\-key\fR).
 .PP
 \fB\fBlocalhost\fB and \fBlocalnets\fB\fR (BIND 9.20 ARM, \fBacl\fR):
 \fBlocalhost\fR matches the IPv4 and IPv6 addresses of all network interfaces of
@@ -9274,8 +9274,8 @@ T{
 \fBallow\-transfer { <addresses> key "<name>"; ... };\fR and
 \fBtransfer\-acl\-match\fR
 T}	T{
-the zone has an \fBallow\-transfer\fR: the addresses (with their \fB!\fR), the
-key \fInames\fR
+the zone has an \fBallow\-transfer\fR or a \fBtsig\-key\fR: the addresses (with
+their \fB!\fR), the key \fInames\fR
 T}
 \&\fBecs\-trusted\-resolvers { ... };\fR	T{
 the zone or \fBoptions\fR has the list and the zone's own data has none
@@ -9285,20 +9285,49 @@ T{
 T}	\&the zone or \fBoptions\fR sets them
 .TE
 .PP
-Only the zone's own \fBallow\-transfer\fR is sent: the one of its view or of
-\fBoptions\fR is not (the secondary has its own). A zone's list that has a
-negated key (\fB!key "k"\fR) is sent as \fBallow\-transfer { none; };\fR,
-because the flat form cannot say it. Never sent: \fBacl\-ceiling\fR, TSIG
-secrets (only key names), \fBmasters\fR, \fBalso\-notify\fR,
-\fBallow\-update\fR, \fBallow\-query\fR or any other server-level policy. The
-ACLs of a \fIdatabase\fR zone are cut at the primary's \fBacl\-ceiling\fR before
-they are sent: an address or prefix that is not entirely inside the ceiling and
-a key that the ceiling does not name are left out, and a database zone's ACL
-without a configured ceiling is sent as \fBnone\fR (the secondary must never get
-a wider list than the primary applies). A text longer than 32,768 octets is not
-sent (logged). The same record is sent in an IXFR (right after the opening SOA)
-and in an AXFR, and a secondary that serves the zone to others sends the
-settings in force on it.
+\fBA secondary never lets a client transfer the zone that its primary
+refuses\fR, as long as it uses the received list:
+.IP \(bu 2
+The zone's \fBtsig\-key\fR is a condition of the list and is sent with it (its
+name). A list of the view or of \fBoptions\fR alone is not sent (the secondary
+has its own); it is sent when the zone has a \fBtsig\-key\fR, which counts
+together with that list. A zone's empty list (\fBallow\-transfer { };\fR), and a
+database zone without one, are sent as \fBnone\fR.
+.IP \(bu 2
+The received list decides alone, as at the primary. The secondary's own
+\fBtsig\-key\fR is the key it fetches the zone with (and signs NOTIFY with); it
+is a condition only of a list that is written at the secondary.
+.IP \(bu 2
+A list that lets a client in by an address \fBor\fR by a key goes with
+\fBtransfer\-acl\-match any;\fR; one with a negated address among them is sent
+without it, and the secondary then asks for both.
+.IP \(bu 2
+For a zone that is shared with a view and has an \fBallow\-transfer\fR of its
+own there (\fBin\-view\-settings view\fR), the list of the view that the
+transfer came through is sent.
+.IP \(bu 2
+What the text cannot say is sent as \fBallow\-transfer { none; };\fR: a list
+with a negated key (\fB!key "k"\fR), for example. Then write an
+\fBallow\-transfer\fR in the secondary's own \fBzone {}\fR; it wins.
+.IP \(bu 2
+\fBtransfer\-acl\-match any;\fR in the secondary's own \fBzone {}\fR wins over
+the received value too: without an \fBallow\-transfer\fR beside it, it applies
+to the received list.
+.PP
+Never sent: \fBacl\-ceiling\fR, TSIG secrets (only key names), \fBmasters\fR,
+\fBalso\-notify\fR, \fBallow\-update\fR, \fBallow\-query\fR or any other
+server-level policy. The \fBallow\-transfer\fR of a \fIdatabase\fR zone is sent
+together with the primary's \fBacl\-ceiling\fR, as one list that lets in nobody
+whom the two together refuse: an address or prefix that is not entirely inside
+the ceiling and a key that the ceiling does not name are left out, unless the
+client has to pass the other kind of entry as well; where the ceiling asks for
+an address or a key that the zone does not, the entries of the ceiling are in
+the list, with \fBtransfer\-acl\-match all;\fR. Without a configured ceiling, or
+with a key that is not defined at the primary, it is \fBnone\fR. The
+\fBecs\-trusted\-resolvers\fR are cut at the ceiling. Of a text longer than
+32,768 octets only \fBallow\-transfer { none; };\fR is sent (logged). The same
+record is sent in an IXFR (right after the opening SOA) and in an AXFR, and a
+secondary that serves the zone to others sends the settings in force on it.
 .PP
 \fBThe tag definitions of the primary.\fR When the zone data defines no tags of
 its own, the primary sends the definitions of its configuration
