@@ -4732,9 +4732,14 @@ The connection leaves from the address a UDP NOTIFY would leave from: the
 Transfer and NOTIFY options). Like a transfer, it is made by the connect broker,
 not by the sandboxed Backend (which may not \fBconnect()\fR), and it runs in a
 thread of its own so that nothing waits for a slow peer: at most 64 exchanges
-run at a time and the others wait their turn in the table of pending
-NOTIFYs. \fBnotify\-rate\fR counts the first message of an exchange like a first
-UDP message. \fBkarictl observatory\fR counts the NOTIFY once (\fBSent\fR),
+run at a time, 12 of them with one target, and the others wait their turn in the
+table of pending NOTIFYs. A target that answers nothing for 3 s while NOTIFYs
+wait for it, or whose exchange failed, has one exchange at a time until it
+answers again, and 32 zones at most wait for it; for the others it gets no
+NOTIFY (a line in the log, once a minute at most) and finds the change at its
+next refresh. The other targets of the same zones do not wait for
+it. \fBnotify\-rate\fR counts the first message of an exchange like a first UDP
+message. \fBkarictl observatory\fR counts the NOTIFY once (\fBSent\fR),
 whichever transport it used.
 .PP
 .RS 2

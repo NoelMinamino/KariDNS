@@ -2884,6 +2884,90 @@ static void test_notify_tcp_busy(void) {
     printf("  -> NOTIFY over TCP busy passed.\n");
 }
 
+/* One target has 12 exchanges at most, and one at a time once it is quiet (nothing answered for 3 s, or a failure) until it answers; 32 wait for it then, and what waits for it holds nobody else back */
+static void nt_notify_zone(zone_db_entry_t *z, int n) {
+    static char name[64][24];
+    assert(n < 64);
+    snprintf(name[n], sizeof(name[n]), "z%d.example.", n);
+    z->domain = nt_zone.domain = name[n];
+    send_notify_to_all(z);
+}
+static void test_notify_tcp_share(void) {
+    printf("[TEST] NOTIFY over TCP: the share of one target...\n");
+    nt_ipc_open();
+    nt_drain_pending();
+    peers_reset();
+    const char *t[] = {"192.0.2.50"};
+    zone_db_entry_t *z = nt_setup(t, 1, true, false, 0);
+    int n = 0;
+    while (n < 43) nt_notify_zone(z, n++);
+    assert(notify_tcp_in_flight() == 12);
+    assert(notify_room(time(NULL)));
+    nt_notify_zone(z, n++);                                /* 32 wait: the next zones wait too, until it is known whether the target answers */
+    assert(!notify_room(time(NULL)));
+    for (int i = 0; i < 6000 && !notify_room(time(NULL)); i++) usleep(1000);
+    assert(notify_room(time(NULL)));                       /* it does not */
+    nt_notify_zone(z, n++);                                /* the 33rd is not sent ... */
+    nt_notify_zone(z, 20);                                 /* ... and a zone that waits already keeps its turn */
+    notify_retransmit_due(time(NULL));
+    assert(notify_tcp_in_flight() == 12);
+
+    nt_an[0].ip = (char *)(uintptr_t)"192.0.2.51";         /* another target has its own share */
+    nt_notify_zone(z, n++);
+    assert(notify_tcp_in_flight() == 13);
+    uint8_t req[1024];
+    for (int i = 0; i < 13; i++) assert(peer_wait(i) >= 0);
+    nt_an[0].ip = (char *)(uintptr_t)"192.0.2.50";
+
+    /* its exchanges fail: from now on one at a time */
+    atomic_store(&g_broker_on, 0);
+    int next = 0;
+    peers_close_until_idle(&next);
+    atomic_store(&g_broker_on, 1);
+    notify_retransmit_due(time(NULL));
+    assert(notify_tcp_in_flight() == 1);
+    notify_retransmit_due(time(NULL));
+    assert(notify_tcp_in_flight() == 1);
+    /* it answers one: 12 again, in the order in which they came.  (32 waited, the first is gone, zone 20 has kept its turn) */
+    peer_serve(13, PB_OK, &nt_key, &nt_wrong, req, sizeof(req));
+    assert(memcmp(req + DNS_HEADER_SIZE, "\3z12\7example", 12) == 0);
+    wait_idle();
+    notify_retransmit_due(time(NULL));
+    assert(notify_tcp_in_flight() == 12);
+    for (int k = 14, inflight = 12; inflight > 0; k += inflight, inflight = notify_tcp_in_flight()) {
+        for (int i = 0; i < inflight; i++) {
+            peer_serve(k + i, PB_OK, &nt_key, &nt_wrong, req, sizeof(req));
+            const int zone = atoi((const char *)req + DNS_HEADER_SIZE + 2);      /* ("\3z13...") */
+            assert(k > 14 || (zone >= 13 && zone <= 24));                       /* (zone 20 is among them) */
+        }
+        wait_idle();
+        notify_retransmit_due(time(NULL));
+    }
+    assert(atomic_load(&g_peer_n) == 13 + 32);             /* the 32 that waited, each once */
+
+    /* a failure says it at once, before the 3 s are over */
+    peers_reset();
+    nt_an[0].ip = (char *)(uintptr_t)"192.0.2.52";
+    for (n = 0; n < 20; n++) nt_notify_zone(z, n);
+    for (int i = 0; i < 12; i++) assert(peer_wait(i) >= 0);
+    atomic_store(&g_broker_on, 0);
+    next = 0;
+    peers_close_until_idle(&next);
+    atomic_store(&g_broker_on, 1);
+    notify_retransmit_due(time(NULL));
+    const int one = notify_tcp_in_flight();
+    assert(one == 1);
+    for (int k = 12, inflight = one; inflight > 0; k += inflight, inflight = notify_tcp_in_flight()) {
+        for (int i = 0; i < inflight; i++) peer_serve(k + i, PB_OK, &nt_key, &nt_wrong, req, sizeof(req));
+        wait_idle();
+        notify_retransmit_due(time(NULL));
+    }
+    z->domain = nt_zone.domain = "tcp.example.";
+    nt_teardown();
+    nt_ipc_close();
+    printf("  -> NOTIFY over TCP share passed.\n");
+}
+
 /* L2: the list of NOTIFY destinations holds 64 addresses; a longer one leaves the others out and says so (it used to drop them without a
  * word, and those secondaries got no NOTIFY) */
 bool notify_dropped_last_round(void);
@@ -3216,6 +3300,7 @@ int main(void) {
     test_notify_tcp_after_udp();
     test_notify_tcp_timeout_config();
     test_notify_tcp_busy();
+    test_notify_tcp_share();
     printf("=== All Dynamic Update Engine Unit Tests PASSED ===\n");
     return 0;
 }

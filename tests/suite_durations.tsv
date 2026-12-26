@@ -348,6 +348,7 @@ tests/run_mx_srv_glue_test.sh	2
 tests/run_name_escape_test.sh	3
 tests/run_nonroot_startup_test.sh	2
 tests/run_not_ready_answer_test.sh	5
+tests/run_notify_silent_target_test.sh	83
 tests/run_notify_source_test.sh	2
 tests/run_nsec3_nxdomain_perf_test.sh	0
 tests/run_nsec3_owner_query_test.sh	5
