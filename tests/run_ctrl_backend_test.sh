@@ -201,8 +201,10 @@ _old=$(ctrl_pid karidns-ctrl); _b=$(backend); [ -n "$_b" ] && kill -SEGV "$_b"
 poll 60 ready "$_old" && op status && [ "$RC" = 0 ] && [ "$(backend)" != "$_b" ] && pass "the server crashed and started again: the peer goes on with its key" || fail "after the crash of the server: $(tail -8 "$W/s.log")"
 
 # the wait of the control thread fails once (the test build only): both the connection and the socket on which the next one comes are in the new kqueue
-if [ -x "$ROOT/karidns-evict" ]; then
-    ctrl_stop; _k=$KARIDNS; KARIDNS=$ROOT/karidns-evict; export KARIDNS_TEST_CTRL_KEVENT_FAIL=once:6000
+# (the server of `make coverage` has the failure in it, as karidns-evict)
+_e=""; for _b in "$KARIDNS" "$ROOT/karidns-evict"; do [ -z "$_e" ] && [ -x "$_b" ] && grep -q KARIDNS_TEST_CTRL_KEVENT_FAIL "$_b" && _e=$_b; done
+if [ -n "$_e" ]; then
+    ctrl_stop; _k=$KARIDNS; KARIDNS=$_e; export KARIDNS_TEST_CTRL_KEVENT_FAIL=once:6000
     ctrl_start || fail "the test build does not start: $(tail -4 "$W/s.log")"
     ctrl_ready 'watching the control socket on a new kqueue' 60 && op status && [ "$RC" = 0 ] && pass "a new kqueue of the control thread has the connection" || fail "after a new kqueue: $RC, $(cat "$W/call.out") $(tail -4 "$W/s.log")"
     _old=$(ctrl_pid karidns-ctrl); kill -9 "$_old"
