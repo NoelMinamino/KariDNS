@@ -1,4 +1,4 @@
-.TH KARICTL 8 "2026-12-25" "KariDNS" "KariDNS Manual"
+.TH KARICTL 8 "2026-12-27" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karictl.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karictl \- Remote Control and Management Utility for KariDNS
@@ -2198,7 +2198,9 @@ thread of their own, not on the one that answers the fetches and the lookups): 1
 when it runs; the share of the last second it was busy, the entries it applied a
 second in that second, the pages that wait for it now (a ring of 8; the thread
 that reads the stream stops reading when it is full), the wall time of the apply
-of an entry (records in groups of up to 32) in the last second that had entries
+of an entry (records in groups of up to 32) in the last second that had
+entries. \fB.busy_pct\fR counts the time it waits for the disk at the end of a
+batch: near 100 on a slow disk is no load of the CPU
 .TP 8
 \fBstore.recon.thread_entries\fR, \fB.thread_pages\fR, \fB.ring_full_stops\fR
 Since the start: entries and pages the thread applied; how often the thread that

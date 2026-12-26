@@ -6725,12 +6725,16 @@ settings and the name servers of such a zone; its old data is not served any
 more, and the next query reads it.
 .PP
 \fBA slow disk (0.8).\fR The records of a batch of changes are made durable at
-its end, with up to three \fBfsync()\fR calls. The zones do not wait for that: a
-changed or a new zone is served, and its NOTIFY sent, as soon as its data has
-come from the database. What waits is the word that the change is taken: the
-loader reads the next changes, and \fBkarictl reload <zone>\fR answers, when the
+its end, with up to three \fBfsync()\fR calls. A changed or a new zone does not
+normally wait for that: it is served, and its NOTIFY sent, as soon as its data
+has come from the database. (On UFS a write to a file waits while the file is
+being synced, so now and then the data of a zone waits for one
+\fBfsync()\fR.) What waits is the word that the change is taken: the loader
+reads the next changes, and \fBkarictl reload <zone>\fR answers, when the
 records are on the disk. So on a disk that takes seconds for an \fBfsync()\fR, a
-change that comes right after another one is served some seconds later.
+change that comes right after another one is served some seconds later. The stop
+of the server makes everything durable once: up to nine \fBfsync()\fR calls,
+within the 120 seconds the server is given.
 .PP
 \fBThe state of the start (0.8).\fR The server has one state for the load of the
 database: \fBstarting\fR from the start of the Backend until the loader's first
