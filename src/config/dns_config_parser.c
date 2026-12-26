@@ -1796,6 +1796,7 @@ static int parse_acl_list(token_ctx_t *ctx, char ***list, int *count,
     free_token(&tok);
 
     int brace_depth = 1;
+    int end_depth = 0;   /* brace_depth of the list that a `none` or `!any` has ended: what stands behind it in there, a key too, is not taken (as in aml_flatten()) */
     int neg_depth = 0;   /* R2 config#5: brace_depth at which the enclosing !{ ... } block opened (0 = not inside one) */
 
     while (brace_depth > 0) {
@@ -1804,6 +1805,7 @@ static int parse_acl_list(token_ctx_t *ctx, char ***list, int *count,
 
         if (tok.type == TOKEN_RBRACE) {
             const bool closing_neg = (neg_depth > 0 && brace_depth == neg_depth);
+            if (brace_depth == end_depth) end_depth = 0;
             brace_depth--;
             free_token(&tok);
             if (closing_neg) {
@@ -1827,7 +1829,9 @@ static int parse_acl_list(token_ctx_t *ctx, char ***list, int *count,
             char *val = tok.value;
             tok.value = NULL;
             free_token(&tok);
-            if (key_mode == ACL_KEY_AS_TSIG_FIELD && tsig_keys_out && tsig_keys_count_out) {
+            if (end_depth > 0) {
+                free(val);
+            } else if (key_mode == ACL_KEY_AS_TSIG_FIELD && tsig_keys_out && tsig_keys_count_out) {
                 if (append_str(ctx, tsig_keys_out, tsig_keys_count_out, val) != 0) return -1;
             } else if (key_mode == ACL_KEY_MARKED) {
                 /* 名前付き ACL の key 要素。参照先の文で意味が決まるので印を付けて残す */
@@ -1859,7 +1863,10 @@ static int parse_acl_list(token_ctx_t *ctx, char ***list, int *count,
                 continue;
             }
             if (tok.type != TOKEN_STRING) { free_token(&tok); return -1; }
-            if (neg_depth > 0) {
+            if (end_depth > 0 || strcmp(tok.value, "any") == 0) {
+                free_token(&tok);
+                if (end_depth == 0 && (end_depth = brace_depth) == 1 && append_str(ctx, list, count, strdup("!any")) != 0) return -1;
+            } else if (neg_depth > 0) {
                 /* a negative match inside a nested list is no match (lib/dns/acl.c), so "!{ !X; }" is not X: not supported */
                 free_token(&tok);
                 conf_error(ctx, "database acl-ceiling", "a negated element inside a negated list (!{ !X; }) is not supported; list the addresses that are allowed");
@@ -1879,15 +1886,17 @@ static int parse_acl_list(token_ctx_t *ctx, char ***list, int *count,
             char *val = tok.value;
             tok.value = NULL;
             free_token(&tok);
-            if (neg_depth > 0 && val[0] == '!') {   /* see above */
+            if (end_depth > 0 || strcmp(val, "none") == 0 || strcmp(val, "!any") == 0) {
+                free(val);
+                if (end_depth == 0 && (end_depth = brace_depth) == 1 && append_str(ctx, list, count, strdup("!any")) != 0) return -1;
+            } else if (neg_depth > 0 && val[0] == '!') {   /* see above */
                 free(val);
                 conf_error(ctx, "database acl-ceiling", "a negated element inside a negated list (!{ !X; }) is not supported; list the addresses that are allowed");
                 return -1;
-            }
-            if (neg_depth > 0 && (strcmp(val, "any") == 0 || strcmp(val, "none") == 0)) {
+            } else if (neg_depth > 0 && strcmp(val, "any") == 0) {
                 /* dropping it would let the entries after the list match what the list kept out (and "!{ any; }" matches nobody) */
                 free(val);
-                conf_error(ctx, "database acl-ceiling", "an any or none inside a negated list (!{ ... }) is not supported; list the addresses that are allowed");
+                conf_error(ctx, "database acl-ceiling", "an any inside a negated list (!{ ... }) is not supported; list the addresses that are allowed");
                 return -1;
             } else if (neg_depth > 0) {
                 size_t buflen = strlen(val) + 2;
@@ -2960,7 +2969,9 @@ static int aml_flatten(token_ctx_t *ctx, const aml_t *l, bool negate, acl_key_mo
   if (depth > AML_PARSE_DEPTH_MAX) return -1;
   for (int i = 0; i < l->count; i++) {
     const aml_elem_t *e = &l->elems[i];
-    if (depth > 0 && e->kind == AML_E_ANY && e->neg) return 0;   /* `none` or `!any` in a nested list: no match of that list, and nothing behind it in there is looked at */
+    /* `none` or `!any` ends its list: nothing behind it is looked at, a key neither, and the code that reads the flat lists looks for keys without regard to the order.  In a nested list it is
+     * no match of that list, and what follows the list is looked at */
+    if (e->kind == AML_E_ANY && e->neg) return depth > 0 ? 0 : append_str(ctx, list, count, strdup("!any"));
     if (negate && e->neg) *inexact = true;   /* a negative match inside a negated list is no match, not a match of the element: the flat list is not the list */
     /* tail: nothing follows this list in any list around it.  A negated element of a nested list is "no match" there, so something after the
      * nested list may match what the flat list denies (config#1): *narrower, which is not *inexact (the flat list allows less); at the tail both deny it */
@@ -11080,7 +11091,7 @@ static bool prefix_bits_equal(const uint8_t *a, const uint8_t *b, int bits) {
 }
 
 /* Is every address of the prefix inside options { database { acl-ceiling } }?  Only if one non-negated ceiling entry covers the whole prefix
- * (it is as short as the prefix or shorter and the same network) and no negated entry overlaps the prefix at all: a prefix the ceiling
+ * (it is as short as the prefix or shorter and the same network) and no negated entry before it overlaps the prefix at all (the first match decides, one behind it does not count): a prefix the ceiling
  * covers only in parts (several narrower entries, or a hole made by a negated entry) is not sent.  An "any" prefix needs an entry that covers
  * both address families.  The first and last address were checked before, which let a prefix with a hole in the middle through. */
 static bool cidr_inside_ceiling(const server_config_t *cfg, const cidr_entry_t *e) {
@@ -11092,7 +11103,7 @@ static bool cidr_inside_ceiling(const server_config_t *cfg, const cidr_entry_t *
     uint8_t zero[16] = {0};
     const uint8_t *paddr = e->is_any ? zero : e->addr;
     bool covered = false;
-    for (int i = 0; i < d->acl_ceiling_count && d->acl_ceiling_parsed; i++) {
+    for (int i = 0; i < d->acl_ceiling_count && d->acl_ceiling_parsed && !covered; i++) {
       const acl_entry_t *c = &d->acl_ceiling_parsed[i];
       if (!c->cidr.valid) continue;
       bool same_family = c->cidr.is_any || c->cidr.family == af;

@@ -530,7 +530,54 @@ static void test_flat_none(void) {
     CHECK(check_acl("192.0.2.1", cfg.ecs_trusted_resolvers, cfg.ecs_trusted_resolvers_count) && !check_acl("192.0.2.2", cfg.ecs_trusted_resolvers, cfg.ecs_trusted_resolvers_count) &&
           check_acl("192.0.2.3", cfg.ecs_trusted_resolvers, cfg.ecs_trusted_resolvers_count));
     free_server_config_fields(&cfg);
-    CHECK(rejects("options { database { driver sqlite3; database-file \"/x.db\"; acl-ceiling { !{ none; }; 192.0.2.1; }; }; };"));
+}
+
+/* The flat lists look for keys without regard to the order, so nothing behind an outermost `none` or `!any` may be in them: the settings of a database zone and acl-ceiling; a zone of the file with
+ * transfer-acl-match / update-acl-match, which splits its list the same way.  In a nested list the two end that list only */
+static void test_none_ends_the_list(void) {
+    printf("[TEST] none and !any before a key: database zones, acl-ceiling, *-acl-match\n");
+    static const struct { const char *l; bool key, addr; } c[] = {        /* let in: signed with k1 from anywhere, 192.0.2.1 unsigned */
+        { "none; key k1; 192.0.2.1;", false, false }, { "!any; key k1; 192.0.2.1;", false, false }, { "! any; key k1;", false, false }, { "key k1;", true, false }, { "192.0.2.1; none; key k1;", false, true },
+        { "{ none; key k1; }; 192.0.2.1;", false, true }, { "{ none; }; key k1;", true, false }, { "!{ none; }; key k1;", true, false }, { "{ 192.0.2.1; !any; key k1; };", false, true },
+    };
+    static const char *const match[] = { "", "any", "all" };
+    for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        char txt[2048], err[200];
+        server_config_t cfg;
+        for (int m = 0; m < 3; m++) {
+            for (int file = 0; file < 2; file++) {
+                char set[512];
+                int o = snprintf(set, sizeof(set), "allow-transfer { %s }; allow-update { %s };", c[i].l, c[i].l);
+                if (m) snprintf(set + o, sizeof(set) - (size_t)o, " transfer-acl-match %s; update-acl-match %s;", match[m], match[m]);
+                snprintf(txt, sizeof(txt), KEYS "options { database { driver sqlite3; database-file \"/x.db\"; acl-ceiling { any; }; }; }; zone \"f.test\" { type master; file \"z\"; %s };", file ? set : "");
+                CHECK(parse_cfg(txt, &cfg));
+                zone_ext_shared_t *sh = file ? NULL : db_settings_parse(set, strlen(set), err, sizeof(err));
+                const zone_config_t db = { .domain = "d.test.", .type = "master", .db = ZONE_DB_YES, .ext = sh ? &sh->ext : NULL };
+                const zone_config_t *const z = file ? view_find_zone_config(cfg.views, "f.test") : &db;
+                CHECK(file || sh);
+                const bool k[2] = { zone_transfer_acl_allows_in_view(&cfg, z, NULL, "198.51.100.1", "k1"), zone_update_acl_allows_in_view(&cfg, z, NULL, "198.51.100.1", "k1") };
+                const bool a[2] = { zone_transfer_acl_allows_in_view(&cfg, z, NULL, "192.0.2.1", NULL), zone_update_acl_allows_in_view(&cfg, z, NULL, "192.0.2.1", NULL) };
+                for (int u = 0; u < 2 && !(file && m == 2); u++) {        /* (a zone of the file with `all` asks for both kinds as soon as both are written, wherever: it lets nobody in here) */
+                    g_checks++;
+                    if (k[u] == c[i].key && a[u] == c[i].addr) continue;
+                    g_failed++;
+                    printf("  [FAIL] %s { %s } match '%s', %s zone: key %d, address %d\n", u ? "allow-update" : "allow-transfer", c[i].l, match[m], file ? "file" : "database", k[u], a[u]);
+                }
+                zone_ext_shared_unref(sh);
+                free_server_config_fields(&cfg);
+            }
+        }
+        /* the ceiling, over a zone that lets both in */
+        snprintf(txt, sizeof(txt), KEYS "options { database { driver sqlite3; database-file \"/x.db\"; acl-ceiling { %s }; }; };", c[i].l);
+        CHECK(parse_cfg(txt, &cfg));
+        static const char all[] = "allow-transfer { any; };";
+        zone_ext_shared_t *sh = db_settings_parse(all, sizeof(all) - 1, err, sizeof(err));
+        CHECK(sh != NULL);
+        const zone_config_t db = { .domain = "d.test.", .type = "master", .db = ZONE_DB_YES, .ext = sh ? &sh->ext : NULL };
+        CHECK(zone_transfer_acl_allows_in_view(&cfg, &db, NULL, "198.51.100.1", "k1") == c[i].key && zone_transfer_acl_allows_in_view(&cfg, &db, NULL, "192.0.2.1", NULL) == c[i].addr);
+        zone_ext_shared_unref(sh);
+        free_server_config_fields(&cfg);
+    }
 }
 
 static void test_flat_and_refs(void) {
@@ -685,6 +732,7 @@ int main(void) {
     test_inheritance();
     test_database_zones();
     test_flat_none();
+    test_none_ends_the_list();
     test_flat_and_refs();
     test_text_paths_agree();
     test_no_address_text();

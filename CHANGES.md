@@ -105,6 +105,7 @@ Differences from 0.7.2.
 - A database zone without `allow-transfer` / `allow-update` settings of its own refuses transfers and updates: the lists of `options` and `view` are no default for it, as the manual says (0.7.x: they were).
 - An address match list without an element (`{ }`, or an `acl` that is empty) matches nobody, as in BIND 9.20, also in `match-clients`, in `allow-transfer` beside a `tsig-key` and in the `ecs-trusted-resolvers` of a zone (0.7.x: as if the statement were not there).
 - `none` in an address match list is `!any`, as in BIND 9.20: what comes behind it does not count, and `!none` is `any` (0.7.x: `none` was passed over, and `{ none; any; }` let everybody in).
+- The settings that a secondary gets with a database zone take the entries of `acl-ceiling` in their order: a `!` or `none` behind an entry that covers the whole prefix does not count (0.7.x: the prefix was left out).
 - Whether the ECS option of a query counts is decided by the zone that answers, also behind a CNAME or DNAME from another zone (0.7.x: by the first zone).
 - Records with a `$LOCATION` / `$ECS-SUBNET` tag, a tinydns location or a time stamp: an ALIAS, NS or RRSIG record that the client does not see has no effect on its answer, and a name with only such names below it does not exist for it, except in a signed zone (NXDOMAIN or the wildcard; 0.7.x: NOERROR without data).
 - `blackhole` holds for open TCP connections too: they are closed at the next request, as in BIND 9.20 (0.7.x: only new connections).

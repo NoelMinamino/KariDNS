@@ -665,6 +665,7 @@ static bool aml_key_listed_d(const aml_t *l, const char *key, bool neg, int dept
     if (!l || depth > AML_MAX_DEPTH) return false;
     for (int i = 0; i < l->count; i++) {
         const aml_elem_t *e = &l->elems[i];
+        if (e->kind == AML_E_ANY && e->neg) return false;        /* `none` / `!any`: nothing behind it in this list is looked at, a key neither */
         bool en = neg != e->neg;
         if (e->kind == AML_E_KEY && !en && e->text && tsig_key_names_equal(key, e->text)) return true;
         if (e->kind == AML_E_LIST && aml_key_listed_d(e->u.list, key, en, depth + 1)) return true;

@@ -845,7 +845,6 @@ static void test_database_block(void) {
 #define CEIL_KEY "key \"untrusted\" { algorithm hmac-sha256; secret \"" SECRET_OK "\"; };"
     expect_reject("acl-ceiling: a key inside a negated list", CEIL_KEY DBP "acl-ceiling { !{ key \"untrusted\"; }; 192.0.2.0/24; }; }; };");
     expect_reject("acl-ceiling: an any inside a negated list", DBP "acl-ceiling { !{ any; }; 192.0.2.0/24; }; }; };");
-    expect_reject("acl-ceiling: !{ !any; }", DBP "acl-ceiling { !{ !any; }; 192.0.2.0/24; }; }; };");
     expect_reject("acl-ceiling: an acl with a negated key and an any",
                   CEIL_KEY "acl x { !key \"untrusted\"; any; };" DBP "acl-ceiling { x; }; }; };");
     expect_reject("acl-ceiling: an acl with an any inside a negated list",
@@ -862,6 +861,7 @@ static void test_database_block(void) {
         server_config_t okc;
         if (parse_ok("acl y { 10.0.0.0/8; }; acl x { !y; 192.0.2.0/24; };" DBP "acl-ceiling { x; }; }; };", &okc)) free_server_config_fields(&okc);
         if (parse_ok(DBP "acl-ceiling { !{ 10.0.0.0/8; }; 192.0.2.0/24; }; }; };", &okc)) free_server_config_fields(&okc);
+        if (parse_ok(DBP "acl-ceiling { !{ !any; }; !{ none; }; 192.0.2.0/24; }; }; };", &okc)) free_server_config_fields(&okc);      /* (no match of that list) */
         if (parse_ok("acl x { 192.0.2.0/24; !10.0.0.0/8; };" DBP "acl-ceiling { x; }; }; };", &okc)) free_server_config_fields(&okc);
     }
     expect_reject("block twice", DBP "}; database { driver sqlite3; database-file \"/x\"; }; };");
@@ -5789,11 +5789,11 @@ static void test_low_l1(void) {
         CHECK(rn > 0 && strstr(out, "allow-transfer { none; };\n") != NULL);
         free_server_config_fields(&cfg);
     }
-    if (parse_ok("zone \"a.test\" { type master; file \"f\"; allow-transfer { !any; 192.0.2.1; }; };", &cfg)) {   /* !any itself is exact */
+    if (parse_ok("zone \"a.test\" { type master; file \"f\"; allow-transfer { !any; 192.0.2.1; }; };", &cfg)) {   /* !any itself is exact: nobody */
         char out[1024];
         const zone_config_t *z = first_zone(&cfg);
         size_t rn = z ? zone_settings_render(&cfg, z, false, out, sizeof(out)) : 0;
-        CHECK(rn > 0 && strstr(out, "allow-transfer { none; };\n") == NULL);
+        CHECK(rn > 0 && strstr(out, "allow-transfer { none; };\n") != NULL);
         free_server_config_fields(&cfg);
     }
 
@@ -5986,13 +5986,28 @@ static void test_low_l1_ceiling(void) {
         { "10.0.0.0/8;", "10.0.0.0/8;", true },
         { "10.0.0.0/8;", "10.1.0.0/16;", true },
         { "10.0.0.0/9; 10.128.0.0/9;", "10.0.0.0/8;", false },      /* the ends are inside, the whole prefix is only covered by two entries */
-        { "10.0.0.0/8; !10.1.0.0/16;", "10.0.0.0/8;", false },      /* a hole in the middle */
+        { "10.0.0.0/8; !10.1.0.0/16;", "10.0.0.0/8;", true },       /* a hole behind the permission is none: the first match decides */
+        { "!10.1.0.0/16; 10.0.0.0/8;", "10.0.0.0/8;", false },      /* a hole in the middle */
+        { "!10.1.0.0/16; 10.0.0.0/8;", "10.1.2.0/24;", false },
+        { "!10.1.0.0/16; 10.0.0.0/8;", "10.2.0.0/16;", true },
         { "10.0.0.0/8; !10.1.0.0/16;", "10.2.0.0/16;", true },
-        { "10.0.0.0/8; !10.1.0.0/16;", "10.1.2.0/24;", false },
+        { "10.0.0.0/8; !10.1.0.0/16;", "10.1.2.0/24;", true },
         { "10.0.0.0/16;", "10.0.0.0/8;", false },                    /* the ceiling is narrower */
         { "any;", "192.0.2.0/24;", true },
         { "0.0.0.0/0;", "any;", false },                             /* any needs both families */
         { "0.0.0.0/0; ::/0;", "any;", true },
+        /* the first match decides: what stands behind a permission for the whole prefix does not count */
+        { "192.0.2.0/24; none;", "192.0.2.9;", true },
+        { "192.0.2.0/24; !192.0.2.0/25;", "192.0.2.9;", true },
+        { "!192.0.2.0/25; 192.0.2.0/24;", "192.0.2.9;", false },
+        { "192.0.2.9; !192.0.2.0/25; 192.0.2.0/24;", "192.0.2.0/24;", false },
+        { "192.0.2.9; none;", "192.0.2.0/24;", false },
+        { "none; 192.0.2.0/24;", "192.0.2.9;", false },
+        { "any; none;", "any;", true },
+        { "0.0.0.0/0; none; ::/0;", "any;", false },
+        { "{ none; }; 192.0.2.0/24;", "192.0.2.9;", true },
+        { "{ 192.0.2.0/24; none; }; !192.0.2.9;", "192.0.2.9;", true },
+        { "!{ 198.51.100.0/24; none; 192.0.2.9; }; 192.0.2.0/24;", "192.0.2.9;", true },
         { "any;", "any;", true },
         { "2001:db8::/32;", "2001:db8:1::/48;", true },
         { "2001:db8::/32;", "2001:db8::/31;", false },
