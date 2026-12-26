@@ -67,6 +67,7 @@ test_xfr_opts	0
 test_xfr_store	6
 test_zone_dir	0
 test_zone_image	23
+test_zone_krs	2
 test_zone_import	42
 test_zone_parser_paths	0
 test_zone_text	1

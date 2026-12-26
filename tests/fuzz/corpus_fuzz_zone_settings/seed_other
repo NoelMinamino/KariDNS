@@ -1,0 +1,1 @@
+zone-udp-bufsize 4096; /* c */ allow-transfer{2001:DB8::1/32;any;!none;key K.;key k;}; also-notify { 192.0.2.1; }; additional-from-auth in-domain; # x
