@@ -1520,6 +1520,23 @@ static void test_msg_serve(void) {
   /* zone-tcp-mss is set on the socket of plain TCP, and nothing on a TLS connection, whose socket is not here */
   CHECK(conn->applied_mss != 0);
 
+  /* options { blackhole } that came after the connection: it is closed, and nothing is counted; a query that waited for its zone is answered still.  Another client is served */
+  for (int k = 0; k < 2; k++) {
+    server_config_t *const b = load(k ? "options { blackhole { 198.51.100.0/24; }; };" : "options { blackhole { 192.0.2.0/24; }; };");
+    CHECK(b != NULL && b->blackhole != NULL);
+    if (!b) break;
+    const uint64_t counted = atomic_load(&wctx.query_count);
+    const size_t n = ms_query(q, "www.ms.test", 1, NULL, 0);
+    c->blackhole = b->blackhole;
+    env[0].blackhole_on = env[1].blackhole_on = true;
+    BOTH(n);
+    CHECK(k ? out[0] == MSG_ANSWER_CLOSE && out[1] == MSG_ANSWER : out[0] == MSG_CLOSE && out[1] == MSG_CLOSE && len[0] == 0 && len[1] == 0 && atomic_load(&wctx.query_count) == counted);
+    CHECK(ms_run(true, &env[1], &peer, &st[0], q, n, true, &len[1]) == MSG_ANSWER);
+    c->blackhole = NULL;
+    env[0].blackhole_on = env[1].blackhole_on = false;
+    drop(b);
+  }
+
   /* padding and edns-tcp-keepalive are TLS's, and this thread is as before afterwards */
   BOTH(ms_query(q, "www.ms.test", 1, pad, sizeof(pad)));
   CHECK(out[1] == MSG_ANSWER && len[1] == EDNS_PAD_BLOCK && len[0] < 100);
