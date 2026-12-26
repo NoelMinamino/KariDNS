@@ -6,15 +6,14 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <sys/mman.h>
-#include <sys/stat.h>
 #include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
 static int zero[2];
 static volatile int *conf = zero;
-#define NLOCK 64
-static pthread_mutex_t lock[NLOCK];                          /* by inode */
+#define NLOCK 1024
+static pthread_mutex_t lock[NLOCK];                          /* by descriptor: the server syncs and writes a file through the same one (an fstat() for the inode is a violation of the sandbox, which ends the server) */
 
 __attribute__((constructor)) static void slow_fsync_init(void) {
     for (int i = 0; i < NLOCK; i++) pthread_mutex_init(&lock[i], NULL);
@@ -25,13 +24,11 @@ __attribute__((constructor)) static void slow_fsync_init(void) {
     if (p != MAP_FAILED) conf = p;
     close(fd);
 }
-/* the lock of the file, NULL: none (not wanted, or no regular file) */
+/* the lock of the file, NULL: none (not wanted) */
 static pthread_mutex_t *file_lock(int fd) {
-    struct stat st;
-    if (conf[1] == 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return NULL;
-    pthread_mutex_t *l = &lock[(unsigned long)st.st_ino % NLOCK];
-    pthread_mutex_lock(l);
-    return l;
+    if (conf[1] == 0 || fd < 0 || fd >= NLOCK) return NULL;
+    pthread_mutex_lock(&lock[fd]);
+    return &lock[fd];
 }
 #define REAL(name) static __typeof__(name) *real; if (!real) real = (__typeof__(name) *)dlsym(RTLD_NEXT, #name)
 static int slow_sync(int fd, int (*real)(int)) {
