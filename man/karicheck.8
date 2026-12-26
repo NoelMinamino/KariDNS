@@ -1,4 +1,4 @@
-.TH KARICHECK 8 "2026-12-26" "KariDNS" "KariDNS Manual"
+.TH KARICHECK 8 "2026-12-27" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karicheck.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karicheck \- Configuration and Zone File Validation Utility for KariDNS
@@ -29,7 +29,8 @@ karicheck \-h | \-\-help
 .PP
 Check options: \fB\-k\fR \fB\-m\fR \fB\-M\fR \fB\-n\fR \fB\-r\fR \fB\-S\fR
 \fIfail\fR|\fIwarn\fR|\fIignore\fR, \fB\-T\fR \fB\-W\fR \fIwarn\fR|\fIignore\fR,
-\fB\-i\fR \fImode\fR, \fB\-l\fR \fIttl\fR, \fB\-q\fR (see ZONE CHECK OPTIONS).
+\fB\-i\fR \fImode\fR, \fB\-l\fR \fIttl\fR, \fB\-q\fR; for \fBzone\fR also
+\fB\-\-content\-id\fR (see ZONE CHECK OPTIONS).
 .SH DESCRIPTION
 \fBkaricheck\fR is a static validation and syntax inspection tool for
 \fBkaridns(8)\fR configuration files and zone files (BIND-style RFC 1035 master
@@ -240,6 +241,105 @@ A target in the RFC 3597 form (\fBMX \e# ...\fR, a tinydns \fB:\fR line) is
 followed as the same record in text form (\fB\-M\fR, \fB\-S\fR, \fB\-i\fR); as
 in \fBnamed\-checkzone\fR, \fB\-k\fR, \fB\-m\fR (the address) and \fB\-n\fR do
 not look at the names in such RDATA.
+.SS Content id
+.TP 8
+\fB\-\-content\-id\fR
+\fBzone\fR only. Also print the \fBcontent id\fR of the zone: 96 hexadecimal
+digits (SHA-384) that name what a server serves, whatever the SOA serial
+says. Two zones with the same id have the same records, with the same TTLs, for
+the same clients. The option changes no check and no exit status, but a zone
+that has no id is an error (\fBzone.content\-id\fR, exit status 1): one that the
+server would not load, one without a zone file (a secondary zone that has no
+\fBfile\fR), or one whose settings are longer than 32 KiB. A zone with other
+errors has an id all the same. Where several views of the configuration have a
+zone of the name, there is a line for each, with \fBview '<name>'\fR at its
+end. Not together with \fB\-q\fR.
+.PP
+.RS 2
+.nf
+[CONTENT\-ID] ef883c8c...d9f599fa example.test. (zone data)
+.fi
+.RE
+.PP
+What the id covers depends on where the zone comes from, and the end of the line
+says it:
+.TP 8
+\fBzone \-\-content\-id <domain> <zone_file_path>\fR or \fB\-\fR
+\fIThe line ends in:\fR \fB(zone data)\fR
+.br
+\fIThe id covers:\fR the records with their tags, and the tag definitions of the
+file
+.TP 8
+\fBzone \-\-content\-id <domain> [config_path]\fR
+\fIThe line ends in:\fR \fB(zone data and settings)\fR
+.br
+\fIThe id covers:\fR also the settings that a secondary \fBreceives\fR with the
+zone (\fBprimary\-settings\fR, karidns(8) "The settings of the primary"):
+\fBallow\-transfer\fR with its \fBport\fR and \fBtransport\fR and
+\fBtransfer\-acl\-match\fR, \fBecs\-trusted\-resolvers\fR,
+\fBadditional\-from\-auth\fR, \fBzone\-udp\-bufsize\fR; and the tag definitions
+of the configuration that decide something for this zone
+.PP
+A zone file says nothing about settings, so its id has none; no default is
+assumed. An id of one kind is never equal to one of the other kind.
+.PP
+The settings are those that travel, not a copy of the
+configuration. \fBecs\-trusted\-resolvers\fR, \fBadditional\-from\-auth\fR and
+\fBzone\-udp\-bufsize\fR have the value in force, whether it stands in the zone
+or in \fBoptions\fR. An \fBallow\-transfer\fR that stands only in \fBoptions\fR
+or in the view does not travel (unless the zone has a \fBtsig\-key\fR), so it is
+not in the id. What cannot be said in the settings is \fBnone\fR there: two
+zones with different lists that have a negated key have one id, and a warning
+(\fBzone.content\-id\-acl\fR) says so.
+.IP \(bu 2
+\fBNo content:\fR the order of the lines and of the records of an RRset, a
+record that is written twice (also in other letters: the first one counts), the
+way a name, TTL, address or RDATA is written, comments, the format (BIND or
+tinydns), the order of the keys in an ACL, key secrets.
+.IP \(bu 2
+\fBContent:\fR the letter case of names, TTLs, everything that restricts a
+record to some clients, and the order of the addresses in an ACL (the first
+match decides). At a name with several SOA, CNAME or DNAME records for different
+clients, with a CNAME beside other data, or with several NSEC3PARAM records, the
+order of its records too, because the server goes by the first one.
+.PP
+\fBTo compare the zone of two servers,\fR compare ids of one kind that were made
+in one way:
+.IP \(bu 2
+The data, as the servers give them out. Do the same on both; the last line of a
+transfer is the SOA again and is taken off:
+.RS 2
+.PP
+.RS 2
+.nf
+dag @192.0.2.1 example.test axfr +noall +answer +nohexdump | sed '$d' | karicheck zone \-\-content\-id example.test \-
+dag @192.0.2.2 example.test axfr +noall +answer +nohexdump | sed '$d' | karicheck zone \-\-content\-id example.test \-
+.fi
+.RE
+.PP
+A transfer carries no tags and no settings, and only the records that this
+client may see. A KariDNS of 0.7 or earlier, unlike BIND 9.20, may also change
+the letter case of a name in it that the zone writes in two ways (name
+compression): then do not compare it with the zone file.
+.RE
+.IP \(bu 2
+The files of two primaries: \fBzone \-\-content\-id example.test <file>\fR on
+each. The serial of a tinydns file without one in its \fBZ\fR line is the time
+of the file, which is a part of the SOA record: two copies of such a file have
+different ids unless their times are equal.
+.IP \(bu 2
+Data and settings: \fBzone \-\-content\-id example.test\fR with the
+configuration on each. Different \fBallow\-transfer\fR lists give different ids,
+as they should; a primary and its secondary have different ones by nature, so
+compare their data.
+.PP
+The same content has the same id on every machine and in every version that
+knows the format KRS1 (krs1-spec.md). It is not the ZONEMD digest (RFC 8976),
+which ignores letter case and leaves the ZONEMD record out. Two servers with the
+same id may still answer with the records of an RRset in another order: that
+order is no content (RFC 1034 section 3.6). Who knows most of a small zone can
+test guesses about the rest against its id, so show the id only to those who may
+see the zone.
 .SH VALIDATION CHECKS
 .SS Configuration checks
 .IP \(bu 2
@@ -1147,71 +1247,71 @@ is 1 and a line says so).
 }
 .fi
 .RE
-.PP
-.TS
-lb lbw(41)
-l lw(41).
-\&Field	\&Meaning
-_
-\&\fBkaricheck\fR	T{
+.TP 8
+\fBkaricheck\fR
 The schema version, an integer. It is raised only when a field changes its
 meaning or goes away; a new field does not raise it. Read the fields you know
 and ignore the others.
-T}
-\&\fBversion\fR	\&The version of \fBkaricheck\fR.
-\&\fBcommand\fR	T{
+.TP 8
+\fBversion\fR
+The version of \fBkaricheck\fR.
+.TP 8
+\fBcommand\fR
 \fBconf\fR, \fBzones\fR, \fBzone\fR or \fBdb\fR (\fBimport\fR or \fBexport\fR
 for \fBkaridns\-zone\fR); \fBnull\fR when the command line named none that
 exists.
-T}
-\&\fBresult\fR	T{
+.TP 8
+\fBresult\fR
 \fBok\fR (exit status 0), \fBfail\fR (1: problems found) or \fBusage\fR (2:
 usage error).
-T}
-\&\fBcounts.error\fR, \fBcounts.warning\fR	T{
+.TP 8
+\fBcounts.error\fR, \fBcounts.warning\fR
 The messages of those severities, also the ones that did not fit into
 \fBmessages\fR.
-T}
-\&\fBcounts.checked\fR, \fBcounts.skipped\fR	T{
+.TP 8
+\fBcounts.checked\fR, \fBcounts.skipped\fR
 Zones checked and zones skipped (a type that has no zone file); for \fBdb\fR,
 \fBchecked\fR is the number of zones read. 0 for \fBconf\fR.
-T}
-\&\fBcounts.dropped\fR, \fBtruncated\fR	T{
+.TP 8
+\fBcounts.dropped\fR, \fBtruncated\fR
 At most 10000 messages and 100000 \fBzones\fR entries are kept; the rest is only
 counted. \fBdropped\fR is the number of messages left out, \fBtruncated\fR is
 true when anything was left out.
-T}
-\&\fBmessages[]\fR	T{
+.TP 8
+\fBmessages[]\fR
 Every finding in the order \fBkaricheck\fR found it.
-T}
-\&\fBmessages[].severity\fR	\&\fBerror\fR, \fBwarning\fR, \fBnote\fR or \fBinfo\fR.
-\&\fBmessages[].code\fR	T{
+.TP 8
+\fBmessages[].severity\fR
+\fBerror\fR, \fBwarning\fR, \fBnote\fR or \fBinfo\fR.
+.TP 8
+\fBmessages[].code\fR
 The code of the problem (below); a string, in every message.
-T}
-\&\fBmessages[].text\fR	T{
+.TP 8
+\fBmessages[].text\fR
 The text the text mode prints, without the \fB[ERROR]\fR tag and the final line
 feed. A continuation (\fBReason: ...\fR of a syntax error, the expected and
 computed digest of a ZONEMD mismatch) follows after a line feed. May hold any
 characters (it quotes names from the files).
-T}
-\&\fBmessages[].file\fR, \fB.line\fR	T{
+.TP 8
+\fBmessages[].file\fR, \fB.line\fR
 Where the problem is: the file (\fB<stdin>\fR for standard input), and the line
 (a positive integer) or \fBnull\fR when it is not known. For \fBdb\fR both are
 \fBnull\fR.
-T}
-\&\fBmessages[].zone\fR, \fB.view\fR	T{
+.TP 8
+\fBmessages[].zone\fR, \fB.view\fR
 The zone (absolute name, as \fBkaricheck\fR shows it) and the view the message
 is about, or \fBnull\fR. The view of a configuration without \fBview { }\fR is
 \fB__default__\fR; \fBnull\fR when there is no view (a standalone zone file, a
 message about the configuration as a whole).
-T}
-\&\fBzones[]\fR	T{
+.TP 8
+\fBzones[]\fR
 One entry per zone checked, in order: \fBzone\fR, \fBview\fR and \fBfile\fR
 (\fBnull\fR when unknown), \fBformat\fR (\fBbind\fR, \fBtinydns\fR or
 \fBdatabase\fR), \fBresult\fR (\fBok\fR or \fBfail\fR) and the numbers of
-\fBerrors\fR and \fBwarnings\fR found while it was checked.
-T}
-.TE
+\fBerrors\fR and \fBwarnings\fR found while it was checked. With
+\fB\-\-content\-id\fR also \fBcontent_id\fR (the 96 digits) and
+\fBcontent_settings\fR (\fBtrue\fR: it covers the settings too); both are
+missing when the zone has no id.
 .PP
 \fBkaridns\-zone \-\-json\fR (\fBkaridns\-zone(8)\fR) writes the same document:
 the first key is \fB"karidns\-zone": 1\fR instead of \fB"karicheck": 1\fR,
@@ -1240,6 +1340,7 @@ Examples:
 .nf
 karicheck \-\-json zone example.test /etc/karidns/zones/example.test.zone
 karicheck \-\-json zone example.test \- < edited.zone
+karicheck \-\-json zone \-\-content\-id example.test /etc/karidns/zones/example.test.zone
 karicheck \-\-json conf /usr/local/etc/karidns/karidns.conf
 karicheck \-\-json db /usr/local/etc/karidns/karidns.conf
 .fi
@@ -2518,6 +2619,17 @@ in a zone with an NSEC chain
 .br
 \fIMeaning:\fR the type bitmap of an NSEC record does not match the types at its
 owner
+.TP 8
+\fBzone.content\-id\fR
+\fISeverity:\fR error
+.br
+\fIMeaning:\fR the content id of the zone cannot be computed (\-\-content-id)
+.TP 8
+\fBzone.content\-id\-acl\fR
+\fISeverity:\fR warning
+.br
+\fIMeaning:\fR the settings of the content id cannot say the allow-transfer of
+the zone and have \fBnone\fR (\-\-content-id)
 .TP 8
 \fBzone.ttl.inconsistent\fR
 \fISeverity:\fR warning

@@ -65,6 +65,8 @@ typedef struct {
     char *zone, *view, *file;
     const char *format;         /* a string literal of the caller */
     size_t errors, warnings;
+    char content_id[97];        /* karicheck zone --content-id; "" = not asked for, or not computed */
+    bool content_settings;
 } diag_zone_t;
 
 #define CTX_ZONE_MAX 512
@@ -208,6 +210,14 @@ void dns_diag_zone_result(const char *zone, const char *view, const char *file, 
     z->format = format;
     z->errors = g.errors - since.errors;
     z->warnings = g.warnings - since.warnings;
+    z->content_id[0] = '\0';
+}
+
+void dns_diag_zone_content_id(const char *id, bool settings) {
+    if (!dns_diag_json_enabled() || g.nzones == 0) return;
+    diag_zone_t *z = &g.zones[g.nzones - 1];
+    snprintf(z->content_id, sizeof(z->content_id), "%s", id);
+    z->content_settings = settings;
 }
 
 /* ------------------------------------------------------------------------------------------------------------- */
@@ -435,7 +445,9 @@ int dns_diag_json_finish(FILE *fp, int status) {
         dns_json_fput(fp, z->file);
         fputs(", \"format\": ", fp);
         dns_json_fput(fp, z->format);
-        fprintf(fp, ", \"result\": \"%s\", \"errors\": %zu, \"warnings\": %zu }", z->errors ? "fail" : "ok", z->errors, z->warnings);
+        fprintf(fp, ", \"result\": \"%s\", \"errors\": %zu, \"warnings\": %zu", z->errors ? "fail" : "ok", z->errors, z->warnings);
+        if (z->content_id[0]) fprintf(fp, ", \"content_id\": \"%s\", \"content_settings\": %s", z->content_id, z->content_settings ? "true" : "false");
+        fputs(" }", fp);
     }
     fputs(g.nzones ? "\n  ]" : "]", fp);
     if (g.extra_val) {

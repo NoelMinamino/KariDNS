@@ -11392,6 +11392,17 @@ static void rs_transfer_db(rs_t *r, const zone_ext_t *x, const server_config_t *
     rs_add(r, both ? "transfer-acl-match all;\n" : "transfer-acl-match any;\n");
 }
 
+/* a negated key, an any inside a negated list or a negated element inside one: the flat form of the settings cannot say it */
+static bool rs_unsayable(const aml_t *l) { return l && (l->has_neg_key || l->has_neg_any || l->flat_inexact); }
+
+bool zone_settings_say_transfer(const server_config_t *cfg, const zone_config_t *zcfg, const char *view_name) {
+  const zone_ext_t *x = zext(zcfg);
+  const aml_t *l = config_acl_in_view_own(cfg, zcfg, view_name, AML_ACL_TRANSFER, NULL);
+  if (!l && (x->db_acl_ceiling || x->allow_transfer_count > 0 || x->tsig_keys_count > 0 || !config_transfer_zone_key(cfg, zcfg, view_name))) l = x->acl.transfer;
+  else if (!l) l = config_acl_for(cfg, zcfg, view_name, AML_ACL_TRANSFER);
+  return !rs_unsayable(l);
+}
+
 /* allow-transfer and transfer-acl-match, so that the secondary decides as transfer_acl_decide() (dns_tsig_acl.c) does here for a client of the view.
  * Never a wider list: what cannot be said is `none`.  Nothing when the zone has neither a list of its own nor a tsig-key: the lists of options and
  * the view are this server's, and the secondary has its own.  The zone's tsig-key is a condition of the list in force where config_transfer_zone_key() says so. */
@@ -11417,7 +11428,7 @@ static void rs_transfer(rs_t *r, const server_config_t *cfg, const zone_config_t
   rs_add(r, xfr_only_text(&only, stmt, sizeof(stmt)));      /* (the port and the transport go with the list that decides: without them the secondary would give the zone away over plain TCP.  RFC 9103 11: one policy in the whole group) */
   rs_add(r, " {");
   const size_t start = r->len;
-  bool bad = decides && (decides->has_neg_key || decides->has_neg_any || decides->flat_inexact);
+  const bool bad = rs_unsayable(decides);
   int wa = 0, wk = 0, wz = 0;
   if (!bad) {
     wa = l ? rs_aml(r, l, l, false, false) : rs_addrs(r, x->allow_transfer, x->allow_transfer_count, NULL);

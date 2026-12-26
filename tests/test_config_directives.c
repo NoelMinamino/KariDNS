@@ -6739,6 +6739,7 @@ static void test_secondary_decides_as_primary(void) {
             CHECK_MSG(strict >= 0 && open_n == 0 && (strict == 0) == fz[i].same, "%s: %d only at the primary, %d only at the secondary: %s", conf, strict, open_n, text);
             CHECK_MSG(strncmp(text, fz[i].sent, strlen(fz[i].sent)) == 0, "%s: sent %s", conf, text);
         }
+        CHECK(zone_settings_say_transfer(&p, first_zone(&p), "w") == !(strstr(fz[i].options, "!key") || strstr(fz[i].zone, "!key") || strstr(fz[i].zone, "!{ any")));
         free_server_config_fields(&p);
     }
     aml_set_interfaces(NULL, 0);

@@ -11,6 +11,9 @@
 #include "dns_utils.h"
 #include "dns_wire.h"
 #include "dns_zone_lint.h"
+#include "dns_zone_image.h"
+#include "dns_zone_krs.h"
+#include "dns_zone_settings.h"
 #include "dns_diag.h"
 #include "dns_db_checkproto.h"
 #include "dns_mem_advice.h"
@@ -151,8 +154,9 @@ typedef struct {
     bool max_ttl_given;                                                       /* -l; 0: no limit */
     uint32_t max_ttl;
     bool quiet;                                                               /* -q */
+    bool content_id;                                                          /* --content-id (zone) */
 } kc_zone_opts_t;
-#define KC_ZONE_OPTS_NONE { CHK_DEFAULT, CHK_DEFAULT, CHK_DEFAULT, CHK_DEFAULT, CHK_DEFAULT, CHK_DEFAULT, CHK_DEFAULT, CHK_DEFAULT, KI_NOT_GIVEN, false, 0, false }
+#define KC_ZONE_OPTS_NONE { CHK_DEFAULT, CHK_DEFAULT, CHK_DEFAULT, CHK_DEFAULT, CHK_DEFAULT, CHK_DEFAULT, CHK_DEFAULT, CHK_DEFAULT, KI_NOT_GIVEN, false, 0, false, false }
 static kc_zone_opts_t g_kc_zopt = KC_ZONE_OPTS_NONE;
 KARIDNS_TOOL_FN const char *kc_pr(const char *s);
 
@@ -546,6 +550,50 @@ KARIDNS_TOOL_FN void kc_apply_zone_opts(const kc_zone_opts_t *o, bool standalone
     }
 }
 
+/* --content-id: the id of the zone that check_zone_run() has checked, for the JSON document ("": none) */
+static char g_kc_content_id[KRS_ID_TEXT_SIZE];
+
+/* The content id (docs/krs1-spec.md) of the zone as the server would load it: of its data, and with a configuration (cfg) of its settings too.  The
+ * image is made as reload_master_zone() makes it; a zone that the server does not load has no id. */
+KARIDNS_TOOL_FN void kc_content_id(const zone_arena_t *arena, const char *domain, const zone_config_t *zcfg, const server_config_t *cfg, const view_config_t *view, kc_tally_t *tally) {
+    char why_set[320] = "", settings[KARIDNS_SETTINGS_MAX + 1] = "";
+    const char *why = NULL;
+    uint8_t id[KRS_ID_LEN];
+    krs_image_opts_t o = { .apex = domain, .settings = settings };
+    if (cfg) {
+        char text[KARIDNS_SETTINGS_MAX + 1];
+        const char *const vname = view ? view->name : NULL;
+        const size_t n = zone_settings_render_in_view(cfg, zcfg, vname, false, text, sizeof(text));
+        if (!zone_settings_say_transfer(cfg, zcfg, vname))
+            kc_warning(tally, DC_ZONE_CONTENT_ID_ACL, "Zone '%s': the settings that secondaries receive cannot say its allow-transfer (a negated key, or an any or a negated element "
+                       "inside a negated list): they have `none`, and so has the content id\n", domain);
+        o.settings_len = n == (size_t)-1 ? n : zone_settings_canonical(text, n, NULL, 0, settings, sizeof(settings), why_set, sizeof(why_set));
+        if (n == (size_t)-1) snprintf(why_set, sizeof(why_set), "its settings are longer than %u octets", KARIDNS_SETTINGS_MAX);
+        const zone_ext_t *x = zext(zcfg);
+        o.conf_tags[0] = x->location_tags ? x->location_tags : cfg->location_tags;
+        o.conf_tag_count[0] = x->location_tags ? x->location_tag_count : cfg->location_tag_count;
+        o.conf_tags[1] = x->ecs_tags ? x->ecs_tags : cfg->ecs_tags;
+        o.conf_tag_count[1] = x->ecs_tags ? x->ecs_tag_count : cfg->ecs_tag_count;
+    }
+    if (o.settings_len == (size_t)-1 || zone_arena_check_soa_set(arena, domain, why_set, sizeof(why_set)) < 0) why = why_set;
+    else if (!zone_arena_reference_soa(arena, domain)) why = "it has no SOA record";
+    zone_image_t *img = why ? NULL : zone_image_freeze(arena, domain);
+    if (!why && !img) why = "the server does not load it";
+    if (!why && krs_image_id(img, &o, id, NULL, &why) == KRS_OK) why = NULL;
+    zone_image_free(img);
+    if (why) {
+        kc_error(tally, DC_ZONE_CONTENT_ID, "Zone '%s' has no content id: %s\n", domain, why);
+        return;
+    }
+    krs_id_text(id, g_kc_content_id);
+    int views = 0;                                    /* that have a zone of this name: the line says which one this is */
+    for (const view_config_t *v = cfg ? cfg->views : NULL; v; v = v->next)
+        for (const zone_config_t *z = v->zones; z; z = z->next)
+            if (strcasecmp(z->domain, domain) == 0) views++;
+    if (views > 1) dns_diag_plain(stdout, "[CONTENT-ID] %s %s (zone data and settings, view '%s')\n", g_kc_content_id, domain, view ? view->name : "");
+    else dns_diag_plain(stdout, "[CONTENT-ID] %s %s (%s)\n", g_kc_content_id, domain, cfg ? "zone data and settings" : "zone data");
+}
+
 KARIDNS_TOOL_FN int check_zone_run(const char *domain_raw, const char *file_arg, bool is_standalone, bool is_catalog, const char *file_format, const zone_config_t *zcfg, const server_config_t *cfg, const view_config_t *view) {
     // Normalize domain to FQDN: append trailing dot if missing.
     // Without this, "example.com" wouldn't match records expanded to "example.com."
@@ -811,6 +859,7 @@ KARIDNS_TOOL_FN int check_zone_run(const char *domain_raw, const char *file_arg,
         lin.cz = &cz;
         zone_lint_records(&arena, &lin, &tally);
     }
+    if (g_kc_zopt.content_id) kc_content_id(&arena, domain, zcfg, cfg, view, &tally);
 
     dns_diag_plain(stdout, "[RESULT] Zone '%s': %d error(s), %d warning(s)\n", domain, tally.errors, tally.warnings);
     free((void*)ctx.base_dir);
@@ -834,8 +883,10 @@ KARIDNS_TOOL_FN int check_zone(const char *domain_raw, const char *file_path, bo
     dns_diag_set_zone(domain, vname);
     dns_diag_set_file(shown);
     dns_diag_mark_t mark = dns_diag_mark();
+    g_kc_content_id[0] = '\0';
     int rc = check_zone_run(domain_raw, file_path, is_standalone, is_catalog, file_format, zcfg, cfg, view);
     dns_diag_zone_result(domain, vname, shown, file_format && strcasecmp(file_format, "tinydns") == 0 ? "tinydns" : "bind", mark);
+    if (g_kc_content_id[0]) dns_diag_zone_content_id(g_kc_content_id, cfg != NULL);
     dns_diag_set_zone(NULL, NULL);
     dns_diag_set_file(NULL);
     return rc;
@@ -2854,6 +2905,8 @@ KARIDNS_TOOL_FN void print_usage(FILE *fp, const char *prog) {
     fprintf(fp, "                        the addresses of NS, MX and SRV targets; full also asks the DNS\n");
     fprintf(fp, "  -l ttl                the highest TTL allowed, in seconds (0: any)\n");
     fprintf(fp, "  -q                    no output, only the exit status\n");
+    fprintf(fp, "  --content-id          (zone) also print the content id of the zone: the same id is the same content, whatever the serial says.\n");
+    fprintf(fp, "                        A zone file: of its data.  A zone of a configuration: of its data and its settings\n");
     fprintf(fp, "\n");
     fprintf(fp, "Run by root, zone <domain> <zone_file_path | -> reads the file as root and parses it as the user nobody (-u <user>: as that user;\n");
     fprintf(fp, "-u root keeps root).  The commands that read karidns.conf keep root unless -u names a user: karidns reads those files as root.\n");
@@ -2911,6 +2964,11 @@ KARIDNS_TOOL_FN int kc_zone_options(int *argcp, char ***argvp) {
     bool ended = false;
     for (; i < argc && !ended && argv[i][0] == '-' && argv[i][1]; i++) {
         if (strcmp(argv[i], "--") == 0) { ended = true; continue; }
+        if (strcmp(argv[i], "--content-id") == 0) {
+            if (strcmp(argv[1], "zone") != 0) return kc_usage(argv[0], DC_USAGE_OPTION, "--content-id is an option of zone");
+            o->content_id = true;
+            continue;
+        }
         for (const char *p = argv[i] + 1; *p;) {
             const char opt = *p++;
             if (opt == 'q') { o->quiet = true; continue; }
@@ -2955,6 +3013,7 @@ KARIDNS_TOOL_FN int kc_zone_options(int *argcp, char ***argvp) {
     for (int k = i; k < argc && !ended; k++)      /* (an option there would be read as a file name, or not at all) */
         if (argv[k][0] == '-' && argv[k][1]) return kc_usage(argv[0], DC_USAGE_OPTION, "'%.64s': the options of %s come before its other arguments", argv[k], argv[1]);
     if (o->quiet && dns_diag_json_enabled()) return kc_usage(argv[0], DC_USAGE_OPTION, "-q cannot be used with --json");
+    if (o->quiet && o->content_id) return kc_usage(argv[0], DC_USAGE_OPTION, "-q cannot be used with --content-id");
     argv[i - 1] = argv[1];
     argv[i - 2] = argv[0];
     *argvp = argv + (i - 2);
@@ -3082,7 +3141,11 @@ KARIDNS_TOOL_FN int kc_run(int argc, char **argv) {
                 for (zone_config_t *z = v->zones; z; z = z->next) {
                     if (strcasecmp(z->domain, norm_domain) != 0) continue;
                     found++;
-                    if (z->type && strcasecmp(z->type, "program") == 0) {
+                    if (g_kc_zopt.content_id && (!z->file || (z->type && strcasecmp(z->type, "program") == 0))) {
+                        failed++;
+                        dns_diag(DIAG_ERROR, DC_ZONE_CONTENT_ID, NULL, 0, "Zone '%s' has no content id: it has no zone file here (type %s); take the data from a transfer (karicheck(8), \"Content id\")\n",
+                                 z->domain, z->type ? z->type : "master");
+                    } else if (z->type && strcasecmp(z->type, "program") == 0) {
                         program++;
                         dns_diag(DIAG_INFO, DC_ZONE_PROGRAM_SKIPPED, NULL, 0, "Zone '%s' is type 'program'; skipping file validation.\n", z->domain);
                     } else if (!z->file) {   /* forward, or a zone given without a file: fopen(NULL) is undefined */

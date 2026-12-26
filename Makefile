@@ -69,7 +69,7 @@ CONF_ZFIRST_SRCS = src/config/dns_config_parser.c src/lib/dns_diag.c $(ZONE_WIRE
 # KRS1, the canonical record stream of a zone and its content id (docs/krs1-spec.md)
 KRS_SRCS = src/zone/dns_zone_krs.c src/zone/dns_zone_krs_image.c src/config/dns_zone_settings.c
 # what karicheck adds to the configuration parser
-CHECK_SRCS = src/zone/dns_zone_lint.c src/zone/dns_zone_canon.c src/db/dns_db_checkproto.c src/lib/dns_mem_advice.c src/tls/tls_ctx.c
+CHECK_SRCS = src/zone/dns_zone_lint.c src/zone/dns_zone_canon.c src/db/dns_db_checkproto.c src/lib/dns_mem_advice.c src/tls/tls_ctx.c src/zone/dns_zone_image.c $(KRS_SRCS)
 # the objects of karicheck, in their link order
 KARICHECK_LIB_SRCS = src/config/dns_config_parser.c $(ZONE_WIRE_SRCS) $(CHECK_SRCS) src/lib/dns_diag.c
 RESP_CONF_SRCS = $(WIRE_SRCS) src/server/query/dns_edns_resp.c src/lib/dns_utils.c src/lib/dns_log_front.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c

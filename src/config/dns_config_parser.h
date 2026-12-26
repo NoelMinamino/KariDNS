@@ -1206,6 +1206,9 @@ size_t zone_trusted_render(const server_config_t *cfg, const zone_config_t *zcfg
 #define KARIDNS_SETTINGS_WHOLE "# allow-transfer is complete\n"
 /* the same for a transfer asked for through a view: a shared zone (in-view) can have an allow-transfer of its own there */
 size_t zone_settings_render_in_view(const server_config_t *cfg, const zone_config_t *zcfg, const char *view_name, bool omit_trusted, char *out, size_t cap);
+/* Can the settings say the allow-transfer in force for the zone?  false: they have `none` in its place (a negated key, an `any` or a negated element inside a
+ * negated list), and a secondary that uses them lets nobody transfer the zone. */
+bool zone_settings_say_transfer(const server_config_t *cfg, const zone_config_t *zcfg, const char *view_name);
 /* B8t-2: the zone configuration a secondary uses for a zone that received settings rx (a db_settings_parse() result) from its primary:
  * a copy of base (the zone {} of karidns.conf, or the settings block of a database zone; NULL for a catalog member) in which a
  * statement the secondary did not write itself is taken from rx; the rest falls back to options as always.  A TSIG key the received
