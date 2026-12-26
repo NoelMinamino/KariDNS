@@ -3,7 +3,7 @@
 #
 # A transfer has three messages: SOA a / b / c SOA.  With CERT and KEY it is DNS over TLS (IO::Socket::SSL), with "http" DNS over HTTP/1.1 without TLS, where the first message is the whole answer.  A request with a TSIG (key k.test, hmac-sha256, "secretsecretsecret")
 # gets signed messages.  "port N" on stdout when it listens, "connection" for each one.  One process a connection.
-# PORT can be ADDRESS:PORT.  With MOCK_XFR_OK=1 every zone is "ok".
+# PORT can be ADDRESS:PORT.  With MOCK_XFR_OK=1 every zone is "ok"; with CERT and KEY, MOCK_XFR_HTTP=1 speaks HTTP/1.1 over TLS (+https), MOCK_XFR_TLS12=1 no more than TLS 1.2.
 #   ok        whole                                      one       whole, in one message
 #   eof0      the connection ends before a message       eof1      ... after the first message          eof2  ... after the second: only the last SOA is missing
 #   rst1      a reset after the first message            len1      ... after one octet of the length of the second
@@ -17,7 +17,7 @@
 #   incr      (IXFR=1) SOA3 SOA1 a SOA3 b SOA3, a record group a message           incrcut   ... ends before the last SOA
 #   uptodate  one SOA                                    junk1     a second message that dig calls a bad packet
 #   slow0, slow1  the first (the only one, with the whole zone), the second message comes one octet in 0.4 s    pace   three messages, 4 s between two
-#   sf0       SERVFAIL for every query
+#   sf0       SERVFAIL for every query                        open        answered, and over HTTP the connection stays open for the next request
 #   behind    two records behind the last SOA                                  many      100,050 messages of one record
 #   endless   records without an end                   drip      one octet every 10 ms (TCP_NODELAY), without an end
 #   short1    a second message of 5 octets               opcode1   a NOTIFY between the first and the second message
@@ -30,6 +30,7 @@ use Digest::SHA qw(hmac_sha256);
 $| = 1;
 my ($port, $cert, $key) = @ARGV;
 my $http = ($cert // '') eq 'http' && !($cert = '');
+$http ||= $ENV{MOCK_XFR_HTTP};
 my $addr = $port =~ s/^(.*):// ? $1 : '127.0.0.1';
 my $l = IO::Socket::INET->new(Listen => 32, LocalAddr => $addr, LocalPort => $port, Proto => 'tcp', ReuseAddr => 1) or die "port $port: $!\n";
 if ($cert) { require IO::Socket::SSL; IO::Socket::SSL->import() }
@@ -85,7 +86,7 @@ sub serve {
             } elsif ($signed) { $plain .= $m }
             return pack('n', length $m) . $m;
         };
-        my $put = sub { my $b = shift; $b = sprintf("HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: %d\r\n\r\n", length($b) - 2) . substr $b, 2 if $http; while (length $b) { my $r = syswrite $c, $b; return unless $r; substr $b, 0, $r, '' } exit 0 if $http };
+        my $put = sub { my $b = shift; $b = sprintf("HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: %d\r\n\r\n", length($b) - 2) . substr $b, 2 if $http; while (length $b) { my $r = syswrite $c, $b; return unless $r; substr $b, 0, $r, '' } exit 0 if $http && $how !~ /^open/ };
         my $end = sub { select undef, undef, undef, 0.05; if ($_[0]) { my $raw = $c; setsockopt $raw, SOL_SOCKET, SO_LINGER, pack 'ii', 1, 0; } close $c; exit 0 };
         my ($s, $x, $y, $z) = (soa(3), a('a', 1), a('b', 2), a('c', 3));
         my $slow = sub {
@@ -151,7 +152,7 @@ while (1) {
     my $pid = fork;
     if (!$pid) {
         close $l;
-        if ($cert) { IO::Socket::SSL->start_SSL($c, SSL_server => 1, SSL_cert_file => $cert, SSL_key_file => $key, SSL_alpn_protocols => ['dot']) or exit 1 }
+        if ($cert) { IO::Socket::SSL->start_SSL($c, SSL_server => 1, SSL_cert_file => $cert, SSL_key_file => $key, SSL_alpn_protocols => ['dot'], ($ENV{MOCK_XFR_TLS12} ? (SSL_version => 'TLSv1_2') : ())) or exit 1 }
         serve($c);
         exit 0;
     }

@@ -5,7 +5,8 @@
 #   1. the servers of tests/mock_xfr_cut.pl (a transfer that goes wrong in one way each): the exit status and the last words of dag, over TCP; needs no dig
 #   2. the same, and what is printed, against dig 9.20 for TCP and TLS, AXFR and IXFR, +short, +yaml, +onesoa, +tries=2, a TSIG key (SKIP without dig 9.20; TLS without IO::Socket::SSL)
 #   3. dag -f, two queries on a line, --replay
-#   4. how long dag waits, as dig 9.20: +time for each message as a whole (10 s without it), 30 s for a TLS handshake
+#   4. how long dag waits, as dig 9.20: +time for each message as a whole (10 s without it), 30 s for a TLS handshake, however the octets of a TLS record come (tests/mock_tls_pieces.pl);
+#      a kept connection (+keepopen) that says nothing in time is not opened again
 # Bounded waits only.  SKIP without perl.
 #
 # Usage: sh tests/run_dag_axfr_cut_test.sh      (DAG=./dag-asan, DIG=..., DNS_TLS_MOCK=... for other builds)
@@ -264,6 +265,47 @@ took 9 16 "$P" stall1.zone.test AXFR
 # each message has the limit for itself: a transfer may take longer
 "$DAG" -r @127.0.0.1 -p "$P" +nocookie +tries=1 +time=6 +nohexdump +short pace.zone.test AXFR > "$W/out" 2>&1 < /dev/null; rc=$?
 [ "$rc" -eq 0 ] && [ "$(grep -c . "$W/out")" -eq 5 ] || fail "a transfer of 8 s with 4 s between two messages and +time=6: status $rc: $(cat "$W/out")"
+# +keepopen: the second question of a kept connection is not answered in time.  The server has not closed it: dag opened it again, said "end of file" and waited once more
+kept() {
+    port=$1; shift; t0=$(date +%s)
+    timeout 60 "$DAG" -r @127.0.0.1 -p "$port" +nocookie +tries=1 +time=5 +nohexdump +keepopen "$@" open.zone.test A stall0.zone.test A > "$W/out" 2>&1 < /dev/null; rc=$?; t=$(($(date +%s) - t0))
+    [ "$rc" -eq 9 ] && [ "$t" -le 8 ] && [ "$(grep -c 'status: NOERROR' "$W/out")" -eq 1 ] && [ "$(grep -c 'communications error' "$W/out")" -eq 1 ] && grep -q "^;; communications error to 127\.0\.0\.1#$port: timed out\$" "$W/out" ||
+        fail "dag -p $port +keepopen $*, the second question not answered: status $rc after $t s (one wait of 5 s expected): $(cat "$W/out")"
+}
+kept "$P" +tcp
+kept "$PH" +http-plain
+[ -z "$PT" ] || kept "$PT" +tls
+# one TLS record that comes octet by octet: dag read it with a blocking SSL_read(), and each octet started the limit again
+HP=""
+if [ -n "$PT" ]; then
+    # start NAME COMMAND...: a server that says "port N"; the number is in $port
+    start() {
+        n=$1; shift
+        "$@" > "$W/$n" 2>&1 & PIDS="$PIDS $!"
+        kari_wait_log "$W/$n" '^port ' 10 && port=$(sed -n 's/^port //p' "$W/$n") || { port=1; fail "$n did not start: $(cat "$W/$n")"; }
+    }
+    start tls12 env MOCK_XFR_TLS12=1 perl tests/mock_xfr_cut.pl "$(kari_port_outside 3)" "$W/server.pem" "$W/server.key"; U=$port
+    start https env MOCK_XFR_TLS12=1 MOCK_XFR_HTTP=1 perl tests/mock_xfr_cut.pl "$(kari_port_outside 4)" "$W/server.pem" "$W/server.key"; UH=$port
+    start answer perl tests/mock_tls_pieces.pl "$U" answer; RA=$port
+    start hanswer perl tests/mock_tls_pieces.pl "$UH" answer; RH=$port
+    start quick perl tests/mock_tls_pieces.pl "$U" answer 0.002; RQ=$port
+    start hello perl tests/mock_tls_pieces.pl "$U" handshake 0.5; RS=$port
+    kept "$UH" +https
+    # (the relay itself takes nothing away: cut quickly, the answer arrives)
+    "$DAG" -r @127.0.0.1 -p "$RQ" +nocookie +tries=1 +time=10 +nohexdump +short +tls ok.zone.test AXFR > "$W/out" 2> "$W/err" < /dev/null; rc=$?
+    [ "$rc" -eq 0 ] && [ "$(grep -c . "$W/out")" -eq 5 ] || fail "a TLS record cut into octets that come quickly: status $rc: $(cat "$W/out" "$W/err")"
+    took 1 9 "$RA" +time=2 +tls ok.zone.test A
+    took 1 9 "$RA" +time=2 +tls ok.zone.test AXFR
+    took 1 9 "$RH" +time=2 +https ok.zone.test A
+    # the handshake: 30 s in all
+    { t0=$(date +%s); timeout 90 "$DAG" -r @127.0.0.1 -p "$RS" +nocookie +tries=1 +time=1 +tls ok.zone.test A > "$W/hp" 2>&1 < /dev/null; echo "$? $(($(date +%s) - t0))" > "$W/hprc"; } &
+    HP=$!
+fi
+if [ -n "$HP" ]; then
+    wait "$HP"
+    read -r rc t < "$W/hprc"
+    [ "$rc" -eq 9 ] && [ "$t" -ge 29 ] && [ "$t" -le 45 ] || fail "+tls +time=1 with a handshake that comes octet by octet: status $rc after $t s, status 9 after 30 s expected: $(cat "$W/hp")"
+fi
 if [ -n "$HS" ]; then
     wait "$HS"
     read -r rc t < "$W/hsrc"

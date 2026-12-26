@@ -351,30 +351,6 @@ static int stream_time_limit(const query_opts_t *qo, int timeout_sec) {
     return sec;
 }
 
-static int64_t stream_now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
-
-/* Is there something to read (or an error that the receive will name) before `end`?  If not, the socket error is that of a receive that timed out */
-static bool readable_before(int sock, int64_t end) {
-    const int64_t ms = end - stream_now_ms();
-    if (ms > 0) {
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        FD_SET(sock, &rfds);
-        struct timeval tv = { .tv_sec = (long)(ms / 1000), .tv_usec = (long)(ms % 1000) * 1000 };
-        if (select(sock + 1, &rfds, NULL, NULL, &tv) != 0) return true;
-    }
-#ifdef _WIN32
-    WSASetLastError(WSAETIMEDOUT);
-#else
-    errno = EAGAIN;
-#endif
-    return false;
-}
-
 int connect_tcp(const char *server, int port, const query_opts_t *qo, int timeout_sec) {
     const char *bind_addr = (qo && qo->bind_addr[0]) ? qo->bind_addr : NULL;
     int bind_port = qo ? qo->bind_port : 0;
@@ -687,13 +663,12 @@ static void tls_recv_failed(SSL *ssl, int r) {
     ERR_clear_error();
 }
 
+/* The reason of the last receive is a timeout: a kept connection (+keepopen) is then not taken for one that the server has closed, and is not opened again (as dig) */
+static bool recv_timed_out(void) { return g_dag_recv_error && strcmp(g_dag_recv_error, "timed out") == 0; }
+
 /* SSL_read() within the time of the message; <= 0: g_dag_recv_error says why */
 static int tls_read_before(SSL *ssl, void *buf, int n, int64_t end) {
-    if (!SSL_pending(ssl) && !readable_before(SSL_get_fd(ssl), end)) {
-        g_dag_recv_error = "timed out";
-        return -1;
-    }
-    const int r = SSL_read(ssl, buf, n);
+    const int r = dag_tls_io(ssl, DAG_TLS_READ, buf, n, end);
     if (r <= 0) tls_recv_failed(ssl, r);
     return r;
 }
@@ -708,11 +683,11 @@ static void sockerr_clear(void) {
 ssize_t do_tcp_recv_response(int sock, uint8_t *resp, size_t resp_cap) {
     g_dag_recv_error = NULL;
     sockerr_clear();
-    const int64_t end = stream_now_ms() + g_stream_limit_ms;
+    const int64_t end = dag_now_ms() + g_stream_limit_ms;
     uint8_t rlen_buf[2];
     size_t got_len = 0;
     while (got_len < 2) {
-        ssize_t n = readable_before(sock, end) ? recv(sock, rlen_buf + got_len, 2 - got_len, 0) : -1;
+        ssize_t n = dag_sock_ready_before(sock, false, end) ? recv(sock, rlen_buf + got_len, 2 - got_len, 0) : -1;
         if (n <= 0) { g_dag_recv_error = recv_error_text(n); return -1; }
         got_len += (size_t)n;
     }
@@ -724,7 +699,7 @@ ssize_t do_tcp_recv_response(int sock, uint8_t *resp, size_t resp_cap) {
 
     size_t got = 0;
     while (got < rlen) {
-        ssize_t r = readable_before(sock, end) ? recv(sock, resp + got, rlen - got, 0) : -1;
+        ssize_t r = dag_sock_ready_before(sock, false, end) ? recv(sock, resp + got, rlen - got, 0) : -1;
         if (r <= 0) {
             // 宣言された長さに満たないまま受信が終了した。
             // ストリームの同期が崩れている可能性が高いため、
@@ -805,9 +780,7 @@ static SSL *establish_tls(int tcp_sock, const query_opts_t *qo, const char *serv
     }
 
     /* dig does not give a TLS handshake +time: it has the 30 s of its network manager, whatever +time says */
-    set_socket_timeouts(tcp_sock, 30);
-    const int connected = SSL_connect(ssl);
-    set_socket_timeouts(tcp_sock, (int)(g_stream_limit_ms / 1000));
+    const int connected = dag_tls_io(ssl, DAG_TLS_CONNECT, NULL, 0, dag_now_ms() + 30000);
     if (connected <= 0) {
         if (qo->tls_ca_set) {
             long vres = SSL_get_verify_result(ssl);
@@ -848,7 +821,7 @@ ssize_t do_tls_recv_response(SSL *ssl, uint8_t *resp, size_t resp_cap) {
     if (!ssl) return -1;
     g_dag_recv_error = NULL;
     sockerr_clear();
-    const int64_t end = stream_now_ms() + g_stream_limit_ms;
+    const int64_t end = dag_now_ms() + g_stream_limit_ms;
     uint8_t rlen_buf[2];
     int got = 0;
     while (got < 2) {
@@ -956,8 +929,8 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
     }
 
     uint8_t len_prefix[2] = { (uint8_t)(pkt_len >> 8), (uint8_t)(pkt_len & 0xFF) };
-    bool write_ok = dag_send_joined(sock, ssl, len_prefix, 2, pkt, pkt_len);
-    if (!write_ok && reused) {
+    bool write_ok = dag_send_joined_until(sock, ssl, len_prefix, 2, pkt, pkt_len, dag_now_ms() + g_stream_limit_ms);
+    if (!write_ok && reused && !dag_sockerr_is_timeout(dag_sockerr())) {
         close_cached_tcp();
         sock = connect_tcp(server, port, qo, timeout_sec);
         if (sock < 0) return -1;
@@ -977,7 +950,7 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
             cache_key_set(qo, 1);
             g_cached_conn.is_tls = true;
         }
-        if (!dag_send_joined(sock, ssl, len_prefix, 2, pkt, pkt_len)) {
+        if (!dag_send_joined_until(sock, ssl, len_prefix, 2, pkt, pkt_len, dag_now_ms() + g_stream_limit_ms)) {
             close_cached_tcp();
             return -1;
         }
@@ -987,7 +960,7 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
         return -1;
     }
 
-    int64_t end = stream_now_ms() + g_stream_limit_ms;
+    int64_t end = dag_now_ms() + g_stream_limit_ms;
     uint8_t rlen_buf[2];
     int got = 0;
     while (got < 2) {
@@ -996,7 +969,7 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
         got += r;
     }
     if (got < 2) {
-        if (reused) {
+        if (reused && !recv_timed_out()) {
             close_cached_tcp();
             printf(";; communications error to %s#%d: end of file\n", g_last_server_ip[0] ? g_last_server_ip : server, port);
             g_dag_recv_error = NULL;
@@ -1017,11 +990,11 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
             cache_key_set(qo, 1);
                 g_cached_conn.is_tls = true;
             }
-            if (!dag_send_joined(sock, ssl, len_prefix, 2, pkt, pkt_len)) {
+            if (!dag_send_joined_until(sock, ssl, len_prefix, 2, pkt, pkt_len, dag_now_ms() + g_stream_limit_ms)) {
                 close_cached_tcp();
                 return -1;
             }
-            end = stream_now_ms() + g_stream_limit_ms;
+            end = dag_now_ms() + g_stream_limit_ms;
             got = 0;
             while (got < 2) {
                 int r = tls_read_before(ssl, rlen_buf + got, 2 - got, end);
@@ -1049,7 +1022,7 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
     }
 
     if (total_read < (size_t)rlen) {
-        if (reused) {
+        if (reused && !recv_timed_out()) {
             close_cached_tcp();
             printf(";; communications error to %s#%d: end of file\n", g_last_server_ip[0] ? g_last_server_ip : server, port);
             g_dag_recv_error = NULL;
@@ -1070,11 +1043,11 @@ ssize_t do_tls_exchange(const char *server, int port, const query_opts_t *qo,
             cache_key_set(qo, 1);
                 g_cached_conn.is_tls = true;
             }
-            if (!dag_send_joined(sock, ssl, len_prefix, 2, pkt, pkt_len)) {
+            if (!dag_send_joined_until(sock, ssl, len_prefix, 2, pkt, pkt_len, dag_now_ms() + g_stream_limit_ms)) {
                 close_cached_tcp();
                 return -1;
             }
-            end = stream_now_ms() + g_stream_limit_ms;
+            end = dag_now_ms() + g_stream_limit_ms;
             uint8_t rlen_buf2[2];
             int got2 = 0;
             while (got2 < 2) {
@@ -1228,18 +1201,20 @@ retry:
     }
 
     can_retry = reused;
-    if (!dag_send_joined(sock, ssl, req_hdr, (size_t)req_hdr_len, pkt, qo->doh_method == DOH_POST ? pkt_len : 0)) goto cleanup;
+    if (!dag_send_joined_until(sock, ssl, req_hdr, (size_t)req_hdr_len, pkt, qo->doh_method == DOH_POST ? pkt_len : 0, dag_now_ms() + g_stream_limit_ms)) {
+        timed_out = dag_sockerr_is_timeout(dag_sockerr());
+        goto cleanup;
+    }
 
     uint8_t http_buf[65535 + 4096];
     http_buf[0] = '\0';
     bool clean_eof = false;
-    const int64_t end = stream_now_ms() + g_stream_limit_ms;   /* (the response is one message) */
+    const int64_t end = dag_now_ms() + g_stream_limit_ms;   /* (the response is one message) */
     while (http_len + 1 < sizeof(http_buf)) {
         int r = 0;
         sockerr_clear();
-        if (!(ssl && SSL_pending(ssl)) && !readable_before(sock, end)) { timed_out = true; break; }
-        if (ssl) r = SSL_read(ssl, http_buf + http_len, (int)(sizeof(http_buf) - http_len - 1));
-        else r = (int)recv(sock, http_buf + http_len, sizeof(http_buf) - http_len - 1, 0);
+        if (ssl) r = dag_tls_io(ssl, DAG_TLS_READ, http_buf + http_len, (int)(sizeof(http_buf) - http_len - 1), end);
+        else r = dag_sock_ready_before(sock, false, end) ? (int)recv(sock, http_buf + http_len, sizeof(http_buf) - http_len - 1, 0) : -1;
         if (r <= 0) {
             /* only a clean close ends a body that has no Content-Length and is not chunked (RFC 9112 section 6.3, item 8): a timeout or an error is a failure */
             timed_out = r < 0 && dag_sockerr_is_timeout(dag_sockerr());
@@ -1286,7 +1261,7 @@ retry:
     }
 
 cleanup:
-    if (can_retry && ret_len <= 0 && !framing_complete && http_len == 0) {
+    if (can_retry && ret_len <= 0 && !framing_complete && http_len == 0 && !timed_out) {
         close_cached_tcp();
         sock = -1;
         ssl = NULL;
@@ -1355,7 +1330,7 @@ ssize_t do_tcp_exchange(const char *server, int port, const query_opts_t *qo,
     uint8_t len_prefix[2] = { (uint8_t)(prefix_value >> 8), (uint8_t)(prefix_value & 0xFF) };
 
     bool send_ok = dag_send_joined(sock, NULL, len_prefix, 2, pkt, pkt_len);
-    if (!send_ok && reused) {
+    if (!send_ok && reused && !dag_sockerr_is_timeout(dag_sockerr())) {
         close_cached_tcp();
         sock = connect_tcp(server, port, qo, timeout_sec);
         if (sock < 0) return -1;
@@ -1373,7 +1348,7 @@ ssize_t do_tcp_exchange(const char *server, int port, const query_opts_t *qo,
     }
 
     ssize_t n = do_tcp_recv_response(sock, resp, resp_cap);
-    if (n < 0 && reused) {
+    if (n < 0 && reused && !recv_timed_out()) {
         printf(";; communications error to %s#%d: end of file\n", g_last_server_ip[0] ? g_last_server_ip : server, port);
         g_dag_recv_error = NULL;
         close_cached_tcp();
