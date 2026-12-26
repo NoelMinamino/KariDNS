@@ -1740,13 +1740,15 @@ static void test_axfr_worker_recheck_acl(void) {
             const xfr_out_req_t start = { .out = { .transport = XFR_OVER_TLS, .fd = -1, .ops = &ops, .ch = &g_nr_way }, .kq = -1, .peer = &peer, .client_port = 5, .qname = "nr.example.com.", .qclass = 1,
                                           .qtype = 252, .send_ede = true, .msg = req, .msg_len = (uint16_t)n, .elem = el, .await = nr_await_stub, .view_name = "default", .acl_view = "default", .recheck_acl = true,
                                           .cert = g_nr_cert, .limit = 10, .idle_out_secs = 60, .time_out_secs = 120, .snap = &none };
+            atomic_store(&g_xfr_out_active, 1);                                           /* (another transfer has a place at the same time, and keeps it) */
             assert(xfr_out_start(&start) == 0);
             for (int i = 0; i < 10000 && !(g_nr_way.gone && atomic_load(&g_xfers_running) == 0); i++) usleep(1000);      /* (its place it has given back long before that) */
-            assert(atomic_load(&g_xfers_running) == 0 && atomic_load(&g_xfr_out_active) == 0 && g_nr_way.gone == 1 && got.nmsgs >= 1 && (got.msg[3] & 0x0F) == (pass >= 4 ? 0 : 5));
+            assert(atomic_load(&g_xfers_running) == 0 && atomic_load(&g_xfr_out_active) == 1 && g_nr_way.gone == 1 && got.nmsgs >= 1 && (got.msg[3] & 0x0F) == (pass >= 4 ? 0 : 5));
             /* the place in transfers-out: held until there is room for the last message, given back before that can be seen: the next request of
              * the client comes as soon as he has it.  An error answer is a last message too */
-            assert(g_nr_way.rooms == 1 && g_nr_way.place_room == 1 && g_nr_way.place_last == 0 && g_nr_way.place_end == 0);
-            assert(pass == 5 ? got.nmsgs >= 2 && g_nr_way.place_first == 1 : got.nmsgs == 1);
+            assert(g_nr_way.rooms == 1 && g_nr_way.place_room == 2 && g_nr_way.place_last == 1 && g_nr_way.place_end == 1);
+            assert(pass == 5 ? got.nmsgs >= 2 && g_nr_way.place_first == 2 : got.nmsgs == 1);
+            atomic_store(&g_xfr_out_active, 0);
             g_nr_way.out = &rep;
             g_nr_way.complete = complete;
         }

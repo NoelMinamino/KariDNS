@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-25" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-26" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -345,8 +345,11 @@ lower, a warning (\fBtls.clients.limited\fR) says how many clients there can be.
 \fIDescription:\fR KariDNS: how much of \fBone\fR CPU the handshakes of new
 DNS-over-TLS clients may use, \fB1%\fR to \fB100%\fR, or \fBunlimited\fR (BIND
 has no such limit, and behaves as with \fBunlimited\fR). When they have used it
-up, new handshakes wait; connections that are up are not held back. See "DNS
-over TLS". A reload takes it up.
+up, new handshakes wait; connections that are up are not held back. A secondary
+that makes a connection for each of very many small zones is slowed down by it
+(measured: 530 zones a second with \fB25%\fR, 1,800 with \fB100%\fR); one that
+asks for them on one connection is not. See "DNS over TLS". A reload takes it
+up.
 .TP 8
 \fBtls\-idle\-timeout <n>;\fR
 \fIDefault:\fR \fBtcp\-idle\-timeout\fR when that is written, else \fB300\fR (30
@@ -1949,18 +1952,23 @@ says how many (\fBtls.transfers.limited\fR).
 .IP \(bu 2
 The log says \fBAXFR ended\fR when the last message is on its way, as over plain
 TCP: up to 256 KB, and what the kernel holds, can still be under way to the
-secondary then, and it does not say whether they arrive. From then on the limits
-are those of a client that reads its last answer ("a client that does not read
-its answers" above), but it may stand still for 60 s, whatever
-\fBmax\-transfer\-idle\-out\fR says. After that the connection is reset, with
-the other transfers on it.
+secondary then, and it does not say whether they arrive. From then on
+\fBmax\-transfer\-idle\-out\fR does not count: a secondary may stand still for
+60 s while a part of the zone is still in \fBkaridns\-tls\fR. When the kernel
+has all of it, it is \fBtls\-idle\-timeout\fR and 30 s more (60 s by default),
+and only 30 s when the secondary has closed its sending side. After that the
+connection is reset, with the other transfers on it. One that goes on reading
+slowly is not cut, and may keep some of the 32 places meanwhile, as it may keep
+places of \fBtransfers\-out\fR over plain TCP.
 .IP \(bu 2
 Before the last message a secondary that takes nothing any more is cut after
 \fBmax\-transfer\-idle\-out\fR. A transfer that is cut ends the connection
 without a \fBclose_notify\fR, so that nobody takes a part of a zone for the
 whole (RFC 5936 \[u00A7]2.3). The other transfers on that connection end with
-it. When \fBkaridns\-tls\fR ends or is started again the transfers that run are
-cut, and the secondaries begin them again.
+it. When the server stops, or \fBkaridns\-tls\fR ends or is started again, the
+transfers that run are cut, and the secondaries begin them again; among them can
+be some that the log has called ended already, and the secondary notices that as
+well.
 .IP \(bu 2
 A transfer is signed (TSIG) as it is made, and over TLS up to 256 KB more than
 over TCP are on their way to the secondary. One that takes less than about 1 KB
