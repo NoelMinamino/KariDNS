@@ -1,4 +1,4 @@
-.TH KARICHECK 8 "2026-12-24" "KariDNS" "KariDNS Manual"
+.TH KARICHECK 8 "2026-12-26" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karicheck.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karicheck \- Configuration and Zone File Validation Utility for KariDNS
@@ -643,7 +643,8 @@ restricted (or accompanied by another SOA) in a zone that holds DNSSEC records
 hold for every client), and a SOA restricted to a tinydns location the zone does
 not define, or whose countdown time stamp is over, is seen by nobody
 (warning). Several SOA records that every client sees are an error as
-before. See karidns(8) "Several SOA records".
+before. The same SOA record twice is one record (RFC 2181 \[u00A7]5). See
+karidns(8) "Several SOA records".
 .IP \(bu 2
 CNAME exclusivity (CNAME must not co-exist with other record types at the same
 owner name, except DNSSEC RRs), CNAME loops, CNAME chains (warning), NS/MX

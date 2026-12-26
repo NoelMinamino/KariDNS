@@ -2170,6 +2170,15 @@ The default format is the master file format of RFC 1035 §5 as BIND reads it.
   is cut into 255-octet strings (RFC 1035 §3.3.14 allows several strings), which BIND 9.20 does not do: it refuses the zone.
   `karidns` serves and transfers the split form without a message; `karicheck zone` warns with the file and line
   (`a character-string of more than 255 octets ... BIND rejects this`).
+- **The same record twice** (RFC 2181 §5): a record that a zone brings more than once is one record: it is answered and transferred
+  once, whether it comes from a zone file (also by `$GENERATE`), a transfer, a dynamic update or a database, as with BIND 9.20.
+  Two records are the same when name, type, class and RDATA are equal, however they are written. Upper and lower case of a domain
+  name in the RDATA make no difference for the types whose canonical form ignores them (RFC 4034 §6.2: `NS`, `MX`, `CNAME`,
+  `PTR`, `SRV`, ..., not `HTTPS`, `SVCB` and `LP`); the first spelling is kept. Records that different clients see (location,
+  tag, time stamp) stay apart. The TTL does not make another record: **the lowest one counts** (RFC 2181 §5.2), where BIND 9.20
+  takes that of the first or of the last line. `check-dup-records` reports such records. `max-records-per-type` counts a record
+  each time a zone file or a transfer brings it, as in BIND, and so does `max-records` (BIND counts it once). The copy of a zone
+  that 0.7 wrote into the zone store is served as it is until the zone changes.
 - **Singleton types**: `RESINFO` (RFC 9606 §3; BIND marks it `DNS_RDATATYPEATTR_SINGLETON`) may have only one record at a name.
   Two records with different RDATA at one name refuse the zone (BIND: `multiple RRs of singleton type`, `DNS_R_SINGLETON`
   from `lib/dns/rdataslab.c`) in a zone file, in a transfer (AXFR/IXFR: the zone keeps its old data and the error is logged), in a

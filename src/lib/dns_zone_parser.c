@@ -3406,9 +3406,11 @@ size_t hex_to_bytes(const char *hex, uint8_t *out, size_t max_out) {
 /* RFC 5155 §3.1.7: every Next Hashed Owner Name is the owner hash of the following RR in hash order, and the last RR
  * points back to the first, so a complete chain covers every possible hash. */
 static bool nsec3_chain_complete(const nsec3_chain_t *ch) {
-  for (size_t i = 0; i < ch->count; i++) {
-    const nsec3_index_entry_t *next = &ch->entries[(i + 1) % ch->count];
-    const dns_record_t *rec = ch->entries[i].rec;
+  const nsec3_index_entry_t *next = ch->entries;
+  for (size_t i = ch->count; i-- > 0; ) {
+    const nsec3_index_entry_t *const e = &ch->entries[i];
+    if (i + 1 < ch->count && cmp_nsec3_hash(e->hash, e->hash_len, e[1].hash, e[1].hash_len) != 0) next = &e[1];   /* (an RR that the zone holds twice has the same next one) */
+    const dns_record_t *rec = e->rec;
     char nh_buf[128];
     const char *nh = NULL;
     if (rec->generic_data) {
@@ -4214,13 +4216,16 @@ int zone_arena_check_soa_set(const zone_arena_t *arena, const char *zone, char *
   size_t nsoa = 0;
   bool restricted = false, signed_zone = false;
   uint32_t serial = 0;
+  const dns_record_t *first = NULL;
   for (size_t i = 0; i < arena->count; i++) {
     const dns_record_t *r = &arena->records[i];
     if (r->type_code == 46 || r->type_code == 48 || r->type_code == 47 || r->type_code == 50) signed_zone = true;
     if (r->type_code != 6 || !r->name || !domain_names_match_ci(r->name, zone)) continue;
     uint32_t s;
     if (!dns_record_soa_serial(r, &s)) continue;
+    if (first && compare_records(first, r, true)) continue;      /* the same RR again is one RR (RFC 2181 section 5) */
     if (nsoa++ == 0) {
+      first = r;
       serial = s;
     } else if (s != serial) {
       snprintf(err, errlen, "the SOA records of zone '%s' have different serials (%u and %u); a zone has one serial (RFC 2181 §6.1)",

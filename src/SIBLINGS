@@ -91,6 +91,18 @@ tests/test_zone_image.c
 tests/test_dag_format.c
 tests/test_query_engine_expanded.c
 
+[same-rr]
+note: when two records are the same RR (RFC 2181 s5: owner, type, class, canonical RDATA, and the same clients see both): compare_records() decides; the hash of each table has to agree with it (the freeze keeps the first of them, the lint reports them, an IXFR deletes one, the diff of two images, the ZONEMD and signing order, the update).
+src/lib/dns_zone_parser.c
+src/zone/dns_zone_image.c
+src/zone/dns_zone_lint.c
+src/zone/dns_zone_canon.c
+src/server/xfr/dns_axfr_ixfr.c
+src/server/xfr/dns_update_apply.c
+src/db/dns_pdns_reader.c
+tests/test_zone_image.c
+tests/run_repeated_rr_test.sh
+
 [zone-formats-and-rdata]
 note: the RR types are spelled out in each member (parser, generic \# of RFC 3597, tinydns ':', lint, text writer, rows, render, PowerDNS reader, karicheck, dag print_rdata); a new or changed type goes through all of them.
 src/lib/dns_zone_parser.c

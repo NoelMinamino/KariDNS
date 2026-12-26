@@ -38,6 +38,7 @@
 #include "dns_tsig_acl.h"
 #include "dns_cidr.h"
 #include "zone_image_walk.h"
+#include "zone_twins.h"
 #include "colliding_names.h"
 #include <sys/wait.h>
 
@@ -139,6 +140,42 @@ static uint32_t ref_ttl(const dns_record_t *r) {
     if (t == 0 && r->ttl && *r->ttl) t = parse_ttl_value(r->ttl);
     if (t > 0x7FFFFFFF) t = 0x7FFFFFFF;
     return t;
+}
+
+static size_t ref_drop_twins(zone_arena_t *a) {
+    const long n = zone_drop_twins(a);
+    CHECK(n >= 0);
+    return n > 0 ? (size_t)n : 0;
+}
+
+static bool same_image(const zone_image_t *x, const zone_image_t *y) {
+    return x && y && x->total_size == y->total_size && memcmp(x, y, x->total_size) == 0;
+}
+
+/* A builder without repeated RRs, and the same with every RR `times` times (each after the other, or the whole zone again): one image, octet for octet. */
+static void check_repeated(zone_arena_t *a, const zone_image_t *img, const char *apex, size_t times) {
+    dns_record_t *const records = a->records;
+    const size_t n = a->count, cap = a->records_cap;
+    for (int whole = 0; whole < 2; whole++) {
+        dns_record_t *many = malloc((n ? n : 1) * times * sizeof(*many));
+        if (!many) { CHECK(!"no memory"); break; }
+        for (size_t i = 0; i < n; i++)
+            for (size_t t = 0; t < times; t++) many[whole ? t * n + i : i * times + t] = records[i];
+        a->records = many;
+        a->count = a->records_cap = n * times;
+        if (build_zone_index(a, true) == 0) {
+            zone_image_t *twice = zone_image_freeze(a, apex);
+            CHECK(same_image(img, twice));
+            zone_image_free(twice);
+        } else {
+            CHECK(!"no index");
+        }
+        a->records = records;
+        a->count = n;
+        a->records_cap = cap;
+        free(many);
+    }
+    CHECK(build_zone_index(a, true) == 0);
 }
 
 /* record index -> image RR index: the contract is "RRs of one owner contiguous, in builder (file) order" */
@@ -1743,6 +1780,7 @@ static void m3_limits_generated(void) {
         }
         zone_t z;
         if (load_zone(&z, text, "g.test.", NULL, false)) {
+            (void)ref_drop_twins(&z.a);
             zone_image_t *img = zone_image_freeze(&z.a, "g.test.");
             CHECK(img != NULL);
             if (img) {
@@ -1777,6 +1815,12 @@ static void check_zone(const char *label, zone_t *z, const char *apex) {
     zone_image_t *img = zone_image_freeze(a, apex);
     CHECK(img != NULL);
     if (!img) return;
+    if (ref_drop_twins(a)) {         /* what is left is the zone: the same image, and the one the checks below compare with the builder */
+        zone_image_t *once = zone_image_freeze(a, apex);
+        CHECK(same_image(img, once));
+        zone_image_free(once);
+    }
+    if (a->count <= 20000) check_repeated(a, img, apex, a->count < 2000 ? 3 : 2);
     uint32_t *map = map_records(a, img);
     CHECK(map != NULL);
     if (!map) { zone_image_free(img); return; }
@@ -2177,6 +2221,157 @@ static void run_cds_check(void) {
     CHECK(zone_arena_check_cds(NULL, "cd.test.", NULL, err, sizeof(err)) == 0);
 }
 
+static zone_image_t *freeze_text(const char *text, const char *zone, bool tinydns, size_t *records) {
+    zone_t z;
+    zone_image_t *img = NULL;
+    const bool ok = load_zone(&z, text, zone, NULL, tinydns);
+    CHECK(ok);
+    if (ok) {
+        if (records) *records = z.a.count;
+        img = zone_image_freeze(&z.a, zone);
+        CHECK(img != NULL);
+        char why[200] = "";
+        CHECK(!img || zone_image_validate(img, img->total_size, why, sizeof(why)) == 0);
+    }
+    free_zone(&z);
+    return img;
+}
+
+static uint32_t rrs_of(const zone_image_t *img, const char *name, uint16_t type) {
+    uint32_t n = 0;
+    const uint32_t id = zone_image_find_name(img, name);
+    if (id == ZONE_IMAGE_NONE) return 0;
+    for (uint32_t k = zone_image_rrset_next(img, id, type, 0); k != ZONE_IMAGE_NONE; k = zone_image_rrset_next(img, id, type, k + 1)) n++;
+    return n;
+}
+
+/* RFC 2181 section 5: "Each DNS Resource Record (RR) has a label, class, type, and data.  It is meaningless for two records to ever have label, class, type and data all equal".  The
+ * names of the RDATA are equal without regard to case where RFC 4034 section 6.2 lists the type (as amended by RFC 6840 section 5.1), and only there. */
+static void run_repeated_rrs(void) {
+    g_label = "repeated RRs";
+#define RP_HEAD "$ORIGIN rp.test.\n$TTL 300\n@ IN SOA ns1 h 1 7200 3600 1209600 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\n"
+    static const struct { const char *owner; uint16_t type; uint32_t want; const char *lines; } T[] = {
+        { "same", 1, 2, "same A 192.0.2.5\nsame A 192.0.2.5\nsame A 192.0.2.6\n" },
+        { "apart", 1, 1, "apart A 192.0.2.5\nother A 192.0.2.5\napart A 192.0.2.5\n" },
+        { "ttl", 1, 1, "ttl 300 A 192.0.2.5\nttl 100 A 192.0.2.5\n" },
+        { "own", 1, 1, "own A 192.0.2.5\nOWN A 192.0.2.5\n" },
+        { "sp", 28, 1, "sp AAAA 2001:db8::1\nsp AAAA 2001:0DB8:0:0::1\nsp TYPE28 \\# 16 20010db8000000000000000000000001\n" },
+        { "txt", 16, 2, "txt TXT a\ntxt TXT \"a\"\ntxt TXT \\097\ntxt TXT A\n" },
+        { "ch", 16, 2, "ch TXT \"ab\"\nch TXT \"a\" \"b\"\nch TXT \"a\" \"b\"\n" },                 /* (one string and two: not one RDATA) */
+        { "cn", 5, 1, "cn CNAME Target\ncn CNAME target\n" },
+        { "dn", 39, 1, "dn DNAME Target\ndn DNAME target\n" },
+        { "ns", 2, 2, "ns NS Ns1\nns NS ns1\nns NS ns2\n" },
+        { "mx", 15, 2, "mx MX 10 mail\nmx MX 10 MAIL\nmx MX 11 mail\nmx MX 10 mAil\n" },
+        { "ptr", 12, 1, "ptr PTR X\nptr PTR x\n" },
+        { "srv", 33, 2, "srv SRV 1 2 3 T\nsrv SRV 1 2 3 t\nsrv SRV 1 2 4 t\n" },
+        { "naptr", 35, 2, "naptr NAPTR 1 1 \"s\" \"x\" \"\" R\nnaptr NAPTR 1 1 \"s\" \"x\" \"\" r\nnaptr NAPTR 1 1 \"S\" \"x\" \"\" r\n" },
+        { "rp", 17, 1, "rp RP a b\nrp RP A B\n" },
+        { "kx", 36, 1, "kx KX 1 a\nkx KX 1 A\n" },
+        { "afs", 18, 1, "afs AFSDB 1 a\nafs AFSDB 1 A\n" },
+        { "https", 65, 2, "https HTTPS 1 T alpn=h2\nhttps HTTPS 1 t alpn=h2\nhttps HTTPS 1 t alpn=\"h2\"\n" },
+        { "lp", 107, 2, "lp LP 10 T\nlp LP 10 t\nlp LP 10 t\n" },
+        { "unk", 65300, 2, "unk TYPE65300 \\# 2 abcd\nunk TYPE65300 \\# 2 ABCD\nunk TYPE65300 \\# 2 6162\nunk TYPE65300 \\# 2 6162\n" },
+        { "empty", 65300, 1, "empty TYPE65300 \\# 0\nempty TYPE65300 \\# 0\n" },
+        { "gen", 1, 1, "$GENERATE 1-3 gen A 192.0.2.9\n" },
+        { "@", 6, 1, "@ IN SOA ns1 h 1 7200 3600 1209600 300\n" },
+    };
+    for (size_t i = 0; i < sizeof(T) / sizeof(T[0]); i++) {
+        char text[2048], name[64];
+        g_label = T[i].owner;
+        snprintf(text, sizeof(text), RP_HEAD "%s", T[i].lines);
+        snprintf(name, sizeof(name), "%s%srp.test.", T[i].owner[0] == '@' ? "" : T[i].owner, T[i].owner[0] == '@' ? "" : ".");
+        size_t records = 0;
+        zone_image_t *img = freeze_text(text, "rp.test.", false, &records);
+        if (!img) continue;
+        CHECK(rrs_of(img, name, T[i].type) == T[i].want);
+        CHECK(img->n_rrs < records);
+        zone_image_free(img);
+    }
+
+    /* the first spelling stays, of the RDATA and of the owner, and the lowest TTL (RFC 2181 section 5.2) */
+    g_label = "repeated RRs: what stays";
+    zone_image_t *img = freeze_text(RP_HEAD "Mx 300 MX 10 Mail\nmX 100 MX 10 mAIL\n", "rp.test.", false, NULL);
+    zone_image_t *one = freeze_text(RP_HEAD "Mx 100 MX 10 Mail\n", "rp.test.", false, NULL);
+    CHECK(same_image(img, one));
+    zone_image_free(img);
+    zone_image_free(one);
+
+    /* what only some clients see is another RR (tinydns locations and time stamps, $LOCATION tags without regard to case) */
+    g_label = "repeated RRs: visibility";
+    img = freeze_text("%in:127\n%ex\n.rp.test:192.0.2.1:a:300\n+l.rp.test:192.0.2.5:300::in\n+l.rp.test:192.0.2.5:300::ex\n+l.rp.test:192.0.2.5:300\n+l.rp.test:192.0.2.5:300::in\n"
+                      "+t.rp.test:192.0.2.5:300:4000000060000000\n+t.rp.test:192.0.2.5:0:4000000080000000\n+t.rp.test:192.0.2.5:300:4000000060000000\n+t.rp.test:192.0.2.5:300\n", "rp.test.", true, NULL);
+    CHECK(img && rrs_of(img, "l.rp.test.", 1) == 3 && rrs_of(img, "t.rp.test.", 1) == 3);
+    zone_image_free(img);
+    img = freeze_text("$LOCATION-TAG in 192.0.2.0/24\n$LOCATION-TAG ex 198.51.100.0/24\n" RP_HEAD
+                      "$LOCATION in\nl A 192.0.2.5\nl A 192.0.2.5\n$LOCATION ex\nl A 192.0.2.5\n$LOCATION IN\nl A 192.0.2.5\n$LOCATION none\nl A 192.0.2.5\n", "rp.test.", false, NULL);
+    CHECK(img && rrs_of(img, "l.rp.test.", 1) == 3);
+    zone_image_free(img);
+
+    /* two NSEC3PARAM, the chain of the first has a gap: the second is the one in use, also when the zone holds each RR twice (its chain is complete then too) */
+    {
+        zone_t z;
+        const bool ok = load_zone(&z, RP_HEAD
+            "@ NSEC3PARAM 1 0 0 -\n@ NSEC3PARAM 1 0 0 AABB\n"
+            "0P9MHAVEQVM6T7VBL5LOP2U3T2RP3TOM NSEC3 1 0 0 - 2T7B4G4VSA5SMI47K61MV5BV1A22BOJR A\n"
+            "2T7B4G4VSA5SMI47K61MV5BV1A22BOJR NSEC3 1 0 0 - 2VPTU5TIMAMQTTGL4LUU9KG21E0AOR3S A\n"
+            "35MTHGPGCU1QG68FAB165KLNSNK3DPVL NSEC3 1 0 0 AABB Q04JKCEVQVMU85R014C7DKBA38O0JI5R A\n"
+            "Q04JKCEVQVMU85R014C7DKBA38O0JI5R NSEC3 1 0 0 AABB 35MTHGPGCU1QG68FAB165KLNSNK3DPVL A\n", "rp.test.", NULL, false);
+        CHECK(ok);
+        if (ok) {
+            check_zone("repeated RRs: two NSEC3 chains", &z, "rp.test.");
+            img = zone_image_freeze(&z.a, "rp.test.");
+            CHECK(img && img->n3_salt_len == 2);
+            zone_image_free(img);
+        }
+        free_zone(&z);
+    }
+
+    /* owners with few and with many RRs (a hash table), against the comparison of every pair */
+    g_label = "repeated RRs: many";
+    for (unsigned n = 2; n < 400; n += 1 + n / 7) {
+        char *text = malloc(64 * 1024);
+        if (!text) return;
+        size_t len = (size_t)snprintf(text, 64 * 1024, "$LOCATION-TAG in 192.0.2.0/24\n" RP_HEAD);
+        for (unsigned k = 0; k < n; k++) {
+            if (prng() % 9 == 0) len += (size_t)snprintf(text + len, 128, "$LOCATION %s\n", prng() % 2 ? "in" : "none");
+            const unsigned v = prng() % (n / 2 + 1), c = prng() % 2;
+            const char *owner = prng() % 3 ? "big" : "BIG";
+            switch (prng() % 4) {
+            case 0: len += (size_t)snprintf(text + len, 128, "%s A 192.0.%u.%u\n", owner, v / 256, v % 256); break;
+            case 1: len += (size_t)snprintf(text + len, 128, "%s MX %u %cx\n", owner, v, c ? 'M' : 'm'); break;
+            case 2: len += (size_t)snprintf(text + len, 128, "%s HTTPS %u %cx\n", owner, v + 1, c ? 'M' : 'm'); break;
+            default: len += (size_t)snprintf(text + len, 128, "%s TXT \"%c%u\"\n", owner, c ? 'M' : 'm', v); break;
+            }
+        }
+        zone_t z;
+        CHECK(load_zone(&z, text, "rp.test.", NULL, false));
+        if (z.ok) {
+            img = zone_image_freeze(&z.a, "rp.test.");
+            const size_t before = z.a.count, dropped = ref_drop_twins(&z.a);
+            one = zone_image_freeze(&z.a, "rp.test.");
+            CHECK(img && img->n_rrs == before - dropped && same_image(img, one));
+            zone_image_free(img);
+            zone_image_free(one);
+        }
+        free_zone(&z);
+        free(text);
+    }
+
+    /* an image of 0.7 with the same RR twice (a store): it is read and served as it is */
+    g_label = "repeated RRs: an image that has them";
+    img = freeze_text(RP_HEAD "x A 192.0.2.5\nx A 192.0.2.6\n", "rp.test.", false, NULL);
+    if (img) {
+        const uint32_t id = zone_image_find_name(img, "x.rp.test."), k = zone_image_name_first_rr(img, id);
+        uint8_t *last = (uint8_t *)img + img->off_strings + zone_image_rrs(img)[k + 1].rdata_off + 3;
+        CHECK(*last == 6);
+        *last = 5;
+        char why[200] = "";
+        CHECK(zone_image_validate(img, img->total_size, why, sizeof(why)) == 0 && rrs_of(img, "x.rp.test.", 1) == 2);
+        zone_image_free(img);
+    }
+#undef RP_HEAD
+}
+
 static void run_soa_set(void) {
     g_label = "soa set";
     static const char *DATA =
@@ -2297,6 +2492,15 @@ static void run_soa_set(void) {
     err[0] = 0;
     CHECK(zone_arena_check_soa_set(&z.a, "sg.test.", err, sizeof(err)) == -1 && strstr(err, "DNSSEC"));
     free_zone(&z);
+    /* the same SOA twice is one RR, in a signed zone too; another one is not */
+    for (int other = 0; other < 2; other++) {
+        char text[1024];
+        snprintf(text, sizeof(text), "$ORIGIN sg.test.\n$TTL 300\n@ IN SOA ns1 h 4 7200 3600 1209600 300\n@ 100 IN SOA NS1 h 4 7200 %u 1209600 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\n"
+                 "@ IN DNSKEY 257 3 13 mdsswUyr3DPW132mOi8V9xESWE8jTo0dxCjjnopKl+GqJxpVXckHAeF+KkxLbxILfDLUT0rAK9iUzy1L53eKGQ==\n", other ? 3601u : 3600u);
+        CHECK(load_zone(&z, text, "sg.test.", NULL, false));
+        CHECK(zone_arena_check_soa_set(&z.a, "sg.test.", err, sizeof(err)) == (other ? -1 : 0));
+        free_zone(&z);
+    }
 
     /* a zone with one plain SOA is unchanged: no flag, the SOA is the reference and the visible one */
     static const char *PLAIN = "$ORIGIN pl.test.\n$TTL 300\n@ IN SOA ns1 h 1 7200 3600 1209600 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\n";
@@ -3185,6 +3389,8 @@ int main(void) {
     run_glue_flags();
     printf("[TEST] file order of interleaved owners (B-2)\n");
     run_perm();
+    printf("[TEST] an RR that a zone holds twice is one RR (RFC 2181 section 5)\n");
+    run_repeated_rrs();
     printf("[TEST] several / restricted apex SOA records (B8t-1)\n");
     run_soa_set();
     run_cds_check();

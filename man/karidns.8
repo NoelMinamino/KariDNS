@@ -1,4 +1,4 @@
-.TH KARIDNS 8 "2026-12-25" "KariDNS" "KariDNS Manual"
+.TH KARIDNS 8 "2026-12-26" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns \- Authoritative DNS Server Daemon for FreeBSD
@@ -1583,6 +1583,23 @@ which BIND 9.20 does not do: it refuses the zone. \fBkaridns\fR serves and
 transfers the split form without a message; \fBkaricheck zone\fR warns with the
 file and line (\fBa character\-string of more than 255 octets ... BIND rejects
 this\fR).
+.IP \(bu 2
+\fBThe same record twice\fR (RFC 2181 \[u00A7]5): a record that a zone brings
+more than once is one record: it is answered and transferred once, whether it
+comes from a zone file (also by \fB$GENERATE\fR), a transfer, a dynamic update
+or a database, as with BIND 9.20. Two records are the same when name, type,
+class and RDATA are equal, however they are written. Upper and lower case of a
+domain name in the RDATA make no difference for the types whose canonical form
+ignores them (RFC 4034 \[u00A7]6.2: \fBNS\fR, \fBMX\fR, \fBCNAME\fR, \fBPTR\fR,
+\fBSRV\fR, ..., not \fBHTTPS\fR, \fBSVCB\fR and \fBLP\fR); the first spelling is
+kept. Records that different clients see (location, tag, time stamp) stay
+apart. The TTL does not make another record: \fBthe lowest one counts\fR (RFC
+2181 \[u00A7]5.2), where BIND 9.20 takes that of the first or of the last
+line. \fBcheck\-dup\-records\fR reports such
+records. \fBmax\-records\-per\-type\fR counts a record each time a zone file or
+a transfer brings it, as in BIND, and so does \fBmax\-records\fR (BIND counts it
+once). The copy of a zone that 0.7 wrote into the zone store is served as it is
+until the zone changes.
 .IP \(bu 2
 \fBSingleton types\fR: \fBRESINFO\fR (RFC 9606 \[u00A7]3; BIND marks it
 \fBDNS_RDATATYPEATTR_SINGLETON\fR) may have only one record at a name. Two
