@@ -1,4 +1,4 @@
-.TH KARICTL 8 "2026-12-25" "KariDNS" "KariDNS Manual"
+.TH KARICTL 8 "2026-12-27" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karictl.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karictl \- Remote Control and Management Utility for KariDNS
@@ -498,12 +498,13 @@ counts, RRL dropped/slipped counts, successful inbound AXFR/IXFR transfers
 (secondary, with \fBFailed\-refreshes\fR: the refreshes that failed at every
 primary asked) or NOTIFY messages sent (primary) with the time of the last one,
 and response cache hits and misses (the cache is shared by all zones, so it has
-no per-zone size). A zone that other views share with \fBzone { in\-view }\fR
-(karidns(8) "Zones shared between views") is listed once, in the view that owns
-it, as \fBZone: <name> (view: <owner>, shared to views: <a>, <b>)\fR;
-\fBstatus\fR counts it once, and \fBnotify\fR, \fBzonestatus\fR and \fBreload\fR
-name it with or without a view (a referencing view's name reaches the owner's
-zone).
+no per-zone size; since 0.8 queries with the DO bit count too, so the rate
+cannot be compared with that of 0.7). A zone that other views share with \fBzone
+{ in\-view }\fR (karidns(8) "Zones shared between views") is listed once, in the
+view that owns it, as \fBZone: <name> (view: <owner>, shared to views: <a>,
+<b>)\fR; \fBstatus\fR counts it once, and \fBnotify\fR, \fBzonestatus\fR and
+\fBreload\fR name it with or without a view (a referencing view's name reaches
+the owner's zone).
 .TP 8
 \fBstats [\-f prometheus|json] [zone [view]] [\-\-zones PATTERN] [\-\-limit N] [\-\-after CURSOR]\fR
 Print the counters of the server, its views and zones, for monitoring. The

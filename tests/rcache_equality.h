@@ -89,6 +89,7 @@ static void eq_build(eq_zone_t *z, int kind, int siglen, int variant) {
         { "dn", "DNAME", "eq.test." }, { "dnout", "DNAME", "outside.example." },
         { "sub", "NS", "ns.sub.eq.test." }, { "sub", "NS", "ns1.eq.test." }, { "ns.sub", "A", "192.0.2.53" }, { "h.sub", "A", "192.0.2.54" }, { "deep.ent", "A", "192.0.2.92" },
         { "child", "NS", "ns.child.eq.test." }, { "child", "DS", "4711 13 2 0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF" }, { "ns.child", "A", "192.0.2.93" },
+        { "wide", "NS", "mail.eq.test." }, { "wide", "NS", "some.eq.test." }, { "intowide", "CNAME", "h.wide.eq.test." },      /* (the addresses of some do not fit in 512 octets: dropped without TC) */
     };
     z->n = 0;
     z->len = 0;
@@ -272,7 +273,7 @@ static void eq_pair(eq_world_t *w, const char *name, uint16_t qtype, const eq_co
 
 static void eq_zone_run(eq_world_t *w) {
     static const char *const names[] = { "eq.test.", "www.eq.test.", "ns1.eq.test.", "mail.eq.test.", "alias.eq.test.", "two.eq.test.", "top.eq.test.", "out.eq.test.", "loop1.eq.test.", "gone.eq.test.", "tomany.eq.test.",
-        "intosub.eq.test.", "_sip._tcp.eq.test.", "mixed.eq.test.", "x.wild.eq.test.", "y.cwild.eq.test.", "z.ccwild.eq.test.", "www.dn.eq.test.", "a.dnout.eq.test.", "dn.eq.test.", "sub.eq.test.", "child.eq.test.",
+        "intosub.eq.test.", "intowide.eq.test.", "_sip._tcp.eq.test.", "mixed.eq.test.", "x.wild.eq.test.", "y.cwild.eq.test.", "z.ccwild.eq.test.", "www.dn.eq.test.", "a.dnout.eq.test.", "dn.eq.test.", "sub.eq.test.", "child.eq.test.",
         "h.sub.eq.test.", "ent.eq.test.", "deep.ent.eq.test.", "none.eq.test.", "some.eq.test.", "many.eq.test.", "text.eq.test.", "large.eq.test." };
     static const uint16_t types[] = { 1, 28, 2, 6, 15, 16, 5, 33, 39, 43, 48, 255, 47, 65 };
     static eq_ans_t ref[EQ_NCOND], at[4];
@@ -400,7 +401,7 @@ static size_t eq_rnd(uint64_t *s, size_t n) { *s ^= *s << 13; *s ^= *s >> 7; *s 
 /* The same by chance: a cache of a few sets that is never emptied, any question under any condition and size, now and then a new version of the zone */
 static void test_rcache_equals_uncached_random(void) {
     static const char *const names[] = { "eq.test.", "www.eq.test.", "ns1.eq.test.", "ns2.eq.test.", "mail.eq.test.", "alias.eq.test.", "two.eq.test.", "top.eq.test.", "out.eq.test.", "loop1.eq.test.",
-        "gone.eq.test.", "tomany.eq.test.", "_sip._tcp.eq.test.", "mixed.eq.test.", "wild.eq.test.", "cwild.eq.test.", "www.dn.eq.test.", "a.dnout.eq.test.", "dn.eq.test.", "sub.eq.test.", "child.eq.test.", "h.sub.eq.test.",
+        "gone.eq.test.", "tomany.eq.test.", "intowide.eq.test.", "_sip._tcp.eq.test.", "mixed.eq.test.", "wild.eq.test.", "cwild.eq.test.", "www.dn.eq.test.", "a.dnout.eq.test.", "dn.eq.test.", "sub.eq.test.", "child.eq.test.", "h.sub.eq.test.",
         "ent.eq.test.", "deep.ent.eq.test.", "none.eq.test.", "some.eq.test.", "many.eq.test.", "text.eq.test.", "large.eq.test." };
     static const uint16_t types[] = { 1, 1, 1, 1, 28, 28, 28, 2, 6, 15, 16, 5, 33, 39, 43, 48, 255, 47, 65, 46 };
     uint64_t seed = 0;

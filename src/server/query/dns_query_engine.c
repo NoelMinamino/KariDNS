@@ -1125,6 +1125,7 @@ static bool find_delegation_dd(const zone_image_t *img, const char *qname,
                 return true;
               }
               optional_full = true;
+              t_resolve_additional_cut = true;   /* (a referral is not stored, AA=0: its Additional section depends on the size all the same) */
             }
           }
         }
