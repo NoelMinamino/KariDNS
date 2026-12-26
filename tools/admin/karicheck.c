@@ -46,6 +46,7 @@
 #include <openssl/sha.h>
 #include "karidns_tool_linkage.h"
 #include "tls_ctx.h"
+#include "tls_msg.h"
 
 /* the klog hook of karicheck (main()): the syslog lines of the shared code are dropped */
 static void karicheck_klog_drop(int cat, int prio, const char *fmt, va_list ap, int saved_errno) {
@@ -1288,40 +1289,31 @@ KARIDNS_TOOL_FN bool kc_aml_negation(const aml_t *l, int depth) {
     return false;
 }
 
-/* Does the list let some address in without a key?  The list is evaluated with the addresses at which its answer can change: the lowest of each
- * family, and for every network in it (and for localhost / localnets those of the interfaces) the first address and the one behind the last.  Between
- * two of these the same elements match, so no other address needs a look.  root is the whole list, l the part whose networks are tried. */
-static bool kc_aml_net_admits(const aml_t *root, int family, const uint8_t *addr, const uint8_t *mask) {
-    const int len = family == AF_INET ? 4 : 16;
-    uint8_t a[16];
-    const aml_subject_t s = { .family = family, .addr = a, .key = NULL };
-    for (int i = 0; i < len; i++) a[i] = addr[i] & mask[i];
-    if (aml_allows(root, &s)) return true;
-    int i = len - 1;
-    for (int k = 0; k < len; k++) a[k] = addr[k] | (uint8_t)~mask[k];
-    while (i >= 0 && ++a[i] == 0) i--;
-    return i >= 0 && aml_allows(root, &s);   /* (i < 0: the network ends with the last address of the family) */
-}
-
-static bool kc_aml_addr_admits(const aml_t *root, const aml_t *l, int depth) {
-    static const uint8_t zero[16];
-    if (!l || depth > AML_MAX_DEPTH) return false;
-    if (depth == 0 && (kc_aml_net_admits(root, AF_INET, zero, zero) || kc_aml_net_admits(root, AF_INET6, zero, zero))) return true;
-    for (int i = 0; i < l->count; i++) {
-        const aml_elem_t *e = &l->elems[i];
-        if (e->kind == AML_E_NET && (e->u.net.family == AF_INET || e->u.net.family == AF_INET6) &&
-            kc_aml_net_admits(root, e->u.net.family, e->u.net.addr, e->u.net.mask)) return true;
-        if (e->kind == AML_E_LIST && kc_aml_addr_admits(root, e->u.list, depth + 1)) return true;
-        if (e->kind == AML_E_LOCALHOST || e->kind == AML_E_LOCALNETS) {
-            uint8_t all[16];
-            const aml_iface_t *ifs;
-            const size_t n = aml_get_interfaces(&ifs);
-            memset(all, 0xff, sizeof(all));
-            for (size_t k = 0; k < n; k++)
-                if (kc_aml_net_admits(root, ifs[k].family, ifs[k].addr, e->kind == AML_E_LOCALHOST ? all : ifs[k].mask)) return true;
-        }
+/* A written allow-transfer with a port or a transport in front of it (where: "options", "View 'v'", "Zone 'z'").  What the server refuses is reported by the parser */
+static void kc_transfer_only(const server_config_t *cfg, const char *where, const acl_set_t *s) {
+    const xfr_only_t *const only = &s->transfer_only;
+    char stmt[64];
+    if (!s->transfer || (only->port == 0 && only->transport == XFR_OVER_ANY)) return;
+    (void)xfr_only_text(only, stmt, sizeof(stmt));
+    if (!aml_admits_unsigned(s->transfer) && !aml_lists_key(s->transfer)) return;      /* ({ none; }: nobody is meant to transfer) */
+    const xfr_only_listeners_t n = xfr_only_listeners(cfg, only);
+    if (n.listeners == 0)
+        dns_diag(DIAG_WARNING, DC_CONF_ACL_TRANSFER_LISTENER, NULL, 0, "%s: no listener fits '%s': nobody can transfer with it\n", where, stmt);
+    if (only->transport != XFR_OVER_TLS) return;
+    if (n.listeners > 0 && n.with_tls13 == 0)
+        dns_diag(DIAG_WARNING, DC_CONF_ACL_TRANSFER_TLS12, NULL, 0, "%s: '%s', but the tls statements of its listeners allow TLSv1.2 only, and a zone transfer needs TLSv1.3 (RFC 9103 section 7.2)\n", where, stmt);
+    if (!aml_lists_key(s->transfer)) {
+        if (n.with_ca > 0)
+            dns_diag(DIAG_NOTE, DC_CONF_ACL_TRANSFER_TLS_CERT, NULL, 0, "%s: '%s' names no key: a client certificate is enough to transfer.  A list that asks for a key as well, { key \"k\"; } or { !{ !192.0.2.0/24; any; }; key \"k\"; }, "
+                            "keeps the zone secret even from somebody who has taken over karidns-tls, the process that checks the certificates\n", where, stmt);
+        return;
     }
-    return false;
+    if (aml_admits_unsigned(s->transfer))
+        dns_diag(DIAG_WARNING, DC_CONF_ACL_TRANSFER_TLS_UNSIGNED, NULL, 0, "%s: '%s' lists addresses beside its keys: BIND lets a client at these addresses transfer unsigned, karidns wants a TSIG "
+                        "with one of the keys (or a client certificate) from everybody\n", where, stmt);
+    else if (!s->transfer->has_addr)
+        dns_diag(DIAG_NOTE, DC_CONF_ACL_TRANSFER_TLS_ANYWHERE, NULL, 0, "%s: '%s' names a key and no address: a client at any address may transfer with the key.  RFC 9103 section 7.5 asks for an "
+                        "address list as well, for example { !{ !192.0.2.0/24; any; }; key \"k\"; }\n", where, stmt);
 }
 
 /* Append printf text to the malloc'd line *buf (a list of addresses is one message, so karicheck --json carries it as one).  *len is the
@@ -1366,8 +1358,10 @@ static void kc_xfr_notes(const server_config_t *cfg) {
                         "zone has changed or a secondary has transferred it)\n", (unsigned)cfg->startup_notify_rate);
     if (cfg->transfers_in_set && cfg->transfers_in == 0)
         dns_diag(DIAG_WARNING, DC_CONF_TRANSFERS_IN_ZERO, NULL, 0, "options: transfers-in 0: no zone is transferred in\n");
-    if (cfg->transfers_out_set && cfg->transfers_out == 0)
-        dns_diag(DIAG_WARNING, DC_CONF_TRANSFERS_OUT_ZERO, NULL, 0, "options: transfers-out 0: every zone transfer request is refused\n");
+
+    if (cfg->tls_listen_count > 0 && cfg->transfers_out_set && (cfg->transfers_out == 0 || cfg->transfers_out > TLS_XFER_CHANNELS))
+        dns_diag(DIAG_NOTE, DC_CONF_TRANSFERS_OUT_TLS, NULL, 0, "options: transfers-out %u: over TLS at most %u transfers run at the same time\n", (unsigned)cfg->transfers_out, TLS_XFER_CHANNELS);
+
     if (cfg->transfers_per_ns_set && cfg->transfers_per_ns == 0)
         dns_diag(DIAG_WARNING, DC_CONF_TRANSFERS_PER_NS_ZERO, NULL, 0, "options: transfers-per-ns 0: no zone is transferred in\n");
     if (cfg->xfr_source_count > 0) {
@@ -1502,6 +1496,8 @@ static bool kc_tls_check(const server_config_t *cfg) {
         bool used = false;
         for (int l = 0; l < cfg->tls_listen_count; l++) used = used || cfg->tls_listen[l].profile == i;
         if (!kc_tls_profile(&cfg->tls_profiles[i], used)) ok = false;
+        if (used && cfg->tls_profiles[i].ca_file && cfg->tls_profiles[i].session_tickets_set && cfg->tls_profiles[i].session_tickets)
+            dns_diag(DIAG_NOTE, DC_CONF_TLS_TICKETS, NULL, 0, "tls '%s': session-tickets yes has no effect beside ca-file: the certificate of a client is checked at every connection\n", cfg->tls_profiles[i].name);
     }
     if (cfg->tls_listen_count > 0) {
         char err[600];
@@ -1512,7 +1508,7 @@ static bool kc_tls_check(const server_config_t *cfg) {
             ok = false;
         }
         struct rlimit rl;
-        const unsigned long need = cfg_tls_clients(cfg) + 64ul;      /* (dns_tls_sup.c clients_possible(); the server says it itself with its own limit) */
+        const unsigned long need = (unsigned long)cfg_tls_clients(cfg) + TLS_FDS_BESIDE;      /* (dns_tls_sup.c clients_possible(); the server says it itself with its own limit) */
         if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_max != RLIM_INFINITY && (unsigned long)rl.rlim_max < need)
             dns_diag(DIAG_WARNING, DC_CONF_TLS_CLIENTS, NULL, 0, "options: tls-clients %u needs %lu open files for karidns-tls, and the limit here is %lu: a server with that limit takes fewer clients over TLS\n",
                      (unsigned)cfg_tls_clients(cfg), need, (unsigned long)rl.rlim_max);
@@ -1714,9 +1710,21 @@ KARIDNS_TOOL_FN int check_config(const char *config_path, server_config_t *cfg) 
     int program_zone_count = 0;
     const view_config_t *zv;
     zone_config_t *z;
+    char where[DNS_NAME_TEXT_SIZE + 16];
+    kc_transfer_only(cfg, "options", &cfg->acl);
+    for (zv = cfg->views; zv; zv = zv->next) {
+        snprintf(where, sizeof(where), "View '%s'", zv->name);
+        kc_transfer_only(cfg, where, &zv->acl);
+        for (z = zv->in_view_zones; z; z = z->next) {      /* (a zone that is shared with this view has a list of its own only with in-view-settings view) */
+            snprintf(where, sizeof(where), "Zone '%s'", z->domain);
+            kc_transfer_only(cfg, where, &zext(z)->acl);
+        }
+    }
     CONFIG_FOR_EACH_ZONE(cfg, zv, z) {
         dns_diag_set_zone(z->domain, zv->name);              // JSON mode: the zone and view the messages below are about
         const zone_ext_t *zx = zext(z);
+        snprintf(where, sizeof(where), "Zone '%s'", z->domain);
+        kc_transfer_only(cfg, where, &zx->acl);
         /* D14 (B7a): transfer-acl-match / update-acl-match only choose between the entries of an ACL */
         const aml_t *tl = config_acl_for(cfg, z, zv->name, AML_ACL_TRANSFER);   /* the zone's own list, else the view's, else options' */
         const aml_t *ul = config_acl_for(cfg, z, zv->name, AML_ACL_UPDATE);
@@ -1729,7 +1737,7 @@ KARIDNS_TOOL_FN int check_config(const char *config_path, server_config_t *cfg) 
                 dns_diag(DIAG_WARNING, DC_CONF_ACL_TRANSFER_MATCH, NULL, 0, "Zone '%s': transfer-acl-match has no effect: allow-transfer lists only %s "
                                 "(the option chooses between addresses and keys)\n",
                         z->domain, t_addr ? "addresses" : "keys");
-        } else if (zx->acl.transfer && tl && tl->has_addr && tl->has_key && kc_aml_addr_admits(tl, tl, 0)) {
+        } else if (zx->acl.transfer && zx->acl.transfer_only.transport != XFR_OVER_TLS && tl && tl->has_addr && tl->has_key && aml_admits_unsigned(tl)) {      /* (transport tls: kc_transfer_only()) */
             /* with no transfer-acl-match the list is evaluated in BIND's way now: the first element that matches decides, so a client
              * from a listed address OR signed with a listed key is let in; it used to take the address AND the key.  (A zone's
              * tsig-key with a list of addresses only is unchanged: the request still has to be signed.)  A list that lets no address in
@@ -2309,6 +2317,7 @@ KARIDNS_TOOL_FN void kc_db_settings(kc_dbrun_t *r, char **f) {
     if (missing)
         kc_db_sayf(r, 'E', DC_DB_SETTINGS_KEY_UNDEFINED, "the settings name the TSIG key '%s', which is not defined in the configuration (key \"%s\" { ... };); the server refuses the zone",
                    kc_pr(missing), kc_pr(missing));
+    if (db_settings_transfer_open(&sh->ext, r->cfg)) kc_db_sayf(r, 'W', DC_DB_SETTINGS_TRANSFER_TLS_OPEN, "%s", DB_SETTINGS_TRANSFER_OPEN);
     kc_db_ceiling(r, &sh->ext);
     zone_ext_shared_unref(sh);
 out:

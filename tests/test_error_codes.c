@@ -69,7 +69,9 @@ static void test_forms(void) {
 }
 
 static void test_table(void) {
-    CHECK((size_t)ERR_COUNT == N_CODES && N_CODES >= 30 && N_CODES <= 60, "%zu codes: a curated list, not one for every warning", N_CODES);
+    /* A chosen list: a code is for a line that somebody has to act on, and has a row in docs/errors.md and docs/monitoring.md.  Not one for every warning: whoever comes to the upper limit looks
+     * first whether the new one, or an old one, is worth it, and then raises it */
+    CHECK((size_t)ERR_COUNT == N_CODES && N_CODES >= 30 && N_CODES <= 70, "%zu codes: a curated list, not one for every warning", N_CODES);
     for (size_t i = 0; i < N_CODES; i++) {
         const err_code_t *c = &k_codes[i];
         char id[64];

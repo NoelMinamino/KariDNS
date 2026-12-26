@@ -1,4 +1,4 @@
-.TH KARICHECK 8 "2026-12-24" "KariDNS" "KariDNS Manual"
+.TH KARICHECK 8 "2026-12-26" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karicheck.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karicheck \- Configuration and Zone File Validation Utility for KariDNS
@@ -306,9 +306,9 @@ a prefix, \fBany\fR, \fBnone\fR, \fBlocalhost\fR, \fBlocalnets\fR, \fBkey
 \fB{ ... }\fR list, each optionally negated with \fB!\fR; in \fBallow\-update\fR
 the bare name of a defined key is accepted as well. Anything else is an error,
 and so is a statement written twice in the same block, \fBport\fR /
-\fBtransport\fR in front of the braces of \fBallow\-transfer\fR, an \fBacl\fR
-that contains itself, lists nested more than 8 deep, and
-\fBtransfer\-acl\-match\fR / \fBupdate\-acl\-match\fR with an
+\fBtransport\fR in front of the braces of another statement than
+\fBallow\-transfer\fR, an \fBacl\fR that contains itself, lists nested more than
+8 deep, and \fBtransfer\-acl\-match\fR / \fBupdate\-acl\-match\fR with an
 \fBallow\-transfer\fR / \fBallow\-update\fR that has a negated key (the flat
 evaluation they ask for cannot say that). Errors name the place of the element
 (\fB[ERROR] karidns.conf:12: zone 'example.test.' allow\-query: entry 'internal'
@@ -323,6 +323,17 @@ matches every client (\fBany\fR, \fB0.0.0.0/0\fR with \fB::/0\fR, no
 \fBmatch\-clients\fR, and no \fBmatch\-destinations\fR that restricts) gets a
 \fB[WARNING]\fR with \fBfile:line\fR ("KariDNS warning (BIND does not check
 this) ... can never be chosen"); it is not an error.
+.IP \(bu 2
+\fBport\fR and \fBtransport\fR in front of the list of an \fBallow\-transfer\fR
+(karidns(8) "Port and transport of a transfer"). Errors: a port above 65535, a
+transport other than \fBtcp\fR and \fBtls\fR, \fBtransport\fR in front of
+\fBport\fR, and \fBtransport tls\fR with addresses, no key and no listener that
+has a \fBca\-file\fR (RFC 9103 \[u00A7]7.5). Warnings: no listener has that port
+and transport (nobody could transfer); its listeners take TLS 1.2 only (a
+transfer needs TLS 1.3, RFC 9103 \[u00A7]7.2); addresses beside the keys of a
+\fBtransport tls\fR list, which BIND lets transfer unsigned and \fBkaridns\fR
+does not. Notes: a key and no address, so that the key can be used from
+everywhere; no key, so that a client certificate alone is enough.
 .IP \(bu 2
 \fBWarnings when a list means something else since the first-match evaluation\fR
 (karidns(8) "Address match lists"): for a zone that writes its own
@@ -1603,6 +1614,12 @@ OpenSSL takes
 \fIMeaning:\fR the certificate of a tls statement has expired or is not valid
 yet
 .TP 8
+\fBconf.tls.tickets\fR
+\fISeverity:\fR note
+.br
+\fIMeaning:\fR session-tickets yes in a tls statement with a ca-file: a listener
+gives no tickets then
+.TP 8
 \fBconf.tls.clients\fR
 \fISeverity:\fR warning
 .br
@@ -1679,7 +1696,14 @@ everywhere
 \fBconf.transfers\-out\-zero\fR
 \fISeverity:\fR warning
 .br
-\fIMeaning:\fR transfers-out 0: every zone transfer request is refused
+\fIMeaning:\fR transfers-out 0 refused every zone transfer (0.8: it is no limit,
+as in BIND) (retired: no longer printed)
+.TP 8
+\fBconf.transfers\-out\-tls\fR
+\fISeverity:\fR note
+.br
+\fIMeaning:\fR transfers-out allows more than the 32 transfers that can run over
+TLS at the same time
 .TP 8
 \fBconf.transfers\-per\-ns\-zero\fR
 \fISeverity:\fR warning
@@ -1750,6 +1774,48 @@ without TSIG (0.7.1: an ordinary secondary; the server says it at debug 1)
 .br
 \fIMeaning:\fR allow-transfer with addresses and keys is evaluated in BIND's
 first-match order
+.TP 8
+\fBconf.acl.transfer\-tls\-open\fR
+\fISeverity:\fR error
+.br
+\fIMeaning:\fR allow-transfer transport tls admits clients without a TSIG and
+without a certificate
+.TP 8
+\fBconf.acl.transfer\-tls\-members\fR
+\fISeverity:\fR warning
+.br
+\fIMeaning:\fR the allow-transfer transport tls of the members of catalog zones
+names no key and no listener has a ca-file: no member can be transferred
+.TP 8
+\fBconf.acl.transfer\-tls\-unsigned\fR
+\fISeverity:\fR warning
+.br
+\fIMeaning:\fR addresses in an allow-transfer transport tls with keys: BIND lets
+them transfer unsigned, karidns does not
+.TP 8
+\fBconf.acl.transfer\-tls\-anywhere\fR
+\fISeverity:\fR note
+.br
+\fIMeaning:\fR allow-transfer transport tls names a key and no address: every
+address may ask with it
+.TP 8
+\fBconf.acl.transfer\-listener\fR
+\fISeverity:\fR warning
+.br
+\fIMeaning:\fR no listener has the port and the transport of an allow-transfer:
+nobody can transfer
+.TP 8
+\fBconf.acl.transfer\-tls\-cert\fR
+\fISeverity:\fR note
+.br
+\fIMeaning:\fR allow-transfer transport tls names no key: a client certificate
+alone lets the client transfer
+.TP 8
+\fBconf.acl.transfer\-tls12\fR
+\fISeverity:\fR warning
+.br
+\fIMeaning:\fR the listeners of an allow-transfer transport tls take TLS 1.2
+only, and a transfer needs TLS 1.3
 .TP 8
 \fBconf.acl.update\-match\fR
 \fISeverity:\fR warning
@@ -3060,6 +3126,12 @@ consumes it (catalog-zones)
 \fISeverity:\fR error
 .br
 \fIMeaning:\fR the settings name a TSIG key that is not defined
+.TP 8
+\fBdb.settings.transfer\-tls\-open\fR
+\fISeverity:\fR warning
+.br
+\fIMeaning:\fR an allow-transfer transport tls without a key and no listener
+with a ca-file: every transfer of the zone is refused
 .TP 8
 \fBdb.import.open\fR
 \fISeverity:\fR error

@@ -6,13 +6,18 @@
  * time or not at all, or do not finish the handshake; a channel of four datagrams; sockets that cannot be taken; answers at once, later, none, or forgotten; connections that the Backend closes by itself, also without room for the CLOSE; parties that stand still for up
  * to 350 s (ten times the longest limit); a karidns-tls that dies at any point, and a new link.
  *
+ * Zone transfers: threads of the Backend that write 0 to 11 messages into a channel, sleep, give up in the middle, or run out of time; that begin before karidns-tls has read XFER, or whose
+ * connection had gone before it was sent; that still run when the next link is there, on the memory of the old one; and more requests than channels.
+ *
  * What must hold, in every run:
  *   - the link is never called broken, except that karidns-tls stood still for 30 s or more, and with a connection it is always called so then;
  *   - every message of a connection reaches the Backend once, whole and in order; every answer belongs to a query of its client that had none, and is whole;
  *   - a connection that ended in order (TLS_WHY_CLIENT, not TLS 1.2) has an end for every whole message; without anything out of the ordinary, every client gets that far or runs into the one
  *     limit that it asks for;
  *   - a party that sleeps and is not woken by its work() function finds nothing when it looks all the same;
- *   - what lies in the pool is what the queues say; in the end nothing is left in a slot, a place, a queue, the pool or a ring.
+ *   - the messages of a transfer reach the client once each, whole and in order, and behind one that is not complete no connection ends with a close_notify (but for a client of TLS 1.2 that
+ *     closes by itself); a thread that sleeps is rung when there is what it waits for;
+ *   - what lies in the pool is what the queues say; in the end nothing is left in a slot, a place, a queue, the pool or a ring, and every channel has come back.
  */
 #define M_CONNS 5
 #define M_MSGS 40
@@ -20,6 +25,7 @@
 #define M_AMAX 900u
 #define M_PARKED 256
 #define M_CHAN 4
+#define M_XMSGS 12
 
 enum { M_END_ALL = 0, M_END_NOW, M_END_NOW12, M_END_RESET, M_END_NEVER, M_NO_HANDSHAKE, M_BAD_HANDSHAKE, M_NOT_TAKEN, M_ENDS };
 enum { M_READS = 0, M_READS_SLOWLY, M_READS_NEVER };
@@ -33,10 +39,14 @@ typedef struct {
   uint32_t nmsg, len[M_MSGS], first[M_MSGS], octets;      /* the stream: first[i] = where message i begins */
   uint32_t wrote, taken;                   /* by the client; by karidns-tls */
   bool cut;                                /* closed by the Backend, as by a timer */
+  bool stale, drained;                     /* the ca-file of its listener has changed: in its handshake; later */
+  uint32_t handed;                         /* ... and so many queries were in the ring by then */
   bool fin, fin_told, reset, edge;         /* edge: the socket has something new for karidns-tls */
   int64_t shake_at, read_at;
   uint32_t asked;                          /* queries the Backend has seen */
-  uint8_t ended[M_MSGS];                   /* 1 answer sent, 2 none */
+  uint8_t ended[M_MSGS];                   /* 1 answer sent, 2 none, 3 a transfer */
+  uint8_t xn[M_MSGS], xgot[M_MSGS], xdone[M_MSGS];      /* of a transfer: its messages; those that the client has; 1 complete, 2 not, says the thread */
+  bool xcut;                               /* a thread gave a transfer up by itself */
   uint8_t got[M_MSGS];
   uint32_t ngot;
   uint8_t sock[2048];                      /* from karidns-tls, not read yet */
@@ -45,7 +55,15 @@ typedef struct {
   uint32_t nrx;
 } m_client_t;
 
-typedef struct { tls_query_t q; uint32_t id, idx, alen; int64_t due; bool used, none, ready; } m_parked_t;
+typedef struct { tls_query_t q; uint32_t id, idx, alen; int64_t due; bool used, none, ready, xfer; } m_parked_t;
+
+typedef struct {                           /* a transfer thread */
+  bool used, sleeps, rung;
+  tls_xout_t *x;
+  uint32_t slot, id, idx, epoch;
+  uint32_t n, next, breaks;                /* messages; the next one; gives up before this one */
+  int64_t wake;
+} m_thread_t;
 
 typedef struct {
   uint64_t rng;
@@ -67,14 +85,21 @@ typedef struct {
   bool link;
   uint32_t epoch;
   int64_t link_at;
-  bool lose, cuts, small_pool, closing;
+  bool lose, cuts, small_pool, closing, calm;
+  bool xfers;
+  int xmax;                                /* so many channels are used */
+  uint32_t xcap, x_tick;
+  m_thread_t th[TLS_XFER_CHANNELS];
+  tls_link_mem_t *old[32];                 /* of links that are over, with threads that may still run */
+  int nold;
   int per_turn;
   uint32_t qcap, acap;
   long steps;
   uint64_t seed;
 } model_t;
 
-static long g_m_still, g_m_conns, g_m_clean, g_m_restarts, g_m_pauses, g_m_late, g_m_lost, g_m_mem, g_m_unopened, g_m_blocked, g_m_full, g_m_cut, g_m_why[TLS_WHY_N];
+static long g_x_done, g_x_cut, g_x_gone, g_x_late, g_x_none, g_x_old, g_x_slept, g_x_twice, g_x_msgs;
+static long g_m_drained, g_m_still, g_m_conns, g_m_clean, g_m_restarts, g_m_pauses, g_m_late, g_m_lost, g_m_mem, g_m_unopened, g_m_blocked, g_m_full, g_m_cut, g_m_why[TLS_WHY_N];
 
 static uint32_t m_rand(model_t *m, uint32_t n) {      /* 0 .. n - 1 */
   m->rng ^= m->rng << 13;
@@ -107,6 +132,9 @@ static bool m_is(const uint8_t *p, uint32_t n, uint32_t id, uint32_t idx, bool a
   }
   return true;
 }
+
+static uint8_t m_xoctet(uint32_t id, uint32_t idx, uint32_t seq, uint32_t i) { return i == 1 ? (uint8_t)seq : m_octet(id * 77 + seq, idx, i, true); }
+static uint32_t m_xlen(uint32_t id, uint32_t idx, uint32_t seq) { return 12 + ((id * 2654435761u) ^ (idx * 40503u + seq * 9973u)) % (M_QMAX - 11); }
 
 /* ---- the clients ---- */
 
@@ -151,7 +179,14 @@ static void m_client_step(model_t *m, m_client_t *c) {
         continue;
       }
       const uint32_t idx = c->rx[2];
-      if (MUST(idx < c->asked && c->ended[idx] == 1 && !c->got[idx])) {
+      if (idx < c->asked && c->ended[idx] == 3) {
+        const uint32_t seq = c->rx[3];
+        bool ok = seq == c->xgot[idx] && seq < c->xn[idx] && c->nrx == 2 + m_xlen(c->id, idx, seq);
+        for (uint32_t k = 0; ok && k < c->nrx - 2; k++) ok = c->rx[2 + k] == m_xoctet(c->id, idx, seq, k);
+        MUST(ok);
+        c->xgot[idx]++;
+        g_x_msgs++;
+      } else if (MUST(idx < c->asked && c->ended[idx] == 1 && !c->got[idx])) {
         MUST(m_is(c->rx + 2, c->nrx - 2, c->id, idx, true));
         c->got[idx] = 1;
         c->ngot++;
@@ -164,7 +199,7 @@ static void m_client_step(model_t *m, m_client_t *c) {
     c->edge = true;
   }
   uint32_t nones = 0;
-  for (uint32_t i = 0; i < c->nmsg; i++) nones += c->ended[i] == 2;
+  for (uint32_t i = 0; i < c->nmsg; i++) nones += c->ended[i] == 2 || (c->ended[i] == 3 && c->xgot[i] == c->xn[i]);
   if (!c->fin && c->wrote == c->octets && (c->end == M_END_NOW || c->end == M_END_NOW12 || (c->end == M_END_ALL && c->ngot + nones == c->nmsg))) {
     c->fin = true;
     c->edge = true;
@@ -186,10 +221,23 @@ static void m_client_over(model_t *m, m_client_t *c, const tls_conn_t *k) {
     ended += c->ended[i] != 0;
     sent += c->ended[i] == 1;
   }
-  if (why == TLS_WHY_CLIENT && c->end != M_END_NOW12) {
+  /* no close_notify behind a transfer that is not complete: a client cannot take a part for the whole */
+  bool complete = true, all = c->ngot == sent;
+  for (uint32_t i = 0; i < c->nmsg; i++) {
+    if (c->ended[i] != 3) continue;
+    complete = complete && c->xdone[i] == 1;
+    all = all && c->xgot[i] == c->xn[i];
+  }
+  MUST(!k->clean || complete || c->end == M_END_NOW12);
+  if (why == TLS_WHY_CUT) MUST(c->xcut);
+  if (why == TLS_WHY_CLIENT && c->drained) {
+    MUST(k->next_qid == c->handed && ended == c->handed && k->clean);
+    MUST(all == (there == 0));
+    g_m_drained++;
+  } else if (why == TLS_WHY_CLIENT && c->end != M_END_NOW12) {
     /* in order: every message that was here has its end, and every answer has gone out (the last ones may still be on their way) */
     MUST(ended == whole && c->taken == c->octets && k->clean);
-    if (c->ngot == sent) MUST(there == 0);
+    if (all) MUST(there == 0);
     else MUST(there > 0);
     g_m_clean++;
   }
@@ -197,10 +245,10 @@ static void m_client_over(model_t *m, m_client_t *c, const tls_conn_t *k) {
   if (why == TLS_WHY_MEMORY) MUST(m->small_pool);
   if (why == TLS_WHY_HANDSHAKE_TIME) MUST(c->end == M_NO_HANDSHAKE || m->odd);
   if (why == TLS_WHY_ASKED) MUST(c->bad >= 0 || m->lose || c->cut);
-  if (!m->odd && !m->lose && !c->cut && !m->small_pool && !m->closing && c->bad < 0 && c->reads == M_READS) {
+  if (!m->odd && !m->lose && !c->cut && !c->drained && !c->xcut && !m->small_pool && !m->closing && c->bad < 0 && c->reads == M_READS) {
     /* nothing out of the ordinary: each client gets where it wants */
     if (c->end <= M_END_NOW12) MUST(why == TLS_WHY_CLIENT);
-    if (c->end == M_END_NEVER) MUST(why == TLS_WHY_IDLE && c->ngot == sent);
+    if (c->end == M_END_NEVER) MUST(why == TLS_WHY_IDLE && all);
     if (c->end == M_NO_HANDSHAKE) MUST(why == TLS_WHY_HANDSHAKE_TIME);
   }
   c->front_has = false;
@@ -252,6 +300,23 @@ static void m_serve(model_t *m, tls_conn_t *k) {
   }
 }
 
+/* No more from this client */
+static void m_drain(const model_t *m, m_client_t *c, tls_conn_t *k) {
+  if (k->state == TLS_C_HANDSHAKE) c->stale = true;
+  if (k->state != TLS_C_UP && k->state != TLS_C_DRAIN) return;
+  if (!c->drained) c->handed = k->next_qid;
+  c->drained = true;
+  tls_front_drain(&m->w->f, k);
+}
+
+/* The threads that karidns-tls wants to be rung */
+static void m_ring(model_t *m) {
+  const uint32_t r = tls_front_rings(&m->w->f);
+  for (uint32_t i = 0; i < TLS_XFER_CHANNELS; i++) {
+    if ((r >> i & 1) && m->th[i].used && m->th[i].epoch == m->epoch) m->th[i].rung = true;
+  }
+}
+
 static void m_front_turn(model_t *m, bool asked) {
   tls_front_t *const f = &m->w->f;
   m->f_turn = m->now;
@@ -263,7 +328,10 @@ static void m_front_turn(model_t *m, bool asked) {
     n |= tls_front_queries(f);
     MUST(f->q.pos == before);              /* (no room, as tls_front_work() said) */
   }
-  if (!MUST(n >= 0 && !f->broken)) return;
+  const int nx = tls_front_transfers(f, m->w->buf, m->now);
+  MUST(asked || nx == 0);
+  m_ring(m);
+  if (!MUST(n >= 0 && nx >= 0 && !f->broken)) return;
   for (uint32_t i = 0; i < M_CONNS; i++) { /* events of the sockets */
     m_client_t *const c = &m->cl[i];
     tls_conn_t *const k = &m->w->conn[i];
@@ -271,6 +339,7 @@ static void m_front_turn(model_t *m, bool asked) {
     if (k->state == TLS_C_HANDSHAKE && c->end != M_NO_HANDSHAKE && m->now >= c->shake_at) {
       if (c->end == M_BAD_HANDSHAKE) tls_front_fail(f, k, TLS_WHY_HANDSHAKE);
       else tls_front_ready(f, k, c->id % 2 ? 0x0303 : 0x0304, (uint8_t)(c->id % 4), c->id * 7, m->now);
+      if (c->stale) m_drain(m, c, k);
       c->edge = true;
     }
     if (c->edge && k->state != TLS_C_HANDSHAKE) {
@@ -292,6 +361,7 @@ static void m_front_turn(model_t *m, bool asked) {
     for (tls_conn_t *k; (k = tls_front_next(f)) != NULL;) m_serve(m, k);
     MUST(tls_front_queries(f) >= 0);
   }
+  m_ring(m);
   if (f->blocked) g_m_blocked++;
   (void)tls_front_wants(f);
   m->f_sleeps = !f->serve.head;
@@ -300,7 +370,7 @@ static void m_front_turn(model_t *m, bool asked) {
 
 static void m_front_check(model_t *m) {
   tls_front_t *const f = &m->w->f;
-  uint32_t used = 0, up_now = 0;
+  uint32_t used = 0, up_now = 0, nx = 0;
   bool ok = true;
   for (uint32_t i = 0; i < f->nconn; i++) {
     const tls_conn_t *const k = &m->w->conn[i];
@@ -315,9 +385,101 @@ static void m_front_check(model_t *m) {
       ok = ok && octets == q[j]->octets && last == q[j]->tail;
     }
     up_now += k->state == TLS_C_UP || k->state == TLS_C_DRAIN || k->state == TLS_C_LAST;
+    nx += k->nx;
+    ok = ok && k->x_front + k->x_left <= k->out.octets && (k->x_left || !k->x_front) && (k->nx == 0 || k->state == TLS_C_UP || k->state == TLS_C_DRAIN);
     ok = ok && k->nopen <= TLS_OPEN_MAX && (k->state != TLS_C_FREE || (k->in.octets == 0 && k->out.octets == 0 && k->nopen == 0));
   }
-  MUST(ok && used == f->pool.used && up_now == f->up && f->pool.fresh <= f->pool.n);
+  for (uint32_t i = 0; i < TLS_XFER_CHANNELS; i++) nx -= f->x[i].use != 0;
+  MUST(ok && nx == 0 && used == f->pool.used && up_now == f->up && f->pool.fresh <= f->pool.n);
+}
+
+/* ---- the transfer threads ---- */
+
+static void m_thread_over(model_t *m, m_thread_t *h, bool complete, bool own) {
+  m_client_t *const c = &m->cl[h->slot];
+  if (c->used && c->id == h->id) {
+    c->xdone[h->idx] = complete ? 1 : 2;
+    c->xcut |= own;
+  }
+  if (complete) g_x_done++;
+  else if (own) g_x_cut++;
+  else g_x_gone++;
+  g_x_old += h->epoch != m->w->t.epoch;
+  tls_x_gone(h->x);
+  h->used = false;
+}
+
+/* One step of tls_x_send() or tls_x_finish() */
+static void m_thread_step(model_t *m, m_thread_t *h) {
+  tls_xout_t *const x = h->x;
+  if (h->sleeps) {
+    const bool woken = h->rung || atomic_load(&x->stop);
+    MUST(woken || !tls_x_work(x));         /* (else it would sleep until the net catches it) */
+    if (!woken && m->now < h->wake) return;
+    h->sleeps = false;
+  }
+  int r;
+  if (h->next == h->breaks) {       /* (the zone cannot be read any further) */
+    tls_x_mark(x, TLS_X_ABORTED);
+    m_thread_over(m, h, false, true);
+    return;
+  } else if (h->next == h->n) {
+    tls_x_mark(x, TLS_X_COMPLETE);
+    m_thread_over(m, h, true, false);
+    return;
+  } else {
+    uint8_t p[M_QMAX + 1];
+    const uint32_t len = m_xlen(h->id, h->idx, h->next);
+    for (uint32_t i = 0; i < len; i++) p[i] = m_xoctet(h->id, h->idx, h->next, i);
+    r = tls_x_put(x, p, len, m->now);
+    if (r > 0) h->next++;
+  }
+  if (r == 0) {
+    const int64_t ms = tls_x_wait_ms(x, m->now);
+    h->rung = false;
+    h->wake = m->now + (ms < 0 || ms > TLS_NET_MS ? TLS_NET_MS : ms);
+    h->sleeps = !tls_x_work(x);
+    g_x_slept += h->sleeps;
+  } else if (r < 0) {
+    tls_x_mark(x, TLS_X_ABORTED);
+    m_thread_over(m, h, false, strstr(x->why, "max-transfer") != NULL);
+  }
+}
+
+/* The answer to q is a transfer.  false: no channel is free */
+static bool m_xfer(model_t *m, const tls_query_t *q, uint32_t id, uint32_t idx) {
+  world_t *const w = m->w;
+  const int i = tls_xfers_free(&w->t);
+  if (i < 0 || i >= m->xmax) {
+    g_x_none++;
+    return false;
+  }
+  m_thread_t *const h = &m->th[i];
+  if (!MUST(!h->used)) return false;
+  const int64_t idle = m->calm || m_rand(m, 2) ? 0 : 2000 + m_rand(m, 60000), until = m->calm || m_rand(m, 3) ? 0 : m->now + 1000 + m_rand(m, 60000);
+  *h = (m_thread_t){ .used = true, .slot = q->slot, .id = id, .idx = idx, .epoch = w->t.epoch, .n = m_rand(m, M_XMSGS), .breaks = M_XMSGS };
+  h->x = tls_xfers_take(&w->t, i, q->slot, q->gen);
+  tls_x_limits(h->x, idle, until, m->now);
+  if (!m->calm && !m_rand(m, 6)) h->breaks = m_rand(m, h->n + 1);
+  const uint32_t n = h->n;
+  m_client_t *const c = &m->cl[q->slot];
+  for (uint32_t k = 0; k < (uint32_t)TLS_XFER_CHANNELS; k++) g_x_twice += (int)k != i && m->th[k].used && m->th[k].id == id;
+  const bool here = c->used && c->id == id;
+  if (here) c->xdone[idx] = 0;
+  for (int k = (int)m_rand(m, 4); k > 0 && h->used; k--) m_thread_step(m, h);      /* it may be ahead of XFER */
+  const int r = tls_back_xfer(&w->b, q, (uint32_t)i, h->x->use);
+  if (r > 0) {
+    tls_xfers_named(&w->t, i);
+    if (MUST(here && !c->ended[idx])) {
+      c->ended[idx] = 3;
+      c->xn[idx] = (uint8_t)n;
+    }
+  } else {
+    MUST(r == 0);
+    tls_xfers_unnamed(&w->t, i, true);
+    g_x_late++;
+  }
+  return true;
 }
 
 /* ---- the Backend ---- */
@@ -325,6 +487,13 @@ static void m_front_check(model_t *m) {
 static void m_end(model_t *m, m_parked_t *p) {
   uint8_t a[M_AMAX];
   tls_back_t *const b = &m->w->b;
+  if (p->xfer) {
+    p->ready = !tls_back_room(b);
+    if (p->ready) return;
+    p->used = !m_xfer(m, &p->q, p->id, p->idx);
+    if (!p->used) return;
+    p->xfer = false;                       /* (SERVFAIL, an ordinary answer) */
+  }
   m_payload(a, p->alen, p->id, p->idx, true);
   const uint64_t late = atomic_load(&m->w->stats.late_answers);
   if (!tls_back_end(b, &p->q, p->none ? NULL : a, p->alen)) {
@@ -352,6 +521,7 @@ static void m_query(model_t *m, const tls_back_got_t *e) {
     if (p->used) continue;
     *p = (m_parked_t){ .q = e->q, .id = c->id, .idx = idx, .alen = 12 + m_rand(m, m_rand(m, 3) ? 100 : M_AMAX - 11), .none = !m_rand(m, 12), .used = true };
     p->due = m->now + (m_rand(m, 4) ? 0 : m_rand(m, 8000));
+    p->xfer = m->xfers && !m_rand(m, 4);
     if (m->lose && !m_rand(m, 30)) {
       p->used = false;                     /* forgotten: a defect of the Backend */
       g_m_lost++;
@@ -368,6 +538,7 @@ static void m_restart(model_t *m) {
   world_t *const w = m->w;
   g_m_restarts++;
   tls_back_down(&w->b);
+  tls_xfers_down(&w->t);
   m->link = false;
   m->link_at = m->now + m_rand(m, 5000);
   m->nchan = 0;
@@ -376,12 +547,24 @@ static void m_restart(model_t *m) {
 
 static void m_link(model_t *m) {
   world_t *const w = m->w;
+  bool run = false;
+  for (uint32_t i = 0; i < TLS_XFER_CHANNELS; i++) run |= m->th[i].used;
+  if (run && m->nold < 32) {               /* threads of the last link still write there */
+    m->old[m->nold++] = w->mem;
+    w->mem = aligned_alloc(4096, sizeof(tls_link_mem_t));
+    memset(w->mem, 0, sizeof(*w->mem));
+  } else {
+    MUST(!run);
+  }
+  for (uint32_t i = 0; i < TLS_XFER_CHANNELS; i++) memset(&w->mem->x[i], 0, 4096 + m->xcap);
   memset(w->mem, 0, offsetof(tls_link_mem_t, q) + m->qcap);
   memset(w->mem->a, 0, m->acap);
   memset(w->conn, 0, sizeof(tls_conn_t) * M_CONNS);
   const uint32_t chunks = w->f.pool.n;
   tls_front_init(&w->f, w->mem, w->conn, M_CONNS, 4, w->chunk, chunks, 30000, &w->stats);
   tls_back_link(&w->b, w->mem, ++m->epoch, m->now);
+  tls_xfers_link(&w->t, w->mem, m->epoch);
+  w->t.cap = w->f.x_cap = m->xcap;
   w->f.q.cap = w->b.q.cap = m->qcap;
   w->f.a.cap = w->b.a.cap = m->acap;
   m->link = true;
@@ -399,6 +582,12 @@ static void m_back_turn(model_t *m, bool asked) {
   }
   bool good = tls_back_tick(b, m->now);
   m->f_rung |= b->wake;
+  if (good && b->tick != m->x_tick) {
+    m->x_tick = b->tick;
+    const tls_broken_t bad = tls_xfers_tick(&m->w->t, b->tick);
+    if (bad != TLS_OK) tls_back_break(b, bad);
+    good = bad == TLS_OK;
+  }
   tls_back_got_t e;
   tls_back_event_t r = TLS_B_NONE;
   for (int n = 0; good && n < m->per_turn; n++) {
@@ -409,6 +598,7 @@ static void m_back_turn(model_t *m, bool asked) {
       m_client_t *const c = &m->cl[e.q.slot];
       MUST(c->used && c->gen == e.q.gen && !c->front_has);
       c->used = false;
+      tls_xfers_closed(&m->w->t, e.q.slot, e.q.gen);
       for (int i = 0; i < M_PARKED; i++) { /* parked ones are cancelled, those with a thread come late */
         if (m->pk[i].used && m->pk[i].q.slot == e.q.slot && m->pk[i].q.epoch == b->epoch && m_rand(m, 2)) m->pk[i].used = false;
       }
@@ -475,6 +665,9 @@ static void m_step(model_t *m) {
   const bool still = m->now < m->f_until || m->now < m->b_until;
   m->now += still ? m_rand(m, 900) : m_rand(m, m_rand(m, 40) ? 40 : 900);
   for (int i = 0; i < M_CONNS; i++) m_client_step(m, &m->cl[i]);
+  for (uint32_t i = 0; i < TLS_XFER_CHANNELS; i++) {
+    for (int k = (int)m_rand(m, 3); k > 0 && m->th[i].used; k--) m_thread_step(m, &m->th[i]);
+  }
   const bool back_first = m_rand(m, 2);
   if (m->now - m->f_ran >= 1000 * TLS_STUCK_TICKS) m->f_stood = true;
   for (int k = 0; k < 2; k++) {
@@ -496,7 +689,11 @@ static void m_run(uint64_t seed) {
   m->seed = seed;
   m->rng = seed * 0x9e3779b97f4a7c15u + 0x1234567u;
   for (int i = 0; i < 8; i++) (void)m_rand(m, 2);
-  const bool calm = m_rand(m, 3) == 0;     /* no pause, no restart, no lost query, memory enough */
+  const bool calm = m_rand(m, 3) == 0;     /* no pause, no restart, no lost query, memory enough, no transfer that is given up */
+  m->calm = calm;
+  m->xfers = m_rand(m, 4) != 0;
+  m->xmax = m_rand(m, 2) ? 1 + (int)m_rand(m, 4) : (int)TLS_XFER_CHANNELS;
+  m->xcap = m_rand(m, 2) ? 512 : 2048;
   m->small_pool = !calm && m_rand(m, 2);
   m->lose = !calm && !m_rand(m, 4);
   m->cuts = !calm && m_rand(m, 2);
@@ -527,6 +724,12 @@ static void m_run(uint64_t seed) {
       }
       if (m->link) m_restart(m);
     }
+    if (!calm && m->link && m->now >= m->f_until && !m_rand(m, 200)) {      /* a reload has changed the ca-file of a listener */
+      const uint32_t l = m_rand(m, 4);
+      for (int i = 0; i < M_CONNS; i++)
+        if (m->cl[i].front_has && m->w->conn[i].gen == m->cl[i].gen && m->w->conn[i].listener == l) m_drain(m, &m->cl[i], &m->w->conn[i]);
+      m->f_sleeps = false;                 /* (it was awake for it) */
+    }
     m_step(m);
   }
   /* no new clients; those that are there become quick; everything ends */
@@ -537,6 +740,7 @@ static void m_run(uint64_t seed) {
     m_step(m);
     left = m->nchan > 0 || !m->link || m->w->b.in_use || m->w->f.pool.used || m->w->f.up || m->w->b.nwanted || m->now < m->b_until || tls_ring_any(&m->w->f.a) || tls_ring_any(&m->w->b.q);
     for (int i = 0; i < M_PARKED; i++) left |= m->pk[i].used;
+    for (uint32_t i = 0; i < TLS_XFER_CHANNELS; i++) left |= m->th[i].used || (m->w->t.x[i].named && !m->w->t.x[i].released && m->w->t.x[i].epoch == m->w->t.epoch);
     for (int i = 0; i < M_CONNS; i++) left |= m->w->conn[i].state != TLS_C_FREE;
   }
   if (g_failed == fails) {
@@ -545,6 +749,7 @@ static void m_run(uint64_t seed) {
     MUST(m->lose || atomic_load(&m->w->stats.unanswered) == 0);
     g_m_mem += (long)atomic_load(&m->w->stats.memory_closes);
   }
+  for (int i = 0; i < m->nold; i++) free(m->old[i]);
   world_free(m->w);
   free(m);
 }
@@ -554,10 +759,13 @@ static void test_model(unsigned long runs, uint64_t seed) {
   for (unsigned long i = 0; i < runs && g_failed < 3; i++) m_run(seed + i);
   printf("  %ld connections (%ld ended in order), %ld restarts, %ld pauses, %ld late answers, %ld lost queries, %ld closed for memory, %ld not opened; the Q ring full %ld times, the A ring %ld, a CLOSE without room %ld\n", g_m_conns, g_m_clean,
          g_m_restarts, g_m_pauses, g_m_late, g_m_lost, g_m_mem, g_m_unopened, g_m_blocked, g_m_full, g_m_cut);
-  printf("  given up for want of a sign of life: %ld\n  ends:", g_m_still);
+  printf("  transfers: %ld complete, %ld given up, %ld whose client or link had gone (%ld ended after their link), %ld gone before XFER, %ld without a channel, %ld beside another one of the client; %ld messages read, %ld sleeps\n",
+         g_x_done, g_x_cut, g_x_gone, g_x_old, g_x_late, g_x_none, g_x_twice, g_x_msgs, g_x_slept);
+  printf("  another ca-file: %ld; given up for want of a sign of life: %ld\n  ends:", g_m_drained, g_m_still);
   for (int i = 1; i < TLS_WHY_N; i++) printf(" %d: %ld", i, g_m_why[i]);
   printf("\n");
   /* the model has to come to all these places, or it shows nothing */
-  if (runs >= 300) CHECK(g_m_still && g_m_clean && g_m_restarts && g_m_pauses && g_m_late && g_m_lost && g_m_mem && g_m_unopened && g_m_blocked && g_m_full && g_m_cut && g_m_why[TLS_WHY_IDLE] && g_m_why[TLS_WHY_ASKED] &&
-                         g_m_why[TLS_WHY_HANDSHAKE] && g_m_why[TLS_WHY_HANDSHAKE_TIME] && g_m_why[TLS_WHY_LOST] && g_m_why[TLS_WHY_STALLED] && g_m_why[TLS_WHY_MEMORY] && g_m_why[TLS_WHY_NOT_TAKEN]);
+  if (runs >= 300) CHECK(g_m_drained && g_m_still && g_m_clean && g_m_restarts && g_m_pauses && g_m_late && g_m_lost && g_m_mem && g_m_unopened && g_m_blocked && g_m_full && g_m_cut && g_m_why[TLS_WHY_IDLE] && g_m_why[TLS_WHY_ASKED] &&
+                         g_m_why[TLS_WHY_HANDSHAKE] && g_m_why[TLS_WHY_HANDSHAKE_TIME] && g_m_why[TLS_WHY_LOST] && g_m_why[TLS_WHY_STALLED] && g_m_why[TLS_WHY_MEMORY] && g_m_why[TLS_WHY_NOT_TAKEN] && g_m_why[TLS_WHY_CUT] &&
+                         g_x_done && g_x_cut && g_x_gone && g_x_old && g_x_late && g_x_none && g_x_twice && g_x_msgs && g_x_slept);
 }
