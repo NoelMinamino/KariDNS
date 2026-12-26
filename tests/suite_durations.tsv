@@ -74,6 +74,7 @@ tests/run_alias_cookie_refresh_test.sh	44
 tests/run_also_notify_test.sh	12
 tests/run_any_rrsig_query_test.sh	1
 tests/run_aux_wake_test.sh	6
+tests/run_axfr_letter_case_test.sh	5
 tests/run_axfr_multikey_tsig_test.sh	1
 tests/run_axfr_stall_reload_test.sh	14
 tests/run_bind_acl_test.sh	3

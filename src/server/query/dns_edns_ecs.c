@@ -313,6 +313,7 @@ bool wrap_tinydns_image_rr(const zone_image_t *img, uint32_t rr, dns_record_t *o
   compress_ctx_t dummy_comp;
   memset(&dummy_comp, 0, sizeof(dummy_comp));
   compress_ctx_init_packet(&dummy_comp);
+  dummy_comp.keep_case = true;      /* (a part of a transfer: RFC 5936 §3.4) */
   uint32_t ttl = zone_image_rr_ttl(img, rr);
   if (image_serialize_rr(img, rr, tmp_wire, sizeof(tmp_wire), &tmp_off, &dummy_comp, NULL, ttl) < 0) {
     /* a tinydns RR is small; one that does not fit 4096 octets cannot be wrapped for Extended AXFR, and the transfer fails: say which */

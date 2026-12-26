@@ -2386,6 +2386,15 @@ static void axfr_count_sent(axfr_emit_ctx_t *ec, uint16_t answers, size_t len) {
              ec->tsig_key ? ", TSIG in use" : "");
 }
 
+/* The names of a new message: only the question so far.  A transfer keeps the letters of every name as they are in the zone (RFC 5936 §3.4: "when comparing
+ * for the purposes of message compression for AXFR, "a" is not equal to "A""; BIND 9.20 lib/ns/xfrout.c: DNS_COMPRESS_CASE). */
+static void axfr_comp_start(axfr_emit_ctx_t *ec) {
+  memset(&ec->comp_ctx, 0, sizeof(ec->comp_ctx));
+  compress_ctx_init_packet(&ec->comp_ctx);
+  ec->comp_ctx.keep_case = true;
+  register_wire_name_for_compression(ec->res, ec->q_offset, DNS_HEADER_SIZE, &ec->comp_ctx);
+}
+
 /* One RR to send: a builder record (IXFR history, KariDNS markers) or RR `rr` of a zone image (S5 B-2: the zone itself) */
 static int axfr_write_item(axfr_emit_ctx_t *ec, const dns_record_t *rec, const zone_image_t *img, uint32_t rr) {
   if (img) {
@@ -2439,10 +2448,7 @@ static int axfr_emit_item(axfr_emit_ctx_t *ec, const dns_record_t *rec, const zo
     dns_init_response_header(ec->res, ec->req, 0, true); /* QR=1 AA=1、RA/Z/AD/TC は写さない (R-05) */
     ec->res[6] = 0; ec->res[7] = 0; ec->res[8] = 0; ec->res[9] = 0; ec->res[10] = 0; ec->res[11] = 0;
 
-    memset(&ec->comp_ctx, 0, sizeof(ec->comp_ctx));
-    compress_ctx_init_packet(&ec->comp_ctx);
-    /* パケットバッファを破壊せず質問セクションの名前を圧縮テーブルに登録 */
-    register_wire_name_for_compression(ec->res, ec->q_offset, DNS_HEADER_SIZE, &ec->comp_ctx);
+    axfr_comp_start(ec);
 
     if (axfr_write_item(ec, rec, img, rr) < 0) {
       kdns_logc(LOGC_XFER_OUT, LOG_ERR, "[AXFR] Record too large to fit in any TCP message (name=%s type=%u), aborting transfer",
@@ -2758,8 +2764,7 @@ static void axfr_ec_start(axfr_emit_ctx_t *ec, uint8_t *res, const uint8_t *req,
   res[9] = 0;
   res[10] = 0;
   res[11] = 0;
-  compress_ctx_init_packet(&ec->comp_ctx);
-  register_wire_name_for_compression(res, q_offset, DNS_HEADER_SIZE, &ec->comp_ctx);
+  axfr_comp_start(ec);
 }
 
 /* The last message of the transfer (the RRs not sent yet), with the OPT of the first message when none went out, signed and sent.  0, or -1: a failure. */

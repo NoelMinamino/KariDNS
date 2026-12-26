@@ -2216,7 +2216,8 @@ The default format is the master file format of RFC 1035 §5 as BIND reads it.
 - **Case of names**: owner names and the domain names inside RDATA are answered and transferred with the letters as
   written (RFC 4343 §4.1), for every type, from a zone file and from a database alike. The only exception is name
   compression (types NS, CNAME, PTR, MX, SOA, MINFO and the owner): a name that is compressed against an earlier name of the
-  same message that differs only in case shows the case of the earlier one, as RFC 4343 §4.1 allows. The lower-case form
+  same message that differs only in case shows the case of the earlier one, as RFC 4343 §4.1 allows. A zone transfer (AXFR, IXFR) is
+  different: every name in it has the letters of the zone (RFC 5936 §3.4). The lower-case form
   of RFC 4034 §6.2 is used only where DNSSEC needs the canonical form (ZONEMD digests, UPDATE and IXFR comparisons,
   `karicheck`).
 - **Classes**: `IN` (the default when the class is omitted), `CH`, `HS` and `CLASSnn` are kept with the record. The

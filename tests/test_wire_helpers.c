@@ -339,6 +339,32 @@ static void test_rrsig_ext_class_text_roundtrip(void) {
     zone_arena_destroy(&arena);
 }
 
+/* keep_case (zone transfers, RFC 5936 §3.4): a pointer goes only to the same letters; without it "a" is "A" (an answer) */
+static void test_compress_keep_case(void) {
+    printf("[TEST] compress_name: keep_case points only to a name with the same letters...\n");
+    static const uint8_t lower[] = "\3www\7example\4test", upper[] = "\3WWW\7example\4test", mid[] = "\3www\7Example\4test", other[] = "\3ftp\7Example\4test";
+    uint8_t pkt[256];
+    compress_ctx_t ctx;
+    for (int keep = 0; keep < 2; keep++) {
+        memset(pkt, 0, sizeof(pkt));
+        compress_ctx_init(&ctx);
+        ctx.keep_case = keep;
+        compress_ctx_init_packet(&ctx);
+        CHECK(ctx.keep_case == (keep == 1));
+        uint16_t off = 12;
+        CHECK(compress_name(pkt, &off, lower, &ctx, sizeof(pkt)) == 0 && off == 12 + 18);
+        CHECK(compress_name(pkt, &off, lower, &ctx, sizeof(pkt)) == 0 && off == 32 && pkt[30] == 0xC0 && pkt[31] == 12);
+        CHECK(compress_name(pkt, &off, upper, &ctx, sizeof(pkt)) == 0);
+        if (!keep) { CHECK(off == 34 && pkt[33] == 12); continue; }
+        CHECK(off == 38 && memcmp(pkt + 32, "\3WWW\xC0\x10", 6) == 0);                                /* WWW + example.test */
+        CHECK(compress_name(pkt, &off, mid, &ctx, sizeof(pkt)) == 0);
+        CHECK(off == 52 && memcmp(pkt + 38, "\3www\7Example\xC0\x18", 14) == 0);                       /* + test */
+        CHECK(compress_name(pkt, &off, other, &ctx, sizeof(pkt)) == 0);
+        CHECK(off == 58 && memcmp(pkt + 52, "\3ftp\xC0\x2A", 6) == 0);                                 /* + Example.test, through its own pointer */
+        CHECK(compress_name(pkt, &off, upper, &ctx, sizeof(pkt)) == 0 && off == 60 && pkt[59] == 32);   /* a name that ends in a pointer */
+    }
+}
+
 /* buf_len bounds what register_wire_name_for_compression() reads: a name whose root octet (or a label) lies outside it is not registered */
 static void test_name_register_bounded(void) {
     printf("[TEST] register_wire_name_for_compression: a name that does not end inside buf_len is not registered...\n");
@@ -973,11 +999,12 @@ static void test_many_questions(void) {
 
 /* RFC 1035 4.1.4: a pointer goes to a prior occurrence of the name.  What a rolled back part of an answer left in the compression table can point to
  * octets that the next name has overwritten in part */
-static void test_compress_after_rollback(void) {
-    printf("[TEST] compress_name: an entry of a part that was taken back...\n");
+static void test_compress_after_rollback(bool keep_case) {
+    printf("[TEST] compress_name: an entry of a part that was taken back%s...\n", keep_case ? " (keep_case)" : "");
     static compress_ctx_t ctx;
     compress_ctx_init(&ctx);
     compress_ctx_init_packet(&ctx);
+    ctx.keep_case = keep_case;
     uint8_t pkt[128] = { 0 };
     char txt[DNS_NAME_TEXT_SIZE];
     size_t next;
@@ -4367,7 +4394,8 @@ int main(void) {
     test_error_qd_echo();
     test_many_questions();
     test_one_question_fast_path();
-    test_compress_after_rollback();
+    test_compress_after_rollback(false);
+    test_compress_after_rollback(true);
     test_error_response_no_opt();
     test_name_compression();
     test_cookie_and_edns_wire_parsing();
@@ -4543,6 +4571,7 @@ int main(void) {
     test_name_canonical_order();
     test_name_register_stops_at_pointer();
     test_name_register_bounded();
+    test_compress_keep_case();
     test_rrsig_ext_class_text_roundtrip();
     test_name_zone_parser_normalizes();
     test_name_tinydns_normalizes();
