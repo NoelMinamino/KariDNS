@@ -1207,6 +1207,125 @@ const acl_entry_t *zone_image_ecs_trusted(const zone_image_t *img, int *count) {
 
 int zone_image_zattr_load(const zone_image_t *img, zone_arena_t *a) { return thaw_zattr(img, a); }
 
+/* ---- the tag definitions that decide something for a zone (zone_image_tag_ranges()) ---- */
+
+static int tag_name_cmp(const void *a, const void *b) { return strcasecmp(*(const char *const *)a, *(const char *const *)b); }
+
+/* one range as an interval of addresses; the masked address and the prefix length say which one contains which */
+typedef struct {
+    uint8_t v6, bits, lo[16];
+    uint32_t idx;      /* its place in the order of the definitions, from 1 */
+    bool used;         /* some record has its tag */
+} tag_iv_t;
+
+static int tag_iv_cmp(const void *pa, const void *pb) {
+    const tag_iv_t *a = pa, *b = pb;
+    if (a->v6 != b->v6) return a->v6 < b->v6 ? -1 : 1;
+    const int c = memcmp(a->lo, b->lo, 16);
+    if (c != 0) return c;
+    if (a->bits != b->bits) return a->bits < b->bits ? -1 : 1;      /* (the one that contains the other first) */
+    return a->idx < b->idx ? -1 : 1;
+}
+
+static bool tag_iv_contains(const tag_iv_t *a, const tag_iv_t *b) {
+    if (a->v6 != b->v6 || a->bits > b->bits) return false;
+    const unsigned full = a->bits / 8u, rest = a->bits % 8u;
+    return memcmp(a->lo, b->lo, full) == 0 && (rest == 0 || ((a->lo[full] ^ b->lo[full]) >> (8 - rest)) == 0);
+}
+
+/* Two prefixes are apart, or one contains the other.  Sorted, the ranges are walked as a tree: each knows the highest place of a used range among those
+ * that contain it (on the stack) and those that it contains (handed up when they leave the stack), and is kept when that place is behind its own. */
+static void tag_iv_keep(const tag_iv_t *v, size_t n, uint32_t used_any, bool *keep) {
+    struct { size_t first, end; uint32_t own, above, below; } st[130];      /* (one entry for each prefix length at most: 0 to 128) */
+    int depth = 0;
+    for (size_t i = 0; i <= n;) {
+        while (depth > 0 && (i == n || !tag_iv_contains(&v[st[depth - 1].first], &v[i]))) {
+            depth--;
+            const uint32_t in = st[depth].own > st[depth].below ? st[depth].own : st[depth].below;      /* of the range itself and what it contains */
+            uint32_t top = in > st[depth].above ? in : st[depth].above;
+            if (used_any > top) top = used_any;
+            for (size_t k = st[depth].first; k < st[depth].end; k++)
+                if (top > v[k].idx) keep[v[k].idx - 1] = true;
+            if (depth > 0 && in > st[depth - 1].below) st[depth - 1].below = in;
+        }
+        if (i == n) break;
+        size_t e = i;
+        uint32_t own = 0;
+        for (; e < n && v[e].v6 == v[i].v6 && v[e].bits == v[i].bits && memcmp(v[e].lo, v[i].lo, 16) == 0; e++)
+            if (v[e].used && v[e].idx > own) own = v[e].idx;
+        st[depth].first = i;
+        st[depth].end = e;
+        st[depth].own = own;
+        st[depth].below = 0;
+        st[depth].above = depth == 0 ? 0 : st[depth - 1].own > st[depth - 1].above ? st[depth - 1].own : st[depth - 1].above;
+        depth++;
+        i = e;
+    }
+}
+
+int zone_image_tag_ranges(const zone_image_t *img, int kind, const ecs_tag_def_t *defs, int ndefs, zone_tag_range_t **out, size_t *n) {
+    *out = NULL;
+    *n = 0;
+    if (!(img->flags & ZONE_IMAGE_F_VIEW)) return 0;
+    const zone_image_ext_t *ext = zone_image_exts(img);
+    size_t ntags = 0, m = 0, niv = 0;
+    for (uint32_t i = 0; i < img->n_ext; i++) ntags += (kind == ZONE_IMAGE_TAGS_ECS ? ext[i].ecs_tag_off : ext[i].loc_tag_off) != 0;
+    if (ntags == 0) return 0;
+    for (int i = 0; defs && i < ndefs; i++) m += (size_t)(defs[i].cidr_count > 0 ? defs[i].cidr_count : 0);
+    if (m == 0) return 1;
+    int rc = -1;
+    const char **tags = malloc(ntags * sizeof(*tags));
+    tag_iv_t *v = malloc(m * sizeof(*v));
+    bool *keep = calloc(m, sizeof(*keep));
+    zone_tag_range_t *r = malloc(m * sizeof(*r));
+    if (!tags || !v || !keep || !r) goto out;
+    ntags = 0;
+    for (uint32_t i = 0; i < img->n_ext; i++) {
+        const uint32_t off = kind == ZONE_IMAGE_TAGS_ECS ? ext[i].ecs_tag_off : ext[i].loc_tag_off;
+        if (off) tags[ntags++] = zone_image_str(img, off);
+    }
+    qsort(tags, ntags, sizeof(*tags), tag_name_cmp);
+    size_t at = 0;
+    uint32_t used_any = 0, used_last = 0;      /* the highest places of a used `any` and of any used range */
+    for (int i = 0; i < ndefs; i++) {
+        const char *tag = defs[i].tag;
+        const bool used = tag && bsearch(&tag, tags, ntags, sizeof(*tags), tag_name_cmp) != NULL;
+        for (int j = 0; j < defs[i].cidr_count; j++, at++) {
+            const cidr_entry_t *c = &defs[i].cidrs[j].parsed;
+            r[at] = (zone_tag_range_t){ &defs[i], &defs[i].cidrs[j] };
+            if (!c->valid) continue;      /* (matches nobody) */
+            keep[at] = used;
+            if (used) used_last = (uint32_t)at + 1;
+            if (c->is_any) {
+                if (used) used_any = (uint32_t)at + 1;
+                continue;
+            }
+            tag_iv_t *iv = &v[niv++];
+            memset(iv, 0, sizeof(*iv));
+            iv->v6 = c->family == AF_INET6;
+            iv->bits = c->prefix;
+            for (size_t k = 0; k < (iv->v6 ? 16u : 4u); k++) iv->lo[k] = c->addr[k] & c->mask[k];
+            iv->idx = (uint32_t)at + 1;
+            iv->used = used;
+        }
+    }
+    qsort(v, niv, sizeof(*v), tag_iv_cmp);
+    tag_iv_keep(v, niv, used_any, keep);
+    for (size_t i = 0; i < m; i++) {
+        const cidr_entry_t *c = &r[i].cidr->parsed;
+        if (c->valid && c->is_any && used_last > i + 1) keep[i] = true;      /* `any` contains every range */
+        if (keep[i]) r[(*n)++] = r[i];
+    }
+    rc = 1;
+out:
+    free(tags);
+    free(v);
+    free(keep);
+    if (rc == 1 && *n > 0) *out = r;
+    else free(r);
+    return rc;
+}
+
 /* Does the RR have anything that hides it from some client (tinydns location or time stamp, a tag)? An ext[] entry that
  * only keeps the owner spelling does not. */
 static bool ext_restricts(const zone_image_ext_t *e) {

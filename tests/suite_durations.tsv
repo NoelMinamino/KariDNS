@@ -285,6 +285,7 @@ tests/run_ds_delegation_test.sh	1
 tests/run_dst_port_test.sh	11
 tests/run_dynamic_update_test.sh	2
 tests/run_edns_expire_test.sh	25
+tests/run_ext_axfr_tag_answers_test.sh	80
 tests/run_ext_axfr_v3_test.sh	12
 tests/run_extended_axfr_test.sh	10
 tests/run_formerr_bind_compat_test.sh	3

@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-25" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-26" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -9298,11 +9298,36 @@ without a configured ceiling is sent as \fBnone\fR (the secondary must never get
 a wider list than the primary applies). A text longer than 32,768 octets is not
 sent (logged). The same record is sent in an IXFR (right after the opening SOA)
 and in an AXFR, and a secondary that serves the zone to others sends the
-settings in force on it. The tag definitions of the configuration
-(\fBlocation\-tags\fR / \fBecs\-tags\fR of the zone, else \fBoptions\fR) that
-the records of the zone use are sent as tag definitions (65403 / 65404) when the
-zone data defines no tags of its own; the secondary then resolves tags as the
-primary does and needs no \fBlocation\-tags\fR of its own for the zone.
+settings in force on it.
+.PP
+\fBThe tag definitions of the primary.\fR When the zone data defines no tags of
+its own, the primary sends the definitions of its configuration
+(\fBlocation\-tags\fR / \fBecs\-tags\fR of the zone, else \fBoptions\fR) as tag
+definitions (65403 / 65404): those of the tags that the records of the zone use,
+and of the definitions before them the ranges that take a client away from them
+(the first definition that covers a client decides). The secondary then shows
+every client the records that the primary shows it and needs no
+\fBlocation\-tags\fR of its own for the zone. The SCOPE of its answers to
+queries with a client subnet can be shorter than the primary's, since it does
+not know the ranges that make no difference to the zone; every client inside the
+scope it returns gets the same answer. Four things to know:
+.IP \(bu 2
+A definition that is changed without a new serial does not reach the
+secondaries: raise the serial of the zone, or run \fBkarictl retransfer
+<zone>\fR at the secondary.
+.IP \(bu 2
+An IXFR carries no definitions. The first change after a start of the primary,
+after a change of the definitions that count for the zone, or with a tag that
+brings new ones, is therefore sent as the whole zone; the changes after it go by
+IXFR again.
+.IP \(bu 2
+A record with a tag that the primary's configuration does not define is shown to
+nobody, at the secondary either, as long as the primary has definitions of that
+kind (\fBlocation\-tags\fR or \fBecs\-tags\fR). When it has none at all, the
+secondary uses its own, if it has any.
+.IP \(bu 2
+A secondary takes at most 4,096 definitions and 65,536 ranges with a zone; a
+transfer with more fails (logged).
 .PP
 \fBOn the secondary.\fR The text is parsed with the restricted parser
 (\fBfile\fR, \fBtype\fR, \fBinclude\fR, unknown statements are errors; a text

@@ -478,6 +478,7 @@ typedef struct {
   uint8_t depth_p1;
   _Atomic uint32_t units; /* what the diffs of the ring hold, in IXFR_HISTORY_UNIT bytes (each rounded down); changed with the lock held, read without (ixfr_history_bytes()) */
 } ixfr_history_t;
+#define IXFR_TAGS_UNKNOWN 1u
 #define IXFR_HISTORY_UNIT 16u
 
 static inline int ixfr_history_depth(const ixfr_history_t *h) {
@@ -624,6 +625,7 @@ struct zone_x_s {
   _Atomic uint64_t prev_bytes;                  /* 0 = no prev */
   _Atomic(time_t) prev_deadline;                /* when the control thread's tick drops prev */
   _Atomic uint32_t prev_serial, rb_serial, rb_from;
+  uint32_t ixfr_tags;                           /* (ixfr_history.lock) the tag definitions of the configuration that count for the zone, as a number (ixfr_tags_now()): 0 = none do, IXFR_TAGS_UNKNOWN = a secondary may have others.  See ixfr_tags_seen() */
 };
 struct zone_db_entry_s {
   /* The apex, FQDN with the trailing dot.  0.7 (B2): not an array of 256 octets in every entry (a database zone's name is about 20): create_new_zone_entry()

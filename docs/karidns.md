@@ -1806,9 +1806,22 @@ The ACLs of a *database* zone are cut at the primary's `acl-ceiling` before they
 entirely inside the ceiling and a key that the ceiling does not name are left out, and a database zone's ACL without a configured
 ceiling is sent as `none` (the secondary must never get a wider list than the primary applies). A text longer than 32,768 octets is
 not sent (logged). The same record is sent in an IXFR (right after the opening SOA) and in an AXFR, and a secondary that serves
-the zone to others sends the settings in force on it. The tag definitions of the configuration (`location-tags` / `ecs-tags` of the
-zone, else `options`) that the records of the zone use are sent as tag definitions (65403 / 65404) when the zone data defines no
-tags of its own; the secondary then resolves tags as the primary does and needs no `location-tags` of its own for the zone.
+the zone to others sends the settings in force on it.
+
+**The tag definitions of the primary.** When the zone data defines no tags of its own, the primary sends the definitions of its
+configuration (`location-tags` / `ecs-tags` of the zone, else `options`) as tag definitions (65403 / 65404): those of the tags that the
+records of the zone use, and of the definitions before them the ranges that take a client away from them (the first definition that
+covers a client decides). The secondary then shows every client the records that the primary shows it and needs no `location-tags` of its
+own for the zone. The SCOPE of its answers to queries with a client subnet can be shorter than the primary's, since it does not know
+the ranges that make no difference to the zone; every client inside the scope it returns gets the same answer. Four things to know:
+
+- A definition that is changed without a new serial does not reach the secondaries: raise the serial of the zone, or run
+  `karictl retransfer <zone>` at the secondary.
+- An IXFR carries no definitions. The first change after a start of the primary, after a change of the definitions that count for the
+  zone, or with a tag that brings new ones, is therefore sent as the whole zone; the changes after it go by IXFR again.
+- A record with a tag that the primary's configuration does not define is shown to nobody, at the secondary either, as long as the
+  primary has definitions of that kind (`location-tags` or `ecs-tags`). When it has none at all, the secondary uses its own, if it has any.
+- A secondary takes at most 4,096 definitions and 65,536 ranges with a zone; a transfer with more fails (logged).
 
 **On the secondary.** The text is parsed with the restricted parser (`file`, `type`, `include`, unknown statements are errors; a
 text that does not parse is dropped with a warning), and merged with the zone as the secondary has it:

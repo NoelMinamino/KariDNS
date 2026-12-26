@@ -103,6 +103,8 @@ Differences from 0.7.2.
   A name without an address ends `dag` with status 1 and `couldn't get address for ...`, as `dig`, and no query is sent; a line of a `-f` file is passed over (0.7.x: status 9, and the other queries were asked). In a list (`@a,b`) the other servers are asked, as before.
 - The flags of a query log line are those of BIND 9.20: `T` over TCP, `C`, `S`, `V`, `-` without RD and the EDNS version are new, and `K` is a cookie (0.7.x: `K` for every EDNS query without DO, nothing without EDNS). The response log has lost the same wrong `K`.
 - The query log is written in batches to a file with `size` too (0.7.x: one system call for each line); the files are the same.
+- A KariDNS secondary of a zone whose tags are defined in the primary's `karidns.conf` (`location-tags`, `ecs-tags`) gives every client the records that the primary gives it (0.7.x: not all definitions that count were sent); update the primaries.
+  After a start of the primary or a change of these definitions the next change of such a zone goes to the secondaries as the whole zone, not as an IXFR.
 
 ## 0.7.2
 
