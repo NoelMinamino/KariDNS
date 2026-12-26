@@ -1018,6 +1018,19 @@ static void test_compress_after_rollback(bool keep_case) {
     uint16_t p2 = off;
     CHECK(compress_name(pkt, &off, (const uint8_t *)"\1a\1a\1t", &ctx, sizeof(pkt)) == 0 && off == p2 + 2);
     CHECK(pkt[p2] == 0xC0 && pkt[p2 + 1] == DNS_HEADER_SIZE && end1 < p2);
+    /* a pointer whose second octet is behind the write position is no part of the answer either: t. at 12, b.t. at 15 (a pointer to 12), taken back to 18, between the two octets of the pointer */
+    for (int root = 0; root < 2; root++) {                  /* (the pointer stands for t., or for the root) */
+        const uint8_t *const name = (const uint8_t *)(root ? "\1b" : "\1b\1t");
+        compress_ctx_init_packet(&ctx);
+        off = DNS_HEADER_SIZE;
+        CHECK(compress_name(pkt, &off, (const uint8_t *)"\1t", &ctx, sizeof(pkt)) == 0 && off == 15);
+        CHECK(compress_name(pkt, &off, name, &ctx, sizeof(pkt)) == 0);
+        pkt[17] = 0xC0;
+        pkt[18] = root ? 14 : 12;
+        off = 18;
+        CHECK(compress_name(pkt, &off, name, &ctx, sizeof(pkt)) == 0);
+        CHECK(expand_wire_name_to_buffer(pkt, off, 18, &next, txt, sizeof(txt)) > 0 && strcmp(txt, root ? "b." : "b.t.") == 0);
+    }
 }
 
 static void test_error_response_no_opt(void) {

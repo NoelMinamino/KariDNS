@@ -78,6 +78,7 @@ static inline bool suffix_equals(const uint8_t *packet_buf, uint16_t offset, uin
         if (p >= stop) return false;
         // パケット側が圧縮ポインタの場合はジャンプ
         if ((*p & 0xC0) == 0xC0) {
+            if (stop - p < 2) return false;      /* (the second octet is not part of the answer) */
             uint16_t next_offset = ((*p & 0x3F) << 8) | *(p + 1);
             // 無限ループや未来へのジャンプを防止 (オフセットが真に減少すること)
             if (next_offset >= offset) return false;
@@ -103,7 +104,7 @@ static inline bool suffix_equals(const uint8_t *packet_buf, uint16_t offset, uin
     }
 
     // name 側が終端(0)に達した場合、パケット側も最終的に 0 に到達しなければならない
-    while (p < stop && (*p & 0xC0) == 0xC0) {
+    while (stop - p >= 2 && (*p & 0xC0) == 0xC0) {
         uint16_t next_offset = ((*p & 0x3F) << 8) | *(p + 1);
         if (next_offset >= offset) return false;
         offset = next_offset;
@@ -118,6 +119,7 @@ static inline bool suffix_same(const uint8_t *packet_buf, uint16_t offset, uint1
     const uint8_t *p = packet_buf + offset, *const stop = packet_buf + end;
     while (p < stop) {
         if ((*p & 0xC0) == 0xC0) {
+            if (stop - p < 2) return false;
             const uint16_t next = (uint16_t)((*p & 0x3F) << 8 | p[1]);
             if (next >= offset) return false;
             offset = next;
