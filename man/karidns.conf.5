@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-25" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-26" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -371,9 +371,9 @@ not writable by others).
 .br
 \fIDescription:\fR BIND 9.20 syntax: requests from an address the list matches
 (first match decides; a non-negated match drops) are dropped without any
-response, over UDP and TCP (a TCP connection is closed at once). It is read for
-every request, so a reload adds, changes or removes it without a restart. See
-"Listening addresses".
+response, over UDP and TCP (a TCP connection is closed at once, one that is open
+at its next request). It is read for every request, so a reload adds, changes or
+removes it without a restart. See "Listening addresses".
 .TP 8
 \fBuser "<name>";\fR
 \fIDefault:\fR none
@@ -944,7 +944,7 @@ negative number or one with other characters is a configuration error).
 \fIDefault:\fR none
 .br
 \fIDescription:\fR Resolvers whose ECS option is trusted. Can be overridden per
-zone.
+zone (\fB{ }\fR there: nobody is).
 .TP 8
 \fBecs\-tags { tag "<name>" { <cidr>; ... }; ... };\fR
 \fIDefault:\fR none
@@ -1183,12 +1183,13 @@ authoritative: the TXT has TTL 0; the SOA is \fB<zone> hostmaster.<zone> 0 28800
 the apex are NODATA. \fBauthors.bind\fR is not served; any other question in
 class CH (a name that is not one of these zones, whatever the IN zones hold) is
 REFUSED with AA=0 and EDE 20, as BIND answers a CH question for which it has no
-zone. \fBallow\-query\fR of \fBoptions\fR (and of the view the client matches)
-applies; a CH zone of the same name in the configuration is served
-instead. \fBThe defaults follow BIND: \fBversion.bind\fB answers with the
-KariDNS version and \fBhostname.bind\fB with the host name.\fR Write \fBversion
-none; hostname none;\fR to say nothing. The host name is read when the
-configuration is read (the Backend never asks for it).
+zone. \fBallow\-query\fR and \fBallow\-query\-on\fR of \fBoptions\fR apply, and
+not those of the view that the client matches, as in BIND; a CH zone of the same
+name in the configuration is served instead. \fBThe defaults follow BIND:
+\fBversion.bind\fB answers with the KariDNS version and \fBhostname.bind\fB with
+the host name.\fR Write \fBversion none; hostname none;\fR to say nothing. The
+host name is read when the configuration is read (the Backend never asks for
+it).
 .PP
 \fB\fBminimal\-responses\fB.\fR As in BIND, an NS question is always answered
 with its glue, whatever the setting.
@@ -1513,13 +1514,14 @@ start-up interface snapshot, so a reload does not notice new addresses either.
 \fBblackhole { <list>; };\fR (ARM "blackhole", default \fBnone\fR): a request
 from an address for which the first matching element of the list is not negated
 is dropped before it is read, logged or looked up in the response cache; a TCP
-connection from such an address is accepted and closed at once. UDP packets from
-it that are NOTIFY answers are dropped too. As the ARM warns, \fB!address;\fR
-alone only exempts \fBaddress\fR and drops nothing (nothing else matches);
-\fBblackhole { !192.0.2.1; any; };\fR drops everyone except 192.0.2.1. Only
-requests received are affected: this server does not apply the list to the
-NOTIFY messages and SOA queries it sends or the transfers it starts. A \fBkey\fR
-element is an error.
+connection from such an address is accepted and closed at once, and one that was
+open before the list had the address is closed at its next request without an
+answer, over TLS too, as BIND does. UDP packets from it that are NOTIFY answers
+are dropped too. As the ARM warns, \fB!address;\fR alone only exempts
+\fBaddress\fR and drops nothing (nothing else matches); \fBblackhole {
+!192.0.2.1; any; };\fR drops everyone except 192.0.2.1. Only requests received
+are affected: this server does not apply the list to the NOTIFY messages and SOA
+queries it sends or the transfers it starts. A \fBkey\fR element is an error.
 .SS DNS over TLS: tls { ... } and listen-on ... tls
 Since 0.8 the server answers over TLS (DoT, RFC 7858):
 .PP
@@ -3760,7 +3762,8 @@ Clients that use this view: an address match list (addresses, prefixes,
 \fBany\fR, \fBnone\fR, \fBlocalhost\fR, \fBlocalnets\fR, acl names, nested
 lists, \fB!\fR) that may also name TSIG keys with \fBkey <name>\fR; see
 \fBChoosing a view by TSIG key\fR below. A view without \fBmatch\-clients\fR
-matches every client.
+matches every client; an empty list, \fB{ }\fR or an \fBacl\fR without an
+element, matches nobody.
 .TP 8
 \fBmatch\-destinations { <acl>; ... };\fR
 Addresses of this server that use this view: an address match list as in
@@ -8403,14 +8406,15 @@ and TCP alike, to zones of every type (\fBmaster\fR, \fBslave\fR, \fBforward\fR,
 answer. The cached answers do not depend on the client; because the check comes
 first, an answer cached for a client that may ask is never given to one that may
 not (tested with the cache warm). A CNAME that leads into another zone of the
-view is followed only if the client may ask \fIthat\fR zone as well; otherwise
-the answer ends with the CNAME that has been collected (NOERROR) and is not
-cached, and glue taken from another zone is left out for such a client. A
-request signed with a key is checked with that key (\fBkey\fR elements); a
-request whose TSIG fails is answered NOTAUTH before this check, as before. Zone
-transfers (AXFR/IXFR over TCP) are governed by \fBallow\-transfer\fR only and
-NOTIFY by the primaries and \fBallow\-notify\fR; \fBallow\-query\fR does not
-apply to them. \fBUPDATE\fR (RFC 2136) to a primary zone is checked against
+view is followed only if the client may ask \fIthat\fR zone as well (and its ECS
+option counts there only if that zone trusts the resolver); otherwise the answer
+ends with the CNAME that has been collected (NOERROR) and is not cached, and
+glue taken from another zone is left out for such a client. A request signed
+with a key is checked with that key (\fBkey\fR elements); a request whose TSIG
+fails is answered NOTAUTH before this check, as before. Zone transfers
+(AXFR/IXFR over TCP) are governed by \fBallow\-transfer\fR only and NOTIFY by
+the primaries and \fBallow\-notify\fR; \fBallow\-query\fR does not apply to
+them. \fBUPDATE\fR (RFC 2136) to a primary zone is checked against
 \fBallow\-query\fR (and \fBallow\-query\-on\fR) first, as BIND does
 (\fBlib/ns/update.c\fR, \fBcheckqueryacl()\fR): a client that may not query the
 zone may not update it either, whatever \fBallow\-update\fR or

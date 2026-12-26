@@ -1,4 +1,4 @@
-.TH KARIDNS 8 "2026-12-25" "KariDNS" "KariDNS Manual"
+.TH KARIDNS 8 "2026-12-26" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns \- Authoritative DNS Server Daemon for FreeBSD
@@ -2015,6 +2015,13 @@ have different TTLs, as it does from tinydns (\fB+www:192.0.2.1:300\fR and
 unrestricted and a restricted RR of one name and type with different TTLs). A
 zone without such RRs is unchanged. The rule is the same for zone files,
 database zones and zones received from a primary.
+.IP \(bu 2
+\fBWhat a client does not see is not there for it on any way.\fR An ALIAS that
+it does not see is not expanded, an NS record that it does not see brings no
+glue, an RRSIG record that it does not see does not come with the RRset, and a
+name that has only hidden names below it does not exist (NXDOMAIN, or the answer
+of a wildcard). One limit: when the first 1000 records below a name are all
+hidden, the search ends there and the answer is NOERROR without data.
 .IP \(bu 2
 \fBCache.\fR A zone with restricted RRs is never served from the response cache,
 so the answer cannot be shared between clients.
