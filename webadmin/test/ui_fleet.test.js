@@ -18,7 +18,11 @@ import { ORIGIN, memLog } from './helpers.js';
 const PK = Buffer.alloc(2592, 7).toString('base64');
 const FP = crypto.createHash('sha384').update(Buffer.alloc(2592, 7)).digest('hex').slice(0, 32);
 const PORT = { ns1: 8001, ns2: 8002, odd: 8003 };
-const until = async (fn, what = 'it') => { for (let i = 0; i < 600; i++) { if (await fn()) return; await new Promise((r) => { setTimeout(r, 5); }); } assert.fail(`${what} did not happen`); };
+// 20 s of real time at most; state(): what a failure says about it
+const until = async (fn, what = 'it', state = () => '') => {
+  for (const end = Date.now() + 20000; Date.now() < end;) { if (await fn()) return; await new Promise((r) => { setTimeout(r, 5); }); }
+  assert.fail(`${what} did not happen${state()}`);
+};
 
 // IndexedDB as much as fleet.js uses: open with an upgrade, one store, get / put / delete in transactions.  Those go one after the other; each lives as long as requests come
 // from the callbacks of the ones before, then it commits.  fail: the next open fails ('always': every one); full: a write is given up when its transaction would commit
@@ -90,7 +94,10 @@ async function browser(svc, { idb = fakeIdb(), jar = {}, languages = ['en'], hoo
     root, idb, jar, clock, document, input, text: () => root.textContent,
     button: (re) => byText(root, 'button', re),
     form: (label) => findAll(root, (e) => e.tagName === 'FORM' && e.getAttribute('aria-label') === label)[0],
-    has: (re) => until(() => re.test(root.textContent), re),
+    has: (re) => until(() => re.test(root.textContent), re, () => ui.state()),
+    // the live view has an answer and waits with the next question.  (A session that ends before the answer has the sign-in form at once: no timer comes)
+    asked: () => until(() => clock.pending() > 0, 'the timer', () => ui.state()),
+    state: () => `: ${clock.pending()} timers, ${input('operator') ? 'the sign-in form' : 'no sign-in form'}, the page says "${root.textContent.slice(0, 300)}"`,
     async signIn(password = svc.operator.password, operator = svc.operator) {
       input('operator').value = operator.sealed;
       input('password').value = password;
@@ -245,7 +252,7 @@ test('the cookie was replaced in another tab by the same person: the live view a
     assert.deepEqual(asked, ['/fleet/status', '/auth/me', '/fleet/status'], 'the token was renewed and the question repeated');
     assert.equal(one.input('operator'), undefined);
     assert.ok(!/refused as unsafe/.test(one.text()));
-    for (let i = 0; i < 4; i++) { await until(() => one.clock.pending() > 0, 'the timer'); await one.clock.advance(15000); }
+    for (let i = 0; i < 4; i++) { await one.asked(); await one.clock.advance(15000); }
     await until(() => asked.at(-1) === '/fleet/stream' && svc.app.fleet.streams.size === 2, 'the stream again');
     // replaced once more, and now the person acts
     await three.signIn();
@@ -281,10 +288,10 @@ test('another person signed in in another tab: the screen of the first goes, not
     await one.has(/Name ns1/);
     fillEntry(one, 'BAD');
     await one.has(/The request was not valid/);
+    await one.asked();
     await two.signIn(bob.password, bob);
     await two.has(/Name ns1/);
     // the live view finds it
-    await until(() => one.clock.pending() > 0, 'the timer');
     await one.clock.advance(15000);
     await one.has(/Your session has ended/);
     assert.ok(one.input('operator'));
@@ -305,8 +312,8 @@ test('another person signed in in another tab: the screen of the first goes, not
       late = {};
       fillEntry(one, 'ns9');
       await until(() => late.give, 'the request');
+      await one.asked();
       svc.app.sessions.map.clear();
-      await until(() => one.clock.pending() > 0, 'the timer');
       await one.clock.advance(15000);
       await one.has(/Your session has ended/);
       const shown = views;
@@ -419,7 +426,7 @@ test('what the servers did not say is never "in sync"; a cut row says how many m
     fillEntry(ui, 'ns1');
     await ui.has(/no difference in the 4 zones seen. That is not everything: 1 servers were not compared/);
     assert.match(ui.text(), /gave no list of zones that can be read/);
-    const next = async (d, re) => { doc = d; await until(() => ui.clock.pending() > 0, 'the timer'); await ui.clock.advance(15000); await ui.has(re); };
+    const next = async (d, re) => { doc = d; await ui.asked(); await ui.clock.advance(15000); await ui.has(re); };
     await next(show({ complete: false }), /That is not everything: 0 servers/);
     await next(() => problem(503, 'fleet-unavailable'), /karidns-ctrl is not installed/);
     await next(show({}, { zones: 4 }), /2 servers compared: their 4 zones agree/);
