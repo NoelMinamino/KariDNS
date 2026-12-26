@@ -94,6 +94,10 @@ static int append_str(token_ctx_t *ctx, char ***arr, int *cnt, char *val) {
     return 0;
 }
 
+/* An address match list that has been written and has no element matches nobody, as in BIND (lib/dns/acl.c dns_acl_match(): no match).  In the flat lists a count of 0 says that there is no statement (all
+ * clients for match-clients, the list of options for the others), so an empty one is kept as `none` */
+static int empty_list_is_none(token_ctx_t *ctx, char ***list, int *count) { return *count > 0 ? 0 : append_str(ctx, list, count, strdup("none")); }
+
 #define LEX_TOKEN_MAX 4096   /* the longest token (bytes); a longer one is a syntax error, not truncated */
 enum { LEXERR_NONE = 0, LEXERR_COMMENT, LEXERR_STRING, LEXERR_TOKEN };
 
@@ -987,6 +991,7 @@ static int acl_expand_field(token_ctx_t *ctx, const server_config_t *cfg, const 
   char **out = NULL;
   int out_count = 0;
   int rc = acl_expand_into(ctx, cfg, where, use, *list, *count, false, flat_only, 0, &out, &out_count, keys, keys_count);
+  if (rc == 0 && !(keys_count && *keys_count > 0)) rc = empty_list_is_none(ctx, &out, &out_count);      /* (named acls that are empty) */
   for (int i = 0; i < *count; i++) free((*list)[i]);
   free(*list);
   *list = out;
@@ -1030,6 +1035,7 @@ static int aml_resolve(token_ctx_t *ctx, server_config_t *cfg, aml_t *l, const c
   }
   l->has_addr = l->has_key = l->has_neg_key = l->has_any = l->has_neg_any = l->has_neg_elem = l->flat_inexact = l->flat_narrower = false;
   l->depth = 1;
+  if (l->count == 0) l->has_addr = true;       /* (`{ }` is `{ none; }`) */
   for (int i = 0; i < l->count; i++) {
     aml_elem_t *e = &l->elems[i];
     if (e->kind == AML_E_NAME) {
@@ -3043,7 +3049,8 @@ static int parse_zone_acl_stmt(token_ctx_t *ctx, zone_config_t *zone, zone_ext_t
   }
   bool inexact = false;
   if (aml_flatten(ctx, l, false, transfer ? ACL_KEY_AS_TSIG_FIELD : ACL_KEY_AS_LIST_ENTRY, list, count,
-                  transfer ? &x->tsig_keys : NULL, transfer ? &x->tsig_keys_count : NULL, &inexact, NULL, 0, true) != 0) {
+                  transfer ? &x->tsig_keys : NULL, transfer ? &x->tsig_keys_count : NULL, &inexact, NULL, 0, true) != 0 ||
+      (!(transfer && x->tsig_keys_count > 0) && empty_list_is_none(ctx, list, count) != 0)) {
     aml_unref(l);
     return -1;
   }
@@ -6383,7 +6390,8 @@ static int parse_zone_body(token_ctx_t *ctx, zone_config_t *zone, zone_config_t 
       }
     } else if (strcmp(key, "ecs-trusted-resolvers") == 0) {
       if (parse_string_list(ctx, &x->ecs_trusted_resolvers,
-                            &x->ecs_trusted_resolvers_count) != 0) {
+                            &x->ecs_trusted_resolvers_count) != 0 ||
+          empty_list_is_none(ctx, &x->ecs_trusted_resolvers, &x->ecs_trusted_resolvers_count) != 0) {
         free(key);
         free_zone_config(zone);
         return -1;
@@ -10194,6 +10202,10 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
               free(view->match_clients_parsed);
               view->match_clients_parsed = NULL;
             } else {
+              if (empty_list_is_none(ctx, &view->match_clients, &view->match_clients_count) != 0) {
+                free_partial_view(view);
+                return -1;
+              }
               free(view->match_clients_parsed);
               view->match_clients_parsed = acl_list_parse(view->match_clients, view->match_clients_count);
             }
