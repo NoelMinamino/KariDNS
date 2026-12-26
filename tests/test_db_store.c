@@ -10909,6 +10909,8 @@ static int kw_ask_worker(wk_t *k, const char *zone, int64_t sid, uint32_t serial
 /* ---- zones that the store does not take, and memory-limit: the cache manager and the room on demand make the room (no dbreg_test_evict()) ---- */
 static const char *g_kr_pre;                                             /* every request for a zone whose name begins so is answered at once, with this serial */
 static uint32_t g_kr_serial;
+static bool g_kr_rest;                                                   /* ... and one for any other zone is answered "busy", as by a loader that is behind.  With memory-limit one body of the
+                                                                          * background is on its way at a time (fill_room()): a request that nobody answers holds the others back for 30 s */
 static int kr_pump(int ms) {
     int n = 0;
     dbreg_sold_reap();                                                   /* (the control thread's tick in the server: what was replaced or taken out is given back) */
@@ -10918,6 +10920,14 @@ static int kr_pump(int ms) {
         if (!g_kr[i].done && strncmp(g_kr[i].name, g_kr_pre, strlen(g_kr_pre)) == 0) {
             kc_send_pri(&g_kr[i], g_kr[i].sid, g_kr_serial);
             n++;
+        }
+    for (int i = 0; i < g_nkr && g_kr_rest; i++)
+        if (!g_kr[i].done) {
+            kdb_enc_begin(&g_ke, KDB_T_ZONE_FAILED);
+            kdb_enc_u16(&g_ke, 1, 0); kdb_enc_name(&g_ke, 2, g_kr[i].name); kdb_enc_i64(&g_ke, 3, g_kr[i].sid); kdb_enc_str(&g_ke, 4, KDB_FETCH_BUSY_REASON); kdb_enc_u64(&g_ke, 5, g_kr[i].id);
+            kdb_enc_end(&g_ke);
+            ch_send(g_kf[0], &g_ke);
+            g_kr[i].done = true;
         }
     int k = 0;                                                           /* (the answered ones leave the list: it has a fixed size) */
     for (int i = 0; i < g_nkr; i++)
@@ -10967,7 +10977,11 @@ static void kr_cases(void) {
     static wk_t wk;
     if (kc_case("store-room", "more new zones than memory-limit holds, and the store takes none of them (no room, a disk that fails): every query is answered, the zones leave memory by themselves and are counted once")) {
         const uint64_t size = kr_zone_size("rsize.test.");
+        g_kr_rest = true;
         for (int v = 0; v < 2; v++) {
+            const int64_t other = ++g_ksid;                              /* (a zone that this case has no answer for is asked for first) */
+            kc_pri(v ? "rx1.test." : "rx0.test.", other, 1);
+            CHECK(kc_want(v ? "rx1.test." : "rx0.test.", 10000) != NULL);
             const char *const what = v ? "EIO" : "ENOSPC", *const fmt = v ? "rmb%03d.test." : "rma%03d.test.";
             dbreg_residency_t d0, d1;
             dbreg_cache_stats_t c0, c1;
@@ -11050,9 +11064,11 @@ static void kr_cases(void) {
             }
             snapshot_apply_db_delta();
             dbreg_residency(&d1);
+            kc_change(v ? "rx1.test." : "rx0.test.", other, KDB_CH_DELETE, 0, 0, false);
             CHECK_MSG(d1.total == d0.total, "%s: the zones are deleted, the directory has %zu zones, before %zu", what, (size_t)d1.total, (size_t)d0.total);
         }
     }
+    g_kr_rest = false;
     if (kc_case("store-norec", "the store takes not even the record of new zones: they are zones of the heap directory, and leave memory by themselves too")) {
         const uint64_t size = kr_zone_size("nsize.test.");
         const uint64_t r0 = resident_bytes(), limit = r0 + 12 * size;

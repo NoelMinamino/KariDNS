@@ -892,11 +892,15 @@ expect "a zone that is not in the database is refused" 1 import --signer nosuch.
 same "...nothing changed (serial 13)" "$(serial sig.test)" 13
 # another writer holds the database: "busy" is its own exit status (4), nothing is written
 mksigned "$T/sg15.zone" 14 20300301000000
-# (the tool waits 5 s for a lock before it gives up: the other writer holds it for 12 s, long enough for two attempts)
-printf 'BEGIN IMMEDIATE;\n.system sleep 12\nCOMMIT;\n' > "$T/hold.sql"
+# (the tool waits 5 s for a lock before it gives up: the other writer holds it until both attempts are over, however slow the host is; 300 s at the most)
+cat > "$T/hold.sh" <<'EOF'
+: > "$1.on"; i=0; while [ -e "$1" ] && [ $i -lt 3000 ]; do sleep 0.1; i=$((i + 1)); done
+EOF
+: > "$T/hold"; rm -f "$T/hold.on"
+printf 'BEGIN IMMEDIATE;\n.system sh "%s" "%s"\nCOMMIT;\n' "$T/hold.sh" "$T/hold" > "$T/hold.sql"
 sqlite3 "$DB" < "$T/hold.sql" > /dev/null 2>&1 &
 HOLD=$!
-sleep 1
+i=0; while [ ! -e "$T/hold.on" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
 CHG1=$(chg)
 expect "import --signer while another writer holds the database: busy, exit status 4 (not 1)" 4 import --signer --json sig.test "$T/sg15.zone"
 jvalid "...the document"
@@ -904,6 +908,7 @@ jhas "...with db.import.busy" db.import.busy
 jget "...signer.busy is true" "signer.busy" true
 jget "...nothing was committed" "signer.committed" false
 expect "...and a normal import that is busy is still exit status 1" 1 import --serial keep sig.test "$T/sg.zone"
+rm -f "$T/hold"
 wait $HOLD 2>/dev/null
 same "...nothing was written (serial 13, the change log as it was)" "$(serial sig.test)|$(chg)" "13|$CHG1"
 expect "the signer's import goes through again once the database is free" 0 import --signer sig.test "$T/sg15.zone"

@@ -119,6 +119,7 @@ typedef struct {
   view_snapshot_t *view;
   server_config_t *cfg;
   const char *client_ip;
+  const zone_glue_t *glue;      /* of the zone version the query was routed to: the targets whose siblings are watched (glue_target_watched()) */
 } glue_sibling_ctx_t;
 int process_dns_query_cap_routed(const uint8_t *req, size_t req_len, uint8_t *res,
                                  size_t max_res_len, size_t res_cap, const char *qname, uint16_t qtype,
@@ -251,10 +252,11 @@ program_plugin_t *find_program_plugin(const char *view_name, const char *domain)
 #define DENIAL_ATTACHED_MAX 40
 
 #ifdef KARIDNS_UNIT_TEST
+uint64_t rcache_tag(const char *qname_lc, uint16_t qtype, uint16_t qclass, uint64_t gen, uint64_t cfg_gen);
 int rcache_lookup(uint64_t tag, uint64_t gen, uint16_t qtype, uint8_t *dst, size_t room,
-                  uint16_t *an, uint16_t *ns, uint16_t *ar, bool *wildcard);
+                  uint16_t *an, uint16_t *ns, uint16_t *ar, unsigned *marks);
 void rcache_store(uint64_t tag, uint64_t gen, uint16_t qtype, const uint8_t *body, size_t len,
-                  uint16_t an, uint16_t ns, uint16_t ar, bool wildcard);
+                  uint16_t an, uint16_t ns, uint16_t ar, unsigned marks);
 void restore_checkpoint(const resolve_checkpoint_t *cp, uint16_t *offset,
                         uint16_t *ancount, uint16_t *nscount, uint16_t *arcount);
 bool image_rr_currently_valid(const zone_image_t *img, uint32_t rr, time_t now,
