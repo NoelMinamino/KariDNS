@@ -9170,7 +9170,7 @@ static void m7_zone(zone_arena_t *a, int n, int names) {
     assert(a->image != NULL);
 }
 
-/* what the deletion did before the index: the first record that is equal, the last one takes its place */
+/* a deletion by comparison with every record: the first record that is equal, the last one takes its place (called again until none is left) */
 static bool m7_old_delete(zone_arena_t *a, const dns_record_t *rec) {
     for (size_t k = 0; k < a->count; k++) {
         if (compare_records(&a->records[k], rec, true)) {
@@ -9184,7 +9184,7 @@ static bool m7_old_delete(zone_arena_t *a, const dns_record_t *rec) {
 static void test_m7_ixfr_delete_same_result(void) {
     printf("[TEST] AXFR/IXFR: M7 the deletions of an IXFR by index give the records and the order of the comparison with every record...\n");
     static const char apex[] = "example.com.";
-    int dels = 0, miss = 0;
+    int dels = 0, miss = 0, copies = 0;
     srandom(20261214);
     for (int round = 0; round < 300; round++) {
         const bool big = round % 3 == 2;                                  /* (names with so many records that the deletion does not look through them, IXFR_FEW) */
@@ -9236,6 +9236,7 @@ static void test_m7_ixfr_delete_same_result(void) {
                         assert(ref.count < ref.records_cap);
                         ref.records[ref.count++] = r;
                     } else if (m7_old_delete(&ref, &r)) {
+                        while (m7_old_delete(&ref, &r)) copies++;
                         dels++;
                     } else {
                         if (missed++ == 0) snprintf(first, sizeof(first), "%s", want);
@@ -9267,8 +9268,66 @@ static void test_m7_ixfr_delete_same_result(void) {
         zone_arena_destroy(&ref);
         zone_arena_destroy(&active);
     }
-    assert(dels > 1000 && miss > 1000);
-    printf("  -> M7 same result passed (%d deletions, %d of records that are not there).\n", dels, miss);
+    assert(dels > 1000 && miss > 1000 && copies > 100);
+    printf("  -> M7 same result passed (%d deletions, %d more copies of the records, %d of records that are not there).\n", dels, copies, miss);
+}
+
+/* A zone that 0.7 took by transfer can hold an RR twice, and an upgraded primary, which holds it once, deletes it once: no copy may stay (it was answered for ever,
+ * under the serial of the primary), also when the RR comes again with another TTL, among few and many records of its name, and when the RR is the SOA. */
+static void test_ixfr_delete_repeated(void) {
+    printf("[TEST] AXFR/IXFR: one deletion takes every copy of a record that the zone holds twice (RFC 2181 section 5)...\n");
+    for (int k = 0; k < 8; k++) {
+        const bool ttl = k & 1, soa = k & 2;
+        const int n = k & 4 ? 60 : 3;                                       /* (IXFR_FEW: beyond it the records are found by a hash) */
+        zone_arena_t active, standby;
+        memset(&active, 0, sizeof(active));
+        zone_arena_init(&active);
+        parse_error_t err = {0};
+        parse_context_t ctx = { .base_dir = ".", .default_origin = "example.com.", .is_standalone_mode = true, .err_out = &err };
+        char text[4096];
+        size_t l = (size_t)snprintf(text, sizeof(text), "$ORIGIN example.com.\n$TTL 60\n@ IN SOA ns1 admin 100 7200 3600 1209600 300\n%sh0 TXT \"1\"\nh0 TXT \"2\"\n",
+                                    soa ? "@ IN SOA ns1 admix 100 7200 3600 1209600 300\n" : "");
+        for (int i = 0; i < n; i++) l += (size_t)snprintf(text + l, sizeof(text) - l, "h0 TXT \"x%d\"\n", i);
+        char *buf = arena_strdup(&active, text);
+        assert(parse_zone_fast(buf, strlen(buf), &active, &ctx) >= 0 && build_zone_index(&active, true) == 0);
+        active.image = zone_image_freeze(&active, "example.com.");
+        assert(active.image != NULL);
+        /* the image as 0.7 made it: "2" becomes another "1", and the second SOA another one of the first */
+        int patched = 0;
+        for (uint32_t rr = 0; rr < active.image->n_rrs; rr++) {
+            uint8_t *rd = (uint8_t *)(uintptr_t)zone_image_rr_rdata(active.image, rr);
+            if (zone_image_rr_type(active.image, rr) == 16 && rd[0] == 1 && rd[1] == '2') { rd[1] = '1'; patched++; }
+            for (uint32_t o = 0; zone_image_rr_type(active.image, rr) == 6 && o + 5 <= zone_image_rr_rdlen(active.image, rr); o++)
+                if (memcmp(rd + o, "admix", 5) == 0) { rd[o + 4] = 'n'; patched++; }
+        }
+        assert(patched == (soa ? 2 : 1));
+        zone_arena_init(&standby);
+        axfr_session_t s;
+        memset(&s, 0, sizeof(s));
+        s.is_ixfr = true;
+        s.client_serial = 100;
+        static m7_msg_t m;
+        m7_begin(&m);
+        m7_soa(&m, 101);
+        m7_soa(&m, 100);
+        m.off = m7_txt_wire(m.p, sizeof(m.p), m.off, "h0.example.com.", 1, 60);
+        m7_count(&m);
+        m7_soa(&m, 101);
+        if (ttl) { m.off = m7_txt_wire(m.p, sizeof(m.p), m.off, "h0.example.com.", 1, 3600); m7_count(&m); }
+        m7_soa(&m, 101);
+        assert(parse_xfr_packet(m.p, m.off, &standby, &active.ver, &s, "example.com.") == 0);
+        assert(s.is_finished && s.ixfr_missing == 0);
+        int ones = 0, soas = 0;
+        for (size_t i = 0; i < standby.count; i++) {
+            const dns_record_t *r = &standby.records[i];
+            if (r->type_code == 6) { soas++; assert(strcmp(r->rdata[2], "101") == 0); }
+            if (r->type_code == 16 && strcmp(r->rdata[0], "1") == 0) { ones++; assert(r->ttl_value == 3600); }
+        }
+        assert(soas == 1 && ones == (ttl ? 1 : 0) && standby.count == (size_t)(1 + n + (ttl ? 1 : 0)));
+        zone_arena_destroy(&standby);
+        zone_arena_destroy(&active);
+    }
+    printf("  -> one deletion, every copy passed.\n");
 }
 
 static void test_m7_ixfr_missing_record(void) {
@@ -10697,6 +10756,7 @@ int main(void) {
     test_b8t2_same_visibility_ttl();
     test_sr_i1_ixfr_sequence_chain();
     test_m7_ixfr_delete_same_result();
+    test_ixfr_delete_repeated();
     test_m7_ixfr_missing_record();
     test_m7_ixfr_delete_cost();
     test_ixfr_diff_same_result();

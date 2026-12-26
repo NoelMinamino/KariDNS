@@ -364,6 +364,7 @@ tests/run_rdata_canonical_test.sh	0
 tests/run_rdata_name_case_test.sh	2
 tests/run_release_roundtrip_test.sh	17
 tests/run_reload_long_reader_test.sh	125
+tests/run_repeated_rr_test.sh	4
 tests/run_reply_admission_test.sh	44
 tests/run_response_cache_test.sh	0
 tests/run_response_header_test.sh	8
