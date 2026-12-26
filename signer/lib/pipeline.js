@@ -461,6 +461,9 @@ async function reloadZone(ctx, zone, dir) {
   try {
     const rr = await ctx.run(ctx.tools.karictl, reloadArgv(s, zone), { cwd: dir, timeoutMs: 60000 });
     if (rr.code === 0) return null;
+    // the server gives up the answer, not the reload: the loader has the request already (a slow or busy disk is enough)
+    if (/^ERROR timeout:/m.test(`${rr.stderr ?? ''}\n${rr.stdout ?? ''}`))
+      return `karictl reload ${zone}: the server did not answer within its db-reload-timeout; it goes on with the reload and serves the old version until that is done`;
     return `karictl reload ${zone} failed (the server serves the old version until it is reloaded): ${clip(rr.spawnError ?? (rr.stderr || rr.stdout || `exit status ${rr.code}`), 300)}`;
   } catch (e) {
     return `the reload request for ${zone} failed (the server serves the old version until it is reloaded): ${clip(e.message, 300)}`;

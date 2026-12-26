@@ -142,7 +142,7 @@ function setup(conf = SQLITE_CONF, over = {}) {
       case 'karicheck':
         return code ? res(code, 'zone.dnssec.thing: error', '') : res(0, 'ok\n');
       case 'karictl':
-        return code ? res(code, '', 'ERROR command not allowed') : res(0, 'OK zone example.test\n');
+        return code ? res(code, '', state.karictlErr ?? 'ERROR command not allowed') : res(0, 'OK zone example.test\n');
       default:
         throw new Error(`unexpected tool ${file}`);
     }
@@ -677,6 +677,17 @@ test('karictl failing is a warning: the zone is signed', async () => {
     assert.equal(out.status, 'signed', out.error);
     assert.equal(out.warnings.length, 1);
     assert.match(out.warnings[0], /karictl reload example\.test failed .*not allowed/);
+  } finally { s.done(); }
+});
+
+test('the server gives up the answer to karictl: the warning does not say that the reload failed', async () => {
+  const s = setup(SQLITE_CONF, { keys: [row(KSK, 257)], exit: { ...EXIT0, karictl: 3 }, karictlErr: "ERROR timeout: the database loader did not answer within db-reload-timeout; the reload may still be applied (see 'karictl dbstatus')\n" });
+  try {
+    const out = await signZone(s.ctx, JOB);
+    assert.equal(out.status, 'signed', out.error);
+    assert.equal(out.warnings.length, 1);
+    assert.match(out.warnings[0], /karictl reload example\.test: the server did not answer within its db-reload-timeout; it goes on with the reload/);
+    assert.doesNotMatch(out.warnings[0], /failed/);
   } finally { s.done(); }
 });
 
