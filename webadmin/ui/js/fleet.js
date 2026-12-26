@@ -73,6 +73,7 @@ export async function readEvents(body, onEvent) {
 
 const TRIES = 3;
 const POLLS = 4;                                   // so many questions, then a stream is tried again
+const ROUND = 45;                                  // seconds: the service ends a round of questions after 40, so a stream that says nothing for this and the interval is dead
 const changed = () => new ApiProblem({ status: 0, code: 'list-changed' });
 const notSaved = () => { throw new ApiProblem({ status: 0, code: 'not-saved' }); };
 
@@ -155,18 +156,28 @@ export function createFleet({ api, store, timers, interval = 15 }) {
         if (!signal.aborted) timer = timers.setTimeout(polls % POLLS ? poll : live, interval * 1000);
       };
       const live = async () => {
+        // (a stream can stay open and silent for ever: a proxy keeps the answer back, or the other side is gone without a word.  It is given up then, and the question asked)
+        const mine = new AbortController();
+        const leave = () => mine.abort();
+        signal.addEventListener('abort', leave, { once: true });
+        const heard = () => { timers.clearTimeout(timer); timer = timers.setTimeout(leave, (interval + ROUND) * 1000); };
         try {
-          const res = await api.open('/fleet/stream', { sealed, interval }, signal);
+          heard();
+          const res = await api.open('/fleet/stream', { sealed, interval }, mine.signal);
           if (res.status === 401) { finish(); return; }
           if (res.ok && res.body) {
             await readEvents(res.body, (name, data) => {
               if (signal.aborted) return;
+              heard();
               if (name === 'status') on.status(data);
               else if (name === 'problem') on.problem(new ApiProblem({ status: 0, ...data }));
               // (`end`: the session this stream was opened with is over.  Another tab may have made a new one: the question below tells)
             });
           }
-        } catch { /* no stream: asked again below */ }
+        } catch { /* no stream: asked again below */ } finally {
+          timers.clearTimeout(timer);
+          signal.removeEventListener('abort', leave);
+        }
         if (!signal.aborted) await poll();
       };
       live();

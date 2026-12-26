@@ -96,8 +96,8 @@ async function browser(svc, { idb = fakeIdb(), jar = {}, languages = ['en'], hoo
     form: (label) => findAll(root, (e) => e.tagName === 'FORM' && e.getAttribute('aria-label') === label)[0],
     has: (re) => until(() => re.test(root.textContent), re, () => ui.state()),
     // the live view has an answer and waits with the next question.  (A session that ends before the answer has the sign-in form at once: no timer comes)
-    asked: () => until(() => clock.pending() > 0, 'the timer', () => ui.state()),
-    state: () => `: ${clock.pending()} timers, ${input('operator') ? 'the sign-in form' : 'no sign-in form'}, the page says "${root.textContent.slice(0, 300)}"`,
+    asked: () => until(() => clock.pending(15000) > 0, 'the timer', () => ui.state()),
+    state: () => `: ${clock.pending(15000)} timers, ${input('operator') ? 'the sign-in form' : 'no sign-in form'}, the page says "${root.textContent.slice(0, 300)}"`,
     async signIn(password = svc.operator.password, operator = svc.operator) {
       input('operator').value = operator.sealed;
       input('password').value = password;
@@ -248,7 +248,7 @@ test('the cookie was replaced in another tab by the same person: the live view a
     // the session of the first sign-in ends (its idle time: nothing uses it any more), and the stream with it
     asked.length = 0;
     svc.app.sessions.end([...svc.app.sessions.map.keys()][0]);
-    await until(() => one.clock.pending() > 0, 'the answer to the question after the stream');
+    await one.asked();
     assert.deepEqual(asked, ['/fleet/status', '/auth/me', '/fleet/status'], 'the token was renewed and the question repeated');
     assert.equal(one.input('operator'), undefined);
     assert.ok(!/refused as unsafe/.test(one.text()));
@@ -496,6 +496,61 @@ test('two tabs: a change is made on the list as it is now, and nothing another t
   assert.equal(a.has(), false);
 });
 
+test('watch: a stream that stays open and says nothing (a proxy that keeps the answer back, a host that is gone without a word) is given up after a minute, one that speaks is not', async () => {
+  const clock = makeClock();
+  const told = [];
+  let opened = 0;
+  let given = 0;                                                       // the streams that were given up
+  let first = null;                                                    // the stream that is open, when the answer has begun
+  let begin = false;
+  const event = (n) => new TextEncoder().encode(`event: status\ndata: {"n":${n}}\n\n`);
+  const api = createApi({
+    fetch: async (url, { signal }) => {
+      if (url.endsWith('/import')) return reply(200, { sealed: 'kfs1.y', servers: [] });
+      if (!url.endsWith('/stream')) return reply(200, { n: 'asked' });
+      opened += 1;
+      const lost = new Promise((_, no) => { signal.addEventListener('abort', () => { given += 1; no(signal.reason); }); });
+      if (!begin) return lost;
+      return { ok: true, status: 200, body: new ReadableStream({ start(c) { first = c; lost.catch((e) => c.error(e)); } }) };
+    },
+  });
+  const fleet = createFleet({ api, store: { get: async () => 'kfs1.x', swap: async () => true }, timers: clock.timers });
+  await fleet.open();
+  const on = { status: (d) => told.push(d.n), problem: (e) => told.push(e.code), end: () => told.push('end') };
+  const wait = (n) => until(() => told.length >= n, `event ${n}`, () => `: ${told}`);
+  // no answer at all
+  let stop = fleet.watch(on);
+  await clock.advance(59000);
+  assert.deepEqual([told, opened, given], [[], 1, 0]);
+  await clock.advance(1000);
+  await wait(1);
+  assert.deepEqual([told, given], [['asked'], 1]);
+  await until(() => clock.pending(15000) === 1, 'the next question');
+  stop();
+  assert.equal(clock.pending(), 0);
+  // an answer that begins, speaks for two minutes (every event is a new minute) and then says nothing any more
+  begin = true;
+  told.length = 0;
+  stop = fleet.watch(on);
+  await until(() => first, 'the stream');
+  for (const n of [1, 2, 3]) { first.enqueue(event(n)); await wait(n); await clock.advance(55000); }
+  assert.deepEqual([told, opened, given], [[1, 2, 3], 2, 1]);
+  await clock.advance(5000);
+  await wait(4);
+  assert.deepEqual([told, given], [[1, 2, 3, 'asked'], 2]);
+  await until(() => clock.pending(15000) === 1, 'the next question');
+  stop();
+  // stopped while it is open: the request ends with it, and nothing waits
+  told.length = 0;
+  first = null;
+  stop = fleet.watch(on);
+  await until(() => first, 'the stream');
+  stop();
+  await until(() => given === 3, 'the end of the request');
+  await new Promise((r) => { setTimeout(r, 20); });
+  assert.deepEqual([told, clock.pending()], [[], 0]);
+});
+
 test('watch: without a stream the state is asked again every interval; a problem is told; a 401 ends it; stop() is quiet', async () => {
   const clock = makeClock();
   const store = { get: async () => 'kfs1.x', swap: async () => true };
@@ -514,7 +569,7 @@ test('watch: without a stream the state is asked again every interval; a problem
   next = (url) => { if (url.endsWith('/stream')) throw new TypeError('a proxy'); n += 1; return n === 2 ? problem(503, 'fleet-unavailable') : n === 4 ? problem(401, 'unauthenticated') : reply(200, { n }); };
   (await make()).watch(on);
   await wait(1);
-  for (const k of [2, 3, 4]) { await until(() => clock.pending() === 1, 'the timer'); await clock.advance(15000); await wait(k); }
+  for (const k of [2, 3, 4]) { await until(() => clock.pending(15000) === 1, 'the timer'); await clock.advance(15000); await wait(k); }
   assert.deepEqual(told, [1, 'fleet-unavailable', 3, 'end']);
   assert.equal(clock.pending(), 0);
 
@@ -528,10 +583,11 @@ test('watch: without a stream the state is asked again every interval; a problem
     return streams === 1 ? problem(503, 'busy') : { ok: true, status: 200, body: new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('event: status\ndata: {"n":"live"}\n\n')); } }) };
   };
   const end = (await make()).watch(on);
-  for (const k of [1, 2, 3, 4]) { await wait(k); await until(() => clock.pending() === 1, 'the timer'); await clock.advance(15000); }
+  for (const k of [1, 2, 3, 4]) { await wait(k); await until(() => clock.pending(15000) === 1, 'the timer'); await clock.advance(15000); }
   await wait(5);
-  assert.deepEqual([told, streams, clock.pending()], [[1, 2, 3, 4, 'live'], 2, 0]);
+  assert.deepEqual([told, streams, clock.pending(15000)], [[1, 2, 3, 4, 'live'], 2, 0]);
   end();
+  assert.equal(clock.pending(), 0);
 
   // the stream: events in pieces, a problem, the end of the session; and a 401 at once
   told.length = 0;
