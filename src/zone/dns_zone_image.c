@@ -133,19 +133,6 @@ static int rec_owner_wire(const dns_record_t *rec, const uint8_t **wire, uint8_t
     return (int)w;
 }
 
-static uint16_t rec_class(const dns_record_t *rec) {
-    uint16_t class_val = rec->class_val;
-    if (class_val == 0) {
-        class_val = 1;
-        if (rec->class_str) {
-            if (strcasecmp(rec->class_str, "CH") == 0) class_val = 3;
-            else if (strcasecmp(rec->class_str, "NONE") == 0) class_val = 254;
-            else if (strcasecmp(rec->class_str, "ANY") == 0) class_val = 255;
-        }
-    }
-    return class_val;
-}
-
 /* the TTL serialize_dns_record() writes for rec with no override */
 static uint32_t rec_ttl(const dns_record_t *rec) {
     uint32_t ttl = rec->ttl_value;
@@ -155,6 +142,66 @@ static uint32_t rec_ttl(const dns_record_t *rec) {
 }
 
 static size_t round8(size_t v) { return (v + 7) & ~(size_t)7; }
+
+/* RFC 2181 section 5: an RRset holds one RR once.  The first of the equal ones (type, class, canonical RDATA of RFC 4034 section 6.2, and the
+ * clients that see it) is the one the image keeps, and it keeps its spelling. */
+#define IMG_TWIN_FEW 16      /* an owner with more RRs than this gets a hash table: no N^2 for a large RRset */
+typedef struct {
+    const zone_arena_t *a;
+    const zone_image_rr_t *rrs;
+    const uint32_t *rr_rec;
+    uint8_t *low[2];         /* two RDATA in canonical form */
+    uint32_t *tab;           /* of one owner: index + 1 into rrs[], 0 = empty; NULL for an owner with few RRs */
+    size_t mask;
+} twin_t;
+
+/* room for the n RRs of the next owner */
+static bool twin_begin(twin_t *t, uint32_t n) {
+    free(t->tab);
+    t->tab = NULL;
+    if (n <= IMG_TWIN_FEW) return true;
+    size_t size = 64;
+    while (size < (size_t)n * 2) size <<= 1;
+    t->mask = size - 1;
+    return (t->tab = calloc(size, sizeof(*t->tab))) != NULL;
+}
+
+static const uint8_t *twin_canon(uint8_t *out, uint16_t type, const uint8_t *rd, size_t len) {
+    if (len) memcpy(out, rd, len);
+    dns_canonical_downcase_rdata(type, out, len);
+    return out;
+}
+
+static bool twin_same(const twin_t *t, const zone_image_rr_t *x, const uint8_t *xrd, const dns_record_t *xr, const zone_image_rr_t *y, const uint8_t *yrd, const dns_record_t *yr) {
+    if (x->type != y->type || x->rdata_len != y->rdata_len || x->class_val != y->class_val) return false;
+    const size_t len = x->rdata_len;
+    size_t i = 0;
+    while (i < len && xrd[i] == yrd[i]) i++;
+    if (i < len && ((xrd[i] ^ yrd[i]) != 0x20 || memcmp(twin_canon(t->low[0], x->type, xrd, len), twin_canon(t->low[1], y->type, yrd, len), len) != 0)) return false;
+    return dns_record_same_visibility(xr, yr);
+}
+
+/* The RR of rrs[from .. to) that rr (its RDATA is rd, its record r) repeats, ZONE_IMAGE_NONE when it is new: it is then rrs[to]. */
+static uint32_t twin_find(twin_t *t, const uint8_t *strings, uint32_t from, uint32_t to, const zone_image_rr_t *rr, const uint8_t *rd, const dns_record_t *r) {
+    if (!t->tab) {
+        for (uint32_t k = from; k < to; k++)
+            if (twin_same(t, &t->rrs[k], strings + t->rrs[k].rdata_off, &t->a->records[t->rr_rec[k]], rr, rd, r)) return k;
+        return ZONE_IMAGE_NONE;
+    }
+    const uint64_t w[2] = { (uint64_t)rr->type << 32 | (uint64_t)(uint8_t)r->tinydns_loc[0] << 16 | (uint64_t)(uint8_t)r->tinydns_loc[1] << 8 | (r->tinydns_ttl_countdown ? 1 : 0),
+                            (uint64_t)r->tinydns_ttd };
+    uint64_t h = zone_build_hash_data(w, sizeof(w), 0);
+    if (r->ecs_subnet_tag) h = zone_build_hash(r->ecs_subnet_tag, h ^ 1);
+    if (r->bind_location_tag) h = zone_build_hash(r->bind_location_tag, h ^ 2);
+    h = zone_build_hash_data(twin_canon(t->low[0], rr->type, rd, rr->rdata_len), rr->rdata_len, h);
+    size_t s = h & t->mask;
+    for (; t->tab[s]; s = (s + 1) & t->mask) {
+        const uint32_t k = t->tab[s] - 1;
+        if (twin_same(t, &t->rrs[k], strings + t->rrs[k].rdata_off, &t->a->records[t->rr_rec[k]], rr, rd, r)) return k;
+    }
+    t->tab[s] = to + 1;
+    return ZONE_IMAGE_NONE;
+}
 
 /* zone level tables (tinydns locations, $LOCATION-TAG / $ECS-SUBNET-TAG definitions, ECS trusted resolvers) */
 /* a string: length (0xFFFFFFFF = NULL), the octets and a NUL (so the reader can hand out a C string) */
@@ -278,7 +325,7 @@ zone_image_t *zone_image_freeze(const zone_arena_t *a, const char *apex) {
 
     zone_image_t *img = NULL;
     tmp_index_t ix = { 0 };
-    uint32_t *rec_rr = NULL;     /* record index -> image RR index (ZONE_IMAGE_NONE: tombstone) */
+    uint32_t *rec_rr = NULL;     /* record index -> image RR index (ZONE_IMAGE_NONE: tombstone; an RR that repeats another: the index of that one) */
     uint32_t *rr_rec = NULL;     /* image RR index -> record index */
     zone_image_name_t *names = NULL;
     zone_image_rr_t *rrs = NULL;
@@ -289,8 +336,9 @@ zone_image_t *zone_image_freeze(const zone_arena_t *a, const char *apex) {
     zone_image_n3chain_t *n3chains = NULL;
     uint8_t *cap = NULL;
     uint8_t *seen = NULL;
+    twin_t twins = { 0 };
     sbuf_t sb = { 0 }, za = { 0 };
-    uint32_t n_names = 0, n_rrs = 0;
+    uint32_t n_names = 0, n_rrs = 0, n_nsec = 0;
     uint32_t n_glue = 0, n_n3ch = 0, n_n3e = 0;
     bool ok = false;
     bool has_wild = false;
@@ -308,7 +356,7 @@ zone_image_t *zone_image_freeze(const zone_arena_t *a, const char *apex) {
     ix.names = malloc((n ? n : 1) * sizeof(tmp_name_t));
     uint32_t *rec_name = malloc((n ? n : 1) * sizeof(uint32_t));
     rec_rr = malloc((n ? n : 1) * sizeof(uint32_t));
-    cap = malloc(65535);
+    cap = malloc(3 * (size_t)65535);     /* (the RR that is written, and what twin_t compares) */
     if (!ix.tab || !ix.names || !rec_name || !rec_rr || !cap) IMG_FAIL();
 
     /* 1. owners: one name id per owner (case-insensitive, with or without the root dot), first appearance order */
@@ -365,24 +413,6 @@ zone_image_t *zone_image_freeze(const zone_arena_t *a, const char *apex) {
         rec_rr[i] = idx;
         rr_rec[idx] = (uint32_t)i;
     }
-    /* file (builder) order of the RRs: perm[seq] = RR index. Kept only when it differs from the image order (an
-     * owner whose RRs are not contiguous in the file); AXFR out and thaw walk it so they keep Phase A's order */
-    {
-        bool identity = true;
-        uint32_t seq = 0;
-        for (size_t i = 0; i < n; i++) {
-            if (rec_rr[i] == ZONE_IMAGE_NONE) continue;
-            if (rec_rr[i] != seq) identity = false;
-            seq++;
-        }
-        if (!identity) {
-            perm = malloc((n_rrs ? n_rrs : 1) * sizeof(uint32_t));
-            if (!perm) IMG_FAIL();
-            seq = 0;
-            for (size_t i = 0; i < n; i++)
-                if (rec_rr[i] != ZONE_IMAGE_NONE) perm[seq++] = rec_rr[i];
-        }
-    }
 
     /* 3. owner strings (first record of each name) */
     for (uint32_t id = 0; id < n_names; id++) {
@@ -397,14 +427,23 @@ zone_image_t *zone_image_freeze(const zone_arena_t *a, const char *apex) {
     /* the apex, for the name flags */
     uint32_t apex_id = apex ? tmp_find(&ix, apex, zone_build_hash(apex, 0)) : ZONE_IMAGE_NONE;
 
-    /* 4. RRs */
+    /* 4. RRs: k is the place of step 2, `kept` the one in the image, where an RR that repeats another of its RRset has none */
+    uint32_t kept = 0;
+    twins = (twin_t){ .a = a, .rrs = rrs, .rr_rec = rr_rec, .low = { cap + 65535, cap + 2 * (size_t)65535 } };
     for (uint32_t k = 0; k < n_rrs; k++) {
-        const dns_record_t *r = &a->records[rr_rec[k]];
-        zone_image_rr_t *rr = &rrs[k];
-        uint32_t id = rec_name[rr_rec[k]];
+        const uint32_t rec = rr_rec[k];
+        const dns_record_t *r = &a->records[rec];
+        zone_image_rr_t *rr = &rrs[kept];
+        uint32_t id = rec_name[rec];
+        const uint32_t n_owner = ix.names[id].count;
+        if (k == names[id].first_rr) {       /* (the first RR of an owner) */
+            names[id].first_rr = kept;
+            names[id].rr_count_flags = 0;
+            if (!twin_begin(&twins, n_owner)) IMG_FAIL();
+        }
         rr->name_id = id;
         rr->type = r->type_code;
-        rr->class_val = rec_class(r);
+        rr->class_val = dns_record_class(r);
         rr->ttl = rec_ttl(r);
         bool raw = r->generic_data != NULL || r->class_val == DNS_CLASS_KARIDNS_EXT;
         if (raw) rr->flags |= ZONE_IMAGE_RR_RAW;
@@ -422,7 +461,17 @@ zone_image_t *zone_image_freeze(const zone_arena_t *a, const char *apex) {
         if (11 + rdlen != len || rdlen > IMG_MAX_RDLEN) IMG_FAIL();
         uint8_t *rd = cap + 11;
         rr->rdata_len = (uint16_t)rdlen;
+        const uint32_t twin = n_owner > 1 ? twin_find(&twins, sb.p, names[id].first_rr, kept, rr, rd, r) : ZONE_IMAGE_NONE;
+        if (twin != ZONE_IMAGE_NONE) {
+            rec_rr[rec] = twin;
+            memset(rr, 0, sizeof(*rr));
+            continue;
+        }
+        rec_rr[rec] = kept;
+        rr_rec[kept++] = rec;
+        names[id].rr_count_flags++;
         rr->rdata_off = rdlen ? sb_add(&sb, rd, rdlen) : 0;
+        if (sb.oom) IMG_FAIL();              /* (twin_find() reads what was added) */
 
         /* extras */
         const uint8_t *rw;
@@ -465,6 +514,28 @@ zone_image_t *zone_image_freeze(const zone_arena_t *a, const char *apex) {
         }
     }
     if (sb.oom || sb.len > 0xFFFFF000u) IMG_FAIL();
+    const bool dropped = kept != n_rrs;
+    n_rrs = kept;
+#define REC_IS_TWIN(i) (dropped && rr_rec[rec_rr[i]] != (uint32_t)(i))
+
+    /* file (builder) order of the RRs: perm[seq] = RR index. Kept only when it differs from the image order (an
+     * owner whose RRs are not contiguous in the file); AXFR out and thaw walk it so they keep Phase A's order */
+    {
+        bool identity = true;
+        uint32_t seq = 0;
+        for (size_t i = 0; i < n; i++) {
+            if (rec_rr[i] == ZONE_IMAGE_NONE || REC_IS_TWIN(i)) continue;
+            if (rec_rr[i] != seq) identity = false;
+            seq++;
+        }
+        if (!identity) {
+            perm = malloc((n_rrs ? n_rrs : 1) * sizeof(uint32_t));
+            if (!perm) IMG_FAIL();
+            seq = 0;
+            for (size_t i = 0; i < n; i++)
+                if (rec_rr[i] != ZONE_IMAGE_NONE && !REC_IS_TWIN(i)) perm[seq++] = rec_rr[i];
+        }
+    }
 
     /* 5. name flags */
     for (uint32_t k = 0; k < n_rrs; k++) {
@@ -527,7 +598,7 @@ zone_image_t *zone_image_freeze(const zone_arena_t *a, const char *apex) {
         for (size_t i = 0; i < a->nsec_count; i++) {
             size_t ri;
             if (!rec_in_arena(a, a->nsec_records[i], &ri) || rec_rr[ri] == ZONE_IMAGE_NONE) IMG_FAIL();
-            nsec[i] = rec_rr[ri];
+            if (!REC_IS_TWIN(ri)) nsec[n_nsec++] = rec_rr[ri];       /* (the RR it repeats is in the index too) */
         }
     }
 
@@ -550,7 +621,6 @@ zone_image_t *zone_image_freeze(const zone_arena_t *a, const char *apex) {
             const uint8_t *salt = rd0 + 5;
             size_t sl = rd0[4];
             n3chains[c].first = n_n3e;
-            n3chains[c].count = (uint32_t)ch->count;
             n3chains[c].algorithm = ch->algorithm;
             n3chains[c].iterations = ch->iterations;
             n3chains[c].salt_len = (uint8_t)sl;
@@ -558,8 +628,9 @@ zone_image_t *zone_image_freeze(const zone_arena_t *a, const char *apex) {
             for (size_t e = 0; e < ch->count; e++) {
                 size_t ri;
                 if (!rec_in_arena(a, ch->entries[e].rec, &ri) || rec_rr[ri] == ZONE_IMAGE_NONE) IMG_FAIL();
-                n3entries[n_n3e++] = rec_rr[ri];
+                if (!REC_IS_TWIN(ri)) n3entries[n_n3e++] = rec_rr[ri];
             }
+            n3chains[c].count = n_n3e - n3chains[c].first;
         }
         n_n3ch = (uint32_t)a->nsec3_chain_count;
     }
@@ -648,7 +719,7 @@ zone_image_t *zone_image_freeze(const zone_arena_t *a, const char *apex) {
         size_t o_n3c = off;    off = round8(off + (size_t)n_n3ch * sizeof(zone_image_n3chain_t));
         size_t o_hash = off;   off = round8(off + hash_size * sizeof(uint32_t));
         size_t o_canon = off;  off = round8(off + n_canon * sizeof(uint32_t));
-        size_t o_nsec = off;   off = round8(off + a->nsec_count * sizeof(uint32_t));
+        size_t o_nsec = off;   off = round8(off + (size_t)n_nsec * sizeof(uint32_t));
         size_t o_n3e = off;    off = round8(off + (size_t)n_n3e * sizeof(uint32_t));
         size_t o_glue = off;   off = round8(off + (size_t)n_glue * sizeof(uint32_t));
         size_t o_perm = off;   off = round8(off + (perm ? (size_t)n_rrs * sizeof(uint32_t) : 0));
@@ -667,7 +738,7 @@ zone_image_t *zone_image_freeze(const zone_arena_t *a, const char *apex) {
         img->flags = (a->is_tinydns_format ? ZONE_IMAGE_F_TINYDNS : 0) | (n_ext ? ZONE_IMAGE_F_EXT : 0) | (has_view ? ZONE_IMAGE_F_VIEW : 0) | (has_wild ? ZONE_IMAGE_F_WILDCARD : 0) | (has_dname ? ZONE_IMAGE_F_DNAME : 0) | (has_alias ? ZONE_IMAGE_F_ALIAS : 0) | (has_cut ? ZONE_IMAGE_F_CUT : 0) | (perm ? ZONE_IMAGE_F_PERM : 0);
         img->off_perm = perm ? (uint32_t)o_perm : 0;
         img->n_names = n_names; img->n_rrs = n_rrs; img->n_ext = (uint32_t)n_ext;
-        img->n_canon = (uint32_t)n_canon; img->n_nsec = (uint32_t)a->nsec_count;
+        img->n_canon = (uint32_t)n_canon; img->n_nsec = n_nsec;
         img->n_n3chains = n_n3ch; img->n_n3entries = n_n3e; img->n_glue = n_glue; img->hash_size = (uint32_t)hash_size;
         img->off_names = (uint32_t)o_names; img->off_rrs = (uint32_t)o_rrs; img->off_ext = (uint32_t)o_ext;
         img->off_hash = (uint32_t)o_hash; img->off_canon = (uint32_t)o_canon; img->off_nsec = (uint32_t)o_nsec;
@@ -685,7 +756,7 @@ zone_image_t *zone_image_freeze(const zone_arena_t *a, const char *apex) {
         if (n_n3ch) memcpy(b + o_n3c, n3chains, (size_t)n_n3ch * sizeof(*n3chains));
         memcpy(b + o_hash, hashtab, hash_size * sizeof(uint32_t));
         if (n_canon) memcpy(b + o_canon, canon, n_canon * sizeof(uint32_t));
-        if (a->nsec_count) memcpy(b + o_nsec, nsec, a->nsec_count * sizeof(uint32_t));
+        if (n_nsec) memcpy(b + o_nsec, nsec, (size_t)n_nsec * sizeof(uint32_t));
         if (n_n3e) memcpy(b + o_n3e, n3entries, (size_t)n_n3e * sizeof(uint32_t));
         if (n_glue) memcpy(b + o_glue, glue, (size_t)n_glue * sizeof(uint32_t));
         if (perm) memcpy(b + o_perm, perm, (size_t)n_rrs * sizeof(uint32_t));
@@ -703,9 +774,12 @@ out:
     free(ix.tab); free(ix.names); free(rec_name); free(rec_rr); free(rr_rec); free(names); free(rrs); free(exts);
     free(canon); free(nsec); free(n3chains); free(n3entries); free(glue); free(hashtab); free(cap); free(seen);
     free(perm);
+    free(twins.tab);
     free(sb.p); free(za.p);
     return img;
 }
+
+#undef REC_IS_TWIN
 
 void zone_image_free(zone_image_t *img) { free(img); }
 

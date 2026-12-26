@@ -213,6 +213,9 @@ tests/run_db_memdefault_test.sh	61
 tests/run_db_memlimit_reader_test.sh	63
 tests/run_db_changes_load_pg_test.sh	160
 tests/run_db_changes_load_test.sh	160
+tests/run_db_fetch_order_pg_test.sh	50
+tests/run_db_fetch_order_test.sh	50
+tests/run_rrl_cookie_test.sh	170
 tests/run_db_notify_memory_pg_test.sh	150
 tests/run_db_notify_memory_test.sh	150
 tests/run_db_notify_query_pg_test.sh	170
@@ -364,6 +367,7 @@ tests/run_rdata_canonical_test.sh	0
 tests/run_rdata_name_case_test.sh	2
 tests/run_release_roundtrip_test.sh	17
 tests/run_reload_long_reader_test.sh	125
+tests/run_repeated_rr_test.sh	4
 tests/run_reply_admission_test.sh	44
 tests/run_response_cache_test.sh	0
 tests/run_response_header_test.sh	8

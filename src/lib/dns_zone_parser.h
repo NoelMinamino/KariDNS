@@ -299,10 +299,15 @@ int zone_arena_check_soa_set(const zone_arena_t *arena, const char *zone, char *
 #define ZONE_CDS_DEPRECATED_GOST 0x2u
 int zone_arena_check_cds(const zone_arena_t *arena, const char *zone, unsigned *deprecated, char *err, size_t errlen);
 /* The size limits of a zone (BIND 9.20 max-records, max-records-per-type, max-types-per-name, max-zone-ttl); 0 = no limit.  max_zone_ttl is for
- * primary zones (a TTL above it fails the load).  zone_arena_check_limits(): 0 = ok, -1 = the zone must not be loaded (reason in err).  The arena
- * must be indexed (build_zone_index()).  Allocates: load path only. */
+ * primary zones (a TTL above it fails the load).  zone_arena_check_limits(): 0 = ok, -1 = the zone must not be loaded (reason in err: a limit, or no
+ * memory to check it).  max_records counts an RR that the zone holds twice once (RFC 2181 section 5; BIND: the size of the database), max_per_type each
+ * time (BIND: before it drops the copies).  max_per_type and max_types_per_name need the index (build_zone_index()).  Allocates: load path only. */
 int zone_arena_check_limits(const zone_arena_t *arena, const zone_limits_t *lim, char *err, size_t errlen);
 bool compare_records(const dns_record_t *a, const dns_record_t *b, bool ignore_ttl);
+/* the class of a record on the wire (compare_records() does not look at it) */
+uint16_t dns_record_class(const dns_record_t *rec);
+/* a keyed hash of all that compare_records() looks at but the TTL: two records it calls equal have one value.  false: out of memory */
+bool dns_record_same_hash(const dns_record_t *r, uint64_t *out);
 bool record_exists_in_arena(zone_arena_t *arena, const dns_record_t *target);
 uint32_t calc_fnv1a_str(const char *str);
 uint32_t calc_fnv1a_strn(const char *str, size_t len);
