@@ -4185,6 +4185,9 @@ static void test_clean_checkpoint(void) {
   tdir_free(&d);
 }
 
+/* In a child that ends without a close: the checkpoint thread stops where it would begin one.  Without it a child that is slow to end (ThreadSanitizer waits a second in _exit()) makes the checkpoint
+ * that a growth of its index asks for; both superblocks name the tables it grew then, and zc.1 cut short by the test is damage, which the open refuses rightly. */
+static void no_fl_ckpt_hook(int step) { while (step == 1) pause(); }
 /* 0.7 review: zt grows and the growth of zc after it fails (a disk that fills up between the two).  The put is refused; the checkpoints after it (here the one of the close) must not name a
  * capacity that zc.1 does not hold: the next open found no usable superblock before (both refused by adopt_sb()), and the store was moved aside. */
 static void test_zc_grow_fail(void) {
@@ -4244,6 +4247,7 @@ static void test_zc_grow_fail(void) {
     /* child opens store, writes one zone beyond c0 into the journal (no checkpoint), and exits abruptly */
     pid_t pid = fork();
     if (pid == 0) {
+      atomic_store(&store_test_fl_ckpt_hook, no_fl_ckpt_hook);
       store_t *cs = NULL;
       o.create = false;
       if (store_open(d.fd, &o, &cs) != 0 || !cs) _exit(2);
