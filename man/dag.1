@@ -94,6 +94,23 @@ before a record of a transfer has come) each next one is asked once. An error
 answer such as \fBSERVFAIL\fR is an answer, but with \fB+nofail\fR the next
 address is asked after a \fBSERVFAIL\fR.
 .IP \(bu 2
+Several \fB@server\fR arguments make one list, as in \fBdig\fR: the servers are
+asked in the order given, the next one only when the one before gives no answer
+(the first one \fB+tries\fR times, each later one once; an error answer is an
+answer, but with \fB+nofail\fR the next is asked after a \fBSERVFAIL\fR). Before
+the first name they are the servers of every query; after a name they are added
+to that query's, as an \fB@\fR of a batch line or of \fB~/.digrc\fR is added to
+those of the command line. The forms only \fBdag\fR has, a list to compare
+(\fB@a,b\fR) or a port (\fB@host:port\fR, \fB@[2001:db8::1]:port\fR), take the
+place of the servers before them.
+.IP \(bu 2
+With \fB\-6\fR an IPv4 address after \fB@\fR is passed over (\fB;; Skipping
+mapped address '::ffff:192.0.2.1'\fR; when no server is left nothing is asked
+and the exit status is 0), and with \fB\-4\fR an IPv6 address is refused
+(\fBaddress family not supported\fR, status 1), as in \fBdig\fR. Without
+\fB@\fR, \fB\-4\fR and \fB\-6\fR take the first resolver of that family in
+\fB/etc/resolv.conf\fR, else \fB127.0.0.1\fR or \fB::1\fR.
+.IP \(bu 2
 When no domain name is supplied, \fBdag\fR queries the root zone (\fB.\fR) for
 \fBNS\fR records. If a domain name is supplied without a type, it defaults to
 \fBA\fR (or \fBPTR\fR if \fB\-x\fR is specified). The name, type and class may
@@ -212,7 +229,10 @@ Force query transport over IPv6 only. Holds for every query.
 .TP 8
 \fB\-b address[#port]\fR
 Set the source IP address and optional source port for the queries (every
-query). \fBaddress\fR must be a valid interface address on the local host.
+query). \fBaddress\fR must be a valid interface address on the local host. It is
+an IPv4 or IPv6 address, of the family \fB\-4\fR or \fB\-6\fR leaves: anything
+else ends \fBdag\fR before any query (\fBdag: invalid address X\fR, status 1),
+as in \fBdig\fR.
 .TP 8
 \fB\-c class\fR
 Set the query class. The default is \fBIN\fR (Internet). Other supported classes
@@ -220,7 +240,9 @@ include \fBCH\fR / \fBCHAOS\fR, \fBHS\fR / \fBHESIOD\fR, or numeric
 \fBCLASSnn\fR syntax (e.g., \fBCLASS3\fR). Before the first name it holds for
 every query, after a name for that one; after \fB\-c\fR (or \fB\-t\fR) a later
 word of the command line or batch line is a name, never a type or class, as in
-\fBdig\fR.
+\fBdig\fR. \fBANY\fR, \fBNONE\fR and \fBRESERVED0\fR are classes too (a bare
+word \fBany\fR is the type). After \fB\-c\fR, a word that is no class is ignored
+with \fB;; Warning, ignoring invalid class X\fR.
 .TP 8
 \fB\-f filename\fR
 Batch mode. Reads a list of query requests from \fBfilename\fR line by
@@ -268,7 +290,9 @@ Explicitly specify the resource record type. Supports standard mnemonics
 \fBNULL\fR, \fBUINFO\fR, \fBUID\fR, \fBGID\fR and \fBUNSPEC\fR in the RFC 3597
 \fB\e# <length> <hex>\fR form, as dig 9.20 does. Before the first name it holds
 for every query, after a name for that one. Without any name the query is
-\fB. NS\fR, whatever type is given, as in \fBdig\fR.
+\fB. NS\fR, whatever type is given, as in \fBdig\fR. After \fB\-t\fR, a word
+that is no type is ignored with \fB;; Warning, ignoring invalid type X\fR and
+the type stays, as in \fBdig\fR.
 .TP 8
 \fB\-u\fR
 Display query elapsed times in microseconds (\[u00B5]s) instead of milliseconds
@@ -282,7 +306,10 @@ Simplified reverse DNS lookup for IPv4 and IPv6 addresses. Automatically
 converts dotted-decimal IPv4 addresses into \fBin\-addr.arpa\fR and
 colon-delimited IPv6 addresses into \fBip6.arpa\fR (nibble format), setting the
 query type to \fBPTR\fR and class to \fBIN\fR (a type or class given before the
-first name stays, as in \fBdig\fR).
+first name stays, as in \fBdig\fR). What is no IPv6 address is reversed label by
+label into \fBin\-addr.arpa\fR, whatever it is (\fB\-x 1.2\fR asks
+\fB2.1.in\-addr.arpa\fR), as in \fBdig\fR; the name is not looked up with the
+search list.
 .TP 8
 \fB\-y [hmac:]name:secret\fR
 Sign queries using TSIG with the provided base64-encoded shared secret. The
@@ -649,12 +676,19 @@ to both \fB+trace\fR and \fB+nssearch\fR.
 .TP 8
 \fB+[no]search\fR, \fB+[no]defname\fR
 Enable or disable domain search list processing as defined in
-\fB/etc/resolv.conf\fR. Like \fBdig\fR, a name with fewer dots than \fBndots\fR
-is tried with each search domain first and then as given, otherwise the other
-way round; the next candidate is tried only after \fBNXDOMAIN\fR. Only the final
-lookup is printed (use \fB+showsearch\fR to see the others), the server cookie
-learned from one candidate is sent with the next, and no comparison table is
-printed for the candidates.
+\fB/etc/resolv.conf\fR. As in \fBdig\fR, a name with fewer dots than \fBndots\fR
+is tried with each search domain first (and \fBdag\fR then as given); another
+name is tried as given and then with the search domains (\fBdig\fR 9.20 asks it
+only as given); the next candidate is tried only after \fBNXDOMAIN\fR. Only the
+final lookup is printed (use \fB+showsearch\fR to see the others), the server
+cookie learned from one candidate is sent with the next, and no comparison table
+is printed for the candidates.
+.PP
+\fB+search\fR, \fB+defname\fR, \fB+showsearch\fR, \fB+ndots\fR and \fB+domain\fR
+are of the whole run, as in \fBdig\fR: the last one wins, also for the queries
+before it, and on a batch line it stays for the later lines. \fB+domain\fR
+counts on the command line and on the first line of a batch file only, and the
+list it sets is searched even with a \fB+nosearch\fR there.
 .TP 8
 \fB+domain=name\fR
 Set the search list to contain the single domain \fBname\fR and enable search
@@ -795,7 +829,8 @@ Set TSIG key inline. \fBhmac\fR specifies the HMAC algorithm:
 \fBhmac\-sha384\fR
 .IP \(bu 2
 \fBhmac\-sha512\fR \fBname\fR is the TSIG key identity; \fBsecret\fR is the
-base64-encoded secret.
+base64-encoded secret. Without a name and a secret (\fB\-y x\fR) \fBdag\fR
+prints its usage and ends with status 1 before any query, as in \fBdig\fR.
 .RE
 .TP 8
 \fB+tsig=[hmac:]name:secret\fR
@@ -1490,6 +1525,10 @@ dag +qr example.com A @192.0.2.53 +subnet=192.0.2.0/24 \-x 192.0.2.1 @198.51.100
 .PP
 In this mode:
 .IP \(bu 2
+The whole command line is read before anything is sent, and so is a line of a
+batch file, as in \fBdig\fR: when one argument cannot be read (an unknown
+option, a \fB\-b\fR that is no address), none of its queries goes out.
+.IP \(bu 2
 Only a name (also \fB\-q\fR, \fB\-x\fR, \fB\-\-hex\fR) starts a query. A type,
 class, \fB+option\fR or \fB@server\fR belongs to the name before it.
 .IP \(bu 2
@@ -1518,6 +1557,10 @@ anything.
 .IP \(bu 2
 \fB\-y\fR and \fB\-k\fR on a later line have no effect (\fBdag\fR says so on
 standard error).
+.IP \(bu 2
+When the command line has a query and the first line has no name, that line
+gives its run options and nothing is asked for it (without a query on the
+command line it asks \fB. NS\fR), as in \fBdig\fR.
 .PP
 \fB\-f <file>\fR reads queries from a file, one line at a time, exactly as
 \fBdig\fR 9.20 does: lines starting with \fB#\fR or \fB;\fR and empty lines are
@@ -1531,14 +1574,14 @@ options on the line override them (\fB\-p\fR, \fB\-4\fR, \fB\-6\fR, \fB\-b\fR,
 is that name's only), except \fB+[no]tcp\fR and \fB+[no]vc\fR, which \fBdig\fR
 9.20 ignores on batch lines (the transport is the one given on the command
 line); the lines run in one process, so \fB+keepopen\fR keeps the TCP/TLS/HTTPS
-connection open across lines. A line with an invalid option is not sent, or only
-the queries before that option, and the next lines are (\fBdig\fR ends there). A
-value that is no number ends the run at its line, as in \fBdig\fR. The first
-query prints the full banner, later lines only the \fB; <<>> dag <<>> ...\fR
-line. The exit status of several queries (of a batch file, and of a command
-line) is as in \fBdig\fR: 9 when the last one could not reach a server or its
-answer was cut, 0 when it did, whatever came before; any other failure (1, 10)
-stays.
+connection open across lines. A line with an invalid option is not sent, and the
+next lines are (\fBdig\fR ends there, and so does \fBdag\fR when it is the first
+line and the command line has a query). A value that is no number ends the run
+at its line, as in \fBdig\fR. The first query prints the full banner, later
+lines only the \fB; <<>> dag <<>> ...\fR line. The exit status of several
+queries (of a batch file, and of a command line) is as in \fBdig\fR: 9 when the
+last one could not reach a server or its answer was cut, 0 when it did, whatever
+came before; any other failure (1, 10) stays.
 .PP
 .RS 2
 .nf

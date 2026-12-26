@@ -200,7 +200,8 @@ static int server_addresses(const char *name, int family, const struct addrinfo 
 const char *server_lookup_error(const char *server, int pref_family) {
     struct in6_addr a;
     const struct addrinfo *res;
-    if (inet_pton(AF_INET, server, &a) == 1 || inet_pton(AF_INET6, server, &a) == 1) return NULL;
+    if (inet_pton(AF_INET, server, &a) == 1) return NULL;
+    if (inet_pton(AF_INET6, server, &a) == 1) return pref_family == AF_INET && !IN6_IS_ADDR_V4MAPPED(&a) ? "address family not supported" : NULL;
     const int rc = server_addresses(server, pref_family, &res);
     if (rc == 0 && res) return NULL;
 #ifdef EAI_NODATA

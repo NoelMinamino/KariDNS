@@ -1702,10 +1702,10 @@ EOF
     reset_slot_tmp "${_jslot}"
 
     # the tests of the loopback aliases: one run of the host at a time (the wait is no part of the test's time or time limit).
-    # run_udp_router_split_test.sh adds one too; it is "serial" for its load
+    # the "serial" tests that add one are named here (run_suite_build_failure_test.sh looks that none is left out)
     _alias=""
     case "${_mode}:${_cmd}" in
-        group:*alias*:*|*:tests/run_udp_router_split_test.sh) _alias="${SUITE_TMP}/alias${_jslot}"; kari_alias_lock "${_alias}" ;;
+        group:*alias*:*|*:tests/run_udp_router_split_test.sh|*:tests/run_notify_source_test.sh|*:tests/run_db_k6_starting_test.sh) _alias="${SUITE_TMP}/alias${_jslot}"; kari_alias_lock "${_alias}" ;;
     esac
 
     T_START=$(date +%s 2>/dev/null || perl -e 'print time')

@@ -346,6 +346,7 @@ typedef struct {
     bool mem_debug;
     bool check_dns64prefix;
     bool server_explicit;
+    const char *server_set;   /* the list the server asked is one of (several @: run_test()), for the banner; not owned */
 
     bool use_search_list;
     bool search_more;     /* 検索リストにまだ候補がある (NXDOMAIN なら次へ進む; +showsearch でなければ表示しない) */
@@ -527,13 +528,22 @@ int parse_arg_slice(int start, int end, int argc, char **argv, query_spec_t *spe
 int execute_query_spec(query_spec_t *spec);
 void finish_query_tuple(const query_spec_t *spec);
 #define MAX_DAG_QUERIES 64
+/* A query that has been read and not yet asked: all of a command line or of a batch-file line are read before the first of them goes out, as in dig */
+typedef struct {
+    query_spec_t spec;
+    break_opt_t breaks[MAX_BREAKS];   /* --break: what held when this query was read */
+    int break_count;
+} dag_parsed_query_t;
 typedef struct {
     int start;
     int end;
 } arg_slice_t;
 int split_query_tuples(int argc, char **argv, arg_slice_t *queries, int *global_end);
-/* The options dig has once for the whole run.  keys: -y and -k count too.  -1: -4 with -6, or a bad key (the message is printed) */
-int dag_apply_run_options(int argc, char **argv, query_spec_t *spec, bool keys, bool batch_line);
+/* The options dig has once for the whole run.  first: of the command line or of the first line of a batch file, so -y, -k and +domain count too.  -1: -4 with -6, or a bad key (the
+ * message is printed) */
+int dag_apply_run_options(int argc, char **argv, query_spec_t *spec, bool first, bool batch_line);
+/* The -y and -b values dig cannot read: 0, 1 (dig: fatal()) or -1 (dig: usage, exit status 1 whatever came before); the message is printed */
+int dag_check_run_args(int argc, char **argv);
 extern bool g_dag_no_connection;   /* the last connection was not made (dag_transport.c) */
 enum { CMD_BANNER_FULL = 0, CMD_BANNER_LINE = 1, CMD_BANNER_NONE = 2 };
 

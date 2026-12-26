@@ -162,7 +162,7 @@ run_check "DSYNC query (+yaml)" "$DAG @127.0.0.1 -p $PORT _dsync.example.com DSY
 run_check "ANY query" "$DAG @127.0.0.1 -p $PORT example.com ANY" "(SOA|NS|MX|TXT)"
 run_check "DNSSEC DS query" "$DAG @127.0.0.1 -p $PORT example.com DS +dnssec" "(status: NOERROR|SOA|DS)"
 run_check "IPv4 preference flag (-4)" "$DAG @127.0.0.1 -p $PORT www.example.com A -4" "192.0.2.10"
-run_check "IPv6 preference flag (-6)" "$DAG @127.0.0.1 -p $PORT www.example.com AAAA -6 +timeout=10" "(2001:db8::10|timed out|no usable response|No acceptable nameservers|no servers could be reached)"
+run_check "IPv6 preference flag (-6)" "$DAG @127.0.0.1 -p $PORT www.example.com AAAA -6 +timeout=10" "(2001:db8::10|timed out|no usable response|No acceptable nameservers|no servers could be reached|Skipping mapped address)"
 run_check "Ignore .digrc flag (-r)" "$DAG @127.0.0.1 -p $PORT www.example.com A -r" "192.0.2.10"
 run_check "Source address & port bind (-b)" "$DAG @127.0.0.1 -p $PORT www.example.com A -b 127.0.0.1#$SRC_PORT" "192.0.2.10"
 run_check "Short mode (+short)" "$DAG @127.0.0.1 -p $PORT www.example.com A +short" "^192\.0\.2\.10$"

@@ -13,6 +13,7 @@
 #   6. a registered script missing from the tree is FAIL (127), not SKIP
 #   7. the port windows: beside a running claim the run takes others; a KARI_PORT_BASE_MIN that is held ends it before any test
 #   8. a test of the group alias, and run_udp_router_split_test.sh, run under the lock of the loopback aliases, also when the whole run is under it already
+#   9. every script that adds an address to lo0 is registered in that group, or named where the lock is taken
 # No server, no root, no network.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -146,6 +147,20 @@ if [ -n "$(started $$)" ]; then
 else
     echo "  (ps -o lstart= does not work here: nothing is claimed)"
 fi
+
+echo "=== 9. every script that adds a loopback alias runs under the lock ==="
+lockline=$(grep -F 'group:*alias*:*|' "$ROOT/tests/run_all_suite.sh")
+seen=0; left=""
+for f in "$ROOT"/tests/run_*.sh; do
+    n=${f##*/}
+    [ "$n" != run_all_suite.sh ] || continue
+    grep -v '^[[:space:]]*#' "$f" | grep -Eq 'ifconfig +lo0?( [^|;]*)? alias([ ;)]|$)' || continue
+    seen=$((seen + 1))
+    grep -Eq "^register_test.*\"tests/$n\".*\"group:[a-z+]*alias[a-z+]*\"" "$ROOT/tests/run_all_suite.sh" && continue
+    case $lockline in *"*:tests/$n|"*|*"*:tests/$n)"*) continue ;; esac
+    left="$left $n"
+done
+[ "$seen" -ge 30 ] && [ -z "$left" ] && ok "all $seen of them take the lock" || bad "$seen scripts add a loopback alias, without the lock:$left"
 
 if [ "$FAILS" -eq 0 ]; then echo "=== suite build failure: all passed ==="; exit 0; fi
 echo "=== suite build failure: $FAILS failed ==="

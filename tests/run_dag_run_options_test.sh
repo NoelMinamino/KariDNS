@@ -2,8 +2,9 @@
 # run_dag_run_options_test.sh - the options that hold for every query, and the end of a huge +tries, as dig 9.20
 #
 # dag took -p, -4, -6, -b, -y and -k as options of one query, a type or class after -t / -c or before the first name in its own way, and dropped the names of the
-# command line with -f; with +tries=4294967295 at a port nobody listens on it did not end.
-#   1. which queries reach the server (tests/mock_dns_log.pl), with what port, type, class, key and source port, and the exit status
+# command line with -f; with +tries=4294967295 at a port nobody listens on it did not end.  Nor did it take the +search options as the run's, ask nothing for a first
+# line of options only, or refuse what dig refuses (a -y without a secret went out unsigned), and a second @ took the place of the first.
+#   1. which queries reach the server (tests/mock_dns_log.pl), with what name, port, type, class, key, address and source port, and the exit status
 #   2. the same command lines with dig 9.20 (SKIP without it)
 #   3. "too many lookups" after 64 repeats, its status, and what is not counted
 # Bounded waits only.  SKIP without perl.
@@ -25,6 +26,7 @@ fail() { printf 'FAIL: %s\n' "$*"; FAILED=$((FAILED + 1)); }
 P1=$(kari_port 1); P2=$(kari_port 2); BP=$(kari_port 3); NOBODY=$(kari_port 4)
 perl tests/mock_dns_log.pl "$P1" "$P2" "$BP" >> "$W/log" 2>&1 & PIDS="$!"
 kari_wait_log "$W/log" '^ready' 10 || { cat "$W/log"; echo "FAIL: mock_dns_log.pl did not start"; exit 1; }
+V6=""; grep -q '^ready 6' "$W/log" && V6=1 || echo "SKIP: no ::1: the lists of two servers are not asked"
 for k in 1 2; do eval "K$k=hmac-sha256:k$k:c2VjcmV0c2VjcmV0c2VjcmV0"; done
 printf 'key k3 { algorithm hmac-sha256; secret "c2VjcmV0c2VjcmV0c2VjcmV0"; };\n' > "$W/k3"
 SERVER=@127.0.0.1
@@ -76,10 +78,56 @@ cases() {
     one "$w" "a bad value on the first line" 1 "" "-p x a.test;b.test" -p "$P1" z.test -f FILE
     one "$w" "no such file" 8 "" "" -p "$P1" z.test -f "$W/none"
     one "$w" "the last -f" 0 "a.test:p1:t1" "a.test" -p "$P1" -f "$W/none" -f FILE
+
+    # a first line without a name, beside a query of the command line: its run options, and nothing is asked for it
+    one "$w" "a first line of options only" 0 "a.test:p2:t1" "-c IN -p $P2" -p "$P1" a.test -f FILE
+    one "$w" "options only, then a name" 0 "a.test:p2:t1 b.test:p2:t1" "-p $P2;b.test" -p "$P1" a.test -f FILE
+    one "$w" "options only and no query: . NS" 0 ".:p2:t2" "-p $P2" -p "$P1" -f FILE
+    one "$w" "+bogus on such a line" 1 "" "+bogus" -p "$P1" a.test -f FILE
+
+    # +search, +ndots, +domain: of the whole run
+    one "$w" "+domain after a name" 0 "one.d.test:p1:t1 two.d.test:p1:t1" "" -p "$P1" one +domain=d.test two
+    one "$w" "the last +ndots, for all" 0 "a.b.d.test:p1:t1 c.d.d.test:p1:t1" "" -p "$P1" +domain=d.test +ndots=1 a.b +ndots=3 c.d
+    one "$w" "+domain beats +nosearch" 0 "one.d.test:p1:t1" "" -p "$P1" +domain=d.test one +nosearch
+    one "$w" "the last +[no]search" 0 "one:p1:t1 two:p1:t1" "" -p "$P1" +search one +nosearch two
+    one "$w" "+domain of the first line" 0 "one.d.test:p1:t1 two.d.test:p1:t1" "+ndots=1 +domain=d.test one;two" -p "$P1" -f FILE
+    one "$w" "+domain of a later line: none" 0 "one:p1:t1 two:p1:t1" "one;+domain=d.test two" -p "$P1" +ndots=1 -f FILE
+    one "$w" "+nosearch of a later line stays" 0 "one.d.test:p1:t1 two:p1:t1 three:p1:t1" "one;+nosearch two;three" -p "$P1" +ndots=1 +domain=d.test -f FILE
+    one "$w" "a -x name is not searched" 0 "2.1.in-addr.arpa:p1:t12 one.d.test:p1:t1" "" -p "$P1" +domain=d.test -x 1.2 one
+
+    # what cannot be read: nothing is asked
+    one "$w" "-y without a secret" 1 "" "" -p "$P1" -y bad a.test
+    one "$w" "-y with an empty secret" 1 "" "" -p "$P1" a.test -y name:
+    one "$w" "-y bad on a later line" 1 "a.test:p1:t1" "a.test;-y bad b.test;c.test" -p "$P1" -f FILE
+    one "$w" "+bogus after a name" 1 "" "" -p "$P1" a.test +bogus b.test
+    one "$w" "+bogus on the first line" 1 "" "+bogus b.test" -p "$P1" a.test -f FILE
+    one "$w" "-b that is no address" 1 "" "" -p "$P1" -b bogus a.test
+    one "$w" "-4 with an IPv6 -b" 1 "" "" -p "$P1" -4 -b ::1 a.test
+
+    # -t, -c, -x
+    one "$w" "-t that is no type" 0 "a.test:p1:t1 b.test:p1:t15" "" -p "$P1" -t bogus a.test b.test -t MX -t TYPE70000
+    one "$w" "-t bogus keeps the type" 0 "a.test:p1:t15" "" -p "$P1" -t MX -t bogus a.test
+    one "$w" "-c any, -c none" 0 "a.test:p1:t1:c255 b.test:p1:t1:c254" "" -p "$P1" a.test -c any b.test -c none
+    one "$w" "none is a class" 0 "a.test:p1:t1:c254" "" -p "$P1" a.test none
+    one "$w" "-c that is no class" 0 "a.test:p1:t1" "" -p "$P1" -c bogus a.test
+    one "$w" "-x that is no address" 0 "x.in-addr.arpa:p1:t12 c.b.a.in-addr.arpa:p1:t12" "" -p "$P1" -x x -x a.b.c
+
+    [ -n "$V6" ] || return 0
+    # several @: one list, the next server is asked when the one before does not answer
+    one "$w" "@ after a name, the first answers" 0 "a.test:p1:t1" "" -p "$P1" a.test @::1
+    one "$w" "@ after a name, the first is mute" 0 "mute4.test:p1:t1 mute4.test:p1:t1:v6 a.test:p1:t1" "" -p "$P1" +time=1 mute4.test @::1 a.test
+    one "$w" "two @ before the name" 0 "mute4.test:p1:t1 mute4.test:p1:t1:v6" "" -p "$P1" +time=1 @::1 mute4.test
+    one "$w" "the first has all of +tries" 0 "mute4.test:p1:t1 mute4.test:p1:t1 mute4.test:p1:t1:v6" "" -p "$P1" +time=1 +tries=2 mute4.test @::1
+    one "$w" "the same server twice" 9 "mute4.test:p1:t1 mute4.test:p1:t1" "" -p "$P1" +time=1 mute4.test @127.0.0.1
+    one "$w" "@ of a line is added" 0 "mute4.test:p1:t1 mute4.test:p1:t1:v6 a.test:p1:t1" "mute4.test @::1;a.test" -p "$P1" +time=1 -f FILE
+    # -6: an IPv4 address is passed over
+    one "$w" "-6 and an IPv4 server alone" 0 "" "" -p "$P1" -6 a.test
+    one "$w" "-6 and an IPv6 one beside it" 0 "a.test:p1:t1:v6" "" -p "$P1" -6 a.test @::1
 }
 
 # ---------------------------------------------------------------- 1. dag
 cases dag
+one dag "+bogus on a later line: that line" 1 "a.test:p1:t1 d.test:p1:t1" "a.test;b.test c.test +bogus;d.test" -p "$P1" -f FILE
 # -b: every query from that port (dig cannot send the second one from the same port while its first socket is open)
 one dag "-b holds for the query before it" 0 "a.test:p1:t1:src b.test:p1:t1:src" "" -p "$P1" a.test -b "127.0.0.1#$BP" b.test
 one dag "-b of a later line stays" 0 "a.test:p1:t1 b.test:p1:t1:src c.test:p1:t1:src" "a.test;-b 127.0.0.1#$BP b.test;c.test" -p "$P1" -f FILE
