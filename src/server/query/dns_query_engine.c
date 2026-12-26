@@ -2963,20 +2963,72 @@ bool db_start_gate_silent(const char *view) {
 /* X-20: 直前の要求の TSIG の状態 (鍵は設定スナップショット内)。RRL の slip 応答の署名に使う */
 static _Thread_local tsig_request_t t_query_tsig;
 
+bool qe_rrl_allows(const void *client_addr, const uint8_t *res, size_t res_len, const char *qname, uint16_t qtype, uint16_t qclass, const rate_limit_config_t *cfg, bool *out_slip) {
+  query_rrl_info_t *const q = &t_query_rrl_info;
+  *out_slip = q->slip_tc = false;
+  if (!cfg || !cfg->configured || q->exempt) return true;
+  const bool only_all = q->uncounted || (q->cookie == QE_RRL_COOKIE_VALID && get_rrl_class(res, res_len) != RRL_RESP_ERROR);
+  if (only_all && cfg->all_per_second == 0) return true;
+  /* D-05: BIND と同じキー (クライアントのプレフィックス + 応答の種類 + 名前) */
+  rrl_key_t key;
+  char name[DNS_NAME_TEXT_SIZE];
+  rrl_make_key(&key, res, res_len, qname, qtype, qclass, q->zone, q->wildcard, name, sizeof(name));
+  key.scope = q->scope;                                  /* the view counts apart */
+  key.plugin = q->plugin;
+  key.only_all = only_all;
+  return rrl_check_key_ex(client_addr, &key, cfg, out_slip, &q->slip_tc);
+}
+
+/* res[0..len): the header, the question up to q_end and the OPT RR.  BADCOOKIE (RFC 7873 section 8: 23, 1 in the OPT and 7 in the header), AA, AD and TC off, as BIND's query_checkrrl() makes it.
+ * false, and nothing is changed: no OPT, or no server cookie in it (none could be made): the client could not do better the next time, TC=1 is of more use to it */
+static bool rrl_slip_badcookie(uint8_t *res, size_t len, size_t q_end) {
+  if (len < q_end + 11 || res[q_end] != 0 || ((res[q_end + 1] << 8) | res[q_end + 2]) != 41) return false;
+  const size_t end = q_end + 11 + (size_t)((res[q_end + 9] << 8) | res[q_end + 10]);
+  bool has = false;
+  for (size_t o = q_end + 11; o + 4 <= end && end <= len;) {
+    const size_t ol = (size_t)((res[o + 2] << 8) | res[o + 3]);
+    has = has || (((res[o] << 8) | res[o + 1]) == 10 && ol > 8);
+    o += 4 + ol;
+  }
+  if (!has) return false;
+  res[2] &= (uint8_t)~0x06;
+  res[3] = (uint8_t)((res[3] & 0xD0) | 0x07);
+  res[q_end + 5] = 1;
+  return true;
+}
+
+unsigned dns_response_rcode(const uint8_t *res, size_t len) {
+  if (len < DNS_HEADER_SIZE) return 0;
+  const unsigned low = res[3] & 0x0F;
+  size_t off = DNS_HEADER_SIZE, next;
+  for (unsigned i = (unsigned)((res[4] << 8) | res[5]); i > 0; i--) {
+    if (skip_wire_name(res, len, off, &next) != 0 || next + 4 > len) return low;
+    off = next + 4;
+  }
+  const unsigned before = (unsigned)((res[6] << 8) | res[7]) + (unsigned)((res[8] << 8) | res[9]), all = before + (unsigned)((res[10] << 8) | res[11]);
+  for (unsigned i = 0; i < all; i++) {
+    if (skip_wire_name(res, len, off, &next) != 0 || next + 10 > len) return low;
+    if (i >= before && res[off] == 0 && ((res[next] << 8) | res[next + 1]) == 41) return (unsigned)res[next + 4] << 4 | low;
+    off = next + 10 + (size_t)((res[next + 8] << 8) | res[next + 9]);
+  }
+  return low;
+}
+
 size_t dns_rrl_slip_response(uint8_t *res, size_t res_len, size_t buf_cap) {
   if (res_len < DNS_HEADER_SIZE) return res_len;
-  res[2] |= 0x02; // TC=1
   /* 質問の終わりは応答自身から求める (要求の質問を写していない応答 (QDCOUNT=0 の FORMERR など) でも
    * OPT の途中で切らない)。質問セクションまで切り詰めるが、OPT は残す (RFC 6891 §7) */
   size_t q_end;
   size_t len;
   if (question_end_strict(res, res_len, (uint16_t)((res[4] << 8) | res[5]), &q_end)) {
     len = dns_truncate_keep_opt(res, res_len, q_end);
+    if (t_query_rrl_info.cookie != QE_RRL_COOKIE_CLIENT || t_query_rrl_info.slip_tc || !rrl_slip_badcookie(res, len, q_end)) res[2] |= 0x02; // TC=1
   } else {
     /* A relayed answer (a forward zone, a program zone) whose question section is malformed or runs past the message: where its question ends
      * and where an OPT RR starts cannot be told, so nothing of the payload is kept (get_question_end_offset() would give res_len here and
      * dns_truncate_keep_opt() would leave all of it: no slip, and stale bytes after the counts).  The header alone with TC=1 and every count 0
      * (RFC 1035 §4.1.1: the counts say what follows; TC=1: the client asks again over TCP, RFC 1035 §4.2.1). */
+    res[2] |= 0x02;
     memset(res + 4, 0, DNS_HEADER_SIZE - 4);
     len = DNS_HEADER_SIZE;
   }
@@ -3600,6 +3652,7 @@ static int add_opt_to_bare_passthrough(uint8_t *res, size_t max_res_len, int len
  * OPT, nothing else.  The question is already copied to res[0..q_offset). */
 static int build_badcookie_response(uint8_t *res, size_t max_res_len, uint16_t q_offset, edns_info_t *edns, uint8_t ext_rcode_out, bool is_tcp,
                                     server_config_t *cfg) {
+  t_query_rrl_info.uncounted = !t_query_rrl_info.plugin;      /* (BIND ns__query_start() sends it before the limiter is asked; it is no larger than the query) */
   uint16_t offset = q_offset, arcount = 0;
   res[2] &= ~0x04; // RFC 7873 §5.2.3: AA MUST be 0
   res[3] = (res[3] & 0xF0) | 0x07; // BADCOOKIE (Base RCODE 7)
@@ -4121,6 +4174,8 @@ int process_dns_query_impl_cap_routed(const uint8_t *req, size_t req_len, uint8_
   t_query_rrl_info.zone = NULL; /* D-05: 早い段階で返す応答 (エラー) のために先に消す */
   t_query_rrl_info.wildcard = false;
   t_query_rrl_info.scope = 0;
+  t_query_rrl_info.cookie = QE_RRL_COOKIE_NONE;
+  t_query_rrl_info.uncounted = t_query_rrl_info.exempt = t_query_rrl_info.slip_tc = t_query_rrl_info.plugin = false;
   t_qerr_why = NULL;
   t_qerr_ede[0] = '\0';
   if (req_len < DNS_HEADER_SIZE) {
@@ -4252,6 +4307,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   t_query_rrl_info.zone = db_entry ? db_entry->domain : NULL;
   t_query_rrl_info.wildcard = false;
   t_query_rrl_info.scope = view ? view->rrl_scope : 0;
+  t_query_rrl_info.plugin = db_entry && db_entry->kind == ZONE_KIND_PROGRAM;
   if (out_rrl_cfg) *out_rrl_cfg = qe_rate_limit(cfg, matched_zcfg, view);
   uint16_t qdcount = (req[4] << 8) | req[5],
            ancount_req = (req[6] << 8) | req[7],
@@ -4334,6 +4390,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   cookie_check_t cookie_ck = QE_COOKIE_CLIENT_ONLY;
   if (req_has_cookie) cookie_ck = qe_cookie_check(cfg, client_ip, &edns);
   bool server_cookie_ok = req_has_cookie && cookie_ck == QE_COOKIE_VALID;   /* the query carried a valid server cookie of this server (RFC 7873 §5.2.4, RFC 9018 §4.3): its source is not spoofed */
+  t_query_rrl_info.cookie = !req_has_cookie || t_query_rrl_info.plugin ? QE_RRL_COOKIE_NONE : server_cookie_ok ? QE_RRL_COOKIE_VALID : QE_RRL_COOKIE_CLIENT;
 
   /* RFC 8945 §5.2: 解釈できない TSIG は FORMERR (TSIG なし)。鍵・MAC・時刻・切り詰めのエラーは
    * NOTAUTH で、TSIG は process_dns_query_impl_cap() が付ける (§5.3.2)。どちらも要求の中身は処理しない。 */
@@ -4343,6 +4400,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     if (tsig->status == TSIG_REQ_ERROR) {
       qe_why(NULL);
       rc = 9;       // NOTAUTH
+      if (((req[2] >> 3) & 0x0F) == 5 && tsig->error == 17) t_query_rrl_info.exempt = true;      /* (an UPDATE with an unknown key: BIND goes on to update.c, which answers it) */
       add_ede(&edns, send_ede, 18, "Invalid TSIG");
     }
     /* a TSIG RR that does not parse: FORMERR without OPT, as BIND 9.20 (dns_message_parse() fails on it, and ns_client_error() answers before
@@ -4359,6 +4417,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     // AXFR/IXFR の受付 (dns_server_core.c) も同じ順序 (TSIG の検証の後、他の検査の前) で同じ関数を使う (X-28)。
     // 質問は BIND と同じく dns_error_qd_echo() の数 (QUERY / NOTIFY / UPDATE の正しい質問セクションだけ。不正なものは上で FORMERR)。
     /* (the server cookie made above goes with it: BIND 9.20 process_opt() reads the COOKIE also for BADVERS, see above) */
+    t_query_rrl_info.uncounted = !t_query_rrl_info.plugin; /* (as in BIND, whose ns_client_error() asks no limiter while the view is not chosen yet) */
     return dns_build_badvers_response_qs(&qs, req, req_len, res, max_res_len, qs.echo, &edns, is_tcp, cfg);
   }
 
@@ -4452,6 +4511,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     const size_t nu_end = get_question_end_offset(req, req_len, 1);
     const uint16_t nu_class = nu_end >= DNS_HEADER_SIZE + 5 ? (uint16_t)((req[nu_end - 2] << 8) | req[nu_end - 1]) : 1;
     if (nu_class != 1) return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 4, 0, 1, &edns, is_tcp, cfg); // NOTIMP
+    t_query_rrl_info.exempt = true;
     if (opcode == 4 && qtype != 6) {
       add_ede(&edns, send_ede, 0, NULL);
       return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, 1, &edns, is_tcp, cfg); // FORMERR
@@ -4676,6 +4736,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
       return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, 0, &edns, is_tcp, cfg); // FORMERR
     }
     dns_init_response_header(res, req, 0, false); // NOERROR
+    t_query_rrl_info.uncounted = true;                     /* (as in BIND, which sends it from ns_client_request_continue()) */
     res[4] = 0; res[5] = 0; // QDCOUNT=0
     res[6] = 0; res[7] = 0; // ANCOUNT=0
     res[8] = 0; res[9] = 0; // NSCOUNT=0
