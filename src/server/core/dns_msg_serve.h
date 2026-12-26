@@ -221,7 +221,7 @@ static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t
   bool xfr_nr = false;                /* ... the zone is in the directory and its data is not in memory: a heap element (xfr_el), or a zone of the store (0.7 S3: xfr_zr) */
   zref_t xfr_zr;
   zref_clear(&xfr_zr);
-  zone_config_t xfr_nr_zc;            /* ... and its settings as the directory element keeps them (the ACL levels read them) */
+  zone_config_t xfr_nr_zc;            /* ... and its settings as the directory element keeps them (the ACL levels read them); or those of a member of a catalog zone */
   zone_db_entry_t *xfr_entry = NULL;  /* the zone of the transfer when its data is in memory */
   bool xfr_recheck = false;           /* the settings of the zone that is not in memory were not known: the thread checks the zone's own allow-transfer against the real entry before it streams (H2) */
   if (xfr_view && (qtype == 252 || qtype == 251) && qclass != 1) {
@@ -247,7 +247,7 @@ static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t
     /* a DB zone has settings of its own (dbcfg), and a secondary may have settings received from its primary (B8t-2: rxcfg,
      * the zone's own statements first): the transfer checks below read them like a configured zone's */
     if (xfr_entry && (!zcfg || xfr_entry->source == ZONE_SRC_DB || atomic_load_explicit(&zone_xr(xfr_entry)->rxcfg, memory_order_acquire))) {
-      const zone_config_t *ec = zone_entry_config(cfg, xfr_entry);
+      const zone_config_t *ec = zone_transfer_config(cfg, xfr_entry, &xfr_nr_zc);
       if (ec) zcfg = ec;
     } else if (!xfr_entry && !zcfg && zref_present(&xfr_zr) && !xfr_zr.busy) {
       /* a zone of the database that is in the directory without its data (memory-limit): the allow-transfer / TSIG checks below are made with the

@@ -3414,11 +3414,12 @@ static void xfr_arm_out_limits(const axfr_worker_args_t *a) {
 }
 
 /* 0.7 H2: the zone was allowed by the view's and options' allow-transfer alone because its own settings were not known when the request was taken (axfr_worker_args_t.recheck_acl).  Its entry is here now: the zone's
- * own allow-transfer, tsig-key and acl-ceiling (zone_entry_config(), the settings the dispatch reads for a zone in memory) decide as they would have, with the client's view, address and key of the request. */
+ * own allow-transfer, tsig-key and acl-ceiling (zone_transfer_config(), the settings the dispatch reads for a zone in memory) decide as they would have, with the client's view, address and key of the request. */
 static bool xfr_recheck_acl(const axfr_worker_args_t *a, zone_db_entry_t *entry) {
   rcu_aux_read_lock();
   server_config_t *cfg = acquire_config_snapshot();
-  const zone_config_t *zc = cfg ? zone_entry_config(cfg, entry) : NULL;
+  zone_config_t member;
+  const zone_config_t *zc = cfg ? zone_transfer_config(cfg, entry, &member) : NULL;
   const xfr_via_t via = { .transport = a->out.transport, .port = xfr_local_port(cfg, a->has_server_addr ? &a->server_addr : NULL, false), .client_cert = xfr_cert_counts(cfg, &a->cert) };
   const bool ok = zc && zone_transfer_acl_allows_in_view(cfg, zc, a->acl_view[0] ? a->acl_view : NULL, a->client_ip, a->has_tsig ? a->tsig_name : NULL, &via);
   release_config_snapshot(cfg);

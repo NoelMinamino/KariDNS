@@ -1695,10 +1695,11 @@ static void test_axfr_worker_recheck_acl(void) {
                             "tls t { cert-file \"c\"; key-file \"k\"; ca-file \"ca\"; }; options { listen-on tls t { any; }; database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; acl-ceiling { any; }; }; };\n"
                             "view \"default\" { match-clients { any; }; allow-transfer { any; }; };\n", &one_cfg) == 0);
     one_cfg.tls_listen[0].ca_since = 5;
-    for (int pass = 0; pass < 6; pass++) {                                          /* 0: the zone allows 192.0.2.1 only (denies the client); 1: the zone allows the client */
+    for (int pass = 0; pass < 8; pass++) {                                          /* 0: the zone allows 192.0.2.1 only (denies the client); 1: the zone allows the client */
         char err[200];                                                              /* 2, 3, 4: over TLS, without a certificate, with one of an older ca-file, with one that counts */
         const char *text = pass == 0 ? "allow-transfer { 192.0.2.1; };" : pass == 1 ? "allow-transfer { 127.0.0.1; };" : "allow-transfer transport tls { 127.0.0.1; };";
-        g_nr_way.on = pass >= 2;                                                    /* 5: as 4, with one-answer */
+        const bool tls = pass >= 2 && pass < 6;                                     /* 5: as 4, with one-answer; 6: a member of a catalog zone, for which the list of the view holds */
+        g_nr_way.on = tls;                                                          /* 7: a zone of the database that has no settings: that list is not for it */
         atomic_store(&g_config_db.active, pass == 5 ? &one_cfg : &vcfg);
         g_nr_cert = (xfr_cert_t){ .shown = pass >= 3, .set = pass == 3 ? 4 : 5, .listener = &vcfg.tls_listen[0].a };
         zone_ext_shared_t *sh = db_settings_parse(text, strlen(text), err, sizeof(err));
@@ -1707,20 +1708,21 @@ static void test_axfr_worker_recheck_acl(void) {
         assert(dc);
         memset(&entry, 0, sizeof(entry));
         entry.domain = "nr.example.com.";
-        entry.source = ZONE_SRC_DB;
+        entry.source = pass == 6 ? ZONE_SRC_CATALOG : ZONE_SRC_DB;
+        entry.is_catalog_member = pass == 6;
         entry.view_name = "default";
         pthread_mutex_init(&entry.writer_lock, NULL);
         pthread_mutex_init(&entry.ixfr_history.lock, NULL);
         init_axfr_zone(test_zone_slot(&entry, 0), "nr.example.com.", "4242");
         atomic_store_explicit(&entry.rcu.active, &test_zone_slot(&entry, 0)->ver, memory_order_release);
         atomic_store_explicit(&entry.serial, 4242, memory_order_release);
-        atomic_store_explicit(&entry.dbcfg, dc, memory_order_release);
+        atomic_store_explicit(&entry.dbcfg, pass < 6 ? dc : NULL, memory_order_release);
         atomic_init(&entry.snapshot_refs, 1);
         g_nr_await_entry = &entry;
         g_nr_recheck = true;
         size_t n = nr_request(req, sizeof(req), "nr.example.com.", 252, -1, false, false);
         nr_run(&rep, req, n, 252, NULL, el, nr_await_stub);
-        if (pass >= 2) {                                                                  /* the same through xfr_out_start(), as msg_serve() begins a transfer */
+        if (tls) {                                                                        /* the same through xfr_out_start(), as msg_serve() begins a transfer */
             msg_peer_t peer = { .client_ip = "127.0.0.1", .client_len = sizeof(struct sockaddr_in) };
             struct sockaddr_in *const from = (struct sockaddr_in *)&peer.client_addr;           /* (the server statement goes by it) */
             from->sin_family = AF_INET;
@@ -1752,7 +1754,7 @@ static void test_axfr_worker_recheck_acl(void) {
             g_nr_way.out = &rep;
             g_nr_way.complete = complete;
         }
-        if (pass == 0 || pass == 2 || pass == 3) {
+        if (pass == 0 || pass == 2 || pass == 3 || pass == 7) {
             assert(rep.nmsgs == 1 && (rep.msg[3] & 0x0F) == 5 && rep.msg[7] == 0);       /* REFUSED, no zone data */
             n = nr_request(req, sizeof(req), "nr.example.com.", 251, 4241, false, false);
             nr_run(&rep, req, n, 251, NULL, el, nr_await_stub);                         /* (an IXFR the same: the apex is not read before the zone's own ACL is known) */

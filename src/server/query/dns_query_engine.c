@@ -5131,7 +5131,8 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     }
     /* allow-transfer applies to an IXFR over UDP as well (BIND xfrout.c ns_xfr_start() checks the transfer ACL first, whatever the transport): the one SOA of a
      * zone that is up to date, or the TC answer, are not for a client that may not transfer.  It used to be answered to anybody who may ask (allow-query). */
-    if (!udp_ixfr_allowed(cfg, zone_cfg_any, view, client_ip, tsig && tsig->status == TSIG_REQ_VALID ? tsig->key : NULL)) {
+    zone_config_t member;
+    if (!udp_ixfr_allowed(cfg, zone_transfer_config(cfg, db_entry, &member), view, client_ip, tsig && tsig->status == TSIG_REQ_VALID ? tsig->key : NULL)) {
       xfr_log_denied(client_ip, qe_client_port(), db_entry->domain, 1, qtype, XD_ACL, 0);
       add_ede(&edns, send_ede, 18, "Query refused due to access control");
       return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 5, 0, 1, &edns, is_tcp, cfg);

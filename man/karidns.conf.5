@@ -8585,11 +8585,15 @@ for every datagram). If the address is unknown the only element that can match
 is \fBany\fR. The answer is refused when either \fBallow\-query\fR or
 \fBallow\-query\-on\fR does not allow the query.
 .IP \(bu 2
-\fB\fBallow\-transfer\fB\fR may be written in \fBoptions\fR and \fBview\fR;
-\fBkey\fR elements, \fB!\fR, nested lists and named lists work as above. See
-"Order of evaluation and \fBtransfer\-acl\-match\fR" below for what changed for
-lists that mix addresses and keys, and "Port and transport of a transfer" for
-what may stand in front of the braces.
+\fB\fBallow\-transfer\fB\fR may be written in \fBoptions\fR and \fBview\fR, and
+holds there for the members of a catalog zone too (one of \fBkaridns.conf\fR or
+a \fBCONSUMER\fR of the database), which have no \fBzone { }\fR of their own: as
+in BIND a member is given to the clients that the list of its view, else that of
+\fBoptions\fR, admits, and to nobody without a list (0.7.x: to nobody, whatever
+the lists said). \fBkey\fR elements, \fB!\fR, nested lists and named lists work
+as above. See "Order of evaluation and \fBtransfer\-acl\-match\fR" below for
+what changed for lists that mix addresses and keys, and "Port and transport of a
+transfer" for what may stand in front of the braces.
 .IP \(bu 2
 \fB\fBallow\-update\fB\fR may be written in \fBoptions\fR and \fBview\fR. A zone
 that is not a primary refuses updates whatever the lists say.

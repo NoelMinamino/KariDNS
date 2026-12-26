@@ -643,6 +643,7 @@ register_test "rrl" "sh" "tests/run_glue_truncation_test.sh" "Additional section
 
 # 7. Catalog Zones (RFC 9432)
 register_test "catalog" "sh" "tests/run_catalog_zone_test.sh" "RFC 9432 Catalog Zone member provisioning"
+register_test "catalog" "sh" "tests/run_catalog_member_transfer_test.sh" "Who may transfer a member of a catalog zone: the allow-transfer of its view, else of options, over TCP, UDP (IXFR) and TLS, also through a view that shares it, as BIND 9.20 (the comparison is a SKIP without named)"
 register_test "catalog" "sh" "tests/run_cve_coo_test.sh" "RFC 9432 CoO tracking under allocation failure"
 
 # 8. DNSTAP Telemetry Logging
