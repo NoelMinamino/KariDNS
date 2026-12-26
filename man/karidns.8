@@ -2021,7 +2021,10 @@ it does not see is not expanded, an NS record that it does not see brings no
 glue, an RRSIG record that it does not see does not come with the RRset, and a
 name that has only hidden names below it does not exist (NXDOMAIN, or the answer
 of a wildcard). One limit: when the first 1000 records below a name are all
-hidden, the search ends there and the answer is NOERROR without data.
+hidden, the search ends there and the answer is NOERROR without data. In a zone
+with NSEC or NSEC3 records a name with hidden names below it exists for
+everybody (NOERROR without data): the signed records say so, and a validating
+resolver would refuse another answer.
 .IP \(bu 2
 \fBCache.\fR A zone with restricted RRs is never served from the response cache,
 so the answer cannot be shared between clients.

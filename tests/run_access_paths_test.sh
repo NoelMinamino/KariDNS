@@ -4,6 +4,7 @@
 #   2  a CNAME into another zone: whether the client's ECS counts is said by the zone that answers
 #   3  an ALIAS, and an NS record with its glue, that the client does not see: neither the address nor the name server comes out
 #   4  a name whose names below are all hidden from the client does not exist for it: NXDOMAIN, and a wildcard answers
+#      In a signed zone (NSEC and NSEC3, dnssec-signzone) it is there, as the signatures say: NODATA that delv validates
 #   5  options { blackhole } holds at the next request of a TCP connection that was there before
 #   6  the built-in CHAOS zones: allow-query of options, not of the view
 # With `named` of BIND 9.20 (NAMED: another binary) 1, 5 and 6 are asked there as well.  About 15 s.
@@ -33,6 +34,18 @@ z go '$ECS-SUBNET-TAG corp 10.99.0.0/16\ngo IN CNAME x.data.test.\n'
 z data '$ECS-SUBNET-TAG corp 10.99.0.0/16\nx IN TXT "for all"\n$ECS-SUBNET "corp"\nx IN TXT "for corp"\n'
 z see '$LOCATION-TAG in 10.0.0.0/8\napp IN TXT "for all"\nboth IN TYPE65401 \\# 17 0674617267657403657874047465737400\nsub IN NS ns-a.sub\nns-a.sub IN A 192.0.2.71\nns-b.sub IN A 192.0.2.72\n*.wild IN TXT "the wildcard"\n$LOCATION "in"\napp IN TYPE65401 \\# 17 0674617267657403657874047465737400\nsub IN NS ns-b.sub\na.dept IN A 192.0.2.73\na.b.wild IN A 192.0.2.74\n$LOCATION ""\nopen.half IN A 192.0.2.75\n$LOCATION "in"\naa.half IN A 192.0.2.76\n'
 z key 'www IN A 192.0.2.80\n'
+# nsec.test and nsec3.test: signed, and then every record of a.dept and a.b.wild for 10.0.0.0/8 only
+SIGNED=""; ANCHORS=""
+if command -v dnssec-signzone >/dev/null 2>&1 && command -v dnssec-keygen >/dev/null 2>&1; then
+    for zn in nsec nsec3; do
+        z $zn 'www IN A 192.0.2.90\na.dept IN A 192.0.2.91\n*.wild IN TXT "the wildcard"\na.b.wild IN A 192.0.2.92\n'
+        ( cd "$W" && dnssec-keygen -q -a ECDSAP256SHA256 -f KSK $zn.test > $zn.ksk 2>/dev/null && dnssec-keygen -q -a ECDSAP256SHA256 $zn.test > /dev/null 2>&1 &&
+          dnssec-signzone -q -S -K . -O full $([ $zn = nsec ] || echo '-3 - -H 0') -o $zn.test -f $zn.signed $zn.zone > /dev/null 2>&1 ) || { SIGNED=""; break; }
+        awk 'BEGIN { print "$LOCATION-TAG in 10.0.0.0/8" } { h = $1 ~ /^a\.(dept|b\.wild)\./; if (h) print "$LOCATION \"in\""; print; if (h) print "$LOCATION \"\"" }' "$W/$zn.signed" > "$W/$zn.zone"
+        ANCHORS="$ANCHORS $zn.test. static-key $(awk '$1 !~ /^;/ { printf "%s %s %s \"", $4, $5, $6; for (i = 7; i <= NF; i++) printf "%s", $i; print "\"" }' "$W/$(cat "$W/$zn.ksk").key");"
+        SIGNED="$SIGNED zone \"$zn.test\" { type primary; file \"$W/$zn.zone\"; };"
+    done
+fi
 # $1: what is in options besides, $2: the views before the one for all
 conf() {
     cat <<EOF
@@ -52,6 +65,7 @@ view "all" { match-clients { any; }; allow-query { any; };
   zone "key.test" { type primary; file "$W/key.zone"; allow-transfer { }; tsig-key "k"; };
   zone "keyacl.test" { type primary; file "$W/key.zone"; allow-transfer { nobody; }; tsig-key "k"; };
   zone "keyonly.test" { type primary; file "$W/key.zone"; tsig-key "k"; };
+  $SIGNED
 };
 EOF
 }
@@ -97,6 +111,16 @@ is "the hidden name itself" "$(status a.dept.see.test A)" "NXDOMAIN"
 is "the name above it" "$(status dept.see.test A)" "NXDOMAIN"
 is "below a wildcard the wildcard answers" "$(short b.wild.see.test TXT)" '"the wildcard"'
 is "a name with one below it that is seen exists" "$(status half.see.test A)" "NOERROR"
+if [ -n "$SIGNED" ]; then
+    echo "trust-anchors {$ANCHORS };" > "$W/anchors"
+    for zn in nsec nsec3; do for q in "dept.$zn.test A" "b.wild.$zn.test TXT"; do
+        is "a signed zone: $q: it exists, and has no data" "$(status $q) $(short $q)" "NOERROR "
+        if command -v delv >/dev/null 2>&1; then
+            o=$(delv @127.0.0.1 -p "$P" -a "$W/anchors" +root="$zn.test." $q 2>&1)
+            echo "$o" | grep -q "negative response, fully validated" && pass "... validated by delv" || fail "... delv: $(echo "$o" | grep "^;" | tr "\n" " " | cut -c1-200)"
+        else echo "  (delv is not installed: not validated)"; fi
+    done; done
+else echo "  (dnssec-signzone of BIND is not installed: no signed zone is asked)"; fi
 
 echo "== 5. blackhole and a connection that is there"
 cat > "$W/tcp.pl" <<'PERL'

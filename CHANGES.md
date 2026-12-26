@@ -105,7 +105,7 @@ Differences from 0.7.2.
 - A database zone without `allow-transfer` / `allow-update` settings of its own refuses transfers and updates: the lists of `options` and `view` are no default for it, as the manual says (0.7.x: they were).
 - An address match list without an element (`{ }`, or an `acl` that is empty) matches nobody, as in BIND 9.20, also in `match-clients`, in `allow-transfer` beside a `tsig-key` and in the `ecs-trusted-resolvers` of a zone (0.7.x: as if the statement were not there).
 - Whether the ECS option of a query counts is decided by the zone that answers, also behind a CNAME or DNAME from another zone (0.7.x: by the first zone).
-- Records with a `$LOCATION` / `$ECS-SUBNET` tag, a tinydns location or a time stamp: an ALIAS, NS or RRSIG record that the client does not see has no effect on its answer, and a name with only such names below it does not exist for it (NXDOMAIN or the wildcard; 0.7.x: NOERROR without data).
+- Records with a `$LOCATION` / `$ECS-SUBNET` tag, a tinydns location or a time stamp: an ALIAS, NS or RRSIG record that the client does not see has no effect on its answer, and a name with only such names below it does not exist for it, except in a signed zone (NXDOMAIN or the wildcard; 0.7.x: NOERROR without data).
 - `blackhole` holds for open TCP connections too: they are closed at the next request, as in BIND 9.20 (0.7.x: only new connections).
 - `version.bind`, `hostname.bind` and `id.server` follow the `allow-query` and `allow-query-on` of `options` alone, as in BIND 9.20 (0.7.x: those of the view, when it had them).
 - The query log is written in batches to a file with `size` too (0.7.x: one system call for each line); the files are the same.

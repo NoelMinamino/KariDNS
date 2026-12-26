@@ -711,8 +711,10 @@ STATIC_TEST bool name_exists_up(const zone_image_t *img, const char *name, const
   const char *before = floor_pos == ZONE_IMAGE_NONE ? NULL : zone_image_name_text(img, zone_image_canon_name(img, floor_pos));
   const char *after = pos >= zone_image_canon_count(img) ? NULL : zone_image_name_text(img, zone_image_canon_name(img, pos));
 
-  // 正規順序で name の次に来る名前が name の下にあれば、name は空の非終端 (ENT).  (one whose names below are all hidden from this client does not exist for it, RFC 4592 2.2.2; *up is the parent then)
-  if (after && domain_name_is_at_or_below(after, name) && !domain_names_match_ci(after, name)) return below_visible(img, name, pos, tinydns_now, client_loc, client_ecs_tag, client_loc_tag);
+  // 正規順序で name の次に来る名前が name の下にあれば、name は空の非終端 (ENT).  (one whose names below are all hidden from this client does not exist for it, RFC 4592 2.2.2; *up is the parent then.  Not in a
+  // zone with NSEC or NSEC3 records: these say to everybody that it exists, and a validator would refuse an answer that says otherwise)
+  if (after && domain_name_is_at_or_below(after, name) && !domain_names_match_ci(after, name))
+    return zone_image_nsec_count(img) > 0 || img->n3_param_rr != ZONE_IMAGE_NONE || below_visible(img, name, pos, tinydns_now, client_loc, client_ecs_tag, client_loc_tag);
   if (up && id == ZONE_IMAGE_NONE) {
     const char *a = before ? common_ancestor(name, before) : NULL, *b = after ? common_ancestor(name, after) : NULL;
     if (!a || (b && b < a)) a = b;                        /* (both point into name: the one further left has more labels) */
