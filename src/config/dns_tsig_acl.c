@@ -895,8 +895,21 @@ const aml_t *config_acl_in_view_own(const server_config_t *cfg, const zone_confi
 
 char *config_transfer_zone_key(const server_config_t *cfg, const zone_config_t *zone, const char *view_name) {
     const zone_ext_t *const x = zext(zone);
-    if (!x->tsig_key || x->db_acl_ceiling || x->rx_allow_transfer) return NULL;
-    return config_acl_in_view_own(cfg, zone, view_name, AML_ACL_TRANSFER, NULL) ? NULL : x->tsig_key;
+    if (!x->tsig_key || x->db_acl_ceiling) return NULL;
+    const aml_t *const own = config_acl_in_view_own(cfg, zone, view_name, AML_ACL_TRANSFER, NULL);
+    if (!own) return x->rx_allow_transfer ? NULL : x->tsig_key;
+    return own->has_addr && (x->transfer_acl_match != ACL_MATCH_ANY || x->rx_transfer_match) ? x->tsig_key : NULL;
+}
+
+/* transfer-acl-match / update-acl-match `any` with the list of an in-view zone: they look at its addresses and its keys apart, and the key that a negated element refuses would come in by its address.  (A configuration
+ * error for the list of the zone, its view or options; the zone behind an in-view one can be found at run time only.)  With `all` the refused key is no key of the list, and an address alone is not enough */
+static int in_view_match(int mode, const aml_t *own) { return mode == ACL_MATCH_ANY && own && own->has_neg_key ? ACL_MATCH_DEFAULT : mode; }
+
+int config_transfer_match(const server_config_t *cfg, const zone_config_t *zone, const char *view_name) {
+    const zone_ext_t *const x = zext(zone);
+    const aml_t *const own = config_acl_in_view_own(cfg, zone, view_name, AML_ACL_TRANSFER, NULL);
+    if (own && x->rx_transfer_match && x->transfer_acl_match == ACL_MATCH_ANY) return ACL_MATCH_DEFAULT;
+    return in_view_match(x->transfer_acl_match, own);
 }
 
 bool query_acl_permits_sa(const server_config_t *cfg, const zone_config_t *zone, const char *view_name, const char *client_ip,
@@ -942,7 +955,7 @@ bool zone_notify_acl_allows(const server_config_t *cfg, const zone_config_t *zon
 }
 
 /* (0.7 M3) what decided, for the debug 1 line of zone_transfer_acl_allows_in_view() */
-static bool transfer_list_decide(const zone_ext_t *x, const char *zk, const aml_t *l, const aml_subject_t *s, const char *key_name, const char **why);
+static bool transfer_list_decide(int mode, const char *zk, const aml_t *l, const aml_subject_t *s, const char *key_name, const char **why);
 static bool transfer_acl_decide(const server_config_t *cfg, const zone_config_t *zcfg, const char *view_name, const char *client_ip,
                                 const char *key_name, const xfr_via_t *via, const char **why) {
     const zone_ext_t *x = zext(zcfg);
@@ -968,26 +981,22 @@ static bool transfer_acl_decide(const server_config_t *cfg, const zone_config_t 
         return false;
     }
     const char *const zk = config_transfer_zone_key(cfg, zcfg, view_name);
-    if (!transfer_list_decide(x, zk, l, &s, key_name, why)) return false;
+    if (!transfer_list_decide(config_transfer_match(cfg, zcfg, view_name), zk, l, &s, key_name, why)) return false;
     if (xfr_tls_proved(&only, via, aml_key_listed(l, key_name) || (zk && key_name && tsig_key_names_equal(key_name, zk)))) return true;
     *why = k_unproved;
     return false;
 }
 
-/* transfer-acl-match / update-acl-match, for this list.  They look at its addresses and its keys apart, which a negated key does not allow: a configuration error for the list of the zone, its view or options.  The list
- * of an in-view zone can be one over a zone that is only found at run time, and it is evaluated in its order then */
-static int match_mode(int mode, const aml_t *l) { return l && l->has_neg_key ? ACL_MATCH_DEFAULT : mode; }
-
-/* zk: config_transfer_zone_key() */
-static bool transfer_list_decide(const zone_ext_t *x, const char *zk, const aml_t *l, const aml_subject_t *subj, const char *key_name, const char **why) {
+/* mode: config_transfer_match(), zk: config_transfer_zone_key() */
+static bool transfer_list_decide(int mode, const char *zk, const aml_t *l, const aml_subject_t *subj, const char *key_name, const char **why) {
     const aml_subject_t s = *subj;
     /* the zone's tsig-key has always been a key that may transfer (a file zone), and with addresses in the list a request had to carry
      * one of the keys as well (address AND key).  That is not something BIND's lists say, so it is left as it was: the order of the
      * list decides who matches, and a zone that has a tsig-key and a list with addresses still needs a request signed with the
-     * tsig-key or a key of the list; without addresses in the list the tsig-key is one more way in. */
-
+     * tsig-key or a key of the list; without addresses in the list the tsig-key is one more way in (not for the list of an in-view zone, where
+     * config_transfer_zone_key() names no key then). */
     bool zk_signed = zk && key_name && tsig_key_names_equal(key_name, zk);
-    const int mode = match_mode(x->transfer_acl_match, l);
+
     if (mode == ACL_MATCH_DEFAULT) {
         int m = l ? aml_match(l, &s) : 0;
         *why = !l ? "no allow-transfer list" : m > 0 ? "a positive element of allow-transfer" : m < 0 ? "a negated element of allow-transfer"
@@ -1035,7 +1044,7 @@ bool zone_update_acl_allows_in_view(const server_config_t *cfg, const zone_confi
     aml_subject_t s;
     uint8_t b[16];
     if (!aml_subject_from_ip(&s, b, client_ip, key_name)) return false;
-    const int mode = match_mode(x->update_acl_match, l);
+    const int mode = in_view_match(x->update_acl_match, l);
     if (mode == ACL_MATCH_DEFAULT) return aml_allows(l, &s);
     bool addr_ok = aml_allows_addr(l, &s);
     bool key_ok = aml_key_listed(l, key_name);

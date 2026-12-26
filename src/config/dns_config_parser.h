@@ -506,6 +506,7 @@ typedef struct zone_ext {
    * zone with, and no condition of a list that somebody else wrote.  Without that line the text is one of 0.7 or before, which leaves conditions of the primary out: the tsig_key then stays the
    * condition it was there, until the zone comes from a newer sender --- */
   bool rx_allow_transfer;
+  bool rx_transfer_match;      /* transfer_acl_match came from the primary too */
   /* --- B8t-2: primary-settings no; ignores the settings the primary sends with the zone (Extended AXFR v3).  Default: they are used. --- */
   bool primary_settings_off;
   /* --- B9a: alias-resolver { <ip> [port <n>]; ... };  the resolvers that expand the ALIAS records of this zone (dns_alias.h).  A zone value
@@ -1198,6 +1199,9 @@ bool db_settings_transfer_open(const zone_ext_t *x, const server_config_t *cfg);
  * Returns the length (0 = nothing to send), (size_t)-1 when it does not fit cap: `out` then has what is sent in its place, allow-transfer
  * { none; }, or is empty for a zone that has no allow-transfer to send. */
 size_t zone_settings_render(const server_config_t *cfg, const zone_config_t *zcfg, bool omit_trusted, char *out, size_t cap);
+/* The ecs-trusted-resolvers statement of that text by itself, with the cut at acl-ceiling (Extended AXFR v2 sends its entries, dns_axfr_ixfr.c).  Returns the length, 0 when there is no list; of one that does not fit cap (at
+ * least 64) `none` is written */
+size_t zone_trusted_render(const server_config_t *cfg, const zone_config_t *zcfg, char *out, size_t cap);
 /* The end of a text with an allow-transfer (since 0.8): the list has every condition of the primary (rx_allow_transfer).  A comment for the earlier versions. */
 #define KARIDNS_SETTINGS_WHOLE "# allow-transfer is complete\n"
 /* the same for a transfer asked for through a view: a shared zone (in-view) can have an allow-transfer of its own there */

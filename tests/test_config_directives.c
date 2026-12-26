@@ -6531,8 +6531,8 @@ static int decide_compare(const server_config_t *p, const zone_config_t *zp, con
 }
 
 /* The same decision made from the text of the list, for a zone of the file: a client is compared with what the manual says and not with the code that decides (primary and secondary can be wrong together).
- * One list, *p behind its brace: > 0 the first element that matches is not negated, < 0 it is, 0 none.  what: REF_ALL, REF_ADDR (no key matches) or REF_KEY (neither an address nor `any` does) */
-enum { REF_ALL, REF_ADDR, REF_KEY };
+ * One list, *p behind its brace: > 0 the first element that matches is not negated, < 0 it is, 0 none.  what: REF_ALL, REF_ADDR (no key matches), REF_KEY (neither an address nor `any` does) or REF_LIVE (> 0: there is a key that is not behind `none`, negated or not) */
+enum { REF_ALL, REF_ADDR, REF_KEY, REF_LIVE };
 #define REF_NN "192.0.2.0/24; key \"k\"; }"
 static int ref_match(const char **p, const char *ip, const char *key, int what) {
     int r = 0;
@@ -6545,6 +6545,7 @@ static int ref_match(const char **p, const char *ip, const char *key, int what) 
         if (**p == '{') {
             (*p)++;
             m = ref_match(p, ip, key, what) > 0;
+            if (what == REF_LIVE) neg = false;
         } else {
             char w[64], kn[8];
             size_t n = strcspn(*p, ";");
@@ -6553,36 +6554,37 @@ static int ref_match(const char **p, const char *ip, const char *key, int what) 
             if (strcmp(w, "nn") == 0) {
                 const char *nn = REF_NN;
                 m = ref_match(&nn, ip, key, what) > 0;
+                if (what == REF_LIVE) neg = false;
             } else if (sscanf(w, "key \"%7[^\"]\"", kn) == 1) {
-                m = what != REF_ADDR && key && strcmp(kn, key) == 0;
+                m = what == REF_LIVE || (what != REF_ADDR && key && strcmp(kn, key) == 0);
+                if (what == REF_LIVE) neg = false;
             } else if (strcmp(w, "any") == 0 || strcmp(w, "none") == 0) {
                 if (w[0] == 'n') neg = !neg;
-                m = what != REF_KEY || neg;                 /* `none` ends the list for a key as well; `any` does not name it */
+                m = what < REF_KEY || neg;                 /* `none` ends the list for a key as well; `any` does not name it */
             } else {
                 char *one[1] = { w };
-                m = what != REF_KEY && check_acl(ip, one, 1);
+                m = what < REF_KEY && check_acl(ip, one, 1);
             }
         }
         if (m && r == 0) r = neg ? -1 : 1;                  /* (read on: the end of the list is still to be found) */
     }
 }
 
+static bool ref_addrs(const char *list) { return !list[strspn(list, " ")] || strpbrk(list, "0123456789") || strstr(list, "any") || strstr(list, "none") || strstr(list, "nn"); }
+
 /* list: of the statement in force, front: what stands before it, match: transfer-acl-match any (1), all (2); zk: the tsig-key of the zone where it counts */
 static bool ref_allows(const char *list, const char *front, int match, const char *zk, const char *ip, const char *key, const xfr_via_t *via) {
     const char *p1 = list, *p2 = list, *p3 = list;
     const int m = ref_match(&p1, ip, key, REF_ALL), a = ref_match(&p2, ip, key, REF_ADDR);
     const bool zs = zk && key && strcmp(zk, key) == 0, k = zs || (key && ref_match(&p3, ip, key, REF_KEY) > 0);
-    const bool addrs = !list[strspn(list, " ")] || strpbrk(list, "0123456789") || strstr(list, "any") || strstr(list, "none") || strstr(list, "nn");
+    const bool addrs = ref_addrs(list);
     if ((strstr(front, "port 53") && via->port != 53) || (strstr(front, "port 853") && via->port != 853)) return false;
     if (strstr(front, "tcp") && via->transport != XFR_OVER_TCP) return false;
     if (strstr(front, "tls") && (via->transport != XFR_OVER_TLS || !(via->client_cert || k))) return false;
-    /* a list with a negated key is not split into addresses and keys */
-    if (match == 0 || strstr(list, "!key") || strstr(list, "!{ key") || strstr(list, "!nn")) return zk && addrs ? m > 0 && k : m > 0 || zs;
-    bool keys = zk != NULL;                                 /* a kind of entry that is not there is not asked for: does the list take some key? */
-    for (int i = 0; i < 2; i++) {
-        const char *p4 = list;
-        keys = keys || ref_match(&p4, ip, i ? "k" : "j", REF_KEY) > 0;
-    }
+    /* `any` does not split a list with a negated key into addresses and keys */
+    if (match == 0 || (match == 1 && (strstr(list, "!key") || strstr(list, "!{ key") || strstr(list, "!nn")))) return zk && addrs ? m > 0 && k : m > 0 || zs;
+    const char *p4 = list;
+    const bool keys = zk || ref_match(&p4, ip, NULL, REF_LIVE) > 0;      /* a kind of entry that is not there is not asked for */
     if (addrs && keys) return match == 1 ? a > 0 || k : a > 0 && k;
     return addrs ? a > 0 : keys && k;
 }
@@ -6674,12 +6676,23 @@ static void test_secondary_decides_as_primary(void) {
         zone_config_t *z = db_zone_from(set);
         if (z) (void)zone_settings_render(&p, z, false, text, sizeof(text));
         CHECK_MSG(z && strstr(text, ecs[i].sent), "%s ceiling { %s }: sent %s", set, ecs[i].ceiling, text);
+        CHECK_MSG(z && zone_trusted_render(&p, z, text, sizeof(text)) == strlen(ecs[i].sent) && strcmp(text, ecs[i].sent) == 0, "%s ceiling { %s }: by itself %s", set, ecs[i].ceiling, text);      /* (Extended AXFR v2) */
         free_zone_config(z);
         free_server_config_fields(&p);
     }
     if (parse_ok("options { ecs-trusted-resolvers { !none; }; }; " ZONE_MIN, &p)) {
         (void)zone_settings_render(&p, first_zone(&p), false, text, sizeof(text));
         CHECK_MSG(strstr(text, "ecs-trusted-resolvers { any; };\n"), "%s", text);
+        CHECK(zone_trusted_render(&p, NULL, text, sizeof(text)) > 0 && strcmp(text, "ecs-trusted-resolvers { any; };\n") == 0);
+        free_server_config_fields(&p);
+    }
+
+    if (parse_ok("options { ecs-trusted-resolvers { 192.0.2.1; 192.0.2.2; 192.0.2.3; 192.0.2.4; }; }; " ZONE_MIN, &p)) {      /* a list that does not fit is not cut short */
+        CHECK(zone_trusted_render(&p, first_zone(&p), text, 64) > 0 && strcmp(text, "ecs-trusted-resolvers { none; };\n") == 0);
+        free_server_config_fields(&p);
+    }
+    if (parse_ok(ZONE_MIN, &p)) {
+        CHECK(zone_trusted_render(&p, first_zone(&p), text, sizeof(text)) == 0 && text[0] == '\0');
         free_server_config_fields(&p);
     }
 
@@ -6833,7 +6846,7 @@ static void test_secondary_decides_as_primary(void) {
         if (zp && where >= 3) {
             by_text++;
             stubs += stub;
-            if (ref_compare(&p, zp, "w", l, fr, !m[0] ? 0 : strstr(m, "any") ? 1 : 2, tk && !stub ? "k" : NULL, conf)) wrong++;
+            if (ref_compare(&p, zp, "w", l, fr, !m[0] ? 0 : strstr(m, "any") ? 1 : 2, tk && (!stub || (where < 8 && ref_addrs(l) && !strstr(m, "any"))) ? "k" : NULL, conf)) wrong++;
         }
         if (strict >= 0) {
             compared++;

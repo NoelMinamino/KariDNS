@@ -294,10 +294,10 @@ axfr_ok $PV 127.0.0.3 inh.test && fail "V8: AXFR of inh.test from 127.0.0.3 was 
 axfr_ok $PV 127.0.0.3 inh2.test && pass "V9: neither the in-view zone nor the owner zone has a list: the referencing view's allow-transfer decides (127.0.0.3)" || fail "V9: AXFR of inh2.test from 127.0.0.3"
 axfr_ok $PV 127.0.0.2 inh2.test && pass "V10: ... and the owner view's applies to its own clients (127.0.0.2)" || fail "V10: AXFR of inh2.test from 127.0.0.2"
 
-# the zone's tsig-key and the in-view zone's own allow-transfer: that list decides alone
+# the zone's tsig-key and the in-view zone's own allow-transfer: no way in by itself, but asked for beside an address
 axfr_key() { "$DAG" "$3" AXFR @127.0.0.1 -p "$1" -b "$2" -y "hmac-sha256:$4:$TKSEC" +tcp +nohexdump 2>&1 | grep -q "www.$3"; }
 axfr_ok $PV 127.0.0.2 tk.test && fail "V10b: the owner view gave tk.test to an address without the zone's tsig-key" || { axfr_key $PV 127.0.0.2 tk.test tk && pass "V10b: through the owner view the zone's list and its tsig-key decide together" || fail "V10b: AXFR of tk.test signed with tk"; }
-axfr_ok $PV 127.0.0.3 tk.test && pass "V10c: the in-view zone's list lets 127.0.0.3 in; the zone's tsig-key is no condition beside it" || fail "V10c: AXFR of tk.test from 127.0.0.3"
+axfr_ok $PV 127.0.0.3 tk.test && fail "V10c: an address of the in-view zone's list got tk.test without the zone's tsig-key (0.7 refused it)" || { axfr_key $PV 127.0.0.3 tk.test tk && pass "V10c: an address of the in-view zone's list needs the zone's tsig-key" || fail "V10c: AXFR of tk.test from 127.0.0.3 signed with tk"; }
 axfr_key $PV 127.0.0.4 tk.test tk && fail "V10d: the zone's tsig-key let in an address that the in-view zone's list does not have" || pass "V10d: ... and an address that it does not have stays out with the key"
 axfr_key $PV 127.0.0.3 tk2.test tk && fail "V10e: the zone's tsig-key let in a client whom the in-view zone's list { key tk2; } does not name" || pass "V10e: the zone's tsig-key is no way in beside the in-view zone's { key tk2; }"
 axfr_key $PV 127.0.0.3 tk2.test tk2 && pass "V10f: the key of that list is" || fail "V10f: AXFR of tk2.test signed with tk2"

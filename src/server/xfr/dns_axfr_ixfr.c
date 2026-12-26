@@ -2757,15 +2757,21 @@ static int xfr_copy_config_tags(xfr_copies_t *c, const zone_image_t *img, const 
   return 0;
 }
 
-/* The trusted resolvers of the configuration, copied (read section held).  -1: out of memory. */
-static int xfr_copy_trusted(xfr_copies_t *c, char *const *list, int count) {
-  if (!list || count <= 0) return 0;
+/* The trusted resolvers of the configuration for a version 2 stream, copied (read section held): the entries that version 3 sends in the settings, so those of a database zone are cut at acl-ceiling.  -1: out of memory. */
+static int xfr_copy_trusted(xfr_copies_t *c, const server_config_t *cfg, const zone_config_t *zcfg) {
+  const int own = zext(zcfg)->ecs_trusted_resolvers_count, count = own > 0 ? own : cfg->ecs_trusted_resolvers_count;
+  if (count <= 0) return 0;
+  const size_t cap = 64 + (size_t)count * 64;      /* (an entry is an address with its prefix) */
+  char *text = malloc(cap), *save = NULL;
   c->trusted = calloc((size_t)count, sizeof(char *));
-  if (!c->trusted) return -1;
-  c->ntrusted = count;                     /* (xfr_copies_free() frees what was copied when a strdup() fails) */
-  for (int i = 0; i < count; i++)
-    if (list[i] && !(c->trusted[i] = strdup(list[i]))) return -1;
-  return 0;
+  int rc = text && c->trusted ? 0 : -1;
+  if (rc == 0 && zone_trusted_render(cfg, zcfg, text, cap) > 0)
+    for (char *e = strtok_r(strchr(text, '{') + 1, " ;}\n", &save); e && rc == 0 && c->ntrusted < count; e = strtok_r(NULL, " ;}\n", &save)) {
+      if ((c->trusted[c->ntrusted] = strdup(e)) != NULL) c->ntrusted++;
+      else rc = -1;
+    }
+  free(text);
+  return rc;
 }
 
 static int axfr_emit_settings(axfr_emit_ctx_t *ec, const xfr_copies_t *c) {
@@ -3256,10 +3262,7 @@ uint8_t send_axfr_response_in_view(const xfr_out_t *out, const char *qname, uint
   }
   if (!start_why && !send_ixfr && is_extended_axfr && !v3 && zattr.bind_ecs_trusted_resolver_count == 0) {
     server_config_t *tcfg = acquire_config_snapshot();
-    const zone_config_t *tzcfg = tcfg ? zone_entry_config(tcfg, entry) : NULL;
-    char *const *list = (tzcfg && zext(tzcfg)->ecs_trusted_resolvers) ? zext(tzcfg)->ecs_trusted_resolvers : (tcfg ? tcfg->ecs_trusted_resolvers : NULL);
-    const int count = (tzcfg && zext(tzcfg)->ecs_trusted_resolvers) ? zext(tzcfg)->ecs_trusted_resolvers_count : (tcfg ? tcfg->ecs_trusted_resolvers_count : 0);
-    if (xfr_copy_trusted(&cp, list, count) != 0) start_why = "out of memory copying the trusted resolvers for the transfer";
+    if (tcfg && xfr_copy_trusted(&cp, tcfg, zone_entry_config(tcfg, entry)) != 0) start_why = "out of memory copying the trusted resolvers for the transfer";
     if (tcfg) release_config_snapshot(tcfg);
   }
 start_done:

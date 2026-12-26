@@ -11409,6 +11409,7 @@ static void rs_transfer(rs_t *r, const server_config_t *cfg, const zone_config_t
     return;
   }
   char *const zone_key = config_transfer_zone_key(cfg, zcfg, view_name);
+  const int match = config_transfer_match(cfg, zcfg, view_name);
   if (!l && !flat && !x->acl.transfer && !zone_key) return;
   if (!l && !flat) l = config_transfer_acl_for(cfg, zcfg, view_name, &only);
   char stmt[64];
@@ -11424,15 +11425,38 @@ static void rs_transfer(rs_t *r, const server_config_t *cfg, const zone_config_t
     wz = zone_key ? rs_keys(r, &zone_key, 1, NULL) : 0;
   }
   /* a BIND list lets a client in by its address or by its key; the flat lists of the secondary would ask for both */
-  const bool either = x->transfer_acl_match == ACL_MATCH_ANY ||
-                      (x->transfer_acl_match == ACL_MATCH_DEFAULT && decides && decides->has_addr && decides->has_live_key && !decides->has_neg_elem && !zone_key);
+  const bool either = match == ACL_MATCH_ANY ||
+                      (match == ACL_MATCH_DEFAULT && decides && decides->has_addr && decides->has_live_key && !decides->has_neg_elem && !zone_key);
   /* where both are asked for, addresses that let nobody in (`none`) let nobody in with a key either */
   const bool no_addr = !either && wa == 0 && (decides ? decides->has_addr : x->allow_transfer_count > 0);
   const bool nobody = bad || wa < 0 || wk < 0 || wz < 0 || wa + wk + wz == 0 || no_addr;
   rs_list_end(r, start, nobody);
   if (nobody) return;                       /* (`any` beside `none` would let the key of a secondary in that counts its tsig-key) */
   if (either) rs_add(r, "transfer-acl-match any;\n");
-  else if (x->transfer_acl_match == ACL_MATCH_ALL) rs_add(r, "transfer-acl-match all;\n");
+  else if (match == ACL_MATCH_ALL) rs_add(r, "transfer-acl-match all;\n");
+}
+
+/* ecs-trusted-resolvers: the list the zone has, else options'.  That of a database zone also has to pass the ceiling (dns_edns_ecs.c); without a ceiling nobody is trusted */
+static void rs_trusted(rs_t *r, const server_config_t *cfg, const zone_ext_t *x) {
+  const bool own = x->ecs_trusted_resolvers_count > 0;
+  char *const *const tl = own ? x->ecs_trusted_resolvers : cfg->ecs_trusted_resolvers;
+  const int tn = own ? x->ecs_trusted_resolvers_count : cfg->ecs_trusted_resolvers_count;
+  if (tn <= 0 || !tl) return;
+  if (x->db_acl_ceiling && !db_acl_ceiling_configured(cfg)) {
+    rs_add(r, "ecs-trusted-resolvers { none; };\n");
+    return;
+  }
+  rs_add(r, "ecs-trusted-resolvers {");
+  const size_t start = r->len;
+  rs_list_end(r, start, rs_addrs(r, tl, tn, x->db_acl_ceiling && own ? cfg : NULL) <= 0);
+}
+
+size_t zone_trusted_render(const server_config_t *cfg, const zone_config_t *zcfg, char *out, size_t cap) {
+  rs_t r = { out, cap, 0, false };
+  out[0] = '\0';
+  rs_trusted(&r, cfg, zext(zcfg));
+  if (r.ovf) snprintf(out, cap, "ecs-trusted-resolvers { none; };\n");
+  return strlen(out);
 }
 
 size_t zone_settings_render(const server_config_t *cfg, const zone_config_t *zcfg, bool omit_trusted, char *out, size_t cap) {
@@ -11444,26 +11468,11 @@ size_t zone_settings_render_in_view(const server_config_t *cfg, const zone_confi
   out[0] = '\0';
   const zone_ext_t *x = zext(zcfg);
   rs_t r = { out, cap, 0, false };
-  /* a database zone's ACLs also have to pass the ceiling (dns_tsig_acl.c); without a ceiling they refuse everybody */
-  bool ceil = x->db_acl_ceiling;
-  bool no_ceiling = ceil && !db_acl_ceiling_configured(cfg);
 
   rs_transfer(&r, cfg, zcfg, view_name);
   const bool transfer = r.len > 0 || r.ovf;
 
-  /* ecs-trusted-resolvers: the list the zone has, else options' (the zone's data may carry its own list: omit_trusted) */
-  if (!omit_trusted) {
-    char *const *tl = x->ecs_trusted_resolvers_count > 0 ? x->ecs_trusted_resolvers : cfg->ecs_trusted_resolvers;
-    int tn = x->ecs_trusted_resolvers_count > 0 ? x->ecs_trusted_resolvers_count : cfg->ecs_trusted_resolvers_count;
-    if (tn > 0 && tl) {
-      if (no_ceiling) rs_add(&r, "ecs-trusted-resolvers { none; };\n");
-      else {
-        rs_add(&r, "ecs-trusted-resolvers {");
-        const size_t start = r.len;
-        rs_list_end(&r, start, rs_addrs(&r, tl, tn, ceil && x->ecs_trusted_resolvers_count > 0 ? cfg : NULL) <= 0);
-      }
-    }
-  }
+  if (!omit_trusted) rs_trusted(&r, cfg, x);            /* (the zone's data may carry its own list) */
 
   additional_from_auth_t afa = x->additional_from_auth_specified ? x->additional_from_auth : cfg->additional_from_auth;
   if (x->additional_from_auth_specified || afa != ADDITIONAL_AUTH_YES)
@@ -11713,7 +11722,10 @@ zone_config_t *zone_config_with_received_in_view(const char *domain, const char 
       return NULL;
     }
     x->rx_allow_transfer = rx->rx_allow_transfer;
-    if (b->transfer_acl_match == ACL_MATCH_DEFAULT) x->transfer_acl_match = rx->transfer_acl_match;
+    if (b->transfer_acl_match == ACL_MATCH_DEFAULT) {
+      x->transfer_acl_match = rx->transfer_acl_match;
+      x->rx_transfer_match = true;
+    }
   }
   if (rx && b->ecs_trusted_resolvers_count == 0 && rx->ecs_trusted_resolvers_count > 0) {
     for (int i = 0; i < x->ecs_trusted_resolvers_count; i++) free(x->ecs_trusted_resolvers[i]);

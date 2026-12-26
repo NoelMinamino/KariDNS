@@ -772,7 +772,8 @@ static const struct { const char *list, *more; bool in, in_k1, in_k2, out, out_k
     { "!{ none; key k1; }; 192.0.2.0/24; key k1; ", "", true, true, true, false, true, false, true },
 };
 
-static void via_check(const server_config_t *cfg, const zone_config_t *z, const char *view, const char *path, size_t f, size_t l, bool flat) {
+/* also: k1 has to have signed beside an address of the list (the tsig-key of the zone behind an in-view one), and is then a proof over TLS */
+static void via_check_with(const server_config_t *cfg, const zone_config_t *z, const char *view, const char *path, size_t f, size_t l, bool flat, bool also) {
     const struct { const char *ip, *key; bool list; } who[] = {
         { IN, NULL, k_lists[l].in }, { IN, "k1", k_lists[l].in_k1 }, { IN, "k2", k_lists[l].in_k2 },
         { OUT, NULL, k_lists[l].out }, { OUT, "k1", k_lists[l].out_k1 }, { OUT, "k2", k_lists[l].out_k2 },
@@ -780,8 +781,8 @@ static void via_check(const server_config_t *cfg, const zone_config_t *z, const 
     for (size_t w = 0; w < sizeof(who) / sizeof(who[0]); w++) {
         for (int v = 0; v < NVIA; v++) {
             /* over a list with transport tls everybody has a certificate or has signed with a key that the list or the zone names (RFC 9103 7.5); another key of the configuration, k2, is none */
-            const bool proved = !k_front[f].tls || k_via[v].client_cert || (who[w].key && k_lists[l].names && strcmp(who[w].key, "k1") == 0);
-            const bool want = k_front[f].fits[v] && who[w].list && proved;
+            const bool proved = !k_front[f].tls || k_via[v].client_cert || (who[w].key && (k_lists[l].names || also) && strcmp(who[w].key, "k1") == 0);
+            const bool want = k_front[f].fits[v] && who[w].list && proved && (!also || (who[w].key && strcmp(who[w].key, "k1") == 0));
             const bool got = flat ? zone_transfer_acl_allows(cfg, z, who[w].ip, who[w].key, &k_via[v]) : zone_transfer_acl_allows_in_view(cfg, z, view, who[w].ip, who[w].key, &k_via[v]);
             g_checks++;
             if (got == want) continue;
@@ -791,6 +792,8 @@ static void via_check(const server_config_t *cfg, const zone_config_t *z, const 
         }
     }
 }
+
+static void via_check(const server_config_t *cfg, const zone_config_t *z, const char *view, const char *path, size_t f, size_t l, bool flat) { via_check_with(cfg, z, view, path, f, l, flat, false); }
 
 #define LISTEN "tls t { cert-file \"c\"; key-file \"k\"; ca-file \"ca\"; }; options { listen-on { any; }; listen-on tls t { any; }; listen-on port 854 tls t { any; }; "
 
@@ -901,9 +904,9 @@ static void test_refused_key_is_not_listed(void) {
     CHECK(!aml_key_listed(NULL, "k1") && !aml_lists_key(NULL));
 }
 
-/* in-view-settings view: the list that the stub writes decides alone.  The tsig-key of the zone (the key of its primary, or one that a file zone lets in through its own view) is neither a way in, nor a
- * condition, nor a proof over TLS; a stub without a list leaves the zone's list and key as they are */
-static void test_stub_list_decides_alone(void) {
+/* in-view-settings view, a list of the stub's own: over a database zone it decides alone.  Over a zone of the file the zone's tsig-key is no way in by itself, but what a request that comes by an address of the list has to be signed
+ * with, as in 0.7 (or a key of the list).  A stub without a list leaves the zone's list and key as they are */
+static void test_stub_list(void) {
     printf("[TEST] the allow-transfer of an in-view zone and the tsig-key of the zone it shares\n");
     static const char *const owner[] = {      /* the zone in v1; the last three come at run time (the settings of a primary, a zone of the database, the settings of a primary of 0.7) */
         "type master; file \"z\"; tsig-key k1;", "type master; file \"z\"; tsig-key k1; allow-transfer { 192.0.2.0/24; };", "type slave; masters { 198.51.100.9; }; tsig-key k1;",
@@ -938,11 +941,12 @@ static void test_stub_list_decides_alone(void) {
                     z = rx ? merged : &dz;
                 }
                 CHECK(z && zext(z)->tsig_key);
-                via_check(&cfg, z, "v2", db ? "a stub over a database zone" : rx ? "a stub over received settings" : "a stub over a zone of the file", f, l, false);
-                /* the secondaries behind this view are told the same: the key is not in the list */
+                const bool cond = !db && (k_lists[l].list[0] == 0 || strpbrk(k_lists[l].list, ".") || strstr(k_lists[l].list, "any") || strstr(k_lists[l].list, "none"));
+                via_check_with(&cfg, z, "v2", db ? "a stub over a database zone" : rx ? "a stub over received settings" : "a stub over a zone of the file", f, l, false, cond);
+                /* the secondaries behind this view are told the same */
                 const size_t len = zone_settings_render_in_view(&cfg, z, "v2", false, out, sizeof(out));
                 CHECK(len > 0 && len < sizeof(out) && strstr(out, "allow-transfer"));
-                if (!strstr(k_lists[l].list, "k1")) CHECK(!strstr(out, "k1"));
+                if (!strstr(k_lists[l].list, "k1")) CHECK((strstr(out, "k1") != NULL) == (cond && k_lists[l].in && !strstr(k_lists[l].list, "!")));
                 if (k_lists[l].in && !strstr(k_lists[l].list, "!")) CHECK(strstr(out, xfr_only_text(&(xfr_only_t){ 0, XFR_OVER_ANY }, front, sizeof(front))) != NULL);
                 /* through the owner's view, and one whose stub has no list: the key counts where it always did */
                 for (int v = 0; v < 2; v++) {
@@ -957,7 +961,7 @@ static void test_stub_list_decides_alone(void) {
             }
         }
     }
-    /* transfer-acl-match and update-acl-match of the zone go with the list of the stub, but not with one that has a negated key: the key that it refuses is refused */
+    /* transfer-acl-match and update-acl-match of the zone go with the list of the stub, but `any` not with one that has a negated key: the key that it refuses is refused.  (`all` finds no key that it takes) */
     for (int m = 0; m < 3; m++) {
         static const char *const match[] = { "", "transfer-acl-match any; update-acl-match any;", "transfer-acl-match all; update-acl-match all;" };
         char txt[2048];
@@ -971,15 +975,42 @@ static void test_stub_list_decides_alone(void) {
             static const char *const key[] = { NULL, "k1", "k2" };
             for (int k = 0; k < 6; k++) {
                 const char *const ip = k < 3 ? IN : OUT;
-                const bool in = k < 3, k1 = k % 3 == 1, want = !u ? in && !k1 : m == 2 ? in && k1 : in || k1;
+                const bool in = k < 3, k1 = k % 3 == 1, want = !u ? m < 2 && in && !k1 : m == 2 ? in && k1 : in || k1;
                 CHECK(zone_transfer_acl_allows_in_view(&cfg, z, "v2", ip, key[k % 3], &k_via[T53]) == want && zone_update_acl_allows_in_view(&cfg, z, "v2", ip, key[k % 3]) == want);
             }
         }
         free_server_config_fields(&cfg);
     }
-    /* a stub over TLS needs a key of its own list or a ca-file, whatever the key of the zone */
-    CHECK(rejects(KEYS "tls t { cert-file \"c\"; key-file \"k\"; }; options { listen-on tls t { any; }; }; view \"v1\" { match-clients { none; }; zone \"n.test\" { type master; file \"z\"; tsig-key k1; }; };"
-                  "view \"v2\" { match-clients { any; }; in-view-settings view; zone \"n.test\" { in-view \"v1\"; allow-transfer transport tls { any; }; }; };"));
+    /* `any` of the zone takes the condition away, and the key is not named then; one that came from the primary goes with its list only */
+    for (int m = 0; m < 4; m++) {
+        static const char *const own[] = { "", "transfer-acl-match any;", "transfer-acl-match all;", "" };
+        char txt[2048], out[1024], err[200] = "";
+        server_config_t cfg;
+        snprintf(txt, sizeof(txt), KEYS "view \"v1\" { match-clients { none; }; zone \"n.test\" { type slave; masters { 198.51.100.9; }; tsig-key k1; %s }; };"
+                 "view \"v2\" { match-clients { any; }; in-view-settings view; zone \"n.test\" { in-view \"v1\"; allow-transfer { 192.0.2.0/24; }; }; };", own[m]);
+        CHECK(parse_cfg(txt, &cfg));
+        const zone_config_t *z = config_find_zone_any_view(&cfg, "n.test");
+        static const char set[] = "allow-transfer { 10.0.0.0/8; key \"k2\"; };\ntransfer-acl-match any;\n" KARIDNS_SETTINGS_WHOLE;
+        zone_ext_shared_t *const sh = m == 3 ? db_settings_parse(set, sizeof(set) - 1, err, sizeof(err)) : NULL;
+        zone_config_t *const merged = sh ? zone_config_with_received("n.test.", z, &sh->ext, &cfg, err, sizeof(err)) : NULL;
+        CHECK(m != 3 || merged);
+        if (merged) z = merged;
+        CHECK(zone_transfer_acl_allows_in_view(&cfg, z, "v2", IN, NULL, &k_via[T53]) == (m == 1) && zone_transfer_acl_allows_in_view(&cfg, z, "v2", IN, "k1", &k_via[T53]) &&
+              zone_transfer_acl_allows_in_view(&cfg, z, "v2", IN, "k2", &k_via[T53]) == (m == 1) && !zone_transfer_acl_allows_in_view(&cfg, z, "v2", OUT, "k1", &k_via[T53]));
+        CHECK(m != 3 || zone_transfer_acl_allows_in_view(&cfg, z, "v1", OUT, "k2", &k_via[T53]));
+        CHECK(zone_settings_render_in_view(&cfg, z, "v2", false, out, sizeof(out)) > 0 && (strstr(out, "k1") != NULL) == (m != 1) && (strstr(out, "-match any") != NULL) == (m == 1));
+        free_zone_config(merged);
+        zone_ext_shared_unref(sh);
+        free_server_config_fields(&cfg);
+    }
+    /* a stub over TLS needs a key or a ca-file; the zone's tsig-key is one where it is asked for */
+    for (int m = 0; m < 3; m++) {
+        static const char *const own[] = { "", "tsig-key k1; transfer-acl-match any;", "tsig-key k1;" };
+        char txt[2048];
+        snprintf(txt, sizeof(txt), KEYS "tls t { cert-file \"c\"; key-file \"k\"; }; options { listen-on tls t { any; }; }; view \"v1\" { match-clients { none; }; zone \"n.test\" { type master; file \"z\"; %s }; };"
+                 "view \"v2\" { match-clients { any; }; in-view-settings view; zone \"n.test\" { in-view \"v1\"; allow-transfer transport tls { any; }; }; };", own[m]);
+        CHECK(rejects(txt) == (m < 2));
+    }
 }
 
 /* A client certificate counts by the configuration in force: the listener that the connection came by, its ca-file, and the reload that this ca-file is from */
@@ -1124,7 +1155,7 @@ int main(void) {
     test_no_address_text();
     test_transfer_port_transport();
     test_refused_key_is_not_listed();
-    test_stub_list_decides_alone();
+    test_stub_list();
     test_client_cert();
     test_transfer_front_errors();
     printf("[*] %d checks, %d failed\n", g_checks, g_failed);
