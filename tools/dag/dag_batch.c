@@ -56,15 +56,21 @@ static int run_batch_line_args(const query_spec_t *spec, int argc, char **argv, 
             rc = execute_query_spec(&local_spec);
             finish_query_tuple(&local_spec);
         }
-        if (rc != 0) last_rc = rc;
+        last_rc = dag_exit_after(last_rc, rc);
         free_query_opts(&local_spec.qo);
     }
     free_query_opts(&line_spec.qo);
     return last_rc;
 }
 
-/* The line in dig's spelling of the +options (+v = +vc, +sh... see dag_plus_opts.h): the full names are what the code above and the parser read. */
-static int run_batch_line(const query_spec_t *spec, int argc, char **argv, int line_num, bool first) {
+/* The line in dig's spelling of the +options (+v = +vc, +sh... see dag_plus_opts.h): the full names are what the code above and the parser read.
+ * *stop: a value dig cannot read ends the batch here (the lines before it have run). */
+static int run_batch_line(const query_spec_t *spec, int argc, char **argv, int line_num, bool first, bool *stop) {
+    const int bad_value = dag_check_values(argc, argv, dag_arg_consume_count);
+    if (bad_value) {
+        *stop = true;
+        return bad_value;
+    }
     char **av = malloc(((size_t)argc + 1) * sizeof(*av));
     if (!av) return 1;
     for (int i = 0; i <= argc; i++) av[i] = argv[i];
@@ -77,8 +83,8 @@ static int run_batch_line(const query_spec_t *spec, int argc, char **argv, int l
     return rc;
 }
 
-/* Returns the exit status of the last query that failed (0 when all succeeded), like several queries given on
- * the command line; dig also exits with 9 when the servers of a batch line could not be reached.
+/* Returns the exit status as dig does (dag_exit_after(), as for several queries on the command line): 9 if the last
+ * query could not reach a server or its answer was cut, 0 after a later one that did, and any other failure stays.
  * Like dig, lines starting with '#', ';' or a line end are skipped only before the first query; later lines are
  * always queries (dig reads them without that check), e.g. "; note" queries ";." and "note.". */
 int execute_batch_spec(const query_spec_t *spec) {
@@ -116,8 +122,13 @@ int execute_batch_spec(const query_spec_t *spec) {
             }
         }
         if (has_cli_only_opt) continue;
-        int rc = run_batch_line(spec, line_argc, line_argv, line_num, lines_run++ == 0);
-        if (rc != 0) last_rc = rc;
+        bool stop = false;
+        int rc = run_batch_line(spec, line_argc, line_argv, line_num, lines_run++ == 0, &stop);
+        if (stop) {   /* (dig: a usage error is 10; after fatal() an earlier failure's status stays) */
+            if (rc == 10 || last_rc == 0) last_rc = rc;
+            break;
+        }
+        last_rc = dag_exit_after(last_rc, rc);
     }
     fclose(bf);
     return last_rc;

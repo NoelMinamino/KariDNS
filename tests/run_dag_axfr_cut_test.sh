@@ -4,7 +4,7 @@
 # dag printed the records that had come, its statistics, and ended with status 0: a script took a part of a zone for the zone.
 #   1. the servers of tests/mock_xfr_cut.pl (a transfer that goes wrong in one way each): the exit status and the last words of dag, over TCP; needs no dig
 #   2. the same, and what is printed, against dig 9.20 for TCP and TLS, AXFR and IXFR, +short, +yaml, +onesoa, +tries=2, a TSIG key (SKIP without dig 9.20; TLS without IO::Socket::SSL)
-#   3. dag -f, two queries on a line, --replay
+#   3. dag -f, two queries on a line (the exit status of several, as dig 9.20), --replay
 #   4. how long dag waits, as dig 9.20: +time for each message as a whole (10 s without it), 30 s for a TLS handshake, however the octets of a TLS record come (tests/mock_tls_pieces.pl);
 #      a kept connection (+keepopen) that says nothing in time is not opened again
 # Bounded waits only.  SKIP without perl.
@@ -158,18 +158,32 @@ fi
 
 # ---------------------------------------------------------------- 3. several queries, --replay
 B=$FAILED
-# the status is that of the last query that failed (docs/dag.md)
-# shellcheck disable=SC2086
-{
-"$DAG" -r @127.0.0.1 -p "$P" +nohexdump $O eof1.zone.test AXFR ok.zone.test AXFR > "$W/out" 2>&1 < /dev/null; rc=$?
-[ "$rc" -eq 9 ] && [ "$(grep -c SOA "$W/out")" -eq 3 ] || fail "two transfers on a line, the first is cut: status $rc: $(cat "$W/out")"
-printf 'ok.zone.test AXFR\neof1.zone.test AXFR\nok.zone.test AXFR\n' > "$W/batch"
-"$DAG" -r @127.0.0.1 -p "$P" +nohexdump $O -f "$W/batch" > "$W/out" 2>&1 < /dev/null; rc=$?
-[ "$rc" -eq 9 ] && [ "$(grep -c SOA "$W/out")" -eq 5 ] || fail "dag -f, the second of three is cut: status $rc: $(cat "$W/out")"
-printf 'eof1.zone.test AXFR\nok.zone.test AXFR\n' > "$W/batch"
-"$DAG" -r @127.0.0.1 -p "$P" +nohexdump +keepopen $O -f "$W/batch" > "$W/out" 2>&1 < /dev/null; rc=$?
-[ "$rc" -eq 9 ] && [ "$(grep -c SOA "$W/out")" -eq 3 ] || fail "dag -f +keepopen, the first is cut: status $rc: $(cat "$W/out")"
+# the status of several queries is as in dig: 9 if the last one could not be had, 0 after a later one that was (docs/dag.md)
+HAVE_DIG=""
+"$DIG" -v 2>&1 | grep -q 'DiG 9\.20\.' && HAVE_DIG=1
+# several WANT SOAS ARGS: dag ends with status WANT after SOAS lines with a SOA, and so does dig 9.20 if it is here
+several() {
+    want=$1; soas=$2; shift 2
+    # shellcheck disable=SC2086
+    "$DAG" -r @127.0.0.1 -p "$P" +nohexdump $O "$@" > "$W/out" 2>&1 < /dev/null; rc=$?
+    [ "$rc" -eq "$want" ] && [ "$(grep -c SOA "$W/out")" -eq "$soas" ] || fail "dag $*: status $rc, not $want: $(cat "$W/out")"
+    [ -n "$HAVE_DIG" ] || return 0
+    # shellcheck disable=SC2086
+    "$DIG" -r @127.0.0.1 -p "$P" $O "$@" > "$W/out" 2>&1 < /dev/null; rc=$?
+    [ "$rc" -eq "$want" ] || fail "dig $*: status $rc, not $want: $(cat "$W/out")"
 }
+several 0 3 eof1.zone.test AXFR ok.zone.test AXFR
+several 9 3 ok.zone.test AXFR eof1.zone.test AXFR
+printf 'ok.zone.test AXFR\neof1.zone.test AXFR\nok.zone.test AXFR\n' > "$W/batch"
+several 0 5 -f "$W/batch"
+printf 'ok.zone.test AXFR\neof1.zone.test AXFR\n' > "$W/batch"
+several 9 3 -f "$W/batch"
+printf 'eof1.zone.test AXFR\nok.zone.test AXFR\n' > "$W/batch"
+several 0 3 +keepopen -f "$W/batch"
+# a value dig cannot read: nothing of the command line runs; in a batch file the lines before it have run
+several 10 0 ok.zone.test AXFR ok.zone.test AXFR +time=x
+printf 'ok.zone.test AXFR\nok.zone.test AXFR +time=x\nok.zone.test AXFR\n' > "$W/bad"
+several 10 2 -f "$W/bad"
 # one server: +short prints data only; +yaml documents only, for a list of servers too
 for a in "ok.zone.test AXFR" "ok.zone.test A +tcp @127.0.0.1,127.0.0.1" "ok.zone.test AXFR one.zone.test AXFR" "-f $W/batch"; do
     # shellcheck disable=SC2086

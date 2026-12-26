@@ -171,6 +171,20 @@ and \fB+notls\-certfile\fR, \fB+notls\-keyfile\fR, \fB+notls\-hostname\fR
 do. \fBdag\fR also takes \fB+padding\fR and \fB+nopadding\fR without a value
 (dag extension: \fBdig\fR needs \fB+padding=N\fR).
 .IP \(bu 2
+A value \fBdig\fR reads as a number is read the same way: the whole value,
+without sign or space, up to \fBdig\fR's limit (\fB+timeout\fR, \fB+ndots\fR,
+\fB+bufsize\fR, \fB+qid\fR 65535; \fB+tries\fR 4294967295, \fB+retry\fR one
+less; \fB+edns\fR 255; \fB+ednsflags\fR 65535, also \fB0x...\fR; \fB+padding\fR
+512; \fB+split\fR 1023; \fB+opcode\fR 15 or \fBdig\fR's name; \fB+fuzztime\fR
+4294967295). Any other value ends \fBdag\fR before any query, with \fBdig\fR's
+words (\fBinvalid timeout 'x': not a valid number\fR or \fBout of range\fR, then
+\fBdag: Couldn't parse timeout\fR) and exit status 10, also \fB+ednsopt\fR
+without a code; for a port (\fB\-p\fR, \fB\-b addr#port\fR), an IXFR serial and
+the code or the hexadecimal payload of \fB+ednsopt\fR the status is 1. In a
+batch file (\fB\-f\fR) the lines before it have run. \fB+bufsize=\fR,
+\fB+edns=\fR, \fB+ednsflags=\fR, \fB+split=\fR and \fB+fuzztime=\fR with nothing
+after the \fB=\fR are the option without a value.
+.IP \(bu 2
 Options only \fBdag\fR has take their exact spelling: \fB+allcompare\fR,
 \fB+ldnsz\fR, \fB+glue\fR, \fB+qmin\fR, \fB+roothints=\fR, \fB+trace2\fR,
 \fB+trace2\-maxqueries=\fR, \fB+mqtype=\fR, \fB+tcp\-mss=\fR,
@@ -722,8 +736,11 @@ requesting multiple resource record types (e.g., \fB+mqtype=A,AAAA,HTTPS\fR) in
 a single query transaction. Up to 16 types; \fB+nomqtype\fR removes the option.
 .TP 8
 \fB+ednsopt=code[:hex]\fR
-Specify a custom EDNS option code (0\[u2013]65535) and optional payload encoded
-in hexadecimal string. Up to 8 \fB+ednsopt\fR parameters can be supplied.
+Specify a custom EDNS option code (0\[u2013]65535, or one of \fBdig\fR's names:
+\fBNSID\fR, \fBDAU\fR, \fBDHU\fR, \fBN3U\fR, \fBECS\fR, \fBEXPIRE\fR,
+\fBCOOKIE\fR, \fBKEEPALIVE\fR, \fBPADDING\fR, \fBCHAIN\fR, \fBKEY\-TAG\fR,
+\fBEDE\fR, ...) and optional payload encoded in hexadecimal string. Up to 8
+\fB+ednsopt\fR parameters can be supplied.
 .TP 8
 \fB+noednsopt\fR
 Clear all configured custom EDNS options.
@@ -1479,10 +1496,12 @@ options given on the command line (transport, display, EDNS, TSIG,
 (the transport is the one given on the command line); the lines run in one
 process, so \fB+keepopen\fR keeps the TCP/TLS/HTTPS connection open across
 lines. A line with an invalid option is not sent, or only the queries before
-that option, and the next lines are (\fBdig\fR ends there). The first query
-prints the full banner, later lines only the \fB; <<>> dag <<>> ...\fR line. The
-exit status is that of the last line that failed (e.g. 9 when its servers could
-not be reached), 0 when all lines got an answer.
+that option, and the next lines are (\fBdig\fR ends there). A value that is no
+number ends the run at its line, as in \fBdig\fR. The first query prints the
+full banner, later lines only the \fB; <<>> dag <<>> ...\fR line. The exit
+status of several queries (of a batch file, and of a command line) is as in
+\fBdig\fR: 9 when the last one could not reach a server or its answer was cut, 0
+when it did, whatever came before; any other failure (1, 10) stays.
 .PP
 .RS 2
 .nf

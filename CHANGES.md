@@ -104,6 +104,8 @@ Differences from 0.7.2.
   A transfer of more than 100,000 messages is no longer ended there; `+noall` and `+noanswer` hide its records, `+onesoa` leaves the SOAs of an IXFR, `+comments` and `+question` show header and question of its messages, and `+short +noall` prints nothing, as `dig`.
 - `dag` waits as `dig` 9.20: `+time` for each message as a whole over TCP, TLS and HTTPS (0.7.x: started again with every part that came), 10 s without it there (0.7.x: 5 s), 30 s for a TLS handshake.
 - `dag +keepopen`: a kept connection that says nothing in time is not opened again (0.7.x: `end of file` and a second wait), as `dig`.
+- `dag` refuses a value that is no number or too large (`+time=x`, `+tries=-1`, `-p 65536`, `+ednsopt=65536`, ...) as `dig`: exit status 10, or 1, and no query (0.7.x: the option was passed over). `+ednsopt=NSID` is option 3 (0.7.x: 0).
+- With several queries (a command line, `-f`) `dag` exits as `dig`: with 9 only when the last one got no server or a cut answer (0.7.x: when any did).
 - `dag @name` asks the next address of the name when the first does not answer, with `+nofail` also after a SERVFAIL, as `dig` (0.7.x: only the first).
 - `dag +short` with one server prints data only: no comparison summary, and after a truncated UDP answer the TCP answer alone, as `dig` (0.7.x: both; a list `@a,b` has the summary as before). `BADCOOKIE` / `BADVERS` remarks are hidden by `+short`, `+yaml`, `+nocomments` and `+noall`, as `dig`; `+yaml` has no headline for each server of a list.
 - `dag @name` looks the name up once, as `dig`: with a system resolver that does not answer it gives up after 15 seconds on FreeBSD (0.7.x: 60).

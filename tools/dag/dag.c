@@ -414,9 +414,12 @@ KARIDNS_TOOL_FN int parse_opcode_value(const char *s) {
     if (strcasecmp(s, "STATUS") == 0) return 2;
     if (strcasecmp(s, "NOTIFY") == 0) return 4;
     if (strcasecmp(s, "UPDATE") == 0) return 5;
+    static const char reserved[] = "RESERVED";   /* dig's names of the others: RESERVED3, RESERVED6 ... RESERVED15 */
+    const bool named = strncasecmp(s, reserved, sizeof(reserved) - 1) == 0;
+    const char *num = named ? s + sizeof(reserved) - 1 : s;
     char *endp;
-    long val = strtol(s, &endp, 10);
-    if (*endp == '\0' && val >= 0 && val <= 15) return (int)val;
+    long val = strtol(num, &endp, 10);
+    if (endp != num && *endp == '\0' && val >= 0 && val <= 15 && (!named || val == 3 || val >= 6)) return (int)val;
     return -1;
 }
 
@@ -5308,7 +5311,7 @@ static int parse_query_arg(int argc, char **argv, int i, query_spec_t *spec) {
     if (strcmp(arg, "-p") == 0 && i + 1 < argc) {
         char *endptr;
         long pval = strtol(argv[i + 1], &endptr, 10);
-        if (*endptr == '\0' && pval > 0 && pval <= 65535) { spec->port = (int)pval; spec->port_set = true; }
+        if (*endptr == '\0' && pval >= 0 && pval <= 65535) { spec->port = (int)pval; spec->port_set = true; }
         return 2;
     }
     if (strcmp(arg, "-4") == 0) {
@@ -5655,7 +5658,7 @@ static int parse_query_arg(int argc, char **argv, int i, query_spec_t *spec) {
         } else if (strncmp(arg, "+split=", 7) == 0) {
             int w = atoi(arg + 7);
             if (w < 0) w = 0;
-            spec->dopt.split_width = (w == 0) ? 0 : ((w + 3) / 4) * 4;
+            if (arg[7]) spec->dopt.split_width = (w == 0) ? 0 : ((w + 3) / 4) * 4;   /* (dig: "+split=" is "+split") */
         } else if (strcmp(arg, "+split") == 0) {
             /* dig 9.20: +split without a value is a no-op (keeps current width and multiline default 44) */
         } else if (strcmp(arg, "+nosplit") == 0) {
@@ -5722,7 +5725,7 @@ static int parse_query_arg(int argc, char **argv, int i, query_spec_t *spec) {
         } else if (strcmp(arg, "+nokeepalive") == 0) {
             spec->qo.send_keepalive = false;
         } else if (strncmp(arg, "+fuzztime=", 10) == 0) {
-            spec->qo.fuzztime = strtoll(arg + 10, NULL, 10);
+            spec->qo.fuzztime = arg[10] ? strtoll(arg + 10, NULL, 10) : 1646972129;   /* (dig: "+fuzztime=" is "+fuzztime") */
         } else if (strcmp(arg, "+fuzztime") == 0) {
             spec->qo.fuzztime = 1646972129;
         } else if (strcmp(arg, "+nofuzztime") == 0) {
@@ -5847,7 +5850,7 @@ static int parse_query_arg(int argc, char **argv, int i, query_spec_t *spec) {
             char *endptr;
             long bsz = strtol(arg + 9, &endptr, 10);
             if (*endptr == '\0' && bsz >= 0 && bsz <= 65535) {
-                spec->qo.want_opt = true; spec->qo.udp_payload_size = (uint16_t)bsz;
+                spec->qo.want_opt = true; spec->qo.udp_payload_size = arg[9] ? (uint16_t)bsz : 1232;   /* (dig: "+bufsize=" is "+bufsize") */
             }
         } else if (strcmp(arg, "+bufsize") == 0) {
             spec->qo.want_opt = true;
@@ -5885,11 +5888,11 @@ static int parse_query_arg(int argc, char **argv, int i, query_spec_t *spec) {
         } else if (strncmp(arg, "+tries=", 7) == 0) {
             char *endptr;
             long tr = strtol(arg + 7, &endptr, 10);
-            if (*endptr == '\0' && tr >= 0) spec->qo.tries = (int)tr;
+            if (*endptr == '\0' && tr >= 0) spec->qo.tries = tr < INT_MAX ? (int)tr : INT_MAX;
         } else if (strncmp(arg, "+retry=", 7) == 0) {
             char *endptr;
             long tr = strtol(arg + 7, &endptr, 10);
-            if (*endptr == '\0' && tr >= 0) spec->qo.tries = (int)tr + 1;
+            if (*endptr == '\0' && tr >= 0) spec->qo.tries = tr < INT_MAX ? (int)tr + 1 : INT_MAX;
         } else if (strncmp(arg, "+padding=", 9) == 0) {
             char *endptr;
             long pd = strtol(arg + 9, &endptr, 10);
@@ -5958,8 +5961,9 @@ static int parse_query_arg(int argc, char **argv, int i, query_spec_t *spec) {
             if (spec->qo.custom_edns_opt_count < 8) {
                 const char *val = arg + 9;
                 char *colon = strchr(val, ':');
+                const int code = dag_edns_code(val, colon ? (size_t)(colon - val) : strlen(val));
                 if (colon) {
-                    spec->qo.custom_edns_opts[spec->qo.custom_edns_opt_count].code = (uint16_t)strtoul(val, NULL, 10);
+                    spec->qo.custom_edns_opts[spec->qo.custom_edns_opt_count].code = (uint16_t)(code < 0 ? 0 : code);
                     const char *hex = colon + 1;
                     size_t dec_len = hex_decode(hex, spec->qo.custom_edns_opts[spec->qo.custom_edns_opt_count].data,
                                                 sizeof(spec->qo.custom_edns_opts[0].data));
@@ -5969,7 +5973,7 @@ static int parse_query_arg(int argc, char **argv, int i, query_spec_t *spec) {
                     }
                     spec->qo.custom_edns_opts[spec->qo.custom_edns_opt_count].len = (uint16_t)dec_len;
                 } else {
-                    spec->qo.custom_edns_opts[spec->qo.custom_edns_opt_count].code = (uint16_t)strtoul(val, NULL, 10);
+                    spec->qo.custom_edns_opts[spec->qo.custom_edns_opt_count].code = (uint16_t)(code < 0 ? 0 : code);
                     spec->qo.custom_edns_opts[spec->qo.custom_edns_opt_count].len = 0;
                 }
                 spec->qo.custom_edns_opt_count++;
@@ -6554,6 +6558,10 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* dig: a value that is not the number the option wants ends the run before any query */
+    const int bad_value = dag_check_values(argc, argv, get_arg_consume_count);
+    if (bad_value) return bad_value;
+
     /* dig's spelling of the +options (abbreviations, aliases, +short=1): the parser and the prescan below read the full name */
     free(g_dag_plus_pool);
     g_dag_plus_pool = dag_canon_plus_argv(argc, argv, get_arg_consume_count);
@@ -6629,8 +6637,7 @@ int main(int argc, char **argv) {
 
         // タプル内で -f が指定された場合
         if (local_spec.batch_file) {
-            int batch_rc = execute_batch_spec(&local_spec);
-            if (batch_rc != 0) last_exit_code = batch_rc;
+            last_exit_code = dag_exit_after(last_exit_code, execute_batch_spec(&local_spec));
             free_query_opts(&local_spec.qo);
             continue;
         }
@@ -6639,8 +6646,7 @@ int main(int argc, char **argv) {
         if (local_spec.use_ldnsz) global_spec.use_ldnsz = true;
         if (local_spec.do_trace || local_spec.do_trace2) any_trace = true;
         if (local_spec.do_nssearch) any_nssearch = true;
-        int rc = execute_query_spec(&local_spec);
-        if (rc != 0) last_exit_code = rc;
+        last_exit_code = dag_exit_after(last_exit_code, execute_query_spec(&local_spec));
         free_query_opts(&local_spec.qo);
 
         if (query_count > 1) finish_query_tuple(&local_spec);

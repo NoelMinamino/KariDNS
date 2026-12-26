@@ -157,6 +157,10 @@ extern size_t g_dag_pseudo_opt_off;
 extern bool g_dag_show_stray_opt;
 extern uint16_t g_dag_rdata_class;
 
+/* The exit status of several queries (command line, -f) as in dig, which starts over with 0 when a server is reached and
+ * sets 9 when none was or the answer was cut: the last query tells; any other failure stays. */
+static inline int dag_exit_after(int so_far, int rc) { return so_far == 0 || so_far == 9 ? rc : so_far; }
+
 /* dag_parse_message(): outcome of parsing a response the way BIND (dig) does */
 typedef struct {
     const char *fatal;  /* "Got bad packet" reason (the message is not shown), NULL if parsed */
@@ -169,6 +173,8 @@ void dag_parse_message(const uint8_t *pkt, size_t len, dag_parse_t *out);
 bool print_parse_diagnostics(const uint8_t *pkt, size_t len, const dag_parse_t *ps, int xfr_msg, bool header_only);
 /* dig (bin/dig/dighost.c recv_done()) retries a BADCOOKIE only when the lookup is not in TCP mode; dig.c sets that mode for +tcp, +tls and +https */
 static inline bool dag_badcookie_retry_allowed(bool use_tcp, bool use_tls, bool use_doh) { return !(use_tcp || use_tls || use_doh); }
+/* (with _FORTIFY_SOURCE, as on Ubuntu, clang's <stdio.h> has a printf macro of its own) */
+#undef printf
 #define printf(...) do { if (!g_dag_suppress_stdout) { fprintf(stdout, __VA_ARGS__); } } while(0)
 
 extern zone_arena_t g_dag_arena;

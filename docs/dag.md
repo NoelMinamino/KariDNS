@@ -75,6 +75,7 @@ Like `dig` 9.20, `dag` accepts a `+keyword` option in any unambiguous abbreviati
 - A leading `no` may be in any case (`+NOshort`); the first letters of the keyword (those `dig` tells the options apart by) must be lower case, the rest may be in any case (`+sHort` is invalid, `+shorT` is valid).
 - The shortest accepted abbreviation is the one `dig` accepts: `+sh` and `+tr` are invalid (`+shor` and `+tra` are the shortest), `+cookies` is invalid.
 - A value given to an option that takes none is ignored (`+short=1`, `+tcp=1`, `+nocmd=1`). An option that needs a value (`+domain=`, `+ndots=`, `+timeout=`, `+tries=`, `+retry=`, `+qid=`, `+opcode=`, `+subnet=`, `+tls-certfile=`, `+tls-keyfile=`, `+tls-hostname=`) is invalid without it, and `+nodomain`, `+nondots`, `+notimeout`, `+notries`, `+noretry` and `+nobufsize` do not exist; `+noqid`, `+noopcode`, `+nosubnet` and `+notls-certfile`, `+notls-keyfile`, `+notls-hostname` do. `dag` also takes `+padding` and `+nopadding` without a value (dag extension: `dig` needs `+padding=N`).
+- A value `dig` reads as a number is read the same way: the whole value, without sign or space, up to `dig`'s limit (`+timeout`, `+ndots`, `+bufsize`, `+qid` 65535; `+tries` 4294967295, `+retry` one less; `+edns` 255; `+ednsflags` 65535, also `0x...`; `+padding` 512; `+split` 1023; `+opcode` 15 or `dig`'s name; `+fuzztime` 4294967295). Any other value ends `dag` before any query, with `dig`'s words (`invalid timeout 'x': not a valid number` or `out of range`, then `dag: Couldn't parse timeout`) and exit status 10, also `+ednsopt` without a code; for a port (`-p`, `-b addr#port`), an IXFR serial and the code or the hexadecimal payload of `+ednsopt` the status is 1. In a batch file (`-f`) the lines before it have run. `+bufsize=`, `+edns=`, `+ednsflags=`, `+split=` and `+fuzztime=` with nothing after the `=` are the option without a value.
 - Options only `dag` has take their exact spelling: `+allcompare`, `+ldnsz`, `+glue`, `+qmin`, `+roothints=`, `+trace2`, `+trace2-maxqueries=`, `+mqtype=`, `+tcp-mss=`, `+tcp-window=`, `+tsig=`, `+sig0`, `+sig0-*`, `+hexdump`, `+hexdump-query`, `+hexdump-response`, `+udp`, `+http-get`, `+http-post`. `+u` and `+ud` are invalid (`dig` ignores them silently; `+udp` forces UDP in `dag`).
 - Prefixes where `dig` reads past its keyword table (`+htt`, `+http-p`, `+http-pla`, `+pro`) are not accepted; `+http-plain*` take their full spelling, while `+https-get` / `+https-post` accept abbreviations from `+https-g` / `+https-p` and `+proxy-plain` from `+proxy-p`.
 
@@ -327,7 +328,7 @@ Queries carry an EDNS0 OPT record and a client cookie by default (like `dig`). U
 : Send the **Multiple QTYPE (RFC 10029)** EDNS option (Option Code 20), requesting multiple resource record types (e.g., `+mqtype=A,AAAA,HTTPS`) in a single query transaction. Up to 16 types; `+nomqtype` removes the option.
 
 `+ednsopt=code[:hex]`
-: Specify a custom EDNS option code (0–65535) and optional payload encoded in hexadecimal string. Up to 8 `+ednsopt` parameters can be supplied.
+: Specify a custom EDNS option code (0–65535, or one of `dig`'s names: `NSID`, `DAU`, `DHU`, `N3U`, `ECS`, `EXPIRE`, `COOKIE`, `KEEPALIVE`, `PADDING`, `CHAIN`, `KEY-TAG`, `EDE`, ...) and optional payload encoded in hexadecimal string. Up to 8 `+ednsopt` parameters can be supplied.
 
 `+noednsopt`
 : Clear all configured custom EDNS options.
@@ -674,8 +675,8 @@ several queries (name / type / class tuples, as on the command line). Every line
 options given on the command line (transport, display, EDNS, TSIG, `@server`, `-p`, ...) and the options on the
 line override them, except `+[no]tcp` and `+[no]vc`, which `dig` 9.20 ignores on batch lines (the transport is the
 one given on the command line); the lines run in one process, so `+keepopen` keeps the TCP/TLS/HTTPS connection open across
-lines. A line with an invalid option is not sent, or only the queries before that option, and the next lines are (`dig` ends there). The first query prints the full banner, later lines only the `; <<>> dag <<>> ...` line. The exit status is
-that of the last line that failed (e.g. 9 when its servers could not be reached), 0 when all lines got an answer.
+lines. A line with an invalid option is not sent, or only the queries before that option, and the next lines are (`dig` ends there). A value that is no number ends the run at its line, as in `dig`. The first query prints the full banner, later lines only the `; <<>> dag <<>> ...` line.
+The exit status of several queries (of a batch file, and of a command line) is as in `dig`: 9 when the last one could not reach a server or its answer was cut, 0 when it did, whatever came before; any other failure (1, 10) stays.
 
 ```sh
 dag @192.0.2.53 +tcp +keepopen +nohexdump -f queries.txt
