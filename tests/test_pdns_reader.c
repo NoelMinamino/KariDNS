@@ -281,7 +281,7 @@ static void test_zone_files(void) {
                 if (li && fi) CHECK_MSG(image_oracle_same(li, fi, owhy, sizeof(owhy)), "%s: the loader's image is not the file's: %s", names[k], owhy);
                 zone_image_free(li);
                 zone_image_free(fi);
-                CHECK(info.rr_count == z->arena.count && info.rr_count >= 1);      /* the RRs of the image: the SOA once; the tag tables and the reset RRs of the extension are not RRs */
+                CHECK(info.rr_count <= z->arena.count && info.rr_count >= 1);      /* the RRs of the image: the SOA once; the tag tables and the reset RRs of the extension are not RRs */
                 CHECK(info.max_body <= KDB_MAX_BODY && info.n_chunks >= 1);
                 printf("  [ OK ] %-34s %6zu RRs, image %llu bytes in %zu messages, zone %s\n", names[k], fa.count, (unsigned long long)info.image_size, info.n_chunks, rows.zone);
             }
@@ -1023,6 +1023,45 @@ static void expect_settings(const char *label, const db_meta_row_t *meta, size_t
                   z->n_warnings ? z->warnings[0] : "-");
     }
     pdns_zone_free(z);
+}
+
+/* RFC 2181 section 5: rows that say the same RR (another TTL, spelling or letter case of a name) are one RR of the image; so is a second row of the same SOA, in a presigned zone too */
+static void test_repeated_rows(void) {
+    printf("rows that repeat an RR\n");
+    static const char *const soa2[] = { "ns1.z.test hostmaster.z.test 2024010101 7200 3600 1209600 300", "NS1.z.test hostmaster.z.test 2024010101 7200 3600 1209600 300",
+                                        "ns2.z.test hostmaster.z.test 2024010101 7200 3600 1209600 300" };
+    for (int presigned = 0; presigned < 2; presigned++)
+        for (size_t k = 0; k < sizeof(soa2) / sizeof(soa2[0]); k++) {
+            db_meta_row_t m[] = { M("PRESIGNED", "1") };
+            db_record_row_t rows[] = { R(10, "z.test", "SOA", soa2[k], 300, 0), R(11, "x.z.test", "A", "192.0.2.5", 300, 0), R(12, "x.z.test", "A", "192.0.2.5", 100, 0),
+                                       R(13, "x.z.test", "A", "192.0.2.6", 300, 0), R(14, "m.z.test", "MX", "Mail.z.test", 300, 10), R(15, "m.z.test", "MX", "mail.z.test", 300, 10) };
+            pdns_zone_t *z = build(rows, 6, m, presigned ? 1 : 0, NULL);
+            if (presigned && k == 2) {
+                CHECK(z->failed);
+                CHECK_HAS(z->error, "several or restricted");
+                pdns_zone_free(z);
+                continue;
+            }
+            CHECK_MSG(!z->failed, "%s", z->error);
+            char err[300] = "";
+            zone_image_t *img = z->failed ? NULL : pdns_zone_build_image(z, err, sizeof(err));
+            if (k == 2) {                       /* another SOA is not the same RR: the zone is refused, as before */
+                CHECK(!img);
+                CHECK_HAS(err, "two SOA records for the same clients");
+                pdns_zone_free(z);
+                continue;
+            }
+            CHECK_MSG(img != NULL, "%s", err);
+            if (img) {
+                CHECK_MSG(img->n_rrs == 4u + (uint32_t)z->n_synth, "%u RRs", img->n_rrs);
+                const uint32_t x = zone_image_find_name(img, "x.z.test.");
+                uint32_t n = 0;
+                for (uint32_t rr = zone_image_rrset_next(img, x, 1, 0); rr != ZONE_IMAGE_NONE; rr = zone_image_rrset_next(img, x, 1, rr + 1)) { n++; CHECK(zone_image_rr_ttl(img, rr) == 100); }
+                CHECK(n == 2);
+            }
+            zone_image_free(img);
+            pdns_zone_free(z);
+        }
 }
 
 static void test_metadata(void) {
@@ -2854,6 +2893,7 @@ int main(int argc, char **argv) {
     test_b9a_alias_lua();
     test_zone_level();
     test_isolation();
+    test_repeated_rows();
     test_metadata();
     test_ext();
     test_image_generated();

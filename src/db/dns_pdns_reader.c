@@ -1804,7 +1804,10 @@ int pdns_zone_finish(pdns_zone_t *z) {
             return -1;
         }
         z->soa_index = (size_t)(ref - z->arena.records);
-        if ((z->flags & PDNS_F_PRESIGNED) && (z->n_soa > 1 || dns_record_is_restricted(ref))) {
+        bool several = false;                    /* (the same SOA again is one RR, RFC 2181 section 5) */
+        for (size_t i = 0; z->n_soa > 1 && !several && i < z->arena.count; i++)
+            several = z->arena.records[i].type_code == 6 && !compare_records(ref, &z->arena.records[i], true);
+        if ((z->flags & PDNS_F_PRESIGNED) && (several || dns_record_is_restricted(ref))) {
             zfail(z, true, z->soa_row_id, "a presigned zone cannot have several or restricted (location, time stamp, tag) SOA records");
             return -1;
         }
