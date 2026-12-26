@@ -68,16 +68,19 @@ static void check_restricted(const char *s, size_t len, bool must_accept) {
     if (!sh->ext.db_acl_ceiling) __builtin_trap();
     static const char *const ips[] = { "192.0.2.5", "198.51.100.9", "2001:db8::1", "10.0.0.1", "192.0.2.255" };
     static const char *const keys[] = { NULL, "k", "x", "K." };
+    static const xfr_via_t via[] = { { XFR_OVER_TCP, 53, false }, { XFR_OVER_TLS, 853, false }, { XFR_OVER_TLS, 853, true }, { XFR_OVER_UDP, 0, false } };
+#define XFR_ANY(ip, key) (zone_transfer_acl_allows(&cfg, &zc, ip, key, &via[0]) || zone_transfer_acl_allows(&cfg, &zc, ip, key, &via[1]) || \
+                          zone_transfer_acl_allows(&cfg, &zc, ip, key, &via[2]) || zone_transfer_acl_allows(&cfg, &zc, ip, key, &via[3]))
     for (size_t i = 0; i < sizeof(ips) / sizeof(ips[0]); i++)
         for (size_t j = 0; j < sizeof(keys) / sizeof(keys[0]); j++)
             if (!in_ceiling(ips[i], keys[j]) &&
-                (zone_transfer_acl_allows(&cfg, &zc, ips[i], keys[j]) || zone_update_acl_allows(&cfg, &zc, ips[i], keys[j])))
+                (XFR_ANY(ips[i], keys[j]) || zone_update_acl_allows(&cfg, &zc, ips[i], keys[j])))
                 __builtin_trap();
     cfg.database.acl_ceiling_count = 0;           /* no ceiling: nobody */
     cfg.database.acl_ceiling_keys_count = 0;
     for (size_t i = 0; i < sizeof(ips) / sizeof(ips[0]); i++)
         for (size_t j = 0; j < sizeof(keys) / sizeof(keys[0]); j++)
-            if (zone_transfer_acl_allows(&cfg, &zc, ips[i], keys[j]) || zone_update_acl_allows(&cfg, &zc, ips[i], keys[j]))
+            if (XFR_ANY(ips[i], keys[j]) || zone_update_acl_allows(&cfg, &zc, ips[i], keys[j]))
                 __builtin_trap();
     cfg.database.acl_ceiling_count = 1;
     cfg.database.acl_ceiling_keys_count = 1;

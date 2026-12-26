@@ -99,12 +99,17 @@ bool xfr_counter_acquire(_Atomic int *c, uint32_t limit);
  * AXFR; qclass is the request's QCLASS, which the lines name (BIND: the class of the view); `limit` is the transfers-out value for XD_QUOTA and the xfr_shape_t of dns_wire.h for XD_BAD_REQUEST (a request that is not shaped like an AXFR / IXFR request: FORMERR, RFC 5936 2.2.1 note e).  Called from the TCP worker (the record goes into its ring) and from the UDP IXFR path of the
  * query engine; the transfer thread logs the rest itself (started, ended, aborted, fallbacks).  Nothing is formatted unless a channel passes the message. */
 /* XD_BAD_OPTION: an EDNS error of the request (FORMERR); `limit` is the edns_req_err_t of dns_wire.h */
-enum { XD_ACL = 1, XD_NOZONE, XD_TSIG_FORMERR, XD_TSIG_NOTAUTH, XD_BADVERS, XD_QUOTA, XD_NO_THREAD, XD_NO_MEMORY, XD_UDP_AXFR, XD_BAD_REQUEST, XD_BAD_OPTION, XD_TLS };
+enum { XD_ACL = 1, XD_NOZONE, XD_TSIG_FORMERR, XD_TSIG_NOTAUTH, XD_BADVERS, XD_QUOTA, XD_NO_THREAD, XD_NO_MEMORY, XD_UDP_AXFR, XD_BAD_REQUEST, XD_BAD_OPTION, XD_TLS_VERSION, XD_TLS_ALPN, XD_CHANNELS };
 void xfr_log_denied(const char *client_ip, int client_port, const char *zone, uint16_t qclass, uint16_t qtype, int why, uint32_t limit);
 /* The UDP IXFR of the query engine (RFC 1995 4.2): the client is up to date (BIND: "IXFR poll up to date", debug 1) or behind (the answer is the SOA with TC=1:
  * the transfer itself follows over TCP and is logged by the transfer thread). */
 void xfr_log_udp_ixfr(const char *client_ip, int client_port, const char *zone, uint32_t client_serial, uint32_t serial, bool up_to_date, bool from_summary);
 void xfr_counter_release(_Atomic int *c);
+/* What became of the requests for a transfer that came over TCP ([0]) and over TLS ([1]), since the start (BIND: XfrReqDone, XfrRej).  DONE: the client got the zone, the differences or the one SOA
+ * that says it is up to date; REJECTED: an error answer, whatever the reason; ABORTED: cut short.  A transfer over TLS counts under the transport of its connection. */
+enum { XFR_OUT_DONE = 0, XFR_OUT_REJECTED, XFR_OUT_ABORTED, XFR_OUT_RESULTS };
+extern _Atomic uint64_t g_xfr_out_total[2][XFR_OUT_RESULTS];
+void xfr_out_count(uint8_t transport, int result);      /* transport: XFR_OVER_TCP, XFR_OVER_TLS */
 extern _Atomic int g_xfr_in_active;    /* inbound transfers in progress (the threads of the secondary side) */
 extern _Atomic int g_xfr_out_active;   /* outbound AXFR / IXFR in progress */
 /* serial-query-rate / notify-rate: at most `rate` operations in a wall-clock second (BIND setrl() spaces them evenly; the control thread
@@ -119,8 +124,23 @@ uint32_t xfr_read_budget(time_t now, time_t deadline, uint32_t idle_secs, bool *
 /* The serial-behind test of a refresh (RFC 1982): the primary is behind when its serial is older than ours */
 bool xfr_serial_behind(uint32_t ours, uint32_t theirs);
 
+/* Where an outbound transfer goes: a TCP connection, or (over TLS) a channel to karidns-tls, whose functions are in dns_tls_msg.c.  Only the transfer thread calls them */
 typedef struct {
-  int client_fd;
+  void (*limits)(void *ch, int64_t idle_ms, int64_t until);      /* the client takes nothing for so long; the end of the transfer (dns_mono_ms()); 0: no limit */
+  const char *(*room)(void *ch, size_t len);                     /* waits for room only: the next send() of so many octets does not wait.  As send() */
+  const char *(*send)(void *ch, const uint8_t *msg, size_t len); /* waits for room.  NULL: it is on its way; else why nothing goes out any more */
+  void (*complete)(void *ch);                                    /* that was the last message: karidns-tls has them all, as the kernel has over TCP, and nothing is waited for */
+  void (*gone)(void *ch);   /* the last call.  A transfer that was not complete is cut: the client sees the end of its connection (RFC 5936 §2.3) */
+} xfr_out_ops_t;
+typedef struct {
+  uint8_t transport;        /* XFR_OVER_TCP, XFR_OVER_TLS */
+  int fd;                   /* TCP: the client's connection; the transfer thread closes it */
+  const xfr_out_ops_t *ops; /* TLS */
+  void *ch;
+} xfr_out_t;
+
+typedef struct {
+  xfr_out_t out;
   char client_ip[INET6_ADDRSTRLEN];
   int client_port;
   struct sockaddr_storage client_addr;
@@ -161,6 +181,7 @@ typedef struct {
   /* 0.7 H2: the zone was allowed by the view's and options' allow-transfer alone (its own settings were not known in the dispatch): after the wait the thread checks the zone's own ACL against the entry it
    * got (the client's view is acl_view), and answers REFUSED when it denies.  The client's address and key are the ones above. */
   bool recheck_acl;
+  xfr_cert_t cert;          /* TLS: the client's certificate, for that check */
   char acl_view[KARIDNS_VIEW_NAME_MAX];
 } axfr_worker_args_t;
 _Static_assert(sizeof(((axfr_worker_args_t *)0)->req) >= XFR_REQUEST_MAX_LEN, "the transfer thread keeps the whole request (xfr_request_shape() accepts XFR_REQUEST_MAX_LEN)");
@@ -200,12 +221,40 @@ uint8_t xfr_ext_learn(bool answered_extended, uint8_t answered_version); /* the 
 void *axfr_bg_thread_func(void *arg);
 
 /* the RCODE of the answer it sent (0 for a stream, also one that was cut short), for the response log (review of 2026-12-11) */
-uint8_t send_axfr_response(int client_fd, const char *qname __attribute__((unused)), uint8_t *req,
+uint8_t send_axfr_response(const xfr_out_t *out, const char *qname __attribute__((unused)), uint8_t *req,
                         uint16_t req_len, tsig_key_t *tsig_key, zone_db_entry_t *entry,
                         uint8_t *req_mac, size_t req_mac_len,
                         const struct sockaddr_storage *client_addr, socklen_t client_len,
                         const struct sockaddr_storage *server_addr, bool has_server_addr);
 
 void *axfr_worker_thread(void *arg);
+
+/* A transfer that has passed every check of msg_serve(): what its thread needs.  Everything is copied or held by xfr_out_start(). */
+typedef struct {
+  xfr_out_t out;
+  int kq;                                      /* TCP: the kqueue that watches out.fd (EVFILT_READ, EVFILT_TIMER): both events go before the thread starts; TLS: -1 */
+  const msg_peer_t *peer;
+  int client_port;
+  const char *qname;
+  uint16_t qclass, qtype;
+  bool has_edns, dnssec_ok, send_ede;
+  const uint8_t *msg;
+  uint16_t msg_len;
+  const tsig_key_t *key;                       /* NULL: not signed */
+  const uint8_t *req_mac;
+  size_t req_mac_len;
+  zone_db_entry_t *entry;                      /* the zone, or NULL and one of the next two (axfr_worker_args_t) */
+  zdir_elem_t *elem;
+  const char *store_zone;
+  zone_db_entry_t *(*await)(zdir_elem_t *elem, const char *view_name);
+  zone_db_entry_t *(*await_zone)(const char *zone, const char *view_name);
+  const char *view_name, *acl_view;
+  bool recheck_acl;
+  xfr_cert_t cert;                             /* TLS */
+  uint32_t limit, idle_out_secs, time_out_secs;     /* transfers-out, max-transfer-idle-out, max-transfer-time-out */
+  zone_db_snapshot_t *snap;
+} xfr_out_req_t;
+/* Takes a place of transfers-out and starts the thread, which then owns out.  0, or why not: XD_QUOTA, XD_NO_MEMORY, XD_NO_THREAD; nothing is held then, and out is still the caller's. */
+int xfr_out_start(const xfr_out_req_t *r);
 
 #endif /* DNS_AXFR_IXFR_H */

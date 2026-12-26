@@ -10,8 +10,9 @@ const char *tls_broken_text(tls_broken_t why) {
   static const char *const t[TLS_BAD_N] = {
     [TLS_OK] = "nothing", [TLS_BAD_POSITION] = "a position in a ring that cannot be", [TLS_BAD_FRAME] = "a frame that is none",
     [TLS_BAD_SLOT] = "a frame for a connection that does not exist", [TLS_BAD_STATE] = "a frame that does not fit the state of its connection",
-    [TLS_BAD_QUERY] = "more queries than allowed, or an end of a query that is not open", [TLS_BAD_SILENT] = "a connection got no end long after its time",
+    [TLS_BAD_QUERY] = "more queries than allowed, or an end of a query that is not open", [TLS_BAD_SILENT] = "a connection got no end, or a transfer channel was not given back, long after its time",
     [TLS_BAD_STUCK] = "the answers are not taken", [TLS_LINK_LOST] = "the server could not take its end of the link", [TLS_BAD_STILL] = "it stands still, without a sign of life",
+    [TLS_BAD_CHANNEL] = "a zone transfer channel used against its rules",
   };
   return (unsigned)why < TLS_BAD_N ? t[why] : "an unknown reason";
 }
@@ -23,6 +24,8 @@ void tls_ring_q_writer(tls_ring_t *r, tls_link_mem_t *m) { end_init(r, &m->q_hea
 void tls_ring_q_reader(tls_ring_t *r, tls_link_mem_t *m) { end_init(r, &m->q_tail.v, &m->q_head.v, m->q, TLS_Q_CAP); }
 void tls_ring_a_writer(tls_ring_t *r, tls_link_mem_t *m) { end_init(r, &m->a_head.v, &m->a_tail.v, m->a, TLS_A_CAP); }
 void tls_ring_a_reader(tls_ring_t *r, tls_link_mem_t *m) { end_init(r, &m->a_tail.v, &m->a_head.v, m->a, TLS_A_CAP); }
+void tls_ring_x_writer(tls_ring_t *r, tls_xmem_t *m, uint32_t cap) { end_init(r, &m->head.v, &m->tail.v, m->data, cap); }
+void tls_ring_x_reader(tls_ring_t *r, tls_xmem_t *m, uint32_t cap) { end_init(r, &m->tail.v, &m->head.v, m->data, cap); }
 
 /* octets go in and out in at most two pieces */
 static void copy_in(const tls_ring_t *r, uint32_t at, const void *src, uint32_t n) {

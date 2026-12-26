@@ -85,6 +85,7 @@ When the manager process itself is killed, nobody is left to write `proc.died`: 
 | `tls.listener.closed` | C | now | a TLS address cannot be opened after a crash | `[TLS] the listener ... is open again` |
 | `tls.off` | C | now | no DNS over TLS until a restart | - |
 | `tls.clients.limited` | W | none | fewer TLS clients than `tls-clients`: open-file limit | - |
+| `tls.transfers.limited` | W | none | fewer than 32 zone transfers at a time over TLS: open-file limit | - |
 | `tls.link.broken` | E | now | `karidns-tls` broke the rules of its link; see errors.md before trusting the keys | `[Manager] .../karidns-tls started (pid N, restart)` |
 | `tls.link.lost` | E | repeat | no descriptor or memory for the link; tried again | the same |
 | `tls.proxy.stopped` | E | repeat | `karidns-tls` ended, is started again | the same |

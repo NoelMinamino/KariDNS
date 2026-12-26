@@ -90,6 +90,13 @@ static bool parse_ok(const char *txt, server_config_t *cfg) {
     return rc == 0;
 }
 
+/* May the client transfer over plain TCP, port 53?  (the other transports: test_acl_match.c) */
+static const xfr_via_t k_tcp = { .transport = XFR_OVER_TCP, .port = 53 };
+static bool xfr_tcp(const server_config_t *cfg, const zone_config_t *z, const char *ip, const char *key) { return zone_transfer_acl_allows(cfg, z, ip, key, &k_tcp); }
+static bool xfr_tcp_in_view(const server_config_t *cfg, const zone_config_t *z, const char *view, const char *ip, const char *key) {
+    return zone_transfer_acl_allows_in_view(cfg, z, view, ip, key, &k_tcp);
+}
+
 static void expect_reject(const char *label, const char *txt) {
     server_config_t cfg;
     int rc = parse_quiet(txt, &cfg);
@@ -104,6 +111,7 @@ static void expect_debug(const char *label, const char *txt, const char *want);
 static void expect_silent(const char *label, const char *txt, server_config_t *cfg);
 static bool ok_with(const char *label, const char *txt, const char *want, server_config_t *cfg);
 
+static int parse_capture(const char *txt, server_config_t *cfg, char *msg, size_t msglen);
 static void expect_an_error(const char *label, const char *txt, const char *want); /* defined below, with parse_capture() */
 static const zone_config_t *zone_in_view(const server_config_t *cfg, const char *view, const char *domain); /* defined below */
 
@@ -3009,6 +3017,50 @@ static void test_db_settings_and_acl_match(void) {
     expect_db_reject("/* open comment", NULL);                               /* the closing brace added by the parser is inside it */
     expect_db_reject("tsig-key", NULL);
 
+    /* RFC 9103 7.5: a list for TLS that rests on addresses alone, and no listener that asks for a certificate: in the settings of a database zone, and in the list that the members of a catalog zone take
+     * from their view or from options (a zone of the configuration with such a list is an error) */
+    {
+        static const char k_tls[] = "tls c { cert-file \"/c\"; key-file \"/k\"; %s };\noptions { listen-on port 53 { 127.0.0.1; }; listen-on port 853 tls c { %s; }; database { driver sqlite3; database-file \"/x.db\"; }; };";
+        static const struct { const char *text; bool open; } st[] = {
+            { "allow-transfer transport tls { 192.0.2.1; };", true }, { "allow-transfer transport tls { !192.0.2.1; any; };", true }, { "allow-transfer transport tls { none; };", false },
+            { "allow-transfer transport tls { !192.0.2.1; };", false }, { "allow-transfer transport tls { 192.0.2.1; key \"k\"; };", false }, { "allow-transfer transport tls { any; }; tsig-key \"k\";", true },      /* (the key of its primaries: it lets nobody transfer) */
+            { "allow-transfer transport tcp { any; };", false }, { "allow-transfer { any; };", false }, { "ixfr-history 3;", false },
+        };
+        for (int ca = 0; ca < 3; ca++) {      /* 0: no ca-file; 1: one; 2: one, of a listener that listens nowhere */
+            server_config_t lc;
+            snprintf(txt, sizeof(txt), k_tls, ca ? "ca-file \"/a\";" : "", ca == 2 ? "none" : "127.0.0.1");
+            if (!parse_ok(txt, &lc)) continue;
+            for (size_t i = 0; i < sizeof(st) / sizeof(st[0]); i++) {
+                char err[200];
+                zone_ext_shared_t *const sh = db_parse_quiet(st[i].text, err, sizeof(err));
+                CHECK(sh && db_settings_transfer_open(&sh->ext, &lc) == (st[i].open && ca != 1));
+                zone_ext_shared_unref(sh);
+            }
+            CHECK(!db_settings_transfer_open(NULL, &lc));
+            free_server_config_fields(&lc);
+        }
+        static const char k_cat[] = "zone \"c.test\" { type slave; masters { 192.0.2.1; }; file \"c\"; allow-transfer { none; }; };";
+        static const char k_says[] = "the allow-transfer transport tls that holds for the members of its catalog zones names no key";
+        static const struct { const char *text; int says; } cat[] = {
+            { "options { allow-transfer transport tls { any; }; catalog-zones { zone \"c.test\"; }; };\n%s", 1 },
+            { "options { allow-transfer transport tls { any; }; };\n%s", 0 },                                                  /* (no catalog zone) */
+            { "options { allow-transfer transport tcp { any; }; catalog-zones { zone \"c.test\"; }; };\n%s", 0 },
+            { "options { allow-transfer transport tls { none; }; catalog-zones { zone \"c.test\"; }; };\n%s", 0 },
+            { "options { allow-transfer transport tls { any; }; };\nview \"a\" { match-clients { 192.0.2.0/24; }; allow-transfer { any; }; catalog-zones { zone \"c.test\"; }; %s };\nview \"b\" { };", 0 },
+            { "options { allow-transfer { any; }; };\nview \"a\" { allow-transfer transport tls { 192.0.2.7; }; catalog-zones { zone \"c.test\"; }; %s };", 1 },
+        };
+        for (size_t i = 0; i < sizeof(cat) / sizeof(cat[0]); i++) {
+            server_config_t cc;
+            char text[1000], msg[4096];
+            snprintf(text, sizeof(text), cat[i].text, k_cat);
+            const int rc = parse_capture(text, &cc, msg, sizeof(msg));
+            CHECK(rc == 0 && (strstr(msg, k_says) != NULL) == (cat[i].says == 1));
+            if (rc != 0 || (strstr(msg, k_says) != NULL) != (cat[i].says == 1)) printf("  case %zu: %d %s\n", i, rc, msg);
+            if (rc == 0) free_server_config_fields(&cc);
+        }
+        expect_an_error("allow-transfer port in quotes", "options { allow-transfer port \"853\" { any; }; };", "expected a port number after 'port'");
+    }
+
     /* key names: db_settings_missing_key() against the keys of the configuration */
     snprintf(txt, sizeof(txt), "key \"xfr\" { algorithm hmac-sha256; secret \"%s\"; }; key \"upd\" { algorithm hmac-sha256; secret \"%s\"; };"
              "options { database { driver sqlite3; database-file \"/x.db\"; acl-ceiling { 192.0.2.0/24; key \"xfr\"; }; }; };",
@@ -3049,41 +3101,41 @@ static void test_db_settings_and_acl_match(void) {
         zone_config_t *z;
         /* DB ACL with addresses only: the ceiling must also let the client in */
         z = db_zone_from("allow-transfer { 192.0.2.0/24; };");
-        CHECK(z && zone_transfer_acl_allows(&cc, z, "192.0.2.9", NULL));
-        CHECK(z && !zone_transfer_acl_allows(&cc, z, "198.51.100.1", NULL));                   /* not in the DB ACL */
-        CHECK(z && !zone_transfer_acl_allows(&nc, z, "192.0.2.9", NULL));                      /* no ceiling: refused */
+        CHECK(z && xfr_tcp(&cc, z, "192.0.2.9", NULL));
+        CHECK(z && !xfr_tcp(&cc, z, "198.51.100.1", NULL));                   /* not in the DB ACL */
+        CHECK(z && !xfr_tcp(&nc, z, "192.0.2.9", NULL));                      /* no ceiling: refused */
         CHECK(z && !zone_update_acl_allows(&cc, z, "192.0.2.9", NULL));                        /* no allow-update at all */
         free_zone_config(z);
         z = db_zone_from("allow-transfer { 198.51.100.0/24; };");
-        CHECK(z && !zone_transfer_acl_allows(&cc, z, "198.51.100.7", NULL));                   /* DB allows, the ceiling does not */
-        CHECK(z && zone_transfer_acl_allows(&cc, z, "198.51.100.7", "xfr"));                   /* inside the ceiling by its key */
-        CHECK(z && !zone_transfer_acl_allows(&cc, z, "198.51.100.7", "upd"));                  /* a key the ceiling does not list */
+        CHECK(z && !xfr_tcp(&cc, z, "198.51.100.7", NULL));                   /* DB allows, the ceiling does not */
+        CHECK(z && xfr_tcp(&cc, z, "198.51.100.7", "xfr"));                   /* inside the ceiling by its key */
+        CHECK(z && !xfr_tcp(&cc, z, "198.51.100.7", "upd"));                  /* a key the ceiling does not list */
         free_zone_config(z);
         z = db_zone_from("allow-transfer { any; };");                                          /* a hostile loader: bounded by the ceiling */
-        CHECK(z && zone_transfer_acl_allows(&cc, z, "192.0.2.77", NULL) && !zone_transfer_acl_allows(&cc, z, "203.0.113.5", NULL));
-        CHECK(z && !zone_transfer_acl_allows(&nc, z, "192.0.2.77", NULL));
+        CHECK(z && xfr_tcp(&cc, z, "192.0.2.77", NULL) && !xfr_tcp(&cc, z, "203.0.113.5", NULL));
+        CHECK(z && !xfr_tcp(&nc, z, "192.0.2.77", NULL));
         free_zone_config(z);
         /* address + key: default = both, transfer-acl-match any = either (PowerDNS) */
         z = db_zone_from("allow-transfer { 192.0.2.0/24; key \"xfr\"; };");
-        CHECK(z && !zone_transfer_acl_allows(&cc, z, "192.0.2.1", NULL) && zone_transfer_acl_allows(&cc, z, "192.0.2.1", "xfr"));
-        CHECK(z && !zone_transfer_acl_allows(&cc, z, "198.51.100.1", "xfr"));
+        CHECK(z && !xfr_tcp(&cc, z, "192.0.2.1", NULL) && xfr_tcp(&cc, z, "192.0.2.1", "xfr"));
+        CHECK(z && !xfr_tcp(&cc, z, "198.51.100.1", "xfr"));
         free_zone_config(z);
         z = db_zone_from("allow-transfer { 192.0.2.0/24; key \"xfr\"; }; transfer-acl-match any;");
-        CHECK(z && zone_transfer_acl_allows(&cc, z, "192.0.2.1", NULL) && zone_transfer_acl_allows(&cc, z, "192.0.2.1", "xfr"));
-        CHECK(z && zone_transfer_acl_allows(&cc, z, "198.51.100.1", "xfr") && !zone_transfer_acl_allows(&cc, z, "198.51.100.1", NULL));
-        CHECK(z && !zone_transfer_acl_allows(&cc, z, "198.51.100.1", "upd"));
-        CHECK(z && !zone_transfer_acl_allows(&nc, z, "192.0.2.1", "xfr"));
+        CHECK(z && xfr_tcp(&cc, z, "192.0.2.1", NULL) && xfr_tcp(&cc, z, "192.0.2.1", "xfr"));
+        CHECK(z && xfr_tcp(&cc, z, "198.51.100.1", "xfr") && !xfr_tcp(&cc, z, "198.51.100.1", NULL));
+        CHECK(z && !xfr_tcp(&cc, z, "198.51.100.1", "upd"));
+        CHECK(z && !xfr_tcp(&nc, z, "192.0.2.1", "xfr"));
         free_zone_config(z);
         /* a key the configuration does not define closes the whole transfer ACL */
         z = db_zone_from("allow-transfer { 192.0.2.0/24; key \"gone\"; }; transfer-acl-match any;");
-        CHECK(z && !zone_transfer_acl_allows(&cc, z, "192.0.2.1", NULL) && !zone_transfer_acl_allows(&cc, z, "192.0.2.1", "xfr"));
+        CHECK(z && !xfr_tcp(&cc, z, "192.0.2.1", NULL) && !xfr_tcp(&cc, z, "192.0.2.1", "xfr"));
         free_zone_config(z);
         /* the zone's tsig-key (AXFR-MASTER-TSIG) is the key of its primary, not a key that may transfer */
         z = db_zone_from("tsig-key \"xfr\";");
-        CHECK(z && !zone_transfer_acl_allows(&cc, z, "192.0.2.1", "xfr"));
+        CHECK(z && !xfr_tcp(&cc, z, "192.0.2.1", "xfr"));
         free_zone_config(z);
         z = db_zone_from("tsig-key \"xfr\"; allow-transfer { 192.0.2.1; };");
-        CHECK(z && zone_transfer_acl_allows(&cc, z, "192.0.2.1", NULL) && !zone_transfer_acl_allows(&cc, z, "192.0.2.2", "xfr"));
+        CHECK(z && xfr_tcp(&cc, z, "192.0.2.1", NULL) && !xfr_tcp(&cc, z, "192.0.2.2", "xfr"));
         free_zone_config(z);
         /* update: default = the address matches or the key is named; update-acl-match all = every kind that is written */
         z = db_zone_from("allow-update { 192.0.2.0/24; key \"xfr\"; };");
@@ -3136,15 +3188,15 @@ static void test_db_settings_and_acl_match(void) {
             const zone_config_t *t1 = first_zone(&fc), *t2 = t1 ? t1->next : NULL, *t3 = t2 ? t2->next : NULL;
             CHECK(t1 && t2 && t3);
             if (t1 && t2 && t3) {
-                CHECK(zone_transfer_acl_allows(&fc, t1, "192.0.2.1", "k1") && !zone_transfer_acl_allows(&fc, t1, "192.0.2.1", NULL));
-                CHECK(!zone_transfer_acl_allows(&fc, t1, "198.51.100.1", "k1"));
+                CHECK(xfr_tcp(&fc, t1, "192.0.2.1", "k1") && !xfr_tcp(&fc, t1, "192.0.2.1", NULL));
+                CHECK(!xfr_tcp(&fc, t1, "198.51.100.1", "k1"));
                 CHECK(zone_update_acl_allows(&fc, t1, "192.0.2.1", NULL) && zone_update_acl_allows(&fc, t1, "198.51.100.1", "k1"));
                 CHECK(!zone_update_acl_allows(&fc, t1, "198.51.100.1", NULL));
-                CHECK(zone_transfer_acl_allows(&fc, t2, "192.0.2.1", NULL) && zone_transfer_acl_allows(&fc, t2, "198.51.100.1", "k1"));
-                CHECK(!zone_transfer_acl_allows(&fc, t2, "198.51.100.1", NULL));
+                CHECK(xfr_tcp(&fc, t2, "192.0.2.1", NULL) && xfr_tcp(&fc, t2, "198.51.100.1", "k1"));
+                CHECK(!xfr_tcp(&fc, t2, "198.51.100.1", NULL));
                 CHECK(!zone_update_acl_allows(&fc, t2, "192.0.2.1", NULL) && zone_update_acl_allows(&fc, t2, "192.0.2.1", "k1"));
                 CHECK(!zone_update_acl_allows(&fc, t2, "198.51.100.1", "k1"));
-                CHECK(zone_transfer_acl_allows(&fc, t3, "198.51.100.1", "k1") && !zone_transfer_acl_allows(&fc, t3, "198.51.100.1", NULL));
+                CHECK(xfr_tcp(&fc, t3, "198.51.100.1", "k1") && !xfr_tcp(&fc, t3, "198.51.100.1", NULL));
             }
             free_server_config_fields(&fc);
         }
@@ -3207,12 +3259,12 @@ static void test_acl_ceiling_match_and_masters(void) {
         bool all = strstr(v[i].mode, "all") != NULL;
         bool both = strstr(v[i].ceiling_stmt, "192.0.2") && strstr(v[i].ceiling_stmt, "key");
         bool has_addr = strstr(v[i].ceiling_stmt, "192.0.2") != NULL, has_key = strstr(v[i].ceiling_stmt, "key") != NULL;
-        bool in_addr_only = z && zone_transfer_acl_allows(&c, z, "192.0.2.9", NULL);                 /* address inside, no key */
-        bool in_key_only = z && zone_transfer_acl_allows(&c, z, "198.51.100.9", "xfr");              /* address outside, ceiling key */
-        bool in_both = z && zone_transfer_acl_allows(&c, z, "192.0.2.9", "xfr");
-        bool in_neither = z && zone_transfer_acl_allows(&c, z, "198.51.100.9", NULL);
-        bool in_other_key = z && zone_transfer_acl_allows(&c, z, "198.51.100.9", "oth");
-        bool in_addr_other_key = z && zone_transfer_acl_allows(&c, z, "192.0.2.9", "oth");
+        bool in_addr_only = z && xfr_tcp(&c, z, "192.0.2.9", NULL);                 /* address inside, no key */
+        bool in_key_only = z && xfr_tcp(&c, z, "198.51.100.9", "xfr");              /* address outside, ceiling key */
+        bool in_both = z && xfr_tcp(&c, z, "192.0.2.9", "xfr");
+        bool in_neither = z && xfr_tcp(&c, z, "198.51.100.9", NULL);
+        bool in_other_key = z && xfr_tcp(&c, z, "198.51.100.9", "oth");
+        bool in_addr_other_key = z && xfr_tcp(&c, z, "192.0.2.9", "oth");
         bool and_mode = all && both;
         CHECK_MSG(in_both, "variant %zu: inside by both", i);
         CHECK_MSG(!in_neither && !in_other_key, "variant %zu: outside", i);
@@ -3226,8 +3278,8 @@ static void test_acl_ceiling_match_and_masters(void) {
         CHECK_MSG(z && zone_update_acl_allows(&c, z, "192.0.2.9", NULL) == (has_addr && !and_mode), "variant %zu: update by address", i);
         free_zone_config(z);
         z = db_zone_from("allow-transfer { 203.0.113.0/24; };");
-        CHECK_MSG(z && !zone_transfer_acl_allows(&c, z, "192.0.2.9", "xfr"), "variant %zu: the zone's ACL does not list it", i);
-        CHECK_MSG(z && zone_transfer_acl_allows(&c, z, "203.0.113.9", "xfr") == (has_key && !and_mode ? true : and_mode ? false : false),
+        CHECK_MSG(z && !xfr_tcp(&c, z, "192.0.2.9", "xfr"), "variant %zu: the zone's ACL does not list it", i);
+        CHECK_MSG(z && xfr_tcp(&c, z, "203.0.113.9", "xfr") == (has_key && !and_mode ? true : and_mode ? false : false),
                   "variant %zu: ACL address outside the address part of the ceiling", i);
         free_zone_config(z);
         free_server_config_fields(&c);
@@ -5671,11 +5723,11 @@ static void test_in_view(void) {
             CHECK(!query_acl_permits(&cfg, own, "b", "127.0.0.12", NULL, NULL));         /* b's own allow-query does not apply in owner mode */
             CHECK(query_acl_permits(&cfg, own, "c", "127.0.0.14", NULL, NULL));          /* c: the stub's allow-query */
             CHECK(!query_acl_permits(&cfg, own, "c", "127.0.0.13", NULL, NULL));         /* c's view allow-query is overridden by the stub's */
-            CHECK(zone_transfer_acl_allows_in_view(&cfg, own, "a", "127.0.0.10", NULL));
-            CHECK(zone_transfer_acl_allows_in_view(&cfg, own, "b", "127.0.0.10", NULL));
-            CHECK(!zone_transfer_acl_allows_in_view(&cfg, own, "b", "127.0.0.12", NULL));
-            CHECK(zone_transfer_acl_allows_in_view(&cfg, own, "c", "127.0.0.13", NULL)); /* c: no stub / zone list, c's view list */
-            CHECK(!zone_transfer_acl_allows_in_view(&cfg, own, "c", "127.0.0.10", NULL));
+            CHECK(xfr_tcp_in_view(&cfg, own, "a", "127.0.0.10", NULL));
+            CHECK(xfr_tcp_in_view(&cfg, own, "b", "127.0.0.10", NULL));
+            CHECK(!xfr_tcp_in_view(&cfg, own, "b", "127.0.0.12", NULL));
+            CHECK(xfr_tcp_in_view(&cfg, own, "c", "127.0.0.13", NULL)); /* c: no stub / zone list, c's view list */
+            CHECK(!xfr_tcp_in_view(&cfg, own, "c", "127.0.0.10", NULL));
             CHECK(zone_update_acl_allows_in_view(&cfg, own, "b", "127.0.0.11", NULL));
             CHECK(zone_update_acl_allows_in_view(&cfg, own, "c", "127.0.0.11", NULL));
             CHECK(!zone_notify_acl_allows(&cfg, own, "b", "127.0.0.12", NULL));
@@ -5688,8 +5740,8 @@ static void test_in_view(void) {
                 "view \"b\" { match-clients { any; }; in-view-settings view; zone \"x.test\" { in-view \"a\"; allow-transfer { 127.0.0.21; }; allow-update { 127.0.0.21; }; }; };",
                 "", &cfg)) {
         const zone_config_t *own = view_find_zone_config(config_find_view(&cfg, "a"), "x.test");
-        CHECK(zone_transfer_acl_allows_in_view(&cfg, own, "a", "127.0.0.20", NULL) && !zone_transfer_acl_allows_in_view(&cfg, own, "a", "127.0.0.21", NULL));
-        CHECK(zone_transfer_acl_allows_in_view(&cfg, own, "b", "127.0.0.21", NULL) && !zone_transfer_acl_allows_in_view(&cfg, own, "b", "127.0.0.20", NULL));
+        CHECK(xfr_tcp_in_view(&cfg, own, "a", "127.0.0.20", NULL) && !xfr_tcp_in_view(&cfg, own, "a", "127.0.0.21", NULL));
+        CHECK(xfr_tcp_in_view(&cfg, own, "b", "127.0.0.21", NULL) && !xfr_tcp_in_view(&cfg, own, "b", "127.0.0.20", NULL));
         CHECK(zone_update_acl_allows_in_view(&cfg, own, "a", "127.0.0.20", NULL) && !zone_update_acl_allows_in_view(&cfg, own, "a", "127.0.0.21", NULL));
         CHECK(zone_update_acl_allows_in_view(&cfg, own, "b", "127.0.0.21", NULL) && !zone_update_acl_allows_in_view(&cfg, own, "b", "127.0.0.20", NULL));
         free_server_config_fields(&cfg);
@@ -5699,7 +5751,7 @@ static void test_in_view(void) {
                 "view \"a\" { match-clients { 127.0.0.2; };\n  zone \"x.test\" { type primary; file \"x.db\"; allow-transfer { 127.0.0.20; }; }; };\n" IV_B("in-view \"a\";"),
                 "", &cfg)) {
         const zone_config_t *own = view_find_zone_config(config_find_view(&cfg, "a"), "x.test");
-        CHECK(zone_transfer_acl_allows_in_view(&cfg, own, "b", "127.0.0.20", NULL) && !zone_transfer_acl_allows_in_view(&cfg, own, "b", "127.0.0.21", NULL));
+        CHECK(xfr_tcp_in_view(&cfg, own, "b", "127.0.0.20", NULL) && !xfr_tcp_in_view(&cfg, own, "b", "127.0.0.21", NULL));
         free_server_config_fields(&cfg);
     }
 

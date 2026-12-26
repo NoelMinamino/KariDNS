@@ -519,6 +519,12 @@ sql "UPDATE karidns_profiles SET settings = 'also-notify { 192.0.2.7; };'"
 conf; run
 nowarn "a profile that parses" "does not parse"
 status "the good profile: exit 0" 0
+sql "UPDATE karidns_profiles SET settings = 'allow-transfer transport tls { 192.0.2.7; };'"
+conf; run
+warn "a list for TLS with addresses alone, and no listener that asks for a certificate" "prof.test.' (domains.id 50): its allow-transfer transport tls names no key, and no listener has a ca-file"
+sql "UPDATE karidns_profiles SET settings = 'allow-transfer transport tls { none; };'"
+conf; run
+nowarn "... for nobody" "names no key"
 db_reset
 sql "$(zone 51 nopro.test)
 $(meta 51 X-KARIDNS-PROFILE nosuch)"

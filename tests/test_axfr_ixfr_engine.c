@@ -836,7 +836,7 @@ static void test_send_axfr_response_ixfr_and_extended(void) {
     g_tcp_out_len = 0;
     g_tcp_send_count = 0;
 
-    send_axfr_response(1, "example.com.", req_ixfr, q_off, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
+    send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = 1 }, "example.com.", req_ixfr, q_off, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
     assert(g_tcp_send_count >= 2);
     assert(g_tcp_out_len > 2);
     uint16_t ancount = (g_tcp_out[2 + 6] << 8) | g_tcp_out[2 + 7];
@@ -901,7 +901,7 @@ static void test_send_axfr_response_ixfr_and_extended(void) {
 
     g_tcp_out_len = 0;
     g_tcp_send_count = 0;
-    send_axfr_response(-1, "example.com.", req_ext, e_off, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
+    send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, "example.com.", req_ext, e_off, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
     assert(g_tcp_send_count >= 2);
     assert(g_tcp_out_len > 100);
 
@@ -916,14 +916,14 @@ static void test_send_axfr_response_ixfr_and_extended(void) {
 
     g_tcp_out_len = 0;
     g_tcp_send_count = 0;
-    send_axfr_response(-1, "example.com.", req_std, s_off, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
+    send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, "example.com.", req_std, s_off, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
     assert(g_tcp_send_count >= 2);
     uint16_t an_std = (g_tcp_out[2 + 6] << 8) | g_tcp_out[2 + 7];
     assert(an_std == 2);
 
     // 4. Null entry error response
     g_tcp_out_len = 0;
-    send_axfr_response(-1, "example.com.", req_std, s_off, NULL, NULL, NULL, 0, NULL, 0, NULL, false);
+    send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, "example.com.", req_std, s_off, NULL, NULL, NULL, 0, NULL, 0, NULL, false);
     assert(g_tcp_out_len > 0);
     assert((g_tcp_out[2 + 3] & 0x0F) == 5);
 
@@ -936,18 +936,18 @@ static void test_send_axfr_response_ixfr_and_extended(void) {
     for (int with_entry = 0; with_entry < 2; with_entry++) {
         g_tcp_out_len = 0;
         g_tcp_send_count = 0;
-        send_axfr_response(-1, "example.com.", req_bad, s_off + 1, NULL, with_entry ? &entry : NULL, NULL, 0, NULL, 0, NULL, false);
+        send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, "example.com.", req_bad, s_off + 1, NULL, with_entry ? &entry : NULL, NULL, 0, NULL, 0, NULL, false);
         assert(g_tcp_send_count >= 1 && (g_tcp_out[2 + 3] & 0x0F) == 1 && g_tcp_out[2 + 5] == 1 && g_tcp_out[2 + 7] == 0);
     }
     memcpy(req_bad, req_std, s_off);
     req_bad[2] = 0x20;                 // OPCODE 4 (NOTIFY)
     g_tcp_out_len = 0;
-    send_axfr_response(-1, "example.com.", req_bad, s_off, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
+    send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, "example.com.", req_bad, s_off, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
     assert((g_tcp_out[2 + 3] & 0x0F) == 1 && (g_tcp_out[2 + 2] & 0x78) == 0x20);
     memcpy(req_bad, req_std, s_off);
     req_bad[5] = 0;                    // QDCOUNT 0
     g_tcp_out_len = 0;
-    send_axfr_response(-1, "example.com.", req_bad, s_off, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
+    send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, "example.com.", req_bad, s_off, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
     assert((g_tcp_out[2 + 3] & 0x0F) == 1 && g_tcp_out[2 + 5] == 0 && g_tcp_out_len == 2 + 12);
 
     // 6. RFC 5936 2.1.2: QCLASS is the class of the zone (IN): an AXFR of class CH or ANY has no zone, REFUSED with AA=0 and no transfer, the zone being there
@@ -958,7 +958,7 @@ static void test_send_axfr_response_ixfr_and_extended(void) {
         req_bad[s_off - 1] = (uint8_t)(bad_classes[k] & 0xFF);
         g_tcp_out_len = 0;
         g_tcp_send_count = 0;
-        send_axfr_response(-1, "example.com.", req_bad, s_off, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
+        send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, "example.com.", req_bad, s_off, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
         assert(g_tcp_send_count >= 1 && g_tcp_out_len < 2 + 512 && (g_tcp_out[2 + 3] & 0x0F) == 5 && (g_tcp_out[2 + 2] & 0x04) == 0 && g_tcp_out[2 + 7] == 0);
     }
 
@@ -988,8 +988,8 @@ static void test_send_axfr_response_large_multi_chunk_tsig(void) {
         .err_out = &err,
     };
 
-    // Dynamically build a zone string of ~75KB
-    size_t zbuf_cap = 128 * 1024;
+    // Dynamically build a zone string of ~150KB
+    size_t zbuf_cap = 256 * 1024;
     char *zbuf = malloc(zbuf_cap);
     assert(zbuf != NULL);
     int w = snprintf(zbuf, zbuf_cap,
@@ -1002,7 +1002,7 @@ static void test_send_axfr_response_large_multi_chunk_tsig(void) {
     memset(txt_payload, 'X', 180);
     txt_payload[180] = '\0';
 
-    for (int i = 0; i < 350; i++) {
+    for (int i = 0; i < 700; i++) {
         int n = snprintf(zbuf + zlen, zbuf_cap - zlen,
                          "item%d IN TXT \"%s\"\n", i, txt_payload);
         if (n > 0) zlen += (size_t)n;
@@ -1040,11 +1040,62 @@ static void test_send_axfr_response_large_multi_chunk_tsig(void) {
     g_tcp_out_len = 0;
     g_tcp_send_count = 0;
 
-    send_axfr_response(-1, "large.example.", req, qoff, &key, &entry, req_mac, sizeof(req_mac), NULL, 0, NULL, false);
+    send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, "large.example.", req, qoff, &key, &entry, req_mac, sizeof(req_mac), NULL, 0, NULL, false);
 
     // Multi-message chunks must have been flushed
     assert(g_tcp_send_count >= 4); // Multiple packets sent
     assert(g_tcp_out_len > 65535);
+
+    /* RFC 9103 6.3.4 (RFC 5936 2.2.5): with an OPT in the request every message has one, without it none, and the DO bit of the request (RFC 3225 3); EXPIRE (RFC 7314) is in the first only.  The longest TSIG there is (a key name of 255 octets,
+     * hmac-sha512) still fits behind a full message, and every one verifies over the MAC of the one before (RFC 8945 5.3.1) */
+    char long_name[256];
+    memset(long_name, 'k', sizeof(long_name));
+    long_name[63] = long_name[127] = long_name[191] = long_name[253] = '.';
+    long_name[254] = '\0';
+    key.name = long_name;
+    key.algorithm = "hmac-sha512";
+    uint8_t opt[] = { 0, 0, 41, 0x10, 0, 0, 0, 0, 0, 0, 4, 0, 9, 0, 0 };               /* . OPT 4096, an empty EXPIRE option */
+    uint8_t mac64[64];
+    memset(mac64, 0x5B, sizeof(mac64));
+    for (int round = 0; round < 3; round++) {      /* no OPT; an OPT; one with the DO bit */
+        const int with_opt = round > 0;
+        opt[7] = round == 2 ? 0x80 : 0;
+        memcpy(req + qoff, opt, sizeof(opt));
+        req[11] = (uint8_t)with_opt;
+        g_tcp_out_len = 0;
+        g_tcp_send_count = 0;
+        const uint64_t done = atomic_load(&g_xfr_out_total[0][XFR_OUT_DONE]), other = atomic_load(&g_xfr_out_total[0][XFR_OUT_REJECTED]) + atomic_load(&g_xfr_out_total[0][XFR_OUT_ABORTED]);
+        assert(send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, "large.example.", req, (uint16_t)(qoff + (with_opt ? sizeof(opt) : 0)), &key, &entry, mac64, sizeof(mac64), NULL, 0, NULL, false) == 0);
+        assert(atomic_load(&g_xfr_out_total[0][XFR_OUT_DONE]) == done + 1);
+        assert(atomic_load(&g_xfr_out_total[0][XFR_OUT_REJECTED]) + atomic_load(&g_xfr_out_total[0][XFR_OUT_ABORTED]) == other);
+        int n = 0, full = 0;
+        uint8_t prev[64];
+        size_t prev_len = sizeof(mac64);
+        memcpy(prev, mac64, sizeof(mac64));
+        for (size_t o = 0; o + 2 <= g_tcp_out_len; n++) {
+            const size_t len = (size_t)(g_tcp_out[o] << 8 | g_tcp_out[o + 1]);
+            uint8_t *const m = g_tcp_out + o + 2;
+            edns_info_t e;
+            memset(&e, 0, sizeof(e));
+            assert(parse_edns_opt(m, len, 1, (uint16_t)(m[6] << 8 | m[7]), 0, (uint16_t)(m[10] << 8 | m[11]), &e) == 0);
+            assert(m[10] == 0 && m[11] == 1 + with_opt && e.present == (with_opt != 0) && e.dnssec_ok == (round == 2));
+            assert(e.has_expire_value == (with_opt && n == 0));
+            if (len > 65100) full++;      /* (an RR here has about 200 octets, the TSIG more than 350) */
+            uint8_t mac[64];
+            size_t mac_len = 0;
+            assert(tsig_verify_packet(m, len, &key, prev, prev_len, NULL, 0, n > 0, mac, &mac_len) == 0 && mac_len == sizeof(mac));
+            memcpy(prev, mac, sizeof(mac));
+            prev_len = mac_len;
+            o += 2 + len;
+        }
+        assert(n >= 3 && full >= 2);
+    }
+    /* an error answer counts as rejected, under the transport it went over */
+    const uint64_t refused = atomic_load(&g_xfr_out_total[1][XFR_OUT_REJECTED]);
+    assert(send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TLS, .fd = -1 }, "large.example.", req, (uint16_t)qoff, NULL, NULL, NULL, 0, NULL, 0, NULL, false) == 1);
+    req[11] = 0;
+    assert(send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TLS, .fd = -1 }, "large.example.", req, (uint16_t)qoff, NULL, NULL, NULL, 0, NULL, 0, NULL, false) == 5);
+    assert(atomic_load(&g_xfr_out_total[1][XFR_OUT_REJECTED]) == refused + 2);
 
     zone_arena_destroy(test_zone_slot(&entry, 0));
     pthread_mutex_destroy(&entry.writer_lock);
@@ -1363,7 +1414,7 @@ static void test_handle_axfr_event_and_worker_thread(void) {
 
     axfr_worker_args_t *args = calloc(1, sizeof(axfr_worker_args_t));
     assert(args != NULL);
-    args->client_fd = sp_worker[0];
+    args->out = (xfr_out_t){ .transport = XFR_OVER_TCP, .fd = sp_worker[0] };
     strlcpy(args->client_ip, "127.0.0.1", sizeof(args->client_ip));
     args->client_port = 54321;
     strlcpy(args->qname, "worker.example.", sizeof(args->qname));
@@ -1475,7 +1526,46 @@ typedef struct {
 static bool g_nr_send_ede = true;
 static const char *g_nr_qname = "nr.example.com.";   /* (the zone the thread is given) */
 static const char *g_nr_tsig_name;                    /* a verified request signed with this key (hmac-sha512): the thread signs its answers */
+/* the next nr_run() is a transfer over TLS: the thread has this channel in the place of a connection */
+static struct {
+    bool on, no_send;                       /* a message does not get through */
+    nr_reply_t *out;
+    int limits, complete;
+    _Atomic int gone;
+    int rooms, place_room, place_first, place_last, place_end;      /* g_xfr_out_active when room() was asked for, at the first and the last send(), and at the end */
+} g_nr_way;
+static void nrw_limits(void *ch, int64_t idle_ms, int64_t until) {
+    assert(ch == &g_nr_way && idle_ms == 60000 && until > 0);
+    g_nr_way.limits++;
+}
+static const char *nrw_room(void *ch, size_t len) {
+    assert(ch == &g_nr_way && !g_nr_way.gone && g_nr_way.limits > 0 && len >= 12);
+    g_nr_way.rooms++;
+    g_nr_way.place_room = atomic_load(&g_xfr_out_active);
+    return NULL;
+}
+static const char *nrw_send(void *ch, const uint8_t *m, size_t len) {
+    assert(ch == &g_nr_way && !g_nr_way.gone && g_nr_way.limits > 0);      /* (never without its limits) */
+    g_nr_way.place_last = atomic_load(&g_xfr_out_active);
+    if (g_nr_way.out->nmsgs == 0) g_nr_way.place_first = g_nr_way.place_last;
+    if (g_nr_way.no_send) return "the test does not take it";
+    if (g_nr_way.out->nmsgs++ == 0 && len <= sizeof(g_nr_way.out->msg)) {
+        memcpy(g_nr_way.out->msg, m, len);
+        g_nr_way.out->len = len;
+    }
+    return NULL;
+}
+static void nrw_complete(void *ch) {
+    (void)ch;
+    g_nr_way.complete++;
+    g_nr_way.place_end = atomic_load(&g_xfr_out_active);
+}
+static void nrw_gone(void *ch) {
+    (void)ch;
+    g_nr_way.gone++;
+}
 static bool g_nr_recheck = false;                 /* axfr_worker_args_t.recheck_acl of the next nr_run() (0.7 H2) */
+static xfr_cert_t g_nr_cert;                      /* ... and .cert */
 /* run axfr_worker_thread for a request and read what the client gets */
 static void nr_run(nr_reply_t *out, const uint8_t *req, size_t req_len, uint16_t qtype, zone_db_entry_t *entry, zdir_elem_t *el,
                    zone_db_entry_t *(*aw)(zdir_elem_t *, const char *)) {
@@ -1483,7 +1573,7 @@ static void nr_run(nr_reply_t *out, const uint8_t *req, size_t req_len, uint16_t
     int rc = socketpair(AF_UNIX, SOCK_STREAM, 0, sp);
     assert(rc == 0);
     axfr_worker_args_t *args = calloc(1, sizeof(axfr_worker_args_t));
-    args->client_fd = sp[0];
+    args->out = (xfr_out_t){ .transport = XFR_OVER_TCP, .fd = sp[0] };
     args->send_ede = g_nr_send_ede;                     /* send-extended-errors (the dispatch copies it from the configuration) */
     strlcpy(args->client_ip, "127.0.0.1", sizeof(args->client_ip));
     args->client_port = 54321;
@@ -1506,13 +1596,30 @@ static void nr_run(nr_reply_t *out, const uint8_t *req, size_t req_len, uint16_t
     args->await = aw;
     strlcpy(args->view_name, "default", sizeof(args->view_name));
     args->recheck_acl = g_nr_recheck;
+    args->cert = g_nr_cert;
     strlcpy(args->acl_view, "default", sizeof(args->acl_view));
+    memset(out, 0, sizeof(*out));
+    if (g_nr_way.on) {
+        static const xfr_out_ops_t ops = { nrw_limits, nrw_room, nrw_send, nrw_complete, nrw_gone };
+        g_nr_way.out = out;
+        g_nr_way.limits = g_nr_way.complete = 0;
+        g_nr_way.gone = 0;
+        args->out = (xfr_out_t){ .transport = XFR_OVER_TLS, .fd = -1, .ops = &ops, .ch = &g_nr_way };
+        args->idle_out_secs = 60;
+        args->time_out_secs = 120;
+    }
     pthread_t th;
     rc = pthread_create(&th, NULL, axfr_worker_thread, args);
     assert(rc == 0);
+    if (g_nr_way.on) {
+        pthread_join(th, NULL);
+        assert(fcntl(sp[0], F_GETFD) >= 0);     /* (no connection of its own: it closes none) */
+        close(sp[0]);
+        close(sp[1]);
+        return;
+    }
     struct timeval rcv_to = { .tv_sec = 10, .tv_usec = 0 };
     setsockopt(sp[1], SOL_SOCKET, SO_RCVTIMEO, &rcv_to, sizeof(rcv_to));
-    memset(out, 0, sizeof(*out));
     for (;;) {
         uint8_t pfx[2];
         size_t got = 0;
@@ -1572,7 +1679,7 @@ static void test_axfr_worker_recheck_acl(void) {
     printf("[TEST] AXFR/IXFR: a zone whose settings were not known is checked against its own allow-transfer when its entry is there (H2)...\n");
     server_config_t vcfg;
     memset(&vcfg, 0, sizeof(vcfg));
-    assert(parse_named_conf("options { database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; acl-ceiling { any; }; }; };\n"
+    assert(parse_named_conf("tls t { cert-file \"c\"; key-file \"k\"; ca-file \"ca\"; }; options { listen-on tls t { any; }; database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; acl-ceiling { any; }; }; };\n"
                             "view \"default\" { match-clients { any; }; allow-transfer { any; }; };\n", &vcfg) == 0);
     server_config_t *cfg0 = atomic_load(&g_config_db.active);
     atomic_store(&g_config_db.active, &vcfg);
@@ -1581,38 +1688,85 @@ static void test_axfr_worker_recheck_acl(void) {
     uint8_t req[1024];
     nr_reply_t rep;
     zone_db_entry_t entry;
-    for (int pass = 0; pass < 2; pass++) {                                          /* 0: the zone allows 192.0.2.1 only (denies the client); 1: the zone allows the client */
-        char err[200];
-        const char *text = pass == 0 ? "allow-transfer { 192.0.2.1; };" : "allow-transfer { 127.0.0.1; };";
+    vcfg.tls_listen[0].ca_since = 5;
+    server_config_t one_cfg;                                                        /* the same, and every message has one RR */
+    memset(&one_cfg, 0, sizeof(one_cfg));
+    assert(parse_named_conf("server 127.0.0.1 { transfer-format one-answer; };\n"
+                            "tls t { cert-file \"c\"; key-file \"k\"; ca-file \"ca\"; }; options { listen-on tls t { any; }; database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; acl-ceiling { any; }; }; };\n"
+                            "view \"default\" { match-clients { any; }; allow-transfer { any; }; };\n", &one_cfg) == 0);
+    one_cfg.tls_listen[0].ca_since = 5;
+    for (int pass = 0; pass < 8; pass++) {                                          /* 0: the zone allows 192.0.2.1 only (denies the client); 1: the zone allows the client */
+        char err[200];                                                              /* 2, 3, 4: over TLS, without a certificate, with one of an older ca-file, with one that counts */
+        const char *text = pass == 0 ? "allow-transfer { 192.0.2.1; };" : pass == 1 ? "allow-transfer { 127.0.0.1; };" : "allow-transfer transport tls { 127.0.0.1; };";
+        const bool tls = pass >= 2 && pass < 6;                                     /* 5: as 4, with one-answer; 6: a member of a catalog zone, for which the list of the view holds */
+        g_nr_way.on = tls;                                                          /* 7: a zone of the database that has no settings: that list is not for it */
+        atomic_store(&g_config_db.active, pass == 5 ? &one_cfg : &vcfg);
+        g_nr_cert = (xfr_cert_t){ .shown = pass >= 3, .set = pass == 3 ? 4 : 5, .listener = &vcfg.tls_listen[0].a };
         zone_ext_shared_t *sh = db_settings_parse(text, strlen(text), err, sizeof(err));
         assert(sh);
         zone_config_t *dc = db_zone_config_new("nr.example.com.", sh);
         assert(dc);
         memset(&entry, 0, sizeof(entry));
         entry.domain = "nr.example.com.";
-        entry.source = ZONE_SRC_DB;
+        entry.source = pass == 6 ? ZONE_SRC_CATALOG : ZONE_SRC_DB;
+        entry.is_catalog_member = pass == 6;
         entry.view_name = "default";
         pthread_mutex_init(&entry.writer_lock, NULL);
         pthread_mutex_init(&entry.ixfr_history.lock, NULL);
         init_axfr_zone(test_zone_slot(&entry, 0), "nr.example.com.", "4242");
         atomic_store_explicit(&entry.rcu.active, &test_zone_slot(&entry, 0)->ver, memory_order_release);
         atomic_store_explicit(&entry.serial, 4242, memory_order_release);
-        atomic_store_explicit(&entry.dbcfg, dc, memory_order_release);
+        atomic_store_explicit(&entry.dbcfg, pass < 6 ? dc : NULL, memory_order_release);
         atomic_init(&entry.snapshot_refs, 1);
         g_nr_await_entry = &entry;
         g_nr_recheck = true;
         size_t n = nr_request(req, sizeof(req), "nr.example.com.", 252, -1, false, false);
         nr_run(&rep, req, n, 252, NULL, el, nr_await_stub);
-        if (pass == 0) {
+        if (tls) {                                                                        /* the same through xfr_out_start(), as msg_serve() begins a transfer */
+            msg_peer_t peer = { .client_ip = "127.0.0.1", .client_len = sizeof(struct sockaddr_in) };
+            struct sockaddr_in *const from = (struct sockaddr_in *)&peer.client_addr;           /* (the server statement goes by it) */
+            from->sin_family = AF_INET;
+            from->sin_len = sizeof(*from);
+            from->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            zone_db_snapshot_t none;
+            memset(&none, 0, sizeof(none));
+            atomic_init(&none.reader_count, 1);
+            nr_reply_t got;
+            memset(&got, 0, sizeof(got));
+            const int complete = g_nr_way.complete;
+            g_nr_way.out = &got;
+            g_nr_way.gone = 0;
+            g_nr_way.rooms = 0;
+            g_nr_way.place_room = g_nr_way.place_first = g_nr_way.place_last = g_nr_way.place_end = -1;
+            static const xfr_out_ops_t ops = { nrw_limits, nrw_room, nrw_send, nrw_complete, nrw_gone };
+            const xfr_out_req_t start = { .out = { .transport = XFR_OVER_TLS, .fd = -1, .ops = &ops, .ch = &g_nr_way }, .kq = -1, .peer = &peer, .client_port = 5, .qname = "nr.example.com.", .qclass = 1,
+                                          .qtype = 252, .send_ede = true, .msg = req, .msg_len = (uint16_t)n, .elem = el, .await = nr_await_stub, .view_name = "default", .acl_view = "default", .recheck_acl = true,
+                                          .cert = g_nr_cert, .limit = 10, .idle_out_secs = 60, .time_out_secs = 120, .snap = &none };
+            atomic_store(&g_xfr_out_active, 1);                                           /* (another transfer has a place at the same time, and keeps it) */
+            assert(xfr_out_start(&start) == 0);
+            for (int i = 0; i < 10000 && !(g_nr_way.gone && atomic_load(&g_xfers_running) == 0); i++) usleep(1000);      /* (its place it has given back long before that) */
+            assert(atomic_load(&g_xfers_running) == 0 && atomic_load(&g_xfr_out_active) == 1 && g_nr_way.gone == 1 && got.nmsgs >= 1 && (got.msg[3] & 0x0F) == (pass >= 4 ? 0 : 5));
+            /* the place in transfers-out: held until there is room for the last message, given back before that can be seen: the next request of
+             * the client comes as soon as he has it.  An error answer is a last message too */
+            assert(g_nr_way.rooms == 1 && g_nr_way.place_room == 2 && g_nr_way.place_last == 1 && g_nr_way.place_end == 1);
+            assert(pass == 5 ? got.nmsgs >= 2 && g_nr_way.place_first == 2 : got.nmsgs == 1);
+            atomic_store(&g_xfr_out_active, 0);
+            g_nr_way.out = &rep;
+            g_nr_way.complete = complete;
+        }
+        if (pass == 0 || pass == 2 || pass == 3 || pass == 7) {
             assert(rep.nmsgs == 1 && (rep.msg[3] & 0x0F) == 5 && rep.msg[7] == 0);       /* REFUSED, no zone data */
             n = nr_request(req, sizeof(req), "nr.example.com.", 251, 4241, false, false);
             nr_run(&rep, req, n, 251, NULL, el, nr_await_stub);                         /* (an IXFR the same: the apex is not read before the zone's own ACL is known) */
             assert(rep.nmsgs == 1 && (rep.msg[3] & 0x0F) == 5);
         } else {
             assert(rep.nmsgs >= 1 && (rep.msg[3] & 0x0F) == 0 && rep.msg[7] >= 2);        /* the transfer */
+            if (pass == 4) assert(g_nr_way.complete == 1);
         }
         assert(atomic_load(&entry.active_axfr) == 0 && atomic_load(&entry.snapshot_refs) == 1);       /* (the thread gave its hold back either way) */
         g_nr_recheck = false;
+        g_nr_way.on = false;
+        g_nr_cert = (xfr_cert_t){ 0 };
         g_nr_await_entry = NULL;
         zone_arena_destroy(test_zone_slot(&entry, 0));
         pthread_mutex_destroy(&entry.writer_lock);
@@ -1813,11 +1967,17 @@ static void test_axfr_worker_zone_out_of_memory(void) {
     assert((rep.msg[2] & 0x84) == 0x84 && (rep.msg[3] & 0x0F) == 0 && rep.msg[7] == 1 && rep.msg[5] == 1 && rep.msg[11] == 0);   /* QR AA, NOERROR, one answer, no OPT */
     assert(serial == 4242 && atomic_load(&g_nr_await_calls) == 0);
     n = nr_request(req, sizeof(req), "nr.example.com.", 251, 4243, true, true);     /* newer than the zone's, with an OPT and the EXPIRE option (RFC 7314 3) */
-    nr_run(&rep, req, n, 251, NULL, el, nr_await_stub);
-    nr_parse(&rep, &serial, &expire, &ede);
-    assert(rep.nmsgs == 1 && serial == 4242 && rep.msg[11] == 1 && expire == 1209600 && atomic_load(&g_nr_await_calls) == 0);
+    for (int with_do = 0; with_do < 2; with_do++) {      /* (the DO bit is copied, RFC 3225 3) */
+        req[n - 15 + 7] = with_do ? 0x80 : 0;            /* the OPT is the last 11 + 4 octets */
+        nr_run(&rep, req, n, 251, NULL, el, nr_await_stub);
+        nr_parse(&rep, &serial, &expire, &ede);
+        assert(rep.nmsgs == 1 && serial == 4242 && rep.msg[11] == 1 && expire == 1209600 && atomic_load(&g_nr_await_calls) == 0);
+        edns_info_t e;
+        memset(&e, 0, sizeof(e));
+        assert(parse_edns_opt(rep.msg, rep.len, 1, 1, 0, 1, &e) == 0 && e.present && e.dnssec_ok == (with_do != 0));
+    }
     dbreg_cache_stats(&cs);
-    assert(cs.xfr[DBREG_XFR_SUMMARY] == sum0 + 2);
+    assert(cs.xfr[DBREG_XFR_SUMMARY] == sum0 + 3);
 
     /* a request without the client's SOA: FORMERR (RFC 1995 3), nothing waited for */
     n = nr_request(req, sizeof(req), "nr.example.com.", 251, -1, false, false);
@@ -1896,6 +2056,53 @@ static void test_axfr_worker_zone_out_of_memory(void) {
         free(lapex);
         free(lel);
     }
+    /* over TLS: through the channel, with the limits, and the thread says when that was the last message.  The two answers that it makes without the zone: the one SOA, with edns-tcp-keepalive (RFC 9103
+     * 6.3.4, tls-idle-timeout) and not padded; the error, padded when the request was (RFC 7830 4), its TSIG RR included, and with the keepalive as well */
+    {
+        zdir_apex_t *tapex = nr_apex(4242);
+        zdir_elem_t *tel = nr_elem("nr.example.com.", 4242, tapex);
+        server_config_t *const cfg0 = atomic_load(&g_config_db.active);
+        static server_config_t tcfg;
+        tcfg.tls_idle_timeout = 45000;
+        atomic_store(&g_config_db.active, &tcfg);
+        _Atomic uint64_t *const total = g_xfr_out_total[1];
+        const uint64_t done = atomic_load(&total[XFR_OUT_DONE]), cut = atomic_load(&total[XFR_OUT_ABORTED]), no = atomic_load(&total[XFR_OUT_REJECTED]);
+        memset(&g_nr_way, 0, sizeof(g_nr_way));
+        g_nr_way.on = true;
+        n = nr_request(req, sizeof(req), "nr.example.com.", 251, 4242, true, true);
+        req[n - 3] = 11;                                                 /* (the option: keepalive) */
+        nr_run(&rep, req, n, 251, NULL, tel, nr_await_stub);
+        assert(rep.nmsgs == 1 && g_nr_way.complete == 1 && g_nr_way.gone == 1 && g_nr_way.limits == 1 && rep.msg[7] == 1 && rep.msg[11] == 1);
+        assert(rep.msg[rep.len - 5] == 11 && (rep.msg[rep.len - 2] << 8 | rep.msg[rep.len - 1]) == 450);
+        assert(atomic_load(&total[XFR_OUT_DONE]) == done + 1);
+        /* it does not get through: aborted, and not called an answer */
+        g_nr_way.no_send = true;
+        nr_run(&rep, req, n, 251, NULL, tel, nr_await_stub);
+        assert(rep.nmsgs == 0 && g_nr_way.complete == 0 && g_nr_way.gone == 1 && atomic_load(&total[XFR_OUT_ABORTED]) == cut + 1 && atomic_load(&total[XFR_OUT_DONE]) == done + 1);
+        g_nr_way.no_send = false;
+        /* the zone does not come: SERVFAIL */
+        for (int k = 0; k < 3; k++) {
+            g_nr_tsig_name = k == 2 ? "k.example." : NULL;
+            n = nr_request(req, sizeof(req), "nr.example.com.", 252, -1, true, true);
+            req[n - 3] = k ? 12 : 11;                                    /* keepalive; Padding; Padding and signed */
+            nr_run(&rep, req, n, 252, NULL, tel, nr_await_stub);
+            assert(rep.nmsgs == 1 && g_nr_way.complete == 1 && g_nr_way.gone == 1 && (rep.msg[3] & 0x0F) == 2 && rep.msg[11] == 1 + (k == 2));
+            assert((rep.len == EDNS_PAD_BLOCK) == (k > 0) && (memmem(rep.msg, rep.len, "\0\x0b\0\x02\x01\xc2", 6) != NULL) == (k == 0));
+        }
+        g_nr_tsig_name = NULL;
+        assert(atomic_load(&total[XFR_OUT_REJECTED]) == no + 3);
+        /* plain TCP: neither */
+        g_nr_way.on = false;
+        nr_run(&rep, req, n, 252, NULL, tel, nr_await_stub);
+        assert(rep.nmsgs == 1 && rep.len < 100);
+        n = nr_request(req, sizeof(req), "nr.example.com.", 251, 4242, true, true);
+        req[n - 3] = 11;
+        nr_run(&rep, req, n, 251, NULL, tel, nr_await_stub);
+        assert(rep.nmsgs == 1 && rep.msg[rep.len - 1] == 0 && rep.msg[rep.len - 2] == 0);      /* (an OPT without options) */
+        atomic_store(&g_config_db.active, cfg0);
+        free(tapex);
+        free(tel);
+    }
     printf("  -> a zone that is not in memory passed.\n");
 }
 
@@ -1965,7 +2172,7 @@ typedef struct {
 
 static void *r11_xfr_thread(void *arg) {
     r11_xfr_t *x = arg;
-    send_axfr_response(x->fd, x->e->domain, x->q, (uint16_t)x->ql, NULL, x->e, NULL, 0, &x->ca, sizeof(struct sockaddr_in), NULL, false);
+    send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = x->fd }, x->e->domain, x->q, (uint16_t)x->ql, NULL, x->e, NULL, 0, &x->ca, sizeof(struct sockaddr_in), NULL, false);
     close(x->fd);
     return NULL;
 }
@@ -2012,7 +2219,7 @@ static void test_r11_stalled_transfer_holds_nothing_but_its_version(void) {
 
     /* the reference: the same transfer to a client that reads */
     g_tcp_out_len = 0;
-    send_axfr_response(-1, e.domain, x.q, (uint16_t)x.ql, NULL, &e, NULL, 0, &x.ca, sizeof(struct sockaddr_in), NULL, false);
+    send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, e.domain, x.q, (uint16_t)x.ql, NULL, &e, NULL, 0, &x.ca, sizeof(struct sockaddr_in), NULL, false);
     size_t ref_len = g_tcp_out_len;
     uint8_t *ref = malloc(ref_len);
     memcpy(ref, g_tcp_out, ref_len);
@@ -2087,7 +2294,7 @@ static void test_r11_apex_answer_copies_before_send(void) {
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
     size_t junk = r11_fill(sp[0]);
     axfr_worker_args_t *args = calloc(1, sizeof(axfr_worker_args_t));
-    args->client_fd = sp[0];
+    args->out = (xfr_out_t){ .transport = XFR_OVER_TCP, .fd = sp[0] };
     args->send_ede = true;
     strlcpy(args->client_ip, "127.0.0.1", sizeof(args->client_ip));
     strlcpy(args->qname, "nr.example.com.", sizeof(args->qname));
@@ -2162,7 +2369,7 @@ static void test_r11_apex_write_failure_keeps_the_snapshot(void) {
     int sp[2];
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
     axfr_worker_args_t *args = calloc(1, sizeof(axfr_worker_args_t));
-    args->client_fd = sp[0];
+    args->out = (xfr_out_t){ .transport = XFR_OVER_TCP, .fd = sp[0] };
     args->send_ede = true;
     strlcpy(args->client_ip, "127.0.0.1", sizeof(args->client_ip));
     strlcpy(args->qname, "nr.example.com.", sizeof(args->qname));
@@ -2381,7 +2588,7 @@ static void test_send_axfr_response_error_and_edge_branches(void) {
     g_tcp_send_count = 0;
 
     // 1. entry == NULL -> sends REFUSED response (5)
-    send_axfr_response(-1, "edge.example.", req, qoff, NULL, NULL, NULL, 0, NULL, 0, NULL, false);
+    send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, "edge.example.", req, qoff, NULL, NULL, NULL, 0, NULL, 0, NULL, false);
     assert(g_tcp_send_count == 2); // len prefix + packet
     assert(g_tcp_out_len >= 14);
 
@@ -2392,13 +2599,13 @@ static void test_send_axfr_response_error_and_edge_branches(void) {
     zone_arena_t empty_arena;
     zone_arena_init(&empty_arena);
     atomic_store_explicit(&entry.rcu.active, &empty_arena.ver, memory_order_release);
-    send_axfr_response(-1, "edge.example.", req, qoff, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
+    send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, "edge.example.", req, qoff, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
 
     // 3. malformed question section (skip_wire_name fails)
     init_axfr_zone(test_zone_slot(&entry, 0), "edge.example.", "100");
     atomic_store_explicit(&entry.rcu.active, &test_zone_slot(&entry, 0)->ver, memory_order_release);
     uint8_t bad_req[14] = { 0x12, 0x34, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xC0, 0xFF }; // Invalid pointer
-    send_axfr_response(-1, "edge.example.", bad_req, sizeof(bad_req), NULL, &entry, NULL, 0, NULL, 0, NULL, false);
+    send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, "edge.example.", bad_req, sizeof(bad_req), NULL, &entry, NULL, 0, NULL, 0, NULL, false);
 
     // 4. Zone without SOA record
     zone_arena_t nosoa_arena;
@@ -2420,7 +2627,7 @@ static void test_send_axfr_response_error_and_edge_branches(void) {
     nosoa_arena.records[0] = a_rec;
     nosoa_arena.count = 1;
     atomic_store_explicit(&entry.rcu.active, &nosoa_arena.ver, memory_order_release);
-    send_axfr_response(-1, "edge.example.", req, qoff, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
+    send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, "edge.example.", req, qoff, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
 
     zone_arena_destroy(&empty_arena);
     zone_arena_destroy(&nosoa_arena);
@@ -2707,7 +2914,7 @@ static void test_extended_ixfr_soa_state(void) {
 
     g_tcp_out_len = 0;
     g_tcp_send_count = 0;
-    send_axfr_response(-1, "tagged.example.", req, q, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
+    send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, "tagged.example.", req, q, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
     uint16_t t[256];
     int n = tcp_out_answer_types(t, 256);
     /* the deleted A, then (state markers) the SOA of the added part: a LOC_STATE and an ECS_STATE between them reset the tags */
@@ -2831,7 +3038,7 @@ static void test_send_axfr_response_full_matrix(void) {
     // Send IXFR response
     g_tcp_out_len = 0;
     g_tcp_send_count = 0;
-    send_axfr_response(-1, "matrix.example.", req_ixfr, qoff, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
+    send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, "matrix.example.", req_ixfr, qoff, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
     assert(g_tcp_send_count >= 2);
     assert(g_tcp_out_len > 50);
 
@@ -2859,7 +3066,7 @@ static void test_send_axfr_response_full_matrix(void) {
 
     g_tcp_out_len = 0;
     g_tcp_send_count = 0;
-    send_axfr_response(-1, "matrix.example.", req_ext, eoff, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
+    send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, "matrix.example.", req_ext, eoff, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
     assert(g_tcp_send_count >= 2);
     assert(g_tcp_out_len > 100);
 
@@ -3057,7 +3264,7 @@ static void test_axfr_extended_option_version_mismatch(void) {
 
     g_tcp_out_len = 0;
     g_tcp_send_count = 0;
-    send_axfr_response(-1, "optver.example.", req, off, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
+    send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, "optver.example.", req, off, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
     assert(g_tcp_send_count >= 2);
 
     zone_arena_destroy(test_zone_slot(&entry, 0));
@@ -3093,7 +3300,7 @@ static void test_axfr_extended_option_hash_mismatch(void) {
 
     g_tcp_out_len = 0;
     g_tcp_send_count = 0;
-    send_axfr_response(-1, "opthash.example.", req, off, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
+    send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, "opthash.example.", req, off, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
     assert(g_tcp_send_count >= 2);
 
     zone_arena_destroy(test_zone_slot(&entry, 0));
@@ -3118,7 +3325,7 @@ static void test_send_axfr_response_zero_records_nosoa(void) {
 
     g_tcp_out_len = 0;
     g_tcp_send_count = 0;
-    send_axfr_response(-1, "emptyzone.example.", req, off, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
+    send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, "emptyzone.example.", req, off, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
     zone_arena_destroy(&empty_a);
     printf("  -> send_axfr_response empty zone passed.\n");
 }
@@ -3143,7 +3350,7 @@ static void test_send_axfr_response_tsig_signing_error(void) {
     key.name = "bad-alg-key";
     key.algorithm = "unsupported-cipher";
 
-    send_axfr_response(-1, "badtsig.example.", req, off, &key, &entry, NULL, 0, NULL, 0, NULL, false);
+    send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, "badtsig.example.", req, off, &key, &entry, NULL, 0, NULL, 0, NULL, false);
 
     zone_arena_destroy(test_zone_slot(&entry, 0));
     pthread_mutex_destroy(&entry.writer_lock);
@@ -4939,7 +5146,7 @@ static void test_axfr_ixfr_send_axfr_response_ixfr_full_success_flow(void) {
     req[req_len++] = 0x00; req[req_len++] = 0x00; req[req_len++] = 0x01; req[req_len++] = 0x2C; // MINIMUM
     
     atomic_store_explicit(&entry.rcu.active, &a_new.ver, memory_order_release);
-    send_axfr_response(1, "fullixfr.example.", req, (uint16_t)req_len, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
+    send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = 1 }, "fullixfr.example.", req, (uint16_t)req_len, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
     
     ixfr_history_clear(&entry.ixfr_history);
     zone_arena_destroy(&a_old);
@@ -4967,7 +5174,7 @@ static void test_axfr_ixfr_send_axfr_response_extended_trusted_resolvers(void) {
     req[req_len++] = 0; req[req_len++] = 252; // AXFR
     req[req_len++] = 0; req[req_len++] = 1;   // IN
     
-    send_axfr_response(1, "extres.example.", req, (uint16_t)req_len, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
+    send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = 1 }, "extres.example.", req, (uint16_t)req_len, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
     
     (*test_zone_slot(&entry, 0)).bind_ecs_trusted_resolvers = NULL;
     (*test_zone_slot(&entry, 0)).bind_ecs_trusted_resolver_count = 0;
@@ -5012,7 +5219,7 @@ static void test_axfr_ixfr_send_axfr_response_location_and_ecs_transitions(void)
     req[req_len++] = 0; req[req_len++] = 252; // AXFR
     req[req_len++] = 0; req[req_len++] = 1;   // IN
     
-    send_axfr_response(1, "tagtrans.example.", req, (uint16_t)req_len, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
+    send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = 1 }, "tagtrans.example.", req, (uint16_t)req_len, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
     
     zone_arena_destroy(test_zone_slot(&entry, 0));
 }
@@ -6826,7 +7033,7 @@ static void test_axfr_ixfr_feature_case_155(void) {
     g_tcp_out_len = 0;
     g_tcp_send_count = 0;
 
-    send_axfr_response(1, "multichunk.example.", req, qoff, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
+    send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = 1 }, "multichunk.example.", req, qoff, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
     assert(g_tcp_send_count >= 2);
     assert(g_tcp_out_len > 0);
 
@@ -6879,7 +7086,7 @@ static void test_axfr_ixfr_feature_case_156(void) {
     g_tcp_out_len = 0;
     g_tcp_send_count = 0;
 
-    send_axfr_response(1, "huge.example.", req, qoff, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
+    send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = 1 }, "huge.example.", req, qoff, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
     free(huge_rec.generic_data);
     pthread_mutex_destroy(&entry.writer_lock);
     pthread_mutex_destroy(&entry.ixfr_history.lock);
@@ -6937,7 +7144,7 @@ static void test_axfr_ixfr_feature_case_157(void) {
     req_ixfr[rd_p] = ardl >> 8; req_ixfr[rd_p + 1] = ardl & 0xFF;
 
     // Pass client_fd = -1 to force a send error and goto axfr_error
-    send_axfr_response(-1, "cleanup.example.", req_ixfr, q_off, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
+    send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, "cleanup.example.", req_ixfr, q_off, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
 
     pthread_mutex_destroy(&entry.writer_lock);
     pthread_mutex_destroy(&entry.ixfr_history.lock);
@@ -7073,7 +7280,7 @@ static void test_edns_expire_rfc7314(void) {
 
     g_tcp_out_len = 0;
     g_tcp_send_count = 0;
-    send_axfr_response(1, "example.com.", req, (uint16_t)qo, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
+    send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = 1 }, "example.com.", req, (uint16_t)qo, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
     assert(g_tcp_out_len > 2);
     size_t mlen = (size_t)((g_tcp_out[0] << 8) | g_tcp_out[1]);
     assert(find_expire_option(g_tcp_out + 2, mlen) == 1209600);   /* primary: SOA EXPIRE */
@@ -7093,7 +7300,7 @@ static void test_edns_expire_rfc7314(void) {
     entry.is_secondary = true;
     atomic_store_explicit(&entry.expire_at, time(NULL) + 300, memory_order_release);
     g_tcp_out_len = 0;
-    send_axfr_response(1, "example.com.", req, (uint16_t)qo, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
+    send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = 1 }, "example.com.", req, (uint16_t)qo, NULL, &entry, NULL, 0, NULL, 0, NULL, false);
     mlen = (size_t)((g_tcp_out[0] << 8) | g_tcp_out[1]);
     long v = find_expire_option(g_tcp_out + 2, mlen);
     assert(v >= 298 && v <= 300);
@@ -7101,7 +7308,7 @@ static void test_edns_expire_rfc7314(void) {
     /* without the option in the request: no OPT as before */
     req[11] = 0;
     g_tcp_out_len = 0;
-    send_axfr_response(1, "example.com.", req, (uint16_t)(qo - 15), NULL, &entry, NULL, 0, NULL, 0, NULL, false);
+    send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = 1 }, "example.com.", req, (uint16_t)(qo - 15), NULL, &entry, NULL, 0, NULL, 0, NULL, false);
     mlen = (size_t)((g_tcp_out[0] << 8) | g_tcp_out[1]);
     assert(find_expire_option(g_tcp_out + 2, mlen) == -1);
     printf("  -> EDNS EXPIRE passed.\n");
@@ -7211,7 +7418,7 @@ static p10_msg_t p10_first_msg(void) {
 static void p10_send(zone_db_entry_t *e, const uint8_t *q, size_t qlen) {
     g_tcp_out_len = 0;
     g_tcp_send_count = 0;
-    send_axfr_response(-1, e ? e->domain : "p10.example.", (uint8_t *)q, (uint16_t)qlen, NULL, e, NULL, 0, NULL, 0,
+    send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, e ? e->domain : "p10.example.", (uint8_t *)q, (uint16_t)qlen, NULL, e, NULL, 0, NULL, 0,
                        NULL, false);
 }
 
@@ -7390,17 +7597,17 @@ static void test_xfr_log_rcode(void) {
     /* the return value of send_axfr_response(): a stream, the R2-1 SERVFAIL, a zone that is not here, the X-19 SERVFAIL */
     size_t n = nr_request(req, sizeof(req), "nr.example.com.", 252, -1, true, false);
     g_tcp_out_len = 0;
-    assert(send_axfr_response(-1, e.domain, req, (uint16_t)n, NULL, &e, NULL, 0, NULL, 0, NULL, false) == 0);
+    assert(send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, e.domain, req, (uint16_t)n, NULL, &e, NULL, 0, NULL, 0, NULL, false) == 0);
     atomic_store_explicit(&e.expire_at, time(NULL) - 100, memory_order_release);
     g_tcp_out_len = 0;
-    assert(send_axfr_response(-1, e.domain, req, (uint16_t)n, NULL, &e, NULL, 0, NULL, 0, NULL, false) == 2);
+    assert(send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, e.domain, req, (uint16_t)n, NULL, &e, NULL, 0, NULL, 0, NULL, false) == 2);
     g_tcp_out_len = 0;
-    assert(send_axfr_response(-1, e.domain, req, (uint16_t)n, NULL, NULL, NULL, 0, NULL, 0, NULL, false) == 5);
+    assert(send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, e.domain, req, (uint16_t)n, NULL, NULL, NULL, 0, NULL, 0, NULL, false) == 5);
     zone_arena_t empty;
     zone_arena_init(&empty);
     atomic_store_explicit(&e.rcu.active, &empty.ver, memory_order_release);
     g_tcp_out_len = 0;
-    assert(send_axfr_response(-1, e.domain, req, (uint16_t)n, NULL, &e, NULL, 0, NULL, 0, NULL, false) == 2);
+    assert(send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, e.domain, req, (uint16_t)n, NULL, &e, NULL, 0, NULL, 0, NULL, false) == 2);
     atomic_store_explicit(&e.rcu.active, &test_zone_slot(&e, 0)->ver, memory_order_release);
 
     /* through the transfer thread: a zone without data (X-19) and the expired secondary (R2-1) get SERVFAIL, and the log says SERVFAIL (it said NOERROR) */
@@ -7572,7 +7779,7 @@ static void test_xfr_error_cookie(void) {
     sin->sin_family = AF_INET;
     inet_pton(AF_INET, "192.0.2.5", &sin->sin_addr);
     g_tcp_out_len = 0;
-    send_axfr_response(-1, e.domain, q, (uint16_t)ql, NULL, &e, NULL, 0, &ca, sizeof(struct sockaddr_in), NULL, false);
+    send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, e.domain, q, (uint16_t)ql, NULL, &e, NULL, 0, &ca, sizeof(struct sockaddr_in), NULL, false);
     const uint8_t *m = g_tcp_out + 2;
     const size_t len = ((size_t)g_tcp_out[0] << 8) | g_tcp_out[1];
     assert(len > 12 && (m[3] & 0x0F) == 2 && m[11] == 1);
@@ -7975,7 +8182,7 @@ static int ixfr_answer_rrs(zone_db_entry_t *entry, const char *dom, uint32_t cli
     req[rdp] = rdl >> 8; req[rdp + 1] = rdl & 0xFF;
     g_tcp_out_len = 0;
     g_tcp_send_count = 0;
-    send_axfr_response(-1, dom, req, q, NULL, entry, NULL, 0, NULL, 0, NULL, false);
+    send_axfr_response(&(xfr_out_t){ .transport = XFR_OVER_TCP, .fd = -1 }, dom, req, q, NULL, entry, NULL, 0, NULL, 0, NULL, false);
     assert(g_tcp_send_count >= 1 && g_tcp_out_len > 14);
     return (g_tcp_out[2 + 6] << 8) | g_tcp_out[2 + 7];   /* ANCOUNT of the first message */
 }
@@ -10152,6 +10359,37 @@ static void test_low_l2_error_without_question(void) {
     printf("  -> L2 error response without question passed.\n");
 }
 
+/* A zone without an SOA at its apex cannot be transferred.  Over TCP the connection ends without a word; over TLS it stays, and the client is told */
+static void test_axfr_worker_no_apex_soa(void) {
+    printf("[TEST] AXFR/IXFR: a zone without an SOA at its apex, over TCP and over TLS...\n");
+    uint8_t req[1024];
+    nr_reply_t rep;
+    for (int tls = 0; tls < 2; tls++) {
+        zone_db_entry_t entry;
+        memset(&entry, 0, sizeof(entry));
+        entry.domain = "nr.example.com.";
+        entry.view_name = "default";
+        pthread_mutex_init(&entry.writer_lock, NULL);
+        pthread_mutex_init(&entry.ixfr_history.lock, NULL);
+        init_axfr_zone(test_zone_slot(&entry, 0), "nr.example.com.", "4242");
+        ((zone_image_t *)(uintptr_t)test_zone_slot(&entry, 0)->image)->apex_name = ZONE_IMAGE_NONE;
+        atomic_store_explicit(&entry.rcu.active, &test_zone_slot(&entry, 0)->ver, memory_order_release);
+        atomic_init(&entry.snapshot_refs, 2);
+        atomic_init(&entry.active_axfr, 1);
+        const uint64_t refused = atomic_load(&g_xfr_out_total[1][XFR_OUT_REJECTED]);
+        const size_t n = nr_request(req, sizeof(req), "nr.example.com.", 252, -1, false, false);
+        g_nr_way.on = tls;
+        nr_run(&rep, req, n, 252, &entry, NULL, NULL);
+        g_nr_way.on = false;
+        if (tls) assert(rep.nmsgs == 1 && (rep.msg[3] & 0x0F) == 2 && rep.msg[7] == 0 && g_nr_way.complete == 1 && g_nr_way.gone == 1 && atomic_load(&g_xfr_out_total[1][XFR_OUT_REJECTED]) == refused + 1);
+        else assert(rep.nmsgs == 0);
+        zone_arena_destroy(test_zone_slot(&entry, 0));
+        pthread_mutex_destroy(&entry.writer_lock);
+        pthread_mutex_destroy(&entry.ixfr_history.lock);
+    }
+    printf("  -> a zone without an SOA passed.\n");
+}
+
 static void test_low_l2_no_apex_soa(void) {
     printf("[TEST] AXFR/IXFR: L2 a transfer whose SOA is not at the apex is refused and the zone stays as it was...\n");
     zone_db_entry_t entry;
@@ -10476,6 +10714,7 @@ int main(void) {
     test_low_l2_ext_class_needs_negotiation();
     test_low_l2_error_without_question();
     test_low_l2_no_apex_soa();
+    test_axfr_worker_no_apex_soa();
     printf("=== All AXFR/IXFR Engine Unit Tests PASSED ===\n");
     return 0;
 }

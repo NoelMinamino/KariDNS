@@ -18,8 +18,14 @@ check (6). Section 6 also has the roll back.
 - **Nothing changes without a `listen-on ... tls` statement**: no port is opened and `karidns-tls`, a program that the server packages now install in `/usr/local/libexec`, is not started.
 - To serve DNS over TLS: a certificate and its key, a `tls` statement, `listen-on ... tls` beside the statements for plain DNS (**not in their place**), TCP port 853 open in the packet filter, `karicheck conf`, and a **restart**.
   Then let the program that renews the certificate run `karictl reload` ([karidns(8)](karidns.md) "DNS over TLS").
+- **The transfers that `allow-transfer` admits are possible over TLS too** as soon as there is a TLS listener. A list without `transport` holds for every transport, as in BIND.
 - After every later update of the package restart the server: a `karidns-tls` of another version than the running server ends at once, and DNS over TLS stays down until then (UDP and TCP go on).
 - A `named.conf` with `response-padding` gets a warning now.
+- A request for a zone transfer over `transfers-out` is answered SERVFAIL, as by BIND, and so is one for which the server has no thread or memory (0.7.x: REFUSED). A secondary treats both alike: it goes to its next primary or tries again later. A monitoring rule that counts REFUSED for this has to follow.
+- **`transfers-out 0;` is no limit now, as in BIND** (0.7.x: every transfer was refused). To forbid transfers write `allow-transfer { none; };`, which is also what a server without any `allow-transfer` does.
+- **A `zone` with two `allow-transfer` or two `allow-update` statements is a configuration error now**, as in BIND, and the server does not start with it (0.7.x: the later one counted). `karicheck conf` of 0.8 names the zone.
+- **The members of a catalog zone can be transferred from this server** when the `allow-transfer` of their view, else that of `options`, admits the client, as in BIND. Look at these lists on a secondary with `catalog-zones`: whoever they admit gets the members too. An `allow-transfer` that a KariDNS primary has sent with the member decides first, as before; in 0.7.x a member could be transferred only then.
+- `allow-transfer` takes BIND's `port` and `transport` (0.7.x: configuration errors). **Upgrade the KariDNS secondaries of a zone before its primary gets such a statement**: a 0.7.x secondary drops all the settings the primary sends for that zone, not only this one, and goes on with those of its own configuration.
 
 ## From 0.7 to 0.8 (remote control)
 

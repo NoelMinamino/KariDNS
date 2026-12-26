@@ -228,9 +228,6 @@ void xfr_test_delay(void) {
   struct timespec ts = { (time_t)(ms / 1000), (long)(ms % 1000) * 1000000L };
   nanosleep(&ts, NULL);
 }
-/* TEST ONLY (as xfr-delay): `karictl xfr-fail thread|memory|off` makes the TCP zone transfer dispatch behave as if pthread_create() (XD_NO_THREAD) or the
- * allocation of the transfer's arguments (XD_NO_MEMORY) had failed, so that the refusal of those branches can be tested (run_xfr_dispatch_fault_test.sh). */
-_Atomic int g_test_xfr_fail;
 #endif
 
 #define response_log_enabled(cfg) ((cfg) && (cfg)->logging.responses_enabled)
@@ -6329,7 +6326,8 @@ int router_reply_fd(int worker_idx, int32_t sock_idx, const int *local_fds, int 
 
 /* udp-receive backend at start-up: the receive sockets (workers x listen addresses) must fit BE_UDP_SOCKETS_MAX, and the descriptors of the Backend that
  * grow with the workers (the receive sockets, the TCP listeners, the IPC pairs) and a reserve of 64 must fit the descriptor limit (RLIMIT_NOFILE,
- * nofile; < 0: not known, not checked).  Refused at the start with the reason, never by an EMFILE while the server runs.  false: err says why. */
+ * nofile; < 0: not known, not checked).  Refused at the start with the reason, never by an EMFILE while the server runs.  false: err says why.  (What DNS over TLS takes besides is not counted
+ * here: with less there are fewer channels for zone transfers, tls_channels_for()) */
 bool be_udp_budget(int workers, int addrs, int routers, long long nofile, char *err, size_t errlen) {
   const long long socks = (long long)workers * addrs;
   if (socks > BE_UDP_SOCKETS_MAX) {
@@ -8388,10 +8386,16 @@ int main(int argc, char **argv) {
 
   if (tls_threads) {                                                              /* 0.8 A3: the Backend needs a descriptor for every link and for every client that it hands over */
     struct rlimit nofile;
-    const long long own = 2ll * num_workers * g_config_db.config_a.listen_count + (long long)g_num_frontend_routers * num_workers + 64;
-    if (getrlimit(RLIMIT_NOFILE, &nofile) == 0 && nofile.rlim_cur != RLIM_INFINITY && (long long)nofile.rlim_cur < own + MAX_TCP_CLIENTS)
+    const long long lim = getrlimit(RLIMIT_NOFILE, &nofile) == 0 && nofile.rlim_cur != RLIM_INFINITY ? (long long)nofile.rlim_cur : -1;
+    long long own = 2ll * num_workers * g_config_db.config_a.listen_count + (long long)g_num_frontend_routers * num_workers + 64;
+    g_tls_channels = tls_channels_for(lim < 0 ? -1 : lim > own ? lim - own : 0);
+    own += TLS_BACKEND_FDS(g_tls_channels);
+    if (g_tls_channels < TLS_XFER_CHANNELS)
+      syslog(LOG_WARNING, "[TLS] (tls.transfers.limited) at most %u zone transfers at a time over TLS, not %u: the limit on open files (RLIMIT_NOFILE, %lld) leaves no room for more; everything else works.  "
+             "Raise it (limits(1), login.conf openfiles) if secondaries transfer over TLS", (unsigned)g_tls_channels, TLS_XFER_CHANNELS, lim);
+    if (lim >= 0 && lim < own + MAX_TCP_CLIENTS)
       syslog(LOG_WARNING, "[Startup] the limit on open files (RLIMIT_NOFILE, %lld) is too low for %d TCP connections beside the server's own descriptors (about %lld): while so many are open, DNS over TLS "
-             "can get none (tls.link.lost); raise it (limits(1), login.conf openfiles)", (long long)nofile.rlim_cur, MAX_TCP_CLIENTS, own);
+             "can get none (tls.link.lost); raise it (limits(1), login.conf openfiles)", lim, MAX_TCP_CLIENTS, own);
   }
 
   /* 0.7 B3 phase 2: udp-receive backend (the default): the workers' receive sockets are made now, as root and before any fork (the Backend and the

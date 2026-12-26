@@ -143,10 +143,11 @@ my @allow = (
     ['src/server/core/dns_tls_link.c', 'tls_link_recv', 'mmap', 1, 'given', 'the memory of the link to karidns-tls: a sealed memfd of the manager, received on the socket pair of the start'],
     ['src/server/core/dns_tls_link.c', 'tls_pass_socket', 'sendmsg', 1, 'given', 'a client\'s socket to karidns-tls, on the channel the manager made; no destination'],
     ['src/server/core/dns_tls_msg.c', 'srv_init', 'kqueue', 1, 'start', 'the kqueue of the thread for DNS over TLS, before the sandbox (main() waits for g_bound_workers)'],
+    ['src/server/core/dns_tls_msg.c', 'ways_init', 'kqueue', 1, 'start', 'a kqueue for each channel of a zone transfer over TLS, made with the one above and kept'],
     ['src/server/core/dns_tls_sup.c', 'h_open', 'mmap', 1, 'start', 'the counters of karidns-tls, for the manager and the Backend'],
     ['src/server/core/dns_tls_sup.c', 'h_open', 'pipe2', 1, 'start', 'the Backend\'s requests to the manager for a reload'],
     ['src/server/core/dns_tls_sup.c', 'h_open', 'shm_open', 1, 'start', 'the counters of karidns-tls'],
-    ['src/server/core/dns_tls_sup.c', 'link_make', 'eventfd', 2, 'manager', 'the bells of the link between the Backend and karidns-tls, new for each start of it'],
+    ['src/server/core/dns_tls_sup.c', 'link_make', 'eventfd', 3, 'manager', 'the bells of the link between the Backend and karidns-tls (the third call: one for each transfer channel), new for each start of it'],
     ['src/server/core/dns_tls_sup.c', 'link_make', 'memfd_create', 1, 'manager', 'the memory of that link'],
     ['src/server/core/dns_tls_sup.c', 'listener_open', 'bind', 1, 'start', 'the DNS-over-TLS listeners'],
     ['src/server/core/dns_tls_sup.c', 'listener_open', 'listen', 1, 'start', 'as bind()'],
@@ -189,7 +190,7 @@ my @allow = (
 );
 
 # files that only the Backend runs, and headers whose functions only the manager calls (the calls in them are "manager" above)
-my @backend_only = qw(src/server/core/dns_tls_conn.c src/server/core/dns_tls_link.c src/server/core/dns_tls_msg.c src/server/core/dns_msg_serve.h);
+my @backend_only = qw(src/server/core/dns_tls_conn.c src/server/core/dns_tls_xfer.c src/server/core/dns_tls_link.c src/server/core/dns_tls_msg.c src/server/core/dns_msg_serve.h);
 my @manager_only = qw(src/server/core/dns_ctrl_sup.h src/server/core/dns_tls_sup.h src/server/core/dns_child_sup.h);
 
 my ($root, $list);

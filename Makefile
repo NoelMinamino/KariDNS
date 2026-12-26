@@ -86,7 +86,7 @@ ENGINE_SANDBOX_SRCS = src/server/core/dns_priv_sandbox.c $(RCU_SRCS) $(RESP_CONF
 # the query engine tests
 ENGINE_TEST_SRCS = $(QUERY_ENGINE_SRCS) $(RCU_SRCS) $(WIRE_SRCS) src/server/query/dns_edns_resp.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c src/lib/dns_utils.c src/lib/dns_log_front.c src/server/query/dns_rrl.c src/server/core/dns_priv_sandbox.c $(SERVER_EXT_SRCS) $(UPDATE_SRCS) src/server/xfr/dns_axfr_ixfr.c src/zone/dns_zone_image.c
 # the server core: control, logs, database sync, zone store
-SERVER_STATE_SRCS = src/server/core/dns_control.c src/server/core/dns_child_log.c src/server/core/dns_child_sup.c src/server/core/dns_tls_link.c src/server/core/dns_tls_sup.c src/server/core/dns_ctrl_sup.c $(CTL_TXREC_SRCS) src/server/core/dns_tls_conn.c src/server/core/dns_tls_msg.c src/tls/tls_msg.c src/tls/tls_ring.c src/server/core/dns_crash_record.c src/server/core/dns_restart.c src/server/core/dns_log.c src/server/core/dns_log_state.c src/db/dns_db_stream.c src/server/dbsync/dns_db_ingest.c src/server/dbsync/dns_db_recon.c src/server/store/dns_db_store.c src/server/store/dns_xfr_store.c src/server/store/dns_xfr_state.c src/server/core/dns_park.c src/lib/dns_mem_advice.c src/server/store/dns_store_status.c src/server/store/dns_store.c src/server/dbsync/dns_db_install.c
+SERVER_STATE_SRCS = src/server/core/dns_control.c src/server/core/dns_child_log.c src/server/core/dns_child_sup.c src/server/core/dns_tls_link.c src/server/core/dns_tls_sup.c src/server/core/dns_ctrl_sup.c $(CTL_TXREC_SRCS) src/server/core/dns_tls_conn.c src/server/core/dns_tls_xfer.c src/server/core/dns_tls_msg.c src/tls/tls_msg.c src/tls/tls_ring.c src/server/core/dns_crash_record.c src/server/core/dns_restart.c src/server/core/dns_log.c src/server/core/dns_log_state.c src/db/dns_db_stream.c src/server/dbsync/dns_db_ingest.c src/server/dbsync/dns_db_recon.c src/server/store/dns_db_store.c src/server/store/dns_xfr_store.c src/server/store/dns_xfr_state.c src/server/core/dns_park.c src/lib/dns_mem_advice.c src/server/store/dns_store_status.c src/server/store/dns_store.c src/server/dbsync/dns_db_install.c
 # the server below it: queries, transfers, snapshots, libraries
 SERVER_ENGINE_SRCS = $(SERVER_EXT_SRCS) src/server/query/dns_rrl.c src/config/dns_tsig_acl.c src/server/core/dns_priv_sandbox.c $(UPDATE_SRCS) src/server/xfr/dns_axfr_ixfr.c $(QUERY_ENGINE_SRCS) $(RCU_SRCS) $(WIRE_SRCS) src/server/query/dns_edns_resp.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_log_front.c src/lib/dns_cidr.c src/zone/dns_zone_image.c
 # karidns without dns_server_core.c (its main())
@@ -251,7 +251,7 @@ FUZZ_XFR_STATE_SRCS = tests/fuzz/fuzz_xfr_state.c src/server/store/dns_xfr_state
 FUZZ_IPC_FRAME_TARGET = tests/fuzz/fuzz_ipc_frame
 FUZZ_IPC_FRAME_SRCS = tests/fuzz/fuzz_ipc_frame.c
 FUZZ_TLS_BACKEND_TARGET = tests/fuzz/fuzz_tls_frames_backend
-FUZZ_TLS_BACKEND_SRCS = tests/fuzz/fuzz_tls_frames_backend.c src/tls/tls_ring.c src/server/core/dns_tls_conn.c src/lib/dns_log_front.c
+FUZZ_TLS_BACKEND_SRCS = tests/fuzz/fuzz_tls_frames_backend.c src/tls/tls_ring.c src/server/core/dns_tls_conn.c src/server/core/dns_tls_xfer.c src/lib/dns_log_front.c
 FUZZ_TLS_PROXY_TARGET = tests/fuzz/fuzz_tls_frames_proxy
 FUZZ_TLS_PROXY_SRCS = tests/fuzz/fuzz_tls_frames_proxy.c src/tls/tls_ring.c src/tls/tls_conn.c
 
@@ -1015,10 +1015,10 @@ tls_test: test_tls
 	./test_tls
 
 # 0.8 A3: the link between the Backend and karidns-tls, both sides without a process (states, deadlines, a model on the real code), and its bells and hostile peers with two processes
-TLS_LINK_SRCS = src/tls/tls_ring.c src/tls/tls_conn.c src/server/core/dns_tls_conn.c src/lib/dns_log_front.c
+TLS_LINK_SRCS = src/tls/tls_ring.c src/tls/tls_conn.c src/server/core/dns_tls_conn.c src/server/core/dns_tls_xfer.c src/lib/dns_log_front.c
 TEST_TLS_LINK_SRCS = tests/test_tls_link.c $(TLS_LINK_SRCS)
 TEST_TLS_BELL_SRCS = tests/test_tls_bell.c $(TLS_LINK_SRCS)
-test_tls_link: $(TEST_TLS_LINK_SRCS) tests/tls_link_model.h
+test_tls_link: $(TEST_TLS_LINK_SRCS) tests/tls_link_model.h tests/tls_xfer_cases.h
 	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_TLS_LINK_SRCS) -o $@ $(LDFLAGS)
 
 test_tls_bell: $(TEST_TLS_BELL_SRCS)
@@ -1028,7 +1028,7 @@ test_tls_bell-tsan: $(TEST_TLS_BELL_SRCS)
 	$(CC_DEPS) $(TSAN_CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_TLS_BELL_SRCS) -o $@ $(LDFLAGS) $(TSAN_LDFLAGS) -lpthread
 
 # 0.8 A3: karidns-tls with real TLS clients; the Backend is a thread with the real code of its side of the link
-TEST_TLS_PROXY_SRCS = tests/test_tls_proxy.c $(TLS_SRCS) src/server/core/dns_tls_conn.c src/lib/dns_log_front.c
+TEST_TLS_PROXY_SRCS = tests/test_tls_proxy.c $(TLS_SRCS) src/server/core/dns_tls_conn.c src/server/core/dns_tls_xfer.c src/lib/dns_log_front.c
 test_tls_proxy: $(TEST_TLS_PROXY_SRCS) $(TLS_HDRS) tests/tls_test_certs.h tests/test_fork.h
 	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_TLS_PROXY_SRCS) -o $@ $(LDFLAGS) -lssl -lcrypto -lpthread
 

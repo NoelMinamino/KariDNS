@@ -33,6 +33,7 @@
 #include "dns_park.h"
 #include "dns_server_internal.h"
 #include "dns_snapshot_rcu.h"
+#include "dns_axfr_ixfr.h"
 #include "dns_tls_link.h"
 #include "dns_tls_msg.h"
 #include "tls_conn.h"
@@ -103,7 +104,7 @@ static bool heard(void) { return WAIT_FOR(poll(&(struct pollfd){ g_tls_ctl_fd, P
 typedef struct {
   uint32_t epoch;
   tls_link_mem_t *mem;
-  int bell_b, bell_t, chan[2];
+  int bell_b, bell_t, chan[2], xbell[TLS_XFER_CHANNELS];
   tls_front_t f;
   tls_conn_t conn[CLIENTS];
   tls_chunk_t *chunk;
@@ -124,6 +125,7 @@ static void proxy_start_as(uint32_t epoch, int how) {
   dgram_pair(p->chan);
   p->chunk = malloc(TLS_POOL_CHUNKS * sizeof(tls_chunk_t));
   if (p->mem == MAP_FAILED || p->bell_b < 0 || p->bell_t < 0 || !p->chunk) DIE();
+  for (unsigned i = 0; i < TLS_XFER_CHANNELS; i++) p->xbell[i] = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
   for (unsigned i = 0; i < CLIENTS; i++) p->sock[i] = -1;
   tls_front_init(&p->f, p->mem, p->conn, CLIENTS, 3, p->chunk, TLS_POOL_CHUNKS, 30000, &g_shm);
   const tls_ctl_msg_t msg = { how == LINK_NONE ? 1 : TLS_CTL_MAGIC, TLS_CTL_LINK, epoch, 0 };
@@ -137,6 +139,7 @@ static void proxy_start_as(uint32_t epoch, int how) {
   fds[TLS_LINK_BELL] = p->bell_b;
   fds[TLS_LINK_PEER_BELL] = p->bell_t;
   fds[TLS_LINK_CHAN] = p->chan[0];
+  for (unsigned i = 0; i < TLS_XFER_CHANNELS; i++) fds[TLS_LINK_XBELL + i] = p->xbell[i];
   if (how == LINK_NO_ROOM) CHECK(setrlimit(RLIMIT_NOFILE, &none) == 0);
   CHECK(child_send_fds(g_ctl, &msg, sizeof(msg), fds, TLS_LINK_FDS));
   if (how == LINK_NO_ROOM) {
@@ -158,6 +161,7 @@ static void proxy_end(bool said) {
   close(p->chan[1]);
   close(p->bell_b);
   close(p->bell_t);
+  for (unsigned i = 0; i < TLS_XFER_CHANNELS; i++) close(p->xbell[i]);
   munmap(p->mem, sizeof(*p->mem));
   free(p->chunk);
   memset(p, 0, sizeof(*p));
@@ -169,6 +173,14 @@ static bool turn_over(void) { return WAIT_FOR(atomic_load(&g_p.mem->b_wait.v) !=
 /* ... and the same for the messages that the test has given to karidns-tls */
 static bool all_taken(void) { return WAIT_FOR(atomic_load(&g_p.mem->q_head.v) == atomic_load(&g_p.mem->q_tail.v), 5000) && turn_over(); }
 
+/* The transfer threads whose channel has room again, or was given back */
+static void ring_threads(void) {
+  proxy_t *const p = &g_p;
+  uint32_t which = tls_front_rings(&p->f);
+  for (int i = 0; which; i++, which >>= 1)
+    if (which & 1) tls_bell(&p->mem->x[i].wait.v, TLS_WANT_ROOM, &p->mem->t_rings, p->xbell[i]);
+}
+
 /* One turn of karidns-tls, without its sockets */
 static void pump(void) {
   static uint8_t buf[TLS_FRAME_MAX];
@@ -177,7 +189,9 @@ static void pump(void) {
   const int64_t now = ms_now();
   atomic_fetch_add(&p->mem->t_beat.v, 1);  /* (its deadlines are not looked at here) */
   while (tls_front_answers(&p->f, 64, buf, now) > 0) tls_bell(&p->mem->b_wait.v, TLS_WANT_ROOM, &p->mem->t_rings, p->bell_b);
+  (void)tls_front_transfers(&p->f, buf, now);
   if (tls_front_queries(&p->f) > 0) tls_bell(&p->mem->b_wait.v, TLS_WANT_DATA, &p->mem->t_rings, p->bell_b);
+  ring_threads();
   CHECK(p->f.broken == TLS_OK);
 }
 #define PUMP_UNTIL(cond, ms) ({ const int64_t end_ = ms_now() + (ms); bool ok_; while (pump(), !(ok_ = (cond)) && ms_now() < end_) usleep(500); ok_; })
@@ -204,7 +218,7 @@ static int dial_port(uint16_t port) {
 static int dial(void) { return dial_port(g_port); }
 
 /* The connection that the Backend hands over next, with its handshake done; NULL: none came */
-static tls_conn_t *taken(void) {
+static tls_conn_t *taken_as(uint16_t version, uint8_t flags) {
   proxy_t *const p = &g_p;
   tls_open_msg_t m;
   int fd = -1;
@@ -213,10 +227,11 @@ static tls_conn_t *taken(void) {
   CHECK(c != NULL);
   if (!c) return NULL;
   p->sock[c - p->conn] = fd;
-  tls_front_ready(&p->f, c, 0x0304, 0, 1, ms_now());
+  tls_front_ready(&p->f, c, version, flags, 1, ms_now());
   pump();
   return c;
 }
+static tls_conn_t *taken(void) { return taken_as(0x0304, TLS_READY_ALPN_DOT); }
 
 /* A client: its end of the TCP connection in *fd (only its end is of interest there: the messages are given to say()) */
 static tls_conn_t *client(int *fd) {
@@ -321,12 +336,17 @@ static pthread_t g_th;
 
 static server_config_t *load(const char *extra) {
   static char t[4000];
-  snprintf(t, sizeof(t), "options { directory \"%s\"; send-extended-errors yes; %s };\nview \"default\" { match-clients { any; };\n"
+  snprintf(t, sizeof(t), "options { directory \"%s\"; send-extended-errors yes; listen-on { any; }; listen-on tls t { any; }; %s };\nview \"default\" { match-clients { any; };\n"
            " zone \"ms.test\" { type master; file \"%s/ms.zone\"; allow-update { any; }; };\n zone \"park.test\" { type master; file \"%s/park.zone\"; };\n"
+           " zone \"xl.test\" { type master; file \"%s/xl.zone\"; allow-transfer { any; }; };\n"
+           " zone \"xc.test\" { type master; file \"%s/ms.zone\"; allow-transfer transport tls { any; }; };\n"
            " zone \"fw.test\" { type forward; forwarders { 192.0.2.53; }; };\n};\n",
-           g_dir, extra, g_dir, g_dir);
+           g_dir, extra, g_dir, g_dir, g_dir, g_dir);
+  /* a zone for those with a client certificate; the listener of this configuration stands for the one of the test (g_tls_listen_addr) */
+  static char u[5000];
+  snprintf(u, sizeof(u), "tls t { cert-file \"c\"; key-file \"k\"; ca-file \"ca\"; };\n%s", t);
   server_config_t *const c = calloc(1, sizeof(*c));
-  if (!c || parse_named_conf_ext(t, NULL, c) != 0) DIE();
+  if (!c || parse_named_conf_ext(u, NULL, c) != 0) DIE();
   return c;
 }
 
@@ -339,13 +359,20 @@ static void zone_file(const char *name, const char *more) {
   fclose(f);
 }
 
+#define XL 5000                            /* about 1.2 MB: more than a channel and what karidns-tls takes hold */
 static void server_start(void) {
   char big[9000] = "";
   size_t n = 0;
   for (int i = 0; i < 200; i++) n += (size_t)snprintf(big + n, sizeof(big) - n, "big IN A 10.0.%d.%d\n", i / 100, i % 100 + 1);
   zone_file("ms.zone", big);
   zone_file("park.zone", "");
-  server_config_t *const c = load("");
+  char *const xl = malloc(XL * 260);
+  if (!xl) abort();
+  n = 0;
+  for (int i = 0; i < XL; i++) n += (size_t)snprintf(xl + n, XL * 260 - n, "t%d IN TXT \"%0200d\"\n", i, i);
+  zone_file("xl.zone", xl);
+  free(xl);
+  server_config_t *const c = load("transfers-out 0;");
   c->database.enabled = true;                /* (only then can a zone be out of memory) */
   c->database.park_timeout_ms = 700;
   atomic_store(&g_config_db.active, c);
@@ -431,7 +458,9 @@ static void test_listener_later(void) {
   CHECK(PUMP_UNTIL(atomic_load(&g_shm.active) == 0, 5000));
 }
 
+static int g_base_fds;                     /* without a link */
 static void test_no_link(void) {
+  g_base_fds = open_fds();
   /* karidns-tls has not started yet: a client is closed at once, not left to wait */
   CHECK(refused(dial()) && WAIT_FOR(v64(&g_shm.refused) == 1, 5000) && v64(&g_shm.accepted) == 1);
 }
@@ -486,7 +515,7 @@ static size_t update(uint8_t *q, uint16_t id, const char *zone) {
   return n + sizeof(rr);
 }
 
-/* A transfer over TLS is refused (EDE 21).  The asynchronous threads do not run here: an update that may be done is told that it was not (SERVFAIL: the client tries again), and nothing is changed */
+/* The asynchronous threads do not run here: an update that may be done is told that it was not (SERVFAIL: the client tries again), and nothing is changed */
 static void test_not_here(void) {
   uint8_t q[600], a[65535];
   int fd;
@@ -505,9 +534,6 @@ static void test_not_here(void) {
   size_t n = query(q, 0x1110, "new.ms.test", 1, 0);
   say(c, q, n);
   CHECK(hear(c, a, sizeof(a), 5000) > 0 && rcode_of(a) == 3);
-  n = query(q, 0x1111, "ms.test", 252, 0);
-  say(c, q, n);
-  CHECK(hear(c, a, sizeof(a), 5000) > 0 && id_of(a) == 0x1111 && rcode_of(a) == 5 && answers_of(a) == 0);
   leave(c, fd);
   CHECK(PUMP_UNTIL(atomic_load(&g_shm.active) == 0, 5000));
 }
@@ -517,6 +543,229 @@ static int in_queue(int listener) {
   int n = -1;
   socklen_t l = sizeof(n);
   return getsockopt(g_tls_listen_fd[listener], SOL_SOCKET, SO_LISTENQLEN, &n, &l) == 0 ? n : -1;
+}
+
+/* ---- zone transfers ---- */
+
+extern void (*g_tls_test_way_ends)(void);
+static _Atomic bool g_hold;                /* transfer threads do not let go of their links */
+static _Atomic int g_held;
+static void hold_way(void) {
+  atomic_fetch_add(&g_held, 1);
+  while (atomic_load(&g_hold)) usleep(1000);
+}
+
+static void ask_zone(tls_conn_t *c, uint16_t id, const char *zone) {      /* (with an OPT: its answers say why) */
+  uint8_t q[300];
+  say(c, q, query(q, id, zone, 252, 4));
+}
+
+/* The next answer is a refusal of the transfer, padded because the query was, with this text (RFC 8914) */
+static bool refusal(tls_conn_t *c, uint16_t id, int rcode, const char *says) {
+  uint8_t a[1500];
+  const size_t n = hear(c, a, sizeof(a), 5000);
+  return n > 0 && n % 468 == 0 && id_of(a) == id && rcode_of(a) == rcode && answers_of(a) == 0 && memmem(a, n, says, strlen(says)) != NULL;
+}
+
+/* The messages of a transfer to the last record; the answer `other` comes in between, behind how many of them is in *at.  false: something else came, or nothing */
+static bool hear_zone(tls_conn_t *c, uint16_t id, int records, uint16_t other, int *at) {
+  static uint8_t a[65535];
+  int got = 0;
+  for (int k = 0; got < records;) {
+    const size_t n = hear(c, a, sizeof(a), 10000);
+    if (n > 12 && id_of(a) == other && rcode_of(a) == 0) {
+      *at = k;
+      continue;
+    }
+    if (n <= 12 || id_of(a) != id || rcode_of(a) != 0 || answers_of(a) == 0) return false;
+    got += answers_of(a);
+    k++;
+  }
+  return got == records;
+}
+#define XL_RECORDS (XL + 5)                /* SOA, NS, two A, ... and the SOA again */
+#define NONE_RUNS(ms) (PUMP_UNTIL(atomic_load(&g_tls_transfers) == 0 && atomic_load(&g_xfers_running) == 0, ms) && atomic_load(&g_xfr_out_active) == 0)
+
+static void test_transfers(void) {
+  uint8_t q[600], a[65535];
+  int fd, fd2, at = -1;
+  _Atomic uint64_t *const total = g_xfr_out_total[1];
+  tls_conn_t *c = client(&fd), *d = client(&fd2);
+  CHECK(c && d);
+  if (!c || !d) return;
+  /* the whole zone, and a query of the same connection that does not wait for it; a second one on the same connection, and one on another, at the same time */
+  ask_zone(c, 0x7001, "xl.test");
+  say(c, q, query(q, 0x7002, "www.ms.test", 1, 0));
+  CHECK(hear_zone(c, 0x7001, XL_RECORDS, 0x7002, &at) && at >= 0 && at <= 3);
+  CHECK(NONE_RUNS(5000) && atomic_load(&total[XFR_OUT_DONE]) == 1);
+  ask_zone(c, 0x7003, "xl.test");
+  ask_zone(d, 0x7004, "xl.test");
+  CHECK(hear_zone(d, 0x7004, XL_RECORDS, 0, &at) && hear_zone(c, 0x7003, XL_RECORDS, 0, &at) && NONE_RUNS(5000) && atomic_load(&total[XFR_OUT_DONE]) == 3);
+  /* (the threads were woken by their bells: without them each wait for room would last until the net of a second, more than ten times here) */
+  CHECK(atomic_load(&g_shm.late_wakes) < 10);
+
+  /* what is not given: over TLS 1.2, without ALPN (RFC 9103 7.2, 7.1); a zone without allow-transfer is refused for that, whatever the connection is.  Other queries are answered there */
+  static const struct { uint16_t version; uint8_t flags; const char *zone, *says; } no[] = {
+    { 0x0303, TLS_READY_ALPN_DOT, "xl.test", "Zone transfers over TLS need TLS 1.3" }, { 0x0304, 0, "xl.test", "Zone transfers over TLS need ALPN dot" },
+    { 0x0303, 0, "ms.test", "Query refused due to access control" },
+  };
+  for (size_t i = 0; i < sizeof(no) / sizeof(no[0]); i++) {
+    const int f = dial();
+    tls_conn_t *const e = taken_as(no[i].version, no[i].flags);
+    CHECK(e != NULL);
+    if (!e) return;
+    ask_zone(e, 0x7010, no[i].zone);
+    CHECK(refusal(e, 0x7010, 5, no[i].says));
+    say(e, q, query(q, 0x7011, "www.ms.test", 1, 0));
+    CHECK(hear(e, a, sizeof(a), 5000) > 0 && id_of(a) == 0x7011 && answers_of(a) == 1);
+    leave(e, f);
+  }
+  CHECK(atomic_load(&total[XFR_OUT_REJECTED]) == 3 && atomic_load(&g_tls_transfers) == 0);
+
+  /* `transport tls { any; }`: with a client certificate that counts under the configuration in force, asked for each request; the connections have certificate set 1 */
+  server_config_t *const cur = atomic_load(&g_config_db.active), *step[4];
+  for (uint32_t i = 0; i < 4; i++) {       /* (each is as it is before the thread sees it) */
+    step[i] = load("transfers-out 0;");
+    step[i]->database.enabled = true;
+    step[i]->tls_listen[0].ca_since = i < 3 ? i : 0;
+  }
+  g_tls_listen_addr[0] = cur->tls_listen[0].a;
+  step[3]->tls_listen[0].a.port++;         /* (the listener is not in this one) */
+  const int fc = dial();
+  tls_conn_t *const with = taken_as(0x0304, TLS_READY_ALPN_DOT | TLS_READY_CLIENT_CERT);
+  CHECK(with != NULL);
+  if (!with) return;
+  for (uint32_t since = 0; since < 4; since++) {
+    CHECK(turn_over());
+    atomic_store(&g_config_db.active, step[since]);
+    ask_zone(with, (uint16_t)(0x7018 + since), "xc.test");
+    if (since < 2) CHECK(hear(with, a, sizeof(a), 5000) > 0 && id_of(a) == 0x7018 + since && (a[3] & 15) == 0 && answers_of(a) > 100);
+    else CHECK(refusal(with, (uint16_t)(0x7018 + since), 5, "Query refused due to access control"));
+    CHECK(NONE_RUNS(5000));
+    ask_zone(c, (uint16_t)(0x7028 + since), "xc.test");
+    CHECK(refusal(c, (uint16_t)(0x7028 + since), 5, "Query refused due to access control"));
+  }
+  CHECK(turn_over());
+  atomic_store(&g_config_db.active, cur);
+  leave(with, fc);
+
+  /* over transfers-out: SERVFAIL, and the channel that was looked out for it is free again (below all 32 are used) */
+  server_config_t *const was = atomic_load(&g_config_db.active), *const one = load("transfers-out 1;");
+  one->database.enabled = true;
+  CHECK(turn_over());
+  atomic_store(&g_config_db.active, one);
+  ask_zone(c, 0x7020, "xl.test");
+  CHECK(PUMP_UNTIL(atomic_load(&g_tls_transfers) == 1, 5000));
+  for (int i = 0; i < 3; i++) {
+    ask_zone(d, (uint16_t)(0x7021 + i), "xl.test");
+    CHECK(refusal(d, (uint16_t)(0x7021 + i), 2, "Too many zone transfers in progress"));
+  }
+  CHECK(WAIT_FOR(atomic_load(&g_tls_transfers) == 1, 5000));
+  CHECK(turn_over());
+  atomic_store(&g_config_db.active, was);
+  CHECK(hear_zone(c, 0x7020, XL_RECORDS, 0, &at) && NONE_RUNS(5000));
+
+  /* 32 for a client that reads none of them, and no more (transfers-out 0: no other limit); the other client is answered.  When the first one leaves, all threads end */
+  for (int i = 0; i < 32; i++) ask_zone(c, (uint16_t)(0x7100 + i), "xl.test");
+  CHECK(PUMP_UNTIL(atomic_load(&g_tls_transfers) == 32, 5000));
+  ask_zone(d, 0x7030, "xl.test");
+  CHECK(refusal(d, 0x7030, 2, "Too many zone transfers in progress"));
+  say(d, q, query(q, 0x7031, "www.ms.test", 1, 0));
+  CHECK(hear(d, a, sizeof(a), 5000) > 0 && id_of(a) == 0x7031);
+  const uint64_t cut = atomic_load(&total[XFR_OUT_ABORTED]);
+  leave(c, fd);
+  CHECK(NONE_RUNS(10000) && atomic_load(&total[XFR_OUT_ABORTED]) == cut + 32);
+  ask_zone(d, 0x7032, "xl.test");
+  CHECK(hear_zone(d, 0x7032, XL_RECORDS, 0, &at) && NONE_RUNS(5000));
+
+  /* a message that is none, beside a transfer: its connection is closed, and the transfer is over */
+  ask_zone(d, 0x7040, "xl.test");
+  CHECK(PUMP_UNTIL(atomic_load(&g_tls_transfers) == 1, 5000));
+  say(d, (const uint8_t *)"abc", 3);
+  CHECK(NONE_RUNS(10000));
+  leave(d, fd2);
+  CHECK(PUMP_UNTIL(atomic_load(&g_shm.active) == 0, 5000) && atomic_load(&g_shm.link_broken) == 0);
+}
+
+/* karidns-tls ends while transfers run, again and again, and their threads do not let go of the links: each lives until its last thread has.  Beside 5 such links another one is not taken */
+static void test_old_links(void) {
+  tls_req_msg_t r;
+  uint8_t q[300], a[65535];
+  int fd, at;
+  uint32_t epoch = 20;                     /* (a number is never used again, as the manager does it) */
+  proxy_end(true);
+  const int before = g_base_fds;
+  CHECK(WAIT_FOR(atomic_load(&g_shm.active) == 0 && open_fds() == before, 5000));
+  g_tls_test_way_ends = hold_way;
+  atomic_store(&g_hold, true);
+  atomic_store(&g_held, 0);
+  for (int i = 0; i < 5; i++) {
+    proxy_start(++epoch);
+    tls_conn_t *const c = client(&fd);
+    CHECK(c != NULL);
+    if (!c) return;
+    ask_zone(c, 0x7201, "xl.test");
+    CHECK(PUMP_UNTIL(atomic_load(&g_tls_transfers) == i + 1, 5000));
+    say(c, q, query(q, 0x7202, "www.ms.test", 1, 0));      /* (the older threads disturb nobody) */
+    CHECK(hear(c, a, sizeof(a), 5000) > 0);
+    proxy_end(true);
+    close(fd);
+    CHECK(WAIT_FOR(atomic_load(&g_held) == i + 1, 5000));
+  }
+  CHECK(WAIT_FOR(open_fds() == before + 5 * (TLS_LINK_FDS - 1), 5000));
+  while (read(g_req, &r, sizeof(r)) > 0) {
+  }
+  proxy_start(++epoch);
+  CHECK(WAIT_FOR(read(g_req, &r, sizeof(r)) == sizeof(r), 5000) && r.type == TLS_REQ_BAD && r.a == 0 && r.b == TLS_LINK_LOST);
+  CHECK(logged("(tls.link.lost) the link to karidns-tls is not taken: zone transfers over 4 older ones") == 1 && refused(dial()));
+  atomic_store(&g_hold, false);
+  CHECK(WAIT_FOR(atomic_load(&g_tls_transfers) == 0 && atomic_load(&g_xfers_running) == 0, 5000) && atomic_load(&g_xfr_out_active) == 0);
+  g_tls_test_way_ends = NULL;
+  proxy_end(true);
+  CHECK(WAIT_FOR(open_fds() == before, 5000));
+  while (read(g_req, &r, sizeof(r)) > 0) {
+  }
+
+  /* a karidns-tls that writes into the words of a channel what cannot be: the thread sees it, and the link is given up */
+  proxy_start(++epoch);
+  tls_conn_t *c = client(&fd);
+  CHECK(c != NULL);
+  if (!c) return;
+  const unsigned long long b0 = v64(&g_shm.link_broken);
+  ask_zone(c, 0x7210, "xl.test");
+  CHECK(PUMP_UNTIL(atomic_load(&g_tls_transfers) == 1 && atomic_load(&g_p.mem->x[0].wait.v) != 0, 5000));      /* (it waits for room) */
+  atomic_store(&g_p.mem->x[0].head.v, 0x40000000u);
+  tls_bell(&g_p.mem->x[0].wait.v, TLS_WANT_ROOM, &g_p.mem->t_rings, g_p.xbell[0]);
+  CHECK(WAIT_FOR(v64(&g_shm.link_broken) == b0 + 1, 5000) && WAIT_FOR(read(g_req, &r, sizeof(r)) == sizeof(r), 5000) && r.type == TLS_REQ_BAD && r.a == epoch && r.b == TLS_BAD_POSITION);
+  CHECK(WAIT_FOR(atomic_load(&g_tls_transfers) == 0, 5000));
+  proxy_end(true);
+  close(fd);
+  /* one that says that the connection has ended and keeps the channel: the thread is told to stop all the same.  (How long the channel may be kept is in test_tls_link.c) */
+  proxy_start(++epoch);
+  c = client(&fd);
+  CHECK(c != NULL);
+  if (!c) return;
+  ask_zone(c, 0x7215, "xl.test");
+  CHECK(PUMP_UNTIL(atomic_load(&g_tls_transfers) == 1 && atomic_load(&g_p.mem->x[0].wait.v) != 0, 5000));
+  g_p.f.x[0].use = 0;                      /* (karidns-tls has forgotten it) */
+  g_p.f.nx = 0;
+  c->nx = 0;
+  leave(c, fd);
+  CHECK(PUMP_UNTIL(atomic_load(&g_tls_transfers) == 0, 5000) && atomic_load(&g_p.mem->x[0].rel.v) == 0);
+  proxy_end(true);
+  /* the next one is as good as any */
+  proxy_start(++epoch);
+  c = client(&fd);
+  CHECK(c != NULL);
+  if (!c) return;
+  ask_zone(c, 0x7220, "xl.test");
+  CHECK(hear_zone(c, 0x7220, XL_RECORDS, 0, &at) && NONE_RUNS(5000));
+  proxy_end(true);
+  close(fd);
+  CHECK(WAIT_FOR(atomic_load(&g_shm.active) == 0 && open_fds() == before, 5000));
+  while (read(g_req, &r, sizeof(r)) > 0) {
+  }
+  proxy_start(30);
 }
 
 /* tls-clients, blackhole, a channel that is full */
@@ -1003,7 +1252,7 @@ static void test_updates(void) {
   proxy_end(true);
   close(fd[0]);
   CHECK(WAIT_FOR(atomic_load(&g_shm.active) == 0, 5000) && v64(&g_shm.unanswered) == 0);
-  proxy_start(1);
+  proxy_start(11);
 }
 
 /* karidns-tls breaks the rules, dies, and comes back */
@@ -1024,14 +1273,16 @@ static void test_links(void) {
   say(c, q, n);
   CHECK(PUMP_UNTIL(task_take(&t), 5000));
   /* a position that cannot be: the manager is asked to kill it, once a second until it says that it is gone; clients are closed at once meanwhile */
+  const unsigned long long b0 = v64(&g_shm.link_broken);
+  const int said0 = logged("(tls.link.broken)");
   const int64_t t0 = ms_now();
   atomic_store(&g_p.mem->q_tail.v, 0x7fffffffu);
   const uint64_t one = 1;
   (void)!write(g_p.bell_b, &one, sizeof(one));
-  CHECK(WAIT_FOR(read(g_req, &r, sizeof(r)) == sizeof(r), 5000) && r.type == TLS_REQ_BAD && r.a == 1 && r.b == TLS_BAD_POSITION);
-  CHECK(v64(&g_shm.link_broken) == 1 && logged("(tls.link.broken)") == 1 && WAIT_FOR(atomic_load(&g_shm.active) == 0, 5000));
+  CHECK(WAIT_FOR(read(g_req, &r, sizeof(r)) == sizeof(r), 5000) && r.type == TLS_REQ_BAD && r.a == 11 && r.b == TLS_BAD_POSITION);
+  CHECK(v64(&g_shm.link_broken) == b0 + 1 && logged("(tls.link.broken)") == said0 + 1 && WAIT_FOR(atomic_load(&g_shm.active) == 0, 5000));
   CHECK(refused(dial()));
-  for (int i = 0; i < 2; i++) CHECK(WAIT_FOR(read(g_req, &r, sizeof(r)) == sizeof(r), 5000) && r.type == TLS_REQ_BAD && r.a == 1);
+  for (int i = 0; i < 2; i++) CHECK(WAIT_FOR(read(g_req, &r, sizeof(r)) == sizeof(r), 5000) && r.type == TLS_REQ_BAD && r.a == 11);
   CHECK(ms_now() - t0 >= 1000);              /* (a second between those two; how late this thread reads them does not matter) */
   proxy_end(true);
   close(fd);
@@ -1069,7 +1320,7 @@ static void test_links(void) {
   CHECK(child_send_fds(g_ctl, &old, sizeof(old), NULL, 0) && heard());
   n = query(q, 0x5005, "www.ms.test", 1, 0);
   say(c, q, n);
-  CHECK(hear(c, a, sizeof(a), 5000) > 0 && id_of(a) == 0x5005 && v64(&g_shm.link_broken) == 1);
+  CHECK(hear(c, a, sizeof(a), 5000) > 0 && id_of(a) == 0x5005 && v64(&g_shm.link_broken) == b0 + 1);
   /* karidns-tls ends with a connection open */
   proxy_end(true);
   close(fd);
@@ -1132,7 +1383,7 @@ int main(void) {
   no_thread();
   server_start();
   static const struct { const char *name; void (*f)(void); } part[] = {
-    { "without karidns-tls", test_no_link }, { "queries", test_queries }, { "updates and transfers", test_not_here }, { "connections: limits and blackhole", test_intake }, { "a listener that comes later", test_listener_later },
+    { "without karidns-tls", test_no_link }, { "queries", test_queries }, { "updates that cannot be done", test_not_here }, { "zone transfers", test_transfers }, { "... and links that end meanwhile", test_old_links }, { "connections: limits and blackhole", test_intake }, { "a listener that comes later", test_listener_later },
     { "zones that are not in memory", test_parked },
     { "forward and program zones", test_late }, { "updates", test_updates }, { "links that break and come back", test_links }, { "a kqueue that fails", test_lost },
   };

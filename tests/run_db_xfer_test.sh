@@ -18,6 +18,8 @@
 #     transfer that completes is complete, no query is answered wrong, the resident bytes keep to the limit's slack, the retired ones (taken out, not
 #     freed yet: not part of the hard limit, docs/karidns.md; how many depends on the speed of the host) are all freed after the load, nothing breaks
 #     (run with karidns-tsan: run_rcu_tsan_test.sh)
+#   - over TLS (RFC 9103, 0.8 A3) a zone whose settings in the database are `allow-transfer transport tls { ADDRESS; }` is given to a client with a certificate that the listener's ca-file accepts, also when
+#     it is out of memory; to nobody else, and then nothing is read (SKIP of this part without openssl or karidns-tls)
 # With the zone store (DB_STORE=on, run_db_xfer_store_test.sh) a zone that is out of memory is stored: the transfer waits for the ATTACH of the zone (the fetch counter does not move: the loader is
 # not asked), an IXFR poll from the current serial attaches the zone too (there is no summary: the answer is made from the zone, a few microseconds), a change of the database is a new body that
 # comes in the background (the old image answers until it is there), and a zone whose body was refused (max-zone-records) fails at once: nothing will come.  The rest is the same in both modes.
@@ -288,6 +290,40 @@ fi
 [ "$(q www.a.test)" = "192.0.2.80" ] && pass "the server goes on answering" || fail "no answer from the server after the failed transfer"
 grep -q "AddressSanitizer\|runtime error:\|ThreadSanitizer" "$T/srv.log" 2>/dev/null && fail "sanitizer report in the server log" || pass "no sanitizer report in the server log"
 stop_srv
+
+echo "== a zone of the database for clients with a certificate (RFC 9103 7.5)"
+if [ -x "${TLSBIN:-./karidns-tls}" ] && command -v openssl >/dev/null 2>&1; then
+    TP=$(kari_port 1 $((20000 + ($$ + 7) % 20000)))
+    cp "${TLSBIN:-./karidns-tls}" "$T/karidns-tls"; chmod 755 "$T/karidns-tls"
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 -subj "/CN=db.example.test" -addext "subjectAltName=IP:127.0.0.1" -keyout "$T/tls.key" -out "$T/tls.crt" > /dev/null 2>&1
+    mkdir "$T/db2"
+    sqlite3 "$T/db2/z.db" < tests/db/pdns_schema.sqlite3.sql > /dev/null
+    sqlite3 "$T/db2/z.db" < db/karidns_ext.sqlite3.sql
+    sqlite3 "$T/db2/z.db" <<SQL
+INSERT INTO domains (name, type) VALUES ('t.test', 'NATIVE'), ('u.test', 'NATIVE');
+INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT id, name, 'SOA', 'ns1.' || name || ' host.' || name || ' 5 3600 600 86400 300', 900, 0, 0 FROM domains;
+INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT id, name, 'NS', 'ns1.' || name, 3600, 0, 0 FROM domains;
+INSERT INTO records (domain_id, name, type, content, ttl, prio, disabled) SELECT id, 'ns1.' || name, 'A', '192.0.2.53', 600, 0, 0 FROM domains;
+INSERT INTO karidns_profiles (name, settings) VALUES ('tls', 'allow-transfer transport tls { 127.0.0.1; };'), ('far', 'allow-transfer transport tls { 192.0.2.1; };');
+INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'X-KARIDNS-PROFILE', CASE name WHEN 't.test' THEN 'tls' ELSE 'far' END FROM domains;
+SQL
+    chown -R nobody "$T/db2"; chmod 600 "$T/db2/z.db"*
+    conf 64m
+    sed -i.bak -e "s#$T/db/z.db#$T/db2/z.db#; s#$T/store#$T/store2#; s#^options {#tls m { cert-file \"$T/tls.crt\"; key-file \"$T/tls.key\"; ca-file \"$T/tls.crt\"; };\\
+options { listen-on port $TP tls m { 127.0.0.1; }; tls-proxy-path \"$T/karidns-tls\";#" "$T/k.conf"
+    start_srv
+    tx() { ./dag @127.0.0.1 -p "$TP" "$1" AXFR +tls "+tls-ca=$T/tls.crt" $2 +nohexdump +noall +answer +time=10 +tries=1 2>/dev/null | grep -c '[[:space:]]IN[[:space:]]'; }
+    CC="+tls-certfile=$T/tls.crt +tls-keyfile=$T/tls.key"
+    oom t.test && oom u.test && pass "the two zones are out of memory" || fail "t.test or u.test is in memory"
+    W0=$(xstat waited)
+    N=$(tx t.test "$CC"); [ "$N" = 4 ] && [ "$(xstat waited)" = "$((W0 + 1))" ] && pass "with a certificate: the zone that was out of memory is given ($N records)" || fail "with a certificate: $N records (want 4), waited $(xstat waited) (was $W0)"
+    W0=$(xstat waited)
+    [ "$(tx t.test '')" = 0 ] && [ "$(D t.test AXFR +nohexdump +noall +answer | grep -cv '^;')" = 0 ] && [ "$(tx u.test "$CC")" = 0 ] && [ "$(xstat waited)" = "$W0" ] && oom u.test \
+        && pass "without one, over plain TCP, and for an address that is not in the list: nothing, and nothing is read for it" || fail "refusals: $(tx t.test '') without a certificate, $(tx u.test "$CC") for u.test, waited $(xstat waited) (was $W0)"
+    stop_srv
+else
+    echo "  SKIP: no openssl command or no karidns-tls: transfers of database zones over TLS are not checked"
+fi
 
 echo "== transfers, queries and evictions at the same time (memory-limit 1m, $NZ zones)"
 conf 1m

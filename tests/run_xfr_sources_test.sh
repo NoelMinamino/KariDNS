@@ -147,12 +147,13 @@ zone "sec.test" { type slave; primaries { 127.0.0.1 port 1; }; multi-master yes;
 EOF
 "$KARICHECK" conf "$W/k.conf" > "$W/kc.out" 2>&1
 rc=$?
-for want in "startup-notify-rate 5 is accepted but has no effect" "transfers-in 0: no zone is transferred in" "transfers-out 0: every zone transfer request is refused" \
+for want in "startup-notify-rate 5 is accepted but has no effect" "transfers-in 0: no zone is transferred in" \
             "transfers-per-ns 0" "try-tcp-refresh" "have no effect in a primary zone" "multi-master has no effect with fewer than two primaries" \
             "min-refresh-time 900 is larger than max-refresh-time 600" "min-retry-time 900 is larger than max-retry-time 600" "Source addresses"; do
     if grep -q "$want" "$W/kc.out"; then pass "K: karicheck conf says '$want'"
     else fail "K: karicheck conf has no '$want'"; cat "$W/kc.out"; fi
 done
+grep -q "transfers-out" "$W/kc.out" && fail "K: karicheck conf says something of transfers-out 0, which is no limit" || pass "K: transfers-out 0 (no limit, as in BIND) gets no message"
 [ "$rc" -eq 0 ] && pass "K: the notes do not make karicheck conf fail" || fail "K: karicheck conf exit status $rc"
 
 # ------------------------------------------------------------------------------------------------ D: notify-delay, notify-rate, notify-to-soa

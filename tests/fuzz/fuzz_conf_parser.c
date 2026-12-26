@@ -57,7 +57,14 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                     const char *key = config.keys ? config.keys->name : NULL;
                     (void)query_acl_permits(&config, z, v->name, ips[i], key, &loc4);
                     (void)query_acl_permits(&config, z, v->name, ips[i], NULL, NULL);
-                    (void)zone_transfer_acl_allows_in_view(&config, z, v->name, ips[i], key);
+                    /* `transport tls` lets nobody transfer who has neither signed nor shown a certificate, and nobody over another transport */
+                    const xfr_via_t tcp = { XFR_OVER_TCP, 53, false }, tls = { XFR_OVER_TLS, 853, false }, cert = { XFR_OVER_TLS, 853, true };
+                    xfr_only_t only;
+                    (void)config_transfer_acl_for(&config, z, v->name, &only);
+                    const bool over_tcp = zone_transfer_acl_allows_in_view(&config, z, v->name, ips[i], key, &tcp);
+                    (void)zone_transfer_acl_allows_in_view(&config, z, v->name, ips[i], key, &cert);
+                    const bool unsigned_tls = zone_transfer_acl_allows_in_view(&config, z, v->name, ips[i], NULL, &tls);
+                    if (only.transport == XFR_OVER_TLS && (over_tcp || unsigned_tls)) __builtin_trap();
                     (void)zone_update_acl_allows_in_view(&config, z, v->name, ips[i], key);
                     (void)zone_notify_acl_allows(&config, z, v->name, ips[i], key);
                 }

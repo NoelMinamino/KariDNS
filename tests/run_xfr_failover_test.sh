@@ -282,9 +282,17 @@ else fail "O3: no result of the slow client"; cat "$W/slow.out"; fi
 primary so "$SO" "transfers-out 0;"
 ctl so reload > /dev/null
 sleep 1
-out=$("$DAG" @127.0.0.1 -p "$SO" big.test AXFR +nohexdump +time=3 2>&1 | head -40)
-if echo "$out" | grep -qi "refused\|Transfer failed"; then pass "O4: transfers-out 0: every transfer is refused (after a reload)"
-else fail "O4: transfers-out 0 did not refuse"; echo "$out" | head -8; fi
+# 0 is no limit, as in BIND: 24 transfers that do not read and one more (the default would be 10)
+q0=$(grep -c "quota reached" "$W/so.log")
+rm -f "$W/o4.go" "$W/o4.ready"
+perl "$DIR/lib_stall_xfr_client.pl" --port "$SO" --zone big.test --count 24 --ready "$W/o4.ready" --go "$W/o4.go" > "$W/o4.out" 2>&1 &
+PIDS="$PIDS $!"
+i=0; while [ ! -s "$W/o4.ready" ] && kari_poll i 200; do sleep 0.1; i=$((i + 1)); done
+i=0; while [ "$(grep -c "AXFR started" "$W/so.log")" -lt 26 ] && kari_poll i 50; do sleep 0.1; i=$((i + 1)); done       # (at least O's stalled one and one that completed before these)
+n=$("$DAG" @127.0.0.1 -p "$SO" big.test AXFR +nohexdump +time=10 2>&1 | grep -c "TXT")
+: > "$W/o4.go"
+if [ "$n" -ge 30000 ] && [ "$(grep -c "quota reached" "$W/so.log")" = "$q0" ]; then pass "O4: transfers-out 0 is no limit (after a reload): a transfer beside 24 others is made"
+else fail "O4: transfers-out 0: $n TXT records (expected 30000)"; tail -5 "$W/so.log"; fi
 
 # ------------------------------------------------------------------------------------------------ Z: serial 0 (review X-1)
 # 0 is a serial like any other (RFC 1982 §3): a secondary that serves serial 0 does not take a primary that is behind it.  2147483649

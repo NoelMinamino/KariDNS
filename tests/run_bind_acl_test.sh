@@ -6,7 +6,7 @@
 #     the client may not ask, reload that closes a zone
 #   - allow-query-on (the address the query came to; a wildcard socket takes it from the packet)
 #   - allow-transfer inherited from options and view; first-match evaluation of key / address / ! elements (transfer-acl-match not
-#     written) and the old "address AND key" through transfer-acl-match all
+#     written) and the old "address AND key" through transfer-acl-match all; port and transport in front of the list
 #   - localhost and localnets
 #   - karicheck conf: errors with file:line, the warning for a list that became more permissive
 # karidns runs as a normal user on 127.0.0.1.  Run by root the loopback alias 127.0.0.2 is added as a second client / local address and the
@@ -67,7 +67,7 @@ for z in open.test closed.test none.test local.test neg.test keyed.test zown.tes
 zone cn.test 'x IN CNAME www.keyed.test.'
 zone cnc.test 'y IN CNAME www.closed.test.'
 for z in v1.test v2.test; do zone "$z"; done
-for z in xa.test xb.test xc.test xd.test xe.test xf.test xg.test on.test; do zone "$z"; done
+for z in xa.test xb.test xc.test xd.test xe.test xf.test xg.test xh.test xi.test xj.test xk.test on.test; do zone "$z"; done
 
 KEYS="key \"qk\" { algorithm hmac-sha256; secret \"$QK\"; };
 key \"tk\" { algorithm hmac-sha256; secret \"$TK\"; };"
@@ -219,6 +219,10 @@ zone "xd.test" { type master; file "$W/xd.test.zone"; allow-transfer { 127.0.0.1
 zone "xe.test" { type master; file "$W/xe.test.zone"; allow-transfer { 127.0.0.1; key tk; }; transfer-acl-match all; };
 zone "xf.test" { type master; file "$W/xf.test.zone"; allow-transfer { !{ !127.0.0.1; any; }; key tk; }; };
 zone "xg.test" { type master; file "$W/xg.test.zone"; allow-transfer { 127.0.0.1; }; tsig-key tk; };
+zone "xh.test" { type master; file "$W/xh.test.zone"; allow-transfer transport tls { key tk; }; };
+zone "xi.test" { type master; file "$W/xi.test.zone"; allow-transfer port $P3 transport tcp { any; }; };
+zone "xj.test" { type master; file "$W/xj.test.zone"; allow-transfer port $P3 { any; }; };
+zone "xk.test" { type master; file "$W/xk.test.zone"; allow-transfer port $P1 { any; }; };
 EOF
 "$KARICHECK" conf "$W/s3.conf" > "$W/s3.check" 2>&1 || fail "karicheck conf s3: $(cat "$W/s3.check")"
 "$KARIDNS" -f -c "$W/s3.conf" > "$W/s3.log" 2>&1 &
@@ -235,6 +239,18 @@ xfr_no_t "{ !{ !127.0.0.1; any; }; key tk; } (BIND's address AND key) unsigned f
 xfr_ok_t "{ !{ !127.0.0.1; any; }; key tk; } signed with tk from the address" $P3 xf.test -y hmac-sha256:tk:$TK
 xfr_no_t "{ 127.0.0.1; } with the zone's tsig-key, unsigned (the key stays required: address AND tsig-key)" $P3 xg.test
 xfr_ok_t "{ 127.0.0.1; } with the zone's tsig-key, signed with it" $P3 xg.test -y hmac-sha256:tk:$TK
+# port and transport in front of the list: they hold for TCP and for an IXFR over UDP (BIND 9.20 the same)
+ixfr_udp() { # the SOA alone (the client is up to date), or the error
+    "$DAG" @127.0.0.1 -p "$P3" "$1" IXFR=1 +notcp +nohexdump +time=10 +tries=1 2>&1 | sed -n 's/^; Transfer failed.*/refused/p; s/^;; XFR size: 1 records.*/answered/p'
+}
+is_t() { if [ "$2" = "$3" ]; then pass "$1: $2"; else fail "$1: $2, expected $3"; fi; }
+xfr_no_t "transport tls { key tk; } over plain TCP, signed with tk" $P3 xh.test -y hmac-sha256:tk:$TK
+xfr_ok_t "port $P3 transport tcp over TCP" $P3 xi.test
+xfr_ok_t "port $P3 over TCP" $P3 xj.test
+xfr_no_t "port $P1 over TCP to port $P3" $P3 xk.test
+is_t "transport tcp, an IXFR over UDP" "$(ixfr_udp xi.test)" refused
+is_t "port $P3, an IXFR over UDP" "$(ixfr_udp xj.test)" answered
+is_t "port $P1, an IXFR over UDP to port $P3" "$(ixfr_udp xk.test)" refused
 if [ "$ALIAS_ADDED" = "1" ]; then
     xfr_no_t "{ !{ !127.0.0.1; any; }; key tk; } signed with tk from $ALIAS_IP (the address part fails)" $P3 xf.test -b $ALIAS_IP -y hmac-sha256:tk:$TK
 fi
@@ -266,10 +282,10 @@ EOF
 OUT=$("$KARICHECK" conf "$W/bad4.conf" 2>&1); RC=$?
 if [ $RC -ne 0 ] && echo "$OUT" | grep -q "refers to itself"; then pass "karicheck conf: acl blocks that contain each other are an error"; else fail "karicheck bad4 (rc=$RC): $OUT"; fi
 cat > "$W/bad5.conf" <<EOF
-options { port 5353; allow-transfer port 53 { any; }; };
+options { port 5353; allow-transfer transport tls port 853 { any; }; };
 EOF
 OUT=$("$KARICHECK" conf "$W/bad5.conf" 2>&1); RC=$?
-if [ $RC -ne 0 ] && echo "$OUT" | grep -q "bad5.conf:1: options allow-transfer: 'port' in front of the address list is not supported"; then pass "karicheck conf: allow-transfer port/transport qualifiers are refused"; else fail "karicheck bad5 (rc=$RC): $OUT"; fi
+if [ $RC -ne 0 ] && echo "$OUT" | grep -q "bad5.conf:1: options allow-transfer: unexpected 'port'"; then pass "karicheck conf: allow-transfer takes port in front of transport only, as BIND"; else fail "karicheck bad5 (rc=$RC): $OUT"; fi
 cat > "$W/warn1.conf" <<EOF
 key "k1" { algorithm hmac-sha256; secret "$TK"; };
 zone "a.test" { type master; file "$W/open.test.zone"; allow-transfer { 192.0.2.1; key k1; }; };

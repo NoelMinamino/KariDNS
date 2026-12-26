@@ -322,10 +322,10 @@ static void test_options_only_limits(void) {
     CHECK(xfr_cfg_limit(&c, XL_TRANSFERS_IN) == 3 && xfr_cfg_limit(&c, XL_TRANSFERS_OUT) == 4 && xfr_cfg_limit(&c, XL_TRANSFERS_PER_NS) == 5);
     CHECK(xfr_cfg_limit(&c, XL_SERIAL_QUERY_RATE) == 6 && xfr_cfg_limit(&c, XL_NOTIFY_RATE) == 7 && xfr_cfg_limit(&c, XL_STARTUP_NOTIFY_RATE) == 8);
     free_server_config_fields(&c);
-    /* a limit may be 0 (transfers-out 0 refuses every transfer); a rate of 0 is silently raised to 1 (ARM) */
+    /* transfers-in and transfers-per-ns 0: none; transfers-out 0: no limit; a rate of 0 is silently raised to 1 (all as BIND 9.20) */
     CHECK(parse_cap("options { transfers-in 0; transfers-out 0; transfers-per-ns 0; serial-query-rate 0; notify-rate 0; startup-notify-rate 0; };",
                     &c, err, sizeof(err)));
-    CHECK(xfr_cfg_limit(&c, XL_TRANSFERS_IN) == 0 && xfr_cfg_limit(&c, XL_TRANSFERS_OUT) == 0 && xfr_cfg_limit(&c, XL_TRANSFERS_PER_NS) == 0);
+    CHECK(xfr_cfg_limit(&c, XL_TRANSFERS_IN) == 0 && xfr_cfg_limit(&c, XL_TRANSFERS_OUT) == UINT32_MAX && xfr_cfg_limit(&c, XL_TRANSFERS_PER_NS) == 0);
     CHECK(xfr_cfg_limit(&c, XL_SERIAL_QUERY_RATE) == 1 && xfr_cfg_limit(&c, XL_NOTIFY_RATE) == 1 && xfr_cfg_limit(&c, XL_STARTUP_NOTIFY_RATE) == 1);
     free_server_config_fields(&c);
     CHECK(xfr_rate_clamp(0) == 1 && xfr_rate_clamp(1) == 1 && xfr_rate_clamp(4294967295u) == 4294967295u);

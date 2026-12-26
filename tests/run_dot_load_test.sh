@@ -344,6 +344,7 @@ conf "worker-threads 2; router-threads 1; tcp-idle-timeout 1200; tcp-initial-tim
 PID=$!
 wait_for 15 udp_ok && wait_for 10 dot_ok || fail "the server does not work with 110 descriptors: $(grep -v Control "$W/s.log" | tail -3)"
 grep -q 'the limit on open files (RLIMIT_NOFILE, 110) is too low' "$W/s.log" && pass "the start says that 110 descriptors are few" || fail "no warning about the limit"
+grep -q '(tls.transfers.limited) at most 4 zone transfers at a time over TLS, not 32' "$W/s.log" && pass "... and that there is room for fewer zone transfers over TLS: the server starts all the same" || fail "transfers over TLS: $(grep tls.transfers "$W/s.log")"
 perl -MIO::Socket::INET -e 'for (1 .. 110) { my $s = IO::Socket::INET->new(PeerAddr => "127.0.0.1", PeerPort => $ARGV[0], Timeout => 2) or last; push @s, $s } open my $f, ">", $ARGV[1]; close $f; sleep 60' "$P" "$W/held" &
 HOLD=$!; BG="$BG $HOLD"
 wait_for 20 test -e "$W/held"; sleep 1

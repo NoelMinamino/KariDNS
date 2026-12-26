@@ -1201,6 +1201,7 @@ static bool resolve_zone_settings(ing_t *g, ing_job_t *j, const kdb_zone_begin_t
     char notes[400];
     if (db_acl_ceiling_configured(ccfg) && ceiling_notes(ccfg, &sh->ext, notes, sizeof(notes)) > 0)
       syslog(LOG_WARNING, "[DB] zone '%s' (first zone with these settings): %s", j->zone, notes);
+    if (db_settings_transfer_open(&sh->ext, ccfg)) syslog(LOG_WARNING, "[DB] zone '%s' (first zone with these settings): %s", j->zone, DB_SETTINGS_TRANSFER_OPEN);
     rcu_aux_read_unlock();
   } else {
     free(key);
@@ -7961,7 +7962,8 @@ static void settings_status(status_ctx_t *c, const zone_db_entry_t *e) {
   else
     st_append(c, "  settings: the zone's own metadata\n");
   if (x->allow_transfer_count > 0 || x->tsig_keys_count > 0) {
-    st_append(c, "  allow-transfer:");
+    char stmt[64];
+    st_append(c, "  %s:", xfr_only_text(&x->allow_transfer_only, stmt, sizeof(stmt)));
     st_list(c, "addresses", x->allow_transfer, x->allow_transfer_count);
     st_list(c, "keys", x->tsig_keys, x->tsig_keys_count);
     st_append(c, " (match %s)\n", x->transfer_acl_match == ACL_MATCH_ANY ? "any" : "all");

@@ -28,6 +28,7 @@
 #include <unistd.h>
 
 #include "dns_tls_conn.h"
+#include "dns_tls_xfer.h"
 #include "tls_msg.h"
 #include "tls_proxy.h"
 #include "tls_ring.h"
@@ -65,13 +66,24 @@ static int open_fds(void) {
 
 #define SLOTS 24
 #define HELD 64
-enum { ECHO = 0, HOLD, NONE, CLOSE };
+enum { ECHO = 0, HOLD, NONE, CLOSE, XFER, RAW };
 
-typedef struct {
+typedef struct rig rig_t;
+typedef struct {                           /* a zone transfer: the thread of its channel */
+  rig_t *r;
+  tls_xout_t *x;
+  pthread_t th;
+  bool there;
+  uint16_t id;                             /* of its first message; they count up */
+  unsigned n, size;
+  bool whole;
+} xfer_t;
+
+struct rig {
   tls_proxy_t *p;
   pid_t pid;                               /* karidns-tls as a process of its own (g_free_fds); 0: a thread */
   pthread_t proxy, backend;
-  int cert[2], chan[2], bell_b, bell_t;
+  int cert[2], chan[2], bell_b, bell_t, xbell[TLS_XFER_CHANNELS], xkq[TLS_XFER_CHANNELS];
   tls_link_mem_t *mem;
   tls_shm_t shm;
   int lfd, kq;
@@ -81,7 +93,13 @@ typedef struct {
   tls_query_t held[HELD];
   uint16_t held_id[HELD];
   int nheld;
+  tls_xfers_t x;
+  xfer_t xfer[TLS_XFER_CHANNELS];
+  uint32_t xtick;
   /* what the test says */
+  _Atomic unsigned xmsgs, xsize;           /* of the next transfers */
+  _Atomic bool xcut;                       /* they end without being complete */
+  _Atomic int raw;                         /* RAW: what a Backend that has been taken over does with a channel */
   _Atomic int mode;
   _Atomic unsigned size;                   /* of an answer, 0: that of the query */
   _Atomic unsigned listener;               /* of the next connections */
@@ -91,7 +109,8 @@ typedef struct {
   /* what was seen */
   _Atomic unsigned queries, taken, closed[TLS_WHY_N], waiting;
   _Atomic uint32_t version, flags, set;    /* of the connection of the last query */
-} rig_t;
+  _Atomic unsigned xended[2];              /* transfers whose thread has ended: cut, and complete */
+};
 
 static void answer(rig_t *r, const tls_query_t *q, uint16_t id) {
   static uint8_t a[TLS_FRAME_MAX];
@@ -101,6 +120,69 @@ static void answer(rig_t *r, const tls_query_t *q, uint16_t id) {
   a[0] = (uint8_t)(id >> 8);
   a[1] = (uint8_t)id;
   if (!tls_back_end(&r->b, q, a, n)) abort();      /* (its room was looked at) */
+}
+
+static void *xfer_thread(void *arg) {
+  xfer_t *const t = arg;
+  uint8_t *const m = malloc(TLS_FRAME_MAX);
+  bool ok = m != NULL;
+  for (unsigned k = 0; ok && k < t->n; k++) {
+    const uint16_t id = (uint16_t)(t->id + k);
+    for (unsigned i = 0; i < t->size; i++) m[i] = (uint8_t)(id + i);
+    m[0] = (uint8_t)(id >> 8);
+    m[1] = (uint8_t)id;
+    ok = tls_x_send(t->x, m, t->size);
+  }
+  free(m);
+  ok = ok && t->whole;
+  tls_x_finish(t->x, ok);
+  atomic_fetch_add(&t->r->xended[ok], 1);
+  tls_x_gone(t->x);
+  return NULL;
+}
+
+static void backend_xfer(rig_t *r, const tls_query_t *q, uint16_t id) {
+  const int i = tls_xfers_free(&r->x);
+  if (i < 0) abort();
+  xfer_t *const t = &r->xfer[i];
+  if (t->there) pthread_join(t->th, NULL);
+  tls_xout_t *const x = tls_xfers_take(&r->x, i, q->slot, q->gen);
+  tls_x_limits(x, 0, 0, ms_now());
+  tls_sleeper_init(&x->sleeper, r->xkq[i], r->xbell[i], &x->m->wait.v, &r->shm.late_wakes);
+  x->t_wait = &r->mem->t_wait.v;
+  x->t_bell = r->bell_t;
+  *t = (xfer_t){ .r = r, .x = x, .there = true, .id = id, .n = atomic_load(&r->xmsgs), .size = atomic_load(&r->xsize), .whole = !atomic_load(&r->xcut) };
+  if (pthread_create(&t->th, NULL, xfer_thread, t) != 0 || tls_back_xfer(&r->b, q, (uint32_t)i, x->use) != 1) abort();
+  tls_xfers_named(&r->x, i);
+}
+
+/* A Backend that has been taken over: it names a channel, with no thread behind it, and puts there what it likes */
+enum { R_EMPTY = 0, R_UNREAD, R_RUNNING_MARK, R_OLD_MARK, R_POSITION, R_FRAME, R_TWICE, R_MARK, R_KIND, R_OTHER_USE, R_N };
+static void backend_raw(rig_t *r, const tls_query_t *q) {
+  static uint8_t m[60000];
+  tls_xmem_t *const c = &r->mem->x[5];
+  const int how = atomic_load(&r->raw);
+  tls_ring_t w;
+  tls_frame_t f = { .type = TLS_F_DATA, .slot = 5, .gen = how == R_OTHER_USE ? 78 : 77, .len = sizeof(m) };
+  const struct iovec v = { m, sizeof(m) };
+  const int n = how == R_UNREAD ? 4 : how == R_OTHER_USE ? 1 : 0;
+  memset(c, 0, 4096);
+  tls_ring_x_writer(&w, c, TLS_X_CAP);
+  for (int i = 0; i < n; i++)
+    if (tls_ring_put(&w, &f, &v, 1) != 1) abort();
+  if (how == R_POSITION) atomic_store(&c->tail.v, TLS_X_CAP * 3 + 8);
+  if (how == R_FRAME) atomic_store(&c->tail.v, 4096);
+  if (how == R_MARK) atomic_store(&c->end.v, tls_x_end(77, TLS_X_COMPLETE, 64));
+  if (how == R_KIND) atomic_store(&c->end.v, tls_x_end(77, 9, 0));
+  if (how == R_RUNNING_MARK) atomic_store(&c->end.v, tls_x_end(77, TLS_X_RUNS, 12345));
+  if (how == R_OLD_MARK) atomic_store(&c->end.v, tls_x_end(76, TLS_X_ABORTED, 0));      /* (of a use that is over) */
+  if (tls_back_xfer(&r->b, q, 5, 77) != 1) abort();
+  if (how == R_TWICE) {                    /* the same channel for the next query of this connection too */
+    tls_query_t o = *q;
+    if (r->nheld == 0) abort();
+    o = r->held[--r->nheld];
+    if (tls_back_xfer(&r->b, &o, 5, 78) != 1) abort();
+  }
 }
 
 static void backend_accept(rig_t *r) {
@@ -145,6 +227,8 @@ static void backend_query(rig_t *r, const tls_back_got_t *e, const uint8_t *msg)
       break;
     case NONE: (void)tls_back_end(&r->b, &e->q, NULL, 0); break;
     case CLOSE: tls_back_close(&r->b, e->q.slot, e->q.gen); break;
+    case XFER: backend_xfer(r, &e->q, id); break;
+    case RAW: backend_raw(r, &e->q); break;
     default: answer(r, &e->q, id);
   }
   atomic_fetch_add(&r->queries, 1);
@@ -160,9 +244,16 @@ static void *backend_thread(void *arg) {
     tls_back_got_t e;
     tls_back_event_t t;
     (void)tls_back_tick(&r->b, ms_now());
+    if (r->xtick != r->b.tick) {
+      r->xtick = r->b.tick;
+      const tls_broken_t bad = tls_xfers_tick(&r->x, r->xtick);
+      if (bad != TLS_OK) tls_back_break(&r->b, bad);
+    }
     while ((t = tls_back_next(&r->b, &e, buf)) > TLS_B_FULL) {
       if (t == TLS_B_QUERY) backend_query(r, &e, buf);
-      else if (t == TLS_B_CLOSED) atomic_fetch_add(&r->closed[e.why < TLS_WHY_N ? e.why : 0], 1);
+      if (t != TLS_B_CLOSED) continue;
+      tls_xfers_closed(&r->x, e.q.slot, e.q.gen);
+      atomic_fetch_add(&r->closed[e.why < TLS_WHY_N ? e.why : 0], 1);
     }
     if (atomic_load(&r->release)) {          /* newest first */
       while (r->nheld > 0 && tls_back_room(&r->b)) {
@@ -245,7 +336,12 @@ static void commit(rig_t *r, uint32_t seq, uint32_t idle_ms) { commit_limits(r, 
 
 /* ==== both, and karidns-tls ==== */
 
-static void *proxy_thread(void *arg) { return (void *)(intptr_t)tls_proxy_run(arg); }
+static _Atomic bool g_proxy_ended;
+static void *proxy_thread(void *arg) {
+  const int rc = tls_proxy_run(arg);
+  atomic_store(&g_proxy_ended, true);
+  return (void *)(intptr_t)rc;
+}
 
 static void dgram_pair(int p[2]) {
   const int sz = 200000;
@@ -293,10 +389,21 @@ static rig_t *rig_start(int nlisten) {
   r->mem = mmap(NULL, sizeof(*r->mem), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
   r->kq = kqueue();
   if (r->bell_b < 0 || r->bell_t < 0 || r->mem == MAP_FAILED || r->kq < 0) abort();
+  tls_xfers_init(&r->x);
+  tls_xfers_link(&r->x, r->mem, 1);
+  for (int i = 0; i < (int)TLS_XFER_CHANNELS; i++) {
+    struct kevent xev[2];
+    r->xbell[i] = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    r->xkq[i] = kqueue();
+    EV_SET(&xev[0], r->xbell[i], EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    EV_SET(&xev[1], 1, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    if (kevent(r->xkq[i], xev, 2, NULL, 0, NULL) != 0) abort();
+  }
   r->lfd = listen_tcp(&r->port);
   if (fcntl(r->cert[1], F_SETFL, O_NONBLOCK) != 0) abort();
-  const tls_proxy_cfg_t c = { .cert_fd = r->cert[1], .chan_fd = r->chan[1], .bell_fd = r->bell_t, .peer_bell_fd = r->bell_b, .mem = r->mem, .shm = &r->shm, .nlisten = nlisten,
-                              .max_clients = SLOTS, .ticket_key_ms = g_ticket_ms };
+  tls_proxy_cfg_t c = { .cert_fd = r->cert[1], .chan_fd = r->chan[1], .bell_fd = r->bell_t, .peer_bell_fd = r->bell_b, .mem = r->mem, .shm = &r->shm, .nlisten = nlisten,
+                        .max_clients = SLOTS, .channels = TLS_XFER_CHANNELS, .ticket_key_ms = g_ticket_ms };
+  memcpy(c.xbell_fd, r->xbell, sizeof(c.xbell_fd));
   fflush(stdout);
   const pid_t pid = g_free_fds >= 0 ? test_fork() : 0;
   if (g_free_fds >= 0 && pid == 0) proxy_process(&c);
@@ -310,9 +417,30 @@ static rig_t *rig_start(int nlisten) {
   EV_SET(&ev[1], r->lfd, EVFILT_READ, EV_ADD, 0, 0, NULL);
   EV_SET(&ev[2], 1, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
   if (kevent(r->kq, ev, 3, NULL, 0, NULL) != 0) abort();
+  atomic_store(&g_proxy_ended, false);
   if (r->p) pthread_create(&r->proxy, NULL, proxy_thread, r->p);
   pthread_create(&r->backend, NULL, backend_thread, r);
   return r;
+}
+
+/* Everything but karidns-tls and the thread of the Backend, which have ended */
+static void rig_free(rig_t *r) {
+  tls_xfers_down(&r->x);
+  for (int i = 0; i < (int)TLS_XFER_CHANNELS; i++) {
+    if (r->xfer[i].there) pthread_join(r->xfer[i].th, NULL);
+    close(r->xbell[i]);
+    close(r->xkq[i]);
+  }
+  close(r->cert[0]);
+  close(r->cert[1]);
+  close(r->chan[0]);
+  close(r->chan[1]);
+  close(r->bell_b);
+  close(r->bell_t);
+  close(r->lfd);
+  close(r->kq);
+  munmap(r->mem, sizeof(*r->mem));
+  munmap(r, sizeof(*r));
 }
 
 /* rc: how karidns-tls is to end */
@@ -328,16 +456,7 @@ static void rig_stop(rig_t *r, int rc) {
   pthread_join(r->backend, NULL);
   CHECK(r->b.broken == TLS_OK && atomic_load(&r->shm.link_broken) == (rc == TLS_EXIT_LINK) && atomic_load(&r->shm.unanswered) == 0);
   tls_proxy_free(r->p);
-  close(r->cert[0]);
-  close(r->cert[1]);
-  close(r->chan[0]);
-  close(r->chan[1]);
-  close(r->bell_b);
-  close(r->bell_t);
-  close(r->lfd);
-  close(r->kq);
-  munmap(r->mem, sizeof(*r->mem));
-  munmap(r, sizeof(*r));
+  rig_free(r);
 }
 
 /* karidns-tls has nothing to do: it sleeps.  (Every state in which something is left on a list and nobody takes it shows here) */
@@ -767,8 +886,10 @@ static SSL *tls_dial_small(rig_t *r) {
   SSL *const s = SSL_new(g_cli);
   SSL_set_fd(s, fd);
   const unsigned size = atomic_exchange(&r->size, 0);
+  const int mode = atomic_exchange(&r->mode, ECHO);
   CHECK(SSL_connect(s) == 1 && ask(s, 1, 20) && hear(s, 12) == 1);
   atomic_store(&r->size, size);
+  atomic_store(&r->mode, mode);
   return s;
 }
 /* The answer `id` of n octets, read slowly to the last one */
@@ -1337,32 +1458,272 @@ static void test_many(void) {
   CHECK(open_fds() == before);
 }
 
-/* A Backend that breaks the rules of the link: karidns-tls ends, with the number that says so */
-static void test_broken(void) {
-  rig_t *const r = rig_ready();
-  SSL *const s = tls_dial(r, NULL, NULL, NULL);
-  CHECK(ask(s, 1, 20) && hear(s, 12) == 1);
-  atomic_store(&r->poison, true);
-  poke(r);
+/* karidns-tls has found that the Backend breaks the rules of the link: it ends, with the number that says so */
+static void rig_broken(rig_t *r) {
   void *got = NULL;
+  const bool ended = WAIT_FOR(atomic_load(&g_proxy_ended), 20000);
+  CHECK(ended);
+  if (!ended) tls_proxy_stop(r->p);
   pthread_join(r->proxy, &got);
   CHECK((int)(intptr_t)got == TLS_EXIT_LINK && v64(&r->shm.link_broken) == 0);      /* (counted by the Backend alone) */
   atomic_store(&r->stop, true);
   poke(r);
   pthread_join(r->backend, NULL);
   tls_proxy_free(r->p);
+  rig_free(r);
+}
+
+static void test_broken(void) {
+  rig_t *const r = rig_ready();
+  SSL *const s = tls_dial(r, NULL, NULL, NULL);
+  CHECK(ask(s, 1, 20) && hear(s, 12) == 1);
+  atomic_store(&r->poison, true);
+  poke(r);
+  rig_broken(r);
   CHECK(hear(s, 0) == -1);
   hangup(s);
-  close(r->cert[0]);
-  close(r->cert[1]);
-  close(r->chan[0]);
-  close(r->chan[1]);
-  close(r->bell_b);
-  close(r->bell_t);
-  close(r->lfd);
-  close(r->kq);
-  munmap(r->mem, sizeof(*r->mem));
-  munmap(r, sizeof(*r));
+}
+
+/* The messages first ... first + n - 1 of a transfer, whole and in order; answers of 12 octets may come in between: how many in *others.  How many of the transfer came */
+static unsigned hear_transfer(SSL *s, uint16_t first, unsigned n, unsigned *others) {
+  unsigned k = 0;
+  while (k < n) {
+    const int id = hear(s, 0);
+    if (id == first + (int)k) k++;
+    else if (id >= 0 && id < 1000 && others) ++*others;
+    else break;
+  }
+  return k;
+}
+
+/* So many transfers have had their end, and no channel is in use any more */
+static bool channels_free(rig_t *r, unsigned uses) {
+  bool back = WAIT_FOR(atomic_load(&r->xended[0]) + atomic_load(&r->xended[1]) == uses, 10000);
+  /* (the use that has said its last word is the one that was given back) */
+  for (int i = 0; i < (int)TLS_XFER_CHANNELS; i++) back = back && WAIT_FOR((uint32_t)(atomic_load(&r->mem->x[i].end.v) >> 40) == atomic_load(&r->mem->x[i].rel.v), 10000);
+  return back;
+}
+
+/* Zone transfers: each through its channel, from a thread that waits for room and for the end */
+static void test_transfers(void) {
+  rig_t *const r = rig_ready();
+  _Atomic unsigned *const why = r->closed;
+  unsigned others = 0;
+  /* 6 MB in 100 messages, and queries on the same connection that are answered in between (the client asks while it reads) */
+  SSL *s = tls_dial(r, NULL, NULL, NULL);
+  atomic_store(&r->xmsgs, 100);
+  atomic_store(&r->xsize, 60000);
+  atomic_store(&r->mode, XFER);
+  const int64_t t0 = us_now();
+  CHECK(ask(s, 2000, 40) && hear(s, 60000) == 2000);
+  atomic_store(&r->mode, ECHO);
+  for (int i = 0; i < 5; i++) CHECK(ask(s, (uint16_t)i, 20) && hear_transfer(s, (uint16_t)(2001 + 10 * i), 10, &others) == 10);
+  CHECK(others >= 3 && hear_transfer(s, 2051, 49, &others) == 49);      /* (not behind the transfer) */
+  /* its thread was rung each time there was room: four messages lie in the channel, so 24 waits for the net of a second otherwise */
+  printf("  a transfer of 6 MB: %lld ms\n", (long long)(us_now() - t0) / 1000);
+  CHECK(us_now() - t0 < 12000000);
+  while (others < 5 && hear(s, 12) >= 0) others++;
+  CHECK(others == 5 && channels_free(r, 1) && atomic_load(&r->xended[1]) == 1 && WAIT_FOR(atomic_load(&r->mem->x[0].rel.v) == 1, 5000));
+  CHECK(sleeps(r, "after a transfer"));
+  /* the connection stays: the next one, of one message */
+  atomic_store(&r->xmsgs, 1);
+  atomic_store(&r->xsize, 12);
+  atomic_store(&r->mode, XFER);
+  CHECK(ask(s, 3000, 40) && hear(s, 12) == 3000 && channels_free(r, 2) && atomic_load(&r->xended[1]) == 2);
+  hangup(s);
+
+  /* a client that does not read: its thread waits and karidns-tls sleeps, and the others are served; then it reads, and gets all of it */
+  s = tls_dial_small(r);
+  atomic_store(&r->xmsgs, 40);
+  atomic_store(&r->xsize, 65535);
+  atomic_store(&r->mode, XFER);
+  CHECK(ask(s, 4000, 40) && answered(s, 5000));
+  atomic_store(&r->mode, ECHO);
+  SSL *const t = tls_dial(r, NULL, NULL, NULL);
+  CHECK(ask(t, 7, 20) && hear(t, 12) == 7 && sleeps(r, "a transfer that is not read") && atomic_load(&r->xended[0]) + atomic_load(&r->xended[1]) == 2);
+  atomic_fetch_add(&g_tls_test_later_ms, 40000);      /* (its thread has the limits, and nobody else: not the 30 s of a client that takes nothing, and not the idle time) */
+  CHECK(!WAIT_FOR(atomic_load(&why[TLS_WHY_STALLED]) + atomic_load(&why[TLS_WHY_IDLE]) > 1, 1300) && atomic_load(&why[TLS_WHY_STALLED]) == 0);
+  CHECK(hear_transfer(s, 4000, 40, NULL) == 40 && channels_free(r, 3) && atomic_load(&r->xended[1]) == 3);
+  hangup(t);
+
+  /* one that was cut: the client sees the end of the connection, without a close_notify (RFC 5936 2.3), and never a message in part as a whole one */
+  atomic_store(&r->xcut, true);
+  atomic_store(&r->xmsgs, 3);
+  atomic_store(&r->mode, XFER);
+  CHECK(ask(s, 5000, 40) && hear_transfer(s, 5000, 4, NULL) <= 3 && !(SSL_get_shutdown(s) & SSL_RECEIVED_SHUTDOWN) && WAIT_FOR(atomic_load(&why[TLS_WHY_CUT]) == 1, 5000));
+  CHECK(channels_free(r, 4) && atomic_load(&r->xended[0]) == 1);
+  hangup(s);
+  atomic_store(&r->xcut, false);
+
+  /* the client goes away in the middle: the thread hears it, and the channel comes back */
+  s = tls_dial(r, NULL, NULL, NULL);
+  atomic_store(&r->xmsgs, 1000);
+  CHECK(ask(s, 6000, 40) && ask(s, 7000, 40) && hear(s, 65535) >= 6000);
+  hangup(s);
+  CHECK(channels_free(r, 6) && atomic_load(&r->xended[0]) == 3 && sleeps(r, "transfers whose client has gone"));
+
+  /* a message that is none while a transfer runs (CLOSE): the transfer is cut; the answers that were on their way arrive, to the last octet, and then the end without a close_notify and no reset */
+  s = tls_dial_small(r);
+  atomic_store(&r->mode, ECHO);
+  atomic_store(&r->size, 60000);
+  for (int i = 0; i < 3; i++) CHECK(ask(s, (uint16_t)(100 + i), 40));
+  CHECK(WAIT_FOR(atomic_load(&r->queries) >= 3, 5000) && answered(s, 5000));
+  usleep(100000);
+  atomic_store(&r->mode, XFER);
+  CHECK(ask(s, 8000, 40) && WAIT_FOR(atomic_load(&r->mem->x[0].tail.v) > 0, 5000));
+  usleep(100000);
+  CHECK(ask(s, 0, 5));
+  CHECK(hear_slowly(s, 100, 60000) && hear_slowly(s, 101, 60000) && hear_slowly(s, 102, 60000));
+  while (hear(s, 0) >= 8000) {
+  }
+  char x;
+  CHECK(!(SSL_get_shutdown(s) & SSL_RECEIVED_SHUTDOWN) && recv(SSL_get_fd(s), &x, 1, 0) == 0);
+  hangup(s);
+  CHECK(WAIT_FOR(atomic_load(&why[TLS_WHY_ASKED]) == 1, 5000));
+  CHECK(channels_free(r, 7) && atomic_load(&r->xended[0]) == 4);
+  atomic_store(&r->size, 0);
+
+  /* as many as there are channels, on several connections */
+  atomic_store(&r->xmsgs, 30);
+  atomic_store(&r->xsize, 30000);
+  SSL *c[8];
+  for (int i = 0; i < 8; i++) {
+    c[i] = tls_dial(r, NULL, NULL, NULL);
+    for (int k = 0; k < 4; k++) CHECK(ask(c[i], (uint16_t)(10000 + 100 * (4 * i + k)), 40));
+  }
+  for (int i = 0; i < 8; i++) {
+    unsigned at[4] = { 0 }, n = 0, wrong = 0;
+    for (; n < 120; n++) {
+      const int id = hear(c[i], 30000), k = (id - 10000) / 100 - 4 * i;
+      if (id < 10000 || k < 0 || k > 3 || (unsigned)(id % 100) != at[k]++) wrong++;
+      if (id < 0) break;
+    }
+    CHECK(n == 120 && wrong == 0);
+  }
+  CHECK(channels_free(r, 7 + 32) && atomic_load(&r->xended[1]) == 3 + 32 && sleeps(r, "after 32 transfers"));
+  for (int i = 0; i < 8; i++) hangup(c[i]);
+  /* the end of karidns-tls while one runs: a close_notify for the others, and none for the client that has a part of a zone */
+  s = tls_dial_small(r);
+  SSL *const quiet = tls_dial(r, NULL, NULL, NULL), *const waits = tls_dial(r, NULL, NULL, NULL);
+  atomic_store(&r->xmsgs, 40);
+  CHECK(ask(s, 9000, 40) && answered(s, 5000));
+  const unsigned q0 = atomic_load(&r->queries);
+  atomic_store(&r->raw, R_EMPTY);          /* (one whose thread has nothing yet) */
+  atomic_store(&r->mode, RAW);
+  CHECK(ask(waits, 9100, 40) && WAIT_FOR(atomic_load(&r->queries) == q0 + 1, 5000) && sleeps(r, "two transfers that wait"));
+  rig_stop(r, 0);
+  CHECK(hear_transfer(s, 9000, 40, NULL) < 40 && !(SSL_get_shutdown(s) & SSL_RECEIVED_SHUTDOWN) && clean_end(quiet) && hear(waits, 0) == -1 && !(SSL_get_shutdown(waits) & SSL_RECEIVED_SHUTDOWN));
+  hangup(s);
+  hangup(waits);
+  hangup(quiet);
+  atomic_store(&g_tls_test_later_ms, 0);
+}
+
+/* What a transfer has written is an answer like any other: its thread has ended, and nobody but the time limits of the connection waits for the client.  All of the zone is in the kernel here */
+static void test_transfer_end(void) {
+  rig_t *const r = rig_ready();
+  _Atomic unsigned *const why = r->closed, *const cut = &r->xended[0], *const whole = &r->xended[1];
+  const size_t all = 5 * 12002;
+  atomic_store(&r->xmsgs, 5);
+  atomic_store(&r->xsize, 12000);
+  unsigned n = 0;
+  /* a client that stands still for 50 s, or for 25 s when it has said that it will ask no more (there is no idle time before the 30 s then): everything arrives, and the end is in order.  One that is slow:
+   * test_tail() */
+  for (unsigned k = 0; k < 2; k++) {
+    SSL *const s = tls_dial_small(r);
+    const unsigned from = port_of(s);
+    atomic_store(&r->mode, XFER);
+    CHECK(ask(s, 1000, 40) && (k == 0 || SSL_shutdown(s) == 0) && WAIT_FOR(stuck(r, from), 10000));
+    n++;
+    CHECK(channels_free(r, n) && atomic_load(whole) == n && WAIT_FOR(atomic_load(&r->mem->x[0].rel.v) == n, 5000));      /* (it has read nothing) */
+    CHECK(sleeps(r, "the end of a transfer that is not read"));
+    uint8_t some[4000];
+    atomic_fetch_add(&g_tls_test_later_ms, k ? 25000 : 50000);
+    usleep(1300000);                       /* (a look at the deadlines) */
+    for (size_t i = 0; i < all; i += sizeof(some)) {
+      CHECK(read_all(s, some, all - i < sizeof(some) ? all - i : sizeof(some)));
+    }
+    if (k) CHECK(ends_well(s));
+    hangup(s);
+  }
+  CHECK(atomic_load(&why[TLS_WHY_STALLED]) == 0 && atomic_load(cut) == 0);
+  /* the Backend wants the end (a message that is none) while the last octets are on their way: no client makes that longer, also not one that goes on taking a little */
+  SSL *s = tls_dial_small(r);
+  unsigned from = port_of(s);
+  atomic_store(&r->mode, XFER);
+  CHECK(ask(s, 1000, 40) && WAIT_FOR(stuck(r, from), 10000) && ask(s, 0, 5));
+  const int64_t close_at = us_now();
+  int turns = 0;
+  for (char b[100]; turns < 1500 && in_kernel(r, from); turns++) {
+    (void)recv(SSL_get_fd(s), b, sizeof(b), MSG_DONTWAIT);
+    usleep(10000);
+  }
+  CHECK(!in_kernel(r, from) && us_now() - close_at < 15000000 && channels_free(r, ++n) && WAIT_FOR(atomic_load(&why[TLS_WHY_ASKED]) == 1, 5000));
+  hangup(s);
+  /* 4,000 small ones on one connection, 16 open at a time, with a client that is slow to look: no more channels are in use than he has transfers open (backend_xfer() ends the test without one) */
+  s = tls_dial(r, NULL, NULL, NULL);
+  atomic_store(&r->xmsgs, 1);
+  atomic_store(&r->xsize, 280);
+  atomic_store(&r->mode, XFER);
+  const int64_t t0 = us_now();
+  unsigned asked = 0, got = 0;
+  for (; asked < 16; asked++) CHECK(ask(s, (uint16_t)(1000 + asked), 40));
+  while (got < 4000) {
+    if (got % 16 == 0) usleep(300);
+    if (hear(s, 280) < 1000) break;
+    got++;
+    if (asked < 4000 && !ask(s, (uint16_t)(1000 + asked++), 40)) break;
+  }
+  printf("  4000 small transfers: %lld ms\n", (long long)(us_now() - t0) / 1000);
+  CHECK(got == 4000 && channels_free(r, n + 4000) && us_now() - t0 < 60000000);
+  hangup(s);
+  /* karidns-tls ends while the last octets are on their way: they are waited for, as those of an answer are, and the client sees an end in order */
+  SSL *const last = tls_dial_small(r);
+  from = port_of(last);
+  atomic_store(&r->xmsgs, 5);
+  atomic_store(&r->xsize, 12000);
+  atomic_store(&r->mode, XFER);
+  CHECK(ask(last, 1000, 40) && WAIT_FOR(stuck(r, from), 10000));
+  tls_proxy_stop(r->p);
+  CHECK(hear_transfer(last, 1000, 5, NULL) == 5 && ends_well(last));
+  hangup(last);
+  rig_stop(r, 0);
+  atomic_store(&g_tls_test_later_ms, 0);
+}
+
+/* A Backend that has been taken over names a channel.  What it puts there costs karidns-tls no time: it is taken, breaks the link, or is nothing to do (a state that is called work and that nobody
+ * takes would keep it awake for ever).  No transfer of a channel lasts longer than its connection */
+static void test_hostile_channel(void) {
+  static const char *const name[] = { "a channel with nothing in it", "messages for a client that does not read", "an end mark that says that the transfer runs", "the end mark of another use",
+                                      "a position that cannot be", "octets that are no frame", "the same channel twice", "an end mark with another position", "an end mark of no kind", "a frame of another use" };
+  _Static_assert(sizeof(name) / sizeof(name[0]) == R_N, "a name for each");
+  for (int how = 0; how < R_N; how++) {
+    rig_t *const r = rig_ready();
+    SSL *const s = tls_dial_small(r);
+    if (how == R_TWICE) {
+      atomic_store(&r->mode, HOLD);
+      CHECK(ask(s, 50, 40) && WAIT_FOR(atomic_load(&r->waiting) == 1, 5000));
+    }
+    atomic_store(&r->raw, how);
+    atomic_store(&r->mode, RAW);
+    CHECK(ask(s, 51, 40));
+    if (how >= R_POSITION) {
+      rig_broken(r);
+      CHECK(hear(s, 0) == -1);
+      hangup(s);
+      continue;
+    }
+    CHECK(WAIT_FOR(atomic_load(&r->queries) == 2, 5000) && sleeps(r, name[how]));
+    atomic_store(&r->mode, ECHO);
+    SSL *const t = tls_dial(r, NULL, NULL, NULL);
+    CHECK(ask(t, 52, 20) && hear(t, 12) == 52 && atomic_load(&r->mem->x[5].rel.v) == 0);
+    /* (reset: after a FIN alone the client may still read, and nothing here would find out that it does not) */
+    CHECK(setsockopt(SSL_get_fd(s), SOL_SOCKET, SO_LINGER, &(struct linger){ 1, 0 }, sizeof(struct linger)) == 0);
+    hangup(s);
+    CHECK(WAIT_FOR(atomic_load(&r->mem->x[5].rel.v) == 77, 5000) && sleeps(r, name[how]));
+    hangup(t);
+    rig_stop(r, 0);
+  }
 }
 
 /* Whatever a client leaves behind, karidns-tls sleeps when there is nothing to do */
@@ -1506,6 +1867,165 @@ static void test_reload_between(void) {
     BIO_free(kb);
     SSL_CTX_free(mine);
   }
+  ERR_clear_error();
+  rig_stop(r, 0);
+}
+
+static BIO *text_bio(const char *s) { return BIO_new_mem_buf(s, -1); }
+
+/* A client with the certificate of p.  version: at most this one, 0: any */
+static SSL_CTX *client_with(const pem_pair_t *p, int version) {
+  SSL_CTX *const c = SSL_CTX_new(TLS_client_method());
+  BIO *const cb = text_bio(p->crt), *const kb = text_bio(p->key);
+  X509 *const x = PEM_read_bio_X509(cb, NULL, NULL, NULL);
+  EVP_PKEY *const k = PEM_read_bio_PrivateKey(kb, NULL, NULL, NULL);
+  if (version) SSL_CTX_set_max_proto_version(c, version);
+  CHECK(SSL_CTX_use_certificate(c, x) == 1 && SSL_CTX_use_PrivateKey(c, k) == 1);
+  X509_free(x);
+  EVP_PKEY_free(k);
+  BIO_free(cb);
+  BIO_free(kb);
+  return c;
+}
+
+/* A client that is let in: it is served, and what the Backend hears of its certificate */
+static bool served(rig_t *r, SSL *s, uint16_t id, uint32_t flags, uint32_t set) { return ask(s, id, 20) && hear(s, 12) == id && atomic_load(&r->flags) == flags && atomic_load(&r->set) == set; }
+/* ... or not.  (TLS 1.3: the client's own handshake ends before it hears that) */
+static bool turned_away(SSL *s) {
+  const bool no = !s || (ask(s, 1, 20), hear(s, 12) == -1);
+  hangup(s);
+  ERR_clear_error();
+  return no;
+}
+
+/* The ca-file of a listener changes: who was let in by the old rule has to come again, whatever it was, and gets what the Backend has of it.  Listener 1 is another one, which is not touched */
+static void test_ca_change(void) {
+  rig_t *const r = rig_start(2);
+  SSL_CTX *const leaf = client_with(&g_leaf, 0), *const b = client_with(&g_b, 0);
+  send_ctx(r, ctx_msg(3, 1), g_a.crt, g_a.key, NULL);
+  commit(r, 1, 0);
+  atomic_store(&r->listener, 1);
+  SSL *const other = tls_dial(r, NULL, NULL, NULL);
+  CHECK(served(r, other, 1, 0, 1));
+  atomic_store(&r->listener, 0);
+  /* one that does nothing; one with 18 queries, of which the Backend takes 16; one that gets a zone; one in its handshake */
+  SSL *const idle = tls_dial(r, leaf, NULL, NULL), *const busy = tls_dial(r, leaf, NULL, NULL), *const zone = tls_dial_small(r), *const shaking = SSL_new(leaf);
+  CHECK(served(r, idle, 2, 0, 1));         /* (a certificate that nobody asked for says nothing) */
+  atomic_store(&r->mode, XFER);
+  atomic_store(&r->xmsgs, 100);
+  atomic_store(&r->xsize, 60000);
+  CHECK(ask(zone, 4000, 40) && answered(zone, 5000));
+  atomic_store(&r->mode, HOLD);
+  for (int i = 0; i < 18; i++) CHECK(ask(busy, (uint16_t)(100 + i), 20));
+  CHECK(WAIT_FOR(atomic_load(&r->waiting) == TLS_OPEN_MAX, 5000));
+  SSL_set_fd(shaking, dial(r));
+  fcntl(SSL_get_fd(shaking), F_SETFL, O_NONBLOCK);
+  CHECK(SSL_connect(shaking) != 1 && poll(&(struct pollfd){ SSL_get_fd(shaking), POLLIN, 0 }, 1, 10000) == 1);
+  const unsigned before = atomic_load(&r->queries);
+  send_ctx(r, ctx_msg(1, 2), g_a.crt, g_a.key, g_ca.crt);
+  commit(r, 2, 0);
+  CHECK(clean_end(idle));
+  fcntl(SSL_get_fd(shaking), F_SETFL, 0);
+  CHECK(SSL_connect(shaking) == 1 && clean_end(shaking));
+  atomic_store(&r->release, true);
+  poke(r);
+  int got = 0;
+  for (int id; (id = hear(busy, 12)) >= 0; got++) CHECK(id >= 100 && id < 116);
+  CHECK(got == 16 && (SSL_get_shutdown(busy) & SSL_RECEIVED_SHUTDOWN));
+  unsigned others = 0;
+  CHECK(hear_transfer(zone, 4000, 100, &others) == 100 && others == 0 && clean_end(zone) && WAIT_FOR(atomic_load(&r->xended[1]) == 1, 5000));
+  CHECK(atomic_load(&r->queries) == before);      /* (the last two of busy, and nothing of shaking) */
+  hangup(idle);
+  hangup(busy);
+  hangup(zone);
+  hangup(shaking);
+  atomic_store(&r->mode, ECHO);
+  /* the same ca-file with another certificate of the server, and a set that is refused: nobody has to go */
+  CHECK(turned_away(tls_dial(r, NULL, NULL, NULL)));
+  SSL *s = tls_dial(r, leaf, NULL, NULL);
+  CHECK(served(r, s, 3, TLS_READY_CLIENT_CERT, 2));
+  send_ctx(r, ctx_msg(1, 3), g_b.crt, g_b.key, g_ca.crt);
+  commit(r, 3, 0);
+  send_ctx(r, ctx_msg(1, 4), g_b.crt, g_b.key, "x");
+  commit(r, 4, 0);
+  CHECK(atomic_load(&r->shm.set_refused) == 1 && served(r, s, 4, TLS_READY_CLIENT_CERT, 2));
+  /* the same text in a file of another name: for the Backend that is another ca-file, and it would refuse this client every transfer until he comes again (tls_ca_since()) */
+  tls_ctx_msg_t named = ctx_msg(1, 4);
+  named.ca_path = 77;
+  send_ctx(r, named, g_b.crt, g_b.key, g_ca.crt);
+  commit(r, 40, 0);
+  CHECK(clean_end(s));
+  hangup(s);
+  s = tls_dial(r, leaf, NULL, NULL);
+  CHECK(served(r, s, 4, TLS_READY_CLIENT_CERT, 4));
+  send_ctx(r, named, g_b.crt, g_b.key, g_ca.crt);
+  commit(r, 41, 0);
+  CHECK(served(r, s, 4, TLS_READY_CLIENT_CERT, 4));
+  SSL *t = tls_dial(r, leaf, NULL, NULL);
+  CHECK(served(r, t, 5, TLS_READY_CLIENT_CERT, 4));
+  /* another one: its clients are others */
+  send_ctx(r, ctx_msg(1, 5), g_a.crt, g_a.key, g_b.crt);
+  commit(r, 5, 0);
+  CHECK(clean_end(s) && clean_end(t) && turned_away(tls_dial(r, leaf, NULL, NULL)));
+  hangup(s);
+  hangup(t);
+  s = tls_dial(r, b, NULL, NULL);
+  CHECK(served(r, s, 6, TLS_READY_CLIENT_CERT, 5));
+  /* none any more */
+  send_ctx(r, ctx_msg(1, 6), g_a.crt, g_a.key, NULL);
+  commit(r, 6, 0);
+  CHECK(clean_end(s));
+  hangup(s);
+  s = tls_dial(r, b, NULL, NULL);
+  CHECK(served(r, s, 7, 0, 6));
+  hangup(s);
+  CHECK(served(r, other, 8, 0, 1) && sleeps(r, "after the changes"));
+  hangup(other);
+  SSL_CTX_free(leaf);
+  SSL_CTX_free(b);
+  rig_stop(r, 0);
+}
+
+/* A listener with a ca-file gives no tickets, although the setting says yes: a client whose certificate has expired is not let in by its old session */
+static void test_expired(void) {
+  rig_t *const r = rig_ready();
+  send_ctx(r, ctx_msg(1, 2), g_a.crt, g_a.key, g_ca.crt);
+  commit(r, 2, 0);
+  BIO *const cb = text_bio(g_ca.crt), *const kb = text_bio(g_ca.key);
+  X509 *const ca = PEM_read_bio_X509(cb, NULL, NULL, NULL);
+  EVP_PKEY *const cak = PEM_read_bio_PrivateKey(kb, NULL, NULL, NULL), *const k = EVP_EC_gen("P-256");
+  for (int v = 0; v < 2; v++) {
+    SSL_CTX *mine = NULL;
+    SSL *s = NULL;
+    time_t end = 0;
+    for (long life = 3; !s && life < 100; life *= 3) {      /* (a slow host: not in time for the first handshake) */
+      pem_pair_t p;
+      SSL_CTX_free(mine);
+      end = time(NULL) + life;
+      X509 *const x = make_cert(k, "short.example.test", ca, cak, -60, life);
+      to_pem(&p, x, k);
+      X509_free(x);
+      mine = client_with(&p, v ? TLS1_2_VERSION : 0);
+      s = tls_dial(r, mine, NULL, NULL);
+      if (s && served(r, s, 1, TLS_READY_CLIENT_CERT, 2)) break;
+      hangup(s);
+      s = NULL;
+    }
+    CHECK(s != NULL);
+    SSL_SESSION *const old = SSL_get1_session(s);
+    CHECK(!SSL_SESSION_has_ticket(old));
+    CHECK(WAIT_FOR(time(NULL) > end + 1, 40000));
+    CHECK(turned_away(tls_dial(r, mine, NULL, old)) && turned_away(tls_dial(r, mine, NULL, NULL)));
+    CHECK(served(r, s, 2, TLS_READY_CLIENT_CERT, 2));      /* (looked at when the connection is made, not later: docs/karidns.md) */
+    SSL_SESSION_free(old);
+    hangup(s);
+    SSL_CTX_free(mine);
+  }
+  X509_free(ca);
+  EVP_PKEY_free(cak);
+  EVP_PKEY_free(k);
+  BIO_free(cb);
+  BIO_free(kb);
   ERR_clear_error();
   rig_stop(r, 0);
 }
@@ -1975,40 +2495,41 @@ static void test_main_parts(void) {
   tls_proxy_cfg_t c;
   char num[12];
   snprintf(num, sizeof(num), "%u", TLS_LAYOUT);
-  char *const ok[] = { "karidns-tls", "--link", num, "--role", "server", "--listeners", "2", "--max-clients", "50", "--manager-pid", "77", NULL };
+  char *const ok[] = { "karidns-tls", "--link", num, "--role", "server", "--listeners", "2", "--max-clients", "50", "--manager-pid", "77", "--channels", "5", NULL };
   memset(&c, 0, sizeof(c));
-  CHECK(tls_parse_args(11, (char **)(uintptr_t)ok, &c) == 0 && c.manager == 77 && c.nlisten == 2 && c.max_clients == 50);
+  CHECK(tls_parse_args(13, (char **)(uintptr_t)ok, &c) == 0 && c.manager == 77 && c.nlisten == 2 && c.max_clients == 50 && c.channels == 5);
   static const struct { int at; const char *v; int rc; } bad[] = {
     { 1, "--role", TLS_EXIT_USAGE }, { 2, "x", TLS_EXIT_USAGE }, { 2, "0", TLS_EXIT_LAYOUT }, { 2, "2", TLS_EXIT_LAYOUT }, { 4, "client", TLS_EXIT_USAGE }, { 6, "0", TLS_EXIT_USAGE },
-    { 6, "33", TLS_EXIT_USAGE }, { 8, "-1", TLS_EXIT_USAGE }, { 8, "", TLS_EXIT_USAGE }, { 8, "9x", TLS_EXIT_USAGE }, { 7, "--other", TLS_EXIT_USAGE }, { 10, "0", TLS_EXIT_USAGE },
+    { 6, "33", TLS_EXIT_USAGE }, { 8, "-1", TLS_EXIT_USAGE }, { 8, "", TLS_EXIT_USAGE }, { 8, "9x", TLS_EXIT_USAGE }, { 7, "--other", TLS_EXIT_USAGE }, { 10, "0", TLS_EXIT_USAGE }, { 12, "33", TLS_EXIT_USAGE }, { 12, "-1", TLS_EXIT_USAGE }, { 12, "0", 0 },
   };
   for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
-    char *v[12];
+    char *v[14];
     memcpy(v, ok, sizeof(ok));
     v[bad[i].at] = (char *)(uintptr_t)bad[i].v;
     memset(&c, 0, sizeof(c));
-    CHECK(tls_parse_args(11, v, &c) == bad[i].rc);
+    CHECK(tls_parse_args(13, v, &c) == bad[i].rc);
   }
   /* an argument that nobody knows, and one without its value, behind all that is needed */
-  char *more[14];
+  char *more[16];
   memcpy(more, ok, sizeof(ok));
-  more[11] = (char *)(uintptr_t)"--other";
-  more[12] = (char *)(uintptr_t)"1";
-  more[13] = NULL;
-  CHECK(tls_parse_args(13, more, &c) == TLS_EXIT_USAGE);
-  more[11] = (char *)(uintptr_t)"--listeners";
-  CHECK(tls_parse_args(12, more, &c) == TLS_EXIT_USAGE && tls_parse_args(13, more, &c) == 0 && c.nlisten == 1);
+  more[13] = (char *)(uintptr_t)"--other";
+  more[14] = (char *)(uintptr_t)"1";
+  more[15] = NULL;
+  CHECK(tls_parse_args(15, more, &c) == TLS_EXIT_USAGE);
+  more[13] = (char *)(uintptr_t)"--listeners";
+  CHECK(tls_parse_args(14, more, &c) == TLS_EXIT_USAGE && tls_parse_args(15, more, &c) == 0 && c.nlisten == 1);
   /* --role check needs nothing but the manager */
-  char *const chk[] = { "karidns-tls", "--link", num, "--role", "check", "--manager-pid", "77", "--listeners", "1", NULL };
+  char *const chk[] = { "karidns-tls", "--link", num, "--role", "check", "--manager-pid", "77", "--channels", "1", NULL };
   memset(&c, 0, sizeof(c));
   CHECK(tls_parse_args(7, (char **)(uintptr_t)chk, &c) == 0 && c.max_clients == 0 && c.manager == 77 && tls_parse_args(9, (char **)(uintptr_t)chk, &c) == TLS_EXIT_USAGE);
   /* another layout is said before anything else is looked at: a newer server may have arguments that this program does not know */
   char *const newer[] = { "karidns-tls", "--link", "4000000", "--something", "new", "--role", NULL };
   CHECK(tls_parse_args(6, (char **)(uintptr_t)newer, &c) == TLS_EXIT_LAYOUT);
-  for (int n = 1; n < 11; n++) {
+  for (int n = 1; n < 13; n++) {
     memset(&c, 0, sizeof(c));
     CHECK(tls_parse_args(n, (char **)(uintptr_t)ok, &c) == TLS_EXIT_USAGE);
   }
+  CHECK(tls_parse_args(11, (char **)(uintptr_t)ok, &c) == TLS_EXIT_USAGE);      /* (without --channels) */
   CHECK(tls_arg_num("7", 1, 7) == 7 && tls_arg_num("8", 1, 7) == -1 && tls_arg_num("0", 1, 7) == -1 && tls_arg_num("99999999999999999999", 1, 7) == -1);
   CHECK(tls_warm_up());
 
@@ -2060,7 +2581,8 @@ int main(void) {
   static const struct { const char *name; void (*f)(void); } part[] = {
     { "queries and ends", test_basic }, { "octets one at a time, many messages at once", test_pieces }, { "clients that do not read", test_slow }, { "the end while queries are open", test_ends }, { "what is left of a connection", test_leave }, { "a slow client and the end of its answer", test_tail },
     { "garbage", test_garbage }, { "records without an end", test_no_end }, { "certificates", test_certificates }, { "curves and tickets", test_handshakes }, { "many clients", test_many }, { "a Backend that breaks the link", test_broken },
-    { "sleep", test_sleeps }, { "no descriptor left", test_full_table }, { "reloads in between", test_reload_between }, { "time limits", test_time },
+    { "zone transfers", test_transfers }, { "the end of a zone transfer", test_transfer_end }, { "a Backend that misuses a transfer channel", test_hostile_channel },
+    { "sleep", test_sleeps }, { "no descriptor left", test_full_table }, { "reloads in between", test_reload_between }, { "another ca-file", test_ca_change }, { "a client's certificate that expires", test_expired }, { "time limits", test_time },
     { "the share of the handshakes: the arithmetic", test_share_count }, { "... and who is next", test_share_sources }, { "... and with clients", test_share },
     { "clients that give up", test_give_up }, { "... and a crowd of them", test_crowd },
     { "the check before the first start", test_check },

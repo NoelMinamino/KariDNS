@@ -935,6 +935,7 @@ static void prom_tls(const ipc_ctr_t *c, int n) {
         { "late_answers", "karidns_tls_late_answers_total", "counter", "Answers dropped because their DNS-over-TLS connection was gone." },
         { "link_broken", "karidns_tls_link_broken_total", "counter", "Links to karidns-tls that were given up because it broke a rule or stood still." },
         { "channel_full", "karidns_tls_channel_full_total", "counter", "DNS-over-TLS connections closed because karidns-tls did not take them in time." },
+        { "transfers", "karidns_tls_transfers", "gauge", "Zone transfers to secondaries that run over TLS now (32 at most)." },
         { "updates_refused", "karidns_tls_updates_refused_total", "counter", "Dynamic updates over TLS answered with SERVFAIL because too many waited." },
     };
     for (size_t f = 0; f < sizeof(fam) / sizeof(fam[0]); f++) {
@@ -966,6 +967,8 @@ static void json_plugins(const plugin_row_t *pl, int npl) {
     }
     printf("]");
 }
+
+static const char *const k_xfr_out_result[3] = { "done", "rejected", "aborted" };      /* karidns_stats_total_t.transfers_out */
 
 static void prom_server(const karidns_status_t *st, const karidns_stats_total_t *t, const ipc_ctr_t *ipc, int nipc, const ipc_ctr_t *tls, int ntls, const plugin_row_t *pl, int npl) {
     const unsigned long long dot = tls_queries(tls, ntls, t);
@@ -1073,6 +1076,9 @@ static void prom_server(const karidns_status_t *st, const karidns_stats_total_t 
     printf("karidns_transfers_in_total{type=\"ixfr\"} %llu\n", ULL(t->ixfr_success));
     prom_family("karidns_transfer_failures_total", "counter", "Refreshes of secondary zones that failed at every primary asked.");
     printf("karidns_transfer_failures_total %llu\n", ULL(t->xfer_failed));
+    prom_family("karidns_transfers_out_total", "counter", "Requests for a zone transfer, by transport and by what became of them (rejected: an error answer; aborted: cut short).");
+    for (int p = 0; p < (ntls > 0 ? 2 : 1); p++)
+        for (int r = 0; r < 3; r++) printf("karidns_transfers_out_total{proto=\"%s\",result=\"%s\"} %llu\n", p ? "tls" : "tcp", k_xfr_out_result[r], ULL(t->transfers_out[p][r]));
     prom_family("karidns_wirecache_total", "counter", "Response cache lookups.");
     printf("karidns_wirecache_total{result=\"hit\"} %llu\n", ULL(t->wirecache_hits));
     printf("karidns_wirecache_total{result=\"miss\"} %llu\n", ULL(t->wirecache_misses));
@@ -1144,6 +1150,13 @@ static void json_server(const karidns_status_t *st, const karidns_stats_total_t 
     json_plugins(pl, npl);
     printf(",\"notify\":{\"sent\":%llu,\"acknowledged\":%llu}", ULL(t->notify_sent), ULL(t->notify_ack));
     printf(",\"transfers_in\":{\"axfr\":%llu,\"ixfr\":%llu,\"failures\":%llu}", ULL(t->axfr_success), ULL(t->ixfr_success), ULL(t->xfer_failed));
+    printf(",\"transfers_out\":{");
+    for (int p = 0; p < (ntls > 0 ? 2 : 1); p++) {
+        printf("%s\"%s\":{", p ? "," : "", p ? "tls" : "tcp");
+        for (int r = 0; r < 3; r++) printf("%s\"%s\":%llu", r ? "," : "", k_xfr_out_result[r], ULL(t->transfers_out[p][r]));
+        printf("}");
+    }
+    printf("}");
     printf(",\"wirecache\":{\"hit\":%llu,\"miss\":%llu},\"reload_failures\":%llu,\"alerts_active\":%llu,\"alerts_zones\":%llu,"
            "\"alerts_check_us\":%llu,\"alerts_build_us\":%llu}",
            ULL(t->wirecache_hits), ULL(t->wirecache_misses), ULL(t->reload_failures), ULL(t->alerts_active), ULL(t->alerts_zones),
