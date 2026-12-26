@@ -23,7 +23,7 @@ trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 FAILED=0
 CHECKS=0
 fail() { printf 'FAIL: %s\n' "$*"; FAILED=$((FAILED + 1)); }
-P1=$(kari_port 1); P2=$(kari_port 2); BP=$(kari_port 3); NOBODY=$(kari_port 4)
+P1=$(kari_port 1); P2=$(kari_port 2); BP=$(kari_port_outside 3); NOBODY=$(kari_port 4)
 perl tests/mock_dns_log.pl "$P1" "$P2" "$BP" >> "$W/log" 2>&1 & PIDS="$!"
 kari_wait_log "$W/log" '^ready' 10 || { cat "$W/log"; echo "FAIL: mock_dns_log.pl did not start"; exit 1; }
 V6=""; grep -q '^ready 6' "$W/log" && V6=1 || echo "SKIP: no ::1: the lists of two servers are not asked"

@@ -540,6 +540,7 @@ kari_make() {
         for _km_a in "$@"; do _km_args="$_km_args '$_km_a'"; done
         su -m "$_km_user" -c "${_km_lock:+$_km_lock '$_km_dir/.kari-make.lock'} make $_km_args"
     else
+        ( : >> "$_km_dir/.kari-make.lock" ) 2>/dev/null || _km_lock=""          # (a tree that this user cannot write to: what is up to date there is still found so)
         ${_km_lock:+$_km_lock "$_km_dir/.kari-make.lock"} make "$@"
     fi
 }
