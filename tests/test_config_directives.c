@@ -5443,6 +5443,41 @@ static void test_bind_option_values_update_policy(void) {
             free_server_config_fields(&cfg);
         }
     }
+    /* A zone shared with in-view: a request through that view is signed with the keys of that view, also with one that has the name of a key of the owner's view.  v1: its keys, what is in its zone, what else is in
+     * it; v2: its keys, what its in-view zone and it have besides */
+#define SAMPLE_K(n) "key \"" n "\" { algorithm hmac-sha256; secret \"" KARIDNS_SAMPLE_SECRET_PLACEHOLDER "\"; }; "
+#define GOOD_K(n) "key \"" n "\" { algorithm hmac-sha256; secret \"" SECRET_OK "\"; }; "
+    static const struct { const char *keys1, *zone1, *more1, *keys2, *zone2, *more2, *want; } shared[] = {
+      { "", "update-policy { grant * zonesub A; };", "", SAMPLE_K("p"), "", "", "zone 'z.test.' in view 'v2' update-policy: key 'p'" },
+      { GOOD_K("k"), "update-policy { grant k zonesub A; };", "", SAMPLE_K("k"), "", "", "zone 'z.test.' in view 'v2' update-policy: key 'k'" },
+      { GOOD_K("k"), "allow-update { key k; };", "", SAMPLE_K("k"), "", "", "zone 'z.test.' in view 'v2' allow-update: key 'k'" },
+      { GOOD_K("k"), "allow-transfer { 192.0.2.1; key k; };", "", SAMPLE_K("K."), "", "", "zone 'z.test.' in view 'v2' allow-transfer: key 'K.'" },
+      { GOOD_K("k"), "allow-notify { key k; };", "", SAMPLE_K("k"), "", "", "in view 'v2' allow-notify" },
+      { GOOD_K("k"), "allow-query { key k; };", "", SAMPLE_K("k"), "", "", "in view 'v2' allow-query" },
+      { GOOD_K("k"), "tsig-key \"k\";", "", SAMPLE_K("k"), "", "", "in view 'v2' tsig-key" },
+      { GOOD_K("k"), "", "allow-update { key k; }; ", SAMPLE_K("k"), "", "", "in view 'v2' allow-update" },      /* (the owner's view: its lists hold, unless in-view-settings says view) */
+      /* all of them with a good key, or with one that these rights are not for */
+      { "", "update-policy { grant * zonesub A; };", "", GOOD_K("p"), "", "", NULL },
+      { GOOD_K("k"), "update-policy { grant k zonesub A; }; tsig-key \"k\"; allow-transfer { key k; };", "", GOOD_K("k"), "", "", NULL },
+      { GOOD_K("k"), "update-policy { grant k zonesub A; }; tsig-key \"k\"; allow-transfer { key k; };", "", SAMPLE_K("other"), "", "", NULL },
+      { "", "update-policy { grant * self * A; };", "", SAMPLE_K("p"), "", "", NULL },
+      { "", "update-policy { deny p zonesub ANY; grant * zonesub A; };", "", SAMPLE_K("p"), "", "", NULL },
+      { GOOD_K("k"), "allow-update { key k; };", "", SAMPLE_K("k"), "allow-update { none; }; ", "in-view-settings view; ", NULL },      /* (the list of the in-view zone holds) */
+      { GOOD_K("k"), "", "allow-update { key k; }; ", SAMPLE_K("k"), "", "in-view-settings view; ", NULL },                          /* (that of v1 does not) */
+    };
+    for (size_t i = 0; i < sizeof(shared) / sizeof(shared[0]); i++) {
+        char txt[2048], what[40];
+        snprintf(what, sizeof(what), "in-view and the sample's secret, %zu", i);
+        snprintf(txt, sizeof(txt), "view \"v1\" { match-clients { 127.0.0.1; }; %s%szone \"z.test\" { type master; file \"z\"; %s }; };\nview \"v2\" { %s%szone \"z.test\" { in-view \"v1\"; %s}; };", shared[i].keys1,
+                 shared[i].more1, shared[i].zone1, shared[i].keys2, shared[i].more2, shared[i].zone2);
+        if (shared[i].want) expect_an_error(what, txt, shared[i].want);
+        else if (ok_with(what, txt, "", &cfg)) free_server_config_fields(&cfg);
+    }
+    /* (a third view is looked at as well, and a view that does not share the zone is not) */
+    expect_an_error("in-view, the third view", "view \"v1\" { match-clients { 127.0.0.1; }; zone \"z.test\" { type master; file \"z\"; update-policy { grant * zonesub A; }; }; };\nview \"v2\" { match-clients { 127.0.0.2; }; " GOOD_K("p")
+                    "zone \"z.test\" { in-view \"v1\"; }; };\nview \"v3\" { " SAMPLE_K("p") "zone \"z.test\" { in-view \"v1\"; }; };", "zone 'z.test.' in view 'v3' update-policy");
+    if (ok_with("a view without the zone", "view \"v1\" { match-clients { 127.0.0.1; }; zone \"z.test\" { type master; file \"z\"; update-policy { grant * zonesub A; }; }; };\nview \"v2\" { " SAMPLE_K("p") "zone \"y.test\" { type master; file \"y\"; }; };", "", &cfg))
+        free_server_config_fields(&cfg);
     /* an empty policy refuses everything; a zone without one has none */
     if (ok_with("empty", "zone \"up.test\" { type master; file \"u\"; update-policy { }; };\nzone \"none.test\" { type master; file \"n\"; };", "", &cfg)) {
         const update_policy_t *p = zext(view_find_zone_config(cfg.views, "up.test"))->upd_policy;

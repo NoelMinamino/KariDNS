@@ -3367,8 +3367,10 @@ error when the key is used by an ACL (\fBallow\-transfer\fR,
 \fBmatch\-clients\fR, an \fBacl { }\fR, \fBacl\-ceiling\fR), by a \fBgrant\fR of
 an \fBupdate\-policy\fR or by \fBcontrol\-channel { keys }\fR, at start-up, on
 reload and in \fBkaricheck conf\fR (\fBconf.tsig.secret\-placeholder\-used\fR);
-a key nobody uses only gets a warning (\fBconf.tsig.secret\-placeholder\fR). The
-name of a key is at most 255 bytes.
+a key nobody uses only gets a warning (\fBconf.tsig.secret\-placeholder\fR). For
+a zone that another view shares with \fBin\-view\fR the keys of that view are
+looked at as well: requests that come through it are signed with them. The name
+of a key is at most 255 bytes.
 .PP
 Keys are referenced by \fBallow\-transfer { key "<name>"; }\fR,
 \fBallow\-update\fR, the \fBkey\fR of a \fBprimaries\fR / \fBalso\-notify\fR

@@ -839,15 +839,17 @@ static bool secret_is_placeholder(const char *s) {
   return n == pl && memcmp(s, KARIDNS_SAMPLE_SECRET_PLACEHOLDER, pl) == 0;
 }
 
-static bool key_placeholder_used(token_ctx_t *ctx, const server_config_t *cfg, const char *where, const char *name) {
-  const char *s = key_secret_of(ctx, cfg, name);
-  if (!secret_is_placeholder(s)) return false;
+/* (reported: the key `name` is used at `where` and has that secret) */
+static bool sample_secret_used(token_ctx_t *ctx, const char *where, const char *name) {
   syslog(LOG_ERR, "[Config] %s: key '%.64s' is used here but its secret is still the sample placeholder; "
          "replace it with the output of 'openssl rand -base64 32'", where, name);
   cfg_diag(ctx, DIAG_ERROR, DC_CONF_TSIG_SECRET_PLACEHOLDER_USED, "%s: key '%.64s' is used here but its secret is still the sample placeholder; "
            "replace it with the output of 'openssl rand -base64 32'\n", where, name);
   if (ctx) ctx->error_occurred = true;
   return true;
+}
+static bool key_placeholder_used(token_ctx_t *ctx, const server_config_t *cfg, const char *where, const char *name) {
+  return secret_is_placeholder(key_secret_of(ctx, cfg, name)) && sample_secret_used(ctx, where, name);
 }
 
 /* D-22: BIND の組み込み ACL 名。any と none は要素として使える。localhost と localnets は
@@ -1224,6 +1226,36 @@ static bool update_grant_reaches(const update_policy_t *pol, int r, const char *
   return true;
 }
 
+/* May a request that comes through the view `through`, signed with one of `keys`, do something in the zone z (z->domain) because of that key, and has this key the secret of the sample?  Then it is an error (-1).
+ * It is the key itself whose secret is looked at: another view can have another key of the same name.  The lists are those that hold for such a request (config_acl_for()); update-policy and tsig-key are the
+ * zone's own in every view */
+static int zone_sample_keys_check(token_ctx_t *ctx, const server_config_t *cfg, const view_config_t *through, const zone_config_t *z, const tsig_key_t *keys) {
+  static const struct { int which; const char *name; } lists[] = {
+    { AML_ACL_QUERY, "allow-query" }, { AML_ACL_QUERY_ON, "allow-query-on" }, { AML_ACL_TRANSFER, "allow-transfer" }, { AML_ACL_UPDATE, "allow-update" }, { AML_ACL_NOTIFY, "allow-notify" },
+  };
+  const zone_ext_t *const zx = zext(z);
+  for (const tsig_key_t *k = keys; k; k = k->next) {
+    if (!k->name || !secret_is_placeholder(k->secret)) continue;
+    char where[DNS_NAME_TEXT_SIZE + KARIDNS_VIEW_NAME_MAX + 64];
+    const char *what = NULL;
+    for (size_t i = 0; i < sizeof(lists) / sizeof(lists[0]) && !what; i++) {
+      const aml_t *const l = config_acl_for(cfg, z, through->name, lists[i].which);
+      if (l && aml_key_listed(l, k->name)) what = lists[i].name;
+    }
+    if (!what && zx->tsig_key && domain_names_match_ci(zx->tsig_key, k->name)) what = "tsig-key";
+    for (int r = 0; !what && zx->upd_policy && r < zx->upd_policy->count; r++) {
+      const update_rule_t *const ur = &zx->upd_policy->rules[r];
+      if (!ur->grant) continue;            /* (a deny trusts nobody) */
+      if (ur->ident_wild ? update_grant_reaches(zx->upd_policy, r, k->name, z->domain) : domain_names_match_ci(ur->identity, k->name)) what = "update-policy";      /* (by its name: it is meant to be used) */
+    }
+    if (!what) continue;
+    snprintf(where, sizeof(where), "zone '%.255s' in view '%s' %s", z->domain, through->name, what);
+    (void)sample_secret_used(ctx, where, k->name);
+    return -1;
+  }
+  return 0;
+}
+
 static int resolve_all_acl_lists(token_ctx_t *ctx, server_config_t *cfg) {
   for (acl_def_t *a = cfg->acls; a; a = a->next)
     if (acl_def_resolve(ctx, cfg, a, NULL) != 0) return -1;
@@ -1247,18 +1279,7 @@ static int resolve_all_acl_lists(token_ctx_t *ctx, server_config_t *cfg) {
       snprintf(label, sizeof(label), "zone '%.255s'", z->domain);
       if (acl_set_resolve(ctx, cfg, &zx->acl, label) != 0 || rrl_exempt_resolve(ctx, cfg, &zx->rrl, label) != 0) return -1;
       if (zx->acl.query || zx->acl.query_on) cfg->acl_query_active = true;
-      if (zx->upd_policy)   /* update-policy: the identity of a rule is a key name */
-        for (int r = 0; r < zx->upd_policy->count; r++) {
-          const update_rule_t *const ur = &zx->upd_policy->rules[r];
-          if (!ur->grant) continue;              /* (a deny trusts nobody) */
-          if (!ur->ident_wild) {                 /* (the key is named to be used) */
-            if (key_placeholder_used(ctx, cfg, "update-policy", ur->identity)) return -1;
-            continue;
-          }
-          for (int scope = 0; scope < 2; scope++)
-            for (const tsig_key_t *k = scope ? ctx->scope_keys : cfg->keys; k; k = k->next)
-              if (k->name && update_grant_reaches(zx->upd_policy, r, k->name, z->domain) && key_placeholder_used(ctx, cfg, "update-policy", k->name)) return -1;
-        }
+      if (zx->upd_policy && (zone_sample_keys_check(ctx, cfg, v, z, cfg->keys) != 0 || zone_sample_keys_check(ctx, cfg, v, z, v->keys) != 0)) return -1;      /* (the keys of the lists were looked at above) */
       if (zx->transfer_acl_match != ACL_MATCH_DEFAULT) {
         const aml_t *l = config_acl_for(cfg, z, v->name, AML_ACL_TRANSFER);
         if (l && l->has_neg_key) {
@@ -1279,6 +1300,9 @@ static int resolve_all_acl_lists(token_ctx_t *ctx, server_config_t *cfg) {
       snprintf(label, sizeof(label), "zone '%.255s'", z->domain);
       if (acl_set_resolve(ctx, cfg, &z->ext->acl, label) != 0) return -1;
       if (z->ext->acl.query || z->ext->acl.query_on) cfg->acl_query_active = true;
+      /* A request through this view is signed with a key of this view or with a global one (find_tsig_key_in_view()); the global ones were looked at with the zone of the owner.  (A zone of the owner's
+       * database is not known here: the lists of its view are) */
+      if (zone_sample_keys_check(ctx, cfg, v, z->ext->iv->target ? z->ext->iv->target : z, v->keys) != 0) return -1;
     }
     ctx->scope_keys = NULL;
   }
