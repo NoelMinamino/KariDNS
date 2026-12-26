@@ -190,8 +190,8 @@ if [ "$DAG" != "dig" ]; then
 fi
 
 # Out-of-range ports with -p
-run_check "Out-of-range port 99999 fallback" "$DAG @127.0.0.1 -p 99999 example.com A +timeout=1" "(opcode: QUERY|timed out|no usable response|status:|connection refused|no servers could be reached)"
-run_check "Negative port -1 fallback" "$DAG @127.0.0.1 -p -1 example.com A +timeout=1" "(opcode: QUERY|timed out|no usable response|status:|connection refused|no servers could be reached)"
+run_check "Out-of-range port 99999 is refused" "$DAG @127.0.0.1 -p 99999 example.com A +timeout=1" "Couldn't parse port number"
+run_check "Negative port -1 is refused" "$DAG @127.0.0.1 -p -1 example.com A +timeout=1" "Couldn't parse port number"
 
 # Invalid server IP
 run_check "Invalid server IP address" "$DAG @999.999.999.999 example.com A +timeout=1" "(no servers could be reached|couldn't get address|no usable response|timed out|failed)"

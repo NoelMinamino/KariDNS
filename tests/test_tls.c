@@ -891,14 +891,15 @@ static void test_sup(void) {
   s.g.restart_at_ms = 0;
   r1 = v64(&g_tls_shm->reloads);
   CHECK(SUP_UNTIL(v64(&g_tls_shm->reloads) > r1, 10000) && s.epoch == 4);
-  /* it stood still; then it ended by itself; then it cannot even be started.  A new start does not forget the reason */
+  /* it stood still, or (TLS_BAD_SILENT) it lived and did not do what it must; then it ended by itself; then it cannot even be started.  A new start does not forget the reason */
   static const tls_broken_t slow[] = { TLS_BAD_STILL, TLS_BAD_STUCK, TLS_BAD_SILENT };
   for (size_t i = 0; i < 3; i++) {
     tls_link_bad(0, slow[i]);
-    CHECK(SUP_UNTIL(!s.g.up, 10000) && DOWN_IS(KARIDNS_TLS_DOWN_STILL, slow[i]));
+    const uint32_t down = slow[i] == TLS_BAD_SILENT ? KARIDNS_TLS_DOWN_BROKEN : KARIDNS_TLS_DOWN_STILL;
+    CHECK(SUP_UNTIL(!s.g.up, 10000) && DOWN_IS(down, slow[i]));
     s.g.restart_at_ms = 0;
     r1 = v64(&g_tls_shm->reloads);
-    CHECK(SUP_UNTIL(v64(&g_tls_shm->reloads) > r1, 10000) && DOWN_IS(KARIDNS_TLS_DOWN_STILL, slow[i]));
+    CHECK(SUP_UNTIL(v64(&g_tls_shm->reloads) > r1, 10000) && DOWN_IS(down, slow[i]));
   }
   kill(s.g.p[0].pid, SIGTERM);
   CHECK(SUP_UNTIL(!s.g.up, 10000) && DOWN_IS(KARIDNS_TLS_DOWN_EXIT, 0));

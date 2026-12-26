@@ -54,15 +54,18 @@ dag [global-queryopt...] [query...]
 - Unless `@server` is explicitly provided, `dag` reads nameserver addresses from `/etc/resolv.conf` (on Windows, from the system's DNS server list). If no server is found, it queries `127.0.0.1` (on Windows: `1.1.1.1`).
 - The addresses of a name after `@` are asked for once, with `getaddrinfo()` and for the address families that this host has, as `dig` does. How long that takes when the resolver of the system does not answer is the system's setting (FreeBSD: 15 seconds by default), not `+time`. When such a name has no address, no query is sent, `dag: couldn't get address for 'NAME': not found` (or `failure`) goes to standard error and the exit status is 1, as in `dig`. A line of a batch file (`-f`) with such a name is passed over (`couldn't get address for 'NAME': not found: skipping lookup`) and the next lines are read, as in `dig`; it counts as a failed line with status 1 (`dig` does not count it). `+trace2` finds the name by itself from the root and ends with 9. In a list of servers (`@a,b,c`, which `dig` does not have) a name without an address is only a server that cannot be reached: the reason goes to standard error, it has its row in the comparison, and the other servers are asked. When no name of the list has an address, it is as with one name: status 1.
 - A name after `@` with several addresses is one server, as in `dig`: the first address (in the order of the system) is asked `+tries` times, and only when it gives no answer (refused connection, timeout, a connection that ends before a record of a transfer has come) each next one is asked once. An error answer such as `SERVFAIL` is an answer, but with `+nofail` the next address is asked after a `SERVFAIL`.
+- Several `@server` arguments make one list, as in `dig`: the servers are asked in the order given, the next one only when the one before gives no answer (the first one `+tries` times, each later one once; an error answer is an answer, but with `+nofail` the next is asked after a `SERVFAIL`). Before the first name they are the servers of every query; after a name they are added to that query's, as an `@` of a batch line or of `~/.digrc` is added to those of the command line. The forms only `dag` has, a list to compare (`@a,b`) or a port (`@host:port`, `@[2001:db8::1]:port`), take the place of the servers before them.
+- A `-4`, `-6` or `-b` of a later batch line, and a `-b` behind the `@` on a line, hold for a server given before it too: one of the other family is passed over; when an IPv4 run has no server left, nothing is asked, `;; no servers could be reached` is printed and the exit status is 9, as in `dig`.
+- With `-6`, or a `-b` with an IPv6 address, an IPv4 address after `@` is passed over (`;; Skipping mapped address '::ffff:192.0.2.1'`, said for those before the first server that is left; in a list `@a,b` every IPv4 entry is passed over and named). When no server is left nothing is asked, `;; No acceptable nameservers` is printed and the exit status is 0. With `-4`, or an IPv4 `-b`, an IPv6 address is refused (`address family not supported`, status 1). All as in `dig`. Without `@`, `-4`, `-6` and `-b` take the first resolver of their family in `/etc/resolv.conf`, else `127.0.0.1` or `::1`; only an IPv6 `-b` where IPv4 resolvers alone are listed passes them over and asks nothing, as in `dig`.
 - When no domain name is supplied, `dag` queries the root zone (`.`) for `NS` records. If a domain name is supplied without a type, it defaults to `A` (or `PTR` if `-x` is specified). The name, type and class may be given in any order.
 - The query has the RD and AD bits set, like `dig`.
 - Like `dig`, queries carry an EDNS0 OPT record (version 0, UDP payload size 1232) with a random 8-byte client cookie by default; `+noedns` and `+nocookie` turn them off. Dynamic UPDATE and NOTIFY messages (`--update-*`, `--prereq-*`, `+opcode=UPDATE`, `+opcode=NOTIFY`) get no OPT record unless an EDNS option is given explicitly, like `nsupdate`.
 - In the normal output format, a hex dump of the query (`Query (N bytes):`) and of the response is printed in addition to the dig-style sections. Use `+nohexdump` to turn this off; the dumps are not printed with `+short` or `+yaml` (and the response dump not with `+nocomments`). `+noall` turns them off too, so `+noall +answer` prints only the answer like `dig`; `+hexdump` after `+noall` brings them back.
 - A response that `dag` receives and then discards (a message shorter than the 12-octet header, a transaction ID, question or opcode mismatch, or a mismatching client COOKIE; RFC 5452 section 9.1) is dumped as well, right after its warning line: `;; Discarded response (N bytes, UDP from 192.0.2.1#53):` followed by the hex dump of the received octets (`TCP` over TCP). `dig` shows only the warning. The message is still discarded, so the exit code and the retry behaviour are the same as in `dig`. This dump follows the response dump: it is turned off by `+nohexdump`, `+nohexdump-response`, `+nocomments`, `+noall`, `+short` and `+yaml`.
 - Unlike `dig`, a truncated UDP response (`TC=1`) is printed like any other response before `;; Truncated, retrying in TCP mode.` and the TCP retry to the same server (not with `+short`, which prints the TCP answer only, as `dig`); both responses are recorded for the comparison summary and `+ldnsz` (see [Note on TC (Truncation) Retries](#response-equivalence-comparison-allcompare)). `+ignore` keeps the UDP response and does not retry.
-- Per-user defaults can be configured via `${HOME}/.digrc`. This file is read and its options applied before command-line arguments, unless the `-r` option is supplied.
+- Per-user defaults can be configured via `${HOME}/.digrc`. This file is read and its options applied before command-line arguments, unless the `-r` option is supplied. As in `dig`, each of its lines is read on its own (`-t` / `-c` on one line say nothing about the next or about the command line), a name in it is passed over, and `-t` there sets the default type only (`-x` still asks `PTR`, a type given later is no extra one), except `IXFR=serial`. Unlike `dig` 9.20, a line that starts with `#` or `;` is a comment, and `+[no]tcp` / `+[no]vc` in it apply.
 - The `+` options are spelled as in `dig` 9.20 (see [`+` option spelling](#-option-spelling)).
-- Up to 64 queries can be given on one command line (see [MULTIPLE QUERIES & BATCH PROCESSING](#multiple-queries--batch-processing)).
+- A command line takes any number of queries, as in `dig`; a line of a batch file is split into at most 62 words (see [MULTIPLE QUERIES & BATCH PROCESSING](#multiple-queries--batch-processing)).
 
 ---
 
@@ -75,6 +78,7 @@ Like `dig` 9.20, `dag` accepts a `+keyword` option in any unambiguous abbreviati
 - A leading `no` may be in any case (`+NOshort`); the first letters of the keyword (those `dig` tells the options apart by) must be lower case, the rest may be in any case (`+sHort` is invalid, `+shorT` is valid).
 - The shortest accepted abbreviation is the one `dig` accepts: `+sh` and `+tr` are invalid (`+shor` and `+tra` are the shortest), `+cookies` is invalid.
 - A value given to an option that takes none is ignored (`+short=1`, `+tcp=1`, `+nocmd=1`). An option that needs a value (`+domain=`, `+ndots=`, `+timeout=`, `+tries=`, `+retry=`, `+qid=`, `+opcode=`, `+subnet=`, `+tls-certfile=`, `+tls-keyfile=`, `+tls-hostname=`) is invalid without it, and `+nodomain`, `+nondots`, `+notimeout`, `+notries`, `+noretry` and `+nobufsize` do not exist; `+noqid`, `+noopcode`, `+nosubnet` and `+notls-certfile`, `+notls-keyfile`, `+notls-hostname` do. `dag` also takes `+padding` and `+nopadding` without a value (dag extension: `dig` needs `+padding=N`).
+- A value `dig` reads as a number is read the same way: the whole value, without sign or space, up to `dig`'s limit (`+timeout`, `+ndots`, `+bufsize`, `+qid` 65535; `+tries` 4294967295, `+retry` one less; `+edns` 255; `+ednsflags` 65535, also `0x...`; `+padding` 512; `+split` 1023; `+opcode` 15 or `dig`'s name; `+fuzztime` 4294967295). Any other value ends `dag` before any query, with `dig`'s words (`invalid timeout 'x': not a valid number` or `out of range`, then `dag: Couldn't parse timeout`) and exit status 10, also `+ednsopt` without a code; for a port (`-p`, `-b addr#port`), an IXFR serial and the code or the hexadecimal payload of `+ednsopt` the status is 1. In a batch file (`-f`) the lines before it have run. `+bufsize=`, `+edns=`, `+ednsflags=`, `+split=` and `+fuzztime=` with nothing after the `=` are the option without a value.
 - Options only `dag` has take their exact spelling: `+allcompare`, `+ldnsz`, `+glue`, `+qmin`, `+roothints=`, `+trace2`, `+trace2-maxqueries=`, `+mqtype=`, `+tcp-mss=`, `+tcp-window=`, `+tsig=`, `+sig0`, `+sig0-*`, `+hexdump`, `+hexdump-query`, `+hexdump-response`, `+udp`, `+http-get`, `+http-post`. `+u` and `+ud` are invalid (`dig` ignores them silently; `+udp` forces UDP in `dag`).
 - Prefixes where `dig` reads past its keyword table (`+htt`, `+http-p`, `+http-pla`, `+pro`) are not accepted; `+http-plain*` take their full spelling, while `+https-get` / `+https-post` accept abbreviations from `+https-g` / `+https-p` and `+proxy-plain` from `+proxy-p`.
 
@@ -83,19 +87,19 @@ The same rules apply on the command line, in `~/.digrc`, in `-f` batch lines and
 ### Query Target & General Options
 
 `-4`
-: Force query transport over IPv4 only.
+: Force query transport over IPv4 only. Holds for [every query](#options-that-hold-for-every-query); `-4` with `-6` is refused.
 
 `-6`
-: Force query transport over IPv6 only.
+: Force query transport over IPv6 only. Holds for every query.
 
 `-b address[#port]`
-: Set the source IP address and optional source port for the query. `address` must be a valid interface address on the local host.
+: Set the source IP address and optional source port for the queries (every query). `address` must be a valid interface address on the local host. It is an IPv4 or IPv6 address, of the family `-4` or `-6` leaves: anything else ends `dag` before any query (`dag: invalid address X`, status 1), as in `dig`. Only its family is used then, as with `-4` or `-6`.
 
 `-c class`
-: Set the query class. The default is `IN` (Internet). Other supported classes include `CH` / `CHAOS`, `HS` / `HESIOD`, or numeric `CLASSnn` syntax (e.g., `CLASS3`).
+: Set the query class. The default is `IN` (Internet). Other supported classes include `CH` / `CHAOS`, `HS` / `HESIOD`, or numeric `CLASSnn` syntax (e.g., `CLASS3`). Before the first name it holds for every query, after a name for that one; after `-c` (or `-t`) a later word of the command line or batch line is a name, never a type or class, as in `dig`: `version.bind TXT -c CH`, not `-c CH version.bind TXT`. `ANY`, `NONE` and `RESERVED0` are classes too (a bare word `any` is the type). After `-c`, a word that is no class is ignored with `;; Warning, ignoring invalid class X`.
 
 `-f filename`
-: Batch mode. Reads a list of query requests from `filename` line by line. Blank lines and lines beginning with `#` or `;` are ignored. Each line is processed as an independent set of query arguments.
+: Batch mode. Reads a list of query requests from `filename` line by line. Blank lines and lines beginning with `#` or `;` are ignored. Each line is processed as an independent set of query arguments. The queries of the command line are asked first.
 
 `-h`, `--help`
 : Print a comprehensive usage summary and exit.
@@ -110,7 +114,7 @@ The same rules apply on the command line, in `~/.digrc`, in `-f` batch lines and
 : Enable memory usage debugging. Upon completion, `dag` prints process maximum resident set size (`ru_maxrss`) via `getrusage(2)`. *(Not available on Windows)*
 
 `-p port`
-: Send queries to the specified port instead of the default port 53 (or 853 for DoT, 443 for DoH, 80 for Plain HTTP).
+: Send queries to the specified port instead of the default port 53 (or 853 for DoT, 443 for DoH, 80 for Plain HTTP). Holds for every query, those before it on the line too; the last `-p` wins (a port in `@server` still holds for that server).
 
 `-q name`
 : Explicitly specify the domain name to query. Useful to distinguish domain names that overlap with record types or options.
@@ -119,7 +123,7 @@ The same rules apply on the command line, in `~/.digrc`, in `-f` batch lines and
 : Do not read options from `${HOME}/.digrc`.
 
 `-t type`
-: Explicitly specify the resource record type. Supports standard mnemonics (`A`, `AAAA`, `NS`, `SOA`, `MX`, `TXT`, `SRV`, `HTTPS`, `SVCB`, `DS`, `DNSKEY`, `ANY`, `AXFR`, `IXFR=serial`, etc.) as well as generic `TYPEnn` syntax (RFC 3597). `RESINFO` (RFC 9606) and `WALLET` are printed like `TXT` (quoted character-strings), `EID` and `NIMLOC` as one hex string, and `NULL`, `UINFO`, `UID`, `GID` and `UNSPEC` in the RFC 3597 `\# <length> <hex>` form, as dig 9.20 does.
+: Explicitly specify the resource record type. Supports standard mnemonics (`A`, `AAAA`, `NS`, `SOA`, `MX`, `TXT`, `SRV`, `HTTPS`, `SVCB`, `DS`, `DNSKEY`, `ANY`, `AXFR`, `IXFR=serial`, etc.) as well as generic `TYPEnn` syntax (RFC 3597). `RESINFO` (RFC 9606) and `WALLET` are printed like `TXT` (quoted character-strings), `EID` and `NIMLOC` as one hex string, and `NULL`, `UINFO`, `UID`, `GID` and `UNSPEC` in the RFC 3597 `\# <length> <hex>` form, as dig 9.20 does. Before the first name it holds for every query, after a name for that one. Without any name the query is `. NS`, whatever type is given, as in `dig`. After `-t`, a word that is no type is ignored with `;; Warning, ignoring invalid type X` and the type stays, as in `dig`. `IXFR` needs its serial: without one (also as `TYPE251`) it is no type, as in `dig` — before or after a name it is passed over with `;; Warning, ixfr requires a serial number`, after `-t` with `;; Warning, ignoring invalid type X`, and the type stays (`A` when none is given).
 
 `-u`
 : Display query elapsed times in microseconds (µs) instead of milliseconds (ms).
@@ -128,10 +132,10 @@ The same rules apply on the command line, in `~/.digrc`, in `-f` batch lines and
 : Display the version string (`KariDNS dag v...`) and exit.
 
 `-x addr`
-: Simplified reverse DNS lookup for IPv4 and IPv6 addresses. Automatically converts dotted-decimal IPv4 addresses into `in-addr.arpa` and colon-delimited IPv6 addresses into `ip6.arpa` (nibble format), setting the query type to `PTR` and class to `IN`.
+: Simplified reverse DNS lookup for IPv4 and IPv6 addresses. Automatically converts dotted-decimal IPv4 addresses into `in-addr.arpa` and colon-delimited IPv6 addresses into `ip6.arpa` (nibble format), setting the query type to `PTR` and class to `IN` (a type or class given before the first name stays, as in `dig`). What is no IPv6 address is reversed label by label into `in-addr.arpa`, whatever it is (`-x 1.2` asks `2.1.in-addr.arpa`), as in `dig`; the name is not looked up with the search list.
 
 `-y [hmac:]name:secret`
-: Sign queries using TSIG with the provided base64-encoded shared secret. The algorithm prefix can be `hmac-md5`, `hmac-sha1`, `hmac-sha224`, `hmac-sha256` (default), `hmac-sha384`, or `hmac-sha512`.
+: Sign queries using TSIG with the provided base64-encoded shared secret. The algorithm prefix can be `hmac-md5`, `hmac-sha1`, `hmac-sha224`, `hmac-sha256` (default), `hmac-sha384`, or `hmac-sha512`. `-y` and `-k` hold for every query: the last of each wins, `-k` over `-y` wherever it stands.
 
 `--hex <hex>`, `--hex=<hex>`
 : Transmit an arbitrary raw DNS wire-format packet provided as a hexadecimal string (up to 65,535 bytes). Allows direct crafting and replay of custom or malformed DNS messages. The EDNS/OPT record is sent as the packet has it: the dig defaults (EDNS, a random client COOKIE), `+cookie` and the other EDNS options do not change it. The header flags `+norecurse`, `+adflag`, `+cdflag`, `+aaflag`, `+tcflag` and `+zflag` are still applied to the packet header, and `-y` / `-k` still sign it with TSIG. With `+trace` or `+nssearch` only the `--hex` exchange follows the packet: the queries `dag` builds from names (the priming query of `+trace`, the NS query of `+nssearch`) keep the dig defaults. What `dag` expects of the answer follows the packet: the client cookie an answer must echo is the COOKIE in the packet (none without one), `+qr` shows its OPT record, and a BADCOOKIE or BADVERS answer is shown as it is, not retried (a retry would be a query built from the name and type, not the packet; RFC 7873 section 5.3).
@@ -141,7 +145,7 @@ The same rules apply on the command line, in `~/.digrc`, in `-f` batch lines and
 ## TRANSPORT & PROTOCOL OPTIONS
 
 `+[no]tcp`, `+[no]vc`
-: Use TCP transport instead of UDP. `+vc` ("virtual circuit") and `--tcp` are synonyms for `+tcp`. `+novc` / `+notcp` force UDP. `AXFR`, `IXFR` and `ANY` queries (also as `TYPE252`, `TYPE251`, `TYPE255`) automatically elevate to TCP unless `+udp` is explicitly forced, as `dig` does (RFC 8482 section 4.4: servers may answer ANY over UDP with an empty truncated response).
+: Use TCP transport instead of UDP. `+vc` ("virtual circuit") and `--tcp` are synonyms for `+tcp`. `+novc` / `+notcp` force UDP. `IXFR=serial` and `ANY` ask for TCP where they are read, as in `dig`: also when a later type takes their place (`ANY MX name`), and for `. NS` when no name is given. `AXFR`, `IXFR=serial` and `ANY` queries (also as `TYPE252`, `TYPE255`) automatically elevate to TCP unless `+udp` is explicitly forced, as `dig` does (RFC 8482 section 4.4: servers may answer ANY over UDP with an empty truncated response).
 
 `+udp`
 : Force UDP transport.
@@ -196,10 +200,10 @@ DoH notes: like `dig`, the DNS message ID is random (RFC 8484 §4.1 recommends 0
 : Automatically query `ipv4only.arpa` for `AAAA` records to discover local DNS64 prefixes (RFC 7050). Known difference: `dig +dns64prefix` ignores `+noedns` and `+qr` for its lookups; `dag` applies them.
 
 `+timeout=N`, `+time=N`
-: Set query network timeout in seconds (default: 5 seconds). `+time=N` functions as a synonym/alias.
+: How long to wait, in seconds, as `dig` 9.20: without it 5 seconds over UDP and 10 over TCP, TLS and HTTPS; `+time=0` is 1. It holds for each attempt: over TCP, TLS and HTTPS for the connection, and then for each message as a whole, however slowly it comes (the later messages of a zone transfer have no more). A TLS handshake has 30 seconds whatever `+time` says. `+time=N` functions as a synonym/alias.
 
 `+tries=N`
-: Set the total number of transmission attempts to `N` (default: 1 attempt). An intentional difference from `dig`, whose default is 3: `dag` sends one query and shows what became of it. `+tries=3` does as `dig`.
+: Set the total number of transmission attempts to `N` (default: 1 attempt). An intentional difference from `dig`, whose default is 3: `dag` sends one query and shows what became of it. `+tries=3` does as `dig`. As in `dig`, a name is asked again at most 64 times (a repeat over TCP, TLS or HTTPS or after a connection that was not made, a retry after an answer, the next name of the search list; a UDP query that timed out is not counted): then `dag: too many lookups` ends the run, with status 9 when there was no connection and 1 otherwise.
 
 `+retry=N`
 : Set the number of transmission retries to `N` (total attempts will be `N + 1`).
@@ -269,7 +273,9 @@ DoH notes: like `dig`, the DNS message ID is random (RFC 8484 §4.1 recommends 0
 : Select which glue records `+glue` trusts. `all` is the same as plain `+glue` (any A/AAAA in `ADDITIONAL` whose owner matches an NS target). `indomain` reproduces the stricter glue checking introduced in BIND `named` 9.18.41 / 9.20.15 / 9.21.14 ([ISC KB: Impact of Stricter Glue Checking](https://kb.isc.org/docs/strict-glue)): glue is trusted only when the NS target (right side) is a subdomain of the NS owner (left side), e.g. `example.org. NS ns1.example.org.`. Sibling or unrelated glue (e.g. `a.example. NS ns1.b.example.`) is ignored and reported as `;; ignoring out-of-domain glue for '<ns>' (NS of '<zone>')`, and those NS names are resolved instead. This is useful for checking whether a delegation that relied on out-of-domain glue still resolves on updated BIND resolvers. Applies to both `+trace` and `+nssearch`.
 
 `+[no]search`, `+[no]defname`
-: Enable or disable domain search list processing as defined in `/etc/resolv.conf`. Like `dig`, a name with fewer dots than `ndots` is tried with each search domain first and then as given, otherwise the other way round; the next candidate is tried only after `NXDOMAIN`. Only the final lookup is printed (use `+showsearch` to see the others), the server cookie learned from one candidate is sent with the next, and no comparison table is printed for the candidates.
+: Enable or disable domain search list processing as defined in `/etc/resolv.conf`. As in `dig`, a name with fewer dots than `ndots` is tried with each search domain first and then as given; a name with `ndots` dots or more is asked only as given (but one with an escaped dot, which ends no label, is still tried with the search domains after that); the next candidate is tried only after `NXDOMAIN`. Only the final lookup is printed (use `+showsearch` to see the others), the server cookie learned from one candidate is sent with the next, and no comparison table is printed for the candidates.
+
+`+search`, `+defname`, `+showsearch`, `+ndots` and `+domain` are of the whole run, as in `dig`: the last one wins, also for the queries before it, and on a batch line it stays for the later lines. `+domain` counts on the command line and on the first line of a batch file only, and the list it sets is searched even with a `+nosearch` there.
 
 `+domain=name`
 : Set the search list to contain the single domain `name` and enable search processing.
@@ -327,7 +333,7 @@ Queries carry an EDNS0 OPT record and a client cookie by default (like `dig`). U
 : Send the **Multiple QTYPE (RFC 10029)** EDNS option (Option Code 20), requesting multiple resource record types (e.g., `+mqtype=A,AAAA,HTTPS`) in a single query transaction. Up to 16 types; `+nomqtype` removes the option.
 
 `+ednsopt=code[:hex]`
-: Specify a custom EDNS option code (0–65535) and optional payload encoded in hexadecimal string. Up to 8 `+ednsopt` parameters can be supplied.
+: Specify a custom EDNS option code (0–65535, or one of `dig`'s names: `NSID`, `DAU`, `DHU`, `N3U`, `ECS`, `EXPIRE`, `COOKIE`, `KEEPALIVE`, `PADDING`, `CHAIN`, `KEY-TAG`, `EDE`, ...) and optional payload encoded in hexadecimal string. Up to 8 `+ednsopt` parameters can be supplied.
 
 `+noednsopt`
 : Clear all configured custom EDNS options.
@@ -358,7 +364,7 @@ Queries carry an EDNS0 OPT record and a client cookie by default (like `dig`). U
   - `hmac-sha256` (default)
   - `hmac-sha384`
   - `hmac-sha512`
-  `name` is the TSIG key identity; `secret` is the base64-encoded secret.
+  `name` is the TSIG key identity; `secret` is the base64-encoded secret. Without a name and a secret (`-y x`) `dag` prints its usage and ends with status 1 before any query, as in `dig`.
 
 `+tsig=[hmac:]name:secret`
 : Query-option equivalent of `-y`.
@@ -636,7 +642,7 @@ When `+ldnsz` is supplied:
 - RCODE names follow `dig`: the extended RCODE 16 is `BADVERS`, 11-15 are `RESERVEDn`, other unnamed values `?N`; the TSIG Error field uses `BADSIG`, `BADKEY`, `BADTIME`, ... An unassigned opcode is `RESERVEDn`.
 - Signature verification failures read like `dig`: `;; Couldn't verify signature: tsig indicates error` (the server set the TSIG Error), `tsig verify failure` (MAC or key mismatch), `clocks are unsynchronized`, `expected a TSIG or SIG(0)`.
 - Zone transfers are printed as records only, without the header and the question of each message; `+comments` and `+question` show these, before the first name or behind the type, and `+all` behind the type, as in `dig`; an error answer prints its records (for example the TSIG) and `; Transfer failed.` without statistics. AXFR/IXFR queries are sent with RD=0, as `dig` does.
-- A zone transfer is whole only with its last SOA. One that is cut before (the connection ends or is reset, half a message, nothing more within the time limit) prints the records that came, then `;; communications error to ADDR#PORT: end of file` (`connection reset`, `timed out`) and `;; no servers could be reached`, and the exit status is 9 (`+yaml`: a `- type: DIG_ERROR` document), as in `dig`. With `+tries=N` the transfer is asked for again from its beginning, up to N times, and the records are printed again. Once records have come, a transfer that is cut is not looked for at the next address of a name with several (`dig` 9.20.31 asks it): two transfers in one output, perhaps of two versions of the zone, are no zone. After the first message `dag` waits four times `+time` for each next one; there is no limit on the messages or on the whole transfer. Over DNS over HTTPS the one answer has to hold the whole zone. A transfer that the server refuses or ends with an answer without records (`; Transfer failed.`), or that does not begin with an SOA (`; Transfer failed.  Didn't start with SOA answer.`), or that ends at a message that cannot be read (`;; Got bad packet: ...`), is too short or has another question, has the exit status 0, and so has one whose TSIG is wrong or missing (`;; Couldn't verify signature: ...`, `;; WARNING -- Some TSIG could not be validated`), as in `dig`: a script has to look at these lines. With `+yaml` `dig` says nothing in the last cases; `dag` says it on standard error.
+- A zone transfer is whole only with its last SOA. One that is cut before (the connection ends or is reset, half a message, nothing more within the time limit) prints the records that came, then `;; communications error to ADDR#PORT: end of file` (`connection reset`, `timed out`) and `;; no servers could be reached`, and the exit status is 9 (`+yaml`: a `- type: DIG_ERROR` document), as in `dig`. With `+tries=N` the transfer is asked for again from its beginning, up to N times, and the records are printed again. Once records have come, a transfer that is cut is not looked for at the next address of a name with several (`dig` 9.20.31 asks it): two transfers in one output, perhaps of two versions of the zone, are no zone. Each message has `+time` for itself (see `+timeout`); there is no limit on the messages or on the whole transfer. Over DNS over HTTPS the one answer has to hold the whole zone. A transfer that the server refuses or ends with an answer without records (`; Transfer failed.`), or that does not begin with an SOA (`; Transfer failed.  Didn't start with SOA answer.`), or that ends at a message that cannot be read (`;; Got bad packet: ...`), is too short or has another question, has the exit status 0, and so has one whose TSIG is wrong or missing (`;; Couldn't verify signature: ...`, `;; WARNING -- Some TSIG could not be validated`), as in `dig`: a script has to look at these lines. With `+yaml` `dig` says nothing in the last cases; `dag` says it on standard error.
 - An empty line precedes the command banner, the first section after the OPT pseudosection has no empty line before it, and an empty line follows the statistics, as in `dig`. `;; WHEN:` uses a zero-padded day (`Tue Oct 06 ...`).
 
 ### Malformed Responses
@@ -662,20 +668,32 @@ dag +qr example.com A @192.0.2.53 +subnet=192.0.2.0/24 -x 192.0.2.1 @198.51.100.
 ```
 
 In this mode:
-- Options preceding the first domain name tuple act as **global defaults**.
+- The whole command line is read before anything is sent, and so is a line of a batch file, as in `dig`: when one argument cannot be read (an unknown option, a `-b` that is no address), none of its queries goes out.
+- Only a name (also `-q`, `-x`, `--hex`) starts a query. A type, class, `+option` or `@server` belongs to the name before it.
+- What precedes the first name acts as **global defaults**.
 - Query-specific options override the global options for that particular query.
 - Options like `+cmd` and `+short` maintain global effect across all queries.
 - As in `dig`, the `; <<>> dag <<>>` banner is printed once, for the first query.
 
+### Options that hold for every query
+
+`-4`, `-6`, `-b`, `-p`, `-y`, `-k` and `-f` are not options of one query, wherever they stand (they are global variables in `dig`): the last one wins, also for the queries before it (`-k` wins over `-y`; `-4` with `-6` is refused). In a batch file:
+
+- `-p`, `-4`, `-6` and `-b` of a line hold for that line and every later one. A line that asks for the other address family ends the run (`can't find IPv4/IPv6 networking`).
+- Those of the **first** line hold for the queries of the command line too, and so do its `-y` and `-k`: `dig` reads that line before it asks anything.
+- `-y` and `-k` on a later line have no effect (`dag` says so on standard error).
+- When the command line has a query and the first line has no name, that line gives its run options and nothing is asked for it (without a query on the command line it asks `. NS`), as in `dig`.
+
 `-f <file>` reads queries from a file, one line at a time, exactly as `dig` 9.20 does: lines starting with `#` or
 `;` and empty lines are skipped only before the first query; every later line is parsed as a query line (a later
 `; note` line queries `;.` and `note.`, a later empty line queries `. NS`, the default query). A line may hold
-several queries (name / type / class tuples, as on the command line). Every line starts from all the
-options given on the command line (transport, display, EDNS, TSIG, `@server`, `-p`, ...) and the options on the
-line override them, except `+[no]tcp` and `+[no]vc`, which `dig` 9.20 ignores on batch lines (the transport is the
+several queries, split as on the command line. Every line starts from all the
+options given on the command line (transport, display, EDNS, TSIG, `@server`, ...) and the options on the
+line override them (`-p`, `-4`, `-6`, `-b`, `-y`, `-k`: see above; a type or class before the first name of a line, with the TCP that `ANY` / `IXFR=N` ask for,
+is that name's only), except `+[no]tcp` and `+[no]vc`, which `dig` 9.20 ignores on batch lines (the transport is the
 one given on the command line); the lines run in one process, so `+keepopen` keeps the TCP/TLS/HTTPS connection open across
-lines. A line with an invalid option is not sent, or only the queries before that option, and the next lines are (`dig` ends there). The first query prints the full banner, later lines only the `; <<>> dag <<>> ...` line. The exit status is
-that of the last line that failed (e.g. 9 when its servers could not be reached), 0 when all lines got an answer.
+lines. A line with an invalid option is not sent, and the next lines are (`dig` ends there, and so does `dag` when it is the first line and the command line has a query). A value that is no number ends the run at its line, as in `dig`. The first query prints the full banner, later lines only the `; <<>> dag <<>> ...` line.
+The exit status of several queries (of a batch file, and of a command line) is as in `dig`: 9 when the last one could not reach a server or its answer was cut, 0 when it did, whatever came before; any other failure (1, 10) stays.
 
 ```sh
 dag @192.0.2.53 +tcp +keepopen +nohexdump -f queries.txt

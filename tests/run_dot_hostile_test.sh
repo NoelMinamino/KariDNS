@@ -6,7 +6,7 @@
 #      stays small
 #   C  what is only found by its time: answers that are never taken, connections about which nothing is said, a transfer channel that is not given back: given up after half a minute
 # In all of them every query over UDP and TCP is answered meanwhile, by the same Backend, and no descriptor is left.  SKIP (exit 0, with the reason) without FreeBSD, a compiler or the
-# openssl command.  About 90 s.  As root the server and the program run as nobody.
+# openssl command.  About 2 minutes.  As root the server and the program run as nobody.
 set -u
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -113,9 +113,11 @@ quick() {
 }
 killed_for() { grep -q "(tls.link.broken) karidns-tls broke the rules of its link to the server: .*\($1\)" "$D/s.log" && grep -q '(tls.proxy.stopped) karidns-tls is stopped: it broke the rules' "$D/s.log"; }
 # the real program in the place of the other: the next start is a good one
+real() { cp "$TLSBIN" "$D/new" && chmod 755 "$D/new" && mv "$D/new" "$D/karidns-tls"; }
+# asis: nobody ends the other, it runs into its end by itself
 healed() {
     kill "$(cat "$D/cl")" 2>/dev/null
-    cp "$TLSBIN" "$D/new" && chmod 755 "$D/new" && mv "$D/new" "$D/karidns-tls"
+    real
     _k=$(pgrep -P "$PID" karidns-tls); [ -z "$_k" ] || [ "$1" = asis ] || kill -9 "$_k" 2>/dev/null
     wait_for 70 dot_ok && [ "$(backend_pid)" = "$(cat "$D/backend")" ] && pass "$M: with the real program DNS over TLS works, and the Backend is the one from the start" || fail "$M: no DNS over TLS with the real program: $(ctl status | grep 'DNS over TLS')"
 }
@@ -126,7 +128,16 @@ finish() {
 }
 
 # ---------------------------------------------------------------- C begins: half a minute beside the others
+# Each of them lives once: as soon as it runs, the real program is in its place for the next start.  A second life would be as long as the first, or longer (xkeep waits for a client), and
+# where it is when its turn comes below is chance: the server then needs the rest of that life and a longer wait to heal, and that was more than healed() gives it (a CI run)
 begin deaf; begin mute; begin xkeep; C0=$(date +%s)
+for M in deaf mute xkeep; do
+    use $M
+    runs() { [ "$(ps -o comm= -p "$(sed -n "s/.*karidns-tls started (pid \([0-9]*\).*/\1/p" "$D/s.log" | head -1)")" = karidns-tls ]; }      # (not the look at the certificates before the start)
+    wait_for 10 runs || fail "$M: the program does not run"
+    real
+    quick "$M, while it runs"
+done
 
 # ---------------------------------------------------------------- A
 for one in "position:a position in a ring" "noise:a frame that is none\|a position in a ring" "slot:a frame for a connection that does not exist" "early:does not fit the state" \
@@ -181,8 +192,11 @@ healed asis; finish
 for one in "deaf:the answers are not taken" "mute:a connection got no end" "xkeep:a connection got no end"; do
     use "${one%%:*}"
     wait_for $((60 - ($(date +%s) - C0) > 5 ? 60 - ($(date +%s) - C0) : 5)) killed_for "${one#*:}" && pass "$M: given up when its time was over" || fail "$M: $(grep 'tls\.' "$D/s.log" | head -3)"
+    healed asis
+    [ $M = deaf ] && want="it stood still and was killed" || want="it broke the rules of its link to the server and was killed"
+    ctl status | grep -q "starts of karidns-tls: 2 (before the last one: $want" && pass "$M: one life, and karictl status says why it ended" || fail "$M: $(ctl status | grep 'starts of')"
     quick "$M"
-    healed asis; finish
+    finish
 done
 echo ""
 [ "$FAILS" -eq 0 ] && echo "run_dot_hostile_test: all checks passed" || { echo "run_dot_hostile_test: $FAILS check(s) FAILED"; exit 1; }

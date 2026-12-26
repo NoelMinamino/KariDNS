@@ -345,6 +345,7 @@ static void *conn_thread(void *arg) {
         if (k == 1 && c->ssl) { if (SSL_read(c->ssl, lp + 1, 1) != 1) break; k = 2; }
         if (k != 2) break;
         if ((lp[0] == 'G' && lp[1] == 'E') || (lp[0] == 'P' && lp[1] == 'O')) { serve_http(c, lp, 2); break; }
+        if (!c->ssl && lp[0] == 0x16 && lp[1] == 0x03) break;   /* a TLS ClientHello: closed, for dag waits 30 s for a handshake, as dig */
         size_t ql = ((size_t)lp[0] << 8) | lp[1];
         uint8_t q[65535];
         if (ql == 0 || c_read(c, q, ql) < 0) break;

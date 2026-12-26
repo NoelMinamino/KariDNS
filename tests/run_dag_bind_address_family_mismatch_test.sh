@@ -75,26 +75,16 @@ SRV_PID=$!
 kari_wait_port "$PORT" || true
 
 echo "=== 1. Testing -b Family Mismatch (IPv6 bind address with IPv4 server) ==="
-echo -n "Test: -b ::1 with IPv4 server fails with clear family mismatch error ... "
-if [ "$DAG" = "dig" ]; then
-    # BIND 9 dig exits with error when -b family does not match destination
-    OUT_MISMATCH=$($DAG -b ::1 @127.0.0.1 -p $PORT example.com A 2>&1 || true)
-    if echo "$OUT_MISMATCH" | grep -qi "bind" || echo "$OUT_MISMATCH" | grep -qi "address" || echo "$OUT_MISMATCH" | grep -qi "error"; then
-        echo "OK"
-    else
-        echo "FAILED"
-        echo "  Output: $OUT_MISMATCH"
-        FAILED=$((FAILED + 1))
-    fi
+echo -n "Test: -b ::1 passes the IPv4 server over, nothing is asked and the status is 0 (dig 9.20) ... "
+rc=0
+OUT_MISMATCH=$($DAG -b ::1 @127.0.0.1 -p $PORT example.com A 2>&1) || rc=$?
+if [ "$rc" -eq 0 ] && echo "$OUT_MISMATCH" | grep -qF ";; Skipping mapped address '::ffff:127.0.0.1'" &&
+   echo "$OUT_MISMATCH" | grep -qF ";; No acceptable nameservers" && ! echo "$OUT_MISMATCH" | grep -q "status:"; then
+    echo "OK"
 else
-    OUT_MISMATCH=$($DAG -b ::1 @127.0.0.1 -p $PORT example.com A 2>&1 || true)
-    if echo "$OUT_MISMATCH" | grep -q "the source address family must match the destination"; then
-        echo "OK"
-    else
-        echo "FAILED"
-        echo "  Output: $OUT_MISMATCH"
-        FAILED=$((FAILED + 1))
-    fi
+    echo "FAILED"
+    echo "  Status: $rc  Output: $OUT_MISMATCH"
+    FAILED=$((FAILED + 1))
 fi
 
 echo "=== 2. Testing -b Family Match (IPv4 bind address with IPv4 server) ==="
