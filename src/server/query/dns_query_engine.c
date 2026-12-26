@@ -4906,14 +4906,14 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   dns_init_response_header(res, req, 0, true);
   /* Built-in CHAOS zones (version.bind, hostname.bind, id.server).  BIND answers a CHAOS question from its "_bind" view whatever the zones of the
    * other views are, so this comes before the zone of the IN view.  A zone of the same name in the configuration is served instead.  allow-query
-   * of options (or the view the client matches) applies, as BIND's configure_view_acl() gives the _bind view the options' ACLs. */
+   * and allow-query-on of options apply, and not those of the view that the client matches: BIND's configure_view_acl() gives the _bind view the options' ACLs. */
   bool ch_zone_here = false;                 /* a configured zone that carries the name of a built-in CHAOS zone is served instead of it */
   if (qclass == 3 && cfg) {
     bool at_apex = false;
     int zi = chaos_zone_of(current_qname_lc, &at_apex);
     ch_zone_here = zi >= 0 && db_entry && domain_names_match_ci(db_entry->domain, k_chaos_apex[zi]);
     if (zi >= 0 && !ch_zone_here) {
-      if (!zone_query_permitted(cfg, NULL, view ? view->name : NULL, client_ip)) {
+      if (!zone_query_permitted(cfg, NULL, NULL, client_ip)) {
         add_ede(&edns, send_ede, 18, "Query refused due to access control");
         return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 5, 0, 1, &edns, is_tcp, cfg);
       }
