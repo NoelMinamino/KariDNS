@@ -601,7 +601,6 @@ static inline void set_socket_timeouts(int sock, int timeout_sec) {
 typedef struct axfr_state_s axfr_state_t;
 
 void print_response(const uint8_t *pkt, size_t pkt_len, axfr_state_t *axfr_state, const display_opts_t *dopt);
-const char *get_system_resolver(void);
 bool dag_tls_line_ok(int argc, char **argv);
 bool dag_servers_ok(int argc, char **argv, const query_spec_t *spec, bool batch_line);
 

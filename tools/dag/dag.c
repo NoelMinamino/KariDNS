@@ -4714,8 +4714,6 @@ static const char *get_system_resolver_family(int family, bool *listed) {
 #endif
 }
 
-const char *get_system_resolver(void) { return get_system_resolver_family(AF_UNSPEC, NULL); }
-
 KARIDNS_TOOL_FN int get_system_search_domains(char domains[][256], int max_domains) {
 #ifdef _WIN32
     (void)domains; (void)max_domains;
