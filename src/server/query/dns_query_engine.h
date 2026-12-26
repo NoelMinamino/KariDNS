@@ -24,8 +24,14 @@ typedef struct {
   const char *zone;
   bool wildcard;
   uint64_t scope;    /* the RRL accounts of the client's view (rrl_key_t.scope), 0 without a view */
+  /* what BIND 9.20 looks at beside the name (lib/ns/query.c query_checkrrl(), lib/ns/client.c ns_client_error()); see qe_rrl_allows() */
+  uint8_t cookie;    /* QE_RRL_COOKIE_* */
+  bool uncounted;    /* BADCOOKIE of the cookie policy, BADVERS, the answer to a query for a cookie alone: BIND sends them without asking the limiter */
+  bool slip_tc;      /* the limit is all-per-second, which a cookie does not lift: a slipped answer is TC=1, not BADCOOKIE */
+  bool plugin;       /* the answer of a program zone: its limit protects the plugin too, so a cookie changes nothing (KariDNS only) */
   char zone_buf[256];
 } query_rrl_info_t;
+enum { QE_RRL_COOKIE_NONE = 0, QE_RRL_COOKIE_CLIENT /* a COOKIE option without a server cookie that is valid */, QE_RRL_COOKIE_VALID };
 extern _Thread_local query_rrl_info_t t_query_rrl_info;
 
 /* allow-query-on (BIND 9.20 ARM): the address the query came to.  A transport calls this right before every process_dns_query*()
@@ -38,9 +44,16 @@ void query_set_client_addr(const void *sa);
  * (dns_log.h), which say "client <ip>#<port>". */
 int query_client_port(void);
 
+/* May the UDP answer res[0..res_len) that the last process_dns_query*() of this thread made go out under cfg (its rate-limit; NULL or not configured: always)?  false: *out_slip says
+ * whether it goes out slipped (dns_rrl_slip_response()) or not at all.  As BIND 9.20: an answer to a query with a valid server cookie is not limited by the rate of its kind and not
+ * counted there (the client has shown that the address is its own, RFC 7873 5.2.4), but an error is, whatever the cookie; an error is dropped and never slipped.  Not as BIND: all-per-second,
+ * where it is configured, holds for every answer (a flood from real addresses).  Under the same conditions as dns_rrl_slip_response() */
+bool qe_rrl_allows(const void *client_addr, const uint8_t *res, size_t res_len, const char *qname, uint16_t qtype, uint16_t qclass, const rate_limit_config_t *cfg, bool *out_slip);
+
 /* RRL の slip 応答: 直前の process_dns_query*() が作った応答 res[0..res_len) を TC=1 にして質問
  * と OPT だけに切り詰め、要求に TSIG があれば同じ鍵で署名し直す (X-20、RFC 8945 §5.3。BIND 9.20 の slip 応答も
- * 署名される)。同じスレッドで、同じ設定スナップショットの読み取り区間の中で呼ぶこと。戻り値は新しい長さ。 */
+ * 署名される)。同じスレッドで、同じ設定スナップショットの読み取り区間の中で呼ぶこと。戻り値は新しい長さ。
+ * A query with a COOKIE option and no valid server cookie gets BADCOOKIE with a server cookie instead of TC=1, as from BIND: it can ask again over UDP and is not limited then. */
 size_t dns_rrl_slip_response(uint8_t *res, size_t res_len, size_t buf_cap);
 
 int process_dns_query(const uint8_t *req, size_t req_len, uint8_t *res,

@@ -585,7 +585,13 @@ Responses are counted like BIND (`lib/dns/rrl.c`): clients are grouped by addres
 | Errors (SERVFAIL, REFUSED, FORMERR, ...) | the client prefix only |
 | `all-per-second` | the client prefix only, all responses |
 
-Differences from BIND: the table has a fixed size of 131072 entries, shared by all views (`min-table-size` / `max-table-size` are accepted and ignored); when the four slots a key can use are taken by other keys, the one used least recently is taken over (BIND reuses the oldest entry of its table); `qps-scale` is accepted and ignored; `nxdomains-per-second` and `errors-per-second` default to `0` (no limit) instead of `responses-per-second`; responses that carry a valid server cookie are limited like any other.
+Differences from BIND: the table has a fixed size of 131072 entries, shared by all views (`min-table-size` / `max-table-size` are accepted and ignored); when the four slots a key can use are taken by other keys, the one used least recently is taken over (BIND reuses the oldest entry of its table); `qps-scale` is accepted and ignored; `nxdomains-per-second` and `errors-per-second` default to `0` (no limit) instead of `responses-per-second`; `all-per-second` holds for clients with a valid cookie too, and its limited responses can be slipped; program zones (both below).
+
+**DNS cookies (RFC 7873), as in BIND 9.20.** An answer to a query with a valid server cookie of this server (or of one that shares its `cookie-secret`) is not limited by the rate of its kind, and not counted there. A client with a valid server cookie has shown its address, so it is not limited; against a flood from real addresses use the firewall, or `all-per-second`. A cookie that was made for another address, or that is too old, is no valid one. Errors are limited whatever the cookie, and a limited error is always dropped, never slipped. A query with a client cookie and no server cookie is limited like one without; its slipped answer is BADCOOKIE with a server cookie instead of TC=1, so the client asks again over UDP and is not limited then. BADCOOKIE for a wrong server cookie (and that of `require-server-cookie`), BADVERS and the answer to a query for a cookie alone are not limited either: they are about as large as the query.
+
+**`all-per-second` is a ceiling for everybody**, with a cookie or without, and for the answers of the last sentence too (BIND lifts it for a valid cookie). It is there for the flood from real addresses, which can get cookies; without it (the default) the rules are those of BIND. At the ceiling a client with a cookie gets what every client gets: each `slip`-th limited answer with TC=1, so that it can ask over TCP, and nothing for the others.
+
+**Program zones** have no counterpart in BIND: their limit also protects the plugin (`early-drop`), so their answers are limited with or without a cookie, and slipped ones, errors too, have TC=1.
 
 Every value is an integer from 0 to 2147483647 (`window` from 1, the prefix lengths in their ranges); any other value is a configuration error with file:line, as for the other numeric options (`karicheck conf` reports it). An unknown option in the block is a configuration error too: a misspelt limit would stay `0`, which is no limit at all. A second `rate-limit` block in the same scope replaces the first completely (every option, `early-drop` and `exempt-clients` included, goes back to its default).
 
@@ -596,13 +602,13 @@ Every value is an integer from 0 to 2147483647 (`window` from 1, the prefix leng
 | `nxdomains-per-second <n>;` | `0` | Limit for NXDOMAIN responses. |
 | `referrals-per-second <n>;` | value of `responses-per-second` | Limit for referrals (delegations to a child zone). |
 | `errors-per-second <n>;` | `0` | Limit for error responses. |
-| `all-per-second <n>;` | `0` | Limit for all responses to one client prefix, whatever the name. When both limits apply, this one decides. |
+| `all-per-second <n>;` | `0` | Limit for all responses to one client prefix, whatever the name and with a valid cookie or without (see above). When both limits apply, this one decides. |
 | `ipv4-prefix-length <n>;` | `24` | 0–32. IPv4 clients in the same prefix share their budgets. |
 | `ipv6-prefix-length <n>;` | `56` | 0–128. IPv6 clients in the same prefix share their budgets. |
 | `qps-scale` | — | Accepted for BIND compatibility; no effect: the limits are not scaled (warning). |
 | `min-table-size`, `max-table-size` | — | Accepted for BIND compatibility; no effect (a line at `debug 1`). |
 | `window <seconds>;` | `15` | Accounting window (maximum 3600). As in BIND 9: the budget of a key starts at its per-second rate and never holds more than one second of responses; every response is counted, also a limited one, so the balance goes down to -window × rate and a client that keeps sending stays limited until it has been quiet for up to the window; a key unused for longer than the window starts again at the rate. |
-| `slip <n>;` | `2` | Every *n*-th limited UDP response is sent truncated (TC=1) instead of being dropped; `0` drops all. |
+| `slip <n>;` | `2` | Every *n*-th limited UDP response is sent truncated (TC=1; BADCOOKIE to a client that sent a client cookie alone, see above) instead of being dropped; `0` drops all. Errors are never slipped. |
 | `log-only yes\|no;` | `no` | Only log what would be limited; nothing is dropped, and the dropped / slipped counters do not count it. |
 | `early-drop yes\|no;` | `no` | For `type program` zones: drop UDP queries before they are passed to the program when the client's budget for a positive answer to this QNAME/QTYPE (or its `all-per-second` budget) is already exhausted. |
 | `exempt-clients { <address match list>; ... };` | none | Clients that are never limited: an address match list as in BIND 9.20 (addresses, prefixes, `acl` names, `!`, nested lists, `any`, `none`, `localhost`, `localnets`; the first element that matches decides, see [Address match lists](#address-match-lists-acls)). Only the address of the client is compared: a `key` element is accepted (the key must be defined) and never matches, as in BIND. |

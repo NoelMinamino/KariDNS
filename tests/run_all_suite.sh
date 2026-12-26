@@ -636,6 +636,7 @@ register_test "edns" "sh" "tests/run_response_header_test.sh" "RFC 1035 §4.1.1 
 # 6. Response Rate Limiting (RRL) & Anti-DoS
 register_test "rrl" "sh" "tests/run_rrl_window_test.sh" "RRL sliding window rate limit & SLIP truncated responses"
 register_test "rrl" "sh" "tests/run_rrl_view_test.sh" "rate-limit of a view (0.8): one client address in two views (by TSIG key): a flood in one does not limit the other, also after reloads; a view's own limits, and none"
+register_test "rrl" "sh" "tests/run_rrl_cookie_test.sh" "rate-limit and DNS cookies (0.8), each kind of answer with each kind of cookie, beside BIND 9.20 when a named is installed: a valid cookie is not limited, one of another address is no valid one, errors are never slipped; all-per-second and program zones limit everybody"
 register_test "rrl" "sh" "tests/run_query_log_dropped_test.sh" "A query log and a response log that are too slow (stderr is a pipe that nobody reads for a while): lines written + reported as dropped = the queries answered, exactly, over UDP and TCP; the queries over query-log-max-qps are reported apart"
 register_test "rrl" "sh" "tests/run_query_log_flags_test.sh" "The flags of a query log line, as BIND 9.20 writes them (+E(0)STDCV): UDP, TCP, EDNS, DO, CD, RD, cookies, ECS, TSIG; the same queries to named 9.20 when it is there"
 register_test "rrl" "sh" "tests/run_query_log_rate_limit_test.sh" "Query log ring buffer rate limiting" "serial"   # qps timing
