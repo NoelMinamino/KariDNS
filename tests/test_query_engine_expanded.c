@@ -2164,7 +2164,7 @@ static void test_delegation_referral_and_ds_handling(void) {
     compress_ctx_init(&comp_ctx);   /* full init: init_packet() on an uninitialized stack ctx is UB (reads current_generation) */
     uint16_t nscount = 0;
     uint16_t arcount = 0;
-    glue_sibling_ctx_t sib_ctx = { &view, NULL, "127.0.0.1" };
+    glue_sibling_ctx_t sib_ctx = { &view, NULL, "127.0.0.1", NULL };
 
     bool del_res = find_delegation(arena.image, "www.child.example.com.",
                                    "example.com.", res, sizeof(res), &offset,

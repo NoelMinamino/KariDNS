@@ -1583,6 +1583,113 @@ static void test_server_id(void) {
 }
 
 /* the AUTO_STATUS entry of a view whose source has reload requests: the flags, the server id, the generation, ok, the error, the time */
+/* store none, a zone that was read for a query and changed meanwhile: when the inventory does not know what the Backend has, the entry is dirty and a diff follows (io->again) */
+static void fo_answer(struct lio *io, const char *zone, uint8_t status) {
+    kdb_enc_t e;
+    kdb_enc_init(&e);
+    kdb_enc_begin(&e, KDB_T_ZONE_RESULT);
+    kdb_enc_u16(&e, 1, 0);
+    kdb_enc_name(&e, 2, zone);
+    kdb_enc_u8(&e, 3, status);
+    kdb_enc_end(&e);
+    kdb_frame_t fr = { KDB_T_ZONE_RESULT, e.buf + KDB_HEADER_LEN, (uint32_t)(e.len - KDB_HEADER_LEN) };
+    io_dispatch(io, &fr);
+    kdb_enc_free(&e);
+}
+/* the zone as the Backend has it (serial 1, its data D), and what a load has sent since (has_pend): the summary of a change or the zone whole */
+static inv_ent_t *fo_entry(struct lio *io, const char *zone, bool pend, bool changed, bool whole, uint32_t serial, uint8_t digest) {
+    inv_ent_t *e = inv_get(&io->inv, 0, zone);
+    e->known = true;
+    e->resident = whole;
+    e->dirty = e->fetched = false;
+    e->source_id = e->p_source_id = 7;
+    e->serial = 1;
+    memset(e->digest, 0xD, sizeof(e->digest));
+    e->has_pend = pend;
+    e->p_resident = whole;
+    e->p_changed = changed;
+    e->p_serial = serial;
+    memset(e->p_digest, digest, sizeof(e->p_digest));
+    e->changed_at = changed ? atomic_fetch_add(&g_change_seq, 1) + 1 : 0;
+    io->again = false;
+    return e;
+}
+static void test_fetch_order(void) {
+    printf("the inventory and the zones read for a query (store none)\n");
+    struct lio *io = calloc(1, sizeof(*io));
+    io->idx_slot = malloc(IDX_SLOTS * sizeof(*io->idx_slot));
+    for (int i = 0; i < IDX_SLOTS; i++) io->idx_slot[i] = -1;
+    io->idx_slot[0] = vslot_get(io, "default");
+    CHECK(io->idx_slot[0] == 0);
+    const char *z = "a.test.";
+    uint8_t d[KDB_DIGEST_LEN];
+    memset(d, 0xD, sizeof(d));
+    const uint64_t now = atomic_load(&g_change_seq) + 1000;      /* (a read that began after every change) */
+
+    /* no answer is awaited: the same version changes nothing; another one, or one read before the change, does */
+    inv_ent_t *e = fo_entry(io, z, false, false, true, 1, 0xD);
+    fev_push("default", z, 7, 1, d, now);
+    fev_drain(io, -1);
+    CHECK(!e->dirty && !io->again && e->fetched);
+    fev_push("default", z, 7, 2, d, now);
+    fev_drain(io, -1);
+    CHECK(e->dirty && io->again && e->serial == 2);
+    e = fo_entry(io, z, false, true, true, 1, 0xD);
+    fev_push("default", z, 7, 1, d, e->changed_at - 1);
+    fev_drain(io, 5);                                            /* (a diff of another view compares now) */
+    CHECK(e->dirty && io->again);
+    e = fo_entry(io, z, false, true, true, 1, 0xD);
+    fev_push("default", z, 7, 1, d, e->changed_at - 1);
+    fev_drain(io, 0);                                            /* (the diff of this view: it compares the zone itself) */
+    CHECK(e->dirty && !io->again);
+
+    /* a summary was sent for a change and the zone was read meanwhile, with the serial of the summary: nobody can tell whether the change is in it */
+    e = fo_entry(io, z, true, true, false, 1, 0);
+    fev_push("default", z, 7, 1, d, now);
+    fo_answer(io, z, KDB_ST_APPLIED);
+    CHECK(!e->has_pend && e->dirty && io->again);
+    e = fo_entry(io, z, true, false, false, 1, 0);              /* (not for a change: the same version) */
+    fev_push("default", z, 7, 1, d, now);
+    fo_answer(io, z, KDB_ST_APPLIED);
+    CHECK(!e->has_pend && !e->dirty && !io->again);
+    /* the zone was sent whole: its digest tells */
+    e = fo_entry(io, z, true, true, true, 1, 0xD);
+    fev_push("default", z, 7, 1, d, now);
+    fo_answer(io, z, KDB_ST_APPLIED);
+    CHECK(!e->dirty && !io->again);
+    e = fo_entry(io, z, true, true, true, 1, 0xE);
+    fev_push("default", z, 7, 1, d, now);
+    fo_answer(io, z, KDB_ST_APPLIED);
+    CHECK(e->dirty && io->again);
+
+    /* the Backend has the data of the serial of the summary ("unchanged"): after a change that is no proof that it is the new data */
+    e = fo_entry(io, z, true, true, false, 1, 0);
+    fo_answer(io, z, KDB_ST_UNCHANGED);
+    CHECK(e->dirty && e->resident && io->again);
+    e = fo_entry(io, z, true, false, false, 1, 0);
+    fo_answer(io, z, KDB_ST_UNCHANGED);
+    CHECK(!e->dirty && e->resident && !io->again);
+
+    /* the queue is full: the zones that changed since the read of a dropped event began are sent whole, the others are not */
+    e = fo_entry(io, z, false, true, true, 1, 0xD);
+    inv_ent_t *b = fo_entry(io, "b.test.", false, false, true, 1, 0xD);
+    atomic_store(&g_fev_n, FEV_MAX);
+    fev_push("default", z, 7, 1, d, e->changed_at - 1);
+    atomic_store(&g_fev_n, 0);
+    fev_drain(io, -1);
+    CHECK(e->dirty && io->again && !b->dirty);
+    e = fo_entry(io, z, false, true, true, 1, 0xD);
+    fev_drain(io, -1);                                           /* (once) */
+    CHECK(!e->dirty && !io->again);
+
+    inv_free(&io->inv);
+    free(io->vnames[0]);
+    free(io->vnames);
+    free(io->vst);
+    free(io->idx_slot);
+    free(io);
+}
+
 static void test_status_entry(void) {
     printf("AUTO_STATUS entry (B11)\n");
     struct lio *io = calloc(1, sizeof(*io));
@@ -7757,6 +7864,7 @@ int main(int argc, char **argv) {
     test_catalog_loader();
     test_scan_in();
     test_find_zones_classes();
+    test_fetch_order();
     test_fetch_batch();
     test_fetch_bad_cells();
     test_bad_rows();

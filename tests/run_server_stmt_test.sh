@@ -470,7 +470,7 @@ if wait_serial "$SNP" np.test 5 25; then pass "P1: the nested list 'inner' has n
 else fail "P1: np.test was not transferred: the nested list did not take the enclosing list's port"; fi
 
 # ------------------------------------------------------------------------------------------------ F: transfer-format, provide-ixfr, max-udp-size
-perl -e 'print "\$TTL 300\n\$ORIGIN big.test.\n\@ IN SOA ns1 hostmaster 2 3600 600 86400 60\n\@ IN NS ns1\nns1 IN A 192.0.2.1\n"; for my $i (1..40) { printf "h%d IN A 192.0.2.%d\n", $i, $i } for my $i (1..8) { printf "t IN TXT \"%s\"\n", "x" x 100 }' > "$W/big.zone"
+perl -e 'print "\$TTL 300\n\$ORIGIN big.test.\n\@ IN SOA ns1 hostmaster 2 3600 600 86400 60\n\@ IN NS ns1\nns1 IN A 192.0.2.1\n"; for my $i (1..40) { printf "h%d IN A 192.0.2.%d\n", $i, $i } for my $i (1..8) { printf "t IN TXT \"%d%s\"\n", $i, "x" x 99 }' > "$W/big.zone"
 for n in pf1 pf2; do
     p=$PF1; [ $n = pf2 ] && p=$PF2
     {
@@ -496,10 +496,14 @@ s1=$($M probe --port "$PF1" --name big.test --qtype IXFR --serial 2 | sed -n 's/
 s2=$($M probe --port "$PF2" --name big.test --qtype IXFR --serial 2 | sed -n 's/.* soa=\(.*\)$/\1/p' | tr ',' '\n' | grep -c .)
 if [ "$s2" -gt 2 ] && [ "$s1" -le 2 ]; then pass "F2: provide-ixfr no in the server statement: the IXFR is answered with the whole zone ($s1 SOA RRs), otherwise with differences ($s2 SOA RRs)"
 else fail "F2: IXFR answers: provide-ixfr no gave $s1 SOA RRs, default gave $s2"; "$M" probe --port "$PF2" --name big.test --qtype IXFR --serial 2 | head -3; fi
-tc() { "$DAG" @127.0.0.1 -p "$1" t.big.test TXT +bufsize=4096 +ignore +nohexdump +time=10 +tries=1 2>&1 | grep -c ";; flags:.* tc"; }
+tc() { # yes / no: the answer has TC=1; "no answer": none came, however often it was asked
+    "$DAG" @127.0.0.1 -p "$1" t.big.test TXT +bufsize=4096 +ignore +nohexdump +time=5 +tries=4 > "$W/tc.out" 2>&1
+    if grep -q ";; flags:.* tc" "$W/tc.out"; then echo yes; elif grep -q ";; flags:" "$W/tc.out"; then echo no; else echo "no answer"; fi
+    mv "$W/tc.out" "$W/tc.$1"
+}
 c1=$(tc "$PF1"); c2=$(tc "$PF2")
-if [ "$c1" -ge 1 ] && [ "$c2" -eq 0 ]; then pass "F3: max-udp-size 512 in the server statement: the UDP answer to a client that offers 4096 is cut (TC); otherwise it fits"
-else fail "F3: max-udp-size: truncated with the statement=$c1 (expected 1), without=$c2 (expected 0)"; fi
+if [ "$c1" = yes ] && [ "$c2" = no ]; then pass "F3: max-udp-size 512 in the server statement: the UDP answer to a client that offers 4096 is cut (TC); otherwise it fits"
+else fail "F3: max-udp-size: truncated with the statement: $c1 (expected yes), without: $c2 (expected no)"; head -12 "$W/tc.$PF1" "$W/tc.$PF2"; fi
 
 # ------------------------------------------------------------------------------------------------ C: NOTIFY over TCP
 # `tcp-only yes` in a server statement sends the NOTIFY over TCP; otherwise it is UDP, and a NOTIFY that got no usable answer is made once

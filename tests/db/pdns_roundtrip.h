@@ -130,6 +130,16 @@ static char **rt_sorted_lines(const zone_arena_t *a, size_t *n_out) {
     return v;
 }
 
+/* the RRs an image has of these lines: one of each (RFC 2181 section 5) */
+static size_t rt_unique_lines(char **v, size_t n) {
+    size_t k = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (k > 0 && strcmp(v[k - 1], v[i]) == 0) free(v[i]);
+        else v[k++] = v[i];
+    }
+    return k;
+}
+
 static void rt_free_lines(char **v, size_t n) {
     for (size_t i = 0; i < n; i++) free(v[i]);
     free(v);
@@ -226,7 +236,10 @@ static bool pdns_roundtrip(pdns_zone_t *z, rt_info_t *info, char *why, size_t wh
         if (((zflags & KDB_ZF_PRESIGNED) != 0) != ((z->flags & PDNS_F_PRESIGNED) != 0)) RT_FAIL("ZONE_BEGIN flags 0x%x, the zone presigned flag is %d", zflags, (int)((z->flags & PDNS_F_PRESIGNED) != 0));
         if (((zflags & KDB_ZF_TINYDNS) != 0) != ((zi->flags & ZONE_IMAGE_F_TINYDNS) != 0)) RT_FAIL("ZONE_BEGIN flags 0x%x, the image says tinydns %d", zflags, (int)((zi->flags & ZONE_IMAGE_F_TINYDNS) != 0));
         if ((z->flags & PDNS_F_TINYDNS) && !(zflags & KDB_ZF_TINYDNS)) RT_FAIL("ZONE_BEGIN flags 0x%x lack the tinydns bit", zflags);
-        if (zi->n_rrs != z->arena.count) RT_FAIL("the image has %u RRs, the zone %zu", (unsigned)zi->n_rrs, z->arena.count);
+        want = rt_sorted_lines(&z->arena, &nwant);
+        if (!want) RT_FAIL("out of memory");
+        nwant = rt_unique_lines(want, nwant);
+        if (zi->n_rrs != nwant) RT_FAIL("the image has %u RRs, the zone %zu", (unsigned)zi->n_rrs, nwant);
     }
     if (zone_image_thaw((const zone_image_t *)img, &standby) != 0) RT_FAIL("thaw failed");
     {
@@ -236,12 +249,11 @@ static bool pdns_roundtrip(pdns_zone_t *z, rt_info_t *info, char *why, size_t wh
         free(tout);
         if (!same) RT_FAIL("the tag and location definitions that came out are not the ones that went in");
     }
-    if (standby.count != z->arena.count) RT_FAIL("%zu RRs came back, %zu went in", standby.count, z->arena.count);
+    if (standby.count != nwant) RT_FAIL("%zu RRs came back, %zu went in", standby.count, nwant);
     if (standby.count == 0) RT_FAIL("an image without RRs");
 
-    want = rt_sorted_lines(&z->arena, &nwant);
     got = rt_sorted_lines(&standby, &ngot);
-    if (!want || !got) RT_FAIL("out of memory");
+    if (!got) RT_FAIL("out of memory");
     for (size_t i = 0; i < nwant; i++)
         if (strcmp(want[i], got[i]) != 0) RT_FAIL("RR differs: in '%.150s' out '%.150s'", want[i], got[i]);
     ok = true;

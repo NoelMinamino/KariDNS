@@ -25,6 +25,7 @@
 #define CTL_ERR_IO (-4)           /* a storage callback failed */
 #define CTL_ERR_NOT_FOUND (-5)
 #define CTL_ERR_LIMIT (-6)
+#define CTL_ERR_AGAIN (-7)        /* the storage of a bulk object has to be asked again later (ctl_bulk.h) */
 
 /* --- times: microseconds.  mono never goes back, wall is UTC since 1970 --------------------------------------------------------- */
 typedef struct {

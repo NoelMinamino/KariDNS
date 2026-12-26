@@ -328,6 +328,7 @@ static void zi_lint_policy(const zi_t *z, zone_lint_in_t *lin) {
     lin->ecs_tag_count = z->o.n_ecs_tags;
     lin->loc_tags = z->o.loc_tags;
     lin->loc_tag_count = z->o.n_loc_tags;
+    lin->soa_rows = true;
 }
 
 /* `karicheck zone` on the parsed zone, in its order (tools/admin/karicheck.c check_zone_run), without the options of a server configuration (every

@@ -5,7 +5,7 @@
 # such reads, the background took every turn of the one worker and 62 of 600 queries were answered.  Checked, loader-threads 1 (the default), an empty store, 40 queries a second for all zones, for reads of 50, 200 and 350 ms:
 #   - the queries are answered (park-timeout 800, the default)
 #   - 130 queries a second with reads of 100 ms: the one worker reads for 16 queries at a time (fetch-concurrency 16), 160 a second, and has not a quarter of its time to give away; the fill still goes on, slowly
-#   - the fill goes on meanwhile: more zones are stored than the queries asked for (not for 350 ms: queries would be lost by it, and the fill has a turn every 35 s only)
+#   - the fill goes on meanwhile: more zones are stored than the queries asked for (50 ms; with longer reads queries would be lost by it, and the fill has a turn every 20 to 35 s only: the number is told)
 # DB_BACKEND=postgresql (run_db_slow_fill_pg_test.sh): the same with PostgreSQL.
 # Needs root (the loader runs as another user) and karidns-dbloader-evict.
 . "$(dirname "$0")/lib_proc.sh"
@@ -148,10 +148,14 @@ for dg in ${SLOWFILL_DELAYS:-50:25 200:25 350:25 100:7.7}; do
     [ "${s0:-$NZ}" -lt $((NZ / 2)) ] || fail "the fill was nearly over before the queries came ($s0 of $NZ stored): the test says nothing"
     # (350 ms: near park-timeout on an idle host already; on one busy CPU most are lost without a fill too, so the number is only told)
     [ "${N:-0}" -gt 300 ] && [ "$OK" -ge $((N * 90 / 100)) ] && pass "the queries are answered during the fill: $(cat "$T/ask.out")" || if [ $delay -gt 250 ]; then echo "  [note] reads of $delay ms: $(cat "$T/ask.out")"; else fail "the queries during the fill: $(cat "$T/ask.out")"; fi
-    # (each query asks for one zone at the most)
+    # what the queries alone can have stored: the different zones among those they asked for; more than that is the fill (it was compared with the number of queries and 30, although some ask for the same zone)
+    D=$(printf "%s\n" $W | head -n "${N:-0}" | sort -u | wc -l | tr -d " ")
     if [ $gap != 25 ]; then [ $((s1 - s0)) -gt 0 ] && pass "the fill goes on: $((s1 - s0)) zones stored in the time of $N queries" || fail "the fill stands still"
-    else [ $delay -gt 250 ] ||
-    [ $((s1 - s0)) -gt $((N + 30)) ] && pass "the fill goes on while they come: $((s1 - s0)) zones stored in the time of $N queries" || fail "the fill stands still while queries come: $((s1 - s0)) zones stored in the time of $N queries"
+    # (a read of the fill that lasts more than 250 ms, the time in the database included, is followed by a rest of a hundred times as long (FQ_BG_SLOW_MS of the loader): with 200 ms and more there may be one in the
+    # 15 s, or none.  The rule itself is tested in test_db_sqlite3, fq_pick_share())
+    elif [ $delay -gt 100 ]; then echo "  [note] reads of $delay ms: $((s1 - s0)) zones stored in the time of $N queries for $D zones"
+    else
+    [ $((s1 - s0)) -gt $((D + 10)) ] && pass "the fill goes on while they come: $((s1 - s0)) zones stored in the time of $N queries for $D zones" || fail "the fill stands still while queries come: $((s1 - s0)) zones stored in the time of $N queries for $D zones"
     fi
     alive
 done

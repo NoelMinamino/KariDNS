@@ -431,7 +431,9 @@ static void test_catalog_image_check(void) {
     assert(cic("version TXT \"2\"\n", "@ NS invalid.\n", &n, why, sizeof(why)) == 0 && n == 0);                       /* no member: a catalog all the same */
     assert(cic("version TXT \"2\"\na.b.zones PTR x.test.\n", "@ NS invalid.\n", &n, why, sizeof(why)) == 0 && n == 0);     /* two labels below zones: no member node */
     assert(cic("u1.zones PTR m1.test.\n", "@ NS invalid.\n", &n, why, sizeof(why)) != 0 && strstr(why, "0 version") && n == 0);
-    assert(cic("version TXT \"2\"\nversion TXT \"2\"\n", "@ NS invalid.\n", &n, why, sizeof(why)) != 0 && strstr(why, "2 version"));
+    assert(cic("version TXT \"2\"\nversion TXT \"3\"\n", "@ NS invalid.\n", &n, why, sizeof(why)) != 0 && strstr(why, "2 version"));
+    /* the same RR twice is one RR (RFC 2181 section 5) */
+    assert(cic("version TXT \"2\"\nversion TXT \"2\"\nu1.zones PTR m1.test.\nu1.zones PTR M1.test.\ncoo.u1.zones PTR a.test.\ncoo.u1.zones PTR a.test.\n", "@ NS invalid.\n", &n, why, sizeof(why)) == 0 && n == 1);
     assert(cic("version TXT \"3\"\nu1.zones PTR m1.test.\n", "@ NS invalid.\n", &n, why, sizeof(why)) != 0 && strstr(why, "not \"2\""));
     assert(cic("version TXT \"2\"\nu1.zones PTR m1.test.\n", "", &n, why, sizeof(why)) != 0 && strstr(why, "no NS"));
     assert(cic("version TXT \"2\"\nu1.zones PTR m1.test.\nu1.zones PTR m2.test.\n", "@ NS invalid.\n", &n, why, sizeof(why)) != 0 && strstr(why, "more than one PTR"));

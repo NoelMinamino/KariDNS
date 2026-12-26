@@ -316,12 +316,18 @@ static uint32_t rrl_window(const rate_limit_config_t *cfg) {
 
 bool rrl_check_key(const void *client_addr_ptr, const rrl_key_t *key, const rate_limit_config_t *cfg,
                    bool *out_slip) {
-  *out_slip = false;
+  bool all;
+  return rrl_check_key_ex(client_addr_ptr, key, cfg, out_slip, &all);
+}
+
+bool rrl_check_key_ex(const void *client_addr_ptr, const rrl_key_t *key, const rate_limit_config_t *cfg,
+                      bool *out_slip, bool *out_all) {
+  *out_slip = *out_all = false;
   if (!cfg || !cfg->configured || !key) return true;
   const struct sockaddr *client_addr = (const struct sockaddr *)client_addr_ptr;
   if (!client_addr || (client_addr->sa_family != AF_INET && client_addr->sa_family != AF_INET6)) return true;
 
-  uint32_t rate = rrl_rate(cfg, key->cls);
+  uint32_t rate = key->only_all ? 0 : rrl_rate(cfg, key->cls);
   if (rate == 0 && cfg->all_per_second == 0) return true; // 0 means no limit
   if (rrl_is_exempt(client_addr, cfg)) return true;
 
@@ -344,8 +350,10 @@ bool rrl_check_key(const void *client_addr_ptr, const rrl_key_t *key, const rate
                   now_ms, &slip) == 0) {
       allow = false;
       *out_slip = slip;
+      *out_all = true;
     }
   }
+  if (key->cls == RRL_RESP_ERROR && !key->plugin) *out_slip = false;      /* BIND ns_client_error(): "Some error responses cannot be 'slipped', so don't try to slip any error responses" */
 
   if (cfg->log_only && !allow) {
     /* BIND logs once per limit episode, not once per response: at most one line a second here
@@ -374,7 +382,7 @@ bool rrl_check_key(const void *client_addr_ptr, const rrl_key_t *key, const rate
   if (!allow && logev_wanted(LOGC_RATE_LIMIT, 3)) {
     char ip_str[IP_TEXT_SIZE];
     if (client_ip_text(client_addr, ip_str) == 0) snprintf(ip_str, sizeof(ip_str), "?");
-    logev_post(LOGC_RATE_LIMIT, 3, ip_str, 0, "[RRL] response class %d: %s (%s, window %u s)", (int)key->cls, *out_slip ? "slipped (TC=1)" : "dropped",
+    logev_post(LOGC_RATE_LIMIT, 3, ip_str, 0, "[RRL] response class %d: %s (%s, window %u s)", (int)key->cls, *out_slip ? "slipped" : "dropped",
                rate > 0 && cfg->all_per_second > 0 ? "responses-per-second or all-per-second" : rate > 0 ? "the rate of its class" : "all-per-second", window_sec);
   }
 

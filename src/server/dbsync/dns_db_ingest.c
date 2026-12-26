@@ -3043,6 +3043,7 @@ static void on_inventory_req(ing_t *g) {
     protocol_error(g, "INVENTORY_REQ with the store protocol on");
     return;
   }
+  drain_all(g);                                         /* (a body of the loader before that is still being installed belongs in the list) */
   g->inv_active = true;
   memset(&g->inv_cur, 0, sizeof(g->inv_cur));
   g->inv_sent = 0;

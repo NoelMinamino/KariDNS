@@ -90,15 +90,17 @@ start_server() {
     return 1
 }
 
-# limited NAMES...: number of truncated (slipped) answers among the queries, sent back to back
+# limited NAMES...: number of truncated (slipped) answers among the queries, sent back to back; -1: a query got no answer at all (slip 1: a limited one is answered too).  +nocookie: a client that
+# sends a cookie gets BADCOOKIE, not TC=1 (run_rrl_cookie_test.sh)
 limited() { # $1 = source address, then the names
     src="$1"; shift
-    n=0
+    n=0; lost=0
     for q in "$@"; do
-        "$DAG" @127.0.0.1 -b "$src" -p "$PORT" "$q" A +time=1 +tries=1 +ignore +nohexdump > "$TMP_DIR/q.out" 2>&1
+        "$DAG" @127.0.0.1 -b "$src" -p "$PORT" "$q" A +time=3 +tries=1 +ignore +nocookie +nohexdump > "$TMP_DIR/q.out" 2>&1
+        grep -q "^;; flags:" "$TMP_DIR/q.out" || lost=1
         grep -q "^;; flags:.* tc" "$TMP_DIR/q.out" && n=$((n + 1))
     done
-    echo "$n"
+    [ $lost = 0 ] && echo "$n" || echo -1
 }
 
 echo "=== RRL keys like BIND (D-05) ==="

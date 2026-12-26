@@ -194,6 +194,38 @@ bool compare_records(const dns_record_t *a, const dns_record_t *b, bool ignore_t
   return eq;
 }
 
+uint16_t dns_record_class(const dns_record_t *rec) {
+  if (rec->class_val) return rec->class_val;
+  if (rec->class_str) {
+    if (strcasecmp(rec->class_str, "CH") == 0) return 3;
+    if (strcasecmp(rec->class_str, "NONE") == 0) return 254;
+    if (strcasecmp(rec->class_str, "ANY") == 0) return 255;
+  }
+  return 1;
+}
+
+bool dns_record_same_hash(const dns_record_t *r, uint64_t *out) {
+  uint8_t small[512], *buf = small;
+  long len = dns_record_canonical_rdata(r, small, sizeof(small));
+  if (len < 0) {
+    buf = malloc(65535);
+    if (!buf) return false;
+    len = dns_record_canonical_rdata(r, buf, 65535);
+  }
+  const uint64_t w[3] = { (uint64_t)r->type_code << 32 | (uint64_t)(uint8_t)r->tinydns_loc[0] << 16 | (uint64_t)(uint8_t)r->tinydns_loc[1] << 8 | (r->tinydns_ttl_countdown ? 1 : 0), (uint64_t)r->tinydns_ttd,
+                          (uint64_t)len };
+  uint64_t h = zone_build_hash(r->name, 0);
+  if (r->ecs_subnet_tag) h = zone_build_hash(r->ecs_subnet_tag, h ^ 1);
+  if (r->bind_location_tag) h = zone_build_hash(r->bind_location_tag, h ^ 2);
+  h = zone_build_hash_data(w, sizeof(w), h);
+  if (len > 0) h = zone_build_hash_data(buf, (size_t)len, h);
+  for (int k = 0; len < 0 && k < r->rdata_count; k++)            /* (RDATA that cannot be encoded: only the same text is equal) */
+    if (r->rdata[k]) h = zone_build_hash(r->rdata[k], h);
+  if (buf != small) free(buf);
+  *out = h;
+  return true;
+}
+
 bool record_exists_in_arena(zone_arena_t *arena, const dns_record_t *target) {
   if (!arena->hash_table) return false;
   if (!target->name) return false;
@@ -3406,9 +3438,11 @@ size_t hex_to_bytes(const char *hex, uint8_t *out, size_t max_out) {
 /* RFC 5155 §3.1.7: every Next Hashed Owner Name is the owner hash of the following RR in hash order, and the last RR
  * points back to the first, so a complete chain covers every possible hash. */
 static bool nsec3_chain_complete(const nsec3_chain_t *ch) {
-  for (size_t i = 0; i < ch->count; i++) {
-    const nsec3_index_entry_t *next = &ch->entries[(i + 1) % ch->count];
-    const dns_record_t *rec = ch->entries[i].rec;
+  const nsec3_index_entry_t *next = ch->entries;
+  for (size_t i = ch->count; i-- > 0; ) {
+    const nsec3_index_entry_t *const e = &ch->entries[i];
+    if (i + 1 < ch->count && cmp_nsec3_hash(e->hash, e->hash_len, e[1].hash, e[1].hash_len) != 0) next = &e[1];   /* (an RR that the zone holds twice has the same next one) */
+    const dns_record_t *rec = e->rec;
     char nh_buf[128];
     const char *nh = NULL;
     if (rec->generic_data) {
@@ -4143,14 +4177,47 @@ static int zl_cmp_u16(const void *a, const void *b) {
   return x < y ? -1 : x > y;
 }
 
+/* The RRs of the zone, one that it holds twice counted once: the number of RRs zone_image_freeze() keeps.  It has a table of its own: a zone that comes by
+ * transfer has no index here, and the chains of one that an IXFR changed are not whole (ixfr_chain_split()).  false: out of memory */
+static bool zone_arena_count_rrs(const zone_arena_t *arena, size_t *out) {
+  size_t size = 64, n = 0;
+  while (size < arena->count * 2) size *= 2;
+  uint64_t *tab = arena->count < UINT32_MAX ? calloc(size, sizeof(*tab)) : NULL;      /* the upper half of the hash << 32 | record + 1; 0 = empty */
+  bool ok = tab != NULL;
+  for (size_t i = 0; ok && i < arena->count; i++) {
+    const dns_record_t *r = &arena->records[i];
+    uint64_t h;
+    if (!r->name) continue;
+    if (!(ok = dns_record_same_hash(r, &h))) break;
+    size_t s = h & (size - 1);
+    for (; tab[s]; s = (s + 1) & (size - 1)) {
+      const dns_record_t *o = &arena->records[(uint32_t)tab[s] - 1];
+      if (tab[s] >> 32 == h >> 32 && dns_record_class(o) == dns_record_class(r) && compare_records(o, r, true)) break;
+    }
+    if (tab[s]) continue;
+    tab[s] = (h >> 32) << 32 | (uint32_t)(i + 1);
+    n++;
+  }
+  free(tab);
+  *out = n;
+  return ok;
+}
+
 /* max-records, max-records-per-type, max-types-per-name, max-zone-ttl (BIND 9.20: lib/dns/zone.c, rbtdb.c overmaxtype(), dns_rdataslab_fromrdataset(),
  * lib/dns/master.c DNS_MASTER_CHECKTTL).  Runs on the built zone (build_zone_index() done: the name hash chains are used to group the records of a
  * name).  Ordinary process code: it allocates, so it is for the load, never for a query. */
 int zone_arena_check_limits(const zone_arena_t *arena, const zone_limits_t *lim, char *err, size_t errlen) {
   if (!arena || !arena->records || !lim) return 0;
   if (lim->max_records && arena->count > lim->max_records) {
-    snprintf(err, errlen, "the zone has %zu records, more than max-records %llu", arena->count, (unsigned long long)lim->max_records);
-    return -1;
+    size_t n;                     /* (counted without the copies only here: a zone within the limit with them is within it without) */
+    if (!zone_arena_count_rrs(arena, &n)) {
+      snprintf(err, errlen, "out of memory counting the records of the zone (max-records %llu)", (unsigned long long)lim->max_records);
+      return -1;
+    }
+    if (n > lim->max_records) {
+      snprintf(err, errlen, "the zone has %zu records, more than max-records %llu", n, (unsigned long long)lim->max_records);
+      return -1;
+    }
   }
   if (lim->max_zone_ttl) {
     for (size_t i = 0; i < arena->count; i++) {
@@ -4214,13 +4281,16 @@ int zone_arena_check_soa_set(const zone_arena_t *arena, const char *zone, char *
   size_t nsoa = 0;
   bool restricted = false, signed_zone = false;
   uint32_t serial = 0;
+  const dns_record_t *first = NULL;
   for (size_t i = 0; i < arena->count; i++) {
     const dns_record_t *r = &arena->records[i];
     if (r->type_code == 46 || r->type_code == 48 || r->type_code == 47 || r->type_code == 50) signed_zone = true;
     if (r->type_code != 6 || !r->name || !domain_names_match_ci(r->name, zone)) continue;
     uint32_t s;
     if (!dns_record_soa_serial(r, &s)) continue;
+    if (first && compare_records(first, r, true)) continue;      /* the same RR again is one RR (RFC 2181 section 5) */
     if (nsoa++ == 0) {
+      first = r;
       serial = s;
     } else if (s != serial) {
       snprintf(err, errlen, "the SOA records of zone '%s' have different serials (%u and %u); a zone has one serial (RFC 2181 §6.1)",

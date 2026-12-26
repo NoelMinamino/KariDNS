@@ -24,6 +24,12 @@ static ctl_call_t *g_held;
 static ctl_bulk_t g_bulk[2];
 static bool g_bulk_used[2];
 static uint8_t g_obj[3 * 16384 + 100];
+static unsigned g_dry, g_dice;                   /* so many of 128 calls say AGAIN: the object is not there yet */
+
+static bool waits(void) {
+    g_dice = g_dice * 1103515245u + 12345u;
+    return (g_dice >> 16) % 128 < g_dry;
+}
 
 static void exec(void *arg, ctl_call_t *k, ctl_now_t now, const uint8_t *body, size_t len) {
     (void)arg;
@@ -37,16 +43,28 @@ static void exec(void *arg, ctl_call_t *k, ctl_now_t now, const uint8_t *body, s
 static int obj_read(void *arg, uint64_t off, uint8_t *p, size_t n) {
     (void)arg;
     MUST(off + n <= sizeof(g_obj));
+    if (waits()) {
+        memset(p, 0xee, n);
+        return CTL_ERR_AGAIN;
+    }
     memcpy(p, g_obj + off, n);
     return CTL_OK;
 }
 static int obj_write(void *arg, uint64_t off, const uint8_t *p, size_t n) {
     (void)arg;
     MUST(off + n <= sizeof(g_obj));
+    if (waits()) return CTL_ERR_AGAIN;
     memcpy(g_obj + off, p, n);
     return CTL_OK;
 }
 static const ctl_bulk_io_t IO = { obj_read, obj_write, NULL };
+static int describe(ctl_bulk_desc_t *d) {        /* (all of it has to be there) */
+    const unsigned dry = g_dry;
+    g_dry = 0;
+    const int r = ctl_bulk_describe(C, &IO, d);
+    g_dry = dry;
+    return r;
+}
 
 static void bulk_streams(uint64_t mono) {
     for (int i = 0; i < CTL_STREAMS; i++) {
@@ -64,7 +82,7 @@ static void bulk_streams(uint64_t mono) {
         int ok = CTL_ERR;
         if (type == CTL_B_GET) {
             d.total_len = sizeof(g_obj);
-            if (d.chunk_size == 16384 && ctl_bulk_describe(C, &IO, &d) == CTL_OK && !g_bulk_used[at]) ok = ctl_bulk_give(&g_bulk[at], C, &S.conn, s, mono, &d, &IO);
+            if (d.chunk_size == 16384 && describe(&d) == CTL_OK && !g_bulk_used[at]) ok = ctl_bulk_give(&g_bulk[at], C, &S.conn, s, mono, &d, &IO);
         } else if (!g_bulk_used[at]) {
             d.start_chunk = 0;
             ok = ctl_bulk_take(&g_bulk[at], C, &S.conn, s, mono, &d, sizeof(g_obj), &IO);
@@ -151,7 +169,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (!C) ctl_crypto_new(&C);
     MUST(C);
     ctl_now_t now = { 100 * CTL_SEC, 1700000000 * CTL_SEC };
-    const bool initiator = u8(&in) & 1;
+    const uint8_t first = u8(&in);
+    const bool initiator = first & 1;
+    g_dry = first >> 1;
+    g_dice = first;
     ctl_params_t mine, theirs;
     ctl_traffic_t t;
     ctl_peer_budget_t b;
@@ -194,7 +215,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             else if (!g_bulk_used[0]) {
                 ctl_bulk_desc_t d = { .object_type = CTL_BULK_TYPE_TEST, .chunk_size = 16384, .total_len = sizeof(g_obj) };
                 if (op & 64) g_bulk_used[0] = ctl_bulk_get(&g_bulk[0], C, &S.conn, now.mono, &d, NULL, sizeof(g_obj), &IO) == CTL_OK;
-                else g_bulk_used[0] = ctl_bulk_describe(C, &IO, &d) == CTL_OK && ctl_bulk_put(&g_bulk[0], C, &S.conn, now.mono, &d, &IO) == CTL_OK;
+                else g_bulk_used[0] = describe(&d) == CTL_OK && ctl_bulk_put(&g_bulk[0], C, &S.conn, now.mono, &d, &IO) == CTL_OK;
             }
             break;
         }

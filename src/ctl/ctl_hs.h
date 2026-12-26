@@ -51,7 +51,7 @@ typedef struct {
     uint8_t name_i[CTL_NAME_LEN];
     ctl_addr_t remote, local;
     uint64_t last_sent;                          /* the largest timestamp used so far; the caller loads it */
-    int (*save_last_sent)(void *arg, uint64_t ts);       /* durable */
+    int (*save_last_sent)(void *arg, uint64_t ts, uint64_t *mono);       /* durable; *mono: the time after that, a slow disk takes seconds */
     ctl_send_fn send;
     void *arg;
     ctl_attempt_t *att[2];                       /* the newest first: an answer to either is accepted */
@@ -100,7 +100,8 @@ typedef struct {
     int (*save_server)(void *arg, const uint8_t *seed, const uint8_t *next);      /* server.key; next NULL: none */
     ctl_replay_write_fn write_replay;
     ctl_exec_fn exec;                                            /* the operations of the server process */
-    void (*bulk)(void *arg, ctl_session_t *s, ctl_now_t now);    /* bulk streams; NULL: every transfer is refused */
+    void (*bulk)(void *arg, ctl_session_t *s, ctl_now_t now);    /* bulk streams, after each packet and at least once a second; NULL: every transfer is refused */
+    void (*session_end)(void *arg, ctl_session_t *s);            /* it is freed next, whatever ends it: every transfer of it has to be freed now.  No call of ctl_resp_*() from here */
     void (*log)(void *arg, int level, const char *text);
     void *arg;
 } ctl_resp_cb_t;

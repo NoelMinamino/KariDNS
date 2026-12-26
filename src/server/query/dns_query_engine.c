@@ -39,6 +39,9 @@ static _Thread_local bool t_resolve_sibling_glue;
  * is not stored in the shared response cache; and the SERVFAIL gets an extended error */
 static _Thread_local bool t_resolve_alias_expanded;
 static _Thread_local bool t_resolve_alias_failed;
+/* The answer followed a CNAME or a DNAME.  Which zone of the client's view holds the target is not in the cache key: a zone can come later (database, catalog, reconfig), and
+ * another view that shares this zone can have one.  Such an answer is stored with a mark, and a hit looks the targets up again (rcache_chain_same()) */
+static _Thread_local bool t_resolve_chained;
 /* The answer reads another zone of the view than the one the query was routed to (a CNAME / DNAME chain, the glue of an NS / MX / SRV target) and that
  * zone is a secondary whose SOA EXPIRE has passed (RFC 1034 §4.3.5, RFC 1035 §3.3.13).  The routed zone's own expiry is decided in process_query_body()
  * before the lookup; this is the same decision for a zone the lookup reaches.  xzone_expired: the chain leads into such a zone that does not serve stale
@@ -505,6 +508,17 @@ static int append_additional_from_zone(const zone_image_t *img, const char *apex
   return total;
 }
 
+/* No other zone of the view has an address for `target` now.  Does a zone that comes later give the version of this zone a new generation (zone_glue_refresh_dependents()), so that the
+ * cached answer goes?  Only for the targets in the version's list.  There is none when additional-from-auth was not yes when the version was made (a reconfig does not make it again),
+ * and it ends at MAX_PRELINK_TARGETS; only a full list is searched. */
+static bool glue_target_watched(const zone_glue_t *g, const char *target) {
+  if (!g) return false;
+  if (!g->cut) return true;
+  for (int i = 0; i < g->count; i++)
+    if (domain_names_match_ci(g->targets[i], target)) return true;
+  return false;
+}
+
 /* Additional-section addresses ignore ECS data (RFC 7871 §7.4: "Addresses in the Additional section SHOULD therefore ignore ECS
  * data"; §7.3.1: a resolver does not tie them to a network, so a tailored address would be cached for every client): the records
  * are chosen as for a query without ECS, i.e. only the ones without an ECS tag ($ECS-SUBNET default / none).  Location tags and
@@ -568,10 +582,11 @@ STATIC_TEST bool append_glue_records(const zone_image_t *img, const char *target
       t_resolve_sibling_glue = true;
       bg_fetch_nonresident(sib_ctx->view, &sib_pel);
     }
+    if (!sib_entry && !t_resolve_sibling_glue && !glue_target_watched(sib_ctx->glue, target)) t_resolve_sibling_glue = true;
     if (sib_entry) {
       zone_version_t *sib_arena = atomic_load_explicit(&sib_entry->rcu.active, memory_order_acquire);
       const zone_image_t *sib = sib_arena ? sib_arena->image : NULL;
-      if (sib != img) t_resolve_sibling_glue = true; /* C1: the answer depends on another zone's version: not cached */
+      if (sib != img || (!t_resolve_sibling_glue && !glue_target_watched(sib_ctx->glue, target))) t_resolve_sibling_glue = true; /* C1: the answer depends on another zone's version: not cached */
       /* allow-query of the sibling zone: no glue from a zone this client may not query */
       if (sib && sib != img && sib_ctx->cfg && sib_ctx->cfg->acl_query_active &&
           !zone_query_permitted(sib_ctx->cfg, zone_entry_config(sib_ctx->cfg, sib_entry), sib_ctx->view->name, sib_ctx->client_ip))
@@ -1430,7 +1445,7 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
   qn_visited_t visited;
   visited.n = 0;
   glue_list_t glue;
-  const glue_sibling_ctx_t sib_ctx = { view, cfg, client_ip };
+  const glue_sibling_ctx_t sib_ctx = { view, cfg, client_ip, *current_zone_ptr ? (*current_zone_ptr)->glue : NULL };
   glue.count = 0;
   /* lib/ns/query.c ns_query_start(): an NS question always gets the NS authority and the glue, whatever minimal-responses says */
   if (num_qtypes >= 1 && qtypes[0] == 2) minimal_mode = MINIMAL_NO;
@@ -1872,6 +1887,7 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
 
     // ==== フェーズ5: CNAMEチェーン処理・クロスゾーン切り替え ====
     if (cname_followed) {
+      t_resolve_chained = true;
       /* X-27, RFC 1034 §4.3.2 step 3a: CNAME/DNAME の後は新しい QNAME で step 1 からやり直す。step 2 で
        * 「QNAME に最も近い祖先のゾーン」を選ぶので、対象が今のゾーンの下でも、同じビューに子ゾーンが
        * あればそちらで答える (以前は親ゾーンに留まり、子への委任を返していた)。DS は R-32 の規則で
@@ -1891,6 +1907,8 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
         return;
       }
       if (!new_db_entry || new_db_entry->kind == ZONE_KIND_FORWARD || new_db_entry->kind == ZONE_KIND_PROGRAM) {
+        /* (a forward or program zone below this zone's apex: rcache_chain_same() takes a target inside the zone for one that the zone itself answered) */
+        if (domain_name_is_at_or_below(current_qname, db_entry->domain)) t_resolve_crossed_zone = true;
         WC_PROOFS_AT_STOP();
         return;
       }
@@ -2957,20 +2975,72 @@ bool db_start_gate_silent(const char *view) {
 /* X-20: 直前の要求の TSIG の状態 (鍵は設定スナップショット内)。RRL の slip 応答の署名に使う */
 static _Thread_local tsig_request_t t_query_tsig;
 
+bool qe_rrl_allows(const void *client_addr, const uint8_t *res, size_t res_len, const char *qname, uint16_t qtype, uint16_t qclass, const rate_limit_config_t *cfg, bool *out_slip) {
+  query_rrl_info_t *const q = &t_query_rrl_info;
+  *out_slip = q->slip_tc = false;
+  if (!cfg || !cfg->configured || q->exempt) return true;
+  const bool only_all = q->uncounted || (q->cookie == QE_RRL_COOKIE_VALID && get_rrl_class(res, res_len) != RRL_RESP_ERROR);
+  if (only_all && cfg->all_per_second == 0) return true;
+  /* D-05: BIND と同じキー (クライアントのプレフィックス + 応答の種類 + 名前) */
+  rrl_key_t key;
+  char name[DNS_NAME_TEXT_SIZE];
+  rrl_make_key(&key, res, res_len, qname, qtype, qclass, q->zone, q->wildcard, name, sizeof(name));
+  key.scope = q->scope;                                  /* the view counts apart */
+  key.plugin = q->plugin;
+  key.only_all = only_all;
+  return rrl_check_key_ex(client_addr, &key, cfg, out_slip, &q->slip_tc);
+}
+
+/* res[0..len): the header, the question up to q_end and the OPT RR.  BADCOOKIE (RFC 7873 section 8: 23, 1 in the OPT and 7 in the header), AA, AD and TC off, as BIND's query_checkrrl() makes it.
+ * false, and nothing is changed: no OPT, or no server cookie in it (none could be made): the client could not do better the next time, TC=1 is of more use to it */
+static bool rrl_slip_badcookie(uint8_t *res, size_t len, size_t q_end) {
+  if (len < q_end + 11 || res[q_end] != 0 || ((res[q_end + 1] << 8) | res[q_end + 2]) != 41) return false;
+  const size_t end = q_end + 11 + (size_t)((res[q_end + 9] << 8) | res[q_end + 10]);
+  bool has = false;
+  for (size_t o = q_end + 11; o + 4 <= end && end <= len;) {
+    const size_t ol = (size_t)((res[o + 2] << 8) | res[o + 3]);
+    has = has || (((res[o] << 8) | res[o + 1]) == 10 && ol > 8);
+    o += 4 + ol;
+  }
+  if (!has) return false;
+  res[2] &= (uint8_t)~0x06;
+  res[3] = (uint8_t)((res[3] & 0xD0) | 0x07);
+  res[q_end + 5] = 1;
+  return true;
+}
+
+unsigned dns_response_rcode(const uint8_t *res, size_t len) {
+  if (len < DNS_HEADER_SIZE) return 0;
+  const unsigned low = res[3] & 0x0F;
+  size_t off = DNS_HEADER_SIZE, next;
+  for (unsigned i = (unsigned)((res[4] << 8) | res[5]); i > 0; i--) {
+    if (skip_wire_name(res, len, off, &next) != 0 || next + 4 > len) return low;
+    off = next + 4;
+  }
+  const unsigned before = (unsigned)((res[6] << 8) | res[7]) + (unsigned)((res[8] << 8) | res[9]), all = before + (unsigned)((res[10] << 8) | res[11]);
+  for (unsigned i = 0; i < all; i++) {
+    if (skip_wire_name(res, len, off, &next) != 0 || next + 10 > len) return low;
+    if (i >= before && res[off] == 0 && ((res[next] << 8) | res[next + 1]) == 41) return (unsigned)res[next + 4] << 4 | low;
+    off = next + 10 + (size_t)((res[next + 8] << 8) | res[next + 9]);
+  }
+  return low;
+}
+
 size_t dns_rrl_slip_response(uint8_t *res, size_t res_len, size_t buf_cap) {
   if (res_len < DNS_HEADER_SIZE) return res_len;
-  res[2] |= 0x02; // TC=1
   /* 質問の終わりは応答自身から求める (要求の質問を写していない応答 (QDCOUNT=0 の FORMERR など) でも
    * OPT の途中で切らない)。質問セクションまで切り詰めるが、OPT は残す (RFC 6891 §7) */
   size_t q_end;
   size_t len;
   if (question_end_strict(res, res_len, (uint16_t)((res[4] << 8) | res[5]), &q_end)) {
     len = dns_truncate_keep_opt(res, res_len, q_end);
+    if (t_query_rrl_info.cookie != QE_RRL_COOKIE_CLIENT || t_query_rrl_info.slip_tc || !rrl_slip_badcookie(res, len, q_end)) res[2] |= 0x02; // TC=1
   } else {
     /* A relayed answer (a forward zone, a program zone) whose question section is malformed or runs past the message: where its question ends
      * and where an OPT RR starts cannot be told, so nothing of the payload is kept (get_question_end_offset() would give res_len here and
      * dns_truncate_keep_opt() would leave all of it: no slip, and stale bytes after the counts).  The header alone with TC=1 and every count 0
      * (RFC 1035 §4.1.1: the counts say what follows; TC=1: the client asks again over TCP, RFC 1035 §4.2.1). */
+    res[2] |= 0x02;
     memset(res + 4, 0, DNS_HEADER_SIZE - 4);
     len = DNS_HEADER_SIZE;
   }
@@ -3360,12 +3430,14 @@ view_snapshot_t *select_view_dst(zone_db_snapshot_t *snap, const server_config_t
  * ========================================================================== */
 #define RCACHE_SET_ENTRIES 8
 #define RCACHE_SET_WORDS 128 /* データ領域 1 KiB */
+#define RCACHE_M_WILDCARD 1u /* marks of an entry: the answer came from a wildcard (RRL counts it so) */
+#define RCACHE_M_CHAIN 2u    /* the answer followed a CNAME / DNAME (rcache_chain_same()) */
 #define RCACHE_BODY_MAX 496  /* UDP 512 オクテットの応答から、ヘッダと最短の質問を除いた大きさ */
 
 typedef struct {
   _Atomic uint64_t tag;    /* 鍵の SipHash。0 = 空き */
   _Atomic uint64_t gen;    /* ゾーンのデータの版 */
-  _Atomic uint64_t counts; /* ancount | nscount << 16 | arcount << 32 | (wildcard answer) << 48 */
+  _Atomic uint64_t counts; /* ancount | nscount << 16 | arcount << 32 | marks (RCACHE_M_*) << 48 */
   _Atomic uint32_t meta;   /* qtype << 16 | 本体の長さ */
   _Atomic uint32_t off;    /* データ領域の語の位置 */
 } rcache_ent_t;
@@ -3424,7 +3496,7 @@ static rcache_set_t *rcache_set_of(uint64_t tag) {
 
 /* 見つかれば本体を dst に写して長さを返す。無い/入りきらない/書き込み中なら -1 */
 STATIC_TEST int rcache_lookup(uint64_t tag, uint64_t gen, uint16_t qtype, uint8_t *dst, size_t room,
-                         uint16_t *an, uint16_t *ns, uint16_t *ar, bool *wildcard) {
+                         uint16_t *an, uint16_t *ns, uint16_t *ar, unsigned *marks) {
   rcache_set_t *set = rcache_set_of(tag);
   uint32_t s1 = atomic_load_explicit(&set->seq, memory_order_acquire);
   if (s1 & 1) return -1;
@@ -3449,14 +3521,14 @@ STATIC_TEST int rcache_lookup(uint64_t tag, uint64_t gen, uint16_t qtype, uint8_
     *an = (uint16_t)counts;
     *ns = (uint16_t)(counts >> 16);
     *ar = (uint16_t)(counts >> 32);
-    *wildcard = (counts >> 48) & 1;
+    *marks = (unsigned)(counts >> 48);
     return (int)len;
   }
   return -1;
 }
 
 STATIC_TEST void rcache_store(uint64_t tag, uint64_t gen, uint16_t qtype, const uint8_t *body, size_t len,
-                         uint16_t an, uint16_t ns, uint16_t ar, bool wildcard) {
+                         uint16_t an, uint16_t ns, uint16_t ar, unsigned marks) {
   if (len == 0 || len > RCACHE_BODY_MAX) return;
   rcache_set_t *set = rcache_set_of(tag);
   uint32_t s0 = atomic_load_explicit(&set->seq, memory_order_relaxed);
@@ -3499,9 +3571,37 @@ STATIC_TEST void rcache_store(uint64_t tag, uint64_t gen, uint16_t qtype, const 
   atomic_store_explicit(&e->meta, ((uint32_t)qtype << 16) | (uint32_t)len, memory_order_relaxed);
   atomic_store_explicit(&e->off, off, memory_order_relaxed);
   atomic_store_explicit(&e->counts, (uint64_t)an | ((uint64_t)ns << 16) | ((uint64_t)ar << 32) |
-                        ((uint64_t)wildcard << 48), memory_order_relaxed);
+                        ((uint64_t)marks << 48), memory_order_relaxed);
   atomic_store_explicit(&set->head, off + words, memory_order_relaxed);
   atomic_store_explicit(&set->seq, s0 + 2, memory_order_release);
+}
+
+/* A cached answer that followed a CNAME / DNAME (res[body .. end), `an` answer RRs, for a name of `entry`): would the chain take the same way now, in this client's view?  The answers
+ * that are stored never left their zone, so every target inside the zone was answered by the zone itself and any other one ended the chain: it had no zone here, or one without data
+ * of its own (forward, program).  Only such answers pay for the lookups. */
+static bool rcache_chain_same(view_snapshot_t *view, const zone_db_entry_t *entry, uint16_t qtype, const uint8_t *res, size_t body, size_t end, uint16_t an) {
+  if (!view || !entry) return true;   /* (no view: the zone answers alone, resolve_name_answer()) */
+  size_t p = body;
+  for (uint16_t i = 0; i < an; i++) {
+    if (skip_wire_name(res, end, p, &p) != 0 || p + 10 > end) return false;
+    const uint16_t type = (uint16_t)((res[p] << 8) | res[p + 1]);
+    const size_t rdlen = (size_t)((res[p + 8] << 8) | res[p + 9]);
+    p += 10;
+    if (type == 5) {
+      char target[DNS_NAME_TEXT_SIZE];
+      size_t next;
+      if (expand_wire_name_to_buffer(res, end, p, &next, target, sizeof(target)) < 0) return false;
+      if (qtype != 43 && domain_names_match_ci(target, entry->domain)) { p += rdlen; continue; }   /* (the apex: no longer apex can hold it; DS: find_zone_for_query_zref() asks the parent) */
+      zref_t pel;
+      zref_clear(&pel);
+      const zone_db_entry_t *e = find_zone_for_query_zref(view, target, qtype, &pel);
+      if (domain_name_is_at_or_below(target, entry->domain) ? e != entry
+                                                            : e ? e->kind != ZONE_KIND_FORWARD && e->kind != ZONE_KIND_PROGRAM : zref_present(&pel))
+        return false;
+    }
+    p += rdlen;
+  }
+  return true;
 }
 
 /* 公開する直前に呼ぶ。このゾーンの応答を共有キャッシュに入れてよいかを決める (応答がクライアントの
@@ -3564,6 +3664,7 @@ static int add_opt_to_bare_passthrough(uint8_t *res, size_t max_res_len, int len
  * OPT, nothing else.  The question is already copied to res[0..q_offset). */
 static int build_badcookie_response(uint8_t *res, size_t max_res_len, uint16_t q_offset, edns_info_t *edns, uint8_t ext_rcode_out, bool is_tcp,
                                     server_config_t *cfg) {
+  t_query_rrl_info.uncounted = !t_query_rrl_info.plugin;      /* (BIND ns__query_start() sends it before the limiter is asked; it is no larger than the query) */
   uint16_t offset = q_offset, arcount = 0;
   res[2] &= ~0x04; // RFC 7873 §5.2.3: AA MUST be 0
   res[3] = (res[3] & 0xF0) | 0x07; // BADCOOKIE (Base RCODE 7)
@@ -4085,6 +4186,8 @@ int process_dns_query_impl_cap_routed(const uint8_t *req, size_t req_len, uint8_
   t_query_rrl_info.zone = NULL; /* D-05: 早い段階で返す応答 (エラー) のために先に消す */
   t_query_rrl_info.wildcard = false;
   t_query_rrl_info.scope = 0;
+  t_query_rrl_info.cookie = QE_RRL_COOKIE_NONE;
+  t_query_rrl_info.uncounted = t_query_rrl_info.exempt = t_query_rrl_info.slip_tc = t_query_rrl_info.plugin = false;
   t_qerr_why = NULL;
   t_qerr_ede[0] = '\0';
   if (req_len < DNS_HEADER_SIZE) {
@@ -4216,6 +4319,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   t_query_rrl_info.zone = db_entry ? db_entry->domain : NULL;
   t_query_rrl_info.wildcard = false;
   t_query_rrl_info.scope = view ? view->rrl_scope : 0;
+  t_query_rrl_info.plugin = db_entry && db_entry->kind == ZONE_KIND_PROGRAM;
   if (out_rrl_cfg) *out_rrl_cfg = qe_rate_limit(cfg, matched_zcfg, view);
   uint16_t qdcount = (req[4] << 8) | req[5],
            ancount_req = (req[6] << 8) | req[7],
@@ -4298,6 +4402,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   cookie_check_t cookie_ck = QE_COOKIE_CLIENT_ONLY;
   if (req_has_cookie) cookie_ck = qe_cookie_check(cfg, client_ip, &edns);
   bool server_cookie_ok = req_has_cookie && cookie_ck == QE_COOKIE_VALID;   /* the query carried a valid server cookie of this server (RFC 7873 §5.2.4, RFC 9018 §4.3): its source is not spoofed */
+  t_query_rrl_info.cookie = !req_has_cookie || t_query_rrl_info.plugin ? QE_RRL_COOKIE_NONE : server_cookie_ok ? QE_RRL_COOKIE_VALID : QE_RRL_COOKIE_CLIENT;
 
   /* RFC 8945 §5.2: 解釈できない TSIG は FORMERR (TSIG なし)。鍵・MAC・時刻・切り詰めのエラーは
    * NOTAUTH で、TSIG は process_dns_query_impl_cap() が付ける (§5.3.2)。どちらも要求の中身は処理しない。 */
@@ -4307,6 +4412,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     if (tsig->status == TSIG_REQ_ERROR) {
       qe_why(NULL);
       rc = 9;       // NOTAUTH
+      if (((req[2] >> 3) & 0x0F) == 5 && tsig->error == 17) t_query_rrl_info.exempt = true;      /* (an UPDATE with an unknown key: BIND goes on to update.c, which answers it) */
       add_ede(&edns, send_ede, 18, "Invalid TSIG");
     }
     /* a TSIG RR that does not parse: FORMERR without OPT, as BIND 9.20 (dns_message_parse() fails on it, and ns_client_error() answers before
@@ -4323,6 +4429,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     // AXFR/IXFR の受付 (dns_server_core.c) も同じ順序 (TSIG の検証の後、他の検査の前) で同じ関数を使う (X-28)。
     // 質問は BIND と同じく dns_error_qd_echo() の数 (QUERY / NOTIFY / UPDATE の正しい質問セクションだけ。不正なものは上で FORMERR)。
     /* (the server cookie made above goes with it: BIND 9.20 process_opt() reads the COOKIE also for BADVERS, see above) */
+    t_query_rrl_info.uncounted = !t_query_rrl_info.plugin; /* (as in BIND, whose ns_client_error() asks no limiter while the view is not chosen yet) */
     return dns_build_badvers_response_qs(&qs, req, req_len, res, max_res_len, qs.echo, &edns, is_tcp, cfg);
   }
 
@@ -4416,6 +4523,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     const size_t nu_end = get_question_end_offset(req, req_len, 1);
     const uint16_t nu_class = nu_end >= DNS_HEADER_SIZE + 5 ? (uint16_t)((req[nu_end - 2] << 8) | req[nu_end - 1]) : 1;
     if (nu_class != 1) return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 4, 0, 1, &edns, is_tcp, cfg); // NOTIMP
+    t_query_rrl_info.exempt = true;
     if (opcode == 4 && qtype != 6) {
       add_ede(&edns, send_ede, 0, NULL);
       return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, 1, &edns, is_tcp, cfg); // FORMERR
@@ -4640,6 +4748,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
       return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, 0, &edns, is_tcp, cfg); // FORMERR
     }
     dns_init_response_header(res, req, 0, false); // NOERROR
+    t_query_rrl_info.uncounted = true;                     /* (as in BIND, which sends it from ns_client_request_continue()) */
     res[4] = 0; res[5] = 0; // QDCOUNT=0
     res[6] = 0; res[7] = 0; // ANCOUNT=0
     res[8] = 0; res[9] = 0; // NSCOUNT=0
@@ -5261,11 +5370,11 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
      * setting. */
     rc_tag = rcache_tag(current_qname_lc, qtype, (uint16_t)(qclass | (mr_mode << 12)), rc_gen, cfg ? cfg->generation : 0);
     uint16_t c_an, c_ns, c_ar;
-    bool c_wc;
-    int blen = rcache_lookup(rc_tag, rc_gen, qtype, res + q_offset, body_max_len - q_offset, &c_an, &c_ns, &c_ar, &c_wc);
-    if (blen > 0) {
+    unsigned c_marks;
+    int blen = rcache_lookup(rc_tag, rc_gen, qtype, res + q_offset, body_max_len - q_offset, &c_an, &c_ns, &c_ar, &c_marks);
+    if (blen > 0 && (__builtin_expect(!(c_marks & RCACHE_M_CHAIN), 1) || rcache_chain_same(view, db_entry, qtype, res, q_offset, q_offset + (size_t)blen, c_an))) {
       /* review query_engine [5]: an answer from a wildcard is counted by RRL under "*.<zone>" (D-05), also from the cache */
-      t_query_rrl_info.wildcard = c_wc;
+      t_query_rrl_info.wildcard = (c_marks & RCACHE_M_WILDCARD) != 0;
       uint16_t body_offset = (uint16_t)(q_offset + blen);
       uint16_t arcount = c_ar;
       res[2] |= 0x04; /* 入れるのは AA の応答だけ */
@@ -5303,6 +5412,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   t_resolve_additional_cut = false;
   t_resolve_sibling_glue = false;
   t_resolve_alias_expanded = false;
+  t_resolve_chained = false;
   t_resolve_alias_failed = false;
   t_resolve_xzone_expired = false;
   t_resolve_xzone_stale = false;
@@ -5353,7 +5463,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   if (rc_tag && !t_resolve_crossed_zone && !t_resolve_additional_cut && !t_resolve_sibling_glue && !t_resolve_alias_expanded && (res[3] & 0x0F) == 0 && (res[2] & 0x04) && !(res[2] & 0x02) && ancount > 0 &&
       edns.ede_count == 0 && offset > q_offset && offset <= UDP_DEFAULT_MAX_RES_LEN) {
     rcache_store(rc_tag, rc_gen, qtype, res + q_offset, (size_t)(offset - q_offset), ancount, nscount, arcount,
-                 t_query_rrl_info.wildcard);
+                 (t_query_rrl_info.wildcard ? RCACHE_M_WILDCARD : 0u) | (t_resolve_chained ? RCACHE_M_CHAIN : 0u));
   }
 
   if (edns.present) {

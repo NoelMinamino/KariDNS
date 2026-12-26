@@ -1,4 +1,4 @@
-.TH KARIDNS\-CTRL 8 "2026-12-25" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-CTRL 8 "2026-12-26" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-ctrl.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-ctrl \- the remote control channel of KariDNS
@@ -32,12 +32,6 @@ ML-DSA. \fBkaridns\-ctrl \-\-self\-test\fR says whether the OpenSSL of this host
 can do it. There is no fallback to other algorithms. There are packages for
 FreeBSD 14 and 15, and, with the client commands only, for Debian 13 and Ubuntu
 26.04 (distribution.md 2.9 and 3.5).
-.PP
-\fBWhat this version can do.\fR The channel itself: enrollment, rights,
-rotation, revocation, \fBhello\fR and \fBresult\fR. The operations that need the
-DNS process (\fBstatus\fR, \fBreload\-zone\fR and the others below) are
-accepted, checked against the rights, and answered with \fBbackend\-down\fR,
-because this version of the server does not connect the two processes yet.
 .SH THE SERVER SIDE
 The package \fBkaridns\-ctrl\fR has to be installed on the server too. The
 channel is configured in \fBkaridns.conf(5)\fR and is off without this block:
@@ -262,7 +256,7 @@ T}	\&all; the answer has it
 \&\fBop\fR	\&string	\&all
 \&\fBzone\fR	\&string	T{
 \fBzonestatus\fR, \fBobservatory\fR, \fBreload\-zone\fR, \fBnotify\fR,
-\fBretransfer\fR, \fBrollback\fR; \fBstats\fR (optional)
+\fBretransfer\fR, \fBrollback\fR; \fBstats\fR, \fBplugins\fR (optional)
 T}
 \&\fBview\fR	\&string	\&the same, optional
 \&\fBforce\fR	\&true / false	\&\fBreload\-zone\fR
@@ -276,7 +270,8 @@ T}
 the last answer)
 T}
 \&\fBall\fR	\&true / false	T{
-\fBobspage\fR: all pages, one after the other, up to \fBlimit\fR rows (100,000)
+\fBobspage\fR: all pages that have rows, one after the other, up to \fBlimit\fR
+rows (100,000)
 T}
 T{
 \fBrequest_id\fR, \fBif_instance\fR
@@ -353,8 +348,13 @@ _
 \&\fBok\fR	\&yes
 T{
 \fBdenied\fR, \fBunknown\-op\fR, \fBbad\-request\fR, \fBnot\-found\fR,
-\fBambiguous\-view\fR, \fBprecondition\fR, \fBfailed\fR, \fBtoo\-large\fR
+\fBambiguous\-view\fR, \fBprecondition\fR, \fBtoo\-large\fR
 T}	\&no
+\&\fBfailed\fR	T{
+no; \fBbut with the \fBcode\fB \fBzone.load.failed\fB or \fBtls.cert.refused\fB
+the new configuration is applied\fR: only the zones, or the certificates, that
+\fBtext\fR counts were not taken, and the log names them
+T}
 \&\fBbusy\fR	T{
 no. \fBcall\fR repeated it until the time was up
 T}
@@ -374,6 +374,38 @@ T}
 no: there was no session, and nothing was sent
 T}
 .TE
+.IP \(bu 2
+\fBstatus\fR has the counters of \fBkarictl status\fR, and behind them those of
+\fBkaridns\-ctrl\fR on the server (\fBctrl_handshakes\fR, \fBctrl_drop_...\fR,
+as in \fBkarictl remote show\fR).
+.IP \(bu 2
+Of DNS over TLS, \fBstats\fR has only the queries (\fBqueries_dot\fR) and the
+zone transfers to others (\fBtransfers_out_tls_done\fR, \fB_rejected\fR,
+\fB_aborted\fR). The other counters of \fBkaridns\-tls\fR (\fBkarictl
+tlsstats\fR, and \fBtls\fR in \fBkarictl stats \-f json\fR) can only be read on
+the server.
+.IP \(bu 2
+\fBzonestatus\fR of a secondary has \fBexpired\fR. The lines that \fBkarictl
+zonestatus\fR shows are in \fBtext\fR. A secondary that never had its zone has
+\fB"expired":false\fR and serial 0.
+.IP \(bu 2
+\fBobservatory\fR answers \fBnot\-found\fR also for a zone that exists and is
+not in memory (zones of a database). Whether a zone exists is a question for
+\fBzonestatus\fR.
+.IP \(bu 2
+\fBobspage\fR gives at most 128 zones at a time. \fBobservatory\fR needs a
+\fBzone\fR; when that is in too many views for one answer (\fBtoo\-large\fR),
+name a \fBview\fR.
+.IP \(bu 2
+\fBstats\fR and \fBobservatory\fR look at every zone, in the thread of the
+server that also answers \fBkarictl\fR: with 100,000 zones about 40 ms and 26 ms
+each time, and more with more zones. A peer that asked for \fBstats\fR without a
+pause made \fBkarictl\fR wait for about 0.12 s. DNS is answered by other
+threads.
+.IP \(bu 2
+A \fBreload\fR whose \fBpermissions\-ceiling\fR takes a right away from the peer
+that asked for it ends the session of this peer. Its answer can be \fBlost\fR
+then; \fBresult\fR has it.
 .PP
 Everything that comes from the server is escaped: no control character reaches a
 terminal or a log.

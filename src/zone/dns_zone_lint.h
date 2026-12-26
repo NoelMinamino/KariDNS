@@ -104,6 +104,7 @@ typedef struct {
     const uint8_t *chk;
     uint8_t chk_names;
     const zone_lint_checkzone_t *cz;   /* NULL: the checks of karidns.conf only (karidns-dbloader, karidns-zone) */
+    bool soa_rows;              /* the records are rows to write: the same SOA twice is an error too (its serial is raised in one row), not one RR */
 } zone_lint_in_t;
 
 /* Everything `karicheck zone` checks on a parsed and indexed zone after the parser and the zone-level validations (name lengths, DNAME,

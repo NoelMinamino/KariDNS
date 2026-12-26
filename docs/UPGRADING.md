@@ -34,6 +34,15 @@ check (6). Section 6 also has the roll back.
 - **Update the packages `karidns` and `karidns-ctrl` together**, and restart. With versions that do not fit, remote control stays down and the log says why; DNS is not affected.
 - `make` now also builds `karidns-ctrl` and `karidns-ctrl-tx`.
 
+## From 0.7 to 0.8 (zones that hold the same record twice)
+
+- 0.8 keeps a record that a zone file, a database or a transfer brings twice once (RFC 2181 section 5); 0.7 keeps, answers and transfers both. To find such zones:
+  `check-dup-records warn;` in `options`, then `karicheck zones` (zone files); `karicheck db` for the database.
+- **Where a zone holds the same record twice, upgrade its secondaries before its primary.** A primary of 0.8 deletes such a record with one deletion in an IXFR, and a
+  secondary of 0.7 that holds it twice then removes one of the two: it goes on answering the deleted record, with the serial of the primary. A secondary of 0.8 removes
+  both, also from a copy that 0.7 wrote into its zone store.
+- If the primary was upgraded first: `karictl retransfer <zone>` at each secondary of 0.7, once, for every such zone.
+
 ## From 0.7 to 0.8 (the signer)
 
 - **`karidns-signer` runs no BIND tool.** It makes the keys and signs with `karidns-signzone`, which every server package installs (`karidns` too; `karidns-zone`,

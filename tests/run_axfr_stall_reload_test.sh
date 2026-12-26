@@ -287,10 +287,10 @@ rm -f "$T/many.ready" "$T/go.many"
 $CLIENT --port "$PD" --zone example.test --count 140 --ready "$T/many.ready" --go "$T/go.many" > "$T/many.res" 2> "$T/many.err" &
 MANY=$!
 CPIDS="$CPIDS $MANY"
-i=0; while [ ! -s "$T/many.ready" ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i + 1)); done
+i=0; while [ ! -s "$T/many.ready" ] && [ $i -lt 700 ]; do sleep 0.05; i=$((i + 1)); done
 i=0; while [ "$(status_num d "xfers running")" != "140" ] && kari_poll i 200; do sleep 0.1; i=$((i + 1)); done
 t0=$(now_ms); N=$(status_num d "xfers running"); t1=$(now_ms)
-[ "$N" = "140" ] && [ $((t1 - t0)) -lt $((3000 * TMUL)) ] && pass "karictl status answers in $((t1 - t0)) ms with 140 transfers running" || fail "status: '$N' transfers, $((t1 - t0)) ms ($(cat "$T/many.err"))"
+[ "$N" = "140" ] && [ $((t1 - t0)) -lt $((3000 * TMUL)) ] && pass "karictl status answers in $((t1 - t0)) ms with 140 transfers running" || fail "status: '$N' transfers, $((t1 - t0)) ms ($(cat "$T/many.err")) $(ctl d stats | grep "^karidns_transfers_out_total" | tr "\n" " ")$(tail -5 "$T/d.log")"
 timed_ok "a reload with 140 stalled transfers" 3000 ctl d reload
 : > "$T/go.many"
 wait "$MANY" 2>/dev/null

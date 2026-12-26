@@ -27,6 +27,8 @@ typedef struct {
   uint16_t qtype;    /* NOERROR だけがキーに含める */
   uint16_t qclass;   /* NOERROR / NODATA / referral がキーに含める */
   uint64_t scope;    /* rrl_view_scope() of the client's view: every view counts apart (0: no view statement, or no view matched) */
+  bool plugin;       /* an answer of a program zone: an error can be slipped (elsewhere, as in BIND, an error is dropped) */
+  bool only_all;     /* the rate of its class does not hold for it (a valid server cookie), all-per-second does */
 } rrl_key_t;
 
 extern _Atomic uint64_t g_rrl_dropped_total;
@@ -41,6 +43,8 @@ void rrl_make_key(rrl_key_t *key, const uint8_t *res, size_t res_len, const char
                   uint16_t qtype, uint16_t qclass, const char *zone, bool wildcard,
                   char *namebuf, size_t namebuf_cap);
 bool rrl_check_key(const void *client_addr, const rrl_key_t *key, const rate_limit_config_t *cfg, bool *out_slip);
+/* the same; *out_all: it is all-per-second that limits it */
+bool rrl_check_key_ex(const void *client_addr, const rrl_key_t *key, const rate_limit_config_t *cfg, bool *out_slip, bool *out_all);
 /* キーのバケット (または all-per-second のバケット) の残高が尽きているか (program ゾーンの early-drop)。 */
 bool rrl_key_exhausted(const void *client_addr, const rrl_key_t *key, const rate_limit_config_t *cfg);
 /* 名前を含まないキー (クライアント + 応答の種類) で数える版 */
