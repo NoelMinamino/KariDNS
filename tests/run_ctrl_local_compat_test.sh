@@ -151,6 +151,8 @@ for i in 2 3; do
     until_says "serial=$i " zonestatus copied.test
 done
 "$PERL" tests/lib/ctrl_replies_queries.pl "$PORT" || die "the queries are not answered as they should be" a
+until_says "^tcp clients: 0 " status      # (the most at one time stays the four of these queries)
+"$PERL" tests/lib/ctrl_replies_queries.pl "$PORT" transfers || die "the zone transfers are not answered as they should be" a
 until_says "^tcp clients: 0 " status
 ./karictl -c "$T/a.kc" notify two.test > /dev/null
 until_says '^karidns_notify_total{event="acknowledged"} 1$' stats      # (of the two that are sent, one is taken)

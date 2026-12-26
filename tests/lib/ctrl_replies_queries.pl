@@ -2,15 +2,16 @@
 # ==============================================================================
 # tests/lib/ctrl_replies_queries.pl - queries of different kinds, so that every counter of karictl status and stats has a value of its own
 # ==============================================================================
-# Usage: ctrl_replies_queries.pl <port of 127.0.0.1>
+# Usage: ctrl_replies_queries.pl <port of 127.0.0.1> [transfers]
+# With `transfers`: zone transfers and nothing else.  They are a run of their own, so that the caller can wait until the connections of the first one are gone.
 # Each kind is sent as often as its line below says, one after the other, and each query waits for its answer.  Exit status 1 when one is not answered as it says.
 use strict;
 use warnings;
 use IO::Select;
 use IO::Socket::INET;
 
-my ($port) = @ARGV;
-die "usage: $0 <port>\n" unless $port;
+my ($port, $transfers) = @ARGV;
+die "usage: $0 <port> [transfers]\n" unless $port;
 my %TYPE = (A => 1, SOA => 6, MX => 15, AXFR => 252);
 my $id = 1000;
 my $bad = 0;
@@ -27,6 +28,22 @@ sub query {      # name, type; options: do, ecs (with an OPT record), class, opc
     return pack('n6', ++$id, ($o{opcode} // 0) << 11, $n, 0, 0, $opt ne '' ? 1 : 0) . $q x $n . $opt;
 }
 sub rcode { my ($m) = @_; return defined $m && length($m) >= 12 ? unpack('x2n', $m) & 15 : -1 }
+
+if ($transfers) {
+    # zone transfers: five that are given, four that are refused; each is one message
+    for my $k ([ 'two.test', 0 ], [ 'one.test', 5 ], [ 'two.test', 0 ], [ 'one.test', 5 ], [ 'two.test', 0 ], [ 'one.test', 5 ], [ 'two.test', 0 ], [ 'one.test', 5 ], [ 'two.test', 0 ]) {
+        my $c = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $port, Proto => 'tcp') or die "tcp: $!\n";
+        syswrite($c, pack('n/a', query($k->[0], 'AXFR')));
+        my $r = '';
+        while (length($r) < 2 || length($r) < 2 + unpack('n', $r)) {
+            last unless IO::Select->new($c)->can_read(20) && sysread($c, $r, 4096, length $r);
+        }
+        next if rcode(substr($r, 2)) == $k->[1];
+        print "AXFR of $k->[0]: RCODE ", rcode(substr($r, 2)), ", not $k->[1]\n";
+        $bad = 1;
+    }
+    exit $bad;
+}
 
 # times, what the RCODE is, the query
 my @UDP = (
@@ -74,20 +91,6 @@ for my $c (@c, @c, @c, @c, @c, @c) {
     }
     next if rcode(substr($r, 2)) == 0;
     print "TCP: no answer\n";
-    $bad = 1;
-}
-close($_) for @c;                               # (the most at one time stays four)
-select(undef, undef, undef, 0.5);
-# zone transfers: five that are given, four that are refused; each is one message
-for my $k ([ 'two.test', 0 ], [ 'one.test', 5 ], [ 'two.test', 0 ], [ 'one.test', 5 ], [ 'two.test', 0 ], [ 'one.test', 5 ], [ 'two.test', 0 ], [ 'one.test', 5 ], [ 'two.test', 0 ]) {
-    my $c = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $port, Proto => 'tcp') or die "tcp: $!\n";
-    syswrite($c, pack('n/a', query($k->[0], 'AXFR')));
-    my $r = '';
-    while (length($r) < 2 || length($r) < 2 + unpack('n', $r)) {
-        last unless IO::Select->new($c)->can_read(20) && sysread($c, $r, 4096, length $r);
-    }
-    next if rcode(substr($r, 2)) == $k->[1];
-    print "AXFR of $k->[0]: RCODE ", rcode(substr($r, 2)), ", not $k->[1]\n";
     $bad = 1;
 }
 exit $bad;
