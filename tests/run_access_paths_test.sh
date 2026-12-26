@@ -81,9 +81,9 @@ status() { a "$@" | sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -1; }
 is() { [ "$2" = "$3" ] && pass "$1: $3" || fail "$1: '$2', not '$3'"; }
 
 echo "== 1. an empty list matches nobody"
-for m in "" "nobody;"; do
+for m in "" "nobody;" "none; key \"k\";" "none; 127.0.0.1;"; do
     conf "" "view \"first\" { match-clients { $m }; zone \"v.test\" { type primary; file \"$W/one.zone\"; }; };" > "$W/k.conf"; ctl reconfig | grep -q "^OK" || fail "reconfig with match-clients { $m }"
-    is "match-clients { $m }${m:+ (an empty acl)}: the next view answers" "$(short www.v.test TXT)" '"the second view"'
+    is "match-clients { $m }: the next view answers" "$(short www.v.test TXT)" '"the second view"'
 done
 conf "" "" > "$W/k.conf"; ctl reconfig | grep -q "^OK" || fail "reconfig without the first view"
 is "ecs-trusted-resolvers { } of a zone is not the list of options" "$(short x.other.test TXT +subnet=10.99.1.0/24)" '"for all"'

@@ -1045,7 +1045,8 @@ static int aml_resolve(token_ctx_t *ctx, server_config_t *cfg, aml_t *l, const c
   l->has_addr = l->has_key = l->has_neg_key = l->has_any = l->has_neg_any = l->has_neg_elem = l->flat_inexact = l->flat_narrower = false;
   l->depth = 1;
   if (l->count == 0) l->has_addr = true;       /* (`{ }` is `{ none; }`) */
-  bool ended = false;                          /* behind `none` / `!any`: resolved, so that an error in there is seen, but the list has nothing of it */
+  l->has_live_key = false;
+  bool ended = false;                          /* behind `none` / `!any` */
   for (int i = 0; i < l->count; i++) {
     aml_elem_t *e = &l->elems[i];
     if (e->kind == AML_E_NAME) {
@@ -1075,9 +1076,9 @@ static int aml_resolve(token_ctx_t *ctx, server_config_t *cfg, aml_t *l, const c
     }
     free(e->loc);
     e->loc = NULL;
-    if (ended) continue;
     if (e->neg && e->kind == AML_E_ANY) ended = true;
     else if (e->neg) l->has_neg_elem = true;
+    if (!ended && (e->kind == AML_E_KEY || (e->kind == AML_E_LIST && e->u.list->has_live_key))) l->has_live_key = true;
     switch (e->kind) {
     case AML_E_KEY:
       l->has_key = true;
@@ -11420,7 +11421,7 @@ static void rs_transfer(rs_t *r, const server_config_t *cfg, const zone_config_t
   }
   /* a BIND list lets a client in by its address or by its key; the flat lists of the secondary would ask for both */
   const bool either = x->transfer_acl_match == ACL_MATCH_ANY ||
-                      (x->transfer_acl_match == ACL_MATCH_DEFAULT && decides && decides->has_addr && decides->has_key && !decides->has_neg_elem && !zone_key);
+                      (x->transfer_acl_match == ACL_MATCH_DEFAULT && decides && decides->has_addr && decides->has_live_key && !decides->has_neg_elem && !zone_key);
   /* where both are asked for, addresses that let nobody in (`none`) let nobody in with a key either */
   const bool no_addr = !either && wa == 0 && (decides ? decides->has_addr : x->allow_transfer_count > 0);
   const bool nobody = bad || wa < 0 || wk < 0 || wz < 0 || wa + wk + wz == 0 || no_addr;

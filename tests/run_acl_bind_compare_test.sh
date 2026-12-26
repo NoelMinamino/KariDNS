@@ -2,7 +2,7 @@
 # run_acl_bind_compare_test.sh - address match lists by chance: KariDNS and named of BIND 9.20 get the same ones (match-clients, match-destinations, allow-query, allow-query-on, allow-transfer; options, view
 # and zone; addresses, prefixes, any, none, keys, "!", nested and named lists) and the same questions, over IPv4 and IPv6, unsigned and with two keys.  Each must decide as acl_bind_compare.pl says: KariDNS as the
 # manual (the first match), named as its source; these two readings differ only where named turns the sign of a prefix that was in its table before (bind_list() there).
-# SEED=n ROUNDS=n ZONES=n: other lists, more of them.  Without named: SKIP.  About 3 s a round.
+# SEED=n ROUNDS=n ZONES=n: other lists, more of them.  Without named: SKIP.  About 2 s a round.
 set -u
 DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$DIR/lib_proc.sh"
@@ -17,7 +17,7 @@ cleanup() { kari_kill_tree $PIDS; rm -rf "${W:?}"; }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 USER_OPT=""; [ "$(id -u)" -ne 0 ] || USER_OPT='user "nobody"; group "nobody";'
 P=$(kari_port 0 $((31000 + $$ % 3000))); Q=$(kari_port 1 $((34100 + $$ % 3000)))
-SEED=${SEED:-1}; ROUNDS=${ROUNDS:-6}; ZONES=${ZONES:-60}
+SEED=${SEED:-1}; ROUNDS=${ROUNDS:-20}; ZONES=${ZONES:-60}
 # up PORT LOG: any answer at all (the lists decide what it is)
 up() { _i=0; while [ $_i -lt 100 ]; do "$DAG" @127.0.0.1 -p "$1" up.test SOA +time=1 +tries=1 2>/dev/null | grep -q 'status:' && return 0; sleep 0.1; _i=$((_i + 1)); done; echo "no server on port $1:"; tail -5 "$2"; return 1; }
 r=0

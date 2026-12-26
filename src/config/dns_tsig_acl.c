@@ -986,7 +986,7 @@ static bool transfer_list_decide(const zone_ext_t *x, const aml_t *l, const aml_
         return m > 0 || zk_signed;
     }
     bool has_acl = l && l->has_addr;
-    bool has_keys = (l && l->has_key) || zk;
+    bool has_keys = (l && l->has_live_key) || zk;
     bool acl_ok = has_acl && aml_allows_addr(l, &s);
     bool key_ok = zk_signed || (l && aml_key_listed(l, key_name));
     *why = x->transfer_acl_match == ACL_MATCH_ANY ? "transfer-acl-match any (address or key)" : "transfer-acl-match all (address and key)";
@@ -1024,7 +1024,7 @@ bool zone_update_acl_allows_in_view(const server_config_t *cfg, const zone_confi
     bool addr_ok = aml_allows_addr(l, &s);
     bool key_ok = aml_key_listed(l, key_name);
     if (x->update_acl_match == ACL_MATCH_ALL) {   /* every kind of entry that is written must match */
-        if (l->has_addr && l->has_key) return addr_ok && key_ok;
+        if (l->has_addr && l->has_live_key) return addr_ok && key_ok;
         return l->has_addr ? addr_ok : key_ok;
     }
     return addr_ok || key_ok;                     /* update-acl-match any: what allow-update always meant */

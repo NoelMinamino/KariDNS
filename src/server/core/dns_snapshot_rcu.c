@@ -8067,7 +8067,8 @@ static bool view_set_match_lists(zone_db_snapshot_t *snap, view_snapshot_t *vs, 
     vs->match_clients_count = count;
     vs->match_clients = NULL;
     vs->match_clients_parsed = NULL;
-    vs->match_aml = (aml && (aml->has_key || aml->flat_inexact || aml->flat_narrower)) ? aml_ref(aml) : NULL;
+    /* (count 0: there are no names, and without the list as well the view would be one that has no match-clients, which is for everybody) */
+    vs->match_aml = (aml && (count <= 0 || aml->has_key || aml->flat_inexact || aml->flat_narrower)) ? aml_ref(aml) : NULL;
     if (count <= 0) return true;
     vs->match_clients = calloc(count, sizeof(char *));
     if (!vs->match_clients) return false;

@@ -43,7 +43,8 @@ struct aml {
     aml_elem_t *elems;
     uint8_t depth;     /* 1 + the deepest nested list (set when the names are resolved) */
     bool has_addr;     /* some non-key element can match (an address, any, localhost ... or a nested list that has one) */
-    bool has_key;      /* some key element, also inside nested lists */
+    bool has_key;      /* some key element, also inside nested lists, wherever it stands: such a list is matched by itself, not by a flat one */
+    bool has_live_key; /* ... one that is not behind a `none` or `!any` of its list: what transfer-acl-match all and update-acl-match all ask for */
     bool has_neg_key;  /* a negated key element somewhere (the flat lists of transfer-acl-match cannot say that) */
     bool has_any;      /* an `any` element that is not negated, also inside nested lists */
     bool has_neg_any;  /* an `any` inside a negated nested list somewhere: the flat lists cannot say that (aml_flatten() sets *inexact) */
