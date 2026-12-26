@@ -5,6 +5,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <assert.h>
+#include <ctype.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -2005,6 +2006,8 @@ static void test_acl_before_response_cache(void) {
     printf("  [PASS] ACL before the cache, REFUSED shape, CNAME into a closed zone\n");
 }
 
+#include "rcache_equality.h"
+
 int main(void) {
     test_rcache_store_layout();
     assert(response_cache_init(1u << 20) > 0);
@@ -2021,6 +2024,7 @@ int main(void) {
     test_routed_query_equals_lookup();
     test_wire_cache_per_view_config();
     test_acl_before_response_cache();
+    test_rcache_equals_uncached();
     return 0;
 }
 
