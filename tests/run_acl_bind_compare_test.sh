@@ -18,8 +18,8 @@ trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 USER_OPT=""; [ "$(id -u)" -ne 0 ] || USER_OPT='user "nobody"; group "nobody";'
 P=$(kari_port 0 $((31000 + $$ % 3000))); Q=$(kari_port 1 $((34100 + $$ % 3000)))
 SEED=${SEED:-1}; ROUNDS=${ROUNDS:-20}; ZONES=${ZONES:-60}
-# up PORT LOG: any answer at all (the lists decide what it is)
-up() { _i=0; while [ $_i -lt 100 ]; do "$DAG" @127.0.0.1 -p "$1" up.test SOA +time=1 +tries=1 2>/dev/null | grep -q 'status:' && return 0; sleep 0.1; _i=$((_i + 1)); done; echo "no server on port $1:"; tail -5 "$2"; return 1; }
+# up PORT LOG [WORDS]: any answer but SERVFAIL (the lists decide what it is; a server that still reads its zones says SERVFAIL), and WORDS in its log: named answers before it has read every zone
+up() { _i=0; while [ $_i -lt 100 ]; do "$DAG" @127.0.0.1 -p "$1" up.test SOA +time=1 +tries=1 2>/dev/null | grep 'status:' | grep -qv SERVFAIL && grep -q -- "${3:-}" "$2" && return 0; sleep 0.1; _i=$((_i + 1)); done; echo "no server on port $1:"; tail -5 "$2"; return 1; }
 r=0
 while [ $r -lt "$ROUNDS" ]; do
     s=$((SEED + r)); r=$((r + 1))
@@ -28,7 +28,7 @@ while [ $r -lt "$ROUNDS" ]; do
     "$KARIDNS" -f "$W/k.conf" > "$W/k.log" 2>&1 & K=$!
     "$NAMED" -g -c "$W/n.conf" > "$W/n.log" 2>&1 & N=$!
     PIDS="$K $N"
-    if up "$P" "$W/k.log" && up "$Q" "$W/n.log"; then
+    if up "$P" "$W/k.log" && up "$Q" "$W/n.log" "all zones loaded"; then
         perl "$DIR/acl_bind_compare.pl" ask "$W" "$P" "$Q" > "$W/out"; rc=$?
         [ $rc -eq 0 ] && echo "PASS: seed $s: $(tail -1 "$W/out")" || { FAILS=$((FAILS + 1)); echo "FAIL: seed $s: $(tail -1 "$W/out")"; head -"${SHOW:-5}" "$W/out"; }
         [ $rc -eq 0 ] || [ -z "${KEEP:-}" ] || cp "$W/k.conf" "$KEEP/seed$s.conf"
