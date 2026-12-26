@@ -492,7 +492,10 @@ static int rx_stop(ctl_conn_t *c, uint64_t mono, const ctl_frame_t *f) {
     ctl_stream_t *s = stream_of(c, mono, f->u.stop.id, &r);
     if (!s) return r;
     s->stopped = true;
-    if (!s->fin_sent) ctl_stream_reset(c, s, f->u.stop.code);
+    if (s->fin_sent) return CTL_OK;
+    ctl_stream_reset(c, s, f->u.stop.code);
+    /* the peer has cancelled a request: nobody looks at it any more, so it leaves the receive memory now, and what of it comes later is not kept */
+    if (!ctl_stream_is_mine(c, s->id) && !ctl_stream_is_bulk(s->id)) ctl_stream_stop(c, s, f->u.stop.code);
     return CTL_OK;
 }
 

@@ -96,6 +96,8 @@ When the manager process itself is killed, nobody is left to write `proc.died`: 
 | `ctrl.socket` | C | now | a control socket was tampered with. Look for the way in | - |
 | `ctrl.state` | C E | today | a file of the state directory cannot be used | - |
 | `ctrl.stopped` | E | repeat | the remote control processes ended, are started again | `[Manager] .../karidns-ctrl started (pid N, restart)` |
+| `ctrl.link.broken` | E | repeat | the connection between the server and `karidns-ctrl` was ended, and is made again. DNS is not affected | `[Manager] .../karidns-ctrl started (pid N, restart)` |
+| `ctrl.link.lost` | E | repeat | the server has no descriptor or no memory for that connection | the same |
 | `ctrl.unusable` | E | today | they cannot be started. Read the line | the same |
 | `ctl.auth` | E | repeat | a `karictl` connection with a wrong key | - |
 | `program.start` | C E | now | a program zone's program was not started: SERVFAIL. Read the line | `[Plugin] zone '...' ...: the plugin is up` |

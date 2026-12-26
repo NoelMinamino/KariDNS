@@ -249,9 +249,17 @@ static int enroll(conn_t *c, int tty, int minutes) {
         if (l) l[strlen(l)] = '\n';
         return finish(c, 1000, false);
     }
-    printf("Enrollment code, for one use within %d minute%s:\n\n  %s\n\nOn the other host: karidns-ctrl enroll --server ADDRESS --name NAME\n", minutes, minutes == 1 ? "" : "s", l + 5);
-    fflush(stdout);
+    printf("Enrollment code, for one use within %d minute%s:\n\n  ", minutes, minutes == 1 ? "" : "s");
+    fflush(stdout);                        /* (the code itself goes around stdio, whose buffer would keep it for as long as the question is open) */
+    for (size_t at = 5, n = strlen(l); at < n;) {
+        const ssize_t k = write(STDOUT_FILENO, l + at, n - at);
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) break;
+        at += (size_t)k;
+    }
     kari_wipe(l, strlen(l));
+    printf("\n\nOn the other host: karidns-ctrl enroll --server ADDRESS --name NAME\n");
+    fflush(stdout);
     l = after_notes(c, wait);
     if (!l || strncmp(l, "PENDING ", 8) != 0) {
         c->used = 0;
