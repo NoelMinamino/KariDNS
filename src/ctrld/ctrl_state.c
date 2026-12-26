@@ -5,9 +5,11 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <openssl/crypto.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "ctrl_state.h"
@@ -34,10 +36,22 @@ int st_dir_open(int at, const char *path, bool make, char *err, size_t errlen) {
     return -1;
 }
 
-static bool write_all(int fd, const uint8_t *p, size_t n) {
+/* false: errno; the time is up */
+static bool wait_for_reader(int fd, uint64_t until) {
+    struct pollfd p = { .fd = fd, .events = POLLOUT };
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    const uint64_t now = (uint64_t)t.tv_sec * CTL_SEC + (uint64_t)t.tv_nsec / 1000, us = until > now ? until - now : 0;
+    if (us) return poll(&p, 1, (int)((us > 10 * CTL_SEC ? 10 * CTL_SEC : us + CTL_MSEC - 1) / CTL_MSEC)) >= 0 || errno == EINTR;       /* (the next write() says how it is) */
+    errno = ETIMEDOUT;
+    return false;
+}
+
+bool st_write_all(int fd, const void *v, size_t n, uint64_t until) {
+    const uint8_t *p = v;
     while (n > 0) {
         const ssize_t k = write(fd, p, n);
-        if (k < 0 && errno == EINTR) continue;
+        if (k < 0 && (errno == EINTR || (errno == EAGAIN && wait_for_reader(fd, until)))) continue;
         if (k <= 0) return false;
         p += k;
         n -= (size_t)k;
@@ -51,7 +65,7 @@ int st_write(int dir, const char *name, const void *p, size_t n) {
     (void)unlinkat(dir, tmp, 0);                                         /* of a run that was cut off */
     const int fd = openat(dir, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return CTL_ERR_IO;
-    bool ok = write_all(fd, p, n) && fsync(fd) == 0;
+    bool ok = st_write_all(fd, p, n, 0) && fsync(fd) == 0;
     ok = close(fd) == 0 && ok;
     if (!ok || renameat(dir, tmp, dir, name) != 0) {
         (void)unlinkat(dir, tmp, 0);

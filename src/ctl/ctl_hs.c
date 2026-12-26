@@ -106,13 +106,14 @@ static int attempt_new(ctl_init_t *i, ctl_now_t now, uint64_t *ahead) {
         *ahead = ts - now.wall;
         return CTL_ERR_LIMIT;
     }
-    if (i->save_last_sent && i->save_last_sent(i->arg, ts) != CTL_OK) return CTL_ERR_IO;
+    uint64_t mono = now.mono;                                            /* the times to wait begin when the message leaves */
+    if (i->save_last_sent && i->save_last_sent(i->arg, ts, &mono) != CTL_OK) return CTL_ERR_IO;
     i->last_sent = ts;
     ctl_attempt_t *a = calloc(1, sizeof(*a));
     if (!a) return CTL_ERR;
     a->used = true;
     a->ts = ts;
-    a->sent = now.mono;
+    a->sent = mono;
     ctl_cand_init(&a->cand, i->enroll ? CTL_EN2 : CTL_HS2);
     uint8_t body[CTL_BODY_MAX], idx[4];
     int r = ctl_rand_reseed() == CTL_OK && fresh_index(idx) && ctl_rand(a->hs_id, CTL_HSID_LEN) == CTL_OK ? CTL_OK : CTL_ERR;
@@ -131,7 +132,7 @@ static int attempt_new(ctl_init_t *i, ctl_now_t now, uint64_t *ahead) {
     i->att[1] = i->att[0];
     i->att[0] = a;
     i->attempts++;
-    i->next_attempt = now.mono + (i->attempts == 1 ? 3 : i->attempts == 2 ? 6 : 12) * CTL_SEC;
+    i->next_attempt = mono + (i->attempts == 1 ? 3 : i->attempts == 2 ? 6 : 12) * CTL_SEC;
     attempt_send(i, a);
     return CTL_OK;
 }
@@ -1034,7 +1035,11 @@ int ctl_resp_enroll(ctl_resp_t *r, ctl_now_t now, const char *name, uint32_t rig
         w->expect_key = true;
         ok = ctl_hash1(r->c, expect_pk, CTL_PK_LEN, w->h_pk) == CTL_OK;
     }
-    if (!ok) return CTL_ERR;
+    if (!ok) {
+        OPENSSL_cleanse(w, sizeof(*w));
+        OPENSSL_cleanse(code, CTL_CODE_TEXT);
+        return CTL_ERR;
+    }
     if (expect_fpr) {
         w->expect = true;
         memcpy(w->fpr, expect_fpr, CTL_FPR_LEN);
@@ -1159,7 +1164,10 @@ int ctl_resp_rotate_server(ctl_resp_t *r, bool drop_pending) {
     }
     int rc = ctl_rand(r->seed[1], CTL_SIGSEED_LEN);
     if (rc == CTL_OK) rc = ctl_sig_from_seed(r->c, r->seed[1], &r->server[1]);
-    if (rc != CTL_OK) return rc;
+    if (rc != CTL_OK) {
+        OPENSSL_cleanse(r->seed[1], CTL_SIGSEED_LEN);
+        return rc;
+    }
     server_state_clear(r);
     if (peers_save(r) != CTL_OK || r->cb.save_server(r->cb.arg, r->seed[0], r->seed[1]) != CTL_OK) {
         ctl_sig_free(&r->server[1]);
@@ -1224,6 +1232,8 @@ int ctl_resp_new(ctl_resp_t **out, ctl_crypto_t *c, const ctl_resp_cb_t *cb, con
     r->cb = *cb;
     r->granularity = granularity;
     r->ceiling = CTL_R_ALL;
+    r->sess.ended = cb->session_end;
+    r->sess.arg = cb->arg;
     memcpy(r->name, name, strlen(name));
     const uint64_t bkey[2] = { ctl_get64(rnd), ctl_get64(rnd + 8) };
     ctl_budget_init(&r->budget, bkey, now.mono);

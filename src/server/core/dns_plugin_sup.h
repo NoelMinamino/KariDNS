@@ -196,7 +196,7 @@ void plug_note_cap_drop(struct program_plugin *p, uint32_t cap);
 /* The rate limit of that WARNING for a clock of the caller's (tests): true when a WARNING is due at now_ms (monotonic ms) for st, which then holds the time; *dropped gets
  * the drops since the last one, and starts counting again */
 bool plug_cap_warn_due(struct program_plugin_stats *st, int64_t now_ms, uint64_t *dropped);
-/* What `karictl plugins` and zonestatus show of the program zones (dns_control.c); one line per program zone, text */
+/* What `karictl plugins` and zonestatus show of the program zones (dns_control_ops.c); one line per program zone, text */
 size_t plug_format_status(char *buf, size_t cap, const char *only_view, const char *only_zone);
 /* The longest line plug_format_status() writes (zone 255 + view 63 + user 47 + the fixed text and the 64-bit counts: about 650), and a buffer for every program zone.  A
  * buffer that is too small ends the output with the line PLUG_STATUS_TRUNC_NOTE (when that line fits) so that the missing plugins show */

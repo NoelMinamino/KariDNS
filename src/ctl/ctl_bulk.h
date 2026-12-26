@@ -17,8 +17,11 @@
 #define CTL_BULK_VERIFY_EXTRA 64
 #define CTL_BULK_SEND_MEM (128u * 1024)
 #define CTL_BULK_ALIVE (10 * CTL_SEC)            /* how often a receiver that reads back kept chunks shows that it goes on */
+#define CTL_BULK_IDLE (20 * CTL_SEC)             /* so long the object may say AGAIN without a byte: less than the 30 s of 11.2, so that the other side is told and need not guess */
 
-/* n bytes at this offset of the object; CTL_OK or an error, which ends the transfer */
+/* n bytes at this offset of the object; CTL_OK or an error, which ends the transfer.  CTL_ERR_AGAIN: not now, and nothing was done; the same call comes with a later ctl_bulk_pump(),
+ * which the owner calls when it can go on.  A sender whose object says nothing else for CTL_BULK_IDLE ends with PARTIAL (in the middle of a chunk: ABORTED, BUSY), a receiver with
+ * ABORTED and BUSY; both can be resumed */
 typedef int (*ctl_bulk_read_fn)(void *arg, uint64_t off, uint8_t *p, size_t n);
 typedef int (*ctl_bulk_write_fn)(void *arg, uint64_t off, const uint8_t *p, size_t n);
 typedef struct {
@@ -40,6 +43,13 @@ typedef struct {
     bool asked;
 } ctl_bulk_chunk_t;
 
+/* the hash of a stored chunk of which a part has been read */
+typedef struct {
+    ctl_hasher_t *h;                             /* NULL: none */
+    uint64_t index;
+    uint32_t off;
+} ctl_bulk_part_t;
+
 typedef struct {
     ctl_crypto_t *c;
     ctl_conn_t *conn;
@@ -56,6 +66,8 @@ typedef struct {
     uint64_t resume;
     uint64_t total_max;                          /* receiver: its limit for this type */
     bool complete;                               /* COMPLETE was sent, or has come */
+    ctl_bulk_part_t part;
+    uint64_t idle_since;                         /* the object says AGAIN since then; 0: it does not */
     /* sender: the chunk that goes out, and those that were asked for again */
     bool stop;                                   /* set by the caller: end with PARTIAL at the next chunk boundary */
     bool out;
@@ -70,13 +82,14 @@ typedef struct {
     uint32_t max_chunk;
     uint8_t *buf;                                /* chunk_size + 64 */
     uint32_t buf_cap, buf_need, buf_got;         /* buf_need 0: between two messages */
+    uint32_t held;                               /* the buffer has a good chunk of so many bytes that could not be stored yet: nothing more is read from the stream */
     uint64_t hashed;                             /* chunks in the two running hashes */
     uint64_t alive_at;                           /* the next ctl_stream_alive() */
     ctl_hasher_t *h_object, *h_root;
 } ctl_bulk_t;
 
 int ctl_bulk_chunk_hash(ctl_crypto_t *c, uint64_t index, const uint8_t *p, size_t n, uint8_t out[CTL_HASH_LEN]);
-/* fills object_hash and chunk_root of d from its total_len and chunk_size */
+/* fills object_hash and chunk_root of d from its total_len and chunk_size.  All of the object has to be there: CTL_ERR_AGAIN is an error here */
 int ctl_bulk_describe(ctl_crypto_t *c, const ctl_bulk_io_t *io, ctl_bulk_desc_t *d);
 
 /* the first message of a stream that the other side opened: 1 a GET or PUT in *type and *d, 0 not yet, CTL_ERR: reset the stream */
@@ -97,6 +110,8 @@ uint64_t ctl_bulk_resume_at(const ctl_bulk_desc_t *put, const ctl_bulk_desc_t *k
 /* Moves the transfer on; after each packet in, each packet out and each timer.  A receiver that has kept chunks left to read back does a few of them per
  * call; until they are done ctl_conn_deadline() is `now`, so the timer brings the next call. */
 ctl_bulk_result_t ctl_bulk_pump(ctl_bulk_t *b, uint64_t mono);
+/* Of a transfer that runs: the first chunk that a receiver does not have yet; 0 for a sender.  When its session ends before it does, nobody else says it */
+uint64_t ctl_bulk_resume(const ctl_bulk_t *b);
 void ctl_bulk_free(ctl_bulk_t *b);
 
 #endif

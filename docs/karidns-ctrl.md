@@ -34,8 +34,6 @@ A host that may control a server is a **peer** of it. Root on the server lets ea
 
 It needs OpenSSL 3.5 or later at run time, because older ones have no ML-KEM and ML-DSA. `karidns-ctrl --self-test` says whether the OpenSSL of this host can do it. There is no fallback to other algorithms. There are packages for FreeBSD 14 and 15, and, with the client commands only, for Debian 13 and Ubuntu 26.04 ([distribution.md](distribution.md) 2.9 and 3.5).
 
-**What this version can do.** The channel itself: enrollment, rights, rotation, revocation, `hello` and `result`. The operations that need the DNS process (`status`, `reload-zone` and the others below) are accepted, checked against the rights, and answered with `backend-down`, because this version of the server does not connect the two processes yet.
-
 ---
 
 ## THE SERVER SIDE
@@ -180,13 +178,13 @@ One JSON object per line, at most 1,024 lines, 64 KiB each and 1 MiB together:
 |---|---|---|
 | `id` | string of 1 to 64 characters, different on every line | all; the answer has it |
 | `op` | string | all |
-| `zone` | string | `zonestatus`, `observatory`, `reload-zone`, `notify`, `retransfer`, `rollback`; `stats` (optional) |
+| `zone` | string | `zonestatus`, `observatory`, `reload-zone`, `notify`, `retransfer`, `rollback`; `stats`, `plugins` (optional) |
 | `view` | string | the same, optional |
 | `force` | true / false | `reload-zone` |
 | `local` | true / false | `rollback` |
 | `if_serial` | number | `reload-zone`, `notify`, `retransfer`, `rollback`: only if the zone has this serial |
 | `pattern`, `limit`, `cursor` | string, number, string | `obspage`: which zones, how many, and where to go on (`next_cursor` of the last answer) |
-| `all` | true / false | `obspage`: all pages, one after the other, up to `limit` rows (100,000) |
+| `all` | true / false | `obspage`: all pages that have rows, one after the other, up to `limit` rows (100,000) |
 | `request_id`, `if_instance` | 32 hexadecimal digits each | to repeat an earlier request: both, from the line that came back |
 | `query_request_id` | 32 hexadecimal digits | `result` |
 
@@ -225,7 +223,8 @@ One line per request, as soon as it is there, not in the order of the requests:
 | `status` | Was it done? |
 |---|---|
 | `ok` | yes |
-| `denied`, `unknown-op`, `bad-request`, `not-found`, `ambiguous-view`, `precondition`, `failed`, `too-large` | no |
+| `denied`, `unknown-op`, `bad-request`, `not-found`, `ambiguous-view`, `precondition`, `too-large` | no |
+| `failed` | no; **but with the `code` `zone.load.failed` or `tls.cert.refused` the new configuration is applied**: only the zones, or the certificates, that `text` counts were not taken, and the log names them |
 | `busy` | no. `call` repeated it until the time was up |
 | `instance-changed` | no. `karidns-ctrl` was started again on the server: look at the state first |
 | `postponed` | accepted, and done later |
@@ -233,6 +232,14 @@ One line per request, as soon as it is there, not in the order of the requests:
 | `backend-down` | no: the DNS process does not answer the control channel |
 | `timeout`, `lost` | **not known**: `result`, or a look at the state, says more. `call` never repeats something that changes the server |
 | `no-answer` | no: there was no session, and nothing was sent |
+
+- `status` has the counters of `karictl status`, and behind them those of `karidns-ctrl` on the server (`ctrl_handshakes`, `ctrl_drop_...`, as in `karictl remote show`).
+- Of DNS over TLS, `stats` has only the queries (`queries_dot`) and the zone transfers to others (`transfers_out_tls_done`, `_rejected`, `_aborted`). The other counters of `karidns-tls` (`karictl tlsstats`, and `tls` in `karictl stats -f json`) can only be read on the server.
+- `zonestatus` of a secondary has `expired`. The lines that `karictl zonestatus` shows are in `text`. A secondary that never had its zone has `"expired":false` and serial 0.
+- `observatory` answers `not-found` also for a zone that exists and is not in memory (zones of a database). Whether a zone exists is a question for `zonestatus`.
+- `obspage` gives at most 128 zones at a time. `observatory` needs a `zone`; when that is in too many views for one answer (`too-large`), name a `view`.
+- `stats` and `observatory` look at every zone, in the thread of the server that also answers `karictl`: with 100,000 zones about 40 ms and 26 ms each time, and more with more zones. A peer that asked for `stats` without a pause made `karictl` wait for about 0.12 s. DNS is answered by other threads.
+- A `reload` whose `permissions-ceiling` takes a right away from the peer that asked for it ends the session of this peer. Its answer can be `lost` then; `result` has it.
 
 Everything that comes from the server is escaped: no control character reaches a terminal or a log.
 

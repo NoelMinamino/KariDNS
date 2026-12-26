@@ -23,10 +23,18 @@
 
 /* === answers =============================================================================================================================================================== */
 
+/* An answer can have held the code of an enrollment, which is wiped when it is not needed any more (6.8) */
+static void out_free(admin_conn_t *k) {
+    if (k->out) OPENSSL_cleanse(k->out, k->out_cap);
+    free(k->out);
+    k->out = NULL;
+    k->out_cap = 0;
+}
+
 static void conn_close(ctrl_serve_t *s, admin_conn_t *k) {
     if (s->adm_enroll == (int)(k - s->adm)) s->adm_enroll = -1;          /* the window stays open: root can decide on another connection (9.2) */
     close(k->fd);
-    free(k->out);
+    out_free(k);
     memset(k, 0, sizeof(*k));
     k->fd = -1;
 }
@@ -50,6 +58,7 @@ static void conn_write(ctrl_serve_t *s, admin_conn_t *k) {
         k->until = serve_now().mono + LINE_US;
     }
     k->out_at = k->out_len = 0;
+    out_free(k);
     filter(s, k, false);
     if (k->state == ADM_CLOSING) conn_close(s, k);
 }
@@ -66,6 +75,29 @@ static const char *esc(const char *in, size_t n, char *out) {
     return out;
 }
 
+static void add(admin_conn_t *k, const char *p, size_t n) {
+    if (k->out_len + n > ADMIN_OUT_MAX) return;
+    if (k->out_len + n > k->out_cap) {           /* (not realloc(): what it frees is not wiped) */
+        const size_t cap = 2 * (k->out_len + n);
+        char *const q = malloc(cap);
+        if (!q) return;
+        if (k->out_len) memcpy(q, k->out, k->out_len);
+        out_free(k);
+        k->out = q;
+        k->out_cap = cap;
+    }
+    memcpy(k->out + k->out_len, p, n);
+    k->out_len += n;
+}
+
+/* the code of an enrollment, without a buffer that keeps it: say() has one */
+static void say_code(admin_conn_t *k, char code[CTL_CODE_TEXT]) {
+    add(k, "CODE ", 5);
+    add(k, code, strlen(code));
+    add(k, "\n", 1);
+    OPENSSL_cleanse(code, CTL_CODE_TEXT);
+}
+
 /* adds to the answer; it is sent by conn_write() */
 static void say(admin_conn_t *k, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static void say(admin_conn_t *k, const char *fmt, ...) {
@@ -74,12 +106,7 @@ static void say(admin_conn_t *k, const char *fmt, ...) {
     va_start(ap, fmt);
     const int n = vsnprintf(b, sizeof(b), fmt, ap);
     va_end(ap);
-    if (n < 0 || (size_t)n >= sizeof(b) || k->out_len + (size_t)n > ADMIN_OUT_MAX) return;
-    char *const p = realloc(k->out, k->out_len + (size_t)n);
-    if (!p) return;
-    memcpy(p + k->out_len, b, (size_t)n);
-    k->out = p;
-    k->out_len += (size_t)n;
+    if (n > 0 && (size_t)n < sizeof(b)) add(k, b, (size_t)n);
 }
 
 /* the last line; what is written before it goes with it */
@@ -211,11 +238,8 @@ static void c_enroll(ctrl_serve_t *s, admin_conn_t *k, args_t *a) {
         rights_text(r & ~s->r->ceiling, rights);
         say(k, "NOTE permissions-ceiling of this server does not allow: %s.  The peer cannot do it until that is changed\n", rights);
     }
-    say(k, "CODE %s\n", code);
-    OPENSSL_cleanse(code, sizeof(code));
-    const size_t n = k->out_len;
+    say_code(k, code);
     conn_write(s, k);
-    if (k->out && k->out_len == 0) OPENSSL_cleanse(k->out, n);
 }
 
 /* approve, from any connection */
@@ -271,11 +295,42 @@ static void c_peers(ctrl_serve_t *s, admin_conn_t *k) {
 
 static void row(admin_conn_t *k, const char *item, uint64_t v) { say(k, "ROW item=%s value=%llu\n", item, (unsigned long long)v); }
 
-static void c_show(ctrl_serve_t *s, admin_conn_t *k) {
+static void put_row(void *k, const char *item, uint64_t v) { row(k, item, v); }
+
+/* The counters of this process, in `karictl remote show` and in STATUS (docs/kdctl1-spec.md 15) */
+void ctrl_counters(ctrl_serve_t *s, void (*put)(void *arg, const char *name, uint64_t v), void *arg) {
     static const char *const DROP[CTL_D_COUNT] = { "format", "locator", "address", "time", "budget", "tag", "slot", "body", "verify-budget", "signature", "limit", "share", "storage", "data" };
     const ctl_resp_t *const r = s->r;
     const uint64_t mono = serve_now().mono;
-    char t[2 * CTL_FPR_LEN + 1], rights[128], one[40];
+    char one[40];
+    unsigned slots = 0;                          /* (one whose time is over is freed when the next fragment comes) */
+    for (int i = 0; i < CTL_SLOTS; i++) slots += r->reasm.slot[i].type && mono - r->reasm.slot[i].started < CTL_SLOT_TTL;
+    put(arg, "slots", slots);
+    put(arg, "sessions", ctl_sesstab_count(&r->sess, -1, 0));
+    put(arg, "sessions-full", r->sess.full);
+    put(arg, "received", s->received);
+    put(arg, "governor-pauses", s->pauses);
+    put(arg, "handshakes", r->handshakes);
+    for (int i = 0; i < CTL_D_COUNT; i++) {
+        snprintf(one, sizeof(one), "drop-%s", DROP[i]);
+        put(arg, one, r->drops[i]);
+    }
+    put(arg, "tag-guarantee", r->budget.tag_guarantee_used);
+    put(arg, "tag-shared", r->budget.tag_shared_used);
+    put(arg, "verify-guarantee", r->budget.ver_guarantee_used);
+    put(arg, "verify-shared", r->budget.ver_shared_used);
+    put(arg, "tx-datagrams-handshake", s->tx_handshake);
+    put(arg, "tx-datagrams-session", s->tx_session);
+    put(arg, "tx-queue-full", s->tx_full);
+    put(arg, "state-writes", s->writes);
+    put(arg, "removals-not-stored", s->r->unsaved ? s->r->nunsaved : 0);
+    put(arg, "replay-write-errors", r->replay.write_errors);
+}
+
+static void c_show(ctrl_serve_t *s, admin_conn_t *k) {
+    const ctl_resp_t *const r = s->r;
+    const uint64_t mono = serve_now().mono;
+    char t[2 * CTL_FPR_LEN + 1], rights[128];
     say(k, "ROW item=name value=%s\n", r->name);
     hex(r->server[0].h, CTL_FPR_LEN, t);
     say(k, "ROW item=server-key value=%s\n", t);
@@ -293,29 +348,8 @@ static void c_show(ctrl_serve_t *s, admin_conn_t *k) {
         row(k, "enrollment-waits", r->win.confirmed);
         row(k, "enrollment-seconds", (r->win.until - mono) / CTL_SEC);
     }
-    unsigned slots = 0;                          /* (one whose time is over is freed when the next fragment comes) */
-    for (int i = 0; i < CTL_SLOTS; i++) slots += r->reasm.slot[i].type && mono - r->reasm.slot[i].started < CTL_SLOT_TTL;
-    row(k, "slots", slots);
-    row(k, "sessions", ctl_sesstab_count(&r->sess, -1, 0));
-    row(k, "sessions-full", r->sess.full);
-    row(k, "received", s->received);
-    row(k, "governor-pauses", s->pauses);
-    row(k, "handshakes", r->handshakes);
-    for (int i = 0; i < CTL_D_COUNT; i++) {
-        snprintf(one, sizeof(one), "drop-%s", DROP[i]);
-        row(k, one, r->drops[i]);
-    }
-    row(k, "tag-guarantee", r->budget.tag_guarantee_used);
-    row(k, "tag-shared", r->budget.tag_shared_used);
-    row(k, "verify-guarantee", r->budget.ver_guarantee_used);
-    row(k, "verify-shared", r->budget.ver_shared_used);
-    row(k, "tx-datagrams-handshake", s->tx_handshake);
-    row(k, "tx-datagrams-session", s->tx_session);
-    row(k, "tx-queue-full", s->tx_full);
-    row(k, "state-writes", s->writes);
-    row(k, "removals-not-stored", s->r->unsaved ? s->r->nunsaved : 0);
-    row(k, "replay-write-errors", r->replay.write_errors);
-    row(k, "backend-link", 0);
+    ctrl_counters(s, put_row, k);
+    row(k, "backend-link", s->kcw.up);
     for (int i = 0; r->have_next && i < CTL_PEERS; i++) if (r->peer[i].used && !r->peer[i].next_acked) say(k, "ROW item=next-key-unconfirmed value=%s\n", r->peer[i].name);
     for (int l = 0; l < CTL_LOCATORS; l++) {
         const ctl_loc_t *const x = &r->loc[l];
