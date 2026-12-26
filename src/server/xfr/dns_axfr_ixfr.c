@@ -41,6 +41,11 @@
 _Atomic int g_xfr_in_active = 0;
 _Atomic int g_xfr_out_active = 0;
 _Atomic uint64_t g_xfr_out_total[2][XFR_OUT_RESULTS];
+#ifdef KARIDNS_TEST_EVICT
+/* TEST ONLY (as xfr-delay): `karictl xfr-fail thread|memory|off` makes xfr_out_start() behave as if pthread_create() (XD_NO_THREAD) or the allocation of the transfer's arguments (XD_NO_MEMORY) had
+ * failed, so that the refusal of those branches can be tested (run_xfr_dispatch_fault_test.sh).  Here, as many test programs link this file without the server */
+_Atomic int g_test_xfr_fail;
+#endif
 /* max-transfer-time-out / max-transfer-idle-out of the outbound transfer this thread serves (send_tcp_dns_message() reads them) */
 _Thread_local int64_t g_tcp_send_deadline_ms = 0;   /* CLOCK_MONOTONIC ms */
 _Thread_local uint32_t g_tcp_send_idle_secs = 0;

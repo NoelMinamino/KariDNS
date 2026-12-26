@@ -228,9 +228,6 @@ void xfr_test_delay(void) {
   struct timespec ts = { (time_t)(ms / 1000), (long)(ms % 1000) * 1000000L };
   nanosleep(&ts, NULL);
 }
-/* TEST ONLY (as xfr-delay): `karictl xfr-fail thread|memory|off` makes the TCP zone transfer dispatch behave as if pthread_create() (XD_NO_THREAD) or the
- * allocation of the transfer's arguments (XD_NO_MEMORY) had failed, so that the refusal of those branches can be tested (run_xfr_dispatch_fault_test.sh). */
-_Atomic int g_test_xfr_fail;
 #endif
 
 #define response_log_enabled(cfg) ((cfg) && (cfg)->logging.responses_enabled)
