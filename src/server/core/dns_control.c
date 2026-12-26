@@ -552,9 +552,10 @@ config_reload_result_t run_config_reload(bool skip_unchanged, bool ask_db, bool 
   g_reload_pending = false;
   g_reload_pending_full = false;
   g_reload_pending_db = false;
+  const bool force = g_db_reload_force;
+  g_db_reload_force = false;
   if (ask_db && (r.status == CONFIG_RELOAD_OK || r.status == CONFIG_RELOAD_ZONE_ERRORS) && db_ingest_enabled()) {
-    const uint64_t rid = db_ingest_reload(true, NULL, NULL, g_db_reload_force);
-    g_db_reload_force = false;
+    const uint64_t rid = db_ingest_reload(true, NULL, NULL, force);
     if (db_rid) *db_rid = rid;
   }
   return r;

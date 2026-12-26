@@ -8846,10 +8846,17 @@ static void test_remote_operations(void) {
     ctrl_client_t c = { .fd = sp[0], .state = CTRL_STATE_CMD_WAIT };
     char cmd[] = "reload", arg[] = "-force";
     ctrl_command(&(ctrl_cmd_t){ .c = &c, .cfd = sp[0], .cmd = cmd, .arg = arg, .all_force = true });
-    assert(g_db_reload_force);
-    char b[200] = "";
-    assert(read(sp[1], b, sizeof(b) - 1) > 0 && strncmp(b, "OK reloaded", 11) == 0);
-    g_db_reload_force = false;
+    char b[400] = "";
+    assert(read(sp[1], b, sizeof(b) - 1) > 0 && strncmp(b, "OK reloaded", 11) == 0 && !g_db_reload_force);      /* (applied: the next one is an ordinary one) */
+    /* postponed by a reader of the configuration before: what comes in between does not make an ordinary reload of it */
+    rcu_aux_read_lock();
+    assert(rx(CTL_OP_RELOAD, NULL, NULL, 0, 0) == CTL_ST_OK);
+    ctrl_command(&(ctrl_cmd_t){ .c = &c, .cfd = sp[0], .cmd = cmd, .arg = arg, .all_force = true });
+    memset(b, 0, sizeof(b));
+    assert(read(sp[1], b, sizeof(b) - 1) > 0 && strstr(b, "postponed") && g_db_reload_force);
+    assert(rx(CTL_OP_RELOAD, NULL, NULL, 0, 0) == CTL_ST_POSTPONED && g_db_reload_force && rx(CTL_OP_RECONFIG, NULL, NULL, 0, 0) == CTL_ST_POSTPONED && g_db_reload_force);
+    rcu_aux_read_unlock();
+    assert(rx(CTL_OP_RECONFIG, NULL, NULL, 0, 0) == CTL_ST_OK && !g_db_reload_force);
     close(sp[0]);
     close(sp[1]);
 
@@ -12449,6 +12456,17 @@ static void test_obspage_select_and_totals(void) {
     assert(obspage_select(NULL, NULL, "0.0.0", 3, &page, &n, next, sizeof(next)) == OBSPAGE_STALE);
     assert(obspage_select(&snap, NULL, NULL, 1, &page, &n, next, sizeof(next)) == 0 && next[0]);
     free(page);
+    {   /* the cursor says nothing about the address of the table (0.8 B1: peers of karidns-ctrl get it too), and it is the same one the next time */
+        assert(obspage_select(&snap, NULL, NULL, 1, &page, &n, next, sizeof(next)) == 0);
+        free(page);
+        zdir_iter_t it;
+        unsigned long long cv, cs, ct, again;
+        zdir_iter_init(&it, &views[0]);
+        assert(sscanf(next, "%llu.%llu.%llx", &cv, &cs, &ct) == 3 && it.tab);
+        assert(ct != (unsigned long long)(((uint64_t)(uintptr_t)it.tab * 0x9e3779b97f4a7c15ull) ^ (uint64_t)it.tab->cap) && ct != (unsigned long long)(uintptr_t)it.tab);
+        assert(obspage_select(&snap, NULL, NULL, 1, &page, &n, next, sizeof(next)) == 0 && sscanf(next, "%llu.%llu.%llx", &cv, &cs, &again) == 3 && again == ct);
+        free(page);
+    }
     {   /* a cursor of a table that was replaced by a bigger one (a reload that built new directories) */
         char old[KARIDNS_OBSPAGE_CURSOR_MAX];
         snprintf(old, sizeof(old), "%s", next);

@@ -24,6 +24,7 @@
 #include "dns_plugin_sup.h"
 #include "dns_query_engine.h"
 #include "dns_rrl.h"
+#include "dns_siphash.h"
 #include "dns_snapshot_rcu.h"
 #include "dns_store_status.h"
 #include "dns_thread_name.h"
@@ -502,7 +503,7 @@ STATIC_TEST void stats_collect_totals(zone_db_snapshot_t *snap, karidns_stats_to
 
 /* obspage: one page of zones, found in O(page) from a cursor.  The order is the order of the zone directories: the views in the order of the
  * snapshot, and in a view the slots of its open-addressing table (zdir_iter_at()), which is the order of the names' hashes, not alphabetical.
- * The cursor is "<view>.<slot>.<table id>"; the table id is made from the address and the size of the table the cursor points into, so a
+ * The cursor is "<view>.<slot>.<table id>"; the table id is made from the address and the size of the table the cursor points into (cursor_tab()), so a
  * cursor from before a reload that built new directories (or a table that grew) is refused: OBSPAGE_STALE.  A zone added or removed in
  * place between two pages may or may not be seen (the walk is not a point-in-time copy).  One call looks at no more than OBSPAGE_SCAN_MAX
  * slots (a glob that matches little returns a short page with a cursor), so the control thread is never held for a whole directory. */
@@ -510,6 +511,13 @@ STATIC_TEST void stats_collect_totals(zone_db_snapshot_t *snap, karidns_stats_to
 
 static uint64_t obs_tab_id(const zdir_tab_t *t) {
   return t ? ((uint64_t)(uintptr_t)t * 0x9e3779b97f4a7c15ull) ^ (uint64_t)t->cap : 0;
+}
+
+/* the table id as a cursor has it.  A cursor also goes to the peers of karidns-ctrl, and no address of this process can be read from it */
+static uint64_t cursor_tab(uint64_t id) {
+  static uint64_t key[2];
+  if (!key[0]) arc4random_buf(key, sizeof(key));
+  return dns_siphash24((const uint8_t *)&id, sizeof(id), key);
 }
 
 /* does the zone match the glob of an obspage request (NULL: every zone)?  The name as stored and without the root label: `example.*` and `example.test.` both match example.test. */
@@ -550,14 +558,14 @@ STATIC_TEST int obspage_select(zone_db_snapshot_t *snap, const char *pattern, co
     if (sscanf(cursor, "%llu.%llu.%llx%c", &cv, &cs, &ct, &tail) != 3) return OBSPAGE_STALE;
     if (snap && dbdir() && cv == snap->view_count + 1) return 0;     /* 0.7 store S5: the table of the zones that left memory comes after the zones in memory; this page has none of the latter (the caller continues with the table) */
     if (snap && dbdir() && cv == snap->view_count) {          /* 0.7 S3: the zones of the store that are in memory come after the views' directories: the cursor names the attach table */
-      if (dbdir()->attach_tab_id() != (uint64_t)ct) return OBSPAGE_STALE;
+      if (cursor_tab(dbdir()->attach_tab_id()) != (uint64_t)ct) return OBSPAGE_STALE;
       v = (size_t)cv;
       slot = (size_t)cs;
     } else {
       if (!snap || cv >= snap->view_count) return OBSPAGE_STALE;
       zdir_iter_t it;
       zdir_iter_init(&it, &snap->views[cv]);
-      if (obs_tab_id(it.tab) != (uint64_t)ct || (it.tab && cs > it.tab->cap)) return OBSPAGE_STALE;
+      if (cursor_tab(obs_tab_id(it.tab)) != (uint64_t)ct || (it.tab && cs > it.tab->cap)) return OBSPAGE_STALE;
       v = (size_t)cv;
       slot = (size_t)cs;
     }
@@ -600,14 +608,14 @@ STATIC_TEST int obspage_select(zone_db_snapshot_t *snap, const char *pattern, co
     }
     slot = pos;
     if (att_end) done = true;
-    else if (cursor_cap) snprintf(cursor_out, cursor_cap, "%zu.%zu.%llx", snap->view_count, slot, (unsigned long long)dbdir()->attach_tab_id());
+    else if (cursor_cap) snprintf(cursor_out, cursor_cap, "%zu.%zu.%llx", snap->view_count, slot, (unsigned long long)cursor_tab(dbdir()->attach_tab_id()));
   } else if (!snap || v >= snap->view_count) {
     done = true;
   }
   if (!done && cursor_cap && (!snap || v < snap->view_count)) {
     zdir_iter_t it;
     zdir_iter_init(&it, &snap->views[v]);
-    snprintf(cursor_out, cursor_cap, "%zu.%zu.%llx", v, slot, (unsigned long long)obs_tab_id(it.tab));
+    snprintf(cursor_out, cursor_cap, "%zu.%zu.%llx", v, slot, (unsigned long long)cursor_tab(obs_tab_id(it.tab)));
   }
   *out = page;
   *n_out = n;
@@ -717,7 +725,7 @@ static void cmd_reload(const ctrl_cmd_t *x) {
     release_zone_snapshot(snap);
   } else {
     syslog(LOG_NOTICE, "[Control] Received full reload command%s", all_force ? " (-force: the loader lists every zone again, and the mass-delete guard does not hold the sweep back)" : "");
-    g_db_reload_force = all_force;
+    if (all_force) g_db_reload_force = true;   /* (a postponed `reload -force` stays one when another reload comes in between: run_config_reload() ends it) */
     /* B6a (design 5.2): after the configuration, ask the loader to compare its sources with the zones served (run_config_reload(); also
      * when the reload is postponed and the tick applies it); the answer is not waited for (karictl dbstatus shows the batch) */
     uint64_t rid = 0;
