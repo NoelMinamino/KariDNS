@@ -1498,6 +1498,64 @@ static void test_rcache_chain_follows_zones(void) {
     printf("  [PASS] a cached chain follows the zones of the view\n");
 }
 
+/* An NS / MX target that no zone here holds: the answer without its address is cached when the version of the zone watches the target (a zone that comes later then changes the generation:
+ * test_db_registry.c), and only then.  Not watched: a version made while additional-from-auth was not yes, and the targets past the first 256 of a zone. */
+static void test_rcache_unwatched_target_not_cached(void) {
+    printf("[TEST] Shared response cache: an answer with a target that nobody watches is not stored...\n");
+    enum { LIST, NO_LIST, FULL_LIST };
+    static const uint8_t late[4] = {192, 0, 2, 99};
+    static char text_b[] =
+        "b.example. 3600 IN SOA ns.b.example. h.b.example. 1 7200 3600 1209600 3600\n"
+        "b.example. 3600 IN NS ns.b.example.\n"
+        "*.b.example. 3600 IN TXT \"x\"\n"
+        "t0.b.example. 3600 IN A 192.0.2.99\n"
+        "t299.b.example. 3600 IN A 192.0.2.99\n";
+    for (int kind = LIST; kind <= FULL_LIST; kind++) {
+        static char text_a[32768];
+        size_t o = (size_t)snprintf(text_a, sizeof(text_a),
+            "a.example. 3600 IN SOA ns.far.test. h.a.example. 1 7200 3600 1209600 3600\n"
+            "a.example. 3600 IN NS ns.far.test.\n"
+            "www.a.example. 3600 IN A 192.0.2.80\n"
+            "in.a.example. 3600 IN MX 10 nowhere.a.example.\n");
+        for (int i = 0; i < 300; i++)
+            if (kind == FULL_LIST || i == 0 || i == 299) o += (size_t)snprintf(text_a + o, sizeof(text_a) - o, "m%d.a.example. 3600 IN MX 10 t%d.b.example.\n", i, i);
+        glue_world_t *w = calloc(1, sizeof(*w));
+        assert(w);
+        world_load(w, 0, text_a, "a.example.");
+        char *tb = strdup(text_b);
+        world_load(w, 1, tb, "b.example.");
+        world_publish(w, 0, "a.example.");
+        world_publish(w, 1, "b.example.");
+        world_finish(w, 1);
+        zone_glue_track_build(&w->arena[0].ver, "a.example.", &w->view, kind == NO_LIST ? ADDITIONAL_AUTH_NO : ADDITIONAL_AUTH_YES);
+        assert((w->arena[0].ver.glue == NULL) == (kind == NO_LIST));
+        static const char *const q[] = { "www.a.example.", "in.a.example.", "m0.a.example.", "m299.a.example." };
+        _Atomic uint64_t *hits = &zone_x_need(&w->ent[0])->obs.wirecache_hits;
+        uint8_t res[4096];
+        for (int k = 0; k < 8; k++) {
+            /* first without the NS of the zone in the answers (the A answer has no target then), then with it (outside this server, as most) */
+            const int i = k & 3;
+            w->cfg.minimal_responses = k < 4 ? MINIMAL_NO_AUTH : MINIMAL_NO;
+            const bool stored = kind == LIST || (kind == FULL_LIST && i != 3) || (kind == NO_LIST && k == 0);
+            const uint64_t h0 = atomic_load(hits);
+            for (int round = 0; round < 3; round++) {
+                int len = world_query(w, 0x7100, q[i], i == 0 ? 1 : 15, false, res, sizeof(res), 512);
+                assert(len > 12 && (res[3] & 0x0F) == 0 && !bytes_contain(res, (size_t)len, late, 4));
+            }
+            assert(atomic_load(hits) == h0 + (stored ? 2 : 0));
+        }
+        view_clear_dir(&w->view);
+        world_finish(w, 2);                                   /* b.example comes; nothing told a.example's version */
+        int len = world_query(w, 0x7100, "m299.a.example.", 15, false, res, sizeof(res), 512);
+        if (kind != LIST) assert(bytes_contain(res, (size_t)len, late, 4));
+        view_clear_dir(&w->view);
+        for (int i = 0; i < 2; i++) zone_arena_destroy(&w->arena[i]);
+        free(w);
+        free(tb);
+    }
+    printf("  [PASS] a target is watched, or its answer is not stored\n");
+}
+
 /* C1: sibling-zone glue from append_glue_records() (additional-from-auth yes) is not stored in the shared response cache.
  * The cache key holds only the first zone's data generation; the sibling's publication reaches that generation later, through
  * g_glue_dirty and the control thread, and only for the first MAX_PRELINK_TARGETS targets.  Until then a cached answer would
@@ -2101,6 +2159,7 @@ int main(void) {
     test_wire_cache_observatory_counters();
     test_rcache_cross_zone_cname_not_cached();
     test_rcache_chain_follows_zones();
+    test_rcache_unwatched_target_not_cached();
     test_rcache_cut_additional_not_cached();
     test_rcache_wildcard_mark_kept();
     test_rcache_any_rrsig_not_served();

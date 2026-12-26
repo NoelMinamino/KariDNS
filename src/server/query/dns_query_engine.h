@@ -119,6 +119,7 @@ typedef struct {
   view_snapshot_t *view;
   server_config_t *cfg;
   const char *client_ip;
+  const zone_glue_t *glue;      /* of the zone version the query was routed to: the targets whose siblings are watched (glue_target_watched()) */
 } glue_sibling_ctx_t;
 int process_dns_query_cap_routed(const uint8_t *req, size_t req_len, uint8_t *res,
                                  size_t max_res_len, size_t res_cap, const char *qname, uint16_t qtype,

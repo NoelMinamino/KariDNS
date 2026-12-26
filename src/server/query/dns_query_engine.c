@@ -508,6 +508,17 @@ static int append_additional_from_zone(const zone_image_t *img, const char *apex
   return total;
 }
 
+/* No other zone of the view has an address for `target` now.  Does a zone that comes later give the version of this zone a new generation (zone_glue_refresh_dependents()), so that the
+ * cached answer goes?  Only for the targets in the version's list.  There is none when additional-from-auth was not yes when the version was made (a reconfig does not make it again),
+ * and it ends at MAX_PRELINK_TARGETS; only a full list is searched. */
+static bool glue_target_watched(const zone_glue_t *g, const char *target) {
+  if (!g) return false;
+  if (!g->cut) return true;
+  for (int i = 0; i < g->count; i++)
+    if (domain_names_match_ci(g->targets[i], target)) return true;
+  return false;
+}
+
 /* Additional-section addresses ignore ECS data (RFC 7871 §7.4: "Addresses in the Additional section SHOULD therefore ignore ECS
  * data"; §7.3.1: a resolver does not tie them to a network, so a tailored address would be cached for every client): the records
  * are chosen as for a query without ECS, i.e. only the ones without an ECS tag ($ECS-SUBNET default / none).  Location tags and
@@ -571,10 +582,11 @@ STATIC_TEST bool append_glue_records(const zone_image_t *img, const char *target
       t_resolve_sibling_glue = true;
       bg_fetch_nonresident(sib_ctx->view, &sib_pel);
     }
+    if (!sib_entry && !t_resolve_sibling_glue && !glue_target_watched(sib_ctx->glue, target)) t_resolve_sibling_glue = true;
     if (sib_entry) {
       zone_version_t *sib_arena = atomic_load_explicit(&sib_entry->rcu.active, memory_order_acquire);
       const zone_image_t *sib = sib_arena ? sib_arena->image : NULL;
-      if (sib != img) t_resolve_sibling_glue = true; /* C1: the answer depends on another zone's version: not cached */
+      if (sib != img || (!t_resolve_sibling_glue && !glue_target_watched(sib_ctx->glue, target))) t_resolve_sibling_glue = true; /* C1: the answer depends on another zone's version: not cached */
       /* allow-query of the sibling zone: no glue from a zone this client may not query */
       if (sib && sib != img && sib_ctx->cfg && sib_ctx->cfg->acl_query_active &&
           !zone_query_permitted(sib_ctx->cfg, zone_entry_config(sib_ctx->cfg, sib_entry), sib_ctx->view->name, sib_ctx->client_ip))
@@ -1433,7 +1445,7 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
   qn_visited_t visited;
   visited.n = 0;
   glue_list_t glue;
-  const glue_sibling_ctx_t sib_ctx = { view, cfg, client_ip };
+  const glue_sibling_ctx_t sib_ctx = { view, cfg, client_ip, *current_zone_ptr ? (*current_zone_ptr)->glue : NULL };
   glue.count = 0;
   /* lib/ns/query.c ns_query_start(): an NS question always gets the NS authority and the glue, whatever minimal-responses says */
   if (num_qtypes >= 1 && qtypes[0] == 2) minimal_mode = MINIMAL_NO;

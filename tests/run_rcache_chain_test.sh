@@ -6,6 +6,8 @@
 #   1  a zone comes from the database after the answer was cached (its target is outside the zone, or below the zone's apex), without and with the zone store
 #   2  a zone comes with `karictl reconfig` while queries for the chain arrive: the new configuration is in force before the new zones are (perform_config_reload_wait())
 #   3  a zone that two views share (in-view, additional-from-auth no): only one of them has the zone of the target
+# The same for the address of an MX target in the Additional section, when the zone does not watch the target:
+#   4  additional-from-auth no became yes by `karictl reconfig` (the zone is not loaded again), and a target past the first 256 of a zone
 # and an answer that nothing can change is still a hit (the counter of karictl observatory).
 # Needs root (the loader runs as nobody).  SKIP without karidns, dag, karictl, karidns-dbloader (SQLite3), sqlite3 or perl.
 . "$(dirname "$0")/lib_proc.sh"
@@ -162,6 +164,43 @@ check "v2 gets its whole chain after v1 asked" "CNAME host.late.test. | A 192.0.
 check "v1 gets nothing of v2's zone after v2 asked" "CNAME host.late.test." out.a.test
 warm x.wild.a.test -y "$Y"
 check "v1 gets nothing of v2's zone when v2 asked first" "CNAME host.late.test." x.wild.a.test
+stop_srv
+
+echo "== 4: the address of an MX target whose zone comes later"
+adds() { ./dag @127.0.0.1 -p "$PORT" +norec +noall +additional +nohexdump +time=2 "$1" MX 2>/dev/null | awk '!/^;/ && $4 == "A" { printf "%s%s %s", s, $1, $5; s = " | " }'; }
+{ printf '$TTL 300\n%s\nmx0 IN MX 10 host.late0.test.\n' "$soa"; j=1; while [ $j -lt 300 ]; do echo "mx$j IN MX 10 host.late$j.test."; j=$((j + 1)); done; } > "$T/many.zone"
+printf '$TTL 300\n%s\nmx IN MX 10 host.late1.test.\nmxno IN MX 10 host.absent.test.\n' "$soa" > "$T/few.zone"
+rm -rf "$T/db"; mkdir "$T/db"
+sqlite3 "$T/db/z.db" < tests/db/pdns_schema.sqlite3.sql > /dev/null
+add_zone other.test
+chown -R nobody "$T/db"; chmod 600 "$T/db/z.db"*
+DB_STORE=
+conf4() {
+    cat > "$T/k.conf" <<EOF
+options { user "nobody"; pid-file "none"; listen-on { 127.0.0.1; }; port $PORT; minimal-responses no-auth;
+    database { driver sqlite3; database-file "$T/db/z.db"; loader-user "nobody"; loader-path "$T/karidns-dbloader"; $(store_stmt "$T") auto-reload yes; poll-interval 1; }; };
+$CTL
+zone "a.test" { type master; file "$T/many.zone"; };
+zone "few.test" { type master; file "$T/few.zone"; additional-from-auth $1; };
+EOF
+}
+conf4 no
+start_srv ns1.few.test
+wait_ans host.other.test 192.0.2.99 || fail "the first database zone is not served"
+conf4 yes
+$KCTL reconfig > "$T/reconfig.out" 2>&1 || fail "reconfig: $(cat "$T/reconfig.out")"
+for _w in 1 2 3; do for n in mx.few.test mx0.a.test mx299.a.test; do adds $n > /dev/null; done; done
+[ -z "$(adds mx.few.test)$(adds mx299.a.test)" ] && pass "before: no zone has the addresses" || fail "before: '$(adds mx.few.test)' '$(adds mx299.a.test)'"
+add_zone late0.test late1.test
+wait_ans host.late1.test 192.0.2.99 && wait_ans host.late0.test 192.0.2.99 || fail "the new database zones are not served"
+i=0; while kari_poll i 100 && [ -z "$(adds mx0.a.test)" ]; do sleep 0.1; i=$((i + 1)); done       # (watched: the glue thread tells the zone, within a second)
+[ "$(adds mx0.a.test)" = "host.late0.test. 192.0.2.99" ] && pass "a target that the zone watches" || fail "mx0.a.test: '$(adds mx0.a.test)'"
+[ "$(adds mx.few.test)" = "host.late1.test. 192.0.2.99" ] && pass "additional-from-auth no became yes by reconfig" || fail "mx.few.test: '$(adds mx.few.test)'"
+# (by itself: a watched target that comes gives the whole zone a new version)
+for _w in 1 2 3; do adds mx299.a.test > /dev/null; done
+add_zone late299.test
+wait_ans host.late299.test 192.0.2.99 || fail "late299.test is not served"
+[ "$(adds mx299.a.test)" = "host.late299.test. 192.0.2.99" ] && pass "a target past the first 256 of the zone" || fail "mx299.a.test: '$(adds mx299.a.test)'"
 stop_srv
 
 echo "== $PASS passed, $FAILS failed"
