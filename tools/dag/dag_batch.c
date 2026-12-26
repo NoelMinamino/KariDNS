@@ -52,10 +52,9 @@ static int parse_batch_line(const query_spec_t *spec, batch_line_t *l, bool firs
     argv[n] = NULL;
     argc = n;
 
-    arg_slice_t queries[MAX_DAG_QUERIES];
+    arg_slice_t queries[DAG_BATCH_WORDS];
     int global_end = 1;
     int query_count = split_query_tuples(argc, argv, queries, &global_end);
-    if (query_count < 0) return LINE_BAD;
     const bool nothing = query_count == 0 && after_cmdline;
     if (query_count == 0) { /* no name: the default query */
         queries[0].start = queries[0].end = 0;
@@ -149,7 +148,7 @@ static int next_batch_line(FILE *bf, char *line, size_t line_cap, char **argv, i
         int argc = 0;
         argv[argc++] = "dag";
         char *tok = strtok(line, " \t\r\n");
-        while (tok && argc < 63) {
+        while (tok && argc < DAG_BATCH_WORDS - 1) {
             argv[argc++] = tok;
             tok = strtok(NULL, " \t\r\n");
         }
@@ -183,7 +182,7 @@ int execute_batch_spec(const query_spec_t *spec, const dag_cmdline_t *cmdline) {
     deep_copy_query_opts(&run.qo, &spec->qo);
     run.batch_file = NULL;
     char line[1024];
-    char *argv[64];
+    char *argv[DAG_BATCH_WORDS];
     int line_num = 0;
     int last_rc = 0;
     batch_line_t l = {0};

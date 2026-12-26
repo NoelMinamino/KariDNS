@@ -384,18 +384,14 @@ run_check "Positional Order: Type Name Class (A www.example.com IN)" "$DAG @127.
 run_check "Global +short applied to multiple queries" "$DAG @127.0.0.1 -p $PORT www.example.com A +short example.com TXT" "192\.0\.2\.10"
 run_check "Per-query display override (+qr / +noqr)" "$DAG @127.0.0.1 -p $PORT +qr www.example.com A example.com TXT +noqr" ";; Sending:"
 run_check "Mixed -x reverse and normal lookup" "$DAG @127.0.0.1 -p $PORT -x 192.0.2.10 www.example.com A" "192\.0\.2\.10"
-if [ "$DAG" = "dig" ]; then
-    run_skip "MAX_DAG_QUERIES (64) exceeded error"
-else
-    # 65 queries generates exit code 1
-    Q65_ARGS=""
-    i=1
-    while [ "$i" -le 65 ]; do
-        Q65_ARGS="$Q65_ARGS test$i.example.com A"
-        i=$((i + 1))
-    done
-    run_exit_check "MAX_DAG_QUERIES (64) exceeded error" "$DAG @127.0.0.1 -p $PORT $Q65_ARGS" 1
-fi
+# no limit of queries on a command line, as dig
+Q65_ARGS=""
+i=1
+while [ "$i" -le 65 ]; do
+    Q65_ARGS="$Q65_ARGS test$i.example.com A"
+    i=$((i + 1))
+done
+run_exit_check "65 queries on one command line are asked" "$DAG @127.0.0.1 -p $PORT $Q65_ARGS" 0
 
 echo "========================================================"
 echo "13. Live DoT / DoH Checks (against public resolvers)"

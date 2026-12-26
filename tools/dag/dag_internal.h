@@ -277,6 +277,7 @@ typedef struct {
     bool retry_on_badcookie;
 
     int pref_family;
+    bool family_from_bind;   /* pref_family is that of -b, no -4 / -6 was given */
     char bind_addr[64];
     int bind_port;
 
@@ -527,7 +528,7 @@ int dag_arg_consume_count(int argc, char **argv, int i);
 int parse_arg_slice(int start, int end, int argc, char **argv, query_spec_t *spec);
 int execute_query_spec(query_spec_t *spec);
 void finish_query_tuple(const query_spec_t *spec);
-#define MAX_DAG_QUERIES 64
+#define DAG_BATCH_WORDS 64   /* of a batch-file line, dag's name included */
 /* A query that has been read and not yet asked: all of a command line or of a batch-file line are read before the first of them goes out, as in dig */
 typedef struct {
     query_spec_t spec;

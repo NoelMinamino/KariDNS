@@ -51,6 +51,15 @@ one() {
     [ "$rc" -eq "$want" ] && [ "$seen" = "$got" ] || fail "$who, $label: status $rc ($want), '$seen' ('$got' expected): $(grep -v '^;\|^$' "$W/out" | head -3)"
 }
 
+# said WHO LABEL COUNT "a line, or a part of one": how often the output of the last case has it
+said() {
+    n=$(grep -cF -- "$4" "$W/out")
+    CHECKS=$((CHECKS + 1))
+    [ "$n" -eq "$3" ] || fail "$1, $2: '$4' $n times ($3 expected): $(grep -v '^$' "$W/out" | head -5)"
+}
+SKIPPED=";; Skipping mapped address '::ffff:127.0.0.1'"
+NONE_LEFT=";; No acceptable nameservers"
+
 # cases WHO: the command lines that dag and dig run alike
 cases() {
     w=$1
@@ -94,6 +103,11 @@ cases() {
     one "$w" "+domain of a later line: none" 0 "one:p1:t1 two:p1:t1" "one;+domain=d.test two" -p "$P1" +ndots=1 -f FILE
     one "$w" "+nosearch of a later line stays" 0 "one.d.test:p1:t1 two:p1:t1 three:p1:t1" "one;+nosearch two;three" -p "$P1" +ndots=1 +domain=d.test -f FILE
     one "$w" "a -x name is not searched" 0 "2.1.in-addr.arpa:p1:t12 one.d.test:p1:t1" "" -p "$P1" +domain=d.test -x 1.2 one
+    # a name with ndots dots is asked as it is given, whether that is NXDOMAIN (the mock: "nx...") or an answer; an escaped dot ends no label
+    one "$w" "ndots dots, NXDOMAIN: no search" 0 "nx.b:p1:t1" "" -p "$P1" +domain=d.test +ndots=1 nx.b
+    one "$w" "ndots dots, an answer" 0 "a.b:p1:t1" "" -p "$P1" +domain=d.test +ndots=1 a.b
+    one "$w" "fewer dots: the list, then as given" 0 "nxone.d.test:p1:t1 nxone:p1:t1" "" -p "$P1" +domain=d.test +ndots=1 nxone
+    one "$w" "an escaped dot ends no label" 0 "nx.b:p1:t1 nx.b.d.test:p1:t1" "" -p "$P1" +domain=d.test +ndots=1 'nx\.b'
 
     # what cannot be read: nothing is asked
     one "$w" "-y without a secret" 1 "" "" -p "$P1" -y bad a.test
@@ -111,8 +125,41 @@ cases() {
     one "$w" "none is a class" 0 "a.test:p1:t1:c254" "" -p "$P1" a.test none
     one "$w" "-c that is no class" 0 "a.test:p1:t1" "" -p "$P1" -c bogus a.test
     one "$w" "-x that is no address" 0 "x.in-addr.arpa:p1:t12 c.b.a.in-addr.arpa:p1:t12" "" -p "$P1" -x x -x a.b.c
+    # IXFR without a serial is no type
+    one "$w" "ixfr without a serial" 0 "a.test:p1:t1" "" -p "$P1" a.test ixfr
+    said "$w" "ixfr without a serial" 1 ";; Warning, ixfr requires a serial number"
+    one "$w" "TYPE251, then a type" 0 "a.test:p1:t15" "" -p "$P1" a.test TYPE251 MX
+    said "$w" "TYPE251, then a type" 0 "extra type option"
+    one "$w" "-t ixfr keeps the type" 0 "a.test:p1:t15" "" -p "$P1" -t MX -t ixfr a.test
+    said "$w" "-t ixfr keeps the type" 1 ";; Warning, ignoring invalid type ixfr"
+    one "$w" "ixfr= with no number" 1 "" "" -p "$P1" a.test ixfr=
+
+    # ixfr=N and any ask for a stream where they are read, whatever type comes after them; +notcp leaves it a datagram
+    one "$w" "ANY without a name: . NS over TCP" 0 ".:p1:t2:tcp" "" -p "$P1" ANY
+    one "$w" "IXFR=5 without a name" 0 ".:p1:t2:tcp" "" -p "$P1" IXFR=5
+    one "$w" "IXFR=5, then MX" 0 "c.test:p1:t15:tcp" "" -p "$P1" IXFR=5 MX c.test
+    one "$w" "-t any without a name" 0 ".:p1:t2:tcp" "" -p "$P1" -t any
+    one "$w" "ANY of one name only" 0 "a.test:p1:t255:tcp b.test:p1:t1" "" -p "$P1" a.test ANY b.test
+    one "$w" "ANY +notcp" 0 ".:p1:t2" "" -p "$P1" ANY +notcp
+    # no limit of names on a command line
+    many=""; asked=""; i=1
+    while [ "$i" -le 70 ]; do many="$many n$i.test"; asked="$asked n$i.test:p1:t1"; i=$((i + 1)); done
+    one "$w" "70 names on one line" 0 "${asked# }" "" -p "$P1" $many
 
     [ -n "$V6" ] || return 0
+    # "(N servers found)": the addresses of the last @
+    one "$w" "two @, the count of the banner" 0 "a.test:p1:t1" "" -p "$P1" a.test @::1
+    said "$w" "two @, the count of the banner" 1 "; (1 server found)"
+    # -4 (and an IPv4 -b) after an IPv6 server was given: it is passed over; with no other, nothing is asked and the status is 9
+    SERVER=@::1
+    one "$w" "-4 of the first line, an IPv6 server" 9 "" "-4" -p "$P1" a.test -f FILE
+    said "$w" "-4 of the first line, an IPv6 server" 1 ";; no servers could be reached"
+    one "$w" "-4 of the second line: from there on" 9 "b.test:p1:t1:v6" "b.test;-4 c.test;d.test" -p "$P1" -f FILE
+    said "$w" "-4 of the second line: from there on" 2 ";; no servers could be reached"
+    one "$w" "-4 later, an IPv4 server beside it" 0 "a.test:p1:t1" "-4" -p "$P1" a.test @127.0.0.1 -f FILE
+    one "$w" "-b 127.0.0.1 behind an IPv6 server" 9 "" "" -p "$P1" -b 127.0.0.1 a.test
+    said "$w" "-b 127.0.0.1 behind an IPv6 server" 1 ";; no servers could be reached"
+    SERVER=@127.0.0.1
     # several @: one list, the next server is asked when the one before does not answer
     one "$w" "@ after a name, the first answers" 0 "a.test:p1:t1" "" -p "$P1" a.test @::1
     one "$w" "@ after a name, the first is mute" 0 "mute4.test:p1:t1 mute4.test:p1:t1:v6 a.test:p1:t1" "" -p "$P1" +time=1 mute4.test @::1 a.test
@@ -122,7 +169,38 @@ cases() {
     one "$w" "@ of a line is added" 0 "mute4.test:p1:t1 mute4.test:p1:t1:v6 a.test:p1:t1" "mute4.test @::1;a.test" -p "$P1" +time=1 -f FILE
     # -6: an IPv4 address is passed over
     one "$w" "-6 and an IPv4 server alone" 0 "" "" -p "$P1" -6 a.test
+    said "$w" "-6 and an IPv4 server alone" 1 "$SKIPPED"
+    said "$w" "-6 and an IPv4 server alone" 1 "$NONE_LEFT"
     one "$w" "-6 and an IPv6 one beside it" 0 "a.test:p1:t1:v6" "" -p "$P1" -6 a.test @::1
+    said "$w" "-6 and an IPv6 one beside it" 1 "$SKIPPED"
+    said "$w" "-6 and an IPv6 one beside it" 0 "$NONE_LEFT"
+    # -b: the other family is off, as with -4 / -6
+    one "$w" "-b ::1 and an IPv4 server, two names" 0 "" "" -p "$P1" -b ::1 a.test b.test
+    said "$w" "-b ::1 and an IPv4 server, two names" 2 "$SKIPPED"
+    said "$w" "-b ::1 and an IPv4 server, two names" 2 "$NONE_LEFT"
+    one "$w" "-b after the name" 0 "" "" -p "$P1" a.test -b ::1
+    said "$w" "-b after the name" 1 "$NONE_LEFT"
+    one "$w" "-b ::1, the IPv6 server beside it" 0 "a.test:p1:t1:v6" "" -p "$P1" -b ::1 a.test @::1
+    said "$w" "-b ::1, the IPv6 server beside it" 1 "$SKIPPED"
+    said "$w" "-b ::1, the IPv6 server beside it" 0 "$NONE_LEFT"
+    SERVER=@::1
+    one "$w" "-b ::1, the IPv6 server first" 0 "a.test:p1:t1:v6" "" -p "$P1" -b ::1 a.test @127.0.0.1
+    said "$w" "-b ::1, the IPv6 server first" 0 "$SKIPPED"
+    SERVER=@127.0.0.1
+    one "$w" "-b 127.0.0.1 and an IPv6 server" 1 "" "" -p "$P1" -b 127.0.0.1 a.test @::1
+    said "$w" "-b 127.0.0.1 and an IPv6 server" 1 "couldn't get address for '::1': address family not supported"
+    one "$w" "-4 after -b ::1" 1 "" "" -p "$P1" -b ::1 -4 a.test
+    said "$w" "-4 after -b ::1" 1 "invalid address ::1"
+    one "$w" "-b of a line turns the other family off" 0 "a.test:p1:t1" "a.test;-b ::1 b.test" -p "$P1" -f FILE
+    # the system's servers stay with -b and are passed over: with IPv4 ones only nothing is asked (+tries=1 stands where no server is given)
+    if grep -q '^nameserver[[:space:]]' /etc/resolv.conf 2>/dev/null && ! grep -q '^nameserver.*:' /etc/resolv.conf; then
+        SERVER=+tries=1
+        one "$w" "-b ::1, IPv4 system servers only" 0 "" "" -p "$P1" -b ::1 a.test
+        said "$w" "-b ::1, IPv4 system servers only" 1 "$NONE_LEFT"
+        SERVER=@127.0.0.1
+    else
+        echo "SKIP: the system's resolver list is not IPv4 alone: -b without @ is not tried"
+    fi
 }
 
 # ---------------------------------------------------------------- 1. dag
@@ -136,6 +214,18 @@ grep -q "^dag: -k on line 2 of the batch file has no effect" "$W/out" || fail "-
 SERVER=@localhost
 one dag "-4 after a name" 0 "a.test:p1:t1 b.test:p1:t1" "" -p "$P1" a.test -4 b.test
 SERVER=@127.0.0.1
+# a comma list (dag's own: each server of it is asked): -6 and an IPv6 -b pass its IPv4 entries over
+if [ -n "$V6" ]; then
+    SERVER=@127.0.0.1,::1
+    for o in "-6" "-b ::1"; do
+        one dag "$o and a comma list" 0 "a.test:p1:t1:v6" "" -p "$P1" $o a.test
+        said dag "$o and a comma list" 1 "$SKIPPED"
+    done
+    for o in "-4" "-b 127.0.0.1"; do
+        one dag "$o and a comma list" 0 "a.test:p1:t1" "" -p "$P1" $o a.test
+    done
+    SERVER=@127.0.0.1
+fi
 
 # ---------------------------------------------------------------- 2. dig
 if "$DIG" -v 2>&1 | grep -q '^DiG 9\.20'; then

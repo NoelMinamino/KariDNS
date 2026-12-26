@@ -3481,18 +3481,62 @@ static bool plain_server(const char *s) {
     return *s != '\0' && *s != '[' && !strpbrk(s, ",# \t") && (!colon || strchr(colon + 1, ':'));
 }
 
-/* An IPv4 address (also in its mapped form): with -6 dig passes it over */
+/* An IPv4 address (also in its mapped form): with -6 or an IPv6 -b dig passes it over */
 static bool is_ipv4_server(const char *s) {
     struct in_addr a4;
     struct in6_addr a6;
     return inet_pton(AF_INET, s, &a4) == 1 || (inet_pton(AF_INET6, s, &a6) == 1 && IN6_IS_ADDR_V4MAPPED(&a6));
 }
 
-/* The servers of the list without its IPv4 addresses, NULL when none is left */
-static const char *without_ipv4(const char *list) {
+/* An address that cannot be asked when the run is held to family (-4, -6, -b); a name is looked up in it instead */
+static bool is_other_family_server(const char *s, int family) {
+    struct in6_addr a6;
+    if (family == AF_INET6) return is_ipv4_server(s);
+    return inet_pton(AF_INET6, s, &a6) == 1 && !IN6_IS_ADDR_V4MAPPED(&a6);
+}
+
+/* The family of a -b value, "address" or "address#port"; AF_UNSPEC: it is no address */
+static int bind_family(const char *value) {
+    char addr[64] = "";
+    const size_t len = strcspn(value, "#");
+    struct in_addr a4;
+    struct in6_addr a6;
+    if (len < sizeof(addr)) memcpy(addr, value, len);
+    if (inet_pton(AF_INET, addr, &a4) == 1) return AF_INET;
+    return inet_pton(AF_INET6, addr, &a6) == 1 ? AF_INET6 : AF_UNSPEC;
+}
+
+static void say_skipped_server(const char *s) {
+    printf(";; Skipping mapped address '%s%s'\n", strchr(s, ':') ? "" : "::ffff:", s);
+}
+
+static const char *split_server_entry(char *tok, int port, int *srv_port, bool quiet);
+
+/* A comma list (@A,B,C: dag's own, every one of them is asked) without the addresses of the other family, NULL when none is left; say: each one passed over is said */
+static const char *comma_list_of_family(const char *list, int family, bool say) {
+    const char *left = NULL;
+    for (const char *p = list, *end; *p; p = *end ? end + 1 : end) {
+        end = p + strcspn(p, ",");
+        const char *entry = keep_server_string(p, (size_t)(end - p), "", "");
+        char name[256];
+        snprintf(name, sizeof(name), "%s", entry + strspn(entry, " \t"));
+        name[strcspn(name, " \t")] = '\0';
+        int port;
+        const char *addr = split_server_entry(name, 0, &port, true);
+        if (!is_other_family_server(addr, family)) left = left ? keep_server_string(left, strlen(left), ",", entry) : entry;
+        else if (say) say_skipped_server(addr);
+    }
+    return left;
+}
+
+/* The servers of the list that -4 (family AF_INET) or -6 leaves, NULL when none is left.  say (-6): those passed over before the first one that is left, as dig says them */
+static const char *servers_of_family(const char *list, int family, bool say) {
+    if (strchr(list, ',')) return comma_list_of_family(list, family, say);
     const char *left = NULL, *one;
-    for (int i = 0; (one = dag_server_part(list, i)) != NULL; i++)
-        if (!is_ipv4_server(one)) left = left ? keep_server_string(left, strlen(left), "\x1f", one) : one;
+    for (int i = 0; (one = dag_server_part(list, i)) != NULL; i++) {
+        if (!is_other_family_server(one, family)) left = left ? keep_server_string(left, strlen(left), "\x1f", one) : one;
+        else if (say && !left) say_skipped_server(one);
+    }
     return left;
 }
 
@@ -3522,11 +3566,12 @@ void dag_print_cmd_banner(const query_opts_t *qo, const display_opts_t *dopt, co
         const char *disp_qtype = qo->orig_qtype_s ? qo->orig_qtype_s : (qtype_s ? qtype_s : "");
         if (qo->server_explicit) {
             const char *list = qo->server_set ? qo->server_set : server, *one;
-            int found_cnt = 0;
+            int found_cnt = 0;   /* dig: the addresses of the last @ only; a comma list (dag's own) has all of them */
+            const bool compare = strchr(list, ',') != NULL;
             printf("; <<>> dag <<>> %s%s%s", disp_qname, disp_qtype[0] ? " " : "", disp_qtype);
             for (int i = 0; (one = dag_server_part(list, i)) != NULL; i++) {
                 printf(" @%s", one);
-                found_cnt += get_server_addr_count(one, port, qo->pref_family);
+                found_cnt = (compare ? found_cnt : 0) + get_server_addr_count(one, port, qo->pref_family);
             }
             printf("%s\n", use_tcp ? " (tcp)" : "");
             if (!line_only) printf("; (%d server%s found)\n", found_cnt, found_cnt == 1 ? "" : "s");
@@ -4410,7 +4455,7 @@ KARIDNS_TOOL_FN void usage(const char *prog) {
         "  +sig0-keytag=<N>             Override Key Tag for SIG(0) record (default: auto)\n"
         "  +[no]sig0                    Enable/disable SIG(0) transaction signing\n"
         "  -4 / -6                      Force IPv4 or IPv6 query transport\n"
-        "  -b <addr>[#port]             Bind source IP address and optional port\n"
+        "  -b <addr>[#port]             Bind source IP address and port; its family only, as with -4 / -6\n"
         "  -f <file>                    Batch mode (read queries from file)\n"
         "  -r                           Do not read ~/.digrc\n"
         "  -m                           Enable memory allocation debugging\n"
@@ -4609,9 +4654,10 @@ KARIDNS_TOOL_FN bool make_reverse_name(const char *ip_str, char *out_name, size_
  * 見つからなければパブリックDNS (1.1.1.1) または 127.0.0.1 をフォールバックとして使用。
  */
 
-/* family: AF_UNSPEC, or the one -4 / -6 asks for.  With no nameserver of it: localhost of that family, as dig */
-static const char *get_system_resolver_family(int family) {
+/* family: AF_UNSPEC, or the one -4 / -6 / -b asks for.  With no nameserver of it: localhost of that family, as dig.  *listed: the system's list names the one returned */
+static const char *get_system_resolver_family(int family, bool *listed) {
     static char resolver[256];
+    if (listed) *listed = false;
 #ifdef _WIN32
     FIXED_INFO *pFixedInfo = NULL;
     ULONG ulOutBufLen = sizeof(FIXED_INFO);
@@ -4628,6 +4674,7 @@ static const char *get_system_resolver_family(int family) {
                     strcmp(pIPAddr->IpAddress.String, "0.0.0.0") != 0) {
                     snprintf(resolver, sizeof(resolver), "%s", pIPAddr->IpAddress.String);
                     free(pFixedInfo);
+                    if (listed) *listed = true;
                     return resolver;
                 }
                 pIPAddr = pIPAddr->Next;
@@ -4657,6 +4704,7 @@ static const char *get_system_resolver_family(int family) {
             if (family != AF_UNSPEC && (strchr(p, ':') ? AF_INET6 : AF_INET) != family) continue;
             snprintf(resolver, sizeof(resolver), "%s", p);
             fclose(fp);
+            if (listed) *listed = true;
             return resolver;
         }
     }
@@ -4666,7 +4714,7 @@ static const char *get_system_resolver_family(int family) {
 #endif
 }
 
-const char *get_system_resolver(void) { return get_system_resolver_family(AF_UNSPEC); }
+const char *get_system_resolver(void) { return get_system_resolver_family(AF_UNSPEC, NULL); }
 
 KARIDNS_TOOL_FN int get_system_search_domains(char domains[][256], int max_domains) {
 #ifdef _WIN32
@@ -4778,9 +4826,10 @@ KARIDNS_TOOL_FN int run_single_job(const char *qname, const char *qtype_s, const
 
     size_t qname_len = strlen(qname);
     bool is_absolute = dns_name_len_no_root(qname, qname_len) != qname_len;   /* ("a\." is relative: its dot is escaped) */
-    int num_dots = 0;
+    int num_dots = 0, labels = 1;
     for (const char *p = qname; *p; p++) {
-        if (*p == '.') num_dots++;
+        if (*p == '.') num_dots++, labels++;
+        else if (*p == '\\' && p[1] && *++p == '.') num_dots++;   /* (dig counts an escaped dot as a dot, but it ends no label) */
     }
     int req_ndots = (qo.ndots >= 0) ? qo.ndots : 1;
     if (qo.use_search_list && !is_absolute) {
@@ -4800,14 +4849,17 @@ KARIDNS_TOOL_FN int run_single_job(const char *qname, const char *qtype_s, const
         } else {
             /* 1. 生のドメイン (qname) を先に追加 */
             add_search_candidate(search_candidates, &candidate_count, qname, NULL);
-            /* 2. サーチドメインを最後に追加 */
-            if (qo.search_domain && *qo.search_domain) {
-                add_search_candidate(search_candidates, &candidate_count, qname, qo.search_domain);
-            } else {
-                char domains[4][256];
-                int count = get_system_search_domains(domains, 4);
-                for (int i = 0; i < count && candidate_count < 6; i++) {
-                    add_search_candidate(search_candidates, &candidate_count, qname, domains[i]);
+            /* 2. dig goes on with the search list only for a name of at most ndots labels (next_origin()); with ndots dots or more, that is
+             *    a name with an escaped dot (a\.b) only */
+            if (labels <= req_ndots) {
+                if (qo.search_domain && *qo.search_domain) {
+                    add_search_candidate(search_candidates, &candidate_count, qname, qo.search_domain);
+                } else {
+                    char domains[4][256];
+                    int count = get_system_search_domains(domains, 4);
+                    for (int i = 0; i < count && candidate_count < 6; i++) {
+                        add_search_candidate(search_candidates, &candidate_count, qname, domains[i]);
+                    }
                 }
             }
         }
@@ -5324,11 +5376,19 @@ void dag_resolve_transport(query_spec_t *spec) {
     if (!spec->port_set) spec->port = qo->use_tls ? 853 : qo->use_doh ? (qo->doh_tls ? 443 : 80) : 53;
 }
 
+/* "ixfr" or "TYPE251": dig takes the type with its serial only, "ixfr=N" */
+static bool is_ixfr_without_serial(const char *s) {
+    uint16_t t = 0;
+    return resolve_qtype(s, &t) && t == 251 && strncasecmp(s, "IXFR=", 5) != 0;
+}
+
 /* A type, by -t or as a word: the last one holds, as in dig */
 static void dag_take_type(query_spec_t *spec, const char *type) {
     if (spec->qtype_given) fprintf(stderr, ";; Warning, extra type option\n");
     spec->qtype_s = type;
     spec->qtype_given = true;
+    uint16_t t = 0;   /* dig: ixfr=N and any ask for a stream where they are read, whatever type comes after (+notcp leaves it) */
+    if (resolve_qtype(type, &t) && (t == 251 || t == 255) && !spec->tcp_mode_set) spec->tcp_mode = true;
     xfr_type_given(spec);
 }
 
@@ -5463,7 +5523,7 @@ static int parse_query_arg(int argc, char **argv, int i, query_spec_t *spec) {
     }
     if (strcmp(arg, "-t") == 0 && i + 1 < argc) {
         spec->type_class_closed = true;
-        if (is_qtype_syntax_or_known(argv[i + 1])) dag_take_type(spec, argv[i + 1]);
+        if (is_qtype_syntax_or_known(argv[i + 1]) && !is_ixfr_without_serial(argv[i + 1])) dag_take_type(spec, argv[i + 1]);
         else fprintf(stderr, ";; Warning, ignoring invalid type %s\n", argv[i + 1]);   /* (dig: the type stays) */
         return 2;
     }
@@ -5495,10 +5555,12 @@ static int parse_query_arg(int argc, char **argv, int i, query_spec_t *spec) {
     }
     if (strcmp(arg, "-4") == 0) {
         spec->qo.pref_family = AF_INET;
+        spec->qo.family_from_bind = false;
         return 1;
     }
     if (strcmp(arg, "-6") == 0) {
         spec->qo.pref_family = AF_INET6;
+        spec->qo.family_from_bind = false;
         return 1;
     }
     if (strcmp(arg, "-b") == 0 && i + 1 < argc) {
@@ -5515,6 +5577,11 @@ static int parse_query_arg(int argc, char **argv, int i, query_spec_t *spec) {
         } else {
             snprintf(spec->qo.bind_addr, sizeof(spec->qo.bind_addr), "%s", b_arg);
             spec->qo.bind_port = 0;
+        }
+        const int family = bind_family(b_arg);   /* dig: the other family is off then, as with -4 / -6 */
+        if (family != AF_UNSPEC && (spec->qo.pref_family == AF_UNSPEC || spec->qo.family_from_bind)) {
+            spec->qo.pref_family = family;
+            spec->qo.family_from_bind = true;
         }
         return 2;
     }
@@ -6236,7 +6303,9 @@ static int parse_query_arg(int argc, char **argv, int i, query_spec_t *spec) {
 
     // 位置引数: CLASS / TYPE / NAME (任意順序対応)
     uint16_t cls_val = 0;
-    if (!spec->type_class_closed && is_qtype_syntax_or_known(arg)) {
+    if (!spec->type_class_closed && is_ixfr_without_serial(arg)) {
+        fprintf(stderr, ";; Warning, ixfr requires a serial number\n");   /* (dig: the word is passed over) */
+    } else if (!spec->type_class_closed && is_qtype_syntax_or_known(arg)) {
         dag_take_type(spec, arg);
     } else if (!spec->type_class_closed && is_known_qclass_str(arg, &cls_val)) {
         if (spec->qclass_given) fprintf(stderr, ";; Warning, extra class option\n");
@@ -6271,7 +6340,8 @@ bool dag_tls_line_ok(int argc, char **argv) {
  * the next one is read.  In a list (@A,B,C: only dag has these) one name with an address is enough: the others are servers that cannot be reached, each with its row in the comparison.
  * +trace2 looks a name up by itself, from the root. */
 bool dag_servers_ok(int argc, char **argv, const query_spec_t *spec, bool batch_line) {
-    int family = spec->qo.pref_family;
+    /* dig: -4 and -6 wherever they stand; -b for the @ after it (a name is looked up where it is read).  A batch line's run has the command line's -b */
+    int family = spec->qo.family_from_bind && !batch_line ? AF_UNSPEC : spec->qo.pref_family;
     if (spec->do_trace2) return true;
     for (int i = 1; i < argc; ) {
         if (strcmp(argv[i], "-4") == 0) family = AF_INET;
@@ -6281,8 +6351,7 @@ bool dag_servers_ok(int argc, char **argv, const query_spec_t *spec, bool batch_
         i += n > 0 ? n : 1;
     }
     for (int i = 1; i < argc; ) {
-        if (argv[i][0] == '@' && family == AF_INET6 && is_ipv4_server(argv[i] + 1) && !spec->dopt.yaml)
-            printf(";; Skipping mapped address '%s%s'\n", strchr(argv[i] + 1, ':') ? "" : "::ffff:", argv[i] + 1);
+        if (strcmp(argv[i], "-b") == 0 && i + 1 < argc && bind_family(argv[i + 1]) != AF_UNSPEC) family = bind_family(argv[i + 1]);
         for (int say = 0; argv[i][0] == '@' && say < 2; say++) {   /* (looked up once: the second turn finds the answers of the first) */
             char *list = strdup(argv[i] + 1), *save = NULL;
             int bad = 0, good = 0;
@@ -6306,11 +6375,16 @@ bool dag_servers_ok(int argc, char **argv, const query_spec_t *spec, bool batch_
 
 int dag_check_run_args(int argc, char **argv) {
     bool no4 = false, no6 = false;
+    for (int i = 1; i < argc; ) {   /* dig reads -4 and -6 first: a -b before them is held to them too */
+        if (strcmp(argv[i], "-4") == 0) no6 = true;
+        else if (strcmp(argv[i], "-6") == 0) no4 = true;
+        const int n = get_arg_consume_count(argc, argv, i);
+        i += n > 0 ? n : 1;
+    }
+    const bool both = no4 && no6;   /* (dag_apply_run_options() refuses that) */
     for (int i = 1; i < argc; ) {
         const char *arg = argv[i], *value = i + 1 < argc ? argv[i + 1] : NULL;
-        if (strcmp(arg, "-4") == 0) no6 = true;
-        else if (strcmp(arg, "-6") == 0) no4 = true;
-        else if (strcmp(arg, "-y") == 0 && value) {   /* dig: a name and a secret at least, else its usage */
+        if (strcmp(arg, "-y") == 0 && value) {   /* dig: a name and a secret at least, else its usage */
             char *copy = strdup(value), *save = NULL;
             const bool two = copy && strtok_r(copy, ":", &save) && strtok_r(NULL, ":", &save);
             free(copy);
@@ -6318,7 +6392,7 @@ int dag_check_run_args(int argc, char **argv) {
                 fprintf(stderr, "Usage:  dag [@server] [-p port] [name] [type] [options]\n");
                 return -1;
             }
-        } else if (strcmp(arg, "-b") == 0 && value) {   /* dig: an address, of a family -4 / -6 leaves */
+        } else if (strcmp(arg, "-b") == 0 && value && !both) {   /* dig: an address, of a family -4 / -6 leaves */
             char addr[64] = "";
             const size_t len = strcspn(value, "#");
             struct in_addr a4;
@@ -6502,14 +6576,38 @@ int execute_query_spec(query_spec_t *spec) {
     }
 
     static char resolv_server_buf[260];
-    if (spec->server_arg && spec->qo.pref_family == AF_INET6 && !spec->do_trace2) {   /* (+trace2 is dag's own: it says what it cannot use) */
-        spec->server_arg = without_ipv4(spec->server_arg);
-        if (!spec->server_arg) return 0;   /* (dig: no server of the family is left, nothing is asked; dag_servers_ok() has said which) */
+    /* -4, -6 and -b hold also for a server given before them (a later line of a batch file, an @ before -b).  +trace2 is dag's own: it says what it cannot use */
+    if (spec->server_arg && spec->qo.pref_family != AF_UNSPEC && !spec->do_trace2) {
+        const bool six = spec->qo.pref_family == AF_INET6;
+        const char *left = servers_of_family(spec->server_arg, spec->qo.pref_family, six && !spec->dopt.yaml);
+        if (!left && six) {   /* (dig: nothing is asked, and that is no error) */
+            if (!spec->dopt.yaml) printf(";; No acceptable nameservers\n");
+            return 0;
+        }
+        if (!left) {   /* (dig: with only IPv6 servers left for an IPv4 run, nothing is asked: status 9) */
+            dag_print_cmd_banner(&spec->qo, &spec->dopt, spec->qname, spec->qtype_s, spec->server_arg, spec->port, spec->use_tcp);
+            if (spec->dopt.yaml) printf("- type: DIG_ERROR\n  message: |\n    no servers could be reached\n");
+            else printf(";; no servers could be reached\n");
+            return 9;
+        }
+        spec->server_arg = left;
     }
     if (!spec->server_arg) {
-        const char *sys_resolver = get_system_resolver_family(spec->qo.pref_family);
+        bool listed = false;
+        const char *sys_resolver = get_system_resolver_family(spec->qo.pref_family, &listed);
         snprintf(resolv_server_buf, sizeof(resolv_server_buf), "%s", sys_resolver);
         spec->server_arg = resolv_server_buf;
+        /* dig: -6 leaves the IPv4 servers out of the system's list, -b keeps them and passes them over: with nothing but those, ::1 is not asked */
+        if (!listed && spec->qo.pref_family == AF_INET6 && spec->qo.family_from_bind && !spec->do_trace2) {
+            const char *other = get_system_resolver_family(AF_UNSPEC, &listed);
+            if (listed) {
+                if (!spec->dopt.yaml) {
+                    say_skipped_server(other);
+                    printf(";; No acceptable nameservers\n");
+                }
+                return 0;
+            }
+        }
     }
 
     const bool reverse = spec->qname == spec->rev_name;   /* (-x: the name is a whole one, dig does not search it) */
@@ -6559,7 +6657,7 @@ int execute_query_spec(query_spec_t *spec) {
 
 /* Splits argv[1..argc) into the global options (argv[1..*global_end)) and query tuples (a name with what follows it), as dig does for several queries on one
  * command line or one batch-file line: only a name (-x, -q, --hex) starts a query.  A type or class belongs to the name before it, and before the first name to
- * every query; after -t or -c a word is always a name.  Returns the number of tuples, or -1 (message printed) when there are more than MAX_DAG_QUERIES. */
+ * every query; after -t or -c a word is always a name.  Returns the number of tuples; queries[] has room for argc of them. */
 int split_query_tuples(int argc, char **argv, arg_slice_t *queries, int *global_end) {
     int query_count = 0;
     bool closed = false;   /* (dig: open_type_class) */
@@ -6579,10 +6677,6 @@ int split_query_tuples(int argc, char **argv, arg_slice_t *queries, int *global_
         }
 
         if (is_name_arg) {
-            if (query_count >= MAX_DAG_QUERIES) {
-                fprintf(stderr, "error: too many queries specified (max %d)\n", MAX_DAG_QUERIES);
-                return -1;
-            }
             if (query_count == 0) *global_end = i;
             else queries[query_count - 1].end = i;
             queries[query_count].start = i;
@@ -6747,7 +6841,12 @@ int main(int argc, char **argv) {
                     new_argv[new_argc] = NULL;
                     argc = new_argc;
                     argv = new_argv;
-                    free(prepend_argv);
+                    /* argv and the specs point into both to the end of the process: kept, so that they are no leak.  volatile: the optimizer drops a plain
+                     * static that is only written */
+                    static char **volatile digrc_words, **volatile digrc_argv;
+                    digrc_words = prepend_argv;
+                    digrc_argv = new_argv;
+                    (void)digrc_words, (void)digrc_argv;
                 }
             }
         }
@@ -6777,20 +6876,13 @@ int main(int argc, char **argv) {
 
     // クエリタプルの境界検出 (Token Slicing)
     int global_end = 1;
-    arg_slice_t queries[MAX_DAG_QUERIES];
+    arg_slice_t *queries = calloc((size_t)argc + 1, sizeof(*queries));   /* (as many as there are words: dig has no limit) */
+    if (!queries) { free_query_opts(&global_spec.qo); return 1; }
     int query_count = split_query_tuples(argc, argv, queries, &global_end);
-    if (query_count < 0) {
-        free_query_opts(&global_spec.qo);
-        return 1;
-    }
 
     // グローバル引数区間のパース
-    if (parse_arg_slice(1, global_end, argc, argv, &global_spec) < 0) {
-        free_query_opts(&global_spec.qo);
-        return 1;
-    }
-
-    if (!dag_servers_ok(argc, argv, &global_spec, false)) {
+    if (parse_arg_slice(1, global_end, argc, argv, &global_spec) < 0 || !dag_servers_ok(argc, argv, &global_spec, false)) {
+        free(queries);
         free_query_opts(&global_spec.qo);
         return 1;
     }
@@ -6835,6 +6927,7 @@ int main(int argc, char **argv) {
     close_cached_tcp();
     zone_arena_destroy(&g_dag_arena);
     free_cmdline_queries(&cmd);
+    free(queries);
     free_query_opts(&global_spec.qo);
     free_result_rows();
 #ifdef _WIN32
