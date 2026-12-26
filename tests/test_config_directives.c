@@ -6531,8 +6531,8 @@ static int decide_compare(const server_config_t *p, const zone_config_t *zp, con
 }
 
 /* The same decision made from the text of the list, for a zone of the file: a client is compared with what the manual says and not with the code that decides (primary and secondary can be wrong together).
- * One list, *p behind its brace: > 0 the first element that matches is not negated, < 0 it is, 0 none.  what: REF_ALL, REF_ADDR (no key matches), REF_KEY (neither an address nor `any` does) or REF_LIVE (> 0: there is a key that is not behind `none`, negated or not) */
-enum { REF_ALL, REF_ADDR, REF_KEY, REF_LIVE };
+ * One list, *p behind its brace: > 0 the first element that matches is not negated, < 0 it is, 0 none.  what: REF_ALL, REF_ADDR (no key matches), REF_KEY (what lets an address in is passed over: only a key is taken, and what refuses everybody ends the list as ever), REF_EVERY (for a negated list in it: > 0 when the list matches the key from every address) or REF_LIVE (> 0: there is a key that is not behind `none`, negated or not) */
+enum { REF_ALL, REF_ADDR, REF_KEY, REF_LIVE, REF_EVERY };
 #define REF_NN "192.0.2.0/24; key \"k\"; }"
 #define REF_KK "!{ !key \"k\"; any; }; 10.0.0.0/8; }"          /* an address of 10.0.0.0/8 and the key k */
 #define REF_NK "!key \"k\"; any; }"
@@ -6547,7 +6547,7 @@ static int ref_match(const char **p, const char *ip, const char *key, int what) 
         bool neg = bang, m = false;
         if (**p == '{') {
             (*p)++;
-            m = ref_match(p, ip, key, what) > 0;
+            m = ref_match(p, ip, key, what == REF_KEY && neg ? REF_EVERY : what) > 0 || (what == REF_EVERY && neg);
             if (what == REF_LIVE) neg = false;
         } else {
             char w[64], kn[8];
@@ -6556,17 +6556,17 @@ static int ref_match(const char **p, const char *ip, const char *key, int what) 
             *p += n;
             if (strcmp(w, "nn") == 0 || strcmp(w, "kk") == 0 || strcmp(w, "nk") == 0) {
                 const char *nn = strcmp(w, "nn") == 0 ? REF_NN : w[0] == 'k' ? REF_KK : REF_NK;
-                m = ref_match(&nn, ip, key, what) > 0;
+                m = ref_match(&nn, ip, key, what == REF_KEY && neg ? REF_EVERY : what) > 0 || (what == REF_EVERY && neg);
                 if (what == REF_LIVE) neg = false;
             } else if (sscanf(w, "key \"%7[^\"]\"", kn) == 1) {
                 m = what == REF_LIVE || (what != REF_ADDR && key && strcmp(kn, key) == 0);
                 if (what == REF_LIVE) neg = false;
             } else if (strcmp(w, "any") == 0 || strcmp(w, "none") == 0) {
                 if (w[0] == 'n') neg = !neg;
-                m = what < REF_KEY || neg;                 /* `none` ends the list for a key as well; `any` does not name it */
+                m = what < REF_KEY || what == REF_EVERY || neg;                 /* `none` ends the list for a key as well; `any` does not name it */
             } else {
                 char *one[1] = { w };
-                m = what < REF_KEY && check_acl(ip, one, 1);
+                m = what == REF_EVERY ? neg : what == REF_KEY ? neg && strcmp(w, "::/0") == 0 : what < REF_KEY && ip && check_acl(ip, one, 1);      /* (!::/0 stands behind !0.0.0.0/0 here: nobody) */
             }
         }
         if (m && r == 0) r = neg ? -1 : 1;                  /* (read on: the end of the list is still to be found) */
@@ -6579,7 +6579,8 @@ static bool ref_addrs(const char *list) { return !list[strspn(list, " ")] || str
 static bool ref_allows(const char *list, const char *front, int match, const char *zk, const char *ip, const char *key, const xfr_via_t *via) {
     const char *p1 = list, *p2 = list, *p3 = list, *p5 = list;
     const int m = ref_match(&p1, ip, key, REF_ALL), a = ref_match(&p2, ip, key, REF_ADDR);
-    const bool zs = zk && key && strcmp(zk, key) == 0, k = zs || (key && (ref_match(&p3, ip, key, REF_KEY) > 0 || (m > 0 && ref_match(&p5, ip, NULL, REF_ALL) <= 0)));      /* a key of the list, or one that the list asks this address for */
+    const bool zs = zk && key && strcmp(zk, key) == 0, only = key && m > 0 && ref_match(&p5, ip, NULL, REF_ALL) <= 0;      /* the list asks this address for the key */
+    const bool k = zs || only || (key && ref_match(&p3, NULL, key, REF_KEY) > 0);      /* ... or it is a key of the list */
     const bool addrs = ref_addrs(list);
     if ((strstr(front, "port 53") && via->port != 53) || (strstr(front, "port 853") && via->port != 853)) return false;
     if (strstr(front, "tcp") && via->transport != XFR_OVER_TCP) return false;
@@ -6588,7 +6589,7 @@ static bool ref_allows(const char *list, const char *front, int match, const cha
     if (match == 0 || (match == 1 && (strstr(list, "!key") || strstr(list, "!{ key") || strstr(list, "!nn") || strstr(list, "kk") || strstr(list, "nk")))) return zk && addrs ? m > 0 && k : m > 0 || zs;
     const char *p4 = list;
     const bool keys = zk || ref_match(&p4, ip, NULL, REF_LIVE) > 0;      /* a kind of entry that is not there is not asked for */
-    if (addrs && keys) return match == 1 ? a > 0 || k : a > 0 && k;
+    if (addrs && keys) return match == 1 ? a > 0 || k : a > 0 && k && m >= 0;
     return addrs ? a > 0 : keys && k;
 }
 
@@ -6768,6 +6769,11 @@ static void test_secondary_decides_as_primary(void) {
         { "allow-transfer { 10.0.0.0/8; };\n" KARIDNS_SETTINGS_WHOLE "zone-udp-bufsize 1232;\n", false, true, false },      /* (only as the last line) */
         { "allow-transfer { 10.0.0.0/8; key \"j\"; };\n", false, true, false },
         { "allow-transfer { none; };\n", false, false, false },
+        /* a list that lets nobody in, and one with a key that is not known here: nobody, whatever transfer-acl-match says */
+        { "allow-transfer { none; };\ntransfer-acl-match any;\n", false, false, false },
+        { "allow-transfer { 10.0.0.0/8; key \"ghost\"; };\ntransfer-acl-match any;\n", false, false, false },
+        { "allow-transfer { 10.0.0.0/8; key \"ghost\"; };\n", false, false, false },
+        { "allow-transfer { 10.0.0.0/8; key \"j\"; };\ntransfer-acl-match any;\n", true, true, true },
     };
     for (size_t i = 0; i < sizeof(old) / sizeof(old[0]); i++) {
         static const xfr_via_t tcp = { XFR_OVER_TCP, 53, false };
@@ -6793,7 +6799,7 @@ static void test_secondary_decides_as_primary(void) {
 
     /* lists, ceilings and options by chance; a key that the primary or the secondary does not have */
     static const char *const el[] = { "10.0.0.0/8;", "10.1.0.0/16;", "!10.1.0.0/16;", "!10.1.1.1;", "192.0.2.0/24;", "any;", "none;", "key \"k\";", "key \"j\";", "!none;",   /* (a ceiling takes these) */
-                                      "!{ !key \"k\"; any; }; 10.0.0.0/8;", "!{ !key \"j\"; any; }; 192.0.2.0/24;", "!{ !10.0.0.0/8; any; }; key \"j\";", "{ !{ !key \"j\"; any; }; 10.0.0.0/8; };", "kk;", "!nk; 10.0.0.0/8;", "!nk;",
+                                      "!{ !key \"k\"; any; }; 10.0.0.0/8;", "!{ !key \"j\"; any; }; 192.0.2.0/24;", "!{ !10.0.0.0/8; any; }; key \"j\";", "{ !{ !key \"j\"; any; }; 10.0.0.0/8; };", "kk;", "!nk; 10.0.0.0/8;", "!nk;", "!{ any; };", "!{ !key \"j\"; any; };", "!0.0.0.0/0; !::/0;", "!{ !key \"k\"; any; };",
                                       "!key \"k\";", "!key \"j\";", "!{ !key \"k\"; };", "!{ key \"j\"; };", "{ !key \"k\"; key \"j\"; };", "!{ !10.1.0.0/16; any; };",
                                       "{ 10.1.0.0/16; key \"j\"; };", "!{ 10.1.0.0/16; };", "{ !10.1.1.1; 10.0.0.0/8; };", "nn;", "!nn;", "2001:db8::/32;", "none;", "{ none; key \"k\"; };", "{ key \"j\"; !any; 10.0.0.0/8; };", "!{ none; };" };
     enum { EL_CEILING = 10 };
@@ -6850,7 +6856,7 @@ static void test_secondary_decides_as_primary(void) {
         if (zp && where >= 3) {
             by_text++;
             stubs += stub;
-            if (ref_compare(&p, zp, "w", l, fr, !m[0] ? 0 : strstr(m, "any") ? 1 : 2, tk && (!stub || (where < 8 && ref_addrs(l) && !strstr(m, "any"))) ? "k" : NULL, conf)) wrong++;
+            if (ref_compare(&p, zp, "w", l, fr, !m[0] || (where == 8 && strstr(m, "any")) ? 0 : strstr(m, "any") ? 1 : 2, tk && (!stub || (where < 8 && ref_addrs(l) && !strstr(m, "any"))) ? "k" : NULL, conf)) wrong++;
         }
         if (strict >= 0) {
             compared++;

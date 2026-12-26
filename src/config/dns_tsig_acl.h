@@ -77,11 +77,11 @@ bool aml_allows(const aml_t *l, const aml_subject_t *s);   /* aml_match() > 0 */
 bool aml_allows_addr(const aml_t *l, const aml_subject_t *s);
 /* aml_allows() for the client address as text (NULL or not an address: no address) and the TSIG key it was verified with (NULL: not signed) */
 bool aml_allows_ip(const aml_t *l, const char *ip, const char *key);
-/* does the list take this TSIG key?  The first element about it decides, as in aml_match(); the addresses are not asked */
-bool aml_key_listed(const aml_t *l, const char *key_name);
-/* the same for a request from s->addr, and also when the list lets this address in signed with s->key and not without: { !{ !key k; any; }; 192.0.2.0/24; }, address and key, names k in a negated element only */
+/* Is this a key of the list: does the list name it, with nothing in front of it that refuses it or everybody? */
+bool aml_key_named(const aml_t *l, const char *key);
+/* ... or one that the list asks s->addr for: it lets the address in with s->key and not without.  { !{ !key k; any; }; 192.0.2.0/24; }, address and key, names k in a negated element only */
 bool aml_key_asked(const aml_t *l, const aml_subject_t *s);
-/* is there an address for which that is so?  (Not for a query, as aml_admits_unsigned()) */
+/* is there an address that the list lets in for which that is so?  (Not for a query, as aml_admits_unsigned()) */
 bool aml_takes_key(const aml_t *l, const char *key_name);
 /* ... for any TSIG key of the list? */
 bool aml_lists_key(const aml_t *l);
@@ -116,7 +116,7 @@ const aml_t *config_acl_in_view_own(const server_config_t *cfg, const zone_confi
  * for a database zone (PowerDNS: AXFR-MASTER-TSIG) and beside a list that came from the primary.  Beside the in-view zone's own list (config_acl_in_view_own()) the key of a file zone is no way in, but with addresses in that
  * list a request still has to be signed with it or with a key of the list, as in 0.7; the zone's `transfer-acl-match any` takes that away */
 char *config_transfer_zone_key(const server_config_t *cfg, const zone_config_t *zone, const char *view_name);
-/* transfer-acl-match as it holds for the list that decides in the view (ACL_MATCH_*).  An `any` that came from the primary goes with its list, not with one of the in-view zone */
+/* transfer-acl-match as it holds for the list that decides in the view (ACL_MATCH_*).  An `any` that came from the primary, or from the settings of a zone of the database, goes with its list, not with one of the in-view zone */
 int config_transfer_match(const server_config_t *cfg, const zone_config_t *zone, const char *view_name);
 /* Is the query allowed by allow-query and allow-query-on?  key: the TSIG key the request was signed with, local: the address the
  * query came to (sockaddr, or NULL when unknown: allow-query-on then only matches "any").  Always true when none is written. */

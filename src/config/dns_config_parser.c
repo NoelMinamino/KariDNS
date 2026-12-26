@@ -11289,18 +11289,18 @@ static int rs_keys(rs_t *r, char *const *keys, int n, const server_config_t *cei
 
 /* The same for a list that has no flat form (the one of options, a view or an in-view zone): its keys, or everything else.  The caller has refused a
  * list that the flat form cannot say (flat_inexact).  `!any` (`none`) ends its list as in aml_flatten(), for the addresses and for the keys; it is not written (rs_addrs()). */
-static int rs_aml(rs_t *r, const aml_t *l, bool negate, bool keys) {
+static int rs_aml(rs_t *r, const aml_t *root, const aml_t *l, bool negate, bool keys) {
   int positive = 0;
   for (int i = 0; i < l->count; i++) {
     const aml_elem_t *e = &l->elems[i];
     bool neg = negate != e->neg;
     if (e->kind == AML_E_ANY && e->neg) return positive;
     if (e->kind == AML_E_LIST) {
-      int n = rs_aml(r, e->u.list, neg, keys);
+      int n = rs_aml(r, root, e->u.list, neg, keys);
       if (n < 0) return -1;
       positive += n;
     } else if (e->kind == AML_E_KEY) {
-      if (!keys) continue;
+      if (!keys || (!neg && !aml_key_named(root, e->text))) continue;      /* (one that the list never comes to would be a key of the secondary's list) */
       char *const one[1] = { e->text };
       if (neg || rs_keys(r, one, 1, NULL) < 0) return -1;
       positive++;
@@ -11420,8 +11420,8 @@ static void rs_transfer(rs_t *r, const server_config_t *cfg, const zone_config_t
   bool bad = decides && (decides->has_neg_key || decides->has_neg_any || decides->flat_inexact);
   int wa = 0, wk = 0, wz = 0;
   if (!bad) {
-    wa = l ? rs_aml(r, l, false, false) : rs_addrs(r, x->allow_transfer, x->allow_transfer_count, NULL);
-    wk = l ? rs_aml(r, l, false, true) : rs_keys(r, x->tsig_keys, x->tsig_keys_count, NULL);
+    wa = l ? rs_aml(r, l, l, false, false) : rs_addrs(r, x->allow_transfer, x->allow_transfer_count, NULL);
+    wk = decides ? rs_aml(r, decides, decides, false, true) : rs_keys(r, x->tsig_keys, x->tsig_keys_count, NULL);
     wz = zone_key ? rs_keys(r, &zone_key, 1, NULL) : 0;
   }
   /* a BIND list lets a client in by its address or by its key; the flat lists of the secondary would ask for both */
@@ -11429,7 +11429,8 @@ static void rs_transfer(rs_t *r, const server_config_t *cfg, const zone_config_t
                       (match == ACL_MATCH_DEFAULT && decides && decides->has_addr && decides->has_live_key && !decides->has_neg_elem && !zone_key);
   /* where both are asked for, addresses that let nobody in (`none`) let nobody in with a key either */
   const bool no_addr = !either && wa == 0 && (decides ? decides->has_addr : x->allow_transfer_count > 0);
-  const bool nobody = bad || wa < 0 || wk < 0 || wz < 0 || wa + wk + wz == 0 || no_addr;
+  const bool no_key = match == ACL_MATCH_ALL && decides && decides->has_live_key && wk + wz == 0;      /* (its keys are never come to) */
+  const bool nobody = bad || wa < 0 || wk < 0 || wz < 0 || wa + wk + wz == 0 || no_addr || no_key;
   rs_list_end(r, start, nobody);
   if (nobody) return;                       /* (`any` beside `none` would let the key of a secondary in that counts its tsig-key) */
   if (either) rs_add(r, "transfer-acl-match any;\n");
@@ -11721,7 +11722,8 @@ zone_config_t *zone_config_with_received_in_view(const char *domain, const char 
       free_zone_config(c);
       return NULL;
     }
-    x->rx_allow_transfer = rx->rx_allow_transfer;
+    /* (a list that lets nobody in, also one with a key that is not known here, leaves nothing open) */
+    x->rx_allow_transfer = rx->rx_allow_transfer || (x->tsig_keys_count == 0 && x->allow_transfer_parsed && x->allow_transfer_parsed[0].is_deny && x->allow_transfer_parsed[0].cidr.is_any);
     if (b->transfer_acl_match == ACL_MATCH_DEFAULT) {
       x->transfer_acl_match = rx->transfer_acl_match;
       x->rx_transfer_match = true;

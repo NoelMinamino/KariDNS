@@ -4144,15 +4144,16 @@ Requests through the owner view are not affected (owner zone, owner view,
 \fBoptions\fR). \fBtransfer\-acl\-match\fR, \fBupdate\-acl\-match\fR and
 \fBupdate\-policy\fR are the owner zone's in both modes; with a list of the
 in-view zone that has a negated key (\fB!key "k"\fR) an \fBany\fR does not
-count, and the list is evaluated in its order. \fBBeside an
-\fBallow\-transfer\fB that the in-view zone writes\fR the \fBtsig\-key\fR of the
-owner zone is no way in by itself; but when that list has addresses and the
-owner zone is one of the configuration file, a request still has to be signed
-with that key or with a key of the list, unless the owner zone says
-\fBtransfer\-acl\-match any\fR (for a zone of the database the list decides
-alone, see below). Transfers, NOTIFY targets and sources (\fBalso\-notify\fR,
-\fBnotify\fR, \fBnotify\-source\fR), \fBixfr\-history\fR and the other transfer
-options are those of the owner zone and the owner view: the zone is one object.
+count, and the list is evaluated in its order; nor does an \fBany\fR in the
+settings of a database zone. \fBBeside an \fBallow\-transfer\fB that the in-view
+zone writes\fR the \fBtsig\-key\fR of the owner zone is no way in by itself; but
+when that list has addresses and the owner zone is one of the configuration
+file, a request still has to be signed with that key or with a key of the list,
+unless the owner zone says \fBtransfer\-acl\-match any\fR (for a zone of the
+database the list decides alone, see below). Transfers, NOTIFY targets and
+sources (\fBalso\-notify\fR, \fBnotify\fR, \fBnotify\-source\fR),
+\fBixfr\-history\fR and the other transfer options are those of the owner zone
+and the owner view: the zone is one object.
 .PP
 \fBZones of the database and members of a catalog.\fR \fBzone "x.test" {
 in\-view "v1"; };\fR where x.test is a zone of the database of v1 (or a member

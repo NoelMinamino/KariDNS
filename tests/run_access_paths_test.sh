@@ -30,7 +30,8 @@ z() { printf "$HEAD$2" > "$W/$1.zone"; }
 z one 'www IN TXT "the first view"\n'
 z two 'www IN TXT "the second view"\n'
 z ext 'target IN A 192.0.2.200\n'
-z go '$ECS-SUBNET-TAG corp 10.99.0.0/16\ngo IN CNAME x.data.test.\n'
+z go '$ECS-SUBNET-TAG corp 10.99.0.0/16\ngo IN CNAME x.data.test.\npart IN CNAME www.part.test.\n'
+printf '$TTL 300\n$ECS-SUBNET-TAG corp 10.99.0.0/16\n$ECS-SUBNET "corp"\n@ IN SOA ns1 h 1 3600 600 86400 60\n$ECS-SUBNET ""\n@ IN NS ns1\nns1 IN A 192.0.2.1\nwww IN A 192.0.2.60\n' > "$W/part.zone"
 z data '$ECS-SUBNET-TAG corp 10.99.0.0/16\nx IN TXT "for all"\n$ECS-SUBNET "corp"\nx IN TXT "for corp"\n'
 z see '$LOCATION-TAG in 10.0.0.0/8\napp IN TXT "for all"\nboth IN TYPE65401 \\# 17 0674617267657403657874047465737400\nsub IN NS ns-a.sub\nns-a.sub IN A 192.0.2.71\nns-b.sub IN A 192.0.2.72\n*.wild IN TXT "the wildcard"\n$LOCATION "in"\napp IN TYPE65401 \\# 17 0674617267657403657874047465737400\nsub IN NS ns-b.sub\na.dept IN A 192.0.2.73\na.b.wild IN A 192.0.2.74\n$LOCATION ""\nopen.half IN A 192.0.2.75\n$LOCATION "in"\naa.half IN A 192.0.2.76\n'
 z key 'www IN A 192.0.2.80\n'
@@ -59,6 +60,7 @@ view "all" { match-clients { any; }; allow-query { any; };
   zone "ext.test" { type primary; file "$W/ext.zone"; };
   zone "go.test" { type primary; file "$W/go.zone"; ecs-trusted-resolvers { 127.0.0.1; }; };
   zone "data.test" { type primary; file "$W/data.zone"; ecs-trusted-resolvers { 192.0.2.99; }; };
+  zone "part.test" { type primary; file "$W/part.zone"; ecs-trusted-resolvers { 127.0.0.1; }; };
   zone "other.test" { type primary; file "$W/data.zone"; ecs-trusted-resolvers { }; };
   zone "opt.test" { type primary; file "$W/data.zone"; };
   zone "see.test" { type primary; file "$W/see.zone"; };
@@ -94,6 +96,12 @@ a keyonly.test AXFR -y "hmac-sha256:k:$SECRET" | grep -q "192.0.2.80" && pass "(
 echo "== 2. a CNAME into a zone that does not trust the client's ECS"
 is "asked by name" "$(short x.data.test TXT +subnet=10.99.1.0/24)" '"for all"'
 is "by the CNAME of a zone that does trust it" "$(short go.go.test TXT +subnet=10.99.1.0/24 | sed 's/x.data.test. //; s/ x.data.test.//')" '"for all"'
+# part.test is served to 10.99.0.0/16 only (its SOA has the tag): the chain goes on for these subnets and ends in front of it for the others, and the SCOPE says so to both
+for c in "10.99.1.0/24 192.0.2.60" "10.98.1.0/24 "; do
+    o=$(a part.go.test A +subnet="${c%% *}"); s=$(printf '%s\n' "$o" | sed -n 's|.*CLIENT-SUBNET: [0-9.]*/24/\([0-9]*\).*|\1|p')
+    is "a CNAME into a zone for some subnets, from ${c%% *}: the address" "$(printf '%s\n' "$o" | awk '$1 == "www.part.test." && $4 == "A" { print $5 }')" "${c#* }"
+    is "... and the SCOPE" "$s" 16
+done
 
 echo "== 3. records that the client does not see"
 i=0; while [ -z "$(short both.see.test A)" ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done

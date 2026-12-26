@@ -92,6 +92,7 @@ static inline bool suffix_equals(const uint8_t *packet_buf, uint16_t offset, uin
         
         uint8_t len = *p;
         p++; n++;
+        if (len > stop - p) return false;
 
         // ラベルの文字列比較 (case-insensitive)
         for (uint8_t i = 0; i < len; i++) {

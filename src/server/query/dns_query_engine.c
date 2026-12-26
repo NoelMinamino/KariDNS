@@ -1523,16 +1523,15 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
     const char *client_loc = cview.loc;
     const char *client_loc_tag = cview.loc_tag;
     const char *client_ecs_tag = cview.ecs_tag;
+    /* a zone whose SOA has a subnet tag is served to some subnets only: each answer from it depends on the subnet, and so does a chain that ends in front of it */
+    if (zone_scope > 0 && (img->flags & ZONE_IMAGE_F_SOA_ATTR) && img->apex_name != ZONE_IMAGE_NONE)
+      for (uint32_t k = zone_image_name_first_rr(img, img->apex_name), e = k + zone_image_name_rr_count(img, img->apex_name); k < e; k++) note_ecs_variant(img, k, 6, zone_scope, answer_scope);
     /* B8t-1: a zone cut over to by a CNAME whose SOA this client does not see is not served to it: the chain stops here
      * (the query's own zone was checked before, REFUSED) */
     if (depth > 0 && (img->flags & ZONE_IMAGE_F_SOA_ATTR) && zone_image_visible_soa(img, &cview, NULL) == ZONE_IMAGE_NONE) {
       WC_PROOFS_AT_STOP();
       return;
     }
-
-    /* (and one whose SOA has a subnet tag is served to some subnets only) */
-    if (zone_scope > 0 && (img->flags & ZONE_IMAGE_F_SOA_ATTR) && img->apex_name != ZONE_IMAGE_NONE)
-      for (uint32_t k = zone_image_name_first_rr(img, img->apex_name), e = k + zone_image_name_rr_count(img, img->apex_name); k < e; k++) note_ecs_variant(img, k, 6, zone_scope, answer_scope);
 
     // ==== フェーズ1: 委任判定 ====
     additional_from_auth_t policy = (zcfg && zext(zcfg)->additional_from_auth_specified)
