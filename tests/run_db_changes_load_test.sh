@@ -112,7 +112,7 @@ cat > "$T/sweep.pl" <<'EOT'
 use strict; use IO::Socket::INET; use IO::Select; use Time::HiRes qw(time);
 my ($port, $nz, $want, $secs) = @ARGV;
 my $s = IO::Socket::INET->new(Proto => 'udp', PeerAddr => '127.0.0.1', PeerPort => $port) or die;
-my $sel = IO::Select->new($s); my %left = map { $_ => -1 } 0 .. $nz - 1; my $t0 = time;
+my $sel = IO::Select->new($s); my %left = map { $_ => -1 } 0 .. $nz - 1; my (%n, %at); my $t0 = time;
 sub name { my ($m, $p) = @_; while (1) { my $l = ord(substr($m, $p, 1)); return $p + 2 if $l >= 192; return $p + 1 if !$l; $p += $l + 1; } }
 setsockopt($s, SOL_SOCKET, SO_RCVBUF, pack('i', 1 << 20));
 sub take {      # take SECONDS: the answers that come meanwhile
@@ -123,7 +123,7 @@ sub take {      # take SECONDS: the answers that come meanwhile
         next unless $an && exists $left{$id};
         my $p = name($m, name($m, 12) + 4) + 10; $p = name($m, name($m, $p));
         my $v = unpack('N', substr($m, $p, 4));
-        if ($v >= $want) { delete $left{$id} } else { $left{$id} = $v }
+        if ($v >= $want) { delete $left{$id} } else { $left{$id} = $v; $n{$id}++; $at{$id} = time }
     }
 }
 while (%left && time - $t0 < $secs) {
@@ -132,10 +132,11 @@ while (%left && time - $t0 < $secs) {
         send($s, pack('n6', $z, 0, 1, 0, 0, 0) . chr(length $n) . $n . "\x04test\0" . pack('n2', 6, 1), 0);
         take(0.0005);
     }
-    take(0.35);
+    take(keys %left > 20 ? 0.35 : 0.1);      # (the few that are left are asked more often)
 }
-my %old; $old{$_}++ for values %left;
-printf "%d of %d after %.1f s; the others: %s\n", $nz - keys %left, $nz, time - $t0, join(' ', map { "$old{$_}x$_" } sort { $a <=> $b } keys %old);
+# (a zone that is left: its last answer, how many old ones came, and how long ago the last: an old answer that comes to the end is a zone that is not up to date, one at the beginning alone is a server that has not answered since)
+my @o = map { $left{$_} < 0 ? "w$_: no answer" : sprintf("w$_: serial $left{$_}, $n{$_} answer(s), the last %.1f s ago", time - $at{$_}) } sort { $a <=> $b } keys %left;
+printf "%d of %d after %.1f s; the others: %s\n", $nz - @o, $nz, time - $t0, join('; ', @o > 8 ? (@o[0 .. 7], '...') : @o);
 EOT
 used() { $KCTL dbstatus 2>/dev/null | sed -n 's/^cache:.* resident=\([0-9]*\).* retired=\([0-9]*\).*/\1 \2/p' | awk '{ print $1 + $2; exit }'; }
 start_server() {

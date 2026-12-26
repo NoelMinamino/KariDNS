@@ -258,6 +258,7 @@ typedef struct {
     bool has_timers;                  /* D1a: the refresh / retry / expire of that SOA (for the summary of a fetch) */
     uint32_t t_refresh, t_retry, t_expire;
     bool want;                        /* stream mode: read and convert this zone in this load */
+    bool changed;                     /* the change log names the zone */
     bool summary;                     /* D1a milestone 4: send the summary (settings, serial, SOA timers) instead of the zone: the Backend does not keep its data */
     bool sigwait;                     /* 0.7 signer-wait, a body of the fetch stream: the zone waits for the signer in the snapshot it is read in (ZONE_BEGIN KDB_ZF_SIGNER_WAIT) */
     bool g_ok;                       /* stream mode: the Backend has a version of the zone it did not reject (digest gate) ... */
@@ -432,8 +433,10 @@ typedef struct inv_ent {
     bool known;                       /* the Backend has a version (source_id, serial, digest) */
     bool resident;                    /* D1a: the Backend has the data of the zone in memory (false: only its entry in the directory; the digest is then zero) */
     bool dirty;                       /* the last version offered was rejected / unreadable: offer the zone again */
-    uint32_t fev, p_fev;              /* D1a: fetches of the zone seen by the inventory; the count when the pending version was sent (a fetch that landed meanwhile decides) */
+    bool fetched;                     /* D1a: a fetch of the zone was served since the load began: which version came last nobody knows */
     bool has_pend;
+    bool p_changed;                   /* what was sent went out because the change log names the zone */
+    uint64_t changed_at;              /* g_change_seq when the zone was last sent for that reason: a fetch that began before may have read what was there before the change */
     bool p_resident;                  /* what was sent is the zone with its data (false: a summary) */
     uint32_t mark;                    /* generation of the diff that saw the zone in the database */
     int64_t source_id, p_source_id;
@@ -562,6 +565,7 @@ typedef struct {
     bool fetch_bg;                    /* 0.7: the request being served is of the background class (KDB_FETCH_PRIO_BACKGROUND: the fill, the reconcile): its reads are counted apart (fr_note()) */
     bool fetch_summary;
     const char *ref_vname;            /* the view of the request being served, for the log (lg_refused()) */
+    uint64_t fetch_change_seq;        /* g_change_seq before the read of the request began (fev_push()) */
     const char *fetch_vname;          /* D1a: the view of the request being served (the fetch thread tells the inventory what it served) */
     bool dir_only;                    /* D1a milestone 4: CONFIG dir_only (memory-limit): zones the Backend has no data of are sent as summaries */
     /* loader-threads > 1: the position of the change log in this thread's snapshot (pos_valid: the driver has an exact one, SQLite3).  The workers' snapshots are
@@ -746,7 +750,8 @@ static int64_t g_fq_aging_ms = FQ_AGING_MS;
 static int64_t g_fq_bg_share_ms = FQ_BG_SHARE_MS;             /* (KARIDNS_FETCH_SHARE_MS in the environment replaces it, a test switch as KARIDNS_FETCH_AGING_MS) */
 #ifdef KARIDNS_TEST_EVICT
 /* the test builds only (tests/run_db_signer_restart_test.sh R7, R10): KARIDNS_TEST_SIGW_PAUSE=<file> (a pass that holds, after it read the signer's state and before it reads a zone),
- * KARIDNS_TEST_FETCH_PAUSE=<file> (a read of the fetch pool, before its snapshot): while <file> exists the loader waits there (at most 30 s), and makes <file>.on (new, O_EXCL,
+ * KARIDNS_TEST_FETCH_PAUSE=<file> (a read of the fetch pool, before its snapshot), KARIDNS_TEST_FETCH_HOLD=<file> (a zone the fetch pool has read, before it is sent),
+ * KARIDNS_TEST_PLAN_PAUSE=<file> (a load without the store, after it compared the zones and before it reads them): while <file> exists the loader waits there (at most 30 s), and makes <file>.on (new, O_EXCL,
  * never through a link) to say that it waits */
 static void test_pause(const char *env) {
     const char *f = getenv(env);
@@ -1027,6 +1032,7 @@ typedef struct fev {
     struct fev *next;
     int64_t source_id;
     uint32_t serial;
+    uint64_t change_seq;                                 /* g_change_seq before the read began */
     uint8_t digest[KDB_DIGEST_LEN];
     char view[DNS_NAME_TEXT_SIZE];
     char name[DNS_NAME_TEXT_SIZE];
@@ -1035,8 +1041,9 @@ static pthread_mutex_t g_fev_lock = PTHREAD_MUTEX_INITIALIZER;
 static fev_t *g_fev_head, *g_fev_tail;
 static _Atomic size_t g_fev_n;
 static _Atomic uint64_t g_fev_dropped;
+static _Atomic uint64_t g_change_seq;                    /* zones the main thread sent because the change log names them */
 
-static void fev_push(const char *view, const char *canon, int64_t source_id, uint32_t serial, const uint8_t digest[KDB_DIGEST_LEN]) {
+static void fev_push(const char *view, const char *canon, int64_t source_id, uint32_t serial, const uint8_t digest[KDB_DIGEST_LEN], uint64_t change_seq) {
     if (!view || atomic_load_explicit(&g_fev_n, memory_order_relaxed) >= FEV_MAX) {
         atomic_fetch_add_explicit(&g_fev_dropped, 1, memory_order_relaxed);
         return;
@@ -1049,6 +1056,7 @@ static void fev_push(const char *view, const char *canon, int64_t source_id, uin
     f->next = NULL;
     f->source_id = source_id;
     f->serial = serial;
+    f->change_seq = change_seq;
     memcpy(f->digest, digest, KDB_DIGEST_LEN);
     snprintf(f->view, sizeof(f->view), "%s", view);
     snprintf(f->name, sizeof(f->name), "%s", canon);
@@ -1060,9 +1068,11 @@ static void fev_push(const char *view, const char *canon, int64_t source_id, uin
     pthread_mutex_unlock(&g_fev_lock);
 }
 
-/* main thread: what the fetch thread served goes into the inventory (the Backend has these zones in memory, in these versions).  kick: when a zone was served in
- * another version than the inventory last offered (the database changed while the fetch was on its way, and the Backend took the summary of the newer version
- * meanwhile), a diff follows, which sends the newer version whole to the zone that is in memory now.  (A diff does not kick itself: it compares anyway.) */
+/* main thread: what the fetch thread served goes into the inventory.  It is not known to be what the Backend has: the Backend drops the body of a fetch when the zone got another version since the
+ * request, and the bodies of the two streams are installed in the order in which it reads them.  So when a zone was served in another version than the inventory has, or was read before a change that
+ * has been sent since (the serial may be the same), the entry is marked (dirty): the next diff sends the zone whole, whatever its digest is.  Taking the version for the one that is served made the
+ * digest gate hold back the last change for ever (tests/run_db_fetch_order_test.sh).  A zone whose version is on its way is judged when the answer comes (KDB_T_ZONE_RESULT).
+ * kick: a diff follows for such a zone.  (A diff does not kick itself: it compares anyway.) */
 static void fev_drain(struct lio *io, bool kick) {
     if (atomic_load_explicit(&g_fev_n, memory_order_acquire) == 0) return;
     pthread_mutex_lock(&g_fev_lock);
@@ -1075,11 +1085,15 @@ static void fev_drain(struct lio *io, bool kick) {
         int slot = vslot_find(io, f->view);              /* (a view the CONFIG never named gets no slot from a fetch result) */
         inv_ent_t *ie = slot >= 0 ? inv_get(&io->inv, (uint16_t)slot, f->name) : NULL;
         if (ie) {
-            if (kick && ie->known && !ie->has_pend && (ie->source_id != f->source_id || ie->serial != f->serial)) io->again = true;
+            const bool other = ie->known && !ie->has_pend &&
+                               (ie->source_id != f->source_id || ie->serial != f->serial || (ie->resident && memcmp(ie->digest, f->digest, KDB_DIGEST_LEN) != 0));      /* (an entry without data has no digest) */
+            if (other || ie->changed_at > f->change_seq) {
+                ie->dirty = true;
+                if (kick && !ie->has_pend) io->again = true;
+            }
             ie->known = true;
             ie->resident = true;
-            ie->dirty = false;
-            ie->fev++;
+            ie->fetched = true;
             ie->source_id = f->source_id;
             ie->serial = f->serial;
             memcpy(ie->digest, f->digest, KDB_DIGEST_LEN);
@@ -2896,6 +2910,9 @@ static int commit_zone(ctx_t *x, const zinfo_t *zi, zres_t *r) {
         x->oom = true;
         return -1;
     }
+#ifdef KARIDNS_TEST_EVICT
+    if (x->fetch) test_pause("KARIDNS_TEST_FETCH_HOLD");
+#endif
     if (send_simple_header(x) != 0) {
         x->io_error = true;
         return -1;
@@ -2935,7 +2952,7 @@ static int commit_zone(ctx_t *x, const zinfo_t *zi, zres_t *r) {
             lgd(2, "zone '%s' (domains.id %lld): sent, serial %u, %zu octets%s%s", shown, (long long)zi->id, (unsigned)r->serial, r->len,
                 zi->summary ? ", summary" : "", x->fetch ? ", for a fetch" : "");
         }
-        if (x->fetch && x->fetch_vname && !zi->summary) fev_push(x->fetch_vname, zi->canon, zi->id, r->serial, r->digest);     /* (a fetch has no inventory of its own: the main thread keeps it; the summary of a fetch is no data in memory) */
+        if (x->fetch && x->fetch_vname && !zi->summary) fev_push(x->fetch_vname, zi->canon, zi->id, r->serial, r->digest, x->fetch_change_seq);     /* (a fetch has no inventory of its own: the main thread keeps it; the summary of a fetch is no data in memory) */
         if (x->io && !x->fetch) {              /* sent: what the Backend will have once it says "applied" */
             inv_ent_t *ie = inv_get(&x->io->inv, x->vslot, zi->canon);
             if (!ie) {
@@ -2943,7 +2960,9 @@ static int commit_zone(ctx_t *x, const zinfo_t *zi, zres_t *r) {
                 return -1;
             }
             ie->has_pend = true;
-            ie->p_fev = ie->fev;
+            ie->dirty = false;                   /* (set again by the answer, or by a fetch that is served until then) */
+            ie->p_changed = zi->changed;
+            if (zi->changed) ie->changed_at = atomic_fetch_add(&g_change_seq, 1) + 1;
             ie->p_resident = !zi->summary;
             ie->p_source_id = zi->id;
             ie->p_serial = r->serial;
@@ -4194,13 +4213,17 @@ static int plan_diff(ctx_t *x, const db_schema_info_t *si, const char *only_zone
     for (size_t i = 0; i < x->nz; i++) {
         zinfo_t *z = &x->zones[i];
         z->want = false;
+        z->changed = false;
         z->summary = false;
         if (!z->canon) {
             z->want = compare_all || (z->bad && chg_has(x, z->id));      /* an unusable name is reported when everything is compared (one that is no value: also when it became so) */
             continue;
         }
         inv_ent_t *e = inv_find(&io->inv, x->vslot, z->canon);
-        if (e) e->mark = gen;
+        if (e) {
+            e->mark = gen;
+            e->fetched = false;
+        }
         /* D1a: a zone that is not in the Backend's memory (INVENTORY resident 0) is not sent by a full comparison: the Backend fetches it
          * when it needs it (the second stream).  A zone that changed (serial, change log) is still sent, as before. */
         bool cold = e && e->known && !e->resident;
@@ -4212,6 +4235,7 @@ static int plan_diff(ctx_t *x, const db_schema_info_t *si, const char *only_zone
         }
         bool changed = chg_has(x, z->id);
         if (!changed && zinfo_is_producer(z) && naff && bsearch(&z->id, aff, naff, sizeof(int64_t), cmp_i64)) changed = true;      /* 0.8 A10: a member of the catalog came, left or changed */
+        z->changed = changed;
         if (zone_type_reason(z->type)) {
             z->want = compare_all || changed;      /* not loadable: reported again only when something happened to it */
         } else {
@@ -6732,6 +6756,9 @@ static int run_view_once(ctx_t *x, const db_source_t *src, const char *only_zone
     }
     if (x->io && !x->fetch) {
         const int pr = plan_diff(x, &si, only_zone, &gone, &ngone, &have_seq, &new_seq);
+#ifdef KARIDNS_TEST_EVICT
+        test_pause("KARIDNS_TEST_PLAN_PAUSE");
+#endif
         if (pr == -2) {                                      /* (0.7 signer-wait: the signer's state could not be read; the zones are not sent without knowing) */
             status = db_err(x, x->st.dberr, "reading the signer's state (karidns_signer_state, X-KARIDNS-SIGNER)");
             goto out_snap;
@@ -7594,12 +7621,13 @@ static void io_dispatch(struct lio *io, const kdb_frame_t *fr) {
         int zslot = io->idx_slot ? io->idx_slot[m.u.zone_result.view] : -1;
         fev_drain(io, true);                         /* (the zones the fetch thread served before this result) */
         inv_ent_t *ie = zslot >= 0 ? inv_find(&io->inv, (uint16_t)zslot, m.u.zone_result.name) : NULL;
-        if (ie && ie->has_pend && ie->fev != ie->p_fev && m.u.zone_result.status != KDB_ST_REJECTED && m.u.zone_result.status != KDB_ST_DELETED) {
-            /* a fetch of the zone was served while this version was on its way: the Backend has that version, or this one, in an order nobody
-             * knows.  The inventory keeps what the fetch served; a diff follows at once when that is not the version that was sent (whatever the answer says: the
-             * Backend may keep the older one), and it sends the zone whole if the database has another. */
+        if (ie && ie->has_pend && ie->fetched && m.u.zone_result.status != KDB_ST_REJECTED && m.u.zone_result.status != KDB_ST_DELETED) {
+            /* a fetch of the zone was served while this load went on: the Backend has that version, or this one, in an order nobody knows (whatever the answer says).
+             * When the two are not the same (or a summary was sent for a change, which has no digest to tell), the zone is sent whole by the diff that follows at once. */
             ie->has_pend = false;
-            if (m.u.zone_result.status == KDB_ST_SEND_BODY || ie->source_id != ie->p_source_id || ie->serial != ie->p_serial) io->again = true;
+            if (m.u.zone_result.status == KDB_ST_SEND_BODY || ie->source_id != ie->p_source_id || ie->serial != ie->p_serial ||
+                (ie->p_resident ? memcmp(ie->digest, ie->p_digest, KDB_DIGEST_LEN) != 0 : ie->p_changed)) ie->dirty = true;
+            if (ie->dirty) io->again = true;
         } else if (ie) {
             switch (m.u.zone_result.status) {
             case KDB_ST_UNCHANGED:
@@ -7609,11 +7637,12 @@ static void io_dispatch(struct lio *io, const kdb_frame_t *fr) {
                     break;
                 }
                 /* the answer to a summary (the inventory said: no data in memory).  UNCHANGED: the Backend has the version the summary describes
-                 * in memory.  SEND_BODY: it has another version in memory; the zone is sent whole by the diff that follows at once. */
+                 * in memory (its serial: records that changed without a new one look the same, so after a change the zone is sent whole).  SEND_BODY: it has another version
+                 * in memory; the zone is sent whole by the diff that follows at once. */
                 ie->known = true;
                 ie->resident = true;
                 ie->has_pend = false;
-                if (m.u.zone_result.status == KDB_ST_UNCHANGED) {
+                if (m.u.zone_result.status == KDB_ST_UNCHANGED && !ie->p_changed) {
                     ie->source_id = ie->p_source_id;
                     ie->serial = ie->p_serial;
                     ie->dirty = false;
@@ -8586,6 +8615,7 @@ static void *fetch_worker(void *arg) {
             continue;
         }
 #endif
+        x.fetch_change_seq = atomic_load(&g_change_seq);      /* (before the snapshot: a change that is counted here is in it) */
         const int frc = fb && fb->n >= 2 ? fetch_batch(&x, &lc, fb) : fetch_one(&x, &lc, &r);
         pthread_mutex_lock(&io->fq_lock);
         if (bg) {
