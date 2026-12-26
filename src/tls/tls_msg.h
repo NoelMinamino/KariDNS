@@ -29,6 +29,7 @@
 /* layout: begin */
 #define TLS_MSG_MAGIC 0x4b544c31u          /* "KTL1" */
 #define TLS_MSG_LISTENERS_MAX 32           /* the bits of `listeners`; KARIDNS_TLS_LISTEN_MAX */
+#define TLS_XFER_CHANNELS 32u              /* the transfers over TLS that run at the same time (tls_ring.h).  Here: karicheck asks for it too, also where there is no sys/event.h */
 
 enum { TLS_MSG_CTX = 1, TLS_MSG_COMMIT = 2 };
 enum { TLS_MSG_PROTO_1_2 = 1, TLS_MSG_PROTO_1_3 = 2 };

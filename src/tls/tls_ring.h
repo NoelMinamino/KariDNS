@@ -32,7 +32,6 @@
 #define TLS_Q_CAP (256u * 1024)            /* powers of two: positions run freely modulo 2^32 */
 #define TLS_A_CAP (1024u * 1024)
 #define TLS_X_CAP (256u * 1024)
-#define TLS_XFER_CHANNELS 32u              /* the transfers over TLS that run at the same time */
 
 enum {
   TLS_F_READY = 1,                         /* the handshake is done.  aux: the TLS version (0x0303, 0x0304), flags: TLS_READY_*, qid: the number of the certificate set */

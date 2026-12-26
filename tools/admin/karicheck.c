@@ -47,7 +47,6 @@
 #include "karidns_tool_linkage.h"
 #include "tls_ctx.h"
 #include "tls_msg.h"
-#include "tls_ring.h"
 
 /* the klog hook of karicheck (main()): the syslog lines of the shared code are dropped */
 static void karicheck_klog_drop(int cat, int prio, const char *fmt, va_list ap, int saved_errno) {
