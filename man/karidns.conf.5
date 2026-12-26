@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-26" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-27" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -618,9 +618,10 @@ a referral does not fit the message, TC=1 is set only if glue for a name server
 inside the delegated zone is left out (RFC 9471 \[u00A7]3.1); glue of other
 (sibling) name servers that does not fit is left out without TC (RFC 9471
 \[u00A7]3.2, RFC 2181 \[u00A7]9). When it becomes \fByes\fR by \fBkarictl
-reconfig\fR, the zones whose files did not change are not loaded again: their
-answers with an NS, MX or SRV target that no zone of this server holds stay out
-of the response cache until the zone is loaded again (\fBkarictl reload\fR).
+reconfig\fR, the zones that did not change are not loaded again: their answers
+with an NS, MX or SRV target that no zone of this server holds stay out of the
+response cache until the zone is loaded again (\fBkarictl reload\fR; a zone of a
+database: \fBkarictl reload <zone> force\fR).
 .TP 8
 \fBsend\-extended\-errors yes|no;\fR
 \fIDefault:\fR \fByes\fR

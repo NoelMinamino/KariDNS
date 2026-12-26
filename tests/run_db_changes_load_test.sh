@@ -188,10 +188,10 @@ for mode in ${CHLOAD_MODES:-none map copy}; do
         [ "$MID" -gt 0 ] && [ "$MID" -le $(((LIMIT_MB * 2 + 2) * 1048576)) ] && pass "with the zones that left memory and are not freed yet: $MID bytes in the middle of $(wc -l < "$T/samples" | tr -d ' ') samples" || fail "with the zones that left memory and are not freed yet: $MID bytes in the middle of $(wc -l < "$T/samples" | tr -d ' ') samples"
     fi
     # the middle here too: a stored zone is brought into memory for its query whatever the limit says, and zones that have just come are not taken out again, so a host that stands still lets a peak through
-    # (3 MB once in 24 runs on a host with two busy loops on each CPU)
+    # (3 MB once in 24 runs on a host with two busy loops on each CPU; eight times the limit is no peak any more)
     HALF=$(awk '{ print $1 }' "$T/samples" | sort -n | awk '{ v[NR] = $1 } END { print v[int((NR + 1) / 2)] + 0, v[NR] + 0 }'); MAX=${HALF#* }; HALF=${HALF% *}
     t="the zones in memory hold $HALF bytes in the middle of the samples, $MAX at the most (memory-limit ${LIMIT_MB}m)"
-    [ "$HALF" -gt 0 ] && [ "$HALF" -le $((LIMIT_MB * 3 * 524288)) ] && pass "$t" || fail "$t"
+    [ "$HALF" -gt 0 ] && [ "$HALF" -le $((LIMIT_MB * 3 * 524288)) ] && [ "$MAX" -le $((LIMIT_MB * 8 * 1048576)) ] && pass "$t" || fail "$t"
     counts() { perl -ne '$s = $1 if /"sent"\s*:\s*(\d+)/; $c = $1 if /"completed"\s*:\s*(\d+)/; END { printf "%d %d", $s, $c }' "$1"; }
     # with the store the old version answers until the new one is there: the changes cost nothing (90 %: a host that stands still).  With store none a changed zone has no data until it is read again, and the queries for it
     # that wait longer than park-timeout are lost: how many is the speed of the reads on this host (93 % answered on six idle CPUs, 79 % on one busy CPU, 65 % with a busy loop on each of six, 46 % of what it was before on an overloaded host with four); a quarter says that the server goes on answering
