@@ -4,6 +4,7 @@
 #   rrl_cookie_probe.pl PORT NAME TYPE COOKIE N [SECRET]
 #
 # NAME: a %d in it is the number of the query.  TYPE: A, AAAA, ...; "none": no question at all (QDCOUNT 0, RFC 7873 5.4).  COOKIE: what the query carries:
+#   ("notify", "update", "status": a message of that opcode for the zone NAME, its question or zone section SOA IN; the update has no records)
 #   none     no EDNS cookie            client   a client cookie alone
 #   valid    the client cookie and the server cookie that the server gave for it
 #   wrong    a server cookie of 16 octets that nobody made          short    one of 8 octets
@@ -15,7 +16,8 @@
 use strict; use warnings; no warnings qw(portable redundant); use IO::Socket::INET; use IO::Select; use Time::HiRes qw(time sleep);
 my ($port, $name, $type, $how, $n, $secret) = @ARGV;
 my $ver = $ENV{EDNS_VERSION} // 0;                                   # (1: every answer is BADVERS, which the header alone does not show)
-my %T = (A => 1, NS => 2, SOA => 6, TXT => 16, AAAA => 28);
+my %OP = (notify => 4, update => 5, status => 2);
+my %T = (notify => 6, update => 6, status => 6, A => 1, NS => 2, SOA => 6, TXT => 16, AAAA => 28);
 my ($s, $sel);
 sub from { $s = IO::Socket::INET->new(Proto => 'udp', LocalAddr => $_[0], PeerAddr => '127.0.0.1', PeerPort => $port) or die "socket: $!"; $sel = IO::Select->new($s) }
 from('127.0.0.1');
@@ -46,7 +48,7 @@ sub query {
     my $q = '';
     $q = join('', map { chr(length) . $_ } split /\./, $qn) . "\0" . pack('n2', $T{$type}, 1) if $type ne 'none';
     my $o = defined $cookie ? pack('n2', 10, length $cookie) . $cookie : '';
-    return pack('n6', $id, 0, $q eq '' ? 0 : 1, 0, 0, 1) . $q . "\0" . pack('n n N n', 41, 1232, $ver << 16, length $o) . $o;
+    return pack('n6', $id, ($OP{$type} // 0) << 11, $q eq '' ? 0 : 1, 0, 0, 1) . $q . "\0" . pack('n n N n', 41, 1232, $ver << 16, length $o) . $o;
 }
 # (header flags, RCODE with its upper bits, the counts, the server cookie)
 sub look {
@@ -103,5 +105,6 @@ my $take = sub {
 };
 for my $i (1 .. $n) { $open{100 + $i} = 1; $s->send(query(100 + $i, sprintf($name, $i), $cookie)); $take->(0.003) }
 $take->(1);
+$take->(5) if keys %open == $n;                                      # (nothing at all: the host stood still)
 $r{none} = keys %open;
 print join(' ', map { "$_=$r{$_}" } 'full', 'tc', 'badcookie', (sort grep { /^rcode/ } keys %r), 'none', 'odd'), "\n";

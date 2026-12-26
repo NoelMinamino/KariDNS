@@ -10,7 +10,8 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$DIR/lib_proc.sh"
 ROOT="$(cd "$DIR/.." && pwd)"
 KARIDNS="${KARIDNS:-$ROOT/karidns}"
-[ -x "$KARIDNS" ] || kari_make -C "$ROOT" karidns >/dev/null || exit 1
+KARICTL="${KARICTL:-$ROOT/karictl}"
+[ -x "$KARIDNS" ] && [ -x "$KARICTL" ] || kari_make -C "$ROOT" karidns karictl >/dev/null || exit 1
 
 W="$(mktemp -d "${TMPDIR:-/tmp}/karidns-rrlcookie.XXXXXX")" || exit 1
 chmod 755 "$W"
@@ -26,7 +27,11 @@ NAMED=$(command -v named 2>/dev/null)
 [ -n "$NAMED" ] || echo "(no named of BIND 9.20 or later: KariDNS alone)"
 RUNAS="$(id -un)"; [ "$(id -u)" -eq 0 ] && RUNAS=nobody
 S=0123456789abcdef0123456789abcdef
+SECRET=$(openssl rand -base64 32)
+(umask 077; echo "key \"karictl\" { algorithm hmac-sha256; secret \"$SECRET\"; };" > "$W/ctl.conf")
+: > "$W/resp.log"; [ "$RUNAS" = nobody ] && chown nobody "$W/resp.log"
 printf '$TTL 300\n@ SOA ns h 1 3600 600 86400 300\n@ NS ns\nns A 192.0.2.1\nwww A 192.0.2.80\nsub NS ns.sub\nns.sub A 192.0.2.5\n' > "$W/z"
+cp "$W/z" "$W/zu"
 cp "$DIR/plugins/dnstestscript.pl" "$W/prog.pl"
 chmod 755 "$W/prog.pl"
 
@@ -35,7 +40,9 @@ start() {
     stop_all
     cat > "$W/k.conf" <<EOC
 options { directory "$W"; pid-file "none"; user "$RUNAS"; group "$(id -gn "$RUNAS")"; port $PORT; allow-program-zones yes; program-zone-mode free; bind-address { 127.0.0.1; }; cookie-secret "$S"; ${2:-} rate-limit { $1 }; };
-control-channel { algorithm hmac-sha256; secret "$(openssl rand -base64 32)"; socket "$W/k.sock"; };
+control-channel { algorithm hmac-sha256; secret "$SECRET"; socket "$W/k.sock"; };
+logging { channel resp { file "$W/resp.log"; severity info; }; category responses { resp; }; };
+zone "upd.test" { type primary; file "$W/z"; allow-update { 127.0.0.1; }; };
 zone "example.test" { type primary; file "$W/z"; };
 zone "bad.test" { type primary; file "$W/none"; };
 zone "prog.test" { type program; program "$W/prog.pl"; program-user "$RUNAS"; };
@@ -49,6 +56,7 @@ EOC
 options { directory "$W"; port $BPORT; listen-on { 127.0.0.1; }; listen-on-v6 { none; }; pid-file none; session-keyfile "$W/sk"; recursion no; dnssec-validation no; notify no;
     cookie-algorithm siphash24; cookie-secret "$S"; ${2:-} rate-limit { $1 }; };
 controls { };
+zone "upd.test" { type primary; file "$W/zu"; allow-update { 127.0.0.1; }; };
 zone "example.test" { type primary; file "$W/z"; }; zone "bad.test" { type primary; file "$W/none"; };
 EOC
     "$NAMED" -g -c "$W/n.conf" > "$W/n.log" 2>&1 & NPID=$!
@@ -61,11 +69,20 @@ holds() {
     perl -e 'my %r = map { split /=/ } grep { /^\w+=\d+$/ } split " ", shift; exit 1 if !%r;
              for (@ARGV) { my ($k, $o, $n) = /^(\w+)([<>]?=)(\d+)$/ or exit 2; my $v = $r{$k} // 0; exit 1 unless $o eq "=" ? $v == $n : $o eq ">=" ? $v >= $n : $v <= $n }' "$@"
 }
+rrl_counters() { echo "  the server: $("$KARICTL" -s "$W/k.sock" -f "$W/ctl.conf" stats 2>&1 | grep "^karidns_rrl_responses_total" | tr "\n" " ")"; }
+# logged RCODE-NAME CONDITION TEXT: how many answers the response log says that of since it was last asked
+LOG_AT=0
+logged() {
+    i=0; while kari_poll i 50 10 && [ "$(($(wc -l < "$W/resp.log") - LOG_AT))" -lt "$4" ]; do sleep 0.1; i=$((i + 1)); done
+    N=$(tail -n +$((LOG_AT + 1)) "$W/resp.log" | grep -c -- "-> $1\$")
+    if [ "$N" "$2" "$3" ]; then pass "the response log says $1 $N times"; else fail "the response log says $1 $N times (expected $2 $3)"; tail -n +$((LOG_AT + 1)) "$W/resp.log" | head -3; fi
+}
+log_from_here() { sleep 0.3; LOG_AT=$(wc -l < "$W/resp.log"); }
 # expect TEXT CONDITION...: of the 12 answers.  ONLY=1: a rule that BIND does not have
 expect() {
     _t=$1; shift
     sleep 2.2                                             # (window 1: the accounts are full again)
-    OUT=$(probe "$PORT"); if holds "$OUT" "$@"; then pass "$_t: $OUT"; else fail "$_t: $OUT (expected $*)"; fi
+    OUT=$(probe "$PORT"); if holds "$OUT" "$@"; then pass "$_t: $OUT"; else fail "$_t: $OUT (expected $*)"; rrl_counters; fi
     if [ -n "$NAMED" ] && [ -z "$ONLY" ]; then
         OUT=$(probe "$BPORT"); if holds "$OUT" "$@"; then pass "BIND, $_t: $OUT"; else fail "BIND, $_t: $OUT (expected $*)"; fi
     fi
@@ -98,6 +115,18 @@ if [ -n "$ALIAS" ] || [ "$(uname -s)" = Linux ] || ifconfig lo0 | grep -q 'inet 
 else echo "(no 127.0.0.2 on lo0: the cookie that is carried to another address left out)"; fi
 export EDNS_VERSION=1; COOKIE=none; expect "BADVERS is not limited" rcode16=12; unset EDNS_VERSION
 NAME=x TYPE=none COOKIE=client; expect "a query for a cookie alone is not limited" full=12
+echo "== other opcodes"
+for COOKIE in none client valid wrong; do
+    TYPE=notify NAME=example.test; expect "NOTIFY is not limited, cookie: $COOKIE" none=0 tc=0 badcookie=0
+    TYPE=update NAME=example.test; expect "a refused UPDATE is not limited, cookie: $COOKIE" none=0 tc=0 badcookie=0
+    TYPE=update NAME=upd.test;     expect "UPDATE is not limited, cookie: $COOKIE" full=12
+done
+TYPE=status NAME=example.test COOKIE=valid; expect "another opcode (NOTIMP) is an error" "rcode4>=1" "rcode4<=5" "none>=7"
+echo "== the response log says what is sent"
+ONLY=1 NAME=www.example.test TYPE=A
+log_from_here; COOKIE=client; expect "a client cookie alone" $FEW "badcookie>=7"; logged BADCOOKIE -ge 7 12
+log_from_here; COOKIE=wrong;  expect "a wrong cookie" badcookie=12; logged BADCOOKIE -eq 12 12
+log_from_here; export EDNS_VERSION=1; COOKIE=none; expect "BADVERS" rcode16=12; logged BADVERS -eq 12 12; unset EDNS_VERSION
 ONLY=1 NAME=www.prog.test TYPE=A
 for COOKIE in none valid; do expect "a program zone is limited, cookie: $COOKIE" $FEW "tc>=7" none=0 badcookie=0 odd=0; done
 ONLY=""
@@ -128,6 +157,8 @@ COOKIE=none;   expect "all-per-second, no cookie" $FEW "tc>=7" none=0 badcookie=
 COOKIE=client; expect "all-per-second, a client cookie alone (a cookie would not help it: TC=1)" $FEW "tc>=7" none=0 badcookie=0 odd=0
 COOKIE=valid;  expect "all-per-second, a valid cookie" "full<=5" "tc>=7" none=0 badcookie=0 odd=0
 COOKIE=wrong;  expect "all-per-second, BADCOOKIE" "badcookie>=1" "badcookie<=5" "none>=7" tc=0 odd=0
+TYPE=update NAME=upd.test COOKIE=none; expect "all-per-second, UPDATE is not limited" full=12
+TYPE=A NAME=www.example.test
 start "responses-per-second 2; all-per-second 6; window 1; slip 1;"
 COOKIE=none;   expect "both, no cookie: the rate of the kind" $FEW "tc>=7" none=0
 COOKIE=valid;  expect "both, a valid cookie: all-per-second alone" "full>=4" "full<=9" "tc>=3" none=0

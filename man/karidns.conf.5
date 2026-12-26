@@ -2231,14 +2231,21 @@ without; its slipped answer is BADCOOKIE with a server cookie instead of TC=1,
 so the client asks again over UDP and is not limited then. BADCOOKIE for a wrong
 server cookie (and that of \fBrequire\-server\-cookie\fR), BADVERS and the
 answer to a query for a cookie alone are not limited either: they are about as
-large as the query.
+large as the query. \fBanswer\-cookie no;\fR has no effect in this server (a
+warning says so; BIND then takes no notice of cookies and limits every client):
+the server goes on giving cookies, and a client with a valid one is not limited.
 .PP
-\fB\fBall\-per\-second\fB is a ceiling for everybody\fR, with a cookie or
-without, and for the answers of the last sentence too (BIND lifts it for a valid
-cookie). It is there for the flood from real addresses, which can get cookies;
-without it (the default) the rules are those of BIND. At the ceiling a client
-with a cookie gets what every client gets: each \fBslip\fR\-th limited answer
-with TC=1, so that it can ask over TCP, and nothing for the others.
+\fBNOTIFY and UPDATE\fR are not limited, by \fBall\-per\-second\fR neither, as
+in BIND 9.20: an UPDATE that was applied and answered as limited would be sent
+again. Errors in the message itself (its TSIG, its class) are limited as errors.
+.PP
+\fB\fBall\-per\-second\fB is a ceiling for every answer to a query\fR, with a
+cookie or without, and for BADCOOKIE, BADVERS and the answer to a query for a
+cookie alone too (BIND lifts it for a valid cookie). It is there for the flood
+from real addresses, which can get cookies; without it (the default) the rules
+are those of BIND. At the ceiling a client with a cookie gets what every client
+gets: each \fBslip\fR\-th limited answer with TC=1, so that it can ask over TCP,
+and nothing for the others.
 .PP
 \fBProgram zones\fR have no counterpart in BIND: their limit also protects the
 plugin (\fBearly\-drop\fR), so their answers are limited with or without a

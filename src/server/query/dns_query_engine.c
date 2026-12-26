@@ -2960,7 +2960,7 @@ static _Thread_local tsig_request_t t_query_tsig;
 bool qe_rrl_allows(const void *client_addr, const uint8_t *res, size_t res_len, const char *qname, uint16_t qtype, uint16_t qclass, const rate_limit_config_t *cfg, bool *out_slip) {
   query_rrl_info_t *const q = &t_query_rrl_info;
   *out_slip = q->slip_tc = false;
-  if (!cfg || !cfg->configured) return true;
+  if (!cfg || !cfg->configured || q->exempt) return true;
   const bool only_all = q->uncounted || (q->cookie == QE_RRL_COOKIE_VALID && get_rrl_class(res, res_len) != RRL_RESP_ERROR);
   if (only_all && cfg->all_per_second == 0) return true;
   /* D-05: BIND と同じキー (クライアントのプレフィックス + 応答の種類 + 名前) */
@@ -2989,6 +2989,23 @@ static bool rrl_slip_badcookie(uint8_t *res, size_t len, size_t q_end) {
   res[3] = (uint8_t)((res[3] & 0xD0) | 0x07);
   res[q_end + 5] = 1;
   return true;
+}
+
+unsigned dns_response_rcode(const uint8_t *res, size_t len) {
+  if (len < DNS_HEADER_SIZE) return 0;
+  const unsigned low = res[3] & 0x0F;
+  size_t off = DNS_HEADER_SIZE, next;
+  for (unsigned i = (unsigned)((res[4] << 8) | res[5]); i > 0; i--) {
+    if (skip_wire_name(res, len, off, &next) != 0 || next + 4 > len) return low;
+    off = next + 4;
+  }
+  const unsigned before = (unsigned)((res[6] << 8) | res[7]) + (unsigned)((res[8] << 8) | res[9]), all = before + (unsigned)((res[10] << 8) | res[11]);
+  for (unsigned i = 0; i < all; i++) {
+    if (skip_wire_name(res, len, off, &next) != 0 || next + 10 > len) return low;
+    if (i >= before && res[off] == 0 && ((res[next] << 8) | res[next + 1]) == 41) return (unsigned)res[next + 4] << 4 | low;
+    off = next + 10 + (size_t)((res[next + 8] << 8) | res[next + 9]);
+  }
+  return low;
 }
 
 size_t dns_rrl_slip_response(uint8_t *res, size_t res_len, size_t buf_cap) {
@@ -4122,7 +4139,7 @@ int process_dns_query_impl_cap_routed(const uint8_t *req, size_t req_len, uint8_
   t_query_rrl_info.wildcard = false;
   t_query_rrl_info.scope = 0;
   t_query_rrl_info.cookie = QE_RRL_COOKIE_NONE;
-  t_query_rrl_info.uncounted = t_query_rrl_info.slip_tc = t_query_rrl_info.plugin = false;
+  t_query_rrl_info.uncounted = t_query_rrl_info.exempt = t_query_rrl_info.slip_tc = t_query_rrl_info.plugin = false;
   t_qerr_why = NULL;
   t_qerr_ede[0] = '\0';
   if (req_len < DNS_HEADER_SIZE) {
@@ -4347,6 +4364,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     if (tsig->status == TSIG_REQ_ERROR) {
       qe_why(NULL);
       rc = 9;       // NOTAUTH
+      if (((req[2] >> 3) & 0x0F) == 5 && tsig->error == 17) t_query_rrl_info.exempt = true;      /* (an UPDATE with an unknown key: BIND goes on to update.c, which answers it) */
       add_ede(&edns, send_ede, 18, "Invalid TSIG");
     }
     /* a TSIG RR that does not parse: FORMERR without OPT, as BIND 9.20 (dns_message_parse() fails on it, and ns_client_error() answers before
@@ -4457,6 +4475,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     const size_t nu_end = get_question_end_offset(req, req_len, 1);
     const uint16_t nu_class = nu_end >= DNS_HEADER_SIZE + 5 ? (uint16_t)((req[nu_end - 2] << 8) | req[nu_end - 1]) : 1;
     if (nu_class != 1) return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 4, 0, 1, &edns, is_tcp, cfg); // NOTIMP
+    t_query_rrl_info.exempt = true;
     if (opcode == 4 && qtype != 6) {
       add_ede(&edns, send_ede, 0, NULL);
       return dns_build_error_response_qs(&qs, req, req_len, res, max_res_len, 1, 0, 1, &edns, is_tcp, cfg); // FORMERR

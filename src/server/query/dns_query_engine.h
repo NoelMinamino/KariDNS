@@ -27,6 +27,8 @@ typedef struct {
   /* what BIND 9.20 looks at beside the name (lib/ns/query.c query_checkrrl(), lib/ns/client.c ns_client_error()); see qe_rrl_allows() */
   uint8_t cookie;    /* QE_RRL_COOKIE_* */
   bool uncounted;    /* BADCOOKIE of the cookie policy, BADVERS, the answer to a query for a cookie alone: BIND sends them without asking the limiter */
+  bool exempt;       /* the answer to a NOTIFY or an UPDATE: BIND asks the limiter for the answers to queries (query.c query_checkrrl()) and for errors (client.c ns_client_error()), not
+                      * for what notify.c and update.c answer.  all-per-second does not hold for them either */
   bool slip_tc;      /* the limit is all-per-second, which a cookie does not lift: a slipped answer is TC=1, not BADCOOKIE */
   bool plugin;       /* the answer of a program zone: its limit protects the plugin too, so a cookie changes nothing (KariDNS only) */
   char zone_buf[256];
@@ -49,6 +51,9 @@ int query_client_port(void);
  * counted there (the client has shown that the address is its own, RFC 7873 5.2.4), but an error is, whatever the cookie; an error is dropped and never slipped.  Not as BIND: all-per-second,
  * where it is configured, holds for every answer (a flood from real addresses).  Under the same conditions as dns_rrl_slip_response() */
 bool qe_rrl_allows(const void *client_addr, const uint8_t *res, size_t res_len, const char *qname, uint16_t qtype, uint16_t qclass, const rate_limit_config_t *cfg, bool *out_slip);
+
+/* the RCODE of the answer res[0..len), with its upper bits from the OPT RR (RFC 6891 6.1.3): what the response log says */
+unsigned dns_response_rcode(const uint8_t *res, size_t len);
 
 /* RRL の slip 応答: 直前の process_dns_query*() が作った応答 res[0..res_len) を TC=1 にして質問
  * と OPT だけに切り詰め、要求に TSIG があれば同じ鍵で署名し直す (X-20、RFC 8945 §5.3。BIND 9.20 の slip 応答も
