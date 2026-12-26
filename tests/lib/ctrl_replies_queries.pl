@@ -76,4 +76,18 @@ for my $c (@c, @c, @c, @c, @c, @c) {
     print "TCP: no answer\n";
     $bad = 1;
 }
+close($_) for @c;                               # (the most at one time stays four)
+select(undef, undef, undef, 0.5);
+# zone transfers: five that are given, four that are refused; each is one message
+for my $k ([ 'two.test', 0 ], [ 'one.test', 5 ], [ 'two.test', 0 ], [ 'one.test', 5 ], [ 'two.test', 0 ], [ 'one.test', 5 ], [ 'two.test', 0 ], [ 'one.test', 5 ], [ 'two.test', 0 ]) {
+    my $c = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $port, Proto => 'tcp') or die "tcp: $!\n";
+    syswrite($c, pack('n/a', query($k->[0], 'AXFR')));
+    my $r = '';
+    while (length($r) < 2 || length($r) < 2 + unpack('n', $r)) {
+        last unless IO::Select->new($c)->can_read(20) && sysread($c, $r, 4096, length $r);
+    }
+    next if rcode(substr($r, 2)) == $k->[1];
+    print "AXFR of $k->[0]: RCODE ", rcode(substr($r, 2)), ", not $k->[1]\n";
+    $bad = 1;
+}
 exit $bad;

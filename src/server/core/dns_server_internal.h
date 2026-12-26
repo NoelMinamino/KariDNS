@@ -1376,6 +1376,15 @@ static inline const zone_config_t *zone_entry_config(server_config_t *cfg, const
   if (tok) zone_zcfg_remember((zone_db_entry_t *)entry, tok, z);
   return z;
 }
+/* The settings that say who may transfer the zone.  A member of a catalog zone has no zone { }: the allow-transfer of its view, else that of options, holds for it as for a secondary zone that has none of its
+ * own (BIND 9.20 configures a member as such a zone).  *member is then its configuration, and valid as long as the entry.  A database zone without settings has NULL: those lists are not for it */
+static inline const zone_config_t *zone_transfer_config(server_config_t *cfg, const zone_db_entry_t *entry, zone_config_t *member) {
+  const zone_config_t *const z = zone_entry_config(cfg, entry);
+  if (z || entry->source != ZONE_SRC_CATALOG) return z;
+  memset(member, 0, sizeof(*member));
+  member->domain = (char *)entry->domain;
+  return member;
+}
 enum { ZX_LIVE = 0, ZX_STALE, ZX_EXPIRED };
 /* The state of a zone whose expire timer may have run out (RFC 1034 §4.3.5), for an answer that reads it without having been routed to it and for an outbound transfer
  * (send_axfr_response(); review of 2026-12-11, R2-1): the same test as process_query_body()'s for the routed zone, with the same two functions (zone_expire_deadline(),

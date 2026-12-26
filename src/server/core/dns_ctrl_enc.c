@@ -221,6 +221,8 @@ bool ctrl_enc_stats(ctrl_wire_answer_t *a, const karidns_stats_total_t *t, int64
   enc_t e = begin(a);
   const uint64_t tls = dot < 0 ? 0 : (uint64_t)dot < t->tcp_queries ? (uint64_t)dot : t->tcp_queries;
   const uint64_t *const x = t->unzoned_responses;
+  static const char *const out[2][3] = { { "transfers_out_tcp_done", "transfers_out_tcp_rejected", "transfers_out_tcp_aborted" },
+                                         { "transfers_out_tls_done", "transfers_out_tls_rejected", "transfers_out_tls_aborted" } };
   u64(&e, "zones", t->zones);
   u64(&e, "queries_udp", t->queries_total - t->tcp_queries);
   u64(&e, "queries_tcp", t->tcp_queries - tls);
@@ -237,6 +239,8 @@ bool ctrl_enc_stats(ctrl_wire_answer_t *a, const karidns_stats_total_t *t, int64
   u64(&e, "transfers_in_axfr", t->axfr_success);
   u64(&e, "transfers_in_ixfr", t->ixfr_success);
   u64(&e, "transfers_in_failures", t->xfer_failed);
+  for (int p = 0; p < (dot >= 0 ? 2 : 1); p++)
+    for (int r = 0; r < 3; r++) u64(&e, out[p][r], t->transfers_out[p][r]);
   u64(&e, "wirecache_hit", t->wirecache_hits);
   u64(&e, "wirecache_miss", t->wirecache_misses);
   u64(&e, "reload_failures", t->reload_failures);

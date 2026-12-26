@@ -234,7 +234,7 @@ One line per request, as soon as it is there, not in the order of the requests:
 | `no-answer` | no: there was no session, and nothing was sent |
 
 - `status` has the counters of `karictl status`, and behind them those of `karidns-ctrl` on the server (`ctrl_handshakes`, `ctrl_drop_...`, as in `karictl remote show`).
-- Of DNS over TLS, `stats` has only the queries (`queries_dot`). The other counters of `karidns-tls` (`karictl tlsstats`, and `tls` in `karictl stats -f json`) can only be read on the server.
+- Of DNS over TLS, `stats` has only the queries (`queries_dot`) and the zone transfers to others (`transfers_out_tls_done`, `_rejected`, `_aborted`). The other counters of `karidns-tls` (`karictl tlsstats`, and `tls` in `karictl stats -f json`) can only be read on the server.
 - `zonestatus` of a secondary has `expired`. The lines that `karictl zonestatus` shows are in `text`. A secondary that never had its zone has `"expired":false` and serial 0.
 - `observatory` answers `not-found` also for a zone that exists and is not in memory (zones of a database). Whether a zone exists is a question for `zonestatus`.
 - `obspage` gives at most 128 zones at a time. `observatory` needs a `zone`; when that is in too many views for one answer (`too-large`), name a `view`.

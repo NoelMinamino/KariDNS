@@ -499,6 +499,9 @@ STATIC_TEST void stats_collect_totals(zone_db_snapshot_t *snap, karidns_stats_to
   t->alerts_zones = g_alerts_zones;
   t->alerts_check_us = g_alerts_check_us;
   t->alerts_build_us = g_alerts_build_us;
+  _Static_assert(sizeof(t->transfers_out) / sizeof(t->transfers_out[0][0]) == 2 * XFR_OUT_RESULTS, "karictl prints the results by their place");
+  for (int p = 0; p < 2; p++)
+    for (int r = 0; r < XFR_OUT_RESULTS; r++) t->transfers_out[p][r] = atomic_load_explicit(&g_xfr_out_total[p][r], memory_order_relaxed);
 }
 
 /* obspage: one page of zones, found in O(page) from a cursor.  The order is the order of the zone directories: the views in the order of the

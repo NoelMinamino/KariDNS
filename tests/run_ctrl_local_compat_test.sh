@@ -7,7 +7,7 @@
 # database (whose `reload <zone>` waits for the loader), a file that is damaged, a key that may only read, several commands on one connection.
 #
 #   A  a server with zones of files, two views, a secondary without its primary and a program zone.  Before the first command it has had queries of many kinds
-#      (tests/lib/ctrl_replies_queries.pl), two transfers and a NOTIFY, each in a number of its own, so that a counter shown in the place of another is seen
+#      (tests/lib/ctrl_replies_queries.pl), transfers in and out and a NOTIFY, each in a number of its own, so that a counter shown in the place of another is seen
 #   B  a server with a SQLite3 database (needs root, sqlite3 and karidns-dbloader)
 #   C  the same with a zone store: `reload -force` lists the zones again and `reload` does not, although both answer the same
 #
@@ -76,7 +76,7 @@ view "inside" {
 view "outside" {
     match-clients { any; };
     zone "one.test" { type master; file "$T/z/one"; };
-    zone "two.test" { type master; file "$T/z/two"; notify explicit; also-notify { 127.0.0.1 port $PRIM; 127.0.0.1 port $DEAD; }; };
+    zone "two.test" { type master; file "$T/z/two"; allow-transfer { any; }; notify explicit; also-notify { 127.0.0.1 port $PRIM; 127.0.0.1 port $DEAD; }; };
     zone "shared.test" { type master; file "$T/z/shared"; };
     zone "copied.test" { type secondary; masters { 127.0.0.1 port $PRIM; }; };
     zone "closed.test" { type master; file "$T/z/closed"; allow-query { none; }; };
@@ -154,6 +154,7 @@ done
 until_says "^tcp clients: 0 " status
 ./karictl -c "$T/a.kc" notify two.test > /dev/null
 until_says '^karidns_notify_total{event="acknowledged"} 1$' stats      # (of the two that are sent, one is taken)
+until_says '^karidns_transfers_out_total{proto="tcp",result="done"} 5$' stats
 D0=x      # (the thread that counts what dnstap could not send may be behind)
 i=0; while D1=$(./karictl -c "$T/a.kc" status | grep "^dnstap dropped (not connected)"); [ "$D0" != "$D1" ] && [ $i -lt 60 ]; do D0=$D1; i=$((i + 1)); sleep 0.5; done
 marked

@@ -251,8 +251,12 @@ static void stats(void) {
         is_u64(A, "notify_acknowledged", t.notify_ack) && is_u64(A, "transfers_in_axfr", t.axfr_success) && is_u64(A, "transfers_in_ixfr", t.ixfr_success) && is_u64(A, "transfers_in_failures", t.xfer_failed));
   CHECK(is_u64(A, "wirecache_hit", t.wirecache_hits) && is_u64(A, "wirecache_miss", t.wirecache_misses) && is_u64(A, "reload_failures", t.reload_failures) && is_u64(A, "alerts_active", t.alerts_active) &&
         is_u64(A, "alerts_zones", t.alerts_zones) && is_u64(A, "alerts_check_us", t.alerts_check_us) && is_u64(A, "alerts_build_us", t.alerts_build_us));
+  CHECK(is_u64(A, "transfers_out_tcp_done", t.transfers_out[0][0]) && is_u64(A, "transfers_out_tcp_rejected", t.transfers_out[0][1]) && is_u64(A, "transfers_out_tcp_aborted", t.transfers_out[0][2]) &&
+        absent(A, "transfers_out_tls_done") && absent(A, "transfers_out_tls_rejected") && absent(A, "transfers_out_tls_aborted"));
   a = answer(CTL_OP_STATS);
-  CHECK(ctrl_enc_stats(&a, &t, 100) && is_u64(A, "queries_tcp", 200) && is_u64(A, "queries_dot", 100));
+  CHECK(ctrl_enc_stats(&a, &t, 100) && is_u64(A, "queries_tcp", 200) && is_u64(A, "queries_dot", 100));      /* (a listener of DNS over TLS: its queries and transfers are apart) */
+  CHECK(is_u64(A, "transfers_out_tcp_done", t.transfers_out[0][0]) && is_u64(A, "transfers_out_tls_done", t.transfers_out[1][0]) && is_u64(A, "transfers_out_tls_rejected", t.transfers_out[1][1]) &&
+        is_u64(A, "transfers_out_tls_aborted", t.transfers_out[1][2]));
   a = answer(CTL_OP_STATS);
   CHECK(ctrl_enc_stats(&a, &t, 301) && is_u64(A, "queries_tcp", 0) && is_u64(A, "queries_dot", 300));      /* (two counters that are read one after the other) */
   SHORT(CTL_OP_STATS, ctrl_enc_stats(&a, &t, 0));

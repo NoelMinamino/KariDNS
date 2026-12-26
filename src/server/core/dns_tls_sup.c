@@ -29,7 +29,6 @@
 #define TLS_SUP_CLOSED_MS 10000            /* ... and a listener that could not be opened after a crash */
 #define TLS_CHAN_ROOM (512 * 256)          /* of the channel: about 512 connections that karidns-tls has not taken yet (a datagram with a descriptor counts about 100 octets) */
 #define TLS_SUP_STOP_MS 10000              /* (the messages on their way get that long) */
-#define TLS_FDS_BESIDE 64                  /* descriptors of karidns-tls besides one for each client */
 #define TLS_AS_MAX (512ull << 20)
 #define TLS_NICE 10                        /* no limit: with any nice it gets a whole CPU when it wants one, and a server that has none to spare loses UDP beside a flood of handshakes.  With one CPU and
                                             * 40,000 UDP queries/s the p99 is 0.1 ms beside a flood, and 1 ms without this */
@@ -68,6 +67,7 @@ static void profile_msg(tls_ctx_msg_t *m, const tls_profile_t *t, uint32_t liste
   m->prefer_server_ciphers = t->prefer_server_ciphers;
   m->session_tickets = !t->session_tickets_set || t->session_tickets;
   m->has_ca = t->ca_file != NULL;
+  m->ca_path = t->ca_file ? calc_fnv1a_str(t->ca_file) : 0;
   snprintf(m->name, sizeof(m->name), "%s", t->name);
   snprintf(m->ciphers, sizeof(m->ciphers), "%s", t->ciphers ? t->ciphers : "");
   snprintf(m->cipher_suites, sizeof(m->cipher_suites), "%s", t->cipher_suites ? t->cipher_suites : "");
@@ -86,7 +86,7 @@ static void profiles_from(tls_sup_t *s, const server_config_t *cfg) {
     for (int l = 0; l < s->nlisten; l++)
       for (int i = 0; i < cfg->tls_listen_count; i++) {
         const tls_listen_t *n = &cfg->tls_listen[i];
-        if (n->profile == p && n->a.family == s->addr[l].family && n->a.port == s->addr[l].port && memcmp(n->a.addr, s->addr[l].addr, 16) == 0) bits |= 1u << l;
+        if (n->profile == p && listen_addr_same(&n->a, &s->addr[l])) bits |= 1u << l;
       }
     if (!bits || !t->cert_file || !t->key_file) continue;
     tls_sup_profile_t *q = &s->prof[s->nprof++];
@@ -121,26 +121,38 @@ static int profile_open(const tls_sup_profile_t *q, int fds[3], char *err, size_
   return n;
 }
 
-/* What karidns-tls has to load for these listeners, and the end of the set.  refused: tls statements that failed before this */
-static void send_profiles(tls_sup_t *s, uint32_t listeners, uint32_t refused) {
+/* One message for karidns-tls.  false: it does not take it now.  Without this set the certificates of before would stay in use until the next reload, so all of it is sent again in a second, from the copy
+ * that we have: the configuration file is read once for each reload */
+static bool hand_over(tls_sup_t *s, const tls_ctx_msg_t *m, const int *fds, int n) {
+  if (child_send_fds(s->ctl_fd, m, sizeof(*m), fds, n)) return true;
+  if (!s->again) syslog(LOG_ERR, "[TLS] (tls.cert.refused) the certificates cannot be handed to karidns-tls: %m; they are sent again every second");
+  s->again = true;
+  return false;
+}
+
+/* What karidns-tls has to load for these listeners, and the end of the set.  refused: tls statements that failed before this.  once_more: the set that it did not take (files that cannot be opened
+ * have been said) */
+static void send_profiles(tls_sup_t *s, uint32_t listeners, uint32_t refused, bool once_more) {
   char err[KARIDNS_DB_PATH_MAX + 300];
   if (s->ctl_fd < 0) return;
   s->retry_ms = dns_mono_ms();
+  s->again_listeners = listeners;
+  s->again_refused = refused;
   for (int i = 0; i < s->nprof; i++) {
     int fds[3];
     if (!(s->prof[i].m.listeners & listeners)) continue;
     const int n = profile_open(&s->prof[i], fds, err, sizeof(err));
     if (n < 0) {
-      atomic_fetch_add_explicit(&g_tls_shm->reload_errors, 1, memory_order_relaxed);
-      syslog(LOG_ERR, "[TLS] (tls.cert.refused) %s; the certificate in use, if there is one, stays", err);
+      if (!once_more) {
+        atomic_fetch_add_explicit(&g_tls_shm->reload_errors, 1, memory_order_relaxed);
+        syslog(LOG_ERR, "[TLS] (tls.cert.refused) %s; the certificate in use, if there is one, stays", err);
+      }
       refused++;
       continue;
     }
-    if (!child_send_fds(s->ctl_fd, &s->prof[i].m, sizeof(s->prof[i].m), fds, n)) {
-      syslog(LOG_ERR, "[TLS] (tls.cert.refused) tls '%s': cannot hand the files to karidns-tls: %m", s->prof[i].m.name);
-      refused++;
-    }
+    const bool sent = hand_over(s, &s->prof[i].m, fds, n);
     for (int k = 0; k < n; k++) close(fds[k]);
+    if (!sent) return;                     /* (no end of the set: it answers the reload) */
   }
   tls_ctx_msg_t end;
   memset(&end, 0, sizeof(end));
@@ -152,18 +164,18 @@ static void send_profiles(tls_sup_t *s, uint32_t listeners, uint32_t refused) {
   end.initial_ms = s->initial_ms;
   end.handshake_ms = s->handshake_ms;
   end.handshake_share = s->share;
-  if (!child_send_fds(s->ctl_fd, &end, sizeof(end), NULL, 0)) syslog(LOG_ERR, "[TLS] (tls.cert.refused) cannot tell karidns-tls to use the certificates: %m");
+  if (hand_over(s, &end, NULL, 0)) s->again = false;
 }
 
 /* The Backend has taken a new configuration: read the same file, and hand over the certificates it names */
 static void reload(tls_sup_t *s) {
   server_config_t *c = child_config_read(s->config_path, "[TLS]");
   if (!c) {
-    send_profiles(s, 0, 1);
+    send_profiles(s, s->again ? s->again_listeners : 0, 1, false);      /* (what waits is not forgotten: its files can be new ones under the old names) */
     return;
   }
   profiles_from(s, c);
-  send_profiles(s, UINT32_MAX, 0);
+  send_profiles(s, UINT32_MAX, 0, false);
   free_server_config_fields(c);
   free(c);
 }
@@ -187,7 +199,7 @@ static void check_down(tls_sup_t *s) {
       syslog(LOG_NOTICE, "[TLS] the listener %s#%d has a certificate again", s->addr[l].text, (int)s->addr[l].port);
   }
   s->down = down;
-  if (down && now - s->retry_ms >= s->retry_every_ms) send_profiles(s, down, 0);
+  if (down && !s->again && now - s->retry_ms >= s->retry_every_ms) send_profiles(s, down, 0, false);
 }
 
 /* ---- the link ---- */
@@ -198,6 +210,7 @@ static void link_close(tls_sup_t *s) {
   close_fd(&s->link.bell_t);
   close_fd(&s->link.chan[0]);
   close_fd(&s->link.chan[1]);
+  for (uint32_t i = 0; i < TLS_XFER_CHANNELS; i++) close_fd(&s->link.xbell[i]);
 }
 
 /* A new link: the memory cannot change its size any more, not even by a descriptor with all rights (a mapping of pages that are gone is a SIGBUS); a bell never holds up the one who rings:
@@ -206,7 +219,9 @@ static bool link_make(tls_sup_t *s) {
   s->link.mem = memfd_create("karidns-tls link", MFD_CLOEXEC | MFD_ALLOW_SEALING);
   s->link.bell_b = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
   s->link.bell_t = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-  if (s->link.mem >= 0 && s->link.bell_b >= 0 && s->link.bell_t >= 0 && ftruncate(s->link.mem, (off_t)sizeof(tls_link_mem_t)) == 0 &&
+  bool all = true;
+  for (uint32_t i = 0; all && i < g_tls_channels; i++) all = (s->link.xbell[i] = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) >= 0;
+  if (all && s->link.mem >= 0 && s->link.bell_b >= 0 && s->link.bell_t >= 0 && ftruncate(s->link.mem, (off_t)sizeof(tls_link_mem_t)) == 0 &&
       fcntl(s->link.mem, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) == 0 && child_dgram_pair(s->link.chan, TLS_CHAN_ROOM)) return true;
   const int e = errno;
   link_close(s);
@@ -226,8 +241,9 @@ static void link_hand(tls_sup_t *s) {
   fds[TLS_LINK_BELL] = s->link.bell_b;
   fds[TLS_LINK_PEER_BELL] = s->link.bell_t;
   fds[TLS_LINK_CHAN] = s->link.chan[0];
-  const bool ok = limit_fd_rights(s->link.mem, &map, "TLS link") && limit_fd_rights(s->link.bell_b, &event, "TLS bell") && limit_fd_rights(s->link.bell_t, &write, "TLS bell") &&
-                  limit_fd_rights(s->link.chan[0], &send, "TLS channel");
+  bool ok = limit_fd_rights(s->link.mem, &map, "TLS link") && limit_fd_rights(s->link.bell_b, &event, "TLS bell") && limit_fd_rights(s->link.bell_t, &write, "TLS bell") &&
+            limit_fd_rights(s->link.chan[0], &send, "TLS channel");
+  for (uint32_t i = 0; ok && i < g_tls_channels; i++) ok = limit_fd_rights(fds[TLS_LINK_XBELL + (int)i] = s->link.xbell[i], &event, "TLS bell");
   if (!ok) {
     link_close(s);
     child_group_kill(&s->g, "the rights of its link cannot be limited");
@@ -235,8 +251,9 @@ static void link_hand(tls_sup_t *s) {
   }
   const tls_ctl_msg_t m = { TLS_CTL_MAGIC, TLS_CTL_LINK, s->epoch, 0 };
   s->link.mem = s->link.bell_b = s->link.bell_t = s->link.chan[0] = -1;      /* (child_group_hand() has them now, whatever comes of it) */
+  for (uint32_t i = 0; i < TLS_XFER_CHANNELS; i++) s->link.xbell[i] = -1;
   s->down_owed = 0;                        /* (a newer link says that the one before is over) */
-  (void)child_group_hand(&s->g, s->be_fd, &m, sizeof(m), fds, TLS_LINK_FDS);
+  (void)child_group_hand(&s->g, s->be_fd, &m, sizeof(m), fds, TLS_LINK_XBELL + (int)g_tls_channels);
 }
 
 /* The Backend hears that karidns-tls is gone.  A full socket: again in the next turn */
@@ -446,7 +463,7 @@ static bool h_init(child_group_t *g, const child_env_t *env, char *err, size_t e
     return !child_group_check(g, no, sizeof(no)) || certificates_usable(s, cfg, err, errlen);
   }
   s->nlisten = cfg->tls_listen_count;
-  for (int i = 0; i < s->nlisten; i++) s->addr[i] = cfg->tls_listen[i].a;
+  for (int i = 0; i < s->nlisten; i++) g_tls_listen_addr[i] = s->addr[i] = cfg->tls_listen[i].a;
   s->max_clients = g_tls_max_clients = clients_possible(cfg_tls_clients(cfg));
   s->prog.lim.nofile.v = s->max_clients + TLS_FDS_BESIDE;
   g->id[0] = env->run_id;
@@ -565,7 +582,8 @@ static void h_close_in_child(child_group_t *g, child_role_t role) {
 
 /* ---- karidns-tls ---- */
 
-/* The descriptors karidns-tls expects (karidns_tls.c): 3 the certificates, 4 the counters, 5 the memory of the link, 6 the channel, 7 the bell that wakes it, 8 the one that wakes the Backend */
+/* The descriptors karidns-tls expects (karidns_tls.c): 3 the certificates, 4 the counters, 5 the memory of the link, 6 the channel, 7 the bell that wakes it, 8 the one that wakes the Backend, and from
+ * 9 on those that wake the transfer threads, g_tls_channels of them */
 static bool h_prepare(child_group_t *g, child_start_t *st, char *err, size_t errlen) {
   tls_sup_t *const s = g->ctx;
   int ctl[2];
@@ -589,6 +607,7 @@ static bool h_prepare(child_group_t *g, child_start_t *st, char *err, size_t err
   child_fd(st, s->link.chan[1], &in);
   child_fd(st, s->link.bell_t, &event);
   child_fd(st, s->link.bell_b, &out);
+  for (uint32_t i = 0; i < g_tls_channels; i++) child_fd(st, s->link.xbell[i], &out);
   child_arg(st, "--link");
   child_arg(st, "%u", TLS_LAYOUT);
   child_arg(st, "--role");
@@ -597,6 +616,8 @@ static bool h_prepare(child_group_t *g, child_start_t *st, char *err, size_t err
   child_arg(st, "%d", s->nlisten);
   child_arg(st, "--max-clients");
   child_arg(st, "%u", s->max_clients);
+  child_arg(st, "--channels");
+  child_arg(st, "%u", g_tls_channels);
   /* layout: end */
   return true;
 }
@@ -615,13 +636,14 @@ static void h_started(child_group_t *g, bool ok) {
   atomic_store_explicit(&g_tls_shm->pid, (uint32_t)g->p[0].pid, memory_order_relaxed);
   atomic_fetch_add_explicit(&g_tls_shm->starts, 1, memory_order_relaxed);
   link_hand(s);
-  send_profiles(s, UINT32_MAX, 0);
+  send_profiles(s, UINT32_MAX, 0, false);
 }
 
 static void h_ended(child_group_t *g) {
   tls_sup_t *const s = g->ctx;
   const int st = g->p[0].status;
   close_fd(&s->ctl_fd);
+  s->again = false;
   const int rc = WIFEXITED(st) ? WEXITSTATUS(st) : 0;
   if (s->bad_why)
     down_because(s->bad_why == TLS_LINK_LOST ? KARIDNS_TLS_DOWN_LOST : s->bad_why == TLS_BAD_STILL || s->bad_why == TLS_BAD_STUCK || s->bad_why == TLS_BAD_SILENT ? KARIDNS_TLS_DOWN_STILL : KARIDNS_TLS_DOWN_BROKEN,
@@ -641,7 +663,8 @@ static void h_tick(child_group_t *g) {
     if (n == 0) close_fd(&s->req_fd);      /* (the Backend has closed it: it would be readable for ever) */
     if (n <= 0) break;
     for (size_t k = 0; k < (size_t)n / sizeof(q[0]); k++) {
-      if (q[k].type == TLS_REQ_RELOAD) child_reread_ask(&s->reread, q[k].a);
+      /* (a number that is here already: the Backend asks every second until karidns-tls has answered, also while that does not run, and the file is read once) */
+      if (q[k].type == TLS_REQ_RELOAD && q[k].a != s->reread.asked) child_reread_ask(&s->reread, q[k].a);
       else if (q[k].type == TLS_REQ_BAD) link_bad(s, q[k].a, q[k].b);
       else if (q[k].type == TLS_REQ_LISTENER) closed_came(s, q[k].a);
       else if (q[k].type == TLS_REQ_OFF) s->closed = 0;
@@ -650,6 +673,7 @@ static void h_tick(child_group_t *g) {
   say_down(s);
   if (g->no_start) down_because(KARIDNS_TLS_DOWN_CANNOT_START, 0);
   if (child_reread_due(&s->reread)) reload(s);
+  else if (s->again && dns_mono_ms() - s->retry_ms >= CHILD_REREAD_MS) send_profiles(s, s->again_listeners, s->again_refused, true);
   check_down(s);
   closed_again(s);
 }
@@ -669,6 +693,7 @@ void tls_sup_setup(tls_sup_t *s) {
   memset(s, 0, sizeof(*s));
   s->shm_fd = s->req_fd = s->ctl_fd = s->ctl_theirs = s->be_fd = -1;
   s->link.mem = s->link.bell_b = s->link.bell_t = s->link.chan[0] = s->link.chan[1] = -1;
+  for (uint32_t i = 0; i < TLS_XFER_CHANNELS; i++) s->link.xbell[i] = -1;
   s->retry_every_ms = TLS_SUP_RETRY_MS;
   s->closed_every_ms = TLS_SUP_CLOSED_MS;
   s->prog = (child_prog_t){

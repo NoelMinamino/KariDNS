@@ -395,6 +395,7 @@ tests/run_signer_unit_test.sh	7
 tests/run_startup_refused_cleanup_test.sh	6
 tests/run_store_default_parent_test.sh	1
 tests/run_suite_build_failure_test.sh	3
+tests/run_swarm_karidns_test.sh	45
 tests/run_tapstat_test.sh	48
 tests/run_tcp_adversary_test.sh	11
 tests/run_tcp_slow_reader_test.sh	5

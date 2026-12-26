@@ -184,7 +184,7 @@ CONNECTION: for my $conn_no (1 .. $connections) {
         if ($output_file) {
             print "[mock_dnstap] Captured frame #$frame_count: type=$mtype_str (" . ($info->{wire_len} || 0) . " bytes)\n";
         }
-        print $out_fh sprintf("[DNSTAP] Frame #%d: type=%s (%d), identity=%s, version=%s, wire_len=%d, client=%s, zone=%s\n",
+        print $out_fh sprintf("[DNSTAP] Frame #%d: type=%s (%d), identity=%s, version=%s, wire_len=%d, client=%s, zone=%s, proto=%d\n",
                               $frame_count,
                               $mtype_str,
                               $info->{msg_type} || 0,
@@ -192,7 +192,8 @@ CONNECTION: for my $conn_no (1 .. $connections) {
                               $info->{version} || '',
                               $info->{wire_len} || 0,
                               $info->{client_addr} || '',
-                              $info->{zone} // '');
+                              $info->{zone} // '',
+                              $info->{proto} // 0);          # Message.socket_protocol: 1 UDP, 2 TCP, 3 DOT
         $out_fh->flush();
     }
     close($client);
@@ -292,6 +293,7 @@ sub decode_message_pb {
             if ($field_num == 1) { # Message.Type
                 $info->{msg_type} = $val;
             }
+            $info->{proto} = $val if $field_num == 3;
         } elsif ($wire_type == 2) { # Length-delimited
             my ($flen, $noff) = decode_varint($pb, $off);
             $off = $noff;

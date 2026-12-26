@@ -78,6 +78,10 @@ bool aml_allows_addr(const aml_t *l, const aml_subject_t *s);
 bool aml_allows_ip(const aml_t *l, const char *ip, const char *key);
 /* does the list name this TSIG key in a non-negated key element? */
 bool aml_key_listed(const aml_t *l, const char *key_name);
+/* does it name any TSIG key in a non-negated element? */
+bool aml_lists_key(const aml_t *l);
+/* does it let some address in without a key?  (Not for a query: it tries the ends of every network of the list) */
+bool aml_admits_unsigned(const aml_t *l);
 
 /* localhost and localnets (BIND 9.20 ARM acl block): the addresses of the interfaces of this host, and the networks they are on.
  * One snapshot of getifaddrs(), taken at start-up before the Backend enters capability mode (which does not allow the query);
@@ -98,6 +102,8 @@ enum { AML_ACL_QUERY = 0, AML_ACL_QUERY_ON, AML_ACL_TRANSFER, AML_ACL_UPDATE, AM
 /* The list that applies to a zone for a statement: the zone's own, else its view's (view_name; NULL or "" = no view), else options'.
  * NULL = written nowhere.  zone may be NULL. */
 const aml_t *config_acl_for(const server_config_t *cfg, const zone_config_t *zone, const char *view_name, int which);
+/* config_acl_for(AML_ACL_TRANSFER), and the port and transport that this list is for */
+const aml_t *config_transfer_acl_for(const server_config_t *cfg, const zone_config_t *zone, const char *view_name, xfr_only_t *only);
 /* Is the query allowed by allow-query and allow-query-on?  key: the TSIG key the request was signed with, local: the address the
  * query came to (sockaddr, or NULL when unknown: allow-query-on then only matches "any").  Always true when none is written. */
 bool query_acl_permits(const server_config_t *cfg, const zone_config_t *zone, const char *view_name, const char *client_ip,
@@ -116,16 +122,41 @@ bool zone_notify_acl_allows(const server_config_t *cfg, const zone_config_t *zon
  * must match).  A zone whose settings come from a database (zone_ext_t.db_acl_ceiling) is also bounded by
  * options { database { acl-ceiling } }: the client must be inside it too, and with no ceiling configured nobody is.  Inside the
  * ceiling = its address matches or the request is signed with a listed key (acl-ceiling-match any, the default); with
- * acl-ceiling-match all and both kinds listed, both (B7b). */
+ * acl-ceiling-match all and both kinds listed, both (B7b).
+ * A transfer list with `port` or `transport` in front of it is for requests that come that way and refuses all others.  With `transport tls` the request also needs a client
+ * certificate, or a TSIG with a key that the list or the zone's tsig-key names: RFC 9103 7.5.  Another key of the configuration is not enough.  Which addresses may ask is what the list
+ * says, so `{ key k; }` lets every address in that signs with k: that is less than 7.5 asks for (an IP-based ACL and TSIG), as in BIND. */
+/* How the request for a transfer came.  Whoever asks has to say it: a list can be for one local port or one transport only */
+typedef struct {
+    uint8_t transport;     /* XFR_OVER_TCP, _TLS, _UDP */
+    uint16_t port;         /* the local port; 0: not known (a list with a port is then not for it) */
+    bool client_cert;      /* TLS: the client has shown a certificate that the ca-file of the listener, as it is configured now, accepts */
+} xfr_via_t;
+/* The port of a local address (sockaddr_in / sockaddr_in6, NULL: 0).  UDP: the address of a query does not always have it; then it is the port of the listeners when all have the same */
+uint16_t xfr_local_port(const server_config_t *cfg, const void *sa, bool udp);
 bool zone_transfer_acl_allows(const server_config_t *cfg, const zone_config_t *zcfg, const char *client_ip,
-                              const char *key_name);
+                              const char *key_name, const xfr_via_t *via);
+/* A client certificate as a connection has shown it.  Whether it counts depends on the configuration in force, so that is asked for each request */
+typedef struct {
+    bool shown;                    /* karidns-tls has checked one in the handshake, */
+    uint32_t set;                  /* with the files of this reload (0: of the start) */
+    const listen_addr_t *listener; /* where the connection was accepted */
+} xfr_cert_t;
+/* Does it count for `transport tls`?  When its listener has a ca-file in cfg, and the check was made with files not older than the reload that named it: karidns-tls keeps the files it has when the new
+ * ones cannot be loaded */
+bool xfr_cert_counts(const server_config_t *cfg, const xfr_cert_t *cert);
+/* Fills in tls_listen_t.ca_since of the new configuration, from the one in force (NULL: none) and the number of the reload */
+void tls_ca_since(server_config_t *next, const server_config_t *active, uint32_t reload);
+/* The listeners that a statement with this port and transport is for: how many there are, how many of them ask for a client certificate (ca-file), and how many take TLS 1.3 */
+typedef struct { int listeners, with_ca, with_tls13; } xfr_only_listeners_t;
+xfr_only_listeners_t xfr_only_listeners(const server_config_t *cfg, const xfr_only_t *only);
 bool zone_update_acl_allows(const server_config_t *cfg, const zone_config_t *zcfg, const char *client_ip,
                             const char *key_name);
 /* The same with the statements of the view and of options taken into account (BIND 9.20 ARM: a zone's allow-transfer / allow-update overrides the
  * view's, which overrides options').  Written in a configuration file with no transfer-acl-match / update-acl-match, the list is evaluated in BIND's
  * way (first match decides, `key` is "signed with that key", ! negates); with the statement written, as the flat lists above say. */
 bool zone_transfer_acl_allows_in_view(const server_config_t *cfg, const zone_config_t *zcfg, const char *view_name, const char *client_ip,
-                                      const char *key_name);
+                                      const char *key_name, const xfr_via_t *via);
 bool zone_update_acl_allows_in_view(const server_config_t *cfg, const zone_config_t *zcfg, const char *view_name, const char *client_ip,
                                     const char *key_name);
 /* B8: is client_ip inside the address entries of options { database { acl-ceiling } } ("!" excludes, first match decides)?  Used for the
