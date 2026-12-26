@@ -89,6 +89,68 @@ static void hook_forbidden(ctrl_serve_t *s) {
     }
     H.forbidden = 0;
 }
+
+/* Bulk transfers (docs/kdctl1-spec.md 13): version 1 has no type, so the type of the tests is here.  An object that is fetched is made from its id; one object that was brought is kept, whole
+ * or in part, and says in the log how it went */
+#include "../../tests/ctrl_bulk_object.h"
+static struct { uint8_t *data; ctl_bulk_desc_t d; uint64_t have; bool busy; } B;
+static int hook_put_read(void *arg, uint64_t off, uint8_t *p, size_t n) {
+    (void)arg;
+    memcpy(p, B.data + off, n);
+    return CTL_OK;
+}
+static int hook_put_write(void *arg, uint64_t off, const uint8_t *p, size_t n) {
+    (void)arg;
+    memcpy(B.data + off, p, n);
+    return CTL_OK;
+}
+static int hook_get_open(void *arg, const char *peer, const uint8_t id[CTL_HASH_LEN], ctl_bulk_desc_t *d, ctl_bulk_io_t *io, void **obj) {
+    (void)peer;
+    bulk_object_t *const o = malloc(sizeof(*o));
+    if (!o) return CTL_ERR_BUSY;
+    *o = (bulk_object_t){ ctl_get64(id), ctl_get64(id + 8) };
+    if (o->size > BULK_OBJECT_MAX) {
+        free(o);
+        return CTL_ERR_NOT_FOUND;
+    }
+    if (d->chunk_size > CTL_CHUNK_DEFAULT) d->chunk_size = CTL_CHUNK_DEFAULT;
+    d->total_len = o->size;
+    *io = (ctl_bulk_io_t){ bulk_object_read, NULL, o };
+    *obj = o;
+    return ctl_bulk_describe(((ctrl_serve_t *)arg)->c, io, d);
+}
+static int hook_put_open(void *arg, const char *peer, const ctl_bulk_desc_t *d, ctl_bulk_io_t *io, void **obj, uint64_t *have) {
+    (void)arg;
+    (void)peer;
+    if (B.busy || d->total_len > BULK_OBJECT_MAX) return CTL_ERR_BUSY;
+    *have = B.data ? ctl_bulk_resume_at(d, &B.d, B.have) : 0;
+    if (*have == 0) {
+        free(B.data);
+        if (!(B.data = malloc((size_t)d->total_len + 1))) return CTL_ERR_BUSY;
+    }
+    B.d = *d;
+    B.busy = true;
+    *io = (ctl_bulk_io_t){ hook_put_read, hook_put_write, NULL };
+    *obj = &B;
+    return CTL_OK;
+}
+static void hook_bulk_end(void *arg, void *obj, ctl_bulk_result_t result, uint64_t resume) {
+    static const char *const R[] = { "running", "complete", "partial", "aborted" };
+    (void)arg;
+    if (obj == &B) {
+        B.busy = false;
+        B.have = resume;
+    } else {
+        free(obj);
+    }
+    ctrl_log(LOG_NOTICE, "test: bulk %s ended: %s, resume at %llu", obj == &B ? "put" : "get", R[result], (unsigned long long)resume);
+}
+static void hook_bulk(ctrl_serve_t *s) {
+    static ctrl_bulk_type_t t = { .type = CTL_BULK_TYPE_TEST, .right_get = CTL_R_READ, .right_put = CTL_R_NOTIFY, .total_max = BULK_OBJECT_MAX, .get_open = hook_get_open, .put_open = hook_put_open,
+                                  .end = hook_bulk_end };
+    t.arg = s;
+    (void)ctrl_bulk_register(&s->bulk, &t);
+}
 #endif
 
 ctl_now_t serve_now(void) {
@@ -678,6 +740,9 @@ static int state_load(ctrl_serve_t *s) {
     ctl_resp_cb_t cb = CB;
     cb.arg = s;
     s->bulk.c = s->c;
+#ifdef KARIDNS_CTRL_TEST
+    hook_bulk(s);
+#endif
     if (s->bulk.ntypes) cb.bulk = cb_bulk;       /* (without one the library refuses every transfer) */
     rc = ctl_resp_new(&s->r, s->c, &cb, s->name, k.seed, k.have_next ? k.next : NULL, CTL_RATE_MIN, step, now);
     OPENSSL_cleanse(&k, sizeof(k));

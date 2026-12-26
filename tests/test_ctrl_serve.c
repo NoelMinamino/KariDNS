@@ -200,7 +200,25 @@ static void backend(uint32_t ceiling) {
     }
 }
 
-enum { NO_HELPER = 1, NO_SET = 2, NO_FD = 4, OTHER_PARENT = 8 };
+enum { NO_HELPER = 1, NO_SET = 2, NO_FD = 4, OTHER_PARENT = 8, WITH_BULK = 16 };
+/* a type of object, as version 1 has none: one object of 20,000 octets, whose id is all 7 */
+static int b_read(void *arg, uint64_t off, uint8_t *p, size_t n) {
+    (void)arg;
+    for (size_t i = 0; i < n; i++) p[i] = (uint8_t)((off + i) * 31 >> 3);
+    return CTL_OK;
+}
+static int b_open(void *arg, const char *peer, const uint8_t id[CTL_HASH_LEN], ctl_bulk_desc_t *d, ctl_bulk_io_t *io, void **obj) {
+    if (strcmp(peer, "web1") != 0 || id[0] != 7) return CTL_ERR_NOT_FOUND;
+    d->total_len = 20000;
+    *io = (ctl_bulk_io_t){ b_read, NULL, NULL };
+    *obj = arg;
+    return ctl_bulk_describe(((ctrl_serve_t *)arg)->c, io, d);
+}
+static void b_end(void *arg, void *obj, ctl_bulk_result_t result, uint64_t resume) {
+    CHECK(arg == obj);
+    ctrl_log(LOG_NOTICE, "object: %d %llu", result, (unsigned long long)resume);
+}
+
 static void start(int how) {
     int set[2], rec[2], fl[2], lg[2], ask[2], ans[2];
     char a4[40], a6[40], pid[20];
@@ -233,6 +251,9 @@ static void start(int how) {
         for (int i = 0; i < 8; i++) dup2(up[i], 3 + i);
         closefrom(how & NO_FD ? 10 : 11);
         const int rc = serve_args(12, (char **)(uintptr_t)argv, &s);
+        static ctrl_bulk_type_t t = { .type = 7, .right_get = CTL_R_NOTIFY, .get_open = b_open, .end = b_end };
+        t.arg = &s;
+        if (how & WITH_BULK) CHECK(ctrl_bulk_register(&s.bulk, &t));
         exit(rc ? rc : serve_main(&s));
     }
     if (!(how & NO_HELPER)) {
@@ -415,6 +436,31 @@ static int one_status(const char *dir, unsigned timeout, int op) {
     close(keep);
     close(nul);
     return rc;
+}
+
+/* fetches the object of this type and id; its status, or -1 when the session ended */
+static uint8_t g_object[20000];
+static int c_store(void *arg, uint64_t off, const uint8_t *p, size_t n) { (void)arg; CHECK(off + n <= sizeof(g_object)); memcpy(g_object + off, p, n); return CTL_OK; }
+static int c_load(void *arg, uint64_t off, uint8_t *p, size_t n) { (void)arg; CHECK(off + n <= sizeof(g_object)); memcpy(p, g_object + off, n); return CTL_OK; }
+static int fetch(const char *dir, uint16_t type, uint8_t id) {
+    client_t c;
+    ctl_bulk_t b;
+    char p[200];
+    ctl_bulk_desc_t d = { .object_type = type, .chunk_size = CTL_CHUNK_MIN };
+    const ctl_bulk_io_t io = { c_load, c_store, NULL };
+    memset(d.object_id, id, sizeof(d.object_id));
+    snprintf(p, sizeof(p), "%s/%s", g_top, dir);
+    CHECK(cl_open(&c, p, 20) == CL_OK && cl_key_load(&c, false) == CL_OK && cl_profile_disk(&c, "ns1") == CL_OK);
+    c.p.addr.port = c.p.addr.family == 4 ? D.port4 : D.port6;
+    CHECK(cl_connect(&c) == CL_OK && cl_session(&c) == CL_OK && ctl_bulk_get(&b, c.c, &c.s.conn, cl_now().mono, &d, NULL, sizeof(g_object), &io) == CTL_OK);
+    bool up = true;
+    while (cl_now().mono < c.end && ctl_bulk_pump(&b, cl_now().mono) == CTL_BULK_RUNNING && (up = cl_pump(&c, c.end))) { }
+    const int st = !up ? -1 : b.result == CTL_BULK_COMPLETE ? CTL_ST_OK : b.status;
+    for (int i = 0; i < 20 && up && (up = cl_pump(&c, cl_now().mono + 5 * CTL_MSEC)); i++) { }
+    ctl_bulk_free(&b);
+    cl_close(&c);
+    cl_free(&c);
+    return st;
 }
 
 /* a peer that root has approved, with the profile ns1 in `dir` */
@@ -615,6 +661,23 @@ static void sessions(void) {
     CHECK(one_status("web1", 6, CTL_OP_STATUS) == CTL_ST_DENIED);
     give_set(0, false, 0, 200000000);
     CHECK(said("permissions-ceiling: none"));
+    CHECK(ended(SIGTERM) == 0);
+}
+
+/* A type of object: the peer, its rights and what became of it get to the type; without one everything is refused */
+static void objects(void) {
+    start(0);
+    wait_ready();
+    CHECK(fetch("web1", 7, 7) == CTL_ST_NOT_FOUND);
+    CHECK(ended(SIGTERM) == 0);
+    start(WITH_BULK);
+    wait_ready();
+    uint8_t want[sizeof(g_object)];
+    CHECK(b_read(NULL, 0, want, sizeof(want)) == CTL_OK);
+    CHECK(fetch("web1", 7, 7) == CTL_ST_OK && memcmp(g_object, want, sizeof(want)) == 0 && said("<5>[CTRL] object: 1 "));
+    CHECK(fetch("web1", 7, 8) == CTL_ST_NOT_FOUND && fetch("web1", 8, 7) == CTL_ST_NOT_FOUND);
+    give_set(CTL_R_READ, false, 0, 100000000);
+    CHECK(said("permissions-ceiling: read; ") && fetch("web1", 7, 7) == CTL_ST_DENIED);
     CHECK(ended(SIGTERM) == 0);
 }
 
@@ -1167,6 +1230,7 @@ int main(void) {
     RUN(refused);
     RUN(life);
     RUN(sessions);
+    RUN(objects);
     RUN(server_process);
     RUN(enrollment);
     RUN(revocation);
