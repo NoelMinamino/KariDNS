@@ -141,6 +141,7 @@ Differences from 0.7.2.
 - `blackhole` holds for open TCP connections too: they are closed at the next request, as in BIND 9.20 (0.7.x: only new connections).
 - `version.bind`, `hostname.bind` and `id.server` follow the `allow-query` and `allow-query-on` of `options` alone, as in BIND 9.20 (0.7.x: those of the view, when it had them).
 - The query log is written in batches to a file with `size` too (0.7.x: one system call for each line); the files are the same.
+- Outgoing zone transfers need less CPU: what was found out about the names of the record before is used again for the next (a zone of 200,000 hosts: about a quarter less for a transfer over TCP or TLS; the messages are the same).
 - Outgoing zone transfers (AXFR, IXFR) keep the letter case of every name (RFC 5936 §3.4), as BIND 9.20 does (0.7.x: a name got the letters of an equal one before it in the message); answers to queries are compressed as before.
 - A KariDNS secondary of a zone whose tags are defined in the primary's `karidns.conf` (`location-tags`, `ecs-tags`) gives every client the records that the primary gives it (0.7.x: not all definitions that count were sent); update the primaries.
   After a start of the primary or a change of these definitions the next change of such a zone goes to the secondaries as the whole zone, not as an IXFR.
