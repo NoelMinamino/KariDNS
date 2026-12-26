@@ -8,6 +8,7 @@
 #   eof0      the connection ends before a message       eof1      ... after the first message          eof2  ... after the second: only the last SOA is missing
 #   rst1      a reset after the first message            len1      ... after one octet of the length of the second
 #   half1     ... in the middle of the second message    stall0, stall1   silence before, after the first message
+#   hrst1     a reset there                              hstall1   silence there
 #   ref0      REFUSED                                    ref1      REFUSED in the second message        sfd1  SERVFAIL with a record in the second message
 #   nosoa     the first record is no SOA                 none0, none1     no record in the first, second message
 #   id1       another ID in the second message           bad1      a second message that cannot be read  quest1  another question in the second message
@@ -127,6 +128,7 @@ sub serve {
             $how =~ /^junk1/ ? $msg->(0, ["\xC0\xFF" . substr $y, 4]) : $how =~ /^bad1/ ? $msg->(0, [$y], count => 9) : $how =~ /^quest1/ ? $msg->(0, [$y], question => name('other.test') . pack 'nn', $type, 1) : $msg->(0, [$y], sig => $sig{1});
         $how =~ /^len1/ and do { $put->(substr $two, 0, 1); $end->() };
         $how =~ /^half1/ and do { $put->(substr $two, 0, length($two) >> 1); $end->() };
+        $how =~ /^h(rst|stall)1/ and do { $put->(substr $two, 0, length($two) >> 1); $1 eq 'rst' and $end->(1); sleep 60 };
         $put->($two);
         $how =~ /^eof2/ and do { $put->($msg->(0, [$z])); $end->() };
         $put->($msg->(0, [$z, $s], sig => $sig{2}));

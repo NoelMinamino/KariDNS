@@ -35,24 +35,27 @@ kari_wait_log "$W/http" '^port ' 10 || { cat "$W/http"; echo "FAIL: mock_xfr_cut
 PH=$(sed -n 's/^port //p' "$W/http")
 O="+nocookie +tries=1 +noall +answer +time=10"
 # time_of ZONE: a short limit only where the server is silent: a host that is busy is late, too
-time_of() { case $1 in stall*) echo +time=1 ;; *) echo +time=10 ;; esac; }
+time_of() { case $1 in stall*|hstall*) echo +time=1 ;; *) echo +time=10 ;; esac; }
 
-# ---------------------------------------------------------------- 1. ZONE|TYPE|STATUS|the last line
-while IFS='|' read -r z t want last; do
+# ---------------------------------------------------------------- 1. ZONE|TYPE|STATUS|the last line|why it was cut, in dig's words
+while IFS='|' read -r z t want last why; do
     # shellcheck disable=SC2086
     "$DAG" -r @127.0.0.1 -p "$P" +nohexdump $O "$(time_of "$z")" "$z.zone.test" "$t" > "$W/out" 2> "$W/err" < /dev/null; rc=$?
     l=$(grep -v '^$\|^;; ===\|^SERVER \|^---\|(msg ' "$W/out" | tail -1)
     [ "$rc" -eq "$want" ] && case "$l" in *"$last") true ;; *) false ;; esac || fail "$z $t: status $rc, $want expected; the end: '$l', '$last' expected"
+    [ -z "$why" ] || grep -q "^;; communications error to 127\.0\.0\.1#$P: $why\$" "$W/out" || fail "$z $t: '$why' expected: $(grep 'communications' "$W/out")"
 done <<'EOT'
 ok|AXFR|0|3 1 2 3 4
 one|AXFR|0|3 1 2 3 4
-eof0|AXFR|9|;; no servers could be reached
-eof1|AXFR|9|;; no servers could be reached
-eof2|AXFR|9|;; no servers could be reached
-rst1|AXFR|9|;; no servers could be reached
-len1|AXFR|9|;; no servers could be reached
-half1|AXFR|9|;; no servers could be reached
-stall1|AXFR|9|;; no servers could be reached
+eof0|AXFR|9|;; no servers could be reached|end of file
+eof1|AXFR|9|;; no servers could be reached|end of file
+eof2|AXFR|9|;; no servers could be reached|end of file
+rst1|AXFR|9|;; no servers could be reached|connection reset
+hrst1|AXFR|9|;; no servers could be reached|connection reset
+len1|AXFR|9|;; no servers could be reached|end of file
+half1|AXFR|9|;; no servers could be reached|end of file
+stall1|AXFR|9|;; no servers could be reached|timed out
+hstall1|AXFR|9|;; no servers could be reached|timed out
 ref0|AXFR|0|; Transfer failed.
 ref1|AXFR|0|; Transfer failed.
 none1|AXFR|0|; Transfer failed.
@@ -105,14 +108,14 @@ same() {
 }
 if "$DIG" -v 2>&1 | grep -q 'DiG 9\.20\.'; then
     B=$FAILED
-    Z="ok one eof0 eof1 eof2 rst1 len1 half1 ref0 ref1 sfd1 nosoa none0 none1 id1 bad1 junk1 short1 opcode1 quest1 incr,IXFR=1 incrcut,IXFR=1 uptodate,IXFR=3 eof1,IXFR=1 eof0,IXFR=1 one,IXFR=1"
+    Z="ok one eof0 eof1 eof2 rst1 len1 half1 hrst1 ref0 ref1 sfd1 nosoa none0 none1 id1 bad1 junk1 short1 opcode1 quest1 incr,IXFR=1 incrcut,IXFR=1 uptodate,IXFR=3 eof1,IXFR=1 eof0,IXFR=1 one,IXFR=1"
     X="+nocookie +tries=1"
     # shellcheck disable=SC2086
     {
-    same -p "$P" $X -- $Z stall0 stall1
+    same -p "$P" $X -- $Z stall0 stall1 hstall1
     same -p "$P" $X +tcp -- eof0,A rst0,A half0,A stall0,A ok,A
-    same -p "$P" $X +short -- $Z
-    same -p "$P" $X +yaml -- $Z
+    same -p "$P" $X +short -- $Z hstall1
+    same -p "$P" $X +yaml -- $Z stall1
     same -p "$P" $X +onesoa -- ok one eof2 eof1 behind incr,IXFR=1 one,IXFR=1
     same -p "$P" $X +onesoa +short -- ok one behind incr,IXFR=1
     same -p "$P" $X +onesoa +yaml -- ok one incr,IXFR=1
@@ -126,7 +129,7 @@ if "$DIG" -v 2>&1 | grep -q 'DiG 9\.20\.'; then
     same -p "$P" +nocookie +tries=2 -- ok eof0 eof1 rst1 ref1 nosoa incrcut,IXFR=1
     same -p "$P" +nocookie +tries=2 +tcp -- eof0,A stall0,A
     same -p "$P" $X -y hmac-sha256:k.test:c2VjcmV0c2VjcmV0c2VjcmV0 -- ok nosig0 nosig1 badsig1 badsig2 eof1 eof2 ref0 ref1
-    [ -z "$PT" ] || same -p "$PT" $X +tls -- eof0,A stall0,A ok eof0 eof1 eof2 rst1 len1 half1 stall1 ref1 none1 incrcut,IXFR=1
+    [ -z "$PT" ] || same -p "$PT" $X +tls -- eof0,A stall0,A ok eof0 eof1 eof2 rst1 len1 half1 hrst1 stall1 hstall1 ref1 none1 incrcut,IXFR=1
     }
     for AFTER in +all +comments +question "+comments +noall" "+noall +comments" "+all +nocomments"; do
         same -p "$P" $X -- ok ref0 eof1 incr,IXFR=1
@@ -184,17 +187,30 @@ said short1 'too short or has another question: the zone transfer has ended'
 said quest1 'too short or has another question: the zone transfer has ended'
 said badsig2 "^;; Couldn't verify signature: tsig verify failure" -y "$K"
 said nosig2 'MUST contain TSIG but none was found' -y "$K"
-# replay TRANSPORT PORT ZONE RECEIVED
+# replay TRANSPORT PORT ZONE RECEIVED [why the warning says the transfer ended]
 replay() {
     echo "$3.zone.test AXFR" > "$W/one"
     "$DAG" --replay "$W/one" --server1 "127.0.0.1:$2" --transport "$1" --timeout-ms 2000 > "$W/out" 2> "$W/err" < /dev/null
     grep -q "Received: *$4" "$W/out" || fail "--replay $1 $3: $(cat "$W/out" "$W/err")"
-    [ "$4" -eq 1 ] || grep -q 'ended before its last SOA' "$W/err" || fail "--replay $1 $3: not said: $(cat "$W/err")"
+    [ "$4" -eq 1 ] || grep -q "ended before its last SOA (${5:-})" "$W/err" || fail "--replay $1 $3: '${5:-}' not said: $(cat "$W/err")"
 }
-for z in "ok 1" "one 1" "ref0 1" "eof1 0" "eof2 0" "half1 0"; do
-    replay tcp "$P" ${z% *} ${z#* }
-    [ -z "$PT" ] || replay tls "$PT" ${z% *} ${z#* }
-done
+T='timed out: nothing for 2000 ms, --timeout-ms'
+while IFS='|' read -r z n why; do
+    replay tcp "$P" "$z" "$n" "$why"
+    [ -z "$PT" ] || replay tls "$PT" "$z" "$n" "$why"
+done <<EOT
+ok|1
+one|1
+ref0|1
+eof1|0|end of file
+eof2|0|end of file
+half1|0|end of file
+rst1|0|connection reset
+hrst1|0|connection reset
+none1|0|a message without records
+stall1|0|$T
+hstall1|0|$T
+EOT
 # a transfer that never ends: 60 times --timeout-ms for all of it.  --timeout-ms holds for each read as well: a mock that a busy host holds up for that long ends the transfer
 # "before its last SOA", which is not what is tested here.  Then it is asked again, 3 times in all
 for z in endless drip; do
@@ -202,8 +218,8 @@ for z in endless drip; do
     for try in 1 2 3; do
         t0=$(date +%s)
         timeout 60 "$DAG" --replay "$W/one" --server1 "127.0.0.1:$P" --transport tcp --timeout-ms 100 > "$W/out" 2> "$W/err" < /dev/null; rc=$?; t1=$(date +%s)
-        grep -q 'ended before its last SOA' "$W/err" || break
-        echo "NOTE: --replay $z, try $try: a read waited 100 ms or the connection ended, after $((t1 - t0)) s"
+        grep -q 'ended before its last SOA (timed out' "$W/err" || break
+        echo "NOTE: --replay $z, try $try: a read waited 100 ms, after $((t1 - t0)) s"
     done
     [ "$rc" -ne 124 ] && [ $((t1 - t0)) -ge 5 ] && grep -q "Received: *0" "$W/out" && grep -q 'was given up: no last SOA within 6000 ms' "$W/err" || fail "--replay $z: status $rc after $((t1 - t0)) s: $(cat "$W/out" "$W/err")"
 done
