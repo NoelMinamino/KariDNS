@@ -144,6 +144,12 @@ evicted a.test. "a.test is out of memory again"
 [ "$(q www.a.test +tcp)" = "192.0.2.80" ] && pass "the TCP query is answered with the data of the database" || fail "TCP: '$(q www.a.test +tcp)'"
 resident_again a.test. "... and the zone is in memory again"
 
+# a version that has just been replaced is freed a tick of the control thread later (up to a second); it is no reader, and the zone can leave memory (the first fill brings a zone twice now and then)
+sqlite3 "$T/db/z.db" "INSERT INTO records (domain_id, name, type, content, ttl) SELECT id, 'more.a.test', 'A', '192.0.2.81', 300 FROM domains WHERE name = 'a.test'; UPDATE records SET content = 'ns1.a.test host.a.test 2 3600 600 86400 300' WHERE name = 'a.test' AND type = 'SOA'"
+r=$($KCTL reload a.test 2>&1 | head -1); o=$(evict a.test. | head -1)
+case $r/$o in OK*/OK*) pass "right behind a new version the zone can be taken out of memory" ;; *) fail "right behind a new version: reload '$r', evict '$o'" ;; esac
+[ "$(q more.a.test)" = "192.0.2.81" ] && pass "... and is answered in its new version" || fail "more.a.test: '$(q more.a.test)'"
+
 echo "== DNS over TLS: a query for an evicted zone"
 if [ -n "$TLSO" ]; then
     # tq ID NAME: a query for NAME A with its length, as octets; answered FILE: the ids of the answers in the order in which they came
