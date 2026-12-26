@@ -1025,8 +1025,8 @@ static int vslot_get(struct lio *io, const char *name) {
 
 /* D1a: the zones the fetch thread served.  The fetch thread has no inventory (the main thread owns it), so it queues what it sent and the main thread
  * applies the queue to the inventory before it reads it (fev_drain()): a zone that came into the Backend's memory by a fetch is resident there, and a
- * later change of it is sent whole instead of as a summary.  A queue that is full drops the event; the Backend then answers SEND_BODY to the summary
- * (dns_db_ingest.c), so a lost event costs one more round, not a stale zone. */
+ * later change of it is sent whole instead of as a summary.  A queue that is full (or no memory) drops the event: the zones that changed
+ * since that read began are then sent whole (g_fev_lost), as any of them may be the one that was read before its change. */
 #define FEV_MAX 65536
 typedef struct fev {
     struct fev *next;
@@ -1041,16 +1041,23 @@ static pthread_mutex_t g_fev_lock = PTHREAD_MUTEX_INITIALIZER;
 static fev_t *g_fev_head, *g_fev_tail;
 static _Atomic size_t g_fev_n;
 static _Atomic uint64_t g_fev_dropped;
+static _Atomic uint64_t g_fev_lost = UINT64_MAX;         /* the smallest change_seq of the events that were dropped and that fev_drain() has not looked at (UINT64_MAX: none) */
 static _Atomic uint64_t g_change_seq;                    /* zones the main thread sent because the change log names them */
+
+static void fev_lose(uint64_t change_seq) {
+    atomic_fetch_add_explicit(&g_fev_dropped, 1, memory_order_relaxed);
+    uint64_t o = atomic_load(&g_fev_lost);
+    while (change_seq < o && !atomic_compare_exchange_weak(&g_fev_lost, &o, change_seq)) {}
+}
 
 static void fev_push(const char *view, const char *canon, int64_t source_id, uint32_t serial, const uint8_t digest[KDB_DIGEST_LEN], uint64_t change_seq) {
     if (!view || atomic_load_explicit(&g_fev_n, memory_order_relaxed) >= FEV_MAX) {
-        atomic_fetch_add_explicit(&g_fev_dropped, 1, memory_order_relaxed);
+        fev_lose(change_seq);
         return;
     }
     fev_t *f = malloc(sizeof(*f));
     if (!f) {
-        atomic_fetch_add_explicit(&g_fev_dropped, 1, memory_order_relaxed);
+        fev_lose(change_seq);
         return;
     }
     f->next = NULL;
@@ -1072,8 +1079,17 @@ static void fev_push(const char *view, const char *canon, int64_t source_id, uin
  * request, and the bodies of the two streams are installed in the order in which it reads them.  So when a zone was served in another version than the inventory has, or was read before a change that
  * has been sent since (the serial may be the same), the entry is marked (dirty): the next diff sends the zone whole, whatever its digest is.  Taking the version for the one that is served made the
  * digest gate hold back the last change for ever (tests/run_db_fetch_order_test.sh).  A zone whose version is on its way is judged when the answer comes (KDB_T_ZONE_RESULT).
- * kick: a diff follows for such a zone.  (A diff does not kick itself: it compares anyway.) */
-static void fev_drain(struct lio *io, bool kick) {
+ * A diff of every zone follows (again), for nothing else may ever look at the zone.  Not for a zone of the view `comparing` (-1: none): the diff that calls this is about to compare all of
+ * them.  A load of one zone compares no other, and one of several views is over with the views before. */
+static void fev_drain(struct lio *io, int comparing) {
+    const uint64_t lost = atomic_load(&g_fev_lost) == UINT64_MAX ? UINT64_MAX : atomic_exchange(&g_fev_lost, UINT64_MAX);
+    for (size_t b = 0; lost != UINT64_MAX && b < io->inv.nb; b++)
+        for (inv_ent_t *e = io->inv.tab[b]; e; e = e->next)
+            if (e->changed_at > lost) {
+                e->dirty = true;
+                e->fetched = true;
+                if (!e->has_pend && (int)e->vslot != comparing) io->again = true;
+            }
     if (atomic_load_explicit(&g_fev_n, memory_order_acquire) == 0) return;
     pthread_mutex_lock(&g_fev_lock);
     fev_t *f = g_fev_head;
@@ -1089,7 +1105,7 @@ static void fev_drain(struct lio *io, bool kick) {
                                (ie->source_id != f->source_id || ie->serial != f->serial || (ie->resident && memcmp(ie->digest, f->digest, KDB_DIGEST_LEN) != 0));      /* (an entry without data has no digest) */
             if (other || ie->changed_at > f->change_seq) {
                 ie->dirty = true;
-                if (kick && !ie->has_pend) io->again = true;
+                if (!ie->has_pend && slot != comparing) io->again = true;
             }
             ie->known = true;
             ie->resident = true;
@@ -4197,7 +4213,7 @@ static int plan_diff(ctx_t *x, const db_schema_info_t *si, const char *only_zone
         }
     }
     uint32_t gen = ++io->gen;
-    fev_drain(io, false);
+    fev_drain(io, only_zone ? -1 : (int)x->vslot);
     int64_t *aff = NULL;                     /* 0.8 A10: the catalog producers that the changed domains touch */
     size_t naff = 0;
     if (!compare_all && (x->nchg > 0 || pc_any())) {
@@ -7619,7 +7635,7 @@ static void io_dispatch(struct lio *io, const kdb_frame_t *fr) {
         }
         io->n_results++;
         int zslot = io->idx_slot ? io->idx_slot[m.u.zone_result.view] : -1;
-        fev_drain(io, true);                         /* (the zones the fetch thread served before this result) */
+        fev_drain(io, -1);                         /* (the zones the fetch thread served before this result) */
         inv_ent_t *ie = zslot >= 0 ? inv_find(&io->inv, (uint16_t)zslot, m.u.zone_result.name) : NULL;
         if (ie && ie->has_pend && ie->fetched && m.u.zone_result.status != KDB_ST_REJECTED && m.u.zone_result.status != KDB_ST_DELETED) {
             /* a fetch of the zone was served while this load went on: the Backend has that version, or this one, in an order nobody knows (whatever the answer says).
@@ -9699,7 +9715,7 @@ static int run_stream(int fd) {
         }
         uint64_t load_req = 0;
         bool lforce = false;
-        fev_drain(io, true);                   /* the zones the fetch thread served since the last turn (at most a second ago: the poll below times out) */
+        fev_drain(io, -1);                   /* the zones the fetch thread served since the last turn (at most a second ago: the poll below times out) */
         sigw_stuck_check(io);                  /* 0.7 signer-wait: a signer that keeps zones waiting is said */
         if (io->again) {                       /* D1a: zones the Backend wants whole (SEND_BODY) */
             io->again = false;

@@ -8,6 +8,7 @@
 #   B  a load that read version 2 sends it after a query has brought version 3
 #   C  records change without a new serial while the zone is being read (its data is thought to be in memory: the load sends the zone)
 #   D  the same with a zone that was not in memory when the loader started (the load sends its summary)
+#   E  as C, and the old records come while the loader is at a load of another zone alone (`karictl reload ZONE`), which looks at no other zone
 # Nothing changes after that and nobody reloads: the server has to have what the database has within seconds, and keep it.
 # DB_BACKEND=postgresql (run_db_fetch_order_pg_test.sh): the same with PostgreSQL.
 # Needs the builds with the test switches: ./karidns or ./karidns-evict, ./karidns-dbloader or ./karidns-dbloader-evict (`make evict karidns-dbloader-evict`; the build of `make coverage` has them).
@@ -132,6 +133,17 @@ loaded "$n"
 stop_at hold; q d > /dev/null; stands hold
 n=$(results); edit d 7; loaded "$n"; go_on hold
 last d 7 "D: records changed without a new serial while the zone was read (a zone that was not)"
+
+# E (the second request waits behind the first, so that the loader goes from one load to the next without looking up)
+evict c; stop_at hold; q c > /dev/null; stands hold
+n=$(results); edit c 8; loaded "$n"
+n=$(results); stop_at plan
+$KCTL reload b.test > "$T/reload.1" 2>&1 & R1=$!
+stands plan
+$KCTL reload b.test > "$T/reload.2" 2>&1 & R2=$!
+sleep 1; go_on hold; idle; sleep 0.5; go_on plan
+wait $R1 $R2; loaded "$((n + 1))"
+last c 8 "E: the old records came during a load of another zone alone"
 
 grep -qE "ERROR: AddressSanitizer|runtime error:" "$T/k.log" && fail "a sanitizer report"
 echo "run_db_fetch_order_test: $PASS passed, $FAILS failed"
