@@ -110,6 +110,19 @@ Differences from 0.7.2.
 - `dag +trace` at an `@server` without recursion finds the addresses of the name servers with `getaddrinfo()`, as `dig` (0.7.x: a query of its own with the options of the command line, so with `+tls` the resolver had to speak TLS on port 53).
 - `dag` says when a zone transfer (AXFR, IXFR) is cut before its last SOA (`communications error to ...: end of file`, `no servers could be reached`) and ends with status 9, as `dig` 9.20; `--replay` counts it as failed (0.7.x: status 0, as if the zone were whole). With `+yaml` a transfer that ends at an unreadable message, and a TSIG that does not verify, are said on standard error.
   A transfer of more than 100,000 messages is no longer ended there; `+noall` and `+noanswer` hide its records, `+onesoa` leaves the SOAs of an IXFR, `+comments` and `+question` show header and question of its messages, and `+short +noall` prints nothing, as `dig`.
+- `dag` waits as `dig` 9.20: `+time` for each message as a whole over TCP, TLS and HTTPS (0.7.x: started again with every part that came), 10 s without it there (0.7.x: 5 s), 30 s for a TLS handshake.
+- `dag +keepopen`: a kept connection that says nothing in time is not opened again (0.7.x: `end of file` and a second wait), as `dig`.
+- `dag` refuses a value that is no number or too large (`+time=x`, `+tries=-1`, `-p 65536`, `+ednsopt=65536`, ...) as `dig`: exit status 10, or 1, and no query (0.7.x: the option was passed over). `+ednsopt=NSID` is option 3 (0.7.x: 0).
+- With several queries (a command line, `-f`) `dag` exits as `dig`: with 9 only when the last one got no server or a cut answer (0.7.x: when any did).
+- As `dig`: `-p`, `-4`, `-6`, `-b`, `-y`, `-k`, `+search`, `+ndots`, `+domain` hold for every query (also of later `-f` lines); a type or class before the first name too, after a name it is that one's; no name means `. NS`; `-f` keeps the command line's queries (0.7.x: each per query).
+- **`dag` sends nothing where `dig` sends nothing:** `-y` without a secret (0.7.x: unsigned), `-b` that is no address, an unknown option after a name (0.7.x: the other names were asked).
+  As `dig`: several `@` are one list, asked in turn (0.7.x: the last one only); `-6` passes over IPv4 servers; an unknown `-t` is ignored; `-c any` / `none`; `-x` of any string.
+  As `dig`: `-b` turns the other family off, like `-4`/`-6` (0.7.x: an error per server); `IXFR` without a serial is no type, `A` is asked (0.7.x: serial 0);
+  with `+search`, a name with `ndots` dots or more is asked only as given (0.7.x: then with the search domains).
+  As `dig`: `-4` also passes over an IPv6 server given before it (0.7.x: asked over IPv6); `ANY` / `IXFR=N` keep TCP under another type or without a name; any number of queries on a line (0.7.x: 64).
+- **After `-c` or `-t` a word is a name, as in `dig`:** `dag -c CH version.bind TXT` asks `version.bind` and then `TXT`; write `version.bind TXT -c CH` (0.7.x: `TXT` was the type).
+- `~/.digrc`, as `dig`: a name in it is passed over (0.7.x: asked), and its `-t` sets the default type, so `-x` still asks `PTR`.
+- `dag` asks a name again at most 64 times and then says `too many lookups`, as `dig`, so a huge `+tries` ends.
 - `dag @name` asks the next address of the name when the first does not answer, with `+nofail` also after a SERVFAIL, as `dig` (0.7.x: only the first).
 - `dag +short` with one server prints data only: no comparison summary, and after a truncated UDP answer the TCP answer alone, as `dig` (0.7.x: both; a list `@a,b` has the summary as before). `BADCOOKIE` / `BADVERS` remarks are hidden by `+short`, `+yaml`, `+nocomments` and `+noall`, as `dig`; `+yaml` has no headline for each server of a list.
 - `dag @name` looks the name up once, as `dig`: with a system resolver that does not answer it gives up after 15 seconds on FreeBSD (0.7.x: 60).

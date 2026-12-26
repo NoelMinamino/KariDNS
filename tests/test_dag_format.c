@@ -1290,7 +1290,8 @@ static void test_dag_plus_option_spelling(void) {
         { { "+tls-ca", "+notcp", "example.test", "AXFR" }, true, false, false, true, 853 }, { { "+notcp", "+tls", "example.test", "AXFR" }, true, false, false, false, 853 },
         { { "+https", "+notcp", "example.test", "TYPE252" }, false, true, false, false, 443 }, { { "+tls-ca", "+notcp", "example.test", "IXFR=1" }, false, false, false, true, 53 },
         { { "+notcp", "example.test", "AXFR" }, false, false, false, false, 53 }, { { "+tls-ca", "+notcp", "example.test", "ANY" }, false, false, false, true, 53 },
-        { { "+tls", "+notls-ca", "example.test", "ANY" }, true, false, false, false, 853 }, { { "+notls", "example.test", "ANY" }, false, false, false, false, 53 } };
+        { { "+tls", "+notls-ca", "example.test", "ANY" }, true, false, false, false, 853 }, { { "+notls", "example.test", "ANY" }, false, false, true, false, 53 },   /* (ANY asks for TCP where it is read) */
+        { { "ANY", "example.test", "MX" }, false, false, true, false, 53 }, { { "+notcp", "example.test", "IXFR=1" }, false, false, false, false, 53 } };
     for (size_t i = 0; i < sizeof(tr) / sizeof(tr[0]); i++) {
         char *a[5] = { "dag" };
         int na = 1;

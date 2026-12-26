@@ -43,6 +43,7 @@
 #endif
 
 #include <openssl/ssl.h>
+#include <openssl/err.h>
 
 #include "dag_replay.h"
 #include "dag_plus_opts.h"
@@ -1016,12 +1017,39 @@ static int64_t replay_now_ms(void) {
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-/* len octets of a stream before the time `end`: 0, or -1 (the stream has ended, or a read took too long), -2 (it is later than `end`) */
-static int replay_read_until(int fd, SSL *ssl, uint8_t *buf, size_t len, int64_t end) {
+/* Why a read of a stream brought nothing (r: what it returned), in the words of a live transfer (dag_transport.c, which --replay is not linked with) */
+static const char *replay_read_failure(SSL *ssl, int r) {
+#ifdef _WIN32
+    const int e = WSAGetLastError();
+    const bool timed_out = e == WSAETIMEDOUT || e == WSAEWOULDBLOCK, reset = e == WSAECONNRESET || e == WSAECONNABORTED;
+#else
+    const int e = errno;
+    const bool timed_out = e == EAGAIN || e == EWOULDBLOCK, reset = e == ECONNRESET;
+#endif
+    if (ssl) {
+        const int why = SSL_get_error(ssl, r);
+        ERR_clear_error();
+        if (why == SSL_ERROR_ZERO_RETURN || why == SSL_ERROR_SSL || (why == SSL_ERROR_SYSCALL && e == 0)) return "end of file";
+        if (why == SSL_ERROR_WANT_READ || why == SSL_ERROR_WANT_WRITE) return "timed out";
+    } else if (r == 0) {
+        return "end of file";
+    }
+    return timed_out ? "timed out" : reset ? "connection reset" : "read error";
+}
+
+/* len octets of a stream before the time `end`: 0, or -1 (a read brought nothing: *why), -2 (it is later than `end`) */
+static int replay_read_until(int fd, SSL *ssl, uint8_t *buf, size_t len, int64_t end, const char **why) {
     for (size_t off = 0; off < len; ) {
         if (replay_now_ms() >= end) return -2;
+#ifdef _WIN32
+        WSASetLastError(0);
+#endif
+        errno = 0;
         const ssize_t r = ssl ? SSL_read(ssl, buf + off, (int)(len - off)) : recv(fd, (void *)(buf + off), len - off, 0);
-        if (r <= 0) return -1;
+        if (r <= 0) {
+            *why = replay_read_failure(ssl, (int)r);
+            return -1;
+        }
         off += (size_t)r;
     }
     return 0;
@@ -1044,23 +1072,28 @@ static bool replay_rest_of_transfer(int fd, SSL *ssl, const uint8_t *pkt, size_t
     const int64_t end = replay_now_ms() + (int64_t)timeout_ms * REPLAY_XFR_TIMEOUTS;
     uint64_t octets = 0;
     int rc = 0;
+    const char *why = NULL;
     while (m && fd >= 0 && !st.axfr_complete) {
         uint8_t lb[2];
         const unsigned before = st.rr_count;
-        if ((rc = replay_read_until(fd, ssl, lb, 2, end)) != 0) break;
+        if ((rc = replay_read_until(fd, ssl, lb, 2, end, &why)) != 0) break;
         const size_t len = ((size_t)lb[0] << 8) | lb[1];
         if ((octets += len) > REPLAY_XFR_OCTETS) { rc = -2; break; }
-        if ((rc = replay_read_until(fd, ssl, m, len, end)) != 0) break;
+        if ((rc = replay_read_until(fd, ssl, m, len, end, &why)) != 0) break;
         axfr_scan_message(&st, m, len);
         if (st.rr_count == before) break;   /* (no record: dig takes that for a transfer that failed) */
     }
+    if (!why) why = !m ? "out of memory" : fd < 0 ? "one message over HTTPS, not the whole zone" : "a message without records";
     free(m);
     static atomic_flag told = ATOMIC_FLAG_INIT, told_long = ATOMIC_FLAG_INIT;
     if (rc == -2 && replay_once(&told_long))
         fprintf(stderr, "[WARNING] a zone transfer from %s:%d was given up: no last SOA within %lld ms (%d times --timeout-ms) or %d MiB: such transfers count as failed (said once)\n", server, port,
                 (long long)timeout_ms * REPLAY_XFR_TIMEOUTS, REPLAY_XFR_TIMEOUTS, (int)(REPLAY_XFR_OCTETS >> 20));
-    else if (rc != -2 && !st.axfr_complete && replay_once(&told))
-        fprintf(stderr, "[WARNING] a zone transfer from %s:%d ended before its last SOA: such transfers count as failed (said once)\n", server, port);
+    else if (rc != -2 && !st.axfr_complete && replay_once(&told)) {
+        char waited[64] = "";
+        if (strcmp(why, "timed out") == 0) snprintf(waited, sizeof(waited), ": nothing for %d ms, --timeout-ms", timeout_ms);
+        fprintf(stderr, "[WARNING] a zone transfer from %s:%d ended before its last SOA (%s%s): such transfers count as failed (said once)\n", server, port, why, waited);
+    }
     return st.axfr_complete;
 }
 
