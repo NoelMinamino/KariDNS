@@ -195,10 +195,16 @@ for z in "ok 1" "one 1" "ref0 1" "eof1 0" "eof2 0" "half1 0"; do
     replay tcp "$P" ${z% *} ${z#* }
     [ -z "$PT" ] || replay tls "$PT" ${z% *} ${z#* }
 done
-# a transfer that never ends: 60 times --timeout-ms for all of it
+# a transfer that never ends: 60 times --timeout-ms for all of it.  --timeout-ms holds for each read as well: a mock that a busy host holds up for that long ends the transfer
+# "before its last SOA", which is not what is tested here.  Then it is asked again, 3 times in all
 for z in endless drip; do
-    echo "$z.zone.test AXFR" > "$W/one"; t0=$(date +%s)
-    timeout 60 "$DAG" --replay "$W/one" --server1 "127.0.0.1:$P" --transport tcp --timeout-ms 100 > "$W/out" 2> "$W/err" < /dev/null; rc=$?; t1=$(date +%s)
+    echo "$z.zone.test AXFR" > "$W/one"
+    for try in 1 2 3; do
+        t0=$(date +%s)
+        timeout 60 "$DAG" --replay "$W/one" --server1 "127.0.0.1:$P" --transport tcp --timeout-ms 100 > "$W/out" 2> "$W/err" < /dev/null; rc=$?; t1=$(date +%s)
+        grep -q 'ended before its last SOA' "$W/err" || break
+        echo "NOTE: --replay $z, try $try: a read waited 100 ms or the connection ended, after $((t1 - t0)) s"
+    done
     [ "$rc" -ne 124 ] && [ $((t1 - t0)) -ge 5 ] && grep -q "Received: *0" "$W/out" && grep -q 'was given up: no last SOA within 6000 ms' "$W/err" || fail "--replay $z: status $rc after $((t1 - t0)) s: $(cat "$W/out" "$W/err")"
 done
 [ "$FAILED" -eq "$B" ] && echo "ok: several queries, dag -f and --replay"

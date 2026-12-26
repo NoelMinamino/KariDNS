@@ -17,7 +17,7 @@
 #   uptodate  one SOA                                    junk1     a second message that dig calls a bad packet
 #   sf0       SERVFAIL for every query
 #   behind    two records behind the last SOA                                  many      100,050 messages of one record
-#   endless   records without an end                   drip      one octet every 50 ms, without an end
+#   endless   records without an end                   drip      one octet every 10 ms (TCP_NODELAY), without an end
 #   short1    a second message of 5 octets               opcode1   a NOTIFY between the first and the second message
 # Any other query gets the SOA, but with eof0, rst0, half0 and stall0.
 use strict;
@@ -101,7 +101,12 @@ sub serve {
         if ($how =~ /^(many|endless|drip)/) {
             $put->($msg->(0, [$s, $x]));
             my $block = $msg->(0, [$y]) x 50;
-            if ($how =~ /^drip/) { $SIG{PIPE} = 'DEFAULT'; while (1) { $put->($_), select undef, undef, undef, 0.05 for split //, $block } }
+            if ($how =~ /^drip/) {
+                # TCP_NODELAY: with Nagle an octet waits for the ACK of the one before; on a busy arm64 host octets written 50 ms apart came up to 200 ms apart, past a client's limit per read
+                setsockopt $c, Socket::IPPROTO_TCP(), Socket::TCP_NODELAY(), 1 or die "TCP_NODELAY: $!\n";
+                $SIG{PIPE} = 'DEFAULT';
+                while (1) { $put->($_), select undef, undef, undef, 0.01 for split //, $block }
+            }
             if ($how =~ /^endless/) { $SIG{PIPE} = 'DEFAULT'; $put->($block) while 1 }
             $put->($block) for 1 .. 2001;
             $put->($msg->(0, [$s])); next;
