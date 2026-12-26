@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-26" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-27" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -6723,6 +6723,14 @@ zones in memory are over the limit. A zone that is in memory is replaced there
 and in the store. With \fBstore none\fR the loader sends the serial, the
 settings and the name servers of such a zone; its old data is not served any
 more, and the next query reads it.
+.PP
+\fBA slow disk (0.8).\fR The records of a batch of changes are made durable at
+its end, with up to three \fBfsync()\fR calls. The zones do not wait for that: a
+changed or a new zone is served, and its NOTIFY sent, as soon as its data has
+come from the database. What waits is the word that the change is taken: the
+loader reads the next changes, and \fBkarictl reload <zone>\fR answers, when the
+records are on the disk. So on a disk that takes seconds for an \fBfsync()\fR, a
+change that comes right after another one is served some seconds later.
 .PP
 \fBThe state of the start (0.8).\fR The server has one state for the load of the
 database: \fBstarting\fR from the start of the Backend until the loader's first

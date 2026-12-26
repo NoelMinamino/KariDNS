@@ -15988,6 +15988,87 @@ static void kstop_body(kc_req_t *r, const char *zone, int64_t sid, uint64_t id) 
     zone_image_free(img);
     CHECK(!g_ke.err);
 }
+/* ---- the end of a batch while the disk is slow: the commit is held where its fsync()s are over (whoever makes it, no lock of the writers held) ---- */
+static _Atomic int g_cwait, g_cwait_in;
+static void cwait_hook(int step) {
+    if (step < 2 || !atomic_load(&g_cwait)) return;
+    atomic_fetch_add(&g_cwait_in, 1);
+    for (int i = 0; i < 6000 && atomic_load(&g_cwait); i++) usleep(10000);
+}
+/* the database says that a new zone is there; the answer to the batch is not waited for */
+static void cwait_batch(const char *zone, int64_t sid) {
+    pc_t c;
+    memset(&c, 0, sizeof(c));
+    c.sid = sid;
+    c.op = KDB_CH_UPSERT;
+    c.has_name = true;
+    snprintf(c.name, sizeof(c.name), "%s", zone);
+    c.kind = KDB_ZK_PRIMARY;
+    c.stamped = true;
+    c.gen = 1;
+    c.time = 10;
+    if (g_nkz < (int)(sizeof(g_kz) / sizeof(g_kz[0]))) {                 /* (a later pass lists it) */
+        memset(&g_kz[g_nkz], 0, sizeof(g_kz[0]));
+        g_kz[g_nkz].sid = sid;
+        snprintf(g_kz[g_nkz].name, sizeof(g_kz[0].name), "%s", zone);
+        g_kz[g_nkz].kind = c.kind;
+        g_kz[g_nkz].stamped = true;
+        g_kz[g_nkz].gen = c.gen;
+        g_kz[g_nkz++].time = c.time;
+    }
+    p_batch_begin(g_ka[0], &g_ke, g_kbid, KDB_BATCH_AUTO, 0);
+    p_changes(g_ka[0], &g_ke, g_kbid, ++g_kcur, true, &c, 1);
+    p_batch_end(g_ka[0], &g_ke, g_kbid++, 1, 0);
+}
+static void cwait_cases(void) {
+    kdb_msg_t m;
+    store_zone_t z;
+    int a = 0;
+    printf("  -- a slow disk at the end of a batch: the ingest thread goes on, the loader is told when the records are durable\n");
+    atomic_store(&g_cwait_in, 0);
+    atomic_store(&g_cwait, 1);
+    atomic_store(&store_test_commit_hook, cwait_hook);
+    const int64_t s1 = ++g_ksid, s2 = ++g_ksid;
+    const uint64_t b1 = g_kbid;
+    cwait_batch("cw1.test.", s1);
+    for (int i = 0; i < 2000 && atomic_load(&g_cwait_in) == 0; i++) usleep(5000);
+    CHECK_MSG(atomic_load(&g_cwait_in) > 0, "no commit was made for the end of the batch");
+    /* the body of the new zone is asked for, comes and is served meanwhile */
+    kc_req_t *const r = kc_want("cw1.test.", 5000);
+    CHECK_MSG(r != NULL, "the commit of the batch is not over: the body of the new zone was not asked for in 5 s");
+    kc_send_pri(r, s1, 1);
+    const bool ok = kc_until("cw1.test.", 81, 5000, &a);
+    CHECK_MSG(ok, "the commit of the batch is not over: the new zone answers %s (want 192.0.2.81), %s", kc_str(a), kc_recstr("cw1.test."));
+    /* nothing is acknowledged, and what the loader sends all the same waits: the next batch is not looked at */
+    cwait_batch("cw2.test.", s2);
+    CHECK_MSG(!p_result(&g_kmain, &m, 500), "BATCH_RESULT came before the records of the batch were durable");
+    CHECK_MSG(!kc_rec("cw2.test.", &z), "a batch was taken before the commit of the one before was over");
+    atomic_store(&g_cwait, 0);
+    CHECK_MSG(p_result(&g_kmain, &m, STORE_IO_WAIT_MS) && m.u.batch_result.batch_id == b1 && m.u.batch_result.store_error == 0 && m.u.batch_result.n_applied == 1, "the first batch was not answered");
+    CHECK_MSG(p_result(&g_kmain, &m, STORE_IO_WAIT_MS) && m.u.batch_result.batch_id == b1 + 1 && m.u.batch_result.store_error == 0 && m.u.batch_result.n_applied == 1, "the second batch was not answered");
+    atomic_store(&store_test_commit_hook, NULL);
+    kc_req_t *const r2 = kc_want("cw2.test.", 10000);
+    CHECK(r2 != NULL);
+    kc_send_pri(r2, s2, 1);
+    CHECK_MSG(kc_until("cw2.test.", 81, 10000, &a), "cw2.test. answers %s", kc_str(a));
+    /* a commit that fails: the loader is told (tag 7), the next batch is taken as ever */
+    atomic_store(&g_cwait_in, 0);
+    for (int i = 0; i < 20 && atomic_load(&g_cwait_in) == 0; i++) {      /* (the store's own commit may be the one that fails: again) */
+        char zn[32];
+        snprintf(zn, sizeof(zn), "cwf%02d.test.", i);
+        atomic_store(&store_test_fail_commit, 1);
+        cwait_batch(zn, ++g_ksid);
+        CHECK(p_result(&g_kmain, &m, STORE_IO_WAIT_MS));
+        if (m.u.batch_result.store_error == EIO) atomic_store(&g_cwait_in, 1);
+        atomic_store(&store_test_fail_commit, 0);
+        kc_send_pri(kc_want(zn, 10000), g_ksid, 1);
+    }
+    CHECK_MSG(atomic_load(&g_cwait_in) == 1, "no batch was answered with the error of its commit");
+    kc_pri("cwg.test.", ++g_ksid, 1);
+    CHECK_MSG(g_kserr == 0, "the batch after the one whose commit failed: %d", g_kserr);
+    kc_send_pri(kc_want("cwg.test.", 10000), g_ksid, 1);
+    CHECK_MSG(kc_until("cwg.test.", 81, 10000, &a), "cwg.test. answers %s", kc_str(a));
+}
 static void kstop_cases(void) {
     enum { N = 4 };
     char zn[N][32];
@@ -16101,6 +16182,7 @@ static int run_kind(int phase, const char *dir, const char *mode, const char *on
     else if (phase == 23) kw_cases();
     else if (phase == 24) {
         kwin_cases();
+        cwait_cases();
         kstop_cases();
     }
     else if (phase == 7) kw_leave();
