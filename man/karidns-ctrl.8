@@ -379,6 +379,10 @@ T}
 \fBkaridns\-ctrl\fR on the server (\fBctrl_handshakes\fR, \fBctrl_drop_...\fR,
 as in \fBkarictl remote show\fR).
 .IP \(bu 2
+Of DNS over TLS, \fBstats\fR has only the queries (\fBqueries_dot\fR). The other
+counters of \fBkaridns\-tls\fR (\fBkarictl tlsstats\fR, and \fBtls\fR in
+\fBkarictl stats \-f json\fR) can only be read on the server.
+.IP \(bu 2
 \fBzonestatus\fR of a secondary has \fBexpired\fR. The lines that \fBkarictl
 zonestatus\fR shows are in \fBtext\fR. A secondary that never had its zone has
 \fB"expired":false\fR and serial 0.
