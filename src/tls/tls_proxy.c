@@ -29,7 +29,8 @@
 #define RECORD 16384                       /* one TLS record of plain text */
 #define ROUNDS 8                           /* reads and writes of one connection before the others get their turn */
 #define SOCKET_READS 64                    /* the same for the reads from its socket, two for a record: OpenSSL goes on inside one call as long as records come that give nothing to us (key updates
-                                            * without a limit, a ClientHello in pieces of an octet, up to 32 empty records) */
+                                            * without a limit, a ClientHello in pieces of an octet, up to 32 empty records).  No SSL_CTX_set_read_ahead(): a read would bring 700 key
+                                            * updates, and one client could hold up all others for 0.8 s */
 #define HANDSHAKES 4                       /* steps of handshakes in a turn: one costs up to half a millisecond, and those who are served already wait for it */
 #define OPENINGS 64
 #define ANSWERS 256
@@ -61,6 +62,7 @@ typedef struct client {                    /* by slot, beside its tls_conn_t */
   bool notified;                           /* a close_notify came (not only the end of the TCP connection) */
   bool lost;                               /* the TCP connection was reset */
   bool full;                               /* the socket takes no more: EVFILT_WRITE says when */
+  int64_t unread;                          /* octets that may still be in the socket: so many were there at the last event, and what was read since is taken off.  0: nothing, until an event says so */
   bool more;                               /* the reads of this turn were used up: there may be more in the socket, and no event will say so */
   bool begun;                              /* the handshake: we have answered the ClientHello */
   bool delayed;                            /* ... and it has had to wait for its share of the CPU */
@@ -138,6 +140,7 @@ _Atomic int64_t g_tls_test_clock_ms = -1;  /* it is this late, until the test sa
 _Atomic int g_tls_test_step_us = -1;       /* what each step of a handshake costs in which we send something; -1: the real cost */
 _Atomic int g_tls_test_source = -1;        /* the source of the next clients; -1: that of their address */
 _Atomic unsigned g_tls_test_reads;         /* the most reads from one client's socket in one turn so far */
+_Atomic unsigned g_tls_test_all_reads;     /* all reads from clients' sockets */
 _Atomic unsigned g_tls_test_looked;        /* clients that were looked at because they wait for their handshake */
 #define LOOKED_AT() atomic_fetch_add(&g_tls_test_looked, 1)
 #else
@@ -405,19 +408,28 @@ static void when_writable(tls_proxy_t *p, tls_conn_t *c, client_t *k) {
   if (!watch(p, (uintptr_t)k->fd, EVFILT_WRITE, EV_ADD | EV_ONESHOT, k)) tls_front_fail(&p->f, c, TLS_WHY_LOST);
 }
 
-/* Asked by OpenSSL before each read from a socket: is there one left in this turn?  If not, OpenSSL hears that the socket is empty */
+/* Asked by OpenSSL before each read from a socket, and told what came of it.  Is there one left in this turn, and is there anything to read?  If not, OpenSSL hears that the socket is empty, and no call is
+ * made for that.  OpenSSL itself is asked as often as ever: what lies in its own buffers needs no event and is not overlooked.  The event has said how much there was, and whatever comes later is a new
+ * event (EV_CLEAR).  When the client's FIN is known it has to be read too, behind the last octet, and no event will say so again */
 static long on_socket(BIO *b, int oper, const char *data, size_t len, int argi, long argl, int ret, size_t *done) {
-  (void)data, (void)len, (void)argi, (void)argl, (void)done;
+  (void)data, (void)len, (void)argi, (void)argl;
   client_t *const k = (client_t *)(void *)BIO_get_callback_arg(b);
+  if (oper == (BIO_CB_READ | BIO_CB_RETURN)) {
+    if (ret > 0 && done) k->unread = k->unread > (int64_t)*done ? k->unread - (int64_t)*done : 0;
+    else if (BIO_should_retry(b) && errno != EINTR) k->unread = 0;
+    return ret;
+  }
   if (oper != BIO_CB_READ) return ret;
-  if (k->reads > 0) {
+  const bool any = k->unread > 0 || k->eof;
+  if (any && k->reads > 0) {
 #ifdef KARIDNS_UNIT_TEST
     if (++k->test_reads > atomic_load(&g_tls_test_reads)) atomic_store(&g_tls_test_reads, k->test_reads);
+    atomic_fetch_add(&g_tls_test_all_reads, 1);
 #endif
     k->reads--;
     return ret;
   }
-  k->more = true;
+  if (any) k->more = true;
   BIO_set_retry_read(b);
   return -1;
 }
@@ -610,6 +622,7 @@ static bool open_one(tls_proxy_t *p, const tls_open_msg_t *m, int fd, int64_t no
   SSL_set_app_data(ssl, k);
   SSL_set_info_callback(ssl, on_alert);
   SSL_set_accept_state(ssl);
+  /* (its ClientHello may be here already: the event says so) */
   if (watch(p, (uintptr_t)fd, EVFILT_READ, EV_ADD | EV_CLEAR, k)) shake_later(p, k, now);
   else tls_front_fail(&p->f, c, TLS_WHY_NOT_TAKEN);
   return true;
@@ -833,6 +846,7 @@ static bool events(tls_proxy_t *p, const struct kevent *ev, int n) {
     } else if (ev[i].filter == EVFILT_EMPTY) {
       k->empty = true;
     }
+    if (ev[i].filter == EVFILT_READ) k->unread = ev[i].data;
     if (ev[i].flags & EV_EOF && ev[i].filter == EVFILT_READ) k->eof = true;
     if ((ev[i].flags & EV_EOF) && ev[i].fflags != 0) k->lost = true;
     if (conn_of(p, k)->state == TLS_C_HANDSHAKE) shake_later(p, k, now);
