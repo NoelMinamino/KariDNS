@@ -1285,20 +1285,6 @@ static void rpc_deadlines(void) {
     net_run(20 * CTL_MSEC);
     memcpy(q + 6, id, 16);
     CHECK(ctl_rpc_in_progress(&R, 3) == 0 && call(CTL_OP_RESULT, q, o) == CTL_ST_NOT_FOUND);
-    /* ... and it takes nothing with it: more of them than there are streams, with more octets than the window has */
-    static uint8_t big[10000];
-    size_t bn = 0;
-    CHECK(ctl_tlv_put(big, sizeof(big), &bn, CTL_T_ZONE, "example.test", 12) == CTL_OK);
-    for (int i = 0; i < 40; i++) {
-        t_fill(id, 16);
-        st = ask(CTL_OP_RELOAD_ZONE, id, 5000, big, bn);
-        net_run(5 * CTL_MSEC);
-        CHECK(ctl_rpc_in_progress(&R, 3) == 1);
-        ctl_stream_stop(&N.a.conn, ctl_stream_find(&N.a.conn, st), CTL_ST_TIMEOUT);
-        net_run(20 * CTL_MSEC);
-        CHECK(ctl_rpc_in_progress(&R, 3) == 0 && N.b.conn.rx[0].consumed == N.b.conn.rx[0].sum);
-    }
-    for (int i = 0; i < CTL_STREAMS; i++) CHECK(!N.b.conn.st[i].used);
     R.backend = 0;
     /* a session that ends under a running operation */
     N.nheld = 0;
@@ -1309,6 +1295,45 @@ static void rpc_deadlines(void) {
     ctl_call_t *k = N.held[0];
     net_end();                                                           /* ctl_rpc_free() has cleared the table */
     CHECK(!k->used);
+}
+
+/* A client that cancels takes nothing with it: far more of them than there are streams, with far more octets than the window has.  The STOP comes after its request, with it, before the end of it,
+ * and (with loss) before any part of it */
+static void rpc_cancels(void) {
+    static uint8_t small[10000], big[62000], name[61000];
+    size_t ns = 0, nb = 0;
+    uint8_t id[16];
+    memset(name, 'x', sizeof(name));
+    CHECK(ctl_tlv_put(small, sizeof(small), &ns, CTL_T_ZONE, "example.test", 12) == CTL_OK && ctl_tlv_put(small, sizeof(small), &ns, CTL_T_TEXT, name, 9000) == CTL_OK);
+    CHECK(ctl_tlv_put(big, sizeof(big), &nb, CTL_T_ZONE, "example.test", 12) == CTL_OK && ctl_tlv_put(big, sizeof(big), &nb, CTL_T_TEXT, name, sizeof(name)) == CTL_OK);
+    for (unsigned loss = 0; loss <= 300; loss += 300) {
+        net_new(1000000000, loss, 500, loss ? 2000 : 0);
+        R.backend = CTL_BACKEND_PLACES;                                  /* no request starts */
+        for (int i = 0; i < 90; i++) {
+            const int way = i % 3;                                       /* 0: it waits at the server; 1: both together; 2: it is longer than what is sent at once */
+            uint32_t st;
+            t_fill(id, 16);
+            for (int k = 0; ctl_rpc_send(&N.a.conn, N.now, CTL_OP_RELOAD_ZONE, id, 60000, way == 2 ? big : small, way == 2 ? nb : ns, &st) != CTL_OK; k++) {
+                CHECK(k < 20000);                                        /* (with loss a stream before it has to end first; without it there is always room) */
+                CHECK(loss);
+                net_step();
+            }
+            if (way == 0) net_run(5 * CTL_MSEC);
+            CHECK(loss || way || ctl_rpc_in_progress(&R, 3) == 1);
+            ctl_stream_stop(&N.a.conn, ctl_stream_find(&N.a.conn, st), CTL_ST_TIMEOUT);
+            net_run(25 * CTL_MSEC);
+            CHECK(loss || (ctl_rpc_in_progress(&R, 3) == 0 && N.b.conn.rx[0].consumed == N.b.conn.rx[0].sum));
+        }
+        if (loss) {
+            N.loss = N.dup = 0;
+            net_run(10 * CTL_SEC);
+        }
+        CHECK(ctl_rpc_in_progress(&R, 3) == 0 && N.b.conn.rx[0].consumed == N.b.conn.rx[0].sum && !N.end_a && !N.end_b);
+        for (int i = 0; i < CTL_STREAMS; i++) CHECK(!N.b.conn.st[i].used && !N.a.conn.st[i].used);
+        R.backend = 0;
+        CHECK(call(CTL_OP_STATUS, NULL, 0) == CTL_ST_OK);
+        net_end();
+    }
 }
 
 /* places of the server process go to the peer that holds the fewest (12.4a) */
@@ -2153,6 +2178,7 @@ int main(void) {
     RUN(rpc_answers);
     RUN(rpc_idempotence);
     RUN(rpc_deadlines);
+    RUN(rpc_cancels);
     RUN(rpc_fairness);
     RUN(bulk_whole);
     RUN(bulk_loss);

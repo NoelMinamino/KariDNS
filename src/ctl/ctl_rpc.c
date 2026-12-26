@@ -104,23 +104,16 @@ static void call_settle(ctl_call_t *k) {
     if (!k->s && !k->waiting && !k->running) k->used = false;
 }
 
-static void request_consumed(ctl_session_t *s, ctl_stream_t *st) {
-    ctl_stream_consume(&s->conn, st, st->rx_ready);
-    ctl_stream_announce(&s->conn, st, false);                            /* after every message, whatever its size (11.5) */
-}
-
 static void on_tx_end(void *arg, ctl_conn_t *c, uint32_t id, bool acked) {
     ctl_rpc_t *r = arg;
     for (int i = 0; i < CTL_CALLS; i++) {
         ctl_call_t *k = &r->call[i];
         if (!k->used || !k->s || &k->s->conn != c || k->stream != id) continue;
-        if (k->waiting) {                                                /* the peer has cancelled it: it will never start, and its request leaves the receive memory now */
-            ctl_stream_t *const st = ctl_stream_find(c, id);             /* (NULL: the session ends) */
+        k->s = NULL;
+        if (k->waiting) {
             k->waiting = false;
             idem_drop(r, k);
-            if (st) request_consumed(k->s, st);
         }
-        k->s = NULL;
         if (acked && !k->late && k->idem >= 0) r->idem[k->peer][k->idem].acked = 1;
         call_settle(k);
         return;
@@ -164,6 +157,11 @@ static void put_answer(ctl_session_t *s, ctl_stream_t *st, uint64_t mono, uint16
     ctl_env_put(env, &e);
     ctl_stream_write(&s->conn, st, mono, env, sizeof(env), len == 0 && !more);
     if (len) ctl_stream_write(&s->conn, st, mono, tlv, len, !more);
+}
+
+static void request_consumed(ctl_session_t *s, ctl_stream_t *st) {
+    ctl_stream_consume(&s->conn, st, st->rx_ready);
+    ctl_stream_announce(&s->conn, st, false);                            /* after every message, whatever its size (11.5) */
 }
 
 static void call_answer(ctl_call_t *k, uint64_t mono, uint16_t status, const uint8_t *tlv, size_t len) {
