@@ -120,7 +120,7 @@ static int resolve_ns_addresses(char names[][256], int name_count, const ns_reso
 
 static int run_trace_query_impl(const char *qname, const char *server, const char *qtype_s, int port, bool use_tcp, bool force_udp, bool no_hexdump_query, bool no_hexdump_response, const query_opts_t *qo, const char *hex_payload, const display_opts_t *dopt) {
     bool eff_use_tcp = (!force_udp && use_tcp);
-    const char *eff_server = server ? server : get_system_resolver();
+    const char *eff_server = server;
     display_opts_t trace_dopt = *dopt;
     trace_dopt.show_comments = false;
     trace_dopt.show_question = false;
@@ -428,7 +428,7 @@ int run_trace_query(const char *qname, const char *server, const char *qtype_s, 
 int run_nssearch(const char *qname, const char *server, int port, bool use_tcp, bool force_udp, bool no_hexdump_query, bool no_hexdump_response, query_opts_t qo, const char *hex_payload, const display_opts_t *dopt) {
     (void)dopt;
     bool eff_use_tcp = (!force_udp && use_tcp);
-    const char *eff_server = server ? server : get_system_resolver();
+    const char *eff_server = server;
     query_opts_t ns_qo = qo;
     ns_qo.rd_flag = true;
     uint8_t qbuf[65535];

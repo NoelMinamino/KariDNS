@@ -83,6 +83,12 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${ROOT_DIR}" || exit 1
+# the port windows that the run claims and the lock of the loopback aliases (kari_suite_claim, kari_alias_lock)
+# (its umask is for the test scripts, which source it themselves; KARI_SUITE_RUNNER: no word about a port window of this script)
+_umask=$(umask)
+KARI_SUITE_RUNNER=1
+. "${SCRIPT_DIR}/lib_proc.sh"
+umask "${_umask}"
 
 LOG_DIR="${ROOT_DIR}/tests/.test_logs"
 mkdir -p "${LOG_DIR}"
@@ -337,6 +343,9 @@ done
 # (cleanup_stale_processes) runs only when nothing else is running: at the
 # start, at the end, around serial tests and, with -j 1, between all tests.
 # KARI_PORT_BASE_MIN in the environment moves the windows (two suites on one host, e.g. two CI-like runs of agents on a shared build host)
+# The run claims its windows as a script's own one is (/tmp/kari-ports, tests/lib_proc.sh), so two suites on one host never share a port: without this variable
+# the next free base from 20000 is taken, with it a base that a living suite or script holds is an error (see "claims its windows" below).
+KARI_PORT_BASE_GIVEN="${KARI_PORT_BASE_MIN:-}"
 KARI_PORT_BASE_MIN="${KARI_PORT_BASE_MIN:-20000}"
 KARI_PORT_SLOT_SPAN=1000
 # 20000 + 29 * 1000 + 999 = 48999: below the IANA dynamic range (49152 ..), but inside the ephemeral range of FreeBSD (net.inet.ip.portrange.first
@@ -348,19 +357,6 @@ KARI_MAX_JOBS=29
 # and their PostgreSQL clusters (KARI_PORT_BASE + 999 of a slot: "bind: Address already in use" at -j 4)
 KARI_PORT_EXTRA_BASE=$((KARI_PORT_BASE_MIN + KARI_MAX_JOBS * KARI_PORT_SLOT_SPAN))
 export KARI_PORT_EXTRA_BASE
-# The highest port a test binds: the end of the extra windows (the fixed and PID-derived ports of the scripts stay below 57000 with the
-# default KARI_PORT_BASE_MIN).  An ephemeral range that starts at or below it lets a client's source port be a test server's port: the client
-# connects to itself and reads back its own query (CI flake row 85).  The CI VMs move the range up (tests/ci_portrange.sh); elsewhere it is
-# said here, not changed.
-KARI_TEST_PORT_MAX=$((KARI_PORT_EXTRA_BASE + 8 * KARI_PORT_SLOT_SPAN - 1))
-[ "$KARI_TEST_PORT_MAX" -lt 56999 ] && KARI_TEST_PORT_MAX=56999
-_eph_first=$(sysctl -n net.inet.ip.portrange.first 2>/dev/null || true)
-case "$_eph_first" in
-    ''|*[!0-9]*) ;;
-    *) if [ "$_eph_first" -le "$KARI_TEST_PORT_MAX" ]; then
-           echo "WARNING: net.inet.ip.portrange.first is $_eph_first, at or below the highest test port ($KARI_TEST_PORT_MAX): a client's source port can be a test server's port (a self-connect that reads back its own query, CI flake row 85); the CI VMs set it to 60000 (tests/ci_portrange.sh)" >&2
-       fi ;;
-esac
 
 detect_ncpu() {
     _n=$(sysctl -n hw.ncpu 2>/dev/null) || _n=""
@@ -566,6 +562,10 @@ register_test "unit" "bin" "test_ctl_crypto" "KDCTL/1 keys and algorithms: P-384
 register_test "unit" "bin" "test_ctl_proto" "KDCTL/1 state machines: budgets, reassembly, replay records and their recovery, handshake, enrollment, approval, key rotation, BUSY rules, each once with toy algorithms and once with ML-KEM-1024 / ML-DSA-87 (these SKIP before OpenSSL 3.5)"
 register_test "unit" "bin" "test_ctl_transport" "KDCTL/1 data channel: replay window, ACK ranges, congestion control, streams and credits, the session table, RPC with its idempotence table, bulk transfers with resume, a lossy network"
 register_test "unit" "bin" "test_ctl_txrec" "KDCTL/1 egress helper (0.8 B1): records and configuration sets read in pieces of every size, every wrong octet of their headers refused, the guards of karidns-ctrl-tx (type, destination, allow-from, three rates) at each boundary"
+register_test "unit" "bin" "test_ctl_kcw" "The frames between karidns-ctrl and the Backend (0.8 B1): each kind written and read, every cut asks for more, every octet that must be refused, the longest request and the longest answer"
+register_test "unit" "bin" "test_ctrl_bulk" "The bulk transfers of karidns-ctrl serve (0.8 B1) with a whole server and its clients: refusals, objects that say AGAIN, a session that ends in each of 7 ways with transfers under way in both directions, resume in the next session"
+register_test "unit" "bin" "test_ctrl_kcw" "The connection between karidns-ctrl and the Backend (0.8 B1), both ends over real pipes: the handover of the pipes, streams cut anywhere, one operation in a turn, a peer that reads nothing, operations that are answered later, answers that belong to no call, the end with calls running, 3,000 damaged streams"
+register_test "unit" "bin" "test_ctrl_enc" "The operations of karidns-ctrl on the wire (0.8 B1): what a request of each operation may have, the values of each answer under their names, an answer that has no room, the largest STATUS and the largest page of zones, a long text cut between two characters"
 register_test "unit" "bin" "test_ctrl_state" "State files of karidns-ctrl (0.8 B1): server.key, client.key, peers and replay written and read back, each octet changed and each cut refused, a write that fails at every step leaves the old file, the largest file there can be"
 register_test "unit" "bin" "test_ctrl_json" "JSON of karidns-ctrl (0.8 B1): the strict reader (RFC 8259; keys twice, nesting, numbers up to 2^64 - 1, surrogates, UTF-8) and the writer (control characters of terminals, a limit), base64 and hexadecimal digits"
 register_test "unit" "bin" "test_ctrl_tx" "karidns-ctrl-tx, the egress helper (0.8 B1): the order in which it gives up root and that each step that fails is the end, arguments, records and sets on real pipes and UDP sockets, a narrower allow-from for records that wait, errors of sendto() that must not end it and those that must, partners and a manager that vanish"
@@ -785,7 +785,11 @@ register_test "core" "sh" "tests/run_dot_hostile_test.sh" "DNS over TLS (0.8 A3)
 register_test "core" "sh" "tests/run_ctrl_test.sh" "The remote control channel (0.8 B1) from end to end: what refuses the start, enrollment on a terminal and with a key given in advance, karidns-ctrl call, both rotations, revocation, a restart (needs root)"
 register_test "core" "sh" "tests/run_ctrl_supervisor_test.sh" "The remote control channel (0.8 B1) under the manager: users, sandbox, descriptors of every process, kill -9 of each, a manager that stands still or is killed, reloads, restart-on-crash, exit 78, ktrace (needs root)"
 register_test "core" "sh" "tests/run_ctrl_silence_test.sh" "The remote control channel (0.8 B1) hears attackers and says nothing: a packet capture between two genuine handshakes, forged, damaged, replayed and flooding datagrams, a damaged replay record, wrong clocks (needs root)" "group:alias"   # a loopback alias (ifconfig lo0 alias)
+register_test "core" "sh" "tests/run_ctrl_backend_test.sh" "The operations of the DNS process over the remote control channel (0.8 B1), with real processes and karidns-ctrl call: every operation, the values against karictl stats, pages, an expired secondary, if_serial, rollback, errors with their codes, rights and a permissions-ceiling that a reload takes away, karidns-ctrl killed, the server crashed, a zone of SQLite3 whose loader stands still"
+register_test "core" "sh" "tests/run_ctrl_backend_pg_test.sh" "The operations of the remote control channel on zones of a PostgreSQL database (0.8 B1; needs root, a PostgreSQL server)"
+register_test "core" "sh" "tests/run_ctrl_bulk_test.sh" "Bulk transfers of the remote control channel over real sockets (0.8 B1), with the object type of the test build: 0 octets to 64 MiB in both directions, 1, 3 and 10 % loss with duplicates and reordering, a client and a karidns-ctrl killed in the middle and the transfer resumed, another peer and DNS beside a transfer, a peer revoked in the middle"
 register_test "core" "sh" "tests/run_ctrl_fake_test.sh" "The test double of karidns-ctrl for the WebAdmin (tests/webadmin/fake_karidns_ctrl.pl) against the real program: command lines, requests, profiles, exit status, lines"
+register_test "core" "sh" "tests/run_ctrl_local_compat_test.sh" "Every answer of the control socket and of karictl against the record tests/ctrl_replies.ref: 183 commands, right and wrong, with their lines in the log and with counters that all have values of their own, for zones of files, of a primary, of a program and of a database, several views, a damaged file, a key that may only read (needs root, sqlite3)"
 register_test "core" "sh" "tests/run_control_adversary_test.sh" "Control channel adversary: bad AUTH, oversized line, idle client, karictl exit statuses"
 register_test "core" "sh" "tests/run_ctl_restricted_key_test.sh" "Restricted control keys (control-channel { keys { } }): karicheck errors with file:line and the TSIG-key warning, a read-only key with allow-commands { reload-zone; } (zonestatus and reload <zone> work, reload / reconfig / stop / notify / retransfer are refused, logged with the key name), full-power key and unnamed secret, refusals keep the connection open, wrong algorithm, reconfig with a bad or changed keys list"
 register_test "core" "sh" "tests/run_karictl_rollback_test.sh" "karictl rollback: reload with bad data then rollback (old data, serial +1, secondary follows by IXFR), no redo, reload keeps the rolled-back file until force, signed zone refused (local publishes the old version), rollback-window and its expiry, keys with and without rollback"
@@ -920,7 +924,7 @@ register_test "core" "sh" "tests/run_layer_lint_test.sh" "The layer rule of the 
 register_test "core" "sh" "tests/run_ctl_crypto_lint_test.sh" "Control channel (KDCTL/1): what src/ctl/ may not call (docs/kdctl1-spec.md 6.7: EVP_PKEY_derive_set_peer_ex(), test-only and mu parameters of ML-KEM / ML-DSA, rand(), memcmp() on a tag, an approval without a question), each broken once on a scratch tree; tests/vectors/kdctl1.txt computed again in Perl without the C code (HKDF, AES-GCM, P-384, transcripts; the openssl command for ML-KEM / ML-DSA, 3.5 or later)."
 register_test "core" "sh" "tests/run_configure_test.sh" "./configure and config.mk (0.6.2, docs/building.md), on a scratch copy of the sources: --help and every example of it, the usage errors (exit 2), what config.mk holds for the options (PREFIX, SYSCONFDIR and the -DKARIDNS_SYSCONFDIR of a sysconfdir that is not the default, -march, DB_DRIVERS, CFLAGS and LDFLAGS with $ and # escaped), a library that was asked for and is missing is an error and with auto a line of the summary (a compiler wrapper that fails on the header), the compile and link lines of make -n karidns dag karicheck karictl karidns-dbloader karidns-zone are the same without config.mk and with it (BSD make, GNU make; GNU make 3.81 SKIPs), a sysconfdir adds only its -D, make DB_DRIVERS= after configure, make distclean, the search paths of the Makefile and configure agree, karictl built with --sysconfdir looks there (KARI_CONFIGURE_NOBUILD=1 skips the build)"
 register_test "core" "sh" "tests/run_md2man_test.sh" "The manual pages generated from the Markdown manuals (0.7, man/md2man.pl, man/generate.sh): the converter on the fixtures of tests/md2man/ (every construct of the manuals: ordered lists counted from their first number, links whose address holds parentheses; text that roff would take for its own: a leading . or ', backslashes, font escapes, characters outside ASCII, quotes in a heading, table cells _ = T{, a wrapped cell line T}) gives the expected pages byte for byte, only the macros and escapes of the converter in its output and in man/, the usage errors, the committed pages of man/ are fresh (make man; a CR LF checkout is compared without the CRs), mandoc -T lint has nothing at WARNING or worse and every page renders at 80 columns (SKIP without perl; the mandoc part without mandoc; KARIDNS_TEST_REQUIRE=1 makes either a failure)"
-register_test "core" "sh" "tests/run_kari_port_test.sh" "kari_port of tests/lib_proc.sh outside the suite: a window of ports of its own for every script (six started together, ten rounds), claims of dead processes taken over, running claims and bound ports left alone, the old port when no window is free; KARI_PORT_BASE used as it is (SKIP without ps -o lstart=)"
+register_test "core" "sh" "tests/run_kari_port_test.sh" "kari_port of tests/lib_proc.sh outside the suite: a window of ports of its own for every script (six started together, ten rounds), claims of dead processes taken over, running claims and bound ports left alone, the old port when no window is free; KARI_PORT_BASE used as it is; the windows a whole suite claims and the lock of the loopback aliases (SKIP without ps -o lstart=)"
 register_test "core" "sh" "tests/run_ci_pkg_install_test.sh" "The pkg calls of the FreeBSD CI jobs (.github/scripts/pkg-install.sh, flake row 110) with a fake pkg: configured mirrors, a mirror outage (override to pkg.FreeBSD.org, mirror_type NONE), pkg upgrading itself and needing pkg update -f, the marker that skips a second update, every mirror down"
 register_test "core" "sh" "tests/run_ci_changes_test.sh" "When the macOS job of ci.yml is left out (.github/scripts/ci_changes.sh: only when every changed path is one that cannot matter; unknown paths, the workflows, the Makefile, the test frame and an empty list run it) and when the second nightly try does (ci_mac_night.sh, fake gh)"
 register_test "core" "sh" "tests/run_ci_result_test.sh" "The check 'CI result' (.github/scripts/ci_result.pl): a skipped, cancelled, failed, missing or unknown job fails it, a skip passes only where the event does not have the job (pull request, push, run by hand, the three schedules); ci.yml, the needs of ci-result and the script name the same jobs"
@@ -1024,6 +1028,7 @@ register_test "dag" "sh" "tests/run_dag_trace_nssearch_opts_test.sh" "dag +trace
 register_test "dag" "sh" "tests/run_dag_trace_nssearch_tcp_test.sh" "dag +trace / +nssearch TCP validation suite"
 register_test "dag" "sh" "tests/run_dag_system_resolver_test.sh" "the names that dag looks up at the resolver of the system (+trace, +nssearch, @name, --replay) are asked in plain DNS whatever +tls or +https says, as dig 9.20; the chroot part needs root on FreeBSD and 127.0.0.53" "group:alias"   # a loopback alias
 register_test "dag" "sh" "tests/run_dag_axfr_cut_test.sh" "A zone transfer that is cut before its last SOA (over TCP, TLS and HTTP, with -f, +short, +yaml, a TSIG, --replay) is no success of dag: status 9 and the words of dig 9.20"
+register_test "dag" "sh" "tests/run_dag_run_options_test.sh" "-p, -4, -6, -b, -y, -k, a type or class before the first name and -f hold as in dig 9.20; a huge +tries ends with too many lookups"
 register_test "dag" "sh" "tests/run_dag_trace2_test.sh" "dag +trace2 iterative resolution over a KariDNS delegation tree (needs 127.0.0.2-5)" "group:alias"   # loopback aliases (ifconfig lo0 alias): one at a time
 register_test "dag" "sh" "tests/run_dag_udp_id_mismatch_discard_test.sh" "dag UDP transaction ID mismatch packet discard and retry"
 register_test "dag" "sh" "tests/run_dag_udp_spoofing_source_test.sh" "dag UDP spoofing source rejection per RFC 5452"
@@ -1068,7 +1073,7 @@ register_test "core" "sh" "tests/run_config_messages_test.sh" "Messages about th
 register_test "core" "sh" "tests/run_bind920_ignored_test.sh" "Options and statements of BIND 9.20 that are read and ignored (0.8), all in one configuration: plugin, dlz, dyndb and the options an operator can notice are one warning each, the others one line at debug 1; karicheck, start and reload"
 register_test "core" "sh" "tests/run_access_paths_test.sh" "The same decision on every way to the data (0.8): empty address match lists (match-clients, allow-transfer with a tsig-key, ecs-trusted-resolvers), ECS behind a CNAME into another zone, ALIAS / NS / empty non-terminals that the client does not see, blackhole on an open TCP connection, allow-query of the CHAOS zones; beside named of BIND 9.20 where it is installed"
 register_test "core" "sh" "tests/run_acl_bind_compare_test.sh" "Address match lists by chance (0.8): the same lists (any, none, addresses, prefixes, keys, !, nested, named; options, view, zone; match-clients, match-destinations, allow-query, allow-query-on, allow-transfer) and questions to KariDNS and named of BIND 9.20; each decides as the model of it says"
-register_test "core" "sh" "tests/run_suite_build_failure_test.sh" "The suite runner and a build that fails: a unit test binary that does not compile is a FAIL with its build log (it was SKIP \"binary not found\" and the suite passed), a target that builds nothing (test_db_pgsql without libpq) stays a SKIP, the unit tests are those of the plan (test_dnsqps and the test_fi_* were not in the list of binaries), a helper of the DB tests that does not build stops the run (a scratch tree with stubs and a Makefile of its own; no server, no root)"
+register_test "core" "sh" "tests/run_suite_build_failure_test.sh" "The suite runner and a build that fails: a unit test binary that does not compile is a FAIL with its build log (it was SKIP \"binary not found\" and the suite passed), a target that builds nothing (test_db_pgsql without libpq) stays a SKIP, the unit tests are those of the plan (test_dnsqps and the test_fi_* were not in the list of binaries), a helper of the DB tests that does not build stops the run, the run claims its port windows (held KARI_PORT_BASE_MIN: an error), a test of group:alias holds the lock of the loopback aliases (a scratch tree with stubs and a Makefile of its own; no server, no root)"
 
 # If -l or --list, print tests and exit
 if [ "${LIST_ONLY}" -eq 1 ]; then
@@ -1329,6 +1334,7 @@ pg_clusters_stop() {
 on_exit() {
     kill_running_groups
     pg_clusters_stop
+    kari_suite_release
     rm -rf "${SUITE_TMP}" 2>/dev/null || true
     fix_tree_owner
 }
@@ -1517,6 +1523,46 @@ if [ -n "${SHARD}" ] || [ "${SHARD_LIST}" -eq 1 ]; then
     SHARD_NOTE="${SHARD_I}/${SHARD_N}: ${TOTAL_RUN} of ${SELECTED_TOTAL} tests, estimate ${_est} s"
 fi
 
+# The run claims its windows before anything is built or run.  (The extra ones only when the one test that uses them is in the plan.)
+_extras=0
+grep -q '|tests/run_dag_ci_test\.sh|' "${PLAN_FILE}" && _extras=1
+if [ "${TOTAL_RUN}" -gt 0 ]; then
+    if _claim=$(kari_suite_claim "${KARI_PORT_BASE_GIVEN}" "${JOBS}" "${_extras}"); then
+        _was=${KARI_PORT_BASE_MIN}
+        KARI_PORT_BASE_MIN=${_claim% *}
+        KARI_PORT_EXTRA_BASE=$((KARI_PORT_BASE_MIN + KARI_MAX_JOBS * KARI_PORT_SLOT_SPAN))
+        if [ "${_extras}" -eq 1 ]; then
+            # (0: none to be had; the sub-tests of run_dag_ci_test.sh then claim their own)
+            if [ "${_claim#* }" -gt 0 ]; then KARI_PORT_EXTRA_BASE=${_claim#* }; else unset KARI_PORT_EXTRA_BASE; fi
+        fi
+        [ "${KARI_PORT_BASE_MIN}" = "${_was}" ] || echo "NOTE: the port windows from ${_was} are held by another run: this one takes those from ${KARI_PORT_BASE_MIN}"
+    else
+        _claim_rc=$?
+        if [ "${_claim_rc}" -eq 2 ] && [ -n "${KARI_PORT_BASE_GIVEN}" ]; then
+            echo "${C_RED}ERROR: the port windows from KARI_PORT_BASE_MIN=${KARI_PORT_BASE_GIVEN} are held by a suite or script that runs (${KARI_CLAIM_DIR}): give another number${C_RESET}" >&2
+            exit 1
+        elif [ "${_claim_rc}" -eq 2 ]; then
+            echo "WARNING: no free port windows in ${KARI_CLAIM_DIR}: those from ${KARI_PORT_BASE_MIN} are used, another run may share their ports" >&2
+        else
+            echo "WARNING: the port windows are not claimed ($(kari_window_problem)): another run may share their ports" >&2
+        fi
+    fi
+fi
+
+# The highest port a test binds: the end of the extra windows (the fixed and PID-derived ports of the scripts stay below 57000 with the
+# default KARI_PORT_BASE_MIN).  An ephemeral range that starts at or below it lets a client's source port be a test server's port: the client
+# connects to itself and reads back its own query (CI flake row 85).  The CI VMs move the range up (tests/ci_portrange.sh); elsewhere it is
+# said here, not changed.
+KARI_TEST_PORT_MAX=$((KARI_PORT_BASE_MIN + (KARI_MAX_JOBS + 8) * KARI_PORT_SLOT_SPAN - 1))
+[ "$KARI_TEST_PORT_MAX" -lt 56999 ] && KARI_TEST_PORT_MAX=56999
+_eph_first=$(sysctl -n net.inet.ip.portrange.first 2>/dev/null || true)
+case "$_eph_first" in
+    ''|*[!0-9]*) ;;
+    *) if [ "$_eph_first" -le "$KARI_TEST_PORT_MAX" ]; then
+           echo "WARNING: net.inet.ip.portrange.first is $_eph_first, at or below the highest test port ($KARI_TEST_PORT_MAX): a client's source port can be a test server's port (a self-connect that reads back its own query, CI flake row 85); the CI VMs set it to 60000 (tests/ci_portrange.sh)" >&2
+       fi ;;
+esac
+
 # Clean environment before starting suite
 cleanup_stale_processes
 
@@ -1673,6 +1719,13 @@ EOF
     fi
     reset_slot_tmp "${_jslot}"
 
+    # the tests of the loopback aliases: one run of the host at a time (the wait is no part of the test's time or time limit).
+    # the "serial" tests that add one are named here (run_suite_build_failure_test.sh looks that none is left out)
+    _alias=""
+    case "${_mode}:${_cmd}" in
+        group:*alias*:*|*:tests/run_udp_router_split_test.sh|*:tests/run_notify_source_test.sh|*:tests/run_db_k6_starting_test.sh) _alias="${SUITE_TMP}/alias${_jslot}"; kari_alias_lock "${_alias}" ;;
+    esac
+
     T_START=$(date +%s 2>/dev/null || perl -e 'print time')
     _status="PASS"
     _exit_code=0
@@ -1717,6 +1770,7 @@ EOF
     fi
 
     if [ "${_status}" = "PASS" ]; then
+        [ -z "${_alias}" ] || set -- env "KARI_ALIAS_LOCKED=${KARI_ALIAS_LOCK}" "$@"
         if [ "${VERBOSE}" -eq 1 ]; then
             "$@" 2>&1 | tee "${_log}"
             _exit_code=$?
@@ -1775,6 +1829,7 @@ EOF
             echo "*** FAIL: the test did not run (${_skip_reason})${SKIP_ALLOW:+ and --skip-allow ${SKIP_ALLOW} does not allow it}" > "${_log}"
         fi
     fi
+    [ -z "${_alias}" ] || kari_alias_unlock "${_alias}"
     _desc=$(printf '%s' "${_desc}" | tr '|' '/')   # '|' is the field separator of summary.tsv (a description with "rows|summary" moved the columns)
 
     T_END=$(date +%s 2>/dev/null || perl -e 'print time')

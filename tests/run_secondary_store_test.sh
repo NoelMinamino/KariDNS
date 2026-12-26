@@ -3,7 +3,7 @@
 # tests/run_secondary_store_test.sh - the secondaries keep what they transferred in the zone store (0.7)
 # ==============================================================================
 # Integration test.  A primary and a secondary on 127.0.0.1; the secondary has
-# options { zone-store "<dir>"; } and no database block (D1).  Zones have REFRESH 2 / RETRY 1 and EXPIRE 8 or 20, with
+# options { zone-store "<dir>"; } and no database block (D1).  Zones have REFRESH 2 / RETRY 1 and EXPIRE 8 or 20 where their expiry is looked at, else an hour, with
 # min-refresh-time 1, min-retry-time 1 as tests/run_zone_type_secondary_test.sh.
 #
 #  1. restart with the primary down: the stored copy is answered at the first query, no transfer, zonestatus "Store: copy"
@@ -88,6 +88,8 @@ USER_OPT=""
 [ "$(id -u)" = "0" ] && USER_OPT="user \"nobody\"; group \"nobody\";"
 SECRET="dGVzdC1vbmx5LWR1bW15LWtleS1kby1ub3QtdXNl"
 
+# LONG: the EXPIRE of the zones whose expiry is not looked at.  Their copies are answered after restarts with the primary down, and on a loaded host a stop and a start take longer than 20 s together
+LONG=3600
 # zone <name> <serial> <expire> [extra]: a zone file of the primary
 zone() {
     cat > "$W/p/$1.zone.tmp" <<EOF
@@ -104,19 +106,19 @@ EOF
 mkdir -p "$W/p" "$W/s"
 zone sec.test 1 20
 zone exp.test 1 8
-zone file.test 5 20
-zone gc.test 1 20
-zone d7.test 50 20
-zone m1.test 1 20
-zone m2.test 1 20
-zone ri.test 1 20
-zone h1.test 1 20
+zone file.test 5 $LONG
+zone gc.test 1 $LONG
+zone d7.test 50 $LONG
+zone m1.test 1 $LONG
+zone m2.test 1 $LONG
+zone ri.test 1 $LONG
+zone h1.test 1 $LONG
 for i in 01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16 17 18 19 20 21; do zone "s$i.test" 1 4; done
 catalog() { # serial m2-unique-id [extra]
     cat > "$W/p/cat.test.zone" <<EOF
 \$ORIGIN cat.test.
 \$TTL 60
-@ IN SOA ns1 hostmaster $1 2 1 20 60
+@ IN SOA ns1 hostmaster $1 2 1 $LONG 60
 @ IN NS ns1
 ns1 IN A 192.0.2.1
 version IN TXT "2"
@@ -129,7 +131,7 @@ catalog 1 u2
 cat > "$W/p/cat2.test.zone" <<EOF
 \$ORIGIN cat2.test.
 \$TTL 60
-@ IN SOA ns1 hostmaster 1 2 1 20 60
+@ IN SOA ns1 hostmaster 1 2 1 $LONG 60
 @ IN NS ns1
 ns1 IN A 192.0.2.1
 version IN TXT "2"
@@ -353,7 +355,7 @@ wait_serial exp.test 1 10 || fail "exp.test was not refreshed when the primary c
 kari_wait_log "$W/s.log" "secondary-expired: refreshed zone 'exp.test.' view '[^']*' serving again, serial 1" 10 || fail "D9: no refreshed line"
 pass "D9: expired / still-expired / refreshed lines with the fixed prefix"
 # 4: IXFR on the stored base
-zone sec.test 2 20 "new IN A 192.0.2.99"
+zone sec.test 2 $LONG "new IN A 192.0.2.99"
 kill -HUP "$PPID_"
 wait_serial sec.test 2 10 || fail "4: sec.test did not move to serial 2"
 grep -q "IXFR started.*serial 1 -> 2\|IXFR.*1 -> 2" "$W/p.log" || { grep -i "xfr" "$W/p.log" | tail -5; fail "4: the refresh from the restored copy was not an IXFR"; }
@@ -362,7 +364,7 @@ stop_secondary
 
 # =========================================================================================================== 8, 9, 10
 # 8: no room for the put (the fault knob of the tests): the old copy and its state stay
-zone sec.test 3 20
+zone sec.test 3 $LONG
 kill -HUP "$PPID_"
 start_secondary KARIDNS_TEST_XFR_PUT_FAIL=1000
 wait_serial sec.test 3 10 || fail "8: sec.test did not move to serial 3"
@@ -454,7 +456,7 @@ start_secondary
 wait_serial h1.test 1 10 || fail "tick: h1.test was not transferred"
 i=0; until ctl -t 5 zonestatus h1.test | grep -q "^Store: copy serial 1"; do i=$((i + 1)); kari_poll i 50 || fail "tick: the copy was not stored"; sleep 0.2; done
 stop_secondary
-zone h1.test 2 20
+zone h1.test 2 $LONG
 kill -HUP "$PPID_"
 sleep 1
 H0=$(grep -c "transfer of .h1.test/IN." "$W/p.log" || true)
@@ -469,7 +471,7 @@ wait_serial h1.test 2 20 || fail "tick: h1.test was not refreshed after the rest
 [ "$(xfr xfr.restored)" = 1 ] || fail "tick: the copy was not restored (xfr.restored $(xfr xfr.restored))"
 pass "tick: an entry that waits for its restore is not refreshed (no transfer before the copy is restored), then restored and refreshed"
 stop_secondary
-zone h1.test 3 20
+zone h1.test 3 $LONG
 kill -HUP "$PPID_"
 sleep 1
 start_secondary KARIDNS_TEST_XFR_RESTORE_HOLD_MS=13000 KARIDNS_TEST_XFR_RESTORE_NET_MS=1500
@@ -485,7 +487,7 @@ stop_secondary
 
 # =========================================================================================================== 7 (D7)
 # d7.test: the secondary's file has serial 100; the primary's zone went down to 50 (a new primary): karictl retransfer takes 50
-sed 's/ 50 2 1 20 60/ 100 2 1 20 60/' "$W/p/d7.test.zone" > "$W/s/d7.test.zone"
+sed "s/ 50 2 1 $LONG 60/ 100 2 1 $LONG 60/" "$W/p/d7.test.zone" > "$W/s/d7.test.zone"
 touch -t "$(date -v-1d +%Y%m%d%H%M 2>/dev/null || date -d '1 day ago' +%Y%m%d%H%M)" "$W/s/d7.test.zone"
 write_secondary "$STORE" "$(szone sec.test '')" "$(szone d7.test "file \"$W/s/d7.test.zone\";")"
 start_secondary
@@ -499,7 +501,7 @@ start_secondary
 [ "$(serial_of d7.test)" = 50 ] || fail "7: the old file with the higher serial won against the newer copy (serial $(serial_of d7.test))"
 stop_secondary
 sleep 2                                                                                  # (the file's time is compared with the copy's in whole seconds: the stops no longer sleep, so the file must come at least a second later)
-sed 's/ 50 2 1 20 60/ 101 2 1 20 60/' "$W/p/d7.test.zone" > "$W/s/d7.test.zone"        # a newer file with a greater serial
+sed "s/ 50 2 1 $LONG 60/ 101 2 1 $LONG 60/" "$W/p/d7.test.zone" > "$W/s/d7.test.zone"        # a newer file with a greater serial
 start_secondary
 [ "$(serial_of d7.test)" = 101 ] || fail "7: a newer file with a greater serial did not win"
 [ "$(xfr xfr.file_won)" = 1 ] || fail "7: xfr.file_won"
@@ -608,7 +610,7 @@ catalog 2 u2 "coo.u1.zones IN PTR cat2.test."
 cat >> "$W/p/cat2.test.zone" <<EOF
 u1.zones IN PTR m1.test.
 EOF
-sed -i.bak 's/hostmaster 1 2 1 20 60/hostmaster 2 2 1 20 60/' "$W/p/cat2.test.zone"
+sed -i.bak "s/hostmaster 1 2 1 $LONG 60/hostmaster 2 2 1 $LONG 60/" "$W/p/cat2.test.zone"
 kill -HUP "$PPID_"
 wait_serial cat.test 2 10 || fail "12: catalog serial 2"
 wait_serial cat2.test 2 10 || fail "12: cat2 serial 2"
