@@ -358,6 +358,7 @@ tests/run_program_zone_supervisor_test.sh	20
 tests/run_program_zone_test.sh	1
 tests/run_query_log_rate_limit_test.sh	7
 tests/run_rc_karidns_test.sh	15
+tests/run_rcache_chain_test.sh	15
 tests/run_rc_service_dirs_test.sh	1
 tests/run_rcu_reclaim_status_test.sh	72
 tests/run_rdata_canonical_test.sh	0

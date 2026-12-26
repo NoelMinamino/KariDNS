@@ -1410,6 +1410,94 @@ static bool bytes_contain(const uint8_t *buf, size_t len, const uint8_t *pat, si
     return false;
 }
 
+/* A cached chain (CNAME, DNAME, a wildcard CNAME) that ended at a name no zone held, or went on inside its zone: when the client's view has a zone for the target now, the answer is
+ * made again, although neither the version of the zone nor the configuration changed.  A chain whose targets are where they were is a hit. */
+static void test_rcache_chain_follows_zones(void) {
+    printf("[TEST] Shared response cache: a cached chain is not served when a zone holds its target now...\n");
+    static char text_a[] =
+        "a.example. 3600 IN SOA ns.a.example. h.a.example. 1 7200 3600 1209600 3600\n"
+        "a.example. 3600 IN NS ns.a.example.\n"
+        "a.example. 3600 IN A 192.0.2.80\n"
+        "ns.a.example. 3600 IN A 192.0.2.1\n"
+        "www.a.example. 3600 IN CNAME a.example.\n"
+        "two.a.example. 3600 IN CNAME www.a.example.\n"
+        "out.a.example. 3600 IN CNAME host.b.example.\n"
+        "far.a.example. 3600 IN CNAME host.c.example.\n"
+        "via.a.example. 3600 IN CNAME out.a.example.\n"
+        "below.a.example. 3600 IN CNAME host.kid.a.example.\n"
+        "host.kid.a.example. 3600 IN A 192.0.2.2\n"
+        "dn.a.example. 3600 IN DNAME b.example.\n"
+        "*.wild.a.example. 3600 IN CNAME host.b.example.\n";
+    static char text_b[] =
+        "b.example. 3600 IN SOA ns.b.example. h.b.example. 1 7200 3600 1209600 3600\n"
+        "b.example. 3600 IN NS ns.b.example.\n"
+        "host.b.example. 3600 IN A 192.0.2.99\n";
+    static char text_k[] =
+        "kid.a.example. 3600 IN SOA ns.a.example. h.a.example. 1 7200 3600 1209600 3600\n"
+        "kid.a.example. 3600 IN NS ns.a.example.\n"
+        "host.kid.a.example. 3600 IN A 192.0.2.99\n";
+    static const struct { const char *qname; bool changes; } c[] = {
+        { "www.a.example.", false }, { "two.a.example.", false }, { "far.a.example.", false }, { "out.a.example.", true }, { "via.a.example.", true },
+        { "below.a.example.", true }, { "host.dn.a.example.", true }, { "x.wild.a.example.", true },
+    };
+    glue_world_t *w = calloc(1, sizeof(*w));
+    assert(w);
+    world_load(w, 0, text_a, "a.example.");
+    world_load(w, 1, text_b, "b.example.");
+    world_load(w, 2, text_k, "kid.a.example.");
+    world_publish(w, 0, "a.example.");
+    world_publish(w, 1, "b.example.");
+    world_publish(w, 2, "kid.a.example.");
+    for (int kind = 0; kind < 2; kind++) {
+        /* kind 1: the zones that come are forward zones: they have no data to go on with.  Outside the zone the chain ends as before (a hit); below its apex it now ends at the target */
+        w->ent[1].kind = w->ent[2].kind = kind ? ZONE_KIND_FORWARD : ZONE_KIND_PRIMARY;
+        atomic_store(&w->arena[0].ver.generation, zone_data_generation_next());
+        static const uint8_t late[4] = {192, 0, 2, 99}, kid[4] = {192, 0, 2, 2};
+        uint8_t res[4096], first[8][512];
+        int flen[8];
+        world_finish(w, 1);                                   /* a.example alone */
+        _Atomic uint64_t *hits = &zone_x_need(&w->ent[0])->obs.wirecache_hits;
+        for (int i = 0; i < 8; i++) {
+            uint64_t h0 = atomic_load(hits);
+            for (int round = 0; round < 3; round++) {
+                flen[i] = world_query(w, 0x7000, c[i].qname, 1, false, res, sizeof(res), 512);
+                assert(flen[i] > 12 && (res[3] & 0x0F) == 0 && !bytes_contain(res, (size_t)flen[i], late, 4));
+                if (round) assert(memcmp(first[i], res, (size_t)flen[i]) == 0);
+                else memcpy(first[i], res, (size_t)flen[i]);
+            }
+            assert(atomic_load(hits) == h0 + 2);
+        }
+        view_clear_dir(&w->view);
+        world_finish(w, 3);                                   /* and the other two */
+        for (int i = 0; i < 8; i++) {
+            const bool below = i == 5, changed = kind ? below : c[i].changes;
+            uint64_t h0 = atomic_load(hits);
+            int len = 0;
+            for (int round = 0; round < 2; round++) len = world_query(w, 0x7000, c[i].qname, 1, false, res, sizeof(res), 512);
+            assert(atomic_load(hits) == h0 + (changed ? 0 : 2));
+            if (!changed) assert(len == flen[i] && memcmp(first[i], res, (size_t)len) == 0);
+            else if (kind) assert(!bytes_contain(res, (size_t)len, kid, 4) && !bytes_contain(res, (size_t)len, late, 4));
+            else assert(bytes_contain(res, (size_t)len, late, 4));
+        }
+        view_clear_dir(&w->view);
+        /* the zones go again: the chain that ended at the forward zone below the apex was not kept, the zone itself answers */
+        world_finish(w, 1);
+        int len = world_query(w, 0x7000, "below.a.example.", 1, false, res, sizeof(res), 512);
+        assert(len == flen[5] && memcmp(first[5], res, (size_t)len) == 0);
+        /* an answer without a chain that is made right after one has no mark: a hit looks nothing up */
+        (void)world_query(w, 0x7000, "ns.a.example.", 1, false, res, sizeof(res), 512);
+        const uint64_t gen = atomic_load(&w->arena[0].ver.generation);
+        uint16_t an, ns, ar;
+        unsigned marks = 99;
+        assert(rcache_lookup(rcache_tag("ns.a.example.", 1, 1, gen, w->cfg.generation), gen, 1, res, sizeof(res), &an, &ns, &ar, &marks) > 0 && marks == 0);
+        assert(rcache_lookup(rcache_tag("below.a.example.", 1, 1, gen, w->cfg.generation), gen, 1, res, sizeof(res), &an, &ns, &ar, &marks) > 0 && marks == 2 /* RCACHE_M_CHAIN */);
+        view_clear_dir(&w->view);
+    }
+    for (int i = 0; i < 3; i++) zone_arena_destroy(&w->arena[i]);
+    free(w);
+    printf("  [PASS] a cached chain follows the zones of the view\n");
+}
+
 /* C1: sibling-zone glue from append_glue_records() (additional-from-auth yes) is not stored in the shared response cache.
  * The cache key holds only the first zone's data generation; the sibling's publication reaches that generation later, through
  * g_glue_dirty and the control thread, and only for the first MAX_PRELINK_TARGETS targets.  Until then a cached answer would
@@ -1855,15 +1943,15 @@ static void test_rcache_store_layout(void) {
     assert(got > 0 && got <= 1400);
     uint8_t body[512], out[512];
     uint16_t an, ns, ar;
-    bool wc;
+    unsigned wc;
     int hits_total = 0;
     for (uint64_t k = 1; k <= 400; k++) {
         size_t len = 1 + (k * 37) % 300;
         for (size_t i = 0; i < len; i++) body[i] = (uint8_t)(k * 13 + i);
-        rcache_store(k, 7, 1, body, len, (uint16_t)k, 2, 3, (k & 1) != 0);
+        rcache_store(k, 7, 1, body, len, (uint16_t)k, 2, 3, (unsigned)(k & 3));
         /* the entry just stored is always there */
         int l = rcache_lookup(k, 7, 1, out, sizeof(out), &an, &ns, &ar, &wc);
-        assert(l == (int)len && an == (uint16_t)k && ns == 2 && ar == 3 && wc == ((k & 1) != 0) && memcmp(out, body, len) == 0);
+        assert(l == (int)len && an == (uint16_t)k && ns == 2 && ar == 3 && wc == (unsigned)(k & 3) && memcmp(out, body, len) == 0);
         /* older entries either hit with their own bytes or miss */
         for (uint64_t j = (k > 12 ? k - 12 : 1); j < k; j++) {
             size_t jl = 1 + (j * 37) % 300;
@@ -1881,12 +1969,12 @@ static void test_rcache_store_layout(void) {
     assert(hits_total > 0);
     /* the same key stored again replaces the old body */
     memset(body, 0xAB, 40);
-    rcache_store(9999, 7, 1, body, 40, 1, 0, 0, false);
+    rcache_store(9999, 7, 1, body, 40, 1, 0, 0, 0);
     memset(body, 0xCD, 24);
-    rcache_store(9999, 7, 1, body, 24, 1, 0, 0, false);
+    rcache_store(9999, 7, 1, body, 24, 1, 0, 0, 0);
     assert(rcache_lookup(9999, 7, 1, out, sizeof(out), &an, &ns, &ar, &wc) == 24 && out[0] == 0xCD && out[23] == 0xCD);
     /* bodies over the limit are not stored */
-    rcache_store(4242, 7, 1, body, 497, 1, 0, 0, false);
+    rcache_store(4242, 7, 1, body, 497, 1, 0, 0, 0);
     assert(rcache_lookup(4242, 7, 1, out, sizeof(out), &an, &ns, &ar, &wc) < 0);
     printf("  [PASS] variable-length store, wrap-around and eviction\n");
 }
@@ -2012,6 +2100,7 @@ int main(void) {
     test_wire_cache_max_records_limit();
     test_wire_cache_observatory_counters();
     test_rcache_cross_zone_cname_not_cached();
+    test_rcache_chain_follows_zones();
     test_rcache_cut_additional_not_cached();
     test_rcache_wildcard_mark_kept();
     test_rcache_any_rrsig_not_served();
