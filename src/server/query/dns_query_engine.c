@@ -3667,7 +3667,7 @@ void build_zone_response_cache(zone_version_t *arena, server_config_t *cfg, cons
   atomic_store_explicit(&arena->generation, zone_data_generation_next(), memory_order_release); /* 公開する版ごとに 1 回 */
   const zone_image_t *img = arena->image; /* zone_image_freeze() の後で呼ぶ */
   if (!img || img->n_rrs == 0) return;
-  if (img->flags & ZONE_IMAGE_F_TINYDNS) return;
+  if (img->flags & (ZONE_IMAGE_F_TINYDNS | ZONE_IMAGE_F_SOA_ATTR)) return;
   if (zone_image_has_zattr(img)) { /* tinydns locations, $LOCATION / $ECS-SUBNET tag definitions: the answer depends on the client (trusted resolvers alone do not) */
     int nloc = 0;
     zone_image_tags_t lt, et;
@@ -5211,7 +5211,9 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     return offset;
   }
 
-  if (!current_zone->image || current_zone->image->n_rrs == 0) {
+  /* (rcache_ok: the zone has data and its SOA is for everybody, build_zone_response_cache(): a hit does not touch the image) */
+  const bool plain_zone = current_zone->rcache_ok;
+  if (!plain_zone && (!current_zone->image || current_zone->image->n_rrs == 0)) {
     /* 0.7 W6: a secondary that has not loaded yet (its first transfer, or the restore of its stored copy, has not come: no version with data) is data being loaded: an ordinary query
      * gets what options { not-ready-answer } says, nothing (the default, counted) or the SERVFAIL + EDE 14 below.  Any other zone without data (a zone file that failed to load) is
      * SERVFAIL as before.  Read only on this branch. */
@@ -5250,7 +5252,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
                            edns.karidns_ext_hash == calc_fnv1a_str(db_entry->domain) &&
                            domain_names_match_ci(current_qname_lc, db_entry->domain);
 
-  if ((current_zone->image->flags & ZONE_IMAGE_F_SOA_ATTR) && db_entry && !ref_soa_ask) {
+  if (!plain_zone && (current_zone->image->flags & ZONE_IMAGE_F_SOA_ATTR) && db_entry && !ref_soa_ask) {
     zone_image_view_t cv;
     uint8_t cv_scope;
     zone_client_view(current_zone->image, cfg, zcfg, client_ip, ecs_trusted, edns.ecs_addr, edns.ecs_family, &cv, &cv_scope);
