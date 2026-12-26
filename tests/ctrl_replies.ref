@@ -1757,7 +1757,7 @@ lookup:
 [Control] key "reader": refused: storeop compact
 [Control] key "reader": zonestatus one.test
 [Control] key "reader": plugins
-[Control] (ctl.auth) connection 13 of uid 0: authentication failed (the answer to the challenge matches no key of the control channel); the connection is closed
+[Control] (ctl.auth) connection <n> of uid 0: authentication failed (the answer to the challenge matches no key of the control channel); the connection is closed
 [Control] key "(main)": stop
 [Control] Received stop command
 ==== database

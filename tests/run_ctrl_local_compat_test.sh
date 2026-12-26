@@ -110,6 +110,7 @@ mask() {
         s/("rrl":\{"dropped":)(\d+)(,"slipped":)(\d+)/$2 > 50 && $2 < 64 && $4 > 24 && $4 < 33 ? "$1<two in three>$3<one in three>" : "$1$2$3$4"/ge;
         $_ = "" if /^< ipcrouter\.[0-9]+\./;      # (as many as the processors of the host call for)
         s/^(< ipcbuf\S*=)[0-9]+/$1<n>/; s/\b((?:mono_ms|validate_ns\w*|\w+_bytes|fit_pct|ram_\w+|\w+_us)(?:"?[:=]| = ))[0-9]+(?: \([0-9.]+ [KMG]?B\))?/$1<n>/g; s/\b(store\.memory\.level"?[:=]"?)\w+/$1<level>/g; s/^(<?   level = )\w+/$1<level>/;
+        s/^(\[Control\] .*\bconnection )[0-9]+/$1<n>/;      # (a descriptor)
         # zones, plugins, the database
         s/\b(pid)([ =:]+)[0-9]+/$1$2<pid>/g; s/\b[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9:.]+(?: ?[+-][0-9]{4}|Z| [A-Z]{3,4})?/<time>/g;
         s/\b[0-9.]+( ms| s left| s\))/<n>$1/g; s/\b[0-9]+ (seconds?|minutes?|hours?)\b/<n> $1/g; s/\b1[7-9][0-9]{8}\b/<epoch>/g; s/(request )[0-9]+/$1<n>/g;
