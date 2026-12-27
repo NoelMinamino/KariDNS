@@ -50,7 +50,7 @@ void syslog(int priority, const char *format, ...) {
     va_start(la, format);
     vsnprintf(line, sizeof(line), format, la);
     va_end(la);
-    if (strstr(line, "cannot use TLS for it") || strstr(line, "a defect of this server")) atomic_fetch_add(&g_log_no_way, 1);
+    if (strstr(line, "TLS is not possible") || strstr(line, "its tls statement is not in the configuration") || strstr(line, "a defect of this server")) atomic_fetch_add(&g_log_no_way, 1);
     if (strstr(line, "were not sent (")) atomic_fetch_add(&g_log_not_sent, 1);
     if (getenv("NT_DEBUG")) { /* NT_DEBUG=1 ./test_dynamic_update_engine shows what the server would have logged */
         va_list ap;
@@ -2936,10 +2936,10 @@ static void test_notify_way(void) {
         nt_drain_pending();
         assert(nt_drain_ipc(dg, dl, 4) == 0);
     }
-    peer_why_t why;
+    peer_fail_t no;
     struct sockaddr_storage to = { .ss_family = AF_INET };
     const tcp_sockopts_t o = {0};
-    assert(!peer_open(&(peer_via_t){ .way = 9 }, &to, &o, &why) && why == PEER_NO_WAY && atomic_load(&g_peer_n) == 0);
+    assert(!peer_open(&(peer_via_t){ .way = 9 }, &to, &o, PEER_FOR_NOTIFY, &no) && no.why == PEER_NO_WAY && atomic_load(&g_peer_n) == 0);
     for (int i = PEER_OPENED; i <= PEER_NO_TLS; i++) assert(strlen(peer_why_text((peer_why_t)i)) > 5);
     assert(strcmp(peer_why_text((peer_why_t)99), "?") == 0);
     nt_ipc_close();

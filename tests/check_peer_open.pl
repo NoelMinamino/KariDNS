@@ -18,7 +18,11 @@ use Cwd qw(abs_path);
 # name (a regular expression), where it is looked for, [file, function ("-": outside of one), count, why]
 my @rules = (
     ['broker_connect(?:_opts)?', 'src/server/xfr/',
-        ['src/server/xfr/dns_peer.c', 'open_plain', 1, 'the one place that opens a connection to a primary or a NOTIFY target']],
+        ['src/server/xfr/dns_peer.c', 'open_socket', 1, 'the one place that opens a connection to a primary or a NOTIFY target']],
+    ['open_socket', 'src/server/xfr/',
+        ['src/server/xfr/dns_peer.c', 'open_socket', 1, 'its definition'],
+        ['src/server/xfr/dns_peer.c', 'open_plain', 1, 'for clear text'],
+        ['src/server/xfr/dns_peer.c', 'open_tls', 1, 'the socket goes to karidns-tls']],
     ['g_notify_ipc\s*\[\s*1\s*\]', 'src/server/xfr/',
         ['src/server/xfr/dns_notify.c', 'send_single_notify', 1, 'a NOTIFY over UDP; it looks at the value itself']],
     ['PEER_PLAIN', 'src/',

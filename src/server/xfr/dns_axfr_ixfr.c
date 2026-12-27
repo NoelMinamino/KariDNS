@@ -1615,6 +1615,7 @@ int handle_axfr_event(peer_conn_t *conn, zone_db_entry_t *entry,
         zone_arena_destroy(&tmp_arena);
         return -1;
       }
+      peer_done(conn);                     /* (the zone may be large, and its write to the store can take minutes) */
       if (unsigned_msgs) { free(unsigned_msgs); unsigned_msgs = NULL; }
       if (tmp_arena.count > 0) {
         uint32_t serial = 0, refresh = 0, retry = 0, expire = 0;
@@ -1879,22 +1880,28 @@ static void xfr_log_failures(const axfr_bg_ctx_t *ctx, const xfr_run_t *run) {
 }
 
 /* The connection to a primary, from the local address of the primary (primaries source), else of transfer-source: the connect broker binds
- * it (port 0) before connect().  NULL = no connection (logged). */
-static peer_conn_t *xfr_connect(axfr_bg_ctx_t *ctx, const xfr_primary_t *p, const struct sockaddr_storage *master_addr) {
+ * it (port 0) before connect().  NULL = no connection (logged); *later: karidns-tls has no place for it now, which is no failure. */
+static peer_conn_t *xfr_connect(axfr_bg_ctx_t *ctx, const xfr_primary_t *p, const struct sockaddr_storage *master_addr, bool *later) {
   tcp_sockopts_t o = ctx->tcp_opts;
   if (p->has_src) {
     o.has_src = 1;
     memcpy(o.src, p->src, sizeof(o.src));
   }
-  peer_why_t why;
-  peer_conn_t *const conn = peer_open(&p->via, master_addr, &o, &why);
+  peer_fail_t no;
+  peer_conn_t *const conn = peer_open(&p->via, master_addr, &o, PEER_FOR_TRANSFER, &no);
+  *later = false;
   if (conn) {
     peer_timeout(conn, 30, true);
     return conn;
   }
-  if (why == PEER_UNREACHABLE)
+  if (no.why == PEER_LATER) {
+    *later = true;
+    logev_post(LOGC_XFER_IN, 1, NULL, 0, "[AXFR] zone %s: primary %s port %d (tls '%s') is asked later: %s", ctx->domain, p->ip, xfr_port(p), p->via.tls, no.text);
+    return NULL;
+  }
+  if (no.why == PEER_UNREACHABLE)
     syslog(LOG_INFO, "[AXFR] Failed to connect to %s port %d for zone %s%s", p->ip, xfr_port(p), ctx->domain, p->has_src ? " (from the configured transfer source address)" : "");
-  xfr_note_failure(ctx, p, peer_why_text(why), why == PEER_UNREACHABLE);
+  xfr_note_failure(ctx, p, no.text, no.why == PEER_UNREACHABLE);
   return NULL;
 }
 
@@ -1946,8 +1953,9 @@ static bool xfr_soa_answer_serial(const uint8_t *m, size_t len, uint16_t id, con
  * EXPIRE option of the answer), XFR_R_BEHIND, XFR_R_TRANSFERRED (= newer: transfer now) or XFR_R_FAILED. */
 static int xfr_soa_probe(axfr_bg_ctx_t *ctx, const xfr_primary_t *p, const struct sockaddr_storage *master_addr, tsig_key_t *tsig_key,
                          uint32_t our_serial, axfr_session_t *session) {
-  peer_conn_t *const conn = xfr_connect(ctx, p, master_addr);
-  if (!conn) return XFR_R_FAILED;
+  bool later;
+  peer_conn_t *const conn = xfr_connect(ctx, p, master_addr, &later);
+  if (!conn) return later ? XFR_R_DEFERRED : XFR_R_FAILED;
   int result = XFR_R_FAILED;
   tcp_stream_ctx_t *sctx = calloc(1, sizeof(tcp_stream_ctx_t));
   uint8_t req[2048], req_mac[64], *msg = NULL;
@@ -1958,8 +1966,9 @@ static int xfr_soa_probe(axfr_bg_ctx_t *ctx, const xfr_primary_t *p, const struc
     syslog(LOG_INFO, "[AXFR] zone %s: cannot send the SOA query to %s port %d", ctx->domain, p->ip, xfr_port(p));
     xfr_note_failure(ctx, p, "cannot send the SOA query", true);
   } else if (peer_read(conn, sctx, &msg, &msg_len) <= 0) {
+    const char *const tls = peer_end_text(conn);
     syslog(LOG_INFO, "[AXFR] zone %s: no answer to the SOA query from %s port %d", ctx->domain, p->ip, xfr_port(p));
-    xfr_note_failure(ctx, p, "no answer to the SOA query", true);
+    xfr_note_failure(ctx, p, tls ? tls : "no answer to the SOA query", !tls);
   } else {
     uint32_t theirs = 0;
     bool signed_ok = true;
@@ -2016,7 +2025,7 @@ static int xfr_attempt(axfr_bg_ctx_t *ctx, const xfr_primary_t *p, const struct 
   session->idle_secs = ctx->has_eff ? ctx->eff.xfer_idle_in : 0;      /* max-transfer-idle-in (0 = no limit) */
   session->deadline = ctx->has_eff && ctx->eff.xfer_time_in ? time(NULL) + (time_t)ctx->eff.xfer_time_in : 0; /* max-transfer-time-in */
 
-  peer_conn_t *const conn = xfr_connect(ctx, p, master_addr);
+  peer_conn_t *const conn = xfr_connect(ctx, p, master_addr, &session->deferred);
   if (!conn) return -1;
   tcp_stream_ctx_t *stream_ctx = calloc(1, sizeof(tcp_stream_ctx_t));
   if (!stream_ctx) {
@@ -2039,6 +2048,7 @@ static int xfr_attempt(axfr_bg_ctx_t *ctx, const xfr_primary_t *p, const struct 
     axfr_res = handle_axfr_event(conn, ctx->entry, stream_ctx, session, tsig_key,
                                  req_mac_len > 0 ? req_mac : NULL, req_mac_len);
     rcu_aux_thread_unpin();
+    if (axfr_res < 0 && peer_end_text(conn)) xfr_note_failure(ctx, p, peer_end_text(conn), false);      /* (our certificate, say: with TLS 1.3 a primary refuses it behind the handshake) */
   } else {
     syslog(LOG_INFO, "[AXFR] Failed to send request for zone %s to %s port %d", ctx->domain, p->ip, xfr_port(p));
     xfr_note_failure(ctx, p, "cannot send the request", true);
@@ -2114,7 +2124,7 @@ static int xfr_try_primary_with(void *arg, int idx, tsig_key_t *kst) {
     /* request-ixfr no: SOA first, and the AXFR only when the primary is ahead */
     int pr = xfr_soa_probe(ctx, p, &master_addr, tsig_key_ptr, active_serial, &session);
     logev_post(LOGC_XFER_IN, 1, NULL, 0, "[AXFR] zone %s: request-ixfr no: SOA query to primary %s: %s (theirs %u, ours %u)", ctx->domain, p->ip,
-               pr == XFR_R_UPTODATE ? "up to date" : pr == XFR_R_BEHIND ? "the primary is behind" : pr == XFR_R_FAILED ? "failed" : "newer, transferring the whole zone",
+               pr == XFR_R_UPTODATE ? "up to date" : pr == XFR_R_BEHIND ? "the primary is behind" : pr == XFR_R_FAILED ? "failed" : pr == XFR_R_DEFERRED ? "asked later" : "newer, transferring the whole zone",
                session.initial_soa_serial, active_serial);
     if (pr == XFR_R_UPTODATE) {
       pthread_mutex_lock(&ctx->entry->writer_lock);
@@ -2131,9 +2141,9 @@ static int xfr_try_primary_with(void *arg, int idx, tsig_key_t *kst) {
       xfr_ns_release(&master_addr);
       return XFR_R_BEHIND;
     }
-    if (pr == XFR_R_FAILED) {
+    if (pr == XFR_R_FAILED || pr == XFR_R_DEFERRED) {
       xfr_ns_release(&master_addr);
-      return XFR_R_FAILED;
+      return pr;
     }
     probed_newer = true;
   }
@@ -2166,6 +2176,7 @@ static int xfr_try_primary_with(void *arg, int idx, tsig_key_t *kst) {
     axfr_res = xfr_attempt(ctx, p, &master_addr, ext_ver, false, tsig_key_ptr, 0, &session);
   }
   xfr_ns_release(&master_addr);
+  if (axfr_res < 0 && session.deferred) return XFR_R_DEFERRED;
   if (axfr_res > 0 && ctx->entry && !p->no_edns) {   /* edns no asked for nothing, so the answer says nothing about the primary */
     uint8_t learned = xfr_ext_learn(session.is_extended_mode, session.ext_version);
     zone_x_t *lx = zone_x_need(ctx->entry);

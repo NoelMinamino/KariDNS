@@ -78,13 +78,15 @@ SERVER_EXT_SRCS = src/server/xfr/dns_catalog_zone.c src/server/core/dns_dnstap.c
 # the query engine with the policies it calls
 QE_POLICY_SRCS = $(QUERY_ENGINE_SRCS) src/server/query/dns_rrl.c src/server/core/dns_priv_sandbox.c $(SERVER_EXT_SRCS) $(UPDATE_SRCS)
 # what parse_xfr_packet() and the engine behind it link
-PDNS_XFR_DEPS = src/server/xfr/dns_axfr_ixfr.c src/server/xfr/dns_peer.c $(RESP_CONF_SRCS) $(RCU_SRCS) $(QE_POLICY_SRCS) src/zone/dns_zone_image.c
+# what dns_peer.c needs for a peer with `tls`, where a list does not have it from SERVER_STATE_SRCS
+PEER_LINK_SRCS = src/server/core/dns_tls_peer.c src/server/core/dns_tls_link.c src/tls/tls_ring.c src/tls/tls_msg.c
+PDNS_XFR_DEPS = src/server/xfr/dns_axfr_ixfr.c src/server/xfr/dns_peer.c $(PEER_LINK_SRCS) $(RESP_CONF_SRCS) $(RCU_SRCS) $(QE_POLICY_SRCS) src/zone/dns_zone_image.c
 # the same, snapshot first
 ENGINE_SNAPSHOT_SRCS = $(RCU_SRCS) $(RESP_CONF_SRCS) $(QE_POLICY_SRCS) src/server/xfr/dns_axfr_ixfr.c src/server/xfr/dns_peer.c src/zone/dns_zone_image.c
 # the same, sandbox first
-ENGINE_SANDBOX_SRCS = src/server/core/dns_priv_sandbox.c $(RCU_SRCS) $(RESP_CONF_SRCS) $(QUERY_ENGINE_SRCS) src/server/query/dns_rrl.c $(SERVER_EXT_SRCS) $(UPDATE_SRCS) src/server/xfr/dns_axfr_ixfr.c src/server/xfr/dns_peer.c src/zone/dns_zone_image.c
+ENGINE_SANDBOX_SRCS = src/server/core/dns_priv_sandbox.c $(RCU_SRCS) $(RESP_CONF_SRCS) $(QUERY_ENGINE_SRCS) src/server/query/dns_rrl.c $(SERVER_EXT_SRCS) $(UPDATE_SRCS) src/server/xfr/dns_axfr_ixfr.c src/server/xfr/dns_peer.c $(PEER_LINK_SRCS) src/zone/dns_zone_image.c
 # the query engine tests
-ENGINE_TEST_SRCS = $(QUERY_ENGINE_SRCS) $(RCU_SRCS) $(WIRE_SRCS) src/server/query/dns_edns_resp.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c src/lib/dns_utils.c src/lib/dns_log_front.c src/server/query/dns_rrl.c src/server/core/dns_priv_sandbox.c $(SERVER_EXT_SRCS) $(UPDATE_SRCS) src/server/xfr/dns_axfr_ixfr.c src/server/xfr/dns_peer.c src/zone/dns_zone_image.c
+ENGINE_TEST_SRCS = $(QUERY_ENGINE_SRCS) $(RCU_SRCS) $(WIRE_SRCS) src/server/query/dns_edns_resp.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c src/lib/dns_utils.c src/lib/dns_log_front.c src/server/query/dns_rrl.c src/server/core/dns_priv_sandbox.c $(SERVER_EXT_SRCS) $(UPDATE_SRCS) src/server/xfr/dns_axfr_ixfr.c src/server/xfr/dns_peer.c $(PEER_LINK_SRCS) src/zone/dns_zone_image.c
 # the server core: control, logs, database sync, zone store
 SERVER_STATE_SRCS = src/server/core/dns_control.c src/server/core/dns_control_ops.c src/server/core/dns_child_log.c src/server/core/dns_child_sup.c src/server/core/dns_tls_link.c src/server/core/dns_tls_sup.c src/server/core/dns_ctrl_sup.c src/server/core/dns_ctrl_wire.c src/server/core/dns_ctrl_enc.c $(CTL_TXREC_SRCS) $(CTL_KCW_SRCS) src/server/core/dns_tls_conn.c src/server/core/dns_tls_xfer.c src/server/core/dns_tls_peer.c src/server/core/dns_tls_msg.c src/tls/tls_msg.c src/tls/tls_ring.c src/server/core/dns_crash_record.c src/server/core/dns_restart.c src/server/core/dns_log.c src/server/core/dns_log_state.c src/db/dns_db_stream.c src/server/dbsync/dns_db_ingest.c src/server/dbsync/dns_db_recon.c src/server/store/dns_db_store.c src/server/store/dns_xfr_store.c src/server/store/dns_xfr_state.c src/server/core/dns_park.c src/lib/dns_mem_advice.c src/server/store/dns_store_status.c src/server/store/dns_store.c src/server/dbsync/dns_db_install.c
 # the server below it: queries, transfers, snapshots, libraries
@@ -194,7 +196,7 @@ FUZZ_CORE_TARGET = tests/fuzz/fuzz_dns_server_core
 FUZZ_CORE_SRCS = tests/fuzz/fuzz_dns_server_core.c $(SERVER_LIB_SRCS)
 
 FUZZ_QUERY_ENGINE_TARGET = tests/fuzz/fuzz_query_engine
-FUZZ_QUERY_ENGINE_SRCS = tests/fuzz/fuzz_query_engine.c $(SERVER_ENGINE_SRCS)
+FUZZ_QUERY_ENGINE_SRCS = tests/fuzz/fuzz_query_engine.c $(SERVER_ENGINE_SRCS) $(PEER_LINK_SRCS)
 
 FUZZ_XFR_PACKET_TARGET = tests/fuzz/fuzz_xfr_packet
 FUZZ_XFR_PACKET_SRCS = tests/fuzz/fuzz_xfr_packet.c $(PDNS_XFR_DEPS)
@@ -233,7 +235,7 @@ FUZZ_DB_CHECKLINE_TARGET = tests/fuzz/fuzz_db_checkline
 FUZZ_DB_CHECKLINE_SRCS = tests/fuzz/fuzz_db_checkline.c $(CONF_ZFIRST_SRCS) $(CHECK_SRCS)
 
 FUZZ_DYNAMIC_UPDATE_TARGET = tests/fuzz/fuzz_dynamic_update
-FUZZ_DYNAMIC_UPDATE_SRCS = tests/fuzz/fuzz_dynamic_update.c $(UPDATE_SRCS) $(RESP_CONF_SRCS) $(RCU_SRCS) $(QUERY_ENGINE_SRCS) src/server/query/dns_rrl.c src/server/core/dns_priv_sandbox.c $(SERVER_EXT_SRCS) src/server/xfr/dns_axfr_ixfr.c src/server/xfr/dns_peer.c src/zone/dns_zone_image.c
+FUZZ_DYNAMIC_UPDATE_SRCS = tests/fuzz/fuzz_dynamic_update.c $(UPDATE_SRCS) $(RESP_CONF_SRCS) $(RCU_SRCS) $(QUERY_ENGINE_SRCS) src/server/query/dns_rrl.c src/server/core/dns_priv_sandbox.c $(SERVER_EXT_SRCS) src/server/xfr/dns_axfr_ixfr.c src/server/xfr/dns_peer.c $(PEER_LINK_SRCS) src/zone/dns_zone_image.c
 
 FUZZ_ZONE_TARGET = tests/fuzz/fuzz_zone_parser
 FUZZ_ZONE_SRCS = tests/fuzz/fuzz_zone_parser.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_log_front.c $(WIRE_SRCS) src/lib/dns_cidr.c
@@ -242,7 +244,7 @@ FUZZ_ZONE_IMAGE_TARGET = tests/fuzz/fuzz_zone_image
 FUZZ_ZONE_IMAGE_SRCS = tests/fuzz/fuzz_zone_image.c src/zone/dns_zone_image.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_log_front.c $(WIRE_SRCS) src/lib/dns_cidr.c src/config/dns_tsig_acl.c src/config/dns_config_parser.c src/lib/dns_diag.c
 
 FUZZ_ZONE_IMAGE_VALIDATE_TARGET = tests/fuzz/fuzz_zone_image_validate
-FUZZ_ZONE_IMAGE_VALIDATE_SRCS = tests/fuzz/fuzz_zone_image_validate.c $(SERVER_ENGINE_SRCS)
+FUZZ_ZONE_IMAGE_VALIDATE_SRCS = tests/fuzz/fuzz_zone_image_validate.c $(SERVER_ENGINE_SRCS) $(PEER_LINK_SRCS)
 
 FUZZ_JSON_ESCAPE_TARGET = tests/fuzz/fuzz_json_escape
 FUZZ_JSON_ESCAPE_SRCS = tests/fuzz/fuzz_json_escape.c src/lib/dns_diag.c src/lib/dns_json.c
@@ -499,12 +501,12 @@ TEST_ZONEPATHS_SRCS = tests/test_zone_parser_paths.c $(CONF_SRCS) $(TEST_SYSLOG_
 TEST_TINYPATHS_SRCS = tests/test_tinydns_paths.c $(CONF_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_SIG0_SRCS = tests/test_sig0_sign.c $(CONF_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_SNAPREBUILD_SRCS = tests/test_snapshot_rebuild.c $(ENGINE_SANDBOX_SRCS) $(TEST_SYSLOG_QUIET)
-TEST_HASH_SRCS = tests/test_hash_table.c $(ENGINE_SNAPSHOT_SRCS) $(TEST_SYSLOG_QUIET)
+TEST_HASH_SRCS = tests/test_hash_table.c $(ENGINE_SNAPSHOT_SRCS) $(PEER_LINK_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_EPOCH_RCU_SRCS = tests/test_epoch_rcu.c src/server/core/dns_epoch_rcu.c $(TEST_SYSLOG_QUIET)
 TEST_DNSTAP_SRCS = tests/test_dnstap_engine.c src/server/core/dns_dnstap.c $(WIRE_SRCS) src/lib/dns_utils.c src/lib/dns_log_front.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c $(TEST_SYSLOG_QUIET)
 TEST_EDNS_ECS_SRCS = tests/test_edns_ecs_engine.c src/server/query/dns_edns_ecs.c $(WIRE_SRCS) src/lib/dns_utils.c src/lib/dns_log_front.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/zone/dns_zone_image.c $(TEST_SYSLOG_QUIET)
 TEST_RFC_VECTORS_SRCS = tests/test_rfc_vectors.c src/server/query/dns_edns_ecs.c src/server/query/dns_rrl.c $(WIRE_SRCS) src/lib/dns_utils.c src/lib/dns_log_front.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/zone/dns_zone_image.c $(TEST_SYSLOG_QUIET)
-TEST_DYN_UPDATE_SRCS = tests/test_dynamic_update_engine.c $(UPDATE_SRCS) $(RESP_CONF_SRCS) $(RCU_SRCS) $(QUERY_ENGINE_SRCS) src/server/query/dns_rrl.c src/server/core/dns_priv_sandbox.c $(SERVER_EXT_SRCS) src/server/xfr/dns_axfr_ixfr.c src/server/xfr/dns_peer.c src/zone/dns_zone_image.c $(TEST_SYSLOG_QUIET)
+TEST_DYN_UPDATE_SRCS = tests/test_dynamic_update_engine.c $(UPDATE_SRCS) $(RESP_CONF_SRCS) $(RCU_SRCS) $(QUERY_ENGINE_SRCS) src/server/query/dns_rrl.c src/server/core/dns_priv_sandbox.c $(SERVER_EXT_SRCS) src/server/xfr/dns_axfr_ixfr.c src/server/xfr/dns_peer.c $(PEER_LINK_SRCS) src/zone/dns_zone_image.c $(TEST_SYSLOG_QUIET)
 TEST_AXFR_IXFR_SRCS = tests/test_axfr_ixfr_engine.c $(PDNS_XFR_DEPS) $(TEST_SYSLOG_QUIET)
 TEST_RRL_SRCS = tests/test_rrl_engine.c src/server/query/dns_rrl.c $(CONF_ZFIRST_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_QUERY_EXP_SRCS = tests/test_query_engine_expanded.c $(ENGINE_TEST_SRCS) $(TEST_SYSLOG_QUIET)
@@ -513,7 +515,7 @@ TEST_QEPROTO_SRCS = tests/test_query_engine_protocol.c $(ENGINE_TEST_SRCS) $(TES
 RESPONSE_CACHE_TEST_SRCS = tests/test_response_cache.c $(ENGINE_TEST_SRCS)
 VULN_TEST_SRCS = tests/test_vulnerability_fixes.c $(ENGINE_TEST_SRCS)
 
-TEST_CATALOG_SRCS = tests/test_catalog_zone_engine.c src/server/xfr/dns_catalog_zone.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c $(WIRE_SRCS) src/server/query/dns_edns_resp.c src/lib/dns_utils.c src/lib/dns_log_front.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c $(RCU_SRCS) $(QUERY_ENGINE_SRCS) src/server/query/dns_rrl.c src/server/core/dns_priv_sandbox.c src/server/core/dns_dnstap.c src/server/query/dns_edns_ecs.c $(UPDATE_SRCS) src/server/xfr/dns_axfr_ixfr.c src/server/xfr/dns_peer.c src/zone/dns_zone_image.c $(TEST_SYSLOG_QUIET)
+TEST_CATALOG_SRCS = tests/test_catalog_zone_engine.c src/server/xfr/dns_catalog_zone.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c $(WIRE_SRCS) src/server/query/dns_edns_resp.c src/lib/dns_utils.c src/lib/dns_log_front.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c $(RCU_SRCS) $(QUERY_ENGINE_SRCS) src/server/query/dns_rrl.c src/server/core/dns_priv_sandbox.c src/server/core/dns_dnstap.c src/server/query/dns_edns_ecs.c $(UPDATE_SRCS) src/server/xfr/dns_axfr_ixfr.c src/server/xfr/dns_peer.c $(PEER_LINK_SRCS) src/zone/dns_zone_image.c $(TEST_SYSLOG_QUIET)
 TEST_SANDBOX_SRCS = tests/test_snapshot_sandbox_engine.c $(ENGINE_SANDBOX_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_DAG_ITER_SRCS = tests/test_dag_iter.c $(DAG_MOD_SRCS) $(DNS_LIB_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_DAGFORMAT_SRCS = tests/test_dag_format.c $(DAG_MOD_SRCS) $(DAG_TEST_LIB_SRCS) $(TEST_SYSLOG_QUIET)
@@ -540,7 +542,7 @@ TEST_FI_PARSERS_SRCS = tests/test_fi_parsers.c $(FI_COMMON_SRCS) $(CONF_ZFIRST_S
 TEST_FI_WIRE_SRCS = tests/test_fi_wire.c $(FI_COMMON_SRCS) $(WIRE_SRCS) src/lib/dns_utils.c src/lib/dns_log_front.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c $(TEST_SYSLOG_QUIET)
 TEST_FI_SNAPSHOT_SRCS = tests/test_fi_snapshot.c $(FI_COMMON_SRCS) $(ENGINE_SANDBOX_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_FI_XFR_SRCS = tests/test_fi_xfr.c $(FI_COMMON_SRCS) $(PDNS_XFR_DEPS) $(TEST_SYSLOG_QUIET)
-TEST_FI_MISC_SRCS = tests/test_fi_misc.c $(FI_COMMON_SRCS) $(UPDATE_SRCS) $(SERVER_EXT_SRCS) $(RESP_CONF_SRCS) $(RCU_SRCS) $(QUERY_ENGINE_SRCS) src/server/query/dns_rrl.c src/server/core/dns_priv_sandbox.c src/server/xfr/dns_axfr_ixfr.c src/server/xfr/dns_peer.c src/zone/dns_zone_image.c $(TEST_SYSLOG_QUIET)
+TEST_FI_MISC_SRCS = tests/test_fi_misc.c $(FI_COMMON_SRCS) $(UPDATE_SRCS) $(SERVER_EXT_SRCS) $(RESP_CONF_SRCS) $(RCU_SRCS) $(QUERY_ENGINE_SRCS) src/server/query/dns_rrl.c src/server/core/dns_priv_sandbox.c src/server/xfr/dns_axfr_ixfr.c src/server/xfr/dns_peer.c $(PEER_LINK_SRCS) src/zone/dns_zone_image.c $(TEST_SYSLOG_QUIET)
 TEST_FI_DAG_SRCS = tests/test_fi_dag.c $(FI_COMMON_SRCS) $(DAG_MOD_SRCS) $(DAG_TEST_LIB_SRCS) $(TEST_SYSLOG_QUIET)
 
 test_db_stream: $(TEST_DBSTREAM_SRCS)

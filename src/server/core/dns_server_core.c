@@ -481,6 +481,8 @@ __attribute__((unused)) STATIC_TEST bool start_connect_broker(void) {
             setsockopt(sock, SOL_SOCKET, SO_RCVBUF, &req.tcp_opts.rcvbuf, sizeof(int));
           if (req.tcp_opts.sndbuf > 0)
             setsockopt(sock, SOL_SOCKET, SO_SNDBUF, &req.tcp_opts.sndbuf, sizeof(int));
+          const int one = 1;
+          if (req.tcp_opts.for_tls) setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
         }
         /* O-04: 接続の完了はここでは待たない。非ブロッキングで connect() を始めた fd を
          * すぐ返し、完了待ち (と TCP_MAXSEG) は要求側が自分の期限で行う。待っている間に
@@ -584,7 +586,7 @@ static bool broker_finish_connect(int fd, int type, const tcp_sockopts_t *tcp_op
 #else
   (void)type;
 #endif
-  fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) & ~O_NONBLOCK);
+  if (!tcp_opts || !tcp_opts->for_tls) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) & ~O_NONBLOCK);
   return true;
 }
 

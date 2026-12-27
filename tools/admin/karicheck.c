@@ -1439,12 +1439,12 @@ static char *kc_tls_text(int sev, const char *unused, const char *name, const ch
 
 /* One tls statement, by what karidns-tls does with it (tls_ctx.c): the settings, every certificate of cert-file and ca-file, the key.  BIND 9.20: check_tls_defintion() of
  * lib/isccfg/check.c, which looks at the two cipher strings of every statement, and the start of named, which reads the files of those that a listener uses: karidns starts
- * without the others too, so what is wrong with their files is a warning */
-static bool kc_tls_profile(const tls_profile_t *t, bool used) {
+ * without the others too, so what is wrong with their files is a warning.  peer: primaries or NOTIFY targets name it, so the context of a client is made of it, with the CAs that it needs (check, tls_verify_of()) */
+static bool kc_tls_profile(const tls_profile_t *t, bool used, bool peer, tls_verify_t check) {
     const int sev = used ? DIAG_ERROR : DIAG_WARNING;
-    const char *const unused = used ? "" : " (no listener uses this statement)";
+    const char *const unused = used ? "" : peer ? " (karidns starts, and does not reach the primaries and NOTIFY targets that name this statement)" : " (no listener uses this statement)";
     static const char *const file[3] = { "cert-file", "key-file", "ca-file" };
-    const char *const path[3] = { t->cert_file, t->key_file, t->ca_file };
+    const char *const path[3] = { t->cert_file, t->key_file, peer && check == TLS_V_SYSTEM_NAME ? TLS_SYSTEM_CA : t->ca_file };
     char *txt[3] = { NULL, NULL, NULL };
     size_t len[3] = { 0, 0, 0 };
     bool ok = true;
@@ -1456,12 +1456,18 @@ static bool kc_tls_profile(const tls_profile_t *t, bool used) {
     m.session_tickets = 1;
     snprintf(m.ciphers, sizeof(m.ciphers), "%s", t->ciphers ? t->ciphers : "");
     snprintf(m.cipher_suites, sizeof(m.cipher_suites), "%s", t->cipher_suites ? t->cipher_suites : "");
-    /* (a file that is missing was reported; the rest is looked at all the same) */
-    const tls_pem_t pem = { txt[0], txt[0] ? txt[1] : NULL, txt[2], len[0], len[1], len[2] };
-    char info[400], err[400];
-    tls_bad_t bad;
-    SSL_CTX *ctx = tls_ctx_build(&m, &pem, info, sizeof(info), &bad, err, sizeof(err));
-    if (!ctx) {
+    m.check = (uint8_t)check;              /* (the same numbers: dns_tls_sup.c) */
+    /* (a file that is missing was reported; the rest is looked at all the same).  As a listener uses it, and as a connection to a peer does */
+    bool said = false;
+    for (int client = 0; client < 2 && !said; client++) {
+        if (client ? !peer || (path[2] && !txt[2]) : peer && !used) continue;
+        const tls_pem_t pem = { txt[0], txt[0] ? txt[1] : NULL, client || t->ca_file ? txt[2] : NULL, len[0], len[1], len[2] };
+        char info[400], err[400];
+        tls_bad_t bad;
+        SSL_CTX *const ctx = client ? tls_ctx_build_client(&m, &pem, info, sizeof(info), &bad, err, sizeof(err)) : tls_ctx_build(&m, &pem, info, sizeof(info), &bad, err, sizeof(err));
+        SSL_CTX_free(ctx);
+        if (ctx) continue;
+        said = true;
         const bool files = bad == TLS_BAD_CERT || bad == TLS_BAD_KEY || bad == TLS_BAD_CA || bad == TLS_BAD_MATCH;
         if (used || !files) ok = false;
         if (bad == TLS_BAD_CERT || bad == TLS_BAD_KEY || bad == TLS_BAD_CA) {
@@ -1481,7 +1487,6 @@ static bool kc_tls_profile(const tls_profile_t *t, bool used) {
     X509_free(crt);
     BIO_free(b);
     ERR_clear_error();
-    SSL_CTX_free(ctx);
     for (int i = 0; i < 3; i++) {
         if (txt[i]) OPENSSL_cleanse(txt[i], len[i]);
         free(txt[i]);
@@ -1489,17 +1494,58 @@ static bool kc_tls_profile(const tls_profile_t *t, bool used) {
     return ok;
 }
 
+/* A list of primaries or NOTIFY targets: how many have a `tls`, how many have not, and the first that has one without a key */
+static void kc_tls_count(const notify_target_t *t, int n, int *with, int *without, const notify_target_t **unsigned_one) {
+    for (int i = 0; i < n; i++) {
+        if (t[i].via.way != PEER_TLS) {
+            ++*without;
+            continue;
+        }
+        ++*with;
+        if (!t[i].key && !*unsigned_one) *unsigned_one = &t[i];
+    }
+}
+
+/* The peers that are reached over TLS (0.8 A3).  That one is not verified is no finding: it is what the statement says, as in BIND 9.20 */
+static void kc_tls_peers(const server_config_t *cfg) {
+    const view_config_t *v;
+    const zone_config_t *z;
+    const notify_target_t *bare = NULL;
+    bool primaries = false;
+    CONFIG_FOR_EACH_ZONE(cfg, v, z) {
+        const zone_ext_t *const x = zext(z);
+        int with = 0, without = 0;
+        kc_tls_count(x->masters, x->masters_count, &with, &without, &bare);
+        primaries = primaries || with > 0;
+        if (with > 0 && without > 0)
+            dns_diag(DIAG_WARNING, DC_CONF_TLS_PEERS_MIXED, NULL, 0, "Zone '%s': %d of its primaries have a tls and %d have none: whoever answers first gives the zone, also in clear text (RFC 9103 section 11 wants one policy for all)\n",
+                     z->domain, with, without);
+        const notify_target_t *list;
+        const int n = also_notify_effective(cfg, z, v->name, &list);
+        with = without = 0;
+        kc_tls_count(list, n, &with, &without, &bare);
+        const notify_mode_t mode = notify_mode_effective(cfg, z, v->name);
+        if (with > 0 && mode != NOTIFY_MODE_EXPLICIT && mode != NOTIFY_MODE_NO)
+            dns_diag(DIAG_NOTE, DC_CONF_TLS_NOTIFY_CLEAR, NULL, 0, "Zone '%s': also-notify has a tls, and the NS hosts of the zone get a NOTIFY in clear text as well (notify explicit; leaves them out)\n", z->domain);
+    }
+    if (bare)
+        dns_diag(DIAG_NOTE, DC_CONF_TLS_PEERS_UNSIGNED, NULL, 0, "%s (tls '%s'), and maybe others, has no TSIG key: TLS protects a transfer on its way, a key its content (docs/karidns.md)\n", bare->ip, bare->via.tls);
+    if (primaries && cfg->transfers_in_set && cfg->transfers_in > TLS_PEER_XFERS)
+        dns_diag(DIAG_NOTE, DC_CONF_TRANSFERS_IN_TLS, NULL, 0, "options: transfers-in %u: at most %u transfers from primaries with a tls run at the same time, the others wait\n", (unsigned)cfg->transfers_in, TLS_PEER_XFERS);
+}
+
 /* The certificates of the tls statements, as karidns-tls will find them, and the program itself.  false: an error was reported */
 static bool kc_tls_check(const server_config_t *cfg) {
-    bool ok = true;
+    bool ok = true, peers;
+    const uint32_t peer_bits = tls_peer_profiles(cfg, &peers);
     for (int i = 0; i < cfg->tls_profile_count; i++) {
         bool used = false;
         for (int l = 0; l < cfg->tls_listen_count; l++) used = used || cfg->tls_listen[l].profile == i;
-        if (!kc_tls_profile(&cfg->tls_profiles[i], used)) ok = false;
+        if (!kc_tls_profile(&cfg->tls_profiles[i], used, peer_bits >> i & 1, tls_verify_of(cfg, cfg->tls_profiles[i].name))) ok = false;
         if (used && cfg->tls_profiles[i].ca_file && cfg->tls_profiles[i].session_tickets_set && cfg->tls_profiles[i].session_tickets)
             dns_diag(DIAG_NOTE, DC_CONF_TLS_TICKETS, NULL, 0, "tls '%s': session-tickets yes has no effect beside ca-file: the certificate of a client is checked at every connection\n", cfg->tls_profiles[i].name);
     }
-    if (cfg->tls_listen_count > 0) {
+    if (cfg->tls_listen_count > 0 || peers) {
         char err[600];
         int fd = exec_file_open_checked(cfg_tls_proxy_path(cfg), geteuid(), "karidns-tls", "this user", err, sizeof(err));
         if (fd >= 0) close(fd);
@@ -1507,6 +1553,9 @@ static bool kc_tls_check(const server_config_t *cfg) {
             dns_diag(DIAG_ERROR, DC_CONF_TLS_PROGRAM, NULL, 0, "%s; karidns refuses to start\n", err);
             ok = false;
         }
+    }
+    if (peers) kc_tls_peers(cfg);
+    if (cfg->tls_listen_count > 0) {
         struct rlimit rl;
         const unsigned long need = (unsigned long)cfg_tls_clients(cfg) + TLS_FDS_BESIDE;      /* (dns_tls_sup.c clients_possible(); the server says it itself with its own limit) */
         if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_max != RLIM_INFINITY && (unsigned long)rl.rlim_max < need)
@@ -2317,6 +2366,8 @@ KARIDNS_TOOL_FN void kc_db_settings(kc_dbrun_t *r, char **f) {
     if (missing)
         kc_db_sayf(r, 'E', DC_DB_SETTINGS_KEY_UNDEFINED, "the settings name the TSIG key '%s', which is not defined in the configuration (key \"%s\" { ... };); the server refuses the zone",
                    kc_pr(missing), kc_pr(missing));
+    const char *const no_tls = db_settings_missing_tls(&sh->ext, r->cfg);
+    if (no_tls) kc_db_sayf(r, 'E', DC_DB_SETTINGS_TLS_UNDEFINED, DB_SETTINGS_TLS_MISSING "; the server refuses the zone", kc_pr(no_tls));
     if (db_settings_transfer_open(&sh->ext, r->cfg)) kc_db_sayf(r, 'W', DC_DB_SETTINGS_TRANSFER_TLS_OPEN, "%s", DB_SETTINGS_TRANSFER_OPEN);
     kc_db_ceiling(r, &sh->ext);
     zone_ext_shared_unref(sh);

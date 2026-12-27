@@ -1,6 +1,9 @@
 /* dns_peer.c - the connections to primaries and to the targets of a NOTIFY over TCP (dns_peer.h) */
 #include "dns_peer.h"
 #include "dns_priv_sandbox.h"
+#include "dns_tls_link.h"
+#include "dns_tls_peer.h"
+#include "dns_zone_parser.h"
 
 #include <errno.h>
 #include <poll.h>
@@ -11,9 +14,13 @@
 #include <unistd.h>
 
 #define PEER_EXCHANGE_MAX 1024      /* the longest message of peer_exchange(): a signed NOTIFY */
+#define PEER_DIFFER_MS 60000        /* so long karidns-tls may have other settings than the configuration (a reload has not reached it yet); from then on it is a failure, and the next primary is asked */
 
 struct peer_conn_s {
-  int fd;
+  int fd;                                  /* -1: `tls` */
+  tls_peer_t *tls;                         /* NULL: a socket, or the place was given back */
+  int why;                                 /* tls_peer_t.why, kept when the place is given back */
+  uint32_t secs;                           /* `tls`: peer_timeout() */
 };
 
 const char *peer_why_text(peer_why_t why) {
@@ -23,43 +30,168 @@ const char *peer_why_text(peer_why_t why) {
     case PEER_NO_RIGHTS: return "cannot limit the rights of the socket";
     case PEER_NO_MEMORY: return "out of memory";
     case PEER_NO_WAY: return "it is not known whether it is to be reached with TLS: a defect of this server, nothing was sent";
-    case PEER_NO_TLS: return "this version cannot use TLS for it";
+    case PEER_LATER: return "karidns-tls has no place for it at the moment";
+    case PEER_NO_TLS: return "TLS is not possible";
   }
   return "?";
 }
 
+/* The connection of the broker, whoever uses it then */
+static int open_socket(const struct sockaddr_storage *to, const tcp_sockopts_t *o) {
+  struct sockaddr_storage a = *to;
+  return broker_connect_opts(a.ss_family, SOCK_STREAM, (struct sockaddr *)&a, a.ss_family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6), o);
+}
+
 /* A socket, with nothing written on it yet: the one place where one is opened for clear text */
 static peer_why_t open_plain(peer_conn_t *c, const struct sockaddr_storage *to, const tcp_sockopts_t *o) {
-  struct sockaddr_storage a = *to;
-  c->fd = broker_connect_opts(a.ss_family, SOCK_STREAM, (struct sockaddr *)&a, a.ss_family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6), o);
+  c->fd = open_socket(to, o);
   if (c->fd < 0) return PEER_UNREACHABLE;
   if (limit_client_socket_rights(c->fd)) return PEER_OPENED;      /* (else logged: a socket with wide rights is not used) */
   close(c->fd);
   return PEER_NO_RIGHTS;
 }
 
-peer_conn_t *peer_open(const peer_via_t *via, const struct sockaddr_storage *to, const tcp_sockopts_t *o, peer_why_t *why) {
+/* ---- tls ---- */
+
+/* What the tls statement of this name says in the configuration in force: the one place that decides what is checked about a peer.  false: *no */
+static bool wanted(const char *name, const struct sockaddr_storage *to, tls_dial_msg_t *w, peer_fail_t *no) {
+  memset(w, 0, sizeof(*w));
+  snprintf(w->profile, sizeof(w->profile), "%s", name);
+  if (to->ss_family == AF_INET6) memcpy(w->addr, &((const struct sockaddr_in6 *)(const void *)to)->sin6_addr, 16);
+  else memcpy(w->addr, &((const struct sockaddr_in *)(const void *)to)->sin_addr, 4);
+  w->v6 = to->ss_family == AF_INET6;
+  rcu_aux_read_lock();
+  server_config_t *const cfg = acquire_config_snapshot();
+  w->check = (uint32_t)tls_verify_of(cfg, name);      /* (the same numbers: dns_tls_sup.c) */
+  for (int i = 0; cfg && i < cfg->tls_profile_count; i++) {
+    const tls_profile_t *const t = &cfg->tls_profiles[i];
+    if (strcasecmp(t->name, name) != 0) continue;
+    snprintf(w->host, sizeof(w->host), "%s", t->remote_hostname ? t->remote_hostname : "");
+    w->ca_path = t->ca_file ? calc_fnv1a_str(t->ca_file) : 0;
+  }
+  release_config_snapshot(cfg);
+  rcu_aux_read_unlock();
+  no->text = w->check == TLS_CHECK_UNSET ? "its tls statement is not in the configuration"
+             : g_tls_cli.off             ? "karidns-tls could not be started after the crash of the server: a restart is needed"
+             : !g_tls_cli.wanted         ? "karidns-tls is not started for it: the first `tls` of a primary or a NOTIFY target needs a restart of the server"
+                                         : NULL;
+  return no->text == NULL;
+}
+
+/* Has karidns-tls had other settings for too long?  now 0: it has not */
+static bool differs_for_long(int64_t now) {
+  static _Atomic int64_t since;            /* (one for all statements: they come with one reload) */
+  int64_t s = atomic_load_explicit(&since, memory_order_relaxed);
+  if (now == 0) {
+    if (s) atomic_store_explicit(&since, 0, memory_order_relaxed);
+    return false;
+  }
+  if (s == 0) atomic_store_explicit(&since, s = now, memory_order_relaxed);
+  return now - s >= PEER_DIFFER_MS;
+}
+
+static peer_why_t tls_failed(int why, uint64_t note, peer_fail_t *no) {
+  no->tls = why;
+  no->note = note;
+  no->text = tls_peer_why_text(why);
+  if (why == TLS_E_LINK || why == TLS_E_FULL || (why == TLS_E_SETTINGS && !differs_for_long(dns_mono_ms()))) return PEER_LATER;
+  return PEER_NO_TLS;
+}
+
+/* The socket goes to karidns-tls with what is to be checked, and only when that says that it was, there is a connection.  Between the broker and karidns-tls this process holds a socket on which it could
+ * write in clear: it is closed here on every way out, and nobody else sees it */
+static peer_why_t open_tls(peer_conn_t *c, const char *name, const struct sockaddr_storage *to, const tcp_sockopts_t *o, peer_for_t who, peer_fail_t *no) {
+  tls_dial_msg_t w;
+  tls_up_msg_t up;
+  int why;
+  if (!wanted(name, to, &w, no)) return PEER_NO_TLS;
+  /* is there a place at all?  It is taken again when the connection is there: a peer that does not answer must not hold one */
+  tls_peer_t *p = tls_peer_take(who != PEER_FOR_TRANSFER, who == PEER_FOR_NOTIFY_KNOWN, &why);
+  if (!p) return tls_failed(why, 0, no);
+  tls_peer_give(p);
+  tcp_sockopts_t t = *o;
+  t.for_tls = 1;
+  const int fd = open_socket(to, &t);
+  if (fd < 0) return PEER_UNREACHABLE;
+  if (!limit_tls_socket_rights(fd)) {
+    close(fd);
+    return PEER_NO_RIGHTS;
+  }
+  p = tls_peer_take(who != PEER_FOR_TRANSFER, who == PEER_FOR_NOTIFY_KNOWN, &why);
+  const bool passed = p && tls_peer_dial(p, &w, fd);
+  close(fd);
+  if (!p) return tls_failed(why, 0, no);
+  if (passed && tls_peer_up(p, &up)) {
+    (void)differs_for_long(0);
+    c->tls = p;
+    return PEER_OPENED;
+  }
+  const peer_why_t r = tls_failed(p->why, p->note, no);
+  tls_peer_give(p);
+  return r;
+}
+
+/* ---- both ---- */
+
+peer_conn_t *peer_open(const peer_via_t *via, const struct sockaddr_storage *to, const tcp_sockopts_t *o, peer_for_t who, peer_fail_t *no) {
   peer_conn_t *const c = calloc(1, sizeof(*c));
-  *why = !c ? PEER_NO_MEMORY : via->way == PEER_PLAIN ? open_plain(c, to, o) : via->way == PEER_TLS ? PEER_NO_TLS : PEER_NO_WAY;
-  if (*why == PEER_OPENED) return c;
+  memset(no, 0, sizeof(*no));
+  if (c) c->fd = -1;
+  no->why = !c ? PEER_NO_MEMORY : via->way == PEER_PLAIN ? open_plain(c, to, o) : via->way == PEER_TLS ? open_tls(c, via->tls, to, o, who, no) : PEER_NO_WAY;
+  if (no->why == PEER_OPENED) return c;
+  if (!no->text) no->text = peer_why_text(no->why);
   free(c);
   return NULL;
 }
 
+void peer_done(peer_conn_t *c) {
+  if (!c->tls) return;
+  c->why = c->tls->why;
+  tls_peer_give(c->tls);
+  c->tls = NULL;
+}
+
 void peer_close(peer_conn_t *c) {
-  close(c->fd);
+  peer_done(c);
+  if (c->fd >= 0) close(c->fd);
   free(c);
 }
 
+const char *peer_end_text(const peer_conn_t *c) {
+  const int why = c->tls ? c->tls->why : c->why;
+  switch (why) {
+    case TLS_E_RUNS: case TLS_E_CLOSED: case TLS_E_LOST: case TLS_E_IDLE: case TLS_E_UNTIL: return NULL;      /* (as over TCP) */
+    default: return tls_peer_why_text(why);
+  }
+}
+
 void peer_timeout(peer_conn_t *c, uint32_t secs, bool both) {
+  c->secs = secs;
+  if (c->fd < 0) return;
   const struct timeval tv = { .tv_sec = (time_t)secs };
   setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
   if (both) setsockopt(c->fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
 
-bool peer_send(peer_conn_t *c, const uint8_t *msg, size_t len) { return send(c->fd, msg, len, 0) == (ssize_t)len; }
+bool peer_send(peer_conn_t *c, const uint8_t *msg, size_t len) {
+  if (c->fd >= 0) return send(c->fd, msg, len, 0) == (ssize_t)len;
+  return c->tls && len > 2 && tls_peer_send(c->tls, msg + 2, len - 2);
+}
 
-int peer_read(peer_conn_t *c, tcp_stream_ctx_t *ctx, uint8_t **msg, uint16_t *len) { return read_dns_tcp_message(c->fd, ctx, msg, len); }
+int peer_read(peer_conn_t *c, tcp_stream_ctx_t *ctx, uint8_t **msg, uint16_t *len) {
+  if (!c->tls) return read_dns_tcp_message(c->fd, ctx, msg, len);
+  _Static_assert(sizeof(ctx->buf) >= TLS_FRAME_MAX, "every message fits");
+  int64_t until = 0;
+  if (ctx->read_deadline) {                /* (a time of the clock on the wall) */
+    const time_t left = ctx->read_deadline - time(NULL);
+    until = dns_mono_ms() + (left > 0 ? (int64_t)left * 1000 : 1);
+  }
+  const uint32_t n = tls_peer_read(c->tls, ctx->buf, (int64_t)c->secs * 1000, until);
+  if (n == 0) return c->tls->why == TLS_E_IDLE || c->tls->why == TLS_E_UNTIL ? 0 : -1;
+  *msg = ctx->buf;
+  *len = (uint16_t)n;
+  return 1;
+}
 
 /* Wait until fd is ready for ev or deadline_ms (CLOCK_MONOTONIC) has passed */
 static int notify_tcp_wait(int fd, short ev, int64_t deadline_ms) {
@@ -118,6 +250,7 @@ int peer_exchange(peer_conn_t *c, const uint8_t *msg, size_t len, uint8_t *resp,
 #ifdef KARIDNS_UNIT_TEST
 peer_conn_t *peer_test_fd(int fd) {
   static _Thread_local peer_conn_t c;
+  memset(&c, 0, sizeof(c));
   c.fd = fd;
   return &c;
 }

@@ -1184,6 +1184,10 @@ static inline uint16_t config_nocookie_udp_size(const server_config_t *cfg, cons
 /* B7a: the first TSIG key name that the settings x of a DB zone name (allow-transfer key, allow-update name, tsig-key) and
  * cfg does not define in a key {} block, or NULL when all exist */
 const char *db_settings_missing_key(const zone_ext_t *x, const server_config_t *cfg);
+/* The same for a `tls` of its primaries or also-notify: the name of a statement that karidns.conf does not have, or that allows TLSv1.2 only.  "ephemeral" needs no statement of its own, but karidns-tls
+ * runs for the zones of a database only when there is any (tls_peer_profiles()): then it is returned too.  NULL: none is missing */
+const char *db_settings_missing_tls(const zone_ext_t *x, const server_config_t *cfg);
+#define DB_SETTINGS_TLS_MISSING "the settings name the tls statement '%s', which karidns.conf does not have, or which allows TLSv1.2 only (ephemeral: karidns.conf needs a tls statement, whatever its name)"
 /* ... or that they have an `allow-transfer transport tls` with addresses, without a key and without a listener that has a ca-file: in karidns.conf an error (RFC 9103 7.5); here every transfer of the
  * zone is refused, and somebody has to say why */
 #define DB_SETTINGS_TRANSFER_OPEN "its allow-transfer transport tls names no key, and no listener has a ca-file: every transfer of the zone is refused (RFC 9103 section 7.5)"
@@ -1303,7 +1307,8 @@ int config_target_port(const server_config_t *cfg, int port, peer_way_t way);
 /* What is checked about the peer behind a `tls <name>` (BIND 9.20: neither ca-file nor remote-hostname, or `tls ephemeral`: nothing).  TLS_V_UNSET: there is no such statement; the peer is not to be used */
 typedef enum { TLS_V_UNSET = 0, TLS_V_NONE, TLS_V_CA_NAME, TLS_V_CA_ADDR, TLS_V_SYSTEM_NAME } tls_verify_t;
 tls_verify_t tls_verify_of(const server_config_t *cfg, const char *name);
-/* The tls statements (bits: their places in tls_profiles) that primaries and NOTIFY targets name.  *any: there is such a peer, be it one with `tls ephemeral` */
+/* The tls statements (bits: their places in tls_profiles) that primaries and NOTIFY targets name.  *any: there is such a peer, be it one with `tls ephemeral`.  With `database { }` every statement counts:
+ * the settings of its zones can name them, and nobody reads those before the server runs */
 uint32_t tls_peer_profiles(const server_config_t *cfg, bool *any);
 void config_pin_directory(const char *dir);
 void config_unpin_directory(void);

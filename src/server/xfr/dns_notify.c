@@ -344,10 +344,10 @@ static bool notify_tcp_attempt(notify_pending_t *p, unsigned *rcode, char *why, 
     memcpy(o.src, p->src, sizeof(o.src));
   }
   int64_t deadline = dns_mono_ms() + p->tcp_timeout_ms;
-  peer_why_t no;
-  peer_conn_t *const conn = peer_open(&p->via, &p->dest, &o, &no);
+  peer_fail_t no;
+  peer_conn_t *const conn = peer_open(&p->via, &p->dest, &o, PEER_FOR_NOTIFY, &no);
   if (!conn) {
-    snprintf(why, whysz, "%s%s", peer_why_text(no), no == PEER_UNREACHABLE && p->has_src ? " (from the configured notify source address)" : "");
+    snprintf(why, whysz, "%s%s", no.text, no.why == PEER_UNREACHABLE && p->has_src ? " (from the configured notify source address)" : "");
     return false;
   }
   uint8_t resp[NOTIFY_TCP_RESP_MAX];

@@ -1105,8 +1105,13 @@ static bool check_settings_against_config(const zone_ext_shared_t *sh, const cha
   bool ok = true;
   rcu_aux_read_lock();
   const server_config_t *cfg = acquire_config_snapshot();
-  const char *missing = db_settings_missing_key(&sh->ext, cfg);
-  if (missing) {
+  const char *missing = db_settings_missing_key(&sh->ext, cfg), *const no_tls = db_settings_missing_tls(&sh->ext, cfg);
+  if (no_tls) {
+    char shown[72];
+    sane_copy(shown, sizeof(shown), no_tls, strlen(no_tls));
+    snprintf(why, whylen, DB_SETTINGS_TLS_MISSING, shown);
+    ok = false;
+  } else if (missing) {
     char shown[72];
     sane_copy(shown, sizeof(shown), missing, strlen(missing));
     snprintf(why, whylen, "the settings name the TSIG key '%s', which is not defined in karidns.conf", shown);
@@ -4750,6 +4755,13 @@ static bool reeval_cb(void *ud, const char *view, const dbreg_zone_t *z) {
                           "the ACL that names it refuses everybody until the key is back", z->name, view, shown);
     }
   }
+  const char *const no_tls = db_settings_missing_tls(x, c->cfg);
+  if (no_tls && c->logged < 20) {
+    c->logged++;
+    char shown[72];
+    sane_copy(shown, sizeof(shown), no_tls, strlen(no_tls));
+    syslog(LOG_WARNING, "[DB] zone '%s' (view '%s'): " DB_SETTINGS_TLS_MISSING "; nothing is sent to the peers that name it", z->name, view, shown);
+  }
   return true;
 }
 
@@ -8014,6 +8026,8 @@ static void settings_status(status_ctx_t *c, const zone_db_entry_t *e) {
     if (missing)
       st_append(c, "  settings error: the TSIG key '%.64s' is not defined in karidns.conf; the ACL that names it refuses everybody\n",
                 missing);
+    const char *const no_tls = db_settings_missing_tls(x, c->cfg);
+    if (no_tls) st_append(c, "  settings error: " DB_SETTINGS_TLS_MISSING "; nothing is sent to the peers that name it\n", no_tls);
   }
 }
 

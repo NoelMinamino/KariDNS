@@ -30,7 +30,6 @@
 #define TLS_CHAN_ROOM (512 * 256)          /* of the channel: about 512 connections that karidns-tls has not taken yet (a datagram with a descriptor counts about 100 octets) */
 #define TLS_SUP_STOP_MS 10000              /* (the messages on their way get that long) */
 #define TLS_AS_MAX (512ull << 20)
-#define TLS_SYSTEM_CA "/etc/ssl/cert.pem"  /* what OpenSSL of FreeBSD looks at (X509_get_default_cert_file()): made by certctl(8) on 15, by the package ca_root_nss on 14 */
 #define TLS_NICE 10                        /* no limit: with any nice it gets a whole CPU when it wants one, and a server that has none to spare loses UDP beside a flood of handshakes.  With one CPU and
                                             * 40,000 UDP queries/s the p99 is 0.1 ms beside a flood, and 1 ms without this */
 

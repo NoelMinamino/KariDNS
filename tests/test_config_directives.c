@@ -3875,7 +3875,8 @@ static void test_also_notify_bind(void) {
         }
         expect_db_reject("also-notify { 192.0.2.1 key k; };", "key");
         expect_db_reject("also-notify { somelist; };", "not an IP");
-        expect_db_reject("also-notify { 192.0.2.1 tls t; };", "also-notify");
+        expect_db_reject("also-notify { 192.0.2.1 tls none; };", "also-notify");
+        expect_db_reject("also-notify { 192.0.2.1 tls t; };\nalso-notify { 192.0.2.2; };", "would be replaced by that of the zone itself");
         expect_db_reject("also-notify { 192.0.2.1 };", "also-notify");
     }
 
@@ -3903,7 +3904,13 @@ static void test_also_notify_bind(void) {
     expect_an_error("port on a list name", "options { also-notify { l port 5300; }; }; remote-servers l { 192.0.2.1; };", "takes no port");
     expect_an_error("two keys", AN_KEY "options { also-notify { 192.0.2.1 key k1 key k1; }; };", "two keys");
     expect_an_error("key without name", "options { also-notify { 192.0.2.1 key; }; };", "expected a key name");
-    expect_an_error("tls", "options { also-notify { 192.0.2.1 tls t; }; };", "'tls' is not supported");
+    expect_an_error("tls", "options { also-notify { 192.0.2.1 tls t; }; };", "tls 't' is not defined");
+    expect_an_error("tls none", "options { also-notify { 192.0.2.1 tls none; }; };", "'tls none' is not possible here");
+    expect_an_error("tls twice", "options { also-notify { 192.0.2.1 tls ephemeral tls ephemeral; }; };", "has two 'tls'");
+    expect_an_error("tls without a name", "options { also-notify { 192.0.2.1 tls; }; };", "expected the name of a tls statement");
+    expect_an_error("tls without a list", "remote-servers r { 192.0.2.1; }; options { also-notify { r tls t; }; };", "tls 't' is not defined");
+    expect_an_error("tls in a list that nobody names", "remote-servers r { 192.0.2.1 tls t; };", "tls 't' is not defined");
+    expect_an_error("tls with TLSv1.2 only", "tls t { protocols { TLSv1.2; }; }; options { also-notify { 192.0.2.1 tls t; }; };", "allows TLSv1.2 only");
     expect_an_error("source then junk", "options { also-notify source 192.0.2.5 foo { 192.0.2.1; }; };", "expected '{'");
     expect_an_error("source of the wrong family", "options { also-notify source 2001:db8::5 { 192.0.2.1; }; };", "not an IPv4 address");
     expect_an_error("junk after element", "options { also-notify { 192.0.2.1 foo; }; };", "unexpected 'foo'");
@@ -3964,7 +3971,7 @@ static void test_primaries_and_notify_mode(void) {
     expect_an_error("prefix in also-notify is not an address", "options { also-notify { 10.0.0.0/8; }; };", "'10.0.0.0/8'");
     expect_an_error("unknown primaries list", "zone \"s.test\" { type slave;\n primaries { nolist; }; };", "line 2|zone 's.test.' primaries|'nolist'");
     expect_an_error("primaries key undefined", "zone \"s.test\" { type slave;\n masters { 192.0.2.1 key nokey; }; };", "line 2|key 'nokey' is not defined");
-    expect_an_error("primaries tls", "zone \"s.test\" { type slave; primaries { 192.0.2.1 tls t; }; };", "'tls' is not supported");
+    expect_an_error("primaries tls", "zone \"s.test\" { type slave; primaries { 192.0.2.1 tls t; }; };", "tls 't' is not defined");
     expect_an_error("primaries source-v6 with an IPv4 address", "zone \"s.test\" { type slave; primaries source-v6 192.0.2.9 { 192.0.2.1; }; };", "not an IPv6 address");
     expect_an_error("primaries syntax", "zone \"s.test\" { type slave;\n primaries { 192.0.2.1 }; };", "line 2|zone 's.test.' primaries|expected ';'");
     expect_an_error("primaries port on a name", "zone \"s.test\" { type slave; primaries { l port 5; }; }; remote-servers l { 192.0.2.1; };", "takes no port");
@@ -3978,7 +3985,33 @@ static void test_primaries_and_notify_mode(void) {
         }
         expect_db_reject("masters { 192.0.2.1 key k; };", "key");
         expect_db_reject("primaries { somelist; };", "not an IP");
-        expect_db_reject("masters { 192.0.2.1 tls t; };", "masters");
+        expect_db_reject("masters { 192.0.2.1 tls none; };", "masters");
+        expect_db_reject("primaries { 192.0.2.1 tls t; };\nmasters { 192.0.2.1; };", "which comes from domains.master and cannot say 'tls'");
+        {   /* the name of a tls statement is looked up when the settings are used */
+            char terr[200];
+            static const char *const text[] = { "primaries { 192.0.2.1 tls T; };", "also-notify { 192.0.2.1 tls old; };", "also-notify { 192.0.2.1 tls gone; };", "also-notify { 192.0.2.1 tls ephemeral; };", "also-notify { 192.0.2.1; };" };
+            tls_profile_t tp[2];
+            memset(tp, 0, sizeof(tp));
+            snprintf(tp[0].name, sizeof(tp[0].name), "t");
+            snprintf(tp[1].name, sizeof(tp[1].name), "old");
+            tp[1].protocols = TLS_PROTO_1_2;
+            server_config_t none, two;
+            memset(&none, 0, sizeof(none));
+            memset(&two, 0, sizeof(two));
+            two.tls_profiles = tp;
+            two.tls_profile_count = 2;
+            static const char *const with_none[] = { "T", "old", "gone", "ephemeral", NULL }, *const with_two[] = { NULL, "old", "gone", NULL, NULL };
+            for (int i = 0; i < 5; i++) {
+                zone_ext_shared_t *ts = db_parse_quiet(text[i], terr, sizeof(terr));
+                CHECK(ts != NULL);
+                if (!ts) continue;
+                const char *const a = db_settings_missing_tls(&ts->ext, &none), *const b = db_settings_missing_tls(&ts->ext, &two);
+                CHECK(a == with_none[i] || (a && with_none[i] && strcmp(a, with_none[i]) == 0));
+                CHECK(b == with_two[i] || (b && with_two[i] && strcmp(b, with_two[i]) == 0));
+                zone_ext_shared_unref(ts);
+            }
+            CHECK(db_settings_missing_tls(NULL, &none) == NULL);
+        }
     }
 
     /* notify */

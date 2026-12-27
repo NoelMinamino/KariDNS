@@ -630,7 +630,32 @@ static void test_default_port(void) {
         if (m) free_zone_config(m);
     }
     free_server_config_fields(&c);
-    CHECK(!parse_cap("tls x { }; zone \"a.test\" { type secondary; primaries { 192.0.2.1 tls x; }; };", &c, err, sizeof(err)));      /* (not yet) */
+    /* tls: the element's own, else that of the list that names it (the innermost says it); its port is tls-port unless one is written there or at a list */
+    CHECK(parse_cap("tls x { }; tls y { }; options { tls-port 8853; port 5353; also-notify { 192.0.2.6 tls ephemeral; }; };"
+                    "remote-servers rl { r2; 192.0.2.8; 192.0.2.9 port 99; }; remote-servers r2 { 192.0.2.10 tls y; 192.0.2.11; }; remote-servers rp port 77 { 192.0.2.12; };"
+                    "zone \"a.test\" { type secondary; primaries { 192.0.2.1 port 853 key k tls X; rl tls x; rp tls y; 192.0.2.2; }; also-notify { rl; }; };"
+                    "key \"k\" { algorithm hmac-sha256; secret \"c2VjcmV0\"; };", &c, err, sizeof(err)));
+    z = config_find_zone_any_view(&c, "a.test.");
+    static const struct { const char *ip; int port; const char *tls; } peers[] = { { "192.0.2.1", 853, "X" }, { "192.0.2.10", 8853, "y" }, { "192.0.2.11", 8853, "x" }, { "192.0.2.8", 8853, "x" },
+                                                                                  { "192.0.2.9", 99, "x" }, { "192.0.2.12", 77, "y" }, { "192.0.2.2", 5353, NULL } };
+    CHECK(z && zext(z)->masters_count == 7 && zext(z)->also_notify_count == 4);
+    for (int i = 0; z && i < zext(z)->masters_count && i < 7; i++) {
+        const notify_target_t *const t = &zext(z)->masters[i];
+        CHECK(strcmp(t->ip, peers[i].ip) == 0 && t->port == peers[i].port && t->via.way == (peers[i].tls ? PEER_TLS : PEER_PLAIN) && strcmp(t->via.tls, peers[i].tls ? peers[i].tls : "") == 0);
+    }
+    if (z && zext(z)->also_notify_count == 4)              /* (the same lists, named without a tls) */
+        CHECK(zext(z)->also_notify[0].via.way == PEER_TLS && zext(z)->also_notify[0].port == 8853 && zext(z)->also_notify[1].via.way == PEER_PLAIN && zext(z)->also_notify[1].port == 5353 &&
+              zext(z)->also_notify[2].via.way == PEER_PLAIN && zext(z)->also_notify[3].via.way == PEER_PLAIN);
+    CHECK(c.also_notify_count == 1 && c.also_notify[0].via.way == PEER_TLS && strcmp(c.also_notify[0].via.tls, "ephemeral") == 0 && c.also_notify[0].port == 8853);
+    bool any = false;
+    CHECK(tls_peer_profiles(&c, &any) == 3 && any);
+    free_server_config_fields(&c);
+    /* with a database every statement counts: the settings of its zones can name them */
+    CHECK(parse_cap("tls x { }; tls y { }; tls z { };", &c, err, sizeof(err)) && tls_peer_profiles(&c, &any) == 0 && !any);
+    c.database.enabled = true;
+    CHECK(tls_peer_profiles(&c, &any) == 7 && any);
+    c.database.enabled = false;
+    free_server_config_fields(&c);
 
     /* what is checked about the peer goes by the words that were written (BIND 9.20.31: ten runs) */
     CHECK(parse_cap("tls n { }; tls own { cert-file \"/c\"; key-file \"/k\"; }; tls ca { ca-file \"/a\"; }; tls both { remote-hostname \"p.example.test\"; ca-file \"/a\"; };"

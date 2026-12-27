@@ -93,7 +93,11 @@ X (CONF_TLS_CIPHERS, "conf.tls.ciphers", 'E', "ciphers or cipher-suites of a tls
 X (CONF_TLS_EXPIRED, "conf.tls.expired", 'W', "the certificate of a tls statement has expired or is not valid yet")
 X (CONF_TLS_TICKETS, "conf.tls.tickets", 'N', "session-tickets yes in a tls statement with a ca-file: a listener gives no tickets then")
 X (CONF_TLS_CLIENTS, "conf.tls.clients", 'W', "tls-clients needs more open files than this process may have: under the same limit karidns takes fewer clients over TLS")
-X (CONF_TLS_PROGRAM, "conf.tls.program", 'E', "karidns-tls, the program of the DNS-over-TLS listeners, is missing or fails the ownership, mode or execute checks")
+X (CONF_TLS_PROGRAM, "conf.tls.program", 'E', "karidns-tls, the program for DNS over TLS, is missing or fails the ownership, mode or execute checks")
+X (CONF_TLS_PEERS_MIXED, "conf.tls.peers-mixed", 'W', "a secondary zone has primaries with tls and others without: it is transferred in clear text when one of those answers")
+X (CONF_TLS_PEERS_UNSIGNED, "conf.tls.peers-unsigned", 'N', "a primary or NOTIFY target has a tls and no TSIG key: only TSIG protects the content of a zone from end to end")
+X (CONF_TLS_NOTIFY_CLEAR, "conf.tls.notify-clear", 'N', "also-notify has a tls, and the NS hosts of the zone get their NOTIFY in clear text all the same: notify explicit leaves them out")
+X (CONF_TRANSFERS_IN_TLS, "conf.transfers-in-tls", 'N', "transfers-in is above 32, and at most 32 transfers from primaries with tls run at the same time")
 X (CONF_REMOTE_CONTROL_USER, "conf.remote-control.user", 'E', "user or tx-user of remote-control does not exist, is root, or is the user of something else")
 X (CONF_REMOTE_CONTROL_PROGRAM, "conf.remote-control.program", 'E', "karidns-ctrl or karidns-ctrl-tx is missing or fails the ownership, mode or execute checks")
 X (CONF_REMOTE_CONTROL_SELF_TEST, "conf.remote-control.self-test", 'E', "karidns-ctrl does not pass its self-test: its OpenSSL has no ML-KEM and ML-DSA")
@@ -382,6 +386,7 @@ X (DB_SETTINGS_PROFILE, "db.settings.profile", 'E', "the settings text of a prof
 X (DB_SETTINGS_ZONE, "db.settings.zone", 'E', "the settings of a zone do not parse")
 X (DB_SETTINGS_COMBINED, "db.settings.combined", 'E', "the settings of a profile and of its zone together do not parse")
 X (DB_SETTINGS_KEY_UNDEFINED, "db.settings.key-undefined", 'E', "the settings name a TSIG key that is not defined")
+X (DB_SETTINGS_TLS_UNDEFINED, "db.settings.tls-undefined", 'E', "the settings name a tls statement that is not defined, or that allows TLSv1.2 only")
 X (DB_SETTINGS_TRANSFER_TLS_OPEN, "db.settings.transfer-tls-open", 'W', "an allow-transfer transport tls without a key and no listener with a ca-file: every transfer of the zone is refused")
 
 /* ---- db: the ZoneImporter (dns_zone_import.c) and the ZoneExporter (dns_zone_export.c) ---- */

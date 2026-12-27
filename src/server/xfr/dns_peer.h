@@ -6,7 +6,10 @@
  *
  * peer_open() is the only function that opens one (tests/check_peer_open.pl).  How the peer is reached is a value that comes from the configuration with its address (peer_via_t): a copy that forgot it is PEER_UNSET,
  * and that is refused.  So clear text goes only where the configuration says so, never because something is missing.
- * Behind the connection may be a socket, or (`tls`) a channel to karidns-tls: only dns_peer.c knows.
+ * Behind the connection may be a socket, or (`tls`) a place of karidns-tls (dns_tls_peer.h): only dns_peer.c knows.
+ *
+ * With `tls` the value names a tls statement and nothing else.  What is checked about the peer comes from that statement in the configuration in force when the connection is made, so no copy of an older
+ * one can weaken it, and a name that is gone is refused.  When karidns-tls does not run, or cannot do what the statement says, there is no connection; never one in clear text.
  */
 
 #include "dns_server_internal.h"
@@ -18,18 +21,31 @@ typedef enum {
   PEER_NO_RIGHTS,          /* the rights of the socket cannot be limited (logged) */
   PEER_NO_MEMORY,
   PEER_NO_WAY,             /* PEER_UNSET: a defect of the server */
-  PEER_NO_TLS              /* `tls`: not possible in this version */
+  PEER_LATER,              /* `tls`: karidns-tls does not run at the moment, or all of its places are in use: nothing was tried, ask again soon */
+  PEER_NO_TLS              /* `tls`: the peer was refused, or there is no way to it with TLS.  text says why */
 } peer_why_t;
 const char *peer_why_text(peer_why_t why);
+typedef struct {
+  peer_why_t why;
+  const char *text;        /* a constant */
+  int tls;                 /* PEER_NO_TLS: a tls_end_why_t or one beside it (dns_tls_peer.h); 0: the reason is in this server */
+  uint64_t note;           /* the number that belongs to it */
+} peer_fail_t;
+/* For whom: the places of karidns-tls are shared out by that */
+typedef enum { PEER_FOR_TRANSFER = 0, PEER_FOR_NOTIFY, PEER_FOR_NOTIFY_KNOWN } peer_for_t;
 
-/* NULL: why says it.  Blocks for o->connect_timeout_ms at most (0: BROKER_CONNECT_TIMEOUT_MS) */
-peer_conn_t *peer_open(const peer_via_t *via, const struct sockaddr_storage *to, const tcp_sockopts_t *o, peer_why_t *why);
+/* NULL: *no says why.  Blocks for o->connect_timeout_ms at most (0: BROKER_CONNECT_TIMEOUT_MS), and with `tls` for the handshake too, TLS_PEER_UP_MS at most */
+peer_conn_t *peer_open(const peer_via_t *via, const struct sockaddr_storage *to, const tcp_sockopts_t *o, peer_for_t who, peer_fail_t *no);
+/* Nothing more is read or sent: with `tls` the place is free again (somebody may wait for it), and peer_close() still has to come.  Once or not at all */
+void peer_done(peer_conn_t *c);
 void peer_close(peer_conn_t *c);
+/* Why peer_read() or peer_send() gave nothing, when that is a matter of TLS: a constant text; NULL: it is not (closed, reset, a time limit).  Until peer_close() */
+const char *peer_end_text(const peer_conn_t *c);
 /* The longest wait of peer_read() for the next octets, and of peer_send() when both is true */
 void peer_timeout(peer_conn_t *c, uint32_t secs, bool both);
 /* msg: with its two octets of length in front (RFC 1035 4.2.2) */
 bool peer_send(peer_conn_t *c, const uint8_t *msg, size_t len);
-/* As read_dns_tcp_message() */
+/* As read_dns_tcp_message(): 1, 0: the time is up, -1 */
 int peer_read(peer_conn_t *c, tcp_stream_ctx_t *ctx, uint8_t **msg, uint16_t *len);
 enum { NOTIFY_TCP_OK = 0, NOTIFY_TCP_TIMEOUT, NOTIFY_TCP_IO, NOTIFY_TCP_CLOSED, NOTIFY_TCP_BAD_LENGTH };
 int notify_tcp_roundtrip(int fd, const uint8_t *msg, size_t len, uint8_t *resp, size_t cap, size_t *resp_len, int timeout_ms);

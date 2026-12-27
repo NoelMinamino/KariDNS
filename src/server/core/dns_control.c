@@ -279,6 +279,10 @@ STATIC_TEST void collect_restart_only_changes(const server_config_t *o, const se
   for (int i = 0; !tls_differs && i < n->tls_listen_count; i++)
     tls_differs = !listen_addr_same(&o->tls_listen[i].a, &n->tls_listen[i].a);
   if (tls_differs) append_list_item(buf, sz, "listen-on tls");
+  /* the other karidns-tls: its descriptors are made at the start, so the first `tls` of a primary or a NOTIFY target needs one.  Compared with what runs, not with the reload before: every reload says so */
+  bool tls_peers = false;
+  (void)tls_peer_profiles(n, &tls_peers);
+  if (tls_peers && !g_tls_cli.wanted) append_list_item(buf, sz, "the first tls of primaries / also-notify");
   if (cfg_tls_clients(o) != cfg_tls_clients(n)) append_list_item(buf, sz, "tls-clients");
   if (str_differs(cfg_tls_proxy_path(o), cfg_tls_proxy_path(n))) append_list_item(buf, sz, "tls-proxy-path");
   /* 0.8 B1: allow-from, permissions-ceiling and bulk-rate-limit are taken by the reload (ctrl_reload_say()) */
