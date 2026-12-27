@@ -20,7 +20,7 @@ DAG="$ROOT/dag"
 
 PPORT=$(kari_port 0 15491)
 SPORT=$(kari_port 100 15492)
-W=$(mktemp -d "${TMPDIR:-/tmp}/karidns-rhdr.XXXXXX")
+W=$(mktemp -d "${TMPDIR:-/tmp}/karidns-rhdr.XXXXXX") || exit 1
 chmod 755 "$W" # readable after the privilege drop when run as root
 USER_OPT=""
 if [ "$(id -u)" = "0" ]; then

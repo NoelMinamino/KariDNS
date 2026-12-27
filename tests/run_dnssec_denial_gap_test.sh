@@ -39,7 +39,7 @@ done
 [ -x "$BIN" ] || kari_make -C "$ROOT" karidns-asan
 
 PORT=$(kari_port 0 15541)
-W=$(mktemp -d "${TMPDIR:-/tmp}/karidns-denialgap.XXXXXX")
+W=$(mktemp -d "${TMPDIR:-/tmp}/karidns-denialgap.XXXXXX") || exit 1
 chmod 755 "$W"
 USER_OPT=""
 [ "$(id -u)" = "0" ] && USER_OPT='user "nobody"; group "nobody";'

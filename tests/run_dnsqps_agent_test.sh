@@ -18,7 +18,7 @@ A1=$(kari_port 1 15752)
 A2=$(kari_port 2 15753)
 A3=$(kari_port 3 15754)
 A4=$(kari_port 4 15755)
-W=$(mktemp -d "${TMPDIR:-/tmp}/dnsqps_agent.XXXXXX")
+W=$(mktemp -d "${TMPDIR:-/tmp}/dnsqps_agent.XXXXXX") || exit 1
 chmod 755 "$W"
 PIDS=""
 SRV=""

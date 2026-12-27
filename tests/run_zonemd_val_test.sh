@@ -19,7 +19,7 @@ if [ ! -x "$KARICHECK" ]; then
     fi
 fi
 
-TMP_DIR=$(mktemp -d /tmp/zonemd_val.XXXXXX)
+TMP_DIR=$(mktemp -d /tmp/zonemd_val.XXXXXX) || exit 1
 trap 'rm -rf "$TMP_DIR" || true' EXIT
 
 fail() {

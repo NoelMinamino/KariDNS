@@ -32,7 +32,7 @@ fi
 
 FAILED=0
 TOTAL=0
-LOG=$(mktemp /tmp/run_dag_fuzzer.XXXXXX)
+LOG=$(mktemp /tmp/run_dag_fuzzer.XXXXXX) || exit 1
 trap 'rm -f "$LOG"' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 for t in $TARGETS; do
     bin="tests/fuzz/$t"
