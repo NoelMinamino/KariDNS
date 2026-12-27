@@ -595,7 +595,7 @@ void ctrl_sup_setup(ctrl_sup_t *s) {
     .log_nonblock = true,
     .exit_text = exit_text,
     /* it holds the key of this server: no copy of itself, no core file */
-    .lim = { .nproc = CHILD_LIMIT(0), .nofile = CHILD_LIMIT(64), .core = CHILD_LIMIT(0), .as = CHILD_LIMIT(CTRL_AS_MAX), .no_new_privs = CHILD_NNP_ON },
+    .lim = { .nproc = CHILD_LIMIT(0), .nofile = CHILD_LIMIT(128), .core = CHILD_LIMIT(0), .as = CHILD_LIMIT(CTRL_AS_MAX), .no_new_privs = CHILD_NNP_ON },
     .nice = CTRL_NICE,
   };
   s->prog[TX] = (child_prog_t){

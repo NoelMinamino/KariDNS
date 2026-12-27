@@ -1,0 +1,47 @@
+#ifndef CTRL_REPL_H
+#define CTRL_REPL_H
+
+/*
+ * ctrl_repl.h - the feeds of `karidns-ctrl serve`: what the server says of its zones (KCR1, docs/kdctl1-spec.md 14.10) becomes manifests, and what the peers ask for (REPL_HEAD,
+ * REPL_CHANGES, REPL_PLAN, and the objects of 13.5) is answered from them.  Zones go out in batches, which are made one at a time in the directory `spool`.
+ *
+ * Nothing here takes long: one turn of the loop reads, packs and hashes about 64 KiB.  No kqueue here, and nothing is logged: ctrl_serve.c does both.
+ */
+
+#include "ctrl_bulk_reg.h"
+#include "ctrl_feed.h"
+#include "ctl_hs.h"
+
+/* the object types of 13.5 */
+enum { REPL_OBJ_ROOT = 0x0001, REPL_OBJ_BUCKET = 0x0002, REPL_OBJ_BATCH = 0x0003 };
+#define REPL_TYPES 3
+#define REPL_JOBS 8                              /* batches that are waited for */
+#define REPL_BATCHES 256                         /* that are there */
+#define REPL_ZONES 500                           /* of a plan */
+#define REPL_BATCH_MAX (16u << 20)               /* octets of the streams of a batch */
+#define REPL_ALONE (1u << 20)                    /* a zone with a longer stream is a batch of its own */
+#define REPL_WAITS 6                             /* REPL_HEAD of a peer that wait */
+#define REPL_WAIT_MAX 60000                      /* milliseconds */
+#define REPL_FETCHES 2                           /* objects that a peer fetches at the same time, over all its sessions */
+#ifndef REPL_SPOOL_MAX                           /* (a unit test has a smaller one) */
+#define REPL_SPOOL_MAX (1ull << 30)              /* octets of all batches; a peer can have ordered half of them */
+#endif
+#define REPL_SPOOL_FREE (64ull << 20)            /* so much of the file system stays free, or a tenth of it */
+
+typedef struct ctrl_repl ctrl_repl_t;
+
+/* Before the sandbox: the spool below the state directory `dir` is made and emptied, and the types of the objects are registered.  NULL: errno */
+ctrl_repl_t *ctrl_repl_open(ctl_crypto_t *c, int dir, int in, int out, ctrl_bulk_reg_t *bulk);
+void ctrl_repl_free(ctrl_repl_t *r);
+/* After ctl_resp_new(): where the calls are, and the names of the peers */
+void ctrl_repl_attach(ctrl_repl_t *r, ctl_resp_t *resp);
+/* one of the operations with CTL_OPF_FEED: it is answered here, at once or by a later ctrl_repl_turn() */
+void ctrl_repl_exec(ctrl_repl_t *r, ctl_call_t *k, ctl_now_t now, const uint8_t *body, size_t len);
+/* the pipe has something */
+void ctrl_repl_read(ctrl_repl_t *r);
+/* Once in a turn: goes on with what is under way.  When the next call is due: now.mono, when there is more to do or an answer to be sent */
+uint64_t ctrl_repl_turn(ctrl_repl_t *r, ctl_now_t now);
+/* The connection has ended, and does not come back; *why: how the server broke the rules, or NULL */
+bool ctrl_repl_over(const ctrl_repl_t *r, const char **why);
+
+#endif

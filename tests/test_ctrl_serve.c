@@ -687,7 +687,7 @@ static void objects(void) {
     CHECK(ended(SIGTERM) == 0);
 }
 
-/* The operations of the feeds: the right, within the ceiling; this process answers them and the Backend hears nothing of it.  Without a feed the answer is always the same */
+/* The operations of the feeds: the right, within the ceiling; this process answers them and the Backend hears nothing of it.  What they do is in tests/test_ctrl_repl.c */
 static void feed_operations(void) {
     static const uint16_t OP[] = { CTL_OP_REPL_HEAD, CTL_OP_REPL_CHANGES, CTL_OP_REPL_PLAN };
     start(0);
@@ -700,7 +700,7 @@ static void feed_operations(void) {
     make_peer("feed2", "feed2", 4);
     backend(CTL_R_ALL);
     X->be_asked = 0;
-    for (int i = 0; i < 3; i++) CHECK(one_status("feed1", 5, OP[i]) == CTL_ST_NOT_FOUND && one_status("feed2", 5, OP[i]) == CTL_ST_DENIED);
+    for (int i = 0; i < 3; i++) CHECK(one_status("feed1", 5, OP[i]) == CTL_ST_BAD_REQUEST && one_status("feed2", 5, OP[i]) == CTL_ST_DENIED);      /* (no feed is named) */
     CHECK(one_status("feed1", 5, 0x0404) == CTL_ST_UNKNOWN_OP && X->be_asked == 0);
     give_set(CTL_R_ALL & ~CTL_R_BULK_GET, false, 0, 100000000);
     CHECK(said("retransfer rollback; ") && one_status("feed1", 5, CTL_OP_REPL_HEAD) == CTL_ST_DENIED);

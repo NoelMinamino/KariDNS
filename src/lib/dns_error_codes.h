@@ -90,7 +90,7 @@ X (CTRL_LINK_BROKEN, "ctrl.link.broken", "E", 3, "CTRL", "karidns-ctrl or the se
 X (CTRL_LINK_LOST, "ctrl.link.lost", "E", 1, "CTRL", "the server could not take its end of the connection to a karidns-ctrl that was started; it is started again")
 X (CTRL_SELFTEST, "ctrl.selftest", "C", 2, "CTRL", "this OpenSSL cannot do what the remote control channel needs: no remote control")
 X (CTRL_SOCKET, "ctrl.socket", "C", 2, "CTRL", "a UDP socket of the remote control channel was connected or lost its address; it is replaced")
-X (CTRL_STATE, "ctrl.state", "CE", 7, "CTRL", "a file in the state directory of the remote control channel cannot be used or written")
+X (CTRL_STATE, "ctrl.state", "CE", 8, "CTRL", "a file in the state directory of the remote control channel cannot be used or written")
 X (CTRL_STOPPED, "ctrl.stopped", "E", 2, "Manager", "karidns-ctrl or karidns-ctrl-tx ended by itself, was killed or had to be stopped; both are started again")
 X (CTRL_UNUSABLE, "ctrl.unusable", "E", 2, "Manager", "the processes of the remote control channel cannot be started")
 

@@ -889,6 +889,11 @@ TLV: `tag (2) || length (4) || value`. If bit 15 of a tag is set, the receiver M
 | 0x8013 | NEW_LOCATOR | 16 bytes: newly assigned locator (`KEY_ROTATE` response; `HELLO` `NEXT_KEY` response) |
 | 0x8014 | SIG_OLD | 4,627 bytes: ML-DSA-87 signature by the old key (`KEY_ROTATE` request; `HELLO` `NEXT_KEY` response) |
 | 0x8015 | SIG_NEW | 4,627 bytes: ML-DSA-87 signature by the new key (`KEY_ROTATE` request; `HELLO` `NEXT_KEY` response) |
+| 0x8020 | FEED | the name of a feed, 1 to 63 characters (13.5) |
+| 0x8021 | MANIFEST | 48 bytes: the id of a manifest |
+| 0x8022 | WAIT | u32: milliseconds |
+| 0x8023 | ZONES | entries, one after the other; their form depends on the operation |
+| 0x8024 | BATCH | 48 bytes: the `object_id` of a batch |
 | 0x0010 | TEXT | UTF-8 message for people |
 | 0x0011 | DETAIL_CODE | text, a stable code (B4) |
 | 0x0020 | NAMED_U64 | name length (1), name, u64; repeatable |
@@ -1058,9 +1063,31 @@ The BULK_HEADER of a resumed transfer MUST have the same object_hash, chunk_root
 
 ### 13.5 Feeds, and what is reserved
 
-A server gives zones to other servers as **feeds** (docs/krs1-spec.md). A peer asks for them with REPL_HEAD, REPL_CHANGES and REPL_PLAN, and fetches the objects with BULK_GET; it needs the right `bulk-get` for both. `karidns-ctrl` answers these operations itself. A feed that does not exist and one that the peer may not have get the same answer, NOT_FOUND, and so does every request to a server that has no feed.
+A server gives zones to other servers as **feeds** (docs/krs1-spec.md). A peer asks for them with REPL_HEAD, REPL_CHANGES and REPL_PLAN, and fetches the objects with BULK_GET; it needs the right `bulk-get` for both. `karidns-ctrl` answers these operations itself. A feed that does not exist and one that the peer may not have get the same answer, NOT_FOUND, and so does every request to a server that has no feed. Every request has FEED; the other TLVs are:
 
-Reserved now so that they need no wire change: operations 0x0400-0x04ff, object types 0x0001-0x00ff, rights `bulk-get` / `bulk-put`, BULK_EXT, resumable transfers in both directions, streams that the responder opens, and a relay server that is initiator and responder at once (section 14.7).
+| Operation | Request | Answer |
+|---|---|---|
+| REPL_HEAD | MANIFEST: the one that the peer has processed, if any; WAIT: at most 60,000, else 0 | MANIFEST: the present one; missing while the feed has had no whole set. It comes at once when it is another one than in the request, else after WAIT |
+| REPL_CHANGES | MANIFEST | MANIFEST: the one that these changes lead to; ZONES: the changes, in their order. PRECONDITION: the server does not know any more what has changed since then, and the peer compares root and buckets |
+| REPL_PLAN | ZONES: 1 to 500 | BATCH and ZONES: what is in it. Without them nothing of the plan is there any more |
+
+- **An entry of ZONES** begins with the name of the zone, in wire form and lower case (docs/krs1-spec.md 8.1). REPL_CHANGES: state (1), as in KRM1, or 2: the zone has left the feed; and only with state 0 serial (4), size (8), content id (48). REPL_PLAN, request: the content id that is wanted (48), the one that the peer has, or zeros (48); in the order of KRM1 and each name once, else BAD_REQUEST. REPL_PLAN, answer: the content id that the zone has in the batch (48).
+- **An answer can be a part.** REPL_CHANGES has at most 64 KiB and ends at a manifest: the peer asks again from there. A batch has streams of 16 MiB at most, and a zone with a stream above 1 MiB is a batch of its own; what is left out is asked for again.
+- **A zone in a batch is the one of now**, which can be another one than the one that was wanted: a zone that changes all the time would never arrive otherwise. The answer and the batch say its id. A manifest with this id follows.
+- **Limits per peer:** a REPL_HEAD for the same feed takes the place of the one before; 6 can wait; one REPL_PLAN at a time, until its batch is there or was given up; two transfers of these objects at a time over all sessions. Above that: BUSY.
+
+| Object type | Name | `object_id` | Content |
+|---|---|---|---|
+| 0x0001 | ROOT | the id of the manifest | the root of KRM1 |
+| 0x0002 | BUCKET | the id of the bucket | a bucket of KRM1 |
+| 0x0003 | BATCH | SHA-384 of the content | zones, one after the other |
+
+- **Object:** `"KRO1" || type (2) || codec (1) || reserved (1) || content`. Codec 0: the content as it is, 1: as one zlib stream (RFC 1950). A batch has always codec 1. The chunks of a batch have 64 KiB, so a peer that takes only smaller ones gets TOO_LARGE.
+- **A zone in a batch:** `name || kind (1) || reserved (3)`, then pieces `length (4) || octets`, then `0 (4) || state (1) || reserved (3) || size (8) || content id (48)`. Kind 0 is a KRS1 stream, and no other one is defined. With state 1 the zone could not be read to its end: size and id are zeros, and the peer throws the pieces away.
+- **The peer believes nothing:** it computes the id of every root, bucket, batch and zone.
+- An object can be fetched by the peers of the feeds that it belongs to. A peer that is taken out of a feed gets nothing more of it, also not the rest of a transfer.
+
+Reserved now so that they need no wire change: operations 0x0400 and 0x0404-0x04ff, object types 0x0004-0x00ff, rights `bulk-get` / `bulk-put`, BULK_EXT, resumable transfers in both directions, streams that the responder opens, and a relay server that is initiator and responder at once (section 14.7).
 
 ## 14. Architecture
 
@@ -1150,6 +1177,7 @@ This is the Backend/router pattern of 0.7 (`udp-receive backend`) on a small sca
 | KCR1, requests for them (write end) | CAP_WRITE, CAP_EVENT |
 | state directory | CAP_LOOKUP, CAP_READ, CAP_WRITE, CAP_SEEK, CAP_CREATE, CAP_FTRUNCATE, CAP_FSYNC, CAP_RENAMEAT_SOURCE, CAP_RENAMEAT_TARGET, CAP_UNLINKAT |
 | replay file | CAP_PREAD, CAP_PWRITE, CAP_FSYNC |
+| directory `spool` below it, for the batches of 13.5: emptied at every start, nothing in it has to last | CAP_LOOKUP, CAP_READ, CAP_WRITE, CAP_SEEK, CAP_CREATE, CAP_UNLINKAT, CAP_FSTATFS |
 | stdin and stdout (`/dev/null`) | CAP_READ, CAP_FSTAT; CAP_WRITE, CAP_FSTAT |
 | stderr (log pipe) | CAP_WRITE |
 
@@ -1300,7 +1328,7 @@ Two more pipes between the Backend and `karidns-ctrl`, made and handed over with
 | 10 WANT | `karidns-ctrl` to Backend | token (8), feed (2), reserved (6), the content id wanted (48), the one that the peer has, or 0 (48), name |
 | 11 CANCEL | `karidns-ctrl` | token (8) |
 
-- **One stream at a time.** ZONE, GONE and COMPLETE can stand between two DATA frames.
+- **One stream at a time.** Every WANT gets one END, with a BEGIN and DATA before it when the zone is there; only then comes the next WANT. A CANCEL makes that END come soon; one for a stream that has ended is no error. ZONE, GONE and COMPLETE can stand between two DATA frames.
 - **The Backend decides what is in a feed**, again for every WANT. When the zone has changed since the id was named, the stream is the one of now, and END says which it is.
 - **Neither end trusts the other**, as in 14.7: a frame that breaks the rules ends the connection.
 - **The end of a pipe ends everything that was under way**: the Backend lets go of the zone, and says everything again to the next `karidns-ctrl`. Nothing is taken over from one connection to the next. A `karidns-ctrl` that takes no octet for 30 s has ended its connection.

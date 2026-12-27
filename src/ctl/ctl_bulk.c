@@ -74,6 +74,53 @@ int ctl_bulk_describe(ctl_crypto_t *c, const ctl_bulk_io_t *io, ctl_bulk_desc_t 
     return ok && a == CTL_OK && b == CTL_OK ? CTL_OK : CTL_ERR;
 }
 
+int ctl_bulk_sum_start(ctl_bulk_sum_t *s, ctl_crypto_t *c, uint32_t chunk) {
+    *s = (ctl_bulk_sum_t){ .c = c, .whole = ctl_hasher_new(c), .root = ctl_hasher_new(c), .chunk = chunk };
+    return s->whole && s->root && ctl_chunk_size_ok(chunk) && ctl_hasher_add(s->root, ROOT_LABEL, sizeof(ROOT_LABEL) - 1) == CTL_OK ? CTL_OK : CTL_ERR;
+}
+
+/* the chunk is full, or the object ends: its hash goes into the root */
+static int sum_chunk(ctl_bulk_sum_t *s) {
+    uint8_t h[CTL_HASH_LEN];
+    const int r = ctl_hasher_final(s->part, h);
+    s->part = NULL;
+    return r == CTL_OK ? ctl_hasher_add(s->root, h, sizeof(h)) : r;
+}
+
+int ctl_bulk_sum_add(ctl_bulk_sum_t *s, const uint8_t *p, size_t n) {
+    if (ctl_hasher_add(s->whole, p, n) != CTL_OK) return CTL_ERR;
+    while (n) {
+        const uint32_t at = (uint32_t)(s->len % s->chunk);
+        const size_t k = n < s->chunk - at ? n : s->chunk - at;
+        if (at == 0) {
+            uint8_t i[8];
+            ctl_put64(i, s->len / s->chunk);
+            s->part = ctl_hasher_new(s->c);
+            if (!s->part || ctl_hasher_add(s->part, CHUNK_LABEL, sizeof(CHUNK_LABEL) - 1) != CTL_OK || ctl_hasher_add(s->part, i, 8) != CTL_OK) return CTL_ERR;
+        }
+        if (ctl_hasher_add(s->part, p, k) != CTL_OK) return CTL_ERR;
+        s->len += k;
+        p += k;
+        n -= k;
+        if (at + k == s->chunk && sum_chunk(s) != CTL_OK) return CTL_ERR;
+    }
+    return CTL_OK;
+}
+
+int ctl_bulk_sum_end(ctl_bulk_sum_t *s, ctl_bulk_desc_t *d) {
+    bool ok = d != NULL;
+    if (ok && s->part) ok = sum_chunk(s) == CTL_OK;
+    ctl_hasher_final(s->part, NULL);
+    const int a = ctl_hasher_final(s->whole, ok ? d->object_hash : NULL), b = ctl_hasher_final(s->root, ok ? d->chunk_root : NULL);
+    if (ok) {
+        d->hash_alg = CTL_BULK_HASH_SHA384;
+        d->chunk_size = s->chunk;
+        d->total_len = s->len;
+    }
+    memset(s, 0, sizeof(*s));
+    return ok && a == CTL_OK && b == CTL_OK ? CTL_OK : CTL_ERR;
+}
+
 uint64_t ctl_bulk_resume_at(const ctl_bulk_desc_t *put, const ctl_bulk_desc_t *kept, uint64_t have) {
     const bool same = put->chunk_size == kept->chunk_size && put->total_len == kept->total_len && memcmp(put->object_id, kept->object_id, CTL_HASH_LEN) == 0
                       && memcmp(put->object_hash, kept->object_hash, CTL_HASH_LEN) == 0 && memcmp(put->chunk_root, kept->chunk_root, CTL_HASH_LEN) == 0;

@@ -552,6 +552,8 @@ tests/test_ctl_kcr.c
 src/server/xfr/dns_repl_pub.c
 src/server/xfr/dns_repl_pub.h
 tests/test_repl_pub.c
+tests/test_ctrl_repl.c
+tests/test_ctrl_feed.c
 tests/test_ctrl_kcw.c
 tests/test_ctrl_bulk.c
 tests/test_ctrl_state.c

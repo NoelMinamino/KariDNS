@@ -1,0 +1,878 @@
+/*
+ * test_ctrl_repl.c - the feeds of `karidns-ctrl serve` (src/ctrld/ctrl_repl.c): the test is the server at the other end of the pipes, and the peers.  Calls and transfers are made by hand:
+ * what a peer gets is what ctl_rpc_finish() is given, and an object is read through the functions that a transfer uses.  The disk can be full, and memory can be missing.
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/param.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "ctl_test.h"
+
+static int t_no_memory, t_no_write, t_no_open;   /* the n-th call from now fails (0: none) */
+static int64_t t_bavail = -1, t_ffree = -1;      /* what fstatfs() says; -1: the truth */
+static bool t_is(int *n) { return *n > 0 && --*n == 0; }
+static void *t_malloc(size_t n) { return t_is(&t_no_memory) ? NULL : malloc(n); }
+static void *t_calloc(size_t k, size_t n) { return t_is(&t_no_memory) ? NULL : calloc(k, n); }
+static void *t_realloc(void *p, size_t n) { return t_is(&t_no_memory) ? NULL : realloc(p, n); }
+static ssize_t t_write(int fd, const void *p, size_t n) {
+    if (t_is(&t_no_write)) return errno = ENOSPC, -1;
+    return write(fd, p, n);
+}
+static int t_statfs(int fd, struct statfs *s) {
+    const int r = fstatfs(fd, s);
+    if (t_bavail >= 0) s->f_bavail = t_bavail == 1 ? -100 : t_bavail;      /* (1: root has used the reserve) */
+    if (t_ffree >= 0) s->f_ffree = t_ffree;
+    return r;
+}
+static int t_openat(int dir, const char *path, int flags, ...) {
+    if (t_is(&t_no_open)) return errno = EMFILE, -1;
+    return openat(dir, path, flags, 0600);
+}
+
+#define REPL_SPOOL_MAX 3000000ull
+#include "../src/ctrld/ctrl_repl.h"
+#include "../src/ctrld/ctrl_state.h"
+static void t_finish(ctl_rpc_t *r, ctl_call_t *call, uint64_t mono, uint16_t status, const uint8_t *tlv, size_t len);
+#define malloc t_malloc
+#define calloc t_calloc
+#define realloc t_realloc
+#define write t_write
+#define fstatfs t_statfs
+#define openat t_openat
+#define ctl_rpc_finish t_finish
+#include "../src/ctrld/ctrl_repl.c"
+#include "../src/ctrld/ctrl_feed.c"
+#undef malloc
+#undef calloc
+#undef realloc
+#undef write
+#undef fstatfs
+#undef openat
+#undef ctl_rpc_finish
+
+/* --- the peers ------------------------------------------------------------------------------------------------------------------------------------------------ */
+static ctl_crypto_t *C;
+static ctl_resp_t *P;                            /* peers p0, p1, ... */
+static ctrl_repl_t *R;
+static ctrl_bulk_reg_t G;
+static int g_dir;
+static uint64_t g_mono;
+static struct { bool done; uint16_t status; uint8_t *tlv; size_t len; } A[CTL_CALLS];      /* the answers */
+
+static void t_finish(ctl_rpc_t *r, ctl_call_t *k, uint64_t mono, uint16_t status, const uint8_t *tlv, size_t len) {
+    const long i = k - r->call;
+    (void)mono;
+    CHECK(k->running && !A[i].done);
+    k->running = k->used = false;
+    A[i].done = true;
+    A[i].status = status;
+    A[i].tlv = realloc(A[i].tlv, len + 1);
+    A[i].len = len;
+    if (len) memcpy(A[i].tlv, tlv, len);
+    CHECK(ctl_tlv_check(A[i].tlv, len) == CTL_OK && len <= ctl_op_find(k->op->op)->resp_max - CTL_ENV_LEN);
+}
+
+static uint8_t g_req[CTL_RPC_REQ_MAX];
+static size_t g_len;
+static void req(const char *feed) {
+    g_len = 0;
+    if (feed) CHECK(ctl_tlv_put(g_req, sizeof(g_req), &g_len, CTL_T_FEED, feed, strlen(feed)) == CTL_OK);
+}
+static void with(uint16_t tag, const void *p, size_t n) { CHECK(ctl_tlv_put(g_req, sizeof(g_req), &g_len, tag, p, n) == CTL_OK); }
+
+/* the request goes in as call i */
+static void call(unsigned i, unsigned peer, uint16_t op) {
+    static ctl_session_t s;
+    ctl_call_t *const k = &P->rpc.call[i];
+    CHECK(!k->running && ctl_tlv_check(g_req, g_len) == CTL_OK);
+    *k = (ctl_call_t){ .used = true, .running = true, .peer = peer, .s = &s, .op = ctl_op_find(op) };
+    A[i].done = false;
+    uint8_t *const p = malloc(g_len + 1);        /* (it is gone when the call returns) */
+    memcpy(p, g_req, g_len);
+    ctrl_repl_exec(R, k, (ctl_now_t){ g_mono, 0 }, p, g_len);
+    memset(p, 0xee, g_len);
+    free(p);
+}
+static uint16_t status(unsigned i) { CHECK(A[i].done); return A[i].status; }
+static const uint8_t *got(unsigned i, uint16_t tag, size_t *n) {
+    ctl_tlv_t t;
+    if (!ctl_tlv_find(A[i].tlv, A[i].len, tag, &t)) return NULL;
+    if (n) *n = t.len;
+    return t.val;
+}
+
+/* --- the server ------------------------------------------------------------------------------------------------------------------------------------------------- */
+static int g_to, g_from;                         /* the ends of the server */
+static ctl_kcr_t W;                              /* the last frame of karidns-ctrl */
+static uint8_t g_w[CTL_KCR_WANT_MAX];
+
+static void turn(void) {
+    for (int i = 0; i < 4000; i++) {
+        ctrl_repl_read(R);
+        if (ctrl_repl_turn(R, (ctl_now_t){ g_mono, 0 }) != g_mono) return;
+    }
+    CHECK(!"it comes to an end");
+}
+static void raw(const uint8_t *b, size_t n) {
+    while (n) {
+        const ssize_t k = write(g_to, b, n);
+        if (k < 0) {
+            CHECK(errno == EAGAIN);
+            ctrl_repl_read(R);
+            (void)ctrl_repl_turn(R, (ctl_now_t){ g_mono, 0 });
+            const char *why;
+            if (ctrl_repl_over(R, &why)) return;
+            continue;
+        }
+        b += k;
+        n -= (size_t)k;
+    }
+}
+/* what karidns-ctrl asks: its type, or 0 */
+static int asked(void) {
+    turn();
+    uint8_t h[CTL_KCR_HDR];
+    if (read(g_from, h, sizeof(h)) != (ssize_t)sizeof(h)) return 0;
+    memcpy(g_w, h, sizeof(h));
+    const size_t n = ctl_get32(h + 8);
+    CHECK(n <= sizeof(g_w) - sizeof(h) && read(g_from, g_w + sizeof(h), n) == (ssize_t)n && ctl_kcr_next(g_w, sizeof(h) + n, CTL_KCR_DAEMON, h[4] == CTL_KCR_HELLO, &W) > 0);
+    return W.type;
+}
+
+typedef struct { uint8_t w[64]; uint16_t n; } nm_t;
+static nm_t nm(unsigned i) {
+    nm_t x;
+    const int l = snprintf((char *)x.w + 1, 60, "z%04u", i);
+    x.w[0] = (uint8_t)l;
+    memcpy(x.w + 1 + l, "\4test", 6);
+    x.n = (uint16_t)(l + 7);
+    return x;
+}
+static void feed(unsigned no, const char *name, unsigned from, unsigned npeers) {
+    static uint8_t b[CTL_KCR_MAX];
+    char p[8][8], *v[8];
+    for (unsigned i = 0; i < npeers; i++) snprintf(v[i] = p[i], 8, "p%u", from + i);
+    raw(b, ctl_kcr_put_feed(b, (uint16_t)no, name, v, npeers));
+}
+static void feeds(unsigned n) {
+    uint8_t b[32];
+    raw(b, ctl_kcr_put_feeds(b, (uint16_t)n));
+}
+static void id_of(unsigned zone, unsigned version, uint8_t id[48]) {
+    memset(id, 0, 48);
+    ctl_put32(id, zone + 1);
+    ctl_put32(id + 4, version);
+}
+static void zone(unsigned no, unsigned i, unsigned version, uint64_t size) {
+    uint8_t b[CTL_KCR_WANT_MAX], id[48];
+    const nm_t x = nm(i);
+    id_of(i, version, id);
+    raw(b, ctl_kcr_put_zone(b, (uint16_t)no, x.w, x.n, version, size, version ? id : NULL));
+}
+static void gone(unsigned no, unsigned i) {
+    uint8_t b[CTL_KCR_WANT_MAX];
+    const nm_t x = nm(i);
+    raw(b, ctl_kcr_put_gone(b, (uint16_t)no, x.w, x.n));
+}
+static void complete(unsigned no) {
+    uint8_t b[32];
+    raw(b, ctl_kcr_put_complete(b, (uint16_t)no));
+    turn();
+}
+static void begin(void) {
+    uint8_t b[32];
+    raw(b, ctl_kcr_put_token(b, CTL_KCR_BEGIN, W.token));
+}
+/* n octets of the content of a zone: they can be packed, but not to nothing */
+static void data(unsigned seed, size_t n) {
+    static uint8_t b[CTL_KCR_MAX];
+    uint64_t x = seed + 1;
+    while (n) {
+        const size_t k = n < CTL_KCR_DATA_MAX ? n : CTL_KCR_DATA_MAX;
+        for (size_t i = 0; i < k; i++) b[CTL_KCR_HDR + 8 + i] = (uint8_t)((x = x * 6364136223846793005ull + 1442695040888963407ull) >> 60);
+        (void)ctl_kcr_put_data(b, W.token, k);
+        raw(b, CTL_KCR_HDR + 8 + k);
+        n -= k;
+    }
+}
+static void end(uint8_t state, unsigned i, unsigned version, uint64_t size) {
+    uint8_t b[100], id[48];
+    id_of(i, version, id);
+    raw(b, ctl_kcr_put_end(b, W.token, state, size, id));
+}
+static void serve(unsigned i, unsigned version, size_t size) {
+    begin();
+    data(i, size);
+    end(CTL_KCR_OK, i, version, size);
+}
+
+static void open_repl(void) {
+    int a[2], b[2];
+    CHECK(pipe2(a, O_NONBLOCK) == 0 && pipe2(b, O_NONBLOCK) == 0);
+    memset(&G, 0, sizeof(G));
+    G.c = C;
+    R = ctrl_repl_open(C, g_dir, a[0], b[1], &G);
+    g_to = a[1];
+    g_from = b[0];
+    if (!R) return;
+    CHECK(G.ntypes == 3);
+    ctrl_repl_attach(R, P);
+}
+static void start(void) {
+    uint8_t b[32];
+    g_mono += 100 * CTL_SEC;
+    open_repl();
+    CHECK(R && asked() == CTL_KCR_HELLO && W.version == CTL_KCR_VERSION);
+    raw(b, ctl_kcr_put_hello(b));
+}
+static void stop(void) {
+    memset(P->rpc.call, 0, sizeof(P->rpc.call));
+    close(R->in);
+    close(R->out);
+    close(g_to);
+    close(g_from);
+    ctrl_repl_free(R);
+    R = NULL;
+}
+static unsigned files(void) {
+    const int d = openat(g_dir, "spool", O_RDONLY | O_DIRECTORY);
+    char *const l = st_list(d);
+    unsigned n = 0;
+    for (const char *p = l; *p; p += strlen(p) + 1) n++;
+    free(l);
+    close(d);
+    return n;
+}
+
+/* --- objects ---------------------------------------------------------------------------------------------------------------------------------------------------------- */
+typedef struct { const ctrl_bulk_type_t *t; ctl_bulk_desc_t d; ctl_bulk_io_t io; void *o; } obj_t;
+static int fetch(obj_t *x, unsigned peer, uint16_t type, const uint8_t id[48], uint32_t chunk) {
+    char name[8];
+    snprintf(name, sizeof(name), "p%u", peer);
+    memset(x, 0, sizeof(*x));
+    for (unsigned i = 0; i < G.ntypes; i++) if (G.type[i]->type == type) x->t = G.type[i];
+    CHECK(x->t && x->t->right_get == CTL_R_BULK_GET && !x->t->put_open);
+    x->d.chunk_size = chunk;
+    return x->t->get_open(x->t->arg, name, id, &x->d, &x->io, &x->o);
+}
+static void fetch_end(obj_t *x) { x->t->end(x->t->arg, x->o, CTL_BULK_COMPLETE, 0); }
+
+/* The content of an object; its hashes are those of the description */
+static uint8_t *content(unsigned peer, uint16_t type, const uint8_t id[48], size_t *n) {
+    obj_t x;
+    CHECK(fetch(&x, peer, type, id, 1u << 20) == CTL_OK && x.d.total_len > OBJ_HDR && x.d.chunk_size == CHUNK);
+    ctl_bulk_desc_t d = { .chunk_size = CHUNK, .total_len = x.d.total_len };
+    CHECK(ctl_bulk_describe(C, &x.io, &d) == CTL_OK && memcmp(d.object_hash, x.d.object_hash, 48) == 0 && memcmp(d.chunk_root, x.d.chunk_root, 48) == 0 && x.d.hash_alg == d.hash_alg);
+    uint8_t *const p = malloc(x.d.total_len);
+    CHECK(x.io.read(x.io.arg, 0, p, x.d.total_len) == CTL_OK && memcmp(p, "KRO1", 4) == 0 && ctl_get16(p + 4) == type && p[7] == 0);
+    uLongf len = 40u << 20;
+    uint8_t *const out = malloc(len);
+    if (p[6]) CHECK(uncompress(out, &len, p + OBJ_HDR, (uLong)(x.d.total_len - OBJ_HDR)) == Z_OK);
+    else memcpy(out, p + OBJ_HDR, len = (uLongf)(x.d.total_len - OBJ_HDR));
+    CHECK(type != REPL_OBJ_BATCH || p[6] == 1);
+    fetch_end(&x);
+    free(p);
+    *n = len;
+    return out;
+}
+
+/* One zone at p: which one, its state, and that its octets are those that were sent */
+static size_t batch_zone(const uint8_t *p, size_t len, unsigned *i, uint8_t *state, uint8_t id[48]) {
+    size_t at = 1u + p[0] + 6;
+    uint64_t size = 0, x;
+    CHECK(len > at + 4 && sscanf((const char *)p + 1, "z%4u", i) == 1 && memcmp(p + at, "\0\0\0\0", 4) == 0);
+    x = *i + 1;
+    for (at += 4;;) {
+        CHECK(len - at >= 4);
+        const uint32_t k = ctl_get32(p + at);
+        at += 4;
+        if (!k) break;
+        CHECK(k <= len - at);
+        for (uint32_t c = 0; c < k; c++) CHECK(p[at + c] == (uint8_t)((x = x * 6364136223846793005ull + 1442695040888963407ull) >> 60));
+        at += k;
+        size += k;
+    }
+    CHECK(len - at >= 60 && ctl_is_zero(p + at + 1, 3));
+    *state = p[at];
+    CHECK(ctl_get64(p + at + 4) == (*state ? 0 : size));
+    memcpy(id, p + at + 12, 48);
+    return at + 60;
+}
+
+/* --- the tests ------------------------------------------------------------------------------------------------------------------------------------------------------------ */
+
+static uint8_t g_plan[CTL_RPC_REQ_MAX];
+static size_t g_plan_len;
+static void want(unsigned i, unsigned version) {
+    const nm_t x = nm(i);
+    memcpy(g_plan + g_plan_len, x.w, x.n);
+    id_of(i, version, g_plan + g_plan_len + x.n);
+    memset(g_plan + g_plan_len + x.n + 48, 0, 48);
+    g_plan_len += x.n + 96u;
+}
+static void plan_call(unsigned c, unsigned peer, const char *f) {
+    req(f);
+    with(CTL_T_ZONES, g_plan, g_plan_len);
+    call(c, peer, CTL_OP_REPL_PLAN);
+}
+static void plan_of(unsigned c, unsigned peer, const char *f, unsigned i, unsigned version) {
+    g_plan_len = 0;
+    want(i, version);
+    plan_call(c, peer, f);
+}
+
+/* two feeds with 20 zones; p0 has both, p1 the first one, p2 the second one */
+static void two_feeds(void) {
+    start();
+    feed(0, "one", 0, 2);
+    feed(1, "two", 0, 1);
+    feeds(2);
+    for (unsigned i = 0; i < 20; i++) zone(0, i, 1, 1000 + i), zone(1, i, 1, 1000 + i);
+    complete(0);
+    complete(1);
+}
+
+static void heads(void) {
+    uint8_t id[48];
+    start();
+    req(NULL);
+    call(0, 0, CTL_OP_REPL_HEAD);
+    CHECK(status(0) == CTL_ST_BAD_REQUEST);
+    req("one");
+    call(0, 0, CTL_OP_REPL_HEAD);
+    CHECK(status(0) == CTL_ST_NOT_FOUND);
+    feed(0, "one", 0, 2);
+    feeds(1);
+    zone(0, 1, 1, 10);
+    turn();
+    call(0, 0, CTL_OP_REPL_HEAD);                /* no whole set yet */
+    CHECK(status(0) == CTL_ST_OK && A[0].len == 0);
+    req("one");
+    call(0, 0, CTL_OP_REPL_CHANGES);
+    CHECK(status(0) == CTL_ST_BAD_REQUEST);
+    memset(id, 9, sizeof(id));
+    with(CTL_T_MANIFEST, id, 48);
+    call(0, 0, CTL_OP_REPL_CHANGES);
+    CHECK(status(0) == CTL_ST_PRECONDITION);
+    /* one waits, also for the first set, and a second one of the same peer takes its place */
+    uint8_t ms[4];
+    ctl_put32(ms, 99999999);
+    req("one");
+    with(CTL_T_WAIT, ms, 4);
+    call(0, 0, CTL_OP_REPL_HEAD);
+    call(1, 1, CTL_OP_REPL_HEAD);
+    CHECK(!A[0].done && !A[1].done);
+    call(2, 0, CTL_OP_REPL_HEAD);
+    CHECK(status(0) == CTL_ST_OK && A[0].len == 0 && !A[1].done && !A[2].done);
+    CHECK(ctrl_repl_turn(R, (ctl_now_t){ g_mono, 0 }) == g_mono + 60 * CTL_SEC);
+    complete(0);
+    CHECK(status(1) == CTL_ST_OK && status(2) == CTL_ST_OK && got(1, CTL_T_MANIFEST, NULL) && memcmp(got(1, CTL_T_MANIFEST, NULL), R->feed[0].id, 48) == 0);
+    memcpy(id, R->feed[0].id, 48);
+    /* what the peer has: it waits until its time is over; another one: at once */
+    ctl_put32(ms, 5000);
+    req("one");
+    with(CTL_T_MANIFEST, id, 48);
+    with(CTL_T_WAIT, ms, 4);
+    call(0, 0, CTL_OP_REPL_HEAD);
+    complete(0);                                 /* (the same set: no news) */
+    CHECK(!A[0].done);
+    g_mono += 5 * CTL_SEC;
+    turn();
+    CHECK(status(0) == CTL_ST_OK && memcmp(got(0, CTL_T_MANIFEST, NULL), id, 48) == 0);
+    /* nobody waits any more: the session has ended, or the deadline is over; the peer loses the feed; the feed goes */
+    call(0, 0, CTL_OP_REPL_HEAD);
+    P->rpc.call[0].s = NULL;
+    call(1, 1, CTL_OP_REPL_HEAD);
+    P->rpc.call[1].answered = true;
+    turn();
+    CHECK(status(0) == CTL_ST_TIMEOUT && status(1) == CTL_ST_TIMEOUT);
+    call(0, 0, CTL_OP_REPL_HEAD);
+    call(1, 1, CTL_OP_REPL_HEAD);
+    feed(0, "one", 1, 1);
+    feeds(1);
+    turn();
+    CHECK(status(0) == CTL_ST_NOT_FOUND && !A[1].done);
+    feeds(0);
+    turn();
+    CHECK(status(1) == CTL_ST_NOT_FOUND);
+    /* six feeds can be waited for */
+    for (unsigned i = 0; i < 8; i++) {
+        char f[2] = { (char)('a' + i), 0 };
+        feed(i, f, 0, 1);
+    }
+    feeds(8);
+    turn();
+    for (unsigned i = 0; i < 8; i++) {
+        char f[2] = { (char)('a' + i), 0 };
+        req(f);
+        with(CTL_T_WAIT, ms, 4);
+        call(i, 0, CTL_OP_REPL_HEAD);
+        CHECK(A[i].done == (i >= 6) && (i < 6 || status(i) == CTL_ST_BUSY));
+    }
+    stop();
+}
+
+static void tables(void) {
+    uint8_t id[48];
+    krm_root_t root;
+    krm_bucket_t b;
+    krm_entry_t e;
+    const char *why;
+    size_t n;
+    unsigned zones = 0;
+    obj_t x, y, z;
+    two_feeds();
+    uint8_t *p = content(1, REPL_OBJ_ROOT, R->feed[0].id, &n);
+    CHECK(krm_manifest_id(p, n, id) && memcmp(id, R->feed[0].id, 48) == 0 && krm_root_decode(&root, p, n, &why));
+    free(p);
+    for (unsigned k = 0; k < KRM_BUCKETS; k++) {
+        if (!krm_root_has(&root, k)) continue;
+        p = content(1, REPL_OBJ_BUCKET, root.id[k], &n);
+        CHECK(krm_bucket_id(p, n, id) && memcmp(id, root.id[k], 48) == 0 && krm_bucket_open(&b, k, p, n, &why));
+        memcpy(id, root.id[k], 48);
+        while (krm_bucket_next(&b, &e)) zones++;
+        free(p);
+    }
+    CHECK(zones == 20);
+    /* who may not; what is not there; two at a time */
+    CHECK(fetch(&x, 2, REPL_OBJ_ROOT, R->feed[0].id, CHUNK) == CTL_ERR_NOT_FOUND && fetch(&x, 2, REPL_OBJ_BUCKET, id, CHUNK) == CTL_ERR_NOT_FOUND);
+    CHECK(fetch(&x, 1, REPL_OBJ_BUCKET, R->feed[0].id, CHUNK) == CTL_ERR_NOT_FOUND && fetch(&x, 1, REPL_OBJ_BATCH, id, CHUNK) == CTL_ERR_NOT_FOUND);
+    CHECK(fetch(&x, 1, REPL_OBJ_ROOT, R->feed[0].id, 16384) == CTL_OK && x.d.chunk_size == 16384 && fetch(&y, 1, REPL_OBJ_BUCKET, id, CHUNK) == CTL_OK);
+    CHECK(fetch(&z, 1, REPL_OBJ_BUCKET, id, CHUNK) == CTL_ERR_BUSY && fetch(&z, 0, REPL_OBJ_BUCKET, id, CHUNK) == CTL_OK);
+    fetch_end(&z);
+    /* another manifest: what is being fetched stays as it was.  Another list, in which the peer is still there, and one without it */
+    zone(0, 3, 2, 50);
+    complete(0);
+    uint8_t c[OBJ_HDR];
+    CHECK(x.io.read(x.io.arg, 0, c, sizeof(c)) == CTL_OK && fetch(&z, 0, REPL_OBJ_ROOT, id, CHUNK) == CTL_ERR_NOT_FOUND);
+    feed(0, "one", 0, 2);
+    feeds(1);
+    turn();
+    CHECK(R->feed[0].have && !R->feed[1].used && x.io.read(x.io.arg, 0, c, sizeof(c)) == CTL_OK);
+    feed(0, "one", 0, 1);
+    feeds(1);
+    turn();
+    CHECK(x.io.read(x.io.arg, 0, c, sizeof(c)) == CTL_ERR && y.io.read(y.io.arg, 0, c, sizeof(c)) == CTL_ERR);
+    fetch_end(&y);
+    fetch_end(&x);
+    /* no memory */
+    for (int i = 1; i <= 2; i++) {
+        t_no_memory = i;
+        CHECK(fetch(&x, 0, REPL_OBJ_ROOT, R->feed[0].id, CHUNK) == CTL_ERR_BUSY);
+    }
+    t_no_memory = 0;
+    /* changes */
+    memcpy(id, R->feed[0].id, 48);
+    gone(0, 4);
+    zone(0, 5, 0, 0);
+    complete(0);
+    req("one");
+    with(CTL_T_MANIFEST, id, 48);
+    call(0, 0, CTL_OP_REPL_CHANGES);
+    CHECK(status(0) == CTL_ST_OK && memcmp(got(0, CTL_T_MANIFEST, NULL), R->feed[0].id, 48) == 0 && got(0, CTL_T_ZONES, &n) && n == 2 * (12u + 1));
+    stop();
+}
+
+static void batches(void) {
+    uint8_t id[48], zid[48], st;
+    unsigned i;
+    size_t n;
+    two_feeds();
+    g_plan_len = 0;
+    for (i = 2; i < 7; i++) want(i, 1);
+    want(30, 1);                                 /* not in the feed */
+    plan_call(0, 0, "one");
+    /* 2 as wanted, 3 has changed meanwhile, 4 is not there any more, 5 fails in the middle, 6 in more pieces */
+    static const unsigned V[] = { 1, 2, 0, 1, 1 };
+    for (i = 2; i < 7; i++) {
+        CHECK(asked() == CTL_KCR_WANT && W.feed == 0 && W.zone_len == nm(i).n && memcmp(W.zone, nm(i).w, W.zone_len) == 0 && !A[0].done);
+        id_of(i, 1, id);
+        CHECK(memcmp(W.id, id, 48) == 0);
+        if (i == 4) {
+            end(CTL_KCR_NOT_THERE, 0, 0, 0);
+        } else if (i == 5) {
+            begin();
+            data(5, 300);
+            end(CTL_KCR_FAILED, 0, 0, 0);
+        } else {
+            serve(i, V[i - 2], i == 6 ? 200000 : 1000);
+        }
+    }
+    CHECK(asked() == 0 && status(0) == CTL_ST_OK && files() == 1 && got(0, CTL_T_ZONES, &n) && n == 3 * (12u + 48));
+    memcpy(id, got(0, CTL_T_BATCH, NULL), 48);
+    uint8_t *const p = content(0, REPL_OBJ_BATCH, id, &n);
+    size_t at = 0;
+    for (i = 2; i < 7; i++) {
+        unsigned is;
+        if (i == 4) continue;
+        at += batch_zone(p + at, n - at, &is, &st, zid);
+        uint8_t w[48] = { 0 };
+        if (i != 5) id_of(i, V[i - 2], w);
+        CHECK(is == i && st == (i == 5) && memcmp(zid, w, 48) == 0);
+    }
+    CHECK(at == n);
+    const ctl_iov_t v = { p, n };
+    uint8_t is[48];
+    CHECK(ctl_hash(C, &v, 1, is) == CTL_OK && memcmp(is, id, 48) == 0);
+    free(p);
+    /* the same plan again: the same batch, and nobody is asked.  In the other feed it is made again, because it is not exactly what was wanted */
+    plan_call(0, 1, "one");
+    CHECK(status(0) == CTL_ST_OK && memcmp(got(0, CTL_T_BATCH, NULL), id, 48) == 0 && asked() == 0);
+    plan_call(0, 0, "two");
+    CHECK(!A[0].done && asked() == CTL_KCR_WANT && W.feed == 1);
+    for (i = 2; i < 7; i++) {
+        end(CTL_KCR_NOT_THERE, 0, 0, 0);
+        CHECK(asked() == (i < 6 ? CTL_KCR_WANT : 0));
+    }
+    CHECK(status(0) == CTL_ST_OK && A[0].len == 0 && files() == 1);      /* nothing of it is there: no batch */
+    /* one that is exact is shared between feeds, and goes with the last of them */
+    plan_of(0, 0, "one", 9, 1);
+    CHECK(asked() == CTL_KCR_WANT);
+    serve(9, 1, 1009);
+    CHECK(asked() == 0 && status(0) == CTL_ST_OK);
+    memcpy(id, got(0, CTL_T_BATCH, NULL), 48);
+    obj_t x;
+    CHECK(fetch(&x, 2, REPL_OBJ_BATCH, id, CHUNK) == CTL_ERR_NOT_FOUND);
+    plan_call(0, 0, "two");
+    CHECK(status(0) == CTL_ST_OK && memcmp(got(0, CTL_T_BATCH, NULL), id, 48) == 0 && files() == 2);
+    CHECK(fetch(&x, 1, REPL_OBJ_BATCH, id, CHUNK) == CTL_OK);
+    feed(0, "other", 0, 2);
+    feed(1, "two", 0, 1);
+    feeds(2);
+    turn();
+    uint8_t c[8];
+    CHECK(files() == 1 && x.io.read(x.io.arg, 0, c, 8) == CTL_ERR);      /* p1 has lost it */
+    fetch_end(&x);
+    CHECK(fetch(&x, 0, REPL_OBJ_BATCH, id, CHUNK) == CTL_OK);
+    feeds(0);
+    turn();
+    CHECK(files() == 0 && x.io.read(x.io.arg, 0, c, 8) == CTL_ERR);
+    fetch_end(&x);
+    CHECK(fetch(&x, 0, REPL_OBJ_BATCH, id, CHUNK) == CTL_ERR_NOT_FOUND);
+    stop();
+}
+
+static void plans(void) {
+    const nm_t a = nm(1);
+    size_t n;
+    two_feeds();
+    zone(0, 40, 1, REPL_ALONE + 1);
+    zone(0, 41, 1, REPL_ALONE);
+    for (unsigned i = 50; i < 66; i++) zone(0, i, 1, REPL_ALONE);
+    zone(0, 70, 0, 0);
+    complete(0);
+    /* not a plan */
+    req("one");
+    call(0, 0, CTL_OP_REPL_PLAN);
+    CHECK(status(0) == CTL_ST_BAD_REQUEST);
+    g_plan_len = 0;
+    plan_call(0, 0, "one");                      /* empty */
+    CHECK(status(0) == CTL_ST_BAD_REQUEST);
+    want(1, 1);
+    want(1, 1);
+    plan_call(0, 0, "one");                      /* twice */
+    CHECK(status(0) == CTL_ST_BAD_REQUEST);
+    g_plan_len = 0;
+    want(2, 1);
+    want(1, 1);
+    plan_call(0, 0, "one");                      /* out of order */
+    CHECK(status(0) == CTL_ST_BAD_REQUEST);
+    g_plan_len = 0;
+    want(1, 1);
+    for (n = g_plan_len - 1; n > 0; n--) {       /* cut */
+        g_plan_len = n;
+        plan_call(0, 0, "one");
+        CHECK(status(0) == CTL_ST_BAD_REQUEST);
+    }
+    g_plan_len = 0;
+    for (unsigned i = 0; i < 501; i++) want(i, 1);
+    plan_call(0, 0, "one");
+    CHECK(status(0) == CTL_ST_BAD_REQUEST);
+    memset(g_plan, 64, 200);                     /* a label that is too long; a name without an end */
+    g_plan_len = 200;
+    plan_call(0, 0, "one");
+    CHECK(status(0) == CTL_ST_BAD_REQUEST);
+    memset(g_plan, 1, 400);
+    g_plan_len = 400;
+    plan_call(0, 0, "one");
+    CHECK(status(0) == CTL_ST_BAD_REQUEST);
+    /* nothing of it is there */
+    g_plan_len = 0;
+    want(70, 1);
+    want(80, 1);
+    plan_call(0, 0, "one");
+    CHECK(status(0) == CTL_ST_OK && A[0].len == 0);
+    /* a large zone is alone, also when it does not come first; 16 MiB are the most */
+    g_plan_len = 0;
+    want(40, 1);
+    want(41, 1);
+    plan_call(0, 0, "one");
+    CHECK(asked() == CTL_KCR_WANT && R->b.j->len == a.n + 96u && W.zone[3] == '0' && W.zone[4] == '4' && W.zone[5] == '0');
+    end(CTL_KCR_NOT_THERE, 0, 0, 0);
+    turn();
+    g_plan_len = 0;
+    want(1, 1);
+    want(40, 1);
+    want(41, 1);
+    for (unsigned i = 50; i < 66; i++) want(i, 1);
+    plan_call(0, 0, "one");
+    n = 0;
+    while (asked() == CTL_KCR_WANT) {
+        end(CTL_KCR_NOT_THERE, 0, 0, 0);
+        n++;
+    }
+    CHECK(n == 16 && status(0) == CTL_ST_OK);    /* 1, 41 and fourteen more */
+    /* one at a time for a peer; two peers with the same plan wait for one batch; eight wait at most */
+    for (unsigned i = 0; i < 10; i++) snprintf(P->peer[i].name, sizeof(P->peer[i].name), "p%u", i);
+    static uint8_t f[CTL_KCR_MAX];
+    char nn[10][8], *v[10];
+    for (unsigned i = 0; i < 10; i++) snprintf(v[i] = nn[i], 8, "p%u", i);
+    raw(f, ctl_kcr_put_feed(f, 0, "one", v, 10));
+    feeds(1);
+    turn();
+    plan_of(0, 0, "one", 1, 1);
+    CHECK(asked() == CTL_KCR_WANT);
+    plan_of(1, 0, "one", 2, 1);
+    CHECK(status(1) == CTL_ST_BUSY);
+    plan_of(1, 1, "one", 1, 1);
+    plan_of(2, 1, "one", 2, 1);
+    CHECK(!A[1].done && status(2) == CTL_ST_BUSY);
+    for (unsigned i = 2; i < 10; i++) plan_of(i, i, "one", i, 1);
+    CHECK(!A[8].done && status(9) == CTL_ST_BUSY);
+    serve(1, 1, 1001);
+    CHECK(asked() == CTL_KCR_WANT && status(0) == CTL_ST_OK && status(1) == CTL_ST_OK && A[0].len == A[1].len && !A[2].done);
+    /* they come in their order.  Nobody waits for 3 any more: it is given up in the middle, and its place is taken until then */
+    CHECK(W.zone[5] == '2');
+    end(CTL_KCR_NOT_THERE, 0, 0, 0);
+    CHECK(asked() == CTL_KCR_WANT && W.zone[5] == '3');
+    begin();
+    data(3, 70000);
+    P->rpc.call[3].answered = true;
+    CHECK(asked() == CTL_KCR_CANCEL && status(3) == CTL_ST_TIMEOUT && asked() == 0);
+    plan_of(3, 3, "one", 3, 1);
+    CHECK(status(3) == CTL_ST_BUSY);
+    data(3, 10);                                 /* (it was under way) */
+    end(CTL_KCR_FAILED, 0, 0, 0);
+    CHECK(asked() == CTL_KCR_WANT && W.zone[5] == '4' && files() == 2);
+    /* one that nobody waits for before it was begun; the feed goes in the middle */
+    P->rpc.call[5].s = NULL;
+    end(CTL_KCR_NOT_THERE, 0, 0, 0);
+    CHECK(asked() == CTL_KCR_WANT && W.zone[5] == '6' && status(5) == CTL_ST_TIMEOUT);
+    begin();
+    feed(0, "new", 0, 5);
+    feeds(1);
+    CHECK(asked() == CTL_KCR_CANCEL);
+    end(CTL_KCR_OK, 6, 1, 1);
+    CHECK(asked() == 0 && status(6) == CTL_ST_NOT_FOUND && status(7) == CTL_ST_NOT_FOUND && status(8) == CTL_ST_NOT_FOUND && files() == 0);
+    stop();
+}
+
+/* a batch with one zone of n octets for the peer; the status */
+static uint16_t made(unsigned peer, unsigned i, size_t n) {
+    plan_of(peer, peer, "one", i, 1);
+    if (A[peer].done) return status(peer);
+    if (asked() == CTL_KCR_WANT) {
+        begin();
+        data(i, n);
+        const int c = asked();                   /* (CANCEL, when there is no room) */
+        end(CTL_KCR_OK, i, 1, n);
+        CHECK(asked() == 0 && (c == 0) == (status(peer) == CTL_ST_OK));
+    }
+    return status(peer);
+}
+
+static void spool(void) {
+    obj_t x;
+    uint8_t id[48];
+    two_feeds();
+    /* the disk: full in the middle of a write, no file can be made, no space (root has used the reserve), no inodes */
+    t_no_write = 3;
+    CHECK(made(0, 1, 500000) == CTL_ST_BUSY && files() == 0);
+    t_no_open = 1;
+    plan_of(0, 0, "one", 1, 1);
+    CHECK(asked() == 0 && status(0) == CTL_ST_BUSY);
+    CHECK(made(0, 2, 1000) == CTL_ST_OK && files() == 1);
+    for (t_bavail = 0; t_bavail < 2; t_bavail++) {      /* (what is there goes first) */
+        plan_of(0, 0, "one", 1, 1);
+        CHECK(asked() == 0 && status(0) == CTL_ST_BUSY && files() == 0);
+    }
+    t_bavail = -1;
+    t_ffree = 1000;
+    plan_of(0, 0, "one", 1, 1);
+    CHECK(asked() == 0 && status(0) == CTL_ST_BUSY);
+    t_ffree = -1;
+    /* 3 MB in all, half for a peer.  Its own oldest one goes first, but none that is being fetched */
+    CHECK(made(0, 1, 1200000) == CTL_ST_OK);     /* about 600 KB */
+    memcpy(id, got(0, CTL_T_BATCH, NULL), 48);
+    g_mono++;
+    CHECK(made(1, 2, 1200000) == CTL_ST_OK && made(0, 3, 1200000) == CTL_ST_OK && files() == 3);
+    CHECK(fetch(&x, 0, REPL_OBJ_BATCH, id, CHUNK) == CTL_OK);
+    CHECK(made(0, 4, 1200000) == CTL_ST_OK && files() == 3 && R->batch[0].number);
+    CHECK(made(0, 5, 3000000) == CTL_ST_BUSY);   /* more than half */
+    fetch_end(&x);
+    /* no memory for the reading, no descriptor */
+    t_no_memory = 1;
+    CHECK(fetch(&x, 0, REPL_OBJ_BATCH, id, CHUNK) == CTL_ERR_BUSY);
+    t_no_open = 1;
+    CHECK(fetch(&x, 0, REPL_OBJ_BATCH, id, CHUNK) == CTL_ERR_BUSY);
+    /* a chunk size below that of the hashes: ctrl_bulk_reg.c refuses it, because it is not taken over */
+    CHECK(fetch(&x, 0, REPL_OBJ_BATCH, id, 16384) == CTL_OK && x.d.chunk_size == CHUNK);
+    fetch_end(&x);
+    /* every place taken: the oldest one goes */
+    for (unsigned i = 0; i < REPL_BATCHES + 5; i++) {
+        zone(0, 100 + i, 1, 10);
+        complete(0);
+        CHECK(made(0, 100 + i, 10) == CTL_ST_OK);
+        g_mono++;
+    }
+    CHECK(files() == REPL_BATCHES);
+    stop();
+    /* the next start empties it */
+    start();
+    CHECK(files() == 0);
+    stop();
+    const int d = openat(g_dir, "spool", O_WRONLY | O_CREAT, 0600);
+    CHECK(d == -1);                              /* (it is a directory) */
+    for (int i = 1; i <= 2; i++) {               /* no memory at the start; no directory */
+        t_no_memory = i;
+        open_repl();
+        CHECK(!R);
+    }
+    t_no_memory = 0;
+    t_no_open = 1;
+    open_repl();
+    CHECK(!R);
+}
+
+/* What the server can do wrong, and that it ends */
+static const char *over(void) {
+    const char *why = "it goes on";
+    turn();
+    if (!ctrl_repl_over(R, &why)) return "it goes on";
+    CHECK(ctrl_repl_turn(R, (ctl_now_t){ g_mono, 0 }) == UINT64_MAX);
+    ctrl_repl_read(R);
+    stop();
+    return why ? why : "ended";
+}
+static void wrong(void) {
+    uint8_t b[400];
+    two_feeds();
+    memset(b, 'x', 40);
+    raw(b, 40);
+    CHECK(strstr(over(), "no frame"));
+    open_repl();
+    CHECK(asked() == CTL_KCR_HELLO);
+    size_t n = ctl_kcr_put_hello(b);
+    b[13] = 9;
+    raw(b, n);
+    CHECK(strstr(over(), "another version"));
+    two_feeds();
+    feed(1, "x", 0, 1);
+    CHECK(strstr(over(), "out of order"));
+    two_feeds();
+    feed(0, "x", 0, 1);
+    feeds(2);
+    CHECK(strstr(over(), "not whole"));
+    two_feeds();
+    zone(2, 1, 1, 1);
+    CHECK(strstr(over(), "a zone of a feed that is not there"));
+    two_feeds();
+    complete(2);
+    CHECK(strstr(over(), "a feed that is not there"));
+    static const char *const no = "that was not asked for";
+    for (int i = 0; i < 6; i++) {
+        two_feeds();
+        W.token = 77;
+        if (i == 0) begin();
+        if (i > 0) plan_of(0, 0, "one", 1, 1);
+        if (i > 0) CHECK(asked() == CTL_KCR_WANT);
+        if (i == 1) data(1, 10);                 /* before BEGIN */
+        if (i == 2) end(CTL_KCR_OK, 1, 1, 1);
+        if (i == 3) begin(), begin();
+        if (i == 4) W.token++, begin();
+        if (i == 5) end(CTL_KCR_NOT_THERE, 0, 0, 0), end(CTL_KCR_NOT_THERE, 0, 0, 0);
+        CHECK(strstr(over(), no));
+    }
+    two_feeds();
+    close(g_to);
+    g_to = open("/dev/null", O_RDONLY);
+    CHECK(strcmp(over(), "ended") == 0);
+    two_feeds();                                 /* it does not read any more; its end is closed */
+    fcntl(R->out, F_SETFL, O_NONBLOCK);
+    while (write(R->out, b, sizeof(b)) > 0) { }
+    while (write(R->out, b, 1) > 0) { }
+    plan_of(0, 0, "one", 1, 1);
+    CHECK(strstr(over(), "does not read"));
+    two_feeds();
+    close(g_from);
+    g_from = open("/dev/null", O_RDONLY);
+    plan_of(0, 0, "one", 1, 1);
+    CHECK(strcmp(over(), "ended") == 0);
+}
+
+/* The n-th allocation fails, for every n: a batch is refused or right, and the connection ends or goes on; nothing else happens */
+static void memory(void) {
+    unsigned ends = 0, busy = 0, right = 0;
+    for (int n = 1; n < 40; n++) {
+        const char *why;
+        size_t len;
+        two_feeds();
+        t_no_memory = n;
+        feed(0, "one", 0, 2);
+        feed(1, "new", 0, 1);
+        feeds(2);
+        zone(0, 1, 2, 100);
+        zone(1, 1, 2, 100);
+        complete(0);
+        complete(1);
+        if (ctrl_repl_over(R, &why)) {
+            CHECK(strstr(why, "no memory") || strstr(why, "there is no memory"));
+            ends++;
+        } else {
+            plan_of(0, 0, "one", 1, 2);
+            if (!A[0].done && asked() == CTL_KCR_WANT) serve(1, 2, 100);
+            turn();
+            CHECK(A[0].done && (status(0) == CTL_ST_OK || status(0) == CTL_ST_BUSY || status(0) == CTL_ST_FAILED));
+            if (status(0) == CTL_ST_OK) {
+                right++;
+                t_no_memory = 0;
+                free(content(0, REPL_OBJ_BATCH, got(0, CTL_T_BATCH, NULL), &len));
+            } else {
+                busy++;
+            }
+        }
+        t_no_memory = 0;
+        stop();
+    }
+    printf("    (%u ended, %u refused, %u right)\n", ends, busy, right);
+    CHECK(ends > 5 && busy > 0 && right > 5);
+}
+
+int main(void) {
+    char top[] = "/tmp/ctrl_repl.XXXXXX", cmd[100];
+    printf("test_ctrl_repl\n");
+    signal(SIGPIPE, SIG_IGN);
+    CHECK(mkdtemp(top) && (g_dir = open(top, O_RDONLY | O_DIRECTORY)) >= 0 && ctl_crypto_new(&C) != CTL_ERR);
+    P = calloc(1, sizeof(*P));
+    for (unsigned i = 0; i < 10; i++) snprintf(P->peer[i].name, sizeof(P->peer[i].name), "p%u", i);
+    RUN(heads);
+    RUN(tables);
+    RUN(batches);
+    RUN(plans);
+    RUN(spool);
+    RUN(wrong);
+    RUN(memory);
+    snprintf(cmd, sizeof(cmd), "rm -rf %s", top);
+    CHECK(system(cmd) == 0);
+    for (int i = 0; i < CTL_CALLS; i++) free(A[i].tlv);
+    free(P);
+    ctl_crypto_free(C);
+    printf("test_ctrl_repl: all tests passed\n");
+    return 0;
+}

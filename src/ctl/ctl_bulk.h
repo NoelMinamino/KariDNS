@@ -91,6 +91,17 @@ typedef struct {
 int ctl_bulk_chunk_hash(ctl_crypto_t *c, uint64_t index, const uint8_t *p, size_t n, uint8_t out[CTL_HASH_LEN]);
 /* fills object_hash and chunk_root of d from its total_len and chunk_size.  All of the object has to be there: CTL_ERR_AGAIN is an error here */
 int ctl_bulk_describe(ctl_crypto_t *c, const ctl_bulk_io_t *io, ctl_bulk_desc_t *d);
+/* The same for an object that is being made: its octets in their order, in pieces of any size */
+typedef struct {
+    ctl_crypto_t *c;
+    ctl_hasher_t *whole, *root, *part;           /* part: of the chunk that is not full yet */
+    uint32_t chunk;
+    uint64_t len;
+} ctl_bulk_sum_t;
+int ctl_bulk_sum_start(ctl_bulk_sum_t *s, ctl_crypto_t *c, uint32_t chunk);
+int ctl_bulk_sum_add(ctl_bulk_sum_t *s, const uint8_t *p, size_t n);
+/* Fills hash_alg, chunk_size, total_len, object_hash and chunk_root of d (NULL: only the memory is given back).  After every start, also one that failed */
+int ctl_bulk_sum_end(ctl_bulk_sum_t *s, ctl_bulk_desc_t *d);
 
 /* the first message of a stream that the other side opened: 1 a GET or PUT in *type and *d, 0 not yet, CTL_ERR: reset the stream */
 int ctl_bulk_first(ctl_conn_t *c, ctl_stream_t *s, uint8_t *type, ctl_bulk_desc_t *d);

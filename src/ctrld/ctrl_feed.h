@@ -1,0 +1,70 @@
+#ifndef CTRL_FEED_H
+#define CTRL_FEED_H
+
+/*
+ * ctrl_feed.h - a feed as karidns-ctrl knows it: its peers, the manifest of its last whole set (KRM1, docs/krs1-spec.md 8), and what has changed from one manifest to the next.
+ *
+ * No I/O.  The caller says what the server says of the zones; that waits until the server says that the set is whole, and then a new manifest is made of it, a piece at a time.  Until
+ * that is there the old one is in force: a set that is not whole is never seen from outside.
+ */
+
+#include "ctl_keys.h"
+#include "ctl_kcr.h"
+#include "../lib/dns_krm.h"
+
+#define FEED_LOG 4096                            /* changes, and the manifests between them */
+#define FEED_GONE 2                              /* the state of a change (docs/kdctl1-spec.md 13.5), beside those of KRM1 */
+#define FEED_CHANGE_MAX KRM_ENTRY_MAX
+
+typedef struct {
+    uint8_t *b, *news;                           /* KRB1 of the last manifest; what was said since then, as changes one after the other */
+    uint32_t len, nlen, ncap;
+} feed_bucket_t;
+
+typedef struct {
+    uint8_t *e;                                  /* a change; or the id of the manifest that all those before it lead to */
+    uint16_t len;
+    bool mark;
+} feed_log_t;
+
+typedef struct {
+    bool used;
+    char name[CTL_NAME_LEN];
+    char (*peers)[CTL_NAME_LEN];
+    unsigned npeers;
+    bool have;                                   /* there is a manifest */
+    uint8_t id[KRM_ID_LEN];
+    uint8_t *root;                               /* its octets */
+    size_t root_len;
+    bool making;                                 /* a new one is being made: feed_make() goes on, and nothing may be said meanwhile */
+    unsigned next;                               /* the bucket that comes next */
+    krm_root_t *work;
+    feed_bucket_t *bucket;                       /* KRM_BUCKETS */
+    feed_log_t *log;                             /* a ring of FEED_LOG */
+    unsigned log_at, log_n;                      /* the next place, and how many are there */
+} ctrl_feed_t;
+
+/* An empty feed without a manifest.  false: no memory */
+bool feed_start(ctrl_feed_t *f, const char *name);
+void feed_free(ctrl_feed_t *f);
+/* the peers of a FEED frame.  false: no memory */
+bool feed_peers(ctrl_feed_t *f, const ctl_kcr_t *frame);
+bool feed_has_peer(const ctrl_feed_t *f, const char *peer);
+/* What the server says of a zone (FEED_GONE: it has left the feed).  The name has been checked (ctl_kcr_next()).  false: no memory */
+bool feed_say(ctrl_feed_t *f, const uint8_t *name, uint16_t name_len, uint8_t state, uint32_t serial, uint64_t size, const uint8_t *id);
+/* The set is whole */
+void feed_whole(ctrl_feed_t *f);
+/* While f->making: some of the work, about 64 KiB of buckets.  CTL_OK; CTL_ERR: no memory, or a set that no manifest can hold.  *changed: there is a manifest, and another one than before */
+int feed_make(ctrl_feed_t *f, bool *changed);
+/* the zone in the manifest; e points into it */
+bool feed_find(const ctrl_feed_t *f, const uint8_t *name, size_t name_len, krm_entry_t *e);
+/* the bucket with this id; NULL: none */
+const feed_bucket_t *feed_bucket(const ctrl_feed_t *f, const uint8_t id[KRM_ID_LEN]);
+/* The changes from the manifest `from` to a later one, *to, as many as fit cap.  false: they are not known any more */
+bool feed_changes(const ctrl_feed_t *f, const uint8_t from[KRM_ID_LEN], uint8_t *out, size_t cap, size_t *len, uint8_t to[KRM_ID_LEN]);
+/* A change, as KRM1 has an entry: name, state, and unless it is gone or unavailable serial (4), size (8), id (48).  Its octets; e->state can be FEED_GONE */
+size_t feed_change_put(uint8_t out[FEED_CHANGE_MAX], const krm_entry_t *e);
+/* 0: malformed, or longer than avail */
+size_t feed_change_get(const uint8_t *p, size_t avail, krm_entry_t *e);
+
+#endif

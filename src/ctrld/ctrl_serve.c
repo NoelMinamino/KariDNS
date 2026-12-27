@@ -356,10 +356,7 @@ static void policy(ctrl_serve_t *s) {
 static void cb_exec(void *arg, ctl_call_t *k, ctl_now_t now, const uint8_t *body, size_t len) {
     ctrl_serve_t *const s = arg;
     const ctl_peer_t *const p = &s->r->peer[k->peer];
-    if (k->op->flags & CTL_OPF_FEED) {           /* this server has no feed */
-        ctl_rpc_finish(&s->r->rpc, k, now.mono, CTL_ST_NOT_FOUND, NULL, 0);
-        return;
-    }
+    if (k->op->flags & CTL_OPF_FEED) return ctrl_repl_exec(s->repl, k, now, body, len);
     ctrl_kcw_exec(&s->kcw, &s->r->rpc, k, now, p->name, p->rights & s->r->ceiling, body, len);
 }
 
@@ -385,13 +382,31 @@ static void kcw_arm(ctrl_serve_t *s, bool on) {
     watch(s, CTL_FD_KCW_OUT, EVFILT_WRITE, on ? EV_ADD : EV_DELETE);
 }
 
-/* It has ended just now, and every call that waited has its answer.  Those go out first; then this process ends, and the manager starts it with new pipes */
-static void kcw_ended(ctrl_serve_t *s) {
-    if (s->kcw.why) ctrl_log(LOG_ERR, "(ctrl.link.broken) the server broke the rules of its connection to karidns-ctrl: %s.  Both processes of the remote control channel are started again", s->kcw.why);
+/* One of the two connections to it has ended, and says why.  This process ends too, and the manager starts it with new pipes */
+static void backend_ended(ctrl_serve_t *s, const char *why) {
+    if (s->kcw_until) return;
+    if (why) ctrl_log(LOG_ERR, "(ctrl.link.broken) the server broke the rules of its connection to karidns-ctrl: %s.  Both processes of the remote control channel are started again", why);
     else ctrl_log(LOG_NOTICE, "the server has closed its connection to karidns-ctrl");
     s->kcw_until = serve_now().mono + KCW_LAST_US;
+}
+
+/* It has ended just now, and every call that waited has its answer.  Those go out first */
+static void kcw_ended(ctrl_serve_t *s) {
+    backend_ended(s, s->kcw.why);
     kcw_arm(s, false);
     watch(s, CTL_FD_KCW_IN, EVFILT_READ, EV_DELETE);
+}
+
+/* The feeds, once in a turn: when the next one is due */
+static uint64_t repl_go_on(ctrl_serve_t *s, ctl_now_t now) {
+    const char *why;
+    const uint64_t next = ctrl_repl_turn(s->repl, now);
+    if (!s->repl_ended && ctrl_repl_over(s->repl, &why)) {
+        s->repl_ended = true;
+        watch(s, CTL_FD_KCR_IN, EVFILT_READ, EV_DELETE);
+        backend_ended(s, why);
+    }
+    return next;
 }
 
 static void kcw_read(ctrl_serve_t *s) {
@@ -623,6 +638,7 @@ void serve_turn(ctrl_serve_t *s) {
         serve_end(s, CTL_EXIT_PARTNER);
     }
     if (s->paused && ctl_gov_may_read(&s->r->budget, now.mono)) udp_pause(s, false);
+    sooner(&next, repl_go_on(s, now));
     if (kcw_go_on(s, now.mono)) next = now.mono;
     if (s->over) return;
     if (s->kcw_until) sooner(&next, s->kcw_until);
@@ -650,6 +666,7 @@ void serve_turn(ctrl_serve_t *s) {
         if (ev[i].filter == EVFILT_READ && ev[i].ident == CTL_FD_FLUSHED) flush_answer(s);
         else if (ev[i].filter == EVFILT_WRITE && ev[i].ident == CTL_FD_RECORDS) records_go_on(s);
         else if (ev[i].filter == EVFILT_READ && ev[i].ident == CTL_FD_KCW_IN) kcw_read(s);
+        else if (ev[i].filter == EVFILT_READ && ev[i].ident == CTL_FD_KCR_IN) ctrl_repl_read(s->repl);
     }
     for (int i = 0; i < n && !s->over; i++) {
         if (ev[i].filter != EVFILT_READ && ev[i].filter != EVFILT_WRITE) continue;
@@ -800,13 +817,19 @@ static int state_load(ctrl_serve_t *s) {
 #ifdef KARIDNS_CTRL_TEST
     hook_bulk(s);
 #endif
-    if (s->bulk.ntypes) cb.bulk = cb_bulk;       /* (without one the library refuses every transfer) */
+    cb.bulk = cb_bulk;
+    s->repl = ctrl_repl_open(s->c, s->dir, CTL_FD_KCR_IN, CTL_FD_KCR_OUT, &s->bulk);
+    if (!s->repl) {
+        ctrl_log(LOG_ERR, "(ctrl.state) the directory spool in %s cannot be used: %s", s->state_dir, strerror(errno));
+        return CTL_EXIT_STATE;
+    }
     rc = ctl_resp_new(&s->r, s->c, &cb, s->name, k.seed, k.have_next ? k.next : NULL, CTL_RATE_MIN, step, now);
     OPENSSL_cleanse(&k, sizeof(k));
     if (rc != CTL_OK) {
         ctrl_log(LOG_ERR, "the protocol cannot be started");
         return 1;
     }
+    ctrl_repl_attach(s->repl, s->r);
     rc = peers_load(s, now);
     if (rc) return rc;
     s->replay = st_replay_open(s->dir, replay, &have);
@@ -875,6 +898,7 @@ static int events_start(ctrl_serve_t *s) {
     watch(s, CTL_FD_FLUSHED, EVFILT_READ, EV_ADD);
     watch(s, CTL_FD_ADMIN, EVFILT_READ, EV_ADD);
     watch(s, CTL_FD_KCW_IN, EVFILT_READ, EV_ADD);
+    watch(s, CTL_FD_KCR_IN, EVFILT_READ, EV_ADD);
     for (unsigned i = 0; i < s->nsock; i++) watch(s, CTL_FD_UDP + i, EVFILT_READ, EV_ADD);
     return s->over ? s->status : 0;
 }
@@ -903,6 +927,7 @@ int serve_main(ctrl_serve_t *s) {
     }
     ctrl_kcw_free(&s->kcw);
     ctl_resp_free(s->r);                         /* the keys are wiped */
+    ctrl_repl_free(s->repl);
     ctl_crypto_free(s->c);
     s->r = NULL;
     s->c = NULL;

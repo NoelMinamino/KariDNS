@@ -81,7 +81,15 @@ static bool fresh(const ctl_session_t *s, const ctl_stream_t *st) {
     return st->used && ctl_stream_is_bulk(st->id) && !ctl_stream_is_mine(&s->conn, st->id) && !st->discard && !st->reset && !st->rx_reset && !st->tx_fin && !st->rx_base;
 }
 
+static void pump(ctrl_bulk_reg_t *g, const ctl_session_t *s, ctl_now_t now) {
+    for (unsigned i = 0; i < g->n;) {
+        if (g->x[i]->s != s || ctl_bulk_pump(&g->x[i]->b, now.mono) == CTL_BULK_RUNNING) i++;
+        else xfer_end(g, i);
+    }
+}
+
 void ctrl_bulk_serve(ctrl_bulk_reg_t *g, ctl_session_t *s, const char *peer, uint32_t rights, ctl_now_t now) {
+    pump(g, s, now);                             /* (first: one that ends here makes room for one that begins) */
     for (int i = 0; i < CTL_STREAMS; i++) {
         ctl_stream_t *const st = &s->conn.st[i];
         uint8_t type;
@@ -95,8 +103,5 @@ void ctrl_bulk_serve(ctrl_bulk_reg_t *g, ctl_session_t *s, const char *peer, uin
         const uint16_t no = xfer_start(g, s, st, peer, rights, now, type == CTL_B_GET, &d);
         if (no != CTL_ST_OK) ctl_bulk_refuse(&s->conn, st, now.mono, type, no, 0);
     }
-    for (unsigned i = 0; i < g->n;) {
-        if (g->x[i]->s != s || ctl_bulk_pump(&g->x[i]->b, now.mono) == CTL_BULK_RUNNING) i++;
-        else xfer_end(g, i);
-    }
+    pump(g, s, now);
 }
