@@ -812,6 +812,7 @@ void (*_Atomic store_test_regrow_hook)(int step);
 void (*_Atomic store_test_commit_hook)(int step);
 void (*_Atomic store_test_sync_hook)(int what);
 void (*_Atomic store_test_prewrite_hook)(store_t *s);
+void (*_Atomic store_test_jwait_hook)(store_t *s);   /* tests (test_store.c): store_journal_wait() is about to wait (under bg_mu) */
 _Atomic bool store_test_no_flusher;
 _Atomic uint32_t store_test_align_rs;
 _Atomic uint32_t store_test_cold_pct;           /* 0.7: tests (test_store.c; karidns-evict's KARIDNS_TEST_COLD_PCT): the share of the pages a no-fault lookup looks at that are taken for not resident */
@@ -6639,8 +6640,10 @@ bool store_journal_wait_slice(store_t *s, unsigned factor, store_jwait_t *w, uns
       pthread_cond_broadcast(&s->bg_cv);
       w->waited = true;
     }
+    void (*const hook)(store_t *) = atomic_load_explicit(&store_test_jwait_hook, memory_order_acquire);
+    if (hook) hook(s);
     if (!slice_ms) {
-      pthread_cond_wait(&s->bg_cv, &s->bg_mu);           /* (bg_release() broadcasts: the baton after a switch, the end of a checkpoint) */
+      pthread_cond_wait(&s->bg_cv, &s->bg_mu);          /* (bg_release() broadcasts: the baton after a switch, the end of a checkpoint) */
     } else if (pthread_cond_timedwait(&s->bg_cv, &s->bg_mu, &dl) == ETIMEDOUT) {
       const bool more = !s->bg_stop && s->ck_ends == w->ends && atomic_load_explicit(&s->jbytes, memory_order_relaxed) >= w->lim;
       if (more) {

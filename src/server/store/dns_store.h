@@ -774,6 +774,8 @@ extern void (*_Atomic store_test_commit_hook)(int step);
 extern void (*_Atomic store_test_sync_hook)(int what);
 /* ... and by store_put() after it wrote the record before the writer mutex (no lock held but the writers of images'): a test changes the zone there */
 extern void (*_Atomic store_test_prewrite_hook)(store_t *s);
+/* ... and by store_journal_wait() before each of its waits (bg_mu held): a test sees that the waiter does not hold the writer mutex (store_test_writer_free()) */
+extern void (*_Atomic store_test_jwait_hook)(store_t *s);
 /* the stores opened while this is set start no flusher thread (the writers make the due commits and checkpoints after the mutex) */
 extern _Atomic bool store_test_no_flusher;
 /* the record size the stores opened while this is set align their images to (0.7 attach-align): 0 = by the file system (ZFS in COPY mode), UINT32_MAX = no alignment */

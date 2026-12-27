@@ -552,8 +552,13 @@ static void test_store(int mode, const char *base) {
   store_status_note_attach(900000, 0);
   store_status_note_attach(0, STORE_ATT_ERR_CHECKSUM);
   store_status_note_detach_why(STORE_DET_LIMIT);
+  struct timespec h0, h1;
+  clock_gettime(CLOCK_MONOTONIC, &h0);
   store_test_hold(s, "site_a", 2000);                    /* 0.7: the holds of 1 ms or more by function (store.lock.site.*) */
   store_test_hold(s, "site_a", 15000);
+  clock_gettime(CLOCK_MONOTONIC, &h1);
+  /* what the two holds can have lasted beyond their set 2 and 15 ms: the time of the calls (a fixed bound does not hold on a loaded host) */
+  const unsigned long long held_extra = (unsigned long long)((h1.tv_sec - h0.tv_sec) * 1000000LL + (h1.tv_nsec - h0.tv_nsec) / 1000 + 2);
   store_test_hold(s, "site_b", 150000);
   store_test_hold(s, "site_c", 0);                       /* (under 1 ms: not counted) */
   store_status_note_cold(3000, STORE_COLD_ATTACH);
@@ -591,8 +596,8 @@ static void test_store(int mode, const char *base) {
   CHECK_EQ(kv_num("store.lock.site.site_a.slow"), 2);
   CHECK_EQ(kv_num("store.lock.site.site_a.over_10ms"), 1);
   CHECK_EQ(kv_num("store.lock.site.site_a.over_100ms"), 0);
-  CHECK(kv_num("store.lock.site.site_a.slow_us") >= 17000 && kv_num("store.lock.site.site_a.slow_us") < 100000);
-  CHECK(kv_num("store.lock.site.site_a.max_us") >= 15000 && kv_num("store.lock.site.site_a.max_us") < 100000);
+  CHECK(kv_num("store.lock.site.site_a.slow_us") >= 17000 && kv_num("store.lock.site.site_a.slow_us") <= 17000 + held_extra);
+  CHECK(kv_num("store.lock.site.site_a.max_us") >= 15000 && kv_num("store.lock.site.site_a.max_us") <= 15000 + held_extra);
   CHECK_EQ(kv_num("store.lock.site.site_b.over_100ms"), 1);
   CHECK(kv_num("store.lock.site.site_b.max_us") >= 150000);
   CHECK(kv_num("store.lock.writer_hold_max_us") >= 150000);

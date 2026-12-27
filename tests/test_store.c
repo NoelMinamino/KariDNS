@@ -3227,15 +3227,16 @@ static void test_clean_then_growth(void) {
   tdir_free(&d);
 }
 
-/* 0.7 fix A: no writer waits for the disk inside the writer mutex.  A checkpoint whose flush of the tables is made slow (400 ms in the hook) and a growth of the index whose build is made
- * slow before it takes the mutex: puts, groups, deletes, stamp changes and store_commit() all go on meanwhile and each one is quick; afterwards the checkpoint names its position, the new index
- * holds every change made during the build, and a reopen (after kill -9) has all of it. */
-static _Atomic int g_slow_step;          /* the hook of that step sleeps (ckpt 1..4, growth 11..12) */
-static _Atomic bool g_in_slow;
+/* 0.7 fix A: no writer waits for the disk inside the writer mutex.  A checkpoint whose flush of the tables is held (in the hook) and a growth of the index whose build is held
+ * before it takes the mutex: puts, groups, deletes, stamp changes and store_commit() all end while it is held (the hook lets go only when they have; no bound in time on a call, which
+ * a loaded VM does not keep); afterwards the checkpoint names its position, the new index holds every change made during the build, and a reopen (after kill -9) has all of it. */
+static _Atomic int g_slow_step;          /* the hook of that step holds (ckpt 1..4, growth 11..12) */
+static _Atomic bool g_in_slow, g_slow_release, g_slow_gave_up;
 static void slow_at(int step) {
   if (step != atomic_load(&g_slow_step)) return;
   atomic_store(&g_in_slow, true);
-  usleep(400000);
+  for (int w = 0; w < 60000 && !atomic_load(&g_slow_release); w++) usleep(1000);
+  if (!atomic_load(&g_slow_release)) atomic_store(&g_slow_gave_up, true);   /* (the writer did not come back: one of its calls waits for this step) */
   atomic_store(&g_in_slow, false);
   atomic_store(&g_slow_step, 0);
 }
@@ -3276,8 +3277,8 @@ static void test_no_wait_in_lock(int mode) {
     if (store_open(d.fd, &o, &s) != 0) _exit(2);
     store_view_add(s, "default");
     for (uint32_t i = 0; i < 300; i++) if (put_i(s, 0, i, 1, NULL) != 0) _exit(3);
-    uint64_t out[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
-    /* 1. a checkpoint that is slow in its flush (step 2) */
+    uint64_t out[10] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    /* 1. a checkpoint that is held in its flush (step 2) */
     atomic_store(&store_test_ckpt_hook, slow_ckpt);
     atomic_store(&g_slow_step, 2);
     pthread_t th;
@@ -3287,7 +3288,7 @@ static void test_no_wait_in_lock(int mode) {
     store_stats_t st;
     store_stats(s, &st);
     const uint64_t ck_before = st.checkpoints;
-    /* in_hold: calls that ended while the flush still slept, read right after each call.  Not a count that must reach 300: on a loaded VM 300 calls can outlast the 400 ms hold (CI flake row 108).  The loop stops at the first call that ends after the wake */
+    /* in_hold: calls that ended while the flush was still held, read right after each call.  The loop stops at the first call that ends after the hook gave up */
     uint64_t worst = 0, ops = 0, in_hold = 0;
     for (uint32_t i = 0; i < 300 && atomic_load(&g_in_slow); i++) {
       uint64_t t0 = now_us();
@@ -3298,7 +3299,9 @@ static void test_no_wait_in_lock(int mode) {
       ops++;
       if (atomic_load(&g_in_slow)) in_hold++;
     }
+    atomic_store(&g_slow_release, true);
     pthread_join(th, NULL);
+    out[8] = atomic_load(&g_slow_gave_up);
     store_stats(s, &st);
     out[0] = worst;
     out[1] = in_hold;
@@ -3306,6 +3309,8 @@ static void test_no_wait_in_lock(int mode) {
     out[3] = st.checkpoints > ck_before && st.ckpt_lsn < st.lsn;          /* (the checkpoint ended at its position: the puts made during its flush come after it) */
     atomic_store(&store_test_ckpt_hook, NULL);
     /* 2. a growth whose build waits (step 1) before it takes the mutex: new zones until the build begins, then changes of every kind during the wait */
+    atomic_store(&g_slow_release, false);
+    atomic_store(&g_slow_gave_up, false);
     atomic_store(&store_test_regrow_hook, slow_regrow);
     atomic_store(&g_slow_step, 11);
     store_stats(s, &st);
@@ -3338,7 +3343,9 @@ static void test_no_wait_in_lock(int mode) {
       if (dt > worst) worst = dt;
       ops++;
     }
+    atomic_store(&g_slow_release, true);
     for (int w = 0; w < 5000 && atomic_load(&g_slow_step) != 0; w++) usleep(1000);
+    out[9] = atomic_load(&g_slow_gave_up);
     /* store_stats() reads growths (n_growths) before growths_background (n_growths_bg), and the build adds to them in that order under the mutex: a snapshot taken
      * while it publishes can hold the new background count with the old growth count (CI 14.4: growths 0, background 1).  Wait (5 s) for both, not for the second only */
     for (int w = 0; w < 5000; w++) {
@@ -3377,17 +3384,15 @@ static void test_no_wait_in_lock(int mode) {
   waitpid(pid, &stt, 0);
   CHECK(WIFEXITED(stt) && WEXITSTATUS(stt) == 0);
   if (!WIFEXITED(stt) || WEXITSTATUS(stt) != 0) printf("  child exit %d\n", WIFEXITED(stt) ? WEXITSTATUS(stt) : -1);
-  uint64_t got[8] = { 0 };
+  uint64_t got[10] = { 0 };
   close(pfd[1]);                                                       /* (the child's end: a child that died early gives EOF here, not a hang) */
   CHECK(read(pfd[0], got, sizeof(got)) == (ssize_t)sizeof(got));
   close(pfd[0]);
-  printf("  checkpoint flush held 400 ms: %" PRIu64 " writer calls meanwhile, the slowest %" PRIu64 " us; growth build held 400 ms: %" PRIu64 " calls, the slowest %" PRIu64 " us\n", got[1], got[0], got[5], got[4]);
+  printf("  checkpoint flush held: %" PRIu64 " writer calls meanwhile, the slowest %" PRIu64 " us; growth build held: %" PRIu64 " calls, the slowest %" PRIu64 " us\n", got[1], got[0], got[5], got[4]);
   CHECK(got[1] > 0 && got[5] > 0);
-  CHECK(got[2] <= 1);                                                    /* (at most the one call that ended after the wake; a call that waited for the flush would end after the wake, take most of its 400 ms and fail the bound below) */
-  /* (a call that waited for the held flush or build would take most of its 400 ms; got[2] and got[3] say the calls ended while it slept.  The bound is 300 ms, not 100:
-   *  in MAP mode a call that first touches a table page reads it in, and a coverage build on a CI VM took 149 ms for one: CI flakes row 83) */
-  CHECK(got[0] < 300000);
-  CHECK(got[4] < 300000);
+  CHECK_EQ(got[2], 0);                                                  /* (every call ended while the flush was held) */
+  CHECK_EQ(got[8], 0);                                                  /* (none waited for the held flush, */
+  CHECK_EQ(got[9], 0);                                                  /*  none for the held build) */
   CHECK(got[3] == 1);
   CHECK(got[6] == 1);                                                    /* (the build was put in: no growth inside the mutex) */
   CHECK((got[7] & 0xff) == 1);
@@ -3408,15 +3413,29 @@ static void test_no_wait_in_lock(int mode) {
 
 /* 0.7: the bound of the journal and a close during a fuzzy checkpoint.  A checkpoint whose flush is made slow (1 s in the hook, as a disk slower than the writes) while one writer puts
  * zones as fast as it can: the journal goes past journal_max_bytes (the checkpoint in progress cannot cut it) but never past 2 x journal_max_bytes plus one call; the call that reaches
- * the bound waits at its end, with the writer mutex released (its longest hold stays short), until the checkpoint is done; the next call cuts the journal; one WARNING.  Then a close
+ * the bound waits at its end, with the writer mutex released (the wait and the slow flush are seen from their hooks: no bound in time, which a loaded VM does not keep), until the
+ * checkpoint is done; the next call cuts the journal; one WARNING.  Then a close
  * while a fuzzy checkpoint sleeps in its flush leaves that checkpoint (logged) instead of finishing it, and the reopen finds the clean state with every zone. */
 static _Atomic int g_jb_step, g_jb_ms;
-static _Atomic bool g_jb_in, g_jb_entered;
+static _Atomic bool g_jb_in, g_jb_entered, g_jb_flush_locked;
+static store_t *_Atomic g_jb_s;          /* the store whose slow flush is looked at (NULL: none) */
+static _Atomic unsigned g_jb_waits;
+/* store_journal_wait() is about to wait.  With the writer mutex held the checkpoint it waits for could not end, so the run ends here */
+static void jb_wait_hook(store_t *s) {
+  atomic_fetch_add(&g_jb_waits, 1);
+  if (!store_test_writer_free(s)) {
+    printf("  [FAIL] %s:%d: store_journal_wait() waits with the writer mutex held\n", __FILE__, __LINE__);
+    fflush(stdout);
+    _exit(1);
+  }
+}
 static void jb_hook(int step) {
   if (step != atomic_load(&g_jb_step)) return;
   atomic_store(&g_jb_step, 0);
   atomic_store(&g_jb_in, true);
   atomic_store(&g_jb_entered, true);
+  store_t *const s = atomic_load(&g_jb_s);
+  if (s && !store_test_writer_free(s)) atomic_store(&g_jb_flush_locked, true);
   usleep((useconds_t)atomic_load(&g_jb_ms) * 1000u);
   atomic_store(&g_jb_in, false);
 }
@@ -4144,7 +4163,11 @@ static void test_journal_bound(int mode) {
   atomic_store(&g_jb_entered, false);
   atomic_store(&g_jb_ms, 1000);
   atomic_store(&g_jb_step, 2);
+  atomic_store(&g_jb_flush_locked, false);
+  atomic_store(&g_jb_waits, 0);
+  atomic_store(&g_jb_s, s);
   atomic_store(&store_test_ckpt_hook, jb_hook);
+  atomic_store(&store_test_jwait_hook, jb_wait_hook);
   uint64_t peak = 0;
   uint32_t i = 0;
   bool cut = false;
@@ -4155,15 +4178,18 @@ static void test_journal_bound(int mode) {
     if (st.journal_bytes > peak) peak = st.journal_bytes;
     cut = atomic_load(&g_jb_entered) && !atomic_load(&g_jb_in) && st.journal_limit_waits > 0 && st.journal_bytes < o.journal_max_bytes;   /* (waited, the flush ended, the next checkpoint cut it) */
   }
+  atomic_store(&store_test_jwait_hook, NULL);
+  atomic_store(&g_jb_s, NULL);
   store_stats(s, &st);
-  printf("  %u puts; journal peak %" PRIu64 " bytes (bound %" PRIu64 "), %" PRIu64 " wait(s), the longest %" PRIu64 " us; writer mutex held at most %" PRIu64 " us\n", i, st.journal_peak_bytes,
-         st.journal_bound_bytes, st.journal_limit_waits, st.journal_limit_wait_max_us, st.lock_hold_max_us);
+  printf("  %u puts; journal peak %" PRIu64 " bytes (bound %" PRIu64 "), %" PRIu64 " wait(s), the longest %" PRIu64 " us; writer mutex held at most %" PRIu64 " us (%s)\n", i, st.journal_peak_bytes,
+         st.journal_bound_bytes, st.journal_limit_waits, st.journal_limit_wait_max_us, st.lock_hold_max_us, st.lock_hold_max_site ? st.lock_hold_max_site : "-");
   CHECK(cut);
   CHECK(peak >= o.journal_max_bytes);                                     /* (the slow checkpoint did not cut it) */
   CHECK(st.journal_peak_bytes >= peak && st.journal_peak_bytes <= st.journal_bound_bytes + 4096);   /* (one put is far less than 4 KiB of records) */
   CHECK(st.journal_limit_waits >= 1);
   CHECK(st.journal_limit_wait_max_us > 0 && st.journal_limit_wait_us >= st.journal_limit_wait_max_us);
-  CHECK(st.lock_hold_max_us < 500000);                                    /* (the wait is outside the writer mutex; the hook slept 1 s) */
+  CHECK(atomic_load(&g_jb_waits) >= 1);                                 /* (the wait was seen, and each time without the writer mutex: else the run ends in the hook) */
+  CHECK(!atomic_load(&g_jb_flush_locked));                              /* (nor did the slow flush hold it) */
   CHECK(st.lock_hold_max_site != NULL && st.lock_hold_max_site[0] != 0);              /* (the function of the longest hold is named: store.lock.writer_hold_max_site) */
   CHECK(st.checkpoint_max_us >= 900000);                                  /* (the slow one) */
   CHECK_EQ(log_count(4, "2 x journal_max_bytes"), 1);                   /* (at most one a minute) */
