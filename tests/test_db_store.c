@@ -15763,14 +15763,6 @@ static server_config_t *kcfg_other(uint32_t fetch_rate, uint8_t notify_mode) {
     return o;
 }
 static void kcfg_back(server_config_t *o) { atomic_store_explicit(&g_config_db.active, o, memory_order_release); }
-static _Atomic bool g_kbulk_drain;
-static void *kbulk_drain(void *a) {                                       /* (the bucket of fetch-rate stays empty while this runs) */
-    while (atomic_load(&g_kbulk_drain)) {
-        (void)park_rate_take(dns_mono_ms(), false);
-        (void)poll(NULL, 0, 1);
-    }
-    return a;
-}
 static void kbulk_cases(void) {
     CHECK(db_ingest_test_bulk_mem_limit(0, 5000, false) == UINT32_MAX && db_ingest_test_bulk_mem_limit(4u << 20, 0, false) == UINT32_MAX);        /* (no limit; no size known yet) */
     CHECK(db_ingest_test_bulk_mem_limit(4u << 20, 5000, false) == 52 && db_ingest_test_bulk_mem_limit(4u << 20, 5000, true) == 8);
@@ -15812,15 +15804,13 @@ static void kbulk_cases(void) {
         for (int i = 0; i < 500 && st_field("fetch", "rate") != 1; i++) usleep(10000);
         CHECK(st_field("fetch", "rate") == 1);
     }
-    pthread_t dt;
-    atomic_store(&g_kbulk_drain, true);
-    const bool d_on = pthread_create(&dt, NULL, kbulk_drain, NULL) == 0;
-    CHECK(d_on);
+    /* the one token of the bucket is taken ten minutes ahead: until then no time passes for the bucket (park_rate_take()), however long this test or the server waits for a CPU */
+    park_rate_reset();
+    CHECK(park_rate_take(dns_mono_ms() + 600000, false) && park_rate_level(dns_mono_ms()) == 0);
     kc_pri(zm, sm, 3);
     for (int i = 0; i < 20; i++) kc_poll(20);
-    CHECK_MSG(!kc_open(zm), "the new version was asked for without a token of fetch-rate");
-    atomic_store(&g_kbulk_drain, false);
-    if (d_on) pthread_join(dt, NULL);
+    CHECK_MSG(!kc_open(zm), "the new version was asked for without a token of fetch-rate (%u thousandths in the bucket)", park_rate_level(dns_mono_ms()));
+    park_rate_reset();
     kc_req_t *const r3 = kc_want(zm, 20000);
     CHECK_MSG(r3 != NULL, "the new version is not asked for once there are tokens again");
     {
