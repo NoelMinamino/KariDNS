@@ -15,6 +15,11 @@
 #                               start, a kqueue or a timer, which reach nothing outside the process, or a message on a socket pair of the start
 #                     test      only in a test build, or only when a test asks for it
 #
+# The C library opens files by itself too: time zones (gmtime_r() as well: it loads "UTC" at its first call), the users and groups, the locale, the services, a shared object.  Capability mode ends the process
+# for that, and only at the first call, so a test that has made one before the sandbox does not see it.  Those functions are in the list like the others (@libc), with one place more:
+#                     warm      the Backend, after tzset() has loaded the time zone before enter_capsicum_sandbox(): localtime_r() and strftime() only (mktime() and what wants another zone load again)
+# A time in UTC is written with dns_utc_text() (src/lib/dns_utc_text.h).
+#
 # Usage: perl tests/check_backend_io.pl [--root DIR] [--list]     (--list: every call found, as "file function call count")
 # A file of @backend_only may not name a function of a header of @manager_only: what is "manager" above stays there.
 # What it does not see: open, socket, bind and the other plain words where they are no call, and what a macro of another file hides.  Portable: perl 5 only, no modules outside the core.
@@ -27,6 +32,12 @@ use Cwd qw(abs_path);
 my @names = qw(socket socketpair pipe pipe2 connect connectat bind bindat listen accept accept4 open openat fopen freopen opendir fdopendir creat mkstemp mkostemp tmpfile
     sendto sendmsg sendmmsg shm_open memfd_create kqueue kqueuex eventfd timerfd_create timer_create inotify_init inotify_init1 mq_open posix_openpt openpty dup dup2 dup3 fork vfork
     rfork pdfork popen posix_spawn posix_spawnp system syscall __syscall getaddrinfo gethostbyname mmap);
+
+my @libc = qw(gmtime gmtime_r localtime localtime_r localtime_rz mktime mktime_z timegm timelocal ctime ctime_r asctime strftime strftime_l strptime tzset tzalloc setlocale newlocale nl_langinfo iconv_open
+    getpwnam getpwnam_r getpwuid getpwuid_r getgrnam getgrnam_r getgrgid getgrgid_r getgrouplist initgroups getservbyname getservbyname_r getservbyport getprotobyname gethostbyaddr getnameinfo res_init res_query dlopen
+    openlog catopen ttyname);
+push @names, @libc;
+my %warm = map { $_ => 1 } qw(localtime_r strftime);
 
 # [file, function, call, count, where, reason]
 my @allow = (
@@ -185,6 +196,25 @@ my @allow = (
     ['src/server/store/dns_store.c', 'store_open', 'mmap', 1, 'start', 'private memory, no file'],
     ['src/server/store/dns_store.c', 'store_quarantine', 'fdopendir', 1, 'start', 'the listing of the store directory'],
     ['src/server/store/dns_store.c', 'store_quarantine', 'openat', 1, 'start', '"." of the store directory'],
+    # what the C library opens by itself (@libc)
+    ['src/config/dns_config_parser.c', 'control_resolve_group', 'getgrnam_r', 1, 'start', 'control-channel allow-group; not in capability mode: a reload uses the group of the start again (g_capsicum_enabled)'],
+    ['src/lib/dns_utils.c', 'identity_names_root', 'getgrnam_r', 1, 'start', 'the user and the group to run as, before the sandbox and in the manager'],
+    ['src/lib/dns_utils.c', 'identity_names_root', 'getpwnam_r', 1, 'start', 'the user and the group to run as, before the sandbox and in the manager'],
+    ['src/server/core/dns_crash_record.c', 'crec_format', 'gmtime_r', 1, 'manager', 'the text of a crash record: the manager writes it (save_crash_record())'],
+    ['src/server/core/dns_crash_record.c', 'crec_format', 'strftime', 1, 'manager', 'the text of a crash record: the manager writes it (save_crash_record())'],
+    ['src/server/core/dns_ctrl_sup.c', 'ident', 'getpwnam', 1, 'manager', 'the users of the remote control programs'],
+    ['src/server/core/dns_log.c', 'klog_time_prefix', 'localtime_r', 2, 'warm', 'the time of a log line'],
+    ['src/server/core/dns_log.c', 'klog_time_prefix', 'strftime', 2, 'warm', 'the time of a log line'],
+    ['src/server/core/dns_log.c', 'klog_write_file', 'localtime_r', 1, 'warm', 'the day of a log file'],
+    ['src/server/core/dns_priv_sandbox.c', 'enter_capsicum_sandbox', 'catopen', 1, 'start', 'just before cap_enter(): it loads what the C library wants for its messages'],
+    ['src/server/core/dns_priv_sandbox.c', 'lookup_group_id', 'getgrnam_r', 1, 'start', 'the group to run as, before the sandbox and in the manager'],
+    ['src/server/core/dns_priv_sandbox.c', 'lookup_user_ids', 'getpwnam_r', 1, 'start', 'the user to run as, before the sandbox and in the manager'],
+    ['src/server/core/dns_server_core.c', 'log_open_channels', 'localtime_r', 1, 'warm', 'the day of a log file; at a reload too'],
+    ['src/server/core/dns_server_core.c', 'main', 'openlog', 1, 'start', 'the system log, opened at once (LOG_NDELAY)'],
+    ['src/server/core/dns_server_core.c', 'main', 'tzset', 2, 'start', 'it loads the time zone for what is "warm" here'],
+    ['src/server/store/dns_store.c', 'store_open', 'gmtime_r', 1, 'start', 'a log line of the open: db_store_start() is before the sandbox'],
+    ['src/server/store/dns_store.c', 'store_open', 'strftime', 1, 'start', 'a log line of the open: db_store_start() is before the sandbox'],
+    ['src/server/xfr/dns_dynamic_update.c', 'update_next_serial', 'localtime_r', 1, 'warm', 'the day of a serial number (serial-update-method date)'],
 );
 
 # files that only the Backend runs, and headers whose functions only the manager calls (the calls in them are "manager" above)
@@ -314,7 +344,8 @@ for my $e (@allow) {
     my ($f, $fn, $c, $n, $w, $why) = @$e;
     my $k = "$f $fn $c";
     push @fail, "two entries for $k" if exists $ok{$k};
-    push @fail, "$k: the entry has no reason, or no place of start, manager, given, test" unless $why && $w =~ /^(?:start|manager|given|test)$/;
+    push @fail, "$k: the entry has no reason, or no place of start, manager, given, test, warm" unless $why && $w =~ /^(?:start|manager|given|test|warm)$/;
+    push @fail, "$k: \"warm\" is for localtime_r and strftime" if $w eq 'warm' && !$warm{$c};
     $ok{$k} = $n;
     $where{$w} += $n;
 }
@@ -322,7 +353,10 @@ for my $k (sort keys %found) {
     my $n = $ok{$k} // 0;
     next if $found{$k} == $n;
     my ($f, $fn, $c) = split / /, $k;
-    if ($found{$k} > $n) {
+    if ($found{$k} > $n && grep { $_ eq $c } @libc) {
+        push @fail, "$f:" . join(',', @{ $line{$k} }) . ": $fn() uses $c $found{$k} time(s), the list has $n: this function of the C library opens files, at its first call or at any, and capability mode ends the process for that.  "
+            . "A time in UTC: dns_utc_text(); before the sandbox or in the manager: add an entry with the reason (tests/check_backend_io.pl)";
+    } elsif ($found{$k} > $n) {
         push @fail, "$f:" . join(',', @{ $line{$k} }) . ": $fn() uses $c $found{$k} time(s), the list has $n: the Backend makes no I/O of its own.  New I/O, or a new call that makes a descriptor, in code that the Backend runs needs the explicit "
             . "approval of the project owner BEFORE it is written; for the manager, the start or a test add an entry with the reason (tests/check_backend_io.pl)";
     } else { push @fail, "$f: $fn() uses $c $found{$k} time(s), the list has $n: correct the entry"; }
