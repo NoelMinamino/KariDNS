@@ -1,4 +1,4 @@
-.TH KARIDNS\-DBLOADER 8 "2026-12-24" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-DBLOADER 8 "2026-12-27" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-dbloader.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-dbloader \- reads the PowerDNS 5.1 tables of a SQLite3 or PostgreSQL
@@ -1273,31 +1273,26 @@ are the PowerDNS ones: a database that PowerDNS 5.1 serves as a producer works
 as it is.
 .PP
 \fBWhat the catalog holds\fR (\fBP\fR is the producer):
-.PP
-.TS
-lbw(35) lbw(36)
-lw(35) lw(36).
-\&Record	\&Where it comes from
-_
-\&\fBP SOA\fR, \fBP NS\fR	T{
+.TP 8
+\fBP SOA\fR, \fBP NS\fR
 the enabled \fBSOA\fR and apex \fBNS\fR rows of \fBP\fR in \fBrecords\fR. With
 no \fBNS\fR row the single record \fBP 0 IN NS invalid.\fR is made (RFC 9432
-4). A producer without an enabled apex \fBSOA\fR is refused (\fBZONE_FAILED\fR,
-\fBkaricheck db\fR error); its members are served as ordinary zones.
-T}
-\&\fBversion.P 0 IN TXT "2"\fR	\&made (RFC 9432 4.2.1).
-\&\fB<unique>.zones.P 0 IN PTR <member>.\fR	\&one for each member (RFC 9432 4.1).
-T{
+4). A producer without an enabled apex \fBSOA\fR, or whose name is so long that
+\fBversion.P\fR is no domain name (more than 247 octets on the wire), is refused
+(\fBZONE_FAILED\fR, \fBkaricheck db\fR error); its members are served as
+ordinary zones.
+.TP 8
+\fBversion.P 0 IN TXT "2"\fR
+made (RFC 9432 4.2.1).
+.TP 8
+\fB<unique>.zones.P 0 IN PTR <member>.\fR
+one for each member (RFC 9432 4.1).
+.TP 8
 \fBcoo.<unique>.zones.P 0 IN PTR <name>.\fR
-T}	T{
 the \fBcoo\fR property of the member (RFC 9432 4.3.1).
-T}
-T{
+.TP 8
 \fBgroup.<unique>.zones.P 0 IN TXT "<group>"\fR
-T}	T{
 one for each group of the member (RFC 9432 4.3.2).
-T}
-.TE
 .PP
 Every other row of \fBP\fR in \fBrecords\fR (a \fBversion\fR, a \fBzones\fR
 node, an \fBA\fR record, ...) is \fBignored\fR, as in PowerDNS: only the

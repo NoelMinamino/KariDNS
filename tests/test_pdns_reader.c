@@ -2752,6 +2752,62 @@ static void test_catalog(void) {
     CHECK_HAS(err, "no readable serial");
     pdns_catalog_free(c);
 
+    /* names at the limit of 255 octets (RFC 1035 2.3.4): each owner the catalog makes, one octet that fits and one that does not.  The catalog as a whole is refused for `version.<P>` alone, and
+     * with that reason: an owner that is made has no row in the database that could be named */
+    {
+        const struct { size_t wire; const char *type, *options; int finish; size_t members; } lim[] = {
+            { 247, "MASTER", NULL, 0, 0 }, { 248, "MASTER", NULL, -2, 0 },                                                      /* version. (8) */
+            { 255 - 33 - 6, "MASTER", NULL, 0, 1 }, { 255 - 33 - 6 + 1, "MASTER", NULL, 0, 0 },                                 /* <32 octets>.zones. */
+            { 255 - 33 - 6 - 4, "MASTER", "{\"producer\":{\"coo\":\"new.test\"}}", 0, 1 }, { 255 - 33 - 6 - 3, "MASTER", "{\"producer\":{\"coo\":\"new.test\"}}", 0, 0 },
+            { 255 - 33 - 6 - 6, "MASTER", "{\"producer\":{\"group\":[\"g\"]}}", 0, 1 }, { 255 - 33 - 6 - 5, "MASTER", "{\"producer\":{\"group\":[\"g\"]}}", 0, 0 },
+            { 255 - 33 - 6 - 5, "MASTER", "{\"producer\":{\"coo\":\"new.test\",\"group\":[\"g\"]}}", 0, 0 },
+            { 255 - 33 - 6 - 6, "PRODUCER", NULL, 0, 1 }, { 255 - 33 - 6 - 5, "PRODUCER", NULL, 0, 0 },
+        };
+        for (size_t i = 0; i < sizeof(lim) / sizeof(lim[0]); i++) {
+            char p[256];
+            size_t left = lim[i].wire - 1, o = 0;                                             /* labels of 50 and the rest, without the root */
+            while (left) {
+                const size_t l = left > 53 ? 51 : left;
+                memset(p + o, 'a', l - 1);
+                o += l - 1;
+                p[o++] = '.';
+                left -= l;
+            }
+            p[o - 1] = '\0';
+            c = pdns_catalog_new(p);
+            CHECK(c != NULL);
+            if (!c) continue;
+            db_record_row_t ps = cat_soa("ns1.cat.test host.cat.test 7 7200 3600 1209600 300");
+            ps.name = p;
+            db_member_row_t m = CM(500, "m.test", lim[i].type, p, lim[i].options);
+            CHECK(pdns_catalog_add_own(c, &ps) == 0 && pdns_catalog_add_member(c, &m) == 0);
+            const int fr = pdns_catalog_finish(c, err, sizeof(err));
+            CHECK_MSG(fr == lim[i].finish && pdns_catalog_n_members(c) == lim[i].members && pdns_catalog_n_skipped(c) == 1 - lim[i].members, "a producer of %zu octets, case %zu: finish %d, %zu member(s), %zu left out",
+                      lim[i].wire, i, fr, pdns_catalog_n_members(c), pdns_catalog_n_skipped(c));
+            if (fr == -2) CHECK_HAS(err, "the name of the catalog producer zone is too long: 'version.<name>'");
+            else if (!lim[i].members) CHECK(pdns_catalog_n_warnings(c) == 1 && strstr(pdns_catalog_warning(c, 0), "zone 'm.test.' (domains.id 500): its node name in the catalog is too long; not listed") != NULL);
+            if (fr == 0) {
+                z = pdns_zone_new(p, NULL);
+                CHECK(z != NULL && pdns_catalog_fill(c, z, 5) == 0 && pdns_zone_finish(z) == 0);
+                if (z && z->failed) printf("  %s\n", z->error);
+                pdns_zone_free(z);
+            }
+            pdns_catalog_free(c);
+        }
+        /* a made row over max-zone-records: the reason without a row */
+        c = pdns_catalog_new("cat.test");
+        db_member_row_t m = CM(500, "m.test", "MASTER", "cat.test", NULL);
+        CHECK(pdns_catalog_add_own(c, &soa) == 0 && pdns_catalog_add_member(c, &m) == 0 && pdns_catalog_finish(c, err, sizeof(err)) == 0);
+        pdns_opts_t few = { 0, 3, 0, 0 };
+        z = pdns_zone_new("cat.test", &few);
+        CHECK(z != NULL && pdns_catalog_fill(c, z, 5) == -1);
+        if (z) {
+            CHECK(strcmp(z->error, "zone 'cat.test.': more than 3 rows (max-zone-records)") == 0 && !z->error_has_row);
+            pdns_zone_free(z);
+        }
+        pdns_catalog_free(c);
+    }
+
     /* a member name that cannot be written in a zone file line ('$' first): not listed, said so */
     c = pdns_catalog_new("cat.test");
     {
