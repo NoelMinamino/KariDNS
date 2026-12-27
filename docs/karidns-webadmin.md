@@ -306,7 +306,21 @@ Put both files in `/var/lib/karidns-webadmin/`: it is the one place the service 
 
 ### Several servers without a database, on Debian and Ubuntu
 
-`mode = stateless` works as it does on FreeBSD. The program that asks the servers is in a package of its own, `karidns-ctrl` (docs/distribution.md, 3.5), for Debian 13 and Ubuntu 26.04: `sudo apt-get install ./karidns-ctrl_0.8.0_amd64.deb`. **On Ubuntu 24.04 several servers cannot be managed: that needs OpenSSL 3.5, and this system has 3.0.** Signing in and keeping the sealed lists work there all the same.
+`mode = stateless` works as it does on FreeBSD ("SEVERAL SERVERS WITHOUT A DATABASE" below). The program that asks the servers is in a package of its own, `karidns-ctrl` (docs/distribution.md, 3.5), for Debian 13 and Ubuntu 26.04. **On Ubuntu 24.04 several servers cannot be managed: that needs OpenSSL 3.5, and this system has 3.0.** Signing in and keeping the sealed lists work there all the same.
+
+```
+sudo apt-get install ./karidns-tools_0.8.0_amd64.deb ./karidns-webadmin_0.8.0_amd64.deb ./karidns-ctrl_0.8.0_amd64.deb
+karidns-ctrl --self-test
+sudoedit /etc/karidns/karidns-webadmin.conf
+```
+
+In the installed configuration take the `#` away before `mode = stateless`, set `public-origin`, and **delete the three lines for a database**: `database`, `api-conninfo-file` and `check-conninfo-file`. `--check` names them if they are still there. The log stays `stderr`: that is the journal here.
+
+```
+sudo -u karidns-webadmin karidns-webadmin --create-admin alice      # prints a password, a TOTP address and the operator file, once; keeps nothing
+sudo -u karidns-webadmin karidns-webadmin --check
+sudo systemctl enable --now karidns-webadmin
+```
 
 ### The unit
 
@@ -501,7 +515,7 @@ curl -s -b jar "$O/api/v1/webhooks/1/deliveries?limit=5"
 
 With `mode = stateless` (0.8) the service has no database: one page shows the state of up to 100 KariDNS servers, compares the serials of their zones, and runs `reload`, `reconfig` and `retransfer` on them. It does not edit zones. The host keeps a sealing key and the key pair it asks the servers with; the list of servers is in the browser, sealed. What that protects and what not, every endpoint and every code: [API reference](karidns-api.md), "STATELESS MODE".
 
-A host without the server gets the two programs the package needs from `karidns-tools`, and `karidns-ctrl`, which asks the servers, from the package of that name ([distribution.md](distribution.md) 2.9: on FreeBSD 14 it needs the port `security/openssl`):
+A host without the server gets the two programs the package needs from `karidns-tools`, and `karidns-ctrl`, which asks the servers, from the package of that name ([distribution.md](distribution.md) 2.9: on FreeBSD 14 it needs the port `security/openssl`; on Ubuntu 24.04, whose OpenSSL is too old as well, it cannot be installed):
 
 ```
 pkg install node24 libidn2 sqlite3 postgresql17-client          # pkg add does not fetch dependencies
@@ -538,7 +552,7 @@ The server needs the package `karidns-ctrl` and a `remote-control` block ([karid
 3. **Wait until the server is in the list of the page.** That takes up to 20 seconds. Then compare the fingerprint of this host in the page with the one at the terminal, and answer `y` there. The state of the server appears within a minute.
 4. **Export the list.** It is the only copy, and a second browser gets it this way: it cannot enroll the same server.
 
-If the server did not get into the list, do not answer `y`; enter the same code once more. If `y` was answered already, or `--expect-fingerprint` was used, the server knows this host and does not answer an enrollment any more: `karictl remote remove webadmin` there, and a new code. The page cannot tell these cases apart, because a server is silent to whoever it does not let in.
+If the server did not get into the list, do not answer `y`; enter the same code once more. If `y` was answered already, or `--expect-fingerprint` was used, the server knows this host and does not answer an enrollment any more: `karictl remote remove webadmin` there, and a new code. **It has a price: every list that has this server, in another browser or in an exported file, loses it by that.** So if another browser has the server in its list, do not remove anything: export the list there and import it here. The page cannot tell these cases apart, because a server is silent to whoever it does not let in.
 
 "Remove" in the page takes a server out of the list only. Its peer ends with `karictl remote remove webadmin` on the server, or with `revoke` when somebody else may have the key or the list.
 

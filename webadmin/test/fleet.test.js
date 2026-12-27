@@ -166,6 +166,8 @@ test('statusData and driftOf: serial and missing; a server that did not list eve
   // a server with a database lists the zones in memory: nothing is missing there, and what differs is still found
   const db = of('db', [{ zone: 'two.test', serial: 9 }], { status: { db_state: 'ready' } });
   const x = driftOf([a, db]);
+  // zones that were cut off for another reason are counted on their own, also when there is a server with a database
+  assert.deepEqual([x.cut, driftOf([a, c, db]).cut, driftOf([a, of('n', [{ zone: 'y', serial: 1 }, { zone: 'x' }])]).cut], [0, 1, 1]);
   assert.deepEqual([db.inMemory, db.complete, x.compared, x.differing, x.missing, x.complete, of('n', [], { status: { db_state: 'none' } }).complete], [true, false, 1, 1, 0, false, true]);
   const many = driftOf([of('a', Array.from({ length: 300 }, (_, i) => ({ zone: `z${i}.test`, serial: 1 }))), of('b', [])]);
   assert.deepEqual([many.missing, many.drift.length, many.truncated], [300, 200, true]);
@@ -195,7 +197,7 @@ test('driftOf: 100 servers with 10000 zones each do not hold the service up, and
   const big = (id, fn, length = 10000) => ({ id, complete: true, zones: new Map(Array.from({ length }, (_, i) => fn(i))) });
   const time = (list) => { const t0 = performance.now(); const d = driftOf(list); return { d, ms: performance.now() - t0 }; };
   const others = time(Array.from({ length: 100 }, (_, s) => big(`s${s}`, (i) => [`z${i}-${s}.test\n`, { serial: 1 }])));
-  assert.deepEqual([others.d.zones, others.d.complete], [100000, false], 'a part of each list, and it says so');
+  assert.deepEqual([others.d.zones, others.d.complete, others.d.cut], [100000, false, 100], 'a part of each list, and it says so');
   const fit = time(Array.from({ length: 100 }, (_, s) => big(`s${s}`, (i) => [`z${i}-${s}.test\n`, { serial: 1 }], 1000)));
   assert.deepEqual([fit.d.zones, fit.d.missing, fit.d.complete], [100000, 100000, true]);
   const same = time(Array.from({ length: 100 }, (_, s) => big(`s${s}`, (i) => [`z${i}.test\n`, { serial: s === 77 ? 2 : 1 }])));
@@ -766,7 +768,10 @@ test('enroll: the new entry comes sealed and goes into the list as it is by then
     assert.equal(l.body.servers[0].approved, true);
     // approved at once (the fingerprint was given in advance)
     c.put('enroll', '');
-    assert.equal((await d.as('POST', '/fleet/enroll', { ...body, id: 'ns2' })).body.approved, true);
+    const keygens = () => c.argv.filter((x) => x[0] === 'keygen').length;
+    const n = keygens();
+    const at = await d.as('POST', '/fleet/enroll', { ...body, id: 'ns2' });
+    assert.deepEqual([at.body.approved, at.body.fingerprint, keygens() - n], [true, OWN, 0], 'the queue of the key is used once');
     // what goes wrong
     c.put('enroll', 'no');
     is(await d.as('POST', '/fleet/enroll', body), 409, 'enroll-refused');
@@ -801,8 +806,21 @@ test('enroll and keygen of a program that fails, is not there, or finds the code
   await assert.rejects(f.fingerprint(), { status: 503, detail: 'karidns-ctrl: it ended with status 3' });
   answer = exit(0, { stdout: `On the server: karictl remote enroll --name webadmin --allow read --expect-fingerprint ${OWN}\n`, fd4: `${JSON.stringify({ v: 1, name: 'a', addr: 'x', ...profile('a') })}\n` });
   most = 0;
-  await Promise.all([enroll(), f.fingerprint(), enroll(), f.fingerprint()]);
-  assert.equal(most, 1);
+  let runs = 0;
+  answer = { ...answer, get code() { runs += 1; return 0; } };
+  const [made] = await Promise.all([enroll(), f.fingerprint(), enroll(), f.fingerprint()]);
+  assert.deepEqual([most, made.fingerprint], [1, OWN], 'the fingerprint is that of the profile');
+  // whoever goes away before the turn does not use up the code
+  runs = 0;
+  const client = new AbortController();
+  const first = enroll();
+  const second = f.enroll({ id: 'b', name: 'n', endpoint: '192.0.2.1:954', code: 'y' }, { signal: client.signal });
+  client.abort();
+  await assert.rejects(second, { code: 'busy' });
+  await first;
+  await new Promise((r) => { setTimeout(r, 20); });
+  assert.equal(active, 0);
+  assert.ok(runs > 0 && runs < 4, `${runs}`);
 });
 
 test('a list of the key before a rotation is sealed again by the import', withService({ sealer: new Sealer(KEY, Buffer.alloc(32, 6)) }, async (d) => {

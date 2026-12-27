@@ -182,7 +182,7 @@ function zonesOf(rows) {
 // The data of a status answer { hello, status, store, stats, problems, rows, whole (false: there are more zones than rows) } -> what is kept of it.  state: what the page shows; a
 // member is null when the server did not say it.  zones is null when the server gave no list of zones that can be read: it
 // is then compared with nobody, which is another thing than a server without zones.  complete: the list is whole, so what is not in it is not on the server.  A server with a database
-// lists only the zones that are in memory (inMemory): its list is never whole.
+// lists only the zones that are in memory (inMemory): its list is never whole.  cut: a part of the list is missing for another reason.
 export function statusData(data) {
   const d = data ?? {};
   const [hello, status, store, stats] = [d.hello, d.status, d.store, d.stats].map((o) => (isObject(o) ? o : {}));
@@ -194,7 +194,8 @@ export function statusData(data) {
       stored: storedZones(store), alerts: count(stats.alerts_active), alert_zones: count(stats.alerts_zones), rights: typeof hello.rights === 'string' ? text(hello.rights).split(',').filter(Boolean) : null,
     },
     problems: (Array.isArray(d.problems) ? d.problems : []).slice(0, 50).map(word).filter(Boolean),
-    zones, inMemory: typeof status.db_state === 'string' && status.db_state !== 'none', complete: zones !== null && list.all && d.whole !== false && (status.db_state ?? 'none') === 'none',
+    zones, inMemory: typeof status.db_state === 'string' && status.db_state !== 'none', cut: zones !== null && !(list.all && d.whole !== false),
+    complete: zones !== null && list.all && d.whole !== false && (status.db_state ?? 'none') === 'none',
   };
 }
 
@@ -209,7 +210,7 @@ function shown(have) {
 //   serial   the serials differ          missing  a server that listed all its zones does not have it
 // The same serial is not the same content: nobody tells that here.  compared: the zones that have a serial on two servers or more.  At most MAX_COMPARED zones of all servers
 // together are looked at (the same share of each server), and the work for a zone grows only with the servers that have it: this runs in the one thread of the service.
-// complete: every list was whole and was compared whole, so what is said here is the whole truth.
+// complete: every list was whole and was compared whole, so what is said here is the whole truth.  cut: how many servers have zones in their lists that were not looked at.
 export function driftOf(servers) {
   const share = Math.floor(MAX_COMPARED / Math.max(1, servers.length));
   const whole = new Set(servers.filter((s) => s.complete && s.zones.size <= share).map((s) => s.id));
@@ -238,7 +239,7 @@ export function driftOf(servers) {
     const missing = lacking ? [...whole].filter((id) => !has.has(id)).slice(0, MAX_ROW) : [];
     listed.push({ zone, view: view || null, kinds, servers: shown(have), servers_total: have.length, missing_on: missing, missing_total: lacking });
   }
-  return { compared_servers: servers.length, complete: whole.size === servers.length, zones: keys.size, compared: n.compared, differing: n.differing, missing: n.missing, drift: listed, truncated: n.rows > listed.length };
+  return { compared_servers: servers.length, complete: whole.size === servers.length, cut: servers.filter((s) => s.cut || s.zones.size > share).length, zones: keys.size, compared: n.compared, differing: n.differing, missing: n.missing, drift: listed, truncated: n.rows > listed.length };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------- the calls
@@ -325,11 +326,13 @@ export class Fleet {
     return changeList(servers, { ...ops, ...(add ? { add: this.#opened('entry', add) } : {}), ...(changed ? { changes: this.#opened('changes', changed) } : {}) });
   }
 
-  // A new server: { id, name, endpoint, notes, code } -> { sealed: the entry, approved }.  The server has the key of this host then, and root there decides.
-  async enroll({ code, ...person }) {
+  // A new server: { id, name, endpoint, notes, code } -> { sealed: the entry, approved, fingerprint: of the key of this host }.  The server has this key then, and root there
+  // decides.  signal: who asked is gone.  What still waits for its turn then does not use up the code.
+  async enroll({ code, ...person }, { signal } = {}) {
     const endpoint = addressOf(person.endpoint);
-    const profile = await this.keyJobs.run(() => this.adapter.enroll({ id: person.id, endpoint, code }));
-    return { sealed: this.sealer.seal(PURPOSES.entry, { v: 1, entry: { notes: '', ...person, endpoint, ...profile } }), approved: profile.approved };
+    const profile = await this.keyJobs.run(() => this.adapter.enroll({ id: person.id, endpoint, code }), { signal })
+      .catch((e) => { throw signal?.aborted && e === signal.reason ? new ApiError(503, 'busy', 'the request was given up before its turn: nothing was sent') : e; });
+    return { sealed: this.sealer.seal(PURPOSES.entry, { v: 1, entry: { notes: '', ...person, endpoint, ...profile } }), approved: profile.approved, fingerprint: profile.key_fpr };
   }
 
   fingerprint() {
@@ -443,7 +446,7 @@ export class Fleet {
     const byId = new Map(asked.map((s, i) => {
       const { known: d, profile, ...r } = answers[i];
       if (!d) return [s.id, r];
-      if (d.zones) compared.push({ id: s.id, zones: d.zones, complete: d.complete, inMemory: d.inMemory });
+      if (d.zones) compared.push({ id: s.id, zones: d.zones, complete: d.complete, inMemory: d.inMemory, cut: d.cut });
       return [s.id, { ...r, state: d.state, problems: d.problems, zones: d.zones?.size ?? null, zones_complete: d.complete, in_memory: d.inMemory }];
     }));
     const list = servers.map((s) => ({ id: s.id, name: s.name, ...byId.get(s.id) }));

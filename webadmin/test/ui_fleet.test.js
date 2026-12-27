@@ -426,13 +426,14 @@ test('how many zones were compared, and what was not, is always said; a cut row 
     await ui.signIn();
     await ui.has(/no list/);
     const row = { id: 'ns1', name: 'n', ok: true, code: 'ok', state: { zones: null, stored: null }, problems: [], zones: null };
-    const base = { compared_servers: 2, not_compared: 0, complete: true, in_memory: 0, zones: 4, compared: 4, differing: 0, missing: 0, drift: [] };
+    const base = { compared_servers: 2, not_compared: 0, complete: true, in_memory: 0, cut: 0, zones: 4, compared: 4, differing: 0, missing: 0, drift: [] };
     const show = (agreement, more = {}) => () => reply(200, { servers: [{ ...row, ...more }], agreement: { ...base, ...agreement } });
     doc = show({ not_compared: 1 });
     fillEntry(ui, 'ns1');
     await ui.has(/The serials of 4 zones were compared, on 2 servers\. None of them differs\. \(The same serial does not prove the same content\.\) 1 servers of the list were not compared\./);
     const next = async (d, re) => { doc = d; await ui.asked(); await ui.clock.advance(15000); await ui.has(re); };
-    await next(show({ complete: false }), /A server did not list all its zones, or there are too many: the others were not compared/);
+    await next(show({ complete: false, cut: 2 }), /Of 2 servers a part of the list of zones was not compared: it is too long, or it was cut off/);
+    await next(show({ complete: false, cut: 1, in_memory: 1 }), /Of 1 servers with a database only the zones in memory were compared\. Of 1 servers a part of the list of zones was not compared/);
     await next(() => problem(503, 'fleet-unavailable'), /karidns-ctrl is not installed/);
     await next(show({}, { zones: 4 }), /None of them differs\. \(The same serial does not prove the same content\.\)Action/);
     assert.ok(!/karidns-ctrl is not installed/.test(ui.text()), 'gone with the next answer');
@@ -449,7 +450,8 @@ test('a server is enrolled: what root has to do, the fingerprint of this host, a
   const got = [];
   const svc = await service((s) => (approved ? { ok: true, data: { status: { zones: 0 }, rows: [] }, ...(s.approved ? {} : { profile: profileOf(s.id) }) } : { ok: false, code: 'no-answer' }), undefined, async (o) => { got.push(o); if (boom) throw boom; return { ...profileOf(o.id), approved }; });
   try {
-    const ui = await browser(svc);
+    let proxy = false;
+    const ui = await browser(svc, { hook: (url) => (proxy && url.endsWith('/fleet/enroll') ? { ok: false, status: 504, headers: new Headers(), json: async () => { throw new SyntaxError('<html>'); } } : undefined) });
     await ui.signIn();
     await ui.has(/no list/);
     assert.match(ui.text(), /karictl remote enroll --name webadmin --allow read,reload/);
@@ -468,6 +470,17 @@ test('a server is enrolled: what root has to do, the fingerprint of this host, a
     assert.equal(ui.input('code').value, '', 'the code is gone as soon as it is sent');
     await ui.has(/Do not answer y there.*karictl remote remove webadmin/);
     assert.equal(ui.input('id').value, 'ns1', 'the rest stays for the next try');
+    // an answer that a proxy made: nobody knows either
+    proxy = true;
+    fillEntry(ui, 'ns1');
+    await ui.has(/Do not answer y there/);
+    proxy = false;
+    // a mistake that is found before anything is sent: the code stays
+    boom = null;
+    fillEntry(ui, 'BAD');
+    await ui.has(/The request was not valid/);
+    assert.equal(ui.input('code').value, CODE.trim());
+    assert.doesNotMatch(ui.root.textContent.split('The request was not valid')[1].slice(0, 200), /Do not answer y/);
     boom = new ApiError(504, 'enroll-no-answer', 'x');
     fillEntry(ui, 'ns1');
     await ui.has(/The server did not answer. Look at the address/);

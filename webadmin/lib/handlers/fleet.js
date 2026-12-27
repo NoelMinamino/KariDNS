@@ -81,13 +81,13 @@ export async function enroll(ctx) {
   audit(ctx, 'fleet.enroll', { server: person.id });
   let out;
   try {
-    out = await fleet.enroll({ ...person, code: plain });
+    out = await fleet.enroll({ ...person, code: plain }, { signal: gone(ctx) });
   } catch (e) {
     audit(ctx, 'fleet.enroll.done', { server: person.id, code: e instanceof ApiError ? e.code : 'internal' });
     throw e;
   }
   audit(ctx, 'fleet.enroll.done', { server: person.id, code: out.approved ? 'approved' : 'waiting' });
-  return { ...out, id: person.id, fingerprint: await fleet.fingerprint() };
+  return { ...out, id: person.id };
 }
 
 // POST /fleet/import {sealed} or the file of an export: checked, and sealed again with the current key when a rotation came between

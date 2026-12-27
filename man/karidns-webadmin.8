@@ -664,12 +664,34 @@ host, so there is no \fBkarictl\fR to reload one: leave \fBkarictl\-config\fR
 out, and take the zones to the servers yourself (\fBkaridns\-zone
 export\fR). For servers that follow the database by themselves use PostgreSQL.
 .SS Several servers without a database, on Debian and Ubuntu
-\fBmode = stateless\fR works as it does on FreeBSD. The program that asks the
-servers is in a package of its own, \fBkaridns\-ctrl\fR (docs/distribution.md,
-3.5), for Debian 13 and Ubuntu 26.04: \fBsudo apt\-get
-install ./karidns\-ctrl_0.8.0_amd64.deb\fR. \fBOn Ubuntu 24.04 several servers
-cannot be managed: that needs OpenSSL 3.5, and this system has 3.0.\fR Signing
-in and keeping the sealed lists work there all the same.
+\fBmode = stateless\fR works as it does on FreeBSD ("SEVERAL SERVERS WITHOUT A
+DATABASE" below). The program that asks the servers is in a package of its own,
+\fBkaridns\-ctrl\fR (docs/distribution.md, 3.5), for Debian 13 and Ubuntu
+26.04. \fBOn Ubuntu 24.04 several servers cannot be managed: that needs OpenSSL
+3.5, and this system has 3.0.\fR Signing in and keeping the sealed lists work
+there all the same.
+.PP
+.RS 2
+.nf
+sudo apt\-get install ./karidns\-tools_0.8.0_amd64.deb ./karidns\-webadmin_0.8.0_amd64.deb ./karidns\-ctrl_0.8.0_amd64.deb
+karidns\-ctrl \-\-self\-test
+sudoedit /etc/karidns/karidns\-webadmin.conf
+.fi
+.RE
+.PP
+In the installed configuration take the \fB#\fR away before \fBmode =
+stateless\fR, set \fBpublic\-origin\fR, and \fBdelete the three lines for a
+database\fR: \fBdatabase\fR, \fBapi\-conninfo\-file\fR and
+\fBcheck\-conninfo\-file\fR. \fB\-\-check\fR names them if they are still
+there. The log stays \fBstderr\fR: that is the journal here.
+.PP
+.RS 2
+.nf
+sudo \-u karidns\-webadmin karidns\-webadmin \-\-create\-admin alice      # prints a password, a TOTP address and the operator file, once; keeps nothing
+sudo \-u karidns\-webadmin karidns\-webadmin \-\-check
+sudo systemctl enable \-\-now karidns\-webadmin
+.fi
+.RE
 .SS The unit
 \fBkaridns\-webadmin.service\fR runs the service as \fBkaridns\-webadmin\fR
 without any capability, with \fBNoNewPrivileges\fR, a read-only file system
@@ -1336,7 +1358,8 @@ every endpoint and every code: API reference, "STATELESS MODE".
 A host without the server gets the two programs the package needs from
 \fBkaridns\-tools\fR, and \fBkaridns\-ctrl\fR, which asks the servers, from the
 package of that name (distribution.md 2.9: on FreeBSD 14 it needs the port
-\fBsecurity/openssl\fR):
+\fBsecurity/openssl\fR; on Ubuntu 24.04, whose OpenSSL is too old as well, it
+cannot be installed):
 .PP
 .RS 2
 .nf
@@ -1393,7 +1416,10 @@ If the server did not get into the list, do not answer \fBy\fR; enter the same
 code once more. If \fBy\fR was answered already, or
 \fB\-\-expect\-fingerprint\fR was used, the server knows this host and does not
 answer an enrollment any more: \fBkarictl remote remove webadmin\fR there, and a
-new code. The page cannot tell these cases apart, because a server is silent to
+new code. \fBIt has a price: every list that has this server, in another browser
+or in an exported file, loses it by that.\fR So if another browser has the
+server in its list, do not remove anything: export the list there and import it
+here. The page cannot tell these cases apart, because a server is silent to
 whoever it does not let in.
 .PP
 "Remove" in the page takes a server out of the list only. Its peer ends with

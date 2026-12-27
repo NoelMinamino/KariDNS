@@ -212,7 +212,7 @@ export function createFleetPage(env) {
     return [
       t('fleet.compared', { n: a.compared, servers: a.compared_servers }), t(a.differing ? 'fleet.compare-differ' : 'fleet.compare-same', { n: a.differing }), a.missing ? t('fleet.compare-missing', { n: a.missing }) : null,
       a.in_memory ? t('fleet.compare-memory', { n: a.in_memory }) : null, a.not_compared ? t('fleet.compare-without', { n: a.not_compared }) : null,
-      !a.complete && !a.in_memory ? t('fleet.compare-cut') : null,
+      a.cut ? t('fleet.compare-cut', { n: a.cut }) : null,
     ].filter(Boolean).join(' ');
   }
   const moreText = (d) => {
@@ -241,7 +241,9 @@ export function createFleetPage(env) {
           made = await fleet.enroll(entry);
           list = await fleet.change({ add: made.sealed });
         } catch (e) {
-          if (made || e.status === 0 || e.status === 500) e.more = 'fleet.add-lost';          // (the server may know this host now, and the list does not have the server)
+          // (the server may know this host now, and the list does not have the server.  bad-response: an answer of a proxy)
+          if (made || e.status === 0 || ['internal', 'bad-response'].includes(e.code)) e.more = 'fleet.add-lost';
+          else if (e.status === 400) f.code.input.value = entry.code;                         // (nothing was sent)
           throw e;
         }
         if (who !== me) return;                                        // (signed out meanwhile)
