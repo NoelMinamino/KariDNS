@@ -1,10 +1,15 @@
 /*
  * test_ctrl_feed.c - a feed in karidns-ctrl (src/ctrld/ctrl_feed.c): manifests and the changes between them, against a plain list of the zones.
  */
+#include <dirent.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <unistd.h>
+
 #include "../src/ctrld/ctrl_feed.h"
 #include "ctl_test.h"
 
-#define NAMES 3000
+#define NAMES 6000
 typedef struct { bool in; uint8_t state; uint32_t serial; uint64_t size; uint8_t id[KRM_ID_LEN]; } is_t;
 typedef struct { is_t z[NAMES]; uint8_t id[KRM_ID_LEN]; } set_t;
 
@@ -20,6 +25,23 @@ static unsigned number(const krm_entry_t *e) { return e->name_len == 1 ? 0 : (un
 
 static ctrl_feed_t F;
 static set_t now;
+
+/* the directory of the files, and how much room it has: 0 none, 1 always, 2 now and then */
+static char g_dir[] = "/tmp/test_ctrl_feed.XXXXXX";
+static int g_room;
+static bool room(void *arg, size_t n) {
+    CHECK(arg == &g_room && n > 0);
+    return g_room == 1 || (g_room == 2 && t_rand() % 2);
+}
+static feed_files_t G = { .dir = -1, .room = room, .arg = &g_room };
+static unsigned files(void) {
+    unsigned n = 0;
+    DIR *const d = opendir(g_dir);
+    CHECK(d);
+    for (const struct dirent *e; (e = readdir(d)) != NULL;) n += e->d_name[0] != '.';
+    closedir(d);
+    return n;
+}
 
 static void say(unsigned i, uint8_t state) {
     uint8_t w[64];
@@ -63,8 +85,9 @@ static void same_as(const set_t *s) {
         krm_bucket_t b;
         krm_entry_t e, f;
         if (!krm_root_has(&root, k)) continue;
-        const feed_bucket_t *const p = feed_bucket(&F, root.id[k]);
-        CHECK(p && krm_bucket_id(p->b, p->len, id) && memcmp(id, root.id[k], sizeof(id)) == 0 && krm_bucket_open(&b, k, p->b, p->len, &why));
+        uint32_t len = 0;
+        const uint8_t *const p = feed_bucket(&F, root.id[k], &len);
+        CHECK(p && krm_bucket_id(p, len, id) && memcmp(id, root.id[k], sizeof(id)) == 0 && krm_bucket_open(&b, k, p, len, &why));
         while (krm_bucket_next(&b, &e)) {
             const unsigned i = number(&e);
             const is_t *const z = &s->z[i];
@@ -111,7 +134,7 @@ static void sets(void) {
     size_t n = 1;
     uint8_t to[KRM_ID_LEN], out[2000];
     memset(&now, 0, sizeof(now));
-    CHECK(feed_start(&F, "f") && !F.have);
+    CHECK(feed_start(&F, "f", &G) && !F.have);
     CHECK(!feed_find(&F, w, name(5, w), &e) && !feed_changes(&F, now.id, out, sizeof(out), &n, to));
     make(true);                                  /* a feed without a zone has a manifest too */
     same_as(&now);
@@ -135,6 +158,7 @@ static void sets(void) {
         say(1, KRM_PRESENT);
         make(true);
         same_as(&now);
+        CHECK(G.dir < 0 || g_room != 1 || F.held < FEED_MEM + KRM_BUCKETS * (FEED_PIECE + FEED_CHANGE_MAX));
         static set_t c;
         c = step >= 7 ? was[(step + 1) % 8] : now;
         CHECK(follow(&c, step % 2 ? 65000 : 12000));
@@ -148,16 +172,130 @@ static void sets(void) {
     for (int k = 0; k < 2; k++) {
         for (unsigned i = 0; i < NAMES; i++) say(i, KRM_PRESENT);
         make(true);
+        CHECK((G.dir >= 0 && g_room > 0) == (files() > 0) && (files() > 0) == (G.octets > 0));
     }
     CHECK(!follow(&was[1], 65000));
     /* everything goes */
+    for (unsigned i = 3000; i < NAMES; i++) say(i, FEED_GONE);
+    make(true);
     was[2] = now;
-    for (unsigned i = 0; i < NAMES; i++) say(i, FEED_GONE);
+    for (unsigned i = 0; i < 3000; i++) say(i, FEED_GONE);
     make(true);
     same_as(&now);
     CHECK(follow(&was[2], 65000));
+    CHECK(F.held == 0);
+    say(3, KRM_PRESENT);
+    for (unsigned i = 0; i < NAMES; i++) say(i, KRM_PRESENT);
+    make(true);
+    for (unsigned i = 0; i < 2 * NAMES; i++) say(i % NAMES, KRM_PRESENT);
+    feed_free(&F);                               /* with what was said and is in no manifest yet */
+    CHECK(!F.used && G.octets == 0 && files() == 0);
+}
+
+/* the same with files, and with a disk that is full, always or now and then */
+static void in_files(void) {
+    CHECK((G.dir = open(g_dir, O_RDONLY | O_DIRECTORY)) >= 0);
+    for (g_room = 0; g_room < 3; g_room++) sets();
+    g_room = 1;
+    /* a file cannot be made: it stays in memory */
+    const int dir = G.dir;
+    CHECK((G.dir = open("/dev/null", O_RDONLY)) >= 0);
+    CHECK(feed_start(&F, "f", &G));
+    for (unsigned i = 0; i < NAMES; i++) say(i, KRM_PRESENT);
+    make(true);
+    same_as(&now);
+    CHECK(G.octets == 0 && F.held > FEED_MEM);
     feed_free(&F);
-    CHECK(!F.used);
+    close(G.dir);
+    G.dir = dir;
+}
+
+/* the disk gives back something else, or nothing: there is no new manifest */
+static void bad_disk(void) {
+    for (int kind = 0; kind < 4; kind++) {
+        unsigned k = 0;
+        char path[100];
+        bool changed;
+        krm_entry_t e;
+        uint8_t w[64];
+        memset(&now, 0, sizeof(now));
+        CHECK(feed_start(&F, "f", &G));
+        for (unsigned i = 0; i < NAMES; i++) say(i, KRM_PRESENT);
+        make(true);
+        for (int n = 0; n < 6; n++) for (unsigned i = 0; i < NAMES; i++) say(i, KRM_PRESENT);
+        while (k < KRM_BUCKETS && (F.bucket[k].b || F.bucket[k].nfile == 0)) k++;
+        CHECK(k < KRM_BUCKETS);
+        snprintf(path, sizeof(path), "%s/%c%u.%u", g_dir, kind < 2 ? 't' : 'n', F.number, k);
+        if (kind % 2) {
+            CHECK(unlink(path) == 0);
+        } else {
+            const int fd = open(path, O_WRONLY);
+            CHECK(fd >= 0 && pwrite(fd, "\377\377\377\377", 4, kind ? 0 : 60) == 4);
+            close(fd);
+        }
+        unsigned i = 0;
+        while (krm_bucket_of(w, name(i, w)) != (int)k) i++;
+        if (kind == 1) CHECK(!feed_find(&F, w, name(i, w), &e) && !feed_bucket(&F, F.work->id[k], &(uint32_t){ 0 }));
+        feed_whole(&F);
+        int rc = CTL_OK;
+        while (F.making && (rc = feed_make(&F, &changed)) == CTL_OK) { }
+        CHECK(rc == CTL_ERR && F.making && memcmp(F.id, now.id, sizeof(now.id)) == 0);
+        feed_free(&F);
+        CHECK(G.octets == 0 && files() == 0);
+    }
+}
+
+static void redo(void) {
+    CHECK(!F.making);
+    feed_redo(&F);
+    CHECK(F.making);
+    make(true);
+}
+
+/* a version of a zone that no batch can hold */
+static void large(void) {
+    uint8_t w[64], other[KRM_ID_LEN];
+    krm_entry_t e;
+    memset(&now, 0, sizeof(now));
+    CHECK(feed_start(&F, "f", &G));
+    for (unsigned i = 0; i < 100; i++) say(i, KRM_PRESENT);
+    make(true);
+    const uint16_t n = name(7, w);
+    const is_t was = now.z[7];
+    t_fill(other, sizeof(other));
+    CHECK(feed_large(&F, w, n, other) && F.nlarge == 0);             /* another version than that of the manifest: that is over */
+    feed_redo(&F);
+    CHECK(!F.making);
+    CHECK(feed_large(&F, w, n, was.id) && feed_large(&F, w, n, was.id) && F.nlarge == 1);
+    redo();
+    CHECK(feed_find(&F, w, n, &e) && e.state == KRM_UNAVAILABLE && e.serial == 0 && F.nlarge == 1);
+    /* it is said again as it is, among others; it has another version; it goes */
+    CHECK(feed_say(&F, w, n, KRM_PRESENT, was.serial, was.size, was.id));
+    say(8, KRM_PRESENT);
+    make(true);
+    CHECK(feed_find(&F, w, n, &e) && e.state == KRM_UNAVAILABLE && F.nlarge == 1);
+    say(7, KRM_PRESENT);
+    make(true);
+    CHECK(feed_find(&F, w, n, &e) && e.state == KRM_PRESENT && F.nlarge == 0);
+    /* while a set is coming it waits for the end of that; while a manifest is made, for another one */
+    say(9, KRM_PRESENT);
+    CHECK(feed_large(&F, w, n, now.z[7].id));
+    feed_redo(&F);
+    CHECK(!F.making);
+    make(true);
+    CHECK(feed_find(&F, w, n, &e) && e.state == KRM_UNAVAILABLE);
+    say(9, KRM_PRESENT);
+    feed_whole(&F);
+    CHECK(feed_large(&F, w, name(10, w), now.z[10].id) && F.nlarge == 2);
+    feed_redo(&F);
+    make(true);
+    CHECK(feed_find(&F, w, name(10, w), &e) && e.state == KRM_UNAVAILABLE);
+    say(7, FEED_GONE);
+    say(10, FEED_GONE);
+    make(true);
+    CHECK(F.nlarge == 0);
+    same_as(&now);
+    feed_free(&F);
 }
 
 static void change_octets(void) {
@@ -189,7 +327,7 @@ static void peers(void) {
     static uint8_t b[CTL_KCR_MAX];
     char *const P[] = { (char *)(uintptr_t)"one", (char *)(uintptr_t)"two" };
     ctl_kcr_t f;
-    CHECK(feed_start(&F, "f") && !feed_has_peer(&F, "one"));
+    CHECK(feed_start(&F, "f", &G) && !feed_has_peer(&F, "one"));
     for (unsigned n = 2; n > 0; n--) {
         const size_t l = ctl_kcr_put_feed(b, 0, "f", P, n);
         CHECK(l && ctl_kcr_next(b, l, CTL_KCR_BACKEND, false, &f) == (int)l && feed_peers(&F, &f));
@@ -200,9 +338,15 @@ static void peers(void) {
 
 int main(void) {
     printf("test_ctrl_feed\n");
+    CHECK(mkdtemp(g_dir));
     RUN(change_octets);
     RUN(peers);
     RUN(sets);
+    RUN(large);
+    RUN(in_files);
+    RUN(bad_disk);
+    RUN(large);
+    CHECK(rmdir(g_dir) == 0);
     printf("test_ctrl_feed: all tests passed\n");
     return 0;
 }

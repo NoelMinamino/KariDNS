@@ -5,7 +5,7 @@
 #   B  what changes: a reload of one zone with the same serial, only a setting, a zone that is deleted and made again, a peer that is taken out, a feed that comes with a reload
 #   C  karidns-ctrl is killed in the middle of a zone: the server drops what was under way, says everything to the next one, and DNS answers
 #   D  karidns-ctrl stops reading in the middle of a zone: 30 s, then its connection ends; DNS and karictl go on meanwhile
-# SKIP (exit 0, with the reason) without FreeBSD, root or an OpenSSL with ML-KEM.  About 80 s.
+# SKIP (exit 0, with the reason) without FreeBSD, root or an OpenSSL with ML-KEM.  About 150 s.
 set -u
 DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$DIR/lib_proc.sh"

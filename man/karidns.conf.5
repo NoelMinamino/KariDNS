@@ -2176,6 +2176,12 @@ when a feed has its first whole list (\fB[CTRL] feed 'customers' has its first
 complete set\fR), and a warning when there was none for a minute, with the
 reason (\fBctrl.feed.incomplete\fR, error codes).
 .IP \(bu 2
+\fBSpace:\fR \fBkaridns\-ctrl\fR packs the zones that are asked for in the
+directory \fBspool\fR in \fBstate\-dir\fR: 1 GiB at most, and it leaves a tenth
+of the file system free, 64 MiB at least. With 1,000,000 zones the list of the
+feed needs about 100 MB of it. A zone that has more than 512 MiB when it is
+packed cannot be fetched; it is marked as unavailable, and the log says so.
+.IP \(bu 2
 \fBZones of a database\fR come from the zone store and stay out of memory. One
 that has no \fBallow\-transfer\fR of its own travels with \fBallow\-transfer {
 none; }\fR, which is what holds for it here.

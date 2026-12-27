@@ -5,6 +5,7 @@
 #   B  changes: a record, a zone that goes, 60 zones in one transaction (no manifest has a part of them), a zone of the configuration that hides one
 #   C  the database is away: a server that starts again without it gives the same list; another source, with a loader that does not know it yet: nothing is gone before it does
 #   D  without the store, and with a memory-limit that keeps most zones out of memory
+#   E  a feed whose list is too large for the memory of karidns-ctrl
 # The check that counts is always the same: no manifest lacks a zone that is in the database.
 # SKIP (exit 0, with the reason) without FreeBSD, root, an OpenSSL with ML-KEM, sqlite3 or a karidns-dbloader with its driver.  About 60 s.
 set -u
@@ -129,6 +130,20 @@ _i=0; while [ $_i -lt 24 ]; do db_zone "large$_i.test" 3 1500; _i=$((_i + 1)); d
 LIMIT="memory-limit 1M;"; ctrl_stop; conf; start 90
 T=90 repl r1 all fetch; _ok=0; _i=0; while [ $_i -lt 24 ]; do right "large$_i.test" && _ok=$((_ok + 1)); _i=$((_i + 1)); done
 [ $_ok = 24 ] && pass "24 zones, of which most are not in memory" || fail "$_ok of 24 zones are right: $(bad)"
+
+echo "== E: 8000 zones, whose list is in files of the spool"
+DB=three; db_new three; LIMIT=""; STORE="store \"$W/store3\";"
+sql "BEGIN; WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 8000) INSERT INTO domains (name, type) SELECT 'm' || i || '.test', 'NATIVE' FROM n;
+ INSERT INTO records (domain_id, name, type, content, ttl) SELECT id, name, 'SOA', 'ns1.' || name || ' h.' || name || ' 7 3600 600 86400 60', 300 FROM domains;
+ INSERT INTO records (domain_id, name, type, content, ttl) SELECT id, name, 'NS', 'ns1.' || name, 300 FROM domains;
+ INSERT INTO records (domain_id, name, type, content, ttl) SELECT id, 'ns1.' || name, 'A', '192.0.2.1', 300 FROM domains;
+ INSERT INTO records (domain_id, name, type, content, ttl) SELECT id, 't1.' || name, 'TXT', '\"text 1 of the zone\"', 300 FROM domains; COMMIT;"
+ctrl_stop; conf; start 90
+T=90 repl r1 all list; zone_file m77.test 7; zone_file m7999.test 7
+[ "$(grep -c '^m.* 7 ' "$W/repl.out")" -eq 8000 ] && right m77.test && right m7999.test && pass "all of them, with the right ids" || fail "$(grep -c '^m' "$W/repl.out") zones: $(bad)"
+_n=$(ls "$W/state/spool" | grep -c '^t'); [ "$_n" -gt 100 ] && pass "$_n files" || fail "$_n files in the spool"
+_h=$(head_id); sql "BEGIN; UPDATE records SET content = '192.0.2.7' WHERE name = 'ns1.m77.test'; COMMIT;"; sed -i '' 's/192.0.2.1/192.0.2.7/' "$W/files/m77.test"
+next "$_h"; repl r1 all fetch m77.test; right m77.test && pass "a change of one" || fail "m77.test: $(bad)"
 grep 'ctrl.link.broken\|ctrl.feed.incomplete' "$W/s.log" | cut -c1-200
 ctrl_stop || fail "the server does not end"
 echo "$((CHECKS - FAILS)) of $CHECKS checks passed"; [ $FAILS -eq 0 ]

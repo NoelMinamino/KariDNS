@@ -67,6 +67,16 @@ typedef struct fetch {
     uint64_t list;                               /* the list of the feeds that was in force when it was looked whether the peer may have it */
 } fetch_t;
 
+/* why a feed cannot be given out completely.  since: 0 = that is not so, or it was said */
+typedef struct {
+    bool full;                                   /* its batches find no room in the spool ... */
+    uint64_t full_since, full_last;              /* ... for the first and the last time */
+    unsigned used, left;                         /* MiB then: in the spool, and left in its file system */
+    unsigned nlarge;                             /* zones that are too large for a batch */
+    uint64_t large_since;                        /* when there was one more */
+    bool said;
+} trouble_t;
+
 struct ctrl_repl {
     ctl_crypto_t *c;
     ctl_resp_t *resp;
@@ -78,6 +88,8 @@ struct ctrl_repl {
     bool again;                                  /* this turn has left something to do: an answer to be sent, a batch that can be begun */
     /* the feeds by number, and the list that is coming */
     ctrl_feed_t feed[CTL_KCR_FEEDS];
+    trouble_t trouble[CTL_KCR_FEEDS];
+    feed_files_t tables;
     unsigned nfeeds, npend;
     uint8_t *pend[CTL_KCR_FEEDS];                /* the FEED frames */
     uint64_t list;                               /* how many lists there were */
@@ -95,6 +107,7 @@ struct ctrl_repl {
         job_t *j;                                /* NULL: none */
         size_t at;                               /* the next entry of the job */
         bool asked, begun, cancelled, exact;     /* asked: there was a WANT, and its END has not come */
+        bool full, large;                        /* why it fails: the spool is full; the zone alone is too large */
         uint16_t fail;                           /* CTL_ST_*: it ends with this */
         const uint8_t *name;                     /* of the zone that was asked for */
         size_t name_len;
@@ -171,11 +184,13 @@ static uint64_t spooled_by(const ctrl_repl_t *r, unsigned peer) {
     return n;
 }
 
-/* does the file system have enough for others? */
-static bool space_left(const ctrl_repl_t *r) {
+/* does the file system have enough for others?  *mib: what it has */
+static bool space_left(const ctrl_repl_t *r, unsigned *mib) {
     struct statfs s;
+    *mib = 0;
     if (fstatfs(r->spool, &s) != 0) return false;
     const uint64_t tenth = (uint64_t)s.f_blocks * s.f_bsize / 10, left = s.f_bavail > 0 ? (uint64_t)s.f_bavail * s.f_bsize : 0;      /* (UFS: negative, when root has used the reserve) */
+    *mib = (unsigned)(left >> 20);
     return left > (tenth > REPL_SPOOL_FREE ? tenth : REPL_SPOOL_FREE) && (s.f_files == 0 || s.f_ffree > 1024);
 }
 
@@ -183,17 +198,32 @@ static bool space_left(const ctrl_repl_t *r) {
 static bool spool_room(ctrl_repl_t *r, size_t n) {
     const unsigned peer = r->b.j->peer;
     batch_t *o;
-    while (spooled_by(r, peer) + r->b.written + n > REPL_SPOOL_MAX / 2) {
-        if (!(o = batch_oldest(r, peer))) return false;
+    unsigned mib;
+    r->b.large = r->b.written + n > REPL_SPOOL_MAX / 2;
+    while (!r->b.large && spooled_by(r, peer) + r->b.written + n > REPL_SPOOL_MAX / 2) {
+        if (!(o = batch_oldest(r, peer))) return false;      /* (this peer fetches as much as it may: that is its own matter) */
         batch_drop(r, o);
     }
-    while (r->spooled + r->b.written + n > REPL_SPOOL_MAX) {
-        if (!(o = batch_oldest(r, ANY_PEER))) return false;
+    if (r->b.large) return false;
+    while (r->spooled + r->tables.octets + r->b.written + n > REPL_SPOOL_MAX) {
+        if (!(o = batch_oldest(r, ANY_PEER))) return !(r->b.full = true);
         batch_drop(r, o);
     }
     if (r->b.written && r->b.written - r->b.looked < REPL_ALONE) return true;
     r->b.looked = r->b.written;
-    while (!space_left(r)) {
+    while (!space_left(r, &mib)) {
+        if (!(o = batch_oldest(r, ANY_PEER))) return !(r->b.full = true);
+        batch_drop(r, o);
+    }
+    return true;
+}
+
+/* ... for a file of a feed: batches go for it, because they can be made again */
+static bool table_room(void *arg, size_t n) {
+    ctrl_repl_t *const r = arg;
+    batch_t *o;
+    unsigned mib;
+    while (r->spooled + r->tables.octets + r->b.written + n > REPL_SPOOL_MAX || !space_left(r, &mib)) {
         if (!(o = batch_oldest(r, ANY_PEER))) return false;
         batch_drop(r, o);
     }
@@ -211,6 +241,7 @@ static ctrl_feed_t *feed_for(ctrl_repl_t *r, const char *name, const char *peer)
 /* The feed with this number is gone, and what was fetched of it alone */
 static void feed_end(ctrl_repl_t *r, unsigned i) {
     feed_free(&r->feed[i]);
+    r->trouble[i] = (trouble_t){ .full = false };
     for (int b = 0; b < REPL_BATCHES; b++) {
         if (!(r->batch[b].feeds >> i & 1)) continue;
         r->batch[b].feeds &= (uint16_t)~(1u << i);
@@ -226,7 +257,7 @@ static void feeds_take(ctrl_repl_t *r, unsigned n) {
         ctl_kcr_t k = { .name = "" };
         if (i < n) (void)ctl_kcr_next(r->pend[i], CTL_KCR_MAX, CTL_KCR_BACKEND, false, &k);      /* (it was right when it came, and says its own length) */
         if (f->used && strcmp(f->name, k.name) != 0) feed_end(r, i);
-        if (i < n && ((!f->used && !feed_start(f, k.name)) || !feed_peers(f, &k))) broken(r, "no memory");
+        if (i < n && ((!f->used && !feed_start(f, k.name, &r->tables)) || !feed_peers(f, &k))) broken(r, "no memory");
         free(r->pend[i]);
         r->pend[i] = NULL;
     }
@@ -254,7 +285,10 @@ static void build_write(ctrl_repl_t *r, const uint8_t *p, size_t n) {
     while (n) {
         const ssize_t k = write(r->b.fd, p, n);
         if (k < 0 && errno == EINTR) continue;
-        if (k <= 0) return build_fail(r, CTL_ST_BUSY);      /* (the disk is full) */
+        if (k <= 0) {
+            r->b.full = true;                    /* (the disk) */
+            return build_fail(r, CTL_ST_BUSY);
+        }
         p += k;
         n -= (size_t)k;
     }
@@ -396,11 +430,34 @@ static batch_t *build_keep(ctrl_repl_t *r, uint64_t mono) {
     return b;
 }
 
+/* is the feed of the job still there? */
+static bool job_feed(const ctrl_repl_t *r, const job_t *j) { return j->feed < r->nfeeds && strcmp(r->feed[j->feed].name, j->name) == 0; }
+
+/* What the administrator may have to hear of it.  The feed is still that of the job */
+static void build_trouble(ctrl_repl_t *r, uint64_t mono, bool made) {
+    const job_t *const j = r->b.j;
+    trouble_t *const t = &r->trouble[j->feed];
+    size_t name_len;
+    if (made) {
+        t->full = false;
+        t->full_since = 0;
+    } else if (r->b.full) {
+        if (!t->full) t->full_since = mono;
+        t->full = true;
+        t->full_last = mono;
+        (void)space_left(r, &t->left);
+        t->used = (unsigned)((r->spooled + r->tables.octets) >> 20);
+    } else if (r->b.large && entry_len(j->zone, j->len, &name_len) == j->len && !feed_large(&r->feed[j->feed], j->zone, name_len, j->zone + name_len)) {
+        broken(r, "no memory");
+    }
+}
+
 /* Everybody who waits for the batch hears what has become of it */
 static void build_end(ctrl_repl_t *r, uint64_t mono) {
     r->again = true;
     const batch_t *const b = build_keep(r, mono);
     if (!b) file_remove(r, r->b.number);
+    if (job_feed(r, r->b.j)) build_trouble(r, mono, b != NULL);
     for (unsigned i = 0; i < CTL_CALLS; i++) if (r->wait[i].kind == W_PLAN && r->wait[i].order == r->b.j->order) plan_answer(r, i, mono, r->b.fail ? r->b.fail : CTL_ST_OK, b);
     build_clear(r);
 }
@@ -418,7 +475,7 @@ static void build_go_on(ctrl_repl_t *r, uint64_t mono) {
         build_start(r, j);
     }
     const job_t *const j = r->b.j;
-    if (j->feed >= r->nfeeds || strcmp(r->feed[j->feed].name, j->name) != 0) build_fail(r, CTL_ST_NOT_FOUND);      /* the feed is gone */
+    if (!job_feed(r, j)) build_fail(r, CTL_ST_NOT_FOUND);                /* the feed is gone */
     if (!waited_for(r, j)) build_fail(r, CTL_ST_TIMEOUT);                /* nobody will hear of it */
     if (r->b.asked) {
         uint8_t b[CTL_KCR_HDR + 8];
@@ -479,7 +536,7 @@ static void changes(ctrl_repl_t *r, ctl_call_t *k, uint64_t mono, const ctrl_fee
 
 /* The entries of a plan: at least one, 500 at most, each name once and in the order of KRM1.  Those that go into the batch are copied to out (as long as the plan).  The others are left
  * out: what is not in the manifest any more, and what has no room, which is asked for again */
-static bool plan_read(const ctrl_feed_t *f, const uint8_t *p, size_t len, uint8_t *out, size_t *olen) {
+static bool plan_read(ctrl_feed_t *f, const uint8_t *p, size_t len, uint8_t *out, size_t *olen) {
     const uint8_t *last = NULL;
     size_t last_len = 0, name_len = 0, n = 0;
     uint64_t octets = 0;
@@ -518,7 +575,7 @@ static batch_t *batch_find(ctrl_repl_t *r, const uint8_t key[CTL_HASH_LEN], unsi
     return NULL;
 }
 
-static void plan(ctrl_repl_t *r, ctl_call_t *k, uint64_t mono, const ctrl_feed_t *f, const uint8_t *body, size_t len) {
+static void plan(ctrl_repl_t *r, ctl_call_t *k, uint64_t mono, ctrl_feed_t *f, const uint8_t *body, size_t len) {
     const unsigned i = (unsigned)(k - r->resp->rpc.call), feed = (unsigned)(f - r->feed);
     uint8_t key[CTL_HASH_LEN], *zone = NULL;
     ctl_tlv_t t;
@@ -564,7 +621,7 @@ void ctrl_repl_exec(ctrl_repl_t *r, ctl_call_t *k, ctl_now_t now, const uint8_t 
     ctl_tlv_t t;
     if (!ctl_tlv_find(body, len, CTL_T_FEED, &t)) return finish(r, k, now.mono, CTL_ST_BAD_REQUEST, NULL, 0);
     memcpy(name, t.val, t.len);
-    const ctrl_feed_t *const f = feed_for(r, name, r->resp->peer[k->peer].name);
+    ctrl_feed_t *const f = feed_for(r, name, r->resp->peer[k->peer].name);
     if (!f) return finish(r, k, now.mono, CTL_ST_NOT_FOUND, NULL, 0);    /* one that is not there, and one that is not for this peer: the same answer */
     if (k->op->op == CTL_OP_REPL_HEAD) head(r, k, now, f, body, len);
     else if (k->op->op == CTL_OP_REPL_CHANGES) changes(r, k, now.mono, f, body, len);
@@ -665,14 +722,13 @@ static bool obj_make(fetch_t *x, uint16_t type, const uint8_t *p, size_t len) {
 static int table_open(ctrl_repl_t *r, uint16_t type, const char *peer, const uint8_t id[CTL_HASH_LEN], ctl_bulk_desc_t *d, ctl_bulk_io_t *io, void **obj) {
     const char *feed = NULL;
     const uint8_t *p = NULL;
-    size_t len = 0;
+    uint32_t len = 0;
     for (unsigned i = 0; i < r->nfeeds && !p; i++) {
-        const ctrl_feed_t *const f = &r->feed[i];
+        ctrl_feed_t *const f = &r->feed[i];
         if (!f->have || !feed_has_peer(f, peer)) continue;
-        const feed_bucket_t *const b = type == REPL_OBJ_BUCKET ? feed_bucket(f, id) : NULL;
         feed = f->name;
-        if (b) p = b->b, len = b->len;
-        else if (type == REPL_OBJ_ROOT && memcmp(f->id, id, KRM_ID_LEN) == 0) p = f->root, len = f->root_len;
+        if (type == REPL_OBJ_BUCKET) p = feed_bucket(f, id, &len);
+        else if (memcmp(f->id, id, KRM_ID_LEN) == 0) p = f->root, len = (uint32_t)f->root_len;
     }
     if (!p) return CTL_ERR_NOT_FOUND;
     fetch_t *const x = fetch_new(r, peer);
@@ -769,9 +825,10 @@ static bool work(ctrl_repl_t *r) {
     bool changed;
     ctrl_feed_t *const m = making(r);
     if (m) {                                     /* what is said meanwhile belongs to the next manifest, and waits */
-        if (feed_make(m, &changed) != CTL_OK) broken(r, "no manifest can be made of its zones, or there is no memory");
+        if (feed_make(m, &changed) != CTL_OK) broken(r, "no manifest can be made of its zones, the spool cannot be read, or there is no memory");
         return !r->over;
     }
+    for (unsigned i = 0; i < r->nfeeds; i++) feed_redo(&r->feed[i]);
     while (!r->over && used < CTL_KCR_DATA_MAX && !making(r)) {
         ctl_kcr_t f;
         const int n = ctl_kcr_next(r->ib + used, r->ilen - used, CTL_KCR_BACKEND, !r->greeted, &f);
@@ -791,10 +848,63 @@ static bool work(ctrl_repl_t *r) {
 uint64_t ctrl_repl_turn(ctrl_repl_t *r, ctl_now_t now) {
     if (r->over) return UINT64_MAX;
     r->again = false;
-    const bool more = work(r);
-    const uint64_t next = waits_look(r, now.mono);
+    const bool more = work(r) || making(r);
+    uint64_t next = waits_look(r, now.mono);
     if (!r->over) build_go_on(r, now.mono);
+    for (unsigned i = 0; i < r->nfeeds; i++) {
+        trouble_t *const t = &r->trouble[i];
+        const unsigned n = r->feed[i].nlarge;
+        if (n > t->nlarge) t->large_since = now.mono;
+        if (n == 0) t->large_since = 0;
+        t->nlarge = n;
+        if (t->large_since && t->large_since + REPL_LATE < next) next = t->large_since + REPL_LATE;
+    }
     return more || r->again ? now.mono : next;
+}
+
+/* === for the administrator ============================================================================================================================================ */
+
+static void name_text(const uint8_t *w, char out[1024]) {
+    size_t n = 0;
+    while (*w) {
+        for (unsigned k = *w++; k > 0; k--, w++) {
+            const bool plain = (*w >= 'a' && *w <= 'z') || (*w >= '0' && *w <= '9') || *w == '-' || *w == '_';
+            n += (size_t)snprintf(out + n, 1024 - n, plain ? "%c" : "\\%03u", *w);
+        }
+        out[n++] = '.';
+    }
+    snprintf(out + n, 1024 - n, "%s", n ? "" : ".");
+}
+
+/* A spool that is full is known only when somebody asks for a batch, so it lasts from one refusal to another; a zone that is too large stays so by itself */
+int ctrl_repl_says(ctrl_repl_t *r, ctl_now_t now, char *out, size_t cap) {
+    for (unsigned i = 0; i < r->nfeeds; i++) {
+        const ctrl_feed_t *const f = &r->feed[i];
+        trouble_t *const t = &r->trouble[i];
+        const bool full = t->full_since && t->full_last - t->full_since >= REPL_LATE, large = t->large_since && now.mono - t->large_since >= REPL_LATE;
+        if (full || large) {
+            char what[1024 + 100], zone[1024], more[32] = "";
+            if (full) {
+                t->full_since = 0;
+                snprintf(what, sizeof(what), "the spool is full (%u MiB of %u MiB, and its file system has %u MiB left): make room in the file system of the state directory", t->used,
+                         (unsigned)(REPL_SPOOL_MAX >> 20), t->left);
+            } else {
+                t->large_since = 0;
+                name_text(f->large[0].name, zone);
+                if (f->nlarge > 1) snprintf(more, sizeof(more), " (and %u more)", f->nlarge - 1);
+                snprintf(what, sizeof(what), "zone '%s' is larger than the limit of %u MiB, packed%s", zone, (unsigned)(REPL_SPOOL_MAX >> 21), more);
+            }
+            t->said = true;
+            snprintf(out, cap, "feed '%s' cannot be given out completely for %u s: %s.  Peers keep what they have", f->name, (unsigned)(REPL_LATE / CTL_SEC), what);
+            return REPL_LATE_LINE;
+        }
+        if (t->said && !t->full && !t->nlarge) {
+            t->said = false;
+            snprintf(out, cap, "feed '%s' can be given out completely again", f->name);
+            return REPL_WELL_LINE;
+        }
+    }
+    return REPL_QUIET;
 }
 
 /* === the start ========================================================================================================================================================= */
@@ -822,6 +932,7 @@ ctrl_repl_t *ctrl_repl_open(ctl_crypto_t *c, int dir, int in, int out, ctrl_bulk
     r->in = in;
     r->out = out;
     r->spool = r->b.fd = -1;
+    r->tables = (feed_files_t){ .dir = -1, .room = table_room, .arg = r };
     for (int i = 0; i < REPL_BATCHES; i++) r->batch[i].fd = -1;
     bool ok = (r->ib = malloc(IN_SIZE)) != NULL && spool_open(r, dir);
     for (int i = 0; ok && i < REPL_TYPES; i++) {
@@ -832,6 +943,7 @@ ctrl_repl_t *ctrl_repl_open(ctl_crypto_t *c, int dir, int in, int out, ctrl_bulk
         ctrl_repl_free(r);
         return NULL;
     }
+    r->tables.dir = r->spool;
     put(r, b, ctl_kcr_put_hello(b));
     return r;
 }

@@ -400,7 +400,12 @@ static void kcw_ended(ctrl_serve_t *s) {
 /* The feeds, once in a turn: when the next one is due */
 static uint64_t repl_go_on(ctrl_serve_t *s, ctl_now_t now) {
     const char *why;
+    char line[1400];
     const uint64_t next = ctrl_repl_turn(s->repl, now);
+    for (int l; (l = ctrl_repl_says(s->repl, now, line, sizeof(line))) != REPL_QUIET;) {
+        if (l == REPL_LATE_LINE) ctrl_log(LOG_WARNING, "(ctrl.feed.incomplete) %s", line);
+        else ctrl_log(LOG_NOTICE, "%s", line);
+    }
     if (!s->repl_ended && ctrl_repl_over(s->repl, &why)) {
         s->repl_ended = true;
         watch(s, CTL_FD_KCR_IN, EVFILT_READ, EV_DELETE);

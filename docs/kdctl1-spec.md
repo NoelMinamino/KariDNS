@@ -1073,6 +1073,7 @@ A server gives zones to other servers as **feeds** (docs/krs1-spec.md). A peer a
 
 - **An entry of ZONES** begins with the name of the zone, in wire form and lower case (docs/krs1-spec.md 8.1). REPL_CHANGES: state (1), as in KRM1, or 2: the zone has left the feed; and only with state 0 serial (4), size (8), content id (48). REPL_PLAN, request: the content id that is wanted (48), the one that the peer has, or zeros (48); in the order of KRM1 and each name once, else BAD_REQUEST. REPL_PLAN, answer: the content id that the zone has in the batch (48).
 - **An answer can be a part.** REPL_CHANGES has at most 64 KiB and ends at a manifest: the peer asks again from there. A batch has streams of 16 MiB at most, and a zone with a stream above 1 MiB is a batch of its own; what is left out is asked for again.
+- **A zone that no batch can hold** (512 MiB as it is packed) is unavailable in the manifests from then on, until it has another version. A plan that finds no room in the spool is answered with BUSY.
 - **A zone in a batch is the one of now**, which can be another one than the one that was wanted: a zone that changes all the time would never arrive otherwise. The answer and the batch say its id. A manifest with this id follows.
 - **Limits per peer:** a REPL_HEAD for the same feed takes the place of the one before; 6 can wait; one REPL_PLAN at a time, until its batch is there or was given up; two transfers of these objects at a time over all sessions. Above that: BUSY.
 
@@ -1177,7 +1178,7 @@ This is the Backend/router pattern of 0.7 (`udp-receive backend`) on a small sca
 | KCR1, requests for them (write end) | CAP_WRITE, CAP_EVENT |
 | state directory | CAP_LOOKUP, CAP_READ, CAP_WRITE, CAP_SEEK, CAP_CREATE, CAP_FTRUNCATE, CAP_FSYNC, CAP_RENAMEAT_SOURCE, CAP_RENAMEAT_TARGET, CAP_UNLINKAT |
 | replay file | CAP_PREAD, CAP_PWRITE, CAP_FSYNC |
-| directory `spool` below it, for the batches of 13.5: emptied at every start, nothing in it has to last | CAP_LOOKUP, CAP_READ, CAP_WRITE, CAP_SEEK, CAP_CREATE, CAP_UNLINKAT, CAP_FSTATFS |
+| directory `spool` below it, for the batches of 13.5 and the buckets of large feeds: emptied at every start, nothing in it has to last | CAP_LOOKUP, CAP_READ, CAP_WRITE, CAP_SEEK, CAP_CREATE, CAP_UNLINKAT, CAP_FSTATFS |
 | stdin and stdout (`/dev/null`) | CAP_READ, CAP_FSTAT; CAP_WRITE, CAP_FSTAT |
 | stderr (log pipe) | CAP_WRITE |
 
@@ -1502,6 +1503,8 @@ In group H counters must prove that the attacked path was active.
 ### 18.3 Test vectors
 
 `tests/vectors/kdctl1.txt`: all seeds, both ephemeral keys, the encapsulation randomness, th1 to th4, PRK, every derived key, all datagrams, for HS, EN and a rotation. Signatures in the vectors are deterministic (FIPS 204 §3.4), so that they can be reproduced; the implementation under test verifies them.
+
+`tests/vectors/kdctl1_objects.txt`: a batch of two zones, one of which broke off, and a bucket (13.5), each with its content, id and object.
 
 The C code produces the values, and a **second implementation in Perl** (hash, HMAC, HKDF and transcript written from this text; `openssl` command line for ML-KEM, ML-DSA and GCM where it can do so) must arrive at the same ones. Public ACVP vectors cover the primitives.
 

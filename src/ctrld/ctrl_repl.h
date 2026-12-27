@@ -6,6 +6,9 @@
  * REPL_CHANGES, REPL_PLAN, and the objects of 13.5) is answered from them.  Zones go out in batches, which are made one at a time in the directory `spool`.
  *
  * Nothing here takes long: one turn of the loop reads, packs and hashes about 64 KiB.  No kqueue here, and nothing is logged: ctrl_serve.c does both.
+ *
+ * The spool has the batches and the files of large feeds.  A batch that finds no room is tried again when a peer asks again.  A zone that is alone too large for one is unavailable in the
+ * manifests, so that nobody asks for it, until it has another version.
  */
 
 #include "ctrl_bulk_reg.h"
@@ -27,6 +30,9 @@ enum { REPL_OBJ_ROOT = 0x0001, REPL_OBJ_BUCKET = 0x0002, REPL_OBJ_BATCH = 0x0003
 #define REPL_SPOOL_MAX (1ull << 30)              /* octets of all batches; a peer can have ordered half of them */
 #endif
 #define REPL_SPOOL_FREE (64ull << 20)            /* so much of the file system stays free, or a tenth of it */
+#ifndef REPL_LATE
+#define REPL_LATE (60 * CTL_SEC)                 /* so long a feed cannot be given out completely: that is said, once for each reason (as REPL_LATE_MS in the server) */
+#endif
 
 typedef struct ctrl_repl ctrl_repl_t;
 
@@ -41,6 +47,9 @@ void ctrl_repl_exec(ctrl_repl_t *r, ctl_call_t *k, ctl_now_t now, const uint8_t 
 void ctrl_repl_read(ctrl_repl_t *r);
 /* Once in a turn: goes on with what is under way.  When the next call is due: now.mono, when there is more to do or an answer to be sent */
 uint64_t ctrl_repl_turn(ctrl_repl_t *r, ctl_now_t now);
+/* A line for the administrator, of ctrl.feed.incomplete (REPL_LATE) or that it is over (REPL_WELL).  REPL_QUIET: there is none (any more) */
+enum { REPL_QUIET = 0, REPL_LATE_LINE, REPL_WELL_LINE };
+int ctrl_repl_says(ctrl_repl_t *r, ctl_now_t now, char *out, size_t cap);
 /* The connection has ended, and does not come back; *why: how the server broke the rules, or NULL */
 bool ctrl_repl_over(const ctrl_repl_t *r, const char **why);
 

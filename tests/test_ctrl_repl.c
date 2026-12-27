@@ -558,6 +558,85 @@ static void batches(void) {
     stop();
 }
 
+/* The line `key = ...` that comes next in the file of the vectors, as octets; what stands behind them, too */
+static size_t vector(FILE *f, const char *key, uint8_t *out, size_t cap, char more[100]) {
+    static char line[4096];
+    const size_t k = strlen(key);
+    size_t n = 0;
+    do CHECK(fgets(line, sizeof(line), f)); while (strncmp(line, key, k) != 0 || strncmp(line + k, " = ", 3) != 0);
+    const char *p = line + k + 3;
+    for (unsigned x; sscanf(p, "%2x", &x) == 1 && p[0] != ' '; p += 2) {
+        CHECK(n < cap);
+        out[n++] = (uint8_t)x;
+    }
+    if (more) more[strcspn(strcpy(more, *p == ' ' ? p + 1 : ""), "\r\n")] = '\0';
+    return n;
+}
+static size_t object(uint16_t type, const uint8_t id[48], uint8_t *out, size_t cap) {
+    obj_t x;
+    CHECK(fetch(&x, 1, type, id, CHUNK) == CTL_OK && x.d.total_len <= cap && x.io.read(x.io.arg, 0, out, x.d.total_len) == CTL_OK);
+    fetch_end(&x);
+    return x.d.total_len;
+}
+
+/* tests/vectors/kdctl1_objects.txt (docs/kdctl1-spec.md 13.5), with the frames of a server that sends the same zones */
+static void vectors(void) {
+    static uint8_t b[CTL_KCR_MAX], content_is[4000], x[4000];
+    uint8_t name[2][64], id[2][48], v[48];
+    size_t nl[2], n, m, size = 0;
+    char more[100];
+    FILE *const f = fopen("tests/vectors/kdctl1_objects.txt", "rb");
+    CHECK(f);
+    start();
+    feed(0, "one", 0, 2);
+    feeds(1);
+    nl[0] = vector(f, "zone", name[0], 64, more);
+    CHECK(strcmp(more, "broken") == 0);
+    memset(id[0], 7, 48);
+    /* the second zone stands behind the piece of the first one, and what is in it has to be known first */
+    const long at = ftell(f);
+    nl[1] = vector(f, "zone", name[1], 64, more);
+    for (int i = 0; i < 48; i++) CHECK(sscanf(more + 2 * i, "%2hhx", &id[1][i]) == 1);
+    for (int i = 0; i < 2; i++) size += vector(f, "piece", x, sizeof(x), NULL);
+    for (int i = 0; i < 2; i++) raw(b, ctl_kcr_put_zone(b, 0, name[i], nl[i], 1, i ? size : 5, id[i]));
+    complete(0);
+    g_plan_len = 0;
+    for (int i = 0; i < 2; i++) {
+        memcpy(g_plan + g_plan_len, name[i], nl[i]);
+        memcpy(g_plan + g_plan_len + nl[i], id[i], 48);
+        memset(g_plan + g_plan_len + nl[i] + 48, 0, 48);
+        g_plan_len += nl[i] + 96;
+    }
+    plan_call(1, 1, "one");
+    CHECK(fseek(f, at, SEEK_SET) == 0);
+    for (int i = 0; i < 2; i++) {
+        CHECK(asked() == CTL_KCR_WANT && W.zone_len == nl[i] && memcmp(W.zone, name[i], nl[i]) == 0);
+        begin();
+        for (int k = 0; k <= i; k++) {
+            n = vector(f, "piece", b + CTL_KCR_HDR + 8, 4000, NULL);
+            (void)ctl_kcr_put_data(b, W.token, n);
+            raw(b, CTL_KCR_HDR + 8 + n);
+        }
+        raw(b, ctl_kcr_put_end(b, W.token, i ? CTL_KCR_OK : CTL_KCR_FAILED, i ? size : 0, id[i]));
+    }
+    CHECK(asked() == 0 && status(1) == CTL_ST_OK);
+    n = vector(f, "content", content_is, sizeof(content_is), NULL);
+    CHECK(vector(f, "id", v, 48, NULL) == 48 && memcmp(got(1, CTL_T_BATCH, NULL), v, 48) == 0);
+    uint8_t *const p = content(1, REPL_OBJ_BATCH, v, &m);
+    CHECK(m == n && memcmp(p, content_is, n) == 0);
+    free(p);
+    m = vector(f, "object", x, sizeof(x), NULL);     /* (the packed octets can be others with another zlib) */
+    uLongf l = sizeof(b);
+    CHECK(object(REPL_OBJ_BATCH, v, b, sizeof(b)) > OBJ_HDR && memcmp(b, x, OBJ_HDR) == 0);
+    CHECK(uncompress(b, &l, x + OBJ_HDR, (uLong)(m - OBJ_HDR)) == Z_OK && l == n && memcmp(b, content_is, n) == 0);
+    /* the bucket of the second zone does not get smaller, and is sent as it is */
+    (void)vector(f, "id", v, 48, NULL);
+    m = vector(f, "object", x, sizeof(x), NULL);
+    CHECK(object(REPL_OBJ_BUCKET, v, b, sizeof(b)) == m && memcmp(b, x, m) == 0);
+    fclose(f);
+    stop();
+}
+
 static void plans(void) {
     const nm_t a = nm(1);
     size_t n;
@@ -750,6 +829,135 @@ static void spool(void) {
     CHECK(!R);
 }
 
+/* the next line for the administrator, or QUIET */
+static char g_line[1400];
+static int says(void) { return ctrl_repl_says(R, (ctl_now_t){ g_mono, 0 }, g_line, sizeof(g_line)); }
+static bool unavailable(unsigned i) {
+    krm_entry_t e;
+    const nm_t x = nm(i);
+    CHECK(feed_find(&R->feed[0], x.w, x.n, &e));
+    return e.state == KRM_UNAVAILABLE;
+}
+static uint16_t refused(unsigned i) {            /* a plan that finds no room */
+    t_bavail = 0;
+    plan_of(0, 0, "one", i, 1);
+    CHECK(asked() == 0);
+    t_bavail = -1;
+    return status(0);
+}
+
+/* What the administrator hears of a feed that cannot be given out completely: after a minute, once for a reason, and when it is over */
+static const char *over(void);
+static void trouble(void) {
+    two_feeds();
+    CHECK(says() == REPL_QUIET);
+    /* a disk that is full for a moment, and for longer than a minute */
+    CHECK(refused(1) == CTL_ST_BUSY);
+    g_mono += 10 * CTL_SEC;
+    CHECK(made(0, 1, 100) == CTL_ST_OK);
+    g_mono += 55 * CTL_SEC;
+    CHECK(refused(2) == CTL_ST_BUSY && says() == REPL_QUIET);
+    g_mono += 59 * CTL_SEC;
+    CHECK(refused(2) == CTL_ST_BUSY && says() == REPL_QUIET);
+    g_mono += 2 * CTL_SEC;
+    CHECK(says() == REPL_QUIET);                 /* (nobody has asked since) */
+    t_no_write = 1;
+    plan_of(0, 0, "one", 2, 1);
+    CHECK(asked() == 0 && status(0) == CTL_ST_BUSY && says() == REPL_LATE_LINE);
+    CHECK(strncmp(g_line, "feed 'one' cannot be given out completely for 60 s: the spool is full (0 MiB of 2 MiB, and its file system has ", 111) == 0);
+    g_mono += 100 * CTL_SEC;
+    CHECK(refused(2) == CTL_ST_BUSY && says() == REPL_QUIET);
+    CHECK(made(0, 2, 100) == CTL_ST_OK && says() == REPL_WELL_LINE && strcmp(g_line, "feed 'one' can be given out completely again") == 0 && says() == REPL_QUIET);
+    /* a zone that no batch can hold: nobody asks for it any more */
+    uint8_t was[48];
+    memcpy(was, R->feed[0].id, 48);
+    CHECK(made(0, 5, 3000000) == CTL_ST_BUSY && unavailable(5) && memcmp(was, R->feed[0].id, 48) != 0 && says() == REPL_QUIET);
+    plan_of(0, 0, "one", 5, 1);
+    CHECK(status(0) == CTL_ST_OK && !got(0, CTL_T_BATCH, NULL));
+    const uint64_t next = ctrl_repl_turn(R, (ctl_now_t){ g_mono, 0 });
+    CHECK(next == g_mono + REPL_LATE);
+    g_mono = next + 1;
+    CHECK(says() == REPL_LATE_LINE && strcmp(g_line, "feed 'one' cannot be given out completely for 60 s: zone 'z0005.test.' is larger than the limit of 1 MiB, packed.  Peers keep what they have") == 0);
+    CHECK(says() == REPL_QUIET && ctrl_repl_turn(R, (ctl_now_t){ g_mono, 0 }) == UINT64_MAX);
+    /* another one: that is another reason.  The disk too, and that comes first */
+    CHECK(made(0, 6, 3000000) == CTL_ST_BUSY && refused(7) == CTL_ST_BUSY);
+    g_mono += 61 * CTL_SEC;
+    CHECK(refused(7) == CTL_ST_BUSY && says() == REPL_LATE_LINE && strstr(g_line, "the spool is full") && says() == REPL_LATE_LINE && strstr(g_line, "MiB, packed (and 1 more).") && says() == REPL_QUIET);
+    CHECK(made(0, 7, 100) == CTL_ST_OK && says() == REPL_QUIET);
+    /* other versions of them */
+    zone(0, 5, 2, 100);
+    complete(0);
+    CHECK(!unavailable(5) && unavailable(6) && says() == REPL_QUIET);
+    gone(0, 6);
+    complete(0);
+    CHECK(says() == REPL_WELL_LINE && says() == REPL_QUIET);
+    /* the zone is too large, and there is no memory to note that */
+    plan_of(0, 0, "one", 8, 1);
+    CHECK(asked() == CTL_KCR_WANT);
+    begin();
+    data(8, 3000000);
+    CHECK(asked() == CTL_KCR_CANCEL);
+    t_no_memory = 1;
+    end(CTL_KCR_OK, 8, 1, 3000000);
+    CHECK(strcmp(over(), "no memory") == 0);
+    t_no_memory = 0;
+    /* the feed has gone while its zone was made */
+    two_feeds();
+    plan_of(0, 0, "two", 8, 1);
+    CHECK(asked() == CTL_KCR_WANT);
+    begin();
+    data(8, 3000000);
+    CHECK(asked() == CTL_KCR_CANCEL);
+    feed(0, "one", 0, 2);
+    feeds(1);
+    end(CTL_KCR_OK, 8, 1, 3000000);
+    turn();
+    CHECK(status(0) == CTL_ST_NOT_FOUND && R->feed[0].nlarge == 0);
+    stop();
+    /* names with every kind of octet */
+    char t[1024];
+    name_text((const uint8_t *)"\0", t);
+    CHECK(strcmp(t, ".") == 0);
+    name_text((const uint8_t *)"\4a.\1-\2_9", t);
+    CHECK(strcmp(t, "a\\046\\001-._9.") == 0);
+}
+
+/* A feed with so many zones that its buckets are in files: they are counted in the spool, batches go for them, and they go with the feed */
+static void many(void) {
+    size_t n;
+    two_feeds();
+    CHECK(made(0, 1, 100) == CTL_ST_OK && files() == 1);
+    t_bavail = 0;                                /* no room: everything stays in memory, and the batch goes */
+    for (unsigned i = 0; i < 6000; i++) zone(0, i, 2, 1000 + i);
+    complete(0);
+    CHECK(files() == 0 && R->tables.octets == 0 && R->feed[0].held > FEED_MEM);
+    t_bavail = -1;
+    for (unsigned i = 0; i < 6000; i++) zone(0, i, 1, 1000 + i);
+    complete(0);
+    CHECK(files() > 100 && R->tables.octets > 100000 && R->feed[0].held <= FEED_MEM);
+    for (unsigned k = 0; k < KRM_BUCKETS; k += 100) {
+        krm_bucket_t b;
+        const char *why;
+        uint8_t *const p = content(1, REPL_OBJ_BUCKET, R->feed[0].work->id[k], &n);
+        CHECK(krm_bucket_open(&b, k, p, n, &why));
+        free(p);
+    }
+    g_plan_len = 0;
+    for (unsigned i = 0; i < 500; i++) want(i * 10, 1);
+    plan_call(0, 0, "one");
+    CHECK(asked() == CTL_KCR_WANT);
+    for (unsigned i = 0; i < 500; i++) {
+        serve(i * 10, 1, 10);
+        CHECK(asked() == (i < 499 ? CTL_KCR_WANT : 0));
+    }
+    CHECK(status(0) == CTL_ST_OK && got(0, CTL_T_ZONES, &n) && n == 500 * (12u + 48));
+    feed(0, "two", 0, 1);
+    feeds(1);
+    turn();
+    CHECK(R->tables.octets == 0 && files() == 0);
+    stop();
+}
+
 /* What the server can do wrong, and that it ends */
 static const char *over(void) {
     const char *why = "it goes on";
@@ -864,8 +1072,11 @@ int main(void) {
     RUN(heads);
     RUN(tables);
     RUN(batches);
+    RUN(vectors);
     RUN(plans);
     RUN(spool);
+    RUN(trouble);
+    RUN(many);
     RUN(wrong);
     RUN(memory);
     snprintf(cmd, sizeof(cmd), "rm -rf %s", top);
