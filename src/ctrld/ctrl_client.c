@@ -388,6 +388,8 @@ int cl_connect(client_t *cl) {
 #ifdef IPV6_DONTFRAG
     if (cl->sock >= 0 && a->family == 6) (void)setsockopt(cl->sock, IPPROTO_IPV6, IPV6_DONTFRAG, &on, sizeof(on));
 #endif
+    /* A bulk window that arrives while a chunk is hashed and written: FreeBSD gives 42 KB unasked, and refuses what is above its limit (1.8 MB as installed) instead of giving less */
+    for (int size = 1 << 20; cl->sock >= 0 && size > 1 << 16 && setsockopt(cl->sock, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size)) != 0; size /= 2) {}
     if (cl->sock < 0 || connect(cl->sock, (const struct sockaddr *)&ss, sl) != 0) {
         addr_text(a, t);
         cl_say("%s cannot be reached: %s", t, strerror(errno));
