@@ -262,6 +262,13 @@ content equal to the served version. With memory-limit, \fB (not in memory)\fR
 follows for a zone whose data is out of memory; it is not read, also with
 \fBforce\fR.
 .IP \(bu 2
+\fBOK zone <z> (view <v>): held for the signer: the version in the database is
+not signed yet, the signed version keeps serving (reload <zone> force reads it
+as it is)\fR: a zone that \fBkaridns\-signer\fR keeps signed has changed
+(\fBsigner\-wait\fR, \fBkaridns(8)\fR "The signer's zones"). The change is
+served when the signer has signed it; \fBkarictl dbstatus\fR names the zones
+that wait.
+.IP \(bu 2
 \fBOK zone <z> (view <v>): loaded, serial <n>, but hidden by the zone in
 karidns.conf\fR.
 .IP \(bu 2

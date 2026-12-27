@@ -3426,6 +3426,7 @@ static void on_zone_hold(ing_t *g, const kdb_msg_t *m) {
     return;
   }
   const int r = dbreg_signer_mark(vname, h->name, h->source_id, h->state == KDB_HOLD_KEEP);
+  if ((r & ZDIR_SIG_MEM) && g->cur_req >= 0 && strcasecmp(g->reqs[g->cur_req].view_name, vname) == 0 && domain_names_match_ci(g->reqs[g->cur_req].zone, h->name)) g->req_outcome = ROUT_HELD;
   if (r & (ZDIR_SIG_MEM | ZDIR_SIG_UNSIGNED)) db_signer_count((r & ZDIR_SIG_MEM) != 0, (r & ZDIR_SIG_OLD) != 0);
 }
 
@@ -4307,6 +4308,7 @@ static void changes_flush(ing_t *g, const kdb_changes_t *c, const char *vname, c
         snprintf(g->req_reason, sizeof(g->req_reason), "%s", "this version was refused before, and it cannot be read again now");
       }
     }
+    if (is_req[i] && res[i] == DBR_HELD) g->req_outcome = ROUT_HELD;
     if (re[i].hold && res[i] != DBR_HELD) send_hold_result(g, c->view, ents[i].name, ents[i].source_id, w ? KDB_ST_APPLIED : KDB_ST_UNCHANGED);
   }
 }

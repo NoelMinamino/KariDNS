@@ -776,8 +776,11 @@ validating resolver must never see a changed RRset with a stale signature, so
 with \fBdatabase { signer\-wait yes; }\fR (the default; \fBkaridns(8)\fR, "The
 signer's zones") the loader \fBdoes not reload a zone with
 \fBX\-KARIDNS\-SIGNER\fB = 1 because of the change log\fR. It reloads on a
-reload request: the signer's after it has written the signatures. Until then the
-server serves the last signed version. Consequences:
+reload request, the signer's after it has written the signatures, when
+\fBkaridns_signer_state\fR says that the zone is signed; a request for a zone
+that has changed since is held (0.8), and the loader looks at the state of the
+zones that wait every \fBpoll\-interval\fR. Until then the server serves the
+last signed version. Consequences:
 .IP \(bu 2
 \fBLatency.\fR A change is served \fBdebounce\fR + the signing time + the reload
 later. The signing time of a small zone is a fraction of a second; see the
@@ -788,14 +791,15 @@ dbstatus\fR shows \fBwaiting for the signer: N zone(s): ...\fR; a count that
 does not go down means the signer is not working. \fBsigner\-wait no;\fR serves
 changes at once, unsigned.
 .IP \(bu 2
-\fBNot held back:\fR a zone the server does not have yet, \fBkarictl reload\fR
-of every zone (also \fB\-force\fR) and a refused zone. In those moments an
-unsigned change can be served; the signer catches up within seconds. A
-comparison of every zone that the loader makes on its own (a gap in the change
-log, a replaced database file, a source without a change log, more one-zone
-reload requests at once than it queues) holds the zones this program's state
-says still wait, and a zone written while it runs; a body the server fetches
-later that turns out to be such a version does not replace the signed one.
+\fBNot held back:\fR a zone the server does not have yet, \fBkarictl reload
+<zone> force\fR, \fBkarictl reload\fR of every zone (also \fB\-force\fR) and a
+refused zone. In those moments an unsigned change can be served; the signer
+catches up within seconds. A comparison of every zone that the loader makes on
+its own (a gap in the change log, a replaced database file, a source without a
+change log, more one-zone reload requests at once than it queues) holds the
+zones this program's state says still wait, and a zone written while it runs; a
+body the server fetches later that turns out to be such a version does not
+replace the signed one.
 .IP \(bu 2
 \fBAcross restarts\fR (a change of behaviour: before, the start of the server or
 the loader released every hold): the loader reads from this program's state

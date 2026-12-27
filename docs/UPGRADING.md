@@ -55,6 +55,8 @@ check (6). Section 6 also has the roll back.
 
 - **With SQLite3 update `karidns-signer` together with the server**: the signer of 0.7 makes a server with a zone store (the default) keep the old version of a zone after each signing.
   Until then run `karictl reload <zone>` once more after a signing.
+- **`karictl reload <zone>` does not serve a change of a signer's zone that is not signed yet** (`auto-reload yes;`): the answer is `held for the signer`, and the change is served when the signer has signed it.
+  A script that relied on it to serve such a change at once needs `karictl reload <zone> force`. A reload of every zone still reads the zones as they are.
 - **`karidns-signer` runs no BIND tool.** It makes the keys and signs with `karidns-signzone`, which every server package installs (`karidns` too; `karidns-zone`,
   which the signer needs as well, comes with the database packages); the `karidns-signer` package no longer depends on `bind-tools` (`pkg delete bind-tools` when
   nothing else needs it). The setting `bind-tools` is ignored with a warning: remove it from `karidns-signer.conf`. The keys in `cryptokeys` and the signed zones

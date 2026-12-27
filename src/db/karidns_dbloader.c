@@ -474,6 +474,7 @@ typedef struct {
     struct sigw { int64_t id; char *name; int64_t since; uint64_t mark; } *sigw;      /* since: when it began to wait (CLOCK_MONOTONIC ms; 0.7: a WARNING when the signer keeps a zone waiting, sigw_stuck_check()); mark: the pass that held it (sigw_pass) */
     size_t nsigw;                        /* (entries, the dead ones included: sigw_clean() first where only the live ones are wanted) */
     size_t sigw_dead;                    /* review of 2026-12-11 R1-2: entries that sigw_del() let go (name NULL, id kept so that the order stays); compacted at once by sigw_clean() or when they are half of the list */
+    size_t sigw_at;                      /* 0.8: where the next look at the signer's state begins in the list (sigw_look()) */
     uint64_t sigw_pass;                  /* 0.7: counts the passes that hold zones (a source without a change log keeps on the list only what its last pass held, st_emit_listed()) */
     int64_t sigw_warned;                 /* (CLOCK_MONOTONIC ms) the last of those warnings */
     /* A one-zone reload (a reload request, karictl reload <zone>) reads a signer zone as it is, up to the change log position m (the cursor of changes_max() in its
@@ -616,6 +617,7 @@ typedef struct {
     bool force;                       /* read and send the zone even when the Backend has this exact version */
     bool reconcile;                   /* compare every zone (digest) instead of trusting serials and the change log */
     bool fetch_sigw;                  /* 0.7 signer-wait, the fetch stream: the store protocol and signer-wait are on (the fetch's own copy of the configuration): run_view() marks the bodies */
+    bool hold_one;                    /* 0.8: a reload of one zone (a request, a row of karidns_reload_requests) holds a version that waits for the signer: signer-wait and auto-reload are on, no `force` */
     bool sigw_keep;                   /* 0.7 signer-wait: a diff of everything that only stands for one-zone reload requests that overflowed (more than RW_ZONES / LREQ_MAX, a gap in the
                                        * requests): the zones the signer's state says wait stay held, as at a start; the others are read as they are */
     bool sig_set;                     /* 0.7 signer-wait (d): this load says which zones wait for the signer (a reconcile of every view): BATCH_END KDB_BEF_SIGNER_SET when every view was read */
@@ -1678,6 +1680,16 @@ static int signer_state_of(ctx_t *x, const int64_t *ids, size_t n, bool own_snap
     return rc;
 }
 
+/* 0.8: does the version of a zone of the signer (the caller has read its metadata) wait for the signer, in the caller's snapshot?  Only for a reload of one zone that holds (hold_one).  A zone
+ * without a state row does not: the signer has never signed it here, as at a start.  0, or as signer_state_of(). */
+static int one_waits(ctx_t *x, int64_t id, bool *wait) {
+    bool signer = false, has_row = false, waiting = false;
+    *wait = false;
+    if (!x->hold_one) return 0;
+    const int rc = signer_state_of(x, &id, 1, false, &signer, &has_row, &waiting);
+    if (rc == 0) *wait = signer && has_row && waiting;
+    return rc;
+}
 /* 0.7 signer-wait: a zone waits for the signer longer than SIGW_STUCK_MS (a stopped or failing signer; the version it signed last keeps serving, also across restarts): a WARNING per view at
  * most every SIGW_STUCK_MS.  KARIDNS_SIGNER_STUCK_MS (a test switch) sets the time. */
 #define SIGW_STUCK_MS (3600 * 1000)
@@ -4080,8 +4092,8 @@ static int sigw_update(struct lio *io, vstate_t *vs, ctx_t *x, bool one, const i
     if (!x->store_proto && x->io) {
         for (size_t i = 0; i < vs->nsigw && rc == 0; i++)
             if (!kept[i]) rc = send_zone_hold(x, vs->sigw[i].id, vs->sigw[i].name, KDB_HOLD_RELEASE);
-        for (size_t i = 0; i < n && rc == 0; i++)
-            if (isnew[i]) rc = send_zone_hold(x, nw[i].id, nw[i].name, KDB_HOLD_KEEP);
+        for (size_t i = 0; i < n && rc == 0; i++)          /* (a request whose zone is on the list already is told that it waits) */
+            if (isnew[i] || (one && x->req_id && nskip && nw[i].id == x->zones[skip[0]].id)) rc = send_zone_hold(x, nw[i].id, nw[i].name, KDB_HOLD_KEEP);
     }
     for (size_t i = 0; i < vs->nsigw; i++)
         if (!kept[i]) free(vs->sigw[i].name);
@@ -4184,8 +4196,10 @@ static int plan_diff(ctx_t *x, const db_schema_info_t *si, const char *only_zone
         if (lost) cov_clear(vs);
         if (x->nchg > 1) qsort(x->chg, x->nchg, sizeof(int64_t), cmp_i64);
     }
-    /* item C: a one-zone reload reads a signer zone as it is; the rows of its change log up to now are in what it reads (the snapshot is open: the zone is read in the
-     * same one), so the poll of the auto reload must not take them for a change later.  Only the signer's zones are remembered (a few entries, not one per zone). */
+    /* item C: a one-zone reload reads a signer zone that does not wait, or with `force`; the rows of its change log up to now are in what it reads (the snapshot is open: the zone is read in the
+     * same one), so the poll of the auto reload must not take them for a change later.  Only the signer's zones are remembered (a few entries, not one per zone).
+     * 0.8: a version that waits for the signer is held, as an auto batch holds it (hold_one; below, by the wait set), when the Backend has a version of the zone. */
+    idset_t wset = { 0 };
     if (only_zone && x->nz == 1 && si->has_changes && x->io->cfg.signer_wait && x->drv->changes_max) {
         uint64_t m = 0;
         int64_t zero = 0;
@@ -4195,7 +4209,17 @@ static int plan_diff(ctx_t *x, const db_schema_info_t *si, const char *only_zone
         if (cov_read(x, x->zones[0].id, &m, xs, &nx) == 0) {
             int ign = 0;
             (void)zones_are_signers(x, &zero, 1, &yes, &ign);            /* (out of memory or a read error: no cover mark, the zone may be listed once more) */
+            bool wait = false;
             if (yes) {
+                const int wr = one_waits(x, x->zones[0].id, &wait);
+                if (wr != 0) {
+                    x->st.dberr = wr;
+                    return wr == SIGW_OOM ? -1 : -2;
+                }
+            }
+            if (wait) {
+                if (idset_add_cb(&wset, x->zones[0].id) != 0) return -1;
+            } else if (yes) {
                 if (cov_set(vs, x->zones[0].id, m, xs, nx) != 0) return -1;
             } else {
                 cov_del(vs, x->zones[0].id);
@@ -4204,7 +4228,6 @@ static int plan_diff(ctx_t *x, const db_schema_info_t *si, const char *only_zone
     }
     /* 0.7 signer-wait (d): the first load of this loader (a start of it or of the server, new sources) compares every zone; the zones that wait for the signer as the database says it are
      * held back as an auto batch holds them, when the Backend has a version of them (its memory: it keeps it, ZONE_HOLD), else read as they are and said to be (KDB_HOLD_UNSIGNED) */
-    idset_t wset = { 0 };
     if ((x->reconcile || x->sigw_keep) && !x->force && !only_zone && !x->store_proto) {      /* (sigw_keep: requests that overflowed keep the holds the same way) */
         const int wr = signer_wait_set(x, false, &wset, true);
         if (wr != 0) {
@@ -6109,7 +6132,28 @@ static int st_emit_listed(ctx_t *x, const db_schema_info_t *si, const char *only
             if (pr != 0) return pr;
             zgen ^= ms;
         }
-        if (st_ch_add(x, z->id, KDB_CH_UPSERT, z->canon, zone_sec_kind(z->type), stamped, zgen, stamped ? sl.at : 0, KDB_EF_FORCE, z->has_serial, zserial) != 0 ||
+        uint64_t m = 0;
+        bool yes = false, wait = false, cov = false;
+        uint64_t xs[COV_XIDS];
+        unsigned nx = 0;
+        if (si->has_changes && io->cfg.signer_wait && x->drv->changes_max && cov_read(x, z->id, &m, xs, &nx) == 0) {
+            cov = true;
+            (void)ids_are_signers(x, &z->id, 1, &yes, false);          /* (inside the reload's snapshot; a read that fails: no cover mark, the zone may be listed once more) */
+            const int wr = yes && stamped ? one_waits(x, z->id, &wait) : 0;
+            if (wr == SIGW_OOM) {
+                x->oom = true;
+                return EXIT_ERROR;
+            }
+            if (wr != 0) return db_err(x, wr, "reading the signer's state (karidns_signer_state)");
+        }
+        /* 0.8: a version that waits for the signer is held (hold_one).  FORCE makes the Backend take the body whatever the signer's state is when it is read (it leaves the flag out for a request that
+         * did not say `force`): not for a zone of the signer, which somebody can edit before that. */
+        const uint8_t ef = wait ? KDB_EF_HOLD : yes && x->hold_one && !x->req_id ? 0 : KDB_EF_FORCE;
+        if (wait && sigw_add(io, vs, z->id, z->name) != 0) {
+            x->oom = true;
+            return EXIT_ERROR;
+        }
+        if (st_ch_add(x, z->id, KDB_CH_UPSERT, z->canon, zone_sec_kind(z->type), stamped, zgen, stamped ? sl.at : 0, ef, z->has_serial, zserial) != 0 ||
             st_ch_flush(x, vs->seq, false) != 0) {
             if (!x->io_error) {
                 x->io_error = !x->enc.err;
@@ -6117,21 +6161,13 @@ static int st_emit_listed(ctx_t *x, const db_schema_info_t *si, const char *only
             }
             return EXIT_ERROR;
         }
+        if (wait) return 0;
         sigw_del(io, vs, z->id);
-        /* item C: a one-zone reload reads a signer zone as it is; the rows of its change log up to now are in what it reads (as plan_diff() did) */
-        if (si->has_changes && io->cfg.signer_wait && x->drv->changes_max) {
-            uint64_t m = 0;
-            bool yes = false;
-            uint64_t xs[COV_XIDS];
-            unsigned nx = 0;
-            if (cov_read(x, z->id, &m, xs, &nx) == 0) {
-                (void)ids_are_signers(x, &z->id, 1, &yes, false);      /* (inside the reload's snapshot; a read that fails: no cover mark, the zone may be listed once more) */
-                if (yes) {
-                    if (cov_set(vs, z->id, m, xs, nx) != 0) return EXIT_ERROR;
-                } else {
-                    cov_del(vs, z->id);
-                }
-            }
+        /* item C: the rows of the change log of a signer zone up to now are in what the reload reads (as plan_diff() did) */
+        if (cov && yes) {
+            if (cov_set(vs, z->id, m, xs, nx) != 0) return EXIT_ERROR;
+        } else if (cov) {
+            cov_del(vs, z->id);
         }
         return 0;
     }
@@ -7998,6 +8034,7 @@ static int do_load(ctx_t *x, struct lio *io, uint8_t kind, int only_view, const 
         }
         x->vslot = (uint16_t)slot;
         x->view = v->index;
+        x->hold_one = only_zone && !force && c->signer_wait && v->auto_reload;      /* (without auto reload nothing would look at a held zone again, sigw_look()) */
         memset(&x->opts, 0, sizeof(x->opts));
         x->opts.default_ttl = c->default_ttl;
         x->opts.max_records = v->max_records;
@@ -8953,6 +8990,48 @@ static void auto_changed(vstate_t *vs, const lview_t *v, int64_t now) {
     auto_mark(vs, now, v->coalesce_ms, n);
 }
 
+/* 0.8: the zones that wait for the signer are looked at again, each poll-interval, on the connection of the poll: one that the signer's state says is signed is read, as by a reload of that zone (which looks
+ * at the state again in the snapshot it reads in).  The signer asks for that reload itself; this is for the one that came before the state was written (a signer of 0.7, PostgreSQL), was refused
+ * or was lost.  A list longer than SIGW_LOOK is looked at in turns.  Nothing is asked while no zone waits.  0, or -1 (fatal, as auto_view()) */
+#define SIGW_LOOK 1000
+static int sigw_look(ctx_t *x, struct lio *io, const lview_t *v, uint16_t slot, bool *dirty) {
+    vstate_t *vs = &io->vst[slot];
+    sigw_clean(vs);
+    if (!vs->nsigw || !vs->pconn || !io->cfg.signer_wait || !vs->pdrv->signer_state_in) return 0;
+    if (vs->sigw_at >= vs->nsigw) vs->sigw_at = 0;
+    const size_t n = vs->nsigw - vs->sigw_at < SIGW_LOOK ? vs->nsigw - vs->sigw_at : SIGW_LOOK;
+    int64_t *ids = malloc(n * sizeof(*ids));
+    bool *f = malloc(3 * n * sizeof(*f));
+    char (*name)[DNS_NAME_TEXT_SIZE] = malloc(RW_ZONES * sizeof(*name));
+    size_t nr = 0, seen = 0;
+    int ret = 0;
+    if (ids && f && name) {
+        for (size_t i = 0; i < n; i++) ids[i] = vs->sigw[vs->sigw_at + i].id;
+        const db_driver_t *const drv = x->drv;
+        x->drv = vs->pdrv;
+        x->conn = vs->pconn;
+        const int rc = signer_state_of(x, ids, n, true, f, f + n, f + 2 * n);      /* (a read that fails: the poll says it, and the next look asks again) */
+        x->conn = NULL;
+        x->drv = drv;
+        for (; rc == 0 && seen < n && nr < RW_ZONES; seen++)
+            if (f[seen] && f[n + seen] && !f[2 * n + seen]) snprintf(name[nr++], DNS_NAME_TEXT_SIZE, "%s", vs->sigw[vs->sigw_at + seen].name);
+        vs->sigw_at += rc == 0 ? seen : 0;
+        if (nr == RW_ZONES) vs->next_poll = dns_mono_ms();                          /* (more of them, most likely) */
+    }
+    free(ids);
+    free(f);
+    for (size_t i = 0; i < nr && ret == 0 && !g_stop; i++) {
+        ret = do_load(x, io, KDB_BATCH_ZONE, v->index, name[i], 0, false, false);
+        *dirty = true;
+        if (ret > 0) {
+            auto_set_err(io, slot, true, "cannot read the database", x->errtext[0] ? x->errtext : "the database could not be read");
+            break;
+        }
+    }
+    free(name);
+    return ret < 0 ? -1 : 0;
+}
+
 /* one view: poll when it is due, then make the batch when the coalesce window has ended.  0, or -1 (fatal: stream, stop) */
 static int auto_view(ctx_t *x, struct lio *io, const lview_t *v, uint16_t slot, bool *dirty) {
     vstate_t *vs = &io->vst[slot];
@@ -8988,6 +9067,7 @@ static int auto_view(ctx_t *x, struct lio *io, const lview_t *v, uint16_t slot, 
                 vs->dv_valid = true;
                 auto_changed(vs, v, now);
             }
+            if (sigw_look(x, io, v, slot, dirty) != 0) return -1;
         }
     }
     vs = &io->vst[slot];

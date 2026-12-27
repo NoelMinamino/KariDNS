@@ -752,6 +752,8 @@ EOF
 # sg_store_add NAME ADDRESS: one more name in store.test, as an operator adds it
 sg_store_part() { printf '$ORIGIN store.test.\n$TTL 300\n%s IN A %s\n' "$1" "$2" > "$3"; chmod 644 "$3"; }
 sg_store_add() { sg_store_part "$1" "$2" "$T/z/s.part"; sg_import store.test "$T/z/s.part" --mode merge; }
+# auto-reload of the server on or off: with it the loader looks at the zones that wait for the signer by itself (0.8), and the reload of the signer is not needed
+sg_store_auto() { perl -pi -e "s/auto-reload (yes|no);/auto-reload $1;/" "$T/s.conf"; ./karictl -c "$T/main-karictl.conf" reconfig > /dev/null 2>&1 || fail "karictl reconfig (auto-reload $1)"; }
 sg_store_served() { qa_dnssec "$1.store.test" A | grep -q "$2"; }
 # the signature of www.fast.test A that is served, and the one of the database
 sg_store_sig() { qa_dnssec www.fast.test A | awk '$1 == "www.fast.test." && $4 == "RRSIG" && $5 == "A" { print $9 }'; }
@@ -784,6 +786,7 @@ sg_phase_store() {
     sg_eq "...and warns of no failed reload" "$(grep -cE 'karictl reload .* failed|the server did not answer within' "$SG_LOG")" 0
 
     echo "== S3: a reload that is refused is asked for again, and nothing is signed for it"
+    sg_store_auto no
     : > "$T/out/s.refuse"
     sg_store_add four 192.0.2.65
     sg_wait 30 "the refusal is a warning" 'grep -q "store.test: karictl reload store.test failed .*this reload is refused" "$SG_LOG"'
@@ -802,6 +805,7 @@ sg_phase_store() {
     sg_start
     sg_wait 15 "the signer that is started again brings the version to the server" 'sg_store_served again 192.0.2.68'
     sg_eq "...with the same serial" "$(sg_serial store.test)" "$s0"
+    sg_store_auto yes
 
     echo "== S4: a new signature without a change is served before the old one expires"
     sg_wait 60 "fast.test: the signature of the first signing ($x0) is served no more" 'x1=$(sg_store_sig); [ -n "$x1" ] && [ "$x1" != "$x0" ]'
@@ -809,6 +813,7 @@ sg_phase_store() {
 
     for at in hold-record hold-reload; do
         case $at in hold-record) n=five; a=192.0.2.66; echo "== S5: the signer dies between the import and its state" ;; *) n=six; a=192.0.2.67; echo "== S6: the signer dies between its state and the reload" ;; esac
+        sg_store_auto no
         rm -f "$T/out/s.held"; : > "$T/out/s.$at"
         sg_store_add "$n" "$a"
         sg_quiet_wait 30 '[ -e "$T/out/s.held" ] && [ "$(sg_try_export store.test; sg_sig "$T/out/store.test.zone" "$n" A tag)" ]' || fail "the signer did not come to the point where it is killed"
@@ -817,5 +822,6 @@ sg_phase_store() {
         sg_store_served "$n" "$a" && fail "$n is served before the signer asked for it" || pass "the server has the old version"
         sg_start
         sg_wait 30 "the signer that is started again brings $n to the server" 'sg_store_served "$n" "$a"'
+        sg_store_auto yes
     done
 }

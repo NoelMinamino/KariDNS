@@ -467,6 +467,83 @@ run_mode() {   # run_mode on|none
     stop_server
 }
 
+# SIGNER_HOLD=on (run_db_signer_hold_test.sh, run_db_signer_hold_pg_test.sh): a reload of one zone and the signer (0.8); H1 to H6 instead of R1 to C1
+ask() {   # ask ZONE: a reload of the zone without `force`: karictl, or (PostgreSQL) a row of karidns_reload_requests as the signer writes it
+    if [ "$SIGNER_DB" = pg ]; then sq "INSERT INTO karidns_reload_requests (zone) VALUES ('$1')"; else OUT=$($KCTL reload "$1" 2>&1); fi
+}
+run_hold() {   # run_hold on|none
+    DB_STORE=$1; export DB_STORE
+    rm -rf "$T/store"
+    echo "== store $1: H1 a reload of one zone holds the version that waits for the signer"
+    newdb
+    mkzone plain.test 10 192.0.2.10
+    addsigner sg.test 1 192.0.2.20
+    conf ""
+    start_server
+    wait_ans www.sg.test 192.0.2.20 10 && pass "the signed version is served" || fail "sg.test is not served (got '$(qa www.sg.test)')"
+    change sg.test 1 2 192.0.2.21
+    ask sg.test                                             # (at once: the poll of the loader may not have seen the change yet)
+    stays_ans www.sg.test 192.0.2.20 5 && pass "changed, not signed, reloaded: the signed version keeps serving" || fail "a reload served the version the signer has not signed"
+    OUT=$($KCTL reload sg.test 2>&1); RC=$?
+    printf '%s\n' "$OUT" | grep -q "^OK zone sg.test.*: held for the signer: .*reload <zone> force reads it as it is" && [ $RC -eq 0 ] && pass "karictl reload says so: $OUT" || fail "karictl reload: rc $RC '$OUT'"
+    wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 60 && pass "...and dbstatus names the zone" || { fail "dbstatus does not name sg.test"; dbst | sed 's/^/         /'; }
+    kari_wait_log "$LOG" "(db.signer.stuck) .*1 zone(s) have waited for karidns-signer" 20 && pass "the WARNING of a signer that does not sign comes for it too" || fail "no db.signer.stuck"
+
+    echo "== store $1: H2 the signer writes its state, and no reload comes after it"
+    signed sg.test 2
+    wait_ans www.sg.test 192.0.2.21 10 && pass "the loader looks at the held zone again: the signed version is served" || fail "a signed zone stays held (got '$(qa www.sg.test)')"
+    wait_dbst "waiting for the signer" 1 && { fail "the zone still waits"; dbst | sed 's/^/         /'; } || pass "...and nothing waits"
+
+    echo "== store $1: H3 force"
+    change sg.test 2 3 192.0.2.22
+    wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 60 && pass "another change waits" || fail "sg.test does not wait"
+    $KCTL reload sg.test force > /dev/null 2>&1
+    wait_ans www.sg.test 192.0.2.22 10 && pass "karictl reload sg.test force serves it as it is" || fail "force: got '$(qa www.sg.test)'"
+    signed sg.test 3
+
+    echo "== store $1: H4 other zones: one that is not the signer's, one the signer has never signed (no state), one that is new here"
+    change plain.test 10 11 192.0.2.11
+    ask plain.test
+    wait_ans www.plain.test 192.0.2.11 10 && pass "a zone that is not the signer's is read" || fail "plain.test: got '$(qa www.plain.test)'"
+    addsigner new.test 1 192.0.2.30
+    change new.test 1 2 192.0.2.31
+    ask new.test
+    wait_ans www.new.test 192.0.2.31 10 && pass "a zone that is new here is served as it is" || fail "new.test: got '$(qa www.new.test)'"
+    signed new.test 2
+    sq "DELETE FROM karidns_signer_state WHERE domain_id = (SELECT id FROM domains WHERE name = 'new.test')"
+    change new.test 2 3 192.0.2.32
+    sleep 2
+    OUT=$($KCTL reload new.test 2>&1)
+    wait_ans www.new.test 192.0.2.32 10 && pass "without a row in karidns_signer_state a reload reads the zone" || fail "new.test without a state: got '$(qa www.new.test)' ($OUT)"
+
+    echo "== store $1: H5 many zones are signed, no reload comes"
+    n=0; while [ $n -lt 70 ]; do addsigner "m$n.test" 1 192.0.2.40; n=$((n + 1)); done
+    wait_ans www.m69.test 192.0.2.40 30 && wait_ans www.m0.test 192.0.2.40 30 && pass "70 zones are served" || fail "the 70 zones are not served"
+    sleep 3
+    sq "UPDATE records SET content = '192.0.2.41' WHERE type = 'A' AND name LIKE 'www.m%.test'"
+    wait_dbst "waiting for the signer: 70 zone(s)" 60 && pass "their change waits" || { fail "the 70 zones do not wait"; dbst | grep waiting | sed 's/^/         /'; }
+    sq "UPDATE karidns_signer_state SET signed_generation = (SELECT generation FROM karidns_zone_state z WHERE z.domain_id = karidns_signer_state.domain_id)"
+    wait_dbst "waiting for the signer" 1; i=0
+    while kari_poll i 300 && dbst | grep -q "waiting for the signer"; do sleep 0.1; i=$((i + 1)); done
+    bad=""; n=0; while [ $n -lt 70 ] && [ ${#bad} -lt 9 ]; do wait_ans "www.m$n.test" 192.0.2.41 10 || bad="$bad m$n"; n=$((n + 1)); done
+    [ -z "$bad" ] && pass "all 70 are served" || fail "not served:$bad (and maybe more)"
+    stop_server
+
+    if [ "$1" = none ]; then
+        echo "== store $1: H6 auto-reload no: nothing looks at a held zone again, so a reload reads it as it is, as before 0.8"
+        conf ""; perl -pi -e 's/auto-reload yes;/auto-reload no;/' "$T/s.conf"
+        start_server
+        change sg.test 3 4 192.0.2.23
+        ask sg.test
+        wait_ans www.sg.test 192.0.2.23 10 && pass "the reload reads the version that waits" || fail "auto-reload no: got '$(qa www.sg.test)'"
+        stop_server
+    fi
+}
+if [ "${SIGNER_HOLD:-}" = on ]; then
+    NAME=run_db_signer_hold_test; [ "$SIGNER_DB" = pg ] && NAME=run_db_signer_hold_pg_test
+    run_hold none
+    run_hold on
+else
 run_mode none
 run_mode on
 
@@ -524,6 +601,7 @@ $KCTL reload sg.test > /dev/null 2>&1
 wait_ans www.sg.test 192.0.2.21 10 && pass "signed and reloaded: the new version is served" || fail "after the reload: got '$(qa www.sg.test)'"
 wait_dbst "held in memory now: 0 zone(s)" 15 && pass "...and nothing is held in memory any more" || { fail "the hold stays after the reload"; dbst | grep -i "signer-wait" | sed 's/^/         /'; }
 stop_server
+fi
 
 if grep -q "killed by signal\|AddressSanitizer\|ThreadSanitizer" "$LOG"; then fail "a process crashed"; grep -E "killed by signal|Sanitizer|#[0-9] " "$LOG" | head -12 | sed 's/^/         /'; fi
 echo
