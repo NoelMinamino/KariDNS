@@ -52,9 +52,9 @@ When the manager process itself is killed, nobody is left to write `proc.died`: 
 |---|---|---|---|---|
 | `zone.load.failed` | E | now | some zones did not load: one that was never loaded answers SERVFAIL. See the `zone.load.*` lines | `Configuration and zones reloaded successfully.` or `[Control] Targeted reload successful for ...` |
 | `zone.load.read` | E | today | zone file cannot be read. Permissions, path, reload | the same |
-| `zone.load.parse` | E | today | error in a zone file. `karicheck zone`, reload | the same |
+| `zone.load.parse` | E | today | error in a zone file or in the data of a transfer. `karicheck zone`, reload; `karictl retransfer` | the same |
 | `zone.load.limit` | E | today | a zone is over a `max-*` limit | the same |
-| `zone.load.memory` | E | today | a zone could not be built. Memory, limits | the same |
+| `zone.load.memory` | E | today | no memory to build a zone. Memory, limits | the same |
 | `zone.expired` | E W | now | a secondary zone is past SOA EXPIRE. Look for `xfr.*`, then `karictl retransfer` | `[Zone] secondary-expired: refreshed zone ...` |
 | `catalog.broken` | E | today | a catalog zone is not processed. Correct it at its primary | - |
 | `db.source.failed` | E W | today | the database cannot be read. `karidns-dbloader --check` | `[DB] the database of view '...' can be read again` |
