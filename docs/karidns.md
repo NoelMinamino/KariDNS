@@ -2263,6 +2263,9 @@ The default format is the master file format of RFC 1035 §5 as BIND reads it.
   `max-records-per-type` each time a zone file or a transfer brings it, both as in BIND; a zone file with more than twice as many
   records as `max-records` (above 65536: with 65536 more) is refused while it is read, whatever they are. The copy of a zone that
   0.7 wrote into the zone store is served as it is until the zone changes.
+- **Loops of aliases**: a CNAME or DNAME chain that comes back to a name it had, or a DNAME whose target is below itself, is answered `SERVFAIL` with the records of the loop, each once, as by BIND 9.20
+  (RFC 1034 §5.2.2). A chain that is only long is no error there: up to 15 links are answered whole, and after 16 the answer ends with `NOERROR` and the resolver goes on itself; BIND answers `SERVFAIL` from
+  12 links on (`max-query-restarts`). `rate-limit` counts a loop as an answer for its name (`responses-per-second`).
 - **Singleton types**: `RESINFO` (RFC 9606 §3; BIND marks it `DNS_RDATATYPEATTR_SINGLETON`) may have only one record at a name.
   Two records with different RDATA at one name refuse the zone (BIND: `multiple RRs of singleton type`, `DNS_R_SINGLETON`
   from `lib/dns/rdataslab.c`) in a zone file, in a transfer (AXFR/IXFR: the zone keeps its old data and the error is logged), in a

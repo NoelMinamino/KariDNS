@@ -371,6 +371,11 @@ static void test_rrl_bind_keys(void) {
         assert(key.cls == RRL_RESP_NOERROR && key.name && strcmp(key.name, "alias.example.test") == 0);
     }
 
+    /* a CNAME / DNAME loop: SERVFAIL with the RRs of the loop, counted for its name as in BIND */
+    n = mk_resp(r, 2, true, 1, "loop.example.test", NULL);
+    rrl_make_key(&key, r, n, "loop.example.test", 1, 1, "example.test", false, nb, sizeof(nb));
+    assert(key.cls == RRL_RESP_NOERROR && key.name && strcmp(key.name, "loop.example.test") == 0);
+
     /* errors: the client prefix only */
     struct sockaddr_in e;
     memset(&e, 0, sizeof(e));

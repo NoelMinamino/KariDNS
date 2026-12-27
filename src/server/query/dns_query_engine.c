@@ -1384,7 +1384,8 @@ static bool wc_proofs_at_stop(const wc_proofs_t *p, bool dnssec_ok, const char *
   return true;
 }
 
-/* The names a CNAME / DNAME chain has visited (loop detection).  64-bit hashes of the names (case-insensitive, one trailing dot ignored, as
+/* The names a CNAME / DNAME chain has visited (loop detection: RFC 1034 §5.2.2, "alias loops ... should be caught and an error condition passed back to the client", SERVFAIL with the RRs of
+ * the loop, as BIND 9.20; many levels of aliases "should not be signalled as an error": a chain that is only long ends with NOERROR after 16 steps, where BIND answers SERVFAIL after 12).  64-bit hashes of the names (case-insensitive, one trailing dot ignored, as
  * domain_names_match_ci()) instead of 16 copies of a name: no stack buffer of 16 names, and nothing at all is done for a query without a
  * CNAME (the first name is entered at the first hop). */
 typedef struct {
@@ -1467,6 +1468,32 @@ static bool qn_visit(qn_visited_t *v, const char *current, const char *target) {
   return false;
 }
 
+/* The DNAMEs a chain has used.  Each is written once, with its RRSIG (RFC 2181 §5), however many names it redirects.  A DNAME leaves the labels in front of its owner as they are, so when it is
+ * used again and only DNAMEs were followed since, the names repeat with more labels each time and never end (`d DNAME sub.d`): `endless`.  (After a CNAME it can be used again without a loop.) */
+#define DNAME_LOOP_STEPS 12      /* the CNAMEs in the answer of an endless chain: as BIND 9.20, max-query-restarts 11 */
+typedef struct {
+  uint64_t h[16];
+  int8_t at[16];                 /* the step it was last used at */
+  int n, cname_at;               /* cname_at: the step of the last CNAME, -1: none */
+  bool endless;
+} dname_used_t;
+
+/* true: the DNAME at `owner` is in the answer already */
+static bool dname_used(dname_used_t *u, const char *owner, int depth) {
+  const uint64_t h = qn_hash64(owner);
+  for (int i = 0; i < u->n; i++) {
+    if (u->h[i] != h) continue;
+    if (u->at[i] > u->cname_at) u->endless = true;
+    u->at[i] = (int8_t)depth;
+    return true;
+  }
+  if (u->n < 16) {
+    u->h[u->n] = h;
+    u->at[u->n++] = (int8_t)depth;
+  }
+  return false;
+}
+
 /* RFC 8482 4.2: the synthesized HINFO "RFC8482" "" (CPU "RFC8482", OS empty) at OWNER with the TTL of minimal-any-ttl.  -1: it does not fit. */
 static int write_rfc8482_hinfo(uint8_t *res, size_t max_res_len, uint16_t *offset, compress_ctx_t *comp_ctx, const char *owner, uint32_t ttl) {
   dns_record_t hinfo_rec;
@@ -1505,6 +1532,10 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
   size_t current_qname_len = strlen(current_qname);
   qn_visited_t visited;
   visited.n = 0;
+  dname_used_t dnames;
+  dnames.n = 0;
+  dnames.cname_at = -1;
+  dnames.endless = false;
   glue_list_t glue;
   const glue_sibling_ctx_t sib_ctx = { view, cfg, client_ip, *current_zone_ptr ? (*current_zone_ptr)->glue : NULL };
   glue.count = 0;
@@ -1681,13 +1712,15 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
         if (rr_target_text(img, k, target, sizeof(target))) {
           bool loop_detected = qn_visit(&visited, current_qname, target);
           if (loop_detected) {
-            res[3] &= 0xF0;
+            res[3] = (res[3] & 0xF0) | 2; // SERVFAIL (RFC 1034 §5.2.2)
+            qe_why("a CNAME or DNAME loop");
             WC_PROOFS_AT_STOP();
             return;
           }
           strlcpy(current_qname, target, sizeof(current_qname));
           current_qname_len = strlen(current_qname);
           cname_followed = true;
+          dnames.cname_at = depth;
         }
         break;
       } else {
@@ -1766,15 +1799,17 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
               if (!rr_target_text(img, k, dname_target, sizeof(dname_target))) break;
 
               // 先に DNAME RR自身を Answer セクションに追加
-              if (image_serialize_rr(img, k, res, max_res_len, offset, comp_ctx, NULL, eff_ttl) < 0) {
-                res[2] |= 0x02;
-                return;
-              }
-              (*ancount)++;
-              if (dnssec_ok) {
-                if (!attach_covering_rrsig(img, pid, NULL, 39, res, max_res_len, offset, comp_ctx, ancount, &flt)) {
+              if (!dname_used(&dnames, dname_parent, depth)) {
+                if (image_serialize_rr(img, k, res, max_res_len, offset, comp_ctx, NULL, eff_ttl) < 0) {
                   res[2] |= 0x02;
                   return;
+                }
+                (*ancount)++;
+                if (dnssec_ok) {
+                  if (!attach_covering_rrsig(img, pid, NULL, 39, res, max_res_len, offset, comp_ctx, ancount, &flt)) {
+                    res[2] |= 0x02;
+                    return;
+                  }
                 }
               }
 
@@ -1812,9 +1847,10 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
               }
               (*ancount)++;
               const char *target = synth_name;
-              bool loop_detected = qn_visit(&visited, current_qname, target);
+              bool loop_detected = qn_visit(&visited, current_qname, target) || (dnames.endless && depth + 1 >= DNAME_LOOP_STEPS);
               if (loop_detected) {
-                res[3] &= 0xF0;
+                res[3] = (res[3] & 0xF0) | 2; // SERVFAIL (RFC 1034 §5.2.2)
+                qe_why("a CNAME or DNAME loop");
                 WC_PROOFS_AT_STOP();
                 return;
               }
@@ -1919,13 +1955,15 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
                 if (rr_target_text(img, k, target, sizeof(target))) {
                   bool loop_detected = qn_visit(&visited, current_qname, target);
                   if (loop_detected) {
-                    res[3] &= 0xF0;
+                    res[3] = (res[3] & 0xF0) | 2; // SERVFAIL (RFC 1034 §5.2.2)
+                    qe_why("a CNAME or DNAME loop");
                     WC_PROOFS_AT_STOP();
                     return;
                   }
                   strlcpy(current_qname, target, sizeof(current_qname));
                   current_qname_len = strlen(current_qname);
                   cname_followed = true;
+                  dnames.cname_at = depth;
                 }
                 break;
               } else {

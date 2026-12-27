@@ -73,6 +73,7 @@ test_zone_text	1
 tests/run_aa_chain_delegation_test.sh	10
 tests/run_additional_auth_chain_test.sh	12
 tests/run_alias_cookie_refresh_test.sh	44
+tests/run_alias_loop_test.sh	8
 tests/run_also_notify_test.sh	12
 tests/run_any_rrsig_query_test.sh	1
 tests/run_aux_wake_test.sh	6

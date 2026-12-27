@@ -51,6 +51,8 @@ rrl_response_class_t get_rrl_class(const uint8_t *res_buf, size_t res_len) {
   uint16_t ancount = (res_buf[6] << 8) | res_buf[7];
   uint16_t nscount = (res_buf[8] << 8) | res_buf[9];
   if (rcode == 3) return RRL_RESP_NXDOMAIN;
+  /* SERVFAIL with an Answer section: a CNAME / DNAME loop, counted for its name as in BIND, which asks the limiter at the first CNAME */
+  if (rcode == 2 && ancount > 0) return RRL_RESP_NOERROR;
   if (rcode == 0) {
     if (ancount > 0) return RRL_RESP_NOERROR;
     /* AA=0 で権威部がある応答は委任 (referral)。BIND の DNS_R_DELEGATION と同じ扱い */
