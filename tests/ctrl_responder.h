@@ -148,6 +148,13 @@ static void z_exec(void *arg, ctl_call_t *k, ctl_now_t now, const uint8_t *body,
             ctl_conn_close(&s->conn, CTL_CLOSE_SHUTDOWN);
         }
         return;
+    } else if (strcmp(zone, "shut.test") == 0) { /* the end of the session, and no answer */
+        uint8_t d[CTL_DGRAM_MAX];
+        ctl_session_t *const s = k->s;
+        size_t n;
+        ctl_conn_close(&s->conn, CTL_CLOSE_SHUTDOWN);
+        while ((n = ctl_session_tx(Z.c, s, now.mono, d)) > 0) z_send(NULL, &s->remote, &Z.me, d, n);
+        return;
     } else if (strcmp(zone, "fail.test") == 0) {
         st = CTL_ST_FAILED;
         TEXT(CTL_T_DETAIL_CODE, "zone.load.parse");

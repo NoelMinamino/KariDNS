@@ -1282,7 +1282,11 @@ static void cmd_evict(const ctrl_cmd_t *x) {
   const char *ev_reason;
   if (!db_ingest_pick_view(view_arg, ev_view, sizeof(ev_view), ev_why, sizeof(ev_why))) ev_reason = ev_why;      /* (no database block, no such view) */
   else if (!ev_view[0]) ev_reason = "several views take zones from the database: name the view";
-  else ev_reason = dbreg_test_evict_why(ev_view, arg);       /* (NULL: evicted; "no such zone in memory", or what holds the zone: a transfer, a pin, a queued NOTIFY, a reader) */
+  else {
+    /* a version that was replaced a moment ago (the first fill can bring a zone twice: for a query and in the background) holds the entry until the control thread's next tick frees it: that is no reader */
+    zone_retire_process(true);
+    ev_reason = dbreg_test_evict_why(ev_view, arg);       /* (NULL: evicted; "no such zone in memory", or what holds the zone: a transfer, a pin, a queued NOTIFY, a reader) */
+  }
   if (!ev_reason) (void)ctl_send_all(cfd, "OK\n", 3);
   else {
     const int ev_n = snprintf(ev_msg, sizeof(ev_msg), "ERROR %s\n", ev_reason);

@@ -8,6 +8,8 @@
  * does not check them), under several configurations.  Every difference is printed as "question: filled under A, asked under B".
  */
 
+void query_engine_set_key_for_test(uint64_t k0, uint64_t k1);
+
 #define EQ_MAX_RR 256
 typedef struct { char owner[96]; char type[12]; char rdata[1200]; } eq_rr_t;
 typedef struct {
@@ -233,7 +235,7 @@ typedef struct {
     zone_db_snapshot_t snap;
     view_config_t vcfg[2];
     server_config_t cfg;
-    uint64_t gen, pairs, cross_hits, diffs, dname_case;
+    uint64_t pairs, cross_hits, diffs, dname_case;
     const char *what;
 } eq_world_t;
 
@@ -252,10 +254,14 @@ static void eq_ask(eq_world_t *w, const char *name, uint16_t qtype, const eq_con
 }
 static uint64_t eq_hits(eq_world_t *w) { return atomic_load(&zone_x_need(&w->ent)->obs.wirecache_hits); }
 
+/* The zone has a new version: what is in the cache is not found any more.  Its number is of the server's own counter, as at each publication: the cache is not emptied between two worlds, whose zones
+ * have the same names and whose configurations the same number, and a number that another world had finds the answers of that world (a count of its own for each world did that). */
+static void eq_new_version(eq_world_t *w) { atomic_store(&w->arena.ver.generation, zone_data_generation_next()); }
+
 /* fill the empty cache under a, ask under b: ref is b's answer without the cache */
 static void eq_pair(eq_world_t *w, const char *name, uint16_t qtype, const eq_cond_t *a, const eq_cond_t *b, const eq_ans_t *ref) {
     static eq_ans_t t;
-    atomic_store(&w->arena.ver.generation, ++w->gen);
+    eq_new_version(w);
     eq_ask(w, name, qtype, a, true, &t);
     const uint64_t h0 = eq_hits(w);
     eq_ask(w, name, qtype, b, true, &t);
@@ -346,7 +352,6 @@ static void eq_world_make(eq_world_t *w, eq_zone_t *z, int kind, int siglen, int
     build_zone_response_cache(&w->arena.ver, &w->cfg, &w->ent);
     assert(w->arena.rcache_ok);
     atomic_store(&w->ent.rcu.active, &w->arena.ver);
-    w->gen = zone_data_generation_next() + ((uint64_t)1 << 40);
 }
 static void eq_world_free(eq_world_t *w, eq_zone_t *z) {
     for (int v = 0; v < 2; v++) view_clear_dir(&w->view[v]);
@@ -397,6 +402,42 @@ static void test_rcache_equals_uncached(void) {
     printf("  [PASS] cached and uncached answers have the same octets\n");
 }
 
+/* One world after the other on a cache that has room for all of their answers and is not emptied: no question gets the answer of the world before, which had the same names,
+ * another additional section and as many versions */
+static void test_rcache_worlds_apart(void) {
+    static const char *const names[] = { "www.eq.test.", "mixed.eq.test.", "some.eq.test.", "two.eq.test." };
+    static const eq_cond_t cd[] = { { .name = "edns 1232", .edns = true, .size = 1232 }, { .name = "do 1232", .edns = true, .dnssec = true, .size = 1232 } };
+    enum { VERSIONS = 60 };
+    assert(response_cache_init(8u << 20) > 0);
+    static uint64_t seen[2 * EQ_NKIND * (VERSIONS + 1)];
+    int n = 0, additional = 0;
+    for (size_t k = 0; k < 2 * EQ_NKIND; k++) {               /* each kind of zone with additional-from-auth no, then yes */
+        eq_zone_t *z = calloc(1, sizeof(*z));
+        eq_world_t *w = calloc(1, sizeof(*w));
+        assert(z && w);
+        eq_world_make(w, z, eq_kinds[k / 2].kind, eq_kinds[k / 2].siglen, eq_kinds[k / 2].variant, &eq_cfgs[k % 2 ? 0 : 3]);
+        for (int v = 0; v <= VERSIONS; v++) {
+            if (v) eq_new_version(w);                          /* (the first is that of build_zone_response_cache()) */
+            seen[n++] = atomic_load(&w->arena.ver.generation);
+            for (size_t q = 0; q < sizeof(names) / sizeof(names[0]) * 2; q++) {
+                static eq_ans_t a, b;
+                eq_ask(w, names[q / 2], 1, &cd[q % 2], false, &a);
+                for (int r = 0; r < 2; r++) {
+                    eq_ask(w, names[q / 2], 1, &cd[q % 2], true, &b);
+                    if (a.len != b.len || memcmp(a.b, b.b, (size_t)a.len) != 0)
+                        printf("  DIFF %s, additional-from-auth %s, version %d (%llu): %s '%s': %d octets, %d without the cache\n", eq_kinds[k / 2].what, k % 2 ? "yes" : "no", v,
+                               (unsigned long long)seen[n - 1], names[q / 2], cd[q % 2].name, b.len, a.len);
+                    assert(a.len == b.len && memcmp(a.b, b.b, (size_t)a.len) == 0);
+                }
+                additional += k % 2 && a.b[11] > 1;
+            }
+        }
+        eq_world_free(w, z);
+    }
+    for (int i = 1; i < n; i++) assert(seen[i] > seen[i - 1]);   /* no version has the number of an earlier one */
+    assert(additional > 0);
+}
+
 static size_t eq_rnd(uint64_t *s, size_t n) { *s ^= *s << 13; *s ^= *s >> 7; *s ^= *s << 17; return (size_t)((*s >> 20) % n); }
 /* The same by chance: a cache of a few sets that is never emptied, any question under any condition and size, now and then a new version of the zone */
 static void test_rcache_equals_uncached_random(void) {
@@ -408,6 +449,7 @@ static void test_rcache_equals_uncached_random(void) {
     if (getenv("KARI_SEED")) seed = strtoull(getenv("KARI_SEED"), NULL, 0);
     else arc4random_buf(&seed, sizeof(seed));
     seed |= 1;
+    query_engine_set_key_for_test(seed, ~seed);          /* (which entries push each other out: the same in each run with the seed) */
     printf("[TEST] Shared response cache: the same by chance (KARI_SEED=%llu)...\n", (unsigned long long)seed);
     assert(response_cache_init(20 * 2304 + 63) > 0);
     uint64_t asked = 0, hits = 0, diffs = 0;
@@ -428,7 +470,7 @@ static void test_rcache_equals_uncached_random(void) {
                 if (r < 50) snprintf(name, sizeof(name), "r%u.%s", r, n);
                 else snprintf(name, sizeof(name), "%s", n);
                 const uint16_t type = eq_rnd(&seed, 30) == 0 ? (uint16_t)(1000 + eq_rnd(&seed, 40)) : types[eq_rnd(&seed, sizeof(types) / sizeof(types[0]))];
-                if (eq_rnd(&seed, 2000) == 0) atomic_store(&w->arena.ver.generation, ++w->gen);
+                if (eq_rnd(&seed, 2000) == 0) eq_new_version(w);
                 eq_ask(w, name, type, &cond, false, &a);
                 eq_ask(w, name, type, &cond, true, &b);
                 asked++;

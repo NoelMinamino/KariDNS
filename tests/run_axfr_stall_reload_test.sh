@@ -276,8 +276,9 @@ sanitizer_clean s
 # ---------------------------------------------------------------------------------------------------------------- D
 echo "== D. 140 stalled transfers at once (transfers-out 0: no limit): the control channel still answers"
 PD=$(kari_port 5 $((PA + 5)))
+# (tcp-initial-timeout: a connection whose request comes later than that, 10 s by default, is closed without a word.  On a host whose loopback queue is flooded a request can be lost several times)
 cat > "$T/d.conf" <<EOF
-options { port $PD; bind-address { 127.0.0.1; }; pid-file "none"; $USER_OPT transfers-out 0; };
+options { port $PD; bind-address { 127.0.0.1; }; pid-file "none"; $USER_OPT transfers-out 0; tcp-initial-timeout 1200; };
 control-channel { socket "$T/d.sock"; algorithm hmac-sha256; secret "$SECRET"; };
 zone "example.test" { type primary; file "$T/example.test.zone"; allow-transfer { 127.0.0.1; }; notify no; };
 EOF

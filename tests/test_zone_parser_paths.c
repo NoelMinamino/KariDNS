@@ -3238,7 +3238,7 @@ static void r3z1_expected_ttls(const zone_arena_t *a, uint32_t *out) {
     for (size_t i = 0; i < a->count; i++) {
         const dns_record_t *ri = &a->records[i];
         if (!ri->name || ri->type_code != 46) continue;
-        uint16_t covered = ri->is_cached ? ri->cache.rrsig.type_covered : (ri->rdata_count >= 1 && ri->rdata[0] ? (uint16_t)get_type_code(ri->rdata[0]) : 0);
+        uint16_t covered = ri->generic_data ? (uint16_t)((ri->generic_data[0] << 8) | ri->generic_data[1]) : ri->is_cached ? ri->cache.rrsig.type_covered : (ri->rdata_count >= 1 && ri->rdata[0] ? (uint16_t)get_type_code(ri->rdata[0]) : 0);
         if (covered == 0) continue;
         for (size_t j = 0; j < a->count; j++) {
             const dns_record_t *rj = &a->records[j];
@@ -3365,11 +3365,25 @@ static void test_r3z1_linear_checks(void) {
         zt_free(&z);
     }
 
+    /* RFC 4034 section 3: an RRSIG has the TTL of the RRset it covers, also when it is written in the form of RFC 3597 */
+    {
+        zt_t z;
+        zt_load(&z, "$ORIGIN example.\n$TTL 300\n@ SOA ns h 1 2 3 4 5\nw 60 A 192.0.2.1\n"
+                    "w 3600 RRSIG A 13 2 3600 20300101000000 20200101000000 1 example. q80=\nw 3600 TYPE46 \\# 29 0001 0d02 00000e10 70dbd880 5e0be100 0002 076578616d706c6500 abcd\n"
+                    "w 3600 TYPE46 \\# 29 00 01 0d 02 00 00 0e 10 70 db d8 80 5e 0b e1 00 00 03 07 65 78 61 6d 70 6c 65 00 ab cd\nw 7200 TYPE46 \\# 29 0010 0d02 00000e10 70dbd880 5e0be100 0002 076578616d706c6500 abcd\n");
+        ASSERT_PARSED(&z);
+        assert(build_zone_index(&z.arena, true) == 0);
+        int sigs = 0;
+        for (size_t i = 0; i < z.arena.count; i++)
+            if (z.arena.records[i].type_code == 46) assert(z.arena.records[i].ttl_value == (++sigs < 4 ? 60u : 7200u));      /* (the last one covers a TXT that is not there) */
+        assert(sigs == 4);
+        zt_free(&z);
+    }
     /* the TTLs after harmonize_rrset_ttls() are the ones of the brute force, on random small zones: owners in two cases, TTLs, RRSIGs that cover a
      * type that is there, one that is not and RRSIG itself, restricted records (time stamp, countdown, location, tags in two cases) */
     {
         static const char *const OWN[] = { "@", "a", "A", "b.a", "w" };
-        static const char *const TYP[] = { "A 192.0.2.1", "TXT \"x\"", "MX 10 ns", "RRSIG A 13 2 3600 20300101000000 20200101000000 1 example. mdsswUyr3DPW132mOi8V9xESWE8jTo0dxCjjnopKl+GqJxpVXckHAeF+KkxLbxILfDLUT0rAK9iUzy1L53eKGQ==",
+        static const char *const TYP[] = { "A 192.0.2.1", "TXT \"x\"", "MX 10 ns", "TYPE46 \\# 29 0001 0d 02 00000e10 70dbd880 5e0be100 0001 076578616d706c6500 abcd", "RRSIG \\# 29 00 10 0d02 00000e10 70dbd880 5e0be100 0001 07 65 78 616d706c6500 ab cd", "RRSIG A 13 2 3600 20300101000000 20200101000000 1 example. mdsswUyr3DPW132mOi8V9xESWE8jTo0dxCjjnopKl+GqJxpVXckHAeF+KkxLbxILfDLUT0rAK9iUzy1L53eKGQ==",
                                            "RRSIG TXT 13 2 3600 20300101000000 20200101000000 1 example. mdsswUyr3DPW132mOi8V9xESWE8jTo0dxCjjnopKl+GqJxpVXckHAeF+KkxLbxILfDLUT0rAK9iUzy1L53eKGQ==",
                                            "RRSIG RRSIG 13 2 3600 20300101000000 20200101000000 1 example. mdsswUyr3DPW132mOi8V9xESWE8jTo0dxCjjnopKl+GqJxpVXckHAeF+KkxLbxILfDLUT0rAK9iUzy1L53eKGQ==",
                                            "RRSIG MX 13 2 3600 20300101000000 20200101000000 1 example. mdsswUyr3DPW132mOi8V9xESWE8jTo0dxCjjnopKl+GqJxpVXckHAeF+KkxLbxILfDLUT0rAK9iUzy1L53eKGQ==" };

@@ -124,3 +124,14 @@ test('a child that does not read its input is not a problem', async () => {
   const r = await runChild(NODE, ['-e', 'process.exit(5)'], { input: Buffer.alloc(8 << 20, 120) });
   assert.equal(r.code, 5);
 });
+
+test('fd4: what the child writes to its descriptor 4 comes back, at most 64 KiB of it; also beside fd3 and when nothing is written', async () => {
+  const js = (s) => ['-e', `const fs = require('node:fs'); ${s}`];
+  assert.equal((await runChild(NODE, js('fs.writeSync(4, "one\\ntwo\\n"); console.log("out")'), { fd4: true })).fd4, 'one\ntwo\n');
+  const both = await runChild(NODE, js('fs.writeSync(4, fs.readFileSync(3)); console.log("out")'), { fd3: 'héllo\n', fd4: true });
+  assert.deepEqual([both.fd4, both.stdout], ['héllo\n', 'out\n']);
+  const big = await runChild(NODE, js('for (let i = 0; i < 20; i++) fs.writeSync(4, "x".repeat(10000)); console.log("done")'), { fd4: true });
+  assert.deepEqual([big.fd4.length, big.stdout, big.code], [65536, 'done\n', 0]);
+  assert.equal((await runChild(NODE, js(''), { fd4: true })).fd4, '');
+  assert.equal((await runChild(NODE, js(''))).fd4, undefined);
+});
