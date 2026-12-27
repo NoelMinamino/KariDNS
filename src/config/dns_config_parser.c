@@ -660,6 +660,14 @@ zone_config_t *view_find_in_view(const view_config_t *v, const char *domain) {
   return NULL;
 }
 
+const replicate_t *cfg_find_replicate(const server_config_t *cfg, const char *view, const char *feed) {
+  const view_config_t *v = cfg ? cfg->views : NULL;
+  while (v && strcasecmp(v->name, view) != 0) v = v->next;
+  const replicate_t *r = v ? v->replicates : NULL;
+  while (r && strcasecmp(r->name, feed) != 0) r = r->next;
+  return r;
+}
+
 uint8_t config_in_view_mode(const server_config_t *cfg, const view_config_t *refv, const zone_inview_t *iv) {
   if (iv && iv->settings) return iv->settings;
   if (refv && refv->in_view_settings) return refv->in_view_settings;

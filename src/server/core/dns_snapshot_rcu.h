@@ -78,6 +78,29 @@ void zone_arena_clear_data_pools(zone_arena_t *arena);
 
 void free_zone_db_snapshot(zone_db_snapshot_t *snap);
 
+/* ---- 0.8 B3: the zones of the feeds of other servers (ZONE_SRC_REPLICA; dns_repl_sub.c, the only caller) ---- */
+/* The entry of such a zone, without data and in no snapshot yet; free_zone_db_entry() as long as that is so.  NULL: no memory */
+zone_db_entry_t *replica_entry_new(const server_config_t *cfg, const char *view, const char *name, const char *feed);
+/* Another feed has the zone from now on */
+void replica_entry_feed(zone_db_entry_t *e, const char *feed);
+/* Who has a name in a view, when it is not free */
+typedef enum { REPLICA_NAME_FREE = 0, REPLICA_NAME_CONFIG, REPLICA_NAME_DB, REPLICA_NAME_MEMBER, REPLICA_NAME_REPLICA } replica_holder_t;
+typedef struct {
+  const char *view;
+  const char *const *look;                 /* the replicas that can go.  Each goes when goes() says so, which is asked with the registry lock held, directly before the change */
+  size_t nlook;
+  bool *left;                              /* of nlook: it is not there any more */
+  bool (*goes)(void *ud, const char *name, bool local);      /* local: the configuration has the name in this view, or the database has it and can answer */
+  void *ud;
+  zone_db_entry_t *const *add;             /* new entries.  One whose name is free is the snapshot's afterwards; the others stay the caller's */
+  size_t nadd;
+  uint8_t *held;                           /* of nadd: replica_holder_t; REPLICA_NAME_FREE: it is there now */
+} replica_change_t;
+/* All of it in one snapshot, or nothing.  0: done; 1: not now, the snapshot is not that of the configuration in force; -1: no memory */
+int snapshot_apply_replicas(const replica_change_t *c);
+/* Has the configuration the name of this replica, or the database, so that the replica has to go (`local` of goes())? */
+bool replica_is_local(const char *view, const char *name);
+
 #ifdef KARIDNS_UNIT_TEST
 void abort_rebuild_snapshot(zone_db_snapshot_t *new_snap, const char *reason);
 #endif

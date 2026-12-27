@@ -1363,6 +1363,7 @@ void zone_cfg_index_free(zone_cfg_index_t *ix);
 zone_config_t *view_find_zone_config(const view_config_t *v, const char *domain);
 /* The zone { in-view } stub of that name in the view (NULL = none; the stubs are not found by view_find_zone_config()) */
 zone_config_t *view_find_in_view(const view_config_t *v, const char *domain);
+const replicate_t *cfg_find_replicate(const server_config_t *cfg, const char *view, const char *feed);      /* NULL: this view has none for the feed */
 /* in-view-settings in force for a stub of the view refv: the stub's, else the view's, else options', else IVS_OWNER */
 uint8_t config_in_view_mode(const server_config_t *cfg, const view_config_t *refv, const zone_inview_t *iv);
 /* minimal-responses for the clients of a view: the view's statement, else options' (v may be NULL) */

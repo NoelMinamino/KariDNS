@@ -553,6 +553,7 @@ typedef enum {
   ZONE_SRC_CONFIG = 0, /* karidns.conf の zone {} */
   ZONE_SRC_CATALOG,    /* カタログゾーンのメンバー */
   ZONE_SRC_DB,         /* データベースから取り込んだゾーン */
+  ZONE_SRC_REPLICA,    /* 0.8 B3: a zone of a feed of another server (replicate) */
 } zone_source_t;
 
 /* 0.7 store S5 (design 4.2): the entry is a hot core and an extension.  The core is what the query path and the registry read for every zone (the name, the kind and the flag octets, the
@@ -576,6 +577,7 @@ struct zone_x_s {
   catalog_master_t *catalog_master;             /* B-3: malloc, catalog members only (primary and TSIG key of the catalog zone) */
   char *catalog_member_unique_id;               /* S5: malloc.  NULL when the zone is not a catalog member (zone_entry_catalog_uid() reads it as "") */
   char *owning_catalog_domain;                  /* S5: malloc, the same */
+  _Atomic(const char *) replica_feed;           /* 0.8 B3, ZONE_SRC_REPLICA: the feed that has the zone (zone_view_name() keeps the text) */
   int catalog_member_count;
   int group_count;
   /* B8t-2: the settings the primary sent with the zone (Extended AXFR v3).  rxcfg is the zone configuration in force: a copy of the zone's own block (karidns.conf zone {}, or dbcfg) in which the
@@ -1002,6 +1004,7 @@ struct zdir {
   _Atomic size_t live;         /* elements in the index (the shared ones included) */
   _Atomic size_t n_static;     /* of them the zones of zone { } blocks: a reload whose zone { } blocks all map to these reuses the directory (snapshot_views_reusable()) */
   _Atomic size_t n_shared;     /* of them the zones shared from another view (view_owns_elem() tells) */
+  bool replicas;               /* 0.8 B3: there are zones of ZONE_SRC_REPLICA in it, or were */
 };
 
 /* what a retired snapshot keeps alive until it and every older snapshot are drained */
@@ -1386,6 +1389,11 @@ static inline const zone_config_t *zone_entry_config(server_config_t *cfg, const
   z = find_zone_config_in_view(cfg, zone_vname(entry), entry->domain);
   if (tok) zone_zcfg_remember((zone_db_entry_t *)entry, tok, z);
   return z;
+}
+/* 0.8 B3: the statement `replicate` of the feed that has this zone of ZONE_SRC_REPLICA; NULL: it is gone.  Valid as long as cfg */
+static inline const replicate_t *zone_entry_replicate(const server_config_t *cfg, const zone_db_entry_t *e) {
+  const char *const feed = atomic_load_explicit(&zone_xr(e)->replica_feed, memory_order_acquire);
+  return feed ? cfg_find_replicate(cfg, zone_vname(e), feed) : NULL;
 }
 /* The settings that say who may transfer the zone.  A member of a catalog zone has no zone { }: the allow-transfer of its view, else that of options, holds for it as for a secondary zone that has none of its
  * own (BIND 9.20 configures a member as such a zone).  *member is then its configuration, and valid as long as the entry.  A database zone without settings has NULL: those lists are not for it */

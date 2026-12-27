@@ -294,7 +294,7 @@ static void note_unstorable(const zone_db_entry_t *e, const char *why) {
  * read).  false: not a zone this module stores (no name the store can hold; a database secondary whose domains.id is not known yet). */
 static bool entry_info(zone_db_entry_t *e, const server_config_t *cfg, zone_db_snapshot_t *snap, xinfo_t *xi) {
   memset(xi, 0, sizeof(*xi));
-  if (!e || !e->is_secondary) return false;
+  if (!e || !e->is_secondary || e->source == ZONE_SRC_REPLICA) return false;
   const char *view = zone_vname(e);
   if (view_nokey(view)) return false;                  /* (2.2: the view's tag is another view's: not persisted; the WARNING is the config check's) */
   if (e->source == ZONE_SRC_DB) {
