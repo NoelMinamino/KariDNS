@@ -113,8 +113,8 @@ async function browser(svc, { idb = fakeIdb(), jar = {}, languages = ['en'], hoo
   return ui;
 }
 
-const answer = (s, command) => (s.id === 'ns2' ? { ok: true, data: { status: {}, store: {}, alerts: ['the disk is full', { level: 'x' }], rows: [{ zone: 'example.test', serial: 9 }, { zone: 'v.test', view: 'in', serial: 1 }] } }
-  : s.id === 'odd' ? (command === 'reload' ? { ok: false, code: 'lost' } : { ok: false, code: 'busy' }) : { ok: true, message: 'done', data: { rows: [{ zone: 'example.test', serial: 10 }] } });
+const answer = (s, command) => (s.id === 'ns2' ? { ok: true, data: { status: { zones: 2, version: '0.8.0', boot_time: 1798313233, db_state: 'ready' }, store: { store_views_count: 1, store_view_0_known: 1, store_view_0_stored: 3 }, stats: { alerts_active: 2, alerts_zones: 1 }, hello: { rights: 'read,reload' }, problems: ['no answer that can be read to <b>'], rows: [{ zone: 'example.test', serial: 9 }, { zone: 'v.test', view: 'in', serial: 1 }] } }
+  : s.id === 'odd' ? (command === 'reload' ? { ok: false, code: 'lost' } : { ok: false, code: 'busy' }) : { ok: true, message: 'done', data: { status: { zones: 1 }, rows: [{ zone: 'example.test', serial: 10 }] } });
 const fillEntry = (ui, id) => {
   for (const [k, v] of Object.entries({ id, name: `Name ${id}`, endpoint: `192.0.2.1:${PORT[id] ?? 1}`, code: CODE })) ui.input(k).value = v;
   ui.form('Add a server').submit();
@@ -156,16 +156,16 @@ test('the page: sign in, make a list, see the drift, act, remove, export, import
     assert.ok(!/The request was not valid/.test(ui.text()), 'the next thing the person does takes it away');
     assert.match(ui.text(), /example\.test: different serials ns1 10; ns2 9/);
     assert.match(ui.text(), /v\.test \(in\): missing on a server ns2 1; ns1 -/);
-    assert.match(ui.text(), /the disk is full/);
-    assert.match(ui.text(), /2 zones, 2 alerts/);
+    assert.match(ui.text(), /KariDNS 0\.8\.0; running since [^;]*2 zones in the configuration; 4 from the database in the zone store; database: ready2 alerts, on 1 zonesThis host may: read, reloadno answer that can be read to <b>/);
     // an action: nobody chosen, then one server
     ui.form('Action on the selected servers').submit();
     await ui.has(/Select at least one server/);
     ui.input('pick-ns1').checked = true;
     ui.input('zone').value = 'example.test';
+    ui.input('view').value = 'my view';
     ui.form('Action on the selected servers').submit();
     await ui.has(/Name ns1: OK - done/);
-    assert.deepEqual(svc.calls.filter((c) => c[1] !== 'status'), [['ns1', 'reload', { zone: 'example.test', view: undefined }]]);
+    assert.deepEqual(svc.calls.filter((c) => c[1] !== 'status'), [['ns1', 'reload', { zone: 'example.test', view: 'my view' }]]);
     // remove asks first
     findAll(ui.root, (e) => e.tagName === 'BUTTON' && e.textContent === 'Remove')[1].click();
     findAll(ui.root, (e) => e.tagName === 'BUTTON' && e.textContent === 'Yes')[1].click();
@@ -424,13 +424,12 @@ test('what the servers did not say is never "in sync"; a cut row says how many m
     const ui = await browser(svc, { hook: (url) => (doc && url.endsWith('/fleet/stream') ? problem(503, 'busy') : doc && url.endsWith('/fleet/status') ? doc() : undefined) });
     await ui.signIn();
     await ui.has(/no list/);
-    const row = { id: 'ns1', name: 'n', ok: true, code: 'ok', alerts: [], zones: null };
+    const row = { id: 'ns1', name: 'n', ok: true, code: 'ok', state: { zones: null, stored: null }, problems: [], zones: null };
     const base = { compared_servers: 2, not_compared: 0, complete: true, zones: 4, in_sync: 4, differing: 0, drift: [] };
     const show = (agreement, more = {}) => () => reply(200, { servers: [{ ...row, ...more }], agreement: { ...base, ...agreement } });
     doc = show({ not_compared: 1 });
     fillEntry(ui, 'ns1');
     await ui.has(/no difference in the 4 zones seen. That is not everything: 1 servers were not compared/);
-    assert.match(ui.text(), /gave no list of zones that can be read/);
     const next = async (d, re) => { doc = d; await ui.asked(); await ui.clock.advance(15000); await ui.has(re); };
     await next(show({ complete: false }), /That is not everything: 0 servers/);
     await next(() => problem(503, 'fleet-unavailable'), /karidns-ctrl is not installed/);
@@ -446,7 +445,7 @@ test('a server is enrolled: what root has to do, the fingerprint of this host, a
   let approved = false;
   let boom = null;
   const got = [];
-  const svc = await service((s) => (approved ? { ok: true, data: { rows: [] }, ...(s.approved ? {} : { profile: profileOf(s.id) }) } : { ok: false, code: 'no-answer' }), undefined, async (o) => { got.push(o); if (boom) throw boom; return { ...profileOf(o.id), approved }; });
+  const svc = await service((s) => (approved ? { ok: true, data: { status: { zones: 0 }, rows: [] }, ...(s.approved ? {} : { profile: profileOf(s.id) }) } : { ok: false, code: 'no-answer' }), undefined, async (o) => { got.push(o); if (boom) throw boom; return { ...profileOf(o.id), approved }; });
   try {
     const ui = await browser(svc);
     await ui.signIn();
@@ -506,7 +505,7 @@ test('a server gets a new key while two tabs are open and a code is typed: both 
     const now = profileOf(s.id, turn);
     const known = s.pk === now.pk;
     const profile = known ? undefined : s.next ? (confirmed.add(s.next.locator), now) : { ...profileOf(s.id, turn - 1), next: { pk: now.pk, locator: now.locator } };
-    return { ok: true, message: 'done', data: { rows: [] }, ...(profile ? { profile } : {}) };
+    return { ok: true, message: 'done', data: { status: { zones: 0 }, rows: [] }, ...(profile ? { profile } : {}) };
   };
   const svc = await service(answer2);
   try {
@@ -561,6 +560,36 @@ test('a server gets a new key while two tabs are open and a code is typed: both 
     await one.has(/Name ns1: OK - done/);
     sealer.seal = seal;
     await until(() => inList().pk === pkOf('ns1', 4), 'the key after the repair');
+  } finally {
+    await svc.close();
+  }
+});
+
+test('what became of an action, in words: applied but not whole, still running, another key, a zone in several views', async () => {
+  let said;
+  let go = () => {};
+  const svc = await service((s, command) => (command === 'status' ? { ok: false, code: 'other-key' } : new Promise((resolve) => { go = () => resolve(said); })));
+  try {
+    const ui = await browser(svc);
+    await ui.signIn();
+    await ui.has(/no list/);
+    fillEntry(ui, 'ns1');
+    await ui.has(/This host has another key than the one the server knows/);
+    ui.input('pick-ns1').checked = true;
+    for (const [r, text] of [[{ code: 'failed', detail: 'zone.load.failed', message: '1 zone' }, /Applied, but not everything was taken - 1 zone/], [{ code: 'failed', detail: 'conf.x', message: 'no' }, /Failed - no/], [{ code: 'in-progress' }, /Still running on the server/], [{ code: 'ambiguous-view' }, /in several views: name one/]]) {
+      said = { ok: false, ...r };
+      ui.form('Action on the selected servers').submit();
+      await ui.has(/Running\. A server takes about one connection a second/);
+      await until(() => svc.calls.some((c) => c[1] === 'reload'), 'the action');
+      go();
+      await ui.has(text);
+      assert.doesNotMatch(ui.text(), /Running\./);
+      svc.calls.length = 0;
+    }
+    ui.input('zone').value = 'a b';                                    // (a mistake: nothing runs)
+    ui.form('Action on the selected servers').submit();
+    await ui.has(/The request was not valid/);
+    assert.doesNotMatch(ui.text(), /Running\./);
   } finally {
     await svc.close();
   }

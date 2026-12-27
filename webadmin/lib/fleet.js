@@ -26,6 +26,7 @@ const MAX_COMPARED = 100000;                      // zones of all servers togeth
 const MAX_DRIFT = 200;                            // disagreements an answer lists ...
 const MAX_ROW = 10;                               // ... and servers in one of them
 const QUICK_MS = 1000;                            // a server that answers within this time is asked before the others
+const XFR_VIEW = '_karidns-xfr';                  // the copies of the secondary zones in the zone store: they are zones of the configuration and counted there
 const FORGET_MS = 3600000;                        // how long it is remembered when a server was asked
 
 // ---------------------------------------------------------------------------------------------------------------------------------- the list
@@ -146,10 +147,22 @@ const SCALAR = new Set(['string', 'number', 'boolean']);
 const text = (v, max = 256) => clip(v, max);
 const isObject = (o) => o !== null && typeof o === 'object' && !Array.isArray(o);
 
-// The answers come from the servers: a server that was broken into must not be able to do more than lie about itself.  Flat objects of short scalars, bounded lists.
-function flat(o, max = 200) {
-  if (!isObject(o)) return {};
-  return Object.fromEntries(Object.entries(o).filter(([, v]) => SCALAR.has(typeof v)).slice(0, max).map(([k, v]) => [text(k, 64), typeof v === 'string' ? text(v) : v]));
+// The answers come from the servers: a server that was broken into must not be able to do more than lie about itself.  Short scalars and bounded lists.  Only what the page shows
+// is taken: `status` and `store` have hundreds of counters (up to 2^64-1, which JSON.parse() rounds above 2^53).
+const word = (v) => (SCALAR.has(typeof v) ? text(String(v)) : null);
+const count = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : null);
+const moment = (v) => (count(v) && v < 1e11 ? v : null);              // (seconds since 1970; one that no calendar has is none)
+
+// zones in the zone store, without the copies of the secondaries; null: no store, or not told
+function storedZones(store) {
+  if (!count(store.store_views_count)) return null;
+  let n = 0;
+  for (let i = 0; i < Math.min(store.store_views_count, 1000); i++) {
+    const [known, stored] = ['known', 'stored'].map((k) => count(store[`store_view_${i}_${k}`]));
+    if (known === null || stored === null) return null;
+    if (store[`store_view_${i}_name`] !== XFR_VIEW) n += known + stored;
+  }
+  return n;
 }
 
 // rows -> { zones: Map, all: every row was understood and kept }
@@ -165,14 +178,20 @@ function zonesOf(rows) {
   return { zones, all };
 }
 
-// The data of a status answer { status, store, alerts, rows, whole (false: there are more zones than rows) } -> what is kept of it.  zones is null when the server gave no list of zones that can be read: it
+// The data of a status answer { hello, status, store, stats, problems, rows, whole (false: there are more zones than rows) } -> what is kept of it.  state: what the page shows; a
+// member is null when the server did not say it.  zones is null when the server gave no list of zones that can be read: it
 // is then compared with nobody, which is another thing than a server without zones.  complete: the list is whole, so what is not in it is not on the server.
 export function statusData(data) {
   const d = data ?? {};
+  const [hello, status, store, stats] = [d.hello, d.status, d.store, d.stats].map((o) => (isObject(o) ? o : {}));
   const list = Array.isArray(d.rows) ? zonesOf(d.rows) : null;
   const zones = list && (list.zones.size || !d.rows.length) ? list.zones : null;
   return {
-    status: flat(d.status), store: flat(d.store), alerts: (Array.isArray(d.alerts) ? d.alerts : []).slice(0, 50).map((a) => (typeof a === 'string' ? { text: text(a) } : flat(a, 8))),
+    state: {
+      version: word(status.version), started: moment(status.boot_time), configured: moment(status.last_configured_time), zones: count(status.zones), database: word(status.db_state), store: word(store.store_state),
+      stored: storedZones(store), alerts: count(stats.alerts_active), alert_zones: count(stats.alerts_zones), rights: typeof hello.rights === 'string' ? text(hello.rights).split(',').filter(Boolean) : null,
+    },
+    problems: (Array.isArray(d.problems) ? d.problems : []).slice(0, 50).map(word).filter(Boolean),
     zones, complete: zones !== null && list.all && d.whole !== false,
   };
 }
@@ -261,6 +280,10 @@ export class Fleet {
     this.asked = new Map();                        // keyOf(server) -> { at: when it was asked last (performance.now()), quick: it answered in less than QUICK_MS }, the oldest first
     this.keyJobs = new Pool({ limit: 1, queue: 8 });  // keygen and enroll one after the other: they make the key of this host when there is none
     this.startMs = 40000;                          // an action starts within this time or never, and a round of questions ends: the page waits 60 seconds for an answer
+    // An action may take long (a zone of a database: db-reload-timeout, 30 seconds).  It has the rest of wholeMs, between timeoutMs and actionMs; with GRACE_MS the answer is there
+    // after 55 seconds
+    this.actionMs = 35000;
+    this.wholeMs = 50000;
   }
 
   seal(servers) {
@@ -326,13 +349,13 @@ export class Fleet {
   // One command to one server -> { ok, code, message?, data?, profile? }; throws the 503 of a host that cannot call.  profile: the one of the server has changed (null: the new one
   // cannot be read).
   // The signal ends a question at any time.  It only keeps an action from starting: one that was sent is not taken back by looking away, so its outcome is waited for.
-  async callServer(server, command, args = {}, { signal, onStart } = {}) {
+  async callServer(server, command, args = {}, { signal, onStart, timeoutMs } = {}) {
     const urgent = command !== 'status';
     const unsent = urgent ? NOT_STARTED : ABORTED;
     const go = () => {
       if (signal?.aborted) return unsent;                               // (between the place and its use)
       onStart?.();
-      return this.#send(server, command, args, urgent ? undefined : signal);
+      return this.#send(server, command, args, urgent ? undefined : signal, timeoutMs?.() ?? this.timeoutMs);
     };
     try {
       return await this.slots.run(go, { urgent, signal });
@@ -343,12 +366,14 @@ export class Fleet {
   }
 
   // (the place in the pool is taken until the adapter is done: it ends its program when the time is over or the signal is aborted, and waits for the end of it)
-  async #send(server, command, args, signal) {
+  async #send(server, command, args, signal, timeoutMs) {
     try {
-      const r = await this.adapter.call(server, command, args, { signal, timeoutMs: this.timeoutMs });
+      let r = await this.adapter.call(server, command, args, { signal, timeoutMs });
+      // (karidns-ctrl refuses a profile that belongs to another key, and has no code of its own for that)
+      if (r?.refused && await this.fingerprint().catch(() => server.key_fpr) !== server.key_fpr) r = { ok: false, code: 'other-key' };
       const ok = r?.ok === true;
       const code = STATUSES.has(r?.code) && (ok || r.code !== 'ok') ? r.code : ok ? 'ok' : 'error';
-      return { ok, code, ...(r?.message ? { message: text(r.message) } : {}), ...(r?.data ? { data: r.data } : {}), ...(r?.profile === undefined ? {} : { profile: r.profile }) };
+      return { ok, code, ...(r?.message ? { message: text(r.message) } : {}), ...(r?.detail ? { detail: text(r.detail, 64) } : {}), ...(r?.data ? { data: r.data } : {}), ...(r?.profile === undefined ? {} : { profile: r.profile }), ...(r?.request ? { request: r.request } : {}) };
     } catch (e) {
       if (e instanceof ApiError) throw e;
       return { ok: false, code: 'error', message: 'the call failed' };          // (the text of an unknown error may name the endpoint: it goes nowhere)
@@ -415,12 +440,12 @@ export class Fleet {
       const { known: d, profile, ...r } = answers[i];
       if (!d) return [s.id, r];
       if (d.zones) compared.push({ id: s.id, zones: d.zones, complete: d.complete });
-      return [s.id, { ...r, status: d.status, store: d.store, alerts: d.alerts, zones: d.zones?.size ?? null, zones_complete: d.complete }];
+      return [s.id, { ...r, state: d.state, problems: d.problems, zones: d.zones?.size ?? null, zones_complete: d.complete }];
     }));
     const list = servers.map((s) => ({ id: s.id, name: s.name, ...byId.get(s.id) }));
     const ok = answers.filter((r) => r.ok).length;
     return {
-      servers: list, summary: { total: list.length, ok, failed: list.length - ok, alerts: list.reduce((n, s) => n + (s.alerts?.length ?? 0), 0) },
+      servers: list, summary: { total: list.length, ok, failed: list.length - ok, alerts: list.reduce((n, s) => n + (s.state?.alerts ?? 0), 0) },
       agreement: { ...driftOf(compared), not_compared: list.length - compared.length },
       ...this.#changed(asked.map((s, i) => [s, answers[i]])),
     };
@@ -432,11 +457,13 @@ export class Fleet {
     const byId = new Map(servers.map((s) => [s.id, s]));
     const chosen = ids.map((id, i) => byId.get(id) ?? (() => { throw badRequest(`there is no server ${id} in the list`, `/servers/${i}`); })());
     const before = AbortSignal.any([AbortSignal.timeout(this.startMs), ...(signal ? [signal] : [])]);
+    const end = performance.now() + this.wholeMs;
+    const left = () => end - performance.now();
     let refusal = null;
     const said = [];
     const results = await bounded(chosen, this.concurrency, async (s) => {
       try {
-        const { data, profile, ...r } = await this.callServer(s, action, args, { signal: before });
+        const { data, profile, request, ...r } = await this.#act(s, action, args, { signal: before, left });
         said.push([s, { profile }]);
         return { id: s.id, name: s.name, ...r };
       } catch (e) {
@@ -452,6 +479,16 @@ export class Fleet {
     return { results, ...this.#changed(said) };
   }
 
+  // An action, and what became of it when its answer was lost (a reload that takes the right away from this host ends the session; a zone that takes longer than this host waits):
+  // the server remembers that for 10 minutes.  The action itself is never sent again.
+  async #act(server, action, args, { signal, left }) {
+    const r = await this.callServer(server, action, args, { signal, timeoutMs: () => Math.min(this.actionMs, Math.max(this.timeoutMs, left())) });
+    if (!UNKNOWN.has(r.code) || !r.request || left() < GRACE_MS) return r;
+    const q = await this.callServer(server, 'result', r.request, { timeoutMs: () => Math.min(this.timeoutMs, Math.max(1000, left())) });
+    // (what the server does not know any more, or did not say, stays unknown)
+    return NO_NEWS.has(q.code) ? r : { ...q, ...(q.profile === undefined && r.profile !== undefined ? { profile: r.profile } : {}) };
+  }
+
   // the end of the service: the live streams end, so that the server can close
   close() {
     for (const c of this.streams) c.abort();
@@ -465,14 +502,17 @@ const notOurs = () => new ApiError(400, 'seal-invalid', 'this text was not seale
 // pinned key) is a secret of the list: the program reads it from descriptor 3, and it is never in argv, in the environment or in a file.
 const REQUESTS = {
   // (all: the program follows the pages of 128 zones itself, in the one session)
-  status: () => [{ op: 'status' }, { op: 'store' }, { op: 'dbstatus' }, { op: 'obspage', all: true, limit: MAX_ZONES }],
+  status: () => [{ op: 'status' }, { op: 'hello' }, { op: 'store' }, { op: 'stats' }, { op: 'obspage', all: true, limit: MAX_ZONES }],
+  result: ({ id, instance }) => [{ op: 'result', query_request_id: id, ...(instance ? { if_instance: instance } : {}) }],
   reload: ({ zone, view }) => [zone ? { op: 'reload-zone', zone, view } : { op: 'reload' }],
   reconfig: () => [{ op: 'reconfig' }],
   retransfer: ({ zone, view }) => [{ op: 'retransfer', zone, view }],
 };
-// what the line of an answer may say (no-answer and lost are karidns-ctrl's own words, the others the server's)
+// what the line of an answer may say (no-answer and lost are karidns-ctrl's own words, other-key is this file's, the others are the server's)
 const STATUSES = new Set(['ok', 'denied', 'unknown-op', 'bad-request', 'not-found', 'ambiguous-view', 'precondition', 'failed', 'too-large', 'busy', 'timeout', 'instance-changed', 'backend-down',
-  'postponed', 'in-progress', 'no-answer', 'lost']);
+  'postponed', 'in-progress', 'no-answer', 'lost', 'other-key']);
+const UNKNOWN = new Set(['timeout', 'lost']);      // the server may have done it
+const NO_NEWS = new Set([...UNKNOWN, 'not-found', 'instance-changed', 'no-answer', 'busy', 'backend-down', 'unknown-op', 'error']);
 export const badCode = () => new ApiError(400, 'enroll-bad-code', 'this is not a code of `karictl remote enroll`: 64 characters in 8 groups, and the last ones find typing errors');
 const NOT_THERE = 'karidns-ctrl is not installed on this host or cannot be run (the setting karidns-ctrl)';
 const GRACE_MS = 5000;                             // the program lives this much longer than its own --timeout at most, so that it can say what happened
@@ -561,21 +601,23 @@ export function ctrlAdapter({ run, file, stateDir }) {
   };
 }
 
-// the lines and the status of a run -> { ok, code, message?, data? }
+// the lines and the status of a run -> { ok, code, message?, detail?, data?, request?, refused? }.  detail: the stable code of an error (docs/errors.md); request: what `result` needs;
+// refused: karidns-ctrl did not take the profile
+const REQUEST_ID = /^[0-9a-f]{32}$/;
 function saidBy(r, command, requests) {
   // (status 2 without a line: a mistake of ours or of this host, found before anything was sent.  With one it came later, and what is said and not said counts as always.
   // 9: no session, so nothing was sent either)
-  if (r.code === 2 && !r.stdout.trim()) return { ok: false, code: 'error', message: 'karidns-ctrl refused the call (status 2): nothing was sent' };
+  if (r.code === 2 && !r.stdout.trim()) return { ok: false, code: 'error', refused: true, message: 'karidns-ctrl refused the call (status 2): nothing was sent' };
   const got = answersOf(r.stdout);
   // a line that is not there or cannot be read: nobody knows what the server did
   const none = r.code === 9 ? { status: 'no-answer' } : { status: 'lost', text: 'karidns-ctrl gave no answer that can be read: what the server did is not known' };
   const [first, ...others] = requests.map((_, i) => got.get(String(i + 1))?.find((o) => o.more !== true) ?? none);
-  const said = { code: first.status, message: first.text };
-  if (command !== 'status') return { ok: first.status === 'ok' || first.status === 'postponed', ...said };
+  const said = { code: first.status, message: first.text, ...(typeof first.code === 'string' ? { detail: first.code } : {}) };
+  if (command !== 'status') return { ok: first.status === 'ok' || first.status === 'postponed', ...said, ...(REQUEST_ID.test(first.request_id) ? { request: { id: first.request_id, instance: first.instance } } : {}) };
   if (first.status !== 'ok') return { ok: false, ...said };
-  const [status, store, db] = [first, ...others].map((o) => (o.status === 'ok' && isObject(o.data) ? o.data : null));
+  const [status, hello, store, stats] = [first, ...others].map((o) => (o.status === 'ok' && isObject(o.data) ? o.data : null));
   const { rows, whole, status: end } = pagesOf(got.get(String(requests.length)) ?? [], none);
-  const alerts = Object.entries({ status, store, obspage: rows }).filter(([, d]) => !d).map(([op]) => `no answer that can be read to ${op}`);
-  if (rows && end !== 'ok') alerts.push(`the list of zones ended early (${end})`);
-  return { ok: true, data: { status: { ...status, ...(db ? { db: db.state } : {}) }, store, alerts, rows, whole } };
+  const problems = Object.entries({ status, hello, store, stats, obspage: rows }).filter(([, d]) => !d).map(([op]) => `no answer that can be read to ${op}`);
+  if (rows && end !== 'ok') problems.push(`the list of zones ended early (${end})`);
+  return { ok: true, data: { status, hello, store, stats, problems, rows, whole } };
 }

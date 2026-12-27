@@ -6,7 +6,7 @@ import { createApi } from './api.js';
 import { createI18n } from './i18n.js';
 import { createFleet, createStore } from './fleet.js';
 import { busy, checkbox, confirmButton, field, message, problemNodes, select } from './widgets.js';
-import { render } from './format.js';
+import { formatTime, plain, render } from './format.js';
 import en from '../i18n/en.js';
 import ja from '../i18n/ja.js';
 
@@ -14,8 +14,11 @@ const ACTIONS = ['reload', 'reconfig', 'retransfer'];
 const ENROLL = 'karictl remote enroll --name webadmin --allow read,reload,reload-zone,reconfig,retransfer';
 const RESULT = {
   ok: 'fleet.r-ok', postponed: 'fleet.r-postponed', timeout: 'fleet.r-unknown', lost: 'fleet.r-unknown', 'no-answer': 'fleet.r-no-answer', 'not-started': 'fleet.r-not-started', aborted: 'fleet.r-aborted',
-  'unknown-op': 'fleet.r-unsupported', denied: 'fleet.r-denied',
+  'unknown-op': 'fleet.r-unsupported', denied: 'fleet.r-denied', busy: 'fleet.r-busy', failed: 'fleet.r-failed', 'not-found': 'fleet.r-not-found', 'ambiguous-view': 'fleet.r-ambiguous-view',
+  'backend-down': 'fleet.r-backend-down', 'in-progress': 'fleet.r-in-progress', 'other-key': 'fleet.r-other-key',
 };
+// `failed` with one of these: the new configuration is in use, only what the text counts was not taken (docs/karidns-ctrl.md)
+const APPLIED = new Set(['zone.load.failed', 'tls.cert.refused']);
 const UNKNOWN = new Set(['timeout', 'lost']);      // the action may have been done: it is never sent again by itself
 const DRIFT = { serial: 'fleet.d-serial', content: 'fleet.d-content', missing: 'fleet.d-missing' };
 
@@ -131,7 +134,7 @@ export function createFleetPage(env) {
       const state = h('td', null, t('common.loading'));
       const address = h('td');
       const remove = asking(t('fleet.remove'), t('fleet.remove-ask'), async () => servers(await fleet.change({ remove: [s.id] })));
-      return [s.id, { pick, state, address, node: h('tr', null, h('th', { scope: 'row' }, pick.node), address, state, h('td', null, remove)) }];
+      return [s.id, { pick, state, address, node: h('tr', null, h('th', { scope: 'row' }, pick.node), address, state, h('td', { class: 'actions-cell' }, remove)) }];
     }));
     const known = (servers) => {
       for (const s of servers) {
@@ -146,7 +149,19 @@ export function createFleetPage(env) {
     const results = h('div', { role: 'status' });
     const action = select({ label: t('fleet.action'), name: 'action', value: 'reload', options: ACTIONS.map((r) => ({ value: r, label: r })) });
     const zone = field({ label: t('fleet.zone'), name: 'zone', maxlength: 255, spellcheck: false, autocapitalize: 'none', hint: t('fleet.zone-hint') });
-    const codeText = (r) => (RESULT[r.code] ? t(RESULT[r.code]) : render(r.code));
+    const view = field({ label: t('fleet.view'), name: 'view', maxlength: 63, spellcheck: false, autocapitalize: 'none', hint: t('fleet.view-hint') });
+    const codeText = (r) => (APPLIED.has(r.detail) ? t('fleet.r-applied') : RESULT[r.code] ? t(RESULT[r.code]) : render(r.code));
+    // what a server says about itself; a part that it did not say is left out
+    const stateNodes = ({ state: s, problems }) => {
+      const line = (...parts) => { const p = parts.filter(Boolean); return p.length ? h('p', { class: 'hint' }, p.join('; ')) : null; };
+      return [
+        line(s.version && `KariDNS ${plain(s.version)}`, s.started && t('fleet.started', { time: formatTime(new Date(s.started * 1000).toISOString(), i18n.lang) })),
+        line(s.zones !== null && t('fleet.zones', { n: s.zones }), s.stored !== null && t('fleet.stored', { n: s.stored }), s.database && s.database !== 'none' && t('fleet.database', { state: plain(s.database) })),
+        s.alerts ? h('p', { class: 'error' }, t('fleet.alerts', { n: s.alerts, zones: s.alert_zones ?? 0 })) : null,
+        s.rights && line(t('fleet.may', { rights: s.rights.map(plain).join(', ') })),
+        problems.map((p) => h('p', { class: 'error' }, render(p))),
+      ];
+    };
 
     page(
       list === null ? h('p', { class: 'notice' }, t('fleet.empty')) : h('table', null, h('caption', { class: 'sr-only' }, t('fleet.title')),
@@ -155,12 +170,15 @@ export function createFleetPage(env) {
       all.length ? form(t('fleet.action'), t('fleet.run'), async () => {
         const ids = [...rows].filter(([, r]) => r.pick.input.checked).map(([id]) => id);
         if (!ids.length) { error.set(t('fleet.pick')); return; }
-        const r = await fleet.exec(ids, action.input.value, zone.input.value.trim());
+        fill(results, h('p', { class: 'hint' }, t('fleet.running')));
+        const r = await fleet.exec(ids, action.input.value, zone.input.value.trim(), view.input.value.trim()).catch((e) => { fill(results); throw e; });
         fill(results, h('ul', null, r.results.map((x) => h('li', null, render(x.name), ': ', codeText(x), x.message ? [' - ', render(x.message)] : null))),
           r.results.some((x) => UNKNOWN.has(x.code)) ? h('p', { class: 'msg error' }, t('fleet.unknown-hint')) : null);
         if (r.unsaved) watchError.set(t('fleet.unsaved'));
-        if (r.changed) known((await fleet.keepChanged(r.changed).catch(() => null)) ?? []);          // (the live view brings them again)
-      }, action.node, zone.node, results) : null,
+        if (r.changed) {
+          try { known((await fleet.keepChanged(r.changed)) ?? []); } catch { /* the live view brings them again */ }
+        }
+      }, action.node, zone.node, view.node, results) : null,
       addForm(),
       importForm(),
       h('div', { class: 'actions' },
@@ -173,7 +191,7 @@ export function createFleetPage(env) {
         watchError.set(r.unsaved ? t('fleet.unsaved') : null);
         for (const s of r.servers) {
           const row = rows.get(s.id);
-          if (row) fill(row.state, s.code === 'no-answer' && !row.approved ? t('fleet.r-waiting') : codeText(s), s.ok ? h('p', { class: 'hint' }, s.zones === null ? t('fleet.zones-unknown') : t('fleet.counts', { zones: s.zones, alerts: s.alerts.length })) : null, s.alerts?.map((a) => h('p', { class: 'error' }, render(a.text ?? JSON.stringify(a)))));
+          if (row) fill(row.state, s.code === 'no-answer' && !row.approved ? t('fleet.r-waiting') : codeText(s), s.ok ? stateNodes(s) : null);
         }
         const a = r.agreement;
         fill(agreement, h('p', { class: a.differing ? 'msg error' : 'msg' }, agreementText(a)),
@@ -207,7 +225,7 @@ export function createFleetPage(env) {
       code: field({ label: t('fleet.code'), kind: 'textarea', name: 'code', rows: 3, required: true, hint: t('fleet.code-hint'), autocomplete: 'off', spellcheck: false, autocapitalize: 'none' }),
     };
     const mine = h('p', { class: 'hint' });
-    const node = h('details', null, h('summary', null, t('fleet.add')), h('p', null, t('fleet.add-run')), h('pre', null, h('code', null, ENROLL)), mine, h('p', { class: 'notice' }, t('fleet.add-first')),
+    const node = h('details', null, h('summary', null, t('fleet.add')), h('p', null, t('fleet.add-run')), h('code', { class: 'pre' }, ENROLL), mine, h('p', { class: 'notice' }, t('fleet.add-first')),
       form(t('fleet.add'), t('fleet.add-submit'), async () => {
         const entry = Object.fromEntries(Object.entries(f).map(([k, x]) => [k, x.input.value.trim()]));
         f.code.input.value = '';                                       // (good for one use: it does not stay on the screen)
@@ -223,11 +241,11 @@ export function createFleetPage(env) {
         }
         if (who !== me) return;                                        // (signed out meanwhile)
         servers(list);
-        note.setNodes(t(made.approved ? 'fleet.added-approved' : 'fleet.added', { name: entry.name }), ' ', t('fleet.host-key'), ' ', h('code', null, render(made.fingerprint)), ' ', t('fleet.added-export'));
+        note.setNodes(t(made.approved ? 'fleet.added-approved' : 'fleet.added', { name: entry.name }), ' ', t('fleet.host-key'), ' ', h('code', { class: 'pre' }, render(made.fingerprint)), ' ', t('fleet.added-export'));
       }, Object.values(f).map((x) => x.node)), h('p', { class: 'hint' }, t('fleet.add-second')));
     node.addEventListener('toggle', async () => {
       if (!node.open || mine.textContent) return;
-      try { fill(mine, t('fleet.host-key'), ' ', h('code', null, render(await fleet.key()))); } catch (e) { fill(mine, ...problemNodes(i18n, e)); }
+      try { fill(mine, t('fleet.host-key'), ' ', h('code', { class: 'pre' }, render(await fleet.key()))); } catch (e) { fill(mine, ...problemNodes(i18n, e)); }
     });
     return node;
   }

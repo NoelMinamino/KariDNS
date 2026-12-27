@@ -145,7 +145,7 @@ export function createFleet({ api, store, timers, interval = 15 }) {
     key: async () => (await api.get('/fleet/key')).fingerprint,
     keepChanged,
 
-    exec: (servers, action, zone) => api.post('/fleet/exec', { sealed, servers, action, ...(zone ? { zone } : {}) }),
+    exec: (servers, action, zone, view) => api.post('/fleet/exec', { sealed, servers, action, ...(zone ? { zone } : {}), ...(view ? { view } : {}) }),
 
     // The state of the servers until the returned function is called.  on: { status(doc), list(servers), problem(ApiProblem), end() }: list: profiles have changed and were saved;
     // end: the session is over.

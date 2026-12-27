@@ -122,7 +122,7 @@ export async function exec(ctx) {
   const { fleet } = ctx.app;
   const b = body(ctx, {
     sealed: NEEDED, servers: { type: 'array', required: true, min: 1, max: MAX_SERVERS, items: SERVER_ID }, action: { type: 'string', required: true, values: ACTIONS },
-    zone: { type: 'string', min: 1, max: 255 }, view: { type: 'string', min: 1, max: 64, re: /^[A-Za-z0-9_-]+$/ },
+    zone: { type: 'string', min: 1, max: 255 }, view: { type: 'string', min: 1, max: 63 },
   });
   if (new Set(b.servers).size !== b.servers.length) throw badRequest('a server is named twice', '/servers');
   if (b.action === 'retransfer' && !b.zone) throw badRequest('retransfer needs a zone', '/zone');
