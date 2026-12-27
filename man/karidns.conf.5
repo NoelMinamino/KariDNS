@@ -2196,10 +2196,14 @@ they keep the one that they have. A zone whose file is missing or broken stays
 in the list, marked as unavailable; only a zone that is not in the configuration
 any more leaves it. With a database the list is whole when the zones of the
 view's source have been read once; a database that is away afterwards changes
-nothing, and the zones of one transaction arrive together. The log has a line
-when a feed has its first whole list (\fB[CTRL] feed 'customers' has its first
-complete set\fR), and a warning when there was none for a minute, with the
-reason (\fBctrl.feed.incomplete\fR, error codes).
+nothing, and the zones of one transaction arrive together. If the loader or the
+server ends in the middle of the changes of a database, there is no whole list
+before the database has been read again, also after a restart. The same holds
+after every restart while a view has the root zone from a database, which the
+zone store cannot keep. The log has a line when a feed has its first whole list
+(\fB[CTRL] feed 'customers' has its first complete set\fR), and a warning when
+there was none for a minute, with the reason (\fBctrl.feed.incomplete\fR, error
+codes).
 .IP \(bu 2
 \fBSpace:\fR \fBkaridns\-ctrl\fR packs the zones that are asked for in the
 directory \fBspool\fR in \fBstate\-dir\fR: 1 GiB at most, and it leaves a tenth

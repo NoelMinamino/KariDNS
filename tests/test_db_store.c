@@ -4811,6 +4811,17 @@ extern _Atomic int64_t g_ing_fetch_timeout_ms;                                 /
 extern _Atomic int64_t g_ing_zone_stall_ms;                                    /* ... 120 s */
 extern _Atomic int64_t db_store_test_tick_ms;                                  /* dns_db_store.c: when the ticker last looked for the end of an unlogged fill */
 extern _Atomic int64_t db_store_test_bulk_short_max_ms __attribute__((weak));   /* dns_db_store.c: the time after which an unlogged first fill does not wait for a pass that ends complete (NULL address: a build without it) */
+/* 0.8 B3: is it on the disk that the list of the view is not whole after a restart?  Is that so now? */
+static bool list_marked(store_t *st) {
+    bool valid = false;
+    uint64_t is = 0;
+    const int vid = store_view_id(st, "default");
+    return vid >= 0 && store_get_cursor(st, (uint16_t)(STORE_MAX_VIEWS + vid), &valid, &is, NULL, NULL) == 0 && valid && is == 1;
+}
+static bool list_half_said(void) {
+    const char *const why = db_store_list_state("default");
+    return why && strstr(why, "not all changes");
+}
 static int run_proto(int phase, const char *dir) {
     printf("[the store protocol: phase %d]\n", phase);
     char sdir[600];
@@ -4829,6 +4840,7 @@ static int run_proto(int phase, const char *dir) {
     CHECK(db_store_start(&cfg) && db_store_enabled());
     store_t *st = db_store_handle();
     CHECK(st != NULL);
+    CHECK(phase == 0 ? !list_marked(st) : phase == 1 || (list_marked(st) && list_half_said()));      /* (0.8 B3: phase 1 was killed between two messages of changes) */
     CHECK(db_store_directory_wait() == (phase <= 1));                                 /* (0.7 fix 8: a store with no list of the zones waits for the first pass; one that has the cursor of an earlier run does not) */
     int a[2], f[2], cs[2];
     CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, a) == 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, f) == 0 && socketpair(AF_UNIX, SOCK_SEQPACKET, 0, cs) == 0);
@@ -5639,6 +5651,7 @@ static int run_proto(int phase, const char *dir) {
             p_changes(a[0], &e, 30, 220, true, c, 2);
             p_batch_end(a[0], &e, 30, 2, 0);
             CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS) && m.u.batch_result.n_applied == 1 && m.u.batch_result.n_rejected == 1);
+            CHECK(db_store_list_state("default") == NULL && list_marked(st));      /* (0.8 B3: the list is whole now, and will not be after a restart, before the loader has named the root zone again) */
             (void)serve_want(&fetchc, f[0], &e, 1, 700, -1, -1);
             {
                 store_zone_t z;
@@ -5674,7 +5687,7 @@ static int run_proto(int phase, const char *dir) {
                 db_recon_status(&rs);
                 CHECK(rs.nonstore == 0);
             }
-            CHECK(cursor_is(st, 223));                                   /* (no such zone: the cursor goes on) */
+            CHECK(cursor_is(st, 223) && !list_marked(st));               /* (no such zone: the cursor goes on) */
         }
 
         /* -- I. work that is interrupted: three zones change and the loader does not answer; the process ends as if it were killed */
@@ -5696,7 +5709,17 @@ static int run_proto(int phase, const char *dir) {
             store_zone_t z;
             CHECK(zrec(st, "m0500.test", &z) && z.state == STORE_STATE_STORED && (z.flags & STORE_F_STALE) && z.serial == 1 && z.stamp_gen == 5);     /* (the old image serves, the new stamp is the wanted one) */
         }
-        CHECK(cursor_is(st, 230));
+        CHECK(cursor_is(st, 230) && db_store_list_state("default") == NULL && !list_marked(st));
+        /* 0.8 B3: the first of two messages of changes, and the loader does not send the other one: the batch ends, and a one-zone batch after it, and the list is still half of what the database has */
+        memset(c, 0, sizeof(c));
+        c[0] = (pc_t){ .sid = p_sid(700), .op = KDB_CH_UPSERT, .has_name = true, .stamped = true, .gen = 1, .time = 10 };  pn_name(c[0].name, sizeof(c[0].name), 700);
+        for (int j = 0; j < 2; j++) {
+            p_batch_begin(a[0], &e, 13 + (uint64_t)j, j ? KDB_BATCH_ZONE : KDB_BATCH_AUTO, 0);
+            p_changes(a[0], &e, 13 + (uint64_t)j, 230, j == 1, c, 1);
+            p_batch_end(a[0], &e, 13 + (uint64_t)j, 1, 0);
+            CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS));
+            CHECK(list_half_said() && list_marked(st));
+        }
         db_store_batch_end();
         printf("%d checks, %d failed\n", g_checks, g_failed);
         fflush(stdout);
@@ -5731,7 +5754,7 @@ static int run_proto(int phase, const char *dir) {
         CHECK(serve_want(&fetchc, f[0], &e, 1, 700, -1, -1) == 1 && g_pasked[600] == 1 && count_asked(0, PN) == 1);
         store_zone_t z;
         CHECK(zrec(st, "m0600.test", &z) && z.serial == 9 && z.stamp_gen == 9);
-        CHECK(cursor_is(st, 240));
+        CHECK(cursor_is(st, 240) && !list_marked(st) && db_store_list_state("default") == NULL);
     }
     {
         /* the report of one zone asks the server whether it is in memory (store.zone.attached), and the scan of the wanted bodies is put back for a zone whose body could not be fetched */
@@ -16359,6 +16382,7 @@ static void ts_feed(const char *want, const char *why) {
     while ((r = db_store_feed_next("default", &cur, &z)) == 1) {
         const char l = z.there == 1 && (z.key & 1) ? 'D' : z.there == 0 ? z.key == DBREG_FEED_NEVER ? 'r' : z.key == 0 ? 'n' : '?' : '?';
         if (strncmp(z.name, "so", 2) == 0 && z.name[2] >= '0' && z.name[2] < '6') got[z.name[2] - '0'] = l;
+        if (strcmp(z.name, ".") == 0) got[3] = l;
         CHECK(db_store_feed_one("default", z.name, &o) && o.there == z.there && o.key == z.key && o.loc == z.loc && strcmp(o.name, z.name) == 0);
     }
     const char *const is = db_store_list_state("default");
@@ -16404,16 +16428,16 @@ static void run_two_sources(void) {
         ts_body(2, false);
         TS_WANT(ts_pass(TS_N, TS_END), W("------", "-C--CC"), "the same source again");
         CHECK(!db_recon_mixed("default"));
-        ts_feed("DnD---", NULL);                                         /* (a secondary and a catalog are not zones of a feed) */
+        ts_feed("DnDn--", NULL);                                         /* (a secondary and a catalog are not zones of a feed; the root zone has no record, and is one) */
         ts_feed_body();
 
         /* b: a body and a refusal before its list, a pass that is cut off, one that is not complete, an entry of a change, a body after the list */
         ts_source(&cb);
         CHECK(db_recon_mixed("default"));
-        ts_feed("DnD---", "another source");
+        ts_feed("DnDn--", "another source");
         ts_body(0, false);
         ts_body(2, true);
-        ts_feed("DnD---", "another source");                             /* (the old version of so2 serves) */
+        ts_feed("DnDn--", "another source");                             /* (the old version of so2 serves) */
         TS_WANT(ts_pass(2, TS_CUT), "CC", "b, cut off after two zones");
         CHECK(kc_rec(zn[0], &z) && z.state == STORE_STATE_STORED && (z.flags & STORE_F_STALE));      /* (the old image serves) */
         uint32_t zid;
@@ -16456,7 +16480,7 @@ static void run_two_sources(void) {
         TS_WANT(ts_pass(TS_N + TS_F, TS_END), "CCCCCC", "a after a pass that was held");
         CHECK(!g_tso.held && g_tsr[TS_N] == DBR_CHANGED && kc_rec(g_tse[TS_N].name, &z) && !(z.flags & STORE_F_REJECTED_NEW));
         ts_body(1, true);
-        ts_feed("DrD---", NULL);
+        ts_feed("DrDn--", NULL);
         #undef W
     }
     free(cb.database.database_file);

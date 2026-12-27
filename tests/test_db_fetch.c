@@ -928,6 +928,59 @@ static void test_views_change(int ctrl, kdb_enc_t *e) {
     #undef ASK
 }
 
+/* 0.8 B3: the loader ends in the middle of a batch.  What is there is half of what the database has, and only a batch that has looked at all of the view again ends that */
+static void loader_new(int ctrl, kdb_enc_t *e, int a[2], int f[2], ch_t *mc) {
+    kdb_msg_t m;
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, a) == 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, f) == 0);
+    hand_over(ctrl, a[1], f[1]);
+    ch_init(mc, a[0], KDB_FROM_BACKEND);
+    send_hello(a[0], e);
+    CHECK(wait_cfg(mc, &m) && m.u.config.n_views == 3);
+}
+static void batch_over_bad(int fd, kdb_enc_t *e, ch_t *mc, uint64_t id, uint8_t views) {      /* the end of one that could not read these views */
+    kdb_msg_t m;
+    kdb_enc_begin(e, KDB_T_BATCH_END);
+    kdb_enc_u64(e, 1, id); kdb_enc_u32(e, 2, 0); kdb_enc_u32(e, 3, 0); kdb_enc_u32(e, 4, 0); kdb_enc_u8(e, 5, KDB_BEF_VIEW_ERR); kdb_enc_bytes(e, 6, &views, 1);
+    kdb_enc_end(e);
+    ch_send(fd, e);
+    while (ch_next(mc, &m, 5000) && m.type != KDB_T_BATCH_RESULT) {}
+    CHECK(m.type == KDB_T_BATCH_RESULT);
+}
+static void test_batch_cut(int ctrl, kdb_enc_t *e) {
+    printf("[the loader ends in the middle of a batch]\n");
+    static ch_t mc;
+    int a[2], f[2];
+    views_cfg("", VINT VEXT);
+    loader_new(ctrl, e, a, f, &mc);
+    batch(a[0], e, 1, KDB_BATCH_STARTUP, 0);
+    batch_over(a[0], e, &mc, 1, 0, 0);
+    CHECK(list_says("int", NULL) && list_says("ext", NULL));
+    /* one that ends between two batches takes nothing away */
+    close(a[0]);
+    close(f[0]);
+    loader_new(ctrl, e, a, f, &mc);
+    CHECK(list_says("int", NULL) && list_says("ext", NULL));
+    batch(a[0], e, 1, KDB_BATCH_AUTO, 0);
+    send_zone(a[0], e, 1, "cut.test.", 5, 0, 81);
+    CHECK(list_comes_to("int", READING));
+    close(a[0]);
+    close(f[0]);
+    CHECK(list_comes_to("int", NOT_ALL) && list_says("ext", NOT_ALL));
+    /* the next one: a batch of one zone, one that could not read the view, one that could */
+    loader_new(ctrl, e, a, f, &mc);
+    batch(a[0], e, 1, KDB_BATCH_ZONE, 0);
+    batch_over(a[0], e, &mc, 1, 0, 0);
+    CHECK(list_says("int", NOT_ALL) && list_says("ext", NOT_ALL));
+    batch(a[0], e, 2, KDB_BATCH_STARTUP, 0);
+    batch_over_bad(a[0], e, &mc, 2, 0x02);
+    CHECK(list_says("int", NOT_ALL) && list_says("ext", NULL));
+    batch(a[0], e, 3, KDB_BATCH_DIFF, 0);
+    batch_over(a[0], e, &mc, 3, 0, 0);
+    CHECK(list_says("int", NULL) && list_says("ext", NULL));
+    close(a[0]);
+    close(f[0]);
+}
+
 int main(void) {
     test_outq_room();
     test_kq_rebuild();
@@ -3590,6 +3643,7 @@ int main(void) {
         #undef ST
     }
 
+    test_batch_cut(c[0], &e);
     test_views_change(c[0], &e);
     usleep(300000);
     gc_snapshot_wait_idle();                          /* (the cleanup threads of the retired snapshots are joined, as the manager does before it forks) */

@@ -881,8 +881,8 @@ static bool view_was_bad(const kdb_batch_end_t *b, uint32_t i) {
 
 /* ---- 0.8 B3: is the list of the zones of a view whole? (db_ingest_list_state(); the thread of the feeds asks) ----
  * With the store: the store knows (db_store_list_state()).  Without it the registry has the zones, and every one of a source is there once a batch that looked at the whole of it has ended
- * without an error.  From then on the later batches keep it so, also over a time in which the database cannot be read, until the view gets another source.
- * A batch that the stream left half done stays open here until another one has ended: a transaction over several zones is seen whole or not at all. */
+ * without an error.  From then on the later batches keep it so, also over a time in which the database cannot be read, until the view gets another source, or a batch ends in the middle.
+ * A transaction over several zones is seen whole or not at all. */
 typedef struct {
   char view[KARIDNS_VIEW_NAME_MAX];
   uint64_t id, since;                                      /* the source that the loader was told, and the first CONFIG that said it */
@@ -924,6 +924,14 @@ static void list_batch_begin(ing_t *g) {
   pthread_mutex_lock(&g_list.mu);
   g_list.open = true;
   g->b_losses = g_list.losses;
+  pthread_mutex_unlock(&g_list.mu);
+}
+/* The stream has ended in the middle of a batch: what was done of it can be half of a transaction, so no view is whole before a batch has looked at all of it again.  (With the store: on_changes()) */
+static void list_batch_cut(void) {
+  pthread_mutex_lock(&g_list.mu);
+  for (uint32_t i = 0; i < g_list.n; i++) g_list.v[i].whole = false;
+  g_list.open = false;
+  g_list.batches++;
   pthread_mutex_unlock(&g_list.mu);
 }
 /* dbreg_reject_ex() for every zone of a batch that does not come in: when the registry does not know the zone afterwards, the list lacks it until a later batch has looked at all zones again.  (A
@@ -2884,11 +2892,13 @@ static void cleanup_stream_state(ing_t *g) {
   g->need_cleanup = false;
   job_free(g->cur);
   g->cur = NULL;
+  const bool cut = g->in_batch;
   g->in_batch = false;
   batch_table_end(g);
   clear_profiles(g);
   drain_all(g);
   apply_delta(g);
+  if (cut) list_batch_cut();
   retire_if_due(g, true);
 }
 
@@ -4427,10 +4437,12 @@ static void on_changes(ing_t *g, const kdb_msg_t *m) {
   burst_yield_t by = BURST_YIELD_INIT;
   bool wanted = false, unst = false;
   uint32_t n = 0;
+  const bool drain = g->batch_kind != KDB_BATCH_ZONE;      /* (what the operator has read again is one zone: nothing ends it) */
   kdb_changes_entries(m, &it);
   for (;;) {
     kdb_changes_entry_t *e = &ents[nq];
     if (!kdb_changes_entries_next(&it, e)) break;
+    if (n == 0 && drain) db_store_list_half(vname, true);
     if (e->op == KDB_CH_DELETE) {
       changes_flush(g, c, vname, ents, re, is_req, nq, &wanted, &unst);          /* (the upserts before it are recorded first: the order of the entries is the order of the effects) */
       nq = 0;
@@ -4478,7 +4490,10 @@ static void on_changes(ing_t *g, const kdb_msg_t *m) {
     static _Atomic int64_t said;
     if (g->ch_failed) {
       if (db_store_entry_line(&said)) syslog(LOG_ERR, "[DB] (store.write) view '%s': an entry of the changes could not be recorded; the cursor is not kept, the changes are read again (by the next start, or now and then while the disk has no room)", vname);
-    } else db_recon_cursor_put(vname, c->cursor, c->ident_len ? c->ident : NULL, c->ident_len);
+    } else {
+      db_recon_cursor_put(vname, c->cursor, c->ident_len ? c->ident : NULL, c->ident_len);
+      if (drain) db_store_list_half(vname, false);
+    }
     g->ch_failed = false;
   }
   if (wanted) bulk_kick(g);
@@ -7868,7 +7883,7 @@ zone_db_entry_t *db_ingest_xfr_await(zdir_elem_t *el, const char *view) {
 
 /* 0.7 store S3: the same for a zone of the store that is not in memory (it has no element): the thread has a store thread's job done on its own thread (the attach of a stored zone), or
  * asks the ingest thread for the zone (a zone the store knows without an image), until the zone is in memory or the time is up.  The entry is held as db_ingest_xfr_await() holds it. */
-zone_db_entry_t *db_ingest_xfr_await_zone(const char *zone, const char *view) {
+static zone_db_entry_t *await_zone(const char *zone, const char *view, uint8_t prio) {
   const int64_t end = dns_mono_ms() + (int64_t)atomic_load_explicit(&g_xfr_timeout_ms, memory_order_relaxed);
   int64_t next_ask = 0;
   bool waited = false;
@@ -7893,7 +7908,7 @@ zone_db_entry_t *db_ingest_xfr_await_zone(const char *zone, const char *view) {
         db_store_attach_zone(view, zone);                /* (the zone is attached on this thread; a failure falls back to a fetch, which the next round waits for) */
         next_ask = now + XFR_REREQUEST_MS;
       } else {
-        next_ask = now + (park_fetch_request_any(view, zone, KDB_FETCH_PRIO_QUERY, KDB_FETCH_FULL) ? XFR_REREQUEST_MS : XFR_REREQUEST_MS / 5);
+        next_ask = now + (park_fetch_request_any(view, zone, prio, KDB_FETCH_FULL) ? XFR_REREQUEST_MS : XFR_REREQUEST_MS / 5);
       }
       continue;                                          /* (look again at once: an attach that worked has made the entry) */
     }
@@ -7903,6 +7918,8 @@ zone_db_entry_t *db_ingest_xfr_await_zone(const char *zone, const char *view) {
   dbreg_xfr_note(DBREG_XFR_FAILED);
   return NULL;
 }
+zone_db_entry_t *db_ingest_xfr_await_zone(const char *zone, const char *view) { return await_zone(zone, view, KDB_FETCH_PRIO_QUERY); }
+zone_db_entry_t *db_ingest_feed_await_zone(const char *zone, const char *view) { return await_zone(zone, view, KDB_FETCH_PRIO_BACKGROUND); }
 
 bool db_ingest_enabled(void) {
   return atomic_load_explicit(&g_ing_kq, memory_order_acquire) >= 0;
