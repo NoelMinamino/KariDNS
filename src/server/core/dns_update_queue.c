@@ -129,7 +129,7 @@ static int update_run(update_place_t *p, uint8_t *full, compress_ctx_t *cc, rcu_
   if (p->tls) edns_resp_transport(true, p->pad);
   zone_db_entry_t *zone;
   int len;
-  /* memory-limit can have taken the zone of a database out of memory while the update waited: it is waited for as a query waits (park-timeout is no longer), and the updates of other zones go on meanwhile */
+  /* memory-limit can have taken the zone of a database out of memory while the update waited: it is waited for as a query waits (park-timeout is no longer), and the updates of other zones go on meanwhile when there is a second thread */
   for (const int64_t until = dns_mono_ms() + (late ? 0 : PARK_DEFAULT_TIMEOUT_MS);;) {
     len = process_dns_update_again(p->msg, p->len, res, p->udp ? UDP_DEFAULT_MAX_RES_LEN : UDP_IPC_PAYLOAD_MAX, p->udp ? UDP_IPC_PAYLOAD_MAX : 0, qname, qtype, peer->client_ip, cc, !p->udp,
                                    p->udp ? &rrl_cfg : NULL, acquire_zone_snapshot(), &zone, dns_mono_ms() < until);
