@@ -4737,7 +4737,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   }
 
   /* 0.7: a question for type RRSIG alone is a FORMERR with EDE 30 Invalid Query Type (IANA EDE registry), whatever the name, the class, the
-   * transport, DO or the zone, as BIND (9.20.31 / main, lib/ns/query.c ns_query_start(): "Standalone RRSIG queries are not supported"):
+   * transport, DO or the zone, as BIND (9.20.32 / 9.21.29, lib/ns/query.c ns_query_start(): "Standalone RRSIG queries are not supported"):
    * the signatures come with the RRsets they cover when DO=1 (RFC 4035 3.1.1), and an RRSIG question only collects every signature at a
    * name, which is an ANY by another name (RFC 4035 2.5 and RFC 2181 10.1 still apply with answer-rrsig-queries yes: at a CNAME owner the
    * name's own RRSIG RRset is the answer).  Before the zone, the ACLs, the cookie checks and the response cache, as BIND checks it before

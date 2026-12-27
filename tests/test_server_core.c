@@ -75,7 +75,7 @@ static pid_t quiet_fork(void) {
 void run_frontend_router(pid_t backend_pid, int router_id);
 bool priv_dir_fd_needed(int dir_fd, uid_t euid, const char *what, const char *dir_buf);
 int priv_top_dir_open(const char *dir, uid_t euid, const char *what);
-void backend_sig_handler(int sig);
+void backend_sig_handler(int sig, siginfo_t *si, void *uc);
 void backend_sighup_noop(int sig);
 bool sighup_decide(int drained, bool from_manager, long delivered, bool *last_reload);
 bool daemonize(void);
@@ -6771,7 +6771,7 @@ static void test_server_core_process_lifecycle_and_signals(void) {
     assert(cpid1 >= 0);
     if (cpid1 == 0) {
         atomic_store(&g_privilege_drop_complete, false);
-        backend_sig_handler(SIGTERM);
+        backend_sig_handler(SIGTERM, NULL, NULL);
         _exit(1);
     }
     int status1 = 0;
@@ -6780,17 +6780,33 @@ static void test_server_core_process_lifecycle_and_signals(void) {
 
     // 4b. O-03: after startup the control thread shuts down (dnstap STOP); the handler only
     // records the signal. A second signal (shutdown stuck) exits at once.
+    int told[2];
+    assert(pipe(told) == 0);
     pid_t cpid1b = quiet_fork();
     assert(cpid1b >= 0);
     if (cpid1b == 0) {
         atomic_store(&g_privilege_drop_complete, true);
         atomic_store(&g_control_signals_ready, true);
         g_backend_should_exit = 0;
-        backend_sig_handler(SIGTERM);
+        g_manager_pid = 4711;
+        siginfo_t other, manager;
+        memset(&other, 0, sizeof(other));
+        memset(&manager, 0, sizeof(manager));
+        other.si_pid = 4712;
+        manager.si_pid = 4711;
+        /* pkill and Ctrl-C signal all processes, and the manager sends its own SIGTERM before or after: that one is no second signal */
+        backend_sig_handler(SIGTERM, &manager, NULL);
         if (!g_backend_should_exit) _exit(2);
-        backend_sig_handler(SIGTERM);
+        backend_sig_handler(SIGTERM, &other, NULL);
+        backend_sig_handler(SIGTERM, &manager, NULL);
+        if (write(told[1], "m", 1) != 1) _exit(3);
+        backend_sig_handler(SIGTERM, &other, NULL);
         _exit(1);
     }
+    close(told[1]);
+    char came = 0;
+    assert(read(told[0], &came, 1) == 1 && came == 'm');
+    close(told[0]);
     waitpid(cpid1b, &status1, 0);
     assert(WIFEXITED(status1) && WEXITSTATUS(status1) == 0);
 

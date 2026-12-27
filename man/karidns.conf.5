@@ -571,9 +571,9 @@ only. BIND 9.20 takes a boolean, its default is \fBno\fR, and it answers
 .br
 \fIDescription:\fR KariDNS only (BIND has no such option). \fBno\fR: a question
 for type RRSIG is answered FORMERR with EDE 30 Invalid Query Type, as BIND
-9.20.31 and later do (see "ANY and RRSIG queries"). \fByes\fR: the 0.6
-behaviour, the RRSIG RRset of the name (at a CNAME owner the name's own RRSIGs,
-RFC 4035 \[u00A7]2.5).
+9.20.32 does (see "ANY and RRSIG queries"). \fByes\fR: the 0.6 behaviour, the
+RRSIG RRset of the name (at a CNAME owner the name's own RRSIGs, RFC 4035
+\[u00A7]2.5).
 .TP 8
 \fBminimal\-any\-ttl <seconds>;\fR
 \fIDefault:\fR \fB86400\fR
@@ -2153,8 +2153,12 @@ rights that \fBkarictl remote enroll \-\-allow\fR gave it, and this list.
 .SS ANY and RRSIG queries
 KariDNS follows the changes ISC announced on 2026-11-24 for BIND 9 ("Upcoming
 changes to ANY and RRSIG query processing in BIND 9"; BIND main,
-\fBlib/ns/query.c\fR) for the answers it makes from its own data. Forward and
-program zones are not changed (see the last item).
+\fBlib/ns/query.c\fR) for the answers it makes from its own data. In releases:
+the RRSIG question is refused by BIND 9.20.32 and 9.21.29; ANY over UDP is
+answered with TC=1 by BIND 9.21.29, and ISC has announced that for the stable
+branch (9.20) for January 2027
+(https://www.isc.org/blogs/2026\-any\-rrsig/). Forward and program zones are not
+changed (see the last item).
 .IP \(bu 2
 \fBANY over UDP\fR is answered with an empty response with TC=1 (NOERROR, AA=0,
 AD=0, the question and the OPT record), as RFC 8482 section 4.4 allows, so that
@@ -2176,7 +2180,7 @@ nor read for such a query).
 It comes after \fBallow\-query\fR (REFUSED) and the BADCOOKIE answer of RFC 7873
 section 5.2.3, before any answer.
 .IP \(bu 2
-There is no option to turn it off, as in BIND.
+There is no option to turn it off, as in BIND 9.21.29.
 .RE
 .IP \(bu 2
 \fBANY over TCP, and over UDP with a valid server cookie\fR, is answered as
@@ -2189,8 +2193,9 @@ valid cookie the TC=1 answer comes first, whatever the style.
 .IP \(bu 2
 \fBA question for type RRSIG\fR is answered FORMERR with EDE 30 Invalid Query
 Type ("RRSIG queries are not supported"; IANA Extended DNS Error registry), with
-the question echoed, as BIND 9.20.31 and later do. Signatures come with the
-RRsets they cover when the query has DO=1 (RFC 4035 section 3.1.1).
+the question echoed, as BIND 9.20.32 and 9.21.29 do; older versions answer
+it. Signatures come with the RRsets they cover when the query has DO=1 (RFC 4035
+section 3.1.1).
 .RS 2
 .IP \(bu 2
 It is checked before the zone data, the ACLs, the cookies and the response
@@ -8320,15 +8325,21 @@ limited to printable ASCII, TAB and LF and 65,535 bytes; the Backend keeps at
 most 16 MiB of profile text per batch.
 .PP
 \fBEdits and reload.\fR The digest of a zone covers the data \fBand\fR the
-settings text, the profile name and the profile text, so an edit of metadata or
-of a profile that keeps the serial is applied by \fBkarictl reload <zone>\fR and
-by \fBkarictl reload\fR, and \fBkarictl reload <zone>\fR of an unchanged zone
-says \fBunchanged\fR. The triggers of \fBdb/karidns_ext.*.sql\fR log every
-domain whose \fBX\-KARIDNS\-PROFILE\fR names an inserted, edited, renamed or
-deleted profile, so \fBkarictl reload\fR finds the zones of an edited profile
-through the change log. \fBkarictl reload\fR and \fBkarictl reconfig\fR re-check
-the settings of all database zones against the new configuration (the log says
-how many name a key that is not defined).
+settings text, the profile name and the profile text, and \fBkarictl reload
+<zone>\fR of an unchanged zone says \fBunchanged\fR. With the change log
+(\fBdb/karidns_ext.*.sql\fR), an edit of metadata or of a profile that keeps the
+serial is applied by \fBkarictl reload <zone>\fR and by \fBkarictl
+reload\fR. Without it the loader compares SOA serials: with the zone store, a
+change of the records or metadata of a primary zone that keeps the serial is
+applied only by \fBkarictl reload <zone> force\fR (not by \fBreload\fR,
+\fBreload <zone>\fR, \fBreload \-force\fR, \fBreconfig\fR or a restart); with
+\fBstore none\fR also by \fBkarictl reload <zone>\fR and by a restart. The
+triggers of \fBdb/karidns_ext.*.sql\fR log every domain whose
+\fBX\-KARIDNS\-PROFILE\fR names an inserted, edited, renamed or deleted profile,
+so \fBkarictl reload\fR finds the zones of an edited profile through the change
+log. \fBkarictl reload\fR and \fBkarictl reconfig\fR re-check the settings of
+all database zones against the new configuration (the log says how many name a
+key that is not defined).
 .SS Database zone types
 \fBdomains.type\fR decides what the loader makes of a row (PowerDNS 5.1 names,
 case-insensitive):
@@ -8422,8 +8433,10 @@ reload\fR, \fBkarictl reload <zone>\fR, the change log): the settings of the
 zone are replaced, the zone keeps its data, and a refresh from the new masters
 is started at once (an IXFR from the serial it holds; use \fBkarictl retransfer
 <zone>\fR for a full transfer when the new master has an older serial, which a
-secondary refuses to follow). A deleted row removes the zone with the next
-reload, and a deleted \fBCONSUMER\fR takes the member zones it created with
+secondary refuses to follow). Without the change log use \fBkarictl reload
+<zone>\fR or restart: \fBkarictl reload\fR and \fBkarictl reconfig\fR do not
+always apply such a change. A deleted row removes the zone with the next reload,
+and a deleted \fBCONSUMER\fR takes the member zones it created with
 it. \fBkarictl retransfer <zone>\fR works for \fBSLAVE\fR and \fBCONSUMER\fR
 zones; \fBkarictl reload <zone>\fR re-reads the settings (it does not start a
 transfer), \fBkarictl notify <zone>\fR sends NOTIFY to the zone's

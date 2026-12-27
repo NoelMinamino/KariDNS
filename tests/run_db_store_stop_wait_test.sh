@@ -10,7 +10,8 @@
 #   4. while a server stops (it takes 20 s longer here) another start with the same control socket is refused, with "pid-file none" and for a secondary with a zone store and no database
 #      (the listening socket is closed last; a second server would share the port with the old one and run without its store);
 #   5. the manager is killed (kill -9): another start is refused although nobody locks the PID file any more, and one SIGTERM of the operator to the Backend is the first one: the store gets
-#      its clean checkpoint.
+#      its clean checkpoint;
+#   6. every process of the server gets the SIGTERM (pkill): neither the manager nor the Backend takes the next one for a second one.
 # Root only (the loader runs as nobody, as in the other DB store tests); SKIP otherwise, and without sqlite3 / the test build.
 . "$(dirname "$0")/lib_proc.sh"
 set -u
@@ -171,6 +172,25 @@ bgone && fail "the first SIGTERM ended the Backend at once" || pass "the first S
 waitfor 60 bgone && pass "the Backend ended" || fail "the Backend is still there"
 start p p2.log 0 || exit 1
 [ "$(sf store.recovery.was_clean)" = 1 ] && pass "the store got its clean checkpoint" || fail "the next start: was_clean=$(sf store.recovery.was_clean)"
+kill -TERM "$SRV"
+gone 60 || fail "the server is still there 60 s after SIGTERM (no delay)"
+SRV=""
+
+echo "== 6. every process gets the SIGTERM (pkill, Ctrl-C), and the manager sends its own"
+start a c1.log 4000 || exit 1
+waitfor 120 stored_all || fail "the store holds $(sf store.zones.stored) of $NZ"
+kill -TERM $(pgrep -P "$SRV") "$SRV"
+gone 60 && [ "$ELAPSED" -ge 3 ] && pass "the stop of the store (4 s) was not cut short ($ELAPSED s)" || fail "the server ended after $ELAPSED s"
+grep -q "did not stop; killing it" "$T/c1.log" && fail "the Manager killed a child: $(grep 'did not stop' "$T/c1.log" | head -2)" || pass "the Manager killed no child"
+SRV=""
+start a c2.log 4000 || exit 1
+[ "$(sf store.recovery.was_clean)" = 1 ] && pass "the next start found the store clean" || fail "the next start: was_clean=$(sf store.recovery.was_clean)"
+BP=$(for k in $(pgrep -P "$SRV"); do procstat -t "$k" 2>/dev/null | grep -q kd-control && echo "$k"; done)
+kill -TERM "$BP"; sleep 0.3; kill -TERM "$SRV"
+gone 60 && [ "$ELAPSED" -ge 3 ] && pass "the Backend first, then the manager: not cut short ($ELAPSED s)" || fail "the Backend first, then the manager: ended after $ELAPSED s"
+SRV=""
+start a c3.log 0 || exit 1
+[ "$(sf store.recovery.was_clean)" = 1 ] && pass "the next start found the store clean" || fail "the next start: was_clean=$(sf store.recovery.was_clean)"
 kill -TERM "$SRV"
 gone 60 || fail "the server is still there 60 s after SIGTERM (no delay)"
 SRV=""
