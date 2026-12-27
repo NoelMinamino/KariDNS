@@ -907,6 +907,33 @@ static void database(void) {
     B.broken = 0;
     whole(0, l + 1);
     CHECK(!known(0, "a.test."));
+    /* a zone that is there again 255 walks after the last one that has seen it (that was once the same number) */
+    l = D.whole[0];
+    b_set("a.test.", true, 11);
+    b_batch(NULL);
+    whole(0, l + 1);
+    settled();
+    const int seen_at = B.walks;
+    b_del("a.test.");
+    while (B.walks < seen_at + 254) {
+        const int before = B.walks;
+        b_batch(NULL);
+        for (int i = 0; i < 20000 && B.walks == before; i++) usleep(1000);
+        CHECK(B.walks > before);
+        usleep(3000);                                /* (it has ended: another batch in the middle would make two of it) */
+    }
+    settled();
+    CHECK(B.walks == seen_at + 254 && !known(0, "a.test."));
+    l = D.whole[0];
+    b_set("a.test.", true, 11);
+    b_batch(NULL);
+    whole(0, l + 1);
+    CHECK(right_db(0, "a.test."));
+    l = D.whole[0];
+    b_del("a.test.");
+    b_batch(NULL);
+    whole(0, l + 1);
+    CHECK(!known(0, "a.test."));
     /* a snapshot that was built again (a member of a catalog came or went) */
     while (frame(5 * REPL_NEWS_MS) == 1) { }
     atomic_fetch_add(&g_zone_db_rebuild_gen, 1);

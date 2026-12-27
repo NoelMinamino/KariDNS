@@ -19,6 +19,8 @@
 enum { REPL_OBJ_ROOT = 0x0001, REPL_OBJ_BUCKET = 0x0002, REPL_OBJ_BATCH = 0x0003 };
 #define REPL_TYPES 3
 #define REPL_JOBS 8                              /* batches that are waited for */
+#define REPL_FDS 16                              /* descriptors that no transfer takes: for the files of the feeds, the batch that is made, `peers` and karictl */
+#define REPL_AGAIN (100 * CTL_MSEC)              /* when there is none all the same, a manifest is gone on with after this */
 #define REPL_BATCHES 256                         /* that are there */
 #define REPL_ZONES 500                           /* of a plan */
 #define REPL_BATCH_MAX (16u << 20)               /* octets of the streams of a batch */

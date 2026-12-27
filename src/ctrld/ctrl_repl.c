@@ -3,11 +3,13 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/param.h>
 #include <sys/capsicum.h>
 #include <sys/mount.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -73,8 +75,10 @@ typedef struct {
     bool full;                                   /* its batches find no room in the spool ... */
     uint64_t full_since, full_last;              /* ... for the first and the last time */
     unsigned used, left;                         /* MiB then: in the spool, and left in its file system */
+    bool unfit;                                  /* as ctrl_feed_t.unfit */
     unsigned nlarge;                             /* zones that are too large for a batch */
     uint64_t large_since;                        /* when there was one more */
+    uint64_t unfit_since;                        /* its zones are more than a manifest can hold */
     bool said;
 } trouble_t;
 
@@ -87,6 +91,8 @@ struct ctrl_repl {
     uint8_t *ib;
     size_t ilen;
     bool again;                                  /* this turn has left something to do: an answer to be sent, a batch that can be begun */
+    uint64_t later;                              /* a manifest waits for a descriptor: not before then; 0: none does */
+    int fd_max;                                  /* a transfer gets no descriptor from this one on */
     /* the feeds by number, and the list that is coming */
     ctrl_feed_t feed[CTL_KCR_FEEDS];
     trouble_t trouble[CTL_KCR_FEEDS];
@@ -540,9 +546,15 @@ static void changes(ctrl_repl_t *r, ctl_call_t *k, uint64_t mono, const ctrl_fee
     finish(r, k, mono, CTL_ST_OK, t, front + n);
 }
 
+/* a bucket of the feed cannot be read: CTL_ERR_BUSY is over soon, and with a damaged file nothing is right any more */
+static uint16_t unread(ctrl_repl_t *r, int rc) {
+    if (rc != CTL_ERR_BUSY) broken(r, "a file in the spool is damaged");
+    return CTL_ST_BUSY;
+}
+
 /* The entries of a plan: at least one, 500 at most, each name once and in the order of KRM1.  Those that go into the batch are copied to out (as long as the plan).  The others are left
- * out: what is not in the manifest any more, and what has no room, which is asked for again */
-static bool plan_read(ctrl_feed_t *f, const uint8_t *p, size_t len, uint8_t *out, size_t *olen) {
+ * out: what is not in the manifest any more, and what has no room, which is asked for again.  A status: only with CTL_ST_OK what is left out is known to be so */
+static uint16_t plan_read(ctrl_repl_t *r, ctrl_feed_t *f, const uint8_t *p, size_t len, uint8_t *out, size_t *olen) {
     const uint8_t *last = NULL;
     size_t last_len = 0, name_len = 0, n = 0;
     uint64_t octets = 0;
@@ -550,19 +562,21 @@ static bool plan_read(ctrl_feed_t *f, const uint8_t *p, size_t len, uint8_t *out
     for (size_t at = 0, l; at < len; at += l) {
         krm_entry_t e;
         l = entry_len(p + at, len - at, &name_len);
-        if (l == 0 || ++n > REPL_ZONES) return false;
+        if (l == 0 || ++n > REPL_ZONES) return CTL_ST_BAD_REQUEST;
         const int c = last ? memcmp(last, p + at, last_len < name_len ? last_len : name_len) : -1;
-        if (c > 0 || (c == 0 && last_len >= name_len)) return false;
+        if (c > 0 || (c == 0 && last_len >= name_len)) return CTL_ST_BAD_REQUEST;
         last = p + at;
         last_len = name_len;
-        if (!feed_find(f, p + at, name_len, &e) || e.state != KRM_PRESENT) continue;
+        const int is = feed_find(f, p + at, name_len, &e);
+        if (is < 0) return unread(r, is);
+        if (!is || e.state != KRM_PRESENT) continue;
         const bool alone = e.size > REPL_ALONE;
         if (octets && (alone || octets + e.size > REPL_BATCH_MAX)) continue;
         memcpy(out + *olen, p + at, l);
         *olen += l;
         octets = alone ? REPL_BATCH_MAX : octets + e.size;
     }
-    return n > 0;
+    return n > 0 ? CTL_ST_OK : CTL_ST_BAD_REQUEST;
 }
 
 /* one of a peer at a time, until its batch is there or was given up */
@@ -580,7 +594,7 @@ static bool batch_fits(const batch_t *b, ctrl_feed_t *f) {
         size_t n = 0;
         while (name[n]) n += 1u + name[n];
         n++;
-        if (!feed_find(f, name, n, &e) || e.state != KRM_PRESENT || memcmp(e.id, name + n, CTL_HASH_LEN) != 0) return false;
+        if (feed_find(f, name, n, &e) <= 0 || e.state != KRM_PRESENT || memcmp(e.id, name + n, CTL_HASH_LEN) != 0) return false;      /* (one that cannot be read now: the batch is made again) */
         at += n + CTL_HASH_LEN;
     }
     return true;
@@ -606,7 +620,7 @@ static void plan(ctrl_repl_t *r, ctl_call_t *k, uint64_t mono, ctrl_feed_t *f, c
     uint16_t no = CTL_ST_OK;
     if (!ctl_tlv_find(body, len, CTL_T_ZONES, &t)) no = CTL_ST_BAD_REQUEST;
     else if (plan_busy(r, k->peer) || !(zone = malloc(t.len + 1))) no = CTL_ST_BUSY;
-    else if (!plan_read(f, t.val, t.len, zone, &n)) no = CTL_ST_BAD_REQUEST;
+    else no = plan_read(r, f, t.val, t.len, zone, &n);
     if (!feed_serves(f, r->resp->peer[k->peer].name)) n = 0;      /* (no zone of the plan is there for this peer) */
     const ctl_iov_t v[] = { { "KDCTL-v1 plan", 13 }, { zone, n } };
     if (no == CTL_ST_OK && ctl_hash(r->c, v, 2, key) != CTL_OK) no = CTL_ST_FAILED;
@@ -744,12 +758,18 @@ static bool obj_make(fetch_t *x, uint16_t type, const uint8_t *p, size_t len) {
 static int table_open(ctrl_repl_t *r, uint16_t type, const char *peer, const uint8_t id[CTL_HASH_LEN], ctl_bulk_desc_t *d, ctl_bulk_io_t *io, void **obj) {
     const uint8_t *p = NULL;
     uint32_t len = 0, born = 0;
+    int rc = 0, bad = 0;
     for (unsigned i = 0; i < r->nfeeds && !p; i++) {
         ctrl_feed_t *const f = &r->feed[i];
         if (!feed_serves(f, peer)) continue;
         born = f->number;
-        if (type == REPL_OBJ_BUCKET) p = feed_bucket(f, id, &len);
+        if (type == REPL_OBJ_BUCKET) p = feed_bucket(f, id, &len, &rc);
         else if (memcmp(f->id, id, KRM_ID_LEN) == 0) p = f->root, len = (uint32_t)f->root_len;
+        if (rc < 0) bad = rc;
+    }
+    if (!p && bad) {
+        (void)unread(r, bad);
+        return CTL_ERR_BUSY;
     }
     if (!p) return CTL_ERR_NOT_FOUND;
     fetch_t *const x = fetch_new(r, peer);
@@ -787,6 +807,10 @@ static int batch_open(void *arg, const char *peer, const uint8_t id[CTL_HASH_LEN
         char n[16];
         file_name(b->number, n);
         b->fd = openat(r->spool, n, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (b->fd >= r->fd_max) {                /* (the lowest free one is given out, so nearly all of them are taken) */
+            close(b->fd);
+            b->fd = -1;
+        }
         if (b->fd < 0) {
             fetch_free(x);
             return CTL_ERR_BUSY;
@@ -841,13 +865,16 @@ static ctrl_feed_t *making(ctrl_repl_t *r) {
 }
 
 /* A piece of the work that has come over the pipe.  true: there can be more */
-static bool work(ctrl_repl_t *r) {
+static bool work(ctrl_repl_t *r, uint64_t mono) {
     size_t used = 0;
     bool changed;
     ctrl_feed_t *const m = making(r);
     if (m) {                                     /* what is said meanwhile belongs to the next manifest, and waits */
-        if (feed_make(m, &changed) != CTL_OK) broken(r, "no manifest can be made of its zones, the spool cannot be read, or there is no memory");
-        return !r->over;
+        if (mono < r->later) return false;
+        const int rc = feed_make(m, &changed);
+        r->later = rc == CTL_ERR_BUSY ? mono + REPL_AGAIN : 0;
+        if (rc != CTL_OK && rc != CTL_ERR_BUSY) broken(r, "no manifest can be made of its zones, a file in the spool is damaged, or there is no memory");
+        return !r->over && !r->later;
     }
     for (unsigned i = 0; i < r->nfeeds; i++) feed_redo(&r->feed[i]);
     while (!r->over && used < CTL_KCR_DATA_MAX && !making(r)) {
@@ -869,8 +896,9 @@ static bool work(ctrl_repl_t *r) {
 uint64_t ctrl_repl_turn(ctrl_repl_t *r, ctl_now_t now) {
     if (r->over) return UINT64_MAX;
     r->again = false;
-    const bool more = work(r) || making(r);
+    const bool more = work(r, now.mono) || (making(r) && !r->later);
     uint64_t next = waits_look(r, now.mono);
+    if (r->later && r->later < next) next = r->later;
     if (!r->over) build_go_on(r, now.mono);
     for (unsigned i = 0; i < r->nfeeds; i++) {
         trouble_t *const t = &r->trouble[i];
@@ -879,6 +907,10 @@ uint64_t ctrl_repl_turn(ctrl_repl_t *r, ctl_now_t now) {
         if (n == 0) t->large_since = 0;
         t->nlarge = n;
         if (t->large_since && t->large_since + REPL_LATE < next) next = t->large_since + REPL_LATE;
+        if (r->feed[i].unfit && !t->unfit) t->unfit_since = now.mono;
+        if (!r->feed[i].unfit) t->unfit_since = 0;
+        t->unfit = r->feed[i].unfit;
+        if (t->unfit_since && t->unfit_since + REPL_LATE < next) next = t->unfit_since + REPL_LATE;
     }
     return more || r->again ? now.mono : next;
 }
@@ -903,9 +935,14 @@ int ctrl_repl_says(ctrl_repl_t *r, ctl_now_t now, char *out, size_t cap) {
         const ctrl_feed_t *const f = &r->feed[i];
         trouble_t *const t = &r->trouble[i];
         const bool full = t->full_since && t->full_last - t->full_since >= REPL_LATE, large = t->large_since && now.mono - t->large_since >= REPL_LATE;
-        if (full || large) {
+        const bool unfit = t->unfit_since && now.mono - t->unfit_since >= REPL_LATE;
+        if (full || large || unfit) {
             char what[1024 + 100], zone[1024], more[32] = "";
-            if (full) {
+            if (unfit) {
+                t->unfit_since = 0;
+                snprintf(what, sizeof(what), "it has more zones than a manifest can hold (one of its %u buckets would have more than %u octets, which happens above about 10 million zones): divide them between feeds",
+                         KRM_BUCKETS, KRM_BUCKET_MAX);
+            } else if (full) {
                 t->full_since = 0;
                 snprintf(what, sizeof(what), "the spool is full (%u MiB of %u MiB, and its file system has %u MiB left): make room in the file system of the state directory", t->used,
                          (unsigned)(REPL_SPOOL_MAX >> 20), t->left);
@@ -919,7 +956,7 @@ int ctrl_repl_says(ctrl_repl_t *r, ctl_now_t now, char *out, size_t cap) {
             snprintf(out, cap, "feed '%s' cannot be given out completely for %u s: %s.  Peers keep what they have", f->name, (unsigned)(REPL_LATE / CTL_SEC), what);
             return REPL_LATE_LINE;
         }
-        if (t->said && !t->full && !t->nlarge) {
+        if (t->said && !t->full && !t->nlarge && !t->unfit) {
             t->said = false;
             snprintf(out, cap, "feed '%s' can be given out completely again", f->name);
             return REPL_WELL_LINE;
@@ -953,6 +990,8 @@ ctrl_repl_t *ctrl_repl_open(ctl_crypto_t *c, int dir, int in, int out, ctrl_bulk
     r->in = in;
     r->out = out;
     r->spool = r->b.fd = -1;
+    struct rlimit fds;
+    r->fd_max = getrlimit(RLIMIT_NOFILE, &fds) == 0 && fds.rlim_cur < INT_MAX ? (int)fds.rlim_cur - REPL_FDS : INT_MAX;
     r->tables = (feed_files_t){ .dir = -1, .room = table_room, .arg = r };
     for (int i = 0; i < REPL_BATCHES; i++) r->batch[i].fd = -1;
     bool ok = (r->ib = malloc(IN_SIZE)) != NULL && spool_open(r, dir);

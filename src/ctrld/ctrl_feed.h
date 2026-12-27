@@ -69,6 +69,7 @@ typedef struct {
     size_t root_len;
     bool making;                                 /* a new one is being made: feed_make() goes on, and nothing may be said meanwhile */
     bool open, redo;                             /* something was said since the last whole set; a bucket is to be made again */
+    bool unfit;                                  /* the last whole set has more zones than a manifest can hold: there is none, until a set comes that fits */
     unsigned next;                               /* the bucket that comes next */
     krm_root_t *work;
     feed_bucket_t *bucket;                       /* KRM_BUCKETS */
@@ -95,17 +96,18 @@ bool feed_serves(const ctrl_feed_t *f, const char *peer);
 bool feed_say(ctrl_feed_t *f, const uint8_t *name, uint16_t name_len, uint8_t state, uint32_t serial, uint64_t size, const uint8_t *id);
 /* The set is whole */
 void feed_whole(ctrl_feed_t *f);
-/* While f->making: some of the work, about 64 KiB of buckets.  CTL_OK; CTL_ERR: no memory, a file that cannot be read, or a set that no manifest can hold.  *changed: there is a manifest, and
- * another one than before */
+/* While f->making: some of the work, about 64 KiB of buckets.  CTL_OK (also when the set turns out to be f->unfit, and then f->have is false); CTL_ERR_BUSY: no file can be opened now, and
+ * nothing is lost: the same call again, later; CTL_ERR: no memory, or a file that is damaged.  *changed: there is a manifest, and another one than before */
 int feed_make(ctrl_feed_t *f, bool *changed);
 /* No batch can hold the zone with this id: it is unavailable in the manifests from the next one on, until it has another id.  f->large has those for which that holds.  false: no memory */
 bool feed_large(ctrl_feed_t *f, const uint8_t *name, size_t name_len, const uint8_t id[KRM_ID_LEN]);
 /* A manifest that has to be made for that is begun, when nothing stands against it */
 void feed_redo(ctrl_feed_t *f);
-/* the zone in the manifest; e is good until the next call with this feed */
-bool feed_find(ctrl_feed_t *f, const uint8_t *name, size_t name_len, krm_entry_t *e);
-/* the octets of the bucket with this id, as long; NULL: there is none, or it cannot be read */
-const uint8_t *feed_bucket(ctrl_feed_t *f, const uint8_t id[KRM_ID_LEN], uint32_t *len);
+/* The zone in the manifest; e is good until the next call with this feed.  1: it is there; 0: it is not; CTL_ERR_BUSY: that cannot be read now (no memory, no descriptor); CTL_ERR: the file
+ * is damaged */
+int feed_find(ctrl_feed_t *f, const uint8_t *name, size_t name_len, krm_entry_t *e);
+/* the octets of the bucket with this id, as long; NULL: there is none (*rc: 0), or as with feed_find() */
+const uint8_t *feed_bucket(ctrl_feed_t *f, const uint8_t id[KRM_ID_LEN], uint32_t *len, int *rc);
 /* The changes from the manifest `from` to a later one, *to, as many as fit cap.  false: they are not known any more */
 bool feed_changes(const ctrl_feed_t *f, const uint8_t from[KRM_ID_LEN], uint8_t *out, size_t cap, size_t *len, uint8_t to[KRM_ID_LEN]);
 /* A change, as KRM1 has an entry: name, state, and unless it is gone or unavailable serial (4), size (8), id (48).  Its octets; e->state can be FEED_GONE */

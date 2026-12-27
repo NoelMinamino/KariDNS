@@ -95,8 +95,8 @@ void repl_pub_prepare(void) {
 
 typedef struct {
   char *name;                              /* absolute, lower case */
+  uint32_t walk;                           /* of the database: the walk that has seen it last (pub_view_t.walk); 0: none since it was gone */
   uint8_t view;                            /* in T.view */
-  uint8_t walk;                            /* of the database: the walk that has seen it last (pub_view_t.walk) */
   bool due : 1;                            /* in T.due */
   bool conf : 1;                           /* a zone { } of the configuration; else one of the database */
   bool query : 1;                          /* it has an allow-query of its own, which does not go with it (one of the database cannot have any) */
@@ -124,7 +124,7 @@ typedef struct {
   uint64_t token;                          /* repl_set_state() before the first zone was looked at; 0: there was no whole set then */
   bool db;                                 /* it has zones of the database: they come by walks */
   bool walked;                             /* the walk with this token has come to its end */
-  uint8_t walk;                            /* the number of the last one, never 0 */
+  uint32_t walk;                           /* the number of the last one, never 0 */
   int64_t next;                            /* the next one not before then */
 } pub_view_t;
 
@@ -867,6 +867,7 @@ static void walk_end(void) {
     for (unsigned k = 0; k < T.nfeeds; k++) if (z->known >> k & 1) (void)say_gone(k, z->name);
     z->feeds = z->known = z->said = 0;
     z->order = z->set = 0;
+    z->walk = 0;                           /* (else it would count as seen when the numbers come round to this one) */
   }
   if (W.nloc >= T.n) qsort(T.due, T.ndue, sizeof(*T.due), loc_cmp);
   v->next = now + WALK_SHARE * (now - W.t0);
