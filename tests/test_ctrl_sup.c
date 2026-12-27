@@ -33,16 +33,23 @@ void gc_snapshot_wait_idle(void) {}
 static uid_t g_euid;                       /* what the supervisor sees as its own user when it asks whether it is root */
 static struct passwd *f_getpwnam(const char *name);
 static int g_bind_fails, g_pipe_fails;     /* the n-th call from now fails */
+static bool g_no_way;                      /* no connect() works */
+static int f_connect(int fd, const struct sockaddr *a, socklen_t l) { if (g_no_way) { errno = ENETUNREACH; return -1; } return connect(fd, a, l); }
 static int f_bind(int fd, const struct sockaddr *a, socklen_t l) { if (g_bind_fails && --g_bind_fails == 0) { errno = EADDRINUSE; return -1; } return bind(fd, a, l); }
 static int f_pipe2(int *p, int fl) { if (g_pipe_fails && --g_pipe_fails == 0) { errno = EMFILE; return -1; } return pipe2(p, fl); }
 static bool g_pair_fails;
-static int g_limit_fails;
+static int g_limit_fails, g_up_limit_fails;      /* the n-th call from now: for a pipe; for a socket to an upstream */
 static bool f_pair(int p[2], int room) { if (g_pair_fails) { g_pair_fails = false; errno = EMFILE; return false; } return child_dgram_pair(p, room); }
-static bool f_limit(int fd, const cap_rights_t *r, const char *what) { if (g_limit_fails && --g_limit_fails == 0) { errno = EPERM; return false; } return limit_fd_rights(fd, r, what); }
+static bool f_limit(int fd, const cap_rights_t *r, const char *what) {
+  int *const n = strcmp(what, "socket to an upstream") == 0 ? &g_up_limit_fails : &g_limit_fails;
+  if (*n && --*n == 0) { errno = EPERM; return false; }
+  return limit_fd_rights(fd, r, what);
+}
 static uid_t f_geteuid(void) { return g_euid; }
 #define getpwnam f_getpwnam
 #define geteuid f_geteuid
 #define bind f_bind
+#define connect f_connect
 #define pipe2 f_pipe2
 #define child_dgram_pair f_pair
 #define limit_fd_rights f_limit
@@ -50,6 +57,7 @@ static uid_t f_geteuid(void) { return g_euid; }
 #undef getpwnam
 #undef geteuid
 #undef bind
+#undef connect
 #undef pipe2
 #undef child_dgram_pair
 #undef limit_fd_rights
@@ -76,6 +84,36 @@ static void kid_note(const char *dir, const char *who, const char *fmt, ...) {
   va_end(ap);
   const int fd = open(p, O_WRONLY | O_CREAT | O_APPEND, 0644);
   if (fd >= 0) { (void)!write(fd, b, (size_t)n); close(fd); }
+}
+
+/* What the manager says of the upstreams: the address, and the socket, on which a word goes out */
+static void upstreams(const char *dir) {
+  static int sock[64];
+  uint8_t b[100];
+  struct iovec v = { b, sizeof(b) };
+  union { struct cmsghdr h; char c[CMSG_SPACE(2 * sizeof(int))]; } u;
+  struct msghdr h = { .msg_iov = &v, .msg_iovlen = 1, .msg_control = u.c, .msg_controllen = sizeof(u.c) };
+  const ssize_t n = recvmsg(CTL_FD_UPS, &h, MSG_DONTWAIT);
+  ctl_upmsg_t m;
+  cap_rights_t r, want;
+  if (n < 0) return;
+  const struct cmsghdr *const c = CMSG_FIRSTHDR(&h);
+  if (ctl_upmsg_get(b, (size_t)n, &m) != CTL_OK || (c != NULL) == m.gone || (c && c->cmsg_len != CMSG_LEN(sizeof(int)))) {
+    kid_note(dir, "serve", "up: damaged\n");
+    return;
+  }
+  char a[INET6_ADDRSTRLEN];
+  inet_ntop(m.to.family == 4 ? AF_INET : AF_INET6, m.to.addr, a, sizeof(a));
+  if (m.gone) {
+    kid_note(dir, "serve", "up %s %u gone\n", a, m.to.port);
+    return;
+  }
+  int fd;
+  memcpy(&fd, CMSG_DATA(c), sizeof(fd));
+  cap_rights_init(&want, CAP_RECV, CAP_SEND, CAP_EVENT);
+  const bool same = cap_rights_get(fd, &r) == 0 && cap_rights_contains(&r, &want) && cap_rights_contains(&want, &r);
+  kid_note(dir, "serve", "up %s %u %s %s\n", a, m.to.port, same ? "limited" : "other rights", send(fd, "hello", 5, 0) == 5 ? "sent" : strerror(errno));
+  for (int i = 0; i < 64; i++) if (!sock[i]) { sock[i] = fd; break; }
 }
 
 /* Both: their arguments and descriptors, then every set that comes.  A file DIR/exit-WHO with a number ends the program with it */
@@ -110,6 +148,7 @@ static int program(int argc, char **argv, const char *dir) {
       continue;
     }
     char c;
+    if (serve) upstreams(dir);
     const int pipe_of_partner = serve ? 6 : 4;
     if (read(pipe_of_partner, &c, 1) == 0) return 83;
     FILE *const f = fopen(ex, "r");
@@ -136,9 +175,10 @@ static int free_port(void) {
   return ntohs(a.sin_port);
 }
 
+static char g_tail[4000];                  /* what stands behind options { } */
 static void write_conf(const char *listen, const char *more) {
   FILE *const f = fopen(g_conf, "w");
-  fprintf(f, "options { remote-control { %s user \"ctl\"; tx-user \"tx\"; state-dir \"%s/state\"; admin-socket \"%s/run/a.sock\"; ctrl-path \"%s\"; tx-path \"%s\"; %s }; };\n", listen, g_top, g_top, g_prog[0], g_prog[1], more);
+  fprintf(f, "options { remote-control { %s user \"ctl\"; tx-user \"tx\"; state-dir \"%s/state\"; admin-socket \"%s/run/a.sock\"; ctrl-path \"%s\"; tx-path \"%s\"; %s }; };\n%s", listen, g_top, g_top, g_prog[0], g_prog[1], more, g_tail);
   fclose(f);
 }
 
@@ -241,15 +281,49 @@ static void ready_state(bool restarted) {
   snprintf(S.config_path, sizeof(S.config_path), "%s", g_conf);
   fixed_text(&g_cfg, S.fixed, sizeof(S.fixed));
   set_from(&S.set, &g_cfg.remote);
+  ups_take(&S, &g_cfg);
   S.who[1].uid = 70002;
   S.who[1].gid = 70002;
   server_name(S.name);
   S.g.enabled = true;
 }
 
+/* the servers whose feeds are taken: two sockets of this test */
+static int g_up[2] = { -1, -1 }, g_up_port[2];
+static void ups_open(void) {
+  for (int i = 0; i < 2; i++) {
+    struct sockaddr_storage ss;
+    socklen_t l = sizeof(ss);
+    listen_addr_t a = { .family = i ? AF_INET6 : AF_INET };
+    a.addr[i ? 15 : 3] = 1;
+    if (!i) a.addr[0] = 127;
+    g_up[i] = udp_socket(a.family);
+    l = addr_fill(&ss, &a);
+    CHECK(g_up[i] >= 0 && bind(g_up[i], (struct sockaddr *)&ss, l) == 0);
+    l = sizeof(ss);
+    CHECK(getsockname(g_up[i], (struct sockaddr *)&ss, &l) == 0);
+    g_up_port[i] = ntohs(i ? ((struct sockaddr_in6 *)(void *)&ss)->sin6_port : ((struct sockaddr_in *)(void *)&ss)->sin_port);
+  }
+}
+/* a word has come to the i-th one, and nothing more */
+static bool up_heard(int i) {
+  char b[10];
+  const ssize_t n = recv(g_up[i], b, sizeof(b), MSG_DONTWAIT), more = recv(g_up[i], b, sizeof(b), MSG_DONTWAIT);
+  return n == 5 && more == -1;
+}
+static const char *up_note(int i, const char *what) {
+  static char t[2][100];
+  static int k;
+  k ^= 1;
+  snprintf(t[k], sizeof(t[k]), "up %s %d %s\n", i ? "::1" : "127.0.0.1", g_up_port[i], what);
+  return t[k];
+}
+
 static void a_start(void) {
   char e[400] = "", want[300];
   printf("[TEST] a start: arguments, descriptors and their rights, the first set\n");
+  ups_open();
+  snprintf(g_tail, sizeof(g_tail), "replicate f { upstreams { a 127.0.0.1 port %d; }; };\n", g_up_port[0]);
   conf("allow-from { 192.0.2.0/24; }; permissions-ceiling { read; notify; };");
   g_euid = geteuid();
   ready_state(false);
@@ -262,12 +336,12 @@ static void a_start(void) {
   CHECK(stat(sock, &st) == 0 && S_ISSOCK(st.st_mode) && (st.st_mode & 0777) == 0600);
   child_sup_start_all();
   CHECK(turns(5000, "serve", "set ") && turns(5000, "tx", "set "));
-  snprintf(want, sizeof(want), "start serve --link 3 --name %s --state-dir %s/state --addr 127.0.0.1#%d --addr ::1#%d --manager-pid %d\n", S.name, g_top, g_port[0], g_port[1], (int)getpid());
+  snprintf(want, sizeof(want), "start serve --link 4 --name %s --state-dir %s/state --addr 127.0.0.1#%d --addr ::1#%d --manager-pid %d\n", S.name, g_top, g_port[0], g_port[1], (int)getpid());
   CHECK(strstr(notes("serve"), want) != NULL);
-  snprintf(want, sizeof(want), "start --link 3 --socks 46 --uid 70002 --gid 70002 --manager-pid %d\n", (int)getpid());
+  snprintf(want, sizeof(want), "start --link 4 --socks 46 --uid 70002 --gid 70002 --manager-pid %d\n", (int)getpid());
   CHECK(strstr(notes("tx"), want) != NULL);
   /* r w c(onnect) a(ccept) F(cntl) n(ames).  No right to change a flag, and the helper's sockets cannot be read */
-  CHECK(strstr(notes("serve"), "fds 0:r 1:w 2:w 3:r 4:rwa 5:w 6:r 7:r 8:w 9:r 10:w 11:rn 12:rn\n") != NULL);
+  CHECK(strstr(notes("serve"), "fds 0:r 1:w 2:w 3:r 4:rwa 5:w 6:r 7:r 8:w 9:r 10:w 11:r 12:w 13:r 14:rn 15:rn\n") != NULL);
   CHECK(strstr(notes("tx"), "fds 0:r 1:w 2:w 3:r 4:r 5:w 6:wc 7:wc\n") != NULL);
   if (!strstr(notes("serve"), "fds 0:r 1:w 2:w 3:r 4:rwa")) printf("%s", notes("serve"));
   char nice_want[20];
@@ -277,8 +351,8 @@ static void a_start(void) {
   CHECK(child_group_running(&S.g));
 }
 
-/* As the Backend: the four pipes to the karidns-ctrl that runs.  false: there is no message */
-static int g_ask = -1, g_answer = -1, g_want = -1, g_zones = -1;
+/* As the Backend: the six pipes to the karidns-ctrl that runs.  false: there is no message */
+static int g_ask = -1, g_answer = -1, g_want = -1, g_zones = -1, g_got = -1, g_need = -1;
 static uint32_t g_start;
 static bool take_pipes(void) {
   ctrl_link_msg_t m = { 0, 0 };
@@ -295,6 +369,10 @@ static bool take_pipes(void) {
   close_fd(&g_answer);
   close_fd(&g_want);
   close_fd(&g_zones);
+  close_fd(&g_got);
+  close_fd(&g_need);
+  g_got = fd[CTRL_LINK_SUB_IN];
+  g_need = fd[CTRL_LINK_SUB_OUT];
   g_ask = fd[CTRL_LINK_IN];
   g_answer = fd[CTRL_LINK_OUT];
   g_want = fd[CTRL_LINK_FEED_IN];
@@ -315,10 +393,86 @@ static void the_pipes(void) {
   CHECK(cap_rights_get(g_answer, &r) == 0 && cap_rights_contains(&out, &r) && cap_rights_contains(&r, &out));
   CHECK(cap_rights_get(g_want, &r) == 0 && cap_rights_contains(&in, &r) && cap_rights_contains(&r, &in));
   CHECK(cap_rights_get(g_zones, &r) == 0 && cap_rights_contains(&out, &r) && cap_rights_contains(&r, &out));
+  CHECK(cap_rights_get(g_got, &r) == 0 && cap_rights_contains(&in, &r) && cap_rights_contains(&r, &in));
+  CHECK(cap_rights_get(g_need, &r) == 0 && cap_rights_contains(&out, &r) && cap_rights_contains(&r, &out));
+  CHECK(read(g_got, &c, 1) == -1 && errno == EAGAIN && write(g_need, "x", 1) == 1);
   CHECK(read(g_ask, &c, 1) == -1 && errno == EAGAIN && write(g_answer, "x", 1) == 1);      /* (they do not block, and the other ends are open) */
   CHECK(read(g_want, &c, 1) == -1 && errno == EAGAIN && write(g_zones, "x", 1) == 1);
   /* the manager keeps none of them, so each side sees the end of the other */
-  for (int i = 0; i < 2; i++) CHECK(S.start.ask[i] == -1 && S.start.answer[i] == -1 && S.start.want[i] == -1 && S.start.zones[i] == -1);
+  for (int i = 0; i < 2; i++) CHECK(S.start.ask[i] == -1 && S.start.answer[i] == -1 && S.start.want[i] == -1 && S.start.zones[i] == -1 && S.start.got[i] == -1 && S.start.need[i] == -1 && S.start.ups[i] == -1);
+}
+
+static void the_upstreams(void) {
+  printf("[TEST] the sockets to the servers whose feeds are taken: at the start, after a reload, when the host's own address has changed\n");
+  char both[200];
+  CHECK(turns(3000, "serve", up_note(0, "limited sent")) && up_heard(0) && count(notes("serve"), "up ") == 1);
+  /* another one comes with a reload, and the program goes on; nothing is said of the one that stays */
+  const pid_t p = S.g.p[0].pid;
+  const int was = S.up[0].fd;
+  forget("serve");
+  snprintf(both, sizeof(both), "replicate f { upstreams { a 127.0.0.1 port %d; b ::1 port %d; }; }; replicate g { upstreams { b ::1 port %d; }; };\n", g_up_port[0], g_up_port[1], g_up_port[1]);
+  snprintf(g_tail, sizeof(g_tail), "%s", both);
+  conf("");
+  ctrl_reload_say();
+  CHECK(turns(3000, "serve", up_note(1, "limited sent")) && up_heard(1) && !turns(300, "serve", up_note(0, "")) && S.up[0].fd == was && S.nup == 2 && S.g.p[0].pid == p);
+  /* nothing changes: no socket is made, and nothing is said */
+  forget("serve");
+  S.up_look_ms = 0;
+  CHECK(!turns(1200, "serve", "up ") && S.up[0].fd == was);
+  /* this host sends from another address now */
+  S.up[0].from[3] ^= 1;
+  S.up_look_ms = 0;
+  CHECK(turns(3000, "serve", up_note(0, "limited sent")) && up_heard(0) && !strstr(notes("serve"), "::1"));
+  /* one goes; then there is no way to the one that comes, until there is one */
+  forget("serve");
+  snprintf(g_tail, sizeof(g_tail), "replicate g { upstreams { b ::1 port %d; }; };\n", g_up_port[1]);
+  conf("");
+  ctrl_reload_say();
+  CHECK(turns(3000, "serve", up_note(0, "gone")) && !strstr(notes("serve"), "::1") && S.nup == 1);
+  forget("serve");
+  g_no_way = true;
+  snprintf(g_tail, sizeof(g_tail), "%s", both);
+  conf("");
+  ctrl_reload_say();
+  CHECK(!turns(1500, "serve", up_note(0, "limited sent")) && S.nup == 2 && S.up[1].fd == -1 && !up_heard(0));
+  g_no_way = false;
+  S.up_look_ms = 0;
+  CHECK(turns(3000, "serve", up_note(0, "limited sent")) && up_heard(0) && !up_heard(1));
+  /* the socket cannot be limited: it is not handed over before it can */
+  forget("serve");
+  S.up[1].due = true;
+  g_up_limit_fails = 1;
+  CHECK(turns(3000, "serve", up_note(0, "limited sent")) && g_up_limit_fails == 0 && up_heard(0) && count(notes("serve"), "up ") == 1);
+  /* reloads that change all of them while the program does not listen: the table does not overflow, and the last word counts */
+  const server_config_t keep = g_cfg;
+  server_config_t c[4];
+  for (int i = 0; i < 4; i++) {
+    size_t o = 0;
+    for (int k = 0; k < 8; k++) o += (size_t)snprintf(g_tail + o, sizeof(g_tail) - o, "replicate f%d { upstreams { a 127.0.%d.%d port 9; b 127.1.%d.%d port 9; }; };\n", k, i, k + 1, i, k + 1);
+    conf("");
+    CHECK(load());
+    c[i] = g_cfg;
+  }
+  for (int i = 0; i < 4; i++) {
+    ups_take(&S, &c[i]);
+    int there = 0;
+    for (int k = 0; k < S.nup; k++) there += !S.up[k].gone;
+    CHECK(S.nup <= CTRL_UPS_MAX && there == (i < 1 ? 16 : i == 1 ? 14 : 0));      /* (2 were there before) */
+  }
+  ups_go_on(&S);
+  ups_take(&S, &c[3]);
+  CHECK(S.nup == 16);
+  g_cfg = keep;
+  for (int i = 0; i < 4; i++) free_server_config_fields(&c[i]);
+  snprintf(g_tail, sizeof(g_tail), "%s", both);
+  conf("");
+  ctrl_reload_say();
+  forget("serve");
+  CHECK(turns(4000, "serve", up_note(1, "limited sent")) && turns(1000, "serve", up_note(0, "limited sent")) && S.g.p[0].pid == p);
+  turns(300, NULL, NULL);
+  CHECK(S.nup == 2);
+  (void)up_heard(0);
+  (void)up_heard(1);
 }
 
 static void a_reload(void) {
@@ -389,6 +543,7 @@ static void ends(void) {
     char c;                                /* the old pipes have ended with the program, and new ones are there */
     CHECK(read(g_ask, &c, 1) == 0 && write(g_answer, "x", 1) == -1 && take_pipes() && !take_pipes() && g_start == S.g.starts && read(g_ask, &c, 1) == -1 && write(g_answer, "x", 1) == 1);
     CHECK(count(notes("serve"), "start ") == 1 && count(notes("tx"), "start ") == 1 && strstr(notes("serve"), "set 1 10000000 20000 1 1 "));
+    CHECK(turns(2000, "serve", up_note(0, "limited sent")) && turns(500, "serve", up_note(1, "limited sent")) && up_heard(0) && up_heard(1));      /* (the new one gets the same sockets) */
   }
   printf("[TEST] a socket that was connected, or lost its address, is replaced\n");
   const struct sockaddr none = { .sa_family = AF_UNSPEC };
@@ -423,11 +578,12 @@ static void ends(void) {
   end_with("serve", CTL_EXIT_SOCKET);
   CHECK(started_again(10000) && S.g.starts == n + 1 && g_bind_fails == 0 && udp_sound(S.udp[0], &S.addr[0]));
   printf("[TEST] no descriptors for the pipes: tried again\n");
-  for (int i = 1; i <= 6; i++) {
+  for (int i = 1; i <= 11; i++) {
     S.g.backoff_s = 1;
-    g_pipe_fails = i;
+    if (i <= 10) g_pipe_fails = i;
+    else g_pair_fails = true;
     end_with("tx", 1);
-    CHECK(started_again(10000) && g_pipe_fails == 0);
+    CHECK(started_again(10000) && g_pipe_fails == 0 && !g_pair_fails);
   }
 }
 
@@ -448,8 +604,8 @@ static void not_handed(void) {
   int fits = 0;
   const ctrl_link_msg_t m = { CTRL_LINK_MAGIC, 7 };
   while (fits < 1000) {
-    const int four[CTRL_LINK_FDS] = { g_ask, g_answer, g_want, g_zones };
-    if (!child_send_fds(S.link_fd, &m, sizeof(m), four, CTRL_LINK_FDS)) break;
+    const int six[CTRL_LINK_FDS] = { g_ask, g_answer, g_want, g_zones, g_got, g_need };
+    if (!child_send_fds(S.link_fd, &m, sizeof(m), six, CTRL_LINK_FDS)) break;
     fits++;
   }
   printf("  (%d messages fit)\n", fits);
@@ -467,11 +623,11 @@ static void other_processes(void) {
     fflush(NULL);
     const pid_t p = fork();
     if (p == 0) {
-      const int mine[] = { S.udp[0], S.udp[1], S.admin_fd, S.req_fd, S.link_fd, S.feed[0].fd, S.feed[1].fd }, say = g_ctrl_reload_fd, link = g_ctrl_link_fd;
+      const int mine[] = { S.udp[0], S.udp[1], S.admin_fd, S.req_fd, S.link_fd, S.feed[0].fd, S.feed[1].fd, S.up_fd, S.up[0].fd, S.up[1].fd }, say = g_ctrl_reload_fd, link = g_ctrl_link_fd;
       int rc = 0;
-      for (size_t k = 0; k < 7; k++) rc |= !is_open(mine[k]);
+      for (size_t k = 0; k < 10; k++) rc |= !is_open(mine[k]);
       S.g.ops->close_in_child(&S.g, ROLE[i]);
-      for (size_t k = 0; k < 7; k++) rc |= is_open(mine[k]);
+      for (size_t k = 0; k < 10; k++) rc |= is_open(mine[k]);
       rc |= is_open(say) != (ROLE[i] == CHILD_ROLE_BACKEND) || is_open(link) != (ROLE[i] == CHILD_ROLE_BACKEND);
       _exit(rc);
     }
@@ -656,6 +812,7 @@ int main(int argc, char **argv) {
   init_checks();
   a_start();
   the_pipes();
+  the_upstreams();
   a_reload();
   ends();
   not_handed();

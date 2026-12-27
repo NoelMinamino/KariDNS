@@ -133,6 +133,26 @@ int ctl_set_took(ctl_set_rd_t *r, size_t n, ctl_set_t *s) {
     return set_get(r->b, len, s) == CTL_OK ? 1 : CTL_ERR;
 }
 
+/* --- the sockets to the upstreams ---------------------------------------------------------------------------------------------------------------------------------- */
+
+void ctl_upmsg_put(uint8_t out[CTL_UPMSG_LEN], const ctl_upmsg_t *m) {
+    memcpy(out, "KCU1", 4);
+    out[4] = !m->gone;
+    out[5] = m->to.family;
+    ctl_put16(out + 6, m->to.port);
+    memcpy(out + 8, m->to.addr, 16);
+}
+
+int ctl_upmsg_get(const uint8_t *in, size_t len, ctl_upmsg_t *m) {
+    memset(m, 0, sizeof(*m));
+    if (len != CTL_UPMSG_LEN || memcmp(in, "KCU1", 4) != 0 || in[4] > 1 || ctl_get16(in + 6) == 0 || !addr_form_ok(in[5], in + 8)) return CTL_ERR;
+    m->gone = in[4] == 0;
+    m->to.family = in[5];
+    m->to.port = ctl_get16(in + 6);
+    memcpy(m->to.addr, in + 8, 16);
+    return CTL_OK;
+}
+
 /* --- guards ---------------------------------------------------------------------------------------------------------------------------------------------------- */
 
 bool ctl_tx_address_ok(const ctl_addr_t *a) {
