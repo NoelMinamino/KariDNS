@@ -22,7 +22,7 @@ uint64_t qe_tls_queries(void);
  * zone は応答を作ったゾーンのエントリの名前 (domain) を指す借り物のポインタで、所有しない。呼び出し側は同じ読み取り区間の中で rrl_make_key() に渡して使い切る。 */
 typedef struct {
   const char *zone;
-  bool wildcard;
+  bool wildcard;     /* the first RRset of the answer is made from a wildcard: a wildcard behind a CNAME or DNAME does not count (BIND asks the limiter before it follows them) */
   uint64_t scope;    /* the RRL accounts of the client's view (rrl_key_t.scope), 0 without a view */
   /* what BIND 9.20 looks at beside the name (lib/ns/query.c query_checkrrl(), lib/ns/client.c ns_client_error()); see qe_rrl_allows() */
   uint8_t cookie;    /* QE_RRL_COOKIE_* */

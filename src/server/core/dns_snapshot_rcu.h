@@ -5,7 +5,7 @@
 
 typedef struct {
   zone_db_entry_t *entry;
-  zone_config_t *zcfg;
+  zone_config_t *zcfg;         /* NULL: a member of a catalog zone (entry is not NULL then) */
   const char *view_name;
 } zone_lookup_result_t;
 

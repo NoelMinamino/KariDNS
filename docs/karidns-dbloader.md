@@ -253,7 +253,7 @@ A zone of `domains.type` `PRODUCER` is a catalog zone (RFC 9432) that the loader
 
 | Record | Where it comes from |
 |---|---|
-| `P SOA`, `P NS` | the enabled `SOA` and apex `NS` rows of `P` in `records`. With no `NS` row the single record `P 0 IN NS invalid.` is made (RFC 9432 4). A producer without an enabled apex `SOA` is refused (`ZONE_FAILED`, `karicheck db` error); its members are served as ordinary zones. |
+| `P SOA`, `P NS` | the enabled `SOA` and apex `NS` rows of `P` in `records`. With no `NS` row the single record `P 0 IN NS invalid.` is made (RFC 9432 4). A producer without an enabled apex `SOA`, or whose name is so long that `version.P` is no domain name (more than 247 octets on the wire), is refused (`ZONE_FAILED`, `karicheck db` error); its members are served as ordinary zones. |
 | `version.P 0 IN TXT "2"` | made (RFC 9432 4.2.1). |
 | `<unique>.zones.P 0 IN PTR <member>.` | one for each member (RFC 9432 4.1). |
 | `coo.<unique>.zones.P 0 IN PTR <name>.` | the `coo` property of the member (RFC 9432 4.3.1). |

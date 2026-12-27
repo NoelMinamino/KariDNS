@@ -1823,6 +1823,29 @@ static void test_cross_zone_expired_secondary(void) {
         }
       }
     }
+    /* additional-from-auth no / in-domain: the chain ends in front of sb.test. whatever its state and the RD bit: the CNAME, NOERROR, no EDE */
+    for (int st = 0; st < 16; st++) {
+        cfg.additional_from_auth = (st & 1) ? ADDITIONAL_AUTH_NO : ADDITIONAL_AUTH_IN_DOMAIN;
+        atomic_store(&eb.last_successful_transfer, time(NULL) - ((st & 2) ? 1000 : 50));
+        cfg.serve_stale = (st & 8) != 0;
+        cfg.zv.set = 0;
+        for (int qi = Q_CNAME; qi <= Q_WILDCARD; qi++) {
+            req_t q;
+            put_hdr(&q, 0x4592, (st & 4) ? 0x0100 : 0x0000, 1, 0, 0, 1); put_question(&q, qs[qi].qname, 1, 1); put_opt(&q, 0, 0, 0, NULL, 0);
+            compress_ctx_t comp;
+            memset(&comp, 0, sizeof(comp));
+            compress_ctx_init_packet(&comp);
+            const rate_limit_config_t *rrl_out = NULL;
+            zone_db_entry_t *matched = NULL;
+            uint8_t res[4096];
+            int n = process_dns_query_impl(q.b, q.n, res, sizeof(res), qs[qi].qname, 1, "192.0.2.10", &comp, false, &rrl_out, &snap, &cfg, &matched);
+            assert(n >= DNS_HEADER_SIZE);
+            gr_resp_t r;
+            assert(gr_parse(res, (size_t)n, &r));
+            CHECK(&r, r.rcode == 0 && r.aa && r.counts[0] == 1 && gr_count(&r, 1, 5) == 1 && gr_ede(&r) == -1);
+        }
+    }
+    cfg.additional_from_auth = ADDITIONAL_AUTH_YES;
     /* R3 review L-1 / Nit: the routed zone pa.test. is expired and serves stale (5 s past its deadline, secondary-stale-max 10 s) and the chain leads into sb.test., whose
      * stale period has passed.  RD=1: SERVFAIL with the one EDE 24 -- not EDE 3 of the stale routed zone as well, and no count of a stale answer (nothing stale is sent).
      * RD=0: the chain up to sb.test. is pa.test.'s own stale data, so EDE 3 (once) and the count stay */
