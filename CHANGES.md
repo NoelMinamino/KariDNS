@@ -55,6 +55,7 @@ Differences from 0.7.2.
 - The members of a catalog zone are given to the clients that the `allow-transfer` of their view, else of `options`, admits, as in BIND (0.7.x: only an `allow-transfer` that a KariDNS primary had sent with the member counted; it still decides first).
 - `karictl zonestatus`, `notify`, `retransfer` and `reload` (also over the remote control channel) take the members of a catalog zone, as `rndc` does (0.7.x: `zone not found`). A name that is a member in one view and a zone in another now needs the view (0.7.x: the zone was meant).
 - After a view was changed to `database none;`, `karictl reload <zone>` and the other commands for a zone of the database (also those of `karidns-signer`) no longer ask for a view when only one view still serves it (0.7.x, with a zone store: `zone exists in multiple views`).
+- `karictl dbstatus <zone>` lists every view that knows the zone, or says how many more there are (0.7.x, with a zone store: the views that had it in memory, or else the first 8), and calls a hidden zone `shadowed` when it is not in memory too (0.7.x: `applied`).
 - `karicheck db` and `karidns-zone` no longer warn that no interface has the addresses of a right `listen-on`, or that the server would listen nowhere (0.7.x: for every list but `any`).
 - A second `allow-transfer` or `allow-update` in one `zone` is a configuration error, as in BIND (0.7.x: the later one silently replaced the first).
 - `transfers-out 0;` means no limit, as in BIND (0.7.x: refused every transfer; to forbid transfers write `allow-transfer { none; };`).

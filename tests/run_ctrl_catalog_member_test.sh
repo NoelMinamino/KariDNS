@@ -8,7 +8,9 @@
 #   E  views that had zones of the database and say `database none;` now, with a zone store that still has their records: the member counts, after a reload and after a restart; the zone of
 #      the database in the last view is seen behind a hidden record in the first one.  A name that only the database has is that of the one view that serves it, also for a zone that comes
 #      later; it is hidden when no view takes zones from the database any more
-# SKIP (exit 0) without FreeBSD or root.  About 60 s.
+#   F  `dbstatus <zone>` of a zone that 12 views have, with a zone store: every view once, one that has it in memory too; "shadowed" with the reason for the views that hide it.
+#      30 views with long names, with a store and without: what does not fit is counted in the last line
+# SKIP (exit 0) without FreeBSD or root.  About 80 s.
 set -u
 DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$DIR/lib_proc.sh"
@@ -235,6 +237,46 @@ if ! command -v sqlite3 > /dev/null 2>&1 || ! [ -x "$LOADER" ] || ! "$LOADER" --
     none "no view" inner outer sharing; is "reconfig" "OK" reconfig
     _o=$(kc zonestatus solo.test); case $_o in *"result=shadowed (the view says "*) pass "no view takes zones from the database: $_o" ;; *) fail "no view takes zones from the database: $_o" ;; esac
     is "... notify" "ERROR zone is not served from the database (the view says" notify solo.test
+
+    echo "== F: dbstatus of a zone in many views"
+    ctrl_stop || fail "the server does not end"
+    addzone many.test 70
+    # many STORE N PAD [VIEW-WITH-A-SETTING STATEMENTS]...: N views v01<PAD> ... with the zones of the database; queries go to the first one
+    many() {
+        conf "$(echo "$DBO" | sed "s|store none;|store $1;|")"; _n=$2; _pad=$3; shift 3
+        sed -i '' -e '/^view /,$d' "$W/s.conf"
+        _i=1; while [ $_i -le $_n ]; do
+            _v=$(printf 'v%02d' $_i); _m=none; [ $_i = 1 ] && _m=any; _x=""
+            for _s in "$@"; do case $_s in "$_v "*) _x=${_s#* } ;; esac; done
+            echo "view \"$_v$_pad\" { match-clients { $_m; }; $_x };" >> "$W/s.conf"; _i=$((_i + 1))
+        done
+    }
+    loaded() { : > "$W/s.log"; "$KARIDNS" -f -c "$W/s.conf" > "$W/s.log" 2>&1 & PID=$!; { [ -n "$NOPQ" ] || ctrl_ready 'ready: remote control on' 30; } && kari_wait_log "$W/s.log" "\[DB\] initial load complete" 40 || fail "the server with many views does not start: $(tail -8 "$W/s.log")"; }
+    views() { grep "^zone $1[.] view " "$W/st.out" | sed "s/^zone $1[.] view \([^:]*\):.*/\1/" | sort | uniq | wc -l | tr -d " "; }
+    lines() { grep -c "^zone $1[.] view " "$W/st.out"; }
+    all12() { kc dbstatus many.test > "$W/st.out"; [ "$(lines many.test)" = 12 ] && [ "$(views many.test)" = 12 ] && ! grep -q "more view" "$W/st.out" && pass "$1: 12 views, each once" || fail "$1: $(lines many.test) lines of $(views many.test) views: $(cut -c1-120 "$W/st.out")"; }
+    says() { grep "^zone many.test. view $2: " "$W/st.out" | grep -q "serial 70, status $3" && pass "$1: $2: $3" || fail "$1: $2: not '$3': $(grep "view $2:" "$W/st.out")"; }
+    many "\"$W/store2\"" 12 ""; loaded
+    all12 "in the zone store"; says "in the zone store" v12 "applied (in the zone store, not in memory: it is attached when a query needs it)"
+    i=0; while kari_poll i 50 10; do "$DAG" @127.0.0.1 -p "$P" many.test SOA +short +tries=1 +time=2 2>/dev/null | grep -q " 70 " && break; sleep 0.2; i=$((i + 1)); done
+    all12 "one view has it in memory"; says "one view has it in memory" v01 "applied$"
+    many "\"$W/store2\"" 12 "" "v01 database none;" "v02 database none;" "v03 zone \"many.test\" { type master; file \"$W/z.zone\"; };"; is "reconfig" "OK" reconfig
+    for w in "after a reload" "after a restart"; do
+        all12 "$w"; says "$w" v01 'shadowed (the view says "database none;")'; says "$w" v02 'shadowed (the view says "database none;") (in the zone store, not in memory)'
+        says "$w" v03 "shadowed (hidden by a zone in karidns.conf)"; says "$w" v04 "applied "
+        kc dbstatus many.test v02 > "$W/st.out"; [ "$(lines many.test)" = 1 ] && pass "$w: one view when it is named" || fail "$w: dbstatus many.test v02: $(cat "$W/st.out")"
+        [ "$w" = "after a restart" ] || { ctrl_stop || fail "the server does not end"; loaded; }
+    done
+    # a reply has 8 KB: 30 views with names of 60 characters, and a zone name of 249
+    L=$(printf 'a%.0s' $(seq 1 60)); LONG="$L.$L.$L.$L.test"
+    addzone "$LONG" 80
+    for st in "\"$W/store3\"" none; do
+        ctrl_stop || fail "the server does not end"
+        many "$st" 30 "$(echo "$L" | cut -c1-57)"; loaded
+        kc dbstatus "$LONG" > "$W/st.out"; _l=$(lines "$LONG"); _k=$(sed -n '$s/^\.\.\. \([0-9]*\) more view(s) know the zone.*/\1/p' "$W/st.out")
+        [ -n "$_k" ] && [ "$_l" -gt 8 ] && [ $((_l + _k)) = 30 ] && [ "$(views "$LONG")" = "$_l" ] && [ "$(grep -c "serial 80, status applied" "$W/st.out")" = "$_l" ] && pass "store $([ "$st" = none ] && echo none || echo on): $_l views, and the last line says that there are $_k more" || fail "30 views, store $st: $_l lines, '$_k' more: $(cut -c1-40 "$W/st.out" | tail -3)"
+        [ "$(wc -c < "$W/st.out")" -lt 8192 ] || fail "the reply has $(wc -c < "$W/st.out") octets"
+    done
 fi
 ctrl_stop && pass "the server ends" || fail "the server does not end"
 echo "$CHECKS checks, $FAILS failed"
