@@ -903,7 +903,7 @@ static bool notify_queued(const char *view, const char *zone, time_t now, zdir_a
     if (zr.entry) {
       notify_entry(zr.entry, now, true);
       done = true;
-    } else if (zr.el && ap && !(ea && ea->serial == zdir_serial(zr.el)) && (zesh = atomic_load_explicit(&((zdir_elem_t *)zr.el)->sh, memory_order_acquire)) != NULL && zesh != sh) {
+    } else if (zr.el && ap && !(ea && ea->serial == zdir_serial(zr.el)) && (zesh = zdir_settings(zr.el, NULL)) != NULL && zesh != sh) {
       done = notify_from_apex(v->name, zone, ap, zesh);        /* (its settings are newer than those that went with the NOTIFY) */
     } else if (ap && !(ea && ea->serial == zdir_serial(zr.el))) {
       done = notify_from_apex(v->name, zone, ap, sh);

@@ -99,7 +99,19 @@ static void test_first_match(void) {
     M("", "! 192.0.2.5; any;", "192.0.2.5", NULL, -1);              /* "!" as a word of its own */
     M("", "!192.0.2.5; any;", "203.0.113.9", NULL, 1);
     M("", "any;", "203.0.113.9", NULL, 1);
-    M("", "none;", "203.0.113.9", NULL, 0);
+    /* `none` is `!any` and `!none` is `any` (BIND 9.20 lib/isccfg/aclconf.c): nothing behind it counts.  In a nested or named list that is no match of that list, and what follows it is looked at */
+    M("", "none;", "203.0.113.9", NULL, -1);
+    M("", "none; 203.0.113.9; any;", "203.0.113.9", NULL, -1);
+    M("", "none; key k1;", "203.0.113.9", "k1", -1);
+    M("", "NONE; any;", "203.0.113.9", NULL, -1);
+    M("", "203.0.113.9; none; any;", "203.0.113.9", NULL, 1);
+    M("", "!none;", "203.0.113.9", NULL, 1);
+    M("", "{ none; }; any;", "203.0.113.9", NULL, 1);
+    M("", "{ none; 203.0.113.9; };", "203.0.113.9", NULL, 0);
+    M("", "!{ none; 203.0.113.9; }; any;", "203.0.113.9", NULL, 1);
+    M("", "!{ !none; }; any;", "203.0.113.9", NULL, -1);
+    M("acl nobody { none; }; acl one { 203.0.113.9; nobody; none; any; };", "nobody; !nobody; one;", "203.0.113.9", NULL, 1);
+    M("acl nobody { none; }; acl one { 203.0.113.9; nobody; none; any; };", "nobody; !nobody; one;", "203.0.113.8", NULL, 0);
     M("", "", "203.0.113.9", NULL, 0);                              /* an empty list matches nobody */
     M("", "!any;", "203.0.113.9", NULL, -1);
     M("", "ANY;", "203.0.113.9", NULL, 1);                          /* the built-in names are not case sensitive */
@@ -300,6 +312,54 @@ static bool up_allowed(const server_config_t *cfg, const char *zone, const char 
     return z && zone_update_acl_allows_in_view(cfg, z, view, ip, key);
 }
 
+/* A zone of the database takes allow-transfer and allow-update from its settings only (docs/karidns.md): the lists of options and the view are no default for it, whether it has other settings or none at all.
+ * What its settings are is not known for one that has only been named: then acl-ceiling decides */
+static void test_database_zones(void) {
+    static const xfr_via_t tcp = { .transport = XFR_OVER_TCP, .port = 53 };
+    printf("[TEST] zones of the database: no default from options and the view\n");
+    server_config_t cfg;
+    char txt[2048];
+    static const char fmt[] = KEYS
+        "options { allow-transfer { any; }; allow-update { any; }; allow-query { 192.0.2.7; }; allow-notify { 192.0.2.8; }; database { driver sqlite3; database-file \"/x.db\"; %s }; };"
+        "view \"v1\" { match-clients { 127.0.0.0/8; }; allow-transfer { 192.0.2.0/24; }; allow-update { 192.0.2.0/24; }; };"
+        "view \"v2\" { match-clients { any; }; in-view-settings view; zone \"f.test\" { type master; file \"z\"; }; };";
+    snprintf(txt, sizeof(txt), fmt, "acl-ceiling { 192.0.2.1; key k1; };");
+    CHECK(parse_cfg(txt, &cfg));
+    zone_ext_t other;                        /* settings without a list */
+    memset(&other, 0, sizeof(other));
+    other.db_acl_ceiling = true;
+    const zone_config_t none = { .domain = "d.test.", .type = "master", .db = ZONE_DB_YES }, some = { .domain = "d.test.", .type = "master", .db = ZONE_DB_YES, .ext = &other },
+                        unseen = { .domain = "d.test.", .db = ZONE_DB_UNSEEN }, file = { .domain = "d.test.", .type = "master" };
+    static const char *const views[] = { "v1", "v2", NULL };
+    for (size_t v = 0; v < 3; v++) {
+        for (int k = 0; k < 2; k++) {
+            const char *const key = k ? "k1" : NULL;
+            CHECK(!zone_transfer_acl_allows_in_view(&cfg, &none, views[v], "192.0.2.1", key, &tcp) && !zone_update_acl_allows_in_view(&cfg, &none, views[v], "192.0.2.1", key));
+            CHECK(!zone_transfer_acl_allows_in_view(&cfg, &some, views[v], "192.0.2.1", key, &tcp) && !zone_update_acl_allows_in_view(&cfg, &some, views[v], "192.0.2.1", key));
+        }
+        CHECK(!config_acl_for(&cfg, &none, views[v], AML_ACL_TRANSFER) && !config_acl_for(&cfg, &none, views[v], AML_ACL_UPDATE));
+        CHECK(config_acl_for(&cfg, &none, views[v], AML_ACL_QUERY) == cfg.acl.query && config_acl_for(&cfg, &none, views[v], AML_ACL_NOTIFY) == cfg.acl.notify);      /* (these are) */
+        /* not known yet: within the ceiling it is worth reading the zone, and nobody else */
+        CHECK(zone_transfer_acl_allows_in_view(&cfg, &unseen, views[v], "192.0.2.1", NULL, &tcp) && zone_update_acl_allows_in_view(&cfg, &unseen, views[v], "192.0.2.1", NULL));
+        CHECK(zone_transfer_acl_allows_in_view(&cfg, &unseen, views[v], "198.51.100.1", "k1", &tcp) && !zone_transfer_acl_allows_in_view(&cfg, &unseen, views[v], "192.0.2.2", NULL, &tcp));
+        CHECK(!zone_update_acl_allows_in_view(&cfg, &unseen, views[v], "192.0.2.2", "k2"));
+    }
+    /* a zone of the file as before */
+    CHECK(zone_transfer_acl_allows_in_view(&cfg, &file, "v1", "192.0.2.2", NULL, &tcp) && zone_transfer_acl_allows_in_view(&cfg, &file, "v2", "198.51.100.1", NULL, &tcp) &&
+          zone_update_acl_allows_in_view(&cfg, &file, "v1", "192.0.2.2", NULL));
+    /* what a secondary of the database has received from its primary is on top of the same zone */
+    zone_config_t *const rx = zone_config_with_received_in_view("d.test.", "v1", &none, &other, &cfg, NULL, 0);
+    CHECK(rx && rx->db == ZONE_DB_YES && !zone_transfer_acl_allows_in_view(&cfg, rx, "v1", "192.0.2.1", NULL, &tcp));
+    free_zone_config(rx);
+    free_server_config_fields(&cfg);
+    /* no ceiling: nobody, known or not */
+    snprintf(txt, sizeof(txt), fmt, "");
+    CHECK(parse_cfg(txt, &cfg));
+    CHECK(!zone_transfer_acl_allows_in_view(&cfg, &none, "v1", "192.0.2.1", NULL, &tcp) && !zone_transfer_acl_allows_in_view(&cfg, &unseen, "v1", "192.0.2.1", "k1", &tcp) &&
+          !zone_update_acl_allows_in_view(&cfg, &unseen, "v1", "192.0.2.1", "k1"));
+    free_server_config_fields(&cfg);
+}
+
 static void test_inheritance(void) {
     printf("[TEST] zone > view > options\n");
     server_config_t cfg;
@@ -453,6 +513,73 @@ static void test_inheritance(void) {
         CHECK(!zone_notify_acl_allows(&cfg, zb, "__default__", "192.0.2.4", NULL));
     }
     free_server_config_fields(&cfg);
+}
+
+/* `none` in the flat lists (ecs-trusted-resolvers, acl-ceiling, the settings of database zones and received ones): `!any`, too */
+static void test_flat_none(void) {
+    printf("[TEST] none in the flat lists\n");
+    static const struct { const char *l[3]; int n; bool want; } c[] = {
+        { { "none" }, 1, false }, { { "none", "any" }, 2, false }, { { "none", "192.0.2.1" }, 2, false }, { { "192.0.2.1", "none" }, 2, true }, { { "!none" }, 1, true }, { { "!192.0.2.1", "!none" }, 2, false },
+    };
+    for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        acl_entry_t *p = acl_list_parse((char **)c[i].l, c[i].n);
+        CHECK(p && check_acl("192.0.2.1", (char **)c[i].l, c[i].n) == c[i].want && check_acl_bin("192.0.2.1", p, c[i].n) == c[i].want);
+        free(p);
+    }
+    server_config_t cfg;
+    CHECK(parse_cfg("acl nobody { none; }; acl one { 192.0.2.1; none; any; }; options { ecs-trusted-resolvers { !nobody; nobody; one; 192.0.2.3; }; };", &cfg));
+    CHECK(check_acl("192.0.2.1", cfg.ecs_trusted_resolvers, cfg.ecs_trusted_resolvers_count) && !check_acl("192.0.2.2", cfg.ecs_trusted_resolvers, cfg.ecs_trusted_resolvers_count) &&
+          check_acl("192.0.2.3", cfg.ecs_trusted_resolvers, cfg.ecs_trusted_resolvers_count));
+    free_server_config_fields(&cfg);
+}
+
+/* The flat lists look for keys without regard to the order, so nothing behind an outermost `none` or `!any` may be in them: the settings of a database zone and acl-ceiling; a zone of the file with
+ * transfer-acl-match / update-acl-match, which splits its list the same way.  In a nested list the two end that list only */
+static void test_none_ends_the_list(void) {
+    static const xfr_via_t tcp = { .transport = XFR_OVER_TCP, .port = 53 };
+    printf("[TEST] none and !any before a key: database zones, acl-ceiling, *-acl-match\n");
+    static const struct { const char *l; bool key, addr; } c[] = {        /* let in: signed with k1 from anywhere, 192.0.2.1 unsigned */
+        { "none; key k1; 192.0.2.1;", false, false }, { "!any; key k1; 192.0.2.1;", false, false }, { "! any; key k1;", false, false }, { "key k1;", true, false }, { "192.0.2.1; none; key k1;", false, true },
+        { "{ none; key k1; }; 192.0.2.1;", false, true }, { "{ none; }; key k1;", true, false }, { "!{ none; }; key k1;", true, false }, { "{ 192.0.2.1; !any; key k1; };", false, true },
+    };
+    static const char *const match[] = { "", "any", "all" };
+    for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        char txt[2048], err[200];
+        server_config_t cfg;
+        for (int m = 0; m < 3; m++) {
+            for (int file = 0; file < 2; file++) {
+                char set[512];
+                int o = snprintf(set, sizeof(set), "allow-transfer { %s }; allow-update { %s };", c[i].l, c[i].l);
+                if (m) snprintf(set + o, sizeof(set) - (size_t)o, " transfer-acl-match %s; update-acl-match %s;", match[m], match[m]);
+                snprintf(txt, sizeof(txt), KEYS "options { database { driver sqlite3; database-file \"/x.db\"; acl-ceiling { any; }; }; }; zone \"f.test\" { type master; file \"z\"; %s };", file ? set : "");
+                CHECK(parse_cfg(txt, &cfg));
+                zone_ext_shared_t *sh = file ? NULL : db_settings_parse(set, strlen(set), err, sizeof(err));
+                const zone_config_t db = { .domain = "d.test.", .type = "master", .db = ZONE_DB_YES, .ext = sh ? &sh->ext : NULL };
+                const zone_config_t *const z = file ? view_find_zone_config(cfg.views, "f.test") : &db;
+                CHECK(file || sh);
+                const bool k[2] = { zone_transfer_acl_allows_in_view(&cfg, z, NULL, "198.51.100.1", "k1", &tcp), zone_update_acl_allows_in_view(&cfg, z, NULL, "198.51.100.1", "k1") };
+                const bool a[2] = { zone_transfer_acl_allows_in_view(&cfg, z, NULL, "192.0.2.1", NULL, &tcp), zone_update_acl_allows_in_view(&cfg, z, NULL, "192.0.2.1", NULL) };
+                for (int u = 0; u < 2 && !(file && m == 2 && strstr(c[i].l, "}; key")); u++) {        /* (a zone of the file with `all` asks for both kinds; a nested list with nothing but `none` is one of addresses) */
+                    g_checks++;
+                    if (k[u] == c[i].key && a[u] == c[i].addr) continue;
+                    g_failed++;
+                    printf("  [FAIL] %s { %s } match '%s', %s zone: key %d, address %d\n", u ? "allow-update" : "allow-transfer", c[i].l, match[m], file ? "file" : "database", k[u], a[u]);
+                }
+                zone_ext_shared_unref(sh);
+                free_server_config_fields(&cfg);
+            }
+        }
+        /* the ceiling, over a zone that lets both in */
+        snprintf(txt, sizeof(txt), KEYS "options { database { driver sqlite3; database-file \"/x.db\"; acl-ceiling { %s }; }; };", c[i].l);
+        CHECK(parse_cfg(txt, &cfg));
+        static const char all[] = "allow-transfer { any; };";
+        zone_ext_shared_t *sh = db_settings_parse(all, sizeof(all) - 1, err, sizeof(err));
+        CHECK(sh != NULL);
+        const zone_config_t db = { .domain = "d.test.", .type = "master", .db = ZONE_DB_YES, .ext = sh ? &sh->ext : NULL };
+        CHECK(zone_transfer_acl_allows_in_view(&cfg, &db, NULL, "198.51.100.1", "k1", &tcp) == c[i].key && zone_transfer_acl_allows_in_view(&cfg, &db, NULL, "192.0.2.1", NULL, &tcp) == c[i].addr);
+        zone_ext_shared_unref(sh);
+        free_server_config_fields(&cfg);
+    }
 }
 
 static void test_flat_and_refs(void) {
@@ -631,9 +758,22 @@ static const struct { const char *list, *more; bool in, in_k1, in_k2, out, out_k
     { "192.0.2.0/24; ",                         "", true,  true,  true,  false, false, false, false },      /* (needs a ca-file with transport tls) */
     { "!key k2; any; ",                         "", true,  true,  false, true,  true,  false, false },
     { "192.0.2.0/24; ", "transfer-acl-match any; tsig-key k1;", true, true, true, false, true, false, true },      /* the only key named is the zone's tsig-key */
+    /* nobody: an empty list, also beside a tsig-key, and `none` in front of everything */
+    { "",                                       "", false, false, false, false, false, false, false },
+    { "",                  "tsig-key k1;",          false, false, false, false, false, false, false },
+    { "none; ",            "tsig-key k1;",          false, false, false, false, false, false, false },
+    { "none; key k1; 192.0.2.0/24; ",           "", false, false, false, false, false, false, false },
+    { "none; key k1; 192.0.2.0/24; ", "transfer-acl-match any;", false, false, false, false, false, false, false },
+    /* a key behind `none` is not named: with transport tls it proves nothing either */
+    { "any; none; key k1; ",                    "", true,  true,  true,  true,  true,  true,  false },
+    { "192.0.2.0/24; none; key k1; ", "transfer-acl-match any;", true, true, true, false, false, false, false },
+    /* `none` in a nested list ends that one only */
+    { "{ none; key k2; }; key k1; ",            "", false, true,  false, false, true,  false, true  },
+    { "!{ none; key k1; }; 192.0.2.0/24; key k1; ", "", true, true, true, false, true, false, true },
 };
 
-static void via_check(const server_config_t *cfg, const zone_config_t *z, const char *view, const char *path, size_t f, size_t l, bool flat) {
+/* also: k1 has to have signed beside an address of the list (the tsig-key of the zone behind an in-view one), and is then a proof over TLS */
+static void via_check_with(const server_config_t *cfg, const zone_config_t *z, const char *view, const char *path, size_t f, size_t l, bool flat, bool also) {
     const struct { const char *ip, *key; bool list; } who[] = {
         { IN, NULL, k_lists[l].in }, { IN, "k1", k_lists[l].in_k1 }, { IN, "k2", k_lists[l].in_k2 },
         { OUT, NULL, k_lists[l].out }, { OUT, "k1", k_lists[l].out_k1 }, { OUT, "k2", k_lists[l].out_k2 },
@@ -641,8 +781,8 @@ static void via_check(const server_config_t *cfg, const zone_config_t *z, const 
     for (size_t w = 0; w < sizeof(who) / sizeof(who[0]); w++) {
         for (int v = 0; v < NVIA; v++) {
             /* over a list with transport tls everybody has a certificate or has signed with a key that the list or the zone names (RFC 9103 7.5); another key of the configuration, k2, is none */
-            const bool proved = !k_front[f].tls || k_via[v].client_cert || (who[w].key && k_lists[l].names && strcmp(who[w].key, "k1") == 0);
-            const bool want = k_front[f].fits[v] && who[w].list && proved;
+            const bool proved = !k_front[f].tls || k_via[v].client_cert || (who[w].key && (k_lists[l].names || also) && strcmp(who[w].key, "k1") == 0);
+            const bool want = k_front[f].fits[v] && who[w].list && proved && (!also || (who[w].key && strcmp(who[w].key, "k1") == 0));
             const bool got = flat ? zone_transfer_acl_allows(cfg, z, who[w].ip, who[w].key, &k_via[v]) : zone_transfer_acl_allows_in_view(cfg, z, view, who[w].ip, who[w].key, &k_via[v]);
             g_checks++;
             if (got == want) continue;
@@ -652,6 +792,8 @@ static void via_check(const server_config_t *cfg, const zone_config_t *z, const 
         }
     }
 }
+
+static void via_check(const server_config_t *cfg, const zone_config_t *z, const char *view, const char *path, size_t f, size_t l, bool flat) { via_check_with(cfg, z, view, path, f, l, flat, false); }
 
 #define LISTEN "tls t { cert-file \"c\"; key-file \"k\"; ca-file \"ca\"; }; options { listen-on { any; }; listen-on tls t { any; }; listen-on port 854 tls t { any; }; "
 
@@ -731,6 +873,229 @@ static void test_transfer_port_transport(void) {
         zone_ext_shared_t *const later = db_settings_parse(set, strlen(set), err, sizeof(err));
         CHECK(later && later->ext.allow_transfer_only.port == 0 && later->ext.allow_transfer_only.transport == XFR_OVER_ANY);
         if (later) zone_ext_shared_unref(later);
+    }
+}
+
+/* A key that the list refuses is not a key of the list: the first element about it decides, and a negative match inside a nested list is no match */
+static void test_refused_key_is_not_listed(void) {
+    printf("[TEST] keys that the list takes, refuses and does not know\n");
+    static const struct { const char *l; bool listed; } c[] = {
+        { "key k1;", true }, { "192.0.2.0/24; key k1;", true }, { "any; key k1;", true }, { "!{ !192.0.2.0/24; any; }; key k1;", true }, { "key k1; !key k1;", true }, { "{ !key k1; }; key k1;", true },
+        { "{ { key k1; }; none; };", true }, { "!{ none; }; key k1;", true }, { "!key k2; key k1;", true },
+        { "!key k1; key k1;", false }, { "!key k1; { key k1; };", false }, { "!{ key k1; }; key k1;", false }, { "!{ !key k1; };", false }, { "!{ !{ key k1; }; };", false }, { "!{ !key k1; }; any;", false },
+        { "{ !key k1; key k1; };", false }, { "none; key k1;", false }, { "{ none; key k1; };", false }, { "key k2;", false }, { "any;", false },
+        /* the list never comes to the key: what stands in front of it refuses everybody, or everybody without another key */
+        { "!{ any; }; key k1;", false }, { "192.0.2.0/24; !{ any; }; key k1;", false }, { "192.0.2.0/24; !{ !key k2; any; }; key k1;", false }, { "192.0.2.0/24; !0.0.0.0/0; !::/0; key k1;", false }, { "192.0.2.0/24; { !{ any; }; }; key k1;", true },
+    };
+    for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        char txt[2048];
+        server_config_t cfg;
+        /* the list allows 192.0.2.7 unsigned; over TLS that is not enough, and a key that it refuses or does not name proves nothing */
+        snprintf(txt, sizeof(txt), KEYS LISTEN "}; zone \"z.test\" { type master; file \"z\"; allow-transfer { %s }; }; zone \"t.test\" { type master; file \"z\"; allow-transfer transport tls { %s 192.0.2.0/24; }; };", c[i].l, c[i].l);
+        CHECK(parse_cfg(txt, &cfg));
+        const zone_config_t *const z = config_find_zone_any_view(&cfg, "z.test"), *const t = config_find_zone_any_view(&cfg, "t.test");
+        const bool listed = aml_takes_key(z->ext->acl.transfer, "k1"), any = aml_lists_key(z->ext->acl.transfer);
+        const bool over_tls = zone_transfer_acl_allows_in_view(&cfg, t, NULL, IN, "k1", &k_via[S853]);
+        g_checks++;
+        if (listed != c[i].listed || any != (c[i].listed || strstr(c[i].l, "key k2") == c[i].l) || over_tls != c[i].listed) {
+            g_failed++;
+            printf("  [FAIL] { %s }: listed %d, some key %d, over TLS %d\n", c[i].l, listed, any, over_tls);
+        }
+        free_server_config_fields(&cfg);
+    }
+    /* the same with transfer-acl-match and update-acl-match, and beside another tsig-key of the zone */
+    static const char *const more[] = { "transfer-acl-match any; update-acl-match any;", "transfer-acl-match all; update-acl-match all;", "tsig-key k2;" };
+    for (size_t m = 0; m < 3; m++) {
+        static const char *const l[] = { "!{ any; }; key k1;", "!{ any; }; 192.0.2.0/24; key k1;" };
+        for (size_t i = 0; i < 2; i++) {
+            char txt[2048];
+            server_config_t cfg;
+            snprintf(txt, sizeof(txt), KEYS "zone \"z.test\" { type master; file \"z\"; allow-transfer { %s }; allow-update { %s }; %s };", l[i], l[i], more[m]);
+            CHECK(parse_cfg(txt, &cfg));
+            const zone_config_t *const z = config_find_zone_any_view(&cfg, "z.test");
+            CHECK(!zone_transfer_acl_allows_in_view(&cfg, z, NULL, OUT, "k1", &k_via[T53]) && !zone_update_acl_allows_in_view(&cfg, z, NULL, OUT, "k1"));
+            free_server_config_fields(&cfg);
+        }
+    }
+    CHECK(!aml_takes_key(NULL, "k1") && !aml_lists_key(NULL));
+}
+
+/* "This address and this key" as BIND writes it, both ways round, nested and by name: the key is asked for, though one of them has it in a negated element only.  So it is right beside another tsig-key of the zone, it is a proof over
+ * TLS, and karicheck and the configuration take the list for one with a key */
+static void test_address_and_key(void) {
+    printf("[TEST] address and key in one list, beside a tsig-key and over TLS\n");
+    static const struct { const char *l; bool in, in_k1, k1, unsigned_too; } c[] = {      /* from IN unsigned / signed with k1 in a plain list; is k1 a key of the list; does it let IN in unsigned */
+        { "!{ !key k1; any; }; 192.0.2.0/24;", false, true, true, false }, { "!{ !192.0.2.0/24; any; }; key k1;", false, true, true, false }, { "{ !{ !key k1; any; }; 192.0.2.0/24; };", false, true, true, false },
+        { "both;", false, true, true, false }, { "!notk1; 192.0.2.0/24;", false, true, true, false }, { "!{ !{ key k1; }; any; }; { 192.0.2.7; };", false, true, true, false },
+        { "192.0.2.7; !key k1; key k1;", true, true, false, true }, { "!key k1; 192.0.2.0/24;", true, false, false, true }, { "!{ !key k1; }; 192.0.2.0/24;", true, true, false, true }, { "!{ key k1; any; }; 192.0.2.0/24;", false, false, false, false },
+    };
+    for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        char txt[4096], where[200];
+        server_config_t cfg;
+        /* in options and in a view: the list of a zone cannot name an acl with a negated key */
+        snprintf(txt, sizeof(txt), KEYS "acl both { !{ !key k1; any; }; 192.0.2.0/24; }; acl notk1 { !key k1; any; }; tls t { cert-file \"c\"; key-file \"k\"; ca-file \"ca\"; }; options { listen-on { any; }; listen-on tls t { any; }; allow-transfer { %s }; };"
+                 "view \"v1\" { match-clients { none; }; zone \"p.test\" { type master; file \"z\"; }; zone \"k.test\" { type master; file \"z\"; tsig-key k2; }; };"
+                 "view \"v2\" { match-clients { none; }; in-view-settings view; allow-transfer transport tls { %s }; zone \"t.test\" { type master; file \"z\"; }; zone \"k.test\" { in-view \"v1\"; allow-transfer { %s }; }; };", c[i].l, c[i].l, c[i].l);
+        const bool parsed = parse_cfg(txt, &cfg);
+        CHECK(parsed);
+        if (!parsed) continue;
+        const zone_config_t *const p = config_find_zone_any_view(&cfg, "p.test"), *const k = config_find_zone_any_view(&cfg, "k.test"), *const t = config_find_zone_any_view(&cfg, "t.test");
+        const bool got[] = {
+            zone_transfer_acl_allows_in_view(&cfg, p, "v1", IN, NULL, &k_via[T53]) == c[i].in, zone_transfer_acl_allows_in_view(&cfg, p, "v1", IN, "k1", &k_via[T53]) == c[i].in_k1,
+            !zone_transfer_acl_allows_in_view(&cfg, p, "v1", OUT, "k1", &k_via[T53]),
+            /* the zone has another tsig-key: its own list there and the list of an in-view zone */
+            !zone_transfer_acl_allows_in_view(&cfg, k, "v1", IN, NULL, &k_via[T53]), zone_transfer_acl_allows_in_view(&cfg, k, "v1", IN, "k1", &k_via[T53]) == c[i].k1,
+            !zone_transfer_acl_allows_in_view(&cfg, k, "v2", IN, NULL, &k_via[T53]), zone_transfer_acl_allows_in_view(&cfg, k, "v2", IN, "k1", &k_via[T53]) == c[i].k1,
+            /* over TLS */
+            !zone_transfer_acl_allows_in_view(&cfg, t, "v2", IN, NULL, &k_via[S853]), zone_transfer_acl_allows_in_view(&cfg, t, "v2", IN, "k1", &k_via[S853]) == c[i].k1,
+            zone_transfer_acl_allows_in_view(&cfg, t, "v2", IN, NULL, &k_via[S853C]) == c[i].in, !zone_transfer_acl_allows_in_view(&cfg, t, "v2", OUT, "k1", &k_via[S853]),
+            aml_takes_key(cfg.acl.transfer, "k1") == c[i].k1, aml_lists_key(cfg.acl.transfer) == c[i].k1, aml_admits_unsigned(cfg.acl.transfer) == c[i].unsigned_too, !aml_takes_key(cfg.acl.transfer, "k2"),
+            config_tsig_key_used(&cfg, "k1", where, sizeof(where)),
+        };
+        for (size_t g = 0; g < sizeof(got) / sizeof(got[0]); g++) {
+            g_checks++;
+            if (got[g]) continue;
+            g_failed++;
+            printf("  [FAIL] { %s }: check %zu\n", c[i].l, g);
+        }
+        free_server_config_fields(&cfg);
+    }
+}
+
+/* in-view-settings view, a list of the stub's own: over a database zone it decides alone.  Over a zone of the file the zone's tsig-key is no way in by itself, but what a request that comes by an address of the list has to be signed
+ * with, as in 0.7 (or a key of the list).  A stub without a list leaves the zone's list and key as they are */
+static void test_stub_list(void) {
+    printf("[TEST] the allow-transfer of an in-view zone and the tsig-key of the zone it shares\n");
+    static const char *const owner[] = {      /* the zone in v1; the last three come at run time (the settings of a primary, a zone of the database, the settings of a primary of 0.7) */
+        "type master; file \"z\"; tsig-key k1;", "type master; file \"z\"; tsig-key k1; allow-transfer { 192.0.2.0/24; };", "type slave; masters { 198.51.100.9; }; tsig-key k1;",
+        "type slave; masters { 198.51.100.9; }; tsig-key k1;", "", "type slave; masters { 198.51.100.9; }; tsig-key k1;",
+    };
+    for (size_t o = 0; o < sizeof(owner) / sizeof(owner[0]); o++) {
+        const bool rx = o == 3 || o == 5, db = o == 4;
+        for (size_t f = 0; f < sizeof(k_front) / sizeof(k_front[0]); f++) {
+            for (size_t l = 0; l < sizeof(k_lists) / sizeof(k_lists[0]); l++) {
+                if (k_lists[l].more[0] != '\0') continue;
+                char txt[2048], own[200] = "", out[2048], err[200] = "", front[64];
+                if (!db) snprintf(own, sizeof(own), "zone \"n.test\" { %s };", owner[o]);
+                snprintf(txt, sizeof(txt), KEYS LISTEN "%s };"
+                         "view \"v1\" { match-clients { 127.0.0.1; }; %s };"
+                         "view \"v2\" { match-clients { any; }; in-view-settings view; zone \"n.test\" { in-view \"v1\"; allow-transfer %s { %s}; }; };"
+                         "view \"v3\" { match-clients { any; }; in-view-settings view; zone \"n.test\" { in-view \"v1\"; }; };",
+                         db ? "database { driver sqlite3; database-file \"/x.db\"; acl-ceiling { any; key k1; key k2; }; };" : "", own, k_front[f].front, k_lists[l].list);
+                server_config_t cfg;
+                const bool parsed = parse_cfg(txt, &cfg);
+                CHECK(parsed);
+                if (!parsed) continue;
+                const zone_config_t *z = db ? NULL : config_find_zone_any_view(&cfg, "n.test");
+                zone_ext_shared_t *sh = NULL;
+                zone_config_t *merged = NULL, dz = { .domain = (char *)"n.test.", .type = (char *)"slave", .db = ZONE_DB_YES };
+                if (rx || db) {      /* what a primary has sent; the metadata of a secondary of the database */
+                    const char *const set = o == 3 ? "allow-transfer { 192.0.2.0/24; };\n" KARIDNS_SETTINGS_WHOLE : rx ? "allow-transfer { 192.0.2.0/24; };\n" : "masters { 198.51.100.9; }; tsig-key \"k1\"; allow-transfer { 192.0.2.0/24; };";
+                    sh = db_settings_parse(set, strlen(set), err, sizeof(err));
+                    CHECK(sh != NULL);
+                    if (!sh) { free_server_config_fields(&cfg); continue; }
+                    if (rx) merged = zone_config_with_received("n.test.", z, &sh->ext, &cfg, err, sizeof(err));
+                    else dz.ext = &sh->ext;
+                    z = rx ? merged : &dz;
+                }
+                CHECK(z && zext(z)->tsig_key);
+                const bool cond = !db && (k_lists[l].list[0] == 0 || strpbrk(k_lists[l].list, ".") || strstr(k_lists[l].list, "any") || strstr(k_lists[l].list, "none"));
+                via_check_with(&cfg, z, "v2", db ? "a stub over a database zone" : rx ? "a stub over received settings" : "a stub over a zone of the file", f, l, false, cond);
+                /* the secondaries behind this view are told the same */
+                const size_t len = zone_settings_render_in_view(&cfg, z, "v2", false, out, sizeof(out));
+                CHECK(len > 0 && len < sizeof(out) && strstr(out, "allow-transfer"));
+                if (!strstr(k_lists[l].list, "k1")) CHECK((strstr(out, "k1") != NULL) == (cond && k_lists[l].in && !strstr(k_lists[l].list, "!")));
+                if (k_lists[l].in && !strstr(k_lists[l].list, "!")) CHECK(strstr(out, xfr_only_text(&(xfr_only_t){ 0, XFR_OVER_ANY }, front, sizeof(front))) != NULL);
+                /* through the owner's view, and one whose stub has no list: the key counts where it always did */
+                for (int v = 0; v < 2; v++) {
+                    const char *const view = v ? "v3" : "v1";
+                    const bool in = zone_transfer_acl_allows_in_view(&cfg, z, view, IN, NULL, &k_via[T53]), in_k1 = zone_transfer_acl_allows_in_view(&cfg, z, view, IN, "k1", &k_via[T53]),
+                               out_k1 = zone_transfer_acl_allows_in_view(&cfg, z, view, OUT, "k1", &k_via[T53]);
+                    CHECK(in == (o == 3 || db) && in_k1 && out_k1 == (o == 0 || o == 2));
+                }
+                free_zone_config(merged);
+                zone_ext_shared_unref(sh);
+                free_server_config_fields(&cfg);
+            }
+        }
+    }
+    /* transfer-acl-match and update-acl-match of the zone go with the list of the stub, but `any` not with one that has a negated key: the key that it refuses is refused.  (`all` finds no key that it takes) */
+    for (int m = 0; m < 3; m++) {
+        static const char *const match[] = { "", "transfer-acl-match any; update-acl-match any;", "transfer-acl-match all; update-acl-match all;" };
+        char txt[2048];
+        server_config_t cfg;
+        snprintf(txt, sizeof(txt), KEYS "view \"v1\" { match-clients { none; }; zone \"n.test\" { type master; file \"z\"; allow-transfer { none; }; allow-update { none; }; %s }; zone \"o.test\" { type master; file \"z\"; %s }; };"
+                 "view \"v2\" { match-clients { any; }; in-view-settings view; zone \"n.test\" { in-view \"v1\"; allow-transfer { !key k1; 192.0.2.0/24; }; allow-update { !key k1; 192.0.2.0/24; }; };"
+                 " zone \"o.test\" { in-view \"v1\"; allow-transfer { 192.0.2.0/24; key k1; }; allow-update { 192.0.2.0/24; key k1; }; }; };", match[m], match[m]);
+        CHECK(parse_cfg(txt, &cfg));
+        for (int u = 0; u < 2; u++) {
+            const zone_config_t *const z = config_find_zone_any_view(&cfg, u ? "o.test" : "n.test");
+            static const char *const key[] = { NULL, "k1", "k2" };
+            for (int k = 0; k < 6; k++) {
+                const char *const ip = k < 3 ? IN : OUT;
+                const bool in = k < 3, k1 = k % 3 == 1, want = !u ? m < 2 && in && !k1 : m == 2 ? in && k1 : in || k1;
+                CHECK(zone_transfer_acl_allows_in_view(&cfg, z, "v2", ip, key[k % 3], &k_via[T53]) == want && zone_update_acl_allows_in_view(&cfg, z, "v2", ip, key[k % 3]) == want);
+            }
+        }
+        free_server_config_fields(&cfg);
+    }
+    /* a key that the stub refuses is not let in as the tsig-key of the zone, whatever its transfer-acl-match */
+    for (int m = 0; m < 3; m++) {
+        static const char *const match[] = { "", "transfer-acl-match any;", "transfer-acl-match all;" };
+        char txt[2048];
+        server_config_t cfg;
+        snprintf(txt, sizeof(txt), KEYS "view \"v1\" { match-clients { none; }; zone \"n.test\" { type master; file \"z\"; tsig-key k1; %s }; };"
+                 "view \"v2\" { match-clients { any; }; in-view-settings view; zone \"n.test\" { in-view \"v1\"; allow-transfer { !key k1; 192.0.2.0/24; }; }; };", match[m]);
+        CHECK(parse_cfg(txt, &cfg));
+        const zone_config_t *const z = config_find_zone_any_view(&cfg, "n.test");
+        CHECK(!zone_transfer_acl_allows_in_view(&cfg, z, "v2", IN, "k1", &k_via[T53]) && zone_transfer_acl_allows_in_view(&cfg, z, "v2", IN, NULL, &k_via[T53]) == (m == 1));
+        free_server_config_fields(&cfg);
+    }
+    /* `any` of a zone of the database is for the list in its settings, not for that of the stub, and is not sent for it */
+    {
+        char out[1024], err[200] = "";
+        server_config_t cfg;
+        CHECK(parse_cfg(KEYS "options { database { driver sqlite3; database-file \"/x.db\"; acl-ceiling { any; }; }; }; view \"v1\" { match-clients { none; }; };"
+                        "view \"v2\" { match-clients { any; }; in-view-settings view; zone \"n.test\" { in-view \"v1\"; allow-transfer { !192.0.2.7; 192.0.2.0/24; key k1; }; allow-update { !192.0.2.7; 192.0.2.0/24; key k1; }; }; };", &cfg));
+        static const char set[] = "allow-transfer { none; }; transfer-acl-match any; update-acl-match any;";
+        zone_ext_shared_t *const sh = db_settings_parse(set, sizeof(set) - 1, err, sizeof(err));
+        CHECK(sh != NULL);
+        const zone_config_t dz = { .domain = (char *)"n.test.", .type = (char *)"master", .db = ZONE_DB_YES, .ext = sh ? &sh->ext : NULL };
+        CHECK(!zone_transfer_acl_allows_in_view(&cfg, &dz, "v2", IN, "k1", &k_via[T53]) && zone_transfer_acl_allows_in_view(&cfg, &dz, "v2", OUT, "k1", &k_via[T53]) && zone_transfer_acl_allows_in_view(&cfg, &dz, "v2", "192.0.2.8", NULL, &k_via[T53]));
+        CHECK(!zone_update_acl_allows_in_view(&cfg, &dz, "v2", IN, "k1") && zone_update_acl_allows_in_view(&cfg, &dz, "v2", OUT, "k1") && zone_update_acl_allows_in_view(&cfg, &dz, "v2", "192.0.2.8", NULL));
+        CHECK(zone_settings_render_in_view(&cfg, &dz, "v2", false, out, sizeof(out)) > 0 && !strstr(out, "-match any"));
+        zone_ext_shared_unref(sh);
+        free_server_config_fields(&cfg);
+    }
+    /* `any` of the zone takes the condition away, and the key is not named then; one that came from the primary goes with its list only */
+    for (int m = 0; m < 4; m++) {
+        static const char *const own[] = { "", "transfer-acl-match any;", "transfer-acl-match all;", "" };
+        char txt[2048], out[1024], err[200] = "";
+        server_config_t cfg;
+        snprintf(txt, sizeof(txt), KEYS "view \"v1\" { match-clients { none; }; zone \"n.test\" { type slave; masters { 198.51.100.9; }; tsig-key k1; %s }; };"
+                 "view \"v2\" { match-clients { any; }; in-view-settings view; zone \"n.test\" { in-view \"v1\"; allow-transfer { 192.0.2.0/24; }; }; };", own[m]);
+        CHECK(parse_cfg(txt, &cfg));
+        const zone_config_t *z = config_find_zone_any_view(&cfg, "n.test");
+        static const char set[] = "allow-transfer { 10.0.0.0/8; key \"k2\"; };\ntransfer-acl-match any;\n" KARIDNS_SETTINGS_WHOLE;
+        zone_ext_shared_t *const sh = m == 3 ? db_settings_parse(set, sizeof(set) - 1, err, sizeof(err)) : NULL;
+        zone_config_t *const merged = sh ? zone_config_with_received("n.test.", z, &sh->ext, &cfg, err, sizeof(err)) : NULL;
+        CHECK(m != 3 || merged);
+        if (merged) z = merged;
+        CHECK(zone_transfer_acl_allows_in_view(&cfg, z, "v2", IN, NULL, &k_via[T53]) == (m == 1) && zone_transfer_acl_allows_in_view(&cfg, z, "v2", IN, "k1", &k_via[T53]) &&
+              zone_transfer_acl_allows_in_view(&cfg, z, "v2", IN, "k2", &k_via[T53]) == (m == 1) && !zone_transfer_acl_allows_in_view(&cfg, z, "v2", OUT, "k1", &k_via[T53]));
+        CHECK(m != 3 || zone_transfer_acl_allows_in_view(&cfg, z, "v1", OUT, "k2", &k_via[T53]));
+        CHECK(zone_settings_render_in_view(&cfg, z, "v2", false, out, sizeof(out)) > 0 && (strstr(out, "k1") != NULL) == (m != 1) && (strstr(out, "-match any") != NULL) == (m == 1));
+        free_zone_config(merged);
+        zone_ext_shared_unref(sh);
+        free_server_config_fields(&cfg);
+    }
+    /* a stub over TLS needs a key or a ca-file; the zone's tsig-key is one where it is asked for */
+    for (int m = 0; m < 3; m++) {
+        static const char *const own[] = { "", "tsig-key k1; transfer-acl-match any;", "tsig-key k1;" };
+        char txt[2048];
+        snprintf(txt, sizeof(txt), KEYS "tls t { cert-file \"c\"; key-file \"k\"; }; options { listen-on tls t { any; }; }; view \"v1\" { match-clients { none; }; zone \"n.test\" { type master; file \"z\"; %s }; };"
+                 "view \"v2\" { match-clients { any; }; in-view-settings view; zone \"n.test\" { in-view \"v1\"; allow-transfer transport tls { any; }; }; };", own[m]);
+        CHECK(rejects(txt) == (m < 2));
     }
 }
 
@@ -868,10 +1233,16 @@ int main(void) {
     test_localhost_localnets();
     test_errors();
     test_inheritance();
+    test_database_zones();
+    test_flat_none();
+    test_none_ends_the_list();
     test_flat_and_refs();
     test_text_paths_agree();
     test_no_address_text();
     test_transfer_port_transport();
+    test_refused_key_is_not_listed();
+    test_address_and_key();
+    test_stub_list();
     test_client_cert();
     test_transfer_front_errors();
     printf("[*] %d checks, %d failed\n", g_checks, g_failed);

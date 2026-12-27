@@ -8,6 +8,7 @@
 # Output, one line:
 #   rcode=<n> ext=<version of the option in the first response|none> soa=<SOA RRs outside CLASS 65302 in the transfer> \
 #   seq=<record sequence> settings=<text of the SETTINGS record, | for a newline|none> soaset=<flags/count|none>
+#   trusted=<entries of the ECS_TRUSTED records (65407), separated by commas|none>
 # seq: S = a SOA, <type> = a CLASS 65302 record of that TYPE (65401-65409), r = other RRs (consecutive ones count once).
 # TYPE 65406 wrappers are listed as "65406(<orig type>)".  No dependencies beyond core Perl.
 use strict;
@@ -60,7 +61,7 @@ sub skip_name {
 
 my ($first_rcode, $ext, $settings, $soaset) = (undef, 'none', 'none', 'none');
 my ($soas, $msgs) = (0, 0);
-my @seq;
+my (@seq, @trusted);
 READ: while (1) {
     my $lenb = read_exact(2);
     last unless defined $lenb;
@@ -82,6 +83,7 @@ READ: while (1) {
                 my $tag = $type;
                 if ($type == 65406 && $rdlen >= 2) { $tag = sprintf('65406(%d)', unpack('n', $rd)); }
                 if ($type == 65408) { ($settings = $rd) =~ s/\n/|/g; }
+                if ($type == 65407) { push @trusted, unpack('C/(C/a)', $rd); }
                 if ($type == 65409 && $rdlen == 3) { $soaset = sprintf('%d/%d', ord($rd), unpack('n', substr($rd, 1, 2))); }
                 push @seq, $tag;
             } elsif ($type == 6) {
@@ -104,5 +106,5 @@ READ: while (1) {
     last READ if $rcode != 0;
     last READ if $soas >= 2 || ($kind eq 'IXFR' && $soas >= 1 && $an == 1);
 }
-printf("rcode=%s ext=%s soa=%d seq=%s settings=%s soaset=%s\n", $first_rcode // 'none', $ext, $soas, join(',', @seq), $settings,
-       $soaset);
+printf("rcode=%s ext=%s soa=%d seq=%s settings=%s soaset=%s trusted=%s\n", $first_rcode // 'none', $ext, $soas, join(',', @seq), $settings,
+       $soaset, @trusted ? join(',', @trusted) : 'none');

@@ -47,7 +47,7 @@ test_crash_record	8
 test_presigned	1
 test_query_engine_expanded	9
 test_query_engine_protocol	0
-test_response_cache	0
+test_response_cache	15
 test_rfc_vectors	0
 test_rrl_engine	1
 test_said_once	1
@@ -74,6 +74,7 @@ tests/run_alias_cookie_refresh_test.sh	44
 tests/run_also_notify_test.sh	12
 tests/run_any_rrsig_query_test.sh	1
 tests/run_aux_wake_test.sh	6
+tests/run_axfr_letter_case_test.sh	5
 tests/run_axfr_multikey_tsig_test.sh	1
 tests/run_axfr_stall_reload_test.sh	14
 tests/run_bind_acl_test.sh	3
@@ -293,6 +294,8 @@ tests/run_ds_delegation_test.sh	1
 tests/run_dst_port_test.sh	11
 tests/run_dynamic_update_test.sh	2
 tests/run_edns_expire_test.sh	25
+tests/run_ext_axfr_tag_answers_test.sh	80
+tests/run_ext_axfr_transfer_acl_test.sh	40
 tests/run_ext_axfr_v3_test.sh	12
 tests/run_extended_axfr_test.sh	10
 tests/run_formerr_bind_compat_test.sh	3

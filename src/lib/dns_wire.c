@@ -78,6 +78,7 @@ static inline bool suffix_equals(const uint8_t *packet_buf, uint16_t offset, uin
         if (p >= stop) return false;
         // パケット側が圧縮ポインタの場合はジャンプ
         if ((*p & 0xC0) == 0xC0) {
+            if (stop - p < 2) return false;      /* (the second octet is not part of the answer) */
             uint16_t next_offset = ((*p & 0x3F) << 8) | *(p + 1);
             // 無限ループや未来へのジャンプを防止 (オフセットが真に減少すること)
             if (next_offset >= offset) return false;
@@ -91,6 +92,7 @@ static inline bool suffix_equals(const uint8_t *packet_buf, uint16_t offset, uin
         
         uint8_t len = *p;
         p++; n++;
+        if (len > stop - p) return false;
 
         // ラベルの文字列比較 (case-insensitive)
         for (uint8_t i = 0; i < len; i++) {
@@ -103,7 +105,7 @@ static inline bool suffix_equals(const uint8_t *packet_buf, uint16_t offset, uin
     }
 
     // name 側が終端(0)に達した場合、パケット側も最終的に 0 に到達しなければならない
-    while (p < stop && (*p & 0xC0) == 0xC0) {
+    while (stop - p >= 2 && (*p & 0xC0) == 0xC0) {
         uint16_t next_offset = ((*p & 0x3F) << 8) | *(p + 1);
         if (next_offset >= offset) return false;
         offset = next_offset;
@@ -113,7 +115,46 @@ static inline bool suffix_equals(const uint8_t *packet_buf, uint16_t offset, uin
     return p < stop && *p == 0;
 }
 
-int compress_name(uint8_t *packet_buf, uint16_t *offset, const uint8_t *name, compress_ctx_t *ctx, size_t max_len) {
+/* (memcmp() and memcpy() of the library cost more than the few octets of a name) */
+static inline bool octets_same(const uint8_t *a, const uint8_t *b, size_t n) {
+    uint64_t x, y;
+    if (n < 8) {
+        for (size_t i = 0; i < n; i++)
+            if (a[i] != b[i]) return false;
+        return true;
+    }
+    for (size_t i = 0; i + 8 < n; i += 8) {
+        memcpy(&x, a + i, 8);
+        memcpy(&y, b + i, 8);
+        if (x != y) return false;
+    }
+    memcpy(&x, a + n - 8, 8);
+    memcpy(&y, b + n - 8, 8);
+    return x == y;
+}
+
+/* suffix_equals() for the same letters: "a" is not "A" */
+static inline bool suffix_same(const uint8_t *packet_buf, uint16_t offset, uint16_t end, const uint8_t *name) {
+    const uint8_t *p = packet_buf + offset, *const stop = packet_buf + end;
+    while (p < stop) {
+        if ((*p & 0xC0) == 0xC0) {
+            if (stop - p < 2) return false;
+            const uint16_t next = (uint16_t)((*p & 0x3F) << 8 | p[1]);
+            if (next >= offset) return false;
+            offset = next;
+            p = packet_buf + offset;
+            continue;
+        }
+        const size_t n = 1 + (size_t)*name;
+        if (*p != *name || n > (size_t)(stop - p) || !octets_same(p, name, n)) return false;
+        if (n == 1) return true;
+        p += n;
+        name += n;
+    }
+    return false;
+}
+
+static inline __attribute__((always_inline)) int compress_labels(uint8_t *packet_buf, uint16_t *offset, const uint8_t *name, compress_ctx_t *ctx, size_t max_len, const bool keep_case) {
     const uint8_t *labels[128];
     int label_count = 0;
     const uint8_t *s = name;
@@ -155,7 +196,8 @@ int compress_name(uint8_t *packet_buf, uint16_t *offset, const uint8_t *name, co
             // 【重要】自分自身または未来のオフセットを指している場合は絶対に無視する
             if (entry->offset >= *offset || entry->offset >= 0x4000) continue; 
             
-            if (entry->hash == hash && suffix_equals(packet_buf, entry->offset, *offset, label)) {
+            if (entry->hash == hash &&
+                (keep_case ? suffix_same(packet_buf, entry->offset, *offset, label) : suffix_equals(packet_buf, entry->offset, *offset, label))) {
                 if ((size_t)(*offset + 2) > max_len) return -1;
                 uint16_t ptr = 0xC000 | entry->offset;
                 packet_buf[(*offset)++] = ptr >> 8;
@@ -197,6 +239,142 @@ int compress_name(uint8_t *packet_buf, uint16_t *offset, const uint8_t *name, co
     if ((size_t)(*offset + 1) > max_len) return -1;
     packet_buf[(*offset)++] = 0;
     return 0;
+}
+
+/* ---- the names of a zone transfer ----
+ * In a transfer the name behind the first label is nearly always that of the record before, or the owner of the record before itself (the name server of a delegation); compress_labels() made its hash and looked for it
+ * again for every record, two thirds of the time of a transfer.  What was found or written for it is remembered here, so that only the first label is looked for. */
+void compress_seen_reset(compress_seen_t *seen) {
+    for (int i = 0; i < COMPRESS_UP; i++) seen->up[i].len = 0;
+    seen->last[0].up = seen->last[1].up = -1;
+    seen->oldest = 0;
+}
+
+/* false: no room */
+static inline bool octets_put(uint8_t *buf, uint16_t *offset, const uint8_t *b, size_t n, size_t max_len) {
+    if (*offset + n > max_len) return false;
+    uint8_t *const a = buf + *offset;
+    uint64_t x;
+    if (n < 8) {
+        for (size_t i = 0; i < n; i++) a[i] = b[i];
+    } else {
+        for (size_t i = 0; i + 8 < n; i += 8) {
+            memcpy(&x, b + i, 8);
+            memcpy(a + i, &x, 8);
+        }
+        memcpy(&x, b + n - 8, 8);
+        memcpy(a + n - 8, &x, 8);
+    }
+    *offset = (uint16_t)(*offset + n);
+    return true;
+}
+
+static inline bool pointer_put(uint8_t *buf, uint16_t *offset, uint16_t to, size_t max_len) {
+    const uint8_t p[2] = { (uint8_t)(0xC0 | to >> 8), (uint8_t)to };
+    return octets_put(buf, offset, p, 2, max_len);
+}
+
+/* neighbours in a zone differ in the last letter of the label first */
+static inline bool label_same(const uint8_t *a, const uint8_t *b) { return *a == *b && a[*a] == b[*a] && octets_same(a + 1, b + 1, *a); }
+
+/* the hash of a name goes on from that of the rest behind its first label (compress_labels() makes the same) */
+static inline uint32_t label_hash(uint32_t h, const uint8_t *label) {
+    for (int j = *label; j > 0; j--) {
+        uint8_t c = label[j];
+        if (c >= 'A' && c <= 'Z') c |= 0x20;
+        h = (h ^ c) * 16777619u;
+    }
+    return (h ^ *label) * 16777619u;
+}
+
+/* What is written for one of the two last names when it comes again */
+static inline bool last_put(uint8_t *buf, uint16_t *offset, const compress_seen_t *seen, int i, size_t max_len) {
+    return seen->last[i].ptr ? pointer_put(buf, offset, seen->last[i].at, max_len)
+                             : octets_put(buf, offset, buf + seen->last[i].at, (size_t)(seen->last[i].end - seen->last[i].at), max_len);
+}
+
+/* The first label of a name whose rest is known.  1: the whole name was there and a pointer is written; 0: the label is written, *entered: and it is in the table; -1: no room */
+static inline int first_label(uint8_t *buf, uint16_t *offset, const uint8_t *name, uint32_t hash, compress_ctx_t *ctx, size_t max_len, bool *entered) {
+    compress_entry_t *empty = NULL;
+    *entered = false;
+    for (uint32_t k = 0; k < MAX_PROBE_DEPTH; k++) {
+        compress_entry_t *const e = &ctx->table[(hash + k) & COMPRESS_HASH_MASK];
+        if (e->generation != ctx->current_generation) {
+            empty = e;
+            break;
+        }
+        if (e->offset >= *offset || e->offset >= 0x4000) continue;
+        if (e->hash == hash && suffix_same(buf, e->offset, *offset, name)) return pointer_put(buf, offset, e->offset, max_len) ? 1 : -1;
+    }
+    const uint16_t at = *offset;
+    if (!octets_put(buf, offset, name, 1 + (size_t)*name, max_len)) return -1;
+    if (empty && at < 0x4000) {
+        empty->generation = ctx->current_generation;
+        empty->hash = hash;
+        empty->offset = at;
+        *entered = true;
+    }
+    return 0;
+}
+
+static int compress_seen(uint8_t *buf, uint16_t *offset, const uint8_t *name, compress_ctx_t *ctx, size_t max_len) {
+    if (*name == 0) return compress_labels(buf, offset, name, ctx, max_len, true);
+    compress_seen_t *const seen = ctx->seen;
+    const uint16_t start = *offset;
+    const uint8_t *const rest = name + 1 + *name, *end = rest;
+    while (*end) end += 1 + *end;
+    const size_t len = (size_t)(end - rest) + 1;
+    const int slot = (int)((rest[0] * 7u + rest[rest[0]] * 3u + rest[rest[0] ? 1 : 0] + (unsigned)len) % COMPRESS_UP);
+    bool entered;
+    if (seen->up[slot].len == len && octets_same(seen->up[slot].name, rest, len)) {
+        for (int i = 0; i < 2; i++) {                    /* one of the two last again: the next RR of the owner */
+            if (seen->last[i].up != slot || !label_same(buf + seen->last[i].at, name)) continue;
+            seen->oldest = (uint8_t)(1 - i);
+            return last_put(buf, offset, seen, i, max_len) ? 0 : -1;
+        }
+        const uint32_t hash = label_hash(seen->up[slot].hash, name);
+        const int r = first_label(buf, offset, name, hash, ctx, max_len, &entered);
+        if (r != 0) return r < 0 ? -1 : 0;
+        if (!octets_put(buf, offset, seen->up[slot].out, seen->up[slot].out_len, max_len)) return -1;
+        const int o = seen->oldest;
+        seen->last[o].at = start;
+        seen->last[o].end = *offset;
+        seen->last[o].hash = hash;
+        seen->last[o].up = (int8_t)slot;
+        seen->last[o].ptr = entered;
+        seen->oldest = (uint8_t)(1 - o);
+        return 0;
+    }
+    /* a name right below one of the two last */
+    for (int i = 0; i < 2 && *rest; i++) {
+        const int u = seen->last[i].up;
+        const uint8_t *const above = rest + 1 + *rest;
+        if (u < 0 || seen->up[u].len != (size_t)(end - above) + 1 || !label_same(buf + seen->last[i].at, rest) || !octets_same(seen->up[u].name, above, seen->up[u].len)) continue;
+        const int r = first_label(buf, offset, name, label_hash(seen->last[i].hash, name), ctx, max_len, &entered);
+        return r < 0 || (r == 0 && !last_put(buf, offset, seen, i, max_len)) ? -1 : 0;
+    }
+    if (compress_labels(buf, offset, name, ctx, max_len, true) != 0) return -1;
+    const size_t at = (size_t)start + 1 + *name;         /* where the rest is */
+    if ((buf[start] & 0xC0) == 0xC0 || ((buf[at] & 0xC0) != 0xC0 && at < 0x4000)) return 0;      /* the whole name was there, or the rest is in the table only now: the next time tells */
+    for (int i = 0; i < 2; i++)
+        if (seen->last[i].up == slot) seen->last[i].up = -1;
+    const uint8_t *labels[128];
+    int n = 0;
+    for (const uint8_t *l = rest; *l; l += 1 + *l) labels[n++] = l;
+    uint32_t hash = 2166136261u;
+    while (n > 0) hash = label_hash(hash, labels[--n]);
+    seen->up[slot].len = (uint8_t)len;
+    seen->up[slot].hash = hash;
+    memcpy(seen->up[slot].name, rest, len);
+    seen->up[slot].out_len = (uint8_t)(*offset - at);
+    memcpy(seen->up[slot].out, buf + at, seen->up[slot].out_len);
+    return 0;
+}
+
+int compress_name(uint8_t *packet_buf, uint16_t *offset, const uint8_t *name, compress_ctx_t *ctx, size_t max_len) {
+    if (__builtin_expect(ctx->keep_case, 0))             /* (a message of a transfer) */
+        return ctx->seen ? compress_seen(packet_buf, offset, name, ctx, max_len) : compress_labels(packet_buf, offset, name, ctx, max_len, true);
+    return compress_labels(packet_buf, offset, name, ctx, max_len, false);
 }
 
 void register_wire_name_for_compression(const uint8_t *packet_buf, size_t buf_len, uint16_t start_offset, compress_ctx_t *ctx) {
@@ -6074,6 +6252,7 @@ bool wrap_tinydns_record(const dns_record_t *rec, dns_record_t *out_wrap, uint8_
   compress_ctx_t dummy_comp;
   memset(&dummy_comp, 0, sizeof(dummy_comp));
   compress_ctx_init_packet(&dummy_comp);
+  dummy_comp.keep_case = true;      /* (a part of a transfer: RFC 5936 §3.4) */
   if (serialize_dns_record(tmp_wire, sizeof(tmp_wire), &tmp_off, (dns_record_t *)rec, &dummy_comp, NULL, 0xFFFFFFFF) < 0) {
     return false;
   }
