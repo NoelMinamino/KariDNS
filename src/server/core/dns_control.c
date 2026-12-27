@@ -367,6 +367,7 @@ STATIC_TEST int reload_previous_readers_wait_ms(void) {
 }
 
 static config_reload_result_t perform_config_reload_wait(bool skip_unchanged, int readers_wait_ms);
+static bool notify_zone_again(const char *view, const char *zone);
 STATIC_TEST config_reload_result_t perform_config_reload_ext(bool skip_unchanged) {
   return perform_config_reload_wait(skip_unchanged, reload_previous_readers_wait_ms());
 }
@@ -484,6 +485,7 @@ static config_reload_result_t perform_config_reload_wait(bool skip_unchanged, in
   /* beta design 4.5: the loader gets a CONFIG with the new generation.  After the snapshot: the ingest thread answers it
    * with a walk of the registry (reeval_settings()) under the rebuild lock, which the rebuild would otherwise wait for. */
   db_ingest_config_changed();
+  notify_tcp_reload(notify_zone_again);
   if (res.zones_failed < 0) {
     res.zones_failed = 0;
     snprintf(res.detail, sizeof(res.detail), "zone database could not be rebuilt (out of memory)");
@@ -778,6 +780,24 @@ static void control_db_results(void) {
     g_ctrl_parked--;
     free_ctrl_client(c->fd);
   }
+}
+
+/* The NOTIFY of a zone that waits for TCP is made again after a reload (notify_tcp_reload()).  Of a zone in memory, or out of memory with its apex; another one is asked for as when it changes, for all its targets */
+static bool notify_zone_again(const char *view, const char *zone) {
+  bool done = true;                                       /* (the view serves no such zone any more: nothing is to be sent) */
+  rcu_aux_read_lock();
+  zone_db_snapshot_t *snap = acquire_retained_zone_snapshot();
+  view_snapshot_t *v = snap ? snapshot_find_view(snap, view) : NULL;
+  zref_t zr;
+  if (v && zref_find_exact(v, zone, &zr)) {
+    const zdir_apex_t *ap = zr.el ? atomic_load_explicit(&((zdir_elem_t *)zr.el)->apex, memory_order_acquire) : NULL;
+    if (zr.entry) send_notify_to_all(zr.entry);
+    else if (ap && ap->serial == zdir_serial(zr.el)) notify_send_nonresident(zr.el, v->name);
+    else done = dbreg_notify_later(NULL, view, zone);
+  }
+  if (snap) release_zone_snapshot(snap);
+  rcu_aux_read_unlock();
+  return done;
 }
 
 /* D1a step 7 (design 7): the zones the ingest thread queued for a NOTIFY (dbreg_notify_pop()): a zone whose serial changed while its data is out of memory (the
