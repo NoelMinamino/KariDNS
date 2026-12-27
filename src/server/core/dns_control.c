@@ -489,7 +489,7 @@ static config_reload_result_t perform_config_reload_wait(bool skip_unchanged, in
   /* beta design 4.5: the loader gets a CONFIG with the new generation.  After the snapshot: the ingest thread answers it
    * with a walk of the registry (reeval_settings()) under the rebuild lock, which the rebuild would otherwise wait for. */
   db_ingest_config_changed();
-  notify_tcp_reload(notify_zone_again);
+  notify_tcp_reload();
   if (res.zones_failed < 0) {
     res.zones_failed = 0;
     snprintf(res.detail, sizeof(res.detail), "zone database could not be rebuilt (out of memory)");
@@ -1374,6 +1374,7 @@ void *control_thread_func(void *arg) {
   (void)arg;
   dns_thread_name("kd-control");
   t_control_thread = true;
+  notify_again_by(notify_zone_again);
   /* 制御スレッドは設定・ゾーン DB・arena の writer で、ロックを持ったまま
    * 読み取り区間に入るので、スロットを常時確保しておく (空き待ちを起こさない)。
    * 設定の writer はこのスレッドだけなので、ここでの設定の読み取りは区間不要。*/

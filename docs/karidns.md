@@ -578,7 +578,7 @@ zone "example.net" { type primary; file "example.net.zone"; notify explicit; als
 - **At most 32 transfers from primaries over TLS** run at the same time, whatever `transfers-in` says; the others wait. Each request has a connection of its own, as over TCP.
 - **The first `tls`** of a primary or NOTIFY target needs a restart: the process for it is started with the server. A reload says so (`conf.reload.restart-needed`), and those peers are not asked until then. After that `karictl reload` is enough, and it reads the certificates again. A file that cannot be read leaves the one before in use (`tls.cert.refused`).
 - **When `tls` is added to a zone that is there,** the stored copy stays and is served, and the zone is refreshed at once over TLS, as a difference. `karictl retransfer <zone>` fetches all of it, for who does not trust the copy.
-- **Zones of a database.** `also-notify` with `tls` works in a profile (`X-KARIDNS-*`). The primaries of a `SLAVE` zone come from `domains.master`, which has no word for `tls`: such a zone cannot use it. A profile whose list has a `tls` is never replaced by a list of the zone itself without: the zone is refused, with the reason in `karictl dbstatus`.
+- **Zones of a database.** `also-notify` with `tls` works in a profile (`X-KARIDNS-*`). The primaries of a `SLAVE` zone come from `domains.master`, which has no word for `tls`: such a zone cannot use it. A profile whose list has a `tls` is never replaced by a list of the zone itself without: the zone is refused, and `karictl reload <zone>` says why.
 
 ### Remote control: `remote-control { ... }` (in `options`)
 

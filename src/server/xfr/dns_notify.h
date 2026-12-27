@@ -30,7 +30,8 @@ int notify_wait_count(bool make_due);
 int notify_wait_done(const char *view, const char *zone, int *tries);       /* the destinations done in the zone's round (-1: no wait) and the tries used */
 #endif
 void notify_retransmit_due(time_t now);
-void notify_tcp_reload(bool (*again)(const char *view, const char *zone));      /* the control thread, after a reload: what waits for TCP is made again; again(): sends the NOTIFYs of the zone, false: it cannot be looked at now */
+void notify_again_by(bool (*again)(const char *view, const char *zone));      /* how a NOTIFY that waits is made again: sends the NOTIFYs of the zone; false: it cannot be looked at now.  Before the first NOTIFY */
+void notify_tcp_reload(void);      /* the control thread, after a reload: what waits for TCP is made again */
 bool notify_room(time_t now);                /* the NOTIFYs of one more zone may go out now (notify-rate, the table of pending ones) */
 uint32_t notify_rate_now(void);              /* the notify-rate of the last NOTIFY */
 void notify_handle_response(const uint8_t *msg, size_t len, const struct sockaddr *from);

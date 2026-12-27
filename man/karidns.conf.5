@@ -2134,7 +2134,7 @@ trust the copy.
 (\fBX\-KARIDNS\-*\fR). The primaries of a \fBSLAVE\fR zone come from
 \fBdomains.master\fR, which has no word for \fBtls\fR: such a zone cannot use
 it. A profile whose list has a \fBtls\fR is never replaced by a list of the zone
-itself without: the zone is refused, with the reason in \fBkarictl dbstatus\fR.
+itself without: the zone is refused, and \fBkarictl reload <zone>\fR says why.
 .SS Remote control: remote-control { ... } (in options)
 KariDNS only, 0.8. Lets other hosts control this server over UDP, with keys of
 their own and only as far as root allows: \fBkaridns\-ctrl(8)\fR describes both

@@ -417,6 +417,8 @@ typedef struct zone_inview {
  * ext == NULL は「全部既定 (ゼロ)」。読み手は必ず zext(z) 経由で読むこと。
  * 書き手 (パーサ、テスト) は zone_ext_mut(z) で確保してから書く。 */
 typedef struct zone_ext {
+  uint32_t num;                 /* 0.8 A3: settings that can change without a reload have a number of their own (zone_ext_number()): those of a database zone, and what a secondary makes of them with
+                                 * the settings that its primary has sent.  0: those of karidns.conf.  A NOTIFY that waits knows by it whether it was made from the settings in force (dns_notify.c) */
   notify_target_t *masters; /* primaries / masters: addresses with port and optional TSIG key (list names are expanded when the parse ends) */
   int masters_count;
   cidr_entry_t *masters_parsed;
@@ -566,6 +568,7 @@ typedef struct zone_ext_shared {
   char profile[256];            /* "" = none */
 } zone_ext_shared_t;
 
+uint32_t zone_ext_number(void);        /* the next one, never 0 */
 zone_ext_shared_t *zone_ext_shared_ref(zone_ext_shared_t *s);
 void zone_ext_shared_unref(zone_ext_shared_t *s);
 

@@ -3,6 +3,7 @@
 #   1  each zone arrives, record for record; after a change and a NOTIFY the differences come as an IXFR, over TLS as well (the ports of the primaries that give zones speak TLS only)
 #   2  what must not arrive, each with its reason in the log: the certificate of the primary has another name, comes from another CA or has expired; our client certificate is missing where one is wanted; the TSIG is missing;
 #      the primary speaks TLS 1.2 only; its port speaks no TLS.  named has no transfer in its log for them, but for the one that it refuses itself.
+#   3  the other way: named and NSD are secondaries of karidns and hear of a change by a NOTIFY over TLS (their refresh is an hour): verified, with a client certificate; one that is refused hears nothing
 # NAMED and NSD name the programs (default: named and nsd of the PATH or /usr/local/sbin); each one that is not there: SKIP.  SKIP (exit 0, with the reason) without FreeBSD or the openssl command.
 # Some seconds.  Not as root: named and nsd keep the user of the test.
 set -u
@@ -78,6 +79,12 @@ n_zones() { [ "$1" = nsd ] && echo "name ca nocert nokey plain" || echo "name ca
 at_of() { case $1 in cert|both|nocert) echo mutual ;; expired) echo expired ;; tls12) echo old ;; plain) echo plain ;; *) echo tls ;; esac; }
 tls_of() { case $1 in cert|both) echo client ;; addr) echo addr ;; blind) echo ephemeral ;; name) echo name ;; ca) echo ca ;; expired) echo expired ;; *) echo good ;; esac; }
 key_of() { case $1 in tsig|both) echo 'key "k1"' ;; *) echo "" ;; esac; }
+# The zones that karidns gives them (part 3): NAME LISTENER TLS
+O_ZONES="heard mutual deaf"
+o_at() { [ "$1" = mutual ] && echo mutual || echo tls; }
+o_tls() { case $1 in heard) echo good ;; mutual) echo client ;; deaf) echo ca ;; esac; }
+out_file() { printf '$TTL 300\n@ IN SOA ns1 hostmaster %s 3600 600 86400 60\n@ IN NS ns1\nns1 IN A 192.0.2.1\n' "$1" > "$W/out.new" && mv "$W/out.new" "$W/out.zone"; }
+out_file 1
 zone_files() { # SERIAL [MORE]
     for _w in $WHO; do for _z in $G_ZONES $(n_zones $_w); do
         {
@@ -104,6 +111,8 @@ control-channel { socket "$W/ctl.sock"; secret "$SECRET"; algorithm hmac-sha256;
 EOF2
     for w in $WHO; do for z in $G_ZONES $(n_zones $w); do
         echo "zone \"$z.$w.test\" { type secondary; file \"$z.$w\"; primaries { 127.0.0.1 port $(port_of $w $(at_of $z)) $(key_of $z) tls $(tls_of $z); }; };"
+    done; for z in $O_ZONES; do
+        echo "zone \"$z.for-$w.test\" { type primary; file \"$W/out.zone\"; notify explicit; also-notify { 127.0.0.1 port $(port_of $w $(o_at $z)) tls $(o_tls $z); }; };"
     done; done
 } > "$W/s.conf"
 {
@@ -123,6 +132,7 @@ EOF2
         t="transport tls"; [ "$z" = plain ] && t="transport tcp"
         echo "zone \"$z.named.test\" { type primary; file \"$z.zone\"; also-notify { 127.0.0.1 port $P $(key_of $z); }; allow-transfer port $(port_of named $(at_of $z)) $t { $k }; };"
     done
+    for z in $O_ZONES; do echo "zone \"$z.for-named.test\" { type secondary; file \"$z.back\"; primaries { 127.0.0.1 port $P; }; notify no; };"; done
 } > "$W/named/named.conf"
 {
     cat <<EOF2
@@ -159,6 +169,7 @@ EOF2
         a=""; [ "$(at_of $z)" = mutual ] && a="clients"
         printf 'zone:\n  name: "%s.nsd.test"\n  zonefile: "%s.zone"\n  store-ixfr: yes\n  create-ixfr: yes\n  notify: 127.0.0.1@%s %s\n  provide-xfr: 127.0.0.1 %s %s\n' "$z" "$z" "$P" "$([ -n "$(key_of $z)" ] && echo k1 || echo NOKEY)" "$k" "$a"
     done
+    for z in $O_ZONES; do printf 'zone:\n  name: "%s.for-nsd.test"\n  zonefile: "%s.back"\n  request-xfr: AXFR 127.0.0.1@%s NOKEY\n  allow-notify: 127.0.0.1 NOKEY\n  provide-xfr: 127.0.0.1 NOKEY\n' "$z" "$z" "$P"; done
 } > "$W/nsd/nsd.conf"
 
 ctl() { "$KARICTL" -f "$W/ctl.conf" -s "$W/ctl.sock" "$@"; }
@@ -226,6 +237,22 @@ case " $WHO " in *" named "*)
 esac
 
 # ---------------------------------------------------------------- 3
+there() { "$DAG" @127.0.0.1 -p "$(port_of $1 plain)" "$2.for-$1.test" SOA +short +nohexdump +time=2 +tries=1 2>/dev/null | awk '$3 ~ /^[0-9]+$/ { print $3 }'; }
+there_is() { [ "$(there "$1" "$2")" = "$3" ]; }
+n_said() { cat "$W/s.log" "$W/logs/xi.log" | grep "zone '*$1\.test\.*[':]" | grep -qF "$2"; }
+for who in $WHO; do for z in $O_ZONES; do wait_for 60 there_is $who $z 1 || fail "$who has not fetched $z.for-$who.test from karidns: serial '$(there $who $z)'"; done; done
+out_file 2
+ctl reload > "$W/ctl.out" 2>&1 || fail "karictl reload: $(cat "$W/ctl.out")"
+for who in $WHO; do
+    for z in heard mutual; do
+        wait_for 20 n_said $z.for-$who "NOTIFY acknowledged by 127.0.0.1 port $(port_of $who $(o_at $z)) over TLS (tls '$(o_tls $z)', verified: primary.example.test)" && wait_for 30 there_is $who $z 2 &&
+            pass "$who, a zone of ours ($z): the NOTIFY over TLS is answered, and the new version is there" || fail "$who, $z: serial '$(there $who $z)' there: $(cat "$W/s.log" "$W/logs/xi.log" | grep "$z.for-$who" | tail -3)"
+    done
+    n_said deaf.for-$who "gets no NOTIFY: its certificate does not come from a CA of ca-file" && [ "$(there $who deaf)" = 1 ] && pass "$who, a zone of ours whose NOTIFY is refused: it keeps the old version" ||
+        fail "$who, deaf: serial '$(there $who deaf)' there: $(cat "$W/s.log" "$W/logs/xi.log" | grep "deaf.for-$who" | tail -2)"
+done
+
+# ---------------------------------------------------------------- the end
 kill $PID; wait $PID 2>/dev/null
 kari_wait_no_proc "$W/karidns-tls" 10 && pass "karidns-tls is gone with the server" || fail "left: $(pgrep -fl "$W/karidns-tls")"
 [ "$FAILS" -eq 0 ] && echo "run_xot_in_interop_test: OK" || { echo "run_xot_in_interop_test: $FAILS failed"; exit 1; }

@@ -4,7 +4,7 @@
 #
 # Each mutant changes one place in a scratch copy of the tree; the files of the named test are built once, and then the changed one alone:
 #   conf    test_config_directives        stmt    test_server_stmt        notify  test_dynamic_update_engine (with tests/notify_tls_cases.h)        axfr  test_axfr_ixfr_engine
-#   snap    test_snapshot_rebuild         core    test_server_core
+#   snap    test_snapshot_rebuild         core    test_server_core        reg     test_db_registry
 # The unchanged sources must pass all of them.
 #   perl tests/peer_mutants.pl [NAME-REGEXP]        FreeBSD (make -V); CC, default cc.  One after the other, some ten seconds each.  Exit 0 = all found
 use strict;
@@ -18,9 +18,10 @@ my $only = shift @ARGV;
 my $root = abs_path(dirname($0) . '/..');
 my $CC = $ENV{CC} || 'cc';
 my %prog = (conf => ['test_config_directives', 'TEST_CONFDIR_SRCS', ''], stmt => ['test_server_stmt', 'TEST_SRVSTMT_SRCS', ''], notify => ['test_dynamic_update_engine', 'TEST_DYN_UPDATE_SRCS', '-DKARIDNS_UNIT_TEST=1'],
-    axfr => ['test_axfr_ixfr_engine', 'TEST_AXFR_IXFR_SRCS', '-DKARIDNS_UNIT_TEST=1'], snap => ['test_snapshot_rebuild', 'TEST_SNAPREBUILD_SRCS', '-DKARIDNS_UNIT_TEST=1'], core => ['test_server_core', 'TEST_SERVER_CORE_SRCS', '-DKARIDNS_UNIT_TEST=1']);
+    axfr => ['test_axfr_ixfr_engine', 'TEST_AXFR_IXFR_SRCS', '-DKARIDNS_UNIT_TEST=1'], snap => ['test_snapshot_rebuild', 'TEST_SNAPREBUILD_SRCS', '-DKARIDNS_UNIT_TEST=1'], core => ['test_server_core', 'TEST_SERVER_CORE_SRCS', '-DKARIDNS_UNIT_TEST=1'],
+    reg => ['test_db_registry', 'TEST_DB_REGISTRY_SRCS', '-DKARIDNS_UNIT_TEST=1']);
 my $A = 'src/server/xfr/dns_axfr_ixfr.c';
-my ($C, $O, $N, $E) = ('src/config/dns_config_parser.c', 'src/server/xfr/dns_peer.c', 'src/server/xfr/dns_notify.c', 'src/server/core/dns_tls_peer.c');
+my ($C, $O, $N, $E, $S) = ('src/config/dns_config_parser.c', 'src/server/xfr/dns_peer.c', 'src/server/xfr/dns_notify.c', 'src/server/core/dns_tls_peer.c', 'src/server/core/dns_snapshot_rcu.c');
 
 # [ test, name, file, text (exactly once in the file), its replacement, ... ]
 my @m = (
@@ -57,17 +58,23 @@ my @m = (
     ['notify', 'open: a NOTIFY waits for the handshake as long as a transfer', $O, 'tls_peer_up(p, &up, up_until)', 'tls_peer_up(p, &up, INT64_MAX)'],
     ['axfr', 'reload: a transfer goes on with the primaries of before', $A, '  if (ctx->gen != peer_conf_gen()) {', '  if (0) {'],
     ['axfr', 'reload: ... and the zone waits for its retry time', $A, ' || (ctx->outdated && run.transferred_idx < 0 && run.uptodate == 0)) {', ') {'],
-    ['notify', 'reload: what waits goes out as it is', $N, '    if (t->first->gen != gen) {', '    if (0) {'],
+    ['notify', 'reload: what waits goes out as it is', $N, '    if (t->first->gen != gen_now(tcp_wait_view(t->first), tcp_wait_zone(t->first))) {', '    if (0) {'],
+    ['notify', 'settings: another number of them says nothing', $N, '<< 32 : 0) | (z ? zext(z)->num : 0); }', '<< 32 : 0) | (z ? 0 : 0); }'],
+    ['notify', 'settings: ... of a zone that is not in memory', $N, '      zone_ext_shared_t *const sh = zref_settings(&zr, NULL);', '      zone_ext_shared_t *const sh = NULL;'],
+    ['notify', 'settings: what is made again has the number of the sender', $N, 'g_again ? g_again->gen : gen_of(active, zone))) {', 'gen_of(active, zone))) {'],
+    ['notify', 'settings: ... of one that is', $N, '      z = zone_entry_config(cfg, zr.entry);', '      z = NULL;'],
+    ['conf', 'settings: those with what the primary has sent have no number', $C, '  x->num = zone_ext_number();', ''],
+    ['reg', 'settings: new ones of the database have no number', $S, '    fresh->ext.num = zone_ext_number();  ', '    '],
     ['notify', 'reload: what is made again starts what is not', $N, "  if (g_again) return;     ", '  if (0) return;     '],
-    ['notify', 'reload: both, as it was before', $N, '    if (t->first->gen != gen) {', '    if (0) {', "  if (g_again) return;     ", '  if (0) return;     ', "  for (tcp_target_t *t = g_tcp_targets; t; t = t->next)\n    for (tcp_wait_t *w; (w = t->old) != NULL;) {", "  for (tcp_target_t *t = g_tcp_targets; t; t = t->next) { t->first = t->old; t->old = NULL; for (tcp_wait_t *w = t->first; w; w = w->next) { t->last = &w->next; t->waiting++; g_tcp_waiting++; } }\n  for (tcp_target_t *t = g_tcp_targets; t; t = t->next)\n    for (tcp_wait_t *w; t->first && (w = t->first)->gen != peer_conf_gen() && (w = tcp_wait_pop(t));) { t->old = w->next;"],
-    ['notify', 'reload: the second attempt goes out as the first', $N, '    if (p->gen != peer_conf_gen()) {  ', '    if (0) {  '],
+    ['notify', 'reload: both, as it was before', $N, '    if (t->first->gen != gen_now(tcp_wait_view(t->first), tcp_wait_zone(t->first))) {', '    if (0) {', "  if (g_again) return;     ", '  if (0) return;     ', "  for (tcp_target_t *t = g_tcp_targets; t; t = t->next)\n    for (tcp_wait_t *w; (w = t->old) != NULL;) {", "  for (tcp_target_t *t = g_tcp_targets; t; t = t->next) { t->first = t->old; t->old = NULL; for (tcp_wait_t *w = t->first; w; w = w->next) { t->last = &w->next; t->waiting++; g_tcp_waiting++; } }\n  for (tcp_target_t *t = g_tcp_targets; t; t = t->next)\n    for (tcp_wait_t *w; t->first && (w = t->first)->gen != peer_conf_gen() && (w = tcp_wait_pop(t));) { t->old = w->next;"],
+    ['notify', 'reload: the second attempt goes out as the first', $N, '    if (p->gen != gen_now(p->view, p->domain)) {  ', '    if (0) {  '],
     ['notify', 'udp: the NOTIFY of before goes on beside one over TLS', $N, "        notify_slot_release(p);\n        break;", "        break;"],
     ['notify', 'reload: a first attempt that failed does not count', $N, '      end = attempt > 1 ? TCP_PLACE_FAILED : TCP_PLACE_NOT_ASKED;', '      end = TCP_PLACE_NOT_ASKED;'],
     ['notify', 'reload: ... and its NOTIFY is lost', $N, "      back = true;\n", ''],
     ['notify', 'reload: the next datagram', $N, ' || !notify_udp_still(p, now)) continue;', ') continue;'],
     ['notify', 'reload: ... to a target that is gone', $N, 'if (r == AGAIN_UNKNOWN || (r == AGAIN_DONE && via.way == p->via.way)) {', 'if (r == AGAIN_UNKNOWN || r == AGAIN_GONE || (r == AGAIN_DONE && via.way == p->via.way)) {'],
     ['notify', 'reload: ... of a zone that cannot be looked at', $N, "  if (r == AGAIN_LATER) {\n    p->next_time", "  if (0) {\n    p->next_time"],
-    ['notify', 'reload: the target that has a `tls` now hears nothing', $N, '  if (r == AGAIN_DONE) (void)notify_again(view, zone, &to, 1, NULL);', ''],
+    ['notify', 'reload: the target that has a `tls` now hears nothing', $N, '  if (r == AGAIN_DONE) (void)notify_again(view, zone, &to, 1, gen, NULL);', ''],
     ['notify', 'later: a target stays asked when its last exchange was not', $N, '  if (t->busy == 0 || t->asked_ms == ', '  if (t->asked_ms == '],
     ['stmt', 'profiles: with a database one with TLSv1.2 only', $C, 'if (cfg->tls_profiles[i].protocols == 0 || (cfg->tls_profiles[i].protocols & TLS_PROTO_1_3)) bits |= 1u << i;', 'bits |= 1u << i;'],
     ['notify', 'open: a karidns-tls that is away is a failure', $O, 'if (why == TLS_E_LINK || ', 'if ('],
@@ -140,7 +147,7 @@ if ($wrong) { print "peer_mutants: $wrong have nothing to change: nothing was ru
 
 my $d = tempdir('peer_mutants.XXXXXX', TMPDIR => 1, CLEANUP => 1);
 $SIG{INT} = $SIG{TERM} = $SIG{HUP} = sub { exit 130 };
-system("cd '$root' && tar -cf - src tools tests/*.[ch] Makefile VERSION | tar -xf - -C '$d'") == 0 or die "copy\n";
+system("cd '$root' && tar -cf - src tools tests/*.[ch] tests/db/*.h Makefile VERSION | tar -xf - -C '$d'") == 0 or die "copy\n";
 sub var { my $v = `cd '$d' && make -V '$_[0]'`; chomp $v; return $v }
 my $inc = join ' ', map { "-I$_" } grep { -d "$d/$_" } split /\n/, `cd '$d' && find src tools/common -type d`;
 my $flags = "-std=c11 -O1 -w -pthread -D_GNU_SOURCE -DOPENSSL_SUPPRESS_DEPRECATED -DKARIDNS_VERSION='\"0\"' $inc -I. -I/usr/local/include";

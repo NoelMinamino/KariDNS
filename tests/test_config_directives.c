@@ -6541,6 +6541,9 @@ static int decide_compare(const server_config_t *p, const zone_config_t *zp, con
     zone_config_t *zs = zone_config_with_received("z.test.", first_zone(&s), &rx->ext, &s, err, sizeof(err));
     CHECK(zs != NULL);
     CHECK(zs && (zext(zs)->tsig_key != NULL) == (fetch != NULL));               /* (it still fetches the zone with the key) */
+    zone_config_t *zs1 = zone_config_with_received("z.test.", first_zone(&s), &rx->ext, &s, err, sizeof(err));
+    CHECK(zs && zs1 && zext(zs)->num != 0 && zext(zs1)->num != 0 && zext(zs)->num != zext(zs1)->num && zext(first_zone(&s))->num == 0);      /* 0.8 A3: a number of its own, each time */
+    if (zs1) free_zone_config(zs1);
     n = zs ? zone_settings_render(&s, zs, false, text2, sizeof(text2)) : 0;
     zone_ext_shared_t *rx2 = db_parse_quiet(text2, err, sizeof(err));
     zone_config_t *zn = rx2 ? zone_config_with_received("z.test.", first_zone(&s), &rx2->ext, &s, err, sizeof(err)) : NULL;

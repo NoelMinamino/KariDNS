@@ -1290,6 +1290,7 @@ static void test_settings_interning(void) {
     db_settings_reset();
     const char *t1 = "allow-transfer { 192.0.2.1; };";
     zone_ext_shared_t *a = mk_shared("p", t1), *b = mk_shared("p", t1), *c = mk_shared("q", t1);
+    CHECK(a->ext.num != 0 && c->ext.num != 0 && a->ext.num != c->ext.num);      /* 0.8 A3: other settings, another number */
     CHECK(a && b && c && a == b && c != a);                          /* same profile name, profile text and zone text: one object */
     CHECK(atomic_load(&a->refs) == 3 && atomic_load(&c->refs) == 2);  /* the table + the two callers / the table + one */
     CHECK(db_settings_count() == 2);

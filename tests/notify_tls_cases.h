@@ -394,7 +394,8 @@ static void test_notify_reload_way(void) {
         if (answered) wait_idle();
         nt_cfg.generation = 2;
         g_conf_via[which] = x;
-        notify_tcp_reload(nt_conf_again);
+        notify_again_by(nt_conf_again);
+        notify_tcp_reload();
         for (i = first; !answered && i < first + 8; i++) { /* the first attempts fail */
             const int fd = atomic_load(&g_peer_fd[i]);
             atomic_store(&g_peer_fd[i], -2);
@@ -431,7 +432,8 @@ static void test_notify_reload_way(void) {
     assert((i = nl_dial(3000)) >= 0 && strcmp(g_nd[i].m.profile, "x") == 0);
     nt_cfg.generation = 2;
     g_conf_via[0] = y;
-    notify_tcp_reload(nt_conf_again);
+    notify_again_by(nt_conf_again);
+    notify_tcp_reload();
     nl_end(i, TLS_E_SETTINGS);
     assert(nt_flight(0));
     notify_retransmit_due(time(NULL));
@@ -451,7 +453,8 @@ static void test_notify_reload_way(void) {
         assert(notify_tcp_in_flight() == n);
         for (i = 0; i < n; i++) assert(peer_wait(dead0 + i) >= 0);      /* (all of them are in their first attempt) */
         nt_cfg.generation++;
-        notify_tcp_reload(nt_conf_again);
+        notify_again_by(nt_conf_again);
+        notify_tcp_reload();
         for (i = 0; round < 2 && i < n; i++) close(atomic_exchange(&g_peer_fd[dead0 + i], -2));
         if (round < 2) wait_idle();
         dead0 += n;
@@ -460,7 +463,8 @@ static void test_notify_reload_way(void) {
     atomic_store(&g_broker_on, 0);
     g_conf_n = 0;                                          /* (it is gone: so is what waits for it) */
     nt_cfg.generation++;
-    notify_tcp_reload(nt_conf_again);
+    notify_again_by(nt_conf_again);
+    notify_tcp_reload();
     for (i = 0; i < PEERS_MAX; i++)
         if (i < atomic_load(&g_peer_n) && g_peer_last[i] == 90 && atomic_load(&g_peer_fd[i]) >= 0) close(atomic_exchange(&g_peer_fd[i], -2));
     wait_idle();
@@ -479,7 +483,8 @@ static void test_notify_reload_way(void) {
     assert(nt_drain_ipc(dg, dl, 4) == 2);
     nt_cfg.generation = 2;
     g_conf_via[0] = x;
-    notify_tcp_reload(nt_conf_again);
+    notify_again_by(nt_conf_again);
+    notify_tcp_reload();
     notify_retransmit_due(now += 10);
     assert(nt_drain_ipc(dg, dl, 4) == 1 && ((const struct sockaddr_in *)&((udp_ipc_t *)dg[0].b)->client_addr)->sin_addr.s_addr == inet_addr(udp[1]));
     assert((i = nl_dial(3000)) >= 0 && g_nd[i].m.addr[3] == 81 && atomic_load(&g_peer_n) == conns + 1);
@@ -529,6 +534,88 @@ static void test_notify_reload_way(void) {
     printf("  -> a reload that gives a target another way passed.\n");
 }
 
+/* The same without a reload: a database zone, or a secondary by what its primary says, gets other settings.  The zone is in memory, or only its directory entry is (round 1) */
+static zdir_elem_t *g_set_el;
+static bool nt_set_again(const char *view, const char *zone) {
+    if (strcmp(zone, "tcp.example.") != 0) return nt_conf_again(view, zone);
+    if (g_set_el) notify_send_nonresident(g_set_el, "default");
+    else send_notify_to_all(g_again_z);
+    return true;
+}
+static void nt_set(zone_db_entry_t *z, zdir_elem_t *el, uint32_t num, const peer_via_t *via) {      /* the settings with this number: the target is reached like this */
+    static zone_ext_shared_t sh[2];
+    static zone_config_t zc[2];
+    const int k = num & 1;
+    nt_an[0].via = g_conf_via[0] = *via;
+    sh[k].ext = *nt_zone.ext;
+    sh[k].ext.num = num;
+    zc[k] = nt_zone;
+    zc[k].ext = &sh[k].ext;
+    atomic_store(&z->dbcfg, &zc[k]);
+    atomic_store(&el->sh, &sh[k]);
+}
+static void test_notify_settings_way(void) {
+    printf("[TEST] NOTIFY: settings of a zone that give a target another way, without a reload...\n");
+    static const char *const udp[] = { "198.51.100.91" }, *const tcp[2][1] = { { "192.0.2.92" }, { "192.0.2.93" } }, *const two[2][1] = { { "192.0.2.94" }, { "192.0.2.95" } };
+    static const peer_via_t x = { .way = PEER_TLS, .tls = "x" }, plain = { .way = PEER_PLAIN };
+    nt_dgram_t dg[4];
+    size_t dl[4];
+    uint8_t req[1024];
+    int i;
+    nl_up();
+    notify_again_by(nt_set_again);
+    for (int round = 0; round < 2; round++) {
+        for (int part = 0; part < 3; part++) {             /* 0: it waits for its next message over UDP; 1: in the list for TCP; 2: the first of its two attempts is on its way */
+            zone_db_entry_t *const z = nt_conf_setup(part == 0 ? udp : part == 1 ? tcp[round] : two[round], 1, part == 0 ? 5 : 0);
+            zref_t zr;
+            time_t now = time(NULL) + 100;
+            assert(zref_find_exact(snapshot_find_view(atomic_load(&g_zone_db_active), "default"), "tcp.example.", &zr) && zr.el && zr.entry == z);
+            g_set_el = round ? zr.el : NULL;
+            const uint8_t src = z->source;
+            z->source = ZONE_SRC_DB;
+            nt_set(z, zr.el, 5, &plain);
+            if (round) atomic_store((_Atomic(zone_db_entry_t *) *)&zr.el->entry, NULL);
+            nt_drain_ipc(dg, dl, 4);
+            const int first = atomic_load(&g_peer_n);
+            for (i = 0; part == 1 && i < 4; i++) nt_conf(z, i);      /* (they take the places of the target.  No zone has these names: the settings that the sender sees are not those of the lookup) */
+            for (i = 0; part == 1 && i < 4; i++) assert(peer_wait(first + i) >= 0);
+            assert(nt_set_again("default", "tcp.example."));
+            if (part == 0) {
+                assert(nt_drain_ipc(dg, dl, 4) == 1);
+                notify_retransmit_due(now += 10);          /* the same settings: it goes on */
+                assert(nt_drain_ipc(dg, dl, 4) == 1);
+            } else {
+                assert(nt_flight(part == 1 ? 4 : 1) && peer_wait(first + (part == 1 ? 3 : 0)) >= 0);
+            }
+            const int plain_n = atomic_load(&g_peer_n);
+            nt_set(z, zr.el, 6, &x);
+            for (i = 0; part == 1 && i < 4; i++) peer_serve(first + i, PB_OK, &nt_key, &nt_wrong, req, sizeof(req));
+            if (part == 2) close(atomic_exchange(&g_peer_fd[first], -2));
+            if (part) assert(nt_flight(0));
+            notify_retransmit_due(now += 10);
+            assert((i = nl_dial(3000)) >= 0 && strcmp(g_nd[i].m.profile, "x") == 0 && g_nd[i].m.addr[3] == atoi(strrchr(nt_an[0].ip, '.') + 1));
+            nl_request(i);
+            nl_answer(i, PB_OK);
+            wait_idle();
+            for (i = 0; i < 3; i++) notify_retransmit_due(now += 10);
+            const int out = nt_drain_ipc(dg, dl, 4), conns = atomic_load(&g_peer_n) - plain_n;      /* (the connection for karidns-tls is one of them) */
+            if (out != 0 || conns != 1 || !g_peer_opts[plain_n].for_tls) printf("  round %d, part %d: %d datagrams and %d connections to a target with a tls\n", round, part, out, conns);
+            assert(out == 0 && conns == 1 && g_peer_opts[plain_n].for_tls && nl_dial(20) == -1);
+            atomic_store((_Atomic(zone_db_entry_t *) *)&zr.el->entry, z);
+            atomic_store(&zr.el->sh, NULL);
+            atomic_store(&z->dbcfg, NULL);
+            z->source = src;
+            nt_teardown();
+        }
+    }
+    g_set_el = NULL;
+    nl_down();
+    g_notify_test_ahead_ms += 120000;
+    notify_retransmit_due(time(NULL));
+    peers_reset();
+    printf("  -> settings that give a target another way passed.\n");
+}
+
 static void test_notify_tls(void) {
     printf("[TEST] NOTIFY over TLS: its list, its places, and a karidns-tls that cannot be asked...\n");
     static tls_profile_t prof[2];
@@ -541,6 +628,7 @@ static void test_notify_tls(void) {
     g_tls_cli.n = TLS_PEER_PLACES;
     test_peer_tls();
     test_notify_reload_way();
+    test_notify_settings_way();
     strcpy(prof[0].name, "x");
     strcpy(prof[1].name, "y");
 #define NL_CFG(n_) do { nt_cfg.tls_profiles = prof; nt_cfg.tls_profile_count = 2; for (int i_ = 0; i_ < (n_); i_++) nt_an[i_].via = (peer_via_t){ .way = PEER_TLS, .tls = "x" }; } while (0)

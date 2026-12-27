@@ -9026,6 +9026,7 @@ zone_ext_shared_t *db_settings_intern(zone_ext_shared_t *fresh) {
             g_dbset_nb = nnb;
         }
     }
+    fresh->ext.num = zone_ext_number();             /* (nobody else has it yet) */
     if (g_dbset_nb) {                               /* (out of memory growing: the object is simply not shared) */
         zone_ext_shared_ref(fresh);                 /* the table's reference */
         fresh->next = g_dbset_tab[fresh->hash & (g_dbset_nb - 1)];

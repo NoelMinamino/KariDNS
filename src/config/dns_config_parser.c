@@ -11820,6 +11820,14 @@ static bool zx_take_acl(zone_ext_t *d, const zone_ext_t *rx, char *note, size_t 
   return true;
 }
 
+uint32_t zone_ext_number(void) {
+  static _Atomic uint32_t last;
+  uint32_t n;
+  do n = atomic_fetch_add_explicit(&last, 1, memory_order_relaxed) + 1;
+  while (n == 0);
+  return n;
+}
+
 zone_config_t *zone_config_with_received(const char *domain, const zone_config_t *base, const zone_ext_t *rx,
                                          const server_config_t *cfg, char *note, size_t notelen) {
   return zone_config_with_received_in_view(domain, NULL, base, rx, cfg, note, notelen);
@@ -11842,6 +11850,7 @@ zone_config_t *zone_config_with_received_in_view(const char *domain, const char 
     return NULL;
   }
   c->ext = x;
+  x->num = zone_ext_number();
   const zone_ext_t *b = zext(base);
   /* precedence: a statement written in the secondary's own zone {} > the received one > options (the lookups fall back to options
    * where the zone has no value) */

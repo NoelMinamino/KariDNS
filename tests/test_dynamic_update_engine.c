@@ -3135,7 +3135,8 @@ static void test_notify_tcp_share(void) {
     const int seen = atomic_load(&g_peer_n);
     notify_retransmit_due(time(NULL));
     assert(notify_tcp_in_flight() == 1 && g_log_not_sent == 1);
-    notify_tcp_reload(nt_again_later);                     /* a reload does not make it one that nobody knows: the others would wait for it again */
+    notify_again_by(nt_again_later);
+    notify_tcp_reload();                     /* a reload does not make it one that nobody knows: the others would wait for it again */
     notify_retransmit_due(time(NULL));
     assert(notify_tcp_in_flight() == 1 && notify_room(time(NULL)));
     g_notify_test_ahead_ms += 10 * 60 * 1000 + 1000;
@@ -3216,7 +3217,8 @@ static void test_notify_tcp_share(void) {
     g_again_z = z = nt_setup(both, 2, true, false, 0);
     nt_cfg.generation = 1;
     g_again_12 = 2;
-    notify_tcp_reload(nt_again);
+    notify_again_by(nt_again);
+    notify_tcp_reload();
     assert(notify_tcp_in_flight() == 4);
     nt_dgram_t dg[1];
     size_t dl[1];
