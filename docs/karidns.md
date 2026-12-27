@@ -597,6 +597,8 @@ publish-feed "customers" {                   # or inside a view
 };
 ```
 
+**`allow-query` does not travel.** With a zone go the settings that an Extended AXFR brings to a secondary as well ("The settings of the primary" under [Secondary zones](#secondary-zones-extended-axfr-version-3-and-the-settings-of-the-primary)): `allow-transfer` and a few more. A zone with `allow-query { 192.0.2.0/24; };` is answered **to everybody** by a server that takes the feed, unless `allow-query` in the view or in `options` of that server says otherwise. So give zones that only some clients may ask in a feed of their own, and have the other server take it into a view with the same `allow-query`.
+
 | Statement | Default | |
 |---|---|---|
 | `peers { "<name>"; ... };` | required | The names that the hosts got with `karictl remote enroll`, 64 at most. A peer also needs the right `bulk-get`, from `enroll --allow` and in `permissions-ceiling`. |

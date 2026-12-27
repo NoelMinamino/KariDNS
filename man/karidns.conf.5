@@ -2150,6 +2150,15 @@ publish\-feed "customers" {                   # or inside a view
 };
 .fi
 .RE
+.PP
+\fB\fBallow\-query\fB does not travel.\fR With a zone go the settings that an
+Extended AXFR brings to a secondary as well ("The settings of the primary" under
+Secondary zones): \fBallow\-transfer\fR and a few more. A zone with
+\fBallow\-query { 192.0.2.0/24; };\fR is answered \fBto everybody\fR by a server
+that takes the feed, unless \fBallow\-query\fR in the view or in \fBoptions\fR
+of that server says otherwise. So give zones that only some clients may ask in a
+feed of their own, and have the other server take it into a view with the same
+\fBallow\-query\fR.
 .TP 8
 \fBpeers { "<name>"; ... };\fR
 \fIDefault:\fR required
