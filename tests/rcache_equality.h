@@ -388,7 +388,7 @@ static void test_rcache_equals_uncached(void) {
             w->what = what;
             eq_zone_run(w);
             printf("  %-65s %7llu pairs, %6llu from another condition's entry, %llu differ\n", what, (unsigned long long)w->pairs, (unsigned long long)w->cross_hits, (unsigned long long)w->diffs);
-            assert(w->cross_hits > w->pairs / 25);              /* (the comparison is of cached answers) */
+            assert(w->cross_hits > w->pairs / 30);              /* (the comparison is of cached answers; a loop, SERVFAIL, is not cached) */
             pairs += w->pairs;
             hits += w->cross_hits;
             diffs += w->diffs;

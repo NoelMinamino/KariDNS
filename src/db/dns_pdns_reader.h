@@ -388,7 +388,7 @@ int pdns_catalog_add_own(pdns_catalog_t *c, const db_record_row_t *row);
 int pdns_catalog_add_member(pdns_catalog_t *c, const db_member_row_t *row);
 /* sort, drop the duplicates, make the digest of the member list (pdns_catalog_member_stamp()): all that the store stamp of the catalog needs, no SOA.  0, -1 out of memory */
 int pdns_catalog_members_done(pdns_catalog_t *c);
-/* members_done, then the SOA and the digest of the whole content.  0, -1 out of memory, -2 the producer has no usable SOA (err says why) */
+/* members_done, then the SOA and the digest of the whole content.  0, -1 out of memory, -2 no catalog can be made: the producer has no usable SOA, or its name is too long (err says why) */
 int pdns_catalog_finish(pdns_catalog_t *c, char *err, size_t errlen);
 /* the domain ids of the members that are listed, ascending, malloc'ed (*n may be 0 and *ids NULL); after members_done.  0, -1 out of memory */
 int pdns_catalog_member_ids(const pdns_catalog_t *c, int64_t **ids, size_t *n);

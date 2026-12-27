@@ -343,13 +343,12 @@ two.test a.wild.two.test A
 two.test www.two.test MX
 an.test foo.out.an.test A
 an.test foo.ref.an.test A
-an.test foo.lp.an.test A
 two.test foo.out.two.test A
 dup.test n.dup.test A
 EOF
     # (the wildcard CNAMEs whose chain stops early, 0.7: delv validates the CNAME and its wildcard proof, "fully validated"; it then fails to
-    #  follow the target, which is in no zone here (REFUSED), behind a referral (delv takes this server for a forwarder: "referral from global
-    #  forwarder") or the CNAME loop ("quota reached").  n.dup3.test is not listed: its next closer name lies in an Opt-Out span, so delv calls
+    #  follow the target, which is in no zone here (REFUSED) or behind a referral (delv takes this server for a forwarder: "referral from global
+    #  forwarder").  The CNAME loop foo.lp is not listed: it is answered SERVFAIL, as by BIND, and delv looks at no records of such an answer.  n.dup3.test is not listed: its next closer name lies in an Opt-Out span, so delv calls
     #  the answer insecure (RFC 5155 9.2), which it rightly is.)
     echo "[OK] delv: $nval answers fully validated"
 else

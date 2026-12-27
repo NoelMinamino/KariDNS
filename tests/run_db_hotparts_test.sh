@@ -91,11 +91,13 @@ sweep_diag() {
     [ -s "$T/sweep.err" ] && sed 's/^/  /' "$T/sweep.err" | cut -c1-700
     kari_lost_diag "$KCTL" "$PORT" $(sed -n 's/^LOST: //p' "$T/sweep.err" | tr ' ' '\n' | sed -n 's/^www\.\(.*\)$/\1/p')
     echo "  [db diag] $($KCTL dbstatus 2>/dev/null | grep -E '^(fetchq|queries|fetch|cache):' | tr '\n' ' ')"
+    echo "  [host diag] net.inet.ip.intr_queue_drops: $IQD before the sweep, $(sysctl -n net.inet.ip.intr_queue_drops 2>/dev/null) now (another test may have filled the queue of lo0)"
     kari_ipc_diag "$KCTL" "$T/srv.log"
 }
 
 echo "== every zone is asked for once; the hot list is written in parts"
 start_srv
+IQD=$(sysctl -n net.inet.ip.intr_queue_drops 2>/dev/null)
 R=$(perl tests/db/udp_a_sweep.pl 127.0.0.1 "$PORT" "$T/names" 2> "$T/sweep.err")
 [ "$R" = "sent=$NZ answered=$NZ noerror=$NZ" ] && pass "all $NZ zones answered ($R)" || { fail "sweep: $R"; sweep_diag; }
 waitfor 60 state_done && pass "the state file lists $NZ zones (END $NZ)" || fail "state file: $(head -c 100 "$ST" 2>/dev/null | head -2) ... $(tail -1 "$ST" 2>/dev/null)"

@@ -53,7 +53,7 @@ typedef struct {
 /* The canonical form the comparisons use: lowercase owner, type, class, TTL and the RDATA in canonical wire form
  * (dns_record_canonical_rdata: names of the RFC 4034 6.2 types in lowercase), as one line of text.  Owners differ in
  * case between a zone file and PowerDNS (which lowercases them), so the owner is compared case-insensitively. */
-static char *rt_canon(const dns_record_t *r) {
+static char *rt_canon_ttl(const dns_record_t *r, uint32_t ttl) {
     static uint8_t rd[65535];
     long n = dns_record_canonical_rdata(r, rd, sizeof(rd));
     size_t ol = r->name ? strlen(r->name) : 0;
@@ -62,7 +62,7 @@ static char *rt_canon(const dns_record_t *r) {
     size_t k = 0;
     for (size_t i = 0; i < ol; i++) s[k++] = (char)tolower((unsigned char)r->name[i]);
     k += (size_t)sprintf(s + k, " %u %u %u ", (unsigned)r->type_code, (unsigned)(r->class_val ? r->class_val : 1),
-                         (unsigned)(r->ttl_value > 0x7FFFFFFFu ? 0x7FFFFFFFu : r->ttl_value));
+                         (unsigned)(ttl > 0x7FFFFFFFu ? 0x7FFFFFFFu : ttl));
     if (n < 0) {
         strcpy(s + k, "ERR");
     } else {
@@ -82,6 +82,8 @@ static char *rt_canon(const dns_record_t *r) {
     }
     return s;
 }
+
+static char *rt_canon(const dns_record_t *r) { return rt_canon_ttl(r, r->ttl_value); }
 
 /* B8: the zone level tables of an arena as one text, flattened the way the database holds them: every (tag, CIDR) of the location
  * definitions, of the ECS definitions, and every tinydns location, in definition order.  Two consecutive definitions of one tag and
@@ -130,19 +132,45 @@ static char **rt_sorted_lines(const zone_arena_t *a, size_t *n_out) {
     return v;
 }
 
-/* the RRs an image has of these lines: one of each (RFC 2181 section 5) */
-static size_t rt_unique_lines(char **v, size_t n) {
-    size_t k = 0;
-    for (size_t i = 0; i < n; i++) {
-        if (k > 0 && strcmp(v[k - 1], v[i]) == 0) free(v[i]);
-        else v[k++] = v[i];
-    }
-    return k;
-}
-
 static void rt_free_lines(char **v, size_t n) {
     for (size_t i = 0; i < n; i++) free(v[i]);
     free(v);
+}
+
+typedef struct { char *rr; size_t at; } rt_rr_t;
+static int rt_cmp_rr(const void *a, const void *b) {
+    const rt_rr_t *x = a, *y = b;
+    const int r = strcmp(x->rr, y->rr);
+    return r ? r : (x->at > y->at) - (x->at < y->at);
+}
+
+/* rt_sorted_lines() of the RRs that the image of the arena has: each RR once (RFC 2181 section 5), the first of the equal ones.  The TTL is no part of what makes two RRs one; the RRs of a
+ * set have one TTL by then (build_zone_index()), but an RRSIG that covers no RRset of its owner keeps its own, and the copy that stays is the first. */
+static char **rt_image_lines(const zone_arena_t *a, size_t *n_out) {
+    rt_rr_t *v = calloc(a->count ? a->count : 1, sizeof(*v));
+    char **out = calloc(a->count ? a->count : 1, sizeof(char *));
+    size_t n = 0;
+    bool ok = v && out;
+    for (size_t i = 0; ok && i < a->count; i++) {
+        v[i] = (rt_rr_t){ rt_canon_ttl(&a->records[i], 0), i };
+        ok = v[i].rr != NULL;
+    }
+    if (ok) qsort(v, a->count, sizeof(*v), rt_cmp_rr);
+    for (size_t i = 0; ok && i < a->count; i++) {
+        if (i > 0 && strcmp(v[i - 1].rr, v[i].rr) == 0) continue;
+        out[n] = rt_canon(&a->records[v[i].at]);
+        ok = out[n] != NULL;
+        n += ok;
+    }
+    for (size_t i = 0; v && i < a->count; i++) free(v[i].rr);
+    free(v);
+    if (!ok) {
+        if (out) rt_free_lines(out, n);
+        return NULL;
+    }
+    qsort(out, n, sizeof(char *), rt_cmp_str);
+    *n_out = n;
+    return out;
 }
 
 /* ---- 0.7 M3: the zone image of a database zone, as the loader sends it and the Backend reads it ----
@@ -236,9 +264,8 @@ static bool pdns_roundtrip(pdns_zone_t *z, rt_info_t *info, char *why, size_t wh
         if (((zflags & KDB_ZF_PRESIGNED) != 0) != ((z->flags & PDNS_F_PRESIGNED) != 0)) RT_FAIL("ZONE_BEGIN flags 0x%x, the zone presigned flag is %d", zflags, (int)((z->flags & PDNS_F_PRESIGNED) != 0));
         if (((zflags & KDB_ZF_TINYDNS) != 0) != ((zi->flags & ZONE_IMAGE_F_TINYDNS) != 0)) RT_FAIL("ZONE_BEGIN flags 0x%x, the image says tinydns %d", zflags, (int)((zi->flags & ZONE_IMAGE_F_TINYDNS) != 0));
         if ((z->flags & PDNS_F_TINYDNS) && !(zflags & KDB_ZF_TINYDNS)) RT_FAIL("ZONE_BEGIN flags 0x%x lack the tinydns bit", zflags);
-        want = rt_sorted_lines(&z->arena, &nwant);
+        want = rt_image_lines(&z->arena, &nwant);
         if (!want) RT_FAIL("out of memory");
-        nwant = rt_unique_lines(want, nwant);
         if (zi->n_rrs != nwant) RT_FAIL("the image has %u RRs, the zone %zu", (unsigned)zi->n_rrs, nwant);
     }
     if (zone_image_thaw((const zone_image_t *)img, &standby) != 0) RT_FAIL("thaw failed");

@@ -214,9 +214,10 @@ it_resp_kind_t dag_iter_classify(const uint8_t *pkt, size_t len, const char *qna
     off += 4;
     if (!trace_name_equal(qn, qname) || qt != qtype) IT_RET(IT_RESP_BAD, "question mismatch");
 
-    if (out->rcode == 2) IT_RET(IT_RESP_SERVFAIL, "SERVFAIL");
+    /* an authoritative SERVFAIL with an Answer section can be a CNAME / DNAME loop (BIND 9.20, KariDNS 0.8): say so below */
+    if (out->rcode == 2 && !(out->aa && an > 0)) IT_RET(IT_RESP_SERVFAIL, "SERVFAIL");
     if (out->rcode == 5) IT_RET(IT_RESP_LAME, "REFUSED");
-    if (out->rcode != 0 && out->rcode != 3) IT_RET(IT_RESP_LAME, "rcode %s", rcode_name(out->rcode));
+    if (out->rcode != 0 && out->rcode != 2 && out->rcode != 3) IT_RET(IT_RESP_LAME, "rcode %s", rcode_name(out->rcode));
 
     /* 全 RR を読む (上限で黙って捨てない)。RR は最短でも 11 オクテット (root owner + TYPE/CLASS/TTL/RDLENGTH)
      * なので、パケットに入りうる数で確保量を抑える。 */
@@ -282,6 +283,10 @@ it_resp_kind_t dag_iter_classify(const uint8_t *pkt, size_t len, const char *qna
     bool chained = !trace_name_equal(cur, qname);
     if (out->cname_loop) {
         IT_RET(IT_RESP_CNAME, "CNAME/DNAME loop at %.*s", it_disp_len(cur), cur);
+    }
+    if (out->rcode == 2) {
+        out->nanswer = out->naddr = 0;
+        IT_RET(IT_RESP_SERVFAIL, "SERVFAIL");
     }
 
     if (out->nanswer > 0) {
