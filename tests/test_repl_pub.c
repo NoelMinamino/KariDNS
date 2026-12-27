@@ -182,8 +182,9 @@ static struct {
     size_t len, used;
     bool greeted;
     ctl_kcr_t f;
-    unsigned nfeeds, npend, wholes;
+    unsigned nfeeds, npend, wholes, lists;
     char feed[16][64], pend[16][64], peer[16][64];
+    uint64_t def[16], pdef[16];                  /* the definitions */
     unsigned peers[16];
     known_t z[16][KNOWN];
     unsigned said[16], whole[16];                /* ZONE and GONE frames, COMPLETE frames */
@@ -233,6 +234,7 @@ static void take(void) {
         memcpy(k->id, f->id, KRS_ID_LEN);
     } else if (f->type == CTL_KCR_FEED) {
         CHECK(f->feed == D.npend);
+        D.pdef[D.npend] = f->def;
         snprintf(D.pend[D.npend++], 64, "%s", f->name);
         D.peers[f->feed] = f->npeers;
         ctl_kcr_peer(f, 0, D.peer[f->feed]);
@@ -240,11 +242,13 @@ static void take(void) {
         CHECK(f->feed == D.npend);
         for (unsigned i = 0; i < 16; i++) {
             if (i >= D.npend) D.pend[i][0] = '\0';
-            if (strcmp(D.pend[i], D.feed[i]) != 0) memset(D.z[i], 0, sizeof(D.z[i])), D.whole[i] = 0;
+            if (strcmp(D.pend[i], D.feed[i]) != 0 || D.def[i] != D.pdef[i]) memset(D.z[i], 0, sizeof(D.z[i])), D.whole[i] = 0;
             memcpy(D.feed[i], D.pend[i], 64);
+            D.def[i] = D.pdef[i];
         }
         D.nfeeds = D.npend;
         D.npend = 0;
+        D.lists++;
     } else if (f->type == CTL_KCR_COMPLETE) {
         CHECK(f->feed < D.nfeeds);
         D.whole[f->feed]++;
@@ -676,11 +680,11 @@ static void reloads(void) {
     zone_file("a2", "a.test.", 77, 4);
     conf(RC "view \"one\" { match-clients { 192.0.2.1; }; zone \"a.test\" { type master; file \"%s/a\"; }; publish-feed \"new\" { peers { r1; }; }; };"
          "view \"two\" { zone \"a.test\" { type master; file \"%s/a2\"; }; publish-feed \"all\" { peers { r3; }; }; };", g_dir, g_dir);
-    s = D.whole[0];
-    w = D.whole[1];
-    whole(0, s + 1);
-    whole(1, w + 1);
-    CHECK(count(0) == 1 && count(1) == 1 && right(0, "one", "a.test.") && right(1, "two", "a.test.") && known(1, "a.test.")->serial == 77);
+    const uint64_t d0 = D.def[0], d1 = D.def[1];
+    while (D.def[0] == d0) CHECK(frame(20000) == 1);
+    whole(0, 1);                                 /* (another view is another feed, of which nothing was said yet) */
+    whole(1, 1);
+    CHECK(D.def[1] != d1 && count(0) == 1 && count(1) == 1 && right(0, "one", "a.test.") && right(1, "two", "a.test.") && known(1, "a.test.")->serial == 77);
     /* a reload that does not end, and one whose zones cannot be made: nothing is whole, and that is said after a while, once */
     s = logged("ctrl.feed.incomplete");
     repl_pub_reload(true);
@@ -692,7 +696,7 @@ static void reloads(void) {
     repl_pub_reload(false);
     w = D.whole[1];
     whole(1, w + 1);
-    CHECK(known(1, "a.test.")->serial == 78 && logged("first complete set") == 3);
+    CHECK(known(1, "a.test.")->serial == 78 && logged("first complete set") == 5);
     /* no feed any more */
     conf(RC ZONES, DIRS);
     while (D.nfeeds) CHECK(frame(20000) == 1);
@@ -701,6 +705,67 @@ static void reloads(void) {
     whole(0, 1);
     whole(1, 1);
     CHECK(count(0) == 4 && right(0, "__default__", "a.test."));
+}
+
+/* What makes a feed another one, and what does not */
+#define FOUR "zone \"a.test\" { type master; file \"%s/a\"; }; zone \"b.test\" { type master; file \"%s/b\"; }; zone \"c.test\" { type master; file \"%s/c\"; }; zone \"big.test\" { type master; file \"%s/big\"; };"
+static uint64_t next_list(void) {                /* until the list of the reload has come; the definition of feed 0 */
+    const unsigned n = D.lists;
+    while (D.lists == n) CHECK(frame(20000) == 1);
+    return D.def[0];
+}
+static void settled(void) { while (frame(5 * REPL_NEWS_MS) == 1) { } }      /* (conf() reads the files after the snapshot is there, so a first set can come before them) */
+static void definitions(void) {
+    conf(RC FOUR "publish-feed \"all\" { peers { r1; }; };", DIRS);
+    const uint64_t d = next_list();
+    whole(0, 1);
+    settled();
+    /* another peer: the same feed, nothing is said of the zones, and it is said to be whole once more, for the new one waits for that */
+    unsigned s = D.said[0], w = D.whole[0];
+    conf(RC FOUR "publish-feed \"all\" { peers { r1; r2; }; };", DIRS);
+    CHECK(next_list() == d);
+    whole(0, w + 1);
+    CHECK(D.said[0] == s && D.peers[0] == 2);
+    /* a reload that changes nothing of it: not even that */
+    conf(RC FOUR "publish-feed \"all\" { peers { r1; r2; }; };", DIRS);
+    CHECK(next_list() == d);
+    quiet();
+    /* a zone leaves the view: the same feed, and the zone is gone before it is whole */
+    conf(RC "zone \"a.test\" { type master; file \"%s/a\"; }; publish-feed \"all\" { peers { r2; }; };", g_dir);
+    CHECK(next_list() == d && D.whole[0] == w + 1);
+    whole(0, w + 2);
+    CHECK(count(0) == 1 && known(0, "a.test."));
+    /* a list of zones, another list, and none again */
+    conf(RC FOUR "publish-feed \"all\" { peers { r2; }; zones { \"b.test\"; }; };", DIRS);
+    const uint64_t b = next_list();
+    CHECK(b != d && count(0) == 0 && D.whole[0] == 0);
+    whole(0, 1);
+    CHECK(count(0) == 1 && known(0, "b.test."));
+    conf(RC FOUR "publish-feed \"all\" { peers { r2; }; zones { \"b.test\"; \"c.test\"; }; };", DIRS);
+    const uint64_t c = next_list();
+    CHECK(c != b && c != d);
+    conf(RC FOUR "publish-feed \"all\" { peers { r2; }; };", DIRS);
+    CHECK(next_list() == d);
+    whole(0, 1);
+    /* the database of the view: another file, another driver, a file of the view's own, or none */
+    static const char *const DB[] = { "driver sqlite3; database-file \"/one\";", "driver sqlite3; database-file \"/two\";", "driver postgresql; conninfo-file \"/one\";", "driver postgresql; conninfo-file \"/two\";",
+                                      "driver postgresql; conninfo-file \"/two\"; schema \"x\";" };
+    uint64_t seen[8];
+    unsigned n = 0;
+    server_config_t *k;
+#define DEF_OF(...) do { k = conf_only(__VA_ARGS__); seen[n++] = feed_def(k, k->views, k->views->feeds); } while (0)
+    for (unsigned i = 0; i < 5; i++)
+        DEF_OF("options { database { %s loader-user \"l\"; }; remote-control { listen-on { 192.0.2.1; }; user \"p3\"; tx-user \"p4\"; }; }; view \"v\" { publish-feed \"f\" { peers { r1; }; }; };", DB[i]);
+    DEF_OF("options { database { %s loader-user \"l\"; }; remote-control { listen-on { 192.0.2.1; }; user \"p3\"; tx-user \"p4\"; }; }; view \"v\" { database-file \"/v\"; publish-feed \"f\" { peers { r1; }; }; };", DB[0]);
+    DEF_OF("options { database { %s loader-user \"l\"; }; remote-control { listen-on { 192.0.2.1; }; user \"p3\"; tx-user \"p4\"; }; }; view \"v\" { database none; publish-feed \"f\" { peers { r1; }; }; };", DB[0]);
+    for (unsigned i = 0; i < n; i++) for (unsigned j = 0; j < i; j++) CHECK(seen[i] != seen[j]);
+    DEF_OF("options { database { %s loader-user \"m\"; poll-interval 9; }; remote-control { listen-on { 192.0.2.1; }; user \"p3\"; tx-user \"p4\"; }; }; view \"v\" { publish-feed \"f\" { peers { r9; }; }; };", DB[0]);
+    CHECK(seen[7] == seen[0]);                   /* (how the database is read is no part of it) */
+#undef DEF_OF
+    conf(RC ZONES TWO, DIRS);
+    while (D.nfeeds != 2) CHECK(frame(20000) == 1);
+    whole(0, 1);
+    whole(1, 1);
 }
 
 /* The zone goes, by a reload, while it is being written: what was begun comes to its end (ASan: the entry and its version stay until then) */
@@ -872,13 +937,14 @@ static void database(void) {
     conf(DB, DB_ARGS("additional-from-auth no;", ""));
     whole(0, l + 1);
     CHECK(right_db(0, "big.test.") && right_db(0, "c.test.") && right(0, "db", "b.test."));
-    l = D.whole[0];
+    const uint64_t d = D.def[0];
     conf(DB, DB_ARGS("", "database none;"));
-    whole(0, l + 1);
+    while (D.def[0] == d) CHECK(frame(20000) == 1);
+    whole(0, 1);                                 /* (each time it is another feed) */
     CHECK(count(0) == 1 && right(0, "db", "b.test."));
-    l = D.whole[0];
     conf(DB, DB_ARGS("", ""));
-    whole(0, l + 1);
+    while (D.def[0] != d) CHECK(frame(20000) == 1);
+    whole(0, 1);
     CHECK(count(0) == 5 && right_db(0, "c.test."));
     /* a new karidns-ctrl hears of all of them */
     drop();
@@ -956,6 +1022,7 @@ int main(void) {
     RUN(hostile);
     RUN(restarts);
     RUN(reloads);
+    RUN(definitions);
     RUN(removed);
     RUN(tags);
     RUN(database);

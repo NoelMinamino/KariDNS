@@ -7,7 +7,8 @@
  *
  *   frame     "KCR1" || type (1) || reserved (3) || length of the body (4) || body
  *   HELLO     both, the first frame and only the first: version (2), reserved (2)
- *   FEED      Backend: number (2), peers (2), name (64), then each peer (64).  The feeds are numbered 0, 1, 2 ...
+ *   FEED      Backend: number (2), peers (2), definition (8), name (64), then each peer (64).  The feeds are numbered 0, 1, 2 ...  Another definition is another feed, whatever its name
+ *             and number: nothing that was said of the one before holds for it
  *   FEEDS     Backend: how many feeds there are (2), reserved (2).  The list is whole now: a feed that is not in it is gone
  *   ZONE      Backend: feed (2), state (1), reserved (1), serial (4), size (8), content id (48), name.  The last four of an unavailable zone: 0 and the name
  *   GONE      Backend: feed (2), reserved (2), name
@@ -43,6 +44,7 @@ typedef struct {
     uint16_t feed;                               /* its number; FEEDS_ARE: how many */
     uint16_t npeers;                             /* FEED; ctl_kcr_peer() */
     char name[CTL_NAME_LEN];                     /* FEED */
+    uint64_t def;                                /* FEED: its definition, what decides which zones it has */
     const uint8_t *peers;
     uint8_t state;                               /* ZONE: 0 there, 1 unavailable; END: CTL_KCR_OK ... */
     uint32_t serial;
@@ -63,7 +65,7 @@ void ctl_kcr_peer(const ctl_kcr_t *f, unsigned i, char out[CTL_NAME_LEN]);
 /* The octets of the frame at out, which has room for the longest of its kind */
 size_t ctl_kcr_put_hello(uint8_t *out);
 /* 0: a name that is none, or too many peers */
-size_t ctl_kcr_put_feed(uint8_t *out, uint16_t feed, const char *name, char *const *peers, unsigned n);
+size_t ctl_kcr_put_feed(uint8_t *out, uint16_t feed, uint64_t def, const char *name, char *const *peers, unsigned n);
 size_t ctl_kcr_put_feeds(uint8_t *out, uint16_t feeds);
 /* id NULL: the zone is unavailable */
 size_t ctl_kcr_put_zone(uint8_t *out, uint16_t feed, const uint8_t *zone, size_t zone_len, uint32_t serial, uint64_t size, const uint8_t *id);

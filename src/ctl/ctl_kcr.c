@@ -16,13 +16,15 @@ static size_t hdr_put(uint8_t *out, uint8_t type, size_t body) {
     return CTL_KCR_HDR + body;
 }
 
+#define FEED_FIX 12                              /* what stands before the name of the feed */
+
 /* may this frame come from there, now, with this length? */
 static bool hdr_ok(uint8_t type, size_t n, ctl_kcr_side_t from, bool first) {
     if (first != (type == CTL_KCR_HELLO)) return false;
     if (type == CTL_KCR_HELLO) return n == 4;
     if (from == CTL_KCR_DAEMON) return type == CTL_KCR_WANT ? n > WANT_FIX && n <= WANT_FIX + CTL_KCR_NAME_MAX : type == CTL_KCR_CANCEL && n == 8;
     switch (type) {
-        case CTL_KCR_FEED: return n >= 4 + CTL_NAME_LEN && n <= 4 + CTL_NAME_LEN * (1 + CTL_KCR_PEERS);
+        case CTL_KCR_FEED: return n >= FEED_FIX + CTL_NAME_LEN && n <= FEED_FIX + CTL_NAME_LEN * (1 + CTL_KCR_PEERS);
         case CTL_KCR_FEEDS_ARE: case CTL_KCR_COMPLETE: return n == 4;
         case CTL_KCR_ZONE: return n > ZONE_FIX && n <= ZONE_FIX + CTL_KCR_NAME_MAX;
         case CTL_KCR_GONE: return n > 4 && n <= 4 + CTL_KCR_NAME_MAX;
@@ -48,8 +50,9 @@ static bool zone_ok(const uint8_t *p, size_t n) {
 static bool feed_get(const uint8_t *p, size_t n, ctl_kcr_t *f) {
     char peer[CTL_NAME_LEN];
     f->npeers = ctl_get16(p + 2);
-    f->peers = p + 4 + CTL_NAME_LEN;
-    if (f->feed >= CTL_KCR_FEEDS || f->npeers > CTL_KCR_PEERS || n != 4 + CTL_NAME_LEN * (1 + (size_t)f->npeers) || ctl_name_get(p + 4, f->name) != CTL_OK) return false;
+    f->def = ctl_get64(p + 4);
+    f->peers = p + FEED_FIX + CTL_NAME_LEN;
+    if (f->feed >= CTL_KCR_FEEDS || f->npeers > CTL_KCR_PEERS || n != FEED_FIX + CTL_NAME_LEN * (1 + (size_t)f->npeers) || ctl_name_get(p + FEED_FIX, f->name) != CTL_OK) return false;
     for (unsigned i = 0; i < f->npeers; i++) if (ctl_name_get(f->peers + i * CTL_NAME_LEN, peer) != CTL_OK) return false;
     return true;
 }
@@ -123,13 +126,14 @@ size_t ctl_kcr_put_hello(uint8_t *out) {
     return hdr_put(out, CTL_KCR_HELLO, 4);
 }
 
-size_t ctl_kcr_put_feed(uint8_t *out, uint16_t feed, const char *name, char *const *peers, unsigned n) {
+size_t ctl_kcr_put_feed(uint8_t *out, uint16_t feed, uint64_t def, const char *name, char *const *peers, unsigned n) {
     uint8_t *const p = out + CTL_KCR_HDR;
-    if (feed >= CTL_KCR_FEEDS || n > CTL_KCR_PEERS || ctl_name_put(p + 4, name) != CTL_OK) return 0;
+    if (feed >= CTL_KCR_FEEDS || n > CTL_KCR_PEERS || ctl_name_put(p + FEED_FIX, name) != CTL_OK) return 0;
     ctl_put16(p, feed);
     ctl_put16(p + 2, (uint16_t)n);
-    for (unsigned i = 0; i < n; i++) if (ctl_name_put(p + 4 + CTL_NAME_LEN * (i + 1), peers[i]) != CTL_OK) return 0;
-    return hdr_put(out, CTL_KCR_FEED, 4 + CTL_NAME_LEN * (1 + (size_t)n));
+    ctl_put64(p + 4, def);
+    for (unsigned i = 0; i < n; i++) if (ctl_name_put(p + FEED_FIX + CTL_NAME_LEN * (i + 1), peers[i]) != CTL_OK) return 0;
+    return hdr_put(out, CTL_KCR_FEED, FEED_FIX + CTL_NAME_LEN * (1 + (size_t)n));
 }
 
 static size_t put_number(uint8_t *out, uint8_t type, uint16_t v) {

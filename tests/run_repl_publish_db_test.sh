@@ -3,7 +3,8 @@
 # tests/ctrl_repl_client.c; what the id of a zone has to be says `karicheck zone --content-id` with a file of the same records.
 #   A  with the zone store: every zone with the right id, read from the store and not taken into memory; a zone that is refused, a secondary
 #   B  changes: a record, a zone that goes, 60 zones in one transaction (no manifest has a part of them), a zone of the configuration that hides one
-#   C  the database is away: a server that starts again without it gives the same list; another source, with a loader that does not know it yet: nothing is gone before it does
+#   C  the database is away: a server that starts again without it gives the same list; another source, with a loader that does not know it yet: the feed is another one, and nobody gets
+#      anything of the old source, a peer that is new with the same reload least of all; then the new source, whole
 #   D  without the store, and with a memory-limit that keeps most zones out of memory
 #   E  a feed whose list is too large for the memory of karidns-ctrl
 # The check that counts is always the same: no manifest lacks a zone that is in the database.
@@ -59,7 +60,7 @@ head_id() { repl r1 all head; cat "$W/repl.out"; }
 next() { repl r1 all head "$1" "${2:-20000}"; _n=$(cat "$W/repl.out"); [ "$_n" != "$1" ] && [ "$RC" = 0 ]; }
 bad() { echo "status $RC, $(head -4 "$W/repl.out" | cut -c1-250) $(head -3 "$W/repl.err")"; }
 
-STORE="store \"$W/store\";"; LIMIT=""; MORE=""
+STORE="store \"$W/store\";"; LIMIT=""; MORE=""; PEERS='"r1";'; ZONES=""
 conf() {
     cat > "$W/s.conf" <<EOC
 options { pid-file "none"; user "nobody"; group "nobody"; port $P; listen-on { 127.0.0.1; }; listen-on-v6 { none; }; worker-threads 2; notify no;
@@ -75,7 +76,7 @@ options { pid-file "none"; user "nobody"; group "nobody"; port $P; listen-on { 1
 control-channel { socket "$W/ctl.sock"; secret "$CSEC"; algorithm hmac-sha256; };
 zone "filed.test" { type master; file "$W/files/filed.test"; };
 $MORE
-publish-feed "all" { peers { "r1"; }; };
+publish-feed "all" { peers { $PEERS }; $ZONES };
 EOC
 }
 start() { ctrl_start && kari_wait_log "$W/s.log" "feed 'all' has its first complete set" "${1:-40}" || fail "the server does not start, or the feed is not complete: $(tail -5 "$W/s.log")"; }
@@ -85,7 +86,7 @@ db_new one
 db_zone a.test 11 3; db_zone b.test 12 400; db_zone c.test 13 1
 sql "BEGIN; $(zone_sql broken.test 1 1) UPDATE records SET content = 'not an address' WHERE name = 'ns1.broken.test'; INSERT INTO domains (name, type, master) VALUES ('slave.test', 'SLAVE', '127.0.0.1'); COMMIT;"
 conf
-start; ctrl_peer r1 r1 read,bulk-get || { fail "no peer"; exit 1; }
+start; ctrl_peer r1 r1 read,bulk-get && ctrl_peer r2 r2 read,bulk-get || { fail "no peer"; exit 1; }
 
 echo "== A: with the zone store"
 repl r1 all list; [ "$(names)" = "a.test. b.test. broken.test. c.test. filed.test. " ] && grep -q '^broken\.test\. unavailable$' "$W/repl.out" && pass "the zones of the database and of the configuration; the one that is refused is unavailable, and the secondary is not there" || fail "list: $(bad)"
@@ -112,12 +113,28 @@ mv "$W/db/one.db" "$W/db/away.db"; ctrl_stop; start
 repl r1 all list; [ "$(names)" = "$_all" ] && ! grep -q '^b.test. unavailable' "$W/repl.out" && pass "a server that starts without it has the same list, with the data" || fail "without the database: $(names)"
 mv "$W/db/away.db" "$W/db/one.db"; kari_wait_log "$W/s.log" "\[DB\] initial load complete" 60 || fail "the database is not read again: $(grep '\[DB\]' "$W/s.log" | tail -3)"
 DB=two; db_new two; db_zone b.test 77 2; db_zone new.test 1 1
-_h=$(head_id); LP=$(for _m in "$PID" $(pgrep -P "$PID"); do pgrep -P "$_m" -f karidns-dbloader; done | head -1); kill -STOP "$LP"
-conf; kc reload > "$W/reload.out" 2>&1 & _x=$!
-_t=0; _short=""; while [ $_t -lt 8 ]; do repl r1 all list; [ "$(names)" = "$_all" ] || _short="$(names)"; _t=$((_t + 1)); sleep 0.5; done
-[ -z "$_short" ] && pass "another source, and a loader that does not know it yet: the list stays" || fail "a list that is not whole: $_short"
-kill -CONT "$LP"; wait $_x; next "$_h" 30000; _i=0; while repl r1 all list; [ "$(names)" != "b.test. filed.test. new.test. " ] && [ $_i -lt 40 ]; do _i=$((_i + 1)); sleep 0.5; done
+repl r1 all fetch; _h=$(head_id)                  # (a batch of all zones is in the spool)
+LP=$(for _m in "$PID" $(pgrep -P "$PID"); do pgrep -P "$_m" -f karidns-dbloader; done | head -1); kill -STOP "$LP"
+# what a peer gets while the loader stands: "none", and no zone at all
+nothing() {
+    _t=0; _seen=""
+    while [ $_t -lt 6 ]; do
+        repl "$1" all head; [ "$(cat "$W/repl.out")" = none ] || _seen="$_seen head: $(bad)"
+        for _c in list fetch; do repl "$1" all $_c; grep -q '\.test\.' "$W/repl.out" && _seen="$_seen $_c: $(names)"; done
+        repl "$1" all object 1 "$_h"; [ "$RC" = 1 ] || _seen="$_seen root: $(bad)"
+        _t=$((_t + 1)); sleep 0.3
+    done
+    [ -z "$_seen" ]
+}
+taken() { _i=0; while repl r1 all head; [ "$RC/$(cat "$W/repl.out")" != "$1" ] && [ $_i -lt 60 ]; do _i=$((_i + 1)); sleep 0.5; done; [ $_i -lt 60 ]; }      # the reload has reached karidns-ctrl
+PEERS='"r2";'; ZONES='zones { "b.test"; };'; conf; kc reload > "$W/reload.out" 2>&1 & _x=$!
+taken "1/status 5" && nothing r2 && pass "another source, another list and another peer, and a loader that does not know the source yet: the peer gets nothing" || fail "r2 gets what it must not have: $_seen"
+PEERS='"r1"; "r2";'; ZONES=""; conf; kc reload > "$W/reload2.out" 2>&1 & _y=$!
+taken "0/none" && nothing r1 && nothing r2 && pass "... and neither does the one that had the feed before: its zones are to stay as they are" || fail "a list that is not whole: $_seen"
+kill -CONT "$LP"; wait $_x; wait $_y; _i=0; while repl r1 all list; [ "$(names)" != "b.test. filed.test. new.test. " ] && [ $_i -lt 80 ]; do _i=$((_i + 1)); sleep 0.5; done
 repl r1 all fetch; [ "$(names)" = "b.test. filed.test. new.test. " ] && right b.test && right new.test && pass "... until it has read the new one" || fail "the new source: $(bad)"
+repl r2 all fetch; [ "$(names)" = "b.test. filed.test. new.test. " ] && right new.test && pass "... for both" || fail "the new source for r2: $(bad)"
+PEERS='"r1";'; conf; kc reconfig > /dev/null
 
 echo "== D: without the store"
 STORE="store none;"; ctrl_stop; conf; start

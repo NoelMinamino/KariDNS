@@ -91,7 +91,7 @@ void repl_pub_prepare(void) {
 
 /* ---- the table: the zones of the feeds.  Of the thread, as everything below ---- */
 
-#define FEED_FRAME (CTL_KCR_HDR + 4 + CTL_NAME_LEN * (1 + CTL_KCR_PEERS))
+#define FEED_FRAME (CTL_KCR_HDR + 12 + CTL_NAME_LEN * (1 + CTL_KCR_PEERS))
 
 typedef struct {
   char *name;                              /* absolute, lower case */
@@ -107,8 +107,9 @@ typedef struct {
 
 typedef struct {
   char name[CTL_NAME_LEN];
+  uint64_t def, peers;                     /* what decides which zones it has: another one is another feed, whatever its name; a hash of its peers */
   uint8_t view;
-  bool owed;                               /* something was said of it since its last COMPLETE, or it had none */
+  bool owed;                               /* something was said of it since its last COMPLETE, or it had none, or it has other peers: a new one waits for it */
   bool told;                               /* in the log: that it had a whole set ... */
   const char *said;                        /* ... and the reason why it has none for long.  NULL: it is not in the log, or it is over */
   int64_t since;                           /* it has no whole set since then, or since that was said */
@@ -286,6 +287,29 @@ static bool table_view(pub_table_t *t, const view_config_t *v, unsigned vi) {
   return true;
 }
 
+#define HASH_START 14695981039346656037ULL
+static uint64_t hash_more(uint64_t h, const void *p, size_t n) {
+  for (const uint8_t *b = p; n--; b++) h = (h ^ *b) * 1099511628211ULL;
+  return h;
+}
+static uint64_t hash_text(uint64_t h, const char *s) { return hash_more(h, s ? s : "", s ? strlen(s) + 1 : 1); }
+
+/* The definition of a feed: the view, the names, and the database that the view takes zones from (as view_identity() in dns_db_store.c has it).  What the zones are at the moment is no part of it:
+ * a zone that leaves the view leaves the feed, which goes on */
+static uint64_t feed_def(const server_config_t *cfg, const view_config_t *v, const publish_feed_t *f) {
+  const database_config_t *const db = &cfg->database;
+  uint64_t h = hash_text(HASH_START, v->name);
+  if (db->enabled && !v->database_none) {
+    h = hash_text(h, db->driver);
+    h = hash_text(h, v->database_file ? v->database_file : db->database_file);
+    h = hash_text(h, v->database_schema ? v->database_schema : db->schema);
+    h = hash_text(h, db->conninfo_file);
+  }
+  h = hash_text(h, f->zones ? "these" : "all");
+  for (int i = 0; f->zones && i < f->nzones; i++) h = hash_text(h, f->zones[i]);
+  return h;
+}
+
 /* the names of a feed, in one block */
 static bool feed_zones(pub_feed_t *p, const publish_feed_t *f) {
   size_t n = (size_t)f->nzones * sizeof(char *);
@@ -319,13 +343,17 @@ static bool table_make(pub_table_t *t, const server_config_t *cfg) {
     w->db = g_db && cfg->database.enabled && !v->database_none;
     if (!w->db) w->token = cfg->generation;      /* (as repl_set_state(): it is made only while no reload runs, step()) */
     for (const publish_feed_t *f = v->feeds; f; f = f->next) {
-      t->nsaid += ctl_kcr_put_feed(t->said + t->nsaid, (uint16_t)t->nfeeds, f->name, f->peers, (unsigned)f->npeers);
+      const uint64_t def = feed_def(cfg, v, f);
+      t->nsaid += ctl_kcr_put_feed(t->said + t->nsaid, (uint16_t)t->nfeeds, def, f->name, f->peers, (unsigned)f->npeers);
       pub_feed_t *const p = &t->feed[t->nfeeds++];
       snprintf(p->name, sizeof(p->name), "%s", f->name);
+      p->def = def;
+      p->peers = HASH_START;
+      for (int i = 0; i < f->npeers; i++) p->peers = hash_text(p->peers, f->peers[i]);
       p->view = (uint8_t)vi;
       p->owed = true;
       for (unsigned i = 0; i < T.nfeeds; i++) {      /* what the log has heard of it stays */
-        if (strcmp(T.feed[i].name, p->name) != 0) continue;
+        if (strcmp(T.feed[i].name, p->name) != 0 || T.feed[i].def != def) continue;
         p->told = T.feed[i].told;
         p->said = T.feed[i].said;
         p->since = T.feed[i].since;
@@ -459,13 +487,6 @@ static struct {
   int n;
   uint64_t hash;
 } g_tags[2];
-
-static uint64_t hash_more(uint64_t h, const void *p, size_t n) {
-  for (const uint8_t *b = p; n--; b++) h = (h ^ *b) * 1099511628211ULL;
-  return h;
-}
-
-#define HASH_START 14695981039346656037ULL
 
 static bool tags_take(int k, uint64_t gen, const ecs_tag_def_t *from, int n) {
   if (g_tags[k].gen == gen && g_tags[k].from == from && g_tags[k].n == n) return true;
@@ -913,7 +934,7 @@ static void news_read(void) {
 /* A new table takes the place of the old one: karidns-ctrl hears of the feeds and of the zones that have gone, and every zone is looked at.  false: not now */
 static bool table_renew(void) {
   pub_table_t t;
-  uint16_t same = 0;                       /* the feeds that karidns-ctrl knows under this number */
+  uint16_t same = 0;                       /* the feeds that karidns-ctrl knows under this number, and that are still the same ones */
   rcu_aux_read_lock();
   const server_config_t *const cfg = acquire_config_snapshot();
   const bool ok = cfg && table_make(&t, cfg);
@@ -923,7 +944,11 @@ static bool table_renew(void) {
     atomic_store_explicit(&g_trouble, "out of memory", memory_order_release);
     return false;
   }
-  for (unsigned i = 0; !L.fresh && i < t.nfeeds && i < T.nfeeds; i++) if (strcmp(t.feed[i].name, T.feed[i].name) == 0) same |= (uint16_t)(1u << i), t.feed[i].owed = T.feed[i].owed;
+  for (unsigned i = 0; !L.fresh && i < t.nfeeds && i < T.nfeeds; i++) {
+    if (strcmp(t.feed[i].name, T.feed[i].name) != 0 || t.feed[i].def != T.feed[i].def) continue;
+    same |= (uint16_t)(1u << i);
+    t.feed[i].owed = T.feed[i].owed || t.feed[i].peers != T.feed[i].peers;
+  }
   pub_table_t old = T;
   T = t;
   walk_stop();
