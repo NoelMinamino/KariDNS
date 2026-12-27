@@ -107,6 +107,136 @@ static int nl_answer_all(int *zones, int max) {
     return n;
 }
 
+/* peer_open() and what goes through it, for a transfer: what is asked of karidns-tls comes from the configuration in force, and what it says is compared with that */
+static struct { peer_via_t via; peer_conn_t *c; peer_fail_t no; _Atomic bool done; } g_po;
+static void *po_thread(void *arg) {
+    (void)arg;
+    struct sockaddr_storage to = { .ss_family = AF_INET };
+    memcpy(&((struct sockaddr_in *)&to)->sin_addr, "\xc0\x00\x02\x09", 4);
+    const tcp_sockopts_t o = { .connect_timeout_ms = 3000 };
+    g_po.c = peer_open(&g_po.via, &to, &o, PEER_FOR_TRANSFER, &g_po.no);
+    atomic_store(&g_po.done, true);
+    return NULL;
+}
+static pthread_t po_start(const char *name) {
+    pthread_t t;
+    g_po.via = (peer_via_t){ .way = PEER_TLS };
+    snprintf(g_po.via.tls, sizeof(g_po.via.tls), "%s", name);
+    atomic_store(&g_po.done, false);
+    assert(pthread_create(&t, NULL, po_thread, NULL) == 0);
+    return t;
+}
+static bool po_is(pthread_t t, peer_why_t why, int tls) {
+    pthread_join(t, NULL);
+    if (g_po.no.why != why || g_po.no.tls != tls) printf("  %d (%s), %d\n", g_po.no.why, g_po.no.text ? g_po.no.text : "-", g_po.no.tls);
+    return g_po.no.why == why && g_po.no.tls == tls && (why == PEER_OPENED) == (g_po.c != NULL) && (why == PEER_OPENED || strlen(g_po.no.text) > 5);
+}
+static void test_peer_tls(void) {
+    printf("[TEST] a connection to a primary over TLS...\n");
+    static tls_profile_t prof[2];
+    static tcp_stream_ctx_t ctx;
+    static const char *const X = "192.0.2.60";
+    strcpy(prof[0].name, "named");
+    prof[0].ca_file = (char *)(uintptr_t)"/ca.pem";
+    prof[0].remote_hostname = (char *)(uintptr_t)"primary.example.test";
+    prof[0].words = TLS_W_CA | TLS_W_NAME;
+    strcpy(prof[1].name, "plain");
+    peers_reset();
+    (void)nt_setup(&X, 1, false, false, 0);
+    nt_cfg.tls_profiles = prof;
+    nt_cfg.tls_profile_count = 2;
+    assert(po_is(po_start("other"), PEER_NO_TLS, 0) && atomic_load(&g_peer_n) == 0);      /* a name that is gone: no connection at all */
+    assert(po_is(po_start("named"), PEER_LATER, TLS_E_LINK) && atomic_load(&g_peer_n) == 0);
+    nl_up();
+    g_tls_cli.wanted = false;
+    assert(po_is(po_start("named"), PEER_NO_TLS, 0) && atomic_load(&g_peer_n) == 0);      /* the server was started without a tls for its peers */
+    g_tls_cli.wanted = true;
+    g_tls_cli.off = true;
+    assert(po_is(po_start("named"), PEER_NO_TLS, 0) && atomic_load(&g_peer_n) == 0);
+    g_tls_cli.off = false;
+    /* what is asked */
+    pthread_t t = po_start("NAMED");
+    int i = nl_dial(3000);
+    assert(i >= 0 && i < 32 && g_nd[i].m.check == TLS_CHECK_CA_NAME && strcmp(g_nd[i].m.host, "primary.example.test") == 0 && g_nd[i].m.ca_path == calc_fnv1a_str("/ca.pem"));
+    assert(g_nd[i].m.v6 == 0 && memcmp(g_nd[i].m.addr, "\xc0\x00\x02\x09", 4) == 0 && g_peer_opts[0].for_tls == 1 && g_peer_opts[0].connect_timeout_ms == 3000);
+    /* it says that it checked something else: refused, and nothing was sent */
+    tls_up_msg_t u;
+    memset(&u, 0, sizeof(u));
+    u.version = 0x0304;
+    u.dot = 1;
+    u.check = TLS_CHECK_NONE;
+    memcpy(u.addr, g_nd[i].m.addr, sizeof(u.addr));
+    assert(tls_pf_up(&g_nf, (uint32_t)i, &u) == 1);
+    nl_ring();
+    assert(po_is(t, PEER_NO_TLS, TLS_E_CHECKED));
+    nl_closed(i);
+    /* what is wrong with the peer, and what is not its fault */
+    static const struct { tls_end_why_t end; peer_why_t why; } ends[] = { { TLS_E_CHAIN, PEER_NO_TLS }, { TLS_E_FILES, PEER_NO_TLS }, { TLS_E_SETTINGS, PEER_LATER }, { TLS_E_TIME, PEER_NO_TLS } };
+    for (size_t k = 0; k < sizeof(ends) / sizeof(ends[0]); k++) {
+        t = po_start("plain");
+        i = nl_dial(3000);
+        assert(i >= 0 && g_nd[i].m.check == TLS_CHECK_NONE && g_nd[i].m.host[0] == '\0' && g_nd[i].m.ca_path == 0);
+        tls_pf_end(&g_nf, (uint32_t)i, ends[k].end, 7);
+        nl_ring();
+        assert(po_is(t, ends[k].why, (int)ends[k].end) && g_po.no.note == 7);
+        nl_closed(i);
+    }
+    /* open: the request, the answers, the idle time, the time that a transfer may take, and the end */
+    static uint8_t msg[2 + 40] = { 0, 40, 1, 2, 4 << 3, 0, 0, 1 };      /* (nl_request() wants a NOTIFY) */
+    for (int k = 0; k < 3; k++) {
+        t = po_start("named");
+        i = nl_dial(3000);
+        assert(i >= 0);
+        memset(&u, 0, sizeof(u));
+        u.version = 0x0304;
+        u.dot = 1;
+        u.check = (uint8_t)g_nd[i].m.check;
+        memcpy(u.addr, g_nd[i].m.addr, sizeof(u.addr));
+        memcpy(u.host, g_nd[i].m.host, sizeof(u.host));
+        assert(tls_pf_up(&g_nf, (uint32_t)i, &u) == 1);
+        nl_ring();
+        assert(po_is(t, PEER_OPENED, 0));
+        peer_timeout(g_po.c, 1, true);
+        assert(!peer_send(g_po.c, msg, 2));                /* (nothing in it) */
+        assert(peer_send(g_po.c, msg, sizeof(msg)));
+        uint8_t b[TLS_R_MAX];
+        int n = 0;
+        for (int w = 0; w < 5000 && (n = tls_pf_request(&g_nf, (uint32_t)i, b)) == 0; w++) usleep(1000);
+        assert(n == 40 && memcmp(b, msg + 2, 40) == 0);
+        uint8_t *got = NULL;
+        uint16_t len = 0;
+        memset(&ctx, 0, sizeof(ctx));
+        assert(tls_pf_data(&g_nf, (uint32_t)i, msg + 2, 40) == 1);
+        nl_ring();
+        assert(peer_read(g_po.c, &ctx, &got, &len) == 1 && len == 40 && memcmp(got, msg + 2, 40) == 0);
+        const int64_t t0 = dns_mono_ms();
+        if (k == 0) {
+            assert(peer_read(g_po.c, &ctx, &got, &len) == 0 && peer_end_text(g_po.c) == NULL);      /* idle for a second: as over TCP */
+        } else if (k == 1) {
+            peer_timeout(g_po.c, 60, true);
+            ctx.read_deadline = time(NULL) + 1;
+            assert(peer_read(g_po.c, &ctx, &got, &len) == 0);
+        } else {
+            tls_pf_end(&g_nf, (uint32_t)i, TLS_E_REFUSED, 0);
+            nl_ring();
+            assert(peer_read(g_po.c, &ctx, &got, &len) == -1 && strstr(peer_end_text(g_po.c), "our certificate"));
+        }
+        assert(dns_mono_ms() - t0 < 20000);                /* (a second, or two) */
+        peer_done(g_po.c);
+        nl_closed(i);
+        assert((peer_end_text(g_po.c) != NULL) == (k == 2) && !peer_send(g_po.c, msg, sizeof(msg)));      /* (the place is given back, and the reason is still known) */
+        peer_close(g_po.c);
+    }
+    /* no connection: that is the peer's, and karidns-tls hears nothing of it */
+    atomic_store(&g_broker_on, 0);
+    assert(po_is(po_start("named"), PEER_UNREACHABLE, 0) && nl_dial(20) == -1);
+    atomic_store(&g_broker_on, 1);
+    nl_down();
+    nt_teardown();
+    peers_reset();
+    printf("  -> a connection to a primary over TLS passed.\n");
+}
+
 static void test_notify_tls(void) {
     printf("[TEST] NOTIFY over TLS: its list, its places, and a karidns-tls that cannot be asked...\n");
     static tls_profile_t prof[2];
@@ -117,6 +247,7 @@ static void test_notify_tls(void) {
     peers_reset();
     backend_start();
     g_tls_cli.n = TLS_PEER_PLACES;
+    test_peer_tls();
     strcpy(prof[0].name, "x");
     strcpy(prof[1].name, "y");
 #define NL_CFG(n_) do { nt_cfg.tls_profiles = prof; nt_cfg.tls_profile_count = 2; for (int i_ = 0; i_ < (n_); i_++) nt_an[i_].via = (peer_via_t){ .way = PEER_TLS, .tls = "x" }; } while (0)
@@ -163,7 +294,7 @@ static void test_notify_tls(void) {
     g_notify_test_ahead_ms += 120000;                      /* (the target of before is forgotten) */
     notify_retransmit_due(time(NULL));
     nt_notify_zones(z, X, 0, 6);
-    for (int round = 0; round < 12; round++) {             /* (more than ASKS times 3) */
+    for (int round = 0; round < 13; round++) {             /* (more than ASKS times 3; not a multiple of 3: 6 zones, 4 at a time) */
         assert(nt_flight(4));                              /* a target that has not answered yet: 4, and always the same */
         int at[4];
         for (int k = 0; k < 4; k++) assert((at[k] = nl_dial(3000)) >= 0);
@@ -172,18 +303,19 @@ static void test_notify_tls(void) {
         assert(nt_flight(0));
         notify_retransmit_due(time(NULL));
         assert(notify_tcp_in_flight() == 0);               /* not at once */
-        g_notify_test_ahead_ms += 3400;                    /* (12 times: 41 s; longer than STALL each time) */
+        g_notify_test_ahead_ms += 3400;                    /* (13 times: 44 s; longer than STALL each time) */
         notify_retransmit_due(time(NULL));
     }
     assert(notify_room(time(NULL)));
     nt_notify_zones(z, X, 6, 40);                          /* 42 wait, and karidns-tls is the reason: the zones of the others do not wait for that */
     assert(notify_room(time(NULL)));
-    nt_notify_zones(z, X, 0, 1);                           /* a newer one of a zone that is in flight waits: when the older one comes back it is dropped */
+    nt_notify_zones(z, X, 0, 4);                           /* newer ones of the 4 zones that are in flight wait: when an older one comes back it is dropped */
     int at[16];
     for (int k = 0; k < 4; k++) assert((at[k] = nl_dial(3000)) >= 0);
     nl_end(at[0], TLS_E_SETTINGS);
     for (int k = 1; k < 4; k++) {
         nl_request(at[k]);
+        assert(nl_zone(at[k]) < 4);                        /* (what came back is the next again) */
         nl_answer(at[k], PB_OK);
     }
     assert(nt_flight(0));
@@ -192,7 +324,27 @@ static void test_notify_tls(void) {
     notify_retransmit_due(time(NULL));
     assert(nt_flight(12));                                 /* it has answered: 12 of the 16 */
     int n = nl_answer_all(zones, 64);
-    assert(n == 43);                                       /* 46 zones, 3 answered above, none twice */
+    assert(n == 46);                                       /* 42 that waited, and the 4 newer ones */
+
+    /* a target that has failed three times: the next 3 of its 4 are the questions that decide whether it is quiet (one at a time then).  Those that were not asked do not count */
+    static const char *const W = "192.0.2.66";
+    nt_notify_zones(z, W, 0, 3);
+    for (int k = 0; k < 3; k++) assert((at[k] = nl_dial(3000)) >= 0);
+    for (int k = 0; k < 3; k++) nl_end(at[k], TLS_E_TIME);
+    assert(nt_flight(0));
+    notify_retransmit_due(time(NULL));
+    nt_notify_zones(z, W, 10, 10);
+    for (int round = 0; round < 3; round++) {
+        assert(nt_flight(4));
+        for (int k = 0; k < 4; k++) assert((at[k] = nl_dial(3000)) >= 0);
+        for (int k = 0; k < 4; k++) nl_end(at[k], TLS_E_SETTINGS);
+        assert(nt_flight(0));
+        notify_retransmit_due(time(NULL));
+        g_notify_test_ahead_ms += 6000;
+        notify_retransmit_due(time(NULL));
+    }
+    n = nl_answer_all(zones, 64);
+    assert(n == 10);
 
     /* karidns-tls is away: after a minute the target counts as quiet, and it is asked again as soon as there is one */
     nl_down();
@@ -234,7 +386,11 @@ static void test_notify_tls(void) {
         send_notify_to_all(z);
     }
     z->domain = nt_zone.domain = "tcp.example.";
-    assert(nt_flight(12));
+    assert(nt_flight(12) && (i = nl_dial(3000)) >= 0);
+    nl_end(i, TLS_E_TIME);
+    assert(nt_flight(11));
+    notify_retransmit_due(time(NULL));
+    assert(nt_flight(12));                                 /* (at once: nobody was started who could not get a place) */
     nt_teardown();
     z = nt_setup(&X, 1, true, false, 0);
     NL_CFG(1);

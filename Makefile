@@ -1107,6 +1107,9 @@ tls_bell_test: test_tls_bell
 # every rule of the link has a test that fails without it: about 90 builds, some minutes (not a part of unit-tests)
 tls_link_mutants_test:
 	perl tests/tls_link_mutants.pl
+# ... and every rule for the primaries and NOTIFY targets with `tls` (dns_peer.c, dns_notify.c, the configuration): 56 mutants, one after the other
+peer_mutants_test:
+	perl tests/peer_mutants.pl
 
 TEST_CTL_WIRE_SRCS = tests/test_ctl_wire.c $(CTL_SRCS)
 test_ctl_wire: $(TEST_CTL_WIRE_SRCS) tests/ctl_test.h

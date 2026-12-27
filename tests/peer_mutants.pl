@@ -1,0 +1,153 @@
+#!/usr/bin/perl
+# peer_mutants.pl - every rule for the connections to primaries and NOTIFY targets with `tls` (0.8 A3) has a test that fails without it: how the word gets from the configuration to the place that connects,
+# what is asked of karidns-tls and compared with its answer (dns_peer.c), and the lists of the NOTIFY targets (dns_notify.c).  The link to karidns-tls itself: tls_link_mutants.pl.
+#
+# Each mutant changes one place in a scratch copy of the tree; the files of the named test are built once, and then the changed one alone:
+#   conf    test_config_directives        stmt    test_server_stmt        notify  test_dynamic_update_engine (with tests/notify_tls_cases.h)        axfr  test_axfr_ixfr_engine
+#   snap    test_snapshot_rebuild         core    test_server_core
+# The unchanged sources must pass all of them.
+#   perl tests/peer_mutants.pl [NAME-REGEXP]        FreeBSD (make -V); CC, default cc.  One after the other, some ten seconds each.  Exit 0 = all found
+use strict;
+use warnings;
+use Cwd qw(abs_path);
+use File::Basename qw(dirname basename);
+use File::Path qw(make_path);
+use File::Temp qw(tempdir);
+
+my $only = shift @ARGV;
+my $root = abs_path(dirname($0) . '/..');
+my $CC = $ENV{CC} || 'cc';
+my %prog = (conf => ['test_config_directives', 'TEST_CONFDIR_SRCS', ''], stmt => ['test_server_stmt', 'TEST_SRVSTMT_SRCS', ''], notify => ['test_dynamic_update_engine', 'TEST_DYN_UPDATE_SRCS', '-DKARIDNS_UNIT_TEST=1'],
+    axfr => ['test_axfr_ixfr_engine', 'TEST_AXFR_IXFR_SRCS', '-DKARIDNS_UNIT_TEST=1'], snap => ['test_snapshot_rebuild', 'TEST_SNAPREBUILD_SRCS', '-DKARIDNS_UNIT_TEST=1'], core => ['test_server_core', 'TEST_SERVER_CORE_SRCS', '-DKARIDNS_UNIT_TEST=1']);
+my ($C, $O, $N, $E) = ('src/config/dns_config_parser.c', 'src/server/xfr/dns_peer.c', 'src/server/xfr/dns_notify.c', 'src/server/core/dns_tls_peer.c');
+
+# [ test, name, file, text (exactly once in the file), its replacement, ... ]
+my @m = (
+    # ---- the configuration
+    ['stmt', 'lists: the element does not say it before the list', $C, 's->via.way != PEER_UNSET ? &s->via : inherit_via;', 'inherit_via ? inherit_via : s->via.way != PEER_UNSET ? &s->via : NULL;'],
+    ['stmt', 'lists: the tls of a list is not handed down', $C, 's->port ? s->port : inherit_port, via, depth + 1', 's->port ? s->port : inherit_port, NULL, depth + 1'],
+    ['stmt', 'lists: nothing said is not clear text', $C, '    else t->via.way = PEER_PLAIN;  ', '    else t->via.way = PEER_UNSET;  '],
+    ['stmt', 'port: that of plain DNS', $C, '  if (way == PEER_TLS) return cfg && cfg->tls_port ? cfg->tls_port : KARIDNS_TLS_DEFAULT_PORT;', ''],
+    ['stmt', 'profiles: those of the primaries do not count', $C, 'bits |= targets_profiles(cfg, x->masters, x->masters_count, any) | ', 'bits |= '],
+    ['stmt', 'profiles: those of the options do not count', $C, 'uint32_t bits = targets_profiles(cfg, cfg->also_notify, cfg->also_notify_count, any);', 'uint32_t bits = 0;'],
+    ['stmt', 'profiles: those of a view do not count', $C, 'bits |= targets_profiles(cfg, v->also_notify, v->also_notify_count, any);', '(void)0;'],
+    ['stmt', 'profiles: with a database not all count', $C, '  if (!cfg->database.enabled || cfg->tls_profile_count == 0) return bits;', '  if (1) return bits;'],
+    ['conf', 'name: one that is not there', $C, "  if (p < 0) {\n    notify_cfg_error(ctx, s->where, what, \"tls '", "  if (p < 0) return true;\n  if (0) {\n    notify_cfg_error(ctx, s->where, what, \"tls '"],
+    ['conf', 'name: TLS 1.2 only', $C, '  if (t->protocols == 0 || (t->protocols & TLS_PROTO_1_3)) return true;', '  if (1) return true;'],
+    ['conf', 'database: the list of the zone replaces one with tls', $C, '    if (replaces_tls(ctx, x->masters, x->masters_count, key)) return false;', ''],
+    ['conf', 'database: ... of the NOTIFY targets', $C, '    if (replaces_tls(ctx, x->also_notify, x->also_notify_count, key)) return false;', ''],
+    # ---- peer_open()
+    ['notify', 'open: one that is not known is clear text', $O, 'via->way == PEER_PLAIN ? open_plain(c, to, o)', 'via->way != PEER_TLS ? open_plain(c, to, o)'],
+    ['notify', 'open: tls is clear text', $O, ' : via->way == PEER_TLS ? open_tls(c, via->tls, to, o, who, no)', ' : via->way == PEER_TLS ? open_plain(c, to, o)'],
+    ['notify', 'open: the way of the statement is not asked for', $O, '  w->check = (uint32_t)tls_verify_of(cfg, name);', '  w->check = tls_verify_of(cfg, name) ? TLS_CHECK_NONE : TLS_CHECK_UNSET;'],
+    ['notify', 'open: the name is not asked for', $O, '    snprintf(w->host, sizeof(w->host), "%s", t->remote_hostname ? t->remote_hostname : "");', ''],
+    ['notify', 'open: the path of the CAs is not asked for', $O, '    w->ca_path = t->ca_file ? calc_fnv1a_str(t->ca_file) : 0;', ''],
+    ['notify', 'open: the address is not said', $O, '  else memcpy(w->addr, &((const struct sockaddr_in *)(const void *)to)->sin_addr, 4);', ''],
+    ['notify', 'open: a statement that is gone', $O, 'no->text = w->check == TLS_CHECK_UNSET ? "its tls statement is not in the configuration"', 'if (w->check == TLS_CHECK_UNSET) w->check = TLS_CHECK_NONE; no->text = 0 ? ""'],
+    ['notify', 'open: a server that was started without it', $O, ': !g_tls_cli.wanted ', ': 0 '],
+    ['notify', 'open: ... or came up without it after a crash', $O, ': g_tls_cli.off  ', ': 0  '],
+    ['notify', 'open: a connection is made before it is known that there is a place', $O, '  if (!tls_peer_room(who != PEER_FOR_TRANSFER, who == PEER_FOR_NOTIFY_KNOWN, &why)) return tls_failed(why, 0, no);', ''],
+    ['notify', 'open: it does not wait for the UP', $O, 'if (passed && tls_peer_up(p, &up)) {', 'if (passed && ((void)&up, p->up = true)) {'],
+    ['notify', 'open: another check than was asked for', $E, 'return as_wanted(&p->want, up) || over(p, TLS_E_CHECKED);', 'return true;'],
+    ['notify', 'open: a reload that is on its way is a failure', $O, ' || (why == TLS_E_SETTINGS && !differs_for_long(dns_mono_ms()))) return PEER_LATER;', ') return PEER_LATER;'],
+    ['notify', 'open: a karidns-tls that is away is a failure', $O, 'if (why == TLS_E_LINK || ', 'if ('],
+    ['notify', 'open: the note is lost', $O, '  no->note = note;', ''],
+    ['notify', 'open: a transfer takes the places of the NOTIFYs', $O, 'tls_peer_t *const p = tls_peer_take(who != PEER_FOR_TRANSFER, ', 'tls_peer_t *const p = tls_peer_take(true, '],
+    ['notify', 'open: the broker is not told that it is for TLS', $O, '  t.for_tls = 1;', ''],
+    ['notify', 'read: no idle time', $O, 'tls_peer_read(c->tls, ctx->buf, (int64_t)c->secs * 1000, until)', 'tls_peer_read(c->tls, ctx->buf, 30000, until)'],
+    ['notify', 'read: no end of the transfer', $O, '    until = dns_mono_ms() + (left > 0 ? (int64_t)left * 1000 : 1);', '    until = left > 0 ? 0 : 1;'],
+    ['notify', 'read: the time is up is an error', $O, 'return c->tls->why == TLS_E_IDLE || c->tls->why == TLS_E_UNTIL ? 0 : -1;', 'return -1;'],
+    ['notify', 'end: the reason goes with the place', $O, '  c->why = c->tls->why;', ''],
+    ['notify', 'end: all reasons are as over TCP', $O, '    default: return tls_peer_why_text(why);', '    default: return NULL;'],
+    ['notify', 'exchange: an answer that is too long', $O, 'n < DNS_HEADER_SIZE || n > cap', 'n < DNS_HEADER_SIZE'],
+    # ---- NOTIFY
+    ['notify', 'udp: a target with tls gets a datagram', $N, "  if (via->way == PEER_TLS) tcp_tries = 1; ", '  '],
+    ['notify', 'udp: ... and nobody looks where it is sent', $N, '  if (p->via.way != PEER_PLAIN) {', '  if (0) {'],
+    ['notify', 'list: the way of a target is lost', $N, '    t->via = p->via;', ''],
+    ['notify', 'list: the way is lost at the start', $N, '  p->via = t->via;', ''],
+    ['notify', 'list: another tls is the same target', $N, ' && t->via.way == p->via.way && strcasecmp(t->via.tls, p->via.tls) == 0)) t = t->next;', ')) t = t->next;'],
+    ['notify', 'later: it is a failure of the target', $N, '      end = TCP_PLACE_NOT_ASKED;', '      end = TCP_PLACE_FAILED;'],
+    ['notify', 'later: the NOTIFY is gone', $N, '  tcp_wait_t *const w = *tcp_wait_same(t, &job->p) ? NULL : ', '  tcp_wait_t *const w = 1 ? NULL : '],
+    ['notify', 'later: beside a newer one', $N, '  tcp_wait_t *const w = *tcp_wait_same(t, &job->p) ? NULL : ', '  tcp_wait_t *const w = '],
+    ['notify', 'later: at the end of its list', $N, '    while (*at && (*at)->order < w->order) at = &(*at)->next;', '    while (*at) at = &(*at)->next;'],
+    ['notify', 'later: the end of the list is not known any more', $N, '    if (!(w->next = *at)) t->last = &w->next;', '    w->next = *at;'],
+    ['notify', 'later: at once', $N, ' || now < t->later_ms || ', ' || '],
+    ['notify', 'later: the question stays', $N, '    t->asked--;', ''],
+    ['notify', 'later: the target stays asked', $N, "    t->asked_ms = 0;\n    for (int i", "    for (int i"],
+    ['notify', 'later: the zones of others wait', $N, 'if (!tcp_late(t) && t->away_ms == 0) held', 'if (!tcp_late(t)) held'],
+    ['notify', 'later: for ever', $N, '  if (t->away_ms != 0 && tcp_now() - t->away_ms >= NOTIFY_TCP_LATER_MAX_MS) return true;', ''],
+    ['notify', 'later: it is away for good', $N, "      t->away_ms = 0;\n", ''],
+    ['notify', 'places: more than there are', $N, '(tls >= tls_max || (u', '((u'],
+    ['notify', 'places: those that say nothing take all', $N, ' || (u && tls_unknown >= tls_unknown_max))) continue;', ')) continue;'],
+    ['notify', 'places: one target takes all', $N, 't->via.way == PEER_TLS ? NOTIFY_TLS_SHARE : ', ''],
+    ['notify', 'places: nobody is known', $N, '  job->known = t->answered;', ''],
+    ['notify', 'log: over TCP', $N, "  if (p->via.way == PEER_TLS) snprintf(over", "  if (0) snprintf(over"],
+);
+
+sub slurp { my ($f) = @_; open my $h, '<:raw', $f or die "$f: $!\n"; local $/; my $t = <$h>; close $h; $t =~ s/\r\n/\n/g; return $t }
+sub spew { my ($f, $t) = @_; open my $h, '>:raw', $f or die "$f: $!\n"; print $h $t; close $h or die "$f: $!\n" }
+my $wrong = 0;
+for my $m (@m) {
+    my ($test, $name, $file, @e) = @$m;
+    my $t = slurp("$root/$file");
+    while (my ($from, $to) = splice @e, 0, 2) {
+        my $n = () = $t =~ /\Q$from\E/g;
+        if ($n != 1) { print "BAD MUTANT  $name: the text is $n times in $file\n"; $wrong++ }
+        $t =~ s/\Q$from\E/$to/;
+    }
+}
+if ($wrong) { print "peer_mutants: $wrong have nothing to change: nothing was run\n"; exit 1 }
+
+my $d = tempdir('peer_mutants.XXXXXX', TMPDIR => 1, CLEANUP => 1);
+$SIG{INT} = $SIG{TERM} = $SIG{HUP} = sub { exit 130 };
+system("cd '$root' && tar -cf - src tools tests/*.[ch] Makefile VERSION | tar -xf - -C '$d'") == 0 or die "copy\n";
+sub var { my $v = `cd '$d' && make -V '$_[0]'`; chomp $v; return $v }
+my $inc = join ' ', map { "-I$_" } grep { -d "$d/$_" } split /\n/, `cd '$d' && find src tools/common -type d`;
+my $flags = "-std=c11 -O1 -w -pthread -D_GNU_SOURCE -DOPENSSL_SUPPRESS_DEPRECATED -DKARIDNS_VERSION='\"0\"' $inc -I. -I/usr/local/include";
+sub obj { my ($test, $f) = @_; (my $o = $f) =~ s/[^\w]/_/g; return ($prog{$test}[2] ? 'u_' : 'n_') . $o . '.o' }
+sub compile { my ($test, $f) = @_; return system("cd '$d' && $CC $flags $prog{$test}[2] -c '$f' -o '" . obj($test, $f) . "' > build.log 2>&1") == 0 }
+my %src;
+sub build {
+    my ($test) = @_;
+    $src{$test} //= [split ' ', var($prog{$test}[1])];
+    for my $f (@{ $src{$test} }) { next if -e "$d/" . obj($test, $f); compile($test, $f) or die "$f does not build:\n" . slurp("$d/build.log") }
+}
+sub run {
+    my ($test) = @_;
+    my $o = join ' ', map { obj($test, $_) } @{ $src{$test} };
+    system("cd '$d' && $CC -pthread -o t_$test $o -L/usr/local/lib -lssl -lcrypto -lm > build.log 2>&1") == 0 or return 'BUILD';
+    my $pid = fork() // die;
+    if (!$pid) { setpgrp; chdir $d; open STDOUT, '>', 'run.log'; open STDERR, '>&', \*STDOUT; alarm 240; exec "./t_$test"; exit 127 }
+    waitpid $pid, 0;
+    my $rc = $?;
+    kill 'KILL', -$pid;
+    system("rm -f '$d'/*.core");
+    return '' if $rc == 0;
+    return 'it hangs' if ($rc & 127) == 14;
+    my ($why) = slurp("$d/run.log") =~ /(Assertion failed[^\n]*|\[?FAIL[^\n]*|SUMMARY:[^\n]*)/;
+    return $why // "exit status $rc";
+}
+$| = 1;
+my @todo = grep { !defined $only || $_->[1] =~ /$only/ } @m;
+my (%ok, @bad);
+for my $m (@todo) {
+    my ($test, $name, $file, @e) = @$m;
+    if (!$ok{$test}++) {
+        build($test);
+        my $why = run($test);
+        print $why eq '' ? "ok          unchanged ($test)\n" : "FAIL        the unchanged sources fail ($test): $why\n";
+        push @bad, "unchanged ($test)" if $why ne '';
+    }
+    my $t = my $was = slurp("$d/$file");
+    while (my ($from, $to) = splice @e, 0, 2) { $t =~ s/\Q$from\E/$to/ }
+    spew("$d/$file", $t);
+    my $why = compile($test, $file) ? run($test) : 'BUILD';
+    my $r = $why eq 'BUILD' ? 'BAD MUTANT' : $why eq '' ? 'NOT FOUND' : 'found';
+    printf "%-11s %-6s %s%s\n", $r, $test, $name, $why eq '' ? '' : '   <- ' . substr($why eq 'BUILD' ? slurp("$d/build.log") : $why, 0, 170);
+    push @bad, $name if $r ne 'found';
+    spew("$d/$file", $was);
+    compile($test, $file) or die "$file does not build any more\n";
+}
+printf "peer_mutants: %d mutants, %d not found or no good\n", scalar @todo, scalar @bad;
+print "  $_\n" for @bad;
+exit(@bad ? 1 : 0);

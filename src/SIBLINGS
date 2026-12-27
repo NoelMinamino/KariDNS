@@ -618,6 +618,11 @@ tests/test_tls_bell.c
 tests/test_tls_peer.c
 tests/tls_place_model.h
 tests/tls_link_mutants.pl
+tests/peer_mutants.pl
+tests/notify_tls_cases.h
+tests/xot_primary.pl
+tests/run_xot_in_test.sh
+tests/run_xot_in_interop_test.sh
 tests/check_tls_layout.pl
 tests/fuzz/fuzz_tls_frames_backend.c
 tests/fuzz/fuzz_tls_frames_proxy.c

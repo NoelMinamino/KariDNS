@@ -439,7 +439,7 @@ static void *notify_tcp_thread(void *arg) {
  *    target has a full list is something not sent to it, and only what has waited for a quiet one for KEEP is given up.
  * Only the time of what was sent counts, never the wait in the list.  So a target that answers gets every NOTIFY, however slow it is and also when it leaves some without an answer.
  * With `tls` an exchange can end without anything being tried: karidns-tls does not run, has no place or not yet the settings of the last reload.  That says nothing about the target: the NOTIFY goes back to
- * the head of its list, and is tried again after LATER.  When that goes on for so long as LATER_MAX, the target counts as quiet, so that a karidns-tls that is away does not hold back the zones of the others.
+ * its place in the list, and is tried again after LATER.  When that goes on for so long as LATER_MAX, the target counts as quiet, so that a karidns-tls that is away does not hold back the zones of the others.
  * karidns-tls has TLS_PEER_NOTIFIES places (tls_peer_notify_places()): TLS_SHARE at most for one target, and a quarter only for targets that have answered. */
 #define NOTIFY_TCP_PROBE 4
 #define NOTIFY_TCP_SHARE 12
@@ -649,7 +649,7 @@ static bool notify_tcp_add(const notify_pending_t *p, int tries, time_t now) {
   return true;
 }
 
-/* Place k has ended without anything being tried: what was noted at its start is taken back, and its NOTIFY is the next one again, unless a newer one of its zone waits already */
+/* Place k has ended without anything being tried: what was noted at its start is taken back, and its NOTIFY goes back to where it was in the list, unless a newer one of its zone waits already */
 static void notify_tcp_back(tcp_target_t *t, int k) {
   notify_tcp_job_t *const job = g_tcp_place[k].back;
   g_tcp_place[k].back = NULL;
@@ -667,8 +667,10 @@ static void notify_tcp_back(tcp_target_t *t, int k) {
   if (t->away_ms == 0) t->away_ms = tcp_now();
   tcp_wait_t *const w = *tcp_wait_same(t, &job->p) ? NULL : tcp_wait_new(&job->p, job->tries, job->order, job->at_ms);
   if (w) {
-    if (!(w->next = t->first)) t->last = &w->next;
-    t->first = w;
+    tcp_wait_t **at = &t->first;
+    while (*at && (*at)->order < w->order) at = &(*at)->next;
+    if (!(w->next = *at)) t->last = &w->next;
+    *at = w;
     t->waiting++;
     g_tcp_waiting++;
   }

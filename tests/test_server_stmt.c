@@ -650,6 +650,11 @@ static void test_default_port(void) {
     bool any = false;
     CHECK(tls_peer_profiles(&c, &any) == 3 && any);
     free_server_config_fields(&c);
+    /* each place counts by itself: options, a view, a zone; and a list that nobody names does not */
+    CHECK(parse_cap("tls a { }; tls b { }; tls c { }; tls d { }; remote-servers unused { 192.0.2.9 tls d; }; options { also-notify { 192.0.2.1 tls a; }; };"
+                    "view v { match-clients { any; }; also-notify { 192.0.2.2 tls b; }; zone \"a.test\" { type primary; file \"/x\"; also-notify { 192.0.2.3 tls c; }; }; };", &c, err, sizeof(err)) &&
+          tls_peer_profiles(&c, &any) == 7 && any);
+    free_server_config_fields(&c);
     /* with a database every statement counts: the settings of its zones can name them */
     CHECK(parse_cap("tls x { }; tls y { }; tls z { };", &c, err, sizeof(err)) && tls_peer_profiles(&c, &any) == 0 && !any);
     c.database.enabled = true;
