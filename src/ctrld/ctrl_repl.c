@@ -27,26 +27,32 @@
 /* a batch in the spool */
 typedef struct {
     uint32_t number;                             /* its file; 0: free (but not while refs is not 0) */
-    uint16_t feeds;                              /* those that it can be fetched for */
-    bool exact;                                  /* every zone in it has the id that was wanted */
+    uint16_t feeds;                              /* those that it can be fetched for: every zone in it was in the manifest of the feed when ... */
+    uint64_t at[CTL_KCR_FEEDS];                  /* ... that was looked at (feed_files_t.clock), and none has left it since */
+    bool exact;                                  /* every zone of the plan is in it, in the version that the manifest had */
     uint8_t key[CTL_HASH_LEN];                   /* of the plan */
     ctl_bulk_desc_t d;
     uint8_t *zones;                              /* CTL_T_ZONES of the answer */
     size_t zones_len;
+    uint32_t *hash;                              /* of their names, in ascending order */
+    unsigned nhash;
     unsigned peer;                               /* who has ordered it */
     uint64_t used;                               /* when it was made or fetched last */
     int fd;                                      /* -1: nobody fetches it */
     unsigned refs;
 } batch_t;
 
-/* a batch that is waited for */
+/* a batch that is waited for.  First the zones of its plan are looked up, which takes a turn for every 64 KiB of buckets */
 typedef struct {
     uint64_t order;                              /* 0: free */
     unsigned feed;
     uint32_t born;                               /* ctrl_feed_t.number: the place can have another feed by now */
     uint8_t key[CTL_HASH_LEN];
-    uint8_t *zone;                               /* the entries that were taken, as in the plan */
+    uint8_t *zone;                               /* the entries of the plan; when they were read: those that are taken, with the id that the manifest has, and none that the peer has */
     size_t len;
+    bool reading;                                /* zone has plan octets; those up to `at` were looked up, and `len` of them are taken, at the front */
+    size_t plan, at;
+    uint64_t octets;                             /* of the streams of the zones that are taken */
     unsigned peer;                               /* who came first */
 } job_t;
 
@@ -63,7 +69,8 @@ typedef struct fetch {
     ctrl_repl_t *r;
     struct fetch *next;
     char peer[CTL_NAME_LEN];
-    uint32_t born;                               /* of a root or bucket: ctrl_feed_t.number */
+    uint64_t until;                              /* not 0: it has ended, and holds its place until then */
+    uint32_t born;                               /* ctrl_feed_t.number: the feed that it was given for */
     batch_t *batch;                              /* else NULL, and the object is in mem */
     uint8_t *mem;
     size_t len;
@@ -103,6 +110,7 @@ struct ctrl_repl {
     ctrl_bulk_type_t type[REPL_TYPES];
     waiting_t wait[CTL_CALLS];
     job_t job[REPL_JOBS];
+    unsigned turn;                               /* the place whose plan was read on last */
     uint64_t orders;
     batch_t batch[REPL_BATCHES];
     uint32_t files;
@@ -116,6 +124,7 @@ struct ctrl_repl {
         bool asked, begun, cancelled, exact;     /* asked: there was a WANT, and its END has not come */
         bool full, large;                        /* why it fails: the spool is full; the zone alone is too large */
         uint16_t fail;                           /* CTL_ST_*: it ends with this */
+        bool left;                               /* a zone that is in it has left the feed */
         const uint8_t *name;                     /* of the zone that was asked for */
         size_t name_len;
         int fd;
@@ -172,7 +181,9 @@ static void batch_drop(ctrl_repl_t *r, batch_t *b) {
     b->number = 0;
     b->feeds = 0;
     free(b->zones);
+    free(b->hash);
     b->zones = NULL;
+    b->hash = NULL;
 }
 
 /* The one that was not fetched for the longest time; peer: of those that this one has ordered.  NULL: all are being fetched */
@@ -253,6 +264,44 @@ static void feed_end(ctrl_repl_t *r, unsigned i) {
         if (!(r->batch[b].feeds >> i & 1)) continue;
         r->batch[b].feeds &= (uint16_t)~(1u << i);
         if (!r->batch[b].feeds) batch_drop(r, &r->batch[b]);
+    }
+}
+
+/* the length of the name in wire form at p, which has an end */
+static size_t name_end(const uint8_t *p) {
+    size_t n = 0;
+    while (p[n]) n += 1u + p[n];
+    return n + 1;
+}
+static uint32_t name_hash(const uint8_t *p, size_t n) {
+    uint32_t h = 2166136261u;
+    while (n--) h = (h ^ *p++) * 16777619u;
+    return h;
+}
+static int hash_cmp(const void *a, const void *b) {
+    const uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+    return x < y ? -1 : x > y;
+}
+/* is the zone among these, each a name and an id? */
+static bool zones_have(const uint8_t *z, size_t len, const uint8_t *name, size_t name_len) {
+    for (size_t at = 0, n; at < len; at += n + CTL_HASH_LEN) {
+        n = name_end(z + at);
+        if (n == name_len && memcmp(z + at, name, n) == 0) return true;
+    }
+    return false;
+}
+
+/* A zone leaves the feed: what has it is given out for this feed no more, also not to a peer that knows its id */
+static void zone_left(void *arg, uint32_t feed, const uint8_t *name, size_t name_len) {
+    ctrl_repl_t *const r = arg;
+    const uint32_t h = name_hash(name, name_len);
+    unsigned i = 0;
+    while (i < r->nfeeds && r->feed[i].number != feed) i++;
+    if (r->b.j && r->b.j->born == feed && r->b.zones && zones_have(r->b.zones, r->b.zones_len, name, name_len)) r->b.left = true;
+    for (batch_t *b = r->batch; b < r->batch + REPL_BATCHES; b++) {
+        if (!(b->feeds >> i & 1) || !bsearch(&h, b->hash, b->nhash, sizeof(h), hash_cmp) || !zones_have(b->zones, b->zones_len, name, name_len)) continue;
+        b->feeds &= (uint16_t)~(1u << i);
+        if (!b->feeds) batch_drop(r, b);
     }
 }
 
@@ -418,19 +467,32 @@ static void plan_answer(ctrl_repl_t *r, unsigned i, uint64_t mono, uint16_t stat
 /* What was made becomes a batch.  NULL: it is none */
 static batch_t *build_keep(ctrl_repl_t *r, uint64_t mono) {
     batch_t *b = NULL;
+    if (r->b.left) build_fail(r, CTL_ST_BUSY);   /* (it is asked for again, without that zone) */
     if (r->b.fail || r->b.zones_len == 0) return NULL;
     build_pack(r, NULL, 0, true);
     for (int i = 0; i < REPL_BATCHES && !b; i++) if (!r->batch[i].number && !r->batch[i].refs) b = &r->batch[i];
     if (!b && (b = batch_oldest(r, ANY_PEER))) batch_drop(r, b);
-    if (!b) build_fail(r, CTL_ST_BUSY);
-    if (r->b.fail) return NULL;
+    unsigned n = 0;
+    for (size_t at = 0; at < r->b.zones_len; at += name_end(r->b.zones + at) + CTL_HASH_LEN) n++;
+    uint32_t *const hash = malloc(n * sizeof(*hash));
+    if (!b || !hash) build_fail(r, CTL_ST_BUSY);
+    if (r->b.fail) {
+        free(hash);
+        return NULL;
+    }
     *b = (batch_t){ .feeds = (uint16_t)(1u << r->b.j->feed), .exact = r->b.exact, .peer = r->b.j->peer, .used = mono, .fd = -1, .d = { .object_type = REPL_OBJ_BATCH } };
     const int h = ctl_hasher_final(r->b.id, b->d.object_id), s = ctl_bulk_sum_end(&r->b.sum, &b->d);
     r->b.id = NULL;
     if (h != CTL_OK || s != CTL_OK) {
+        free(hash);
+        b->feeds = 0;
         build_fail(r, CTL_ST_FAILED);
         return NULL;
     }
+    b->at[r->b.j->feed] = ++r->tables.clock;
+    b->hash = hash;
+    for (size_t at = 0; at < r->b.zones_len; at += name_end(r->b.zones + at) + CTL_HASH_LEN) hash[b->nhash++] = name_hash(r->b.zones + at, name_end(r->b.zones + at));
+    qsort(hash, n, sizeof(*hash), hash_cmp);
     b->number = r->b.number;
     b->zones = r->b.zones;
     b->zones_len = r->b.zones_len;
@@ -480,7 +542,7 @@ static bool waited_for(const ctrl_repl_t *r, const job_t *j) {
 static void build_go_on(ctrl_repl_t *r, uint64_t mono) {
     if (!r->b.j) {
         job_t *j = NULL;
-        for (int i = 0; i < REPL_JOBS; i++) if (r->job[i].order && (!j || r->job[i].order < j->order)) j = &r->job[i];
+        for (int i = 0; i < REPL_JOBS; i++) if (r->job[i].order && !r->job[i].reading && (!j || r->job[i].order < j->order)) j = &r->job[i];
         if (!j) return;
         build_start(r, j);
     }
@@ -539,7 +601,7 @@ static void changes(ctrl_repl_t *r, ctl_call_t *k, uint64_t mono, const ctrl_fee
     size_t n, o = 0;
     ctl_tlv_t from;
     if (!ctl_tlv_find(body, len, CTL_T_MANIFEST, &from)) return finish(r, k, mono, CTL_ST_BAD_REQUEST, NULL, 0);
-    if (!feed_serves(f, r->resp->peer[k->peer].name) || !feed_changes(f, from.val, t + front, sizeof(t) - CTL_ENV_LEN - front, &n, to)) return finish(r, k, mono, CTL_ST_PRECONDITION, NULL, 0);
+    if (!feed_serves(f, r->resp->peer[k->peer].name) || !feed_changes(f, r->resp->peer[k->peer].name, from.val, t + front, sizeof(t) - CTL_ENV_LEN - front, &n, to)) return finish(r, k, mono, CTL_ST_PRECONDITION, NULL, 0);
     (void)ctl_tlv_put(t, sizeof(t), &o, CTL_T_MANIFEST, to, sizeof(to));
     ctl_put16(t + o, CTL_T_ZONES);
     ctl_put32(t + o + 2, (uint32_t)n);
@@ -552,31 +614,50 @@ static uint16_t unread(ctrl_repl_t *r, int rc) {
     return CTL_ST_BUSY;
 }
 
-/* The entries of a plan: at least one, 500 at most, each name once and in the order of KRM1.  Those that go into the batch are copied to out (as long as the plan).  The others are left
- * out: what is not in the manifest any more, and what has no room, which is asked for again.  A status: only with CTL_ST_OK what is left out is known to be so */
-static uint16_t plan_read(ctrl_repl_t *r, ctrl_feed_t *f, const uint8_t *p, size_t len, uint8_t *out, size_t *olen) {
+/* Are these the entries of a plan: at least one, 500 at most, each name once and in the order of KRM1? */
+static bool plan_ok(const uint8_t *p, size_t len) {
     const uint8_t *last = NULL;
     size_t last_len = 0, name_len = 0, n = 0;
-    uint64_t octets = 0;
-    *olen = 0;
     for (size_t at = 0, l; at < len; at += l) {
-        krm_entry_t e;
         l = entry_len(p + at, len - at, &name_len);
-        if (l == 0 || ++n > REPL_ZONES) return CTL_ST_BAD_REQUEST;
+        if (l == 0 || ++n > REPL_ZONES) return false;
         const int c = last ? memcmp(last, p + at, last_len < name_len ? last_len : name_len) : -1;
-        if (c > 0 || (c == 0 && last_len >= name_len)) return CTL_ST_BAD_REQUEST;
+        if (c > 0 || (c == 0 && last_len >= name_len)) return false;
         last = p + at;
         last_len = name_len;
-        const int is = feed_find(f, p + at, name_len, &e);
+    }
+    return n > 0;
+}
+
+/* The next entries of a plan, about 64 KiB of buckets.  Those that go into the batch are moved to the front.  The others are left out: what is not in the manifest any more, and what has no room,
+ * which is asked for again.  CTL_ST_OK: go on until none is left; else it is over, because only with CTL_ST_OK what is left out is known to be so.
+ *
+ * What the peer says that it wants or has decides nothing: a batch has the version that the server has when it is made.  So two plans with the same names are the same one, and nobody has a batch
+ * made again and again by saying something else there.
+ *
+ * Between two pieces another manifest can come into force.  That does no harm: every zone was looked up in a whole one, a batch says of each zone which version it has, and the peer takes no
+ * deletion from a plan or a batch, only from a manifest */
+static uint16_t plan_read(ctrl_repl_t *r, job_t *j) {
+    ctrl_feed_t *const f = &r->feed[j->feed];
+    size_t name_len, read = 0;
+    for (size_t l; j->at < j->plan && read < CTL_KCR_DATA_MAX; j->at += l) {
+        uint8_t *const p = j->zone + j->at;
+        krm_entry_t e;
+        l = entry_len(p, j->plan - j->at, &name_len);
+        const unsigned was = f->cached;
+        const int is = feed_find(f, p, name_len, &e);
         if (is < 0) return unread(r, is);
+        read += f->cached != was ? f->bucket[f->cached - 1].len : 128;
         if (!is || e.state != KRM_PRESENT) continue;
         const bool alone = e.size > REPL_ALONE;
-        if (octets && (alone || octets + e.size > REPL_BATCH_MAX)) continue;
-        memcpy(out + *olen, p + at, l);
-        *olen += l;
-        octets = alone ? REPL_BATCH_MAX : octets + e.size;
+        if (j->octets && (alone || j->octets + e.size > REPL_BATCH_MAX)) continue;
+        memmove(j->zone + j->len, p, name_len);
+        memcpy(j->zone + j->len + name_len, e.id, KRM_ID_LEN);
+        memset(j->zone + j->len + name_len + KRM_ID_LEN, 0, CTL_HASH_LEN);
+        j->len += l;
+        j->octets = alone ? REPL_BATCH_MAX : j->octets + e.size;
     }
-    return n > 0 ? CTL_ST_OK : CTL_ST_BAD_REQUEST;
+    return CTL_ST_OK;
 }
 
 /* one of a peer at a time, until its batch is there or was given up */
@@ -586,70 +667,92 @@ static bool plan_busy(const ctrl_repl_t *r, unsigned peer) {
     return false;
 }
 
-/* has the manifest of the feed every zone of the batch, and in this version? */
-static bool batch_fits(const batch_t *b, ctrl_feed_t *f) {
-    for (size_t at = 0; at < b->zones_len;) {
-        const uint8_t *const name = b->zones + at;
-        krm_entry_t e;
-        size_t n = 0;
-        while (name[n]) n += 1u + name[n];
-        n++;
-        if (feed_find(f, name, n, &e) <= 0 || e.state != KRM_PRESENT || memcmp(e.id, name + n, CTL_HASH_LEN) != 0) return false;      /* (one that cannot be read now: the batch is made again) */
-        at += n + CTL_HASH_LEN;
-    }
-    return true;
-}
-
-/* A batch that is there.  The zones of another feed may have changed meanwhile, so only what is exactly the plan is shared between feeds; and whoever made it, a peer gets only what the manifest
- * of its own feed has now */
-static batch_t *batch_find(ctrl_repl_t *r, const uint8_t key[CTL_HASH_LEN], ctrl_feed_t *f) {
+/* A batch that is there and has what the manifest of this feed has now.  One with something else in it only for whom it was made for, or came later into its feed than the peer */
+static batch_t *batch_find(ctrl_repl_t *r, const uint8_t key[CTL_HASH_LEN], const ctrl_feed_t *f, const char *peer) {
     const unsigned feed = (unsigned)(f - r->feed);
-    for (int i = 0; i < REPL_BATCHES; i++) {
-        batch_t *const b = &r->batch[i];
-        if (b->number && memcmp(b->key, key, CTL_HASH_LEN) == 0 && (b->exact || b->feeds >> feed & 1) && batch_fits(b, f)) return b;
-    }
+    for (batch_t *b = r->batch; b < r->batch + REPL_BATCHES; b++)
+        if (b->number && memcmp(b->key, key, CTL_HASH_LEN) == 0 && (b->exact || (b->feeds >> feed & 1 && feed_served(f, peer, b->at[feed])))) return b;
     return NULL;
 }
 
-static void plan(ctrl_repl_t *r, ctl_call_t *k, uint64_t mono, ctrl_feed_t *f, const uint8_t *body, size_t len) {
-    const unsigned i = (unsigned)(k - r->resp->rpc.call), feed = (unsigned)(f - r->feed);
-    uint8_t key[CTL_HASH_LEN], *zone = NULL;
+static void job_end(job_t *j) {
+    free(j->zone);
+    memset(j, 0, sizeof(*j));
+}
+
+/* The zones of a plan are known: there is a batch with them, or somebody waits for it already, or it is made */
+static void plan_known(ctrl_repl_t *r, job_t *j, unsigned i, uint64_t mono) {
+    ctrl_feed_t *const f = &r->feed[j->feed];
+    const char *const peer = r->resp->peer[r->resp->rpc.call[i].peer].name;
+    const ctl_iov_t v[] = { { "KDCTL-v1 plan", 13 }, { j->zone, j->len } };
+    j->reading = false;
+    if (j->len == 0 || ctl_hash(r->c, v, 2, j->key) != CTL_OK) {
+        const uint16_t status = j->len ? CTL_ST_FAILED : CTL_ST_OK;
+        job_end(j);
+        return plan_answer(r, i, mono, status, NULL);
+    }
+    batch_t *const b = batch_find(r, j->key, f, peer);
+    if (b) {
+        if (b->exact) b->at[j->feed] = ++r->tables.clock;
+        b->feeds |= (uint16_t)(1u << j->feed);
+        b->used = mono;
+        job_end(j);
+        return plan_answer(r, i, mono, CTL_ST_OK, b);
+    }
+    for (job_t *o = r->job; o < r->job + REPL_JOBS; o++) {
+        if (o == j || !o->order || o->reading || o->feed != j->feed || o->born != j->born || memcmp(o->key, j->key, sizeof(j->key)) != 0) continue;
+        r->wait[i].order = o->order;
+        return job_end(j);
+    }
+}
+
+/* A piece of a plan that is read; nothing while another manifest of its feed is made */
+static void plan_go_on(ctrl_repl_t *r, job_t *j, uint64_t mono) {
+    unsigned i = 0;
+    while (i < CTL_CALLS && !(r->wait[i].kind == W_PLAN && r->wait[i].order == j->order)) i++;
+    if (job_feed(r, j) && r->feed[j->feed].making && i < CTL_CALLS) return;
+    const uint16_t status = i == CTL_CALLS || !job_feed(r, j) ? CTL_ST_NOT_FOUND : plan_read(r, j);
+    if (status != CTL_ST_OK) {
+        job_end(j);
+        if (i < CTL_CALLS) plan_answer(r, i, mono, status, NULL);
+    } else if (j->at == j->plan) {
+        plan_known(r, j, i, mono);
+    }
+}
+
+/* ... of the one that has not had its turn for the longest time.  true: there can be more */
+static bool plans_go_on(ctrl_repl_t *r, uint64_t mono) {
+    bool more = false;
+    for (int k = 0; k < REPL_JOBS && !more; k++) {
+        r->turn = (r->turn + 1) % REPL_JOBS;
+        job_t *const j = &r->job[r->turn];
+        if (!j->order || !j->reading) continue;
+        const size_t at = j->at;
+        plan_go_on(r, j, mono);
+        more = !j->reading || j->at != at;       /* (else it waits for its manifest) */
+    }
+    return more;
+}
+
+static void plan(ctrl_repl_t *r, ctl_call_t *k, uint64_t mono, const ctrl_feed_t *f, const uint8_t *body, size_t len) {
+    const unsigned i = (unsigned)(k - r->resp->rpc.call);
+    uint8_t *zone = NULL;
     ctl_tlv_t t;
-    job_t *j = NULL, *place = NULL;
-    size_t n = 0;
+    job_t *j = NULL;
     uint16_t no = CTL_ST_OK;
-    if (!ctl_tlv_find(body, len, CTL_T_ZONES, &t)) no = CTL_ST_BAD_REQUEST;
-    else if (plan_busy(r, k->peer) || !(zone = malloc(t.len + 1))) no = CTL_ST_BUSY;
-    else no = plan_read(r, f, t.val, t.len, zone, &n);
-    if (!feed_serves(f, r->resp->peer[k->peer].name)) n = 0;      /* (no zone of the plan is there for this peer) */
-    const ctl_iov_t v[] = { { "KDCTL-v1 plan", 13 }, { zone, n } };
-    if (no == CTL_ST_OK && ctl_hash(r->c, v, 2, key) != CTL_OK) no = CTL_ST_FAILED;
+    for (int x = 0; x < REPL_JOBS && !j; x++) if (!r->job[x].order) j = &r->job[x];
+    if (!ctl_tlv_find(body, len, CTL_T_ZONES, &t) || !plan_ok(t.val, t.len)) no = CTL_ST_BAD_REQUEST;
+    else if (plan_busy(r, k->peer)) no = CTL_ST_BUSY;
     r->wait[i] = (waiting_t){ .kind = W_NONE };
     memcpy(r->wait[i].feed, f->name, sizeof(r->wait[i].feed));
-    batch_t *const b = no == CTL_ST_OK && n ? batch_find(r, key, f) : NULL;
-    if (b) {
-        b->feeds |= (uint16_t)(1u << feed);
-        b->used = mono;
-    }
-    for (int x = 0; x < REPL_JOBS; x++) {
-        job_t *const o = &r->job[x];
-        if (!o->order) place = o;
-        else if (no == CTL_ST_OK && o->feed == feed && o->born == f->number && memcmp(o->key, key, sizeof(key)) == 0) j = o;
-    }
-    if (no == CTL_ST_OK && n && !b && !j && !place) no = CTL_ST_BUSY;
-    if (no != CTL_ST_OK || n == 0 || b) {
-        free(zone);
-        return plan_answer(r, i, mono, no, b);
-    }
-    if (!j) {
-        j = place;
-        *j = (job_t){ .order = ++r->orders, .feed = feed, .born = f->number, .zone = zone, .len = n, .peer = k->peer };
-        memcpy(j->key, key, sizeof(key));
-        zone = NULL;
-    }
-    free(zone);
+    if (no != CTL_ST_OK || !feed_serves(f, r->resp->peer[k->peer].name)) return plan_answer(r, i, mono, no, NULL);      /* (no zone of the plan is there for this peer) */
+    if (!j || !(zone = malloc(t.len))) return plan_answer(r, i, mono, CTL_ST_BUSY, NULL);
+    memcpy(zone, t.val, t.len);
+    *j = (job_t){ .order = ++r->orders, .feed = (unsigned)(f - r->feed), .born = f->number, .zone = zone, .reading = true, .plan = t.len, .peer = k->peer };
     r->wait[i].kind = W_PLAN;
     r->wait[i].order = j->order;
+    r->again = true;
+    plan_go_on(r, j, mono);
 }
 
 void ctrl_repl_exec(ctrl_repl_t *r, ctl_call_t *k, ctl_now_t now, const uint8_t *body, size_t len) {
@@ -686,9 +789,8 @@ static uint64_t waits_look(ctrl_repl_t *r, uint64_t mono) {
 
 /* === the objects ================================================================================================================================================== */
 
-static bool may_fetch(ctrl_repl_t *r, const fetch_t *x) {
-    for (unsigned i = 0; i < r->nfeeds; i++)
-        if ((x->batch ? x->batch->feeds >> i & 1 : r->feed[i].number == x->born) && feed_serves(&r->feed[i], x->peer)) return true;
+static bool may_fetch(const ctrl_repl_t *r, const fetch_t *x) {
+    for (unsigned i = 0; i < r->nfeeds; i++) if (r->feed[i].number == x->born) return feed_serves(&r->feed[i], x->peer);
     return false;
 }
 
@@ -704,17 +806,10 @@ static int obj_read(void *arg, uint64_t off, uint8_t *p, size_t n) {
     return pread(x->batch->fd, p, n, (off_t)off) == (ssize_t)n ? CTL_OK : CTL_ERR_IO;
 }
 
-static fetch_t *fetch_new(ctrl_repl_t *r, const char *peer) {
-    unsigned n = 0;
-    for (const fetch_t *x = r->fetches; x; x = x->next) n += strcmp(x->peer, peer) == 0;
-    fetch_t *const x = n < REPL_FETCHES ? calloc(1, sizeof(*x)) : NULL;
-    if (!x) return NULL;
-    x->r = r;
-    x->list = r->list;
-    snprintf(x->peer, sizeof(x->peer), "%s", peer);
-    x->next = r->fetches;
-    r->fetches = x;
-    return x;
+static uint64_t mono_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * CTL_SEC + (uint64_t)ts.tv_nsec / 1000;
 }
 
 static void fetch_free(fetch_t *x) {
@@ -725,17 +820,46 @@ static void fetch_free(fetch_t *x) {
     free(x);
 }
 
+/* A peer has two places, and what it fetches keeps no more than half of the spool from others, as what it has ordered.  batch: NULL for a root or a bucket */
+static fetch_t *fetch_new(ctrl_repl_t *r, const char *peer, uint32_t born, batch_t *batch) {
+    const uint64_t mono = mono_now();
+    uint64_t octets = batch ? batch->d.total_len : 0;
+    unsigned n = 0;
+    for (fetch_t *x = r->fetches, *next; x; x = next) {
+        next = x->next;
+        if (x->until && x->until <= mono) {
+            fetch_free(x);
+        } else if (strcmp(x->peer, peer) == 0) {
+            n++;
+            if (x->batch && x->batch != batch) octets += x->batch->d.total_len;
+        }
+    }
+    fetch_t *const x = n < REPL_FETCHES && octets <= REPL_SPOOL_MAX / 2 ? calloc(1, sizeof(*x)) : NULL;
+    if (!x) return NULL;
+    x->r = r;
+    x->list = r->list;
+    x->born = born;
+    x->batch = batch;
+    snprintf(x->peer, sizeof(x->peer), "%s", peer);
+    x->next = r->fetches;
+    r->fetches = x;
+    return x;
+}
+
+/* A root or a bucket is packed and hashed before its first octet leaves.  Whoever does not take it holds the place for a second more, so that nobody has that done all the time */
 static void obj_end(void *arg, void *obj, ctl_bulk_result_t result, uint64_t resume) {
     fetch_t *const x = obj;
     batch_t *const b = x->batch;
     (void)arg;
-    (void)result;
     (void)resume;
     if (b && --b->refs == 0) {
         close(b->fd);
         b->fd = -1;
     }
-    fetch_free(x);
+    if (b || result == CTL_BULK_COMPLETE) return fetch_free(x);
+    free(x->mem);
+    x->mem = NULL;
+    x->until = mono_now() + REPL_UNREAD;
 }
 
 /* A root or a bucket: packed when that makes it smaller */
@@ -772,9 +896,8 @@ static int table_open(ctrl_repl_t *r, uint16_t type, const char *peer, const uin
         return CTL_ERR_BUSY;
     }
     if (!p) return CTL_ERR_NOT_FOUND;
-    fetch_t *const x = fetch_new(r, peer);
+    fetch_t *const x = fetch_new(r, peer, born, NULL);
     if (!x) return CTL_ERR_BUSY;
-    x->born = born;
     *io = (ctl_bulk_io_t){ obj_read, NULL, x };
     if (d->chunk_size > CHUNK) d->chunk_size = CHUNK;
     const bool made = obj_make(x, type, p, len);
@@ -793,16 +916,16 @@ static int bucket_open(void *arg, const char *peer, const uint8_t id[CTL_HASH_LE
 /* The hashes of a batch are those of chunks of 64 KiB: a peer that takes only smaller ones is told so (ctrl_bulk_reg.c) */
 static int batch_open(void *arg, const char *peer, const uint8_t id[CTL_HASH_LEN], ctl_bulk_desc_t *d, ctl_bulk_io_t *io, void **obj) {
     ctrl_repl_t *const r = arg;
-    batch_t *b = r->batch;
-    while (b < r->batch + REPL_BATCHES && !(b->number && memcmp(b->d.object_id, id, CTL_HASH_LEN) == 0)) b++;
-    if (b == r->batch + REPL_BATCHES) return CTL_ERR_NOT_FOUND;
-    fetch_t *const x = fetch_new(r, peer);
-    if (!x) return CTL_ERR_BUSY;
-    x->batch = b;
-    if (!may_fetch(r, x)) {
-        fetch_free(x);
-        return CTL_ERR_NOT_FOUND;
+    batch_t *b = NULL;
+    uint32_t born = 0;
+    /* (two can have the same content and be there for other feeds; and one that is older than the time of the peer in its feed can have what this peer never could see, until its own plan finds it) */
+    for (batch_t *o = r->batch; o < r->batch + REPL_BATCHES && !b; o++) {
+        if (!o->number || memcmp(o->d.object_id, id, CTL_HASH_LEN) != 0) continue;
+        for (unsigned i = 0; i < r->nfeeds && !b; i++) if (o->feeds >> i & 1 && feed_served(&r->feed[i], peer, o->at[i])) b = o, born = r->feed[i].number;
     }
+    if (!b) return CTL_ERR_NOT_FOUND;
+    fetch_t *const x = fetch_new(r, peer, born, b);
+    if (!x) return CTL_ERR_BUSY;
     if (b->refs == 0) {
         char n[16];
         file_name(b->number, n);
@@ -816,9 +939,7 @@ static int batch_open(void *arg, const char *peer, const uint8_t id[CTL_HASH_LEN
             return CTL_ERR_BUSY;
         }
     }
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    b->used = (uint64_t)ts.tv_sec * CTL_SEC + (uint64_t)ts.tv_nsec / 1000;
+    b->used = mono_now();
     b->refs++;
     const uint64_t start = d->start_chunk;
     *d = b->d;
@@ -899,6 +1020,7 @@ uint64_t ctrl_repl_turn(ctrl_repl_t *r, ctl_now_t now) {
     const bool more = work(r, now.mono) || (making(r) && !r->later);
     uint64_t next = waits_look(r, now.mono);
     if (r->later && r->later < next) next = r->later;
+    if (!r->over && plans_go_on(r, now.mono)) r->again = true;
     if (!r->over) build_go_on(r, now.mono);
     for (unsigned i = 0; i < r->nfeeds; i++) {
         trouble_t *const t = &r->trouble[i];
@@ -992,7 +1114,7 @@ ctrl_repl_t *ctrl_repl_open(ctl_crypto_t *c, int dir, int in, int out, ctrl_bulk
     r->spool = r->b.fd = -1;
     struct rlimit fds;
     r->fd_max = getrlimit(RLIMIT_NOFILE, &fds) == 0 && fds.rlim_cur < INT_MAX ? (int)fds.rlim_cur - REPL_FDS : INT_MAX;
-    r->tables = (feed_files_t){ .dir = -1, .room = table_room, .arg = r };
+    r->tables = (feed_files_t){ .dir = -1, .room = table_room, .left = zone_left, .arg = r };
     for (int i = 0; i < REPL_BATCHES; i++) r->batch[i].fd = -1;
     bool ok = (r->ib = malloc(IN_SIZE)) != NULL && spool_open(r, dir);
     for (int i = 0; ok && i < REPL_TYPES; i++) {
@@ -1014,7 +1136,11 @@ void ctrl_repl_attach(ctrl_repl_t *r, ctl_resp_t *resp) { r->resp = resp; }
 void ctrl_repl_free(ctrl_repl_t *r) {
     if (!r) return;
     build_clear(r);
-    for (int i = 0; i < REPL_BATCHES; i++) free(r->batch[i].zones);
+    while (r->fetches) fetch_free(r->fetches);   /* (those that only hold their place) */
+    for (int i = 0; i < REPL_BATCHES; i++) {
+        free(r->batch[i].zones);
+        free(r->batch[i].hash);
+    }
     for (int i = 0; i < REPL_JOBS; i++) free(r->job[i].zone);
     for (int i = 0; i < CTL_KCR_FEEDS; i++) {
         feed_free(&r->feed[i]);

@@ -30,7 +30,9 @@ static int t_statfs(int fd, struct statfs *s) {
     if (t_ffree >= 0) s->f_ffree = t_ffree;
     return r;
 }
+static unsigned g_opens;                         /* files that were opened */
 static int t_openat(int dir, const char *path, int flags, ...) {
+    g_opens++;
     if (t_is(&t_no_open)) return errno = EMFILE, -1;
     return openat(dir, path, flags, 0600);
 }
@@ -333,6 +335,13 @@ static void plan_of(unsigned c, unsigned peer, const char *f, unsigned i, unsign
     plan_call(c, peer, f);
 }
 
+/* has the manifest the zone? */
+static bool there(unsigned no, unsigned i) {
+    krm_entry_t e;
+    const nm_t x = nm(i);
+    return feed_find(&R->feed[no], x.w, x.n, &e) == 1 && e.state == KRM_PRESENT;
+}
+
 /* two feeds with 20 zones; p0 has both, p1 the first one, p2 the second one */
 static void two_feeds(void) {
     start();
@@ -527,18 +536,14 @@ static void batches(void) {
     uint8_t is[48];
     CHECK(ctl_hash(C, &v, 1, is) == CTL_OK && memcmp(is, id, 48) == 0);
     free(p);
-    /* the same plan again: the same batch, and nobody is asked, as soon as the manifest has the version of 3 that is in it.  In the other feed it is made again, because it is not exactly what
-     * was wanted */
-    plan_call(0, 1, "one");
-    CHECK(!A[0].done && asked() == CTL_KCR_WANT);
-    P->rpc.call[0].answered = true;
-    CHECK(asked() == CTL_KCR_CANCEL);
-    end(CTL_KCR_FAILED, 0, 0, 0);
-    zone(0, 3, 2, 1000);
-    complete(0);
-    CHECK(files() == 1);
+    /* the same plan again: the same batch, and nobody is asked, whatever the peer says that it wants and has.  4 and 5 are not in it, and the manifest has them: so the peer knows that they are
+     * not gone.  In the other feed it is made again, because it is not exactly what the manifest there has */
     plan_call(0, 1, "one");
     CHECK(status(0) == CTL_ST_OK && memcmp(got(0, CTL_T_BATCH, NULL), id, 48) == 0 && asked() == 0);
+    memset(g_plan + nm(2).n, 0x33, 96);
+    plan_call(0, 0, "one");
+    CHECK(status(0) == CTL_ST_OK && memcmp(got(0, CTL_T_BATCH, NULL), id, 48) == 0 && asked() == 0 && files() == 1);
+    CHECK(there(0, 4) && there(0, 5));
     plan_call(0, 0, "two");
     CHECK(!A[0].done && asked() == CTL_KCR_WANT && W.feed == 1);
     for (i = 2; i < 7; i++) {
@@ -740,6 +745,82 @@ static void others(void) {
     AFTER();
 #undef BEFORE
 #undef AFTER
+}
+
+/* Which batches a peer can fetch, when it knows their ids */
+static int got_batch(unsigned peer, const uint8_t id[48]) {
+    obj_t x;
+    const int rc = fetch(&x, peer, REPL_OBJ_BATCH, id, CHUNK);
+    if (rc == CTL_OK) fetch_end(&x);
+    return rc;
+}
+static void whose_batch(void) {
+    uint8_t a[48], b[48], c[48];
+    two_feeds();
+    /* a zone leaves the one feed and stays in the other one; a batch without it is not touched */
+    plan_of(1, 1, "one", 3, 1);
+    CHECK(asked() == CTL_KCR_WANT);
+    serve(3, 1, 1003);
+    turn();
+    memcpy(a, got(1, CTL_T_BATCH, NULL), 48);
+    plan_of(1, 1, "one", 4, 1);
+    CHECK(asked() == CTL_KCR_WANT);
+    serve(4, 1, 1004);
+    turn();
+    memcpy(b, got(1, CTL_T_BATCH, NULL), 48);
+    plan_of(0, 0, "two", 3, 1);
+    CHECK(status(0) == CTL_ST_OK && memcmp(got(0, CTL_T_BATCH, NULL), a, 48) == 0 && got_batch(1, a) == CTL_OK && got_batch(0, a) == CTL_OK);
+    gone(0, 3);
+    complete(0);
+    CHECK(got_batch(1, a) == CTL_ERR_NOT_FOUND && got_batch(1, b) == CTL_OK && got_batch(0, a) == CTL_OK && files() == 2);
+    gone(1, 3);
+    complete(1);
+    CHECK(got_batch(0, a) == CTL_ERR_NOT_FOUND && files() == 1);
+    /* one that leaves while its batch is being made: the batch is thrown away, and the peer asks again */
+    g_plan_len = 0;
+    want(5, 1);
+    want(6, 1);
+    plan_call(1, 1, "one");
+    CHECK(asked() == CTL_KCR_WANT);
+    serve(5, 1, 1005);
+    CHECK(asked() == CTL_KCR_WANT);
+    gone(0, 5);
+    complete(0);
+    serve(6, 1, 1006);
+    CHECK(asked() == 0 && status(1) == CTL_ST_BUSY && files() == 1);
+    /* a peer that is new gets a batch of the time before it only after its own plan has found it: 7 has another version by now, 4 has not */
+    plan_of(1, 1, "one", 7, 1);
+    CHECK(asked() == CTL_KCR_WANT);
+    serve(7, 1, 1007);
+    turn();
+    memcpy(c, got(1, CTL_T_BATCH, NULL), 48);
+    feed(0, "one", 0, 3);
+    feed(1, "two", 0, 1);
+    feeds(2);
+    zone(0, 7, 2, 1007);
+    complete(0);
+    CHECK(got_batch(2, b) == CTL_ERR_NOT_FOUND && got_batch(2, c) == CTL_ERR_NOT_FOUND && got_batch(1, b) == CTL_OK && got_batch(1, c) == CTL_OK);
+    plan_of(2, 2, "one", 4, 1);
+    CHECK(status(2) == CTL_ST_OK && memcmp(got(2, CTL_T_BATCH, NULL), b, 48) == 0 && got_batch(2, b) == CTL_OK && got_batch(2, c) == CTL_ERR_NOT_FOUND);
+    stop();
+    /* the same content twice: in the one feed it is newer than the manifest, in the other one it is what the manifest has.  Each peer gets it */
+    start();
+    feed(0, "one", 0, 1);
+    feed(1, "two", 1, 1);
+    feeds(2);
+    zone(0, 1, 1, 1000);
+    zone(1, 1, 2, 1000);
+    complete(0);
+    complete(1);
+    for (unsigned p = 0; p < 2; p++) {
+        plan_of(p, p, p ? "two" : "one", 1, 1 + p);
+        CHECK(asked() == CTL_KCR_WANT && W.feed == p);
+        serve(1, 2, 1000);
+        turn();
+        memcpy(p ? b : a, got(p, CTL_T_BATCH, NULL), 48);
+    }
+    CHECK(memcmp(a, b, 48) == 0 && files() == 2 && got_batch(0, a) == CTL_OK && got_batch(1, a) == CTL_OK && got_batch(2, a) == CTL_ERR_NOT_FOUND);
+    stop();
 }
 
 /* The line `key = ...` that comes next in the file of the vectors, as octets; what stands behind them, too */
@@ -950,6 +1031,45 @@ static uint16_t made(unsigned peer, unsigned i, size_t n) {
     return status(peer);
 }
 
+/* What a peer can take from the others: the two places that it has, and no more */
+static void places(void) {
+    obj_t x, y, z;
+    uint8_t a[48], b[48], root[48];
+    two_feeds();
+    memcpy(root, R->feed[0].id, 48);
+    /* an object that nobody reads was made for nothing, and holds its place for a second.  One that was read does not, and neither does a batch, which is there already */
+    for (int i = 0; i < 5; i++) {
+        CHECK(fetch(&x, 1, REPL_OBJ_ROOT, root, CHUNK) == CTL_OK);
+        fetch_end(&x);
+    }
+    CHECK(fetch(&x, 1, REPL_OBJ_ROOT, root, CHUNK) == CTL_OK);
+    x.t->end(x.t->arg, x.o, CTL_BULK_ABORTED, 0);
+    for (int i = 0; i < 5; i++) {                /* a line that broke: the peer goes on at once with its other place */
+        CHECK(fetch(&x, 1, REPL_OBJ_ROOT, root, CHUNK) == CTL_OK);
+        fetch_end(&x);
+    }
+    CHECK(fetch(&x, 1, REPL_OBJ_ROOT, root, CHUNK) == CTL_OK);
+    x.t->end(x.t->arg, x.o, CTL_BULK_ABORTED, 0);
+    CHECK(fetch(&x, 1, REPL_OBJ_ROOT, root, CHUNK) == CTL_ERR_BUSY && fetch(&x, 0, REPL_OBJ_ROOT, root, CHUNK) == CTL_OK);
+    fetch_end(&x);
+    usleep(1100000);
+    CHECK(fetch(&x, 1, REPL_OBJ_ROOT, root, CHUNK) == CTL_OK && fetch(&y, 1, REPL_OBJ_ROOT, root, CHUNK) == CTL_OK);
+    fetch_end(&x);
+    fetch_end(&y);
+    /* two batches of 1 MB, of 3 in all: one peer does not hold both, and there is room for another one */
+    CHECK(made(0, 1, 2000000) == CTL_ST_OK);
+    memcpy(a, got(0, CTL_T_BATCH, NULL), 48);
+    CHECK(made(1, 2, 2000000) == CTL_ST_OK);
+    memcpy(b, got(1, CTL_T_BATCH, NULL), 48);
+    CHECK(fetch(&x, 0, REPL_OBJ_BATCH, a, CHUNK) == CTL_OK && fetch(&y, 0, REPL_OBJ_BATCH, a, CHUNK) == CTL_OK);      /* (twice the same one) */
+    y.t->end(y.t->arg, y.o, CTL_BULK_ABORTED, 0);
+    CHECK(fetch(&y, 0, REPL_OBJ_BATCH, b, CHUNK) == CTL_ERR_BUSY && fetch(&z, 1, REPL_OBJ_BATCH, b, CHUNK) == CTL_OK);
+    fetch_end(&z);
+    CHECK(made(1, 3, 2400000) == CTL_ST_OK);
+    fetch_end(&x);
+    stop();
+}
+
 static void spool(void) {
     obj_t x;
     uint8_t id[48];
@@ -1135,6 +1255,35 @@ static void many(void) {
         CHECK(asked() == (i < 499 ? CTL_KCR_WANT : 0));
     }
     CHECK(status(0) == CTL_ST_OK && got(0, CTL_T_ZONES, &n) && n == 500 * (12u + 48));
+    /* a plan is read a piece at a time, also one with zones that are not there; two peers take turns; and while a manifest is made it waits */
+    unsigned turns = 0;
+    g_plan_len = 0;
+    for (unsigned i = 0; i < 500; i++) want(7000 + i, 1);
+    for (unsigned p = 0; p < 2; p++) {
+        g_opens = 0;
+        plan_call(p, p, "one");
+        CHECK(!A[p].done && g_opens < 200);
+    }
+    for (; turns < 1000 && !A[0].done; turns++) {
+        g_opens = 0;
+        (void)ctrl_repl_turn(R, (ctl_now_t){ g_mono, 0 });
+        CHECK(g_opens < 200);
+    }
+    CHECK(status(0) == CTL_ST_OK && A[0].len == 0 && turns > 2);
+    turn();
+    CHECK(status(1) == CTL_ST_OK && A[1].len == 0);
+    zone(0, 4003, 1, 1000 + 4003);
+    turn();
+    R->feed[0].cached = 0;
+    t_no_open = 1;
+    complete(0);
+    CHECK(R->feed[0].making && t_no_open == 0);
+    plan_call(0, 0, "one");
+    turn();
+    CHECK(R->feed[0].making && !A[0].done);
+    g_mono += REPL_AGAIN;
+    turn();
+    CHECK(!R->feed[0].making && status(0) == CTL_ST_OK && A[0].len == 0);
     /* no descriptor is left for a moment: a plan and an object hear "later", and never that the zones are gone; a manifest is gone on with a little later, and nothing of the set is lost */
     obj_t x;
     uint8_t was[48];
@@ -1349,9 +1498,11 @@ int main(void) {
     RUN(tables);
     RUN(batches);
     RUN(others);
+    RUN(whose_batch);
     RUN(vectors);
     RUN(plans);
     RUN(spool);
+    RUN(places);
     RUN(trouble);
     RUN(many);
     RUN(too_many);
