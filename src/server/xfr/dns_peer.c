@@ -98,6 +98,19 @@ static peer_why_t tls_failed(int why, uint64_t note, peer_fail_t *no) {
   return PEER_NO_TLS;
 }
 
+/* A place, or (look) only whether there is one.  The use before this one is over, and karidns-tls still has to give the place back, which takes it a turn: so none is free for a moment whenever all are in
+ * use and one ends.  Whoever took that for "full" would come back a second later, each time */
+#define PEER_PLACE_MS 500
+static bool place(peer_for_t who, tls_peer_t **p, int *why) {
+  const bool notify = who != PEER_FOR_TRANSFER, known = who == PEER_FOR_NOTIFY_KNOWN;
+  const int64_t end = dns_mono_ms() + PEER_PLACE_MS;
+  for (;;) {
+    if (p ? (*p = tls_peer_take(notify, known, why)) != NULL : tls_peer_room(notify, known, why)) return true;
+    if (*why != TLS_E_FULL || dns_mono_ms() >= end) return false;
+    (void)usleep(2000);
+  }
+}
+
 /* The socket goes to karidns-tls with what is to be checked, and only when that says that it was, there is a connection.  Between the broker and karidns-tls this process holds a socket on which it could
  * write in clear: it is closed here on every way out, and nobody else sees it */
 static peer_why_t open_tls(peer_conn_t *c, const char *name, const struct sockaddr_storage *to, const tcp_sockopts_t *o, peer_for_t who, peer_fail_t *no) {
@@ -106,7 +119,7 @@ static peer_why_t open_tls(peer_conn_t *c, const char *name, const struct sockad
   int why;
   if (!wanted(name, to, &w, no)) return PEER_NO_TLS;
   /* is there a place at all?  It is taken when the connection is there: a peer that does not answer must not hold one */
-  if (!tls_peer_room(who != PEER_FOR_TRANSFER, who == PEER_FOR_NOTIFY_KNOWN, &why)) return tls_failed(why, 0, no);
+  if (!place(who, NULL, &why)) return tls_failed(why, 0, no);
   tcp_sockopts_t t = *o;
   t.for_tls = 1;
   const int fd = open_socket(to, &t);
@@ -115,8 +128,8 @@ static peer_why_t open_tls(peer_conn_t *c, const char *name, const struct sockad
     close(fd);
     return PEER_NO_RIGHTS;
   }
-  tls_peer_t *const p = tls_peer_take(who != PEER_FOR_TRANSFER, who == PEER_FOR_NOTIFY_KNOWN, &why);
-  const bool passed = p && tls_peer_dial(p, &w, fd);
+  tls_peer_t *p;
+  const bool passed = place(who, &p, &why) && tls_peer_dial(p, &w, fd);
   close(fd);
   if (!p) return tls_failed(why, 0, no);
   if (passed && tls_peer_up(p, &up)) {

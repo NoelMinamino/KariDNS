@@ -227,6 +227,21 @@ static void test_peer_tls(void) {
         assert((peer_end_text(g_po.c) != NULL) == (k == 2) && !peer_send(g_po.c, msg, sizeof(msg)));      /* (the place is given back, and the reason is still known) */
         peer_close(g_po.c);
     }
+    /* all places are in use: it waits a moment for one, before it opens a connection and after that */
+    tls_peer_t *held[32];
+    int why;
+    for (int k = 0; k < 32; k++) assert((held[k] = tls_peer_take(false, false, &why)) != NULL);
+    const int conns = atomic_load(&g_peer_n);
+    assert(po_is(po_start("plain"), PEER_LATER, TLS_E_FULL) && atomic_load(&g_peer_n) == conns);
+    t = po_start("plain");
+    usleep(50000);
+    assert(atomic_load(&g_peer_n) == conns && !atomic_load(&g_po.done));
+    tls_peer_give(held[7]);
+    assert((i = nl_dial(3000)) == 7);
+    nl_end(i, TLS_E_NO_TLS);
+    assert(po_is(t, PEER_NO_TLS, TLS_E_NO_TLS));
+    for (int k = 0; k < 32; k++)
+        if (k != 7) tls_peer_give(held[k]);
     /* no connection: that is the peer's, and karidns-tls hears nothing of it */
     atomic_store(&g_broker_on, 0);
     assert(po_is(po_start("named"), PEER_UNREACHABLE, 0) && nl_dial(20) == -1);

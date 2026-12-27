@@ -158,18 +158,20 @@ if [ "$(uname -s)" = FreeBSD ] && command -v openssl >/dev/null 2>&1 && perl -MI
     }
     heard() { sort -u "$W/t-good" | grep -c '^heard z'; }
     heard_all() { [ "$(heard)" -ge "$1" ]; }
+    # the lines about it that say no "acknowledged", with their number and without the zone, and what the target has to say
+    lost() { grep "port $G" "$W/s.log" | grep -v acknowledged | sed "s/zone '*[^ ]*//" | sort | uniq -c | sort -nr | head -5; grep -v '^heard' "$W/t-good" | sort | uniq -c | sort -nr | head -3; }
     ZONES=600; RATE=200
     tls_target notify "$G" t-good own; tls_target notify "$R" t-foreign foreign
     sil=""
     for i in 3 5 6 7; do q=$(kari_port $i $((16300 + i))); tls_target silent "$q" "t-silent$i" own; sil="$sil 127.0.0.1 port $q tls x;"; done
     begin "$sil 127.0.0.1 port $R tls x; 127.0.0.1 port $G tls x; 127.0.0.1 port $H;" "notify-tcp-timeout 5; $TLS" 90 "h=good:127.0.0.1:$H"
     healthy "beside four silent targets with tls and one whose certificate is refused" 7 h
-    wait_for 40 heard_all $ZONES && pass "... and the healthy one with tls has heard of $(heard) zones" || fail "the healthy target with tls has heard of $(heard) of $ZONES zones: $(grep "port $G" "$W/s.log" | tail -2)"
+    wait_for 40 heard_all $ZONES && pass "... and the healthy one with tls has heard of $(heard) zones" || fail "the healthy target with tls has heard of $(heard) of $ZONES zones: $(lost)"
     grep -q heard "$W/t-foreign" && fail "a target whose certificate is refused got a NOTIFY: $(head -2 "$W/t-foreign")" || pass "... the one whose certificate is refused has heard of none"
     # karidns-tls is killed: what had not been sent goes out when it runs again; of what was in progress (16 at most) nothing is known
     : > "$W/t-good"; zones 3; ctl reload > /dev/null; sleep 1
     kill -9 $(pgrep -P "$SRV" karidns-tls)
-    wait_for 60 heard_all $((ZONES - 16)) && pass "karidns-tls is killed in between: $(heard) of $ZONES zones" || fail "karidns-tls was killed: $(heard) of $ZONES zones; $(grep 'not sent\|TLS' "$W/s.log" | tail -3)"
+    wait_for 60 heard_all $((ZONES - 16)) && pass "karidns-tls is killed in between: $(heard) of $ZONES zones" || fail "karidns-tls was killed: $(heard) of $ZONES zones; $(lost); $(grep '\[Manager\]\|were not sent' "$W/s.log" | tail -3)"
     stop; kill $TT 2>/dev/null; pkill -f "xot_primary.pl [a-z]* [0-9]* $W/" 2>/dev/null
 else echo "SKIP: NOTIFY over TLS needs FreeBSD, openssl and IO::Socket::SSL"; fi
 
