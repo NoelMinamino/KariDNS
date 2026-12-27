@@ -129,6 +129,8 @@ typedef struct zone_image_s {
  * the image never holds a record it cannot serve). `apex` is the zone name. NULL on failure (the cause is logged
  * with syslog); the builder is not modified. */
 zone_image_t *zone_image_freeze(const zone_arena_t *builder, const char *apex);
+/* the same; when NULL comes back because the zone's data is refused, `refused` has the reason, else (no memory) it is empty */
+zone_image_t *zone_image_freeze_why(const zone_arena_t *builder, const char *apex, char *refused, size_t refused_cap);
 /* S5 B-3: make the published version out of a frozen builder: a new heap zone_version_t takes over builder->image (the builder
  * keeps nothing of it and can be destroyed). NULL on out of memory; the builder still owns the image then. */
 zone_version_t *zone_version_new(zone_arena_t *builder);
