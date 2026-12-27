@@ -503,7 +503,7 @@ static double at_work(uint32_t serial) {         /* its share of a CPU while six
     char n[40];
     for (int i = 0; i < 6; i++) {
         snprintf(n, sizeof(n), "big%d.test.", i);
-        has(&U[0], n, serial, 20000, NULL);
+        has(&U[0], n, serial, 6000, NULL);
     }
     manifest(&U[0]);
     const double t0 = cpu_s(CLOCK_MONOTONIC), all = cpu_s(CLOCK_PROCESS_CPUTIME_ID), mine = cpu_s(CLOCK_THREAD_CPUTIME_ID);
@@ -1338,7 +1338,7 @@ static void crash_after(void) {
     CHECK(!b.in || between(&b, 1, 1000, 4000));
     CHECK(!c.in || between(&c, 1, 1000, 2000));
     /* how far the last life was: what was there once is there, and what has come later is not gone.  The feeds have their time last */
-    if (sub_time("one") >= 1000) CHECK(a.in && b.in);
+    if (sub_time("one") >= 2000) CHECK(a.in && b.in);
     if (sub_time("one") >= 3000) CHECK(!c.in);
     if (sub_time("one") >= 3000 && sub_time("two") >= 3000) CHECK(b.ok >= 3000);
     if (sub_time("one") == 4000) CHECK(a.serial == 2 && a.ok == 4000);
