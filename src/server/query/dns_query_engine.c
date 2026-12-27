@@ -5615,7 +5615,7 @@ int process_dns_query_cap_routed(const uint8_t *req, size_t req_len, uint8_t *re
 }
 
 int process_dns_update_again(const uint8_t *req, size_t req_len, uint8_t *res, size_t max_res_len, size_t res_cap, const char *qname, uint16_t qtype, const char *client_ip,
-                             compress_ctx_t *comp_ctx, bool is_tcp, const rate_limit_config_t **out_rrl_cfg, zone_db_snapshot_t *snap, zone_db_entry_t **entry) {
+                             compress_ctx_t *comp_ctx, bool is_tcp, const rate_limit_config_t **out_rrl_cfg, zone_db_snapshot_t *snap, zone_db_entry_t **entry, bool can_wait) {
   *entry = NULL;
   if (!snap || req_len < DNS_HEADER_SIZE) return 0;
   server_config_t *cfg = acquire_config_snapshot();
@@ -5624,6 +5624,10 @@ int process_dns_update_again(const uint8_t *req, size_t req_len, uint8_t *res, s
   zref_t pel;
   const zref_t *not_ready = NULL;
   qe_own_route(snap, cfg, req, req_len, qname, qtype, client_ip, &route, &tsig, &pel, &not_ready);
+  if (not_ready && can_wait) {               /* (it has been asked for) */
+    release_config_snapshot(cfg);
+    return DNS_UPDATE_NO_ZONE;
+  }
   const int ret = process_dns_query_impl_cap_routed(req, req_len, res, max_res_len, res_cap, qname, qtype, client_ip, comp_ctx, is_tcp, out_rrl_cfg, snap, cfg, NULL, &route, not_ready);
   release_config_snapshot(cfg);
   *entry = route.entry;

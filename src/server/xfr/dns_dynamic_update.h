@@ -28,6 +28,7 @@ int handle_dynamic_update(const uint8_t *req, size_t req_len,
 typedef enum { UPDATE_HERE = 0, UPDATE_HANDED_OVER, UPDATE_REFUSED } update_who_t;
 void update_who(update_who_t who);
 #define DNS_UPDATE_PASSED (-4)             /* (beside DNS_NR_DROP, dns_query_engine.h) */
+#define DNS_UPDATE_NO_ZONE (-5)            /* process_dns_update_again() */
 
 /* update_policy_prescan() (dns_update_apply.h) with the version of the zone that is served; in a read section.  And the line of the log about an UPDATE that is refused */
 int update_prescan(const uint8_t *req, size_t req_len, zone_db_entry_t *entry, const update_policy_t *pol, const char *signer, update_result_t *res);

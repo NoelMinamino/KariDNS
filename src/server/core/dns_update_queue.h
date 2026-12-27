@@ -11,7 +11,7 @@
  * its own client.  The thread that read it runs every check (update_who(), dns_dynamic_update.h); one that may be done gets a place here, and a thread of this queue (kd-upd) checks it
  * again with the configuration in force, does it, and gives the answer back.
  * - The updates of a zone are done in the order they came, one at a time; those of different zones beside each other, one on each thread.
- * - Fixed places, nothing is allocated for an update (hard rule 1), but for one over TLS that is longer than a datagram.  options { update-quota } says how many updates may wait or run; one more is dropped, counted and logged, as by BIND 9.20.  0 is
+ * - Fixed places, nothing is allocated for an update over UDP and TCP (hard rule 1); over TLS a tls_late_t for each, and the message when it is longer than a datagram (4 of a connection at most, UPDATES_CONN).  options { update-quota } says how many updates may wait or run; one more is dropped, counted and logged, as by BIND 9.20.  0 is
  *   no limit there, and here the number of places, as any larger number is.
  * - One that has waited UPDATE_QUEUE_WAIT_MS for its turn is not done (SERVFAIL): its client gave up long ago. */
 #define UPDATE_PLACES 1000                 /* (5 MB of address space; memory is touched as far as places were in use) */

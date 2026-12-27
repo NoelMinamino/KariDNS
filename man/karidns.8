@@ -1,4 +1,4 @@
-.TH KARIDNS 8 "2026-12-26" "KariDNS" "KariDNS Manual"
+.TH KARIDNS 8 "2026-12-27" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns \- Authoritative DNS Server Daemon for FreeBSD
@@ -233,7 +233,9 @@ old version is freed after the RCU grace period), and computes an IXFR diff
 (\fBcompute_ixfr_diff\fR, using \fBmalloc\fR) so that secondaries can be
 notified incrementally. It is done by a thread of its own, not by a worker
 (\fBupdate\-quota\fR); the update waits in a fixed place, or in the buffer of
-its TCP connection, and nothing is allocated for that.
+its TCP connection, and nothing is allocated for that; over TLS a small block
+for each, and its message when it is longer than a datagram, at most 4 of one
+connection.
 .IP \(bu 2
 \fBtype forward\fR and \fBtype program\fR zones: the query is copied to the heap
 and handed to a separate pool of I/O threads through a queue protected by a

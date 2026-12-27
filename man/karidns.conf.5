@@ -8078,7 +8078,8 @@ is answered NOERROR with AA and changes nothing, as for a primary zone in memory
 question, apex, \fBallow\-update\fR from the settings kept in the element); one
 that may be made waits for the zone like a query (UDP and TCP; the zone is read,
 the UPDATE is applied to it when it is there, and it does not count for the
-zone's frequency), and gets SERVFAIL + EDE 14 when the fetch failed (an UPDATE
+zone's frequency; the same when the zone is taken out of memory while the update
+waits for its turn), and gets SERVFAIL + EDE 14 when the fetch failed (an UPDATE
 is not an ordinary query: \fBnot\-ready\-answer\fR does not change it); with a
 full park table, a full wait queue or when the time is up it is dropped and
 counted like a query. A zone changed by a dynamic UPDATE is \fBpinned\fR: it is
@@ -9040,38 +9041,38 @@ evaluated in BIND's order (first match decides) unless \fBupdate\-acl\-match\fR
 is written. Updates are kept in memory only. An update makes the whole next
 version of its zone, which takes a second and more for some hundred thousand
 records; it is done by a thread of its own, which leaves the CPU to the workers
-again and again (1 ms after 2 ms of work, as long as there are queries), so queries do not wait for it. The
-updates of a zone are done one after the other, in the order in which they came;
-up to 4 zones, but no more than there are \fBworker\-threads\fR, are updated at
-the same time. An update that waits is checked again when its turn comes, with
-the configuration that is in force then; the time of its signature is compared
-with the time at which it came. One that has waited for two minutes is answered
-with SERVFAIL and is not done. What a client sends behind an update on the same
-TCP connection is answered after it. An update sent to a secondary zone is
-answered with REFUSED (EDE 18) whether or not the client matches
-\fBallow\-update\fR: KariDNS does not forward updates to the primary (RFC 2136
-\[u00A7]6); a warning is printed at load time. Processing follows RFC 2136
-\[u00A7]3: an update whose zone section does not name a zone of the client's
-view gets NOTAUTH; update RRs that \[u00A7]3.4.2 says to ignore (a CNAME next to
-other data or other data next to a CNAME, an SOA whose serial is not newer,
-deletion of the apex SOA, of the apex NS RRset or of the last apex NS) are
-ignored and the rest of the update is applied; an error anywhere leaves the zone
-unchanged. A prerequisite or update RR whose RDATA does not have the wire format
-of its type is FORMERR (RFC 2136 \[u00A7]3.4.1.3), among them an A, AAAA, NID,
-L32, L64, EUI48 or EUI64 whose RDATA is not the type's fixed size (RFC 1035
-\[u00A7]3.4.1, RFC 3596 \[u00A7]2.2, RFC 6742 \[u00A7]2.1-2.3, RFC 7043
-\[u00A7]3.1, \[u00A7]4.1). An update that replaces the SOA with a newer serial
-keeps that serial; any other change increments the serial by one. A record in an
-update has no location, time stamp or tag (\fB$LOCATION\fR, \fB$ECS\-SUBNET\fR,
-tinydns): a CNAME, DNAME, SOA or WKS of an update replaces the record that every
-client sees and leaves the records for some clients as they are; when every
-record of the RRset is for some clients, a CNAME, DNAME or WKS is added beside
-them, and a SOA replaces one of them. Deleting an RRset, or everything at a
-name, likewise removes only the records that every client sees. The records for
-some clients do not count in a prerequisite, nor as the last NS record of the
-zone, which is never deleted. An update that changes nothing (only
-prerequisites, or only ignored or already present records) answers NOERROR
-without changing the serial or sending NOTIFY.
+again and again (1 ms after 2 ms of work, as long as there are queries), so
+queries do not wait for it. The updates of a zone are done one after the other,
+in the order in which they came; up to 4 zones, but no more than there are
+\fBworker\-threads\fR, are updated at the same time. An update that waits is
+checked again when its turn comes, with the configuration that is in force then;
+the time of its signature is compared with the time at which it came. One that
+has waited for two minutes is answered with SERVFAIL and is not done. What a
+client sends behind an update on the same TCP connection is answered after
+it. An update sent to a secondary zone is answered with REFUSED (EDE 18) whether
+or not the client matches \fBallow\-update\fR: KariDNS does not forward updates
+to the primary (RFC 2136 \[u00A7]6); a warning is printed at load
+time. Processing follows RFC 2136 \[u00A7]3: an update whose zone section does
+not name a zone of the client's view gets NOTAUTH; update RRs that \[u00A7]3.4.2
+says to ignore (a CNAME next to other data or other data next to a CNAME, an SOA
+whose serial is not newer, deletion of the apex SOA, of the apex NS RRset or of
+the last apex NS) are ignored and the rest of the update is applied; an error
+anywhere leaves the zone unchanged. A prerequisite or update RR whose RDATA does
+not have the wire format of its type is FORMERR (RFC 2136 \[u00A7]3.4.1.3),
+among them an A, AAAA, NID, L32, L64, EUI48 or EUI64 whose RDATA is not the
+type's fixed size (RFC 1035 \[u00A7]3.4.1, RFC 3596 \[u00A7]2.2, RFC 6742
+\[u00A7]2.1-2.3, RFC 7043 \[u00A7]3.1, \[u00A7]4.1). An update that replaces the
+SOA with a newer serial keeps that serial; any other change increments the
+serial by one. A record in an update has no location, time stamp or tag
+(\fB$LOCATION\fR, \fB$ECS\-SUBNET\fR, tinydns): a CNAME, DNAME, SOA or WKS of an
+update replaces the record that every client sees and leaves the records for
+some clients as they are; when every record of the RRset is for some clients, a
+CNAME, DNAME or WKS is added beside them, and a SOA replaces one of
+them. Deleting an RRset, or everything at a name, likewise removes only the
+records that every client sees. The records for some clients do not count in a
+prerequisite, nor as the last NS record of the zone, which is never deleted. An
+update that changes nothing (only prerequisites, or only ignored or already
+present records) answers NOERROR without changing the serial or sending NOTIFY.
 .TP 8
 \fBrate\-limit { ... };\fR
 \fIApplies to:\fR all

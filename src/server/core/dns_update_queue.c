@@ -13,6 +13,7 @@
 #include "dns_edns_resp.h"
 #include "dns_epoch_rcu.h"
 #include "dns_log.h"
+#include "dns_park.h"
 #include "dns_query_engine.h"
 #include "dns_snapshot_rcu.h"
 #include "dns_thread_name.h"
@@ -25,7 +26,8 @@ _Static_assert(ASYNC_IO_POOL_SIZE + UPDATE_THREADS_MAX <= MAX_ASYNC_IO_RCU_WORKE
 static struct {
   pthread_mutex_t lock;
   pthread_cond_t cond;
-  update_place_t *free, *wait;             /* those that were in use before; those that wait, oldest first */
+  update_place_t *free, *wait;             /* those that were in use before; those that wait, oldest first, */
+  update_place_t **end;                    /* and where the next one goes */
   uint32_t fresh;                          /* the places from here on were never in use */
   uint32_t used, nrun;                     /* places in use; updates that are being done */
   uint64_t done, dropped, expired;
@@ -36,7 +38,7 @@ static struct {
   uint8_t *res;                            /* UPDATE_RES_SIZE octets for each thread */
   update_place_t place[UPDATE_PLACES];
   pthread_t tid[UPDATE_THREADS_MAX];
-} g_uq = {.lock = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER};
+} g_uq = {.lock = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER, .end = &g_uq.wait};
 
 update_place_t *update_place(const char *qname, const char *client_ip, int client_port) {
   const uint32_t quota = xfr_cfg_limit(acquire_config_snapshot(), XL_UPDATE_QUOTA);
@@ -79,9 +81,9 @@ void update_queue(update_place_t *p) {
   p->since_ms = dns_mono_ms();
   p->at = time(NULL);
   pthread_mutex_lock(&g_uq.lock);
-  update_place_t **end = &g_uq.wait;
-  while (*end) end = &(*end)->next;
-  *end = p;
+
+  *g_uq.end = p;
+  g_uq.end = &p->next;
   pthread_cond_signal(&g_uq.cond);
   pthread_mutex_unlock(&g_uq.lock);
 }
@@ -94,13 +96,14 @@ static update_place_t *update_next(void) {
     for (int i = 0; i < g_uq.threads; i++) busy |= g_uq.busy[i] && g_uq.zone[i] == p->zone;
     if (busy) continue;
     *at = p->next;
+    if (g_uq.end == &p->next) g_uq.end = at;
     return p;
   }
   return NULL;
 }
 
 /* Does it.  Every check is made again: the configuration, the zone and its keys may be others than when it came.  The signature is held against the clock of its arrival */
-static int update_run(update_place_t *p, uint8_t *full, compress_ctx_t *cc, bool late, bool *expired) {
+static int update_run(update_place_t *p, uint8_t *full, compress_ctx_t *cc, rcu_reader_slot_t *slot, bool late, bool *expired) {
   uint8_t *const res = full + sizeof(udp_ipc_t);
   const rate_limit_config_t *rrl_cfg = NULL;
   char qname[DNS_NAME_TEXT_SIZE];
@@ -125,8 +128,16 @@ static int update_run(update_place_t *p, uint8_t *full, compress_ctx_t *cc, bool
 #endif
   if (p->tls) edns_resp_transport(true, p->pad);
   zone_db_entry_t *zone;
-  const int len = process_dns_update_again(p->msg, p->len, res, p->udp ? UDP_DEFAULT_MAX_RES_LEN : UDP_IPC_PAYLOAD_MAX, p->udp ? UDP_IPC_PAYLOAD_MAX : 0, qname, qtype, peer->client_ip, cc, !p->udp,
-                                           p->udp ? &rrl_cfg : NULL, acquire_zone_snapshot(), &zone);
+  int len;
+  /* memory-limit can have taken the zone of a database out of memory while the update waited: it is waited for as a query waits (park-timeout is no longer), and the updates of other zones go on meanwhile */
+  for (const int64_t until = dns_mono_ms() + (late ? 0 : PARK_DEFAULT_TIMEOUT_MS);;) {
+    len = process_dns_update_again(p->msg, p->len, res, p->udp ? UDP_DEFAULT_MAX_RES_LEN : UDP_IPC_PAYLOAD_MAX, p->udp ? UDP_IPC_PAYLOAD_MAX : 0, qname, qtype, peer->client_ip, cc, !p->udp,
+                                   p->udp ? &rrl_cfg : NULL, acquire_zone_snapshot(), &zone, dns_mono_ms() < until);
+    if (len != DNS_UPDATE_NO_ZONE) break;
+    rcu_slot_reader_exit(slot);              /* (the zone comes with a new snapshot) */
+    nanosleep(&(struct timespec){0, 2000000}, NULL);
+    rcu_slot_reader_enter(slot);
+  }
   if (p->tls) edns_resp_transport(false, false);
   if (late) {
     update_who(UPDATE_HERE);
@@ -170,7 +181,7 @@ static void *update_thread(void *arg) {
     queries_watch(&work);
     t_long_work = &work;
     bool expired = false;
-    const int len = update_run(p, full, &cc, late, &expired);
+    const int len = update_run(p, full, &cc, slot, late, &expired);
     t_long_work = NULL;
     const server_config_t *const cfg = acquire_config_snapshot();
     const bool keep = len == DNS_NR_DROP || (cfg && cfg->tcp_connection_reuse);

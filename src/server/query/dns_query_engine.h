@@ -75,9 +75,10 @@ int process_dns_query_impl(const uint8_t *req, size_t req_len, uint8_t *res,
                           zone_db_entry_t **out_matched_entry);
 
 /* 0.8: an UPDATE that a worker has checked and handed over (DNS_UPDATE_PASSED) and that is checked again and done now.  As process_dns_query_cap(), but that it was counted as a query when it came;
- * its answer is counted here.  *entry: its zone, NULL when there is none any more */
+ * its answer is counted here.  *entry: its zone, NULL when there is none any more.  can_wait: DNS_UPDATE_NO_ZONE (nothing is written) when the zone has been taken out of memory meanwhile;
+ * it has been asked for, and the caller tries again */
 int process_dns_update_again(const uint8_t *req, size_t req_len, uint8_t *res, size_t max_res_len, size_t res_cap, const char *qname, uint16_t qtype, const char *client_ip,
-                             compress_ctx_t *comp_ctx, bool is_tcp, const rate_limit_config_t **out_rrl_cfg, zone_db_snapshot_t *snap, zone_db_entry_t **entry);
+                             compress_ctx_t *comp_ctx, bool is_tcp, const rate_limit_config_t **out_rrl_cfg, zone_db_snapshot_t *snap, zone_db_entry_t **entry, bool can_wait);
 
 /* res_cap: res の実際の容量。0 なら max_res_len を容量とみなす (process_dns_query / _impl はこれ)。
  * max_res_len は応答の上限で、UDP では EDNS で通知されたサイズに置き換えられる。 */

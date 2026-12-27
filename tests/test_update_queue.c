@@ -123,9 +123,19 @@ void async_ev_ring_use(int i) {
 }
 
 static const rate_limit_config_t g_rrl;
+static _Atomic int g_no_zone, g_no_zone_seen, g_last_try;      /* the next calls find no zone; how many have; calls that say that they do not come again */
 int process_dns_update_again(const uint8_t *req, size_t req_len, uint8_t *res, size_t max_res_len, size_t res_cap, const char *qname, uint16_t qtype, const char *client_ip, compress_ctx_t *comp_ctx,
-                          bool is_tcp, const rate_limit_config_t **out_rrl_cfg, zone_db_snapshot_t *snap, zone_db_entry_t **entry) {
+                          bool is_tcp, const rate_limit_config_t **out_rrl_cfg, zone_db_snapshot_t *snap, zone_db_entry_t **entry, bool can_wait) {
   *entry = NULL;
+  if (atomic_load(&g_no_zone) > 0) {         /* (a zone out of memory: nothing is written, and nothing is forgotten) */
+    CHECK(!can_wait || !t_elsewhere);
+    if (can_wait) {
+      atomic_fetch_sub(&g_no_zone, 1);
+      atomic_fetch_add(&g_no_zone_seen, 1);
+      return DNS_UPDATE_NO_ZONE;
+    }
+  }
+  if (!can_wait) atomic_fetch_add(&g_last_try, 1);
   (void)comp_ctx, (void)snap;
   CHECK(qtype == 6 && qname[0] && strcmp(client_ip, "192.0.2.1") == 0 && t_long_work && t_long_work->cpu_us == 0 && t_long_work->give_way == give_way);
   CHECK(is_tcp ? max_res_len == 65535 && res_cap == 0 && !out_rrl_cfg : max_res_len == 512 && res_cap == 65535 && out_rrl_cfg != NULL);
@@ -427,6 +437,41 @@ static void test_answer(void) {
   update_queue_stop();
 }
 
+/* the zone was taken out of memory: it is tried again until it is there, or 0.8 s are over; one that is too late in any case does not wait */
+static void test_no_zone(void) {
+  begin(1, false);
+  atomic_store(&g_no_zone, 5);
+  atomic_store(&g_last_try, 0);
+  put(1, 'a');
+  AWAIT(g_ndone == 1);
+  CHECK(g_len[1] == 0 && atomic_load(&g_no_zone_seen) == 5 && atomic_load(&g_last_try) == 0 && g_nbegun == 1);
+  CHECK(g_port[1] == 5300 && g_at[1] > 0);
+  update_queue_stop();
+  begin(1, false);
+  atomic_store(&g_no_zone, 100000);
+  const int64_t t0 = dns_mono_ms();
+  put(2, 'a');
+  AWAIT(g_ndone == 1);
+  CHECK(dns_mono_ms() - t0 >= 800 && atomic_load(&g_last_try) == 1 && g_nbegun == 1);
+  update_queue_stop();
+  atomic_store(&g_no_zone, 0);
+  begin(1, true);
+  put(3, 'a');
+  AWAIT(g_nbegun == 1);
+  update_place_t *const late = place(4, 'a');
+  CHECK(late);
+  update_queue(late);
+  pthread_mutex_lock(&g_lock);
+  late->since_ms -= UPDATE_QUEUE_WAIT_MS;
+  pthread_mutex_unlock(&g_lock);
+  atomic_store(&g_no_zone, 1);
+  go(1);
+  AWAIT(g_ndone == 2);
+  CHECK(g_elsewhere_at[4] && g_len[4] == 2 && atomic_load(&g_no_zone) == 1 && atomic_load(&g_last_try) == 2);
+  atomic_store(&g_no_zone, 0);
+  update_queue_stop();
+}
+
 static void test_stop(void) {
   begin(3, true);
   for (unsigned i = 0; i < 30; i++) put(i, (char)('a' + i % 2));
@@ -476,6 +521,7 @@ int main(void) {
   test_full();
   test_late();
   test_answer();
+  test_no_zone();
   test_stop();
   test_many();
   puts("test_update_queue: all passed");
