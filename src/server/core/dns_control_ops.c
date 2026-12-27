@@ -1027,6 +1027,19 @@ static bool ctrl_enc_observed(const ctrl_cmd_t *x, zone_db_entry_t *const *e, si
   return true;
 }
 
+/* one more entry in the list; false: out of memory */
+static bool obs_push(zone_db_entry_t ***obs, size_t *n, size_t *cap, zone_db_entry_t *e) {
+  if (*n >= *cap) {
+    const size_t ncap = *cap ? *cap * 2 : 64;
+    zone_db_entry_t **no = realloc(*obs, ncap * sizeof(*no));
+    if (!no) return false;
+    *obs = no;
+    *cap = ncap;
+  }
+  (*obs)[(*n)++] = e;
+  return true;
+}
+
 static void cmd_observatory(const ctrl_cmd_t *x) {
   const int cfd = x->cfd;
   char *const arg = x->arg;
@@ -1048,6 +1061,12 @@ static void cmd_observatory(const ctrl_cmd_t *x) {
     rcu_aux_read_lock();       /* 0.7 S3: the zones of the store that are in memory are not kept by the snapshot: they are held below, and found in this section */
     for (size_t v = 0; v < snap->view_count && !obs_oom; v++) {
       if (view_arg && strcasecmp(snap->views[v].name, view_arg) != 0) continue;
+      if (canon_arg) {                             /* one zone: no walk over all of them while the control thread and the read section wait */
+        zdir_elem_t *el = zdir_find_own(&snap->views[v], canon_arg);
+        zone_db_entry_t *e = el ? zdir_entry(el) : NULL;
+        if (e) obs_oom = !obs_push(&obs, &n, &cap, e);
+        continue;
+      }
       zdir_elem_t **els = NULL;
       size_t en = 0, ecap = 0;
       zdir_iter_t it;
@@ -1055,7 +1074,6 @@ static void cmd_observatory(const ctrl_cmd_t *x) {
       for (zdir_elem_t *el; (el = zdir_iter_next(&it));) {
         zone_db_entry_t *e = zdir_entry(el);
         if (!e || !view_owns_elem(el)) continue;   /* a shared zone is listed once, in its owner view */
-        if (canon_arg && !domain_names_match_ci(e->domain, canon_arg)) continue;
         if (en == ecap) {
           zdir_elem_t **ne = realloc(els, (ecap ? ecap * 2 : 64) * sizeof(*ne));
           if (!ne) { obs_oom = true; break; }
@@ -1074,20 +1092,21 @@ static void cmd_observatory(const ctrl_cmd_t *x) {
       for (size_t k = 0; !obs_oom && k < en; k++) obs[n++] = zdir_entry(els[k]);
       free(els);
     }
-    if (dbdir() && !obs_oom) {                       /* 0.7 S3: the zones of the store that are in memory */
+    if (canon_arg && !obs_oom) {                     /* 0.7 S3: the zones of the store that are in memory */
+      dbreg_attached_t *att = NULL;
+      size_t an = 0;
+      obs_oom = !dbreg_attached_named(view_arg, canon_arg, &att, &an);
+      for (size_t i = 0; !obs_oom && i < an; i++) {
+        zone_db_entry_t *e = zdir_entry(att[i].el);
+        if (e) obs_oom = !obs_push(&obs, &n, &cap, e);
+      }
+      free(att);
+    } else if (dbdir() && !obs_oom) {
       size_t pos = 0;
       for (zdir_elem_t *el; !obs_oom && (el = dbdir()->attach_next(&pos)) != NULL;) {
         zone_db_entry_t *e = zdir_entry(el);
         if (!e || attached_replaced(el) || (view_arg && strcasecmp(zone_vname(e), view_arg) != 0)) continue;
-        if (canon_arg && !domain_names_match_ci(e->domain, canon_arg)) continue;
-        if (n >= cap) {
-          size_t ncap = cap ? cap * 2 : 64;
-          zone_db_entry_t **no = realloc(obs, ncap * sizeof(*no));
-          if (!no) { obs_oom = true; break; }
-          obs = no;
-          cap = ncap;
-        }
-        obs[n++] = e;
+        obs_oom = !obs_push(&obs, &n, &cap, e);
       }
     }
     match_count = (uint32_t)n;
