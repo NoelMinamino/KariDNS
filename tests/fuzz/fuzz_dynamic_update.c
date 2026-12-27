@@ -168,6 +168,10 @@ static void fuzz_notify_answer(const uint8_t *data, size_t size) {
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (size >= 1 && data[0] == 0x7E) {
         fuzz_notify_answer(data + 1, size - 1);
+        /* An answer can start a thread that sends the NOTIFY over TCP.  It ends before the next input, and before the process: libFuzzer ends it with exit(), whose handlers clean OpenSSL up
+         * while the thread may sign (the server uses _exit() for this reason, dns_priv_sandbox.c) */
+        for (int i = 0; i < 10000 && notify_tcp_in_flight() != 0; i++) usleep(1000);
+        assert(notify_tcp_in_flight() == 0);
         return 0;
     }
     if (size < 12) return 0;

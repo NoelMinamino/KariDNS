@@ -201,6 +201,13 @@ test('key requests and state', async () => {
   assert.deepEqual(last(main), ['DELETE FROM karidns_signer_state WHERE domain_id = $1', [2]]);
 });
 
+test('what the servers have applied: the newest reload request, a row per server', async () => {
+  const { db, main } = await open();
+  FakeClient.script = (text) => (/karidns_reload_requests/.test(text) ? { rows: [{ g: '12' }] } : { rows: [{ server_id: 'ns1', generation: '11', ok: false, failed_zones: 'a.test.: x' }] });
+  assert.equal(await db.lastReloadRequest(), 12);
+  assert.deepEqual(await db.serverStatus(), [{ serverId: 'ns1', generation: 11, ok: false, failedZones: 'a.test.: x' }]);
+  assert.match(last(main)[0], /FROM karidns_server_status/);
+});
 test('recordFailure: attempts + 1 and the backoff for the new count, in one statement (review W1-L2)', async () => {
   const { db, main } = await open();
   FakeClient.script = (t) => (/RETURNING attempts/.test(t) ? { rows: [{ attempts: 3 }] } : { rows: [] });
