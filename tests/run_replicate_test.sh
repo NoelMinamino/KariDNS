@@ -6,6 +6,7 @@
 #   C  a zone { } of R that goes with a reload: it answers all the time, to those whom allow-query lets in, until U has said that it does not have it, or until U's version is there
 #   D  whatever ends, and whenever, while zones change at U: R answers every zone all the time, and has the right versions in the end
 #   E  the last `replicate` goes: so do the zones, and their copies
+#   F  a feed that is larger than the memory of R: nothing ends, another feed goes on, and so do the answers
 # SKIP (exit 0, with the reason) without FreeBSD, root or an OpenSSL with ML-KEM.  About 200 s.
 set -u
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -154,4 +155,29 @@ at R rconf ""; kc reload > /dev/null
 [ -z "$(www z1.test)" ] && pass "the zones go with it" || fail "z1.test answers: $(www z1.test)"
 sleep 2; stop R; at R rconf "$TAKES"; stop U; start R || fail "R does not start"
 [ -z "$(www z1.test)" ] && pass "... and so have the copies" || fail "z1.test is back: $(www z1.test)"
+
+echo "== F: a feed that is larger than the memory of R"
+stop R
+at U true; HUGE=""; i=0; while [ $i -lt 40 ]; do HUGE="$HUGE \"h$i.huge\";"; i=$((i + 1)); done
+"$PERL" -e 'print "\$TTL 300\n\@ SOA ns1 h 1 3600 600 86400 60\n\@ NS ns1\nns1 A 192.0.2.1\nwww A 192.0.2.80\n"; my $t = "x" x 200; print "n$_ TXT \"$t$_\"\n" for 1 .. 40000' > "$W/huge.zone"
+{ common "zone-store none;"; echo "publish-feed \"huge\" { peers { \"rep\"; }; zones { $HUGE }; }; publish-feed \"small\" { peers { \"rep\"; }; zones { \"z5.test\"; \"z6.test\"; }; };"
+  for z in $ZONES; do echo "zone \"$z\" { type master; file \"$W/$z.zone\"; };"; done; for z in $(echo "$HUGE" | tr -d '";'); do echo "zone \"$z\" { type master; file \"$W/huge.zone\"; };"; done; } > "$W/s.conf"
+start U && ctrl_ready 'has its first complete set' 60 2 || fail "U does not start: $(tail -3 "$UW/s.log")"
+at R rconf "$(echo "$TAKES" | sed 's/"all"/"huge"/') $(echo "$TAKES" | sed 's/"all"/"small"/')"
+sed -i '' 's/zone-store "[^"]*"/zone-store none/' "$RW/s.conf"
+# what it needs at the start, and 200 MB more; the zones need about twice that
+start R || fail "R does not start"
+_v=$(ps ax -o vsz,command | awk -v c="$RW/s.conf" 'index($0, c) && !/awk/ { if ($1 > m) m = $1 } END { print m }'); stop R
+_k=$KARIDNS; KARIDNS="$RW/limited"; printf '#!/bin/sh\nulimit -v %s\nexec "%s" "$@"\n' "$((_v + 200000))" "$_k" > "$KARIDNS"; chmod 755 "$KARIDNS"
+start R || fail "R does not start with a limit: $(tail -5 "$RW/s.log")"
+at R true
+kari_wait_log "$RW/s.log" 'ctrl.feed.room' 90 && pass "it does not fit, and that is said: $(grep -m1 -o 'ctrl.feed.room.*' "$RW/s.log" | cut -c1-120)" || fail "no word of the memory: $(tail -3 "$RW/s.log")"
+loop_start "z5.test"
+at U true; zone z5.test 99 9 > "$W/z5.test.zone"; kc reload z5.test > /dev/null; at R true
+_i=0; while [ "$(serial z5.test)" != 99 ] && [ $_i -lt 90 ]; do sleep 0.5; _i=$((_i + 1)); done
+[ "$(serial z5.test)" = 99 ] && pass "the other feed goes on" || fail "z5.test: $(serial z5.test)"
+sleep 20
+loop_end && kari_alive "$RPID" && kc zonestatus z6.test | grep -q "^Feed: 'small'" && pass "and so do the answers and karictl" || fail "$(sort -u "$RW/loop.out" | head -3) $(kc zonestatus z6.test | head -2)"
+[ "$(grep -c 'proc.died\|ctrl.link.broken' "$RW/s.log")" = 0 ] && [ "$(grep -c 'ctrl.feed.room' "$RW/s.log")" -le 3 ] && pass "nothing has ended, and the log is short" || fail "log: $(grep 'proc.died\|ctrl.link.broken\|ctrl.feed.room' "$RW/s.log" | cut -c1-160 | head -5)"
+KARIDNS=$_k
 echo "$((CHECKS - FAILS)) of $CHECKS checks passed"; [ $FAILS -eq 0 ]

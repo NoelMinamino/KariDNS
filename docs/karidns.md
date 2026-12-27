@@ -613,6 +613,39 @@ publish-feed "customers" {                   # or inside a view
 - **Zones of a database** come from the zone store and stay out of memory. One that has no `allow-transfer` of its own travels with `allow-transfer { none; }`, which is what holds for it here.
 - `named` and `named-checkconf` do not know the statement.
 
+### Taking zones from other servers: `replicate`
+
+KariDNS only, 0.8. The other end of `publish-feed`: a view takes every zone of a feed of another server, the **upstream**. The zones are not listed here. One that is new in the feed is there a moment later, and one that has left it goes.
+
+```
+options { remote-control { ... }; };
+
+replicate "customers" {                      # or inside a view
+    upstreams { "ns1" 192.0.2.1; "ns2" 2001:db8::2 port 1954; };
+    allow-transfer { 192.0.2.53; };
+};
+```
+
+| Statement | Default | |
+|---|---|---|
+| `upstreams { "<name>" <address> [port <n>]; ... };` | required | The servers that give the feed, 4 at most, the first one is preferred. The name is that of `karidns-ctrl enroll --name`: this server has to be enrolled at each of them, with the right `bulk-get`. How to do that, and which upstream is used when: [karidns-ctrl(8)](karidns-ctrl.md), "Zones from other servers". Port 954 when there is none. |
+| `allow-transfer { ... };` | the one that comes with each zone | Who may transfer these zones from this server. |
+
+- **Where.** In a view, or outside every view when there are none; 16 at most, and the names of all feeds that the server takes are different. It needs a `remote-control` block. A reload adds, changes and removes them.
+- **A zone from a feed is a secondary zone** without a `zone` block. It is answered with AA, its secondaries get a NOTIFY, its settings are those that an Extended AXFR would bring, and it expires. A dynamic UPDATE is refused, and so are `karictl retransfer`, `rollback` and `reload`: its versions are made at the upstream, and a new one is here at once. It is recognized by its content, not by its serial: a change without a greater serial comes too, and the log says that the secondaries of this server do not see it (`ctrl.feed.serial`).
+- **`allow-query` does not travel.** A zone that only some clients may ask at the upstream is answered **to everybody** here, unless `allow-query` in the view or in `options` of this server says otherwise. When only some of the zones are like that, they need a feed of their own at the upstream, and here a view with the same `allow-query` that takes it.
+- **A name has one source.** A `zone` or `in-view` of the configuration has it always, and so has a zone of the database as soon as it can answer; until then the zone of the feed stays. (A secondary zone of the database makes its first transfer only when it has the name, so it does not answer in between.) A member of a catalog zone, or a zone of another feed, keeps a name that it had first. What is not taken for that reason is in the log (`ctrl.feed.refused`), and comes when the name is free.
+
+**When a zone goes.** Only when the feed says so: a whole list of its zones has come, every part of it has the right hash, and the zone is not in it. There is no limit to how many go at a time. **When all zones are taken out of the feed at the upstream, by mistake too, they are gone here within seconds**; they come back the same way when the feed has them again (10,000 small ones in a few seconds, and up to 30 s more when the upstream was started again). Nothing else takes a zone away: not an upstream that is down or does not know this server any more, not a transfer that breaks off, not a restart of anything. Then a zone stays until it **expires**, which is the time in its SOA after the upstream has last said that this version is the present one; it says so twice a minute. All upstreams of a feed have to give the same zones: when the next one is used, its list holds.
+
+**A `zone` block that goes, and a `replicate` that goes,** while the view still takes a feed: the zones are **held over**. They answer as before, with the settings that they had, `allow-query` too. A feed that has the zone gets it without a moment in which it is missing. When every feed of the view has said once more that it does not have it, it goes, as a rule within 30 s. If one of them cannot be reached, for example because its address is wrong, the zone stays until it expires. `karictl zonestatus` says that a zone is held over, and since when. To end it at once: take the `replicate` that cannot be reached out of the configuration. A zone that was a `zone` block is also gone after a restart.
+
+**A restart** needs no upstream: the zone store has a copy of each zone, and they all answer before the first query is taken. Without a store (`zone-store none`) the zones are in memory only, and are fetched again.
+
+**How many.** Up to 100,000 zones are recommended, which is what was measured, with zones of six records and on a server with six CPUs: they came in 16 s, take 4 to 5 KB of memory each with their records, all answered 1 s after a restart, and cost about a hundredth of a CPU while nothing changes. Like every secondary they are always in memory. From an upstream with one slow CPU that was busy with queries, 10,000 took 22 s: the queries come first there. 1,000,000 are the most that a server takes; a list that would lead above that is not used, and what is there stays until it expires (`ctrl.feed.room`).
+
+`named` and `named-checkconf` do not know the statement.
+
 ### ANY and RRSIG queries
 ### ANY and RRSIG queries
 
@@ -1078,6 +1111,7 @@ The name `_karidns-xfr` is reserved (the zone store keeps the copies of the seco
 | `in-view-settings owner\|view;` | See [Zones shared between views](#zones-shared-between-views-in-view). |
 | `server <prefix> { ... };` | Server statements of this view. When a view has any, they replace the top-level `server` statements as a whole (BIND uses the first list that exists, it does not merge); `karicheck conf` notes it. |
 | `publish-feed "<name>" { ... };` | KariDNS: the zones of this view that other servers can fetch. See [Giving zones to other servers](#giving-zones-to-other-servers-publish-feed). |
+| `replicate "<name>" { ... };` | KariDNS: this view takes the zones of a feed of another server. See [Taking zones from other servers](#taking-zones-from-other-servers-replicate). |
 | `zone "<name>" { ... };` | Zones of this view. The same zone name may appear in several views. `zone "<name>" { in-view "<view>"; };` is the zone of an earlier view: see [Zones shared between views](#zones-shared-between-views-in-view). |
 
 **Choosing a view by TSIG key.** `match-clients { key <name>; };` selects the view by the TSIG key of the request, as BIND 9.20 does (`bin/named/server.c` `get_matching_view_sync()`: for each view in the order defined, the message signature is checked with that view's key ring, `dns_message_checksig(message, view)`, and then `dns_acl_allowed(srcaddr, tsig identity, view->matchclients)` decides). The list is an ordinary address match list: the first element that matches decides, a `!` element that matches denies the view, a list in which nothing matches does not select the view; a `key` element matches a request that is signed with a key of that name **and whose signature verifies in this view's key ring** (the global keys and the view's own `key` statements: two views may have a key of one name with different secrets, each is checked against its own). Consequences:
@@ -1992,6 +2026,7 @@ Every process of the server and every thread has a short name that says its role
 | `kd-gc`, `kd-glue` | Backend | RCU snapshot reclaim, glue rebuild |
 | `kd-alias` | Backend | PowerDNS ALIAS expansion refresh |
 | `kd-repl` | Backend (from the first configuration with a `publish-feed` on) | says which zones the feeds have, and gives them to `karidns-ctrl` |
+| `kd-repl-in` | Backend (from the first configuration with a `replicate` on) | checks what `karidns-ctrl` brings of the feeds of other servers, installs their zones, and writes their copies |
 | `kd-axfr`, `kd-axfrbg` | Backend | one zone transfer to a client, background transfer from a primary |
 | `kd-notify` | Backend | NOTIFY over TCP (one thread per job) |
 | `kd-xfrrestore` | Backend | restore of the transfer store after a start |

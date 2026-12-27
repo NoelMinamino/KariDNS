@@ -312,8 +312,7 @@ static bool entry_info(zone_db_entry_t *e, const server_config_t *cfg, zone_db_s
     xfr_opts_effective(cfg, r ? r->zone : NULL, view, &xi->eff);
     xi->identity = feed ? xfr_identity(XFR_K_REPLICA, e->domain, view, feed, 0) : 0;      /* (0: a copy whose feed nobody knows any more) */
     xi->klen = xfr_key_make(view, XFR_K_REPLICA, e->domain, xi->key, sizeof(xi->key));
-    if (xi->klen < 0) note_unstorable(e, "its name is longer than 245 octets");
-    return xi->klen >= 0;
+    return xi->klen >= 0;                              /* (a name longer than 245 octets: xfr_store_replica_put() says it) */
   }
   if (e->source == ZONE_SRC_DB) {
     /* P3 (3.3): a database secondary (SLAVE, kind 4) or catalog consumer (CONSUMER, kind 5).  Its kind is the one of its own settings block (dbcfg; the received settings of B8t-2 do not make a
@@ -1849,7 +1848,11 @@ int xfr_store_replica_put(zone_db_entry_t *e, bool still) {
   store_t *st;
   uint16_t vid;
   xinfo_t xi;
-  if (!repl_store(&st, &vid) || !entry_info_now(e, &xi)) return -ENOENT;
+  if (!repl_store(&st, &vid)) return -ENOENT;
+  if (!entry_info_now(e, &xi)) {
+    if (!view_nokey(zone_vname(e))) note_unstorable(e, "its name is longer than 245 octets");
+    return -EFBIG;
+  }
   xi.still = still;
   const int r = put_image(st, vid, e, &xi, time(NULL));
   if (r == 0) (void)store_journal_wait(st, 4);

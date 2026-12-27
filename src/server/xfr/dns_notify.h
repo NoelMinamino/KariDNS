@@ -13,6 +13,8 @@
  * 応答待ちの表を持つ制御スレッドだけが呼ぶ。他のスレッドは notify_request_send() で制御スレッドに頼む。 */
 void send_notify_to_all(zone_db_entry_t *entry);
 void notify_request_send(zone_db_entry_t *entry);
+/* the same within a second, for thousands of zones that change at a time: the control thread looks for the marks once a second, and not after each */
+void notify_request_soon(zone_db_entry_t *entry);
 void notify_request_db(zone_db_entry_t *entry);      /* a new version from the database was installed (the ingest thread and its builders) */
 /* D1a step 7: the NOTIFY messages of a zone whose data is out of memory (el: its directory element; view_name: the view of the directory).  Control thread only. */
 void notify_send_nonresident(const zdir_elem_t *el, const char *view_name);

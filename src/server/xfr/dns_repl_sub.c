@@ -842,7 +842,7 @@ static const char *zone_install(zone_t *z, zone_image_t *img, const char *settin
   pthread_mutex_unlock(&e->writer_lock);
   zone_ext_shared_unref(old);
   atomic_store_explicit(&x->obs.last_transfer_time, (uint64_t)time(NULL), memory_order_relaxed);
-  notify_request_send(e);
+  notify_request_soon(e);
   memcpy(z->held, id, KRS_ID_LEN);
   z->entry = e->id;
   xfr_entry_release(e);
@@ -1600,28 +1600,17 @@ static void work(int64_t *tick) {
   }
 }
 
-static void *repl_sub_thread(void *arg) {
-  int64_t tick = 0;
-  (void)arg;
-  dns_thread_name("kd-repl-in");
-  rcu_aux_thread_pin();
-  while (!TEST_THREADS_STOPPING()) {
-    if (!atomic_load_explicit(&g_privilege_drop_complete, memory_order_acquire)) {
-      usleep(10000);
-      continue;
-    }
-    if (!T.tried && !(T.tried = xfr_store_replicas_tried())) {
-      usleep(10000);
-      continue;
-    }
-    if (!T.start) T.start = g_worked = dns_mono_ms();
-    const int wait = P.on || (T.gen && !T.ready && !T.adopt) ? 0 : REPL_SUB_TICK_MS;      /* (0: there is work to go on with) */
-    if (L.in < 0) link_take(wait);
-    else link_wait(wait);
-    if (!L.over) work(&tick);
-    if (L.over) link_close();
-    rest();
-  }
+static void turn(int64_t *tick) {
+  if (!T.start) T.start = g_worked = dns_mono_ms();
+  const int wait = P.on || (T.gen && !T.ready && !T.adopt) ? 0 : REPL_SUB_TICK_MS;      /* (0: there is work to go on with) */
+  if (L.in < 0) link_take(wait);
+  else link_wait(wait);
+  if (!L.over) work(tick);
+  if (L.over) link_close();
+  rest();
+}
+
+static void all_free(void) {
   link_close();
   for (unsigned p = 0; p < CTL_KCA_SUBS; p++) if (S[p].num) sub_free(p);
   while (S[NOBODY].zones) zone_drop(S[NOBODY].zones);
@@ -1632,6 +1621,18 @@ static void *repl_sub_thread(void *arg) {
   memset(&Z, 0, sizeof(Z));
   memset(&T, 0, sizeof(T));
   memset(&P, 0, sizeof(P));
+}
+
+static void *repl_sub_thread(void *arg) {
+  int64_t tick = 0;
+  (void)arg;
+  dns_thread_name("kd-repl-in");
+  rcu_aux_thread_pin();
+  while (!TEST_THREADS_STOPPING()) {
+    if (!atomic_load_explicit(&g_privilege_drop_complete, memory_order_acquire) || (!T.tried && !(T.tried = xfr_store_replicas_tried()))) usleep(10000);
+    else turn(&tick);
+  }
+  all_free();
   rcu_aux_thread_unpin();
   return NULL;
 }
