@@ -7129,10 +7129,16 @@ STATIC_TEST volatile sig_atomic_t g_supervisor_term_count = 0; /* SIGTERM / SIGI
 STATIC_TEST _Atomic int g_backend_should_exit = 0;
 /* SIGTERM / SIGINT。起動が終わって制御スレッドがシグナルを受けられるようになった後は、
  * 制御スレッドが dnstap に STOP を送ってから終了する (O-03) ので、ここでは何もしない。
- * 起動中と、2回目のシグナル (終了処理が止まっている場合) はすぐに終了する。 */
-STATIC_TEST void backend_sig_handler(int sig) {
+ * 起動中と、2回目のシグナル (終了処理が止まっている場合) はすぐに終了する。
+ * The manager's SIGTERM is not counted: `pkill` and Ctrl-C signal every process of the server, and the manager then sends its own to each child, before or after that one.  Taken for a second
+ * one it ended the Backend in the clean checkpoint of the zone store.  (The manager itself ends a Backend that hangs with SIGKILL.) */
+static _Atomic int g_backend_term_count = 0;
+STATIC_TEST void backend_sig_handler(int sig, siginfo_t *si, void *uc) {
   (void)sig;
-  int already = atomic_exchange_explicit(&g_backend_should_exit, 1, memory_order_acq_rel);
+  (void)uc;
+  const bool from_manager = si && g_manager_pid > 0 && si->si_pid == g_manager_pid;
+  const int already = from_manager ? 0 : atomic_fetch_add_explicit(&g_backend_term_count, 1, memory_order_acq_rel);
+  atomic_store_explicit(&g_backend_should_exit, 1, memory_order_release);
   if (!already &&
       atomic_load_explicit(&g_privilege_drop_complete, memory_order_acquire) &&
       atomic_load_explicit(&g_control_signals_ready, memory_order_acquire)) {
@@ -9021,9 +9027,9 @@ int main(int argc, char **argv) {
   query_engine_key_redraw();   /* K-9: a key of its own (not the manager's), before its first thread and its first query */
   struct sigaction b_sa;
   memset(&b_sa, 0, sizeof(b_sa));
-  b_sa.sa_handler = backend_sig_handler;
+  b_sa.sa_sigaction = backend_sig_handler;
   sigemptyset(&b_sa.sa_mask);
-  b_sa.sa_flags = 0;
+  b_sa.sa_flags = SA_SIGINFO;
   sigaction(SIGTERM, &b_sa, NULL);
   sigaction(SIGINT, &b_sa, NULL);
   /* P5: SIGHUP は fork 前からブロックされている。SIG_IGN のままだと届いた時点で捨てられて
