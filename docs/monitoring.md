@@ -81,7 +81,7 @@ When the manager process itself is killed, nobody is left to write `proc.died`: 
 | `xfr.limit` | E | today | a transfer was given up. `max-transfer-*`, `max-zone-*` | the same |
 | `notify.failed` | E W | repeat | a NOTIFY failed; the secondary follows at its refresh | - |
 | `tls.cert.refused` | E | today | a certificate or key was refused, the old one is in memory only. Correct before a restart | `[TLS] tls '...': certificate loaded: ...` |
-| `tls.cert.none` | C | now | a TLS listener closes every connection. Repair the files | `[TLS] the listener ... has a certificate again` |
+| `tls.cert.none` | C E | now | a TLS listener closes every connection (C), or no zone comes from the primaries that name this `tls` statement (E). Repair the files | `[TLS] the listener ... has a certificate again` |
 | `tls.listener.closed` | C | now | a TLS address cannot be opened after a crash | `[TLS] the listener ... is open again` |
 | `tls.off` | C | now | no DNS over TLS until a restart | - |
 | `tls.clients.limited` | W | none | fewer TLS clients than `tls-clients`: open-file limit | - |

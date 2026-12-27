@@ -54,6 +54,7 @@ for my $path (sort @files) {
     my $t = do { local $/; <$h> };
     close $h;
     $t =~ s/\r//g;
+    $t =~ s{(_Static_assert\s*\([^;]*;)}{ (my $b = $1) =~ s/[^\n]/ /g; $b }ge;      # (it compares numbers when the program is built)
     # comments and strings become blanks, the lines stay
     $t =~ s{(/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')}{ (my $b = $1) =~ s/[^\n]/ /g; $b }gse;
     my $fn = '-';

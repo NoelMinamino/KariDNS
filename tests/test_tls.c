@@ -184,8 +184,8 @@ static void test_reload_wait(void) {
   CHECK(tls_reload_wait(1000) == 0 && tls_reload_request() == 0);      /* no TLS listener */
   tls_reload_again();
   if (pipe2(req, O_CLOEXEC | O_NONBLOCK) != 0) abort();
-  g_tls_shm = &shm;
-  g_tls_req_fd = req[1];
+  g_tls_srv.shm = &shm;
+  g_tls_srv.req_fd = req[1];
   const uint32_t no = tls_reload_request();
   CHECK(read(req[0], &q, sizeof(q)) == sizeof(q) && q.type == TLS_REQ_RELOAD && q.a == no && no != 0 && q.b == 0);
   /* the same number again until there is an answer to it, or to a later one */
@@ -230,8 +230,8 @@ static void test_reload_wait(void) {
   atomic_store(&g_tls_transfers, 0);
   close(req[0]);
   close(req[1]);
-  g_tls_req_fd = -1;
-  g_tls_shm = NULL;
+  g_tls_srv.req_fd = -1;
+  g_tls_srv.shm = NULL;
 }
 
 /* What the manager sends and what it might send: the link with the rights that the Backend needs and no more, or nothing of it stays open */
@@ -262,13 +262,13 @@ static void test_link_recv(void) {
   uint32_t epoch = 0;
   cap_rights_t r;
   dgram_pair(ctl);
-  g_tls_ctl_fd = ctl[1];
-  CHECK(tls_link_recv(&l, &epoch) == -1);
+  g_tls_srv.ctl_fd = ctl[1];
+  CHECK(tls_link_recv(&g_tls_srv, &l, &epoch) == -1);
   const int before = open_fds();
 
   link_parts(fd, chan);
   tls_ctl_msg_t m = { TLS_CTL_MAGIC, TLS_CTL_LINK, 7, 0 };
-  CHECK(child_send_fds(ctl[0], &m, sizeof(m), fd, TLS_LINK_FDS) && tls_link_recv(&l, &epoch) == TLS_CTL_LINK && l != NULL);
+  CHECK(child_send_fds(ctl[0], &m, sizeof(m), fd, TLS_LINK_FDS) && tls_link_recv(&g_tls_srv, &l, &epoch) == TLS_CTL_LINK && l != NULL);
   if (!l) return;
   tls_link_mem_t *const mine = mmap(NULL, sizeof(*mine), PROT_READ | PROT_WRITE, MAP_SHARED, fd[TLS_LINK_MEM], 0);
   atomic_store(&l->mem->b_wait.v, 5);
@@ -280,10 +280,10 @@ static void test_link_recv(void) {
   const tls_open_msg_t o = { TLS_OPEN_MAGIC, 3, 1, 0, 99 };
   tls_open_msg_t got;
   int s = -1;
-  CHECK(tls_pass_socket(l->fd[TLS_LINK_CHAN], &o, ctl[0]) && tls_recv_fds(chan[1], &got, sizeof(got), &s, 1) == 1 && memcmp(&got, &o, sizeof(o)) == 0);
+  CHECK(tls_pass_socket(l->fd[TLS_LINK_CHAN], &o, sizeof(o), ctl[0]) && tls_recv_fds(chan[1], &got, sizeof(got), &s, 1) == 1 && memcmp(&got, &o, sizeof(o)) == 0);
   close(s);
   int n = 0;
-  while (n < 100000 && tls_pass_socket(l->fd[TLS_LINK_CHAN], &o, ctl[0])) n++;
+  while (n < 100000 && tls_pass_socket(l->fd[TLS_LINK_CHAN], &o, sizeof(o), ctl[0])) n++;
   CHECK(n > 100 && n < 100000 && (errno == ENOBUFS || errno == EAGAIN));      /* (full: said at once) */
   /* the memory and the descriptors stay until the last user has let go */
   const int bell = l->fd[TLS_LINK_BELL];
@@ -299,22 +299,22 @@ static void test_link_recv(void) {
   CHECK(open_fds() == before);
 
   /* a server that has room for 4 transfer channels only: as many bells come, no more and no fewer */
-  g_tls_channels = 4;
+  g_tls_srv.n = 4;
   for (int k = 3; k <= 5; k++) {
     link_parts(fd, chan);
     l = NULL;
-    CHECK(child_send_fds(ctl[0], &m, sizeof(m), fd, TLS_LINK_XBELL + k) && tls_link_recv(&l, &epoch) == (k == 4 ? TLS_CTL_LINK : 0) && (l != NULL) == (k == 4));
+    CHECK(child_send_fds(ctl[0], &m, sizeof(m), fd, TLS_LINK_XBELL + k) && tls_link_recv(&g_tls_srv, &l, &epoch) == (k == 4 ? TLS_CTL_LINK : 0) && (l != NULL) == (k == 4));
     if (l) CHECK(only_right(l->fd[TLS_LINK_XBELL + 3], cap_rights_init(&r, CAP_EVENT)) && l->fd[TLS_LINK_XBELL + 4] == -1 && l->fd[TLS_LINK_FDS - 1] == -1);
     tls_link_put(l);
     close(chan[1]);
     for (int i = 0; i < TLS_LINK_FDS; i++) close(fd[i]);
     CHECK(open_fds() == before);
   }
-  g_tls_channels = TLS_XFER_CHANNELS;
+  g_tls_srv.n = TLS_XFER_CHANNELS;
 
   /* the end of a link */
   m.type = TLS_CTL_DOWN;
-  CHECK(child_send_fds(ctl[0], &m, sizeof(m), NULL, 0) && tls_link_recv(&l, &epoch) == TLS_CTL_DOWN && epoch == 7);
+  CHECK(child_send_fds(ctl[0], &m, sizeof(m), NULL, 0) && tls_link_recv(&g_tls_srv, &l, &epoch) == TLS_CTL_DOWN && epoch == 7);
 
   /* what is none: another magic, another type, the number 0, a descriptor too few, descriptors with the end, one that is short; and descriptors in another order or with too few rights */
   static const struct { uint32_t magic, type, epoch; int nfd; } bad[] = {
@@ -345,13 +345,13 @@ static void test_link_recv(void) {
       fd[TLS_LINK_MEM] = fd[TLS_LINK_BELL];
       fd[TLS_LINK_BELL] = t;
     }
-    CHECK(child_send_fds(ctl[0], &m, sizeof(m), fd, k) && tls_link_recv(&l, &epoch) == 0 && l == NULL && epoch == 0);
+    CHECK(child_send_fds(ctl[0], &m, sizeof(m), fd, k) && tls_link_recv(&g_tls_srv, &l, &epoch) == 0 && l == NULL && epoch == 0);
     close(chan[1]);
     for (int j = 0; j < TLS_LINK_FDS; j++) close(fd[j]);
     if (open_fds() != before) printf("  case %zu: %d descriptors, not %d\n", i, open_fds(), before);
     CHECK(open_fds() == before);
   }
-  CHECK(send(ctl[0], &m, sizeof(m) - 1, 0) > 0 && tls_link_recv(&l, &epoch) == 0 && tls_link_recv(&l, &epoch) == -1);
+  CHECK(send(ctl[0], &m, sizeof(m) - 1, 0) > 0 && tls_link_recv(&g_tls_srv, &l, &epoch) == 0 && tls_link_recv(&g_tls_srv, &l, &epoch) == -1);
   /* the present one and TLS_OLD_LINKS that transfer threads still hold: another one is not taken, and nothing of it stays; it is when one of them has gone */
   tls_link_t *held[TLS_OLD_LINKS + 1] = { NULL };
   for (int i = 0; i < TLS_OLD_LINKS + 3; i++) {
@@ -364,7 +364,7 @@ static void test_link_recv(void) {
     link_parts(fd, chan);
     m = (tls_ctl_msg_t){ TLS_CTL_MAGIC, TLS_CTL_LINK, 20 + (uint32_t)i, 0 };
     l = NULL;
-    CHECK(child_send_fds(ctl[0], &m, sizeof(m), fd, TLS_LINK_FDS) && tls_link_recv(&l, &epoch) == (full ? 0 : TLS_CTL_LINK) && (l == NULL) == full);
+    CHECK(child_send_fds(ctl[0], &m, sizeof(m), fd, TLS_LINK_FDS) && tls_link_recv(&g_tls_srv, &l, &epoch) == (full ? 0 : TLS_CTL_LINK) && (l == NULL) == full);
     close(chan[1]);
     for (int j = 0; j < TLS_LINK_FDS; j++) close(fd[j]);
     CHECK(open_fds() == there + (full ? 0 : TLS_LINK_FDS - 1));      /* (TLS_BACKEND_FDS counts with that) */
@@ -382,26 +382,26 @@ static void test_link_recv(void) {
   none = lim;
   none.rlim_cur = 3;
   CHECK(setrlimit(RLIMIT_NOFILE, &none) == 0);
-  CHECK(tls_link_recv(&l, &epoch) == 0 && tls_link_recv(&l, &epoch) == -1);
+  CHECK(tls_link_recv(&g_tls_srv, &l, &epoch) == 0 && tls_link_recv(&g_tls_srv, &l, &epoch) == -1);
   CHECK(setrlimit(RLIMIT_NOFILE, &lim) == 0 && l == NULL);
   close(chan[1]);
   for (int j = 0; j < TLS_LINK_FDS; j++) close(fd[j]);
   CHECK(open_fds() == before);
   close(ctl[0]);
   close(ctl[1]);
-  g_tls_ctl_fd = -1;
+  g_tls_srv.ctl_fd = -1;
 
   /* the request to kill karidns-tls; without a pipe nothing happens */
   int req[2];
   tls_req_msg_t q[2];
-  tls_link_bad(3, TLS_BAD_SLOT);
+  tls_link_bad(&g_tls_srv, 3, TLS_BAD_SLOT);
   if (pipe2(req, O_CLOEXEC | O_NONBLOCK) != 0) abort();
-  g_tls_req_fd = req[1];
-  tls_link_bad(3, TLS_BAD_SLOT);
+  g_tls_srv.req_fd = req[1];
+  tls_link_bad(&g_tls_srv, 3, TLS_BAD_SLOT);
   CHECK(read(req[0], q, sizeof(q)) == sizeof(q[0]) && q[0].type == TLS_REQ_BAD && q[0].a == 3 && q[0].b == TLS_BAD_SLOT);
   close(req[0]);
   close(req[1]);
-  g_tls_req_fd = -1;
+  g_tls_srv.req_fd = -1;
 }
 
 /* RFC 8945 5.2.3 compares the time of a signature with the time the message came.  An update waits for its turn (dns_tls_msg.c), and is not BADTIME for that */
@@ -541,8 +541,54 @@ static int kid_check(void) {
   return 1;
 }
 
+/* --role client: says what it got.  A profile whose name begins with "bad" cannot be used, and neither can one with a file missing */
+static int kid_peers(int argc, char **argv) {
+  tls_shm_t *const shm = mmap(NULL, sizeof(*shm), PROT_READ | PROT_WRITE, MAP_SHARED, 4, 0);
+  tls_peer_mem_t *const mem = mmap(NULL, sizeof(*mem), PROT_READ | PROT_WRITE, MAP_SHARED, 5, 0);
+  const int kq = kqueue();
+  struct kevent ev[2];
+  if (argc != 9 || strcmp(argv[5], "--places") != 0 || strcmp(argv[7], "--manager-pid") != 0) return TLS_EXIT_USAGE;
+  EV_SET(&ev[0], 3, EVFILT_READ, EV_ADD, 0, 0, NULL);
+  EV_SET(&ev[1], SIGTERM, EVFILT_SIGNAL, EV_ADD, 0, 0, NULL);
+  if (shm == MAP_FAILED || mem == MAP_FAILED || kq < 0 || kevent(kq, ev, 2, NULL, 0, NULL) != 0) return 1;
+  signal(SIGTERM, SIG_IGN);
+  if (!dns_parent_watch(kq, atoi(argv[8]), NULL)) return 1;
+  cap_rights_t out;
+  struct rlimit nf;
+  bool bells = true;
+  const uint64_t one = 1;
+  cap_rights_init(&out, CAP_WRITE);
+  for (int i = 0; i < atoi(argv[6]); i++) bells = bells && kid_rights(9 + i, &out) && write(9 + i, &one, sizeof(one)) == sizeof(one);
+  getrlimit(RLIMIT_NOFILE, &nf);
+  kid_say("<6>[TLS] client up, places %s, nofile %d, bells %d\n", argv[6], (int)nf.rlim_cur, bells);
+  atomic_store(&mem->place[TLS_PEER_PLACES - 1].moved.v, 4711);
+  uint32_t down = 0, refused = 0;
+  while (kevent(kq, NULL, 0, ev, 1, NULL) == 1 && ev[0].filter == EVFILT_READ) {
+    tls_ctx_msg_t m;
+    int fds[3], n;
+    while ((n = tls_recv_fds(3, &m, sizeof(m), fds, 3)) != -1) {
+      for (int i = 0; i < n; i++) close(fds[i]);
+      if (n == 0 && m.type == TLS_MSG_COMMIT) {
+        atomic_store(&shm->listeners_down, down);
+        atomic_store(&shm->set_refused, m.refused + refused);
+        kid_say("<6>[TLS] all peers: %x\n", m.listeners);
+        atomic_fetch_add(&shm->reloads, 1);
+        atomic_store(&shm->set_seq, m.seq);
+        refused = 0;
+        continue;
+      }
+      const bool bad = m.missing || strncmp(m.name, "bad", 3) == 0;
+      down = bad ? down | m.listeners : down & ~m.listeners;
+      refused += bad;
+      kid_say("<6>[TLS] peer '%s': bit %x, %d files for %u, check %u, host '%s', ca %d, missing %u\n", m.name, m.listeners, n, m.files, m.check, m.host, m.ca_path != 0, m.missing);
+    }
+  }
+  return 0;
+}
+
 static int kid_main(int argc, char **argv) {
   static char pem[3][20000];
+  if (argc > 4 && (unsigned)atoi(argv[2]) == TLS_LAYOUT && strcmp(argv[3], "--role") == 0 && strcmp(argv[4], "client") == 0) return kid_peers(argc, argv);
   if (argc == 7 && (unsigned)atoi(argv[2]) == TLS_LAYOUT && strcmp(argv[3], "--role") == 0 && strcmp(argv[4], "check") == 0 && strcmp(argv[5], "--manager-pid") == 0) return kid_check();
   static const char *const k[] = { "--link", "--role", "--listeners", "--max-clients", "--channels", "--manager-pid" };
   if (argc != 13 || (unsigned)atoi(argv[2]) != TLS_LAYOUT || strcmp(argv[4], "server") != 0) return TLS_EXIT_USAGE;
@@ -582,7 +628,7 @@ static int kid_main(int argc, char **argv) {
       continue;
     }
     while ((n = tls_recv_fds(3, &m, sizeof(m), fds, 3)) != -1) {
-      if (n >= 0 && m.magic == TLS_MSG_MAGIC && m.type == TLS_MSG_CTX && n == (m.has_ca ? 3 : 2)) {
+      if (n >= 0 && m.magic == TLS_MSG_MAGIC && m.type == TLS_MSG_CTX && n == __builtin_popcount(m.files)) {
         size_t len[3] = { 0, 0, 0 };
         char info[400], err[400];
         tls_bad_t bad;
@@ -652,7 +698,7 @@ static int logged(const char *what) {
 #define SUP_UNTIL(cond, ms) ({ const int64_t end_ = ms_now() + (ms); bool ok_; int st_; pid_t w_; \
   while (!(ok_ = (cond)) && ms_now() < end_) { while ((w_ = waitpid(-1, &st_, WNOHANG)) > 0) child_sup_exited(w_, st_); child_sup_tick_all(); usleep(2000); } ok_; })
 /* asks for a reload as the Backend does, and runs the manager's loop until it is done */
-#define RELOAD() ({ const uint32_t old_ = atomic_load(&g_tls_shm->set_seq); tls_reload_request(); SUP_UNTIL(atomic_load(&g_tls_shm->set_seq) != old_, 10000); })
+#define RELOAD() ({ const uint32_t old_ = atomic_load(&g_tls_srv.shm->set_seq); tls_reload_request(); SUP_UNTIL(atomic_load(&g_tls_srv.shm->set_seq) != old_, 10000); })
 
 /* (0 would be this process and all of its group) */
 static void kid_kill(const tls_sup_t *s) {
@@ -687,7 +733,7 @@ static bool sup_init(tls_sup_t *s, const server_config_t *c, const char *path, c
   static run_identity_t id;                /* (not privileged: the test's own user) */
   const child_env_t env = { c, path, &id, NULL, g_restarted };
   child_sup_close_in_child(CHILD_ROLE_BACKEND);
-  tls_sup_setup(s);
+  tls_sup_setup(s, &g_tls_srv);
   err[0] = '\0';
   CHECK(child_sup_register(&s->g));
   return child_sup_init_all(&env, err, errlen);
@@ -696,7 +742,7 @@ static bool sup_init(tls_sup_t *s, const server_config_t *c, const char *path, c
 static void test_sup(void) {
   static tls_sup_t s;
   char err[KARIDNS_DB_PATH_MAX + 400], conf[3000], cpath[300], st[1024];
-#define DOWN_IS(why, detail) (atomic_load(&g_tls_shm->down_why) == (why) && atomic_load(&g_tls_shm->down_detail) == (uint32_t)(detail))
+#define DOWN_IS(why, detail) (atomic_load(&g_tls_srv.shm->down_why) == (why) && atomic_load(&g_tls_srv.shm->down_detail) == (uint32_t)(detail))
   uint16_t port, used;
   close(listen_tcp(&port));
   put_file("a.crt", g_a.crt);
@@ -711,7 +757,7 @@ static void test_sup(void) {
   CHECK(c && sup_init(&s, c, "x", err, sizeof(err)) && !s.g.enabled && child_sup_open_all(err, sizeof(err)));
   child_sup_after_fork_manager();
   child_sup_start_all();
-  CHECK(!child_sup_tick_all() && child_sup_wait_ms() == -1 && !child_sup_exited(1, 0) && g_tls_listen_fd[0] == -1 && g_tls_req_fd == -1 && !g_tls_shm);
+  CHECK(!child_sup_tick_all() && child_sup_wait_ms() == -1 && !child_sup_exited(1, 0) && g_tls_listen_fd[0] == -1 && g_tls_srv.req_fd == -1 && !g_tls_srv.shm);
   tls_format_stats(st, sizeof(st), 0);
   CHECK(strcmp(st, "tls.enabled=0\n") == 0);
   tls_reload_request();
@@ -753,24 +799,24 @@ static void test_sup(void) {
   CHECK(getsockopt(g_tls_listen_fd[0], SOL_SOCKET, SO_LINGER, &cut, &cutl) == 0 && cut.l_onoff != 0 && cut.l_linger == 0);      /* (a client that is cut leaves nothing in the kernel) */
   int far;
   const int peer = linger_peer(&far);
-  CHECK(!linger_send(g_tls_req_fd, linger_sock(6, far)));    /* (a pipe: a Backend that has been taken over sends the manager numbers, and no descriptor) */
-  CHECK(!linger_send(g_tls_ctl_fd, linger_sock(6, far)));    /* (one way, from the manager) */
+  CHECK(!linger_send(g_tls_srv.req_fd, linger_sock(6, far)));    /* (a pipe: a Backend that has been taken over sends the manager numbers, and no descriptor) */
+  CHECK(!linger_send(g_tls_srv.ctl_fd, linger_sock(6, far)));    /* (one way, from the manager) */
   close(peer);
-  const int req = dup(g_tls_req_fd);
-  const int ctl = dup(g_tls_ctl_fd), lst = dup(g_tls_listen_fd[0]);
+  const int req = dup(g_tls_srv.req_fd);
+  const int ctl = dup(g_tls_srv.ctl_fd), lst = dup(g_tls_listen_fd[0]);
   CHECK(g_tls_max_clients == 7);
   child_sup_after_fork_manager();                            /* closes the Backend's ends: this test has copies of them */
-  CHECK(g_tls_listen_fd[0] == -1 && g_tls_req_fd == -1 && g_tls_ctl_fd == -1);
-  g_tls_req_fd = req;
-  g_tls_ctl_fd = ctl;
+  CHECK(g_tls_listen_fd[0] == -1 && g_tls_srv.req_fd == -1 && g_tls_srv.ctl_fd == -1);
+  g_tls_srv.req_fd = req;
+  g_tls_srv.ctl_fd = ctl;
   /* (the rights that the Backend's listener gets: a client's socket takes them over) */
   cap_rights_t lr;
   cap_rights_init(&lr, CAP_ACCEPT, CAP_EVENT, CAP_READ, CAP_WRITE, CAP_SHUTDOWN, CAP_GETPEERNAME, CAP_GETSOCKNAME, CAP_GETSOCKOPT);
   CHECK(cap_rights_limit(lst, &lr) == 0);
   CHECK(child_sup_wait_ms() == 1000);
   child_sup_start_all();
-  CHECK(s.g.p[0].pid > 0 && (pid_t)atomic_load(&g_tls_shm->pid) == s.g.p[0].pid && s.ctl_theirs == -1);
-  CHECK(SUP_UNTIL(v64(&g_tls_shm->reloads) == 1 && logged("CN=a.example.test") && logged("the set is complete, idle 5000 ms, first 4000 ms, handshake 4000 ms, share 33"), 10000));
+  CHECK(s.g.p[0].pid > 0 && (pid_t)atomic_load(&g_tls_srv.shm->pid) == s.g.p[0].pid && s.ctl_theirs == -1);
+  CHECK(SUP_UNTIL(v64(&g_tls_srv.shm->reloads) == 1 && logged("CN=a.example.test") && logged("the set is complete, idle 5000 ms, first 4000 ms, handshake 4000 ms, share 33"), 10000));
   CHECK(logged("[TLS] rights 1 1 1 1 1 1 1, more: 0") == 1 && logged("the memory of the link: 1") == 1);
   CHECK(logged("up, listeners 1, max-clients 7, channels 32, nofile 103") == 1 && logged("more than readable") == 0 && logged("tls 't' for 1, set 0:") == 1);
   /* its link: the Backend's part came, and both have the same memory, channel and bell; nothing of it stays in the manager */
@@ -778,7 +824,7 @@ static void test_sup(void) {
   uint32_t epoch = 0;
   CHECK(s.link.mem == -1 && s.link.bell_b == -1 && s.link.bell_t == -1 && s.link.chan[0] == -1 && s.link.chan[1] == -1);
   for (uint32_t i = 0; i < TLS_XFER_CHANNELS; i++) CHECK(s.link.xbell[i] == -1);
-  CHECK(tls_link_recv(&link, &epoch) == TLS_CTL_LINK && link && link->epoch == 1);
+  CHECK(tls_link_recv(&g_tls_srv, &link, &epoch) == TLS_CTL_LINK && link && link->epoch == 1);
   if (link) {
     const int cli = socket(AF_INET, SOCK_STREAM, 0), kq = kqueue();
     struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
@@ -802,7 +848,7 @@ static void test_sup(void) {
       EV_SET(&ev, link->fd[TLS_LINK_XBELL + i], EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, (void *)(uintptr_t)(i + 1));
       CHECK(kevent(xkq, &ev, 1, NULL, 0, NULL) == 0);
     }
-    CHECK(tls_pass_socket(link->fd[TLS_LINK_CHAN], &(tls_open_msg_t){ TLS_OPEN_MAGIC, 4, 0, 0, 1234 }, in));
+    CHECK(tls_pass_socket(link->fd[TLS_LINK_CHAN], &(tls_open_msg_t){ TLS_OPEN_MAGIC, 4, 0, 0, 1234 }, sizeof(tls_open_msg_t), in));
     close(in);
     CHECK(kevent(kq, NULL, 0, &ev, 1, &wait) == 1 && atomic_load(&link->mem->b_wait.v) == 1234);
     struct kevent xe[4];
@@ -824,7 +870,7 @@ static void test_sup(void) {
   put_file("a.key", g_b.key);
   tls_reload_request();
   tls_reload_request();
-  CHECK(SUP_UNTIL(v64(&g_tls_shm->reloads) == 2 && logged("CN=b.example.test"), 10000));
+  CHECK(SUP_UNTIL(v64(&g_tls_srv.shm->reloads) == 2 && logged("CN=b.example.test"), 10000));
   CHECK(SUP_UNTIL(tls_reload_wait(0) == 0, 10000));
   /* the number of the set: that of the reload whose configuration it is from, not the one of the answer.  A reload that cannot be read is answered, and what goes on being used,
    * after a new start as well, is not a set of that number */
@@ -834,19 +880,19 @@ static void test_sup(void) {
   char kp[300];
   snprintf(kp, sizeof(kp), "%s/a.key", g_dir);
   unlink(kp);
-  CHECK(RELOAD() && v64(&g_tls_shm->reload_errors) == 1 && tls_reload_wait(0) == 1);
+  CHECK(RELOAD() && v64(&g_tls_srv.shm->reload_errors) == 1 && tls_reload_wait(0) == 1);
   put_file("a.key", g_a.key);
-  CHECK(RELOAD() && v64(&g_tls_shm->reload_errors) == 2 && tls_reload_wait(0) == 1);
+  CHECK(RELOAD() && v64(&g_tls_srv.shm->reload_errors) == 2 && tls_reload_wait(0) == 1);
   put_file("a.key", g_b.key);
   put_file("t.conf", "options { nonsense");
-  CHECK(RELOAD() && v64(&g_tls_shm->reloads) == 2 && tls_reload_wait(0) == 1);
+  CHECK(RELOAD() && v64(&g_tls_srv.shm->reloads) == 2 && tls_reload_wait(0) == 1);
   unlink(cpath);
-  CHECK(RELOAD() && v64(&g_tls_shm->reloads) == 2 && tls_reload_wait(0) == 1);
+  CHECK(RELOAD() && v64(&g_tls_srv.shm->reloads) == 2 && tls_reload_wait(0) == 1);
   CHECK(s.prof[0].m.seq < s.reread.loaded);
   put_file("t.conf", "options { listen-on port 5399 { 127.0.0.1; }; };");
-  CHECK(RELOAD() && v64(&g_tls_shm->reloads) == 2 && tls_reload_wait(0) == 0);
+  CHECK(RELOAD() && v64(&g_tls_srv.shm->reloads) == 2 && tls_reload_wait(0) == 0);
   put_file("t.conf", conf);
-  CHECK(RELOAD() && v64(&g_tls_shm->reloads) == 3);
+  CHECK(RELOAD() && v64(&g_tls_srv.shm->reloads) == 3);
   tls_format_stats(st, sizeof(st), 0);
   CHECK(strstr(st, "tls.enabled=1\ntls.running=1\n") && strstr(st, "tls.reloads=3\n") && strstr(st, "tls.starts=1\n"));
 
@@ -859,47 +905,47 @@ static void test_sup(void) {
   g_lines = 0;
   const pid_t was = s.g.p[0].pid;
   kid_kill(&s);
-  CHECK(SUP_UNTIL(!s.g.up, 10000) && s.g.restart_pending && atomic_load(&g_tls_shm->pid) == 0 && s.ctl_fd == -1);
-  CHECK(tls_link_recv(&(tls_link_t *){ NULL }, &epoch) == TLS_CTL_DOWN && epoch == 1);      /* (the Backend lets its connections go) */
+  CHECK(SUP_UNTIL(!s.g.up, 10000) && s.g.restart_pending && atomic_load(&g_tls_srv.shm->pid) == 0 && s.ctl_fd == -1);
+  CHECK(tls_link_recv(&g_tls_srv, &(tls_link_t *){ NULL }, &epoch) == TLS_CTL_DOWN && epoch == 1);      /* (the Backend lets its connections go) */
   tls_link_put(link);
   tls_format_stats(st, sizeof(st), 0);
   CHECK(strstr(st, "tls.running=0\n") && strstr(st, "tls.down_why=2\ntls.down_detail=9\n") && KARIDNS_TLS_DOWN_SIGNAL == 2);
-  CHECK(SUP_UNTIL(v64(&g_tls_shm->reloads) == 4, 10000) && s.g.p[0].pid != was && v64(&g_tls_shm->starts) == 2);
+  CHECK(SUP_UNTIL(v64(&g_tls_srv.shm->reloads) == 4, 10000) && s.g.p[0].pid != was && v64(&g_tls_srv.shm->starts) == 2);
   snprintf(set, sizeof(set), "tls 't' for 1, set %u: ", last);
   CHECK(SUP_UNTIL(logged(set) == 1, 10000) && logged(", set ") == 1);
   /* a new link for the new process.  The Backend says that it broke the rules: killed, with the reason in the log; a word about another link does nothing, and one with nonsense neither */
   link = NULL;
-  CHECK(tls_link_recv(&link, &epoch) == TLS_CTL_LINK && link && link->epoch == 2 && atomic_load(&link->mem->b_wait.v) == 0);
+  CHECK(tls_link_recv(&g_tls_srv, &link, &epoch) == TLS_CTL_LINK && link && link->epoch == 2 && atomic_load(&link->mem->b_wait.v) == 0);
   tls_link_put(link);
   g_lines = 0;
-  tls_link_bad(1, TLS_BAD_SLOT);
+  tls_link_bad(&g_tls_srv, 1, TLS_BAD_SLOT);
   const tls_req_msg_t odd = { 77, 2, 1 };
-  CHECK(write(g_tls_req_fd, &odd, sizeof(odd)) == sizeof(odd));
+  CHECK(write(g_tls_srv.req_fd, &odd, sizeof(odd)) == sizeof(odd));
   CHECK(!SUP_UNTIL(!s.g.up, 300));
-  tls_link_bad(2, TLS_BAD_SLOT);
-  tls_link_bad(2, TLS_BAD_SLOT);
+  tls_link_bad(&g_tls_srv, 2, TLS_BAD_SLOT);
+  tls_link_bad(&g_tls_srv, 2, TLS_BAD_SLOT);
   CHECK(SUP_UNTIL(!s.g.up, 10000) && logged("it broke the rules of its link to the server (") == 1 && logged(tls_broken_text(TLS_BAD_SLOT)) == 1 && DOWN_IS(KARIDNS_TLS_DOWN_BROKEN, TLS_BAD_SLOT));
-  tls_link_bad(2, (tls_broken_t)99999);      /* (it is gone) */
+  tls_link_bad(&g_tls_srv, 2, (tls_broken_t)99999);      /* (it is gone) */
   s.g.restart_at_ms = 0;
-  unsigned long long r1 = v64(&g_tls_shm->reloads);
-  CHECK(SUP_UNTIL(v64(&g_tls_shm->reloads) > r1, 10000));
+  unsigned long long r1 = v64(&g_tls_srv.shm->reloads);
+  CHECK(SUP_UNTIL(v64(&g_tls_srv.shm->reloads) > r1, 10000));
   /* the Backend could not take the link, and does not know its number: the present one is meant.  Nobody broke a rule, and the log does not say so */
   g_lines = 0;
-  tls_link_bad(0, TLS_LINK_LOST);
+  tls_link_bad(&g_tls_srv, 0, TLS_LINK_LOST);
   CHECK(SUP_UNTIL(!s.g.up, 10000) && logged("karidns-tls is stopped: the server could not take its end of the link") == 1 && logged("broke the rules") == 0 && DOWN_IS(KARIDNS_TLS_DOWN_LOST, TLS_LINK_LOST));
-  tls_link_bad(0, TLS_LINK_LOST);
+  tls_link_bad(&g_tls_srv, 0, TLS_LINK_LOST);
   s.g.restart_at_ms = 0;
-  r1 = v64(&g_tls_shm->reloads);
-  CHECK(SUP_UNTIL(v64(&g_tls_shm->reloads) > r1, 10000) && s.epoch == 4);
+  r1 = v64(&g_tls_srv.shm->reloads);
+  CHECK(SUP_UNTIL(v64(&g_tls_srv.shm->reloads) > r1, 10000) && s.epoch == 4);
   /* it stood still, or (TLS_BAD_SILENT) it lived and did not do what it must; then it ended by itself; then it cannot even be started.  A new start does not forget the reason */
   static const tls_broken_t slow[] = { TLS_BAD_STILL, TLS_BAD_STUCK, TLS_BAD_SILENT };
   for (size_t i = 0; i < 3; i++) {
-    tls_link_bad(0, slow[i]);
+    tls_link_bad(&g_tls_srv, 0, slow[i]);
     const uint32_t down = slow[i] == TLS_BAD_SILENT ? KARIDNS_TLS_DOWN_BROKEN : KARIDNS_TLS_DOWN_STILL;
     CHECK(SUP_UNTIL(!s.g.up, 10000) && DOWN_IS(down, slow[i]));
     s.g.restart_at_ms = 0;
-    r1 = v64(&g_tls_shm->reloads);
-    CHECK(SUP_UNTIL(v64(&g_tls_shm->reloads) > r1, 10000) && DOWN_IS(down, slow[i]));
+    r1 = v64(&g_tls_srv.shm->reloads);
+    CHECK(SUP_UNTIL(v64(&g_tls_srv.shm->reloads) > r1, 10000) && DOWN_IS(down, slow[i]));
   }
   kill(s.g.p[0].pid, SIGTERM);
   CHECK(SUP_UNTIL(!s.g.up, 10000) && DOWN_IS(KARIDNS_TLS_DOWN_EXIT, 0));
@@ -911,24 +957,24 @@ static void test_sup(void) {
   g_lines = 0;
   snprintf(s.g.path[0], sizeof(s.g.path[0]), "%s", prog);
   s.g.restart_at_ms = 0;
-  r1 = v64(&g_tls_shm->reloads);
-  CHECK(SUP_UNTIL(v64(&g_tls_shm->reloads) > r1, 10000) && !s.g.no_start && s.epoch == 8);
+  r1 = v64(&g_tls_srv.shm->reloads);
+  CHECK(SUP_UNTIL(v64(&g_tls_srv.shm->reloads) > r1, 10000) && !s.g.no_start && s.epoch == 8);
   /* its end is owed until the socket to the Backend has room: nothing is lost, and the manager does not wait */
   uint32_t last_link = 0;
-  while (tls_link_recv(&link, &epoch) > 0) last_link = epoch;
+  while (tls_link_recv(&g_tls_srv, &link, &epoch) > 0) last_link = epoch;
   CHECK(last_link == 7);
   const tls_ctl_msg_t junk = { 0, 0, 0, 0 };
   while (child_send_fds(s.be_fd, &junk, sizeof(junk), NULL, 0)) {
   }
   kid_kill(&s);
   CHECK(SUP_UNTIL(!s.g.up, 10000) && s.down_owed == 8);
-  while (tls_link_recv(&link, &epoch) == 0) {
+  while (tls_link_recv(&g_tls_srv, &link, &epoch) == 0) {
   }
   epoch = 0;
-  CHECK(SUP_UNTIL(s.down_owed == 0, 5000) && tls_link_recv(&link, &epoch) == TLS_CTL_DOWN && epoch == 8);
+  CHECK(SUP_UNTIL(s.down_owed == 0, 5000) && tls_link_recv(&g_tls_srv, &link, &epoch) == TLS_CTL_DOWN && epoch == 8);
   s.g.restart_at_ms = 0;
-  const unsigned long long r2 = v64(&g_tls_shm->reloads);
-  CHECK(SUP_UNTIL(v64(&g_tls_shm->reloads) > r2, 10000));
+  const unsigned long long r2 = v64(&g_tls_srv.shm->reloads);
+  CHECK(SUP_UNTIL(v64(&g_tls_srv.shm->reloads) > r2, 10000));
   put_file("t.conf", conf);
   /* karidns-tls is started again while a reload waits for its second: it gets the files of the configuration before, and that is not the answer to the reload */
   CHECK(RELOAD());
@@ -936,17 +982,17 @@ static void test_sup(void) {
   kid_kill(&s);
   CHECK(SUP_UNTIL((s.reread.read_ms = dns_mono_ms(), !s.g.up), 10000));
   s.g.restart_at_ms = 0;
-  const unsigned long long l0 = v64(&g_tls_shm->reloads);
-  while (tls_link_recv(&link, &epoch) != -1) {
+  const unsigned long long l0 = v64(&g_tls_srv.shm->reloads);
+  while (tls_link_recv(&g_tls_srv, &link, &epoch) != -1) {
   }
-  CHECK(SUP_UNTIL((s.reread.read_ms = dns_mono_ms(), v64(&g_tls_shm->reloads) > l0), 10000) && !SUP_UNTIL((s.reread.read_ms = dns_mono_ms(), false), 200));
+  CHECK(SUP_UNTIL((s.reread.read_ms = dns_mono_ms(), v64(&g_tls_srv.shm->reloads) > l0), 10000) && !SUP_UNTIL((s.reread.read_ms = dns_mono_ms(), false), 200));
   CHECK(s.reread.wanted && tls_reload_wait(0) == -1);
-  CHECK(SUP_UNTIL(tls_reload_wait(0) == 0, 10000) && !s.reread.wanted && v64(&g_tls_shm->reloads) > l0 + 1);
+  CHECK(SUP_UNTIL(tls_reload_wait(0) == 0, 10000) && !s.reread.wanted && v64(&g_tls_srv.shm->reloads) > l0 + 1);
   /* a Backend that asks without end (a taken-over one): the manager reads its file once a second */
-  unsigned long long n0 = v64(&g_tls_shm->reloads);
+  unsigned long long n0 = v64(&g_tls_srv.shm->reloads);
   const int64_t f0 = ms_now();
   CHECK(!SUP_UNTIL((tls_reload_request(), false), 2500));
-  const unsigned long long done = v64(&g_tls_shm->reloads) - n0;
+  const unsigned long long done = v64(&g_tls_srv.shm->reloads) - n0;
   CHECK(done >= 1 && done <= 1 + (unsigned long long)(ms_now() - f0) / 1000);
   CHECK(SUP_UNTIL(!s.reread.wanted && tls_reload_wait(0) == 0, 10000));
   /* a request that is lost on its way: the Backend says it again.  One that was read is not read again, however often it is said while karidns-tls has not answered (it does not run) */
@@ -1008,12 +1054,12 @@ static void test_sup(void) {
   put_file("t.conf", conf);
   unlink(kp);
   g_lines = 0;
-  const unsigned long long miss = v64(&g_tls_shm->reload_errors);
+  const unsigned long long miss = v64(&g_tls_srv.shm->reload_errors);
   kill(slow_kid, SIGSTOP);
   while (child_send_fds(s.ctl_fd, &none, sizeof(none), NULL, 0)) {
   }
   tls_reload_request();
-  CHECK(SUP_UNTIL(s.again, 10000) && !SUP_UNTIL(false, 3300) && s.again && logged("a.key': No such file") == 1 && v64(&g_tls_shm->reload_errors) == miss + 1);
+  CHECK(SUP_UNTIL(s.again, 10000) && !SUP_UNTIL(false, 3300) && s.again && logged("a.key': No such file") == 1 && v64(&g_tls_srv.shm->reload_errors) == miss + 1);
   kill(slow_kid, SIGCONT);
   CHECK(SUP_UNTIL(tls_reload_wait(0) == 1, 10000) && !s.again);
   put_file("a.crt", g_b.crt);
@@ -1028,7 +1074,7 @@ static void test_sup(void) {
   CHECK(SUP_UNTIL(!s.g.up, 10000) && !s.again);
   s.g.restart_at_ms = 0;
   CHECK(SUP_UNTIL(tls_reload_wait(0) == 0, 10000));
-  while (tls_link_recv(&link, &epoch) != -1) {
+  while (tls_link_recv(&g_tls_srv, &link, &epoch) != -1) {
   }
   /* karidns-tls ends while the files are no good: TLS is down, and comes back by itself when they are repaired */
   s.retry_every_ms = 1500;
@@ -1036,12 +1082,12 @@ static void test_sup(void) {
   kid_kill(&s);
   CHECK(SUP_UNTIL(!s.g.up, 10000));
   s.g.restart_at_ms = 0;
-  CHECK(SUP_UNTIL(s.down == 1, 10000) && logged("has no usable certificate") == 1 && atomic_load(&g_tls_shm->listeners_down) == 1);
+  CHECK(SUP_UNTIL(s.down == 1, 10000) && logged("has no usable certificate") == 1 && atomic_load(&g_tls_srv.shm->listeners_down) == 1);
   tls_format_stats(st, sizeof(st), 0);
   CHECK(strstr(st, "tls.listeners_down=1\n"));
-  const unsigned long long e0 = v64(&g_tls_shm->reload_errors);
+  const unsigned long long e0 = v64(&g_tls_srv.shm->reload_errors);
   const int64_t e1 = ms_now();
-  CHECK(SUP_UNTIL(v64(&g_tls_shm->reload_errors) > e0, 10000) && v64(&g_tls_shm->reload_errors) <= e0 + 1 + (unsigned long long)(ms_now() - e1) / 1500);      /* (tried again, not in a loop) */
+  CHECK(SUP_UNTIL(v64(&g_tls_srv.shm->reload_errors) > e0, 10000) && v64(&g_tls_srv.shm->reload_errors) <= e0 + 1 + (unsigned long long)(ms_now() - e1) / 1500);      /* (tried again, not in a loop) */
   put_file("a.key", g_b.key);
   CHECK(SUP_UNTIL(s.down == 0, 10000) && logged("has a certificate again") == 1);
 
@@ -1052,19 +1098,19 @@ static void test_sup(void) {
     if (p == 0) {
       child_sup_close_in_child((child_role_t)role);
       cap_rights_t w, have;
-      if (role == CHILD_ROLE_BACKEND && (cap_rights_get(g_tls_req_fd, &have) != 0 || !cap_rights_contains(cap_rights_init(&w, CAP_WRITE), &have))) _exit(2);
-      if (role == CHILD_ROLE_BACKEND && (cap_rights_get(g_tls_ctl_fd, &have) != 0 || !cap_rights_contains(cap_rights_init(&w, CAP_RECV, CAP_EVENT), &have))) _exit(3);
+      if (role == CHILD_ROLE_BACKEND && (cap_rights_get(g_tls_srv.req_fd, &have) != 0 || !cap_rights_contains(cap_rights_init(&w, CAP_WRITE), &have))) _exit(2);
+      if (role == CHILD_ROLE_BACKEND && (cap_rights_get(g_tls_srv.ctl_fd, &have) != 0 || !cap_rights_contains(cap_rights_init(&w, CAP_RECV, CAP_EVENT), &have))) _exit(3);
       const bool mine = s.shm_fd == -1 && s.req_fd == -1 && s.ctl_fd == -1 && s.be_fd == -1 && s.g.p[0].log_fd == -1;
-      _exit(mine && (role == CHILD_ROLE_BACKEND ? fcntl(g_tls_req_fd, F_GETFD) >= 0 : g_tls_req_fd == -1 && g_tls_ctl_fd == -1) ? 0 : 1);
+      _exit(mine && (role == CHILD_ROLE_BACKEND ? fcntl(g_tls_srv.req_fd, F_GETFD) >= 0 : g_tls_srv.req_fd == -1 && g_tls_srv.ctl_fd == -1) ? 0 : 1);
     }
     int w = -1;
     CHECK(waitpid(p, &w, 0) == p && w == 0);
   }
   /* the Backend closes its end: the manager does too, and does not read an end of file in every turn */
   const int64_t c0 = ms_now();
-  close(g_tls_req_fd);
-  close(g_tls_ctl_fd);
-  g_tls_req_fd = g_tls_ctl_fd = -1;
+  close(g_tls_srv.req_fd);
+  close(g_tls_srv.ctl_fd);
+  g_tls_srv.req_fd = g_tls_srv.ctl_fd = -1;
   CHECK(SUP_UNTIL(s.req_fd == -1, 10000) && ms_now() - c0 < 5000 && child_group_running(&s.g));
   /* the start that finds no program: another wait; nothing of it stays open */
   child_group_kill(&s.g, NULL);
@@ -1078,7 +1124,7 @@ static void test_sup(void) {
   CHECK(child_sup_all_gone());
   child_sup_close_in_child(CHILD_ROLE_BACKEND);
   tls_sup_free(&s);
-  CHECK(!g_tls_shm && g_tls_req_fd == -1);
+  CHECK(!g_tls_srv.shm && g_tls_srv.req_fd == -1);
   drop(c);
   klog_set_hook(NULL);
 }
@@ -1100,7 +1146,7 @@ int setsockopt(int fd, int level, int name, const void *v, socklen_t n) {
 static void fork_done(void) {
   static int backend = -1;
   if (backend >= 0) close(backend);
-  backend = dup(g_tls_ctl_fd);
+  backend = dup(g_tls_srv.ctl_fd);
   child_sup_after_fork_manager();
 }
 
@@ -1178,26 +1224,26 @@ static void test_sup_restarted(void) {
     g_restarted = false;
     return;
   }
-  CHECK(g_tls_listen_fd[0] == -1 && g_tls_listen_fd[1] >= 0 && s.closed == 1 && g_tls_may_miss && !g_tls_off);
+  CHECK(g_tls_listen_fd[0] == -1 && g_tls_listen_fd[1] >= 0 && s.closed == 1 && g_tls_srv.may_miss && !g_tls_srv.off);
   CHECK(logged("2 [TLS] (tls.listener.closed) the server is back after the crash, but the listener 127.0.0.1#") == 1 && logged("Address already in use") == 1);
   tls_format_stats(st, sizeof(st), 0);
   CHECK(strstr(st, "tls.enabled=1\n") && strstr(st, "tls.listeners_closed=1\n"));
   /* (this process is both: the Backend keeps its copies of what the manager closes) */
-  const int req = dup(g_tls_req_fd), ctl = dup(g_tls_ctl_fd), lst = dup(g_tls_listen_fd[1]);
+  const int req = dup(g_tls_srv.req_fd), ctl = dup(g_tls_srv.ctl_fd), lst = dup(g_tls_listen_fd[1]);
   child_sup_after_fork_manager();
-  g_tls_req_fd = req;
-  g_tls_ctl_fd = ctl;
+  g_tls_srv.req_fd = req;
+  g_tls_srv.ctl_fd = ctl;
   g_tls_listen_fd[1] = lst;
   s.closed_every_ms = 100;
   child_sup_start_all();
   tls_link_t *link = NULL;
   uint32_t epoch = 9;
-  CHECK(SUP_UNTIL(v64(&g_tls_shm->reloads) == 1, 10000) && tls_link_recv(&link, &epoch) == TLS_CTL_LINK);
+  CHECK(SUP_UNTIL(v64(&g_tls_srv.shm->reloads) == 1, 10000) && tls_link_recv(&g_tls_srv, &link, &epoch) == TLS_CTL_LINK);
   if (link) tls_link_put(link);
   int r = -1;
-  CHECK(!SUP_UNTIL((r = tls_link_recv(&link, &epoch)) != -1, 400) && s.closed == 1);      /* (the other program is still there) */
+  CHECK(!SUP_UNTIL((r = tls_link_recv(&g_tls_srv, &link, &epoch)) != -1, 400) && s.closed == 1);      /* (the other program is still there) */
   close(busy);
-  CHECK(SUP_UNTIL((r = tls_link_recv(&link, &epoch)) != -1, 10000) && r == TLS_CTL_LISTENER && epoch == 0 && g_tls_listen_fd[0] >= 0);
+  CHECK(SUP_UNTIL((r = tls_link_recv(&g_tls_srv, &link, &epoch)) != -1, 10000) && r == TLS_CTL_LISTENER && epoch == 0 && g_tls_listen_fd[0] >= 0);
   CHECK(SUP_UNTIL(s.closed == 0, 10000) && logged("5 [TLS] the listener 127.0.0.1#") == 1 && logged("is open again") == 1);
   tls_format_stats(st, sizeof(st), 0);
   CHECK(strstr(st, "tls.listeners_closed=0\n"));
@@ -1218,19 +1264,19 @@ static void test_sup_restarted(void) {
     close(in);
     close(cl);
   }
-  CHECK(!SUP_UNTIL(tls_link_recv(&link, &epoch) != -1, 300));      /* (once) */
+  CHECK(!SUP_UNTIL(tls_link_recv(&g_tls_srv, &link, &epoch) != -1, 300));      /* (once) */
   /* a second one for a place that is taken, and one for a place that there is not, are messages that cannot be used */
   const int have0 = g_tls_listen_fd[0];
   for (uint32_t place = 0; place <= KARIDNS_TLS_LISTEN_MAX; place += KARIDNS_TLS_LISTEN_MAX) {
     const tls_ctl_msg_t m = { TLS_CTL_MAGIC, TLS_CTL_LISTENER, place, 0 };
     const int n0 = open_fds();
-    CHECK(child_send_fds(s.be_fd, &m, sizeof(m), &lst, 1) && tls_link_recv(&link, &epoch) == 0 && g_tls_listen_fd[0] == have0 && open_fds() == n0);
+    CHECK(child_send_fds(s.be_fd, &m, sizeof(m), &lst, 1) && tls_link_recv(&g_tls_srv, &link, &epoch) == 0 && g_tls_listen_fd[0] == have0 && open_fds() == n0);
   }
   /* nobody serves them in the Backend: none is opened any more */
   s.closed = 2;
   g_lines = 0;
-  tls_off("the test wants it");
-  CHECK(SUP_UNTIL(s.closed == 0, 10000) && g_tls_off && g_tls_listen_fd[0] == -1 && g_tls_listen_fd[1] == -1 && logged("2 [TLS] (tls.off) the server runs without DNS over TLS after the crash: the test wants it.") == 1);
+  tls_off(&g_tls_srv, "the test wants it");
+  CHECK(SUP_UNTIL(s.closed == 0, 10000) && g_tls_srv.off && g_tls_listen_fd[0] == -1 && g_tls_listen_fd[1] == -1 && logged("2 [TLS] (tls.off) the server runs without DNS over TLS after the crash: the test wants it.") == 1);
   tls_format_stats(st, sizeof(st), 0);
   CHECK(strcmp(st, "tls.enabled=0\ntls.off=1\n") == 0);
   child_sup_signal_all(SIGKILL);
@@ -1257,10 +1303,10 @@ static void test_sup_restarted(void) {
     CHECK(setrlimit(RLIMIT_NOFILE, &few) == 0);
     const bool ok = child_sup_open_all(err, sizeof(err));
     CHECK(setrlimit(RLIMIT_NOFILE, &lim) == 0);
-    CHECK(ok == (plain == 1) && g_tls_off == ok && logged("(tls.off)") == ok);
+    CHECK(ok == (plain == 1) && g_tls_srv.off == ok && logged("(tls.off)") == ok);
     if (ok) {
       CHECK(logged("cannot make the counters of karidns-tls: Too many open files") == 1);
-      CHECK(!s.g.enabled && !g_tls_shm && g_tls_req_fd == -1 && g_tls_ctl_fd == -1 && g_tls_listen_fd[0] == -1 && open_fds() == n0);
+      CHECK(!s.g.enabled && !g_tls_srv.shm && g_tls_srv.req_fd == -1 && g_tls_srv.ctl_fd == -1 && g_tls_listen_fd[0] == -1 && open_fds() == n0);
       child_sup_after_fork_manager();
       child_sup_start_all();
       CHECK(!child_sup_tick_all() && child_sup_wait_ms() == -1);
@@ -1272,8 +1318,174 @@ static void test_sup_restarted(void) {
   /* (and the next start knows nothing of it) */
   snprintf(conf, sizeof(conf), fmt, g_dir, g_dir, "127.0.0.1", (int)p1, "", g_self);
   c = load(conf);
-  CHECK(c && sup_init(&s, c, cpath, err, sizeof(err)) && !g_tls_off && !g_tls_may_miss);
+  CHECK(c && sup_init(&s, c, cpath, err, sizeof(err)) && !g_tls_srv.off && !g_tls_srv.may_miss);
   tls_sup_free(&s);
+  drop(c);
+  klog_set_hook(NULL);
+}
+
+/* karidns-tls --role client: which statements it gets, with which files and with what is to be checked; it is no reason to refuse a start, and it has its own link, counters and end */
+static void test_sup_client(void) {
+  static tls_sup_t s, srv;
+  static run_identity_t id;
+  char err[KARIDNS_DB_PATH_MAX + 400], conf[3000], cpath[300], ca2[300], want[200];
+  put_file("a.crt", g_a.crt);
+  put_file("a.key", g_a.key);
+  put_file("ca.crt", g_ca.crt);
+  snprintf(ca2, sizeof(ca2), "%s/later.crt", g_dir);
+  klog_set_hook(hook);
+  g_lines = 0;
+  g_restarted = false;
+  snprintf(conf, sizeof(conf), "tls name { ca-file \"%s/ca.crt\"; remote-hostname \"p.example.test\"; };\ntls unused { ca-file \"/nonexistent\"; };\ntls addr { ca-file \"%s/ca.crt\"; };\n"
+           "tls sys { remote-hostname \"p.example.test\"; };\ntls mtls { cert-file \"%s/a.crt\"; key-file \"%s/a.key\"; ca-file \"%s/ca.crt\"; remote-hostname \"p.example.test\"; };\n"
+           "tls open { cert-file \"%s/a.crt\"; key-file \"%s/a.key\"; };\ntls later { ca-file \"%s\"; };\ntls bad { ca-file \"%s/ca.crt\"; };\n"
+           "options { listen-on port 5399 { 127.0.0.1; }; also-notify { 192.0.2.1; 192.0.2.2; 192.0.2.3; 192.0.2.4; }; tls-proxy-path \"%s\"; };\n"
+           "zone \"a.test\" { type primary; file \"a\"; also-notify { 192.0.2.5; }; };\nview \"v\" { also-notify { 192.0.2.6; }; };\nzone \"b.test\" { type secondary; file \"b\"; primaries { 192.0.2.7; 192.0.2.8; 192.0.2.9; }; };\n",
+           g_dir, g_dir, g_dir, g_dir, g_dir, g_dir, g_dir, ca2, g_dir, g_self);
+  /* (zones outside of a view beside a view are an error: the view is left out) */
+  char *const v = strstr(conf, "view \"v\""), *const e = strstr(conf, "zone \"b.test\"");
+  if (!v || !e) abort();
+  memmove(v, e, strlen(e) + 1);
+  snprintf(cpath, sizeof(cpath), "%s", put_file("c.conf", conf));
+  server_config_t *c = load(conf);
+  CHECK(c != NULL);
+  if (!c) return;
+  const child_env_t env = { c, cpath, &id, NULL, false };
+  bool any = true;
+  CHECK(tls_peer_profiles(c, &any) == 0 && !any);
+  /* without a `tls` at a peer: nothing */
+  child_sup_close_in_child(CHILD_ROLE_BACKEND);
+  tls_sup_setup(&s, &g_tls_cli);
+  CHECK(child_sup_register(&s.g) && child_sup_init_all(&env, err, sizeof(err)) && !s.g.enabled);
+  /* (the parser does not take the word yet) */
+#define VIA(t, n) ((t).via.way = PEER_TLS, snprintf((t).via.tls, sizeof((t).via.tls), "%s", (n)))
+  VIA(c->also_notify[0], "NAME");            /* (the names of BIND's statements do not know upper case) */
+  CHECK(tls_peer_profiles(c, &any) == 1 && any);
+  VIA(c->also_notify[0], "ephemeral");
+  CHECK(tls_peer_profiles(c, &any) == 0 && any);
+  VIA(c->also_notify[1], "name");
+  VIA(c->also_notify[2], "addr");
+  VIA(c->also_notify[3], "sys");
+  const view_config_t *vw;
+  zone_config_t *z;
+  int zones = 0;
+  CONFIG_FOR_EACH_ZONE(c, vw, z) {
+    if (zext(z)->also_notify_count == 1) zones += VIA(((zone_ext_t *)(uintptr_t)zext(z))->also_notify[0], "mtls") > 0;
+    for (int i = 0; i < zext(z)->masters_count; i++) zones += VIA(((zone_ext_t *)(uintptr_t)zext(z))->masters[i], i == 0 ? "open" : i == 1 ? "later" : "bad") > 0;
+  }
+  CHECK(zones == 4 && tls_peer_profiles(c, &any) == 0xfd);
+  if (c->views && !c->views->also_notify) {  /* one of a view */
+    c->views->also_notify = calloc(1, sizeof(notify_target_t));
+    c->views->also_notify_count = 1;
+    VIA(c->views->also_notify[0], "unused");
+    CHECK(tls_peer_profiles(c, &any) == 0xff);
+    free(c->views->also_notify);
+    c->views->also_notify = NULL;
+    c->views->also_notify_count = 0;
+  }
+
+  /* both processes: that of the listeners is registered too, and is not wanted */
+  const int before = open_fds();
+  child_sup_close_in_child(CHILD_ROLE_BACKEND);
+  tls_sup_setup(&srv, &g_tls_srv);
+  tls_sup_setup(&s, &g_tls_cli);
+  CHECK(child_sup_register(&srv.g) && child_sup_register(&s.g) && child_sup_init_all(&env, err, sizeof(err)) && s.g.enabled && !srv.g.enabled && child_sup_open_all(err, sizeof(err)));
+  CHECK(g_tls_cli.wanted && g_tls_cli.shm && g_tls_cli.ctl_fd >= 0 && !g_tls_srv.wanted && !g_tls_srv.shm && g_tls_srv.ctl_fd == -1);
+  const int req = dup(g_tls_cli.req_fd), ctl = dup(g_tls_cli.ctl_fd);
+  g_tls_listen_fd[3] = dup(0);               /* (a listener of the other one: not this one's to close) */
+  child_sup_after_fork_manager();
+  CHECK(g_tls_cli.req_fd == -1 && g_tls_cli.ctl_fd == -1);
+  g_tls_cli.req_fd = req;
+  g_tls_cli.ctl_fd = ctl;
+  child_sup_start_all();
+  CHECK(SUP_UNTIL(v64(&g_tls_cli.shm->reloads) == 1 && logged("peer 'bad'") == 1 && logged("client up"), 10000));
+  CHECK(logged("client up, places 48, nofile 128, bells 1") == 1);
+  CHECK(logged("peer 'name': bit 1, 1 files for 4, check 2, host 'p.example.test', ca 1, missing 0") == 1);
+  CHECK(logged("peer 'addr': bit 4, 1 files for 4, check 3, host '', ca 1, missing 0") == 1);
+  const bool sys = access("/etc/ssl/cert.pem", R_OK) == 0;      /* (FreeBSD 14 has it only with ca_root_nss) */
+  snprintf(want, sizeof(want), "peer 'sys': bit 8, %d files for 4, check 4, host 'p.example.test', ca 0, missing %d", sys, !sys);
+  CHECK(logged(want) == 1 && (sys || logged("the CAs of the system '/etc/ssl/cert.pem': No such file or directory (write a ca-file, or install the package ca_root_nss)") == 1));
+  CHECK(logged("peer 'mtls': bit 10, 3 files for 7, check 2, host 'p.example.test', ca 1, missing 0") == 1);
+  CHECK(logged("peer 'open': bit 20, 2 files for 3, check 1, host '', ca 0, missing 0") == 1);
+  CHECK(logged("peer 'later': bit 40, 0 files for 4, check 3, host '', ca 1, missing 1") == 1 && logged("peer 'unused'") == 0 && logged("all peers: fd") == 1);
+  CHECK(logged("3 [TLS] (tls.cert.refused) tls 'later': ca-file '") == 1 && logged("what was loaded before from the same place") == (sys ? 1 : 2));
+  /* the two that cannot be used: said once, and tried again */
+  CHECK(SUP_UNTIL(logged("3 [TLS] (tls.cert.none) tls 'later' cannot be used") == 1 && logged("(tls.cert.none) tls 'bad' cannot be used") == 1, 10000) && atomic_load(&g_tls_cli.shm->listeners_down) == (sys ? 0xc0u : 0xc8u));
+  put_file("later.crt", g_ca.crt);
+  s.retry_every_ms = 100;
+  CHECK(SUP_UNTIL(logged("5 [TLS] tls 'later' can be used again") == 1, 10000) && logged("peer 'later': bit 40, 1 files for 4, check 3, host '', ca 1, missing 0") >= 1);
+  CHECK(logged("peer 'name'") == 1 && logged("(tls.cert.none) tls 'later'") == 1 && logged("all peers: fd") == logged("all peers:"));      /* (only those that need it are sent again, and nobody is forgotten) */
+  s.retry_every_ms = 60000;
+
+  /* the link: its memory, all bells */
+  tls_link_t *l = NULL;
+  uint32_t epoch = 0;
+  CHECK(tls_link_recv(&g_tls_cli, &l, &epoch) == TLS_CTL_LINK && l && l->epoch == 1 && l->size == sizeof(tls_peer_mem_t));
+  if (l) {
+    CHECK(SUP_UNTIL(atomic_load(&l->peer->place[TLS_PEER_PLACES - 1].moved.v) == 4711, 5000));
+    const int kq = kqueue();
+    int rung = 0;
+    for (int i = 0; i < (int)TLS_PEER_PLACES; i++) {
+      struct kevent ev;
+      const struct timespec now = { 0, 0 };
+      EV_SET(&ev, l->fd[TLS_LINK_XBELL + i], EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, NULL);
+      rung += kevent(kq, &ev, 1, &ev, 1, &now) == 1 && ev.filter == EVFILT_READ;
+    }
+    close(kq);
+    CHECK(rung == (int)TLS_PEER_PLACES);
+    CHECK(tls_link_try(l) && atomic_load(&l->users) == 2);
+    tls_link_put(l);
+    tls_link_put(l);
+  }
+  /* it broke a rule: killed, and the next one has a new link and the same statements.  A request about listeners means nothing here */
+  const tls_req_msg_t odd[2] = { { TLS_REQ_LISTENER, 0, 0 }, { TLS_REQ_OFF, 0, 0 } };
+  CHECK(write(g_tls_cli.req_fd, odd, sizeof(odd)) == sizeof(odd));
+  tls_link_bad(&g_tls_cli, 1, TLS_BAD_SILENT);
+  CHECK(SUP_UNTIL(!s.g.up, 10000) && atomic_load(&g_tls_cli.shm->down_why) == KARIDNS_TLS_DOWN_BROKEN && tls_link_recv(&g_tls_cli, &l, &epoch) == TLS_CTL_DOWN && epoch == 1);
+  s.g.restart_at_ms = 0;
+  CHECK(SUP_UNTIL(v64(&g_tls_cli.shm->starts) == 2 && logged("client up") == 2 && logged("peer 'name'") == 2, 10000));
+
+  /* a reload: the number is that of both processes, and its answer is waited for */
+  const uint32_t no = tls_reload_request();
+  CHECK(no != 0 && tls_reload_wait(0) == -1);
+  CHECK(SUP_UNTIL(atomic_load(&g_tls_cli.shm->set_seq) == no, 10000) && tls_reload_wait(0) == 0);      /* (no peer of the file has a `tls` yet) */
+  child_sup_signal_all(SIGTERM);
+  int ws;
+  pid_t w;
+  while ((w = waitpid(-1, &ws, 0)) > 0) child_sup_collected(w);
+  tls_sup_free(&s);
+  tls_sup_free(&srv);
+  CHECK(!g_tls_cli.wanted && !g_tls_cli.shm && g_tls_listen_fd[3] == -1);      /* (that of the listeners closes it) */
+  CHECK(open_fds() == before);
+
+  /* no program: a first start is refused; after a crash the server runs without it */
+  snprintf(c->tls_proxy_path, strlen(c->tls_proxy_path) + 1, "/nonexist");
+  for (int again = 0; again < 2; again++) {
+    const child_env_t e2 = { c, cpath, &id, NULL, again };
+    g_lines = 0;
+    child_sup_close_in_child(CHILD_ROLE_BACKEND);
+    tls_sup_setup(&s, &g_tls_cli);
+    CHECK(child_sup_register(&s.g) && child_sup_init_all(&e2, err, sizeof(err)) == again && g_tls_cli.may_miss == again && s.g.enabled == again);
+    tls_sup_free(&s);
+  }
+  /* ... also when there is no descriptor for it */
+  const child_env_t e3 = { c, cpath, &id, NULL, true };
+  child_sup_close_in_child(CHILD_ROLE_BACKEND);
+  tls_sup_setup(&s, &g_tls_cli);
+  CHECK(child_sup_register(&s.g) && child_sup_init_all(&e3, err, sizeof(err)));
+  struct rlimit lim, few;
+  CHECK(getrlimit(RLIMIT_NOFILE, &lim) == 0);
+  few = lim;
+  const int next = fcntl(0, F_DUPFD_CLOEXEC, 0);
+  close(next);
+  few.rlim_cur = (rlim_t)next;
+  CHECK(setrlimit(RLIMIT_NOFILE, &few) == 0);
+  const bool ok = child_sup_open_all(err, sizeof(err));
+  CHECK(setrlimit(RLIMIT_NOFILE, &lim) == 0);
+  CHECK(ok && g_tls_cli.off && !g_tls_cli.wanted && logged("2 [TLS] (tls.off) the server runs without TLS towards primaries and NOTIFY targets after the crash: cannot make the counters") == 1);
+  tls_sup_free(&s);
+  atomic_store(&g_tls_cli.off, false);
+  child_sup_close_in_child(CHILD_ROLE_BACKEND);
   drop(c);
   klog_set_hook(NULL);
 }
@@ -1309,7 +1521,7 @@ static void test_sup_settings(void) {
 #endif
   fork_done();
   child_sup_start_all();
-  CHECK(SUP_UNTIL(v64(&g_tls_shm->reloads) == 2 && logged("the set is complete"), 10000));
+  CHECK(SUP_UNTIL(v64(&g_tls_srv.shm->reloads) == 2 && logged("the set is complete"), 10000));
   snprintf(want, sizeof(want), "got 'all': protocols %u, tickets 0, prefer 1, ca %zu octets", (unsigned)TLS_MSG_PROTO_1_3, strlen(g_ca.crt));
   CHECK(logged(want) == 1);
   snprintf(want, sizeof(want), "got 'plain': protocols 0, tickets 1, prefer 0, ca -1 octets");         /* (0: those of OpenSSL) */
@@ -1871,6 +2083,7 @@ int main(int argc, char **argv) {
     { "padding by the query engine", test_padding_engine }, { "a message over TLS and over plain TCP (dns_msg_serve.h)", test_msg_serve },
     { "messages with descriptors (tls_msg.c)", test_msg }, { "the certificates before the first start (dns_tls_sup.c)", test_sup_check },
     { "a server that starts again after a crash", test_sup_restarted },
+    { "the process for primaries and NOTIFY targets", test_sup_client },
     { "start, reload and restart (dns_tls_sup.c)", test_sup },
     { "what karidns-tls is given, and what it cannot give back (dns_tls_sup.c)", test_sup_settings },
   };

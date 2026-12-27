@@ -10,22 +10,26 @@ const char *tls_broken_text(tls_broken_t why) {
   static const char *const t[TLS_BAD_N] = {
     [TLS_OK] = "nothing", [TLS_BAD_POSITION] = "a position in a ring that cannot be", [TLS_BAD_FRAME] = "a frame that is none",
     [TLS_BAD_SLOT] = "a frame for a connection that does not exist", [TLS_BAD_STATE] = "a frame that does not fit the state of its connection",
-    [TLS_BAD_QUERY] = "more queries than allowed, or an end of a query that is not open", [TLS_BAD_SILENT] = "a connection got no end, or a transfer channel was not given back, long after its time",
+    [TLS_BAD_QUERY] = "more queries than allowed, or an end of a query that is not open", [TLS_BAD_SILENT] = "a connection got no end, or a transfer channel or a place was not given back, long after its time",
     [TLS_BAD_STUCK] = "the answers are not taken", [TLS_LINK_LOST] = "the server could not take its end of the link", [TLS_BAD_STILL] = "it stands still, without a sign of life",
-    [TLS_BAD_CHANNEL] = "a zone transfer channel used against its rules",
+    [TLS_BAD_CHANNEL] = "a zone transfer channel, or a place for a peer, used against its rules",
   };
   return (unsigned)why < TLS_BAD_N ? t[why] : "an unknown reason";
 }
 
 /* ---- one end of a ring ---- */
 
-static void end_init(tls_ring_t *r, _Atomic uint32_t *theirs, _Atomic uint32_t *ours, uint8_t *data, uint32_t cap) { *r = (tls_ring_t){ .theirs = theirs, .ours = ours, .data = data, .cap = cap, .pos = 0 }; }
+static void end_init(tls_ring_t *r, _Atomic uint32_t *theirs, _Atomic uint32_t *ours, uint8_t *data, uint32_t cap) { *r = (tls_ring_t){ .theirs = theirs, .ours = ours, .data = data, .cap = cap, .max = TLS_FRAME_MAX, .pos = 0 }; }
 void tls_ring_q_writer(tls_ring_t *r, tls_link_mem_t *m) { end_init(r, &m->q_head.v, &m->q_tail.v, m->q, TLS_Q_CAP); }
 void tls_ring_q_reader(tls_ring_t *r, tls_link_mem_t *m) { end_init(r, &m->q_tail.v, &m->q_head.v, m->q, TLS_Q_CAP); }
 void tls_ring_a_writer(tls_ring_t *r, tls_link_mem_t *m) { end_init(r, &m->a_head.v, &m->a_tail.v, m->a, TLS_A_CAP); }
 void tls_ring_a_reader(tls_ring_t *r, tls_link_mem_t *m) { end_init(r, &m->a_tail.v, &m->a_head.v, m->a, TLS_A_CAP); }
 void tls_ring_x_writer(tls_ring_t *r, tls_xmem_t *m, uint32_t cap) { end_init(r, &m->head.v, &m->tail.v, m->data, cap); }
 void tls_ring_x_reader(tls_ring_t *r, tls_xmem_t *m, uint32_t cap) { end_init(r, &m->tail.v, &m->head.v, m->data, cap); }
+void tls_ring_p_writer(tls_ring_t *r, tls_pmem_t *m) { end_init(r, &m->p_head.v, &m->p_tail.v, m->p, TLS_P_CAP); }
+void tls_ring_p_reader(tls_ring_t *r, tls_pmem_t *m) { end_init(r, &m->p_tail.v, &m->p_head.v, m->p, TLS_P_CAP); }
+void tls_ring_r_writer(tls_ring_t *r, tls_pmem_t *m) { end_init(r, &m->r_head.v, &m->r_tail.v, m->r, TLS_R_CAP); }
+void tls_ring_r_reader(tls_ring_t *r, tls_pmem_t *m) { end_init(r, &m->r_tail.v, &m->r_head.v, m->r, TLS_R_CAP); }
 
 /* octets go in and out in at most two pieces */
 static void copy_in(const tls_ring_t *r, uint32_t at, const void *src, uint32_t n) {
@@ -86,7 +90,7 @@ int tls_ring_get(tls_ring_t *r, tls_frame_t *f, uint8_t *buf, tls_broken_t *why)
   uint64_t w[TLS_FRAME_HDR / 8];
   for (uint32_t i = 0; i < TLS_FRAME_HDR / 8; i++) w[i] = atomic_load_explicit(word_at(r, r->pos + 8 * i), memory_order_relaxed);
   memcpy(f, w, sizeof(*f));                /* from here on only *f is looked at */
-  if (f->magic != TLS_FRAME_MAGIC || f->len > TLS_FRAME_MAX || tls_frame_size(f->len) > used) {
+  if (f->magic != TLS_FRAME_MAGIC || f->len > r->max || tls_frame_size(f->len) > used) {
     *why = TLS_BAD_FRAME;
     return -1;
   }

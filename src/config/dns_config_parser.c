@@ -2609,6 +2609,30 @@ tls_verify_t tls_verify_of(const server_config_t *cfg, const char *name) {
   return (w & TLS_W_CA) ? ((w & TLS_W_NAME) ? TLS_V_CA_NAME : TLS_V_CA_ADDR) : (w & TLS_W_NAME) ? TLS_V_SYSTEM_NAME : TLS_V_NONE;
 }
 
+static uint32_t targets_profiles(const server_config_t *cfg, const notify_target_t *t, int n, bool *any) {
+  uint32_t bits = 0;
+  for (int i = 0; i < n; i++) {
+    if (t[i].via.way != PEER_TLS) continue;
+    *any = true;
+    const int p = tls_profile_find(cfg, t[i].via.tls);
+    if (p >= 0) bits |= 1u << p;
+  }
+  return bits;
+}
+
+uint32_t tls_peer_profiles(const server_config_t *cfg, bool *any) {
+  const view_config_t *v;
+  const zone_config_t *z;
+  *any = false;
+  uint32_t bits = targets_profiles(cfg, cfg->also_notify, cfg->also_notify_count, any);
+  for (v = cfg->views; v; v = v->next) bits |= targets_profiles(cfg, v->also_notify, v->also_notify_count, any);
+  CONFIG_FOR_EACH_ZONE(cfg, v, z) {
+    const zone_ext_t *const x = zext(z);
+    bits |= targets_profiles(cfg, x->masters, x->masters_count, any) | targets_profiles(cfg, x->also_notify, x->also_notify_count, any);
+  }
+  return bits;
+}
+
 /* tls <name> { ... };  The keyword has been read. */
 static int parse_tls_statement(token_ctx_t *ctx, server_config_t *cfg) {
   char db[96], loc[300], what[KARIDNS_TLS_NAME_MAX + 16];

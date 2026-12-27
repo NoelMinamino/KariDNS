@@ -8138,10 +8138,16 @@ int main(int argc, char **argv) {
   }
 
   // 0.8 A3: the helper programs (dns_child_sup.h): what they need is checked here, for the same reason
-  static tls_sup_t tls_sup;
+  static tls_sup_t tls_sup, tls_peer_sup;
+  bool tls_peers = false;                  /* a primary or a NOTIFY target has a `tls` */
+  (void)tls_peer_profiles(&g_config_db.config_a, &tls_peers);
   if (g_config_db.config_a.tls_profile_count > 0) {      /* (without a listener it only looks at the ciphers of the statements) */
-    tls_sup_setup(&tls_sup);
+    tls_sup_setup(&tls_sup, &g_tls_srv);
     (void)child_sup_register(&tls_sup.g);
+  }
+  if (tls_peers) {
+    tls_sup_setup(&tls_peer_sup, &g_tls_cli);
+    (void)child_sup_register(&tls_peer_sup.g);
   }
   static ctrl_sup_t ctrl_sup;              /* 0.8 B1: the remote control channel */
   if (g_config_db.config_a.remote.present) {
@@ -8366,10 +8372,10 @@ int main(int argc, char **argv) {
   const int usable_cpus = usable_cpu_count();
   int num_workers = 1;
   plan_threads(usable_cpus, g_config_db.config_a.router_threads, g_config_db.config_a.worker_threads, &g_num_frontend_routers, &num_workers);
-  const int tls_threads = g_config_db.config_a.tls_listen_count > 0 ? 1 : 0;      // 0.8 A3: kd-tls has the place behind the workers in every array of them (dns_park.c, the rings, the RCU slots)
+  const int tls_threads = g_config_db.config_a.tls_listen_count > 0 || tls_peers ? 1 : 0;      // 0.8 A3: kd-tls has the place behind the workers in every array of them (dns_park.c, the rings, the RCU slots)
   if (num_workers + tls_threads > MAX_WORKERS) {
     num_workers = MAX_WORKERS - tls_threads;
-    syslog(LOG_NOTICE, "[Startup] %d workers: with a listener for DNS over TLS there is one fewer than the most there can be", num_workers);
+    syslog(LOG_NOTICE, "[Startup] %d workers: with DNS over TLS there is one fewer than the most there can be", num_workers);
   }
   {
     const bool ro = g_config_db.config_a.router_threads != 0, wo = g_config_db.config_a.worker_threads != 0;
@@ -8383,11 +8389,20 @@ int main(int argc, char **argv) {
     struct rlimit nofile;
     const long long lim = getrlimit(RLIMIT_NOFILE, &nofile) == 0 && nofile.rlim_cur != RLIM_INFINITY ? (long long)nofile.rlim_cur : -1;
     long long own = 2ll * num_workers * g_config_db.config_a.listen_count + (long long)g_num_frontend_routers * num_workers + 64;
-    g_tls_channels = tls_channels_for(lim < 0 ? -1 : lim > own ? lim - own : 0);
-    own += TLS_BACKEND_FDS(g_tls_channels);
-    if (g_tls_channels < TLS_XFER_CHANNELS)
+    if (g_config_db.config_a.tls_listen_count > 0) {
+      g_tls_srv.n = tls_channels_for(lim < 0 ? -1 : lim > own ? lim - own : 0, TLS_XFER_CHANNELS);
+      own += TLS_BACKEND_FDS(g_tls_srv.n);
+    }
+    if (tls_peers) {
+      g_tls_cli.n = tls_channels_for(lim < 0 ? -1 : lim > own ? lim - own : 0, TLS_PEER_PLACES);
+      own += TLS_BACKEND_FDS(g_tls_cli.n);
+      if (g_tls_cli.n < TLS_PEER_PLACES)
+        syslog(LOG_WARNING, "[TLS] (tls.transfers.limited) at most %u connections at a time to primaries and NOTIFY targets over TLS, not %u: the limit on open files (RLIMIT_NOFILE, %lld) leaves no room for "
+               "more; the others wait.  Raise it (limits(1), login.conf openfiles)", (unsigned)g_tls_cli.n, TLS_PEER_PLACES, lim);
+    }
+    if (g_tls_srv.n < TLS_XFER_CHANNELS)
       syslog(LOG_WARNING, "[TLS] (tls.transfers.limited) at most %u zone transfers at a time over TLS, not %u: the limit on open files (RLIMIT_NOFILE, %lld) leaves no room for more; everything else works.  "
-             "Raise it (limits(1), login.conf openfiles) if secondaries transfer over TLS", (unsigned)g_tls_channels, TLS_XFER_CHANNELS, lim);
+             "Raise it (limits(1), login.conf openfiles) if secondaries transfer over TLS", (unsigned)g_tls_srv.n, TLS_XFER_CHANNELS, lim);
     if (lim >= 0 && lim < own + MAX_TCP_CLIENTS)
       syslog(LOG_WARNING, "[Startup] the limit on open files (RLIMIT_NOFILE, %lld) is too low for %d TCP connections beside the server's own descriptors (about %lld): while so many are open, DNS over TLS "
              "can get none (tls.link.lost); raise it (limits(1), login.conf openfiles)", lim, MAX_TCP_CLIENTS, own);
@@ -9157,11 +9172,10 @@ int main(int argc, char **argv) {
       backend_exit(EXIT_FAILURE);
   }
 
-  if (tls_threads && atomic_load(&g_tls_off)) {                                   /* (after a crash, dns_tls_sup.c: the place of kd-tls stays empty) */
+  if (tls_threads && !g_tls_srv.wanted && !g_tls_cli.wanted) {                    /* (after a crash, dns_tls_sup.c: the place of kd-tls stays empty) */
     atomic_fetch_add(&g_bound_workers, 1);
   } else if (tls_threads && pthread_create(&threads[num_workers], NULL, tls_thread_func, &ctxs[num_workers]) != 0) {
-    if (!g_tls_may_miss) backend_exit(EXIT_FAILURE);
-    tls_off("its thread cannot be made");
+    if (!tls_off_all("its thread cannot be made")) backend_exit(EXIT_FAILURE);
     atomic_fetch_add(&g_bound_workers, 1);
   }
 

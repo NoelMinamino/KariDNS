@@ -324,7 +324,7 @@ static int text_fd(const char *s) {
 
 static void send_ctx(rig_t *r, tls_ctx_msg_t m, const char *crt, const char *key, const char *ca) {
   const int n = ca ? 3 : 2, fds[3] = { text_fd(crt), text_fd(key), ca ? text_fd(ca) : -1 };
-  m.has_ca = ca != NULL;
+  m.files = (uint8_t)((n > 0 ? TLS_FILE_CERT : 0) | (n > 1 ? TLS_FILE_KEY : 0) | (n > 2 ? TLS_FILE_CA : 0));
   CHECK(send_msg(r, &m, sizeof(m), fds, n));
   for (int i = 0; i < n; i++) close(fds[i]);
 }
@@ -1331,12 +1331,15 @@ static void test_certificates(void) {
   }
   free(big);
   tls_ctx_msg_t m = ctx_msg(2, 4);
+  m.files = TLS_FILE_CERT | TLS_FILE_KEY;
   const int wo = open("/dev/null", O_WRONLY | O_CLOEXEC);
   const int good[3] = { text_fd(g_a.crt), text_fd(g_a.key), text_fd(g_ca.crt) }, unread[2] = { wo, good[1] };
   CHECK(send_msg(r, &m, sizeof(m), unread, 2) && errors_are(r, ++e));
-  m.has_ca = 1;                              /* (the ca-file was lost: never without it) */
+  m.files |= TLS_FILE_CA;                    /* (the ca-file was lost: never without it) */
   CHECK(send_msg(r, &m, sizeof(m), good, 2) && errors_are(r, ++e));
-  m.has_ca = 0;
+  m.files = TLS_FILE_CERT | TLS_FILE_CA;     /* (a listener without a key) */
+  CHECK(send_msg(r, &m, sizeof(m), good, 2) && errors_are(r, ++e));
+  m.files = TLS_FILE_CERT | TLS_FILE_KEY;
   CHECK(send_msg(r, &m, sizeof(m), good, 3) && errors_are(r, ++e));
   /* messages that are none: dropped.  One of another length may have been a certificate: the set is not complete */
   m.magic = 0;
@@ -2525,7 +2528,7 @@ static void test_main_parts(void) {
   memset(&c, 0, sizeof(c));
   CHECK(tls_parse_args(13, (char **)(uintptr_t)ok, &c) == 0 && c.manager == 77 && c.nlisten == 2 && c.max_clients == 50 && c.channels == 5);
   static const struct { int at; const char *v; int rc; } bad[] = {
-    { 1, "--role", TLS_EXIT_USAGE }, { 2, "x", TLS_EXIT_USAGE }, { 2, "0", TLS_EXIT_LAYOUT }, { 2, "2", TLS_EXIT_LAYOUT }, { 4, "client", TLS_EXIT_USAGE }, { 6, "0", TLS_EXIT_USAGE },
+    { 1, "--role", TLS_EXIT_USAGE }, { 2, "x", TLS_EXIT_USAGE }, { 2, "0", TLS_EXIT_LAYOUT }, { 2, "1", TLS_EXIT_LAYOUT }, { 4, "client", TLS_EXIT_USAGE }, { 6, "0", TLS_EXIT_USAGE },
     { 6, "33", TLS_EXIT_USAGE }, { 8, "-1", TLS_EXIT_USAGE }, { 8, "", TLS_EXIT_USAGE }, { 8, "9x", TLS_EXIT_USAGE }, { 7, "--other", TLS_EXIT_USAGE }, { 10, "0", TLS_EXIT_USAGE }, { 12, "33", TLS_EXIT_USAGE }, { 12, "-1", TLS_EXIT_USAGE }, { 12, "0", 0 },
   };
   for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {

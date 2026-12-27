@@ -1303,6 +1303,8 @@ int config_target_port(const server_config_t *cfg, int port, peer_way_t way);
 /* What is checked about the peer behind a `tls <name>` (BIND 9.20: neither ca-file nor remote-hostname, or `tls ephemeral`: nothing).  TLS_V_UNSET: there is no such statement; the peer is not to be used */
 typedef enum { TLS_V_UNSET = 0, TLS_V_NONE, TLS_V_CA_NAME, TLS_V_CA_ADDR, TLS_V_SYSTEM_NAME } tls_verify_t;
 tls_verify_t tls_verify_of(const server_config_t *cfg, const char *name);
+/* The tls statements (bits: their places in tls_profiles) that primaries and NOTIFY targets name.  *any: there is such a peer, be it one with `tls ephemeral` */
+uint32_t tls_peer_profiles(const server_config_t *cfg, bool *any);
 void config_pin_directory(const char *dir);
 void config_unpin_directory(void);
 int parse_named_conf(const char *config_str, server_config_t *config);

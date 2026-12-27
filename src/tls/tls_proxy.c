@@ -666,10 +666,12 @@ static SSL_CTX *make_ctx(const tls_ctx_msg_t *m, const int *fds, int nfd, uint8_
   SSL_CTX *ctx = NULL;
   err[0] = info[0] = '\0';
   /* a listener that has a ca-file must never come up without it because a descriptor was lost on the way */
-  if (m->listeners != 0 && nfd != (m->has_ca ? 3 : 2)) snprintf(err, 400, "%d files came for it, not %d", nfd, m->has_ca ? 3 : 2);
-  for (int i = 0; i < nfd && !err[0]; i++) {
+  if (nfd != __builtin_popcount(m->files)) snprintf(err, 400, "%d files came for it, not %d", nfd, __builtin_popcount(m->files));
+  else if (m->listeners != 0 && (m->files & (TLS_FILE_CERT | TLS_FILE_KEY)) != (TLS_FILE_CERT | TLS_FILE_KEY)) snprintf(err, 400, "a listener needs a certificate and a key");
+  for (int i = 0, n = 0; i < 3 && !err[0]; i++) {
     const char *bad;
-    txt[i] = read_pem(fds[i], &len[i], &bad);
+    if (!(m->files & 1u << i)) continue;
+    txt[i] = read_pem(fds[n++], &len[i], &bad);
     if (bad) snprintf(err, 400, "%s cannot be read: %s", what[i], bad);
   }
   if (!err[0]) {

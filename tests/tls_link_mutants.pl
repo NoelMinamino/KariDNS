@@ -1,16 +1,17 @@
 #!/usr/bin/perl
 # tls_link_mutants.pl - every rule of the link between the Backend and karidns-tls (0.8 A3) has a test that fails without it.
 #
-# Each mutant leaves one rule out of tls_ring.c, tls_conn.c, dns_tls_conn.c, dns_tls_xfer.c, tls_proxy.c, tls_share.c or karidns_tls.c, in a scratch copy, and the test named with it must fail:
+# Each mutant leaves one rule out of tls_ring.c, tls_conn.c, dns_tls_conn.c, dns_tls_xfer.c, tls_proxy.c, tls_share.c, karidns_tls.c or the files of `peer`, in a scratch copy, and the test named with it must fail:
 #   unit    test_tls_link (the cases, and a short model)
 #   model   test_tls_link model RUNS: found by both sides against each other alone, without a case that was written for it
 #   bell    test_tls_bell bells (one thread, real descriptors)
 #   lint    check_tls_layout.pl (a wake-up without its fence is lost too seldom for a test that always runs)
 #   proxy   test_tls_proxy (tls_proxy.c and karidns_tls.c with real clients; needs libssl)
+#   peer    test_tls_peer (the places of --role client: dns_tls_peer.c, dns_tls_link.c, tls_peer.c)
 # The first one is no mutant: the unchanged sources must pass all of them.
 #
 #   perl tests/tls_link_mutants.pl [-j N] [-k KEEP-DIR] [NAME-REGEXP]        CC, default cc
-# About a hundred builds of four small files; some minutes.  Exit 0 = all found.  Portable: perl 5 only, no modules outside the core.
+# About two hundred builds of a few small files; some minutes.  Exit 0 = all found.  Portable: perl 5 only, no modules outside the core.
 use strict;
 use warnings;
 use Cwd qw(abs_path);
@@ -31,6 +32,7 @@ while (@ARGV) {
 my $root = abs_path(dirname($0) . '/..');
 my $CC = $ENV{CC} || 'cc';
 my ($R, $F, $B, $X, $P, $K) = ('src/tls/tls_ring.c', 'src/tls/tls_conn.c', 'src/server/core/dns_tls_conn.c', 'src/server/core/dns_tls_xfer.c', 'src/tls/tls_proxy.c', 'src/tls/karidns_tls.c');
+my ($E, $L, $T) = ('src/server/core/dns_tls_peer.c', 'src/server/core/dns_tls_link.c', 'src/tls/tls_peer.c');
 
 # [ test, name, file, text (exactly once in the file), its replacement, ... ]; a text "path:text" is one of another file
 my $S = 'src/tls/tls_share.c';
@@ -227,7 +229,7 @@ my @m = (
     ['unit', 'reader: a position need not be a multiple of 8', $R, 'used % 8 != 0 || (used != 0', '(used != 0'],
     ['unit', 'reader: less than a header is enough', $R, ' || (used != 0 && used < TLS_FRAME_HDR)) {', ') {'],
     ['unit', 'reader: the magic is not checked', $R, 'f->magic != TLS_FRAME_MAGIC || ', ''],
-    ['unit', 'reader: the length has no limit', $R, 'f->len > TLS_FRAME_MAX || ', ''],
+    ['unit', 'reader: the length has no limit', $R, 'f->len > r->max || ', ''],
     ['unit', 'reader: a frame can be longer than what is there', $R, ' || tls_frame_size(f->len) > used) {', ') {'],
     ['unit', 'writer: any position of the reader', $R, 'if (used > r->pos - r->seen || used % 8 != 0) return -1;', 'if (used % 8 != 0) return -1;'],
     ['unit', 'writer: the reader can go back', $R, 'if (used > r->pos - r->seen || ', 'if (used > r->cap || '],
@@ -406,7 +408,7 @@ my @m = (
     ['proxy', 'ca-file: what is in force is not noted', $P, '    memcpy(p->ca[l], ca, CA_DIGEST);', '    ;'],
     ['proxy', 'ca-file: tickets', $P, 'src/tls/tls_ctx.c:  SSL_CTX_set_options(ctx, SSL_OP_NO_TICKET);', '', 'src/tls/tls_ctx.c:  return SSL_CTX_set_num_tickets(ctx, 0) == 1 ? NULL : "session tickets cannot be switched off";', '  return NULL;'],
     ['proxy', 'the ticket keys stay for ever', $P, '    if (now - p->ticket_ms >= p->c.ticket_key_ms) new_ticket_keys(p, now);', ''],
-    ['proxy', 'a file that was lost on the way does not matter', $P, 'if (m->listeners != 0 && nfd != (m->has_ca ? 3 : 2)) snprintf', 'if (0) snprintf'],
+    ['proxy', 'a file that was lost on the way does not matter', $P, 'if (nfd != __builtin_popcount(m->files)) snprintf', 'if (0) snprintf'],
     ['proxy', 'a certificate goes to every listener', $P, "    if (!(m->listeners & (1u << l))) continue;\n", ''],
     ['proxy', 'a certificate has no number', $P, "    p->ctx_set[l] = m->seq;\n", ''],
     ['proxy', 'a refused certificate is not counted for its set', $P, "    count(&p->c.shm->reload_errors);\n    p->set_refused++;\n", "    count(&p->c.shm->reload_errors);\n"],
@@ -420,11 +422,96 @@ my @m = (
     ['proxy', 'any layout will do', $K, 'if (tls_arg_num(argv[2], 0, INT_MAX) != (int)TLS_LAYOUT) return TLS_EXIT_LAYOUT;', ''],
     ['proxy', 'an argument without its value', $K, 'if (argc % 2 == 0 || manager < 1', 'if (manager < 1'],
     ['proxy', 'the check before the start finds nothing', $P, "      rc = TLS_EXIT_CERT;\n", ''],
-    ['proxy', 'the check does not need the files of a listener', $P, 'if (m->listeners != 0 && nfd', 'if (0 && nfd'],
+    ['proxy', 'a listener without a key', $P, 'else if (m->listeners != 0 && (m->files', 'else if (0 && (m->files'],
     ['proxy', 'an argument that nobody knows', $K, '    else return TLS_EXIT_USAGE;', ''],
+    # ---- the places for connections to primaries and NOTIFY targets (dns_tls_peer.c, dns_tls_link.c, tls_peer.c); the orders of their steps are in the model of test_tls_peer
+    ['peer', 'place: the number of the link goes back', $E, 'if ((int32_t)(EPOCH(s) - l->epoch) > 0) {', 'if (0) {'],
+    ['peer', 'place: one that somebody has', $E, 'if (WHAT(s) == P_TAKEN || unreturned(s, l, i)) continue;', 'if (unreturned(s, l, i)) continue;'],
+    ['peer', 'place: one that has not come back', $E, 'if (WHAT(s) == P_TAKEN || unreturned(s, l, i)) continue;', 'if (WHAT(s) == P_TAKEN) continue;'],
+    ['peer', 'place: a NOTIFY for anybody takes the last ones', $E, 'known ? n : n - nn / 4', 'n'],
+    ['peer', 'place: a transfer takes those of the NOTIFYs', $E, 'to = !notify ? n - nn :', 'to = !notify ? n :'],
+    ['peer', 'place: a NOTIFY takes those of the transfers', $E, 'from = notify ? n - nn : 0', 'from = 0'],
+    ['peer', 'place: the bye of the use before', $E, '&m->moved.v, &m->bye.v, ', '&m->moved.v, '],
+    ['peer', 'place: the end of the use before', $E, '  atomic_store_explicit(&m->end.v, 0, memory_order_relaxed);', ''],
+    ['peer', 'place: the positions of the use before', $E, '&m->p_tail.v, ', ''],
+    ['peer', 'place: free before karidns-tls has given it back', $E, 'STATE(dialed ? P_LEFT : P_FREE, use, l->epoch)', 'STATE(P_FREE, use, l->epoch)'],
+    ['peer', 'place: owed, although karidns-tls has never heard of it', $E, 'STATE(dialed ? P_LEFT : P_FREE, use, l->epoch)', 'STATE(P_LEFT, use, l->epoch)'],
+    ['peer', 'place: the thread leaves without a word', $E, '    atomic_store_explicit(&m->bye.v, use, memory_order_release);', ''],
+    ['peer', 'place: ... without a bell', $E, '    tls_bell(&l->peer->t_wait.v, TLS_WANT_DATA, &m->rings, l->fd[TLS_LINK_PEER_BELL]);', ''],
+    ['peer', 'place: the link keeps its user', $E, "    tls_bell(&l->peer->t_wait.v, TLS_WANT_DATA, &m->rings, l->fd[TLS_LINK_PEER_BELL]);\n  }\n  tls_link_put(l);", "    tls_bell(&l->peer->t_wait.v, TLS_WANT_DATA, &m->rings, l->fd[TLS_LINK_PEER_BELL]);\n  }"],
+    ['peer', 'place: ... when none was free', $E, "    return p;\n  }\n  tls_link_put(l);", "    return p;\n  }"],
+    ['peer', 'owed: for ever', $E, 'tick - p->owed_at >= TLS_PEER_OWED_TICKS', 'false'],
+    ['peer', 'owed: the time of another use', $E, 'else if (p->owed != s) {', 'else if (!p->owed) {'],
+    ['peer', 'owed: also when it has come back', $E, "    if (!unreturned(s, l, i)) {", '    if (WHAT(s) != P_LEFT) {'],
+    ['peer', 'what a thread has seen does not reach kd-tls', $E, '  if (bad != TLS_OK) return (tls_broken_t)bad;', ''],
+    ['peer', 'frame: of another place', $E, 'f.slot != p->i || ', ''],
+    ['peer', 'frame: of another use', $E, 'f.gen != p->use || ', ''],
+    ['peer', 'frame: any type for DATA', $E, 'f.type != TLS_F_DATA || f.len < 12', 'f.len < 12'],
+    ['peer', 'frame: less than a header', $E, 'f.type != TLS_F_DATA || f.len < 12', 'f.type != TLS_F_DATA'],
+    ['peer', 'frame: anything is an UP', $E, 'f.type != TLS_F_UP || f.len', 'f.len'],
+    ['peer', 'frame: an UP of any length', $E, 'f.type != TLS_F_UP || f.len != sizeof(tls_up_msg_t)', 'f.type != TLS_F_UP'],
+    ['peer', 'frame: an UP longer than its memory', $E, 'p->in.max = p->up ? TLS_FRAME_MAX : sizeof(tls_up_msg_t);', ''],
+    ['peer', 'end: of another use', $E, '(uint32_t)(e >> 40) != p->use || ', ''],
+    ['peer', 'end: without a reason', $E, 'why == TLS_E_RUNS || ', ''],
+    ['peer', 'end: with a reason that is none', $E, ' || why >= TLS_E_N', ''],
+    ['peer', 'end: before the last message', $E, '  if ((uint32_t)e != p->in.pos) return 1;', ''],
+    ['peer', 'end: behind octets that never came', $E, '    if (r == 0 && e > 0) return breach(p, TLS_BAD_POSITION);', '    if (r == 0 && e > 0) return 0;'],
+    ['peer', 'end: without its number', $E, '  p->note = atomic_load_explicit(&p->m->note.v, memory_order_relaxed);', ''],
+    ['peer', 'link: its end is not seen', $E, '    if (e == 0 && !gone) return 0;', '    if (e == 0) return 0;'],
+    ['peer', 'link: nobody is woken at its end', $E, '    (void)kevent(g_peer[i].kq, &ev, 1, NULL, 0, NULL);', ''],
+    ['peer', 'link: a new user after its end', $L, '    if (!atomic_load_explicit(&l->gone, memory_order_acquire)) return true;', '    return true;'],
+    ['peer', 'link: ... and before its beginning', $L, '  while (n > 0) {', '  while (true) {'],
+    ['peer', 'link: the end of the one before', $L, '    atomic_store_explicit(&l->gone, false, memory_order_relaxed);', ''],
+    ['peer', 'link: the breach of the one before', $L, '    atomic_store_explicit(&l->bad, TLS_OK, memory_order_relaxed);', ''],
+    ['peer', 'link: a place that is in use', $L, '    if (atomic_load_explicit(&l->used, memory_order_acquire)) continue;', ''],
+    ['peer', 'limit: only whole messages count', $E, '    if (m != moved) last = now;  ', '    '],
+    ['peer', 'limit: none for a peer that is silent', $E, '    if (idle_ms && now - last >= idle_ms) return over(p, TLS_E_IDLE);', ''],
+    ['peer', 'limit: no end', $E, '    if (until && now >= until) return over(p, TLS_E_UNTIL);', ''],
+    ['peer', 'limit: the handshake has another name', $E, '    if (p->why == TLS_E_UNTIL) p->why = TLS_E_TIME;', ''],
+    ['peer', 'limit: a kqueue that has failed is tried for ever', $E, ' < 0) return over(p, TLS_E_OWN);', ' < -9) return over(p, TLS_E_OWN);'],
+    ['peer', 'checked: TLS 1.2', $E, 'u->version != 0x0304 || ', ''],
+    ['peer', 'checked: no ALPN', $E, '!u->dot || ', ''],
+    ['peer', 'checked: nothing was wanted by mistake', $E, 'w->check == TLS_CHECK_UNSET || ', ''],
+    ['peer', 'checked: in another way', $E, ' || u->check != w->check) return false;', ') return false;'],
+    ['peer', 'checked: another address', $E, 'u->v6 == w->v6 && memcmp(u->addr, w->addr, w->v6 ? 16 : 4) == 0', 'u->v6 == w->v6'],
+    ['peer', 'checked: an address of the other family', $E, 'return u->v6 == w->v6 && ', 'return '],
+    ['peer', 'checked: another name', $E, ' && strncmp(u->host, w->host, sizeof(u->host)) == 0);', ');'],
+    ['peer', 'checked: an empty name', $E, '(w->host[0] && strncmp', '(strncmp'],
+    ['peer', 'checked: and used all the same', $E, 'return as_wanted(&p->want, up) || over(p, TLS_E_CHECKED);', '(void)as_wanted; return true;'],
+    ['peer', 'request: before the UP', $E, 'p->why != TLS_E_RUNS || !p->up || ', 'p->why != TLS_E_RUNS || '],
+    ['peer', 'request: after a failed check', $E, 'if (p->why != TLS_E_RUNS || !p->up || ', 'if (!p->up || '],
+    ['peer', 'request: too short', $E, 'len < 12 || len > TLS_R_MAX', 'len > TLS_R_MAX'],
+    ['peer', 'request: too long', $E, 'len < 12 || len > TLS_R_MAX', 'len < 12'],
+    ['peer', 'karidns-tls is not rung for room', $E, '  ring(p, TLS_WANT_ROOM);', ''],
+    ['peer', 'karidns-tls: any message opens a place', $T, 'm->magic != TLS_DIAL_MAGIC || ', ''],
+    ['peer', 'karidns-tls: a place that there is not', $T, 'm->place >= f->n || ', ''],
+    ['peer', 'karidns-tls: use 0', $T, 'm->use == 0 || ', ''],
+    ['peer', 'karidns-tls: a use that does not fit', $T, 'm->use == 0 || m->use > TLS_X_USE_MAX', 'm->use == 0'],
+    ['peer', 'karidns-tls: a place that is in use', $T, 'if (p->use != 0 || ', 'if ('],
+    ['peer', 'karidns-tls: the word of the place says another use', $T, ' || atomic_load_explicit(&p->m->use.v, memory_order_acquire) != m->use', ''],
+    ['peer', 'karidns-tls: a request of any type', $T, 'h.type != TLS_F_DATA || ', ''],
+    ['peer', 'karidns-tls: a request for another place', $T, 'h.slot != i || ', ''],
+    ['peer', 'karidns-tls: a request of another use', $T, 'h.gen != p->use || ', ''],
+    ['peer', 'karidns-tls: a request without a header', $T, ' || h.len < 12', ''],
+    ['peer', 'karidns-tls: a request that is too long', $T, '  p->in.max = TLS_R_MAX;', ''],
+    ['peer', 'karidns-tls: a request before the UP', $T, '!p->up || p->asked', 'p->asked'],
+    ['peer', 'karidns-tls: two requests', $T, '!p->up || p->asked', '!p->up'],
+    ['peer', 'karidns-tls: a second end', $T, '  if (p->ended) return;', ''],
+    ['peer', 'karidns-tls: a bye of another use', $T, 'return bye == f->p[i].use ? 1 : broken(f, TLS_BAD_CHANNEL);', 'return 1;'],
+    ['peer', 'karidns-tls: a place is not given back', $T, '  atomic_store_explicit(&p->m->rel.v, p->use, memory_order_release);', ''],
+    ['peer', 'karidns-tls: room is not waited for', $T, 'p->need = r == 0 ? tls_frame_size(len) : 0;', 'p->need = 0;'],
+    ['peer', 'karidns-tls: ... for ever', $T, 'p->need = r == 0 ? tls_frame_size(len) : 0;', 'if (r == 0) p->need = tls_frame_size(len);'],
+    ['peer', 'karidns-tls: ... after the end', $T, "  p->ended = true;\n  p->need = 0;", '  p->ended = true;'],
+    ['peer', 'karidns-tls: ... a head that cannot be is not seen', $T, 'if (room < 0 || room >= ', 'if (room >= '],
+    ['peer', 'karidns-tls: a thread that left is not seen', $T, 'atomic_load_explicit(&p->m->bye.v, memory_order_relaxed) != 0 || tls_ring_any', 'tls_ring_any'],
+    ['peer', 'karidns-tls: a request is not seen', $T, ' || tls_ring_any(&p->in)) return true;', ') return true;'],
+    ['peer', 'karidns-tls: nobody is rung for a message', $T, '  if (r > 0) f->rings |= 1ull << i;', ''],
+    ['peer', 'karidns-tls: nobody is rung for the end', $T, "memory_order_release);\n  f->rings |= 1ull << i;", 'memory_order_release);'],
+    ['peer', 'karidns-tls: a place that was given back is rung', $T, '  f->rings &= ~(1ull << i); ', '  '],
 );
 
-my @src = ('src/server/core/dns_tls_sup.c', 'tests/check_tls_layout.pl', 'tests/test_tls_link.c', 'tests/tls_link_model.h', 'tests/tls_xfer_cases.h', 'tests/test_tls_bell.c', 'tests/test_tls_proxy.c', 'tests/test_fork.h', 'tests/tls_test_certs.h', glob_rel('src/tls/*.[ch]'), 'src/server/core/dns_tls_conn.c', 'src/server/core/dns_tls_conn.h', 'src/server/core/dns_tls_xfer.c', 'src/server/core/dns_tls_xfer.h', glob_rel('src/lib/*.[ch]'));
+my @src = ('src/server/core/dns_tls_sup.c', 'tests/check_tls_layout.pl', 'tests/test_tls_link.c', 'tests/tls_link_model.h', 'tests/tls_xfer_cases.h', 'tests/test_tls_bell.c', 'tests/test_tls_proxy.c', 'tests/test_fork.h', 'tests/tls_test_certs.h', glob_rel('src/tls/*.[ch]'), 'src/server/core/dns_tls_conn.c', 'src/server/core/dns_tls_conn.h', 'src/server/core/dns_tls_xfer.c', 'src/server/core/dns_tls_xfer.h', glob_rel('src/lib/*.[ch]'),
+           'tests/test_tls_peer.c', 'tests/tls_place_model.h', map({ ("src/server/core/$_.c", "src/server/core/$_.h") } qw(dns_tls_peer dns_tls_link)), glob_rel('src/config/*.h'));
 sub glob_rel { my ($p) = @_; return map { s{^\Q$root\E/}{}r } glob("$root/$p"); }
 
 my $dir = $keep;
@@ -473,12 +560,13 @@ sub run_one {
         $t =~ s/\Q$from\E/$to/;
         spew("$d/$f", $t);
     }
-    my $prog = $test eq 'bell' ? 'test_tls_bell' : $test eq 'proxy' ? 'test_tls_proxy' : 'test_tls_link';
+    my $prog = $test eq 'bell' ? 'test_tls_bell' : $test eq 'proxy' ? 'test_tls_proxy' : $test eq 'peer' ? 'test_tls_peer' : 'test_tls_link';
     my $more = $test eq 'proxy' ? 'src/tls/karidns_tls.c src/tls/tls_proxy.c src/tls/tls_ctx.c src/tls/tls_msg.c src/tls/tls_share.c -lssl -lcrypto' : '';
-    my $cmd = "cd '$d' && $CC -std=c11 -O1 -g -w -D_GNU_SOURCE -DKARIDNS_UNIT_TEST=1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -Isrc/lib -Isrc/tls -Isrc/server/core "
-        . "tests/$prog.c src/tls/tls_ring.c src/tls/tls_conn.c src/server/core/dns_tls_conn.c src/server/core/dns_tls_xfer.c src/lib/dns_log_front.c $more -o t -lpthread > build.log 2>&1";
+    my $files = $test eq 'peer' ? 'src/tls/tls_ring.c src/tls/tls_msg.c src/tls/tls_peer.c src/server/core/dns_tls_link.c src/server/core/dns_tls_peer.c' : 'src/tls/tls_ring.c src/tls/tls_conn.c src/server/core/dns_tls_conn.c src/server/core/dns_tls_xfer.c';
+    my $cmd = "cd '$d' && $CC -std=c11 -O1 -g -w -D_GNU_SOURCE -DKARIDNS_UNIT_TEST=1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -Isrc/lib -Isrc/tls -Isrc/server/core -Isrc/config "
+        . "tests/$prog.c $files src/lib/dns_log_front.c $more -o t -lpthread > build.log 2>&1";
     if ($test ne 'lint' && system($cmd) != 0) { print "BAD MUTANT  $name: does not build\n" . slurp("$d/build.log"); return 2; }
-    my $args = $test eq 'bell' ? 'bells' : $test eq 'model' ? 'model 6000 1' : $test eq 'proxy' ? '' : '100';
+    my $args = $test eq 'bell' ? 'bells' : $test eq 'model' ? 'model 6000 1' : $test eq 'proxy' || $test eq 'peer' ? '' : '100';
     # a mutant may hang: that is found, too.  The test has a process group of its own, and all of it is ended with the test: what it has started must not go on alone
     my $pid = fork() // die "fork: $!\n";
     if (!$pid) {
@@ -512,7 +600,7 @@ sub run_one {
 }
 
 $| = 1;
-my @todo = ((map { [$_, '', $R] } qw(unit model bell lint proxy)), grep { !defined $only || $_->[1] =~ /$only/ } @m);
+my @todo = ((map { [$_, '', $R] } qw(unit model bell lint proxy peer)), grep { !defined $only || $_->[1] =~ /$only/ } @m);
 my (%run, @bad);
 my $n = 0;
 $SIG{INT} = $SIG{HUP} = $SIG{TERM} = sub { local $SIG{TERM} = 'IGNORE'; kill 'TERM', keys %run; 1 while waitpid(-1, 0) > 0; exit 130 };
@@ -528,6 +616,6 @@ while (@todo || %run) {
     my $m = delete $run{$pid} or next;
     push @bad, $m->[1] || 'unchanged' if $? != 0;
 }
-printf "tls_link_mutants: %d mutants, %d not found or no good\n", $n - 5, scalar @bad;
+printf "tls_link_mutants: %d mutants, %d not found or no good\n", $n - 6, scalar @bad;
 print "  $_\n" for @bad;
 exit(@bad ? 1 : 0);

@@ -236,8 +236,8 @@ expect_io_fail "a second call in a function that has one" src/server/core/dns_co
 expect_io_fail "a socket() in another function" $L 's/(uint32_t tls_reload_request\(void\) \{)/$1\n  (void)socket(AF_INET, SOCK_DGRAM, 0);/' 'tls_reload_request() uses socket 1 time(s), the list has 0.*explicit approval'
 expect_io_fail "an open() in the query path" src/server/query/dns_edns_resp.c 's/(void edns_resp_transport\(bool tls, bool pad\) \{)/$1 if (pad) (void)open("x", 0);/' 'edns_resp_transport() uses open 1 time(s)'
 expect_io_fail "a sendto() behind a pointer" src/server/query/dns_edns_resp.c 's/(void edns_resp_transport\(bool tls, bool pad\) \{)/static void *const g_out = (void *)sendto;\n$1/' 'uses sendto& 1 time(s)'
-expect_io_fail "a mapping of a descriptor" $L 's/(uint32_t tls_reload_request\(void\) \{)/$1\n  (void)mmap(0, 4096, PROT_READ, MAP_SHARED, g_tls_req_fd, 0);/' 'tls_reload_request() uses mmap 1 time(s), the list has 0'
-expect_io_fail "a function of the manager in a file of the Backend" $L 's/(uint32_t tls_reload_request\(void\) \{)/$1\n  (void)child_send_fds(g_tls_req_fd, "x", 1, 0, 0);/' 'names child_send_fds() of src/server/core/dns_child_sup.h: the Backend runs this file'
+expect_io_fail "a mapping of a descriptor" $L 's/(uint32_t tls_reload_request\(void\) \{)/$1\n  (void)mmap(0, 4096, PROT_READ, MAP_SHARED, g_tls_srv.req_fd, 0);/' 'tls_reload_request() uses mmap 1 time(s), the list has 0'
+expect_io_fail "a function of the manager in a file of the Backend" $L 's/(uint32_t tls_reload_request\(void\) \{)/$1\n  (void)child_send_fds(g_tls_srv.req_fd, "x", 1, 0, 0);/' 'names child_send_fds() of src/server/core/dns_child_sup.h: the Backend runs this file'
 expect_io_fail "a call in an inline function of a header" src/server/core/dns_tls_link.h 's/(uint32_t tls_reload_request\(void\);)/$1\nstatic inline int one_more(void) { return socket(AF_INET, SOCK_DGRAM, 0); }/' 'dns_tls_link.h:.*one_more() uses socket 1 time(s), the list has 0'
 expect_io_fail "a socket() in a header that the Backend's sources include" src/server/core/dns_msg_serve.h 's/(  if \(msg_len < DNS_HEADER_SIZE\) \{)/  (void)socket(AF_INET, SOCK_DGRAM, 0);\n$1/' 'msg_serve() uses socket 1 time(s), the list has 0.*explicit approval'
 expect_io_fail "an entry that matches nothing any more" src/server/core/dns_plugin_sup.c 's/socketpair\(AF_UNIX/other_pair(AF_UNIX/' 'matches no call any more'
@@ -269,12 +269,12 @@ expect_layout() {  # expect_layout RC "what" FILE PERL-SUBSTITUTION PATTERN
     cp "$3" "$T/lists/$3"
     if [ $RC -eq "$1" ] && printf '%s\n' "$OUT" | grep -q -- "$5"; then ok "$2"; else bad "$2: rc=$RC: $OUT"; fi
 }
-expect_layout 1 "a field more in a frame is caught" src/tls/tls_ring.h 's/(uint32_t qid, aux);/$1, more;/' 'Layout 1 is in no release yet'
+expect_layout 1 "a field more in a frame is caught" src/tls/tls_ring.h 's/(uint32_t qid, aux);/$1, more;/' 'Layout 2 is in no release yet'
 expect_layout 1 "another order of the descriptors is caught" src/server/core/dns_tls_sup.c 's/(child_fd\(st, s->ctl_theirs, &in\);\s+)(child_fd\(st, s->shm_fd, &map\);\s+)/$2$1/' 'exchange has changed'
 expect_layout 1 "a counter in the middle of the page is caught" src/tls/tls_msg.h 's/(  _Atomic uint64_t late_wakes;)/  _Atomic uint64_t one_more;\n$1/' 'exchange has changed'
-expect_layout 1 "a number without a sum is caught" src/tls/tls_msg.h 's/(define TLS_LAYOUT )1u/${1}2u/' 'TLS_LAYOUT is 2, which has no line'
+expect_layout 1 "a number without a sum is caught" src/tls/tls_msg.h 's/(define TLS_LAYOUT )2u/${1}3u/' 'TLS_LAYOUT is 3, which has no line'
 expect_layout 1 "a lost mark is caught" src/tls/tls_ring.h 's/\/\* layout: end \*\///' 'not 1'
-expect_layout 0 "another comment and other blanks are no change" src/tls/tls_ring.h 's/(uint32_t len, slot;)/uint32_t  len,slot; \/* a new comment *\//' 'OK (layout 1)'
+expect_layout 0 "another comment and other blanks are no change" src/tls/tls_ring.h 's/(uint32_t len, slot;)/uint32_t  len,slot; \/* a new comment *\//' 'OK (layout 2)'
 expect_layout 1 "a second place that ends queries is caught" src/server/core/dns_tls_link.c 's/(uint32_t tls_reload_request\(void\) \{)/$1\n  tls_ring_put(0, 0, 0, 0);/' 'dns_tls_link.c: names tls_ring_put() 1 time(s), not 0'
 expect_layout 1 "a bell without its fence is caught" src/tls/tls_ring.c 's/(void tls_bell\([^{]*\{\s*)atomic_thread_fence\(memory_order_seq_cst\);/$1/' 'the first statement of tls_bell()'
 expect_layout 1 "a weaker fence of the bell is caught" src/tls/tls_ring.c 's/(void tls_bell\([^{]*\{\s*atomic_thread_fence\(memory_order_)seq_cst/$1acq_rel/' 'the first statement of tls_bell()'
