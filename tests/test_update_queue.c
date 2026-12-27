@@ -58,6 +58,8 @@ static _Thread_local int t_port;
 void update_who(update_who_t who) { t_elsewhere = who == UPDATE_REFUSED; }
 bool update_passed(void) { const bool p = t_passed; t_passed = false; return p; }
 void tsig_received_at(time_t when) { t_at = when; }
+static bool give_way(long_work_t *w) { return w != NULL; }
+void queries_watch(long_work_t *w) { w->give_way = give_way; }
 void query_set_client_addr(const void *sa) { t_port = ntohs(((const struct sockaddr_in *)sa)->sin_port); }
 void query_set_local_addr(const void *sa) { (void)sa; }
 int query_client_port(void) { return t_port; }
@@ -125,7 +127,7 @@ int process_dns_update_again(const uint8_t *req, size_t req_len, uint8_t *res, s
                           bool is_tcp, const rate_limit_config_t **out_rrl_cfg, zone_db_snapshot_t *snap, zone_db_entry_t **entry) {
   *entry = NULL;
   (void)comp_ctx, (void)snap;
-  CHECK(qtype == 6 && qname[0] && strcmp(client_ip, "192.0.2.1") == 0 && t_long_work && t_long_work->cpu_us == 0);
+  CHECK(qtype == 6 && qname[0] && strcmp(client_ip, "192.0.2.1") == 0 && t_long_work && t_long_work->cpu_us == 0 && t_long_work->give_way == give_way);
   CHECK(is_tcp ? max_res_len == 65535 && res_cap == 0 && !out_rrl_cfg : max_res_len == 512 && res_cap == 65535 && out_rrl_cfg != NULL);
   CHECK(t_transport == g_tls);
   if (out_rrl_cfg) *out_rrl_cfg = &g_rrl;

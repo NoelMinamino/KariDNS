@@ -2303,6 +2303,38 @@ STATIC_TEST void tcp_rest_register(int w, int kq) {
   (void)kevent(kq, ev, 2, NULL, 0, NULL);
 }
 
+/* ---- 0.8: does a query need the CPU that a long work has?  (long_work_t.give_way, dns_long_work.h) ----
+ * Yes, when there is an event in the kqueue of a worker that it has not taken: on one CPU no worker runs while this is asked, so all that has come since lies there, over UDP and TCP.  And for
+ * QUERIES_HOLD_MS after the last query of any kind: a worker that has been stopped in the middle of its work has nothing in its kqueue, and the router has to send what it answers.
+ * Always, where the queries are read by another process, whose queues are not seen here: udp-receive frontend, and while a client of DNS over TLS is there.
+ * A yes too many costs the work 1 ms, as every pause did before; with a no too many a query waits until the next look, after 2 ms of work.  The workers do nothing for it. */
+#define QUERIES_HOLD_MS 100
+
+static uint64_t queries_counted(void) {
+  const worker_ctx_t *const ctx = atomic_load_explicit(&g_worker_ctxs, memory_order_acquire);
+  const int n = atomic_load_explicit(&g_worker_count, memory_order_acquire);
+  uint64_t sum = 0;
+  for (int i = 0; ctx && i < n; i++) sum += atomic_load_explicit(&ctx[i].query_count, memory_order_relaxed);      /* (kd-tls is one of them) */
+  return sum;
+}
+
+STATIC_TEST bool queries_need_cpu(long_work_t *w) {
+  if (g_be_udp_count == 0 || (g_tls_shm && atomic_load_explicit(&g_tls_shm->active, memory_order_relaxed) > 0)) return true;
+  if (w->looks++ == 0) return true;          /* (the worker that brought the work ends its turn and counts that query) */
+  const int64_t now = dns_mono_ms();
+  const uint64_t count = queries_counted();
+  if (count != w->seen && w->looks > 2) w->until_ms = now + QUERIES_HOLD_MS;
+  w->seen = count;
+  if (now < w->until_ms) return true;
+  struct pollfd p[KARIDNS_WORKER_THREADS_MAX];
+  nfds_t n = 0;
+  for (int i = 0; i < g_num_workers && i < KARIDNS_WORKER_THREADS_MAX; i++)
+    if (atomic_load_explicit(&g_tcp_rest[i].top, memory_order_acquire) != 0) p[n++] = (struct pollfd){ .fd = atomic_load_explicit(&g_tcp_rest[i].kq, memory_order_relaxed), .events = POLLIN };
+  return n > 0 && poll(p, n, 0) != 0;        /* (an error: yes) */
+}
+
+void queries_watch(long_work_t *w) { w->give_way = queries_need_cpu; }
+
 /* The connection of c goes to worker w, which watches it as c->state says.  false: that worker takes none any more */
 static bool tcp_rest_put(int w, tcp_stream_ctx_t *c) {
   const uint32_t i = (uint32_t)(c - g_tcp_pool);

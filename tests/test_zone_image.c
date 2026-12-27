@@ -3451,6 +3451,35 @@ static void run_long_work(void) {
     free(txt);
 }
 
+/* 0.8: ... and only when give_way() says that somebody needs the CPU.  It is asked for each 2 ms of work, whatever it says */
+static unsigned g_asked;
+static bool give_way_never(long_work_t *w) { return g_asked += (w != NULL), false; }
+static bool give_way_always(long_work_t *w) { return g_asked += (w != NULL), true; }
+static void run_long_work_give_way(void) {
+    for (int k = 0; k < 2; k++) {
+        long_work_t w = { .give_way = k ? give_way_always : give_way_never };
+        g_asked = 0;
+        long_work_look(&w);
+        CHECK(w.cpu_us != 0 && g_asked == 0);
+        struct timespec a, b;
+        int64_t looks = 0;
+        for (unsigned i = 1; i <= 3; i++) {
+            const int64_t before = w.cpu_us;
+            const double t0 = m6_cpu();
+            while (m6_cpu() - t0 < 1.5e-6 * LONG_WORK_US) { }
+            clock_gettime(CLOCK_MONOTONIC, &a);
+            const double c0 = m6_cpu();
+            long_work_look(&w);
+            const double c1 = m6_cpu();
+            clock_gettime(CLOCK_MONOTONIC, &b);
+            const int64_t us = (b.tv_sec - a.tv_sec) * 1000000 + (b.tv_nsec - a.tv_nsec) / 1000;
+            CHECK(g_asked == i && w.cpu_us >= before + LONG_WORK_US && (k == 0 || us >= LONG_WORK_SLEEP_US));
+            looks += us - (int64_t)((c1 - c0) * 1e6) < LONG_WORK_SLEEP_US;
+        }
+        CHECK(k == 1 || looks > 0);          /* (no sleep; the time of the clock alone does not say so on a busy host, one of three does) */
+    }
+}
+
 /* (the last one: there is no way back) when the server stops the thread does not pause any more */
 static void run_long_work_hurry(void) {
     long slept;
@@ -3713,6 +3742,7 @@ int main(void) {
     run_known_order();
     printf("[TEST] 0.8: pauses while a zone is built\n");
     run_long_work_waited();
+    run_long_work_give_way();
     run_long_work();
     run_m3_step1();
     printf("[TEST] review of M3: NSEC3 iterations, ALIAS / singleton rules, hash load, owner text, reassembly\n");

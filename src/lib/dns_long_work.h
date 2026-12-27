@@ -15,7 +15,10 @@
  * version of it (without a limit, as before), a reload of the configuration (reload_previous_readers_wait_ms(), dns_control.c), what is freed after a grace period (later, that is all).  When the
  * server stops nobody asks any more, and the stop waits for the readers: no pauses from then on (long_work_hurry()).
  *
+ * It leaves the CPU to somebody: before it sleeps it asks give_way(), and goes on when no worker has anything to do (queries_watch(), dns_server_core.c).
+ *
  * Only a thread that has set t_long_work does so; for every other one a step is one load.  A step does not sleep before LONG_WORK_STEPS of them, and the clock is read then only. */
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -23,9 +26,13 @@
 #define LONG_WORK_US 2000
 #define LONG_WORK_SLEEP_US 1000
 
-typedef struct {
+typedef struct long_work {
   unsigned steps;
-  int64_t cpu_us;                          /* the CPU time of the thread at the last sleep; 0: not begun */
+  int64_t cpu_us;                          /* the CPU time of the thread at the last sleep (or when none was needed); 0: not begun */
+  bool (*give_way)(struct long_work *w);   /* does anybody need the CPU?  NULL: always yes */
+  unsigned looks;                          /* of give_way(): how often it was asked, */
+  uint64_t seen;                           /* what it saw the last time, */
+  int64_t until_ms;                        /* and how long its answer is yes in any case */
 } long_work_t;
 
 extern _Thread_local long_work_t *t_long_work;       /* (dns_zone_parser.c) */

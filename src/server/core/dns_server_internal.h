@@ -2016,6 +2016,9 @@ void inc_tcp_clients(void);
 void submit_response_log(log_action_t action, const char *client_ip, int client_port, const char *qname,
                         uint16_t qclass, uint16_t qtype, uint8_t rcode,
                         bool has_edns, bool dnssec_ok);
+/* the pauses of a long work (dns_long_work.h) are for the queries: none while no query needs the CPU */
+struct long_work;
+void queries_watch(struct long_work *w);
 size_t udp_late_frame(uint8_t *full, const udp_ipc_t *ipc, int res_len, const char *client_ip, int client_port, const char *qname, uint16_t qtype, uint16_t qclass, bool has_edns, bool dnssec_ok,
                       const rate_limit_config_t *rrl_cfg, zone_db_entry_t *zone);
 void submit_unanswered_log(int res_len, const char *client_ip, int client_port, const char *qname, uint16_t qclass, uint16_t qtype, bool has_edns, bool dnssec_ok);

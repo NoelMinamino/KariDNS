@@ -36,6 +36,7 @@
 
 #include "dns_server_internal.h"
 #include "dns_update_queue.h"
+#include "dns_long_work.h"
 #include "dns_tls_link.h"
 #include "dns_park.h"
 #include "dns_snapshot_rcu.h"
@@ -1016,6 +1017,79 @@ static void test_tcp_rest_hand_over(void) {
 }
 
 /* 0.8: the answer of an UPDATE leaves from the thread that did it, and the connection is closed or goes back to its worker (tcp_update_answer()) */
+/* 0.8: a long work pauses while a query needs the CPU, and only then */
+extern bool queries_need_cpu(long_work_t *w);
+static void test_queries_need_cpu(void) {
+    printf("[TEST] Server Core: does a query need the CPU of a long work...\n");
+    static worker_ctx_t ctx[3];
+    const int workers = g_num_workers, count = atomic_load(&g_worker_count), udp = g_be_udp_count;
+    worker_ctx_t *const ctxs = atomic_load(&g_worker_ctxs);
+    tls_shm_t *const shm = g_tls_shm;
+    int kq[2], sv[2];
+    struct kevent ev[4];
+    const struct timespec none = { 0, 0 };
+    assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0);
+    for (int i = 0; i < 2; i++) {
+        assert((kq[i] = kqueue()) >= 0);
+        tcp_rest_register(i, kq[i]);
+    }
+    EV_SET(&ev[0], sv[0], EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    assert(kevent(kq[1], ev, 1, NULL, 0, NULL) == 0);
+    g_num_workers = 2;
+    g_be_udp_count = 1;
+    g_tls_shm = NULL;
+    atomic_store(&g_worker_ctxs, ctx);
+    atomic_store(&g_worker_count, 3);
+#define TAKE_ALL() do { for (int i_ = 0; i_ < 2; i_++) while (kevent(kq[i_], NULL, 0, ev, 4, &none) > 0) { } } while (0)
+    long_work_t w = { 0 };
+    queries_watch(&w);
+    assert(w.give_way == queries_need_cpu);
+    TAKE_ALL();
+    assert(w.give_way(&w));                  /* the first time always */
+    atomic_store(&ctx[0].query_count, 7);    /* (the query that brought the work) */
+    for (int i = 0; i < 3; i++) assert(!w.give_way(&w));
+    /* something that a worker has not taken: also the last one of them */
+    assert(send(sv[1], "q", 1, 0) == 1);
+    for (int i = 0; i < 3; i++) assert(w.give_way(&w));
+    TAKE_ALL();
+    assert(!w.give_way(&w));
+    /* a query of any worker, of the thread of DNS over TLS too, and for a while after it */
+    for (int i = 0; i < 3; i++) {
+        atomic_fetch_add(&ctx[i].query_count, 1);
+        const int64_t t0 = dns_mono_ms();
+        int64_t t;
+        assert(w.give_way(&w) && w.until_ms >= t0 + 100);
+        while (w.give_way(&w)) usleep(1000);
+        t = dns_mono_ms() - t0;
+        assert(t >= 100 && w.until_ms <= t0 + t);
+    }
+    /* a worker that has given up its kqueue is not asked */
+    assert(send(sv[1], "q", 1, 0) == 1 && w.give_way(&w));
+    tcp_rest_take(1, kq[1], true);
+    assert(!w.give_way(&w));
+    /* where another process reads the queries: always */
+    static tls_shm_t tls;
+    g_tls_shm = &tls;
+    assert(!w.give_way(&w));
+    atomic_store(&tls.active, 1);
+    assert(w.give_way(&w));
+    atomic_store(&tls.active, 0);
+    assert(!w.give_way(&w));
+    g_be_udp_count = 0;
+    assert(w.give_way(&w));
+#undef TAKE_ALL
+    tcp_rest_take(0, kq[0], true);
+    for (int i = 0; i < 2; i++) {
+        close(kq[i]);
+        close(sv[i]);
+    }
+    g_num_workers = workers;
+    g_be_udp_count = udp;
+    g_tls_shm = shm;
+    atomic_store(&g_worker_ctxs, ctxs);
+    atomic_store(&g_worker_count, count);
+}
+
 static void test_tcp_update_answer(void) {
     printf("[TEST] Server Core: the answer of an update, and its connection after it...\n");
     enum { W = 3, WHOLE = 100, LARGE = 65000 };
@@ -12809,6 +12883,7 @@ int main(void) {
     test_tcp_pool_and_single_write();
     test_tcp_rest_of_answer();
     test_tcp_rest_hand_over();
+    test_queries_need_cpu();
     test_tcp_update_answer();
     test_tcp_hold();
     test_fill_observatory_snapshot();

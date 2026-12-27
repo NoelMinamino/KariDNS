@@ -3683,7 +3683,7 @@ void long_work_look(long_work_t *w) {
     w->cpu_us = cpu;
   } else if (cpu - w->cpu_us >= LONG_WORK_US) {
     w->cpu_us = cpu;
-    if (atomic_load_explicit(&g_long_work_hurry, memory_order_relaxed)) return;
+    if (atomic_load_explicit(&g_long_work_hurry, memory_order_relaxed) || (w->give_way && !w->give_way(w))) return;
     t = (struct timespec){0, LONG_WORK_SLEEP_US * 1000};
     nanosleep(&t, NULL);
   }

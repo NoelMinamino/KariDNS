@@ -167,6 +167,7 @@ static void *update_thread(void *arg) {
     const bool late = dns_mono_ms() - p->since_ms >= UPDATE_QUEUE_WAIT_MS;
     rcu_slot_reader_enter(slot);
     long_work_t work = {0};
+    queries_watch(&work);
     t_long_work = &work;
     bool expired = false;
     const int len = update_run(p, full, &cc, late, &expired);
