@@ -402,6 +402,7 @@ tests/run_signal_all_processes_test.sh	3
 tests/run_signer_lock_test.sh	139
 tests/run_signer_pg_test.sh	157
 tests/run_signer_pkg_test.sh	9
+tests/run_signer_store_test.sh	150
 tests/run_signer_test.sh	129
 tests/run_signer_unit_test.sh	7
 tests/run_startup_refused_cleanup_test.sh	6

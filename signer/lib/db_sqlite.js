@@ -289,6 +289,21 @@ export class SqliteDb {
     });
   }
 
+  // The zone is signed, before the server is asked to read it: a server with a zone store looks at this row when it reads the zone, and holds a version whose generation is another.
+  // next_due stays (a new row is due at once), so a signer that dies before recordSuccess() signs the zone again and asks for the reload.  PostgreSQL has no use for it: its reload
+  // request is a row, and the loader takes the version it finds.
+  async recordSigned(id, serial, generation) {
+    return this.retry(() => {
+      this.db.prepare(`INSERT INTO karidns_signer_state (domain_id, next_due, signed_serial, signed_generation) VALUES (?, 0, ?, ?)
+        ON CONFLICT (domain_id) DO UPDATE SET signed_serial = excluded.signed_serial, signed_generation = excluded.signed_generation`).run(id, serial, generation);
+    });
+  }
+
+  // the generation of the zone now: another one than a signature left says that somebody changed the zone after it
+  async zoneGeneration(id) {
+    return this.retry(() => Number(this.db.prepare('SELECT generation FROM karidns_zone_state WHERE domain_id = ?').get(id)?.generation ?? 0));
+  }
+
   // (as db_pg.js: with signed_generation, the zone generation the signature left)
   async recordSuccess(id, s) {
     return this.retry(() => {

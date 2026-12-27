@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseConfig } from '../lib/config.js';
 import { Daemon, REQUEST_POLL, REQUEST_BATCH, CATCHUP_EVERY, LOCKED_DELAY } from '../lib/daemon.js';
-import { backoff, busyDelay } from '../lib/scheduler.js';
+import { backoff, busyDelay, RELOAD_RESIGN } from '../lib/scheduler.js';
 
 const CONF = 'database = sqlite3\nsqlite-file = /db\nkarictl-config = /k\nworkers = 2\nvalidity = 14d\nrefresh = 3d\njitter = 1d\ndebounce = 5';
 
@@ -200,6 +200,67 @@ test('signed: the state with next_due from the expiration, the request answered,
   assert.deepEqual(find(m.calls, 'recordNotice')[0], ['recordNotice', 1, null]);          // (a warning of the run alone is no state of the zone)
   assert.equal(m.d.changed.has(1) || m.d.busy.has(1) || m.d.notBefore.has(1), false);
   assert.equal(m.d.stats.signed, 1);
+});
+
+test('a reload that failed is repeated alone, with the backoff, until the server has the zone; a signer started again meanwhile signs the zone once more', async () => {
+  const asked = [];
+  const answers = [{ warning: 'karictl reload a.test failed: down' }, {}];
+  const m = make({ reload: async (ctx, z, cwd) => { asked.push([z, cwd]); return answers.shift(); } });
+  m.ctx.work = '/work';
+  m.db.due = [{ domainId: 1, zone: 'a.test', attempts: 0 }];
+  m.outcomes.set(1, { status: 'signed', serial: 5, generation: 41, minExpire: m.clock.now + 1209600, durationMs: 9, request: null, warnings: ['down'], reload: { warning: 'down' } });
+  await m.d.tick();
+  await idle(m.d);
+  assert.equal(find(m.calls, 'recordSuccess')[0][2].nextDue, m.clock.now + RELOAD_RESIGN);
+  assert.ok(m.logs.includes('info a.test: the reload is asked for again in 60 s'));
+  m.db.due = [];
+  m.clock.now += backoff(1) - 1;
+  await m.d.tick();
+  assert.equal(asked.length, 0);
+  m.clock.now += 1;
+  await m.d.tick();
+  assert.equal(m.d.inflight.size, 1, 'it counts as a worker, and the zone is not signed meanwhile');
+  await idle(m.d);
+  assert.deepEqual(asked[0], [{ domainId: 1, zone: 'a.test', generation: 41 }, '/work']);
+  assert.ok(m.logs.some((l) => /^warn a\.test: karictl reload a\.test failed: down; asked again in 120 s$/.test(l)));
+  m.clock.now += backoff(2);
+  await m.d.tick();
+  await idle(m.d);
+  assert.equal(asked.length, 2);
+  assert.ok(m.logs.some((l) => /^info a\.test: the server has the signed zone now \(reload asked for 3 times\)$/.test(l)));
+  m.clock.now += 100000;
+  await m.d.tick();
+  assert.equal(asked.length, 2);
+  assert.equal(m.signed.length, 1, 'no new signature, no new serial');
+});
+
+test('a reload that failed is forgotten when the zone is signed again or has changed again; it waits for a free worker', async () => {
+  const asked = [];
+  let answer = { again: true };
+  const m = make({ reload: async (ctx, z) => { asked.push(z.zone); return answer; } });
+  const signed = (reload) => ({ status: 'signed', serial: 5, generation: 41, minExpire: m.clock.now + 1209600, durationMs: 9, request: null, warnings: [], reload });
+  const due = async (o) => { m.outcomes.set(1, o); m.db.due = [{ domainId: 1, zone: 'a.test', attempts: 0 }]; await m.d.tick(); await idle(m.d); m.db.due = []; };
+  await due(signed({ again: true }));
+  assert.ok(m.logs.some((l) => /^info a\.test: changed again since it was signed/.test(l)));
+  assert.equal(m.d.reloads.size, 0);
+  await due(signed({ warning: 'down' }));
+  assert.equal(m.d.reloads.size, 1);
+  await due(signed({}));
+  assert.equal(m.d.reloads.size, 0);
+  await due(signed({ warning: 'down' }));
+  m.clock.now += 60;
+  m.ctx.config.settings.workers = 1;
+  m.db.due = [{ domainId: 2, zone: 'b.test', attempts: 0 }];
+  await m.d.tick();
+  await idle(m.d);
+  assert.deepEqual(asked, [], 'the worker signed b.test');
+  m.db.due = [];
+  const n = m.logs.length;
+  await m.d.tick();
+  await idle(m.d);
+  assert.deepEqual(asked, ['a.test']);
+  assert.ok(m.logs.slice(n).some((l) => /^info a\.test: changed again since it was signed/.test(l)));
+  assert.equal(m.d.reloads.size, 0);
 });
 
 test('signed: per-zone settings decide next_due', async () => {

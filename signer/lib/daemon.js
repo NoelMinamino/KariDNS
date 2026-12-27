@@ -1,13 +1,13 @@
 // The daemon loop: which zone is signed when.  Everything it knows about the outside comes through `deps`, so the unit tests drive it
 // with a fake database, a fake pipeline and a fake clock.
 //
-//   deps: { db, ctx (the pipeline's context: config, run, tools, work, ...), sign(ctx, job), log, clock() -> epoch seconds, sleep(ms), rand() }
+//   deps: { db, ctx (the pipeline's context: config, run, tools, work, ...), sign(ctx, job), reload(ctx, zone, cwd), log, clock() -> epoch seconds, sleep(ms), rand() }
 //
 // The work comes from three places: the state table (next_due <= now: the zones that are due), the key requests (polled), and the change log (a
 // signer zone that someone else changed is made due after a debounce; our own writes are skipped by their write id).  `workers` zones run at a time.
 
 import { clip } from '../../node/lib/run.js';
-import { Debounce, OwnWrites, nextDue, plausibleExpire, expireProblem, backoff, busyDelay, CHANGED_RETRIES } from './scheduler.js';
+import { Debounce, OwnWrites, nextDue, plausibleExpire, expireProblem, backoff, busyDelay, CHANGED_RETRIES, RELOAD_RESIGN } from './scheduler.js';
 import { zoneSettings, validate } from './config.js';
 
 export const REQUEST_POLL = 5;            // seconds between two looks at the key requests
@@ -16,10 +16,11 @@ export const LOCKED_DELAY = 30;           // seconds before a zone that another 
 export const REQUEST_BATCH = 50;          // key requests read at a time
 
 export class Daemon {
-  constructor({ db, ctx, sign, log, clock, sleep, rand = Math.random, tickMs = 1000, changePollMs }) {
+  constructor({ db, ctx, sign, reload, log, clock, sleep, rand = Math.random, tickMs = 1000, changePollMs }) {
     this.db = db;
     this.ctx = ctx;
     this.sign = sign;
+    this.reload = reload;
     this.log = log;
     this.clock = clock;
     this.sleep = sleep;
@@ -34,6 +35,7 @@ export class Daemon {
     this.notBefore = new Map();            // domain id -> epoch seconds: in memory only
     this.changed = new Map();              // domain id -> consecutive exit status 3
     this.busy = new Map();                 // domain id -> consecutive exit status 4
+    this.reloads = new Map();              // domain id -> { zone, generation, tries, at }: signed, but the reload failed (SQLite3); in memory only
     this.stopping = false;
     this.cursor = null;
     this.lastRequests = 0;
@@ -242,9 +244,33 @@ export class Daemon {
       await start({ domainId: z.domainId, zone: z.zone, request: null });
       free--;
     }
+    // the workers that are left ask for the reloads that failed
+    if (this.stopping) return;
+    for (const [id, r] of this.reloads) {
+      if (free <= 0) break;
+      if (r.at > now || this.inflight.has(id)) continue;
+      this.inflight.set(id, this.reload1(id, r).finally(() => {
+        this.inflight.delete(id);
+        this.wakeLoop();
+      }));
+      free--;
+    }
+  }
+
+  async reload1(id, r) {
+    const out = await this.reload(this.ctx, { domainId: id, zone: r.zone, generation: r.generation }, this.ctx.work);
+    if (out.warning) {
+      r.tries++;
+      r.at = this.clock() + backoff(r.tries);
+      this.log.warn(`${r.zone}: ${out.warning}; asked again in ${backoff(r.tries)} s`);
+      return;
+    }
+    this.reloads.delete(id);
+    this.log.info(out.again ? `${r.zone}: changed again since it was signed: the next run signs the change and asks for the reload` : `${r.zone}: the server has the signed zone now (reload asked for ${r.tries + 1} times)`);
   }
 
   start1(job) {
+    this.reloads.delete(job.domainId);                    // (a run that signs the zone asks for the reload itself)
     job.changes = this.debounce.take(job.domainId);       // what the change log said about the zone before this run (Debounce.take)
     const p = this.runJob(job).finally(() => {
       this.inflight.delete(job.domainId);
@@ -291,13 +317,18 @@ export class Daemon {
         await db.recordSuccess(id, {
           // signedAt: one second after the end of the run (shown, not compared: a change since the signature is told by the generation, signed_generation)
           signedAt: now + 1, serial: out.serial, minExpire, generation: out.generation ?? null,
-          nextDue: nextDue({ minExpire, refresh: z.refresh, jitter: z.jitter, validity: z.validity, now, rand: this.rand }),
+          nextDue: Math.min(nextDue({ minExpire, refresh: z.refresh, jitter: z.jitter, validity: z.validity, now, rand: this.rand }), out.reload?.warning ? now + RELOAD_RESIGN : Infinity),
           durationMs: out.durationMs,
         });
         log.info(`signed ${job.zone}: serial ${out.serial}, ${out.durationMs} ms${job.request ? `, request ${job.request.id} ${out.request?.state}` : ''}`);
         const odd = expireProblem({ raw: out.minExpire, now, refresh: z.refresh, validity: z.validity });
         if (odd) log.warn(`${job.zone}: ${odd}`);
         for (const w of out.warnings ?? []) log.warn(`${job.zone}: ${w}`);
+        if (out.reload?.again) log.info(`${job.zone}: changed again since it was signed: the next run signs the change and asks for the reload`);
+        if (out.reload?.warning) {
+          this.reloads.set(id, { zone: job.zone, generation: out.generation, tries: 1, at: now + backoff(1) });
+          log.info(`${job.zone}: the reload is asked for again in ${backoff(1)} s`);
+        }
         if (out.notice && db.noNotice) log.warn(`${job.zone}: the WebAdmin does not show the warning above: ${db.noNotice}`);
         if (out.request) await db.finishRequest(job.request.id, out.request.state, out.request.message, now);
         // (last, and no failure of the run: it is shown only, the log has it)

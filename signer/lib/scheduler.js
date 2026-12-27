@@ -39,6 +39,10 @@ export function backoff(attempts) {
   return Math.min(3600, 60 * 2 ** Math.min(n - 1, 12));
 }
 
+// A zone whose reload failed is due again after this time at the latest: the daemon repeats the reload alone from its memory (backoff()), and a signer that was started again meanwhile has
+// forgotten that, so it signs the zone once more and asks then.
+export const RELOAD_RESIGN = 3600;
+
 // the retry delay after "the zone is busy" (exit status 4): short, doubling to one minute
 export function busyDelay(times) {
   return Math.min(60, 5 * 2 ** Math.min(Math.max(times, 1) - 1, 4));

@@ -1,6 +1,6 @@
 // One zone, and the two key requests.  signZone() never throws: every outcome is a value.
 //
-//   { status: 'signed', serial, minExpire, writeId, generation, durationMs, request, warnings }    request: null, or { state, message } for the key request this run answers
+//   { status: 'signed', serial, minExpire, writeId, generation, durationMs, request, warnings, reload }    request: null, or { state, message } for the key request this run answers
 //   { status: 'changed' }   karidns-zone found the zone changed since the export (exit status 3): sign again
 //   { status: 'busy' }      karidns-zone found the zone locked or the database busy (exit status 4): try again soon
 //   { status: 'locked' }    another signer instance holds the zone
@@ -441,33 +441,50 @@ async function signRun(ctx, job, zone, settings, dir, t0, st) {
   // from here on the zone is signed: whatever goes wrong now is a warning, the run has succeeded
   ctx.ownWrites?.add(writeId);
 
+  let reload = null;
   // PostgreSQL: import --signer --reload has put the reload request in the transaction of the signature; SQLite3 has no request table
   if (cfgDb.database === 'sqlite3') {
-    const w = await reloadZone(ctx, zone, dir);
-    if (w) warnings.push(w);
+    // (the state first: the server compares it with the zone, and would hold the new version as not signed yet)
+    try {
+      await ctx.db.recordSigned(job.domainId, sg.serial, generation);
+    } catch (e) {
+      warnings.push(`the signature of ${zone} was not recorded before the reload, so the server may keep the old version: ${clip(e.message, 300)}`);
+    }
+    reload = await reloadZone(ctx, { domainId: job.domainId, zone, generation }, dir);
+    if (reload.warning) warnings.push(reload.warning);
   }
 
   let message = 'signing enabled with the zone\'s keys';
   if (generated.length) message = `signing enabled: ${generated.map((g) => `key ${g.tag} (algorithm ${g.algorithm}, flags ${g.flags})`).join(', ')}`;
   else if (st.kept) message = `signing enabled with the keys an earlier try stored (cryptokeys ${st.kept.join(',')})`;
   else if (meta.signer) message = 'the zone was signed already';
-  return { status: 'signed', serial: sg.serial, minExpire, writeId, generation, durationMs: Date.now() - t0, request: req ? { state: 'done', message } : null, warnings, notice: notices.length > 0 ? clip(notices.join('; ')) : null };
+  return { status: 'signed', serial: sg.serial, minExpire, writeId, generation, durationMs: Date.now() - t0, request: req ? { state: 'done', message } : null, warnings, reload, notice: notices.length > 0 ? clip(notices.join('; ')) : null };
 }
 
 // SQLite3: ask the server to read the zone again through karictl and the restricted key of the signer (PostgreSQL: import --signer --reload puts the reload
-// request in the transaction of the signature).  A failure is a message (the zone is signed; the server serves the old version until the next reload), not an error.
-async function reloadZone(ctx, zone, dir) {
+// request in the transaction of the signature).  -> what came of it, never an exception: the zone is signed whatever the server says.
+//   {}                 the server has read it
+//   { again: true }    the zone changed after the signature: the server refused that version or keeps the one it has; the next run, which the change makes due, signs it and asks again
+//   { warning }        the server serves the old version still, or did not say: the daemon asks again
+export async function reloadZone(ctx, { domainId, zone, generation }, cwd) {
   const s = ctx.config.settings;
+  let warning;
   try {
-    const rr = await ctx.run(ctx.tools.karictl, reloadArgv(s, zone), { cwd: dir, timeoutMs: 60000 });
-    if (rr.code === 0) return null;
+    const rr = await ctx.run(ctx.tools.karictl, reloadArgv(s, zone), { cwd, timeoutMs: 60000 });
+    const said = `${rr.stderr ?? ''}\n${rr.stdout ?? ''}`;
+    const held = /: held for the signer:/.test(said);
+    if (rr.code === 0 && !held) return {};
     // the server gives up the answer, not the reload: the loader has the request already (a slow or busy disk is enough)
-    if (/^ERROR timeout:/m.test(`${rr.stderr ?? ''}\n${rr.stdout ?? ''}`))
-      return `karictl reload ${zone}: the server did not answer within its db-reload-timeout; it goes on with the reload and serves the old version until that is done (it can still fail: see 'karictl dbstatus')`;
-    return `karictl reload ${zone} failed (the server serves the old version until it is reloaded): ${clip(rr.spawnError ?? (rr.stderr || rr.stdout || `exit status ${rr.code}`), 300)}`;
+    if (/^ERROR timeout:/m.test(said))
+      warning = `karictl reload ${zone}: the server did not answer within its db-reload-timeout; it goes on with the reload and serves the old version until that is done (it can still fail: see 'karictl dbstatus')`;
+    else warning = `karictl reload ${zone} failed (the server serves the old version until it is reloaded): ${clip(rr.spawnError ?? (rr.stderr || rr.stdout || `exit status ${rr.code}`), 300)}`;
   } catch (e) {
-    return `the reload request for ${zone} failed (the server serves the old version until it is reloaded): ${clip(e.message, 300)}`;
+    warning = `the reload request for ${zone} failed (the server serves the old version until it is reloaded): ${clip(e.message, 300)}`;
   }
+  try {
+    if (await ctx.db.zoneGeneration(domainId) !== generation) return { again: true };
+  } catch { /* not known: the warning stands */ }
+  return { warning };
 }
 
 // kind add: one more key for a zone the signer signs.  The next run of the zone picks it up (the daemon makes the zone due).

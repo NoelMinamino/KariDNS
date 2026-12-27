@@ -93,6 +93,11 @@ function setup(conf = SQLITE_CONF, over = {}) {
       return { xid: 'X1', seq_first: null, seq_last: null, ids: keys.map((_, i) => 40 + i) };
     },
     async storedKeysNote() { return state.note ?? null; },
+    async zoneGeneration() { if (state.generationFails) throw new Error('database is locked'); return state.generation ?? 57; },
+    async recordSigned(id, serial, generation) {
+      if (state.recordFails) throw new Error('database is locked');
+      state.recorded = [id, serial, generation, calls.map((c) => c.name).at(-1)];
+    },
   };
   const run = async (file, argv, opts) => {
     let name = Object.entries(t).find(([, v]) => v === file)?.[0];
@@ -142,7 +147,7 @@ function setup(conf = SQLITE_CONF, over = {}) {
       case 'karicheck':
         return code ? res(code, 'zone.dnssec.thing: error', '') : res(0, 'ok\n');
       case 'karictl':
-        return code ? res(code, '', state.karictlErr ?? 'ERROR command not allowed') : res(0, 'OK zone example.test\n');
+        return code ? res(code, '', state.karictlErr ?? 'ERROR command not allowed') : res(0, state.karictlOut ?? 'OK zone example.test\n');
       default:
         throw new Error(`unexpected tool ${file}`);
     }
@@ -220,6 +225,22 @@ test('what karidns-signzone says in a run that succeeds goes into warnings (the 
     assert.deepEqual(out.warnings, [said, advice, 'karidns-signzone: warning: second? line']);
     assert.equal(out.notice, `${said}; karidns-signzone: warning: second? line`);
   } finally { s.done(); }
+});
+
+test('SQLite3: the state says that the zone is signed before the server is asked to read it', async () => {
+  const s = setup(SQLITE_CONF, { keys: [row(KSK, 257)] });
+  try {
+    const out = await signZone(s.ctx, JOB);
+    assert.deepEqual(out.warnings, []);
+    assert.deepEqual(s.state.recorded, [7, 2, 57, 'zone'], 'after the import, before karictl');
+  } finally { s.done(); }
+  const f = setup(SQLITE_CONF, { keys: [row(KSK, 257)], recordFails: true });
+  try {
+    const out = await signZone(f.ctx, JOB);
+    assert.equal(out.status, 'signed', out.error);
+    assert.match(out.warnings[0], /signature of example\.test was not recorded before the reload.*database is locked/);
+    assert.equal(names(f.calls).at(-1), 'karictl');
+  } finally { f.done(); }
 });
 
 test('PostgreSQL: --reload in the import, no karictl', async () => {
@@ -689,6 +710,30 @@ test('the server gives up the answer to karictl: the warning does not say that t
     assert.match(out.warnings[0], /karictl reload example\.test: the server did not answer within its db-reload-timeout; it goes on with the reload .*karictl dbstatus/);
     assert.doesNotMatch(out.warnings[0], /failed/);
   } finally { s.done(); }
+});
+
+test('a reload that does not bring the signed version: the zone changed again (no warning), or it failed (asked again)', async () => {
+  const HELD = 'OK zone example.test. (view __default__): held for the signer: the version in the database is not signed yet, the signed version keeps serving\n';
+  const refused = { exit: { ...EXIT0, karictl: 3 }, karictlErr: "ERROR zone example.test. (view __default__): failed: presigned zone: no RRSIG(NSEC3) owner for 'new.example.test.'\n" };
+  for (const [over, again, re] of [
+    [{}, undefined, null],
+    [{ generation: 58 }, undefined, null],                                  // (the server read it: nothing to say)
+    [{ karictlOut: HELD, generation: 58 }, true, null],
+    [{ ...refused, generation: 58 }, true, null],
+    [refused, undefined, /karictl reload example\.test failed .*no RRSIG/],
+    [{ ...refused, generationFails: true }, undefined, /karictl reload example\.test failed .*no RRSIG/],
+    [{ karictlOut: HELD }, undefined, /karictl reload example\.test failed .*held for the signer/],      // an OK is no success when the server keeps the old version
+  ]) {
+    const s = setup(SQLITE_CONF, { keys: [row(KSK, 257)], ...over });
+    try {
+      const out = await signZone(s.ctx, JOB);
+      assert.equal(out.status, 'signed', out.error);
+      assert.equal(out.reload.again, again);
+      if (re) assert.match(out.reload.warning, re);
+      else assert.equal(out.reload.warning, undefined);
+      assert.deepEqual(out.warnings, re ? [out.reload.warning] : []);
+    } finally { s.done(); }
+  }
 });
 
 test('the keys of a signed zone are stored with retries, with the same key files', async () => {
