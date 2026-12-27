@@ -57,7 +57,7 @@ For the `named.conf` of section 3 it prints:
 Master files load as they are, with `$TTL`, `$ORIGIN`, `$INCLUDE` and `$GENERATE`. KariDNS refuses some things that other servers accept; each is an error with file and line.
 
 - BIND writes the zones of a secondary, and its `.signed` files, in **raw** format. KariDNS reads text only. Transfer the zone again, or convert it: `named-compilezone -f raw -F text -o example.org.text example.org sec/example.org`.
-- A zone that takes dynamic updates has changes in a journal (`.jnl`), which KariDNS does not read. Run `rndc sync -clean` on the old server first.
+- A zone that takes dynamic updates has changes in a journal (`.jnl`), which KariDNS does not read. Run `rndc freeze` (or `rndc freeze <zone>`) on the old server **before you copy the files, and leave the zones frozen until the switch**: `named` writes the journal into the zone file and refuses updates. `rndc sync -clean` alone is not enough: the updates that come after it are not in your copy. (`rndc thaw` if you do not switch.)
 
 ### 2.3 A secondary first
 
@@ -84,26 +84,42 @@ dag --replay queries.txt --server1 192.0.2.1:53 --server2 192.0.2.1:5300 --ignor
 Compare the transfers too:
 
 ```sh
-dag @192.0.2.1 example.com AXFR +noall +answer -y hmac-sha256:xfer-key:SECRET | sort > old.txt
-dag @192.0.2.1 -p 5300 example.com AXFR +noall +answer -y hmac-sha256:xfer-key:SECRET | sort > new.txt
+dag @192.0.2.1 example.com AXFR +noall +answer -y hmac-sha256:xfer-key:SECRET | awk '$3 == "IN"' | sort > old.txt
+dag @192.0.2.1 -p 5300 example.com AXFR +noall +answer -y hmac-sha256:xfer-key:SECRET | awk '$3 == "IN"' | sort > new.txt
+wc -l old.txt new.txt      # a transfer that failed leaves an empty file, and two empty files do not differ
 diff old.txt new.txt
 ```
+
+`awk` keeps the record lines only: for a transfer of several messages `dag` also prints a table that compares them (`dig` prints none). Each file has the records of the zone and the SOA twice, as a transfer begins and ends with it.
 
 A zone that was signed again has other signatures and another serial, so do not compare it line by line: check that it validates (`delv`, or `dnssec-verify` on the transferred text).
 
 ### 2.5 Switch
 
-Stop the old server, give KariDNS its address and port, and **restart** it (a reload does not open new addresses). The secondaries of your zones need no change when address and keys stay. Keep the old server's files. Watch the log and `karictl stats` for a day.
+The configuration of the package is `/usr/local/etc/karidns/karidns.conf`. The user `karidns` must be able to read the zone files, the included key files, and the certificates and keys of TLS. Give `listen-on` and `listen-on-v6` the address and port of the old server, check the file, stop the old server, **keep it from starting at boot**, and start KariDNS:
+
+```sh
+karicheck conf /usr/local/etc/karidns/karidns.conf
+service named stop                 # or nsd, knot, pdns: the server you replace
+sysrc named_enable="NO"            # or nsd_enable, knot_enable, pdns_enable
+sysrc karidns_enable="YES"
+service karidns start              # "restart" when it runs already: a reload does not open new addresses
+```
+
+`tinydns` and `axfrdns` run under daemontools: stop them with `svc -d`, and remove their links from the service directory, else they start again at boot.
+
+The secondaries of your zones need no change when address and keys stay. Keep the old server's files. Watch the log and `karictl stats` for a day.
 
 Write the addresses in `listen-on` and `listen-on-v6` rather than `any`: it costs less CPU per query.
 
 ### 2.6 The way back
 
-Stop KariDNS and start the old server. KariDNS does not write to your zone files. Before you do it:
+Stop KariDNS and start the old server (`service karidns stop; sysrc karidns_enable="NO"`, then the old server's `sysrc ..._enable="YES"` and `service ... start`). KariDNS does not write to your zone files. Before you do it:
 
 - Copy to the old files what you changed in the zones since the switch.
 - A secondary does not take a serial that is lower than the one it has. Where KariDNS served a higher serial (for example after signing), raise the serial of the old server above it.
-- Dynamic updates that KariDNS accepted are in memory only: transfer the zone with `dag` before you stop it.
+- Dynamic updates that KariDNS accepted are in memory only: transfer the zone before you stop it, `dag @192.0.2.1 example.com AXFR +noall +answer -y hmac-sha256:xfer-key:SECRET | awk '$3 == "IN"' > example.com.saved`.
+- `named` 9.20 does not load a zone with more than 100 records of one name and type: it logs `too many records` (`named-checkzone` does not look). KariDNS serves such a zone. This lists the names concerned: `awk '{print $1, $4}' example.com.saved | sort | uniq -c | awk '$1 > 100'`; `max-records-per-type 0;` in `options` of `named.conf` lifts the limit.
 
 ### 2.7 Scripts that call `dig`
 
@@ -276,9 +292,9 @@ With these files BIND and KariDNS gave the same answers for SOA, NS, MX, TXT, A,
 | `minimal-responses` | `no-auth-recursive` | `no`; write `no-auth-recursive` |
 | ANY, default | all RRsets (`minimal-any no`) | `yes`: `HINFO "RFC8482" ""`; write `minimal-any no;` |
 | `minimal-any yes;` in `named.conf` | one RRset | the `HINFO`; write `rrset` for one RRset |
-| ANY over UDP without a valid server cookie | answered | empty answer with TC=1, whatever `minimal-any` says |
+| ANY over UDP without a valid server cookie | answered (BIND 9.21.29 sends TC=1; ISC has announced that for 9.20 for January 2027) | empty answer with TC=1, whatever `minimal-any` says |
+| question for type RRSIG | FORMERR from 9.20.32 on; older versions answer it | FORMERR, as BIND 9.20.32; `answer-rrsig-queries yes;` answers it |
 | CNAME or DNAME whose target is in **another zone** of the same server | the CNAME or DNAME only | follows it and adds the target's records, or NXDOMAIN with the SOA; `additional-from-auth in-domain;` (in `options` or in the zone) ends the answer at the CNAME or DNAME as BIND does, and also leaves the addresses of other zones out of the Additional section |
-| answer too big for UDP | the records that fit, and TC | no records, and TC |
 | NOTIFY from a primary that has a `key` in `primaries` | taken by the address, signed or not | only signed with that key, else REFUSED (section 2.3) |
 | secondary zone without data yet | SERVFAIL | no answer (`not-ready-answer servfail;` for SERVFAIL) |
 | `rate-limit` without `nxdomains-per-second`, `errors-per-second` | the value of `responses-per-second` | no limit; write them |
@@ -295,6 +311,8 @@ Ignored with a warning: `ixfr-from-differences`, `sortlist`, `rrset-order`, `all
 **Way 1: BIND stays as a hidden primary that signs.** KariDNS is its secondary; a signed zone goes over AXFR and IXFR like any other data. Keys, rollovers and the DS at the parent stay as they are.
 
 **Way 2: sign the zone file yourself, with the same keys.** The DS at the parent does not change.
+
+Do not do this in the middle of a key rollover: look with `rndc dnssec -status signed.example` first, and wait until the rollover is complete. KariDNS tools do not read the `.state` files that say where it stands.
 
 1. Copy the zone's `K<zone>.+<alg>+<tag>.private` and `.key` files from BIND's key directory to a directory that only the signing user can read.
 2. Ask the old server for the serial it serves (`dag @192.0.2.1 signed.example SOA +short`); with `inline-signing` it can be higher than the one in your file. Write a **higher** serial into the zone file.
@@ -349,6 +367,15 @@ KariDNS reads the tables of a PowerDNS 5.1 `gsqlite3` or `gpgsql` database as th
 | `pdnsutil` | `karidns-zone`; the WebAdmin API |
 | HTTP API | `karidns-webadmin` ([karidns-api(8)](karidns-api.md)); needs the extension tables |
 
+The server package makes the user `karidns` only. The user of the loader, which reads the database, is yours to make:
+
+```sh
+pw groupadd karidns-db
+pw useradd karidns-db -g karidns-db -h - -d /nonexistent -s /usr/sbin/nologin -c "KariDNS database loader"
+```
+
+The loader runs with one group (`loader-group`, else the group of the user) and no others. For the database that PowerDNS uses, make that PowerDNS's group, and let the group write: `chgrp pdns` the database and its directory, `chmod 0660` the database and `0770` the directory. The `-wal` and `-shm` files that the loader makes then have the group of the directory and the mode of the database, so PowerDNS can write them on the way back.
+
 ```karidns-conf
 options {
     user "karidns";
@@ -358,8 +385,9 @@ options {
     minimal-any no;                 # as PowerDNS answers over TCP
     database {
         driver sqlite3;
-        database-file "/var/db/karidns/zones.sqlite3";
+        database-file "/var/db/pdns/pdns.sqlite3";
         loader-user "karidns-db";
+        loader-group "pdns";
         acl-ceiling { 192.0.2.0/24; };
         alias-resolver { 192.0.2.53; };
     };

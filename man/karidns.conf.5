@@ -570,9 +570,9 @@ only. BIND 9.20 takes a boolean, its default is \fBno\fR, and it answers
 .br
 \fIDescription:\fR KariDNS only (BIND has no such option). \fBno\fR: a question
 for type RRSIG is answered FORMERR with EDE 30 Invalid Query Type, as BIND
-9.20.31 and later do (see "ANY and RRSIG queries"). \fByes\fR: the 0.6
-behaviour, the RRSIG RRset of the name (at a CNAME owner the name's own RRSIGs,
-RFC 4035 \[u00A7]2.5).
+9.20.32 does (see "ANY and RRSIG queries"). \fByes\fR: the 0.6 behaviour, the
+RRSIG RRset of the name (at a CNAME owner the name's own RRSIGs, RFC 4035
+\[u00A7]2.5).
 .TP 8
 \fBminimal\-any\-ttl <seconds>;\fR
 \fIDefault:\fR \fB86400\fR
@@ -2135,8 +2135,12 @@ rights that \fBkarictl remote enroll \-\-allow\fR gave it, and this list.
 .SS ANY and RRSIG queries
 KariDNS follows the changes ISC announced on 2026-11-24 for BIND 9 ("Upcoming
 changes to ANY and RRSIG query processing in BIND 9"; BIND main,
-\fBlib/ns/query.c\fR) for the answers it makes from its own data. Forward and
-program zones are not changed (see the last item).
+\fBlib/ns/query.c\fR) for the answers it makes from its own data. In releases:
+the RRSIG question is refused by BIND 9.20.32 and 9.21.29; ANY over UDP is
+answered with TC=1 by BIND 9.21.29, and ISC has announced that for the stable
+branch (9.20) for January 2027
+(https://www.isc.org/blogs/2026\-any\-rrsig/). Forward and program zones are not
+changed (see the last item).
 .IP \(bu 2
 \fBANY over UDP\fR is answered with an empty response with TC=1 (NOERROR, AA=0,
 AD=0, the question and the OPT record), as RFC 8482 section 4.4 allows, so that
@@ -2158,7 +2162,7 @@ nor read for such a query).
 It comes after \fBallow\-query\fR (REFUSED) and the BADCOOKIE answer of RFC 7873
 section 5.2.3, before any answer.
 .IP \(bu 2
-There is no option to turn it off, as in BIND.
+There is no option to turn it off, as in BIND 9.21.29.
 .RE
 .IP \(bu 2
 \fBANY over TCP, and over UDP with a valid server cookie\fR, is answered as
@@ -2171,8 +2175,9 @@ valid cookie the TC=1 answer comes first, whatever the style.
 .IP \(bu 2
 \fBA question for type RRSIG\fR is answered FORMERR with EDE 30 Invalid Query
 Type ("RRSIG queries are not supported"; IANA Extended DNS Error registry), with
-the question echoed, as BIND 9.20.31 and later do. Signatures come with the
-RRsets they cover when the query has DO=1 (RFC 4035 section 3.1.1).
+the question echoed, as BIND 9.20.32 and 9.21.29 do; older versions answer
+it. Signatures come with the RRsets they cover when the query has DO=1 (RFC 4035
+section 3.1.1).
 .RS 2
 .IP \(bu 2
 It is checked before the zone data, the ACLs, the cookies and the response

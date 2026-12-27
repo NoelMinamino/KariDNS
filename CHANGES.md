@@ -272,7 +272,7 @@ of 0.7 find most of the refusals below before the upgrade.
 - **ANY, RRSIG and NXNAME queries follow BIND's 2026 changes** (#266, #293; docs/karidns.md). They apply to answers from the
   server's own data; forward and program zones relay them as before.
   - ANY over UDP is answered empty with TC=1 unless the query has a valid server cookie; over TCP it is answered. No option
-    turns this off (BIND has none).
+    turns this off (BIND 9.21.29 has none).
   - `minimal-any` defaults to `yes` (was `no`): ANY gets the RFC 8482 `HINFO "RFC8482" ""`. `minimal-any no;` keeps the 0.6
     answer; `hinfo` (= `yes`) and `rrset` (one RRset with its RRSIGs, as BIND) are new values; a wildcard ANY is minimized too.
   - A question for type RRSIG is FORMERR with EDE 30; `answer-rrsig-queries yes;` (new) keeps the 0.6 answer. A question for
