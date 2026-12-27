@@ -52,6 +52,7 @@ Differences from 0.7.2.
 - Zone transfers to secondaries: SERVFAIL, as BIND, for a request over `transfers-out` or without a thread or memory for it (0.7.x: REFUSED); an OPT in every message of a transfer whose request had one, with its DO bit (0.7.x: in the first only, without it); `karictl stats` counts them (`karidns_transfers_out_total`).
 - The members of a catalog zone are given to the clients that the `allow-transfer` of their view, else of `options`, admits, as in BIND (0.7.x: only an `allow-transfer` that a KariDNS primary had sent with the member counted; it still decides first).
 - `karictl zonestatus`, `notify`, `retransfer` and `reload` (also over the remote control channel) take the members of a catalog zone, as `rndc` does (0.7.x: `zone not found`). A name that is a member in one view and a zone in another now needs the view (0.7.x: the zone was meant).
+- `karicheck db` and `karidns-zone` no longer warn that no interface has the addresses of a right `listen-on`, or that the server would listen nowhere (0.7.x: for every list but `any`).
 - A second `allow-transfer` or `allow-update` in one `zone` is a configuration error, as in BIND (0.7.x: the later one silently replaced the first).
 - `transfers-out 0;` means no limit, as in BIND (0.7.x: refused every transfer; to forbid transfers write `allow-transfer { none; };`).
 - In a server with a DNS-over-TLS listener the UDP socket of a `notify-source` takes the answers to its NOTIFYs and no queries, as with BIND; without such a listener a query sent to its port is answered, as in 0.7.x.
