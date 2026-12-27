@@ -26,6 +26,9 @@
 #define RECORD 16384                       /* one TLS record of plain text */
 #define ROUNDS 16                          /* reads of one connection before the others get their turn */
 #define SOCKET_READS 64                    /* the same for the reads from its socket: OpenSSL goes on inside one call as long as records come that give nothing to us (tls_proxy.c) */
+#define ENDS 32                            /* connections that we have ended and whose peer has not yet (end_t): so many, */
+#define END_MS 2000                        /* for so long, */
+#define END_OCTETS 65536                   /* and so much is read of what still comes */
 #define EVENTS 128
 #define PROFILES 33                        /* "ephemeral", KARIDNS_TLS_PROFILES_MAX, and as many again: those of a new set come before the ones that it does not have any more go (end_of_set()) */
 
@@ -77,12 +80,22 @@ typedef struct {
 } call_t;
 #define BUF (2 + TLS_FRAME_MAX + RECORD)
 
+/* The socket of a connection after our close_notify, without its place: until the peer has ended the connection too (RFC 8446 6.1).  Closed at once it would answer the close_notify and the FIN of the peer
+ * with resets, and a host sends no more than some 200 of them a second (FreeBSD net.inet.icmp.icmplim): the peer then keeps connections that are over for seconds, up to its limit of clients */
+typedef struct {
+  int fd;                                  /* -1: free */
+  bool readable;
+  int64_t until;
+  size_t left;
+} end_t;
+
 struct tls_client {
   tls_client_cfg_t c;
   int kq;
   bool committed;                          /* the first set of profiles is complete: from then on sockets are taken */
   tls_pfront_t f;
   call_t call[TLS_PEER_PLACES];
+  end_t end[ENDS];
   profile_t prof[PROFILES];                /* [0]: "ephemeral" */
   bool set_lost;                           /* a message of the set was lost */
   uint32_t set_refused;
@@ -203,6 +216,44 @@ static void cert_messages(tls_client_t *p) {
 
 static uint32_t place_of(const tls_client_t *p, const call_t *k) { return (uint32_t)(k - p->call); }
 
+/* ---- the ends ---- */
+
+static void end_close(end_t *e) {
+  close(e->fd);
+  e->fd = -1;
+}
+
+/* The socket of a connection that we have ended is kept; when there are too many, the oldest one is closed */
+static bool end_keep(tls_client_t *p, int fd) {
+  end_t *e = &p->end[0];
+  for (int i = 1; i < ENDS && e->fd >= 0; i++)
+    if (p->end[i].fd < 0 || p->end[i].until < e->until) e = &p->end[i];
+  if (!watch(p, (uintptr_t)fd, EVFILT_READ, EV_ADD | EV_CLEAR, e)) return false;      /* (the events are those of e from here on) */
+  (void)watch(p, (uintptr_t)fd, EVFILT_WRITE, EV_DELETE, NULL);
+  if (e->fd >= 0) end_close(e);
+  *e = (end_t){ .fd = fd, .readable = true, .until = tls_now_ms() + END_MS, .left = END_OCTETS };
+  return true;
+}
+
+/* What still comes is read and thrown away.  How long the next one has, -1: there is none */
+static int64_t ends(tls_client_t *p, int64_t now) {
+  static uint8_t junk[8192];
+  int64_t ms = -1;
+  for (int i = 0; i < ENDS; i++) {
+    end_t *const e = &p->end[i];
+    while (e->fd >= 0 && e->readable) {
+      const ssize_t n = read(e->fd, junk, sizeof(junk));
+      if (n < 0 && errno == EINTR) continue;
+      if (n < 0 && errno == EAGAIN) e->readable = false;
+      else if (n <= 0 || (size_t)n >= e->left) end_close(e);
+      else e->left -= (size_t)n;
+    }
+    if (e->fd >= 0 && now >= e->until) end_close(e);
+    if (e->fd >= 0 && (ms < 0 || e->until - now < ms)) ms = e->until - now;
+  }
+  return ms;
+}
+
 /* The socket is closed; whatever is said, the Backend has to leave the place before it is given back */
 static void call_over(tls_client_t *p, call_t *k, tls_end_why_t why, uint64_t note) {
   char ip[INET6_ADDRSTRLEN] = "?";
@@ -217,7 +268,8 @@ static void call_over(tls_client_t *p, call_t *k, tls_end_why_t why, uint64_t no
   ERR_clear_error();
   tls_pf_end(&p->f, place_of(p, k), why, note);
   if (k->ssl) {
-    if (k->state == C_UP) (void)SSL_shutdown(k->ssl);      /* (a close_notify, if it can go now) */
+    /* (a close_notify, if it can go now.  0: the peer has not sent one yet) */
+    if (k->state == C_UP && SSL_shutdown(k->ssl) == 0 && why == TLS_E_CLOSED && end_keep(p, k->fd)) k->fd = -1;
     ERR_clear_error();
     SSL_free(k->ssl);
     atomic_fetch_sub_explicit(&p->c.shm->active, 1, memory_order_relaxed);
@@ -538,9 +590,11 @@ static bool events(tls_client_t *p, const struct kevent *ev, int n, int64_t now)
   bool sockets = false;
   for (int i = 0; i < n; i++) {
     call_t *const k = ev[i].udata;
+    end_t *const e = ev[i].udata;
     if (ev[i].filter == EVFILT_SIGNAL || ev[i].filter == EVFILT_PROC || (ev[i].filter == EVFILT_USER && ev[i].ident == ID_STOP)) return false;
     if (!k && ev[i].ident == (uintptr_t)p->c.cert_fd) cert_messages(p);      /* (before the sockets: a connection of the same turn gets the new files) */
     else if (!k && ev[i].ident == (uintptr_t)p->c.chan_fd) sockets = true;
+    else if (k && e >= p->end && e < p->end + ENDS) e->readable = true;      /* (one that is somebody else's by now: a read for nothing) */
     else if (k && ev[i].filter == EVFILT_READ) k->readable = true;
     else if (k) k->writable = true;
   }
@@ -559,6 +613,8 @@ static int64_t turn(tls_client_t *p, int64_t now) {
     if (serve(p, k, now)) ms = 0;
     if (k->state == C_SHAKE && (ms < 0 || k->deadline - now < ms)) ms = k->deadline > now ? k->deadline - now : 0;
   }
+  const int64_t end = ends(p, now);
+  if (end >= 0 && (ms < 0 || end < ms)) ms = end;
   const uint64_t which = tls_pf_rings(&p->f);
   for (uint32_t i = 0; i < p->f.n; i++)
     if (which >> i & 1) tls_bell(&p->c.mem->place[i].wait.v, TLS_WANT_DATA, &p->c.mem->t_rings, p->c.xbell_fd[i]);
@@ -568,6 +624,8 @@ static int64_t turn(tls_client_t *p, int64_t now) {
 static void leave_all(tls_client_t *p) {
   for (uint32_t i = 0; i < p->f.n; i++)
     if (p->call[i].state == C_SHAKE || p->call[i].state == C_UP) call_over(p, &p->call[i], TLS_E_LOST, 0);
+  for (int i = 0; i < ENDS; i++)
+    if (p->end[i].fd >= 0) end_close(&p->end[i]);
 }
 
 int tls_client_run(tls_client_t *p) {
@@ -609,6 +667,8 @@ void tls_client_free(tls_client_t *p) {
     if (p->call[i].state != C_FREE && p->call[i].fd >= 0) close(p->call[i].fd);
     free(p->call[i].buf);
   }
+  for (int i = 0; i < ENDS; i++)
+    if (p->end[i].fd >= 0) end_close(&p->end[i]);
   for (int i = 0; i < PROFILES; i++) SSL_CTX_free(p->prof[i].ctx);
   if (p->kq >= 0) close(p->kq);
   free(p);
@@ -635,6 +695,7 @@ tls_client_t *tls_client_new(const tls_client_cfg_t *cfg) {
   tls_client_t *const p = calloc(1, sizeof(*p));
   if (!p) return NULL;
   p->c = *cfg;
+  for (int i = 0; i < ENDS; i++) p->end[i].fd = -1;
   p->kq = kqueue();
   if (g_ex_call < 0) g_ex_call = SSL_get_ex_new_index(0, NULL, NULL, NULL, NULL);
   tls_pf_init(&p->f, cfg->mem, cfg->places);

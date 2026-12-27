@@ -185,6 +185,7 @@ static void test_peer_tls(void) {
     pthread_t t = po_start("NAMED");
     int i = nl_dial(3000);
     assert(i >= 0 && i < 32 && g_nd[i].m.check == TLS_CHECK_CA_NAME && strcmp(g_nd[i].m.host, "primary.example.test") == 0 && g_nd[i].m.ca_path == calc_fnv1a_str("/ca.pem"));
+    assert(peer_wait(0) >= 0);                             /* (what the broker was asked is written before that) */
     assert(g_nd[i].m.v6 == 0 && memcmp(g_nd[i].m.addr, "\xc0\x00\x02\x09", 4) == 0 && g_peer_opts[0].for_tls == 1 && g_peer_opts[0].connect_timeout_ms == 3000);
     /* it says that it checked something else: refused, and nothing was sent */
     tls_up_msg_t u;

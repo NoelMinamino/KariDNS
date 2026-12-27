@@ -28,7 +28,8 @@
 
 #define TLS_SYSTEM_CA "/etc/ssl/cert.pem"  /* the CAs of the system, for a remote-hostname without a ca-file: what OpenSSL of FreeBSD looks at (X509_get_default_cert_file()).  Made by certctl(8) on 15, by the
                                             * package ca_root_nss on 14 */
-#define TLS_FDS_CLIENT 128                 /* open files of --role client: 0 to 2, 6 for the start, a bell and a socket for each of its 48 places, its kqueue, up to 3 with a message, and room */
+#define TLS_FDS_CLIENT 160                 /* open files of --role client: 0 to 2, 6 for the start, a bell and a socket for each of its 48 places, 32 connections that end, its kqueue, up to 3 with a message,
+                                            * and room */
 
 /* layout: begin */
 #define TLS_MSG_MAGIC 0x4b544c31u          /* "KTL1" */

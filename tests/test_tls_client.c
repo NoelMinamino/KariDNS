@@ -138,6 +138,7 @@ enum { S_ANSWER = 0,                       /* n messages of size octets, and the
        S_NOTIFY_END, S_FIN, S_RESET,       /* the same, and then a close_notify, a FIN without one, a reset */
        S_HALF, S_SHORT, S_KEYS, S_DROPS,   /* half a message and a FIN; a message of 5 octets; 200 key updates before each message; an octet every 10 ms */
        S_FLOOD,                            /* key updates, and nothing else, for as long as somebody takes them */
+       S_END, S_END_KEEP,                  /* as the first, and after the close_notify of the client: does it wait for ours?  One that ends the connection then, and one that does not */
        S_SILENT, S_PLAIN_CLOSE, S_PLAIN_TEXT };      /* no TLS: says nothing, ends the connection, sends something else */
 typedef struct {
   /* what it is */
@@ -149,6 +150,8 @@ typedef struct {
   /* what it has seen */
   _Atomic unsigned conns, up, requests, octets;      /* octets: of the TCP connections, the TLS records included */
   _Atomic unsigned rlen;
+  _Atomic unsigned waited, kept;           /* S_END: clients that had not ended the TCP connection before we did; S_END_KEEP: the sockets */
+  int fd[64];
   char sni[256];
   char peer[256];                          /* the CN of the client's certificate */
   uint8_t req[600];
@@ -260,8 +263,19 @@ static void *prim_thread(void *arg) {
         const struct linger lg = { 1, 0 };
         setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
       }
-      if (p->does == S_ANSWER || p->does == S_KEYS || p->does == S_DROPS)
+      if (p->does == S_ANSWER || p->does == S_KEYS || p->does == S_DROPS || p->does == S_END || p->does == S_END_KEEP)
         while (SSL_read_ex(s, b, sizeof(b), &n) == 1) {}
+      if (p->does == S_END) {
+        struct pollfd e = { fd, POLLIN, 0 };
+        if (poll(&e, 1, 200) == 0) atomic_fetch_add(&p->waited, 1);
+        SSL_shutdown(s);
+        shutdown(fd, SHUT_WR);
+        if (poll(&e, 1, 10000) == 1 && read(fd, b, sizeof(b)) == 0) atomic_fetch_add(&p->waited, 1);      /* (and then it does, without a reset) */
+      }
+      if (p->does == S_END_KEEP && atomic_load(&p->kept) < 64) {
+        p->fd[atomic_load(&p->kept)] = dup(fd);
+        atomic_fetch_add(&p->kept, 1);
+      }
     }
     atomic_fetch_add(&p->octets, (unsigned)BIO_number_read(SSL_get_rbio(s)));
     ERR_clear_error();
@@ -718,6 +732,45 @@ static void test_leave(cli_t *c) {
   prim_stop(&silent);
 }
 
+/* A connection that we have ended keeps its socket until the peer has ended it too, so that its last octets are not answered with a reset: not its place, not for longer than 2 s, and not more than 32 */
+static unsigned ended(const prim_t *s, unsigned from, unsigned to) {
+  unsigned n = 0;
+  for (unsigned i = from; i < to; i++) {
+    struct pollfd e = { s->fd[i], POLLIN, 0 };
+    char b;
+    n += poll(&e, 1, 0) == 1 && recv(s->fd[i], &b, 1, MSG_PEEK | MSG_DONTWAIT) <= 0;
+  }
+  return n;
+}
+static void test_ends(cli_t *c) {
+  const tls_dial_msg_t w = want(&g_stmt[N_NAME]);
+  int why;
+  prim_t s = { .id = &g_good, .does = S_END, .n = 2, .size = 100 }, k = { .id = &g_good, .does = S_END_KEEP, .n = 1, .size = 100 }, big = { .id = &g_good, .does = S_ANSWER, .n = 3, .size = 60000 };
+  prim_start(&s);
+  for (int i = 0; i < 3; i++) CHECK(transfer(&w, &s, &why, NULL, NULL) == 2);
+  CHECK(WAIT_FOR(atomic_load(&s.waited) == 6, 15000));
+  if (atomic_load(&s.waited) != 6) printf("  %u of 6\n", atomic_load(&s.waited));
+  prim_stop(&s);
+  prim_start(&k);
+  const int64_t t0 = dns_mono_ms();
+  for (int i = 0; i < 40; i++) CHECK(transfer(&w, &k, &why, NULL, NULL) == 1);
+  CHECK(WAIT_FOR(atomic_load(&k.kept) == 40, 5000) && WAIT_FOR(ended(&k, 0, 8) == 8, 1000));      /* the oldest ones gave way */
+  const unsigned others = ended(&k, 8, 40);
+  CHECK(others == 0 || dns_mono_ms() - t0 >= 2000);
+  CHECK(atomic_load(&c->shm->active) == 0);
+  atomic_fetch_add(&g_tls_test_later_ms, 2100);
+  CHECK(transfer(&w, &k, &why, NULL, NULL) == 1 && WAIT_FOR(ended(&k, 0, 40) == 40, 5000));      /* the time of the others is over */
+  prim_stop(&k);
+  for (unsigned i = 0; i < atomic_load(&k.kept); i++) close(k.fd[i]);
+  prim_start(&big);                        /* one that goes on sending is not listened to without end */
+  tls_up_msg_t u;
+  tls_peer_t *const p = dial(&w, big.port);
+  CHECK(tls_peer_up(p, &u, INT64_MAX) && tls_peer_send(p, k_req, sizeof(k_req)));
+  tls_peer_give(p);
+  prim_stop(&big);
+  CHECK(WAIT_FOR(atomic_load(&c->shm->active) == 0, 5000));
+}
+
 /* All places at the same time, beside one that is silent */
 static prim_t g_many;
 static void *many_thread(void *arg) {
@@ -1047,7 +1100,7 @@ int main(void) {
   profiles(&c, 1);
   CHECK(atomic_load(&c.shm->set_refused) == 0 && atomic_load(&c.shm->reloads) == N_ALL && atomic_load(&c.shm->listeners_down) == 0);
   static const struct { const char *name; void (*f)(cli_t *c); } part[] = {
-    { "certificates", test_certificates }, { "settings that differ", test_settings }, { "peers", test_peers }, { "slow peers", test_slow_peers }, { "threads that leave", test_leave }, { "all places at once", test_many }, { "a reload", test_reload },
+    { "certificates", test_certificates }, { "settings that differ", test_settings }, { "peers", test_peers }, { "slow peers", test_slow_peers }, { "threads that leave", test_leave }, { "connections that we end", test_ends }, { "all places at once", test_many }, { "a reload", test_reload },
   };
   for (size_t i = 0; i < sizeof(part) / sizeof(part[0]); i++) {
     printf("[TEST] %s\n", part[i].name);

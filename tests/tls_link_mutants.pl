@@ -517,6 +517,10 @@ my @m = (
     ['peer', 'karidns-tls: nobody is rung for the end', $T, "memory_order_release);\n  f->rings |= 1ull << i;", 'memory_order_release);'],
     ['peer', 'karidns-tls: a place that was given back is rung', $T, '  f->rings &= ~(1ull << i); ', '  '],
     # ---- karidns-tls --role client (tls_client.c, tls_ctx.c).  Many of these lose a word of the tls statement on its way: then nobody may be asked who was not checked as it says
+    ['client', 'end: the socket is closed at once', $C, ' && why == TLS_E_CLOSED && end_keep(p, k->fd)) k->fd = -1;', ' && 0) k->fd = -1;'],
+    ['client', 'end: a peer that does not end the connection keeps it', $C, '    if (e->fd >= 0 && now >= e->until) end_close(e);', ''],
+    ['client', 'end: ... nobody looks at the time', $C, '  if (end >= 0 && (ms < 0 || end < ms)) ms = end;', ''],
+    ['client', 'end: one that has no place is lost', $C, '  if (e->fd >= 0) end_close(e);', ''],
     ['client', 'peer: the two sides may check in different ways', $C, 'q->check != k->want.check || ', ''],
     ['client', 'peer: ... with another ca-file', $C, ' || q->ca_path != k->want.ca_path', ''],
     ['client', 'peer: ... another name', $C, ' || strcmp(q->host, k->want.host) != 0) why', ') why'],
