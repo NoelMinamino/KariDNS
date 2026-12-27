@@ -140,6 +140,7 @@ static struct {
   uint64_t req_id;                        /* 0: free */
   uint32_t later;                         /* ctrl_wire_finish() */
   time_t deadline;
+  bool member;                            /* as ctrl_client_t.park_member */
 } s_remote_park[CTRL_WIRE_PARK];
 
 static void remote_finish(int i, uint16_t status, const char *line) {
@@ -151,11 +152,16 @@ static void remote_finish(int i, uint16_t status, const char *line) {
   g_ctrl_parked--;
 }
 
+static bool reload_not_found(const db_reload_result_t *r) { return !r->ok && strncmp(r->text, "zone not found", 14) == 0; }
+
+bool ctrl_member_reloaded(const db_reload_result_t *r, bool member) { return member && reload_not_found(r); }
+
 bool ctrl_remote_result(const db_reload_result_t *r) {
   for (int i = 0; i < CTRL_WIRE_PARK; i++) {
     if (r->id == 0 || s_remote_park[i].req_id != r->id) continue;
     syslog(LOG_NOTICE, "[Control] reload of a database zone answered: %s", r->text);
-    remote_finish(i, r->ok ? CTL_ST_OK : strncmp(r->text, "zone not found", 14) == 0 ? CTL_ST_NOT_FOUND : CTL_ST_FAILED, r->text);
+    if (ctrl_member_reloaded(r, s_remote_park[i].member)) remote_finish(i, CTL_ST_OK, CTRL_MEMBER_RELOADED);
+    else remote_finish(i, r->ok ? CTL_ST_OK : reload_not_found(r) ? CTL_ST_NOT_FOUND : CTL_ST_FAILED, r->text);
     return true;
   }
   return false;
@@ -170,7 +176,7 @@ void ctrl_remote_timeouts(time_t now) {
   }
 }
 
-/* `rollback <zone> [view] [local]` for the zone entry e (zcfg: its zone { } block, NULL for a zone of the database): the refusals that depend on the kind of
+/* `rollback <zone> [view] [local]` for the zone entry e (zcfg: its zone { } block, NULL for a zone of the database and for a member of a catalog zone): the refusals that depend on the kind of
  * zone, then zone_rollback(); one line of reply. */
 static void ctrl_rollback_zone(const ctrl_cmd_t *x, zone_db_entry_t *e, const zone_config_t *zcfg, bool local) {
   char reply[256];
@@ -201,6 +207,42 @@ static void zone_retransfer_ask(zone_db_entry_t *e) {
   zone_x_t *x = zone_x_need(e);
   if (x) atomic_store_explicit(&x->xfr_retransfer, true, memory_order_release);
   atomic_store_explicit(&e->refresh_now, true, memory_order_release);
+}
+
+/* `reload <zone>` of a zone of the database: the request goes to the loader (view "": every view that takes database zones) and the client is parked until its answer or until tmo
+ * seconds are over.  member: the zone here has this name as a member of a catalog zone (NULL: it is none); it is transferred again, whatever the loader finds.  An error is answered. */
+static void db_reload_park(const ctrl_cmd_t *x, const char *view, const char *zone, bool force, uint32_t tmo, zone_db_entry_t *member) {
+  int place = -1;                         /* of a peer: it is there when there is one for later (CTRL_WIRE_PARK both) */
+  for (int i = 0; x->remote && x->remote->q->later && place < 0 && i < CTRL_WIRE_PARK; i++) if (!s_remote_park[i].req_id) place = i;
+  if (g_ctrl_parked >= CTRL_PARK_MAX || (x->remote && place < 0)) {
+    ctrl_say(x, CTL_ST_BUSY, "ERROR too many reloads are waiting for the database loader; try again later\n");
+    return;
+  }
+  uint64_t id = db_ingest_reload(false, view, zone, force);
+  if (id == 0) {
+    ctrl_say(x, CTL_ST_BUSY, "ERROR cannot queue the reload request for the database loader\n");
+    return;
+  }
+  syslog(LOG_NOTICE, "[Control] Received reload command for database zone: %s (%s%s)%s", zone,
+         view[0] ? "view " : "every view", view, force ? ", force" : "");
+  if (member) {
+    syslog(LOG_NOTICE, "[Control] Triggering retransfer for catalog member %s on reload", member->domain);
+    zone_retransfer_ask(member);
+  }
+  const time_t deadline = time(NULL) + (time_t)tmo;
+  g_ctrl_parked++;
+  if (x->remote) {
+    s_remote_park[place].req_id = id;
+    s_remote_park[place].later = x->remote->q->later;
+    s_remote_park[place].deadline = deadline;
+    s_remote_park[place].member = member != NULL;
+    x->remote->status = CTRL_WIRE_LATER;
+    return;
+  }
+  x->c->state = CTRL_STATE_PARKED;
+  x->c->req_id = id;
+  x->c->park_deadline = deadline;
+  x->c->park_member = member != NULL;
 }
 
 /* D17-2 / B6a: a command about a zone that is not in karidns.conf, which may be a zone of the database.  Returns true
@@ -263,31 +305,7 @@ static bool db_zone_command(const ctrl_cmd_t *x, const char *zone, const char *v
   }
   if (n == 1 && !ctrl_serial_ok(x, info[0].serial)) return true;
   if (is_reload) {
-    int place = -1;                       /* of a peer: it is there when there is one for later (CTRL_WIRE_PARK both) */
-    for (int i = 0; x->remote && x->remote->q->later && place < 0 && i < CTRL_WIRE_PARK; i++) if (!s_remote_park[i].req_id) place = i;
-    if (g_ctrl_parked >= CTRL_PARK_MAX || (x->remote && place < 0)) {
-      ctrl_say(x, CTL_ST_BUSY, "ERROR too many reloads are waiting for the database loader; try again later\n");
-      return true;
-    }
-    uint64_t id = db_ingest_reload(false, view, zone, force);
-    if (id == 0) {
-      ctrl_say(x, CTL_ST_BUSY, "ERROR cannot queue the reload request for the database loader\n");
-      return true;
-    }
-    syslog(LOG_NOTICE, "[Control] Received reload command for database zone: %s (%s%s)%s", zone,
-           all_views ? "every view" : "view ", view, force ? ", force" : "");
-    const time_t deadline = time(NULL) + (time_t)tmo;
-    g_ctrl_parked++;
-    if (x->remote) {
-      s_remote_park[place].req_id = id;
-      s_remote_park[place].later = x->remote->q->later;
-      s_remote_park[place].deadline = deadline;
-      x->remote->status = CTRL_WIRE_LATER;
-      return true;
-    }
-    x->c->state = CTRL_STATE_PARKED;
-    x->c->req_id = id;
-    x->c->park_deadline = deadline;
+    db_reload_park(x, view, zone, force, tmo, NULL);
     return true;
   }
   const dbreg_info_t *zi = &info[0];
@@ -628,6 +646,29 @@ STATIC_TEST int obspage_select(zone_db_snapshot_t *snap, const char *pattern, co
 
 /* ---- the commands ---- */
 
+/* The zone that a command names: lookup_zone_across_views(), and what the database says about a name that a catalog lists too (D17-1: the zone of the database wins in its view).
+ * 0: none that karidns.conf or a catalog has (the database may have it); 2 or more: name the view.  `reload` asks the loader itself (reload_member()). */
+static int ctrl_find_zone(const ctrl_cmd_t *x, zone_db_snapshot_t *snap, server_config_t *cfg, const char *zone, zone_lookup_result_t *lr) {
+  const int n = lookup_zone_across_views(snap, cfg, zone, x->view_arg, lr);
+  if (n != 1 || lr->zcfg || !cfg->database.enabled || !db_ingest_enabled()) return n;
+  dbreg_info_t info[1];
+  if (dbreg_find_info(lr->view_name, zone, info, 1) > 0) return 0;
+  return !x->view_arg && strcmp(x->cmd, "reload") != 0 && dbreg_find_info(NULL, zone, info, 1) > 0 ? 2 : 1;
+}
+
+/* `reload` of a member of a catalog zone: a new transfer, as for any secondary.  The database may have got a zone of its name that the server does not know yet: where its view (or,
+ * without a view in the command, any) takes zones from the database, the loader is asked as well */
+static void reload_member(const ctrl_cmd_t *x, const server_config_t *cfg, const zone_lookup_result_t *lr, const char *zone) {
+  char view[KARIDNS_VIEW_NAME_MAX], why[200];
+  if (cfg->database.enabled && db_ingest_enabled() && db_ingest_pick_view(x->view_arg ? lr->view_name : NULL, view, sizeof(view), why, sizeof(why))) {
+    db_reload_park(x, view, zone, x->want_force, cfg->database.db_reload_timeout ? cfg->database.db_reload_timeout : 30, lr->entry);
+    return;
+  }
+  syslog(LOG_NOTICE, "[Control] Triggering retransfer for catalog member %s on reload", lr->entry->domain);
+  zone_retransfer_ask(lr->entry);
+  ctrl_say(x, CTL_ST_OK, CTRL_MEMBER_RELOADED);
+}
+
 static void cmd_reload(const ctrl_cmd_t *x) {
   char *const arg = x->arg;
   char *const view_arg = x->view_arg;
@@ -639,7 +680,7 @@ static void cmd_reload(const ctrl_cmd_t *x) {
     zone_db_snapshot_t *snap = acquire_retained_zone_snapshot();
     server_config_t *active = acquire_config_snapshot();
     zone_lookup_result_t lr = {0};
-    int nmatches = lookup_zone_across_views(snap, active, canon_arg, view_arg, &lr);
+    int nmatches = ctrl_find_zone(x, snap, active, canon_arg, &lr);
     if (nmatches == 0) {
       if (db_zone_command(x, canon_arg, view_arg, want_force)) {
         /* answered or parked (D17-2) */
@@ -651,6 +692,8 @@ static void cmd_reload(const ctrl_cmd_t *x) {
       ctrl_say(x, CTL_ST_AMBIGUOUS_VIEW, "ERROR zone exists in multiple views; specify view (e.g. 'reload <zone> <view>')\n");
     } else if (lr.entry && !ctrl_serial_ok(x, (uint32_t)lr.entry->serial)) {
       /* answered */
+    } else if (lr.entry && !lr.zcfg) {
+      reload_member(x, active, &lr, canon_arg);
     } else if (lr.entry && lr.zcfg) {
       syslog(LOG_NOTICE, "[Control] Received targeted reload command for zone: %s", canon_arg);
       if (lr.zcfg->type && (strcmp(lr.zcfg->type, "master") == 0 || strcmp(lr.zcfg->type, "primary") == 0)) {
@@ -873,7 +916,7 @@ static void cmd_zonestatus(const ctrl_cmd_t *x) {
   zone_db_snapshot_t *snap = acquire_retained_zone_snapshot();
   server_config_t *active_cfg = acquire_config_snapshot();
   zone_lookup_result_t lr = {0};
-  int nmatches = lookup_zone_across_views(snap, active_cfg, canon_arg, view_arg, &lr);
+  int nmatches = ctrl_find_zone(x, snap, active_cfg, canon_arg, &lr);
   if (nmatches == 0) {
     if (!db_zone_command(x, canon_arg, view_arg, false)) {
       syslog(LOG_ERR, "[Control] Command 'zonestatus' failed: zone '%s' not found", canon_arg);
@@ -1186,7 +1229,7 @@ static void cmd_notify(const ctrl_cmd_t *x) {
   zone_db_snapshot_t *snap = acquire_retained_zone_snapshot();
   server_config_t *active_cfg = acquire_config_snapshot();
   zone_lookup_result_t lr = {0};
-  int nmatches = lookup_zone_across_views(snap, active_cfg, canon_arg, view_arg, &lr);
+  int nmatches = ctrl_find_zone(x, snap, active_cfg, canon_arg, &lr);
   if (nmatches == 0) {
     if (!db_zone_command(x, canon_arg, view_arg, false)) {
       syslog(LOG_ERR, "[Control] Command 'notify' failed: zone '%s' not found", canon_arg);
@@ -1214,7 +1257,7 @@ static void cmd_retransfer(const ctrl_cmd_t *x) {
   zone_db_snapshot_t *snap = acquire_retained_zone_snapshot();
   server_config_t *active_cfg = acquire_config_snapshot();
   zone_lookup_result_t lr = {0};
-  int nmatches = lookup_zone_across_views(snap, active_cfg, canon_arg, view_arg, &lr);
+  int nmatches = ctrl_find_zone(x, snap, active_cfg, canon_arg, &lr);
   if (nmatches == 0) {
     if (!db_zone_command(x, canon_arg, view_arg, false)) {
       syslog(LOG_ERR, "[Control] Command 'retransfer' failed: zone '%s' not found", canon_arg);
@@ -1250,7 +1293,7 @@ static void cmd_rollback(const ctrl_cmd_t *x) {
   zone_db_snapshot_t *snap = acquire_retained_zone_snapshot();
   server_config_t *active_cfg = acquire_config_snapshot();
   zone_lookup_result_t lr = {0};
-  int nmatches = lookup_zone_across_views(snap, active_cfg, canon_arg, view_arg, &lr);
+  int nmatches = ctrl_find_zone(x, snap, active_cfg, canon_arg, &lr);
   if (nmatches == 0) {
     if (!db_zone_command(x, canon_arg, view_arg, want_force)) {
       syslog(LOG_ERR, "[Control] Command 'rollback' failed: zone '%s' not found", canon_arg);
@@ -1258,7 +1301,7 @@ static void cmd_rollback(const ctrl_cmd_t *x) {
     }
   } else if (nmatches > 1) {
     ctrl_say(x, CTL_ST_AMBIGUOUS_VIEW, "ERROR zone exists in multiple views; specify view (e.g. 'rollback <zone> <view>')\n");
-  } else if (lr.entry && lr.zcfg) {
+  } else if (lr.entry) {
     ctrl_rollback_zone(x, lr.entry, lr.zcfg, want_force);
   } else {
     ctrl_say(x, CTL_ST_NOT_FOUND, "ERROR zone not found\n");
