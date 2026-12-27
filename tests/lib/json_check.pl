@@ -151,7 +151,9 @@ sub check_schema {
     for my $z (@{ $doc->{zones} }) {
         fail("zones[$i] is not an object") unless ref $z eq 'HASH';
         for my $k (qw(zone view file format result errors warnings)) { fail("zones[$i] has no $k") unless exists $z->{$k}; }
-        fail("zones[$i] has unexpected keys") if keys %$z != 7;
+        my $has_id = exists $z->{content_id};                                   # karicheck zone --content-id
+        fail("zones[$i] has unexpected keys") if keys %$z != ($has_id ? 9 : 7);
+        fail("zones[$i].content_id / content_settings") if $has_id && !(is_str($z->{content_id}) && $z->{content_id} =~ /^[0-9a-f]{96}$/ && ref $z->{content_settings} eq 'JSON::PP::Boolean');
         fail("zones[$i].zone is not a string") unless is_str($z->{zone});
         for my $k (qw(view file)) { fail("zones[$i].$k is neither a string nor null") unless !defined $z->{$k} || is_str($z->{$k}); }
         fail("zones[$i].format") unless is_str($z->{format}) && $z->{format} =~ /^(bind|tinydns|database)$/;

@@ -266,6 +266,8 @@ X (ZONE_NSEC_NEXT, "zone.nsec.next", 'W', "an NSEC record does not name the next
 X (ZONE_NSEC_NOT_CLOSED, "zone.nsec.not-closed", 'W', "the last NSEC record of the chain does not name the apex")
 X (ZONE_NSEC_MISSING, "zone.nsec.missing", 'W', "a name with authoritative data or a delegation has no NSEC record in a zone with an NSEC chain")
 X (ZONE_NSEC_BITMAP, "zone.nsec.bitmap", 'W', "the type bitmap of an NSEC record does not match the types at its owner")
+X (ZONE_CONTENT_ID, "zone.content-id", 'E', "the content id of the zone cannot be computed (--content-id)")
+X (ZONE_CONTENT_ID_ACL, "zone.content-id-acl", 'W', "the settings of the content id cannot say the allow-transfer of the zone: they let fewer clients in, or nobody (--content-id)")
 X (ZONE_TTL_INCONSISTENT, "zone.ttl.inconsistent", 'W', "the records of an RRset have different TTLs (RFC 2181 section 5.2)")
 X (ZONE_TTL_INCONSISTENT_VISIBILITY, "zone.ttl.inconsistent-visibility", 'W', "restricted and unrestricted records of an RRset have different TTLs")
 X (ZONE_ALIAS_PRESENT, "zone.alias.present", 'I', "the zone has ALIAS records")

@@ -4778,10 +4778,21 @@ The connection leaves from the address a UDP NOTIFY would leave from: the
 Transfer and NOTIFY options). Like a transfer, it is made by the connect broker,
 not by the sandboxed Backend (which may not \fBconnect()\fR), and it runs in a
 thread of its own so that nothing waits for a slow peer: at most 64 exchanges
-run at a time and the others wait their turn in the table of pending
-NOTIFYs. \fBnotify\-rate\fR counts the first message of an exchange like a first
-UDP message. \fBkarictl observatory\fR counts the NOTIFY once (\fBSent\fR),
-whichever transport it used.
+run at a time, 4 with a target that has not answered yet, then 12 (48 when no
+other target waits), and the others wait in a list of their target. A target
+that answers gets the NOTIFY of every zone, however slow it is, also when it
+leaves some without an answer. One that has answered nothing for 3 s is asked
+with three more; when these fail too, or get no answer within
+\fBnotify\-tcp\-timeout\fR (5 s at least), it has one exchange at a time until
+it answers again. The other targets of the same zones do not wait for it: 1024
+zones wait aside for it (4096 for all targets), and when it answers, they are
+sent. What is more than that, or has waited 10 minutes for a target that is
+still silent, is not sent to it: a line in the log (\fBnotify.failed\fR, once a
+minute for each target) has the number, and the target finds those changes at
+its next refresh. After a reload what waits is made again from the new
+configuration (key, source, targets). \fBnotify\-rate\fR counts the first
+message of an exchange like a first UDP message. \fBkarictl observatory\fR
+counts the NOTIFY once (\fBSent\fR), whichever transport it used.
 .PP
 .RS 2
 .nf

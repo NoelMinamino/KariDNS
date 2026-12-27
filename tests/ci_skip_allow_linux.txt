@@ -6,6 +6,7 @@ tests/run_karicheck_database_conf_test.sh	^SKIP: karicheck or karidns-dbloader i
 tests/run_karicheck_db_test.sh	^SKIP: karicheck or karidns-dbloader is not built
 tests/run_karicheck_json_test.sh	^\[SKIP\] karidns-dbloader with the SQLite3 driver
 tests/run_karicheck_unknown_statement_test.sh	^SKIP: \./karidns is not built
+tests/run_karicheck_content_id_test.sh	^ *\[SKIP\] karidns or dag is not built
 # the test that every message code is printed by some test includes the codes of karictl, which does not build on Linux (sys/ucred.h)
 tests/run_karicheck_codes_test.sh	^SKIP: .*/karicheck-codelog is not built
 # BIND 9.20 is not in Ubuntu 24.04 (9.18); ldns-signzone is not installed: comparisons with another program, the same on every system

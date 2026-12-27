@@ -67,6 +67,7 @@ test_xfr_opts	0
 test_xfr_store	6
 test_zone_dir	0
 test_zone_image	23
+test_zone_krs	2
 test_zone_import	42
 test_zone_parser_paths	0
 test_zone_text	1
@@ -315,6 +316,7 @@ tests/run_karicheck_db_test.sh	39
 tests/run_karicheck_deep_rules_test.sh	0
 tests/run_karicheck_glue_test.sh	0
 tests/run_karicheck_json_test.sh	6
+tests/run_karicheck_content_id_test.sh	5
 tests/run_karicheck_low_l4_test.sh	1
 tests/run_karicheck_matrix_test.sh	1
 tests/run_karicheck_nsec_soa_test.sh	0
@@ -356,6 +358,7 @@ tests/run_mx_srv_glue_test.sh	2
 tests/run_name_escape_test.sh	3
 tests/run_nonroot_startup_test.sh	2
 tests/run_not_ready_answer_test.sh	5
+tests/run_notify_silent_target_test.sh	130
 tests/run_notify_source_test.sh	2
 tests/run_nsec3_nxdomain_perf_test.sh	0
 tests/run_nsec3_owner_query_test.sh	5

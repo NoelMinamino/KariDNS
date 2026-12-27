@@ -9231,6 +9231,35 @@ static void *mock_broker_thread(void *arg) {
     return NULL;
 }
 static void test_alarm_noop(int sig) { (void)sig; }
+/* 0.8: a connection over TCP that fails uses up no timer of the process (dns_fd_guard.h: there are 32, and each stays when its thread is gone): 40 threads fail, and the next one can still have one */
+static void *broker_refused_thread(void *arg) {
+    assert(broker_connect(AF_INET, SOCK_DGRAM, arg, sizeof(struct sockaddr_in)) == -1);
+    return NULL;
+}
+static void *fdg_thread(void *arg) {
+    const bool on = fdg_begin();
+    fdg_end(on);
+    *(bool *)arg = on;
+    return NULL;
+}
+static void test_broker_refused_timers(struct sockaddr_in *sin) {
+    pthread_t th, br;
+    bool on = false;
+    for (int i = 0; i < 40; i++) {
+        int sp[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+        g_broker_sock = sp[0];
+        mock_broker_t m = { sp[1], 0 };
+        assert(pthread_create(&br, NULL, mock_broker_thread, &m) == 0 && pthread_create(&th, NULL, broker_refused_thread, sin) == 0);
+        pthread_join(th, NULL);
+        pthread_join(br, NULL);
+        close(sp[0]);
+        close(sp[1]);
+    }
+    assert(pthread_create(&th, NULL, fdg_thread, &on) == 0);
+    pthread_join(th, NULL);
+    assert(on);
+}
 static void test_broker_connect_reply_handling(void) {
     printf("[TEST] Server Core: broker_connect_opts keeps request and reply in step...\n");
     struct sockaddr_in sin;
@@ -9239,6 +9268,7 @@ static void test_broker_connect_reply_handling(void) {
     sin.sin_port = htons(53);
     sin.sin_addr.s_addr = htonl(0x7F000001);
     int saved = g_broker_sock;
+    test_broker_refused_timers(&sin);
     for (int mode = 0; mode < 3; mode++) {
         int sp[2];
         assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
