@@ -26,7 +26,15 @@ static int slow_fsync(int fd) {
     return fsync(fd);
 }
 #define fsync(fd) slow_fsync(fd)
+/* a process that is held between its look for a key and the key it makes */
+static unsigned g_rand_ms;
+static int slow_rand(uint8_t *p, size_t n) {
+    if (g_rand_ms) usleep(g_rand_ms * 1000);
+    return ctl_rand(p, n);
+}
+#define ctl_rand(p, n) slow_rand(p, n)
 #include "../src/ctrld/ctrl_client.c"
+#undef ctl_rand
 #undef fsync
 #include "../src/ctrld/ctrl_call.c"
 #define usage main_usage
@@ -374,6 +382,22 @@ static void state_directory(void) {
     WANT(run("keygen --name a", NULL, NULL) == 2 && strstr(R.err, "damaged"));
     CHECK(unsetenv("HOME") == 0);
     WANT(run("keygen --name a", NULL, NULL) == 2 && strstr(R.err, "HOME is not set"));
+}
+
+/* Four processes find no key at the same time: there is one key in the end, and all four say its fingerprint */
+static void first_key_of_several(void) {
+    char args[200], first[100];
+    proc_t p[4];
+    snprintf(args, sizeof(args), "keygen --name web1 --state-dir %s/several", g_top);
+    g_rand_ms = 500;
+    for (int i = 0; i < 4; i++) p[i] = begin(args);
+    g_rand_ms = 0;
+    for (int i = 0; i < 4; i++) {
+        WANT(end(&p[i]) == 0 && strncmp(R.out, "Key fingerprint of this host: ", 30) == 0);
+        if (i == 0) snprintf(first, sizeof(first), "%.60s", R.out);
+        WANT(strncmp(R.out, first, 60) == 0);
+    }
+    WANT(run(args, NULL, NULL) == 0 && strncmp(R.out, first, 60) == 0);
 }
 
 /* waits until the client has put its question, and gives the name it proposes */
@@ -820,6 +844,7 @@ int main(void) {
     RUN(profiles);
     RUN(profile_into_a_pipe);
     RUN(state_directory);
+    RUN(first_key_of_several);
     RUN(terminal);
     RUN(enrollment);
     RUN(call_input);
