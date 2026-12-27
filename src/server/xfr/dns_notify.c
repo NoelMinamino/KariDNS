@@ -329,7 +329,7 @@ static struct {
   tcp_target_t *target;
   uint32_t question;                 /* tcp_target_t.question when it is one of those, else 0 */
   int64_t start_ms, before_ms;       /* when it began; tcp_target_t.question_ms before it */
-  notify_tcp_job_t *back;            /* NOT_ASKED (`tls`: karidns-tls could not be asked for a connection): nothing was sent, and the NOTIFY goes back to the list */
+  notify_tcp_job_t *back;            /* the NOTIFY goes back to the list (else NULL).  NOT_ASKED: nothing was sent (`tls`: karidns-tls could not be asked for a connection) */
 } g_tcp_place[NOTIFY_TCP_MAX];
 static _Atomic bool g_tcp_wanted; /* a NOTIFY waits for a place: the end of an exchange wakes the control thread */
 
@@ -408,14 +408,17 @@ static void *notify_tcp_thread(void *arg) {
   sockaddr_to_text(&p->dest, a, sizeof(a));
   const int place = job->place;
   int end = TCP_PLACE_FAILED;
+  bool back = false;                       /* the NOTIFY is not done with: it goes back to its list */
   char over[sizeof(p->via.tls) + 32] = " over TCP";
   if (p->via.way == PEER_TLS) snprintf(over, sizeof(over), " over TLS (tls '%s')", p->via.tls);
   for (int attempt = 1; attempt <= job->tries; attempt++) {
     char why[192];
     unsigned rcode = 0;
     bool later;
-    if (p->gen != peer_conf_gen()) {                     /* (a reload since: the target may have a `tls` now, or another key.  Also between the two attempts of tcp-only) */
-      end = TCP_PLACE_NOT_ASKED;
+    if (p->gen != peer_conf_gen()) {                     /* (a reload since: the target may have a `tls` now, or another key.  Also between the two attempts of tcp-only: then the
+                                                          * first one has failed, and that counts: else reloads that come as often as the attempts end would never show that a target is quiet) */
+      end = attempt > 1 ? TCP_PLACE_FAILED : TCP_PLACE_NOT_ASKED;
+      back = true;
       break;
     }
     if (notify_tcp_attempt(p, job->known, &rcode, why, sizeof(why), &later)) {
@@ -431,7 +434,7 @@ static void *notify_tcp_thread(void *arg) {
     if (attempt < job->tries) syslog(LOG_NOTICE, "[Notify] zone '%s': NOTIFY to %s%s failed: %s: retrying over TCP", p->domain, a, over, why);
     else syslog(LOG_WARNING, "[Notify] (notify.failed) zone '%s': NOTIFY to %s%s failed: %s", p->domain, a, over, why);
   }
-  if (end == TCP_PLACE_NOT_ASKED) g_tcp_place[place].back = job;      /* (notify_tcp_ends() has it from the store of the state on) */
+  if (back || end == TCP_PLACE_NOT_ASKED) g_tcp_place[place].back = job;      /* (notify_tcp_ends() has it from the store of the state on) */
   else notify_job_free(job);
   const bool wanted = atomic_load_explicit(&g_tcp_wanted, memory_order_relaxed);      /* (one that is missed waits for the next tick) */
   atomic_store_explicit(&g_tcp_place[place].state, end, memory_order_release);
@@ -672,10 +675,18 @@ static bool notify_tcp_add(const notify_pending_t *p, int tries, time_t now) {
   return true;
 }
 
-/* Place k has ended without anything being tried: what was noted at its start is taken back, and its NOTIFY goes back to where it was in the list, unless a newer one of its zone waits already */
+/* The NOTIFY of place k goes back to where it was in the list, unless a newer one of its zone waits already */
 static void notify_tcp_back(tcp_target_t *t, int k) {
   notify_tcp_job_t *const job = g_tcp_place[k].back;
   g_tcp_place[k].back = NULL;
+  if (!job) return;
+  tcp_wait_t *const w = *tcp_wait_same(t, &job->p) ? NULL : tcp_wait_new(&job->p, job->tries, job->order, job->at_ms);
+  if (w) tcp_wait_back(t, w);
+  notify_job_free(job);
+}
+
+/* Place k has ended without anything being tried: what was noted at its start is taken back */
+static void notify_tcp_not_asked(tcp_target_t *t, int k) {
   if (g_tcp_place[k].question == t->question) {
     t->asked--;
     if (t->question_ms == g_tcp_place[k].start_ms) t->question_ms = g_tcp_place[k].before_ms;
@@ -686,13 +697,10 @@ static void notify_tcp_back(tcp_target_t *t, int k) {
       if (g_tcp_place[i].target == t && atomic_load_explicit(&g_tcp_place[i].state, memory_order_relaxed) == TCP_PLACE_BUSY && (t->asked_ms == 0 || g_tcp_place[i].start_ms < t->asked_ms))
         t->asked_ms = g_tcp_place[i].start_ms;
   }
-  if (job->p.gen == peer_conf_gen()) {                   /* (else that is the reason, and nothing about karidns-tls) */
+  if (g_tcp_place[k].back->p.gen == peer_conf_gen()) {   /* (else that is the reason, and nothing about karidns-tls) */
     t->later_ms = tcp_now() + NOTIFY_TCP_LATER_MS;
     if (t->away_ms == 0) t->away_ms = tcp_now();
   }
-  tcp_wait_t *const w = *tcp_wait_same(t, &job->p) ? NULL : tcp_wait_new(&job->p, job->tries, job->order, job->at_ms);
-  if (w) tcp_wait_back(t, w);
-  notify_job_free(job);
 }
 
 /* The exchanges that have ended since the last call; first the failed ones: an answer beside them counts more.  false: none has ended */
@@ -705,10 +713,9 @@ static bool notify_tcp_ends(void) {
       any = true;
       tcp_target_t *const t = g_tcp_place[k].target;
       t->busy--;
-      if (end == TCP_PLACE_NOT_ASKED) {
-        notify_tcp_back(t, k);
-        continue;
-      }
+      if (end == TCP_PLACE_NOT_ASKED) notify_tcp_not_asked(t, k);
+      notify_tcp_back(t, k);
+      if (end == TCP_PLACE_NOT_ASKED) continue;
       t->away_ms = 0;
       if (end == TCP_PLACE_ANSWERED) {
         t->answered = true;

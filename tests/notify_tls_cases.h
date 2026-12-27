@@ -388,6 +388,34 @@ static void test_notify_reload_way(void) {
     nl_answer(i, PB_OK);
     wait_idle();
     nt_teardown();
+    /* a reload each time before the first of the two attempts fails: these are failures all the same, and it is seen that the target is quiet.  (Else its list holds up the zones of the others) */
+    static const char *const dead[] = { "192.0.2.90" };
+    z = nt_conf_setup(dead, 1, 0);
+    int dead0 = atomic_load(&g_peer_n);
+    for (i = 0; i < 12; i++) nt_conf(z, i);
+    for (int round = 0; round < 3; round++) {
+        if (!nt_flight(round < 2 ? 4 : 1)) printf("  round %d\n", round);
+        const int n = round < 2 ? 4 : 1;
+        assert(notify_tcp_in_flight() == n);
+        for (i = 0; i < n; i++) assert(peer_wait(dead0 + i) >= 0);      /* (all of them are in their first attempt) */
+        nt_cfg.generation++;
+        notify_tcp_reload(nt_conf_again);
+        for (i = 0; round < 2 && i < n; i++) close(atomic_exchange(&g_peer_fd[dead0 + i], -2));
+        if (round < 2) wait_idle();
+        dead0 += n;
+        if (round < 2) notify_retransmit_due(time(NULL));
+    }
+    atomic_store(&g_broker_on, 0);
+    g_conf_n = 0;                                          /* (it is gone: so is what waits for it) */
+    nt_cfg.generation++;
+    notify_tcp_reload(nt_conf_again);
+    for (i = 0; i < PEERS_MAX; i++)
+        if (i < atomic_load(&g_peer_n) && g_peer_last[i] == 90 && atomic_load(&g_peer_fd[i]) >= 0) close(atomic_exchange(&g_peer_fd[i], -2));
+    wait_idle();
+    notify_retransmit_due(time(NULL));
+    assert(notify_tcp_in_flight() == 0);
+    atomic_store(&g_broker_on, 1);
+    nt_teardown();
     /* UDP: its next message.  One target has a `tls` now, the other is as it was, then gone; and a zone that cannot be looked at waits */
     nt_dgram_t dg[4];
     size_t dl[4];

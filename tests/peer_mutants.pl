@@ -62,6 +62,8 @@ my @m = (
     ['notify', 'reload: both, as it was before', $N, '    if (t->first->gen != gen) {', '    if (0) {', "  if (g_again) return;     ", '  if (0) return;     ', "  for (tcp_target_t *t = g_tcp_targets; t; t = t->next)\n    for (tcp_wait_t *w; (w = t->old) != NULL;) {", "  for (tcp_target_t *t = g_tcp_targets; t; t = t->next) { t->first = t->old; t->old = NULL; for (tcp_wait_t *w = t->first; w; w = w->next) { t->last = &w->next; t->waiting++; g_tcp_waiting++; } }\n  for (tcp_target_t *t = g_tcp_targets; t; t = t->next)\n    for (tcp_wait_t *w; t->first && (w = t->first)->gen != peer_conf_gen() && (w = tcp_wait_pop(t));) { t->old = w->next;"],
     ['notify', 'reload: the second attempt goes out as the first', $N, '    if (p->gen != peer_conf_gen()) {  ', '    if (0) {  '],
     ['notify', 'udp: the NOTIFY of before goes on beside one over TLS', $N, "        notify_slot_release(p);\n        break;", "        break;"],
+    ['notify', 'reload: a first attempt that failed does not count', $N, '      end = attempt > 1 ? TCP_PLACE_FAILED : TCP_PLACE_NOT_ASKED;', '      end = TCP_PLACE_NOT_ASKED;'],
+    ['notify', 'reload: ... and its NOTIFY is lost', $N, "      back = true;\n", ''],
     ['notify', 'reload: the next datagram', $N, ' || !notify_udp_still(p, now)) continue;', ') continue;'],
     ['notify', 'reload: ... to a target that is gone', $N, 'if (r == AGAIN_UNKNOWN || (r == AGAIN_DONE && via.way == p->via.way)) {', 'if (r == AGAIN_UNKNOWN || r == AGAIN_GONE || (r == AGAIN_DONE && via.way == p->via.way)) {'],
     ['notify', 'reload: ... of a zone that cannot be looked at', $N, "  if (r == AGAIN_LATER) {\n    p->next_time", "  if (0) {\n    p->next_time"],
