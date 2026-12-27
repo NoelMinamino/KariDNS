@@ -209,12 +209,14 @@ static void slow_server(void) {
     u_told(&U[1]);
     B.deaf_at_zone = true;
     UNTIL(B.deaf, 20);
+    u_set(&U[0], 0, 5, 3, 100);                  /* (a new manifest comes meanwhile, and has to wait: so there is no FRESH either) */
+    u_told(&U[0]);
     const uint64_t turns = g_turns;
     run(100 * CTL_SEC);
     printf("    %llu turns in 100 s of a server that does not read\n", (unsigned long long)(g_turns - turns));
     CHECK(g_turns - turns < 100000 && ctrl_subs_waiting(R));
     B.deaf = B.deaf_at_zone = false;
-    CHECK(until_same(x, &U[0], 0, 60 * CTL_SEC) && x->link_up == 0);     /* (an object was on its way all the time: no reason to leave) */
+    CHECK(until_same(x, &U[0], 0, 60 * CTL_SEC) && x->link_up == 0 && U[1].rpcs == 0);       /* (an object was on its way all the time: no reason to leave) */
     world_end();
 }
 
