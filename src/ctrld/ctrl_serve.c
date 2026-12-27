@@ -294,6 +294,13 @@ static void records_go_on(ctrl_serve_t *s) {
     rest_arm(s, false);
 }
 
+/* room for another datagram of a session.  A session that is told so makes none: one that is made and then dropped here would count as lost on the way, and halve its window */
+static bool cb_may_send(void *arg) {
+    ctrl_serve_t *const s = arg;
+    if (s->rest_at < s->rest_len) records_go_on(s);
+    return s->rest_len == 0;
+}
+
 static void cb_send(void *arg, const ctl_addr_t *to, const ctl_addr_t *from, const uint8_t *d, size_t len) {
     ctrl_serve_t *const s = arg;
     const bool answer = d[0] == CTL_HS2 || d[0] == CTL_EN2;
@@ -307,12 +314,7 @@ static void cb_send(void *arg, const ctl_addr_t *to, const ctl_addr_t *from, con
         return;
     }
     s->rest_len = ctl_txrec_put(s->rest, &r, d);
-    s->rest_at = record_write(s, s->rest, s->rest_len);
-    if (s->rest_at == 0) {
-        s->rest_len = 0;
-        s->tx_full++;
-        return;
-    }
+    s->rest_at = record_write(s, s->rest, s->rest_len);                  /* (what the pipe does not take now, or nothing of it, waits as the rest) */
     if (answer) s->tx_handshake++;
     else s->tx_session++;
     if (s->rest_at < s->rest_len) rest_arm(s, true);
@@ -774,7 +776,7 @@ static int peers_load(ctrl_serve_t *s, ctl_now_t now) {
 
 static int state_load(ctrl_serve_t *s) {
     static uint8_t replay[CTL_REPLAY_FILE];
-    static const ctl_resp_cb_t CB = { .send = cb_send, .allowed = cb_allowed, .save_peers = cb_save_peers, .save_server = cb_save_server, .write_replay = cb_write_replay, .exec = cb_exec, .session_end = cb_session_end, .log = cb_log };
+    static const ctl_resp_cb_t CB = { .send = cb_send, .may_send = cb_may_send, .allowed = cb_allowed, .save_peers = cb_save_peers, .save_server = cb_save_server, .write_replay = cb_write_replay, .exec = cb_exec, .session_end = cb_session_end, .log = cb_log };
     char err[PATH_MAX + 200];
     st_key_t k;
     size_t have;

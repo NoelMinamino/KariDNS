@@ -1097,7 +1097,7 @@ Both are children of the manager, each with its own binary, its own `fork` + `ex
 ```
 
 - FLUSH: the helper writes one byte to the flush pipe when every earlier record has been sent or dropped (used by 10.3). There is one FLUSH at a time; any other byte on the flush pipe ends the pair.
-- A datagram for which the pipe has no room is dropped; loss recovery handles it. A write can also take a part of a record, because a record is longer than `PIPE_BUF`. The writer then finishes this record before anything else, and drops new datagrams until it is out.
+- While the pipe has no room, no datagram of a session is made: one that is made and then dropped would count as lost on the way, and halve the window. The writer goes on when the pipe can be written. A datagram that is made all the same, an answer to a handshake, is dropped then, and the other side asks again. A write can also take a part of a record, because a record is longer than `PIPE_BUF`. The writer then finishes this record before anything else, and drops new datagrams until it is out.
 - A header that is not valid ends the helper: there is no place at which the stream could be picked up again.
 - A send that gives EAGAIN is dropped as well.
 
