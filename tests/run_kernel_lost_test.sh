@@ -33,6 +33,12 @@ check 1 "the queue dropped but the server counted 2 drops: the server's, not the
 mkctl "$T/ctlnone" 'ipcworker.0.queries=7'
 check 1 "the queue dropped, karictl names no ipc.dropped.total: not decided, so not the kernel's" "$T/grew" "$T/ctlnone"
 check 1 "the queue dropped, karictl does not exist: not decided, so not the kernel's" "$T/grew" "$T/nope"
+echo 2 > "$T/grew/ipcd"
+check 0 "the queue dropped, the server had counted its 2 drops before the try: lost in the kernel" "$T/grew" "$T/ctl2"
+check 1 "the queue dropped, the server counts another number than before the try: not the kernel's" "$T/grew" "$T/ctl0"
+: > "$T/grew/ipcd"
+check 1 "the queue dropped, the server's number before the try is not known and is not 0 now: not decided" "$T/grew" "$T/ctl2"
+rm "$T/grew/ipcd"
 snap nosnap "";    SYSCTL_NOW=9;  check 1 "no snapshot of the counter: not decided" "$T/nosnap"
 snap lower 9;      SYSCTL_NOW=5;  check 1 "the counter went down (a reboot): not the kernel's" "$T/lower"
 snap nosysctl 5;   SYSCTL_NOW=none; check 1 "the host has no such counter (not FreeBSD): never" "$T/nosysctl"
