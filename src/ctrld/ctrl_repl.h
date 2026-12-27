@@ -18,6 +18,8 @@
 
 #define REPL_TYPES 3
 #define REPL_JOBS 8                              /* batches that are waited for */
+#define REPL_FDS 16                              /* descriptors that no transfer takes: for the files of the feeds, the batch that is made, `peers` and karictl */
+#define REPL_AGAIN (100 * CTL_MSEC)              /* when there is none all the same, a manifest is gone on with after this */
 #define REPL_BATCHES 256                         /* that are there */
 #define REPL_ZONES 500                           /* of a plan */
 #define REPL_BATCH_MAX (16u << 20)               /* octets of the streams of a batch */
@@ -25,8 +27,9 @@
 #define REPL_WAITS 6                             /* REPL_HEAD of a peer that wait */
 #define REPL_WAIT_MAX 60000                      /* milliseconds */
 #define REPL_FETCHES 2                           /* objects that a peer fetches at the same time, over all its sessions */
+#define REPL_UNREAD (1 * CTL_SEC)                /* a root or a bucket that was not read to its end holds its place so long */
 #ifndef REPL_SPOOL_MAX                           /* (a unit test has a smaller one) */
-#define REPL_SPOOL_MAX (1ull << 30)              /* octets of all batches; a peer can have ordered half of them */
+#define REPL_SPOOL_MAX (1ull << 30)              /* octets of all batches; a peer can have ordered half of them, and fetch half of them at a time */
 #endif
 #define REPL_SPOOL_FREE (64ull << 20)            /* so much of the file system stays free, or a tenth of it */
 #ifndef REPL_LATE

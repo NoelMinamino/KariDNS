@@ -1068,14 +1068,17 @@ A server gives zones to other servers as **feeds** (docs/krs1-spec.md). A peer a
 | Operation | Request | Answer |
 |---|---|---|
 | REPL_HEAD | MANIFEST: the one that the peer has processed, if any; WAIT: at most 60,000, else 0 | MANIFEST: the present one; missing while the feed has had no whole set. It comes at once when it is another one than in the request, else after WAIT |
-| REPL_CHANGES | MANIFEST | MANIFEST: the one that these changes lead to; ZONES: the changes, in their order. PRECONDITION: the server does not know any more what has changed since then, and the peer compares root and buckets |
+| REPL_CHANGES | MANIFEST | MANIFEST: the one that these changes lead to; ZONES: the changes, in their order. PRECONDITION: the server does not know any more what has changed since then, or this manifest is older than the time of the peer in the feed, and the peer compares root and buckets |
 | REPL_PLAN | ZONES: 1 to 500 | BATCH and ZONES: what is in it. Without them nothing of the plan is there any more |
 
 - **An entry of ZONES** begins with the name of the zone, in wire form and lower case (docs/krs1-spec.md 8.1). REPL_CHANGES: state (1), as in KRM1, or 2: the zone has left the feed; and only with state 0 serial (4), size (8), content id (48). REPL_PLAN, request: the content id that is wanted (48), the one that the peer has, or zeros (48); in the order of KRM1 and each name once, else BAD_REQUEST. REPL_PLAN, answer: the content id that the zone has in the batch (48).
 - **An answer can be a part.** REPL_CHANGES has at most 64 KiB and ends at a manifest: the peer asks again from there. A batch has streams of 16 MiB at most, and a zone with a stream above 1 MiB is a batch of its own; what is left out is asked for again.
 - **A zone that no batch can hold** (512 MiB as it is packed) is unavailable in the manifests from then on, until it has another version. A plan that finds no room in the spool is answered with BUSY.
-- **A zone in a batch is the one of now**, which can be another one than the one that was wanted: a zone that changes all the time would never arrive otherwise. The answer and the batch say its id. A manifest with this id follows.
-- **Limits per peer:** a REPL_HEAD for the same feed takes the place of the one before; 6 can wait; one REPL_PLAN at a time, until its batch is there or was given up; two transfers of these objects at a time over all sessions. Above that: BUSY.
+- **A zone in a batch is the one of now**, which can be another one than the one that was wanted: a zone that changes all the time would never arrive otherwise. The answer and the batch say its id. A manifest with this id follows. What the peer says that it wants or has therefore decides nothing yet: two plans with the same names are one.
+- **Only a manifest says that a zone has gone.** A zone that a plan leaves out, or that is broken in a batch, could not be read, did not fit or has gone: the peer keeps what it has and compares with the manifest.
+- **Who can fetch a batch:** a peer that was in the feed when it was made, or whose own plan was answered with it, as long as every zone in it is in this feed. Everybody else gets NOT_FOUND, also with the right id.
+- **While the next manifest is made** a bucket gets BUSY, and a plan waits: no answer has one zone of the old manifest and another one of the new one.
+- **Limits per peer:** a REPL_HEAD for the same feed takes the place of the one before; 6 can wait; one REPL_PLAN at a time, until its batch is there or was given up; two transfers of these objects at a time over all sessions, whose batches have 512 MiB together at most. A root or a bucket that was not read to its end keeps its place for a second more, because it was packed and hashed for nothing; so a peer whose line broke goes on at once with its other place. Above that: BUSY, and the peer asks again after a second or later.
 
 | Object type | Name | `object_id` | Content |
 |---|---|---|---|
@@ -1332,7 +1335,7 @@ Two more pipes between the Backend and `karidns-ctrl`, made and handed over with
 | 6 COMPLETE | Backend | feed (2), reserved (2). **What was said of this feed until here is a whole set**: only now can it be given to peers |
 | 7 BEGIN | Backend | token (8) |
 | 8 DATA | Backend | token (8), 1 to 65,536 octets of a KRS1 stream |
-| 9 END | Backend | token (8), status (1): 0 whole, 1 the zone is not there, 2 it could not be written; reserved (3), size (8), content id (48) |
+| 9 END | Backend | token (8), status (1): 0 whole, 1 the zone is not there, 2 it could not be read or written, which says nothing about the feed; reserved (3), size (8), content id (48) |
 | 10 WANT | `karidns-ctrl` to Backend | token (8), feed (2), reserved (6), the content id wanted (48), the one that the peer has, or 0 (48), name |
 | 11 CANCEL | `karidns-ctrl` | token (8) |
 
@@ -1341,7 +1344,8 @@ Two more pipes between the Backend and `karidns-ctrl`, made and handed over with
 - **One stream at a time.** Every WANT gets one END, with a BEGIN and DATA before it when the zone is there; only then comes the next WANT. A CANCEL makes that END come soon; one for a stream that has ended is no error. ZONE, GONE and COMPLETE can stand between two DATA frames.
 - **The Backend decides what is in a feed**, again for every WANT. When the zone has changed since the id was named, the stream is the one of now, and END says which it is.
 - **Neither end trusts the other**, as in 14.7: a frame that breaks the rules ends the connection.
-- **The end of a pipe ends everything that was under way**: the Backend lets go of the zone, and says everything again to the next `karidns-ctrl`. Nothing is taken over from one connection to the next. A `karidns-ctrl` that takes no octet for 30 s has ended its connection.
+- **The end of a pipe ends everything that was under way**: the Backend lets go of the zone, and says everything again to the next `karidns-ctrl`. Nothing is taken over from one connection to the next.
+- **The Backend holds a version of a zone while it writes it**, so `karidns-ctrl` has 30 s for a frame, and 30 s and one more for every MiB for a zone, not counting the time in which the Backend itself rests. After that the connection ends, and both processes start again with the usual delays (14.4).
 - **The rights of the four ends are exact.** The Backend refuses a message with an end that is missing, has another right or one too many, and one that it has had before; the connection that stands goes on.
 
 ### 14.11 The zones that come from other servers (KCA1)

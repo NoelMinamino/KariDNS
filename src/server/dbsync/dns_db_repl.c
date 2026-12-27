@@ -3,16 +3,21 @@
 
 #include <errno.h>
 #include <stdlib.h>
+#include <string.h>
 #include "dns_db_ingest.h"
 #include "dns_db_store.h"
 
 #define WALK_PIECE 512                     /* zones; the registry lock is held for one piece */
 
+/* What a piece has found.  It is said when the lock is free again, because the one who hears it takes memory for it, and once in a while makes a table of all zones anew.  Of the thread of the feeds */
 typedef struct {
   const char *view;
-  repl_db_fn fn;
-  void *ud;
-  int left;
+  int left, n;
+  struct {
+    bool there;
+    uint64_t key;
+    char name[258];                        /* (the text of a name in the registry has 256 octets at most) */
+  } z[WALK_PIECE];
 } piece_t;
 
 static bool reg_zone(void *ud, const char *view, const dbreg_zone_t *z) {
@@ -21,15 +26,22 @@ static bool reg_zone(void *ud, const char *view, const dbreg_zone_t *z) {
   if (p->left-- == 0) return false;
   if (strcasecmp(view, p->view) != 0) return true;
   const int r = dbreg_feed_look(z, &key);
-  if (r >= 0) p->fn(p->ud, z->name, r == 1, key, 0);
+  if (r < 0) return true;
+  p->z[p->n].there = r == 1;
+  p->z[p->n].key = key;
+  strlcpy(p->z[p->n++].name, z->name, sizeof(p->z[0].name));
   return true;
 }
 
 /* first the registry, which knows better what is in memory, then the records of the store */
 static int walk(repl_db_cursor_t *cur, const char *view, repl_db_fn fn, void *ud) {
-  piece_t p = { view, fn, ud, WALK_PIECE };
+  static piece_t p;
   if (!cur->reg_done) {
+    p.view = view;
+    p.left = WALK_PIECE;
+    p.n = 0;
     cur->reg_done = dbreg_walk(&cur->reg, reg_zone, &p);
+    for (int i = 0; i < p.n; i++) fn(ud, p.z[i].name, p.z[i].there, p.z[i].key, 0);
     return 1;
   }
   for (int i = 0; i < WALK_PIECE; i++) {
@@ -86,7 +98,7 @@ static int body(const char *view, const char *zone, repl_db_body_t *b) {
     free(im);
     return r == -ENOMEM ? -1 : 0;
   }
-  if (!b->entry) b->entry = db_ingest_xfr_await_zone(zone, view);      /* (without the store: the loader reads it, as for a transfer) */
+  if (!b->entry) b->entry = db_ingest_feed_await_zone(zone, view);      /* (without the store: the loader reads it) */
   if (b->entry && version_take(b)) return 1;
   const bool here = b->entry != NULL;
   drop(b);

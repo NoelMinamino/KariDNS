@@ -28,6 +28,7 @@ _Static_assert(KARIDNS_FEEDS_MAX == CTL_KCR_FEEDS && KARIDNS_FEED_PEERS_MAX == C
 
 #define WORK_MS 4                          /* the thread works so long, and then rests as long as it worked */
 #define READ_RATE 16777216                 /* octets a second that are read from the zone store for the ids (as its scrub reads): the pages of the queries stay in memory */
+#define TAKE_RATE 1048576                  /* octets a second that karidns-ctrl has to take of a zone, beside the REPL_STALL_MS that it can be busy with something else: the version is held meanwhile */
 #define WALK_SHARE 9                       /* between two walks over the zones of a database there is so many times the length of the last one */
 #define NEWS_SIZE 65536                    /* names of zones that were published, until the thread looks: about 2,000.  More: every zone is looked at */
 
@@ -95,8 +96,8 @@ void repl_pub_prepare(void) {
 
 typedef struct {
   char *name;                              /* absolute, lower case */
+  uint32_t walk;                           /* of the database: the walk that has seen it last (pub_view_t.walk); 0: none since it was gone */
   uint8_t view;                            /* in T.view */
-  uint8_t walk;                            /* of the database: the walk that has seen it last (pub_view_t.walk) */
   bool due : 1;                            /* in T.due */
   bool conf : 1;                           /* a zone { } of the configuration; else one of the database */
   bool query : 1;                          /* it has an allow-query of its own, which does not go with it (one of the database cannot have any) */
@@ -124,7 +125,7 @@ typedef struct {
   uint64_t token;                          /* repl_set_state() before the first zone was looked at; 0: there was no whole set then */
   bool db;                                 /* it has zones of the database: they come by walks */
   bool walked;                             /* the walk with this token has come to its end */
-  uint8_t walk;                            /* the number of the last one, never 0 */
+  uint32_t walk;                           /* the number of the last one, never 0 */
   int64_t next;                            /* the next one not before then */
 } pub_view_t;
 
@@ -163,9 +164,12 @@ static struct {
   uint16_t feed;
   uint8_t zone[CTL_KCR_NAME_MAX];
   uint16_t zone_len;
+  bool serving;                            /* a zone is written: ... */
+  uint64_t sent;                           /* ... so many octets of it ... */
+  int64_t slow;                            /* ... and how long karidns-ctrl was waited for meanwhile */
 } L = { .in = -1, .out = -1 };
 
-static int64_t g_worked;                   /* the thread works since then */
+static int64_t g_worked;                   /* the thread works since then, without the time that it has waited */
 static int64_t g_read_us;                  /* what was read from the store since the last rest takes so long at READ_RATE */
 
 static char lower(char c) { return c >= 'A' && c <= 'Z' ? (char)(c | 0x20) : c; }
@@ -428,36 +432,52 @@ static void link_read(void) {
   L.ilen -= used;
 }
 
-/* Waits for karidns-ctrl; out: also until it takes something again */
-static void link_wait(int ms, bool out) {
+/* Waits for karidns-ctrl; out: also until it takes something again.  How long that was */
+static int64_t link_wait(int ms, bool out) {
   struct pollfd p[2] = { { .fd = L.in, .events = POLLIN }, { .fd = L.out, .events = POLLOUT } };
-  if (L.over) return;
-  if (poll(p, out ? 2 : 1, ms) > 0 && p[0].revents) link_read();
+  if (L.over) return 0;
+  const int64_t t0 = dns_mono_ms();
+  const int n = poll(p, out ? 2 : 1, ms);
+  const int64_t waited = dns_mono_ms() - t0;
+  g_worked += waited;
+  if (n > 0 && p[0].revents) link_read();
   if (link_new()) link_over(NULL);
-  g_worked = dns_mono_ms();
+  return waited;
 }
 
-/* At most half of a CPU, and no more from the store than READ_RATE */
+/* At most half of a CPU, and no more from the store than READ_RATE.  To its end, whatever karidns-ctrl says meanwhile: it could speak all the time */
 static void rest(void) {
   const int64_t worked = dns_mono_ms() - g_worked, ms = worked > g_read_us / 1000 ? worked : g_read_us / 1000;
   if (ms < WORK_MS) return;
-  g_read_us = 0;
+  const int64_t until = dns_mono_ms() + (ms > 1000 ? 1000 : ms);
+  g_read_us = ms > 1000 && g_read_us > 1000000 ? g_read_us - 1000000 : 0;
   link_wait(ms > 1000 ? 1000 : (int)ms, false);
+  const int64_t left = until - dns_mono_ms();
+  if (left > 0 && !L.over) usleep((useconds_t)left * 1000);
+  g_worked = dns_mono_ms();
 }
 
 /* All of it.  false: the connection is over */
 static bool put(const uint8_t *p, size_t n) {
-  int64_t moved = dns_mono_ms();
+  int64_t waited = 0;
   while (n && !L.over) {
     const ssize_t k = write(L.out, p, n);
     if (k > 0) {
       p += k;
       n -= (size_t)k;
-      moved = dns_mono_ms();
+      L.sent += (size_t)k;
     } else if (k < 0 && errno == EAGAIN) {
-      const int64_t left = moved + REPL_STALL_MS - dns_mono_ms();
-      if (left <= 0) link_over("has taken nothing of a zone for 30 s");
-      else link_wait(left > 1000 ? 1000 : (int)left, true);
+      const int64_t all = REPL_STALL_MS + (int64_t)(L.sent * 1000 / TAKE_RATE) - L.slow, left = REPL_STALL_MS - waited;
+      if (left <= 0) {
+        link_over("has taken nothing of a zone for 30 s");
+      } else if (L.serving && all <= 0) {
+        link_over("takes less than 1 MiB of a zone in a second");
+      } else {
+        const int64_t ms = link_wait(left > 1000 ? 1000 : (int)left, true);
+        waited += ms;
+        L.slow += ms;
+        if (dns_mono_ms() - g_worked >= WORK_MS) rest();      /* (it can speak and not listen) */
+      }
     } else if (k == 0 || errno != EINTR) {
       link_over(NULL);
     }
@@ -707,7 +727,8 @@ static int data_sink(void *ud, const uint8_t *data, size_t len) {
   return L.over || L.cancel;
 }
 
-/* The zone of the WANT, as it is now, when it is still in the feed.  false: not now */
+/* The zone of the WANT, as it is now, when it is still in the feed.  false: not now.  Data that cannot be read now (the loader is away) is no reason to wait: the END says that it failed, which says
+ * nothing about the feed, and karidns-ctrl leaves the zone out of the batch.  The peer has it in its manifest, and asks again */
 static bool want_serve(void) {
   uint8_t id[KRS_ID_LEN] = { 0 }, b[CTL_KCR_WANT_MAX];
   char name[DNS_NAME_TEXT_SIZE];
@@ -718,13 +739,18 @@ static bool want_serve(void) {
   const pub_zone_t *const z = L.feed < T.nfeeds && expand_wire_name_to_buffer(L.zone, L.zone_len, 0, &next, name, sizeof(name)) > 0
                                   ? table_find(&T, T.feed[L.feed].view, name) : NULL;
   pin_rc_t pr = L.cancel || !z || !(z->feeds >> L.feed & 1) ? PIN_NONE : pin_take(z, &p);
-  if (pr == PIN_OK) pr = pin_data(z, &p);
-  if (pr != PIN_OK) pin_drop(&p);
   if (pr == PIN_LATER) return false;
+  if (pr == PIN_OK && (pr = pin_data(z, &p)) != PIN_OK) pin_drop(&p);
+  if (pr == PIN_LATER) status = CTL_KCR_FAILED;
   if (pr == PIN_OK) {
+    if (p.body.stored) g_read_us += (int64_t)((uint64_t)p.img->total_size * 1000000 / READ_RATE);
     S.len = 0;
+    L.serving = true;
+    L.sent = 0;
+    L.slow = 0;
     status = CTL_KCR_FAILED;
     if (put(b, ctl_kcr_put_token(b, CTL_KCR_BEGIN, L.token)) && zone_write(&p, data_sink, id, &size) == KRS_OK && data_put()) status = CTL_KCR_OK;
+    L.serving = false;
     pin_drop(&p);
   }
   L.want = false;                          /* (first: the next WANT can come as soon as this END is there) */
@@ -867,6 +893,7 @@ static void walk_end(void) {
     for (unsigned k = 0; k < T.nfeeds; k++) if (z->known >> k & 1) (void)say_gone(k, z->name);
     z->feeds = z->known = z->said = 0;
     z->order = z->set = 0;
+    z->walk = 0;                           /* (else it would count as seen when the numbers come round to this one) */
   }
   if (W.nloc >= T.n) qsort(T.due, T.ndue, sizeof(*T.due), loc_cmp);
   v->next = now + WALK_SHARE * (now - W.t0);

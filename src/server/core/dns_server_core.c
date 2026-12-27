@@ -94,6 +94,7 @@
 #include "dns_park.h"
 #include "dns_alias.h"
 #include "dns_repl_pub.h"
+#include "dns_repl_sub.h"
 #include "dns_db_repl.h"
 
 // karidns
@@ -9257,6 +9258,7 @@ int main(int argc, char **argv) {
   repl_pub_prepare();        // 0.8 B3: the zones of the feeds (publish-feed): also without one, a reload can bring it
   repl_pub_db(&g_repl_db_ops);
   repl_pub_config();
+  repl_sub_config();
 
   // 0.7 store: the glue of the zones that others take glue from is looked at again by a thread of its own, not by the control thread (karictl waited behind it during an attach burst)
   if (!zone_glue_thread_start())

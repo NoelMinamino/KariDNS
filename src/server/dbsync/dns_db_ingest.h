@@ -117,6 +117,8 @@ bool db_ingest_reload_result(db_reload_result_t *out);
 zone_db_entry_t *db_ingest_xfr_await(zdir_elem_t *el, const char *view);
 /* 0.7 store S3: the same for a zone of the store that is not in memory (the zone with its trailing dot): the entry held with xfr_entry_hold(), or NULL when it did not come in time */
 zone_db_entry_t *db_ingest_xfr_await_zone(const char *zone, const char *view);
+/* ... for a feed (dns_db_repl.c), which nobody waits for: the loader reads it when it has nothing more urgent */
+zone_db_entry_t *db_ingest_feed_await_zone(const char *zone, const char *view);
 
 /* 0.8 B3 (the feeds): NULL: what the server knows of the database zones of this view is whole: every zone of its source is known by name, and no batch is half done.  Else why not.  *token:
  * another value after every batch */

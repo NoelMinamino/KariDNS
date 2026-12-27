@@ -73,6 +73,7 @@
 #include "dns_priv_sandbox.h"
 #include "dns_notify.h"
 #include "dns_repl_pub.h"
+#include "dns_repl_sub.h"
 #include "dns_axfr_ixfr.h"
 #include "dns_query_engine.h"
 #include "dns_snapshot_rcu.h"
@@ -534,9 +535,12 @@ config_reload_result_t run_config_reload(bool skip_unchanged, bool ask_db, bool 
   /* a reload while one is postponed is merged into it (full, the database request): only the short try, so that n commands do not stack n waits
    * on the control thread; the answer is "postponed" again unless the readers have left */
   repl_pub_reload(true);
+  repl_sub_reload(true);
   config_reload_result_t r = perform_config_reload_wait(!full, retry || was_pending ? RELOAD_RETRY_TRY_MS : reload_previous_readers_wait_ms());
   repl_pub_reload(false);
   repl_pub_config();
+  repl_sub_reload(false);
+  repl_sub_config();
   if (r.status == CONFIG_RELOAD_READ_ERROR || r.status == CONFIG_RELOAD_PARSE_ERROR || r.status == CONFIG_RELOAD_REJECTED ||
       r.status == CONFIG_RELOAD_ZONE_ERRORS)
     atomic_fetch_add_explicit(&g_reload_failures_total, 1, memory_order_relaxed);
@@ -1418,6 +1422,7 @@ void *control_thread_func(void *arg) {
   /* 0.8 B1: the pipes to every karidns-ctrl that is started (dns_ctrl_wire.c), and later the pipes themselves */
   ctrl_wire_init(&g_ctrl_wire, g_ctrl_link_fd, remote_ceiling(atomic_load_explicit(&g_config_db.active, memory_order_acquire)), ctrl_remote_exec, NULL);
   g_ctrl_wire.feed = repl_pub_feed;
+  g_ctrl_wire.sub = repl_sub_feed;
   ctrl_wire_kqueue(&g_ctrl_wire, kq);
 
   /* O-18: main() の起動処理 (権限降格・Capsicum 突入) が終わるまで、制御コマンド・SIGHUP・
@@ -1857,6 +1862,10 @@ void *control_thread_func(void *arg) {
                     if (atomic_load_explicit(&entry->rx_present, memory_order_relaxed)) zone_rx_settings_refresh(entry, active);
 
                     tick_manual_notify(entry, now);
+                    if (entry->source == ZONE_SRC_REPLICA) {      /* 0.8 B3: its versions come from the feed (dns_repl_sub.c); here it only expires */
+                        xfr_expiry_entry(entry, active, now);
+                        continue;
+                    }
 
                     bool is_slave = false;
                     bool have_primary = false;

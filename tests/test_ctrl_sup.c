@@ -616,6 +616,35 @@ static void not_handed(void) {
 
 static bool is_open(int fd) { return fcntl(fd, F_GETFD) >= 0; }
 
+static volatile sig_atomic_t g_sigio;
+static void on_sigio(int sig) { (void)sig; g_sigio = 1; }
+
+/* the manager after its fork: it closes the Backend's ends, and a word of the Backend wakes it with SIGIO.  In a child, because this process plays the Backend too */
+static int manager_part(void) {
+  const int say = dup(g_ctrl_reload_fd), reload = g_ctrl_reload_fd, link = g_ctrl_link_fd;
+  struct sigaction sa = { .sa_handler = on_sigio };
+  char c = 'r';
+  if (say < 0 || sigaction(SIGIO, &sa, NULL) != 0) return 1;
+  child_sup_after_fork_manager();
+  if (is_open(reload) || is_open(link) || g_ctrl_reload_fd != -1 || g_ctrl_link_fd != -1 || !is_open(S.req_fd) || !is_open(S.link_fd)) return 2;
+  if (g_sigio || write(say, &c, 1) != 1) return 3;
+  for (int i = 0; i < 300 && !g_sigio; i++) usleep(10000);
+  if (read(S.req_fd, &c, 1) != 1) return 4;     /* (the pipe is that of the real manager too: nothing is left in it) */
+  if (!g_sigio) return 5;
+  /* without the pipe there is one line in the log, and the poll of the manager stays */
+  int p[2];
+  char b[400];
+  if (pipe(p) != 0 || dup2(p[1], STDERR_FILENO) < 0) return 6;
+  openlog("ctrl_sup", LOG_PERROR, LOG_USER);
+  close_fd(&S.req_fd);
+  child_sup_after_fork_manager();
+  close(p[1]);
+  close(STDERR_FILENO);
+  const ssize_t n = read(p[0], b, sizeof(b) - 1);
+  b[n > 0 ? n : 0] = '\0';
+  return strstr(b, "Cannot arm SIGIO") ? 0 : 7;
+}
+
 static void other_processes(void) {
   printf("[TEST] what the other processes of the server keep\n");
   static const child_role_t ROLE[] = { CHILD_ROLE_BACKEND, CHILD_ROLE_ROUTER, CHILD_ROLE_BROKER };
@@ -634,6 +663,13 @@ static void other_processes(void) {
     int st;
     CHECK(waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0);
   }
+  fflush(NULL);
+  const pid_t m = fork();
+  if (m == 0) _exit(manager_part());
+  int ms;
+  CHECK(waitpid(m, &ms, 0) == m && WIFEXITED(ms));
+  if (WIFEXITED(ms) && WEXITSTATUS(ms) != 0) printf("  the manager's part: %d\n", WEXITSTATUS(ms));
+  CHECK(WIFEXITED(ms) && WEXITSTATUS(ms) == 0);
   /* the Backend closes its end: the manager does not turn round and round */
   close_fd(&g_ctrl_reload_fd);
   turns(1200, NULL, NULL);

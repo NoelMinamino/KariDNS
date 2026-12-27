@@ -134,7 +134,7 @@ static server_config_t *conf_only(const char *fmt, ...) {
     (void)rcu_writer_publish(&g_config_db.active, c);
     return c;
 }
-#define conf(...) do { server_config_t *const c_ = conf_only(__VA_ARGS__); CHECK(rebuild_zone_db_from_config(c_, true) >= 0); repl_pub_config(); } while (0)
+#define conf(...) do { repl_pub_reload(true); server_config_t *const c_ = conf_only(__VA_ARGS__); CHECK(rebuild_zone_db_from_config(c_, true) >= 0); repl_pub_reload(false); repl_pub_config(); } while (0)
 
 static zone_db_entry_t *entry_of(const char *view, const char *zone) {
     zone_db_entry_t *const e = snapshot_get_zone_in_view(acquire_zone_snapshot(), view, zone);
@@ -649,7 +649,7 @@ static void restarts(void) {
     ask(0, "big.test.");
     while (D.f.type != CTL_KCR_DATA) CHECK(frame(20000) == 1);
     const int64_t t = dns_mono_ms();
-    CHECK(wait_log("has taken nothing of a zone for 30 s", 1) && dns_mono_ms() - t >= REPL_STALL_MS - 200 && unpinned("__default__", "big.test."));
+    CHECK(wait_log("has taken nothing of a zone for 30 s", 2) && dns_mono_ms() - t >= REPL_STALL_MS - 200 && unpinned("__default__", "big.test."));
     ended();
     /* one that reads slowly gets it */
     again();
@@ -715,6 +715,54 @@ static uint64_t next_list(void) {                /* until the list of the reload
     return D.def[0];
 }
 static void settled(void) { while (frame(5 * REPL_NEWS_MS) == 1) { } }      /* (conf() reads the files after the snapshot is there, so a first set can come before them) */
+/* It can speak all the time, or take a zone an octet at a time: the thread rests all the same, and lets the zone go */
+static double cpu_s(clockid_t c) {
+    struct timespec t;
+    CHECK(clock_gettime(c, &t) == 0);
+    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+static double noise(unsigned ms) {               /* what the others take of a CPU while it says CANCEL again and again */
+    static uint8_t b[4000];
+    size_t n = 0, at = 0;
+    while (n + 100 < sizeof(b)) n += ctl_kcr_put_token(b + n, CTL_KCR_CANCEL, 0);
+    const double t0 = cpu_s(CLOCK_MONOTONIC), all = cpu_s(CLOCK_PROCESS_CPUTIME_ID), mine = cpu_s(CLOCK_THREAD_CPUTIME_ID);
+    double is = 0;
+    while (is == 0 || at) {                      /* (to the end of a frame) */
+        const ssize_t k = write(D.out, b + at, n - at);
+        if (k < 0) usleep(20);
+        else at = (at + (size_t)k) % n;
+        if (is == 0 && cpu_s(CLOCK_MONOTONIC) - t0 >= ms / 1e3) is = (cpu_s(CLOCK_PROCESS_CPUTIME_ID) - all - (cpu_s(CLOCK_THREAD_CPUTIME_ID) - mine)) / (cpu_s(CLOCK_MONOTONIC) - t0);
+    }
+    return is;
+}
+static void greedy(void) {
+    static uint8_t b[16384];
+    again();
+    settled();
+    const double idle = noise(1500);
+    usleep(500000);                              /* (all of it is read) */
+    ask(0, "big.test.");
+    while (D.f.type != CTL_KCR_DATA) CHECK(frame(20000) == 1);
+    const double full = noise(500);              /* (the pipe is full, and a zone waits) */
+    printf("    (%.0f %% of a CPU with nothing to do, %.0f %% with a full pipe)\n", idle * 100, full * 100);
+    CHECK(idle < 0.75 && full < 0.75);
+    for (int fast = 0; fast < 2; fast++) {       /* an octet now and then; and all of each frame in time, but a zone would take minutes */
+        const unsigned n = logged("ctrl.link.broken");
+        again();
+        ask(0, "big.test.");
+        CHECK(frame(20000) == 1);
+        const int64_t t = dns_mono_ms();
+        ssize_t k = 1;
+        while (dns_mono_ms() - t < 9000 && (k > 0 || (k < 0 && errno == EAGAIN))) {
+            k = read(D.in, b, fast ? sizeof(b) : 1);
+            usleep(fast ? 60000 : 20000);
+            if (!fast && dns_mono_ms() - t > 3000) while ((k = read(D.in, b, sizeof(b))) > 0) { }
+        }
+        CHECK(k == 0 && dns_mono_ms() - t < 9000 && logged("ctrl.link.broken") == n + 1 && unpinned("__default__", "big.test."));
+    }
+    CHECK(logged("has taken nothing of a zone for 30 s") == 1 && logged("takes less than 1 MiB of a zone in a second") == 1);
+}
+
 static void definitions(void) {
     conf(RC FOUR "publish-feed \"all\" { peers { r1; }; };", DIRS);
     const uint64_t d = next_list();
@@ -873,6 +921,15 @@ static void database(void) {
     job_published("db", "c.test.");
     whole(0, 5);
     CHECK(right_db(0, "c.test."));
+    /* data that cannot be read now, and karidns-ctrl wants it: that has failed, the zone is not gone, and nothing else waits for it */
+    B.later = 1000000;
+    ask(0, "c.test.");
+    CHECK(stream(id) == CTL_KCR_FAILED && right_db(0, "c.test."));
+    ask(0, "b.test.");
+    CHECK(stream(id) == CTL_KCR_OK);
+    B.later = 0;
+    ask(0, "c.test.");
+    CHECK(stream(id) == CTL_KCR_OK && memcmp(id, known(0, "c.test.")->id, sizeof(id)) == 0);
     /* zones come and go with a batch, and nothing is whole while it is under way */
     l = D.whole[0];
     b_batch("a batch is under way");
@@ -905,6 +962,33 @@ static void database(void) {
     quiet();
     CHECK(D.whole[0] == l && D.said[0] == w && known(0, "a.test."));
     B.broken = 0;
+    whole(0, l + 1);
+    CHECK(!known(0, "a.test."));
+    /* a zone that is there again 255 walks after the last one that has seen it (that was once the same number) */
+    l = D.whole[0];
+    b_set("a.test.", true, 11);
+    b_batch(NULL);
+    whole(0, l + 1);
+    settled();
+    const int seen_at = B.walks;
+    b_del("a.test.");
+    while (B.walks < seen_at + 254) {
+        const int before = B.walks;
+        b_batch(NULL);
+        for (int i = 0; i < 20000 && B.walks == before; i++) usleep(1000);
+        CHECK(B.walks > before);
+        usleep(3000);                                /* (it has ended: another batch in the middle would make two of it) */
+    }
+    settled();
+    CHECK(B.walks == seen_at + 254 && !known(0, "a.test."));
+    l = D.whole[0];
+    b_set("a.test.", true, 11);
+    b_batch(NULL);
+    whole(0, l + 1);
+    CHECK(right_db(0, "a.test."));
+    l = D.whole[0];
+    b_del("a.test.");
+    b_batch(NULL);
     whole(0, l + 1);
     CHECK(!known(0, "a.test."));
     /* a snapshot that was built again (a member of a catalog came or went) */
@@ -1020,6 +1104,7 @@ int main(void) {
     RUN(news);
     RUN(wants);
     RUN(hostile);
+    RUN(greedy);
     RUN(restarts);
     RUN(reloads);
     RUN(definitions);

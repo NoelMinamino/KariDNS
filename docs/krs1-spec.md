@@ -7,7 +7,7 @@ This document defines how KariDNS names the content of a zone, and the octets th
 - **KRD1**, the difference between two versions of a zone;
 - **KRM1**, the manifest: the list of the zones of a server with their content ids, in buckets.
 
-**What exists today:** the library (`src/zone/dns_zone_krs*.c`, `src/lib/dns_krm.c`, `src/config/dns_zone_settings.c`) and `karicheck zone --content-id` ([karicheck.md](karicheck.md)). No server sends or receives these formats yet. Section 9 names what the distribution between servers will add; it is not normative.
+**What exists today:** the library (`src/zone/dns_zone_krs*.c`, `src/lib/dns_krm.c`, `src/config/dns_zone_settings.c`), `karicheck zone --content-id` ([karicheck.md](karicheck.md)), and a server that gives its zones to others (`publish-feed`, [karidns.md](karidns.md)): it sends KRS1 and KRM1, over the operations of [kdctl1-spec.md](kdctl1-spec.md) 13.5. No server receives them yet, and none sends KRD1. Section 9 names what the distribution between servers will add; it is not normative.
 
 The byte layouts, the orders, the limits and the checks of a receiver are normative. The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as in RFC 2119 / RFC 8174.
 
@@ -276,7 +276,7 @@ The formats above will travel as objects of the bulk layer of KDCTL/1 ([kdctl1-s
 - the entries of a list of changes are entries of section 8.1;
 - objects may be compressed; ids never depend on it.
 
-The path of servers in front of a manifest, the names of feeds, the operations with their numbers, the object types, timers and the configuration are not defined yet.
+The operations, the types of the objects and their limits are in [kdctl1-spec.md](kdctl1-spec.md) 13.5. The path of servers in front of a manifest is not defined yet.
 
 ## 10. Errors
 
