@@ -21,8 +21,8 @@ export function serversView(ctx) {
         h('td', null, render(s.dataset)),
         h('td', null, String(s.generation)),
         h('td', null, s.applied_at ? timeNode(s.applied_at, i18n.lang) : '-'),
-        h('td', null, t(s.ok ? 'servers.ok' : 'servers.failed')),
-        h('td', null, s.failed_zones.length === 0 ? '-' : s.failed_zones.map((l) => h('div', null, render(l))))));
+        h('td', null, t(`servers.${s.state}`)),
+        h('td', null, s.failed_zones.length + s.held_zones.length === 0 ? '-' : [...s.failed_zones.map((l) => h('div', null, render(l))), ...s.held_zones.map((z) => h('div', null, render(z), ': ', t('servers.waits')))])));
       fill(body,
         r.servers.length === 0 ? h('p', null, t('servers.none')) : h('table', null, h('caption', { class: 'sr-only' }, t('servers.title')),
           h('thead', null, h('tr', null, ...['server', 'dataset', 'generation', 'applied', 'state', 'zones'].map((k) => h('th', { scope: 'col' }, t(`servers.h-${k}`))))), h('tbody', null, rows)),

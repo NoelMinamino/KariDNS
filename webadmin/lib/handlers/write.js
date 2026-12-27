@@ -225,7 +225,7 @@ export async function reloadZone(ctx) {
 }
 
 // POST .../datasets/{ds}/reload: every zone of the dataset (global masters; PostgreSQL).  Refused while a zone of the dataset is kept signed by the signer: a reload of
-// every zone reads them as they are, which would publish their unsigned changes.  SQLite3: the restricted key reloads one named zone, never all.
+// every zone reads them as they are on a server before 0.8, which would publish their unsigned changes.  SQLite3: the restricted key reloads one named zone, never all.
 export async function reloadAll(ctx) {
   const { app } = ctx;
   requireGlobal(ctx);

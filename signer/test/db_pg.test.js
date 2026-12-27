@@ -201,10 +201,20 @@ test('key requests and state', async () => {
   assert.deepEqual(last(main), ['DELETE FROM karidns_signer_state WHERE domain_id = $1', [2]]);
 });
 
-test('what the servers have applied: the newest reload request, a row per server', async () => {
+test('the state of a signature and its reload request are one statement; what the servers have applied, a row per server', async () => {
   const { db, main } = await open();
-  FakeClient.script = (text) => (/karidns_reload_requests/.test(text) ? { rows: [{ g: '12' }] } : { rows: [{ server_id: 'ns1', generation: '11', ok: false, failed_zones: 'a.test.: x' }] });
-  assert.equal(await db.lastReloadRequest(), 12);
+  FakeClient.script = (text) => (/INSERT INTO karidns_reload_requests/.test(text) ? { rows: [{ g: '12' }] } : /FROM karidns_zone_state/.test(text) ? { rows: [{ g: '9' }] }
+    : /last_warning/.test(text) ? { rows: [{ domainId: '2', zone: 'a.test', generation: '7', serial: '4', warning: 'x' }] } : { rows: [{ server_id: 'ns1', generation: '11', ok: false, failed_zones: 'a.test.: x' }] });
+  assert.equal(await db.recordSigned(2, 5, 42, 'a.test'), 12);
+  assert.match(last(main)[0], /^WITH s AS \(INSERT INTO karidns_signer_state .*signed_generation = excluded\.signed_generation RETURNING domain_id\) INSERT INTO karidns_reload_requests/s);
+  assert.deepEqual(last(main)[1], [2, 5, 42, 'a.test']);
+  assert.equal(await db.zoneGeneration(2), 9);
+  assert.deepEqual(await db.reloadsWaiting('note'), [{ domainId: 2, zone: 'a.test', generation: 7, serial: 4, warning: 'x' }]);
+  db.noNotice = 'no column';
+  assert.deepEqual(await db.reloadsWaiting('note'), []);
+  db.noRequests = true;
+  assert.equal(await db.recordSigned(2, 5, 42, 'a.test'), null);
+  assert.deepEqual(last(main)[1], [2, 5, 42]);
   assert.deepEqual(await db.serverStatus(), [{ serverId: 'ns1', generation: 11, ok: false, failedZones: 'a.test.: x' }]);
   assert.match(last(main)[0], /FROM karidns_server_status/);
 });

@@ -8,7 +8,7 @@
 #   S1  signer-wait yes (the default):
 #       - an ordinary zone follows its change at once, the signer's zone keeps the version it has (the old answer), and dbstatus names the zone that waits;
 #       - a change that keeps the serial waits as well; two zones wait; the list says "and N more" beyond the first few names (cap);
-#       - `karictl reload <zone>` and `karictl reload` read the zone as it is: the new answer is served and dbstatus stops naming the zone;
+#       - (0.8) `karictl reload <zone>` and `karictl reload` hold it and say so, `reload <zone> force` and `reload -force` read the zone as it is: the new answer is served and dbstatus stops naming the zone;
 #       - a zone that is new to the Backend is read as it is (also with the metadata); a deleted zone leaves the list of waiting zones;
 #         with the zone store (DB_STORE=on) it is said: a WARNING in the log, `karictl dbstatus <zone>` ("serving a version the signer has not signed yet"), store.recon.signer.unsigned;
 #       - a restart reads the changed zone as it is (it has no state row of the signer; the holds across a restart: run_db_signer_restart_test.sh);
@@ -212,13 +212,22 @@ wait_ans www.plain.test 192.0.2.12 8 && pass "...an ordinary zone still follows"
 grep -q "(auto) sent" "$LOG" && pass "log: the batches are auto batches" || fail "no auto batch in the log"
 
 OUT=$($KCTL reload sg.test 2>&1); RC=$?
-printf '%s\n' "$OUT" | grep -q "^OK zone sg.test" && [ $RC -eq 0 ] && pass "karictl reload sg.test: $OUT" || fail "reload sg.test: rc $RC '$OUT'"
-if wait_ans www.sg.test 192.0.2.21 8; then pass "the reload request reads the zone as it is: the new answer is served"; else fail "reload sg.test: the change is not served"; fi
+printf '%s\n' "$OUT" | grep -q "^OK zone sg.test.*: held for the signer: " && [ $RC -eq 0 ] && pass "karictl reload sg.test: $OUT" || fail "reload sg.test: rc $RC '$OUT'"
+sleep 1
+check_ans "...and the signed version keeps serving" "192.0.2.20" www.sg.test
+OUT=$($KCTL reload sg.test force 2>&1); RC=$?
+printf '%s\n' "$OUT" | grep -q "^OK zone sg.test" && [ $RC -eq 0 ] && pass "karictl reload sg.test force: $OUT" || fail "reload sg.test force: rc $RC '$OUT'"
+if wait_ans www.sg.test 192.0.2.21 8; then pass "force reads the zone as it is: the new answer is served"; else fail "reload sg.test: the change is not served"; fi
 wait_dbst "^    waiting for the signer: 1 zone(s): sg2.test$" 60 && pass "dbstatus: only sg2.test waits now" || { fail "dbstatus after the reload of sg.test"; dbst | sed 's/^/         /'; }
 check_ans "...sg2.test still has the old answer" "192.0.2.30" www.sg2.test
 OUT=$($KCTL reload 2>&1); RC=$?
-printf '%s\n' "$OUT" | grep -q "^OK" && [ $RC -eq 0 ] && pass "karictl reload (every zone): $OUT" || fail "reload: rc $RC '$OUT'"
-if wait_ans www.sg2.test 192.0.2.31 8; then pass "the reload of every zone reads it as it is"; else fail "reload: sg2.test not served"; fi
+printf '%s\n' "$OUT" | grep -q "^OK.*; 1 zone(s) held for the signer" && [ $RC -eq 0 ] && pass "karictl reload (every zone): $OUT" || fail "reload: rc $RC '$OUT'"
+sleep 2
+check_ans "...and the signed version of sg2.test keeps serving" "192.0.2.30" www.sg2.test
+wait_dbst "^    waiting for the signer: 1 zone(s): sg2.test$" 60 && pass "...and dbstatus names it still" || { fail "dbstatus after the reload"; dbst | sed 's/^/         /'; }
+OUT=$($KCTL reload -force 2>&1); RC=$?
+[ $RC -eq 0 ] && pass "karictl reload -force: $OUT" || fail "reload -force: rc $RC '$OUT'"
+if wait_ans www.sg2.test 192.0.2.31 8; then pass "reload -force reads it as it is"; else fail "reload: sg2.test not served"; fi
 wait_dbst "waiting for the signer" 1 && fail "dbstatus still names a zone" || pass "dbstatus: nothing waits any more"
 
 echo "== S1: new zones, deleted zones, a restart"
@@ -266,11 +275,11 @@ sq "UPDATE records SET content = '192.0.2.25' WHERE name = 'www.sg.test' AND typ
 if wait_ans www.sg.test 192.0.2.25 8; then pass "...and its changes are served at once"; else fail "a change of the zone without the metadata is not served"; fi
 sq "INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'X-KARIDNS-SIGNER', '1' FROM domains WHERE name = 'sg.test'"
 sleep 3
-$KCTL reload > /dev/null 2>&1
+$KCTL reload -force > /dev/null 2>&1
 sleep 1
 
 echo "== S1: the names are capped"
-$KCTL reload > /dev/null 2>&1
+$KCTL reload -force > /dev/null 2>&1
 wait_ans www.sg.test 192.0.2.25 8 && pass "reload of every zone" || fail "reload"
 n=1; while [ $n -le 8 ]; do addsigned c$n.test 1 192.0.2.5$n; n=$((n + 1)); done
 bad=""      # (each zone is served with its first version before it is changed: a body that is read later than the change would be the changed one)
@@ -279,7 +288,7 @@ n=1; while [ $n -le 8 ]; do wait_ans www.c$n.test 192.0.2.5$n 30 || bad="$bad c$
 n=1; while [ $n -le 8 ]; do sq "UPDATE records SET content = '192.0.2.6$n' WHERE name = 'www.c$n.test' AND type = 'A'"; n=$((n + 1)); done
 wait_dbst "^    waiting for the signer: 8 zone(s): c1.test, c2.test, c3.test, c4.test, c5.test, c6.test, and 2 more$" 60 && pass "dbstatus: 8 zones wait; six names and 'and 2 more'" || { fail "the capped list"; dbst | sed 's/^/         /'; }
 check_ans "...none of them is served changed" "192.0.2.51" www.c1.test
-$KCTL reload > /dev/null 2>&1
+$KCTL reload -force > /dev/null 2>&1
 wait_ans www.c8.test 192.0.2.68 8 && pass "a reload of every zone serves them" || fail "reload after the cap"
 
 echo "== S6: signer-wait no alone releases the zones that wait (review of 2026-12-11 R1-1: only a change of the sources made a pass, so the zone kept the old signed version until the database changed again)"
@@ -391,9 +400,9 @@ else
     sq "UPDATE records SET content = '192.0.2.31' WHERE name = 'www.vb.test' AND type = 'A'"
     vwait b "waiting for the signer: 1 zone(s): vb.test$" 8 && pass "dbstatus: view b names vb.test (and only that)" || { fail "view b does not name vb.test"; dbst | sed 's/^/         /'; }
     vwait a "waiting for the signer: 1 zone(s): va.test$" 2 && pass "...view a still names va.test only" || { fail "view a changed its list"; dbst | sed 's/^/         /'; }
-    OUT=$($KCTL reload va.test 2>&1)
+    OUT=$($KCTL reload va.test force 2>&1)
     SRCB=127.0.0.2
-    if wait_ans www.va.test 192.0.2.21 8; then pass "karictl reload va.test: view a serves the new answer"; else fail "reload va.test: not served ($OUT)"; fi
+    if wait_ans www.va.test 192.0.2.21 8; then pass "karictl reload va.test force: view a serves the new answer"; else fail "reload va.test: not served ($OUT)"; fi
     vnone a && pass "...view a stops waiting" || { fail "view a still waits"; dbst | sed 's/^/         /'; }
     vwait b "waiting for the signer: 1 zone(s): vb.test$" 2 && pass "...view b still waits for vb.test" || { fail "view b lost vb.test"; dbst | sed 's/^/         /'; }
     SRCB=127.0.0.3; check_ans "...and serves the old answer of vb.test" "192.0.2.30" www.vb.test
@@ -422,8 +431,8 @@ nowait && pass "the poll of the loader has read the rows of the change: sg4.test
 sq "UPDATE records SET content = '192.0.2.22' WHERE name = 'www.sg4.test' AND type = 'A'"
 wait_dbst "^    waiting for the signer: 1 zone(s): sg4.test$" 60 && pass "a change after the reload is a change: sg4.test waits" || { fail "a change after the reload is not noticed"; dbst | sed 's/^/         /'; }
 check_ans "...and is not served" "192.0.2.21" www.sg4.test
-$KCTL reload sg4.test > /dev/null 2>&1
-wait_ans www.sg4.test 192.0.2.22 8 && pass "...until the reload request" || fail "the second reload request did not serve the change"
+$KCTL reload sg4.test force > /dev/null 2>&1
+wait_ans www.sg4.test 192.0.2.22 8 && pass "...until a reload with force" || fail "the second reload request did not serve the change"
 sleep 9
 nowait && pass "...and then the list is empty again" || { fail "the list is not empty after the second reload"; dbst | sed 's/^/         /'; }
 # a deleted zone loses its mark: a zone of the same name that is created again waits for the signer like any other
@@ -463,8 +472,8 @@ if [ "${DB_STORE:-}" = on ]; then
     setwww plain.test 192.0.2.14
     wait_ans www.plain.test 192.0.2.14 8 && pass "a later batch runs (an ordinary zone follows)" || fail "no later batch"
     check_ans "...and sl.test still keeps the version in memory" "192.0.2.70" www.sl.test
-    OUT=$($KCTL reload sl.test 2>&1)
-    wait_ans www.sl.test 192.0.2.71 8 && pass "karictl reload sl.test (the signer's release): the new version is served" || { fail "reload sl.test: got '$(qa www.sl.test)' ($OUT)"; dbst sl.test | sed 's/^/         /'; }
+    OUT=$($KCTL reload sl.test force 2>&1)
+    wait_ans www.sl.test 192.0.2.71 8 && pass "karictl reload sl.test force: the new version is served" || { fail "reload sl.test: got '$(qa www.sl.test)' ($OUT)"; dbst sl.test | sed 's/^/         /'; }
     i=0; while kari_poll i 300 && dbst sl.test | grep -q "signer-wait"; do sleep 0.1; i=$((i + 1)); done
     dbst sl.test | grep -q "signer-wait" && { fail "dbstatus sl.test still names signer-wait after the release"; dbst sl.test | sed 's/^/         /'; } || pass "...and dbstatus sl.test has nothing about signer-wait any more"
     stop_server

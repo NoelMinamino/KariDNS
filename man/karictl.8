@@ -184,15 +184,17 @@ the zones that are new, whose serial differs, that the change log
 (\fBkaridns_changes\fR, see \fBdb/karidns_ext.*.sql\fR) lists as edited, or
 whose last version was refused, and a \fBZONE_DELETE\fR for the zones that left
 the database. The reply does not wait for the loader: \fBOK reloaded; DB reload
-requested (request N)\fR; \fBkarictl dbstatus\fR shows the batch when it is
-done. With a zone name, reload only that zone: a primary zone re-reads its zone
-file (errors such as a missing file, a parse error, a missing SOA or a running
-AXFR are reported), and a secondary zone starts a new transfer from its
-primary. For a \fBprogram zone\fR (\fBtype program\fR, 0.6.2) the operator who
-names the zone asks for its data to be read again, and the plugin is dealt with
-by the first of these that applies: (1) the zone's program settings
-(\fBprogram\fR, \fBprogram\-args\fR, \fBprogram\-user\fR,
-\fBprogram\-timeout\fR, \fBprogram\-max\-failures\fR,
+requested (request N)\fR, with \fB; N zone(s) held for the signer ...\fR when
+zones wait for \fBkaridns\-signer\fR at that moment: such a reload keeps their
+signed versions (0.8), and \fBreload \-force\fR reads them as they are;
+\fBkarictl dbstatus\fR shows the batch when it is done. With a zone name, reload
+only that zone: a primary zone re-reads its zone file (errors such as a missing
+file, a parse error, a missing SOA or a running AXFR are reported), and a
+secondary zone starts a new transfer from its primary. For a \fBprogram zone\fR
+(\fBtype program\fR, 0.6.2) the operator who names the zone asks for its data to
+be read again, and the plugin is dealt with by the first of these that applies:
+(1) the zone's program settings (\fBprogram\fR, \fBprogram\-args\fR,
+\fBprogram\-user\fR, \fBprogram\-timeout\fR, \fBprogram\-max\-failures\fR,
 \fBprogram\-max\-waiting\fR, \fBdisable\-auto\-tc\-flag\fR,
 \fBprogram\-reload\-line\fR, or \fBoptions { program\-zone\-mode }\fR) in the
 active configuration are not those of its running plugin: a new plugin is
@@ -225,40 +227,43 @@ Backend deletes the zones of a view that the pass does not list, unless that
 would delete more than 20 percent of the view's zones and more than 1,000: then
 nothing is deleted, \fBERROR\fR is logged, \fBkarictl dbstatus\fR shows
 \fBMASS\-DELETE GUARD HELD\fR and \fBkarictl store\fR has
-\fBstore.recon.guard.*\fR. \fBThe operator's release of that guard is \fBreload
-\-force\fB\fR: the pass it asks for is not held back, the zones the database no
-longer lists are deleted and the guard is let go. It needs the permission
-\fBreload\fR of a restricted control key, like a full \fBreload\fR. A zone that
-is not in \fBkaridns.conf\fR is looked up in the database. (A member of a
-catalog zone starts a new transfer; where the database is asked too, the answer
-is \fBOK reloaded (slave)\fR when it has no zone of that name, and that of the
-database zone, which takes the name, when it has one.) For a \fBdatabase zone\fR
-the loader reads that zone only (also a zone just added to the database, which
-the server does not know yet). When several views take database zones and no
-view is named, the loader is asked about every one of them (a mapping in
-\fBkaridns_domain_views\fR may have moved the zone) and the reply is one line,
-\fB<z>: view <v1>: <result>; view <v2>: <result>\fR, \fBOK\fR when at least one
-view has the zone and \fBERROR\fR when it is rejected or failed there or when no
-view has it (\fBzone not found (it is not in the database of any view that takes
-database zones)\fR); a named view gives the single-view replies below, converts
-it, and sends it when its content differs from the version the server serves,
-whatever its serial; \fBforce\fR sends it even when the content is the same (not
-a zone that is out of memory and unchanged; there is nothing in memory to
-replace, the next query reads it from the database, and the reply is
-\fBunchanged, serial <n> (not in memory)\fR). With the zone store a reload of
-one zone without \fBforce\fR is decided by the version stamp of the database
-(\fBkaridns_zone_state\fR; the serial for a source without stamps; a zone
-without a stamp is always read): a zone that did not change is \fBunchanged,
-serial <n> (not in memory)\fR and is not read, one that changed has its body
-read, and the answer waits for it, and so has one whose version was refused
-before (the answer says why, or \fBapplied\fR when it is good now); \fBforce\fR
-reads the body whatever the stamp says, also for a zone that is not in memory
-(nearly every zone of a big server is stored and not in memory). \fBkarictl\fR
-waits for the loader's answer, but the server does not: the connection is parked
-and answered when the result arrives, or after \fBdb\-reload\-timeout\fR seconds
-(\fBERROR timeout: ...\fR; the reload may still be applied). At most 32 clients
-wait at once; the next ones get \fBERROR too many reloads are waiting for the
-database loader; try again later\fR. Replies (all \fBOK\fR unless marked):
+\fBstore.recon.guard.*\fR. It also reads the zones that wait for
+\fBkaridns\-signer\fR as they are, unsigned changes included; for one zone use
+\fBreload <zone> force\fR, which leaves the guard alone. \fBThe operator's
+release of that guard is \fBreload \-force\fB\fR: the pass it asks for is not
+held back, the zones the database no longer lists are deleted and the guard is
+let go. It needs the permission \fBreload\fR of a restricted control key, like a
+full \fBreload\fR. A zone that is not in \fBkaridns.conf\fR is looked up in the
+database. (A member of a catalog zone starts a new transfer; where the database
+is asked too, the answer is \fBOK reloaded (slave)\fR when it has no zone of
+that name, and that of the database zone, which takes the name, when it has
+one.) For a \fBdatabase zone\fR the loader reads that zone only (also a zone
+just added to the database, which the server does not know yet). When several
+views take database zones and no view is named, the loader is asked about every
+one of them (a mapping in \fBkaridns_domain_views\fR may have moved the zone)
+and the reply is one line, \fB<z>: view <v1>: <result>; view <v2>: <result>\fR,
+\fBOK\fR when at least one view has the zone and \fBERROR\fR when it is rejected
+or failed there or when no view has it (\fBzone not found (it is not in the
+database of any view that takes database zones)\fR); a named view gives the
+single-view replies below, converts it, and sends it when its content differs
+from the version the server serves, whatever its serial; \fBforce\fR sends it
+even when the content is the same (not a zone that is out of memory and
+unchanged; there is nothing in memory to replace, the next query reads it from
+the database, and the reply is \fBunchanged, serial <n> (not in
+memory)\fR). With the zone store a reload of one zone without \fBforce\fR is
+decided by the version stamp of the database (\fBkaridns_zone_state\fR; the
+serial for a source without stamps; a zone without a stamp is always read): a
+zone that did not change is \fBunchanged, serial <n> (not in memory)\fR and is
+not read, one that changed has its body read, and the answer waits for it, and
+so has one whose version was refused before (the answer says why, or
+\fBapplied\fR when it is good now); \fBforce\fR reads the body whatever the
+stamp says, also for a zone that is not in memory (nearly every zone of a big
+server is stored and not in memory). \fBkarictl\fR waits for the loader's
+answer, but the server does not: the connection is parked and answered when the
+result arrives, or after \fBdb\-reload\-timeout\fR seconds (\fBERROR
+timeout: ...\fR; the reload may still be applied). At most 32 clients wait at
+once; the next ones get \fBERROR too many reloads are waiting for the database
+loader; try again later\fR. Replies (all \fBOK\fR unless marked):
 .RS 8
 .IP \(bu 2
 \fBOK zone <z> (view <v>): applied, serial <n>\fR: the new version is served.
@@ -267,6 +272,13 @@ database loader; try again later\fR. Replies (all \fBOK\fR unless marked):
 content equal to the served version. With memory-limit, \fB (not in memory)\fR
 follows for a zone whose data is out of memory; it is not read, also with
 \fBforce\fR.
+.IP \(bu 2
+\fBOK zone <z> (view <v>): held for the signer: the version in the database is
+not signed yet, the signed version keeps serving (reload <zone> force reads it
+as it is)\fR: a zone that \fBkaridns\-signer\fR keeps signed has changed
+(\fBsigner\-wait\fR, \fBkaridns(8)\fR "The signer's zones"). The change is
+served when the signer has signed it; \fBkarictl dbstatus\fR names the zones
+that wait.
 .IP \(bu 2
 \fBOK zone <z> (view <v>): loaded, serial <n>, but hidden by the zone in
 karidns.conf\fR.

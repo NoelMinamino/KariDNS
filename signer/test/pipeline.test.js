@@ -8,7 +8,7 @@ import path from 'node:path';
 import { parseConfig } from '../lib/config.js';
 import { tools } from '../lib/argv.js';
 import { OwnWrites } from '../lib/scheduler.js';
-import { Served } from '../lib/served.js';
+import { Served, SETTLE } from '../lib/served.js';
 import { signZone, prepareInput, signingMode, signingKeys, signingPlan, requestedKeys, generateKeys, insertKeysWithRetry, storedKeyIds, PipelineError, KEY_RETRY_DELAYS, defaultSleep, keyIdsOf, describeKeys, NAME_MAX } from '../lib/pipeline.js';
 
 const FX = JSON.parse(fs.readFileSync(new URL('./fixtures/keys.json', import.meta.url), 'utf8'));
@@ -98,6 +98,7 @@ function setup(conf = SQLITE_CONF, over = {}) {
     async recordSigned(id, serial, generation) {
       if (state.recordFails) throw new Error('database is locked');
       state.recorded = [id, serial, generation, calls.map((c) => c.name).at(-1)];
+      return 5;                                                         // (PostgreSQL: the generation of the reload request)
     },
   };
   const run = async (file, argv, opts) => {
@@ -244,14 +245,20 @@ test('SQLite3: the state says that the zone is signed before the server is asked
   } finally { f.done(); }
 });
 
-test('PostgreSQL: --reload in the import, no karictl', async () => {
+test('PostgreSQL: the state and the reload request in one write after the import, no karictl; one that fails is asked for again', async () => {
   const s = setup(PG_CONF, { keys: [row(KSK, 257)] });
   try {
     const out = await signZone(s.ctx, JOB);
     assert.equal(out.status, 'signed', out.error);
     assert.deepEqual(names(s.calls), ['dnskey', 'zone', 'sign', 'karicheck', 'zone']);
     const imp = s.calls[4].argv;
-    assert.ok(imp.includes('--reload') && imp.includes('--conninfo-file') && imp.includes('--schema'));
+    assert.ok(!imp.includes('--reload') && imp.includes('--conninfo-file') && imp.includes('--schema'));
+    assert.deepEqual(s.state.recorded, [7, 2, 57, 'zone']);
+    assert.deepEqual([out.reload, out.warnings], [{}, []]);
+    s.state.recordFails = true;
+    const f = await signZone(s.ctx, JOB);
+    assert.equal(f.status, 'signed', f.error);
+    assert.match(f.reload.warning, /the reload request for example\.test failed .*database is locked/);
     assert.ok(s.calls[2].argv.includes('-z'), 'one key with the KSK flag: a CSK');
     empty(s.work);
   } finally { s.done(); }
@@ -1031,13 +1038,13 @@ test('insertKeysWithRetry and generateKeys directly', async () => {
 
 
 test('a first signing reloads the zone once: the INSERT of the keys was before the import, whose reload covers it', async () => {
-  // PostgreSQL: import --signer --reload has the request, nothing else
+  // PostgreSQL: the request is a row, nothing else runs
   const pg = setup(PG_CONF, { meta: { signer: false, presigned: false, nsec3param: null }, exportText: EXPORT_UNSIGNED });
   try {
     const out = await signZone(pg.ctx, { ...JOB, request: ENABLE });
     assert.equal(out.status, 'signed', out.error);
     assert.deepEqual(names(pg.calls), ['keygen', 'dnskey', 'dnskey', 'zone', 'sign', 'karicheck', 'zone']);
-    assert.ok(pg.calls[6].argv.includes('--reload'));
+    assert.equal(pg.state.recorded[3], 'zone');
     assert.deepEqual(out.warnings, []);
   } finally { pg.done(); }
   // SQLite3: karictl once; a failure is a warning, and a karictl that cannot be run at all as well
@@ -1147,14 +1154,13 @@ test('a ZSK is added to a CSK while the reloads fail: the ZSK never signs alone 
   const sigs = (t, ks) => ks.map(([k, f]) => `@ RRSIG ${t} ${k.alg} 2 20 20300101000000 20260101000000 ${tagFor(k, f)} @ AAAA\n`).join('');
   const zoneText = (keys, soa) => `$ORIGIN example.test.\n@ SOA ns1 hm 1 2 3 4 5\n${keys.map(([k, f]) => dn(k, f)).join('')}${sigs('DNSKEY', keys.filter(([, f]) => f === 257))}${sigs('SOA', soa)}`;
   const [csk, zsk] = [[KSK, 257], [ZSK, 256]];
-  for (const pg of [false, true]) {
+  for (const pg of [null, { generation: 4, ok: true, failedZones: '' }, { generation: 5, ok: false, failedZones: 'held: example.test.' }]) {      // (SQLite3; a server that is down; one that holds the zone)
     const s = setup(pg ? PG_CONF : SQLITE_CONF, { keys: [row(KSK, 257), { ...row(ZSK, 256), id: 2 }], exportText: zoneText([csk], [csk]) });
     let now = 1_000_000;
     let down = true;
     s.ctx.clock = () => now;
     s.ctx.served = new Served();
-    s.ctx.db.lastReloadRequest = async () => 5;
-    s.ctx.db.serverStatus = async () => [{ serverId: 'ns1', generation: down ? 4 : 5, ok: true, failedZones: '' }];
+    s.ctx.db.serverStatus = async () => [{ serverId: 'ns1', ...(down ? pg : { generation: 5, ok: true, failedZones: '' }) }];
     const run = async () => {
       s.state.exit = { ...EXIT0, karictl: down ? 3 : 0 };
       s.state.seen.length = 0;
@@ -1176,7 +1182,11 @@ test('a ZSK is added to a CSK while the reloads fail: the ZSK never signs alone 
       }
       down = false;
       now += 1000;
-      assert.deepEqual(await run(), ['both', null]);                           // the server gets both keys: the TTL begins now
+      assert.deepEqual(await run(), ['both', null]);                           // the server gets both keys: the TTL begins now (PostgreSQL: when a second look says the same)
+      if (pg) {
+        now += SETTLE;
+        await s.ctx.served.ask(s.ctx.db, () => now);
+      }
       now += 19;
       assert.deepEqual(await run(), ['both', null]);
       now += 1;
