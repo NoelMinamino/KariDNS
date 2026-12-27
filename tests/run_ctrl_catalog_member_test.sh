@@ -4,8 +4,10 @@
 #   B  views: a member of two views is ambiguous without the view, so is one that is a zone { } of another view; a member that another view shares (in-view) is one zone; no such name, no such view
 #   C  the same over the remote control channel, with if_serial (SKIP without an OpenSSL that has ML-KEM)
 #   D  with a database: a member is asked for there too when it is reloaded, its own answer stays; a zone of the database in another view makes the name ambiguous; one that comes with the
-#      name of a member is found by `reload` (SKIP without sqlite3 and karidns-dbloader)
-# SKIP (exit 0) without FreeBSD or root.  About 40 s.
+#      name of a member is found by `reload`; a condition on the serial needs the view then (SKIP without sqlite3 and karidns-dbloader)
+#   E  views that had zones of the database and say `database none;` now, with a zone store that still has their records: the member counts, after a reload and after a restart; the zone of
+#      the database in the last view is seen behind a hidden record in the first one
+# SKIP (exit 0) without FreeBSD or root.  About 60 s.
 set -u
 DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$DIR/lib_proc.sh"
@@ -25,12 +27,12 @@ PP=$(kari_port 3 16913)
 
 # ---- the primary: two catalogs, and the members; it refuses dead.test and deadplain.test
 catalog() { _n=0; printf '$TTL 60\n@ IN SOA ns.example. h.example. 1 60 60 86400 60\n@ IN NS invalid.\nversion IN TXT "2"\n'; for _m in "$@"; do _n=$((_n + 1)); printf 'm%s.zones IN PTR %s.\n' $_n "$_m"; done; }
-catalog m1.test two.test mixed.test dead.test indb.test late.test > "$W/cat.zone"; catalog two.test > "$W/cat2.zone"
+catalog m1.test two.test mixed.test dead.test indb.test late.test hid.test > "$W/cat.zone"; catalog two.test > "$W/cat2.zone"
 printf '$TTL 60\n@ IN SOA ns h 7 60 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\nwww IN A 192.0.2.80\n' > "$W/z.zone"
 {
     echo "options { pid-file \"none\"; user \"nobody\"; port $PP; listen-on { 127.0.0.1; }; listen-on-v6 { none; }; notify no; zone-store none; worker-threads 1; allow-transfer { any; }; };"
     echo "zone \"cat.test\" { type master; file \"$W/cat.zone\"; }; zone \"cat2.test\" { type master; file \"$W/cat2.zone\"; };"
-    for z in m1 plain two mixed indb late; do echo "zone \"$z.test\" { type master; file \"$W/z.zone\"; };"; done
+    for z in m1 plain two mixed indb late hid; do echo "zone \"$z.test\" { type master; file \"$W/z.zone\"; };"; done
     for z in dead deadplain; do echo "zone \"$z.test\" { type master; file \"$W/z.zone\"; allow-transfer { none; }; };"; done
 } > "$W/p.conf"
 "$KARIDNS" -f -c "$W/p.conf" > "$W/p.log" 2>&1 & PPID2=$!
@@ -61,11 +63,12 @@ view "sharing" { match-clients { any; };
 };
 EOC
 }
-start() {
+start() {  # start [stored]: stored: the secondary zones have copies in the zone store, so no transfer is waited for
     : > "$W/s.log"
     "$KARIDNS" -f -c "$W/s.conf" > "$W/s.log" 2>&1 &
     PID=$!
     [ -n "$NOPQ" ] || ctrl_ready 'ready: remote control on' 30 || return 1
+    [ -z "${1:-}" ] || { kari_wait_answer "$DAG" "$P" m1.test; return; }
     for _z in plain m1 mixed two; do kari_wait_log "$W/s.log" "Successfully transferred zone $_z.test" 30 || return 1; done
     kari_wait_log "$W/s.log" "Successfully transferred zone two.test" 30 2
 }
@@ -162,6 +165,17 @@ if ! command -v sqlite3 > /dev/null 2>&1 || ! [ -x "$LOADER" ] || ! "$LOADER" --
     is "in a view without a database the member alone" "OK reloaded (slave)" reload indb.test outer
     is "a zone of the database, as before" "OK serial=10 refresh=3600 source=database " zonestatus db1.test
     is "no such zone, as before" "ERROR zone not found (it is not in the database of view inner)" reload nosuch.test
+    if [ -z "$NOPQ" ]; then
+        _was=$(grep -c "reload of zone 'indb.test.'" "$W/s.log")
+        for s in 7 20 6; do op 1 '"status":"precondition".*name the view for a condition' "if_serial $s without a view" reload-zone "\"zone\":\"indb.test\",\"if_serial\":$s"; done
+        [ "$(grep -c "reload of zone 'indb.test.'" "$W/s.log")" = "$_was" ] && pass "... and the loader was not asked" || fail "the loader was asked for indb.test"
+        op 0 '"text":"reloaded \(slave\)"' "... with the view of the member" reload-zone '"zone":"indb.test","view":"outer","if_serial":7'
+        op 0 'unchanged, serial 20' "... with the view of the database zone" reload-zone '"zone":"indb.test","view":"inner","if_serial":20'
+        # one that the server does not know yet has no serial that could be compared: it is not looked for
+        addzone m1.test 40; op 0 '"text":"reloaded \(slave\)"' "if_serial of a member, with a new zone of the database for another view" reload-zone '"zone":"m1.test","if_serial":7'
+        is "... which was not read" "ERROR zone not found" zonestatus m1.test inner
+        sql "DELETE FROM records WHERE name = 'm1.test'; DELETE FROM domains WHERE name = 'm1.test'"
+    fi
     ctrl_stop || fail "the server does not end"
     # the database in the view of the members: one that the database gets too is found by reload (it wins there)
     conf "$DBO" "database none;"; sed -i '' -e 's/^view "sharing" {/& database none;/' "$W/s.conf"
@@ -173,6 +187,30 @@ if ! command -v sqlite3 > /dev/null 2>&1 || ! [ -x "$LOADER" ] || ! "$LOADER" --
     is "a zone of the database that comes with the name of a member" "OK zone late.test. (view outer): applied, serial 30" reload late.test
     i=0; while kari_poll i 50 10; do kc zonestatus late.test | grep -q "source=database" && break; sleep 0.2; i=$((i + 1)); done
     is "... takes its place" "OK serial=30 refresh=3600 source=database " zonestatus late.test
+
+    echo "== E: views that no longer take zones from the database"
+    ctrl_stop || fail "the server does not end"
+    addzone hid.test 50
+    DBS=$(echo "$DBO" | sed "s|store none;|store \"$W/store\";|")
+    none() { _s=$1; shift; conf "$DBS"; for _v in "$@"; do sed -i '' -e "s/^view \"$_v\" {/& database none;/" "$W/s.conf"; done; [ "$(grep -c 'database none;' "$W/s.conf")" = $# ] && [ -n "$_s" ] || fail "$_s: s.conf"; }
+    none "the first start"; start && kari_wait_log "$W/s.log" "\[DB\] initial load complete" 30 || fail "the server with a store does not start: $(tail -8 "$W/s.log")"
+    for v in inner outer sharing; do is "a zone of the database in view $v" "OK serial=50 " zonestatus hid.test $v; done
+    member() {   # member WHEN: hid.test is a member in the outer view
+        is "$1: zonestatus" "OK serial=7 " zonestatus hid.test outer; is "$1: retransfer" "OK" retransfer hid.test outer; is "$1: notify" "OK" notify hid.test outer
+        is "$1: reload" "OK reloaded (slave)" reload hid.test outer; is "$1: rollback" "ERROR rollback is for primary zones" rollback hid.test outer
+    }
+    here() { i=0; while kari_poll i 100 20; do "$DAG" @127.0.0.1 -p "$P" hid.test SOA +short +tries=1 +time=2 2>/dev/null | grep -q ' 7 ' && return 0; sleep 0.2; i=$((i + 1)); done; fail "$1: the member hid.test does not come: $(tail -5 "$W/s.log")"; }
+    none "two views" inner outer; is "reconfig" "OK" reconfig; here "after a reload"
+    for w in "after a reload" "after a restart"; do
+        member "$w"
+        for op in zonestatus retransfer notify rollback; do is "$w: a member, and a zone of the database in the last view" "$MV" $op hid.test; done
+        is "$w: the zone of the database" "OK serial=50 " zonestatus hid.test sharing
+        [ "$w" = "after a restart" ] || { ctrl_stop || fail "the server does not end"; start stored || fail "the server does not start again"; here "after a restart"; }
+    done
+    # no view at all is left with it: the hidden records make no name ambiguous
+    sql "DELETE FROM records WHERE name = 'hid.test'; DELETE FROM domains WHERE name = 'hid.test'"
+    is "the zone leaves the database" "OK zone hid.test. (view sharing): deleted" reload hid.test sharing
+    is "a member beside hidden records: zonestatus" "OK serial=7 " zonestatus hid.test; is "... retransfer" "OK" retransfer hid.test; is "... reload" "OK reloaded (slave)" reload hid.test
 fi
 ctrl_stop && pass "the server ends" || fail "the server does not end"
 echo "$CHECKS checks, $FAILS failed"

@@ -646,21 +646,33 @@ STATIC_TEST int obspage_select(zone_db_snapshot_t *snap, const char *pattern, co
 
 /* ---- the commands ---- */
 
+/* does the view serve a zone of the database with this name?  A hidden one (the view says "database none;" now and the store still has its record, or the catalog's member still has the name) is none */
+static bool db_zone_served(const char *view, const char *zone) {
+  dbreg_info_t info[1];
+  return dbreg_find_info(view, zone, info, 1) > 0 && !info[0].shadowed;
+}
+
+/* ... and is there one in another view than that of the member lr?  Every view is asked for itself: a hidden one says nothing about the next */
+static bool db_zone_elsewhere(const zone_db_snapshot_t *snap, const zone_lookup_result_t *lr, const char *zone) {
+  for (size_t v = 0; v < snap->view_count; v++)
+    if (snap->views[v].name && strcasecmp(snap->views[v].name, lr->view_name) != 0 && db_zone_served(snap->views[v].name, zone)) return true;
+  return false;
+}
+
 /* The zone that a command names: lookup_zone_across_views(), and what the database says about a name that a catalog lists too (D17-1: the zone of the database wins in its view).
  * 0: none that karidns.conf or a catalog has (the database may have it); 2 or more: name the view.  `reload` asks the loader itself (reload_member()). */
 static int ctrl_find_zone(const ctrl_cmd_t *x, zone_db_snapshot_t *snap, server_config_t *cfg, const char *zone, zone_lookup_result_t *lr) {
   const int n = lookup_zone_across_views(snap, cfg, zone, x->view_arg, lr);
   if (n != 1 || lr->zcfg || !cfg->database.enabled || !db_ingest_enabled()) return n;
-  dbreg_info_t info[1];
-  if (dbreg_find_info(lr->view_name, zone, info, 1) > 0) return 0;
-  return !x->view_arg && strcmp(x->cmd, "reload") != 0 && dbreg_find_info(NULL, zone, info, 1) > 0 ? 2 : 1;
+  if (db_zone_served(lr->view_name, zone)) return 0;
+  return !x->view_arg && strcmp(x->cmd, "reload") != 0 && db_zone_elsewhere(snap, lr, zone) ? 2 : 1;
 }
 
 /* `reload` of a member of a catalog zone: a new transfer, as for any secondary.  The database may have got a zone of its name that the server does not know yet: where its view (or,
- * without a view in the command, any) takes zones from the database, the loader is asked as well */
+ * without a view in the command, any) takes zones from the database, the loader is asked as well.  A condition on the serial (IF_SERIAL) was one on the member: then only in its view */
 static void reload_member(const ctrl_cmd_t *x, const server_config_t *cfg, const zone_lookup_result_t *lr, const char *zone) {
   char view[KARIDNS_VIEW_NAME_MAX], why[200];
-  if (cfg->database.enabled && db_ingest_enabled() && db_ingest_pick_view(x->view_arg ? lr->view_name : NULL, view, sizeof(view), why, sizeof(why))) {
+  if (cfg->database.enabled && db_ingest_enabled() && db_ingest_pick_view(x->view_arg || (x->remote && x->remote->args.has_serial) ? lr->view_name : NULL, view, sizeof(view), why, sizeof(why))) {
     db_reload_park(x, view, zone, x->want_force, cfg->database.db_reload_timeout ? cfg->database.db_reload_timeout : 30, lr->entry);
     return;
   }
@@ -690,6 +702,8 @@ static void cmd_reload(const ctrl_cmd_t *x) {
       }
     } else if (nmatches > 1) {
       ctrl_say(x, CTL_ST_AMBIGUOUS_VIEW, "ERROR zone exists in multiple views; specify view (e.g. 'reload <zone> <view>')\n");
+    } else if (lr.entry && !lr.zcfg && !view_arg && x->remote && x->remote->args.has_serial && active->database.enabled && db_ingest_enabled() && db_zone_elsewhere(snap, &lr, canon_arg)) {
+      ctrl_say(x, CTL_ST_PRECONDITION, "ERROR the zone is in several views: name the view for a condition on its serial\n");
     } else if (lr.entry && !ctrl_serial_ok(x, (uint32_t)lr.entry->serial)) {
       /* answered */
     } else if (lr.entry && !lr.zcfg) {
