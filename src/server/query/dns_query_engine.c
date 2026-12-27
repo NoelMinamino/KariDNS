@@ -42,6 +42,9 @@ static _Thread_local bool t_resolve_alias_failed;
 /* The answer followed a CNAME or a DNAME.  Which zone of the client's view holds the target is not in the cache key: a zone can come later (database, catalog, reconfig), and
  * another view that shares this zone can have one.  Such an answer is stored with a mark, and a hit looks the targets up again (rcache_chain_same()) */
 static _Thread_local bool t_resolve_chained;
+/* The answer has an RRset of the type that was asked for / a CNAME made from a DNAME: which answers with the DO bit are stored (rcache_do_stored()) */
+static _Thread_local bool t_resolve_matched;
+static _Thread_local bool t_resolve_dname;
 /* The answer reads another zone of the view than the one the query was routed to (a CNAME / DNAME chain, the glue of an NS / MX / SRV target) and that
  * zone is a secondary whose SOA EXPIRE has passed (RFC 1034 §4.3.5, RFC 1035 §3.3.13).  The routed zone's own expiry is decided in process_query_body()
  * before the lookup; this is the same decision for a zone the lookup reaches.  xzone_expired: the chain leads into such a zone that does not serve stale
@@ -479,6 +482,7 @@ static int emit_rrset(const zone_image_t *img, uint32_t name_id, const char *own
     *offset = rrset_offset;
     *count = rrset_count;
     if (rrsig_mode == RRSIG_REQUIRED) return -1;
+    t_resolve_additional_cut = true;   /* (the RRset stays without its signatures: a larger answer has them) */
   }
   return written;
 }
@@ -1158,6 +1162,7 @@ static bool find_delegation_dd(const zone_image_t *img, const char *qname,
                 return true;
               }
               optional_full = true;
+              t_resolve_additional_cut = true;   /* (a referral is not stored, AA=0: its Additional section depends on the size all the same) */
             }
           }
         }
@@ -1292,10 +1297,13 @@ static const char *wc_proof_dup(wc_proofs_t *p, const char *s) {
 }
 
 static void wc_proof_add(wc_proofs_t *p, const char *qname, const char *apex, zone_version_t *zone, zone_db_entry_t *entry) {
-  if (p->n >= WC_PROOF_MAX) { p->overflow = true; return; }
-  const char *q = wc_proof_dup(p, qname);
+  const char *q = p->n < WC_PROOF_MAX ? wc_proof_dup(p, qname) : NULL;
   const char *a = q ? wc_proof_dup(p, apex) : NULL;
-  if (!q || !a) { p->overflow = true; return; }
+  if (!a) {
+    p->overflow = true;
+    t_resolve_additional_cut = true;   /* (with DO the answer gets TC, also in a zone without signatures, whose answers with and without DO share the cache entries) */
+    return;
+  }
   p->e[p->n].qname = q;
   p->e[p->n].apex = a;
   p->e[p->n].zone = zone;
@@ -1743,6 +1751,7 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
               note_ecs_variant(img, k, 39, zone_scope, answer_scope);
               if (!rr_valid(img, k, tinydns_now, client_loc, client_ecs_tag, client_loc_tag, &eff_ttl)) continue;
               dname_found = true;
+              t_resolve_dname = true;
               char dname_target[DNS_NAME_TEXT_SIZE];
               if (!rr_target_text(img, k, dname_target, sizeof(dname_target))) break;
 
@@ -2004,6 +2013,7 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
 
     // ==== フェーズ6: 複数QTYPE追加解決 ====
     bool all_matched = type_matched;
+    t_resolve_matched = type_matched;
     uint32_t included_mask = 0;
     if (found && num_qtypes > 1) {
       uint32_t final_id = zone_image_find_name(img, current_qname);
@@ -3479,39 +3489,58 @@ view_snapshot_t *select_view_dst(zone_db_snapshot_t *snap, const server_config_t
  * (answer/authority/additional、OPT の前まで) を、実際に問い合わせが来た名前だけ、大きさが
  * 決まった表に入れる。
  * - 起動時に 1 回確保する (response-cache-size)。クエリの経路では malloc しない。
- * - 表はセットの並び。セットは 8 件分の索引と 1 KiB のデータ領域を持ち、本体は 8 オクテット
- *   単位の可変長でデータ領域にリングバッファとして詰める (典型的な本体は 60-100 オクテット)。
- *   上書きした範囲を指す索引は消す (セットの中では古いものから追い出される)。
+ * - 表はセットの並び。セットは 16 件分の索引と約 2 KiB のデータ領域を持ち (64 オクテットの行 36 本)、
+ *   本体は 8 オクテット単位の可変長でデータ領域にリングバッファとして詰める (典型的な本体は
+ *   16-130 オクテット)。上書きした範囲を指す索引は消す (セットの中では古いものから追い出される)。
+ *   外れは tag の並びだけを読む (3 行)。
+ * - DO の有無で変わる応答 (署名のあるゾーン) は大きいので、セットの 1/RCACHE_DO_SHARE を専用に
+ *   使う: ほかの応答を追い出さない。
  * - セットごとの seqlock で守り、ロックは使わない (書き手が競合したら入れるのをやめるだけ、
  *   読み手は読む間に書き換わったら外れにする)。データは atomic の語単位で読み書きする。
  * - 鍵は (qname 小文字, qtype, qclass, ゾーンのデータの版, 設定の版) の SipHash-2-4。版は
  *   公開のたびに新しい値になるので、古い応答は引かれない (表全体を消す必要はない)。
  * ========================================================================== */
-#define RCACHE_SET_ENTRIES 8
-#define RCACHE_SET_WORDS 128 /* データ領域 1 KiB */
+#define RCACHE_SET_ENTRIES 16
+#define RCACHE_SET_WORDS 254
+#define RCACHE_DO_SHARE 10
+#define RCACHE_BODY_MAX 1204         /* a UDP answer of 1232 octets (the default max-udp-size) without the header, the shortest question and an OPT without options */
 #define RCACHE_M_WILDCARD 1u /* marks of an entry: the answer came from a wildcard (RRL counts it so) */
 #define RCACHE_M_CHAIN 2u    /* the answer followed a CNAME / DNAME (rcache_chain_same()) */
-#define RCACHE_BODY_MAX 496  /* UDP 512 オクテットの応答から、ヘッダと最短の質問を除いた大きさ */
-
-typedef struct {
-  _Atomic uint64_t tag;    /* 鍵の SipHash。0 = 空き */
-  _Atomic uint64_t gen;    /* ゾーンのデータの版 */
-  _Atomic uint64_t counts; /* ancount | nscount << 16 | arcount << 32 | marks (RCACHE_M_*) << 48 */
-  _Atomic uint32_t meta;   /* qtype << 16 | 本体の長さ */
-  _Atomic uint32_t off;    /* データ領域の語の位置 */
-} rcache_ent_t;
 
 typedef struct {
   _Atomic uint32_t seq;  /* 偶数 = 安定、奇数 = 書き込み中 */
   _Atomic uint32_t head; /* 次に書く語の位置 (書き手だけが使う) */
   _Atomic uint32_t next; /* 空きが無いときに使う索引 (順に回す) */
   uint32_t pad;
-  rcache_ent_t ent[RCACHE_SET_ENTRIES];
+  _Atomic uint64_t tag[RCACHE_SET_ENTRIES];  /* 鍵の SipHash。0 = 空き */
+  _Atomic uint64_t meta[RCACHE_SET_ENTRIES]; /* rcache_meta_t */
   _Atomic uint64_t data[RCACHE_SET_WORDS];
 } rcache_set_t;
+_Static_assert(sizeof(rcache_set_t) == 36 * 64, "a set of the response cache is whole cache lines");
 
-static rcache_set_t *g_rcache;
-static size_t g_rcache_sets;
+/* What an entry says of its body, in one word: a body of RCACHE_BODY_MAX octets has at most 109 RRs (11 octets each) */
+typedef struct {
+  uint32_t off;            /* データ領域の語の位置 */
+  uint32_t len;            /* 本体の長さ */
+  uint16_t an, ns, ar;
+  unsigned marks;          /* RCACHE_M_* */
+  uint16_t qtype;
+} rcache_meta_t;
+_Static_assert(RCACHE_SET_WORDS <= 256 && RCACHE_BODY_MAX < 2048 && RCACHE_BODY_MAX <= RCACHE_SET_WORDS * 8 && RCACHE_BODY_MAX / 11 < 256, "the fields of rcache_meta_t");
+static inline uint64_t rcache_meta_pack(const rcache_meta_t *m) {
+  return (uint64_t)m->off | (uint64_t)m->len << 8 | (uint64_t)m->an << 19 | (uint64_t)m->ns << 27 | (uint64_t)m->ar << 35 | (uint64_t)m->marks << 43 | (uint64_t)m->qtype << 47;
+}
+static inline rcache_meta_t rcache_meta_unpack(uint64_t v) {
+  return (rcache_meta_t){ .off = v & 0xFF, .len = v >> 8 & 0x7FF, .an = v >> 19 & 0xFF, .ns = v >> 27 & 0xFF, .ar = v >> 35 & 0xFF, .marks = v >> 43 & 0xF, .qtype = v >> 47 & 0xFFFF };
+}
+
+static rcache_set_t *g_rcache;       /* aligned to a cache line, inside g_rcache_block */
+static void *g_rcache_block;
+static size_t g_rcache_sets;         /* the sets of the answers without DO, and of those that DO does not change; then */
+static size_t g_rcache_do_sets;      /* the sets of the other answers with DO */
+#ifdef KARIDNS_UNIT_TEST
+void (*g_rcache_test_resolved)(void);
+#endif
 static _Atomic uint64_t g_zone_data_generation = 1;
 
 uint64_t zone_data_generation_next(void) {
@@ -3519,16 +3548,19 @@ uint64_t zone_data_generation_next(void) {
 }
 
 size_t response_cache_init(size_t bytes) {
-  free(g_rcache);
+  free(g_rcache_block);
+  g_rcache_block = NULL;
   g_rcache = NULL;
-  g_rcache_sets = 0;
-  size_t sets = bytes / sizeof(rcache_set_t);
+  g_rcache_sets = g_rcache_do_sets = 0;
+  const size_t sets = bytes < 63 ? 0 : (bytes - 63) / sizeof(rcache_set_t);   /* (63: to a cache line) */
   if (sets == 0 || sets > UINT32_MAX) return 0;
-  rcache_set_t *t = calloc(sets, sizeof(rcache_set_t));
-  if (!t) return 0;
+  void *b = calloc(1, sets * sizeof(rcache_set_t) + 63);                      /* (its pages are taken as the answers come) */
+  if (!b) return 0;
   /* the key (g_rcache_key) is query_engine_key_init()'s, drawn again in the Backend (query_engine_key_redraw()); the CNAME loop check shares it */
-  g_rcache_sets = sets;
-  g_rcache = t;
+  g_rcache_block = b;
+  g_rcache_do_sets = sets / RCACHE_DO_SHARE;
+  g_rcache_sets = sets - g_rcache_do_sets;
+  g_rcache = (rcache_set_t *)(((uintptr_t)b + 63) & ~(uintptr_t)63);
   return sets * sizeof(rcache_set_t);
 }
 
@@ -3548,48 +3580,50 @@ STATIC_TEST uint64_t rcache_tag(const char *qname_lc, uint16_t qtype, uint16_t q
   return t ? t : 1; /* 0 は空きの印 */
 }
 
-/* セット数は 2 の冪に限らない (設定した大きさを切り捨てない)。上位 32 ビットを掛けて割り当てる */
-static rcache_set_t *rcache_set_of(uint64_t tag) {
-  return &g_rcache[(size_t)(((tag >> 32) * (uint64_t)g_rcache_sets) >> 32)];
+/* セット数は 2 の冪に限らない (設定した大きさを切り捨てない)。上位 32 ビットを掛けて割り当てる.  NULL: the cache is so small that it has no set for the answers with DO */
+static inline rcache_set_t *rcache_set_of(uint64_t tag, bool with_do) {
+  const size_t n = with_do ? g_rcache_do_sets : g_rcache_sets;
+  return n == 0 ? NULL : &g_rcache[(with_do ? g_rcache_sets : 0) + (size_t)(((tag >> 32) * (uint64_t)n) >> 32)];
 }
 
 /* 見つかれば本体を dst に写して長さを返す。無い/入りきらない/書き込み中なら -1 */
-STATIC_TEST int rcache_lookup(uint64_t tag, uint64_t gen, uint16_t qtype, uint8_t *dst, size_t room,
+STATIC_TEST int rcache_lookup(uint64_t tag, bool with_do, uint16_t qtype, uint8_t *dst, size_t room,
                          uint16_t *an, uint16_t *ns, uint16_t *ar, unsigned *marks) {
-  rcache_set_t *set = rcache_set_of(tag);
+  rcache_set_t *set = rcache_set_of(tag, with_do);
+  if (!set) return -1;
   uint32_t s1 = atomic_load_explicit(&set->seq, memory_order_acquire);
   if (s1 & 1) return -1;
   for (int i = 0; i < RCACHE_SET_ENTRIES; i++) {
-    rcache_ent_t *e = &set->ent[i];
-    if (atomic_load_explicit(&e->tag, memory_order_relaxed) != tag ||
-        atomic_load_explicit(&e->gen, memory_order_relaxed) != gen) continue;
-    uint32_t meta = atomic_load_explicit(&e->meta, memory_order_relaxed);
-    if ((meta >> 16) != qtype) continue;
-    size_t len = meta & 0xFFFF;
-    size_t off = atomic_load_explicit(&e->off, memory_order_relaxed);
+    if (atomic_load_explicit(&set->tag[i], memory_order_relaxed) != tag) continue;
+    const rcache_meta_t m = rcache_meta_unpack(atomic_load_explicit(&set->meta[i], memory_order_relaxed));
+    const size_t words = m.len / 8, rest = m.len % 8;
     /* 書き換え中の値でもデータ領域の外は読まない (seq の確認は読んだ後) */
-    if (len == 0 || len > RCACHE_BODY_MAX || len > room || off + (len + 7) / 8 > RCACHE_SET_WORDS) return -1;
-    uint64_t counts = atomic_load_explicit(&e->counts, memory_order_relaxed);
-    for (size_t w = 0; w * 8 < len; w++) {
-      uint64_t word = atomic_load_explicit(&set->data[off + w], memory_order_relaxed);
-      size_t chunk = len - w * 8 < 8 ? len - w * 8 : 8;
-      memcpy(dst + w * 8, &word, chunk);
+    if (m.qtype != qtype || m.len == 0 || m.len > RCACHE_BODY_MAX || m.len > room || m.off + words + (rest != 0) > RCACHE_SET_WORDS) return -1;
+    const _Atomic uint64_t *src = &set->data[m.off];
+    for (size_t w = 0; w < words; w++) {
+      const uint64_t word = atomic_load_explicit(&src[w], memory_order_relaxed);
+      memcpy(dst + w * 8, &word, 8);
+    }
+    if (rest) {
+      const uint64_t word = atomic_load_explicit(&src[words], memory_order_relaxed);
+      memcpy(dst + words * 8, &word, rest);
     }
     atomic_thread_fence(memory_order_acquire);
     if (atomic_load_explicit(&set->seq, memory_order_relaxed) != s1) return -1; /* 読む間に書き換わった */
-    *an = (uint16_t)counts;
-    *ns = (uint16_t)(counts >> 16);
-    *ar = (uint16_t)(counts >> 32);
-    *marks = (unsigned)(counts >> 48);
-    return (int)len;
+    *an = m.an;
+    *ns = m.ns;
+    *ar = m.ar;
+    *marks = m.marks;
+    return (int)m.len;
   }
   return -1;
 }
 
-STATIC_TEST void rcache_store(uint64_t tag, uint64_t gen, uint16_t qtype, const uint8_t *body, size_t len,
+STATIC_TEST void rcache_store(uint64_t tag, bool with_do, uint16_t qtype, const uint8_t *body, size_t len,
                          uint16_t an, uint16_t ns, uint16_t ar, unsigned marks) {
-  if (len == 0 || len > RCACHE_BODY_MAX) return;
-  rcache_set_t *set = rcache_set_of(tag);
+  if (len == 0 || len > RCACHE_BODY_MAX || an > 255 || ns > 255 || ar > 255) return;
+  rcache_set_t *set = rcache_set_of(tag, with_do);
+  if (!set) return;
   uint32_t s0 = atomic_load_explicit(&set->seq, memory_order_relaxed);
   if ((s0 & 1) || !atomic_compare_exchange_strong_explicit(&set->seq, &s0, s0 + 1, memory_order_relaxed,
                                                           memory_order_relaxed))
@@ -3601,13 +3635,11 @@ STATIC_TEST void rcache_store(uint64_t tag, uint64_t gen, uint16_t qtype, const 
   /* 上書きする範囲を指す索引と、同じ鍵の古い索引を消す。空いた索引を使う */
   int slot = -1;
   for (int i = 0; i < RCACHE_SET_ENTRIES; i++) {
-    rcache_ent_t *e = &set->ent[i];
-    uint64_t t = atomic_load_explicit(&e->tag, memory_order_relaxed);
+    uint64_t t = atomic_load_explicit(&set->tag[i], memory_order_relaxed);
     if (t != 0) {
-      uint32_t eo = atomic_load_explicit(&e->off, memory_order_relaxed);
-      uint32_t ew = ((atomic_load_explicit(&e->meta, memory_order_relaxed) & 0xFFFF) + 7) / 8;
-      if (t == tag || (eo < off + words && off < eo + ew)) {
-        atomic_store_explicit(&e->tag, 0, memory_order_relaxed);
+      const rcache_meta_t m = rcache_meta_unpack(atomic_load_explicit(&set->meta[i], memory_order_relaxed));
+      if (t == tag || (m.off < off + words && off < m.off + (m.len + 7) / 8)) {
+        atomic_store_explicit(&set->tag[i], 0, memory_order_relaxed);
         t = 0;
       }
     }
@@ -3624,15 +3656,38 @@ STATIC_TEST void rcache_store(uint64_t tag, uint64_t gen, uint16_t qtype, const 
     memcpy(&word, body + w * 8, chunk);
     atomic_store_explicit(&set->data[off + w], word, memory_order_relaxed);
   }
-  rcache_ent_t *e = &set->ent[slot];
-  atomic_store_explicit(&e->tag, tag, memory_order_relaxed);
-  atomic_store_explicit(&e->gen, gen, memory_order_relaxed);
-  atomic_store_explicit(&e->meta, ((uint32_t)qtype << 16) | (uint32_t)len, memory_order_relaxed);
-  atomic_store_explicit(&e->off, off, memory_order_relaxed);
-  atomic_store_explicit(&e->counts, (uint64_t)an | ((uint64_t)ns << 16) | ((uint64_t)ar << 32) |
-                        ((uint64_t)marks << 48), memory_order_relaxed);
+  const rcache_meta_t m = { .off = off, .len = (uint32_t)len, .an = an, .ns = ns, .ar = ar, .marks = marks, .qtype = qtype };
+  atomic_store_explicit(&set->tag[slot], tag, memory_order_relaxed);
+  atomic_store_explicit(&set->meta[slot], rcache_meta_pack(&m), memory_order_relaxed);
   atomic_store_explicit(&set->head, off + words, memory_order_relaxed);
   atomic_store_explicit(&set->seq, s0 + 2, memory_order_release);
+}
+
+/* An answer with the DO bit from a zone with signatures: is it one that somebody who makes up names or types cannot have in any number?  Not from a wildcard or a DNAME (any name), nor a
+ * CNAME without an RRset of the QTYPE behind it (any type), but for the types that resolvers ask for. */
+static bool rcache_do_stored(uint16_t qtype) {
+  if (t_query_rrl_info.wildcard || t_resolve_dname) return false;
+  return t_resolve_matched || qtype == 1 || qtype == 28 || qtype == 65 /* HTTPS */;
+}
+
+/* Can an answer from the zone have other octets when the query has the DO bit?  Not in a zone without signatures and denial records, with one exception: the addresses of an NS, MX or SRV
+ * target are written in the order of the zone without DO, 32 at most, and with DO the A before the AAAA, all of them (append_glue_records()). */
+static bool zone_do_matters(const zone_image_t *img) {
+  if (zone_image_nsec_count(img) > 0 || img->n3_param_rr != ZONE_IMAGE_NONE) return true;
+  const zone_image_rr_t *rrs = zone_image_rrs(img);
+  for (uint32_t id = 0; id < img->n_names; id++) {
+    const bool glue = (zone_image_name_flags(img, id) & ZONE_IMAGE_NAME_GLUE) != 0;
+    uint32_t k = zone_image_name_first_rr(img, id), addresses = 0;
+    bool aaaa = false;
+    for (const uint32_t end = k + zone_image_name_rr_count(img, id); k < end; k++) {
+      const uint16_t t = rrs[k].type;
+      if (t == 46 || t == 47 || t == 50) return true;
+      if (!glue || (t != 1 && t != 28)) continue;
+      if ((t == 1 && aaaa) || ++addresses > 32) return true;
+      aaaa = t == 28;
+    }
+  }
+  return false;
 }
 
 /* A cached answer that followed a CNAME / DNAME (res[body .. end), `an` answer RRs, for a name of `entry`): would the chain take the same way now, in this client's view?  The answers
@@ -3668,10 +3723,11 @@ static bool rcache_chain_same(view_snapshot_t *view, const zone_db_entry_t *entr
 void build_zone_response_cache(zone_version_t *arena, server_config_t *cfg, const zone_db_entry_t *entry) {
   if (!arena) return;
   arena->rcache_ok = false;
+  arena->rcache_do = true;
   atomic_store_explicit(&arena->generation, zone_data_generation_next(), memory_order_release); /* 公開する版ごとに 1 回 */
   const zone_image_t *img = arena->image; /* zone_image_freeze() の後で呼ぶ */
   if (!img || img->n_rrs == 0) return;
-  if (img->flags & ZONE_IMAGE_F_TINYDNS) return;
+  if (img->flags & (ZONE_IMAGE_F_TINYDNS | ZONE_IMAGE_F_SOA_ATTR)) return;
   if (zone_image_has_zattr(img)) { /* tinydns locations, $LOCATION / $ECS-SUBNET tag definitions: the answer depends on the client (trusted resolvers alone do not) */
     int nloc = 0;
     zone_image_tags_t lt, et;
@@ -3701,6 +3757,7 @@ void build_zone_response_cache(zone_version_t *arena, server_config_t *cfg, cons
     if (e->loc_tag_off || e->ecs_tag_off || e->loc[0] || e->ttd || (e->flags & ZONE_IMAGE_EXT_COUNTDOWN))
       return;
   }
+  arena->rcache_do = zone_do_matters(img);
   arena->rcache_ok = true;
 }
 
@@ -5232,7 +5289,9 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     return offset;
   }
 
-  if (!current_zone->image || current_zone->image->n_rrs == 0) {
+  /* (rcache_ok: the zone has data and its SOA is for everybody, build_zone_response_cache(): a hit does not touch the image) */
+  const bool plain_zone = current_zone->rcache_ok;
+  if (!plain_zone && (!current_zone->image || current_zone->image->n_rrs == 0)) {
     /* 0.7 W6: a secondary that has not loaded yet (its first transfer, or the restore of its stored copy, has not come: no version with data) is data being loaded: an ordinary query
      * gets what options { not-ready-answer } says, nothing (the default, counted) or the SERVFAIL + EDE 14 below.  Any other zone without data (a zone file that failed to load) is
      * SERVFAIL as before.  Read only on this branch. */
@@ -5271,7 +5330,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
                            edns.karidns_ext_hash == calc_fnv1a_str(db_entry->domain) &&
                            domain_names_match_ci(current_qname_lc, db_entry->domain);
 
-  if ((current_zone->image->flags & ZONE_IMAGE_F_SOA_ATTR) && db_entry && !ref_soa_ask) {
+  if (!plain_zone && (current_zone->image->flags & ZONE_IMAGE_F_SOA_ATTR) && db_entry && !ref_soa_ask) {
     zone_image_view_t cv;
     uint8_t cv_scope;
     zone_client_view(current_zone->image, cfg, zcfg, client_ip, ecs_trusted, edns.ecs_addr, edns.ecs_family, &cv, &cv_scope);
@@ -5408,14 +5467,13 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   }
 
   // Pre-rendered wire-format response cache (Fast Path)
-  // [策A] プレーンな標準EDNSクエリ（DO=0, MQTYPEなし, ECSなし等）のみ安全にキャッシュを適用し、
-  // DNSSEC(DO=1)やMQTYPE、ECS等の動的機能は通常パスへフォールバックさせる。
+  // [策A] プレーンな標準EDNSクエリ（MQTYPEなし, ECSなし等）のみ安全にキャッシュを適用し、
+  // MQTYPE、ECS等の動的機能は通常パスへフォールバックさせる。DO は鍵に入る (rc_do)。
   // DNS Cookie (RFC 7873 / RFC 9018) は応答本体に影響しないのでキャッシュを使う。Server Cookie は
   // 上で検証・生成済みで、ヒット時も assemble_edns_opt() がクエリごとに OPT へ付ける
   // (body_max_len は Cookie 分を差し引き済み)。BADCOOKIE と不正な Cookie は通常パスで処理する。
   bool edns_safe_for_cache = (!edns.present) ||
       (edns.version == 0 &&
-       !edns.dnssec_ok &&
        !edns.compact_answers_ok &&
        !edns.has_mqtype_query &&
        !edns.has_ecs &&
@@ -5425,7 +5483,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
        edns.ede_count == 0 &&
        !edns.has_malformed_cookie);
 
-  /* 共有の応答キャッシュ (response_cache_init)。鍵の版 (rc_gen) は名前解決の前に読む:
+  /* 共有の応答キャッシュ (response_cache_init)。鍵の版 (rc_gen、rc_tag の中) は名前解決の前に読む:
    * 解決中に版が上がっても、古い版の鍵で入れた応答は二度と引かれない。 */
   /* minimal-responses of the client's view (lib/ns/query.c: client->view->minimalresponses), else options'; no-auth-recursive is no-auth for a
    * query with RD set and no for the others (ns_query_start()), so mr_mode is what the body is built with */
@@ -5436,19 +5494,21 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
    * What this view's siblings would give is not in the key and nothing bumps the version when they change, so such answers are neither looked up
    * in nor stored into the cache (an entry stored for the owner view's clients would also lack, or carry, the other view's glue). */
   bool rc_view_dependent = current_zone && current_zone->glue && db_entry && view && !view_owns_entry(view, db_entry);
-  uint64_t rc_tag = 0, rc_gen = 0;
+  uint64_t rc_tag = 0;
+  bool rc_do = false;
   if (g_rcache && edns_safe_for_cache && opcode == 0 && qdcount == 1 && qclass == 1 && !rc_view_dependent &&
       current_zone && current_zone->rcache_ok && max_res_len >= 512 && q_offset < body_max_len) {
-    rc_gen = zone_arena_data_generation(current_zone);
+    const uint64_t rc_gen = zone_arena_data_generation(current_zone);
+    rc_do = edns.present && edns.dnssec_ok && current_zone->rcache_do;
     /* The key has no view in it: the cache is shared by every view (a zone that two views share, in-view, has one set of entries) and the
      * client's ACLs were checked above, so a hit is only ever served to a client that may ask.  What can make the same question to the same zone
      * data answer differently is the response variant: here the minimal-responses mode the client's view and its RD bit select (the high bits of
-     * the class slot, which is 1 here).  Two views with the same mode share entries; the generation of the configuration covers every other
+     * the class slot, which is 1 here), and the DO bit where it changes the answers of the zone (these have sets of their own, too).  Two views with the same mode share entries; the generation of the configuration covers every other
      * setting. */
-    rc_tag = rcache_tag(current_qname_lc, qtype, (uint16_t)(qclass | (mr_mode << 12)), rc_gen, cfg ? cfg->generation : 0);
+    rc_tag = rcache_tag(current_qname_lc, qtype, (uint16_t)(qclass | (mr_mode << 12) | (rc_do ? 0x800 : 0)), rc_gen, cfg ? cfg->generation : 0);
     uint16_t c_an, c_ns, c_ar;
     unsigned c_marks;
-    int blen = rcache_lookup(rc_tag, rc_gen, qtype, res + q_offset, body_max_len - q_offset, &c_an, &c_ns, &c_ar, &c_marks);
+    int blen = rcache_lookup(rc_tag, rc_do, qtype, res + q_offset, body_max_len - q_offset, &c_an, &c_ns, &c_ar, &c_marks);
     if (blen > 0 && (__builtin_expect(!(c_marks & RCACHE_M_CHAIN), 1) || rcache_chain_same(view, db_entry, qtype, res, q_offset, q_offset + (size_t)blen, c_an))) {
       /* review query_engine [5]: an answer from a wildcard is counted by RRL under "*.<zone>" (D-05), also from the cache */
       t_query_rrl_info.wildcard = (c_marks & RCACHE_M_WILDCARD) != 0;
@@ -5490,6 +5550,8 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   t_resolve_sibling_glue = false;
   t_resolve_alias_expanded = false;
   t_resolve_chained = false;
+  t_resolve_matched = false;
+  t_resolve_dname = false;
   t_resolve_alias_failed = false;
   t_resolve_xzone_expired = false;
   t_resolve_xzone_stale = false;
@@ -5536,10 +5598,13 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   }
 
   /* 応答キャッシュに入れる: NOERROR、AA、TC なしで answer があり、EDE の付かない応答
-   * (ヒットした応答は UDP の 512 オクテットに入る大きさに限る)。別のゾーンへ移った応答と、Additional を打ち切った応答、兄弟ゾーンのグルーを使った応答 (C1) は入れない */
+   * (UDP の 512 オクテットに入る大きさに限る。DO で変わる応答は RCACHE_BODY_MAX まで: rcache_do_stored())。別のゾーンへ移った応答と、Additional を打ち切った応答、兄弟ゾーンのグルーを使った応答 (C1) は入れない */
   if (rc_tag && !t_resolve_crossed_zone && !t_resolve_additional_cut && !t_resolve_sibling_glue && !t_resolve_alias_expanded && (res[3] & 0x0F) == 0 && (res[2] & 0x04) && !(res[2] & 0x02) && ancount > 0 &&
-      edns.ede_count == 0 && offset > q_offset && offset <= UDP_DEFAULT_MAX_RES_LEN) {
-    rcache_store(rc_tag, rc_gen, qtype, res + q_offset, (size_t)(offset - q_offset), ancount, nscount, arcount,
+      edns.ede_count == 0 && offset > q_offset && (rc_do ? rcache_do_stored(qtype) : offset <= UDP_DEFAULT_MAX_RES_LEN)) {
+#ifdef KARIDNS_UNIT_TEST
+    if (g_rcache_test_resolved) g_rcache_test_resolved();
+#endif
+    rcache_store(rc_tag, rc_do, qtype, res + q_offset, (size_t)(offset - q_offset), ancount, nscount, arcount,
                  (t_query_rrl_info.wildcard ? RCACHE_M_WILDCARD : 0u) | (t_resolve_chained ? RCACHE_M_CHAIN : 0u));
   }
 

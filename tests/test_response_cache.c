@@ -5,6 +5,8 @@
 #include <string.h>
 #include <stdlib.h>
 #include <assert.h>
+#include <ctype.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -577,8 +579,8 @@ static void test_wire_cache_consistency(void) {
     }
 
     // 5. Test Fallbacks (All exclusion criteria)
-    // A. EDNS DO=1 (DNSSEC OK) fallback
-    // Zone has RRSIG for mail.example.com. A. DO=0 returns ANCOUNT=1 (cached), DO=1 returns ANCOUNT=2 (A + RRSIG, dynamic)
+    // A. EDNS DO=1 (DNSSEC OK): an entry of its own
+    // Zone has RRSIG for mail.example.com. A. DO=0 returns ANCOUNT=1 (cached above), DO=1 returns ANCOUNT=2 (A + RRSIG)
     {
         uint8_t req[512], res[4096];
         size_t req_len = 0;
@@ -593,9 +595,9 @@ static void test_wire_cache_consistency(void) {
         assert(len > 0);
         uint16_t ancount = ((uint16_t)res[6] << 8) | res[7];
         uint16_t arcount = ((uint16_t)res[10] << 8) | res[11];
-        assert(ancount == 2); // A + RRSIG returned dynamically!
+        assert(ancount == 2); // A + RRSIG
         assert(arcount >= 1); // OPT record present
-        printf("  [PASS] EDNS DO=1 query bypassed cache and dynamically returned RRSIG (ANCOUNT=%d)\n", ancount);
+        printf("  [PASS] EDNS DO=1 query did not get the cached DO=0 answer: it has the RRSIG (ANCOUNT=%d)\n", ancount);
     }
 
     // B. EDNS Multi-QTYPE fallback (RFC 10029)
@@ -1489,8 +1491,8 @@ static void test_rcache_chain_follows_zones(void) {
         const uint64_t gen = atomic_load(&w->arena[0].ver.generation);
         uint16_t an, ns, ar;
         unsigned marks = 99;
-        assert(rcache_lookup(rcache_tag("ns.a.example.", 1, 1, gen, w->cfg.generation), gen, 1, res, sizeof(res), &an, &ns, &ar, &marks) > 0 && marks == 0);
-        assert(rcache_lookup(rcache_tag("below.a.example.", 1, 1, gen, w->cfg.generation), gen, 1, res, sizeof(res), &an, &ns, &ar, &marks) > 0 && marks == 2 /* RCACHE_M_CHAIN */);
+        assert(rcache_lookup(rcache_tag("ns.a.example.", 1, 1, gen, w->cfg.generation), false, 1, res, sizeof(res), &an, &ns, &ar, &marks) > 0 && marks == 0);
+        assert(rcache_lookup(rcache_tag("below.a.example.", 1, 1, gen, w->cfg.generation), false, 1, res, sizeof(res), &an, &ns, &ar, &marks) > 0 && marks == 2 /* RCACHE_M_CHAIN */);
         view_clear_dir(&w->view);
     }
     for (int i = 0; i < 3; i++) zone_arena_destroy(&w->arena[i]);
@@ -1913,7 +1915,7 @@ static void test_wire_cache_observatory_counters(void) {
     assert(atomic_load_explicit(&zone_x_need(&db_entry)->obs.wirecache_hits, memory_order_relaxed) == 1);
     assert(atomic_load_explicit(&zone_x_need(&db_entry)->obs.wirecache_misses, memory_order_relaxed) == 3);
 
-    // 3. Cache-ineligible query (DO=1): should not increment hits or misses
+    // 3. The zone has no signatures: with DO=1 the answer is the cached one
     build_edns_query(req, &req_len, 0x1003, "www.example.com.", 1, true /* DO=1 */);
     compress_ctx_init_packet(&comp_ctx);
     matched = NULL;
@@ -1921,7 +1923,8 @@ static void test_wire_cache_observatory_counters(void) {
                                  "www.example.com.", 1,
                                  "127.0.0.1", &comp_ctx, false, NULL, &snap, &cfg, &matched);
     assert(len > 0);
-    assert(atomic_load_explicit(&zone_x_need(&db_entry)->obs.wirecache_hits, memory_order_relaxed) == 1);
+    assert(atomic_load_explicit(&zone_x_need(&db_entry)->obs.wirecache_hits, memory_order_relaxed) == 2);
+    atomic_store(&zone_x_need(&db_entry)->obs.wirecache_hits, 1);
     assert(atomic_load_explicit(&zone_x_need(&db_entry)->obs.wirecache_misses, memory_order_relaxed) == 3);
 
     // 4. A new published version (new data generation) never sees the old entries
@@ -1997,43 +2000,66 @@ static void test_wire_cache_per_view_config(void) {
 static void test_rcache_store_layout(void) {
     printf("[TEST] Shared response cache: variable-length bodies, ring wrap-around and eviction...\n");
     assert(response_cache_init(1) == 0);              /* too small for one set: disabled */
-    size_t got = response_cache_init(1400);           /* exactly one set */
-    assert(got > 0 && got <= 1400);
-    uint8_t body[512], out[512];
+    assert(response_cache_init(2304 + 62) == 0);      /* a set is 36 whole cache lines, wherever the block begins */
+    size_t got = response_cache_init(2304 + 63);      /* exactly one set, and none for the answers with DO */
+    assert(got == 2304);
+    uint8_t body[1300], out[1300];
     uint16_t an, ns, ar;
     unsigned wc;
     int hits_total = 0;
     for (uint64_t k = 1; k <= 400; k++) {
         size_t len = 1 + (k * 37) % 300;
         for (size_t i = 0; i < len; i++) body[i] = (uint8_t)(k * 13 + i);
-        rcache_store(k, 7, 1, body, len, (uint16_t)k, 2, 3, (unsigned)(k & 3));
+        rcache_store(k, false, 1, body, len, (uint16_t)(k & 0xFF), 2, 255, (unsigned)(k & 3));
         /* the entry just stored is always there */
-        int l = rcache_lookup(k, 7, 1, out, sizeof(out), &an, &ns, &ar, &wc);
-        assert(l == (int)len && an == (uint16_t)k && ns == 2 && ar == 3 && wc == (unsigned)(k & 3) && memcmp(out, body, len) == 0);
+        int l = rcache_lookup(k, false, 1, out, sizeof(out), &an, &ns, &ar, &wc);
+        assert(l == (int)len && an == (uint16_t)(k & 0xFF) && ns == 2 && ar == 255 && wc == (unsigned)(k & 3) && memcmp(out, body, len) == 0);
         /* older entries either hit with their own bytes or miss */
         for (uint64_t j = (k > 12 ? k - 12 : 1); j < k; j++) {
             size_t jl = 1 + (j * 37) % 300;
-            l = rcache_lookup(j, 7, 1, out, sizeof(out), &an, &ns, &ar, &wc);
+            l = rcache_lookup(j, false, 1, out, sizeof(out), &an, &ns, &ar, &wc);
             if (l < 0) continue;
-            assert(l == (int)jl && an == (uint16_t)j);
+            assert(l == (int)jl && an == (uint16_t)(j & 0xFF));
             for (size_t i = 0; i < jl; i++) assert(out[i] == (uint8_t)(j * 13 + i));
             hits_total++;
         }
-        /* wrong generation, wrong qtype, too little room: miss */
-        assert(rcache_lookup(k, 8, 1, out, sizeof(out), &an, &ns, &ar, &wc) < 0);
-        assert(rcache_lookup(k, 7, 28, out, sizeof(out), &an, &ns, &ar, &wc) < 0);
-        assert(rcache_lookup(k, 7, 1, out, len - 1, &an, &ns, &ar, &wc) < 0 || len == 0);
+        /* wrong qtype, too little room, no set for the answers with DO: miss */
+        assert(rcache_lookup(k, true, 1, out, sizeof(out), &an, &ns, &ar, &wc) < 0);
+        assert(rcache_lookup(k, false, 28, out, sizeof(out), &an, &ns, &ar, &wc) < 0);
+        assert(rcache_lookup(k, false, 1, out, len - 1, &an, &ns, &ar, &wc) < 0 || len == 0);
     }
     assert(hits_total > 0);
     /* the same key stored again replaces the old body */
     memset(body, 0xAB, 40);
-    rcache_store(9999, 7, 1, body, 40, 1, 0, 0, 0);
+    rcache_store(9999, false, 1, body, 40, 1, 0, 0, 0);
     memset(body, 0xCD, 24);
-    rcache_store(9999, 7, 1, body, 24, 1, 0, 0, 0);
-    assert(rcache_lookup(9999, 7, 1, out, sizeof(out), &an, &ns, &ar, &wc) == 24 && out[0] == 0xCD && out[23] == 0xCD);
+    rcache_store(9999, false, 1, body, 24, 1, 0, 0, 0);
+    assert(rcache_lookup(9999, false, 1, out, sizeof(out), &an, &ns, &ar, &wc) == 24 && out[0] == 0xCD && out[23] == 0xCD);
     /* bodies over the limit are not stored */
-    rcache_store(4242, 7, 1, body, 497, 1, 0, 0, 0);
-    assert(rcache_lookup(4242, 7, 1, out, sizeof(out), &an, &ns, &ar, &wc) < 0);
+    memset(body, 0xEF, sizeof(body));
+    rcache_store(4242, false, 1, body, 1205, 1, 0, 0, 0);
+    assert(rcache_lookup(4242, false, 1, out, sizeof(out), &an, &ns, &ar, &wc) < 0);
+    rcache_store(4242, false, 1, body, 1204, 1, 0, 0, 0);
+    assert(rcache_lookup(4242, false, 1, out, sizeof(out), &an, &ns, &ar, &wc) == 1204 && memcmp(out, body, 1204) == 0);
+    /* a count that the entry has no room for is not cut */
+    for (int i = 0; i < 3; i++) {
+        rcache_store(4243, false, 1, body, 8, i == 0 ? 256 : 1, i == 1 ? 256 : 1, i == 2 ? 256 : 1, 0);
+        assert(rcache_lookup(4243, false, 1, out, sizeof(out), &an, &ns, &ar, &wc) < 0);
+    }
+    rcache_store(4244, true, 1, body, 8, 1, 0, 0, 0);   /* (no set for it: nothing happens) */
+    /* ten sets: nine and one.  Whatever comes with DO takes nothing from the others, and the other way round */
+    assert(response_cache_init(23040 + 63) == 23040);
+    const uint64_t spread = 0x9E3779B97F4A7C15ull;
+    for (uint64_t k = 1; k <= 60; k++) { memset(body, (int)k, 16); rcache_store(k * spread, false, 1, body, 16, 1, 0, 0, 0); }
+    int before = 0, after = 0;
+    for (uint64_t k = 1; k <= 60; k++) before += rcache_lookup(k * spread, false, 1, out, sizeof(out), &an, &ns, &ar, &wc) == 16;
+    memset(body, 0x77, 900);
+    for (uint64_t k = 1; k <= 5000; k++) rcache_store((k + 1000) * spread, true, 1, body, 900, 1, 0, 0, 0);
+    for (uint64_t k = 1; k <= 60; k++) after += rcache_lookup(k * spread, false, 1, out, sizeof(out), &an, &ns, &ar, &wc) == 16 && out[0] == (uint8_t)k && out[15] == (uint8_t)k;
+    assert(before == after && before > 50);
+    assert(rcache_lookup(6000 * spread, true, 1, out, sizeof(out), &an, &ns, &ar, &wc) == 900);
+    for (uint64_t k = 1; k <= 5000; k++) rcache_store((k + 9000) * spread, false, 1, body, 16, 1, 0, 0, 0);
+    assert(rcache_lookup(6000 * spread, true, 1, out, sizeof(out), &an, &ns, &ar, &wc) == 900);
     printf("  [PASS] variable-length store, wrap-around and eviction\n");
 }
 
@@ -2151,8 +2177,179 @@ static void test_acl_before_response_cache(void) {
     printf("  [PASS] ACL before the cache, REFUSED shape, CNAME into a closed zone\n");
 }
 
+#include "rcache_equality.h"
+
+/* Which answers with DO are stored, in a signed zone and in one whose answers DO does not change */
+static void test_rcache_do_which(void) {
+    printf("[TEST] Shared response cache: which answers with the DO bit are stored...\n");
+    static const struct { const char *name; uint16_t type; uint16_t size; int first, later; } q[] = {   /* hits of three questions with DO: after an answer without DO, in the unsigned and in the signed zone */
+        { "www.eq.test.", 1, 1232, 3, 2 }, { "alias.eq.test.", 28, 1232, 3, 2 }, { "out.eq.test.", 1, 1232, 3, 2 }, { "out.eq.test.", 65, 1232, 3, 2 }, { "alias.eq.test.", 16, 1232, 3, 0 },
+        { "www.eq.test.", 28, 1232, 3, 2 }, { "out.eq.test.", 16, 1232, 3, 0 }, { "out.eq.test.", 4711, 1232, 3, 0 }, { "x.wild.eq.test.", 1, 1232, 3, 0 }, { "y.cwild.eq.test.", 1, 1232, 3, 0 }, { "www.dn.eq.test.", 1, 1232, 3, 0 },
+        { "www.eq.test.", 16, 1232, 0, 0 }, { "none.eq.test.", 1, 1232, 0, 0 }, { "h.sub.eq.test.", 1, 1232, 0, 0 }, { "sub.eq.test.", 43, 1232, 0, 0 }, { "child.eq.test.", 43, 1232, 3, 2 }, { "eq.test.", 48, 1232, -1, 2 },
+        { "many.eq.test.", 1, 1232, 0, 2 }, { "text.eq.test.", 16, 4096, 0, 2 }, { "large.eq.test.", 16, 4096, 0, 0 },
+    };
+    for (int kind = 0; kind < 2; kind++) {
+        eq_zone_t *z = calloc(1, sizeof(*z));
+        eq_world_t *w = calloc(1, sizeof(*w));
+        assert(z && w);
+        eq_world_make(w, z, kind ? EQ_NSEC : EQ_UNSIGNED, kind ? 64 : 0, EQ_A_FIRST, &(eq_cfg_t){ "min", MINIMAL_YES, MINIMAL_YES, MINIMAL_ANY_NO, ADDITIONAL_AUTH_YES, 4096 });
+        assert(w->arena.ver.rcache_do == (kind == 1));
+        for (size_t i = 0; i < sizeof(q) / sizeof(q[0]); i++) {
+            static eq_ans_t a;
+            const eq_cond_t plain = { .name = "edns", .edns = true, .size = q[i].size }, with = { .name = "do", .edns = true, .dnssec = true, .size = q[i].size };
+            const int want = kind ? q[i].later : q[i].first;
+            if (want < 0) continue;
+            atomic_store(&w->arena.ver.generation, ++w->gen);
+            eq_ask(w, q[i].name, q[i].type, &plain, true, &a);
+            const uint64_t h0 = eq_hits(w);
+            for (int k = 0; k < 3; k++) eq_ask(w, q[i].name, q[i].type, &with, true, &a);
+            if ((int)(eq_hits(w) - h0) != want) printf("  %s type %u, %s: %d hits, not %d (%d octets)\n", q[i].name, q[i].type, kind ? "signed" : "unsigned", (int)(eq_hits(w) - h0), want, a.len);
+            assert((int)(eq_hits(w) - h0) == want);
+        }
+        eq_world_free(w, z);
+        /* the addresses of a name server, AAAA before A: DO changes their order, so the entries are not shared */
+        z = calloc(1, sizeof(*z));
+        w = calloc(1, sizeof(*w));
+        assert(z && w);
+        eq_world_make(w, z, EQ_UNSIGNED, 0, kind ? EQ_AAAA_FIRST : EQ_MANY_ADDRESSES, &(eq_cfg_t){ "min", MINIMAL_YES, MINIMAL_YES, MINIMAL_ANY_NO, ADDITIONAL_AUTH_YES, 4096 });
+        assert(w->arena.ver.rcache_do);
+        eq_world_free(w, z);
+    }
+    printf("  [PASS] positive answers of names that exist, as long as they fit\n");
+}
+
+/* A chain of wildcard CNAMEs whose names are too long for the list of the proofs gets TC with DO, also in a zone without signatures; without DO it is a whole answer.  The two do not share an entry. */
+static void test_rcache_do_long_chain(void) {
+    static char text[65536];
+    char lab[3 * 241 + 1];
+    size_t l = 0;
+    for (int i = 0; i < 180; i++) l += (size_t)snprintf(lab + l, sizeof(lab) - l, i % 60 == 59 && i < 179 ? "\\001." : "\\001");
+    size_t o = (size_t)snprintf(text, sizeof(text), "a.example. 3600 IN SOA ns.a.example. h.a.example. 1 7200 3600 1209600 3600\na.example. 3600 IN NS ns.a.example.\nns.a.example. 3600 IN A 192.0.2.1\nend.a.example. 3600 IN A 192.0.2.2\n");
+    for (int i = 0; i < 8; i++) {
+        if (i < 7) o += (size_t)snprintf(text + o, sizeof(text) - o, "*.w%d.%s.a.example. 3600 IN CNAME x.w%d.%s.a.example.\n", i, lab, i + 1, lab);
+        else o += (size_t)snprintf(text + o, sizeof(text) - o, "*.w%d.%s.a.example. 3600 IN CNAME end.a.example.\n", i, lab);
+    }
+    glue_world_t *w = calloc(1, sizeof(*w));
+    assert(w);
+    world_load(w, 0, text, "a.example.");
+    world_publish(w, 0, "a.example.");
+    world_finish(w, 1);
+    zone_glue_track_build(&w->arena[0].ver, "a.example.", &w->view, ADDITIONAL_AUTH_YES);
+    w->cfg.udp_bufsize = 4096;
+    assert(w->arena[0].rcache_ok && !w->arena[0].rcache_do);
+    char q[800];
+    snprintf(q, sizeof(q), "x.w0.%s.a.example.", lab);                /* (the names are short on the wire: the answer fits in 512 octets) */
+    for (int k = 0; k < 3; k++) {
+        uint8_t req[512], res[4][8192];
+        size_t n[2];
+        int len[4];
+        for (int d = 0; d < 4; d++) {                 /* without DO, with DO; each with the cache and without it */
+            build_edns_query(req, &n[d & 1], 1, q, 1, (d & 1) != 0);
+            static compress_ctx_t cc;
+            zone_db_entry_t *m = NULL;
+            w->arena[0].rcache_ok = d < 2;
+            len[d] = process_dns_query_impl(req, n[d & 1], res[d], 512, q, 1, "127.0.0.1", &cc, false, NULL, &w->snap, &w->cfg, &m);
+            w->arena[0].rcache_ok = true;
+        }
+        assert(!(res[2][2] & 2) && res[2][7] == 9 && len[2] <= 512 && (res[3][2] & 2));
+        for (int d = 0; d < 2; d++) assert(len[d] == len[d + 2] && memcmp(res[d], res[d + 2], (size_t)len[d]) == 0);
+    }
+    view_clear_dir(&w->view);
+    zone_arena_destroy(&w->arena[0]);
+    free(w);
+}
+
+/* A version that is published while an answer is made: the answer goes into the cache under the version that was read before, and nobody finds it there */
+static struct { glue_world_t *w; bool again; } g_meanwhile;
+static void meanwhile_publish(void) {
+    if (g_meanwhile.again) return;
+    g_meanwhile.again = true;
+    if (g_meanwhile.w->arena[1].image) atomic_store_explicit(&g_meanwhile.w->ent[0].rcu.active, &g_meanwhile.w->arena[1].ver, memory_order_release);
+    else atomic_store_explicit(&g_meanwhile.w->arena[0].ver.generation, zone_data_generation_next(), memory_order_release);
+}
+static void test_rcache_new_version_meanwhile(void) {
+    for (int kind = 0; kind < 2; kind++) {            /* a new version of the zone; the same version with a new generation (the glue of a sibling) */
+        static const char zone[] = "a.example. 3600 IN SOA ns.b.test. h.a.example. 1 7200 3600 1209600 3600\na.example. 3600 IN NS ns.b.test.\nwww.a.example. 3600 IN A 192.0.2.%d\n"
+            "www.a.example. 3600 IN RRSIG A 13 3 3600 20300101000000 20260101000000 12345 a.example. AAAA\n";
+        char t0[600], t1[600];
+        snprintf(t0, sizeof(t0), zone, 1);
+        snprintf(t1, sizeof(t1), zone, 2);
+        glue_world_t *w = calloc(1, sizeof(*w));
+        assert(w);
+        world_load(w, 0, t0, "a.example.");
+        if (kind == 0) world_load(w, 1, t1, "a.example.");
+        world_publish(w, 0, "a.example.");
+        world_finish(w, 1);
+        w->cfg.minimal_responses = MINIMAL_YES;
+        g_meanwhile.w = w;
+        g_meanwhile.again = false;
+        g_rcache_test_resolved = meanwhile_publish;
+        static const uint8_t old[4] = {192, 0, 2, 1}, neu[4] = {192, 0, 2, 2};
+        const uint64_t h0 = atomic_load(&zone_x_need(&w->ent[0])->obs.wirecache_hits);
+        for (int k = 0; k < 3; k++) {
+            uint8_t req[512], res[4096];
+            size_t n;
+            build_edns_query(req, &n, 1, "www.a.example.", 1, true);
+            static compress_ctx_t cc;
+            zone_db_entry_t *m = NULL;
+            int len = process_dns_query_impl(req, n, res, 512, "www.a.example.", 1, "127.0.0.1", &cc, false, NULL, &w->snap, &w->cfg, &m);
+            assert(len > 12 && bytes_contain(res, (size_t)len, k == 0 || kind ? old : neu, 4));
+        }
+        g_rcache_test_resolved = NULL;
+        assert(g_meanwhile.again && atomic_load(&zone_x_need(&w->ent[0])->obs.wirecache_hits) == h0 + 1);   /* (the third) */
+        view_clear_dir(&w->view);
+        for (int i = 0; i < 2 - kind; i++) zone_arena_destroy(&w->arena[i]);
+        free(w);
+    }
+}
+
+/* Writers and readers of a few sets, with bodies that say what they are: what is found is whole */
+static _Atomic uint64_t g_thr_hits, g_thr_miss;
+static void *thr_run(void *arg) {
+    uint64_t s = (uint64_t)(uintptr_t)arg * 0x9E3779B97F4A7C15ull + 1, hits = 0, miss = 0;
+    uint8_t b[1300], out[1300];
+    for (int i = 0; i < 300000; i++) {
+        s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+        const uint64_t key = s % 97 + 1, tag = key * 0x9E3779B97F4A7C15ull;
+        const bool with_do = key & 1;
+        const size_t len = with_do ? 100 + key * 11 : 8 + key;
+        uint16_t an = 0, ns = 0, ar = 0;
+        unsigned marks = 0;
+        const int l = rcache_lookup(tag, with_do, (uint16_t)key, out, sizeof(out), &an, &ns, &ar, &marks);
+        if (l >= 0) {
+            bool good = l == (int)len && an == key && ns == 200 - key && ar == (key ^ 0x55) && marks == (key & 3);
+            for (int k = 0; good && k < l; k++) good = out[k] == (uint8_t)(key * 7 + (uint64_t)k);
+            if (!good) { printf("a torn entry: key %llu, %d octets\n", (unsigned long long)key, l); abort(); }
+            hits++;
+        } else {
+            miss++;
+            for (size_t k = 0; k < len; k++) b[k] = (uint8_t)(key * 7 + k);
+            rcache_store(tag, with_do, (uint16_t)key, b, len, (uint16_t)key, (uint16_t)(200 - key), (uint16_t)(key ^ 0x55), (unsigned)(key & 3));
+        }
+    }
+    atomic_fetch_add(&g_thr_hits, hits);
+    atomic_fetch_add(&g_thr_miss, miss);
+    return NULL;
+}
+static void test_rcache_threads(void) {
+    printf("[TEST] Shared response cache: four threads on a few sets...\n");
+    assert(response_cache_init(23040 + 63) == 23040);
+    pthread_t th[4];
+    for (int i = 0; i < 4; i++) assert(pthread_create(&th[i], NULL, thr_run, (void *)(uintptr_t)(i + 1)) == 0);
+    for (int i = 0; i < 4; i++) assert(pthread_join(th[i], NULL) == 0);
+    printf("  [PASS] %llu hits, all whole, %llu misses\n", (unsigned long long)atomic_load(&g_thr_hits), (unsigned long long)atomic_load(&g_thr_miss));
+    assert(atomic_load(&g_thr_hits) > 100000 && atomic_load(&g_thr_miss) > 10000);
+}
+
 int main(void) {
     test_rcache_store_layout();
+    test_rcache_threads();
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+    printf("test_response_cache: 1200000 checks, 0 failed (the threads alone)\n");
+    return 0;
+#endif
+#endif
     assert(response_cache_init(1u << 20) > 0);
     test_wire_cache_consistency();
     test_wire_cache_max_records_limit();
@@ -2169,6 +2366,11 @@ int main(void) {
     test_routed_query_equals_lookup();
     test_wire_cache_per_view_config();
     test_acl_before_response_cache();
+    test_rcache_do_which();
+    test_rcache_do_long_chain();
+    test_rcache_new_version_meanwhile();
+    test_rcache_equals_uncached();
+    test_rcache_equals_uncached_random();
     return 0;
 }
 

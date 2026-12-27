@@ -259,10 +259,11 @@ program_plugin_t *find_program_plugin(const char *view_name, const char *domain)
 
 #ifdef KARIDNS_UNIT_TEST
 uint64_t rcache_tag(const char *qname_lc, uint16_t qtype, uint16_t qclass, uint64_t gen, uint64_t cfg_gen);
-int rcache_lookup(uint64_t tag, uint64_t gen, uint16_t qtype, uint8_t *dst, size_t room,
+int rcache_lookup(uint64_t tag, bool with_do, uint16_t qtype, uint8_t *dst, size_t room,
                   uint16_t *an, uint16_t *ns, uint16_t *ar, unsigned *marks);
-void rcache_store(uint64_t tag, uint64_t gen, uint16_t qtype, const uint8_t *body, size_t len,
+void rcache_store(uint64_t tag, bool with_do, uint16_t qtype, const uint8_t *body, size_t len,
                   uint16_t an, uint16_t ns, uint16_t ar, unsigned marks);
+extern void (*g_rcache_test_resolved)(void);   /* an answer that may be stored is made and not stored yet */
 void restore_checkpoint(const resolve_checkpoint_t *cp, uint16_t *offset,
                         uint16_t *ancount, uint16_t *nscount, uint16_t *arcount);
 bool image_rr_currently_valid(const zone_image_t *img, uint32_t rr, time_t now,
