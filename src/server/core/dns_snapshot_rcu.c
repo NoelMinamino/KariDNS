@@ -716,9 +716,20 @@ zone_db_entry_t *snapshot_get_zone_in_view(zone_db_snapshot_t *snap, const char 
   return find_zone_exact_in_view(snapshot_find_view(snap, view_name), domain);
 }
 
+/* the member of a catalog zone with this name that the view itself holds (not one that it shares by in-view), or NULL */
+static zone_db_entry_t *view_own_member(const view_snapshot_t *view, const char *domain) {
+  const zdir_tab_t *t = zdir_tab_of(view);
+  if (!t) return NULL;
+  const size_t klen = zone_key_len(domain);
+  const zdir_elem_t *el = zdir_tab_find(t, calc_fnv1a_strn(domain, klen), domain, klen);
+  zone_db_entry_t *e = el && view_owns_elem(el) ? zdir_entry(el) : NULL;
+  return e && e->is_catalog_member ? e : NULL;
+}
+
 // domainに一致するゾーンを、view_nameが指定されていればそのview内だけを、
 // NULLなら全view横断で検索する。戻り値は一致したview数(0/1/2以上)。
 // 1件のみ一致した場合にresultへ結果を格納する。
+// A member of a catalog zone has no zone { }: it counts as a zone of its view, with result->zcfg NULL.
 int lookup_zone_across_views(zone_db_snapshot_t *snap, server_config_t *cfg,
                              const char *domain, const char *view_name,
                              zone_lookup_result_t *result) {
@@ -737,9 +748,8 @@ int lookup_zone_across_views(zone_db_snapshot_t *snap, server_config_t *cfg,
         ename = stub->ext->iv->view;
       }
     }
-    if (!zcfg) continue;
-
-    zone_db_entry_t *entry = ename ? snapshot_get_zone_in_view(snap, ename, domain) : NULL;
+    zone_db_entry_t *entry = !ename ? NULL : zcfg ? snapshot_get_zone_in_view(snap, ename, domain) : view_own_member(snapshot_find_view(snap, ename), domain);
+    if (!zcfg && !entry) continue;
     matches++;
     if (matches == 1) {
       result->entry = entry;

@@ -52,7 +52,10 @@ examples, and exit.
 Commands that take a zone name accept an optional view name as the next
 argument. The view name is required when the zone exists in more than one view;
 otherwise the command fails with \fBERROR zone exists in multiple views; specify
-view\fR.
+view\fR. A member of a catalog zone is a zone of its view like any other
+secondary zone, also one that has not been transferred yet: \fBzonestatus\fR,
+\fBnotify\fR, \fBretransfer\fR and \fBreload\fR take its name (0.8; before,
+\fBERROR zone not found\fR).
 .TP 8
 \fBstatus\fR
 Query and display runtime statistics from the running \fBkaridns\fR daemon:
@@ -226,10 +229,13 @@ nothing is deleted, \fBERROR\fR is logged, \fBkarictl dbstatus\fR shows
 \-force\fB\fR: the pass it asks for is not held back, the zones the database no
 longer lists are deleted and the guard is let go. It needs the permission
 \fBreload\fR of a restricted control key, like a full \fBreload\fR. A zone that
-is not in \fBkaridns.conf\fR is looked up in the database. For a \fBdatabase
-zone\fR the loader reads that zone only (also a zone just added to the database,
-which the server does not know yet). When several views take database zones and
-no view is named, the loader is asked about every one of them (a mapping in
+is not in \fBkaridns.conf\fR is looked up in the database. (A member of a
+catalog zone starts a new transfer; where the database is asked too, the answer
+is \fBOK reloaded (slave)\fR when it has no zone of that name, and that of the
+database zone, which takes the name, when it has one.) For a \fBdatabase zone\fR
+the loader reads that zone only (also a zone just added to the database, which
+the server does not know yet). When several views take database zones and no
+view is named, the loader is asked about every one of them (a mapping in
 \fBkaridns_domain_views\fR may have moved the zone) and the reply is one line,
 \fB<z>: view <v1>: <result>; view <v2>: <result>\fR, \fBOK\fR when at least one
 view has the zone and \fBERROR\fR when it is rejected or failed there or when no

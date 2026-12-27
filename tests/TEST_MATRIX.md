@@ -17,19 +17,19 @@ The KariDNS automated test suite is managed via the unified runner script [`test
 | Category Code | Category Name | Target Domain | Registered Tests | Primary Execution Method |
 |:---|:---|:---|:---:|:---|
 | `unit` | **Unit Tests & Fault Injection** | C unit tests (also built with ASan/UBSan by `make unit-tests-asan`), fail-Nth FI sweeps and coverage sweeps | 99 | Native binary execution |
-| `xfr` | **Zone Transfer** | RFC 5936 AXFR, RFC 1995 IXFR, Extended AXFR, Capsicum, RFC 7314 EXPIRE, DNSSEC data on secondaries, outbound NOTIFY | 19 | Shell script + multi-instance KariDNS |
+| `xfr` | **Zone Transfer** | RFC 5936 AXFR, RFC 1995 IXFR, Extended AXFR, Capsicum, RFC 7314 EXPIRE, DNSSEC data on secondaries, outbound NOTIFY | 22 | Shell script + multi-instance KariDNS |
 | `dnssec` | **DNSSEC & Digest** | RFC 4034/4035 DNSSEC serving (answer sections, DS from the parent, NSEC3 parameters), RFC 8976 ZONEMD, SIG(0) | 8 | Shell script + `karicheck` / `dag` |
 | `update` | **Dynamic Update** | RFC 2136 DNS UPDATE prerequisites & updates | 4 | Shell script + `dag` UPDATE |
 | `edns` | **EDNS & Extensions** | RFC 7871 ECS split-horizon, RFC 10029 Multi-QTYPE, RFC 9619 | 3 | Shell script + `dag` |
 | `rrl` | **Anti-DoS & RRL** | Response Rate Limiting (RRL), SLIP truncation, log throttling | 7 | Shell script + high-rate UDP client |
-| `catalog` | **Catalog Zones** | RFC 9432 DNS Catalog Zones, Change of Ownership (CoO) | 3 | Shell script + multi-zone provisioning |
+| `catalog` | **Catalog Zones** | RFC 9432 DNS Catalog Zones, Change of Ownership (CoO) | 4 | Shell script + multi-zone provisioning |
 | `dnstap` | **dnstap Logging** | Frame Streams / Protobuf logging | 2 | Shell script + receiver |
 | `tinydns` | **tinydns Format** | djbdns data format, %location split-horizon, TAI64 timestamps | 3 | Shell script + `karidns` |
-| `core` | **Server Core Engine** | RFC 1034/1035 resolution, forward & program zones, glue, RCU reload, lifecycle, adversarial inputs, `karicheck` / `karictl` | 323 | Shell script + `karidns` / `karictl` / `karicheck` |
-| `dag` | **Diagnostic Tool** | `run_dag_ci_test.sh` (Part 1-19 + Part 20-21 parallel sub-suites) and the individual dag test scripts | 74 | Shell scripts (included by default; skip with `--no-dag`) |
+| `core` | **Server Core Engine** | RFC 1034/1035 resolution, forward & program zones, glue, RCU reload, lifecycle, adversarial inputs, `karicheck` / `karictl` | 328 | Shell script + `karidns` / `karictl` / `karicheck` |
+| `dag` | **Diagnostic Tool** | `run_dag_ci_test.sh` (Part 1-19 + Part 20-21 parallel sub-suites) and the individual dag test scripts | 75 | Shell scripts (included by default; skip with `--no-dag`) |
 | `regression` | **Regression & Fuzz** | ASan/UBSan smoke, concurrency stress, libFuzzer harnesses, coverage tooling, BIND differential | 8 | Shell script + libFuzzer / ASan binaries |
 | `gui` | **Browser tests (web interface)** | Firefox headless through geckodriver driving `webadmin/ui/` (`webadmin/test/e2e/*.mjs`, `tests/lib_webadmin_gui.sh`): `run_webadmin_gui_test.sh`, `run_webadmin_gui_pg_test.sh`, `run_webadmin_oidc_gui_test.sh` | 3 | Left out of a plain run and of its result (0.7); `--with-gui` / `--only-gui` / `-c gui` / `-t` run them; CI job `webadmin-gui-freebsd` |
-| **Total** | | | **556** | *(482 without the `dag` category)* |
+| **Total** | | | **566** | *(491 without the `dag` category)* |
 
 ---
 
@@ -380,6 +380,7 @@ The complete inventory of all test targets registered in `tests/run_all_suite.sh
 | ID | Test Target | Subsystems / Files | RFC / Spec | Test Classification | Verification Objective |
 |:---:|:---|:---|:---|:---|:---|
 | 743 | [`run_catalog_member_transfer_test.sh`](run_catalog_member_transfer_test.sh) | `dns_msg_serve.h`, `dns_server_internal.h` (`zone_transfer_config()`), `dns_query_engine.c` (`udp_ixfr_allowed()`), `dns_tsig_acl.c` | RFC 9432; RFC 5936; RFC 1995; RFC 9103 | **Positive / Negative / Security / Interoperability** | Who may transfer a member of a catalog zone from a secondary: a table of `allow-transfer` lists in `options` and in the view, asked unsigned, with a key of the list and with another key, and an IXFR over UDP; an ordinary secondary zone and BIND 9.20 (`named`, else a SKIP of the comparison) give the same answers. A member that another view shares, with `in-view-settings owner` and `view`; over TLS with `transport tls`. |
+| 780 | [`run_ctrl_catalog_member_test.sh`](run_ctrl_catalog_member_test.sh) | `dns_control_ops.c` (`ctrl_find_zone()`, `reload_member()`, `db_reload_park()`), `dns_snapshot_rcu.c` (`lookup_zone_across_views()`), `dns_control.c` | RFC 9432; `rndc` | **Positive / Negative** | `karictl zonestatus`, `notify`, `retransfer`, `reload` and `rollback` of a member of a catalog zone answer as for a secondary `zone { }` of the same primary, transferred or refused by it, and a new transfer really comes. A member of two views, or of one beside a `zone { }` or a database zone in another, needs the view; one that is shared by `in-view` is one zone. The same over the remote control channel with `if_serial`. With a database `reload` asks the loader too: `OK reloaded (slave)` when it has no such zone, and a database zone that comes with the name takes it; with `if_serial` the view has to be named. In a view that says `database none;` now, a record that the zone store still has does not stand in the way of the member, after a reload and after a restart. |
 | 57 | [`run_catalog_zone_test.sh`](run_catalog_zone_test.sh) | `dns_catalog_zone.c`, `dns_snapshot_rcu.c` | RFC 9432 | **Positive / Dynamic** | Automated provisioning and de-provisioning of member zones via catalog zone updates. |
 | 58 | [`run_cve_coo_test.sh`](run_cve_coo_test.sh) | `dns_catalog_zone.c`, `dns_snapshot_rcu.c` | RFC 9432 §5.3.1 | **Security / Robustness** | A catalog zone with 20 members whose `coo` targets are 254-octet names is loaded while an `LD_PRELOAD` wrapper (`tests/oom_coo_wrapper.c`) fails the first allocation of the pending-CoO table: the failure is logged, CoO tracking is skipped for that member, and the catalog and all members are still served (non-members REFUSED). The interception itself is asserted, so a changed allocation size fails the test. The CoO ownership rules (claim without `coo` ignored, migration with `coo`) are checked in `run_catalog_zone_test.sh`. |
 
