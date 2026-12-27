@@ -63,6 +63,10 @@ Master files load as they are, with `$TTL`, `$ORIGIN`, `$INCLUDE` and `$GENERATE
 
 The least risky start is one more secondary. Allow KariDNS on the primary as you allow any secondary (`allow-transfer`, `also-notify`), and write the zone as `type secondary` with `primaries`. Nothing changes for the servers in use.
 
+**The primary must sign its NOTIFY.** When `primaries` names a key, KariDNS takes a NOTIFY from that primary only when it is signed with this key; `named` takes it by the address alone. So the primary that you keep needs the key where it names KariDNS (`192.0.2.1` here) as well: BIND `also-notify { 192.0.2.1 key xfer-key; };`, NSD `notify: 192.0.2.1 xfer-key`, Knot a `key` in the `remote`. Without it KariDNS answers REFUSED, and learns of a change only at the refresh time of the SOA.
+
+NSD logs this answer (`received notify response error REFUSED`); `named` does not at its default log level. On KariDNS, `logging { channel notify_log { file "notify.log"; severity debug 1; }; category notify { notify_log; }; };` writes the line `received NOTIFY for zone '...' (view '...'), unsigned: refused (...)`.
+
 If the host you replace is the primary, start KariDNS **beside** it, with the same zone files, on another port (`listen-on port 5300 { ...; };`, and the same for `listen-on-v6`) or another address. Secondary zones fill the zone store while both run.
 
 <!-- to add: zone distribution between KariDNS servers (B3, being written): the way over for several servers -->
@@ -275,6 +279,7 @@ With these files BIND and KariDNS gave the same answers for SOA, NS, MX, TXT, A,
 | ANY over UDP without a valid server cookie | answered | empty answer with TC=1, whatever `minimal-any` says |
 | CNAME or DNAME whose target is in **another zone** of the same server | the CNAME or DNAME only | follows it and adds the target's records, or NXDOMAIN with the SOA; `additional-from-auth in-domain;` (in `options` or in the zone) ends the answer at the CNAME or DNAME as BIND does, and also leaves the addresses of other zones out of the Additional section |
 | answer too big for UDP | the records that fit, and TC | no records, and TC |
+| NOTIFY from a primary that has a `key` in `primaries` | taken by the address, signed or not | only signed with that key, else REFUSED (section 2.3) |
 | secondary zone without data yet | SERVFAIL | no answer (`not-ready-answer servfail;` for SERVFAIL) |
 | `rate-limit` without `nxdomains-per-second`, `errors-per-second` | the value of `responses-per-second` | no limit; write them |
 | `all-per-second` | not for clients with a valid server cookie | for them too |
