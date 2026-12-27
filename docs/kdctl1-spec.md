@@ -1176,6 +1176,10 @@ This is the Backend/router pattern of 0.7 (`udp-receive backend`) on a small sca
 | KCW1, answers (read end) | CAP_READ, CAP_EVENT |
 | KCR1, zones of the feeds (read end) | CAP_READ, CAP_EVENT |
 | KCR1, requests for them (write end) | CAP_WRITE, CAP_EVENT |
+| KCA1, what the Backend says (read end) | CAP_READ, CAP_EVENT |
+| KCA1, zones of other servers (write end) | CAP_WRITE, CAP_EVENT |
+| receiving end of the socket pair for the sockets to upstreams (14.11) | CAP_RECV, CAP_EVENT |
+| each of these sockets, connected by the manager | CAP_RECV, CAP_SEND, CAP_EVENT |
 | state directory | CAP_LOOKUP, CAP_READ, CAP_WRITE, CAP_SEEK, CAP_CREATE, CAP_FTRUNCATE, CAP_FSYNC, CAP_RENAMEAT_SOURCE, CAP_RENAMEAT_TARGET, CAP_UNLINKAT |
 | replay file | CAP_PREAD, CAP_PWRITE, CAP_FSYNC |
 | directory `spool` below it, for the batches of 13.5 and the buckets of large feeds: emptied at every start, nothing in it has to last | CAP_LOOKUP, CAP_READ, CAP_WRITE, CAP_SEEK, CAP_CREATE, CAP_UNLINKAT, CAP_FSTATFS |
@@ -1334,6 +1338,63 @@ Two more pipes between the Backend and `karidns-ctrl`, made and handed over with
 - **Neither end trusts the other**, as in 14.7: a frame that breaks the rules ends the connection.
 - **The end of a pipe ends everything that was under way**: the Backend lets go of the zone, and says everything again to the next `karidns-ctrl`. Nothing is taken over from one connection to the next. A `karidns-ctrl` that takes no octet for 30 s has ended its connection.
 - **The rights of the four ends are exact.** The Backend refuses a message with an end that is missing, has another right or one too many, and one that it has had before; the connection that stands goes on.
+
+### 14.11 The zones that come from other servers (KCA1)
+
+A server that takes feeds from others (13.5) has two more pipes between its Backend and `karidns-ctrl`. **The Backend decides, `karidns-ctrl` fetches:** the Backend knows what it holds, checks each manifest itself, and names what is missing; nothing is deleted because a frame says so. Frame: `"KCA1" || type (1) || reserved (3) || length of the body (4)`, then the body.
+
+Three numbers name what a frame is about, and **none is used again on a connection**, so what is still under way for something that is gone is never taken for something else. None of them is 0.
+
+- **sub** (4): a feed that this server takes. The Backend counts them up as long as it lives, and a sub keeps its number as long as its view and the name of the feed stay. 16 at a time.
+- **need** (4): one request of the Backend for a bucket or a zone.
+- **token** (8): one object that `karidns-ctrl` sends.
+
+| Type | Direction | Body |
+|---|---|---|
+| 1 HELLO | both, the first frame and only the first | version (2) = 1, reserved (2) |
+| 2 SUB | Backend to `karidns-ctrl` | sub (4), number of upstreams (1, 1 to 4), reserved (3), name of the feed (64); for each upstream, in the order of the configuration: name of its profile (64), family (1) 4 or 6, reserved (1), port (2), address (16) |
+| 3 SUBS | Backend | how many subs there are (4, at most 16). The list is whole now, and a sub that is not in it is gone |
+| 4 STATE | Backend | sub (4), reserved (4), id of the manifest that is in force, zeros: none (48) |
+| 5 NEED | Backend | need (4), sub (4), object (1): 2 bucket, 3 zone; reserved (3), the id wanted (48), the one that is held, or 0 (48), name of the zone |
+| 6 BEGIN | `karidns-ctrl` to Backend | token (8), sub (4), need (4), object (1): 1 root, 2 bucket, 3 zone; kind (1) = 0; reserved (2), id (48), name of the zone. The need is 0 for a root, which nobody asks for |
+| 7 DATA | `karidns-ctrl` | token (8), 1 to 65,536 octets, unpacked |
+| 8 END | `karidns-ctrl` | token (8), status (1): 0 whole, 1 it broke off; reserved (3) |
+| 9 DONE | Backend | token (8), result (1): 0 taken, 1 it is not what its id says, 2 refused by a rule of this server, 3 not now (no memory, a reload); reserved (3) |
+| 10 NOT_THERE | `karidns-ctrl` | need (4), sub (4): the upstream does not give it now |
+| 11 FRESH | `karidns-ctrl` | sub (4), reserved (4), id of a manifest (48): the upstream has just said that this is the present one |
+| 12 LINK | `karidns-ctrl` | sub (4), upstream (1), state (1): 1 it is in use, 0 it does not answer; reserved (2), at most 200 printable ASCII characters, for the log and `zonestatus` |
+
+Names of zones are in wire form and lower case, and stand in a frame only when the object is a zone.
+
+**Needs.** Every need ends exactly once: by NOT_THERE, by an END 1, or by a DONE. Only the Backend tries again:
+
+- **BEGIN** is followed by exactly one END, and **END 0** by exactly one DONE, whatever its result. After END 1 there is none.
+- **DONE before END:** the Backend has seen enough. `karidns-ctrl` stops with END 1, and what is still under way is skipped. An END 0 that crosses the DONE gets no second one.
+- **A need is never taken back.** When the Backend has no use for it any more (a newer root, a zone that is gone), it keeps the need until it has ended, and answers a BEGIN for it with DONE 3 at once, or takes what comes if it can be used. It does not ask for the same zone or bucket again before. So the connection ends only for a BEGIN with a need that never was or that has ended, or with another object, sub or name than the need has.
+- **What is wanted still** the Backend asks for with a new NEED: after 1 s, then after twice as long each time, 60 s at most. After a result 2 only when the rule or the id has changed.
+- **A REPL_PLAN that is answered in part** (13.5) ends none of the needs that are left out: `karidns-ctrl` asks for these again at once. NOT_THERE is for a zone that the upstream does not give: the answer has no batch, or the session fails.
+
+**Roots.** Nobody asks for them:
+
+- `karidns-ctrl` asks REPL_HEAD with the id of the last root that it has brought and that got a DONE 0, or with that of a STATE that came later. So the request waits at the upstream also while the buckets of this root are fetched, and a newer root comes at once. When the id in the answer is another one, it brings that root.
+- After another DONE for a root it asks with the id of this root all the same, and brings the root again after 5 s, then after twice as long each time, 60 s at most.
+- **A manifest that cannot come into force** (a bucket that cannot be had, no memory, too many zones): the Backend says STATE again with the id that is in force, when it is ready to try again, after 1 s to 60 s or when there is room. The root comes again then.
+- FRESH is what an answer with the same id means. It can be about a manifest that is not in force yet; then it confirms no zone.
+
+**Subs.**
+
+- **A sub that is gone** is no error, because the two directions cross: the Backend skips its frames, and answers none of them. `karidns-ctrl` ends an object of such a sub with END 1.
+- **A new connection** begins with HELLO; the Backend then says SUB for each sub, SUBS, STATE for each sub, and its NEEDs. The end of a pipe ends everything that was under way, as in 14.10, and the Backend keeps its zones.
+
+**Rules for both:**
+
+- **One object at a time for each sub.** The next BEGIN of the sub comes after the DONE of the last one, or after its END 1. Objects of other subs, FRESH, LINK and NOT_THERE can stand between BEGIN and END. At most 500 needs of a sub have not ended.
+- **No end waits for the other.** The descriptors do not block, and each end reads what there is to read whether or not it can write. The Backend puts a NEED into its queue only while less than 64 KiB wait there, and keeps room beside them for everything else: SUB, SUBS and STATE for 16 subs, and 16 DONEs. `karidns-ctrl` has one DATA of each sub waiting at most and reads no more of it from the upstream until that one has left; a FRESH or LINK takes the place of one of the same sub that still waits. There is no time limit: nobody waits for this connection, so a side that is slow holds up these zones and nothing else.
+- **A zone can come in a newer version** than the one that was wanted (13.5): BEGIN has the id that it has. The Backend takes it when the content has this id and the manifest in force lists the zone.
+- **A newer root** takes the place of the one whose buckets are being fetched.
+- **The upstream in use** is left for the next one after 60 s without FRESH or a DONE 0, whatever the reason; the time stands still while an object is on its way, and goes on from there if it is not taken. The object that is on its way then ends with END 1, every other need of the sub with NOT_THERE, and the root of the new upstream follows. The ones in front of it are asked once a minute, and one of them is used again when it has given a manifest, not when it merely answers: one with the id of the last STATE, or a root that has the right hash.
+- **Sockets.** The manager makes and connects one UDP socket for every address of an upstream, also when several feeds name it, and hands it to `karidns-ctrl` over a one-way socket pair, with the address. SUB has the same address, and `karidns-ctrl` waits for the one of the two that comes later; an address in the profile does not count. The socket pair is there from every start on, also without a feed, and a new `karidns-ctrl` gets all sockets again. **Only a word of the manager closes a socket** (the address with nothing, or with another socket), never a SUBS, because the two ways have no order between them. While an address cannot be connected the manager tries again. A reload that adds or changes a feed needs no new `karidns-ctrl`, and a session with an address that stays goes on.
+- Neither end trusts the other.
 
 ## 15. Logs and counters
 

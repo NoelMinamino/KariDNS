@@ -109,6 +109,17 @@ int ctl_name_get(const uint8_t in[CTL_NAME_LEN], char out[CTL_NAME_LEN]) {
     return ctl_name_ok(out) ? CTL_OK : CTL_ERR;
 }
 
+bool ctl_zone_name_ok(const uint8_t *p, size_t n) {
+    size_t at = 0;
+    while (at < n && p[at]) {
+        const size_t l = p[at];
+        if (l > 63 || l >= n - at) return false;
+        for (size_t i = 1; i <= l; i++) if (p[at + i] >= 'A' && p[at + i] <= 'Z') return false;
+        at += l + 1;
+    }
+    return n <= 255 && at + 1 == n;
+}
+
 /* --- params ------------------------------------------------------------------------------------------------------------------------ */
 
 void ctl_params_default(ctl_params_t *p, bool responder, uint32_t receiver_index) {

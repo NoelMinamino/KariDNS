@@ -549,6 +549,9 @@ tests/test_ctl_kcw.c
 src/ctl/ctl_kcr.c
 src/ctl/ctl_kcr.h
 tests/test_ctl_kcr.c
+src/ctl/ctl_kca.c
+src/ctl/ctl_kca.h
+tests/test_ctl_kca.c
 src/server/xfr/dns_repl_pub.c
 src/server/xfr/dns_repl_pub.h
 src/server/dbsync/dns_db_repl.c

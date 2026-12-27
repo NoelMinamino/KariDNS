@@ -156,6 +156,8 @@ void ctl_hdr(uint8_t out[CTL_HDR_LEN], uint8_t type, uint64_t ts, const uint8_t 
 bool ctl_name_ok(const char *name);
 int ctl_name_put(uint8_t out[CTL_NAME_LEN], const char *name);
 int ctl_name_get(const uint8_t in[CTL_NAME_LEN], char out[CTL_NAME_LEN]);
+/* a domain name in wire form that fills all n octets, without an upper case letter */
+bool ctl_zone_name_ok(const uint8_t *p, size_t n);
 
 /* --- params (5.6) ----------------------------------------------------------------------------------------------------------------- */
 typedef struct {

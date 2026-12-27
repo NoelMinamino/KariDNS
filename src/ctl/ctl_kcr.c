@@ -33,18 +33,6 @@ static bool hdr_ok(uint8_t type, size_t n, ctl_kcr_side_t from, bool first) {
     }
 }
 
-/* a domain name in wire form that fills all of it, without an upper case letter */
-static bool zone_ok(const uint8_t *p, size_t n) {
-    size_t at = 0;
-    while (at < n && p[at]) {
-        const size_t l = p[at];
-        if (l > 63 || l >= n - at) return false;
-        for (size_t i = 1; i <= l; i++) if (p[at + i] >= 'A' && p[at + i] <= 'Z') return false;
-        at += l + 1;
-    }
-    return at + 1 == n;
-}
-
 static bool feed_get(const uint8_t *p, size_t n, ctl_kcr_t *f) {
     char peer[CTL_NAME_LEN];
     f->npeers = ctl_get16(p + 2);
@@ -61,7 +49,7 @@ static bool zone_get(const uint8_t *p, size_t n, ctl_kcr_t *f) {
     f->id = p + 16;
     f->zone = p + ZONE_FIX;
     f->zone_len = (uint16_t)(n - ZONE_FIX);
-    return f->feed < CTL_KCR_FEEDS && f->state <= 1 && p[3] == 0 && (f->state == 0 ? f->size > 0 : ctl_is_zero(p + 4, ZONE_FIX - 4)) && zone_ok(f->zone, f->zone_len);
+    return f->feed < CTL_KCR_FEEDS && f->state <= 1 && p[3] == 0 && (f->state == 0 ? f->size > 0 : ctl_is_zero(p + 4, ZONE_FIX - 4)) && ctl_zone_name_ok(f->zone, f->zone_len);
 }
 
 static bool end_get(const uint8_t *p, ctl_kcr_t *f) {
@@ -94,7 +82,7 @@ int ctl_kcr_next(const uint8_t *b, size_t len, ctl_kcr_side_t from, bool first, 
         case CTL_KCR_GONE:
             f->zone = p + 4;
             f->zone_len = (uint16_t)(n - 4);
-            ok = f->feed < CTL_KCR_FEEDS && ctl_is_zero(p + 2, 2) && zone_ok(f->zone, f->zone_len);
+            ok = f->feed < CTL_KCR_FEEDS && ctl_is_zero(p + 2, 2) && ctl_zone_name_ok(f->zone, f->zone_len);
             break;
         case CTL_KCR_DATA:
             f->data = p + 8;
@@ -108,7 +96,7 @@ int ctl_kcr_next(const uint8_t *b, size_t len, ctl_kcr_side_t from, bool first, 
             f->has = p + 64;
             f->zone = p + WANT_FIX;
             f->zone_len = (uint16_t)(n - WANT_FIX);
-            ok = f->feed < CTL_KCR_FEEDS && ctl_is_zero(p + 10, 6) && zone_ok(f->zone, f->zone_len);
+            ok = f->feed < CTL_KCR_FEEDS && ctl_is_zero(p + 10, 6) && ctl_zone_name_ok(f->zone, f->zone_len);
             break;
         default: ok = true; break;               /* BEGIN, CANCEL: hdr_ok() lets nothing else through */
     }
