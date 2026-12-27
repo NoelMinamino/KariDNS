@@ -3484,11 +3484,12 @@ static void run_long_work_give_way(void) {
 static void run_long_work_hurry(void) {
     long slept;
     double cpu;
-    char *const txt = malloc(20000 * 40 + 200);
+    enum { N = 80000 };
+    char *const txt = malloc(N * 40 + 200);
     CHECK(txt != NULL);
     if (!txt) return;
     size_t o = (size_t)sprintf(txt, "$TTL 300\n@ IN SOA ns1 h 1 3600 600 86400 60\n@ IN NS ns1\nns1 IN A 192.0.2.1\n");
-    for (int i = 0; i < 20000; i++) o += (size_t)sprintf(txt + o, "h%d IN A 10.0.%d.%d\n", i, i >> 8, i & 255);
+    for (int i = 0; i < N; i++) o += (size_t)sprintf(txt + o, "h%d IN A 10.%d.%d.%d\n", i, i >> 16, i >> 8 & 255, i & 255);
     zone_arena_t a;
     zone_arena_init(&a);
     parse_error_t err = {0};
@@ -3501,7 +3502,7 @@ static void run_long_work_hurry(void) {
         const long before = slept;
         long_work_hurry();
         zone_image_free(long_work_zone(img, true, &slept, &cpu));
-        printf("  20000 records: %ld sleeps, %ld when the server stops\n", before, slept);
+        printf("  %d records: %ld sleeps, %ld when the server stops\n", N, before, slept);
 #ifdef RUSAGE_THREAD
         CHECK(before > 5 && slept < before / 2);
 #endif
@@ -3617,7 +3618,9 @@ static bool add_lines(zone_arena_t *a, const char *text, const char *origin) {
     parse_context_t ctx = { .base_dir = ".", .default_origin = origin, .is_standalone_mode = true, .err_out = &err, .visited_paths = visited_paths, .visited_devs = visited_devs,
                             .visited_inos = visited_inos, .visited_cap = 4, .shared_ttl_io = &root_ttl, .shared_ecs_tag_io = &root_ecs, .shared_loc_tag_io = &root_loc };
     char *const buf = arena_strdup(a, text);
-    return buf && parse_zone_fast(buf, strlen(text), a, &ctx) >= 0;
+    const bool ok = buf && parse_zone_fast(buf, strlen(text), a, &ctx) >= 0;
+    if (!ok) printf("  %s: %s", err.error_message ? err.error_message : "no memory", text);
+    return ok;
 }
 
 /* a name of a small set, so that names go and come back: letters of any case, wildcards, names below others, escapes */
@@ -3634,8 +3637,59 @@ static void order_name(char *out, size_t cap) {
     }
 }
 
+/* The NSEC and NSEC3 indexes against a full sort of their records made here */
+static int ref_name_cmp(const void *x, const void *y) {
+    const dns_record_t *const a = *(dns_record_t *const *)x, *const b = *(dns_record_t *const *)y;
+    const int c = __real_compare_canonical_name(a->name, b->name);
+    return c ? c : (a > b) - (a < b);        /* (one owner: in the order of the zone) */
+}
+static int ref_nsec3_cmp(const void *x, const void *y) {
+    const nsec3_index_entry_t *const a = x, *const b = y;
+    if (a->algorithm != b->algorithm) return a->algorithm < b->algorithm ? -1 : 1;
+    if (a->iterations != b->iterations) return a->iterations < b->iterations ? -1 : 1;
+    const int s = strcasecmp(strcmp(a->salt, "-") ? a->salt : "", strcmp(b->salt, "-") ? b->salt : "");
+    if (s) return s;
+    char h[2][64];
+    snprintf(h[0], sizeof(h[0]), "%.*s", (int)a->hash_len, a->hash);
+    snprintf(h[1], sizeof(h[1]), "%.*s", (int)b->hash_len, b->hash);
+    return strcasecmp(h[0], h[1]);
+}
+static unsigned long g_ref_nsec, g_ref_nsec3, g_ref_chains;
+static void check_signed_order(const zone_arena_t *b) {
+    dns_record_t **const nsec = malloc((b->count + 1) * sizeof(*nsec));
+    nsec3_index_entry_t *const n3 = calloc(b->count + 1, sizeof(*n3));
+    size_t n = 0, k = 0, seen = 0;
+    CHECK(nsec && n3);
+    for (size_t i = 0; nsec && n3 && i < b->count; i++) {
+        dns_record_t *const r = &b->records[i];
+        if (!r->name) continue;
+        if (r->type_code == 47) nsec[n++] = r;
+        const size_t l = strspn(r->name, "0123456789abcdefghijklmnopqrstuvABCDEFGHIJKLMNOPQRSTUV");
+        if (r->type_code != 50 || l == 0 || l > 63 || r->name[l] != '.') continue;
+        CHECK(r->rdata_count >= 5);
+        n3[k++] = (nsec3_index_entry_t){ .algorithm = (uint8_t)atoi(r->rdata[0]), .iterations = (uint16_t)atoi(r->rdata[2]), .salt = r->rdata[3], .hash = r->name, .hash_len = (uint8_t)l, .rec = r };
+    }
+    qsort(nsec, n, sizeof(*nsec), ref_name_cmp);
+    qsort(n3, k, sizeof(*n3), ref_nsec3_cmp);
+    CHECK(b->nsec_count == n);
+    for (size_t i = 0; i < n && i < b->nsec_count; i++) CHECK(b->nsec_records[i] == nsec[i]);
+    for (size_t c = 0; c < b->nsec3_chain_count; c++)
+        for (size_t i = 0; i < b->nsec3_chains[c].count && seen < k; i++, seen++) CHECK(ref_nsec3_cmp(&b->nsec3_chains[c].entries[i], &n3[seen]) == 0 && b->nsec3_chains[c].iterations == n3[seen].iterations);
+    CHECK(seen == k);
+    size_t dup = 0;                          /* (each record is there once: the same RRs of one hash may stand in any order) */
+    for (size_t i = 0; i < k; i++)
+        for (size_t j = i + 1; j < k && ref_nsec3_cmp(&n3[i], &n3[j]) == 0; j++) dup += b->nsec3_entries[i].rec == b->nsec3_entries[j].rec;
+    CHECK(dup == 0);
+    g_ref_nsec += n;
+    g_ref_nsec3 += k;
+    g_ref_chains += b->nsec3_chain_count > 1;
+    free(nsec);
+    free(n3);
+}
+
 static void check_order(zone_arena_t *b, const char *apex, zone_image_t **out) {
     CHECK(build_zone_index(b, true) == 0);
+    check_signed_order(b);
     for (size_t i = 1; i < b->sorted_unique_count; i++) CHECK(__real_compare_canonical_name(b->sorted_unique_names[i - 1], b->sorted_unique_names[i]) < 0);
     zone_image_t *const merged = zone_image_freeze(b, apex);
     CHECK(merged && zone_image_validate(merged, merged->total_size, NULL, 0) == 0);
@@ -3683,7 +3737,16 @@ static void run_known_order(void) {
             for (unsigned k = prng() % 12; k > 0; k--) {
                 char name[80], line[160];
                 order_name(name, sizeof(name));
-                snprintf(line, sizeof(line), "%s 60 IN A 192.0.2.%u\n", name, prng() % 5);
+                const unsigned kind = prng() % 8;
+                if (kind < 4) {
+                    snprintf(line, sizeof(line), "%s 60 IN A 192.0.2.%u\n", name, prng() % 5);
+                } else if (kind < 6) {       /* (never one for each name, and more than one at some: chains that are broken) */
+                    snprintf(line, sizeof(line), "%s 60 IN NSEC n%u.x. A NSEC\n", name, prng() % 3);
+                } else {                     /* one chain in some rounds, two in others; hashes of any case and length, some of them below another name */
+                    static const char *const hash[] = { "0p9mhaveqvm6t7vbl5lop2u3t2rp3tom", "2T7B4G4VSA5SMI47K61MV5BV1A22BOJR", "2t7b4g4vsa5smi47k61mv5bv1a22bojr", "00", "A0", "v0", "0000", "a0B0", "35mthgpgcu1qg68fab165klnsnk3dpvl" };
+                    const unsigned two = round / 100 % 2;
+                    snprintf(line, sizeof(line), "%s%s 60 IN NSEC3 1 0 %u %s 2T7B4G4VSA5SMI47K61MV5BV1A22BOJR A\n", hash[prng() % 9], prng() % 6 ? "" : ".a", two ? prng() % 2 : 0, two && prng() % 2 ? "aB" : "-");
+                }
                 CHECK(add_lines(&b, line, apex));
             }
             const size_t n = b.count;
@@ -3694,15 +3757,16 @@ static void run_known_order(void) {
         CHECK(img != NULL);
         zone_image_free(img);
     }
+    CHECK(g_ref_nsec > 2000 && g_ref_nsec3 > 2000 && g_ref_chains > 100);
     CHECK(with_all > 20000 && with_none > 2000);        /* (zones of some size, and names that went) */
 
-    /* and what it is for: one name more in 20,000 that are in no order in the file */
+    /* and what it is for: one name more in 20,000 that are in no order in the file, each with an NSEC record */
     const int n = 20000;
-    char *const text = malloc((size_t)n * 40 + 200), *p = text;
+    char *const text = malloc((size_t)n * 80 + 200), *p = text;
     CHECK(text != NULL);
     if (!text) return;
     p += sprintf(p, "$TTL 60\n@ SOA ns.x. h.x. 1 2 3 4 5\n@ NS ns.x.\n");
-    for (int i = 0; i < n; i++) p += sprintf(p, "h%d A 192.0.2.1\n", i);
+    for (int i = 0; i < n; i++) p += sprintf(p, "h%d A 192.0.2.1\nh%d NSEC h%d A NSEC\n", i, i, i + 1);
     zone_t z;
     CHECK(load_zone(&z, text, "o.test.", NULL, false));
     zone_image_t *const img = zone_image_freeze(&z.a, "o.test.");
@@ -3710,8 +3774,8 @@ static void run_known_order(void) {
     zone_arena_t b;
     zone_arena_init(&b);
     g_name_compares = 0;
-    CHECK(img && zone_image_thaw(img, &b) == 0 && add_lines(&b, "new A 192.0.2.2\nH7 A 192.0.2.3\n", "o.test.") && build_zone_index(&b, true) == 0);
-    CHECK(b.sorted_unique_count == (size_t)n + 2 && g_name_compares <= 2 * 16);
+    CHECK(img && zone_image_thaw(img, &b) == 0 && add_lines(&b, "new A 192.0.2.2\nnew NSEC o.test. A NSEC\nH7 A 192.0.2.3\n", "o.test.") && build_zone_index(&b, true) == 0);
+    CHECK(b.sorted_unique_count == (size_t)n + 2 && b.nsec_count == (size_t)n + 1 && g_name_compares <= 2 * 16);
     if (g_name_compares > 32) printf("  %lu comparisons of names\n", g_name_compares);
     zone_arena_destroy(&b);
     zone_image_free(img);

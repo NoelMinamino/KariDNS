@@ -3220,11 +3220,6 @@ static size_t next_pow2(size_t n) {
     p <<= 1;
   return p;
 }
-static int cmp_canonical_nsec_ptr(const void *a, const void *b) {
-  const dns_record_t *r1 = *(const dns_record_t **)a;
-  const dns_record_t *r2 = *(const dns_record_t **)b;
-  return compare_canonical_name(r1->name, r2->name);
-}
 
 static int cmp_canonical_name_ptr(const void *a, const void *b) {
   long_work_step();
@@ -3347,6 +3342,7 @@ static int nsec3_index_entry_init(zone_arena_t *arena, dns_record_t *rec, nsec3_
   e->rec = rec;
   return 1;
 }
+
 
 /* RFC 5155 §7.2: the covering and matching NSEC3 RRs of an answer come from one chain. Group the NSEC3 RRs by
  * (algorithm, iterations, salt) and sort each group in hash order for binary search (R-34). Returns -1 on OOM. */
@@ -3761,6 +3757,8 @@ out:
   free(has);
 }
 
+static bool nsec_usable(const dns_record_t *rec) { return rec->type_code == 47 && (rec->generic_data ? rec->generic_len >= 1 : rec->rdata_count >= 1 && rec->rdata[0]); }
+
 static int build_index(zone_arena_t *arena, bool harmonize_ttls, char **known, size_t n_known) {
   /* checked in every build (an assert() vanishes under NDEBUG): the wildcard lookup of the query engine relies on this constant */
   if (calc_fnv1a_str("*.") != FNV1A_WILDCARD_PREFIX_HASH) return -1;
@@ -3789,27 +3787,25 @@ static int build_index(zone_arena_t *arena, bool harmonize_ttls, char **known, s
     int *head = zone_arena_slot(arena, rec->name);
     rec->next_record = *head;
     *head = (int)i;
-    if (rec->type_code == 47 && ((rec->generic_data && rec->generic_len >= 1) || (!rec->generic_data && rec->rdata_count >= 1 && rec->rdata[0]))) {
-      nsec_cnt++;
-    }
+    nsec_cnt += nsec_usable(rec);
   }
 
   if (harmonize_ttls) {
     harmonize_rrset_ttls(arena);
   }
 
+  if (arena->count > 0) index_names(arena, known, n_known);
+
   if (nsec_cnt > 0) {
     arena->nsec_records = malloc(sizeof(dns_record_t *) * nsec_cnt);
     if (arena->nsec_records) {
-      size_t idx = 0;
-      for (size_t i = 0; i < arena->count; i++) {
-        dns_record_t *rec = &arena->records[i];
-        if (rec->name && rec->type_code == 47 && ((rec->generic_data && rec->generic_len >= 1) || (!rec->generic_data && rec->rdata_count >= 1 && rec->rdata[0]))) {
-          arena->nsec_records[idx++] = rec;
-        }
+      /* in the canonical order of their owners, which the names have already; in the order of the zone at one owner */
+      for (size_t i = 0; i < arena->sorted_unique_count; i++) {
+        const char *const name = arena->sorted_unique_names[i];
+        long_work_step();
+        for (int r = *zone_arena_slot(arena, name); r >= 0; r = arena->records[r].next_record)
+          if (nsec_usable(&arena->records[r]) && domain_names_match_ci(arena->records[r].name, name)) arena->nsec_records[arena->nsec_count++] = &arena->records[r];
       }
-      arena->nsec_count = idx;
-      qsort(arena->nsec_records, arena->nsec_count, sizeof(dns_record_t *), cmp_canonical_nsec_ptr);
     } else {
       /* X-22: without the index every NSEC lookup would scan the whole zone (the random-subdomain cost of R-34);
        * fail like the NSEC3 index instead (the callers treat it as a load / transfer / UPDATE failure). */
@@ -3825,8 +3821,6 @@ static int build_index(zone_arena_t *arena, bool harmonize_ttls, char **known, s
     return -1;
   }
   select_nsec3_params(arena);
-
-  if (arena->count > 0) index_names(arena, known, n_known);
   return 0;
 }
 
