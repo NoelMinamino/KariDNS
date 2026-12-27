@@ -418,10 +418,10 @@ static void stream_limits_sent(void) {
     ctl_conn_tick(&K, g_now);
     out(false);
     CHECK(O.n[CTL_F_MAX_DATA] == 1 && O.stream_max[0] == 65686);
-    /* bulk: after half of the window */
+    /* bulk: after a quarter of the window */
     CHECK(in_data(2, 0, NULL, 1100, false) == CTL_OK && in_data(2, 1100, NULL, 948, false) == CTL_OK);
     s = ctl_stream_find(&K, 2);
-    ctl_stream_consume(&K, s, 2047);
+    ctl_stream_consume(&K, s, 1023);
     CHECK(!s->rx_max && !K.rx[1].max_due);
     ctl_stream_consume(&K, s, 1);
     CHECK(s->rx_max && !K.rx[1].max_due);
@@ -578,6 +578,36 @@ static void stream_memory(void) {
     P.large = CTL_POOL_LARGE - 4999;
     CHECK(ctl_stream_reserve(&K, t, 5000) == CTL_ERR_BUSY);
     P.large = 0;
+    conn_end();
+    /* the memory of an outgoing transfer grows only when all of it is on its way, for one peer up to 768 KiB, and only while a third of the pool stays free for others */
+    static const uint8_t some[4096];
+    conn_new(false, true);
+    CHECK(in_data(2, 0, NULL, 1, false) == CTL_OK && in_data(6, 0, NULL, 1, false) == CTL_OK && in_max(2, 1u << 30) == CTL_OK);
+    s = ctl_stream_find(&K, 2);
+    t = ctl_stream_find(&K, 6);
+    CHECK(ctl_stream_reserve(&K, s, CTL_BULK_SEND_MEM) == CTL_OK && ctl_stream_write(&K, s, g_now, some, sizeof(some), false) == CTL_OK);
+    ctl_stream_more(&K, s);
+    CHECK(s->tx_cap == CTL_BULK_SEND_MEM);                               /* (nothing was sent yet) */
+    s->tx_sent = s->tx_len;
+    P.large = CTL_POOL_LARGE_GROW - CTL_BULK_SEND_MEM + 1;
+    ctl_stream_more(&K, s);
+    CHECK(s->tx_cap == CTL_BULK_SEND_MEM);
+    P.large--;
+    ctl_stream_more(&K, s);
+    CHECK(s->tx_cap == 2 * CTL_BULK_SEND_MEM && P.large == CTL_POOL_LARGE_GROW && P.large_peer[3] == 2 * CTL_BULK_SEND_MEM && memcmp(s->tx, some, sizeof(some)) == 0);
+    P.large = P.large_peer[3];
+    CHECK(ctl_stream_reserve(&K, t, CTL_BULK_SEND_MEM) == CTL_OK);
+    ctl_stream_more(&K, s);
+    CHECK(s->tx_cap == 4 * CTL_BULK_SEND_MEM);
+    ctl_stream_more(&K, s);
+    CHECK(s->tx_cap == 4 * CTL_BULK_SEND_MEM);                           /* the other transfer of the peer has its part */
+    ctl_stream_unreserve(&K, t);
+    ctl_stream_more(&K, s);
+    ctl_stream_more(&K, s);
+    CHECK(s->tx_cap == CTL_BULK_SEND_MAX && P.large == CTL_BULK_SEND_MAX && P.large_peer[3] == CTL_BULK_SEND_MAX);
+    CHECK(ctl_stream_reserve(&K, t, 256 * 1024) == CTL_OK);              /* (an answer) */
+    ctl_stream_unreserve(&K, t);
+    ctl_stream_unreserve(&K, s);
     conn_end();
     /* the starting credit of sessions counts for the peer: 1,280 KiB are 160 sessions of 8 KiB */
     ctl_pool_init(&P, 8, 0);
@@ -1556,6 +1586,37 @@ static void bulk_whole(void) {
     }
 }
 
+/* A long path (50 ms): memory and window grow until the rate limit is what holds the transfer up.  A short one (2 ms) needs no more than it has at the start. */
+static uint32_t g_most_tx, g_most_rx;
+static void long_hook(void) {
+    bulk_hook();
+    for (int i = 0; i < CTL_STREAMS; i++) for (int side = 0; side < 2; side++) {
+        const ctl_stream_t *const s = side ? &N.b.conn.st[i] : &N.a.conn.st[i];
+        if (s->used && s->tx_cap > g_most_tx) g_most_tx = s->tx_cap;
+        if (s->used && s->rx_extra > g_most_rx) g_most_rx = s->rx_extra;
+    }
+}
+static void bulk_long_path(void) {
+    for (int slow = 0; slow < 2; slow++) for (int put = 0; put < 2; put++) {
+        bulk_begin(24u << 20, 90000000, 0);
+        N.delay = slow ? 25000 : 1000;
+        for (int side = 0; side < 2; side++) {                          /* (as after a handshake over this path) */
+            ctl_cc_t *const c = side ? &N.b.conn.cc : &N.a.conn.cc;
+            c->srtt = c->min_rtt = c->latest = 2 * N.delay + 1000;
+        }
+        N.hook = long_hook;
+        g_most_tx = g_most_rx = 0;
+        bulk_start(put, 65536);
+        const uint64_t t0 = N.now;
+        bulk_wait(60 * CTL_SEC);
+        const double mbit = (double)S.len * 8 / (double)(N.now - t0);
+        printf("  round trip %d ms, %s: %.0f Mbit/s, memory %u, window %u\n", slow ? 50 : 2, put ? "put" : "get", mbit, g_most_tx, g_most_rx);
+        CHECK(S.b.result == CTL_BULK_COMPLETE && D.b.result == CTL_BULK_COMPLETE && memcmp(S.data, D.data, S.len) == 0);
+        CHECK(slow ? g_most_tx == CTL_BULK_SEND_MAX && g_most_rx == CTL_BULK_WINDOW_MAX && mbit > 60 : g_most_rx == CTL_BULK_WINDOW_MIN && g_most_tx <= 2 * CTL_BULK_SEND_MEM && mbit > 80);
+        bulk_end();
+    }
+}
+
 static void bulk_loss(void) {
     for (unsigned loss = 20; loss <= 100; loss += 40) for (int put = 0; put < 2; put++) {
         uint8_t t[300];
@@ -2181,6 +2242,7 @@ int main(void) {
     RUN(rpc_cancels);
     RUN(rpc_fairness);
     RUN(bulk_whole);
+    RUN(bulk_long_path);
     RUN(bulk_loss);
     RUN(bulk_resume);
     RUN(bulk_resume_by_timer);

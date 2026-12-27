@@ -171,6 +171,13 @@ ctl_stream_t *ctl_stream_open(ctl_conn_t *c, uint64_t mono, bool bulk) {
 
 /* --- sending -------------------------------------------------------------------------------------------------------------------------------------- */
 
+/* What waits for its acknowledgement is a ring: a transfer writes a little for every acknowledgement, and nothing is moved for it.  n octets at `off` behind tx_base */
+static void tx_get(const ctl_stream_t *s, uint32_t off, uint8_t *p, uint32_t n) {
+    const uint32_t at = (s->tx_head + off) % s->tx_cap, k = n < s->tx_cap - at ? n : s->tx_cap - at;
+    memcpy(p, s->tx + at, k);
+    memcpy(p + k, s->tx, n - k);
+}
+
 int ctl_stream_reserve(ctl_conn_t *c, ctl_stream_t *s, uint32_t bytes) {
     ctl_pool_t *p = c->pool;
     const uint8_t mem = bytes <= CTL_POOL_SMALL ? 1 : 2;
@@ -192,6 +199,23 @@ int ctl_stream_reserve(ctl_conn_t *c, ctl_stream_t *s, uint32_t bytes) {
     return CTL_OK;
 }
 
+void ctl_stream_more(ctl_conn_t *c, ctl_stream_t *s) {
+    ctl_pool_t *p = c->pool;
+    if (s->mem != 2 || s->tx_cap >= CTL_BULK_SEND_MAX || s->tx_sent < s->tx_len) return;
+    const uint32_t cap = s->tx_cap < CTL_BULK_SEND_MAX / 2 ? s->tx_cap * 2 : CTL_BULK_SEND_MAX, add = cap - s->tx_cap;
+    if (p && (p->large + add > CTL_POOL_LARGE_GROW || p->large_peer[c->peer] + add > CTL_BULK_SEND_MAX)) return;
+    uint8_t *const tx = malloc(cap);
+    if (!tx) return;
+    tx_get(s, 0, tx, s->tx_len);
+    free(s->tx);
+    s->tx = tx;
+    s->tx_head = 0;
+    s->tx_cap = cap;
+    if (!p) return;
+    p->large += add;
+    p->large_peer[c->peer] += add;
+}
+
 void ctl_stream_unreserve(ctl_conn_t *c, ctl_stream_t *s) { tx_drop(c, s); }
 
 uint32_t ctl_stream_room(const ctl_stream_t *s) { return s->tx_cap - s->tx_len; }
@@ -199,11 +223,11 @@ uint32_t ctl_stream_room(const ctl_stream_t *s) { return s->tx_cap - s->tx_len; 
 int ctl_stream_write(ctl_conn_t *c, ctl_stream_t *s, uint64_t mono, const void *p, size_t n, bool fin) {
     (void)c;
     if (s->tx_fin || s->reset || n > ctl_stream_room(s)) return CTL_ERR;
-    if (n > s->tx_cap - s->tx_head - s->tx_len) {
-        memmove(s->tx, s->tx + s->tx_head, s->tx_len);
-        s->tx_head = 0;
+    if (n) {
+        const size_t at = (s->tx_head + s->tx_len) % s->tx_cap, k = n < s->tx_cap - at ? n : s->tx_cap - at;
+        memcpy(s->tx + at, p, k);
+        memcpy(s->tx, (const uint8_t *)p + k, n - k);
     }
-    if (n) memcpy(s->tx + s->tx_head + s->tx_len, p, n);
     if (s->tx_len == 0) s->progress = mono;
     s->tx_len += (uint32_t)n;
     s->tx_fin = fin;
@@ -242,8 +266,8 @@ void ctl_stream_consume(ctl_conn_t *c, ctl_stream_t *s, uint32_t n) {
         s->rx_cap = s->rx_head = 0;
     }
     if (k == RPC) return;                                                /* ctl_rpc.c announces after a whole message (11.5) */
-    if (c->rx[k].consumed + c->rx[k].window >= c->rx[k].limit + c->rx[k].window / 2) c->rx[k].max_due = true;
-    if (s->rx_base + s->rx_win >= s->rx_limit + s->rx_win / 2 && s->rx_final == CTL_NO_FINAL && !s->discard) s->rx_max = true;
+    if (c->rx[k].consumed + c->rx[k].window >= c->rx[k].limit + c->rx[k].window / 4) c->rx[k].max_due = true;
+    if (s->rx_base + s->rx_win >= s->rx_limit + s->rx_win / 4 && s->rx_final == CTL_NO_FINAL && !s->discard) s->rx_max = true;
 }
 
 int ctl_stream_window(ctl_conn_t *c, ctl_stream_t *s, uint32_t bytes) {
@@ -428,7 +452,7 @@ static void data_acked(ctl_conn_t *c, ctl_stream_t *s, const ctl_sent_t *w, uint
             ctl_spans_shift(&s->acked, k);
             ctl_spans_shift(&s->lost, k);
             s->tx_base += k;
-            s->tx_head += k;
+            s->tx_head = (s->tx_head + k) % s->tx_cap;
             s->tx_len -= k;
             s->tx_sent -= k;
         }
@@ -560,7 +584,9 @@ static uint32_t tx_new(ctl_conn_t *c, ctl_stream_t *s) {
     }
     if (pos == s->tx_gate) {
         if (n < CTL_ENV_LEN) return 0;
-        const uint64_t need = CTL_ENV_LEN + (uint64_t)ctl_get32(s->tx + s->tx_head + s->tx_sent + 8);
+        uint8_t len[4];
+        tx_get(s, s->tx_sent + 8, len, 4);
+        const uint64_t need = CTL_ENV_LEN + (uint64_t)ctl_get32(len);
         if (pos + need > s->tx_limit || c->tx[RPC].used + need > c->tx[RPC].limit) {
             c->blocked = true;
             return 0;
@@ -594,7 +620,7 @@ static size_t put_data(ctl_conn_t *c, ctl_stream_t *s, uint8_t *p, size_t cap, c
     }
     const bool fin = s->tx_fin && a + n == s->tx_len;
     const size_t h = ctl_put_stream_hdr(p, cap, s->id, s->tx_base + a, n, fin);
-    if (n) memcpy(p + h, s->tx + s->tx_head + a, n);
+    if (n) tx_get(s, a, p + h, n);
     w->stream = s->id;
     w->off = s->tx_base + a;
     w->len = n & 0x7ff;

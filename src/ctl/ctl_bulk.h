@@ -15,7 +15,6 @@
 #define CTL_BULK_WAITING (4u << 20)              /* bytes requested again and not repeated yet */
 #define CTL_BULK_REPEATED 1024                   /* different chunks in one transfer */
 #define CTL_BULK_VERIFY_EXTRA 64
-#define CTL_BULK_SEND_MEM (128u * 1024)
 #define CTL_BULK_ALIVE (10 * CTL_SEC)            /* how often a receiver that reads back kept chunks shows that it goes on */
 #define CTL_BULK_IDLE (20 * CTL_SEC)             /* so long the object may say AGAIN without a byte: less than the 30 s of 11.2, so that the other side is told and need not guess */
 
@@ -56,6 +55,7 @@ typedef struct {
     uint32_t stream;
     bool sender, started;                        /* started: BULK_HEADER was sent or has come */
     bool fin_pending;
+    uint64_t half_base, half_at;                 /* receiver: where half of the window had been used the last time, and when */
     ctl_bulk_io_t io;
     ctl_bulk_desc_t d;
     uint64_t chunks;

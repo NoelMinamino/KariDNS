@@ -3,6 +3,7 @@
 # is karidns-ctrl-test, which has the one of the tests, and the client is tests/ctrl_bulk_client.c with the client code of karidns-ctrl.
 #   A  both directions on a clean path: objects of 0 octets to 64 MiB, every octet compared; bulk-rate-limit is kept; the rights
 #   B  a bad path (tests/lib/udp_bad_path.pl): 1, 3 and 10 % loss with duplicates, reordering and delay
+#      and a long one, where the window has to grow
 #   C  cut: the client is killed in the middle of a put and of a get, and goes on where it was; another object starts from 0; karidns-ctrl is killed in the middle
 #   D  beside a transfer: another peer gets its answers, DNS answers; a peer that is revoked in the middle
 # An ordinary karidns-ctrl refuses every transfer.  SKIP (exit 0, with the reason) without FreeBSD, root or an OpenSSL with ML-KEM.  About 120 s.
@@ -72,7 +73,8 @@ bad_path delay=25 seed=5
 for _o in put get; do
     bulk web1 bad $_o $((32 * MB)) 5 65536 100; whole || { fail "$_o over a long path: $OUT"; continue; }
     grep 'test: numbers' "$W/s.log" | tail -1 | sed 's/.*numbers: /  /'
-    pass "32 MiB, $_o: $OUT"
+    # 3 s on a quiet host; 24 s with a window that does not grow
+    _t=$(secs); [ "$_t" -le 15 ] && pass "32 MiB, $_o: $OUT" || fail "32 MiB, $_o, in $_t s: $OUT"
 done
 bad_path_end; tail -1 "$W/path.out"
 

@@ -285,6 +285,7 @@ static void sender_output(ctl_bulk_t *b, ctl_stream_t *s, uint64_t mono) {
     while (b->result == CTL_BULK_RUNNING && b->started) {
         if (!b->out && !send_next(b, s, mono)) return;
         const uint32_t n = b->out_len - b->out_off < PIECE ? b->out_len - b->out_off : PIECE;
+        if (ctl_stream_room(s) < n) ctl_stream_more(b->conn, s);
         if (ctl_stream_room(s) < n) return;
         const int got = patience(b, mono, false, b->io.read(b->io.arg, b->out_index * b->d.chunk_size + b->out_off, p, n));
         if (got == CTL_ERR_AGAIN) return;
@@ -525,9 +526,18 @@ static bool receive_some(ctl_bulk_t *b, ctl_stream_t *s, uint64_t mono) {
     return true;
 }
 
+/* When half of the window is used up in less than two round trips, the window is what limits the sender: twice as much, if the pool has it (11.5).  On a short path this never happens at
+ * the rates of bulk-rate-limit, and the memory stays as it is. */
+static void widen(ctl_bulk_t *b, ctl_stream_t *s, uint64_t mono) {
+    if (s->rx_base - b->half_base < s->rx_win / 2) return;
+    if (b->half_at && b->conn->cc.have_rtt && mono - b->half_at < 2 * b->conn->cc.min_rtt && s->rx_extra < CTL_BULK_WINDOW_MAX) (void)ctl_stream_window(b->conn, s, s->rx_extra * 2);
+    b->half_base = s->rx_base;
+    b->half_at = mono;
+}
+
 static void receiver_input(ctl_bulk_t *b, ctl_stream_t *s, uint64_t mono) {
     if (b->held) chunk_keep(b, s, mono);
-    while (b->result == CTL_BULK_RUNNING && receive_some(b, s, mono)) {}
+    while (b->result == CTL_BULK_RUNNING && receive_some(b, s, mono)) widen(b, s, mono);
     if (b->result != CTL_BULK_RUNNING || b->held || !ctl_stream_ended(s)) return;
     b->resume = first_missing(b);                                        /* FIN without BULK_END counts as ABORTED (13.3) */
     finish(b, CTL_BULK_ABORTED, CTL_ST_FAILED);

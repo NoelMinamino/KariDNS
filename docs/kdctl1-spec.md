@@ -816,7 +816,8 @@ The upper limit exists to protect DNS on the same interface. A sender MUST have 
 - **Complete messages.** The size of an RPC message is known before it is sent. A sender MUST NOT start one unless the free RPC credit of session and stream covers all of it. Two half-sent requests can therefore not block each other. A receiver MUST offer at least the largest message it accepts: 64 KiB at the responder, 1 MiB at the initiator (5.6).
 - **Consumed** means: the bytes have left the receive memory. A request that waits for its turn keeps its bytes there until it has been passed on or answered; `deadline_ms` limits that time.
 - **New limits, RPC.** A receiver announces `consumed + window` for the session **after every consumed RPC message**, whatever its size, and for the stream as well when the message had the flag MORE. Waiting for half of the window would block for ever: after a request of 100 bytes the sender would have 65,436 bytes of credit, a following request of 64 KiB may not start (rule above), and nothing more would be consumed. The same holds for a small response before one of 1 MiB. With this rule the full window is free again as soon as all earlier messages have been consumed, so every permitted message can start. The frame travels with the ACK or the answer.
-- **New limits, bulk.** When half of the window is consumed, and after every control message of 13.2.
+- **New limits, bulk.** When a quarter of the window is consumed, and after every control message of 13.2. (After half of it the sender would have half a window on its way on average: 84 Mbit/s with 1 MiB and a round trip of 50 ms.)
+- **A bulk window grows** to twice its size, up to 1 MiB, when half of it was used up in less than two round trips: then the window is what limits the sender. It does not grow when the pool has no room for it.
 - MAX_* frames are retransmitted when lost. **A receiver answers a PING with its limits computed anew at that moment (`consumed + window`, for the session and for each open stream), not with a repetition of the last values it sent.** For bulk, `window` is the part for which memory is reserved. A blocked sender with nothing in flight sends a PING per PTO, so a lost limit cannot stall a session for ever.
 - **On a bulk stream, a MAX_STREAM_DATA with a higher limit than before is progress** for the 30 s limit of its sender (11.2). A repeated limit is not: it can be the answer to a PING, which says nothing about the user of the stream.
 
@@ -826,6 +827,8 @@ The upper limit exists to protect DNS on the same interface. A sender MUST have 
 |---|---|---|
 | Small answers, up to 4 KiB | 1 MiB = 256 pieces of 4 KiB | **16 pieces**, over all its sessions |
 | Larger answers and outgoing bulk data | 3 MiB | 1 MiB |
+
+An outgoing transfer begins with 128 KiB. A sender keeps what is not acknowledged, so this memory limits what is on the way as the window does. When all of it is on the way it gets twice as much, up to 768 KiB for the peer (100 Mbit/s at 50 ms need 610 KiB), but only while no more than 2 MiB of the 3 are taken: the rest is for answers and for transfers that begin. `bulk-rate-limit` is one for all, so many transfers together need no more than one.
 
 - The memory for an answer is reserved *before* the operation runs; without it the answer is BUSY and nothing is executed. The 16 pieces are for the 8 requests in progress of 12.4a and 8 more for BUSY and other short answers. If there is no piece even for BUSY, the request stays unconsumed in the receive memory until one is free, and the credit stops the peer.
 - A piece is free again when the answer has been acknowledged or its stream has been reset.
