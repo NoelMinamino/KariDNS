@@ -14,7 +14,7 @@
 #   - the SOA serials of the answer (the first and the last SOA RR of the stream).
 # --body FILE gets the messages without their TSIG RR (ARCOUNT less one, the original ID), each with its two-octet length: two transfers of the same
 # version compare equal there although their TSIG time stamps differ.
-# --count N opens N such connections and holds them all (prints "HELD n" once each has an answer waiting; those without one after 30 s are named on standard error), for the test of many transfers.
+# --count N opens N such connections and holds them all (prints "HELD n" once each has an answer waiting; those that the server has closed, and those without an answer after 30 s, are named on standard error), for the test of many transfers.
 # Prints one line: "MSGS=<n> BYTES=<n> FIRST=<serial|-> LAST=<serial|-> TSIG=<none|ok|bad|unsigned-end> RCODE=<rcode of the first message> EDE=<INFO-CODE of its EDE|->".
 use strict;
 use warnings;
@@ -85,7 +85,11 @@ if ($count > 1) {
         my $rin = '';
         vec($rin, $_, 1) = 1 for keys %wait;
         next unless select($rin, undef, undef, $left) > 0;
-        delete @wait{grep { vec($rin, $_, 1) } keys %wait};
+        for my $fd (grep { vec($rin, $_, 1) } keys %wait) {
+            my $s = delete $wait{$fd};
+            my $r = recv($s, my $x, 1, MSG_PEEK);
+            print STDERR "the connection from port ", (sockaddr_in(getsockname($s)))[0], " was closed without an answer; " unless defined $r && length $x;
+        }
     }
     print STDERR "no answer on the connection from port ", (sockaddr_in(getsockname($_)))[0], "; " for values %wait;
     print "HELD $count\n";

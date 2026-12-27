@@ -792,16 +792,17 @@ kari_noanswer_diag() {
 # Loopback hands every datagram, a query and a reply alike, to the one netisr queue of the host (maxlen 256) and a datagram dropped there reaches no socket and
 # is told to nobody but that counter.  The verdict needs both: net.inet.ip.intr_queue_drops grew since the snapshot (the queue dropped something in the time
 # of the try; host-wide, so another test's flood counts) and, with KARICTL, the server counts no drop of its own (ipc.dropped.total is 0: everything the
-# server drops between a worker and a router is counted there).  Neither alone: a try that fails with the queue quiet is the server's (or a stalled host's)
+# server drops between a worker and a router is counted there); with the number of before the try in DIR/ipcd (kari_drops) it may be that number instead of 0.  Neither alone: a try that fails with the queue quiet is the server's (or a stalled host's)
 # and stays a failure; a counted drop of the server stays one even if the queue dropped too.  Without the sysctl (not FreeBSD): never.
+kari_drops() { $1 ipcstats 2>/dev/null | sed -n 's/^ipc\.dropped\.total=//p' | head -1; }      # KARICTL: what the server has dropped so far
 kari_kernel_lost() {
     _kl_q0=$(cat "$1/iqd" 2>/dev/null) || return 1
     _kl_q1=$(sysctl -n net.inet.ip.intr_queue_drops 2>/dev/null) || return 1
     case $_kl_q0$_kl_q1 in ""|*[!0-9]*) return 1 ;; esac
     [ "$_kl_q1" -gt "$_kl_q0" ] || return 1
     if [ -n "${2:-}" ]; then
-        _kl_d=$($2 ipcstats 2>/dev/null | sed -n 's/^ipc\.dropped\.total=//p' | head -1)
-        [ "$_kl_d" = 0 ] || return 1                  # (a counted drop of the server, or no answer from karictl: not the kernel's)
+        _kl_d=$(kari_drops "$2"); _kl_d0=$(cat "$1/ipcd" 2>/dev/null)
+        [ -n "$_kl_d" ] && [ "$_kl_d" = "${_kl_d0:-0}" ] || return 1                  # (a counted drop of the server, or no answer from karictl: not the kernel's)
     fi
     return 0
 }
