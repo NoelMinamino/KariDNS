@@ -41,7 +41,7 @@ typedef struct {
 typedef struct {
     uint64_t order;                              /* 0: free */
     unsigned feed;
-    char name[CTL_NAME_LEN];                     /* of the feed */
+    uint32_t born;                               /* ctrl_feed_t.number: the place can have another feed by now */
     uint8_t key[CTL_HASH_LEN];
     uint8_t *zone;                               /* the entries that were taken, as in the plan */
     size_t len;
@@ -60,7 +60,8 @@ typedef struct {
 typedef struct fetch {
     ctrl_repl_t *r;
     struct fetch *next;
-    char peer[CTL_NAME_LEN], feed[CTL_NAME_LEN]; /* feed: of a root or bucket */
+    char peer[CTL_NAME_LEN];
+    uint32_t born;                               /* of a root or bucket: ctrl_feed_t.number */
     batch_t *batch;                              /* else NULL, and the object is in mem */
     uint8_t *mem;
     size_t len;
@@ -249,15 +250,16 @@ static void feed_end(ctrl_repl_t *r, unsigned i) {
     }
 }
 
-/* The list is whole: it takes the place of the one before.  A feed that has the same number and name goes on */
+/* The list is whole: it takes the place of the one before.  A feed that has the same number, name and definition goes on.  Of every other one nothing is left when the first peer of the new
+ * list is served: a new definition can have fewer zones, and other ones */
 static void feeds_take(ctrl_repl_t *r, unsigned n) {
     if (n != r->npend) return broken(r, "a list of feeds that is not whole");
     for (unsigned i = 0; i < CTL_KCR_FEEDS && !r->over; i++) {
         ctrl_feed_t *const f = &r->feed[i];
         ctl_kcr_t k = { .name = "" };
         if (i < n) (void)ctl_kcr_next(r->pend[i], CTL_KCR_MAX, CTL_KCR_BACKEND, false, &k);      /* (it was right when it came, and says its own length) */
-        if (f->used && strcmp(f->name, k.name) != 0) feed_end(r, i);
-        if (i < n && ((!f->used && !feed_start(f, k.name, &r->tables)) || !feed_peers(f, &k))) broken(r, "no memory");
+        if (f->used && (strcmp(f->name, k.name) != 0 || f->def != k.def)) feed_end(r, i);
+        if (i < n && ((!f->used && !feed_start(f, k.name, k.def, &r->tables)) || !feed_peers(f, &k))) broken(r, "no memory");
         free(r->pend[i]);
         r->pend[i] = NULL;
     }
@@ -397,8 +399,10 @@ static void plan_answer(ctrl_repl_t *r, unsigned i, uint64_t mono, uint16_t stat
     static uint8_t t[CTL_RPC_REQ_MAX];
     size_t n = 0;
     r->wait[i].kind = W_NONE;
-    if (!feed_for(r, r->wait[i].feed, r->resp->peer[k->peer].name)) status = CTL_ST_NOT_FOUND;
-    if (status == CTL_ST_OK && b) {
+    const char *const peer = r->resp->peer[k->peer].name;
+    const ctrl_feed_t *const f = feed_for(r, r->wait[i].feed, peer);
+    if (!f) status = CTL_ST_NOT_FOUND;
+    if (status == CTL_ST_OK && b && feed_serves(f, peer)) {
         (void)ctl_tlv_put(t, sizeof(t), &n, CTL_T_BATCH, b->d.object_id, CTL_HASH_LEN);
         (void)ctl_tlv_put(t, sizeof(t), &n, CTL_T_ZONES, b->zones, b->zones_len);
     }
@@ -431,7 +435,7 @@ static batch_t *build_keep(ctrl_repl_t *r, uint64_t mono) {
 }
 
 /* is the feed of the job still there? */
-static bool job_feed(const ctrl_repl_t *r, const job_t *j) { return j->feed < r->nfeeds && strcmp(r->feed[j->feed].name, j->name) == 0; }
+static bool job_feed(const ctrl_repl_t *r, const job_t *j) { return j->feed < r->nfeeds && r->feed[j->feed].number == j->born; }
 
 /* What the administrator may have to hear of it.  The feed is still that of the job */
 static void build_trouble(ctrl_repl_t *r, uint64_t mono, bool made) {
@@ -493,12 +497,14 @@ static void build_go_on(ctrl_repl_t *r, uint64_t mono) {
 static void head_answer(ctrl_repl_t *r, ctl_call_t *k, uint64_t mono, const ctrl_feed_t *f) {
     uint8_t t[CTL_TLV_HDR + CTL_HASH_LEN];
     size_t n = 0;
-    if (f && f->have) (void)ctl_tlv_put(t, sizeof(t), &n, CTL_T_MANIFEST, f->id, KRM_ID_LEN);      /* (none: it has no whole set yet) */
+    if (f && feed_serves(f, r->resp->peer[k->peer].name)) (void)ctl_tlv_put(t, sizeof(t), &n, CTL_T_MANIFEST, f->id, KRM_ID_LEN);      /* (none: it has no whole set yet, for this peer) */
     r->wait[k - r->resp->rpc.call].kind = W_NONE;
     finish(r, k, mono, f ? CTL_ST_OK : CTL_ST_NOT_FOUND, t, n);
 }
 
-static bool head_news(const waiting_t *w, const ctrl_feed_t *f) { return f->have && memcmp(w->id, f->id, KRM_ID_LEN) != 0; }
+static bool head_news(const ctrl_repl_t *r, const ctl_call_t *k, const waiting_t *w, const ctrl_feed_t *f) {
+    return feed_serves(f, r->resp->peer[k->peer].name) && memcmp(w->id, f->id, KRM_ID_LEN) != 0;
+}
 
 static void head(ctrl_repl_t *r, ctl_call_t *k, ctl_now_t now, const ctrl_feed_t *f, const uint8_t *body, size_t len) {
     waiting_t *const w = &r->wait[k - r->resp->rpc.call];
@@ -515,7 +521,7 @@ static void head(ctrl_repl_t *r, ctl_call_t *k, ctl_now_t now, const ctrl_feed_t
         if (strcmp(r->wait[i].feed, f->name) == 0) head_answer(r, o, now.mono, f);      /* the same peer asks again, perhaps after a restart: the one before is not needed any more */
         else n++;
     }
-    if (ms == 0 || head_news(w, f)) return head_answer(r, k, now.mono, f);
+    if (ms == 0 || head_news(r, k, w, f)) return head_answer(r, k, now.mono, f);
     if (n >= REPL_WAITS) return finish(r, k, now.mono, CTL_ST_BUSY, NULL, 0);
     w->kind = W_HEAD;
 }
@@ -527,7 +533,7 @@ static void changes(ctrl_repl_t *r, ctl_call_t *k, uint64_t mono, const ctrl_fee
     size_t n, o = 0;
     ctl_tlv_t from;
     if (!ctl_tlv_find(body, len, CTL_T_MANIFEST, &from)) return finish(r, k, mono, CTL_ST_BAD_REQUEST, NULL, 0);
-    if (!f->have || !feed_changes(f, from.val, t + front, sizeof(t) - CTL_ENV_LEN - front, &n, to)) return finish(r, k, mono, CTL_ST_PRECONDITION, NULL, 0);
+    if (!feed_serves(f, r->resp->peer[k->peer].name) || !feed_changes(f, from.val, t + front, sizeof(t) - CTL_ENV_LEN - front, &n, to)) return finish(r, k, mono, CTL_ST_PRECONDITION, NULL, 0);
     (void)ctl_tlv_put(t, sizeof(t), &o, CTL_T_MANIFEST, to, sizeof(to));
     ctl_put16(t + o, CTL_T_ZONES);
     ctl_put32(t + o + 2, (uint32_t)n);
@@ -566,11 +572,27 @@ static bool plan_busy(const ctrl_repl_t *r, unsigned peer) {
     return false;
 }
 
-/* A batch that is there.  The zones of another feed may have changed meanwhile, so only what is exactly the plan is shared between feeds */
-static batch_t *batch_find(ctrl_repl_t *r, const uint8_t key[CTL_HASH_LEN], unsigned feed) {
+/* has the manifest of the feed every zone of the batch, and in this version? */
+static bool batch_fits(const batch_t *b, ctrl_feed_t *f) {
+    for (size_t at = 0; at < b->zones_len;) {
+        const uint8_t *const name = b->zones + at;
+        krm_entry_t e;
+        size_t n = 0;
+        while (name[n]) n += 1u + name[n];
+        n++;
+        if (!feed_find(f, name, n, &e) || e.state != KRM_PRESENT || memcmp(e.id, name + n, CTL_HASH_LEN) != 0) return false;
+        at += n + CTL_HASH_LEN;
+    }
+    return true;
+}
+
+/* A batch that is there.  The zones of another feed may have changed meanwhile, so only what is exactly the plan is shared between feeds; and whoever made it, a peer gets only what the manifest
+ * of its own feed has now */
+static batch_t *batch_find(ctrl_repl_t *r, const uint8_t key[CTL_HASH_LEN], ctrl_feed_t *f) {
+    const unsigned feed = (unsigned)(f - r->feed);
     for (int i = 0; i < REPL_BATCHES; i++) {
         batch_t *const b = &r->batch[i];
-        if (b->number && memcmp(b->key, key, CTL_HASH_LEN) == 0 && (b->exact || b->feeds >> feed & 1)) return b;
+        if (b->number && memcmp(b->key, key, CTL_HASH_LEN) == 0 && (b->exact || b->feeds >> feed & 1) && batch_fits(b, f)) return b;
     }
     return NULL;
 }
@@ -585,11 +607,12 @@ static void plan(ctrl_repl_t *r, ctl_call_t *k, uint64_t mono, ctrl_feed_t *f, c
     if (!ctl_tlv_find(body, len, CTL_T_ZONES, &t)) no = CTL_ST_BAD_REQUEST;
     else if (plan_busy(r, k->peer) || !(zone = malloc(t.len + 1))) no = CTL_ST_BUSY;
     else if (!plan_read(f, t.val, t.len, zone, &n)) no = CTL_ST_BAD_REQUEST;
+    if (!feed_serves(f, r->resp->peer[k->peer].name)) n = 0;      /* (no zone of the plan is there for this peer) */
     const ctl_iov_t v[] = { { "KDCTL-v1 plan", 13 }, { zone, n } };
     if (no == CTL_ST_OK && ctl_hash(r->c, v, 2, key) != CTL_OK) no = CTL_ST_FAILED;
     r->wait[i] = (waiting_t){ .kind = W_NONE };
     memcpy(r->wait[i].feed, f->name, sizeof(r->wait[i].feed));
-    batch_t *const b = no == CTL_ST_OK && n ? batch_find(r, key, feed) : NULL;
+    batch_t *const b = no == CTL_ST_OK && n ? batch_find(r, key, f) : NULL;
     if (b) {
         b->feeds |= (uint16_t)(1u << feed);
         b->used = mono;
@@ -597,7 +620,7 @@ static void plan(ctrl_repl_t *r, ctl_call_t *k, uint64_t mono, ctrl_feed_t *f, c
     for (int x = 0; x < REPL_JOBS; x++) {
         job_t *const o = &r->job[x];
         if (!o->order) place = o;
-        else if (no == CTL_ST_OK && o->feed == feed && memcmp(o->key, key, sizeof(key)) == 0) j = o;
+        else if (no == CTL_ST_OK && o->feed == feed && o->born == f->number && memcmp(o->key, key, sizeof(key)) == 0) j = o;
     }
     if (no == CTL_ST_OK && n && !b && !j && !place) no = CTL_ST_BUSY;
     if (no != CTL_ST_OK || n == 0 || b) {
@@ -606,8 +629,7 @@ static void plan(ctrl_repl_t *r, ctl_call_t *k, uint64_t mono, ctrl_feed_t *f, c
     }
     if (!j) {
         j = place;
-        *j = (job_t){ .order = ++r->orders, .feed = feed, .zone = zone, .len = n, .peer = k->peer };
-        memcpy(j->name, f->name, sizeof(j->name));
+        *j = (job_t){ .order = ++r->orders, .feed = feed, .born = f->number, .zone = zone, .len = n, .peer = k->peer };
         memcpy(j->key, key, sizeof(key));
         zone = NULL;
     }
@@ -642,7 +664,7 @@ static uint64_t waits_look(ctrl_repl_t *r, uint64_t mono) {
         }
         if (w->kind != W_HEAD) continue;
         const ctrl_feed_t *const f = feed_for(r, w->feed, r->resp->peer[k->peer].name);
-        if (!f || mono >= w->until || head_news(w, f)) head_answer(r, k, mono, f);
+        if (!f || mono >= w->until || head_news(r, k, w, f)) head_answer(r, k, mono, f);
         else if (w->until < next) next = w->until;
     }
     return next;
@@ -652,7 +674,7 @@ static uint64_t waits_look(ctrl_repl_t *r, uint64_t mono) {
 
 static bool may_fetch(ctrl_repl_t *r, const fetch_t *x) {
     for (unsigned i = 0; i < r->nfeeds; i++)
-        if ((x->batch ? x->batch->feeds >> i & 1 : strcmp(r->feed[i].name, x->feed) == 0) && feed_has_peer(&r->feed[i], x->peer)) return true;
+        if ((x->batch ? x->batch->feeds >> i & 1 : r->feed[i].number == x->born) && feed_serves(&r->feed[i], x->peer)) return true;
     return false;
 }
 
@@ -720,20 +742,19 @@ static bool obj_make(fetch_t *x, uint16_t type, const uint8_t *p, size_t len) {
 }
 
 static int table_open(ctrl_repl_t *r, uint16_t type, const char *peer, const uint8_t id[CTL_HASH_LEN], ctl_bulk_desc_t *d, ctl_bulk_io_t *io, void **obj) {
-    const char *feed = NULL;
     const uint8_t *p = NULL;
-    uint32_t len = 0;
+    uint32_t len = 0, born = 0;
     for (unsigned i = 0; i < r->nfeeds && !p; i++) {
         ctrl_feed_t *const f = &r->feed[i];
-        if (!f->have || !feed_has_peer(f, peer)) continue;
-        feed = f->name;
+        if (!feed_serves(f, peer)) continue;
+        born = f->number;
         if (type == REPL_OBJ_BUCKET) p = feed_bucket(f, id, &len);
         else if (memcmp(f->id, id, KRM_ID_LEN) == 0) p = f->root, len = (uint32_t)f->root_len;
     }
     if (!p) return CTL_ERR_NOT_FOUND;
     fetch_t *const x = fetch_new(r, peer);
     if (!x) return CTL_ERR_BUSY;
-    snprintf(x->feed, sizeof(x->feed), "%s", feed);
+    x->born = born;
     *io = (ctl_bulk_io_t){ obj_read, NULL, x };
     if (d->chunk_size > CHUNK) d->chunk_size = CHUNK;
     const bool made = obj_make(x, type, p, len);

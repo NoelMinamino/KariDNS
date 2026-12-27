@@ -99,7 +99,12 @@ static void call(unsigned i, unsigned peer, uint16_t op) {
     memset(p, 0xee, g_len);
     free(p);
 }
-static uint16_t status(unsigned i) { CHECK(A[i].done); return A[i].status; }
+static uint16_t status_at(unsigned i, int line) {
+    if (!A[i].done) printf("call %u has no answer, line %d\n", i, line);
+    CHECK(A[i].done);
+    return A[i].status;
+}
+#define status(i) status_at(i, __LINE__)
 static const uint8_t *got(unsigned i, uint16_t tag, size_t *n) {
     ctl_tlv_t t;
     if (!ctl_tlv_find(A[i].tlv, A[i].len, tag, &t)) return NULL;
@@ -154,11 +159,12 @@ static nm_t nm(unsigned i) {
     x.n = (uint16_t)(l + 7);
     return x;
 }
+static uint64_t g_def = 1;                       /* the definition of the feeds that are said */
 static void feed(unsigned no, const char *name, unsigned from, unsigned npeers) {
     static uint8_t b[CTL_KCR_MAX];
     char p[8][8], *v[8];
     for (unsigned i = 0; i < npeers; i++) snprintf(v[i] = p[i], 8, "p%u", from + i);
-    raw(b, ctl_kcr_put_feed(b, (uint16_t)no, name, v, npeers));
+    raw(b, ctl_kcr_put_feed(b, (uint16_t)no, g_def, name, v, npeers));
 }
 static void feeds(unsigned n) {
     uint8_t b[32];
@@ -521,7 +527,16 @@ static void batches(void) {
     uint8_t is[48];
     CHECK(ctl_hash(C, &v, 1, is) == CTL_OK && memcmp(is, id, 48) == 0);
     free(p);
-    /* the same plan again: the same batch, and nobody is asked.  In the other feed it is made again, because it is not exactly what was wanted */
+    /* the same plan again: the same batch, and nobody is asked, as soon as the manifest has the version of 3 that is in it.  In the other feed it is made again, because it is not exactly what
+     * was wanted */
+    plan_call(0, 1, "one");
+    CHECK(!A[0].done && asked() == CTL_KCR_WANT);
+    P->rpc.call[0].answered = true;
+    CHECK(asked() == CTL_KCR_CANCEL);
+    end(CTL_KCR_FAILED, 0, 0, 0);
+    zone(0, 3, 2, 1000);
+    complete(0);
+    CHECK(files() == 1);
     plan_call(0, 1, "one");
     CHECK(status(0) == CTL_ST_OK && memcmp(got(0, CTL_T_BATCH, NULL), id, 48) == 0 && asked() == 0);
     plan_call(0, 0, "two");
@@ -556,6 +571,175 @@ static void batches(void) {
     fetch_end(&x);
     CHECK(fetch(&x, 0, REPL_OBJ_BATCH, id, CHUNK) == CTL_ERR_NOT_FOUND);
     stop();
+}
+
+/* Whom a reload gives a feed.  what a peer hears of it: nothing (no manifest, no changes, no zone, no object), or all of it */
+static bool nothing_of(unsigned peer, const char *f, const uint8_t root[48], const uint8_t batch[48], unsigned zone_no) {
+    obj_t x;
+    req(f);
+    call(9, peer, CTL_OP_REPL_HEAD);
+    CHECK(status(9) == CTL_ST_OK);
+    const bool head = A[9].len == 0;
+    with(CTL_T_MANIFEST, root, 48);
+    call(9, peer, CTL_OP_REPL_CHANGES);
+    const bool changed = status(9) == CTL_ST_PRECONDITION;
+    plan_of(9, peer, f, zone_no, 1);
+    const bool planned = A[9].done && status(9) == CTL_ST_OK && A[9].len == 0;
+    const int a = fetch(&x, peer, REPL_OBJ_ROOT, root, CHUNK);
+    if (a == CTL_OK) fetch_end(&x);
+    const int b = fetch(&x, peer, REPL_OBJ_BATCH, batch, CHUNK);
+    if (b == CTL_OK) fetch_end(&x);
+    if (head != changed || head != planned || (head ? a == CTL_OK || b == CTL_OK : a == CTL_ERR_NOT_FOUND || b == CTL_ERR_NOT_FOUND)) {      /* (BUSY: it fetches two already) */
+        printf("FAIL p%u: head %d, changes %d, plan %d, root %d, batch %d\n", peer, head, changed, planned, a, b);
+        exit(1);
+    }
+    return head;
+}
+
+static void others(void) {
+    uint8_t root[48], batch[48], c[8], ms[4];
+    obj_t x, y;
+    size_t n;
+    /* p0 has the feed, a batch of it, and is fetching both */
+#define BEFORE() do { \
+        start(); \
+        feed(0, "one", 0, 1); \
+        feeds(1); \
+        for (unsigned i = 1; i < 5; i++) zone(0, i, 1, 1000); \
+        complete(0); \
+        plan_of(0, 0, "one", 1, 1); \
+        CHECK(asked() == CTL_KCR_WANT); \
+        serve(1, 1, 1000); \
+        turn(); \
+        memcpy(batch, got(0, CTL_T_BATCH, &n), 48); \
+        memcpy(root, R->feed[0].id, 48); \
+        CHECK(!nothing_of(0, "one", root, batch, 1) && fetch(&x, 0, REPL_OBJ_BATCH, batch, CHUNK) == CTL_OK && fetch(&y, 0, REPL_OBJ_ROOT, root, CHUNK) == CTL_OK); \
+        CHECK(x.io.read(x.io.arg, 0, c, 8) == CTL_OK && y.io.read(y.io.arg, 0, c, 8) == CTL_OK); \
+    } while (0)
+#define AFTER() do { fetch_end(&x); fetch_end(&y); g_def = 1; stop(); } while (0)
+
+    /* the feed has another definition and another peer: the new one gets nothing of the old set, whatever it asks, before the first whole set; p0 has nothing more either */
+    BEFORE();
+    g_def = 2;
+    feed(0, "one", 1, 1);
+    feeds(1);
+    turn();
+    CHECK(nothing_of(1, "one", root, batch, 1) && files() == 0);
+    CHECK(x.io.read(x.io.arg, 0, c, 8) == CTL_ERR && y.io.read(y.io.arg, 0, c, 8) == CTL_ERR);
+    zone(0, 2, 1, 1000);
+    turn();
+    CHECK(nothing_of(1, "one", root, batch, 1));
+    complete(0);
+    req("one");
+    call(0, 1, CTL_OP_REPL_HEAD);
+    CHECK(status(0) == CTL_ST_OK && memcmp(got(0, CTL_T_MANIFEST, NULL), R->feed[0].id, 48) == 0 && memcmp(R->feed[0].id, root, 48) != 0);
+    plan_of(0, 1, "one", 1, 1);                  /* 1 is in this feed no more */
+    CHECK(status(0) == CTL_ST_OK && A[0].len == 0);
+    AFTER();
+
+    /* another definition, the same peer: it waits like a new one, what it is fetching ends, and so does a batch that is being made.  A HEAD that waits goes on to the first set */
+    BEFORE();
+    ctl_put32(ms, 60000);
+    req("one");
+    with(CTL_T_MANIFEST, root, 48);
+    with(CTL_T_WAIT, ms, 4);
+    call(1, 0, CTL_OP_REPL_HEAD);
+    plan_of(2, 0, "one", 3, 1);
+    CHECK(asked() == CTL_KCR_WANT);
+    begin();
+    g_def = 2;
+    feed(0, "one", 0, 1);
+    feeds(1);
+    CHECK(asked() == CTL_KCR_CANCEL && !A[1].done);
+    data(3, 1000);
+    end(CTL_KCR_OK, 3, 1, 1000);
+    turn();
+    CHECK(status(2) == CTL_ST_NOT_FOUND && !A[1].done && files() == 0 && nothing_of(0, "one", root, batch, 1));
+    CHECK(status(1) == CTL_ST_OK && A[1].len == 0);      /* (it has asked again, 13.5) */
+    req("one");
+    with(CTL_T_MANIFEST, root, 48);
+    with(CTL_T_WAIT, ms, 4);
+    call(1, 0, CTL_OP_REPL_HEAD);
+    turn();
+    CHECK(!A[1].done);
+    CHECK(x.io.read(x.io.arg, 0, c, 8) == CTL_ERR && y.io.read(y.io.arg, 0, c, 8) == CTL_ERR);
+    complete(0);                                 /* an empty one: the HEAD that waits has its answer */
+    CHECK(status(1) == CTL_ST_OK && memcmp(got(1, CTL_T_MANIFEST, NULL), R->feed[0].id, 48) == 0);
+    AFTER();
+
+    /* only the peers are others: who stays goes on at once, with all of it; the new one waits for the next whole set, because a zone may have left with the same reload.  Nothing is thrown away */
+    BEFORE();
+    feed(0, "one", 0, 2);
+    feeds(1);
+    gone(0, 4);
+    turn();
+    CHECK(!nothing_of(0, "one", root, batch, 1) && nothing_of(1, "one", root, batch, 1) && files() == 1);
+    CHECK(x.io.read(x.io.arg, 0, c, 8) == CTL_OK && y.io.read(y.io.arg, 0, c, 8) == CTL_OK);
+    ctl_put32(ms, 60000);
+    req("one");
+    with(CTL_T_WAIT, ms, 4);
+    call(1, 1, CTL_OP_REPL_HEAD);
+    CHECK(!A[1].done);
+    feed(0, "one", 0, 2);                        /* (another reload before that set changes nothing) */
+    feeds(1);
+    turn();
+    CHECK(!A[1].done);
+    complete(0);
+    CHECK(status(1) == CTL_ST_OK && memcmp(got(1, CTL_T_MANIFEST, NULL), R->feed[0].id, 48) == 0 && memcmp(R->feed[0].id, root, 48) != 0);
+    memcpy(root, R->feed[0].id, 48);
+    plan_of(0, 1, "one", 1, 1);                  /* the batch that p0 has ordered: it is exactly this content, so nobody is asked */
+    CHECK(status(0) == CTL_ST_OK && memcmp(got(0, CTL_T_BATCH, NULL), batch, 48) == 0 && asked() == 0);
+    CHECK(fetch(&(obj_t){ 0 }, 2, REPL_OBJ_BATCH, batch, CHUNK) == CTL_ERR_NOT_FOUND);
+    /* a peer that is taken out while it fetches, asks and waits: all of it ends at once */
+    req("one");
+    with(CTL_T_MANIFEST, root, 48);
+    with(CTL_T_WAIT, ms, 4);
+    call(1, 0, CTL_OP_REPL_HEAD);
+    plan_of(2, 0, "one", 2, 1);
+    CHECK(asked() == CTL_KCR_WANT && !A[1].done);
+    feed(0, "one", 1, 1);
+    feeds(1);
+    turn();
+    CHECK(status(1) == CTL_ST_NOT_FOUND && x.io.read(x.io.arg, 0, c, 8) == CTL_ERR && y.io.read(y.io.arg, 0, c, 8) == CTL_ERR);
+    serve(2, 1, 1000);
+    turn();
+    CHECK(status(2) == CTL_ST_NOT_FOUND);
+    AFTER();
+
+    /* taken out and put in again: it is a new one */
+    BEFORE();
+    feed(0, "one", 1, 1);
+    feeds(1);
+    feed(0, "one", 0, 1);
+    feeds(1);
+    turn();
+    CHECK(nothing_of(0, "one", root, batch, 1) && x.io.read(x.io.arg, 0, c, 8) == CTL_ERR && y.io.read(y.io.arg, 0, c, 8) == CTL_ERR);
+    AFTER();
+
+    /* the feed goes, and comes again under the same name and definition */
+    BEFORE();
+    feeds(0);
+    feed(0, "one", 0, 1);
+    feeds(1);
+    turn();
+    CHECK(nothing_of(0, "one", root, batch, 1) && files() == 0 && x.io.read(x.io.arg, 0, c, 8) == CTL_ERR && y.io.read(y.io.arg, 0, c, 8) == CTL_ERR);
+    AFTER();
+
+    /* two feeds with the same name of a zone and another content: a batch of the one is none of the other, although somebody there knows the plan */
+    BEFORE();
+    feed(0, "one", 0, 1);
+    feed(1, "two", 1, 1);
+    feeds(2);
+    zone(1, 1, 2, 1000);
+    complete(1);
+    plan_of(1, 1, "two", 1, 1);
+    CHECK(!A[1].done && asked() == CTL_KCR_WANT && W.feed == 1);
+    serve(1, 2, 1000);
+    turn();
+    CHECK(status(1) == CTL_ST_OK && memcmp(got(1, CTL_T_BATCH, NULL), batch, 48) != 0 && fetch(&(obj_t){ 0 }, 1, REPL_OBJ_BATCH, batch, CHUNK) == CTL_ERR_NOT_FOUND);
+    AFTER();
+#undef BEFORE
+#undef AFTER
 }
 
 /* The line `key = ...` that comes next in the file of the vectors, as octets; what stands behind them, too */
@@ -712,9 +896,9 @@ static void plans(void) {
     static uint8_t f[CTL_KCR_MAX];
     char nn[10][8], *v[10];
     for (unsigned i = 0; i < 10; i++) snprintf(v[i] = nn[i], 8, "p%u", i);
-    raw(f, ctl_kcr_put_feed(f, 0, "one", v, 10));
+    raw(f, ctl_kcr_put_feed(f, 0, g_def, "one", v, 10));
     feeds(1);
-    turn();
+    complete(0);
     plan_of(0, 0, "one", 1, 1);
     CHECK(asked() == CTL_KCR_WANT);
     plan_of(1, 0, "one", 2, 1);
@@ -1072,6 +1256,7 @@ int main(void) {
     RUN(heads);
     RUN(tables);
     RUN(batches);
+    RUN(others);
     RUN(vectors);
     RUN(plans);
     RUN(spool);

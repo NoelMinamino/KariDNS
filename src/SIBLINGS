@@ -499,6 +499,8 @@ src/zone/dns_zone_krs.h
 src/zone/dns_zone_krs_int.h
 src/zone/dns_zone_krs_diff.c
 src/zone/dns_zone_krs_image.c
+src/zone/dns_zone_krs_build.c
+src/zone/dns_zone_krs_build.h
 src/config/dns_zone_settings.c
 src/config/dns_zone_settings.h
 src/config/dns_config_parser.c
@@ -552,6 +554,9 @@ tests/test_ctl_kcr.c
 src/ctl/ctl_kca.c
 src/ctl/ctl_kca.h
 tests/test_ctl_kca.c
+src/server/xfr/dns_repl_manifest.c
+src/server/xfr/dns_repl_manifest.h
+tests/test_repl_manifest.c
 src/server/xfr/dns_repl_pub.c
 src/server/xfr/dns_repl_pub.h
 src/server/dbsync/dns_db_repl.c

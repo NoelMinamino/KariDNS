@@ -2181,7 +2181,11 @@ several feeds. Secondary zones, members of a catalog zone, forward and program
 zones and \fBin\-view\fR zones are in no feed.
 .IP \(bu 2
 It needs a \fBremote\-control\fR block. A reload changes feeds: a peer that is
-taken out gets nothing more, also not the rest of what it is fetching.
+taken out gets nothing more, also not the rest of what it is fetching, and a new
+one gets nothing before the next whole list. A feed that is in another view, has
+other \fBzones\fR or takes them from another database is another feed: nothing
+of the old list is given to anybody, and until the new one is whole its peers
+are told that there is none yet, and keep the zones that they have.
 .IP \(bu 2
 \fBPeers never see half of a change.\fR They get a new list of zones only when
 the server knows that it is whole: not while it starts or reloads. Until then

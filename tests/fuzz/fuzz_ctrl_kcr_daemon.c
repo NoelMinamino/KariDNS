@@ -124,7 +124,7 @@ static size_t server_says(uint8_t s, uint8_t *b) {
         case 1: {
             char p[4][3], *v[4];
             for (unsigned i = 0; i < 4; i++) snprintf(v[i] = p[i], 3, "p%u", (x >> (2 * i)) & 3);
-            return ctl_kcr_put_feed(b, (uint16_t)nfeed++, FEED[x % 3], v, 1 + (x >> 6));
+            return ctl_kcr_put_feed(b, (uint16_t)nfeed++, x >> 5 & 1, FEED[x % 3], v, 1 + (x >> 6));
         }
         case 2: {
             const unsigned n = x & 0x80 ? x % 4 : nfeed;
@@ -207,7 +207,7 @@ static void fetch(ctrl_bulk_reg_t *G) {
     const int rc = G->type[type]->get_open(G->type[type]->arg, P->peer[peer].name, id, &d, &io, &o);
     if (rc != CTL_OK) return;
     bool may = false;
-    for (unsigned i = 0; i < R->nfeeds; i++) may = may || feed_has_peer(&R->feed[i], P->peer[peer].name);
+    for (unsigned i = 0; i < R->nfeeds; i++) may = may || feed_serves(&R->feed[i], P->peer[peer].name);
     MUST(may);
     is = (ctl_bulk_desc_t){ .chunk_size = d.chunk_size, .total_len = d.total_len };
     MUST(ctl_bulk_describe(C, &io, &is) == CTL_OK && memcmp(is.object_hash, d.object_hash, 48) == 0 && memcmp(is.chunk_root, d.chunk_root, 48) == 0);
