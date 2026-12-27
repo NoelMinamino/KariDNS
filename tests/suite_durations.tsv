@@ -74,6 +74,7 @@ tests/run_alias_cookie_refresh_test.sh	44
 tests/run_also_notify_test.sh	12
 tests/run_any_rrsig_query_test.sh	1
 tests/run_aux_wake_test.sh	6
+tests/run_axfr_letter_case_test.sh	5
 tests/run_axfr_multikey_tsig_test.sh	1
 tests/run_axfr_stall_reload_test.sh	14
 tests/run_bind_acl_test.sh	3
@@ -219,6 +220,7 @@ tests/run_db_changes_load_pg_test.sh	210
 tests/run_db_changes_load_test.sh	210
 tests/run_db_fetch_order_pg_test.sh	50
 tests/run_db_fetch_order_test.sh	50
+tests/run_db_slow_disk_test.sh	90
 tests/run_rrl_cookie_test.sh	170
 tests/run_db_notify_memory_pg_test.sh	150
 tests/run_db_notify_memory_test.sh	150
@@ -292,6 +294,8 @@ tests/run_ds_delegation_test.sh	1
 tests/run_dst_port_test.sh	11
 tests/run_dynamic_update_test.sh	2
 tests/run_edns_expire_test.sh	25
+tests/run_ext_axfr_tag_answers_test.sh	80
+tests/run_ext_axfr_transfer_acl_test.sh	40
 tests/run_ext_axfr_v3_test.sh	12
 tests/run_extended_axfr_test.sh	10
 tests/run_formerr_bind_compat_test.sh	3

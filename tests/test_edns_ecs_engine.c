@@ -281,6 +281,13 @@ static void test_tinydns_loc_and_wrap(void) {
     assert(out_wrap.type_code == DNS_TYPE_KARIDNS_TINYDNS_WRAP);
     assert(out_wrap.class_val == DNS_CLASS_KARIDNS_EXT);
     assert(out_wrap.generic_len >= 21 + 4);
+    /* a name in the RDATA that is the owner in other letters keeps its letters (RFC 5936 section 3.4); in the same letters it can point to the owner */
+    rec.type = "CNAME";
+    rec.type_code = 5;
+    rec.rdata[0] = "WWW.Example.com.";
+    assert(wrap_tinydns_record(&rec, &out_wrap, wrap_buf, sizeof(wrap_buf)) && out_wrap.generic_len > 21 + 12 && memcmp(wrap_buf + 21, "\3WWW\7Example", 12) == 0);
+    rec.rdata[0] = "www.example.com.";
+    assert(wrap_tinydns_record(&rec, &out_wrap, wrap_buf, sizeof(wrap_buf)) && out_wrap.generic_len == 21 + 2);
 
     printf("  -> tinydns loc & wrap passed.\n");
 }

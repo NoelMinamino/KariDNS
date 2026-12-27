@@ -372,6 +372,9 @@ typedef struct {
   char rf_reason[KDB_REASON_LEN];
   bool req_wait;               /* the zone of the request the batch answers is being fetched: the batch is not answered before it is here */
   uint64_t req_fetch_id;
+  uint64_t bc_seq;             /* the records of the batch that has ended are being made durable by the reconcile thread (db_recon_post_commit()); 0: no.  BATCH_RESULT and what follows wait for it, the frames of the first stream too */
+  kdb_batch_end_t bc_end;      /* ... its BATCH_END; view_err points to bc_view_err */
+  uint8_t bc_view_err[(KARIDNS_DB_MAX_VIEWS + 7) / 8];
   bool defer_end;              /* BATCH_END has come and the answer is held for it */
   uint64_t defer_batch;
   int64_t defer_ms;
@@ -2774,6 +2777,7 @@ static void drop_stream(ing_t *g) {
   db_recon_abort_stream();                    /* 0.7 WP7b: a pass that was cut off sweeps nothing (the reconcile thread forgets it; what it was given and has not applied is dropped) */
   g->held_valid = false;
   g->read_off = false;
+  g->bc_seq = 0;                              /* (... and the end of its batch: a commit that runs is nobody's) */
   g->defer_end = false;                       /* (the loader that waited for BATCH_RESULT is gone) */
   g->req_wait = false;
   g->need_cleanup = true;                     /* zones in flight are finished by the main loop, not from here */
@@ -3425,10 +3429,30 @@ static void on_zone_hold(ing_t *g, const kdb_msg_t *m) {
   if (r & (ZDIR_SIG_MEM | ZDIR_SIG_UNSIGNED)) db_signer_count((r & ZDIR_SIG_MEM) != 0, (r & ZDIR_SIG_OLD) != 0);
 }
 
+/* BATCH_END.  0.7 store S2: what the batch wrote to the store is made durable (after sync_all(): the reconcile thread's records are in it) before the loader and whoever asked for the batch are told.  0.8: the
+ * reconcile thread does it.  Its fsync()s are seconds on a slow or busy disk, and this thread brings the bodies the queries wait for: with 2 s for each, a zone that was just added was answered after 6 s, or 12 s right after another change */
+static void batch_end_done(ing_t *g, const kdb_batch_end_t *b, int sr);
 static void on_batch_end(ing_t *g, const kdb_msg_t *m) {
   const kdb_batch_end_t *b = &m->u.batch_end;
   sync_all(g);
-  const int sr = db_store_batch_end();                   /* 0.7 store S2: what the batch wrote to the store is made durable (after sync_all(): the reconcile thread's records are in it) */
+  g->bc_end = *b;
+  if (b->view_err.p) {                                   /* (it points into the frame) */
+    const size_t n = b->view_err.len < sizeof(g->bc_view_err) ? b->view_err.len : sizeof(g->bc_view_err);
+    memcpy(g->bc_view_err, b->view_err.p, n);
+    g->bc_end.view_err.p = (const char *)g->bc_view_err;
+    g->bc_end.view_err.len = (uint32_t)n;
+  }
+  g->bc_seq = db_store_enabled() ? db_recon_post_commit() : 0;
+  if (g->bc_seq == 0) batch_end_done(g, &g->bc_end, db_store_batch_end());
+}
+/* the commit of the batch that has ended is over? */
+static void batch_end_poll(ing_t *g) {
+  int sr;
+  if (g->bc_seq == 0 || !db_recon_commit_take(g->bc_seq, &sr)) return;
+  g->bc_seq = 0;
+  batch_end_done(g, &g->bc_end, sr);
+}
+static void batch_end_done(ing_t *g, const kdb_batch_end_t *b, int sr) {
   if (db_recon_noroom_take()) g->b_store_err = ENOSPC;   /* (an entry could not be recorded: without this the loader went past it, and a new zone or a change was not seen before a restart) */
   if (sr < 0) g->b_store_err = -sr;                     /* (else what a zone of the batch set: job_finish(), round 3) */
   if (sr < 0 && !(g->loader_feat & KDB_FEAT_BATCH_STATUS))
@@ -4459,6 +4483,14 @@ static bool stream_frame(ing_t *g, const kdb_frame_t *fr) {
   kdb_msg_t msg;
   kdb_rc_t rc;
   const uint16_t t = fr->type;
+  if (g->bc_seq) {                                       /* (the loader waits for BATCH_RESULT before it sends anything else; one that does not is not trusted to) */
+    if (!db_recon_idle()) {
+      stream_hold(g, fr, false);
+      return false;
+    }
+    batch_end_poll(g);
+    if (g->stream_fd < 0) return false;
+  }
   {                                                      /* a protocol error that the reconcile thread found in a page: before any frame is handled (the thread may be idle again by now, and BATCH_END or CHANGES would commit what the stream said after the bad page) */
     char why[KDB_REASON_LEN];
     if (db_recon_error_take(why, sizeof(why))) {
@@ -4570,6 +4602,7 @@ static void recon_poll(ing_t *g) {
     return;
   }
   if (db_recon_wanted_take()) bulk_kick(g);
+  batch_end_poll(g);
   if (g->held_valid && g->stream_fd >= 0 && (g->hold_room ? db_recon_room() : db_recon_idle())) {
     if (g->read_off) {
       struct kevent ev;
@@ -4700,7 +4733,7 @@ static bool reeval_cb(void *ud, const char *view, const dbreg_zone_t *z) {
     const zone_config_t *dc = atomic_load_explicit(&zdir_entry(z)->dbcfg, memory_order_acquire);
     if (dc && dc->ext_shared) x = dc->ext;
   } else {
-    zone_ext_shared_t *sh = atomic_load_explicit(&((dbreg_zone_t *)z)->sh, memory_order_acquire);
+    zone_ext_shared_t *sh = zdir_settings(z, NULL);
     if (sh) x = &sh->ext;
   }
   if (!x) return true;
@@ -4735,7 +4768,7 @@ static bool apexw_cb(void *ud, const char *view, const dbreg_zone_t *z) {
   if ((z->kind & ZDIR_K_STORED) || zdir_entry(z) || atomic_load_explicit((_Atomic(zdir_apex_t *) *)&z->apex, memory_order_relaxed) || (z->flags & (ZDIR_F_DELETED | ZDIR_F_WARM | ZDIR_F_NOAPEX)) || !z->digest || z->shadowed ||
       atomic_load_explicit((_Atomic uint8_t *)&z->state, memory_order_relaxed) == ZDIR_ST_ERROR || strlen(z->name) > PARK_ZONE_MAX || strlen(view) > PARK_VIEW_MAX)
     return true;
-  if (!dbreg_apex_wanted_cfg(c->cfg, view, z->name, atomic_load_explicit((_Atomic(zone_ext_shared_t *) *)&z->sh, memory_order_acquire))) return true;
+  if (!dbreg_apex_wanted_cfg(c->cfg, view, z->name, zdir_settings(z, NULL))) return true;
   snprintf(c->item[c->n].view, sizeof(c->item[0].view), "%s", view);
   snprintf(c->item[c->n].zone, sizeof(c->item[0].zone), "%s", z->name);
   c->n++;

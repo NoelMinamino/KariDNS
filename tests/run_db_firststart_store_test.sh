@@ -73,7 +73,7 @@ if [ "$(id -u)" = "0" ]; then
 else
     cp "$LOADER" "$T/karidns-dbloader.real"; chmod 755 "$T/karidns-dbloader.real"
 fi
-cc -O1 -o "$T/karidns-dbloader" tests/db/slow_manifest.c -DREAL_LOADER="\"$T/karidns-dbloader.real\"" -DRELEASE_FILE="\"$T/release\"" -DPACE_US=15000 > "$T/cc.log" 2>&1 || { echo "SKIP: the proxy does not build"; cat "$T/cc.log"; exit 0; }
+cc -O1 -o "$T/karidns-dbloader" tests/db/slow_manifest.c -DREAL_LOADER="\"$T/karidns-dbloader.real\"" -DRELEASE_FILE="\"$T/release\"" -DSTOP_FILE="\"$T/stop\"" -DPACE_US=15000 > "$T/cc.log" 2>&1 || { echo "SKIP: the proxy does not build"; cat "$T/cc.log"; exit 0; }
 chmod 755 "$T/karidns-dbloader"
 cat > "$T/ctl.conf" <<EOF
 socket "$T/a.sock";
@@ -187,14 +187,16 @@ stop_server
 echo
 echo "######## 2. kill -9 the server in the middle of a pass"
 rm -rf "$T/store" "$T/release"
+: > "$T/stop"       # the pass stops after some pages while this file is there: it cannot end before the kill, however slow the host is
 start_server k k.log
 kari_wait_log "$T/k.log" "a manifest pass starts" 30 && pass "the first pass has started" || { fail "no pass"; tail -20 "$T/k.log"; }
 : > "$T/release"
-sleep 0.25
+waitfor 60 all_known 1
 K1=$(( $(sf store.zones.stored) + $(sf store.zones.known) ))
 if [ "$K1" -gt 0 ] && [ "$K1" -lt "$KZ" ]; then pass "the pass is in the middle: $K1 of $KZ zones are in the store"; else fail "the pass was not in the middle when the server was killed: $K1 of $KZ zones"; fi
 kari_kill_tree "$SRV"
 SRV=""
+rm -f "$T/stop"
 sleep 0.5
 grep -q "the manifest pass is over" "$T/k.log" && fail "the pass had ended before the kill" || pass "the pass had not ended (the server was killed in the middle of it)"
 start_server k k2.log
@@ -210,14 +212,16 @@ echo
 echo "######## 3. kill -9 the loader in the middle of a pass"
 stop_server
 rm -rf "$T/store" "$T/release"
+: > "$T/stop"
 start_server k k3.log
 kari_wait_log "$T/k3.log" "a manifest pass starts" 30 && pass "the first pass has started" || { fail "no pass"; tail -20 "$T/k3.log"; }
 : > "$T/release"
-sleep 0.25
+waitfor 60 all_known 1 || fail "nothing of the pass reached the store"
 LP=$(for p in $(desc "$SRV"); do c=$(ps -o command= -p "$p" 2>/dev/null); case "$c" in "karidns-dbloader -s 3"*"(karidns-dbloader.re)") ;; "karidns-dbloader -s 3"*) echo "$p";; esac; done | head -1)
 [ -n "$LP" ] && pass "the loader (behind the proxy) is process $LP" || fail "no loader process"
 [ -n "$LP" ] && kill -KILL "$LP" 2>/dev/null
 kari_wait_log "$T/k3.log" "was cut off" 30 && pass "the pass that the loader left was cut off (nothing is swept)" || { fail "no cut-off pass"; tail -10 "$T/k3.log"; }
+rm -f "$T/stop"     # (the loader that is started again sends its whole pass)
 kari_wait_log "$T/k3.log" "the manifest pass is over" 90 && pass "the supervisor started the loader again and the pass ended" || { fail "no pass after the restart of the loader"; tail -20 "$T/k3.log"; }
 waitfor 180 all_known "$KZ" && pass "the store has all $KZ zones" || fail "the store has $(( $(sf store.zones.stored) + $(sf store.zones.known) )) of $KZ zones"
 grep "the manifest pass is over" "$T/k3.log" | grep -q " 0 not offered by the loader, 0 of the" && pass "the pass that ended swept nothing" || fail "$(grep 'the manifest pass is over' "$T/k3.log" | head -2)"

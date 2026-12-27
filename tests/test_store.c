@@ -2939,6 +2939,73 @@ static void test_reader_nofault(void) {
 #endif
 }
 
+/* the stop of the server (store_stop_commits()): a commit is refused and says so, also one that is on its way (after the fsync() it is in); the clean checkpoint makes everything durable all the same */
+static _Atomic(store_t *) g_stopc;
+static void stopc_hook(int step) {
+  if (step == 1 && atomic_load(&g_stopc)) store_stop_commits(atomic_load(&g_stopc));      /* (the journal has been switched, nothing is synced yet) */
+}
+static _Atomic uint32_t g_so_seen, g_so_before;                          /* bits: what was synced; what was synced before the kept journal */
+static void sync_order_hook(int what) {
+  if (what == 3) atomic_store(&g_so_before, atomic_load(&g_so_seen));
+  atomic_fetch_or(&g_so_seen, 1u << what);
+}
+static void test_stop_commits(void) {
+  printf("[a stop: no commit is waited for but the last checkpoint]\n");
+  tdir_t d;
+  tdir_new(&d, "stopc");
+  store_opts_t o;
+  small_opts(&o);
+  o.sync_policy = STORE_SYNC_BATCH;
+  for (int k = 0; k < 3; k++) {                                          /* 1, 2: the stop comes while a commit runs; 2: a checkpoint that is not the clean one comes first */
+    store_t *s = NULL;
+    CHECK_EQ(store_open(d.fd, &o, &s), 0);
+    if (!s) break;
+    store_view_add(s, "default");
+    CHECK_EQ(put_i(s, 0, (uint32_t)(10 * k), 1, NULL), 0);
+    CHECK_EQ(store_commit(s), 0);
+    CHECK_EQ(put_i(s, 0, (uint32_t)(10 * k + 1), 1, NULL), 0);
+    store_stats_t s0, s1;
+    store_stats(s, &s0);
+    if (k) {
+      atomic_store(&g_stopc, s);
+      atomic_store(&store_test_commit_hook, stopc_hook);
+    } else {
+      store_stop_commits(s);
+    }
+    int r = store_commit(s);
+    for (int i = 0; i < 100 && k && r == 0; i++) {                       /* (the periodic commit was quicker, or the journal was not switched: again) */
+      CHECK_EQ(put_i(s, 0, (uint32_t)(10 * k + 1), 1, NULL), 0);
+      r = store_commit(s);
+    }
+    CHECK_EQ(r, -ECANCELED);
+    atomic_store(&store_test_commit_hook, NULL);
+    atomic_store(&g_stopc, NULL);
+    CHECK_EQ(put_i(s, 0, (uint32_t)(10 * k + 2), 1, NULL), 0);           /* (writes go on) */
+    CHECK_EQ(store_commit(s), -ECANCELED);
+    store_stats(s, &s1);
+    CHECK_EQ(s1.write_errors, s0.write_errors);                          /* (no error of the disk) */
+    atomic_store(&g_so_seen, 0);
+    atomic_store(&g_so_before, 0);
+    atomic_store(&store_test_sync_hook, sync_order_hook);
+    if (k == 2) CHECK_EQ(store_checkpoint(s), 0);
+    CHECK_EQ(store_checkpoint_clean(s), 0);
+    atomic_store(&store_test_sync_hook, NULL);
+    if (k) {                                                             /* (the journal of the commit that was left is synced after the images its records point at: a power cut between the two loses nothing) */
+      CHECK(atomic_load(&g_so_seen) & (1u << 3));
+      CHECK_EQ(atomic_load(&g_so_before), (1u << 1) | (1u << 2));
+    }
+    CHECK_EQ(store_close(s), 0);
+    CHECK_EQ(store_open(d.fd, &o, &s), 0);
+    if (!s) break;
+    store_stats(s, &s1);
+    CHECK(s1.recovery.was_clean);
+    for (uint32_t i = 0; i < 3; i++) CHECK(verify_i(s, 0, (uint32_t)(10 * k) + i, 1));
+    CHECK_EQ(put_i(s, 0, (uint32_t)(10 * k + 3), 1, NULL), 0);
+    CHECK_EQ(store_commit(s), 0);                                        /* (the next start commits as ever) */
+    CHECK_EQ(store_close(s), 0);
+  }
+  tdir_free(&d);
+}
 /* the grace period of every delete so far is over: this process has other readers than the test, for a moment each (the residency thread looks at the pages of the store in read sections).  Bounded */
 static void grace_over(void) { CHECK(rcu_writer_try_wait(rcu_writer_advance_epoch(), 60000)); }
 
@@ -4185,6 +4252,9 @@ static void test_clean_checkpoint(void) {
   tdir_free(&d);
 }
 
+/* In a child that ends without a close: the checkpoint thread stops where it would begin one.  Without it a child that is slow to end (ThreadSanitizer waits a second in _exit()) makes the checkpoint
+ * that a growth of its index asks for; both superblocks name the tables it grew then, and zc.1 cut short by the test is damage, which the open refuses rightly. */
+static void no_fl_ckpt_hook(int step) { while (step == 1) pause(); }
 /* 0.7 review: zt grows and the growth of zc after it fails (a disk that fills up between the two).  The put is refused; the checkpoints after it (here the one of the close) must not name a
  * capacity that zc.1 does not hold: the next open found no usable superblock before (both refused by adopt_sb()), and the store was moved aside. */
 static void test_zc_grow_fail(void) {
@@ -4244,6 +4314,7 @@ static void test_zc_grow_fail(void) {
     /* child opens store, writes one zone beyond c0 into the journal (no checkpoint), and exits abruptly */
     pid_t pid = fork();
     if (pid == 0) {
+      atomic_store(&store_test_fl_ckpt_hook, no_fl_ckpt_hook);
       store_t *cs = NULL;
       o.create = false;
       if (store_open(d.fd, &o, &cs) != 0 || !cs) _exit(2);
@@ -12292,6 +12363,7 @@ int main(void) {
   if (WANT("forge")) { test_forged_superblock(); test_forged_journal(); test_free_list_head(); }
   if (WANT("vis")) test_visibility();
   if (WANT("reuse")) test_reuse_after_grace();
+  if (WANT("stopc")) test_stop_commits();
   if (WANT("nosleep")) test_reader_nosleep();
   if (WANT("nofault")) test_reader_nofault();
   if (WANT("review")) test_review_fixes();

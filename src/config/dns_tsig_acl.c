@@ -25,8 +25,8 @@ bool check_acl(const char *client_ip, char **acl_list, int acl_count) {
         char *rule = acl_list[i];
         /* [L-2] NULL エントリーに対する防御的チェック */
         if (!rule) continue;
-        bool is_deny = (rule[0] == '!');
-        const char *target = is_deny ? rule + 1 : rule;
+        bool is_deny;
+        const char *target = acl_rule_split(rule, &is_deny);
         if (match_cidr(client_ip, target)) {
             return !is_deny;
         }
@@ -160,19 +160,17 @@ static bool transfer_flat_decide(const server_config_t *cfg, const zone_config_t
     if (!zcfg || !client_ip) return false;
     const zone_ext_t *x = zext(zcfg);
     if (!xfr_only_fits(&x->allow_transfer_only, via)) return false;
-    /* the zone's tsig-key is the key of the primary of a secondary zone; for a file zone it has always also been a key that
-     * may transfer, for a DB zone (PowerDNS: AXFR-MASTER-TSIG) it is not */
-    bool zone_key_counts = x->tsig_key != NULL && !x->db_acl_ceiling;
+    const char *const zk = config_transfer_zone_key(cfg, zcfg, NULL);
     /* a database ACL that names a key karidns.conf does not (or no longer) define refuses everybody (design 1.3) */
     for (int i = 0; x->db_acl_ceiling && i < x->tsig_keys_count; i++)
         if (!find_tsig_key_by_name(cfg, x->tsig_keys[i])) return false;
     bool has_acl = x->allow_transfer_count > 0;
-    bool has_keys = x->tsig_keys_count > 0 || zone_key_counts;
+    bool has_keys = x->tsig_keys_count > 0 || zk;
     bool acl_ok = has_acl && addr_list_match(client_ip, x->allow_transfer, x->allow_transfer_parsed, x->allow_transfer_count);
     bool key_ok = false;
     for (int i = 0; key_name && i < x->tsig_keys_count && !key_ok; i++)
         key_ok = tsig_key_names_equal(key_name, x->tsig_keys[i]);
-    if (key_name && !key_ok && zone_key_counts) key_ok = tsig_key_names_equal(key_name, x->tsig_key);
+    if (key_name && !key_ok && zk) key_ok = tsig_key_names_equal(key_name, zk);
     bool allowed = false;
     if (has_acl && has_keys)         /* both kinds of entry: AND unless the zone says "any" (D14) */
         allowed = x->transfer_acl_match == ACL_MATCH_ANY ? (acl_ok || key_ok) : (acl_ok && key_ok);
@@ -258,7 +256,7 @@ bool tsig_key_names_equal(const char *a, const char *b) {
 
 /* config_tsig_key_used(): the places that name a TSIG key.  Each helper returns true at the first one and writes its description. */
 static bool kuse_aml(const aml_t *l, const char *key, char *where, size_t wsz, const char *what, const char *scope) {
-    if (!l || !aml_key_listed(l, key)) return false;
+    if (!l || !aml_takes_key(l, key)) return false;
     snprintf(where, wsz, "%s%s%s", scope, scope[0] ? " " : "", what);
     return true;
 }
@@ -329,7 +327,7 @@ bool config_tsig_key_used(const server_config_t *cfg, const char *key, char *whe
         return true;
     for (const acl_def_t *a = cfg->acls; a; a = a->next) {
         snprintf(scope, sizeof(scope), "acl '%.80s'", a->name ? a->name : "");
-        if (a->aml && aml_key_listed(a->aml, key)) {
+        if (a->aml && aml_takes_key(a->aml, key)) {
             snprintf(where, wsz, "%s", scope);
             return true;
         }
@@ -710,7 +708,7 @@ static int aml_match_depth(const aml_t *l, const aml_subject_t *s, int depth) {
         case AML_E_LOCALNETS:
             m = aml_iface_match(s, true);
             break;
-        default:   /* none, and a name that was never resolved: nothing */
+        default:   /* a name that was never resolved: nothing */
             break;
         }
         if (m) return e->neg ? -1 : 1;
@@ -741,70 +739,92 @@ bool aml_allows_ip(const aml_t *l, const char *ip, const char *key) {
     return aml_match_depth(l, &s, 0) > 0;
 }
 
-static bool aml_key_listed_d(const aml_t *l, const char *key, bool neg, int depth) {
+/* Does the list match every request that is signed with the key, from whatever address?  (false where that is not plain) */
+static bool aml_matches_all(const aml_t *l, const char *key, int depth) {
     if (!l || depth > AML_MAX_DEPTH) return false;
     for (int i = 0; i < l->count; i++) {
         const aml_elem_t *e = &l->elems[i];
-        bool en = neg != e->neg;
-        if (e->kind == AML_E_KEY && !en && e->text && tsig_key_names_equal(key, e->text)) return true;
-        if (e->kind == AML_E_LIST && aml_key_listed_d(e->u.list, key, en, depth + 1)) return true;
+        if (e->kind == AML_E_KEY && !tsig_key_names_equal(key, e->text)) continue;
+        if (e->neg || e->kind == AML_E_ANY || e->kind == AML_E_KEY) return !e->neg;
+        if (e->kind == AML_E_LIST && aml_matches_all(e->u.list, key, depth + 1)) return true;
     }
     return false;
 }
 
-bool aml_key_listed(const aml_t *l, const char *key_name) {
-    return key_name && aml_key_listed_d(l, key_name, false, 0);
-}
-
-static bool aml_lists_key_d(const aml_t *l, bool neg, int depth) {
-    if (!l || depth > AML_MAX_DEPTH) return false;
+/* aml_match_depth() for the key: what lets an address in is passed over, and what refuses everybody, or everybody with this key (`none`, `!{ any; }`, `!{ !key other; any; }`, the prefix 0 of both families), is not: the list
+ * never comes to a key behind it */
+static int aml_key_match_depth(const aml_t *l, const char *key, int depth) {
+    bool no4 = false, no6 = false;
+    if (!l || depth > AML_MAX_DEPTH) return 0;
     for (int i = 0; i < l->count; i++) {
         const aml_elem_t *e = &l->elems[i];
-        if (e->kind == AML_E_KEY && neg == e->neg) return true;
-        if (e->kind == AML_E_LIST && aml_lists_key_d(e->u.list, neg != e->neg, depth + 1)) return true;
+        if (e->kind == AML_E_KEY && tsig_key_names_equal(key, e->text)) return e->neg ? -1 : 1;
+        if (e->kind == AML_E_LIST && !e->neg && aml_key_match_depth(e->u.list, key, depth + 1) > 0) return 1;
+        if (e->kind == AML_E_NET && e->neg && e->u.net.prefix == 0) *(e->u.net.family == AF_INET ? &no4 : &no6) = true;
+        if (e->neg && (e->kind == AML_E_ANY || (no4 && no6) || (e->kind == AML_E_LIST && aml_matches_all(e->u.list, key, depth + 1)))) return -1;
     }
-    return false;
+    return 0;
 }
 
-bool aml_lists_key(const aml_t *l) { return aml_lists_key_d(l, false, 0); }
+bool aml_key_named(const aml_t *l, const char *key) { return key && aml_key_match_depth(l, key, 0) > 0; }
 
-/* Does the list let some address in without a key?  The list is evaluated with the addresses at which its answer can change: the lowest of each
+bool aml_key_asked(const aml_t *l, const aml_subject_t *s) {
+    aml_subject_t u = *s;
+    u.key = NULL;
+    return aml_key_named(l, s->key) || (s->key && aml_allows(l, s) && !aml_allows(l, &u));
+}
+
+/* key NULL: does the list let some address in without a key?  Else: is there an address that it lets in with this key alone (aml_key_asked())?  The list is evaluated with the addresses at which its answer can change: the lowest of each
  * family, and for every network in it (and for localhost / localnets those of the interfaces) the first address and the one behind the last.  Between
  * two of these the same elements match, so no other address needs a look.  root is the whole list, l the part whose networks are tried. */
-static bool aml_net_admits(const aml_t *root, int family, const uint8_t *addr, const uint8_t *mask) {
+static bool aml_net_admits(const aml_t *root, const char *key, int family, const uint8_t *addr, const uint8_t *mask) {
     const int len = family == AF_INET ? 4 : 16;
     uint8_t a[16];
-    const aml_subject_t s = { .family = family, .addr = a, .key = NULL };
+    const aml_subject_t s = { .family = family, .addr = a, .key = key };
     for (int i = 0; i < len; i++) a[i] = addr[i] & mask[i];
-    if (aml_allows(root, &s)) return true;
+    if (aml_allows(root, &s) && (!key || aml_key_asked(root, &s))) return true;
     int i = len - 1;
     for (int k = 0; k < len; k++) a[k] = addr[k] | (uint8_t)~mask[k];
     while (i >= 0 && ++a[i] == 0) i--;
-    return i >= 0 && aml_allows(root, &s);   /* (i < 0: the network ends with the last address of the family) */
+    return i >= 0 && (aml_allows(root, &s) && (!key || aml_key_asked(root, &s)));   /* (i < 0: the network ends with the last address of the family) */
 }
 
-static bool aml_addr_admits(const aml_t *root, const aml_t *l, int depth) {
+static bool aml_addr_admits(const aml_t *root, const char *key, const aml_t *l, int depth) {
     static const uint8_t zero[16];
     if (!l || depth > AML_MAX_DEPTH) return false;
-    if (depth == 0 && (aml_net_admits(root, AF_INET, zero, zero) || aml_net_admits(root, AF_INET6, zero, zero))) return true;
+    if (depth == 0 && (aml_net_admits(root, key, AF_INET, zero, zero) || aml_net_admits(root, key, AF_INET6, zero, zero))) return true;
     for (int i = 0; i < l->count; i++) {
         const aml_elem_t *e = &l->elems[i];
         if (e->kind == AML_E_NET && (e->u.net.family == AF_INET || e->u.net.family == AF_INET6) &&
-            aml_net_admits(root, e->u.net.family, e->u.net.addr, e->u.net.mask)) return true;
-        if (e->kind == AML_E_LIST && aml_addr_admits(root, e->u.list, depth + 1)) return true;
+            aml_net_admits(root, key, e->u.net.family, e->u.net.addr, e->u.net.mask)) return true;
+        if (e->kind == AML_E_LIST && aml_addr_admits(root, key, e->u.list, depth + 1)) return true;
         if (e->kind == AML_E_LOCALHOST || e->kind == AML_E_LOCALNETS) {
             uint8_t all[16];
             const aml_iface_t *ifs;
             const size_t n = aml_get_interfaces(&ifs);
             memset(all, 0xff, sizeof(all));
             for (size_t k = 0; k < n; k++)
-                if (aml_net_admits(root, ifs[k].family, ifs[k].addr, e->kind == AML_E_LOCALHOST ? all : ifs[k].mask)) return true;
+                if (aml_net_admits(root, key, ifs[k].family, ifs[k].addr, e->kind == AML_E_LOCALHOST ? all : ifs[k].mask)) return true;
         }
     }
     return false;
 }
 
-bool aml_admits_unsigned(const aml_t *l) { return aml_addr_admits(l, l, 0); }
+bool aml_admits_unsigned(const aml_t *l) { return aml_addr_admits(l, NULL, l, 0); }
+
+bool aml_takes_key(const aml_t *l, const char *key_name) { return aml_addr_admits(l, key_name, l, 0); }
+
+static bool aml_lists_key_d(const aml_t *root, const aml_t *l, int depth) {
+    if (!l || depth > AML_MAX_DEPTH) return false;
+    for (int i = 0; i < l->count; i++) {
+        const aml_elem_t *e = &l->elems[i];
+        if (e->kind == AML_E_KEY && aml_takes_key(root, e->text)) return true;
+        if (e->kind == AML_E_LIST && aml_lists_key_d(root, e->u.list, depth + 1)) return true;
+    }
+    return false;
+}
+
+bool aml_lists_key(const aml_t *l) { return aml_lists_key_d(l, l, 0); }
 
 static aml_t *acl_set_get(const acl_set_t *s, int which) {
     switch (which) {
@@ -825,12 +845,14 @@ static aml_t *acl_set_get(const acl_set_t *s, int which) {
  * `zone` is the configuration of the zone that holds the data (the owner's); view_name is the view the client was matched to. */
 typedef struct {
     const acl_set_t *ss, *zs, *vs;
+    bool db;                                 /* a zone of the database */
 } acl_chain_t;
 
 static void acl_chain_of(const server_config_t *cfg, const zone_config_t *zone, const char *view_name, acl_chain_t *ch) {
     ch->ss = NULL;
     ch->zs = &zext(zone)->acl;
     ch->vs = NULL;
+    ch->db = zone && zone->db != ZONE_DB_NOT;
     if (!cfg || !view_name || !view_name[0]) return;
     const view_config_t *v = NULL;
     for (v = cfg->views; v; v = v->next)
@@ -849,10 +871,12 @@ static void acl_chain_of(const server_config_t *cfg, const zone_config_t *zone, 
     }
 }
 
-/* stub, else zone, else view, else options (BIND 9.20 ARM: the lower level "overrides" the higher one) */
+/* stub, else zone, else view, else options (BIND 9.20 ARM: the lower level "overrides" the higher one).  Who may transfer or change a zone of the database is said by its settings alone, within acl-ceiling:
+ * one without a list there refuses everybody, whether it has other settings or none at all */
 static const acl_set_t *acl_pick_set(const server_config_t *cfg, const acl_chain_t *ch, int which) {
     if (ch->ss && acl_set_get(ch->ss, which)) return ch->ss;
     if (acl_set_get(ch->zs, which)) return ch->zs;
+    if (ch->db && (which == AML_ACL_TRANSFER || which == AML_ACL_UPDATE)) return NULL;
     if (ch->vs && acl_set_get(ch->vs, which)) return ch->vs;
     return cfg && acl_set_get(&cfg->acl, which) ? &cfg->acl : NULL;
 }
@@ -878,10 +902,29 @@ const aml_t *config_transfer_acl_for(const server_config_t *cfg, const zone_conf
 
 /* Does the in-view zone's own statement `which` apply (the zone is shared with view_name and in-view-settings view is in force, and the
  * stub writes the statement)?  Then a flat list of the owner zone does not decide. */
-static bool acl_in_view_own(const server_config_t *cfg, const zone_config_t *zone, const char *view_name, int which) {
+const aml_t *config_acl_in_view_own(const server_config_t *cfg, const zone_config_t *zone, const char *view_name, int which, xfr_only_t *only) {
     acl_chain_t ch;
     acl_chain_of(cfg, zone, view_name, &ch);
-    return ch.ss && acl_set_get(ch.ss, which) != NULL;
+    const aml_t *const l = ch.ss ? acl_set_get(ch.ss, which) : NULL;
+    if (l && only) *only = ch.ss->transfer_only;
+    return l;
+}
+
+char *config_transfer_zone_key(const server_config_t *cfg, const zone_config_t *zone, const char *view_name) {
+    const zone_ext_t *const x = zext(zone);
+    if (!x->tsig_key || x->db_acl_ceiling) return NULL;
+    const aml_t *const own = config_acl_in_view_own(cfg, zone, view_name, AML_ACL_TRANSFER, NULL);
+    if (!own) return x->rx_allow_transfer ? NULL : x->tsig_key;
+    return own->has_addr && (x->transfer_acl_match != ACL_MATCH_ANY || x->rx_transfer_match) ? x->tsig_key : NULL;
+}
+
+/* transfer-acl-match / update-acl-match `any` with the list of an in-view zone: they look at its addresses and its keys apart, and the key that a negated element refuses would come in by its address.  (A configuration
+ * error for the list of the zone, its view or options; the zone behind an in-view one can be found at run time only.)  other: the `any` belongs to another list, that of a zone of the database or one that came from the primary */
+static int in_view_match(int mode, const aml_t *own, bool other) { return mode == ACL_MATCH_ANY && own && (own->has_neg_key || other) ? ACL_MATCH_DEFAULT : mode; }
+
+int config_transfer_match(const server_config_t *cfg, const zone_config_t *zone, const char *view_name) {
+    const zone_ext_t *const x = zext(zone);
+    return in_view_match(x->transfer_acl_match, config_acl_in_view_own(cfg, zone, view_name, AML_ACL_TRANSFER, NULL), x->rx_transfer_match || x->db_acl_ceiling);
 }
 
 bool query_acl_permits_sa(const server_config_t *cfg, const zone_config_t *zone, const char *view_name, const char *client_ip,
@@ -927,19 +970,28 @@ bool zone_notify_acl_allows(const server_config_t *cfg, const zone_config_t *zon
 }
 
 /* (0.7 M3) what decided, for the debug 1 line of zone_transfer_acl_allows_in_view() */
-static bool transfer_list_decide(const zone_ext_t *x, const aml_t *l, const aml_subject_t *s, const char *key_name, const char **why);
+static bool transfer_list_decide(int mode, const char *zk, const aml_t *l, const aml_subject_t *s, const char *key_name, const char **why);
+static const char k_db_none[] = "the settings of this database zone, which have no allow-transfer (ALLOW-AXFR-FROM, TSIG-ALLOW-AXFR, a profile): those of options and view are not for it";
 static bool transfer_acl_decide(const server_config_t *cfg, const zone_config_t *zcfg, const char *view_name, const char *client_ip,
                                 const char *key_name, const xfr_via_t *via, const char **why) {
     const zone_ext_t *x = zext(zcfg);
     /* the flat lists of a database zone, of settings received from a primary and of a zone built by hand are evaluated as before */
     /* (a list of the in-view zone itself, in-view-settings view, decides before any of them) */
     bool flat_own = (x->allow_transfer_count > 0 || x->tsig_keys_count > 0) && !x->acl.transfer;
-    if (!acl_in_view_own(cfg, zcfg, view_name, AML_ACL_TRANSFER) && (x->db_acl_ceiling || flat_own)) {
-        *why = x->db_acl_ceiling ? "the zone's database ACL and the acl-ceiling" : "the zone's own address and key lists";
+    if (!config_acl_in_view_own(cfg, zcfg, view_name, AML_ACL_TRANSFER, NULL) && (x->db_acl_ceiling || flat_own)) {
+        *why = !x->db_acl_ceiling ? "the zone's own address and key lists" : flat_own ? "the zone's database ACL and the acl-ceiling" : k_db_none;
         return transfer_flat_decide(cfg, zcfg, client_ip, key_name, via, why);
+    }
+    if (zcfg->db == ZONE_DB_UNSEEN && !config_acl_in_view_own(cfg, zcfg, view_name, AML_ACL_TRANSFER, NULL)) {
+        *why = "the acl-ceiling alone (the settings of the zone are not known yet)";      /* (whatever they allow is within it, and they are asked when they are here) */
+        return ceiling_allows(cfg, client_ip, key_name);
     }
     xfr_only_t only;
     const aml_t *l = config_transfer_acl_for(cfg, zcfg, view_name, &only);
+    if (!l && zcfg->db != ZONE_DB_NOT) {
+        *why = k_db_none;
+        return false;
+    }
     aml_subject_t s;
     uint8_t b[16];
     *why = "a client address that cannot be parsed";
@@ -948,38 +1000,42 @@ static bool transfer_acl_decide(const server_config_t *cfg, const zone_config_t 
         *why = "the port or transport of allow-transfer, which is not the one the request came by";
         return false;
     }
-    if (!transfer_list_decide(x, l, &s, key_name, why)) return false;
-    if (xfr_tls_proved(&only, via, aml_key_listed(l, key_name) || (x->tsig_key && key_name && tsig_key_names_equal(key_name, x->tsig_key)))) return true;
+    const char *const zk = config_transfer_zone_key(cfg, zcfg, view_name);
+    if (!transfer_list_decide(config_transfer_match(cfg, zcfg, view_name), zk, l, &s, key_name, why)) return false;
+    if (xfr_tls_proved(&only, via, aml_key_asked(l, &s) || (zk && key_name && tsig_key_names_equal(key_name, zk)))) return true;
     *why = k_unproved;
     return false;
 }
 
-static bool transfer_list_decide(const zone_ext_t *x, const aml_t *l, const aml_subject_t *subj, const char *key_name, const char **why) {
+/* mode: config_transfer_match(), zk: config_transfer_zone_key() */
+static bool transfer_list_decide(int mode, const char *zk, const aml_t *l, const aml_subject_t *subj, const char *key_name, const char **why) {
     const aml_subject_t s = *subj;
     /* the zone's tsig-key has always been a key that may transfer (a file zone), and with addresses in the list a request had to carry
      * one of the keys as well (address AND key).  That is not something BIND's lists say, so it is left as it was: the order of the
      * list decides who matches, and a zone that has a tsig-key and a list with addresses still needs a request signed with the
-     * tsig-key or a key of the list; without addresses in the list the tsig-key is one more way in. */
-    const char *zk = x->tsig_key;
+     * tsig-key or a key of the list; without addresses in the list the tsig-key is one more way in (not for the list of an in-view zone, where
+     * config_transfer_zone_key() names no key then). */
     bool zk_signed = zk && key_name && tsig_key_names_equal(key_name, zk);
-    if (x->transfer_acl_match == ACL_MATCH_DEFAULT) {
+
+    if (mode == ACL_MATCH_DEFAULT) {
         int m = l ? aml_match(l, &s) : 0;
         *why = !l ? "no allow-transfer list" : m > 0 ? "a positive element of allow-transfer" : m < 0 ? "a negated element of allow-transfer"
                                                                                                     : "no element of allow-transfer matched";
         if (!zk) return m > 0;
         if (l && l->has_addr) {
-            if (m > 0 && !(zk_signed || aml_key_listed(l, key_name))) *why = "allow-transfer with addresses and the zone's tsig-key: the request is not signed with one of the keys";
-            return m > 0 && (zk_signed || aml_key_listed(l, key_name));
+            const bool signed_right = zk_signed || aml_key_asked(l, &s);
+            if (m > 0 && !signed_right) *why = "allow-transfer with addresses and the zone's tsig-key: the request is not signed with one of the keys";
+            return m > 0 && signed_right;
         }
         if (m <= 0 && zk_signed) *why = "the zone's tsig-key";
         return m > 0 || zk_signed;
     }
     bool has_acl = l && l->has_addr;
-    bool has_keys = (l && l->has_key) || zk;
+    bool has_keys = (l && l->has_live_key) || zk;
     bool acl_ok = has_acl && aml_allows_addr(l, &s);
-    bool key_ok = zk_signed || (l && aml_key_listed(l, key_name));
-    *why = x->transfer_acl_match == ACL_MATCH_ANY ? "transfer-acl-match any (address or key)" : "transfer-acl-match all (address and key)";
-    if (has_acl && has_keys) return x->transfer_acl_match == ACL_MATCH_ANY ? (acl_ok || key_ok) : (acl_ok && key_ok);
+    bool key_ok = zk_signed || (l && aml_key_asked(l, &s));
+    *why = mode == ACL_MATCH_ANY ? "transfer-acl-match any (address or key)" : "transfer-acl-match all (address and key)";
+    if (has_acl && has_keys) return mode == ACL_MATCH_ANY ? (acl_ok || key_ok) : (acl_ok && key_ok && aml_match(l, &s) >= 0);      /* (a key that the list refuses is not let in as the zone's tsig-key either) */
     if (has_acl) return acl_ok;
     if (has_keys) return key_ok;
     *why = "transfer-acl-match with neither addresses nor keys";
@@ -1002,17 +1058,19 @@ bool zone_update_acl_allows_in_view(const server_config_t *cfg, const zone_confi
     if (!zcfg || !client_ip) return false;
     const zone_ext_t *x = zext(zcfg);
     bool flat_own = x->allow_update_count > 0 && !x->acl.update;
-    if (!acl_in_view_own(cfg, zcfg, view_name, AML_ACL_UPDATE) && (x->db_acl_ceiling || flat_own)) return zone_update_acl_allows(cfg, zcfg, client_ip, key_name);
+    if (!config_acl_in_view_own(cfg, zcfg, view_name, AML_ACL_UPDATE, NULL) && (x->db_acl_ceiling || flat_own)) return zone_update_acl_allows(cfg, zcfg, client_ip, key_name);
+    if (zcfg->db == ZONE_DB_UNSEEN && !config_acl_in_view_own(cfg, zcfg, view_name, AML_ACL_UPDATE, NULL)) return ceiling_allows(cfg, client_ip, key_name);      /* (as for a transfer) */
     const aml_t *l = config_acl_for(cfg, zcfg, view_name, AML_ACL_UPDATE);
     if (!l) return false;
     aml_subject_t s;
     uint8_t b[16];
     if (!aml_subject_from_ip(&s, b, client_ip, key_name)) return false;
-    if (x->update_acl_match == ACL_MATCH_DEFAULT) return aml_allows(l, &s);
+    const int mode = in_view_match(x->update_acl_match, l, x->db_acl_ceiling);
+    if (mode == ACL_MATCH_DEFAULT) return aml_allows(l, &s);
     bool addr_ok = aml_allows_addr(l, &s);
-    bool key_ok = aml_key_listed(l, key_name);
-    if (x->update_acl_match == ACL_MATCH_ALL) {   /* every kind of entry that is written must match */
-        if (l->has_addr && l->has_key) return addr_ok && key_ok;
+    bool key_ok = aml_key_asked(l, &s);
+    if (mode == ACL_MATCH_ALL) {   /* every kind of entry that is written must match */
+        if (l->has_addr && l->has_live_key) return addr_ok && key_ok;
         return l->has_addr ? addr_ok : key_ok;
     }
     return addr_ok || key_ok;                     /* update-acl-match any: what allow-update always meant */

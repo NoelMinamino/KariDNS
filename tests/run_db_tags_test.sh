@@ -12,7 +12,7 @@
 #      karidns_record_tinydns / karidns_zone_tagdefs + X-KARIDNS-FORMAT; the trusted resolvers come from the metadata
 #      X-KARIDNS-ECS-TRUSTED-RESOLVERS, bounded by acl-ceiling { 127.0.0.0/24; }
 #   C  no file, no database: a secondary of B (Extended AXFR carries tags and tinydns attributes)
-#   D  the database of B with a narrower acl-ceiling { 127.0.0.2; }: the resolver 127.0.0.5 is no longer trusted
+#   D  the database of B with a narrower acl-ceiling { 127.0.0.1; 127.0.0.2; }: the resolver 127.0.0.5 is no longer trusted, and a secondary is not told about it (Extended AXFR version 2 and 3)
 # Clients are the loopback aliases 127.0.0.1 ... 127.0.0.5 (added with ifconfig and removed on exit).  Every combination of name x type x
 # {plain, EDNS} x ECS option (none, two IPv4 subnets that carry tags, one that does not, one IPv6 subnet) is asked from every client and
 # the responses (message ID zeroed) of A, B and C are compared byte for byte.  Time-dependent tinydns TTLs are constant here (a countdown
@@ -116,7 +116,7 @@ dbconf() {   # dbconf PORT CEILING CTLSOCKET
     [ -n "${3:-}" ] && printf 'control-channel { socket "%s"; secret "%s"; };\n' "$3" "$SECRET"
 }
 dbconf "$PB" "127.0.0.0/24" "$T/ctl.sock" > "$T/b.conf"
-dbconf "$PD" "127.0.0.2" > "$T/d.conf"
+dbconf "$PD" "127.0.0.1; 127.0.0.2" > "$T/d.conf"
 {
     printf 'options {\n    user "nobody"; pid-file "none"; ecs-enable yes; listen-on { 127.0.0.1; }; port %s; minimal-any no;\n};\n' "$PC"
     printf 'zone "tagz.test" { type slave; masters { 127.0.0.1 port %s; }; allow-transfer { 127.0.0.1; }; };\n' "$PB"
@@ -236,6 +236,12 @@ got=$(DAGD -b 127.0.0.5 geo.tagz.test A +subnet=198.51.100.0/24)
 [ "$got" = "192.0.2.50" ] && pass "D: the resolver 127.0.0.5 is in the zone's list but outside the ceiling: not trusted" || fail "D 127.0.0.5: '$got'"
 grep -q "ecs-trusted-resolvers 127.0.0.5 .*acl-ceiling\|ecs-trusted-resolvers.*acl-ceiling" "$T/d.log" && pass "D logged the entry outside the ceiling" || fail "D did not log the narrowed list"
 ./karictl -c "$T/karictl.conf" dbstatus tagz.test 2>&1 | grep -q "ecs-trusted-resolvers" && pass "dbstatus names the ecs-trusted-resolvers note" || echo "  [info] dbstatus has no ecs-trusted-resolvers note (not required)"
+
+for v in 2 3; do
+    got=$(perl tests/lib_xfr_ext_probe.pl 127.0.0.1 "$PD" 127.0.0.1 tagz.test $v)
+    [ $v = 2 ] && want=' trusted=127\.0\.0\.2$' || want='ecs-trusted-resolvers { 127\.0\.0\.2; };'
+    printf '%s\n' "$got" | grep -q "rcode=0 ext=$v .*$want" && pass "D: Extended AXFR version $v names 127.0.0.2 alone" || fail "D: Extended AXFR version $v: $got"
+done
 
 # ---------------------------------------------------------------- Extended AXFR out of the database zone = out of the file zone
 echo "== Extended AXFR"

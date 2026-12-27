@@ -104,7 +104,7 @@ fi
 cat > "$T/k.conf" <<EOF
 $TLSC
 options { $TLSO
-    user "nobody"; pid-file "none"; directory "$T/z"; listen-on { 127.0.0.1; }; port $PORT; tcp-idle-timeout 3000ms; tcp-connection-reuse yes; allow-query { 127.0.0.1; };
+    user "nobody"; pid-file "none"; directory "$T/z"; listen-on { 127.0.0.1; }; port $PORT; tcp-idle-timeout 3000ms; tcp-connection-reuse yes; allow-query { 127.0.0.1; }; allow-transfer { 127.0.0.1; }; allow-update { 127.0.0.1; };
     database { driver sqlite3; database-file "$T/db/z.db"; loader-user "nobody"; loader-path "$T/karidns-dbloader"; $(store_stmt "$T") db-reload-timeout 1; park-timeout 1000; acl-ceiling { 127.0.0.1; }; };
 };
 control-channel { socket "$T/ctl.sock"; secret "$SECRET"; };
