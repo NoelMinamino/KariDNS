@@ -1209,8 +1209,10 @@ printed for \fB+trace\fR, \fB+trace2\fR and \fB+nssearch\fR, whose responses
 answer different questions (BIND \fBdig\fR prints no such table either), nor
 with \fB+yaml\fR; \fB+ldnsz\fR still produces the trace viewer URL for
 them. With \fB+short\fR it follows the answers of a list of servers (\fB@a,b\fR)
-only: for one server \fB+short\fR prints the data and nothing else, also for a
-transfer of several messages and after a TCP retry.
+only: for one server \fB+short\fR prints the data and nothing else, also after a
+TCP retry. The messages of a zone transfer are one response: an AXFR or IXFR
+from one server has no summary, however many messages it takes (\fBdig\fR prints
+none either).
 .IP \(bu 2
 \fB[BASE]\fR: The reference response.
 .IP \(bu 2

@@ -1677,8 +1677,10 @@ static int parse_zone_buffer_run(char *buf, size_t size, zone_arena_t *arena, pa
   char **default_ttl_str_io = st->ttl_io;
   char **ecs_tag_io = st->ecs_tag_io;
   char **loc_tag_io = st->loc_tag_io;
-  if (!buf || size == 0 || !arena)
+  if (!buf || !arena)
     return -1;
+  if (size == 0)
+    return (int)arena->count;   /* (an empty file holds no records, as a file of comments does; BIND takes an empty $INCLUDE) */
   char *p = buf, *end = buf + size;
   int in_parens = 0, in_quotes = 0, field_idx = 0;
   bool line_paren = false;          /* a '(' was read in this record (a $GENERATE line may have none: BIND, "unbalanced parentheses") */

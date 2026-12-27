@@ -4303,7 +4303,13 @@ static bool results_comparable(const server_result_t *a, const server_result_t *
 KARIDNS_TOOL_FN void print_multi_server_summary(bool use_ldnsz, bool is_yaml, bool short_mode, bool is_trace, bool show_table) {
     if (is_yaml || g_server_count == 0) return;
 
-    if (g_server_count > 1 && show_table && (!short_mode || g_rows_of_list)) {   /* (+short: only the servers of a list are compared) */
+    /* the responses there are to compare.  The further messages of a transfer are parts of one response: each row has its own message number and
+     * would be its own base, so a transfer from one server has nothing to compare (dig prints no table).  A truncated answer and its TCP retry are two */
+    int responses = 0;
+    for (int i = 0; i < g_server_count; i++)
+        if (g_results[i].msg_index <= 1) responses++;
+
+    if (responses > 1 && show_table && (!short_mode || g_rows_of_list)) {   /* (+short: only the servers of a list are compared) */
 
     int max_server_len = 18;
     for (int i = 0; i < g_server_count; i++) {

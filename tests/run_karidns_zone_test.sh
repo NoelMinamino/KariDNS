@@ -790,6 +790,15 @@ same "big_include: all 6003 records are in the database" "$(nrec big.test)" 6003
 printf '$ORIGIN gone.test.\n$TTL 300\n@ IN SOA ns1 hostmaster 1 7200 3600 1209600 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\n$INCLUDE missing.inc\n' > "$T/big/gone.zone"
 kz import gone.test "$T/big/gone.zone"
 [ "$st" = 1 ] && grep -q "INCLUDE" "$ERR" && ok "a missing \$INCLUDE file is an error that names it" || bad "missing include: exit status $st" "$(cat "$ERR")"
+# an empty zone file has no records, and says so (0.7.x: "parse error"); an empty $INCLUDE file is taken, as BIND takes it
+: > "$T/big/zero.zone"
+kz import zero.test "$T/big/zero.zone"
+[ "$st" = 1 ] && grep -q "No records found" "$ERR" && ok "an empty zone file: no records found" || bad "empty zone file: exit status $st" "$(cat "$ERR")"
+: > "$T/big/nothing.inc"
+printf '$ORIGIN einc.test.\n$TTL 300\n@ IN SOA ns1 hostmaster 1 7200 3600 1209600 300\n@ IN NS ns1\nns1 IN A 192.0.2.1\n$INCLUDE nothing.inc\n' > "$T/big/einc.zone"
+kz import einc.test "$T/big/einc.zone"
+same "an empty \$INCLUDE file: the zone is imported" "$st" 0
+same "...with its three records" "$(nrec einc.test)" 3
 
 # the $INCLUDE zone is the flat zone
 DB=$T/rt_flat.db; newdb "$DB"
