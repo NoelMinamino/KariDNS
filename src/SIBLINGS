@@ -496,6 +496,29 @@ src/lib/dns_wire.c
 tests/test_zone_canon.c
 tests/test_zone_sign.c
 
+[zone-content-id]
+note: what a zone is (docs/krs1-spec.md): everything that decides an answer is in the stream of dns_zone_krs_image.c, so a new attribute of a record (zone_image_ext_t), a new zone level table, a new setting of zone_settings_render(), or another record type of which the engine answers with the first visible one (section 4.8, krs_owner_ordered()) goes into the format, which then is a new version.  The Extended AXFR carries the same attributes in another encoding.  The vectors have a second implementation in Perl.
+docs/krs1-spec.md
+src/zone/dns_zone_krs.c
+src/zone/dns_zone_krs.h
+src/zone/dns_zone_krs_int.h
+src/zone/dns_zone_krs_diff.c
+src/zone/dns_zone_krs_image.c
+src/config/dns_zone_settings.c
+src/config/dns_zone_settings.h
+src/config/dns_config_parser.c
+src/lib/dns_krm.c
+src/lib/dns_krm.h
+src/zone/dns_zone_image.c
+src/zone/dns_zone_image.h
+src/server/query/dns_edns_ecs.c
+src/server/query/dns_query_engine.c
+src/server/xfr/dns_axfr_ixfr.c
+tools/admin/karicheck.c
+tests/test_zone_krs.c
+tests/krs1_vectors_check.pl
+tests/run_karicheck_content_id_test.sh
+
 [zone-signing-rules]
 note: what a signer signs and the denial chain it makes (RFC 4035 section 2.2 - 2.3, RFC 4034 section 4, RFC 5155 sections 7.1 and 12, RFC 6840 section 5.11, RFC 9077) are applied in four places that must agree: the signer and the verifier of karidns-signzone share src/zone/dns_zone_dnssec.c (name classification, bitmaps, the NSEC3 owner set); dns_presigned.c rebuilds the same chain from PowerDNS rows; dns_zone_lint.c checks the chain of a loaded zone (karicheck); the query engine builds the denial proofs from it.  The BIND 9.20 behaviour copied where the RFCs leave room (one TTL per RRset, NSEC3PARAM TTL 0, inception, jitter, serial modes) is in docs/karidns-signzone.md and tests/run_signzone_bind_oracle_test.sh.
 src/zone/dns_zone_dnssec.c

@@ -431,6 +431,10 @@ printf 'options { directory "%s"; database { driver sqlite3; }; };\n' "$T" > "$T
 expectc "options { database { } } without a database file" 1 "$T/nofile.conf" import example.test "$T/ex.zone"
 errhas "...says so" "database-file"
 expectc "-c gives the same database to export" 0 "$T/plain.conf" export example.test
+sed 's/options {/& listen-on { 127.0.0.1; }; listen-on-v6 { none; };/' "$T/plain.conf" > "$T/listen.conf"
+grep -q '{ 127.0.0.1; }' "$T/listen.conf" || bad "no listen-on in listen.conf" "$(cat "$T/listen.conf")"
+expectc "a configuration with listen-on" 0 "$T/listen.conf" export example.test
+grep -q "listen" "$ERR" && bad "...gives a false warning" "$(cat "$ERR")" || ok "...gives no warning about it (the addresses are those of this host)"
 outhas "...the zone text" "ns1 A 192.0.2.1"
 
 mkzone "$T/dd.zone" dd.test. 1

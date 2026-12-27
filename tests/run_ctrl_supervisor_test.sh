@@ -62,8 +62,8 @@ pass "the UDP port and the admin socket are open in the manager and in the two p
 ctrl_peer web1 web1 read && hello && pass "a client is served" || fail "$(cat "$W/call.out")"
 
 echo "== B"
-# (every query of this loop has to be answered, over UDP and TCP)
-( _n=0; while :; do dns_ok || echo "lost udp" >> "$W/ask"; dns_ok +tcp || echo "lost tcp" >> "$W/ask"; _n=$((_n + 1)); echo $_n > "$W/asked"; done ) & ASK=$!
+# (every query of this loop has to be answered, over UDP and TCP.  A line for each turn: a number that is written anew is an empty file for a moment, and the loop is killed at any moment)
+( while :; do dns_ok || echo "lost udp" >> "$W/ask"; dns_ok +tcp || echo "lost tcp" >> "$W/ask"; echo x >> "$W/asked"; done ) & ASK=$!
 for _who in karidns-ctrl karidns-ctrl-tx; do
     S=$(ctrl_pid karidns-ctrl); X=$(ctrl_pid karidns-ctrl-tx)
     kill -9 "$(ctrl_pid $_who)"
@@ -74,7 +74,8 @@ S=$(ctrl_pid karidns-ctrl); kill -STOP "$PID"
 hello && dns_ok && pass "the manager stands still: remote control and DNS go on" || fail "with a stopped manager: $(cat "$W/call.out")"
 kill -CONT "$PID"
 kill "$ASK"; wait "$ASK" 2>/dev/null; ASK=""
-[ ! -s "$W/ask" ] && [ "$(cat "$W/asked")" -gt 20 ] && pass "$(cat "$W/asked") x 2 queries meanwhile, all answered" || fail "$(sort "$W/ask" | uniq -c) of $(cat "$W/asked")"
+_n=$(grep -c x "$W/asked")
+[ ! -s "$W/ask" ] && [ "$_n" -gt 20 ] && pass "$_n x 2 queries meanwhile, all answered" || fail "$(sort "$W/ask" | uniq -c) of $_n"
 X=$(ctrl_pid karidns-ctrl-tx); kill -9 "$PID"; wait "$PID" 2>/dev/null
 _i=0; while { kari_alive "$S" || kari_alive "$X"; } && [ $_i -lt 60 ]; do sleep 0.1; _i=$((_i + 1)); done
 kari_alive "$S" || kari_alive "$X" && fail "the manager is killed, and they stay" || pass "the manager is killed: both end within $((_i / 10 + 1)) s"

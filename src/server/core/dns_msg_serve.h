@@ -70,7 +70,7 @@ typedef enum {                       /*                                         
   MSG_TAKEN,                         /* an asynchronous thread is to answer it: *task is filled in, the caller adds its connection and queues it.  task->update_at: an UPDATE, which waits for its turn;
                                       * res_buf has the answer that says that it was not done, *answer_len octets */
   MSG_XFER,                          /* a transfer thread runs and has the connection                               it has the channel of env->xfr_channel() */
-  MSG_CLOSE                          /* the connection is closed: malformed, or no memory */
+  MSG_CLOSE                          /* the connection is closed: malformed, no memory, or a client in blackhole */
 } msg_out_t;
 
 /* What a message needs besides itself and its client: the thread's state, and the flags of this turn's configuration */
@@ -82,6 +82,7 @@ typedef struct {
   compress_ctx_t *cc;
   bool qlog_enabled;
   uint32_t eff_max_qps;
+  bool blackhole_on;                 /* the configuration in force has options { blackhole } */
   bool update_room;                  /* DNS over TLS: an UPDATE that has passed the checks can wait for its turn */
   _Atomic uint64_t *updates_refused; /* DNS over TLS: counts those that could not */
   uint16_t tls_version;              /* DNS over TLS: of the connection, 0x0303 or 0x0304 */
@@ -126,6 +127,15 @@ static inline bool msg_task(async_io_task_t *task, const msg_peer_t *peer, const
   task->dnssec_ok = edns->dnssec_ok;
   task->rf = task->rw = -1;                  /* (no queue to a router) */
   return true;
+}
+
+/* options { blackhole } for a connection that was there before the list was, or before the client was in it: BIND 9.20 looks at each request as well (lib/ns/client.c ns__client_request()), and closes the
+ * connection.  In a read section */
+static inline bool msg_blackholed(const msg_peer_t *peer) {
+  const server_config_t *const c = acquire_config_snapshot();
+  aml_subject_t s;
+  aml_subject_from_sockaddr(&s, &peer->client_addr, NULL);
+  return c && c->blackhole && aml_allows(c->blackhole, &s);
 }
 
 /* resumed: the message waited for its zone and comes back.  *answer_len: MSG_ANSWER and MSG_ANSWER_CLOSE only (> 0); *task: MSG_TAKEN only.  Always inlined: one call for each transport, once
@@ -192,6 +202,10 @@ static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t
   bool has_edns = edns.present;
   bool dnssec_ok = edns.dnssec_ok;
   rcu_reader_enter(ctx);
+  if (__builtin_expect(env->blackhole_on, 0) && !resumed && msg_blackholed(peer)) {      /* (as over UDP: nothing is said, logged or counted) */
+    rcu_reader_exit(ctx);
+    return MSG_CLOSE;
+  }
   if (!resumed) {                     /* (a request that comes back after it was parked was counted and logged the first time) */
     atomic_fetch_add_explicit(&ctx->query_count, 1, memory_order_relaxed);
     if (qlog_enabled && !qlog_suspended(ctx, eff_max_qps)) {
@@ -253,17 +267,19 @@ static inline __attribute__((always_inline)) msg_out_t msg_serve(const msg_env_t
       /* a zone of the database that is in the directory without its data (memory-limit): the allow-transfer / TSIG checks below are made with the
        * settings the element kept, before anything is read for the transfer (the same order as allow-query for a parked query: a client that is
        * refused costs no fetch).  If the data comes into memory meanwhile, the transfer thread finds it there (db_ingest_xfr_await()). */
-      zone_ext_shared_t *nsh = zref_settings(&xfr_zr);
+      bool seen;
+      zone_ext_shared_t *nsh = zref_settings(&xfr_zr, &seen);
       memset(&xfr_nr_zc, 0, sizeof(xfr_nr_zc));
       xfr_nr_zc.domain = (char *)zref_name(&xfr_zr);
       xfr_nr_zc.ext = nsh ? &nsh->ext : NULL;
+      xfr_nr_zc.db = seen ? ZONE_DB_YES : ZONE_DB_UNSEEN;
       zcfg = &xfr_nr_zc;
       xfr_el = xfr_zr.el;
       xfr_nr = true;
-      /* A zone whose settings are not known here (a record that is known and has no body yet, a settings id the store has no text for, an element without settings) has been judged by the view's and
-       * options' allow-transfer alone, and the zone's own (a profile that denies, acl-ceiling) is not in that check.  Whatever the zone is allowed by the view is checked again against the zone's own settings
+      /* A zone whose settings are not known here (a record that is known and has no body yet, a settings id the store has no text for, an element that has been named only) has been judged by
+       * acl-ceiling alone (ZONE_DB_UNSEEN), which nothing that a zone of the database allows can pass.  Whoever is within it is checked again against the zone's own settings
        * when its entry is there, before a byte of it is sent (axfr_worker_thread()). */
-      xfr_recheck = nsh == NULL;
+      xfr_recheck = !seen;
     }
   }
   bool is_synthetic_zone = (zcfg && zcfg->type &&

@@ -45,6 +45,7 @@
 #include "dns_db_stream.h"
 #include "dns_alias.h"
 #include "dns_catalog_zone.h"
+#include "dns_dynamic_update.h"
 #include "dns_utils.h"
 #include "db/xfr_mocks.h"
 
@@ -3326,6 +3327,90 @@ static void test_walk_empty(void) {
     room_teardown();
 }
 
+/* ---- the number of a version (zone_version_t.generation) is in the key of the response cache, which is not emptied when a zone changes: whatever makes a version, no two have one number ---- */
+static uint64_t vn_last;
+static void vn_next(const char *how, zone_db_entry_t *e, uint32_t serial) {
+    const zone_version_t *v = atomic_load(&e->rcu.active);
+    const uint64_t g = atomic_load(&v->generation);
+    if (g <= vn_last || v->image == NULL || e->serial != serial) printf("  %s: number %llu after %llu, serial %u (want %u)\n", how, (unsigned long long)g, (unsigned long long)vn_last, (unsigned)e->serial, serial);
+    CHECK(g > vn_last && v->image != NULL && e->serial == serial);
+    vn_last = g;
+}
+static void vn_file(const char *path, uint32_t serial) {
+    FILE *f = fopen(path, "w");
+    CHECK(f != NULL);
+    if (!f) return;
+    fprintf(f, "$TTL 300\n@ IN SOA ns.vf.test. h.vf.test. %u 7200 3600 1209600 300\n@ IN NS ns.vf.test.\nns IN A 192.0.2.1\n", serial);
+    CHECK(fclose(f) == 0);
+}
+static void test_version_numbers(void) {
+    printf("[TEST] the number of a version: greater than every one before, by whatever way the version came...\n");
+    char path[600];
+    snprintf(path, sizeof(path), "%s/vf.zone", g_dir);
+    vn_last = 0;
+    dbreg_reset();
+    vn_file(path, 1);
+    server_config_t *cfg = load_conf("view \"default\" { match-clients { any; }; zone \"vf.test\" { type master; file \"%s\"; }; };\n", path);
+    rebuild(cfg);
+    /* a zone file: the first load, a reload, a reload of the same content, a reload of the configuration */
+    zone_db_snapshot_t *s = acquire_retained_zone_snapshot();
+    zone_db_entry_t *vf = snapshot_get_zone_in_view(s, "default", "vf.test.");
+    CHECK(vf != NULL);
+    if (!vf) return;
+    zone_config_t *zc = find_zone_config_in_view(cfg, "default", "vf.test.");
+    vn_next("a zone file", vf, 1);
+    vn_file(path, 2);
+    CHECK(reload_master_zone(vf, zc) == RELOAD_OK);
+    vn_next("a reload", vf, 2);
+    CHECK(reload_master_zone(vf, zc) == RELOAD_OK);
+    vn_next("a reload of the same content", vf, 2);
+    release_zone_snapshot(s);
+    rebuild_zone_db_from_config(cfg, false);
+    vn_next("a reload of the configuration", vf, 2);
+    /* a zone of the database: the first version, read again, read again with the same serial */
+    zone_db_entry_t *vd = add_zone("default", "vd.test.", 1, 3, 9801);
+    CHECK(vd != NULL && snapshot_apply_db_delta() == 1);
+    if (!vd) return;
+    vn_next("a database zone", vd, 1);
+    CHECK(add_zone("default", "vd.test.", 2, 3, 9801) == vd);
+    vn_next("a database zone read again", vd, 2);
+    CHECK(add_zone("default", "vd.test.", 2, 3, 9801) == vd);
+    vn_next("a database zone read again, the same serial", vd, 2);
+    /* what a transfer does with the zone it has received */
+    for (int i = 0; i < 2; i++) {
+        zone_arena_t b;
+        zone_arena_init(&b);
+        pthread_mutex_lock(&vd->writer_lock);
+        CHECK(thaw_zone_arena(atomic_load(&vd->rcu.active), &b) == 0 && zone_install_builder(vd, &b, "XFR", false) == 0);
+        pthread_mutex_unlock(&vd->writer_lock);
+        zone_arena_destroy(&b);
+        vn_next("a transfer", vd, 2);
+    }
+    /* a dynamic UPDATE: u.vf.test A 192.0.2.N */
+    for (uint8_t i = 1; i <= 2; i++) {
+        uint8_t q[64] = { 0, 1, 0x28, 0, 0, 1, 0, 0, 0, 1, 0, 0, 2, 'v', 'f', 4, 't', 'e', 's', 't', 0, 0, 6, 0, 1, 1, 'u', 0xC0, 12, 0, 1, 0, 1, 0, 0, 1, 44, 0, 4, 192, 0, 2, i };
+        rcu_aux_read_lock();
+        CHECK(handle_dynamic_update(q, 43, vf, "127.0.0.1", "<none>") == 0);
+        rcu_aux_read_unlock();
+        vn_next("an UPDATE", vf, 2u + i);
+    }
+    /* a rollback, to a version that had its number before */
+    uint32_t ns = 0, from = 0;
+    CHECK(zone_rollback(vd, false, &ns, &from) == ZRB_OK);
+    vn_next("a rollback", vd, 3);
+    /* the glue of a zone is looked up again: the same version gets a new number */
+    zone_db_entry_t *cu = put_ns_zone("vc.test.", "ns.vh.test.", false, 9802);
+    zone_glue_refresh_dependents(false);
+    vn_next("a zone with a target outside", cu, 1);
+    const zone_version_t *cv = atomic_load(&cu->rcu.active);
+    zone_db_entry_t *vh = put_ns_zone("vh.test.", "ns.vh.test.", true, 9803);
+    vn_next("the zone of the target", vh, 1);
+    zone_glue_refresh_dependents(false);
+    CHECK(atomic_load(&cu->rcu.active) == cv);
+    vn_next("the glue of a sibling", cu, 1);
+    unlink(path);
+}
+
 /* ---- karictl rollback for DB zones: prev from a database install, the memory limit drops it first, a rollback pins the zone ---- */
 static void test_prev_db(void) {
     printf("[TEST] rollback of DB zones: prev from an install, the cache manager drops it before it evicts a zone, a rollback pins the zone...\n");
@@ -3353,7 +3438,10 @@ static void test_prev_db(void) {
 
     /* a rollback of a DB zone: serial + 1, pinned like an UPDATE, prev consumed; the next install from the database replaces it */
     uint32_t ns = 0, from = 0;
+    const uint64_t g1 = atomic_load(&zone_xr(z[0])->prev->generation), g2 = atomic_load(&atomic_load(&z[0]->rcu.active)->generation);
     CHECK(zone_rollback(z[0], false, &ns, &from) == ZRB_OK && from == 2 && ns == 3);
+    const uint64_t g3 = atomic_load(&atomic_load(&z[0]->rcu.active)->generation);
+    CHECK(g1 < g2 && g2 < g3);        /* the version that was rolled back to has a number of its own, not that of its first time: the response cache still has the answers of both */
     CHECK(zone_xr(z[0])->prev == NULL && atomic_load(&z[0]->rolled_back) && atomic_load(&z[0]->updated));
     CHECK(zone_rollback(z[0], false, &ns, &from) == ZRB_NO_PREV);
     CHECK(add_zone("default", names[0], 4, 102, 9300) == z[0]);
@@ -4119,6 +4207,7 @@ int main(void) {
     test_reuse_fast_path();
     test_glue_dirty_on_delete();
     test_glue_arrivals();
+    test_version_numbers();
     test_glue_arrivals_in_view();
     test_dir_elements();
     test_dir_fetch_state();

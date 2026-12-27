@@ -161,6 +161,7 @@ conf() {
         cat <<EOF
 options {
     user "nobody"; pid-file "none"; listen-on { 127.0.0.1; }; port $PORT;
+    allow-transfer { 127.0.0.0/8; }; allow-update { 127.0.0.0/8; };      // (for file.test; no default for a zone of the database)
     database { driver sqlite3; database-file "$T/db/z.db"; loader-user "nobody"; loader-path "$T/karidns-dbloader"; db-reload-timeout 4; $CEIL };
 };
 control-channel { socket "$T/ctl.sock"; secret "$S_CTL"; };
@@ -228,6 +229,8 @@ xfr_no "meta.test: from 127.0.0.2 signed with another key" meta.test 127.0.0.2 "
 xfr_no "meta.test: a bad signature" meta.test 127.0.0.1 "xfr:$S_OTH"
 xfr_no "noacl.test (no metadata): refused for everybody" noacl.test 127.0.0.1
 xfr_no "noacl.test: signed with xfr" noacl.test 127.0.0.1 "xfr:$S_XFR"
+xfr_ok "file.test takes allow-transfer of options" file.test 127.0.0.1
+perl tests/tsig_query.pl --server 127.0.0.1 --port "$PORT" --name noacl.test --type IXFR --ixfr-serial 1 2>&1 | grep -q "^rcode=5 " && pass "noacl.test: an IXFR over UDP is REFUSED too" || fail "noacl.test: an IXFR over UDP is not REFUSED"
 
 echo "== UPDATE: ALLOW-DNSUPDATE-FROM and TSIG-ALLOW-DNSUPDATE (update-acl-match all)"
 upd_is "meta.test: address only is refused" REFUSED meta.test 127.0.0.1

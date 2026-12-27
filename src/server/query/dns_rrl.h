@@ -22,7 +22,7 @@ typedef enum {
 typedef struct {
   rrl_response_class_t cls;
   /* 指す先は呼び出し側のもの。rrl_check_key() / rrl_key_exhausted() が返るまで有効ならよい (キーは保持しない) */
-  const char *name;  /* NOERROR / NODATA: QNAME、NXDOMAIN: ゾーン名、referral: 委任点、エラー: NULL */
+  const char *name;  /* NOERROR / NODATA: QNAME (答えが DNAME で始まる NOERROR は DNAME の所有者)、NXDOMAIN: ゾーン名、referral: 委任点、エラー: NULL */
   bool wildcard;     /* name はゾーン名で、"*.<ゾーン>" のバケットに数える */
   uint16_t qtype;    /* NOERROR だけがキーに含める */
   uint16_t qclass;   /* NOERROR / NODATA / referral がキーに含める */
@@ -38,7 +38,7 @@ void rrl_init(void);
 void rrl_shutdown(void);
 rrl_response_class_t get_rrl_class(const uint8_t *res_buf, size_t res_len);
 /* 応答からキーを作る。zone は応答を作ったゾーンの名前 (無ければ NULL)、wildcard は答えが
- * ワイルドカードから作られたか。namebuf (DNS_NAME_TEXT_SIZE) は委任点の名前の置き場。 */
+ * ワイルドカードから作られたか (答えの最初の RR)。namebuf (DNS_NAME_TEXT_SIZE) は委任点、DNAME の所有者の名前の置き場。 */
 void rrl_make_key(rrl_key_t *key, const uint8_t *res, size_t res_len, const char *qname,
                   uint16_t qtype, uint16_t qclass, const char *zone, bool wildcard,
                   char *namebuf, size_t namebuf_cap);

@@ -17,13 +17,13 @@ tsig_key_t *find_tsig_key_in_view(const server_config_t *cfg, const char *view_n
 /* ---- BIND address match lists (BIND 9.20 ARM, "Address Match Lists" and "acl Block Definition and Usage") ----
  * An aml_t is a list of elements.  Elements are tried in order and the first one that matches decides: a non-negated match allows,
  * a negated match denies, and a list in which nothing matches denies ("If there is no match, access is denied").  An element is
- * an address or prefix, any, none, localhost, localnets, `key <name>` (the request is signed with a TSIG key of that name,
+ * an address or prefix, any, none (`!any`, as in BIND: lib/isccfg/aclconf.c; the parser reads it so), localhost, localnets, `key <name>` (the request is signed with a TSIG key of that name,
  * RFC 8945), the name of an acl { } block, or a nested { } list; each can be negated with "!".  A nested list matches only when
  * its own first match is a non-negated one (a negative match inside it counts as "no match", so `!{ !a; any; }; any;` is the usual way
  * to say "only a": the first element denies everyone but a, and a falls through to `any`; the first element alone denies everyone, as
  * "no match" is a denial.  BIND's lib/dns/acl.c does the same).  Lists are immutable once the configuration is published and are
  * shared by reference counting (the settings of a zone, a view and options all point to the lists they were written with). */
-enum { AML_E_ANY = 0, AML_E_NONE, AML_E_NET, AML_E_KEY, AML_E_LIST, AML_E_LOCALHOST, AML_E_LOCALNETS, AML_E_NAME };
+enum { AML_E_ANY = 0, AML_E_NET, AML_E_KEY, AML_E_LIST, AML_E_LOCALHOST, AML_E_LOCALNETS, AML_E_NAME };
 typedef struct {
     uint8_t kind;
     bool neg;
@@ -42,12 +42,13 @@ struct aml {
     int cap;
     aml_elem_t *elems;
     uint8_t depth;     /* 1 + the deepest nested list (set when the names are resolved) */
-    bool has_addr;     /* some non-key element can match (an address, any, none, localhost ... or a nested list that has one) */
-    bool has_key;      /* some key element, also inside nested lists */
+    bool has_addr;     /* some non-key element can match (an address, any, localhost ... or a nested list that has one) */
+    bool has_key;      /* some key element, also inside nested lists, wherever it stands: such a list is matched by itself, not by a flat one */
+    bool has_live_key; /* ... one that is not behind a `none` or `!any` of its list: what transfer-acl-match all and update-acl-match all ask for */
     bool has_neg_key;  /* a negated key element somewhere (the flat lists of transfer-acl-match cannot say that) */
-    bool has_any;      /* an `any` element, also inside nested lists */
+    bool has_any;      /* an `any` element that is not negated, also inside nested lists */
     bool has_neg_any;  /* an `any` inside a negated nested list somewhere: the flat lists cannot say that (aml_flatten() sets *inexact) */
-    bool has_neg_elem; /* some negated element, also inside nested lists */
+    bool has_neg_elem; /* some negated element other than `!any`, also inside nested lists (`!any` ends a list: aml_flatten()) */
     bool flat_inexact; /* the flat list of its elements (aml_flatten()) is not the list: a negated key, or a negative match inside a negated list (no match, lib/dns/acl.c); a view is then matched by the list itself */
     bool flat_narrower; /* a negated element of a nested list is followed by another element (config#1): the flat list denies where the list does not, never the other way, so it stays good for allow-transfer and the like; a view is still matched by the list itself */
 };
@@ -76,9 +77,13 @@ bool aml_allows(const aml_t *l, const aml_subject_t *s);   /* aml_match() > 0 */
 bool aml_allows_addr(const aml_t *l, const aml_subject_t *s);
 /* aml_allows() for the client address as text (NULL or not an address: no address) and the TSIG key it was verified with (NULL: not signed) */
 bool aml_allows_ip(const aml_t *l, const char *ip, const char *key);
-/* does the list name this TSIG key in a non-negated key element? */
-bool aml_key_listed(const aml_t *l, const char *key_name);
-/* does it name any TSIG key in a non-negated element? */
+/* Is this a key of the list: does the list name it, with nothing in front of it that refuses it or everybody? */
+bool aml_key_named(const aml_t *l, const char *key);
+/* ... or one that the list asks s->addr for: it lets the address in with s->key and not without.  { !{ !key k; any; }; 192.0.2.0/24; }, address and key, names k in a negated element only */
+bool aml_key_asked(const aml_t *l, const aml_subject_t *s);
+/* is there an address that the list lets in for which that is so?  (Not for a query, as aml_admits_unsigned()) */
+bool aml_takes_key(const aml_t *l, const char *key_name);
+/* ... for any TSIG key of the list? */
 bool aml_lists_key(const aml_t *l);
 /* does it let some address in without a key?  (Not for a query: it tries the ends of every network of the list) */
 bool aml_admits_unsigned(const aml_t *l);
@@ -104,6 +109,15 @@ enum { AML_ACL_QUERY = 0, AML_ACL_QUERY_ON, AML_ACL_TRANSFER, AML_ACL_UPDATE, AM
 const aml_t *config_acl_for(const server_config_t *cfg, const zone_config_t *zone, const char *view_name, int which);
 /* config_acl_for(AML_ACL_TRANSFER), and the port and transport that this list is for */
 const aml_t *config_transfer_acl_for(const server_config_t *cfg, const zone_config_t *zone, const char *view_name, xfr_only_t *only);
+/* The list the in-view zone itself writes for the view (in-view-settings view), else NULL: it decides before every other one.
+ * only: with AML_ACL_TRANSFER the port and transport it is for (untouched when there is none; NULL: not asked for) */
+const aml_t *config_acl_in_view_own(const server_config_t *cfg, const zone_config_t *zone, const char *view_name, int which, xfr_only_t *only);
+/* The zone's tsig-key where it has a part in the decision about a transfer through the view, else NULL.  A file zone's always had one, beside the zone's list, the view's or that of options.  It is only the key of the primary
+ * for a database zone (PowerDNS: AXFR-MASTER-TSIG) and beside a list that came from the primary.  Beside the in-view zone's own list (config_acl_in_view_own()) the key of a file zone is no way in, but with addresses in that
+ * list a request still has to be signed with it or with a key of the list, as in 0.7; the zone's `transfer-acl-match any` takes that away */
+char *config_transfer_zone_key(const server_config_t *cfg, const zone_config_t *zone, const char *view_name);
+/* transfer-acl-match as it holds for the list that decides in the view (ACL_MATCH_*).  An `any` that came from the primary, or from the settings of a zone of the database, goes with its list, not with one of the in-view zone */
+int config_transfer_match(const server_config_t *cfg, const zone_config_t *zone, const char *view_name);
 /* Is the query allowed by allow-query and allow-query-on?  key: the TSIG key the request was signed with, local: the address the
  * query came to (sockaddr, or NULL when unknown: allow-query-on then only matches "any").  Always true when none is written. */
 bool query_acl_permits(const server_config_t *cfg, const zone_config_t *zone, const char *view_name, const char *client_ip,

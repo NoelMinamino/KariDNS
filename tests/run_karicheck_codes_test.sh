@@ -251,6 +251,11 @@ dbconf '' "$DBD/noanswer" root; fx conf.database.identity-root conf "$T/f.conf"
 printf '$ORIGIN nottl.test.\nns1 IN A 192.0.2.1\n@ 300 IN SOA ns1 h 1 7200 3600 1209600 300\n@ 300 IN NS ns1\n' > "$T/nottl.zone"
 fx zone.ttl.missing zone nottl.test "$T/nottl.zone"
 zfix zone.limits lim.test 'max-records 2;' ''
+# settings above 32 KiB: the zone has no content id
+printf 'options { };\nzone "lim.test" { type master; file "%s/lim.test.zone"; allow-transfer { %s }; };\n' "$T" "$(awk 'BEGIN { for (i = 0; i < 3000; i++) printf "10.0.%d.%d; ", int(i / 250), i % 250 }')" > "$T/cid.conf"
+fx zone.content-id zone --content-id lim.test "$T/cid.conf"
+printf 'key "k" { algorithm hmac-sha256; secret "c2VjcmV0c2VjcmV0"; };\nzone "lim.test" { type master; file "%s/lim.test.zone"; allow-transfer { !key "k"; any; }; };\n' "$T" > "$T/cidacl.conf"
+fx zone.content-id-acl zone --content-id lim.test "$T/cidacl.conf"
 zfix zone.pdns-types pd.test '' 'www ALIAS target.test.
 www A 192.0.2.5'
 zfix zone.svcb.alias-params sva.test '' 'x SVCB 0 h.example. alpn=h2'

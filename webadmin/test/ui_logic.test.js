@@ -113,8 +113,9 @@ test('clip, formatTime, timeNode, duration', () => {
   assert.equal(clip(null, 3), '');
   assert.equal(clip('\u{1F600}\u{1F600}\u{1F600}', 2), '\u{1F600}\u{1F600}…');
   const iso = '2026-11-08T12:34:56.000Z';
-  assert.match(formatTime(iso, 'en'), /2026/);
-  assert.match(formatTime(iso, 'ja'), /2026/);
+  // (whatever the time zone of this host: the name of the month and of the zone, in the language)
+  assert.match(formatTime(iso, 'en'), /^Nov [789], 2026, \d{1,2}:\d\d:56\s[AP]M \S+$/);
+  assert.match(formatTime(iso, 'ja'), /^2026年11月[789]日 \d{1,2}:\d\d:56 \S+$/);
   assert.equal(formatTime('not a time', 'en'), 'not a time');
   assert.equal(formatTime(5, 'en'), '5');
   assert.equal(formatTime(iso, 'xx-invalid-locale-tag-'), new Date(iso).toISOString(), 'a locale the browser refuses');

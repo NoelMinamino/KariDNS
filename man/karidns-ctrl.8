@@ -1,4 +1,4 @@
-.TH KARIDNS\-CTRL 8 "2026-12-26" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-CTRL 8 "2026-12-27" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-ctrl.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-ctrl \- the remote control channel of KariDNS
@@ -68,6 +68,16 @@ has mode 0700. Peers are managed with \fBkarictl remote\fR.
 \fBThe clocks of both hosts have to be right\fR (within 120 s): run \fBntpd\fR
 on both, and let it set the clock before \fBkaridns\fR starts. A server whose
 clock is wrong is silent to every peer.
+.PP
+\fBThe way between the hosts\fR has to carry datagrams of 1,200 octets: an MTU
+of 1,228, or 1,248 with IPv6, which every IPv6 link has. They are never
+fragmented. Through a tunnel with a smaller MTU there is no answer. NAT on the
+client's side is no problem: a session belongs to one address and port, and the
+next \fBcall\fR makes a new one. If the NAT gives the client another port in the
+middle of a \fBcall\fR, the answers that are missing are \fBlost\fR. With
+\fBallow\-from\fR it is the address of the NAT that has to be allowed. Lost
+datagrams make a \fBcall\fR slower: with 5 % loss it takes 1 to 3 s now and
+then, with 20 % some fail after 35 s.
 .PP
 \fBBackup and virtual machines.\fR
 .IP \(bu 2

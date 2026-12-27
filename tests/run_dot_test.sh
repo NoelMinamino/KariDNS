@@ -611,6 +611,15 @@ if [ -n "$PROG" ]; then
 else
     skip "no perl: a program zone over TLS is not checked"
 fi
+# blackhole that comes when a connection is open: closed at its next query (the answers of ex.test in the view "local" have 192.0.2.80)
+{ q 1; wait_for 60 test -e "$W/bh.go"; q 2; sleep 2; } | openssl s_client -connect "127.0.0.1:$T" -quiet > "$W/bh.out" 2>/dev/null &
+BHP=$!
+n80() { od -An -tx1 -v "$W/bh.out" | tr -d ' \n' | grep -o c0000250 | wc -l | tr -d ' '; }
+one() { [ "$(n80)" = 1 ]; }
+wait_for 10 one || fail "blackhole: the connection got no answer before it"
+sed "s/listen-on { 127.0.0.1; };/blackhole { 127.0.0.1; }; &/" "$W/s.conf" > "$W/bh.conf"; cp "$W/bh.conf" "$W/s.conf"
+ctl reload > /dev/null 2>&1; : > "$W/bh.go"; wait $BHP
+one && pass "blackhole that comes when a connection is open: no answer to its next query" || fail "blackhole on an open connection: $(n80) answers"
 stop
 kari_kill_tree $UPID; UPID=""
 

@@ -117,7 +117,7 @@ KA="./karictl -c $T/a.ctl.conf"
 conf() {   # conf DATABASE-FILE "extra database statements" ["extra options statements"]
     cat > "$T/a.conf" <<EOF
 options {
-    user "nobody"; pid-file "none"; listen-on { 127.0.0.1; }; port $PA; notify no; allow-transfer { 127.0.0.1; }; send-extended-errors yes; ${3:-}
+    user "nobody"; pid-file "none"; listen-on { 127.0.0.1; }; port $PA; notify no; send-extended-errors yes; ${3:-}
     database { driver sqlite3; database-file "$1"; loader-user "nobody"; loader-path "$T/karidns-dbloader"; acl-ceiling { 127.0.0.1; };
                park-timeout 5000; $2 };
 };
@@ -744,6 +744,7 @@ case " $PHASES " in *" 2 "*)
 echo "== a database that cannot be read"
 mkdir "$T/db2"
 sh tests/db/gen_sqlite3_zones.sh "$T/db2/s.db" 5 11 > "$T/gen2.log" 2>&1 || { echo "gen failed"; cat "$T/gen2.log"; exit 1; }
+sqlite3 "$T/db2/s.db" "INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'ALLOW-AXFR-FROM', '127.0.0.1' FROM domains WHERE name = 'z4.test'"
 chown -R nobody "$T/db2"; chmod 700 "$T/db2"; chmod 600 "$T/db2/s.db"*
 conf "$T/db2/s.db" "store none; transfer-fetch-timeout 2000;"
 start_srv

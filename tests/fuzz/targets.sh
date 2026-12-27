@@ -7,7 +7,7 @@
 #
 # The binary is tests/fuzz/<name>; "make fuzz_karidns" builds the first list, "make fuzz_dag_all" the second.
 
-FUZZ_KARIDNS_TARGETS="fuzz_dns_wire fuzz_dns_server_core fuzz_zone_parser fuzz_zone_image fuzz_zone_image_validate
+FUZZ_KARIDNS_TARGETS="fuzz_dns_wire fuzz_dns_server_core fuzz_zone_parser fuzz_zone_image fuzz_zone_image_validate fuzz_zone_krs fuzz_zone_krd fuzz_krm fuzz_zone_settings
 fuzz_conf_parser fuzz_tsig_sign fuzz_tsig_verify fuzz_query_engine fuzz_xfr_packet fuzz_dynamic_update
 fuzz_db_stream fuzz_db_image_frames fuzz_pdns_content fuzz_pdns_metadata fuzz_db_checkline fuzz_json_escape
 fuzz_zone_text fuzz_zone_changes fuzz_db_logline fuzz_plugin_msg fuzz_nsec3_rebuild fuzz_pdns_catalog fuzz_alias_response

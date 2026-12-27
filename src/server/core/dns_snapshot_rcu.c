@@ -203,12 +203,13 @@ static void zdir_entry_unref(zone_db_entry_t *en) {
 }
 
 /* A directory-owned element: what it holds of its entry is released with it (unless the entry is borrowed). */
+zone_ext_shared_t g_zdir_no_settings;
 static void zdir_elem_release(zdir_elem_t *e) {
   zone_db_entry_t *en = atomic_load_explicit(&e->entry, memory_order_relaxed);
   if (en && !(e->kind & ZDIR_K_BORROWED)) zdir_entry_unref(en);
   free(e->digest);
   free(atomic_load_explicit(&e->apex, memory_order_relaxed));
-  zone_ext_shared_unref(atomic_load_explicit(&e->sh, memory_order_relaxed));
+  zone_ext_shared_unref(zdir_settings(e, NULL));
   free(e);
 }
 
@@ -715,9 +716,20 @@ zone_db_entry_t *snapshot_get_zone_in_view(zone_db_snapshot_t *snap, const char 
   return find_zone_exact_in_view(snapshot_find_view(snap, view_name), domain);
 }
 
+/* the member of a catalog zone with this name that the view itself holds (not one that it shares by in-view), or NULL */
+static zone_db_entry_t *view_own_member(const view_snapshot_t *view, const char *domain) {
+  const zdir_tab_t *t = zdir_tab_of(view);
+  if (!t) return NULL;
+  const size_t klen = zone_key_len(domain);
+  const zdir_elem_t *el = zdir_tab_find(t, calc_fnv1a_strn(domain, klen), domain, klen);
+  zone_db_entry_t *e = el && view_owns_elem(el) ? zdir_entry(el) : NULL;
+  return e && e->is_catalog_member ? e : NULL;
+}
+
 // domainに一致するゾーンを、view_nameが指定されていればそのview内だけを、
 // NULLなら全view横断で検索する。戻り値は一致したview数(0/1/2以上)。
 // 1件のみ一致した場合にresultへ結果を格納する。
+// A member of a catalog zone has no zone { }: it counts as a zone of its view, with result->zcfg NULL.
 int lookup_zone_across_views(zone_db_snapshot_t *snap, server_config_t *cfg,
                              const char *domain, const char *view_name,
                              zone_lookup_result_t *result) {
@@ -736,9 +748,8 @@ int lookup_zone_across_views(zone_db_snapshot_t *snap, server_config_t *cfg,
         ename = stub->ext->iv->view;
       }
     }
-    if (!zcfg) continue;
-
-    zone_db_entry_t *entry = ename ? snapshot_get_zone_in_view(snap, ename, domain) : NULL;
+    zone_db_entry_t *entry = !ename ? NULL : zcfg ? snapshot_get_zone_in_view(snap, ename, domain) : view_own_member(snapshot_find_view(snap, ename), domain);
+    if (!zcfg && !entry) continue;
     matches++;
     if (matches == 1) {
       result->entry = entry;
@@ -791,10 +802,12 @@ zdir_elem_t *zdir_find_suffix(const view_snapshot_t *view, const char *qname) {
 
 _Atomic(const dbdir_ops_t *) g_dbdir = ATOMIC_VAR_INIT(NULL);
 
-zone_ext_shared_t *zref_settings(const zref_t *z) {
-  if (z->el) return atomic_load_explicit((_Atomic(zone_ext_shared_t *) *)&z->el->sh, memory_order_acquire);
+zone_ext_shared_t *zref_settings(const zref_t *z, bool *known) {
+  if (z->el) return zdir_settings(z->el, known);
   const dbdir_ops_t *ops = dbdir();
-  return ops && z->settings ? ops->settings(z->settings) : NULL;
+  zone_ext_shared_t *const sh = ops && z->settings ? ops->settings(z->settings) : NULL;
+  if (known) *known = sh != NULL || (z->settings == 0 && z->zstate == ZREF_ST_ABSENT);      /* (a stored body came with its settings, or with none; a record without a body has only been named) */
+  return sh;
 }
 
 /* A walk of the attach table (a read section is open).  A table that grows while it is walked is another table: the position means nothing in it, and elements are skipped (or seen twice).  The walk that
@@ -4339,7 +4352,7 @@ static void store_elem_free_cb(void *p) {
     zdir_elem_t *z = p;
     free(z->digest);
     free(atomic_load_explicit(&z->apex, memory_order_relaxed));
-    zone_ext_shared_unref(atomic_load_explicit(&z->sh, memory_order_relaxed));
+    zone_ext_shared_unref(zdir_settings(z, NULL));
     free(z);
 }
 static void noop_free_cb(void *p) { (void)p; }
@@ -5645,7 +5658,8 @@ int dbreg_commit_cold(const char *view, const char *name, int64_t source_id, uin
     bool in_index = !fresh && zdir_lookup(dbreg_active_dir_locked(view), z->name) == z;
     bool queue_add = !sh && !in_index && !(z->flags & ZDIR_F_QUEUED);
     zdir_gent_t *gent = NULL;
-    zone_ext_shared_t *osh = atomic_load_explicit(&z->sh, memory_order_relaxed);
+    bool seen;
+    zone_ext_shared_t *osh = zdir_settings(z, &seen);
     uint8_t *new_digest = NULL;
     /* the old settings are given back through the garbage (a reader may hold them); a zone that had none leaves nothing to give back, and no entry is made: an entry
      * that frees nothing would count against the bound of the garbage (a start of a million zones would publish a thousand times) */
@@ -5660,9 +5674,9 @@ int dbreg_commit_cold(const char *view, const char *name, int64_t source_id, uin
     }
     const bool had_version = !fresh && z->digest != NULL && z->last_result == DBREG_APPLIED;        /* (a version the directory knew: a new serial is a change, not a first sight) */
     if (new_digest) z->digest = new_digest;
-    if (osh != shared) {                       /* the settings of the zone (its allow-query and `cache` setting are read from them while it is out of memory) */
+    if (osh != shared || !seen) {              /* the settings of the zone (its allow-query and `cache` setting are read from them while it is out of memory) */
         if (shared) zone_ext_shared_ref(shared);
-        atomic_store_explicit(&z->sh, shared, memory_order_release);
+        atomic_store_explicit(&z->sh, zdir_settings_word(shared), memory_order_release);
         if (gent) {
             gent->entry = NULL;
             gent->sh_old = osh;
@@ -6247,7 +6261,7 @@ zone_ext_shared_t *dbreg_settings_ref(const char *view, const char *zone) {
     pthread_mutex_lock(&g_zone_db_rebuild_lock);
     dbreg_view_t *rv = dbreg_view_get(view, false);
     dbreg_zone_t *z = rv ? dbreg_find(rv, zone, zdir_name_hash(zone)) : NULL;
-    if (z) sh = zone_ext_shared_ref(atomic_load_explicit(&z->sh, memory_order_relaxed));
+    if (z) sh = zone_ext_shared_ref(zdir_settings(z, NULL));
     pthread_mutex_unlock(&g_zone_db_rebuild_lock);
     return sh;
 }
@@ -6592,12 +6606,13 @@ static uint64_t dbreg_evict_locked(dbreg_view_t *rv, dbreg_zone_t *z) {
     /* the settings the zone's allow-query is read from while its data is out (zdir_elem_t.sh) */
     const zone_config_t *dc = atomic_load_explicit(&e->dbcfg, memory_order_acquire);
     zone_ext_shared_t *nsh = (dc && dc->ext_shared) ? (zone_ext_shared_t *)dc->ext : NULL;
-    zone_ext_shared_t *osh = atomic_load_explicit(&z->sh, memory_order_relaxed);
+    bool seen;
+    zone_ext_shared_t *osh = zdir_settings(z, &seen);
     gent->sh_old = NULL;
     gent->apex_old = NULL;
-    if (nsh != osh) {
+    if (nsh != osh || !seen) {
         if (nsh) zone_ext_shared_ref(nsh);
-        atomic_store_explicit(&z->sh, nsh, memory_order_release);
+        atomic_store_explicit(&z->sh, zdir_settings_word(nsh), memory_order_release);
         gent->sh_old = osh;
         gent->apex_old = NULL;
     }
@@ -8063,7 +8078,8 @@ static bool view_set_match_lists(zone_db_snapshot_t *snap, view_snapshot_t *vs, 
     vs->match_clients_count = count;
     vs->match_clients = NULL;
     vs->match_clients_parsed = NULL;
-    vs->match_aml = (aml && (aml->has_key || aml->flat_inexact || aml->flat_narrower)) ? aml_ref(aml) : NULL;
+    /* (count 0: there are no names, and without the list as well the view would be one that has no match-clients, which is for everybody) */
+    vs->match_aml = (aml && (count <= 0 || aml->has_key || aml->flat_inexact || aml->flat_narrower)) ? aml_ref(aml) : NULL;
     if (count <= 0) return true;
     vs->match_clients = calloc(count, sizeof(char *));
     if (!vs->match_clients) return false;
@@ -8621,6 +8637,17 @@ void dbreg_counts2(size_t *total, size_t *rejected, size_t *shadowed_config, siz
     if (shadowed_catalog) *shadowed_catalog = c.sk;
 }
 
+/* What hides a zone of the store in this view (DBREG_SH_*).  Its record has no flag for it: what the lookups find before the store is asked, or that they do not ask it (0.7 S3).  The lock is held */
+static uint8_t view_hides_stored_locked(const view_snapshot_t *vs, const char *name) {
+    if (vs->db_none) return DBREG_SH_VIEW;
+    const zdir_elem_t *el = vs->dir ? zdir_lookup(vs->dir, name) : NULL;
+    const zone_db_entry_t *e = el ? zdir_entry(el) : NULL;
+    if (e && e->is_catalog_member && view_owns_elem(el)) return DBREG_SH_CATALOG;
+    if (el && (el->kind & (ZDIR_K_STATIC | ZDIR_K_SHARED))) return DBREG_SH_CONFIG;
+    const size_t klen = zone_key_len(name);
+    return zdir_ivdb_src(vs, calc_fnv1a_strn(name, klen), name, klen) ? DBREG_SH_CONFIG : DBREG_SH_NONE;
+}
+
 int dbreg_find_info(const char *view, const char *name, dbreg_info_t *out, int max) {
     int n = 0;
     pthread_mutex_lock(&g_zone_db_rebuild_lock);
@@ -8667,8 +8694,8 @@ int dbreg_find_info(const char *view, const char *name, dbreg_info_t *out, int m
             o->serial = r.serial;
             o->last_result = (r.flags & STORE_F_REJECTED_NEW) ? DBREG_REJECTED : DBREG_APPLIED;
             o->store_state = r.state == 2 /* STORE_STATE_STORED */ ? 1 : 2;
-            o->shadowed = dsnap->views[v].db_none;
-            o->shadow_by = o->shadowed ? DBREG_SH_VIEW : DBREG_SH_NONE;
+            o->shadow_by = view_hides_stored_locked(&dsnap->views[v], name);
+            o->shadowed = o->shadow_by != DBREG_SH_NONE;
             (void)dbreg_err_get_st(vn, name, r.zid, dbreg_err_stamp(&r), o->error, sizeof(o->error));
         }
         n++;
@@ -8777,6 +8804,7 @@ zone_config_t *db_zone_config_new_kind(const char *domain, zone_ext_shared_t *sh
     c->domain = strdup(domain);
     c->type = strdup(kind == 0 ? "master" : "slave");
     c->is_catalog = kind == 2;
+    c->db = ZONE_DB_YES;
     if (!c->domain || !c->type) {
         free_zone_config(c);
         return NULL;

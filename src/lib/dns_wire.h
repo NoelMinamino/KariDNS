@@ -359,10 +359,23 @@ typedef struct {
     uint16_t generation;
 } compress_entry_t;
 
+/* What a transfer remembers of the names it has written into the present message (compress_name(), dns_wire.c).  The octets of the message are the same with it and without.
+ * up: the rest of a name behind its first label, with its hash and with what is written for it from now on: a pointer, or, behind 0x4000, where the table does not change any more, what was written the last time.
+ * last: the two names written last: where, their hash, the rest they have (up[], -1: none), and whether a pointer can go to them */
+#define COMPRESS_UP 16
+typedef struct {
+    struct { uint8_t len, out_len; uint8_t name[256], out[256]; uint32_t hash; } up[COMPRESS_UP];
+    struct { uint16_t at, end; uint32_t hash; int8_t up; bool ptr; } last[2];
+    uint8_t oldest;
+} compress_seen_t;
+void compress_seen_reset(compress_seen_t *seen);      /* for each new message */
+
 // 名前圧縮コンテキスト
 typedef struct {
     compress_entry_t table[COMPRESS_HASH_SIZE];
     uint16_t current_generation;
+    bool keep_case;      /* a pointer goes only to a name written with the same letters (zone transfers, RFC 5936 §3.4); compress_ctx_init_packet() leaves it as it is */
+    compress_seen_t *seen;   /* with keep_case: the memory of the transfer; NULL: none */
 } compress_ctx_t;
 
 // TSIG キー構造体

@@ -36,7 +36,7 @@ karicheck -v | --version
 karicheck -h | --help
 ```
 
-Check options: `-k` `-m` `-M` `-n` `-r` `-S` *fail*|*warn*|*ignore*, `-T` `-W` *warn*|*ignore*, `-i` *mode*, `-l` *ttl*, `-q` (see [ZONE CHECK OPTIONS](#zone-check-options)).
+Check options: `-k` `-m` `-M` `-n` `-r` `-S` *fail*|*warn*|*ignore*, `-T` `-W` *warn*|*ignore*, `-i` *mode*, `-l` *ttl*, `-q`; for `zone` also `--content-id` (see [ZONE CHECK OPTIONS](#zone-check-options)).
 
 ---
 
@@ -130,6 +130,50 @@ Defaults:
 Differences from `named-checkzone`: `karicheck` asks the DNS only with `-i full` or `-i full-sibling`; a usage error exits with 2 (`named-checkzone`: 1); a value that `-W` does not have, and a negative, empty or too large `-l`, are usage errors (`named-checkzone` ignores them); an NS target that is a CNAME is an error with every mode of `-i`. An address written without the final dot (`-m`, `-n`) is recognized in the expanded name, not in the text of the file: `192.0.2.1.ex.test.` written in full in the zone `ex.test` is reported too, and `192.0.2.1` after `$ORIGIN 10.ex.test.` is not (the name is then `192.0.2.1.10.ex.test.`).
 
 A target in the RFC 3597 form (`MX \# ...`, a tinydns `:` line) is followed as the same record in text form (`-M`, `-S`, `-i`); as in `named-checkzone`, `-k`, `-m` (the address) and `-n` do not look at the names in such RDATA.
+
+### Content id
+
+`--content-id`
+: `zone` only. Also print the **content id** of the zone: 96 hexadecimal digits (SHA-384) that name what a server serves, whatever the SOA serial says. Two zones with the same id have the same records, with the same TTLs, for the same clients. The option changes no check and no exit status, but a zone that has no id is an error (`zone.content-id`, exit status 1): one that the server would not load, one without a zone file (a secondary zone that has no `file`), or one whose settings are longer than 32 KiB. A zone with other errors has an id all the same. Where several views of the configuration have a zone of the name, there is a line for each, with `view '<name>'` at its end. Not together with `-q`.
+
+```text
+[CONTENT-ID] ef883c8c...d9f599fa example.test. (zone data)
+```
+
+What the id covers depends on where the zone comes from, and the end of the line says it:
+
+| Command | The line ends in | The id covers |
+|---|---|---|
+| `zone --content-id <domain> <zone_file_path>` or `-` | `(zone data)` | the records with their tags, and the tag definitions of the file |
+| `zone --content-id <domain> [config_path]` | `(zone data and settings)` | also the settings that a secondary **receives** with the zone (`primary-settings`, karidns(8) "The settings of the primary"): `allow-transfer` with its `port` and `transport` and `transfer-acl-match`, `ecs-trusted-resolvers`, `additional-from-auth`, `zone-udp-bufsize`; and the tag definitions of the configuration that decide something for this zone |
+
+A zone file says nothing about settings, so its id has none; no default is assumed. An id of one kind is never equal to one of the other kind.
+
+The settings are those that travel, not a copy of the configuration. `ecs-trusted-resolvers`, `additional-from-auth` and `zone-udp-bufsize` have the value in force, whether it stands in the zone or in `options`. An `allow-transfer` that stands only in `options` or in the view does not travel (unless the zone has a `tsig-key`), so it is not in the id. An `allow-transfer` that the settings cannot say lets fewer clients in there than on the server itself, or nobody (`none`), so two zones with different lists can have one id; a warning (`zone.content-id-acl`) says so. These lists cannot be said:
+
+- lists with a negated key (`{ !key "a"; any; }`), or with an `any` or a negated element inside a negated list: `none`;
+- lists with addresses and keys, without `transfer-acl-match`, that have a negated element or stand beside a `tsig-key` of the zone: the settings ask for an address **and** a key where the server takes either, so `{ !192.0.2.7; key "a"; }` is `none`. `transfer-acl-match any;` or `all;` says which is meant;
+- lists with a nested list that has a negated element, and more elements behind it (`{ { !192.0.2.7; 192.0.2.0/24; }; any; }`): the settings refuse 192.0.2.7 for the whole list.
+
+What changes the id, and what does not:
+
+- **No content:** the order of the lines and of the records of an RRset, a record that is written twice (also in other letters: the first one counts), the way a name, TTL, address or RDATA is written, comments, the format (BIND or tinydns), the order of the keys in an ACL, key secrets.
+- **Content:** the letter case of names, TTLs, everything that restricts a record to some clients, and the order of the addresses in an ACL (the first match decides). At a name with several SOA, CNAME or DNAME records for different clients, with a CNAME beside other data, or with several NSEC3PARAM records, the order of its records too, because the server goes by the first one.
+
+**To compare the zone of two servers,** compare ids of one kind that were made in one way:
+
+- The data, as the servers give them out. Do the same on both; the last line of a transfer is the SOA again and is taken off:
+
+  ```sh
+  dag @192.0.2.1 example.test axfr +noall +answer +nohexdump | sed '$d' | karicheck zone --content-id example.test -
+  dag @192.0.2.2 example.test axfr +noall +answer +nohexdump | sed '$d' | karicheck zone --content-id example.test -
+  ```
+
+  A transfer carries no tags and no settings, and only the records that this client may see. A KariDNS of 0.7 or earlier, unlike BIND 9.20, may also change the letter case of a name in it that the zone writes in two ways (name compression): then do not compare it with the zone file.
+- The files of two primaries: `zone --content-id example.test <file>` on each. The serial of a tinydns file without one in its `Z` line is the time of the file, which is a part of the SOA record: two copies of such a file have different ids unless their times are equal.
+- Data and settings: `zone --content-id example.test` with the configuration on each. Different `allow-transfer` lists give different ids, as they should; a primary and its secondary have different ones by nature, so compare their data.
+
+The same content has the same id on every machine and in every version that knows the format KRS1 ([krs1-spec.md](krs1-spec.md)). It is not the ZONEMD digest (RFC 8976), which ignores letter case and leaves the ZONEMD record out. Two servers with the same id may still answer with the records of an RRset in another order: that order is no content (RFC 1034 section 3.6). Who knows most of a small zone can test guesses about the rest against its id, so show the id only to those who may see the zone.
 
 ---
 
@@ -340,7 +384,7 @@ $ karicheck db /usr/local/etc/karidns/karidns.conf
 | `messages[].text` | The text the text mode prints, without the `[ERROR]` tag and the final line feed. A continuation (`Reason: ...` of a syntax error, the expected and computed digest of a ZONEMD mismatch) follows after a line feed. May hold any characters (it quotes names from the files). |
 | `messages[].file`, `.line` | Where the problem is: the file (`<stdin>` for standard input), and the line (a positive integer) or `null` when it is not known. For `db` both are `null`. |
 | `messages[].zone`, `.view` | The zone (absolute name, as `karicheck` shows it) and the view the message is about, or `null`. The view of a configuration without `view { }` is `__default__`; `null` when there is no view (a standalone zone file, a message about the configuration as a whole). |
-| `zones[]` | One entry per zone checked, in order: `zone`, `view` and `file` (`null` when unknown), `format` (`bind`, `tinydns` or `database`), `result` (`ok` or `fail`) and the numbers of `errors` and `warnings` found while it was checked. |
+| `zones[]` | One entry per zone checked, in order: `zone`, `view` and `file` (`null` when unknown), `format` (`bind`, `tinydns` or `database`), `result` (`ok` or `fail`) and the numbers of `errors` and `warnings` found while it was checked. With `--content-id` also `content_id` (the 96 digits) and `content_settings` (`true`: it covers the settings too); both are missing when the zone has no id. |
 
 `karidns-zone --json` ([`karidns-zone(8)`](karidns-zone.md)) writes the same document: the first key is `"karidns-zone": 1` instead of `"karicheck": 1`, `command` is `import` or `export`, `zones[]` has one entry per zone imported or exported (`file` is the input or output file), and the codes are the `db.import.*`, `db.export.*` and `db.zone.*` ones below (with `usage.*`, `io.*`, `conf.*` and `zone.*`).
 
@@ -353,6 +397,7 @@ Examples:
 ```sh
 karicheck --json zone example.test /etc/karidns/zones/example.test.zone
 karicheck --json zone example.test - < edited.zone
+karicheck --json zone --content-id example.test /etc/karidns/zones/example.test.zone
 karicheck --json conf /usr/local/etc/karidns/karidns.conf
 karicheck --json db /usr/local/etc/karidns/karidns.conf
 ```
@@ -607,6 +652,8 @@ Severity is the usual one of the code; a check whose severity the configuration 
 | `zone.nsec.not-closed` | warning | the last NSEC record of the chain does not name the apex |
 | `zone.nsec.missing` | warning | a name with authoritative data or a delegation has no NSEC record in a zone with an NSEC chain |
 | `zone.nsec.bitmap` | warning | the type bitmap of an NSEC record does not match the types at its owner |
+| `zone.content-id` | error | the content id of the zone cannot be computed (--content-id) |
+| `zone.content-id-acl` | warning | the settings of the content id cannot say the allow-transfer of the zone: they let fewer clients in, or nobody (--content-id) |
 | `zone.ttl.inconsistent` | warning | the records of an RRset have different TTLs (RFC 2181 section 5.2) |
 | `zone.ttl.inconsistent-visibility` | warning | restricted and unrestricted records of an RRset have different TTLs |
 | `zone.alias.present` | info | the zone has ALIAS records |

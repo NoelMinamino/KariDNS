@@ -229,6 +229,13 @@ uint8_t send_axfr_response(const xfr_out_t *out, const char *qname __attribute__
                         const struct sockaddr_storage *client_addr, socklen_t client_len,
                         const struct sockaddr_storage *server_addr, bool has_server_addr);
 
+/* the same for a client of the view view_name (NULL: none), whose allow-transfer the settings of an Extended AXFR carry */
+uint8_t send_axfr_response_in_view(const xfr_out_t *out, const char *qname, uint8_t *req,
+                        uint16_t req_len, tsig_key_t *tsig_key, zone_db_entry_t *entry, const char *view_name,
+                        uint8_t *req_mac, size_t req_mac_len,
+                        const struct sockaddr_storage *client_addr, socklen_t client_len,
+                        const struct sockaddr_storage *server_addr, bool has_server_addr);
+
 void *axfr_worker_thread(void *arg);
 
 /* A transfer that has passed every check of msg_serve(): what its thread needs.  Everything is copied or held by xfr_out_start(). */

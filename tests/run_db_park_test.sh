@@ -104,7 +104,7 @@ fi
 cat > "$T/k.conf" <<EOF
 $TLSC
 options { $TLSO
-    user "nobody"; pid-file "none"; directory "$T/z"; listen-on { 127.0.0.1; }; port $PORT; tcp-idle-timeout 3000ms; tcp-connection-reuse yes; allow-query { 127.0.0.1; };
+    user "nobody"; pid-file "none"; directory "$T/z"; listen-on { 127.0.0.1; }; port $PORT; tcp-idle-timeout 3000ms; tcp-connection-reuse yes; allow-query { 127.0.0.1; }; allow-transfer { 127.0.0.1; }; allow-update { 127.0.0.1; };
     database { driver sqlite3; database-file "$T/db/z.db"; loader-user "nobody"; loader-path "$T/karidns-dbloader"; $(store_stmt "$T") db-reload-timeout 1; park-timeout 1000; acl-ceiling { 127.0.0.1; }; };
 };
 control-channel { socket "$T/ctl.sock"; secret "$SECRET"; };
@@ -143,6 +143,12 @@ resident_again a.test. "... and the zone is in memory again (it came through the
 evicted a.test. "a.test is out of memory again"
 [ "$(q www.a.test +tcp)" = "192.0.2.80" ] && pass "the TCP query is answered with the data of the database" || fail "TCP: '$(q www.a.test +tcp)'"
 resident_again a.test. "... and the zone is in memory again"
+
+# a version that has just been replaced is freed a tick of the control thread later (up to a second); it is no reader, and the zone can leave memory (the first fill brings a zone twice now and then)
+sqlite3 "$T/db/z.db" "INSERT INTO records (domain_id, name, type, content, ttl) SELECT id, 'more.a.test', 'A', '192.0.2.81', 300 FROM domains WHERE name = 'a.test'; UPDATE records SET content = 'ns1.a.test host.a.test 2 3600 600 86400 300' WHERE name = 'a.test' AND type = 'SOA'"
+r=$($KCTL reload a.test 2>&1 | head -1); o=$(evict a.test. | head -1)
+case $r/$o in OK*/OK*) pass "right behind a new version the zone can be taken out of memory" ;; *) fail "right behind a new version: reload '$r', evict '$o'" ;; esac
+[ "$(q more.a.test)" = "192.0.2.81" ] && pass "... and is answered in its new version" || fail "more.a.test: '$(q more.a.test)'"
 
 echo "== DNS over TLS: a query for an evicted zone"
 if [ -n "$TLSO" ]; then

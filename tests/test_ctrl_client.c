@@ -26,7 +26,24 @@ static int slow_fsync(int fd) {
     return fsync(fd);
 }
 #define fsync(fd) slow_fsync(fd)
+/* a process that is held between its look for a key and the key it makes */
+static unsigned g_rand_ms;
+static int slow_rand(uint8_t *p, size_t n) {
+    if (g_rand_ms) usleep(g_rand_ms * 1000);
+    return ctl_rand(p, n);
+}
+#define ctl_rand(p, n) slow_rand(p, n)
+/* a way with an MTU that is smaller than a full datagram */
+static size_t g_mtu;
+static ssize_t small_send(int fd, const void *p, size_t n, int flags) {
+    if (!g_mtu || n <= g_mtu) return send(fd, p, n, flags);
+    errno = EMSGSIZE;
+    return -1;
+}
+#define send(fd, p, n, flags) small_send(fd, p, n, flags)
 #include "../src/ctrld/ctrl_client.c"
+#undef send
+#undef ctl_rand
 #undef fsync
 #include "../src/ctrld/ctrl_call.c"
 #define usage main_usage
@@ -376,6 +393,29 @@ static void state_directory(void) {
     WANT(run("keygen --name a", NULL, NULL) == 2 && strstr(R.err, "HOME is not set"));
 }
 
+/* Four processes find no key at the same time: there is one key in the end, and all four say its fingerprint */
+static void first_key_of_several(void) {
+    char args[200], first[100];
+    proc_t p[4];
+    snprintf(args, sizeof(args), "keygen --name web1 --state-dir %s/several", g_top);
+    g_rand_ms = 500;
+    for (int i = 0; i < 4; i++) p[i] = begin(args);
+    g_rand_ms = 0;
+    for (int i = 0; i < 4; i++) {
+        WANT(end(&p[i]) == 0 && strncmp(R.out, "Key fingerprint of this host: ", 30) == 0);
+        if (i == 0) snprintf(first, sizeof(first), "%.60s", R.out);
+        WANT(strncmp(R.out, first, 60) == 0);
+    }
+    WANT(run(args, NULL, NULL) == 0 && strncmp(R.out, first, 60) == 0);
+}
+
+/* A way that takes no full datagram: said, because this host knows it; everything else that is silent has one text */
+static void small_mtu(void) {
+    g_mtu = 1000;
+    WANT(runf("{\"id\":\"1\",\"op\":\"hello\"}\n", NULL, "call --server ns1 --state-dir %s --timeout 1", g_dir) == 9 && strstr(R.out, "no-answer") && strstr(R.err, "too large for the way"));
+    g_mtu = 0;
+}
+
 /* waits until the client has put its question, and gives the name it proposes */
 static void wait_confirmed(void) {
     int left = 1000;
@@ -608,6 +648,10 @@ static void call_losses(void) {
     }
     WANT(call("{\"id\":\"1\",\"op\":\"notify\",\"zone\":\"bye.test\"}\n{\"id\":\"2\",\"op\":\"status\"}\n{\"id\":\"3\",\"op\":\"status\"}\n{\"id\":\"4\",\"op\":\"status\"}\n{\"id\":\"5\",\"op\":\"status\"}\n{\"id\":\"6\",\"op\":\"status\"}\n"
               "{\"id\":\"7\",\"op\":\"status\"}\n{\"id\":\"8\",\"op\":\"status\"}\n{\"id\":\"9\",\"op\":\"status\"}\n{\"id\":\"10\",\"op\":\"status\"}\n") == 0 && lines(R.out) == 10);
+    /* the server ends the session and has not answered: the client says so at once, and does not wait until the time is up */
+    (void)z("execs");
+    WANT(call("{\"id\":\"1\",\"op\":\"notify\",\"zone\":\"shut.test\"}") == 1 && lines(R.out) == 1 && strstr(R.out, "\"status\":\"lost\""));
+    CHECK(strcmp(z("execs"), "1") == 0);
     /* no answer until the time is up */
     WANT(call("{\"id\":\"1\",\"op\":\"reload-zone\",\"zone\":\"hold.test\"}") == 1 && (strstr(R.out, "\"status\":\"timeout\"") || strstr(R.out, "\"status\":\"lost\"")));
     /* the server is there, and its first datagrams are lost: the same bytes come once more after a second (the time is for a slow disk) */
@@ -820,6 +864,7 @@ int main(void) {
     RUN(profiles);
     RUN(profile_into_a_pipe);
     RUN(state_directory);
+    RUN(first_key_of_several);
     RUN(terminal);
     RUN(enrollment);
     RUN(call_input);
@@ -827,6 +872,7 @@ int main(void) {
     RUN(call_pages);
     RUN(call_slow_reader);
     RUN(call_losses);
+    RUN(small_mtu);
     RUN(lock_and_clock);
     RUN(rotate_own_key);
     RUN(rotate_server_key);
