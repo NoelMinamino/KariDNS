@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { parseConfig } from '../lib/config.js';
-import { Router, listen, closeServer } from '../lib/http.js';
+import { Router, closeServer } from '../lib/http.js';
 import { STATELESS_ROUTES, createOperator, statelessApp } from '../lib/stateless.js';
 import { Sealer } from '../lib/seal.js';
 import { ApiError } from '../lib/errors.js';
@@ -13,8 +13,7 @@ import { createFleetPage } from '../ui/js/fleetpage.js';
 import { createFleet, createStore, readEvents } from '../ui/js/fleet.js';
 import { createApi } from '../ui/js/api.js';
 import { FakeDocument, FakeEvent, FakeWindow, byText, findAll, makeClock, problem, reply } from './fakedom.js';
-import { fetchBadPort } from './fakeidp.js';
-import { ORIGIN, memLog } from './helpers.js';
+import { ORIGIN, listenFresh, memLog } from './helpers.js';
 
 const PORT = { ns1: 8001, ns2: 8002, odd: 8003 };
 // every server has a key of its own; n: which one it is
@@ -71,8 +70,7 @@ async function service(answer, sealer = new Sealer(Buffer.alloc(32, 3)), enroll 
   const calls = [];
   const app = statelessApp({ config, log: memLog(), sealer, adapter: { call: async (s, command, args) => { calls.push([s.id, command, args]); return answer(s, command); }, enroll, fingerprint: async () => OWN } });
   Object.assign(app.fleet, { secondMs: 1, shareMs: 0 });
-  let srv = await listen(app, new Router(STATELESS_ROUTES));
-  while (fetchBadPort(srv.address().port)) { await closeServer(srv, 0); srv = await listen(app, new Router(STATELESS_ROUTES)); }
+  const srv = await listenFresh(app, new Router(STATELESS_ROUTES));
   srv.unref();
   const operator = await createOperator(sealer, 'alice', config.settings);
   return { app, calls, operator, base: `http://127.0.0.1:${srv.address().port}`, close: async () => { app.fleet.close(); await closeServer(srv, 100); await app.drain(); } };
