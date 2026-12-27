@@ -77,6 +77,10 @@ tls_broken_t tls_peers_tick(const tls_link_t *l, uint32_t tick);
 
 /* A place for a transfer, or for a NOTIFY.  known: this target has answered before; a quarter of the places for NOTIFYs is for those only.  NULL: *why is TLS_E_LINK or TLS_E_FULL */
 tls_peer_t *tls_peer_take(bool notify, bool known, int *why);
+/* Would there be one?  Nothing is taken.  false: *why */
+bool tls_peer_room(bool notify, bool known, int *why);
+/* How many places there are for NOTIFYs, and how many of them for targets that have not answered yet */
+void tls_peer_notify_places(unsigned *all, unsigned *unknown);
 /* The connected socket goes to karidns-tls; the caller closes its own.  want: everything but magic, place and use.  false: p->why; nothing was sent to the peer */
 bool tls_peer_dial(tls_peer_t *p, const tls_dial_msg_t *want, int fd);
 /* Waits for the end of the handshake, TLS_PEER_UP_MS at most.  true: it is done, and *up is what was wanted; now the request may be sent, and not before.  false: p->why, p->note */

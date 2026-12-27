@@ -98,13 +98,21 @@ static void words_clear(tls_pmem_t *m, uint32_t use) {
   atomic_store_explicit(&m->use.v, use, memory_order_release);      /* release: karidns-tls, which looks for the use of the message here first, sees the others as 0 */
 }
 
-tls_peer_t *tls_peer_take(bool notify, bool known, int *why) {
-  tls_link_t *const l = atomic_load_explicit(&g_cur, memory_order_acquire);
-  *why = TLS_E_LINK;
-  if (!l || !tls_link_try(l)) return NULL;
-  *why = TLS_E_FULL;
+void tls_peer_notify_places(unsigned *all, unsigned *unknown) {
+  const uint32_t n = g_tls_cli.n > 0 ? g_tls_cli.n / 3 : TLS_PEER_NOTIFIES;      /* (none: the first one that is tried says why) */
+  *all = n;
+  *unknown = n - n / 4;
+}
+
+/* A free place of the link, taken (look: only seen, and what comes back says nothing but that there is one).  Others take and give places while this goes through them, so it can miss one that is free: three
+ * times, and then it is full */
+#define TAKE_PASSES 3
+static tls_peer_t *find_place(tls_link_t *l, bool notify, bool known, bool look, int *why) {
   const uint32_t n = g_tls_cli.n, nn = n / 3, from = notify ? n - nn : 0, to = !notify ? n - nn : known ? n : n - nn / 4;
-  for (uint32_t i = from; i < to; i++) {
+  *why = TLS_E_FULL;
+  for (uint32_t c = 0; c < TAKE_PASSES * (to - from); c++) {
+    const uint32_t k = from + c % (to - from);
+    const uint32_t i = notify && known ? to - 1 - (k - from) : k;      /* (those that only these may have come first: the others are left to the targets that have not answered yet) */
     tls_peer_t *const p = &g_peer[i];
     /* acquire: everything that the thread before did with p is done */
     uint64_t s = atomic_load_explicit(&p->state, memory_order_acquire);
@@ -114,6 +122,7 @@ tls_peer_t *tls_peer_take(bool notify, bool known, int *why) {
       break;
     }
     if (WHAT(s) == P_TAKEN || unreturned(s, l, i)) continue;
+    if (look) return p;
     const uint32_t use = USE(s) % TLS_X_USE_MAX + 1;      /* 1 .. TLS_X_USE_MAX */
     /* (the use goes up with each change: one that was taken and left meanwhile has another state) */
     if (!atomic_compare_exchange_strong_explicit(&p->state, &s, STATE(P_TAKEN, use, l->epoch), memory_order_acquire, memory_order_relaxed)) continue;
@@ -129,8 +138,25 @@ tls_peer_t *tls_peer_take(bool notify, bool known, int *why) {
     tls_sleeper_init(&p->sleeper, p->kq, l->fd[TLS_LINK_XBELL + (int)i], &p->m->wait.v, &g_tls_cli.shm->late_wakes);
     return p;
   }
-  tls_link_put(l);
   return NULL;
+}
+
+tls_peer_t *tls_peer_take(bool notify, bool known, int *why) {
+  tls_link_t *const l = atomic_load_explicit(&g_cur, memory_order_acquire);
+  *why = TLS_E_LINK;
+  if (!l || !tls_link_try(l)) return NULL;
+  tls_peer_t *const p = find_place(l, notify, known, false, why);
+  if (!p) tls_link_put(l);
+  return p;                                /* (a user of the link until tls_peer_give()) */
+}
+
+bool tls_peer_room(bool notify, bool known, int *why) {
+  tls_link_t *const l = atomic_load_explicit(&g_cur, memory_order_acquire);
+  *why = TLS_E_LINK;
+  if (!l || !tls_link_try(l)) return false;
+  const bool room = find_place(l, notify, known, true, why) != NULL;
+  tls_link_put(l);
+  return room;
 }
 
 static bool over(tls_peer_t *p, int why) {

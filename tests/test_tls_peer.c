@@ -166,19 +166,21 @@ static void test_take(void) {
   int why = 0;
   tls_dial_msg_t m;
   const tls_dial_msg_t w = want(TLS_CHECK_NONE, "");
-  CHECK(tls_peer_take(false, false, &why) == NULL && why == TLS_E_LINK);
+  CHECK(tls_peer_take(false, false, &why) == NULL && why == TLS_E_LINK && !tls_peer_room(false, false, &why) && why == TLS_E_LINK);
   tls_link_t *const l = rig_new(&r);
   CHECK(tls_peer_take(false, false, &why) == NULL && why == TLS_E_LINK);      /* (kd-tls has not said that it is there) */
   tls_peers_link(l);
   tls_peer_t *x[32], *n[16];
-  CHECK((n[0] = tls_peer_take(true, true, &why)) != NULL && n[0]->i == 32);      /* (not one of those for transfers, also when they are free) */
+  CHECK((n[0] = tls_peer_take(true, true, &why)) != NULL && n[0]->i == 47);      /* (not one of those for transfers, also when they are free; first those that only it may have) */
   tls_peer_give(n[0]);
   for (int i = 0; i < 32; i++) CHECK((x[i] = tls_peer_take(false, false, &why)) != NULL && x[i]->i == (uint32_t)i);
-  CHECK(tls_peer_take(false, true, &why) == NULL && why == TLS_E_FULL);
+  CHECK(tls_peer_take(false, true, &why) == NULL && why == TLS_E_FULL && !tls_peer_room(false, false, &why) && why == TLS_E_FULL && tls_peer_room(true, false, &why));
   /* NOTIFY has its own 16, and 4 of them are for targets that have answered */
   for (int i = 0; i < 12; i++) CHECK((n[i] = tls_peer_take(true, false, &why)) != NULL && n[i]->i == 32u + (uint32_t)i);
   CHECK(tls_peer_take(true, false, &why) == NULL && why == TLS_E_FULL);
-  for (int i = 12; i < 16; i++) CHECK((n[i] = tls_peer_take(true, true, &why)) != NULL && n[i]->i == 32u + (uint32_t)i);
+  for (int i = 12; i < 16; i++) CHECK((n[i] = tls_peer_take(true, true, &why)) != NULL && n[i]->i == 59u - (uint32_t)i);
+  tls_peer_give(n[5]);
+  CHECK((n[5] = tls_peer_take(true, true, &why)) != NULL && n[5]->i == 37);
   CHECK(tls_peer_take(true, true, &why) == NULL && atomic_load(&l->users) == 49);
   /* one whose socket was never handed over is free at once; one that karidns-tls has, when that has given it back */
   const uint32_t use = x[3]->use;

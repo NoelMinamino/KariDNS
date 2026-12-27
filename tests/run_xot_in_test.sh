@@ -6,6 +6,7 @@
 #   B  what a tls statement checks: nothing (none written, ephemeral), ca-file, remote-hostname, both, an address in it, a wildcard, a CN alone, expired, not valid yet, TLS 1.2 only, a client certificate that
 #      is there, missing, or of another CA; a TSIG inside; two primaries of which the first is refused; settings that the primary sends
 #   C  the next version comes as an IXFR over TLS for each of them, and what was refused is still refused
+#      NOTIFY over TLS (`also-notify { ... tls x; }`) is what brings it for some: verified, by a list, ephemeral; a target that is refused, and one that speaks no TLS, get none, and nothing in clear text
 #   D  primaries that hang, drip, cut, lie or are slow
 #   E  reloads: verified to not verified and back, another CA, a ca-file that cannot be read (never unverified); karidns-tls killed; a ca-file that is missing at the start; the first tls of a primary (restart)
 #   F  a stored copy, and `tls` written while the server is down: the zone is refreshed at once
@@ -34,7 +35,8 @@ LISTENERS="good foreign mutual cn name wild expired future tls12"
 port_of() { case $1 in good) kari_port 3 15963 ;; foreign) kari_port 4 15964 ;; mutual) kari_port 5 15965 ;; cn) kari_port 6 15966 ;; name) kari_port 7 15967 ;; wild) kari_port 8 15968 ;;
     expired) kari_port 9 15969 ;; future) kari_port 10 15970 ;; tls12) kari_port 11 15971 ;; spy) kari_port 12 15972 ;;
     silent) kari_port 13 15973 ;; drip) kari_port 14 15974 ;; noalpn) kari_port 15 15975 ;; old) kari_port 16 15976 ;; mute) kari_port 17 15977 ;; cut) kari_port 18 15978 ;; alert) kari_port 19 15979 ;;
-    short) kari_port 20 15980 ;; empty) kari_port 21 15981 ;; slow) kari_port 22 15982 ;; noixfr) kari_port 23 15983 ;; late) kari_port 24 15984 ;; esac; }
+    short) kari_port 20 15980 ;; empty) kari_port 21 15981 ;; slow) kari_port 22 15982 ;; noixfr) kari_port 23 15983 ;; late) kari_port 24 15984 ;;
+    notify) kari_port 25 15985 ;; esac; }      # (the listener of the secondary: NOTIFY over TLS)
 D_MODES="silent drip noalpn mute cut alert short empty slow noixfr late"
 SECRET="cDEwLWFjbC10ZXN0LWNvbnRyb2wta2V5LXNlY3JldA=="
 TSECRET="ZG90LXRlc3QtdHNpZy1zZWNyZXQtMzItb2N0ZXRzISE="
@@ -52,7 +54,7 @@ cleanup() {
     rm -rf "${W:?}"
 }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
-for p in $S $Q $(for l in $LISTENERS spy $D_MODES; do port_of $l; done); do
+for p in $S $Q $(for l in $LISTENERS spy notify $D_MODES; do port_of $l; done); do
     if sockstat -46 -l -p "$p" 2>/dev/null | grep -q ":$p "; then echo "SKIP: port $p is in use"; exit 0; fi
 done
 HAVE_SSL=0
@@ -131,6 +133,9 @@ z settings "127.0.0.1 port $(port_of good) tls full;" good yes
 z v-good "127.0.0.1 port $(port_of good) tls v;" good yes
 z v-foreign "127.0.0.1 port $(port_of foreign) tls v;" foreign yes
 z cat "127.0.0.1 port $(port_of good) tls full;" good yes
+# ... and those whose primary sends its NOTIFY over TLS.  "once": it is refused or does not get there, so the first version stays
+for n in ntf:yes ntf-list:yes ntf-eph:yes ntf-refused:once ntf-spy:once; do z ${n%:*} "127.0.0.1 port $(port_of good) tls full;" good ${n#*:}; done
+NTF="127.0.0.1 port $(port_of notify)"
 N_ALL=$(echo $ZONES | wc -w | tr -d ' ')
 
 zone_file() { # SERIAL [MORE]
@@ -145,6 +150,9 @@ zone_file 1
 {
     cat <<EOF2
 key "k1" { algorithm hmac-sha256; secret "$TSECRET"; };
+tls nfull { ca-file "$W/trust.crt"; remote-hostname "primary.example.test"; };
+tls nother { ca-file "$W/foreign.crt"; remote-hostname "primary.example.test"; };
+remote-servers ntfs { $NTF; };
 EOF2
     for l in $LISTENERS; do
         c=$l; x=""; case $l in mutual) c=good; x="ca-file \"$W/ca1.crt\";" ;; tls12) c=good; x="protocols { TLSv1.2; };" ;; esac
@@ -160,7 +168,9 @@ EOF2
     for e in $ZONES member:good:yes; do
         n=${e%%:*}; a="127.0.0.1;"; f="$W/zone"; x=""; k=""
         case $n in tsig) a='key "k1";'; k='key "k1"' ;; nokey) a='key "k1";' ;; cat) f="$W/cat" ;; settings) x="ecs-trusted-resolvers { 192.0.2.53; };" ;; esac
-        echo "zone \"$n.test\" { type primary; file \"$f\"; allow-transfer { $a }; also-notify { 127.0.0.1 port $S $k; }; $x };"
+        t="127.0.0.1 port $S $k"
+        case $n in ntf) t="$NTF tls nfull" ;; ntf-list) t="ntfs tls nfull" ;; ntf-eph) t="$NTF tls ephemeral" ;; ntf-refused) t="$NTF tls nother" ;; ntf-spy) t="127.0.0.1 port $(port_of spy) tls nfull" ;; esac
+        echo "zone \"$n.test\" { type primary; file \"$f\"; allow-transfer { $a }; also-notify { $t; }; $x };"
     done
 } > "$W/q.conf"
 V="tls v { };"; CA="$W/trust.crt"; EXTRA=""
@@ -169,6 +179,7 @@ sconf() {
         cat <<EOF2
 key "k1" { algorithm hmac-sha256; secret "$TSECRET"; };
 tls full { ca-file "$W/trust.crt"; remote-hostname "primary.example.test"; };
+tls own { cert-file "$W/good.crt"; key-file "$W/good.key"; };
 tls empty { };
 tls ca { ca-file "$W/trust.crt"; };
 tls host { remote-hostname "primary.example.test"; };
@@ -179,6 +190,7 @@ tls client { ca-file "$W/trust.crt"; remote-hostname "primary.example.test"; cer
 tls stranger { ca-file "$W/trust.crt"; remote-hostname "primary.example.test"; cert-file "$W/stranger.crt"; key-file "$W/stranger.key"; };
 $V
 options { directory "$W/s"; pid-file "none"; $USER_OPT port $S; tls-port $(port_of good); tls-proxy-path "$W/karidns-tls"; listen-on { 127.0.0.1; }; listen-on-v6 { none; };
+  listen-on port $(port_of notify) tls own { 127.0.0.1; };
   transfers-in 32; transfers-per-ns 32; serial-query-rate 200; min-retry-time 2; max-transfer-idle-in 1; allow-transfer { 127.0.0.1; }; catalog-zones { zone "cat.test"; }; };
 logging { channel xi { file "$W/s/xi.log"; severity info; }; category xfer-in { xi; }; category notify { xi; }; };
 control-channel { socket "$W/s.sock"; secret "$SECRET"; algorithm hmac-sha256; };
@@ -236,12 +248,12 @@ arrive() { # SERIAL
 refused() {
     for e in $ZONES; do
         n=${e%%:*}; r=${e##*:}
-        [ "$r" = yes ] && continue
+        case $r in yes|once) continue ;; esac
         wait_for 30 said $n "$(reason $r)" && [ -z "$(serial_at "$S" $n)" ] && pass "$n: no zone, and the log says: $(reason $r)" || fail "$n: serial '$(serial_at "$S" $n)', no '$(reason $r)' in the log: $(why $n)"
     done
     # not one request: the primary's log has a line for each transfer that it gave or refused ("nokey" is one that it refuses itself, and "two" and "v-foreign" get theirs elsewhere)
     _seen=""
-    for e in $ZONES; do case ${e##*:} in yes|key) ;; *) grep -q "'${e%%:*}\.test/" "$W/p/xo.log" && _seen="$_seen ${e%%:*}" ;; esac; done
+    for e in $ZONES; do case ${e##*:} in yes|once|key) ;; *) grep -q "'${e%%:*}\.test/" "$W/p/xo.log" && _seen="$_seen ${e%%:*}" ;; esac; done
     [ -z "$_seen" ] && pass "no request came to a primary that was refused" || fail "requests for:$_seen: $(grep "'${_seen##* }\.test/" "$W/p/xo.log" | head -2)"
     clear=$(grep -c 'CLEAR' "$W/spy.log"); hello=$(grep -c 'tcp ClientHello' "$W/spy.log")
     [ "$clear" = 0 ] && [ "$hello" -ge 4 ] && pass "the listener without TLS has seen $hello ClientHellos and nothing in clear text" || fail "the listener without TLS: $hello ClientHellos, $clear in clear: $(grep CLEAR "$W/spy.log" | head -2 | cut -c1-200)"
@@ -257,6 +269,14 @@ refused
 n=0; for e in $ZONES; do [ "${e##*:}" = yes ] && grep -q "'${e%%:*}\.test/IN'.*IXFR ended" "$W/p/xo.log" && n=$((n + 1)); done
 y=$(for e in $ZONES; do echo "${e##*:}"; done | grep -c yes)
 [ "$n" -ge "$((y - 1))" ] && pass "version 2 came as an IXFR ($n of $y)" || fail "version 2: $n of $y as an IXFR: $(grep 'ended' "$W/p/xo.log" | tail -3)"
+
+q_said() { grep "'$1\.test\.*'" "$W/q.log" | grep -qF "$2"; }
+for n in ntf ntf-list ntf-eph; do wait_for 5 q_said $n "NOTIFY acknowledged by 127.0.0.1 port $(port_of notify) over TLS (tls '" && pass "$n: the NOTIFY went over TLS" || fail "$n: $(grep "'$n.test" "$W/q.log" | tail -2)"; done
+for e in "ntf-refused:$(reason chain)" "ntf-spy:$(reason plain)"; do
+    n=${e%%:*}
+    wait_for 20 q_said $n "failed: ${e#*:}" && [ "$(serial_at "$S" $n)" = 1 ] && pass "$n: no NOTIFY: ${e#*:}" || fail "$n: serial '$(serial_at "$S" $n)': $(grep "'$n.test" "$W/q.log" | tail -2)"
+done
+[ "$(grep -c CLEAR "$W/spy.log")" = 0 ] && pass "... and no NOTIFY in clear text" || fail "in clear: $(grep CLEAR "$W/spy.log" | head -2 | cut -c1-200)"
 
 # ---------------------------------------------------------------- E (the zones v-good and v-foreign, whose tls statement changes)
 SER=2

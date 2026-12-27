@@ -113,7 +113,7 @@ tls main { cert-file "$W/a.crt"; key-file "$W/a.key"; };
 tls mutual { cert-file "$W/a.crt"; key-file "$W/a.key"; ca-file "$W/ca1.crt"; };
 tls expired { cert-file "$W/expired.crt"; key-file "$W/expired.key"; };
 tls old { cert-file "$W/a.crt"; key-file "$W/a.key"; protocols { TLSv1.2; }; };
-options { directory "$W/named"; pid-file "$W/named/pid"; session-keyfile "$W/named/session.key"; listen-on-v6 { none; }; recursion no; ixfr-from-differences yes; notify explicit; also-notify { 127.0.0.1 port $P; };
+options { directory "$W/named"; pid-file "$W/named/pid"; session-keyfile "$W/named/session.key"; listen-on-v6 { none; }; recursion no; ixfr-from-differences yes; notify explicit;
   listen-on port $(port_of named plain) { 127.0.0.1; }; listen-on port $(port_of named tls) tls main { 127.0.0.1; }; listen-on port $(port_of named mutual) tls mutual { 127.0.0.1; };
   listen-on port $(port_of named expired) tls expired { 127.0.0.1; }; listen-on port $(port_of named old) tls old { 127.0.0.1; }; };
 controls { };
@@ -121,7 +121,7 @@ EOF2
     for z in $G_ZONES $(n_zones named); do
         k="any;"; case $z in tsig|both|nokey) k='key "k1";' ;; esac
         t="transport tls"; [ "$z" = plain ] && t="transport tcp"
-        echo "zone \"$z.named.test\" { type primary; file \"$z.zone\"; allow-transfer port $(port_of named $(at_of $z)) $t { $k }; };"
+        echo "zone \"$z.named.test\" { type primary; file \"$z.zone\"; also-notify { 127.0.0.1 port $P $(key_of $z); }; allow-transfer port $(port_of named $(at_of $z)) $t { $k }; };"
     done
 } > "$W/named/named.conf"
 {
@@ -157,7 +157,7 @@ EOF2
     for z in $G_ZONES $(n_zones nsd); do
         k=NOKEY; case $z in tsig|both|nokey) k=k1 ;; esac
         a=""; [ "$(at_of $z)" = mutual ] && a="clients"
-        printf 'zone:\n  name: "%s.nsd.test"\n  zonefile: "%s.zone"\n  store-ixfr: yes\n  create-ixfr: yes\n  notify: 127.0.0.1@%s NOKEY\n  provide-xfr: 127.0.0.1 %s %s\n' "$z" "$z" "$P" "$k" "$a"
+        printf 'zone:\n  name: "%s.nsd.test"\n  zonefile: "%s.zone"\n  store-ixfr: yes\n  create-ixfr: yes\n  notify: 127.0.0.1@%s %s\n  provide-xfr: 127.0.0.1 %s %s\n' "$z" "$z" "$P" "$([ -n "$(key_of $z)" ] && echo k1 || echo NOKEY)" "$k" "$a"
     done
 } > "$W/nsd/nsd.conf"
 
@@ -205,14 +205,15 @@ for serial in 1 2; do
     done; done
 done
 for who in $WHO; do for z in $G_ZONES; do
-    said "IXFR.*$z\.$who\.test|$z\.$who\.test.*IXFR" && pass "$who, $z: the change came as an IXFR" || fail "$who, $z: no IXFR: $(grep "$z.$who.test" "$W/logs/xi.log" | tail -3)"
+    grep -qiE "$z\.$who\.test.*IXFR (started|ended)|ixfr for $z\.$who\.test" "$W/$who/log" && pass "$who, $z: the change came as an IXFR" || fail "$who, $z: no IXFR: $(grep "$z.$who.test" "$W/$who/log" | tail -3)"
 done; done
 
 # ---------------------------------------------------------------- 2
 why() { # ZONE: the reason in the log
     case $1 in
     name) echo "its certificate is for another name or address" ;; ca) echo "its certificate does not come from a CA of ca-file" ;; expired) echo "its certificate has expired" ;;
-    nocert) echo "the peer refuses our certificate, or wants one|REFUSED|rcode 5" ;; nokey) echo "REFUSED|NOTAUTH|rcode [59]" ;; tls12) echo "the peer does not speak TLS 1\\.3" ;; plain) echo "the peer does not speak TLS([^ ]|$)" ;;
+    nocert) echo "the peer refuses our certificate, or wants one|REFUSED|rcode 5" ;; nokey) echo "REFUSED|NOTAUTH|rcode [59]" ;; tls12) echo "the peer does not speak TLS 1\\.3" ;;
+    plain) echo "the peer does not speak TLS([^ ]|$)|no TLS handshake in time" ;;      # (a server for DNS over TCP reads the first octets as a length and waits for the rest)
     esac
 }
 for who in $WHO; do for z in $(n_zones $who); do

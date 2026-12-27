@@ -43,6 +43,7 @@ char g_startup_cwd[PATH_MAX] = "";
 
 static _Atomic int g_log_no_way;
 static _Atomic int g_log_not_sent;         /* lines that say how many NOTIFYs a target did not get */
+static _Atomic int g_log_over_tls;         /* lines that say that a NOTIFY was acknowledged over TLS (tls 'x') */
 void syslog(int priority, const char *format, ...) {
     (void)priority;
     char line[1024];
@@ -52,6 +53,7 @@ void syslog(int priority, const char *format, ...) {
     va_end(la);
     if (strstr(line, "TLS is not possible") || strstr(line, "its tls statement is not in the configuration") || strstr(line, "a defect of this server")) atomic_fetch_add(&g_log_no_way, 1);
     if (strstr(line, "were not sent (")) atomic_fetch_add(&g_log_not_sent, 1);
+    if (strstr(line, "acknowledged by") && strstr(line, "over TLS (tls 'x')")) atomic_fetch_add(&g_log_over_tls, 1);
     if (getenv("NT_DEBUG")) { /* NT_DEBUG=1 ./test_dynamic_update_engine shows what the server would have logged */
         va_list ap;
         va_start(ap, format);
@@ -67,7 +69,7 @@ server_config_t *acquire_config_snapshot(void) {
 void release_config_snapshot(server_config_t *snap) { (void)snap; }
 
 /* NOTIFY over TCP: the broker mock hands out one end of a socketpair (when g_broker_on) and keeps the other for the test, which plays the peer */
-#define PEERS_MAX 600
+#define PEERS_MAX 2000
 static _Atomic int g_peer_fd[PEERS_MAX];   /* -1 until the thread's connection exists */
 static _Atomic int g_peer_n;               /* connections made so far */
 static _Atomic int g_broker_on;
@@ -2931,7 +2933,7 @@ static void test_notify_way(void) {
         send_notify_to_all(z);
         wait_idle();
         assert(nt_drain_ipc(dg, dl, 4) == 1);              /* (the third one gets its NOTIFY) */
-        assert(atomic_load(&g_peer_n) == 0 && g_log_no_way == 3);      /* once over UDP, both tries over TCP */
+        assert(atomic_load(&g_peer_n) == 0 && g_log_no_way == (way ? 2 : 3));      /* unknown: once over UDP, both tries over TCP; tls: one try for each */
         nt_teardown();
         nt_drain_pending();
         assert(nt_drain_ipc(dg, dl, 4) == 0);
@@ -2945,6 +2947,7 @@ static void test_notify_way(void) {
     nt_ipc_close();
     printf("  -> NOTIFY and the way to its target passed.\n");
 }
+
 
 /* What waits for TCP waits in the list of its target.  A target has 4 exchanges until it has answered, then 12, or 48 when no other waits; one that is late holds nobody else back and is asked with 3 more, one that is quiet
  * (these 3 failed, or are open for notify-tcp-timeout) has one at a time; only when it is quiet and 1024 wait is something not sent to it, and only what has waited for a quiet one for 10 minutes is given up */
@@ -3527,6 +3530,8 @@ static void test_update_policy_pipeline(void) {
     printf("  -> update-policy passed.\n");
 }
 
+#include "notify_tls_cases.h"
+
 int main(void) {
     printf("=== Starting Dynamic Update Engine Unit Tests ===\n");
     test_serial_update_methods();
@@ -3562,6 +3567,7 @@ int main(void) {
     test_notify_tcp_busy();
     test_notify_tcp_share();
     test_notify_way();
+    test_notify_tls();
     printf("=== All Dynamic Update Engine Unit Tests PASSED ===\n");
     return 0;
 }

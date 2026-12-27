@@ -49,7 +49,7 @@ bool peer_send(peer_conn_t *c, const uint8_t *msg, size_t len);
 int peer_read(peer_conn_t *c, tcp_stream_ctx_t *ctx, uint8_t **msg, uint16_t *len);
 enum { NOTIFY_TCP_OK = 0, NOTIFY_TCP_TIMEOUT, NOTIFY_TCP_IO, NOTIFY_TCP_CLOSED, NOTIFY_TCP_BAD_LENGTH };
 int notify_tcp_roundtrip(int fd, const uint8_t *msg, size_t len, uint8_t *resp, size_t cap, size_t *resp_len, int timeout_ms);
-/* As notify_tcp_roundtrip(): one message out and one back, in timeout_ms */
+/* As notify_tcp_roundtrip(): one message out and one back, in timeout_ms.  When peer_end_text() has something to say then, that is the reason */
 int peer_exchange(peer_conn_t *c, const uint8_t *msg, size_t len, uint8_t *resp, size_t cap, size_t *resp_len, int timeout_ms);
 #ifdef KARIDNS_UNIT_TEST
 peer_conn_t *peer_test_fd(int fd);         /* a connection of the calling thread on this socket (not closed by it) */

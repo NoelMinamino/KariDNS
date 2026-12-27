@@ -105,10 +105,8 @@ static peer_why_t open_tls(peer_conn_t *c, const char *name, const struct sockad
   tls_up_msg_t up;
   int why;
   if (!wanted(name, to, &w, no)) return PEER_NO_TLS;
-  /* is there a place at all?  It is taken again when the connection is there: a peer that does not answer must not hold one */
-  tls_peer_t *p = tls_peer_take(who != PEER_FOR_TRANSFER, who == PEER_FOR_NOTIFY_KNOWN, &why);
-  if (!p) return tls_failed(why, 0, no);
-  tls_peer_give(p);
+  /* is there a place at all?  It is taken when the connection is there: a peer that does not answer must not hold one */
+  if (!tls_peer_room(who != PEER_FOR_TRANSFER, who == PEER_FOR_NOTIFY_KNOWN, &why)) return tls_failed(why, 0, no);
   tcp_sockopts_t t = *o;
   t.for_tls = 1;
   const int fd = open_socket(to, &t);
@@ -117,7 +115,7 @@ static peer_why_t open_tls(peer_conn_t *c, const char *name, const struct sockad
     close(fd);
     return PEER_NO_RIGHTS;
   }
-  p = tls_peer_take(who != PEER_FOR_TRANSFER, who == PEER_FOR_NOTIFY_KNOWN, &why);
+  tls_peer_t *const p = tls_peer_take(who != PEER_FOR_TRANSFER, who == PEER_FOR_NOTIFY_KNOWN, &why);
   const bool passed = p && tls_peer_dial(p, &w, fd);
   close(fd);
   if (!p) return tls_failed(why, 0, no);
@@ -244,7 +242,17 @@ int notify_tcp_roundtrip(int fd, const uint8_t *msg, size_t len, uint8_t *resp, 
 }
 
 int peer_exchange(peer_conn_t *c, const uint8_t *msg, size_t len, uint8_t *resp, size_t cap, size_t *resp_len, int timeout_ms) {
-  return notify_tcp_roundtrip(c->fd, msg, len, resp, cap, resp_len, timeout_ms);
+  if (c->fd >= 0) return notify_tcp_roundtrip(c->fd, msg, len, resp, cap, resp_len, timeout_ms);
+  if (!c->tls || !tls_peer_send(c->tls, msg, len)) return NOTIFY_TCP_IO;
+  uint8_t *const b = malloc(TLS_FRAME_MAX);              /* (more than the stack of a NOTIFY thread should hold) */
+  if (!b) return NOTIFY_TCP_IO;
+  const uint32_t n = tls_peer_read(c->tls, b, 0, dns_mono_ms() + (timeout_ms > 0 ? timeout_ms : 1));
+  int rc = NOTIFY_TCP_OK;
+  if (n == 0) rc = c->tls->why == TLS_E_UNTIL ? NOTIFY_TCP_TIMEOUT : c->tls->why == TLS_E_CLOSED ? NOTIFY_TCP_CLOSED : NOTIFY_TCP_IO;
+  else if (n < DNS_HEADER_SIZE || n > cap) rc = NOTIFY_TCP_BAD_LENGTH;
+  else memcpy(resp, b, *resp_len = n);
+  free(b);
+  return rc;
 }
 
 #ifdef KARIDNS_UNIT_TEST

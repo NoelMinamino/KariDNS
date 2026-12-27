@@ -14,6 +14,7 @@
 #   short     a message with the length 5                  empty     between the messages of the zone 300 with an OPT and no record (RFC 9103 7.9.1)
 #   slow      the zone, 1000 octets a second               noixfr    an IXFR: FORMERR; else the zone
 #   late      the zone, and stays connected for a minute without a word
+#   notify    answers a NOTIFY: "heard ZONE" in the log
 use strict;
 use warnings;
 use IO::Socket::INET;
@@ -109,6 +110,7 @@ sub serve {
         my $type = unpack('n', substr($m, $at + 1, 2));
         (my $shown = $z) =~ s/([\x01-\x3f])/./g;
         note('asked', substr($shown, 1, -1), $type);
+        if ($mode eq 'notify') { note('heard', substr($shown, 1, -1)); substr($m, 2, 1) = chr(ord(substr($m, 2, 1)) | 0x80); put($s, pack('n/a', $m)); next }
         if ($mode eq 'mute') { sleep 90; exit 0 }
         if ($mode eq 'short') { put($s, pack('n/a', "\0" x 5)); sleep 5; exit 0 }
         if ($type == 6) { put($s, pack('n/a', pack('n6', $id, 0x8400, 1, 1, 0, 0) . $q . rr($z, 6, "\3ns1$z" . "\1h$z" . pack('N5', 1, 3600, 2, 86400, 60)))); next }
