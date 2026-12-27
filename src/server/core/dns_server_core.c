@@ -8875,7 +8875,9 @@ int main(int argc, char **argv) {
     /* The wait is bounded: a child that does not end on SIGTERM (stuck in a database call, a start-up that missed the
      * signal) is killed after SHUTDOWN_KILL_MS, and at once by a second SIGTERM / SIGINT to the manager.  Those
      * signals are taken by the handler now (the mask was restored above), which counts them. */
-    const int shutdown_term_count = g_supervisor_term_count;
+    /* (the stop may have begun without one: a child that `pkill` signalled first, or that crashed.  The first SIGTERM is no second then: the Backend gets its time, for the clean
+     * checkpoint of the zone store too, and the exit status is that of a stop.  Before the first signal the count is 0) */
+    const int shutdown_term_count = g_supervisor_should_exit ? g_supervisor_term_count : 1;
     int64_t shutdown_start_ms = 0, kill_sent_ms = 0;
     /* 0.7: a Backend that is still in the stop of its zone store at SHUTDOWN_KILL_MS (stopshare_t; kids[0] is the Backend) is left out of the kill
      * then (be_wait) and killed at SHUTDOWN_STORE_KILL_MS, SHUTDOWN_KILL_MS after its store stop ended, or at once on a second SIGTERM / SIGINT */
@@ -8890,7 +8892,7 @@ int main(int argc, char **argv) {
         clock_gettime(CLOCK_MONOTONIC, &now_ts);
         int64_t now_ms = (int64_t)now_ts.tv_sec * 1000 + now_ts.tv_nsec / 1000000;
         if (shutdown_start_ms == 0) shutdown_start_ms = now_ms;
-        const bool again = g_supervisor_term_count != shutdown_term_count;
+        const bool again = g_supervisor_term_count > shutdown_term_count;
         const bool be_store = kids[0] != 0 && atomic_load_explicit(&g_stopshare->store_stop_pid, memory_order_acquire) == (int)kids[0];
         /* 0.8: after the first SIGKILL another one every 20 ms, to those that are left: a process that ends closes its descriptors, and a
          * close() that waits (dns_fd_guard.h) can come after the SIGKILL; the next one ends that wait */

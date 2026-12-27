@@ -188,6 +188,23 @@ for roc in yes no; do
         ! has "starts again" "$LOG" && [ ! -e "$REC" ] && ok "none was announced, and there is no record" || bad "a restart or a record" "$(tail -5 "$LOG")"
     done
 done
+# the stop begins with a child that got the signal first, and the SIGTERM for the manager comes while the Backend is still ending (it stands still here): that one is no second SIGTERM, which
+# would kill the Backend at once, in the clean checkpoint of its zone store too (exit status 137 in the CI, "the children first" above)
+conf "$T/k.conf" "pid-file \"$T/run/k.pid\";"
+check "the server answers" start "$T/3c.log"
+B=$(wait_kid kd-backend); V=$(wait_kid kd-router0)
+kill -STOP "$B"; kill -TERM "$V"
+i=0; while kari_poll i 200 && kari_alive "$V"; do sleep 0.05; i=$((i + 1)); done     # (the manager collects it)
+sleep 0.2; kill -TERM "$SRV"; sleep 1
+kari_alive "$B" && ! has "did not stop; killing it" "$LOG" && ok "a router ended first: the first SIGTERM to the manager kills nobody" || bad "the first SIGTERM killed the Backend" "$(tail -5 "$LOG")"
+kill -CONT "$B"
+check "the server ends" ended 20
+[ "$RC" = 0 ] && ok "exit status 0" || bad "exit status $RC"
+check "the server answers" start "$T/3d.log"
+B=$(wait_kid kd-backend)
+kill -STOP "$B"; kill -TERM "$SRV"; sleep 0.5; kill -TERM "$SRV"
+check "a second SIGTERM kills the Backend at once" ended 5
+has "did not stop; killing it" "$LOG" && ok "...and the log says so" || bad "no word about it" "$(tail -5 "$LOG")"
 
 echo "=== 4. a daemon, with a relative configuration file and a directory ==="
 mkdir "$T/start" "$T/work"
