@@ -108,9 +108,10 @@ sub serve {
         my $z = substr($m, 12, $at + 1 - 12);
         my $q = substr($m, 12, $at + 5 - 12);
         my $type = unpack('n', substr($m, $at + 1, 2));
-        (my $shown = $z) =~ s/([\x01-\x3f])/./g;
-        note('asked', substr($shown, 1, -1), $type);
-        if ($mode eq 'notify') { note('heard', substr($shown, 1, -1)); substr($m, 2, 1) = chr(ord(substr($m, 2, 1)) | 0x80); put($s, pack('n/a', $m)); next }
+        my ($shown, $o) = ('', 0);
+        while (my $k = ord(substr($z, $o, 1))) { $shown .= ($o ? '.' : '') . substr($z, $o + 1, $k); $o += $k + 1 }
+        note('asked', $shown, $type) if $mode ne 'notify';
+        if ($mode eq 'notify') { note('heard', $shown); substr($m, 2, 1) = chr(ord(substr($m, 2, 1)) | 0x80); put($s, pack('n/a', $m)); next }
         if ($mode eq 'mute') { sleep 90; exit 0 }
         if ($mode eq 'short') { put($s, pack('n/a', "\0" x 5)); sleep 5; exit 0 }
         if ($type == 6) { put($s, pack('n/a', pack('n6', $id, 0x8400, 1, 1, 0, 0) . $q . rr($z, 6, "\3ns1$z" . "\1h$z" . pack('N5', 1, 3600, 2, 86400, 60)))); next }

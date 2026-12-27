@@ -219,7 +219,7 @@ static void *prim_thread(void *arg) {
   while (!atomic_load(&p->stop)) {
     struct pollfd pf = { p->lfd, POLLIN, 0 };
     if (poll(&pf, 1, 20) != 1) continue;
-    const int fd = accept(p->lfd, NULL, NULL);
+    const int fd = accept4(p->lfd, NULL, NULL, SOCK_CLOEXEC);      /* (blocks, as the listener does not: that one has O_NONBLOCK, for another thread of the same one may have been faster) */
     if (fd < 0) continue;
     atomic_fetch_add(&p->conns, 1);
     char b[600];
@@ -280,7 +280,7 @@ static void prim_start(prim_t *p) {
       SSL_CTX_set_verify(p->ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
     }
   }
-  p->lfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  p->lfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
   if (bind(p->lfd, (struct sockaddr *)&a, sl) != 0 || listen(p->lfd, 128) != 0 || getsockname(p->lfd, (struct sockaddr *)&a, &sl) != 0) abort();
   p->port = ntohs(a.sin_port);
   if (pthread_create(&p->th, NULL, prim_thread, p) != 0) abort();
