@@ -245,6 +245,22 @@ static void db_reload_park(const ctrl_cmd_t *x, const char *view, const char *zo
   x->c->park_member = member != NULL;
 }
 
+/* The zones of the database with this name: how many views serve one (view: only that one; but: all others), and the first of them in *out.  A record that is hidden (the view says
+ * "database none;" now and the store still has it, or another zone of the view has the name) answers no query and is not counted; when there is nothing else the first of them is in *out, for
+ * the commands that say so.  out->view is "" when no view knows the name.  Every view is asked for itself: a hidden record says nothing about the next view. */
+static int db_zone_find(const zone_db_snapshot_t *snap, const char *view, const char *but, const char *zone, dbreg_info_t *out) {
+  int n = 0;
+  memset(out, 0, sizeof(*out));
+  for (size_t v = 0; snap && v < snap->view_count; v++) {
+    const char *const vn = snap->views[v].name;
+    dbreg_info_t i;
+    if (!vn || (view && strcasecmp(vn, view) != 0) || (but && strcasecmp(vn, but) == 0) || dbreg_find_info(vn, zone, &i, 1) <= 0) continue;
+    if (i.shadowed ? !out->view[0] : n == 0) *out = i;
+    if (!i.shadowed) n++;
+  }
+  return n;
+}
+
 /* D17-2 / B6a: a command about a zone that is not in karidns.conf, which may be a zone of the database.  Returns true
  * when it was answered (or the client was parked), false when there is no such DB zone ("zone not found").  The registry
  * is looked at without any wait for the loader; `reload` hands the request to the ingest thread and parks the client. */
@@ -269,16 +285,22 @@ static bool db_zone_command(const ctrl_cmd_t *x, const char *zone, const char *v
   release_config_snapshot(cfg);
   if (!enabled || !db_ingest_enabled()) return false;
   bool is_reload = strcmp(cmd, "reload") == 0;
-  dbreg_info_t info[2];
-  int n = dbreg_find_info(view_arg, zone, info, 2);
+  dbreg_info_t info;
+  zone_db_snapshot_t *vsnap = acquire_retained_zone_snapshot();
+  int n = db_zone_find(vsnap, view_arg, NULL, zone, &info);
+  if (vsnap) release_zone_snapshot(vsnap);
+  bool only_hidden = n == 0 && info.view[0];
   /* B6b: `reload <zone>` with several views that take database zones and none named asks every one of them: a mapping
    * (karidns_domain_views) may have moved the zone to another view, which only the loader can tell */
   bool all_views = false;
   char view[KARIDNS_VIEW_NAME_MAX];
   if (is_reload && !view_arg) {
     char why0[200];
-    all_views = db_ingest_pick_view(NULL, view, sizeof(view), why0, sizeof(why0)) && !view[0];
+    const bool some = db_ingest_pick_view(NULL, view, sizeof(view), why0, sizeof(why0));
+    all_views = some && !view[0];
+    if (some) only_hidden = false;        /* (a view that takes database zones may have got one of the name) */
   }
+  if (only_hidden) n = 1;                 /* the answer says that it is hidden */
   if (n >= 2 && !all_views) {
     char m[160];
     snprintf(m, sizeof(m), "ERROR zone exists in multiple views; specify view (e.g. '%s <zone> <view>')\n", cmd);
@@ -289,7 +311,7 @@ static bool db_zone_command(const ctrl_cmd_t *x, const char *zone, const char *v
   if (all_views) {
     /* view stays empty: dns_db_ingest.c asks every view that takes database zones */
   } else if (n == 1) {
-    snprintf(view, sizeof(view), "%s", info[0].view);
+    snprintf(view, sizeof(view), "%s", info.view);
   } else { /* not in the registry yet: a zone added to the database; ask the loader for it */
     char why[200];
     if (!db_ingest_pick_view(view_arg, view, sizeof(view), why, sizeof(why))) {
@@ -303,12 +325,12 @@ static bool db_zone_command(const ctrl_cmd_t *x, const char *zone, const char *v
     ctrl_say(x, CTL_ST_PRECONDITION, n ? "ERROR the zone is in several views: name the view for a condition on its serial\n" : "ERROR the zone has no serial yet\n");
     return true;
   }
-  if (n == 1 && !ctrl_serial_ok(x, info[0].serial)) return true;
+  if (n == 1 && !ctrl_serial_ok(x, info.serial)) return true;
   if (is_reload) {
     db_reload_park(x, view, zone, force, tmo, NULL);
     return true;
   }
-  const dbreg_info_t *zi = &info[0];
+  const dbreg_info_t *zi = &info;
   if (strcmp(cmd, "rollback") == 0) {
     zone_db_snapshot_t *rbsnap = acquire_retained_zone_snapshot();
     bool rbheld = false;
@@ -646,17 +668,10 @@ STATIC_TEST int obspage_select(zone_db_snapshot_t *snap, const char *pattern, co
 
 /* ---- the commands ---- */
 
-/* does the view serve a zone of the database with this name?  A hidden one (the view says "database none;" now and the store still has its record, or the catalog's member still has the name) is none */
-static bool db_zone_served(const char *view, const char *zone) {
-  dbreg_info_t info[1];
-  return dbreg_find_info(view, zone, info, 1) > 0 && !info[0].shadowed;
-}
-
-/* ... and is there one in another view than that of the member lr?  Every view is asked for itself: a hidden one says nothing about the next */
+/* does another view than that of the member lr serve a zone of the database with its name? */
 static bool db_zone_elsewhere(const zone_db_snapshot_t *snap, const zone_lookup_result_t *lr, const char *zone) {
-  for (size_t v = 0; v < snap->view_count; v++)
-    if (snap->views[v].name && strcasecmp(snap->views[v].name, lr->view_name) != 0 && db_zone_served(snap->views[v].name, zone)) return true;
-  return false;
+  dbreg_info_t info;
+  return db_zone_find(snap, NULL, lr->view_name, zone, &info) > 0;
 }
 
 /* The zone that a command names: lookup_zone_across_views(), and what the database says about a name that a catalog lists too (D17-1: the zone of the database wins in its view).
@@ -664,7 +679,8 @@ static bool db_zone_elsewhere(const zone_db_snapshot_t *snap, const zone_lookup_
 static int ctrl_find_zone(const ctrl_cmd_t *x, zone_db_snapshot_t *snap, server_config_t *cfg, const char *zone, zone_lookup_result_t *lr) {
   const int n = lookup_zone_across_views(snap, cfg, zone, x->view_arg, lr);
   if (n != 1 || lr->zcfg || !cfg->database.enabled || !db_ingest_enabled()) return n;
-  if (db_zone_served(lr->view_name, zone)) return 0;
+  dbreg_info_t info;
+  if (db_zone_find(snap, lr->view_name, NULL, zone, &info) > 0) return 0;
   return !x->view_arg && strcmp(x->cmd, "reload") != 0 && db_zone_elsewhere(snap, lr, zone) ? 2 : 1;
 }
 

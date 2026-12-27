@@ -6,7 +6,8 @@
 #   D  with a database: a member is asked for there too when it is reloaded, its own answer stays; a zone of the database in another view makes the name ambiguous; one that comes with the
 #      name of a member is found by `reload`; a condition on the serial needs the view then (SKIP without sqlite3 and karidns-dbloader)
 #   E  views that had zones of the database and say `database none;` now, with a zone store that still has their records: the member counts, after a reload and after a restart; the zone of
-#      the database in the last view is seen behind a hidden record in the first one
+#      the database in the last view is seen behind a hidden record in the first one.  A name that only the database has is that of the one view that serves it, also for a zone that comes
+#      later; it is hidden when no view takes zones from the database any more
 # SKIP (exit 0) without FreeBSD or root.  About 60 s.
 set -u
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -190,7 +191,7 @@ if ! command -v sqlite3 > /dev/null 2>&1 || ! [ -x "$LOADER" ] || ! "$LOADER" --
 
     echo "== E: views that no longer take zones from the database"
     ctrl_stop || fail "the server does not end"
-    addzone hid.test 50
+    addzone hid.test 50; addzone solo.test 60
     DBS=$(echo "$DBO" | sed "s|store none;|store \"$W/store\";|")
     none() { _s=$1; shift; conf "$DBS"; for _v in "$@"; do sed -i '' -e "s/^view \"$_v\" {/& database none;/" "$W/s.conf"; done; [ "$(grep -c 'database none;' "$W/s.conf")" = $# ] && [ -n "$_s" ] || fail "$_s: s.conf"; }
     none "the first start"; start && kari_wait_log "$W/s.log" "\[DB\] initial load complete" 30 || fail "the server with a store does not start: $(tail -8 "$W/s.log")"
@@ -205,12 +206,35 @@ if ! command -v sqlite3 > /dev/null 2>&1 || ! [ -x "$LOADER" ] || ! "$LOADER" --
         member "$w"
         for op in zonestatus retransfer notify rollback; do is "$w: a member, and a zone of the database in the last view" "$MV" $op hid.test; done
         is "$w: the zone of the database" "OK serial=50 " zonestatus hid.test sharing
+        # a zone of the database alone: one view serves it, two have hidden records
+        is "$w: solo.test: zonestatus" "OK serial=60 refresh=0 source=database view=sharing " zonestatus solo.test
+        # (rollback first: the NOTIFY brings the zone into memory)
+        is "$w: ... rollback" "ERROR the zone is in the zone store and not in memory" rollback solo.test
+        is "$w: ... retransfer" "ERROR zone is a primary zone from the database" retransfer solo.test; is "$w: ... notify" "OK" notify solo.test
+        is "$w: ... reload" "OK zone solo.test. (view sharing): unchanged, serial 60" reload solo.test
+        is "$w: ... in a view where it is hidden" "OK serial=60 refresh=0 source=database view=inner id=5 result=shadowed (the view says" zonestatus solo.test inner
+        if [ -z "$NOPQ" ]; then
+            op 0 'view sharing\): unchanged, serial 60' "$w: ... reload-zone" reload-zone '"zone":"solo.test"'
+            op 0 'view sharing\): unchanged, serial 60' "$w: ... with its serial" reload-zone '"zone":"solo.test","if_serial":60'
+            op 1 '"status":"precondition".*serial 60, not 61' "$w: ... with another serial" reload-zone '"zone":"solo.test","if_serial":61'
+        fi
         [ "$w" = "after a restart" ] || { ctrl_stop || fail "the server does not end"; start stored || fail "the server does not start again"; here "after a restart"; }
     done
     # no view at all is left with it: the hidden records make no name ambiguous
     sql "DELETE FROM records WHERE name = 'hid.test'; DELETE FROM domains WHERE name = 'hid.test'"
     is "the zone leaves the database" "OK zone hid.test. (view sharing): deleted" reload hid.test sharing
     is "a member beside hidden records: zonestatus" "OK serial=7 " zonestatus hid.test; is "... retransfer" "OK" retransfer hid.test; is "... reload" "OK reloaded (slave)" reload hid.test
+    # hidden records alone, and then a new zone in the view that takes zones from the database
+    sql "DELETE FROM records WHERE name = 'solo.test'; DELETE FROM domains WHERE name = 'solo.test'"
+    is "solo.test leaves the database" "OK zone solo.test. (view sharing): deleted" reload solo.test
+    _o=$(kc zonestatus solo.test); case $_o in *"result=shadowed (the view says "*) pass "only hidden records: $_o" ;; *) fail "only hidden records: $_o" ;; esac
+    is "... reload looks where the database is used" "ERROR zone not found (it is not in the database of view sharing)" reload solo.test
+    [ -n "$NOPQ" ] || op 1 '"status":"precondition".*no serial yet' "... and there is no serial" reload-zone '"zone":"solo.test","if_serial":60'
+    addzone solo.test 61; is "... and finds a new zone there" "OK zone solo.test. (view sharing): applied, serial 61" reload solo.test
+    is "... which is the one that is meant" "OK serial=61 " zonestatus solo.test
+    none "no view" inner outer sharing; is "reconfig" "OK" reconfig
+    _o=$(kc zonestatus solo.test); case $_o in *"result=shadowed (the view says "*) pass "no view takes zones from the database: $_o" ;; *) fail "no view takes zones from the database: $_o" ;; esac
+    is "... notify" "ERROR zone is not served from the database (the view says" notify solo.test
 fi
 ctrl_stop && pass "the server ends" || fail "the server does not end"
 echo "$CHECKS checks, $FAILS failed"
