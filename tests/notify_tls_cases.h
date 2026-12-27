@@ -318,7 +318,7 @@ static void test_peer_tls(void) {
     g_peer_test_ahead_ms += 11 * 60 * 1000;                /* ... until the old ones are forgotten */
     const int l0 = g_log_tls;
     peer_tls_refused(true, "a.example.", "198.51.100.1 port 853", "x", &old);
-    assert(g_log_tls == l0 + 1);
+    assert(g_log_tls == l0 + 1 && !strstr(g_log_tls_line, "times"));      /* (its number begins again) */
     /* no connection: that is the peer's, and karidns-tls hears nothing of it */
     atomic_store(&g_broker_on, 0);
     assert(po_is(po_start("named"), PEER_UNREACHABLE, 0) && nl_dial(20) == -1);

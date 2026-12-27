@@ -126,7 +126,7 @@ my @m = (
     ['notify', 'said: a NOTIFY over TLS is in the log as one over TCP', $N, '  if (peer_over(conn, NULL)[0]) snprintf', '  if (0) snprintf'],
     ['axfr', 'said: the reason stays after a refresh without one', $A, '  if (ctx->entry && zone_x(ctx->entry)) atomic_store_explicit(&zone_x(ctx->entry)->tls_why, NULL, memory_order_relaxed);', ''],
     ['axfr', 'said: zonestatus has no reason', $A, '  if (x) atomic_store_explicit(&x->tls_why, no->text, memory_order_relaxed);', '  (void)x;'],
-    ['axfr', 'said: an answer over TCP was verified', $A, 'tls ? ctx->over_check : 0', 'ctx->over_check ? ctx->over_check : TLS_CHECK_CA_NAME'],
+    ['axfr', 'said: an answer over TCP was verified', $A, 'tls ? ctx->over_check : 0', 'ctx->over_check ? ctx->over_check : 2'],
     ['axfr', 'said: one that did not answer was verified', $A, '  if ((r == XFR_R_TRANSFERRED || r == XFR_R_UPTODATE) && ctx->entry) {', '  if (ctx->entry) {'],
     ['core', 'said: zonestatus of a zone without tls', 'src/server/core/dns_server_core.c', 'any = any || c->prim[i].via.way == PEER_TLS;', 'any = true;'],
 );
