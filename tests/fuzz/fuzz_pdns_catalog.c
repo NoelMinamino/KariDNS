@@ -187,7 +187,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                 pdns_zone_free(z);
             }
         } else {
-            trap_if(fr != -2);                                             /* a refusal is "no usable SOA" and says why */
+            trap_if(fr != -2);                                             /* a refusal (no usable SOA, the name is too long) says why */
             trap_if(err[0] == '\0');
         }
     }
