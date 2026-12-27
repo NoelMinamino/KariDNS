@@ -69,7 +69,7 @@ static tls_link_t *link_new(tls_end_t *e, uint32_t epoch) {
     tls_link_t *const l = &e->link[i];
     if (atomic_load_explicit(&l->used, memory_order_acquire)) continue;
     atomic_store_explicit(&l->used, true, memory_order_relaxed);
-    atomic_store_explicit(&l->gone, false, memory_order_relaxed);
+    atomic_store_explicit(&l->gone, true, memory_order_relaxed);      /* (nobody gets it by tls_link_try() before tls_peers_link()) */
     atomic_store_explicit(&l->bad, TLS_OK, memory_order_relaxed);
     l->epoch = epoch;
     l->map = NULL;

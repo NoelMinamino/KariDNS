@@ -55,7 +55,7 @@ void syslog(int priority, const char *format, ...) { (void)priority; (void)forma
 #include "tls_place_model.h"
 
 static void test_model(void) {
-  static const char *const left_out[PM_RULES] = { "", "the number of the link goes back", "a user from 0", "no look at rel", "a slot is free before it is unmapped", "a link without a user" };
+  static const char *const left_out[PM_RULES] = { "", "the number of the link goes back", "a user from 0", "no look at rel", "a slot is free before it is unmapped", "a link without a user", "a link is there for threads before its bells are watched" };
   const char *why;
   printf("[the model]\n");
   const size_t n = pm_all(PM_AS_IS, 2, 2, &why);
@@ -66,6 +66,7 @@ static void test_model(void) {
     CHECK(pm_all(r, 2, 2, &why) == 0);
     printf("  %s: %s\n", left_out[r], why ? why : "NOT FOUND");
   }
+  CHECK(pm_sleep(true, 0, 0, false, false, false) && !pm_sleep(false, 0, 0, false, false, false));      /* (a place whose socket was lost, and the last look before the sleep) */
 }
 
 /* ---- the manager, and karidns-tls ---- */
@@ -143,7 +144,7 @@ static tls_peer_t *up(rig_t *r) {
   const tls_up_msg_t u = up_for(&w);
   tls_up_msg_t got;
   tls_peer_t *const p = dialed(r, &w);
-  CHECK(tls_pf_up(&r->f, p->i, &u) == 1 && tls_peer_up(p, &got) && memcmp(&got, &u, sizeof(u)) == 0);
+  CHECK(tls_pf_up(&r->f, p->i, &u) == 1 && tls_peer_up(p, &got, INT64_MAX) && memcmp(&got, &u, sizeof(u)) == 0);
   (void)tls_pf_rings(&r->f);
   return p;
 }
@@ -169,6 +170,7 @@ static void test_take(void) {
   CHECK(tls_peer_take(false, false, &why) == NULL && why == TLS_E_LINK && !tls_peer_room(false, false, &why) && why == TLS_E_LINK);
   tls_link_t *const l = rig_new(&r);
   CHECK(tls_peer_take(false, false, &why) == NULL && why == TLS_E_LINK);      /* (kd-tls has not said that it is there) */
+  CHECK(!tls_link_try(l) && atomic_load(&l->users) == 1);      /* (nor for a thread that knows the slot since the link before) */
   tls_peers_link(l);
   tls_peer_t *x[32], *n[16];
   CHECK((n[0] = tls_peer_take(true, true, &why)) != NULL && n[0]->i == 47);      /* (not one of those for transfers, also when they are free; first those that only it may have) */
@@ -219,7 +221,34 @@ static void test_take(void) {
   tls_peer_give(n[0]);
   link_down(s);
   rig_free(&r);
+  /* the fewest: one for each */
+  unsigned all, unknown;
+  g_tls_cli.n = 2;
+  tls_peer_notify_places(&all, &unknown);
+  CHECK(all == 1 && unknown == 1);
+  tls_link_t *const two = rig_new(&r);
+  tls_peers_link(two);
+  CHECK((x[0] = tls_peer_take(false, false, &why)) != NULL && x[0]->i == 0 && tls_peer_take(false, false, &why) == NULL && (n[0] = tls_peer_take(true, false, &why)) != NULL && n[0]->i == 1);
+  tls_peer_give(x[0]);
+  tls_peer_give(n[0]);
+  /* a socket that was lost on its way (the message is thrown away here): the place that its thread leaves is work, once karidns-tls takes sockets */
+  CHECK((x[0] = tls_peer_take(false, false, &why)) != NULL && tls_peer_dial(x[0], &w, g_sock[0]));
+  int fd;
+  if (tls_recv_fds(r.k.chan, &m, sizeof(m), &fd, 1) == 1) close(fd);
+  r.f.open = true;
+  CHECK(!tls_pf_work(&r.f) && r.f.used == 0);
+  tls_peer_give(x[0]);
+  CHECK(tls_pf_work(&r.f) && tls_pf_lost(&r.f, 0));
+  r.f.open = false;
+  CHECK(!tls_pf_work(&r.f));
+  tls_pf_give_lost(&r.f, 0);
+  r.f.open = true;
+  CHECK(!tls_pf_work(&r.f));
+  link_down(two);
+  rig_free(&r);
   g_tls_cli.n = TLS_PEER_PLACES;
+  tls_peer_notify_places(&all, &unknown);
+  CHECK(all == 16 && unknown == 12);
 }
 
 /* ---- the course ---- */
@@ -367,7 +396,7 @@ static void test_up(void) {
     }
     tls_peer_t *const p = dialed(&r, c[k].w);
     CHECK(tls_pf_up(&r.f, p->i, &u) == 1);
-    const bool ok = tls_peer_up(p, &got);
+    const bool ok = tls_peer_up(p, &got, INT64_MAX);
     if (ok != c[k].ok) printf("  case %zu\n", k);
     CHECK(ok == c[k].ok && (ok || p->why == TLS_E_CHECKED));
     const uint8_t q[12] = { 0 };
@@ -377,12 +406,12 @@ static void test_up(void) {
   /* no UP: the reason, with its number */
   tls_peer_t *p = dialed(&r, &name);
   tls_pf_end(&r.f, p->i, TLS_E_EXPIRED, 1764547200);
-  CHECK(!tls_peer_up(p, &got) && p->why == TLS_E_EXPIRED && p->note == 1764547200);
+  CHECK(!tls_peer_up(p, &got, INT64_MAX) && p->why == TLS_E_EXPIRED && p->note == 1764547200);
   given(&r, p);
   /* ... and a karidns-tls that says nothing at all */
   p = dialed(&r, &name);
   g_tls_test_peer_up_ms = 50;
-  CHECK(!tls_peer_up(p, &got) && p->why == TLS_E_TIME);
+  CHECK(!tls_peer_up(p, &got, INT64_MAX) && p->why == TLS_E_TIME);
   g_tls_test_peer_up_ms = 12000;
   given(&r, p);
   link_down(l);
@@ -432,7 +461,7 @@ static void test_hostile_tls(void) {
     }
     uint32_t len = 0;
     tls_up_msg_t *const got = malloc(sizeof(*got));      /* (as long as an UP is, and no longer) */
-    const bool bad = (k == 4 ? !tls_peer_up(p, got) : tls_peer_step(p, buf, &len) == -1) && p->why == TLS_E_RULES && tls_peers_tick(l, 2) != TLS_OK;
+    const bool bad = (k == 4 ? !tls_peer_up(p, got, INT64_MAX) : tls_peer_step(p, buf, &len) == -1) && p->why == TLS_E_RULES && tls_peers_tick(l, 2) != TLS_OK;
     free(got);
     if (!bad) printf("  %s\n", name[k]);
     CHECK(bad);
@@ -731,7 +760,7 @@ static void *st_thread(void *arg) {
     const uint32_t i = p->i, use = p->use;
     const uint8_t q[40] = { (uint8_t)i, (uint8_t)use };
     uint32_t n = 0, len = 0;
-    if (tls_peer_dial(p, &w, g_sock[0]) && round % 17 != 0 && tls_peer_up(p, &u) && tls_peer_send(p, q, sizeof(q))) {
+    if (tls_peer_dial(p, &w, g_sock[0]) && round % 17 != 0 && tls_peer_up(p, &u, INT64_MAX) && tls_peer_send(p, q, sizeof(q))) {
       while ((len = tls_peer_read(p, buf, 20000, 0)) > 0) {
         bool ok = len == st_len(use, n);
         for (uint32_t k = 0; ok && k < len; k++) ok = buf[k] == st_octet(i, use, n, k);

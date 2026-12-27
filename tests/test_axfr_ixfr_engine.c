@@ -97,8 +97,10 @@ static int g_mock_broker_queue[8];
 static int g_mock_broker_qn = 0, g_mock_broker_qi = 0;
 static struct { char ip[64]; int port; int has_src; uint8_t src[16]; } g_conn_log[8];
 static int g_conn_n = 0;
+static server_config_t *g_conn_reload;     /* a reload during this connection */
 int broker_connect(int family, int type, struct sockaddr *addr, size_t addr_len) {
     (void)type; (void)addr_len;
+    if (g_conn_reload) atomic_store_explicit(&g_config_db.active, g_conn_reload, memory_order_release);
     if (g_conn_n < 8) {
         if (family == AF_INET) {
             inet_ntop(AF_INET, &((struct sockaddr_in *)addr)->sin_addr, g_conn_log[g_conn_n].ip, sizeof(g_conn_log[g_conn_n].ip));
@@ -3706,6 +3708,36 @@ static void test_axfr_background_thread_error_cleanup(void) {
     pthread_t th;
     assert(pthread_create(&th, NULL, axfr_bg_thread_func, ctx) == 0);
     pthread_join(th, NULL);
+
+    /* 0.8 A3: a reload since the primaries were read: this one may have a `tls` or another key now.  It is not asked, and the zone looks again at the next tick, with the new configuration */
+    static zone_db_entry_t entry;
+    static server_config_t next_cfg;
+    server_config_t *const cfg0 = atomic_load(&g_config_db.active);
+    for (int old = 0; old < 3; old++) {                    /* 0: none, 1: before the first primary, 2: while the first one is asked, which fails */
+        memset(&entry, 0, sizeof(entry));
+        entry.domain = "bgerr.example.";
+        entry.serial = 5;
+        atomic_init(&entry.is_transferring, true);
+        atomic_init(&entry.next_check, time(NULL) + 3600);
+        ctx = calloc(1, sizeof(axfr_bg_ctx_t));
+        ctx->nprim = 2;
+        for (int i = 0; i < 2; i++) {
+            snprintf(ctx->prim[i].ip, sizeof(ctx->prim[i].ip), "192.0.2.%d", 1 + i);
+            ctx->prim[i].port = 5353;
+            ctx->prim[i].via.way = PEER_PLAIN;
+        }
+        strlcpy(ctx->domain, "bgerr.example.", sizeof(ctx->domain));
+        ctx->entry = &entry;
+        ctx->gen = peer_conf_gen() + (old == 1);
+        next_cfg.generation = ctx->gen + 1;
+        g_conn_reload = old == 2 ? &next_cfg : NULL;
+        g_conn_n = 0;
+        assert(pthread_create(&th, NULL, axfr_bg_thread_func, ctx) == 0);
+        pthread_join(th, NULL);
+        g_conn_reload = NULL;
+        atomic_store(&g_config_db.active, cfg0);
+        assert(g_conn_n == (old == 0 ? 2 : old == 1 ? 0 : 1) && (atomic_load(&entry.next_check) <= time(NULL) + 1) == (old > 0));
+    }
     printf("  -> axfr bg thread error cleanup passed.\n");
 }
 

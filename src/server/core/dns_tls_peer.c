@@ -49,6 +49,8 @@ int tls_peers_kq_of(uint32_t i) { return g_peer[i].kq; }
 
 void tls_peers_link(tls_link_t *l) {
   for (uint32_t i = 0; i < TLS_PEER_PLACES; i++) g_peer[i].owed = 0;
+  /* its bells are watched: now a thread may have it, also one that has known the slot since the link that was in it before (tls_link_try()) */
+  atomic_store_explicit(&l->gone, false, memory_order_release);
   atomic_store_explicit(&g_cur, l, memory_order_release);
 }
 
@@ -98,8 +100,11 @@ static void words_clear(tls_pmem_t *m, uint32_t use) {
   atomic_store_explicit(&m->use.v, use, memory_order_release);      /* release: karidns-tls, which looks for the use of the message here first, sees the others as 0 */
 }
 
+/* Of n places a third, and one at least */
+static uint32_t notify_places(uint32_t n) { return n >= 3 ? n / 3 : n / 2; }
+
 void tls_peer_notify_places(unsigned *all, unsigned *unknown) {
-  const uint32_t n = g_tls_cli.n > 0 ? g_tls_cli.n / 3 : TLS_PEER_NOTIFIES;      /* (none: the first one that is tried says why) */
+  const uint32_t n = g_tls_cli.n > 0 ? notify_places(g_tls_cli.n) : TLS_PEER_NOTIFIES;      /* (none: the first one that is tried says why) */
   *all = n;
   *unknown = n - n / 4;
 }
@@ -108,7 +113,7 @@ void tls_peer_notify_places(unsigned *all, unsigned *unknown) {
  * times, and then it is full */
 #define TAKE_PASSES 3
 static tls_peer_t *find_place(tls_link_t *l, bool notify, bool known, bool look, int *why) {
-  const uint32_t n = g_tls_cli.n, nn = n / 3, from = notify ? n - nn : 0, to = !notify ? n - nn : known ? n : n - nn / 4;
+  const uint32_t n = g_tls_cli.n, nn = notify_places(n), from = notify ? n - nn : 0, to = !notify ? n - nn : known ? n : n - nn / 4;
   *why = TLS_E_FULL;
   for (uint32_t c = 0; c < TAKE_PASSES * (to - from); c++) {
     const uint32_t k = from + c % (to - from);
@@ -256,9 +261,10 @@ static bool as_wanted(const tls_dial_msg_t *w, const tls_up_msg_t *u) {
   return w->check == TLS_CHECK_NONE || (w->host[0] && strncmp(u->host, w->host, sizeof(u->host)) == 0);
 }
 
-bool tls_peer_up(tls_peer_t *p, tls_up_msg_t *up) {
+bool tls_peer_up(tls_peer_t *p, tls_up_msg_t *up, int64_t until) {
   uint32_t len;
-  if (!next(p, (uint8_t *)up, &len, 0, dns_mono_ms() + TLS_PEER_UP_MS)) {
+  const int64_t most = dns_mono_ms() + TLS_PEER_UP_MS;
+  if (!next(p, (uint8_t *)up, &len, 0, until < most ? until : most)) {
     if (p->why == TLS_E_UNTIL) p->why = TLS_E_TIME;
     return false;
   }

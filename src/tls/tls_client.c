@@ -27,7 +27,7 @@
 #define ROUNDS 16                          /* reads of one connection before the others get their turn */
 #define SOCKET_READS 64                    /* the same for the reads from its socket: OpenSSL goes on inside one call as long as records come that give nothing to us (tls_proxy.c) */
 #define EVENTS 128
-#define PROFILES 17                        /* KARIDNS_TLS_PROFILES_MAX, and "ephemeral" */
+#define PROFILES 33                        /* "ephemeral", KARIDNS_TLS_PROFILES_MAX, and as many again: those of a new set come before the ones that it does not have any more go (end_of_set()) */
 
 enum { ID_STOP = 1 };
 #ifdef KARIDNS_UNIT_TEST
@@ -84,6 +84,7 @@ struct tls_client {
   tls_pfront_t f;
   call_t call[TLS_PEER_PLACES];
   profile_t prof[PROFILES];                /* [0]: "ephemeral" */
+  bool set_lost;                           /* a message of the set was lost */
   uint32_t set_refused;
   tls_sleeper_t sleeper;
 };
@@ -144,9 +145,9 @@ static void profile_load(tls_client_t *p, const tls_ctx_msg_t *m, const int *fds
   q->ca_path = m->ca_path;
   snprintf(q->host, sizeof(q->host), "%s", m->host);
   if (!ctx) {
-    count(&p->c.shm->reload_errors);
+    if (!m->missing) count(&p->c.shm->reload_errors);      /* (else the manager has counted it, and has said it) */
     p->set_refused++;
-    if (!m->missing) tls_log(LOG_ERR, "(tls.cert.refused) tls '%s': %s; %s", m->name, err, same ? "what was loaded before stays in use" : "it cannot be used until a reload loads good files");      /* (else the manager has said it) */
+    if (!m->missing) tls_log(LOG_ERR, "(tls.cert.refused) tls '%s': %s; %s", m->name, err, same ? "what was loaded before stays in use" : "it cannot be used until a reload loads good files");
     if (same) return;
   }
   SSL_CTX_free(q->ctx);
@@ -165,15 +166,17 @@ static void end_of_set(tls_client_t *p, const tls_ctx_msg_t *m) {
   for (int i = 1; i < PROFILES; i++) {
     profile_t *const q = &p->prof[i];
     if (!q->name[0]) continue;
-    if (!(q->bit & m->listeners)) profile_drop(q);
-    else if (!q->ctx) down |= q->bit;
+    /* (a set that lost a message drops nothing: the statement of that one is still here, and its bit may be another one's now) */
+    if (!(q->bit & m->listeners) && !p->set_lost) profile_drop(q);
+    else if (!q->ctx) down |= q->bit & m->listeners;
   }
+  p->set_lost = false;
   atomic_store_explicit(&p->c.shm->listeners_down, down, memory_order_relaxed);
   atomic_store_explicit(&p->c.shm->set_refused, m->refused + p->set_refused, memory_order_relaxed);
   atomic_store_explicit(&p->c.shm->set_seq, m->seq, memory_order_release);
   p->set_refused = 0;
   if (p->committed) return;
-  p->committed = true;                     /* (sockets may have come already: they waited in the channel, and the new watch says so) */
+  p->committed = p->f.open = true;                     /* (sockets may have come already: they waited in the channel, and the new watch says so) */
   if (!watch(p, (uintptr_t)p->c.chan_fd, EVFILT_READ, EV_ADD, NULL)) tls_log(LOG_ERR, "the server's connections cannot be watched: %s", strerror(errno));
   tls_log(LOG_INFO, "ready for at most %u connections to primaries and NOTIFY targets", p->c.places);
 }
@@ -184,6 +187,7 @@ static void cert_messages(tls_client_t *p) {
   while ((n = tls_recv_fds(p->c.cert_fd, &m, sizeof(m), fds, 3)) != -1 || tls_thrown_away()) {
     if (n < 0) {                           /* (which one it was is lost with it: the set is not complete, whatever its end says) */
       p->set_refused++;
+      p->set_lost = true;
       count(&p->c.shm->reload_errors);
       tls_log(LOG_ERR, "(tls.cert.refused) the files of a tls statement did not come: %s; what was loaded before stays in use", n == -1 ? strerror(errno) : "not a message of this version");
       continue;

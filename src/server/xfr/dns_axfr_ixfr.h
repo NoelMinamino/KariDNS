@@ -59,6 +59,8 @@ typedef struct {
    * it was only that the primary could not be reached: said at info, and at error only when every primary of the zone failed */
   const char *fail_why[XFR_PRIMARIES_MAX];
   bool fail_unreachable[XFR_PRIMARIES_MAX];
+  uint64_t gen;               /* peer_conf_gen() of the configuration that the primaries come from */
+  bool outdated;              /* another one came into force meanwhile: the primaries that were not asked yet are asked with that one, at the next tick */
 } axfr_bg_ctx_t;
 
 static inline bool ctx_request_ixfr(const axfr_bg_ctx_t *c, const xfr_primary_t *p) {

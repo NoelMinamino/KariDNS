@@ -16,6 +16,13 @@
 #define PEER_EXCHANGE_MAX 1024      /* the longest message of peer_exchange(): a signed NOTIFY */
 #define PEER_DIFFER_MS 60000        /* so long karidns-tls may have other settings than the configuration (a reload has not reached it yet); from then on it is a failure, and the next primary is asked */
 
+#ifdef KARIDNS_UNIT_TEST
+int64_t g_peer_test_ahead_ms;              /* tests: the clock of the time limits that are longer than a connection is so much ahead */
+static int64_t peer_now(void) { return dns_mono_ms() + g_peer_test_ahead_ms; }
+#else
+static int64_t peer_now(void) { return dns_mono_ms(); }
+#endif
+
 struct peer_conn_s {
   int fd;                                  /* -1: `tls` */
   tls_peer_t *tls;                         /* NULL: a socket, or the place was given back */
@@ -34,6 +41,15 @@ const char *peer_why_text(peer_why_t why) {
     case PEER_NO_TLS: return "TLS is not possible";
   }
   return "?";
+}
+
+uint64_t peer_conf_gen(void) {
+  rcu_aux_read_lock();
+  server_config_t *const cfg = acquire_config_snapshot();
+  const uint64_t gen = cfg ? cfg->generation : 0;
+  if (cfg) release_config_snapshot(cfg);
+  rcu_aux_read_unlock();
+  return gen;
 }
 
 /* The connection of the broker, whoever uses it then */
@@ -78,23 +94,44 @@ static bool wanted(const char *name, const struct sockaddr_storage *to, tls_dial
   return no->text == NULL;
 }
 
-/* Has karidns-tls had other settings for too long?  now 0: it has not */
-static bool differs_for_long(int64_t now) {
-  static _Atomic int64_t since;            /* (one for all statements: they come with one reload) */
-  int64_t s = atomic_load_explicit(&since, memory_order_relaxed);
+/* Has karidns-tls had other settings for the tls statement of this name for too long?  now 0: it has not.  Each statement has its own time: another one that works says nothing about it.  While it lasts the
+ * peers are asked again every second, so a time that nobody has asked about for GAP is an old one */
+#define DIFFER_N 32                         /* (more than there can be statements) */
+#define DIFFER_GAP_MS 10000
+static bool differs_for_long(const char *name, int64_t now) {
+  static struct { _Atomic uint64_t key; _Atomic int64_t since, last; } d[DIFFER_N];
+  char low[sizeof(((peer_via_t *)0)->tls)];
+  size_t i = 0;
+  for (; name[i] && i < sizeof(low) - 1; i++) low[i] = (char)(name[i] >= 'A' && name[i] <= 'Z' ? name[i] + 32 : name[i]);
+  low[i] = '\0';
+  const uint64_t key = (uint64_t)calc_fnv1a_str(low) | 1ull << 32;
+  int at = -1;
+  for (int k = 0; k < DIFFER_N && at < 0; k++)
+    if (atomic_load_explicit(&d[k].key, memory_order_relaxed) == key) at = k;
   if (now == 0) {
-    if (s) atomic_store_explicit(&since, 0, memory_order_relaxed);
+    if (at >= 0) atomic_store_explicit(&d[at].since, 0, memory_order_relaxed);
     return false;
   }
-  if (s == 0) atomic_store_explicit(&since, s = now, memory_order_relaxed);
+  for (int k = 0; k < DIFFER_N && at < 0; k++) {
+    uint64_t had = atomic_load_explicit(&d[k].key, memory_order_relaxed);
+    if (had != 0 && now - atomic_load_explicit(&d[k].last, memory_order_relaxed) < DIFFER_GAP_MS) continue;
+    if (atomic_compare_exchange_strong_explicit(&d[k].key, &had, key, memory_order_relaxed, memory_order_relaxed) || had == key) {
+      atomic_store_explicit(&d[k].since, 0, memory_order_relaxed);
+      at = k;
+    }
+  }
+  if (at < 0) return true;                 /* (cannot be) */
+  const int64_t last = atomic_exchange_explicit(&d[at].last, now, memory_order_relaxed);
+  int64_t s = atomic_load_explicit(&d[at].since, memory_order_relaxed);
+  if (s == 0 || now - last >= DIFFER_GAP_MS) atomic_store_explicit(&d[at].since, s = now, memory_order_relaxed);
   return now - s >= PEER_DIFFER_MS;
 }
 
-static peer_why_t tls_failed(int why, uint64_t note, peer_fail_t *no) {
+static peer_why_t tls_failed(const char *name, int why, uint64_t note, peer_fail_t *no) {
   no->tls = why;
   no->note = note;
   no->text = tls_peer_why_text(why);
-  if (why == TLS_E_LINK || why == TLS_E_FULL || (why == TLS_E_SETTINGS && !differs_for_long(dns_mono_ms()))) return PEER_LATER;
+  if (why == TLS_E_LINK || why == TLS_E_FULL || (why == TLS_E_SETTINGS && !differs_for_long(name, peer_now()))) return PEER_LATER;
   return PEER_NO_TLS;
 }
 
@@ -117,9 +154,10 @@ static peer_why_t open_tls(peer_conn_t *c, const char *name, const struct sockad
   tls_dial_msg_t w;
   tls_up_msg_t up;
   int why;
+  const int64_t up_until = who != PEER_FOR_TRANSFER && o->connect_timeout_ms > 0 ? dns_mono_ms() + o->connect_timeout_ms : INT64_MAX;
   if (!wanted(name, to, &w, no)) return PEER_NO_TLS;
   /* is there a place at all?  It is taken when the connection is there: a peer that does not answer must not hold one */
-  if (!place(who, NULL, &why)) return tls_failed(why, 0, no);
+  if (!place(who, NULL, &why)) return tls_failed(name, why, 0, no);
   tcp_sockopts_t t = *o;
   t.for_tls = 1;
   const int fd = open_socket(to, &t);
@@ -131,13 +169,13 @@ static peer_why_t open_tls(peer_conn_t *c, const char *name, const struct sockad
   tls_peer_t *p;
   const bool passed = place(who, &p, &why) && tls_peer_dial(p, &w, fd);
   close(fd);
-  if (!p) return tls_failed(why, 0, no);
-  if (passed && tls_peer_up(p, &up)) {
-    (void)differs_for_long(0);
+  if (!p) return tls_failed(name, why, 0, no);
+  if (passed && tls_peer_up(p, &up, up_until)) {
+    (void)differs_for_long(name, 0);
     c->tls = p;
     return PEER_OPENED;
   }
-  const peer_why_t r = tls_failed(p->why, p->note, no);
+  const peer_why_t r = tls_failed(name, p->why, p->note, no);
   tls_peer_give(p);
   return r;
 }

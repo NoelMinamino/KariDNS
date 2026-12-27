@@ -537,7 +537,7 @@ static void cli_course(uint32_t first) {
   p->sleeper.net_ms = 60000;
   CHECK(tls_peer_dial(p, &want, g_req) && WAIT_FOR(tls_recv_fds(x.chan, &m, sizeof(m), &fd, 1) == 1, 5000) && tls_pf_open(&x.f, &m) == (int)p->i);
   close(fd);
-  CHECK(tls_pf_up(&x.f, p->i, &u) == 1 && tls_peer_up(p, &got));
+  CHECK(tls_pf_up(&x.f, p->i, &u) == 1 && tls_peer_up(p, &got, INT64_MAX));
   const uint8_t q[20] = { 7 };
   CHECK(tls_peer_send(p, q, sizeof(q)) && tls_pf_request(&x.f, p->i, buf) == 20 && tls_pf_data(&x.f, p->i, q, 20) == 1 && tls_peer_read(p, buf, 0, 0) == 20 && buf[0] == 7);
   /* its end, while a thread waits: the word of the manager wakes it */

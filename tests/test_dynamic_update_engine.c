@@ -74,21 +74,23 @@ static _Atomic int g_peer_fd[PEERS_MAX];   /* -1 until the thread's connection e
 static _Atomic int g_peer_n;               /* connections made so far */
 static _Atomic int g_broker_on;
 static tcp_sockopts_t g_peer_opts[PEERS_MAX];
+static uint8_t g_peer_last[PEERS_MAX];     /* the last octet of the address (IPv4) */
 
-static int mock_broker(int type, const tcp_sockopts_t *opts) {
+static int mock_broker(int type, const struct sockaddr *addr, const tcp_sockopts_t *opts) {
     if (!atomic_load(&g_broker_on) || type != SOCK_STREAM) return -1;
     int idx = atomic_fetch_add(&g_peer_n, 1);
     int sv[2];
     if (idx >= PEERS_MAX || socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -1;
     if (opts) g_peer_opts[idx] = *opts;
     else memset(&g_peer_opts[idx], 0, sizeof(g_peer_opts[idx]));
+    g_peer_last[idx] = addr->sa_family == AF_INET ? (uint8_t)(ntohl(((const struct sockaddr_in *)addr)->sin_addr.s_addr) & 0xff) : 0;
     atomic_store(&g_peer_fd[idx], sv[1]);
     return sv[0];
 }
 
 int broker_connect(int family, int type, struct sockaddr *addr, size_t addr_len) {
-    (void)family; (void)addr; (void)addr_len;
-    return mock_broker(type, NULL);
+    (void)family; (void)addr_len;
+    return mock_broker(type, addr, NULL);
 }
 
 static ssize_t mock_tcp_send(int fd, const uint8_t *buf, size_t len) {
@@ -2982,10 +2984,11 @@ static void nt_fail(int n) {
     atomic_store(&g_broker_on, 1);
 }
 static zone_db_entry_t *g_again_z;
+static int g_again_12;
 static bool nt_again(const char *view, const char *zone) {
     const int n = atoi(zone + 1);
     assert(strcmp(view, "default") == 0);
-    if (n == 12) return false;                             /* it cannot be looked at now */
+    if (n == 12 && g_again_12-- > 0) return false;         /* it cannot be looked at now */
     if (n != 13) nt_notify_zones(g_again_z, "192.0.2.54", n, 1);      /* (13: no such zone any more) */
     return true;
 }
@@ -3171,7 +3174,7 @@ static void test_notify_tcp_share(void) {
     g_notify_test_ahead_ms = 0;
     nt_teardown();
 
-    /* a new NOTIFY takes the place of the one of its zone that waits; after a reload all are made again: here without the key.  Zone 13 is gone, 12 stays as it was */
+    /* a new NOTIFY takes the place of the one of its zone that waits; after a reload all are made again: here without the key.  Zone 13 is gone, 12 can only be looked at later */
     peers_reset();
     static const char *const E = "192.0.2.54";
     z = nt_setup(&E, 1, true, true, 0);
@@ -3205,6 +3208,8 @@ static void test_notify_tcp_share(void) {
     for (int i = 0; i < 4; i++) assert(peer_wait(i) >= 0);
     static const char *const both[] = {"192.0.2.54", "198.51.100.9"};
     g_again_z = z = nt_setup(both, 2, true, false, 0);
+    nt_cfg.generation = 1;
+    g_again_12 = 2;
     notify_tcp_reload(nt_again);
     assert(notify_tcp_in_flight() == 4);
     nt_dgram_t dg[1];
@@ -3213,14 +3218,19 @@ static void test_notify_tcp_share(void) {
     for (int i = 0; i < 4; i++) peer_serve(i, PB_OK_SIGNED, &nt_key, &nt_wrong, req, sizeof(req));
     wait_idle();
     notify_retransmit_due(time(NULL));
+    assert(notify_tcp_in_flight() == 0);                   /* (zone 12: a second later) */
+    g_notify_test_ahead_ms += 1100;
+    notify_retransmit_due(time(NULL));
+    g_notify_test_ahead_ms += 1100;
+    notify_retransmit_due(time(NULL));
     assert(notify_tcp_in_flight() == 15);
     for (int i = 4; i < 19; i++) {
         const int fd = peer_wait(i);
         uint8_t h[2 + DNS_HEADER_SIZE + 5];
         assert(fd >= 0 && recv(fd, h, sizeof(h), MSG_PEEK | MSG_WAITALL) == (ssize_t)sizeof(h));
         const int zone = atoi((const char *)h + 2 + DNS_HEADER_SIZE + 2);
-        assert(zone >= 4 && zone < 20 && zone != 13 && (h[2 + 11] == 1) == (zone == 12));
-        peer_serve(i, zone == 12 ? PB_OK_SIGNED : PB_OK, &nt_key, &nt_wrong, req, sizeof(req));
+        assert(zone >= 4 && zone < 20 && zone != 13 && h[2 + 11] == 0);
+        peer_serve(i, PB_OK, &nt_key, &nt_wrong, req, sizeof(req));
     }
     wait_idle();
     notify_retransmit_due(time(NULL));
@@ -3576,8 +3586,8 @@ int main(void) {
 /* broker_connect_opts(): the TCP socket options are applied by the real broker only; the mock ignores them. */
 int broker_connect_opts(int family, int type, struct sockaddr *addr, size_t addr_len,
                         const tcp_sockopts_t *tcp_opts) {
-    (void)family; (void)addr; (void)addr_len;
-    return mock_broker(type, tcp_opts);
+    (void)family; (void)addr_len;
+    return mock_broker(type, addr, tcp_opts);
 }
 
 /* send_tcp_dns_message(): goes through mock_tcp_send() above (length prefix, then message) */

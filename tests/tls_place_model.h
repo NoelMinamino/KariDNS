@@ -9,19 +9,20 @@
  *   - nobody touches the memory or a descriptor of a link that is not mapped, and a slot is filled only when nobody is in it;
  *   - one thread at a time has the place;
  *   - the words of a place are cleared, and a socket is sent for it, only when karidns-tls has nothing of the use before on this link;
+ *   - a thread has a link only when kd-tls watches its bells (which can fail: then nobody may have it);
  *   - in the end every slot is free, and nobody has the place.
  * rule: 0 the code as it is; else one rule is left out, and the model has to find that.
  */
-enum { PM_AS_IS = 0, PM_LINK_GOES_BACK, PM_USER_FROM_0, PM_NO_LOOK_AT_REL, PM_UNUSED_BEFORE_UNMAP, PM_CUR_IS_A_USER, PM_RULES };
+enum { PM_AS_IS = 0, PM_LINK_GOES_BACK, PM_USER_FROM_0, PM_NO_LOOK_AT_REL, PM_UNUSED_BEFORE_UNMAP, PM_CUR_IS_A_USER, PM_BEFORE_WATCHED, PM_RULES };
 
 typedef struct {
-  struct { uint8_t used, gone, users, mapped, epoch, alive, sock, bye, rel; } l[2];
+  struct { uint8_t used, gone, users, mapped, epoch, alive, sock, bye, rel, watched; } l[2];
   int8_t cur;
   uint8_t what, use, epoch;                /* of the place */
   uint8_t kpc, kslot, kepoch, links;       /* kepoch: links to come */
   struct { uint8_t pc, slot, n, rounds, what, use, epoch, mine, dialed; } t[2];
 } pm_t;
-_Static_assert(sizeof(pm_t) <= 48, "a state is small");
+_Static_assert(sizeof(pm_t) <= 52, "a state is small");
 
 typedef struct {
   pm_t *seen;
@@ -76,6 +77,7 @@ static void pm_thread(pm_run_t *r, pm_t s, int i) {
       break;
     case 3: T.pc = L.gone ? 12 : 4; break;
     case 4:                                /* the state of the place */
+      PM_MUST(L.watched || r->rule == PM_CUR_IS_A_USER, "a thread has a link whose bells nobody watches");
       T.what = s.what, T.use = s.use, T.epoch = s.epoch;
       T.pc = s.what == 1 || (s.epoch > L.epoch && r->rule != PM_LINK_GOES_BACK) ? 12 : 5;
       break;
@@ -157,8 +159,17 @@ static void pm_kd_tls(pm_run_t *r, pm_t s) {
       memset(&L, 0, sizeof(L));
       s.links++;
       L.used = L.mapped = L.alive = 1, L.epoch = s.links, s.kepoch--, s.kpc = 2;
+      L.gone = r->rule != PM_BEFORE_WATCHED;
       break;
-    case 2: L.users = 1, s.kpc = 3; break;
+    case 2: L.users = 1, s.kpc = 9; break;
+    case 9: {                              /* link_watch(), which can fail: the link is let go, and was never anybody's */
+      pm_t f = s;
+      f.l[f.kslot].alive = 0, f.kpc = 6;
+      pm_add(r, &f);
+      L.watched = 1, s.kpc = 10;
+      break;
+    }
+    case 10: L.gone = 0, s.kpc = 3; break;      /* tls_peers_link() */
     case 3: s.cur = (int8_t)s.kslot, s.kpc = 4; break;
     case 4: s.cur = -1, s.kpc = 5; break;  /* tls_peers_down() */
     case 5: L.gone = 1, L.alive = 0, s.kpc = 6; break;
@@ -190,6 +201,21 @@ static void pm_karidns_tls(pm_run_t *r, const pm_t *at) {
     s.l[i].rel = s.l[i].sock;
     s.l[i].sock = 0;
     pm_add(r, &s);
+  }
+}
+
+/* A place whose socket was lost: its thread says that it leaves (bye) and rings when karidns-tls has said that it sleeps; karidns-tls looks for such places (lost_places()), says that it sleeps, looks for
+ * work once more (tls_pf_work()) and sleeps, without a limit when nothing else is there.  Every order of the two.  looks: tls_pf_work() knows such places.  false: it sleeps for ever */
+static bool pm_sleep(bool looks, int thread, int tls, bool bye, bool wait, bool bell) {
+  bool ok = true, moved = false;
+  if (thread == 0) moved = true, ok = pm_sleep(looks, 1, tls, true, wait, bell);
+  else if (thread == 1) moved = true, ok = wait ? pm_sleep(looks, 2, tls, bye, false, true) : pm_sleep(looks, 2, tls, bye, wait, bell);
+  if (!ok) return false;
+  switch (tls) {
+    case 0: return bye || pm_sleep(looks, thread, 1, bye, wait, bell);      /* seen: the place is given back */
+    case 1: return pm_sleep(looks, thread, 2, bye, true, bell);
+    case 2: return pm_sleep(looks, thread, looks && bye ? 0 : 3, bye, wait, bell);
+    default: return bell ? pm_sleep(looks, thread, 0, bye, false, false) : moved;      /* nobody will ring any more: moved says whether somebody still can */
   }
 }
 

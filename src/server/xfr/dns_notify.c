@@ -86,6 +86,7 @@ typedef struct {
   size_t req_mac_len;
   uint8_t prev_mac[64];  /* その前の送信の MAC (遅れて届いた前回への応答も検証できるように) */
   size_t prev_mac_len;
+  uint64_t gen;       /* peer_conf_gen() of the configuration that said all of this */
   int tcp_timeout_ms; /* notify-tcp-timeout: the time one TCP attempt (connection and answer together) may take */
   int sends;          /* 送信した回数 (最初の1回を含む) */
   int max_sends;      /* 1 + notify-retries */
@@ -361,6 +362,11 @@ static bool notify_tcp_attempt(notify_pending_t *p, bool known, unsigned *rcode,
     snprintf(why, whysz, "%s%s", no.text, no.why == PEER_UNREACHABLE && p->has_src ? " (from the configured notify source address)" : "");
     return false;
   }
+  if (deadline <= dns_mono_ms()) {                       /* (nothing is sent whose answer nobody waits for) */
+    peer_close(conn);
+    snprintf(why, whysz, "timed out");
+    return false;
+  }
   uint8_t resp[NOTIFY_TCP_RESP_MAX];
   size_t rlen = 0;
   int64_t left = deadline - dns_mono_ms();
@@ -408,6 +414,10 @@ static void *notify_tcp_thread(void *arg) {
     char why[192];
     unsigned rcode = 0;
     bool later;
+    if (p->gen != peer_conf_gen()) {                     /* (a reload since: the target may have a `tls` now, or another key.  Also between the two attempts of tcp-only) */
+      end = TCP_PLACE_NOT_ASKED;
+      break;
+    }
     if (notify_tcp_attempt(p, job->known, &rcode, why, sizeof(why), &later)) {
       notify_log_answer(p, a, rcode, over);
       end = TCP_PLACE_ANSWERED;
@@ -461,6 +471,7 @@ typedef struct tcp_wait_s {
   int64_t at_ms;
   size_t size;                      /* of the allocation: it holds a TSIG secret, and is wiped */
   uint32_t hash;                    /* dns_name_hash_ci() of the zone */
+  uint64_t gen;                     /* of the configuration that it was made from.  Another one is in force: it is made again before it goes out (tcp_wait_again()) */
   int tries, timeout_ms;            /* tries: 2 for tcp-only, 1 after UDP (BIND notify_done(), see above) and with `tls` */
   bool has_src, is_signed;
   uint8_t src[16];
@@ -474,6 +485,7 @@ struct tcp_target_s {
   socklen_t dest_len;
   peer_via_t via;
   tcp_wait_t *first, **last;
+  tcp_wait_t *old;                  /* notify_tcp_reload(): the list of before */
   int waiting, busy;                /* in the list, in flight */
   int fails;                        /* since the last answer, up to ASKS */
   int asked, lost;                  /* the questions to a late target since the last answer, and those of them that failed */
@@ -588,6 +600,7 @@ static tcp_wait_t *tcp_wait_new(const notify_pending_t *p, int tries, uint64_t o
   w->at_ms = at_ms;
   w->size = size;
   w->hash = dns_name_hash_ci(p->domain);
+  w->gen = p->gen;
   w->tries = tries;
   w->timeout_ms = p->tcp_timeout_ms;
   w->has_src = p->has_src;
@@ -612,6 +625,16 @@ static tcp_wait_t **tcp_wait_same(tcp_target_t *t, const notify_pending_t *p) {
   tcp_wait_t **same = &t->first;
   while (*same && !((*same)->hash == hash && domain_names_match_ci(tcp_wait_zone(*same), p->domain) && strcmp(tcp_wait_view(*same), p->view) == 0)) same = &(*same)->next;
   return same;
+}
+
+/* w goes to its place in the list */
+static void tcp_wait_back(tcp_target_t *t, tcp_wait_t *w) {
+  tcp_wait_t **at = &t->first;
+  while (*at && (*at)->order < w->order) at = &(*at)->next;
+  if (!(w->next = *at)) t->last = &w->next;
+  *at = w;
+  t->waiting++;
+  g_tcp_waiting++;
 }
 
 /* The NOTIFY in p joins the list of its target; one of the same zone that waits there gives it its place (key and source can be others now).  false: it is not sent (logged) */
@@ -657,23 +680,18 @@ static void notify_tcp_back(tcp_target_t *t, int k) {
     t->asked--;
     if (t->question_ms == g_tcp_place[k].start_ms) t->question_ms = g_tcp_place[k].before_ms;
   }
-  if (t->asked_ms == g_tcp_place[k].start_ms) {          /* it was the first that was open: now it is the oldest of the others */
+  if (t->busy == 0 || t->asked_ms == g_tcp_place[k].start_ms) {      /* it was the first that was open (or the last): now it is the oldest of the others */
     t->asked_ms = 0;
     for (int i = 0; i < NOTIFY_TCP_MAX; i++)
       if (g_tcp_place[i].target == t && atomic_load_explicit(&g_tcp_place[i].state, memory_order_relaxed) == TCP_PLACE_BUSY && (t->asked_ms == 0 || g_tcp_place[i].start_ms < t->asked_ms))
         t->asked_ms = g_tcp_place[i].start_ms;
   }
-  t->later_ms = tcp_now() + NOTIFY_TCP_LATER_MS;
-  if (t->away_ms == 0) t->away_ms = tcp_now();
-  tcp_wait_t *const w = *tcp_wait_same(t, &job->p) ? NULL : tcp_wait_new(&job->p, job->tries, job->order, job->at_ms);
-  if (w) {
-    tcp_wait_t **at = &t->first;
-    while (*at && (*at)->order < w->order) at = &(*at)->next;
-    if (!(w->next = *at)) t->last = &w->next;
-    *at = w;
-    t->waiting++;
-    g_tcp_waiting++;
+  if (job->p.gen == peer_conf_gen()) {                   /* (else that is the reason, and nothing about karidns-tls) */
+    t->later_ms = tcp_now() + NOTIFY_TCP_LATER_MS;
+    if (t->away_ms == 0) t->away_ms = tcp_now();
   }
+  tcp_wait_t *const w = *tcp_wait_same(t, &job->p) ? NULL : tcp_wait_new(&job->p, job->tries, job->order, job->at_ms);
+  if (w) tcp_wait_back(t, w);
   notify_job_free(job);
 }
 
@@ -745,6 +763,7 @@ static bool notify_tcp_start(tcp_target_t *t, const tcp_wait_t *w, int k) {
   memcpy(p->pkt, w->b, w->pkt_len);
   p->pkt_len = p->unsigned_len = w->pkt_len;
   p->is_signed = w->is_signed;
+  p->gen = w->gen;
   memcpy(p->key_secret, w->b + w->pkt_len, w->secret_len);
   p->key_secret_len = w->secret_len;
   (void)strlcpy(p->domain, zone, sizeof(p->domain));
@@ -814,14 +833,82 @@ static tcp_target_t *tcp_next_target(void) {
   return best;
 }
 
+/* ---- after a reload ----
+ * Key, source, `tls` and the targets themselves can be others.  What was made from an older configuration (gen) is made again before it goes out: again() looks for the zone and sends its NOTIFYs, and g_again
+ * keeps them to one address.  So nothing goes in clear text to a target that has a `tls` now, whoever sends next, and in whatever order. */
+static const struct tcp_again_s {
+  const struct sockaddr_storage *dest;
+  int tries;
+  peer_via_t *look;                 /* nothing is sent: only how it is reached now */
+} *g_again;
+static bool g_again_unknown;        /* the address of a name server is not known now: it can be this target */
+static bool g_again_found;          /* the zone still has this target */
+static bool (*g_again_fn)(const char *view, const char *zone);
+typedef enum { AGAIN_LATER, AGAIN_DONE, AGAIN_GONE, AGAIN_UNKNOWN } again_t;
+
+static again_t notify_again(const char *view, const char *zone, const struct sockaddr_storage *dest, int tries, peer_via_t *look) {
+  const struct sockaddr_storage to = *dest;
+  const struct tcp_again_s a = { &to, tries, look };
+  if (!g_again_fn) return AGAIN_GONE;      /* (cannot be: no other configuration comes into force without notify_tcp_reload()) */
+  g_again = &a;
+  g_again_unknown = g_again_found = false;
+  const bool seen = g_again_fn(view, zone);
+  g_again = NULL;
+  return !seen ? AGAIN_LATER : g_again_found ? AGAIN_DONE : g_again_unknown ? AGAIN_UNKNOWN : AGAIN_GONE;
+}
+
+/* w, which is in no list, from the configuration in force; one whose zone or target is gone falls away */
+static void tcp_wait_again(tcp_target_t *t, tcp_wait_t *w) {
+  const again_t r = notify_again(tcp_wait_view(w), tcp_wait_zone(w), &t->dest, w->tries, NULL);
+  if (r == AGAIN_LATER) {                                /* the zone cannot be looked at now */
+    t->later_ms = tcp_now() + NOTIFY_TCP_LATER_MS;
+    tcp_wait_back(t, w);
+  } else if (r == AGAIN_UNKNOWN && t->via.way == PEER_PLAIN) {      /* an NS host then: also-notify has its addresses in the configuration */
+    w->gen = peer_conf_gen();
+    tcp_wait_back(t, w);
+  } else {
+    tcp_wait_free(w);
+  }
+}
+
+/* One that waits for UDP (its first message or the next).  true: it goes on; false: nothing of it goes out now */
+static bool notify_udp_still(notify_pending_t *p, time_t now) {
+  const uint64_t gen = peer_conf_gen();
+  peer_via_t via = { .way = PEER_UNSET };
+  if (p->gen == gen) return true;
+  const again_t r = notify_again(p->view, p->domain, &p->dest, 0, &via);
+  if (r == AGAIN_LATER) {
+    p->next_time = now + 1;
+    return false;
+  }
+  if (r == AGAIN_UNKNOWN || (r == AGAIN_DONE && via.way == p->via.way)) {
+    p->gen = gen;
+    return true;
+  }
+  char zone[sizeof(p->domain)], view[sizeof(p->view)];   /* (its place in the table can be taken at once) */
+  const struct sockaddr_storage to = p->dest;
+  memcpy(zone, p->domain, sizeof(zone));
+  memcpy(view, p->view, sizeof(view));
+  notify_slot_release(p);
+  if (r == AGAIN_DONE) (void)notify_again(view, zone, &to, 1, NULL);
+  return false;
+}
+
 /* The NOTIFYs that wait for TCP, as far as there are places for their targets and notify-rate allows */
 static void notify_tcp_due(time_t now) {
+  if (g_again) return;                                   /* (whoever makes one again goes on with the others himself) */
   (void)notify_tcp_ends();
+  const uint64_t gen = peer_conf_gen();
   for (;;) {
     tcp_target_t *const t = tcp_next_target();
     int k = 0;
     while (k < NOTIFY_TCP_MAX && atomic_load_explicit(&g_tcp_place[k].state, memory_order_acquire) != TCP_PLACE_FREE) k++;
-    if (!t || k == NOTIFY_TCP_MAX || !xfr_rl_take(&g_notify_rl, g_notify_rate, now)) break;
+    if (!t || k == NOTIFY_TCP_MAX) break;
+    if (t->first->gen != gen) {
+      tcp_wait_again(t, tcp_wait_pop(t));
+      continue;
+    }
+    if (!xfr_rl_take(&g_notify_rl, g_notify_rate, now)) break;
     tcp_wait_t *const w = tcp_wait_pop(t);
     (void)notify_tcp_start(t, w, k);
     tcp_wait_free(w);
@@ -832,27 +919,21 @@ static void notify_tcp_due(time_t now) {
 /* After a reload: key, source and the targets themselves can be others.  Each NOTIFY that waits is made again for its target from the new configuration (again() looks for the zone and sends its NOTIFYs; g_again keeps them to
  * this target), in its order; one whose zone or target is gone falls away.  again() says false when the zone cannot be looked at now: it stays as it was.  A target that is quiet stays so until it answers (it has one
  * exchange at a time, which shows whether the new configuration is right): else each reload would make the others wait for it once more */
-static const struct tcp_again_s { const struct sockaddr_storage *dest; int tries; } *g_again;
-static bool g_again_unknown;        /* the address of a name server is not known now: it can be this target */
 void notify_tcp_reload(bool (*again)(const char *view, const char *zone)) {
-  for (tcp_target_t *t = g_tcp_targets; t; t = t->next) {
-    tcp_wait_t *list = t->first;
+  g_again_fn = again;
+  for (tcp_target_t *t = g_tcp_targets; t; t = t->next) {      /* all lists first: what is made again can go to another target */
     g_tcp_waiting -= t->waiting;
     t->waiting = 0;
+    t->old = t->first;
     t->first = NULL;
     t->last = &t->first;
-    while (list) {
-      tcp_wait_t *const w = list;
-      list = w->next;
-      const struct tcp_again_s a = { &t->dest, w->tries };
-      g_again = &a;
-      g_again_unknown = false;
-      const bool done = again(tcp_wait_view(w), tcp_wait_zone(w)) && !g_again_unknown;
-      g_again = NULL;
-      if (done) tcp_wait_free(w);
-      else tcp_wait_push(t, w);
-    }
   }
+  for (tcp_target_t *t = g_tcp_targets; t; t = t->next)
+    for (tcp_wait_t *w; (w = t->old) != NULL;) {
+      t->old = w->next;
+      tcp_wait_again(t, w);
+    }
+  notify_tcp_due(time(NULL));
 }
 
 /* The NOTIFY of p goes out now.  The caller has taken the notify-rate token. */
@@ -886,14 +967,18 @@ static bool notify_send_to(const char *domain, const char *view_name, const stru
   if (via->way == PEER_TLS) tcp_tries = 1;               /* (BIND 9.20: one try, and never in clear text) */
   socklen_t dlen = dest->ss_family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6);
   notify_pending_t *slot = NULL;
-  for (int i = 0; i < NOTIFY_PENDING_MAX && tcp_tries == 0; i++) {
+  for (int i = 0; i < NOTIFY_PENDING_MAX; i++) {
     notify_pending_t *p = &g_notify_pending[i];
     if (p->used && sockaddr_equal(&p->dest, (const struct sockaddr *)dest) && domain_names_match_ci(p->domain, domain) &&
         strcmp(p->view, view_name ? view_name : "") == 0) {
+      if (tcp_tries > 0) {                               /* (it goes over TLS or TCP now, by the settings of a database zone say: nothing more over UDP) */
+        notify_slot_release(p);
+        break;
+      }
       slot = p;
       break;
     }
-    if (!p->used && !slot) slot = p;
+    if (!p->used && !slot && tcp_tries == 0) slot = p;
   }
   notify_pending_t tmp;
   bool tracked = slot != NULL;
@@ -937,6 +1022,7 @@ static bool notify_send_to(const char *domain, const char *view_name, const stru
   slot->dest = *dest;
   slot->dest_len = dlen;
   slot->via = *via;
+  slot->gen = peer_conf_gen();
   if (strlcpy(slot->view, view_name ? view_name : "", sizeof(slot->view)) >= sizeof(slot->view)) {
     OPENSSL_cleanse(slot->key_secret, sizeof(slot->key_secret));
     return false;
@@ -1009,7 +1095,7 @@ uint32_t notify_rate_now(void) { return g_notify_rate; }
 void notify_retransmit_due(time_t now) {
   for (int i = 0; i < NOTIFY_PENDING_MAX; i++) {
     notify_pending_t *p = &g_notify_pending[i];
-    if (!p->used || now < p->next_time) continue;
+    if (!p->used || now < p->next_time || !notify_udp_still(p, now)) continue;
     if (p->sends > 0 && p->sends >= p->max_sends) {
       /* BIND notify_done(): a NOTIFY that got no answer over UDP is made once more over TCP */
       notify_to_tcp(p, now, false);
@@ -1551,6 +1637,11 @@ static void notify_send_zone(zone_db_entry_t *entry, const zdir_elem_t *el, cons
   int nsent = 0;
   for (int i = 0; i < ntargets; i++) {
     if (g_again && !sockaddr_equal(g_again->dest, (const struct sockaddr *)&targets[i].addr)) continue;
+    g_again_found = true;
+    if (g_again && g_again->look) {
+      *g_again->look = targets[i].via;
+      break;
+    }
     if (wi >= 0 && wcont && nwait_is_done(wi, &targets[i].addr)) {   /* (an earlier look of this round sent to it: a second NOTIFY would only restart its retransmissions) */
       ndup++;
       continue;
@@ -1598,8 +1689,8 @@ static void notify_send_zone(zone_db_entry_t *entry, const zdir_elem_t *el, cons
     }
   }
 
-  if (g_again) {                      /* (notify_tcp_reload(): no NOTIFY that is new) */
-    g_again_unknown = nsent == 0 && sib_wait;
+  if (g_again) {                      /* (notify_again(): no NOTIFY that is new) */
+    g_again_unknown = sib_wait;
     if (snap) release_zone_snapshot(snap);
     if (active) release_config_snapshot(active);
     rcu_aux_read_unlock();

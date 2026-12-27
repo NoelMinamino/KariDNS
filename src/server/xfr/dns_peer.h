@@ -34,7 +34,10 @@ typedef struct {
 /* For whom: the places of karidns-tls are shared out by that */
 typedef enum { PEER_FOR_TRANSFER = 0, PEER_FOR_NOTIFY, PEER_FOR_NOTIFY_KNOWN } peer_for_t;
 
-/* NULL: *no says why.  Blocks for o->connect_timeout_ms at most (0: BROKER_CONNECT_TIMEOUT_MS), and with `tls` for the handshake too, TLS_PEER_UP_MS at most */
+/* The number of the configuration in force.  What was copied from an older one (address, `tls`, key) is not used for a new connection or a NOTIFY any more: the peer may have got a `tls` meanwhile */
+uint64_t peer_conf_gen(void);
+/* NULL: *no says why.  Blocks for o->connect_timeout_ms at most (0: BROKER_CONNECT_TIMEOUT_MS), and with `tls` for the handshake too: TLS_PEER_UP_MS at most, and for a NOTIFY both together
+ * for no longer than connect_timeout_ms (notify-tcp-timeout is the time of the whole attempt.  named 9.20.31 gives up a target that says nothing to its ClientHello after 30 s) */
 peer_conn_t *peer_open(const peer_via_t *via, const struct sockaddr_storage *to, const tcp_sockopts_t *o, peer_for_t who, peer_fail_t *no);
 /* Nothing more is read or sent: with `tls` the place is free again (somebody may wait for it), and peer_close() still has to come.  Once or not at all */
 void peer_done(peer_conn_t *c);

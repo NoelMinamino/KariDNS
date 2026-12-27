@@ -1971,6 +1971,10 @@ static peer_conn_t *xfr_connect(axfr_bg_ctx_t *ctx, const xfr_primary_t *p, cons
     memcpy(o.src, p->src, sizeof(o.src));
   }
   peer_fail_t no;
+  if (ctx->gen != peer_conf_gen()) {       /* (a reload since: this primary may have a `tls` now, or another key) */
+    ctx->outdated = *later = true;
+    return NULL;
+  }
   peer_conn_t *const conn = peer_open(&p->via, master_addr, &o, PEER_FOR_TRANSFER, &no);
   *later = false;
   if (conn) {
@@ -2324,7 +2328,7 @@ void *axfr_bg_thread_func(void *arg) {
       ZONE_OBS_ADD(ctx->entry, xfer_failed, 1);       /* (the zone has an extension: a refresh is of a secondary) */
       atomic_fetch_add_explicit(&g_xfer_failed_total, 1, memory_order_relaxed);
     }
-    if (run.tried == 0 && run.deferred > 0) {
+    if ((run.tried == 0 && run.deferred > 0) || (ctx->outdated && run.transferred_idx < 0 && run.uptodate == 0)) {
       /* every primary was at its transfers-per-ns quota: look again at the next tick instead of waiting for the retry time */
       atomic_store_explicit(&ctx->entry->next_check, time(NULL) + 1, memory_order_release);
     }

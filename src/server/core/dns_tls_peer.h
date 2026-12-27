@@ -83,8 +83,8 @@ bool tls_peer_room(bool notify, bool known, int *why);
 void tls_peer_notify_places(unsigned *all, unsigned *unknown);
 /* The connected socket goes to karidns-tls; the caller closes its own.  want: everything but magic, place and use.  false: p->why; nothing was sent to the peer */
 bool tls_peer_dial(tls_peer_t *p, const tls_dial_msg_t *want, int fd);
-/* Waits for the end of the handshake, TLS_PEER_UP_MS at most.  true: it is done, and *up is what was wanted; now the request may be sent, and not before.  false: p->why, p->note */
-bool tls_peer_up(tls_peer_t *p, tls_up_msg_t *up);
+/* Waits for the end of the handshake, TLS_PEER_UP_MS at most, and not after until (dns_mono_ms(); INT64_MAX: no other limit).  true: it is done, and *up is what was wanted; now the request may be sent, and not before.  false: p->why, p->note */
+bool tls_peer_up(tls_peer_t *p, tls_up_msg_t *up, int64_t until);
 /* The request, 12 to TLS_R_MAX octets.  false: p->why */
 bool tls_peer_send(tls_peer_t *p, const uint8_t *msg, size_t len);
 /* The next DNS message, in buf (TLS_FRAME_MAX octets).  idle_ms (0: no limit): so long without anything from the peer, be it a part of a message; until (0: none): the end, dns_mono_ms().

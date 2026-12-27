@@ -34,6 +34,7 @@ typedef struct {
   uint32_t used;
   uint64_t rings;                          /* the threads of these places are to be rung */
   tls_broken_t broken;                     /* the Backend broke a rule: the end of this process */
+  bool open;                               /* the caller takes sockets: a place whose socket was lost is work for it (tls_pf_lost()) */
 } tls_pfront_t;
 
 void tls_pf_init(tls_pfront_t *f, tls_peer_mem_t *mem, uint32_t n);

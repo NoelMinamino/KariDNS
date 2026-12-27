@@ -445,7 +445,7 @@ static int transfer(const tls_dial_msg_t *w, const prim_t *s, int *why, uint64_t
   tls_up_msg_t u;
   tls_peer_t *const p = dial(w, s->port);
   int n = -1;
-  if (tls_peer_up(p, up ? up : &u)) {
+  if (tls_peer_up(p, up ? up : &u, INT64_MAX)) {
     CHECK(tls_peer_send(p, k_req, sizeof(k_req)));
     uint32_t len;
     for (n = 0; (len = tls_peer_read(p, buf, 20000, dns_mono_ms() + 60000)) > 0; n++) {
@@ -601,7 +601,7 @@ static void test_peers(cli_t *c) {
   CHECK(WAIT_FOR(atomic_load(&c->shm->active) == 1, 5000));
   atomic_fetch_add(&g_tls_test_later_ms, 11000);
   const int64_t t0 = dns_mono_ms();
-  CHECK(!tls_peer_up(p, &u) && p->why == TLS_E_TIME && dns_mono_ms() - t0 < 5000);
+  CHECK(!tls_peer_up(p, &u, INT64_MAX) && p->why == TLS_E_TIME && dns_mono_ms() - t0 < 5000);
   tls_peer_give(p);
   CHECK(WAIT_FOR(atomic_load(&c->shm->active) == 0, 5000));
   CHECK(WAIT_FOR(atomic_load(&s.octets) > 100, 10000));      /* a ClientHello */
@@ -618,7 +618,7 @@ static void test_slow_peers(cli_t *c) {
   prim_start(&s);
   prim_start(&drops);
   tls_peer_t *const p = dial(&w, flood.port);
-  CHECK(tls_peer_up(p, &u) && tls_peer_send(p, k_req, sizeof(k_req)) && WAIT_FOR(atomic_load(&flood.requests) == 1, 5000));
+  CHECK(tls_peer_up(p, &u, INT64_MAX) && tls_peer_send(p, k_req, sizeof(k_req)) && WAIT_FOR(atomic_load(&flood.requests) == 1, 5000));
   usleep(50000);
   int why;
   const int64_t t0 = dns_mono_ms();
@@ -626,13 +626,13 @@ static void test_slow_peers(cli_t *c) {
   CHECK(tls_peer_read(p, buf, 200, 0) == 0 && p->why == TLS_E_IDLE);      /* (what carries nothing is nothing) */
   tls_peer_give(p);
   tls_peer_t *const q = dial(&w, drops.port);      /* 100 octets, more than a second */
-  CHECK(tls_peer_up(q, &u) && tls_peer_send(q, k_req, sizeof(k_req)) && tls_peer_read(q, buf, 600, 0) == 98);
+  CHECK(tls_peer_up(q, &u, INT64_MAX) && tls_peer_send(q, k_req, sizeof(k_req)) && tls_peer_read(q, buf, 600, 0) == 98);
   tls_peer_give(q);
   /* ... also when many such records lie in the socket at once: karidns-tls stops reading while the ring is full, and 200 of them come before each message */
   prim_t keys = { .id = &g_good, .does = S_KEYS, .n = 12, .size = 60000 };
   prim_start(&keys);
   tls_peer_t *const y = dial(&w, keys.port);
-  CHECK(tls_peer_up(y, &u) && tls_peer_send(y, k_req, sizeof(k_req)));
+  CHECK(tls_peer_up(y, &u, INT64_MAX) && tls_peer_send(y, k_req, sizeof(k_req)));
   usleep(400000);
   for (unsigned i = 0; i < 12; i++) CHECK(tls_peer_read(y, buf, 10000, 0) == 60000 && buf[9] == octet(i, 9));
   tls_peer_give(y);
@@ -674,10 +674,10 @@ static void test_leave(cli_t *c) {
   prim_start(&silent);
   for (int k = 0; k < 4; k++) {
     tls_peer_t *const p = dial(&w, k == 0 ? silent.port : s.port);
-    if (k == 1) CHECK(tls_peer_up(p, &u));
-    if (k == 2) CHECK(tls_peer_up(p, &u) && tls_peer_send(p, k_req, sizeof(k_req)) && tls_peer_read(p, buf, 10000, 0) == 60000);
+    if (k == 1) CHECK(tls_peer_up(p, &u, INT64_MAX));
+    if (k == 2) CHECK(tls_peer_up(p, &u, INT64_MAX) && tls_peer_send(p, k_req, sizeof(k_req)) && tls_peer_read(p, buf, 10000, 0) == 60000);
     if (k == 3) {                          /* ... that has not read for a while: the ring is full, and karidns-tls waits for room */
-      CHECK(tls_peer_up(p, &u) && tls_peer_send(p, k_req, sizeof(k_req)));
+      CHECK(tls_peer_up(p, &u, INT64_MAX) && tls_peer_send(p, k_req, sizeof(k_req)));
       usleep(200000);
       const uint32_t moved = atomic_load(&p->m->moved.v);
       usleep(200000);
@@ -727,7 +727,7 @@ static void *many_thread(void *arg) {
     tls_up_msg_t u;
     tls_peer_t *const p = dial(&w, g_many.port);
     unsigned n = 0;
-    if (tls_peer_up(p, &u) && tls_peer_send(p, k_req, sizeof(k_req)))
+    if (tls_peer_up(p, &u, INT64_MAX) && tls_peer_send(p, k_req, sizeof(k_req)))
       while (n < g_many.n && tls_peer_read(p, buf, 30000, 0) == g_many.size && buf[g_many.size - 1] == octet(n, g_many.size - 1)) n++;
     CHECK(n == g_many.n);
     if (n != g_many.n) printf("  %u messages, %s\n", n, tls_peer_why_text(p->why));
@@ -780,13 +780,32 @@ static void test_reload(cli_t *c) {
   const unsigned long long e0 = atomic_load(&c->shm->reload_errors);
   profile(c, &n, ++seq, true);
   commit(c, seq, 0x1ff);
-  CHECK(GETS(s, 0) && atomic_load(&c->shm->set_refused) == 1 && atomic_load(&c->shm->listeners_down) == 0);
+  CHECK(GETS(s, 0) && atomic_load(&c->shm->set_refused) == 1 && atomic_load(&c->shm->listeners_down) == 0 && atomic_load(&c->shm->reload_errors) == e0);      /* (the manager has counted it) */
   static const char *const bad[] = { "", "no PEM", "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n" };
   for (int i = 0; i < 3; i++) {
     n.ca = bad[i];
     profile(c, &n, ++seq, false);
     commit(c, seq, 0x1ff);
-    CHECK(GETS(s, 0) && atomic_load(&c->shm->set_refused) == 1 && atomic_load(&c->shm->reload_errors) == e0 + 2 + (unsigned)i);
+    CHECK(GETS(s, 0) && atomic_load(&c->shm->set_refused) == 1 && atomic_load(&c->shm->reload_errors) == e0 + 1 + (unsigned)i);
+  }
+  /* what OpenSSL's own loader takes, and so named: a CA that is there twice, and one as "TRUSTED CERTIFICATE" */
+  {
+    static char twice[3 * 4096];
+    BIO *const b = BIO_new(BIO_s_mem());
+    if (PEM_write_bio_X509_AUX(b, g_foreign.x) != 1) abort();
+    char *t;
+    const long tl = BIO_get_mem_data(b, &t);
+    snprintf(twice, sizeof(twice), "%s%s%.*s", g_ca.crt, g_ca.crt, (int)tl, t);
+    CHECK(strstr(twice, "BEGIN TRUSTED CERTIFICATE") != NULL);
+    n.ca = twice;
+    profile(c, &n, ++seq, false);
+    commit(c, seq, 0x1ff);
+    CHECK(GETS(s, 0) && GETS(good, 0) && atomic_load(&c->shm->set_refused) == 0);
+    BIO_free(b);
+    n.ca = g_foreign.crt;                  /* (as before) */
+    profile(c, &n, ++seq, false);
+    commit(c, seq, 0x1ff);
+    CHECK(GETS(good, TLS_E_CHAIN));
   }
   /* another ca-file that cannot be read: nobody is asked with the one before, and with what was wanted before nobody either */
   n.path = 99;
@@ -819,7 +838,7 @@ static void test_reload(cli_t *c) {
   commit(c, seq, 0x1ff);
   CHECK(GETS(s, TLS_E_SETTINGS));
   w = want(&n);
-  CHECK(GETS(s, TLS_E_FILES) && atomic_load(&s.requests) == 6);
+  CHECK(GETS(s, TLS_E_FILES) && atomic_load(&s.requests) == 7);
   /* files that do not fit the message, and a statement that is no good by itself */
   static const struct { int what; } odd[] = { { 0 }, { 1 }, { 2 }, { 3 }, { 4 } };
   for (size_t i = 0; i < sizeof(odd) / sizeof(odd[0]); i++) {
@@ -889,6 +908,40 @@ static void test_reload(cli_t *c) {
   w = want(&a);
   CHECK(GETS(good, TLS_E_SETTINGS));
   a = g_stmt[N_ADDR];
+  /* as many as there can be, and a set in which all of them have other names: the new ones come before the old ones go */
+  char names[2][16][8];
+  stmt_t many[2][16];
+  for (int set = 0; set < 2; set++) {
+    seq++;
+    for (int i = 0; i < 16; i++) {
+      snprintf(names[set][i], sizeof(names[set][i]), "%c%d", "pq"[set], i);
+      many[set][i] = (stmt_t){ names[set][i], 1u << i, TLS_CHECK_CA_NAME, HOST, 11, NULL, NULL, g_ca.crt };
+      profile(c, &many[set][i], seq, false);
+    }
+    commit(c, seq, 0xffff);
+    CHECK(atomic_load(&c->shm->set_refused) == 0 && atomic_load(&c->shm->listeners_down) == 0);
+    for (int i = 0; i < 16; i += 5) {
+      w = want(&many[set][i]);
+      CHECK(GETS(good, 0));
+    }
+  }
+  w = want(&many[0][0]);
+  CHECK(GETS(good, TLS_E_PROFILE));
+  /* a set of which the message about q3 was lost, and another one has its bit now: what was loaded for it stays, as the log says.  The next set is complete, and has no q3 */
+  seq++;
+  const int lost = text_fd("x");
+  send_fds(c->cert[0], junk, sizeof(junk), &lost, 1);
+  close(lost);
+  many[1][4].bit = 8;
+  profile(c, &many[1][4], seq, false);
+  commit(c, seq, 8);
+  w = want(&many[1][3]);
+  CHECK(GETS(good, 0) && atomic_load(&c->shm->set_refused) == 1 && atomic_load(&c->shm->listeners_down) == 0);
+  profile(c, &many[1][4], ++seq, false);
+  commit(c, seq, 8);
+  CHECK(GETS(good, TLS_E_PROFILE));
+  w = want(&many[1][4]);
+  CHECK(GETS(good, 0));
   /* one that cannot be: the reserved name */
   a.name = "ephemeral";
   profile(c, &a, ++seq, false);
@@ -915,7 +968,7 @@ static void test_begin_and_end(void) {
     CHECK(atomic_load(&c.shm->active) == 0 && !tls_ring_any(&p->in));
     profile(&c, &g_stmt[N_NAME], 1, false);
     commit(&c, 1, 1);
-    CHECK(tls_peer_up(p, &u));
+    CHECK(tls_peer_up(p, &u, INT64_MAX));
     if (k == 0) {
       tls_peer_give(p);
       cli_stop(&c, 0);
@@ -946,7 +999,7 @@ static void test_begin_and_end(void) {
   CHECK(WAIT_FOR(atomic_load(&c.shm->active) == 1, 5000));
   tls_client_stop(c.p);
   tls_up_msg_t u;
-  CHECK(!tls_peer_up(p, &u) && p->why == TLS_E_LOST);
+  CHECK(!tls_peer_up(p, &u, INT64_MAX) && p->why == TLS_E_LOST);
   tls_peer_give(p);
   cli_stop(&c, 0);
   prim_stop(&silent);

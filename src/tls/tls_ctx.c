@@ -110,7 +110,7 @@ static const char *add_cas(SSL_CTX *ctx, const tls_pem_t *pem, bool names, int *
   const char *bad = b ? NULL : "ca-file is empty";
   *n = 0;
   while (!bad) {
-    X509 *c = PEM_read_bio_X509(b, NULL, no_passphrase, NULL);
+    X509 *c = PEM_read_bio_X509_AUX(b, NULL, no_passphrase, NULL);      /* ("BEGIN TRUSTED CERTIFICATE" too, as OpenSSL's own loader, which named uses.  One that comes twice is no error for the store) */
     if (!c) {
       if (!pem_at_end() || *n == 0) bad = "ca-file has no usable certificate, or a damaged one";
       break;

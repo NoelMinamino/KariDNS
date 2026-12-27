@@ -2661,8 +2661,11 @@ uint32_t tls_peer_profiles(const server_config_t *cfg, bool *any) {
     bits |= targets_profiles(cfg, x->masters, x->masters_count, any) | targets_profiles(cfg, x->also_notify, x->also_notify_count, any);
   }
   if (!cfg->database.enabled || cfg->tls_profile_count == 0) return bits;
-  *any = true;
-  return (1u << cfg->tls_profile_count) - 1;      /* (KARIDNS_TLS_PROFILES_MAX is 16) */
+  /* (all that a database zone may name: one with TLSv1.2 only is refused there too, targets_missing_tls()) */
+  for (int i = 0; i < cfg->tls_profile_count; i++)
+    if (cfg->tls_profiles[i].protocols == 0 || (cfg->tls_profiles[i].protocols & TLS_PROTO_1_3)) bits |= 1u << i;
+  *any = true;                             /* (and "ephemeral") */
+  return bits;
 }
 
 /* tls <name> { ... };  The keyword has been read. */

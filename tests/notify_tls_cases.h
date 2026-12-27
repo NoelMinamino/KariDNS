@@ -131,6 +131,22 @@ static bool po_is(pthread_t t, peer_why_t why, int tls) {
     if (g_po.no.why != why || g_po.no.tls != tls) printf("  %d (%s), %d\n", g_po.no.why, g_po.no.text ? g_po.no.text : "-", g_po.no.tls);
     return g_po.no.why == why && g_po.no.tls == tls && (why == PEER_OPENED) == (g_po.c != NULL) && (why == PEER_OPENED || strlen(g_po.no.text) > 5);
 }
+extern int64_t g_peer_test_ahead_ms;
+/* The connection of place i is up, as it was wanted, and the caller of peer_open() closes it */
+static void po_up(pthread_t t, int i) {
+    tls_up_msg_t u;
+    memset(&u, 0, sizeof(u));
+    u.version = 0x0304;
+    u.dot = 1;
+    u.check = (uint8_t)g_nd[i].m.check;
+    memcpy(u.addr, g_nd[i].m.addr, sizeof(u.addr));
+    memcpy(u.host, g_nd[i].m.host, sizeof(u.host));
+    assert(tls_pf_up(&g_nf, (uint32_t)i, &u) == 1);
+    nl_ring();
+    assert(po_is(t, PEER_OPENED, 0));
+    peer_close(g_po.c);
+    nl_closed(i);
+}
 static void test_peer_tls(void) {
     printf("[TEST] a connection to a primary over TLS...\n");
     static tls_profile_t prof[2];
@@ -242,6 +258,22 @@ static void test_peer_tls(void) {
     assert(po_is(t, PEER_NO_TLS, TLS_E_NO_TLS));
     for (int k = 0; k < 32; k++)
         if (k != 7) tls_peer_give(held[k]);
+    /* other settings for a minute are a failure, whatever other statements do meanwhile; and a time that nobody has asked about for a while is an old one */
+    for (int k = 0; k < 9; k++) {
+        t = po_start("NameD");
+        assert((i = nl_dial(3000)) >= 0);
+        tls_pf_end(&g_nf, (uint32_t)i, TLS_E_SETTINGS, 0);
+        nl_ring();
+        assert(po_is(t, k == 7 ? PEER_NO_TLS : PEER_LATER, TLS_E_SETTINGS));
+        nl_closed(i);
+        t = po_start("plain");
+        assert((i = nl_dial(3000)) >= 0);
+        po_up(t, i);
+        g_peer_test_ahead_ms += k == 7 ? 11000 : 9000;
+    }
+    t = po_start("named");
+    assert((i = nl_dial(3000)) >= 0);
+    po_up(t, i);
     /* no connection: that is the peer's, and karidns-tls hears nothing of it */
     atomic_store(&g_broker_on, 0);
     assert(po_is(po_start("named"), PEER_UNREACHABLE, 0) && nl_dial(20) == -1);
@@ -250,6 +282,171 @@ static void test_peer_tls(void) {
     nt_teardown();
     peers_reset();
     printf("  -> a connection to a primary over TLS passed.\n");
+}
+
+/* After a reload nothing of an older configuration goes out: not in clear text to a target that has a `tls` now, nor with a tls statement that it does not have any more */
+static peer_via_t g_conf_via[2];           /* how the targets g_conf_ip are reached now */
+static const char *const *g_conf_ip;
+static int g_conf_n;
+static bool g_conf_later;                  /* the zones cannot be looked at */
+static void nt_conf(zone_db_entry_t *z, int i) {
+    static char name[24];
+    snprintf(name, sizeof(name), "z%d.example.", i);
+    for (int k = 0; k < g_conf_n; k++) {
+        nt_an[k].ip = (char *)(uintptr_t)g_conf_ip[k];
+        nt_an[k].via = g_conf_via[k];
+    }
+    tzx(&nt_zone)->also_notify_count = g_conf_n;
+    z->domain = nt_zone.domain = name;
+    send_notify_to_all(z);
+    z->domain = nt_zone.domain = "tcp.example.";
+}
+static bool nt_conf_again(const char *view, const char *zone) {
+    (void)view;
+    if (g_conf_later) return false;
+    nt_conf(g_again_z, atoi(zone + 1));
+    return true;
+}
+static zone_db_entry_t *nt_conf_setup(const char *const *ip, int n, int retries) {
+    static tls_profile_t prof[2];
+    strcpy(prof[0].name, "x");
+    strcpy(prof[1].name, "y");
+    g_again_z = nt_setup(ip, n, true, false, retries);
+    nt_cfg.tls_profiles = prof;
+    nt_cfg.tls_profile_count = 2;
+    nt_cfg.generation = 1;
+    g_conf_ip = ip;
+    g_conf_n = n;
+    g_conf_later = false;
+    for (int k = 0; k < 2; k++) g_conf_via[k] = (peer_via_t){ .way = PEER_PLAIN };
+    return g_again_z;
+}
+static void test_notify_reload_way(void) {
+    printf("[TEST] NOTIFY: a reload that gives a target another way...\n");
+    static const char *const tcp[4][2] = { { "192.0.2.81", "192.0.2.82" }, { "192.0.2.83", "192.0.2.84" }, { "192.0.2.86", "192.0.2.87" }, { "192.0.2.88", "192.0.2.89" } }, *const udp[] = { "198.51.100.81", "198.51.100.82" }, *const one[] = { "192.0.2.85" };
+    static const peer_via_t x = { .way = PEER_TLS, .tls = "x" }, y = { .way = PEER_TLS, .tls = "y" };
+    uint8_t req[1024];
+    int i;
+    nl_up();
+    /* two targets with NOTIFYs in flight and in their lists, and one of them gets a `tls`: the one that the reload looks at first, or the other.  What was in flight has been answered,
+     * and nobody has noticed yet (so there are places for what waits as soon as somebody looks: in the middle of the reload); or it is in the first of its two attempts */
+    for (int round = 0; round < 4; round++) {
+        const int which = round & 1;
+        const bool answered = round < 2;
+        zone_db_entry_t *const z = nt_conf_setup(tcp[round], 2, 0);
+        const int first = atomic_load(&g_peer_n), last = atoi(strrchr(tcp[round][which], '.') + 1);
+        for (i = 0; i < 10; i++) nt_conf(z, i);
+        assert(nt_flight(8));                              /* (4 for each) */
+        for (i = 0; i < 8; i++) assert(peer_wait(first + i) >= 0);
+        for (i = 0; answered && i < 8; i++) peer_serve(first + i, PB_OK, &nt_key, &nt_wrong, req, sizeof(req));
+        if (answered) wait_idle();
+        nt_cfg.generation = 2;
+        g_conf_via[which] = x;
+        notify_tcp_reload(nt_conf_again);
+        for (i = first; !answered && i < first + 8; i++) { /* the first attempts fail */
+            const int fd = atomic_load(&g_peer_fd[i]);
+            atomic_store(&g_peer_fd[i], -2);
+            close(fd);
+        }
+        int clear = 0, tls = 0;
+        for (int next = first + 8, idle = 0; idle < 200; idle++) {
+            for (; next < atomic_load(&g_peer_n); next++) {
+                assert(peer_wait(next) >= 0);              /* (what is known of it is written before that) */
+                if (g_peer_opts[next].for_tls) continue;
+                if (g_peer_last[next] == last) printf("  in clear text to a target with a tls, round %d\n", round);
+                assert(g_peer_last[next] != last);         /* never in clear text to the one that has a `tls` */
+                peer_serve(next, PB_OK, &nt_key, &nt_wrong, req, sizeof(req));
+                clear++;
+                idle = 0;
+            }
+            if ((i = nl_dial(5)) >= 0) {
+                assert(g_nd[i].m.addr[3] == last && strcmp(g_nd[i].m.profile, "x") == 0);
+                nl_request(i);
+                nl_answer(i, PB_OK);
+                tls++;
+                idle = 0;
+            }
+            notify_retransmit_due(time(NULL));
+        }
+        if (clear != tls || tls != (answered ? 6 : 10)) printf("  %d in clear text, %d over TLS\n", clear, tls);
+        assert(clear == tls && tls == (answered ? 6 : 10));      /* and nothing is lost */
+        nt_teardown();
+    }
+    /* another tls statement, while the NOTIFY is on its way: karidns-tls has the new settings already, so it comes back, and then the new statement counts */
+    zone_db_entry_t *z = nt_conf_setup(one, 1, 0);
+    g_conf_via[0] = x;
+    nt_conf(z, 1);
+    assert((i = nl_dial(3000)) >= 0 && strcmp(g_nd[i].m.profile, "x") == 0);
+    nt_cfg.generation = 2;
+    g_conf_via[0] = y;
+    notify_tcp_reload(nt_conf_again);
+    nl_end(i, TLS_E_SETTINGS);
+    assert(nt_flight(0));
+    notify_retransmit_due(time(NULL));
+    assert((i = nl_dial(3000)) >= 0 && strcmp(g_nd[i].m.profile, "y") == 0);
+    nl_request(i);
+    nl_answer(i, PB_OK);
+    wait_idle();
+    nt_teardown();
+    /* UDP: its next message.  One target has a `tls` now, the other is as it was, then gone; and a zone that cannot be looked at waits */
+    nt_dgram_t dg[4];
+    size_t dl[4];
+    time_t now = time(NULL) + 100;
+    z = nt_conf_setup(udp, 2, 5);
+    nt_drain_ipc(dg, dl, 4);
+    const int conns = atomic_load(&g_peer_n);
+    nt_conf(z, 1);
+    assert(nt_drain_ipc(dg, dl, 4) == 2);
+    nt_cfg.generation = 2;
+    g_conf_via[0] = x;
+    notify_tcp_reload(nt_conf_again);
+    notify_retransmit_due(now += 10);
+    assert(nt_drain_ipc(dg, dl, 4) == 1 && ((const struct sockaddr_in *)&((udp_ipc_t *)dg[0].b)->client_addr)->sin_addr.s_addr == inet_addr(udp[1]));
+    assert((i = nl_dial(3000)) >= 0 && g_nd[i].m.addr[3] == 81 && atomic_load(&g_peer_n) == conns + 1);
+    nl_request(i);
+    nl_answer(i, PB_OK);
+    wait_idle();
+    nt_cfg.generation = 3;
+    g_conf_later = true;
+    notify_retransmit_due(now += 10);
+    assert(nt_drain_ipc(dg, dl, 4) == 0);
+    g_conf_later = false;
+    notify_retransmit_due(now += 10);
+    assert(nt_drain_ipc(dg, dl, 4) == 1);
+    nt_cfg.generation = 4;
+    g_conf_n = 1;
+    notify_retransmit_due(now += 10);
+    notify_retransmit_due(now += 10);
+    assert(nt_drain_ipc(dg, dl, 4) == 0 && nl_dial(20) == -1 && atomic_load(&g_peer_n) == conns + 1);
+    nt_teardown();
+    /* the next NOTIFY of the zone goes over TLS (the settings of a database zone, without a reload): the one before goes on over UDP no more */
+    z = nt_conf_setup(udp, 1, 5);
+    nt_conf(z, 3);
+    assert(nt_drain_ipc(dg, dl, 4) == 1);
+    g_conf_via[0] = x;
+    nt_conf(z, 3);
+    assert((i = nl_dial(3000)) >= 0);
+    nl_request(i);
+    nl_answer(i, PB_OK);
+    wait_idle();
+    notify_retransmit_due(now += 10);
+    assert(nt_drain_ipc(dg, dl, 4) == 0);
+    nt_teardown();
+    /* the time of a NOTIFY is for the handshake too */
+    nt_tcp_timeout = 1;
+    z = nt_conf_setup(one, 1, 0);
+    g_conf_via[0] = x;
+    nt_conf(z, 2);
+    assert((i = nl_dial(3000)) >= 0 && nt_flight(0));      /* (nt_flight() waits for 6 s, a handshake may take 12) */
+    nl_closed(i);
+    nt_tcp_timeout = 0;
+    notify_retransmit_due(time(NULL));
+    nt_teardown();
+    nl_down();
+    g_notify_test_ahead_ms += 120000;
+    notify_retransmit_due(time(NULL));
+    peers_reset();
+    printf("  -> a reload that gives a target another way passed.\n");
 }
 
 static void test_notify_tls(void) {
@@ -263,6 +460,7 @@ static void test_notify_tls(void) {
     backend_start();
     g_tls_cli.n = TLS_PEER_PLACES;
     test_peer_tls();
+    test_notify_reload_way();
     strcpy(prof[0].name, "x");
     strcpy(prof[1].name, "y");
 #define NL_CFG(n_) do { nt_cfg.tls_profiles = prof; nt_cfg.tls_profile_count = 2; for (int i_ = 0; i_ < (n_); i_++) nt_an[i_].via = (peer_via_t){ .way = PEER_TLS, .tls = "x" }; } while (0)
@@ -371,6 +569,27 @@ static void test_notify_tls(void) {
     notify_retransmit_due(time(NULL));
     n = nl_answer_all(zones, 64);
     assert(n == 2 && zones[0] + zones[1] == 61);
+    /* the first of two has failed and the other was not asked: nothing is open, so the target is not late 3 s later.  (The next 4 are no questions then, and there are 3 when nobody answers them) */
+    static const char *const V = "192.0.2.67";
+    nt_notify_zones(z, V, 0, 1);
+    assert((at[0] = nl_dial(3000)) >= 0);
+    usleep(5000);
+    nt_notify_zones(z, V, 1, 1);
+    assert((at[1] = nl_dial(3000)) >= 0);
+    nl_end(at[0], TLS_E_TIME);
+    assert(nt_flight(1));
+    notify_retransmit_due(time(NULL));
+    nl_end(at[1], TLS_E_SETTINGS);
+    assert(nt_flight(0));
+    notify_retransmit_due(time(NULL));
+    g_notify_test_ahead_ms += 3500;
+    nt_notify_zones(z, V, 10, 10);
+    assert(nt_flight(4));
+    g_notify_test_ahead_ms += 3500;
+    notify_retransmit_due(time(NULL));
+    assert(nt_flight(7));
+    n = nl_answer_all(zones, 64);
+    assert(n == 11);
 
     /* karidns-tls is away: after a minute the target counts as quiet, and it is asked again as soon as there is one */
     nl_down();
@@ -412,7 +631,7 @@ static void test_notify_tls(void) {
         send_notify_to_all(z);
     }
     z->domain = nt_zone.domain = "tcp.example.";
-    assert(nt_flight(12) && (i = nl_dial(3000)) >= 0);
+    assert(notify_tcp_in_flight() == 12 && (i = nl_dial(3000)) >= 0);      /* (never more, not for a moment either) */
     nl_end(i, TLS_E_TIME);
     assert(nt_flight(11));
     notify_retransmit_due(time(NULL));

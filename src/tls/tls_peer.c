@@ -118,9 +118,12 @@ uint32_t tls_pf_wants(const tls_pfront_t *f) {
 
 bool tls_pf_work(void *arg) {
   tls_pfront_t *const f = arg;
-  for (uint32_t i = 0; i < f->n && f->used; i++) {
+  for (uint32_t i = 0; i < f->n && (f->used || f->open); i++) {
     tls_pplace_t *const p = &f->p[i];
-    if (p->use == 0) continue;
+    if (p->use == 0) {
+      if (f->open && tls_pf_lost(f, i)) return true;      /* (its thread left after we looked, and rang while we did not say yet that we sleep) */
+      continue;
+    }
     if (atomic_load_explicit(&p->m->bye.v, memory_order_relaxed) != 0 || tls_ring_any(&p->in)) return true;
     if (p->need) {
       const int64_t room = tls_ring_room(&p->out);

@@ -661,6 +661,12 @@ static void test_default_port(void) {
     CHECK(tls_peer_profiles(&c, &any) == 7 && any);
     c.database.enabled = false;
     free_server_config_fields(&c);
+    /* ... but for one with TLSv1.2 only, which they may not name: it belongs to a listener */
+    CHECK(parse_cap("tls x { }; tls old { protocols { TLSv1.2; }; }; tls z { protocols { TLSv1.2; TLSv1.3; }; };", &c, err, sizeof(err)));
+    c.database.enabled = true;
+    CHECK(tls_peer_profiles(&c, &any) == 5 && any);
+    c.database.enabled = false;
+    free_server_config_fields(&c);
 
     /* what is checked about the peer goes by the words that were written (BIND 9.20.31: ten runs) */
     CHECK(parse_cap("tls n { }; tls own { cert-file \"/c\"; key-file \"/k\"; }; tls ca { ca-file \"/a\"; }; tls both { remote-hostname \"p.example.test\"; ca-file \"/a\"; };"

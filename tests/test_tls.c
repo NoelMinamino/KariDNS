@@ -1433,6 +1433,8 @@ static void test_sup_client(void) {
     }
     close(kq);
     CHECK(rung == (int)TLS_PEER_PLACES);
+    CHECK(!tls_link_try(l) && atomic_load(&l->users) == 1);      /* (not before kd-tls watches its bells: tls_peers_link()) */
+    atomic_store(&l->gone, false);
     CHECK(tls_link_try(l) && atomic_load(&l->users) == 2);
     tls_link_put(l);
     tls_link_put(l);

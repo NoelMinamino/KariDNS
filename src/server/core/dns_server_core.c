@@ -3807,6 +3807,7 @@ STATIC_TEST void xfr_build_primaries(server_config_t *active, zone_db_snapshot_t
   xfr_opts_effective(active, mcfg, zone_vname(entry), &ctx->eff);
   ctx->has_eff = true;
   ctx->per_ns_limit = xfr_cfg_limit(active, XL_TRANSFERS_PER_NS);
+  ctx->gen = active ? active->generation : 0;
   int n = 0;
   if (mcfg) {
     const zone_ext_t *x = zext(mcfg);
@@ -8397,6 +8398,7 @@ int main(int argc, char **argv) {
     }
     if (tls_peers) {
       g_tls_cli.n = tls_channels_for(lim < 0 ? -1 : lim > own ? lim - own : 0, TLS_PEER_PLACES);
+      if (g_tls_cli.n < 2) g_tls_cli.n = 2;       /* (one for a transfer and one for a NOTIFY: with less it cannot do its work.  Whether there are descriptors for them is seen when they are made) */
       own += TLS_BACKEND_FDS(g_tls_cli.n);
       if (g_tls_cli.n < TLS_PEER_PLACES)
         syslog(LOG_WARNING, "[TLS] (tls.transfers.limited) at most %u connections at a time to primaries and NOTIFY targets over TLS, not %u: the limit on open files (RLIMIT_NOFILE, %lld) leaves no room for "
