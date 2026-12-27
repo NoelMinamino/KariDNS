@@ -491,6 +491,34 @@ static void make_peer(const char *dir, const char *name, int family) {
 
 /* === tests === */
 
+/* After 2 ms of work it rests, so many times as long, but not when it has waited as long already, and 20 ms at most.  What it does not work at does not count */
+static uint64_t rested(ctrl_serve_t *s, unsigned work_ms, unsigned waited_ms) {      /* the time that a rest takes after so much work, in ms */
+    struct timespec t;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    const double end = (double)t.tv_sec * 1e3 + (double)t.tv_nsec / 1e6 + work_ms;
+    s->rest_cpu = (uint64_t)t.tv_sec * CTL_SEC + (uint64_t)t.tv_nsec / 1000;
+    s->waited = waited_ms * CTL_MSEC;
+    do clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); while ((double)t.tv_sec * 1e3 + (double)t.tv_nsec / 1e6 < end);
+    const uint64_t a = serve_now().mono;
+    rest(s);
+    return (serve_now().mono - a) / CTL_MSEC;
+}
+static void rests(void) {
+    static ctrl_serve_t s;
+    s.rest_times = 8;
+    CHECK(rested(&s, 2, 0) >= 15 && s.waited == 0 && rested(&s, 2, 5) >= 10 && rested(&s, 30, 0) >= 19);
+    uint64_t least[4] = { 99, 99, 99, 99 };      /* (none of these sleeps: the least of ten, because the machine is not ours alone) */
+    for (int i = 0; i < 10; i++) {
+        uint64_t is[4] = { rested(&s, 2, 60), rested(&s, 0, 0), 0, 0 };
+        s.rest_times = 0;
+        is[2] = rested(&s, 30, 0);
+        s.rest_times = 8;
+        is[3] = rested(&s, 1, 0);
+        for (int k = 0; k < 4; k++) if (is[k] < least[k]) least[k] = is[k];
+    }
+    CHECK(least[0] < 5 && least[1] < 5 && least[2] < 5 && least[3] < 5);
+}
+
 static void arguments(void) {
     static const struct { const char *a[13]; int rc; } T[] = {
         { { NULL }, CTL_EXIT_USAGE }, { { "--name", "a" }, CTL_EXIT_USAGE }, { { "--link", "2" }, CTL_EXIT_LINK }, { { "--link", "3" }, CTL_EXIT_USAGE },
@@ -1252,6 +1280,7 @@ int main(void) {
     snprintf(g_state, sizeof(g_state), "%s/state", g_top);
     snprintf(g_admin, sizeof(g_admin), "%s/adm", g_top);
     CHECK(mkdir(g_state, 0700) == 0);
+    RUN(rests);
     RUN(arguments);
     RUN(refused);
     RUN(life);

@@ -94,6 +94,7 @@
 #include "dns_db_stream.h"
 #include "dns_park.h"
 #include "dns_alias.h"
+#include "dns_cpu_rest.h"
 #include "dns_repl_pub.h"
 #include "dns_db_repl.h"
 
@@ -181,18 +182,9 @@ time_t g_last_configured_time = 0;
 /* D-12: karictl status に返す karidns 自身の値。起動時 (サンドボックスの前) に1回だけ取る */
 host_status_info_t g_host_status_info;
 
-/* The CPUs this process may run on: its affinity mask (cpuset(1), a jail's cpuset), not the CPUs of the machine.  Under `cpuset -l 0` on an 8-CPU host
- * 2 routers and 6 workers measured half the throughput of 1 and 1 (about 3 context switches per query).  Never below 1; the CPUs of the machine when
- * the mask cannot be read.  Taken before the sandbox (the Backend cannot ask). */
-STATIC_TEST int usable_cpu_count(void) {
-  long n = sysconf(_SC_NPROCESSORS_ONLN);
-  int cpus = n > 0 ? (int)n : 1;
-#ifdef __FreeBSD__
-  cpuset_t set;
-  if (cpuset_getaffinity(CPU_LEVEL_WHICH, CPU_WHICH_PID, -1, sizeof(set), &set) == 0 && CPU_COUNT(&set) >= 1) cpus = CPU_COUNT(&set);
-#endif
-  return cpus;
-}
+/* The CPUs this process may run on, not the CPUs of the machine.  Under `cpuset -l 0` on an 8-CPU host 2 routers and 6 workers measured half the throughput of 1 and 1 (about 3 context switches
+ * per query).  Never below 1.  Taken before the sandbox (the Backend cannot ask). */
+STATIC_TEST int usable_cpu_count(void) { return cpus_usable(); }
 
 /* The thread counts for `cpus` usable CPUs: 1-3 CPUs: 1 router (1 worker on 1-2 CPUs, 2 on 3); 4 or more: half the CPUs as routers (4: 2 + 2, 8: 4 + 4,
  * 16: 8 + 8) and the rest as workers.  A router costs about as much CPU per query as a worker (4.2 us and 4.4 us measured, B3 phase 0: 2 routers and

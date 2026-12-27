@@ -9,7 +9,7 @@
  * (dns_ctrl_wire.c), and it waits with poll(2).  What karidns-ctrl sends is taken as hostile.
  *
  * It holds nobody up.  A zone is pinned (zone_version_t.xfr_refs) and read outside the read section, as a transfer does; no lock is held while it computes, reads or writes; and it
- * rests as long as it has worked, so it takes half of a CPU at most.  A karidns-ctrl that takes nothing for 30 s loses its connection.
+ * rests as long as it has worked, so it takes half of a CPU at most, and with few CPUs much less while queries come (dns_cpu_rest.h).  A karidns-ctrl that takes nothing for 30 s loses its connection.
  */
 
 #include <stdbool.h>
@@ -25,7 +25,7 @@
 struct repl_db_ops;
 /* Where the zones of the database come from (dns_db_repl.h); before the first repl_pub_config() */
 void repl_pub_db(const struct repl_db_ops *ops);
-/* Before the sandbox, with or without a feed (a reload can bring one): the first use of SHA-384 loads what libcrypto reads from files */
+/* Before the sandbox, with or without a feed (a reload can bring one): the first use of SHA-384 loads what libcrypto reads from files, and the number of the CPUs is asked for */
 void repl_pub_prepare(void);
 /* The configuration that is in force, at the start and after every reload: starts the thread when it has the first feed */
 void repl_pub_config(void);

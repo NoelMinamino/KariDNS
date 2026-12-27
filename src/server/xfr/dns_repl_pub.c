@@ -14,8 +14,10 @@
 #include <unistd.h>
 #include "ctl_kcr.h"
 #include "dns_config_parser.h"
+#include "dns_cpu_rest.h"
 #include "dns_db_repl.h"
 #include "dns_epoch_rcu.h"
+#include "dns_long_work.h"
 #include "dns_server_internal.h"
 #include "dns_snapshot_rcu.h"
 #include "dns_thread_name.h"
@@ -26,7 +28,7 @@
 
 _Static_assert(KARIDNS_FEEDS_MAX == CTL_KCR_FEEDS && KARIDNS_FEED_PEERS_MAX == CTL_KCR_PEERS && KRS_ID_LEN == CTL_KCR_ID, "the configuration, KRS1 and KCR1 have the same limits");
 
-#define WORK_MS 4                          /* the thread works so long, and then rests as long as it worked */
+#define WORK_MS (CPU_REST_WORK_US / 1000)  /* the thread works so long, and then rests as long as it worked; while queries come, longer (cpu_rest_times()) */
 #define READ_RATE 16777216                 /* octets a second that are read from the zone store for the ids (as its scrub reads): the pages of the queries stay in memory */
 #define TAKE_RATE 1048576                  /* octets a second that karidns-ctrl has to take of a zone, beside the REPL_STALL_MS that it can be busy with something else: the version is held meanwhile */
 #define WALK_SHARE 9                       /* between two walks over the zones of a database there is so many times the length of the last one */
@@ -47,6 +49,8 @@ static bool g_started;                     /* the control thread's (and the star
 static const repl_db_ops_t *g_db;          /* NULL: no database */
 static _Atomic bool g_reloading;
 static _Atomic(const char *) g_trouble;    /* why the thread cannot do its work now; NULL: it can */
+static unsigned g_times = 1;               /* cpu_rest_times() */
+static long_work_t g_queries;              /* for queries_watch(): whether any come */
 
 /* A version of a zone is in force (zone_publish_ex(), with the writer lock of the zone).  A few octets are copied under a lock that nobody holds for longer than that */
 static void published(const char *view, const char *zone) {
@@ -88,6 +92,8 @@ void repl_pub_prepare(void) {
   uint8_t d[EVP_MAX_MD_SIZE];
   unsigned n;
   (void)EVP_Digest("", 0, d, &n, EVP_sha384(), NULL);      /* (when it does not work, the zones have no id, and that is said then) */
+  g_times = cpu_rest_times();
+  queries_watch(&g_queries);
 }
 
 /* ---- the table: the zones of the feeds.  Of the thread, as everything below ---- */
@@ -445,9 +451,11 @@ static int64_t link_wait(int ms, bool out) {
   return waited;
 }
 
-/* At most half of a CPU, and no more from the store than READ_RATE.  To its end, whatever karidns-ctrl says meanwhile: it could speak all the time */
+/* At most half of a CPU, less when queries need it, and no more from the store than READ_RATE.  To its end, whatever karidns-ctrl says meanwhile: it could speak all the time */
 static void rest(void) {
-  const int64_t worked = dns_mono_ms() - g_worked, ms = worked > g_read_us / 1000 ? worked : g_read_us / 1000;
+  int64_t ms = dns_mono_ms() - g_worked;
+  if (ms >= WORK_MS && g_queries.give_way && g_queries.give_way(&g_queries)) ms *= g_times;
+  if (ms < g_read_us / 1000) ms = g_read_us / 1000;
   if (ms < WORK_MS) return;
   const int64_t until = dns_mono_ms() + (ms > 1000 ? 1000 : ms);
   g_read_us = ms > 1000 && g_read_us > 1000000 ? g_read_us - 1000000 : 0;

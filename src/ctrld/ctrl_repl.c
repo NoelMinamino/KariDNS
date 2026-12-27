@@ -862,14 +862,26 @@ static void obj_end(void *arg, void *obj, ctl_bulk_result_t result, uint64_t res
     x->until = mono_now() + REPL_UNREAD;
 }
 
+/* n octets at p, packed at out, which has room for len of them; 0: that does not make them smaller.  Most buckets are small, and a window of 32 KiB costs more than all the rest */
+static size_t pack(uint8_t *out, const uint8_t *p, size_t len) {
+    z_stream z = { .next_in = (Bytef *)(uintptr_t)p, .avail_in = (uInt)len, .next_out = out, .avail_out = (uInt)len };
+    int bits = 9;
+    while (bits < 15 && (size_t)1 << bits < len) bits++;
+    if (deflateInit2(&z, 1, Z_DEFLATED, bits, bits > 10 ? bits - 7 : 3, Z_DEFAULT_STRATEGY) != Z_OK) return 0;
+    const bool whole = deflate(&z, Z_FINISH) == Z_STREAM_END;
+    const size_t n = z.total_out;
+    deflateEnd(&z);
+    return whole && n < len ? n : 0;
+}
+
 /* A root or a bucket: packed when that makes it smaller */
 static bool obj_make(fetch_t *x, uint16_t type, const uint8_t *p, size_t len) {
-    uLongf n = compressBound((uLong)len);
-    if (!(x->mem = malloc(OBJ_HDR + (n > len ? n : len)))) return false;
-    const bool packed = compress2(x->mem + OBJ_HDR, &n, p, (uLong)len, 1) == Z_OK && n < len;
+    if (!(x->mem = malloc(OBJ_HDR + len))) return false;
+    size_t n = pack(x->mem + OBJ_HDR, p, len);
+    const bool packed = n != 0;
     if (!packed) {
         memcpy(x->mem + OBJ_HDR, p, len);
-        n = (uLongf)len;
+        n = len;
     }
     memcpy(x->mem, "KRO1", 4);
     ctl_put16(x->mem + 4, type);
