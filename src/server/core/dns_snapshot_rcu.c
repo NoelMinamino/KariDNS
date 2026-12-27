@@ -203,12 +203,13 @@ static void zdir_entry_unref(zone_db_entry_t *en) {
 }
 
 /* A directory-owned element: what it holds of its entry is released with it (unless the entry is borrowed). */
+zone_ext_shared_t g_zdir_no_settings;
 static void zdir_elem_release(zdir_elem_t *e) {
   zone_db_entry_t *en = atomic_load_explicit(&e->entry, memory_order_relaxed);
   if (en && !(e->kind & ZDIR_K_BORROWED)) zdir_entry_unref(en);
   free(e->digest);
   free(atomic_load_explicit(&e->apex, memory_order_relaxed));
-  zone_ext_shared_unref(atomic_load_explicit(&e->sh, memory_order_relaxed));
+  zone_ext_shared_unref(zdir_settings(e, NULL));
   free(e);
 }
 
@@ -791,10 +792,12 @@ zdir_elem_t *zdir_find_suffix(const view_snapshot_t *view, const char *qname) {
 
 _Atomic(const dbdir_ops_t *) g_dbdir = ATOMIC_VAR_INIT(NULL);
 
-zone_ext_shared_t *zref_settings(const zref_t *z) {
-  if (z->el) return atomic_load_explicit((_Atomic(zone_ext_shared_t *) *)&z->el->sh, memory_order_acquire);
+zone_ext_shared_t *zref_settings(const zref_t *z, bool *known) {
+  if (z->el) return zdir_settings(z->el, known);
   const dbdir_ops_t *ops = dbdir();
-  return ops && z->settings ? ops->settings(z->settings) : NULL;
+  zone_ext_shared_t *const sh = ops && z->settings ? ops->settings(z->settings) : NULL;
+  if (known) *known = sh != NULL || (z->settings == 0 && z->zstate == ZREF_ST_ABSENT);      /* (a stored body came with its settings, or with none; a record without a body has only been named) */
+  return sh;
 }
 
 /* A walk of the attach table (a read section is open).  A table that grows while it is walked is another table: the position means nothing in it, and elements are skipped (or seen twice).  The walk that
@@ -4339,7 +4342,7 @@ static void store_elem_free_cb(void *p) {
     zdir_elem_t *z = p;
     free(z->digest);
     free(atomic_load_explicit(&z->apex, memory_order_relaxed));
-    zone_ext_shared_unref(atomic_load_explicit(&z->sh, memory_order_relaxed));
+    zone_ext_shared_unref(zdir_settings(z, NULL));
     free(z);
 }
 static void noop_free_cb(void *p) { (void)p; }
@@ -5645,7 +5648,8 @@ int dbreg_commit_cold(const char *view, const char *name, int64_t source_id, uin
     bool in_index = !fresh && zdir_lookup(dbreg_active_dir_locked(view), z->name) == z;
     bool queue_add = !sh && !in_index && !(z->flags & ZDIR_F_QUEUED);
     zdir_gent_t *gent = NULL;
-    zone_ext_shared_t *osh = atomic_load_explicit(&z->sh, memory_order_relaxed);
+    bool seen;
+    zone_ext_shared_t *osh = zdir_settings(z, &seen);
     uint8_t *new_digest = NULL;
     /* the old settings are given back through the garbage (a reader may hold them); a zone that had none leaves nothing to give back, and no entry is made: an entry
      * that frees nothing would count against the bound of the garbage (a start of a million zones would publish a thousand times) */
@@ -5660,9 +5664,9 @@ int dbreg_commit_cold(const char *view, const char *name, int64_t source_id, uin
     }
     const bool had_version = !fresh && z->digest != NULL && z->last_result == DBREG_APPLIED;        /* (a version the directory knew: a new serial is a change, not a first sight) */
     if (new_digest) z->digest = new_digest;
-    if (osh != shared) {                       /* the settings of the zone (its allow-query and `cache` setting are read from them while it is out of memory) */
+    if (osh != shared || !seen) {              /* the settings of the zone (its allow-query and `cache` setting are read from them while it is out of memory) */
         if (shared) zone_ext_shared_ref(shared);
-        atomic_store_explicit(&z->sh, shared, memory_order_release);
+        atomic_store_explicit(&z->sh, zdir_settings_word(shared), memory_order_release);
         if (gent) {
             gent->entry = NULL;
             gent->sh_old = osh;
@@ -6247,7 +6251,7 @@ zone_ext_shared_t *dbreg_settings_ref(const char *view, const char *zone) {
     pthread_mutex_lock(&g_zone_db_rebuild_lock);
     dbreg_view_t *rv = dbreg_view_get(view, false);
     dbreg_zone_t *z = rv ? dbreg_find(rv, zone, zdir_name_hash(zone)) : NULL;
-    if (z) sh = zone_ext_shared_ref(atomic_load_explicit(&z->sh, memory_order_relaxed));
+    if (z) sh = zone_ext_shared_ref(zdir_settings(z, NULL));
     pthread_mutex_unlock(&g_zone_db_rebuild_lock);
     return sh;
 }
@@ -6592,12 +6596,13 @@ static uint64_t dbreg_evict_locked(dbreg_view_t *rv, dbreg_zone_t *z) {
     /* the settings the zone's allow-query is read from while its data is out (zdir_elem_t.sh) */
     const zone_config_t *dc = atomic_load_explicit(&e->dbcfg, memory_order_acquire);
     zone_ext_shared_t *nsh = (dc && dc->ext_shared) ? (zone_ext_shared_t *)dc->ext : NULL;
-    zone_ext_shared_t *osh = atomic_load_explicit(&z->sh, memory_order_relaxed);
+    bool seen;
+    zone_ext_shared_t *osh = zdir_settings(z, &seen);
     gent->sh_old = NULL;
     gent->apex_old = NULL;
-    if (nsh != osh) {
+    if (nsh != osh || !seen) {
         if (nsh) zone_ext_shared_ref(nsh);
-        atomic_store_explicit(&z->sh, nsh, memory_order_release);
+        atomic_store_explicit(&z->sh, zdir_settings_word(nsh), memory_order_release);
         gent->sh_old = osh;
         gent->apex_old = NULL;
     }
@@ -8063,7 +8068,8 @@ static bool view_set_match_lists(zone_db_snapshot_t *snap, view_snapshot_t *vs, 
     vs->match_clients_count = count;
     vs->match_clients = NULL;
     vs->match_clients_parsed = NULL;
-    vs->match_aml = (aml && (aml->has_key || aml->flat_inexact || aml->flat_narrower)) ? aml_ref(aml) : NULL;
+    /* (count 0: there are no names, and without the list as well the view would be one that has no match-clients, which is for everybody) */
+    vs->match_aml = (aml && (count <= 0 || aml->has_key || aml->flat_inexact || aml->flat_narrower)) ? aml_ref(aml) : NULL;
     if (count <= 0) return true;
     vs->match_clients = calloc(count, sizeof(char *));
     if (!vs->match_clients) return false;
@@ -8777,6 +8783,7 @@ zone_config_t *db_zone_config_new_kind(const char *domain, zone_ext_shared_t *sh
     c->domain = strdup(domain);
     c->type = strdup(kind == 0 ? "master" : "slave");
     c->is_catalog = kind == 2;
+    c->db = ZONE_DB_YES;
     if (!c->domain || !c->type) {
         free_zone_config(c);
         return NULL;

@@ -1052,7 +1052,7 @@ static void notify_send_zone(zone_db_entry_t *entry, const zdir_elem_t *el, cons
   } else {
     memset(&el_zc, 0, sizeof(el_zc));
     el_zc.domain = (char *)el->name;
-    zone_ext_shared_t *esh = atomic_load_explicit(&((zdir_elem_t *)el)->sh, memory_order_acquire);
+    zone_ext_shared_t *esh = zdir_settings(el, NULL);
     el_zc.ext = esh ? &esh->ext : NULL;
     zone = &el_zc;
   }

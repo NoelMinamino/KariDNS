@@ -237,6 +237,7 @@ phase_sqlite() {
     for z in example signed; do
         zimport "$z.test" "$T/$z.test.zone" > "$P/import.out" 2>&1 && ok "$z.test is imported (karidns-zone import)" || bad "import of $z.test" "$(cat "$P/import.out")"
     done
+    sqlite3 "$DB" "INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'ALLOW-AXFR-FROM', '127.0.0.1' FROM domains"
     kari_share_sqlite "$DB"*
     zexport example.test | norm example.test. | nosoa > "$P/exp0.n"
     norm example.test. < "$T/example.test.zone" | nosoa > "$P/orig0.n"
@@ -257,8 +258,7 @@ phase_sqlite() {
         cat > "$P/karidns.conf" <<EOF
 options {
     user "nobody"; group "nobody"; pid-file "none"; listen-on { 127.0.0.1; }; port $PORT;
-    allow-transfer { 127.0.0.1; };
-    database { driver sqlite3; database-file "$DB"; loader-user "nobody"; loader-path "$P/karidns-dbloader"; db-reload-timeout 10; };
+    database { driver sqlite3; database-file "$DB"; loader-user "nobody"; loader-path "$P/karidns-dbloader"; db-reload-timeout 10; acl-ceiling { 127.0.0.1; }; };
 };
 key "web" { algorithm hmac-sha256; secret "$WEB_SECRET"; };
 key "signer" { algorithm hmac-sha256; secret "$SIG_SECRET"; };
@@ -414,6 +414,7 @@ phase_pg() {
     zimport() { as_pg "$ZR" import --no-config --conninfo-file "$P/ci_owner" "$1" "$2"; }
     zexport() { as_pg "$ZR" export --no-config --conninfo-file "$P/ci_owner" "$1"; }
     zimport example.test "$T/example.test.zone" > "$P/import.out" 2>&1 && ok "example.test is imported (karidns-zone import)" || bad "import of example.test" "$(cat "$P/import.out")"
+    pq "INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'ALLOW-AXFR-FROM', '127.0.0.1' FROM domains" > /dev/null
     zexport example.test | norm example.test. | nosoa > "$P/exp0.n"
     norm example.test. < "$T/example.test.zone" | nosoa > "$P/orig0.n"
     cmp -s "$P/exp0.n" "$P/orig0.n" && ok "the export of the fresh database equals the zone file" || bad "the export differs from the zone file" "$(diff "$P/orig0.n" "$P/exp0.n")"
@@ -425,8 +426,7 @@ phase_pg() {
     cat > "$P/karidns.conf" <<EOF
 options {
     user "nobody"; group "nobody"; pid-file "none"; listen-on { 127.0.0.1; }; port $PORT;
-    allow-transfer { 127.0.0.1; };
-    database { driver postgresql; conninfo-file "$P/ci_loader"; loader-user "$PG_AS"; loader-path "$P/karidns-dbloader"; db-reload-timeout 10; };
+    database { driver postgresql; conninfo-file "$P/ci_loader"; loader-user "$PG_AS"; loader-path "$P/karidns-dbloader"; db-reload-timeout 10; acl-ceiling { 127.0.0.1; }; };
 };
 EOF
     chmod 644 "$P/karidns.conf"

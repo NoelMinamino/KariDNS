@@ -334,6 +334,17 @@ bool zone_image_has_zattr(const zone_image_t *img);
 /* Copy the zone level tables into the builder `a` (heap copies, freed by zone_arena_destroy()); used by Extended AXFR out. 0 = ok */
 int zone_image_zattr_load(const zone_image_t *img, zone_arena_t *a);
 
+/* The ranges of the tag definitions `defs` (location-tags or ecs-tags of the configuration, of `kind` ZONE_IMAGE_TAGS_*) that decide which records of the zone
+ * a client gets, in their order.  The first range that covers a client gives it its tag, so a range matters for the zone when
+ *   - some record has its tag, or
+ *   - it has an address in common with a later range of a tag that some record has: it takes clients away from that one.
+ * Any other range only says "no record for you", and so does having no tag: with the ranges returned here every client gets the records that it gets with
+ * all of `defs`.  (With ECS tags the SCOPE PREFIX-LENGTH can be shorter than with all of them; the answer holds for that scope all the same.)
+ * Returns 1 and *out (malloc'ed, *n entries that point into defs; NULL and 0 when none of them matters), 0 when no record of the zone has a tag of the
+ * kind, -1 when out of memory.  Load path and transfers only (allocates; O(m log m) for m records with tags and ranges). */
+typedef struct { const ecs_tag_def_t *def; const ecs_cidr_entry_t *cidr; } zone_tag_range_t;
+int zone_image_tag_ranges(const zone_image_t *img, int kind, const ecs_tag_def_t *defs, int ndefs, zone_tag_range_t **out, size_t *n);
+
 /* One RR as a builder record, the way thaw makes it, in `arena` (strings and RDATA are allocated there). The record is
  * not linked into the arena's record array. 0 = ok, -1 = cannot be decoded. Load path only (allocates). */
 int zone_image_rr_to_record(const zone_image_t *img, uint32_t rr, zone_arena_t *arena, dns_record_t *rec);

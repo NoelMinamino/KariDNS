@@ -2919,7 +2919,7 @@ static int run_mode(const char *mode) {
         zref_t z;
         CHECK(zref_of("set1.test.", &z) && z.entry == NULL && z.settings == rec.settings);
         rcu_aux_read_lock();
-        zone_ext_shared_t *zs = zref_settings(&z);
+        zone_ext_shared_t *zs = zref_settings(&z, NULL);
         CHECK(zs == sh && zs->ext.allow_transfer_count == 1);
         rcu_aux_read_unlock();
         CHECK(attach_by_worker("set1.test.", &k) == 1);

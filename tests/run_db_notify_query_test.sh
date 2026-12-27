@@ -107,7 +107,7 @@ start_primary() {
     SRV=$!
     kari_wait_log "$T/p.log" "\[DB\] initial load complete" 90
 }
-serial() { ./dag @"$1" -p "$2" "$3" SOA +short +nohexdump +time=2 +tries=1 2>/dev/null | awk 'NR == 1 { print $3 }'; }
+serial() { ./dag @"$1" -p "$2" "$3" SOA +short +nohexdump +time=2 +tries=1 2>/dev/null | awk 'NR == 1 && $3 ~ /^[0-9]+$/ { print $3 }'; }      # (not the words of "no servers could be reached")
 wait_serial() {   # wait_serial ZONE SERIAL SECONDS: the secondary has it
     i=0; while kari_poll i $(($3 * 10)) $(($3 + 30)); do [ "$(serial $SIP "$PORT2" "$1")" = "$2" ] && return 0; sleep 0.1; i=$((i + 1)); done; return 1
 }
@@ -115,6 +115,10 @@ acks() { grep -c "zone '$1.': NOTIFY acknowledged by" "$T/p.log"; }
 out_of_memory() { $KCTL dbstatus "$1" 2>/dev/null | grep -qE "out of memory|not in memory"; }
 evict() {   # evict ZONE: until it is out of memory (a transfer that just ended holds it for a moment)
     i=0; while kari_poll i 200 40; do $KCTL evict "$1" > "$T/evict.out" 2>&1; out_of_memory "$1" && return 0; sleep 0.1; i=$((i + 1)); done; return 1
+}
+# no commit is under way: a zone can come twice at the start (the first fill, and a transfer that did not wait for it), and the second commit, in its long moment, would bring a zone back that has been taken out of memory
+quiet() {
+    i=0; while kari_poll i 12 70; do n=$(grep -c "\[DB\] test: the commit of zone" "$T/p.log"); sleep 5; [ "$(grep -c "\[DB\] test: the commit of zone" "$T/p.log")" -eq "$n" ] && return 0; i=$((i + 1)); done; return 1      # (a moment lasts 4 s)
 }
 set_serial() { sq "UPDATE records SET content = 'ns1.$1 host.$1 $2 3600 600 86400 300' WHERE type = 'SOA' AND name = '$1'"; }
 
@@ -149,6 +153,7 @@ for mode in map copy none; do
     n=$(grep -c "NOTIFY acknowledged by" "$T/p.log"); [ "$n" -eq 0 ] && pass "no NOTIFY at the start" || fail "$n NOTIFY(s) at the start"
     $KCTL reload > /dev/null 2>&1; sleep 3
     n=$(grep -c "NOTIFY acknowledged by" "$T/p.log"); [ "$n" -eq 0 ] && pass "no NOTIFY after a reload that changed nothing" || fail "$n NOTIFY(s) after a reload that changed nothing"
+    quiet || fail "the commits of the start do not end"
     ok=1; for z in nq0.test nq1.test nqn.test cat.test; do evict $z || { ok=0; fail "$z stays in memory: $(cat "$T/evict.out")"; }; done
     [ $ok = 1 ] && pass "the zones are out of memory"
     set_serial nqn.test 2; change nqn.test 2 none
