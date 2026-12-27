@@ -915,6 +915,7 @@ static bool member_served(const char *zone) {
     rcu_aux_read_unlock();
     return r;
 }
+static bool goes_if_local(void *ud, const char *zone, bool local) { (void)ud; (void)zone; return local; }
 static catalog_member_id_t *one_member(const char *zone) {
     catalog_member_id_t *m = calloc(1, sizeof(*m));
     CHECK(m != NULL);
@@ -2874,6 +2875,71 @@ static int run_mode(const char *mode) {
         atomic_store_explicit(&g_config_db.active, &cfg, memory_order_release);
         rebuild_zone_db_from_config(&cfg, false);
         CHECK(dbreg_delete("default", "hid1.test.", 171) == 1);
+        snapshot_apply_db_delta();
+        wait_retired();
+    }
+    /* -- 0.8 B3: the same with a zone of another server's feed.  It is taken out by the thread of the feeds alone (this test, snapshot_apply_replicas()), and the zone of the store, in memory, is back in the
+     *    attach table with that change, not in the index of the heap directory.  Then the other order: a feed does not get a name that the store has, whether the zone is in memory or not */
+    {
+        static server_config_t cfgr;
+        char confr[2048];
+        snprintf(confr, sizeof(confr),
+                 "options { remote-control { listen-on { 192.0.2.1; }; user \"p3\"; tx-user \"p4\"; }; database { driver sqlite3; database-file \"/nonexistent/z.db\"; loader-user \"nobody\"; loader-path \"/bin/true\"; "
+                 "store \"%s\"; store-mode %s; store-threads 2; }; };\n"
+                 "view \"default\" { match-clients { any; }; replicate \"r\" { upstreams { \"ns1\" 192.0.2.7; }; }; zone \"static.test\" { type master; }; };\n", sdir, mode);
+        CHECK(parse_named_conf(confr, &cfgr) == 0);
+        atomic_store_explicit(&g_config_db.active, &cfgr, memory_order_release);
+        rebuild_zone_db_from_config(&cfgr, false);
+        const char *const name = "fd1.test.";
+        zone_db_entry_t *re = replica_entry_new(&cfgr, "default", name, "r");
+        uint8_t held = 0;
+        bool left = false;
+        const replica_change_t come = { .view = "default", .add = &re, .nadd = 1, .held = &held };
+        const replica_change_t look = { .view = "default", .look = &name, .nlook = 1, .left = &left, .goes = goes_if_local };
+        CHECK(re && snapshot_apply_replicas(&come) == 0 && held == REPLICA_NAME_FREE && replica_of_name("default", name, false) == re && !replica_is_local("default", name));
+        CHECK(snapshot_apply_replicas(&look) == 0 && !left);
+        atomic_store(&g_replica_recheck, false);
+        batch_begin(a[0], &e, 30, KDB_BATCH_DIFF);
+        send_zone(a[0], &e, name, 3, 0, 172);
+        batch_end(a[0], &e, &mainc, 30, 1, 0);
+        dbdir_rec_t rr;
+        dbreg_info_t ri;
+        CHECK(dbdir()->rec_get("default", name, &rr) && rr.state == STORE_STATE_STORED);
+        CHECK(atomic_load(&g_replica_recheck) && replica_of_name("default", name, false) == re && dbreg_lookup_entry("default", name) != NULL && dbdir()->attach_get(rr.zid) == NULL);
+        CHECK(dbreg_find_info("default", name, &ri, 1) == 1 && ri.shadowed && ri.shadow_by == DBREG_SH_REPLICA);
+        CHECK(replica_is_local("default", name) && snapshot_apply_replicas(&look) == 0 && left && !replica_of_name("default", name, false));
+        const zdir_elem_t *fe = dbdir()->attach_get(rr.zid);
+        zone_db_snapshot_t *s = acquire_retained_zone_snapshot();
+        CHECK_MSG(fe && zdir_find_exact(snapshot_find_view(s, "default"), name) == NULL, "the zone of the store that a replica hid: in the attach table %d", fe != NULL);
+        release_zone_snapshot(s);
+        uint8_t outr[1232];
+        const int rl = ask_engine(&g_wctx, &g_cc, "www.fd1.test.", 1, outr);
+        CHECK_MSG(rl > 12 && (outr[3] & 0x0F) == 0 && ((outr[6] << 8) | outr[7]) == 1, "fd1.test. is not answered from the store after the replica left: %d", rl);
+        CHECK(dbreg_find_info("default", name, &ri, 1) == 1 && !ri.shadowed);
+        for (int how = 0; how < 2; how++) {                                  /* in memory, only stored */
+            for (int w = 0; how && w < 500 && !stored_only(name); w++) {
+                (void)dbreg_test_evict("default", name);
+                wait_retired();
+                usleep(10000);
+            }
+            CHECK(!how || stored_only(name));
+            re = replica_entry_new(&cfgr, "default", name, "r");
+            CHECK(re && snapshot_apply_replicas(&come) == 0 && held == REPLICA_NAME_DB && !replica_of_name("default", name, false));
+            free_zone_db_entry(re);
+        }
+        /* it leaves: the feeds are looked at, and one gets the name.  Then the store has the name again and nothing to answer with: a replica without data is in no place to stay */
+        atomic_store(&g_replica_recheck, false);
+        CHECK(dbreg_delete("default", name, 172) == 1 && atomic_load(&g_replica_recheck));
+        re = replica_entry_new(&cfgr, "default", name, "r");
+        CHECK(re && snapshot_apply_replicas(&come) == 0 && held == REPLICA_NAME_FREE);
+        store_t *const rst = db_store_handle();
+        store_meta_t rm = { .source_id = 173, .source = (uint16_t)store_view_id(rst, "default") };
+        CHECK(store_set_known(rst, (uint16_t)store_view_id(rst, "default"), "fd1.test", 8, &rm, NULL) == 0);
+        CHECK(dbreg_find_info("default", name, &ri, 1) == 1 && ri.shadow_by == DBREG_SH_REPLICA);
+        CHECK(replica_is_local("default", name) && snapshot_apply_replicas(&look) == 0 && left && !replica_of_name("default", name, false));
+        CHECK(dbreg_delete("default", name, 173) == 1);
+        atomic_store_explicit(&g_config_db.active, &cfg, memory_order_release);
+        rebuild_zone_db_from_config(&cfg, false);
         snapshot_apply_db_delta();
         wait_retired();
     }

@@ -974,7 +974,13 @@ struct zdir_elem {
  * entry (zone_entry_config()). */
 typedef zdir_elem_t dbreg_zone_t;
 enum { DBREG_APPLIED = 0, DBREG_REJECTED = 1 };
-enum { DBREG_SH_NONE = 0, DBREG_SH_CONFIG = 1, DBREG_SH_CATALOG = 2, DBREG_SH_VIEW = 3 /* "database none;" */ };
+enum { DBREG_SH_NONE = 0, DBREG_SH_CONFIG = 1, DBREG_SH_CATALOG = 2, DBREG_SH_VIEW = 3 /* "database none;" */, DBREG_SH_REPLICA = 4 /* a zone of another server's feed, until it goes */ };
+/* a member of a catalog zone or a zone of a feed: the zone of the database that it hides takes its place as soon as it can be done */
+static inline bool dbreg_sh_yields(uint8_t by) { return by == DBREG_SH_CATALOG || by == DBREG_SH_REPLICA; }
+/* what hides a zone of the database, for the log and the answers of karictl */
+static inline const char *dbreg_sh_text(uint8_t by) {
+  return by == DBREG_SH_CATALOG ? "a catalog member" : by == DBREG_SH_REPLICA ? "a zone of another server's feed" : "a zone in karidns.conf";
+}
 /* a hidden zone stays in memory (it is one name that another zone has); not one that "database none;" hides with all the others of its view: memory-limit takes those out as any other */
 static inline bool zdir_hide_keeps(const dbreg_zone_t *z) { return z->shadowed && z->shadow_by != DBREG_SH_VIEW; }
 

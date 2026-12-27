@@ -5003,8 +5003,8 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
       /* a catalog member has no zone { } of its own (or none with primaries): the primaries of its catalog zone */
       if (!auth && db_entry->is_catalog_member && (auth = notify_from_member_primaries(cfg, view, db_entry, client_ip, tkey))) by = "from a primary of its catalog zone";
       /* allow-notify (BIND 9.20 ARM): "in addition to the zone primaries"; it applies to the secondary zones, from the zone, the view
-       * or options.  A `key` element is the TSIG key the NOTIFY was signed with. */
-      if (!auth && db_entry->is_secondary && (auth = zone_notify_acl_allows(cfg, zcfg, view->name, client_ip, tkey ? tkey->name : NULL))) by = "allow-notify";
+       * or options.  A `key` element is the TSIG key the NOTIFY was signed with.  (0.8 B3: not to a zone of another server's feed, for which there is nothing to refresh) */
+      if (!auth && db_entry->is_secondary && db_entry->source != ZONE_SRC_REPLICA && (auth = zone_notify_acl_allows(cfg, zcfg, view->name, client_ip, tkey ? tkey->name : NULL))) by = "allow-notify";
       primary = !auth && !db_entry->is_secondary && !db_entry->is_catalog_member && !(zcfg && zx->masters_count > 0);
       if (primary) by = "the zone is a primary: nothing to do (NOERROR, as BIND)";
       if (auth || primary) notify_rcode = 0;

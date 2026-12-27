@@ -100,6 +100,11 @@ typedef struct {
 int snapshot_apply_replicas(const replica_change_t *c);
 /* Has the configuration the name of this replica, or the database, so that the replica has to go (`local` of goes())? */
 bool replica_is_local(const char *view, const char *name);
+/* Set when something else than a manifest or a reload can have changed who has a name: a zone of the database came over a replica, or what had a name that a feed lists is gone.  The caller looks at all of
+ * its zones then, and takes it back */
+extern _Atomic bool g_replica_recheck;
+/* the replica of this name that the view has.  locked: the caller has the lock of the registry; else the entry is good for a comparison only */
+const zone_db_entry_t *replica_of_name(const char *view, const char *name, bool locked);
 
 #ifdef KARIDNS_UNIT_TEST
 void abort_rebuild_snapshot(zone_db_snapshot_t *new_snap, const char *reason);

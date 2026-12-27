@@ -35,6 +35,7 @@ static atomic_int t_say = 1;
 #define REPL_SUB_SAY_MS atomic_load(&t_say)
 static atomic_int t_young = 600000;
 /* (the headers first: they use the functions too) */
+#include "dns_catalog_zone.h"
 #include "dns_repl_manifest.h"
 #undef REPL_YOUNG_MS
 #define REPL_YOUNG_MS atomic_load(&t_young)
@@ -90,7 +91,7 @@ void syslog(int priority, const char *format, ...) {
     va_start(ap, format);
     vsnprintf(b, sizeof(b), format, ap);
     va_end(ap);
-    if (!strstr(b, "[CTRL]")) return;
+    if (!strstr(b, "[CTRL]") && !strstr(b, "another server's feed")) return;
     pthread_mutex_lock(&g_log_mu);
     const size_t n = strlen(g_log);
     snprintf(g_log + n, sizeof(g_log) - n, "%s\n", b);
@@ -132,8 +133,7 @@ static uz_t *uz(up_t *u, const char *name) {
     return &u->z[u->n++];
 }
 /* the zone of this name and serial, with so many TXT records */
-static uz_t *has(up_t *u, const char *name, uint32_t serial, unsigned records, const char *settings) {
-    uz_t *const z = uz(u, name);
+static zone_image_t *image_of(const char *name, uint32_t serial, unsigned records) {
     const size_t cap = 400 + records * 80;
     char *const text = malloc(cap);
     size_t n = (size_t)snprintf(text, cap, "$ORIGIN %s\n$TTL 300\n@ SOA ns1 h %u 3600 600 86400 60\n@ NS ns1\nns1 A 192.0.2.%u\n", name, serial, serial % 250 + 1);
@@ -145,6 +145,13 @@ static uz_t *has(up_t *u, const char *name, uint32_t serial, unsigned records, c
     CHECK(parse_zone_fast(text, n, &a, &ctx) >= 0 && build_zone_index(&a, true) == 0);
     zone_image_t *const img = zone_image_freeze(&a, name);
     CHECK(img);
+    zone_arena_destroy(&a);
+    free(text);
+    return img;
+}
+static uz_t *has(up_t *u, const char *name, uint32_t serial, unsigned records, const char *settings) {
+    uz_t *const z = uz(u, name);
+    zone_image_t *const img = image_of(name, serial, records);
     if (!settings) settings = "allow-transfer { none; };\n";
     static char canon[KARIDNS_SETTINGS_MAX + 1];
     char bad[200];
@@ -161,8 +168,6 @@ static uz_t *has(up_t *u, const char *name, uint32_t serial, unsigned records, c
     krs_writer_free(w);
     krs_image_free(im);
     zone_image_free(img);
-    zone_arena_destroy(&a);
-    free(text);
     z->in = z->there = true;
     z->serial = serial;
     return z;
@@ -983,6 +988,122 @@ static void memory(void) {
     CHECK(logged("out of memory for what feeds of other servers have") > 5);
 }
 
+/* Zones of the database and members of catalogs beside a feed.  The database has its name as soon as it can answer, and the other one is there until then; a feed and a catalog leave it to who came first */
+static void db_zone(const char *name, uint32_t serial) {
+    zone_db_entry_t *const e = create_new_zone_entry(name, VIEW);
+    zone_config_t *const dc = db_zone_config_new(name, NULL);
+    zone_image_t *const img = image_of(name, serial, 1);
+    zone_version_t *const v = zone_version_new_ext(img, dns_alloc_size(img, img->total_size), NULL, NULL);
+    CHECK(e && dc && v);
+    e->source = ZONE_SRC_DB;
+    e->kind = ZONE_KIND_PRIMARY;
+    atomic_store(&e->dbcfg, dc);
+    atomic_store(&e->serial, serial);
+    zone_install_version(e, v, NULL, true);
+    const uint8_t dg[32] = { (uint8_t)serial, 1 };
+    bool sh = true;
+    CHECK(dbreg_commit(VIEW, name, e, true, 77, serial, dg, &sh) == 0 && !sh);
+}
+static void db_gone(const char *name) {
+    CHECK(dbreg_delete(VIEW, name, 77) == 1);
+    usleep(30000);                               /* (the thread looks before the delta, too) */
+    CHECK(snapshot_apply_db_delta() >= 0);
+}
+static bool of_db(const char *zone, uint32_t serial) {
+    const is_t z = zone_is(VIEW, zone);
+    CHECK(z.in && z.data);                       /* at every moment */
+    return z.source == ZONE_SRC_DB && z.serial == serial;
+}
+static bool hidden(const char *zone) {
+    dbreg_info_t i;
+    return dbreg_find_info(VIEW, zone, &i, 1) == 1 && i.shadowed;
+}
+static bool member(const char *zone) { return zone_is(VIEW, zone).source == ZONE_SRC_CATALOG; }
+static void databases(void) {
+    static char path[] = "/tmp/repl_sub_cat.XXXXXX";
+    const int fd = mkstemp(path);
+    const char *const cat = "$ORIGIN cat.test.\n$TTL 300\n@ IN SOA ns h 1 2 3 4 5\n@ IN NS ns\nns IN A 192.0.2.9\nversion IN TXT \"2\"\nuid1.zones IN PTR m1.test.\nuid2.zones IN PTR m2.test.\n";
+    CHECK(fd >= 0 && write(fd, cat, strlen(cat)) == (ssize_t)strlen(cat) && close(fd) == 0);
+    for (int i = 0; i < U[0].n; i++) U[0].z[i].in = false;
+    conf(RC "replicate \"db\" { " UP " };");
+    csub_t *s = NULL;
+    UNTIL(D.nsub == 1 && (s = sub_named("db")));
+    s->from = &U[0];
+    has(&U[0], "db1.test.", 1, 1, NULL);
+    has(&U[0], "db2.test.", 2, 1, NULL);
+    has(&U[0], "m1.test.", 3, 1, NULL);
+    uz(&U[0], "lost2.test.")->in = true;         /* (without data) */
+    manifest(&U[0]);
+    root(s);
+    UNTIL(served("db1.test.", 1) && served("db2.test.", 2) && served("m1.test.", 3) && zone_is(VIEW, "lost2.test.").in);
+    zone_lookup_result_t lr = { 0 };
+    zone_db_snapshot_t *const snap = acquire_retained_zone_snapshot();
+    CHECK(lookup_zone_across_views(snap, acquire_config_snapshot(), "db1.test.", NULL, &lr) == 1 && lr.entry && lr.entry->source == ZONE_SRC_REPLICA && !lr.zcfg);
+    release_zone_snapshot(snap);
+    for (int round = 0; round < 6; round++) {    /* it comes, by itself or with a reload directly after it, has a new version, and goes */
+        db_zone("db1.test.", 900);
+        if (round % 2) conf(RC "replicate \"db\" { " UP " };");
+        UNTIL(of_db("db1.test.", 900) && !hidden("db1.test."));
+        CHECK(snapshot_apply_db_delta() >= 0 && of_db("db1.test.", 900));
+        go(30);
+        CHECK(of_db("db1.test.", 900) && served("db2.test.", 2));
+        db_gone("db1.test.");
+        UNTIL(served("db1.test.", 1));
+    }
+    const unsigned said = logged("zone db1.test. (view '" VIEW "') is served from the DB: the zone of another server's feed is gone");
+    CHECK(said >= 3 && said <= 6);               /* (at a reload the rebuild says it, unless the thread was first) */
+    /* the database has the name and no version that it can serve: what answers stays, what does not goes */
+    CHECK(dbreg_reject(VIEW, "db2.test.", 77, "test") && dbreg_reject(VIEW, "lost2.test.", 77, "test"));
+    has(&U[0], "db1.test.", 5, 1, NULL);
+    manifest(&U[0]);
+    root(s);
+    UNTIL(served("db1.test.", 5) && !zone_is(VIEW, "lost2.test.").in);
+    conf(RC "replicate \"db\" { " UP " };");
+    go(60);
+    CHECK(served("db2.test.", 2) && !zone_is(VIEW, "lost2.test.").in);
+    db_zone("db2.test.", 901);
+    UNTIL(of_db("db2.test.", 901));
+    db_gone("db2.test.");
+    db_gone("lost2.test.");
+    UNTIL(served("db2.test.", 2) && zone_is(VIEW, "lost2.test.").in);
+    /* a catalog that lists what a feed has */
+    #define CAT RC "replicate \"db\" { " UP " };\nzone \"cat.test\" { type master; file \"%s\"; catalog-zone yes; };"
+    conf(CAT, path);
+    go(60);
+    CHECK(served("m1.test.", 3) && member("m2.test.") && logged("lists member 'm1.test.', which is a zone of another server's feed") > 0);
+    has_not(&U[0], "m1.test.");
+    has(&U[0], "m2.test.", 4, 1, NULL);
+    manifest(&U[0]);
+    root(s);
+    UNTIL(in_force(s) && atomic_load(&g_catalog_recheck));
+    CHECK(!zone_is(VIEW, "m1.test.").in);
+    catalog_recheck_tick();
+    CHECK(member("m1.test.") && member("m2.test."));
+    /* and a feed that lists what a catalog has: when the catalog lets it go, the feed has it, and keeps it when the catalog wants it back */
+    UNTIL(logged("m2.test. of feed 'db' (view '" VIEW "'), which a catalog zone has") == 1);
+    const server_config_t *const cfg = acquire_config_snapshot();
+    zone_db_snapshot_t *const held = acquire_retained_zone_snapshot();
+    zone_db_entry_t *const ce = snapshot_get_zone_in_view(held, VIEW, "cat.test.");
+    const zone_config_t *const cz = find_zone_config_in_view((server_config_t *)cfg, VIEW, "cat.test.");
+    catalog_member_id_t *const one = calloc(1, sizeof(*one));
+    CHECK(ce && cz && one);
+    snprintf(one->unique_id, sizeof(one->unique_id), "uid1");
+    snprintf(one->domain, sizeof(one->domain), "m1.test.");
+    CHECK(rebuild_zone_db_snapshot(NULL, VIEW, ce, cz, one, 1) != NULL);
+    UNTIL(served("m2.test.", 4));
+    catalog_process_membership(ce, cz, VIEW);
+    release_zone_snapshot(held);
+    go(60);
+    CHECK(served("m2.test.", 4) && member("m1.test."));
+    /* the feed's statement goes: the catalog has its member after the next tick */
+    conf(RC "zone \"cat.test\" { type master; file \"%s\"; catalog-zone yes; };", path);
+    CHECK(!served("m2.test.", 4));
+    catalog_recheck_tick();
+    CHECK(member("m2.test.") && member("m1.test."));
+    unlink(path);
+    dbreg_reset();
+}
+
 int main(void) {
     printf("test_repl_sub\n");
     signal(SIGPIPE, SIG_IGN);
@@ -1001,6 +1122,7 @@ int main(void) {
     RUN(restarts);
     RUN(hostile);
     RUN(memory);
+    RUN(databases);
     atomic_store(&g_test_threads_stop, true);
     usleep(300000);
     gc_snapshot_wait_idle();

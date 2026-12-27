@@ -1209,6 +1209,7 @@ static void zones_sync(void) {
 /* ---- the thread ---- */
 
 static void views_look(int64_t now) {
+  if (atomic_load_explicit(&g_replica_recheck, memory_order_relaxed) && atomic_exchange(&g_replica_recheck, false)) T.look = true;
   if (!T.old && now - T.start >= REPL_YOUNG_MS) T.old = T.look = true;
   if (!T.look || now < T.look_at) return;
   look_rc_t rc = LOOK_OK;
