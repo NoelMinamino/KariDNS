@@ -84,6 +84,9 @@ static void f_free(void *p) {
 #undef bad
 #include "../src/ctrld/ctrl_client.h"
 
+#define TEXT_(x) #x
+#define TEXT(x) TEXT_(x)
+#define LINK TEXT(CTL_LINK_VERSION)
 static ctl_crypto_t *C;
 static char g_top[] = "/tmp/ctrl_serve.XXXXXX", g_state[80], g_admin[80];
 
@@ -92,6 +95,7 @@ typedef struct {
     int set, flushed, log, rec;                  /* the ends of the test; rec and flushed: only when there is no helper */
     int ask, answer;                             /* of the Backend: reads requests, writes answers */
     int want, zones;                             /* ... and of its feeds */
+    int need, got, ups;                          /* ... and of the zones that it takes from others; the manager's end for the sockets */
     int udp4, udp6;
     uint16_t port4, port6;
     char said[60000];
@@ -221,7 +225,7 @@ static void b_end(void *arg, void *obj, ctl_bulk_result_t result, uint64_t resum
 }
 
 static void start(int how) {
-    int set[2], rec[2], fl[2], lg[2], ask[2], ans[2], want[2], zones[2];
+    int set[2], rec[2], fl[2], lg[2], ask[2], ans[2], want[2], zones[2], need[2], got[2], ups[2];
     char a4[40], a6[40], pid[20];
     struct sockaddr_un un = { .sun_family = AF_UNIX };
     memset(&D, 0, sizeof(D));
@@ -235,6 +239,7 @@ static void start(int how) {
     const int adm = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
     CHECK(adm >= 0 && bind(adm, (struct sockaddr *)&un, sizeof(un)) == 0 && listen(adm, 16) == 0);
     CHECK(pipe2(set, O_NONBLOCK) == 0 && pipe2(rec, O_NONBLOCK) == 0 && pipe2(fl, O_NONBLOCK) == 0 && pipe(lg) == 0 && pipe2(ask, O_NONBLOCK) == 0 && pipe2(ans, O_NONBLOCK) == 0 && pipe2(want, O_NONBLOCK) == 0 && pipe2(zones, O_NONBLOCK) == 0);
+    CHECK(pipe2(need, O_NONBLOCK) == 0 && pipe2(got, O_NONBLOCK) == 0 && socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, ups) == 0);
     CHECK(fcntl(ask[0], F_SETFL, 0) == 0);       /* (the Backend of the test waits in read()) */
     CHECK(fcntl(rec[0], F_SETFL, 0) == 0 && fcntl(lg[0], F_SETFL, O_NONBLOCK) == 0);
     fflush(NULL);
@@ -243,14 +248,16 @@ static void start(int how) {
     D.pid = fork();
     CHECK(D.pid >= 0);
     if (D.pid == 0) {
-        const int src[] = { set[0], adm, rec[1], fl[0], ans[0], ask[1], zones[0], want[1], D.udp4, D.udp6 };
-        const char *argv[] = { "--link", "3", "--name", "ns1", "--state-dir", g_state, "--addr", a4, "--addr", a6, "--manager-pid", pid };
+        const int src[] = { set[0], adm, rec[1], fl[0], ans[0], ask[1], zones[0], want[1], need[0], got[1], ups[1], D.udp4, D.udp6 };
+        enum { FDS = sizeof(src) / sizeof(src[0]) };
+        _Static_assert(CTL_FD_SET + (int)FDS == CTL_FD_UDP + 2, "every descriptor of a real start");
+        const char *argv[] = { "--link", LINK, "--name", "ns1", "--state-dir", g_state, "--addr", a4, "--addr", a6, "--manager-pid", pid };
         static ctrl_serve_t s;
-        int up[10];
+        int up[FDS];
         dup2(lg[1], 2);
-        for (int i = 0; i < 10; i++) up[i] = fcntl(src[i], F_DUPFD, 60);
-        for (int i = 0; i < 10; i++) dup2(up[i], 3 + i);
-        closefrom(how & NO_FD ? 12 : 13);
+        for (int i = 0; i < FDS; i++) up[i] = fcntl(src[i], F_DUPFD, 60);
+        for (int i = 0; i < FDS; i++) dup2(up[i], CTL_FD_SET + i);
+        closefrom(CTL_FD_SET + FDS - (how & NO_FD ? 1 : 0));
         const int rc = serve_args(12, (char **)(uintptr_t)argv, &s);
         static ctrl_bulk_type_t t = { .type = 7, .right_get = CTL_R_NOTIFY, .get_open = b_open, .end = b_end };
         t.arg = &s;
@@ -266,6 +273,7 @@ static void start(int how) {
             close(fl[0]);
             close(lg[1]);
             close(ask[0]); close(ask[1]); close(ans[0]); close(ans[1]); close(want[0]); close(want[1]); close(zones[0]); close(zones[1]);
+            close(need[0]); close(need[1]); close(got[0]); close(got[1]); close(ups[0]); close(ups[1]);
             helper(rec[0], fl[1], D.udp4, D.udp6);
         }
         close(rec[0]);
@@ -284,6 +292,12 @@ static void start(int how) {
     close(ans[0]);
     close(want[1]);
     close(zones[0]);
+    close(need[0]);
+    close(got[1]);
+    close(ups[1]);
+    D.need = need[1];
+    D.got = got[0];
+    D.ups = ups[0];
     D.ask = ask[0];
     D.answer = ans[1];
     D.want = want[0];
@@ -322,8 +336,8 @@ static int ended(int sig) {
     }
     int bs = 0;
     if (D.backend) CHECK(waitpid(D.backend, &bs, 0) == D.backend && WIFEXITED(bs) && WEXITSTATUS(bs) == 0);      /* (its pipe has ended; 9: what came was no request) */
-    int *const fd[] = { &D.set, &D.log, &D.udp4, &D.udp6, &D.rec, &D.flushed, &D.ask, &D.answer, &D.want, &D.zones };
-    for (size_t i = 0; i < 10; i++) if (*fd[i] >= 0) close(*fd[i]);
+    int *const fd[] = { &D.set, &D.log, &D.udp4, &D.udp6, &D.rec, &D.flushed, &D.ask, &D.answer, &D.want, &D.zones, &D.need, &D.got, &D.ups };
+    for (size_t i = 0; i < sizeof(fd) / sizeof(fd[0]); i++) if (*fd[i] >= 0) close(*fd[i]);
     return WIFEXITED(st) ? WEXITSTATUS(st) : -WTERMSIG(st);
 }
 
@@ -493,13 +507,13 @@ static void make_peer(const char *dir, const char *name, int family) {
 
 static void arguments(void) {
     static const struct { const char *a[13]; int rc; } T[] = {
-        { { NULL }, CTL_EXIT_USAGE }, { { "--name", "a" }, CTL_EXIT_USAGE }, { { "--link", "2" }, CTL_EXIT_LINK }, { { "--link", "3" }, CTL_EXIT_USAGE },
-        { { "--link", "3", "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1#954", "--manager-pid", "5" }, 0 }, { { "--link", "3", "--name", "a b", "--state-dir", "/x", "--addr", "192.0.2.1#954", "--manager-pid", "5" }, CTL_EXIT_USAGE },
-        { { "--link", "3", "--name", "a", "--state-dir", "x", "--addr", "192.0.2.1#954", "--manager-pid", "5" }, CTL_EXIT_USAGE }, { { "--link", "3", "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1", "--manager-pid", "5" }, CTL_EXIT_USAGE },
-        { { "--link", "3", "--name", "a", "--state-dir", "/x", "--addr", "0.0.0.0#954", "--manager-pid", "5" }, CTL_EXIT_USAGE }, { { "--link", "3", "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1#0", "--manager-pid", "5" }, CTL_EXIT_USAGE },
-        { { "--link", "3", "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1#70000", "--manager-pid", "5" }, CTL_EXIT_USAGE }, { { "--link", "3", "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1#954", "--manager-pid", "0" }, CTL_EXIT_USAGE },
-        { { "--link", "3", "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1#954", "--manager-pid", "5", "--more" }, CTL_EXIT_USAGE }, { { "--link", "3", "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1#954", "--other", "5" }, CTL_EXIT_USAGE },
-        { { "--link", "3", "--name", "a", "--state-dir", "/x", "--manager-pid", "5" }, CTL_EXIT_USAGE },
+        { { NULL }, CTL_EXIT_USAGE }, { { "--name", "a" }, CTL_EXIT_USAGE }, { { "--link", "2" }, CTL_EXIT_LINK }, { { "--link", LINK }, CTL_EXIT_USAGE },
+        { { "--link", LINK, "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1#954", "--manager-pid", "5" }, 0 }, { { "--link", LINK, "--name", "a b", "--state-dir", "/x", "--addr", "192.0.2.1#954", "--manager-pid", "5" }, CTL_EXIT_USAGE },
+        { { "--link", LINK, "--name", "a", "--state-dir", "x", "--addr", "192.0.2.1#954", "--manager-pid", "5" }, CTL_EXIT_USAGE }, { { "--link", LINK, "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1", "--manager-pid", "5" }, CTL_EXIT_USAGE },
+        { { "--link", LINK, "--name", "a", "--state-dir", "/x", "--addr", "0.0.0.0#954", "--manager-pid", "5" }, CTL_EXIT_USAGE }, { { "--link", LINK, "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1#0", "--manager-pid", "5" }, CTL_EXIT_USAGE },
+        { { "--link", LINK, "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1#70000", "--manager-pid", "5" }, CTL_EXIT_USAGE }, { { "--link", LINK, "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1#954", "--manager-pid", "0" }, CTL_EXIT_USAGE },
+        { { "--link", LINK, "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1#954", "--manager-pid", "5", "--more" }, CTL_EXIT_USAGE }, { { "--link", LINK, "--name", "a", "--state-dir", "/x", "--addr", "192.0.2.1#954", "--other", "5" }, CTL_EXIT_USAGE },
+        { { "--link", LINK, "--name", "a", "--state-dir", "/x", "--manager-pid", "5" }, CTL_EXIT_USAGE },
     };
     static ctrl_serve_t s;
     for (size_t i = 0; i < sizeof(T) / sizeof(T[0]); i++) {
@@ -507,7 +521,7 @@ static void arguments(void) {
         while (n < 13 && T[i].a[n]) n++;
         CHECK(serve_args(n, (char **)(uintptr_t)T[i].a, &s) == T[i].rc);
     }
-    const char *nine[24] = { "--link", "3", "--name", "a", "--state-dir", "/x" };
+    const char *nine[24] = { "--link", LINK, "--name", "a", "--state-dir", "/x" };
     for (int i = 0; i < 9; i++) nine[6 + 2 * i] = "--addr", nine[7 + 2 * i] = "2001:db8::1#954";
     CHECK(serve_args(22, (char **)(uintptr_t)nine, &s) == CTL_EXIT_USAGE && serve_args(24, (char **)(uintptr_t)nine, &s) == CTL_EXIT_USAGE && s.nsock == 8);
 }
