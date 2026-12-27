@@ -971,6 +971,7 @@ bool zone_notify_acl_allows(const server_config_t *cfg, const zone_config_t *zon
 
 /* (0.7 M3) what decided, for the debug 1 line of zone_transfer_acl_allows_in_view() */
 static bool transfer_list_decide(int mode, const char *zk, const aml_t *l, const aml_subject_t *s, const char *key_name, const char **why);
+static const char k_db_none[] = "the settings of this database zone, which have no allow-transfer (ALLOW-AXFR-FROM, TSIG-ALLOW-AXFR, a profile): those of options and view are not for it";
 static bool transfer_acl_decide(const server_config_t *cfg, const zone_config_t *zcfg, const char *view_name, const char *client_ip,
                                 const char *key_name, const xfr_via_t *via, const char **why) {
     const zone_ext_t *x = zext(zcfg);
@@ -978,7 +979,7 @@ static bool transfer_acl_decide(const server_config_t *cfg, const zone_config_t 
     /* (a list of the in-view zone itself, in-view-settings view, decides before any of them) */
     bool flat_own = (x->allow_transfer_count > 0 || x->tsig_keys_count > 0) && !x->acl.transfer;
     if (!config_acl_in_view_own(cfg, zcfg, view_name, AML_ACL_TRANSFER, NULL) && (x->db_acl_ceiling || flat_own)) {
-        *why = x->db_acl_ceiling ? "the zone's database ACL and the acl-ceiling" : "the zone's own address and key lists";
+        *why = !x->db_acl_ceiling ? "the zone's own address and key lists" : flat_own ? "the zone's database ACL and the acl-ceiling" : k_db_none;
         return transfer_flat_decide(cfg, zcfg, client_ip, key_name, via, why);
     }
     if (zcfg->db == ZONE_DB_UNSEEN && !config_acl_in_view_own(cfg, zcfg, view_name, AML_ACL_TRANSFER, NULL)) {
@@ -987,6 +988,10 @@ static bool transfer_acl_decide(const server_config_t *cfg, const zone_config_t 
     }
     xfr_only_t only;
     const aml_t *l = config_transfer_acl_for(cfg, zcfg, view_name, &only);
+    if (!l && zcfg->db != ZONE_DB_NOT) {
+        *why = k_db_none;
+        return false;
+    }
     aml_subject_t s;
     uint8_t b[16];
     *why = "a client address that cannot be parsed";
