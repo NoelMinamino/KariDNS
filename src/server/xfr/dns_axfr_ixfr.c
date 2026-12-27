@@ -2361,6 +2361,7 @@ typedef struct {
   uint16_t q_offset;
   uint16_t answers;
   compress_ctx_t comp_ctx;
+  compress_seen_t seen; /* the names of this message (compress_name()) */
   const uint8_t *req;
   const xfr_out_t *out;
   bool is_extended_axfr;
@@ -2471,9 +2472,10 @@ static int axfr_send_message(axfr_emit_ctx_t *ec, uint16_t len, bool last) {
 /* The names of a new message: only the question so far.  A transfer keeps the letters of every name as they are in the zone (RFC 5936 §3.4: "when comparing
  * for the purposes of message compression for AXFR, "a" is not equal to "A""; BIND 9.20 lib/ns/xfrout.c: DNS_COMPRESS_CASE). */
 static void axfr_comp_start(axfr_emit_ctx_t *ec) {
-  memset(&ec->comp_ctx, 0, sizeof(ec->comp_ctx));
   compress_ctx_init_packet(&ec->comp_ctx);
   ec->comp_ctx.keep_case = true;
+  ec->comp_ctx.seen = &ec->seen;
+  compress_seen_reset(&ec->seen);
   register_wire_name_for_compression(ec->res, ec->q_offset, DNS_HEADER_SIZE, &ec->comp_ctx);
 }
 
