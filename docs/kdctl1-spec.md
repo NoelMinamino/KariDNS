@@ -1322,7 +1322,7 @@ Two more pipes between the Backend and `karidns-ctrl`, made and handed over with
 | Type | Direction | Body |
 |---|---|---|
 | 1 HELLO | both, the first frame and only the first | version (2) = 1, reserved (2) |
-| 2 FEED | Backend to `karidns-ctrl` | number (2), number of peers (2), name (64), the names of the peers (64 each, at most 64) |
+| 2 FEED | Backend to `karidns-ctrl` | number (2), number of peers (2), definition (8), name (64), the names of the peers (64 each, at most 64) |
 | 3 FEEDS | Backend | how many feeds there are (2, at most 16), reserved (2). The list is whole now, and a feed that is not in it is gone |
 | 4 ZONE | Backend | feed (2), state (1): 0 there, 1 unavailable; reserved (1), serial (4), size (8), content id (48), name. With state 1 only the name |
 | 5 GONE | Backend | feed (2), reserved (2), name |
@@ -1333,6 +1333,8 @@ Two more pipes between the Backend and `karidns-ctrl`, made and handed over with
 | 10 WANT | `karidns-ctrl` to Backend | token (8), feed (2), reserved (6), the content id wanted (48), the one that the peer has, or 0 (48), name |
 | 11 CANCEL | `karidns-ctrl` | token (8) |
 
+- **Another definition is another feed.** The definition stands for what decides which zones a feed has: the view, its `zones`, and the database of the view. When a list has another one under the same number and name, `karidns-ctrl` throws away the manifest, the changes, the batches and every transfer of the feed before it serves anybody from the new list, and has no manifest for it until the next COMPLETE. So when a view gets another database, every peer, also one that had the feed before, is answered without a MANIFEST until the new one has been read, and keeps the zones that it has.
+- **A new peer waits for the next COMPLETE** also of a feed that stays the same, and is answered without a MANIFEST until then: the manifest in force can have zones that left with the same reload. The Backend therefore says COMPLETE again when only the peers have changed. A peer that was there before goes on with the manifest that there is.
 - **One stream at a time.** Every WANT gets one END, with a BEGIN and DATA before it when the zone is there; only then comes the next WANT. A CANCEL makes that END come soon; one for a stream that has ended is no error. ZONE, GONE and COMPLETE can stand between two DATA frames.
 - **The Backend decides what is in a feed**, again for every WANT. When the zone has changed since the id was named, the stream is the one of now, and END says which it is.
 - **Neither end trusts the other**, as in 14.7: a frame that breaks the rules ends the connection.

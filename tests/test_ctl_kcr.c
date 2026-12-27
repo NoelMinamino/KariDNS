@@ -60,22 +60,22 @@ static void feeds(void) {
         peers[i] = many[i];
     }
     from = CTL_KCR_BACKEND;
-    n = ctl_kcr_put_feed(b, 15, "customers", peers, 2);
-    CHECK(n == 12 + 4 + 3 * 64);
+    n = ctl_kcr_put_feed(b, 15, 0x0102030405060708ULL, "customers", peers, 2);
+    CHECK(n == 12 + 12 + 3 * 64);
     whole();
-    CHECK(f.type == CTL_KCR_FEED && f.feed == 15 && f.npeers == 2 && strcmp(f.name, "customers") == 0);
+    CHECK(f.type == CTL_KCR_FEED && f.feed == 15 && f.npeers == 2 && f.def == 0x0102030405060708ULL && strcmp(f.name, "customers") == 0);
     ctl_kcr_peer(&f, 1, name);
     CHECK(strcmp(name, "p1") == 0);
     BAD(13, 16);                                 /* its number */
     BAD(15, 1); BAD(15, 3); BAD(14, 1);          /* another count than there are names */
-    BAD(16, 0); BAD(16, ' '); BAD(16 + 63, 'x'); BAD(16 + 64, 0); BAD(16 + 128, '\n');
-    BAD_LEN(4 + 63); BAD_LEN(4 + 64 * 65 + 1);
-    n = ctl_kcr_put_feed(b, 0, "x", peers, CTL_KCR_PEERS);
+    BAD(24, 0); BAD(24, ' '); BAD(24 + 63, 'x'); BAD(24 + 64, 0); BAD(24 + 128, '\n');
+    BAD_LEN(12 + 63); BAD_LEN(12 + 64 * 65 + 1);
+    n = ctl_kcr_put_feed(b, 0, 1, "x", peers, CTL_KCR_PEERS);
     whole();
-    CHECK(ctl_kcr_put_feed(b, 0, "x", peers, CTL_KCR_PEERS + 1) == 0 && ctl_kcr_put_feed(b, 16, "x", peers, 1) == 0 && ctl_kcr_put_feed(b, 0, "a b", peers, 1) == 0);
+    CHECK(ctl_kcr_put_feed(b, 0, 1, "x", peers, CTL_KCR_PEERS + 1) == 0 && ctl_kcr_put_feed(b, 16, 1, "x", peers, 1) == 0 && ctl_kcr_put_feed(b, 0, 1, "a b", peers, 1) == 0);
     peers[0] = "";
-    CHECK(ctl_kcr_put_feed(b, 0, "x", peers, 1) == 0);
-    n = ctl_kcr_put_feed(b, 0, "x", peers, 0);
+    CHECK(ctl_kcr_put_feed(b, 0, 1, "x", peers, 1) == 0);
+    n = ctl_kcr_put_feed(b, 0, 0, "x", peers, 0);
     whole();
     CHECK(f.npeers == 0);
     n = ctl_kcr_put_feeds(b, 16);

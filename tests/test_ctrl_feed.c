@@ -134,7 +134,7 @@ static void sets(void) {
     size_t n = 1;
     uint8_t to[KRM_ID_LEN], out[2000];
     memset(&now, 0, sizeof(now));
-    CHECK(feed_start(&F, "f", &G) && !F.have);
+    CHECK(feed_start(&F, "f", 1, &G) && !F.have);
     CHECK(!feed_find(&F, w, name(5, w), &e) && !feed_changes(&F, now.id, out, sizeof(out), &n, to));
     make(true);                                  /* a feed without a zone has a manifest too */
     same_as(&now);
@@ -200,7 +200,7 @@ static void in_files(void) {
     /* a file cannot be made: it stays in memory */
     const int dir = G.dir;
     CHECK((G.dir = open("/dev/null", O_RDONLY)) >= 0);
-    CHECK(feed_start(&F, "f", &G));
+    CHECK(feed_start(&F, "f", 1, &G));
     for (unsigned i = 0; i < NAMES; i++) say(i, KRM_PRESENT);
     make(true);
     same_as(&now);
@@ -219,7 +219,7 @@ static void bad_disk(void) {
         krm_entry_t e;
         uint8_t w[64];
         memset(&now, 0, sizeof(now));
-        CHECK(feed_start(&F, "f", &G));
+        CHECK(feed_start(&F, "f", 1, &G));
         for (unsigned i = 0; i < NAMES; i++) say(i, KRM_PRESENT);
         make(true);
         for (int n = 0; n < 6; n++) for (unsigned i = 0; i < NAMES; i++) say(i, KRM_PRESENT);
@@ -257,7 +257,7 @@ static void large(void) {
     uint8_t w[64], other[KRM_ID_LEN];
     krm_entry_t e;
     memset(&now, 0, sizeof(now));
-    CHECK(feed_start(&F, "f", &G));
+    CHECK(feed_start(&F, "f", 1, &G));
     for (unsigned i = 0; i < 100; i++) say(i, KRM_PRESENT);
     make(true);
     const uint16_t n = name(7, w);
@@ -327,12 +327,30 @@ static void peers(void) {
     static uint8_t b[CTL_KCR_MAX];
     char *const P[] = { (char *)(uintptr_t)"one", (char *)(uintptr_t)"two" };
     ctl_kcr_t f;
-    CHECK(feed_start(&F, "f", &G) && !feed_has_peer(&F, "one"));
+    CHECK(feed_start(&F, "f", 1, &G) && !feed_has_peer(&F, "one"));
     for (unsigned n = 2; n > 0; n--) {
-        const size_t l = ctl_kcr_put_feed(b, 0, "f", P, n);
+        const size_t l = ctl_kcr_put_feed(b, 0, 1, "f", P, n);
         CHECK(l && ctl_kcr_next(b, l, CTL_KCR_BACKEND, false, &f) == (int)l && feed_peers(&F, &f));
         CHECK(feed_has_peer(&F, "one") && feed_has_peer(&F, "two") == (n == 2) && !feed_has_peer(&F, "on") && !feed_has_peer(&F, ""));
+        CHECK(!feed_serves(&F, "one"));          /* there is no manifest */
     }
+    /* who is new hears of no manifest before the next whole set, also when one is made for another reason; who was there goes on */
+    const uint8_t name[] = "\1a", id[KRM_ID_LEN] = { 1 };
+    bool changed;
+    size_t l;
+    CHECK(feed_say(&F, name, 3, KRM_PRESENT, 1, 10, id));
+    feed_whole(&F);
+    while (F.making) CHECK(feed_make(&F, &changed) == CTL_OK);
+    CHECK(feed_serves(&F, "one") && !feed_serves(&F, "two"));
+    l = ctl_kcr_put_feed(b, 0, 1, "f", P, 2);
+    CHECK(ctl_kcr_next(b, l, CTL_KCR_BACKEND, false, &f) > 0 && feed_peers(&F, &f) && feed_serves(&F, "one") && feed_has_peer(&F, "two") && !feed_serves(&F, "two"));
+    CHECK(feed_large(&F, name, 3, id));
+    feed_redo(&F);
+    while (F.making) CHECK(feed_make(&F, &changed) == CTL_OK);
+    CHECK(changed && !feed_serves(&F, "two") && feed_peers(&F, &f) && !feed_serves(&F, "two"));
+    feed_whole(&F);
+    while (F.making) CHECK(feed_make(&F, &changed) == CTL_OK);
+    CHECK(!changed && feed_serves(&F, "one") && feed_serves(&F, "two") && !feed_serves(&F, "three"));
     feed_free(&F);
 }
 

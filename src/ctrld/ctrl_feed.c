@@ -74,9 +74,10 @@ static krm_bucket_t bucket_entries(const uint8_t *p, uint32_t len) { return (krm
 
 /* --- a feed --------------------------------------------------------------------------------------------------------------------------------------------------------- */
 
-bool feed_start(ctrl_feed_t *f, const char *name, feed_files_t *files) {
+bool feed_start(ctrl_feed_t *f, const char *name, uint64_t def, feed_files_t *files) {
     memset(f, 0, sizeof(*f));
     f->files = files;
+    f->def = def;
     f->number = ++files->feeds;
     f->bucket = calloc(KRM_BUCKETS, sizeof(*f->bucket));
     f->work = calloc(1, sizeof(*f->work));
@@ -107,19 +108,30 @@ void feed_free(ctrl_feed_t *f) {
     memset(f, 0, sizeof(*f));
 }
 
+static const feed_peer_t *peer_of(const ctrl_feed_t *f, const char *peer) {
+    for (unsigned i = 0; i < f->npeers; i++) if (strcmp(f->peers[i].name, peer) == 0) return &f->peers[i];
+    return NULL;
+}
+
 bool feed_peers(ctrl_feed_t *f, const ctl_kcr_t *frame) {
-    char (*const p)[CTL_NAME_LEN] = calloc((size_t)frame->npeers + 1, CTL_NAME_LEN);
+    feed_peer_t *const p = calloc((size_t)frame->npeers + 1, sizeof(*p));
     if (!p) return false;
-    for (unsigned i = 0; i < frame->npeers; i++) ctl_kcr_peer(frame, i, p[i]);
+    for (unsigned i = 0; i < frame->npeers; i++) {
+        ctl_kcr_peer(frame, i, p[i].name);
+        const feed_peer_t *const was = peer_of(f, p[i].name);
+        p[i].fresh = !was || was->fresh;
+    }
     free(f->peers);
     f->peers = p;
     f->npeers = frame->npeers;
     return true;
 }
 
-bool feed_has_peer(const ctrl_feed_t *f, const char *peer) {
-    for (unsigned i = 0; i < f->npeers; i++) if (strcmp(f->peers[i], peer) == 0) return true;
-    return false;
+bool feed_has_peer(const ctrl_feed_t *f, const char *peer) { return peer_of(f, peer) != NULL; }
+
+bool feed_serves(const ctrl_feed_t *f, const char *peer) {
+    const feed_peer_t *const p = f->have ? peer_of(f, peer) : NULL;
+    return p && !p->fresh;
 }
 
 /* --- a change --------------------------------------------------------------------------------------------------------------------------------------------- */
@@ -331,10 +343,15 @@ static bool bucket_make(ctrl_feed_t *f, unsigned k) {
     return true;
 }
 
-void feed_whole(ctrl_feed_t *f) {
+static void make_again(ctrl_feed_t *f) {
     f->making = true;
     f->open = f->redo = false;
     f->next = 0;
+}
+
+void feed_whole(ctrl_feed_t *f) {
+    make_again(f);
+    f->admit = true;
 }
 
 bool feed_large(ctrl_feed_t *f, const uint8_t *name, size_t name_len, const uint8_t id[KRM_ID_LEN]) {
@@ -354,7 +371,7 @@ bool feed_large(ctrl_feed_t *f, const uint8_t *name, size_t name_len, const uint
     return true;
 }
 
-void feed_redo(ctrl_feed_t *f) { if (f->redo && !f->open && !f->making) feed_whole(f); }
+void feed_redo(ctrl_feed_t *f) { if (f->redo && !f->open && !f->making) make_again(f); }
 
 int feed_make(ctrl_feed_t *f, bool *changed) {
     size_t done = 0;
@@ -374,6 +391,8 @@ int feed_make(ctrl_feed_t *f, bool *changed) {
         return CTL_ERR;
     }
     f->making = false;
+    for (unsigned i = 0; f->admit && i < f->npeers; i++) f->peers[i].fresh = false;
+    f->admit = false;
     *changed = !f->have || memcmp(id, f->id, KRM_ID_LEN) != 0;
     if (!*changed) {
         free(root);

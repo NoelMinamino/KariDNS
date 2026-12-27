@@ -49,11 +49,20 @@ typedef struct {
     bool mark;
 } feed_log_t;
 
+/* fresh: it was not among the peers before.  The manifest that is in force then can have zones that have left the feed with the same reload, so this peer hears of none before the next whole
+ * set */
+typedef struct {
+    char name[CTL_NAME_LEN];
+    bool fresh;
+} feed_peer_t;
+
 typedef struct {
     bool used;
     char name[CTL_NAME_LEN];
-    char (*peers)[CTL_NAME_LEN];
+    uint64_t def;                                /* its definition: another one is another feed */
+    feed_peer_t *peers;
     unsigned npeers;
+    bool admit;                                  /* the manifest that is made is that of a whole set that was said after the last list of peers */
     bool have;                                   /* there is a manifest */
     uint8_t id[KRM_ID_LEN];
     uint8_t *root;                               /* its octets */
@@ -64,7 +73,7 @@ typedef struct {
     krm_root_t *work;
     feed_bucket_t *bucket;                       /* KRM_BUCKETS */
     feed_files_t *files;
-    uint32_t number;                             /* in the names of its files */
+    uint32_t number;                             /* in the names of its files; no other feed has it, as long as karidns-ctrl lives */
     size_t held;                                 /* octets of the buckets, and of what was said, that are in memory */
     uint8_t *cache;                              /* the bucket that was read last from a file ... */
     unsigned cached;                             /* ... this one, + 1; 0: none */
@@ -75,11 +84,13 @@ typedef struct {
 } ctrl_feed_t;
 
 /* An empty feed without a manifest; files: for all feeds, and longer there than they.  false: no memory */
-bool feed_start(ctrl_feed_t *f, const char *name, feed_files_t *files);
+bool feed_start(ctrl_feed_t *f, const char *name, uint64_t def, feed_files_t *files);
 void feed_free(ctrl_feed_t *f);
 /* the peers of a FEED frame.  false: no memory */
 bool feed_peers(ctrl_feed_t *f, const ctl_kcr_t *frame);
 bool feed_has_peer(const ctrl_feed_t *f, const char *peer);
+/* ... and there is a manifest that this peer may see.  Everything that a peer gets of the content of a feed has to ask this */
+bool feed_serves(const ctrl_feed_t *f, const char *peer);
 /* What the server says of a zone (FEED_GONE: it has left the feed).  The name has been checked (ctl_kcr_next()).  false: no memory */
 bool feed_say(ctrl_feed_t *f, const uint8_t *name, uint16_t name_len, uint8_t state, uint32_t serial, uint64_t size, const uint8_t *id);
 /* The set is whole */
