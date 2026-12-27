@@ -787,7 +787,9 @@ static void control_db_results(void) {
   }
 }
 
-/* The NOTIFY of a zone that waits for TCP is made again after a reload (notify_tcp_reload()).  Of a zone in memory, or out of memory with its apex; another one is asked for as when it changes, for all its targets */
+/* A NOTIFY of the zone that waits is made again, for its one target (notify_again()).  From the zone in memory, its apex, or its settings alone: they say everything about a target of also-notify, and one that is a
+ * name server stays what it was.  Nothing is brought into memory for it and no place in a table is asked for: what waits for such a place can be the reason that the table has none (notify_room()).
+ * false: the zone cannot be looked at now, for a moment */
 static bool notify_zone_again(const char *view, const char *zone) {
   bool done = true;                                       /* (the view serves no such zone any more: nothing is to be sent) */
   rcu_aux_read_lock();
@@ -798,7 +800,12 @@ static bool notify_zone_again(const char *view, const char *zone) {
     const zdir_apex_t *ap = zr.el ? atomic_load_explicit(&((zdir_elem_t *)zr.el)->apex, memory_order_acquire) : NULL;
     if (zr.entry) send_notify_to_all(zr.entry);
     else if (ap && ap->serial == zdir_serial(zr.el)) notify_send_nonresident(zr.el, v->name);
-    else done = dbreg_notify_later(NULL, view, zone);
+    else if (zr.busy) done = false;
+    else {
+      bool known;
+      zone_ext_shared_t *const sh = zref_settings(&zr, &known);
+      if (known) (void)notify_from_apex(v->name, zone, NULL, sh);      /* (else nothing of the zone but its name is here any more: when its data comes it is notified as one that has changed) */
+    }
   }
   if (snap) release_zone_snapshot(snap);
   rcu_aux_read_unlock();
@@ -882,12 +889,12 @@ STATIC_TEST void tick_manual_notify(zone_db_entry_t *entry, time_t now) {
   notify_entry(entry, now, false);
 }
 
-/* the NOTIFYs of a zone that is not in memory, from an apex and settings that no element of a directory has (a read section is open) */
+/* the NOTIFYs of a zone that is not in memory, from an apex (NULL: none) and settings that no element of a directory has (a read section is open) */
 bool notify_from_apex(const char *view, const char *zone, zdir_apex_t *ap, zone_ext_shared_t *sh) {
   union { zdir_elem_t z; uint8_t room[sizeof(zdir_elem_t) + 256]; } u;
   memset(&u, 0, sizeof(u));
   snprintf(u.z.name, sizeof(u.room) - offsetof(zdir_elem_t, name), "%s", zone);
-  atomic_store_explicit(&u.z.serial, ap->serial, memory_order_relaxed);
+  atomic_store_explicit(&u.z.serial, ap ? ap->serial : 0, memory_order_relaxed);
   atomic_store_explicit(&u.z.sh, sh, memory_order_relaxed);
   atomic_store_explicit(&u.z.apex, ap, memory_order_relaxed);
   notify_send_nonresident(&u.z, view);
@@ -1822,6 +1829,7 @@ void *control_thread_func(void *arg) {
              * read section held here blocks the grace period of the ingest thread's batch (zone_retire_process(true)). */
             static time_t walked;                           /* the second of the last walk */
             bool walk_all = atomic_exchange_explicit(&g_zone_notify_pending, 0, memory_order_acq_rel) != 0;
+            int tls_way = -1;                               /* xfr_can_start() */
             if (walk_all || now != walked) {
               if (atomic_exchange_explicit(&g_zone_notify_delayed, false, memory_order_acq_rel)) walk_all = true;      /* (the walk sets it again for what still waits.  An exchange: a mark made before the flag is seen by the walk, one after it finds the flag down and puts it up) */
               if (walk_all) walked = now;
@@ -1894,9 +1902,11 @@ void *control_thread_func(void *arg) {
                                     &entry->is_transferring, &expected, true,
                                     memory_order_acquire, memory_order_relaxed)) {
                                 /* transfers-in (concurrent inbound transfers) and serial-query-rate (refresh checks a second): a refresh over
-                                 * a limit waits for a later tick, with its timers untouched (BIND queues the zone) */
+                                 * a limit waits for a later tick, with its timers untouched (BIND queues the zone); so does one that no primary can be asked for now */
                                 bool admitted = xfr_counter_acquire(&g_xfr_in_active, xfr_cfg_limit(active, XL_TRANSFERS_IN));
-                                if (admitted && !xfr_rl_take(&g_serial_query_rl, xfr_cfg_limit(active, XL_SERIAL_QUERY_RATE), now)) {
+                                const uint32_t query_rate = xfr_cfg_limit(active, XL_SERIAL_QUERY_RATE);
+                                if (admitted && !(xfr_rl_left(&g_serial_query_rl, query_rate, now) && xfr_can_start(active, snap, entry, slave_zcfg, &tls_way) &&
+                                                  xfr_rl_take(&g_serial_query_rl, query_rate, now))) {
                                     xfr_counter_release(&g_xfr_in_active);
                                     admitted = false;
                                 }

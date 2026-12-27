@@ -36,6 +36,9 @@ typedef enum { PEER_FOR_TRANSFER = 0, PEER_FOR_NOTIFY, PEER_FOR_NOTIFY_KNOWN } p
 
 /* The number of the configuration in force.  What was copied from an older one (address, `tls`, key) is not used for a new connection or a NOTIFY any more: the peer may have got a `tls` meanwhile */
 uint64_t peer_conf_gen(void);
+/* Can a transfer over TLS (else: a NOTIFY) not even begin now, because karidns-tls does not run, or (transfers) has no place?  Whoever has something else to do does that first: a try would take its share of
+ * serial-query-rate or notify-rate for nothing.  Without a karidns-tls for peers at all: false, the try fails at once and says why */
+bool peer_tls_waits(bool transfer);
 /* NULL: *no says why.  Blocks for o->connect_timeout_ms at most (0: BROKER_CONNECT_TIMEOUT_MS), and with `tls` for the handshake too: TLS_PEER_UP_MS at most, and for a NOTIFY both together
  * for no longer than connect_timeout_ms (notify-tcp-timeout is the time of the whole attempt.  named 9.20.31 gives up a target that says nothing to its ClientHello after 30 s) */
 peer_conn_t *peer_open(const peer_via_t *via, const struct sockaddr_storage *to, const tcp_sockopts_t *o, peer_for_t who, peer_fail_t *no);

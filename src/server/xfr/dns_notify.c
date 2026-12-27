@@ -511,6 +511,7 @@ typedef struct tcp_wait_s {
   size_t size;                      /* of the allocation: it holds a TSIG secret, and is wiped */
   uint32_t hash;                    /* dns_name_hash_ci() of the zone */
   uint64_t gen;                     /* of the configuration that it was made from.  Another one is in force: it is made again before it goes out (tcp_wait_again()) */
+  int64_t after_ms;                 /* in the list off: until then */
   int tries, timeout_ms;            /* tries: 2 for tcp-only, 1 after UDP (BIND notify_done(), see above) and with `tls` */
   bool has_src, is_signed;
   uint8_t src[16];
@@ -525,7 +526,9 @@ struct tcp_target_s {
   peer_via_t via;
   tcp_wait_t *first, **last;
   tcp_wait_t *old;                  /* notify_tcp_reload(): the list of before */
-  int waiting, busy;                /* in the list, in flight */
+  tcp_wait_t *off;                  /* those whose zone cannot be looked at now: aside for a second, so that nobody waits for them (LATER) */
+  int waiting, busy;                /* in the list (without off), in flight */
+  int noff;
   int fails;                        /* since the last answer, up to ASKS */
   int asked, lost;                  /* the questions to a late target since the last answer, and those of them that failed */
   uint32_t question;                /* one more with each answer: a question of before says nothing any more (never 0) */
@@ -540,7 +543,7 @@ struct tcp_target_s {
   int64_t said_ms;
 };
 static tcp_target_t *g_tcp_targets;
-static int g_tcp_waiting;           /* in all lists */
+static int g_tcp_waiting;           /* in all lists, and aside */
 
 #ifdef KARIDNS_UNIT_TEST
 int64_t g_notify_test_ahead_ms;                          /* tests: the clock of the lists is so much ahead */
@@ -556,6 +559,8 @@ static bool tcp_quiet(const tcp_target_t *t) {
   if (t->away_ms != 0 && tcp_now() - t->away_ms >= NOTIFY_TCP_LATER_MAX_MS) return true;
   return t->asked >= NOTIFY_TCP_ASKS && (t->lost >= NOTIFY_TCP_ASKS || tcp_now() - t->question_ms >= (t->timeout_ms > NOTIFY_TCP_QUIET_MS ? t->timeout_ms : NOTIFY_TCP_QUIET_MS));
 }
+/* What waits for t can go now, as far as there is a place.  Else it waits for something that is no fault of the target, and must not hold up the zones of anybody (notify_room()) */
+static bool tcp_can_go(const tcp_target_t *t) { return t->first && tcp_now() >= t->later_ms; }
 /* It has answered */
 static void tcp_judge_anew(tcp_target_t *t) {
   t->fails = t->asked = t->lost = 0;
@@ -659,13 +664,7 @@ static tcp_wait_t *tcp_wait_new(const notify_pending_t *p, int tries, uint64_t o
   return w;
 }
 
-/* Where the zone of p waits in the list of t: the link that names it, or the last one, which is NULL */
-static tcp_wait_t **tcp_wait_same(tcp_target_t *t, const notify_pending_t *p) {
-  const uint32_t hash = dns_name_hash_ci(p->domain);
-  tcp_wait_t **same = &t->first;
-  while (*same && !((*same)->hash == hash && domain_names_match_ci(tcp_wait_zone(*same), p->domain) && strcmp(tcp_wait_view(*same), p->view) == 0)) same = &(*same)->next;
-  return same;
-}
+static bool tcp_wait_is(const tcp_wait_t *w, uint32_t hash, const notify_pending_t *p) { return w->hash == hash && domain_names_match_ci(tcp_wait_zone(w), p->domain) && strcmp(tcp_wait_view(w), p->view) == 0; }
 
 /* w goes to its place in the list */
 static void tcp_wait_back(tcp_target_t *t, tcp_wait_t *w) {
@@ -675,6 +674,30 @@ static void tcp_wait_back(tcp_target_t *t, tcp_wait_t *w) {
   *at = w;
   t->waiting++;
   g_tcp_waiting++;
+}
+
+/* Those that are aside come back: all whose time is over, or (p) the one of this zone */
+static void tcp_wait_return(tcp_target_t *t, uint32_t hash, const notify_pending_t *p) {
+  for (tcp_wait_t **at = &t->off; *at;) {
+    tcp_wait_t *const w = *at;
+    if (p ? !tcp_wait_is(w, hash, p) : tcp_now() < w->after_ms) {
+      at = &w->next;
+      continue;
+    }
+    *at = w->next;
+    t->noff--;
+    g_tcp_waiting--;
+    tcp_wait_back(t, w);
+  }
+}
+
+/* Where the zone of p waits in the list of t: the link that names it, or the last one, which is NULL */
+static tcp_wait_t **tcp_wait_same(tcp_target_t *t, const notify_pending_t *p) {
+  const uint32_t hash = dns_name_hash_ci(p->domain);
+  tcp_wait_return(t, hash, p);
+  tcp_wait_t **same = &t->first;
+  while (*same && !tcp_wait_is(*same, hash, p)) same = &(*same)->next;
+  return same;
 }
 
 /* The NOTIFY in p joins the list of its target; one of the same zone that waits there gives it its place (key and source can be others now).  false: it is not sent (logged) */
@@ -687,7 +710,7 @@ static bool notify_tcp_add(const notify_pending_t *p, int tries, time_t now) {
   }
   tcp_wait_t **const same = tcp_wait_same(t, p);
   if (!*same) {
-    if (tcp_quiet(t) && (t->waiting >= NOTIFY_TCP_LIST || g_tcp_waiting >= NOTIFY_TCP_LISTS)) {
+    if (tcp_quiet(t) && (t->waiting + t->noff >= NOTIFY_TCP_LIST || g_tcp_waiting >= NOTIFY_TCP_LISTS)) {
       (void)xfr_rl_take(&g_notify_rl, g_notify_rate, now);      /* (what is not sent goes no faster than what is: notify_room()) */
       tcp_not_sent(t, 1, false);
       return false;
@@ -767,7 +790,7 @@ static bool notify_tcp_ends(void) {
   return any;
 }
 
-/* Once a second: what has waited too long for a quiet target, and the targets that nothing was sent to for IDLE (until then it is known how they answer) */
+/* Once a second: those that were aside come back; what has waited too long for a quiet target, and the targets that nothing was sent to for IDLE (until then it is known how they answer) */
 static void notify_tcp_sweep(void) {
   const int64_t now = tcp_now();
   for (tcp_target_t **pp = &g_tcp_targets; *pp;) {
@@ -775,11 +798,13 @@ static void notify_tcp_sweep(void) {
     if (!tcp_quiet(t)) t->quiet_ms = 0;
     else if (t->quiet_ms == 0) t->quiet_ms = now;
     unsigned old = 0;
-    while (t->quiet_ms != 0 && now - t->quiet_ms >= NOTIFY_TCP_KEEP_MS && t->first && now - t->first->at_ms >= NOTIFY_TCP_KEEP_MS) {
+    const bool give_up = t->quiet_ms != 0 && now - t->quiet_ms >= NOTIFY_TCP_KEEP_MS;
+    tcp_wait_return(t, 0, NULL);
+    while (give_up && t->first && now - t->first->at_ms >= NOTIFY_TCP_KEEP_MS) {
       tcp_wait_free(tcp_wait_pop(t));
       old++;
     }
-    if (t->waiting > 0 || t->busy > 0) t->used_ms = now;
+    if (t->waiting > 0 || t->noff > 0 || t->busy > 0) t->used_ms = now;
     const bool gone = now - t->used_ms >= NOTIFY_TCP_IDLE_MS;
     tcp_not_sent(t, old, gone);
     if (!gone) {
@@ -854,22 +879,21 @@ static bool notify_tcp_start(tcp_target_t *t, const tcp_wait_t *w, int k) {
 
 /* The target whose turn it is: of those that may have one more place, the one whose first NOTIFY has waited longest.  NULL: none */
 static tcp_target_t *tcp_next_target(void) {
-  int busy = 0, unknown = 0, want = 0;      /* unknown: with those that have not answered, and with quiet ones; want: targets that wait and are not quiet */
+  int busy = 0, unknown = 0, want = 0;      /* unknown: with those that have not answered, and with quiet ones; want: targets that wait for a place and are not quiet */
   unsigned tls = 0, tls_unknown = 0, tls_max, tls_unknown_max;      /* those of them that have a place of karidns-tls */
   tls_peer_notify_places(&tls_max, &tls_unknown_max);
-  const int64_t now = tcp_now();
   for (const tcp_target_t *t = g_tcp_targets; t; t = t->next) {
     const bool q = tcp_quiet(t), u = q || !t->answered;
     busy += t->busy;
     if (u) unknown += t->busy;
-    want += t->waiting > 0 && !q;
+    want += tcp_can_go(t) && !q;
     if (t->via.way != PEER_TLS) continue;
     tls += (unsigned)t->busy;
     if (u) tls_unknown += (unsigned)t->busy;
   }
   tcp_target_t *best = NULL;
   for (tcp_target_t *t = g_tcp_targets; t; t = t->next) {
-    if (t->waiting == 0 || busy >= NOTIFY_TCP_MAX || now < t->later_ms || (best && best->first->order < t->first->order)) continue;
+    if (!tcp_can_go(t) || busy >= NOTIFY_TCP_MAX || (best && best->first->order < t->first->order)) continue;
     const bool q = tcp_quiet(t), u = q || !t->answered;
     if (u && unknown >= NOTIFY_TCP_MAX - NOTIFY_TCP_KNOWN) continue;
     if (t->via.way == PEER_TLS && (tls >= tls_max || (u && tls_unknown >= tls_unknown_max))) continue;
@@ -884,38 +908,37 @@ static tcp_target_t *tcp_next_target(void) {
 static const struct tcp_again_s {
   const struct sockaddr_storage *dest;
   int tries;
+  bool plain;                       /* it goes to it in clear text.  An NS host then, or one that also-notify says like that: the addresses of also-notify are in the settings, those of the NS hosts may not be known now */
   uint64_t gen;                     /* gen_now() before the zone was looked at.  What is made again has this number and not that of the sender: if the two ever differed for a zone, it would be made again for ever */
   peer_via_t *look;                 /* nothing is sent: only how it is reached now */
 } *g_again;
-static bool g_again_unknown;        /* the address of a name server is not known now: it can be this target */
 static bool g_again_found;          /* the zone still has this target */
 static bool (*g_again_fn)(const char *view, const char *zone);
-typedef enum { AGAIN_LATER, AGAIN_DONE, AGAIN_GONE, AGAIN_UNKNOWN } again_t;
+typedef enum { AGAIN_LATER, AGAIN_DONE, AGAIN_GONE } again_t;
 
-static again_t notify_again(const char *view, const char *zone, const struct sockaddr_storage *dest, int tries, uint64_t gen, peer_via_t *look) {
+static again_t notify_again(const char *view, const char *zone, const struct sockaddr_storage *dest, peer_way_t way, int tries, uint64_t gen, peer_via_t *look) {
   const struct sockaddr_storage to = *dest;
-  const struct tcp_again_s a = { &to, tries, gen, look };
+  const struct tcp_again_s a = { &to, tries, way == PEER_PLAIN, gen, look };
   if (!g_again_fn) return AGAIN_GONE;      /* (cannot be: notify_again_by()) */
   g_again = &a;
-  g_again_unknown = g_again_found = false;
+  g_again_found = false;
   const bool seen = g_again_fn(view, zone);
   g_again = NULL;
-  return !seen ? AGAIN_LATER : g_again_found ? AGAIN_DONE : g_again_unknown ? AGAIN_UNKNOWN : AGAIN_GONE;
+  return !seen ? AGAIN_LATER : g_again_found ? AGAIN_DONE : AGAIN_GONE;
 }
 
 /* w, which is in no list, from the configuration in force; one whose zone or target is gone falls away */
 static void tcp_wait_again(tcp_target_t *t, tcp_wait_t *w) {
   const uint64_t gen = gen_now(tcp_wait_view(w), tcp_wait_zone(w));
-  const again_t r = notify_again(tcp_wait_view(w), tcp_wait_zone(w), &t->dest, w->tries, gen, NULL);
-  if (r == AGAIN_LATER) {                                /* the zone cannot be looked at now */
-    t->later_ms = tcp_now() + NOTIFY_TCP_LATER_MS;
-    tcp_wait_back(t, w);
-  } else if (r == AGAIN_UNKNOWN && t->via.way == PEER_PLAIN) {      /* an NS host then: also-notify has its addresses in the configuration */
-    w->gen = gen;
-    tcp_wait_back(t, w);
-  } else {
+  if (notify_again(tcp_wait_view(w), tcp_wait_zone(w), &t->dest, t->via.way, w->tries, gen, NULL) != AGAIN_LATER) {
     tcp_wait_free(w);
+    return;
   }
+  w->after_ms = tcp_now() + NOTIFY_TCP_LATER_MS;
+  w->next = t->off;
+  t->off = w;
+  t->noff++;
+  g_tcp_waiting++;
 }
 
 /* One that waits for UDP (its first message or the next).  true: it goes on; false: nothing of it goes out now */
@@ -923,12 +946,12 @@ static bool notify_udp_still(notify_pending_t *p, time_t now) {
   const uint64_t gen = gen_now(p->view, p->domain);
   peer_via_t via = { .way = PEER_UNSET };
   if (p->gen == gen) return true;
-  const again_t r = notify_again(p->view, p->domain, &p->dest, 0, gen, &via);
+  const again_t r = notify_again(p->view, p->domain, &p->dest, p->via.way, 0, gen, &via);
   if (r == AGAIN_LATER) {
     p->next_time = now + 1;
     return false;
   }
-  if (r == AGAIN_UNKNOWN || (r == AGAIN_DONE && via.way == p->via.way)) {
+  if (r == AGAIN_DONE && via.way == p->via.way) {
     p->gen = gen;
     return true;
   }
@@ -937,7 +960,7 @@ static bool notify_udp_still(notify_pending_t *p, time_t now) {
   memcpy(zone, p->domain, sizeof(zone));
   memcpy(view, p->view, sizeof(view));
   notify_slot_release(p);
-  if (r == AGAIN_DONE) (void)notify_again(view, zone, &to, 1, gen, NULL);
+  if (r == AGAIN_DONE) (void)notify_again(view, zone, &to, via.way, 1, gen, NULL);
   return false;
 }
 
@@ -952,6 +975,11 @@ static void notify_tcp_due(time_t now) {
     if (!t || k == NOTIFY_TCP_MAX) break;
     if (t->first->gen != gen_now(tcp_wait_view(t->first), tcp_wait_zone(t->first))) {
       tcp_wait_again(t, tcp_wait_pop(t));
+      continue;
+    }
+    if (t->via.way == PEER_TLS && peer_tls_waits(false)) {      /* (no try, which would take a place and a share of notify-rate from the others) */
+      t->later_ms = tcp_now() + NOTIFY_TCP_LATER_MS;
+      if (t->away_ms == 0) t->away_ms = tcp_now();
       continue;
     }
     if (!xfr_rl_take(&g_notify_rl, g_notify_rate, now)) break;
@@ -1115,14 +1143,14 @@ static bool notify_send_to(const char *domain, const char *view_name, const stru
 /* May the NOTIFYs of one more zone go out now?  Not while NOTIFYs that were made wait for notify-rate in the table of pending ones: more would only push it over, and one that finds the table full goes out past the rate.
  * With the table full of NOTIFYs that await their answers (a secondary that is away) the others still go, as far as notify-rate allows.
  * The same for what waits for TCP, as long as its target answers: a slow one gets the NOTIFY of every zone, and the zones wait where there is room for them.  One that does not (tcp_late()) holds nobody up: up to
- * NOTIFY_TCP_LIST wait for it aside.  When that is not enough either, the zones wait until it is known (tcp_quiet()), and what is then not sent to it takes its share of notify-rate. */
+ * NOTIFY_TCP_LIST wait for it aside.  Nor do those that wait for something else than a place (tcp_can_go()): it could be this room that they need.  When that is not enough either, the zones wait until it is known (tcp_quiet()), and what is then not sent to it takes its share of notify-rate. */
 #define NOTIFY_HELD_MAX 32
 bool notify_room(time_t now) {
   int held = 0, nfree = 0;
   bool skips = false;
   if (notify_tcp_ends()) notify_tcp_due(now);      /* (those that wait go first: a zone more would wait behind them) */
   for (const tcp_target_t *t = g_tcp_targets; t; t = t->next) {
-    if (!tcp_late(t) && t->away_ms == 0) held += t->waiting;
+    if (!tcp_late(t) && t->away_ms == 0 && tcp_can_go(t)) held += t->waiting;
     if (t->waiting < NOTIFY_TCP_LIST) continue;
     if (!tcp_quiet(t)) return false;
     skips = true;
@@ -1329,7 +1357,7 @@ static bool notify_sibling_out(const view_snapshot_t *view, const zref_t *sz, co
   if (sz->busy) return true;
   const uint8_t st = zref_state(sz);
   if (st == ZDIR_ST_ERROR) return false;
-  if (st == ZDIR_ST_ABSENT) {
+  if (st == ZDIR_ST_ABSENT && !g_again) {
     const char *hv = sz->hview ? sz->hview : view->name;
     if (!sz->el && sz->zstate == ZREF_ST_ABSENT) {
       if (g_query_bg_attach) g_query_bg_attach(hv, zref_name(sz));
@@ -1660,10 +1688,13 @@ static void notify_send_zone(zone_db_entry_t *entry, const zdir_elem_t *el, cons
       /* no apex of this version (the loader could not give one, the image could not be described by one): the NS hosts are not known without the zone.  It is read as a
        * query reads it, and the NOTIFY waits for it (the next look finds it in memory and sends from it); the also-notify list goes now */
       const uint8_t st = atomic_load_explicit(&((zdir_elem_t *)el)->state, memory_order_acquire);
-      if (st == ZDIR_ST_ABSENT && g_query_bg_fetch) g_query_bg_fetch(wview, el->name);
+      if (st == ZDIR_ST_ABSENT && g_query_bg_fetch && !g_again) g_query_bg_fetch(wview, el->name);
       if (st != ZDIR_ST_ERROR) sib_wait = true;
     }
   }
+
+  /* a NOTIFY that is made again, and the NS hosts are not all known: it was for one of them, and still is */
+  if (g_again && g_again->plain && sib_wait) notify_add_dest(targets, &ntargets, 64, g_again->dest, &k_ns_host, key, NULL);
 
   /* An address that is in a zone that is on its way into memory is not known yet: the NOTIFY goes now to the addresses that are, and again a little later (the control thread's wait table, notify_wait_pop()) to the
    * ones that were missing, a bounded number of times.  The wait table keeps the destinations that are done in this round, so that a later look sends to the others only.  A look of the zone that the wait
@@ -1736,7 +1767,6 @@ static void notify_send_zone(zone_db_entry_t *entry, const zdir_elem_t *el, cons
   }
 
   if (g_again) {                      /* (notify_again(): no NOTIFY that is new) */
-    g_again_unknown = sib_wait;
     if (snap) release_zone_snapshot(snap);
     if (active) release_config_snapshot(active);
     rcu_aux_read_unlock();

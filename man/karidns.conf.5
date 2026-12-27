@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-27" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-28" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -4545,9 +4545,10 @@ ample.
 .br
 \fIMeaning:\fR Per second; 0 is raised to 1 (BIND). \fBserial\-query\-rate\fR
 limits how many refresh checks start in a second (KariDNS has no separate SOA
-query: the IXFR / SOA check is the query); \fBnotify\-rate\fR the first NOTIFY
-messages of a second, the rest wait their turn (one for each zone; "NOTIFY for a
-zone that is out of memory" below).
+query: the IXFR / SOA check is the query), and a zone whose primaries can none
+be asked now (\fBtransfers\-per\-ns\fR, \fBkaridns\-tls\fR) takes no share of
+it; \fBnotify\-rate\fR the first NOTIFY messages of a second, the rest wait
+their turn (one for each zone; "NOTIFY for a zone that is out of memory" below).
 .TP 8
 \fBstartup\-notify\-rate\fR
 \fIDefault:\fR \fB20\fR

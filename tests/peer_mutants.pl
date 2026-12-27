@@ -21,7 +21,7 @@ my %prog = (conf => ['test_config_directives', 'TEST_CONFDIR_SRCS', ''], stmt =>
     axfr => ['test_axfr_ixfr_engine', 'TEST_AXFR_IXFR_SRCS', '-DKARIDNS_UNIT_TEST=1'], snap => ['test_snapshot_rebuild', 'TEST_SNAPREBUILD_SRCS', '-DKARIDNS_UNIT_TEST=1'], core => ['test_server_core', 'TEST_SERVER_CORE_SRCS', '-DKARIDNS_UNIT_TEST=1'],
     reg => ['test_db_registry', 'TEST_DB_REGISTRY_SRCS', '-DKARIDNS_UNIT_TEST=1']);
 my $A = 'src/server/xfr/dns_axfr_ixfr.c';
-my ($C, $O, $N, $E, $S) = ('src/config/dns_config_parser.c', 'src/server/xfr/dns_peer.c', 'src/server/xfr/dns_notify.c', 'src/server/core/dns_tls_peer.c', 'src/server/core/dns_snapshot_rcu.c');
+my ($C, $O, $N, $E, $S, $S2) = ('src/config/dns_config_parser.c', 'src/server/xfr/dns_peer.c', 'src/server/xfr/dns_notify.c', 'src/server/core/dns_tls_peer.c', 'src/server/core/dns_snapshot_rcu.c', 'src/server/core/dns_server_core.c');
 
 # [ test, name, file, text (exactly once in the file), its replacement, ... ]
 my @m = (
@@ -72,9 +72,9 @@ my @m = (
     ['notify', 'reload: a first attempt that failed does not count', $N, '      end = attempt > 1 ? TCP_PLACE_FAILED : TCP_PLACE_NOT_ASKED;', '      end = TCP_PLACE_NOT_ASKED;'],
     ['notify', 'reload: ... and its NOTIFY is lost', $N, "      back = true;\n", ''],
     ['notify', 'reload: the next datagram', $N, ' || !notify_udp_still(p, now)) continue;', ') continue;'],
-    ['notify', 'reload: ... to a target that is gone', $N, 'if (r == AGAIN_UNKNOWN || (r == AGAIN_DONE && via.way == p->via.way)) {', 'if (r == AGAIN_UNKNOWN || r == AGAIN_GONE || (r == AGAIN_DONE && via.way == p->via.way)) {'],
+    ['notify', 'reload: ... to a target that is gone', $N, 'if (r == AGAIN_DONE && via.way == p->via.way) {', 'if (r == AGAIN_GONE || (r == AGAIN_DONE && via.way == p->via.way)) {'],
     ['notify', 'reload: ... of a zone that cannot be looked at', $N, "  if (r == AGAIN_LATER) {\n    p->next_time", "  if (0) {\n    p->next_time"],
-    ['notify', 'reload: the target that has a `tls` now hears nothing', $N, '  if (r == AGAIN_DONE) (void)notify_again(view, zone, &to, 1, gen, NULL);', ''],
+    ['notify', 'reload: the target that has a `tls` now hears nothing', $N, '  if (r == AGAIN_DONE) (void)notify_again(view, zone, &to, via.way, 1, gen, NULL);', ''],
     ['notify', 'later: a target stays asked when its last exchange was not', $N, '  if (t->busy == 0 || t->asked_ms == ', '  if (t->asked_ms == '],
     ['stmt', 'profiles: with a database one with TLSv1.2 only', $C, 'if (cfg->tls_profiles[i].protocols == 0 || (cfg->tls_profiles[i].protocols & TLS_PROTO_1_3)) bits |= 1u << i;', 'bits |= 1u << i;'],
     ['notify', 'open: a karidns-tls that is away is a failure', $O, 'if (why == TLS_E_LINK || ', 'if ('],
@@ -98,10 +98,10 @@ my @m = (
     ['notify', 'later: beside a newer one', $N, '  tcp_wait_t *const w = *tcp_wait_same(t, &job->p) ? NULL : ', '  tcp_wait_t *const w = '],
     ['notify', 'later: at the end of its list', $N, '  while (*at && (*at)->order < w->order) at = &(*at)->next;', '  while (*at) at = &(*at)->next;'],
     ['notify', 'later: the end of the list is not known any more', $N, '  if (!(w->next = *at)) t->last = &w->next;', '  w->next = *at;'],
-    ['notify', 'later: at once', $N, ' || now < t->later_ms || ', ' || '],
+    ['notify', 'later: at once', $N, 'return t->first && tcp_now() >= t->later_ms; }', 'return t->first != NULL; }'],
     ['notify', 'later: the question stays', $N, '    t->asked--;', ''],
     ['notify', 'later: the target stays asked', $N, '  if (t->busy == 0 || t->asked_ms == g_tcp_place[k].start_ms) {', '  if (0) {'],
-    ['notify', 'later: the zones of others wait', $N, 'if (!tcp_late(t) && t->away_ms == 0) held', 'if (!tcp_late(t)) held'],
+    ['notify', 'later: the zones of others wait', $N, 'if (!tcp_late(t) && t->away_ms == 0 && tcp_can_go(t)) held', 'if (!tcp_late(t)) held'],
     ['notify', 'later: for ever', $N, '  if (t->away_ms != 0 && tcp_now() - t->away_ms >= NOTIFY_TCP_LATER_MAX_MS) return true;', ''],
     ['notify', 'later: it is away for good', $N, "      t->away_ms = 0;\n", ''],
     ['notify', 'places: more than there are', $N, '(tls >= tls_max || (u', '((u'],
@@ -109,6 +109,16 @@ my @m = (
     ['notify', 'places: one target takes all', $N, 't->via.way == PEER_TLS ? NOTIFY_TLS_SHARE : ', ''],
     ['notify', 'places: nobody is known', $N, '  job->known = t->answered;', ''],
     ['notify', 'log: over TCP', $N, "  if (p->via.way == PEER_TLS) snprintf(over", "  if (0) snprintf(over"],
+    # ---- what cannot be done now takes nothing from what can
+    ['notify', 'turns: one that waits for something else holds up the zones', $N, 't->away_ms == 0 && tcp_can_go(t)) held += t->waiting;', 't->away_ms == 0) held += t->waiting + t->noff;'],
+    ['notify', 'turns: ... and the others of its target', $N, '  w->after_ms = tcp_now() + NOTIFY_TCP_LATER_MS;', '  t->later_ms = tcp_now() + NOTIFY_TCP_LATER_MS; if (1) { tcp_wait_back(t, w); return; }'],
+    ['notify', 'turns: one that is aside is forgotten', $N, '    tcp_wait_return(t, 0, NULL);', ''],
+    ['notify', 'turns: ... and is there twice when its zone changes', $N, '  tcp_wait_return(t, hash, p);', ''],
+    ['notify', 'turns: a target of a karidns-tls that does not run takes notify-rate', $N, 'if (t->via.way == PEER_TLS && peer_tls_waits(false)) {', 'if (0) {'],
+    ['core', 'turns: a refresh that has to wait for karidns-tls', $S2, '      if (*tls == 0) continue;', ''],
+    ['core', 'turns: ... for transfers-per-ns', $S2, '    if (!xfr_ns_full(ip, srv && (srv->set & SV_TRANSFERS) ? srv->transfers : per_ns)) return true;', '    if (ip) return true;'],
+    ['core', 'turns: ... for the transfers of its server statement', $S2, 'srv && (srv->set & SV_TRANSFERS) ? srv->transfers : per_ns', 'srv ? per_ns : per_ns'],
+    ['core', 'turns: without a karidns-tls for peers nobody says why', $O, '  if (g_tls_cli.off || !g_tls_cli.wanted || tls_peer_room', '  if (g_tls_cli.off || tls_peer_room'],
     # ---- what is said about it
     ['notify', 'said: a line for every zone', $O, '  if (!dns_said_once_per(&r->said, now, 60000)) return;', '  (void)dns_said_once_per(&r->said, now, 60000);'],
     ['notify', 'said: another reason has no line of its own', $O, '"%d %s %s %s", primary, at, profile, no->text);', '"%d %s %s", primary, at, profile);'],
@@ -119,7 +129,8 @@ my @m = (
     ['notify', 'said: more peers than there is room for have a line each', $O, '  return r;                                /* (more', '  atomic_store_explicit(&r->said, 0, memory_order_relaxed); return r;                                /* (more'],
     ['notify', 'said: any number is a date', $O, ' && no->note <= 253402300799 ', ' '],
     ['notify', 'said: a date with every reason', $O, '  if ((no->tls == TLS_E_EXPIRED || no->tls == TLS_E_NOT_YET) && ', '  if ('],
-    ['notify', 'said: nothing when karidns-tls does not run', $O, '  away(why);', ''],
+    ['notify', 'said: nothing when karidns-tls does not run', $O, "  away(why);\n  no->tls", '  no->tls'],
+    ['notify', 'said: ... when nothing is tried because of that', $O, "  away(why);\n  return transfer", '  return transfer'],
     ['notify', 'said: ... at once when it does not run', $O, 'now - s < PEER_AWAY_MS || ', ''],
     ['notify', 'said: verified, when nothing was', $O, 'if (up.check != TLS_CHECK_NONE) {', 'if (1) {'],
     ['notify', 'said: the name, when it was the address', $O, 'if (up.check == TLS_CHECK_CA_ADDR) (void)', 'if (0) (void)'],
@@ -128,7 +139,7 @@ my @m = (
     ['axfr', 'said: zonestatus has no reason', $A, '  if (x) atomic_store_explicit(&x->tls_why, no->text, memory_order_relaxed);', '  (void)x;'],
     ['axfr', 'said: an answer over TCP was verified', $A, 'tls ? ctx->over_check : 0', 'ctx->over_check ? ctx->over_check : 2'],
     ['axfr', 'said: one that did not answer was verified', $A, '  if ((r == XFR_R_TRANSFERRED || r == XFR_R_UPTODATE) && ctx->entry) {', '  if (ctx->entry) {'],
-    ['core', 'said: zonestatus of a zone without tls', 'src/server/core/dns_server_core.c', 'any = any || c->prim[i].via.way == PEER_TLS;', 'any = true;'],
+    ['core', 'said: zonestatus of a zone without tls', $S2, 'any = any || c->prim[i].via.way == PEER_TLS;', 'any = true;'],
 );
 
 sub slurp { my ($f) = @_; open my $h, '<:raw', $f or die "$f: $!\n"; local $/; my $t = <$h>; close $h; $t =~ s/\r\n/\n/g; return $t }

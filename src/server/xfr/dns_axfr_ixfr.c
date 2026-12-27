@@ -118,11 +118,23 @@ bool xfr_ns_acquire(const struct sockaddr_storage *a, uint32_t limit) {
   return xfr_counter_acquire(n, limit);
 }
 
+bool xfr_ns_full(const char *ip, uint32_t limit) {
+  struct sockaddr_storage a;
+  memset(&a, 0, sizeof(a));
+  if (inet_pton(AF_INET, ip, &((struct sockaddr_in *)&a)->sin_addr) == 1) a.ss_family = AF_INET;
+  else if (inet_pton(AF_INET6, ip, &((struct sockaddr_in6 *)&a)->sin6_addr) == 1) a.ss_family = AF_INET6;
+  else return false;
+  const _Atomic int *const n = xfr_ns_slot(xfr_ns_key(&a), false);
+  const int used = n ? atomic_load_explicit(n, memory_order_relaxed) : 0;
+  return used > 0 && (uint32_t)used >= limit;
+}
+
 void xfr_ns_release(const struct sockaddr_storage *a) {
   _Atomic int *n = xfr_ns_slot(xfr_ns_key(a), false);
   if (n) xfr_counter_release(n);
 }
 
+bool xfr_rl_left(const xfr_rl_t *rl, uint32_t rate, time_t now) { return rl->sec != now || rl->used < (rate ? rate : 1); }
 bool xfr_rl_take(xfr_rl_t *rl, uint32_t rate, time_t now) {
   if (rate == 0) rate = 1;
   if (rl->sec != now) {

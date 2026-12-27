@@ -100,6 +100,8 @@ typedef struct {
 void xfr_run_primaries(int n, xfr_try_fn fn, void *arg, xfr_run_t *out);
 /* transfers-per-ns: at most `limit` inbound transfers from one remote address at a time.  false = the quota is full (counts nothing). */
 bool xfr_ns_acquire(const struct sockaddr_storage *a, uint32_t limit);
+/* Is it full now?  ip: a text; not an address: false */
+bool xfr_ns_full(const char *ip, uint32_t limit);
 void xfr_ns_release(const struct sockaddr_storage *a);
 /* transfers-in / transfers-out: a counter taken up to limit */
 bool xfr_counter_acquire(_Atomic int *c, uint32_t limit);
@@ -126,6 +128,10 @@ extern _Atomic int g_xfr_out_active;   /* outbound AXFR / IXFR in progress */
  * second is spent, ask again at the next tick.  The control thread only, one limiter per kind. */
 typedef struct { time_t sec; uint32_t used; } xfr_rl_t;
 bool xfr_rl_take(xfr_rl_t *rl, uint32_t rate, time_t now);
+bool xfr_rl_left(const xfr_rl_t *rl, uint32_t rate, time_t now);      /* would xfr_rl_take() say yes? */
+/* Can one of the primaries of the zone be asked now?  Not one with `tls` that karidns-tls cannot be asked for, nor one that is at its transfers-per-ns.  Looked at before the refresh takes its share of
+ * serial-query-rate: else the zones that have to wait would leave nothing for those that need not.  *tls: -1 at the start of a tick; it is kept that there is no way over TLS.  dns_server_core.c */
+bool xfr_can_start(server_config_t *active, zone_db_snapshot_t *snap, const zone_db_entry_t *entry, const zone_config_t *zcfg, int *tls);
 /* max-transfer-time-in / max-transfer-idle-in: the longest the next read may wait, given the start-up deadline: min(idle, deadline - now), 0 when
  * the deadline has passed (idle 0 = no idle limit, deadline 0 = no total limit; the result 0 with no limit at all would mean "forever", so
  * *expired tells the two apart) */

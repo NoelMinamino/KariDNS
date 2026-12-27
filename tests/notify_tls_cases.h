@@ -331,6 +331,8 @@ static void test_peer_tls(void) {
     g_peer_test_ahead_ms += 61000;
     for (int k = 0; k < 5; k++) assert(po_is(po_start("named"), PEER_LATER, TLS_E_LINK));
     assert(g_log_tls == 1 && strstr(g_log_tls_line, "karidns-tls has not run for 6") && strstr(g_log_tls_line, " 6 times"));
+    g_peer_test_ahead_ms += 61000;                         /* ... also when it is known before that a try is of no use */
+    assert(peer_tls_waits(true) && peer_tls_waits(false) && g_log_tls == 2);
     nt_teardown();
     peers_reset();
     printf("  -> a connection to a primary over TLS passed.\n");
@@ -341,6 +343,7 @@ static peer_via_t g_conf_via[2];           /* how the targets g_conf_ip are reac
 static const char *const *g_conf_ip;
 static int g_conf_n;
 static bool g_conf_later;                  /* the zones cannot be looked at */
+static int g_conf_off = -1;                /* ... this one alone */
 static void nt_conf(zone_db_entry_t *z, int i) {
     static char name[24];
     snprintf(name, sizeof(name), "z%d.example.", i);
@@ -355,7 +358,7 @@ static void nt_conf(zone_db_entry_t *z, int i) {
 }
 static bool nt_conf_again(const char *view, const char *zone) {
     (void)view;
-    if (g_conf_later) return false;
+    if (g_conf_later || atoi(zone + 1) == g_conf_off) return false;
     nt_conf(g_again_z, atoi(zone + 1));
     return true;
 }
@@ -534,6 +537,76 @@ static void test_notify_reload_way(void) {
     printf("  -> a reload that gives a target another way passed.\n");
 }
 
+/* What waits for something else than a place of its target holds up nobody: neither the zones that have not been notified yet (they can be what it waits for: a table that is full), nor the others of its target */
+static int nt_serve_all(int *next, const zone_db_entry_t *z) {
+    uint8_t req[1024];
+    int n = 0;
+    (void)z;
+    for (int idle = 0; idle < 60; idle++) {
+        for (; *next < atomic_load(&g_peer_n); ++*next, n++, idle = 0) {
+            assert(peer_wait(*next) >= 0);
+            peer_serve(*next, PB_OK, &nt_key, &nt_wrong, req, sizeof(req));
+        }
+        usleep(3000);
+        notify_retransmit_due(time(NULL));
+    }
+    return n;
+}
+static void test_notify_put_off(void) {
+    printf("[TEST] NOTIFY: what waits for something else holds up nobody...\n");
+    static const char *const slow[] = { "192.0.2.97" }, *const udp[] = { "198.51.100.97" }, *const over[] = { "192.0.2.98" };
+    static const peer_via_t x = { .way = PEER_TLS, .tls = "x" };
+    zone_db_entry_t *z = nt_conf_setup(slow, 1, 0);
+    int next = atomic_load(&g_peer_n);
+    g_notify_test_stands_ms = dns_mono_ms();
+    for (int i = 0; i < 44; i++) nt_conf(z, i);
+    assert(notify_tcp_in_flight() == 4 && !notify_room(time(NULL)));      /* (40 wait for the target, which is slow and not late: the zones that come wait too) */
+    nt_cfg.generation = 2;
+    g_conf_later = true;
+    notify_again_by(nt_conf_again);
+    notify_tcp_reload();
+    assert(notify_room(time(NULL)));                       /* 40 zones that cannot be looked at now */
+    assert(nt_serve_all(&next, z) == 4 && notify_room(time(NULL)));
+    g_conf_later = false;
+    g_conf_off = 7;
+    g_notify_test_ahead_ms += 1001;
+    int n = nt_serve_all(&next, z);
+    if (n != 39) printf("  %d of 39 zones\n", n);
+    assert(n == 39);                                       /* one of them is put off again, alone */
+    g_conf_off = -1;
+    nt_conf(z, 7);                                         /* its zone changes: the new one takes its place */
+    assert(nt_serve_all(&next, z) == 1);
+    g_notify_test_ahead_ms += 1001;
+    assert(nt_serve_all(&next, z) == 0 && notify_tcp_in_flight() == 0);
+    g_notify_test_stands_ms = 0;
+    nt_teardown();
+    /* karidns-tls does not run: its targets take nothing of notify-rate, which the others need */
+    nt_dgram_t dg[4];
+    size_t dl[4];
+    z = nt_conf_setup(over, 1, 0);
+    nt_cfg.notify_rate = 1;
+    g_conf_via[0] = x;
+    nt_drain_ipc(dg, dl, 4);
+    const time_t before = time(NULL);
+    while (time(NULL) == before) usleep(1000);             /* (a second in which nothing has been sent yet) */
+    const time_t t0 = time(NULL);
+    const int conns = atomic_load(&g_peer_n);
+    for (int i = 0; i < 8; i++) nt_conf(z, i);
+    assert(nt_flight(0));
+    g_conf_ip = udp;
+    g_conf_via[0] = (peer_via_t){ .way = PEER_PLAIN };
+    nt_conf(z, 20);
+    const int out = nt_drain_ipc(dg, dl, 4);
+    if (time(NULL) == t0) assert(out == 1);                /* (another second has a share of its own) */
+    assert(atomic_load(&g_peer_n) == conns);
+    nt_teardown();
+    g_notify_test_ahead_ms += 120000;
+    notify_retransmit_due(time(NULL));
+    nt_drain_pending();
+    peers_reset();
+    printf("  -> what waits for something else passed.\n");
+}
+
 /* The same without a reload: a database zone, or a secondary by what its primary says, gets other settings.  The zone is in memory, or only its directory entry is (round 1) */
 static zdir_elem_t *g_set_el;
 static bool nt_set_again(const char *view, const char *zone) {
@@ -629,6 +702,7 @@ static void test_notify_tls(void) {
     test_peer_tls();
     test_notify_reload_way();
     test_notify_settings_way();
+    test_notify_put_off();
     strcpy(prof[0].name, "x");
     strcpy(prof[1].name, "y");
 #define NL_CFG(n_) do { nt_cfg.tls_profiles = prof; nt_cfg.tls_profile_count = 2; for (int i_ = 0; i_ < (n_); i_++) nt_an[i_].via = (peer_via_t){ .way = PEER_TLS, .tls = "x" }; } while (0)

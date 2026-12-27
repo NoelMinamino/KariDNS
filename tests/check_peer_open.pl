@@ -31,7 +31,7 @@ my @rules = (
         ['src/config/dns_config_parser.c', 'expand_targets', 1, 'the lists are expanded, and nothing has said tls'],
         ['src/server/xfr/dns_notify.c', '-', 1, 'the NS hosts of a zone (k_ns_host)'],
         ['src/server/xfr/dns_notify.c', 'send_single_notify', 1, 'the comparison'],
-        ['src/server/xfr/dns_notify.c', 'tcp_wait_again', 1, 'the comparison: an NS host whose address is not known just now'],
+        ['src/server/xfr/dns_notify.c', 'notify_again', 1, 'a comparison: the NOTIFY went to an NS host, whose address may not be known now'],
         ['src/server/xfr/dns_peer.c', 'peer_open', 1, 'the comparison']],
     ['TLS_V_NONE', 'src/',
         ['src/config/dns_config_parser.h', '-', 1, 'its definition'],

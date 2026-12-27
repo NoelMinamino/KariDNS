@@ -3245,7 +3245,7 @@ static void test_notify_tcp_share(void) {
     for (int i = 0; i < 4; i++) peer_serve(i, PB_OK_SIGNED, &nt_key, &nt_wrong, req, sizeof(req));
     wait_idle();
     notify_retransmit_due(time(NULL));
-    assert(notify_tcp_in_flight() == 0);                   /* (zone 12: a second later) */
+    assert(notify_tcp_in_flight() == 14);                  /* (zone 12: a second later, and the others do not wait for it) */
     g_notify_test_ahead_ms += 1100;
     notify_retransmit_due(time(NULL));
     g_notify_test_ahead_ms += 1100;

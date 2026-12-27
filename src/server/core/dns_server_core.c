@@ -3788,22 +3788,45 @@ static void xfr_primary_setup(const server_config_t *active, const zone_config_t
   xfr_primary_set_source(&peff, t, p, ctx->domain);
 }
 
+/* The settings that list the primaries of the zone.  NULL: a catalog member whose catalog zone has none, the copy in its entry holds (catalog_master) */
+static const zone_config_t *xfr_primaries_config(server_config_t *active, zone_db_snapshot_t *snap, const zone_db_entry_t *entry, const zone_config_t *zcfg) {
+  if (!entry->is_catalog_member) return zcfg;
+  if (zone_xr(entry)->owning_catalog_domain && snap) {
+    view_snapshot_t *vs = snapshot_find_view(snap, zone_vname(entry));
+    zone_db_entry_t *cat = vs ? find_zone_in_view(vs, zone_xr(entry)->owning_catalog_domain) : NULL;
+    const zone_config_t *cc = cat ? zone_entry_config(active, cat) : NULL;
+    if (cc && zext(cc)->masters_count > 0) return cc;
+  }
+  return NULL;
+}
+
+bool xfr_can_start(server_config_t *active, zone_db_snapshot_t *snap, const zone_db_entry_t *entry, const zone_config_t *zcfg, int *tls) {
+  const zone_config_t *const mcfg = xfr_primaries_config(active, snap, entry, zcfg);
+  const catalog_master_t *const cm = mcfg ? NULL : zone_xr(entry)->catalog_master;
+  const uint32_t per_ns = xfr_cfg_limit(active, XL_TRANSFERS_PER_NS);
+  const int n = mcfg ? zext(mcfg)->masters_count : cm != NULL;
+  bool any = false;
+  for (int i = 0; i < n && i < XFR_PRIMARIES_MAX; i++) {
+    const char *const ip = mcfg ? zext(mcfg)->masters[i].ip : cm->ip;
+    if (!ip) continue;
+    any = true;
+    if ((mcfg ? zext(mcfg)->masters[i].via.way : cm->via.way) == PEER_TLS) {
+      if (*tls != 0) *tls = !peer_tls_waits(true);
+      if (*tls == 0) continue;
+    }
+    const server_stmt_t *const srv = config_server_find_ip(active, zone_vname(entry), ip);
+    if (!xfr_ns_full(ip, srv && (srv->set & SV_TRANSFERS) ? srv->transfers : per_ns)) return true;
+  }
+  return !any;                             /* (without a primary: whoever starts it says so) */
+}
+
 /* The primaries a secondary zone is refreshed from, in order, and the options that govern the refresh (batch 4).  A configured secondary
  * and a database secondary list them in their zone settings; a catalog member takes the primaries of its catalog zone (all of them; the
  * single copy kept in the entry when the member was created is the fallback).  The options (timers, multi-master, request-ixfr, sources)
  * are those of the zone, else of the catalog zone for a member, then the view's and options'. */
 STATIC_TEST void xfr_build_primaries(server_config_t *active, zone_db_snapshot_t *snap, const zone_db_entry_t *entry,
                                      const zone_config_t *zcfg, axfr_bg_ctx_t *ctx) {
-  const zone_config_t *mcfg = zcfg;
-  if (entry->is_catalog_member) {
-    mcfg = NULL;
-    if (zone_xr(entry)->owning_catalog_domain && snap) {
-      view_snapshot_t *vs = snapshot_find_view(snap, zone_vname(entry));
-      zone_db_entry_t *cat = vs ? find_zone_in_view(vs, zone_xr(entry)->owning_catalog_domain) : NULL;
-      const zone_config_t *cc = cat ? zone_entry_config(active, cat) : NULL;
-      if (cc && zext(cc)->masters_count > 0) mcfg = cc;
-    }
-  }
+  const zone_config_t *const mcfg = xfr_primaries_config(active, snap, entry, zcfg);
   xfr_opts_effective(active, mcfg, zone_vname(entry), &ctx->eff);
   ctx->has_eff = true;
   ctx->per_ns_limit = xfr_cfg_limit(active, XL_TRANSFERS_PER_NS);

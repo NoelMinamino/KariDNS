@@ -154,6 +154,13 @@ static void away(int why) {
   syslog(LOG_WARNING, "[TLS] (xfr.tls) karidns-tls has not run for %lld s: %u times a zone transfer or a NOTIFY for a peer with `tls` was put off; they go on when it runs again", (long long)((now - s) / 1000), times);
 }
 
+bool peer_tls_waits(bool transfer) {
+  int why;
+  if (g_tls_cli.off || !g_tls_cli.wanted || tls_peer_room(!transfer, true, &why)) return false;
+  away(why);
+  return transfer || why == TLS_E_LINK;      /* (the places of the NOTIFYs are counted by their lists) */
+}
+
 static peer_why_t tls_failed(const char *name, int why, uint64_t note, peer_fail_t *no) {
   away(why);
   no->tls = why;
