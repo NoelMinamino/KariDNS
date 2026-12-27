@@ -8637,6 +8637,17 @@ void dbreg_counts2(size_t *total, size_t *rejected, size_t *shadowed_config, siz
     if (shadowed_catalog) *shadowed_catalog = c.sk;
 }
 
+/* What hides a zone of the store in this view (DBREG_SH_*).  Its record has no flag for it: what the lookups find before the store is asked, or that they do not ask it (0.7 S3).  The lock is held */
+static uint8_t view_hides_stored_locked(const view_snapshot_t *vs, const char *name) {
+    if (vs->db_none) return DBREG_SH_VIEW;
+    const zdir_elem_t *el = vs->dir ? zdir_lookup(vs->dir, name) : NULL;
+    const zone_db_entry_t *e = el ? zdir_entry(el) : NULL;
+    if (e && e->is_catalog_member && view_owns_elem(el)) return DBREG_SH_CATALOG;
+    if (el && (el->kind & (ZDIR_K_STATIC | ZDIR_K_SHARED))) return DBREG_SH_CONFIG;
+    const size_t klen = zone_key_len(name);
+    return zdir_ivdb_src(vs, calc_fnv1a_strn(name, klen), name, klen) ? DBREG_SH_CONFIG : DBREG_SH_NONE;
+}
+
 int dbreg_find_info(const char *view, const char *name, dbreg_info_t *out, int max) {
     int n = 0;
     pthread_mutex_lock(&g_zone_db_rebuild_lock);
@@ -8683,8 +8694,8 @@ int dbreg_find_info(const char *view, const char *name, dbreg_info_t *out, int m
             o->serial = r.serial;
             o->last_result = (r.flags & STORE_F_REJECTED_NEW) ? DBREG_REJECTED : DBREG_APPLIED;
             o->store_state = r.state == 2 /* STORE_STATE_STORED */ ? 1 : 2;
-            o->shadowed = dsnap->views[v].db_none;
-            o->shadow_by = o->shadowed ? DBREG_SH_VIEW : DBREG_SH_NONE;
+            o->shadow_by = view_hides_stored_locked(&dsnap->views[v], name);
+            o->shadowed = o->shadow_by != DBREG_SH_NONE;
             (void)dbreg_err_get_st(vn, name, r.zid, dbreg_err_stamp(&r), o->error, sizeof(o->error));
         }
         n++;

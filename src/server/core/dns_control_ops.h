@@ -33,7 +33,7 @@ typedef struct ctrl_client {
   size_t buf_len;
   uint64_t req_id;       /* PARKED: the reload request this client waits for */
   time_t park_deadline;  /* PARKED: answer "timeout" at this time (db-reload-timeout) */
-  bool park_member;      /* PARKED: the name is a member of a catalog zone, which has been asked to transfer (ctrl_member_reloaded()) */
+  uint8_t park_member;   /* PARKED: PARK_*: what the name is here when the database has no such zone (ctrl_member_answer()) */
   struct ctrl_client *next;
 } ctrl_client_t;
 
@@ -65,9 +65,10 @@ void ctrl_command(const ctrl_cmd_t *x);
 uint16_t ctrl_remote_exec(void *arg, const ctrl_wire_req_t *q, ctrl_wire_answer_t *a);
 /* the loader's answer to a `reload <zone>` that a peer waits for (false: it is none of those), and those whose db-reload-timeout is over */
 bool ctrl_remote_result(const db_reload_result_t *r);
-/* the loader has looked for a member of a catalog zone: its answer that the database has no such zone is none for the member, whose transfer was asked for */
-#define CTRL_MEMBER_RELOADED "OK reloaded (slave)\n"
-bool ctrl_member_reloaded(const db_reload_result_t *r, bool member);
+/* A `reload <zone>` that waits for the loader: the name is of no other zone here (PARK_ZONE), of a member of a catalog zone, which has been asked to transfer (PARK_MEMBER), or of
+ * members in several views, and none was named (PARK_MEMBERS).  When the database has no such zone, the answer is that for the member; NULL: the loader's answer stands */
+enum { PARK_ZONE = 0, PARK_MEMBER, PARK_MEMBERS };
+const char *ctrl_member_answer(const db_reload_result_t *r, uint8_t member);
 void ctrl_remote_timeouts(time_t now);
 
 /* ---- of dns_control.c, for the operations (the control thread only) ---- */
