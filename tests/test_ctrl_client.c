@@ -682,7 +682,8 @@ static void call_losses(void) {
     CHECK(strcmp(z("execs"), "2") == 0);         /* both ran */
 }
 
-/* A turn of the client takes 64 datagrams at most.  What it does not look at stays in the socket (the 65th was read and thrown away: a loss that nobody could explain) */
+/* A turn of the client takes 64 datagrams at most.  What it does not look at stays in the socket (the 65th was read and thrown away: a loss that nobody could explain).
+ * A datagram need not be there when send() returns: FreeBSD hands it over in another thread when the host is busy.  A turn that has found fewer than 64 says nothing, and there is another one */
 static void none_is_thrown_away(void) {
     static client_t cl;
     struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
@@ -690,14 +691,22 @@ static void none_is_thrown_away(void) {
     CHECK(cl_open(&cl, g_dir, 10) == CL_OK && cl_key_load(&cl, false) == CL_OK && cl_profile_disk(&cl, "ns1") == CL_OK && cl_connect(&cl) == CL_OK && cl_session(&cl) == CL_OK);
     const int in = socket(AF_INET, SOCK_DGRAM, 0), out = socket(AF_INET, SOCK_DGRAM, 0), was = cl.sock;
     CHECK(in >= 0 && out >= 0 && bind(in, (struct sockaddr *)&a, sizeof(a)) == 0 && getsockname(in, (struct sockaddr *)&a, &l) == 0 && connect(out, (struct sockaddr *)&a, sizeof(a)) == 0);
-    for (int i = 0; i < 70; i++) CHECK(send(out, "x", 1, 0) == 1);
     CHECK(getsockname(out, (struct sockaddr *)&a, &l) == 0 && connect(in, (struct sockaddr *)&a, sizeof(a)) == 0);      /* (what the client sends goes there) */
     cl.sock = in;
-    CHECK(cl_pump(&cl, cl_now().mono));
-    int left = 0;
-    char b[10];
-    while (recv(in, b, sizeof(b), MSG_DONTWAIT) > 0) left++;
-    CHECK(left == 6);
+    int first = 0;                               /* the number of the first one that was left */
+    for (int round = 0; first != 64; round++) {
+        CHECK(round < 100);
+        for (uint8_t i = 0; i < 70; i++) CHECK(send(out, &(uint8_t){ (uint8_t)(i + 100) }, 1, 0) == 1);
+        usleep((unsigned)round * 1000);
+        CHECK(cl_pump(&cl, cl_now().mono));
+        first = 70;
+        for (uint8_t b[10] = { 0 }; b[0] != 169;) {      /* until the last one */
+            struct pollfd p = { .fd = in, .events = POLLIN };
+            CHECK(poll(&p, 1, 5000) == 1 && recv(in, b, sizeof(b), 0) == 1 && b[0] >= 100);
+            if (b[0] - 100 < first) first = b[0] - 100;
+        }
+        CHECK(first <= 64);
+    }
     cl.sock = was;
     close(in);
     close(out);
