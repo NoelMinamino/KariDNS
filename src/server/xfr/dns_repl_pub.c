@@ -339,7 +339,8 @@ static bool put(const uint8_t *p, size_t n) {
 /* ---- a version of a zone ---- */
 
 typedef struct {
-  zone_version_t *ver;
+  zone_db_entry_t *entry;                  /* held: a reload that removes the zone frees the entry, and with it the version that it serves */
+  zone_version_t *ver;                     /* pinned: a newer one replaces it */
   uint32_t serial;
   uint64_t order, set;
   krs_image_opts_t o;
@@ -414,7 +415,7 @@ static pin_rc_t pin_take(const pub_zone_t *z, pin_t *p) {
   server_config_t *const cfg = acquire_config_snapshot();
   zone_db_snapshot_t *const snap = acquire_zone_snapshot();
   pin_rc_t rc = cfg && snap && cfg->generation == T.gen && snap->built_gen == T.gen ? PIN_NONE : PIN_LATER;
-  const zone_db_entry_t *const e = rc == PIN_NONE ? snapshot_get_zone_in_view(snap, T.view[z->view], z->name) : NULL;
+  zone_db_entry_t *const e = rc == PIN_NONE ? snapshot_get_zone_in_view(snap, T.view[z->view], z->name) : NULL;
   if (e && e->kind == ZONE_KIND_PRIMARY) {
     p->order = atomic_load_explicit(&e->publish_order, memory_order_seq_cst);      /* (before the version: a publication between the two is seen again by its notice) */
     zone_version_t *const v = atomic_load_explicit(&e->rcu.active, memory_order_acquire);
@@ -423,7 +424,9 @@ static pin_rc_t pin_take(const pub_zone_t *z, pin_t *p) {
     if (soa != ZONE_IMAGE_NONE && zone_image_rr_rdlen(img, soa) >= 20) rc = settings_take(p, cfg, e, img);
     if (rc == PIN_OK) {
       p->serial = ctl_get32(zone_image_rr_rdata(img, soa) + zone_image_rr_rdlen(img, soa) - 20);      /* (the last five fields have 4 octets each) */
+      xfr_entry_hold(e);
       atomic_fetch_add_explicit(&v->xfr_refs, 1, memory_order_acq_rel);
+      p->entry = e;
       p->ver = v;
       p->o.apex = z->name;
     }
@@ -433,8 +436,10 @@ static pin_rc_t pin_take(const pub_zone_t *z, pin_t *p) {
 }
 
 static void pin_drop(pin_t *p) {
-  if (p->ver) atomic_fetch_sub_explicit(&p->ver->xfr_refs, 1, memory_order_acq_rel);
-  p->ver = NULL;
+  if (!p->entry) return;
+  atomic_fetch_sub_explicit(&p->ver->xfr_refs, 1, memory_order_acq_rel);
+  xfr_entry_release(p->entry);
+  p->entry = NULL;
 }
 
 /* The records of the zone through a writer.  KRS_E_INTERNAL is not the fault of the zone: g_trouble says it, and it is tried again */

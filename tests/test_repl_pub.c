@@ -570,6 +570,40 @@ static void reloads(void) {
     CHECK(count(0) == 4 && right(0, "__default__", "a.test."));
 }
 
+/* The zone goes, by a reload, while it is being written: what was begun comes to its end (ASan: the entry and its version stay until then) */
+static void removed(void) {
+    uint8_t id[KRS_ID_LEN];
+    ask(0, "big.test.");
+    while (D.f.type != CTL_KCR_DATA) CHECK(frame(20000) == 1);
+    uint8_t *const first = malloc(D.f.len);
+    const size_t n = D.f.len;
+    memcpy(first, D.f.data, n);
+    for (int i = 0; i < 3; i++) {
+        conf(RC "zone \"b.test\" { type master; file \"%s/b\"; };" TWO, g_dir);
+        gc_snapshot_wait_idle();
+        (void)zone_retire_process(true);
+    }
+    krs_reader_t *const r = krs_reader_new(false);
+    krs_item_t it;
+    krs_rc_t rc;
+    krs_reader_feed(r, first, n);
+    while ((rc = krs_reader_next(r, &it)) == KRS_OK) { }
+    do {
+        CHECK(rc == KRS_MORE && frame(20000) == 1);
+        if (D.f.type != CTL_KCR_DATA) continue;
+        krs_reader_feed(r, D.f.data, D.f.len);
+        while ((rc = krs_reader_next(r, &it)) == KRS_OK) { }
+    } while (D.f.type != CTL_KCR_END);
+    CHECK(D.f.state == CTL_KCR_OK && krs_reader_finish(r, id) == KRS_OK && memcmp(id, D.f.id, sizeof(id)) == 0);
+    krs_reader_free(r);
+    free(first);
+    while (known(0, "big.test.")) CHECK(frame(20000) == 1);
+    conf(RC ZONES TWO, DIRS);
+    while (count(0) != 4) CHECK(frame(20000) == 1);
+    whole(0, D.whole[0] + 1);
+    CHECK(count(0) == 4 && right(0, "__default__", "big.test."));
+}
+
 static void tags(void) {                         /* the tag definitions of the configuration are content of a zone that uses them */
     uint8_t id[KRS_ID_LEN];
     char p[300];
@@ -628,6 +662,7 @@ int main(void) {
     RUN(hostile);
     RUN(restarts);
     RUN(reloads);
+    RUN(removed);
     RUN(tags);
     RUN(memory);
     drop();
