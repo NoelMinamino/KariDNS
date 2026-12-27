@@ -28,8 +28,9 @@ enum { REPL_OBJ_ROOT = 0x0001, REPL_OBJ_BUCKET = 0x0002, REPL_OBJ_BATCH = 0x0003
 #define REPL_WAITS 6                             /* REPL_HEAD of a peer that wait */
 #define REPL_WAIT_MAX 60000                      /* milliseconds */
 #define REPL_FETCHES 2                           /* objects that a peer fetches at the same time, over all its sessions */
+#define REPL_UNREAD (1 * CTL_SEC)                /* a root or a bucket that was not read to its end holds its place so long */
 #ifndef REPL_SPOOL_MAX                           /* (a unit test has a smaller one) */
-#define REPL_SPOOL_MAX (1ull << 30)              /* octets of all batches; a peer can have ordered half of them */
+#define REPL_SPOOL_MAX (1ull << 30)              /* octets of all batches; a peer can have ordered half of them, and fetch half of them at a time */
 #endif
 #define REPL_SPOOL_FREE (64ull << 20)            /* so much of the file system stays free, or a tenth of it */
 #ifndef REPL_LATE

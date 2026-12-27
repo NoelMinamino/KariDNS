@@ -212,7 +212,18 @@ static void fetch(ctrl_bulk_reg_t *G) {
     is = (ctl_bulk_desc_t){ .chunk_size = d.chunk_size, .total_len = d.total_len };
     MUST(ctl_bulk_describe(C, &io, &is) == CTL_OK && memcmp(is.object_hash, d.object_hash, 48) == 0 && memcmp(is.chunk_root, d.chunk_root, 48) == 0);
     MUST(io.read(io.arg, 0, b, OBJ_HDR) == CTL_OK && memcmp(b, "KRO1", 4) == 0 && ctl_get16(b + 4) == type + 1 && b[6] <= 1 && b[7] == 0);
-    G->type[type]->end(G->type[type]->arg, o, CTL_BULK_COMPLETE, 0);
+    /* a batch: nothing in it has left the feed that it was given for */
+    const fetch_t *const g = o;
+    for (unsigned i = 0; g->batch && i < R->nfeeds; i++) {
+        krm_entry_t e;
+        size_t zn;
+        if (R->feed[i].number != g->born || R->feed[i].making) continue;
+        for (size_t at = 0; at < g->batch->zones_len; at += zn + CTL_HASH_LEN) {
+            zn = name_end(g->batch->zones + at);
+            MUST(feed_find(&R->feed[i], g->batch->zones + at, zn, &e) != 0);
+        }
+    }
+    G->type[type]->end(G->type[type]->arg, o, x & 0x40 ? CTL_BULK_ABORTED : CTL_BULK_COMPLETE, 0);
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {

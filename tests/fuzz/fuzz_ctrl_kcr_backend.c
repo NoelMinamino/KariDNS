@@ -25,6 +25,7 @@ static int f_next(const uint8_t *b, size_t len, ctl_kcr_side_t from, bool first,
 static int64_t g_ms;
 static int64_t f_mono(void) { return ++g_ms; }      /* (the same input does the same thing) */
 static int f_close(int fd) { MUST(fd == 3 || fd == 4); return 0; }
+static int f_usleep(useconds_t us) { g_ms += us / 1000; return 0; }
 #define REPL_STALL_MS 30000
 #define REPL_NEWS_MS 1
 #define REPL_LATE_MS 60000
@@ -35,6 +36,7 @@ static int f_close(int fd) { MUST(fd == 3 || fd == 4); return 0; }
 #define write f_write
 #define poll f_poll
 #define close f_close
+#define usleep f_usleep
 #define ctl_kcr_next f_next
 #define dns_mono_ms f_mono
 #include "../../src/server/xfr/dns_repl_pub.c"
@@ -42,6 +44,7 @@ static int f_close(int fd) { MUST(fd == 3 || fd == 4); return 0; }
 #undef write
 #undef poll
 #undef close
+#undef usleep
 #undef ctl_kcr_next
 #undef dns_mono_ms
 

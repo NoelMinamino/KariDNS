@@ -309,6 +309,8 @@ bool db_store_name_ok(const char *zone);
 bool db_store_view_ident(const char *view, uint64_t *id);
 /* NULL: the store has the whole list of the zones of this view, made from the source that the configuration in force names; else why not */
 const char *db_store_list_state(const char *view);
+/* Changes of the database begin to be recorded for the view (true), or all of them are (false).  Kept across a restart */
+void db_store_list_half(const char *view, bool half);
 typedef struct {
   char name[STORE_NAME_MAX + 2];                    /* with its trailing dot */
   int there;                                        /* 1: it has data; 0: its name is known, and its data has not come, or was refused; -1: not a primary zone */
@@ -316,7 +318,7 @@ typedef struct {
   uint64_t loc;                                     /* where the data is: in this order it is read fastest */
   uint32_t settings;                                /* for db_store_settings_by_id() */
 } db_store_feed_t;
-/* The next primary zone of the view from *cursor (0: the first).  1; 0: there is none any more; -EBADMSG: a record that cannot be read, and the cursor is past it */
+/* The next primary zone of the view from *cursor (0: the first); also those that the store cannot name.  1; 0: there is none any more; -EBADMSG: a record that cannot be read, and the cursor is past it */
 int db_store_feed_next(const char *view, uint32_t *cursor, db_store_feed_t *out);
 /* one zone; false: there is no record that can be read */
 bool db_store_feed_one(const char *view, const char *zone, db_store_feed_t *out);

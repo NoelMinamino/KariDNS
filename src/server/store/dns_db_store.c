@@ -294,6 +294,7 @@ static struct {
   pthread_mutex_t ident_mu;             /* whose the records of a view are, db_recon_sources_refresh(): move_gen: the configuration that gave the view another source than the loader was told before; batch_gen: the one the loader's batch is made with; mixed: no complete pass over the new source yet */
   uint64_t move_gen[STORE_MAX_VIEWS], batch_gen;
   bool mixed[STORE_MAX_VIEWS];
+  _Atomic uint32_t list_half;           /* 0.8 B3, db_store_list_half(): the views whose list of zones is between two moments; bit = the view's id in the store */
   _Atomic bool wa_on;
   _Atomic uint64_t wa_ok, wa_cold, wa_over, wa_claim, wa_fail, wa_decline, wa_full, wa_adopted, wa_lost;
   _Atomic uint64_t wa_ns;               /* the time the worker attaches took */
@@ -3644,6 +3645,7 @@ static void un_drop_locked(size_t i) {
 
 static bool ren_delete(const char *view, const char *old, int64_t sid);
 static int reg_delete(const char *view, const char *name, int64_t sid);
+static void list_mark(store_t *st, int vid, const char *view);
 
 /* The zone of the source id (or the name) leaves the heap directory: the registry deletes it (its element) and then it is forgotten.  1: it was there and is gone (its name in old);
  * 0: there is none; -1: the registry's delete failed (no memory for its queue): the zone stays served and remembered, so that the next pass or change deletes it (review: it was
@@ -3865,6 +3867,7 @@ static int un_apply(const char *view, const db_recon_entry_t *e) {
   }
   rc_unlock();
   free(nn);                                                 /* (old: the name whose element went above) */
+  if (is_new && st && store_view_id(st, view) >= 0) list_mark(st, store_view_id(st, view), view);
   if (is_new)
     syslog(LOG_NOTICE, "[Store] zone '%s' (view '%s') cannot be kept in the zone store (the root zone): it is a zone of the heap directory, like a secondary zone, read from "
                        "the database at every start (the cursor of the view is not kept while the view has such a zone)", e->name, view);
@@ -4034,6 +4037,28 @@ bool db_recon_cursor_get(const char *view, uint64_t *cursor, uint8_t *ident, siz
   memcpy(ident, have + DBS_CFGID, hl - DBS_CFGID);
   *ident_len = hl - DBS_CFGID;
   return true;
+}
+
+/* 0.8 B3.  The changes that the loader reads are recorded one after the other: a crash or a loader that ends between them leaves a list of zones that the database never had, and a server that takes the
+ * feed would delete what is missing in it.  So that is on the disk before the first of them, in the journal like every record, and goes when the last one is recorded, or with a complete pass.  (A pass
+ * that is cut off has only added zones.)  It is kept as the cursor of a source of its own.  A view with a zone that has no record (RC.un) has it on the disk all the time: after a restart the list lacks
+ * that zone until the loader has named it again. */
+_Static_assert(STORE_MAX_SOURCES >= 2 * STORE_MAX_VIEWS, "each view has a source for its mark");
+static void list_mark(store_t *st, int vid, const char *view) {
+  const uint64_t want = (atomic_load_explicit(&G.list_half, memory_order_relaxed) >> vid & 1) || un_count_view(view) > 0;
+  bool valid = false;
+  uint64_t have = 0;
+  if (store_get_cursor(st, (uint16_t)(STORE_MAX_VIEWS + vid), &valid, &have, NULL, NULL) == 0 && (valid ? have : 0) == want) return;
+  const int r = store_set_cursor(st, (uint16_t)(STORE_MAX_VIEWS + vid), want, NULL, 0);
+  if (r < 0) note_error(ERRC_DELETE, "the state of the list of view", view, r);
+}
+void db_store_list_half(const char *view, bool half) {
+  store_t *const st = atomic_load_explicit(&G.st, memory_order_acquire);
+  const int vid = st && view ? store_view_id(st, view) : -1;
+  if (vid < 0 || vid >= STORE_MAX_VIEWS) return;
+  if (half) atomic_fetch_or(&G.list_half, 1u << vid);
+  else atomic_fetch_and(&G.list_half, ~(1u << vid));
+  list_mark(st, vid, view);
 }
 
 void db_recon_cursor_put(const char *view, uint64_t cursor, const uint8_t *ident, size_t ident_len) {
@@ -4978,6 +5003,7 @@ void db_recon_end(bool complete, uint64_t n_skipped, bool cursor_valid, uint64_t
     }
   }
   if (!out->failed) view_identity_write(st, vid, view, true);
+  if (!out->failed && !source_before(vid)) db_store_list_half(view, false);
   if (cursor_valid && !out->failed) db_recon_cursor_put(view, cursor, ident, ident_len);
 done:;
   const bool passed = complete && !out->failed && atomic_load_explicit(&G.dir_pending, memory_order_acquire) == 0;
@@ -5802,6 +5828,11 @@ bool db_store_start(const server_config_t *cfg) {
       memcpy(&id8, want, DBS_CFGID);
       atomic_store_explicit(&G.cfgid[vid], id8, memory_order_relaxed);
     }
+    {                                                                   /* (what the last run of the server left: db_store_list_half()) */
+      bool half = false;
+      uint64_t is = 0;
+      if (store_get_cursor(st, (uint16_t)(STORE_MAX_VIEWS + vid), &half, &is, NULL, NULL) == 0 && half && is) atomic_fetch_or(&G.list_half, 1u << vid);
+    }
 
     /* the identity kept with the cursor: the first DBS_CFGID bytes are the hash of the view's configuration (an older store has the whole hash: its first bytes are the same), the rest
      * is the loader's identity of its database (db_recon_cursor_put()) */
@@ -5990,6 +6021,7 @@ const char *db_store_list_state(const char *view) {
   const bool other = atomic_load_explicit(&G.cfgid[vid], memory_order_relaxed) != id || G.mixed[vid] || source_before_locked(vid);
   pthread_mutex_unlock(&G.ident_mu);
   if (other) return "the view has got another source, and not all of its zones are listed yet";
+  if (atomic_load_explicit(&G.list_half, memory_order_acquire) >> vid & 1) return "not all changes of the database are recorded yet";
   return db_store_view_pending(vid) ? "the list of the database's zones is not complete yet" : NULL;
 }
 
@@ -6002,24 +6034,59 @@ static void feed_of(const store_zone_t *z, db_store_feed_t *out) {
   out->settings = z->settings;
 }
 
+/* the zones without a record come behind the others: the next one from the pseudo zone id *cursor on.  Its data is in memory or nowhere, so what is said here is said of one that is not in memory */
+static void un_feed(const un_zone_t *u, db_store_feed_t *out) {
+  size_t n = 0;
+  for (; u->name[n] && n < sizeof(out->name) - 1; n++) out->name[n] = (char)(u->name[n] >= 'A' && u->name[n] <= 'Z' ? u->name[n] | 0x20 : u->name[n]);
+  out->name[n] = '\0';
+  out->there = u->np ? -1 : 0;
+  out->key = u->held ? DBREG_FEED_NEVER : 0;
+  out->loc = 0;
+  out->settings = 0;
+}
+static int un_feed_next(const char *view, uint32_t *cursor, db_store_feed_t *out) {
+  const un_zone_t *next = NULL;
+  rc_lock();
+  for (size_t i = 0; i < RC.un_n; i++) {
+    const un_zone_t *const u = &RC.un[i];
+    if (!u->np && strcasecmp(u->view, view) == 0 && UN_ZID_BASE + u->id >= *cursor && (!next || u->id < next->id)) next = u;
+  }
+  if (next) {
+    un_feed(next, out);
+    *cursor = UN_ZID_BASE + next->id + 1;
+  }
+  rc_unlock();
+  return next != NULL;
+}
+
 int db_store_feed_next(const char *view, uint32_t *cursor, db_store_feed_t *out) {
   store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
   const int vid = st ? store_view_id(st, view) : -1;
   store_zone_t z;
   int r = vid < 0 ? 0 : 1;
   out->there = -1;
+  if (r && *cursor >= UN_ZID_BASE) return un_feed_next(view, cursor, out);
   while (r > 0 && out->there < 0) {
     store_read_lock();
     for (int n = 0; n < 256 && out->there < 0 && (r = store_iter(st, cursor, &z)) > 0; n++)      /* (not longer in one read section) */
       if (z.view == (uint16_t)vid) feed_of(&z, out);
     store_read_unlock();
   }
-  return r;
+  if (r || vid < 0) return r;
+  *cursor = UN_ZID_BASE;
+  return un_feed_next(view, cursor, out);
 }
 
 bool db_store_feed_one(const char *view, const char *zone, db_store_feed_t *out) {
   store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
   store_zone_t z;
+  if (st && !db_store_name_ok(zone)) {
+    rc_lock();
+    const int i = un_find_locked(view, 0, zone);
+    if (i >= 0) un_feed(&RC.un[i], out);
+    rc_unlock();
+    return i >= 0;
+  }
   if (!st || !ho_look(st, view, zone, &z)) return false;
   feed_of(&z, out);
   return true;
