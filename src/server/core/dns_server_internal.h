@@ -2287,8 +2287,7 @@ typedef struct {
   int64_t deadline_ms;
   int16_t rf, rw;
   int16_t tcp_w;                /* TCP: the worker that sends what the client does not take at once (tcp_rest_give()) */
-  time_t update_at;             /* DNS over TLS: a dynamic update that came then (0: something else).  snap is NULL: it changes the zone as it is when it is run */
-  struct update_place *update;  /* plain TCP: a dynamic update and its place in the queue; nothing else of the task is set (MSG_UPDATE) */
+  struct update_place *update;  /* a dynamic update and its place in the queue; nothing else of the task is set (MSG_UPDATE) */
 } async_io_task_t;
 /* 0.7 (#402): why a program / forward query is not run (dns_server_core.c async_io_admit()) */
 enum { ASYNC_ADMIT_OK = 0, ASYNC_ADMIT_LATE, ASYNC_ADMIT_BEHIND, ASYNC_ADMIT_FULL, ASYNC_ADMIT_CAP };

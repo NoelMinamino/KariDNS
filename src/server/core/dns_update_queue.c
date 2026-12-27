@@ -10,6 +10,7 @@
 #include "dns_long_work.h"
 #include "dns_dnstap.h"
 #include "dns_dynamic_update.h"
+#include "dns_edns_resp.h"
 #include "dns_epoch_rcu.h"
 #include "dns_log.h"
 #include "dns_query_engine.h"
@@ -56,9 +57,21 @@ update_place_t *update_place(const char *qname, const char *client_ip, int clien
     logev_post(LOGC_UPDATE, LOG_LVL_WARNING, client_ip, client_port, "updating zone '%s/IN': update failed: too many DNS UPDATEs queued (dropped)", zn);
     return NULL;
   }
-  memset(p, 0, offsetof(update_place_t, udp_msg));
+  memset(p, 0, offsetof(update_place_t, own_msg));
   p->zone = dns_name_hash_ci(qname);
   return p;
+}
+
+static void put_back(update_place_t *p) {      /* with the lock */
+  p->next = g_uq.free;
+  g_uq.free = p;
+  g_uq.used--;
+}
+
+void update_place_back(update_place_t *p) {
+  pthread_mutex_lock(&g_uq.lock);
+  put_back(p);
+  pthread_mutex_unlock(&g_uq.lock);
 }
 
 void update_queue(update_place_t *p) {
@@ -110,9 +123,11 @@ static int update_run(update_place_t *p, uint8_t *full, compress_ctx_t *cc, bool
     if (ms > 0) nanosleep(&ts, NULL);
   }
 #endif
+  if (p->tls) edns_resp_transport(true, p->pad);
   zone_db_entry_t *zone;
   const int len = process_dns_update_again(p->msg, p->len, res, p->udp ? UDP_DEFAULT_MAX_RES_LEN : UDP_IPC_PAYLOAD_MAX, p->udp ? UDP_IPC_PAYLOAD_MAX : 0, qname, qtype, peer->client_ip, cc, !p->udp,
                                            p->udp ? &rrl_cfg : NULL, acquire_zone_snapshot(), &zone);
+  if (p->tls) edns_resp_transport(false, false);
   if (late) {
     update_who(UPDATE_HERE);
     *expired = update_passed();              /* (not when it would have been refused in any case: that is an answer like any other) */
@@ -161,15 +176,13 @@ static void *update_thread(void *arg) {
     rcu_slot_reader_exit(slot);
     if (len > 0 && !p->udp) {
       const msg_peer_t *const peer = p->peer;
-      write_dnstap_event(NULL, 2 /*AUTH_RESPONSE*/, full + sizeof(udp_ipc_t), (size_t)len, &peer->client_addr, peer->client_len, peer->has_server_addr ? &peer->server_addr : NULL, peer->has_server_addr, IPPROTO_TCP);
+      write_dnstap_event(NULL, 2 /*AUTH_RESPONSE*/, full + sizeof(udp_ipc_t), (size_t)len, &peer->client_addr, peer->client_len, peer->has_server_addr ? &peer->server_addr : NULL, peer->has_server_addr, p->tls ? DNSTAP_PROTO_DOT : IPPROTO_TCP);
     }
     p->answer(p, full, len, keep);
 
     pthread_mutex_lock(&g_uq.lock);
     g_uq.busy[me] = false;                 /* (this thread looks for the next one itself: nobody has to be woken for the zone that is free now) */
-    p->next = g_uq.free;
-    g_uq.free = p;
-    g_uq.used--;
+    put_back(p);
     g_uq.nrun--;
     if (expired) g_uq.expired++;
     else g_uq.done++;

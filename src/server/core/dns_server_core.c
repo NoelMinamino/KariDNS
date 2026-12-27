@@ -3650,14 +3650,11 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
       query_set_client_addr(&task.client_addr);
       query_set_local_addr(task.has_server_addr ? &task.server_addr : NULL);   /* allow-query-on */
       if (task.is_tls) edns_resp_transport(true, task.pad);
-      if (task.update_at) {
-        task.snap = acquire_retained_zone_snapshot();
-        tsig_received_at(task.update_at);
-      }
+
       int res_len = process_dns_query(task.req_buf, task.req_len, tcp_res, 65535,
                                       task.qname, task.qtype, task.client_ip,
                                       &thread_compress_ctx, true, NULL, task.snap);
-      if (task.update_at) tsig_received_at(0);
+
       if (task.is_tls) edns_resp_transport(false, false);
       free(task.req_buf);
       // submit_response_log() は設定を読むので読み取り区間の中で呼ぶ。
@@ -3694,7 +3691,7 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
       t_async_late = false;
       if (t_async_capped) async_drop_note(ASYNC_ADMIT_CAP, task.rw);   /* 0.8 A2: past program-max-waiting (the plugin has been named in the log) */
       t_async_capped = false;
-      if (!task.update_at) async_svc_note((uint32_t)(monotonic_ms() - t_take));      /* (an update of a large zone takes seconds and says nothing about the queries that wait: one runs at a time, on one thread of ASYNC_IO_POOL_SIZE) */
+      async_svc_note((uint32_t)(monotonic_ms() - t_take));
     }
   }
   async_tcp_res_free(tcp_res);
@@ -4267,17 +4264,17 @@ STATIC_TEST void udp_update_answer(update_place_t *p, uint8_t *full, int len, bo
 /* 0.8: an UPDATE over UDP that may be done: a place in the queue, with a copy of the datagram.  When all places are taken it is dropped (counted and logged there) */
 static __attribute__((noinline)) void udp_update(const udp_pass_t *w, const udp_ipc_t *ipc, const uint8_t *req, size_t len, const char *qname, const char *client_ip, int client_port, bool has_edns,
                                                  bool dnssec_ok) {
-  update_place_t *const u = len <= sizeof(u->udp_msg) ? update_place(qname, client_ip, client_port) : NULL;      /* (never larger: UPDATE_UDP_MAX is what a router reads) */
+  update_place_t *const u = len <= sizeof(u->own_msg) ? update_place(qname, client_ip, client_port) : NULL;      /* (never larger: UPDATE_OWN_MAX is what a router reads) */
   if (!u) return;
-  memcpy(u->udp_msg, req, len);
-  u->msg = u->udp_msg;
+  memcpy(u->own_msg, req, len);
+  u->msg = u->own_msg;
   u->len = len;
   u->udp = true;
   u->udp_ipc = *ipc;
   u->udp_fd = w->active_fd;
   u->udp_f = reply_router_of(w->worker_idx, w->active_fd);
   u->udp_w = w->worker_idx;
-  msg_peer_t *const peer = &u->udp_peer;
+  msg_peer_t *const peer = &u->own_peer;
   strlcpy(peer->client_ip, client_ip, sizeof(peer->client_ip));
   peer->client_len = udp_ipc_addr_len(ipc);
   memcpy(&peer->client_addr, &ipc->client_addr, peer->client_len);

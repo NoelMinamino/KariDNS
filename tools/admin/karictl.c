@@ -936,7 +936,7 @@ static void prom_tls(const ipc_ctr_t *c, int n) {
         { "link_broken", "karidns_tls_link_broken_total", "counter", "Links to karidns-tls that were given up because it broke a rule or stood still." },
         { "channel_full", "karidns_tls_channel_full_total", "counter", "DNS-over-TLS connections closed because karidns-tls did not take them in time." },
         { "transfers", "karidns_tls_transfers", "gauge", "Zone transfers to secondaries that run over TLS now (32 at most)." },
-        { "updates_refused", "karidns_tls_updates_refused_total", "counter", "Dynamic updates over TLS answered with SERVFAIL because too many waited." },
+        { "updates_refused", "karidns_tls_updates_refused_total", "counter", "Dynamic updates over TLS answered with SERVFAIL because 4 others of their connection waited." },
     };
     for (size_t f = 0; f < sizeof(fam) / sizeof(fam[0]); f++) {
         prom_family(fam[f].name, fam[f].type, fam[f].help);

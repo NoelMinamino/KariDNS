@@ -6390,9 +6390,8 @@ static void test_async_io_pool_and_tasks(void) {
     assert(g_async_io_pool.count == cnt0);
     pthread_mutex_unlock(&g_async_io_pool.lock);
 
-    /* 0.8 A3: the time of a query counts for the estimate of how long the others wait; that of an update (DNS over TLS) does not: it can take seconds, and queries that would be in time were
-     * dropped after it */
-    for (int upd = 0; upd < 2; upd++) {
+    /* the time of a query counts for the estimate of how long the others wait */
+    {
         int sp[2];
         assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
         atomic_store(&g_async_svc_ms, 1600);
@@ -6401,16 +6400,14 @@ static void test_async_io_pool_and_tasks(void) {
         one.req_buf = malloc(qlen);
         assert(one.req_buf);
         memcpy(one.req_buf, qbuf, qlen);
-        one.snap = upd ? NULL : &snap;
-        one.update_at = upd ? time(NULL) : 0;
+        one.snap = &snap;
         assert(enqueue_async_io_task(&one) == ASYNC_ADMIT_OK);
         char x[600];
         struct pollfd pf = { .fd = sp[1], .events = POLLIN };
         do assert(poll(&pf, 1, 10000) > 0); while (recv(sp[1], x, sizeof(x), 0) > 0);      /* (it is closed when the task is done) */
         close(sp[1]);
-        for (int i = 0; i < 5000 && atomic_load(&g_async_svc_ms) == 1600 && !upd; i++) usleep(1000);
-        if (upd) usleep(100000);
-        assert((atomic_load(&g_async_svc_ms) == 1600) == (upd == 1));
+        for (int i = 0; i < 5000 && atomic_load(&g_async_svc_ms) == 1600; i++) usleep(1000);
+        assert(atomic_load(&g_async_svc_ms) != 1600);
     }
 
     // Stop pool

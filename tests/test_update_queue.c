@@ -83,6 +83,8 @@ static update_queue_stats_t stats(void) {
 }
 zone_db_snapshot_t *acquire_zone_snapshot(void) { return NULL; }
 unsigned dns_response_rcode(const uint8_t *res, size_t len) { return len > 3 ? res[3] & 15u : 0; }
+static _Thread_local int t_transport;      /* edns_resp_transport(): 0 not TLS, 1 TLS, 2 with padding */
+void edns_resp_transport(bool tls, bool pad) { t_transport = tls ? 1 + pad : 0; }
 void submit_response_log(log_action_t action, const char *client_ip, int client_port, const char *qname, uint16_t qclass, uint16_t qtype, uint8_t rcode, bool has_edns, bool dnssec_ok) {
   CHECK(action == LOG_ACT_SENT && strcmp(client_ip, "192.0.2.1") == 0 && client_port == 5300 && qname[0] && qclass == 1 && qtype == 6 && (rcode == 0 || rcode == 2 || rcode == 5) && has_edns && !dnssec_ok);
   atomic_fetch_add(&g_sent, 1);
@@ -98,9 +100,10 @@ bool async_ev_ring_make(int i) {
 }
 _Atomic bool g_dnstap_connected = true, g_dnstap_configured;
 static _Atomic int g_tapped;
+static _Atomic int g_tls;                  /* what t_transport is while the update is done: 0 but for DNS over TLS */
 void dnstap_write_event(worker_ctx_t *ctx, uint8_t message_type, const uint8_t *wire, size_t wire_len, const void *client_addr, socklen_t client_addr_len, const void *server_addr, bool has_server_addr,
                         uint8_t protocol) {
-  CHECK(!ctx && message_type == 2 && wire[2] == 5 << 3 && wire_len == 24 && client_addr && client_addr_len == sizeof(struct sockaddr_in) && !server_addr && !has_server_addr && protocol == IPPROTO_TCP);
+  CHECK(!ctx && message_type == 2 && wire[2] == 5 << 3 && wire_len == 24 && client_addr && client_addr_len == sizeof(struct sockaddr_in) && !server_addr && !has_server_addr && protocol == (g_tls ? DNSTAP_PROTO_DOT : IPPROTO_TCP));
   atomic_fetch_add(&g_tapped, 1);
 }
 
@@ -124,6 +127,7 @@ int process_dns_update_again(const uint8_t *req, size_t req_len, uint8_t *res, s
   (void)comp_ctx, (void)snap;
   CHECK(qtype == 6 && qname[0] && strcmp(client_ip, "192.0.2.1") == 0 && t_long_work && t_long_work->cpu_us == 0);
   CHECK(is_tcp ? max_res_len == 65535 && res_cap == 0 && !out_rrl_cfg : max_res_len == 512 && res_cap == 65535 && out_rrl_cfg != NULL);
+  CHECK(t_transport == g_tls);
   if (out_rrl_cfg) *out_rrl_cfg = &g_rrl;
   const unsigned n = (unsigned)req[0] << 8 | req[1];
   pthread_mutex_lock(&g_lock);
@@ -162,7 +166,7 @@ static void answer(update_place_t *p, uint8_t *full, int len, bool keep) {
   CHECK(((uintptr_t)full & 63) == 0 && p->udp_frame == (p->udp ? 1234 : 0));
   const uint8_t *const res = full + sizeof(udp_ipc_t);
   const unsigned n = (unsigned)p->msg[0] << 8 | p->msg[1];
-  CHECK(t_at == 0 && !t_elsewhere && !t_long_work);      /* (nothing of this update is left for the next one) */
+  CHECK(t_at == 0 && !t_elsewhere && !t_long_work && !t_transport);      /* (nothing of this update is left for the next one) */
   CHECK(len <= 0 || (len == (int)p->len && res[0] == p->msg[0] && res[1] == p->msg[1]));
   pthread_mutex_lock(&g_lock);
   g_keep[n] = keep;
@@ -394,6 +398,31 @@ static void test_answer(void) {
   CHECK(g_len[4] == 0);
   update_queue_stop();
   CHECK(atomic_load(&g_sent) == sent + 2 && atomic_load(&g_tapped) == tapped + 2 && atomic_load(&g_unanswered) == un + 1);
+  for (int pad = 0; pad < 2; pad++) {      /* over TLS: the engine is told so, with the padding of the request, and dnstap */
+    atomic_store(&g_tls, 1 + pad);
+    begin(1, false);
+    update_place_t *const t = place(5, 'a');
+    CHECK(t);
+    t->tls = (struct tls_late *)&g_peer;   /* (only its being there counts here) */
+    t->pad = pad;
+    update_queue(t);
+    AWAIT(g_ndone == 1);
+    CHECK(g_len[5] == 0);
+    update_queue_stop();
+  }
+  atomic_store(&g_tls, 0);
+  CHECK(atomic_load(&g_sent) == sent + 4 && atomic_load(&g_tapped) == tapped + 4);
+  begin(1, false);                         /* a place that is given back is free again */
+  const uint32_t quota = g_quota;
+  g_quota = 1;
+  update_place_t *const b = place(6, 'a');
+  CHECK(b && !place(7, 'a') && stats().waiting == 1);
+  update_place_back(b);
+  CHECK(stats().waiting == 0);
+  put(7, 'a');
+  AWAIT(g_ndone == 1);
+  g_quota = quota;
+  update_queue_stop();
 }
 
 static void test_stop(void) {

@@ -765,14 +765,13 @@ is ignored).
 \fBupdate\-quota <n>;\fR
 \fIDefault:\fR \fB100\fR
 .br
-\fIDescription:\fR How many Dynamic Updates over UDP and TCP may wait or be done
-at the same time (BIND 9.20). One more is dropped without an answer, logged as
-\fBupdating zone 'z/IN': update failed: too many DNS UPDATEs queued (dropped)\fR
-and counted in \fBkaridns_updates_total{result="dropped"}\fR of \fBkarictl
-stats\fR. Only updates that have passed \fBallow\-update\fR or
-\fBupdate\-policy\fR count. \fB0\fR is no limit in BIND; here it is 1000, as is
-every larger number. A \fBreconfig\fR sets it for the updates that come after
-it.
+\fIDescription:\fR How many Dynamic Updates may wait or be done at the same time
+(BIND 9.20). One more is dropped without an answer, logged as \fBupdating
+zone 'z/IN': update failed: too many DNS UPDATEs queued (dropped)\fR and counted
+in \fBkaridns_updates_total{result="dropped"}\fR of \fBkarictl stats\fR. Only
+updates that have passed \fBallow\-update\fR or \fBupdate\-policy\fR
+count. \fB0\fR is no limit in BIND; here it is 1000, as is every larger
+number. A \fBreconfig\fR sets it for the updates that come after it.
 .TP 8
 \fBallow\-notify { <acl>; ... };\fR
 \fIDefault:\fR the zone's primaries only
@@ -1896,11 +1895,10 @@ at its end.) Other answers, and answers over UDP and plain TCP, are not. BIND's
 the clients and with the block size that it names.
 .IP \(bu 2
 \fBDynamic updates\fR work over TLS with the same rules, answers and log lines
-as over TCP. They are done one after the other, in the order in which they came,
-beside the queries: a large zone that is being changed does not hold up the
-queries over TLS. 64 updates may wait, 4 of one connection; one more, and one
-that has waited for two minutes, is answered with SERVFAIL and was not done
-(\fBtls.updates_refused\fR).
+as over TCP. They wait in the same queue, under the same \fBupdate\-quota\fR; a
+large zone that is being changed does not hold up the queries. At most 4 updates
+of one connection wait at the same time; one more is answered with SERVFAIL and
+was not done (\fBtls.updates_refused\fR).
 .IP \(bu 2
 \fBClient certificates\fR (\fBca\-file\fR on a listener, mutual TLS). A client
 without a certificate that a CA of this file has signed gets no answer, not even
