@@ -2214,28 +2214,28 @@ UDP responses are limited.
 Responses are counted like BIND (\fBlib/dns/rrl.c\fR): clients are grouped by
 address prefix (\fBipv4\-prefix\-length\fR, \fBipv6\-prefix\-length\fR), and
 within a client prefix each kind of response has its own budget per name:
-.PP
-.TS
-lbw(35) lbw(36)
-lw(35) lw(36).
-\&Response	\&Counted per
-_
-\&NOERROR with data	T{
+.TP 8
+Answers with data
 QNAME + QTYPE + QCLASS. Answers made from a wildcard share one budget per zone
-(\fB*.<zone>\fR).
-T}
-\&NODATA	\&QNAME + QCLASS (wildcard: \fB*.<zone>\fR)
-\&NXDOMAIN	T{
+(\fB*.<zone>\fR), answers through a DNAME one per DNAME (its owner). The first
+record of the answer decides, and where a CNAME or DNAME chain ends does not
+count: NXDOMAIN, a loop (SERVFAIL) and YXDOMAIN behind one are counted here
+(\fBresponses\-per\-second\fR)
+.TP 8
+NODATA
+QNAME + QCLASS (wildcard: \fB*.<zone>\fR)
+.TP 8
+NXDOMAIN without a CNAME or DNAME
 the zone (random names under one zone share one budget)
-T}
-\&Referral (delegation)	\&the delegation point + QCLASS
-T{
+.TP 8
+Referral (delegation)
+the delegation point + QCLASS
+.TP 8
 Errors (SERVFAIL, REFUSED, FORMERR, ...)
-T}	\&the client prefix only
-\&\fBall\-per\-second\fR	T{
+the client prefix only
+.TP 8
+\fBall\-per\-second\fR
 the client prefix only, all responses
-T}
-.TE
 .PP
 Differences from BIND: the table has a fixed size of 131072 entries, shared by
 all views (\fBmin\-table\-size\fR / \fBmax\-table\-size\fR are accepted and

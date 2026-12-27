@@ -610,9 +610,9 @@ Responses are counted like BIND (`lib/dns/rrl.c`): clients are grouped by addres
 
 | Response | Counted per |
 |---|---|
-| NOERROR with data | QNAME + QTYPE + QCLASS. Answers made from a wildcard share one budget per zone (`*.<zone>`). |
+| Answers with data | QNAME + QTYPE + QCLASS. Answers made from a wildcard share one budget per zone (`*.<zone>`), answers through a DNAME one per DNAME (its owner). The first record of the answer decides, and where a CNAME or DNAME chain ends does not count: NXDOMAIN, a loop (SERVFAIL) and YXDOMAIN behind one are counted here (`responses-per-second`) |
 | NODATA | QNAME + QCLASS (wildcard: `*.<zone>`) |
-| NXDOMAIN | the zone (random names under one zone share one budget) |
+| NXDOMAIN without a CNAME or DNAME | the zone (random names under one zone share one budget) |
 | Referral (delegation) | the delegation point + QCLASS |
 | Errors (SERVFAIL, REFUSED, FORMERR, ...) | the client prefix only |
 | `all-per-second` | the client prefix only, all responses |
@@ -2258,10 +2258,14 @@ The default format is the master file format of RFC 1035 §5 as BIND reads it.
   name in the RDATA make no difference for the types whose canonical form ignores them (RFC 4034 §6.2: `NS`, `MX`, `CNAME`,
   `PTR`, `SRV`, ..., not `HTTPS`, `SVCB` and `LP`); the first spelling is kept. Records that different clients see (location,
   tag, time stamp) stay apart. The TTL does not make another record: **the lowest one counts** (RFC 2181 §5.2), where BIND 9.20
-  takes that of the first or of the last line. `check-dup-records` reports such records. `max-records` counts a record once and
+  takes that of the first or of the last line. (An `RRSIG` has the TTL of the RRset it covers; one that covers none at its name keeps
+  that of its first copy.) `check-dup-records` reports such records. `max-records` counts a record once and
   `max-records-per-type` each time a zone file or a transfer brings it, both as in BIND; a zone file with more than twice as many
   records as `max-records` (above 65536: with 65536 more) is refused while it is read, whatever they are. The copy of a zone that
   0.7 wrote into the zone store is served as it is until the zone changes.
+- **Loops of aliases**: a CNAME or DNAME chain that comes back to a name it had, or a DNAME whose target is below itself, is answered `SERVFAIL` with the records of the loop, each once, as by BIND 9.20
+  (RFC 1034 §5.2.2). A chain that is only long is no error there: up to 15 links are answered whole, and after 16 the answer ends with `NOERROR` and the resolver goes on itself; BIND answers `SERVFAIL` from
+  12 links on (`max-query-restarts`). `rate-limit` counts a loop as an answer, not as an error (`responses-per-second`).
 - **Singleton types**: `RESINFO` (RFC 9606 §3; BIND marks it `DNS_RDATATYPEATTR_SINGLETON`) may have only one record at a name.
   Two records with different RDATA at one name refuse the zone (BIND: `multiple RRs of singleton type`, `DNS_R_SINGLETON`
   from `lib/dns/rdataslab.c`) in a zone file, in a transfer (AXFR/IXFR: the zone keeps its old data and the error is logged), in a

@@ -1500,6 +1500,50 @@ static void test_rcache_chain_follows_zones(void) {
     printf("  [PASS] a cached chain follows the zones of the view\n");
 }
 
+/* A referral is not stored, neither on its own (AA=0) nor behind a CNAME / DNAME (AA=1, RFC 1035 4.1.1), also when it is cut (TC); an answer beside them is. */
+static void test_rcache_no_referral(void) {
+    printf("[TEST] Shared response cache: referrals, also at the end of a chain...\n");
+    static char text[4096];
+    size_t n = (size_t)snprintf(text, sizeof(text),
+        "a.example. 3600 IN SOA ns.a.example. h.a.example. 1 7200 3600 1209600 3600\n"
+        "a.example. 3600 IN NS ns.a.example.\n"
+        "ns.a.example. 3600 IN A 192.0.2.1\n"
+        "in.a.example. 3600 IN CNAME ns.a.example.\n"
+        "del.a.example. 3600 IN NS ns.del.a.example.\n"
+        "ns.del.a.example. 3600 IN A 192.0.2.2\n"
+        "to.a.example. 3600 IN CNAME x.del.a.example.\n"
+        "two.a.example. 3600 IN CNAME to.a.example.\n"
+        "dn.a.example. 3600 IN DNAME del.a.example.\n"
+        "*.w.a.example. 3600 IN CNAME x.del.a.example.\n"
+        "tobig.a.example. 3600 IN CNAME x.big.a.example.\n");
+    for (int i = 0; i < 30; i++) n += (size_t)snprintf(text + n, sizeof(text) - n, "big.a.example. 3600 IN NS a-name-server-with-a-long-name-%d.example.\n", i);
+    assert(n < sizeof(text));
+    static const struct { const char *qname; uint8_t an; bool aa, tc, hit; } c[] = {
+        { "x.del.a.example.", 0, false, false, false }, { "to.a.example.", 1, true, false, false },  { "two.a.example.", 2, true, false, false }, { "x.dn.a.example.", 2, true, false, false },
+        { "x.w.a.example.", 1, true, false, false },    { "tobig.a.example.", 1, true, true, false }, { "x.big.a.example.", 0, false, true, false }, { "in.a.example.", 2, true, false, true },
+    };
+    glue_world_t *w = calloc(1, sizeof(*w));
+    assert(w);
+    world_load(w, 0, text, "a.example.");
+    world_publish(w, 0, "a.example.");
+    world_finish(w, 1);
+    _Atomic uint64_t *hits = &zone_x_need(&w->ent[0])->obs.wirecache_hits;
+    uint8_t res[4096];
+    for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        const uint64_t h0 = atomic_load(hits);
+        for (int round = 0; round < 3; round++) {
+            int len = world_query(w, 0x7000, c[i].qname, 1, false, res, sizeof(res), 512);
+            assert(len > 12 && (res[3] & 0x0F) == 0 && res[7] == c[i].an);
+            assert(((res[2] & 0x04) != 0) == c[i].aa && ((res[2] & 0x02) != 0) == c[i].tc);
+        }
+        assert(atomic_load(hits) == h0 + (c[i].hit ? 2 : 0));
+    }
+    view_clear_dir(&w->view);
+    zone_arena_destroy(&w->arena[0]);
+    free(w);
+    printf("  [PASS] no referral is stored\n");
+}
+
 /* additional-from-auth no / in-domain: a chain ends where it leaves the zone of the question, whoever has the target, and that answer is cached; a target in a zone of its own below the apex ends it too
  * and is not cached; DS at the apex is answered by the zone itself although the zone above is here.  What was cached under another value is not served against the value of now. */
 static void test_rcache_chain_stays_in_zone(void) {
@@ -2425,6 +2469,7 @@ int main(void) {
     test_rcache_cross_zone_cname_not_cached();
     test_rcache_chain_follows_zones();
     test_rcache_chain_stays_in_zone();
+    test_rcache_no_referral();
     test_rcache_unwatched_target_not_cached();
     test_rcache_cut_additional_not_cached();
     test_rcache_wildcard_mark_kept();
