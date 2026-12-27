@@ -24,6 +24,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "../lib/dns_cpu_rest.h"
 #include "../lib/dns_parent_watch.h"
 #include "ctl_selftest.h"
 #include "ctrl_serve.h"
@@ -622,6 +623,20 @@ static void udp_read(ctrl_serve_t *s) {
 
 static void sooner(uint64_t *t, uint64_t v) { if (v < *t) *t = v; }
 
+/* The CPU belongs to the queries.  After 2 ms of work it leaves it for some time, as long as it has not waited for events anyway: a peer that fetches many zones brings work without an end.  Small
+ * requests one after the other do not come near that, and their answers wait REST_MAX at most when somebody else brings such work */
+#define REST_MAX (20 * CTL_MSEC)
+static void rest(ctrl_serve_t *s) {
+    struct timespec t;
+    if (!s->rest_times || clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) != 0) return;
+    const uint64_t cpu = (uint64_t)t.tv_sec * CTL_SEC + (uint64_t)t.tv_nsec / 1000;
+    if (cpu - s->rest_cpu < CPU_REST_WORK_US) return;
+    const uint64_t due = (cpu - s->rest_cpu) * s->rest_times, left = due > s->waited ? due - s->waited : 0;
+    s->rest_cpu = cpu;
+    s->waited = 0;
+    if (left) usleep((useconds_t)(left < REST_MAX ? left : REST_MAX));
+}
+
 void serve_turn(ctrl_serve_t *s) {
     struct kevent ev[32];
     bool udp = false;
@@ -651,9 +666,11 @@ void serve_turn(ctrl_serve_t *s) {
     sooner(&next, admin_deadline(s));
     if (s->paused) sooner(&next, s->r->budget.paused_until);
     if (s->flush != FL_NONE) sooner(&next, s->flush_until);
+    rest(s);
     const uint64_t t = serve_now().mono, wait = next > t ? next - t : 0;
     const struct timespec ts = { (time_t)(wait / CTL_SEC), (long)(wait % CTL_SEC * 1000) };
     const int n = kevent(s->kq, NULL, 0, ev, 32, &ts);
+    if (wait) s->waited += serve_now().mono - t;
 #ifdef KARIDNS_CTRL_TEST
     hook_waited(s, t + wait, n);
 #endif
@@ -922,6 +939,7 @@ int serve_main(ctrl_serve_t *s) {
     if (!rc) rc = state_load(s);
     if (!rc) rc = first_set(s);
     if (!rc) rc = events_start(s);
+    s->rest_times = cpus_usable() >= 8 ? 0 : cpu_rest_times();      /* (with so many nobody was seen to wait for it) */
     if (!rc) rc = sandbox(s);
     if (!rc) {
         unsigned peers = 0;

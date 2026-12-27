@@ -75,6 +75,8 @@ typedef struct ctrl_serve {
     bool paused;                                 /* the governor: the UDP filters are off */
     unsigned turn;                               /* the socket whose turn it is */
     uint64_t next_check;                         /* of the sockets */
+    unsigned rest_times;                         /* after work it rests so many times as long; 0: never */
+    uint64_t rest_cpu, waited;                   /* the CPU time at the last rest, and how long it has waited for events since then */
     uint64_t received, writes;                   /* datagrams; writes of the state files */
     uint64_t pauses;                             /* how often the governor has stopped the reading */
     struct { uint64_t at, pauses, received, drops; } flood;      /* when that was said last (monotonic; 0: never), and the counters of then */

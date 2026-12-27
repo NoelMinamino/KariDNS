@@ -72,6 +72,9 @@ int read_dns_tcp_message(int fd, tcp_stream_ctx_t *ctx, uint8_t **msg_out, uint1
 void submit_response_log(log_action_t action, const char *client_ip, int client_port, const char *qname, uint16_t qclass, uint16_t qtype, uint8_t rcode, bool has_edns, bool dnssec_ok) {
     (void)action; (void)client_ip; (void)client_port; (void)qname; (void)qclass; (void)qtype; (void)rcode; (void)has_edns; (void)dnssec_ok;
 }
+static _Atomic bool t_queries;                   /* do any come? */
+static bool t_give_way(struct long_work *w) { (void)w; return atomic_load(&t_queries); }
+void queries_watch(struct long_work *w) { w->give_way = t_give_way; }
 void dec_tcp_clients(void) {}
 void inc_tcp_clients(void) {}
 size_t resolve_ip_port_to_sockaddr(const char *ip, int port, struct sockaddr_storage *out) { (void)ip; (void)port; (void)out; return 0; }
@@ -735,8 +738,29 @@ static double noise(unsigned ms) {               /* what the others take of a CP
     }
     return is;
 }
+static double at_work(unsigned times) {          /* ... and while zones are wanted one after the other, with queries and so many times as long a rest */
+    uint8_t id[KRS_ID_LEN];
+    const unsigned was = g_times;
+    atomic_store(&t_queries, times > 1);
+    g_times = times;                             /* (the thread waits for a request) */
+    const double t0 = cpu_s(CLOCK_MONOTONIC), all = cpu_s(CLOCK_PROCESS_CPUTIME_ID), mine = cpu_s(CLOCK_THREAD_CPUTIME_ID);
+    for (int i = 0; i < 4; i++) {
+        ask(0, "big.test.");
+        CHECK(stream(id) == CTL_KCR_OK);
+    }
+    const double is = (cpu_s(CLOCK_PROCESS_CPUTIME_ID) - all - (cpu_s(CLOCK_THREAD_CPUTIME_ID) - mine)) / (cpu_s(CLOCK_MONOTONIC) - t0);
+    usleep(100000);
+    atomic_store(&t_queries, false);
+    g_times = was;
+    return is;
+}
 static void greedy(void) {
     static uint8_t b[16384];
+    again();
+    settled();
+    const double one = at_work(1), eight = at_work(8);
+    printf("    (%.0f %% of a CPU at work, %.0f %% while queries come)\n", one * 100, eight * 100);
+    CHECK(one < 0.75 && eight < 0.25);
     again();
     settled();
     const double idle = noise(1500);

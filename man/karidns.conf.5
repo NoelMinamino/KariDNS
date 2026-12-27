@@ -193,10 +193,11 @@ A reload that cannot be applied (the file cannot be read, a configuration error,
 a log file that cannot be opened) keeps the running configuration. A reload
 whose zone files fail to load applies the configuration; a zone that was loaded
 before goes on answering with its old version, one that was never loaded answers
-SERVFAIL, and the failed zones are logged. If readers of the previous
-configuration are still active after 10 seconds, the reload is postponed and
-retried every second until it runs. \fBSIGHUP\fR signals that arrive while a
-reload is running are merged into one reload.
+SERVFAIL, and the failed zones are logged. If a thread still reads the
+configuration before the last one after the wait for it (1 to 5 seconds, see
+"Reloads and long readers"), the reload is postponed and tried again every
+second until it runs. \fBSIGHUP\fR signals that arrive while a reload is running
+are merged into one reload.
 .SS Top-level statements
 .TS
 lbw(35) lbw(36)
@@ -769,6 +770,17 @@ or \fB!key\fR elements: a key is named by its bare name, and a negated key
 cannot be written there (an entry that begins with \fB!\fR and is not an address
 is ignored).
 .TP 8
+\fBupdate\-quota <n>;\fR
+\fIDefault:\fR \fB100\fR
+.br
+\fIDescription:\fR How many Dynamic Updates may wait or be done at the same time
+(BIND 9.20). One more is dropped without an answer, logged as \fBupdating
+zone 'z/IN': update failed: too many DNS UPDATEs queued (dropped)\fR and counted
+in \fBkaridns_updates_total{result="dropped"}\fR of \fBkarictl stats\fR. Only
+updates that have passed \fBallow\-update\fR or \fBupdate\-policy\fR
+count. \fB0\fR is no limit in BIND; here it is 1000, as is every larger
+number. A \fBreconfig\fR sets it for the updates that come after it.
+.TP 8
 \fBallow\-notify { <acl>; ... };\fR
 \fIDefault:\fR the zone's primaries only
 .br
@@ -1286,8 +1298,15 @@ its alpn names HTTP; ZONE FILE FORMAT below)
 .PP
 \fB\fBupdate\-policy\fB\fR (primary zones; \fBgrant\fR / \fBdeny\fR \fB<key>\fR
 \fB<match type>\fR \fB[<name>]\fR \fB<types>;\fR). The identity is the TSIG key
-that signed the UPDATE (\fB*.suffix\fR matches any key below the suffix). Match
-types: \fBname\fR, \fBsubdomain\fR, \fBzonesub\fR, \fBwildcard\fR, \fBself\fR,
+that signed the UPDATE (\fB*.suffix\fR matches any key below the suffix, \fB*\fR
+every key; in \fBdeny * ...\fR too). A \fBgrant\fR for such an identity is an
+error when one of the keys has the placeholder secret of the sample
+configuration and could change the zone with it: not with \fBself\fR,
+\fBselfsub\fR or \fBselfwild\fR when the zone has no name of that key, and not
+when a \fBdeny\fR before it covers the whole zone and every type (\fBzonesub
+ANY\fR) for that key; a \fBdeny\fR that covers less does not help. Match types:
+\fBname\fR, \fBsubdomain\fR, \fBzonesub\fR, \fBwildcard\fR (its name is
+\fB*.suffix\fR, the names below the suffix, or \fB*\fR, every name), \fBself\fR,
 \fBselfsub\fR, \fBselfwild\fR; the first rule that matches decides; with no type
 list a rule covers every type except NS, SOA and RRSIG; \fBANY\fR covers
 all. The UPDATE must be signed; one change that no rule grants makes the whole
@@ -1893,11 +1912,10 @@ at its end.) Other answers, and answers over UDP and plain TCP, are not. BIND's
 the clients and with the block size that it names.
 .IP \(bu 2
 \fBDynamic updates\fR work over TLS with the same rules, answers and log lines
-as over TCP. They are done one after the other, in the order in which they came,
-beside the queries: a large zone that is being changed does not hold up the
-queries over TLS. 64 updates may wait, 4 of one connection; one more, and one
-that has waited for two minutes, is answered with SERVFAIL and was not done
-(\fBtls.updates_refused\fR).
+as over TCP. They wait in the same queue, under the same \fBupdate\-quota\fR; a
+large zone that is being changed does not hold up the queries. At most 4 updates
+of one connection wait at the same time; one more is answered with SERVFAIL and
+was not done (\fBtls.updates_refused\fR).
 .IP \(bu 2
 \fBClient certificates\fR (\fBca\-file\fR on a listener, mutual TLS). A client
 without a certificate that a CA of this file has signed gets no answer, not even
@@ -2210,6 +2228,11 @@ directory \fBspool\fR in \fBstate\-dir\fR: 1 GiB at most, and it leaves a tenth
 of the file system free, 64 MiB at least. With 1,000,000 zones the list of the
 feed needs about 100 MB of it. A zone that has more than 512 MiB when it is
 packed cannot be fetched; it is marked as unavailable, and the log says so.
+.IP \(bu 2
+\fBThe queries come first.\fR Both programs rest after every 2 ms of work for
+the feeds, with one CPU eight times as long, with two four times, so a peer that
+fetches everything does not slow the answers down. On such a server a full fetch
+takes longer for it: 10,000 zones took 22 s instead of 5 s on a slow CPU.
 .IP \(bu 2
 \fBZones of a database\fR come from the zone store and stay out of memory. One
 that has no \fBallow\-transfer\fR of its own travels with \fBallow\-transfer {
@@ -3635,11 +3658,13 @@ Shared secret. Invalid base64 is an error (white space around the text is
 ignored). The placeholder of \fBkaridns.conf.sample\fR (\fBUkVQTEFD...\fR) is an
 error when the key is used by an ACL (\fBallow\-transfer\fR,
 \fBallow\-update\fR, \fBallow\-query\fR, \fBallow\-notify\fR,
-\fBmatch\-clients\fR, an \fBacl { }\fR, \fBacl\-ceiling\fR), by an
-\fBupdate\-policy\fR rule or by \fBcontrol\-channel { keys }\fR, at start-up, on
+\fBmatch\-clients\fR, an \fBacl { }\fR, \fBacl\-ceiling\fR), by a \fBgrant\fR of
+an \fBupdate\-policy\fR or by \fBcontrol\-channel { keys }\fR, at start-up, on
 reload and in \fBkaricheck conf\fR (\fBconf.tsig.secret\-placeholder\-used\fR);
-a key nobody uses only gets a warning (\fBconf.tsig.secret\-placeholder\fR). The
-name of a key is at most 255 bytes.
+a key nobody uses only gets a warning (\fBconf.tsig.secret\-placeholder\fR). For
+a zone that another view shares with \fBin\-view\fR the keys of that view are
+looked at as well: requests that come through it are signed with them. The name
+of a key is at most 255 bytes.
 .PP
 Keys are referenced by \fBallow\-transfer { key "<name>"; }\fR,
 \fBallow\-update\fR, the \fBkey\fR of a \fBprimaries\fR / \fBalso\-notify\fR
@@ -8181,7 +8206,8 @@ is answered NOERROR with AA and changes nothing, as for a primary zone in memory
 question, apex, \fBallow\-update\fR from the settings kept in the element); one
 that may be made waits for the zone like a query (UDP and TCP; the zone is read,
 the UPDATE is applied to it when it is there, and it does not count for the
-zone's frequency), and gets SERVFAIL + EDE 14 when the fetch failed (an UPDATE
+zone's frequency; the same when the zone is taken out of memory while the update
+waits for its turn), and gets SERVFAIL + EDE 14 when the fetch failed (an UPDATE
 is not an ordinary query: \fBnot\-ready\-answer\fR does not change it); with a
 full park table, a full wait queue or when the time is up it is dropped and
 counted like a query. A zone changed by a dynamic UPDATE is \fBpinned\fR: it is
@@ -9148,31 +9174,42 @@ NOTIFY options).
 \fIDescription:\fR Enables Dynamic Update (RFC 2136) for matching clients or
 TSIG keys; replaces the \fBview\fR and \fBoptions\fR statements. The list is
 evaluated in BIND's order (first match decides) unless \fBupdate\-acl\-match\fR
-is written. Updates are kept in memory only. An update sent to a secondary zone
-is answered with REFUSED (EDE 18) whether or not the client matches
-\fBallow\-update\fR: KariDNS does not forward updates to the primary (RFC 2136
-\[u00A7]6); a warning is printed at load time. Processing follows RFC 2136
-\[u00A7]3: an update whose zone section does not name a zone of the client's
-view gets NOTAUTH; update RRs that \[u00A7]3.4.2 says to ignore (a CNAME next to
-other data or other data next to a CNAME, an SOA whose serial is not newer,
-deletion of the apex SOA, of the apex NS RRset or of the last apex NS) are
-ignored and the rest of the update is applied; an error anywhere leaves the zone
-unchanged. A prerequisite or update RR whose RDATA does not have the wire format
-of its type is FORMERR (RFC 2136 \[u00A7]3.4.1.3), among them an A, AAAA, NID,
-L32, L64, EUI48 or EUI64 whose RDATA is not the type's fixed size (RFC 1035
-\[u00A7]3.4.1, RFC 3596 \[u00A7]2.2, RFC 6742 \[u00A7]2.1-2.3, RFC 7043
-\[u00A7]3.1, \[u00A7]4.1). An update that replaces the SOA with a newer serial
-keeps that serial; any other change increments the serial by one. A record in an
-update has no location, time stamp or tag (\fB$LOCATION\fR, \fB$ECS\-SUBNET\fR,
-tinydns): a CNAME, DNAME, SOA or WKS of an update replaces the record that every
-client sees and leaves the records for some clients as they are; when every
-record of the RRset is for some clients, a CNAME, DNAME or WKS is added beside
-them, and a SOA replaces one of them. Deleting an RRset, or everything at a
-name, likewise removes only the records that every client sees. The records for
-some clients do not count in a prerequisite, nor as the last NS record of the
-zone, which is never deleted. An update that changes nothing (only
-prerequisites, or only ignored or already present records) answers NOERROR
-without changing the serial or sending NOTIFY.
+is written. Updates are kept in memory only. An update makes the whole next
+version of its zone, which takes a second and more for some hundred thousand
+records; it is done by a thread of its own, which leaves the CPU to the workers
+again and again (1 ms after 2 ms of work, as long as there are queries, a client
+of DNS over TLS is connected, or \fBudp\-receive frontend;\fR is set), so
+queries do not wait for it. The updates of a zone are done one after the other,
+in the order in which they came; up to 4 zones, but no more than there are
+\fBworker\-threads\fR, are updated at the same time. An update that waits is
+checked again when its turn comes, with the configuration that is in force then;
+the time of its signature is compared with the time at which it came. One that
+has waited for two minutes is answered with SERVFAIL and is not done. What a
+client sends behind an update on the same TCP connection is answered after
+it. An update sent to a secondary zone is answered with REFUSED (EDE 18) whether
+or not the client matches \fBallow\-update\fR: KariDNS does not forward updates
+to the primary (RFC 2136 \[u00A7]6); a warning is printed at load
+time. Processing follows RFC 2136 \[u00A7]3: an update whose zone section does
+not name a zone of the client's view gets NOTAUTH; update RRs that \[u00A7]3.4.2
+says to ignore (a CNAME next to other data or other data next to a CNAME, an SOA
+whose serial is not newer, deletion of the apex SOA, of the apex NS RRset or of
+the last apex NS) are ignored and the rest of the update is applied; an error
+anywhere leaves the zone unchanged. A prerequisite or update RR whose RDATA does
+not have the wire format of its type is FORMERR (RFC 2136 \[u00A7]3.4.1.3),
+among them an A, AAAA, NID, L32, L64, EUI48 or EUI64 whose RDATA is not the
+type's fixed size (RFC 1035 \[u00A7]3.4.1, RFC 3596 \[u00A7]2.2, RFC 6742
+\[u00A7]2.1-2.3, RFC 7043 \[u00A7]3.1, \[u00A7]4.1). An update that replaces the
+SOA with a newer serial keeps that serial; any other change increments the
+serial by one. A record in an update has no location, time stamp or tag
+(\fB$LOCATION\fR, \fB$ECS\-SUBNET\fR, tinydns): a CNAME, DNAME, SOA or WKS of an
+update replaces the record that every client sees and leaves the records for
+some clients as they are; when every record of the RRset is for some clients, a
+CNAME, DNAME or WKS is added beside them, and a SOA replaces one of
+them. Deleting an RRset, or everything at a name, likewise removes only the
+records that every client sees. The records for some clients do not count in a
+prerequisite, nor as the last NS record of the zone, which is never deleted. An
+update that changes nothing (only prerequisites, or only ignored or already
+present records) answers NOERROR without changing the serial or sending NOTIFY.
 .TP 8
 \fBrate\-limit { ... };\fR
 \fIApplies to:\fR all
