@@ -13,6 +13,7 @@
 #include "ctrl_bulk_reg.h"
 #include "ctrl_kcw.h"
 #include "ctrl_repl.h"
+#include "ctrl_sub.h"
 #include "ctl_txrec.h"
 #include "ctrl_state.h"
 
@@ -65,6 +66,8 @@ typedef struct ctrl_serve {
     ctrl_bulk_reg_t bulk;
     ctrl_repl_t *repl;                           /* the feeds, and the pipes that their zones come over */
     bool repl_ended;                             /* they have ended */
+    ctrl_subs_t *subs;                           /* the zones that this server takes from others, their pipes, and the sockets to the upstreams */
+    bool subs_ended, subs_writing;               /* the pipes have ended; the filter for writing is there */
     /* the pipes to the Backend */
     ctrl_kcw_t kcw;
     bool kcw_writing;                            /* the filter for writing is there */

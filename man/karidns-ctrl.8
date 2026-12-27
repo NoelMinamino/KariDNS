@@ -182,6 +182,92 @@ host (\fBservers/\fR was lost, for example), no new key is needed: \fBkarictl
 remote remove NAME\fR on the server, then enroll again with the same key. Not
 when somebody else may have the key: then \fBkarictl remote revoke\fR, and a new
 key.
+.SH ZONES FROM OTHER SERVERS
+A server that takes the zones of a feed from another one (\fBreplicate\fR in
+\fBkaridns.conf(5)\fR) is a peer of that server, its \fBupstream\fR, with the
+right \fBbulk\-get\fR. \fBkaridns\-ctrl serve\fR makes the connection. Its key
+and the profiles of the upstreams are in the \fBstate\-dir\fR of
+\fBremote\-control\fR, in the same files as those of a client, and this command
+puts them there. It has to run as \fBuser\fR, to whom the directory belongs:
+.PP
+.RS 2
+.nf
+karictl remote enroll \-\-name ns2 \-\-allow bulk\-get                   # on the upstream; then on this server:
+su \-m karidns\-ctrl \-c "karidns\-ctrl enroll \-\-server 192.0.2.1 \-\-name ns1 \-\-state\-dir /var/db/karidns/ctrl"
+.fi
+.RE
+.IP \(bu 2
+\fBThe name\fR after \fB\-\-name\fR is the one that \fBupstreams\fR has. Its
+address in the profile does not count: the connection goes to the one in the
+configuration.
+.IP \(bu 2
+\fBNothing has to be started again\fR: the files are read for every new
+connection, which is tried 1, 2, 4 ... 60 s after the last one. \fBrotate\fR and
+\fBreset\-clock\fR work beside a running server in the same way, with
+\fB\-\-state\-dir\fR.
+.IP \(bu 2
+\fBSeveral upstreams\fR of a feed are used in their order. The next one is used
+when nothing has come from the one before for 60 s; the ones in front are asked
+once a minute, and are used again as soon as one of them gives its list of
+zones.
+.IP \(bu 2
+\fBA change\fR is here as soon as the upstream says so. Six feeds from the same
+upstream can wait for that at the same time. With more of them they take turns,
+and it can take longer until a change is seen: with \fIn\fR feeds 30 \[u00D7]
+(\fIn\fR \[u2212] 5) / \fIn\fR seconds at most, that is 9 s with 7 feeds, 15 s
+with 10, 21 s with 16. When an upstream has been started again, the new
+connection comes within 30 s.
+.IP \(bu 2
+\fBA transfer that breaks off goes on where it was\fR, also over a new
+connection, as long as neither of the two processes has been started again.
+.IP \(bu 2
+\fBkarictl zonestatus\fR says which upstream is in use, or why there is none:
+.PP
+.TS
+lbw(35) lbw(36)
+lw(35) lw(36).
+\&It says	\&
+_
+T{
+\fBthere is no client.key ...\fR, \fBthere is no profile of this name ...\fR
+T}	T{
+the server was not enrolled there, or not as \fBuser\fR, or not into this
+\fBstate\-dir\fR
+T}
+T{
+\fBthe state directory ... must be owned by ...\fR
+T}	T{
+\fBservers/\fR or \fBseq/\fR was made by another user
+T}
+\&\fBno answer: ...\fR	T{
+address, firewall, a clock that is wrong by more than 120 s, a key that is
+unknown or was revoked there, or the upstream is down. They all look the same
+T}
+T{
+\fBthe last timestamp sent to it is ... ahead of this clock\fR
+T}	T{
+the clock of this host was wrong, or is: \fBkaridns\-ctrl reset\-clock\fR when
+it is right
+T}
+\&\fBthere is no way to its address\fR	\&this host has no route to it
+T{
+\fBit has no feed of this name for this server\fR
+T}	T{
+\fBpublish\-feed\fR there has another name, or this server is not among its
+\fBpeers\fR
+T}
+T{
+\fBthis server does not have the right bulk\-get there\fR
+T}	T{
+the right was not given with \fBenroll\fR, or \fBpermissions\-ceiling\fR there
+does not have it
+T}
+T{
+\fBit has no whole manifest of this feed yet\fR
+T}	T{
+the upstream has just started, and still reads its zones
+T}
+.TE
 .SH COMMANDS
 .TP 8
 \fBcall\fR
@@ -494,7 +580,9 @@ for 16,384 keys; when it is full the oldest one is forgotten, with a warning.)
 \fBclient.key\fR, \fBservers/NAME\fR, \fBseq/\fR.
 .TP 8
 \fB/var/db/karidns/ctrl/\fR
-On the server: \fBserver.key\fR, \fBpeers\fR, \fBreplay\fR.
+On the server: \fBserver.key\fR, \fBpeers\fR, \fBreplay\fR, and
+\fBclient.key\fR, \fBservers/NAME\fR and \fBseq/\fR for the servers that it
+takes zones from.
 .TP 8
 \fB/var/run/karidns/ctrl\-admin.sock\fR
 On the server: the socket of \fBkarictl remote\fR.

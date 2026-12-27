@@ -1,0 +1,1004 @@
+#ifndef CTRL_SUB_WORLD_H
+#define CTRL_SUB_WORLD_H
+
+/*
+ * ctrl_sub_world.h - the world around src/ctrld/ctrl_sub.c for its tests, in one process and with a clock that the test moves:
+ *
+ *   U[]   up to four upstreams: the responder of src/ctl/ and the feeds of src/ctrld/ctrl_repl.c as they are, and in place of their server a few zones that the test changes (KCR1)
+ *   net   datagrams with a delay, which can be lost
+ *   B     in place of the server that takes the zones (KCA1): it keeps the rules of docs/kdctl1-spec.md 14.11, checks that the other side does, and asks for what is missing
+ *   R     the one that is tested
+ *
+ * The content of a zone is made from its number and its version, and its id is the SHA-384 of the content.
+ */
+#pragma GCC diagnostic ignored "-Wunused-function"
+#include <errno.h>
+#include <fcntl.h>
+#include <ftw.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "ctl_fake_pq.h"
+#include "ctl_test.h"
+#include "ctl_txrec.h"
+#include "ctrl_client.h"
+#include "ctrl_repl.h"
+#include "ctrl_sub.h"
+
+#define W_UPS 4
+#define W_FEEDS 16
+#define W_ZONES 2000
+#define W_QUEUE 16384
+
+static ctl_crypto_t *C;
+static ctl_now_t g_now;
+static char g_top[] = "/tmp/ctrl_sub.XXXXXX";
+
+ctl_now_t w_now(void);                           /* the clock of ctrl_up.c and ctrl_repl.c (tests/ctrl_up_clock.c, ctrl_repl_clock.c) */
+ctl_now_t w_now(void) { return g_now; }
+
+/* === zones ============================================================================================================================================ */
+
+typedef struct { uint8_t w[64]; uint16_t n; } nm_t;
+static nm_t nm(unsigned i) {
+    nm_t x;
+    const int l = snprintf((char *)x.w + 1, 60, "z%04u", i);
+    x.w[0] = (uint8_t)l;
+    memcpy(x.w + 1 + l, "\4test", 6);
+    x.n = (uint16_t)(l + 7);
+    return x;
+}
+static int nm_no(const uint8_t *p, size_t n) {
+    unsigned i;
+    if (n != 12 || p[0] != 5 || sscanf((const char *)p + 1, "z%4u", &i) != 1 || i >= W_ZONES) return -1;
+    const nm_t x = nm(i);
+    return memcmp(x.w, p, n) == 0 ? (int)i : -1;
+}
+static void w_content(unsigned i, unsigned version, uint8_t *p, size_t n) {
+    uint64_t x = (uint64_t)i << 32 | version;
+    for (size_t k = 0; k < n; k++) p[k] = (uint8_t)((x = x * 6364136223846793005ull + 1442695040888963407ull) >> 60);      /* (it can be packed, but not to nothing) */
+}
+typedef struct { bool there, bad; unsigned version; size_t size; uint8_t id[48]; } wz_t;             /* bad: the server there cannot read it to its end */
+static void wz_set(wz_t *z, unsigned i, unsigned version, size_t size) {
+    uint8_t *const p = malloc(size + 1);
+    w_content(i, version, p, size);
+    *z = (wz_t){ .there = true, .version = version, .size = size };
+    CHECK(ctl_hash1(C, p, size, z->id) == CTL_OK);
+    free(p);
+}
+
+/* === the network ======================================================================================================================================= */
+
+typedef struct { uint64_t at; int up; bool to_server; uint16_t len; uint8_t d[CTL_DGRAM_MAX]; } pkt_t;
+static pkt_t g_q[W_QUEUE];
+static unsigned g_qh, g_qn;
+static uint64_t g_delay = 1000;                  /* one way */
+static unsigned g_loss;                          /* per 1,000 */
+static uint64_t g_moved;                         /* datagrams and frames: something has gone on */
+
+static void net_put(int up, bool to_server, const uint8_t *d, size_t len) {
+    if (t_rand() % 1000 < g_loss || g_qn == W_QUEUE) return;
+    pkt_t *const p = &g_q[(g_qh + g_qn++) % W_QUEUE];
+    *p = (pkt_t){ .at = g_now.mono + g_delay, .up = up, .to_server = to_server, .len = (uint16_t)len };
+    memcpy(p->d, d, len);
+}
+
+/* === the upstreams ========================================================================================================================================= */
+
+typedef struct { bool on; char name[16]; uint64_t def; wz_t z[W_ZONES]; bool dirty, incomplete; } wfeed_t;
+typedef struct wup {
+    int no;
+    char name[8], dir[80];                       /* the name of its profile; its state directory */
+    ctl_addr_t addr, client;
+    uint8_t seed[32], loc[CTL_LOCATOR_LEN];
+    uint8_t replay[CTL_REPLAY_FILE];
+    int dirfd;
+    /* its process */
+    bool known;                                  /* the peer was enrolled: there is a replay record */
+    bool up, cut;                                /* cut: nothing goes in or out */
+    ctl_resp_t *r;
+    ctrl_repl_t *rp;
+    ctrl_bulk_reg_t g;
+    int to, from;
+    uint8_t in[4096];
+    size_t nin;
+    bool greeted;
+    bool holds;                                  /* a zone that is asked for has to wait */
+    int sock;                                    /* the other end of the socket to it; -1: none */
+    uint64_t rpcs, gets, plans, roots, let_go;   /* roots: of the gets; let_go: manifests and buckets whose transfer did not come to its end */
+    wfeed_t *f;
+    /* hostile, or in trouble: true: the call was answered, or the object is another one */
+    bool (*exec)(struct wup *u, ctl_call_t *k, ctl_now_t now, const uint8_t *body, size_t len);
+    int (*open)(struct wup *u, uint16_t type, const uint8_t id[CTL_HASH_LEN], uint8_t **p, size_t *len);      /* CTL_ERR_AGAIN: the real one; CTL_OK: the packed octets at *p, of malloc() */
+    ctrl_bulk_type_t type[3];
+    const ctrl_bulk_type_t *real[3];
+} wup_t;
+static wup_t U[W_UPS];
+static ctl_sigkey_t g_me;                        /* the key of the one that is tested */
+static uint8_t g_seed[32];
+
+static void u_send(void *arg, const ctl_addr_t *to, const ctl_addr_t *from, const uint8_t *d, size_t len) {
+    wup_t *const u = arg;
+    CHECK(ctl_addr_eq(from, &u->addr));
+    if (!u->cut && ctl_addr_eq(to, &u->client)) net_put(u->no, false, d, len);
+}
+static int u_ok(void *arg) { (void)arg; return CTL_OK; }
+static int u_save_server(void *arg, const uint8_t *a, const uint8_t *b) { (void)arg; (void)a; (void)b; return CTL_OK; }
+static int u_replay(void *arg, size_t off, const uint8_t rec[CTL_REPLAY_REC]) {
+    memcpy(((wup_t *)arg)->replay + off, rec, CTL_REPLAY_REC);
+    return CTL_OK;
+}
+static void u_exec(void *arg, ctl_call_t *k, ctl_now_t now, const uint8_t *body, size_t len) {
+    wup_t *const u = arg;
+    u->rpcs++;
+    u->plans += k->op->op == CTL_OP_REPL_PLAN;
+    if (u->exec && u->exec(u, k, now, body, len)) return;
+    ctrl_repl_exec(u->rp, k, now, body, len);
+}
+static void u_bulk(void *arg, ctl_session_t *s, ctl_now_t now) { ctrl_bulk_serve(&((wup_t *)arg)->g, s, "me", CTL_R_ALL, now); }
+static void u_session_end(void *arg, ctl_session_t *s) { ctrl_bulk_session_end(&((wup_t *)arg)->g, s); }
+
+/* the objects go through here, so that a test can put others in their place */
+typedef struct { const ctrl_bulk_type_t *real; void *obj; uint8_t *p; } wobj_t;
+static int wobj_read(void *arg, uint64_t off, uint8_t *p, size_t n) {
+    memcpy(p, ((wobj_t *)arg)->p + off, n);
+    return CTL_OK;
+}
+static int u_open(void *arg, const char *peer, const uint8_t id[CTL_HASH_LEN], ctl_bulk_desc_t *d, ctl_bulk_io_t *io, void **obj) {
+    const ctrl_bulk_type_t *const t = arg;
+    wup_t *u = U;
+    while (!(t >= u->type && t < u->type + 3)) u++;
+    wobj_t *const o = calloc(1, sizeof(*o));
+    size_t len = 0;
+    const uint16_t type = u->real[t - u->type]->type;
+    int rc = u->open ? u->open(u, type, id, &o->p, &len) : CTL_ERR_AGAIN;
+    u->gets++;
+    u->roots += type == REPL_OBJ_ROOT;
+    if (rc == CTL_ERR_AGAIN) {
+        o->real = u->real[t - u->type];
+        rc = o->real->get_open(o->real->arg, peer, id, d, io, &o->obj);
+    } else if (rc == CTL_OK) {
+        *io = (ctl_bulk_io_t){ wobj_read, NULL, o };
+        if (d->chunk_size > CTL_CHUNK_DEFAULT) d->chunk_size = CTL_CHUNK_DEFAULT;
+        d->total_len = len;
+        CHECK(ctl_bulk_describe(C, io, d) == CTL_OK);
+    }
+    if (rc != CTL_OK) free(o);
+    else *obj = o;
+    return rc;
+}
+static void u_end(void *arg, void *obj, ctl_bulk_result_t result, uint64_t resume) {
+    wobj_t *const o = obj;
+    for (int i = 0; i < W_UPS; i++) for (int k = 0; k < 2; k++) if (arg == &U[i].type[k]) U[i].let_go += result != CTL_BULK_COMPLETE;
+    if (o->real) o->real->end(o->real->arg, o->obj, result, resume);
+    free(o->p);
+    free(o);
+}
+
+static uint64_t u_turn(wup_t *u);
+static void u_raw(wup_t *u, const uint8_t *b, size_t n) {
+    for (int i = 0; n; i++) {
+        const ssize_t k = write(u->to, b, n);
+        if (k < 0) {
+            CHECK(errno == EAGAIN && i < 100000);
+            ctrl_repl_read(u->rp);
+            (void)ctrl_repl_turn(u->rp, g_now);
+            continue;
+        }
+        b += k;
+        n -= (size_t)k;
+        g_moved++;
+    }
+}
+/* what the server there says of its feeds, and of the zones that have changed */
+static void u_feeds(wup_t *u) {
+    static uint8_t b[CTL_KCR_MAX];
+    char me[] = "me", *const peers[] = { me };
+    unsigned n = 0;
+    for (; n < W_FEEDS && u->f[n].on; n++) u_raw(u, b, ctl_kcr_put_feed(b, (uint16_t)n, u->f[n].def, u->f[n].name, peers, 1));
+    u_raw(u, b, ctl_kcr_put_feeds(b, (uint16_t)n));
+}
+static void u_zone(wup_t *u, unsigned feed, unsigned i) {
+    static uint8_t b[CTL_KCR_WANT_MAX];
+    const wz_t *const z = &u->f[feed].z[i];
+    const nm_t x = nm(i);
+    u_raw(u, b, z->there ? ctl_kcr_put_zone(b, (uint16_t)feed, x.w, x.n, z->version, z->size, z->id) : ctl_kcr_put_gone(b, (uint16_t)feed, x.w, x.n));
+}
+static void u_complete(wup_t *u, unsigned feed) {
+    uint8_t b[32];
+    u_raw(u, b, ctl_kcr_put_complete(b, (uint16_t)feed));
+}
+static void u_all(wup_t *u, unsigned feed) {
+    for (unsigned i = 0; i < W_ZONES; i++) if (u->f[feed].z[i].there) u_zone(u, feed, i);
+    if (!u->f[feed].incomplete) u_complete(u, feed);
+}
+
+/* The process there starts, with the zones that it has */
+static void u_start(wup_t *u) {
+    static const ctl_resp_cb_t CB = { .send = u_send, .save_peers = u_ok, .save_server = u_save_server, .write_replay = u_replay, .exec = u_exec, .bulk = u_bulk, .session_end = u_session_end };
+    ctl_resp_cb_t cb = CB;
+    int a[2], b[2];
+    uint8_t h[32];
+    CHECK(!u->up && pipe2(a, O_NONBLOCK) == 0 && pipe2(b, O_NONBLOCK) == 0);
+    cb.arg = u;
+    memset(&u->g, 0, sizeof(u->g));
+    ctrl_bulk_reg_t real = { .c = C };
+    u->rp = ctrl_repl_open(C, u->dirfd, a[0], b[1], &real);
+    CHECK(u->rp && real.ntypes == 3);
+    u->g.c = C;
+    for (unsigned i = 0; i < 3; i++) {
+        u->real[i] = real.type[i];
+        u->type[i] = (ctrl_bulk_type_t){ .type = real.type[i]->type, .right_get = CTL_R_BULK_GET, .get_open = u_open, .end = u_end, .arg = &u->type[i] };
+        CHECK(ctrl_bulk_register(&u->g, &u->type[i]));
+    }
+    u->to = a[1];
+    u->from = b[0];
+    u->nin = 0;
+    u->greeted = false;
+    CHECK(ctl_resp_new(&u->r, C, &cb, u->name, u->seed, NULL, 1000000000, CTL_MSEC, g_now) == CTL_OK);
+    ctrl_repl_attach(u->rp, u->r);
+    const ctl_peer_load_t p = { .name = "me", .rights = CTL_R_ALL, .key[0] = { .state = CTL_KEY_ACTIVE, .pk = g_me.pk }, .loc[0] = { .used = true, .locator = u->loc } };
+    CHECK(ctl_resp_load_peer(u->r, &p, g_now) >= 0);
+    if (u->known) {
+        CHECK(ctl_resp_load_replay(u->r, u->replay, sizeof(u->replay), g_now) == 0);
+    } else {                                     /* as after an enrollment */
+        const int rec = ctl_replay_create(&u->r->replay, u->loc);
+        CHECK(rec >= 0);
+        for (int l = 0; l < CTL_LOCATORS; l++) if (u->r->loc[l].used && u->r->loc[l].replay < 0) u->r->loc[l].replay = rec;
+        u->known = true;
+    }
+    u->up = true;
+    u_raw(u, h, ctl_kcr_put_hello(h));
+    u_feeds(u);
+    for (unsigned i = 0; i < W_FEEDS && u->f[i].on; i++) u_all(u, i);
+}
+/* It is killed: nobody is told */
+static void u_stop(wup_t *u) {
+    if (!u->up) return;
+    u->cut = true;
+    ctl_resp_free(u->r);
+    ctrl_repl_free(u->rp);
+    close(u->to);
+    close(u->from);
+    u->up = u->cut = false;
+}
+
+/* a zone of a feed has this version now; version 0: it is gone.  u_told() says it to the peers */
+static void u_set(wup_t *u, unsigned feed, unsigned i, unsigned version, size_t size) {
+    wfeed_t *const f = &u->f[feed];
+    if (version) wz_set(&f->z[i], i, version, size);
+    else f->z[i] = (wz_t){ .there = false };
+    if (u->up) u_zone(u, feed, i);
+    f->dirty = true;
+}
+static void u_told(wup_t *u) {
+    for (unsigned i = 0; i < W_FEEDS; i++) {
+        if (u->f[i].dirty && u->up && !u->f[i].incomplete) u_complete(u, i);
+        u->f[i].dirty = false;
+    }
+}
+static void u_feed(wup_t *u, unsigned no, const char *name, unsigned zones, size_t size) {
+    static uint64_t def;
+    wfeed_t *const f = &u->f[no];
+    memset(f, 0, sizeof(*f));
+    f->on = true;
+    f->def = ++def;
+    snprintf(f->name, sizeof(f->name), "%s", name);
+    for (unsigned i = 0; i < zones; i++) wz_set(&f->z[i], i, 1, size);
+    if (!u->up) return;
+    u_feeds(u);
+    u_all(u, no);
+}
+
+/* one WANT: the zone as it is now */
+static void u_want(wup_t *u, const ctl_kcr_t *f) {
+    static uint8_t b[CTL_KCR_MAX];
+    uint8_t h[128];
+    const int i = nm_no(f->zone, f->zone_len);
+    const wz_t *const z = i >= 0 && f->feed < W_FEEDS ? &u->f[f->feed].z[i] : NULL;
+    const uint64_t token = f->token;
+    if (!z || !z->there) {
+        u_raw(u, h, ctl_kcr_put_end(h, token, CTL_KCR_NOT_THERE, 0, NULL));
+        return;
+    }
+    const wz_t now = *z;                         /* (a turn below can change it) */
+    uint8_t *const c = malloc(now.size + 1);
+    w_content((unsigned)i, now.version, c, now.size);
+    u_raw(u, h, ctl_kcr_put_token(h, CTL_KCR_BEGIN, token));
+    for (size_t at = 0, n; at < now.size; at += n) {
+        n = now.size - at < CTL_KCR_DATA_MAX ? now.size - at : CTL_KCR_DATA_MAX;
+        memcpy(b + CTL_KCR_HDR + 8, c + at, n);
+        (void)ctl_kcr_put_data(b, token, n);
+        u_raw(u, b, CTL_KCR_HDR + 8 + n);
+    }
+    u_raw(u, h, now.bad ? ctl_kcr_put_end(h, token, CTL_KCR_FAILED, 0, NULL) : ctl_kcr_put_end(h, token, CTL_KCR_OK, now.size, now.id));
+    free(c);
+}
+
+static uint64_t u_turn(wup_t *u) {
+    const char *why;
+    char line[1400];
+    if (!u->up) return UINT64_MAX;
+    ctrl_repl_read(u->rp);
+    const uint64_t a = ctrl_repl_turn(u->rp, g_now), b = ctl_resp_tick(u->r, g_now);
+    while (ctrl_repl_says(u->rp, g_now, line, sizeof(line)) != REPL_QUIET) { }
+    if (ctrl_repl_over(u->rp, &why)) {
+        fprintf(stderr, "upstream %s: %s\n", u->name, why ? why : "the pipe has ended");
+        CHECK(!"the upstream goes on");
+    }
+    const ssize_t n = u->holds ? 0 : read(u->from, u->in + u->nin, sizeof(u->in) - u->nin);
+    if (n > 0) {
+        u->nin += (size_t)n;
+        g_moved++;
+    }
+    for (;;) {
+        ctl_kcr_t f;
+        const int k = ctl_kcr_next(u->in, u->nin, CTL_KCR_DAEMON, !u->greeted, &f);
+        CHECK(k >= 0);
+        if (k == 0) break;
+        if (f.type == CTL_KCR_WANT) u_want(u, &f);
+        u->greeted = true;
+        memmove(u->in, u->in + k, u->nin - (size_t)k);
+        u->nin -= (size_t)k;
+    }
+    return a < b ? a : b;
+}
+
+/* === the server that takes the zones ============================================================================================================================ */
+
+typedef struct { bool open, begun; uint32_t number; unsigned sub; uint8_t object; int what; uint8_t want[48]; } bneed_t;      /* what: the bucket, or the zone */
+typedef struct {
+    bool on;
+    uint32_t number;
+    char feed[16];
+    unsigned nup;
+    ctl_kca_up_t up[4];
+    /* manifests */
+    bool have, pending;                          /* one is in force; one is being fetched */
+    uint8_t id[48], pend_id[48];
+    krm_root_t root, pend;
+    bool got[KRM_BUCKETS];                       /* of the pending one */
+    uint8_t *bucket[KRM_BUCKETS], *pend_bucket[KRM_BUCKETS];
+    size_t bucket_len[KRM_BUCKETS], pend_len[KRM_BUCKETS];
+    /* zones */
+    bool listed[W_ZONES], held[W_ZONES];
+    uint8_t want[W_ZONES][48], id_of[W_ZONES][48];
+    uint64_t retry;
+    /* the object that comes */
+    uint64_t token;                              /* 0: none */
+    bool done;                                   /* its DONE went out before its END */
+    uint8_t object, oid[48];
+    bneed_t *need;
+    unsigned nopen;                              /* needs that have not ended, and for what */
+    bool zone_open[W_ZONES], bucket_open[KRM_BUCKETS];
+    uint8_t *mem;
+    size_t len, cap;
+    /* what was said */
+    unsigned fresh, links, roots, taken, broke, not_there, deleted, buckets;
+    uint8_t fresh_id[48];
+    int link_up, link_state;
+    char link_text[201];
+    uint64_t fresh_at, root_at;
+} bsub_t;
+static struct {
+    bsub_t s[W_FEEDS];
+    bneed_t need[4096];
+    uint32_t needs, subs;
+    uint64_t last_token;
+    bool greeted, deaf;                          /* deaf: it does not read */
+    uint8_t *in, *out;
+    size_t nin, nout, out_cap;
+    int rd, wr;
+    /* what it does with the next ones */
+    unsigned roots_later, zones_wrong, zones_refused;
+    size_t enough;                               /* DONE after so many octets of a zone; 0: never */
+    unsigned early;                              /* how often it did */
+    bool lazy;                                   /* it asks for no zone */
+    bool deaf_at_zone;                           /* ... and is deaf as soon as one begins */
+    bool gone_ok;                                /* frames for a sub that is gone may come */
+} B;
+
+static void b_put(const uint8_t *p, size_t n) {
+    if (B.nout + n > B.out_cap) CHECK((B.out = realloc(B.out, B.out_cap = 2 * (B.nout + n) + 65536)) != NULL);
+    memcpy(B.out + B.nout, p, n);
+    B.nout += n;
+}
+static void b_write(void) {
+    while (B.nout) {
+        const ssize_t k = write(B.wr, B.out, B.nout);
+        if (k <= 0) return;
+        memmove(B.out, B.out + k, B.nout - (size_t)k);
+        B.nout -= (size_t)k;
+        g_moved++;
+    }
+}
+static bsub_t *b_sub(uint32_t number) {
+    for (unsigned i = 0; i < W_FEEDS; i++) if (B.s[i].on && B.s[i].number == number) return &B.s[i];
+    return NULL;
+}
+static void b_list(void) {
+    uint8_t b[CTL_KCA_SUB_MAX];
+    unsigned n = 0;
+    for (unsigned i = 0; i < W_FEEDS; i++) {
+        const bsub_t *const x = &B.s[i];
+        if (!x->on) continue;
+        const size_t k = ctl_kca_put_sub(b, x->number, x->feed, x->up, x->nup);
+        CHECK(k);
+        b_put(b, k);
+        n++;
+    }
+    b_put(b, ctl_kca_put_subs(b, n));
+}
+static void b_state(const bsub_t *x) {
+    uint8_t b[128];
+    b_put(b, ctl_kca_put_state(b, x->number, x->have ? x->id : NULL));
+}
+/* a feed that is taken, from these upstreams (their numbers, -1 at the end) */
+static bsub_t *b_take(unsigned i, const char *feed, const int *ups) {
+    bsub_t *const x = &B.s[i];
+    CHECK(!x->on);
+    memset(x, 0, sizeof(*x));
+    x->on = true;
+    x->number = ++B.subs;
+    x->link_state = -1;
+    snprintf(x->feed, sizeof(x->feed), "%s", feed);
+    for (; ups[x->nup] >= 0; x->nup++) {
+        snprintf(x->up[x->nup].name, sizeof(x->up[0].name), "%s", U[ups[x->nup]].name);
+        x->up[x->nup].addr = U[ups[x->nup]].addr;
+    }
+    return x;
+}
+static void b_forget(bsub_t *x) {
+    for (unsigned i = 0; i < KRM_BUCKETS; i++) free(x->bucket[i]), free(x->pend_bucket[i]);
+    free(x->mem);
+    for (unsigned i = 0; i < 4096; i++) if (B.need[i].open && B.need[i].sub == (unsigned)(x - B.s)) B.need[i].open = false;
+    memset(x, 0, sizeof(*x));
+}
+
+static bool *b_open_at(bneed_t *n) { return n->object == CTL_KCA_ZONE ? &B.s[n->sub].zone_open[n->what] : &B.s[n->sub].bucket_open[n->what]; }
+static void b_end(bneed_t *n) {
+    CHECK(n->open && *b_open_at(n));
+    *b_open_at(n) = n->open = false;
+    B.s[n->sub].nopen--;
+}
+static void b_need(bsub_t *x, uint8_t object, int what, const uint8_t want[48], const uint8_t *has) {
+    uint8_t b[CTL_KCA_HDR + 400];
+    unsigned i = 0;
+    while (B.need[i].open) CHECK(++i < 4096);
+    B.need[i] = (bneed_t){ .open = true, .number = ++B.needs, .sub = (unsigned)(x - B.s), .object = object, .what = what };
+    memcpy(B.need[i].want, want, 48);
+    CHECK(!*b_open_at(&B.need[i]));
+    *b_open_at(&B.need[i]) = true;
+    x->nopen++;
+    const nm_t z = object == CTL_KCA_ZONE ? nm((unsigned)what) : (nm_t){ .n = 0 };
+    b_put(b, ctl_kca_put_need(b, B.need[i].number, x->number, object, want, has, object == CTL_KCA_ZONE ? z.w : NULL, z.n));
+}
+
+/* the pending manifest has all its buckets */
+static void b_in_force(bsub_t *x) {
+    for (unsigned i = 0; i < KRM_BUCKETS; i++) {
+        if (krm_root_has(&x->pend, i) && x->got[i]) {
+            free(x->bucket[i]);
+            x->bucket[i] = x->pend_bucket[i];
+            x->bucket_len[i] = x->pend_len[i];
+            x->pend_bucket[i] = NULL;
+        } else if (!krm_root_has(&x->pend, i)) {
+            free(x->bucket[i]);
+            x->bucket[i] = NULL;
+        }
+        free(x->pend_bucket[i]);
+        x->pend_bucket[i] = NULL;
+    }
+    x->root = x->pend;
+    memcpy(x->id, x->pend_id, 48);
+    x->have = true;
+    x->pending = false;
+    memset(x->listed, 0, sizeof(x->listed));
+    for (unsigned i = 0; i < KRM_BUCKETS; i++) {
+        krm_bucket_t b;
+        krm_entry_t e;
+        const char *why;
+        if (!krm_root_has(&x->root, i)) continue;
+        CHECK(x->bucket[i] && krm_bucket_open(&b, i, x->bucket[i], x->bucket_len[i], &why));
+        while (krm_bucket_next(&b, &e)) {
+            const int z = nm_no(e.name, e.name_len);
+            CHECK(z >= 0);
+            x->listed[z] = true;
+            memcpy(x->want[z], e.id, 48);
+            if (e.state != KRM_PRESENT) memcpy(x->want[z], x->id_of[z], 48);
+        }
+    }
+    for (unsigned z = 0; z < W_ZONES; z++) if (x->held[z] && !x->listed[z]) x->held[z] = false, x->deleted++;
+    b_state(x);
+}
+/* asks for everything that is missing and not asked for yet */
+static void b_want(bsub_t *x) {
+    if (x->pending) {
+        bool all = true;
+        for (unsigned i = 0; i < KRM_BUCKETS; i++) {
+            if (!krm_root_has(&x->pend, i) || x->got[i]) continue;
+            if (x->have && krm_root_has(&x->root, i) && memcmp(x->root.id[i], x->pend.id[i], 48) == 0) continue;
+            all = false;
+            if (x->bucket_open[i] || x->nopen >= CTL_KCA_NEEDS || g_now.mono < x->retry) continue;
+            b_need(x, CTL_KCA_BUCKET, (int)i, x->pend.id[i], NULL);
+        }
+        if (all) b_in_force(x);
+    }
+    if (!x->have || B.lazy || g_now.mono < x->retry) return;
+    if (x->nopen > CTL_KCA_NEEDS / 2) return;
+    for (unsigned k = 0; k < W_ZONES && x->nopen < CTL_KCA_NEEDS; k++) {
+        const unsigned z = (k * 7 + 3) % W_ZONES;                         /* (in any order) */
+        if (!x->listed[z] || (x->held[z] && memcmp(x->want[z], x->id_of[z], 48) == 0) || ctl_is_zero(x->want[z], 48) || x->zone_open[z]) continue;
+        b_need(x, CTL_KCA_ZONE, (int)z, x->want[z], x->held[z] ? x->id_of[z] : NULL);
+    }
+}
+static void b_done(bsub_t *x, uint8_t result) {
+    uint8_t b[64];
+    b_put(b, ctl_kca_put_done(b, x->token, result));
+    x->taken += result == CTL_KCA_TAKEN;
+}
+
+/* END 0: what is it? */
+static void b_whole(bsub_t *x) {
+    const char *why;
+    uint8_t id[48];
+    if (x->object == CTL_KCA_ROOT) {
+        x->root_at = g_now.mono;
+        CHECK(krm_manifest_id(x->mem, x->len, id) && memcmp(id, x->oid, 48) == 0);           /* (that is what the other side has to see to) */
+        if (B.roots_later) {
+            B.roots_later--;
+            return b_done(x, CTL_KCA_LATER);
+        }
+        CHECK(krm_root_decode(&x->pend, x->mem, x->len, &why));
+        memcpy(x->pend_id, id, 48);
+        x->pending = true;
+        for (unsigned i = 0; i < KRM_BUCKETS; i++) {
+            free(x->pend_bucket[i]);
+            x->pend_bucket[i] = NULL;
+            x->got[i] = false;
+        }
+        x->retry = 0;
+        return b_done(x, CTL_KCA_TAKEN);
+    }
+    bneed_t *const n = x->need;
+    b_end(n);
+    if (x->object == CTL_KCA_BUCKET) {
+        krm_bucket_t b;
+        CHECK(krm_bucket_id(x->mem, x->len, id) && memcmp(id, x->oid, 48) == 0 && memcmp(id, n->want, 48) == 0 && krm_bucket_open(&b, (unsigned)n->what, x->mem, x->len, &why));
+        x->buckets++;
+        if (!x->pending || memcmp(x->pend.id[n->what], id, 48) != 0) return b_done(x, CTL_KCA_LATER);        /* (nobody has a use for it any more) */
+        x->got[n->what] = true;
+        free(x->pend_bucket[n->what]);
+        x->pend_bucket[n->what] = x->mem;
+        x->pend_len[n->what] = x->len;
+        x->mem = NULL;
+        x->cap = 0;
+        return b_done(x, CTL_KCA_TAKEN);
+    }
+    CHECK(ctl_hash1(C, x->mem, x->len, id) == CTL_OK);
+    if (memcmp(id, x->oid, 48) != 0) {
+        x->retry = g_now.mono + CTL_SEC;
+        B.zones_wrong++;
+        return b_done(x, CTL_KCA_WRONG);
+    }
+    if (B.zones_refused) {
+        B.zones_refused--;
+        x->retry = g_now.mono + CTL_SEC;
+        return b_done(x, CTL_KCA_REFUSED);
+    }
+    if (!x->listed[n->what]) return b_done(x, CTL_KCA_REFUSED);
+    x->held[n->what] = true;
+    memcpy(x->id_of[n->what], id, 48);
+    b_done(x, CTL_KCA_TAKEN);
+}
+
+static bool b_quiet;                             /* nothing is asked for in answer to a frame */
+static void b_frame(const ctl_kca_t *f) {
+    if (f->type == CTL_KCA_HELLO) {
+        CHECK(f->version == CTL_KCA_VERSION);
+        B.greeted = true;
+        return;
+    }
+    bsub_t *x = NULL;
+    if (f->type == CTL_KCA_DATA || f->type == CTL_KCA_END) {
+        for (unsigned i = 0; i < W_FEEDS; i++) if (B.s[i].on && B.s[i].token == f->token) x = &B.s[i];
+    } else {
+        x = b_sub(f->sub);
+        CHECK(f->sub <= B.subs);
+        if (f->type == CTL_KCA_BEGIN) {
+            CHECK(f->token == B.last_token + 1);
+            B.last_token = f->token;
+        }
+    }
+    if (!x) {                                    /* a sub that is gone */
+        CHECK(B.gone_ok);
+        return;
+    }
+    switch (f->type) {
+        case CTL_KCA_BEGIN:
+            CHECK(x->token == 0);                /* one at a time */
+            x->token = f->token;
+            x->done = false;
+            x->object = f->object;
+            memcpy(x->oid, f->id, 48);
+            x->len = 0;
+            x->need = NULL;
+            if (f->object == CTL_KCA_ROOT) {
+                x->roots++;
+                return;
+            }
+            for (unsigned i = 0; i < 4096; i++) if (B.need[i].open && B.need[i].number == f->need) x->need = &B.need[i];
+            CHECK(x->need && &B.s[x->need->sub] == x && x->need->object == f->object && !x->need->begun);
+            x->need->begun = true;
+            if (B.deaf_at_zone && f->object == CTL_KCA_ZONE) B.deaf = true;
+            CHECK(f->object == CTL_KCA_ZONE ? nm_no(f->zone, f->zone_len) == x->need->what : memcmp(f->id, x->need->want, 48) == 0);
+            return;
+        case CTL_KCA_DATA:
+            if (x->len + f->len > x->cap) CHECK((x->mem = realloc(x->mem, x->cap = 2 * (x->len + f->len))) != NULL);
+            memcpy(x->mem + x->len, f->data, f->len);
+            x->len += f->len;
+            if (B.enough && x->object == CTL_KCA_ZONE && x->len >= B.enough && !x->done) {
+                b_done(x, CTL_KCA_REFUSED);
+                x->done = true;
+                b_end(x->need);
+                x->listed[x->need->what] = false;                         /* (it is not asked for again) */
+                B.early++;
+            }
+            return;
+        case CTL_KCA_END:
+            if (f->state == CTL_KCA_BROKEN || x->done) {                  /* (an END 0 can cross the DONE) */
+                if (x->need && x->need->open) {
+                    b_end(x->need);
+                    x->broke++;
+                }
+                x->retry = x->done ? x->retry : g_now.mono + CTL_SEC;
+            } else {
+                b_whole(x);
+            }
+            x->token = 0;
+            break;
+        case CTL_KCA_NOT_THERE: {
+            bneed_t *n = NULL;
+            for (unsigned i = 0; i < 4096; i++) if (B.need[i].open && B.need[i].number == f->need) n = &B.need[i];
+            CHECK(n && !n->begun && &B.s[n->sub] == x);
+            b_end(n);
+            x->not_there++;
+            x->retry = g_now.mono + CTL_SEC;
+            break;
+        }
+        case CTL_KCA_FRESH:
+            x->fresh++;
+            x->fresh_at = g_now.mono;
+            memcpy(x->fresh_id, f->id, 48);
+            return;
+        default:
+            x->links++;
+            x->link_up = f->up;
+            x->link_state = f->state;
+            snprintf(x->link_text, sizeof(x->link_text), "%.*s", (int)f->len, (const char *)f->data);
+            return;
+    }
+    if (!b_quiet) b_want(x);
+}
+static void b_turn(void) {
+    static uint8_t t[CTL_KCA_MAX];
+    for (int k = 0; k < 64 && !B.deaf; k++) {
+        if (B.nin < sizeof(t)) {
+            const ssize_t n = read(B.rd, B.in + B.nin, 2 * sizeof(t) - B.nin);
+            if (n > 0) B.nin += (size_t)n, g_moved++;
+            if (n <= 0 && B.nin == 0) break;
+        }
+        ctl_kca_t f;
+        size_t used = 0;
+        for (int n; (n = ctl_kca_next(B.in + used, B.nin - used, CTL_KCA_DAEMON, !B.greeted, &f)) != 0; used += (size_t)n) {
+            CHECK(n > 0);
+            b_frame(&f);
+        }
+        memmove(B.in, B.in + used, B.nin - used);
+        B.nin -= used;
+        if (!used) break;
+    }
+    for (unsigned i = 0; i < W_FEEDS; i++) if (B.s[i].on && !b_quiet) b_want(&B.s[i]);
+    b_write();
+}
+
+/* === the one that is tested ========================================================================================================================================= */
+
+static ctrl_subs_t *R;
+static int g_dir, g_ups, g_fd[64], g_nfd;       /* its state directory; the manager's end of the socket pair; the sockets that it has */
+
+static void r_watch(void *arg, int fd) {
+    CHECK(arg == &B);
+    for (int i = 0; i < g_nfd; i++) if (g_fd[i] == fd) return;
+    CHECK(g_nfd < 64);
+    g_fd[g_nfd++] = fd;
+}
+/* the manager: a socket to this upstream, or none any more */
+static void m_socket(wup_t *u, bool there) {
+    static uint16_t port = 40000;
+    ctl_upmsg_t m = { .gone = !there, .to = u->addr };
+    uint8_t b[CTL_UPMSG_LEN];
+    union { struct cmsghdr h; char room[CMSG_SPACE(sizeof(int))]; } c;
+    struct iovec v = { b, sizeof(b) };
+    struct msghdr h = { .msg_iov = &v, .msg_iovlen = 1 };
+    int p[2] = { -1, -1 }, size = 1 << 20;
+    ctl_upmsg_put(b, &m);
+    if (there) {
+        CHECK(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, p) == 0);
+        for (int i = 0; i < 2; i++) CHECK(setsockopt(p[i], SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)) == 0 && setsockopt(p[i], SOL_SOCKET, SO_RCVBUF, &size, sizeof(size)) == 0);
+        memset(&c, 0, sizeof(c));
+        h.msg_control = &c;
+        h.msg_controllen = sizeof(c);
+        c.h.cmsg_len = CMSG_LEN(sizeof(int));
+        c.h.cmsg_level = SOL_SOCKET;
+        c.h.cmsg_type = SCM_RIGHTS;
+        memcpy(CMSG_DATA(&c.h), &p[0], sizeof(int));
+    }
+    CHECK(sendmsg(g_ups, &h, 0) == sizeof(b));
+    if (p[0] >= 0) close(p[0]);
+    if (u->sock >= 0) close(u->sock);
+    u->sock = p[1];
+    u->client = (ctl_addr_t){ .family = 4, .addr = { 198, 51, 100, 7 }, .port = ++port };
+}
+
+static void r_start(void) {
+    int a[2], b[2], p[2];
+    CHECK(pipe2(a, O_NONBLOCK) == 0 && pipe2(b, O_NONBLOCK) == 0 && socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, p) == 0);
+    R = ctrl_subs_open(C, g_dir, a[0], b[1], p[1], r_watch, &B);
+    CHECK(R);
+    B.wr = a[1];
+    B.rd = b[0];
+    g_ups = p[0];
+    g_nfd = 0;
+}
+/* Both ends of the connection begin again; what the server holds stays */
+static void b_begin(void) {
+    uint8_t h[32];
+    B.greeted = false;
+    B.nin = B.nout = 0;
+    B.last_token = 0;
+    memset(B.need, 0, sizeof(B.need));
+    for (unsigned i = 0; i < W_FEEDS; i++) {
+        B.s[i].nopen = 0;
+        memset(B.s[i].zone_open, 0, sizeof(B.s[i].zone_open));
+        memset(B.s[i].bucket_open, 0, sizeof(B.s[i].bucket_open));
+    }
+    b_put(h, ctl_kca_put_hello(h));
+    b_list();
+    for (unsigned i = 0; i < W_FEEDS; i++) {
+        bsub_t *const x = &B.s[i];
+        if (!x->on) continue;
+        x->token = 0;
+        x->pending = false;
+        x->retry = 0;
+        b_state(x);
+    }
+}
+static void r_stop(void) {
+    const int in = R->in, out = R->out, ups = R->ups;
+    ctrl_subs_free(R);
+    R = NULL;
+    close(in);
+    close(out);
+    close(ups);
+    close(B.rd);
+    close(B.wr);
+    close(g_ups);
+}
+
+/* === time ================================================================================================================================================================== */
+
+static uint64_t g_next;
+static void sooner(uint64_t t) { if (t < g_next) g_next = t; }
+
+static void r_turn(void) {
+    ctrl_subs_read(R);
+    CHECK(ctrl_subs_sockets(R, g_now));
+    for (int i = 0; i < g_nfd; i++) (void)ctrl_subs_dgram(R, g_fd[i], g_now);
+    sooner(ctrl_subs_turn(R, g_now));
+}
+/* what has been sent goes on its way, and what is due arrives */
+static void net_turn(void) {
+    uint8_t d[CTL_DGRAM_MAX + 1];
+    for (int i = 0; i < W_UPS; i++) {
+        ssize_t n;
+        while (U[i].sock >= 0 && (n = recv(U[i].sock, d, sizeof(d), MSG_DONTWAIT)) > 0) {
+            CHECK(n <= CTL_DGRAM_MAX);
+            g_moved++;
+            if (!U[i].cut) net_put(i, true, d, (size_t)n);
+        }
+    }
+    while (g_qn && g_q[g_qh].at <= g_now.mono) {
+        const pkt_t *const p = &g_q[g_qh];
+        wup_t *const u = &U[p->up];
+        g_moved++;
+        if (p->to_server && u->up) ctl_resp_datagram(u->r, g_now, &u->client, &u->addr, p->d, p->len);
+        if (!p->to_server && u->sock >= 0) (void)!send(u->sock, p->d, p->len, MSG_DONTWAIT);
+        g_qh = (g_qh + 1) % W_QUEUE;
+        g_qn--;
+    }
+    if (g_qn) sooner(g_q[g_qh].at);
+}
+
+static void (*g_hook)(void);                     /* after each round */
+static uint64_t g_turns;
+/* everybody has a turn, again and again, until nothing goes on any more; then the clock moves to the next time that somebody waits for, or by us */
+static void run(uint64_t us) {
+    const uint64_t end = g_now.mono + us;
+    while (g_now.mono < end) {
+        for (unsigned rounds = 0, idle = 0;; rounds++) {
+            const uint64_t before = g_moved;
+            CHECK(rounds < 200000);
+            g_next = end;
+            if (R) r_turn();
+            g_turns++;
+            for (int i = 0; i < W_UPS; i++) if (U[i].r) sooner(u_turn(&U[i]));
+            if (R) b_turn();
+            net_turn();
+            if (g_hook) g_hook();
+            if (g_moved != before) continue;
+            if (g_next > g_now.mono) break;
+            if (++idle < 4) continue;
+            g_next = g_now.mono + 100;           /* somebody wants the next turn at once, and nothing moves: time has to */
+            break;
+        }
+        for (unsigned i = 0; i < W_FEEDS; i++) if (B.s[i].on && B.s[i].retry > g_now.mono) sooner(B.s[i].retry);
+        const uint64_t step = g_next < end ? g_next - g_now.mono : end - g_now.mono;
+        g_now.mono += step;
+        g_now.wall += step;
+    }
+}
+
+/* === a test ================================================================================================================================================================= */
+
+static void file_put(int dir, const char *name, const void *p, size_t n) { CHECK(st_write(dir, name, p, n) == CTL_OK); }
+
+static void profile_make(const wup_t *u, profile_t *p) {
+    ctl_sigkey_t k;
+    CHECK(ctl_sig_from_seed(C, u->seed, &k) == CTL_OK);
+    memset(p, 0, sizeof(*p));
+    snprintf(p->name, sizeof(p->name), "%s", u->name);
+    p->addr = u->addr;
+    memcpy(p->pk, k.pk, sizeof(p->pk));
+    memcpy(p->locator, u->loc, sizeof(p->locator));
+    memcpy(p->key_fpr, g_me.h, sizeof(p->key_fpr));
+    p->approved = true;
+    ctl_sig_free(&k);
+}
+static void profile_store_to(const profile_t *p) {
+    cj_out_t o;
+    char path[100];
+    snprintf(path, sizeof(path), "%s/me/servers", g_top);
+    const int d = open(path, O_RDONLY | O_DIRECTORY);
+    cj_out_init(&o, PROFILE_MAX);
+    profile_put(p, &o);
+    CHECK(d >= 0 && !o.bad);
+    file_put(d, p->name, o.p, o.len);
+    cj_out_free(&o);
+    close(d);
+}
+
+static int gone_one(const char *path, const struct stat *st, int type, struct FTW *f) {
+    (void)st;
+    (void)f;
+    return type == FTW_DP ? rmdir(path) : unlink(path);
+}
+static void all_gone(void) { (void)nftw(g_top, gone_one, 16, FTW_DEPTH | FTW_PHYS); }
+
+/* n upstreams that know the one that is tested, and that it knows; none of them runs */
+static void world(unsigned n) {
+    static bool first = true;
+    char path[100];
+    if (first) {
+        CHECK(mkdtemp(g_top) && atexit(all_gone) == 0 && ctl_crypto_new(&C) != CTL_ERR);
+        signal(SIGPIPE, SIG_IGN);
+        t_fake_pq = true;
+        first = false;
+        snprintf(path, sizeof(path), "%s/me", g_top);
+        CHECK(mkdir(path, 0700) == 0 && (g_dir = open(path, O_RDONLY | O_DIRECTORY)) >= 0 && mkdirat(g_dir, "servers", 0700) == 0);
+        g_now = (ctl_now_t){ 1000 * CTL_SEC, 1800000000ULL * CTL_SEC };
+        for (int i = 0; i < W_UPS; i++) {
+            wup_t *const u = &U[i];
+            snprintf(u->dir, sizeof(u->dir), "%s/u%d", g_top, i);
+            CHECK(mkdir(u->dir, 0700) == 0 && (u->dirfd = open(u->dir, O_RDONLY | O_DIRECTORY)) >= 0 && (u->f = calloc(W_FEEDS, sizeof(*u->f))) != NULL);
+        }
+    }
+    g_now.mono += 200 * CTL_SEC;
+    g_now.wall += 200 * CTL_SEC;
+    t_fill(g_seed, sizeof(g_seed));
+    ctl_sig_free(&g_me);
+    CHECK(ctl_sig_from_seed(C, g_seed, &g_me) == CTL_OK);
+    uint8_t k[ST_KEY_LEN];
+    CHECK(st_key_put(C, k, ST_CLIENT_KEY, g_seed, NULL) == CTL_OK);
+    file_put(g_dir, "client.key", k, sizeof(k));
+    memset(&B, 0, sizeof(B));
+    CHECK((B.in = malloc(2 * CTL_KCA_MAX)) != NULL);
+    g_loss = 0;
+    g_delay = 1000;
+    g_qn = 0;
+    b_quiet = false;
+    g_hook = NULL;
+    r_start();
+    for (unsigned i = 0; i < W_UPS; i++) {
+        wup_t *const u = &U[i];
+        wfeed_t *const f = u->f;
+        const int d = u->dirfd;
+        char dir[80];
+        memcpy(dir, u->dir, sizeof(dir));
+        memset(f, 0, W_FEEDS * sizeof(*f));
+        memset(u, 0, sizeof(*u));
+        memcpy(u->dir, dir, sizeof(dir));
+        u->no = (int)i;
+        u->f = f;
+        u->dirfd = d;
+        u->sock = -1;
+        snprintf(u->name, sizeof(u->name), "ns%u", i + 1);
+        u->addr = (ctl_addr_t){ .family = i == 3 ? 6 : 4, .addr = { 192, 0, 2, (uint8_t)(i + 1) }, .port = 954 };
+        t_fill(u->seed, sizeof(u->seed));
+        t_fill(u->loc, sizeof(u->loc));
+        if (i >= n) continue;
+        profile_t p;
+        profile_make(u, &p);
+        profile_store_to(&p);
+        m_socket(u, true);
+    }
+}
+static void world_end(void) {
+    for (int i = 0; i < W_UPS; i++) {
+        u_stop(&U[i]);
+        if (U[i].sock >= 0) close(U[i].sock);
+        U[i].sock = -1;
+    }
+    if (R) r_stop();
+    for (unsigned i = 0; i < W_FEEDS; i++) if (B.s[i].on) b_forget(&B.s[i]);
+    free(B.in);
+    free(B.out);
+    B.in = B.out = NULL;
+}
+
+/* does the sub have exactly the zones that this upstream has? */
+static bool same(const bsub_t *x, const wup_t *u, unsigned feed) {
+    for (unsigned i = 0; i < W_ZONES; i++) {
+        const wz_t *const z = &u->f[feed].z[i];
+        if (z->bad) continue;
+        if (z->there != x->held[i] || (z->there && memcmp(z->id, x->id_of[i], 48) != 0)) return false;
+    }
+    return true;
+}
+static bool r_goes_on(void) {
+    const char *why;
+    if (!ctrl_subs_over(R, &why)) return true;
+    fprintf(stderr, "it has ended: %s\n", why ? why : "-");
+    return false;
+}
+/* where everything is: for whoever looks why a test fails */
+static void dump(void) {
+    for (unsigned i = 0; i < PEERS; i++) {
+        const peer_t *const p = &R->peer[i];
+        if (p->u) fprintf(stderr, "  peer %u: session %d, heads %u, plans %u, fetches %u, \"%s\"\n", i, conn_of(p) != NULL, p->heads, p->plans, p->fetches, ctrl_up_why(p->u));
+    }
+    for (unsigned i = 0; i < R->nsub; i++) {
+        const sub_t *const x = R->sub[i];
+        fprintf(stderr, "  sub %u \"%s\"%s: upstream %u of %u, stated %d, head %d (at %lld), root %d (fetch %d), needs %u (not there %u, buckets %u, zones %u), plan %d of %u at %lld, batch %d at %u (over %d, gave %d), zone %d, out %d, quiet %.1f s, \"%s\"\n",
+                x->number, x->feed, x->gone ? " gone" : "", x->cur, x->nup, x->stated, x->head.at != NULL, (long long)(x->head_at - R->now.mono) / 1000, x->root_is, x->root.f.state, x->nneeds, x->not_there, x->open[CTL_KCA_BUCKET],
+                x->open[CTL_KCA_ZONE], x->plan.at != NULL, x->nplanned, (long long)(x->plan_at - R->now.mono) / 1000, x->batch.state, x->batch_at, x->batch_over, x->batch_gave, x->zone_is, x->out.state, (double)x->quiet / 1e6, x->trouble);
+        for (int k = 0; k < FETCHES; k++) if (x->bucket_need[k]) fprintf(stderr, "    bucket %d: fetch %d, whole %d\n", k, x->bucket[k].f.state, x->bucket[k].whole);
+    }
+    for (unsigned i = 0; i < W_FEEDS; i++) {
+        const bsub_t *const x = &B.s[i];
+        if (x->on) fprintf(stderr, "  server %u: manifest %d, pending %d, needs open %u, token %llu, fresh %u, link %d %d \"%s\", roots %u, buckets %u, taken %u, broke %u, not there %u, deleted %u\n", x->number, x->have, x->pending,
+                           x->nopen, (unsigned long long)x->token, x->fresh, x->link_up, x->link_state, x->link_text, x->roots, x->buckets, x->taken, x->broke, x->not_there, x->deleted);
+    }
+    for (int i = 0; i < W_UPS; i++) if (U[i].up) fprintf(stderr, "  upstream %d: sessions %u, rpcs %llu, gets %llu, handshakes %llu\n", i, ctl_sesstab_count(&U[i].r->sess, -1, 0), (unsigned long long)U[i].rpcs, (unsigned long long)U[i].gets, (unsigned long long)U[i].r->handshakes);
+}
+/* until they are the same, at most so long */
+static bool until_same(const bsub_t *x, const wup_t *u, unsigned feed, uint64_t us) {
+    const uint64_t end = g_now.mono + us;
+    while (!same(x, u, feed) && g_now.mono < end && r_goes_on()) run(20 * CTL_MSEC);
+    if (!same(x, u, feed)) dump();
+    return same(x, u, feed);
+}
+
+#endif

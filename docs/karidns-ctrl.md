@@ -121,6 +121,35 @@ When the note says that the key belongs to a peer already, and that peer is this
 
 ---
 
+## ZONES FROM OTHER SERVERS
+
+A server that takes the zones of a feed from another one (`replicate` in [`karidns.conf(5)`](karidns.md)) is a peer of that server, its **upstream**, with the right `bulk-get`. `karidns-ctrl serve` makes the connection. Its key and the profiles of the upstreams are in the `state-dir` of `remote-control`, in the same files as those of a client, and this command puts them there. It has to run as `user`, to whom the directory belongs:
+
+```sh
+karictl remote enroll --name ns2 --allow bulk-get                   # on the upstream; then on this server:
+su -m karidns-ctrl -c "karidns-ctrl enroll --server 192.0.2.1 --name ns1 --state-dir /var/db/karidns/ctrl"
+```
+
+- **The name** after `--name` is the one that `upstreams` has. Its address in the profile does not count: the connection goes to the one in the configuration.
+- **Nothing has to be started again**: the files are read for every new connection, which is tried 1, 2, 4 ... 60 s after the last one. `rotate` and `reset-clock` work beside a running server in the same way, with `--state-dir`.
+- **Several upstreams** of a feed are used in their order. The next one is used when nothing has come from the one before for 60 s; the ones in front are asked once a minute, and are used again as soon as one of them gives its list of zones.
+- **A change** is here as soon as the upstream says so. Six feeds from the same upstream can wait for that at the same time. With more of them they take turns, and it can take longer until a change is seen: with *n* feeds 30 × (*n* − 5) / *n* seconds at most, that is 9 s with 7 feeds, 15 s with 10, 21 s with 16. When an upstream has been started again, the new connection comes within 30 s.
+- **A transfer that breaks off goes on where it was**, also over a new connection, as long as neither of the two processes has been started again.
+- `karictl zonestatus` says which upstream is in use, or why there is none:
+
+| It says | |
+|---|---|
+| `there is no client.key ...`, `there is no profile of this name ...` | the server was not enrolled there, or not as `user`, or not into this `state-dir` |
+| `the state directory ... must be owned by ...` | `servers/` or `seq/` was made by another user |
+| `no answer: ...` | address, firewall, a clock that is wrong by more than 120 s, a key that is unknown or was revoked there, or the upstream is down. They all look the same |
+| `the last timestamp sent to it is ... ahead of this clock` | the clock of this host was wrong, or is: `karidns-ctrl reset-clock` when it is right |
+| `there is no way to its address` | this host has no route to it |
+| `it has no feed of this name for this server` | `publish-feed` there has another name, or this server is not among its `peers` |
+| `this server does not have the right bulk-get there` | the right was not given with `enroll`, or `permissions-ceiling` there does not have it |
+| `it has no whole manifest of this feed yet` | the upstream has just started, and still reads its zones |
+
+---
+
 ## COMMANDS
 
 `call`
@@ -291,7 +320,7 @@ What a host knows about a server is its profile, one JSON object: `servers/NAME`
 : `client.key`, `servers/NAME`, `seq/`.
 
 `/var/db/karidns/ctrl/`
-: On the server: `server.key`, `peers`, `replay`.
+: On the server: `server.key`, `peers`, `replay`, and `client.key`, `servers/NAME` and `seq/` for the servers that it takes zones from.
 
 `/var/run/karidns/ctrl-admin.sock`
 : On the server: the socket of `karictl remote`.

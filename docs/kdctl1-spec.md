@@ -1185,6 +1185,8 @@ This is the Backend/router pattern of 0.7 (`udp-receive backend`) on a small sca
 | each of these sockets, connected by the manager | CAP_RECV, CAP_SEND, CAP_EVENT |
 | state directory | CAP_LOOKUP, CAP_READ, CAP_WRITE, CAP_SEEK, CAP_CREATE, CAP_FTRUNCATE, CAP_FSYNC, CAP_RENAMEAT_SOURCE, CAP_RENAMEAT_TARGET, CAP_UNLINKAT |
 | replay file | CAP_PREAD, CAP_PWRITE, CAP_FSYNC |
+| state directory once more, to read `client.key` (14.11) | CAP_LOOKUP, CAP_READ, CAP_FSTAT |
+| directories `servers` and `seq` below it: the client's files (7.1, 9, 10) for the servers that zones come from. They are opened, or made, before the sandbox | CAP_LOOKUP, CAP_READ, CAP_WRITE, CAP_SEEK, CAP_CREATE, CAP_FTRUNCATE, CAP_FSYNC, CAP_FSTAT, CAP_FLOCK, CAP_RENAMEAT_SOURCE, CAP_RENAMEAT_TARGET, CAP_UNLINKAT |
 | directory `spool` below it, for the batches of 13.5 and the buckets of large feeds: emptied at every start, nothing in it has to last | CAP_LOOKUP, CAP_READ, CAP_WRITE, CAP_SEEK, CAP_CREATE, CAP_UNLINKAT, CAP_FSTATFS |
 | stdin and stdout (`/dev/null`) | CAP_READ, CAP_FSTAT; CAP_WRITE, CAP_FSTAT |
 | stderr (log pipe) | CAP_WRITE |
@@ -1210,6 +1212,7 @@ In `/var/db/karidns/ctrl`, 0700, owned by `karidns-ctrl`:
 | `server.key` | current seed, optional NEXT seed | temporary file, `fsync`, rename, `fsync` of the directory |
 | `peers` | versioned TLV: name, rights, keys with state and locator, revoked hashes, SHA-384 over everything. A peer that is not approved yet is never in this file | the same |
 | `replay` | fixed-size records in two areas | in place, below |
+| `client.key`, `servers/`, `seq/` | what a client has (docs/karidns-ctrl.md), for the servers that zones come from (14.11). `karidns-ctrl serve` reads them for every handshake, so they can be made and changed while it runs; it writes a profile only when that is as it was read | as the client does |
 
 `replay` has 512 records (256 peers with at most 2 locators each, 10.2) of 64 bytes, in area A and again in area B, each area aligned to 4,096 bytes. A record is `locator (16) || last_ts (8) || seq (8) || reserved (16) || T16(H(the first 48 bytes))`.
 
@@ -1391,6 +1394,7 @@ Names of zones are in wire form and lower case, and stand in a frame only when t
 
 - **A sub that is gone** is no error, because the two directions cross: the Backend skips its frames, and answers none of them. `karidns-ctrl` ends an object of such a sub with END 1.
 - **A new connection** begins with HELLO; the Backend then says SUB for each sub, SUBS, STATE for each sub, and its NEEDs. The end of a pipe ends everything that was under way, as in 14.10, and the Backend keeps its zones.
+- **A server that takes no zones** from others closes the two pipes without a HELLO. That is no error and is not logged: `karidns-ctrl` has nothing to do here then, and remote control and the feeds that it gives go on. An end after the HELLO of the Backend, or a frame that breaks the rules, also as the first one, ends `karidns-ctrl`, and the manager starts both processes with new pipes.
 
 **Rules for both:**
 
@@ -1401,6 +1405,14 @@ Names of zones are in wire form and lower case, and stand in a frame only when t
 - **The upstream in use** is left for the next one after 60 s without FRESH or a DONE 0, whatever the reason; the time stands still while an object is on its way, and goes on from there if it is not taken. The object that is on its way then ends with END 1, every other need of the sub with NOT_THERE, and the root of the new upstream follows. The ones in front of it are asked once a minute, and one of them is used again when it has given a manifest, not when it merely answers: one with the id of the last STATE, or a root that has the right hash.
 - **Sockets.** The manager makes and connects one UDP socket for every address of an upstream, also when several feeds name it, and hands it to `karidns-ctrl` over a one-way socket pair, with the address. SUB has the same address, and `karidns-ctrl` waits for the one of the two that comes later; an address in the profile does not count. The socket pair is there from every start on, also without a feed, and a new `karidns-ctrl` gets all sockets again. **Only a word of the manager closes a socket** (the address with nothing, or with another socket), never a SUBS, because the two ways have no order between them. While an address cannot be connected the manager tries again. A reload that adds or changes a feed needs no new `karidns-ctrl`, and a session with an address that stays goes on.
 - Neither end trusts the other.
+
+**How `karidns-ctrl` asks** (src/ctrld/ctrl_sub.c, ctrl_up.c):
+
+- **REPL_HEAD** has WAIT 30 s. After an answer that is no news and comes before its time, or no answer, the next one goes out after 1 s, then after twice as long each time, 30 s at most. An upstream lets six wait (13.5): with *n* > 6 feeds from one they take turns, each is asked for about once in 30 s, and WAIT is chosen so that a place becomes free every 30/*n* s.
+- **Two transfers at a time** at an upstream, over all feeds: manifests first, then the one that has waited longest. One that breaks off goes on behind its last chunk, also in another session; after three without a chunk the object cannot be had. BUSY, for a plan or an object, means later (1 s to 60 s) and never that something is not there.
+- **What is given to the Backend:** a manifest and a bucket only when they have the id that was asked for. The id of a zone is what the upstream says, and the Backend computes it. A zone that the Backend does not want to its end is skipped, up to 16 MiB; behind that the batch is given up, and the zones that are left are asked for again.
+- **While there is no session** needs stay open: they end with NOT_THERE when the next upstream is used. With only one upstream they, and what is under way, go on when it is back.
+- **A session** is replaced before it is too old (6.4), and when nothing has come for 10 s although something was sent that has to be acknowledged: an upstream that was started again does not know it any more. The old one goes on until the new one has said HELLO. The next try after a failure begins after 1 s, then after twice as long each time, 60 s at most.
 
 ## 15. Logs and counters
 
