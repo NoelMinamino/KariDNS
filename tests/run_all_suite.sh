@@ -650,6 +650,7 @@ register_test "rrl" "sh" "tests/run_glue_truncation_test.sh" "Additional section
 # 7. Catalog Zones (RFC 9432)
 register_test "catalog" "sh" "tests/run_catalog_zone_test.sh" "RFC 9432 Catalog Zone member provisioning"
 register_test "catalog" "sh" "tests/run_catalog_member_transfer_test.sh" "Who may transfer a member of a catalog zone: the allow-transfer of its view, else of options, over TCP, UDP (IXFR) and TLS, also through a view that shares it, as BIND 9.20 (the comparison is a SKIP without named)"
+register_test "catalog" "sh" "tests/run_ctrl_catalog_member_test.sh" "karictl and the remote control channel name the members of a catalog zone: zonestatus, notify, retransfer, reload, rollback as for a secondary zone { }, before the first transfer, in several views, through in-view, beside a database (needs root)"
 register_test "catalog" "sh" "tests/run_cve_coo_test.sh" "RFC 9432 CoO tracking under allocation failure"
 
 # 8. DNSTAP Telemetry Logging
@@ -689,6 +690,10 @@ register_test "core" "sh" "tests/run_phase2_core_audit_test.sh" "Phase 2 Core ar
 register_test "core" "sh" "tests/run_phase2_audit_part2_test.sh" "Phase 2 Security & boundary validation"
 register_test "core" "sh" "tests/run_response_section_order_test.sh" "RFC 1035 Response section ordering"
 register_test "core" "sh" "tests/run_sibling_additional_test.sh" "Sibling zone glue synthesis in Additional section"
+register_test "core" "sh" "tests/run_aa_chain_delegation_test.sh" "The AA bit of a CNAME / DNAME chain that ends in a delegation: AA=1 (RFC 1035 4.1.1), the referral itself AA=0, neither comes from the response cache; the same answers as named 9.20 (compared when it is installed)"
+register_test "core" "sh" "tests/run_rrl_alias_test.sh" "What rate-limit counts an answer for that begins with a DNAME, a CNAME or a wildcard: the owner of the DNAME, as a response wherever the chain ends (NXDOMAIN, loop, YXDOMAIN, delegation, cut, cached, slip); the same as named 9.20 (compared when it is installed)"
+register_test "core" "sh" "tests/run_alias_loop_test.sh" "Loops of CNAMEs and DNAMEs: SERVFAIL with each RR once, a DNAME used twice is in the answer once, a long chain without a loop is no error; the same answers as named 9.20 (compared when it is installed)"
+register_test "core" "sh" "tests/run_additional_auth_chain_test.sh" "additional-from-auth and the CNAME / DNAME chains: yes follows them into the other zones, no and in-domain end them where they leave the zone of the question; the zone of the question decides, karictl reconfig, the value a primary sends; the same answers as named 9.20 with recursion no (compared when it is installed)"
 register_test "core" "sh" "tests/run_multi_instance_test.sh" "Multi-instance isolation & SO_REUSEPORT"
 register_test "core" "sh" "tests/run_forward_zone_test.sh" "RFC 5452 Forward zone upstream resolution & failover"
 register_test "core" "sh" "tests/run_program_zone_test.sh" "Dynamic backend records via program zone plugin"

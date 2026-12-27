@@ -332,6 +332,14 @@ static void test_classify_answers(void) {
     rr_name(&p, SEC_AN, "b.example.test.", 5, "a.example.test.");
     CHECK(classify(&p, "a.example.test.", 1, "example.test.", &r) == IT_RESP_CNAME);
     CHECK(r.cname_loop);
+    /* the same with SERVFAIL (BIND 9.20, KariDNS 0.8): still the loop; without AA it is a SERVFAIL, and so is a chain that does not come back */
+    p.b[3] = (uint8_t)((p.b[3] & 0xF0) | 2);
+    CHECK(classify(&p, "a.example.test.", 1, "example.test.", &r) == IT_RESP_CNAME && r.cname_loop);
+    p.b[2] &= (uint8_t)~0x04;
+    CHECK(classify(&p, "a.example.test.", 1, "example.test.", &r) == IT_RESP_SERVFAIL);
+    pkt_begin(&p, QR | AA | 2, "a.example.test.", 1);
+    rr_name(&p, SEC_AN, "a.example.test.", 5, "b.example.test.");
+    CHECK(classify(&p, "a.example.test.", 1, "example.test.", &r) == IT_RESP_SERVFAIL && r.nanswer == 0);
 
     /* NXDOMAIN (AA) / 権威のない NXDOMAIN は lame */
     pkt_begin(&p, QR | AA | 3, "nx.example.test.", 1);

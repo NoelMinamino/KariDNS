@@ -175,6 +175,15 @@ has "the result line counts the zones" "RESULT.*1 zone(s) read, 0 error(s)"
 has "a clean database is valid" "\[OK\] .* is valid"
 status "exit status 0" 0
 
+echo "== $BACKEND: listen-on is read with the addresses of this host, as karicheck conf does"
+for l in 'listen-on { 127.0.0.1; }; listen-on-v6 { none; };' 'listen-on { localhost; }; listen-on-v6 { none; };'; do
+    conf; sed "s/^options {/& $l/" "$T/k.conf" > "$T/k2.conf"; mv "$T/k2.conf" "$T/k.conf"; run
+    clean "$l gives no finding"
+done
+conf; sed 's/^options {/& listen-on { 203.0.113.9; }; listen-on-v6 { none; };/' "$T/k.conf" > "$T/k2.conf"; mv "$T/k2.conf" "$T/k.conf"; run
+warn "an address that this host does not have" "'203.0.113.9' matches no address of an interface of this host"
+warn "... and then nothing is listened on" "the server would listen nowhere"
+
 echo "== $BACKEND: schema"
 NOEXT=1; db_reset; NOEXT=0
 conf; run

@@ -2775,6 +2775,7 @@ KARIDNS_TOOL_FN int kc_db_main(const char *config_path, const char *view_arg) {
     bool failed = false;
     char *buf = read_file_or_die(config_path, &failed);
     if (failed || !buf) return 1;
+    aml_init_interfaces();                               /* (as check_config(): without them listen-on selects no address, and localhost / localnets nobody) */
     if (parse_named_conf_ext(buf, config_path, &cfg) != 0) {
         dns_diag(DIAG_ERROR, DC_CONF_PARSE_FAILED, config_path, 0, "Syntax error in config file: %s\n", config_path);
         free(buf);

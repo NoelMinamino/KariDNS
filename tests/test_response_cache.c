@@ -1500,6 +1500,118 @@ static void test_rcache_chain_follows_zones(void) {
     printf("  [PASS] a cached chain follows the zones of the view\n");
 }
 
+/* A referral is not stored, neither on its own (AA=0) nor behind a CNAME / DNAME (AA=1, RFC 1035 4.1.1), also when it is cut (TC); an answer beside them is. */
+static void test_rcache_no_referral(void) {
+    printf("[TEST] Shared response cache: referrals, also at the end of a chain...\n");
+    static char text[4096];
+    size_t n = (size_t)snprintf(text, sizeof(text),
+        "a.example. 3600 IN SOA ns.a.example. h.a.example. 1 7200 3600 1209600 3600\n"
+        "a.example. 3600 IN NS ns.a.example.\n"
+        "ns.a.example. 3600 IN A 192.0.2.1\n"
+        "in.a.example. 3600 IN CNAME ns.a.example.\n"
+        "del.a.example. 3600 IN NS ns.del.a.example.\n"
+        "ns.del.a.example. 3600 IN A 192.0.2.2\n"
+        "to.a.example. 3600 IN CNAME x.del.a.example.\n"
+        "two.a.example. 3600 IN CNAME to.a.example.\n"
+        "dn.a.example. 3600 IN DNAME del.a.example.\n"
+        "*.w.a.example. 3600 IN CNAME x.del.a.example.\n"
+        "tobig.a.example. 3600 IN CNAME x.big.a.example.\n");
+    for (int i = 0; i < 30; i++) n += (size_t)snprintf(text + n, sizeof(text) - n, "big.a.example. 3600 IN NS a-name-server-with-a-long-name-%d.example.\n", i);
+    assert(n < sizeof(text));
+    static const struct { const char *qname; uint8_t an; bool aa, tc, hit; } c[] = {
+        { "x.del.a.example.", 0, false, false, false }, { "to.a.example.", 1, true, false, false },  { "two.a.example.", 2, true, false, false }, { "x.dn.a.example.", 2, true, false, false },
+        { "x.w.a.example.", 1, true, false, false },    { "tobig.a.example.", 1, true, true, false }, { "x.big.a.example.", 0, false, true, false }, { "in.a.example.", 2, true, false, true },
+    };
+    glue_world_t *w = calloc(1, sizeof(*w));
+    assert(w);
+    world_load(w, 0, text, "a.example.");
+    world_publish(w, 0, "a.example.");
+    world_finish(w, 1);
+    _Atomic uint64_t *hits = &zone_x_need(&w->ent[0])->obs.wirecache_hits;
+    uint8_t res[4096];
+    for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        const uint64_t h0 = atomic_load(hits);
+        for (int round = 0; round < 3; round++) {
+            int len = world_query(w, 0x7000, c[i].qname, 1, false, res, sizeof(res), 512);
+            assert(len > 12 && (res[3] & 0x0F) == 0 && res[7] == c[i].an);
+            assert(((res[2] & 0x04) != 0) == c[i].aa && ((res[2] & 0x02) != 0) == c[i].tc);
+        }
+        assert(atomic_load(hits) == h0 + (c[i].hit ? 2 : 0));
+    }
+    view_clear_dir(&w->view);
+    zone_arena_destroy(&w->arena[0]);
+    free(w);
+    printf("  [PASS] no referral is stored\n");
+}
+
+/* additional-from-auth no / in-domain: a chain ends where it leaves the zone of the question, whoever has the target, and that answer is cached; a target in a zone of its own below the apex ends it too
+ * and is not cached; DS at the apex is answered by the zone itself although the zone above is here.  What was cached under another value is not served against the value of now. */
+static void test_rcache_chain_stays_in_zone(void) {
+    printf("[TEST] Shared response cache: additional-from-auth no / in-domain and the chains...\n");
+    static char text_a[] =
+        "a.example. 3600 IN SOA ns.a.example. h.a.example. 1 7200 3600 1209600 3600\n"
+        "a.example. 3600 IN NS ns.a.example.\n"
+        "a.example. 3600 IN A 192.0.2.80\n"
+        "ns.a.example. 3600 IN A 192.0.2.1\n"
+        "www.a.example. 3600 IN CNAME a.example.\n"
+        "out.a.example. 3600 IN CNAME host.b.example.\n"
+        "via.a.example. 3600 IN CNAME out.a.example.\n"
+        "below.a.example. 3600 IN CNAME host.kid.a.example.\n"
+        "host.kid.a.example. 3600 IN A 192.0.2.2\n"
+        "dn.a.example. 3600 IN DNAME b.example.\n"
+        "*.wild.a.example. 3600 IN CNAME host.b.example.\n";
+    static char text_up[] =
+        "example. 3600 IN SOA ns.b.example. h.example. 1 7200 3600 1209600 3600\n"
+        "example. 3600 IN NS ns.b.example.\n"
+        "host.b.example. 3600 IN A 192.0.2.99\n"
+        "a.example. 3600 IN NS ns.a.example.\n"
+        "a.example. 3600 IN DS 1 13 2 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n";
+    static char text_k[] =
+        "kid.a.example. 3600 IN SOA ns.a.example. h.a.example. 1 7200 3600 1209600 3600\n"
+        "kid.a.example. 3600 IN NS ns.a.example.\n"
+        "host.kid.a.example. 3600 IN A 192.0.2.99\n";
+    /* an: the answer RRs with the value yes / with no and in-domain; hit: the second answer comes from the cache */
+    static const struct { const char *qname; uint16_t qtype; uint8_t an_yes, an_no; bool hit_yes, hit_no; } c[] = {
+        { "www.a.example.", 1, 2, 2, true, true },          { "out.a.example.", 1, 2, 1, false, true },  { "via.a.example.", 1, 3, 2, false, true },
+        { "below.a.example.", 1, 2, 1, false, false },      { "host.dn.a.example.", 1, 3, 2, false, true }, { "x.wild.a.example.", 1, 2, 1, false, true },
+        { "www.a.example.", 43, 2, 1, false, true },        { "out.a.example.", 5, 1, 1, true, true },
+    };
+    static const additional_from_auth_t values[] = { ADDITIONAL_AUTH_NO, ADDITIONAL_AUTH_YES, ADDITIONAL_AUTH_IN_DOMAIN, ADDITIONAL_AUTH_YES, ADDITIONAL_AUTH_NO };
+    glue_world_t *w = calloc(1, sizeof(*w));
+    assert(w);
+    world_load(w, 0, text_a, "a.example.");
+    world_load(w, 1, text_up, "example.");
+    world_load(w, 2, text_k, "kid.a.example.");
+    world_publish(w, 0, "a.example.");
+    world_publish(w, 1, "example.");
+    world_publish(w, 2, "kid.a.example.");
+    world_finish(w, 3);
+    w->cfg.minimal_responses = MINIMAL_YES;               /* (the addresses of the NS targets depend on the option too) */
+    _Atomic uint64_t *hits = &zone_x_need(&w->ent[0])->obs.wirecache_hits;
+    uint8_t res[4096], first[4096];
+    for (size_t v = 0; v < sizeof(values) / sizeof(values[0]); v++) {      /* (neither the version of the zone nor the generation of the configuration changes) */
+        w->cfg.additional_from_auth = values[v];
+        const bool yes = values[v] == ADDITIONAL_AUTH_YES;
+        for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+            (void)world_query(w, 0x7000, c[i].qname, c[i].qtype, false, res, sizeof(res), 512);
+            const uint64_t h0 = atomic_load(hits);
+            int len = world_query(w, 0x7000, c[i].qname, c[i].qtype, false, res, sizeof(res), 512);
+            assert(len > 12 && (res[3] & 0x0F) == 0 && (res[2] & 0x06) == 0x04);
+            assert(res[7] == (yes ? c[i].an_yes : c[i].an_no));
+            assert(atomic_load(hits) == h0 + ((yes ? c[i].hit_yes : c[i].hit_no) ? 1 : 0));
+            /* the same octets without the cache */
+            memcpy(first, res, (size_t)len);
+            const uint64_t gen = atomic_exchange(&w->arena[0].ver.generation, zone_data_generation_next());
+            assert(world_query(w, 0x7000, c[i].qname, c[i].qtype, false, res, sizeof(res), 512) == len && memcmp(first, res, (size_t)len) == 0);
+            atomic_store(&w->arena[0].ver.generation, gen);
+        }
+    }
+    view_clear_dir(&w->view);
+    for (int i = 0; i < 3; i++) zone_arena_destroy(&w->arena[i]);
+    free(w);
+    printf("  [PASS] the chain stays in its zone, cached or not\n");
+}
+
 /* An NS / MX target that no zone here holds: the answer without its address is cached when the version of the zone watches the target (a zone that comes later then changes the generation:
  * test_db_registry.c), and only then.  Not watched: a version made while additional-from-auth was not yes, and the targets past the first 256 of a zone. */
 static void test_rcache_unwatched_target_not_cached(void) {
@@ -2356,6 +2468,8 @@ int main(void) {
     test_wire_cache_observatory_counters();
     test_rcache_cross_zone_cname_not_cached();
     test_rcache_chain_follows_zones();
+    test_rcache_chain_stays_in_zone();
+    test_rcache_no_referral();
     test_rcache_unwatched_target_not_cached();
     test_rcache_cut_additional_not_cached();
     test_rcache_wildcard_mark_kept();

@@ -65,16 +65,27 @@ kari_log_tail() {
 # karidns runs as supervisor + backend + frontend routers + broker, so killing
 # only $! would leave the children behind. Each process is stopped before its
 # children are listed, so it cannot fork new ones while the tree is walked.
+# It returns when they are gone (at most 10 s): a killed process keeps its sockets and locks until its exit is done, which takes a moment on a busy host, and
+# a server that is started meanwhile meets the old control socket ("Another KariDNS instance is already running", CI 52077280461) or the old lock.
 kari_kill_tree() {
+    local _kt_n
+    _kt_list=""
+    _kari_kill_walk "$@"
+    _kt_n=0
+    while [ -n "$_kt_list" ] && [ "$_kt_n" -lt 200 ] && ps -o stat= -p "$_kt_list" 2>/dev/null | grep -qv '^ *Z'; do sleep 0.05; _kt_n=$((_kt_n + 1)); done
+    return 0
+}
+_kari_kill_walk() {
     local _kt_pid
     for _kt_pid in "$@"; do
         case "$_kt_pid" in ''|*[!0-9]*) continue ;; esac
         kill -STOP "$_kt_pid" 2>/dev/null || continue
-        kari_kill_tree $(pgrep -P "$_kt_pid" 2>/dev/null)
+        _kari_kill_walk $(pgrep -P "$_kt_pid" 2>/dev/null)
         # (a process that was already on its way out when it was stopped -- SIGKILLed a moment before, listed by kari_conf_pids() while it exited -- is a
         # zombie or gone by now and kill says ESRCH.  That is the outcome wanted; a non-zero status here ended a caller under set -e, e.g.
         # `[ -n "$PID" ] && kari_kill_tree "$PID"` as the last command of an AND list: run_secondary_store_test.sh "stopped ... under set -e")
         kill -9 "$_kt_pid" 2>/dev/null || true
+        _kt_list="${_kt_list:+$_kt_list,}$_kt_pid"
     done
     return 0
 }

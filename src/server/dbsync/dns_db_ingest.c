@@ -7919,6 +7919,9 @@ typedef struct {
   size_t cap, len;
   int matches;
   const server_config_t *cfg;   /* B7a: for the ceiling lines of one zone; valid inside the read section of db_ingest_status() */
+  const zone_db_snapshot_t *snap; /* one zone: its views, and which of them the registry had the zone of (seen, by their number; NULL: no memory) */
+  bool *seen;
+  int more;                     /* ... and the views that there was no room for */
 } status_ctx_t;
 
 static void st_append(status_ctx_t *c, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -8026,18 +8029,41 @@ static void signer_status(status_ctx_t *c, uint16_t flags, bool in_memory) {
     st_append(c, "  signer-wait: serving a version the signer has not signed yet (no signed version was here to keep; it is served as it is until the signer signs it)\n");
 }
 
+static const char *shadow_why(uint8_t by) {
+  return by == DBREG_SH_CATALOG ? " (hidden by a catalog member)" : by == DBREG_SH_VIEW ? " (the view says \"database none;\")" : " (hidden by a zone in karidns.conf)";
+}
+
+/* The end of what one view says about a zone, which began at `from`: the lines stay when all of them fit, else the view is only counted (db_ingest_status() says how many).  The first one always
+ * stays, cut if need be. */
+static void st_view_end(status_ctx_t *c, size_t from) {
+  if (c->more == 0 && (from == 0 || c->len + 1 < c->cap)) return;
+  c->out[from] = '\0';
+  c->len = from;
+  c->more++;
+}
+
+static void status_zone(status_ctx_t *c, const char *view, const dbreg_zone_t *z);
 static bool status_cb(void *ud, const char *view, const dbreg_zone_t *z) {
   status_ctx_t *c = ud;
   if (c->view && strcasecmp(c->view, view) != 0) return true;
   if (!domain_names_match_ci(z->name, c->zone)) return true;
   c->matches++;
+  for (size_t v = 0; c->seen && v < c->snap->view_count; v++)
+    if (c->snap->views[v].name && strcasecmp(c->snap->views[v].name, view) == 0) c->seen[v] = true;
+  const size_t from = c->len;
+  status_zone(c, view, z);
+  st_view_end(c, from);
+  return true;
+}
+
+static void status_zone(status_ctx_t *c, const char *view, const dbreg_zone_t *z) {
   const char *st = z->shadowed ? "shadowed" : (z->last_result == DBREG_REJECTED ? "rejected" : "applied");
   st_append(c, "zone %s view %s: source id %lld, serial %u, status %s", z->name, view, (long long)z->source_id,
             zdir_entry(z) ? (zdir_entry(z)->is_secondary ? atomic_load_explicit(&zdir_entry(z)->serial, memory_order_relaxed) : zdir_serial(z)) : zdir_serial(z), st);
-  if (z->shadowed) st_append(c, z->shadow_by == DBREG_SH_CATALOG ? " (hidden by a catalog member)" : z->shadow_by == DBREG_SH_VIEW ? " (the view says \"database none;\")" : " (hidden by a zone in karidns.conf)");
+  if (z->shadowed) st_append(c, "%s", shadow_why(z->shadow_by));
   if (z->last_result == DBREG_REJECTED && zdir_entry(z)) st_append(c, " (serving the last good version, serial %u)", zdir_serial(z));
   if (!zdir_entry(z)) st_append(c, z->digest && atomic_load_explicit(&z->state, memory_order_relaxed) != ZDIR_ST_ERROR
-                                       ? " (the data is out of memory: it is read when a query needs it)" : " (no version loaded)");
+                                       ? (z->shadowed ? " (the data is out of memory)" : " (the data is out of memory: it is read when a query needs it)") : " (no version loaded)");
   {
     char errtxt[192];
     if (dbreg_err_get_locked(view, z->name, (z->kind & ZDIR_K_STORED) ? z->zid : 0xFFFFFFFFu, errtxt, sizeof(errtxt))) st_append(c, ", last error: %s", errtxt);
@@ -8059,7 +8085,25 @@ static bool status_cb(void *ud, const char *view, const dbreg_zone_t *z) {
     st_append(c, "  previous version kept for rollback: serial %u, %llu bytes\n", atomic_load_explicit(&zone_xr(zdir_entry(z))->prev_serial, memory_order_relaxed),
               (unsigned long long)atomic_load_explicit(&zone_xr(zdir_entry(z))->prev_bytes, memory_order_relaxed));
   if (zdir_entry(z)) settings_status(c, zdir_entry(z));
-  return true;
+}
+
+/* a zone that the view has in the zone store only (no registry element: it is not in memory) */
+static void status_stored(status_ctx_t *c, const char *zone, const dbreg_info_t *i) {
+  dbdir_rec_t rr;
+  const bool has_rr = dbdir()->rec_get(i->view, zone, &rr);
+  const char *const why = i->shadowed ? shadow_why(i->shadow_by) : "";
+  st_append(c, "zone %s view %s: source id %lld, ", zone, i->view, (long long)i->source_id);
+  if (has_rr && rr.state == STORE_STATE_KNOWN) {       /* 0.7 WP7b: the reconcile has the zone, its body is not here yet */
+    if (i->shadowed) st_append(c, "status shadowed%s (in the zone store without a body, not in memory)\n", why);
+    else st_append(c, "in the zone store without a body yet (not in memory; %s): the body is fetched in the background, or when a query asks for it\n",
+                   (rr.flags & STORE_F_REJECTED_NEW) ? "refused: the loader cannot read it or the Backend rejected it; asked for again when the database says another version, and one over a limit when the configuration changes" : "asked for");
+  } else {
+    st_append(c, "serial %u, status %s%s (in the zone store, not in memory%s)%s%s%s\n", (unsigned)i->serial, i->shadowed ? "shadowed" : i->last_result == DBREG_REJECTED ? "rejected" : "applied", why,
+              i->shadowed ? "" : ": it is attached when a query needs it",
+              has_rr && (rr.flags & STORE_F_STALE) ? "; the database has another version, its body is fetched in the background" : has_rr && (rr.flags & STORE_F_SIGNER_HELD) ? "; the database has another version, which waits for the signer (signer-wait)" : "",
+              i->error[0] ? ", last error: " : "", i->error);
+  }
+  if (has_rr) signer_status(c, rr.state == STORE_STATE_KNOWN ? rr.flags : (uint16_t)(rr.flags & STORE_F_SIGNER_UNSIGNED), false);      /* (the stored line says the hold already) */
 }
 
 /* karictl dbstatus is polled by scripts and operators; the count of the zones in memory walks the whole registry under its lock (O(N)), so it is done at most once
@@ -8097,15 +8141,20 @@ size_t db_ingest_status(const char *zone, const char *view, char *out, size_t ca
   ing_cfg_t snap;
   snapshot_cfg(&snap);
   if (!snap.enabled) return 0;
-  status_ctx_t c = { zone, view, out, cap, 0, 0, NULL };
+  status_ctx_t c = { .zone = zone, .view = view, .out = out, .cap = cap };
   if (zone) {
+    enum { MORE_ROOM = 160 };                            /* kept for the line that says how many views are not shown */
     dbreg_cursor_t cur;
     memset(&cur, 0, sizeof(cur));
+    zone_db_snapshot_t *const zsnap = acquire_retained_zone_snapshot();
+    c.snap = zsnap;
+    c.seen = zsnap ? calloc(zsnap->view_count + 1, sizeof(*c.seen)) : NULL;
+    if (cap > 2 * MORE_ROOM) c.cap = cap - MORE_ROOM;
     rcu_aux_read_lock();                                 /* the entries' settings blocks are read */
     c.cfg = acquire_config_snapshot();
     (void)dbreg_walk(&cur, status_cb, &c);
     rcu_aux_read_unlock();
-    if (c.matches == 0 && dbdir()) {                     /* 0.7 S3: a zone of the store that is not in memory has no registry element: one index lookup per view, no attach */
+    if (zsnap && dbdir()) {                              /* 0.7 S3: a zone of the store that is not in memory has no registry element: one index lookup per view, no attach */
       char canon[260];
       snprintf(canon, sizeof(canon), "%s", zone);
       size_t cl = strlen(canon);
@@ -8113,22 +8162,20 @@ size_t db_ingest_status(const char *zone, const char *view, char *out, size_t ca
         canon[cl] = '.';
         canon[cl + 1] = '\0';
       }
-      dbreg_info_t info[8];
-      int ni = dbreg_find_info(view, canon, info, 8);
-      for (int i = 0; i < ni && i < 8; i++) {
+      for (size_t v = 0; v < zsnap->view_count; v++) {
+        const char *const vn = zsnap->views[v].name;
+        dbreg_info_t info;
+        if (!vn || (view && strcasecmp(vn, view) != 0) || (c.seen && c.seen[v]) || dbreg_find_info(vn, canon, &info, 1) <= 0 || !info.store_state) continue;
         c.matches++;
-        dbdir_rec_t rr;
-        const bool has_rr = dbdir()->rec_get(info[i].view, canon, &rr);
-        if (has_rr && rr.state == STORE_STATE_KNOWN)         /* 0.7 WP7b: the reconcile has the zone, its body is not here yet */
-          st_append(&c, "zone %s view %s: source id %lld, in the zone store without a body yet (not in memory; %s): the body is fetched in the background, or when a query asks for it\n", canon, info[i].view,
-                    (long long)info[i].source_id, (rr.flags & STORE_F_REJECTED_NEW) ? "refused: the loader cannot read it or the Backend rejected it; asked for again when the database says another version, and one over a limit when the configuration changes" : "asked for");
-        else
-          st_append(&c, "zone %s view %s: source id %lld, serial %u, status %s (in the zone store, not in memory: it is attached when a query needs it)%s%s%s\n", canon, info[i].view,
-                    (long long)info[i].source_id, (unsigned)info[i].serial, info[i].last_result == DBREG_REJECTED ? "rejected" : "applied", has_rr && (rr.flags & STORE_F_STALE) ? "; the database has another version, its body is fetched in the background" : has_rr && (rr.flags & STORE_F_SIGNER_HELD) ? "; the database has another version, which waits for the signer (signer-wait)" : "",
-                    info[i].error[0] ? ", last error: " : "", info[i].error);
-        if (has_rr) signer_status(&c, rr.state == STORE_STATE_KNOWN ? rr.flags : (uint16_t)(rr.flags & STORE_F_SIGNER_UNSIGNED), false);      /* (the stored line says the hold already) */
+        const size_t from = c.len;
+        status_stored(&c, canon, &info);
+        st_view_end(&c, from);
       }
     }
+    free(c.seen);
+    if (zsnap) release_zone_snapshot(zsnap);
+    c.cap = cap;
+    if (c.more > 0) st_append(&c, "%s... %d more view(s) know the zone; there is no room for them here: name a view (dbstatus <zone> <view>)\n", c.len > 0 && out[c.len - 1] != '\n' ? "\n" : "", c.more);
     if (c.matches == 0) st_append(&c, "zone %s: not in the database registry\n", zone);
     return c.len;
   }
