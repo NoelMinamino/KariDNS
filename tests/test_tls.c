@@ -1399,7 +1399,7 @@ static void test_sup_client(void) {
   g_tls_cli.ctl_fd = ctl;
   child_sup_start_all();
   CHECK(SUP_UNTIL(v64(&g_tls_cli.shm->reloads) == 1 && logged("peer 'bad'") == 1 && logged("client up"), 10000));
-  CHECK(logged("client up, places 48, nofile 128, bells 1") == 1);
+  CHECK(logged("client up, places 48, nofile 160, bells 1") == 1);
   CHECK(logged("peer 'name': bit 1, 1 files for 4, check 2, host 'p.example.test', ca 1, missing 0") == 1);
   CHECK(logged("peer 'addr': bit 4, 1 files for 4, check 3, host '', ca 1, missing 0") == 1);
   const bool sys = access("/etc/ssl/cert.pem", R_OK) == 0;      /* (FreeBSD 14 has it only with ca_root_nss) */
