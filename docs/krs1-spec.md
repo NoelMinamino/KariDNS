@@ -186,7 +186,7 @@ The text says what a secondary **receives** from a server for the zone (the sett
 - What a statement of the configuration says and the text cannot is written as something that lets in nobody whom the server refuses. `allow-transfer` lists with a negated key all become `none`, and so does `{ !192.0.2.1; key "k"; }` without `transfer-acl-match`: such lists have one content id, although the server itself tells them apart.
 - The text is never empty: `additional-from-auth` is always there. So a zone of a server always has a SETTINGS item, also one for which nothing is configured, and "nothing written" and "the defaults written out" are one content. **Only a zone file by itself, without a server, has a stream without SETTINGS**, and a receiver MUST refuse a zone from another server that has none.
 - An `allow-transfer` that stands only in `options` or in the view is not in the text (unless the zone has a `tsig-key`), as if it was written nowhere: the secondary has its own. For the other statements the value in force is written, whoever wrote it.
-- The same clients can be described in several ways that are not made equal: `{ !192.0.2.1; key "k"; }` and `{ key "k"; !192.0.2.1; }` are the same here (keys stand behind the addresses), `{ 192.0.2.0/25; 192.0.2.128/25; }` and `{ 192.0.2.0/24; }` are not.
+- The same clients can be described in several ways that are not made equal: `{ !192.0.2.1; 192.0.2.0/24; key "k"; }` and `{ key "k"; !192.0.2.1; 192.0.2.0/24; }` are the same here (keys stand behind the addresses), `{ 192.0.2.0/25; 192.0.2.128/25; }` and `{ 192.0.2.0/24; }` are not.
 
 Only these statements can be there, in this order, each at most once, each on one line that ends in 0x0A:
 
