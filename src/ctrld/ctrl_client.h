@@ -51,6 +51,7 @@ typedef struct {
     ctl_addr_t local;
     uint64_t step;                               /* of the clock */
     uint64_t refused;                            /* ICMP errors that came: anybody can send one, so they decide nothing */
+    uint64_t too_large;                          /* datagrams that this host did not send: the way to the server has a smaller MTU */
     bool up;
     bool last;                                   /* the server has closed the session; what came before that can be read until the next cl_pump() */
     ctl_session_t s;

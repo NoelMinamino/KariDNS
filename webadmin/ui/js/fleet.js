@@ -100,6 +100,14 @@ export function createFleet({ api, store, timers, interval = 15 }) {
     }
     throw changed();
   };
+  // Profiles that have changed (an answer had them, sealed) go into the list as it is now -> its servers; null: there is no list any more.  The service confirms a new key of a server
+  // only when the profile comes back to it, and only what was saved here comes back.
+  const keepChanged = (changed) => onLatest(async (text) => {
+    if (text === null) return null;
+    const r = await api.post('/fleet/changes', { sealed: text, changed });
+    if (r.sealed === text) sealed = text;                              // (another tab was faster: this one goes on with its list)
+    return r;
+  });
   return {
     has: () => sealed !== null,
 
@@ -126,15 +134,21 @@ export function createFleet({ api, store, timers, interval = 15 }) {
 
     exportText: async () => `${JSON.stringify(await api.post('/fleet/export', { sealed }))}\n`,
 
-    // ops: { add: [entry], update: [entry], remove: [id] } -> the servers; the first add makes the list
+    // ops: { add: what enroll() gave, update: [entry], remove: [id] } -> the servers; the first add makes the list
     change: (ops) => onLatest((text) => {
       if (text === null && !ops.add) throw changed();                  // (another tab threw the list away)
-      return api.post('/fleet/seal', text === null ? { servers: ops.add } : { sealed: text, ...ops });
+      return api.post('/fleet/seal', { ...(text === null ? {} : { sealed: text }), ...ops });
     }),
 
-    exec: (servers, action, zone) => api.post('/fleet/exec', { sealed, servers, action, ...(zone ? { zone } : {}) }),
+    // { id, name, endpoint, notes, code } -> { sealed (for change({ add })), id, approved, fingerprint }
+    enroll: (server) => api.post('/fleet/enroll', server),
+    key: async () => (await api.get('/fleet/key')).fingerprint,
+    keepChanged,
 
-    // The state of the servers until the returned function is called.  on: { status(doc), problem(ApiProblem), end() }: end: the session is over.
+    exec: (servers, action, zone, view) => api.post('/fleet/exec', { sealed, servers, action, ...(zone ? { zone } : {}), ...(view ? { view } : {}) }),
+
+    // The state of the servers until the returned function is called.  on: { status(doc), list(servers), problem(ApiProblem), end() }: list: profiles have changed and were saved;
+    // end: the session is over.
     watch(on) {
       const stop = new AbortController();
       const { signal } = stop;
@@ -142,10 +156,21 @@ export function createFleet({ api, store, timers, interval = 15 }) {
       let polls = 0;
       let over = false;
       const finish = () => { if (!over) { over = true; stop.abort(); on.end(); } };
+      const said = async (doc) => {
+        on.status(doc);
+        if (!doc.changed) return;
+        try {
+          const servers = await keepChanged(doc.changed);
+          if (servers && !signal.aborted) on.list(servers);
+        } catch (e) {
+          // (the next round has them again.  Another tab is at it, or the session is over: the next question tells)
+          if (!signal.aborted && e.code !== 'list-changed' && e.status !== 401 && !e.otherPrincipal) on.problem(e);
+        }
+      };
       const poll = async () => {
         try {
           const doc = await api.post('/fleet/status', { sealed });
-          if (!signal.aborted) on.status(doc);
+          if (!signal.aborted) await said(doc);
         } catch (e) {
           if (signal.aborted) return;
           if (e.status === 401 || e.otherPrincipal) { finish(); return; }
@@ -160,6 +185,8 @@ export function createFleet({ api, store, timers, interval = 15 }) {
         const mine = new AbortController();
         const leave = () => mine.abort();
         signal.addEventListener('abort', leave, { once: true });
+        const used = sealed;                                           // (the list this stream asks with, for as long as it is open)
+        const saved = () => { if (sealed !== used) leave(); };         // ... so a new one needs a new stream, once
         const heard = () => { timers.clearTimeout(timer); timer = timers.setTimeout(leave, (interval + ROUND) * 1000); };
         try {
           heard();
@@ -169,7 +196,7 @@ export function createFleet({ api, store, timers, interval = 15 }) {
             await readEvents(res.body, (name, data) => {
               if (signal.aborted) return;
               heard();
-              if (name === 'status') on.status(data);
+              if (name === 'status') said(data).then(saved, leave);
               else if (name === 'problem') on.problem(new ApiProblem({ status: 0, ...data }));
               // (`end`: the session this stream was opened with is over.  Another tab may have made a new one: the question below tells)
             });
@@ -178,7 +205,7 @@ export function createFleet({ api, store, timers, interval = 15 }) {
           timers.clearTimeout(timer);
           signal.removeEventListener('abort', leave);
         }
-        if (!signal.aborted) await poll();
+        if (!signal.aborted) await (sealed === used ? poll() : live());
       };
       live();
       return () => { over = true; stop.abort(); timers.clearTimeout(timer); };
