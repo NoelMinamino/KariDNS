@@ -94,6 +94,52 @@ static void hook_forbidden(ctrl_serve_t *s) {
  * or in part, and says in the log how it went */
 #include "../../tests/ctrl_bulk_object.h"
 static struct { uint8_t *data; ctl_bulk_desc_t d; uint64_t have; bool busy; } B;
+/* What the rate of a transfer depends on, from its start to its end: said in the log behind the end, for whoever looks for the reason of a slow one.  waits: turns that ended because their time
+ * was over, late: how much later than asked for (microseconds); window, rtt: sums over the turns with something in flight, of the session that has sent most */
+static struct { uint64_t mono, cpu, sent, full, turns, waits, late, late_max, seen, window, rtt; } M;
+static uint64_t hook_cpu(void) {
+    struct rusage u;
+    if (getrusage(RUSAGE_SELF, &u) != 0) return 0;
+    return (uint64_t)(u.ru_utime.tv_sec + u.ru_stime.tv_sec) * CTL_SEC + (uint64_t)(u.ru_utime.tv_usec + u.ru_stime.tv_usec);
+}
+static const ctl_cc_t *hook_cc(const ctrl_serve_t *s, uint64_t *packets) {
+    const ctl_session_t *x = NULL;
+    for (int i = 0; i < CTL_SESSIONS; i++) if (s->r->sess.s[i] && (!x || s->r->sess.s[i]->conn.next_pn > x->conn.next_pn)) x = s->r->sess.s[i];
+    *packets = x ? x->conn.next_pn : 0;
+    return x ? &x->conn.cc : NULL;
+}
+static void hook_measure(const ctrl_serve_t *s) {
+    memset(&M, 0, sizeof(M));
+    M.mono = serve_now().mono;
+    M.cpu = hook_cpu();
+    M.sent = s->tx_session;
+    M.full = s->tx_full;
+}
+/* the wait of a turn is over: until: when it had to be, n: what kevent() said */
+static void hook_waited(const ctrl_serve_t *s, uint64_t until, int n) {
+    uint64_t packets;
+    const ctl_cc_t *const c = hook_cc(s, &packets);
+    const uint64_t now = serve_now().mono;
+    M.turns++;
+    if (n == 0 && now > until) {
+        M.waits++;
+        M.late += now - until;
+        if (now - until > M.late_max) M.late_max = now - until;
+    }
+    if (!c || !c->flight_n) return;
+    M.seen++;
+    M.window += c->cwnd;
+    M.rtt += c->srtt;
+}
+static void hook_measured(const ctrl_serve_t *s) {
+    uint64_t packets;
+    const ctl_cc_t *const c = hook_cc(s, &packets);
+    const uint64_t seen = M.seen ? M.seen : 1;
+    ctrl_log(LOG_NOTICE, "test: numbers: %.2f s, %.2f s of CPU, %llu datagrams, %llu without room in the pipe, %llu turns, %llu waits on average %llu us late (at most %llu); window %llu, rtt %llu us (least %llu) on average; of the "
+             "session: %llu packets, %llu lost, %llu loss events", (double)(serve_now().mono - M.mono) / 1e6, (double)(hook_cpu() - M.cpu) / 1e6, (unsigned long long)(s->tx_session - M.sent), (unsigned long long)(s->tx_full - M.full),
+             (unsigned long long)M.turns, (unsigned long long)M.waits, (unsigned long long)(M.late / (M.waits ? M.waits : 1)), (unsigned long long)M.late_max, (unsigned long long)(M.window / seen),
+             (unsigned long long)(M.rtt / seen), (unsigned long long)(c ? c->min_rtt : 0), (unsigned long long)packets, (unsigned long long)(c ? c->lost_packets : 0), (unsigned long long)(c ? c->congestion_events : 0));
+}
 static int hook_put_read(void *arg, uint64_t off, uint8_t *p, size_t n) {
     (void)arg;
     memcpy(p, B.data + off, n);
@@ -117,10 +163,11 @@ static int hook_get_open(void *arg, const char *peer, const uint8_t id[CTL_HASH_
     d->total_len = o->size;
     *io = (ctl_bulk_io_t){ bulk_object_read, NULL, o };
     *obj = o;
-    return ctl_bulk_describe(((ctrl_serve_t *)arg)->c, io, d);
+    const int rc = ctl_bulk_describe(((ctrl_serve_t *)arg)->c, io, d);
+    hook_measure(arg);
+    return rc;
 }
 static int hook_put_open(void *arg, const char *peer, const ctl_bulk_desc_t *d, ctl_bulk_io_t *io, void **obj, uint64_t *have) {
-    (void)arg;
     (void)peer;
     if (B.busy || d->total_len > BULK_OBJECT_MAX) return CTL_ERR_BUSY;
     *have = B.data ? ctl_bulk_resume_at(d, &B.d, B.have) : 0;
@@ -132,11 +179,11 @@ static int hook_put_open(void *arg, const char *peer, const ctl_bulk_desc_t *d, 
     B.busy = true;
     *io = (ctl_bulk_io_t){ hook_put_read, hook_put_write, NULL };
     *obj = &B;
+    hook_measure(arg);
     return CTL_OK;
 }
 static void hook_bulk_end(void *arg, void *obj, ctl_bulk_result_t result, uint64_t resume) {
     static const char *const R[] = { "running", "complete", "partial", "aborted" };
-    (void)arg;
     if (obj == &B) {
         B.busy = false;
         B.have = resume;
@@ -144,6 +191,7 @@ static void hook_bulk_end(void *arg, void *obj, ctl_bulk_result_t result, uint64
         free(obj);
     }
     ctrl_log(LOG_NOTICE, "test: bulk %s ended: %s, resume at %llu", obj == &B ? "put" : "get", R[result], (unsigned long long)resume);
+    hook_measured(arg);
 }
 static void hook_bulk(ctrl_serve_t *s) {
     static ctrl_bulk_type_t t = { .type = CTL_BULK_TYPE_TEST, .right_get = CTL_R_READ, .right_put = CTL_R_NOTIFY, .total_max = BULK_OBJECT_MAX, .get_open = hook_get_open, .put_open = hook_put_open,
@@ -579,6 +627,9 @@ void serve_turn(ctrl_serve_t *s) {
     const uint64_t t = serve_now().mono, wait = next > t ? next - t : 0;
     const struct timespec ts = { (time_t)(wait / CTL_SEC), (long)(wait % CTL_SEC * 1000) };
     const int n = kevent(s->kq, NULL, 0, ev, 32, &ts);
+#ifdef KARIDNS_CTRL_TEST
+    hook_waited(s, t + wait, n);
+#endif
     if (n < 0 && errno != EINTR) {
         ctrl_log(LOG_ERR, "kevent: %s", strerror(errno));
         return serve_end(s, 1);
