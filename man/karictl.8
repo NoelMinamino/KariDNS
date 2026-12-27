@@ -2392,13 +2392,14 @@ that host has used it, its address and the fingerprint of its key are shown, and
 the question whether to let it in is asked on the terminal: only \fBy\fR or
 \fByes\fR is a yes. \fB\-\-allow\fR: \fBread\fR (the default), \fBreload\fR,
 \fBreload\-zone\fR, \fBreconfig\fR, \fBnotify\fR, \fBretransfer\fR,
-\fBrollback\fR. With the fingerprint or the public key of the peer given in
-advance (\fBkaridns\-ctrl keygen\fR shows it) there is no question, and another
-key is refused. Without a terminal and without a fingerprint the command is
-refused. A note is shown when \fBpermissions\-ceiling\fR does not allow a right
-that was given, and when a client has the right code but a key that cannot be
-enrolled (it was revoked, or belongs to a peer already): it hears nothing and
-needs a new key (\fBkaridns\-ctrl(8)\fR "NEW KEY").
+\fBrollback\fR, \fBbulk\-get\fR. With the fingerprint or the public key of the
+peer given in advance (\fBkaridns\-ctrl keygen\fR shows it) there is no
+question, and another key is refused. Without a terminal and without a
+fingerprint the command is refused. A note is shown when
+\fBpermissions\-ceiling\fR does not allow a right that was given, and when a
+client has the right code but a key that cannot be enrolled (it was revoked, or
+belongs to a peer already): it hears nothing and needs a new key
+(\fBkaridns\-ctrl(8)\fR "NEW KEY").
 .RS 8
 .PP
 .RS 2

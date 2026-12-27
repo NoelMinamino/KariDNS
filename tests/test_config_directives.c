@@ -1249,12 +1249,12 @@ static void test_remote_control(void) {
         CHECK(!cfg.remote.present && !cfg.remote.user);
     }
     if (parse_ok(RC("listen-on port 8530 { 192.0.2.1; 2001:db8::1; }; listen-on { 192.0.2.1; }; allow-from { 198.51.100.0/24; 203.0.113.7; 2001:db8:1::/48; ::/0; };"
-                    "permissions-ceiling { read; reload; reload-zone; reconfig; notify; retransfer; rollback; }; user \"p3\"; tx-user \"p4\"; state-dir \"/s\"; admin-socket \"/run/a.sock\";"
+                    "permissions-ceiling { read; reload; reload-zone; reconfig; notify; retransfer; rollback; bulk-get; }; user \"p3\"; tx-user \"p4\"; state-dir \"/s\"; admin-socket \"/run/a.sock\";"
                     "bulk-rate-limit 1500K; ctrl-path \"/c\"; tx-path \"/t\";"), &cfg)) {
         const remote_control_config_t *r = &cfg.remote;
         CHECK(r->listen_count == 3 && r->listen[0].port == 8530 && r->listen[1].family == AF_INET6 && r->listen[2].port == 954);
         CHECK(r->allow_set && r->allow_count == 4 && r->allow[0].prefix == 24 && r->allow[1].prefix == 32 && r->allow[2].prefix == 48 && r->allow[2].family == AF_INET6 && r->allow[3].prefix == 0);
-        CHECK(r->ceiling == 0x7f && r->bulk_rate == 1500000);
+        CHECK(r->ceiling == 0xff && r->bulk_rate == 1500000);
         CHECK_STR(cfg_ctrl_state_dir(&cfg), "/s");
         CHECK_STR(cfg_ctrl_socket(&cfg), "/run/a.sock");
         CHECK_STR(cfg_ctrl_path(&cfg), "/c");

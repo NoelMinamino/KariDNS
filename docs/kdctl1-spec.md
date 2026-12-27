@@ -925,7 +925,10 @@ Limits, envelope included: request up to 64 KiB, response up to 1 MiB; 4,096 TLV
 | 0x0301 | KEY_ROTATE | any peer, own key | yes | new |
 | 0x0302 | KEY_NEXT_ACK | any peer | yes | new |
 | 0x0303 | ENROLL_CONFIRM | enrollment session, and nothing else there (9.2) | yes | new |
-| 0x0400-0x04ff | reserved for bulk operations | bulk-* | | |
+| 0x0401 | REPL_HEAD | bulk-get | no | new: has a feed changed? (13.5) |
+| 0x0402 | REPL_CHANGES | bulk-get | no | new: what has changed in it |
+| 0x0403 | REPL_PLAN | bulk-get | no | new: zones of it as one object |
+| 0x0400, 0x0404-0x04ff | reserved for bulk operations | bulk-* | | |
 
 **What fits.** An answer is whole or TOO_LARGE. A RECORD of a zone has about 25 TLVs, and a message 4,096: a page of OBSPAGE has 128 zones at most, whatever LIMIT asks for. OBSERVATORY has 4 KiB, enough for a zone in about five views; for more the answer is TOO_LARGE with a TEXT that says to name a view. STATUS has 4 KiB: at most 2,300 octets from the Backend, and behind them the counters of `karidns-ctrl` (15).
 
@@ -937,7 +940,7 @@ A remote `reload` or `reconfig` reads the files on the server's disk. It carries
 
 ### 12.4 Rights
 
-Each peer has a bit set over: `read`, `reload`, `reload-zone`, `reconfig`, `notify`, `retransfer`, `rollback`, and later `bulk-get`, `bulk-put`. The names follow `allow-commands` of `control-channel` where they exist.
+Each peer has a bit set over: `read`, `reload`, `reload-zone`, `reconfig`, `notify`, `retransfer`, `rollback`, `bulk-get`, and later `bulk-put`. The names follow `allow-commands` of `control-channel` where they exist.
 
 Effective right = the peer's rights AND `permissions-ceiling` of `karidns.conf`. `karidns-ctrl` checks both. The **Backend checks the ceiling again** for every request on its own socket. A compromised `karidns-ctrl` is therefore still held to the ceiling, and never reaches a local-only command.
 
@@ -1053,7 +1056,9 @@ After a lost session, a rekey or a restart:
 
 The BULK_HEADER of a resumed transfer MUST have the same object_hash, chunk_root, chunk_size and total_len; else the receiver discards what it has and the transfer starts at chunk 0. Chunk hashes of the kept part are kept as well, or computed again from the stored data, because chunk_root covers all of them. **Reading a large kept part back can take longer than the 30 s of 11.2.** Every chunk that the receiver has read back is progress on its own side. For the sender, the receiver raises the limit of the stream by one byte with MAX_STREAM_DATA about every 10 s while this work lasts (11.5); the limit of the session, which the memory stands for, stays as it is. Before a planned rekey the sender ends at a chunk boundary with BULK_END (PARTIAL).
 
-### 13.5 Reserved for later object types
+### 13.5 Feeds, and what is reserved
+
+A server gives zones to other servers as **feeds** (docs/krs1-spec.md). A peer asks for them with REPL_HEAD, REPL_CHANGES and REPL_PLAN, and fetches the objects with BULK_GET; it needs the right `bulk-get` for both. `karidns-ctrl` answers these operations itself. A feed that does not exist and one that the peer may not have get the same answer, NOT_FOUND, and so does every request to a server that has no feed.
 
 Reserved now so that they need no wire change: operations 0x0400-0x04ff, object types 0x0001-0x00ff, rights `bulk-get` / `bulk-put`, BULK_EXT, resumable transfers in both directions, streams that the responder opens, and a relay server that is initiator and responder at once (section 14.7).
 

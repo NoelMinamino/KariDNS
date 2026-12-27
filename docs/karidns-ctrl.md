@@ -194,7 +194,7 @@ One JSON object per line, at most 1,024 lines, 64 KiB each and 1 MiB together:
 | `status`, `zonestatus`, `observatory`, `stats`, `obspage`, `dbstatus`, `store`, `ipcstats`, `plugins` | `read` |
 | `reload`, `reload-zone`, `reconfig`, `notify`, `retransfer`, `rollback` | the right of the same name |
 
-They do what the commands of [`karictl(8)`](karictl.md) do. A peer needs the right, and `permissions-ceiling` of the server has to allow it. What is not in this list cannot be asked for from afar at all: `stop`, `trace`, changes of the store, `reload -force`, and everything about peers.
+They do what the commands of [`karictl(8)`](karictl.md) do. A peer needs the right, and `permissions-ceiling` of the server has to allow it. What is not in this list cannot be asked for from afar at all: `stop`, `trace`, changes of the store, `reload -force`, and everything about peers. (The right `bulk-get` is for servers that fetch zones over this channel. `call` has no operation for it.)
 
 `result` asks what became of a request whose answer was lost (`query_request_id`).
 

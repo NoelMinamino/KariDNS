@@ -7651,7 +7651,7 @@ static int remote_allow(token_ctx_t *ctx, remote_control_config_t *r) {
 }
 
 static int remote_ceiling(token_ctx_t *ctx, remote_control_config_t *r) {
-  static const char *const NAME[] = { "read", "reload", "reload-zone", "reconfig", "notify", "retransfer", "rollback" };      /* the order of CTRL_CEIL_* */
+  static const char *const NAME[] = { "read", "reload", "reload-zone", "reconfig", "notify", "retransfer", "rollback", "bulk-get" };      /* the order of CTRL_CEIL_* */
   char db[96];
   if (r->ceiling_set) {
     conf_error(ctx, k_remote, "'permissions-ceiling' is given twice");
@@ -7669,7 +7669,7 @@ static int remote_ceiling(token_ctx_t *ctx, remote_control_config_t *r) {
     uint32_t bit = 0;
     for (size_t i = 0; tok.type == TOKEN_STRING && tok.value && i < sizeof(NAME) / sizeof(NAME[0]); i++)
       if (strcmp(tok.value, NAME[i]) == 0) bit = 1u << i;
-    if (!bit) conf_error(ctx, k_remote, "permissions-ceiling: expected read, reload, reload-zone, reconfig, notify, retransfer or rollback but found %s", tok_desc(&tok, db, sizeof(db)));
+    if (!bit) conf_error(ctx, k_remote, "permissions-ceiling: expected read, reload, reload-zone, reconfig, notify, retransfer, rollback or bulk-get but found %s", tok_desc(&tok, db, sizeof(db)));
     free_token(&tok);
     if (!bit || cfg_expect_semi(ctx, k_remote, "a right") != 0) return -1;
     r->ceiling |= bit;

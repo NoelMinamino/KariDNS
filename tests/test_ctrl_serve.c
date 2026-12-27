@@ -464,10 +464,11 @@ static int fetch(const char *dir, uint16_t type, uint8_t id) {
 }
 
 /* a peer that root has approved, with the profile ns1 in `dir` */
+static const char *g_allow = "read,notify";      /* of the next peers */
 static void make_peer(const char *dir, const char *name, int family) {
     char cmd[200], code[100];
     const int a = adm_open();
-    snprintf(cmd, sizeof(cmd), "KCA1 enroll name=%s allow=read,notify minutes=10\n", name);
+    snprintf(cmd, sizeof(cmd), "KCA1 enroll name=%s allow=%s minutes=10\n", name, g_allow);
     CHECK(write(a, cmd, strlen(cmd)) == (ssize_t)strlen(cmd));
     const char *l = adm_line(a);
     CHECK(begins(l, "CODE ") && strlen(l) == 5 + 71);
@@ -678,6 +679,26 @@ static void objects(void) {
     CHECK(fetch("web1", 7, 8) == CTL_ST_NOT_FOUND && fetch("web1", 8, 7) == CTL_ST_NOT_FOUND);
     give_set(CTL_R_READ, false, 0, 100000000);
     CHECK(said("permissions-ceiling: read; ") && fetch("web1", 7, 7) == CTL_ST_DENIED);
+    CHECK(ended(SIGTERM) == 0);
+}
+
+/* The operations of the feeds: the right, within the ceiling; this process answers them and the Backend hears nothing of it.  Without a feed the answer is always the same */
+static void feed_operations(void) {
+    static const uint16_t OP[] = { CTL_OP_REPL_HEAD, CTL_OP_REPL_CHANGES, CTL_OP_REPL_PLAN };
+    start(0);
+    wait_ready();
+    give_set(CTL_R_ALL, false, 0, 100000000);
+    CHECK(said("permissions-ceiling: read reload reload-zone reconfig notify retransfer rollback bulk-get; "));
+    g_allow = "read,bulk-get";
+    make_peer("feed1", "feed1", 4);
+    g_allow = "read,notify";
+    make_peer("feed2", "feed2", 4);
+    backend(CTL_R_ALL);
+    X->be_asked = 0;
+    for (int i = 0; i < 3; i++) CHECK(one_status("feed1", 5, OP[i]) == CTL_ST_NOT_FOUND && one_status("feed2", 5, OP[i]) == CTL_ST_DENIED);
+    CHECK(one_status("feed1", 5, 0x0404) == CTL_ST_UNKNOWN_OP && X->be_asked == 0);
+    give_set(CTL_R_ALL & ~CTL_R_BULK_GET, false, 0, 100000000);
+    CHECK(said("retransfer rollback; ") && one_status("feed1", 5, CTL_OP_REPL_HEAD) == CTL_ST_DENIED);
     CHECK(ended(SIGTERM) == 0);
 }
 
@@ -1240,6 +1261,7 @@ int main(void) {
     RUN(silence_and_governor);
     RUN(admin_protocol);
     RUN(long_answers);
+    RUN(feed_operations);
     char rm[100];
     snprintf(rm, sizeof(rm), "rm -rf %s", g_top);
     CHECK(system(rm) == 0);

@@ -34,7 +34,8 @@
 int g_ctrl_reload_fd = -1, g_ctrl_link_fd = -1;
 
 _Static_assert((int)CTRL_CEIL_READ == (int)CTL_R_READ && (int)CTRL_CEIL_RELOAD == (int)CTL_R_RELOAD && (int)CTRL_CEIL_RELOAD_ZONE == (int)CTL_R_RELOAD_ZONE && (int)CTRL_CEIL_RECONFIG == (int)CTL_R_RECONFIG &&
-               (int)CTRL_CEIL_NOTIFY == (int)CTL_R_NOTIFY && (int)CTRL_CEIL_RETRANSFER == (int)CTL_R_RETRANSFER && (int)CTRL_CEIL_ROLLBACK == (int)CTL_R_ROLLBACK, "one set of bits");
+               (int)CTRL_CEIL_NOTIFY == (int)CTL_R_NOTIFY && (int)CTRL_CEIL_RETRANSFER == (int)CTL_R_RETRANSFER && (int)CTRL_CEIL_ROLLBACK == (int)CTL_R_ROLLBACK &&
+               (int)CTRL_CEIL_BULK_GET == (int)CTL_R_BULK_GET && CTL_R_ALL == 2 * CTL_R_BULK_GET - 1, "one set of bits");
 _Static_assert(KARIDNS_CTRL_LISTEN_MAX == CTL_TX_SOCKS && KARIDNS_CTRL_ALLOW_MAX == CTL_ALLOW_MAX, "the limits of the configuration are those of the protocol");
 
 static void close_fd(int *fd) {

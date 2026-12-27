@@ -570,7 +570,7 @@ options {
 |---|---|---|
 | `listen-on [ port <n> ] { <address>; ... };` | required; port `954` | The addresses of this host, 8 at most, each written out: no `any`, no wildcard, because an answer has to leave from the address that was asked. May be written several times. An address and port that DNS uses is refused. |
 | `allow-from { <address or prefix>; ... };` | everywhere (with a note of `karicheck`) | Datagrams from elsewhere are dropped. 128 at most; no ACL names, no `!`, no `key`. An empty list is nobody. |
-| `permissions-ceiling { <right>; ... };` | `read` | What any peer can have at most: `read`, `reload`, `reload-zone`, `reconfig`, `notify`, `retransfer`, `rollback`. It applies to peers that are enrolled already, too. |
+| `permissions-ceiling { <right>; ... };` | `read` | What any peer can have at most: `read`, `reload`, `reload-zone`, `reconfig`, `notify`, `retransfer`, `rollback`, `bulk-get`. It applies to peers that are enrolled already, too. |
 | `bulk-rate-limit <n>;` | `100M` | bit/s, `1M` to `10G`: how much the channel may send, so that DNS on the same interface has room. |
 | `user "<name>";`, `tx-user "<name>";` | required | Two users that nothing else runs as: not root, not each other, not the user of `options`, the database loader or a program zone. |
 | `state-dir "<path>";` | `/var/db/karidns/ctrl` | The key of this server and the peers. Belongs to `user`, mode 0700. |

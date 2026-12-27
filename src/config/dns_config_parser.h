@@ -916,7 +916,7 @@ static inline bool listen_addr_same(const listen_addr_t *a, const listen_addr_t 
 #define KARIDNS_CTRL_DEFAULT_PATH KARIDNS_PREFIX "/bin/karidns-ctrl"
 #define KARIDNS_CTRL_DEFAULT_TX_PATH KARIDNS_LIBEXECDIR "/karidns-ctrl-tx"
 /* the rights of permissions-ceiling: the bits of the wire (CTL_R_* of src/ctl/ctl_rpc.h; dns_ctrl_sup.c asserts that they are), not the CTLP_* of control-channel */
-enum { CTRL_CEIL_READ = 1, CTRL_CEIL_RELOAD = 2, CTRL_CEIL_RELOAD_ZONE = 4, CTRL_CEIL_RECONFIG = 8, CTRL_CEIL_NOTIFY = 16, CTRL_CEIL_RETRANSFER = 32, CTRL_CEIL_ROLLBACK = 64 };
+enum { CTRL_CEIL_READ = 1, CTRL_CEIL_RELOAD = 2, CTRL_CEIL_RELOAD_ZONE = 4, CTRL_CEIL_RECONFIG = 8, CTRL_CEIL_NOTIFY = 16, CTRL_CEIL_RETRANSFER = 32, CTRL_CEIL_ROLLBACK = 64, CTRL_CEIL_BULK_GET = 128 };
 typedef struct {
   uint8_t family;                /* AF_INET / AF_INET6 */
   uint8_t prefix;

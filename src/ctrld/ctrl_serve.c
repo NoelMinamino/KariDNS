@@ -356,6 +356,10 @@ static void policy(ctrl_serve_t *s) {
 static void cb_exec(void *arg, ctl_call_t *k, ctl_now_t now, const uint8_t *body, size_t len) {
     ctrl_serve_t *const s = arg;
     const ctl_peer_t *const p = &s->r->peer[k->peer];
+    if (k->op->flags & CTL_OPF_FEED) {           /* this server has no feed */
+        ctl_rpc_finish(&s->r->rpc, k, now.mono, CTL_ST_NOT_FOUND, NULL, 0);
+        return;
+    }
     ctrl_kcw_exec(&s->kcw, &s->r->rpc, k, now, p->name, p->rights & s->r->ceiling, body, len);
 }
 

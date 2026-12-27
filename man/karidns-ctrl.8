@@ -1,4 +1,4 @@
-.TH KARIDNS\-CTRL 8 "2026-12-26" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-CTRL 8 "2026-12-27" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-ctrl.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-ctrl \- the remote control channel of KariDNS
@@ -302,7 +302,9 @@ T}	\&the right of the same name
 They do what the commands of \fBkarictl(8)\fR do. A peer needs the right, and
 \fBpermissions\-ceiling\fR of the server has to allow it. What is not in this
 list cannot be asked for from afar at all: \fBstop\fR, \fBtrace\fR, changes of
-the store, \fBreload \-force\fR, and everything about peers.
+the store, \fBreload \-force\fR, and everything about peers. (The right
+\fBbulk\-get\fR is for servers that fetch zones over this channel. \fBcall\fR
+has no operation for it.)
 .PP
 \fBresult\fR asks what became of a request whose answer was lost
 (\fBquery_request_id\fR).

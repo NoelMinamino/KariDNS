@@ -16,19 +16,20 @@ enum {
     CTL_OP_STATS = 0x0104, CTL_OP_OBSPAGE = 0x0105, CTL_OP_DBSTATUS = 0x0106, CTL_OP_STORE = 0x0107, CTL_OP_IPCSTATS = 0x0108,
     CTL_OP_PLUGINS = 0x0109, CTL_OP_RELOAD = 0x0201, CTL_OP_RELOAD_ZONE = 0x0202, CTL_OP_RECONFIG = 0x0203, CTL_OP_NOTIFY = 0x0204,
     CTL_OP_RETRANSFER = 0x0205, CTL_OP_ROLLBACK = 0x0206, CTL_OP_KEY_ROTATE = 0x0301, CTL_OP_KEY_NEXT_ACK = 0x0302,
-    CTL_OP_ENROLL_CONFIRM = 0x0303
+    CTL_OP_ENROLL_CONFIRM = 0x0303, CTL_OP_REPL_HEAD = 0x0401, CTL_OP_REPL_CHANGES = 0x0402, CTL_OP_REPL_PLAN = 0x0403
 };
 
 /* rights (12.4) */
-enum { CTL_R_READ = 1, CTL_R_RELOAD = 2, CTL_R_RELOAD_ZONE = 4, CTL_R_RECONFIG = 8, CTL_R_NOTIFY = 16, CTL_R_RETRANSFER = 32, CTL_R_ROLLBACK = 64 };
-#define CTL_R_ALL 0x7f
+enum { CTL_R_READ = 1, CTL_R_RELOAD = 2, CTL_R_RELOAD_ZONE = 4, CTL_R_RECONFIG = 8, CTL_R_NOTIFY = 16, CTL_R_RETRANSFER = 32, CTL_R_ROLLBACK = 64, CTL_R_BULK_GET = 128 };
+#define CTL_R_ALL 0xff
 uint32_t ctl_right_from_name(const char *name);  /* 0: unknown */
 const char *ctl_right_name(uint32_t right);      /* one bit; NULL: unknown */
 
 enum {
     CTL_OPF_CHANGES = 1,                         /* changes state: goes through the idempotence table */
     CTL_OPF_ALONE = 2,                           /* one at a time over all peers */
-    CTL_OPF_BACKEND = 4                          /* takes one of the 32 places of the server process */
+    CTL_OPF_BACKEND = 4,                         /* takes one of the 32 places of the server process */
+    CTL_OPF_FEED = 8                             /* of the distribution of zones: karidns-ctrl answers it, and `karidns-ctrl call` does not have it */
 };
 typedef struct {
     uint16_t op;
