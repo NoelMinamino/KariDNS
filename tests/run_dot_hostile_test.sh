@@ -97,17 +97,27 @@ kernel() {
     netstat -s -p tcp 2>/dev/null | sed -nE 's/^[[:space:]]*([0-9]+) (retransmit timeouts|listen queue overflows|retransmitted)$/TCP \2 \1/p'
 }
 # LABEL: UDP and TCP for a second each, up to 500 queries a second: none is lost, and none waits for 2 s (how many TCP connections one client makes
-# in a second is the speed of the host: with the real program and a link that is well it was 84 on a busy one)
+# in a second is the speed of the host: with the real program and a link that is well it was 84 on a busy one).
+# A second in which that queue dropped packets (another test floods the loopback) and the server counts no drop of its own (kari_kernel_lost) says nothing about the server: it is measured
+# again, three times at most.  Without such a drop, or when the server counts one, the first loss fails
 quick() {
     for _t in "" "+tcp"; do
+      for _n in 1 2 3; do
         kernel > "$D/k0"
+        kari_drops ctl > "$D/ipcd"; sysctl -n net.inet.ip.intr_queue_drops > "$D/iqd"
         "$DNSQPS" @127.0.0.1 -p "$P" -d "$W/q" $_t -c 1 -T 1 -Q 500 -l 1 -t 5 -j > "$D/q.json" 2> "$D/q.err"
         _d=$(sed -n 's/.*"completed":\([0-9]*\).*/\1/p' "$D/q.json" | head -1); _l=$(sed -n 's/.*"lost":\([0-9]*\).*/\1/p' "$D/q.json" | head -1)
         _m=$(sed -n 's/.*"latency_s":{[^}]*"max":\([0-9]*\)\..*/\1/p' "$D/q.json" | head -1)
-        [ "${_d:-0}" -gt 0 ] && [ "$_l" = 0 ] && [ "${_m:-9}" -lt 2 ] || {
+        [ "${_d:-0}" -gt 0 ] && [ "$_l" = 0 ] && [ "${_m:-9}" -lt 2 ] && break
             kernel > "$D/k1"
+            if [ $_n -lt 3 ] && kari_kernel_lost "$D" ctl; then
+                echo "  [again] $1: ${_t:-UDP}: ${_l:-?} lost, the longest took ${_m:-?} s, while the loopback IP queue of the host dropped packets ($(cat "$D/iqd") -> $(sysctl -n net.inet.ip.intr_queue_drops)) and the server none: measured again"
+                sleep 2            # (a flood that ends soon)
+                continue
+            fi
             fail "$1: ${_t:-UDP}: ${_d:-no} answers, ${_l:-?} lost, the longest took ${_m:-?} s; dropped by the server: $(ctl ipcstats 2>&1 | grep 'dropped' | grep -v '=0$' | tr '\n' ' '); the kernel, before and after: $(diff "$D/k0" "$D/k1" | sed -n "s/^[<>] //p" | tr "\n" ";")"
-            echo "  $(cat "$D/q.json")"; return; }
+            echo "  $(cat "$D/q.json")"; return
+      done
     done
     pass "$1: UDP and TCP lose nothing"
 }

@@ -8,7 +8,7 @@
 #   known: z<i>.test SOA, i uniform over every zone (most are not filled yet: read for the query, or attached when the fill has stored them)
 #   late:  z<i>.test SOA, i in the last tenth (zones the first pass lists last: looked up by name while it runs)
 #   nx:    nx<i>.test SOA (no such zone: REFUSED)
-# It fails on any query lost at 1 s, on any SERVFAIL, and on any store.park.drop.* / store.lookup.drop.* (the server's own count of what it did not answer).  The time from the start
+# It fails on any query lost at 1 s (but for those that the host's loopback queue dropped: lost_by_host), on any SERVFAIL, and on any store.park.drop.* / store.lookup.drop.* (the server's own count of what it did not answer).  The time from the start
 # of the server to the first answer (the sockets are made before the fill, item 4 of the plan) is printed, not gated.  After the fill: the zones of a read of the fill
 # ("fetch reads ... zones a read", the loader's line) with no query load, at least 32 (W5: the fill reads whole IN statements, not 2 zones a statement).
 # Phase 2, a database that cannot be read (W3): five zones, `store none`, a zone taken out of memory (karictl evict) and the database file moved away: an ordinary query for it is not
@@ -286,6 +286,19 @@ EOF
     PAIRS_PIDS="$!"
     tcpdump -p -i lo0 -n -l -tt -s 128 -T domain udp port "$PA" > "$T/pairs.fifo" 2> "$T/pairs.err" &
     PAIRS_PIDS="$! $PAIRS_PIDS"
+    waitfor 10 grep -q 'listening on' "$T/pairs.err" || true
+    READ0=$(server_read)
+    kari_drops "$KA" > "$T/ipcd"; sysctl -n net.inet.ip.intr_queue_drops > "$T/iqd" 2>/dev/null
+}
+# The queries that the workers have read
+server_read() { $KA -t 5 ipcstats 2>/dev/null | awk -F= '/^ipcworker\.[0-9]+\.queries=/ { n += $2 } END { print n + 0 }'; }
+# True when no query was lost by the server: the host's loopback queue dropped packets during the loads, the server counts no drop, and the capture (which sees every packet before that queue) has an answer to every
+# query that the workers have read.  So what is lost was dropped on its way to the server, or as an answer on its way back.  It is a count of all queries: one that the server loses is not covered by any drop of the host.
+lost_by_host() {
+    [ -z "${PAIRS_ERR:-}" ] && grep -q '^0 packets dropped by kernel' "$T/pairs.err" 2>/dev/null && kari_kernel_lost "$T" "$KA" || return 1
+    _lh_r=$(($(server_read) - READ0)); _lh_a=$(sed -n '1s/.* and \([0-9]*\) answers seen.*/\1/p' "$T/pairs.out")
+    echo "  the workers read $_lh_r queries, the capture has $_lh_a answers; net.inet.ip.intr_queue_drops $(cat "$T/iqd") -> $(sysctl -n net.inet.ip.intr_queue_drops)"
+    [ "$_lh_r" -gt 0 ] && [ "$_lh_r" = "$_lh_a" ]
 }
 pairs_stop() {      # (the last queries have had their second: the loads have ended)
     [ -n "$PAIRS_PIDS" ] || return 0
@@ -512,9 +525,9 @@ fill_run() {   # fill_run LT [NAME SECS ENV]: a first fill with loader-threads L
     touch "$T/fill.over"
     for p in $QPIDS; do wait "$p" 2>/dev/null; done
     QPIDS=""
+    diag_stop                     # (its probes are queries too: before the capture ends and the server's count is read)
     pairs_stop
     net_counters > "$T/net.after"
-    diag_stop
     LOSS_T=""
     sent=0; lost=0; sfail=0; bad=0; late=0
     for c in known late nx; do
@@ -535,7 +548,9 @@ fill_run() {   # fill_run LT [NAME SECS ENV]: a first fill with loader-threads L
     if [ "$lost" != 0 ] || [ "$late" != 0 ]; then
         diag_host_reclaim $(for x in $LOSS_T; do echo "$x"; done | sort -nu) && RECL=" (diagnosis: host page reclaim, above)"
     fi
-    [ "$lost" = 0 ] && pass "$lab: no query lost at 1 s" || fail "$lab: $lost queries lost at 1 s$RECL"
+    if [ "$lost" = 0 ]; then pass "$lab: no query lost at 1 s"
+    elif lost_by_host; then pass "$lab: the server lost no query ($lost of $sent were dropped in the loopback queue of the host)"
+    else fail "$lab: $lost queries lost at 1 s$RECL"; fi
     [ "$late" = 0 ] && pass "$lab: no answer came after 1 s" || fail "$lab: $late answers came after 1 s (dnsqps unmatched: a late answer is a failure)$RECL"
     [ "$sfail" = 0 ] && pass "$lab: no SERVFAIL" || fail "$lab: $sfail SERVFAIL"
     DROPS=$($KA store -k 2>/dev/null | grep -E '^store\.(park|lookup)\.drop\.' | tr '\n' ' ')
