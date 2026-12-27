@@ -12,9 +12,9 @@
 #   6. the zone is loaded again while updates of it wait: they are done; it is taken out of the configuration: NOTAUTH
 #   7. 110 updates of one zone at once and update-quota 20 (which came with the reconfig of 6): the others are dropped, logged and counted (karictl stats), and the server goes on
 #   8. the server is stopped while updates wait: it ends as ever
-#      and with a rate-limit the answers over UDP are counted, cut (TC) and dropped as those of a worker, and signed
+#      and a rate-limit does not touch the answers over UDP, as in BIND, and they are signed
 #   10. update-policy: a key that is granted nothing takes no place in the queue
-#   11. karictl stats counts an update as one query and one answer, everywhere, and what a rate limit does to the answers
+#   11. karictl stats counts an update as one query and one answer, everywhere, also with a rate limit
 #   9. nsupdate of BIND, when it is installed, over UDP and TCP, signed and not
 # Updates over UDP and over TCP in 1, 5 and 7.
 # KARIDNS, KARICTL: other binaries (a sanitizer build).  Needs perl with Digest::SHA.
@@ -64,7 +64,7 @@ CONF
   echo "zone \"pol.test\" { type primary; file \"$W/small.zone\"; update-policy { grant k zonesub A; }; };"; } > "$W/karidns.conf"
 { conf "$PORT" yes "$W/ctl.sock" 1 | sed 's/worker-threads/update-quota 20; &/'; zones "big mid small"; } > "$W/without.conf"
 { conf "$PC" no "$W/ctl2.sock" 2; zones "big small"; } > "$W/close.conf"
-{ conf "$PL" no "$W/ctl3.sock" 1 | sed 's/worker-threads/rate-limit { responses-per-second 2; slip 2; }; &/'; zones "small"; } > "$W/limit.conf"
+{ conf "$PL" no "$W/ctl3.sock" 1 | sed 's/worker-threads/rate-limit { responses-per-second 2; all-per-second 3; slip 2; }; &/'; zones "small"; } > "$W/limit.conf"
 chmod 644 "$W"/*; chmod 600 "$W/karictl.conf" "$W/karictl3.conf"
 
 cat > "$W/t.pl" <<'PERL'
@@ -137,13 +137,13 @@ for my $p ('tcp', 'udp') {
 my ($full, $slip, $none, $unsigned) = (0, 0, 0, 0); my $l3 = uclient($pl);
 for my $i (1 .. 12) { uput($l3, sign(update($i, 'small.test', "l$i", 1), time(), 300)); my $m = uanswer($l3, 0.5); if (!defined $m) { $none++; next }
     unpack('x2 C', $m) & 2 ? $slip++ : $full++; $unsigned++ unless unpack('n', $m) == $i && unpack('x10 n', $m) == 1 && $m =~ /\x01k\x00\x00\xfa\x00\xff/ }
-check($full > 0 && $slip > 0 && $none > 0 && !$unsigned && 12 == grep({ has($pl, "l$_.small.test") } 1 .. 12), "rate-limit counts the answers of updates over UDP: $full whole, $slip with TC, $none dropped, all signed; the 12 updates are done",
+check($full == 12 && !$unsigned && 12 == grep({ has($pl, "l$_.small.test") } 1 .. 12), "a rate-limit does not hold back the answers of updates over UDP: $full whole, all signed; the 12 updates are done",
     "$full whole, $slip with TC, $none dropped, $unsigned not signed");
 # forty over UDP, with a rate limit: what the client saw is what the zone and the server have counted
 {   start_count($ctl3); my $q = uclient($pl); my ($sent, $slip) = (0, 0); uput($q, update($_, 'small.test', "r$_", 1)) for 1 .. 40; while (defined(my $m = uanswer($q, 1))) { $sent++; $slip++ if unpack('x2 C', $m) & 2 }
-    my $z = 'zone="small.test.",view="__default__"'; my $drop = 40 - $sent; my %n = map { /^(.*) \+(\d+)$/ } counted($ctl3);
+    my $z = 'zone="small.test.",view="__default__"'; my $drop = 40 - $sent; my $ok = !$slip && !$drop; my %n = map { /^(.*) \+(\d+)$/ } counted($ctl3);
     my @got = map { $n{"karidns_$_"} // 0 } "zone_queries_total{$z,proto=\"udp\"}", "zone_responses_total{$z,rcode=\"NOERROR\"}", 'queries_total{proto="udp"}', map { my $a = $_; map { "$_,action=\"$a\"}" =~ s/\{,/{/r } "zone_rrl_responses_total{$z", 'rrl_responses_total{' } 'dropped', 'slipped';
-    check($slip > 0 && $drop > 0 && "@got" eq "40 40 40 $drop $drop $slip $slip", "40 updates over UDP with a rate limit: $drop dropped, $slip with TC, and so says every statistic", "dropped $drop, TC $slip; counted @got"); }
+    check($ok && "@got" eq "40 40 40 $drop $drop $slip $slip", "40 updates over UDP with a rate limit: none dropped, none with TC, and so says every statistic", "dropped $drop, TC $slip; counted @got"); }
 
 # update-policy: a key that is granted nothing gets its answer without a place in the queue, whatever it asks for; in the order of BIND: a message that does not parse, then the zone, then the policy
 {   my $h = sub { pack('nnnnnn', $_[0], 5 << 11, 1, $_[1], $_[2], 0) . wire('pol.test') . pack('nn', 6, 1) }; my $o = "\xc0\x0c";
