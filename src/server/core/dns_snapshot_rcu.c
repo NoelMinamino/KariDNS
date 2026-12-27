@@ -2317,7 +2317,7 @@ uint32_t zone_entry_fixed_now(const zone_db_entry_t *e) {
 
 static _Atomic(void (*)(const char *, const char *)) g_published;
 void zone_published_hook(void (*f)(const char *view, const char *zone)) { atomic_store_explicit(&g_published, f, memory_order_release); }
-static void published_say(const char *view, const char *zone) {
+void zone_published_say(const char *view, const char *zone) {
   void (*const tell)(const char *, const char *) = atomic_load_explicit(&g_published, memory_order_acquire);
   if (tell) tell(view, zone);
 }
@@ -2365,7 +2365,7 @@ void zone_publish_ex(zone_db_entry_t *entry, zone_version_t *next, int64_t keep_
     zone_glue_note_arrival(zone_vname(entry), entry->domain);            /* a new zone: the tick looks at the zones that can use it (not the whole directory) */
   if (alias_touch)
     alias_notify();
-  published_say(zone_vname(entry), entry->domain);
+  zone_published_say(zone_vname(entry), entry->domain);
 }
 
 void zone_publish(zone_db_entry_t *entry, zone_version_t *next) {
@@ -5545,14 +5545,14 @@ int dbreg_store_again(const char *view, const char *name, uint32_t serial, const
 int dbreg_commit(const char *view, const char *name, zone_db_entry_t *entry, bool created, int64_t source_id,
                  uint32_t serial, const uint8_t digest[32], bool *shadowed) {
     const int rc = dbreg_commit_x(view, name, entry, created, source_id, serial, digest, shadowed, NULL, 0);
-    published_say(view, name);
+    zone_published_say(view, name);
     return rc;
 }
 
 int dbreg_commit_handover(const char *view, const char *name, zone_db_entry_t *entry, int64_t source_id, uint32_t serial, const uint8_t digest[32], bool *shadowed,
                           const zone_db_entry_t *old, uint64_t copied) {
     const int rc = dbreg_commit_x(view, name, entry, true, source_id, serial, digest, shadowed, old, copied);
-    published_say(view, name);
+    zone_published_say(view, name);
     return rc;
 }
 
@@ -5634,7 +5634,7 @@ int dbreg_commit_store_only(const char *view, const char *name, const zone_image
     }
     if (lost) syslog(LOG_WARNING, "[Notify] zone '%s' (view '%s'): no NOTIFY is sent: there is no memory to remember it (the secondaries find the change at their next refresh)", name, view);
     if (old || member) return DBREG_STORE_ENTRY;                /* (the entry in memory is updated in place; or a member came that has to go) */
-    published_say(view, name);
+    zone_published_say(view, name);
     if (so.notify) zone_glue_note_arrival(view, name);          /* (its addresses may be the glue of other zones) */
     if (dbreg_err_forget(view, name)) dbreg_err_sink_clear(zid);
     return DBREG_STORE_ONLY;
@@ -5731,7 +5731,7 @@ int dbreg_commit_cold(const char *view, const char *name, int64_t source_id, uin
 out:
     pthread_mutex_unlock(&g_zone_db_rebuild_lock);
     if (err_sink) dbreg_err_sink_clear(err_zid);
-    if (rc == 0) published_say(view, name);
+    if (rc == 0) zone_published_say(view, name);
     return rc;
 }
 
@@ -5862,7 +5862,7 @@ bool dbreg_reject_ex(const char *view, const char *name, int64_t source_id, cons
     }
     /* a body that was refused for a stamp the record no longer has (mark_record false) is not a rejection of the version that the record has now: no text is kept for it, in either ring */
     if (ok && mark_record) dbreg_err_note_st(view, name, zid, stamp, reason && reason[0] ? reason : "rejected");
-    published_say(view, name);
+    zone_published_say(view, name);
     return ok;
 }
 

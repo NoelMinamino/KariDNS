@@ -12972,6 +12972,11 @@ static void ku_cases(void) {
     }
 }
 
+static _Atomic int g_rf_told;                                            /* the hook of the feeds has heard of a zone whose record is marked as refused */
+static void rf_told(const char *view, const char *zone) {
+    dbdir_rec_t r;
+    if (dbdir() && dbdir()->rec_get(view, zone, &r) && (r.flags & STORE_F_REJECTED_NEW)) atomic_store(&g_rf_told, 1);
+}
 static void kc_cases(void) {
     store_zone_t z;
     if (kc_case("copy-looks", "the first version of a primary is stored: a copy of an earlier life as a secondary is looked for only when the store has a copy of a zone at all (the first case: it has none)")) {
@@ -13087,9 +13092,11 @@ static void kc_cases(void) {
             { "rr1.test.", "a primary that the loader refuses for what it is", "no SOA", 0, false, false }, { "rr2.test.", "a primary over a limit of the loader", "max-zone-records", 1, false, false },
             { "rr3.test.", "a primary that the Backend refuses", "", 2, false, false }, { "rr4.test.", "a primary that becomes a secondary, without masters", "", 3, true, false },
             { "rr5.test.", "a secondary, without masters", "", 3, true, true }, { "rr7.test.", "a secondary that the loader refuses", "no SOA", 0, true, true } };
+        zone_published_hook(rf_told);
         for (int i = 0; i < 6; i++) {
             const char *const zn = c[i].zone;
             const int kind = c[i].sec ? KDB_ZK_SECONDARY : KDB_ZK_PRIMARY;
+            atomic_store(&g_rf_told, 0);
             const int64_t s = kc_new(zn, 1);
             if (c[i].was_sec) CHECK(kc_become(zn, s));
             kc_change(zn, s, KDB_CH_UPSERT, kind, 3, false);
@@ -13105,6 +13112,9 @@ static void kc_cases(void) {
                     /* (what the loader refuses is marked in the record; what the Backend refuses is held without a mark, for that the loop is a window) */
                     for (int w = 0; w < 400 && !(kc_rec(zn, &z) && (z.flags & STORE_F_REJECTED_NEW)); w++) kc_poll(5);
                     if (c[i].how < 2) CHECK_MSG(z.flags & STORE_F_REJECTED_NEW, "%s (%s): not marked as refused: the case shows nothing, %s", zn, c[i].what, kc_recstr(zn));
+                    /* 0.8 B3: the feeds are told, after the mark: they wait for the data of a zone that is on its way */
+                    for (int w = 0; c[i].how < 2 && !c[i].sec && w < 400 && !atomic_load(&g_rf_told); w++) kc_poll(5);
+                    if (c[i].how < 2 && !c[i].sec) CHECK_MSG(atomic_load(&g_rf_told) > 0, "%s (%s): refused, and the feeds hear nothing of it", zn, c[i].what);
                 }
             }
             bool have = kc_reload_result(&rr);
@@ -13120,6 +13130,7 @@ static void kc_cases(void) {
             CHECK_MSG(kc_rec(zn, &z) && !(z.flags & STORE_F_REJECTED_NEW), "%s (%s) was read and is good: still marked as refused, %s", zn, c[i].what, kc_recstr(zn));
         }
         CHECK(kc_scan_over(10000));
+        zone_published_hook(NULL);
         /* a version that is not refused and has the stamp of the record is not read again */
         db_reload_result_t rr;
         const int64_t s = kc_new("rr6.test.", 1);
