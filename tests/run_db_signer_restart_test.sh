@@ -207,10 +207,17 @@ wait_ans() {   # wait_ans NAME EXPECTED SECONDS
     return 1
 }
 # the answer stays EXPECTED for SECONDS (a check that something does NOT happen keeps its window)
+# (a query that no answer came to while the loopback queue of the host dropped packets (a flood of another job) says nothing about the version that is served: asked again, twice in a call at most)
 stays_ans() {   # stays_ans NAME EXPECTED SECONDS
-    i=0
+    i=0; again=0
     while kari_poll i $(($3 * 5)) $(($3 + 60)); do
+        nq=$(sysctl -n net.inet.ip.intr_queue_drops 2>/dev/null || echo 0)
         got=$(qa "$1")
+        case "$got" in
+        ""|*"timed out"*)
+            nq2=$(sysctl -n net.inet.ip.intr_queue_drops 2>/dev/null || echo 0)
+            if [ $again -lt 2 ] && [ "$nq2" != "$nq" ]; then again=$((again + 1)); echo "  [note] $1: no answer, and net.inet.ip.intr_queue_drops went from $nq to $nq2: asked again"; continue; fi ;;
+        esac
         [ "$got" = "$2" ] || { echo "         (got '$got' after $((i / 5)) s)"; return 1; }
         sleep 0.2; i=$((i + 1))
     done

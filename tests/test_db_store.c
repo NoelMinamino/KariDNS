@@ -4595,6 +4595,12 @@ static void p_plain_pass(int fd, kdb_enc_t *e, uint64_t batch, const pz_t *z, in
     kdb_enc_end(e);
     ch_send(fd, e);
 }
+/* 0.8: what the server says of the version (gen, time) of the zone sid (KDB_SV_*); gen 0: of the version its record wants */
+static int sv_is(int64_t sid, const char *name, uint64_t gen, uint64_t time, bool force) {
+    const db_served_ask_t a = { .source_id = sid, .name = name, .stamped = gen != 0, .force = force, .gen = gen, .time = time };
+    char why[200];
+    return db_store_served("default", &a, why, sizeof(why));
+}
 typedef struct { int64_t sid; uint8_t op; char name[400]; bool has_name; uint8_t kind; bool stamped; uint64_t gen, time; bool force, hold, has_serial; uint32_t serial; } pc_t;
 static void p_changes(int fd, kdb_enc_t *e, uint64_t batch, uint64_t cursor, bool last, const pc_t *c, int n) {
     kdb_enc_begin(e, KDB_T_CHANGES);
@@ -5619,6 +5625,33 @@ static int run_proto(int phase, const char *dir) {
             have = false;
             for (int t = 0; t < 200 && !have; t++) { have = db_ingest_reload_result(&rr); if (!have) usleep(10000); }
             CHECK(have && rr.id == r2 && rr.ok && strstr(rr.text, "serial 1") != NULL && strstr(rr.text, "applied") != NULL);
+            /* 0.8: the database changes the zone again while its body is on its way: that body is dropped, and the answer is not "unchanged" (karidns-signer took it for the version it had asked for) */
+            uint64_t r3 = db_ingest_reload(false, "default", "m0300.test.", false);
+            bool got3 = false;
+            while (!got3 && ch_next(&mainc, &m, ANSWER_WAIT_MS)) got3 = m.type == KDB_T_RELOAD_REQ;
+            CHECK(got3 && m.u.reload_req.request_id == r3);
+            c1[0].gen = 2;
+            c1[0].time = 20;
+            p_batch_begin(a[0], &e, 22, KDB_BATCH_ZONE, r3);
+            p_changes(a[0], &e, 22, 0, false, c1, 1);
+            p_batch_end(a[0], &e, 22, 1, 0);
+            char n300[64];
+            pn_name(n300, sizeof(n300), 300);
+            uint64_t q3 = 0;
+            while (!q3 && ch_next(&fetchc, &m, ANSWER_WAIT_MS))
+                if (m.type == KDB_T_FETCH_REQ && strcmp(m.u.fetch_req.name, n300) == 0) q3 = m.u.fetch_req.request_id;
+            CHECK(q3 != 0);
+            for (int k = 3; k >= 1; k -= 2) {                            /* (3,30), and back to (1,10), the stamp that the rest of the phase has for the zone */
+                const db_recon_entry_t again = { .source_id = p_sid(300), .name = n300, .kind = KDB_ZK_PRIMARY, .stamped = true, .gen = (uint64_t)k, .time = (uint64_t)k * 10 };
+                CHECK(db_recon_change("default", &again, NULL) == DBR_CHANGED);
+            }
+            if (q3) send_zone(f[0], &e, n300, 1, q3, p_sid(300));
+            CHECK(p_result(&mainc, &m, ANSWER_WAIT_MS));
+            have = false;
+            for (int t = 0; t < 200 && !have; t++) { have = db_ingest_reload_result(&rr); if (!have) usleep(10000); }
+            CHECK_MSG(have && rr.id == r3 && !rr.ok && strstr(rr.text, "changed again") != NULL, "a reload whose body was out of date when it came: '%s'", rr.text);
+            for (int w = 0; w < 20 && sv_is(p_sid(300), n300, 1, 10, true) != KDB_SV_SERVED; w++) (void)serve_fetches(&fetchc, f[0], &e, 500, -1, -1);
+            CHECK(sv_is(p_sid(300), n300, 1, 10, true) == KDB_SV_SERVED);
         }
 
         /* -- H3. the root zone, which the store cannot name: no record; the Backend asks for the body like a secondary zone's (it becomes a zone of the heap directory), counts it
@@ -6828,12 +6861,6 @@ static bool scan_wants(int64_t sid) {
     return false;
 }
 
-/* 0.8: what the server says of the version (gen, time) of the zone sid (KDB_SV_*); gen 0: of the version its record wants */
-static int sv_is(int64_t sid, const char *name, uint64_t gen, uint64_t time, bool force) {
-    const db_served_ask_t a = { .source_id = sid, .name = name, .stamped = gen != 0, .force = force, .gen = gen, .time = time };
-    char why[200];
-    return db_store_served("default", &a, why, sizeof(why));
-}
 /* phase 12 (0.7, signer-wait with the store): an upsert with KDB_EF_HOLD.  A zone the store has an image of keeps it (the new stamp is recorded with STORE_F_SIGNER_HELD, nothing is asked for, no
  * answer); a zone it does not have is read as it is (asked for, and a ZONE_RESULT with its source id says the loader it does not wait); the version it has is nothing to wait for (UNCHANGED with the
  * source id).  An upsert without the flag releases a held record (asked for, the image of the new body clears the flag); a held record is not wanted by the scan until a loader connects again
