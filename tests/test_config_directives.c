@@ -6730,6 +6730,12 @@ static void test_secondary_decides_as_primary(void) {
         { "", "", "type master; allow-transfer { 10.0.0.0/8; key \"k\"; };", "allow-transfer { 10.0.0.0/8; key \"k\"; };\ntransfer-acl-match any;\n", true },
         { "", "", "type master; allow-transfer { 10.0.0.0/8; key \"k\"; }; transfer-acl-match all;", "allow-transfer { 10.0.0.0/8; key \"k\"; };\ntransfer-acl-match all;\n", true },
         { "", "", "type master; allow-transfer { !10.1.1.1; 10.0.0.0/8; key \"k\"; };", "allow-transfer { !10.1.1.1; 10.0.0.0/8; key \"k\"; };\n", false },
+        { "", "", "type master; allow-transfer { !10.1.1.1; key \"k\"; };", "allow-transfer { none; };\n", false },
+        { "", "", "type master; allow-transfer { !10.1.1.1; key \"k\"; }; transfer-acl-match any;", "allow-transfer { !10.1.1.1; key \"k\"; };\ntransfer-acl-match any;\n", true },
+        { "", "", "type master; allow-transfer { 10.0.0.0/8; key \"j\"; }; tsig-key \"k\";", "allow-transfer { 10.0.0.0/8; key \"j\"; key \"k\"; };\n", false },
+        { "", "", "type master; allow-transfer { 10.0.0.0/8; key \"j\"; none; any; }; tsig-key \"k\";", "allow-transfer { 10.0.0.0/8; key \"j\"; key \"k\"; };\n", false },
+        { "", "", "type master; allow-transfer { { !10.1.1.1; 10.0.0.0/8; }; any; };", "allow-transfer { !10.1.1.1; 10.0.0.0/8; any; };\n", false },
+        { "", "", "type master; allow-transfer { any; key \"j\"; }; tsig-key \"k\";", "allow-transfer { any; key \"j\"; key \"k\"; };\n", true },
     };
     for (size_t i = 0; i < sizeof(fz) / sizeof(fz[0]); i++) {
         snprintf(conf, sizeof(conf), "%soptions { %s };\nview \"w\" { match-clients { any; }; %s zone \"z.test\" { file \"z\"; %s }; };", DECIDE_KEYS, fz[i].options, fz[i].view, fz[i].zone);
@@ -6739,7 +6745,7 @@ static void test_secondary_decides_as_primary(void) {
             CHECK_MSG(strict >= 0 && open_n == 0 && (strict == 0) == fz[i].same, "%s: %d only at the primary, %d only at the secondary: %s", conf, strict, open_n, text);
             CHECK_MSG(strncmp(text, fz[i].sent, strlen(fz[i].sent)) == 0, "%s: sent %s", conf, text);
         }
-        CHECK(zone_settings_say_transfer(&p, first_zone(&p), "w") == !(strstr(fz[i].options, "!key") || strstr(fz[i].zone, "!key") || strstr(fz[i].zone, "!{ any")));
+        CHECK_MSG(zone_settings_say_transfer(&p, first_zone(&p), "w") == !(strstr(fz[i].options, "!key") || strstr(fz[i].zone, "!key") || strstr(fz[i].zone, "!{ any") || !fz[i].same), "%s", conf);
         free_server_config_fields(&p);
     }
     aml_set_interfaces(NULL, 0);
@@ -6810,7 +6816,7 @@ static void test_secondary_decides_as_primary(void) {
 #define DECIDE_TLS "tls t { cert-file \"c\"; key-file \"k\"; ca-file \"ca\"; };\n"
     static const char *const match[] = { "", "transfer-acl-match any;", "transfer-acl-match all;" };
     uint32_t seed = 20261226;
-    int compared = 0, same = 0, only_primary = 0, only_secondary = 0, by_text = 0, stubs = 0, wrong = 0;
+    int compared = 0, same = 0, only_primary = 0, only_secondary = 0, by_text = 0, stubs = 0, wrong = 0, silent = 0, warned = 0, needless = 0;
     for (int it = 0; it < 8000; it++) {
         char l[400] = "", l2[400] = "", c[400] = "", st[600], st2[600];
         for (uint32_t i = 0, n = decide_rnd(&seed, 5); i < n; i++) strcat(l, el[decide_rnd(&seed, sizeof(el) / sizeof(el[0]))]);
@@ -6859,6 +6865,16 @@ static void test_secondary_decides_as_primary(void) {
             stubs += stub;
             if (ref_compare(&p, zp, "w", l, fr, !m[0] || (where == 8 && strstr(m, "any")) ? 0 : strstr(m, "any") ? 1 : 2, tk && (!stub || (where < 8 && ref_addrs(l) && !strstr(m, "any"))) ? "k" : NULL, conf)) wrong++;
         }
+        /* the settings of a zone of the file refuse somebody at a secondary with the same keys: zone_settings_say_transfer() knows it */
+        if (strict >= 0 && !db_zone && strcmp(skeys, DECIDE_KEYS) == 0) {
+            const bool say = zone_settings_say_transfer(&p, zp, "w");
+            if (strict && say) {
+                silent++;
+                printf("  [FAIL] nothing is said about %d clients that the secondary refuses: %s sent %s\n", strict, conf, text);
+            }
+            warned += !say;
+            needless += !say && !strict;
+        }
         if (strict >= 0) {
             compared++;
             if (open_n) {
@@ -6875,7 +6891,8 @@ static void test_secondary_decides_as_primary(void) {
     }
     printf("  -> %d zones by chance: %d decide alike, %d refuse somebody at the secondary, %d let somebody in\n", compared, same, only_primary, only_secondary);
     printf("  -> %d of them compared with the text of their list (%d of an in-view zone), %d decided otherwise\n", by_text, stubs, wrong);
-    CHECK(only_secondary == 0 && wrong == 0);
+    printf("  -> %d lists that the settings cannot say, %d of them without a client here that shows it; %d without a word\n", warned, needless, silent);
+    CHECK(only_secondary == 0 && wrong == 0 && silent == 0 && warned > needless);
     CHECK(compared > 3000 && same > compared * 7 / 10 && by_text > 2000 && stubs > 800);
 }
 

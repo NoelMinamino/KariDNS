@@ -565,8 +565,8 @@ KARIDNS_TOOL_FN void kc_content_id(const zone_arena_t *arena, const char *domain
         const char *const vname = view ? view->name : NULL;
         const size_t n = zone_settings_render_in_view(cfg, zcfg, vname, false, text, sizeof(text));
         if (!zone_settings_say_transfer(cfg, zcfg, vname))
-            kc_warning(tally, DC_ZONE_CONTENT_ID_ACL, "Zone '%s': the settings that secondaries receive cannot say its allow-transfer (a negated key, or an any or a negated element "
-                       "inside a negated list): they have `none`, and so has the content id\n", domain);
+            kc_warning(tally, DC_ZONE_CONTENT_ID_ACL, "Zone '%s': the settings that secondaries receive cannot say its allow-transfer (docs/karicheck.md, \"Content id\"): they let fewer clients in, or nobody, and "
+                       "another list can have the same content id\n", domain);
         o.settings_len = n == (size_t)-1 ? n : zone_settings_canonical(text, n, NULL, 0, settings, sizeof(settings), why_set, sizeof(why_set));
         if (n == (size_t)-1) snprintf(why_set, sizeof(why_set), "its settings are longer than %u octets", KARIDNS_SETTINGS_MAX);
         const zone_ext_t *x = zext(zcfg);

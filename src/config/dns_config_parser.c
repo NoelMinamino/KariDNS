@@ -11395,12 +11395,24 @@ static void rs_transfer_db(rs_t *r, const zone_ext_t *x, const server_config_t *
 /* a negated key, an any inside a negated list or a negated element inside one: the flat form of the settings cannot say it */
 static bool rs_unsayable(const aml_t *l) { return l && (l->has_neg_key || l->has_neg_any || l->flat_inexact); }
 
+/* The settings of a list that rs_unsayable() lets pass refuse clients that the list lets in.  Either a negated element of a nested list is followed by other elements (flat_narrower); or the list lets a
+ * client in by an address or by a key, and rs_transfer() asks for both: behind `transfer-acl-match any` a negated element would not refuse a client with a key, and beside a tsig-key of the zone
+ * (zone_key) a client needs a key anyway.  With a tsig-key and an `any` that lets every address in, both is the same. */
+static bool rs_narrower(const aml_t *l, int match, const char *zone_key) {
+  if (!l || l->flat_narrower) return l != NULL;
+  if (match != ACL_MATCH_DEFAULT || !l->has_addr || !l->has_live_key) return false;
+  if (l->has_neg_elem || !zone_key) return l->has_neg_elem;
+  for (int i = 0; i < l->count; i++)
+    if (l->elems[i].kind == AML_E_ANY) return l->elems[i].neg;      /* (`none` ends the list) */
+  return true;
+}
+
 bool zone_settings_say_transfer(const server_config_t *cfg, const zone_config_t *zcfg, const char *view_name) {
   const zone_ext_t *x = zext(zcfg);
   const aml_t *l = config_acl_in_view_own(cfg, zcfg, view_name, AML_ACL_TRANSFER, NULL);
   if (!l && (x->db_acl_ceiling || x->allow_transfer_count > 0 || x->tsig_keys_count > 0 || !config_transfer_zone_key(cfg, zcfg, view_name))) l = x->acl.transfer;
   else if (!l) l = config_acl_for(cfg, zcfg, view_name, AML_ACL_TRANSFER);
-  return !rs_unsayable(l);
+  return !rs_unsayable(l) && !rs_narrower(l, config_transfer_match(cfg, zcfg, view_name), config_transfer_zone_key(cfg, zcfg, view_name));
 }
 
 /* allow-transfer and transfer-acl-match, so that the secondary decides as transfer_acl_decide() (dns_tsig_acl.c) does here for a client of the view.

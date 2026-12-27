@@ -60,21 +60,28 @@ static bool key_canon(char *k) {
     return n > 0 && n <= 255;
 }
 
-/* Does the list of addresses begin with `none`? */
-static bool none_first(char *const *list, int n) {
-    bool deny;
-    return n > 0 && strcmp(acl_rule_split(list[0], &deny), "any") == 0 && deny;
+/* a list of addresses that lets nobody in: every entry in front of its `none`, or of its end, is a negated one */
+static bool lets_nobody(char *const *list, int n) {
+    for (int i = 0; i < n; i++) {
+        bool deny;
+        const bool any = strcmp(acl_rule_split(list[i], &deny), "any") == 0;
+        if (!deny) return false;
+        if (any) break;
+    }
+    return n > 0;
 }
 
 /* `stmt { entries; key "k"; };`: the entries keep their order (the first match decides), a repeated one is left out, and so is what stands behind an `any` or a
- * `none`; a `none` behind other entries says nothing (no match is a no) and goes too.  The keys are sorted.  NULL, or what is wrong. */
+ * `none`; a `none` behind other entries says nothing (no match is a no) and goes too.  A list that lets nobody in is `none` alone.  The keys are sorted.
+ * NULL, or what is wrong. */
 static const char *add_acl(text_t *t, const char *stmt, char *const *list, int n, char **keys, int nkeys) {
     char (*seen)[ENTRY_MAX] = calloc((size_t)(n > 0 ? n : 1), sizeof(*seen));
     if (!seen) return "out of memory";
     size_t m = 0;
     const char *bad = NULL;
+    const bool nobody = lets_nobody(list, n);
     add(t, stmt);
-    add(t, " {");
+    add(t, nobody ? " { none;" : " {");
     for (int i = 0; i < n; i++) {
         bool deny;
         const char *e = acl_rule_split(list[i], &deny);
@@ -83,9 +90,9 @@ static const char *add_acl(text_t *t, const char *stmt, char *const *list, int n
             bad = "an address list has an entry that is no address";      /* (db_settings_parse() refuses it before) */
             break;
         }
-        if (c.is_any && deny) snprintf(seen[m], ENTRY_MAX, "none");
-        else entry_text(&c, deny, seen[m]);
-        if (!list_has(seen, m, seen[m]) && !(c.is_any && deny && m > 0)) {
+        if (c.is_any && deny) break;
+        entry_text(&c, deny, seen[m]);
+        if (!nobody && !list_has(seen, m, seen[m])) {
             add(t, " ");
             add(t, seen[m++]);
             add(t, ";");
@@ -135,14 +142,13 @@ size_t zone_settings_canonical(const char *text, size_t len, const acl_entry_t *
         snprintf(err, errlen, "the settings are longer than %u octets", KARIDNS_SETTINGS_MAX);
         return (size_t)-1;
     }
-    if (len == 0 && ntrusted <= 0) return 0;
     zone_ext_shared_t *sh = db_settings_parse(len ? text : "", len, err, errlen);
     if (!sh) return (size_t)-1;
     zone_ext_t *x = &sh->ext;
     text_t t = { out, cap > KARIDNS_SETTINGS_MAX + 1 ? KARIDNS_SETTINGS_MAX + 1 : cap, 0, false };
     const char *bad = NULL;
     /* no address is let in: then nobody is, on every port and with every kind of match; but where a key is enough the keys decide alone (behind a written `none` they would not count) */
-    const bool no_addr = none_first(x->allow_transfer, x->allow_transfer_count), shut = no_addr && (x->tsig_keys_count == 0 || x->transfer_acl_match != ACL_MATCH_ANY);
+    const bool no_addr = lets_nobody(x->allow_transfer, x->allow_transfer_count), shut = no_addr && (x->tsig_keys_count == 0 || x->transfer_acl_match != ACL_MATCH_ANY);
     char stmt[64];
     if (x->allow_transfer_count > 0 || x->tsig_keys_count > 0)
         bad = add_acl(&t, shut ? "allow-transfer" : xfr_only_text(&x->allow_transfer_only, stmt, sizeof(stmt)), x->allow_transfer, no_addr && !shut ? 0 : x->allow_transfer_count, x->tsig_keys,

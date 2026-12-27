@@ -288,9 +288,25 @@ configuration. \fBecs\-trusted\-resolvers\fR, \fBadditional\-from\-auth\fR and
 \fBzone\-udp\-bufsize\fR have the value in force, whether it stands in the zone
 or in \fBoptions\fR. An \fBallow\-transfer\fR that stands only in \fBoptions\fR
 or in the view does not travel (unless the zone has a \fBtsig\-key\fR), so it is
-not in the id. What cannot be said in the settings is \fBnone\fR there: two
-zones with different lists that have a negated key have one id, and a warning
-(\fBzone.content\-id\-acl\fR) says so.
+not in the id. An \fBallow\-transfer\fR that the settings cannot say lets fewer
+clients in there than on the server itself, or nobody (\fBnone\fR), so two zones
+with different lists can have one id; a warning (\fBzone.content\-id\-acl\fR)
+says so. These lists cannot be said:
+.IP \(bu 2
+lists with a negated key (\fB{ !key "a"; any; }\fR), or with an \fBany\fR or a
+negated element inside a negated list: \fBnone\fR;
+.IP \(bu 2
+lists with addresses and keys, without \fBtransfer\-acl\-match\fR, that have a
+negated element or stand beside a \fBtsig\-key\fR of the zone: the settings ask
+for an address \fBand\fR a key where the server takes either, so \fB{
+!192.0.2.7; key "a"; }\fR is \fBnone\fR. \fBtransfer\-acl\-match any;\fR or
+\fBall;\fR says which is meant;
+.IP \(bu 2
+lists with a nested list that has a negated element, and more elements behind it
+(\fB{ { !192.0.2.7; 192.0.2.0/24; }; any; }\fR): the settings refuse 192.0.2.7
+for the whole list.
+.PP
+What changes the id, and what does not:
 .IP \(bu 2
 \fBNo content:\fR the order of the lines and of the records of an RRset, a
 record that is written twice (also in other letters: the first one counts), the
@@ -2629,7 +2645,7 @@ owner
 \fISeverity:\fR warning
 .br
 \fIMeaning:\fR the settings of the content id cannot say the allow-transfer of
-the zone and have \fBnone\fR (\-\-content-id)
+the zone: they let fewer clients in, or nobody (\-\-content-id)
 .TP 8
 \fBzone.ttl.inconsistent\fR
 \fISeverity:\fR warning

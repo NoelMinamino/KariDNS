@@ -8,7 +8,8 @@
 
 #include "dns_cidr.h"
 
-/* text: what zone_settings_render() writes (at most KARIDNS_SETTINGS_MAX octets, 0 = the zone has no settings).  trusted: the ECS trusted
+/* text: what zone_settings_render() writes (at most KARIDNS_SETTINGS_MAX octets).  0: every setting has its default, and the canonical text says
+ * so, it is never empty; only a zone file by itself has no settings, and nobody calls this for one.  trusted: the ECS trusted
  * resolvers that the zone data brought (zone_image_ecs_trusted()), which then stand in the place of those of the text; ntrusted 0 = none.
  * The canonical text goes to out (cap octets with a NUL); returns its length.  (size_t)-1, and the reason in err: the text is not valid, or
  * the result does not fit cap or KARIDNS_SETTINGS_MAX.  Statements that are not a part of the content are left out, and

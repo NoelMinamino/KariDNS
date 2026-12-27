@@ -1267,8 +1267,10 @@ static void test_failures(void) {
 static void test_settings(void) {
     printf("settings\n");
     static const struct { const char *in, *out; } t[] = {
-        { "", "" },
+        /* nothing written is the default written out */
+        { "", "additional-from-auth yes;\n" },
         { " \n", "additional-from-auth yes;\n" },
+        { "additional-from-auth yes;", "additional-from-auth yes;\n" },
         { k_settings, k_settings },
         { "zone-udp-bufsize 1232; ecs-trusted-resolvers{192.0.2.53/32;};additional-from-auth  yes ; /* c */ transfer-acl-match all;"
           "allow-transfer Port 0853 transport TLS { ! 192.0.2.9; key axfr.EXAMPLE.; 192.0.2.77/24; !192.0.2.9/32; };", k_settings },
@@ -1282,6 +1284,17 @@ static void test_settings(void) {
         { "allow-transfer { key k; none; }; transfer-acl-match any;", "allow-transfer { key \"k\"; };\ntransfer-acl-match any;\nadditional-from-auth yes;\n" },
         /* nobody is nobody on every port */
         { "allow-transfer port 853 transport tls { none; 192.0.2.1; }; transfer-acl-match any;", "allow-transfer { none; };\nadditional-from-auth yes;\n" },
+        /* ... and so is a list with nothing but negated entries, of a kind that zone_settings_render() writes as `none` itself */
+        { "allow-transfer { !192.0.2.1; };", "allow-transfer { none; };\nadditional-from-auth yes;\n" },
+        { "allow-transfer { !0.0.0.0/0; };", "allow-transfer { none; };\nadditional-from-auth yes;\n" },
+        { "allow-transfer { !192.0.2.1; !198.51.100.0/24; none; 192.0.2.2; }; transfer-acl-match all;", "allow-transfer { none; };\nadditional-from-auth yes;\n" },
+        { "allow-transfer port 853 { !192.0.2.1; };", "allow-transfer { none; };\nadditional-from-auth yes;\n" },
+        { "allow-transfer { !192.0.2.1; key k; };", "allow-transfer { none; };\nadditional-from-auth yes;\n" },
+        { "allow-transfer { !192.0.2.1; key k; }; transfer-acl-match all;", "allow-transfer { none; };\nadditional-from-auth yes;\n" },
+        { "allow-transfer { !192.0.2.1; key k; }; transfer-acl-match any;", "allow-transfer { key \"k\"; };\ntransfer-acl-match any;\nadditional-from-auth yes;\n" },
+        { "allow-transfer { !192.0.2.1; 192.0.2.0/24; };", "allow-transfer { !192.0.2.1; 192.0.2.0/24; };\nadditional-from-auth yes;\n" },
+        { "allow-transfer { !192.0.2.1; !none; };", "allow-transfer { !192.0.2.1; any; };\nadditional-from-auth yes;\n" },
+        { "ecs-trusted-resolvers { !192.0.2.1; };", "ecs-trusted-resolvers { none; };\nadditional-from-auth yes;\n" },
         { "allow-transfer port 0 { 192.0.2.1; };", "allow-transfer { 192.0.2.1; };\nadditional-from-auth yes;\n" },
         { "allow-transfer transport tcp { 192.0.2.1; };", "allow-transfer transport tcp { 192.0.2.1; };\nadditional-from-auth yes;\n" },
         /* the mark of a complete list is no content */
@@ -1312,6 +1325,7 @@ static void test_settings(void) {
         CHECK_MSG(zone_settings_canonical(bad[i].in, strlen(bad[i].in), NULL, 0, out, sizeof(out), err, sizeof(err)) == (size_t)-1 && err[0] && strstr(err, bad[i].why) && !out[0], "text %zu: %s", i, err);
         CHECK(!zone_settings_is_canonical(bad[i].in, strlen(bad[i].in)));
     }
+    CHECK(!zone_settings_is_canonical("", 0));      /* (a server never sends no settings) */
     CHECK(zone_settings_canonical("a\0b", 3, NULL, 0, out, sizeof(out), err, sizeof(err)) == (size_t)-1);
     CHECK(zone_settings_canonical("", 0, NULL, 0, out, 0, err, sizeof(err)) == (size_t)-1);
     CHECK(zone_settings_canonical(k_settings, strlen(k_settings), NULL, 0, out, 40, err, sizeof(err)) == (size_t)-1 && strstr(err, "too long"));

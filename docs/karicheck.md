@@ -149,7 +149,13 @@ What the id covers depends on where the zone comes from, and the end of the line
 
 A zone file says nothing about settings, so its id has none; no default is assumed. An id of one kind is never equal to one of the other kind.
 
-The settings are those that travel, not a copy of the configuration. `ecs-trusted-resolvers`, `additional-from-auth` and `zone-udp-bufsize` have the value in force, whether it stands in the zone or in `options`. An `allow-transfer` that stands only in `options` or in the view does not travel (unless the zone has a `tsig-key`), so it is not in the id. What cannot be said in the settings is `none` there: two zones with different lists that have a negated key have one id, and a warning (`zone.content-id-acl`) says so.
+The settings are those that travel, not a copy of the configuration. `ecs-trusted-resolvers`, `additional-from-auth` and `zone-udp-bufsize` have the value in force, whether it stands in the zone or in `options`. An `allow-transfer` that stands only in `options` or in the view does not travel (unless the zone has a `tsig-key`), so it is not in the id. An `allow-transfer` that the settings cannot say lets fewer clients in there than on the server itself, or nobody (`none`), so two zones with different lists can have one id; a warning (`zone.content-id-acl`) says so. These lists cannot be said:
+
+- lists with a negated key (`{ !key "a"; any; }`), or with an `any` or a negated element inside a negated list: `none`;
+- lists with addresses and keys, without `transfer-acl-match`, that have a negated element or stand beside a `tsig-key` of the zone: the settings ask for an address **and** a key where the server takes either, so `{ !192.0.2.7; key "a"; }` is `none`. `transfer-acl-match any;` or `all;` says which is meant;
+- lists with a nested list that has a negated element, and more elements behind it (`{ { !192.0.2.7; 192.0.2.0/24; }; any; }`): the settings refuse 192.0.2.7 for the whole list.
+
+What changes the id, and what does not:
 
 - **No content:** the order of the lines and of the records of an RRset, a record that is written twice (also in other letters: the first one counts), the way a name, TTL, address or RDATA is written, comments, the format (BIND or tinydns), the order of the keys in an ACL, key secrets.
 - **Content:** the letter case of names, TTLs, everything that restricts a record to some clients, and the order of the addresses in an ACL (the first match decides). At a name with several SOA, CNAME or DNAME records for different clients, with a CNAME beside other data, or with several NSEC3PARAM records, the order of its records too, because the server goes by the first one.
@@ -643,7 +649,7 @@ Severity is the usual one of the code; a check whose severity the configuration 
 | `zone.nsec.missing` | warning | a name with authoritative data or a delegation has no NSEC record in a zone with an NSEC chain |
 | `zone.nsec.bitmap` | warning | the type bitmap of an NSEC record does not match the types at its owner |
 | `zone.content-id` | error | the content id of the zone cannot be computed (--content-id) |
-| `zone.content-id-acl` | warning | the settings of the content id cannot say the allow-transfer of the zone and have `none` (--content-id) |
+| `zone.content-id-acl` | warning | the settings of the content id cannot say the allow-transfer of the zone: they let fewer clients in, or nobody (--content-id) |
 | `zone.ttl.inconsistent` | warning | the records of an RRset have different TTLs (RFC 2181 section 5.2) |
 | `zone.ttl.inconsistent-visibility` | warning | restricted and unrestricted records of an RRset have different TTLs |
 | `zone.alias.present` | info | the zone has ALIAS records |

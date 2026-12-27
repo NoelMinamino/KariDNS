@@ -78,6 +78,15 @@ conf b 'additional-from-auth yes;' "allow-transfer { 192.0.2.7/32; key K2.; 198.
 same "the spelling of the settings, the order of the keys and a secret are not" "$CID" "$(cid b)"
 sed 's/192.0.2.7; 198.51.100.0\/24;/198.51.100.0\/24; 192.0.2.7;/' "$T/a.conf" > "$T/c.conf"
 differ "the order of the addresses of an ACL is" "$CID" "$(cid c)"
+# nothing written, the default written in the zone or in options: one id, which is not that of the zone file by itself
+conf d0 '' "file \"$T/cfg.zone\";"
+conf d1 '' "file \"$T/cfg.zone\"; additional-from-auth yes;"
+conf d2 'additional-from-auth yes;' "file \"$T/cfg.zone\";"
+conf d3 '' "file \"$T/cfg.zone\"; additional-from-auth no;"
+differ "a zone of a configuration without settings and its zone file by itself" "$ID" "$(cid d0)"
+same "the default of a setting written in the zone" "$(cid d0)" "$(cid d1)"
+same "... and in options" "$(cid d0)" "$(cid d2)"
+differ "... and another value" "$(cid d0)" "$(cid d3)"
 # the settings that a secondary receives, not the text of the configuration
 KEYS='key "k1" { algorithm hmac-sha256; secret "c2VjcmV0c2VjcmV0"; }; key "k2" { algorithm hmac-sha256; secret "c2VjcmV0c2VjcmV0"; };'
 conf i0 '' "file \"$T/cfg.zone\"; allow-transfer { none; };"
@@ -86,10 +95,26 @@ conf i2 '' "file \"$T/cfg.zone\"; allow-transfer { !key k2; 192.0.2.7; };" "$KEY
 same "lists that the settings cannot say are none" "$(cid i0) $(cid i0)" "$(cid i1) $(cid i2)"
 OUT=$("$KC" zone --content-id example.test "$T/i1.conf" 2>&1); RC=$?
 if [ $RC -eq 0 ] && printf '%s\n' "$OUT" | grep -q "cannot say its allow-transfer"; then ok "... with a warning"; else bad "... with a warning (exit status $RC)" "$OUT"; fi
-"$KC" zone --content-id example.test "$T/i0.conf" 2>&1 | grep -q "cannot say" && bad "no warning for none" || ok "no warning for none"
-conf i3 '' "file \"$T/cfg.zone\"; allow-transfer { key k1; !192.0.2.7; };" "$KEYS"
-conf i4 '' "file \"$T/cfg.zone\"; allow-transfer { !192.0.2.7; key k1; };" "$KEYS"
+warned() {        # warned DESC yes|no CONF
+    if "$KC" zone --content-id example.test "$T/$3.conf" 2>&1 | grep -q "cannot say its allow-transfer"; then _w=yes; else _w=no; fi
+    if [ $_w = "$2" ]; then ok "$1"; else bad "$1 (warning: $_w)"; fi
+}
+warned "no warning for none" no i0
+conf j1 '' "file \"$T/cfg.zone\"; allow-transfer { !192.0.2.7; key k1; };" "$KEYS"
+conf j2 '' "file \"$T/cfg.zone\"; allow-transfer { !192.0.2.7; key k2; };" "$KEYS"
+same "an address that is refused beside a key, without transfer-acl-match: none" "$(cid i0) $(cid i0)" "$(cid j1) $(cid j2)"
+warned "... with a warning" yes j1
+conf j3 '' "file \"$T/cfg.zone\"; allow-transfer { !192.0.2.7; 192.0.2.0/24; key k1; };" "$KEYS"
+warned "... and one that lets fewer clients in" yes j3
+conf j4 '' "file \"$T/cfg.zone\"; allow-transfer { 192.0.2.0/24; key k1; };" "$KEYS"
+warned "... but not where the settings say it all" no j4
+conf j5 '' "file \"$T/cfg.zone\"; allow-transfer { 192.0.2.0/24; key k1; }; tsig-key k2;" "$KEYS"
+warned "addresses and a key beside the tsig-key of the zone" yes j5
+conf i3 '' "file \"$T/cfg.zone\"; allow-transfer { key k1; !192.0.2.7; 192.0.2.0/24; }; transfer-acl-match any;" "$KEYS"
+conf i4 '' "file \"$T/cfg.zone\"; allow-transfer { !192.0.2.7; 192.0.2.0/24; key k1; }; transfer-acl-match any;" "$KEYS"
 same "keys stand behind the addresses" "$(cid i3)" "$(cid i4)"
+differ "... which is another list than none" "$(cid i0)" "$(cid i3)"
+warned "... and the settings say it" no i3
 conf i5 '' "file \"$T/cfg.zone\";"
 conf i6 'allow-transfer { any; };' "file \"$T/cfg.zone\";"
 same "an allow-transfer of options does not travel" "$(cid i5)" "$(cid i6)"

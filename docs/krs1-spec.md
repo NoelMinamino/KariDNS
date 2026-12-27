@@ -130,7 +130,9 @@ The first line is the RR in wire form (RFC 1035 section 3.2.1) without compressi
 
 - the owner and the names in the RDATA keep their letter case, which is a part of the content;
 - the class is the class of the zone;
-- the TTL is at most 2^31 - 1 (RFC 2181 section 8), and it is the TTL after the TTLs of an RRset were made equal (RFC 2181 section 5.2), which every source of a zone does;
+- the TTL is at most 2^31 - 1 (RFC 2181 section 8), and it is the one that the server serves, after the TTLs of the zone were made equal (RFC 2181 section 5.2), which every source of a zone does:
+  - the records of one owner and one type **that are for the same clients at the same times** (the same tags, compared without case, the same location, time stamp and bit 0x10) all get the lowest TTL among them. Records of the RRset with other restrictions are a group of their own;
+  - then every RRSIG record gets the TTL of the RRset that it covers (RFC 4034 section 3), which can raise it or lower it: that of the first record, in the order of the zone, with its owner and the covered type, whatever the restrictions of either. RRSIG records are no group of the rule before, and one that covers a type that its owner does not have keeps its TTL;
 - the owner is the apex or below it (RFC 1034 section 4.2);
 - the type is neither 0 nor one of the types that cannot be zone data: OPT, NXNAME, TKEY, TSIG, IXFR, AXFR, MAILB, MAILA, ANY (RFC 6895 section 3.1, RFC 9824);
 - RDATA of a type that KariDNS knows has the structure of its type, with every domain name whole and uncompressed and nothing behind the last field; the RDATA of any other type is opaque (RFC 3597 section 3). TYPE 65401 and 65402 are the ALIAS and LUA records of PowerDNS.
@@ -142,7 +144,7 @@ The first line is the RR in wire form (RFC 1035 section 3.2.1) without compressi
 | 0x01 | `u8 length (1-63)`, then the tag | `$LOCATION`: only for clients of this location tag. Lower case, no zero octet |
 | 0x02 | `u8 length (1-63)`, then the tag | `$ECS-SUBNET`: only for queries of this ECS tag. As above |
 | 0x04 | 2 octets | tinydns location code. Not 00 00 |
-| 0x08 | `i64` | tinydns time stamp, seconds since 1970-01-01 UTC, as it was written. Not 0 |
+| 0x08 | `i64` | tinydns time stamp: the TAI64 label of the line minus 2^62 (0x4000000000000000), so `400000006774857f` is 1735689599. Nothing else is subtracted: the 10 seconds between TAI and UTC in 1970 and the leap seconds stay in it, and KariDNS compares the number with its clock (seconds since 1970-01-01 UTC). Not 0 |
 | 0x10 | - | the time stamp is when the record ends and its TTL counts down; without it the time stamp is when the record begins. Only with 0x08 |
 | 0x20 | `u16` | the **place** of the record at its owner (section 4.8) |
 
@@ -181,7 +183,8 @@ A receiver MUST check, at the end of each owner, that all its records have a pla
 
 The text says what a secondary **receives** from a server for the zone (the settings of an Extended AXFR, docs/karidns.md "The settings of the primary"), in one spelling. It is not a copy of the configuration:
 
-- What a statement of the configuration says and the text cannot is written as something that lets in nobody whom the server refuses. `allow-transfer` lists with a negated key all become `none`, so they all have one content id, although the server itself tells them apart.
+- What a statement of the configuration says and the text cannot is written as something that lets in nobody whom the server refuses. `allow-transfer` lists with a negated key all become `none`, and so does `{ !192.0.2.1; key "k"; }` without `transfer-acl-match`: such lists have one content id, although the server itself tells them apart.
+- The text is never empty: `additional-from-auth` is always there. So a zone of a server always has a SETTINGS item, also one for which nothing is configured, and "nothing written" and "the defaults written out" are one content. **Only a zone file by itself, without a server, has a stream without SETTINGS**, and a receiver MUST refuse a zone from another server that has none.
 - An `allow-transfer` that stands only in `options` or in the view is not in the text (unless the zone has a `tsig-key`), as if it was written nowhere: the secondary has its own. For the other statements the value in force is written, whoever wrote it.
 - The same clients can be described in several ways that are not made equal: `{ !192.0.2.1; key "k"; }` and `{ key "k"; !192.0.2.1; }` are the same here (keys stand behind the addresses), `{ 192.0.2.0/25; 192.0.2.128/25; }` and `{ 192.0.2.0/24; }` are not.
 
@@ -197,7 +200,8 @@ zone-udp-bufsize 1232;
 
 - **An address list keeps its order**, because the first entry that matches decides. An entry whose text (as it is written here) an earlier one has is left out: it can never be the first. An address is written as RFC 5952 (IPv6) and dotted decimal (IPv4) say, with the bits behind the prefix zero; the prefix length is left out when it is 32 or 128. `any` and `none` (which is the same as `!any`) end a list: what stands behind one of them is left out. A `none` behind other entries is left out too, because an address that no entry matches is refused anyway; so `none` stands only alone in its list, and `!any` and `!none` never.
 - **`port` and `transport`** say for which requests the list of `allow-transfer` holds: a port from 1 to 65535 without leading zeros, `tcp` or `tls`, `port` in front of `transport`, each absent when any is meant. A receiver that passes the zone on MUST keep to them.
-- An `allow-transfer` that lets nobody in is `allow-transfer { none; };`, without `port`, `transport` and `transfer-acl-match`.
+- A list that has negated entries only lets nobody in, and is written `{ none; }` as well.
+- An `allow-transfer` whose addresses let nobody in is `allow-transfer { none; };`, without keys, `port`, `transport` and `transfer-acl-match`. The one exception is a list with keys and `transfer-acl-match any`: the keys decide alone then, and only they are written.
 - The list has every condition of the server that it came from. A receiver MUST let it decide alone: it MUST NOT add the key with which it fetches the zone itself. (The text of an Extended AXFR says so with the comment line `# allow-transfer is complete`; that line is not a part of the canonical text, so it changes no content id.)
 - **Keys** stand behind the addresses, sorted by octets, in lower case, without a final dot, each once: only their names. Their order has no meaning. A name is a domain name of at most 255 characters; its labels have letters, digits, `-` and `_`.
 - `transfer-acl-match` is `any` or `all`, and absent when the zone does not say it.
