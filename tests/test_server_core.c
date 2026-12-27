@@ -9222,6 +9222,29 @@ static void test_catalog_member_primary_key_precedence_and_port(void) {
     xfr_build_primaries(&cfg, NULL, e, NULL, ctx);
     assert(ctx->nprim == 1 && !ctx->prim[0].has_tsig);
 
+    /* 0.8 A3: how it is reached comes with the copy, and with tls the port is tls-port; a copy without it stays unknown */
+    assert(ctx->prim[0].via.way == PEER_UNSET);
+    memset(ctx->prim, 0, sizeof(ctx->prim));
+    zone_xr(e)->catalog_master->port = 0;
+    zone_xr(e)->catalog_master->via = (peer_via_t){ .way = PEER_TLS, .tls = "x" };
+    xfr_build_primaries(&cfg, NULL, e, NULL, ctx);
+    assert(ctx->nprim == 1 && ctx->prim[0].via.way == PEER_TLS && strcmp(ctx->prim[0].via.tls, "x") == 0 && ctx->prim[0].port == 853);
+
+    /* a zone with a list */
+    server_config_t lc;
+    assert(parse_named_conf("zone \"l.example\" { type secondary; primaries { 192.0.2.1; 192.0.2.2 port 77; }; };", &lc) == 0);
+    zone_config_t *lz = config_find_zone_any_view(&lc, "l.example.");
+    zone_db_entry_t *le = create_new_zone_entry("l.example.", "__default__");
+    assert(lz && le);
+    tzx(lz)->masters[1].via = (peer_via_t){ .way = PEER_TLS, .tls = "y" };
+    tzx(lz)->masters[1].port = 0;
+    memset(ctx->prim, 0, sizeof(ctx->prim));
+    xfr_build_primaries(&lc, NULL, le, lz, ctx);
+    assert(ctx->nprim == 2 && ctx->prim[0].via.way == PEER_PLAIN && ctx->prim[0].port == 53);
+    assert(ctx->prim[1].via.way == PEER_TLS && strcmp(ctx->prim[1].via.tls, "y") == 0 && ctx->prim[1].port == 853);
+    free_zone_db_entry(le);
+    free_server_config_fields(&lc);
+
     free(ctx);
     free_zone_db_entry(e);
     free_server_config_fields(&cfg);

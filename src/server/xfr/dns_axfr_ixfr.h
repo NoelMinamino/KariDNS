@@ -1,6 +1,7 @@
 #ifndef DNS_AXFR_IXFR_H
 #define DNS_AXFR_IXFR_H
 
+#include "dns_peer.h"
 #include "dns_server_internal.h"
 #include "dns_tsig_acl.h"
 
@@ -19,6 +20,7 @@
 typedef struct {
   char ip[64];
   int port;
+  peer_via_t via;
   bool has_tsig;
   char tsig_name[256];
   char tsig_algorithm[64];
@@ -196,7 +198,7 @@ int parse_xfr_packet(const uint8_t *packet, size_t packet_len,
  * 1 = エラーの RCODE (session->rcode に設定、ログ済み)。 */
 int xfr_check_response_header(const uint8_t *msg, size_t msg_len, axfr_session_t *session, const char *domain);
 
-int handle_axfr_event(int tcp_fd, zone_db_entry_t *entry,
+int handle_axfr_event(peer_conn_t *conn, zone_db_entry_t *entry,
                       tcp_stream_ctx_t *stream_ctx, axfr_session_t *session,
                       tsig_key_t *tsig_key,
                       const uint8_t *req_mac, size_t req_mac_len);

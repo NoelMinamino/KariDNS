@@ -2,6 +2,7 @@
  * Moved out of dns_dynamic_update.c (0.8 R4-1); the code is the same.  The control thread owns the table (see dns_notify.h). */
 #define OPENSSL_SUPPRESS_DEPRECATED 1
 #include "dns_notify.h"
+#include "dns_peer.h"
 #include "dns_server_internal.h"
 #include "dns_wire.h"
 #include "dns_query_engine.h"
@@ -67,6 +68,7 @@ typedef struct {
   uint16_t id;
   struct sockaddr_storage dest;
   socklen_t dest_len;
+  peer_via_t via;
   char domain[DNS_NAME_TEXT_SIZE];
   char view[64];
   bool has_src;          /* notify-source(-v6) / the `source` of the also-notify list: the local address the NOTIFY leaves from (the family of dest) */
@@ -97,9 +99,17 @@ _Atomic int g_notify_pending_count = 0;   /* (R2-9) the slots of g_notify_pendin
 static xfr_rl_t g_notify_rl;
 static uint32_t g_notify_rate = XFR_RATE_DEFAULT;
 
-static void send_single_notify(const uint8_t *req, size_t req_len,
-                               const struct sockaddr *dest_addr, socklen_t addr_len,
-                               bool has_src, const uint8_t src[16]) {
+/* A NOTIFY over UDP, given to a router: it does not pass peer_open(), so it looks itself whether clear text is what the configuration says */
+static void send_single_notify(const notify_pending_t *p) {
+  if (p->via.way != PEER_PLAIN) {
+    syslog(LOG_ERR, "[Notify] (notify.failed) zone '%s': a NOTIFY is not sent over UDP: %s", p->domain, peer_why_text(p->via.way == PEER_TLS ? PEER_NO_TLS : PEER_NO_WAY));
+    return;
+  }
+  const uint8_t *const req = p->pkt, *const src = p->src;
+  const size_t req_len = p->pkt_len;
+  const struct sockaddr *const dest_addr = (const struct sockaddr *)&p->dest;
+  const socklen_t addr_len = p->dest_len;
+  const bool has_src = p->has_src;
   udp_ipc_t msg;
   memset(&msg, 0, sizeof(msg));
   msg.sock_fd_idx = -1; // -1 = NOTIFY / Dynamic UDP
@@ -315,56 +325,6 @@ static _Atomic bool g_tcp_wanted; /* a NOTIFY waits for a place: the end of an e
 int notify_tcp_in_flight(void) { return atomic_load_explicit(&g_notify_tcp_active, memory_order_acquire); }
 
 
-/* Wait until fd is ready for ev or deadline_ms (CLOCK_MONOTONIC) has passed */
-static int notify_tcp_wait(int fd, short ev, int64_t deadline_ms) {
-  for (;;) {
-    int64_t left = deadline_ms - dns_mono_ms();
-    if (left <= 0) return NOTIFY_TCP_TIMEOUT;
-    struct pollfd pfd = {.fd = fd, .events = ev};
-    int r = poll(&pfd, 1, left > 60000 ? 60000 : (int)left);
-    if (r > 0) return NOTIFY_TCP_OK; /* ready, or HUP / ERR: the next send() / recv() says which */
-    if (r < 0 && errno != EINTR) return NOTIFY_TCP_IO;
-  }
-}
-
-/* send (wr) or receive exactly n octets; the whole transfer is held to deadline_ms (a peer that sends one octet a second does not hold the thread) */
-static int notify_tcp_io(int fd, uint8_t *buf, size_t n, bool wr, int64_t deadline_ms) {
-  size_t done = 0;
-  while (done < n) {
-    int w = notify_tcp_wait(fd, wr ? POLLOUT : POLLIN, deadline_ms);
-    if (w != NOTIFY_TCP_OK) return w;
-    ssize_t k = wr ? send(fd, buf + done, n - done, MSG_NOSIGNAL | MSG_DONTWAIT) : recv(fd, buf + done, n - done, MSG_DONTWAIT);
-    if (k < 0) {
-      if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
-      return NOTIFY_TCP_IO;
-    }
-    if (k == 0) return wr ? NOTIFY_TCP_IO : NOTIFY_TCP_CLOSED;
-    done += (size_t)k;
-  }
-  return NOTIFY_TCP_OK;
-}
-
-/* Send one DNS message over the connected TCP socket fd (RFC 1035 §4.2.2: a two-octet length first) and read the one message that answers it.
- * The answer is the peer's: its length is checked against the header size and cap before anything is read into resp.  timeout_ms covers the
- * whole exchange. */
-int notify_tcp_roundtrip(int fd, const uint8_t *msg, size_t len, uint8_t *resp, size_t cap, size_t *resp_len, int timeout_ms) {
-  uint8_t frame[2 + NOTIFY_PKT_MAX];
-  if (len > NOTIFY_PKT_MAX) return NOTIFY_TCP_IO;
-  frame[0] = (uint8_t)(len >> 8);
-  frame[1] = (uint8_t)(len & 0xFF);
-  memcpy(frame + 2, msg, len);
-  int64_t deadline = dns_mono_ms() + (timeout_ms > 0 ? timeout_ms : 1);
-  int rc = notify_tcp_io(fd, frame, 2 + len, true, deadline);
-  if (rc != NOTIFY_TCP_OK) return rc;
-  uint8_t lp[2];
-  if ((rc = notify_tcp_io(fd, lp, 2, false, deadline)) != NOTIFY_TCP_OK) return rc;
-  size_t rl = ((size_t)lp[0] << 8) | lp[1];
-  if (rl < DNS_HEADER_SIZE || rl > cap) return NOTIFY_TCP_BAD_LENGTH;
-  if ((rc = notify_tcp_io(fd, resp, rl, false, deadline)) != NOTIFY_TCP_OK) return rc;
-  *resp_len = rl;
-  return NOTIFY_TCP_OK;
-}
-
 /* One TCP attempt for the NOTIFY of p (a private copy): a new ID and signature, a connection from the source address of p, the exchange, the
  * checks of the answer.  true = answered (rcode set); false = failed, why says how. */
 static bool notify_tcp_attempt(notify_pending_t *p, unsigned *rcode, char *why, size_t whysz) {
@@ -384,21 +344,17 @@ static bool notify_tcp_attempt(notify_pending_t *p, unsigned *rcode, char *why, 
     memcpy(o.src, p->src, sizeof(o.src));
   }
   int64_t deadline = dns_mono_ms() + p->tcp_timeout_ms;
-  int fd = broker_connect_opts(p->dest.ss_family, SOCK_STREAM, (struct sockaddr *)&p->dest, p->dest_len, &o);
-  if (fd < 0) {
-    snprintf(why, whysz, "cannot connect%s", p->has_src ? " (from the configured notify source address)" : "");
-    return false;
-  }
-  if (!limit_client_socket_rights(fd)) {          /* logged: a socket with wide rights is not used */
-    close(fd);
-    snprintf(why, whysz, "cannot limit the rights of the socket");
+  peer_why_t no;
+  peer_conn_t *const conn = peer_open(&p->via, &p->dest, &o, &no);
+  if (!conn) {
+    snprintf(why, whysz, "%s%s", peer_why_text(no), no == PEER_UNREACHABLE && p->has_src ? " (from the configured notify source address)" : "");
     return false;
   }
   uint8_t resp[NOTIFY_TCP_RESP_MAX];
   size_t rlen = 0;
   int64_t left = deadline - dns_mono_ms();
-  int rc = notify_tcp_roundtrip(fd, p->pkt, p->pkt_len, resp, sizeof(resp), &rlen, left > 0 ? (int)left : 1);
-  close(fd);
+  int rc = peer_exchange(conn, p->pkt, p->pkt_len, resp, sizeof(resp), &rlen, left > 0 ? (int)left : 1);
+  peer_close(conn);
   if (rc != NOTIFY_TCP_OK) {
     snprintf(why, whysz, "%s", rc == NOTIFY_TCP_TIMEOUT ? "timed out" : rc == NOTIFY_TCP_CLOSED ? "the connection was closed before the answer"
                               : rc == NOTIFY_TCP_BAD_LENGTH ? "the answer has an impossible length" : "connection error");
@@ -475,6 +431,7 @@ typedef struct tcp_wait_s {
   size_t size;                      /* of the allocation: it holds a TSIG secret, and is wiped */
   uint32_t hash;                    /* dns_name_hash_ci() of the zone */
   int tries, timeout_ms;            /* tries: 2 for tcp-only, 1 after UDP (BIND notify_done(), see above) */
+  peer_via_t via;
   bool has_src, is_signed;
   uint8_t src[16];
   uint16_t pkt_len, secret_len;
@@ -615,6 +572,7 @@ static bool notify_tcp_add(const notify_pending_t *p, int tries, time_t now) {
   w->hash = hash;
   w->tries = tries;
   w->timeout_ms = p->tcp_timeout_ms;
+  w->via = p->via;
   w->has_src = p->has_src;
   w->is_signed = p->is_signed;
   memcpy(w->src, p->src, sizeof(w->src));
@@ -697,6 +655,7 @@ static bool notify_tcp_start(tcp_target_t *t, const tcp_wait_t *w, int k) {
   notify_pending_t *const p = &job->p;
   p->dest = t->dest;
   p->dest_len = t->dest_len;
+  p->via = w->via;
   p->has_src = w->has_src;
   memcpy(p->src, w->src, sizeof(p->src));
   memcpy(p->pkt, w->b, w->pkt_len);
@@ -801,7 +760,7 @@ void notify_tcp_reload(bool (*again)(const char *view, const char *zone)) {
 }
 
 /* The NOTIFY of p goes out now.  The caller has taken the notify-rate token. */
-static void notify_xmit(notify_pending_t *p) { send_single_notify(p->pkt, p->pkt_len, (const struct sockaddr *)&p->dest, p->dest_len, p->has_src, p->src); }
+static void notify_xmit(notify_pending_t *p) { send_single_notify(p); }
 
 /* The UDP attempts did not get the NOTIFY answered (or the answer was no good): the message is made over TCP once (BIND notify_done()).  It leaves the table; the caller calls notify_tcp_due() */
 static void notify_to_tcp(notify_pending_t *p, time_t now, bool bad_answer) {
@@ -819,7 +778,7 @@ int g_notify_test_fail;                                  /* tests: the next this
 /* 1つの宛先へ NOTIFY を組み立てて送り、応答待ちに登録する。宛先ごとに ID を変え (RFC 1996 §3.6 の
  * 照合は ID、QNAME、送信元アドレスとポート)、鍵があれば署名する (RFC 8945 §5.1)。
  * 同じゾーンの同じ宛先への古い NOTIFY が待っていれば置き換える (新しい版の通知で足りる)。 */
-static bool notify_send_to(const char *domain, const char *view_name, const struct sockaddr_storage *dest,
+static bool notify_send_to(const char *domain, const char *view_name, const struct sockaddr_storage *dest, const peer_via_t *via,
                            bool has_src, const uint8_t *src, const tsig_key_t *key, const notify_retry_config_t *nr, uint32_t rate,
                            int tcp_tries) {
 #ifdef KARIDNS_UNIT_TEST
@@ -880,6 +839,7 @@ static bool notify_send_to(const char *domain, const char *view_name, const stru
   }
   slot->dest = *dest;
   slot->dest_len = dlen;
+  slot->via = *via;
   if (strlcpy(slot->view, view_name ? view_name : "", sizeof(slot->view)) >= sizeof(slot->view)) {
     OPENSSL_cleanse(slot->key_secret, sizeof(slot->key_secret));
     return false;
@@ -978,7 +938,7 @@ void notify_retransmit_due(time_t now) {
       notify_slot_release(p);
       continue;
     }
-    send_single_notify(p->pkt, p->pkt_len, (const struct sockaddr *)&p->dest, p->dest_len, p->has_src, p->src);
+    send_single_notify(p);
     p->sends++;
     if (p->exponential && p->interval < NOTIFY_RETRY_INTERVAL_MAX) {
       p->interval = p->interval * 2 > NOTIFY_RETRY_INTERVAL_MAX ? NOTIFY_RETRY_INTERVAL_MAX : p->interval * 2;
@@ -1024,31 +984,32 @@ void notify_handle_response(const uint8_t *msg, size_t len, const struct sockadd
  * an NS host of the zone), which carries the `source` of its list */
 typedef struct {
   struct sockaddr_storage addr;
+  peer_via_t via;
   const tsig_key_t *key;
   const notify_target_t *tpl;
 } notify_dest_t;
+/* An NS host of the zone: no statement stands behind it, so nothing can say `tls` */
+static const peer_via_t k_ns_host = { .way = PEER_PLAIN };
 
 /* set by notify_add_target() when the list was full and an address was left out; notify_send_zone() (the control thread only, like every caller
  * of notify_add_target()) clears it before it builds the list and logs it after */
 static bool g_notify_dropped;
 
 /* 宛先 d を一覧に重複なく加える */
-static void notify_add_dest(notify_dest_t *targets, int *count, int max, const struct sockaddr_storage *d,
+static void notify_add_dest(notify_dest_t *targets, int *count, int max, const struct sockaddr_storage *d, const peer_via_t *via,
                             const tsig_key_t *tkey, const notify_target_t *tpl) {
   for (int i = 0; i < *count; i++) {
     if (sockaddr_equal(&targets[i].addr, (const struct sockaddr *)d)) return;
   }
   if (*count < max) {
-    targets[*count].key = tkey;
-    targets[*count].tpl = tpl;
-    targets[(*count)++].addr = *d;
+    targets[(*count)++] = (notify_dest_t){ .addr = *d, .via = *via, .key = tkey, .tpl = tpl };      /* (the list lies on a stack: nothing of an earlier one stays) */
   } else {
     g_notify_dropped = true;
   }
 }
 
 /* 宛先の一覧に重複なく加える (アドレスはテキスト) */
-static void notify_add_target(notify_dest_t *targets, int *count, int max, int family, const char *ip, uint16_t port,
+static void notify_add_target(notify_dest_t *targets, int *count, int max, int family, const char *ip, uint16_t port, const peer_via_t *via,
                               const tsig_key_t *tkey, const notify_target_t *tpl) {
   struct sockaddr_storage d;
   memset(&d, 0, sizeof(d));
@@ -1061,7 +1022,7 @@ static void notify_add_target(notify_dest_t *targets, int *count, int max, int f
   } else {
     return;
   }
-  notify_add_dest(targets, count, max, &d, tkey, tpl);
+  notify_add_dest(targets, count, max, &d, via, tkey, tpl);
 }
 
 /* arena の中の name のアドレス (A/AAAA) を宛先に加える。見つかれば true */
@@ -1085,7 +1046,7 @@ static bool notify_add_glue(const zone_image_t *img, const char *name, notify_de
       memcpy(&((struct sockaddr_in6 *)&d)->sin6_addr, zone_image_rr_rdata(img, k), 16);
       ((struct sockaddr_in6 *)&d)->sin6_port = htons(port);
     }
-    notify_add_dest(targets, count, max, &d, tkey, NULL);
+    notify_add_dest(targets, count, max, &d, &k_ns_host, tkey, NULL);
     found = true;
   }
   return found;
@@ -1116,7 +1077,7 @@ static bool notify_add_sibling_apex(const zdir_elem_t *pel, const char *name, no
       if (g + 6 + al > ap->glue_len) break;
       char ip[INET6_ADDRSTRLEN];
       if (glue[g] == k && inet_ntop(glue[g + 1] == 1 ? AF_INET : AF_INET6, glue + g + 6, ip, sizeof(ip))) {
-        notify_add_target(targets, count, max, glue[g + 1] == 1 ? AF_INET : AF_INET6, ip, port, tkey, NULL);
+        notify_add_target(targets, count, max, glue[g + 1] == 1 ? AF_INET : AF_INET6, ip, port, &k_ns_host, tkey, NULL);
         found = true;
       }
       g += 6 + al;
@@ -1179,7 +1140,7 @@ static void notify_apex_targets(const zdir_elem_t *el, const zdir_apex_t *ap, vi
       size_t al = glue[g + 1] == 1 ? 4 : 16;
       if (g + 6 + al > ap->glue_len) break;
       if (glue[g] == k && inet_ntop(glue[g + 1] == 1 ? AF_INET : AF_INET6, glue + g + 6, ip, sizeof(ip))) {
-        notify_add_target(targets, count, max, glue[g + 1] == 1 ? AF_INET : AF_INET6, ip, ns_port, key, NULL);
+        notify_add_target(targets, count, max, glue[g + 1] == 1 ? AF_INET : AF_INET6, ip, ns_port, &k_ns_host, key, NULL);
         found = true;
       }
       g += 6 + al;
@@ -1196,7 +1157,7 @@ static void notify_apex_targets(const zdir_elem_t *el, const zdir_apex_t *ap, vi
       size_t al = na[g + 1] == 1 ? 4 : 16;
       if (g + 2 + al > ap->naddr_len) break;
       if (na[g] == k && inet_ntop(na[g + 1] == 1 ? AF_INET : AF_INET6, na + g + 2, ip, sizeof(ip))) {
-        notify_add_target(targets, count, max, na[g + 1] == 1 ? AF_INET : AF_INET6, ip, ns_port, key, NULL);
+        notify_add_target(targets, count, max, na[g + 1] == 1 ? AF_INET : AF_INET6, ip, ns_port, &k_ns_host, key, NULL);
         found = true;
       }
       g += 2 + al;
@@ -1423,7 +1384,7 @@ static void notify_send_zone(zone_db_entry_t *entry, const zdir_elem_t *el, cons
       tk = find_tsig_key_in_view(active, view_name, an[i].key);
       if (!tk) syslog(LOG_ERR, "[Notify] zone '%s': also-notify key '%s' is not defined; NOTIFY sent unsigned", domain, an[i].key);
     }
-    notify_add_target(targets, &ntargets, 64, AF_UNSPEC, an[i].ip, (uint16_t)config_target_port(active, an[i].port), tk, &an[i]);
+    notify_add_target(targets, &ntargets, 64, AF_UNSPEC, an[i].ip, (uint16_t)config_target_port(active, an[i].port, an[i].via.way), &an[i].via, tk, &an[i]);
   }
 
   // 2. Addresses of the apex NS hosts except the SOA MNAME host (RFC 1996 §3.2) -- unless notify-to-soa yes (BIND 9.20 ARM: "do not check the
@@ -1431,7 +1392,7 @@ static void notify_send_zone(zone_db_entry_t *entry, const zdir_elem_t *el, cons
   // 同じゾーン名が別の view にもあり得るので、呼び出し元のエントリの view で引く (R-26)
   view_snapshot_t *view = snap ? snapshot_find_view(snap, view_name) : NULL;
   /* the NS hosts are sent to at options { port } (BIND zone.c notify_find_address(): dns_adb_createfind(..., view->dstport, ...)) */
-  const uint16_t ns_port = (uint16_t)config_target_port(active, 0);
+  const uint16_t ns_port = (uint16_t)config_target_port(active, 0, k_ns_host.way);
   zone_version_t *arena = entry ? atomic_load_explicit(&entry->rcu.active, memory_order_acquire) : NULL;
   const zone_image_t *img = arena && mode != NOTIFY_MODE_EXPLICIT ? arena->image : NULL;
   uint32_t apex_id = img ? zone_image_find_name(img, domain) : ZONE_IMAGE_NONE;
@@ -1534,7 +1495,7 @@ static void notify_send_zone(zone_db_entry_t *entry, const zdir_elem_t *el, cons
                  has_src ? "notify-source set, " : "", tkey ? "TSIG key " : "unsigned", tkey && tkey->name ? tkey->name : "");
     }
     /* done only when the NOTIFY was made and queued (or sent): one that could not be built (a key that does not fit, no memory) is looked at again in the next look of the round */
-    if (notify_send_to(domain, view_name, &targets[i].addr, has_src, src, tkey, &nr, g_notify_rate, tcp_only ? 2 : g_again ? g_again->tries : 0)) {
+    if (notify_send_to(domain, view_name, &targets[i].addr, &targets[i].via, has_src, src, tkey, &nr, g_notify_rate, tcp_only ? 2 : g_again ? g_again->tries : 0)) {
       nsent++;
       if (wi >= 0 && sib_wait) nwait_mark_done(wi, &targets[i].addr);
     }

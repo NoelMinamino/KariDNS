@@ -3812,7 +3812,8 @@ STATIC_TEST void xfr_build_primaries(server_config_t *active, zone_db_snapshot_t
       if (!x->masters[i].ip) continue;
       xfr_primary_t *p = &ctx->prim[n++];
       strlcpy(p->ip, x->masters[i].ip, sizeof(p->ip));
-      p->port = config_target_port(active, x->masters[i].port);   /* a database zone leaves 0 for an element without a port: options { port } */
+      p->via = x->masters[i].via;
+      p->port = config_target_port(active, x->masters[i].port, p->via.way);   /* a database zone leaves 0 for an element without a port: options { port } */
       xfr_primary_setup(active, mcfg, zone_vname(entry), x->masters[i].key, x->tsig_key, &x->masters[i], p, ctx);
     }
     if (x->masters_count > XFR_PRIMARIES_MAX)
@@ -3821,7 +3822,8 @@ STATIC_TEST void xfr_build_primaries(server_config_t *active, zone_db_snapshot_t
     const catalog_master_t *cm = zone_xr(entry)->catalog_master;
     xfr_primary_t *p = &ctx->prim[n++];
     strlcpy(p->ip, cm->ip, sizeof(p->ip));
-    p->port = config_target_port(active, cm->port);
+    p->via = cm->via;
+    p->port = config_target_port(active, cm->port, p->via.way);
     /* the same ranking as for a listed primary (peer_key_name()): the key of the primaries element, the key of the server statement, the catalog zone's tsig-key */
     xfr_primary_setup(active, NULL, zone_vname(entry), cm->key, cm->zone_key, NULL, p, ctx);
   }

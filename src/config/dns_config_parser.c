@@ -2238,8 +2238,9 @@ void config_set_port_override(int port) {
   g_port_override = (port > 0 && port <= 65535) ? port : 0;
 }
 
-int config_target_port(const server_config_t *cfg, int port) {
+int config_target_port(const server_config_t *cfg, int port, peer_way_t way) {
   if (port > 0) return port;
+  if (way == PEER_TLS) return cfg && cfg->tls_port ? cfg->tls_port : KARIDNS_TLS_DEFAULT_PORT;
   return cfg && cfg->dst_port > 0 ? cfg->dst_port : 53;
 }
 
@@ -2577,6 +2578,8 @@ static int tls_take_bool(token_ctx_t *ctx, const char *what, const char *key, bo
 static int parse_tls_option(token_ctx_t *ctx, tls_profile_t *t, const char *what, const char *key) {
   if (strcmp(key, "cert-file") == 0) return tls_take_string(ctx, what, key, KARIDNS_DB_PATH_MAX, &t->cert_file);
   if (strcmp(key, "key-file") == 0) return tls_take_string(ctx, what, key, KARIDNS_DB_PATH_MAX, &t->key_file);
+  if (strcmp(key, "ca-file") == 0) t->words |= TLS_W_CA;
+  if (strcmp(key, "remote-hostname") == 0) t->words |= TLS_W_NAME;
   if (strcmp(key, "ca-file") == 0) return tls_take_string(ctx, what, key, KARIDNS_DB_PATH_MAX, &t->ca_file);
   if (strcmp(key, "ciphers") == 0) return tls_take_string(ctx, what, key, KARIDNS_TLS_CIPHERS_MAX, &t->ciphers);
   if (strcmp(key, "cipher-suites") == 0) return tls_take_string(ctx, what, key, KARIDNS_TLS_CIPHERS_MAX, &t->cipher_suites);
@@ -2596,6 +2599,14 @@ static int tls_profile_find(const server_config_t *cfg, const char *name) {
   for (int i = 0; i < cfg->tls_profile_count; i++)
     if (strcasecmp(cfg->tls_profiles[i].name, name) == 0) return i;
   return -1;
+}
+
+tls_verify_t tls_verify_of(const server_config_t *cfg, const char *name) {
+  if (strcasecmp(name, "ephemeral") == 0) return TLS_V_NONE;
+  const int i = cfg ? tls_profile_find(cfg, name) : -1;
+  if (i < 0) return TLS_V_UNSET;
+  const uint8_t w = cfg->tls_profiles[i].words;
+  return (w & TLS_W_CA) ? ((w & TLS_W_NAME) ? TLS_V_CA_NAME : TLS_V_CA_ADDR) : (w & TLS_W_NAME) ? TLS_V_SYSTEM_NAME : TLS_V_NONE;
 }
 
 /* tls <name> { ... };  The keyword has been read. */
@@ -3379,7 +3390,7 @@ static int parse_notify_targets(token_ctx_t *ctx, const char *what, notify_targe
         e->key = tok.value;
         tok.value = NULL;
         free_token(&tok);
-      } else if (strcmp(tok.value, "tls") == 0) {
+      } else if (strcmp(tok.value, "tls") == 0) {      /* (a list name and an address alike: e->via) */
         conf_error(ctx, what, "'tls' is not supported (NOTIFY is sent over UDP, RFC 1996; remove 'tls')");
         free_token(&tok);
         return -1;
@@ -3402,6 +3413,7 @@ static int parse_notify_targets(token_ctx_t *ctx, const char *what, notify_targe
      * element call config_target_port(). */
     if (e->ip && e->port == 0) e->port = defport;
     else if (e->list) e->port = defport;
+    if (ctx->restricted && e->via.way == PEER_UNSET) e->via.way = PEER_PLAIN;      /* (no lists: nothing can give it a `tls` any more) */
     /* a list name keeps the sources of the list it names (expand_targets()); only the addresses written here get this statement's */
     if (e->ip) {
       for (int v = 0; v < 2; v++) {
@@ -7938,14 +7950,15 @@ static void notify_cfg_error(token_ctx_t *ctx, const char *where, const char *wh
 
 /* Expand the list names of src[0..n) into addresses appended to *out (BIND 9.20 ARM "remote-servers": a list may include other lists).
  * A `key` written on a list name is the key of those of its addresses that have none of their own; the `port` of a list that is named inside
- * another is the default of its addresses that have none (inherit_port: the port of the enclosing statement).  Every key must be defined in a
+ * another is the default of its addresses that have none (inherit_port: the port of the enclosing statement), and so is its `tls` (inherit_via).  Every key must be defined in a
  * key { } block (RFC 8945 needs the secret to sign).  -1 with a message on an unknown name, an undefined key, a list that includes
  * itself (nesting deeper than KARIDNS_REMOTE_LIST_DEPTH) or more than KARIDNS_ALSO_NOTIFY_MAX addresses. */
 static int expand_targets(token_ctx_t *ctx, const server_config_t *cfg, const char *what, const notify_target_t *src, int n,
-                          const char *inherit_key, int inherit_port, int depth, notify_target_t **out, int *outn) {
+                          const char *inherit_key, int inherit_port, const peer_via_t *inherit_via, int depth, notify_target_t **out, int *outn) {
   for (int i = 0; i < n; i++) {
     const notify_target_t *s = &src[i];
     const char *key = s->key ? s->key : inherit_key;
+    const peer_via_t *const via = s->via.way != PEER_UNSET ? &s->via : inherit_via;
     if (s->key && !key_is_defined(ctx, cfg, s->key)) {
       notify_cfg_error(ctx, s->where, what, "key '%.64s' is not defined in any key {} block", s->key);
       return -1;
@@ -7967,7 +7980,7 @@ static int expand_targets(token_ctx_t *ctx, const server_config_t *cfg, const ch
                          KARIDNS_REMOTE_LIST_DEPTH, s->list);
         return -1;
       }
-      if (expand_targets(ctx, cfg, what, l->items, l->count, key, s->port ? s->port : inherit_port, depth + 1, out, outn) != 0) return -1;
+      if (expand_targets(ctx, cfg, what, l->items, l->count, key, s->port ? s->port : inherit_port, via, depth + 1, out, outn) != 0) return -1;
       continue;
     }
     if (*outn >= KARIDNS_ALSO_NOTIFY_MAX) {
@@ -7984,7 +7997,9 @@ static int expand_targets(token_ctx_t *ctx, const server_config_t *cfg, const ch
     memset(t, 0, sizeof(*t));
     (*outn)++;
     t->ip = strdup(s->ip);
-    t->port = s->port ? s->port : (inherit_port ? inherit_port : config_target_port(cfg, 0));   /* the list's port, else the enclosing list's (BIND getipandkeylist()), else options { port } */
+    if (via) t->via = *via;
+    else t->via.way = PEER_PLAIN;                           /* nothing on its way here has said `tls` */
+    t->port = s->port ? s->port : (inherit_port ? inherit_port : config_target_port(cfg, 0, t->via.way));   /* the list's port, else the enclosing list's (BIND getipandkeylist()), else options { port } */
     if (key) t->key = strdup(key);
     memcpy(t->src_set, s->src_set, sizeof(t->src_set));
     memcpy(t->src, s->src, sizeof(t->src));
@@ -8002,7 +8017,7 @@ static int resolve_notify_field(token_ctx_t *ctx, const server_config_t *cfg, co
   if (*count == 0) return 0;
   notify_target_t *out = NULL;
   int outn = 0;
-  if (expand_targets(ctx, cfg, what, *list, *count, NULL, 0, 0, &out, &outn) != 0) {
+  if (expand_targets(ctx, cfg, what, *list, *count, NULL, 0, NULL, 0, &out, &outn) != 0) {
     notify_targets_free(out, outn);
     return -1;
   }
@@ -8021,7 +8036,7 @@ static int resolve_all_notify_targets(token_ctx_t *ctx, server_config_t *config)
     snprintf(what, sizeof(what), "remote-servers '%.64s'", l->name);
     notify_target_t *tmp = NULL;
     int tn = 0;
-    int rc = expand_targets(ctx, config, what, l->items, l->count, NULL, 0, 0, &tmp, &tn);
+    int rc = expand_targets(ctx, config, what, l->items, l->count, NULL, 0, NULL, 0, &tmp, &tn);
     notify_targets_free(tmp, tn);
     if (rc != 0) return -1;
   }
@@ -8040,7 +8055,7 @@ static int resolve_all_notify_targets(token_ctx_t *ctx, server_config_t *config)
        * is 0).  The statement may be written before options, so the port is filled in here; the Backend (dispatch_forward_zone())
        * only connects to what the configuration holds. */
       for (int fi = 0; fi < zx->forwarders_count; fi++)
-        if (zx->forwarders[fi].port == 0) zx->forwarders[fi].port = config_target_port(config, 0);
+        if (zx->forwarders[fi].port == 0) zx->forwarders[fi].port = config_target_port(config, 0, PEER_UNSET);      /* (clear text always: a forwarder has no `tls`) */
       if (zx->masters_count > 0) {
         /* primaries / masters of the zone: the same lists, the same checks; masters_parsed is built from the expanded addresses */
         snprintf(what, sizeof(what), "zone '%.255s' primaries", z->domain);
@@ -11363,6 +11378,7 @@ static bool zx_notify_targets(notify_target_t **dst, int *dn, const notify_targe
     memcpy(a[i].src_set, src[i].src_set, sizeof(a[i].src_set));
     memcpy(a[i].src, src[i].src, sizeof(a[i].src));
     a[i].src_loc = zx_strdup(src[i].src_loc);
+    a[i].via = src[i].via;
     if ((src[i].ip && !a[i].ip) || (src[i].key && !a[i].key) || (src[i].list && !a[i].list) || (src[i].where && !a[i].where) ||
         (src[i].src_loc && !a[i].src_loc))
       return false;

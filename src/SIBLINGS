@@ -36,6 +36,7 @@ src/server/xfr/dns_notify.h
 src/server/xfr/dns_update_apply.c
 src/server/xfr/dns_update_apply.h
 src/server/xfr/dns_axfr_ixfr.c
+src/server/xfr/dns_peer.c
 src/server/xfr/dns_axfr_ixfr.h
 src/server/xfr/dns_catalog_zone.c
 src/server/core/dns_server_core.c
@@ -56,6 +57,7 @@ src/lib/dns_wire.c
 src/lib/dns_wire.h
 src/server/query/dns_query_engine.c
 src/server/xfr/dns_axfr_ixfr.c
+src/server/xfr/dns_peer.c
 src/server/core/dns_server_core.c
 tests/test_wire_helpers.c
 tests/test_asan_overflow.c
@@ -70,6 +72,7 @@ src/lib/dns_utils.c
 src/lib/dns_utils.h
 src/config/dns_tsig_acl.c
 src/server/xfr/dns_axfr_ixfr.c
+src/server/xfr/dns_peer.c
 src/server/xfr/dns_notify.c
 tools/dag/dag.c
 tools/dag/dag_trace_common.c
@@ -86,6 +89,7 @@ src/zone/dns_zone_image.c
 src/zone/dns_zone_lint.c
 src/server/query/dns_cookie_client.c
 src/server/xfr/dns_axfr_ixfr.c
+src/server/xfr/dns_peer.c
 tools/dag/dag.c
 tests/test_wire_helpers.c
 tests/test_zone_image.c
@@ -99,6 +103,7 @@ src/zone/dns_zone_image.c
 src/zone/dns_zone_lint.c
 src/zone/dns_zone_canon.c
 src/server/xfr/dns_axfr_ixfr.c
+src/server/xfr/dns_peer.c
 src/server/xfr/dns_update_apply.c
 src/db/dns_pdns_reader.c
 tests/test_zone_image.c

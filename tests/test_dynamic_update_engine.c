@@ -23,6 +23,7 @@
 #include "dns_snapshot_rcu.h"
 #include "dns_dynamic_update.h"
 #include "dns_notify.h"
+#include "dns_peer.h"
 #include "dns_update_apply.h"
 #include "dns_query_engine.h"
 #include "dns_axfr_ixfr.h"
@@ -40,6 +41,7 @@ _Atomic(worker_ctx_t *) g_worker_ctxs = ATOMIC_VAR_INIT(NULL);
 int g_cwd_fd = -1;
 char g_startup_cwd[PATH_MAX] = "";
 
+static _Atomic int g_log_no_way;
 static _Atomic int g_log_not_sent;         /* lines that say how many NOTIFYs a target did not get */
 void syslog(int priority, const char *format, ...) {
     (void)priority;
@@ -48,6 +50,7 @@ void syslog(int priority, const char *format, ...) {
     va_start(la, format);
     vsnprintf(line, sizeof(line), format, la);
     va_end(la);
+    if (strstr(line, "cannot use TLS for it") || strstr(line, "a defect of this server")) atomic_fetch_add(&g_log_no_way, 1);
     if (strstr(line, "were not sent (")) atomic_fetch_add(&g_log_not_sent, 1);
     if (getenv("NT_DEBUG")) { /* NT_DEBUG=1 ./test_dynamic_update_engine shows what the server would have logged */
         va_list ap;
@@ -480,10 +483,13 @@ static void test_send_notify_to_all_comprehensive(void) {
     memset(notifys, 0, sizeof(notifys));
     notifys[0].ip = "192.0.2.10";
     notifys[0].port = 53;
+    notifys[0].via.way = PEER_PLAIN;
     notifys[1].ip = "2001:db8::10";
     notifys[1].port = 5353;
+    notifys[1].via.way = PEER_PLAIN;
     notifys[2].ip = "invalid.ip"; // Invalid IP to test parse failure
     notifys[2].port = 53;
+    notifys[2].via.way = PEER_PLAIN;
     tzx(&zcfg1)->also_notify = notifys;
     zcfg1.next = &zcfg2;
 
@@ -634,6 +640,7 @@ static void test_notify_zone_out_of_memory(void) {
     memset(also, 0, sizeof(also));
     also[0].ip = "192.0.2.10";
     also[0].port = 53;
+    also[0].via.way = PEER_PLAIN;
     cfg.also_notify = also;
     cfg.also_notify_count = 1;
     atomic_store_explicit(&g_config_db.active, &cfg, memory_order_release);
@@ -2549,6 +2556,7 @@ static zone_db_entry_t *nt_setup(const char *const *targets, int n, bool tcp_onl
     for (int i = 0; i < n; i++) {
         nt_an[i].ip = (char *)(uintptr_t)targets[i];
         nt_an[i].port = 53;
+        nt_an[i].via.way = PEER_PLAIN;
     }
     /* the first target has the `source` of its list (a NOTIFY source the server had at start-up) */
     nt_an[0].src_set[0] = 1;
@@ -2881,7 +2889,7 @@ static void test_notify_tcp_busy(void) {
     static notify_target_t big[64];
     memset(big, 0, sizeof(big));
     zone_db_entry_t *z = nt_setup(many, 2, true, false, 0);
-    for (int i = 0; i < 64; i++) { big[i].ip = names[i]; big[i].port = 53; }
+    for (int i = 0; i < 64; i++) { big[i].ip = names[i]; big[i].port = 53; big[i].via.way = PEER_PLAIN; }
     tzx(&nt_zone)->also_notify = big;
     tzx(&nt_zone)->also_notify_count = 64;
     send_notify_to_all(z);
@@ -2905,6 +2913,37 @@ static void test_notify_tcp_busy(void) {
     nt_teardown();
     nt_ipc_close();
     printf("  -> NOTIFY over TCP busy passed.\n");
+}
+
+/* 0.8 A3: a target whose copy lost how it is reached, and one with tls: nothing goes out, neither over UDP nor over TCP, and a line says so */
+static void test_notify_way(void) {
+    printf("[TEST] NOTIFY: a target that is not known to be reached in clear text...\n");
+    nt_ipc_open();
+    nt_drain_pending();
+    peers_reset();
+    static const char *const t[] = {"198.51.100.40", "192.0.2.40", "198.51.100.41"};      /* (192.0.2.0/24 is tcp-only) */
+    nt_dgram_t dg[4];
+    size_t dl[4];
+    for (int way = 0; way < 2; way++) {
+        zone_db_entry_t *z = nt_setup(t, 3, true, false, 0);
+        for (int i = 0; i < 2; i++) nt_an[i].via = way ? (peer_via_t){ .way = PEER_TLS, .tls = "x" } : (peer_via_t){ .way = PEER_UNSET };
+        g_log_no_way = 0;
+        send_notify_to_all(z);
+        wait_idle();
+        assert(nt_drain_ipc(dg, dl, 4) == 1);              /* (the third one gets its NOTIFY) */
+        assert(atomic_load(&g_peer_n) == 0 && g_log_no_way == 3);      /* once over UDP, both tries over TCP */
+        nt_teardown();
+        nt_drain_pending();
+        assert(nt_drain_ipc(dg, dl, 4) == 0);
+    }
+    peer_why_t why;
+    struct sockaddr_storage to = { .ss_family = AF_INET };
+    const tcp_sockopts_t o = {0};
+    assert(!peer_open(&(peer_via_t){ .way = 9 }, &to, &o, &why) && why == PEER_NO_WAY && atomic_load(&g_peer_n) == 0);
+    for (int i = PEER_OPENED; i <= PEER_NO_TLS; i++) assert(strlen(peer_why_text((peer_why_t)i)) > 5);
+    assert(strcmp(peer_why_text((peer_why_t)99), "?") == 0);
+    nt_ipc_close();
+    printf("  -> NOTIFY and the way to its target passed.\n");
 }
 
 /* What waits for TCP waits in the list of its target.  A target has 4 exchanges until it has answered, then 12, or 48 when no other waits; one that is late holds nobody else back and is asked with 3 more, one that is quiet
@@ -3216,7 +3255,7 @@ static void test_notify_destination_cap(void) {
         peers_reset();
         zone_db_entry_t *z = nt_setup(many, 2, false, false, 0);
         memset(big, 0, sizeof(big));
-        for (int i = 0; i < total; i++) { big[i].ip = names[i]; big[i].port = 53; }
+        for (int i = 0; i < total; i++) { big[i].ip = names[i]; big[i].port = 53; big[i].via.way = PEER_PLAIN; }
         tzx(&nt_zone)->also_notify = big;
         tzx(&nt_zone)->also_notify_count = total;
         send_notify_to_all(z);
@@ -3265,7 +3304,7 @@ static void test_notify_pending_count_full_table(void) {
         for (int i = 0; i < 64; i++) snprintf(names[i], sizeof(names[i]), "10.%d.%d.1", 10 + round, 1 + i);
         z = nt_setup(many, 2, false, false, 3);
         memset(big, 0, sizeof(big));
-        for (int i = 0; i < 64; i++) { big[i].ip = names[i]; big[i].port = 53; }
+        for (int i = 0; i < 64; i++) { big[i].ip = names[i]; big[i].port = 53; big[i].via.way = PEER_PLAIN; }
         tzx(&nt_zone)->also_notify = big;
         tzx(&nt_zone)->also_notify_count = 64;
         nt_poison_stack();
@@ -3522,6 +3561,7 @@ int main(void) {
     test_notify_tcp_timeout_config();
     test_notify_tcp_busy();
     test_notify_tcp_share();
+    test_notify_way();
     printf("=== All Dynamic Update Engine Unit Tests PASSED ===\n");
     return 0;
 }

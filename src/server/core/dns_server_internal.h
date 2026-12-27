@@ -543,6 +543,7 @@ static inline zone_kind_t zone_kind_from_type(const char *type) {
 typedef struct {
   char ip[64];
   int port;
+  peer_via_t via;
   char key[KARIDNS_KEY_NAME_MAX + 1];       /* a key name longer than that is refused when the key is defined (parse_key_block()), so none is cut */
   char zone_key[KARIDNS_KEY_NAME_MAX + 1];
 } catalog_master_t;

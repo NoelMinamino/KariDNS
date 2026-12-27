@@ -9,6 +9,8 @@
 #   3. tests/check_siblings.pl --check-paths passes on this tree (every path of src/SIBLINGS exists), fails on a stale path, and
 #      --diff stays advisory (exit 0);
 #   4. tests/check_makefile_lists.pl passes on this tree (the lists of the Makefile agree) and fails when one is broken on a scratch copy.
+#   6. tests/check_peer_open.pl passes on this tree (clear text goes to a primary or a NOTIFY target only where the configuration says so), and a second way to connect, a copy that says "clear text" itself and "not
+#      verified" from another place are caught.
 #   5. tests/check_backend_io.pl passes on this tree (every call that makes a descriptor or names a destination in karidns is in its list with a reason) and fails on a new
 #      socketpair(), socket(), open() or mmap(), on a second call in a function that has one, on a pointer to sendto(), on a function of the manager in a file
 #      that only the Backend runs and on an entry that is stale.
@@ -240,7 +242,23 @@ expect_io_fail "a call in an inline function of a header" src/server/core/dns_tl
 expect_io_fail "a socket() in a header that the Backend's sources include" src/server/core/dns_msg_serve.h 's/(  if \(msg_len < DNS_HEADER_SIZE\) \{)/  (void)socket(AF_INET, SOCK_DGRAM, 0);\n$1/' 'msg_serve() uses socket 1 time(s), the list has 0.*explicit approval'
 expect_io_fail "an entry that matches nothing any more" src/server/core/dns_plugin_sup.c 's/socketpair\(AF_UNIX/other_pair(AF_UNIX/' 'matches no call any more'
 
-# 6. the number of what karidns and karidns-tls exchange
+# 6. clear text to a primary or a NOTIFY target only where the configuration says so
+PEER="perl $ROOT/tests/check_peer_open.pl"
+OUT=$($PEER 2>&1) && ok "this tree: $OUT" || bad "clear text could go where tls is written: $OUT"
+expect_peer_fail() {  # expect_peer_fail "what" FILE PERL-SUBSTITUTION PATTERN
+    perl -0pe "$3" "$2" > "$T/lists/$2"
+    if cmp -s "$2" "$T/lists/$2"; then bad "$1: the mutation changed nothing"; return; fi
+    OUT=$($PEER --root "$T/lists" 2>&1); RC=$?
+    cp "$2" "$T/lists/$2"
+    if [ $RC -eq 1 ] && printf '%s\n' "$OUT" | grep -q -- "$4"; then ok "$1 is caught"; else bad "$1 not caught (rc=$RC): $OUT"; fi
+}
+expect_peer_fail "a second way to connect" src/server/xfr/dns_axfr_ixfr.c 's/(static int xfr_port\(const xfr_primary_t \*p\) \{)/static int other(void) {\n  return broker_connect(0, 0, 0, 0);\n}\n$1/' 'dns_axfr_ixfr.c: other() has broker_connect'
+expect_peer_fail "a NOTIFY that goes past the look at its value" src/server/xfr/dns_notify.c 's/(static void notify_xmit\(notify_pending_t \*p\) \{)/$1 (void)send(g_notify_ipc[1], p->pkt, p->pkt_len, 0);/' 'notify_xmit() has g_notify_ipc'
+expect_peer_fail "a copy that says clear text itself" src/server/core/dns_snapshot_rcu.c 's/(mx->catalog_master->via) = [^;]*;/$1.way = PEER_PLAIN;/' 'dns_snapshot_rcu.c: .* has PEER_PLAIN'
+expect_peer_fail "the parser says it too early" src/config/dns_config_parser.c 's/(    memset\(e, 0, sizeof\(\*e\)\);\n    \(\*count\)\+\+;)/$1\n    e->via.way = PEER_PLAIN;/' 'parse_notify_targets() has PEER_PLAIN 2 time(s), the list says 1'
+expect_peer_fail "\"not verified\" from another place" src/server/xfr/dns_peer.c 's/(void peer_close\(peer_conn_t \*c\) \{)/$1\n  (void)TLS_V_NONE;/' 'peer_close() has TLS_V_NONE'
+
+# 7. the number of what karidns and karidns-tls exchange
 LAY="perl tests/check_tls_layout.pl"
 cp tests/check_tls_layout.pl "$T/lists/tests/check_tls_layout.pl"
 OUT=$($LAY 2>&1) && ok "this tree: $OUT" || bad "what karidns and karidns-tls exchange: $OUT"

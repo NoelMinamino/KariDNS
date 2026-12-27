@@ -1459,7 +1459,7 @@ static void test_secondary_entries(void) {
     }
     CHECK(mem2 && mem2->is_catalog_member && mem2->is_secondary && zone_xr(mem2)->catalog_master != NULL);
     CHECK(tick_list("default", mem2, &in_tick) == 2 && in_tick);                  /* the consumer and its member */
-    CHECK(mem2 && strcmp(zone_xr(mem2)->catalog_master->ip, "192.0.2.1") == 0 && zone_xr(mem2)->catalog_master->port == 5300 &&
+    CHECK(mem2 && strcmp(zone_xr(mem2)->catalog_master->ip, "192.0.2.1") == 0 && zone_xr(mem2)->catalog_master->port == 5300 && zone_xr(mem2)->catalog_master->via.way == PEER_PLAIN &&
           strcmp(zone_xr(mem2)->catalog_master->zone_key, "k1") == 0 && zone_xr(mem2)->catalog_master->key[0] == '\0');   /* the masters and the tsig-key of the consumer (a database zone's primaries have no key of their own) */
     CHECK(mem1 == hid && in_snapshot("default", hid) && dbreg_find_info("default", "m1.test.", info, 1) == 1 && !info[0].shadowed);     /* D17-1: the DB zone wins */
 

@@ -64,6 +64,16 @@ typedef struct {
   int port;
 } ip_port_t;
 
+#define KARIDNS_TLS_NAME_MAX 63
+/* How a primary or a NOTIFY target is reached (0.8 A3).  It goes with the address through every copy.  0 is "not known": a copy that leaves it out is refused (peer_open()), and never becomes clear text.
+ * PEER_PLAIN is written where the configuration has been read to its end and has no `tls` for the address, and for the NS hosts of a zone, which no statement names (tests/check_peer_open.pl).  Whether the peer is
+ * verified is not in it: tls_verify_of() says that from the configuration in force. */
+typedef enum { PEER_UNSET = 0, PEER_PLAIN, PEER_TLS } peer_way_t;
+typedef struct {
+  uint8_t way;                 /* peer_way_t */
+  char tls[KARIDNS_TLS_NAME_MAX + 1];   /* PEER_TLS: the name of the tls statement, or "ephemeral" */
+} peer_via_t;
+
 /* One element of an also-notify { } list (BIND 9.20 ARM, "also-notify"): an address with its port and an optional TSIG key, or --
  * while the configuration is being read -- the name of a remote-servers / primaries / masters list.  After the parse has finished
  * every element is an address (list == NULL, port set, where == NULL): the names are expanded into the addresses of the list. */
@@ -80,6 +90,7 @@ typedef struct {
   uint8_t src_set[2];
   uint8_t src[2][16];
   char *src_loc;
+  peer_via_t via;  /* PEER_UNSET until the parse has expanded the lists (a database zone has none: until its statement ends) */
 } notify_target_t;
 
 /* Top-level remote-servers <name> [port <n>] { ... }; (also written primaries / masters).  Items may name other lists. */
@@ -924,7 +935,6 @@ typedef struct {
   char *state_dir, *admin_socket, *ctrl_path, *tx_path;      /* NULL: the default */
 } remote_control_config_t;
 
-#define KARIDNS_TLS_NAME_MAX 63
 /* One listen-on / listen-on-v6 statement as written (kept until the configuration is freed): the list is matched against the interface
  * addresses of the start-up snapshot when the parse ends. */
 typedef struct {
@@ -940,12 +950,14 @@ typedef struct {
 #define KARIDNS_TLS_PROFILES_MAX 16
 #define KARIDNS_TLS_CIPHERS_MAX 1023          /* the longest `ciphers` / `cipher-suites` text */
 enum { TLS_PROTO_1_2 = 1, TLS_PROTO_1_3 = 2 };
+enum { TLS_W_CA = 1, TLS_W_NAME = 2 };
 typedef struct {
   char name[KARIDNS_TLS_NAME_MAX + 1];
   char *cert_file, *key_file, *ca_file, *dhparam_file, *remote_hostname;
   char *ciphers;               /* TLS 1.2 (OpenSSL cipher list); NULL = OpenSSL's default */
   char *cipher_suites;         /* TLS 1.3; NULL = OpenSSL's default */
   uint8_t protocols;           /* TLS_PROTO_*; 0 = not written: both */
+  uint8_t words;               /* TLS_W_*: ca-file and remote-hostname were written.  tls_verify_of() goes by the words, not by a pointer that can be NULL for another reason */
   bool prefer_server_ciphers_set, prefer_server_ciphers;
   bool session_tickets_set, session_tickets;   /* not written = yes */
   char loc[240];               /* "file:line" of the statement */
@@ -1287,7 +1299,10 @@ void config_set_port_override(int port);
  * NS hosts at view->dstport, which bin/named/server.c sets from the same option), 53 when options writes none.  The elements of a configuration file
  * all have a port after the parse; the settings text of a database zone leaves 0 for an element without one, because it is read without the
  * configuration, and the users call this. */
-int config_target_port(const server_config_t *cfg, int port);
+int config_target_port(const server_config_t *cfg, int port, peer_way_t way);
+/* What is checked about the peer behind a `tls <name>` (BIND 9.20: neither ca-file nor remote-hostname, or `tls ephemeral`: nothing).  TLS_V_UNSET: there is no such statement; the peer is not to be used */
+typedef enum { TLS_V_UNSET = 0, TLS_V_NONE, TLS_V_CA_NAME, TLS_V_CA_ADDR, TLS_V_SYSTEM_NAME } tls_verify_t;
+tls_verify_t tls_verify_of(const server_config_t *cfg, const char *name);
 void config_pin_directory(const char *dir);
 void config_unpin_directory(void);
 int parse_named_conf(const char *config_str, server_config_t *config);
