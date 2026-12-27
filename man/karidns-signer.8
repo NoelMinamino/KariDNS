@@ -1126,10 +1126,11 @@ between any two runs, or where no server ever confirms a reload, that run never
 comes, and the KSKs go on signing everything (larger answers, a valid zone). A
 ZSK that is stopped and activated again, or a CSK that gets a ZSK of its own
 algorithm, has the same effect. The signer does not know when the secondaries
-have the zone, nor does it see a version that a PostgreSQL server refused if a
-later reload has replaced its report in \fBkaridns_server_status\fR. Do not
-lower the TTL of the DNSKEY RRset together with adding a ZSK, but at least the
-old TTL before it.
+have the zone, and on PostgreSQL it looks at \fBkaridns_server_status\fR every 5
+seconds: a refusal that it sees there counts until the zone is signed again, but
+one that the report of the next reload replaces within these seconds is not
+seen. Do not lower the TTL of the DNSKEY RRset together with adding a ZSK, but
+at least the old TTL before it.
 .SH LIMITS
 .IP \(bu 2
 \fBSigning a big zone again is not always cheaper than the first time\fR; the

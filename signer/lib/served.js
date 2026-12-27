@@ -7,13 +7,16 @@
 const failed = (row, zone) => !row.ok && row.failedZones.toLowerCase().split('\n').some((l) => l.startsWith(`${zone}:`) || l.startsWith(`${zone}.:`) || /^(\.\.\. and |\(more )/.test(l));
 
 export class Served {
-  constructor() { this.zones = new Map(); }               // domain id -> { zone, keys, ttl, since: epoch or null, request: PostgreSQL's generation or null, behind: the servers that lack it }
+  constructor() { this.zones = new Map(); }               // domain id -> { zone, keys, ttl, since: epoch or null, request: PostgreSQL's generation or null, behind: the servers that lack it, failed: one of them has refused it }
 
   // the zone was signed with these DNSKEYs (keys: a text that is the same for the same RRset); ttl: the one the RRset had before (an older RRset is in caches for that long) or has now
   signed(id, zone, keys, ttl) {
     const v = this.zones.get(id);
-    if (v?.keys === keys) v.ttl = Math.max(v.ttl, ttl);
-    else this.zones.set(id, { zone, keys, ttl, since: null, request: null, behind: [] });
+    if (v?.keys !== keys) this.zones.set(id, { zone, keys, ttl, since: null, request: null, behind: [], failed: false });
+    else {
+      v.ttl = Math.max(v.ttl, ttl);
+      if (v.failed) Object.assign(v, { request: null, failed: false });          // (this signature has a reload request of its own)
+    }
   }
 
   confirmed(id, now) {
@@ -37,7 +40,8 @@ export class Served {
 
   // PostgreSQL: look at what the servers report.  now(): read after the answer, so that it is never before the reload
   async ask(db, now) {
-    const open = [...this.zones.values()].filter((v) => v.since === null);
+    // (a server that has refused the zone: the report is replaced by the one of its next reload, of whatever zone, so it counts until the zone is signed again)
+    const open = [...this.zones.values()].filter((v) => v.since === null && !v.failed);
     if (open.length === 0) return;
     // (the newest request there is: the one of the signature or a later one)
     if (open.some((v) => v.request === null)) {
@@ -46,6 +50,7 @@ export class Served {
     }
     const rows = await db.serverStatus();
     for (const v of open) {
+      v.failed = rows.some((r) => r.generation >= v.request && failed(r, v.zone));
       v.behind = rows.filter((r) => r.generation < v.request || failed(r, v.zone)).map((r) => r.serverId);
       if (rows.length === 0) v.behind = ['any server'];
       else if (v.behind.length === 0) v.since = now();

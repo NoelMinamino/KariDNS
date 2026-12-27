@@ -35,11 +35,14 @@ test('PostgreSQL: every server has applied a request that is not older than the 
   await s.ask(db, () => 1);
   assert.deepEqual(calls, [], 'nobody waits');
   s.signed(1, 'a.test', 'A', 300);
+  last = 7;
   await s.ask(db, () => 100);
   assert.deepEqual([s.cached(1, 'A'), s.waitsFor(1, 'A')], [Infinity, ['any server']]);
   last = 20;                                                                // (later requests of other zones)
+  rows = [row('ns1', 7), row('ns2', 6, 'a.test.: an older failure')];
+  await s.ask(db, () => 100);
+  assert.deepEqual([s.cached(1, 'A'), s.waitsFor(1, 'A')], [Infinity, ['ns2']]);
   for (const [r, behind] of [
-    [[row('ns1', 7), row('ns2', 6)], ['ns2']],
     [[row('ns1', 9, 'b.test.: x\nA.test.: refused'), row('ns2', 7)], ['ns1']],
     [[row('ns1', 9, 'a.test: refused')], ['ns1']],
     [[row('ns1', 9, 'b.test.: x\n... and 3 more')], ['ns1']],               // (it may be one of them)
@@ -48,7 +51,20 @@ test('PostgreSQL: every server has applied a request that is not older than the 
     rows = r;
     await s.ask(db, () => 100);
     assert.deepEqual([s.cached(1, 'A'), s.waitsFor(1, 'A')], [Infinity, behind]);
+    // the next reload of another zone replaces the report: the failure counts all the same, until the zone is signed again and a newer request is applied
+    rows = [row('ns1', 30), row('ns2', 30)];
+    await s.ask(db, () => 100);
+    assert.deepEqual([s.cached(1, 'A'), s.waitsFor(1, 'A')], [Infinity, behind]);
+    last = 40;
+    s.signed(1, 'a.test', 'A', 300);
+    await s.ask(db, () => 100);
+    assert.deepEqual([s.cached(1, 'A'), s.waitsFor(1, 'A')], [Infinity, ['ns1', 'ns2']]);
+    s.forget(1);
+    last = 7;
+    s.signed(1, 'a.test', 'A', 300);
   }
+  calls.length = 0;
+  last = 7;
   rows = [row('ns1', 7), row('ns2', 9, 'aa.test.: x')];
   await s.ask(db, () => 200);
   assert.deepEqual([s.cached(1, 'A'), s.waitsFor(1, 'A')], [500, null]);

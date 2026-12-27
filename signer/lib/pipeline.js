@@ -54,10 +54,9 @@ export const KEY_RETRY_DELAYS = [1, 2, 4, 8, 16, 32, 60, 60, 60, 60, 60, 60, 60,
 
 // the apex DNSKEY lines of an export: `@ [ttl] [IN] DNSKEY ...` (the exporter writes one record per line, the apex as @)
 const APEX_DNSKEY = /^@\s+(?:[0-9]+\s+)?(?:IN\s+)?DNSKEY\s(?:\s*[0-9]+\s+[0-9]+\s+([0-9]+)\s)?/i;
-// the signatures of the apex SOA and DNSKEY RRsets: they tell which keys signed the zone the last time (type, algorithm, original TTL, inception, key tag)
-const APEX_SIG = /^@\s+(?:[0-9]+\s+)?(?:IN\s+)?RRSIG\s+(SOA|DNSKEY)\s+([0-9]+)\s+[0-9]+\s+([0-9]+)\s+[0-9]+\s+([0-9]+)\s+([0-9]+)\s/i;
+// the signatures of the apex SOA and DNSKEY RRsets: they tell which keys signed the zone the last time (type, algorithm, original TTL, key tag)
+const APEX_SIG = /^@\s+(?:[0-9]+\s+)?(?:IN\s+)?RRSIG\s+(SOA|DNSKEY)\s+([0-9]+)\s+[0-9]+\s+([0-9]+)\s+[0-9]+\s+[0-9]+\s+([0-9]+)\s/i;
 
-// YYYYMMDDHHMMSS of an RRSIG (RFC 4034 section 3.2) -> epoch seconds, 0 when it is none
 // The export without its DNSKEY records, followed by the DNSKEY line of every key the zone has (active or published): karidns-signzone sign (as dnssec-signzone 9.20) reads the
 // keys of the zone from the DNSKEY RRset of the input, and a key that was removed from cryptokeys must not stay in the zone.  Returns what the zone was
 // signed with: { dropped: the number of DNSKEY lines, algorithms: a Set of their algorithms, SOA, DNSKEY: Map "<algorithm>+<key tag>" -> number of signatures of that RRset,
@@ -78,7 +77,7 @@ export async function prepareInput(src, dst, dnskeyLines) {
         m = APEX_SIG.exec(line);
         if (m) {
           const by = was[m[1].toUpperCase()];
-          const id = `${Number(m[2])}+${Number(m[5])}`;
+          const id = `${Number(m[2])}+${Number(m[4])}`;
           by.set(id, (by.get(id) ?? 0) + 1);
           if (by === was.DNSKEY) was.ttl = Math.max(was.ttl, Number(m[3]));
         }
