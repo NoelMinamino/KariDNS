@@ -173,10 +173,13 @@ static int alpn_cb(SSL *ssl, const unsigned char **out, unsigned char *outlen, c
   return SSL_TLSEXT_ERR_OK;
 }
 
+static pthread_mutex_t g_prim_mu = PTHREAD_MUTEX_INITIALIZER;      /* what a server has seen last: several threads of one server write it (test_many()) */
 static int sni_cb(SSL *ssl, int *al, void *arg) {
   (void)al;
   const char *const n = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
+  pthread_mutex_lock(&g_prim_mu);
   snprintf(((prim_t *)arg)->sni, 256, "%s", n ? n : "-");
+  pthread_mutex_unlock(&g_prim_mu);
   return SSL_TLSEXT_ERR_OK;
 }
 
@@ -239,11 +242,15 @@ static void *prim_thread(void *arg) {
     if (SSL_accept(s) == 1) {
       atomic_fetch_add(&p->up, 1);
       X509 *const x = SSL_get0_peer_certificate(s);
+      pthread_mutex_lock(&g_prim_mu);
       if (x) X509_NAME_get_text_by_NID(X509_get_subject_name(x), NID_commonName, p->peer, sizeof(p->peer));
+      pthread_mutex_unlock(&g_prim_mu);
       size_t n = 0, got = 0;
       while (got < sizeof(b) && (got < 2 || got < 2 + (size_t)((uint8_t)b[0] << 8 | (uint8_t)b[1])) && SSL_read_ex(s, b + got, sizeof(b) - got, &n) == 1) got += n;
       if (got > 2) {
+        pthread_mutex_lock(&g_prim_mu);
         memcpy(p->req, b + 2, got - 2);
+        pthread_mutex_unlock(&g_prim_mu);
         atomic_store(&p->rlen, (unsigned)got - 2);
         atomic_fetch_add(&p->requests, 1);
         answers(p, s);
