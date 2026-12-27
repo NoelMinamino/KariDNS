@@ -253,6 +253,13 @@ $TTL 300
 @ SOA ns h 2 2 3 4 5
 @ NS ns.z.example.
 ns A 192.0.2.1'
+# the same SOA twice is one record (RFC 2181 section 5; named-checkzone takes the zone), whatever the letter case of its names
+raw_zone samesoa 0 "0 error(s), 0 warning(s)" '$ORIGIN z.example.
+$TTL 300
+@ SOA ns h 1 7200 3600 1209600 300
+@ SOA NS h 1 7200 3600 1209600 300
+@ NS ns.z.example.
+ns A 192.0.2.1'
 raw_zone nons    1 "No NS record found at zone apex" '$ORIGIN z.example.
 $TTL 300
 @ SOA ns h 1 2 3 4 5

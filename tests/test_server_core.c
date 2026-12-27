@@ -36,6 +36,7 @@
 
 #include "dns_server_internal.h"
 #include "dns_update_queue.h"
+#include "dns_tls_link.h"
 #include "dns_park.h"
 #include "dns_snapshot_rcu.h"
 #include "dns_wire.h"
@@ -54,6 +55,7 @@
 #include "dns_log_state.h"
 #include "dns_crash_record.h"
 #include "dns_fd_guard.h"
+#include "dns_control_ops.h"
 #include "linger_sock.h"
 #include <stdarg.h>
 #include <pwd.h>
@@ -2545,6 +2547,7 @@ static void *r29_feeder(void *arg) {
 }
 
 void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ssize_t payload_received);
+void notify_answer_pass(const udp_ipc_t *m);
 
 static void test_notify_answer_flood(void) {
     printf("[TEST] Server Core: R2-9 answers to NOTIFY: dropped in the worker unless one is pending; a flood does not hold the control thread...\n");
@@ -2620,11 +2623,30 @@ static void test_notify_answer_flood(void) {
     printf("  -> %d of 3 control connections got their challenge during the flood\n", got);
     assert(got == 3);
 
+    /* 0.8: an answer that the queue does not take is counted (nobody reads the queue now), and is no lost query */
+    {
+        alignas(udp_ipc_t) uint8_t pm[sizeof(udp_ipc_t) + 64];
+        size_t pl;
+        r29_answer(pm, &pl);
+        const uint64_t c0 = ipcd_total(IPCD_WNOTIFY_ANSWER);
+        int sent = 0;
+        while (ipcd_total(IPCD_WNOTIFY_ANSWER) == c0 && sent < 100000) {
+            notify_answer_pass((const udp_ipc_t *)pm);
+            sent++;
+        }
+        notify_answer_pass((const udp_ipc_t *)pm);
+        assert(ipcd_total(IPCD_WNOTIFY_ANSWER) == c0 + 2 && !ipcd_is_loss(IPCD_WNOTIFY_ANSWER) && !ipcd_is_loss(IPCD_RNOTIFY));
+        while (recv(g_notify_resp_ipc[0], pm, sizeof(pm), MSG_DONTWAIT) > 0) {}
+        notify_answer_pass((const udp_ipc_t *)pm);                          /* (room again) */
+        assert(ipcd_total(IPCD_WNOTIFY_ANSWER) == c0 + 2);
+    }
+
     atomic_store(&g_privilege_drop_complete, saved_drop);
     close(lfd);
     unlink(sock_path);
     g_control_sock = -1;
     close(g_notify_resp_ipc[0]);
+
     close(g_notify_resp_ipc[1]);
     g_notify_resp_ipc[0] = saved_nr[0];
     g_notify_resp_ipc[1] = saved_nr[1];
@@ -2716,6 +2738,15 @@ static void test_control_socket_thread_and_commands(void) {
     /* O-18: until startup has completed the control thread serves nothing */
     bool saved_drop = atomic_load(&g_privilege_drop_complete);
     atomic_store(&g_privilege_drop_complete, false);
+    /* 0.8 A3: a request for the certificates that was lost on its way to the manager: the thread says it again, with its number, until karidns-tls has answered */
+    static tls_shm_t tls_shm;
+    int tls_req[2];
+    tls_req_msg_t rq = { 0, 0, 0 };
+    assert(pipe2(tls_req, O_CLOEXEC | O_NONBLOCK) == 0);
+    g_tls_shm = &tls_shm;
+    g_tls_req_fd = tls_req[1];
+    const uint32_t tls_no = tls_reload_request();
+    assert(read(tls_req[0], &rq, sizeof(rq)) == sizeof(rq) && rq.a == tls_no);
     pthread_t th;
     res = pthread_create(&th, NULL, control_thread_func, NULL);
     assert(res == 0);
@@ -2732,6 +2763,8 @@ static void test_control_socket_thread_and_commands(void) {
     struct pollfd gate_pfd = { .fd = cfd1, .events = POLLIN };
     assert(poll(&gate_pfd, 1, 300) == 0);             /* no CHALLENGE during startup */
     atomic_store(&g_privilege_drop_complete, true);   /* startup done: the queued connection is served */
+    assert(poll(&(struct pollfd){ .fd = tls_req[0], .events = POLLIN }, 1, 20000) == 1 && read(tls_req[0], &rq, sizeof(rq)) == sizeof(rq) && rq.type == TLS_REQ_RELOAD && rq.a == tls_no);
+    atomic_store(&tls_shm.set_seq, tls_no);
     ssize_t n = recv(cfd1, rbuf, sizeof(rbuf) - 1, 0);
     assert(n > 0);
     rbuf[n] = '\0';
@@ -2880,10 +2913,13 @@ static void test_control_socket_thread_and_commands(void) {
     }
     mock_cfg.control.algorithm = NULL;
 
+    /* the NOTIFYs go out with the command, before those that wait for their turn: a mark of the zone (set here without a request for a walk, so no tick looks at it) is gone when it answers */
+    assert(atomic_load(&g_zone_notify_pending) == 0 && !atomic_load(&g_zone_notify_delayed));
+    atomic_store(&z_master.notify_now, true);
     len = run_ctrl_cmd(&sun, secret_key, "notify example.com.\n", out, sizeof(out));
     assert(len > 0);
     assert(strcmp(out, "OK\n") == 0);
-    assert(atomic_load_explicit(&z_master.notify_now, memory_order_relaxed) == true);
+    assert(!atomic_load(&z_master.notify_now) && atomic_load(&g_zone_notify_pending) == 0 && !atomic_load(&g_zone_notify_delayed));
 
     len = run_ctrl_cmd(&sun, secret_key, "retransfer slave.example.\n", out, sizeof(out));
     assert(len > 0);
@@ -2946,6 +2982,10 @@ static void test_control_socket_thread_and_commands(void) {
 
     test_stop_thread(th);
     atomic_store(&g_privilege_drop_complete, saved_drop);
+    g_tls_req_fd = -1;
+    g_tls_shm = NULL;
+    close(tls_req[0]);
+    close(tls_req[1]);
 
     close(lfd);
     unlink(sock_path);
@@ -5256,6 +5296,9 @@ static void test_router_reply_fd_and_budget(void) {
     err[0] = '\0';
     assert(!be_udp_budget(4, 2, 4, 95, err, sizeof(err)) && strstr(err, "RLIMIT_NOFILE") && strstr(err, "is 95"));
     assert(be_udp_budget(1, 1, 1, 1024, err, sizeof(err)));                   /* (a small server under a low limit still starts) */
+    /* 0.8 A3: a low limit is no reason to refuse DNS over TLS, which needs little without zone transfers: there are fewer channels for them then.  Five links of 3 descriptors, and 6 for a channel */
+    assert(TLS_BACKEND_FDS(32) == 32 + 5 * 35 && tls_channels_for(-1) == 32 && tls_channels_for(100000) == 32 && tls_channels_for(207) == 32 && tls_channels_for(206) == 31);
+    assert(tls_channels_for(21) == 1 && tls_channels_for(20) == 0 && tls_channels_for(3) == 0 && tls_channels_for(0) == 0);
 
     /* karictl ipcstats: the queries of each worker (one writer per slot) with udp-receive backend only; the drops of the worker's own sockets */
     static char fb[65536];                                                     /* (the control thread's buffer: dns_control.c "ipcstats") */
@@ -6160,6 +6203,13 @@ static ssize_t aio_probe_sendmsg(int fd, const struct msghdr *m, int flags) {
 
 // 16. async_io_pool & enqueue_async_io_task Test
 // ----------------------------------------------------------------------------
+/* A thread of the pool writes down how long its query took after the answer has gone (async_svc_note(): 1 ms at least).  Until it has, a value stored here can be changed by it */
+static void aio_wait_noted(void) {
+    for (int i = 0; i < 10000 && atomic_load(&g_async_svc_ms) == 0; i++) usleep(1000);
+    assert(atomic_load(&g_async_svc_ms) > 0);
+    atomic_store(&g_async_svc_ms, 0);
+}
+
 static void test_async_io_pool_and_tasks(void) {
     printf("[TEST] Server Core: async_io_pool & enqueue_async_io_task...\n");
 
@@ -6258,6 +6308,7 @@ static void test_async_io_pool_and_tasks(void) {
     atomic_store(&g_aio_probe_sends, 0);
     atomic_store(&g_aio_probe_in_rcu, 0);
     g_ipc_sendmsg_fn = aio_probe_sendmsg;
+    atomic_store(&g_async_svc_ms, 0);
     bool enq_ok = enqueue_async_io_task(&udp_task) == ASYNC_ADMIT_OK;
     assert(enq_ok == true);
 
@@ -6274,6 +6325,7 @@ static void test_async_io_pool_and_tasks(void) {
     g_ipc_sendmsg_fn = saved_send;
     assert(atomic_load(&g_aio_probe_sends) == 1);
     assert(atomic_load(&g_aio_probe_in_rcu) == 0);   /* 0 sends inside the read section */
+    aio_wait_noted();
     close(sp_udp[0]);
     close(sp_udp[1]);
 
@@ -6321,6 +6373,7 @@ static void test_async_io_pool_and_tasks(void) {
     assert(tcp_got > 2); // 2-byte prefix + DNS message
     assert(tcp_got == 2 + (((size_t)tcp_rx[0] << 8) | tcp_rx[1]));
     close(sp_tcp[1]);
+    aio_wait_noted();
 
     /* 0.7 #402: a task whose zone budget is already over (it waited in KariDNS) is not queued: ASYNC_ADMIT_LATE, nothing taken (b21495d: queued and
      * answered late) */
@@ -6339,7 +6392,6 @@ static void test_async_io_pool_and_tasks(void) {
 
     /* 0.8 A3: the time of a query counts for the estimate of how long the others wait; that of an update (DNS over TLS) does not: it can take seconds, and queries that would be in time were
      * dropped after it */
-    assert(atomic_load(&g_async_svc_ms) > 0);
     for (int upd = 0; upd < 2; upd++) {
         int sp[2];
         assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
@@ -8830,6 +8882,123 @@ static void test_perform_config_reload_valid_and_diff(void) {
     unlink(conf_path);
     unlink(zone_path);
     printf("  -> perform_config_reload with valid zone files passed.\n");
+}
+
+/* 0.8 B1: the operations as a peer of karidns-ctrl asks for them (ctrl_remote_exec()), without the processes: what is common to them, what no peer can have, and the cases that
+ * run_ctrl_backend_test.sh cannot make */
+static uint8_t g_rx_a[262144];
+static ctrl_wire_answer_t g_rx;
+static uint16_t rx(uint16_t op, const char *zone, const char *view, uint16_t tag, uint32_t v) {      /* (tag: OPTIONS, IF_SERIAL, LIMIT or 0; CURSOR takes the text in `view`) */
+    uint8_t q[2000];
+    size_t n = 0;
+    if (zone) assert(ctl_tlv_put(q, sizeof(q), &n, CTL_T_ZONE, zone, strlen(zone)) == CTL_OK);
+    if (view) assert(ctl_tlv_put(q, sizeof(q), &n, tag == CTL_T_CURSOR ? CTL_T_CURSOR : CTL_T_VIEW, view, strlen(view)) == CTL_OK);
+    if (tag && tag != CTL_T_CURSOR) assert(ctl_tlv_put_u32(q, sizeof(q), &n, tag, v) == CTL_OK);
+    const ctl_op_t *const o = ctl_op_find(op);
+    g_rx = (ctrl_wire_answer_t){ g_rx_a, o ? o->resp_max - CTL_ENV_LEN : 4000, 0 };
+    const ctrl_wire_req_t r = { .op = op, .peer = "p", .tlv = q, .len = n };
+    const uint16_t st = ctrl_remote_exec(NULL, &r, &g_rx);
+    assert(g_rx.len <= g_rx.cap && ctl_tlv_check(g_rx.tlv, g_rx.len) == CTL_OK);
+    return st;
+}
+static bool rx_says(const char *text) {
+    ctl_tlv_t t;
+    return ctl_tlv_find(g_rx.tlv, g_rx.len, CTL_T_TEXT, &t) && memmem(t.val, t.len, text, strlen(text)) != NULL;
+}
+static unsigned rx_rows(void) {
+    size_t at = 0;
+    unsigned n = 0;
+    ctl_tlv_t t;
+    while (ctl_tlv_next(g_rx.tlv, g_rx.len, &at, &t) == 1) n += t.tag == CTL_T_RECORD;
+    return n;
+}
+static void rx_conf(const char *path, const char *zone_path, const char *ceiling, int views) {
+    FILE *f = fopen(path, "w");
+    assert(f != NULL);
+    fprintf(f, "options { user \"nobody\"; port 5354; remote-control { listen-on { 127.0.0.1; }; user \"a\"; tx-user \"b\"; permissions-ceiling { %s }; }; };\n", ceiling);
+    for (int i = 0; i < views; i++) {
+        fprintf(f, "view \"v%d\" { match-clients { 192.0.2.%d; }; zone \"every.test\" { type master; file \"%s\"; };", i, i, zone_path);
+        if (i == 0) fprintf(f, " zone \"one.test\" { type master; file \"%s\"; };", zone_path);
+        fprintf(f, " };\n");
+    }
+    fclose(f);
+}
+static void test_remote_operations(void) {
+    printf("[TEST] Server Core: the operations for a peer of karidns-ctrl...\n");
+    char conf[256], zone[256];
+    snprintf(conf, sizeof(conf), "/tmp/karidns_rx_test_%ld.conf", (long)getpid());
+    snprintf(zone, sizeof(zone), "/tmp/karidns_rx_test_%ld.zone", (long)getpid());
+    FILE *f = fopen(zone, "w");
+    assert(f != NULL);
+    fprintf(f, "$TTL 300\n@ IN SOA ns h 7 7200 3600 1209600 300\n@ IN NS ns\nns IN A 192.0.2.1\n");
+    fclose(f);
+    const char *const was = g_config_path;
+    rx_conf(conf, zone, "read; reload; notify;", 40);
+    g_config_path = conf;
+    g_ctrl_wire.in = g_ctrl_wire.out = -1;
+    assert(perform_config_reload_ext(false).status == CONFIG_RELOAD_OK);
+    assert(g_ctrl_wire.ceiling == (CTL_R_READ | CTL_R_RELOAD | CTL_R_NOTIFY));      /* (with the configuration, before anybody is told) */
+
+    assert(rx(CTL_OP_STATUS, NULL, NULL, 0, 0) == CTL_ST_OK && rx(CTL_OP_STATS, NULL, NULL, 0, 0) == CTL_ST_OK && rx(CTL_OP_IPCSTATS, NULL, NULL, 0, 0) == CTL_ST_OK);
+    assert(rx(CTL_OP_ZONESTATUS, "one.test", NULL, 0, 0) == CTL_ST_OK && rx_says("serial=7 "));
+    assert(rx(CTL_OP_ZONESTATUS, "every.test", NULL, 0, 0) == CTL_ST_AMBIGUOUS_VIEW && rx(CTL_OP_ZONESTATUS, "every.test", "v3", 0, 0) == CTL_ST_OK);
+    assert(rx(CTL_OP_ZONESTATUS, "no.test", NULL, 0, 0) == CTL_ST_NOT_FOUND && rx(CTL_OP_ZONESTATUS, NULL, NULL, 0, 0) == CTL_ST_BAD_REQUEST);
+    /* more views than 4 KiB hold: a whole answer or none, and what to do */
+    assert(rx(CTL_OP_OBSERVATORY, "every.test", NULL, 0, 0) == CTL_ST_TOO_LARGE && rx_rows() == 0 && rx_says("name a view"));
+    assert(rx(CTL_OP_OBSERVATORY, "every.test", "v39", 0, 0) == CTL_ST_OK && rx_rows() == 1 && rx(CTL_OP_STATS, "every.test", NULL, 0, 0) == CTL_ST_OK && rx_rows() == 40);
+    assert(rx(CTL_OP_OBSPAGE, NULL, NULL, CTL_T_LIMIT, 5) == CTL_ST_OK && rx_rows() == 5 && rx(CTL_OP_OBSPAGE, NULL, NULL, 0, 0) == CTL_ST_OK && rx_rows() == 41);
+    assert(rx(CTL_OP_OBSPAGE, NULL, "0.0.ffffffff", CTL_T_CURSOR, 0) == CTL_ST_PRECONDITION && rx_says("start the listing again"));
+    /* the serial that the zone has to have */
+    static const uint16_t WITH_SERIAL[] = { CTL_OP_RELOAD_ZONE, CTL_OP_NOTIFY, CTL_OP_ROLLBACK };
+    for (int i = 0; i < 3; i++) assert(rx(WITH_SERIAL[i], "one.test", NULL, CTL_T_IF_SERIAL, 8) == CTL_ST_PRECONDITION && rx_says("the zone has serial 7, not 8"));
+    assert(rx(CTL_OP_RELOAD_ZONE, "one.test", NULL, CTL_T_IF_SERIAL, 7) == CTL_ST_OK && rx(CTL_OP_RETRANSFER, "one.test", NULL, 0, 0) == CTL_ST_FAILED && rx_says("not a secondary"));
+
+    /* `reload -force` is not to be had: not as an option, and not with a zone of that name.  (karictl has it: the line below) */
+    g_db_reload_force = false;
+    assert(rx(CTL_OP_RELOAD_ZONE, "-force", NULL, 0, 0) == CTL_ST_NOT_FOUND && rx(CTL_OP_RELOAD_ZONE, "-force", NULL, CTL_T_OPTIONS, 1) == CTL_ST_NOT_FOUND && !g_db_reload_force);
+    assert(rx(CTL_OP_RELOAD, NULL, NULL, CTL_T_OPTIONS, 1) == CTL_ST_BAD_REQUEST && rx(CTL_OP_RELOAD, "-force", NULL, 0, 0) == CTL_ST_BAD_REQUEST && !g_db_reload_force);
+    assert(rx(CTL_OP_RELOAD, NULL, NULL, 0, 0) == CTL_ST_OK && rx_says("reloaded") && !g_db_reload_force && rx(CTL_OP_RECONFIG, NULL, NULL, 0, 0) == CTL_ST_OK && !g_db_reload_force);
+    int sp[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+    ctrl_client_t c = { .fd = sp[0], .state = CTRL_STATE_CMD_WAIT };
+    char cmd[] = "reload", arg[] = "-force";
+    ctrl_command(&(ctrl_cmd_t){ .c = &c, .cfd = sp[0], .cmd = cmd, .arg = arg, .all_force = true });
+    char b[400] = "";
+    assert(read(sp[1], b, sizeof(b) - 1) > 0 && strncmp(b, "OK reloaded", 11) == 0 && !g_db_reload_force);      /* (applied: the next one is an ordinary one) */
+    /* postponed by a reader of the configuration before: what comes in between does not make an ordinary reload of it */
+    rcu_aux_read_lock();
+    assert(rx(CTL_OP_RELOAD, NULL, NULL, 0, 0) == CTL_ST_OK);
+    ctrl_command(&(ctrl_cmd_t){ .c = &c, .cfd = sp[0], .cmd = cmd, .arg = arg, .all_force = true });
+    memset(b, 0, sizeof(b));
+    assert(read(sp[1], b, sizeof(b) - 1) > 0 && strstr(b, "postponed") && g_db_reload_force);
+    assert(rx(CTL_OP_RELOAD, NULL, NULL, 0, 0) == CTL_ST_POSTPONED && g_db_reload_force && rx(CTL_OP_RECONFIG, NULL, NULL, 0, 0) == CTL_ST_POSTPONED && g_db_reload_force);
+    rcu_aux_read_unlock();
+    assert(rx(CTL_OP_RECONFIG, NULL, NULL, 0, 0) == CTL_ST_OK && !g_db_reload_force);
+    close(sp[0]);
+    close(sp[1]);
+
+    /* no other number is an operation (`stop`, `trace`, `storeop` have none) */
+    unsigned ops = 0;
+    for (uint32_t op = 0; op <= 0xffff; op++) {
+        const ctl_op_t *const o = ctl_op_find((uint16_t)op);
+        if (o && o->flags & CTL_OPF_BACKEND) { ops++; continue; }
+        assert(rx((uint16_t)op, NULL, NULL, 0, 0) == CTL_ST_UNKNOWN_OP);
+    }
+    assert(ops == 15);
+    const db_reload_result_t none = { .id = 5, .ok = true };
+    assert(!ctrl_remote_result(&none));                      /* (nobody waits) */
+    ctrl_remote_timeouts(time(NULL) + 100000);
+
+    /* without the block no peer has a right */
+    f = fopen(conf, "w");
+    assert(f != NULL);
+    fprintf(f, "options { user \"nobody\"; port 5354; };\nzone \"one.test\" { type master; file \"%s\"; };\n", zone);
+    fclose(f);
+    assert(perform_config_reload_ext(false).status == CONFIG_RELOAD_OK && g_ctrl_wire.ceiling == 0);
+    unlink(conf);
+    unlink(zone);
+    g_config_path = was;
+    printf("  -> the operations for a peer passed.\n");
 }
 
 static void test_active_broker_connect_loop(void) {
@@ -12404,6 +12573,17 @@ static void test_obspage_select_and_totals(void) {
     assert(obspage_select(NULL, NULL, "0.0.0", 3, &page, &n, next, sizeof(next)) == OBSPAGE_STALE);
     assert(obspage_select(&snap, NULL, NULL, 1, &page, &n, next, sizeof(next)) == 0 && next[0]);
     free(page);
+    {   /* the cursor says nothing about the address of the table (0.8 B1: peers of karidns-ctrl get it too), and it is the same one the next time */
+        assert(obspage_select(&snap, NULL, NULL, 1, &page, &n, next, sizeof(next)) == 0);
+        free(page);
+        zdir_iter_t it;
+        unsigned long long cv, cs, ct, again;
+        zdir_iter_init(&it, &views[0]);
+        assert(sscanf(next, "%llu.%llu.%llx", &cv, &cs, &ct) == 3 && it.tab);
+        assert(ct != (unsigned long long)(((uint64_t)(uintptr_t)it.tab * 0x9e3779b97f4a7c15ull) ^ (uint64_t)it.tab->cap) && ct != (unsigned long long)(uintptr_t)it.tab);
+        assert(obspage_select(&snap, NULL, NULL, 1, &page, &n, next, sizeof(next)) == 0 && sscanf(next, "%llu.%llu.%llx", &cv, &cs, &again) == 3 && again == ct);
+        free(page);
+    }
     {   /* a cursor of a table that was replaced by a bigger one (a reload that built new directories) */
         char old[KARIDNS_OBSPAGE_CURSOR_MAX];
         snprintf(old, sizeof(old), "%s", next);
@@ -12683,6 +12863,7 @@ int main(void) {
     test_meta_types_and_utils_helpers();
     test_setup_ipc_tables_and_reload_error_paths();
     test_perform_config_reload_valid_and_diff();
+    test_remote_operations();
     test_plan_threads_and_cpus();
     test_tls_reload_reply();
     test_reload_readers_wait_ms();

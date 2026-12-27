@@ -68,22 +68,25 @@ X (STORE_DELETE_GUARD, "store.delete-guard", "E", 1, "Store", "the database sudd
 X (XFR_FAILED, "xfr.failed", "EW", 2, "AXFR", "a secondary zone could not be transferred from its primaries")
 X (XFR_TSIG, "xfr.tsig", "EW", 7, "AXFR", "an answer of a primary has no valid TSIG, or the primary refused ours")
 X (XFR_LIMIT, "xfr.limit", "E", 5, "AXFR", "a transfer was given up: too slow, too many bytes or too many records")
-X (NOTIFY_FAILED, "notify.failed", "EW", 6, "Notify Frontend", "a NOTIFY could not be sent or was refused by its receiver")
+X (NOTIFY_FAILED, "notify.failed", "EW", 7, "Notify Frontend", "a NOTIFY could not be sent or was refused by its receiver")
 
 /* ---- DNS over TLS ---- */
-X (TLS_CERT_REFUSED, "tls.cert.refused", "E", 6, "TLS", "the certificate, the key or a setting of a tls statement cannot be used; what was in use stays")
+X (TLS_CERT_REFUSED, "tls.cert.refused", "E", 5, "TLS", "the certificate, the key or a setting of a tls statement cannot be used; what was in use stays")
 X (TLS_CERT_NONE, "tls.cert.none", "C", 1, "TLS", "a listener of DNS over TLS has no usable certificate: it closes every connection")
 X (TLS_LISTENER_CLOSED, "tls.listener.closed", "C", 1, "TLS", "after a crash an address of listen-on ... tls cannot be opened: the server runs without this listener and tries it again")
 X (TLS_OFF, "tls.off", "C", 1, "TLS", "after a crash DNS over TLS cannot be set up: the server runs without it until it is restarted")
+X (TLS_TRANSFERS_LIMITED, "tls.transfers.limited", "W", 1, "TLS", "the limit on open files leaves room for fewer than 32 zone transfers at the same time over TLS")
 X (TLS_CLIENTS_LIMITED, "tls.clients.limited", "W", 1, "TLS", "the limit on open files allows fewer clients over TLS than tls-clients says: the lower number is in force")
 X (TLS_LINK_BROKEN, "tls.link.broken", "E", 1, "TLS", "karidns-tls broke the rules of its link to the server, or stood still; it is stopped and started again")
-X (TLS_LINK_LOST, "tls.link.lost", "E", 4, "TLS", "the server could not take its end of the link to a karidns-tls that was started: no DNS over TLS; it is started again and tried anew")
+X (TLS_LINK_LOST, "tls.link.lost", "E", 5, "TLS", "the server could not take its end of the link to a karidns-tls that was started: no DNS over TLS; it is started again and tried anew")
 X (TLS_PROXY_STOPPED, "tls.proxy.stopped", "E", 2, "Manager", "karidns-tls ended by itself, was killed or had to be stopped; it is started again")
 X (TLS_PROXY_UNUSABLE, "tls.proxy.unusable", "E", 2, "Manager", "karidns-tls cannot be started")
 
 /* ---- the remote control channel ---- */
 X (CTRL_ALERT, "ctrl.alert", "C", 1, "CTRL", "an enrollment code was used with a second or a wrong key, or it could not be stored that a peer is out")
 X (CTRL_FLOOD, "ctrl.flood", "W", 2, "CTRL", "the port of the remote control channel is flooded; peers can stay without an answer, DNS goes on")
+X (CTRL_LINK_BROKEN, "ctrl.link.broken", "E", 2, "CTRL", "karidns-ctrl or the server broke the rules of the connection between them, or karidns-ctrl stood still; the connection ends and is made again")
+X (CTRL_LINK_LOST, "ctrl.link.lost", "E", 1, "CTRL", "the server could not take its end of the connection to a karidns-ctrl that was started; it is started again")
 X (CTRL_SELFTEST, "ctrl.selftest", "C", 2, "CTRL", "this OpenSSL cannot do what the remote control channel needs: no remote control")
 X (CTRL_SOCKET, "ctrl.socket", "C", 2, "CTRL", "a UDP socket of the remote control channel was connected or lost its address; it is replaced")
 X (CTRL_STATE, "ctrl.state", "CE", 7, "CTRL", "a file in the state directory of the remote control channel cannot be used or written")

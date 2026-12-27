@@ -149,7 +149,7 @@ EOC
     for i in 13 14 15 16 17; do echo "zone \"s$i.example.test\" { type slave; masters { 127.0.0.1 port $PP; 127.0.0.1 port $DEAD; ::1 port $PP; }; };"; done
     cat <<EOC
 zone "m01.example.test" { type master; file "zones/m01"; allow-transfer { 127.0.0.1; ::1; }; };
-zone "m02.example.test" { type master; file "zones/m02"; allow-transfer { 127.0.0.1; ::1; }; allow-transfer { 0.0.0.0/0; }; };
+zone "m02.example.test" { type master; file "zones/m02"; allow-transfer { 0.0.0.0/0; }; };
 zone "prog.example.test" { type program; program "$W/prog.pl"; program-user "$RUNAS"; program-timeout 2000; };
 EOC
 }

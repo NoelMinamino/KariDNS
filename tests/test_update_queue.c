@@ -82,6 +82,7 @@ static update_queue_stats_t stats(void) {
   return s;
 }
 zone_db_snapshot_t *acquire_zone_snapshot(void) { return NULL; }
+unsigned dns_response_rcode(const uint8_t *res, size_t len) { return len > 3 ? res[3] & 15u : 0; }
 void submit_response_log(log_action_t action, const char *client_ip, int client_port, const char *qname, uint16_t qclass, uint16_t qtype, uint8_t rcode, bool has_edns, bool dnssec_ok) {
   CHECK(action == LOG_ACT_SENT && strcmp(client_ip, "192.0.2.1") == 0 && client_port == 5300 && qname[0] && qclass == 1 && qtype == 6 && (rcode == 0 || rcode == 2 || rcode == 5) && has_edns && !dnssec_ok);
   atomic_fetch_add(&g_sent, 1);

@@ -21,14 +21,14 @@
 #include "dns_log.h"
 #include "dns_server_internal.h"
 
-enum { RTI_PAGE = 1, RTI_BEGIN, RTI_END };
+enum { RTI_PAGE = 1, RTI_BEGIN, RTI_END, RTI_COMMIT };
 
 typedef struct {
   uint8_t kind;
   uint64_t epoch;                    /* the stream the item came from (db_recon_abort_stream() counts them) */
   uint32_t view_count;
   /* BEGIN */
-  uint64_t batch_id, count;
+  uint64_t batch_id, count;         /* (COMMIT: batch_id is its number) */
   uint16_t view;
   bool force;
   char vname[KARIDNS_VIEW_NAME_MAX];
@@ -58,6 +58,10 @@ static struct {
   _Atomic uint64_t c_zones;
   _Atomic uint64_t t_applied, t_rejected, t_deleted;       /* the totals since the start (karictl dbstatus): never reset, so they may be read at any time */
   _Atomic bool c_wanted;
+  /* the commits: the last number given (the producer's), the last one done and what it returned (cm_rc is written before cm_done, and not again before the producer has seen the thread idle) */
+  uint64_t cm_seq;
+  _Atomic uint64_t cm_done;
+  int cm_rc;
   /* the figures of the status (the thread's own window of a second) */
   _Atomic uint64_t st_busy_pct, st_eps, st_apply_ns, st_entries, st_pages, st_full;
   _Atomic uint64_t loop_cur_us, loop_prev_us, stream_cur_us, stream_prev_us;
@@ -201,6 +205,19 @@ void db_recon_post_end(const kdb_manifest_end_t *e) {
   rt_item_t *it = rt_claim(RTI_END, 0);
   it->end = *e;
   rt_post();
+}
+
+uint64_t db_recon_post_commit(void) {
+  if (!RT.started || !db_recon_idle()) return 0;
+  rt_item_t *it = rt_claim(RTI_COMMIT, 0);
+  const uint64_t seq = it->batch_id = ++RT.cm_seq;
+  rt_post();
+  return seq;
+}
+bool db_recon_commit_take(uint64_t seq, int *rc) {
+  if (seq == 0 || atomic_load_explicit(&RT.cm_done, memory_order_acquire) != seq) return false;
+  *rc = RT.cm_rc;
+  return true;
 }
 
 void db_recon_abort_stream(void) {
@@ -443,6 +460,10 @@ static void *rt_main(void *arg) {
           break;
         case RTI_END:
           rt_end(it);
+          break;
+        case RTI_COMMIT:
+          RT.cm_rc = db_store_batch_end();
+          atomic_store_explicit(&RT.cm_done, it->batch_id, memory_order_release);
           break;
         default:
           break;

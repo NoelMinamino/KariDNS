@@ -47,16 +47,14 @@ my @allow = (
     ['src/server/core/dns_control.c', 'control_kq_rebuild', 'kqueue', 1, 'given', 'a kqueue in place of one that failed'],
     ['src/server/core/dns_control.c', 'control_thread_func', 'accept', 1, 'given', 'karictl\'s connections, on the control socket the manager bound'],
     ['src/server/core/dns_control.c', 'control_thread_func', 'kqueue', 1, 'start', 'the control thread\'s kqueue'],
-    ['src/server/core/dns_control.c', 'test_crash', 'open', 1, 'test', 'a Capsicum violation on purpose, to end the process (test builds)'],
+    ['src/server/core/dns_control_ops.c', 'test_crash', 'open', 1, 'test', 'a Capsicum violation on purpose, to end the process (test builds)'],
     ['src/server/core/dns_ctrl_sup.c', 'admin_dir_open', 'open', 1, 'manager', 'the directory of the admin socket of karidns-ctrl; the Backend gets nothing of it'],
     ['src/server/core/dns_ctrl_sup.c', 'admin_open', 'bindat', 1, 'manager', 'the admin socket of karidns-ctrl'],
     ['src/server/core/dns_ctrl_sup.c', 'admin_open', 'connectat', 1, 'manager', 'is a socket that is there already answered by somebody?'],
     ['src/server/core/dns_ctrl_sup.c', 'admin_open', 'listen', 1, 'manager', 'as bindat()'],
     ['src/server/core/dns_ctrl_sup.c', 'admin_open', 'socket', 2, 'manager', 'as bindat() and connectat()'],
-    ['src/server/core/dns_ctrl_sup.c', 'h_open', 'open', 1, 'start', '/dev/null for karidns-ctrl'],
     ['src/server/core/dns_ctrl_sup.c', 'h_open', 'pipe2', 1, 'start', 'the Backend\'s word to the manager that it has a new configuration (dns_ctrl_link.h)'],
-    ['src/server/core/dns_ctrl_sup.c', 'h_prepare', 'open', 1, 'manager', 'as in h_open(), when that had no descriptor left after a crash'],
-    ['src/server/core/dns_ctrl_sup.c', 'h_prepare', 'pipe2', 3, 'manager', 'the pipes of karidns-ctrl and karidns-ctrl-tx, new for each start'],
+    ['src/server/core/dns_ctrl_sup.c', 'h_prepare', 'pipe2', 5, 'manager', 'the pipes of karidns-ctrl and karidns-ctrl-tx, new for each start; two of them between karidns-ctrl and the Backend'],
     ['src/server/core/dns_ctrl_sup.c', 'udp_open', 'bind', 1, 'manager', 'the UDP sockets of the remote control channel; every other process closes them right after its fork'],
     ['src/server/core/dns_ctrl_sup.c', 'udp_open', 'socket', 1, 'manager', 'as bind()'],
     ['src/server/core/dns_crash_record.c', 'crash_record_init', 'mmap', 1, 'start', 'the crash records that all processes share, no file'],
@@ -143,10 +141,11 @@ my @allow = (
     ['src/server/core/dns_tls_link.c', 'tls_link_recv', 'mmap', 1, 'given', 'the memory of the link to karidns-tls: a sealed memfd of the manager, received on the socket pair of the start'],
     ['src/server/core/dns_tls_link.c', 'tls_pass_socket', 'sendmsg', 1, 'given', 'a client\'s socket to karidns-tls, on the channel the manager made; no destination'],
     ['src/server/core/dns_tls_msg.c', 'srv_init', 'kqueue', 1, 'start', 'the kqueue of the thread for DNS over TLS, before the sandbox (main() waits for g_bound_workers)'],
+    ['src/server/core/dns_tls_msg.c', 'ways_init', 'kqueue', 1, 'start', 'a kqueue for each channel of a zone transfer over TLS, made with the one above and kept'],
     ['src/server/core/dns_tls_sup.c', 'h_open', 'mmap', 1, 'start', 'the counters of karidns-tls, for the manager and the Backend'],
     ['src/server/core/dns_tls_sup.c', 'h_open', 'pipe2', 1, 'start', 'the Backend\'s requests to the manager for a reload'],
     ['src/server/core/dns_tls_sup.c', 'h_open', 'shm_open', 1, 'start', 'the counters of karidns-tls'],
-    ['src/server/core/dns_tls_sup.c', 'link_make', 'eventfd', 2, 'manager', 'the bells of the link between the Backend and karidns-tls, new for each start of it'],
+    ['src/server/core/dns_tls_sup.c', 'link_make', 'eventfd', 3, 'manager', 'the bells of the link between the Backend and karidns-tls (the third call: one for each transfer channel), new for each start of it'],
     ['src/server/core/dns_tls_sup.c', 'link_make', 'memfd_create', 1, 'manager', 'the memory of that link'],
     ['src/server/core/dns_tls_sup.c', 'listener_open', 'bind', 1, 'start', 'the DNS-over-TLS listeners'],
     ['src/server/core/dns_tls_sup.c', 'listener_open', 'listen', 1, 'start', 'as bind()'],
@@ -189,7 +188,7 @@ my @allow = (
 );
 
 # files that only the Backend runs, and headers whose functions only the manager calls (the calls in them are "manager" above)
-my @backend_only = qw(src/server/core/dns_tls_conn.c src/server/core/dns_tls_link.c src/server/core/dns_tls_msg.c src/server/core/dns_msg_serve.h);
+my @backend_only = qw(src/server/core/dns_tls_conn.c src/server/core/dns_tls_xfer.c src/server/core/dns_tls_link.c src/server/core/dns_tls_msg.c src/server/core/dns_msg_serve.h src/server/core/dns_ctrl_wire.c src/server/core/dns_ctrl_enc.c);
 my @manager_only = qw(src/server/core/dns_ctrl_sup.h src/server/core/dns_tls_sup.h src/server/core/dns_child_sup.h);
 
 my ($root, $list);

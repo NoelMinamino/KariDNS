@@ -23,29 +23,52 @@ int ctl_bulk_chunk_hash(ctl_crypto_t *c, uint64_t index, const uint8_t *p, size_
     return ctl_hash(c, v, 3, out);
 }
 
-/* the hash of a chunk that is read from the object, whose bytes also go into `whole` */
-static int hash_stored(ctl_crypto_t *c, const ctl_bulk_io_t *io, const ctl_bulk_desc_t *d, uint64_t index, ctl_hasher_t *whole, uint8_t out[CTL_HASH_LEN]) {
+/* the hash of a chunk that is read from the object, whose bytes also go into `whole`.  CTL_ERR_AGAIN: a part of it is in t, and the same call goes on there */
+static int hash_stored(ctl_crypto_t *c, const ctl_bulk_io_t *io, const ctl_bulk_desc_t *d, uint64_t index, ctl_hasher_t *whole, ctl_bulk_part_t *t, uint8_t out[CTL_HASH_LEN]) {
     uint8_t p[PIECE], i[8];
-    ctl_put64(i, index);
-    ctl_hasher_t *h = ctl_hasher_new(c);
-    bool ok = h && ctl_hasher_add(h, CHUNK_LABEL, sizeof(CHUNK_LABEL) - 1) == CTL_OK && ctl_hasher_add(h, i, 8) == CTL_OK;
-    const uint32_t len = len_of(d, index);
-    for (uint32_t o = 0; ok && o < len; o += PIECE) {
-        const uint32_t n = len - o < PIECE ? len - o : PIECE;
-        ok = io->read(io->arg, index * d->chunk_size + o, p, n) == CTL_OK && ctl_hasher_add(h, p, n) == CTL_OK && (!whole || ctl_hasher_add(whole, p, n) == CTL_OK);
+    bool ok = true;
+    if (!t->h) {
+        ctl_put64(i, index);
+        *t = (ctl_bulk_part_t){ .h = ctl_hasher_new(c), .index = index };
+        ok = t->h && ctl_hasher_add(t->h, CHUNK_LABEL, sizeof(CHUNK_LABEL) - 1) == CTL_OK && ctl_hasher_add(t->h, i, 8) == CTL_OK;
     }
-    const int r = ctl_hasher_final(h, ok ? out : NULL);
+    const uint32_t len = len_of(d, index);
+    while (ok && t->off < len) {
+        const uint32_t n = len - t->off < PIECE ? len - t->off : PIECE;
+        const int got = io->read(io->arg, index * d->chunk_size + t->off, p, n);
+        if (got == CTL_ERR_AGAIN) return got;
+        ok = got == CTL_OK && ctl_hasher_add(t->h, p, n) == CTL_OK && (!whole || ctl_hasher_add(whole, p, n) == CTL_OK);
+        t->off += n;
+    }
+    const int r = ctl_hasher_final(t->h, ok ? out : NULL);
+    t->h = NULL;
     return ok ? r : CTL_ERR;
+}
+
+/* what the object said, with the time that it has said AGAIN: CTL_ERR_LIMIT when that is too long */
+static int patience(ctl_bulk_t *b, uint64_t mono, bool some, int r) {
+    if (r != CTL_ERR_AGAIN || some) b->idle_since = 0;
+    if (r != CTL_ERR_AGAIN) return r;
+    if (!b->idle_since) b->idle_since = mono ? mono : 1;
+    return mono >= b->idle_since && mono - b->idle_since >= CTL_BULK_IDLE ? CTL_ERR_LIMIT : r;
+}
+
+static int hash_one(ctl_bulk_t *b, uint64_t mono, uint64_t index, uint8_t out[CTL_HASH_LEN]) {
+    const uint32_t from = b->part.h ? b->part.off : 0;
+    const int r = hash_stored(b->c, &b->io, &b->d, index, b->h_object, &b->part, out);
+    return patience(b, mono, b->part.off > from, r);
 }
 
 int ctl_bulk_describe(ctl_crypto_t *c, const ctl_bulk_io_t *io, ctl_bulk_desc_t *d) {
     if (!ctl_chunk_size_ok(d->chunk_size) || d->total_len > CTL_BULK_TOTAL_MAX) return CTL_ERR;
     ctl_hasher_t *o = ctl_hasher_new(c), *r = ctl_hasher_new(c);
     bool ok = o && r && ctl_hasher_add(r, ROOT_LABEL, sizeof(ROOT_LABEL) - 1) == CTL_OK;
+    ctl_bulk_part_t part = { .h = NULL };
     for (uint64_t i = 0; ok && i < count_of(d); i++) {
         uint8_t h[CTL_HASH_LEN];
-        ok = hash_stored(c, io, d, i, o, h) == CTL_OK && ctl_hasher_add(r, h, sizeof(h)) == CTL_OK;
+        ok = hash_stored(c, io, d, i, o, &part, h) == CTL_OK && ctl_hasher_add(r, h, sizeof(h)) == CTL_OK;
     }
+    ctl_hasher_final(part.h, NULL);
     d->hash_alg = CTL_BULK_HASH_SHA384;
     const int a = ctl_hasher_final(o, ok ? d->object_hash : NULL), b = ctl_hasher_final(r, ok ? d->chunk_root : NULL);
     return ok && a == CTL_OK && b == CTL_OK ? CTL_OK : CTL_ERR;
@@ -208,8 +231,12 @@ static void sender_input(ctl_bulk_t *b, ctl_stream_t *s, uint64_t mono) {
     }
 }
 
-/* the next chunk to go out: one that was asked for again comes first */
+/* the next chunk to go out: the one whose hash has been begun, or one that was asked for again, comes first */
 static bool next_chunk(ctl_bulk_t *b) {
+    if (b->part.h) {
+        b->out_index = b->part.index;
+        return true;
+    }
     for (unsigned i = 0; i < b->nagain; i++) {
         if (!b->again[i].asked) continue;
         b->out_index = b->again[i].index;
@@ -238,8 +265,14 @@ static bool send_next(ctl_bulk_t *b, ctl_stream_t *s, uint64_t mono) {
     b->out_off = 0;
     ctl_bulk_hdr_put(p, CTL_B_CHUNK, CTL_BULK_CHUNK_HDR + b->out_len);
     ctl_put64(p + CTL_BULK_MSG_HDR, b->out_index);
-    if (hash_stored(b->c, &b->io, &b->d, b->out_index, NULL, p + CTL_BULK_MSG_HDR + 8) != CTL_OK) {
-        send_abort(b, s, mono, CTL_ST_FAILED);
+    const int got = hash_one(b, mono, b->out_index, p + CTL_BULK_MSG_HDR + 8);
+    if (got == CTL_ERR_AGAIN) return false;
+    if (got == CTL_ERR_LIMIT && !b->complete) {
+        b->stop = true;                                                  /* nothing of this chunk has been sent: a planned stop */
+        return send_next(b, s, mono);
+    }
+    if (got != CTL_OK) {
+        send_abort(b, s, mono, got == CTL_ERR_LIMIT ? CTL_ST_BUSY : CTL_ST_FAILED);
         return false;
     }
     ctl_stream_write(b->conn, s, mono, p, sizeof(p), false);
@@ -253,8 +286,10 @@ static void sender_output(ctl_bulk_t *b, ctl_stream_t *s, uint64_t mono) {
         if (!b->out && !send_next(b, s, mono)) return;
         const uint32_t n = b->out_len - b->out_off < PIECE ? b->out_len - b->out_off : PIECE;
         if (ctl_stream_room(s) < n) return;
-        if (b->io.read(b->io.arg, b->out_index * b->d.chunk_size + b->out_off, p, n) != CTL_OK) {
-            broken(b, s, CTL_ST_FAILED);
+        const int got = patience(b, mono, false, b->io.read(b->io.arg, b->out_index * b->d.chunk_size + b->out_off, p, n));
+        if (got == CTL_ERR_AGAIN) return;
+        if (got != CTL_OK) {
+            broken(b, s, got == CTL_ERR_LIMIT ? CTL_ST_BUSY : CTL_ST_FAILED);
             return;
         }
         ctl_stream_write(b->conn, s, mono, p, n, false);
@@ -277,8 +312,11 @@ static uint64_t first_missing(const ctl_bulk_t *b) {
     if (!b->started) return b->d.start_chunk;
     uint64_t m = b->next;
     for (unsigned i = 0; i < b->nagain; i++) if (b->again[i].index < m) m = b->again[i].index;
+    if (b->held && ctl_get64(b->buf) < m) m = ctl_get64(b->buf);
     return m;
 }
+
+uint64_t ctl_bulk_resume(const ctl_bulk_t *b) { return b->sender ? 0 : first_missing(b); }
 
 /* BULK_DONE */
 static void send_done(ctl_bulk_t *b, ctl_stream_t *s, uint64_t mono, uint16_t status, const uint8_t *hash) {
@@ -294,7 +332,7 @@ static void send_done(ctl_bulk_t *b, ctl_stream_t *s, uint64_t mono, uint16_t st
 }
 
 /* the running hashes over the chunks from 0 on, in order; `fresh` is the content of chunk b->hashed when it is still in the buffer */
-static int hash_on(ctl_bulk_t *b, const uint8_t *fresh, const uint8_t *fresh_hash) {
+static int hash_on(ctl_bulk_t *b, uint64_t mono, const uint8_t *fresh, const uint8_t *fresh_hash) {
     const uint64_t to = first_missing(b);
     for (int i = 0; b->hashed < to && i < HASHES_PER_PUMP; i++) {
         uint8_t h[CTL_HASH_LEN];
@@ -302,8 +340,9 @@ static int hash_on(ctl_bulk_t *b, const uint8_t *fresh, const uint8_t *fresh_has
             memcpy(h, fresh_hash, sizeof(h));
             if (ctl_hasher_add(b->h_object, fresh, len_of(&b->d, b->hashed)) != CTL_OK) return CTL_ERR;
             fresh = NULL;
-        } else if (hash_stored(b->c, &b->io, &b->d, b->hashed, b->h_object, h) != CTL_OK) {
-            return CTL_ERR;
+        } else {
+            const int got = hash_one(b, mono, b->hashed, h);
+            if (got != CTL_OK) return got;
         }
         if (ctl_hasher_add(b->h_root, h, sizeof(h)) != CTL_OK) return CTL_ERR;
         b->hashed++;
@@ -314,10 +353,12 @@ static int hash_on(ctl_bulk_t *b, const uint8_t *fresh, const uint8_t *fresh_has
 /* kept chunks (13.4): a few per call, and neither side takes the time for a stall */
 static int hash_kept(ctl_bulk_t *b, ctl_stream_t *s, uint64_t mono) {
     const uint64_t before = b->hashed;
-    if (hash_on(b, NULL, NULL) != CTL_OK) return CTL_ERR;
-    s->work = b->hashed < first_missing(b);
+    const int got = hash_on(b, mono, NULL, NULL);
+    if (got != CTL_OK && got != CTL_ERR_AGAIN) return got;
+    const bool more = b->hashed < first_missing(b);
+    s->work = more && got == CTL_OK;
     if (b->hashed > before) s->progress = mono;
-    if (s->work && mono >= b->alive_at) {
+    if (more && mono >= b->alive_at) {
         ctl_stream_alive(b->conn, s);
         b->alive_at = mono + CTL_BULK_ALIVE;
     }
@@ -339,6 +380,22 @@ static bool missing_until(ctl_bulk_t *b, uint64_t to) {
     if (to - b->next > CTL_BULK_REPEATED - b->nagain) return false;
     for (; b->next < to; b->next++) if (!again_add(b, b->next)) return false;
     return true;
+}
+
+/* The good chunk in the buffer goes to the object.  AGAIN: it stays there, and counts as missing */
+static void chunk_keep(ctl_bulk_t *b, ctl_stream_t *s, uint64_t mono) {
+    const uint8_t *const data = b->buf + CTL_BULK_CHUNK_HDR;
+    const uint64_t i = ctl_get64(b->buf);
+    int got = patience(b, mono, false, b->io.write(b->io.arg, i * b->d.chunk_size, data, b->held));
+    if (got == CTL_ERR_AGAIN) return;
+    if (got == CTL_OK) {
+        b->held = 0;
+        ctl_bulk_chunk_t *const k = again_find(b, i);
+        if (k) *k = b->again[--b->nagain];
+        got = hash_on(b, mono, b->hashed == i ? data : NULL, b->buf + 8);
+        if (got == CTL_OK || got == CTL_ERR_AGAIN) return;
+    }
+    send_done(b, s, mono, got == CTL_ERR_LIMIT ? CTL_ST_BUSY : CTL_ST_FAILED, NULL);
 }
 
 static void chunk_arrived(ctl_bulk_t *b, ctl_stream_t *s, uint64_t mono) {
@@ -364,15 +421,13 @@ static void chunk_arrived(ctl_bulk_t *b, ctl_stream_t *s, uint64_t mono) {
         }
         b->next = i + 1;
     }
-    const bool good = ctl_bulk_chunk_hash(b->c, i, data, len, h) == CTL_OK && memcmp(h, b->buf + 8, sizeof(h)) == 0;
-    const bool kept = good && b->io.write(b->io.arg, i * b->d.chunk_size, data, len) == CTL_OK;
-    if (!kept) {                                                         /* ask_again() names it, up to three times */
+    if (ctl_bulk_chunk_hash(b->c, i, data, len, h) != CTL_OK || memcmp(h, b->buf + 8, sizeof(h)) != 0) {      /* ask_again() names it, up to three times */
         if (!k) k = again_add(b, i);
-        if (good || !k || k->tries == CTL_BULK_REPEATS) send_done(b, s, mono, CTL_ST_FAILED, NULL);
+        if (!k || k->tries == CTL_BULK_REPEATS) send_done(b, s, mono, CTL_ST_FAILED, NULL);
         return;
     }
-    if (k) *k = b->again[--b->nagain];
-    if (hash_on(b, b->hashed == i ? data : NULL, h) != CTL_OK) send_done(b, s, mono, CTL_ST_FAILED, NULL);
+    b->held = len;
+    chunk_keep(b, s, mono);
 }
 
 static void ask_again(ctl_bulk_t *b, ctl_stream_t *s, uint64_t mono) {
@@ -436,6 +491,7 @@ static void receiver_control(ctl_bulk_t *b, ctl_stream_t *s, const ctl_bulk_msg_
 
 /* the next message, or the next bytes of a chunk; false: nothing that can be used is here */
 static bool receive_some(ctl_bulk_t *b, ctl_stream_t *s, uint64_t mono) {
+    if (b->held) return false;
     if (b->buf_need) {                                                   /* what is here leaves the window at once (13.3) */
         const uint32_t want = b->buf_need - b->buf_got, n = want < s->rx_ready ? want : s->rx_ready;
         if (n == 0) return false;
@@ -470,8 +526,9 @@ static bool receive_some(ctl_bulk_t *b, ctl_stream_t *s, uint64_t mono) {
 }
 
 static void receiver_input(ctl_bulk_t *b, ctl_stream_t *s, uint64_t mono) {
+    if (b->held) chunk_keep(b, s, mono);
     while (b->result == CTL_BULK_RUNNING && receive_some(b, s, mono)) {}
-    if (b->result != CTL_BULK_RUNNING || !ctl_stream_ended(s)) return;
+    if (b->result != CTL_BULK_RUNNING || b->held || !ctl_stream_ended(s)) return;
     b->resume = first_missing(b);                                        /* FIN without BULK_END counts as ABORTED (13.3) */
     finish(b, CTL_BULK_ABORTED, CTL_ST_FAILED);
 }
@@ -483,13 +540,14 @@ ctl_bulk_result_t ctl_bulk_pump(ctl_bulk_t *b, uint64_t mono) {
     if (!s || s->rx_reset || s->reset || s->discard) {                   /* the other side, a timeout, or the end of the session */
         if (b->result == CTL_BULK_RUNNING) {
             b->status = s && s->rx_reset ? s->rx_code : s && s->reset ? s->reset_code : CTL_ST_FAILED;
-            b->resume = b->sender ? 0 : first_missing(b);
+            b->resume = ctl_bulk_resume(b);
             b->result = CTL_BULK_ABORTED;
         }
         if (s) {
             s->work = false;
             s->rx_told = true;
             ctl_stream_reset(b->conn, s, b->status);
+            ctl_stream_stop(b->conn, s, b->status);                      /* (also when only this side's direction was ended: what still comes would keep the stream open) */
             ctl_stream_sweep(b->conn, s);
         }
         return b->result;
@@ -500,8 +558,9 @@ ctl_bulk_result_t ctl_bulk_pump(ctl_bulk_t *b, uint64_t mono) {
     } else {
         receiver_input(b, s, mono);
         if (b->result == CTL_BULK_RUNNING && b->started) {
-            if (hash_kept(b, s, mono) != CTL_OK) send_done(b, s, mono, CTL_ST_FAILED, NULL);
-            else if (b->nagain) ask_again(b, s, mono);
+            const int got = hash_kept(b, s, mono);
+            if (got != CTL_OK) send_done(b, s, mono, got == CTL_ERR_LIMIT ? CTL_ST_BUSY : CTL_ST_FAILED, NULL);
+            else if (b->nagain && !b->held) ask_again(b, s, mono);
             else if (b->complete && b->hashed == b->chunks) check_object(b, s, mono);
         }
     }
@@ -620,6 +679,9 @@ void ctl_bulk_free(ctl_bulk_t *b) {
     free(b->again);
     ctl_hasher_final(b->h_object, NULL);
     ctl_hasher_final(b->h_root, NULL);
+    ctl_hasher_final(b->part.h, NULL);
+    b->part.h = NULL;
+    b->held = 0;
     b->buf = NULL;
     b->again = NULL;
     b->h_object = b->h_root = NULL;

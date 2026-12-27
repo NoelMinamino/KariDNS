@@ -85,7 +85,7 @@ ns1 A 192.0.2.1
 www A 192.0.2.10
 EOF
 }
-DBZONES="meta addr nokey noacl prof prof2 unkprof evil evil2 evil3 chg edit"
+DBZONES="meta addr nokey noacl prof prof2 unkprof evil evil2 evil3 chg edit tlsopen"
 for z in $DBZONES; do mkzone "$z.test" 10; done
 cat > "$T/file.zone" <<'EOF'
 $TTL 300
@@ -128,6 +128,9 @@ meta evil3 ALLOW-AXFR-FROM 127.0.0.2
 # zones that are edited later
 meta chg TSIG-ALLOW-AXFR xfr
 meta edit ALLOW-AXFR-FROM 127.0.0.1
+# RFC 9103 7.5: over TLS an address alone is not enough, and no listener here asks for a certificate
+sq "INSERT INTO karidns_profiles (name, settings) VALUES ('tlsopen', 'allow-transfer transport tls { 127.0.0.1; };')"
+meta tlsopen X-KARIDNS-PROFILE tlsopen
 NZ=$(sq "SELECT count(*) FROM domains")
 chown -R nobody "$T/db"; chmod 600 "$T/db/z.db"*
 install -o root -g wheel -m 755 ./karidns-dbloader "$T/karidns-dbloader" 2>/dev/null || { cp ./karidns-dbloader "$T/karidns-dbloader"; chown 0:0 "$T/karidns-dbloader"; chmod 755 "$T/karidns-dbloader"; }
@@ -158,6 +161,7 @@ conf() {
         cat <<EOF
 options {
     user "nobody"; pid-file "none"; listen-on { 127.0.0.1; }; port $PORT;
+    allow-transfer { 127.0.0.0/8; }; allow-update { 127.0.0.0/8; };      // (for file.test; no default for a zone of the database)
     database { driver sqlite3; database-file "$T/db/z.db"; loader-user "nobody"; loader-path "$T/karidns-dbloader"; db-reload-timeout 4; $CEIL };
 };
 control-channel { socket "$T/ctl.sock"; secret "$S_CTL"; };
@@ -211,6 +215,8 @@ kari_wait_log "$T/srv.log" "Backend result for batch 1:" 15 && pass "batch 1 has
 ./karicheck conf "$T/k.conf" > "$T/kc.out" 2>&1; RC=$?
 [ $RC -eq 0 ] && pass "karicheck conf accepts transfer-acl-match / update-acl-match and the ceiling" || { fail "karicheck conf: rc $RC"; sed 's/^/         /' "$T/kc.out" | tail -5; }
 grep -q "no acl-ceiling" "$T/kc.out" && fail "karicheck warns about a missing ceiling although one is set" || pass "karicheck: no 'no acl-ceiling' warning with a ceiling"
+[ "$(grep -c "zone 'tlsopen.test.' (first zone with these settings): its allow-transfer transport tls names no key" "$T/srv.log")" = 1 ] \
+    && ! grep "names no key, and no listener" "$T/srv.log" | grep -qv tlsopen && pass "the log says once that nobody can transfer tlsopen.test, and why" || fail "allow-transfer transport tls without a key: $(grep "transport tls" "$T/srv.log" | head -3)"
 [ "$(ans www.meta.test A)" = "192.0.2.10" ] && pass "database zones answer" || fail "www.meta.test does not answer"
 grep -q "warning:.*PowerDNS accepts either\|warning:.*dynamic update is disabled" "$T/srv.log" && fail "the closing warnings of B2 are still logged" || pass "no B2 'closing' warnings in the log"
 
@@ -223,6 +229,8 @@ xfr_no "meta.test: from 127.0.0.2 signed with another key" meta.test 127.0.0.2 "
 xfr_no "meta.test: a bad signature" meta.test 127.0.0.1 "xfr:$S_OTH"
 xfr_no "noacl.test (no metadata): refused for everybody" noacl.test 127.0.0.1
 xfr_no "noacl.test: signed with xfr" noacl.test 127.0.0.1 "xfr:$S_XFR"
+xfr_ok "file.test takes allow-transfer of options" file.test 127.0.0.1
+perl tests/tsig_query.pl --server 127.0.0.1 --port "$PORT" --name noacl.test --type IXFR --ixfr-serial 1 2>&1 | grep -q "^rcode=5 " && pass "noacl.test: an IXFR over UDP is REFUSED too" || fail "noacl.test: an IXFR over UDP is not REFUSED"
 
 echo "== UPDATE: ALLOW-DNSUPDATE-FROM and TSIG-ALLOW-DNSUPDATE (update-acl-match all)"
 upd_is "meta.test: address only is refused" REFUSED meta.test 127.0.0.1

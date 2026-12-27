@@ -130,14 +130,21 @@ static void test_fi_dag_formatters_and_helpers(void) {
     char rev[256];
     assert(make_reverse_name("192.0.2.1", rev, sizeof(rev)));
     assert(make_reverse_name("2001:db8::1", rev, sizeof(rev)));
-    assert(!make_reverse_name("invalid-ip", rev, sizeof(rev)));
+    /* dig reverses whatever stands between the dots */
+    assert(make_reverse_name("invalid-ip", rev, sizeof(rev)) && strcmp(rev, "invalid-ip.in-addr.arpa") == 0);
+    assert(make_reverse_name("1.2", rev, sizeof(rev)) && strcmp(rev, "2.1.in-addr.arpa") == 0);
+    assert(make_reverse_name("192.0.2.1", rev, sizeof(rev)) && strcmp(rev, "1.2.0.192.in-addr.arpa") == 0);
+    assert(!make_reverse_name("", rev, sizeof(rev)));
+    assert(!make_reverse_name("192.0.2.1", rev, 8));
 
     uint16_t qc = 0;
     assert(is_known_qclass_str("IN", &qc));
     assert(is_known_qclass_str("CH", &qc));
     assert(is_known_qclass_str("HS", &qc));
     assert(is_known_qclass_str("CLASS255", &qc)); /* numeric CLASS form: ANY = 255 */
-    assert(!is_known_qclass_str("ANY", &qc));     /* "ANY" is not a recognised qclass token */
+    assert(is_known_qclass_str("any", &qc) && qc == 255);
+    assert(is_known_qclass_str("NONE", &qc) && qc == 254);
+    assert(is_known_qclass_str("RESERVED0", &qc) && qc == 0);
     assert(!is_known_qclass_str("INVALID", &qc));
 
     assert(is_known_qtype("A"));

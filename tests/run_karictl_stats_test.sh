@@ -150,6 +150,7 @@ dq www.b.example.test A +tcp
 dq nothere.b.example.test A
 dq www.nozone.invalid A
 dq www.nozone.invalid A
+dq b.example.test AXFR              # (no allow-transfer: refused)
 ctl retransfer s.example.test > /dev/null 2>&1
 cp "$T/karidns.conf" "$T/karidns.conf.good"
 echo 'zone "broken.test" { type bogus; };' >> "$T/karidns.conf"
@@ -179,6 +180,10 @@ tot_ref=$(getv 'karidns_responses_total{rcode="REFUSED"}' "$T/all.prom")
 [ "$(getv 'karidns_responses_total{rcode="NXDOMAIN"}' "$T/all.prom")" -ge 1 ] 2>/dev/null && ok "NXDOMAIN counted" || bad "NXDOMAIN not counted"
 [ "$(getv 'karidns_reload_failures_total' "$T/all.prom")" -ge 1 ] 2>/dev/null && ok "the failed reload is counted" || bad "karidns_reload_failures_total"
 [ "$(getv 'karidns_transfer_failures_total' "$T/all.prom")" -ge 1 ] 2>/dev/null && ok "the failed refresh is counted" || bad "karidns_transfer_failures_total"
+xout() { getv "karidns_transfers_out_total{proto=\"tcp\",result=\"$1\"}" "$T/all.prom"; }
+[ "$(xout rejected)" = 1 ] && [ "$(xout done)" = 0 ] && [ "$(xout aborted)" = 0 ] && ok "the refused transfer request is counted" || bad "karidns_transfers_out_total: rejected '$(xout rejected)', done '$(xout done)', aborted '$(xout aborted)'"
+grep -q 'karidns_transfers_out_total{proto="tls"' "$T/all.prom" && bad "transfers over TLS without a TLS listener" || ok "no transfers over TLS without a TLS listener"
+ctl stats -f json --limit 1 | grep -q '"transfers_out":{"tcp":{"done":0,"rejected":1,"aborted":0}}' && ok "... in the JSON form too" || bad "JSON transfers_out: $(ctl stats -f json --limit 1 | grep -o '"transfers_out[^}]*}')"
 nz=$(grep -c '^karidns_zone_serial{' "$T/all.prom")
 [ "$nz" = 2104 ] && ok "every zone once across two pages ($nz karidns_zone_serial series)" || bad "zone series: $nz (wanted 2104)"
 grep '^karidns_zone_serial{' "$T/all.prom" | sed 's/^karidns_zone_serial{zone="\([^"]*\)",view="\([^"]*\)".*/\2 \1/' > "$T/order.txt"

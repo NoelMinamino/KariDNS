@@ -413,7 +413,9 @@ fi
 
 echo "=== Task 8: Plain HTTP / DoH GET Method with Large URL Query Parameters ==="
 echo -n "Test 8.1: +http-plain-get handles large padded query without header truncation ... "
-OUT_DOH_GET=$("$DAG" @127.0.0.1 -p $PORT example.com A +http-plain-get +padding=1500 +timeout=10 2>&1 || true)
+# (two options of 512 octets and +padding: a query of more than 1500 octets; +padding itself ends at 512, as in dig)
+HEX512=$(printf '%01024d' 0)
+OUT_DOH_GET=$("$DAG" @127.0.0.1 -p $PORT example.com A +http-plain-get "+ednsopt=65001:$HEX512" "+ednsopt=65002:$HEX512" +padding=512 +timeout=10 2>&1 || true)
 if echo "$OUT_DOH_GET" | grep -q "192\.0\.2\.1" || echo "$OUT_DOH_GET" | grep -q "NOERROR"; then
     echo "OK"
 else

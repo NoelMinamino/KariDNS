@@ -1923,6 +1923,22 @@ static void test_rrl_slip_malformed_question(void) {
     assert(n == qend + opt_len && (buf[2] & 0x02));
     assert(buf[4] == 0 && buf[5] == 1 && buf[6] == 0 && buf[7] == 0 && buf[10] == 0 && buf[11] == 1);   /* QD 1, AN 0, AR 1 */
     assert(memcmp(buf + qend, q.b + opt_off, opt_len) == 0);
+    /* a client that sent a client cookie alone: BADCOOKIE (AA, AD and TC off) when the OPT has a server cookie, else TC=1; TC=1 also when all-per-second is the limit */
+    for (int c = 0; c < 3; c++) {
+        uint8_t o[4 + 24] = { 0, 10, 0, (uint8_t)(c == 1 ? 8 : 24) };
+        put_hdr(&q, 0x4592, 0x85A0, 1, 0, 0, 1);
+        put_question(&q, "www.example.", 1, 1);
+        put_opt(&q, 0, 0, 0, o, 4 + o[3]);
+        memcpy(buf, q.b, q.n);
+        t_query_rrl_info.cookie = QE_RRL_COOKIE_CLIENT;
+        t_query_rrl_info.slip_tc = c == 2;
+        n = dns_rrl_slip_response(buf, q.n, sizeof(buf));
+        assert(n == q.n);
+        if (c == 0) assert((buf[2] & 0x06) == 0 && (buf[3] & 0x2F) == 7 && buf[qend + 5] == 1);
+        else assert((buf[2] & 0x02) && (buf[3] & 0x0F) == 0 && buf[qend + 5] == 0);
+    }
+    t_query_rrl_info.cookie = QE_RRL_COOKIE_NONE;
+    t_query_rrl_info.slip_tc = false;
     /* a response shorter than a header is returned as it is */
     assert(dns_rrl_slip_response(buf, 5, sizeof(buf)) == 5);
     printf("  -> RRL slip malformed question passed.\n");

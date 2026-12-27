@@ -107,6 +107,11 @@ bool tls_back_renew(tls_back_t *b, const tls_query_t *q);
 /* The one end of a query: its answer (12 to TLS_FRAME_MAX octets), or none (msg NULL).  false: no room, ask again when there is (never directly after tls_back_next() gave the query).
  * true: done, also when it was dropped because its connection is gone */
 bool tls_back_end(tls_back_t *b, const tls_query_t *q, const uint8_t *msg, size_t len);
+/* The other end of a query: the answer is a zone transfer, whose messages come through this channel (dns_tls_xfer.h) under this number.  1: said; 0: its connection is gone, and karidns-tls never
+ * hears of the channel; -1: no room, as with false above */
+int tls_back_xfer(tls_back_t *b, const tls_query_t *q, uint32_t channel, uint32_t use);
+/* A rule that is looked after elsewhere (dns_tls_xfer.h) was broken: as if it had been found here */
+void tls_back_break(tls_back_t *b, tls_broken_t why);
 /* karidns-tls sends what is queued and closes: the end of all queries of the connection.  Only for one in UP */
 void tls_back_close(tls_back_t *b, uint32_t slot, uint64_t gen);
 

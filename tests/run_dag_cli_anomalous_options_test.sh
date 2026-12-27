@@ -72,15 +72,11 @@ run_expect_fail "Reject non-existent +badoption" @127.0.0.1 -p $PORT example.com
 # 2. Missing values on options requiring values
 run_expect_fail "Reject +subnet= without value" @127.0.0.1 -p $PORT example.com A +subnet=
 run_expect_fail "Reject +timeout= without value" @127.0.0.1 -p $PORT example.com A +timeout=
-run_expect_fail "Reject +bufsize= without value" @127.0.0.1 -p $PORT example.com A +bufsize=
-run_expect_fail "Reject +split= without value" @127.0.0.1 -p $PORT example.com A +split=
 run_expect_fail "Reject +tries= without value" @127.0.0.1 -p $PORT example.com A +tries=
 run_expect_fail "Reject +retry= without value" @127.0.0.1 -p $PORT example.com A +retry=
 run_expect_fail "Reject +tcp-mss= without value" @127.0.0.1 -p $PORT example.com A +tcp-mss=
 run_expect_fail "Reject +tcp-window= without value" @127.0.0.1 -p $PORT example.com A +tcp-window=
 run_expect_fail "Reject +qid= without value" @127.0.0.1 -p $PORT example.com A +qid=
-run_expect_fail "Reject +fuzztime= without value" @127.0.0.1 -p $PORT example.com A +fuzztime=
-run_expect_fail "Reject +ednsflags= without value" @127.0.0.1 -p $PORT example.com A +ednsflags=
 
 # 3. Invalid subnet syntax
 run_expect_fail "Reject +subnet with invalid IPv4 octets" @127.0.0.1 -p $PORT example.com A +subnet=999.999.999.999/24
@@ -102,6 +98,47 @@ run_expect_fail "Reject TSIG and SIG0 specified together" @127.0.0.1 -p $PORT ex
 
 # 6. Invalid EDNS Option hex format
 run_expect_fail "Reject invalid ednsopt hex string" @127.0.0.1 -p $PORT example.com A +ednsopt=65001:ZZZZ_NOT_HEX
+
+# 7. Values dig 9.20 reads as numbers (statuses and words as measured with dig 9.20.31).  Nothing listens on the port: a value
+# that is taken ends with 9 (no server), one that is not ends before any query.
+# status WANT WORDS ARGS
+run_status() {
+    TEST_COUNT=$((TEST_COUNT + 1))
+    local want="$1" words="$2"
+    shift 2
+    echo -n "Test $TEST_COUNT: $* ends with $want ... "
+    local rc=0
+    "$DAG" -r @127.0.0.1 -p $PORT example.com A +tcp +tries=1 +time=1 "$@" > "$TMP_DIR/out.txt" 2>&1 || rc=$?
+    if [ "$rc" -eq "$want" ] && grep -q -- "$words" "$TMP_DIR/out.txt"; then
+        echo "OK"
+    else
+        echo "FAIL (status $rc, wanted $want and '$words')"
+        cat "$TMP_DIR/out.txt" >&2
+        FAILED=$((FAILED + 1))
+    fi
+}
+for a in +time=65536:timeout +time=-1:timeout +time=x:timeout +time=1x:timeout +ti=+1:timeout +tries=x:tries +tries=4294967296:tries \
+         +retry=4294967295:retries +ndots=65536:ndots "+bufsize=65536:buffer size" "+bufsize=-100:buffer size" +edns=256:edns \
+         +ednsflags=65536:ednsflags +padding=513:padding +split=1024:split +qid=65536:qid +opcode=16:opcode +opcode=RESERVED4:opcode \
+         +fuzztime=4294967296:fuzztime; do
+    run_status 10 "Couldn't parse ${a#*:}" "${a%%:*}"
+done
+run_status 10 "ednsopt no code point" +ednsopt
+run_status 10 "ednsopt no code point" +ednsopt=
+for o in +time +tries +retry +ndots +qid +opcode; do run_status 1 "Invalid option: $o" "$o="; done
+run_status 1 "Couldn't parse port number" -p x
+run_status 1 "Couldn't parse port number" -p 65536
+run_status 1 "Couldn't parse port number" -b "127.0.0.1#65536"
+run_status 1 "Couldn't parse serial number" IXFR=x
+run_status 1 "Couldn't parse serial number" -t ixfr=-1
+run_status 1 "bad edns code point: 65536" +ednsopt=65536
+run_status 1 "bad hex encoding" +ednsopt=65001:abc
+for o in +time=65535 +tries=4294967295 +retry=4294967294 +split= +fuzztime= +edns= +ednsflags=0x10 +padding= +opcode=reserved3 \
+         +ednsopt=65001: ; do
+    run_status 9 "no servers could be reached" "$o" +tries=1   # (the last +tries counts)
+done
+run_status 9 "udp: 1232" +bufsize= +qr
+run_status 9 "; NSID" +ednsopt=nsid +qr
 
 if command -v perl >/dev/null 2>&1; then
     echo "=== 2. Testing YAML Output Escaping of Special Characters ==="

@@ -319,7 +319,9 @@ before the first datagram is read; its UDP sockets may only receive; no child
 processes, no core file, no tracing
 .br
 \fITrusted with:\fR who may control the server: it has the key of this server
-and the list of peers. It has no descriptor of the Backend yet (0.8)
+and the list of peers. To the Backend it has two pipes, which carry nothing but
+requests and answers; the Backend looks at the rights and at
+\fBpermissions\-ceiling\fR again
 .TP 8
 \fBkaridns\-ctrl\-tx\fR
 \fICapability mode:\fR no: a UDP socket cannot send to an address in capability
@@ -1585,6 +1587,24 @@ transfers the split form without a message; \fBkaricheck zone\fR warns with the
 file and line (\fBa character\-string of more than 255 octets ... BIND rejects
 this\fR).
 .IP \(bu 2
+\fBThe same record twice\fR (RFC 2181 \[u00A7]5): a record that a zone brings
+more than once is one record: it is answered and transferred once, whether it
+comes from a zone file (also by \fB$GENERATE\fR), a transfer, a dynamic update
+or a database, as with BIND 9.20. Two records are the same when name, type,
+class and RDATA are equal, however they are written. Upper and lower case of a
+domain name in the RDATA make no difference for the types whose canonical form
+ignores them (RFC 4034 \[u00A7]6.2: \fBNS\fR, \fBMX\fR, \fBCNAME\fR, \fBPTR\fR,
+\fBSRV\fR, ..., not \fBHTTPS\fR, \fBSVCB\fR and \fBLP\fR); the first spelling is
+kept. Records that different clients see (location, tag, time stamp) stay
+apart. The TTL does not make another record: \fBthe lowest one counts\fR (RFC
+2181 \[u00A7]5.2), where BIND 9.20 takes that of the first or of the last
+line. \fBcheck\-dup\-records\fR reports such records. \fBmax\-records\fR counts
+a record once and \fBmax\-records\-per\-type\fR each time a zone file or a
+transfer brings it, both as in BIND; a zone file with more than twice as many
+records as \fBmax\-records\fR (above 65536: with 65536 more) is refused while it
+is read, whatever they are. The copy of a zone that 0.7 wrote into the zone
+store is served as it is until the zone changes.
+.IP \(bu 2
 \fBSingleton types\fR: \fBRESINFO\fR (RFC 9606 \[u00A7]3; BIND marks it
 \fBDNS_RDATATYPEATTR_SINGLETON\fR) may have only one record at a name. Two
 records with different RDATA at one name refuse the zone (BIND: \fBmultiple RRs
@@ -1615,9 +1635,11 @@ and transferred with the letters as written (RFC 4343 \[u00A7]4.1), for every
 type, from a zone file and from a database alike. The only exception is name
 compression (types NS, CNAME, PTR, MX, SOA, MINFO and the owner): a name that is
 compressed against an earlier name of the same message that differs only in case
-shows the case of the earlier one, as RFC 4343 \[u00A7]4.1 allows. The
-lower-case form of RFC 4034 \[u00A7]6.2 is used only where DNSSEC needs the
-canonical form (ZONEMD digests, UPDATE and IXFR comparisons, \fBkaricheck\fR).
+shows the case of the earlier one, as RFC 4343 \[u00A7]4.1 allows. A zone
+transfer (AXFR, IXFR) is different: every name in it has the letters of the zone
+(RFC 5936 \[u00A7]3.4). The lower-case form of RFC 4034 \[u00A7]6.2 is used only
+where DNSSEC needs the canonical form (ZONEMD digests, UPDATE and IXFR
+comparisons, \fBkaricheck\fR).
 .IP \(bu 2
 \fBClasses\fR: \fBIN\fR (the default when the class is omitted), \fBCH\fR,
 \fBHS\fR and \fBCLASSnn\fR are kept with the record. The server answers queries
@@ -2016,6 +2038,16 @@ have different TTLs, as it does from tinydns (\fB+www:192.0.2.1:300\fR and
 unrestricted and a restricted RR of one name and type with different TTLs). A
 zone without such RRs is unchanged. The rule is the same for zone files,
 database zones and zones received from a primary.
+.IP \(bu 2
+\fBWhat a client does not see is not there for it on any way.\fR An ALIAS that
+it does not see is not expanded, an NS record that it does not see brings no
+glue, an RRSIG record that it does not see does not come with the RRset, and a
+name that has only hidden names below it does not exist (NXDOMAIN, or the answer
+of a wildcard). One limit: when the first 1000 records below a name are all
+hidden, the search ends there and the answer is NOERROR without data. In a zone
+with NSEC or NSEC3 records a name with hidden names below it exists for
+everybody (NOERROR without data): the signed records say so, and a validating
+resolver would refuse another answer.
 .IP \(bu 2
 \fBCache.\fR A zone with restricted RRs is never served from the response cache,
 so the answer cannot be shared between clients.

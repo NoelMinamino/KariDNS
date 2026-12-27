@@ -2243,7 +2243,8 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
     const char *raw = in->raw_text;
     bool has_soa = false;
     int soa_count = 0; /* [T3] SOA重複検出用 */
-    int soa_plain_count = 0; /* B8t-1: apex SOA RRs that every client sees (no location, time stamp or tag) */
+    int soa_plain_count = 0; /* B8t-1: apex SOA RRs that every client sees (no location, time stamp or tag); the same RR again is one RR (RFC 2181 section 5) */
+    const dns_record_t *soa_plain = NULL;
     bool has_apex_ns = false;
 
     if (arena->is_tinydns_format) {
@@ -2327,7 +2328,9 @@ void zone_lint_records(const zone_arena_t *arena, const zone_lint_in_t *in, kc_t
             has_soa = true;
             /* [T3] SOA重複検出: apexに2度以上の SOAは破損ゾーンファイル */
             soa_count++;
-            if (!dns_record_is_restricted(&arena->records[i])) soa_plain_count++;
+            if (!dns_record_is_restricted(&arena->records[i]) && !(soa_plain && !in->soa_rows && compare_records(soa_plain, &arena->records[i], true))) {
+                if (soa_plain_count++ == 0) soa_plain = &arena->records[i];
+            }
         }
         if (tcode == 2 && domain_names_match_ci(arena->records[i].name, domain)) {
             has_apex_ns = true;

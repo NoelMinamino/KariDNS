@@ -278,10 +278,7 @@ acl_entry_t *acl_list_parse(char **acl_list, int count) {
     for (int i = 0; i < count; i++) {
         char *rule = acl_list[i];
         if (!rule) continue;
-        bool is_deny = (rule[0] == '!');
-        const char *target = is_deny ? rule + 1 : rule;
-        entries[i].is_deny = is_deny;
-        cidr_entry_parse(&entries[i].cidr, target);
+        cidr_entry_parse(&entries[i].cidr, acl_rule_split(rule, &entries[i].is_deny));
     }
     return entries;
 }

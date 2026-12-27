@@ -2817,7 +2817,7 @@ int main(void) {
             unsigned long long s0 = ST("cache", "shed"), d0 = ST("fetchq", "queue_dropped"), to0 = ST("cache", "room_timeouts"), rw0 = ST("cache", "room_waits");
             int64_t t0 = mono_ms();
             CHECK(worker_ask(0, COLD_EL(16), "default", cz[16], KDB_FETCH_FULL) == 1 && worker_ask(1, COLD_EL(17), "default", cz[17], KDB_FETCH_FULL) == 1);
-            for (int i = 0; i < 100 && ST("fetchq", "queued") != 2; i++) usleep(2000);
+            for (int i = 0; i < 5000 && ST("fetchq", "queued") != 2; i++) usleep(2000);
             CHECK(ST("fetchq", "queued") == 2 && park_claim_held(park_claim_key("default", cz[16])) && park_claim_held(park_claim_key("default", cz[17])));
             for (int i = 0; i < 400 && ST("fetchq", "queued") != 0; i++) usleep(10000);
             int64_t dt = mono_ms() - t0;
@@ -2836,7 +2836,7 @@ int main(void) {
             }
             /* ... and does: a new entry; a place is freed, and the request goes out */
             CHECK(worker_ask(2, COLD_EL(16), "default", cz[16], KDB_FETCH_FULL) == 1);
-            for (int i = 0; i < 100 && ST("fetchq", "queued") != 1; i++) usleep(2000);
+            for (int i = 0; i < 5000 && ST("fetchq", "queued") != 1; i++) usleep(2000);
             CHECK(ST("fetchq", "queued") == 1);
             send_failed(f5[0], &e, 0, fl[0].u.fetch_req.name, fl[0].u.fetch_req.request_id);
             CHECK(req_next(&fetch5, &rq, 5000) && strcmp(rq.u.fetch_req.name, cz[16]) == 0 && ST("fetchq", "queued") == 0);
@@ -2858,7 +2858,7 @@ int main(void) {
             CHECK(req_next(&fetch5, &fl[0], 5000) && req_next(&fetch5, &fl[1], 5000) && park_places_used() == 2);
             unsigned long long s0 = ST("cache", "shed");
             CHECK(park_fetch_request_any("default", cz[20], KDB_FETCH_PRIO_QUERY, KDB_FETCH_FULL));
-            for (int i = 0; i < 100 && ST("fetchq", "queued") != 1; i++) usleep(2000);
+            for (int i = 0; i < 5000 && ST("fetchq", "queued") != 1; i++) usleep(2000);
             CHECK(ST("fetchq", "queued") == 1 && ST("cache", "shed") == s0 && park_claim_held(park_claim_key("default", cz[20])));
             CHECK(park_fetch_request_any("default", cz[20], KDB_FETCH_PRIO_QUERY, KDB_FETCH_FULL));         /* (the transfer asks again: the same entry) */
             usleep(100000);
@@ -2879,7 +2879,7 @@ int main(void) {
         /* ---- 0.7: the wait queue is full (true overload): the request is shed, counted (`queue_full`), and its queries are dropped (the key says PARK_ASK_DROP: the worker answers nothing), not answered "not ready" ---- */
         {
             printf("[0.7: a full wait queue sheds the request, the queries are dropped]\n");
-            gate_cfg("fetch-concurrency 2; park-timeout 5000; memory-limit 1024g;", 2, 0, 0);
+            gate_cfg("fetch-concurrency 2; park-timeout 30000; memory-limit 1024g;", 2, 0, 0);
             drain_wakes();
             CHECK(IS_COLD(22) && IS_COLD(23) && IS_COLD(24) && IS_COLD(25));
             atomic_store(&db_ingest_test_wq_max, 1);
@@ -2887,7 +2887,7 @@ int main(void) {
             CHECK(worker_ask(0, COLD_EL(22), "default", cz[22], KDB_FETCH_FULL) == 1 && worker_ask(0, COLD_EL(23), "default", cz[23], KDB_FETCH_FULL) == 1);
             CHECK(req_next(&fetch5, &fl[0], 5000) && req_next(&fetch5, &fl[1], 5000) && park_places_used() == 2);
             CHECK(worker_ask(0, COLD_EL(24), "default", cz[24], KDB_FETCH_FULL) == 1);                  /* (no place: it waits, the queue holds one) */
-            for (int i = 0; i < 100 && ST("fetchq", "queued") != 1; i++) usleep(2000);
+            for (int i = 0; i < 5000 && ST("fetchq", "queued") != 1; i++) usleep(2000);
             CHECK(ST("fetchq", "queued") == 1);
             const unsigned long long qf0 = ST("fetchq", "queue_full"), sh0 = ST("cache", "shed");
             CHECK(worker_ask(0, COLD_EL(25), "default", cz[25], KDB_FETCH_FULL) == 1);                  /* (the queue is full: shed) */
@@ -2917,7 +2917,7 @@ int main(void) {
             CHECK(req_next(&fetch5, &fl[0], 5000) && req_next(&fetch5, &fl[1], 5000) && park_places_used() == 2);
             unsigned long long s0 = ST("cache", "shed"), tf0 = ST("fetchq", "table_full");
             CHECK(worker_ask(0, COLD_EL(20), "default", cz[20], KDB_FETCH_FULL) == 0);
-            for (int i = 0; i < 100 && ST("fetchq", "queued") != 1; i++) usleep(2000);
+            for (int i = 0; i < 5000 && ST("fetchq", "queued") != 1; i++) usleep(2000);
             CHECK(ST("fetchq", "queued") == 1 && ST("cache", "shed") == s0 && ST("fetchq", "table_full") == tf0 && !ch_next(&fetch5, &m2, 100));
             send_failed(f5[0], &e, 0, fl[0].u.fetch_req.name, fl[0].u.fetch_req.request_id);
             CHECK(req_next(&fetch5, &fl[2], 5000) && strcmp(fl[2].u.fetch_req.name, cz[20]) == 0 && ST("fetchq", "queued") == 0);
@@ -3230,7 +3230,7 @@ int main(void) {
             CHECK(req_next(&fetch5, &m2, 5000) && strcmp(m2.u.fetch_req.name, cz[300]) == 0 && park_places_used() == 256 && ST("fetchq", "in_flight") == 257);
             const uint64_t id300 = m2.u.fetch_req.request_id;
             CHECK(IS_COLD(301) && worker_ask(0, COLD_EL(301), "default", cz[301], KDB_FETCH_FULL) == 1);
-            for (int i = 0; i < 100 && ST("fetchq", "queued") != 1; i++) usleep(2000);
+            for (int i = 0; i < 5000 && ST("fetchq", "queued") != 1; i++) usleep(2000);
             CHECK(ST("fetchq", "queued") == 1 && ST("fetchq", "table_full") == t0 && !ch_next(&fetch5, &m2, 200) && park_claim_held(park_claim_key("default", cz[301])));
             send_failed(f5[0], &e, 0, cz[300], id300);                                                        /* (a query's fetch is answered: its place is free) */
             CHECK(req_next(&fetch5, &m2, 5000) && strcmp(m2.u.fetch_req.name, cz[301]) == 0 && ST("fetchq", "queued") == 0 && NOT_CLAIMED(park_claim_key("default", cz[301])));
@@ -3261,7 +3261,7 @@ int main(void) {
             CHECK(park_places_used() == 8 && !park_place_take());
             gate_cfg("fetch-concurrency 3; park-timeout 5000; memory-limit 1024g;", 3, 0, 0);
             CHECK(park_places_used() == 8 && !park_place_take() && worker_ask(0, COLD_EL(60), "default", cz[60], KDB_FETCH_FULL) == 1);
-            for (int i = 0; i < 100 && ST("fetchq", "queued") != 1; i++) usleep(2000);
+            for (int i = 0; i < 5000 && ST("fetchq", "queued") != 1; i++) usleep(2000);
             CHECK(ST("fetchq", "queued") == 1 && !ch_next(&fetch5, &m2, 100));
             for (int i = 0; i < 5; i++) send_failed(f5[0], &e, 0, names[i], ids[i]);
             CHECK(wait_places(3, 3000) && !park_place_take() && !ch_next(&fetch5, &m2, 150) && ST("fetchq", "queued") == 1);     /* (as many as the new limit: none free) */

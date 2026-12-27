@@ -1,4 +1,4 @@
-.TH KARICTL 8 "2026-12-26" "KariDNS" "KariDNS Manual"
+.TH KARICTL 8 "2026-12-27" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karictl.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karictl \- Remote Control and Management Utility for KariDNS
@@ -344,13 +344,15 @@ Every \fBERROR\fR reply makes \fBkarictl\fR exit with status 3.
 Stop the \fBkaridns\fR daemon.
 .TP 8
 \fBnotify <zone> [view]\fR
-Send DNS NOTIFY messages for \fB<zone>\fR now: to the \fBalso\-notify\fR servers
-and to the addresses of the zone's apex NS hosts, except the host named in the
-SOA MNAME field (RFC 1996 \[u00A7]3.2). Zones served from a database are found
-too; one that is hidden by a configured zone of the same name answers \fBERROR
-zone is not served from the database ...\fR, and one with no version loaded
-(rejected before any was applied) \fBERROR the zone has no version loaded from
-the database ...\fR. A database zone whose data \fBmemory\-limit\fR took out of
+Send DNS NOTIFY messages for \fB<zone>\fR now, before those of other zones that
+wait for \fBnotify\-rate\fR (inside \fBnotify\-delay\fR it answers \fBOK (sent
+when notify\-delay is over)\fR): to the \fBalso\-notify\fR servers and to the
+addresses of the zone's apex NS hosts, except the host named in the SOA MNAME
+field (RFC 1996 \[u00A7]3.2). Zones served from a database are found too; one
+that is hidden by a configured zone of the same name answers \fBERROR zone is
+not served from the database ...\fR, and one with no version loaded (rejected
+before any was applied) \fBERROR the zone has no version loaded from the
+database ...\fR. A database zone whose data \fBmemory\-limit\fR took out of
 memory is sent from the apex the server keeps for it (the answer is \fBOK (the
 zone is not in memory: sent from its apex)\fR); a name server whose address the
 apex does not give is sent to once the zone that holds the address has been
@@ -570,33 +572,42 @@ outside every zone, FORMERR, NOTIMP, ...) belong to no zone: they are in
 \fBkaridns_unzoned_responses_total{rcode}\fR, and
 \fBkaridns_responses_total{rcode}\fR is the zones' responses plus
 those. \fBkaridns_queries_total{proto}\fR counts the queries answered for a
-zone. \fBstats <zone> [view]\fR prints one zone (the same as \fBobservatory
-<zone>\fR, without the other zones). Without a zone name every zone is listed,
-fetched in pages of 2000 (the server never builds one reply with all zones) in
-the order of its zone tables (the order of the names' hashes, not alphabetical;
-a zone added or removed while the listing runs may or may not be
-seen). \fB\-\-zones PATTERN\fR lists only the zones whose name matches the glob
-(\fB*\fR, \fB?\fR, \fB[a\-z]\fR, at most four \fB*\fR; case-insensitive;
-\fBexample.*\fR matches \fBexample.test.\fR), \fB\-\-limit N\fR stops after N
-zones and, if there are more, ends the output with \fB# more zones: karictl
-stats \-\-after <cursor>\fR (JSON: \fB"more":true,"after":"<cursor>"\fR), and
-\fB\-\-after CURSOR\fR continues there. A cursor is a position in the server's
-zone tables, so a page costs the server the page, not the number of zones (at
-most 65536 table slots are looked at for one page; a glob that matches little
-gives short pages that karictl asks for one after the other). A cursor from
-before a reload that rebuilt the tables is refused (\fBcursor is stale\fR, exit
-3); a text listing that meets this while it runs starts again (up to three
-times), a JSON listing, which is written as it comes, stops with the error. The
-totals of the zones' counters in the server part (queries by transport, NODATA,
-EDNS, NOTIFY, transfers) are summed with one walk of all zones per command (see
-the release notes for the time at 1,000,000 zones). Values with white space are
-refused (write a space in a name as \fB\e032\fR). The text format is valid
-exposition format whatever the number of zones: karictl collects the zones first
-(184 bytes and the zone name, about 25 bytes, per zone: about 210 MB for
-1,000,000 zones; use \fB\-\-zones\fR and \fB\-\-limit\fR to bound it) and writes
-every metric family once, in one piece, with \fB# HELP\fR and \fB# TYPE\fR
-once. \fB\-f json\fR is written as the pages come and keeps nothing. The command
-needs the read permission of a restricted control key, like \fBobservatory\fR.
+zone. \fBkaridns_transfers_out_total{proto,result}\fR (0.8; in JSON
+\fBtransfers_out\fR \fB{"tcp":{"done":N,"rejected":N,"aborted":N}}\fR) counts
+the requests of others for an AXFR or IXFR, for the whole server: \fBdone\fR
+(the zone, the differences, or the one SOA that says that the client is up to
+date), \fBrejected\fR (an error answer, whatever the reason:
+\fBallow\-transfer\fR, TSIG, \fBtransfers\-out\fR, a malformed request, a zone
+that is not here or has no data) and \fBaborted\fR (cut short: the client went
+away or a time limit ended it). An IXFR over UDP is not among
+them. \fBproto="tls"\fR is there with a DNS-over-TLS listener. \fBstats <zone>
+[view]\fR prints one zone (the same as \fBobservatory <zone>\fR, without the
+other zones). Without a zone name every zone is listed, fetched in pages of 2000
+(the server never builds one reply with all zones) in the order of its zone
+tables (the order of the names' hashes, not alphabetical; a zone added or
+removed while the listing runs may or may not be seen). \fB\-\-zones PATTERN\fR
+lists only the zones whose name matches the glob (\fB*\fR, \fB?\fR,
+\fB[a\-z]\fR, at most four \fB*\fR; case-insensitive; \fBexample.*\fR matches
+\fBexample.test.\fR), \fB\-\-limit N\fR stops after N zones and, if there are
+more, ends the output with \fB# more zones: karictl stats \-\-after <cursor>\fR
+(JSON: \fB"more":true,"after":"<cursor>"\fR), and \fB\-\-after CURSOR\fR
+continues there. A cursor is a position in the server's zone tables, so a page
+costs the server the page, not the number of zones (at most 65536 table slots
+are looked at for one page; a glob that matches little gives short pages that
+karictl asks for one after the other). A cursor from before a reload that
+rebuilt the tables is refused (\fBcursor is stale\fR, exit 3); a text listing
+that meets this while it runs starts again (up to three times), a JSON listing,
+which is written as it comes, stops with the error. The totals of the zones'
+counters in the server part (queries by transport, NODATA, EDNS, NOTIFY,
+transfers) are summed with one walk of all zones per command (see the release
+notes for the time at 1,000,000 zones). Values with white space are refused
+(write a space in a name as \fB\e032\fR). The text format is valid exposition
+format whatever the number of zones: karictl collects the zones first (184 bytes
+and the zone name, about 25 bytes, per zone: about 210 MB for 1,000,000 zones;
+use \fB\-\-zones\fR and \fB\-\-limit\fR to bound it) and writes every metric
+family once, in one piece, with \fB# HELP\fR and \fB# TYPE\fR once. \fB\-f
+json\fR is written as the pages come and keeps nothing. The command needs the
+read permission of a restricted control key, like \fBobservatory\fR.
 .RS 8
 .PP
 .RS 2
@@ -729,9 +740,15 @@ more would only hold more of the asynchronous threads. A loss, in
 \fBipc.dropped.total\fR; per plugin in \fBkarictl plugins\fR
 (\fBdropped_cap\fR), and one WARNING a minute names the zone
 .TP 8
+\fBipc.worker.notify.answer_dropped\fR, \fBipc.router.notify.dropped\fR
+answers to NOTIFY messages that did not reach the thread that matches them, and
+NOTIFY messages that a socket did not take (0.8): the NOTIFY is sent again after
+a while (5 seconds by default), so the secondary gets it twice, or later; not in
 \fBipc.dropped.total\fR
-the sum of all of them but \fBspilled\fR, \fBcut\fR, the two \fBretried\fR and
-\fBadmit.paused\fR / \fBadmit.paused_ms\fR
+.TP 8
+\fBipc.dropped.total\fR
+the sum of all of them but \fBspilled\fR, \fBcut\fR, the two \fBretried\fR,
+\fBadmit.paused\fR / \fBadmit.paused_ms\fR and the two \fBnotify\fR counters
 .PP
 After the totals come the queries that each Frontend router read from its UDP
 sockets and handed to the workers, as lines \fBipcrouter.<n>.queries=<number>\fR
@@ -823,8 +840,8 @@ read permission of a restricted control key. In \fBstats\fR they are the
 .RS 8
 .PP
 .TS
-lbw(31) lbw(32)
-lw(31) lw(32).
+lbw(23) lbw(40)
+lw(23) lw(40).
 \&Name	\&Meaning
 _
 \&\fBtls.running\fR	T{
@@ -834,7 +851,9 @@ T}
 connections open now, those in their handshake included (\fBtls\-clients\fR is
 the limit)
 T}
-\&\fBtls.accepted\fR, \fBtls.refused\fR	T{
+T{
+\fBtls.accepted\fR, \fBtls.refused\fR
+T}	T{
 connections accepted, and of them those closed at once: \fBtls\-clients\fR were
 open, or \fBkaridns\-tls\fR did not run
 T}
@@ -854,6 +873,11 @@ T}
 \&\fBtls.handshake_cpu_ms\fR	T{
 the CPU time of all handshakes, in milliseconds
 T}
+\&\fBtls.transfers\fR	T{
+zone transfers to secondaries that run over TLS now (32 at
+most). \fBkaridns_transfers_out_total{proto="tls"}\fR in \fBstats\fR counts what
+became of them
+T}
 \&\fBtls.updates_refused\fR	T{
 dynamic updates answered with SERVFAIL because too many waited, or one waited
 too long
@@ -864,7 +888,9 @@ T}
 \&\fBtls.channel_full\fR	T{
 connections closed because \fBkaridns\-tls\fR did not take them in time
 T}
-\&\fBtls.reloads\fR, \fBtls.reload_errors\fR	T{
+T{
+\fBtls.reloads\fR, \fBtls.reload_errors\fR
+T}	T{
 certificates loaded and refused, those of the start included
 T}
 \&\fBtls.listeners_down\fR	T{
@@ -894,7 +920,9 @@ T}
 queries that got no end, whose connection was closed: a defect of the server,
 always 0 (report it)
 T}
-\&\fBtls.down_why\fR, \fBtls.down_detail\fR	T{
+T{
+\fBtls.down_why\fR, \fBtls.down_detail\fR
+T}	T{
 why \fBkaridns\-tls\fR ended last, as numbers; \fBstatus\fR says it in words. 0:
 never
 T}
@@ -2176,7 +2204,9 @@ thread of their own, not on the one that answers the fetches and the lookups): 1
 when it runs; the share of the last second it was busy, the entries it applied a
 second in that second, the pages that wait for it now (a ring of 8; the thread
 that reads the stream stops reading when it is full), the wall time of the apply
-of an entry (records in groups of up to 32) in the last second that had entries
+of an entry (records in groups of up to 32) in the last second that had
+entries. \fB.busy_pct\fR counts the time it waits for the disk at the end of a
+batch: near 100 on a slow disk is no load of the CPU
 .TP 8
 \fBstore.recon.thread_entries\fR, \fB.thread_pages\fR, \fB.ring_full_stops\fR
 Since the start: entries and pages the thread applied; how often the thread that

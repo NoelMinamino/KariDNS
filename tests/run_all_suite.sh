@@ -83,6 +83,12 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${ROOT_DIR}" || exit 1
+# the port windows that the run claims and the lock of the loopback aliases (kari_suite_claim, kari_alias_lock)
+# (its umask is for the test scripts, which source it themselves; KARI_SUITE_RUNNER: no word about a port window of this script)
+_umask=$(umask)
+KARI_SUITE_RUNNER=1
+. "${SCRIPT_DIR}/lib_proc.sh"
+umask "${_umask}"
 
 LOG_DIR="${ROOT_DIR}/tests/.test_logs"
 mkdir -p "${LOG_DIR}"
@@ -337,6 +343,9 @@ done
 # (cleanup_stale_processes) runs only when nothing else is running: at the
 # start, at the end, around serial tests and, with -j 1, between all tests.
 # KARI_PORT_BASE_MIN in the environment moves the windows (two suites on one host, e.g. two CI-like runs of agents on a shared build host)
+# The run claims its windows as a script's own one is (/tmp/kari-ports, tests/lib_proc.sh), so two suites on one host never share a port: without this variable
+# the next free base from 20000 is taken, with it a base that a living suite or script holds is an error (see "claims its windows" below).
+KARI_PORT_BASE_GIVEN="${KARI_PORT_BASE_MIN:-}"
 KARI_PORT_BASE_MIN="${KARI_PORT_BASE_MIN:-20000}"
 KARI_PORT_SLOT_SPAN=1000
 # 20000 + 29 * 1000 + 999 = 48999: below the IANA dynamic range (49152 ..), but inside the ephemeral range of FreeBSD (net.inet.ip.portrange.first
@@ -348,19 +357,6 @@ KARI_MAX_JOBS=29
 # and their PostgreSQL clusters (KARI_PORT_BASE + 999 of a slot: "bind: Address already in use" at -j 4)
 KARI_PORT_EXTRA_BASE=$((KARI_PORT_BASE_MIN + KARI_MAX_JOBS * KARI_PORT_SLOT_SPAN))
 export KARI_PORT_EXTRA_BASE
-# The highest port a test binds: the end of the extra windows (the fixed and PID-derived ports of the scripts stay below 57000 with the
-# default KARI_PORT_BASE_MIN).  An ephemeral range that starts at or below it lets a client's source port be a test server's port: the client
-# connects to itself and reads back its own query (CI flake row 85).  The CI VMs move the range up (tests/ci_portrange.sh); elsewhere it is
-# said here, not changed.
-KARI_TEST_PORT_MAX=$((KARI_PORT_EXTRA_BASE + 8 * KARI_PORT_SLOT_SPAN - 1))
-[ "$KARI_TEST_PORT_MAX" -lt 56999 ] && KARI_TEST_PORT_MAX=56999
-_eph_first=$(sysctl -n net.inet.ip.portrange.first 2>/dev/null || true)
-case "$_eph_first" in
-    ''|*[!0-9]*) ;;
-    *) if [ "$_eph_first" -le "$KARI_TEST_PORT_MAX" ]; then
-           echo "WARNING: net.inet.ip.portrange.first is $_eph_first, at or below the highest test port ($KARI_TEST_PORT_MAX): a client's source port can be a test server's port (a self-connect that reads back its own query, CI flake row 85); the CI VMs set it to 60000 (tests/ci_portrange.sh)" >&2
-       fi ;;
-esac
 
 detect_ncpu() {
     _n=$(sysctl -n hw.ncpu 2>/dev/null) || _n=""
@@ -567,6 +563,10 @@ register_test "unit" "bin" "test_ctl_crypto" "KDCTL/1 keys and algorithms: P-384
 register_test "unit" "bin" "test_ctl_proto" "KDCTL/1 state machines: budgets, reassembly, replay records and their recovery, handshake, enrollment, approval, key rotation, BUSY rules, each once with toy algorithms and once with ML-KEM-1024 / ML-DSA-87 (these SKIP before OpenSSL 3.5)"
 register_test "unit" "bin" "test_ctl_transport" "KDCTL/1 data channel: replay window, ACK ranges, congestion control, streams and credits, the session table, RPC with its idempotence table, bulk transfers with resume, a lossy network"
 register_test "unit" "bin" "test_ctl_txrec" "KDCTL/1 egress helper (0.8 B1): records and configuration sets read in pieces of every size, every wrong octet of their headers refused, the guards of karidns-ctrl-tx (type, destination, allow-from, three rates) at each boundary"
+register_test "unit" "bin" "test_ctl_kcw" "The frames between karidns-ctrl and the Backend (0.8 B1): each kind written and read, every cut asks for more, every octet that must be refused, the longest request and the longest answer"
+register_test "unit" "bin" "test_ctrl_bulk" "The bulk transfers of karidns-ctrl serve (0.8 B1) with a whole server and its clients: refusals, objects that say AGAIN, a session that ends in each of 7 ways with transfers under way in both directions, resume in the next session"
+register_test "unit" "bin" "test_ctrl_kcw" "The connection between karidns-ctrl and the Backend (0.8 B1), both ends over real pipes: the handover of the pipes, streams cut anywhere, one operation in a turn, a peer that reads nothing, operations that are answered later, answers that belong to no call, the end with calls running, 3,000 damaged streams"
+register_test "unit" "bin" "test_ctrl_enc" "The operations of karidns-ctrl on the wire (0.8 B1): what a request of each operation may have, the values of each answer under their names, an answer that has no room, the largest STATUS and the largest page of zones, a long text cut between two characters"
 register_test "unit" "bin" "test_ctrl_state" "State files of karidns-ctrl (0.8 B1): server.key, client.key, peers and replay written and read back, each octet changed and each cut refused, a write that fails at every step leaves the old file, the largest file there can be"
 register_test "unit" "bin" "test_ctrl_json" "JSON of karidns-ctrl (0.8 B1): the strict reader (RFC 8259; keys twice, nesting, numbers up to 2^64 - 1, surrogates, UTF-8) and the writer (control characters of terminals, a limit), base64 and hexadecimal digits"
 register_test "unit" "bin" "test_ctrl_tx" "karidns-ctrl-tx, the egress helper (0.8 B1): the order in which it gives up root and that each step that fails is the end, arguments, records and sets on real pipes and UDP sockets, a narrower allow-from for records that wait, errors of sendto() that must not end it and those that must, partners and a manager that vanish"
@@ -599,10 +599,14 @@ register_test "xfr" "sh" "tests/run_xfr_out_of_zone_test.sh" "Out-of-zone record
 register_test "xfr" "sh" "tests/run_xfr_notify_test.sh" "Outbound NOTIFY retransmission/TSIG/reload, transfer client checks and IXFR->AXFR fallback, IXFR serials, OPT in AXFR, retransfer, catalog group change, IXFR between KariDNS servers (R-15, R-16, R-17, D-09, R-19, R-21, R-28, O-06, X-19, X-24)"
 register_test "xfr" "sh" "tests/run_xfr_request_during_transfer_test.sh" "A NOTIFY and karictl retransfer that come while a transfer of the zone runs are kept and served right after it (RFC 1996; BIND NEEDREFRESH)"
 register_test "xfr" "sh" "tests/run_ixfr_missing_record_test.sh" "An IXFR that deletes records the secondary does not have (tests/mock_xfr_notify.pl, mode missing): ixfr-missing-record ignore (the default, as BIND 9.20) applies the rest and says it once for the transfer, axfr asks for the whole zone at once; karicheck conf"
+register_test "xfr" "sh" "tests/run_repeated_rr_test.sh" "RFC 2181 section 5: an RR that a zone file, tinydns data, an AXFR or an IXFR (tests/mock_xfr_notify.pl, mode repeat) brings twice is answered and transferred once; the same SOA twice (karicheck); a catalog zone with the PTR of a member twice"
 register_test "core" "sh" "tests/run_zone_file_compat_test.sh" "BIND-compatible zone files: case-insensitive mnemonics, CLASSnn/HS, omitted TTL, relative ORIGIN, GENERATE for any type, SINK/ATMA/IPSECKEY gateway 0, tinydns with more than 256 zones (R-22, D-18, D-08, O-11)"
 register_test "xfr" "sh" "tests/run_dnssec_secondary_test.sh" "DNSSEC data on KariDNS secondaries: DO=1 answers equal to the primary after Extended AXFR, AXFR and IXFR (R-33; SKIP without dnssec-signzone)"
 register_test "xfr" "sh" "tests/run_extended_axfr_test.sh" "KariDNS Extended AXFR (Option 65153)"
 register_test "xfr" "sh" "tests/run_ext_axfr_v3_test.sh" "B8t-2: Extended AXFR v3: the SOA set (several / restricted apex SOA RRs) and the zone settings of the primary travel to a KariDNS secondary; v2 interop, a standard AXFR primary, the secondary's own statements win, primary-settings no, a missing TSIG key fails closed, refresh of a secondary outside every SOA location, RRset TTL rule (loopback aliases when root)" "group:alias"   # loopback aliases (ifconfig lo0 alias): one at a time
+register_test "xfr" "sh" "tests/run_ext_axfr_tag_answers_test.sh" "Extended AXFR: with random location-tags / ecs-tags in the primary's karidns.conf the secondary answers every client as the primary does (also the ECS SCOPE); undefined tags, IXFR after changed definitions and restarts, a definition changed without a serial, a database zone" "group:alias"   # loopback aliases (ifconfig lo0 alias): one at a time
+register_test "xfr" "sh" "tests/run_axfr_letter_case_test.sh" "AXFR and IXFR keep the letters of owner names and names in RDATA (RFC 5936 section 3.4), to a client and to a KariDNS secondary"
+register_test "xfr" "sh" "tests/run_ext_axfr_transfer_acl_test.sh" "Extended AXFR: primary and secondary decide alike about allow-transfer, with real transfers: tsig-key and lists of the zone and of options, a secondary as the primary of the next one, a view's own list, a key the secondary does not have, database zones with acl-ceiling and acl-ceiling-match all" "group:alias"   # loopback aliases (ifconfig lo0 alias): one at a time
 register_test "xfr" "sh" "tests/run_axfr_multikey_tsig_test.sh" "Multi-key TSIG authentication in AXFR"
 register_test "xfr" "sh" "tests/run_tsig_error_matrix_test.sh" "RFC 8945 TSIG errors and authorization for UPDATE/AXFR/NOTIFY/QUERY (R-07, R-08, R-10, R-30, D-03)"
 register_test "xfr" "sh" "tests/run_udp_ixfr_test.sh" "RFC 1995 IXFR single-UDP packet transfer"
@@ -637,6 +641,7 @@ register_test "edns" "sh" "tests/run_response_header_test.sh" "RFC 1035 §4.1.1 
 # 6. Response Rate Limiting (RRL) & Anti-DoS
 register_test "rrl" "sh" "tests/run_rrl_window_test.sh" "RRL sliding window rate limit & SLIP truncated responses"
 register_test "rrl" "sh" "tests/run_rrl_view_test.sh" "rate-limit of a view (0.8): one client address in two views (by TSIG key): a flood in one does not limit the other, also after reloads; a view's own limits, and none"
+register_test "rrl" "sh" "tests/run_rrl_cookie_test.sh" "rate-limit and DNS cookies (0.8), each kind of answer with each kind of cookie, beside BIND 9.20 when a named is installed: a valid cookie is not limited, one of another address is no valid one, errors are never slipped; all-per-second and program zones limit everybody" "group:alias"
 register_test "rrl" "sh" "tests/run_query_log_dropped_test.sh" "A query log and a response log that are too slow (stderr is a pipe that nobody reads for a while): lines written + reported as dropped = the queries answered, exactly, over UDP and TCP; the queries over query-log-max-qps are reported apart"
 register_test "rrl" "sh" "tests/run_query_log_flags_test.sh" "The flags of a query log line, as BIND 9.20 writes them (+E(0)STDCV): UDP, TCP, EDNS, DO, CD, RD, cookies, ECS, TSIG; the same queries to named 9.20 when it is there"
 register_test "rrl" "sh" "tests/run_query_log_rate_limit_test.sh" "Query log ring buffer rate limiting" "serial"   # qps timing
@@ -644,6 +649,7 @@ register_test "rrl" "sh" "tests/run_glue_truncation_test.sh" "Additional section
 
 # 7. Catalog Zones (RFC 9432)
 register_test "catalog" "sh" "tests/run_catalog_zone_test.sh" "RFC 9432 Catalog Zone member provisioning"
+register_test "catalog" "sh" "tests/run_catalog_member_transfer_test.sh" "Who may transfer a member of a catalog zone: the allow-transfer of its view, else of options, over TCP, UDP (IXFR) and TLS, also through a view that shares it, as BIND 9.20 (the comparison is a SKIP without named)"
 register_test "catalog" "sh" "tests/run_cve_coo_test.sh" "RFC 9432 CoO tracking under allocation failure"
 
 # 8. DNSTAP Telemetry Logging
@@ -725,7 +731,7 @@ register_test "core" "sh" "tests/run_cname_child_zone_test.sh" "CNAME/DNAME into
 register_test "core" "sh" "tests/run_xfr_badvers_test.sh" "AXFR/IXFR with an unsupported EDNS version get BADVERS, a malformed EDNS option FORMERR (an MQTYPE-Query option too, RFC 10029 3.3), signed when the TSIG is valid (X-28)"
 register_test "core" "sh" "tests/run_xfr_request_shape_test.sh" "A malformed AXFR/IXFR request (OPCODE, RCODE, QDCOUNT, ANCOUNT, NSCOUNT, the IXFR SOA, Additional section, trailing octets) is a FORMERR with no transfer, over TCP and UDP IXFR, after the TSIG and the ACL (a client that may not transfer still gets REFUSED; signed FORMERR), reason in the xfer-out log; a database zone out of memory is not read for it (root for the database part; RFC 5936 2.1, RFC 1995 3)"
 register_test "core" "sh" "tests/run_formerr_bind_compat_test.sh" "Error answers as BIND 9.20: a bad question section is a FORMERR without OPT/EDE (any opcode, EDNS version, transport, the TCP transfer dispatch); NOTIMP and BADVERS echo the questions BIND does; UPDATE/NOTIFY of class ANY/NONE = FORMERR; AXFR over UDP after the zone and ACL checks; a repeated FORMERR is answered every time (no loop guard, as named 9.20)"
-register_test "core" "sh" "tests/run_xfr_dispatch_fault_test.sh" "TCP transfer dispatch fault injection (test-only karictl xfr-fail): no thread / no memory = REFUSED + EDE 0 without text, xfer-out error lines (SKIP without the test hook)"
+register_test "core" "sh" "tests/run_xfr_dispatch_fault_test.sh" "TCP transfer dispatch fault injection (test-only karictl xfr-fail): no thread / no memory = SERVFAIL + EDE 0 without text, xfer-out error lines (SKIP without the test hook)"
 register_test "core" "sh" "tests/run_compressed_qname_test.sh" "Compression pointer in the question name -> FORMERR (X-15)"
 register_test "core" "sh" "tests/run_udp_oversize_test.sh" "UDP datagram above the receive buffer is dropped (audit M5)"
 register_test "core" "sh" "tests/run_rrl_slip_tsig_test.sh" "RRL slip answers to TSIG-signed queries are signed (X-20)"
@@ -773,13 +779,20 @@ register_test "core" "sh" "tests/run_server_lifecycle_test.sh" "Server lifecycle
 register_test "core" "sh" "tests/run_tcp_adversary_test.sh" "TCP state machine adversary: slowloris, framing errors, trickle, flood"
 register_test "core" "sh" "tests/run_tcp_halfclose_test.sh" "TCP half-close and reset with tcp-connection-reuse: pipelined queries + FIN answered (3, 40), a cut frame + FIN closed at once, resets release the connections"
 register_test "core" "sh" "tests/run_tcp_msg_compare_test.sh" "TCP: 1,500 messages (every opcode, EDNS, TSIG, UPDATE, NOTIFY, transfers, forward and program zones, garbage), each alone and in groups in one write, cut anywhere or half-closed: the same answers; and over TLS the same as over TCP"
-register_test "core" "sh" "tests/run_dot_test.sh" "DNS over TLS (0.8 A3): a real server with karidns-tls: TLS 1.2 / 1.3, ALPN, padding to 468, capability mode, certificate reload, kill -9 and restart, restart-on-crash with a bad certificate, tls-clients, time limits, updates as over TCP, transfers refused, TLS listeners only, views, forward and program zones, karicheck and karictl"
+register_test "core" "sh" "tests/run_allow_transfer_bind_test.sh" "allow-transfer port and transport: karicheck conf against named-checkconf of BIND 9.20 (SKIP without it)"
+register_test "core" "sh" "tests/run_dot_test.sh" "DNS over TLS (0.8 A3): a real server with karidns-tls: TLS 1.2 / 1.3, ALPN, padding to 468, capability mode, certificate reload, kill -9 and restart, restart-on-crash with a bad certificate, tls-clients, time limits, updates as over TCP, a transfer, TLS listeners only, views, forward and program zones, karicheck and karictl"
+register_test "core" "sh" "tests/run_xot_test.sh" "Zone transfers to secondaries over TLS (0.8 A3, RFC 9103): AXFR and IXFR as over TCP, refusals, transfers and queries mixed on one connection, slow and idle clients, more than 32 at once, and a reload, a kill, a stop and a crash during a transfer"
+register_test "core" "sh" "tests/run_xot_interop_test.sh" "BIND 9.20 and NSD as secondaries over TLS: with a TSIG, a client certificate and both, AXFR and IXFR; without a certificate, with an expired or a foreign one, and without the key nothing (SKIP for each program that is not there)"
 register_test "core" "sh" "tests/run_dot_load_test.sh" "DNS over TLS (0.8 A3) under load: dig +tls against dig +tcp, resumption, garbage and half messages beside dnsqps, 5000 connections that come and go, reloads while queries run, kill -9 of karidns-tls, a karidns-tls that stands still, a crash of the Backend with and without restart-on-crash, an update of a large zone beside queries, a Backend without descriptors; no query lost, no descriptor left"
 register_test "core" "sh" "tests/run_dot_hostile_test.sh" "DNS over TLS (0.8 A3) with a karidns-tls that has been taken over: false frames, scribbling over the shared memory, bells, false counters, a flood of queries, log lines without end, no answers taken; UDP and TCP lose nothing, it is killed when it breaks a rule, and the real one works afterwards"
 register_test "core" "sh" "tests/run_ctrl_test.sh" "The remote control channel (0.8 B1) from end to end: what refuses the start, enrollment on a terminal and with a key given in advance, karidns-ctrl call, both rotations, revocation, a restart (needs root)"
 register_test "core" "sh" "tests/run_ctrl_supervisor_test.sh" "The remote control channel (0.8 B1) under the manager: users, sandbox, descriptors of every process, kill -9 of each, a manager that stands still or is killed, reloads, restart-on-crash, exit 78, ktrace (needs root)"
 register_test "core" "sh" "tests/run_ctrl_silence_test.sh" "The remote control channel (0.8 B1) hears attackers and says nothing: a packet capture between two genuine handshakes, forged, damaged, replayed and flooding datagrams, a damaged replay record, wrong clocks (needs root)" "group:alias"   # a loopback alias (ifconfig lo0 alias)
+register_test "core" "sh" "tests/run_ctrl_backend_test.sh" "The operations of the DNS process over the remote control channel (0.8 B1), with real processes and karidns-ctrl call: every operation, the values against karictl stats, pages, an expired secondary, if_serial, rollback, errors with their codes, rights and a permissions-ceiling that a reload takes away, karidns-ctrl killed, the server crashed, a zone of SQLite3 whose loader stands still"
+register_test "core" "sh" "tests/run_ctrl_backend_pg_test.sh" "The operations of the remote control channel on zones of a PostgreSQL database (0.8 B1; needs root, a PostgreSQL server)"
+register_test "core" "sh" "tests/run_ctrl_bulk_test.sh" "Bulk transfers of the remote control channel over real sockets (0.8 B1), with the object type of the test build: 0 octets to 64 MiB in both directions, 1, 3 and 10 % loss with duplicates and reordering, a client and a karidns-ctrl killed in the middle and the transfer resumed, another peer and DNS beside a transfer, a peer revoked in the middle"
 register_test "core" "sh" "tests/run_ctrl_fake_test.sh" "The test double of karidns-ctrl for the WebAdmin (tests/webadmin/fake_karidns_ctrl.pl) against the real program: command lines, requests, profiles, exit status, lines"
+register_test "core" "sh" "tests/run_ctrl_local_compat_test.sh" "Every answer of the control socket and of karictl against the record tests/ctrl_replies.ref: 183 commands, right and wrong, with their lines in the log and with counters that all have values of their own, for zones of files, of a primary, of a program and of a database, several views, a damaged file, a key that may only read (needs root, sqlite3)"
 register_test "core" "sh" "tests/run_control_adversary_test.sh" "Control channel adversary: bad AUTH, oversized line, idle client, karictl exit statuses"
 register_test "core" "sh" "tests/run_ctl_restricted_key_test.sh" "Restricted control keys (control-channel { keys { } }): karicheck errors with file:line and the TSIG-key warning, a read-only key with allow-commands { reload-zone; } (zonestatus and reload <zone> work, reload / reconfig / stop / notify / retransfer are refused, logged with the key name), full-power key and unnamed secret, refusals keep the connection open, wrong algorithm, reconfig with a bad or changed keys list"
 register_test "core" "sh" "tests/run_karictl_rollback_test.sh" "karictl rollback: reload with bad data then rollback (old data, serial +1, secondary follows by IXFR), no redo, reload keeps the rolled-back file until force, signed zone refused (local publishes the old version), rollback-window and its expiry, keys with and without rollback"
@@ -810,6 +823,17 @@ register_test "core" "sh" "tests/run_db_park_store_test.sh" "run_db_park_test.sh
 register_test "core" "sh" "tests/run_db_bgfetch_store_test.sh" "run_db_bgfetch_test.sh with the zone store on (0.7 WP7b): a CNAME or glue that leads into a stored zone that is not in memory is attached in the background (the store's attach counter, no fetch), once however often the query comes (root; SKIP without sqlite3 / perl)"
 register_test "core" "sh" "tests/run_db_xfer_store_test.sh" "run_db_xfer_test.sh with the zone store on (0.7 WP7b): AXFR / IXFR of stored zones that are not in memory: the transfer waits for the attach of the zone, never reads the loader, and the IXFR rules (one SOA from the current serial, the whole zone from an old one) are the same (root; SKIP without sqlite3 / perl)"
 register_test "core" "sh" "tests/run_db_notify_store_test.sh" "run_db_notify_test.sh with the zone store on (0.7 WP7b): the NOTIFY of a stored zone that changed while it was not in memory goes to its NS hosts, whose addresses are in another stored zone that is attached on the spot (a NOTIFY that waited for the next time was lost), and to nobody else (root; SKIP without sqlite3 / perl; loopback aliases)" "group:alias"
+register_test "core" "sh" "tests/run_db_notify_query_test.sh" "A query does not take the NOTIFY of a changed zone away (0.8): a stored zone out of memory changes and a query brings it in before its record is written or after it (karidns-evict holds the commit there); a real secondary gets one NOTIFY and the new serial, also for a catalog zone made from the database; a zone whose NOTIFY waits for notify-delay leaves memory and is notified in time; store map, copy, none (root; SKIP without sqlite3; loopback alias)" "group:alias"
+register_test "core" "sh" "tests/run_db_notify_query_pg_test.sh" "run_db_notify_query_test.sh with PostgreSQL (root, an unprivileged PostgreSQL user and a reachable PostgreSQL; SKIP otherwise)" "group:alias+pg"
+register_test "core" "sh" "tests/run_db_notify_memory_test.sh" "NOTIFYs that wait for notify-delay do not keep their zones in memory (0.8): 130 zones change three times with memory-limit 3m, the memory stays near the limit, the queries are answered and every zone is notified after its last change; 'database none;' while they wait; store none and map (root; SKIP without sqlite3, perl)"
+register_test "core" "sh" "tests/run_db_notify_memory_pg_test.sh" "run_db_notify_memory_test.sh with PostgreSQL (root, an unprivileged PostgreSQL user and a reachable PostgreSQL; SKIP otherwise)" "group:pg"
+register_test "core" "sh" "tests/run_db_changes_load_test.sh" "Zones that change while queries for more zones than memory-limit holds never stop (0.8): every zone is served in its last version and notified within seconds, the memory stays near the limit, the queries are answered; store none, map, copy (root; SKIP without sqlite3, perl)"
+register_test "core" "sh" "tests/run_db_changes_load_pg_test.sh" "run_db_changes_load_test.sh with PostgreSQL (root, an unprivileged PostgreSQL user and a reachable PostgreSQL; SKIP otherwise)" "group:pg"
+register_test "core" "sh" "tests/run_db_fetch_order_test.sh" "store none: a zone that changes while it is read for a query is served in its last version within seconds, without another change or a reload (0.8): the server dropped the version of the query, a load sent an older one after it, records changed without a new serial (SKIP without the test builds karidns-evict and karidns-dbloader-evict, sqlite3)"
+register_test "core" "sh" "tests/run_db_fetch_order_pg_test.sh" "run_db_fetch_order_test.sh with PostgreSQL (SKIP without a reachable PostgreSQL)" "group:pg"
+register_test "core" "sh" "tests/run_db_slow_disk_test.sh" "A disk whose fsync() takes 8 s, with the zone store (0.8): a changed and a new zone are served and the NOTIFY goes out while the records of the batch are made durable; the loader and the server are killed there (SKIP without cc, sqlite3)"
+register_test "core" "sh" "tests/run_db_slow_fill_test.sh" "Queries during the first fill from a slow database with loader-threads 1 (0.8): a read takes 50 to 350 ms, the queries are answered and the fill goes on (root; SKIP without karidns-dbloader-evict, sqlite3, perl)"
+register_test "core" "sh" "tests/run_db_slow_fill_pg_test.sh" "run_db_slow_fill_test.sh with PostgreSQL (root, an unprivileged PostgreSQL user and a reachable PostgreSQL; SKIP otherwise)" "group:pg"
 register_test "core" "sh" "tests/run_db_cache_store_test.sh" "run_db_cache_test.sh with the zone store on (0.7 WP7b): memory-limit with 800 zones under 3 MB: the zones are stored and none is in memory at the start, they are attached from the store and taken out again, the zones in memory stay near the limit and the retired ones are all freed after the load (root; SKIP without sqlite3 / perl)"
 register_test "core" "sh" "tests/run_db_apex_store_test.sh" "run_db_apex_test.sh with the zone store on (0.7 WP7b): there is no summary: the SOA question for a stored zone that is not in memory attaches the zone from the store (no fetch) and the answer is the answer of the zone in memory, byte for byte, with the glue of the apex (root; SKIP without sqlite3 / perl)"
 register_test "core" "sh" "tests/run_db_fetchconc_store_test.sh" "run_db_fetchconc_test.sh with the zone store on (0.7 WP7b): fetch-concurrency bounds the background fetch of the bodies and the fetches of the queries (root; SKIP without sqlite3 / perl)" "serial"   # floods 127.0.0.1: udp_burst sends 400 queries back to back over one socket, more than the loopback netisr IP queue holds (net.inet.ip.intr_queue_maxlen 256), and the plain and store variants ran side by side (CI flake row 101: 1 of 400 queries of the other lost, never read)
@@ -824,7 +848,7 @@ register_test "core" "sh" "tests/run_db_notify_test.sh" "NOTIFY for database zon
 register_test "core" "sh" "tests/run_db_bgfetch_test.sh" "A CNAME or the glue of a name server that leads into a database zone that is not in memory (D1a step 8, design 5), real karidns and loader: the answer is the CNAME alone / without the glue and is not stored in the response cache, the zone is fetched in the background (one request for a zone in a few seconds), the next query gets the whole chain and the glue, a pattern of chaining queries stays within fetch-rate (root; SKIP without sqlite3 / perl)"
 register_test "core" "sh" "tests/run_db_warm_test.sh" "The hot list, the warm-up and warm-before-serve (D1a step 7, design 8.4 / 3.3), real karidns and loader, SQLite3: with memory-limit and loader-state-file the Backend sends the zones most asked for to the loader, which writes them (atomically, header and END line with a checksum) in the order of the frequencies; after a restart the zones are in memory before the first query (no miss), with a small memory-limit the warm-up stops at the high water mark and the hottest zones are the ones in memory without any eviction; a corrupt, truncated, empty or wrongly counted state file is ignored (log, dbstatus) and replaced by the next list; a state file that is a symbolic link is unreadable and is not replaced (failed acknowledgement, the link stays); kill -9 of the loader warms again what the Backend lost (karidns-evict); warm-before-serve holds the queries until the list is read (fetch-rate 1) or the time is up while karictl dbstatus keeps working; the new dbstatus lines; karicheck db / conf check the state file (root; SKIP without sqlite3 / perl; the loader-restart part SKIPs without karidns-evict); 0.7 work stealing: the backlog of one client flow held by warm-before-serve is run by several workers (stolen = lent > 0, every query once, answers from the right address and port)"
 register_test "core" "sh" "tests/run_db_fetchconc_test.sh" "The fetches in flight (database { fetch-concurrency }, default loader-threads x 16) and the loader's pool of fetch workers (D1a), real karidns and loader, SQLite3: dbstatus shows the limit, no fetch-rate shows rate=unlimited (0.7 P-A), fetch-concurrency 2: a burst of queries for zones out of memory is all answered, the requests over the limit wait (fetchq: queued / waited, 0.7 P-B), the default with loader-threads 4 sheds nothing and every answer is right, fetch-rate 20 makes the requests over it wait, not fail (root; SKIP without sqlite3 / perl)" "serial"   # floods 127.0.0.1: udp_burst sends 400 queries back to back over one socket, more than the loopback netisr IP queue holds (net.inet.ip.intr_queue_maxlen 256), and the plain and store variants ran side by side (CI flake row 101: 1 of 400 queries of the other lost, never read)
-register_test "core" "sh" "tests/run_db_overlimit_test.sh" "Room on demand above the hard limit of memory-limit (0.7 B2 W8, P-B; there is no over-limit option: it was removed before its release), real karidns and loader, SQLite3, memory-limit 1m with 24 zones of about 100 KB and rounds of 4 parallel queries: every query is answered on the first try, nothing is shed, zones are taken out on demand (room_evictions), nothing waits or is held afterwards; the same under fetch-concurrency 2 and fetch-rate 100; eight karictl reconfig (fetch-concurrency, fetch-rate) while the rounds run lose and leak nothing (places, queue, claim marks); karicheck rejects over-limit (root; SKIP without sqlite3 / perl)"
+register_test "core" "sh" "tests/run_db_overlimit_test.sh" "Room on demand above the hard limit of memory-limit (0.7 B2 W8, P-B; there is no over-limit option: it was removed before its release), real karidns and loader, SQLite3, memory-limit 1m with 24 zones of about 100 KB and rounds of 4 parallel queries: every query is answered (a first try dropped by the 800 ms park budget is asked again, and counted), nothing is shed, zones are taken out on demand (room_evictions), nothing waits or is held afterwards; the same under fetch-concurrency 2 and fetch-rate 100; eight karictl reconfig (fetch-concurrency, fetch-rate) while the rounds run lose and leak nothing (places, queue, claim marks); karicheck rejects over-limit (root; SKIP without sqlite3 / perl)"
 register_test "core" "sh" "tests/run_db_cold_burst_test.sh" "The cold path of the store (0.7, the cold-path fixes): a database of 100000 zones is stored, the server restarts with nothing in memory and tests/db/udp_cold_burst.pl sends one query for every zone in a random order, as fast as it can, with and without memory-limit: every query is NOERROR (0 SERVFAIL, 0 lost), the loader reads no zone (fetch issued stays 0), karictl answers during the burst" "serial"   # floods 127.0.0.1 (UDP as fast as it can, or 30000 queries a second): fills the loopback netisr IP queue (net.inet.ip.intr_queue_maxlen 256) and the queries of the tests beside it are lost there (CI flakes row 51)
 register_test "core" "sh" "tests/run_db_firstfill_latency_test.sh" "The first fill and the queries (0.7 first-fill latency): a first fill of 200000 zones from a slow database (the test loader waits 5 ms a read) under three dnsqps loads in slices with a time-out of 1 s, for loader-threads 1 and 4: no query lost, no SERVFAIL, store.park.drop.* and store.lookup.drop.* 0; the same loads while every mincore(2) of the server is held 1.5 s every 4 s (flake 103: the workers read the residency table) lose nothing; before each gated fill the host is given 1300 MB above the free target or the fill fails (host memory below, flake 103b); the fill alone reads at least 64 zones a read; a database that cannot be read: ordinary queries are not answered and are counted (store.park.drop.failed), an AXFR gets SERVFAIL + EDE 14, one WARNING a window and a NOTICE when it is read again (root; SKIP without sqlite3, perl, dnsqps, make evict karidns-dbloader-evict)" "serial"   # dnsqps sends 650 queries a second to 127.0.0.1 for minutes: kept apart from the tests that count their own queries on the loopback (CI flakes rows 51, 75)
 register_test "core" "sh" "tests/run_not_ready_answer_test.sh" "options { not-ready-answer drop | servfail; } (0.7 W6) for a secondary before its first transfer (its primary does not answer): drop (the default) leaves an ordinary query unanswered and counts it (karidns_not_ready_dropped_total), the primary zone beside it is answered, an AXFR gets SERVFAIL + EDE 14 whatever the option; after karictl reload servfail answers SERVFAIL + EDE 14 with AA=0 (not counted as dropped); drop again after another reload"
@@ -844,6 +868,7 @@ register_test "core" "sh" "tests/run_db_memdefault_test.sh" "The default memory-
 register_test "core" "sh" "tests/run_store_default_parent_test.sh" "Audit L12: a start as root makes /var/db/karidns (root 0755, as the package does) when it is missing, so the default zone store is on (the store directory the run user's, 0700, locked; a NOTICE says it was made), and a second start says nothing (root; SKIP when /var/db/karidns exists: an installed server's directory is not touched)"
 register_test "core" "sh" "tests/run_db_hotparts_test.sh" "A hot list of several parts, end to end (D1a step 7, design 8.4), real karidns and loader, SQLite3: 8000 zones with 140-byte names (more than the 1 MiB of one message) are asked for once each; the loader puts the parts of the HOT_LIST together (the state file holds all 8000, nothing dropped) and after a restart the Backend receives and reads all 8000 zones of the WARM_LIST (SKIP without root, sqlite3 or perl)"
 register_test "core" "sh" "tests/run_db_inview_test.sh" "zone x { in-view v1 } of a zone of the database of v1 (D1a step 9, design 9, in-view phase 2), real karidns and loader, three views: a query, an AXFR and a NOTIFY through the sharing view for a zone in memory and one out of memory (one fetch, in the owner's name), the sibling glue from the view of the query, the ACL by in-view-settings, only the names written are shared (a zone added to or removed from the database changes nothing in the sharing view), karictl reconfig keeps the sharing (root, loopback aliases 127.0.0.2 and 127.0.0.3; SKIP without sqlite3 / perl)" "group:alias"   # loopback aliases (ifconfig lo0 alias): one at a time
+register_test "core" "sh" "tests/run_rcache_chain_test.sh" "A cached CNAME / DNAME chain is not served once a zone holds its target: a zone that comes from the database (store none, and with the zone store), a zone that comes with karictl reconfig while the chain is asked for, a zone shared by in-view of which one view has the target; an unchanged chain stays a hit (root; SKIP without sqlite3 / perl)"
 register_test "core" "sh" "tests/run_db_profile_views_test.sh" "Two views that read two databases with a profile p of the same name and another allow-transfer (review 0.7), real karidns and loader (loader-threads 4, the first pass held by a proxy): 400 cold queries in each view at once are answered, and every zone fetched has its own view's profile text (a worker sent the PROFILE only in front of the first zone of a batch, and the other view's text could come in between) (root, loopback alias 127.0.0.2; SKIP without sqlite3 / perl / a C compiler)" "group:alias"   # loopback alias (ifconfig lo0 alias): one at a time
 register_test "core" "sh" "tests/run_db_hostile_loader_test.sh" "A fake loader sends bad zone data (wrong counts, owner outside the zone, garbage RRs, oversize frames, ...): the zone is rejected or the stream closed, the Backend survives and keeps serving (beta B4b; root only, SKIP otherwise)"
 register_test "core" "sh" "tests/run_db_tags_test.sh" "GATE B8: per-client answers file = SQLite3 = file-free secondary for a zone with \$LOCATION / \$ECS-SUBNET tags and a tinydns zone (locations, activation time stamps, countdown TTLs); ECS from trusted resolvers bounded by acl-ceiling; Extended AXFR of file and database zone byte-identical; a tag edit reaches the answers with karictl reload (root; loopback aliases 127.0.0.2-5)" "group:alias"   # loopback aliases (ifconfig lo0 alias): one at a time
@@ -903,7 +928,8 @@ register_test "core" "sh" "tests/run_layer_lint_test.sh" "The layer rule of the 
 register_test "core" "sh" "tests/run_ctl_crypto_lint_test.sh" "Control channel (KDCTL/1): what src/ctl/ may not call (docs/kdctl1-spec.md 6.7: EVP_PKEY_derive_set_peer_ex(), test-only and mu parameters of ML-KEM / ML-DSA, rand(), memcmp() on a tag, an approval without a question), each broken once on a scratch tree; tests/vectors/kdctl1.txt computed again in Perl without the C code (HKDF, AES-GCM, P-384, transcripts; the openssl command for ML-KEM / ML-DSA, 3.5 or later)."
 register_test "core" "sh" "tests/run_configure_test.sh" "./configure and config.mk (0.6.2, docs/building.md), on a scratch copy of the sources: --help and every example of it, the usage errors (exit 2), what config.mk holds for the options (PREFIX, SYSCONFDIR and the -DKARIDNS_SYSCONFDIR of a sysconfdir that is not the default, -march, DB_DRIVERS, CFLAGS and LDFLAGS with $ and # escaped), a library that was asked for and is missing is an error and with auto a line of the summary (a compiler wrapper that fails on the header), the compile and link lines of make -n karidns dag karicheck karictl karidns-dbloader karidns-zone are the same without config.mk and with it (BSD make, GNU make; GNU make 3.81 SKIPs), a sysconfdir adds only its -D, make DB_DRIVERS= after configure, make distclean, the search paths of the Makefile and configure agree, karictl built with --sysconfdir looks there (KARI_CONFIGURE_NOBUILD=1 skips the build)"
 register_test "core" "sh" "tests/run_md2man_test.sh" "The manual pages generated from the Markdown manuals (0.7, man/md2man.pl, man/generate.sh): the converter on the fixtures of tests/md2man/ (every construct of the manuals: ordered lists counted from their first number, links whose address holds parentheses; text that roff would take for its own: a leading . or ', backslashes, font escapes, characters outside ASCII, quotes in a heading, table cells _ = T{, a wrapped cell line T}) gives the expected pages byte for byte, only the macros and escapes of the converter in its output and in man/, the usage errors, the committed pages of man/ are fresh (make man; a CR LF checkout is compared without the CRs), mandoc -T lint has nothing at WARNING or worse and every page renders at 80 columns (SKIP without perl; the mandoc part without mandoc; KARIDNS_TEST_REQUIRE=1 makes either a failure)"
-register_test "core" "sh" "tests/run_kari_port_test.sh" "kari_port of tests/lib_proc.sh outside the suite: a window of ports of its own for every script (six started together, ten rounds), claims of dead processes taken over, running claims and bound ports left alone, the old port when no window is free; KARI_PORT_BASE used as it is (SKIP without ps -o lstart=)"
+register_test "core" "sh" "tests/run_kari_make_test.sh" "kari_make of tests/lib_proc.sh runs one make at a time in a tree: a second call does not link a program while the first one does (SKIP without lockf / flock)"
+register_test "core" "sh" "tests/run_kari_port_test.sh" "kari_port of tests/lib_proc.sh outside the suite: a window of ports of its own for every script (six started together, ten rounds), claims of dead processes taken over, running claims and bound ports left alone, the old port when no window is free; KARI_PORT_BASE used as it is; the windows a whole suite claims and the lock of the loopback aliases (SKIP without ps -o lstart=)"
 register_test "core" "sh" "tests/run_ci_pkg_install_test.sh" "The pkg calls of the FreeBSD CI jobs (.github/scripts/pkg-install.sh, flake row 110) with a fake pkg: configured mirrors, a mirror outage (override to pkg.FreeBSD.org, mirror_type NONE), pkg upgrading itself and needing pkg update -f, the marker that skips a second update, every mirror down"
 register_test "core" "sh" "tests/run_ci_changes_test.sh" "When the macOS job of ci.yml is left out (.github/scripts/ci_changes.sh: only when every changed path is one that cannot matter; unknown paths, the workflows, the Makefile, the test frame and an empty list run it) and when the second nightly try does (ci_mac_night.sh, fake gh)"
 register_test "core" "sh" "tests/run_ci_result_test.sh" "The check 'CI result' (.github/scripts/ci_result.pl): a skipped, cancelled, failed, missing or unknown job fails it, a skip passes only where the event does not have the job (pull request, push, run by hand, the three schedules); ci.yml, the needs of ci-result and the script name the same jobs"
@@ -1007,6 +1033,7 @@ register_test "dag" "sh" "tests/run_dag_trace_nssearch_opts_test.sh" "dag +trace
 register_test "dag" "sh" "tests/run_dag_trace_nssearch_tcp_test.sh" "dag +trace / +nssearch TCP validation suite"
 register_test "dag" "sh" "tests/run_dag_system_resolver_test.sh" "the names that dag looks up at the resolver of the system (+trace, +nssearch, @name, --replay) are asked in plain DNS whatever +tls or +https says, as dig 9.20; the chroot part needs root on FreeBSD and 127.0.0.53" "group:alias"   # a loopback alias
 register_test "dag" "sh" "tests/run_dag_axfr_cut_test.sh" "A zone transfer that is cut before its last SOA (over TCP, TLS and HTTP, with -f, +short, +yaml, a TSIG, --replay) is no success of dag: status 9 and the words of dig 9.20"
+register_test "dag" "sh" "tests/run_dag_run_options_test.sh" "-p, -4, -6, -b, -y, -k, a type or class before the first name and -f hold as in dig 9.20; a huge +tries ends with too many lookups"
 register_test "dag" "sh" "tests/run_dag_trace2_test.sh" "dag +trace2 iterative resolution over a KariDNS delegation tree (needs 127.0.0.2-5)" "group:alias"   # loopback aliases (ifconfig lo0 alias): one at a time
 register_test "dag" "sh" "tests/run_dag_udp_id_mismatch_discard_test.sh" "dag UDP transaction ID mismatch packet discard and retry"
 register_test "dag" "sh" "tests/run_dag_udp_spoofing_source_test.sh" "dag UDP spoofing source rejection per RFC 5452"
@@ -1039,6 +1066,7 @@ register_test "core" "sh" "tests/run_dnsqps_cookie_test.sh" "dnsqps client cooki
 register_test "core" "sh" "tests/run_dnsqps_agent_test.sh" "dnsqps with several client hosts (0.7): a controller and two agents on loopback against karidns, exact sums and shares, --no-local, refusing / not ready / absent / killed agents (exit 2 or 3, no merged report), the shared key, garbage and banned options sent to an agent" "serial"   # floods 127.0.0.1 (CI flakes rows 1, 2, 66, 69: the replies of run_db_store_test and run_db_lookup_test beside it were lost in the loopback netisr IP queue, net.inet.ip.intr_queue_maxlen 256)
 register_test "core" "sh" "tests/run_dnsqps_tls_test.sh" "dnsqps over DNS over TLS (0.8 A7) against tests/dns_tls_mock.c, its report compared with what the server saw: ALPN, SNI, padding to 128 octets, TLS 1.3 and 1.2, full and resumed handshakes, the verification and its refusals, pipelines and --queries-per-conn, servers that close, cut, break or stall, no busy loop with idle connections, a controller and an agent" "serial"   # measures the CPU time of dnsqps and has short time limits
 register_test "core" "sh" "tests/run_dnsswarm_test.sh" "dnsswarm against scripted perl servers (0.8 A7), its report compared with the servers' logs: lost queries and backoff, TC to TCP, the EDNS steps, a dead server left alone, probed and used again, a slow server, cookies and BADCOOKIE, the cache (positive, NXDOMAIN, NODATA, CNAME, TTL, DO), source addresses, arrival patterns, JSON, the examples of the manual, a controller with two agents, the key, lost agents" "group:alias"   # 127.0.0.2 (ifconfig lo0 alias, removed at its end)
+register_test "core" "sh" "tests/run_swarm_karidns_test.sh" "KariDNS under the simulated clients of dnsswarm: reload, reconfig, stop and start, a secondary that takes over, rate-limit slip and large answers; failed lookups and extra queries, checked against karictl stats"
 register_test "core" "sh" "tests/run_thread_counts_test.sh" "Threads follow the CPU set (0.7): under cpuset -l N the routers and workers of that many CPUs, the start-up line, router-threads / worker-threads (set by, one of them, restart needed on reload, karicheck range errors, refused start); SKIP without cpuset(1)" "serial"
 register_test "core" "sh" "tests/run_udp_router_split_test.sh" "B3 phase 1 and 2, udp-receive backend and frontend: 4 routers + 4 workers (wildcard addresses, and sockets bound to specific addresses): 20000 queries from 64 source ports all answered and checked (the source address of the answer), ipcstats counts no drop and every router passed queries on (ipcrouter.<r>.queries, sum exact) or, with backend, every worker read its own socket (ipcworker.<w>.queries, sum exact) and the routers none, paced single queries and bursts of 33 (a short recvmmsg batch ends the read loop), allow-query-on from the packet destination (wildcard) and from the bound address (specific socket); loopback alias when root" "serial"   # loopback alias (ifconfig lo0 alias) and floods 127.0.0.1 (CI flakes rows 1, 2, 66, 69: the replies of run_db_store_test and run_db_lookup_test beside it were lost in the loopback netisr IP queue, net.inet.ip.intr_queue_maxlen 256)
 register_test "core" "sh" "tests/run_ipc_drops_test.sh" "IPC drops (0.7): a query or reply lost between the Frontend routers and the Backend workers is counted (karictl ipcstats, stats, status): with 16K buffers and a CPU burner on every CPU all 20000 queries are answered within the resend window and sent - received = the drops counted; with the Backend stopped every query that did not fit the queues is counted; the warning for a buffer the kernel refuses names kern.ipc.maxsockbuf; a batch that one worker refuses goes to the next; a router stopped while 400 queries come and a small reply queue: dropped at once without the worker's wait, all answered with it (0.7 IPC backpressure; unit tests in test_server_core)" "serial"   # floods 127.0.0.1 (CI flakes rows 1, 2, 66, 69: the replies of run_db_store_test and run_db_lookup_test beside it were lost in the loopback netisr IP queue, net.inet.ip.intr_queue_maxlen 256)
@@ -1048,7 +1076,9 @@ register_test "core" "sh" "tests/run_db_ingest_kqueue_test.sh" "The ingest threa
 register_test "core" "sh" "tests/run_udp_client_stray_test.sh" "The UDP load clients (udp_router_split_client.pl, ipc_drops_client.pl) count a datagram from another port as foreign, never as an answer: a mock server sends two strays from a second port (an id no query has, the id of a real query) and every query is answered once, nothing bad, foreign=2 (CI flake row 98; SKIP without perl)"
 register_test "core" "sh" "tests/run_config_messages_test.sh" "Messages about the configuration (0.7.1): an ordinary secondary and an ordinary BIND named.conf start, reload and pass karicheck without a warning and without a message twice; the same facts once at debug 1; a real mistake once; a refused start shows its reason on the terminal; a dead primary is info, all dead one error"
 register_test "core" "sh" "tests/run_bind920_ignored_test.sh" "Options and statements of BIND 9.20 that are read and ignored (0.8), all in one configuration: plugin, dlz, dyndb and the options an operator can notice are one warning each, the others one line at debug 1; karicheck, start and reload"
-register_test "core" "sh" "tests/run_suite_build_failure_test.sh" "The suite runner and a build that fails: a unit test binary that does not compile is a FAIL with its build log (it was SKIP \"binary not found\" and the suite passed), a target that builds nothing (test_db_pgsql without libpq) stays a SKIP, the unit tests are those of the plan (test_dnsqps and the test_fi_* were not in the list of binaries), a helper of the DB tests that does not build stops the run (a scratch tree with stubs and a Makefile of its own; no server, no root)"
+register_test "core" "sh" "tests/run_access_paths_test.sh" "The same decision on every way to the data (0.8): empty address match lists (match-clients, allow-transfer with a tsig-key, ecs-trusted-resolvers), ECS behind a CNAME into another zone, ALIAS / NS / empty non-terminals that the client does not see, blackhole on an open TCP connection, allow-query of the CHAOS zones; beside named of BIND 9.20 where it is installed"
+register_test "core" "sh" "tests/run_acl_bind_compare_test.sh" "Address match lists by chance (0.8): the same lists (any, none, addresses, prefixes, keys, !, nested, named; options, view, zone; match-clients, match-destinations, allow-query, allow-query-on, allow-transfer) and questions to KariDNS and named of BIND 9.20; each decides as the model of it says"
+register_test "core" "sh" "tests/run_suite_build_failure_test.sh" "The suite runner and a build that fails: a unit test binary that does not compile is a FAIL with its build log (it was SKIP \"binary not found\" and the suite passed), a target that builds nothing (test_db_pgsql without libpq) stays a SKIP, the unit tests are those of the plan (test_dnsqps and the test_fi_* were not in the list of binaries), a helper of the DB tests that does not build stops the run, the run claims its port windows (held KARI_PORT_BASE_MIN: an error), a test of group:alias holds the lock of the loopback aliases (a scratch tree with stubs and a Makefile of its own; no server, no root)"
 
 # If -l or --list, print tests and exit
 if [ "${LIST_ONLY}" -eq 1 ]; then
@@ -1309,6 +1339,7 @@ pg_clusters_stop() {
 on_exit() {
     kill_running_groups
     pg_clusters_stop
+    kari_suite_release
     rm -rf "${SUITE_TMP}" 2>/dev/null || true
     fix_tree_owner
 }
@@ -1497,6 +1528,46 @@ if [ -n "${SHARD}" ] || [ "${SHARD_LIST}" -eq 1 ]; then
     SHARD_NOTE="${SHARD_I}/${SHARD_N}: ${TOTAL_RUN} of ${SELECTED_TOTAL} tests, estimate ${_est} s"
 fi
 
+# The run claims its windows before anything is built or run.  (The extra ones only when the one test that uses them is in the plan.)
+_extras=0
+grep -q '|tests/run_dag_ci_test\.sh|' "${PLAN_FILE}" && _extras=1
+if [ "${TOTAL_RUN}" -gt 0 ]; then
+    if _claim=$(kari_suite_claim "${KARI_PORT_BASE_GIVEN}" "${JOBS}" "${_extras}"); then
+        _was=${KARI_PORT_BASE_MIN}
+        KARI_PORT_BASE_MIN=${_claim% *}
+        KARI_PORT_EXTRA_BASE=$((KARI_PORT_BASE_MIN + KARI_MAX_JOBS * KARI_PORT_SLOT_SPAN))
+        if [ "${_extras}" -eq 1 ]; then
+            # (0: none to be had; the sub-tests of run_dag_ci_test.sh then claim their own)
+            if [ "${_claim#* }" -gt 0 ]; then KARI_PORT_EXTRA_BASE=${_claim#* }; else unset KARI_PORT_EXTRA_BASE; fi
+        fi
+        [ "${KARI_PORT_BASE_MIN}" = "${_was}" ] || echo "NOTE: the port windows from ${_was} are held by another run: this one takes those from ${KARI_PORT_BASE_MIN}"
+    else
+        _claim_rc=$?
+        if [ "${_claim_rc}" -eq 2 ] && [ -n "${KARI_PORT_BASE_GIVEN}" ]; then
+            echo "${C_RED}ERROR: the port windows from KARI_PORT_BASE_MIN=${KARI_PORT_BASE_GIVEN} are held by a suite or script that runs (${KARI_CLAIM_DIR}): give another number${C_RESET}" >&2
+            exit 1
+        elif [ "${_claim_rc}" -eq 2 ]; then
+            echo "WARNING: no free port windows in ${KARI_CLAIM_DIR}: those from ${KARI_PORT_BASE_MIN} are used, another run may share their ports" >&2
+        else
+            echo "WARNING: the port windows are not claimed ($(kari_window_problem)): another run may share their ports" >&2
+        fi
+    fi
+fi
+
+# The highest port a test binds: the end of the extra windows (the fixed and PID-derived ports of the scripts stay below 57000 with the
+# default KARI_PORT_BASE_MIN).  An ephemeral range that starts at or below it lets a client's source port be a test server's port: the client
+# connects to itself and reads back its own query (CI flake row 85).  The CI VMs move the range up (tests/ci_portrange.sh); elsewhere it is
+# said here, not changed.
+KARI_TEST_PORT_MAX=$((KARI_PORT_BASE_MIN + (KARI_MAX_JOBS + 8) * KARI_PORT_SLOT_SPAN - 1))
+[ "$KARI_TEST_PORT_MAX" -lt 56999 ] && KARI_TEST_PORT_MAX=56999
+_eph_first=$(sysctl -n net.inet.ip.portrange.first 2>/dev/null || true)
+case "$_eph_first" in
+    ''|*[!0-9]*) ;;
+    *) if [ "$_eph_first" -le "$KARI_TEST_PORT_MAX" ]; then
+           echo "WARNING: net.inet.ip.portrange.first is $_eph_first, at or below the highest test port ($KARI_TEST_PORT_MAX): a client's source port can be a test server's port (a self-connect that reads back its own query, CI flake row 85); the CI VMs set it to 60000 (tests/ci_portrange.sh)" >&2
+       fi ;;
+esac
+
 # Clean environment before starting suite
 cleanup_stale_processes
 
@@ -1653,6 +1724,13 @@ EOF
     fi
     reset_slot_tmp "${_jslot}"
 
+    # the tests of the loopback aliases: one run of the host at a time (the wait is no part of the test's time or time limit).
+    # the "serial" tests that add one are named here (run_suite_build_failure_test.sh looks that none is left out)
+    _alias=""
+    case "${_mode}:${_cmd}" in
+        group:*alias*:*|*:tests/run_udp_router_split_test.sh|*:tests/run_notify_source_test.sh|*:tests/run_db_k6_starting_test.sh) _alias="${SUITE_TMP}/alias${_jslot}"; kari_alias_lock "${_alias}" ;;
+    esac
+
     T_START=$(date +%s 2>/dev/null || perl -e 'print time')
     _status="PASS"
     _exit_code=0
@@ -1697,6 +1775,7 @@ EOF
     fi
 
     if [ "${_status}" = "PASS" ]; then
+        [ -z "${_alias}" ] || set -- env "KARI_ALIAS_LOCKED=${KARI_ALIAS_LOCK}" "$@"
         if [ "${VERBOSE}" -eq 1 ]; then
             "$@" 2>&1 | tee "${_log}"
             _exit_code=$?
@@ -1755,6 +1834,7 @@ EOF
             echo "*** FAIL: the test did not run (${_skip_reason})${SKIP_ALLOW:+ and --skip-allow ${SKIP_ALLOW} does not allow it}" > "${_log}"
         fi
     fi
+    [ -z "${_alias}" ] || kari_alias_unlock "${_alias}"
     _desc=$(printf '%s' "${_desc}" | tr '|' '/')   # '|' is the field separator of summary.tsv (a description with "rows|summary" moved the columns)
 
     T_END=$(date +%s 2>/dev/null || perl -e 'print time')

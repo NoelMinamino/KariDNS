@@ -39,6 +39,7 @@ typedef struct {
     uint32_t limit, rows;                        /* of `all` */
     uint8_t *cursor;                             /* where `all` goes on */
     size_t cursor_len;
+    unsigned still;                              /* pages in a row without a row and with the cursor before */
 } req_t;
 
 typedef struct {
@@ -72,7 +73,7 @@ static bool put32(req_t *q, uint16_t tag, uint32_t v) {
 enum { G_ZONE = 1, G_CHANGE = 2, G_PAGE = 4, G_RELOAD_ZONE = 8, G_ROLLBACK = 16, G_RESULT = 32, G_ANY = 64 };
 static unsigned group_of(uint16_t op) {
     switch (op) {
-    case CTL_OP_ZONESTATUS: case CTL_OP_OBSERVATORY: case CTL_OP_STATS: return G_ANY | G_ZONE;
+    case CTL_OP_ZONESTATUS: case CTL_OP_OBSERVATORY: case CTL_OP_STATS: case CTL_OP_PLUGINS: return G_ANY | G_ZONE;
     case CTL_OP_RELOAD_ZONE: return G_ANY | G_ZONE | G_CHANGE | G_RELOAD_ZONE;
     case CTL_OP_ROLLBACK: return G_ANY | G_ZONE | G_CHANGE | G_ROLLBACK;
     case CTL_OP_NOTIFY: case CTL_OP_RETRANSFER: return G_ANY | G_ZONE | G_CHANGE;
@@ -116,7 +117,7 @@ static bool request_get(run_t *u, int line, const cj_doc_t *d, req_t *q) {
     uint8_t b[1200];
     if ((m = cj_get(d, -1, "zone"))) {
         if (m->len < 1 || m->len > 1004 || !put(q, CTL_T_ZONE, m->str, m->len)) return complain(line, "\"zone\" has 1 to 1004 octets", NULL);
-    } else if (group & G_ZONE && q->op->op != CTL_OP_STATS) {
+    } else if (group & G_ZONE && q->op->op != CTL_OP_STATS && q->op->op != CTL_OP_PLUGINS) {
         return complain(line, "this operation needs a \"zone\"", NULL);
     }
     if ((m = cj_get(d, -1, "view")) && (m->len < 1 || m->len > 63 || !put(q, CTL_T_VIEW, m->str, m->len))) return complain(line, "\"view\" has 1 to 63 octets", NULL);
@@ -235,12 +236,7 @@ static void line_open(const run_t *u, const req_t *q, const char *status, cj_out
 static void line_write(run_t *u, cj_out_t *o) {
     cj_close(o, '}');
     cj_raw(o, "\n");
-    for (size_t at = 0; !u->stdout_gone && at < o->len;) {
-        const ssize_t k = write(STDOUT_FILENO, o->p + at, o->len - at);
-        if (k < 0 && errno == EINTR) continue;
-        if (k <= 0) u->stdout_gone = u->not_ok = true;
-        else at += (size_t)k;
-    }
+    if (!u->stdout_gone && !cl_out(&u->cl, STDOUT_FILENO, o->p, o->len)) u->stdout_gone = u->not_ok = true;
     cj_out_free(o);
 }
 
@@ -357,24 +353,26 @@ static bool send_one(run_t *u, req_t *q, uint64_t mono) {
     return true;
 }
 
-/* one page of `all`: true, another one is to be asked for */
+/* one page of `all`: true, another one is to be asked for, or it was said why not.  The server looks at a part of its zones for each page, so one without a row is not the end: that is a page
+ * without a cursor.  Such a page is not written */
 static bool page_next(run_t *u, req_t *q, const uint8_t *b, size_t len) {
     ctl_tlv_t t;
     uint32_t rows = 0;
     size_t off = 0;
     while (ctl_tlv_next(b, len, &off, &t) == 1) rows += t.tag == CTL_T_RECORD;
-    const bool more = ctl_tlv_find(b, len, CTL_T_CURSOR, &t) && rows > 0 && rows < q->limit - q->rows;
-    if (!more) return false;
+    if (!ctl_tlv_find(b, len, CTL_T_CURSOR, &t) || rows >= q->limit - q->rows) return false;
+    q->still = rows == 0 && q->cursor && t.len == q->cursor_len && memcmp(t.val, q->cursor, t.len) == 0 ? q->still + 1 : 0;
     uint8_t *const c = malloc(t.len);
-    if (!c || ctl_rand(q->req, sizeof(q->req)) != CTL_OK) {
+    if (q->still > 2 || !c || ctl_rand(q->req, sizeof(q->req)) != CTL_OK) {
         free(c);
-        return false;
+        line_local(u, q, "failed", q->still > 2 ? "the list of the server does not go on" : "out of memory");
+        return true;
     }
     memcpy(c, t.val, t.len);
     free(q->cursor);
     q->cursor = c;
     q->cursor_len = t.len;
-    line_answer(u, q, CTL_ST_OK, b, len, true, false, &rows);
+    if (rows) line_answer(u, q, CTL_ST_OK, b, len, true, false, &rows);
     if (q->state == R_DONE) return true;         /* the page was not valid, and that was said */
     q->rows += rows;
     q->state = R_WAITS;

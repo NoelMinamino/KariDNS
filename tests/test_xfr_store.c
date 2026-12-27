@@ -1068,6 +1068,13 @@ static zone_db_entry_t *entv(const char *view, const char *zone) {
 }
 /* life 8 (0.7, the unlogged first fill of a store): a configuration whose secondaries keep their copies in the store begins none (a pass stays logged); and a fill that runs anyway (begun here by
  * hand, as for a store without secondaries) is ended by the first copy written, which waits for the end to be on disk and is then logged */
+static _Atomic bool g_ck_hold;
+static _Atomic int g_ck_held;
+static void ck_hold_hook(int step) {            /* (the checkpoint thread, no lock held) */
+  if (step != 3) return;                         /* (the tables are written, the superblock is not: the end of the fill is not on disk) */
+  atomic_fetch_add(&g_ck_held, 1);
+  for (int i = 0; i < 30000 && atomic_load(&g_ck_hold); i++) usleep(1000);
+}
 static int life8(void) {
   printf("[life 8: no unlogged fill with secondaries; a copy written during one is put off and stored once its end is on disk]\n");
   rcu_aux_thread_pin();
@@ -1092,11 +1099,18 @@ static int life8(void) {
   if (!a) return 1;
   install(a, 10, XFR_ORIGIN_XFR, now - 10, 0);
   const int64_t t0 = (int64_t)time(NULL);
+  atomic_store(&g_ck_hold, true);                                         /* (the checkpoint that makes the end stops before the end is on disk: on a busy host it was made, and the copy written, before the looks below) */
+  atomic_store(&store_test_ckpt_hook, ck_hold_hook);
   refresh_end(a, XFR_OUT_TRANSFERRED, now - 11);                          /* (the write is put off and the end of the fill asked for; the refresh does not wait for it) */
   store_zone_t z;
+  for (int i = 0; i < 10000 && atomic_load(&g_ck_held) == 0; i++) usleep(1000);
+  CHECK(atomic_load(&g_ck_held) == 1);
+  usleep(1500000);                                                        /* (the restore thread looks once a second whether the end is on disk) */
+  CHECK(store_bulk_pending(st));
   CHECK(!rec("a.test.", XFR_K_CONFIG, &z));
   CHECK_EQ(ctr().puts, 0);
   CHECK_EQ(store_bulk(st), 0);
+  atomic_store(&g_ck_hold, false);
   /* the end is made by the store's checkpoint thread, then the restore thread's pass writes the copy: no new transfer */
   bool stored = false;
   for (int w = 0; w < 1500 && !stored; w++) {
@@ -1109,8 +1123,9 @@ static int life8(void) {
   CHECK(!store_bulk_pending(st));
   CHECK_EQ(ss.bulk_end_pending, 0);
   CHECK_EQ(ss.bulk_unlogged_records, 0);                                  /* (the copy was not written unlogged) */
+  atomic_store(&store_test_ckpt_hook, NULL);
   CHECK_EQ(ctr().puts, 1);
-  return 0;
+  return g_failed;
 }
 
 static int life7(void) {
@@ -2553,6 +2568,7 @@ static int run_child(int (*fn)(void)) {
   if (pid == 0) {
     g_checks = g_failed = 0;
     int f = fn();
+    if (f == 0) f = g_failed;                      /* (a check that failed counts, whatever the function returned) */
     printf("  %d checks, %d failed\n", g_checks, f);
     fflush(stdout);
     _exit(f ? 1 : 0);

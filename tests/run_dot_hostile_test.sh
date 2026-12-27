@@ -1,12 +1,12 @@
 #!/bin/sh
 # run_dot_hostile_test.sh - the running server beside a karidns-tls that has been taken over (0.8 A3): tests/tls_hostile.c in the place of the real one, one server for each thing it does.
 #   A  what breaks a rule of the link (a position, random octets, an unknown connection, a query before the handshake, too many queries, an unknown frame, scribbling over all of the shared
-#      memory): the log says which rule, the program is killed and started again with a growing wait; with the real program in its place DNS over TLS works, without a restart of the server
-#   B  what breaks none: bells without end, false counters, a flood of valid queries, log lines without end, one that ends at once: nobody else gets less CPU than he needs, and the log
+#      memory, a transfer channel with a position that cannot be or given back under a wrong number): the log says which rule, the program is killed and started again with a growing wait; with the real program in its place DNS over TLS works, without a restart of the server
+#   B  what breaks none: bells without end, false counters, a flood of valid queries, log lines without end, one that ends at once, a client certificate that nobody has shown: nobody else gets less CPU than he needs, and the log
 #      stays small
-#   C  what is only found by its time: answers that are never taken, connections about which nothing is said: given up after half a minute
+#   C  what is only found by its time: answers that are never taken, connections about which nothing is said, a transfer channel that is not given back: given up after half a minute
 # In all of them every query over UDP and TCP is answered meanwhile, by the same Backend, and no descriptor is left.  SKIP (exit 0, with the reason) without FreeBSD, a compiler or the
-# openssl command.  About 90 s.  As root the server and the program run as nobody.
+# openssl command.  About 2 minutes.  As root the server and the program run as nobody.
 set -u
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -79,7 +79,9 @@ begin() { # MODE [the program that runs first]
 tls "$M" { cert-file "$W/a.crt"; key-file "$W/a.key"; };
 options { pid-file "none"; $USER_OPT port $P; tls-proxy-path "$D/karidns-tls"; listen-on { 127.0.0.1; }; listen-on-v6 { none; }; listen-on port $T tls "$M" { 127.0.0.1; }; worker-threads 1; };
 control-channel { socket "$D/c.sock"; secret "$SECRET"; algorithm hmac-sha256; };
-zone "ex.test" { type master; file "$W/ex.zone"; };
+zone "ex.test" { type master; file "$W/ex.zone"; allow-transfer { any; }; };
+key "k1" { algorithm hmac-sha256; secret "$SECRET"; };
+zone "ct.test" { type master; file "$W/ex.zone"; allow-transfer transport tls { any; key "k1"; }; };
 zone "fwd.test" { type forward; forward only; forwarders { 127.0.0.1 port $(cat "$W/mute.port"); }; forward-timeout 500; };
 EOC
     "$KARIDNS" -f -c "$D/s.conf" > "$D/s.log" 2>&1 &
@@ -111,9 +113,11 @@ quick() {
 }
 killed_for() { grep -q "(tls.link.broken) karidns-tls broke the rules of its link to the server: .*\($1\)" "$D/s.log" && grep -q '(tls.proxy.stopped) karidns-tls is stopped: it broke the rules' "$D/s.log"; }
 # the real program in the place of the other: the next start is a good one
+real() { cp "$TLSBIN" "$D/new" && chmod 755 "$D/new" && mv "$D/new" "$D/karidns-tls"; }
+# asis: nobody ends the other, it runs into its end by itself
 healed() {
     kill "$(cat "$D/cl")" 2>/dev/null
-    cp "$TLSBIN" "$D/new" && chmod 755 "$D/new" && mv "$D/new" "$D/karidns-tls"
+    real
     _k=$(pgrep -P "$PID" karidns-tls); [ -z "$_k" ] || [ "$1" = asis ] || kill -9 "$_k" 2>/dev/null
     wait_for 70 dot_ok && [ "$(backend_pid)" = "$(cat "$D/backend")" ] && pass "$M: with the real program DNS over TLS works, and the Backend is the one from the start" || fail "$M: no DNS over TLS with the real program: $(ctl status | grep 'DNS over TLS')"
 }
@@ -124,11 +128,20 @@ finish() {
 }
 
 # ---------------------------------------------------------------- C begins: half a minute beside the others
-begin deaf; begin mute; C0=$(date +%s)
+# Each of them lives once: as soon as it runs, the real program is in its place for the next start.  A second life would be as long as the first, or longer (xkeep waits for a client), and
+# where it is when its turn comes below is chance: the server then needs the rest of that life and a longer wait to heal, and that was more than healed() gives it (a CI run)
+begin deaf; begin mute; begin xkeep; C0=$(date +%s)
+for M in deaf mute xkeep; do
+    use $M
+    runs() { [ "$(ps -o comm= -p "$(sed -n "s/.*karidns-tls started (pid \([0-9]*\).*/\1/p" "$D/s.log" | head -1)")" = karidns-tls ]; }      # (not the look at the certificates before the start)
+    wait_for 10 runs || fail "$M: the program does not run"
+    real
+    quick "$M, while it runs"
+done
 
 # ---------------------------------------------------------------- A
 for one in "position:a position in a ring" "noise:a frame that is none\|a position in a ring" "slot:a frame for a connection that does not exist" "early:does not fit the state" \
-           "many:more queries than allowed" "xfer:a frame that is none" "scribble:."; do
+           "many:more queries than allowed" "xfer:a frame that is none" "xhead:a position in a ring" "xrel:a zone transfer channel used against its rules" "scribble:."; do
     if [ "${one%%:*}" = scribble ]; then   # first the real program, to know the descriptors of a server that is well
         begin scribble "$TLSBIN"
         wait_for 10 dot_ok && sleep 1.5; F0=$(fds)
@@ -152,7 +165,7 @@ for one in "position:a position in a ring" "noise:a frame that is none\|a positi
 done
 
 # ---------------------------------------------------------------- B
-for M in bells counters flood talks; do
+for M in bells counters flood talks claims; do
     begin $M
     sleep 1; c0=$(cpu_of_kd_tls); w0=$(date +%s)
     quick "$M"
@@ -163,6 +176,7 @@ for M in bells counters flood talks; do
                   && pass "$M: karictl status, stats and reload come to an end: $(head -c 100 "$D/r.out")" || fail "$M: karictl reload took $(($(date +%s) - s)) s: $(cat "$D/r.out")" ;;
     flood) [ "$(stat_of queries)" -gt 2000 ] && pass "$M: $(stat_of queries) queries over the link meanwhile" || fail "$M: $(stat_of queries) queries" ;;
     talks) [ "$(wc -l < "$D/s.log")" -lt 2000 ] && ! grep -v '(tls\.\|\[TLS\]' "$D/s.log" | grep -q nonsense && pass "$M: $(wc -l < "$D/s.log" | tr -d ' ') lines in the log, each marked as its own" || fail "$M: $(wc -l < "$D/s.log") lines: $(grep nonsense "$D/s.log" | head -2)" ;;
+    claims) wait_for 10 grep -q 'claim: ' "$D/s.log"; grep -q 'claim: refused' "$D/s.log" && pass "$M: a client certificate on a listener without a ca-file gives nothing" || fail "$M: $(grep 'claim:' "$D/s.log" | head -2)" ;;
     esac
     [ $M = counters ] || ! grep -q 'tls.link.broken' "$D/s.log" && pass "$M: its link is not given up" || fail "$M: $(grep tls.link "$D/s.log" | head -2)"
     healed now
@@ -175,11 +189,14 @@ quick dies
 healed asis; finish
 
 # ---------------------------------------------------------------- C ends
-for one in "deaf:the answers are not taken" "mute:a connection got no end"; do
+for one in "deaf:the answers are not taken" "mute:a connection got no end" "xkeep:a connection got no end"; do
     use "${one%%:*}"
     wait_for $((60 - ($(date +%s) - C0) > 5 ? 60 - ($(date +%s) - C0) : 5)) killed_for "${one#*:}" && pass "$M: given up when its time was over" || fail "$M: $(grep 'tls\.' "$D/s.log" | head -3)"
+    healed asis
+    [ $M = deaf ] && want="it stood still and was killed" || want="it broke the rules of its link to the server and was killed"
+    ctl status | grep -q "starts of karidns-tls: 2 (before the last one: $want" && pass "$M: one life, and karictl status says why it ended" || fail "$M: $(ctl status | grep 'starts of')"
     quick "$M"
-    healed asis; finish
+    finish
 done
 echo ""
 [ "$FAILS" -eq 0 ] && echo "run_dot_hostile_test: all checks passed" || { echo "run_dot_hostile_test: $FAILS check(s) FAILED"; exit 1; }

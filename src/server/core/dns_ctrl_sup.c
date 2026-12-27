@@ -29,7 +29,9 @@
 #define SERVE 0
 #define TX 1
 
-int g_ctrl_reload_fd = -1;
+#define CTRL_LINK_ROOM (8 * (int)sizeof(ctrl_link_msg_t) + 4096)
+
+int g_ctrl_reload_fd = -1, g_ctrl_link_fd = -1;
 
 _Static_assert((int)CTRL_CEIL_READ == (int)CTL_R_READ && (int)CTRL_CEIL_RELOAD == (int)CTL_R_RELOAD && (int)CTRL_CEIL_RELOAD_ZONE == (int)CTL_R_RELOAD_ZONE && (int)CTRL_CEIL_RECONFIG == (int)CTL_R_RECONFIG &&
                (int)CTRL_CEIL_NOTIFY == (int)CTL_R_NOTIFY && (int)CTRL_CEIL_RETRANSFER == (int)CTL_R_RETRANSFER && (int)CTRL_CEIL_ROLLBACK == (int)CTL_R_ROLLBACK, "one set of bits");
@@ -49,6 +51,7 @@ static const char *exit_text(int code) {
     case CTL_EXIT_STATE: return "its state directory cannot be used";
     case CTL_EXIT_TORN: return "a state file was replaced, but is not sure to stay";
     case CTL_EXIT_PARTNER: return "the other process of the pair has ended, or does not answer";
+    case CTL_EXIT_BACKEND: return "its connection to the server has ended";
     default: return NULL;
   }
 }
@@ -360,16 +363,28 @@ static bool h_init(child_group_t *g, const child_env_t *env, char *err, size_t e
 
 static bool h_open(child_group_t *g, char *err, size_t errlen) {
   ctrl_sup_t *const s = g->ctx;
-  int q[2];
-  cap_rights_t w;
-  s->null_fd = open("/dev/null", O_RDWR | O_CLOEXEC);
-  if (s->null_fd < 0 || pipe2(q, O_CLOEXEC | O_NONBLOCK) != 0) {
+  int q[2], c[2];
+  cap_rights_t w, in;
+  if (!child_dgram_pair(c, CTRL_LINK_ROOM)) {
+    snprintf(err, errlen, "no descriptors for remote-control: %s", strerror(errno));
+    return s->restarted;
+  }
+  s->link_fd = c[0];
+  g_ctrl_link_fd = c[1];
+  if (pipe2(q, O_CLOEXEC | O_NONBLOCK) != 0) {
     snprintf(err, errlen, "no descriptors for remote-control: %s", strerror(errno));
     return s->restarted;
   }
   s->req_fd = q[0];
   g_ctrl_reload_fd = q[1];
   cap_rights_init(&w, CAP_WRITE);
+  cap_rights_init(&in, CAP_READ, CAP_EVENT);
+  if (!limit_fd_rights(g_ctrl_link_fd, &in, "remote control link")) {
+    snprintf(err, errlen, "the socket for the connection between karidns-ctrl and the server cannot be limited: %s", strerror(errno));
+    close_fd(&g_ctrl_link_fd);
+    close_fd(&s->link_fd);
+    if (!s->restarted) return false;
+  }
   if (!limit_fd_rights(g_ctrl_reload_fd, &w, "remote control reload pipe")) {
     snprintf(err, errlen, "the pipe for the reloads of remote-control cannot be limited: %s", strerror(errno));
     close_fd(&g_ctrl_reload_fd);           /* (a Backend without it: a reload does not reach the pair) */
@@ -386,6 +401,7 @@ static bool h_open(child_group_t *g, char *err, size_t errlen) {
 static void h_after_fork_manager(child_group_t *g) {
   const ctrl_sup_t *const s = g->ctx;
   close_fd(&g_ctrl_reload_fd);
+  close_fd(&g_ctrl_link_fd);
   if (!child_fd_sigio(s->req_fd)) syslog(LOG_WARNING, "[CTRL] Cannot arm SIGIO: %m; a change of remote-control waits for the next poll");
 }
 
@@ -394,6 +410,8 @@ static void start_close(ctrl_sup_t *s) {
     close_fd(&s->start.set[i]);
     close_fd(&s->start.rec[i]);
     close_fd(&s->start.flushed[i]);
+    close_fd(&s->start.ask[i]);
+    close_fd(&s->start.answer[i]);
   }
 }
 
@@ -411,33 +429,39 @@ static void h_close_in_child(child_group_t *g, child_role_t role) {
   for (int i = 0; i < KARIDNS_CTRL_LISTEN_MAX; i++) close_fd(&s->udp[i]);
   close_fd(&s->admin_fd);
   close_fd(&s->req_fd);
-  close_fd(&s->null_fd);
+  close_fd(&s->link_fd);
   start_close(s);
   feeds_close(s);
-  if (role != CHILD_ROLE_BACKEND) close_fd(&g_ctrl_reload_fd);
+  if (role == CHILD_ROLE_BACKEND) return;
+  close_fd(&g_ctrl_reload_fd);
+  close_fd(&g_ctrl_link_fd);
 }
 
 /* The descriptors are those of CTL_FD_* and CTL_TXFD_* (ctl_txrec.h) */
 static bool h_prepare(child_group_t *g, child_start_t *st, char *err, size_t errlen) {
   ctrl_sup_t *const s = g->ctx;
-  static cap_rights_t in, out, wr, adm, rx, tx, none;
+  static cap_rights_t in, out, wr, adm, rx, tx;
   char families[KARIDNS_CTRL_LISTEN_MAX + 1] = "";
   if (s->not_root) {
     snprintf(err, errlen, "%s", k_not_root);
     return false;
   }
   if (s->no_users && !users_again(s, err, errlen)) return false;
-  if (s->null_fd < 0) s->null_fd = open("/dev/null", O_RDWR | O_CLOEXEC);
+  if (s->link_fd < 0) {                    /* (the Backend has no other end, and cannot get one any more) */
+    snprintf(err, errlen, "there is no way to connect karidns-ctrl with the server since the crash: restart the server");
+    return false;
+  }
   if (!sockets_ready(s, err, errlen)) return false;
   if (s->admin_fd < 0) s->admin_fd = admin_open(s->admin_socket, err, errlen);
   if (s->admin_fd < 0) return false;
   int p[2];
-  bool ok = s->null_fd >= 0;
+  bool ok = true;
   for (int i = 0; ok && i < 2; i++) {
     ok = pipe2(p, O_CLOEXEC | O_NONBLOCK) == 0;
     if (ok) s->start.set[i] = p[0], s->feed[i].fd = p[1];
   }
-  ok = ok && pipe2(s->start.rec, O_CLOEXEC | O_NONBLOCK) == 0 && pipe2(s->start.flushed, O_CLOEXEC | O_NONBLOCK) == 0;
+  ok = ok && pipe2(s->start.rec, O_CLOEXEC | O_NONBLOCK) == 0 && pipe2(s->start.flushed, O_CLOEXEC | O_NONBLOCK) == 0 && pipe2(s->start.ask, O_CLOEXEC | O_NONBLOCK) == 0 &&
+       pipe2(s->start.answer, O_CLOEXEC | O_NONBLOCK) == 0;
   if (!ok) {
     snprintf(err, errlen, "no descriptors: %s", strerror(errno));
     start_close(s);
@@ -455,15 +479,14 @@ static bool h_prepare(child_group_t *g, child_start_t *st, char *err, size_t err
   cap_rights_init(&adm, CAP_ACCEPT, CAP_EVENT, CAP_READ, CAP_WRITE, CAP_GETSOCKOPT);      /* (an accepted socket takes over those of the listener) */
   cap_rights_init(&rx, CAP_RECV, CAP_EVENT, CAP_GETPEERNAME, CAP_GETSOCKNAME);
   cap_rights_init(&tx, CAP_SEND, CAP_CONNECT, CAP_EVENT);
-  cap_rights_init(&none);
   child_start_t *const a = &st[SERVE], *const b = &st[TX];
   a->log_rights = b->log_rights = &wr;
   child_fd(a, s->start.set[SERVE], &in);
   child_fd(a, s->admin_fd, &adm);
   child_fd(a, s->start.rec[1], &out);
   child_fd(a, s->start.flushed[0], &in);
-  child_fd(a, s->null_fd, &none);          /* the two pipes to the Backend: operations that need it are answered with BACKEND_DOWN */
-  child_fd(a, s->null_fd, &none);
+  child_fd(a, s->start.answer[0], &in);
+  child_fd(a, s->start.ask[1], &out);
   child_fd(b, s->start.set[TX], &in);
   child_fd(b, s->start.rec[0], &in);
   child_fd(b, s->start.flushed[1], &wr);
@@ -493,9 +516,27 @@ static bool h_prepare(child_group_t *g, child_start_t *st, char *err, size_t err
   return true;
 }
 
-/* Each program learns from the end of a pipe that the other one is gone, so nobody else may keep a copy */
+/* The Backend gets its ends of the two pipes to karidns-ctrl, each with the rights that it needs */
+static void link_hand(ctrl_sup_t *s) {
+  const ctrl_link_msg_t m = { CTRL_LINK_MAGIC, (uint32_t)s->g.starts };
+  int fds[CTRL_LINK_FDS];
+  cap_rights_t in, out;
+  cap_rights_init(&in, CAP_READ, CAP_EVENT);
+  cap_rights_init(&out, CAP_WRITE, CAP_EVENT);
+  if (!limit_fd_rights(s->start.ask[0], &in, "remote control requests") || !limit_fd_rights(s->start.answer[1], &out, "remote control answers")) {
+    child_group_kill(&s->g, "the pipes to the server cannot be limited");
+    return;
+  }
+  fds[CTRL_LINK_IN] = s->start.ask[0];
+  fds[CTRL_LINK_OUT] = s->start.answer[1];
+  s->start.ask[0] = s->start.answer[1] = -1;      /* (child_group_hand() has them now, whatever comes of it) */
+  (void)child_group_hand(&s->g, s->link_fd, &m, sizeof(m), fds, CTRL_LINK_FDS);
+}
+
+/* Each program, and the Backend, learns from the end of a pipe that the other side is gone, so nobody else may keep a copy */
 static void h_started(child_group_t *g, bool ok) {
   ctrl_sup_t *const s = g->ctx;
+  if (ok) link_hand(s);
   start_close(s);
   if (!ok) feeds_close(s);
 }
@@ -539,8 +580,8 @@ static const child_ops_t k_ops = {
 void ctrl_sup_setup(ctrl_sup_t *s) {
   memset(s, 0, sizeof(*s));
   for (int i = 0; i < KARIDNS_CTRL_LISTEN_MAX; i++) s->udp[i] = -1;
-  s->admin_fd = s->req_fd = s->null_fd = s->feed[0].fd = s->feed[1].fd = -1;
-  for (int i = 0; i < 2; i++) s->start.set[i] = s->start.rec[i] = s->start.flushed[i] = -1;
+  s->admin_fd = s->req_fd = s->link_fd = s->feed[0].fd = s->feed[1].fd = -1;
+  for (int i = 0; i < 2; i++) s->start.set[i] = s->start.rec[i] = s->start.flushed[i] = s->start.ask[i] = s->start.answer[i] = -1;
   s->prog[SERVE] = (child_prog_t){
     .name = "karidns-ctrl",
     .log = { "[CTRL]", "karidns-ctrl", LOGC_GENERAL, LOG_CRIT },      /* (a revocation that is not durable, a second key for one code: somebody has to look at it now) */

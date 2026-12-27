@@ -21,7 +21,7 @@
 #     types of one name and class), none when it is not (a second name or class, a repeated question, a truncated one) or the opcode is not QUERY,
 #     NOTIFY or UPDATE; an UPDATE keeps the zone names before the bad one
 #   - send-extended-errors no: no EDE on any refusal or error of a transfer (the TCP dispatch, the transfer thread, the query engine)
-#   - transfers-out: a request over the limit is REFUSED with EDE 0 "Too many zone transfers in progress" (not 18 Prohibited)
+#   - transfers-out: a request over the limit is answered SERVFAIL with EDE 0 "Too many zone transfers in progress" (not 18 Prohibited)
 #   - the log lines name the class of the request ('ax.test/CH')
 #   - the log of category xfer-out names the reason ("bad zone transfer request: malformed request, <why> (FORMERR)")
 #   - a zone of the database that is not in memory (D1a): the same FORMERR, and nothing is fetched for it (needs root; SKIP without it)
@@ -86,7 +86,7 @@ PROG_USER_OPT=""
 [ "$(id -u)" = "0" ] && PROG_USER_OPT='program-user "nobody";'
 cp tests/plugins/dnstestscript.pl "$T/plugin.pl" && chmod 755 "$T/plugin.pl"
 CLOSED=$(kari_port 1 $((PORT + 1)))     # nothing listens there: the forwarder of fw.test
-# write_conf EXTRA: the configuration, with EXTRA among the options.  sz.test is a secondary whose primary does not answer: a zone without data
+# write_conf EXTRA [ZONES]: the configuration, with EXTRA among the options.  sz.test is a secondary whose primary does not answer: a zone without data
 write_conf() {
 cat > "$T/k.conf" <<EOF
 options { port $PORT; bind-address { 127.0.0.1; }; pid-file "none"; allow-program-zones yes; program-zone-mode free; $USER_OPT $1 };
@@ -96,6 +96,7 @@ zone "kz.test" { type master; file "$T/kz.zone"; allow-transfer { key "k1"; }; }
 zone "fw.test" { type forward; forwarders { 127.0.0.1 port $CLOSED; }; forward-timeout 500; };
 zone "pg.test" { type program; program "$T/plugin.pl"; $PROG_USER_OPT program-timeout 2000; };
 zone "sz.test" { type slave; primaries { 127.0.0.1 port $CLOSED; }; allow-transfer { 127.0.0.1; }; };
+${2:-}
 logging {
     channel xo { file "$T/logs/xfer.log"; severity debug 1; print-category yes; print-severity yes; };
     category xfer-out { xo; };
@@ -272,13 +273,26 @@ lg "transfer of 'pg.test/IN': bad zone transfer request: malformed request, ANCO
 if grep -qE "AddressSanitizer|UndefinedBehaviorSanitizer|runtime error:" "$T/server.log"; then fail "sanitizer report in server.log"; tail -20 "$T/server.log"; else pass "no sanitizer report"; fi
 stop_srv
 
-echo "== transfers-out 0: every transfer is over the limit, REFUSED with EDE 0 and its text (a server-side reason, not 18 Prohibited)"
-write_conf "transfers-out 0;"
+echo "== over transfers-out: SERVFAIL (as BIND) with EDE 0 and its text (a server-side reason, not 18 Prohibited)"
+# one transfer that does not read holds the one place
+perl -e 'print "\$TTL 300\n\$ORIGIN big.test.\n\@ IN SOA ns1 hostmaster 1 3600 600 86400 60\n\@ IN NS ns1\nns1 IN A 192.0.2.1\n"; printf "h%d IN TXT \"%s\"\n", $_, "x" x 200 for 1 .. 20000' > "$T/big.zone"
+chmod 644 "$T/big.zone"
+hold_place() {
+    rm -f "$T/hold.ready" "$T/hold.go"
+    perl "$ROOT/tests/lib_stall_xfr_client.pl" --port "$PORT" --zone big.test --ready "$T/hold.ready" --go "$T/hold.go" > "$T/hold.out" 2>&1 &
+    HOLD=$!
+    i=0; while [ ! -s "$T/hold.ready" ] && kari_poll i 350; do sleep 0.1; i=$((i + 1)); done
+    grep -q started "$T/hold.ready" || fail "the transfer that holds the place did not start: $(cat "$T/hold.out")"
+}
+give_place() { : > "$T/hold.go"; wait "$HOLD"; }
+write_conf "transfers-out 1;" "zone \"big.test\" { type master; file \"$T/big.zone\"; allow-transfer { 127.0.0.1; }; };"
 start_srv
-t "AXFR over transfers-out: REFUSED, EDE 0 'Too many zone transfers in progress'" \
-  '^rcode=5 tc=0 aa=0 qd=1 an=0 ns=0 ar=1 .* ede=0 ede-text="Too many zone transfers in progress"$' --name ax.test --type AXFR --edns-version 0 --show-ede-text
-t "IXFR over transfers-out, signed: REFUSED, EDE 0, signed" '^rcode=5 tc=0 aa=0 qd=1 an=0 ns=0 ar=2 .* tsig=ok ede=0$' --name kz.test --type IXFR --ixfr-serial 1 --edns-version 0 --key "k1:$SECRET" --show-ede
-lg "transfer of 'ax.test/IN': AXFR request denied: quota reached (transfers-out 0)" && pass "the quota is logged" || fail "the quota was not logged"
+hold_place
+t "AXFR over transfers-out: SERVFAIL, EDE 0 'Too many zone transfers in progress'" \
+  '^rcode=2 tc=0 aa=0 qd=1 an=0 ns=0 ar=1 .* ede=0 ede-text="Too many zone transfers in progress"$' --name ax.test --type AXFR --edns-version 0 --show-ede-text
+t "IXFR over transfers-out, signed: SERVFAIL, EDE 0, signed" '^rcode=2 tc=0 aa=0 qd=1 an=0 ns=0 ar=2 .* tsig=ok ede=0$' --name kz.test --type IXFR --ixfr-serial 1 --edns-version 0 --key "k1:$SECRET" --show-ede
+lg "transfer of 'ax.test/IN': AXFR request denied: quota reached (transfers-out 1)" && pass "the quota is logged" || fail "the quota was not logged"
+give_place
 stop_srv
 
 echo "== send-extended-errors no: no EDE on a transfer's refusal or error (the TCP dispatch, the transfer thread, the query engine)"
@@ -293,9 +307,11 @@ t "UDP IXFR, no such zone: no EDE"                      "^rcode=5 .*$NOEDE" --ud
 t "secondary without data (transfer thread): SERVFAIL, no EDE" "^rcode=2 .*$NOEDE" --name sz.test --type AXFR --edns-version 0 --show-ede
 t "a zone transfer still works"                         "$XFER" --name ax.test --type AXFR
 stop_srv
-write_conf "send-extended-errors no; transfers-out 0;"
+write_conf "send-extended-errors no; transfers-out 1;" "zone \"big.test\" { type master; file \"$T/big.zone\"; allow-transfer { 127.0.0.1; }; };"
 start_srv
-t "transfers-out 0 and send-extended-errors no: REFUSED, no EDE" "^rcode=5 .*$NOEDE" --name ax.test --type AXFR --edns-version 0 --show-ede
+hold_place
+t "over transfers-out and send-extended-errors no: SERVFAIL, no EDE" "^rcode=2 .*$NOEDE" --name ax.test --type AXFR --edns-version 0 --show-ede
+give_place
 if grep -qE "AddressSanitizer|UndefinedBehaviorSanitizer|runtime error:" "$T/server.log"; then fail "sanitizer report in server.log"; tail -20 "$T/server.log"; else pass "no sanitizer report"; fi
 stop_srv
 

@@ -166,6 +166,11 @@ export async function reloadState(ctx, { ds, zone, facts, want, views = [], dele
   const list = views.length ? views : [undefined];
   for (const v of list) {
     const r = await app.runTool(app.settings.karictl, reloadArgv(app.settings, zone, v), { timeoutMs: 60000, maxOutput: 1 << 16 });
+    // the server gives up the answer, not the reload: the loader has the request already (a slow or busy disk is enough)
+    if (!r.spawnError && !r.timedOut && /^ERROR timeout:/m.test(`${r.stderr ?? ''}\n${r.stdout ?? ''}`)) {
+      app.log.warn(`${ctx.id}: karictl reload ${zone}: the server did not answer within its db-reload-timeout; it goes on with the reload (it can still fail: see 'karictl dbstatus')`);
+      continue;
+    }
     if (r.spawnError || r.timedOut || r.code !== 0) {
       const why = clip(r.spawnError ?? (r.timedOut ? 'timed out' : (r.stderr || r.stdout || `exit status ${r.code}`)), 200).replace(/\s+/g, ' ');
       app.log.warn(`${ctx.id}: karictl reload ${zone} failed: ${why}`);

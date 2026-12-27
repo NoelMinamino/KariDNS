@@ -143,23 +143,43 @@ bool tls_back_renew(tls_back_t *b, const tls_query_t *q) {
   return s != NULL;
 }
 
-bool tls_back_end(tls_back_t *b, const tls_query_t *q, const uint8_t *msg, size_t len) {
+/* The frame that ends q goes out: f with its type, its length and aux.  1: it did; 0: the connection is gone (or the link broken): dropped; -1: no room */
+static int end_with(tls_back_t *b, const tls_query_t *q, tls_frame_t *f, const struct iovec *v) {
   uint8_t k;
   tls_slot_t *const s = open_query(b, q, &k);
   if (!s) {
     count(&b->stats->late_answers, 1);
-    return true;
+    return 0;
   }
-  const bool none = !msg || len < 12 || len > TLS_FRAME_MAX;
-  const struct iovec v = { .iov_base = (void *)(uintptr_t)msg, .iov_len = none ? 0 : len };
-  tls_frame_t f = { .type = none ? TLS_F_NONE : TLS_F_ANSWER, .len = (uint32_t)v.iov_len, .slot = q->slot, .gen = q->gen, .qid = q->qid };
-  const int r = tls_ring_put(&b->a, &f, &v, none ? 0 : 1);
-  if (r < 0) broken(b, TLS_BAD_POSITION);
-  if (r <= 0) return r < 0;
+  f->slot = q->slot;
+  f->gen = q->gen;
+  f->qid = q->qid;
+  const int r = tls_ring_put(&b->a, f, v, f->len ? 1 : 0);
+  if (r < 0) {
+    broken(b, TLS_BAD_POSITION);
+    return 0;
+  }
+  if (r == 0) return -1;
   s->nopen--;
   s->qid[k] = s->qid[s->nopen];
   s->since[k] = s->since[s->nopen];
-  return true;
+  return 1;
+}
+
+bool tls_back_end(tls_back_t *b, const tls_query_t *q, const uint8_t *msg, size_t len) {
+  const bool none = !msg || len < 12 || len > TLS_FRAME_MAX;
+  const struct iovec v = { .iov_base = (void *)(uintptr_t)msg, .iov_len = none ? 0 : len };
+  tls_frame_t f = { .type = none ? TLS_F_NONE : TLS_F_ANSWER, .len = (uint32_t)v.iov_len };
+  return end_with(b, q, &f, &v) >= 0;
+}
+
+int tls_back_xfer(tls_back_t *b, const tls_query_t *q, uint32_t channel, uint32_t use) {
+  tls_frame_t f = { .type = TLS_F_XFER, .aux = channel << 24 | use };
+  return end_with(b, q, &f, NULL);
+}
+
+void tls_back_break(tls_back_t *b, tls_broken_t why) {
+  if (b->epoch && !b->broken) (void)broken(b, why);
 }
 
 /* ---- from karidns-tls ---- */

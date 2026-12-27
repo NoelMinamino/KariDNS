@@ -366,6 +366,7 @@ typedef struct {
 typedef struct {
     compress_entry_t table[COMPRESS_HASH_SIZE];
     uint16_t current_generation;
+    bool keep_case;      /* a pointer goes only to a name written with the same letters (zone transfers, RFC 5936 §3.4); compress_ctx_init_packet() leaves it as it is */
 } compress_ctx_t;
 
 // TSIG キー構造体
@@ -974,6 +975,7 @@ typedef struct {
     uint64_t alerts_zones;                       /* zones with an alerts block that the last check looked at */
     uint64_t alerts_check_us;                    /* how long the last check took (microseconds) */
     uint64_t alerts_build_us;                    /* how long the last build of the list of those zones took (when the configuration was read) */
+    uint64_t transfers_out[2][3];                /* 0.8: requests for a transfer over TCP ([0]) and TLS ([1]): done, rejected, aborted (XFR_OUT_DONE ... of dns_axfr_ixfr.h) */
 } karidns_stats_total_t;
 
 /* ---- Extended AXFR records (KariDNS extension): the one encoder, shared by Extended AXFR out (dns_axfr_ixfr.c, from the

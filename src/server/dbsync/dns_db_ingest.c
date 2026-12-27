@@ -347,6 +347,7 @@ typedef struct {
   uint64_t all_force_id;       /* the request id of the last `reload -force` of everything */
   bool ch_failed;                /* an entry of this pass / drain could not be recorded: its cursor is not kept */
   uint32_t nbulk;                /* fetches of the wanted bodies in flight */
+  uint64_t bulk_avg;             /* ... and the size of their images, an average of the last ones (octets; 0: none came yet) */
   uint32_t nblate;               /* ... of which late (fetch_late()): they do not count in the limits of the fill (fill_room()) */
   uint32_t nqlate;               /* the late ones that are not the fill's: they are no pressure and hold no limit (fetch_fg()) */
   bool qonly;                    /* 0.7 first-fill latency: fetch_issue() makes the requests of queries only (no fill, no warm-up): the ingest thread waits for the store's journal (ing_journal_wait()) */
@@ -371,6 +372,9 @@ typedef struct {
   char rf_reason[KDB_REASON_LEN];
   bool req_wait;               /* the zone of the request the batch answers is being fetched: the batch is not answered before it is here */
   uint64_t req_fetch_id;
+  uint64_t bc_seq;             /* the records of the batch that has ended are being made durable by the reconcile thread (db_recon_post_commit()); 0: no.  BATCH_RESULT and what follows wait for it, the frames of the first stream too */
+  kdb_batch_end_t bc_end;      /* ... its BATCH_END; view_err points to bc_view_err */
+  uint8_t bc_view_err[(KARIDNS_DB_MAX_VIEWS + 7) / 8];
   bool defer_end;              /* BATCH_END has come and the answer is held for it */
   uint64_t defer_batch;
   int64_t defer_ms;
@@ -1200,6 +1204,7 @@ static bool resolve_zone_settings(ing_t *g, ing_job_t *j, const kdb_zone_begin_t
     char notes[400];
     if (db_acl_ceiling_configured(ccfg) && ceiling_notes(ccfg, &sh->ext, notes, sizeof(notes)) > 0)
       syslog(LOG_WARNING, "[DB] zone '%s' (first zone with these settings): %s", j->zone, notes);
+    if (db_settings_transfer_open(&sh->ext, ccfg)) syslog(LOG_WARNING, "[DB] zone '%s' (first zone with these settings): %s", j->zone, DB_SETTINGS_TRANSFER_OPEN);
     rcu_aux_read_unlock();
   } else {
     free(key);
@@ -2772,6 +2777,7 @@ static void drop_stream(ing_t *g) {
   db_recon_abort_stream();                    /* 0.7 WP7b: a pass that was cut off sweeps nothing (the reconcile thread forgets it; what it was given and has not applied is dropped) */
   g->held_valid = false;
   g->read_off = false;
+  g->bc_seq = 0;                              /* (... and the end of its batch: a commit that runs is nobody's) */
   g->defer_end = false;                       /* (the loader that waited for BATCH_RESULT is gone) */
   g->req_wait = false;
   g->need_cleanup = true;                     /* zones in flight are finished by the main loop, not from here */
@@ -3041,6 +3047,7 @@ static void on_inventory_req(ing_t *g) {
     protocol_error(g, "INVENTORY_REQ with the store protocol on");
     return;
   }
+  drain_all(g);                                         /* (a body of the loader before that is still being installed belongs in the list) */
   g->inv_active = true;
   memset(&g->inv_cur, 0, sizeof(g->inv_cur));
   g->inv_sent = 0;
@@ -3422,10 +3429,30 @@ static void on_zone_hold(ing_t *g, const kdb_msg_t *m) {
   if (r & (ZDIR_SIG_MEM | ZDIR_SIG_UNSIGNED)) db_signer_count((r & ZDIR_SIG_MEM) != 0, (r & ZDIR_SIG_OLD) != 0);
 }
 
+/* BATCH_END.  0.7 store S2: what the batch wrote to the store is made durable (after sync_all(): the reconcile thread's records are in it) before the loader and whoever asked for the batch are told.  0.8: the
+ * reconcile thread does it.  Its fsync()s are seconds on a slow or busy disk, and this thread brings the bodies the queries wait for: with 2 s for each, a zone that was just added was answered after 6 s, or 12 s right after another change */
+static void batch_end_done(ing_t *g, const kdb_batch_end_t *b, int sr);
 static void on_batch_end(ing_t *g, const kdb_msg_t *m) {
   const kdb_batch_end_t *b = &m->u.batch_end;
   sync_all(g);
-  const int sr = db_store_batch_end();                   /* 0.7 store S2: what the batch wrote to the store is made durable (after sync_all(): the reconcile thread's records are in it) */
+  g->bc_end = *b;
+  if (b->view_err.p) {                                   /* (it points into the frame) */
+    const size_t n = b->view_err.len < sizeof(g->bc_view_err) ? b->view_err.len : sizeof(g->bc_view_err);
+    memcpy(g->bc_view_err, b->view_err.p, n);
+    g->bc_end.view_err.p = (const char *)g->bc_view_err;
+    g->bc_end.view_err.len = (uint32_t)n;
+  }
+  g->bc_seq = db_store_enabled() ? db_recon_post_commit() : 0;
+  if (g->bc_seq == 0) batch_end_done(g, &g->bc_end, db_store_batch_end());
+}
+/* the commit of the batch that has ended is over? */
+static void batch_end_poll(ing_t *g) {
+  int sr;
+  if (g->bc_seq == 0 || !db_recon_commit_take(g->bc_seq, &sr)) return;
+  g->bc_seq = 0;
+  batch_end_done(g, &g->bc_end, sr);
+}
+static void batch_end_done(ing_t *g, const kdb_batch_end_t *b, int sr) {
   if (db_recon_noroom_take()) g->b_store_err = ENOSPC;   /* (an entry could not be recorded: without this the loader went past it, and a new zone or a change was not seen before a restart) */
   if (sr < 0) g->b_store_err = -sr;                     /* (else what a zone of the batch set: job_finish(), round 3) */
   if (sr < 0 && !(g->loader_feat & KDB_FEAT_BATCH_STATUS))
@@ -4456,6 +4483,14 @@ static bool stream_frame(ing_t *g, const kdb_frame_t *fr) {
   kdb_msg_t msg;
   kdb_rc_t rc;
   const uint16_t t = fr->type;
+  if (g->bc_seq) {                                       /* (the loader waits for BATCH_RESULT before it sends anything else; one that does not is not trusted to) */
+    if (!db_recon_idle()) {
+      stream_hold(g, fr, false);
+      return false;
+    }
+    batch_end_poll(g);
+    if (g->stream_fd < 0) return false;
+  }
   {                                                      /* a protocol error that the reconcile thread found in a page: before any frame is handled (the thread may be idle again by now, and BATCH_END or CHANGES would commit what the stream said after the bad page) */
     char why[KDB_REASON_LEN];
     if (db_recon_error_take(why, sizeof(why))) {
@@ -4567,6 +4602,7 @@ static void recon_poll(ing_t *g) {
     return;
   }
   if (db_recon_wanted_take()) bulk_kick(g);
+  batch_end_poll(g);
   if (g->held_valid && g->stream_fd >= 0 && (g->hold_room ? db_recon_room() : db_recon_idle())) {
     if (g->read_off) {
       struct kevent ev;
@@ -4697,7 +4733,7 @@ static bool reeval_cb(void *ud, const char *view, const dbreg_zone_t *z) {
     const zone_config_t *dc = atomic_load_explicit(&zdir_entry(z)->dbcfg, memory_order_acquire);
     if (dc && dc->ext_shared) x = dc->ext;
   } else {
-    zone_ext_shared_t *sh = atomic_load_explicit(&((dbreg_zone_t *)z)->sh, memory_order_acquire);
+    zone_ext_shared_t *sh = zdir_settings(z, NULL);
     if (sh) x = &sh->ext;
   }
   if (!x) return true;
@@ -4732,7 +4768,7 @@ static bool apexw_cb(void *ud, const char *view, const dbreg_zone_t *z) {
   if ((z->kind & ZDIR_K_STORED) || zdir_entry(z) || atomic_load_explicit((_Atomic(zdir_apex_t *) *)&z->apex, memory_order_relaxed) || (z->flags & (ZDIR_F_DELETED | ZDIR_F_WARM | ZDIR_F_NOAPEX)) || !z->digest || z->shadowed ||
       atomic_load_explicit((_Atomic uint8_t *)&z->state, memory_order_relaxed) == ZDIR_ST_ERROR || strlen(z->name) > PARK_ZONE_MAX || strlen(view) > PARK_VIEW_MAX)
     return true;
-  if (!dbreg_apex_wanted_cfg(c->cfg, view, z->name, atomic_load_explicit((_Atomic(zone_ext_shared_t *) *)&z->sh, memory_order_acquire))) return true;
+  if (!dbreg_apex_wanted_cfg(c->cfg, view, z->name, zdir_settings(z, NULL))) return true;
   snprintf(c->item[c->n].view, sizeof(c->item[0].view), "%s", view);
   snprintf(c->item[c->n].zone, sizeof(c->item[0].zone), "%s", z->name);
   c->n++;
@@ -5205,7 +5241,26 @@ static void freq_stamp(ing_freq_t *r, const char *view, const char *zone) {
 #ifdef KARIDNS_UNIT_TEST
 _Atomic uint32_t db_ingest_test_fill_max;
 #endif
+/* 0.8: with memory-limit, the bodies on their way (which are not in the total that the limit bounds) take at most a sixteenth of it, one at least; and while the zones in memory are over the limit, which steady
+ * queries can make last for ever, at most ING_BULK_OVER of them are on their way: a body does not stay in memory (dbreg_commit_store_only()), but its read is one more beside those of the queries */
+#ifndef ING_BULK_OVER
+#define ING_BULK_OVER 8
+#endif
+static uint32_t bulk_mem_limit_of(uint64_t lim, uint64_t avg, bool over) {
+  uint64_t n = lim && avg ? lim / 16 / avg : UINT32_MAX;
+  if (n < 1) n = 1;
+  if (over && n > ING_BULK_OVER) n = ING_BULK_OVER;
+  return n > UINT32_MAX ? UINT32_MAX : (uint32_t)n;
+}
+#ifdef KARIDNS_UNIT_TEST
+uint32_t db_ingest_test_bulk_mem_limit(uint64_t lim, uint64_t avg, bool over) { return bulk_mem_limit_of(lim, avg, over); }
+#endif
 static bool fill_room(const ing_t *g, uint32_t limit) {
+  const uint64_t ml = dbreg_cache_limit();
+  if (ml) {
+    const uint32_t m = bulk_mem_limit_of(ml, g->bulk_avg, dbreg_cache_over_limit());
+    if (m < limit) limit = m;
+  }
 #ifdef KARIDNS_UNIT_TEST
   const uint32_t t = atomic_load_explicit(&db_ingest_test_fill_max, memory_order_relaxed);
   if (t && t < limit) limit = t;
@@ -6302,7 +6357,7 @@ static void fetch_issue(ing_t *g) {
       {
         /* the places of fetch-concurrency are one pool (park_place_take()): only this thread takes them (a fetch keeps its place until it is over), so that fetches in flight
          * stay within the limit */
-        bool over = dbreg_cache_over_limit();
+        bool over = !bulk && dbreg_cache_over_limit();      /* (0.8: a body that nobody waits for is not kept in memory; fill_room() bounds them) */
         if (over && can_wait) {
           /* (0.7 B2 W8) room on demand: with none waiting before it, room is made now (the zones that the cache manager would take at its next round, the coldest first); if that
            * does not bring the zones in memory under the hard line the request waits for it (wq_head_ready() makes room again) */
@@ -6322,10 +6377,6 @@ static void fetch_issue(ing_t *g) {
           if (can_wait) {                                /* every place is taken */
             if (!wq_wait(g, &q, &hold_place, &hold_tok, &hold_key, wq_deadline, wq_room, from_wq, dns_mono_ms())) wq_overflow(&q);
             continue;
-          }
-          if (bulk) {                                       /* (0.7 WP7b: the scan stands before the zone again; it is asked for at the next pass) */
-            bulk_put_back(g, bulk_zid, bulk_back, bulk_np);
-            break;
           }
           if (warm) {
             warm_add_ex(g, q.view, q.zone, hot, false);
@@ -6579,6 +6630,7 @@ static void on_fetch_begin(ing_t *g, const kdb_zone_begin_t *zb) {
     return;
   }
   j->fill = r && r->bulk;
+  if (j->fill && j->img_size) g->bulk_avg = g->bulk_avg ? (g->bulk_avg * 7 + j->img_size) / 8 : j->img_size;
   if (r && r->v_valid) {
     j->iv_valid = true;
     j->iv_sid = r->v_sid;
@@ -7063,6 +7115,7 @@ static void *cache_thread(void *arg) {
     if (!lim) {
       ts.tv_sec = 1;
     } else {
+      dbreg_cache_retire_early();
       int64_t t0 = dns_mono_ms();
       uint32_t n = dbreg_cache_manager_paused() ? 0 : dbreg_cache_round();   /* (a unit test that paused the manager makes the rounds itself: two of them at once would take out more and fight for the lock, CI flakes row 79) */
       int64_t dt = dns_mono_ms() - t0;
@@ -7269,6 +7322,40 @@ static void zone_stall_check(ing_t *g) {
     fetch_protocol_error(g, why);
   }
 }
+
+/* The time limits (zone_stall_check(), fetch_expire()) judge the silence of the loader by what was read of it.  After a pass that held this thread for long (the commit of a batch waits for the disk) the answers of
+ * that time are still in the sockets: the loader was taken for silent, its stream closed or its database said to be unreadable.  So the streams are read once more before that; of a loader that does stand still
+ * nothing is there, and it is found in the same pass.  A stream that is paused is left as it is (the limits know that: zone_stalled()). */
+#define ING_LOOK_NS 250000000LL
+#ifdef KARIDNS_UNIT_TEST
+void (*_Atomic db_ingest_test_turn_hook)(int where);       /* called by the ingest thread in every pass (a test holds it there): 0: after the events, before zone_stall_check(); 1: after again_run(), before fetch_expire() */
+#endif
+static void streams_look_once(ing_t *g) {
+  if (g->stream_fd >= 0 && g->cur && !g->read_off && !g->held_valid && !g->sresume) {
+    on_stream_readable(g);
+    if (g->need_cleanup) cleanup_stream_state(g);
+  }
+  if (g->fetch_fd >= 0 && (g->fcur || g->nfreq > 0)) {     /* (last: what the other stream brought may have taken long) */
+    on_fetch_readable(g);
+    if (g->need_cleanup) cleanup_stream_state(g);
+  }
+  wake_flush(g);
+}
+/* *t: when the streams were last read.  (What a look brings may take long itself: again, a few times) */
+static void streams_look(ing_t *g, int64_t *t) {
+  for (int i = 0; i < 3 && dns_mono_ns() - *t >= ING_LOOK_NS; i++) {
+    *t = dns_mono_ns();
+    streams_look_once(g);
+  }
+}
+#ifdef KARIDNS_UNIT_TEST
+static void turn_hook(int where) {
+  void (*th)(int) = atomic_load_explicit(&db_ingest_test_turn_hook, memory_order_acquire);
+  if (th) th(where);
+}
+#else
+#define turn_hook(where) ((void)0)
+#endif
 
 /* 0.7 first-fill latency (W1): the bound of the store's journal (4 x its limit) at the end of a pass of the loop.  It used to be one wait for the checkpoint (seconds on ZFS during a first fill),
  * with no request of a query made meanwhile: the lookups and the fetches of the queries waited behind the fill's writes.  Now the wait is cut into ING_JW_SLICE_MS slices, and between them the
@@ -7479,14 +7566,19 @@ static void *ingest_thread(void *arg) {
     if (g->sresume && !ran_s && g->stream_fd >= 0) on_stream_readable(g);        /* (what the last pass left, when no event of the stream came) */
     if (g->fresume && !ran_f && g->fetch_fd >= 0) on_fetch_readable(g);
     if (g->inv_active) pump_inventory(g);
+    turn_hook(0);
+    int64_t t_look = t_wake;
+    streams_look(g, &t_look);
     zone_stall_check(g);
     if (g->need_cleanup) cleanup_stream_state(g);
     again_run(g);
+    turn_hook(1);
     wr_run(g);
     maybe_apply_delta(g);
     if (g->nwarm > 0 || g->fmore || g->nwq > 0 || g->nlq > 0 || g->bg_on || later_wait(g) == 0 || park_fetch_pending()) fetch_issue(g);
     shed_release_check(g);
     apex_walk_step(g);
+    streams_look(g, &t_look);                                /* (what came in between, a zone whose install is made again above all, may have taken long) */
     fetch_expire(g);
     dd_tick(g, dns_mono_ms());                               /* (0.7 first-fill latency: the line of the queries a database that cannot be read left unanswered) */
     k6_tick(g, dns_mono_ms());                               /* (0.8 K6: the end of the start, the line of one that lasts; every 100 ms at the most) */
@@ -7904,7 +7996,8 @@ static void settings_status(status_ctx_t *c, const zone_db_entry_t *e) {
   else
     st_append(c, "  settings: the zone's own metadata\n");
   if (x->allow_transfer_count > 0 || x->tsig_keys_count > 0) {
-    st_append(c, "  allow-transfer:");
+    char stmt[64];
+    st_append(c, "  %s:", xfr_only_text(&x->allow_transfer_only, stmt, sizeof(stmt)));
     st_list(c, "addresses", x->allow_transfer, x->allow_transfer_count);
     st_list(c, "keys", x->tsig_keys, x->tsig_keys_count);
     st_append(c, " (match %s)\n", x->transfer_acl_match == ACL_MATCH_ANY ? "any" : "all");

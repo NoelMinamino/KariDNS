@@ -394,3 +394,5 @@
 "tx-user"
 "reload-zone"
 "100M"
+"transport"
+"tcp"

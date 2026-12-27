@@ -124,7 +124,7 @@ static int update_run(update_place_t *p, uint8_t *full, compress_ctx_t *cc, bool
   }
   tsig_received_at(0);
   if (p->udp) p->udp_frame = udp_late_frame(full, &p->udp_ipc, len, peer->client_ip, port, qname, qtype, qclass, p->has_edns, p->dnssec_ok, rrl_cfg, zone);
-  else if (len > 0) submit_response_log(LOG_ACT_SENT, peer->client_ip, port, qname, qclass, qtype, res[3] & 0x0F, p->has_edns, p->dnssec_ok);
+  else if (len > 0) submit_response_log(LOG_ACT_SENT, peer->client_ip, port, qname, qclass, qtype, (uint8_t)dns_response_rcode(res, (size_t)len), p->has_edns, p->dnssec_ok);
   else submit_unanswered_log(len, peer->client_ip, port, qname, qclass, qtype, p->has_edns, p->dnssec_ok);
   return len;
 }

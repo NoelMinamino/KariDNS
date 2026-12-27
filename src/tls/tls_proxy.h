@@ -19,6 +19,8 @@ typedef struct {
   int chan_fd;                             /* the Backend's (tls_open_msg_t, with a client's socket) */
   int bell_fd;                             /* wakes us */
   int peer_bell_fd;                        /* wakes the Backend */
+  uint32_t channels;                       /* for zone transfers: at most TLS_XFER_CHANNELS */
+  int xbell_fd[TLS_XFER_CHANNELS];         /* the first `channels`: each wakes the Backend's thread of one */
   tls_link_mem_t *mem;
   tls_shm_t *shm;
   int nlisten;

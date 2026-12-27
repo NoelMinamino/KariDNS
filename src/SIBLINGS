@@ -40,6 +40,7 @@ src/server/xfr/dns_axfr_ixfr.h
 src/server/xfr/dns_catalog_zone.c
 src/server/core/dns_server_core.c
 src/server/core/dns_control.c
+src/server/core/dns_control_ops.c
 tests/test_dynamic_update_engine.c
 tests/test_axfr_ixfr_engine.c
 tests/run_notify_source_test.sh
@@ -90,6 +91,18 @@ tests/test_wire_helpers.c
 tests/test_zone_image.c
 tests/test_dag_format.c
 tests/test_query_engine_expanded.c
+
+[same-rr]
+note: when two records are the same RR (RFC 2181 s5: owner, type, class, canonical RDATA, and the same clients see both): compare_records() decides; the hash of each table has to agree with it (the freeze keeps the first of them, the lint reports them, an IXFR deletes one, the diff of two images, the ZONEMD and signing order, the update).
+src/lib/dns_zone_parser.c
+src/zone/dns_zone_image.c
+src/zone/dns_zone_lint.c
+src/zone/dns_zone_canon.c
+src/server/xfr/dns_axfr_ixfr.c
+src/server/xfr/dns_update_apply.c
+src/db/dns_pdns_reader.c
+tests/test_zone_image.c
+tests/run_repeated_rr_test.sh
 
 [zone-formats-and-rdata]
 note: the RR types are spelled out in each member (parser, generic \# of RFC 3597, tinydns ':', lint, text writer, rows, render, PowerDNS reader, karicheck, dag print_rdata); a new or changed type goes through all of them.
@@ -225,9 +238,11 @@ src/server/core/dns_priv_sandbox.c
 src/server/core/dns_priv_sandbox.h
 src/server/core/dns_server_core.c
 src/server/core/dns_control.c
+src/server/core/dns_control_ops.c
 src/server/core/dns_plugin_sup.c
 src/server/core/dns_ctrl_sup.c
 src/server/core/dns_ctrl_link.h
+src/server/core/dns_ctrl_wire.c
 src/server/core/dns_dnstap.c
 src/server/core/dns_fd_guard.h
 src/server/core/dns_log.c
@@ -384,6 +399,7 @@ src/server/core/dns_park.h
 src/server/core/dns_ipc_frame.h
 src/server/core/dns_server_core.c
 src/server/core/dns_control.c
+src/server/core/dns_control_ops.c
 tests/test_park.c
 tests/test_server_core.c
 
@@ -498,12 +514,17 @@ tests/test_karictl_report.c
 tests/run_karictl_support_report_test.sh
 
 [control-channel-programs]
-note: karidns-ctrl and karidns-ctrl-tx (src/ctrld/): the descriptors, arguments, records (ctl_txrec.h) and configuration sets between the manager and the two programs have a writer and a reader in different programs, and these can be of different versions (karidns-ctrl is a package of its own): a change needs a look at CTL_LINK_VERSION.  The state files have one writer and one reader (ctrl_state.c), and a new field needs a new version of the file.
+note: karidns-ctrl and karidns-ctrl-tx (src/ctrld/): the descriptors, arguments, records (ctl_txrec.h) and configuration sets between the manager and the two programs, and the frames between karidns-ctrl and the Backend (ctl_kcw.h), have a writer and a reader in different programs, and these can be of different versions (karidns-ctrl is a package of its own): a change needs a look at CTL_LINK_VERSION.  The state files have one writer and one reader (ctrl_state.c), and a new field needs a new version of the file.
 src/ctrld/
 src/ctl/ctl_txrec.c
 src/ctl/ctl_txrec.h
+src/ctl/ctl_kcw.c
+src/ctl/ctl_kcw.h
 docs/kdctl1-spec.md
 tests/test_ctl_txrec.c
+tests/test_ctl_kcw.c
+tests/test_ctrl_kcw.c
+tests/test_ctrl_bulk.c
 tests/test_ctrl_state.c
 tests/test_ctrl_json.c
 tests/test_ctrl_tx.c
@@ -514,10 +535,14 @@ tests/fuzz/fuzz_ctl_txrec.c
 tests/fuzz/fuzz_ctrl_state.c
 tests/fuzz/fuzz_ctrl_json.c
 tests/fuzz/fuzz_ctrl_admin.c
+tests/fuzz/fuzz_ctrl_kcw_backend.c
+tests/fuzz/fuzz_ctrl_kcw_daemon.c
 src/lib/dns_ctrl_admin.h
 src/server/core/dns_ctrl_sup.c
 src/server/core/dns_ctrl_sup.h
 src/server/core/dns_ctrl_link.h
+src/server/core/dns_ctrl_wire.c
+src/server/core/dns_ctrl_wire.h
 tools/admin/karictl_remote.c
 tests/test_ctrl_sup.c
 tests/test_karictl_remote.c
@@ -546,9 +571,11 @@ tests/fuzz/fuzz_ctl_hs.c
 tests/fuzz/fuzz_ctl_data.c
 
 [tls-process]
-note: karidns-tls (src/tls/) is started by the manager (dns_tls_sup.c, on dns_child_sup.c) and speaks with the Backend (dns_tls_link.c, dns_tls_msg.c): the messages of tls_msg.h have a writer and a reader on two sides, and the descriptor numbers and arguments of h_prepare() are those of the program.  karicheck makes the same SSL_CTX (tls_ctx.c).  The link has a side in each program: a rule for what one side sends (tls_conn.c, dns_tls_conn.c) is a check on the other one, a case of test_tls_link.c, a line of tls_link_mutants.pl and a step of the two fuzz harnesses; a change of what goes over it needs a look at TLS_LAYOUT.
+note: karidns-tls (src/tls/) is started by the manager (dns_tls_sup.c, on dns_child_sup.c) and speaks with the Backend (dns_tls_link.c, dns_tls_msg.c): the messages of tls_msg.h have a writer and a reader on two sides, and the descriptor numbers and arguments of h_prepare() are those of the program.  karicheck makes the same SSL_CTX (tls_ctx.c).  The link has a side in each program: a rule for what one side sends (tls_conn.c, dns_tls_conn.c) is a check on the other one, a case of test_tls_link.c, a line of tls_link_mutants.pl and a step of the two fuzz harnesses; a change of what goes over it needs a look at TLS_LAYOUT.  The channels of the zone transfers have their sides in tls_conn.c (tls_front_transfers()) and dns_tls_xfer.c.
 src/tls/
 src/server/core/dns_tls_conn.c
+src/server/core/dns_tls_xfer.c
+tests/tls_xfer_cases.h
 src/server/core/dns_tls_sup.c
 src/server/core/dns_tls_link.c
 src/server/core/dns_tls_msg.c
@@ -568,4 +595,7 @@ tests/test_tls_msg.c
 tests/run_dot_test.sh
 tests/run_dot_load_test.sh
 tests/run_dot_hostile_test.sh
+tests/run_xot_test.sh
+tests/run_xot_interop_test.sh
+tests/xot_client.pl
 tests/tls_hostile.c

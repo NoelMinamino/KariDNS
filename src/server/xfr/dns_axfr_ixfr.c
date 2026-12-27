@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/event.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <openssl/crypto.h>
@@ -39,6 +40,12 @@
 
 _Atomic int g_xfr_in_active = 0;
 _Atomic int g_xfr_out_active = 0;
+_Atomic uint64_t g_xfr_out_total[2][XFR_OUT_RESULTS];
+#ifdef KARIDNS_TEST_EVICT
+/* TEST ONLY (as xfr-delay): `karictl xfr-fail thread|memory|off` makes xfr_out_start() behave as if pthread_create() (XD_NO_THREAD) or the allocation of the transfer's arguments (XD_NO_MEMORY) had
+ * failed, so that the refusal of those branches can be tested (run_xfr_dispatch_fault_test.sh).  Here, as many test programs link this file without the server */
+_Atomic int g_test_xfr_fail;
+#endif
 /* max-transfer-time-out / max-transfer-idle-out of the outbound transfer this thread serves (send_tcp_dns_message() reads them) */
 _Thread_local int64_t g_tcp_send_deadline_ms = 0;   /* CLOCK_MONOTONIC ms */
 _Thread_local uint32_t g_tcp_send_idle_secs = 0;
@@ -462,6 +469,87 @@ void ixfr_history_clear(ixfr_history_t *h) {
   atomic_store_explicit(&h->units, 0, memory_order_relaxed);
 }
 
+/* ---- the tag definitions of the configuration and IXFR ----
+ * A zone whose records have $LOCATION / $ECS-SUBNET tags and whose data defines none of the kind is served with location-tags / ecs-tags of karidns.conf.  An
+ * Extended AXFR (version 3) carries the definitions that count for the zone (xfr_copy_config_tags()); an IXFR carries records only.  So an IXFR is right
+ * only for a secondary that has the definitions that count now, and those change with karidns.conf and with the first record of another tag. */
+
+/* The configuration's definitions of `kind` for the zone, when the zone is served with them (its data has none).  Read section held. */
+static const ecs_tag_def_t *zone_conf_tagdefs(server_config_t *cfg, const zone_db_entry_t *entry, const zone_image_t *img, int kind, int *n) {
+  zone_image_tags_t own;
+  *n = 0;
+  zone_image_tags_open(img, kind, &own);
+  if (!cfg || own.left > 0) return NULL;
+  const zone_ext_t *x = zext(zone_entry_config(cfg, entry));
+  const bool ecs = kind == ZONE_IMAGE_TAGS_ECS;
+  const ecs_tag_def_t *d = ecs ? x->ecs_tags : x->location_tags;
+  *n = ecs ? x->ecs_tag_count : x->location_tag_count;
+  if (!d) {
+    d = ecs ? cfg->ecs_tags : cfg->location_tags;
+    *n = ecs ? cfg->ecs_tag_count : cfg->location_tag_count;
+  }
+  return d;
+}
+
+/* The definitions that count for this version of the zone now, as a number: 0 when none of its records depends on definitions of the configuration */
+static uint32_t ixfr_tags_now(const zone_db_entry_t *entry, const zone_image_t *img) {
+  if (!(img->flags & ZONE_IMAGE_F_VIEW)) return 0;
+  uint64_t h = 0;
+  rcu_aux_read_lock();                      /* (the configuration is read in a read section only; they nest) */
+  server_config_t *cfg = acquire_config_snapshot();
+  for (int kind = ZONE_IMAGE_TAGS_LOCATION; kind <= ZONE_IMAGE_TAGS_ECS; kind++) {
+    zone_image_tags_t own;
+    zone_image_tags_open(img, kind, &own);
+    if (own.left > 0) continue;
+    int nd = 0;
+    const ecs_tag_def_t *d = zone_conf_tagdefs(cfg, entry, img, kind, &nd);
+    zone_tag_range_t *r = NULL;
+    size_t n = 0;
+    const int rc = zone_image_tag_ranges(img, kind, d, nd, &r, &n);
+    if (rc < 0) {                           /* out of memory: nothing is known, so no secondary gets an IXFR */
+      h = IXFR_TAGS_UNKNOWN;
+      break;
+    }
+    if (rc > 0) h = zone_build_hash(kind ? "ecs" : "location", h ^ (nd > 0));
+    for (size_t i = 0; i < n; i++) {
+      const cidr_entry_t *c = &r[i].cidr->parsed;
+      const uint8_t head[3] = { c->is_any, c->family == AF_INET6, c->prefix };
+      h = zone_build_hash_data(c->addr, sizeof(c->addr), zone_build_hash_data(head, sizeof(head), zone_build_hash(r[i].def->tag, h)));
+    }
+    free(r);
+  }
+  if (cfg) release_config_snapshot(cfg);
+  rcu_aux_read_unlock();
+  const uint32_t v = (uint32_t)(h ^ h >> 32);
+  return h <= IXFR_TAGS_UNKNOWN ? (uint32_t)h : v <= IXFR_TAGS_UNKNOWN ? v + 2 : v;
+}
+
+/* A secondary asks for the zone while the definitions that count are `now`.  When they are not those of the last version, secondaries with the old ones and
+ * (after this transfer) with the new ones have the same serial: no difference that is kept, nor the next one, may be sent to any of them.  A history that a
+ * restart made empty is the same case: the secondaries have the definitions from before. */
+static void ixfr_tags_seen(zone_db_entry_t *entry, uint32_t now) {
+  ixfr_history_t *h = &entry->ixfr_history;
+  if (now == 0) return;                     /* (whatever a secondary has, it changes no answer) */
+  pthread_mutex_lock(&h->lock);
+  zone_x_t *x = zone_x_need(entry);         /* (no memory: 0 stays, which is not `now` either) */
+  if (!x || x->ixfr_tags != now) {
+    if (x) x->ixfr_tags = IXFR_TAGS_UNKNOWN;
+    if (h->entries) (void)ixfr_ring_resize(h, 0);
+  }
+  pthread_mutex_unlock(&h->lock);
+}
+
+/* A new version is published whose definitions are `now` (lock held).  false: a secondary that has the version before it may have other definitions, so the
+ * difference is not kept, and neither are the older ones: it gets the whole zone. */
+static bool ixfr_tags_publish(zone_db_entry_t *entry, uint32_t now) {
+  ixfr_history_t *h = &entry->ixfr_history;
+  zone_x_t *x = now ? zone_x_need(entry) : zone_x(entry);
+  const bool same = now == 0 || (x && now == x->ixfr_tags && now != IXFR_TAGS_UNKNOWN);
+  if (x) x->ixfr_tags = now;
+  if (!same && h->entries) (void)ixfr_ring_resize(h, 0);
+  return same;
+}
+
 /* Compare the published image of old_ver with the new one and keep the difference in the IXFR history of `entry`
  * (RFC 1995 §4: deletions and additions per version). Does nothing when the zone keeps no history (ixfr-history 0), a
  * serial is missing or not newer, or when the difference is larger than IXFR_MAX_DELTA RRs. */
@@ -515,9 +603,11 @@ void compute_ixfr_diff(zone_db_entry_t *entry, const zone_version_t *old_ver, co
   txn->added_count = (int)add_count;
   atomic_init(&txn->ref_count, 1);
 
+  const uint32_t tags = ixfr_tags_now(entry, ni);
   ixfr_history_t *h = &entry->ixfr_history;
   pthread_mutex_lock(&h->lock);
   depth = ixfr_history_depth(h); /* may have changed while the diff was computed */
+  if (!ixfr_tags_publish(entry, tags)) depth = 0;
   /* the ring is made on the first diff, with the configured size; a raised depth grows it here */
   if (depth > 0 && (!h->entries || h->cap < depth) && ixfr_ring_resize(h, depth) != 0) depth = 0;
   if (depth == 0) {
@@ -600,7 +690,9 @@ void xfr_log_denied(const char *client_ip, int client_port, const char *zone, ui
       break;
     case XD_NO_THREAD: xfr_log_c(LOG_LVL_ERROR, ip, port, zone, qclass, "%s request denied: cannot start a thread for the transfer", mn); break;
     case XD_NO_MEMORY: xfr_log_c(LOG_LVL_ERROR, ip, port, zone, qclass, "%s request denied: out of memory", mn); break;
-    case XD_TLS: xfr_log_c(LOG_LVL_INFO, ip, port, zone, qclass, "%s request denied: zone transfers over TLS are not supported (REFUSED)", mn); break;
+    case XD_TLS_VERSION: xfr_log_c(LOG_LVL_INFO, ip, port, zone, qclass, "%s request denied: zone transfers over TLS need TLS 1.3 (REFUSED)", mn); break;
+    case XD_TLS_ALPN: xfr_log_c(LOG_LVL_INFO, ip, port, zone, qclass, "%s request denied: zone transfers over TLS need ALPN dot (REFUSED)", mn); break;
+    case XD_CHANNELS: xfr_log_c(LOG_LVL_WARNING, ip, port, zone, qclass, "%s request denied: quota reached (%u transfers over TLS at the same time)", mn, (unsigned)limit); break;
     case XD_UDP_AXFR: xfr_log_c(LOG_LVL_INFO, ip, port, zone, qclass, "bad zone transfer request: attempted AXFR over UDP (FORMERR)"); break;
     case XD_BAD_REQUEST:               /* RFC 5936 2.1, RFC 1995 3: the request is not shaped like a transfer request (xfr_request_shape()); `limit` is the reason */
       xfr_log_c(LOG_LVL_INFO, ip, port, zone, qclass, "bad zone transfer request: malformed request, %s (FORMERR)", xfr_shape_text((xfr_shape_t)limit));
@@ -610,6 +702,10 @@ void xfr_log_denied(const char *client_ip, int client_port, const char *zone, ui
       break;
     default: break;
   }
+}
+
+void xfr_out_count(uint8_t transport, int result) {
+  atomic_fetch_add_explicit(&g_xfr_out_total[transport == XFR_OVER_TLS][result], 1, memory_order_relaxed);
 }
 
 void xfr_log_udp_ixfr(const char *client_ip, int client_port, const char *zone, uint32_t client_serial, uint32_t serial, bool up_to_date, bool from_summary) {
@@ -711,25 +807,6 @@ static bool ixfr_index_make(zone_arena_t *a) {
 
 /* The records of a name with many records, by a keyed hash of all that compare_records() looks at but the TTL (struct ixfr_same): a record is in the chain of its name or in one of these.  A chain that a deletion
  * would have to look through for more than IXFR_FEW records goes over, without its SOA records (parse_xfr_packet() replaces them in place); what is added later starts in the chain of the name again. */
-static bool ixfr_rec_hash(const dns_record_t *r, uint64_t *out) {
-  uint8_t small[512], *buf = small;
-  long len = dns_record_canonical_rdata(r, small, sizeof(small));
-  if (len < 0) {
-    buf = malloc(65535);
-    if (!buf) return false;
-    len = dns_record_canonical_rdata(r, buf, 65535);
-  }
-  const uint64_t w[3] = { (uint64_t)r->type_code << 32 | (uint64_t)(uint8_t)r->tinydns_loc[0] << 16 | (uint64_t)(uint8_t)r->tinydns_loc[1] << 8 | (r->tinydns_ttl_countdown ? 1 : 0), (uint64_t)r->tinydns_ttd,
-                          (uint64_t)len };
-  uint64_t h = zone_build_hash(r->name, 0);
-  if (r->ecs_subnet_tag) h = zone_build_hash(r->ecs_subnet_tag, h ^ 1);
-  if (r->bind_location_tag) h = zone_build_hash(r->bind_location_tag, h ^ 2);
-  h = zone_build_hash_data(w, sizeof(w), h);
-  if (len > 0) h = zone_build_hash_data(buf, (size_t)len, h);
-  if (buf != small) free(buf);
-  *out = h;
-  return true;
-}
 /* room for n more: 1, or 0 = no memory for it; -1 = no memory half way, the transfer cannot go on.  The table is of the zone's arena, which goes with the transfer */
 static int ixfr_same_room(zone_arena_t *a, struct ixfr_same *s, size_t n) {
   if (s->tab && s->n + n <= s->size) return 1;
@@ -742,7 +819,7 @@ static int ixfr_same_room(zone_arena_t *a, struct ixfr_same *s, size_t n) {
     while (s->tab[i] != -1) {
       uint64_t h;
       const int k = s->tab[i];
-      if (!ixfr_rec_hash(&a->records[k], &h)) return -1;
+      if (!dns_record_same_hash(&a->records[k], &h)) return -1;
       s->tab[i] = a->records[k].next_record;
       a->records[k].next_record = tab[h & (size - 1)];
       tab[h & (size - 1)] = k;
@@ -770,7 +847,7 @@ static bool ixfr_chain_split(zone_arena_t *a, struct ixfr_same *s, const char *n
       l = &r->next_record;
       continue;
     }
-    if (!ixfr_rec_hash(r, &h)) return false;
+    if (!dns_record_same_hash(r, &h)) return false;
     *l = r->next_record;
     r->next_record = s->tab[h & (s->size - 1)];
     s->tab[h & (s->size - 1)] = k;
@@ -793,7 +870,7 @@ static int ixfr_delete_record(zone_arena_t *a, struct ixfr_same *s, const dns_re
     if ((!at || *l < *at) && compare_records(&a->records[*l], rec, true)) at = l;
   if (s->n) {
     uint64_t h;
-    if (!ixfr_rec_hash(rec, &h)) return -1;
+    if (!dns_record_same_hash(rec, &h)) return -1;
     const int *const in_chain = at;
     for (int *l = &s->tab[h & (s->size - 1)]; *l != -1; l = &a->records[*l].next_record)
       if ((!at || *l < *at) && compare_records(&a->records[*l], rec, true)) at = l;
@@ -807,7 +884,7 @@ static int ixfr_delete_record(zone_arena_t *a, struct ixfr_same *s, const dns_re
     while (*l != -1 && *l != last) l = &a->records[*l].next_record;
     if (*l != last && s->n) {
       uint64_t h;
-      if (!ixfr_rec_hash(&a->records[last], &h)) return -1;
+      if (!dns_record_same_hash(&a->records[last], &h)) return -1;
       l = &s->tab[h & (s->size - 1)];
       while (*l != -1 && *l != last) l = &a->records[*l].next_record;
     }
@@ -815,6 +892,15 @@ static int ixfr_delete_record(zone_arena_t *a, struct ixfr_same *s, const dns_re
     a->records[k] = a->records[last];
   }
   return 1;
+}
+
+/* The same for every record that equals rec: a zone transferred by 0.7 can hold one RR twice (RFC 2181 section 5 knows it once), and its primary deletes it once.
+ * 1 = done, 0 = the zone has no such record, -1 = out of memory. */
+static int ixfr_delete_equal(zone_arena_t *a, struct ixfr_same *s, const dns_record_t *rec) {
+  const int first = ixfr_delete_record(a, s, rec);
+  int more = first;
+  while (more == 1) more = ixfr_delete_record(a, s, rec);
+  return more < 0 ? -1 : first;
 }
 
 int parse_xfr_packet(const uint8_t *packet, size_t packet_len,
@@ -1184,10 +1270,16 @@ int parse_xfr_packet(const uint8_t *packet, size_t packet_len,
         for (size_t k = 0; k < standby->count - 1; k++) {
           if (standby->records[k].type_code == 6 &&
               domain_names_match_ci(standby->records[k].name, domain)) {
-            const int next = standby->records[k].next_record;      /* (the same name: the record keeps its place in the chain, ixfr_delete_record()) */
+            const dns_record_t old = standby->records[k];
+            const int next = old.next_record;      /* (the same name: the record keeps its place in the chain, ixfr_delete_record()) */
             standby->records[k] = standby->records[standby->count - 1];
             standby->records[k].next_record = next;
             standby->count--;
+            /* a second copy of the old SOA (a zone of 0.7) goes too: it would stay with the old serial */
+            if (!compare_records(&old, &standby->records[k], true) && ixfr_delete_equal(standby, &session->ixfr_same, &old) < 0) {
+              syslog(LOG_ERR, "[AXFR] zone '%s': out of memory applying the IXFR (%zu records)", domain, standby->count);
+              return -1;
+            }
             break;
           }
         }
@@ -1224,7 +1316,7 @@ int parse_xfr_packet(const uint8_t *packet, size_t packet_len,
         session->is_ixfr = false;
       if (session->is_ixfr && session->is_deleting) {
         standby->count--;                                /* (rec stays in its slot, behind the zone) */
-        const int dr = ixfr_delete_record(standby, &session->ixfr_same, rec);
+        const int dr = ixfr_delete_equal(standby, &session->ixfr_same, rec);
         if (dr < 0) {
           syslog(LOG_ERR, "[AXFR] zone '%s': out of memory applying the IXFR (%zu records)", domain, standby->count);
           return -1;
@@ -1287,7 +1379,7 @@ time_t xfr_expire_deadline(bool transferred, bool has_expire, uint32_t expire_op
  * 戻り値 -1: 何も公開していない (ログ済み。what は "after %s" に入る)。image はここで解放しないので builder に残る。
  * どちらの場合も builder は呼ぶ側が zone_arena_destroy() する (二重に呼んでも安全)。*/
 /* batch 7: max-records, max-records-per-type, max-types-per-name (and max-zone-ttl of a primary zone) apply to a zone that arrives by transfer or
- * from a database as they do to a zone file (BIND: xfrin.c and zone.c both fail on DNS_R_TOOMANYRECORDS).  The transfer calls it before it records
+ * from a database as they do to a zone file (BIND: xfrin.c fails on DNS_R_TOOMANYRECORDS; it does not look at max-records for a file).  The transfer calls it before it records
  * the new serial and timers of the zone, so a refused zone leaves the old version, its serial and its refresh schedule as they were (the primary is
  * asked again at the retry interval).  0 = within the limits, -1 = refused (logged) or out of memory. */
 int zone_limits_gate(zone_db_entry_t *entry, zone_arena_t *builder, const char *what) {
@@ -2270,10 +2362,10 @@ typedef struct {
   uint16_t answers;
   compress_ctx_t comp_ctx;
   const uint8_t *req;
-  int client_fd;
+  const xfr_out_t *out;
   bool is_extended_axfr;
-  bool send_opt;         /* 最初のメッセージに OPT を付ける (Extended AXFR / RFC 7314 EXPIRE) */
-  bool opt_sent;
+  bool send_opt;         /* the request had an OPT: so has every message */
+  bool opt_sent;         /* the first one is out, with the options that belong to the transfer as a whole */
   bool is_subsequent;
   tsig_key_t *tsig_key;
   uint8_t tsig_mac[64];
@@ -2303,6 +2395,88 @@ static void axfr_count_sent(axfr_emit_ctx_t *ec, uint16_t answers, size_t len) {
              ec->tsig_key ? ", TSIG in use" : "");
 }
 
+/* The place of this thread in transfers-out, which xfr_out_start() has taken (a thread that a unit test starts has none, and the count stays 0) */
+static _Thread_local bool g_out_place = false;
+static void xfr_out_leave_place(void) {
+  if (g_out_place) xfr_slot_give_back(&g_xfr_out_active);
+  g_out_place = false;
+}
+
+/* One message of a transfer, or its one error answer, to the client.  NULL, or why it could not be sent.
+ * last: over TLS the client asks for its next zone on the same connection as soon as it has this message, and would be refused if this thread still had its place in transfers-out, although it keeps to
+ * the limit.  So the place is given back just before the message can be seen, and not before there is room for it.  (Over TCP it is at the end of the thread) */
+static const char *xfr_out_send(const xfr_out_t *out, const uint8_t *msg, size_t len, bool last) {
+  if (out->ops) {
+    const char *const why = last ? out->ops->room(out->ch, len) : NULL;
+    if (why) return why;
+    if (last) xfr_out_leave_place();
+    return out->ops->send(out->ch, msg, len);
+  }
+  return send_tcp_dns_message(out->fd, msg, len) < 0 ? "the message could not be sent to the client (closed, or a time limit of the transfer)" : NULL;      /* RFC 7766 §8 */
+}
+
+/* That was the last one.  (Over TCP the kernel has them, and the connection is closed behind them) */
+static void xfr_out_complete(const xfr_out_t *out) {
+  if (out->ops) out->ops->complete(out->ch);
+}
+
+static uint8_t xfr_tap_proto(const xfr_out_t *out) { return out->transport == XFR_OVER_TLS ? DNSTAP_PROTO_DOT : IPPROTO_TCP; }
+
+/* The message under construction goes out: `len` octets, with ANCOUNT, the OPT and the TSIG added here.  0, or -1 (ec->why).
+ * RFC 9103 §6.3.4: "if an OPT record is present in a received AXFR request, compliant responders MUST include an OPT record in each of the subsequent AXFR responses" (RFC 5936 §2.2.5 had only the
+ * first as SHOULD); over TCP too, as BIND 9.20 does.  EXPIRE (RFC 7314), the KariDNS extension and EDE are about the transfer and stand in the first one only; the DO bit of the request in all
+ * (RFC 3225 §3: "The DO bit of the query MUST be copied in the response").  Over TLS edns-tcp-keepalive stands in the first one as well (RFC 9103 §6.3.4, RFC 7828).
+ * The room: the RRs end at KARIDNS_AXFR_MSG_LIMIT, 535 octets before the longest message; an OPT without options is 11, the longest TSIG RR under 400 (RFC 8945 §4.2: two names of 255 at most, but
+ * the algorithm is one of ours, and a MAC of 64). */
+static int axfr_send_message(axfr_emit_ctx_t *ec, uint16_t len, bool last) {
+  ec->res[6] = (uint8_t)(ec->answers >> 8);
+  ec->res[7] = (uint8_t)(ec->answers & 0xFF);
+  if (ec->send_opt) {
+    uint16_t arcount = 0;
+    const bool alive = ec->resp_edns.has_keepalive_query;      /* (over TLS, the first message: the one option here whose value comes from the configuration) */
+    server_config_t *cfg = NULL;
+    if (alive) {
+      rcu_aux_read_lock();
+      cfg = acquire_config_snapshot();
+      edns_resp_transport(true, false);
+    }
+    assemble_edns_opt(ec->res, 65535, &len, &arcount, &ec->resp_edns, 0, true, cfg);
+    if (alive) {
+      edns_resp_transport(false, false);
+      if (cfg) release_config_snapshot(cfg);
+      rcu_aux_read_unlock();
+    }
+    ec->res[10] = (arcount >> 8) & 0xFF;
+    ec->res[11] = arcount & 0xFF;
+    if (!ec->opt_sent) ec->resp_edns = (edns_info_t){ .present = true, .dnssec_ok = ec->resp_edns.dnssec_ok };
+    ec->opt_sent = true;
+  }
+  if (ec->tsig_key) {
+    size_t sign_len = len;
+    if (tsig_sign_packet(ec->res, &sign_len, 65535, ec->tsig_key, 0, ec->tsig_mac, &ec->tsig_mac_len, NULL, 0, ec->is_subsequent) != 0) {
+      ec->why = "TSIG signing of a message failed";
+      return -1;
+    }
+    ec->is_subsequent = true;
+    len = (uint16_t)sign_len;
+  }
+  write_dnstap_event(NULL, 2 /*AUTH_RESPONSE*/, ec->res, len, (const struct sockaddr *)ec->client_addr, ec->client_len,
+                     ec->has_server_addr ? (const struct sockaddr *)ec->server_addr : NULL, ec->has_server_addr, xfr_tap_proto(ec->out));
+  ec->why = xfr_out_send(ec->out, ec->res, len, last);
+  if (ec->why) return -1;
+  axfr_count_sent(ec, ec->answers, len);
+  return 0;
+}
+
+/* The names of a new message: only the question so far.  A transfer keeps the letters of every name as they are in the zone (RFC 5936 §3.4: "when comparing
+ * for the purposes of message compression for AXFR, "a" is not equal to "A""; BIND 9.20 lib/ns/xfrout.c: DNS_COMPRESS_CASE). */
+static void axfr_comp_start(axfr_emit_ctx_t *ec) {
+  memset(&ec->comp_ctx, 0, sizeof(ec->comp_ctx));
+  compress_ctx_init_packet(&ec->comp_ctx);
+  ec->comp_ctx.keep_case = true;
+  register_wire_name_for_compression(ec->res, ec->q_offset, DNS_HEADER_SIZE, &ec->comp_ctx);
+}
+
 /* One RR to send: a builder record (IXFR history, KariDNS markers) or RR `rr` of a zone image (S5 B-2: the zone itself) */
 static int axfr_write_item(axfr_emit_ctx_t *ec, const dns_record_t *rec, const zone_image_t *img, uint32_t rr) {
   if (img) {
@@ -2318,34 +2492,7 @@ static int axfr_write_item(axfr_emit_ctx_t *ec, const dns_record_t *rec, const z
 static int axfr_emit_item(axfr_emit_ctx_t *ec, const dns_record_t *rec, const zone_image_t *img, uint32_t rr) {
   uint16_t prev_offset = ec->offset;
   if ((ec->one_answer && ec->answers > 0) || axfr_write_item(ec, rec, img, rr) < 0) {   /* the message is full, or (one-answer) holds its RR already */
-    ec->res[6] = (uint8_t)(ec->answers >> 8);
-    ec->res[7] = (uint8_t)(ec->answers & 0xFF);
-    if (ec->send_opt && !ec->opt_sent) {
-      uint16_t arcount = 0;
-      assemble_edns_opt(ec->res, 65535, &prev_offset, &arcount, &ec->resp_edns, 0, true, NULL);
-      ec->res[10] = (arcount >> 8) & 0xFF;
-      ec->res[11] = arcount & 0xFF;
-      ec->opt_sent = true;
-    }
-    if (ec->tsig_key) {
-      size_t sign_len = prev_offset;
-      if (tsig_sign_packet(ec->res, &sign_len, 65535, ec->tsig_key, 0, ec->tsig_mac,
-                           &ec->tsig_mac_len, NULL, 0, ec->is_subsequent) != 0) {
-        ec->why = "TSIG signing of a message failed";
-        return -1;
-      }
-      ec->is_subsequent = true;
-      prev_offset = (uint16_t)sign_len;
-    }
-    write_dnstap_event(NULL, 2 /*AUTH_RESPONSE*/, ec->res, prev_offset,
-                       (const struct sockaddr *)ec->client_addr, ec->client_len,
-                       ec->has_server_addr ? (const struct sockaddr *)ec->server_addr : NULL,
-                       ec->has_server_addr, IPPROTO_TCP);
-    if (send_tcp_dns_message(ec->client_fd, ec->res, prev_offset) < 0) {   /* RFC 7766 §8 */
-      ec->why = "the message could not be sent to the client (closed, or a time limit of the transfer)";
-      return -1;
-    }
-    axfr_count_sent(ec, ec->answers, prev_offset);
+    if (axfr_send_message(ec, prev_offset, false) < 0) return -1;
 
     /* 次のパケットの準備（QDCOUNT=1 と質問セクションを必ず引き継ぐ） */
     ec->offset = ec->q_offset;
@@ -2356,10 +2503,7 @@ static int axfr_emit_item(axfr_emit_ctx_t *ec, const dns_record_t *rec, const zo
     dns_init_response_header(ec->res, ec->req, 0, true); /* QR=1 AA=1、RA/Z/AD/TC は写さない (R-05) */
     ec->res[6] = 0; ec->res[7] = 0; ec->res[8] = 0; ec->res[9] = 0; ec->res[10] = 0; ec->res[11] = 0;
 
-    memset(&ec->comp_ctx, 0, sizeof(ec->comp_ctx));
-    compress_ctx_init_packet(&ec->comp_ctx);
-    /* パケットバッファを破壊せず質問セクションの名前を圧縮テーブルに登録 */
-    register_wire_name_for_compression(ec->res, ec->q_offset, DNS_HEADER_SIZE, &ec->comp_ctx);
+    axfr_comp_start(ec);
 
     if (axfr_write_item(ec, rec, img, rr) < 0) {
       kdns_logc(LOGC_XFER_OUT, LOG_ERR, "[AXFR] Record too large to fit in any TCP message (name=%s type=%u), aborting transfer",
@@ -2430,7 +2574,7 @@ static int axfr_emit_ixfr_soa(axfr_emit_ctx_t *ec, const dns_record_t *soa) {
  * 質問セクションまで (写す数は BIND と同じ: dns_error_qd_echo()) で切り (Rule 3)、要求に OPT があれば OPT と、send_ede (send-extended-errors) なら
  * EDE を付け (RFC 6891 §6.1.1、RFC 8914)、検証できた TSIG があれば同じ鍵で署名する (RFC 8945 §5.3)。aa は応答の AA ビット。
  * ede_code 0xFFFF は EDE なし、ede_text NULL は EXTRA-TEXT なし。 */
-static void axfr_send_error(int client_fd, const uint8_t *req, uint16_t req_len, uint8_t rcode, bool aa,
+static void axfr_send_error(const xfr_out_t *out, const uint8_t *req, uint16_t req_len, uint8_t rcode, bool aa,
                             bool send_ede, uint16_t ede_code, const char *ede_text,
                             tsig_key_t *tsig_key, const uint8_t *req_mac, size_t req_mac_len,
                             const struct sockaddr_storage *client_addr, socklen_t client_len,
@@ -2445,21 +2589,30 @@ static void axfr_send_error(int client_fd, const uint8_t *req, uint16_t req_len,
                                 &req_edns_r) == 0 && req_edns_r.present;
   req_edns_r.ede_count = 0;
   if (edns_ok && ede_code != 0xFFFF) add_ede(&req_edns_r, send_ede, ede_code, ede_text);
+  dns_qsection_t qs;                          /* (the question section walked once) */
+  dns_question_section_check(req, req_len, &qs);
+  const bool tls = out->transport == XFR_OVER_TLS;
+  int built;
+  rcu_aux_read_lock();                        /* (the configuration is read in a read section only; they nest) */
+  server_config_t *const ccfg = edns_ok && (tls || req_edns_r.has_cookie) ? acquire_config_snapshot() : NULL;
   /* 0.7, RFC 7873 §5.2.3 (as the query path and BIND 9.20, whose transfer errors go through ns_client_error() after process_opt()): a server
    * cookie made now, with the configuration's secret, never the request's COOKIE echoed */
   if (edns_ok && req_edns_r.has_cookie) {
     char cip[IP_TEXT_SIZE];
     const bool have_ip = client_addr && client_ip_text(client_addr, cip) && cip[0];
-    rcu_aux_read_lock();                      /* (the configuration is read in a read section only; they nest) */
-    server_config_t *ccfg = acquire_config_snapshot();
     edns_set_answer_cookie(ccfg, have_ip ? cip : NULL, &req_edns_r);
-    if (ccfg) release_config_snapshot(ccfg);
-    rcu_aux_read_unlock();
   }
-  dns_qsection_t qs;                          /* (the question section walked once) */
-  dns_question_section_check(req, req_len, &qs);
-  int built = dns_build_error_response_qs(&qs, req, req_len, res_buf, sizeof(res_buf), rcode, 0, qs.echo,
-                                          edns_ok ? &req_edns_r : NULL, true, NULL);
+  /* over TLS as the refusals of msg_serve(): edns-tcp-keepalive, and padded when the request was (RFC 7830 §4; only the messages with zone data are not: RFC 9103 §7.9.1) */
+  if (tls) edns_resp_transport(true, req_edns_r.has_padding);
+  built = dns_build_error_response_qs(&qs, req, req_len, res_buf, sizeof(res_buf), rcode, 0, qs.echo,
+                                      edns_ok ? &req_edns_r : NULL, true, tls ? ccfg : NULL);
+  if (tls && built > 0) {
+    const tsig_request_t sig = { .status = tsig_key ? TSIG_REQ_VALID : TSIG_REQ_NONE, .key = tsig_key };
+    built = (int)edns_resp_pad_signed(res_buf, (size_t)built, sizeof(res_buf), &sig);
+  }
+  if (tls) edns_resp_transport(false, false);
+  if (ccfg) release_config_snapshot(ccfg);
+  rcu_aux_read_unlock();
   if (built <= 0) return;
   if (aa) res_buf[2] |= 0x04;
   size_t copy_len = (size_t)built;
@@ -2475,8 +2628,8 @@ static void axfr_send_error(int client_fd, const uint8_t *req, uint16_t req_len,
   write_dnstap_event(NULL, 2 /*AUTH_RESPONSE*/, res_buf, copy_len,
                      (const struct sockaddr *)client_addr, client_len,
                      has_server_addr ? (const struct sockaddr *)server_addr : NULL,
-                     has_server_addr, IPPROTO_TCP);
-  send_tcp_dns_message(client_fd, res_buf, copy_len); /* RFC 7766 §8 */
+                     has_server_addr, xfr_tap_proto(out));
+  if (!xfr_out_send(out, res_buf, copy_len, true)) xfr_out_complete(out);
 }
 
 /* Extended AXFR (KariDNS 拡張) でしか運べないデータがゾーンにあるか。無ければ拡張を求める
@@ -2514,8 +2667,7 @@ static bool zone_has_multiple_or_restricted_soa(const zone_image_t *img) {
 typedef struct {
   char *settings;              /* v3: the settings of the zone as text (TYPE 65408); NULL: none to send */
   size_t settings_len;
-  ecs_tag_def_t *tagdefs[2];   /* v3: the configuration's location-tags [0] / ecs-tags [1] (clones), with the ones the zone's RRs use marked */
-  bool *tagdef_used[2];
+  ecs_tag_def_t *tagdefs[2];   /* v3: what of the configuration's location-tags [0] / ecs-tags [1] counts for the zone (copies) */
   int ntagdefs[2];
   char **trusted;              /* the configuration's ecs-trusted-resolvers (Extended AXFR v2 of a zone without its own) */
   int ntrusted;
@@ -2524,27 +2676,27 @@ typedef struct {
 
 static void xfr_copies_free(xfr_copies_t *c) {
   free(c->settings);
-  for (int k = 0; k < 2; k++) {
-    free_ecs_tags_array(c->tagdefs[k], c->ntagdefs[k]);
-    free(c->tagdef_used[k]);
-  }
+  for (int k = 0; k < 2; k++) free_ecs_tags_array(c->tagdefs[k], c->ntagdefs[k]);
   for (int i = 0; i < c->ntrusted; i++) free(c->trusted[i]);
   free(c->trusted);
   free(c->loc_tag);
   memset(c, 0, sizeof(*c));
 }
 
-/* B8t-2 (v3): the settings of the zone as this server applies them, as a TYPE 65408 record; nothing when there are none.  A zone whose data
- * carries its own trusted resolvers does not repeat them.  A text that does not fit the record is not sent (logged).  Read section held.
+/* B8t-2 (v3): the settings of the zone as this server applies them to a client of the view, as a TYPE 65408 record; nothing when there are none.  A zone whose data
+ * carries its own trusted resolvers does not repeat them.  Of a text that does not fit the record only `allow-transfer { none; }` is sent (logged).  Read section held.
  * -1: out of memory. */
-static int xfr_copy_settings(xfr_copies_t *c, server_config_t *cfg, const zone_db_entry_t *entry, bool omit_trusted) {
+static int xfr_copy_settings(xfr_copies_t *c, server_config_t *cfg, const zone_db_entry_t *entry, const char *view_name, bool omit_trusted) {
   if (!cfg) return 0;
   char *text = malloc(KARIDNS_SETTINGS_MAX + 1);
   if (!text) return -1;
-  size_t len = zone_settings_render(cfg, zone_entry_config(cfg, entry), omit_trusted, text, KARIDNS_SETTINGS_MAX + 1);
-  if (len == (size_t)-1)
-    kdns_logc(LOGC_XFER_OUT, LOG_WARNING, "[AXFR] zone '%s': the settings of the zone are longer than %u octets and are not sent", entry->domain, KARIDNS_SETTINGS_MAX);
-  if (len == (size_t)-1 || len == 0) {
+  size_t len = zone_settings_render_in_view(cfg, zone_entry_config(cfg, entry), view_name, omit_trusted, text, KARIDNS_SETTINGS_MAX + 1);
+  if (len == (size_t)-1) {
+    kdns_logc(LOGC_XFER_OUT, LOG_WARNING, "[AXFR] zone '%s': the settings of the zone are longer than %u octets and are not sent%s", entry->domain, KARIDNS_SETTINGS_MAX,
+              text[0] ? ", the secondary is told allow-transfer { none; }" : "");
+    len = strlen(text);
+  }
+  if (len == 0) {
     free(text);
     return 0;
   }
@@ -2553,92 +2705,102 @@ static int xfr_copy_settings(xfr_copies_t *c, server_config_t *cfg, const zone_d
   return 0;
 }
 
-/* B8t-2 (v3): the tag definitions of the configuration (the zone's location-tags / ecs-tags, else options') that the RRs of a zone use, when
- * the zone data defines no tags of that kind itself (the data's own definitions are the only ones used then, as when the zone is served):
- * sent as tag definitions, so that the secondary resolves the tags as the primary does.  Read section held.  -1: out of memory. */
-static int xfr_copy_config_tags(xfr_copies_t *c, const zone_image_t *img, const zone_db_entry_t *entry, const zone_arena_t *zattr,
-                                server_config_t *cfg) {
-  bool want_loc = zattr->bind_location_tag_count == 0, want_ecs = zattr->bind_ecs_tag_count == 0;
-  if (!cfg || (!want_loc && !want_ecs)) return 0;
-  const zone_config_t *zcfg = zone_entry_config(cfg, entry);
-  const ecs_tag_def_t *defs[2] = { NULL, NULL };
-  int ndef[2] = { 0, 0 };
-  if (want_loc) {
-    defs[0] = (zcfg && zext(zcfg)->location_tags) ? zext(zcfg)->location_tags : cfg->location_tags;
-    ndef[0] = (zcfg && zext(zcfg)->location_tags) ? zext(zcfg)->location_tag_count : cfg->location_tag_count;
+/* a copy of range r at the end of the definitions *defs: in the last one when it has the same tag.  -1: out of memory */
+static int xfr_add_tag_range(ecs_tag_def_t **defs, int *ndefs, const zone_tag_range_t *r) {
+  ecs_tag_def_t *d = *ndefs > 0 ? &(*defs)[*ndefs - 1] : NULL;
+  if (!d || strcasecmp(d->tag, r->def->tag) != 0) {
+    ecs_tag_def_t *nd = realloc(*defs, (size_t)(*ndefs + 1) * sizeof(*nd));
+    if (!nd) return -1;
+    *defs = nd;
+    d = &nd[*ndefs];
+    memset(d, 0, sizeof(*d));
+    if (!(d->tag = strdup(r->def->tag))) return -1;
+    (*ndefs)++;
   }
-  if (want_ecs) {
-    defs[1] = (zcfg && zext(zcfg)->ecs_tags) ? zext(zcfg)->ecs_tags : cfg->ecs_tags;
-    ndef[1] = (zcfg && zext(zcfg)->ecs_tags) ? zext(zcfg)->ecs_tag_count : cfg->ecs_tag_count;
+  if ((d->cidr_count & (d->cidr_count - 1)) == 0) {      /* (full at every power of two) */
+    ecs_cidr_entry_t *nc = realloc(d->cidrs, (size_t)(d->cidr_count ? 2 * d->cidr_count : 1) * sizeof(*nc));
+    if (!nc) return -1;
+    d->cidrs = nc;
   }
-  for (int kind = 0; kind < 2; kind++) {
-    if (!defs[kind] || ndef[kind] <= 0) { ndef[kind] = 0; continue; }
-    c->tagdef_used[kind] = calloc((size_t)ndef[kind], sizeof(bool));
-    if (!c->tagdef_used[kind]) return -1;
-  }
-  if (ndef[0] == 0 && ndef[1] == 0) return 0;
-  /* Each RR has its own copy of its tag string (zone_image_str() offsets differ for the same tag), so the tags are compared as strings,
-   * case-insensitively as the server matches them: every definition one RR uses is marked, however many RRs come before it (0.7: they
-   * were collected by offset, 256 at most, and a tag first used after the 256th tagged RR lost its definition).  A run of RRs with the
-   * same offset is compared once; the walk ends when every definition is marked. */
-  int left = ndef[0] + ndef[1];
-  uint32_t last_off[2] = { 0, 0 };
-  for (uint32_t rr = 0; rr < img->n_rrs && left > 0; rr++) {
-    const zone_image_ext_t *e = zone_image_rr_ext(img, rr);
-    if (!e) continue;
-    for (int kind = 0; kind < 2; kind++) {
-      const uint32_t off = kind == 0 ? e->loc_tag_off : e->ecs_tag_off;
-      if (off == 0 || ndef[kind] == 0 || off == last_off[kind]) continue;
-      last_off[kind] = off;
-      const char *tag = zone_image_str(img, off);
-      for (int d = 0; d < ndef[kind]; d++) {
-        if (!c->tagdef_used[kind][d] && defs[kind][d].tag && strcasecmp(defs[kind][d].tag, tag) == 0) {
-          c->tagdef_used[kind][d] = true;
-          left--;
-        }
+  char *text = strdup(r->cidr->cidr);
+  if (!text) return -1;
+  d->cidrs[d->cidr_count++] = (ecs_cidr_entry_t){ .cidr = text, .parsed = r->cidr->parsed };
+  return 0;
+}
+
+/* B8t-2 (v3): the tag definitions of the configuration (the zone's location-tags / ecs-tags, else options') for a zone that defines no tags of that kind itself,
+ * sent as tag definitions, so that the secondary gives every client the records that this server gives it.  The first definition that covers a client decides,
+ * so not only the definitions of the tags that the RRs have are sent but also those that take clients away from them (zone_image_tag_ranges()).  When the tags of the RRs are defined nowhere in the
+ * configuration nobody sees those RRs; a definition without a range is sent then, because a secondary that gets none uses its own.  Read section held.
+ * -1: out of memory. */
+static int xfr_copy_config_tags(xfr_copies_t *c, const zone_image_t *img, const zone_db_entry_t *entry, server_config_t *cfg) {
+  for (int kind = ZONE_IMAGE_TAGS_LOCATION; kind <= ZONE_IMAGE_TAGS_ECS; kind++) {
+    int nd = 0;
+    const ecs_tag_def_t *d = zone_conf_tagdefs(cfg, entry, img, kind, &nd);
+    zone_tag_range_t *r = NULL;
+    size_t n = 0;
+    int rc = d ? zone_image_tag_ranges(img, kind, d, nd, &r, &n) : 0;
+    if (rc > 0 && n == 0 && nd > 0) {
+      ecs_tag_def_t *none = calloc(1, sizeof(*none));
+      if (none && (none->tag = strdup(d[0].tag)) != NULL) {
+        c->tagdefs[kind] = none;
+        c->ntagdefs[kind] = 1;
+      } else {
+        free(none);
+        rc = -1;
       }
     }
-  }
-  for (int kind = 0; kind < 2; kind++) {
-    bool any = false;
-    for (int d = 0; d < ndef[kind]; d++) any = any || c->tagdef_used[kind][d];
-    if (!any) {
-      free(c->tagdef_used[kind]);
-      c->tagdef_used[kind] = NULL;
-      continue;
-    }
-    c->tagdefs[kind] = clone_ecs_tags_array(defs[kind], ndef[kind]);
-    if (!c->tagdefs[kind]) return -1;
-    c->ntagdefs[kind] = ndef[kind];
+    for (size_t i = 0; rc >= 0 && i < n; i++) rc = xfr_add_tag_range(&c->tagdefs[kind], &c->ntagdefs[kind], &r[i]);
+    free(r);
+    if (rc < 0) return -1;
   }
   return 0;
 }
 
-/* The trusted resolvers of the configuration, copied (read section held).  -1: out of memory. */
-static int xfr_copy_trusted(xfr_copies_t *c, char *const *list, int count) {
-  if (!list || count <= 0) return 0;
+/* The trusted resolvers of the configuration for a version 2 stream, copied (read section held): the entries that version 3 sends in the settings, so those of a database zone are cut at acl-ceiling.  -1: out of memory. */
+static int xfr_copy_trusted(xfr_copies_t *c, const server_config_t *cfg, const zone_config_t *zcfg) {
+  const int own = zext(zcfg)->ecs_trusted_resolvers_count, count = own > 0 ? own : cfg->ecs_trusted_resolvers_count;
+  if (count <= 0) return 0;
+  const size_t cap = 64 + (size_t)count * 64;      /* (an entry is an address with its prefix) */
+  char *text = malloc(cap), *save = NULL;
   c->trusted = calloc((size_t)count, sizeof(char *));
-  if (!c->trusted) return -1;
-  c->ntrusted = count;                     /* (xfr_copies_free() frees what was copied when a strdup() fails) */
-  for (int i = 0; i < count; i++)
-    if (list[i] && !(c->trusted[i] = strdup(list[i]))) return -1;
-  return 0;
+  int rc = text && c->trusted ? 0 : -1;
+  if (rc == 0 && zone_trusted_render(cfg, zcfg, text, cap) > 0)
+    for (char *e = strtok_r(strchr(text, '{') + 1, " ;}\n", &save); e && rc == 0 && c->ntrusted < count; e = strtok_r(NULL, " ;}\n", &save)) {
+      if ((c->trusted[c->ntrusted] = strdup(e)) != NULL) c->ntrusted++;
+      else rc = -1;
+    }
+  free(text);
+  return rc;
 }
 
 static int axfr_emit_settings(axfr_emit_ctx_t *ec, const xfr_copies_t *c) {
   return c->settings ? xext_emit_settings(&ec->xe, c->settings, c->settings_len) : 0;
 }
 
+/* One definition, as several records of the same tag when it has more ranges than one record holds (definitions of one tag in a row are one definition) */
+#define XFR_TAGDEF_RANGES 1000             /* (a range has at most 44 octets of text) */
+static int axfr_emit_tagdef(axfr_emit_ctx_t *ec, bool ecs, const ecs_tag_def_t *def) {
+  int at = 0;
+  do {
+    const int left = def->cidr_count - at;
+    const ecs_tag_def_t part = { def->tag, def->cidrs + at, left < XFR_TAGDEF_RANGES ? left : XFR_TAGDEF_RANGES };
+    if (xext_emit_tagdef(&ec->xe, ecs, &part) < 0) return -1;
+    at += part.cidr_count;
+  } while (at < def->cidr_count);
+  return 0;
+}
+
 static int axfr_emit_config_tags(axfr_emit_ctx_t *ec, const xfr_copies_t *c) {
   for (int kind = 0; kind < 2; kind++)
     for (int d = 0; d < c->ntagdefs[kind]; d++)
-      if (c->tagdef_used[kind][d] && xext_emit_tagdef(&ec->xe, kind == 1, &c->tagdefs[kind][d]) < 0) return -1;
+      if (axfr_emit_tagdef(ec, kind == 1, &c->tagdefs[kind][d]) < 0) return -1;
   return 0;
 }
 
 /* The message under construction: the header and question of the request, QR=1 AA=1 (R-05), no RRs yet.  The caller sets what is particular to it (the
  * view, the extension encoder, one-answer ...) after the call. */
-static void axfr_ec_start(axfr_emit_ctx_t *ec, uint8_t *res, const uint8_t *req, size_t q_offset, int client_fd, bool is_extended_axfr,
+static void axfr_ec_start(axfr_emit_ctx_t *ec, uint8_t *res, const uint8_t *req, size_t q_offset, const xfr_out_t *out, bool is_extended_axfr,
                           tsig_key_t *tsig_key, const uint8_t *req_mac, size_t req_mac_len, const edns_info_t *resp_edns,
                           const struct sockaddr_storage *client_addr, socklen_t client_len, const struct sockaddr_storage *server_addr,
                           bool has_server_addr, const char *domain) {
@@ -2648,7 +2810,7 @@ static void axfr_ec_start(axfr_emit_ctx_t *ec, uint8_t *res, const uint8_t *req,
   ec->q_offset = (uint16_t)q_offset;
   ec->answers = 0;
   ec->req = req;
-  ec->client_fd = client_fd;
+  ec->out = out;
   ec->is_extended_axfr = is_extended_axfr;
   ec->send_opt = resp_edns->present;
   ec->opt_sent = false;
@@ -2672,38 +2834,13 @@ static void axfr_ec_start(axfr_emit_ctx_t *ec, uint8_t *res, const uint8_t *req,
   res[9] = 0;
   res[10] = 0;
   res[11] = 0;
-  compress_ctx_init_packet(&ec->comp_ctx);
-  register_wire_name_for_compression(res, q_offset, DNS_HEADER_SIZE, &ec->comp_ctx);
+  axfr_comp_start(ec);
 }
 
-/* The last message of the transfer (the RRs not sent yet), with the OPT of the first message when none went out, signed and sent.  0, or -1: a failure. */
+/* The last message of the transfer (the RRs not sent yet), signed and sent.  0, or -1: a failure. */
 static int axfr_ec_finish(axfr_emit_ctx_t *ec) {
   if (ec->answers == 0) return 0;
-  ec->res[6] = (uint8_t)(ec->answers >> 8);
-  ec->res[7] = (uint8_t)(ec->answers & 0xFF);
-  if (ec->send_opt && !ec->opt_sent) {
-    uint16_t arcount = 0;
-    assemble_edns_opt(ec->res, 65535, &ec->offset, &arcount, &ec->resp_edns, 0, true, NULL);
-    ec->res[10] = (arcount >> 8) & 0xFF;
-    ec->res[11] = arcount & 0xFF;
-    ec->opt_sent = true;
-  }
-  if (ec->tsig_key) {
-    size_t sign_len = ec->offset;
-    if (tsig_sign_packet(ec->res, &sign_len, 65535, ec->tsig_key, 0, ec->tsig_mac, &ec->tsig_mac_len, NULL, 0, ec->is_subsequent) != 0) {
-      ec->why = "TSIG signing of a message failed";
-      return -1;
-    }
-    ec->offset = (uint16_t)sign_len;
-  }
-  write_dnstap_event(NULL, 2 /*AUTH_RESPONSE*/, ec->res, ec->offset, (const struct sockaddr *)ec->client_addr, ec->client_len,
-                     ec->has_server_addr ? (const struct sockaddr *)ec->server_addr : NULL, ec->has_server_addr, IPPROTO_TCP);
-  if (send_tcp_dns_message(ec->client_fd, ec->res, ec->offset) < 0) {            /* RFC 7766 §8 */
-    ec->why = "the message could not be sent to the client (closed, or a time limit of the transfer)";
-    return -1;
-  }
-  axfr_count_sent(ec, ec->answers, ec->offset);
-  return 0;
+  return axfr_send_message(ec, ec->offset, true);
 }
 
 
@@ -2768,8 +2905,16 @@ static void xfr_log_aborted(const char *client_ip, int client_port, const char *
  *   - no RCU data: dnstap (write_dnstap_event() with no worker: atomics and the shared ring), the xfer-out log lines (logev / kdns_logc), the
  *     statistics counters.
  * The error answers that are decided in the start section (FORMERR, REFUSED, SERVFAIL) are sent after it. */
-uint8_t send_axfr_response(int client_fd, const char *qname, uint8_t *req,
+uint8_t send_axfr_response(const xfr_out_t *out, const char *qname, uint8_t *req,
                         uint16_t req_len, tsig_key_t *tsig_key, zone_db_entry_t *entry,
+                        uint8_t *req_mac, size_t req_mac_len,
+                        const struct sockaddr_storage *client_addr, socklen_t client_len,
+                        const struct sockaddr_storage *server_addr, bool has_server_addr) {
+  return send_axfr_response_in_view(out, qname, req, req_len, tsig_key, entry, NULL, req_mac, req_mac_len, client_addr, client_len, server_addr, has_server_addr);
+}
+
+uint8_t send_axfr_response_in_view(const xfr_out_t *out, const char *qname, uint8_t *req,
+                        uint16_t req_len, tsig_key_t *tsig_key, zone_db_entry_t *entry, const char *view_name,
                         uint8_t *req_mac, size_t req_mac_len,
                         const struct sockaddr_storage *client_addr, socklen_t client_len,
                         const struct sockaddr_storage *server_addr, bool has_server_addr) {
@@ -2888,6 +3033,8 @@ uint8_t send_axfr_response(int client_fd, const char *qname, uint8_t *req,
   v3 = is_extended_axfr && ext_ver >= 3;
   /* R-16, RFC 5936 §2.2.5: 要求に OPT があれば最初のメッセージに OPT を1つ付ける */
   if (req_edns.present) resp_edns.present = true;
+  resp_edns.dnssec_ok = req_edns.dnssec_ok;
+  resp_edns.has_keepalive_query = req_edns.has_keepalive_query && out->transport == XFR_OVER_TLS;      /* (plain TCP: this connection ends with the transfer) */
   if (stale_xfr) {
     /* R2-1: the stale copy of an expired secondary (above): EDE 3 in the OPT of the first message when the request has one (RFC 8914 §2), counted with the
      * stale answers of the query path (secondary.stale_answers) */
@@ -2912,6 +3059,11 @@ uint8_t send_axfr_response(int client_fd, const char *qname, uint8_t *req,
   uint32_t soa_rr = zone_image_apex_soa(current_zone); /* the reference SOA: serial, the frame of an Extended AXFR */
   if (soa_rr == ZONE_IMAGE_NONE) {
     outcome = XS_SILENT;
+    if (out->transport == XFR_OVER_TLS) {  /* (silence is the end of the connection, which may have other queries and transfers: one error message, RFC 5936 §2.2) */
+      xfr_log(LOG_LVL_ERROR, cip, cport, entry->domain, "%s aborted: the zone has no SOA record at its apex (SERVFAIL)", mn);
+      outcome = XS_ERROR;
+      err_rcode = 2;
+    }
     goto start_done;
   }
 
@@ -2983,6 +3135,8 @@ uint8_t send_axfr_response(int client_fd, const char *qname, uint8_t *req,
    * up to date. */
   client_up_to_date = is_ixfr && (client_serial == current_serial ||
                                   serial_is_newer(client_serial, current_serial));
+  /* a version 3 secondary that is behind: it gets the definitions that count now with the whole zone, or an IXFR when it has them (ixfr_tags_seen()) */
+  if (v3 && !client_up_to_date) ixfr_tags_seen(entry, ixfr_tags_now(entry, current_zone));
   /* provide-ixfr no (BIND 9.20 ARM: "only responds with a full zone transfer (AXFR)"; xfrout.c "IXFR delta response disabled due to
    * 'provide-ixfr no;' being set", mnemonic "AXFR-style IXFR"): a client that is behind gets the whole zone, as with ixfr-history 0 (RFC 1995 §4
    * allows an AXFR-style answer to an IXFR request) */
@@ -3101,25 +3255,23 @@ uint8_t send_axfr_response(int client_fd, const char *qname, uint8_t *req,
   if (!start_why && !send_ixfr && is_extended_axfr && zone_image_zattr_load(current_zone, &zattr) != 0) start_why = "the extended data of the zone could not be read";
   if (!start_why && v3 && ((send_ixfr && txn_count > 0) || !send_ixfr)) {
     server_config_t *scfg = acquire_config_snapshot();
-    if (xfr_copy_settings(&cp, scfg, entry, zattr.bind_ecs_trusted_resolver_count > 0) != 0 ||
-        (!send_ixfr && xfr_copy_config_tags(&cp, current_zone, entry, &zattr, scfg) != 0))
+    if (xfr_copy_settings(&cp, scfg, entry, view_name, zattr.bind_ecs_trusted_resolver_count > 0) != 0 ||
+        (!send_ixfr && xfr_copy_config_tags(&cp, current_zone, entry, scfg) != 0))
       start_why = "out of memory copying the settings of the zone for the transfer";
     if (scfg) release_config_snapshot(scfg);
   }
   if (!start_why && !send_ixfr && is_extended_axfr && !v3 && zattr.bind_ecs_trusted_resolver_count == 0) {
     server_config_t *tcfg = acquire_config_snapshot();
-    const zone_config_t *tzcfg = tcfg ? zone_entry_config(tcfg, entry) : NULL;
-    char *const *list = (tzcfg && zext(tzcfg)->ecs_trusted_resolvers) ? zext(tzcfg)->ecs_trusted_resolvers : (tcfg ? tcfg->ecs_trusted_resolvers : NULL);
-    const int count = (tzcfg && zext(tzcfg)->ecs_trusted_resolvers) ? zext(tzcfg)->ecs_trusted_resolvers_count : (tcfg ? tcfg->ecs_trusted_resolvers_count : 0);
-    if (xfr_copy_trusted(&cp, list, count) != 0) start_why = "out of memory copying the trusted resolvers for the transfer";
+    if (tcfg && xfr_copy_trusted(&cp, tcfg, zone_entry_config(tcfg, entry)) != 0) start_why = "out of memory copying the trusted resolvers for the transfer";
     if (tcfg) release_config_snapshot(tcfg);
   }
 start_done:
   rcu_aux_read_unlock();
 
   if (outcome != XS_STREAM) {
+    xfr_out_count(out->transport, outcome == XS_ERROR ? XFR_OUT_REJECTED : XFR_OUT_ABORTED);
     if (outcome == XS_ERROR)
-      axfr_send_error(client_fd, req, req_len, err_rcode, false, send_ede, err_ede, err_text, tsig_key, req_mac, req_mac_len,
+      axfr_send_error(out, req, req_len, err_rcode, false, send_ede, err_ede, err_text, tsig_key, req_mac, req_mac_len,
                       client_addr, client_len, server_addr, has_server_addr);
     for (int t = 0; t < txn_count; t++)
       if (atomic_fetch_sub_explicit(&txn_list[t]->ref_count, 1, memory_order_acq_rel) == 1) free_ixfr_txn(txn_list[t]);
@@ -3129,33 +3281,30 @@ start_done:
     return outcome == XS_ERROR ? err_rcode : 0;
   }
 
-  uint8_t *res = calloc(1, 65535);
+  uint8_t *res = start_why ? NULL : calloc(1, 65535);
   if (!res) {
-    /* no buffer for the transfer: refused as the TCP dispatch refuses it for want of memory (REFUSED, EDE 0 without a text, the reason only in the log),
-     * not dropped */
-    xfr_log_denied(cip, cport, entry->domain, 1, qtype, XD_NO_MEMORY, 0);
-    axfr_send_error(client_fd, req, req_len, 5, false, send_ede, 0, NULL, tsig_key, req_mac, req_mac_len, client_addr, client_len, server_addr,
-                    has_server_addr);
+    /* The transfer cannot begin for a reason of this server: SERVFAIL, as BIND (and as the TCP dispatch: msg_serve()), with EDE 0 without a text; the reason is in the log only.  Nothing of the zone
+     * was sent yet, so the client gets an answer and not just the end of the connection (RFC 5936 §2.2) */
+    if (start_why) xfr_log(LOG_LVL_ERROR, cip, cport, entry->domain, "%s aborted: %s (SERVFAIL)", mn, start_why);
+    else xfr_log_denied(cip, cport, entry->domain, 1, qtype, XD_NO_MEMORY, 0);
+    xfr_out_count(out->transport, XFR_OUT_REJECTED);
+    axfr_send_error(out, req, req_len, 2, false, send_ede, 0, NULL, tsig_key, req_mac, req_mac_len, client_addr, client_len, server_addr, has_server_addr);
     for (int t = 0; t < txn_count; t++)
       if (atomic_fetch_sub_explicit(&txn_list[t]->ref_count, 1, memory_order_acq_rel) == 1) free_ixfr_txn(txn_list[t]);
     xfr_copies_free(&cp);
     zone_arena_destroy(&zattr);
     atomic_fetch_sub_explicit(&ver->xfr_refs, 1, memory_order_acq_rel);
-    return 5;
+    return 2;
   }
 
   axfr_emit_ctx_t ec;
-  axfr_ec_start(&ec, res, req, q_offset, client_fd, is_extended_axfr, tsig_key, req_mac, req_mac_len, &resp_edns, client_addr, client_len,
+  axfr_ec_start(&ec, res, req, q_offset, out, is_extended_axfr, tsig_key, req_mac, req_mac_len, &resp_edns, client_addr, client_len,
                 server_addr, has_server_addr, entry->domain);
   ec.view = use_view ? &xview : NULL;
   xext_init(&ec.xe, entry->domain, axfr_xext_emit, &ec);
   ec.wrap_apex_soa = v3 && soa_multi && !send_ixfr;
   ec.one_answer = one_answer;
 
-  if (start_why) {
-    ec.why = start_why;
-    goto axfr_error;
-  }
   if (send_ixfr) {
     if (axfr_emit_item(&ec, NULL, current_zone, frame_rr) < 0) goto axfr_error;
     if (v3 && txn_count > 0 && axfr_emit_settings(&ec, &cp) < 0) goto axfr_error;
@@ -3202,9 +3351,9 @@ start_done:
       }
       if (v3 && axfr_emit_settings(&ec, &cp) < 0) goto axfr_error;
       for (int i = 0; i < zattr.bind_location_tag_count; i++)
-        if (xext_emit_tagdef(&ec.xe, false, &zattr.bind_location_tags[i]) < 0) goto axfr_error;
+        if (axfr_emit_tagdef(&ec, false, &zattr.bind_location_tags[i]) < 0) goto axfr_error;
       for (int i = 0; i < zattr.bind_ecs_tag_count; i++)
-        if (xext_emit_tagdef(&ec.xe, true, &zattr.bind_ecs_tags[i]) < 0) goto axfr_error;
+        if (axfr_emit_tagdef(&ec, true, &zattr.bind_ecs_tags[i]) < 0) goto axfr_error;
       if (v3 && axfr_emit_config_tags(&ec, &cp) < 0) goto axfr_error;
       /* the zone data's own trusted resolvers, else (version 2 only: version 3 sends them in the settings) the configuration's (copied above) */
       char *const *trusted_res = (zattr.bind_ecs_trusted_resolver_count > 0 && zattr.bind_ecs_trusted_resolvers) ? zattr.bind_ecs_trusted_resolvers : cp.trusted;
@@ -3230,12 +3379,15 @@ start_done:
     if (axfr_emit_item(&ec, NULL, current_zone, frame_rr) < 0) goto axfr_error;
   }
   if (axfr_ec_finish(&ec) < 0) goto axfr_error;
+  xfr_out_complete(out);
 
   if (!(ixfr_asked && client_up_to_date))        /* (an up-to-date poll is the one line above) */
     xfr_log_ended(cip, cport, entry->domain, mn, &ec, &t0, current_serial);
+  xfr_out_count(out->transport, XFR_OUT_DONE);
   goto axfr_done;
 
 axfr_error:
+  xfr_out_count(out->transport, XFR_OUT_ABORTED);
   xfr_log_aborted(cip, cport, entry->domain, mn, &ec);
 axfr_done:
   xext_free(&ec.xe);
@@ -3286,9 +3438,10 @@ static bool axfr_send_up_to_date_from_apex(axfr_worker_args_t *a, tsig_key_t *ts
   if (shape != XFR_SHAPE_OK) {
     release_zone_snapshot(a->snap);
     a->snap = NULL;
+    xfr_out_count(a->out.transport, XFR_OUT_REJECTED);
     xfr_log_denied(cip, cport, zname, 1, 251, XD_BAD_REQUEST, (uint32_t)shape);
     xfr_arm_out_limits(a);
-    axfr_send_error(a->client_fd, a->req, a->req_len, 1, false, a->send_ede, 0xFFFF, NULL, tsig_key, a->tsig_mac, a->tsig_mac_len, &a->client_addr, a->client_len,
+    axfr_send_error(&a->out, a->req, a->req_len, 1, false, a->send_ede, 0xFFFF, NULL, tsig_key, a->tsig_mac, a->tsig_mac_len, &a->client_addr, a->client_len,
                     &a->server_addr, a->has_server_addr);
     *rcode_out = 1;                        /* (FORMERR, for the response log) */
     return true;
@@ -3302,6 +3455,8 @@ static bool axfr_send_up_to_date_from_apex(axfr_worker_args_t *a, tsig_key_t *ts
   if (parse_edns_opt(a->req, a->req_len, (uint16_t)((a->req[4] << 8) | a->req[5]), (uint16_t)((a->req[6] << 8) | a->req[7]),
                      (uint16_t)((a->req[8] << 8) | a->req[9]), (uint16_t)((a->req[10] << 8) | a->req[11]), &req_edns) == 0) {
     resp_edns.present = req_edns.present;
+    resp_edns.dnssec_ok = req_edns.dnssec_ok;
+    resp_edns.has_keepalive_query = req_edns.has_keepalive_query && a->out.transport == XFR_OVER_TLS;
     if (req_edns.has_karidns_ext && KARIDNS_EXT_VERSION_OK(req_edns.karidns_ext_version) && req_edns.karidns_ext_hash == calc_fnv1a_str(zname)) {
       ext = true;
       resp_edns.present = true;
@@ -3316,7 +3471,7 @@ static bool axfr_send_up_to_date_from_apex(axfr_worker_args_t *a, tsig_key_t *ts
     }
   }
   axfr_emit_ctx_t ec;
-  axfr_ec_start(&ec, res, a->req, q_offset, a->client_fd, ext, tsig_key, a->tsig_mac, a->tsig_mac_len, &resp_edns, &a->client_addr, a->client_len,
+  axfr_ec_start(&ec, res, a->req, q_offset, &a->out, ext, tsig_key, a->tsig_mac, a->tsig_mac_len, &resp_edns, &a->client_addr, a->client_len,
                 a->has_server_addr ? &a->server_addr : NULL, a->has_server_addr, zname);
   uint16_t off = ec.offset;
   /* the SOA RR is written from the apex while the snapshot is retained; if it cannot be (false: the caller waits for the zone, with the snapshot still
@@ -3331,7 +3486,10 @@ static bool axfr_send_up_to_date_from_apex(axfr_worker_args_t *a, tsig_key_t *ts
   ec.offset = off;
   ec.answers = 1;
   xfr_arm_out_limits(a);
-  if (axfr_ec_finish(&ec) == 0)    /* (a failed send: the client is gone, the connection is closed below) */
+  const bool sent = axfr_ec_finish(&ec) == 0;
+  if (sent) xfr_out_complete(&a->out);
+  xfr_out_count(a->out.transport, sent ? XFR_OUT_DONE : XFR_OUT_ABORTED);
+  if (sent)                        /* (a failed send: the client is gone, the connection is closed below) */
     xfr_log_udp_ixfr(cip, cport, zname, client_serial, serial, true, true);
   else
     xfr_log_aborted(cip, cport, zname, "IXFR", &ec);
@@ -3346,22 +3504,24 @@ static bool axfr_send_up_to_date_from_apex(axfr_worker_args_t *a, tsig_key_t *ts
  * out: the wait for a database zone before it is bounded by transfer-fetch-timeout only (a zone that comes late is still transferred, an answer that
  * it did not come is still sent: RFC 5936 4.1.2). */
 static void xfr_arm_out_limits(const axfr_worker_args_t *a) {
-  g_tcp_send_idle_secs = a->idle_out_secs ? a->idle_out_secs : UINT32_MAX;   /* (UINT32_MAX: no limit, each wait is INT_MAX ms) */
-  g_tcp_send_deadline_ms = 0;
-  if (a->time_out_secs) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    g_tcp_send_deadline_ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000 + (int64_t)a->time_out_secs * 1000;
+  const int64_t until = a->time_out_secs ? dns_mono_ms() + (int64_t)a->time_out_secs * 1000 : 0;
+  if (a->out.ops) {
+    a->out.ops->limits(a->out.ch, (int64_t)a->idle_out_secs * 1000, until);
+    return;
   }
+  g_tcp_send_idle_secs = a->idle_out_secs ? a->idle_out_secs : UINT32_MAX;   /* (UINT32_MAX: no limit, each wait is INT_MAX ms) */
+  g_tcp_send_deadline_ms = until;
 }
 
-/* 0.7 H2: the zone was allowed by the view's and options' allow-transfer alone because its own settings were not known when the request was taken (axfr_worker_args_t.recheck_acl).  Its entry is here now: the zone's
- * own allow-transfer, tsig-key and acl-ceiling (zone_entry_config(), the settings the dispatch reads for a zone in memory) decide as they would have, with the client's view, address and key of the request. */
+/* 0.7 H2: the zone was judged by acl-ceiling alone because its own settings were not known when the request was taken (axfr_worker_args_t.recheck_acl).  Its entry is here now: the zone's
+ * own allow-transfer, tsig-key and acl-ceiling (zone_transfer_config(), the settings the dispatch reads for a zone in memory) decide as they would have, with the client's view, address and key of the request. */
 static bool xfr_recheck_acl(const axfr_worker_args_t *a, zone_db_entry_t *entry) {
   rcu_aux_read_lock();
   server_config_t *cfg = acquire_config_snapshot();
-  const zone_config_t *zc = cfg ? zone_entry_config(cfg, entry) : NULL;
-  const bool ok = zc && zone_transfer_acl_allows_in_view(cfg, zc, a->acl_view[0] ? a->acl_view : NULL, a->client_ip, a->has_tsig ? a->tsig_name : NULL);
+  zone_config_t member;
+  const zone_config_t *zc = cfg ? zone_transfer_config(cfg, entry, &member) : NULL;
+  const xfr_via_t via = { .transport = a->out.transport, .port = xfr_local_port(cfg, a->has_server_addr ? &a->server_addr : NULL, false), .client_cert = xfr_cert_counts(cfg, &a->cert) };
+  const bool ok = zc && zone_transfer_acl_allows_in_view(cfg, zc, a->acl_view[0] ? a->acl_view : NULL, a->client_ip, a->has_tsig ? a->tsig_name : NULL, &via);
   release_config_snapshot(cfg);
   rcu_aux_read_unlock();
   return ok;
@@ -3371,6 +3531,7 @@ void *axfr_worker_thread(void *arg) {
   dns_thread_name("kd-axfr");
 
   atomic_fetch_add_explicit(&g_xfers_running, 1, memory_order_relaxed);
+  g_out_place = true;
   axfr_worker_args_t *args = (axfr_worker_args_t *)arg;
   zone_db_entry_t *entry = args->entry;
 
@@ -3397,8 +3558,9 @@ void *axfr_worker_thread(void *arg) {
               "%s request failed: the zone data could not be read in time (SERVFAIL, Not Ready)", args->qtype == 251 ? "IXFR" : "AXFR");
       release_zone_snapshot(args->snap);
       args->snap = NULL;
+      xfr_out_count(args->out.transport, XFR_OUT_REJECTED);
       xfr_arm_out_limits(args);
-      axfr_send_error(args->client_fd, args->req, args->req_len, 2, false, args->send_ede, 14, "Not Ready", pkey, args->tsig_mac, args->tsig_mac_len, &args->client_addr,
+      axfr_send_error(&args->out, args->req, args->req_len, 2, false, args->send_ede, 14, "Not Ready", pkey, args->tsig_mac, args->tsig_mac_len, &args->client_addr,
                       args->client_len, &args->server_addr, args->has_server_addr);
       answered = true;
       log_rcode = 2;
@@ -3412,8 +3574,9 @@ void *axfr_worker_thread(void *arg) {
               "%s request failed: the zone data could not be read in time (SERVFAIL, Not Ready)", args->qtype == 251 ? "IXFR" : "AXFR");
       release_zone_snapshot(args->snap);
       args->snap = NULL;
+      xfr_out_count(args->out.transport, XFR_OUT_REJECTED);
       xfr_arm_out_limits(args);
-      axfr_send_error(args->client_fd, args->req, args->req_len, 2, false, args->send_ede, 14, "Not Ready", pkey, args->tsig_mac, args->tsig_mac_len, &args->client_addr,
+      axfr_send_error(&args->out, args->req, args->req_len, 2, false, args->send_ede, 14, "Not Ready", pkey, args->tsig_mac, args->tsig_mac_len, &args->client_addr,
                       args->client_len, &args->server_addr, args->has_server_addr);
       answered = true;
       log_rcode = 2;
@@ -3423,8 +3586,9 @@ void *axfr_worker_thread(void *arg) {
     xfr_log(LOG_LVL_WARNING, args->client_ip, args->client_port, args->qname, "%s request refused: the zone's own allow-transfer does not allow the client", args->qtype == 251 ? "IXFR" : "AXFR");
     release_zone_snapshot(args->snap);
     args->snap = NULL;
+    xfr_out_count(args->out.transport, XFR_OUT_REJECTED);
     xfr_arm_out_limits(args);
-    axfr_send_error(args->client_fd, args->req, args->req_len, 5, false, args->send_ede, 18, "Query refused due to access control", pkey, args->tsig_mac, args->tsig_mac_len, &args->client_addr,
+    axfr_send_error(&args->out, args->req, args->req_len, 5, false, args->send_ede, 18, "Query refused due to access control", pkey, args->tsig_mac, args->tsig_mac_len, &args->client_addr,
                     args->client_len, &args->server_addr, args->has_server_addr);
     answered = true;
     log_rcode = 5;
@@ -3436,8 +3600,8 @@ void *axfr_worker_thread(void *arg) {
   args->snap = NULL;
   if (!answered) {
     xfr_arm_out_limits(args);
-    log_rcode = send_axfr_response(args->client_fd, args->qname, args->req, args->req_len,   /* (its error answers: FORMERR, REFUSED, SERVFAIL) */
-                       pkey, entry, args->tsig_mac, args->tsig_mac_len,
+    log_rcode = send_axfr_response_in_view(&args->out, args->qname, args->req, args->req_len,   /* (its error answers: FORMERR, REFUSED, SERVFAIL) */
+                       pkey, entry, args->acl_view[0] ? args->acl_view : NULL, args->tsig_mac, args->tsig_mac_len,
                        &args->client_addr, args->client_len,
                        args->has_server_addr ? &args->server_addr : NULL, args->has_server_addr);
   }
@@ -3449,14 +3613,102 @@ void *axfr_worker_thread(void *arg) {
                       args->qclass, args->qtype, log_rcode, args->has_edns, args->dnssec_ok);
   rcu_aux_read_unlock();
 
-  close(args->client_fd);
-  dec_tcp_clients();
+  if (args->out.ops) {
+    args->out.ops->gone(args->out.ch);
+  } else {
+    close(args->out.fd);
+    dec_tcp_clients();
+  }
   OPENSSL_cleanse(args->tsig_secret_decoded, sizeof(args->tsig_secret_decoded));
   if (args->has_tsig) OPENSSL_cleanse(&key_val, sizeof(key_val));
   free(args);
   if (entry) xfr_entry_release(entry);    /* (the last reference frees the entry: a zone removed from the configuration during the stream) */
-  /* the slot taken when the thread was started (transfers-out); a caller that did not take one (a unit test) must not drive the count negative */
-  xfr_slot_give_back(&g_xfr_out_active);
+  xfr_out_leave_place();
   atomic_fetch_sub_explicit(&g_xfers_running, 1, memory_order_relaxed);
   pthread_exit(NULL);
+}
+
+int xfr_out_start(const xfr_out_req_t *r) {
+  if (!xfr_counter_acquire(&g_xfr_out_active, r->limit)) return XD_QUOTA;
+  axfr_worker_args_t *args = malloc(sizeof(*args));
+#ifdef KARIDNS_TEST_EVICT
+  const int fail = atomic_load_explicit(&g_test_xfr_fail, memory_order_relaxed);
+  if (args && fail == XD_NO_MEMORY) {        /* TEST ONLY: as if malloc() had failed */
+    free(args);
+    args = NULL;
+  }
+#endif
+  if (!args) {
+    xfr_counter_release(&g_xfr_out_active);
+    return XD_NO_MEMORY;
+  }
+  const msg_peer_t *const peer = r->peer;
+  args->out = r->out;
+  strlcpy(args->client_ip, peer->client_ip, sizeof(args->client_ip));
+  args->client_port = r->client_port;
+  memcpy(&args->client_addr, &peer->client_addr, sizeof(args->client_addr));
+  args->client_len = peer->client_len;
+  memcpy(&args->server_addr, &peer->server_addr, sizeof(args->server_addr));
+  args->server_len = peer->server_len;
+  args->has_server_addr = peer->has_server_addr;
+  strlcpy(args->qname, r->qname, sizeof(args->qname));
+  args->qclass = r->qclass;
+  args->qtype = r->qtype;
+  args->has_edns = r->has_edns;
+  args->dnssec_ok = r->dnssec_ok;
+  args->send_ede = r->send_ede;
+  args->req_len = r->msg_len > sizeof(args->req) ? sizeof(args->req) : r->msg_len;
+  memcpy(args->req, r->msg, args->req_len);
+  args->has_tsig = r->key != NULL;
+  args->tsig_secret_decoded_len = 0;
+  if (r->key) {
+    strlcpy(args->tsig_name, r->key->name ? r->key->name : "", sizeof(args->tsig_name));
+    strlcpy(args->tsig_algorithm, r->key->algorithm ? r->key->algorithm : "", sizeof(args->tsig_algorithm));
+    args->tsig_secret_decoded_len = r->key->secret_decoded_len;
+    if (args->tsig_secret_decoded_len > sizeof(args->tsig_secret_decoded)) args->tsig_secret_decoded_len = sizeof(args->tsig_secret_decoded);
+    memcpy(args->tsig_secret_decoded, r->key->secret_decoded, args->tsig_secret_decoded_len);
+  }
+  args->tsig_mac_len = r->req_mac_len;
+  if (r->req_mac_len > 0) memcpy(args->tsig_mac, r->req_mac, r->req_mac_len);
+  args->entry = r->entry;
+  args->elem = r->elem;
+  args->await = r->elem ? r->await : NULL;
+  strlcpy(args->store_zone, r->store_zone ? r->store_zone : "", sizeof(args->store_zone));
+  args->await_zone = r->store_zone ? r->await_zone : NULL;
+  args->recheck_acl = r->recheck_acl;
+  args->cert = r->cert;
+  strlcpy(args->acl_view, r->acl_view ? r->acl_view : "", sizeof(args->acl_view));
+  strlcpy(args->view_name, r->view_name ? r->view_name : "", sizeof(args->view_name));
+  args->idle_out_secs = r->idle_out_secs;
+  args->time_out_secs = r->time_out_secs;
+  args->snap = r->snap;
+  if (r->entry) xfr_entry_hold(r->entry);    /* R11: a reference and active_axfr (two atomics; the caller's read section keeps the entry alive here) */
+  retain_zone_snapshot(args->snap);
+  /* the socket stays non-blocking: send_tcp_dns_message() waits with poll() up to the transfer's deadline (S-1; a blocking send that the client keeps feeding a byte at a time would not come back to
+   * check it) */
+
+  /* a TCP connection leaves the worker's kqueue before the thread exists, which may close it at once */
+  if (r->kq >= 0) {
+    struct kevent ev[2];
+    EV_SET(&ev[0], r->out.fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+    EV_SET(&ev[1], r->out.fd, EVFILT_TIMER, EV_DELETE, 0, 0, NULL);
+    kevent(r->kq, ev, 2, NULL, 0, NULL);
+  }
+  pthread_t t;
+  int err;
+#ifdef KARIDNS_TEST_EVICT
+  if (fail == XD_NO_THREAD) err = EAGAIN;    /* TEST ONLY */
+  else
+#endif
+  err = pthread_create(&t, NULL, axfr_worker_thread, args);
+  if (err == 0) {
+    pthread_detach(t);
+    return 0;
+  }
+  release_zone_snapshot(args->snap);
+  if (r->entry) xfr_entry_release(r->entry);
+  OPENSSL_cleanse(args->tsig_secret_decoded, sizeof(args->tsig_secret_decoded));
+  free(args);
+  xfr_counter_release(&g_xfr_out_active);
+  return XD_NO_THREAD;
 }

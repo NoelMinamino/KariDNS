@@ -13,6 +13,7 @@
 
 #include "dns_zone_parser.h"
 #include "dns_zone_image.h"
+#include "../zone_twins.h"
 
 // Override syslog to prevent massive disk I/O and CPU usage during fuzzing
 #include <stdarg.h>
@@ -118,6 +119,14 @@ static void check_image(zone_arena_t *a, const char *apex) {
         memset(&pe, 0, sizeof(pe));
         if (validate_zone_pdns_types(a, &pe, why, sizeof(why)) == 0 && validate_zone_rdata(a, &pe, why, sizeof(why)) == 0) fail();
         return;
+    }
+    /* an RR that the zone holds twice is once in the image (RFC 2181 section 5): the image of the zone with each once is the same, octet for octet */
+    const long twins = zone_drop_twins(a);
+    if (twins < 0) fail();
+    if (twins > 0) {
+        zone_image_t *once = zone_image_freeze(a, apex);
+        if (!once || once->total_size != img->total_size || memcmp(once, img, img->total_size) != 0) fail();
+        zone_image_free(once);
     }
     if (img->n_rrs > 0) {
         /* builder record -> image RR: RRs of one owner are contiguous in file order */

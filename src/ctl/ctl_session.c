@@ -166,6 +166,7 @@ int ctl_sesstab_plan(ctl_sesstab_t *t, unsigned peer, int *replaces) {
 
 void ctl_sesstab_drop(ctl_sesstab_t *t, int place) {
     if (!t->s[place]) return;
+    if (t->ended) t->ended(t->arg, t->s[place]);
     ctl_session_free(t->s[place]);
     free(t->s[place]);
     t->s[place] = NULL;

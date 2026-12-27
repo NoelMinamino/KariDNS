@@ -14,6 +14,10 @@
  * they came.  All of it is checked again when it runs, with the configuration in force then, but the time of the signature is compared with the time it came.  One that waits longer than
  * UPDATE_WAIT_MS, or that finds no place, is answered SERVFAIL and not done.  A query behind an update on the same connection can be answered before it, and from the zone as it was: so does BIND
  * (RFC 7766 7; RFC 2136 5 leaves the order to the client, who waits for the answer).
+ *
+ * A zone transfer (RFC 9103) has a thread of its own, as over plain TCP (axfr_worker_thread()), and its messages go to karidns-tls through a channel of their own (dns_tls_xfer.h): neither a large
+ * zone, nor a page of it that has to come from the disk, nor a client that reads slowly holds up anything else, on the same connection or on another.  TLS_XFER_CHANNELS run at the same time, or fewer when the
+ * limit on open files leaves no room (g_tls_channels).
  */
 
 #include <stddef.h>

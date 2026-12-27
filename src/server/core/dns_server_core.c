@@ -229,9 +229,6 @@ void xfr_test_delay(void) {
   struct timespec ts = { (time_t)(ms / 1000), (long)(ms % 1000) * 1000000L };
   nanosleep(&ts, NULL);
 }
-/* TEST ONLY (as xfr-delay): `karictl xfr-fail thread|memory|off` makes the TCP zone transfer dispatch behave as if pthread_create() (XD_NO_THREAD) or the
- * allocation of the transfer's arguments (XD_NO_MEMORY) had failed, so that the refusal of those branches can be tested (run_xfr_dispatch_fault_test.sh). */
-_Atomic int g_test_xfr_fail;
 #endif
 
 #define response_log_enabled(cfg) ((cfg) && (cfg)->logging.responses_enabled)
@@ -1448,7 +1445,7 @@ void *response_logger_thread_func(void *arg) {
                 if (entry->has_edns) snprintf(edns_str, sizeof(edns_str), "+E(0)%s", entry->dnssec_ok ? "D" : "");   /* (no K: that is a cookie in BIND's lines) */
 
                 const char *rcode_strs[] = {"NOERROR", "FORMERR", "SERVFAIL", "NXDOMAIN", "NOTIMP", "REFUSED", "YXDOMAIN", "YXRRSET", "NXRRSET", "NOTAUTH", "NOTZONE"};
-                const char *rcode_str = (entry->rcode <= 10) ? rcode_strs[entry->rcode] : "UNKNOWN";
+                const char *rcode_str = (entry->rcode <= 10) ? rcode_strs[entry->rcode] : entry->rcode == 16 ? "BADVERS" : entry->rcode == 23 ? "BADCOOKIE" : "UNKNOWN";
 
                 const char *action_str = "";
                 if (entry->action == LOG_ACT_DROP_RRL) action_str = " [DROP:RRL]";
@@ -2501,7 +2498,7 @@ static const char *const g_ipcd_names[IPCD_COUNT] = {
   "worker.rx.short", "worker.rx.bad_length", "worker.reply.dropped_full", "worker.reply.dropped_error", "worker.async.dropped_full",
   "worker.udp.truncated", "worker.udp.short", "router.reply.cut", "router.client.retried", "worker.reply.retried",
   "worker.admit.paused", "worker.admit.paused_ms", "worker.admit.dropped_stale", "worker.async.dropped_late", "worker.async.dropped_behind",
-  "worker.async.dropped_cap",
+  "worker.async.dropped_cap", "worker.notify.answer_dropped", "router.notify.dropped",
 };
 _Static_assert(sizeof(g_ipcd_names) / sizeof(g_ipcd_names[0]) == IPCD_COUNT, "a name for every IPC counter");
 /* udp-receive backend: the queries each worker read from its own UDP sockets (ipcworker.<w>.queries).  The workers are threads of the Backend, which
@@ -2573,9 +2570,10 @@ uint64_t ipcd_total(ipcd_t c) {
   return t;
 }
 
-/* A counter of ipc.dropped.total: not a spill or a retry (served), a cut (a datagram: its bad frame is counted), a pause of the admission (nothing dropped) */
+/* A counter of ipc.dropped.total: not a spill or a retry (served), a cut (a datagram: its bad frame is counted), a pause of the admission (nothing dropped), a NOTIFY or its answer (no query; it is sent again) */
 bool ipcd_is_loss(ipcd_t c) {
-  return c != IPCD_RTW_SPILLED && c != IPCD_RREP_CUT && c != IPCD_RCLI_RETRIED && c != IPCD_WREP_RETRIED && c != IPCD_WADMIT_PAUSED && c != IPCD_WADMIT_PAUSED_MS;
+  return c != IPCD_RTW_SPILLED && c != IPCD_RREP_CUT && c != IPCD_RCLI_RETRIED && c != IPCD_WREP_RETRIED && c != IPCD_WADMIT_PAUSED && c != IPCD_WADMIT_PAUSED_MS &&
+         c != IPCD_WNOTIFY_ANSWER && c != IPCD_RNOTIFY;
 }
 
 /* The reply of `karictl ipcstats`: "ipc.<name>=<n>" lines, then ipc.dropped.total (every counter but the spills: a spilled query was served by
@@ -3426,6 +3424,37 @@ STATIC_TEST int async_io_admit(const async_io_task_t *t, int64_t now_ms, size_t 
   return ASYNC_ADMIT_OK;
 }
 
+/* The answer to a NOTIFY goes to the control thread, which matches it.  Never waits.  One that the queue does not take is lost like one that the network lost: the NOTIFY is sent again (5 s later by default), so
+ * it is counted and said */
+STATIC_TEST void notify_answer_pass(const udp_ipc_t *m) {
+  /* (the workers share this end: a send that does not wait says EAGAIN also while another worker is inside one, for some microseconds; a full queue says ENOBUFS) */
+  int err = 0;
+  for (int i = 0; i < 64; i++) {
+    if (send(g_notify_resp_ipc[1], m, sizeof(udp_ipc_t) + (size_t)m->payload_len, MSG_DONTWAIT) >= 0) return;
+    err = errno;
+    if (err != EAGAIN) break;
+    sched_yield();
+  }
+  static _Atomic int64_t said;
+  ipcd_add(IPCD_WNOTIFY_ANSWER, 1);
+  if (dns_said_once_per(&said, dns_mono_ms(), 60000))
+    syslog(LOG_WARNING, "[Notify] an answer to a NOTIFY did not reach the control thread (%s): the NOTIFY is sent again; %llu so far (karictl ipcstats: ipc.worker.notify.answer_dropped)", strerror(err),
+           (unsigned long long)ipcd_total(IPCD_WNOTIFY_ANSWER));
+}
+
+/* A router could not send a NOTIFY (as above: it is sent again while no answer comes) */
+static void notify_send_note(int router_id, ssize_t rc) {
+  if (rc >= 0) return;
+  const int err = errno;
+  static int64_t said_ms;                                  /* (a router is one thread of its own process) */
+  const int64_t now = dns_mono_ms();
+  ipcd_add(IPCD_RNOTIFY, 1);
+  if (said_ms && now - said_ms < 60000) return;
+  said_ms = now;
+  syslog(LOG_WARNING, "[Frontend %d] (notify.failed) a NOTIFY could not be sent (%s); it is sent again until it is answered; %llu so far (karictl ipcstats: ipc.router.notify.dropped)", router_id, strerror(err),
+         (unsigned long long)ipcd_total(IPCD_RNOTIFY));
+}
+
 /* A program / forward query of worker `worker` (task.rw; -1: a TCP query, no worker's queue) dropped for why (ASYNC_ADMIT_*): counted (late and behind
  * also per worker, ipcworker.<w>.async_dropped), and a warning at most once a second per thread */
 void async_drop_note(int why, int worker) {
@@ -3520,16 +3549,15 @@ size_t udp_late_frame(uint8_t *full, const udp_ipc_t *ipc, int res_len, const ch
     return 0;
   }
   bool slip = false;
-  rrl_key_t rrl_key;                       /* D-05: ワーカーの UDP 経路と同じキー */
-  char rrl_name[DNS_NAME_TEXT_SIZE];
-  rrl_make_key(&rrl_key, res, (size_t)res_len, qname, qtype, qclass, t_query_rrl_info.zone, t_query_rrl_info.wildcard, rrl_name, sizeof(rrl_name));
-  rrl_key.scope = t_query_rrl_info.scope;  /* the view counts apart */
-  const bool sent = rrl_check_key(&ipc->client_addr, &rrl_key, rrl_cfg, &slip) || slip;
-  submit_response_log(sent ? LOG_ACT_SENT : LOG_ACT_DROP_RRL, client_ip, client_port, qname, qclass, qtype, res[3] & 0x0F, has_edns, dnssec_ok);
+  const bool sent = qe_rrl_allows(&ipc->client_addr, res, (size_t)res_len, qname, qtype, qclass, rrl_cfg, &slip) || slip;
   if (zone && slip) ZONE_OBS_ADD(zone, rrl_slipped, 1);
   else if (zone && !sent) ZONE_OBS_ADD(zone, rrl_dropped, 1);
-  if (!sent) return 0;
+  if (!sent) {
+    submit_response_log(LOG_ACT_DROP_RRL, client_ip, client_port, qname, qclass, qtype, (uint8_t)dns_response_rcode(res, (size_t)res_len), has_edns, dnssec_ok);
+    return 0;
+  }
   if (slip) res_len = (int)dns_rrl_slip_response(res, (size_t)res_len, UDP_IPC_BUFFER_SIZE - sizeof(udp_ipc_t));      /* TC=1、質問と OPT だけ。署名付きの要求なら署名し直す (X-20) */
+  submit_response_log(LOG_ACT_SENT, client_ip, client_port, qname, qclass, qtype, (uint8_t)dns_response_rcode(res, (size_t)res_len), has_edns, dnssec_ok);
   write_dnstap_event(NULL, 2 /*AUTH_RESPONSE*/, res, (size_t)res_len, &ipc->client_addr, ipc->addr_len, ipc->has_source_addr ? &ipc->source_addr : NULL, ipc->has_source_addr, IPPROTO_UDP);
   udp_ipc_t *const h = (udp_ipc_t *)full;
   *h = *ipc;
@@ -3636,7 +3664,7 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
       // 送信は区間の外で行う。
       if (res_len > 0) {
         submit_response_log(LOG_ACT_SENT, task.client_ip, task.client_port, task.qname, task.qclass, task.qtype,
-                            tcp_res[3] & 0x0F, task.has_edns, task.dnssec_ok);
+                            (uint8_t)dns_response_rcode(tcp_res, (size_t)res_len), task.has_edns, task.dnssec_ok);
       } else {
         submit_unanswered_log(res_len, task.client_ip, task.client_port, task.qname, task.qclass, task.qtype, task.has_edns, task.dnssec_ok);
       }
@@ -4288,7 +4316,7 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
               /* (review of 2026-12-11, R2-9: only while a NOTIFY waits for its answer: otherwise nothing could match it, and a flood of forged answers
                * would only keep the control thread busy) */
               if (((flags >> 3) & 0x0F) == 4 && atomic_load_explicit(&g_notify_pending_count, memory_order_relaxed) > 0)
-                send(g_notify_resp_ipc[1], ipc_msg, sizeof(udp_ipc_t) + (size_t)ipc_msg->payload_len, MSG_DONTWAIT);
+                notify_answer_pass(ipc_msg);
               return;
             }
 
@@ -4517,13 +4545,7 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
 
               if (__builtin_expect(rrl_cfg != NULL && rrl_cfg->configured, 0)) {
                 bool slip_triggered = false;
-                /* D-05: BIND と同じキー (クライアントのプレフィックス + 応答の種類 + 名前) */
-                rrl_key_t rrl_key;
-                char rrl_name[DNS_NAME_TEXT_SIZE];
-                rrl_make_key(&rrl_key, res_buf, (size_t)res_len, qname, qtype, qclass, t_query_rrl_info.zone,
-                             t_query_rrl_info.wildcard, rrl_name, sizeof(rrl_name));
-                rrl_key.scope = t_query_rrl_info.scope;       /* the view counts apart */
-                if (!rrl_check_key(&ipc_msg->client_addr, &rrl_key, rrl_cfg, &slip_triggered)) {
+                if (!qe_rrl_allows(&ipc_msg->client_addr, res_buf, (size_t)res_len, qname, qtype, qclass, rrl_cfg, &slip_triggered)) {
                   if (slip_triggered) {
                     tc_packet = true;
                   } else {
@@ -4543,17 +4565,12 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
               if (__builtin_expect(drop_packet, 0)) {
                 if (rlog_enabled) {
                   submit_response_log(LOG_ACT_DROP_RRL, client_ip, client_port, qname, 
-                                      qclass, qtype, res_buf[3] & 0x0F, has_edns, dnssec_ok);
+                                      qclass, qtype, (uint8_t)dns_response_rcode(res_buf, (size_t)res_len), has_edns, dnssec_ok);
                 }
                 return;
               }
               /* A FORMERR repeated to one client, port and ID is answered every time (UDP and TCP), as named 9.20 does: its ns_client_error()
                * formerrcache is set up again with every request (ns__client_setup()), so it never drops one.  No loop guard here on purpose. */
-
-              if (rlog_enabled) {
-                submit_response_log(LOG_ACT_SENT, client_ip, client_port, qname, qclass, qtype,
-                                    res_buf[3] & 0x0F, has_edns, dnssec_ok);
-              }
 
               udp_ipc_t *res_msg = (udp_ipc_t *)batch->tx_buffers[w->n_tx];
               res_msg->sock_fd_idx = ipc_msg->sock_fd_idx;
@@ -4574,6 +4591,10 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
               } else {
                 res_msg->payload_len = res_len;
                 batch->tx_iov[w->n_tx].iov_len = sizeof(udp_ipc_t) + res_len;
+              }
+              if (rlog_enabled) {                           /* (what is sent: a slipped answer is another one) */
+                submit_response_log(LOG_ACT_SENT, client_ip, client_port, qname, qclass, qtype,
+                                    (uint8_t)dns_response_rcode(res_buf, (size_t)res_msg->payload_len), has_edns, dnssec_ok);
               }
 
               write_dnstap_event(ctx, 2 /*AUTH_RESPONSE*/, res_buf, res_msg->payload_len, client_addr, ipc_msg->addr_len,
@@ -5868,7 +5889,7 @@ process_tcp_client: ;
         bool client_closed = false;
         bool parked_out = false;        /* D1a: the request is parked: nothing more is read from this connection now */
         const msg_env_t env = { .ctx = ctx, .park = park_on ? &park : NULL, .park_timeout_ms = park_timeout_ms, .res_buf = tcp_res_buf, .cc = &thread_compress_ctx,
-                                .qlog_enabled = qlog_enabled, .eff_max_qps = eff_max_qps, .kq = kq, .tcp = ctx_tcp };
+                                .qlog_enabled = qlog_enabled, .eff_max_qps = eff_max_qps, .blackhole_on = blackhole_on, .kq = kq, .tcp = ctx_tcp };
 
         while (processed_queries < 16) {
           uint8_t *msg = NULL;
@@ -6380,7 +6401,8 @@ int router_reply_fd(int worker_idx, int32_t sock_idx, const int *local_fds, int 
 
 /* udp-receive backend at start-up: the receive sockets (workers x listen addresses) must fit BE_UDP_SOCKETS_MAX, and the descriptors of the Backend that
  * grow with the workers (the receive sockets, the TCP listeners, the IPC pairs) and a reserve of 64 must fit the descriptor limit (RLIMIT_NOFILE,
- * nofile; < 0: not known, not checked).  Refused at the start with the reason, never by an EMFILE while the server runs.  false: err says why. */
+ * nofile; < 0: not known, not checked).  Refused at the start with the reason, never by an EMFILE while the server runs.  false: err says why.  (What DNS over TLS takes besides is not counted
+ * here: with less there are fewer channels for zone transfers, tls_channels_for()) */
 bool be_udp_budget(int workers, int addrs, int routers, long long nofile, char *err, size_t errlen) {
   const long long socks = (long long)workers * addrs;
   if (socks > BE_UDP_SOCKETS_MAX) {
@@ -6922,8 +6944,7 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
                 close(s);
                 continue;
               }
-              sendto(s, buffer + sizeof(udp_ipc_t), msg->payload_len, 0,
-                     (struct sockaddr *)&msg->client_addr, udp_ipc_addr_len(msg));
+              notify_send_note(router_id, sendto(s, buffer + sizeof(udp_ipc_t), msg->payload_len, 0, (struct sockaddr *)&msg->client_addr, udp_ipc_addr_len(msg)));
               close(s);
               continue;
             }
@@ -6996,10 +7017,9 @@ STATIC_TEST void run_frontend_router(pid_t backend_pid, int router_id) {
             }
 #endif
             if (out_msg.msg_control != NULL) {
-              sendmsg(target_sock, &out_msg, 0);
+              notify_send_note(router_id, sendmsg(target_sock, &out_msg, 0));
             } else {
-              sendto(target_sock, buffer + sizeof(udp_ipc_t), msg->payload_len, 0,
-                     (struct sockaddr *)&msg->client_addr, udp_ipc_addr_len(msg));
+              notify_send_note(router_id, sendto(target_sock, buffer + sizeof(udp_ipc_t), msg->payload_len, 0, (struct sockaddr *)&msg->client_addr, udp_ipc_addr_len(msg)));
             }
           } else {
             syslog(LOG_WARNING, "[Frontend %d] No suitable socket found to send NOTIFY (family=%d)",
@@ -7563,6 +7583,11 @@ STATIC_TEST void setup_ipc_tables(int num_workers) {
     syslog(LOG_CRIT, "[IPC] Failed to create NOTIFY response socketpair: %m");
     log_startup_refused();
     exit(1);
+  }
+  /* (with the default, 16 KB, about 100 answers fit: the control thread reads none while it sends the NOTIFYs of a tick, and the rest were lost) */
+  for (int i = 0; i < 2; i++) {
+    ipc_set_buf(g_notify_resp_ipc[i], SO_RCVBUF, nbufsize, false);
+    ipc_set_buf(g_notify_resp_ipc[i], SO_SNDBUF, nbufsize, false);
   }
   fcntl(g_notify_resp_ipc[0], F_SETFL, fcntl(g_notify_resp_ipc[0], F_GETFL, 0) | O_NONBLOCK);
   fcntl(g_notify_resp_ipc[1], F_SETFL, fcntl(g_notify_resp_ipc[1], F_GETFL, 0) | O_NONBLOCK);
@@ -8439,10 +8464,16 @@ int main(int argc, char **argv) {
 
   if (tls_threads) {                                                              /* 0.8 A3: the Backend needs a descriptor for every link and for every client that it hands over */
     struct rlimit nofile;
-    const long long own = 2ll * num_workers * g_config_db.config_a.listen_count + (long long)g_num_frontend_routers * num_workers + 64;
-    if (getrlimit(RLIMIT_NOFILE, &nofile) == 0 && nofile.rlim_cur != RLIM_INFINITY && (long long)nofile.rlim_cur < own + MAX_TCP_CLIENTS)
+    const long long lim = getrlimit(RLIMIT_NOFILE, &nofile) == 0 && nofile.rlim_cur != RLIM_INFINITY ? (long long)nofile.rlim_cur : -1;
+    long long own = 2ll * num_workers * g_config_db.config_a.listen_count + (long long)g_num_frontend_routers * num_workers + 64;
+    g_tls_channels = tls_channels_for(lim < 0 ? -1 : lim > own ? lim - own : 0);
+    own += TLS_BACKEND_FDS(g_tls_channels);
+    if (g_tls_channels < TLS_XFER_CHANNELS)
+      syslog(LOG_WARNING, "[TLS] (tls.transfers.limited) at most %u zone transfers at a time over TLS, not %u: the limit on open files (RLIMIT_NOFILE, %lld) leaves no room for more; everything else works.  "
+             "Raise it (limits(1), login.conf openfiles) if secondaries transfer over TLS", (unsigned)g_tls_channels, TLS_XFER_CHANNELS, lim);
+    if (lim >= 0 && lim < own + MAX_TCP_CLIENTS)
       syslog(LOG_WARNING, "[Startup] the limit on open files (RLIMIT_NOFILE, %lld) is too low for %d TCP connections beside the server's own descriptors (about %lld): while so many are open, DNS over TLS "
-             "can get none (tls.link.lost); raise it (limits(1), login.conf openfiles)", (long long)nofile.rlim_cur, MAX_TCP_CLIENTS, own);
+             "can get none (tls.link.lost); raise it (limits(1), login.conf openfiles)", lim, MAX_TCP_CLIENTS, own);
   }
 
   /* 0.7 B3 phase 2: udp-receive backend (the default): the workers' receive sockets are made now, as root and before any fork (the Backend and the

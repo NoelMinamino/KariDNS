@@ -23,9 +23,13 @@
  * change of what one side takes for a violation of the other: that is nowhere in these definitions, and no lint sees it */
 #define TLS_LAYOUT 1u
 
+#define TLS_FDS_BESIDE 96                  /* open files of karidns-tls besides one for each client: 0 to 2, 6 for the start, the 32 bells of the transfer channels, its kqueue, up to 3 with a
+                                            * message, and room.  karicheck counts with it too */
+
 /* layout: begin */
 #define TLS_MSG_MAGIC 0x4b544c31u          /* "KTL1" */
 #define TLS_MSG_LISTENERS_MAX 32           /* the bits of `listeners`; KARIDNS_TLS_LISTEN_MAX */
+#define TLS_XFER_CHANNELS 32u              /* the transfers over TLS that run at the same time (tls_ring.h).  Here: karicheck asks for it too, also where there is no sys/event.h */
 
 enum { TLS_MSG_CTX = 1, TLS_MSG_COMMIT = 2 };
 enum { TLS_MSG_PROTO_1_2 = 1, TLS_MSG_PROTO_1_3 = 2 };
@@ -40,6 +44,7 @@ typedef struct {
                                             * TLS_MSG_COMMIT: the reload this set answers (0: none), whatever became of it */
   uint32_t refused;                        /* TLS_MSG_COMMIT: how many profiles of the set the manager could not even open */
   uint32_t idle_ms, initial_ms, handshake_ms;      /* TLS_MSG_COMMIT: the time limits of a connection (cfg_tls_idle_ms() ...); 0: as they are */
+  uint32_t ca_path;                        /* TLS_MSG_CTX: a hash of the name of the ca-file: another name is another ca-file for the Backend (tls_ca_since()), whatever is in it, so it is for karidns-tls */
   uint32_t handshake_share;                /* TLS_MSG_COMMIT: tls-handshake-share, percent of a CPU, 100: no limit; 0: as it is */
 } tls_ctx_msg_t;
 

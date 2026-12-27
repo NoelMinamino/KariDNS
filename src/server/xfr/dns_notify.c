@@ -29,13 +29,13 @@
 #include <sys/event.h>
 #include <sys/socket.h>
 #include "dns_log.h"
+#include "dns_said_once.h"
 #include <time.h>
 #include <unistd.h>
 
 /* NOTIFY is not sent per UPDATE: the zone is marked (zone_notify_request()) and the control thread, woken here, sends one NOTIFY round for all
  * the marks at its next tick (one-second tick), so several UPDATEs inside a tick give one NOTIFY (BIND waits a little before it notifies, too). */
-void notify_request_send(zone_db_entry_t *entry) {
-  zone_notify_request(entry);
+static void notify_wake(void) {
   int kq = atomic_load_explicit(&g_control_kq, memory_order_acquire);
   if (kq != -1) {
     struct kevent ev;
@@ -43,6 +43,19 @@ void notify_request_send(zone_db_entry_t *entry) {
     /* the wake-up is only a hint: the mark is picked up at the next one-second tick anyway */
     if (kevent(kq, &ev, 1, NULL, 0, NULL) < 0) syslog(LOG_WARNING, "[Notify] cannot wake the control thread: %m (the NOTIFY follows at the next tick)");
   }
+}
+void notify_request_send(zone_db_entry_t *entry) {
+  zone_notify_request(entry);
+  notify_wake();
+}
+/* The same for a zone of the database that a new version was installed in, on the threads that do that (never on a worker: a lock is taken): the request goes into the table of the NOTIFYs that wait, where the
+ * control thread finds it without a walk of every zone in memory (thousands of changes a second made it walk without end).  No place there: a mark, as above */
+void notify_request_db(zone_db_entry_t *entry) {
+  if (!dbreg_notify_later(entry, zone_vname(entry), entry->domain)) {
+    atomic_store_explicit(&entry->notify_now, true, memory_order_release);
+    atomic_store_explicit(&g_zone_notify_delayed, true, memory_order_release);
+  }
+  notify_wake();
 }
 
 /* 送信して応答を待っている NOTIFY (RFC 1996 §3.6)。制御スレッドだけが読み書きするので
@@ -244,8 +257,22 @@ static const char *notify_tsig_why(int tv) {
   return n ? n : "malformed TSIG";
 }
 
+/* A NOTIFY was acknowledged: counted at the zone, as notify_sent (`karictl stats`).  A zone that is not in memory has no counters.  The control thread, or the thread of the TCP exchange;
+ * one time for each NOTIFY: its place in the table is given back, or the exchange ends, with the answer */
+static void notify_count_ack(const notify_pending_t *p) {
+  zref_t zr;
+  rcu_aux_read_lock();
+  zone_db_snapshot_t *snap = acquire_retained_zone_snapshot();
+  const view_snapshot_t *v = snap ? snapshot_find_view(snap, p->view) : NULL;
+  zone_x_t *x = v && zref_find_exact(v, p->domain, &zr) && zr.entry ? zone_x_need(zr.entry) : NULL;
+  if (x) atomic_fetch_add_explicit(&x->obs.notify_ack, 1, memory_order_relaxed);
+  if (snap) release_zone_snapshot(snap);
+  rcu_aux_read_unlock();
+}
+
 /* An answer that was accepted: log it (the same words over UDP and TCP) */
 static void notify_log_answer(const notify_pending_t *p, const char *a, unsigned rcode, const char *via) {
+  if (rcode == 0) notify_count_ack(p);
   if (rcode != 0) syslog(LOG_WARNING, "[Notify] (notify.failed) zone '%s': %s answered NOTIFY%s with rcode %u", p->domain, a, via, rcode);
   else syslog(LOG_INFO, "[Notify] zone '%s': NOTIFY acknowledged by %s%s", p->domain, a, via);
 }
@@ -563,7 +590,8 @@ static bool notify_send_to(const char *domain, const char *view_name, const stru
   }
   slot->used = tracked;
   if (tracked) atomic_fetch_add_explicit(&g_notify_pending_count, 1, memory_order_release);   /* (R2-9: before the message goes out, so a worker sees it when the answer comes) */
-  if (!tracked || (room && xfr_rl_take(&g_notify_rl, rate, now))) {
+  const bool token = room && xfr_rl_take(&g_notify_rl, rate, now);       /* (one that cannot wait counts too: notify_room()) */
+  if (!tracked || token) {
     slot->sends = 1;
     slot->next_time = now + slot->interval;
     notify_xmit(slot, now);
@@ -572,14 +600,30 @@ static bool notify_send_to(const char *domain, const char *view_name, const stru
     slot->next_time = now + 1;
   }
   if (!tracked) {
-    char a[INET6_ADDRSTRLEN + 16];
-    sockaddr_to_text(dest, a, sizeof(a));
-    syslog(LOG_WARNING, "[Notify] zone '%s': too many NOTIFYs awaiting an answer; NOTIFY to %s is not retransmitted",
-           domain, a);
+    static _Atomic int64_t said;                           /* (a secondary that does not answer fills the table: a line for each NOTIFY would fill the log) */
+    if (dns_said_once_per(&said, dns_mono_ms(), 60000)) {
+      char a[INET6_ADDRSTRLEN + 16];
+      sockaddr_to_text(dest, a, sizeof(a));
+      syslog(LOG_WARNING, "[Notify] zone '%s': too many NOTIFYs awaiting an answer; NOTIFY to %s is not retransmitted (said once a minute)", domain, a);
+    }
     OPENSSL_cleanse(slot->key_secret, sizeof(slot->key_secret));   /* slot is the stack copy: nothing keeps it */
   }
   return true;
 }
+
+/* May the NOTIFYs of one more zone go out now?  Not while NOTIFYs that were made wait for notify-rate in the table of pending ones: more would only push it over, and one that finds the table full goes out past the rate.
+ * With the table full of NOTIFYs that await their answers (a secondary that is away) the others still go, as far as notify-rate allows. */
+#define NOTIFY_HELD_MAX 32
+bool notify_room(time_t now) {
+  int held = 0, nfree = 0;
+  for (int i = 0; i < NOTIFY_PENDING_MAX; i++) {
+    if (!g_notify_pending[i].used) nfree++;
+    else if (g_notify_pending[i].sends == 0) held++;
+  }
+  if (held >= NOTIFY_HELD_MAX) return false;
+  return nfree > 0 || g_notify_rl.sec != now || g_notify_rl.used < (g_notify_rate ? g_notify_rate : 1);
+}
+uint32_t notify_rate_now(void) { return g_notify_rate; }
 
 void notify_retransmit_due(time_t now) {
   for (int i = 0; i < NOTIFY_PENDING_MAX; i++) {
@@ -938,6 +982,13 @@ bool notify_wait_add(const char *view, const char *zone) {
   if (i < 0) return false;
   return nwait_resched(i);
 }
+/* Is there a place for the NOTIFY of another zone that must be brought into memory first?  (The NOTIFYs whose notify-delay is over ask before they are taken from their table; a few places stay free for the
+ * changes of the moment.) */
+bool notify_wait_room(void) {
+  int n = 0;
+  for (int i = 0; i < NOTIFY_WAIT_MAX; i++) n += !g_nwait[i].used;
+  return n > NOTIFY_WAIT_MAX / 4;
+}
 /* the NOTIFY of the zone was made (or the zone is gone): forget its wait */
 void notify_wait_drop(const char *view, const char *zone) {
   int i = nwait_find(view, zone);
@@ -1001,7 +1052,7 @@ static void notify_send_zone(zone_db_entry_t *entry, const zdir_elem_t *el, cons
   } else {
     memset(&el_zc, 0, sizeof(el_zc));
     el_zc.domain = (char *)el->name;
-    zone_ext_shared_t *esh = atomic_load_explicit(&((zdir_elem_t *)el)->sh, memory_order_acquire);
+    zone_ext_shared_t *esh = zdir_settings(el, NULL);
     el_zc.ext = esh ? &esh->ext : NULL;
     zone = &el_zc;
   }
@@ -1161,9 +1212,13 @@ static void notify_send_zone(zone_db_entry_t *entry, const zdir_elem_t *el, cons
     }
   }
 
+  /* notify-delay: the next set of NOTIFYs of the zone waits for it (nothing sent: nothing to wait for).  A zone that is not in memory has no entry to keep the time in: dbreg_notify_sent() */
+  const time_t nd_until = time(NULL) + (time_t)eff.notify_delay;
+  if (!entry && nsent > 0 && eff.notify_delay > 0) dbreg_notify_sent(wview, domain, nd_until);
   if (entry && nsent > 0) {   /* the NOTIFYs sent or queued (a rate-held one goes at a later tick); not the ones that could not be built */
     zone_x_t *nx = zone_x_need(entry);       /* (NOTIFY is not the hot path: a zone that had no extension gets one) */
     if (nx) {
+      atomic_store_explicit(&nx->notify_next, nd_until, memory_order_relaxed);
       atomic_fetch_add_explicit(&nx->obs.notify_sent, nsent, memory_order_relaxed);
       atomic_store_explicit(&nx->obs.last_notify_time, (uint64_t)time(NULL), memory_order_relaxed);
     }
