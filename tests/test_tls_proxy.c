@@ -110,6 +110,7 @@ struct rig {
   _Atomic unsigned queries, taken, closed[TLS_WHY_N], waiting;
   _Atomic uint32_t version, flags, set;    /* of the connection of the last query */
   _Atomic unsigned xended[2];              /* transfers whose thread has ended: cut, and complete */
+  _Atomic unsigned xbegun, xlast;          /* transfers whose thread was started, and the channel of the last one */
 };
 
 static void answer(rig_t *r, const tls_query_t *q, uint16_t id) {
@@ -154,6 +155,8 @@ static void backend_xfer(rig_t *r, const tls_query_t *q, uint16_t id) {
   *t = (xfer_t){ .r = r, .x = x, .there = true, .id = id, .n = atomic_load(&r->xmsgs), .size = atomic_load(&r->xsize), .whole = !atomic_load(&r->xcut) };
   if (pthread_create(&t->th, NULL, xfer_thread, t) != 0 || tls_back_xfer(&r->b, q, (uint32_t)i, x->use) != 1) abort();
   tls_xfers_named(&r->x, i);
+  atomic_store(&r->xlast, (unsigned)i);
+  atomic_fetch_add(&r->xbegun, 1);
 }
 
 /* A Backend that has been taken over: it names a channel, with no thread behind it, and puts there what it likes */
@@ -1585,15 +1588,18 @@ static void test_transfers(void) {
   /* a message that is none while a transfer runs (CLOSE): the transfer is cut; the answers that were on their way arrive, to the last octet, and then the end without a close_notify and no reset */
   s = tls_dial_small(r);
   atomic_store(&r->mode, ECHO);
-  atomic_store(&r->size, 60000);
+  /* (3 * 30000: what the kernel does not take of them, 36 KB at least, stays below TLS_GATE_MAX.  With more waiting for the client its next query is not sent, and how much the kernel takes depends on the
+   * connections that this host has had before) */
+  atomic_store(&r->size, 30000);
+  const unsigned q3 = atomic_load(&r->queries);
   for (int i = 0; i < 3; i++) CHECK(ask(s, (uint16_t)(100 + i), 40));
-  CHECK(WAIT_FOR(atomic_load(&r->queries) >= 3, 5000) && answered(s, 5000));
+  CHECK(WAIT_FOR(atomic_load(&r->queries) == q3 + 3, 5000) && answered(s, 5000));
   usleep(100000);
   atomic_store(&r->mode, XFER);
-  CHECK(ask(s, 8000, 40) && WAIT_FOR(atomic_load(&r->mem->x[0].tail.v) > 0, 5000));
+  CHECK(ask(s, 8000, 40) && WAIT_FOR(atomic_load(&r->xbegun) == 7 && atomic_load(&r->mem->x[atomic_load(&r->xlast)].tail.v) > 0, 5000));
   usleep(100000);
   CHECK(ask(s, 0, 5));
-  CHECK(hear_slowly(s, 100, 60000) && hear_slowly(s, 101, 60000) && hear_slowly(s, 102, 60000));
+  CHECK(hear_slowly(s, 100, 30000) && hear_slowly(s, 101, 30000) && hear_slowly(s, 102, 30000));
   while (hear(s, 0) >= 8000) {
   }
   char x;
