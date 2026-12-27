@@ -182,7 +182,8 @@ So with files: `pkg add` the 0.7 database package first, then the signer (and th
 |---|---|
 | DNS server | `karidns` or a database package |
 | DNS server and WebAdmin on one host | a database package, `karidns-webadmin` |
-| WebAdmin alone (a remote PostgreSQL, or `mode = stateless`) | `karidns-tools`, `karidns-webadmin` |
+| WebAdmin alone (a remote PostgreSQL) | `karidns-tools`, `karidns-webadmin` |
+| WebAdmin for several servers without a database (`mode = stateless`) | `karidns-tools`, `karidns-webadmin`, `karidns-ctrl` |
 
 ---
 

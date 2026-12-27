@@ -1334,13 +1334,16 @@ the list of servers is in the browser, sealed. What that protects and what not,
 every endpoint and every code: API reference, "STATELESS MODE".
 .PP
 A host without the server gets the two programs the package needs from
-\fBkaridns\-tools\fR:
+\fBkaridns\-tools\fR, and \fBkaridns\-ctrl\fR, which asks the servers, from the
+package of that name (distribution.md 2.9: on FreeBSD 14 it needs the port
+\fBsecurity/openssl\fR):
 .PP
 .RS 2
 .nf
 pkg install node24 libidn2 sqlite3 postgresql17\-client          # pkg add does not fetch dependencies
 pkg add karidns\-tools\-0.8.0\-FreeBSD\-15\-amd64.pkg                # or a database package, if the host runs the server too
 pkg add karidns\-webadmin\-0.8.0\-FreeBSD\-15\-amd64.pkg
+pkg add karidns\-ctrl\-0.8.0\-FreeBSD\-15\-amd64.pkg
 install \-d \-m 0700 \-o karidns\-webadmin \-g karidns\-webadmin /var/db/karidns\-webadmin
 .fi
 .RE
@@ -1366,19 +1369,110 @@ service karidns_webadmin start
 .RE
 .PP
 Sign in with the operator file, the password and a code; the browser keeps the
-operator file. Add a server with its address (\fB192.0.2.1:954\fR or
-\fB[2001:db8::1]:954\fR, no name) and its whole public key; compare the
-fingerprint in the list with what the server shows. Asking the servers needs the
-program \fBkaridns\-ctrl\fR (setting \fBkaridns\-ctrl\fR) with the key pair of
-this host in \fBctrl\-state\-dir\fR; without them \fBconfigtest\fR warns, and
-the page can only keep lists.
+operator file.
+.SS Adding a server
+The server needs the package \fBkaridns\-ctrl\fR and a \fBremote\-control\fR
+block (karidns-ctrl(8), THE SERVER SIDE). Then "Add a server" in the page:
+.IP 1. 4
+On the server, as root: \fBkarictl remote enroll \-\-name webadmin \-\-allow
+read,reload,reload\-zone,reconfig,retransfer\fR, with the rights that you want
+to give and no more. It prints a code. \fBread\fR is needed for the state.
+.IP 2. 4
+In the page: the address with its port (\fB192.0.2.1:954\fR or
+\fB[2001:db8::1]:954\fR, no name), an id, a name and the code.
+.IP 3. 4
+\fBWait until the server is in the list of the page.\fR That takes up to 20
+seconds. Then compare the fingerprint of this host in the page with the one at
+the terminal, and answer \fBy\fR there. The state of the server appears within a
+minute.
+.IP 4. 4
+\fBExport the list.\fR It is the only copy, and a second browser gets it this
+way: it cannot enroll the same server.
+.PP
+If the server did not get into the list, do not answer \fBy\fR; enter the same
+code once more. If \fBy\fR was answered already, or
+\fB\-\-expect\-fingerprint\fR was used, the server knows this host and does not
+answer an enrollment any more: \fBkarictl remote remove webadmin\fR there, and a
+new code. The page cannot tell these cases apart, because a server is silent to
+whoever it does not let in.
+.PP
+"Remove" in the page takes a server out of the list only. Its peer ends with
+\fBkarictl remote remove webadmin\fR on the server, or with \fBrevoke\fR when
+somebody else may have the key or the list.
+.SS What a thief can do
+.TS
+lbw(22) lbw(23) lbw(23)
+lw(22) lw(23) lw(23).
+\&Stolen	\&The thief can	\&and cannot
+_
+T{
+the data of the browser, or an exported file
+T}	\&nothing	\&open it
+T{
+a browser with an open session
+T}	T{
+everything the operator can, until the session ends
+T}	T{
+take a key along: the page never sees one
+T}
+\&the files of this host	T{
+make an operator file and sign in; act as this host on a server whose list is
+known, too
+T}	T{
+know which servers there are
+T}
+\&the running service	T{
+read every list that is used from then on, and command its servers within the
+rights they gave this host, until the peer is revoked
+T}	\&get more rights
+\&a DNS server	\&lie about itself	T{
+reach this host, or another server
+T}
+.TE
+.PP
+What limits the damage is on the servers: \fB\-\-allow\fR with few rights,
+\fBpermissions\-ceiling\fR, \fBallow\-from\fR, and \fBkarictl remote revoke
+webadmin\fR.
+.SS Keys that change
+\fBA server gets a new key\fR (\fBkarictl remote rotate \-\-server\-key\fR
+there): the page takes it by itself while it is open. Every browser and every
+exported file has its own copy of the list, and the server regards the key as
+confirmed as soon as one of them has it. \fBSo before \fB\-\-finish\fB: open the
+page in every browser once, and export the list again.\fR A copy that never saw
+the new key does not work after \fB\-\-finish\fR; import a new export there.
+.PP
+\fBThis host needs a new key\fR (it may have been read, or
+\fBctrl\-state\-dir\fR was lost). There is no function for it, because the
+service does not know which browsers have which lists:
+.IP 1. 4
+On every server: \fBkarictl remote revoke webadmin\fR (or \fBremove\fR, when
+nobody else can have the key).
+.IP 2. 4
+On this host, with the service stopped: move \fBctrl\-state\-dir\fR away. Start
+the service. The next enrollment makes a new key.
+.IP 3. 4
+In one browser: add every server again, as above. The new entry takes the place
+of the old one. Until then the page says that this host has another key than the
+server knows.
+.IP 4. 4
+Export the list, and import it in the other browsers. Delete the old directory
+and the old exports.
+.SS Good to know
 .IP \(bu 2
 \fBBack up the list by exporting it\fR (\fB*.karidns\-fleet\fR), and keep it
 away from the backup of \fBseal.key\fR: together they are the list in clear. A
 browser that clears its data has lost the list.
 .IP \(bu 2
-\fB"Outcome unknown"\fR after an action means that the server may have done
-it. Look at its state before you run it again; the service does not repeat it.
+\fB"Outcome unknown"\fR after an action means that the server may have done it,
+and could not say so when it was asked again. Look at its state before you run
+it again; the service does not repeat it.
+.IP \(bu 2
+\fBSeveral actions in a row wait for some seconds\fR: a server takes about one
+connection a second from this host.
+.IP \(bu 2
+\fBThe address of a server\fR is in the arguments of \fBkaridns\-ctrl enroll\fR,
+for up to 15 seconds, where other users of this host can see it (\fBps\fR). The
+code never is.
 .IP \(bu 2
 \fBA new sealing key\fR (an operator leaves, \fBseal.key\fR may have been read):
 \fBsu \-m karidns\-webadmin \-c 'karidns\-webadmin \-\-rotate\-seal\-key'\fR,

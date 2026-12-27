@@ -501,12 +501,13 @@ curl -s -b jar "$O/api/v1/webhooks/1/deliveries?limit=5"
 
 With `mode = stateless` (0.8) the service has no database: one page shows the state of up to 100 KariDNS servers, whether their zones agree, and runs `reload`, `reconfig` and `retransfer` on them. It does not edit zones. The host keeps a sealing key and the key pair it asks the servers with; the list of servers is in the browser, sealed. What that protects and what not, every endpoint and every code: [API reference](karidns-api.md), "STATELESS MODE".
 
-A host without the server gets the two programs the package needs from `karidns-tools`:
+A host without the server gets the two programs the package needs from `karidns-tools`, and `karidns-ctrl`, which asks the servers, from the package of that name ([distribution.md](distribution.md) 2.9: on FreeBSD 14 it needs the port `security/openssl`):
 
 ```
 pkg install node24 libidn2 sqlite3 postgresql17-client          # pkg add does not fetch dependencies
 pkg add karidns-tools-0.8.0-FreeBSD-15-amd64.pkg                # or a database package, if the host runs the server too
 pkg add karidns-webadmin-0.8.0-FreeBSD-15-amd64.pkg
+pkg add karidns-ctrl-0.8.0-FreeBSD-15-amd64.pkg
 install -d -m 0700 -o karidns-webadmin -g karidns-webadmin /var/db/karidns-webadmin
 ```
 
@@ -526,10 +527,50 @@ sysrc karidns_webadmin_enable=YES
 service karidns_webadmin start
 ```
 
-Sign in with the operator file, the password and a code; the browser keeps the operator file. Add a server with its address (`192.0.2.1:954` or `[2001:db8::1]:954`, no name) and its whole public key; compare the fingerprint in the list with what the server shows. Asking the servers needs the program `karidns-ctrl` (setting `karidns-ctrl`) with the key pair of this host in `ctrl-state-dir`; without them `configtest` warns, and the page can only keep lists.
+Sign in with the operator file, the password and a code; the browser keeps the operator file.
+
+### Adding a server
+
+The server needs the package `karidns-ctrl` and a `remote-control` block ([karidns-ctrl(8)](karidns-ctrl.md), THE SERVER SIDE). Then "Add a server" in the page:
+
+1. On the server, as root: `karictl remote enroll --name webadmin --allow read,reload,reload-zone,reconfig,retransfer`, with the rights that you want to give and no more. It prints a code. `read` is needed for the state.
+2. In the page: the address with its port (`192.0.2.1:954` or `[2001:db8::1]:954`, no name), an id, a name and the code.
+3. **Wait until the server is in the list of the page.** That takes up to 20 seconds. Then compare the fingerprint of this host in the page with the one at the terminal, and answer `y` there. The state of the server appears within a minute.
+4. **Export the list.** It is the only copy, and a second browser gets it this way: it cannot enroll the same server.
+
+If the server did not get into the list, do not answer `y`; enter the same code once more. If `y` was answered already, or `--expect-fingerprint` was used, the server knows this host and does not answer an enrollment any more: `karictl remote remove webadmin` there, and a new code. The page cannot tell these cases apart, because a server is silent to whoever it does not let in.
+
+"Remove" in the page takes a server out of the list only. Its peer ends with `karictl remote remove webadmin` on the server, or with `revoke` when somebody else may have the key or the list.
+
+### What a thief can do
+
+| Stolen | The thief can | and cannot |
+|---|---|---|
+| the data of the browser, or an exported file | nothing | open it |
+| a browser with an open session | everything the operator can, until the session ends | take a key along: the page never sees one |
+| the files of this host | make an operator file and sign in; act as this host on a server whose list is known, too | know which servers there are |
+| the running service | read every list that is used from then on, and command its servers within the rights they gave this host, until the peer is revoked | get more rights |
+| a DNS server | lie about itself | reach this host, or another server |
+
+What limits the damage is on the servers: `--allow` with few rights, `permissions-ceiling`, `allow-from`, and `karictl remote revoke webadmin`.
+
+### Keys that change
+
+**A server gets a new key** (`karictl remote rotate --server-key` there): the page takes it by itself while it is open. Every browser and every exported file has its own copy of the list, and the server regards the key as confirmed as soon as one of them has it. **So before `--finish`: open the page in every browser once, and export the list again.** A copy that never saw the new key does not work after `--finish`; import a new export there.
+
+**This host needs a new key** (it may have been read, or `ctrl-state-dir` was lost). There is no function for it, because the service does not know which browsers have which lists:
+
+1. On every server: `karictl remote revoke webadmin` (or `remove`, when nobody else can have the key).
+2. On this host, with the service stopped: move `ctrl-state-dir` away. Start the service. The next enrollment makes a new key.
+3. In one browser: add every server again, as above. The new entry takes the place of the old one. Until then the page says that this host has another key than the server knows.
+4. Export the list, and import it in the other browsers. Delete the old directory and the old exports.
+
+### Good to know
 
 - **Back up the list by exporting it** (`*.karidns-fleet`), and keep it away from the backup of `seal.key`: together they are the list in clear. A browser that clears its data has lost the list.
-- **"Outcome unknown"** after an action means that the server may have done it. Look at its state before you run it again; the service does not repeat it.
+- **"Outcome unknown"** after an action means that the server may have done it, and could not say so when it was asked again. Look at its state before you run it again; the service does not repeat it.
+- **Several actions in a row wait for some seconds**: a server takes about one connection a second from this host.
+- **The address of a server** is in the arguments of `karidns-ctrl enroll`, for up to 15 seconds, where other users of this host can see it (`ps`). The code never is.
 - **A new sealing key** (an operator leaves, `seal.key` may have been read): `su -m karidns-webadmin -c 'karidns-webadmin --rotate-seal-key'`, **then restart the service**. Until the restart the old operator files and sessions are still good. Make new operator files, open the page once in every browser (that seals its list again), import each exported file once and export it again, then delete `seal.key.old`. If a browser was forgotten, its page says that the list cannot be opened and offers an import or a new list.
 - The page asks the servers by itself while it is open. That does not keep the session: it ends after `session-idle` without an action of yours.
 
