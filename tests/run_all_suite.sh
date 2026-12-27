@@ -2103,6 +2103,8 @@ fix_tree_owner warn "${ROOT_FILES_LIST}"
 
 END_TIME=$(date +%s 2>/dev/null || perl -e 'print time')
 TOTAL_DURATION=$((END_TIME - START_TIME))
+# (the count at the start is in the line "Kernel (UDP)": packets that the loopback IP queue of the host dropped meanwhile)
+LOOPBACK_DROPS=$(sysctl -n net.inet.ip.intr_queue_drops 2>/dev/null) && echo "Loopback IP queue at the end: intr_queue_drops=${LOOPBACK_DROPS}"
 
 echo ""
 echo "${C_BOLD}======================================================================${C_RESET}"

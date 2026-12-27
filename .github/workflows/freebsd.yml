@@ -283,13 +283,13 @@ jobs:
             touch .unpack_stamp
             echo "::endgroup::"
 
+            sh .github/scripts/ci_loopback_queue.sh
             if [ "${{ matrix.part }}" = unit ]; then
             echo "::group::🧪 [Unit Tests] All C unit tests (incl. RFC published-vector tests), 4 at a time"
             # Same tests as `make unit-tests` (plus test_acl_match and test_listen_on), run by tests/run_all_suite.sh: 4 at a time,
             # tests that share a resource (the PostgreSQL server) one after the other, each test with its own log, which is printed
             # in full when the test fails.  The coverage sweeps are not part of unit-tests (the coverage job runs them).
             # The test binaries were built by the job build (stdin from /dev/null: no test may block reading the VM session's stdin).
-            sh .github/scripts/ci_loopback_queue.sh
             sh tests/run_all_suite.sh -j 4 --test-timeout 1200 --full-log --pg-clusters -c unit -e coverage_sweep < /dev/null
             echo "::endgroup::"
 
