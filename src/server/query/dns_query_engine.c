@@ -1516,6 +1516,7 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
     if (qtypes[k] == 46) rrsig_requested = true;
   bool sign_answers = dnssec_ok && !rrsig_requested;
   bool chain_exhausted = true;
+  bool chain_in_zone = false;   /* additional-from-auth of the zone of the question is not yes: the chain does not leave that zone */
   wc_proofs_t wc_proofs;
   wc_proofs.n = 0;
   wc_proofs.used = 0;
@@ -1560,6 +1561,7 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
     additional_from_auth_t policy = (zcfg && zext(zcfg)->additional_from_auth_specified)
                                         ? zext(zcfg)->additional_from_auth
                                         : (cfg ? cfg->additional_from_auth : ADDITIONAL_AUTH_YES);
+    if (depth == 0) chain_in_zone = policy != ADDITIONAL_AUTH_YES;
     bool is_ds_query = (num_qtypes > 0 && qtypes[0] == 43);
     resolve_checkpoint_t deleg_cp = save_checkpoint(offset, ancount, nscount, arcount);
     if (find_delegation(img, current_qname, db_entry->domain, res,
@@ -1961,6 +1963,18 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
       if (!view && domain_name_is_at_or_below(current_qname, db_entry->domain) &&
           !(qtypes[0] == 43 && domain_names_match_ci(current_qname, db_entry->domain)))
         new_db_entry = db_entry; // ビューの無い呼び出し (応答キャッシュの構築など) はこのゾーンだけで続ける
+      if (chain_in_zone && new_db_entry != db_entry) {
+        /* additional-from-auth no / in-domain: the chain ends where it leaves the zone of the question, as BIND's does with recursion no (lib/ns/query.c, the check of
+         * client->query.authdb), and nothing of the other zone is looked at: not its data, its allow-query nor its expiry (RFC 1034 §4.3.2 step 3a: the resolver goes on itself).
+         * DS at the apex: the zone above, which would be asked first, is another one, so this zone answers (NODATA), again as BIND */
+        if (qtypes[0] != 43 || !domain_names_match_ci(current_qname, db_entry->domain)) {
+          /* (a target inside the zone, in a zone of its own there: rcache_chain_same() would take it for one that this zone answered) */
+          if (domain_name_is_at_or_below(current_qname, db_entry->domain)) t_resolve_crossed_zone = true;
+          WC_PROOFS_AT_STOP();
+          return;
+        }
+        new_db_entry = db_entry;
+      }
       if (!new_db_entry && zref_present(&new_pel)) {
         /* the zone the chain leads into is in the directory and not in memory (D1a): the chain stops here, the answer is not stored (the zone may be
          * resident the next time), and the zone is asked for in the background */
@@ -3689,10 +3703,18 @@ static bool zone_do_matters(const zone_image_t *img) {
   return false;
 }
 
+/* additional-from-auth of the zone is no or in-domain: a CNAME / DNAME chain that starts in it does not leave it (resolve_name_answer()) */
+static bool chain_stays_in_zone(server_config_t *cfg, const zone_db_entry_t *entry) {
+  const zone_config_t *zcfg = cfg ? zone_entry_config(cfg, entry) : NULL;
+  if (zcfg && zext(zcfg)->additional_from_auth_specified) return zext(zcfg)->additional_from_auth != ADDITIONAL_AUTH_YES;
+  return cfg && cfg->additional_from_auth != ADDITIONAL_AUTH_YES;
+}
+
 /* A cached answer that followed a CNAME / DNAME (res[body .. end), `an` answer RRs, for a name of `entry`): would the chain take the same way now, in this client's view?  The answers
  * that are stored never left their zone, so every target inside the zone was answered by the zone itself and any other one ended the chain: it had no zone here, or one without data
- * of its own (forward, program).  Only such answers pay for the lookups. */
-static bool rcache_chain_same(view_snapshot_t *view, const zone_db_entry_t *entry, uint16_t qtype, const uint8_t *res, size_t body, size_t end, uint16_t an) {
+ * of its own (forward, program).  With additional-from-auth no / in-domain a target outside the zone always ends the chain, whoever has it, and the apex is the zone's own also for DS.
+ * Only such answers pay for the lookups. */
+static bool rcache_chain_same(server_config_t *cfg, view_snapshot_t *view, const zone_db_entry_t *entry, uint16_t qtype, const uint8_t *res, size_t body, size_t end, uint16_t an) {
   if (!view || !entry) return true;   /* (no view: the zone answers alone, resolve_name_answer()) */
   size_t p = body;
   for (uint16_t i = 0; i < an; i++) {
@@ -3708,8 +3730,9 @@ static bool rcache_chain_same(view_snapshot_t *view, const zone_db_entry_t *entr
       zref_t pel;
       zref_clear(&pel);
       const zone_db_entry_t *e = find_zone_for_query_zref(view, target, qtype, &pel);
-      if (domain_name_is_at_or_below(target, entry->domain) ? e != entry
-                                                            : e ? e->kind != ZONE_KIND_FORWARD && e->kind != ZONE_KIND_PROGRAM : zref_present(&pel))
+      const bool inside = domain_name_is_at_or_below(target, entry->domain);
+      if ((inside ? e != entry : e ? e->kind != ZONE_KIND_FORWARD && e->kind != ZONE_KIND_PROGRAM : zref_present(&pel)) &&
+          !((!inside || domain_names_match_ci(target, entry->domain)) && chain_stays_in_zone(cfg, entry)))
         return false;
     }
     p += rdlen;
@@ -5493,7 +5516,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     uint16_t c_an, c_ns, c_ar;
     unsigned c_marks;
     int blen = rcache_lookup(rc_tag, rc_do, qtype, res + q_offset, body_max_len - q_offset, &c_an, &c_ns, &c_ar, &c_marks);
-    if (blen > 0 && (__builtin_expect(!(c_marks & RCACHE_M_CHAIN), 1) || rcache_chain_same(view, db_entry, qtype, res, q_offset, q_offset + (size_t)blen, c_an))) {
+    if (blen > 0 && (__builtin_expect(!(c_marks & RCACHE_M_CHAIN), 1) || rcache_chain_same(cfg, view, db_entry, qtype, res, q_offset, q_offset + (size_t)blen, c_an))) {
       /* review query_engine [5]: an answer from a wildcard is counted by RRL under "*.<zone>" (D-05), also from the cache */
       t_query_rrl_info.wildcard = (c_marks & RCACHE_M_WILDCARD) != 0;
       uint16_t body_offset = (uint16_t)(q_offset + blen);

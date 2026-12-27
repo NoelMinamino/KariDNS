@@ -71,6 +71,7 @@ test_zone_krs	2
 test_zone_import	42
 test_zone_parser_paths	0
 test_zone_text	1
+tests/run_additional_auth_chain_test.sh	12
 tests/run_alias_cookie_refresh_test.sh	44
 tests/run_also_notify_test.sh	12
 tests/run_any_rrsig_query_test.sh	1
