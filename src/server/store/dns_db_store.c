@@ -5367,7 +5367,7 @@ bool db_store_unserved(const char *view, uint32_t *pos, unsigned budget, db_unse
     (*n)++;
   }
   store_read_unlock();
-  if (vid < 0) *pos = UN_ZID_BASE;
+  if (vid < 0) return true;                                 /* (the first pass of the view makes it: before that nothing is known of its zones; the same place again) */
   if (*pos >= UN_ZID_BASE && *n < max) {
     more = false;
     rc_lock();
