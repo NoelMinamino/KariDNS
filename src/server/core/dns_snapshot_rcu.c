@@ -8445,8 +8445,9 @@ int snapshot_apply_db_delta(void) {
 
 /* ---- 0.8 B3: the zones of the feeds of other servers ---- */
 
-/* does the version that the entry serves have an answer to give? */
+/* does the version that the entry serves have an answer to give?  (Or its stored copy: the restore looks at it in a moment) */
 static bool replica_answers(const zone_db_entry_t *e) {
+    if (atomic_load_explicit(&e->restore_pending, memory_order_acquire)) return true;
     rcu_aux_read_lock();
     const zone_version_t *const v = atomic_load_explicit(&e->rcu.active, memory_order_acquire);
     const bool data = v && v->image && v->image->n_rrs > 0;
@@ -8458,18 +8459,21 @@ static bool replica_answers(const zone_db_entry_t *e) {
 zone_db_entry_t *replica_entry_new(const server_config_t *cfg, const char *view, const char *name, const char *feed) {
     zone_db_entry_t *const e = create_new_zone_entry(name, view);
     if (!e) return NULL;
-    const replicate_t *const r = cfg_find_replicate(cfg, view, feed);
+    const replicate_t *const r = feed ? cfg_find_replicate(cfg, view, feed) : NULL;
     e->source = ZONE_SRC_REPLICA;
     e->kind = ZONE_KIND_SECONDARY;
     e->is_secondary = true;
     ixfr_history_set_depth(e, ixfr_history_effective(cfg, r ? r->zone : NULL));
-    replica_entry_feed(e, feed);
+    zone_x_t *const x = zone_x(e);           /* (never NULL: it is made with the entry) */
+    if (feed) atomic_store_explicit(&x->replica_feed, zone_view_name(feed), memory_order_release);
+    if (!r) replica_entry_feed(e, NULL);
     return e;
 }
 
 void replica_entry_feed(zone_db_entry_t *e, const char *feed) {
-    zone_x_t *const x = zone_x(e);           /* (never NULL: it is made with the entry) */
-    if (x) atomic_store_explicit(&x->replica_feed, zone_view_name(feed), memory_order_release);
+    zone_x_t *const x = zone_x(e);
+    if (feed) atomic_store_explicit(&x->replica_feed, zone_view_name(feed), memory_order_release);
+    atomic_store_explicit(&x->replica_held, feed ? 0 : (int64_t)time(NULL), memory_order_release);
 }
 
 /* Who has the name; the lock is held, and the snapshot is that of the configuration in force.  e: the replica that has it, or NULL.  A zone of the database that cannot answer yet leaves a replica
@@ -8518,6 +8522,26 @@ const zone_db_entry_t *replica_of_name(const char *view, const char *name, bool 
     return e;
 }
 
+bool replica_copy_goes(const char *view, const char *name, bool (*goes)(void *ud, const char *name, bool local), void *ud) {
+    pthread_mutex_lock(&g_zone_db_rebuild_lock);
+    const zone_db_entry_t *const e = replica_of_name(view, name, true);
+    zone_db_snapshot_t *const snap = replica_snap_locked();
+    const view_snapshot_t *const vs = snap ? snapshot_find_view(snap, view) : NULL;
+    const replica_holder_t h = vs ? replica_holder_locked(vs, name, e) : REPLICA_NAME_FREE;
+    const bool local = h == REPLICA_NAME_CONFIG || h == REPLICA_NAME_DB;
+    bool go = goes ? !e || goes(ud, name, local) : !e && local;
+    if (!go && !goes && !e) {
+        rcu_aux_read_lock();
+        const server_config_t *const cfg = acquire_config_snapshot();
+        const view_config_t *v = cfg ? cfg->views : NULL;
+        while (v && !(v->name && strcasecmp(v->name, view) == 0)) v = v->next;
+        go = cfg && !(v && v->replicates);
+        rcu_aux_read_unlock();
+    }
+    pthread_mutex_unlock(&g_zone_db_rebuild_lock);
+    return go;
+}
+
 /* The zone of the database that comes into its place, when there is one: into the index, or back into the table of the attached zones for one of the store (as dplan_drop_members() does; what of the
  * store is not in memory a query finds there).  Also one that is not marked: a rebuild that found no memory has taken the marks away.  false: no memory */
 static bool replica_gives_way(dplan_t *p, const char *name) {
@@ -8561,7 +8585,7 @@ int snapshot_apply_replicas(const replica_change_t *c) {
     const size_t ndb = p.nadd;                       /* (the first ones are zones of the database) */
     for (size_t i = 0; rc == 0 && i < c->nadd; i++) {
         burst_yield(&by);
-        c->held[i] = (uint8_t)replica_holder_locked(vs, c->add[i]->domain, NULL);
+        c->held[i] = (uint8_t)replica_holder_locked(vs, c->add[i]->domain, c->add[i]);
         if (c->held[i] == REPLICA_NAME_DB || c->held[i] == REPLICA_NAME_MEMBER) atomic_store(&g_replica_refused, true);
         if (c->held[i] != REPLICA_NAME_FREE) continue;
         zdir_elem_t *const el = zdir_elem_new_owned(c->add[i], ZDIR_K_BORROWED, (int64_t)atomic_load_explicit(&p.dir->live, memory_order_relaxed) + (int64_t)p.nadd);
@@ -9081,7 +9105,11 @@ static void rx_merge_locked(zone_db_entry_t *entry, server_config_t *cfg) {
     zone_x_t *x = zone_x_need(entry);
     if (!x) return;
     const zone_config_t *base = rx_base_of(entry, cfg);
-    if (entry->source == ZONE_SRC_REPLICA && !base) return;      /* (its `replicate` is gone, and this zone goes: until then it has the settings that it had) */
+    if (entry->source == ZONE_SRC_REPLICA && !base && atomic_load_explicit(&x->rxcfg, memory_order_relaxed)) {      /* (its `replicate` is gone: it has the settings that it had.  From a stored copy: what came with the zone) */
+        x->rx_base = NULL;
+        x->rx_gen = cfg->generation;
+        return;
+    }
     zone_config_t *nc = NULL;
     char note[160];                  /* (0.7 B2: the note is kept in a block of its own, and only when there is one) */
     note[0] = '\0';
@@ -9557,9 +9585,15 @@ static zone_db_entry_t *static_entry_to_keep(const zone_config_t *z, zdir_elem_t
     return old->kind == zone_kind_from_type(z->type) && !old->is_catalog_member && old->source != ZONE_SRC_DB && old->source != ZONE_SRC_REPLICA ? old : NULL;
 }
 
+/* The settings of a replica can be those of a zone { } that is gone.  Its allow-query holds in a configuration that has no such statement too, so the query path has to look at them: said before the snapshot is published */
+static void replica_acl_note(server_config_t *cfg, const zone_db_entry_t *e) {
+    const zone_ext_t *const x = zext(atomic_load_explicit(&zone_xr(e)->rxcfg, memory_order_acquire));
+    if (x->acl.query || x->acl.query_on) atomic_store_explicit(&cfg->acl_query_active, true, memory_order_relaxed);
+}
+
 /* 0.8 B3: the replicas of the old view go into the new directory (a rebuild), in which the zones of the configuration and the members of catalogs are already: they stay, except those whose name the
  * configuration or the database has now, and those of a view that takes no feed any more.  false: no memory; nothing is left out for that */
-static bool replicas_carry(view_snapshot_t *vs, view_snapshot_t *old_view, const view_config_t *v, const server_config_t *cfg, int64_t *order) {
+static bool replicas_carry(view_snapshot_t *vs, view_snapshot_t *old_view, const view_config_t *v, server_config_t *cfg, int64_t *order) {
     if (!old_view || !old_view->dir || !old_view->dir->replicas) return true;
     if (atomic_load(&g_catalog_skipped) != 0) atomic_store_explicit(&g_catalog_recheck, true, memory_order_release);      /* (a catalog may list the name of one that goes) */
     if (!v->replicates) return true;
@@ -9579,6 +9613,109 @@ static bool replicas_carry(view_snapshot_t *vs, view_snapshot_t *old_view, const
             return false;
         }
         ixfr_history_set_depth(e, ixfr_history_effective(cfg, r ? r->zone : NULL));
+        replica_acl_note(cfg, e);
+        (void)zdir_insert(vs->dir, el);
+        vs->dir->replicas = true;
+    }
+    return true;
+}
+
+/* ---- 0.8 B3: zones { } that go, in a view that takes feeds: they are held over until the feeds have said whether they have them ---- */
+
+/* what a version of such a zone borrows: the image is that of the entry before */
+typedef struct {
+    zone_db_entry_t *entry;                          /* a reference: free_zone_db_entry() frees the version that is served without a look at its xfr_refs */
+    zone_version_t *ver;                             /* one of its xfr_refs: a transfer that ends now can still replace it in the old entry */
+} borrowed_t;
+static void borrowed_free(void *ref) {
+    borrowed_t *const b = ref;
+    atomic_fetch_sub_explicit(&b->ver->xfr_refs, 1, memory_order_acq_rel);
+    zone_entry_unref(b->entry);
+    free(b);
+}
+
+/* The settings that the zone had, as a copy, for as long as no version of a feed has come: who may ask for it and transfer it stays as it was.  It is a secondary now, whatever it was */
+static zone_config_t *held_over_config(const zone_db_entry_t *old, server_config_t *old_cfg, const server_config_t *cfg) {
+    zone_config_t *const c = zone_config_with_received_in_view(old->domain, zone_vname(old), zone_entry_config(old_cfg, old), NULL, cfg, NULL, 0);
+    char *const type = c ? strdup("slave") : NULL;
+    if (!type) {
+        free_zone_config(c);
+        return NULL;
+    }
+    free(c->type);
+    free(c->file);
+    c->type = type;
+    c->file = NULL;
+    c->is_catalog = false;
+    return c;
+}
+
+/* 1: *out is the new entry; 0: the zone has no data; -1: no memory */
+static int held_over_new(const server_config_t *cfg, server_config_t *old_cfg, zone_db_entry_t *old, zone_db_entry_t **out) {
+    borrowed_t *const b = calloc(1, sizeof(*b));
+    zone_image_soa_t n;
+    xfr_eff_t eff;
+    rcu_aux_read_lock();
+    zone_version_t *const v = atomic_load_explicit(&old->rcu.active, memory_order_acquire);
+    const uint32_t soa = v && v->image && v->image->n_rrs > 0 ? zone_image_apex_soa(v->image) : ZONE_IMAGE_NONE;
+    const bool data = soa != ZONE_IMAGE_NONE && zone_image_soa(v->image, soa, NULL, 0, NULL, 0, &n) == 0;
+    if (data && b) atomic_fetch_add_explicit(&v->xfr_refs, 1, memory_order_acq_rel);
+    zone_config_t *const own = data && b ? held_over_config(old, old_cfg, cfg) : NULL;
+    rcu_aux_read_unlock();
+    if (!data || !b) {
+        free(b);
+        return data ? -1 : 0;
+    }
+    atomic_fetch_add_explicit(&old->snapshot_refs, 1, memory_order_relaxed);
+    *b = (borrowed_t){ old, v };
+    zone_db_entry_t *const e = own ? replica_entry_new(cfg, zone_vname(old), old->domain, NULL) : NULL;
+    zone_version_t *const ver = e ? zone_version_new_ext(v->image, 0, borrowed_free, b) : NULL;      /* (the octets are counted at the old entry) */
+    if (!ver) {
+        free_zone_db_entry(e);
+        free_zone_config(own);
+        borrowed_free(b);
+        return -1;
+    }
+    uint32_t refresh, retry, expire;
+    xfr_opts_effective(cfg, NULL, zone_vname(old), &eff);
+    xfr_clamp_timers(&eff, n.refresh, n.retry, n.expire, &refresh, &retry, &expire);
+    atomic_store_explicit(&zone_x(e)->rxcfg, own, memory_order_release);
+    atomic_store_explicit(&e->rx_present, true, memory_order_release);
+    atomic_store_explicit(&e->serial, n.serial, memory_order_relaxed);
+    atomic_store_explicit(&e->refresh, refresh, memory_order_relaxed);
+    atomic_store_explicit(&e->retry, retry, memory_order_relaxed);
+    atomic_store_explicit(&e->expire, expire, memory_order_relaxed);
+    atomic_store_explicit(&e->last_successful_transfer, old->is_secondary ? atomic_load_explicit(&old->last_successful_transfer, memory_order_relaxed) : time(NULL), memory_order_release);
+    atomic_store_explicit(&e->expire_at, old->is_secondary ? atomic_load_explicit(&old->expire_at, memory_order_relaxed) : 0, memory_order_release);
+    e->xfr_origin = XFR_ORIGIN_XFR;
+    pthread_mutex_lock(&e->writer_lock);
+    zone_install_version(e, ver, NULL, false);
+    pthread_mutex_unlock(&e->writer_lock);
+    *out = e;
+    return 1;
+}
+
+/* The zones { } of the old view that the new configuration does not have any more, and that nothing else has.  false: no memory */
+static bool zones_hold_over(view_snapshot_t *vs, zone_db_snapshot_t *old_snap, view_snapshot_t *old_view, const view_config_t *v, server_config_t *cfg, int64_t *order) {
+    if (!v->replicates || !old_view) return true;
+    server_config_t *const old_cfg = (server_config_t *)(uintptr_t)old_snap->built_cfg;      /* (it is there: a configuration is not written over before the one after the next.  Not after a rebuild that failed: then its settings are gone, and
+                                                                * a zone without them would be open to more than before) */
+    if (!old_cfg || old_cfg == cfg || old_cfg->generation != old_snap->built_gen) return true;
+    zdir_iter_t it;
+    zdir_iter_init(&it, old_view);
+    for (zdir_elem_t *oel; (oel = zdir_iter_next(&it));) {
+        zone_db_entry_t *const old = zdir_entry(oel);
+        zone_db_entry_t *e = NULL;
+        if (!(oel->kind & ZDIR_K_STATIC) || !old || !view_owns_elem(oel) || view_cfg_has(v, old->domain) || zdir_lookup(vs->dir, old->domain) ||
+            dbreg_own_zone(vs->name, old->domain, true) == DBREG_OWN_READY) continue;
+        const int r = held_over_new(cfg, old_cfg, old, &e);
+        if (r == 0) continue;
+        zdir_elem_t *const el = r > 0 && zdir_reserve(vs->dir, 1) ? zdir_elem_new_owned(e, 0, (*order)++) : NULL;
+        if (!el) {
+            free_zone_db_entry(e);
+            return false;
+        }
+        replica_acl_note(cfg, e);
         (void)zdir_insert(vs->dir, el);
         vs->dir->replicas = true;
     }
@@ -9916,6 +10053,13 @@ static zone_db_snapshot_t *rebuild_snapshot(server_config_t *active_config, cons
                     if (entry) zone_entry_unref(entry);       /* (the directory's reference of a reused entry, or a new entry's only one) */
                     syslog(LOG_ERR, "[Core] Failed to allocate memory for zone '%s' in view '%s', skipping this zone this reload cycle",
                            z->domain ? z->domain : "unknown", v->name ? v->name : "unknown");
+                    if (v->replicates) {                      /* (0.8 B3: a feed could take the name that is missing) */
+                        free(db_list);
+                        free(member_els);
+                        { free(valid_members); free(vm_ht); free(vm_chain); }
+                        abort_rebuild_snapshot(new_snap, "a zone of a view that takes feeds");
+                        return NULL;
+                    }
                     continue;
                 }
                 zdir_elem_t *dup = zdir_insert(vs->dir, el);
@@ -9931,13 +10075,20 @@ static zone_db_snapshot_t *rebuild_snapshot(server_config_t *active_config, cons
                 if (!el) {
                     syslog(LOG_ERR, "[Catalog] Failed to allocate memory for member '%s', dropping it this reload cycle", entry->domain);
                     zone_entry_unref(entry);
+                    if (v->replicates) {                      /* (as above) */
+                        free(db_list);
+                        free(member_els);
+                        { free(valid_members); free(vm_ht); free(vm_chain); }
+                        abort_rebuild_snapshot(new_snap, "a member of a view that takes feeds");
+                        return NULL;
+                    }
                     continue;
                 }
                 zdir_elem_t *dup = zdir_insert(vs->dir, el);
                 if (dup && (dup->kind & ZDIR_K_OWNED)) zdir_elem_release(dup);
             }
             free(member_els);
-            if (!replicas_carry(vs, old_view, v, active_config, &order)) {
+            if (!replicas_carry(vs, old_view, v, active_config, &order) || !zones_hold_over(vs, old_snap, old_view, v, active_config, &order)) {
                 free(db_list);
                 { free(valid_members); free(vm_ht); free(vm_chain); }
                 abort_rebuild_snapshot(new_snap, "the zones of the feeds of other servers");

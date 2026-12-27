@@ -86,11 +86,14 @@ static void test_state(void) {
   CHECK_EQ(xfr_state_decode(g, sizeof(g), &d), -1);
   memcpy(g, b, sizeof(g)); g[1] = 0;
   CHECK_EQ(xfr_state_decode(g, sizeof(g), &d), -1);
-  memcpy(g, b, sizeof(g)); g[1] = 6;
+  memcpy(g, b, sizeof(g)); g[1] = 8;
   CHECK_EQ(xfr_state_decode(g, sizeof(g), &d), -1);
   CHECK_EQ(b[2], 0x1F);                                                   /* (round 3 P1-B: XFR_SF_ANY_SERIAL is a flag of the state) */
-  memcpy(g, b, sizeof(g)); g[2] = 0x20;
+  memcpy(g, b, sizeof(g)); g[2] = 0x40;
   CHECK_EQ(xfr_state_decode(g, sizeof(g), &d), -1);
+  s = (xfr_state_t){ .kind = XFR_K_REPLICA, .flags = XFR_SF_STILL, .last_ok = 1 };      /* (0.8 B3) */
+  xfr_state_encode(&s, g);
+  CHECK(xfr_state_decode(g, sizeof(g), &d) == 0 && d.kind == XFR_K_REPLICA && d.flags == XFR_SF_STILL);
   memcpy(g, b, sizeof(g)); g[3] = 1;
   CHECK_EQ(xfr_state_decode(g, sizeof(g), &d), -1);
   memcpy(g, b, sizeof(g)); memset(g + 16, 0, 4);                         /* no successful refresh */
@@ -170,6 +173,17 @@ static void test_key(void) {
   CHECK_EQ(xfr_key_parse("01234567c-a", 11, &tag, &kc, z, sizeof(z)), -1);
   CHECK_EQ(xfr_key_parse("01234567c.", 10, &tag, &kc, z, sizeof(z)), -1);
   CHECK_EQ(xfr_key_parse("01234567c.abc", 13, &tag, &kc, z, 3), -1);
+  /* 0.8 B3: the keys of a zone of another server's feed, and of the feed, whose name can end with a dot of its own.  Neither parser takes the keys of the other */
+  n = xfr_key_make("v", XFR_K_REPLICA, "Z.test.", k, sizeof(k));
+  CHECK(n > 0 && strcmp(k + 8, "r.z.test") == 0 && xfr_key_parse(k, (size_t)n, &tag, &kc, z, sizeof(z)) == -1);
+  CHECK(xfr_repl_key_parse(k, (size_t)n, &tag, &kc, z, sizeof(z)) == 0 && kc == 'r' && tag == xfr_view_tag("v") && strcmp(z, "z.test.") == 0);
+  n = xfr_key_make("v", XFR_K_REPL_SUB, "One.", k, sizeof(k));
+  CHECK(n > 0 && strcmp(k + 8, "s.one.") == 0 && xfr_key_parse(k, (size_t)n, &tag, &kc, z, sizeof(z)) == -1);
+  CHECK(xfr_repl_key_parse(k, (size_t)n, &tag, &kc, z, sizeof(z)) == 0 && kc == 's' && strcmp(z, "one..") == 0);
+  n = xfr_key_make("v", XFR_K_CONFIG, "z.test.", k, sizeof(k));
+  CHECK(xfr_repl_key_parse(k, (size_t)n, &tag, &kc, z, sizeof(z)) == -1);
+  CHECK(xfr_identity(XFR_K_REPLICA, "z.test.", "v", "One", 0) == xfr_identity(XFR_K_REPLICA, "Z.TEST.", "V", "oNE", 0) &&
+        xfr_identity(XFR_K_REPLICA, "z.test.", "v", "one", 0) != xfr_identity(XFR_K_REPLICA, "z.test.", "v", "two", 0));
   /* a forced tag collision: two view names of one CRC-32C give one key and two identities */
   char va[32], vb[32];
   if (find_collision(va, vb, sizeof(va))) {

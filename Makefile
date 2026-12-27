@@ -524,7 +524,8 @@ TEST_SNAPREBUILD_SRCS = tests/test_snapshot_rebuild.c $(ENGINE_SANDBOX_SRCS) $(T
 # the thread of the feeds (publish-feed): the test includes dns_repl_pub.c
 TEST_REPL_PUB_SRCS = tests/test_repl_pub.c $(ENGINE_SANDBOX_SRCS) $(KRS_SRCS) src/zone/dns_zone_canon.c src/ctl/ctl_kcr.c src/ctl/ctl_wire.c $(TEST_SYSLOG_QUIET)
 # ... and the one that takes those of other servers (replicate): the test includes dns_repl_sub.c
-TEST_REPL_SUB_SRCS = tests/test_repl_sub.c $(ENGINE_SANDBOX_SRCS) $(REPL_SUB_DEP_SRCS) $(KRS_SRCS) src/zone/dns_zone_canon.c src/ctl/ctl_wire.c $(TEST_SYSLOG_QUIET)
+# (the whole server, with the zone store: the test has dns_repl_sub.c in itself)
+TEST_REPL_SUB_SRCS = $(SERVER_STATE_SRCS:src/server/xfr/dns_repl_sub.c=tests/test_repl_sub.c) src/server/core/dns_server_core.c $(ENGINE_SNAPSHOT_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_HASH_SRCS = tests/test_hash_table.c $(ENGINE_SNAPSHOT_SRCS) $(TEST_SYSLOG_QUIET)
 TEST_EPOCH_RCU_SRCS = tests/test_epoch_rcu.c src/server/core/dns_epoch_rcu.c $(TEST_SYSLOG_QUIET)
 TEST_DNSTAP_SRCS = tests/test_dnstap_engine.c src/server/core/dns_dnstap.c $(WIRE_SRCS) src/lib/dns_utils.c src/lib/dns_log_front.c src/config/dns_config_parser.c src/lib/dns_diag.c src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c $(TEST_SYSLOG_QUIET)
@@ -1563,6 +1564,7 @@ check-layers: check-lists
 	perl tests/check_siblings.pl --check-paths
 	perl tests/check_ctl_crypto_lint.pl
 	perl tests/check_backend_io.pl
+	perl tests/check_replica_delete.pl
 	perl tests/check_tls_layout.pl
 
 # 0.8: the hand-written lists of this file agree (a unit test is in every list it belongs to, no name twice, no missing source)

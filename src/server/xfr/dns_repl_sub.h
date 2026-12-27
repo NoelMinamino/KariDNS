@@ -13,12 +13,16 @@
  */
 
 #include <stdbool.h>
+#include <stddef.h>
+
+struct zone_db_entry_s;
 
 #ifndef REPL_SUB_TICK_MS                   /* (a unit test has shorter ones) */
 #define REPL_SUB_TICK_MS 1000              /* a manifest of a feed comes into force this often at most, and what waits for a time is looked at this often */
 #define REPL_SUB_AGAIN_MS 1000             /* what could not be had is asked for again after this time, then after twice as long each time ... */
 #define REPL_SUB_AGAIN_MAX_MS 60000        /* ... and this at most */
 #define REPL_SUB_SAY_MS 60000              /* a line of the log of one kind is written this often at most */
+#define REPL_SUB_PASS_MS 60000             /* the stored copies are looked at this often */
 #endif
 #define REPL_SUB_ZONES_MAX 1000000         /* of the server */
 
@@ -32,5 +36,8 @@ void repl_sub_reload(bool on);
  * Without a thread, because there is no `replicate` or because it could not be started, they stay open and nothing is said on them: karidns-ctrl waits for the HELLO, which a reload can still
  * bring.  An end before the HELLO would tell it that this server never takes zones from others */
 void repl_sub_feed(int in, int out);
+
+/* The line of `karictl zonestatus` about the feed that a zone comes from, with its upstream; the octets written, without the end.  The control thread */
+size_t repl_sub_zonestatus(const struct zone_db_entry_s *e, char *out, size_t cap);
 
 #endif /* DNS_REPL_SUB_H */

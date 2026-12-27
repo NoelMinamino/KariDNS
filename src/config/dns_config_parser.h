@@ -1070,7 +1070,7 @@ typedef struct server_config_s {
   server_stmt_t *servers;       /* top-level server statements, most specific prefix first (a view's own list replaces it) */
   acl_def_t *acls;
   acl_set_t acl;                /* options { allow-query ... }: the default of every view and zone */
-  bool acl_query_active;        /* set when the parse ends: allow-query or allow-query-on is written somewhere (options, a view or a zone); false = the query path does not look at ACLs */
+  _Atomic bool acl_query_active;        /* set when the parse ends: allow-query or allow-query-on is written somewhere (options, a view or a zone); false = the query path does not look at ACLs */
   remote_list_t *remote_lists;  /* top-level remote-servers / primaries / masters lists (also-notify names are expanded after the parse; the lists are kept until the configuration is freed) */
   notify_target_t *also_notify; /* options { also-notify { } }: the default of every zone, view and catalog member */
   int also_notify_count;
@@ -1367,6 +1367,9 @@ zone_config_t *view_find_zone_config(const view_config_t *v, const char *domain)
 /* The zone { in-view } stub of that name in the view (NULL = none; the stubs are not found by view_find_zone_config()) */
 zone_config_t *view_find_in_view(const view_config_t *v, const char *domain);
 const replicate_t *cfg_find_replicate(const server_config_t *cfg, const char *view, const char *feed);      /* NULL: this view has none for the feed */
+bool cfg_has_replicate(const server_config_t *cfg);
+/* (atomic: a zone that is held over brings its allow-query along into a configuration that has none, dns_snapshot_rcu.c) */
+static inline bool cfg_acl_query_active(const server_config_t *cfg) { return atomic_load_explicit(&cfg->acl_query_active, memory_order_relaxed); }
 /* in-view-settings in force for a stub of the view refv: the stub's, else the view's, else options', else IVS_OWNER */
 uint8_t config_in_view_mode(const server_config_t *cfg, const view_config_t *refv, const zone_inview_t *iv);
 /* minimal-responses for the clients of a view: the view's statement, else options' (v may be NULL) */

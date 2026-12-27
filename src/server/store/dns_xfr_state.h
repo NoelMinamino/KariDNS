@@ -35,14 +35,15 @@
 #define XFR_KEY_MAX       255
 #define XFR_CLOCK_SLACK   300      /* a persisted time this far in the future (seconds) is taken as now at a restore (in memory only) */
 
-enum { XFR_K_CONFIG = 1, XFR_K_CATALOG = 2, XFR_K_MEMBER = 3, XFR_K_DB_SLAVE = 4, XFR_K_DB_CONSUMER = 5 };
+enum { XFR_K_CONFIG = 1, XFR_K_CATALOG = 2, XFR_K_MEMBER = 3, XFR_K_DB_SLAVE = 4, XFR_K_DB_CONSUMER = 5, XFR_K_REPLICA = 6, XFR_K_REPL_SUB = 7 };
 #define XFR_SF_FAILED     0x01u    /* the last attempt failed */
 #define XFR_SF_EXPIRE_OPT 0x02u    /* the deadline came from an EXPIRE option (RFC 7314) */
 #define XFR_SF_FROM_FILE  0x04u    /* the image came from `file` (stored on an up-to-date refresh, never transferred) */
 #define XFR_SF_RX_LOST    0x08u    /* settings were received (Extended AXFR v3) but not persisted (R2): the first refresh after a restore asks for the whole zone */
 #define XFR_SF_ANY_SERIAL 0x10u    /* (0.7 round 3, P1-B) the copy is the data of a database primary that became a secondary, not a transfer: the first refresh asks for the whole zone
                                     * and takes it whatever its serial (the masters' serials are another lineage); a restore sets xfr_take_any_serial and xfr_axfr_once */
-#define XFR_SF_ALL        0x1Fu
+#define XFR_SF_STILL      0x20u    /* (0.8 B3, XFR_K_REPLICA) the time of the copy stands still: its own last_ok is the time.  Without it, the later one of its own and that of the record of its feed */
+#define XFR_SF_ALL        0x3Fu
 
 typedef struct {
   uint8_t kind, flags;
@@ -64,6 +65,10 @@ uint32_t xfr_view_tag(const char *view);
 int  xfr_key_make(const char *view, int kind, const char *zone, char *out, size_t cap);
 /* the parts of a key: 0, or -1 (not a key).  zone gets the zone with its trailing dot ("." for the root) */
 int  xfr_key_parse(const char *key, size_t len, uint32_t *tag, char *kc, char *zone, size_t cap);
+/* 0.8 B3, the zones of the feeds of other servers.  XFR_K_REPLICA: the copy of one, k 'r'; its identity has the name of the feed in lower case in place of the unique-id.  XFR_K_REPL_SUB: a record
+ * without an image, k 's', with the name of a feed in place of the zone; its last_ok is the last time that the upstream called the manifest in force the present one.  xfr_key_parse() refuses both keys, so the GC
+ * of the secondaries leaves them alone, and so does an older version of the server.  This one takes them and no others; a feed comes with a dot behind it, as a zone */
+int  xfr_repl_key_parse(const char *key, size_t len, uint32_t *tag, char *kc, char *zone, size_t cap);
 /* the identity (see the top) */
 uint64_t xfr_identity(int kind, const char *zone, const char *view, const char *unique_id, int64_t domain_id);
 /* one element of the primaries digest; crc starts at 0 */

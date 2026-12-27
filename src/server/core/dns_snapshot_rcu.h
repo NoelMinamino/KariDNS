@@ -81,7 +81,7 @@ void free_zone_db_snapshot(zone_db_snapshot_t *snap);
 /* ---- 0.8 B3: the zones of the feeds of other servers (ZONE_SRC_REPLICA; dns_repl_sub.c, the only caller) ---- */
 /* The entry of such a zone, without data and in no snapshot yet; free_zone_db_entry() as long as that is so.  NULL: no memory */
 zone_db_entry_t *replica_entry_new(const server_config_t *cfg, const char *view, const char *name, const char *feed);
-/* Another feed has the zone from now on */
+/* Another feed has the zone from now on.  NULL: none has it, and it is held over */
 void replica_entry_feed(zone_db_entry_t *e, const char *feed);
 /* Who has a name in a view, when it is not free */
 typedef enum { REPLICA_NAME_FREE = 0, REPLICA_NAME_CONFIG, REPLICA_NAME_DB, REPLICA_NAME_MEMBER, REPLICA_NAME_REPLICA } replica_holder_t;
@@ -100,6 +100,9 @@ typedef struct {
 int snapshot_apply_replicas(const replica_change_t *c);
 /* Has the configuration the name of this replica, or the database, so that the replica has to go (`local` of goes())? */
 bool replica_is_local(const char *view, const char *name);
+/* Can the stored copy of this replica go?  A replica of this name that is served: when goes() says so (as above).  None: yes for the caller that had it (goes is there), and for the sweep of the start
+ * (NULL) when the view takes no feed or the name is local */
+bool replica_copy_goes(const char *view, const char *name, bool (*goes)(void *ud, const char *name, bool local), void *ud);
 /* Set when something else than a manifest or a reload can have changed who has a name: a zone of the database came over a replica, or what had a name that a feed lists is gone.  The caller looks at all of
  * its zones then, and takes it back */
 extern _Atomic bool g_replica_recheck;

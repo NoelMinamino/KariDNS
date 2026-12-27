@@ -660,6 +660,11 @@ zone_config_t *view_find_in_view(const view_config_t *v, const char *domain) {
   return NULL;
 }
 
+bool cfg_has_replicate(const server_config_t *cfg) {
+  for (const view_config_t *v = cfg ? cfg->views : NULL; v; v = v->next) if (v->replicates) return true;
+  return false;
+}
+
 const replicate_t *cfg_find_replicate(const server_config_t *cfg, const char *view, const char *feed) {
   const view_config_t *v = cfg ? cfg->views : NULL;
   while (v && strcasecmp(v->name, view) != 0) v = v->next;
@@ -7042,6 +7047,7 @@ const char *db_store_dir_of(const database_config_t *db, bool *is_default) {
 
 /* 0.7 (secondary store D1): does the configuration have a secondary (a zone { type slave; }, a catalog zone that is one)?  Its copies want a store without a database block. */
 static bool cfg_has_secondary(const server_config_t *cfg) {
+  if (cfg_has_replicate(cfg)) return true;             /* (0.8 B3: the zones of other servers' feeds are secondaries too) */
   for (const view_config_t *v = cfg->views; v; v = v->next)
     for (const zone_config_t *z = v->zones; z; z = z->next)
       if (z->type && (strcasecmp(z->type, "slave") == 0 || strcasecmp(z->type, "secondary") == 0)) return true;

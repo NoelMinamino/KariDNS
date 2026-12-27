@@ -19,7 +19,16 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+#ifndef __has_feature
+#define __has_feature(x) 0
+#endif
+#if __has_feature(thread_sanitizer)
+const char *__tsan_default_options(void);
+const char *__tsan_default_options(void) { return "report_thread_leaks=0"; }      /* (the lives below end with _exit()) */
+#endif
 
 static _Atomic int t_no_memory;                  /* the n-th allocation of dns_repl_sub.c from now fails (0: none) */
 static bool t_fails(void) {
@@ -33,54 +42,59 @@ static void *t_realloc(void *p, size_t n) { return t_fails() ? NULL : realloc(p,
 #define REPL_SUB_AGAIN_MAX_MS 200
 static atomic_int t_say = 1;
 #define REPL_SUB_SAY_MS atomic_load(&t_say)
+#define REPL_SUB_PASS_MS 300
 static atomic_int t_young = 600000;
 /* (the headers first: they use the functions too) */
 #include "dns_catalog_zone.h"
+#include "dns_db_store.h"
+#include "dns_long_work.h"
 #include "dns_repl_manifest.h"
 #undef REPL_YOUNG_MS
 #define REPL_YOUNG_MS atomic_load(&t_young)
 #include "dns_server_internal.h"
 #include "dns_snapshot_rcu.h"
+#include "dns_tsig_acl.h"
 #include "dns_utils.h"
 #include "dns_wire.h"
+#include "dns_xfr_store.h"
 #include "dns_zone_krs.h"
 #include "dns_zone_krs_build.h"
 #include "dns_zone_parser.h"
 #include "dns_zone_settings.h"
+static _Atomic bool t_queries;                   /* do any come? */
+static bool t_give_way(struct long_work *w) { (void)w; return atomic_load(&t_queries); }
+static void t_queries_watch(struct long_work *w) { w->give_way = t_give_way; }
+/* the writes to the store: the process can end directly before or after each of them.  And the clock of the wall */
+static int t_stop, t_points;
+static void t_point(void) {
+    if (++t_points == t_stop) _exit(42);
+}
+#define T_WRITE(type, call) do { t_point(); const type r_ = (call); t_point(); return r_; } while (0)
+static int t_put(zone_db_entry_t *e, bool still) { T_WRITE(int, xfr_store_replica_put(e, still)); }
+static int t_mark(zone_db_entry_t *e, uint32_t serial, time_t last_ok, bool still) { T_WRITE(int, xfr_store_replica_mark(e, serial, last_ok, still)); }
+static int t_sub(const char *view, const char *feed, time_t last_ok) { T_WRITE(int, xfr_store_replica_sub(view, feed, last_ok)); }
+static int t_delete(const char *view, const char *zone, bool (*goes)(void *, const char *, bool), void *ud) { T_WRITE(int, xfr_store_replica_delete(view, zone, goes, ud)); }
+static int t_commit(void) { T_WRITE(int, xfr_store_replica_commit()); }
+static _Atomic time_t t_now;                     /* 0: the real one */
+static time_t t_time(void) { return atomic_load(&t_now) ? atomic_load(&t_now) : time(NULL); }
+#define xfr_store_replica_put t_put
+#define xfr_store_replica_mark t_mark
+#define xfr_store_replica_sub t_sub
+#define xfr_store_replica_delete t_delete
+#define xfr_store_replica_commit t_commit
+#define time(p) t_time()
 #define calloc t_calloc
 #define realloc t_realloc
+#define queries_watch t_queries_watch
 #include "../src/server/xfr/dns_repl_sub.c"
 #undef calloc
 #undef realloc
+#undef queries_watch
+#undef time
+#undef xfr_store_replica_sub
+#undef xfr_store_replica_delete
 #include "ctl_test.h"
 #include "sweep_watchdog.h"
-
-/* what the server core has */
-_Atomic int g_control_kq = -1;
-int g_notify_ipc[2] = {-1, -1};
-int g_broker_sock = -1;
-config_rcu_t g_config_db;
-_Atomic int g_xfers_running = 0;
-_Atomic int g_worker_count;
-_Atomic(worker_ctx_t *) g_worker_ctxs;
-int g_cwd_fd = -1;
-char g_startup_cwd[PATH_MAX] = "";
-_Atomic bool g_privilege_drop_complete, g_test_threads_stop;
-server_config_t *acquire_config_snapshot(void) { return atomic_load_explicit(&g_config_db.active, memory_order_acquire); }
-void release_config_snapshot(server_config_t *snap) { (void)snap; }
-int broker_connect(int family, int type, struct sockaddr *addr, size_t addr_len) { (void)family; (void)type; (void)addr; (void)addr_len; return -1; }
-int broker_connect_opts(int family, int type, struct sockaddr *addr, size_t addr_len, const tcp_sockopts_t *o) { (void)o; return broker_connect(family, type, addr, addr_len); }
-ssize_t send_tcp_dns_message(int fd, const uint8_t *msg, size_t len) { (void)fd; (void)msg; return (ssize_t)len; }
-int read_dns_tcp_message(int fd, tcp_stream_ctx_t *ctx, uint8_t **msg_out, uint16_t *msg_len_out) { (void)fd; (void)ctx; (void)msg_out; (void)msg_len_out; return -1; }
-void submit_response_log(log_action_t action, const char *client_ip, int client_port, const char *qname, uint16_t qclass, uint16_t qtype, uint8_t rcode, bool has_edns, bool dnssec_ok) {
-    (void)action; (void)client_ip; (void)client_port; (void)qname; (void)qclass; (void)qtype; (void)rcode; (void)has_edns; (void)dnssec_ok;
-}
-static _Atomic bool t_queries;                   /* do any come? */
-static bool t_give_way(struct long_work *w) { (void)w; return atomic_load(&t_queries); }
-void queries_watch(struct long_work *w) { w->give_way = t_give_way; }
-void dec_tcp_clients(void) {}
-void inc_tcp_clients(void) {}
-size_t resolve_ip_port_to_sockaddr(const char *ip, int port, struct sockaddr_storage *out) { (void)ip; (void)port; (void)out; return 0; }
 
 static pthread_mutex_t g_log_mu = PTHREAD_MUTEX_INITIALIZER;
 static char g_log[400000];
@@ -342,6 +356,7 @@ static void take(void) {
 }
 /* what has come within ms: 1 a frame, 0 nothing, -1 the end */
 static int frame(int ms) {
+    if (!D.b) return usleep((useconds_t)ms * 1000), 0;      /* (there is no karidns-ctrl) */
     memmove(D.b, D.b + D.used, D.len - D.used);
     D.len -= D.used;
     D.used = 0;
@@ -444,6 +459,9 @@ static void go(int ms) {
 static void state_print(void) {
     printf("done %u %u %u %u, needs %u (%u zones), lists %u, ended %d\n", D.done[0], D.done[1], D.done[2], D.done[3], D.needs, D.zone_needs, D.lists, g_ended);
     for (unsigned i = 0; i < D.nsub; i++) printf("  sub %u %s: %u states, %d wanted, token %llu\n", D.s[i].num, D.s[i].feed, D.s[i].states, D.s[i].nwant, (unsigned long long)D.s[i].token);
+    for (unsigned i = 0; i < D.nsub; i++)
+        for (int k = 0; k < D.s[i].nwant && k < 5; k++) printf("  wanted: need %u, object %u, %02x%02x, %.*s\n", D.s[i].want[k].need, D.s[i].want[k].object, D.s[i].want[k].id[0], D.s[i].want[k].id[1],
+                                                               (int)D.s[i].want[k].zone_len, (const char *)D.s[i].want[k].zone);
     const size_t n = strlen(g_log);
     printf("%s", g_log + (n > 1500 ? n - 1500 : 0));
 }
@@ -770,7 +788,18 @@ static void times(void) {
     g_mode = SERVE;
     g_only = NULL;
     UNTIL(served("c.test.", 2) && zone_is(VIEW, "c.test.").ok > 1000);
-    FRAME(ctl_kca_put_link(f_, s->num, 0, 1, "it answers"));
+    /* what karidns-ctrl says of the upstreams: each change once in the log, and for karictl zonestatus */
+    FRAME(ctl_kca_put_link(f_, s->num, 0, 1, "in use"));
+    UNTIL(logged("have an upstream in use: 1, for example 'one' (view '" VIEW "'): 'ns1'") == 1);
+    FRAME(ctl_kca_put_link(f_, s->num, 0, 1, "in use, still"));
+    FRAME(ctl_kca_put_link(f_, s->num, 3, 1, "one that there is not any more"));
+    FRAME(ctl_kca_put_link(f_, s->num, 0, 0, "it is out"));
+    UNTIL(logged("do not answer; the zones stay until they expire: 1, for example 'ns1' of feed 'one' (view '" VIEW "'): it is out") == 1 && logged("have an upstream in use") == 1);
+    char b[400];
+    rcu_aux_read_lock();
+    const zone_db_entry_t *const e = snapshot_get_zone_in_view(acquire_zone_snapshot(), VIEW, "c.test.");
+    CHECK(e && repl_sub_zonestatus(e, b, sizeof(b)) == strlen(b) && strcmp(b, "Feed: 'one', upstream 'ns1' does not answer: it is out\n") == 0 && repl_sub_zonestatus(e, b, 10) == 9);
+    rcu_aux_read_unlock();
 }
 
 /* Who has a name: the configuration, or who came first; and a feed that goes hands its zones to another one that has them */
@@ -1100,14 +1129,369 @@ static void databases(void) {
     CHECK(!served("m2.test.", 4));
     catalog_recheck_tick();
     CHECK(member("m2.test.") && member("m1.test."));
+    UNTIL(D.nsub == 0);
     unlink(path);
     dbreg_reset();
+}
+
+/* A zone { } goes from a configuration that takes feeds: its data stays, with the settings that it had, until a feed brings it or all have said that they do not have it */
+#define HCONF RC "replicate \"db\" { " UP " };\n"
+static bool asks(const char *zone, const char *client) {
+    rcu_aux_read_lock();
+    zone_db_entry_t *const e = snapshot_get_zone_in_view(acquire_zone_snapshot(), VIEW, zone);
+    const zone_config_t *const c = e ? zone_entry_config(acquire_config_snapshot(), e) : NULL;
+    const bool ok = e && query_acl_permits_sa(acquire_config_snapshot(), c, VIEW, client, NULL, NULL, NULL);
+    CHECK(!e || e->source != ZONE_SRC_REPLICA || !c || strcmp(c->type, "slave") == 0);
+    rcu_aux_read_unlock();
+    return ok;
+}
+static void held_over(void) {
+    static char path[] = "/tmp/repl_sub_held.XXXXXX";
+    const int fd = mkstemp(path);
+    const char *const text = "$TTL 300\n@ IN SOA ns h 77 3600 600 86400 60\n@ IN NS ns\nns IN A 192.0.2.9\n";
+    CHECK(fd >= 0 && write(fd, text, strlen(text)) == (ssize_t)strlen(text) && close(fd) == 0);
+    for (int i = 0; i < U[0].n; i++) U[0].z[i].in = false;
+    #define Z4 "zone \"h%d.test\" { type master; file \"%s\"; allow-query { 192.0.2.0/24; }; };\n"
+    conf(HCONF Z4 Z4 Z4, 1, path, 2, path, 3, path);
+    csub_t *s = NULL;
+    UNTIL(D.nsub == 1 && (s = sub_named("db")));
+    s->from = &U[0];
+    has(&U[0], "h1.test.", 80, 1, NULL);
+    manifest(&U[0]);
+    root(s);
+    UNTIL(in_force(s) && zone_is(VIEW, "h1.test.").data && zone_is(VIEW, "h1.test.").source == ZONE_SRC_CONFIG);
+    CHECK(asks("h1.test.", "192.0.2.5") && !asks("h1.test.", "198.51.100.5"));
+    g_mode = HOLD;
+    conf(HCONF);
+    for (int round = 0; round < 2; round++) {    /* (the second time a reload that has nothing to do with it) */
+        for (int i = 1; i <= 3; i++) {
+            char n[40];
+            snprintf(n, sizeof(n), "h%d.test.", i);
+            const is_t z = zone_is(VIEW, n);
+            CHECK(served(n, 77) && z.expire == 86400 && time(NULL) - z.ok < 20 && asks(n, "192.0.2.5") && !asks(n, "198.51.100.5"));
+        }
+        const uint64_t id = zone_is(VIEW, "h2.test.").id;
+        char b[600];
+        rcu_aux_read_lock();
+        zone_db_entry_t *const e = snapshot_get_zone_in_view(acquire_zone_snapshot(), VIEW, "h2.test.");
+        CHECK(repl_sub_zonestatus(e, b, sizeof(b)) && strcmp(b, "Feed: none, it was a zone of karidns.conf\n") == 0);
+        CHECK(xfr_store_zonestatus(e, acquire_config_snapshot(), b, sizeof(b)) && strstr(b, "\nHeld-over: since 20") && strstr(b, "Expires: 20"));
+        rcu_aux_read_unlock();
+        gc_snapshot_wait_idle();                 /* (the entries of before are gone, but for what is still borrowed) */
+        zone_retire_process(true);
+        go(100);
+        if (round == 0) conf(HCONF);
+        CHECK(zone_is(VIEW, "h2.test.").id == id);
+    }
+    /* the feed has the first one: at once its own, and the data when it comes */
+    const uint64_t id = zone_is(VIEW, "h1.test.").id;
+    UNTIL(s->nwant == 1);
+    CHECK(served("h1.test.", 77));
+    g_mode = SERVE;
+    UNTIL(served("h1.test.", 80));
+    CHECK(zone_is(VIEW, "h1.test.").id == id && asks("h1.test.", "198.51.100.5"));
+    /* one comes back into the configuration, and the last one goes when the feed has spoken */
+    conf(HCONF Z4, 3, path);
+    CHECK(zone_is(VIEW, "h3.test.").source == ZONE_SRC_CONFIG && served("h2.test.", 77));
+    go(100);
+    CHECK(served("h2.test.", 77));
+    fresh(s);
+    UNTIL(!zone_is(VIEW, "h2.test.").in);
+    /* without a feed nothing is held over */
+    conf(RC);
+    CHECK(!zone_is(VIEW, "h3.test.").in && !zone_is(VIEW, "h1.test.").in);
+    unlink(path);
+}
+
+/* --- the stored copies: lives of a server on one store, each a process that ends without a word (as with kill -9); the next one is the restart ----------------------------- */
+static char t_dir[] = "/tmp/repl_sub_store.XXXXXX";
+#define RS "options { remote-control { listen-on { 192.0.2.1; }; user \"p3\"; tx-user \"p4\"; }; zone-store \"%s\"; };\n"
+#define ONE "replicate \"one\" { " UP " };\n"
+static void life(const char *conf) {
+    static server_config_t c;
+    char text[4096], msg[1024];
+    int lvl = 0;
+    snprintf(text, sizeof(text), conf, t_dir);
+    CHECK(parse_named_conf(text, &c) == 0);
+    c.generation = ++g_gen;
+    atomic_store(&g_config_db.active, &c);
+    xfr_store_want(db_store_wanted(&c));
+    CHECK(rebuild_zone_db_from_config(&c, false) >= 0);
+    CHECK(db_store_frontend_open_cfg(&c, false, (uid_t)-1, (gid_t)-1, msg, sizeof(msg), &lvl) && db_store_start(&c));
+    repl_sub_prepare();
+    repl_sub_config();
+    xfr_store_wait_start(5000);
+    atomic_store(&g_privilege_drop_complete, true);
+}
+static csub_t *upstream(void) {                  /* karidns-ctrl comes, with the first upstream */
+    hello();
+    UNTIL(D.lists == 1 && D.nsub == 1);
+    D.s[0].from = &U[0];
+    return &D.s[0];
+}
+static bool copy_of(const char *zone, xfr_repl_copy_t *c) {
+    rcu_aux_read_lock();
+    zone_db_entry_t *const e = snapshot_get_zone_in_view(acquire_zone_snapshot(), VIEW, zone);
+    rcu_aux_read_unlock();                       /* (nothing lets it go here but the test) */
+    memset(c, 0, sizeof(*c));
+    return e && xfr_store_replica_look(e, c);
+}
+static bool stored(const char *zone, uint32_t serial, bool still) {
+    xfr_repl_copy_t c;
+    return copy_of(zone, &c) && c.image && c.mine && c.serial == serial && c.still == still;
+}
+static unsigned records(char kind) {             /* of the store: 'r' copies, 's' feeds */
+    store_t *const st = db_store_handle();
+    unsigned n = 0;
+    uint32_t cur = 0;
+    store_zone_t z;
+    store_read_lock();
+    for (int r; (r = store_iter(st, &cur, &z)) != 0;) if (r == 1 && z.view == xfr_store_vid() && z.name[8] == kind) { n++; }
+    store_read_unlock();
+    return n;
+}
+static time_t sub_time(const char *feed) {
+    xfr_state_t s = { 0 };
+    char k[XFR_KEY_MAX + 1];
+    const int kl = xfr_key_make(VIEW, XFR_K_REPL_SUB, feed, k, sizeof(k));
+    store_zone_t z;
+    store_read_lock();
+    const uint32_t zid = store_find(db_store_handle(), (uint16_t)xfr_store_vid(), k, (size_t)kl);
+    if (zid != STORE_NONE && store_zone_get(db_store_handle(), zid, &z) == 0) CHECK(xfr_state_decode(z.digest, sizeof(z.digest), &s) == 0);
+    store_read_unlock();
+    return (time_t)s.last_ok;
+}
+
+static void life_first(void) {                   /* three zones come, are stored, and the time of the feed too; the ends of what can go wrong with a write */
+    life(RS ONE);
+    CHECK(xfr_store_active() && records('r') == 0);
+    csub_t *const s = upstream();
+    root(s);
+    UNTIL(served("a.test.", 5) && served("b.test.", 1) && served("c.test.", 1));
+    UNTIL(stored("a.test.", 5, false) && stored("b.test.", 1, false) && stored("c.test.", 1, false) && sub_time("one") > 0 && records('r') == 3 && records('s') == 1);
+    /* a new version whose write finds no room: the old copy stands still at the time when its version was the confirmed one, and the feed gets its new time all the same */
+    set_ok("b.test.", 5000);
+    atomic_store(&xfr_store_test_put_fail, 1000000);
+    has(&U[0], "b.test.", 2, 100, NULL);
+    manifest(&U[0]);
+    root(s);
+    UNTIL(served("b.test.", 2) && stored("b.test.", 1, true));
+    xfr_repl_copy_t c;
+    CHECK(copy_of("b.test.", &c) && c.last_ok == 5000);
+    const time_t t = sub_time("one");
+    usleep(1100000);                             /* (the record has seconds) */
+    fresh(s);
+    UNTIL(sub_time("one") > t);
+    /* a zone that goes, and the delete fails: it is gone here, and its copy with the next pass */
+    atomic_store(&xfr_store_test_del_fail, 1);
+    has_not(&U[0], "c.test.");
+    manifest(&U[0]);
+    root(s);
+    UNTIL(!zone_is(VIEW, "c.test.").in);
+    UNTIL(records('r') == 2 && atomic_load(&xfr_store_test_del_fail) == 0);
+}
+static void life_second(void) {                  /* without an upstream: what was stored answers, the old b with its own time, a with that of the feed.  Then the upstream is back: only b is fetched */
+    life(RS ONE);
+    CHECK(served("a.test.", 5) && served("b.test.", 1) && !zone_is(VIEW, "c.test.").in);
+    CHECK(zone_is(VIEW, "b.test.").ok == 5000 && zone_is(VIEW, "a.test.").ok == sub_time("one") && zone_is(VIEW, "a.test.").none);
+    csub_t *const s = upstream();
+    *uz(&U[0], "b.test.") = *uz(&U[1], "b.test.");
+    has_not(&U[0], "c.test.");
+    manifest(&U[0]);
+    root(s);
+    UNTIL(in_force(s) && served("b.test.", 3));
+    go(60);
+    CHECK(D.zone_needs == 1 && served("a.test.", 5));
+    UNTIL(stored("b.test.", 3, false));
+    /* the upstream has a new version of a, and it does not come: what is there stands still.  And no room for its settings: the next life has none */
+    has(&U[0], "a.test.", 6, 1, NULL);
+    db_store_test_rx_cap_ids = 0;
+    *uz(&U[0], "d.test.") = *uz(&U[1], "d.test.");
+    manifest(&U[0]);
+    g_mode = NOT_THERE;
+    g_only = "a.test.";
+    root(s);
+    UNTIL(served("d.test.", 1) && stored("d.test.", 1, false) && stored("a.test.", 5, true));
+    CHECK(!zone_is(VIEW, "d.test.").none);
+}
+static void life_third(void) {                   /* no memory for one of the copies; settings that are lost; the feed has another name in the configuration, so nobody has the zones, and they are held over */
+    atomic_store(&xfr_store_test_read_enomem, "b.test.");
+    life(RS "replicate \"two\" { " UP " };\n");
+    CHECK(served("a.test.", 5) && served("d.test.", 1) && zone_is(VIEW, "d.test.").none);
+    const is_t b = zone_is(VIEW, "b.test.");
+    CHECK(b.in && !b.data);
+    atomic_store(&xfr_store_test_read_enomem, NULL);
+    UNTIL(served("b.test.", 3));
+    csub_t *const s = upstream();
+    go(400);
+    CHECK(served("a.test.", 5) && served("b.test.", 3) && records('r') == 3 && records('s') == 1);
+    /* the other feed has b and d, as they are; d is fetched for its settings, b is not.  a goes when it has spoken after the hold began */
+    U[0].n = 0;
+    has(&U[0], "x.test.", 1, 1, NULL);
+    for (int i = 0; i < U[1].n; i++) U[0].z[U[0].n++] = U[1].z[i];
+    manifest(&U[0]);
+    root(s);
+    UNTIL(in_force(s) && served("x.test.", 1) && !zone_is(VIEW, "a.test.").in && served("b.test.", 3) && served("d.test.", 1) && !zone_is(VIEW, "d.test.").none);
+    go(60);
+    CHECK(D.zone_needs == 2);
+    UNTIL(stored("b.test.", 3, false) && stored("d.test.", 1, false) && stored("x.test.", 1, false) && records('r') == 3 && records('s') == 1 && sub_time("two") > 0 && sub_time("one") == 0);
+}
+static void life_local(void) {                   /* the configuration has one of the names now: its copy goes */
+    life(RS "replicate \"two\" { " UP " };\nzone \"b.test\" { type master; };\n");
+    CHECK(zone_is(VIEW, "b.test.").source == ZONE_SRC_CONFIG && served("x.test.", 1) && served("d.test.", 1));
+    UNTIL(records('r') == 2 && records('s') == 1);
+    conf(RS "replicate \"two\" { " UP " };\nzone \"b.test\" { type master; };\nzone \"d.test\" { type master; };\n", t_dir);
+    UNTIL(records('r') == 1);
+    CHECK(served("x.test.", 1));
+}
+static void life_damaged(void) {                 /* the store has found a copy damaged: the zone is there without data, and is fetched */
+    life(RS "replicate \"two\" { " UP " };\n");
+    CHECK(served("x.test.", 1));
+    const store_meta_t m = { .flags = STORE_F_XFR, .serial = 1 };
+    store_meta_t k = m;
+    xfr_state_t s = { .kind = XFR_K_REPLICA, .identity = xfr_identity(XFR_K_REPLICA, "x.test.", VIEW, "two", 0), .last_ok = 1000 };
+    xfr_state_encode(&s, k.digest);
+    char key[XFR_KEY_MAX + 1];
+    const int kl = xfr_key_make(VIEW, XFR_K_REPLICA, "x.test.", key, sizeof(key));
+    CHECK(store_set_known(db_store_handle(), (uint16_t)xfr_store_vid(), key, (size_t)kl, &k, NULL) == 0);
+    UNTIL(stored("x.test.", 1, false) || stored("x.test.", 1, true));      /* (the pass sees that the image is gone) */
+    CHECK(store_set_known(db_store_handle(), (uint16_t)xfr_store_vid(), key, (size_t)kl, &k, NULL) == 0);
+}
+static void life_known(void) {
+    life(RS "replicate \"two\" { " UP " };\n");
+    const is_t x = zone_is(VIEW, "x.test.");
+    if (x.data) return;                          /* (the pass was faster than the end of the last life) */
+    CHECK(x.in);
+    csub_t *const s = upstream();
+    U[0].n = 0;
+    has(&U[0], "x.test.", 1, 1, NULL);
+    manifest(&U[0]);
+    root(s);
+    UNTIL(served("x.test.", 1));
+}
+static void life_none(void) {                    /* no feed is taken any more: nothing of them stays in the store */
+    life(RS "zone \"s.test\" { type slave; masters { 192.0.2.9; }; };\n");
+    UNTIL(records('r') == 0 && records('s') == 0);
+    CHECK(!zone_is(VIEW, "x.test.").in);
+}
+static void stores(void) {
+    static const struct { const char *name; void (*fn)(void); } LIFE[] = { { "first", life_first }, { "second", life_second }, { "third", life_third }, { "local", life_local }, { "damaged", life_damaged },
+                                                                              { "known", life_known }, { "none", life_none } };
+    CHECK(mkdtemp(t_dir));
+    has(&U[0], "a.test.", 5, 3, NULL);
+    has(&U[0], "b.test.", 1, 3000, NULL);
+    has(&U[0], "c.test.", 1, 1, NULL);
+    manifest(&U[0]);
+    has(&U[1], "b.test.", 3, 100, NULL);         /* (what a life has to find again in the next one is made here: the contents are made at random) */
+    has(&U[1], "d.test.", 1, 1, "allow-transfer { any; };\n");
+    for (size_t i = 0; i < sizeof(LIFE) / sizeof(LIFE[0]); i++) {
+        int st;
+        printf("    %s\n", LIFE[i].name);
+        fflush(stdout);
+        const pid_t pid = fork();
+        if (pid == 0) {
+            LIFE[i].fn();
+            fflush(stdout);
+            _exit(0);
+        }
+        CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    }
+    for (int u = 0; u < 2; u++) for (int i = 0; i < U[u].n; i++) U[u].z[i].in = false;
+    char cmd[100];
+    snprintf(cmd, sizeof(cmd), "rm -rf %s", t_dir);
+    CHECK(system(cmd) == 0);
+}
+
+/* A server that ends at any write, and then a start without an upstream: every zone that has to be there is, with a version that was the confirmed one, and with no later time than when it was so for the last
+ * time.  The feed one has a, b and c, then a newer a, and b goes over to the feed two as it is, and c goes */
+#define BOTH RS ONE "replicate \"two\" { " UP " };\n"
+static void crash_scene(void) {
+    atomic_store(&t_now, 1000);
+    life(BOTH);
+    hello();
+    UNTIL(D.lists == 1 && D.nsub == 2);
+    csub_t *const one = sub_named("one"), *const two = sub_named("two");
+    one->from = &U[0];
+    two->from = &U[1];
+    has(&U[1], "d.test.", 1, 1, NULL);
+    manifest(&U[1]);
+    root(one);
+    root(two);
+    UNTIL(stored("a.test.", 1, false) && stored("b.test.", 1, false) && stored("c.test.", 1, false) && stored("d.test.", 1, false) && sub_time("one") == 1000);
+    atomic_store(&t_now, 2000);
+    fresh(one);
+    fresh(two);
+    UNTIL(sub_time("one") == 2000 && sub_time("two") == 2000);
+    *uz(&U[1], "b.test.") = *uz(&U[0], "b.test.");
+    manifest(&U[1]);
+    has_not(&U[0], "b.test.");
+    has_not(&U[0], "c.test.");
+    has(&U[0], "a.test.", 2, 3, NULL);
+    manifest(&U[0]);
+    atomic_store(&t_now, 3000);
+    root(two);                                   /* (two lists b before one lets it go, as when a zone moves between them) */
+    UNTIL(in_force(two));
+    root(one);
+    UNTIL(in_force(one) && served("a.test.", 2) && !zone_is(VIEW, "c.test.").in);
+    UNTIL(stored("a.test.", 2, false) && stored("b.test.", 1, false) && sub_time("one") == 3000 && sub_time("two") == 3000);
+    atomic_store(&t_now, 4000);
+    fresh(one);
+    fresh(two);
+    UNTIL(sub_time("one") == 4000 && sub_time("two") == 4000 && records('r') == 3 && records('s') == 2);
+}
+static bool between(const is_t *z, uint32_t serial, time_t from, time_t to) { return z->in && z->data && z->serial == serial && z->ok >= from && z->ok <= to; }
+static void crash_after(void) {
+    life(BOTH);
+    const is_t a = zone_is(VIEW, "a.test."), b = zone_is(VIEW, "b.test."), c = zone_is(VIEW, "c.test.");
+    CHECK(!a.in || between(&a, 1, 1000, 2000) || between(&a, 2, 3000, 4000));
+    CHECK(!b.in || between(&b, 1, 1000, 4000));
+    CHECK(!c.in || between(&c, 1, 1000, 2000));
+    /* how far the last life was: what was there once is there, and what has come later is not gone.  The feeds have their time last */
+    if (sub_time("one") >= 1000) CHECK(a.in && b.in);
+    if (sub_time("one") >= 3000) CHECK(!c.in);
+    if (sub_time("one") >= 3000 && sub_time("two") >= 3000) CHECK(b.ok >= 3000);
+    if (sub_time("one") == 4000) CHECK(a.serial == 2 && a.ok == 4000);
+}
+static int in_child(void (*fn)(void), int stop) {
+    int st;
+    fflush(stdout);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        t_stop = stop;
+        fn();
+        fflush(stdout);
+        _exit(0);
+    }
+    CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st));
+    return WEXITSTATUS(st);
+}
+static void crashes(void) {
+    has(&U[0], "a.test.", 1, 3, NULL);
+    has(&U[0], "b.test.", 1, 1, NULL);
+    has(&U[0], "c.test.", 1, 1, NULL);
+    manifest(&U[0]);
+    int stop = 1;
+    for (int end = 42; end == 42; stop++) {
+        snprintf(t_dir, sizeof(t_dir), "/tmp/repl_sub_store.XXXXXX");
+        CHECK(mkdtemp(t_dir));
+        end = in_child(crash_scene, stop);
+        CHECK(end == 42 || end == 0);
+        CHECK(in_child(crash_after, 0) == 0);
+        char cmd[100];
+        snprintf(cmd, sizeof(cmd), "rm -rf %s", t_dir);
+        CHECK(system(cmd) == 0);
+    }
+    printf("    (%d moments)\n", stop - 2);
+    CHECK(stop > 30);
+    for (int u = 0; u < 2; u++) for (int i = 0; i < U[u].n; i++) U[u].z[i].in = false;
 }
 
 int main(void) {
     printf("test_repl_sub\n");
     signal(SIGPIPE, SIG_IGN);
     wd_start("test_repl_sub", 280);
+    RUN(stores);
+    RUN(crashes);
     atomic_store(&g_privilege_drop_complete, true);
     repl_sub_prepare();
     CHECK(g_times >= 1 && g_times <= 8);
@@ -1123,6 +1507,7 @@ int main(void) {
     RUN(hostile);
     RUN(memory);
     RUN(databases);
+    RUN(held_over);
     atomic_store(&g_test_threads_stop, true);
     usleep(300000);
     gc_snapshot_wait_idle();

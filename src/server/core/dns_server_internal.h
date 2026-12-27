@@ -577,7 +577,8 @@ struct zone_x_s {
   catalog_master_t *catalog_master;             /* B-3: malloc, catalog members only (primary and TSIG key of the catalog zone) */
   char *catalog_member_unique_id;               /* S5: malloc.  NULL when the zone is not a catalog member (zone_entry_catalog_uid() reads it as "") */
   char *owning_catalog_domain;                  /* S5: malloc, the same */
-  _Atomic(const char *) replica_feed;           /* 0.8 B3, ZONE_SRC_REPLICA: the feed that has the zone (zone_view_name() keeps the text) */
+  _Atomic(const char *) replica_feed;           /* 0.8 B3, ZONE_SRC_REPLICA: the feed that has the zone, or had it last; NULL: none did, it was a zone { } (zone_view_name() keeps the text) */
+  _Atomic int64_t replica_held;                 /* ... no feed has it since then (unix time), and it is held over; 0: one has it */
   int catalog_member_count;
   int group_count;
   /* B8t-2: the settings the primary sent with the zone (Extended AXFR v3).  rxcfg is the zone configuration in force: a copy of the zone's own block (karidns.conf zone {}, or dbcfg) in which the

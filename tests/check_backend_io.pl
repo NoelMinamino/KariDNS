@@ -164,7 +164,7 @@ my @allow = (
     ['src/server/dbsync/dns_db_supervisor.c', 'fetch_pair', 'socketpair', 1, 'manager', 'as db_sup_spawn()'],
     ['src/server/dbsync/dns_db_supervisor.c', 'send_fds', 'sendmsg', 1, 'manager', 'the Backend\'s ends, on the control pair'],
     ['src/server/store/dns_db_store.c', 'db_store_default_prepare', 'open', 1, 'start', 'the parent of the default store directory'],
-    ['src/server/store/dns_db_store.c', 'db_store_start', 'kqueue', 1, 'start', 'the store thread\'s kqueue'],
+    ['src/server/store/dns_db_store.c', 'store_start', 'kqueue', 1, 'start', 'the store thread\'s kqueue'],
     ['src/server/store/dns_db_store.c', 'frontend_open_path', 'open', 1, 'start', 'the store directory'],
     ['src/server/store/dns_db_store.c', 'lock_file_open', 'openat', 2, 'start', 'the lock file in it'],
     ['src/server/store/dns_db_store.c', 'set_load', 'openat', 1, 'start', 'settings.dat in it'],

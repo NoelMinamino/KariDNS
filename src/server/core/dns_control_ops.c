@@ -32,6 +32,7 @@
 #include "dns_update_queue.h"
 #include "dns_utils.h"
 #include "dns_wire.h"
+#include "dns_repl_sub.h"
 #include "dns_xfr_store.h"
 
 #ifdef KARIDNS_TEST_EVICT
@@ -1010,6 +1011,7 @@ static void cmd_zonestatus(const ctrl_cmd_t *x) {
       slen += (int)xfr_store_zonestatus(lr.entry, active_cfg, smsg + slen, sizeof(smsg) - (size_t)slen);
       rcu_aux_read_unlock();
     }
+    if (lr.entry->source == ZONE_SRC_REPLICA && slen > 0 && (size_t)slen < sizeof(smsg) - 1) slen += (int)repl_sub_zonestatus(lr.entry, smsg + slen, sizeof(smsg) - (size_t)slen);
     /* 0.8 A2: a program zone adds its plugin (the line of `karictl plugins`) */
     if (lr.zcfg && lr.zcfg->type && strcasecmp(lr.zcfg->type, "program") == 0 && lr.view_name && slen > 0 && (size_t)slen < sizeof(smsg) - 1) {
       char pl[PLUG_STATUS_LINE_MAX + 24];   /* (one zone in one view: one line) */
