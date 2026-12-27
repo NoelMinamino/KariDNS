@@ -886,7 +886,7 @@ static void test_resolve_name_servfail_rcode_clearing(void) {
                  &ancount, &nscount, &arcount,
                  false, false, 0, false, NULL, NULL,
                  "127.0.0.1", NULL, false, NULL, 0, 0, NULL);
-    assert((res[3] & 0x0F) == 0 && ancount == 1);
+    assert((res[3] & 0x0F) == 2 && ancount == 1); /* the RCODE of the loop, with its CNAME */
 
     zone_arena_destroy(&loop_arena);
     printf("  -> resolve_name() SERVFAIL and CNAME resolution passed.\n");
@@ -1184,7 +1184,7 @@ static void test_cname_loop_and_max_depth(void) {
                                          false, &rrl_out, &snap, &cfg, &matched_entry);
     assert(res_len >= 12);
     uint8_t rcode = rbuf[3] & 0x0F;
-    assert(rcode == 2 || rcode == 0); // SERVFAIL or terminated CNAME chain
+    assert(rcode == 2 && rbuf[7] == 2); // SERVFAIL with the two CNAMEs
 
     zone_arena_destroy(&arena);
     printf("  -> CNAME loop & recursion limit passed.\n");
@@ -3173,7 +3173,7 @@ static void test_dname_loop_and_depth_limit(void) {
     int rlen = process_dns_query(qbuf, qlen, rbuf, sizeof(rbuf), "sub.a.dname.example.", 1, "127.0.0.1", &comp_ctx, false, &rrl_cfg, &snap);
     assert(rlen >= 12);
     uint16_t ancount = (rbuf[6] << 8) | rbuf[7];
-    assert(ancount >= 1);
+    assert(ancount == 4 && (rbuf[3] & 0x0F) == 2); /* two DNAMEs, two CNAMEs; SERVFAIL */
 
     zone_arena_destroy(&arena);
     printf("  -> DNAME loop and depth limit test passed.\n");
@@ -4648,9 +4648,8 @@ static void test_cname_chain_maximum_length_stop(void) {
     printf("  -> CNAME chain limit passed.\n");
 }
 
-/* RFC 1034 §3.6.2: "CNAME loops [should be] signalled as an error" — that is the resolver's job; the
- * server must not follow a loop forever or repeat an RR (RFC 2181 §5). resolve_name() stops when a
- * target was already visited and returns the CNAMEs once each. */
+/* RFC 1034 §3.6.2: "CNAME loops [should be] signalled as an error", §5.2.2: "caught and an error condition passed back to the client".  resolve_name() stops when a target was already visited and
+ * answers SERVFAIL with the CNAMEs once each (RFC 2181 §5), as BIND 9.20. */
 static void test_cname_alias_to_cname_loop_prevention(void) {
     printf("[TEST] Query Engine: CNAME alias cycle detection...\n");
     gr_setup("loop.example.",
@@ -4660,12 +4659,12 @@ static void test_cname_alias_to_cname_loop_prevention(void) {
         "a IN CNAME b\nb IN CNAME c\nc IN CNAME a\n");
     gr_resp_t r;
     gr_query("self.loop.example.", 1, false, &r);
-    assert(r.rcode == 0 && r.aa);
+    assert(r.rcode == 2 && r.aa);
     assert(r.counts[0] == 1 && r.counts[1] == 0);
     gr_expect_cname(&r, 0, "self.loop.example.", "self.loop.example.");
 
     gr_query("a.loop.example.", 1, false, &r);
-    assert(r.rcode == 0 && r.aa);
+    assert(r.rcode == 2 && r.aa);
     assert(r.counts[0] == 3 && gr_count(&r, 1, 1) == 0);
     gr_expect_cname(&r, 0, "a.loop.example.", "b.loop.example.");
     gr_expect_cname(&r, 1, "b.loop.example.", "c.loop.example.");
@@ -4673,7 +4672,7 @@ static void test_cname_alias_to_cname_loop_prevention(void) {
 
     /* entering the loop at another member gives the same three RRs, starting there */
     gr_query("c.loop.example.", 28, false, &r);
-    assert(r.rcode == 0 && r.counts[0] == 3);
+    assert(r.rcode == 2 && r.counts[0] == 3);
     gr_expect_cname(&r, 0, "c.loop.example.", "a.loop.example.");
     zone_arena_destroy(&g_gr.arena);
     printf("  -> CNAME cycle detection passed.\n");

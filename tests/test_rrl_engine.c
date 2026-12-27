@@ -75,6 +75,16 @@ static void test_get_rrl_class(void) {
     pkt[3] = 0x03;
     assert(get_rrl_class(pkt, 12) == RRL_RESP_NXDOMAIN);
 
+    // an Answer section (a CNAME or DNAME): RRL_RESP_NOERROR wherever the chain ends, NXDOMAIN, SERVFAIL (a loop), YXDOMAIN; REFUSED is an error all the same
+    pkt[7] = 1;
+    for (int rc = 0; rc < 16; rc++) {
+        pkt[3] = (uint8_t)rc;
+        assert(get_rrl_class(pkt, 12) == (rc == 0 || rc == 2 || rc == 3 || rc == 6 ? RRL_RESP_NOERROR : RRL_RESP_ERROR));
+    }
+    pkt[7] = 0;
+    pkt[3] = 6;
+    assert(get_rrl_class(pkt, 12) == RRL_RESP_ERROR);
+
     // 5. SERVFAIL (RCODE=2) -> RRL_RESP_ERROR
     pkt[3] = 0x02;
     assert(get_rrl_class(pkt, 12) == RRL_RESP_ERROR);
@@ -363,6 +373,44 @@ static void test_rrl_bind_keys(void) {
     assert(rrl_ok(A, r, n, "h1.child.example.test", 1, "example.test", false, &cfg));
     n = mk_resp(r, 0, false, 0, "h2.child.example.test", "child.example.test");
     assert(!rrl_ok(A, r, n, "h2.child.example.test", 1, "example.test", false, &cfg));
+
+    /* a chain that ends in a referral is an answer for the QNAME, as in BIND, whatever its AA bit (RFC 1035 4.1.1: AA=1) */
+    for (int aa = 0; aa < 2; aa++) {
+        n = mk_resp(r, 0, aa, 1, "alias.example.test", "child.example.test");
+        rrl_make_key(&key, r, n, "alias.example.test", 1, 1, "example.test", false, nb, sizeof(nb));
+        assert(key.cls == RRL_RESP_NOERROR && key.name && strcmp(key.name, "alias.example.test") == 0);
+    }
+
+    /* a CNAME loop: SERVFAIL with the RRs of the loop, counted for its name as in BIND */
+    n = mk_resp(r, 2, true, 1, "loop.example.test", NULL);
+    rrl_make_key(&key, r, n, "loop.example.test", 1, 1, "example.test", false, nb, sizeof(nb));
+    assert(key.cls == RRL_RESP_NOERROR && key.name && strcmp(key.name, "loop.example.test") == 0);
+
+    /* an answer that begins with a DNAME: the owner of the DNAME, whatever the RCODE and the wildcard flag; its letters do not count */
+    static const uint8_t rcodes[] = { 0, 2, 3, 6 };
+    for (size_t i = 0; i < sizeof(rcodes); i++) {
+        for (int k = 0; k < 2; k++) {
+            char q[64], o[64];
+            snprintf(q, sizeof(q), "x%d.dn%zu.example.test", k, i);
+            snprintf(o, sizeof(o), k ? "DN%zu.example.TEST" : "dn%zu.example.test", i);
+            n = mk_resp(r, rcodes[i], true, 1, q, o);          /* (the RR behind the question; NSCOUNT and TYPE are put right here) */
+            r[9] = 0;
+            size_t at = 12;
+            while (r[at]) at += r[at] + 1u;
+            at += 5;
+            while (r[at]) at += r[at] + 1u;
+            r[at + 2] = 39;
+            rrl_make_key(&key, r, n, q, 1, 1, "example.test", k, nb, sizeof(nb));
+            assert(key.cls == RRL_RESP_NOERROR && key.name == nb && !key.wildcard && strncasecmp(nb, o, strlen(o)) == 0);
+            assert(rrl_ok(A, r, n, q, 1, "example.test", k, &cfg) == (k == 0));       /* one account */
+            /* cut off inside the RR, or another type there: the QNAME */
+            rrl_make_key(&key, r, at + 5, q, 1, 1, "example.test", false, nb, sizeof(nb));
+            assert(key.name == q);
+            r[at + 2] = 5;
+            rrl_make_key(&key, r, n, q, 1, 1, "example.test", false, nb, sizeof(nb));
+            assert(key.name == q);
+        }
+    }
 
     /* errors: the client prefix only */
     struct sockaddr_in e;

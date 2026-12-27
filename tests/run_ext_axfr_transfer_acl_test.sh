@@ -15,7 +15,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT" || exit 1
 KARIDNS=${KARIDNS:-$ROOT/karidns}
 P=${OLD_PRIMARY:-$KARIDNS}; S=${OLD_SECONDARY:-$KARIDNS}
-for b in "$P" "$S" ./dag; do [ -x "$b" ] || { echo "SKIP: $b is not built"; exit 0; }; done
+for b in "$P" "$S" ./dag ./karictl; do [ -x "$b" ] || { echo "SKIP: $b is not built"; exit 0; }; done
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_xacl.XXXXXX") || exit 1
 chmod 755 "$T"
@@ -85,9 +85,11 @@ mkdir "$T/store"; [ "$(id -u)" = "0" ] && chown nobody "$T/store"; chmod 700 "$T
 { head_of "$PS" "allow-transfer { any; };" "$KEYS"
   for z in fetch1 fetch2; do printf 'zone "%s.test" { type slave; masters { 127.0.0.1 port %s; }; tsig-key "f"; };\n' "$z" "$PP"; done
   slave both "$PP" k ""; slave opt "$PP" k ""; slave either "$PP" k ""; slave relay "$PM" k ""; slave view "$PM" j ""
-  slave own "$PP" k 'allow-transfer { key "j"; };'; slave nokey "$PP" k ""; } > "$T/s.conf"
+  slave own "$PP" k 'allow-transfer { key "j"; };'; slave nokey "$PP" k "";
+  printf 'control-channel { socket "%s/ctl.sock"; algorithm hmac-sha256; secret "%s"; };\n' "$T" "$K"; } > "$T/s.conf"
+printf 'socket "%s/ctl.sock";\nkey "karictl" { algorithm hmac-sha256; secret "%s"; };\n' "$T" "$K" > "$T/karictl.conf"
 STORE="zone-store none;"
-chmod 644 "$T"/*.conf
+chmod 644 "$T"/[pms].conf; chmod 600 "$T/karictl.conf"
 "$P" -f "$T/p.conf" > "$T/p.log" 2>&1 &
 kari_wait_tcp_port "$PP" 15 || { bad "the primary does not start" "$(tail -5 "$T/p.log")"; exit 1; }
 "$P" -f "$T/m.conf" > "$T/m.log" 2>&1 &
@@ -109,9 +111,14 @@ case "$B" in *"/-=yes"*|*"/k=yes"*|*"/j=no"*|*"?"*) bad "the secondary's own all
 has_zone "$PS" nokey.test
 B=$(table "$PS" nokey.test)
 case "$B" in *=yes*|*"?"*) bad "a key that the secondary does not have: nobody" "$B" ;; *) ok "a key that the secondary does not have: nobody" ;; esac
+# (a zone is served before its copy is in the store: a kill -9 before that leaves none; probably what one CI run saw, 52075788629)
+stored() { ./karictl -t 5 -f "$T/karictl.conf" zonestatus "$1" 2>&1; }
+for z in fetch1 fetch2; do
+    i=0; until stored $z.test | grep -q "^Store: copy serial 1,"; do i=$((i + 1)); kari_poll i 300 || { bad "the zone store got no copy of $z.test" "$(stored $z.test)"; break; }; sleep 0.2; done
+done
 kari_kill_conf "$T/s.conf" "$T/p.conf"
 "$S" -f "$T/s.conf" > "$T/s2.log" 2>&1 &
-has_zone "$PS" fetch1.test && has_zone "$PS" fetch2.test || bad "the copies of the zone store are not served after a restart" "$(tail -5 "$T/s2.log")"
+has_zone "$PS" fetch1.test && has_zone "$PS" fetch2.test || bad "the copies of the zone store are not served after a restart" "$(grep -iE "store|cop(y|ies)" "$T/s2.log" | head -12)"
 [ "$F1/$F2" = "$(table "$PS" fetch1.test)/$(table "$PS" fetch2.test)" ] && ok "the same after a restart without the primary" || bad "another decision after a restart" "$F1/$F2
 $(table "$PS" fetch1.test)/$(table "$PS" fetch2.test)"
 grep -q "names the TSIG key 'other', which is not defined here" "$T/s.log" && ok "the log names the key" || bad "the log does not name the key" "$(grep -i nokey "$T/s.log" | tail -4)"

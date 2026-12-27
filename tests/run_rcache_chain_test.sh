@@ -5,7 +5,7 @@
 # key of the shared response cache, so a cached chain must not be served to a query for which it would go on:
 #   1  a zone comes from the database after the answer was cached (its target is outside the zone, or below the zone's apex), without and with the zone store
 #   2  a zone comes with `karictl reconfig` while queries for the chain arrive: the new configuration is in force before the new zones are (perform_config_reload_wait())
-#   3  a zone that two views share (in-view, additional-from-auth no): only one of them has the zone of the target
+#   3  a zone that two views share (in-view): only one of them has the zone of the target; with additional-from-auth yes, and with no, where the two share the cached answers
 # The same for the address of an MX target in the Additional section, when the zone does not watch the target:
 #   4  additional-from-auth no became yes by `karictl reconfig` (the zone is not loaded again), and a target past the first 256 of a zone
 # and an answer that nothing can change is still a hit (the counter of karictl observatory).
@@ -148,23 +148,37 @@ check "the chain goes on into the new zone after the reconfiguration" "CNAME hos
 stop_srv
 
 echo "== 3: a zone shared by in-view, and a target that one view has"
-cat > "$T/k.conf" <<EOF
-options { user "nobody"; pid-file "none"; listen-on { 127.0.0.1; }; port $PORT; additional-from-auth no; };
+printf '$TTL 300\n%s\nhost IN A 192.0.2.99\n' "$soa" > "$T/kid.zone"
+conf3() {
+    cat > "$T/k.conf" <<EOF
+options { user "nobody"; pid-file "none"; listen-on { 127.0.0.1; }; port $PORT; additional-from-auth $1; };
 $CTL
 key "k1" { algorithm hmac-sha256; secret "$SECRET"; };
 view "v1" { match-clients { !key "k1"; any; }; zone "a.test" { type master; file "$T/a.zone"; }; };
-view "v2" { match-clients { key "k1"; }; zone "a.test" { in-view "v1"; }; zone "late.test" { type master; file "$T/late.zone"; }; };
+view "v2" { match-clients { key "k1"; }; zone "a.test" { in-view "v1"; }; zone "late.test" { type master; file "$T/late.zone"; }; zone "kid.a.test" { type master; file "$T/kid.zone"; }; };
 EOF
-start_srv www.a.test
+}
 Y="hmac-sha256:k1:$SECRET"
-check "v1 has no zone of the target" "" host.late.test
-check "v2 has it" "A 192.0.2.99" host.late.test -y "$Y"
-warm out.a.test
-check "v2 gets its whole chain after v1 asked" "CNAME host.late.test. | A 192.0.2.99" out.a.test -y "$Y"
-check "v1 gets nothing of v2's zone after v2 asked" "CNAME host.late.test." out.a.test
-warm x.wild.a.test -y "$Y"
-check "v1 gets nothing of v2's zone when v2 asked first" "CNAME host.late.test." x.wild.a.test
-stop_srv
+for afa in yes no; do
+    conf3 $afa
+    start_srv www.a.test
+    A=" | A 192.0.2.99"; [ $afa = no ] && A=""        # (no: the chain does not leave the zone, in either view)
+    check "$afa: v1 has no zone of the target" "" host.late.test
+    check "$afa: v2 has it" "A 192.0.2.99" host.late.test -y "$Y"
+    warm out.a.test
+    check "$afa: v2 gets its own chain after v1 asked" "CNAME host.late.test.$A" out.a.test -y "$Y"
+    check "$afa: v1 gets nothing of v2's zone after v2 asked" "CNAME host.late.test." out.a.test
+    warm x.wild.a.test -y "$Y"
+    check "$afa: v1 gets nothing of v2's zone when v2 asked first" "CNAME host.late.test." x.wild.a.test
+    warm below.a.test
+    check "$afa: a target below the apex, in a zone that only v2 has" "CNAME host.kid.a.test.$A" below.a.test -y "$Y"
+    check "$afa: ... and v1 has it in the zone itself" "CNAME host.kid.a.test. | A 192.0.2.1" below.a.test
+    if [ $afa = no ]; then
+        h0=$(hits); warm out.a.test; warm out.a.test -y "$Y"; h1=$(hits)
+        [ -n "$h0" ] && [ $((h1 - h0)) -ge 5 ] && pass "no: both views get the ended chain from the cache (${h0} -> ${h1})" || fail "no: hits ${h0:-?} -> ${h1:-?} for 6 queries"
+    fi
+    stop_srv
+done
 
 echo "== 4: the address of an MX target whose zone comes later"
 adds() { ./dag @127.0.0.1 -p "$PORT" +norec +noall +additional +nohexdump +time=2 "$1" MX 2>/dev/null | awk '!/^;/ && $4 == "A" { printf "%s%s %s", s, $1, $5; s = " | " }'; }

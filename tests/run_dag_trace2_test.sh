@@ -182,6 +182,7 @@ write_conf() {
             echo "    user \"nobody\";"
             echo "    group \"$(id -gn nobody 2>/dev/null || echo nobody)\";"
         fi
+        [ "$ip" = 127.0.0.3 ] && echo "    additional-from-auth in-domain;"       # (the loop through two of its zones is for dag to find)
         echo "};"
         for z in "$@"; do
             f="$WORK/$z.zone"
