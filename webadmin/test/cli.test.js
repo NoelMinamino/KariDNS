@@ -1054,7 +1054,7 @@ test('the real command line on files: --create-admin, --check', async () => {
       assert.equal(r2.status, 0, r2.err);
       assert.match(r2.out, /^the TOTP key is new: 0 secret\(s\) wrapped again with it in .*totp\.key\nthe old key is kept in .*totp\.key\.old: delete it once the TOTP logins work\n$/);
       assert.equal(fs.readFileSync(`${loadConfig(conf).settings['totp-key-file']}.old`, 'utf8'), `${'ab'.repeat(32)}\n`);
-      assert.doesNotMatch(fs.readFileSync(loadConfig(conf).settings['totp-key-file'], 'utf8'), /abab/);
+      assert.match(fs.readFileSync(loadConfig(conf).settings['totp-key-file'], 'utf8'), /^(?!(?:ab)+$)[0-9a-f]{64}\n$/m);
     }
     const c = await run(['-c', conf, '--check']);
     assert.equal(c.status, 1, c.out);                                              // karidns-zone is not there
