@@ -844,15 +844,17 @@ static bool secret_is_placeholder(const char *s) {
   return n == pl && memcmp(s, KARIDNS_SAMPLE_SECRET_PLACEHOLDER, pl) == 0;
 }
 
-static bool key_placeholder_used(token_ctx_t *ctx, const server_config_t *cfg, const char *where, const char *name) {
-  const char *s = key_secret_of(ctx, cfg, name);
-  if (!secret_is_placeholder(s)) return false;
+/* (reported: the key `name` is used at `where` and has that secret) */
+static bool sample_secret_used(token_ctx_t *ctx, const char *where, const char *name) {
   syslog(LOG_ERR, "[Config] %s: key '%.64s' is used here but its secret is still the sample placeholder; "
          "replace it with the output of 'openssl rand -base64 32'", where, name);
   cfg_diag(ctx, DIAG_ERROR, DC_CONF_TSIG_SECRET_PLACEHOLDER_USED, "%s: key '%.64s' is used here but its secret is still the sample placeholder; "
            "replace it with the output of 'openssl rand -base64 32'\n", where, name);
   if (ctx) ctx->error_occurred = true;
   return true;
+}
+static bool key_placeholder_used(token_ctx_t *ctx, const server_config_t *cfg, const char *where, const char *name) {
+  return secret_is_placeholder(key_secret_of(ctx, cfg, name)) && sample_secret_used(ctx, where, name);
 }
 
 /* D-22: BIND の組み込み ACL 名。any と none は要素として使える。localhost と localnets は
@@ -1215,6 +1217,65 @@ static int rrl_exempt_resolve(token_ctx_t *ctx, server_config_t *cfg, rate_limit
 /* After the parse: every list resolved, acl_query_active set, and transfer-acl-match / update-acl-match any / all refused where the
  * list that applies has a negated key (the flat evaluation of those settings cannot say "not signed with k"). */
 static void view_shadow_warn(const server_config_t *cfg);
+/* update-policy: can rule r, a grant whose identity is a wildcard, let the key `key` change something in the zone?  (The secret of the sample is known to everybody: a key that has it still may be there, but may
+ * not change a zone.)  Not when the key is not below the wildcard; not when the rule is about the names of the key itself and the zone has none of those, which is the usual way to give each host its own
+ * key; and not when a deny before it covers every name of the zone and every type for this key.  Matching as update_policy_allows() */
+static bool update_rule_has_key(const update_rule_t *r, const char *key) {
+  if (!r->ident_wild) return domain_names_match_ci(key, r->identity);
+  const char *const suffix = update_wildcard_suffix(r->identity);
+  return domain_name_is_at_or_below(key, suffix) && !domain_names_match_ci(key, suffix);
+}
+
+static bool update_deny_is_whole(const update_rule_t *r, const char *key, const char *zone) {
+  bool any = false;
+  for (int k = 0; k < r->ntypes; k++) any |= r->types[k] == 255;      /* (no type is not every type: update_policy_allows()) */
+  if (!any) return false;
+  const char *const top = r->mtype == UPD_SUBDOMAIN ? r->name : r->mtype == UPD_WILDCARD ? update_wildcard_suffix(r->name) : r->mtype == UPD_SELFSUB || r->mtype == UPD_SELFWILD ? key : NULL;
+  if (!top || !domain_name_is_at_or_below(zone, top)) return false;
+  return (r->mtype != UPD_WILDCARD && r->mtype != UPD_SELFWILD) || !domain_names_match_ci(zone, top);      /* (these two do not have the name itself) */
+}
+
+static bool update_grant_reaches(const update_policy_t *pol, int r, const char *key, const char *zone) {
+  const update_rule_t *const g = &pol->rules[r];
+  if (!update_rule_has_key(g, key)) return false;
+  const bool below = domain_name_is_at_or_below(key, zone);
+  if (g->mtype == UPD_SELF && !below) return false;
+  if ((g->mtype == UPD_SELFSUB || g->mtype == UPD_SELFWILD) && !below && !domain_name_is_at_or_below(zone, key)) return false;
+  for (int i = 0; i < r; i++)
+    if (!pol->rules[i].grant && update_rule_has_key(&pol->rules[i], key) && update_deny_is_whole(&pol->rules[i], key, zone)) return false;
+  return true;
+}
+
+/* May a request that comes through the view `through`, signed with one of `keys`, do something in the zone z (z->domain) because of that key, and has this key the secret of the sample?  Then it is an error (-1).
+ * It is the key itself whose secret is looked at: another view can have another key of the same name.  The lists are those that hold for such a request (config_acl_for()); update-policy and tsig-key are the
+ * zone's own in every view */
+static int zone_sample_keys_check(token_ctx_t *ctx, const server_config_t *cfg, const view_config_t *through, const zone_config_t *z, const tsig_key_t *keys) {
+  static const struct { int which; const char *name; } lists[] = {
+    { AML_ACL_QUERY, "allow-query" }, { AML_ACL_QUERY_ON, "allow-query-on" }, { AML_ACL_TRANSFER, "allow-transfer" }, { AML_ACL_UPDATE, "allow-update" }, { AML_ACL_NOTIFY, "allow-notify" },
+  };
+  const zone_ext_t *const zx = zext(z);
+  for (const tsig_key_t *k = keys; k; k = k->next) {
+    if (!k->name || !secret_is_placeholder(k->secret)) continue;
+    char where[DNS_NAME_TEXT_SIZE + KARIDNS_VIEW_NAME_MAX + 64];
+    const char *what = NULL;
+    for (size_t i = 0; i < sizeof(lists) / sizeof(lists[0]) && !what; i++) {
+      const aml_t *const l = config_acl_for(cfg, z, through->name, lists[i].which);
+      if (l && aml_takes_key(l, k->name)) what = lists[i].name;
+    }
+    if (!what && zx->tsig_key && domain_names_match_ci(zx->tsig_key, k->name)) what = "tsig-key";
+    for (int r = 0; !what && zx->upd_policy && r < zx->upd_policy->count; r++) {
+      const update_rule_t *const ur = &zx->upd_policy->rules[r];
+      if (!ur->grant) continue;            /* (a deny trusts nobody) */
+      if (ur->ident_wild ? update_grant_reaches(zx->upd_policy, r, k->name, z->domain) : domain_names_match_ci(ur->identity, k->name)) what = "update-policy";      /* (by its name: it is meant to be used) */
+    }
+    if (!what) continue;
+    snprintf(where, sizeof(where), "zone '%.255s' in view '%s' %s", z->domain, through->name, what);
+    (void)sample_secret_used(ctx, where, k->name);
+    return -1;
+  }
+  return 0;
+}
+
 static int resolve_all_acl_lists(token_ctx_t *ctx, server_config_t *cfg) {
   for (acl_def_t *a = cfg->acls; a; a = a->next)
     if (acl_def_resolve(ctx, cfg, a, NULL) != 0) return -1;
@@ -1238,9 +1299,7 @@ static int resolve_all_acl_lists(token_ctx_t *ctx, server_config_t *cfg) {
       snprintf(label, sizeof(label), "zone '%.255s'", z->domain);
       if (acl_set_resolve(ctx, cfg, &zx->acl, label) != 0 || rrl_exempt_resolve(ctx, cfg, &zx->rrl, label) != 0) return -1;
       if (zx->acl.query || zx->acl.query_on) cfg->acl_query_active = true;
-      if (zx->upd_policy)   /* update-policy: the identity of a rule is a key name */
-        for (int r = 0; r < zx->upd_policy->count; r++)
-          if (key_placeholder_used(ctx, cfg, "update-policy", zx->upd_policy->rules[r].identity)) return -1;
+      if (zx->upd_policy && (zone_sample_keys_check(ctx, cfg, v, z, cfg->keys) != 0 || zone_sample_keys_check(ctx, cfg, v, z, v->keys) != 0)) return -1;      /* (the keys of the lists were looked at above) */
       if (zx->transfer_acl_match != ACL_MATCH_DEFAULT) {
         const aml_t *l = config_acl_for(cfg, z, v->name, AML_ACL_TRANSFER);
         if (l && l->has_neg_key) {
@@ -1261,6 +1320,9 @@ static int resolve_all_acl_lists(token_ctx_t *ctx, server_config_t *cfg) {
       snprintf(label, sizeof(label), "zone '%.255s'", z->domain);
       if (acl_set_resolve(ctx, cfg, &z->ext->acl, label) != 0) return -1;
       if (z->ext->acl.query || z->ext->acl.query_on) cfg->acl_query_active = true;
+      /* A request through this view is signed with a key of this view or with a global one (find_tsig_key_in_view()); the global ones were looked at with the zone of the owner.  (A zone of the owner's
+       * database is not known here: the lists of its view are) */
+      if (zone_sample_keys_check(ctx, cfg, v, z->ext->iv->target ? z->ext->iv->target : z, v->keys) != 0) return -1;
     }
     ctx->scope_keys = NULL;
   }
@@ -4718,9 +4780,9 @@ static int parse_update_policy(token_ctx_t *ctx, const char *what, const char *z
       return -1;
     }
     rule.mtype = (uint8_t)(mtype < 0 ? 0 : mtype);
-    rule.ident_wild = rule.identity[0] == '*' && rule.identity[1] == '.' && rule.identity[2];
-    if (mtype == UPD_WILDCARD && !(rule.name[0] == '*' && rule.name[1] == '.' && rule.name[2])) {
-      conf_error(ctx, what, "update-policy: a wildcard rule needs a name of the form *.suffix, found '%.64s'", rule.name);
+    rule.ident_wild = update_name_is_wildcard(rule.identity);
+    if (mtype == UPD_WILDCARD && !update_name_is_wildcard(rule.name)) {
+      conf_error(ctx, what, "update-policy: a wildcard rule needs a name of the form *.suffix, or *, found '%.64s'", rule.name);
       free(pol);
       return -1;
     }
@@ -4949,7 +5011,7 @@ static int parse_xfr_option(token_ctx_t *ctx, const char *what, const char *key,
   return 0;
 }
 
-/* options { transfers-in; transfers-out; transfers-per-ns; serial-query-rate; notify-rate; startup-notify-rate; }: one unsigned
+/* options { transfers-in; transfers-out; transfers-per-ns; serial-query-rate; notify-rate; startup-notify-rate; update-quota; }: one unsigned
  * number (BIND: uint32).  1 = taken, 0 = not one of these, -1 = error.  The rates are raised to 1 when 0 (xfr_rate_clamp()). */
 static int parse_options_xfr_limit(token_ctx_t *ctx, server_config_t *config, const char *key) {
   struct { const char *name; uint32_t *v; bool *set; } t[] = {
@@ -4959,6 +5021,7 @@ static int parse_options_xfr_limit(token_ctx_t *ctx, server_config_t *config, co
     {"serial-query-rate", &config->serial_query_rate, &config->serial_query_rate_set},
     {"notify-rate", &config->notify_rate, &config->notify_rate_set},
     {"startup-notify-rate", &config->startup_notify_rate, &config->startup_notify_rate_set},
+    {"update-quota", &config->update_quota, &config->update_quota_set},
   };
   for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
     if (strcmp(t[i].name, key) != 0) continue;
@@ -4994,6 +5057,7 @@ uint32_t xfr_cfg_limit(const server_config_t *cfg, int which) {
     case XL_TRANSFERS_OUT: return !cfg || !cfg->transfers_out_set ? XFR_TRANSFERS_OUT_DEFAULT : cfg->transfers_out ? cfg->transfers_out : UINT32_MAX;
     case XL_TRANSFERS_PER_NS: return cfg && cfg->transfers_per_ns_set ? cfg->transfers_per_ns : XFR_TRANSFERS_PER_NS_DEFAULT;
     case XL_SERIAL_QUERY_RATE: return xfr_rate_clamp(cfg && cfg->serial_query_rate_set ? cfg->serial_query_rate : XFR_RATE_DEFAULT);
+    case XL_UPDATE_QUOTA: return cfg && cfg->update_quota_set ? cfg->update_quota : UPDATE_QUOTA_DEFAULT;
     case XL_NOTIFY_RATE: return xfr_rate_clamp(cfg && cfg->notify_rate_set ? cfg->notify_rate : XFR_RATE_DEFAULT);
     default: return xfr_rate_clamp(cfg && cfg->startup_notify_rate_set ? cfg->startup_notify_rate : XFR_RATE_DEFAULT);
   }
@@ -5598,7 +5662,7 @@ static const char *const k_bind_quiet_options[] = {
   "validate-except", "zero-no-soa-ttl-cache",
   /* limits, sockets and statistics of BIND's own making */
   "automatic-interface-scan", "http-listener-clients", "http-port", "http-streams-per-connection", "https-port", "interface-interval", "reuseport",
-  "tcp-clients", "tcp-listen-queue", "update-quota", "zone-statistics",
+  "tcp-clients", "tcp-listen-queue", "zone-statistics",
   /* how messages and files are written: the data are the same */
   "journal", "masterfile-style", "max-ixfr-ratio", "max-journal-size", "message-compression", "min-transfer-rate-in", "preferred-glue",
   "transfer-format", "transfer-message-size",
@@ -10216,7 +10280,7 @@ static int parse_named_conf_internal(token_ctx_t *ctx, server_config_t *config) 
           }
         } else if (strcmp(key, "transfers-in") == 0 || strcmp(key, "transfers-out") == 0 || strcmp(key, "transfers-per-ns") == 0 ||
                    strcmp(key, "serial-query-rate") == 0 || strcmp(key, "notify-rate") == 0 ||
-                   strcmp(key, "startup-notify-rate") == 0) {
+                   strcmp(key, "startup-notify-rate") == 0 || strcmp(key, "update-quota") == 0) {
           if (parse_options_xfr_limit(ctx, config, key) < 0) {
             free(key);
             return -1;

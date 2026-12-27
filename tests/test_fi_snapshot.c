@@ -803,7 +803,14 @@ static void test_gc_detach_torn_queue(void) {
 
 /* review low L4 dns_zone_image.c [3]: thaw_zone_arena() of an image with the zone's own ECS trusted-resolver list, with the Nth allocation failing, for
  * every N.  The thaw either fails or gives the zone its list: it must not succeed with the parsed list missing (the zone would fall back to the
- * server's trusted-resolver list). */
+ * server's trusted-resolver list).  0.8: and what comes of it after a change, the index with the order of the names that it knows, is the image of a full sort, or none. */
+static bool fi_rename_last(zone_arena_t *b) {
+    dns_record_t *const r = &b->records[b->count - 1];
+    r->name = arena_strdup(b, "a.fi.test.");
+    r->name_wire = NULL;
+    r->name_wire_len = 0;
+    return r->name != NULL;
+}
 static void test_fi_thaw_trusted_resolvers(void) {
     static char text[] = "$ORIGIN fi.test.\n$TTL 300\n@ SOA ns h 1 2 3 4 5\n@ NS ns\nns A 192.0.2.1\n";
     zone_arena_t a;
@@ -831,20 +838,35 @@ static void test_fi_thaw_trusted_resolvers(void) {
     memset(&v, 0, sizeof(v));
     v.image = a.image;
 
-    unsigned thawed = 0, refused = 0;
+    zone_arena_t w;
+    zone_arena_init(&w);
+    assert(thaw_zone_arena(&v, &w) == 0 && fi_rename_last(&w));
+    zone_arena_free_sorted_indexes(&w);
+    assert(build_zone_index(&w, true) == 0);
+    zone_image_t *const want = zone_image_freeze(&w, "fi.test.");
+    assert(want);
+    zone_arena_destroy(&w);
+
+    unsigned thawed = 0, refused = 0, made = 0, not_made = 0;
     FI_SWEEP({
         zone_arena_t b;
         zone_arena_init(&b);
         if (thaw_zone_arena(&v, &b) == 0) {
             assert(b.bind_ecs_trusted_resolver_count == 2 && b.bind_ecs_trusted_resolvers_parsed != NULL);
             thawed++;
+            zone_image_t *const next = fi_rename_last(&b) && build_zone_index(&b, true) == 0 ? zone_image_freeze(&b, "fi.test.") : NULL;
+            assert(!next || (next->total_size == want->total_size && memcmp(next, want, want->total_size) == 0));
+            if (next) made++;
+            else not_made++;
+            zone_image_free(next);
         } else {
             refused++;
         }
         zone_arena_destroy(&b);
     });
     fi_reset();
-    assert(thawed >= 1 && refused >= 1);
+    assert(thawed >= 1 && refused >= 1 && made > 1 && not_made >= 1);
+    zone_image_free(want);
     zone_arena_destroy(&a);
     printf("  -> thaw with a failing allocation: %u thawed with the list, %u refused\n", thawed, refused);
 }

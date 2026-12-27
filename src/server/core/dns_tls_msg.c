@@ -12,6 +12,7 @@
 #include "dns_cidr.h"
 #include "dns_db_store.h"
 #include "dns_dynamic_update.h"
+#include "dns_update_queue.h"
 #include "dns_log.h"
 #include "dns_msg_serve.h"
 #include "dns_spin.h"
@@ -32,16 +33,10 @@
 #define WAITS_LARGE 8
 #define WAITS_LARGE_CONN 2                 /* of one connection: a few large queries must not take the places of everybody else's */
 #define SMALL 512
-#define UPDATES_MAX 64                     /* updates that wait or run (dns_tls_msg.h) */
-#define UPDATES_CONN 4
+#define UPDATES_CONN 4                     /* updates of a connection that wait or are being done (dns_tls_msg.h) */
 #ifdef KARIDNS_UNIT_TEST
-_Atomic int64_t g_tls_test_update_wait_ms = 120000;
-void (*g_tls_test_update_starts)(const tls_back_t *b, const tls_query_t *q);
-#define UPDATE_WAIT_MS atomic_load_explicit(&g_tls_test_update_wait_ms, memory_order_relaxed)
-#else
-#define UPDATE_WAIT_MS 120000
+void (*g_tls_test_update_renewed)(const tls_back_t *b, const tls_query_t *q);
 #endif
-#define UPDATE_NO 2048                     /* octets of the answer that says that it was not done: a header, a question, an OPT and a TSIG RR */
 #define BAD_MS 1000
 #define SAID_MS 60000
 #define KQ_TRIES 10
@@ -62,7 +57,8 @@ typedef struct {
 typedef struct {                           /* by slot, beside its tls_slot_t */
   msg_peer_t peer;
   uint32_t nwait, nlarge;                  /* places, and how many of them are large ones */
-  uint32_t nupdate;                        /* updates that wait or run */
+  uint32_t nupdate;                        /* updates that wait or are being done, */
+  uint64_t gen;                            /* and the connection that they are of (tls_query_t) */
 } client_t;
 
 /* What a transfer thread has of a channel.  The thread writes nothing here, and kd-tls only while no thread has the channel (tls_xfers_free()) */
@@ -71,16 +67,6 @@ typedef struct {
   tls_link_t *link;                        /* a user of it for as long as the thread runs */
   int kq;                                  /* made at the start and kept: the bell of the channel of every link that is there, and EVFILT_USER for the stop */
 } way_t;
-
-/* An UPDATE that may be done and waits for its turn */
-typedef struct update {
-  struct update *next;
-  async_io_task_t task;
-  tls_query_t q;
-  int64_t since_ms;
-  uint16_t nno;
-  uint8_t no[UPDATE_NO];                   /* "it was not done", signed when the request was */
-} update_t;
 
 typedef struct {
   worker_ctx_t *ctx;
@@ -102,10 +88,7 @@ typedef struct {
   place_t *place;
   uint32_t free_small, free_large;         /* index + 1 */
   tls_late_t *late;                        /* answers of the asynchronous threads, oldest first */
-  update_t *update_free, *update;          /* the updates that wait, oldest first */
-  uint32_t nupdate;                        /* those, and the one that runs */
-  bool update_runs, update_orphan;         /* one runs; and its connection is gone */
-  uint32_t update_slot;
+  tls_late_t *updates;                     /* those that the queue of the updates has (dns_update_queue.h) */
   tls_xfers_t x;                           /* the zone transfers */
   way_t way[TLS_XFER_CHANNELS];
   uint32_t x_tick;
@@ -142,16 +125,20 @@ static void late_free(tls_late_t *l) {
   free(l);
 }
 
+/* Is the connection of the update still there?  (Its slot can be somebody else's) */
+static bool update_is_open(const srv_t *s, const tls_late_t *l) { return l->q.epoch == s->b.epoch && s->cl[l->q.slot].nupdate > 0 && s->cl[l->q.slot].gen == l->q.gen; }
+
 /* The new ones behind those that wait for room */
 static void late_take(srv_t *s) {
   if (!atomic_load_explicit(&g_late, memory_order_relaxed)) return;
   tls_late_t *l = atomic_exchange_explicit(&g_late, NULL, memory_order_acquire), *in_order = NULL, **end = &s->late;
   while (l) {
     tls_late_t *const next = l->next;
-    if (l->update) {                       /* the next one can start, whether or not there is room for this answer */
-      if (!s->update_orphan) s->cl[s->update_slot].nupdate--;
-      s->update_runs = false;
-      s->nupdate--;
+    if (l->update) {                       /* its connection can send another one, whether or not there is room for this answer */
+      tls_late_t **p = &s->updates;
+      while (*p != l) p = &(*p)->next_update;
+      *p = l->next_update;
+      if (update_is_open(s, l)) s->cl[l->q.slot].nupdate--;
     }
     l->next = in_order;
     in_order = l;
@@ -224,103 +211,57 @@ static bool blackholed(srv_t *s, const struct sockaddr_storage *sa) {
   return drop;
 }
 
-/* ---- updates that wait for their turn ---- */
+/* ---- dynamic updates ---- */
 
-static bool updates_init(srv_t *s) {
-  update_t *const u = calloc(UPDATES_MAX, sizeof(*u));
-  for (int i = 0; u && i < UPDATES_MAX; i++) {
-    u[i].next = s->update_free;
-    s->update_free = &u[i];
+/* From the thread of the queue, once for each update */
+static void update_answer(update_place_t *p, uint8_t *full, int len, bool keep) {
+  (void)keep;
+  free(p->large);
+  tls_late_give(p->tls, len > 0 ? full + sizeof(udp_ipc_t) : NULL, len > 0 ? (size_t)len : 0);
+}
+
+/* The update has a place: what it needs goes along (the connection can end meanwhile).  false: no memory */
+static bool update_give(srv_t *s, const tls_query_t *q, update_place_t *u) {
+  tls_late_t *const l = calloc(1, sizeof(*l));
+  if (l && u->len > sizeof(u->own_msg)) u->large = malloc(u->len);
+  if (!l || (u->len > sizeof(u->own_msg) && !u->large)) {
+    free(l);
+    update_place_back(u);
+    return false;
   }
-  return u != NULL;
-}
-
-static void update_put_back(srv_t *s, update_t *u) {
-  free(u->task.req_buf);
-  u->task.req_buf = NULL;
-  u->next = s->update_free;
-  s->update_free = u;
-}
-
-/* The request is behind all that wait.  no: the answer for the case that it is not done */
-static void update_wait(srv_t *s, const tls_query_t *q, const async_io_task_t *task, const uint8_t *no, size_t nno, int64_t now) {
-  update_t *const u = s->update_free, **end = &s->update;
-  s->update_free = u->next;
-  u->next = NULL;
-  u->task = *task;
-  u->q = *q;
-  u->since_ms = now;
-  u->nno = (uint16_t)nno;
-  memcpy(u->no, no, nno);
-  while (*end) end = &(*end)->next;
-  *end = u;
-  s->nupdate++;
-  s->cl[q->slot].nupdate++;
-  (void)tls_back_renew(&s->b, q);          /* (it may have waited for its zone before) */
-}
-
-/* The oldest one is not done.  false: there is no room for the answer yet */
-static bool update_refuse(srv_t *s, const char *why) {
-  update_t *const u = s->update;
-  if (!tls_back_end(&s->b, &u->q, u->no, u->nno)) return false;
-  char zn[DNS_NAME_TEXT_SIZE];
-  logev_name_text(u->task.qname, zn, sizeof(zn));
-  logev_post(LOGC_UPDATE, LOG_LVL_WARNING, u->task.client_ip, u->task.client_port, "updating zone '%s/IN': update failed: %s (SERVFAIL)", zn, why);
-  atomic_fetch_add_explicit(&g_tls_shm->updates_refused, 1, memory_order_relaxed);
-  s->update = u->next;
-  s->nupdate--;
-  s->cl[u->q.slot].nupdate--;
-  update_put_back(s, u);
+  uint8_t *const m = u->large ? u->large : u->own_msg;
+  memcpy(m, u->msg, u->len);
+  u->msg = m;
+  u->own_peer = *u->peer;
+  u->peer = &u->own_peer;
+  u->tls = l;
+  u->answer = update_answer;
+  l->q = *q;
+  l->update = true;
+  l->next_update = s->updates;
+  s->updates = l;
+  client_t *const c = &s->cl[q->slot];
+  c->nupdate++;
+  c->gen = q->gen;
+  update_queue(u);
   return true;
 }
 
-/* Those whose time is up, and the next one's turn */
-static void updates(srv_t *s, int64_t now) {
-  while (s->update && now - s->update->since_ms >= UPDATE_WAIT_MS && update_refuse(s, "it waited too long for its turn")) {
-  }
-  while (s->update && !s->update_runs) {
-    update_t *const u = s->update;
-    tls_late_t *const l = calloc(1, sizeof(*l));
-    if (l) {
-      l->q = u->q;
-      l->update = true;
-      u->task.tls = l;
-      (void)tls_back_renew(&s->b, &u->q);
-    }
+/* They wait for their turn, or are done, for as long as it takes: that is no query that the Backend has forgotten (TLS_QUERY_TICKS) */
+static void updates_renew(srv_t *s) {
+  for (const tls_late_t *l = s->updates; l; l = l->next_update) {
+    (void)tls_back_renew(&s->b, &l->q);
 #ifdef KARIDNS_UNIT_TEST
-    if (l && g_tls_test_update_starts) g_tls_test_update_starts(&s->b, &u->q);
+    if (g_tls_test_update_renewed) g_tls_test_update_renewed(&s->b, &l->q);
 #endif
-    if (l && enqueue_async_io_task(&u->task) == ASYNC_ADMIT_OK) {      /* (it has the copy of the message now) */
-      s->update_runs = true;
-      s->update_orphan = false;
-      s->update_slot = u->q.slot;
-      s->update = u->next;
-      u->task.req_buf = NULL;
-      update_put_back(s, u);
-      return;
-    }
-    free(l);
-    if (!update_refuse(s, "the asynchronous threads take no more")) return;
   }
 }
 
-/* The connection of slot is over: nothing of it waits any more.  An update that runs is finished */
+/* The connection of slot is over: nothing of it waits any more.  Its updates are done all the same, as over TCP */
 static void client_gone(srv_t *s, uint32_t slot) {
   for (uint32_t i = 0; s->cl[slot].nwait > 0 && i < WAITS_SMALL + WAITS_LARGE; i++) {
     if (s->place[i].used && s->place[i].q.slot == slot) place_free(s, &s->place[i]);
   }
-  if (s->cl[slot].nupdate == 0) return;
-  for (update_t **p = &s->update; *p;) {
-    update_t *const u = *p;
-    if (u->q.slot != slot) {
-      p = &u->next;
-      continue;
-    }
-    *p = u->next;
-    s->nupdate--;
-    update_put_back(s, u);
-  }
-  if (s->update_runs && s->update_slot == slot) s->update_orphan = true;
   s->cl[slot].nupdate = 0;
 }
 
@@ -501,11 +442,11 @@ static void query(srv_t *s, const tls_query_t *q, place_t *w, uint8_t *msg, uint
   msg_state_t none = { .slot = UINT32_MAX };
   msg_state_t *const st = w ? &w->st : &none;
   const bool again = w && w->used;
-  async_io_task_t task;                    /* (written for MSG_TAKEN only) */
+  async_io_task_t task;                    /* (written for MSG_TAKEN and MSG_UPDATE only) */
   int alen = 0;
   if (!again) msg_state_reset(st);
   st->parked = false;
-  s->env.update_room = s->nupdate < UPDATES_MAX && s->cl[q->slot].nupdate < UPDATES_CONN;
+  update_who(s->cl[q->slot].nupdate < UPDATES_CONN ? UPDATE_HANDED_OVER : UPDATE_REFUSED);
   s->env.tls_version = s->slot[q->slot].version;
   s->env.tls_dot = s->slot[q->slot].flags & TLS_READY_ALPN_DOT;
   s->env.cert = (xfr_cert_t){ .shown = s->slot[q->slot].flags & TLS_READY_CLIENT_CERT, .set = s->slot[q->slot].set, .listener = &g_tls_listen_addr[s->slot[q->slot].listener] };
@@ -536,15 +477,11 @@ static void query(srv_t *s, const tls_query_t *q, place_t *w, uint8_t *msg, uint
       if (tls_back_end(&s->b, q, NULL, 0)) return;
       break;
     case MSG_TAKEN:
-      if (!task.update_at) {
-        give_away(s, q, &task);
-      } else if (alen <= UPDATE_NO) {
-        update_wait(s, q, &task, s->env.res_buf, (size_t)alen, dns_mono_ms());
-      } else {                             /* (cannot be) */
-        free(task.req_buf);
-        (void)tls_back_end(&s->b, q, s->env.res_buf, (size_t)alen);
-      }
+      give_away(s, q, &task);
       return;
+    case MSG_UPDATE:
+      if (update_give(s, q, task.update) || tls_back_end(&s->b, q, NULL, 0)) return;      /* (no memory: nothing is said, as past the quota) */
+      break;
     default: break;
   }
   tls_back_close(&s->b, q->slot, q->gen);  /* malformed, or no memory */
@@ -711,12 +648,12 @@ static int64_t turn(srv_t *s, bool new_links) {
     s->x_tick = s->b.tick;
     const tls_broken_t bad = tls_xfers_tick(&s->x, s->x_tick);
     if (bad != TLS_OK) tls_back_break(&s->b, bad);
+    updates_renew(s);
   }
   if (s->b.wake) ring_bell(s, TLS_WANT_DATA | TLS_WANT_ROOM);
   const bool more = link_frames(s);
   parked(s);
   late_answers(s);
-  if (s->nupdate > 0) updates(s, dns_mono_ms());
   ring_bell(s, TLS_WANT_DATA);
   if (s->b.broken) link_broken(s, now);
   accept_some(s, now);
@@ -733,7 +670,6 @@ static int64_t turn(srv_t *s, bool new_links) {
     }
     sooner(&ms, s->bad_ms + BAD_MS - now);
   }
-  if (s->update && s->update->since_ms + UPDATE_WAIT_MS > now) sooner(&ms, s->update->since_ms + UPDATE_WAIT_MS - now);      /* (one whose time is up waits for room in the ring: the bell says so) */
   if (s->resting) sooner(&ms, s->window_ms + INTAKE_MS - now);
   if (s->park.nwait > 0) sooner(&ms, s->park.nunsent ? 1 : park_next_deadline_ms(&s->park, now));      /* (nunsent: a request that a full ring refused is made again) */
   return ms;
@@ -746,7 +682,7 @@ static bool srv_init(srv_t *s, worker_ctx_t *ctx) {
   s->slot = calloc(s->nslot, sizeof(tls_slot_t));
   s->cl = calloc(s->nslot, sizeof(client_t));
   s->env = (msg_env_t){ .ctx = ctx, .park_timeout_ms = PARK_DEFAULT_TIMEOUT_MS, .res_buf = malloc(TLS_FRAME_MAX), .cc = calloc(1, sizeof(compress_ctx_t)), .kq = -1 };
-  if (s->kq < 0 || !s->slot || !s->cl || !s->env.res_buf || !s->env.cc || g_tls_ctl_fd < 0 || g_tls_req_fd < 0 || !updates_init(s) || !ways_init(s)) return false;
+  if (s->kq < 0 || !s->slot || !s->cl || !s->env.res_buf || !s->env.cc || g_tls_ctl_fd < 0 || g_tls_req_fd < 0 || !ways_init(s)) return false;
   s->env.updates_refused = &g_tls_shm->updates_refused;
   s->env.xfr_channel = xfer_channel;
   s->env.xfr_arg = s;
@@ -785,7 +721,6 @@ void *tls_thread_func(void *arg) {
   logev_set_thread_sink(qlog_event_sink, ctx);
   store_reader_nosleep(true);              /* (as a worker: the zone store never makes this thread sleep) */
   (void)store_reader_nofault_init();
-  update_not_here();
   const bool ok = s && srv_init(s, ctx);
   if (!ok && g_tls_may_miss) {
     tls_off("its thread cannot start (no memory or no descriptor left?)");

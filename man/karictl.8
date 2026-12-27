@@ -334,13 +334,14 @@ not done now. \fBreload\fR and \fBreconfig\fR first wait for such readers as
 long as they last in normal operation: the longest \fBprogram\-timeout\fR or
 \fBforward\-timeout\fR of the configuration plus 0.5 s, at least 1 s and at most
 5 s (a worker that waits for a program zone's plugin or a forward zone's
-forwarders reads the configuration meanwhile). Only a reader that stays longer
-gives this reply, within that time. The server then applies the reload by
-itself, with what the command was to do (\fBreload\fR: every zone file and the
-request to the database loader), within a second of the reader leaving; the log
-says when (\fBThe postponed reload was applied\fR). karictl exits with status 3
-for this reply, as for every \fBERROR\fR. A zone transfer that waits for a slow
-client is not such a reader.
+forwarders reads the configuration meanwhile); 5 s while a dynamic update is
+being done, which takes a second or more in a zone of some hundred thousand
+records. Only a reader that stays longer gives this reply, within that time. The
+server then applies the reload by itself, with what the command was to do
+(\fBreload\fR: every zone file and the request to the database loader), within a
+second of the reader leaving; the log says when (\fBThe postponed reload was
+applied\fR). karictl exits with status 3 for this reply, as for every
+\fBERROR\fR. A zone transfer that waits for a slow client is not such a reader.
 .PP
 Every \fBERROR\fR reply makes \fBkarictl\fR exit with status 3.
 .RE
@@ -558,14 +559,19 @@ while the checkpoint that ends it cannot be written: an alert) and
 \fBkaridns_store_fill_since_seconds\fR (since when, unix time; 0 when it is on
 disk); in JSON \fBstore_fill\fR (\fBnone\fR: no store, \fBon\-disk\fR,
 \fBrunning\fR, \fBending\fR or \fBblocked\fR) and
-\fBstore_fill_since\fR. \fBkaridns_db_start_dropped_total\fR is the sum of
-counters that several threads write: a read that races the end of the start may
-differ by a few queries from the number the end line \fB[DB] starting
-ended ...\fR and the later reads give, which are fixed. The queries and replies
-that were lost between the routers and the workers (\fBipcstats\fR below) are in
-the server part too:
-\fBkaridns_ipc_events_total{event="router.worker.dropped_full"}\fR and the other
-events of \fBipcstats\fR (the name without the \fBipc.\fR prefix;
+\fBstore_fill_since\fR. Dynamic updates over UDP and TCP (0.8): the gauges
+\fBkaridns_updates_waiting\fR and \fBkaridns_updates_running\fR, and the counter
+\fBkaridns_updates_total\fR with \fBresult\fR \fBdone\fR (whatever the answer),
+\fBdropped\fR (past \fBupdate\-quota\fR) or \fBexpired\fR (answered with
+SERVFAIL because it had waited for two minutes; one that would have been refused
+by then in any case is \fBdone\fR); in JSON
+\fBupdates\fR. \fBkaridns_db_start_dropped_total\fR is the sum of counters that
+several threads write: a read that races the end of the start may differ by a
+few queries from the number the end line \fB[DB] starting ended ...\fR and the
+later reads give, which are fixed. The queries and replies that were lost
+between the routers and the workers (\fBipcstats\fR below) are in the server
+part too: \fBkaridns_ipc_events_total{event="router.worker.dropped_full"}\fR and
+the other events of \fBipcstats\fR (the name without the \fBipc.\fR prefix;
 \fBrouter.worker.spilled\fR is not a loss), in JSON \fBipc\fR
 \fB{"router.worker.spilled":N, ...}\fR. They are left out when the server does
 not know \fBipcstats\fR. Queries that no zone answered (REFUSED for a name
@@ -880,8 +886,8 @@ most). \fBkaridns_transfers_out_total{proto="tls"}\fR in \fBstats\fR counts what
 became of them
 T}
 \&\fBtls.updates_refused\fR	T{
-dynamic updates answered with SERVFAIL because too many waited, or one waited
-too long
+dynamic updates answered with SERVFAIL because 4 others of their connection
+waited
 T}
 \&\fBtls.memory_closes\fR	T{
 connections closed because too many answers waited for clients that do not read
