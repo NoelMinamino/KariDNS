@@ -23,6 +23,7 @@
 #   I  SIGHUP, SIGTERM while a zone is signed (finished first, exit 0), kill -9 (the work directory stays, without a key file; the next start wipes it);
 #   K  ZONEMD (RFC 8976) for a zone with zonemd = sha384, taken out again with zonemd = off;
 #   J  karidns-signer --check.
+# SG_STORE=on (tests/run_signer_store_test.sh) runs the server with a zone store and, instead of A to K, the scenarios S of sg_phase_store.
 # Runs as any user; the parts that need a server (D, and the reloads) need root and are SKIPped otherwise.  SKIP (exit 0) when node 22.13 or newer,
 # the sqlite3 command line tool or a binary is missing.  About 4 minutes.
 set -u
@@ -59,6 +60,7 @@ trap cleanup EXIT
 trap "exit 130" INT TERM
 . "$ROOT/tests/lib/signer_lib.sh"
 
+NAME=run_signer_test; [ "${SG_STORE:-}" = on ] && NAME=run_signer_store_test
 PASS=0; FAILS=0
 PORT=$(kari_port 0 $((20000 + $$ % 20000)))
 SECRET="dGVzdC1zZWNyZXQtMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3"
@@ -84,6 +86,7 @@ printf 'socket "%s";\nkey "karictl" { algorithm hmac-sha256; secret "%s"; };\n' 
 SG_DBCONF="database = sqlite3
 sqlite-file = $DB
 karictl-config = $T/signer-karictl.conf"
+[ "${SG_STORE:-}" = on ] && sg_store_tools
 sg_make_tools
 SG_ZONES="[zone roll.test]
 zonemd = sha384
@@ -112,7 +115,7 @@ if [ $SERVER = 1 ]; then
     cat > "$T/s.conf" <<EOF
 options {
     user "nobody"; pid-file "none"; listen-on { 127.0.0.1; }; port $PORT;
-    database { driver sqlite3; database-file "$DB"; loader-user "nobody"; loader-path "$T/karidns-dbloader"; db-reload-timeout 10; auto-reload yes; poll-interval 1; coalesce 300; };
+    database { driver sqlite3; database-file "$DB"; loader-user "nobody"; loader-path "$T/karidns-dbloader"; db-reload-timeout 10; auto-reload yes; poll-interval 1; coalesce 300; ${SG_STORE:+store "$T/store";} };
 };
 key "signer" { algorithm hmac-sha256; secret "$SSECRET"; };
 control-channel { socket "$T/ctl.sock"; secret "$SECRET"; keys { "signer" read-only yes allow-commands { reload-zone; }; }; };
@@ -125,6 +128,10 @@ EOF
 fi
 
 # --- the scenarios ---------------------------------------------------------------------------------------------------------------------------
+if [ "${SG_STORE:-}" = on ]; then
+    [ $SERVER = 1 ] || { echo "SKIP: the scenarios with a zone store need a server (root)"; exit 0; }
+    sg_phase_store
+else
 sg_phase_algorithms
 sg_phase_own_writes
 sg_phase_changed
@@ -149,12 +156,13 @@ if [ $SERVER = 1 ]; then
 else
     echo "  SKIP: no server"
 fi
+fi
 sg_stop
 if [ $SERVER = 1 ] && grep -q "killed by signal\|AddressSanitizer\|ThreadSanitizer" "$T/server.log"; then fail "the server or the loader crashed"; fi
 sg_no_bind
 if grep -q "unexpected error\|Unhandled\|TypeError" "$SG_LOG"; then fail "the signer logged an unexpected error" "$(grep 'unexpected error\|Unhandled\|TypeError' "$SG_LOG" | head -5)"; else pass "no unexpected error in the signer's log"; fi
 
 echo
-if [ "$FAILS" -eq 0 ]; then echo "=== run_signer_test: all $PASS checks passed ==="; exit 0; fi
-echo "=== run_signer_test: $FAILS check(s) FAILED ($PASS passed) ==="
+if [ "$FAILS" -eq 0 ]; then echo "=== $NAME: all $PASS checks passed ==="; exit 0; fi
+echo "=== $NAME: $FAILS check(s) FAILED ($PASS passed) ==="
 exit 1

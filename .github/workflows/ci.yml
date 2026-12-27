@@ -563,6 +563,7 @@ jobs:
     name: Build & Smoke Test dag on Windows (MSYS2 UCRT64)
     if: github.event_name != 'schedule' && github.event.action != 'labeled'
     runs-on: windows-latest
+    timeout-minutes: 20   # (4 minutes as a rule; a run of 2026-12-27 stood still for 50 in the dnsqps step, and its log is only there when the job has ended)
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -648,6 +649,7 @@ jobs:
           DAG=./dag.exe KARIDNS_TEST_REQUIRE=1 KARIDNS_TEST_NO_DIG=1 sh tests/run_dag_idn_test.sh
 
       - name: Build and test dnsqps.exe, build dnsswarm.exe
+        timeout-minutes: 12
         shell: msys2 {0}
         run: |
           sh tests/run_ci_dnsqps.sh --no-unit

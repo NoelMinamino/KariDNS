@@ -6,7 +6,7 @@
 # cookie, and the query repeated with that cookie is answered over UDP.  ANY over TCP is answered as before, with
 # minimal-any no (all RRsets) and the default, yes since 0.7 (HINFO "RFC8482", RFC 8482 section 4.2).
 # RRSIG: FORMERR with EDE 30 Invalid Query Type, the question echoed, over UDP and TCP, DO=0 and DO=1, at a CNAME
-# owner, for a tinydns zone and for a name in no zone (BIND 9.20.31 lib/ns/query.c ns_query_start()).
+# owner, for a tinydns zone and for a name in no zone (BIND 9.20.32 lib/ns/query.c ns_query_start()).
 # NXNAME (RFC 9824 3.5): FORMERR with EDE 30 for this server's own data; a forward zone relays it as it comes.
 # answer-rrsig-queries yes keeps the 0.6 answer: the name's RRSIG RRset (at a CNAME owner its own, RFC 4035 2.5).
 # The RRSIG records of the zone are not checked by anyone here (no validation), so the zone needs no real signing.

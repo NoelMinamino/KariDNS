@@ -544,7 +544,8 @@ static int g_tcp_waiting;           /* in all lists */
 
 #ifdef KARIDNS_UNIT_TEST
 int64_t g_notify_test_ahead_ms;                          /* tests: the clock of the lists is so much ahead */
-static int64_t tcp_now(void) { return dns_mono_ms() + g_notify_test_ahead_ms; }
+int64_t g_notify_test_stands_ms;                         /* tests: not 0: the clock of the lists stands here, only g_notify_test_ahead_ms moves it */
+static int64_t tcp_now(void) { return (g_notify_test_stands_ms ? g_notify_test_stands_ms : dns_mono_ms()) + g_notify_test_ahead_ms; }
 #else
 static int64_t tcp_now(void) { return dns_mono_ms(); }
 #endif

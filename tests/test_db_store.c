@@ -9560,14 +9560,17 @@ static void fill_thr_tests(void) {
     extern int64_t db_ingest_test_kick_pause(void);
     CHECK_MSG(db_ingest_test_kick_pause() == 0, "a change does not end the pause of a round with failures: %lld ms are left", (long long)db_ingest_test_kick_pause());
     store_lookup_t k0 = lk_stats();
+    int64_t ev0 = mono_ms();
     CHECK(db_ingest_test_fill_thr_ev(0, S) == 0);                        /* (the hold is closed: reason 0) */
     k = lk_stats();
-    CHECK(k.fill_throttled_ck_ms - k0.fill_throttled_ck_ms >= 1000 && k.fill_throttled_ck_ms - k0.fill_throttled_ck_ms < 1500);
+    /* (the second set back, and at most the time of the call more: no fixed bound, which a loaded host does not keep) */
+    CHECK(k.fill_throttled_ck_ms - k0.fill_throttled_ck_ms >= 1000 && k.fill_throttled_ck_ms - k0.fill_throttled_ck_ms <= (uint64_t)(1000 + (mono_ms() - ev0) + 2));
     CHECK(k.fill_throttled_ms - k0.fill_throttled_ms <= k.fill_throttled_ck_ms - k0.fill_throttled_ck_ms + 1 && k.fill_throttled_ms - k0.fill_throttled_ms + 1 >= k.fill_throttled_ck_ms - k0.fill_throttled_ck_ms);   /* (the same time, to the ms each counter rounds down to) */
     k0 = k;
+    ev0 = mono_ms();
     CHECK(db_ingest_test_fill_thr_ev(1, S) == 2);                        /* (FILL_THR_OTHER: held for the queries from now on) */
     k = lk_stats();
-    CHECK(k.fill_throttled_ck_ms - k0.fill_throttled_ck_ms >= 1000 && k.fill_throttled_ck_ms - k0.fill_throttled_ck_ms < 1500);   /* (the second the checkpoint alone held it) */
+    CHECK(k.fill_throttled_ck_ms - k0.fill_throttled_ck_ms >= 1000 && k.fill_throttled_ck_ms - k0.fill_throttled_ck_ms <= (uint64_t)(1000 + (mono_ms() - ev0) + 2));   /* (the second the checkpoint alone held it) */
 }
 
 /* ---------------------------------------------------------------- M1: the lock file of the directory */

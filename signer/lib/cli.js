@@ -9,7 +9,7 @@ import { runChild, clip } from '../../node/lib/run.js';
 import { createLogger } from '../../node/lib/log.js';
 import { checkWorkDir, wipeStale } from './workdir.js';
 import { Daemon } from './daemon.js';
-import { signZone } from './pipeline.js';
+import { signZone, reloadZone } from './pipeline.js';
 import { SqliteDb } from './db_sqlite.js';
 import { loadSqlite } from '../../node/lib/sqlite.js';
 import { PgDb } from './db_pg.js';
@@ -301,7 +301,7 @@ export async function main(argv, io = {}) {
     run: runChild,
   };
   daemon = new Daemon({
-    db, ctx, sign: signZone, log, clock: () => Math.floor(Date.now() / 1000), sleep: sleepMs,
+    db, ctx, sign: signZone, reload: reloadZone, log, clock: () => Math.floor(Date.now() / 1000), sleep: sleepMs,
     changePollMs: s.database === 'pg' ? 30000 : 2000,
   });
   const onTerm = () => { log.info('stopping: the running zones are finished first'); resolveDone(0); };

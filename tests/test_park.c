@@ -954,9 +954,10 @@ static void test_claims(void) {
 }
 
 /* ------------------------------------------------------------------ 0.7 store: the park table of a worker is indexed (hash by zone, wheel of deadlines, done list), O(1) per operation */
-static double mono_s(void) {
+/* the CPU time of this thread: what the calls cost, whatever else the host runs */
+static double cpu_s(void) {
   struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
   return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
@@ -971,7 +972,7 @@ static void test_indexed_table(void) {
   char zn[40];
   /* a full table of 16384 queries, 8192 zones, two queries each: every operation on a zone is a step in its own chain, not a walk of the table (a scan of 16384 entries of 4.4 KB for each of
    * the 32768 calls below took tens of seconds) */
-  double t0 = mono_s();
+  double t0 = cpu_s();
   for (int i = 0; i < N; i++) {
     snprintf(zn, sizeof(zn), "z%d.test.", i / 2);
     CHECK(park_udp(&t, 1000, 1500, "v0", zn, 3, &ipc, pay, sizeof(pay)) >= 0);
@@ -997,8 +998,8 @@ static void test_indexed_table(void) {
   CHECK(park_expire(&t, 1800) == N / 2 && t.nwait == 0 && t.nready == N / 2);                 /* (the rest run out of time, in one pass over the wheel) */
   while ((d = park_next_done(&t))) park_release(&t, d);
   CHECK(t.nfree == N && t.nready == 0);
-  const double took = mono_s() - t0;
-  printf("  %d queries parked, asked for, woken and timed out in %.3f s\n", N, took);
+  const double took = cpu_s() - t0;
+  printf("  %d queries parked, asked for, woken and timed out in %.3f s of CPU\n", N, took);
   CHECK(took < 3.0);
   park_free(&t);
 

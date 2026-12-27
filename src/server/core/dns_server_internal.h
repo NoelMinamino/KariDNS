@@ -2451,7 +2451,7 @@ void fill_observatory_snapshot(const zone_db_entry_t *e, server_config_t *cfg,
                                zone_observatory_snapshot_t *out);
 const char *find_configured_domain(const char *arg, char *out_buf, size_t out_size);
 void setup_udp_socket_buffers(int fd, int desired_rcv, int desired_snd);
-void backend_sig_handler(int sig);
+void backend_sig_handler(int sig, siginfo_t *si, void *uc);
 void supervisor_sig_handler(int sig);
 void cleanup_pid_file(void);
 int manager_child_slot(pid_t pid, pid_t backend_pid, const pid_t *router_pids, int nrouters, char *kid, size_t cap);

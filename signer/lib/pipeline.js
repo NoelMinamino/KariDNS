@@ -1,6 +1,6 @@
 // One zone, and the two key requests.  signZone() never throws: every outcome is a value.
 //
-//   { status: 'signed', serial, minExpire, writeId, generation, durationMs, request, warnings }    request: null, or { state, message } for the key request this run answers
+//   { status: 'signed', serial, minExpire, writeId, generation, durationMs, request, warnings, reload }    request: null, or { state, message } for the key request this run answers
 //   { status: 'changed' }   karidns-zone found the zone changed since the export (exit status 3): sign again
 //   { status: 'busy' }      karidns-zone found the zone locked or the database busy (exit status 4): try again soon
 //   { status: 'locked' }    another signer instance holds the zone
@@ -26,6 +26,7 @@ import { setTimeout as sleepMs } from 'node:timers/promises';
 import { canonicalZone } from '../../node/lib/names.js';
 import { zoneSettings } from './config.js';
 import { algorithmText, checkKey, keptMessage, keyRecords, parseKeyInfo, parseNewKey, STORED_KEYS } from './keys.js';
+import { Served } from './served.js';
 import { makeZoneDir, wipeDir } from './workdir.js';
 import { clip } from '../../node/lib/run.js';
 import { checkArgv, dnskeyArgv, exportArgv, importArgv, keygenArgv, parseNsec3param, reloadArgv, signzoneArgv } from './argv.js';
@@ -53,22 +54,16 @@ export const KEY_RETRY_DELAYS = [1, 2, 4, 8, 16, 32, 60, 60, 60, 60, 60, 60, 60,
 
 // the apex DNSKEY lines of an export: `@ [ttl] [IN] DNSKEY ...` (the exporter writes one record per line, the apex as @)
 const APEX_DNSKEY = /^@\s+(?:[0-9]+\s+)?(?:IN\s+)?DNSKEY\s(?:\s*[0-9]+\s+[0-9]+\s+([0-9]+)\s)?/i;
-// the signatures of the apex SOA and DNSKEY RRsets: they tell which keys signed the zone the last time (type, algorithm, original TTL, inception, key tag)
-const APEX_SIG = /^@\s+(?:[0-9]+\s+)?(?:IN\s+)?RRSIG\s+(SOA|DNSKEY)\s+([0-9]+)\s+[0-9]+\s+([0-9]+)\s+[0-9]+\s+([0-9]+)\s+([0-9]+)\s/i;
-
-// YYYYMMDDHHMMSS of an RRSIG (RFC 4034 section 3.2) -> epoch seconds, 0 when it is none
-const sigTime = (s) => {
-  const m = /^([0-9]{4})([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})$/.exec(s);
-  return m ? Date.UTC(m[1], m[2] - 1, m[3], m[4], m[5], m[6]) / 1000 : 0;
-};
+// the signatures of the apex SOA and DNSKEY RRsets: they tell which keys signed the zone the last time (type, algorithm, original TTL, key tag)
+const APEX_SIG = /^@\s+(?:[0-9]+\s+)?(?:IN\s+)?RRSIG\s+(SOA|DNSKEY)\s+([0-9]+)\s+[0-9]+\s+([0-9]+)\s+[0-9]+\s+[0-9]+\s+([0-9]+)\s/i;
 
 // The export without its DNSKEY records, followed by the DNSKEY line of every key the zone has (active or published): karidns-signzone sign (as dnssec-signzone 9.20) reads the
 // keys of the zone from the DNSKEY RRset of the input, and a key that was removed from cryptokeys must not stay in the zone.  Returns what the zone was
 // signed with: { dropped: the number of DNSKEY lines, algorithms: a Set of their algorithms, SOA, DNSKEY: Map "<algorithm>+<key tag>" -> number of signatures of that RRset,
-// cached: the time (epoch) from which no cache has an older DNSKEY RRset than the one of the export: its newest signature plus its TTL }.
+// ttl: the TTL of the DNSKEY RRset }.
 export async function prepareInput(src, dst, dnskeyLines) {
   const fh = await fsp.open(dst, 'wx', 0o600);              // exclusive: never into an existing file or through a link
-  const was = { dropped: 0, algorithms: new Set(), SOA: new Map(), DNSKEY: new Map(), cached: 0 };
+  const was = { dropped: 0, algorithms: new Set(), SOA: new Map(), DNSKEY: new Map(), ttl: 0 };
   async function* filter(source) {
     const rl = readline.createInterface({ input: Readable.from(source), crlfDelay: Infinity });
     for await (const line of rl) {
@@ -82,10 +77,9 @@ export async function prepareInput(src, dst, dnskeyLines) {
         m = APEX_SIG.exec(line);
         if (m) {
           const by = was[m[1].toUpperCase()];
-          const id = `${Number(m[2])}+${Number(m[5])}`;
+          const id = `${Number(m[2])}+${Number(m[4])}`;
           by.set(id, (by.get(id) ?? 0) + 1);
-          // (karidns-signzone's inception is an hour before the signing)
-          if (by === was.DNSKEY) was.cached = Math.max(was.cached, sigTime(m[4]) + 3600 + Number(m[3]));
+          if (by === was.DNSKEY) was.ttl = Math.max(was.ttl, Number(m[3]));
         }
       }
       yield `${line}\n`;
@@ -141,14 +135,14 @@ export function signingKeys(keys, was) {
 
 // The mode of the run, and whether the zone is signed anew in it (--no-reuse) -> { mode, anew }.  When the KSKs signed everything until now (a KSK has signed the SOA RRset) and every algorithm
 // has a ZSK again, the KSKs go on signing everything (csk) until every ZSK has signed the zone and the DNSKEY RRset with these ZSKs was served for its TTL: before, a cache may have a DNSKEY
-// RRset without the ZSK, and needs a signature of the KSK over every RRset, also over a new one.  Then the zone is signed anew, once: a key makes the signatures it has made again when they
+// RRset without the ZSK, and needs a signature of the KSK over every RRset, also over a new one (cached: the time from which none has, served.js).  Then the zone is signed anew, once: a key makes the signatures it has made again when they
 // are due, whatever its role is (as dnssec-signzone does), so the KSKs would go on for ever.  (Two keys may have one key tag: the signatures are counted.)
-export function signingPlan(signers, was, now) {
+export function signingPlan(signers, was, now, cached) {
   const mode = signingMode(signers);
   const zsks = signers.filter((k) => k.flags === 256).map(keyId);
   const more = (id) => (was.SOA.get(id) ?? 0) > zsks.filter((z) => z === id).length;
   if (mode !== 'split' || !signers.some((k) => k.flags === 257 && more(keyId(k)))) return { mode, anew: false };
-  return now >= was.cached && zsks.every((id) => was.SOA.has(id)) ? { mode, anew: true } : { mode: 'csk', anew: false };
+  return now >= cached && zsks.every((id) => was.SOA.has(id)) ? { mode, anew: true } : { mode: 'csk', anew: false };
 }
 
 // the keys a request of kind enable asks for: a CSK, or a KSK and a ZSK
@@ -311,6 +305,8 @@ export async function signZone(ctx, job) {
   }
 }
 
+const epoch = (ctx) => (ctx.clock ? ctx.clock() : Math.floor(Date.now() / 1000));
+
 async function runZone(ctx, job, zone, settings, dir, t0) {
   const { db } = ctx;
   const req = job.request ?? null;
@@ -391,7 +387,18 @@ async function signRun(ctx, job, zone, settings, dir, t0, st) {
   if (r.code !== 0) throw fail(toolMessage('karidns-zone export', r));
   const was = await prepareInput(exp, inp, keys.map((k) => k.dnskey));
   const { signers, notices } = signingKeys(keys, was);
-  const { mode, anew } = signingPlan(signers, was, Math.floor(t0 / 1000));
+  // the DNSKEY RRset of this run, and since when the servers have it (needed when the key-signing keys sign everything and shall stop: the plan is "csk" though the keys could split the work)
+  const served = ctx.served ?? new Served();
+  const dnskeys = keys.map((k) => k.dnskey).sort().join('');
+  if (cfgDb.database === 'pg' && served.zones.has(job.domainId)) {
+    try { await served.ask(ctx.db, () => epoch(ctx)); } catch (e) { ctx.log.warn(`${zone}: the state of the servers cannot be read: ${clip(e.message, 300)}`); }
+  }
+  const { mode, anew } = signingPlan(signers, was, epoch(ctx), served.cached(job.domainId, dnskeys));
+  const waiting = mode === 'csk' && signingMode(signers) === 'split';
+  const behind = waiting ? served.waitsFor(job.domainId, dnskeys) : null;
+  if (behind?.length > 0) {
+    notices.push(`a key rollover waits: the key-signing keys sign every RRset until every server has the DNSKEY RRset, and karidns_server_status has no reload of it by ${clip(behind.join(', '), 200)} (delete the row of a server that is gone)`);
+  }
   warnings.push(...notices);
 
   const signArgv = signzoneArgv({
@@ -440,34 +447,56 @@ async function signRun(ctx, job, zone, settings, dir, t0, st) {
   }
   // from here on the zone is signed: whatever goes wrong now is a warning, the run has succeeded
   ctx.ownWrites?.add(writeId);
+  if (waiting) served.signed(job.domainId, zone, dnskeys, was.ttl);
+  else served.forget(job.domainId);
 
+  let reload = null;
   // PostgreSQL: import --signer --reload has put the reload request in the transaction of the signature; SQLite3 has no request table
   if (cfgDb.database === 'sqlite3') {
-    const w = await reloadZone(ctx, zone, dir);
-    if (w) warnings.push(w);
+    // (the state first: the server compares it with the zone, and would hold the new version as not signed yet)
+    try {
+      await ctx.db.recordSigned(job.domainId, sg.serial, generation);
+    } catch (e) {
+      warnings.push(`the signature of ${zone} was not recorded before the reload, so the server may keep the old version: ${clip(e.message, 300)}`);
+    }
+    reload = await reloadZone(ctx, { domainId: job.domainId, zone, generation }, dir);
+    if (reload.warning) warnings.push(reload.warning);
   }
 
   let message = 'signing enabled with the zone\'s keys';
   if (generated.length) message = `signing enabled: ${generated.map((g) => `key ${g.tag} (algorithm ${g.algorithm}, flags ${g.flags})`).join(', ')}`;
   else if (st.kept) message = `signing enabled with the keys an earlier try stored (cryptokeys ${st.kept.join(',')})`;
   else if (meta.signer) message = 'the zone was signed already';
-  return { status: 'signed', serial: sg.serial, minExpire, writeId, generation, durationMs: Date.now() - t0, request: req ? { state: 'done', message } : null, warnings, notice: notices.length > 0 ? clip(notices.join('; ')) : null };
+  return { status: 'signed', serial: sg.serial, minExpire, writeId, generation, durationMs: Date.now() - t0, request: req ? { state: 'done', message } : null, warnings, reload, notice: notices.length > 0 ? clip(notices.join('; ')) : null };
 }
 
 // SQLite3: ask the server to read the zone again through karictl and the restricted key of the signer (PostgreSQL: import --signer --reload puts the reload
-// request in the transaction of the signature).  A failure is a message (the zone is signed; the server serves the old version until the next reload), not an error.
-async function reloadZone(ctx, zone, dir) {
+// request in the transaction of the signature).  -> what came of it, never an exception: the zone is signed whatever the server says.
+//   {}                 the server has read it
+//   { again: true }    the zone changed after the signature: the server refused that version or keeps the one it has; the next run, which the change makes due, signs it and asks again
+//   { warning }        the server serves the old version still, or did not say: the daemon asks again
+export async function reloadZone(ctx, { domainId, zone, generation }, cwd) {
   const s = ctx.config.settings;
+  let warning;
   try {
-    const rr = await ctx.run(ctx.tools.karictl, reloadArgv(s, zone), { cwd: dir, timeoutMs: 60000 });
-    if (rr.code === 0) return null;
+    const rr = await ctx.run(ctx.tools.karictl, reloadArgv(s, zone), { cwd, timeoutMs: 60000 });
+    const said = `${rr.stderr ?? ''}\n${rr.stdout ?? ''}`;
+    const held = /: held for the signer:/.test(said);
+    if (rr.code === 0 && !held) {
+      ctx.served?.confirmed(domainId, epoch(ctx));
+      return {};
+    }
     // the server gives up the answer, not the reload: the loader has the request already (a slow or busy disk is enough)
-    if (/^ERROR timeout:/m.test(`${rr.stderr ?? ''}\n${rr.stdout ?? ''}`))
-      return `karictl reload ${zone}: the server did not answer within its db-reload-timeout; it goes on with the reload and serves the old version until that is done (it can still fail: see 'karictl dbstatus')`;
-    return `karictl reload ${zone} failed (the server serves the old version until it is reloaded): ${clip(rr.spawnError ?? (rr.stderr || rr.stdout || `exit status ${rr.code}`), 300)}`;
+    if (/^ERROR timeout:/m.test(said))
+      warning = `karictl reload ${zone}: the server did not answer within its db-reload-timeout; it goes on with the reload and serves the old version until that is done (it can still fail: see 'karictl dbstatus')`;
+    else warning = `karictl reload ${zone} failed (the server serves the old version until it is reloaded): ${clip(rr.spawnError ?? (rr.stderr || rr.stdout || `exit status ${rr.code}`), 300)}`;
   } catch (e) {
-    return `the reload request for ${zone} failed (the server serves the old version until it is reloaded): ${clip(e.message, 300)}`;
+    warning = `the reload request for ${zone} failed (the server serves the old version until it is reloaded): ${clip(e.message, 300)}`;
   }
+  try {
+    if (await ctx.db.zoneGeneration(domainId) !== generation) return { again: true };
+  } catch { /* not known: the warning stands */ }
+  return { warning };
 }
 
 // kind add: one more key for a zone the signer signs.  The next run of the zone picks it up (the daemon makes the zone due).
