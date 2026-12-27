@@ -491,6 +491,7 @@ test('karidns-ctrl as a program: it has time to say what happened when its own t
   const c = fakeCtrl({}, { hold: '100' });
   try {
     const f = new Fleet({ sealer: new Sealer(KEY), adapter: c.adapter, timeoutMs: 1000 });
+    f.actionMs = 1000;
     const { results: [r] } = await f.exec(serverList([server('a')]), ['a'], 'reload', {});
     assert.deepEqual([r.ok, r.code, r.message], [false, 'lost', 'the session ended after the request had been sent; its outcome is not known']);
   } finally {
