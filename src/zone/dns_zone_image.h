@@ -138,6 +138,9 @@ void zone_image_free(zone_image_t *img);
  * extras and the zone level tables restored, indexes built (build_zone_index(builder, false)). `builder` must be
  * a zone_arena_init()ed, empty arena. 0 = success. */
 int zone_image_thaw(const zone_image_t *img, zone_arena_t *builder);
+/* An RR in message form (owner, TYPE, CLASS, TTL, RDLENGTH, RDATA, nothing compressed, len octets in all) as a record of the arena, as zone_image_thaw() makes them.  chk: 65535 octets of
+ * scratch.  0; -1: no memory; -2: it is not one that can be served */
+int zone_record_of_rr(const uint8_t *rr, size_t len, zone_arena_t *arena, uint8_t *chk, dns_record_t *rec);
 
 /* ---- raw views ---- */
 static inline const uint8_t *zone_image_base(const zone_image_t *img) { return (const uint8_t *)img; }

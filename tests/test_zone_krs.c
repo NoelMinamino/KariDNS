@@ -1,6 +1,6 @@
 /*
  * test_zone_krs.c - the formats of docs/krs1-spec.md: KRS1 (dns_zone_krs.c, dns_zone_krs_image.c), KRD1 (dns_zone_krs_diff.c), the canonical
- * settings (dns_zone_settings.c) and KRM1 (dns_krm.c).
+ * settings (dns_zone_settings.c), a zone image from a stream (dns_zone_krs_build.c) and KRM1 (dns_krm.c).
  *
  *   test_zone_krs                      all tests; the vectors must be those of tests/vectors/krs1.txt
  *   test_zone_krs --print-vectors      writes that file (tests/krs1_vectors_check.pl computes it again on its own)
@@ -27,6 +27,7 @@
 #include "dns_wire.h"
 #include "dns_zone_image.h"
 #include "dns_zone_krs.h"
+#include "dns_zone_krs_build.h"
 #include "dns_zone_parser.h"
 #include "dns_zone_settings.h"
 
@@ -464,6 +465,43 @@ static void test_attrs(void) {
 }
 
 /* ---- the reader and the writer against each other, in chunks of any size ---- */
+/* a zone image from a stream that comes in chunks of at most `chunk` octets (0: at once).  What is taken is served as it was sent: the image gives the same octets again */
+static krs_rc_t build(const buf_t *in, size_t chunk, uint64_t max_records, uint64_t max_bytes, uint8_t *id, zone_image_t **keep, const char **why) {
+    static char text[200];
+    krs_build_t *b = krs_build_new("example.test.", max_records, max_bytes);
+    zone_image_t *img = NULL;
+    krs_rc_t rc = b ? KRS_OK : KRS_E_INTERNAL;
+    size_t at = 0, sl = 0;
+    if (keep) *keep = NULL;
+    while (rc == KRS_OK && at < in->n) {
+        size_t n = in->n - at;
+        if (chunk && n > chunk) n = 1 + rnd((uint32_t)chunk);
+        uint8_t *part = malloc(n);                   /* (a copy of the exact size, as in reread()) */
+        assert(part);
+        memcpy(part, in->p + at, n);
+        rc = krs_build_add(b, part, n);
+        free(part);
+        at += n;
+    }
+    if (rc == KRS_OK) rc = krs_build_finish(b, id, &img);
+    CHECK((rc == KRS_OK) == (img != NULL));
+    snprintf(text, sizeof(text), "%s", b ? krs_build_why(b) : "out of memory");
+    *why = text;
+    if (b && rc != KRS_OK) CHECK(text[0] && krs_build_finish(b, id, &img) == rc && !img && krs_build_add(b, in->p, 0) == rc);      /* (an error stays) */
+    if (img && krs_test_fail_alloc == 0) {
+        buf_t out = { 0 };
+        uint8_t again[KRS_ID_LEN];
+        const char *w = "", *const s = krs_build_settings(b, &sl);
+        const krs_image_opts_t o = { .apex = "example.test.", .settings = s, .settings_len = sl };
+        CHECK(stream_of(img, &o, &out, again, &w) == KRS_OK && buf_same(in, &out) && memcmp(id, again, KRS_ID_LEN) == 0);
+        free(out.p);
+    }
+    krs_build_free(b);
+    if (keep) *keep = img;
+    else zone_image_free(img);
+    return rc;
+}
+
 static void test_round_trip(void) {
     printf("round trip\n");
     static const struct { const char *text; bool tinydns; } z[] = { { k_plain, false }, { k_plain2, false }, { k_tags, false }, { k_tinydns, true } };
@@ -479,12 +517,14 @@ static void test_round_trip(void) {
             const krs_rc_t rc = reread(&in, false, chunks[c], &out, id2, &why);
             CHECK_MSG(rc == KRS_OK && buf_same(&in, &out) && memcmp(id, id2, KRS_ID_LEN) == 0, "zone %zu, chunks of %zu: %d %s", i, chunks[c], rc, why);
             free(out.p);
+            memset(id2, 0, sizeof(id2));
+            CHECK_MSG(build(&in, chunks[c], 0, 0, id2, NULL, &why) == KRS_OK && memcmp(id, id2, KRS_ID_LEN) == 0, "zone %zu, chunks of %zu: %s", i, chunks[c], why);
         }
         /* cut anywhere: never taken for a whole zone */
         for (size_t n = 0; n < in.n; n++) {
             const buf_t part = { in.p, n, 0, 0 };
             buf_t out = { 0 };
-            CHECK(reread(&part, false, 0, &out, id2, &why) == KRS_E_TRUNCATED);
+            CHECK(reread(&part, false, 0, &out, id2, &why) == KRS_E_TRUNCATED && build(&part, 0, 0, 0, id2, NULL, &why) == KRS_E_TRUNCATED);
             free(out.p);
         }
         /* any octet changed: refused, or another content (what is accepted is written again as it was read) */
@@ -496,6 +536,9 @@ static void test_round_trip(void) {
             const krs_rc_t rc = reread(&in, false, 0, &out, id2, &why);
             if (rc == KRS_OK) CHECK_MSG(buf_same(&in, &out) && memcmp(id, id2, KRS_ID_LEN) != 0, "octet %zu", n);
             else refused++;
+            const krs_rc_t bc = build(&in, 0, 0, 0, id2, NULL, &why);      /* (it refuses more: another apex, settings that are not canonical, two SOA serials) */
+            CHECK_MSG(bc != KRS_OK || (rc == KRS_OK && memcmp(id, id2, KRS_ID_LEN) != 0), "octet %zu", n);
+            CHECK(bc != KRS_E_INTERNAL);
             free(out.p);
             in.p[n] = was;
         }
@@ -518,6 +561,11 @@ static void test_round_trip(void) {
     stream(big, false, NULL, &in, id);
     CHECK(in.n > 2 * 65000);
     CHECK_MSG(reread(&in, false, 4096, &out, id2, &why) == KRS_OK && buf_same(&in, &out), "%s", why);
+    CHECK(build(&in, 4096, 0, 0, id2, NULL, &why) == KRS_E_MALFORMED && strstr(why, "without settings"));
+    const krs_image_opts_t so = { .apex = "example.test.", .settings = k_settings, .settings_len = strlen(k_settings) };
+    in.n = 0;
+    stream(big, false, &so, &in, id);
+    CHECK_MSG(build(&in, 4096, 0, 0, id2, NULL, &why) == KRS_OK && memcmp(id, id2, KRS_ID_LEN) == 0, "%s", why);
     out.n = 0;
     out.fail_at = 1;
     zone_image_t *img = load(big);
@@ -576,6 +624,8 @@ static void test_random(unsigned rounds) {
         const char *why = "";
         CHECK_MSG(stream_of(img, &o, &s, id, &why) == KRS_OK, "round %u: %s\n%s", r, why, text);
         CHECK_MSG(reread(&s, false, 1 + rnd(200), &out, id2, &why) == KRS_OK && buf_same(&s, &out), "round %u: %s\n%s", r, why, text);
+        if (o.settings_len) CHECK_MSG(build(&s, 1 + rnd(200), 0, 0, id2, NULL, &why) == KRS_OK && memcmp(id, id2, KRS_ID_LEN) == 0, "round %u: %s\n%s", r, why, text);
+        else CHECK(build(&s, 0, 0, 0, id2, NULL, &why) == KRS_E_MALFORMED);
         /* an image that went through a builder (UPDATE) is the same content, and so is one that was thawed */
         zone_arena_t a;
         zone_arena_init(&a);
@@ -1136,6 +1186,79 @@ static void test_image(void) {
 }
 
 /* ---- no memory, no hash function ---- */
+/* ---- a zone image from the stream of another server: what it refuses that the reader takes ---- */
+static void test_build(void) {
+    printf("an image from a stream\n");
+    const krs_image_opts_t o = { .apex = "example.test.", .settings = k_settings, .settings_len = strlen(k_settings) };
+    buf_t s = { 0 };
+    uint8_t id[KRS_ID_LEN], id2[KRS_ID_LEN];
+    const char *why = "";
+    zone_image_t *img;
+    stream(k_tags, false, &o, &s, id);
+    CHECK(build(&s, 0, 0, 0, id2, &img, &why) == KRS_OK);
+    const uint32_t n = img ? img->n_rrs : 0;
+    zone_image_free(img);
+    /* the limits hold up to the last one, and no further */
+    CHECK(build(&s, 7, n, s.n, id2, NULL, &why) == KRS_OK);
+    CHECK(build(&s, 7, n - 1, s.n, id2, NULL, &why) == KRS_E_LIMIT && strstr(why, "max-zone-records"));
+    CHECK(build(&s, 7, n, s.n - 1, id2, NULL, &why) == KRS_E_LIMIT && strstr(why, "max-zone-bytes"));
+    /* another zone; settings that say the same in another way */
+    krs_image_opts_t x = o;
+    x.apex = "test.";
+    s.n = 0;
+    stream(k_plain, false, &x, &s, id);
+    CHECK(build(&s, 0, 0, 0, id2, NULL, &why) == KRS_E_MALFORMED && strstr(why, "another zone"));
+    x = o;
+    x.settings = "additional-from-auth  yes;\n";
+    x.settings_len = strlen(x.settings);
+    s.n = 0;
+    stream(k_plain, false, &x, &s, id);
+    CHECK(build(&s, 0, 0, 0, id2, NULL, &why) == KRS_E_MALFORMED && strstr(why, "canonical"));
+    /* no SOA at the apex; two of them with different serials */
+    s.n = 0;
+    stream("$TTL 300\n@ IN NS ns1\n", false, &o, &s, id);
+    CHECK(build(&s, 0, 0, 0, id2, NULL, &why) == KRS_E_MALFORMED && strstr(why, "no SOA"));
+    s.n = 0;
+    stream("$TTL 300\n$LOCATION-TAG in 10.0.0.0/8\n$LOCATION in\n@ IN SOA ns1 host 1 2 3 4 5\n$LOCATION none\n@ IN SOA ns1 host 2 2 3 4 5\n", false, &o, &s, id);
+    CHECK(build(&s, 0, 0, 0, id2, NULL, &why) == KRS_E_MALFORMED && strstr(why, "SOA"));
+    /* TTLs of one RRset that differ: this server would make them equal, so it would serve another content.  (No server sends them: the last octet of a TTL is changed here) */
+    s.n = 0;
+    stream("$TTL 300\n" SOA "www IN A 192.0.2.1\nwww IN A 192.0.2.2\n", false, &o, &s, id);
+    for (size_t i = 0; i + 14 < s.n; i++)
+        if (memcmp(s.p + i, "\0\0\1\x2c\0\4\xc0\0\2\2", 10) == 0) s.p[i + 3]++;
+    CHECK(build(&s, 0, 0, 0, id2, NULL, &why) == KRS_E_MISMATCH && strstr(why, "another content"));
+    /* records with a tag that no definition has: nobody gets them, whatever this server has in its configuration (4.4).  The image says so with a definition without a range */
+    s.n = 0;
+    stream("$TTL 300\n" SOA "$LOCATION in\nwww IN A 192.0.2.1\n$LOCATION none\n$ECS-SUBNET out\nwww IN A 192.0.2.2\n", false, &o, &s, id);
+    CHECK(build(&s, 0, 0, 0, id2, &img, &why) == KRS_OK && memcmp(id, id2, KRS_ID_LEN) == 0);
+    for (int k = 0; img && k < 2; k++) {
+        zone_image_tags_t it;
+        zone_image_tag_t t;
+        const char *text;
+        cidr_entry_t net;
+        zone_image_tags_open(img, k, &it);
+        CHECK(it.left == 1 && zone_image_tags_next(&it, &t) && !zone_image_tag_next_cidr(&t, &text, &net));
+    }
+    zone_image_free(img);
+    /* every allocation of its own that fails: no memory, and nothing else */
+    static const struct { const char *text; bool tinydns; } z[] = { { k_tags, false }, { k_tinydns, true }, { "$TTL 300\n" SOA "www IN CNAME a\n$LOCATION-TAG in 10.0.0.0/8\n$LOCATION in\nwww IN CNAME b\n", false } };
+    for (int i = 0; i < 3; i++) {
+        s.n = 0;
+        stream(z[i].text, z[i].tinydns, &o, &s, id);
+        int k = 0;
+        for (;;) {
+            krs_test_fail_alloc = ++k;
+            const krs_rc_t rc = build(&s, 50, 0, 0, id2, NULL, &why);
+            const bool hit = krs_test_fail_alloc == 0;
+            krs_test_fail_alloc = 0;
+            CHECK_MSG(rc == (hit ? KRS_E_INTERNAL : KRS_OK), "zone %d, allocation %d: %d %s", i, k, rc, why);
+            if (!hit || k > 200) break;
+        }
+        CHECK_MSG(k > 6 && k <= 200, "zone %d: %d allocations", i, k);
+    }
+    free(s.p);
+}
+
 static void test_failures(void) {
     printf("failures\n");
     static const def_t d[] = { { "in", { "10.0.0.0/8" } } };
@@ -1525,6 +1648,7 @@ int main(int argc, char **argv) {
     test_hostile();
     test_diff();
     test_image();
+    test_build();
     test_failures();
     test_settings();
     test_manifest();

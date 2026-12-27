@@ -253,7 +253,7 @@ FUZZ_JSON_ESCAPE_SRCS = tests/fuzz/fuzz_json_escape.c src/lib/dns_diag.c src/lib
 FUZZ_IP_TEXT_TARGET = tests/fuzz/fuzz_ip_text
 FUZZ_IP_TEXT_SRCS = tests/fuzz/fuzz_ip_text.c src/lib/dns_cidr.c src/config/dns_tsig_acl.c src/config/dns_config_parser.c src/lib/dns_diag.c $(WIRE_SRCS) src/lib/dns_zone_parser.c src/lib/dns_tinydns_parser.c src/lib/dns_utils.c src/lib/dns_log_front.c
 FUZZ_KRS_TARGET = tests/fuzz/fuzz_zone_krs
-FUZZ_KRS_SRCS = tests/fuzz/fuzz_zone_krs.c $(KRS_SRCS) src/zone/dns_zone_canon.c src/zone/dns_zone_image.c $(CONF_SRCS)
+FUZZ_KRS_SRCS = tests/fuzz/fuzz_zone_krs.c $(KRS_SRCS) src/zone/dns_zone_krs_build.c src/zone/dns_zone_canon.c src/zone/dns_zone_image.c $(CONF_SRCS)
 FUZZ_KRD_TARGET = tests/fuzz/fuzz_zone_krd
 FUZZ_KRD_SRCS = tests/fuzz/fuzz_zone_krd.c $(KRS_SRCS) src/zone/dns_zone_krs_diff.c src/zone/dns_zone_canon.c src/zone/dns_zone_image.c $(CONF_SRCS)
 FUZZ_KRM_TARGET = tests/fuzz/fuzz_krm
@@ -1255,7 +1255,7 @@ test_zone_canon: $(TEST_ZONE_CANON_SRCS)
 zone_canon_test: test_zone_canon
 	./test_zone_canon
 
-TEST_ZONE_KRS_SRCS = tests/test_zone_krs.c $(KRS_SRCS) src/zone/dns_zone_krs_diff.c src/lib/dns_krm.c src/zone/dns_zone_canon.c src/zone/dns_zone_image.c $(CONF_SRCS) $(TEST_SYSLOG_QUIET)
+TEST_ZONE_KRS_SRCS = tests/test_zone_krs.c $(KRS_SRCS) src/zone/dns_zone_krs_diff.c src/zone/dns_zone_krs_build.c src/lib/dns_krm.c src/zone/dns_zone_canon.c src/zone/dns_zone_image.c $(CONF_SRCS) $(TEST_SYSLOG_QUIET)
 test_zone_krs: $(TEST_ZONE_KRS_SRCS)
 	$(CC_DEPS) $(CFLAGS) -DKARIDNS_UNIT_TEST=1 -I. $(TEST_ZONE_KRS_SRCS) -o test_zone_krs $(LDFLAGS) -lcrypto
 
