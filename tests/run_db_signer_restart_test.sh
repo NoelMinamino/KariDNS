@@ -571,6 +571,30 @@ run_hold() {   # run_hold on|none
     [ -z "$bad" ] && pass "all 70 are served" || fail "not served:$bad (and maybe more)"
     stop_server
 
+    if [ "$1" = on ] && [ "$SIGNER_DB" = pg ]; then
+        echo "== store $1: H7 somebody changes the zone after the request was applied and before its body is read"
+        if [ $PAUSE_OK = 1 ]; then
+            conf ""; start_server
+            wait_dbst "waiting for the signer" 1 && fail "something waits before H7"
+            S=$(cur_serial sg.test); A=$(qa www.sg.test)
+            rm -f "$FPAUSE.on"; : > "$FPAUSE"; chmod 666 "$FPAUSE"
+            change sg.test "$S" $((S + 1)) 192.0.2.90
+            signed sg.test $((S + 1))
+            ask sg.test
+            i=0; while [ $i -lt 300 ] && [ ! -e "$FPAUSE.on" ]; do sleep 0.1; i=$((i + 1)); done
+            [ -e "$FPAUSE.on" ] && pass "the fetch of the signed version waits" || fail "no fetch reached the test pause"
+            change sg.test $((S + 1)) $((S + 2)) 192.0.2.91
+            rm -f "$FPAUSE"
+            wait_row "^false|held: sg.test.$" 15 && pass "the row of the server names the zone, whose body was held" || fail "karidns_server_status: '$(srow)' (served: '$(qa www.sg.test)')"
+            [ "$(qa www.sg.test)" = "$A" ] && pass "...and the signed version is served" || fail "served: '$(qa www.sg.test)', not $A"
+            signed sg.test $((S + 2))
+            wait_ans www.sg.test 192.0.2.91 10 && wait_row "^true|$" 10 && pass "...until the signer has signed the change" || fail "after the signature: '$(qa www.sg.test)', '$(srow)'"
+            stop_server
+        else
+            skip "H7: the loader has no test pauses (make karidns-dbloader-evict)"
+        fi
+    fi
+
     if [ "$1" = none ]; then
         echo "== store $1: H6 auto-reload no: nothing looks at a held zone again, so a reload reads it as it is, as before 0.8"
         conf ""; perl -pi -e 's/auto-reload yes;/auto-reload no;/' "$T/s.conf"

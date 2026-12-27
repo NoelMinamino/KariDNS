@@ -1,7 +1,7 @@
 // Since when the servers have a DNSKEY RRset (a key rollover waits for it): after a reload that worked, never after a signature alone.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Served } from '../lib/served.js';
+import { Served, SETTLE } from '../lib/served.js';
 
 test('SQLite3: the time counts from the first reload that worked after the DNSKEY RRset changed; a longer TTL counts', () => {
   const s = new Served();
@@ -72,6 +72,16 @@ test('PostgreSQL: every server has applied a request that is not older than the 
   s.signed(1, 'a.test', 'A', 300);                                          // (signed again, the same keys: the request that is waited for is the first)
   s.requested(1, 12);
   rows = [row('ns1', 7), row('ns2', 9, 'aa.test.: x\nheld: aa.test.')];
+  // the row must say so for SETTLE seconds: a zone that turns out to be held when it is read is named then
+  await s.ask(db, () => 100);
+  await s.ask(db, () => 100 + SETTLE - 1);
+  assert.deepEqual([s.cached(1, 'A'), s.waitsFor(1, 'A')], [Infinity, []]);
+  const good = rows;
+  rows = [row('ns1', 7, 'held: a.test.'), good[1]];
+  await s.ask(db, () => 100 + SETTLE);
+  assert.deepEqual([s.cached(1, 'A'), s.waitsFor(1, 'A')], [Infinity, ['ns1']]);
+  rows = good;
+  await s.ask(db, () => 200 - SETTLE);
   await s.ask(db, () => 200);
   assert.deepEqual([s.cached(1, 'A'), s.waitsFor(1, 'A')], [500, null]);
   const n = calls.length;

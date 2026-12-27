@@ -8,7 +8,7 @@ import path from 'node:path';
 import { parseConfig } from '../lib/config.js';
 import { tools } from '../lib/argv.js';
 import { OwnWrites } from '../lib/scheduler.js';
-import { Served } from '../lib/served.js';
+import { Served, SETTLE } from '../lib/served.js';
 import { signZone, prepareInput, signingMode, signingKeys, signingPlan, requestedKeys, generateKeys, insertKeysWithRetry, storedKeyIds, PipelineError, KEY_RETRY_DELAYS, defaultSleep, keyIdsOf, describeKeys, NAME_MAX } from '../lib/pipeline.js';
 
 const FX = JSON.parse(fs.readFileSync(new URL('./fixtures/keys.json', import.meta.url), 'utf8'));
@@ -1182,7 +1182,11 @@ test('a ZSK is added to a CSK while the reloads fail: the ZSK never signs alone 
       }
       down = false;
       now += 1000;
-      assert.deepEqual(await run(), ['both', null]);                           // the server gets both keys: the TTL begins now
+      assert.deepEqual(await run(), ['both', null]);                           // the server gets both keys: the TTL begins now (PostgreSQL: when a second look says the same)
+      if (pg) {
+        now += SETTLE;
+        await s.ctx.served.ask(s.ctx.db, () => now);
+      }
       now += 19;
       assert.deepEqual(await run(), ['both', null]);
       now += 1;

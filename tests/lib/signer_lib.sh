@@ -613,9 +613,9 @@ sg_phase_algorithm_change() {
         sg_due_now $z
         sg_wait 60 "$z: signed after the CSK is removed (two DNSKEYs)" 'sg_try_export '$z'; [ "$(sg_ndnskey '$z')" = 2 ]'
         sg_wait 10 "$z: the warning about the keys is gone" 'case "$(sg_state '$z' "coalesce(last_warning, '"'-'"')")" in -|"the server may still serve"*) true ;; *) false ;; esac'      # (without a server every reload fails, and that is a warning too)
-        # (the signatures of the KSK stay until the server has had the DNSKEY RRset for its TTL; the signer looks at karidns_server_status every 5 s)
+        # (the signatures of the KSK stay until the server has had the DNSKEY RRset for its TTL; the signer looks at karidns_server_status every 5 s, and twice)
         if [ "${SG_SERVER:-0}" != 1 ]; then echo "  SKIP: the end of the rollover of $z: no server that confirms the DNSKEY RRset"; continue; fi
-        sleep 12
+        sleep 18
         sg_roll_run $z "signed when the TTL of the DNSKEY RRset has passed"
         sg_verify $z split
         sg_eq "$z: the rollover has ended: no RRset has two signatures" "$(awk '{ for (i = 2; i < NF; i++) if ($i == "RRSIG") { print $1, $(i + 1); next } }' "$T/out/$z.zone" | sort | uniq -d | wc -l | tr -d ' ')" 0

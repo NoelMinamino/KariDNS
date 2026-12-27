@@ -331,6 +331,8 @@ test('PostgreSQL: the daemon looks at the servers while a rollover waits for the
   rows = good;
   rows[1].generation = 9;
   await pass();
+  assert.equal(m.d.served.cached(1, 'K'), Infinity);
+  await pass();                                                   // (the same a look later: REQUEST_POLL is not shorter than SETTLE)
   assert.equal(m.d.served.cached(1, 'K'), m.clock.now + 300);
   const n = asked;
   await pass();
