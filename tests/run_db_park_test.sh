@@ -9,7 +9,7 @@
 #   - a UDP query and a TCP query for an evicted zone are answered with the data of the database (parked, fetched, woken)
 #   - NOTIFY and UPDATE (UDP and TCP) for an evicted zone are answered at once (NOTIFY NOERROR as BIND 9.20, UPDATE REFUSED; FORMERR without OPT for the class ANY / NONE) and do not fetch
 #     the zone; an AXFR over UDP is REFUSED (allow-transfer) or a FORMERR, and does not fetch the zone either
-#   - an UPDATE (UDP and TCP) for an evicted zone parks, the zone is read, the UPDATE is applied and the zone stays in memory (pinned, dbstatus)
+#   - an UPDATE (UDP and TCP) for an evicted zone parks, the zone is read, the UPDATE is applied and the zone stays in memory (pinned, dbstatus); the same when it is taken out while the UPDATE waits for its turn
 #   - a karictl reconfig that adds a zone does not drop the zone that is out of memory (it still parks, fetches and answers)
 #   - DNS over TLS (0.8 A3; when karidns-tls and the openssl command are there): a query for an evicted zone waits and is answered, and those behind it on the same connection are answered
 #     meanwhile; while the loader is stopped only that query gets no answer, the connection and the others go on; a client that goes away while its queries wait does not hurt
@@ -75,7 +75,7 @@ export ASAN_OPTIONS="detect_leaks=0:abort_on_error=0"      # (the evict command 
 mkdir "$T/db" "$T/z"
 chown nobody "$T/db"; chmod 777 "$T/db"
 sqlite3 "$T/db/z.db" < tests/db/pdns_schema.sqlite3.sql > /dev/null
-for n in a b c d x; do
+for n in a b c d e x; do
     cat > "$T/z/$n.test.zone" <<EOF
 \$ORIGIN $n.test.
 \$TTL 300
@@ -86,7 +86,7 @@ www A 192.0.2.80
 EOF
     ./tests/db/zone2sql --dialect sqlite3 "$T/z/$n.test.zone" 2>/dev/null | sqlite3 "$T/db/z.db"
 done
-sqlite3 "$T/db/z.db" "INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'ALLOW-DNSUPDATE-FROM', '127.0.0.1' FROM domains WHERE name IN ('b.test', 'c.test');"
+sqlite3 "$T/db/z.db" "INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'ALLOW-DNSUPDATE-FROM', '127.0.0.1' FROM domains WHERE name IN ('b.test', 'c.test', 'e.test');"
 sqlite3 "$T/db/z.db" "INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'ALLOW-AXFR-FROM', '127.0.0.1' FROM domains WHERE name = 'x.test';"
 chmod 666 "$T/db/z.db"*
 install -o root -g wheel -m 755 "$LOADER" "$T/karidns-dbloader" 2>/dev/null || { cp "$LOADER" "$T/karidns-dbloader"; chown 0:0 "$T/karidns-dbloader"; chmod 755 "$T/karidns-dbloader"; }
@@ -131,7 +131,7 @@ resident_again() {   # the zone is in memory again: evict says OK (and takes it 
 }
 
 echo "== start"
-"$KARIDNS" -c "$T/k.conf" -f > "$T/srv.log" 2>&1 &
+KARIDNS_TEST_UPDATE_MS=400 "$KARIDNS" -c "$T/k.conf" -f > "$T/srv.log" 2>&1 &      # (an update waits so long before it is done)
 SRV=$!
 kari_wait_log "$T/srv.log" "\[DB\] initial load complete" 60 && pass "the startup batch is complete" || { fail "no 'initial load complete' line"; sed 's/^/         /' "$T/srv.log" | tail -20; }
 [ "$(q www.a.test)" = "192.0.2.80" ] && [ "$(q www.b.test)" = "192.0.2.80" ] && pass "both zones answer from memory" || fail "the zones do not answer"
@@ -273,6 +273,14 @@ evicted c.test. "c.test is out of memory"
 got=$(perl tests/db/dns_tcp_probe.pl 127.0.0.1 "$PORT" tcp-update c.test 2>&1)
 echo "$got" | grep -q 'rcode=0$' && pass "tcp: the UPDATE of an evicted zone is applied (NOERROR: $got)" || fail "tcp UPDATE: $got"
 [ "$(q new.c.test +tcp)" = "192.0.2.99" ] && pass "the added record is served (TCP)" || fail "new.c.test: '$(q new.c.test +tcp)'"
+
+echo "== a zone is taken out of memory while its UPDATE waits (0.8)"
+[ "$(q www.e.test)" = "192.0.2.80" ] || fail "e.test does not answer"
+perl tests/db/dns_tcp_probe.pl 127.0.0.1 "$PORT" udp-update e.test > "$T/e.upd" 2>&1 & UPD=$!
+sleep 0.15
+evicted e.test. "e.test is out of memory, 0.15 s after its UPDATE was sent"
+wait "$UPD"
+grep -q 'rcode=0$' "$T/e.upd" && [ "$(q new.e.test)" = "192.0.2.99" ] && pass "... the UPDATE is applied (NOERROR), the zone was read for it" || fail "UPDATE of e.test: $(cat "$T/e.upd"), new.e.test '$(q new.e.test)'"
 
 echo "== a reconfig that adds a zone keeps the zone that is out of memory"
 cat > "$T/z/extra.test.zone" <<EOF

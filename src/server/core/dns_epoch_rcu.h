@@ -11,7 +11,7 @@
 
 #include "dns_server_internal.h"
 
-#define MAX_ASYNC_IO_RCU_WORKERS 16
+#define MAX_ASYNC_IO_RCU_WORKERS 20      /* the threads of the async I/O pool (ASYNC_IO_POOL_SIZE), then those of the dynamic updates (UPDATE_THREADS_MAX) */
 #define MAX_AUX_RCU_READERS 128
 
 /*

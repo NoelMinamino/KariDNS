@@ -29,6 +29,7 @@
 #include "dns_store_status.h"
 #include "dns_thread_name.h"
 #include "dns_tls_link.h"
+#include "dns_update_queue.h"
 #include "dns_utils.h"
 #include "dns_wire.h"
 #include "dns_xfr_store.h"
@@ -924,6 +925,15 @@ static void cmd_status(const ctrl_cmd_t *x) {
     st.db_start_dropped = si.dropped;
   }
   store_status_fill(&st.store_fill, &st.store_fill_since);                 /* 0.8: is the first fill on disk? */
+  {
+    update_queue_stats_t us;
+    update_queue_stats(&us);
+    st.updates_waiting = us.waiting;
+    st.updates_running = us.running;
+    st.updates_done = us.done;
+    st.updates_dropped = us.dropped;
+    st.updates_expired = us.expired;
+  }
   snprintf(st.version, sizeof(st.version), "%s", KARIDNS_VERSION);
   snprintf(st.hostname, sizeof(st.hostname), "%s", g_host_status_info.un.nodename);
   snprintf(st.os_name, sizeof(st.os_name), "%s", g_host_status_info.un.sysname);
