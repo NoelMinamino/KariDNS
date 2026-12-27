@@ -977,6 +977,7 @@ static void databases(void) {
     manifest(&U[0]);
     root(s);
     UNTIL(served("db1.test.", 5) && !zone_is(VIEW, "lost2.test.").in);
+    CHECK(hidden("db2.test.") && !hidden("lost2.test."));
     conf(RC "replicate \"db\" { " UP " };");
     go(60);
     CHECK(served("db2.test.", 2) && !zone_is(VIEW, "lost2.test.").in);

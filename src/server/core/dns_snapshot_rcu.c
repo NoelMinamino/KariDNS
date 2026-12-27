@@ -8919,6 +8919,10 @@ int dbreg_find_info(const char *view, const char *name, dbreg_info_t *out, int m
             }
             o->shadowed = z->shadowed;
             o->shadow_by = z->shadow_by;
+            if (!z->shadowed && !dbreg_zone_known(z) && replica_of_name(rv->name, z->name, true)) {      /* (0.8 B3: every version was refused, so the zone of the feed answers) */
+                o->shadowed = true;
+                o->shadow_by = DBREG_SH_REPLICA;
+            }
             o->last_result = z->last_result;
             o->flags = z->flags;
             (void)dbreg_err_get_locked(rv->name, z->name, (z->kind & ZDIR_K_STORED) ? z->zid : 0xFFFFFFFFu, o->error, sizeof(o->error));
