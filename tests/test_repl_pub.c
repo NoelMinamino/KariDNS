@@ -410,6 +410,15 @@ static void b_drop(repl_db_body_t *b) {
 }
 static const repl_db_ops_t B_OPS = { b_state, b_walk, b_one, b_body, b_drop };
 
+/* as the ingest thread says it: the names are those of a job, which ends then */
+static void job_published(const char *view, const char *zone) {
+    char v[32], z[64];
+    snprintf(v, sizeof(v), "%s", view);
+    snprintf(z, sizeof(z), "%s", zone);
+    published(v, z);
+    memset(v, 'x', sizeof(v) - 1);
+    memset(z, 'x', sizeof(z) - 1);
+}
 static void b_set(const char *name, bool there, uint64_t key) {
     int i = 0;
     pthread_mutex_lock(&B.mu);
@@ -778,24 +787,24 @@ static void database(void) {
     quiet();
     /* data comes without a batch; another version of it; a batch with nothing in it for this view */
     b_set("c.test.", false, 0);
-    published("db", "c.test.");                  /* a name that is new: a walk finds it */
+    job_published("db", "c.test.");                  /* a name that is new: a walk finds it */
     whole(0, 2);
     CHECK(count(0) == 5 && !known(0, "c.test.")->there);
     B.later = 2;
     b_set("c.test.", true, 17);
-    published("db", "c.test.");
+    job_published("db", "c.test.");
     whole(0, 3);
     CHECK(right_db(0, "c.test.") && B.later == 0);
-    published("db", "other.test.");              /* a secondary: the database has no primary zone of this name */
+    job_published("db", "other.test.");              /* a secondary: the database has no primary zone of this name */
     b_batch(NULL);
     quiet();
     /* data that cannot be used */
     B.bad = 1;
     b_set("c.test.", true, 19);
-    published("db", "c.test.");
+    job_published("db", "c.test.");
     whole(0, 4);
     CHECK(!known(0, "c.test.")->there && B.bad == 0);
-    published("db", "c.test.");
+    job_published("db", "c.test.");
     whole(0, 5);
     CHECK(right_db(0, "c.test."));
     /* zones come and go with a batch, and nothing is whole while it is under way */
@@ -803,7 +812,7 @@ static void database(void) {
     b_batch("a batch is under way");
     b_del("a.test.");
     b_set("big.test.", true, 23);
-    published("db", "big.test.");
+    job_published("db", "big.test.");
     CHECK(wait_log("'d' has had no complete set for 0 s: a batch is under way", 1) && D.whole[0] == l);
     b_batch(NULL);
     whole(0, l + 1);

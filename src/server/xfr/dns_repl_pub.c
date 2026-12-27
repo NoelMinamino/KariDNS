@@ -37,7 +37,7 @@ static struct {
   pthread_mutex_t mu;
   pthread_cond_t cv;
   int in, out;                             /* the pipes of the newest karidns-ctrl that the thread has not taken yet; -1: none */
-  uint8_t *news[2];                        /* the publications: view (a pointer, interned), length (1), name.  One is written, the other one read */
+  uint8_t *news[2];                        /* the publications: the view and the zone, each with its length (1) in front.  One is written, the other one read */
   size_t len;
   int cur;
   bool lost;                               /* there was no room */
@@ -49,16 +49,17 @@ static _Atomic(const char *) g_trouble;    /* why the thread cannot do its work 
 
 /* A version of a zone is in force (zone_publish_ex(), with the writer lock of the zone).  A few octets are copied under a lock that nobody holds for longer than that */
 static void published(const char *view, const char *zone) {
-  const size_t n = strlen(zone);
+  const size_t vn = strlen(view), n = strlen(zone);
   pthread_mutex_lock(&M.mu);
-  if (n > 255 || M.len + sizeof(view) + 1 + n > NEWS_SIZE) {
+  if (vn > 255 || n > 255 || M.len + 2 + vn + n > NEWS_SIZE) {
     M.lost = true;
   } else {
     uint8_t *const p = M.news[M.cur] + M.len;
-    memcpy(p, &view, sizeof(view));
-    p[sizeof(view)] = (uint8_t)n;
-    memcpy(p + sizeof(view) + 1, zone, n);
-    M.len += sizeof(view) + 1 + n;
+    p[0] = (uint8_t)vn;
+    memcpy(p + 1, view, vn);               /* (a copy: the name can be that of a job which ends) */
+    p[1 + vn] = (uint8_t)n;
+    memcpy(p + 2 + vn, zone, n);
+    M.len += 2 + vn + n;
   }
   pthread_mutex_unlock(&M.mu);
 }
@@ -881,13 +882,13 @@ static void news_read(void) {
   pthread_mutex_unlock(&M.mu);
   for (size_t i = 0; lost && i < T.n; i++) look_later(&T.zone[i]);
   for (size_t at = 0; at < len;) {
-    const char *view;
-    char name[256];
-    const size_t n = b[at + sizeof(view)];
-    memcpy(&view, b + at, sizeof(view));
-    for (size_t k = 0; k < n; k++) name[k] = lower((char)b[at + sizeof(view) + 1 + k]);
+    char view[256], name[256];
+    const size_t vn = b[at], n = b[at + 1 + vn];
+    memcpy(view, b + at + 1, vn);
+    view[vn] = '\0';
+    for (size_t k = 0; k < n; k++) name[k] = lower((char)b[at + 2 + vn + k]);
     name[n] = '\0';
-    at += sizeof(view) + 1 + n;
+    at += 2 + vn + n;
     const int vi = view_index(&T, view);
     if (vi < 0 || !feeds_with(&T, (unsigned)vi, name)) continue;
     pub_zone_t *const z = table_find(&T, (unsigned)vi, name);
