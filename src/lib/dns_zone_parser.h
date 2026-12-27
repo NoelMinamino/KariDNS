@@ -261,6 +261,7 @@ void *arena_alloc(zone_arena_t *arena, size_t size);
 char *arena_strdup(zone_arena_t *arena, const char *str);
 /* RFC 2181 s5.2 / RFC 4035 s2.2: harmonize_ttls=true normalizes RRset TTLs. */
 void zone_arena_shrink_records(zone_arena_t *arena);
+/* (sorted_unique_names of an index before, or of zone_image_thaw(), are taken for the order of the names that are still there; the strings they point to must be there too) */
 int build_zone_index(zone_arena_t *arena, bool harmonize_ttls);
 /* Frees the lookup indexes build_zone_index() allocates besides the hash table (NSEC, NSEC3, sorted names). */
 void zone_arena_free_sorted_indexes(zone_arena_t *arena);

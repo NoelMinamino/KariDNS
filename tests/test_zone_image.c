@@ -3570,8 +3570,147 @@ static void run_tag_ranges(void) {
     CHECK(kept > 1000 && kept < total);
 }
 
+/* ---- 0.8: the index takes the order of the names that it knows (build_zone_index(), zone_image_thaw()) ---- */
+static unsigned long g_name_compares;
+int __real_compare_canonical_name(const char *a, const char *b);
+int __wrap_compare_canonical_name(const char *a, const char *b);
+int __wrap_compare_canonical_name(const char *a, const char *b) {
+    g_name_compares++;
+    return __real_compare_canonical_name(a, b);
+}
+
+/* more lines of a zone file in a builder that is there */
+static bool add_lines(zone_arena_t *a, const char *text, const char *origin) {
+    char *root_ttl = NULL, *root_ecs = NULL, *root_loc = NULL, *visited_paths[4] = { 0 };
+    dev_t visited_devs[4] = { 0 };
+    ino_t visited_inos[4] = { 0 };
+    parse_error_t err = { 0 };
+    parse_context_t ctx = { .base_dir = ".", .default_origin = origin, .is_standalone_mode = true, .err_out = &err, .visited_paths = visited_paths, .visited_devs = visited_devs,
+                            .visited_inos = visited_inos, .visited_cap = 4, .shared_ttl_io = &root_ttl, .shared_ecs_tag_io = &root_ecs, .shared_loc_tag_io = &root_loc };
+    char *const buf = arena_strdup(a, text);
+    return buf && parse_zone_fast(buf, strlen(text), a, &ctx) >= 0;
+}
+
+/* a name of a small set, so that names go and come back: letters of any case, wildcards, names below others, escapes */
+static void order_name(char *out, size_t cap) {
+    static const char *const label[] = { "a", "b", "z", "a-1", "0", "xn--a", "*", "\\.", "a\\.b", "\\000", "\\200", "zz", "\\\"q", "_x" };
+    char l[3][16];
+    const int n = 1 + (int)(prng() % 3);
+    size_t o = 0;
+    for (int i = 0; i < n; i++) {
+        snprintf(l[i], sizeof(l[i]), "%s", label[prng() % (sizeof(label) / sizeof(label[0]))]);
+        for (char *p = l[i]; *p; p++)
+            if (*p >= 'a' && *p <= 'z' && prng() % 4 == 0) *p = (char)(*p - 32);
+        o += (size_t)snprintf(out + o, cap - o, "%s%s", i ? "." : "", l[i]);
+    }
+}
+
+static void check_order(zone_arena_t *b, const char *apex, zone_image_t **out) {
+    CHECK(build_zone_index(b, true) == 0);
+    for (size_t i = 1; i < b->sorted_unique_count; i++) CHECK(__real_compare_canonical_name(b->sorted_unique_names[i - 1], b->sorted_unique_names[i]) < 0);
+    zone_image_t *const merged = zone_image_freeze(b, apex);
+    CHECK(merged && zone_image_validate(merged, merged->total_size, NULL, 0) == 0);
+    zone_arena_free_sorted_indexes(b);       /* now with nothing known: all the names are sorted */
+    CHECK(build_zone_index(b, true) == 0);
+    zone_image_t *const sorted = zone_image_freeze(b, apex);
+    CHECK(same_image(merged, sorted));
+    zone_image_free(sorted);
+    *out = merged;
+}
+
+static void run_known_order(void) {
+    g_label = "known order";
+    static const char *const apexes[] = { "o.test.", "." };
+    unsigned long with_all = 0, with_none = 0;
+    for (size_t t = 0; t < 2; t++) {
+        const char *const apex = apexes[t];
+        zone_t z;
+        CHECK(load_zone(&z, "$TTL 60\n@ SOA ns.x. h.x. 1 2 3 4 5\n@ NS ns.x.\n", apex, NULL, false));
+        if (!z.ok) return;
+        zone_image_t *img = zone_image_freeze(&z.a, apex);
+        free_zone(&z);
+        for (int round = 0; img && round < 600; round++) {
+            zone_arena_t b;
+            zone_arena_init(&b);
+            CHECK(zone_image_thaw(img, &b) == 0 && b.sorted_unique_count == img->n_canon);
+            zone_image_free(img);
+            img = NULL;
+            /* some records go, or all of a name, or (now and then) nearly the whole zone */
+            const unsigned many = round % 50 == 49 ? 90 : prng() % 20;
+            for (size_t i = 2; i < b.count; i++) {
+                if (!b.records[i].name || prng() % 100 >= many) continue;
+                const char *const gone = b.records[i].name;
+                const bool whole = prng() % 2;
+                for (size_t k = i; k < b.count; k++)
+                    if (k == i || (whole && b.records[k].name && domain_names_match_ci(b.records[k].name, gone))) b.records[k].name = NULL;
+            }
+            for (size_t i = 0; i < b.count; i++) with_none += !b.records[i].name;
+            if (prng() % 3 == 0) {           /* the places of the records move */
+                size_t n = 0;
+                for (size_t i = 0; i < b.count; i++)
+                    if (b.records[i].name) b.records[n++] = b.records[i];
+                b.count = n;
+            }
+            for (unsigned k = prng() % 12; k > 0; k--) {
+                char name[80], line[160];
+                order_name(name, sizeof(name));
+                snprintf(line, sizeof(line), "%s 60 IN A 192.0.2.%u\n", name, prng() % 5);
+                CHECK(add_lines(&b, line, apex));
+            }
+            const size_t n = b.count;
+            check_order(&b, apex, &img);
+            with_all += b.count == n && img ? img->n_names : 0;
+            zone_arena_destroy(&b);
+        }
+        CHECK(img != NULL);
+        zone_image_free(img);
+    }
+    CHECK(with_all > 20000 && with_none > 2000);        /* (zones of some size, and names that went) */
+
+    /* and what it is for: one name more in 20,000 that are in no order in the file */
+    const int n = 20000;
+    char *const text = malloc((size_t)n * 40 + 200), *p = text;
+    CHECK(text != NULL);
+    if (!text) return;
+    p += sprintf(p, "$TTL 60\n@ SOA ns.x. h.x. 1 2 3 4 5\n@ NS ns.x.\n");
+    for (int i = 0; i < n; i++) p += sprintf(p, "h%d A 192.0.2.1\n", i);
+    zone_t z;
+    CHECK(load_zone(&z, text, "o.test.", NULL, false));
+    zone_image_t *const img = zone_image_freeze(&z.a, "o.test.");
+    free_zone(&z);
+    zone_arena_t b;
+    zone_arena_init(&b);
+    g_name_compares = 0;
+    CHECK(img && zone_image_thaw(img, &b) == 0 && add_lines(&b, "new A 192.0.2.2\nH7 A 192.0.2.3\n", "o.test.") && build_zone_index(&b, true) == 0);
+    CHECK(b.sorted_unique_count == (size_t)n + 2 && g_name_compares <= 2 * 16);
+    if (g_name_compares > 32) printf("  %lu comparisons of names\n", g_name_compares);
+    zone_arena_destroy(&b);
+    zone_image_free(img);
+    /* a name in two spellings (no parser of ours leaves the second one) is one name, whether it is known or not */
+    CHECK(load_zone(&z, "$TTL 60\n@ SOA ns.x. h.x. 1 2 3 4 5\n@ NS ns.x.\na A 192.0.2.1\nb A 192.0.2.1\nc A 192.0.2.1\n", "o.test.", NULL, false));
+    if (z.ok) {
+        for (size_t i = 0; i < z.a.count; i++)
+            if (z.a.records[i].name[0] == 'c') z.a.records[i].name = arena_strdup(&z.a, "\\097.o.test.");
+        for (int known = 1; known >= 0; known--) {
+            if (!known) zone_arena_free_sorted_indexes(&z.a);
+            CHECK(build_zone_index(&z.a, true) == 0 && z.a.sorted_unique_count == 3);
+        }
+        free_zone(&z);
+    }
+    /* a file in canonical order: each name is compared with the one before */
+    p = text;
+    p += sprintf(p, "$TTL 60\n@ SOA ns.x. h.x. 1 2 3 4 5\n@ NS ns.x.\n");
+    for (int i = 0; i < n; i++) p += sprintf(p, "h%05d A 192.0.2.1\nh%05d A 192.0.2.2\n", i, i);
+    g_name_compares = 0;
+    CHECK(load_zone(&z, text, "o.test.", NULL, false) && z.a.sorted_unique_count == (size_t)n + 1 && g_name_compares == 2 * (unsigned long)n + 1);
+    free_zone(&z);
+    free(text);
+}
+
 int main(void) {
     printf("=== test_zone_image ===\n");
+    printf("[TEST] 0.8: the canonical order that an index takes over is that of a full sort\n");
+    run_known_order();
     printf("[TEST] 0.8: pauses while a zone is built\n");
     run_long_work_waited();
     run_long_work();

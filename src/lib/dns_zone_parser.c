@@ -3689,7 +3689,79 @@ void long_work_look(long_work_t *w) {
   }
 }
 
-int build_zone_index(zone_arena_t *arena, bool harmonize_ttls) {
+/* p[0..n) in canonical order (RFC 4034 section 6.1), each name once; how many there are.  Names that are in order already, as in the file of a signer, are compared with their neighbour only */
+static size_t names_sort(char **p, size_t n) {
+  size_t u = 1, i = 1;
+  if (n == 0) return 0;
+  for (int c; i < n && (c = cmp_canonical_name_ptr(&p[u - 1], &p[i])) <= 0; i++)
+    if (c < 0) p[u++] = p[i];
+  if (i == n) return u;
+  memmove(p + u, p + i, (n - i) * sizeof(*p));
+  n -= i - u;
+  qsort(p, n, sizeof(*p), cmp_canonical_name_ptr);
+  for (u = i = 1; i < n; i++)
+    if (cmp_canonical_name_ptr(&p[u - 1], &p[i]) != 0) p[u++] = p[i];
+  return u;
+}
+
+static inline bool bit_of(const uint8_t *bits, size_t i) { return bits && (bits[i / 8] >> (i & 7) & 1); }
+
+/* sorted_unique_names, from the records and their hash table.  known: names that are in canonical order already, each once (those of the index before, or of the image that was thawed).  Names that
+ * no record has any more are dropped, the new ones sorted and put in, each with about 2 log2(distance) comparisons: a change of some records does not sort the zone anew.
+ * No memory: no names (zone_image_freeze() refuses the zone) */
+static void index_names(zone_arena_t *a, char **known, size_t n_known) {
+  uint8_t *const has = n_known > 0 ? calloc(a->count / 8 + 1, 1) : NULL;      /* the records whose name is a known one */
+  char **const names = malloc(a->count * sizeof(*names)), **fresh = NULL;
+  size_t k = 0, n_fresh = 0, n = 0, at = 0;
+  if (!names) goto out;
+  for (size_t i = 0; has && i < n_known; i++) {
+    long_work_step();
+    char *name = NULL;
+    for (int r = *zone_arena_slot(a, known[i]); r >= 0; r = a->records[r].next_record) {
+      if (!domain_names_match_ci(a->records[r].name, known[i])) continue;
+      if (!name) name = a->records[r].name;
+      has[r / 8] |= (uint8_t)(1u << (r & 7));
+    }
+    if (name) known[k++] = name;
+  }
+  for (size_t i = 0; i < a->count; i++)
+    n_fresh += a->records[i].name && !bit_of(has, i);
+  if (k > 0 && n_fresh > 0 && !(fresh = malloc(n_fresh * sizeof(*fresh)))) goto out;
+  if (!fresh) fresh = names;                   /* (nothing to merge) */
+  size_t f = 0;
+  for (size_t i = 0; f < n_fresh; i++)
+    if (a->records[i].name && !bit_of(has, i)) fresh[f++] = a->records[i].name;
+  n_fresh = names_sort(fresh, n_fresh);
+  if (fresh == names) n = n_fresh;
+  for (size_t j = 0; fresh != names && j < n_fresh; j++) {
+    size_t lo = at, step = 1, hi;              /* known[lo] is the first one that is not before fresh[j] */
+    for (; lo + step <= k && cmp_canonical_name_ptr(&known[lo + step - 1], &fresh[j]) < 0; step *= 2) lo += step;
+    hi = lo + step <= k ? lo + step - 1 : k;
+    while (lo < hi) {
+      const size_t mid = lo + (hi - lo) / 2;
+      if (cmp_canonical_name_ptr(&known[mid], &fresh[j]) < 0) lo = mid + 1;
+      else hi = mid;
+    }
+    memcpy(names + n, known + at, (lo - at) * sizeof(*names));
+    n += lo - at;
+    at = lo;
+    if (at == k || cmp_canonical_name_ptr(&known[at], &fresh[j]) != 0) names[n++] = fresh[j];      /* (else the same name with other escapes) */
+  }
+  if (k > at) memcpy(names + n, known + at, (k - at) * sizeof(*names));
+  n += k - at;
+  a->sorted_unique_names = names;
+  a->sorted_unique_count = n;
+  if (fresh == names) fresh = NULL;
+out:
+  if (n == 0) {
+    free(names);
+    a->sorted_unique_names = NULL;
+  }
+  free(fresh);
+  free(has);
+}
+
+static int build_index(zone_arena_t *arena, bool harmonize_ttls, char **known, size_t n_known) {
   /* checked in every build (an assert() vanishes under NDEBUG): the wildcard lookup of the query engine relies on this constant */
   if (calc_fnv1a_str("*.") != FNV1A_WILDCARD_PREFIX_HASH) return -1;
   if (arena->hash_table) {
@@ -3754,38 +3826,17 @@ int build_zone_index(zone_arena_t *arena, bool harmonize_ttls) {
   }
   select_nsec3_params(arena);
 
-  if (arena->count > 0) {
-    char **tmp_names = malloc(sizeof(char *) * arena->count);
-    if (tmp_names) {
-      size_t valid_cnt = 0;
-      for (size_t i = 0; i < arena->count; i++) {
-        if (arena->records[i].name) {
-          tmp_names[valid_cnt++] = arena->records[i].name;
-        }
-      }
-      if (valid_cnt > 0) {
-        qsort(tmp_names, valid_cnt, sizeof(char *), cmp_canonical_name_ptr);
-        size_t ucnt = 0;
-        for (size_t i = 0; i < valid_cnt; i++) {
-          long_work_step();
-          if (i == 0 || compare_canonical_name(tmp_names[i], tmp_names[ucnt - 1]) != 0) {
-            tmp_names[ucnt++] = tmp_names[i];
-          }
-        }
-        arena->sorted_unique_names = tmp_names;
-        arena->sorted_unique_count = ucnt;
-      } else {
-        free(tmp_names);
-        arena->sorted_unique_names = NULL;
-        arena->sorted_unique_count = 0;
-      }
-    } else {
-      arena->sorted_unique_names = NULL;
-      arena->sorted_unique_count = 0;
-    }
-  }
-
+  if (arena->count > 0) index_names(arena, known, n_known);
   return 0;
+}
+
+int build_zone_index(zone_arena_t *arena, bool harmonize_ttls) {
+  char **const known = arena->sorted_unique_names;
+  const size_t n_known = known ? arena->sorted_unique_count : 0;
+  arena->sorted_unique_names = NULL;
+  const int rc = build_index(arena, harmonize_ttls, known, n_known);
+  free(known);
+  return rc;
 }
 
 /* RFC 6672 section 2.4: nothing may exist below a DNAME (a name whose ancestor owns a DNAME RR).

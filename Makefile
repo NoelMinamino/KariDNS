@@ -978,7 +978,7 @@ wire_helpers_test: test_wire_helpers
 	./test_wire_helpers
 
 test_zone_image: $(TEST_ZONEIMAGE_SRCS)
-	$(CC_DEPS) $(CFLAGS) -I. $(TEST_ZONEIMAGE_SRCS) -o test_zone_image $(LDFLAGS) -lcrypto
+	$(CC_DEPS) $(CFLAGS) -I. $(TEST_ZONEIMAGE_SRCS) -o test_zone_image $(LDFLAGS) -Wl,--wrap=compare_canonical_name -lcrypto
 
 zone_image_test: test_zone_image
 	./test_zone_image
@@ -1616,7 +1616,7 @@ test_wire_helpers-asan: $(TEST_WIREHELP_SRCS:.c=.utn.o)
 	$(CC) $(TEST_WIREHELP_SRCS:.c=.utn.o) -o $@ $(UT_ASAN_LDFLAGS) -lcrypto
 
 test_zone_image-asan: $(TEST_ZONEIMAGE_SRCS:.c=.utn.o)
-	$(CC) $(TEST_ZONEIMAGE_SRCS:.c=.utn.o) -o $@ $(UT_ASAN_LDFLAGS) -lcrypto
+	$(CC) $(TEST_ZONEIMAGE_SRCS:.c=.utn.o) -o $@ $(UT_ASAN_LDFLAGS) -Wl,--wrap=compare_canonical_name -lcrypto
 
 test_zone_parser_paths-asan: $(TEST_ZONEPATHS_SRCS:.c=.utn.o)
 	$(CC) $(TEST_ZONEPATHS_SRCS:.c=.utn.o) -o $@ $(UT_ASAN_LDFLAGS) -lcrypto

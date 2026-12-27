@@ -1616,18 +1616,28 @@ int zone_image_thaw(const zone_image_t *img, zone_arena_t *a) {
     uint8_t *pkt = malloc(255 + 10 + 65535);
     uint8_t *chk = malloc(65535);
     if (!pkt || !chk) { free(pkt); free(chk); return -1; }
+    char **name = calloc(img->n_names ? img->n_names : 1, sizeof(*name));      /* the owner names in the builder, by the number they have in the image */
     int rc = -1;
     /* file (builder) order: the order the zone had when it was frozen */
     for (uint32_t seq = 0; seq < n; seq++) {
         long_work_step();
-        if (thaw_one(img, zone_image_seq_rr(img, seq), a, pkt, chk, &a->records[a->count]) != 0) goto out;
+        const uint32_t k = zone_image_seq_rr(img, seq);
+        if (thaw_one(img, k, a, pkt, chk, &a->records[a->count]) != 0) goto out;
+        if (name) name[zone_image_rr_name(img, k)] = a->records[a->count].name;
         a->count++;
     }
     a->is_tinydns_format = (img->flags & ZONE_IMAGE_F_TINYDNS) != 0;
     if (thaw_zattr(img, a) != 0) goto out;
+    /* the image has the canonical order of its names: the index need not sort them (it does without memory for this) */
+    zone_arena_free_sorted_indexes(a);
+    char **const order = name && img->n_canon ? malloc(img->n_canon * sizeof(*order)) : NULL;
+    for (uint32_t i = 0; order && i < img->n_canon; i++) order[i] = name[zone_image_canon_name(img, i)];
+    a->sorted_unique_names = order;
+    a->sorted_unique_count = order ? img->n_canon : 0;
     if (build_zone_index(a, false) != 0) goto out;
     rc = 0;
 out:
+    free(name);
     free(pkt);
     free(chk);
     return rc;
