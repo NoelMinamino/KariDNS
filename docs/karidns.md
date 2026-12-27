@@ -582,6 +582,30 @@ options {
 - **`permissions-ceiling` and rights.** A peer can do what both allow: the rights that `karictl remote enroll --allow` gave it, and this list.
 - `named` and `named-checkconf` do not know the block.
 
+### Giving zones to other servers: `publish-feed`
+
+KariDNS only, 0.8. A **feed** is a set of primary zones that other hosts can fetch over the remote control channel, with their settings.
+
+**The feed alone decides who gets a zone.** Every peer it names gets every zone of the feed, also one with `allow-transfer { none; }`: `allow-transfer` is for zone transfers (AXFR, IXFR) and is not asked here. It travels with the zone as one of its settings.
+
+```
+options { remote-control { ... permissions-ceiling { read; bulk-get; }; ... }; };
+
+publish-feed "customers" {                   # or inside a view
+    peers { "replica1"; "replica2"; };
+    zones { "example.com"; "example.org"; };
+};
+```
+
+| Statement | Default | |
+|---|---|---|
+| `peers { "<name>"; ... };` | required | The names that the hosts got with `karictl remote enroll`, 64 at most. A peer also needs the right `bulk-get`, from `enroll --allow` and in `permissions-ceiling`. |
+| `zones { "<name>"; ... };` | every primary zone of the view, also those of the database | Only these. A name that is not a primary zone of the view is an error; in a view that takes zones from the database, a name that the file does not have may come from there. |
+
+- **Where.** In a view, or outside every view when there are none. 16 feeds at most, and the names of all feeds of the server are different. A zone can be in several feeds. Secondary zones, members of a catalog zone, forward and program zones and `in-view` zones are in no feed.
+- It needs a `remote-control` block. A reload changes feeds: a peer that is taken out gets nothing more, also not the rest of what it is fetching.
+- `named` and `named-checkconf` do not know the statement.
+
 ### ANY and RRSIG queries
 ### ANY and RRSIG queries
 
@@ -1046,6 +1070,7 @@ The name `_karidns-xfr` is reserved (the zone store keeps the copies of the seco
 | `minimal-responses yes\|no\|no-auth\|no-auth-recursive;` | Replaces the `options` value for the clients of this view. BIND makes the answer with the options of the view the client came through (`lib/ns/query.c`: `client->view->minimalresponses`), also for a zone that the view shares with another one. |
 | `in-view-settings owner\|view;` | See [Zones shared between views](#zones-shared-between-views-in-view). |
 | `server <prefix> { ... };` | Server statements of this view. When a view has any, they replace the top-level `server` statements as a whole (BIND uses the first list that exists, it does not merge); `karicheck conf` notes it. |
+| `publish-feed "<name>" { ... };` | KariDNS: the zones of this view that other servers can fetch. See [Giving zones to other servers](#giving-zones-to-other-servers-publish-feed). |
 | `zone "<name>" { ... };` | Zones of this view. The same zone name may appear in several views. `zone "<name>" { in-view "<view>"; };` is the zone of an earlier view: see [Zones shared between views](#zones-shared-between-views-in-view). |
 
 **Choosing a view by TSIG key.** `match-clients { key <name>; };` selects the view by the TSIG key of the request, as BIND 9.20 does (`bin/named/server.c` `get_matching_view_sync()`: for each view in the order defined, the message signature is checked with that view's key ring, `dns_message_checksig(message, view)`, and then `dns_acl_allowed(srcaddr, tsig identity, view->matchclients)` decides). The list is an ordinary address match list: the first element that matches decides, a `!` element that matches denies the view, a list in which nothing matches does not select the view; a `key` element matches a request that is signed with a key of that name **and whose signature verifies in this view's key ring** (the global keys and the view's own `key` statements: two views may have a key of one name with different secrets, each is checked against its own). Consequences:

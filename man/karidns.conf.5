@@ -2123,6 +2123,49 @@ it is corrected (a wrong \fBuser\fR or \fBtx\-user\fR also in the file).
 rights that \fBkarictl remote enroll \-\-allow\fR gave it, and this list.
 .IP \(bu 2
 \fBnamed\fR and \fBnamed\-checkconf\fR do not know the block.
+.SS Giving zones to other servers: publish-feed
+KariDNS only, 0.8. A \fBfeed\fR is a set of primary zones that other hosts can
+fetch over the remote control channel, with their settings.
+.PP
+\fBThe feed alone decides who gets a zone.\fR Every peer it names gets every
+zone of the feed, also one with \fBallow\-transfer { none; }\fR:
+\fBallow\-transfer\fR is for zone transfers (AXFR, IXFR) and is not asked
+here. It travels with the zone as one of its settings.
+.PP
+.RS 2
+.nf
+options { remote\-control { ... permissions\-ceiling { read; bulk\-get; }; ... }; };
+\&
+publish\-feed "customers" {                   # or inside a view
+    peers { "replica1"; "replica2"; };
+    zones { "example.com"; "example.org"; };
+};
+.fi
+.RE
+.TP 8
+\fBpeers { "<name>"; ... };\fR
+\fIDefault:\fR required
+.br
+The names that the hosts got with \fBkarictl remote enroll\fR, 64 at most. A
+peer also needs the right \fBbulk\-get\fR, from \fBenroll \-\-allow\fR and in
+\fBpermissions\-ceiling\fR.
+.TP 8
+\fBzones { "<name>"; ... };\fR
+\fIDefault:\fR every primary zone of the view, also those of the database
+.br
+Only these. A name that is not a primary zone of the view is an error; in a view
+that takes zones from the database, a name that the file does not have may come
+from there.
+.IP \(bu 2
+\fBWhere.\fR In a view, or outside every view when there are none. 16 feeds at
+most, and the names of all feeds of the server are different. A zone can be in
+several feeds. Secondary zones, members of a catalog zone, forward and program
+zones and \fBin\-view\fR zones are in no feed.
+.IP \(bu 2
+It needs a \fBremote\-control\fR block. A reload changes feeds: a peer that is
+taken out gets nothing more, also not the rest of what it is fetching.
+.IP \(bu 2
+\fBnamed\fR and \fBnamed\-checkconf\fR do not know the statement.
 .SS ANY and RRSIG queries
 .SS ANY and RRSIG queries
 KariDNS follows the changes ISC announced on 2026-11-24 for BIND 9 ("Upcoming
@@ -4002,6 +4045,10 @@ See Zones shared between views.
 Server statements of this view. When a view has any, they replace the top-level
 \fBserver\fR statements as a whole (BIND uses the first list that exists, it
 does not merge); \fBkaricheck conf\fR notes it.
+.TP 8
+\fBpublish\-feed "<name>" { ... };\fR
+KariDNS: the zones of this view that other servers can fetch. See Giving zones
+to other servers.
 .TP 8
 \fBzone "<name>" { ... };\fR
 Zones of this view. The same zone name may appear in several views. \fBzone

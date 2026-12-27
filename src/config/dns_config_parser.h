@@ -729,6 +729,19 @@ typedef struct {
   uint32_t count;
 } zone_cfg_index_t;
 
+/* publish-feed "name" { peers { ... }; zones { ... }; };  in a view, or outside every view (0.8 B3): the zones that peers of the remote control channel can fetch */
+#define KARIDNS_FEEDS_MAX 16              /* of the server; as CTL_KCR_FEEDS */
+#define KARIDNS_FEED_PEERS_MAX 64         /* as CTL_KCR_PEERS */
+typedef struct publish_feed {
+  char *name;                  /* A-Z a-z 0-9 . _ -, at most 63 characters, as the names of the peers */
+  char **peers;
+  int npeers;
+  char **zones;                /* absolute names in lower case, sorted with strcmp(); NULL: every primary zone of the view */
+  int nzones;
+  char loc[240];
+  struct publish_feed *next;
+} publish_feed_t;
+
 typedef struct view_config {
   char *name;
   char **match_clients;
@@ -762,6 +775,7 @@ typedef struct view_config {
   char *database_file;         /* "database-file": sqlite3, this view's own file */
   char *database_schema;       /* "database-schema": postgresql, this view's own schema */
   bool database_none;          /* "database none;": this view takes no DB zones */
+  publish_feed_t *feeds;       /* in the order written */
   struct view_config *next;
 } view_config_t;
 
@@ -1123,6 +1137,7 @@ typedef struct server_config_s {
   struct { char name[24]; long v; char loc[64]; } alias_note[3];   /* udp-bufsize / max-udp-size, udp-recvbuf-size / udp-receive-buffer, udp-sndbuf-size / udp-send-buffer */
   bool require_server_cookie;   /* options { require-server-cookie }: a UDP query with a client cookie but no valid server cookie gets BADCOOKIE (RFC 7873 §5.2.3) */
   char **catz_names; int catz_count;   /* options { catalog-zones { zone "name"; } }: names of zones (of every view) that are catalog zones */
+  publish_feed_t *top_feeds;   /* during the parse only: the feeds outside every view, which then belong to the implicit view */
   bool any_view_max_udp, any_view_cookie;   /* some view writes max-udp-size / require-server-cookie (set when the parse ends): the query path then looks the view up */
   bool any_view_rrl;            /* some view writes rate-limit (set when the parse ends): the query path then looks the view up */
   bool any_view_nocookie;        /* some view writes nocookie-udp-size (set when the parse ends) */

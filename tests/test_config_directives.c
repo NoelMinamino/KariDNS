@@ -1228,6 +1228,62 @@ static void test_program_zone_guard(void) {
 /* 0.8 B1: options { remote-control { } } (docs/kdctl1-spec.md 14.9), and the rules for its two users */
 #define RC(body) "options { remote-control { " body " }; };"
 #define RC_MIN "listen-on { 192.0.2.1; }; user \"p3\"; tx-user \"p4\"; "
+#define FEED_ZONES "zone \"b.test\" { type master; file \"/x\"; }; zone \"A.test\" { type master; file \"/x\"; }; zone \"s.test\" { type slave; masters { 192.0.2.9; }; }; "
+static void test_publish_feed(void) {
+    printf("[TEST] publish-feed \"name\" { peers { }; zones { }; }...\n");
+    server_config_t cfg;
+    if (parse_ok(RC(RC_MIN) FEED_ZONES "publish-feed \"all\" { peers { \"r2\"; \"r1\"; }; }; publish-feed two { zones { \"b.test.\"; \"a.TEST\"; }; peers { x; }; };", &cfg)) {
+        const publish_feed_t *const f = cfg.views->feeds;                  /* outside every view: of the implicit one */
+        CHECK(!cfg.top_feeds && f && f->next && !f->next->next);
+        CHECK_STR(f->name, "all");
+        CHECK(f->npeers == 2 && !f->zones && f->nzones == 0);
+        CHECK_STR(f->peers[0], "r1");
+        CHECK_STR(f->peers[1], "r2");
+        CHECK(f->next->nzones == 2 && f->next->npeers == 1);
+        CHECK_STR(f->next->zones[0], "a.test.");
+        CHECK_STR(f->next->zones[1], "b.test.");
+        free_server_config_fields(&cfg);
+    }
+    if (parse_ok(RC(RC_MIN) "view \"one\" { " FEED_ZONES "publish-feed \"f1\" { peers { r; }; }; }; view \"two\" { zone \".\" { type master; file \"/x\"; }; publish-feed \"f2\" { peers { r; }; zones { \"\"; }; }; };", &cfg)) {
+        CHECK_STR(cfg.views->feeds->name, "f1");
+        CHECK_STR(cfg.views->next->feeds->name, "f2");
+        CHECK_STR(cfg.views->next->feeds->zones[0], ".");
+        free_server_config_fields(&cfg);
+    }
+    /* a zone that is not in the file can be one of the database, when the view takes zones from there */
+#define FEED_DB "options { database { driver sqlite3; database-file \"/x\"; loader-user \"l\"; }; remote-control { " RC_MIN " }; };"
+    if (parse_ok(FEED_DB "publish-feed \"f\" { peers { r; }; zones { \"not.here\"; }; };", &cfg)) {
+        CHECK_STR(cfg.views->feeds->zones[0], "not.here.");
+        free_server_config_fields(&cfg);
+    }
+    static const char *const bad[][2] = {
+        { "a feed without remote-control", FEED_ZONES "publish-feed f { peers { r; }; };" }, { "a feed without a name", RC(RC_MIN) "publish-feed { peers { r; }; };" },
+        { "a feed with a name that is none", RC(RC_MIN) "publish-feed \"a b\" { peers { r; }; };" }, { "no peers", RC(RC_MIN) "publish-feed f { };" }, { "empty peers", RC(RC_MIN) "publish-feed f { peers { }; };" },
+        { "empty zones", RC(RC_MIN) "publish-feed f { peers { r; }; zones { }; };" }, { "peers twice", RC(RC_MIN) "publish-feed f { peers { r; }; peers { s; }; };" }, { "a peer twice", RC(RC_MIN) "publish-feed f { peers { r; r; }; };" },
+        { "a peer that is no name", RC(RC_MIN) "publish-feed f { peers { \"r/1\"; }; };" }, { "a list in the peers", RC(RC_MIN) "publish-feed f { peers { { r; }; }; };" }, { "an unknown word", RC(RC_MIN) "publish-feed f { peer { r; }; };" },
+        { "peers without a brace", RC(RC_MIN) "publish-feed f { peers r; };" }, { "a peer without ;", RC(RC_MIN) "publish-feed f { peers { r }; };" }, { "a feed without ;", RC(RC_MIN) "publish-feed f { peers { r; }; }" },
+        { "a feed without a brace", RC(RC_MIN) "publish-feed f;" },
+        { "a feed twice", RC(RC_MIN) "publish-feed f { peers { r; }; }; publish-feed f { peers { r; }; };" },
+        { "a feed twice, in two views", RC(RC_MIN) "view a { publish-feed f { peers { r; }; }; }; view b { publish-feed f { peers { r; }; }; };" },
+        { "a feed outside the views", RC(RC_MIN) "view a { }; publish-feed f { peers { r; }; };" }, { "a bad feed in a view", RC(RC_MIN) "view a { publish-feed f { }; };" },
+        { "a zone that is not there", RC(RC_MIN) FEED_ZONES "publish-feed f { peers { r; }; zones { \"c.test\"; }; };" }, { "a secondary", RC(RC_MIN) FEED_ZONES "publish-feed f { peers { r; }; zones { \"s.test\"; }; };" },
+        { "a zone twice", RC(RC_MIN) FEED_ZONES "publish-feed f { peers { r; }; zones { \"a.test\"; \"A.TEST.\"; }; };" }, { "a zone that is no name", RC(RC_MIN) "publish-feed f { peers { r; }; zones { \"a..test\"; }; };" },
+        { "the zone of another view", RC(RC_MIN) "view a { " FEED_ZONES " }; view b { zone \"a.test\" { in-view a; }; publish-feed f { peers { r; }; zones { \"a.test\"; }; }; };" },
+        { "a zone that is not there, in a view without the database", FEED_DB "view a { database none; publish-feed f { peers { r; }; zones { \"not.here\"; }; }; };" },
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) expect_reject(bad[i][0], bad[i][1]);
+    char big[4000];
+    for (int feeds = 0; feeds < 2; feeds++)
+        for (int over = 0; over < 2; over++) {
+            size_t o = (size_t)snprintf(big, sizeof(big), "%s", RC(RC_MIN));
+            if (!feeds) o += (size_t)snprintf(big + o, sizeof(big) - o, "publish-feed f { peers { ");
+            for (int i = 0; i < (feeds ? 16 : 64) + over; i++) o += (size_t)snprintf(big + o, sizeof(big) - o, feeds ? "publish-feed f%d { peers { r; }; };" : "p%d; ", i);
+            if (!feeds) snprintf(big + o, sizeof(big) - o, "}; };");
+            if (over) expect_reject(feeds ? "17 feeds" : "65 peers", big);
+            else if (parse_ok(big, &cfg)) free_server_config_fields(&cfg);
+        }
+}
+
 static void test_remote_control(void) {
     printf("[TEST] options { remote-control { } }...\n");
     server_config_t cfg;
@@ -6932,6 +6988,7 @@ int main(void) {
     test_zone_types_and_files();
     test_zone_program_and_forward();
     test_program_zone_guard();
+    test_publish_feed();
     test_remote_control();
     test_zone_rate_limit();
     test_alerts_block();
