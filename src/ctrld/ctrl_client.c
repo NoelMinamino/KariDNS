@@ -226,14 +226,26 @@ int cl_key_save(client_t *cl) {
     return CL_LOCAL;
 }
 
-static int key_read(client_t *cl) {
+static int key_read(ctl_crypto_t *c, int dir, st_key_t *k) {
     uint8_t *b;
     size_t n;
-    int rc = st_read(cl->dir, "client.key", ST_KEY_LEN, &b, &n);
+    int rc = st_read(dir, "client.key", ST_KEY_LEN, &b, &n);
     if (rc != CTL_OK) return rc;
-    rc = st_key_get(cl->c, b, n, ST_CLIENT_KEY, &cl->key);
+    rc = st_key_get(c, b, n, ST_CLIENT_KEY, k);
     st_free(b, n);
     return rc;
+}
+
+static int keys_make(ctl_crypto_t *c, const st_key_t *k, ctl_sigkey_t own[2]) {
+    int rc = ctl_sig_from_seed(c, k->seed, &own[0]);
+    if (rc == CTL_OK && k->have_next) rc = ctl_sig_from_seed(c, k->next, &own[1]);
+    if (rc != CTL_OK) ctl_sig_free(&own[0]);
+    return rc;
+}
+
+int cl_own_read(ctl_crypto_t *c, int dir, st_key_t *k, ctl_sigkey_t own[2]) {
+    const int rc = key_read(c, dir, k);
+    return rc == CTL_OK ? keys_make(c, k, own) : rc;
 }
 
 /* The first key.  Under a lock: two processes that both find none would make two, and one of them would go on with a key that is on no disk.  *said: why it did not work */
@@ -245,7 +257,7 @@ static int key_make(client_t *cl, bool *said) {
         *said = true;
         return CTL_ERR_IO;
     }
-    rc = key_read(cl);                           /* (another process may have been faster) */
+    rc = key_read(cl->c, cl->dir, &cl->key);     /* (another process may have been faster) */
     if (rc == CTL_ERR_NOT_FOUND) {
         rc = ctl_rand(cl->key.seed, sizeof(cl->key.seed));
         if (rc == CTL_OK && cl_key_save(cl) != CL_OK) {
@@ -259,15 +271,14 @@ static int key_make(client_t *cl, bool *said) {
 
 int cl_key_load(client_t *cl, bool make) {
     bool said = false;
-    int rc = key_read(cl);
+    int rc = key_read(cl->c, cl->dir, &cl->key);
     if (rc == CTL_ERR_NOT_FOUND && !make) {
         cl_say("there is no client.key in the state directory: `karidns-ctrl enroll` or `karidns-ctrl keygen` makes one");
         return CL_LOCAL;
     }
     if (rc == CTL_ERR_NOT_FOUND) rc = key_make(cl, &said);
     if (said) return CL_LOCAL;
-    if (rc == CTL_OK) rc = ctl_sig_from_seed(cl->c, cl->key.seed, &cl->own[0]);
-    if (rc == CTL_OK && cl->key.have_next) rc = ctl_sig_from_seed(cl->c, cl->key.next, &cl->own[1]);
+    if (rc == CTL_OK) rc = keys_make(cl->c, &cl->key, cl->own);
     if (rc != CTL_OK) {
         cl_say("client.key cannot be used: it is damaged or cannot be read");
         return CL_LOCAL;
@@ -337,21 +348,37 @@ int cl_profile_save(client_t *cl) {
 
 /* === the lock and last_sent (7.1 steps 1 and 2) ========================================================================================================================================= */
 
-static int seq_name(client_t *cl, const uint8_t *h_self, const uint8_t *h_server, char out[33]) {
+static int seq_name(ctl_crypto_t *c, const uint8_t *h_self, const uint8_t *h_server, char out[33]) {
     static const char LABEL[] = "KDCTL-v1 lock";
     uint8_t h[CTL_HASH_LEN];
     const ctl_iov_t v[] = { { LABEL, sizeof(LABEL) - 1 }, { h_self, CTL_HASH_LEN }, { h_server, CTL_HASH_LEN } };
-    const int rc = ctl_hash(cl->c, v, 3, h);
+    const int rc = ctl_hash(c, v, 3, h);
     for (int i = 0; i < 16; i++) snprintf(out + 2 * i, 3, "%02x", h[i]);
     return rc;
 }
 
-int cl_lock(client_t *cl, const uint8_t h_self[CTL_HASH_LEN], const uint8_t h_server[CTL_HASH_LEN], uint64_t *last) {
+int cl_seq_open(ctl_crypto_t *c, int seq, const uint8_t h_self[CTL_HASH_LEN], const uint8_t h_server[CTL_HASH_LEN]) {
     char name[33];
+    return seq_name(c, h_self, h_server, name) == CTL_OK ? openat(seq, name, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600) : -1;
+}
+
+uint64_t cl_seq_read(ctl_crypto_t *c, int fd) {
     uint8_t b[SEQ_LEN], h[CTL_HASH_LEN];
+    return pread(fd, b, sizeof(b), 0) == SEQ_LEN && ctl_hash1(c, b, 8, h) == CTL_OK && memcmp(h, b + 8, 8) == 0 ? ctl_get64(b) : 0;
+}
+
+int cl_seq_write(ctl_crypto_t *c, int fd, uint64_t ts) {
+    uint8_t b[SEQ_LEN], h[CTL_HASH_LEN];
+    ctl_put64(b, ts);
+    if (ctl_hash1(c, b, 8, h) != CTL_OK) return CTL_ERR_IO;
+    memcpy(b + 8, h, 8);
+    return pwrite(fd, b, sizeof(b), 0) == SEQ_LEN && fsync(fd) == 0 ? CTL_OK : CTL_ERR_IO;             /* in place: the lock is on this file */
+}
+
+int cl_lock(client_t *cl, const uint8_t h_self[CTL_HASH_LEN], const uint8_t h_server[CTL_HASH_LEN], uint64_t *last) {
     cl_unlock(cl);
     *last = 0;
-    if (seq_name(cl, h_self, h_server, name) != CTL_OK || (cl->lock = openat(cl->seq, name, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600)) < 0) {
+    if ((cl->lock = cl_seq_open(cl->c, cl->seq, h_self, h_server)) < 0) {
         cl_say("the lock file in seq/ cannot be opened: %s", strerror(errno));
         return CL_LOCAL;
     }
@@ -363,8 +390,7 @@ int cl_lock(client_t *cl, const uint8_t h_self[CTL_HASH_LEN], const uint8_t h_se
         }
         nanosleep(&(struct timespec){ 0, 50000000 }, NULL);
     }
-    /* read after the lock was taken: the one who had it before may have used a later timestamp.  A file that is empty or damaged says nothing, and the server decides what is new (10.4) */
-    if (pread(cl->lock, b, sizeof(b), 0) == SEQ_LEN && ctl_hash1(cl->c, b, 8, h) == CTL_OK && memcmp(h, b + 8, 8) == 0) *last = ctl_get64(b);
+    *last = cl_seq_read(cl->c, cl->lock);
     return CL_OK;
 }
 
@@ -372,11 +398,7 @@ void cl_unlock(client_t *cl) { fd_close(&cl->lock); }
 
 static int save_last_sent(void *arg, uint64_t ts, uint64_t *mono) {
     client_t *const cl = arg;
-    uint8_t b[SEQ_LEN], h[CTL_HASH_LEN];
-    ctl_put64(b, ts);
-    if (ctl_hash1(cl->c, b, 8, h) != CTL_OK) return CTL_ERR_IO;
-    memcpy(b + 8, h, 8);
-    if (pwrite(cl->lock, b, sizeof(b), 0) != SEQ_LEN || fsync(cl->lock) != 0) return CTL_ERR_IO;       /* in place: the lock is on this file */
+    if (cl_seq_write(cl->c, cl->lock, ts) != CTL_OK) return CTL_ERR_IO;
     *mono = cl_now().mono;
     return CTL_OK;
 }
@@ -546,44 +568,62 @@ static int try_pair(client_t *cl, int self, const uint8_t *server_pk, const uint
 }
 
 /* 0 or 1; -1: it is not a key of this host */
-static int own_by_fpr(const client_t *cl, const uint8_t fpr[CTL_FPR_LEN]) {
-    if (memcmp(cl->own[0].h, fpr, CTL_FPR_LEN) == 0) return 0;
-    return cl->key.have_next && memcmp(cl->own[1].h, fpr, CTL_FPR_LEN) == 0 ? 1 : -1;
+static int own_by_fpr(const st_key_t *k, const ctl_sigkey_t own[2], const uint8_t fpr[CTL_FPR_LEN]) {
+    if (memcmp(own[0].h, fpr, CTL_FPR_LEN) == 0) return 0;
+    return k->have_next && memcmp(own[1].h, fpr, CTL_FPR_LEN) == 0 ? 1 : -1;
+}
+
+bool cl_way(const profile_t *p, const st_key_t *k, const ctl_sigkey_t own[2], int way, int *self, const uint8_t **pk, const uint8_t **locator) {
+    *self = own_by_fpr(k, own, way == CL_WAY_ROTATE ? p->rot_fpr : p->key_fpr);
+    *pk = way == CL_WAY_NEXT ? p->next_pk : p->pk;
+    *locator = way == CL_WAY_ROTATE ? p->rot_locator : way == CL_WAY_NEXT ? p->next_locator : p->locator;
+    return way == CL_WAY_NOW || (way == CL_WAY_ROTATE ? p->have_rotate && *self >= 0 : p->have_next);
+}
+
+bool cl_way_worked(profile_t *p, int way) {
+    const bool approved = p->approved;
+    if (way == CL_WAY_ROTATE) {                  /* the server deletes the old key with the first packet of this session (10.1 step 3) */
+        memcpy(p->locator, p->rot_locator, sizeof(p->locator));
+        memcpy(p->key_fpr, p->rot_fpr, sizeof(p->key_fpr));
+        p->have_rotate = false;
+    } else if (way == CL_WAY_NEXT) {             /* the old server key is gone, or goes with the KEY_NEXT_ACK (10.2) */
+        memcpy(p->pk, p->next_pk, sizeof(p->pk));
+        memcpy(p->locator, p->next_locator, sizeof(p->locator));
+        p->have_next = false;
+    }
+    p->approved = true;                          /* a normal handshake works only for a peer that root has approved (9.2) */
+    return way != CL_WAY_NOW || !approved;
+}
+
+bool cl_next_known(profile_t *p, const uint8_t pk[CTL_PK_LEN], const uint8_t locator[CTL_LOCATOR_LEN]) {
+    const bool known = p->have_next && memcmp(p->next_pk, pk, CTL_PK_LEN) == 0 && memcmp(p->next_locator, locator, CTL_LOCATOR_LEN) == 0;
+    p->have_next = true;
+    memcpy(p->next_pk, pk, CTL_PK_LEN);
+    memcpy(p->next_locator, locator, CTL_LOCATOR_LEN);
+    return known;
 }
 
 int cl_session(client_t *cl) {
     profile_t *const p = &cl->p;
-    const int now = own_by_fpr(cl, p->key_fpr), rot = p->have_rotate ? own_by_fpr(cl, p->rot_fpr) : -1;
-    if (now < 0) {
+    const uint8_t *pk, *locator;
+    int self, rc = CL_NO_ANSWER;
+    unsigned left = 0;
+    bool changed = false;
+    for (int way = 0; way < CL_WAYS; way++) left += cl_way(p, &cl->key, cl->own, way, &self, &pk, &locator);
+    (void)cl_way(p, &cl->key, cl->own, CL_WAY_NOW, &self, &pk, &locator);
+    if (self < 0) {
         cl_say("the profile of %s belongs to another key than the one in client.key", p->name);
         return CL_LOCAL;
     }
-    unsigned left = 1 + (rot >= 0) + p->have_next;
-    int rc = CL_NO_ANSWER;
-    bool changed = false;
-    for (int way = 0; way < 3 && rc == CL_NO_ANSWER; way++) {
-        if ((way == 0 && rot < 0) || (way == 2 && !p->have_next)) continue;
+    for (int way = 0; way < CL_WAYS && rc == CL_NO_ANSWER; way++) {
+        if (!cl_way(p, &cl->key, cl->own, way, &self, &pk, &locator)) continue;
         const uint64_t mono = cl_now().mono;
         const uint64_t until = mono < cl->end ? mono + (cl->end - mono) / left-- : mono;       /* silence is all that a wrong pair gets, so each has its part of the time */
-        if (way == 0) rc = try_pair(cl, rot, p->pk, p->rot_locator, until);
-        else if (way == 1) rc = try_pair(cl, now, p->pk, p->locator, until);
-        else rc = try_pair(cl, now, p->next_pk, p->next_locator, until);
-        if (rc != CL_OK) continue;
-        if (way == 0) {                          /* the server deletes the old key with the first packet of this session (10.1 step 3) */
-            memcpy(p->locator, p->rot_locator, sizeof(p->locator));
-            memcpy(p->key_fpr, p->rot_fpr, sizeof(p->key_fpr));
-            p->have_rotate = false;
-            changed = true;
-        } else if (way == 2) {                   /* the old server key is gone: the confirmation had arrived, and the profile was not stored */
-            memcpy(p->pk, p->next_pk, sizeof(p->pk));
-            memcpy(p->locator, p->next_locator, sizeof(p->locator));
-            p->have_next = false;
-            changed = true;
-        }
+        rc = try_pair(cl, self, pk, locator, until);
+        if (rc == CL_OK) changed = cl_way_worked(p, way);
     }
     if (rc == CL_NO_ANSWER) cl_no_answer(cl);
     if (rc != CL_OK) return rc;
-    if (!p->approved) p->approved = changed = true;                      /* a normal handshake works only for a peer that root has approved (9.2) */
     return changed ? cl_profile_save(cl) : CL_OK;
 }
 
@@ -680,10 +720,7 @@ static int next_key(client_t *cl, const uint8_t *tlv, size_t len) {
         cl_say("WARNING: %s sent a new key that is not signed by the old one; it is ignored", p->name);
         return CL_OK;
     }
-    const bool known = p->have_next && memcmp(p->next_pk, k.pk, CTL_PK_LEN) == 0 && memcmp(p->next_locator, loc, sizeof(loc)) == 0;
-    p->have_next = true;
-    memcpy(p->next_pk, k.pk, CTL_PK_LEN);
-    memcpy(p->next_locator, loc, sizeof(loc));
+    const bool known = cl_next_known(p, k.pk, loc);
     ctl_sig_free(&k);
     if (!known && cl_profile_save(cl) != CL_OK) return CL_LOCAL;
     if (!known && !cl->on_disk) return CL_OK;
@@ -692,9 +729,7 @@ static int next_key(client_t *cl, const uint8_t *tlv, size_t len) {
         return CL_OK;                            /* the next run does it */
     }
     free(b);
-    memcpy(p->pk, p->next_pk, CTL_PK_LEN);
-    memcpy(p->locator, p->next_locator, sizeof(p->locator));
-    p->have_next = false;
+    (void)cl_way_worked(p, CL_WAY_NEXT);
     return cl_profile_save(cl);
 }
 
@@ -930,7 +965,7 @@ int cl_cmd_rotate(const char *state_dir, const char *name, unsigned timeout_s) {
     int rc = cl_open(&cl, state_dir, timeout_s);
     if (rc == CL_OK) rc = cl_key_load(&cl, false);
     if (rc == CL_OK) rc = cl_profile_disk(&cl, name);
-    if (rc == CL_OK && own_by_fpr(&cl, cl.p.key_fpr) == 1) {             /* this server has the next key already */
+    if (rc == CL_OK && own_by_fpr(&cl.key, cl.own, cl.p.key_fpr) == 1) {             /* this server has the next key already */
         if (servers_with(&cl, cl.own[0].h, name, list, sizeof(list))) {
             cl_say("%s has the new key already.  Rotate it at these servers first, then there can be another one: %s", name, list);
             rc = CL_LOCAL;

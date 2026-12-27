@@ -709,7 +709,7 @@ static void lock_and_clock(void) {
     static client_t cl;
     CHECK(cl_open(&cl, g_dir, 5) == CL_OK && cl_key_load(&cl, false) == CL_OK && cl_profile_disk(&cl, "ns1") == CL_OK);
     uint8_t h[48], b[SEQ_LEN];
-    CHECK(ctl_hash1(C, cl.p.pk, CTL_PK_LEN, h) == CTL_OK && seq_name(&cl, cl.own[0].h, h, name) == CTL_OK);
+    CHECK(ctl_hash1(C, cl.p.pk, CTL_PK_LEN, h) == CTL_OK && seq_name(cl.c, cl.own[0].h, h, name) == CTL_OK);
     snprintf(path, sizeof(path), "%s/seq/%s", g_dir, name);
     const int fd = open(path, O_RDWR);
     CHECK(fd >= 0 && pread(fd, b, sizeof(b), 0) == SEQ_LEN);
