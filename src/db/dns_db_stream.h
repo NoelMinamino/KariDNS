@@ -52,7 +52,8 @@
  *                     the loader and the Backend are one package, and there is no other way to send a zone.
  *   INVENTORY_REQ (2) no tags (empty body)
  *   BATCH_BEGIN (3)   1 batch_id u64 R | 2 kind u8 R (0 startup,1 full,2 diff,3 zone,4 auto) | 3 change_seq u64 R |
- *                     4 request_id u64 O (B6a: the batch answers that RELOAD_REQ; absent or 0 = not an answer)
+ *                     4 request_id u64 O (B6a: the batch answers that RELOAD_REQ; absent or 0 = not an answer) | 5 cfg_generation u64 O (the CONFIG it numbers its views with) |
+ *                     6 one_view u8 O (0.8 B3: 1 = a diff that looked at one view only: it says nothing about the zones of the others)
  *   ZONE_BEGIN (4)    1 view view R | 2 zone name R | 3 source_id i64 R (above 0) | 4 zone_kind u8 R (0 primary,1 secondary,
  *                     2 catalog) | 5 serial u32 R | 6 flags u32 R (bit0 presigned, bit1 extended, bit2 tinydns, bit3 summary, bit4 image, bit5 signer-wait (0.7, KDB_ZF_SIGNER_WAIT); others 0) |
  *                     7 rr_count u64 R (primary: the RRs of the zone image, >= 1; secondary and catalog: 0, no data, B7b) | 8 digest bytes R (exactly 32) |
@@ -408,7 +409,8 @@ typedef struct { const char *p; uint32_t len; } kdb_str_t;     /* p == NULL: abs
 typedef struct { uint16_t proto; kdb_str_t loader_version, driver; uint32_t pid; uint32_t features; /* tag 5, KDB_FEAT_*; 0 = absent */
                  uint32_t image_version;   /* tag 6 (0.7 M3): the zone image version the loader builds; 0 = absent */ } kdb_hello_t;
 typedef struct { uint64_t batch_id; uint8_t kind; uint64_t change_seq; uint64_t request_id; /* 0 = none */
-                 uint64_t cfg_generation; /* the CONFIG the loader made the batch with (tag 5; 0 = not sent) */ } kdb_batch_begin_t;
+                 uint64_t cfg_generation; /* the CONFIG the loader made the batch with (tag 5; 0 = not sent) */
+                 bool one_view; /* tag 6 */ } kdb_batch_begin_t;
 typedef struct {
     uint16_t view; char name[DNS_NAME_TEXT_SIZE]; int64_t source_id; uint8_t zone_kind; uint32_t serial;
     uint32_t flags; uint64_t rr_count; uint8_t digest[KDB_DIGEST_LEN]; kdb_str_t settings, profile;

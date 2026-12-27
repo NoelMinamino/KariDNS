@@ -609,6 +609,7 @@ typedef struct {
     } st;
     uint64_t batch_id;
     uint8_t batch_kind;
+    bool one_view;                    /* the batch looks at one view only */
     uint64_t change_seq;
     bool batch_open;                  /* BATCH_BEGIN sent, BATCH_END not yet */
     /* diff reload (B6a) */
@@ -3465,7 +3466,7 @@ static int send_batch_begin(ctx_t *x, uint64_t id, uint8_t kind, uint64_t change
         kdb_enc_u8(&x->enc, 2, kind) != 0 || kdb_enc_u64(&x->enc, 3, change_seq) != 0 ||
         (x->req_id && kdb_enc_u64(&x->enc, 4, x->req_id) != 0) ||
         /* the CONFIG this batch numbers its views with: the Backend may have sent a newer one meanwhile (review db_ingest [1]) */
-        (x->io && x->io->cfg.generation && kdb_enc_u64(&x->enc, 5, x->io->cfg.generation) != 0) ||
+        (x->io && x->io->cfg.generation && kdb_enc_u64(&x->enc, 5, x->io->cfg.generation) != 0) || (x->one_view && kdb_enc_u8(&x->enc, 6, 1) != 0) ||
         kdb_enc_end(&x->enc) != 0 || send_enc(x) != 0)
         return -1;
     return 0;
@@ -7942,6 +7943,7 @@ static int do_load(ctx_t *x, struct lio *io, uint8_t kind, int only_view, const 
     x->drv = drv;
     x->batch_id = ++io->batch_seq;
     x->batch_kind = kind;
+    x->one_view = only_view >= 0;
     x->change_seq = 0;
     x->view_err = false;
     x->batch_open = false;

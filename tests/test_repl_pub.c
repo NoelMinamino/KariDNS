@@ -32,7 +32,8 @@ static void *t_calloc(size_t k, size_t n) { return t_fails() ? NULL : calloc(k, 
 static char *t_strdup(const char *s) { return t_fails() ? NULL : strdup(s); }
 #define REPL_STALL_MS 700
 #define REPL_NEWS_MS 40
-#define REPL_LATE_MS 400
+static atomic_int t_late = 400;
+#define REPL_LATE_MS atomic_load(&t_late)
 /* (the headers first: they use the functions too) */
 #include "dns_server_internal.h"
 #include "dns_snapshot_rcu.h"
@@ -147,23 +148,33 @@ static bool unpinned(const char *view, const char *zone) {
     return pins(view, zone) == 0;
 }
 
-/* the id that the zone has to have: as karicheck computes it */
-static uint64_t want_id(const char *view, const char *zone, uint8_t id[KRS_ID_LEN]) {
+/* the id that the zone has to have: as karicheck computes it.  data: the view that has the data (a zone of the database here has it from another view) */
+static zone_ext_shared_t *b_settings(const char *zone) {      /* one zone of the database has settings; the others have none.  Nobody may transfer either */
+    char err[200];
+    return strcmp(zone, "big.test.") == 0 ? db_settings_parse("zone-udp-bufsize 1400;", 22, err, sizeof(err)) : NULL;
+}
+static uint64_t want_of(const char *view, const char *data, const char *zone, uint8_t id[KRS_ID_LEN]) {
     static char text[KARIDNS_SETTINGS_MAX + 1], canon[KARIDNS_SETTINGS_MAX + 1];
     char err[200];
     server_config_t *const c = acquire_config_snapshot();
-    const zone_config_t *const z = find_zone_config_in_view(c, view, zone);
+    zone_ext_shared_t *const sh = data == view ? NULL : b_settings(zone);
+    zone_config_t *const own = data == view ? NULL : db_zone_config_new(zone, sh);
+    const zone_config_t *const z = own ? own : find_zone_config_in_view(c, view, zone);
     const char *why;
     uint64_t size = 0;
     const size_t n = zone_settings_render_in_view(c, z, view, false, text, sizeof(text));
     krs_image_opts_t o = { .apex = zone, .settings = canon, .conf_tags = { c->location_tags, c->ecs_tags }, .conf_tag_count = { c->location_tag_count, c->ecs_tag_count } };
     o.settings_len = zone_settings_canonical(text, n, NULL, 0, canon, sizeof(canon), err, sizeof(err));
-    CHECK(o.settings_len != (size_t)-1);
-    CHECK(krs_image_id(atomic_load(&entry_of(view, zone)->rcu.active)->image, &o, id, &size, &why) == KRS_OK);
+    CHECK(o.settings_len != (size_t)-1 && (!own || (strstr(canon, "allow-transfer { none; };") && !strstr(canon, "zone-udp-bufsize 1400;") == !sh)));
+    if (own) free_zone_config(own);
+    if (sh) zone_ext_shared_unref(sh);
+    CHECK(krs_image_id(atomic_load(&entry_of(data, zone)->rcu.active)->image, &o, id, &size, &why) == KRS_OK);
     return size;
 }
+static uint64_t want_id(const char *view, const char *zone, uint8_t id[KRS_ID_LEN]) { return want_of(view, view, zone, id); }
 
 /* --- karidns-ctrl ------------------------------------------------------------------------------------------------------------------------------------------------- */
+#define KNOWN 4000
 typedef struct { bool in, there; uint32_t serial; uint64_t size; uint8_t id[KRS_ID_LEN]; char name[80]; } known_t;
 static struct {
     int in, out;
@@ -174,7 +185,7 @@ static struct {
     unsigned nfeeds, npend, wholes;
     char feed[16][64], pend[16][64], peer[16][64];
     unsigned peers[16];
-    known_t z[16][200];
+    known_t z[16][KNOWN];
     unsigned said[16], whole[16];                /* ZONE and GONE frames, COMPLETE frames */
 } D;
 
@@ -199,7 +210,7 @@ static void send_out(size_t (*mk)(uint8_t *), const uint8_t *p, size_t n) {
 }
 
 static known_t *known(unsigned feed, const char *name) {
-    for (int i = 0; i < 200; i++) if (D.z[feed][i].in && strcmp(D.z[feed][i].name, name) == 0) return &D.z[feed][i];
+    for (int i = 0; i < KNOWN; i++) if (D.z[feed][i].in && strcmp(D.z[feed][i].name, name) == 0) return &D.z[feed][i];
     return NULL;
 }
 static void take(void) {
@@ -215,7 +226,7 @@ static void take(void) {
             k->in = false;
             return;
         }
-        for (int i = 0; !k && i < 200; i++) if (!D.z[f->feed][i].in) k = &D.z[f->feed][i];
+        for (int i = 0; !k && i < KNOWN; i++) if (!D.z[f->feed][i].in) k = &D.z[f->feed][i];
         CHECK(k);
         *k = (known_t){ .in = true, .there = f->state == 0, .serial = f->serial, .size = f->size };
         snprintf(k->name, sizeof(k->name), "%.79s", name);
@@ -264,8 +275,15 @@ static int frame(int ms) {
     }
 }
 /* until feed i has had n COMPLETE */
-static void whole(unsigned i, unsigned n) { while (D.whole[i] < n) CHECK(frame(20000) == 1); }
-static void quiet(void) { const int r = frame(5 * REPL_NEWS_MS); if (r) printf("frame %d type %u feed %u\n", r, D.f.type, D.f.feed); CHECK(r == 0); }
+static void whole_at(unsigned i, unsigned n, int line) {
+    while (D.whole[i] < n) {
+        const int r = frame(20000);
+        if (r != 1) printf("whole(%u, %u) of line %d: %d\n", i, n, line, r);
+        CHECK(r == 1);
+    }
+}
+#define whole(i, n) whole_at(i, n, __LINE__)
+#define quiet() do { const int r_ = frame(5 * REPL_NEWS_MS); if (r_) printf("frame %d type %u feed %u\n", r_, D.f.type, D.f.feed); CHECK(r_ == 0); } while (0)
 static void ended(void) {
     int r;
     while ((r = frame(20000)) == 1) { }
@@ -279,7 +297,7 @@ static bool right(unsigned feed, const char *view, const char *zone) {
 }
 static unsigned count(unsigned feed) {
     unsigned n = 0;
-    for (int i = 0; i < 200; i++) n += D.z[feed][i].in;
+    for (int i = 0; i < KNOWN; i++) n += D.z[feed][i].in;
     return n;
 }
 
@@ -321,6 +339,106 @@ static uint8_t stream(uint8_t id[KRS_ID_LEN]) {
     return status;
 }
 
+/* --- the database: a list of names.  A zone in it has the data of the zone of the same name in the view "src" ---------------------------------------------------------- */
+typedef struct { char name[24]; bool there; uint64_t key; } b_zone_t;
+static struct {
+    pthread_mutex_t mu;
+    b_zone_t z[KNOWN];
+    int n;
+    uint64_t token;
+    const char *why;
+    atomic_int broken;                               /* the walk cannot read the record after so many */
+    atomic_int walks, change;                         /* that have begun; the n-th piece from now: a batch comes in the middle */
+    atomic_int later, bad;                            /* so many of the next bodies are not there now, or cannot be used */
+} B = { .mu = PTHREAD_MUTEX_INITIALIZER, .token = 1 };
+
+static const char *b_state(const char *view, uint64_t *token) {
+    (void)view;
+    pthread_mutex_lock(&B.mu);
+    const char *const why = B.why;
+    *token = B.token;
+    pthread_mutex_unlock(&B.mu);
+    return why;
+}
+static int b_walk(repl_db_cursor_t *cur, const char *view, repl_db_fn fn, void *ud) {
+    int r = 1;
+    CHECK(strcmp(view, "db") == 0);
+    pthread_mutex_lock(&B.mu);
+    B.walks += cur->zid == 0;
+    if (B.change > 0 && --B.change == 0) B.token++;
+    for (int i = 0; i < 300 && r == 1; i++) {
+        const uint32_t at = cur->zid++;
+        if (at == 0) fn(ud, "b.test.", true, 99, 0);      /* (a zone { } has this name) */
+        if ((int)at >= B.n) r = 0;
+        else if (B.broken && (int)at == B.broken) r = -1;
+        else fn(ud, B.z[at].name, B.z[at].there, B.z[at].key, 1000 - at), fn(ud, B.z[at].name, false, 0, 0);      /* (the first word counts) */
+    }
+    pthread_mutex_unlock(&B.mu);
+    return r;
+}
+static int b_one(const char *view, const char *zone, uint64_t *key, zone_ext_shared_t **sh) {
+    int r = -1;
+    (void)view;
+    *key = 0;
+    *sh = b_settings(zone);
+    pthread_mutex_lock(&B.mu);
+    for (int i = 0; i < B.n; i++) if (strcmp(B.z[i].name, zone) == 0) r = B.z[i].there, *key = B.z[i].key;
+    pthread_mutex_unlock(&B.mu);
+    return r;
+}
+static int b_body(const char *view, const char *zone, repl_db_body_t *b) {
+    (void)view;
+    memset(b, 0, sizeof(*b));
+    pthread_mutex_lock(&B.mu);
+    const int r = B.later > 0 && B.later-- ? -1 : B.bad > 0 && B.bad-- ? 0 : 1;
+    pthread_mutex_unlock(&B.mu);
+    if (r != 1) return r;
+    rcu_aux_read_lock();
+    b->entry = entry_of("src", zone);
+    xfr_entry_hold(b->entry);
+    b->ver = atomic_load(&b->entry->rcu.active);
+    atomic_fetch_add(&b->ver->xfr_refs, 1);
+    b->img = b->ver->image;
+    b->stored = b;                               /* (it is paced as what comes from the store) */
+    rcu_aux_read_unlock();
+    return 1;
+}
+static void b_drop(repl_db_body_t *b) {
+    atomic_fetch_sub(&b->ver->xfr_refs, 1);
+    xfr_entry_release(b->entry);
+    memset(b, 0, sizeof(*b));
+}
+static const repl_db_ops_t B_OPS = { b_state, b_walk, b_one, b_body, b_drop };
+
+static void b_set(const char *name, bool there, uint64_t key) {
+    int i = 0;
+    pthread_mutex_lock(&B.mu);
+    while (i < B.n && strcmp(B.z[i].name, name) != 0) i++;
+    if (i == B.n) B.n++;
+    CHECK(B.n <= KNOWN);
+    snprintf(B.z[i].name, sizeof(B.z[i].name), "%s", name);
+    B.z[i].there = there;
+    B.z[i].key = key;
+    pthread_mutex_unlock(&B.mu);
+}
+static void b_del(const char *name) {
+    pthread_mutex_lock(&B.mu);
+    for (int i = 0; i < B.n; i++) if (strcmp(B.z[i].name, name) == 0) B.z[i] = B.z[--B.n];
+    pthread_mutex_unlock(&B.mu);
+}
+static void b_batch(const char *why) {           /* one ends, or (why) is under way */
+    pthread_mutex_lock(&B.mu);
+    B.why = why;
+    B.token++;
+    pthread_mutex_unlock(&B.mu);
+}
+static bool right_db(unsigned feed, const char *zone) {
+    uint8_t id[KRS_ID_LEN];
+    const known_t *const k = known(feed, zone);
+    const uint64_t size = want_of("db", "src", zone, id);
+    return k && k->there && k->size == size && memcmp(k->id, id, sizeof(id)) == 0;
+}
+
 /* --- the tests ------------------------------------------------------------------------------------------------------------------------------------------------------ */
 
 #define ZONES "zone \"a.test\" { type master; file \"%s/a\"; allow-transfer { none; }; }; zone \"B.test\" { type primary; file \"%s/b\"; }; zone \"lost.test\" { type master; file \"%s/lost\"; };" \
@@ -351,7 +469,12 @@ static void state(void) {                        /* docs/karidns.md "publish-fee
     SAYS("no memory");
     CHECK(rebuild_zone_db_from_config(n, true) >= 0 && !repl_set_state(V, &t) && t != u);      /* another token */
     server_config_t *const d = conf_only("options { database { driver sqlite3; database-file \"/x\"; loader-user \"l\"; }; };\nview \"v\" { }; view \"w\" { database none; };");
-    CHECK(rebuild_zone_db_from_config(d, true) >= 0 && repl_set_state("v", &t) && !repl_set_state("w", &t));
+    B.why = "no list";
+    CHECK(rebuild_zone_db_from_config(d, true) >= 0 && !repl_set_state("w", &t) && strcmp(repl_set_state("v", &t), "no list") == 0);
+    B.why = NULL;
+    CHECK(!repl_set_state("v", &t) && !repl_set_state("v", &u) && t == u);
+    B.token++;
+    CHECK(!repl_set_state("v", &u) && t != u && !repl_set_state("w", &t) && t == d->generation);
 #undef SAYS
 }
 
@@ -623,6 +746,165 @@ static void tags(void) {                         /* the tag definitions of the c
     CHECK(right(0, "__default__", "t.test.") && memcmp(id, known(0, "t.test.")->id, sizeof(id)) != 0);
 }
 
+#define DB "options { %s database { driver sqlite3; database-file \"/x\"; loader-user \"l\"; }; remote-control { listen-on { 192.0.2.1; }; user \"p3\"; tx-user \"p4\"; }; };\n" \
+           "view \"src\" { match-clients { 192.0.2.1; }; database none; zone \"a.test\" { type master; file \"%s/a\"; }; zone \"c.test\" { type master; file \"%s/c\"; }; zone \"big.test\" { type master; file \"%s/big\"; }; };\n" \
+           "view \"db\" { %s zone \"b.test\" { type master; file \"%s/b\"; }; zone \"h.test\" { type forward; forwarders { 192.0.2.3; }; };\n" \
+           "publish-feed \"d\" { peers { r1; }; }; publish-feed \"l\" { peers { r1; }; zones { %s }; }; };\n"
+#define DB_ARGS(o, v) o, g_dir, g_dir, g_dir, v, g_dir, *(v) ? "\"b.test\";" : "\"a.test\"; \"n.test\";"
+
+/* Zones of a database: they come by walks, and a set is whole only when nothing has changed from the first zone to the last */
+static void database(void) {
+    uint8_t id[KRS_ID_LEN], is[KRS_ID_LEN];
+    unsigned w, l;
+    b_set("a.test.", true, 11);
+    b_set("n.test.", false, 0);
+    b_set("h.test.", true, 13);                  /* (hidden by the zone of the configuration) */
+    B.why = "the list is not whole";
+    conf(DB, DB_ARGS("", ""));
+    while (strcmp(D.feed[0], "d") != 0) CHECK(frame(20000) == 1);
+    CHECK(wait_log("'d' has had no complete set for 0 s: the list is not whole", 1) && wait_log("'l' has had no complete set for 0 s: the list is not whole", 1));
+    CHECK(D.whole[0] == 0 && logged("no complete set for 0 s: the list is not whole") == 2);
+    /* the list is there, and the data of a zone is not: that is waited for, and then the zone is unavailable */
+    b_batch(NULL);
+    int64_t t = dns_mono_ms();
+    whole(0, 1);
+    whole(1, 1);
+    CHECK(dns_mono_ms() - t >= REPL_LATE_MS && logged("'d' has its first complete set: 4 zones, 2 of them unavailable") == 1);
+    CHECK(count(0) == 4 && right_db(0, "a.test.") && right(0, "db", "b.test.") && !known(0, "h.test.")->there && !known(0, "n.test.")->there && count(1) == 2 && right_db(1, "a.test."));
+    ask(0, "a.test.");
+    CHECK(stream(id) == CTL_KCR_OK && want_of("db", "src", "a.test.", is) && memcmp(id, is, sizeof(id)) == 0);
+    ask(0, "n.test.");
+    CHECK(stream(id) == CTL_KCR_NOT_THERE);
+    quiet();
+    /* data comes without a batch; another version of it; a batch with nothing in it for this view */
+    b_set("c.test.", false, 0);
+    published("db", "c.test.");                  /* a name that is new: a walk finds it */
+    whole(0, 2);
+    CHECK(count(0) == 5 && !known(0, "c.test.")->there);
+    B.later = 2;
+    b_set("c.test.", true, 17);
+    published("db", "c.test.");
+    whole(0, 3);
+    CHECK(right_db(0, "c.test.") && B.later == 0);
+    published("db", "other.test.");              /* a secondary: the database has no primary zone of this name */
+    b_batch(NULL);
+    quiet();
+    /* data that cannot be used */
+    B.bad = 1;
+    b_set("c.test.", true, 19);
+    published("db", "c.test.");
+    whole(0, 4);
+    CHECK(!known(0, "c.test.")->there && B.bad == 0);
+    published("db", "c.test.");
+    whole(0, 5);
+    CHECK(right_db(0, "c.test."));
+    /* zones come and go with a batch, and nothing is whole while it is under way */
+    l = D.whole[0];
+    b_batch("a batch is under way");
+    b_del("a.test.");
+    b_set("big.test.", true, 23);
+    published("db", "big.test.");
+    CHECK(wait_log("'d' has had no complete set for 0 s: a batch is under way", 1) && D.whole[0] == l);
+    b_batch(NULL);
+    whole(0, l + 1);
+    whole(1, D.whole[1] + 1);
+    CHECK(!known(0, "a.test.") && !known(1, "a.test.") && right_db(0, "big.test.") && wait_log("'d' has a complete set again: 5 zones, 2 of them", 1) && logged("'l' has a complete set again: 1 zone,") == 1);
+    /* another batch in the middle of a walk: it is done again */
+    l = D.whole[0];
+    pthread_mutex_lock(&B.mu);
+    const int walks = B.walks;
+    pthread_mutex_unlock(&B.mu);
+    b_set("a.test.", true, 11);
+    B.change = 1;
+    b_batch(NULL);
+    whole(0, l + 1);
+    CHECK(right_db(0, "a.test.") && B.walks >= walks + 2);
+    /* a record that cannot be read: what the walk did not see is not gone */
+    while (frame(5 * REPL_NEWS_MS) == 1) { }     /* (the other feed) */
+    l = D.whole[0];
+    w = D.said[0];
+    b_del("a.test.");
+    B.broken = 1;
+    b_batch(NULL);
+    CHECK(wait_log("a record of the zone store cannot be read", 2));
+    quiet();
+    CHECK(D.whole[0] == l && D.said[0] == w && known(0, "a.test."));
+    B.broken = 0;
+    whole(0, l + 1);
+    CHECK(!known(0, "a.test."));
+    /* a snapshot that was built again (a member of a catalog came or went) */
+    while (frame(5 * REPL_NEWS_MS) == 1) { }
+    atomic_fetch_add(&g_zone_db_rebuild_gen, 1);
+    quiet();
+    /* many zones; and fewer: the table makes room */
+    for (int k = 0; k < 2; k++) {
+        l = D.whole[0];
+        for (int i = 0; i < 3000; i++) {
+            char n[24];
+            snprintf(n, sizeof(n), "%d-%d.test.", k, i);
+            b_set(n, false, 0);
+        }
+        b_batch(NULL);
+        whole(0, l + 1);
+        CHECK(count(0) == 3005 && known(0, k ? "1-2999.test." : "0-2999.test.") && right_db(0, "big.test."));
+        l = D.whole[0];
+        pthread_mutex_lock(&B.mu);
+        int n = 0;
+        for (int i = 0; i < B.n; i++) if (B.z[i].name[0] > '1') B.z[n++] = B.z[i];
+        B.n = n;
+        pthread_mutex_unlock(&B.mu);
+        b_batch(NULL);
+        whole(0, l + 1);
+        CHECK(count(0) == 5);
+    }
+    /* a setting for all zones; the view takes no zones from the database any more; and again */
+    l = D.whole[0];
+    conf(DB, DB_ARGS("additional-from-auth no;", ""));
+    whole(0, l + 1);
+    CHECK(right_db(0, "big.test.") && right_db(0, "c.test.") && right(0, "db", "b.test."));
+    l = D.whole[0];
+    conf(DB, DB_ARGS("", "database none;"));
+    whole(0, l + 1);
+    CHECK(count(0) == 1 && right(0, "db", "b.test."));
+    l = D.whole[0];
+    conf(DB, DB_ARGS("", ""));
+    whole(0, l + 1);
+    CHECK(count(0) == 5 && right_db(0, "c.test."));
+    /* a new karidns-ctrl hears of all of them */
+    drop();
+    hands();
+    send_out(ctl_kcr_put_hello, NULL, 0);
+    whole(0, 1);
+    CHECK(count(0) == 5 && right_db(0, "big.test.") && right_db(0, "c.test."));
+    /* no memory in a walk */
+    for (int i = 1; i < 6; i++) {
+        char n[24];
+        l = D.whole[0];
+        for (int k = 0; k < 80; k++) {
+            snprintf(n, sizeof(n), "%d-%d.test.", i, k);
+            b_set(n, false, 0);
+        }
+        atomic_store(&t_no_memory, i * 20);
+        b_batch(NULL);
+        whole(0, l + 1);
+        atomic_store(&t_no_memory, 0);
+        CHECK(count(0) == 5 + 80 * (unsigned)i);
+    }
+    /* a new feed: zones whose data was refused are not waited for */
+    pthread_mutex_lock(&B.mu);
+    B.n = 0;
+    pthread_mutex_unlock(&B.mu);
+    b_set("a.test.", true, 11);
+    b_set("n.test.", false, DBREG_FEED_NEVER);
+    atomic_store(&t_late, 3600000);
+    b_batch(NULL);
+    conf(DB, "", g_dir, g_dir, g_dir, "", g_dir, "\"a.test\"; }; }; publish-feed \"fresh\" { peers { r1; }; zones { \"a.test\"; \"n.test\";");
+    while (D.nfeeds != 3) CHECK(frame(20000) == 1);
+    whole(2, 1);
+    CHECK(count(2) == 2 && right_db(2, "a.test.") && !known(2, "n.test.")->there);
+    atomic_store(&t_late, 400);
+}
+
 /* Every allocation fails once, in a reload and in a zone: it is tried again, and the set is whole in the end */
 static void memory(void) {
     for (int i = 1; i < 14; i++) {
@@ -630,7 +912,8 @@ static void memory(void) {
         zone_file("b", "b.test.", (unsigned)i, 2);
         atomic_store(&t_no_memory, i);
         conf(RC ZONES "publish-feed \"all\" { peers { r%d; }; };", DIRS, i);
-        whole(0, w + 1);
+        while (strcmp(D.feed[0], "all") != 0) CHECK(frame(20000) == 1);
+        whole(0, i == 1 ? 1 : w + 1);
         CHECK(right(0, "__default__", "b.test.") && known(0, "b.test.")->serial == (unsigned)i && count(0) == 4);
         atomic_store(&t_no_memory, 0);
     }
@@ -654,6 +937,7 @@ int main(void) {
     zone_file("b", "b.test.", 1, 0);
     zone_file("big", "big.test.", 1, 30000);
     repl_pub_prepare();
+    repl_pub_db(&B_OPS);
     RUN(state);
     RUN(hands_before);
     RUN(first);
@@ -664,6 +948,7 @@ int main(void) {
     RUN(reloads);
     RUN(removed);
     RUN(tags);
+    RUN(database);
     RUN(memory);
     drop();
     atomic_store(&g_test_threads_stop, true);

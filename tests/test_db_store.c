@@ -16336,6 +16336,30 @@ static void ts_body(int i, bool refused) {                               /* what
     else CHECK(hd_commit(g_tse[i].name, g_tse[i].source_id, 5, NULL) == 0);
     db_store_commit_end();
 }
+/* 0.8 B3: what a walk for the feeds has to say of the view: the letters of the zones so0, so1 ... that have data (D), only a name (n) or were refused (r), and why the list is not whole */
+static void ts_feed(const char *want, const char *why) {
+    char got[8] = "------";
+    uint32_t cur = 0;
+    db_store_feed_t z, o;
+    int r;
+    while ((r = db_store_feed_next("default", &cur, &z)) == 1) {
+        const char l = z.there == 1 && (z.key & 1) ? 'D' : z.there == 0 ? z.key == DBREG_FEED_NEVER ? 'r' : z.key == 0 ? 'n' : '?' : '?';
+        if (strncmp(z.name, "so", 2) == 0 && z.name[2] >= '0' && z.name[2] < '6') got[z.name[2] - '0'] = l;
+        CHECK(db_store_feed_one("default", z.name, &o) && o.there == z.there && o.key == z.key && o.loc == z.loc && strcmp(o.name, z.name) == 0);
+    }
+    const char *const is = db_store_list_state("default");
+    CHECK_MSG(r == 0 && strcmp(got, want) == 0, "the zones for the feeds: %s (want %s), the walk ended with %d", got, want, r);
+    CHECK_MSG(why ? is && strstr(is, why) : !is, "the list: %s (want %s)", is ? is : "whole", why ? why : "whole");
+}
+static void ts_feed_body(void) {                                         /* the data of a stored zone, read without an attach */
+    store_img_t im;
+    store_zone_t z;
+    CHECK(db_store_feed_body("default", "so0.test.", &im) == 0);
+    CHECK(zone_image_find_name(im.data, "so0.test.") == ((const zone_image_t *)im.data)->apex_name && kc_rec("so0.test.", &z) && im.len == z.img_len);
+    db_store_feed_release(&im);
+    CHECK(db_store_feed_body("default", "so1.test.", &im) < 0 && db_store_feed_body("default", "nosuch.test.", &im) == -ENOENT && !db_store_feed_one("default", "nosuch.test.", &(db_store_feed_t){ 0 }));
+    CHECK(db_store_feed_next("nosuch", &(uint32_t){ 0 }, &(db_store_feed_t){ 0 }) == 0 && strstr(db_store_list_state("nosuch"), "takes no zones"));
+}
 #define TS_WANT(got, want, what) do { const char *const g_ = (got); CHECK_MSG(strcmp(g_, want) == 0, "%s, %s: %s (want %s)", unst ? "serials" : "stamps", what, g_, want); } while (0)
 static void run_two_sources(void) {
     static server_config_t ca, cb, cc;
@@ -16366,12 +16390,16 @@ static void run_two_sources(void) {
         ts_body(2, false);
         TS_WANT(ts_pass(TS_N, TS_END), W("------", "-C--CC"), "the same source again");
         CHECK(!db_recon_mixed("default"));
+        ts_feed("DnD---", NULL);                                         /* (a secondary and a catalog are not zones of a feed) */
+        ts_feed_body();
 
         /* b: a body and a refusal before its list, a pass that is cut off, one that is not complete, an entry of a change, a body after the list */
         ts_source(&cb);
         CHECK(db_recon_mixed("default"));
+        ts_feed("DnD---", "another source");
         ts_body(0, false);
         ts_body(2, true);
+        ts_feed("DnD---", "another source");                             /* (the old version of so2 serves) */
         TS_WANT(ts_pass(2, TS_CUT), "CC", "b, cut off after two zones");
         CHECK(kc_rec(zn[0], &z) && z.state == STORE_STATE_STORED && (z.flags & STORE_F_STALE));      /* (the old image serves) */
         uint32_t zid;
@@ -16413,6 +16441,8 @@ static void run_two_sources(void) {
         ts_source(&ca);
         TS_WANT(ts_pass(TS_N + TS_F, TS_END), "CCCCCC", "a after a pass that was held");
         CHECK(!g_tso.held && g_tsr[TS_N] == DBR_CHANGED && kc_rec(g_tse[TS_N].name, &z) && !(z.flags & STORE_F_REJECTED_NEW));
+        ts_body(1, true);
+        ts_feed("DrD---", NULL);
         #undef W
     }
     free(cb.database.database_file);

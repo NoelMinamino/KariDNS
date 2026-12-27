@@ -19,9 +19,12 @@
 #ifndef REPL_STALL_MS                      /* (a unit test has shorter ones) */
 #define REPL_STALL_MS 30000                /* no octet was taken: the connection ends */
 #define REPL_NEWS_MS 1000                  /* changes are looked at this often: several in a row are one version */
-#define REPL_LATE_MS 60000                 /* so long without a whole set: that is said, once */
+#define REPL_LATE_MS 60000                 /* so long without a whole set: that is said, once for each reason */
 #endif
 
+struct repl_db_ops;
+/* Where the zones of the database come from (dns_db_repl.h); before the first repl_pub_config() */
+void repl_pub_db(const struct repl_db_ops *ops);
 /* Before the sandbox, with or without a feed (a reload can bring one): the first use of SHA-384 loads what libcrypto reads from files */
 void repl_pub_prepare(void);
 /* The configuration that is in force, at the start and after every reload: starts the thread when it has the first feed */
@@ -33,7 +36,7 @@ void repl_pub_feed(int in, int out);
 
 /* Is what the zones of this view look like now a whole set (docs/karidns.md, "publish-feed")?  This is the only place that decides it, and what a server that takes the feed deletes
  * depends on the answer.  NULL: yes, and *token names the state: a set is whole when the answer was yes with the same token before the first zone was looked at and after the last.
- * Else the reason, for the log.  Within a read section */
+ * Else the reason, for the log: always the same text for the same reason.  Not within a read section */
 const char *repl_set_state(const char *view, uint64_t *token);
 
 #endif /* DNS_REPL_PUB_H */

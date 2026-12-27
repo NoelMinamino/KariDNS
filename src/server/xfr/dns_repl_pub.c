@@ -9,10 +9,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <syslog.h>
 #include <unistd.h>
 #include "ctl_kcr.h"
 #include "dns_config_parser.h"
+#include "dns_db_repl.h"
 #include "dns_epoch_rcu.h"
 #include "dns_server_internal.h"
 #include "dns_snapshot_rcu.h"
@@ -25,6 +27,8 @@
 _Static_assert(KARIDNS_FEEDS_MAX == CTL_KCR_FEEDS && KARIDNS_FEED_PEERS_MAX == CTL_KCR_PEERS && KRS_ID_LEN == CTL_KCR_ID, "the configuration, KRS1 and KCR1 have the same limits");
 
 #define WORK_MS 4                          /* the thread works so long, and then rests as long as it worked */
+#define READ_RATE 16777216                 /* octets a second that are read from the zone store for the ids (as its scrub reads): the pages of the queries stay in memory */
+#define WALK_SHARE 9                       /* between two walks over the zones of a database there is so many times the length of the last one */
 #define NEWS_SIZE 65536                    /* names of zones that were published, until the thread looks: about 2,000.  More: every zone is looked at */
 
 /* ---- what other threads leave here ---- */
@@ -39,6 +43,7 @@ static struct {
   bool lost;                               /* there was no room */
 } M = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER, .in = -1, .out = -1 };
 static bool g_started;                     /* the control thread's (and the start's) */
+static const repl_db_ops_t *g_db;          /* NULL: no database */
 static _Atomic bool g_reloading;
 static _Atomic(const char *) g_trouble;    /* why the thread cannot do its work now; NULL: it can */
 
@@ -75,6 +80,8 @@ void repl_pub_feed(int in, int out) {
 
 void repl_pub_reload(bool on) { atomic_store_explicit(&g_reloading, on, memory_order_release); }
 
+void repl_pub_db(const repl_db_ops_t *ops) { g_db = ops; }
+
 void repl_pub_prepare(void) {
   uint8_t d[EVP_MAX_MD_SIZE];
   unsigned n;
@@ -88,24 +95,40 @@ void repl_pub_prepare(void) {
 typedef struct {
   char *name;                              /* absolute, lower case */
   uint8_t view;                            /* in T.view */
-  bool due;                                /* in T.due */
-  uint16_t feeds;                          /* the feeds that have it, a bit for each */
+  uint8_t walk;                            /* of the database: the walk that has seen it last (pub_view_t.walk) */
+  bool due : 1;                            /* in T.due */
+  bool conf : 1;                           /* a zone { } of the configuration; else one of the database */
+  uint16_t feeds;                          /* the feeds that have it, a bit for each; 0: it has left them */
   uint16_t known, said;                    /* those that were told of it, and of these those that have its present state */
-  uint64_t order, set;                     /* the state that was looked at last: the number of its publication and a hash of its settings (set 0: unavailable) */
+  uint64_t order, set;                     /* the state that was looked at last: the number of its publication, or its key in the database, and a hash of its settings (set 0: unavailable) */
 } pub_zone_t;
 
 typedef struct {
   char name[CTL_NAME_LEN];
   uint8_t view;
   bool owed;                               /* something was said of it since its last COMPLETE, or it had none */
-  bool told, late;                         /* in the log: that it had a whole set, and that it has none for long */
-  int64_t since;                           /* it has no whole set since then */
+  bool told;                               /* in the log: that it had a whole set ... */
+  const char *said;                        /* ... and the reason why it has none for long.  NULL: it is not in the log, or it is over */
+  int64_t since;                           /* it has no whole set since then, or since that was said */
+  size_t lack;                             /* before its first whole set: the zones of the database whose data has not come, and since when there are so many */
+  int64_t lack_since;
+  char **zones;                            /* as in publish_feed_t: one block of memory */
+  int nzones;
 } pub_feed_t;
 
 typedef struct {
+  char name[KARIDNS_VIEW_NAME_MAX];
+  uint64_t token;                          /* repl_set_state() before the first zone was looked at; 0: there was no whole set then */
+  bool db;                                 /* it has zones of the database: they come by walks */
+  bool walked;                             /* the walk with this token has come to its end */
+  uint8_t walk;                            /* the number of the last one, never 0 */
+  int64_t next;                            /* the next one not before then */
+} pub_view_t;
+
+typedef struct {
   uint64_t gen;                            /* of the configuration it was made from; 0: there is none */
-  char view[KARIDNS_FEEDS_MAX][KARIDNS_VIEW_NAME_MAX];
-  uint64_t token[KARIDNS_FEEDS_MAX];       /* of each view: repl_set_state() before the first zone was looked at */
+  uint64_t rebuilt;                        /* the snapshots that were built, when the zones of the database were looked at: a member of a catalog can hide one, or hide it no more */
+  pub_view_t view[KARIDNS_FEEDS_MAX];
   unsigned nviews, nfeeds;
   pub_feed_t feed[KARIDNS_FEEDS_MAX];
   pub_zone_t *zone;
@@ -116,6 +139,16 @@ typedef struct {
 } pub_table_t;
 
 static pub_table_t T;
+
+/* The walk that is under way */
+static struct {
+  bool on, bad;                            /* bad: it says nothing about the zones that it did not see */
+  unsigned vi;
+  repl_db_cursor_t cur;
+  int64_t t0;
+  uint64_t *loc;                           /* by the place in T.zone: where the zone is in the store (NULL: no memory, and the zones are read in any order) */
+  size_t nloc;
+} W;
 
 static struct {
   int in, out;                             /* -1: no connection */
@@ -130,6 +163,7 @@ static struct {
 } L = { .in = -1, .out = -1 };
 
 static int64_t g_worked;                   /* the thread works since then */
+static int64_t g_read_us;                  /* what was read from the store since the last rest takes so long at READ_RATE */
 
 static char lower(char c) { return c >= 'A' && c <= 'Z' ? (char)(c | 0x20) : c; }
 
@@ -154,6 +188,7 @@ static pub_zone_t *table_find(const pub_table_t *t, unsigned view, const char *n
 
 static void table_free(pub_table_t *t) {
   for (size_t i = 0; i < t->n; i++) free(t->zone[i].name);
+  for (unsigned i = 0; i < t->nfeeds; i++) free(t->feed[i].zones);
   free(t->zone);
   free(t->slot);
   free(t->due);
@@ -172,6 +207,46 @@ static bool table_room(pub_table_t *t, size_t cap) {
   return t->zone && t->due && t->slot;
 }
 
+/* Room for another zone: twice as much as there are, without those that have left the feeds.  Every pointer to a zone is another one afterwards */
+static bool table_grow(pub_table_t *t) {
+  pub_table_t g = *t;
+  size_t live = 0;
+  if (t->n < t->cap) return true;
+  for (size_t i = 0; i < t->n; i++) live += t->zone[i].feeds != 0;
+  if (!table_room(&g, live * 2 + 64)) {
+    free(g.zone);
+    free(g.due);
+    free(g.slot);
+    return false;
+  }
+  g.n = g.ndue = 0;
+  for (size_t i = 0; i < t->n; i++) {
+    pub_zone_t *const z = &t->zone[i];
+    if (!z->feeds) {
+      free(z->name);
+      continue;
+    }
+    if (W.loc && i < W.nloc) W.loc[g.n] = W.loc[i];
+    if (z->due) g.due[g.ndue++] = (uint32_t)g.n;
+    g.zone[g.n] = *z;
+    *slot_of(&g, z->view, z->name) = (uint32_t)++g.n;
+  }
+  free(t->zone);
+  free(t->due);
+  free(t->slot);
+  *t = g;
+  return true;
+}
+
+static pub_zone_t *table_add(pub_table_t *t, unsigned vi, const char *name, uint16_t feeds) {
+  char *const n = table_grow(t) ? strdup(name) : NULL;
+  if (!n) return NULL;
+  pub_zone_t *const z = &t->zone[t->n];
+  *z = (pub_zone_t){ .name = n, .view = (uint8_t)vi, .feeds = feeds };
+  *slot_of(t, vi, n) = (uint32_t)++t->n;
+  return z;
+}
+
 static void look_later(pub_zone_t *z) {
   if (z->due) return;
   z->due = true;
@@ -181,29 +256,47 @@ static void look_later(pub_zone_t *z) {
 static int name_cmp(const void *a, const void *b) { return strcmp(a, *(char *const *)b); }
 
 static int view_index(const pub_table_t *t, const char *name) {
-  for (unsigned i = 0; i < t->nviews; i++) if (strcasecmp(t->view[i], name) == 0) return (int)i;
+  for (unsigned i = 0; i < t->nviews; i++) if (strcasecmp(t->view[i].name, name) == 0) return (int)i;
   return -1;
 }
 
+/* the feeds of the view that have a zone of this name, when there is one */
+static uint16_t feeds_with(const pub_table_t *t, unsigned vi, const char *name) {
+  uint16_t feeds = 0;
+  for (unsigned i = 0; i < t->nfeeds; i++)
+    if (t->feed[i].view == vi && (!t->feed[i].zones || bsearch(name, t->feed[i].zones, (size_t)t->feed[i].nzones, sizeof(char *), name_cmp))) feeds |= (uint16_t)(1u << i);
+  return feeds;
+}
+
 /* The zones of a view that its feeds have, from the configuration: one whose file is missing or broken is in the table like any other, and will be unavailable */
-static bool table_view(pub_table_t *t, const view_config_t *v, unsigned vi, unsigned first) {
+static bool table_view(pub_table_t *t, const view_config_t *v, unsigned vi) {
   for (const zone_config_t *c = v->zones; c; c = c->next) {
     char name[DNS_NAME_TEXT_SIZE];
-    uint16_t feeds = 0;
-    unsigned i = first;
     if (!c->type || strcmp(c->type, "master") != 0 || !c->domain || strlen(c->domain) >= sizeof(name)) continue;
     size_t k = 0;
     for (; c->domain[k]; k++) name[k] = lower(c->domain[k]);
     name[k] = '\0';
-    for (const publish_feed_t *f = v->feeds; f; f = f->next, i++)
-      if (!f->zones || bsearch(name, f->zones, (size_t)f->nzones, sizeof(char *), name_cmp)) feeds |= (uint16_t)(1u << i);
-    if (!feeds) continue;
-    pub_zone_t *const z = &t->zone[t->n];
-    if (!(z->name = strdup(name))) return false;
-    z->view = (uint8_t)vi;
-    z->feeds = feeds;
-    *slot_of(t, vi, name) = (uint32_t)++t->n;
+    const uint16_t feeds = feeds_with(t, vi, name);
+    pub_zone_t *const z = feeds ? table_add(t, vi, name, feeds) : NULL;
+    if (feeds && !z) return false;
+    if (z) z->conf = true;
   }
+  return true;
+}
+
+/* the names of a feed, in one block */
+static bool feed_zones(pub_feed_t *p, const publish_feed_t *f) {
+  size_t n = (size_t)f->nzones * sizeof(char *);
+  if (!f->zones) return true;
+  for (int i = 0; i < f->nzones; i++) n += strlen(f->zones[i]) + 1;
+  if (!(p->zones = malloc(n))) return false;
+  char *s = (char *)(p->zones + f->nzones);
+  for (int i = 0; i < f->nzones; i++) {
+    const size_t l = strlen(f->zones[i]) + 1;
+    p->zones[i] = memcpy(s, f->zones[i], l);
+    s += l;
+  }
+  p->nzones = f->nzones;
   return true;
 }
 
@@ -212,14 +305,17 @@ static bool table_make(pub_table_t *t, const server_config_t *cfg) {
   size_t cap = 0;
   memset(t, 0, sizeof(*t));
   t->gen = cfg->generation;
+  t->rebuilt = atomic_load_explicit(&g_zone_db_rebuild_gen, memory_order_acquire);
   for (const view_config_t *v = cfg->views; v; v = v->next)
     for (const zone_config_t *c = v->feeds ? v->zones : NULL; c; c = c->next) cap++;
   if (!table_room(t, cap) || !(t->said = malloc(KARIDNS_FEEDS_MAX * FEED_FRAME + FEED_FRAME))) return false;
   for (const view_config_t *v = cfg->views; v; v = v->next) {
     if (!v->feeds) continue;
-    const unsigned vi = t->nviews++, first = t->nfeeds;
-    snprintf(t->view[vi], sizeof(t->view[vi]), "%s", v->name);
-    if (repl_set_state(v->name, &t->token[vi])) t->token[vi] = 0;
+    const unsigned vi = t->nviews++;
+    pub_view_t *const w = &t->view[vi];
+    snprintf(w->name, sizeof(w->name), "%s", v->name);
+    w->db = g_db && cfg->database.enabled && !v->database_none;
+    if (!w->db) w->token = cfg->generation;      /* (as repl_set_state(): it is made only while no reload runs, step()) */
     for (const publish_feed_t *f = v->feeds; f; f = f->next) {
       t->nsaid += ctl_kcr_put_feed(t->said + t->nsaid, (uint16_t)t->nfeeds, f->name, f->peers, (unsigned)f->npeers);
       pub_feed_t *const p = &t->feed[t->nfeeds++];
@@ -229,11 +325,12 @@ static bool table_make(pub_table_t *t, const server_config_t *cfg) {
       for (unsigned i = 0; i < T.nfeeds; i++) {      /* what the log has heard of it stays */
         if (strcmp(T.feed[i].name, p->name) != 0) continue;
         p->told = T.feed[i].told;
-        p->late = T.feed[i].late;
+        p->said = T.feed[i].said;
         p->since = T.feed[i].since;
       }
+      if (!feed_zones(p, f)) return false;
     }
-    if (!table_view(t, v, vi, first)) return false;
+    if (!table_view(t, v, vi)) return false;
   }
   t->nsaid += ctl_kcr_put_feeds(t->said + t->nsaid, (uint16_t)t->nfeeds);
   return true;
@@ -310,10 +407,12 @@ static void link_wait(int ms, bool out) {
   g_worked = dns_mono_ms();
 }
 
-/* At most half of a CPU */
+/* At most half of a CPU, and no more from the store than READ_RATE */
 static void rest(void) {
-  const int64_t ms = dns_mono_ms() - g_worked;
-  if (ms >= WORK_MS) link_wait(ms > 1000 ? 1000 : (int)ms, false);
+  const int64_t worked = dns_mono_ms() - g_worked, ms = worked > g_read_us / 1000 ? worked : g_read_us / 1000;
+  if (ms < WORK_MS) return;
+  g_read_us = 0;
+  link_wait(ms > 1000 ? 1000 : (int)ms, false);
 }
 
 /* All of it.  false: the connection is over */
@@ -341,6 +440,8 @@ static bool put(const uint8_t *p, size_t n) {
 typedef struct {
   zone_db_entry_t *entry;                  /* held: a reload that removes the zone frees the entry, and with it the version that it serves */
   zone_version_t *ver;                     /* pinned: a newer one replaces it */
+  repl_db_body_t body;                     /* the same for a zone of the database */
+  const zone_image_t *img;                 /* NULL: only order and set are known */
   uint32_t serial;
   uint64_t order, set;
   krs_image_opts_t o;
@@ -361,12 +462,14 @@ static uint64_t hash_more(uint64_t h, const void *p, size_t n) {
   return h;
 }
 
+#define HASH_START 14695981039346656037ULL
+
 static bool tags_take(int k, uint64_t gen, const ecs_tag_def_t *from, int n) {
   if (g_tags[k].gen == gen && g_tags[k].from == from && g_tags[k].n == n) return true;
   free_ecs_tags_array(g_tags[k].def, g_tags[k].n);
   memset(&g_tags[k], 0, sizeof(g_tags[k]));
   if (n > 0 && !(g_tags[k].def = clone_ecs_tags_array(from, n))) return false;
-  uint64_t h = 14695981039346656037ULL;
+  uint64_t h = HASH_START;
   for (int i = 0; i < n; i++) {
     h = hash_more(h, from[i].tag, strlen(from[i].tag) + 1);
     for (int c = 0; c < from[i].cidr_count; c++) h = hash_more(h, from[i].cidrs[c].cidr, strlen(from[i].cidrs[c].cidr) + 1);
@@ -379,15 +482,15 @@ static bool tags_take(int k, uint64_t gen, const ecs_tag_def_t *from, int n) {
   return true;
 }
 
-/* its settings, as karicheck zone --content-id has them (tools/admin/karicheck.c kc_content_id()).  PIN_NONE: they do not fit */
-static pin_rc_t settings_take(pin_t *p, server_config_t *cfg, const zone_db_entry_t *e, const zone_image_t *img) {
+/* Its settings, as karicheck zone --content-id has them (tools/admin/karicheck.c kc_content_id()).  z: its configuration, NULL: it has none of its own; img: NULL, or data that can bring trusted
+ * resolvers.  PIN_NONE: they do not fit */
+static pin_rc_t settings_take(pin_t *p, server_config_t *cfg, const zone_config_t *z, const char *view, const zone_image_t *img) {
   static char text[KARIDNS_SETTINGS_MAX + 1], canon[KARIDNS_SETTINGS_MAX + 1];
   char err[200];
   int nt = 0;
-  const zone_config_t *const z = zone_entry_config(cfg, e);
   const zone_ext_t *const x = z ? zext(z) : NULL;
-  const acl_entry_t *const trusted = zone_image_ecs_trusted(img, &nt);
-  size_t n = zone_settings_render_in_view(cfg, z, zone_vname(e), false, text, sizeof(text));
+  const acl_entry_t *const trusted = img ? zone_image_ecs_trusted(img, &nt) : NULL;
+  size_t n = zone_settings_render_in_view(cfg, z, view, false, text, sizeof(text));
   if (n != (size_t)-1) n = zone_settings_canonical(text, n, trusted, nt, canon, sizeof(canon), err, sizeof(err));
   if (n == (size_t)-1) return PIN_NONE;
   const bool own[2] = { x && x->location_tags, x && x->ecs_tags };
@@ -398,7 +501,7 @@ static pin_rc_t settings_take(pin_t *p, server_config_t *cfg, const zone_db_entr
   }
   p->o.settings = canon;
   p->o.settings_len = n;
-  uint64_t h = hash_more(14695981039346656037ULL, canon, n);
+  uint64_t h = hash_more(HASH_START, canon, n);
   for (int k = 0; k < 2; k++) {
     p->o.conf_tags[k] = g_tags[k].def;
     p->o.conf_tag_count[k] = g_tags[k].n;
@@ -408,34 +511,69 @@ static pin_rc_t settings_take(pin_t *p, server_config_t *cfg, const zone_db_entr
   return PIN_OK;
 }
 
+static bool img_set(pin_t *p, const zone_image_t *img) {
+  const uint32_t soa = img && img->n_rrs > 0 ? zone_image_apex_soa(img) : ZONE_IMAGE_NONE;
+  if (soa == ZONE_IMAGE_NONE || zone_image_rr_rdlen(img, soa) < 20) return false;
+  p->serial = ctl_get32(zone_image_rr_rdata(img, soa) + zone_image_rr_rdlen(img, soa) - 20);      /* (the last five fields have 4 octets each) */
+  p->img = img;
+  return true;
+}
+
+/* A zone of the database: what its version is.  Its data comes with pin_data(), because it may have to be read */
+static pin_rc_t pin_db(const pub_zone_t *z, pin_t *p) {
+  zone_ext_shared_t *sh;
+  const char *const view = T.view[z->view].name;
+  const int r = g_db->one(view, z->name, &p->order, &sh);
+  zone_config_t *const own = r == 1 ? db_zone_config_new(z->name, sh) : NULL;      /* without settings too: the lists of the configuration are not for a zone of the database, and nobody may transfer it */
+  rcu_aux_read_lock();
+  server_config_t *const cfg = acquire_config_snapshot();
+  zone_db_snapshot_t *const snap = acquire_zone_snapshot();
+  pin_rc_t rc = cfg && snap && cfg->generation == T.gen && snap->built_gen == T.gen && (own || r != 1) ? PIN_NONE : PIN_LATER;
+  const zone_db_entry_t *const e = rc == PIN_NONE ? snapshot_get_zone_in_view(snap, view, z->name) : NULL;
+  const bool hidden = e && (e->source != ZONE_SRC_DB || e->is_secondary);      /* (by a member of a catalog: the database has the zone all the same, so it is not gone) */
+  if (rc == PIN_NONE && r == 1 && !hidden) rc = settings_take(p, cfg, own, view, NULL);
+  rcu_aux_read_unlock();
+  if (own) free_zone_config(own);
+  if (sh) zone_ext_shared_unref(sh);
+  if (rc != PIN_OK) p->set = 0;
+  if (hidden) p->order = DBREG_FEED_NEVER;
+  return rc;
+}
+
 /* The version of the zone that is served now.  PIN_OK: pin_drop() has to follow, and until then everything in p stays; the next pin_take() writes over it */
 static pin_rc_t pin_take(const pub_zone_t *z, pin_t *p) {
   memset(p, 0, sizeof(*p));
+  p->o.apex = z->name;
+  if (!z->conf) return pin_db(z, p);
   rcu_aux_read_lock();
   server_config_t *const cfg = acquire_config_snapshot();
   zone_db_snapshot_t *const snap = acquire_zone_snapshot();
   pin_rc_t rc = cfg && snap && cfg->generation == T.gen && snap->built_gen == T.gen ? PIN_NONE : PIN_LATER;
-  zone_db_entry_t *const e = rc == PIN_NONE ? snapshot_get_zone_in_view(snap, T.view[z->view], z->name) : NULL;
+  zone_db_entry_t *const e = rc == PIN_NONE ? snapshot_get_zone_in_view(snap, T.view[z->view].name, z->name) : NULL;
   if (e && e->kind == ZONE_KIND_PRIMARY) {
     p->order = atomic_load_explicit(&e->publish_order, memory_order_seq_cst);      /* (before the version: a publication between the two is seen again by its notice) */
     zone_version_t *const v = atomic_load_explicit(&e->rcu.active, memory_order_acquire);
-    const zone_image_t *const img = v ? v->image : NULL;
-    const uint32_t soa = img && img->n_rrs > 0 ? zone_image_apex_soa(img) : ZONE_IMAGE_NONE;
-    if (soa != ZONE_IMAGE_NONE && zone_image_rr_rdlen(img, soa) >= 20) rc = settings_take(p, cfg, e, img);
+    if (v && img_set(p, v->image)) rc = settings_take(p, cfg, zone_entry_config(cfg, e), zone_vname(e), v->image);
     if (rc == PIN_OK) {
-      p->serial = ctl_get32(zone_image_rr_rdata(img, soa) + zone_image_rr_rdlen(img, soa) - 20);      /* (the last five fields have 4 octets each) */
       xfr_entry_hold(e);
       atomic_fetch_add_explicit(&v->xfr_refs, 1, memory_order_acq_rel);
       p->entry = e;
       p->ver = v;
-      p->o.apex = z->name;
     }
   }
   rcu_aux_read_unlock();
   return rc;
 }
 
+/* After PIN_OK: p->img.  PIN_NONE: there is no data that can be used, PIN_LATER: not now */
+static pin_rc_t pin_data(const pub_zone_t *z, pin_t *p) {
+  if (p->img) return PIN_OK;
+  const int r = g_db->body(T.view[z->view].name, z->name, &p->body);
+  return r < 0 ? PIN_LATER : r == 1 && img_set(p, p->body.img) ? PIN_OK : PIN_NONE;
+}
+
 static void pin_drop(pin_t *p) {
+  if (p->body.img) g_db->drop(&p->body);
   if (!p->entry) return;
   atomic_fetch_sub_explicit(&p->ver->xfr_refs, 1, memory_order_acq_rel);
   xfr_entry_release(p->entry);
@@ -445,7 +583,7 @@ static void pin_drop(pin_t *p) {
 /* The records of the zone through a writer.  KRS_E_INTERNAL is not the fault of the zone: g_trouble says it, and it is tried again */
 static krs_rc_t zone_write(const pin_t *p, krs_sink_fn sink, uint8_t id[KRS_ID_LEN], uint64_t *size) {
   const char *why = "out of memory";
-  krs_image_t *const im = krs_image_new(p->ver->image, &p->o);
+  krs_image_t *const im = krs_image_new(p->img, &p->o);
   krs_writer_t *const w = krs_writer_new(false, sink, NULL);
   krs_rc_t rc = KRS_E_INTERNAL;
   if (im && w) {
@@ -484,14 +622,18 @@ static bool zone_look(pub_zone_t *z) {
   uint8_t id[KRS_ID_LEN], b[CTL_KCR_WANT_MAX], w[CTL_KCR_NAME_MAX];
   uint64_t size = 0;
   pin_t p;
-  const pin_rc_t pr = pin_take(z, &p);
-  if (pr == PIN_LATER) return false;
-  bool there = pr == PIN_OK;
-  if (p.order == z->order && p.set == z->set && !(z->feeds & ~z->said)) {
+  if (!z->feeds) return true;              /* (it has left them) */
+  pin_rc_t pr = pin_take(z, &p);
+  if (pr != PIN_LATER && p.order == z->order && p.set == z->set && !(z->feeds & ~z->said)) {
     pin_drop(&p);
     return true;
   }
+  if (pr == PIN_OK) pr = pin_data(z, &p);
+  if (pr != PIN_OK) pin_drop(&p);
+  if (pr == PIN_LATER) return false;
+  bool there = pr == PIN_OK;
   if (there) {
+    if (p.body.stored) g_read_us += (int64_t)((uint64_t)p.img->total_size * 1000000 / READ_RATE);
     const krs_rc_t rc = zone_write(&p, id_sink, id, &size);
     pin_drop(&p);
     if (rc == KRS_E_INTERNAL || rc == KRS_E_SINK) return false;
@@ -548,7 +690,9 @@ static bool want_serve(void) {
   pin_t p = { 0 };
   const pub_zone_t *const z = L.feed < T.nfeeds && expand_wire_name_to_buffer(L.zone, L.zone_len, 0, &next, name, sizeof(name)) > 0
                                   ? table_find(&T, T.feed[L.feed].view, name) : NULL;
-  const pin_rc_t pr = L.cancel || !z || !(z->feeds >> L.feed & 1) ? PIN_NONE : pin_take(z, &p);
+  pin_rc_t pr = L.cancel || !z || !(z->feeds >> L.feed & 1) ? PIN_NONE : pin_take(z, &p);
+  if (pr == PIN_OK) pr = pin_data(z, &p);
+  if (pr != PIN_OK) pin_drop(&p);
   if (pr == PIN_LATER) return false;
   if (pr == PIN_OK) {
     S.len = 0;
@@ -570,15 +714,50 @@ static const char *server_state(const server_config_t *cfg, const zone_db_snapsh
 }
 
 const char *repl_set_state(const char *view, uint64_t *token) {
+  bool db = false;
+  rcu_aux_read_lock();
   const server_config_t *const cfg = acquire_config_snapshot();
   const view_config_t *v = cfg ? cfg->views : NULL;
-  const char *const why = server_state(cfg, acquire_zone_snapshot());
+  const char *why = server_state(cfg, acquire_zone_snapshot());
   *token = cfg ? cfg->generation : 0;
-  if (why) return why;
   while (v && strcasecmp(v->name, view) != 0) v = v->next;
-  if (!v) return "the view is not in the configuration in force";
-  if (cfg->database.enabled && !v->database_none) return "the view takes zones from the database, and these cannot be in a feed yet";
-  return atomic_load_explicit(&g_trouble, memory_order_acquire);
+  if (!why && !v) why = "the view is not in the configuration in force";
+  if (!why) db = g_db && cfg->database.enabled && !v->database_none;
+  rcu_aux_read_unlock();
+  if (db) {
+    uint64_t t = 0;
+    why = g_db->state(view, &t);
+    *token = hash_more(hash_more(HASH_START, token, sizeof(*token)), &t, sizeof(t)) | 1;
+  }
+  return why ? why : atomic_load_explicit(&g_trouble, memory_order_acquire);
+}
+
+/* Before the first whole set of a feed: the names of the zones of a database are known long before their data.  While that comes, a set would be another one every second; when no more has
+ * come for a while, those that are left are unavailable, as they are later at once (and those that were refused are it now) */
+static bool data_comes(pub_feed_t *f, unsigned i, int64_t now) {
+  size_t n = 0;
+  if (f->told || !T.view[f->view].db) return false;
+  for (size_t k = 0; k < T.n; k++) n += (T.zone[k].feeds >> i & 1) && !T.zone[k].conf && T.zone[k].set == 0 && T.zone[k].order == 0;
+  if (n != f->lack || !f->lack_since) {
+    f->lack = n;
+    f->lack_since = now;
+  }
+  return n && now - f->lack_since < REPL_LATE_MS;
+}
+
+/* NULL: the set of the feed is whole, and karidns-ctrl has heard all of it */
+static const char *feed_state(pub_feed_t *f, unsigned i, int64_t now) {
+  pub_view_t *const v = &T.view[f->view];
+  uint64_t token;
+  const char *const why = repl_set_state(v->name, &token);
+  if (why) return why;
+  if (token != v->token) {
+    if (v->db) v->walked = false;
+    else T.gen = 0;                        /* (the table is made again) */
+  }
+  if (token != v->token || (v->db && !v->walked)) return W.bad ? "a record of the zone store cannot be read" : "its zones are being listed";
+  if (T.ndue) return "zones are still to be read";
+  return data_comes(f, i, now) ? "the data of its zones is still coming from the database" : NULL;
 }
 
 /* A whole set is said to be one, when it is */
@@ -586,30 +765,107 @@ static void sets_look(void) {
   for (unsigned i = 0; i < T.nfeeds && !L.over; i++) {
     pub_feed_t *const f = &T.feed[i];
     uint8_t b[64];
-    char left[80];
-    uint64_t token;
-    rcu_aux_read_lock();
-    const char *why = repl_set_state(T.view[f->view], &token);
-    rcu_aux_read_unlock();
-    if (!why && token != T.token[f->view]) T.gen = 0, why = "the configuration has changed";      /* (the table is made again) */
-    if (!why && T.ndue) snprintf(left, sizeof(left), "%zu of its zones are still to be read", T.ndue), why = left;
-    if (!why) {
-      if (f->owed && !put(b, ctl_kcr_put_complete(b, (uint16_t)i))) return;
-      f->owed = f->late = false;
-      f->since = 0;
-      if (f->told) continue;
-      f->told = true;
-      size_t n = 0, no = 0;
-      for (size_t k = 0; k < T.n; k++) if (T.zone[k].feeds >> i & 1) n++, no += T.zone[k].set == 0;
-      syslog(LOG_NOTICE, "[CTRL] feed '%s' has its first complete set: %zu zone%s, %zu of them unavailable", f->name, n, n == 1 ? "" : "s", no);
+    const int64_t now = dns_mono_ms();
+    const char *const why = feed_state(f, i, now);
+    if (why) {
+      if (!f->since) f->since = now;
+      if (why == f->said || now - f->since < REPL_LATE_MS) continue;
+      f->said = why;
+      f->since = now;
+      syslog(LOG_WARNING, "[CTRL] (ctrl.feed.incomplete) feed '%s' has had no complete set for %d s: %s.  Peers keep the set they have", f->name, REPL_LATE_MS / 1000, why);
       continue;
     }
-    const int64_t now = dns_mono_ms();
-    if (!f->since) f->since = now;
-    if (f->late || now - f->since < REPL_LATE_MS) continue;
-    f->late = true;
-    syslog(LOG_WARNING, "[CTRL] (ctrl.feed.incomplete) feed '%s' has had no complete set for %d s: %s.  Peers keep the set they have", f->name, REPL_LATE_MS / 1000, why);
+    if (f->owed && !put(b, ctl_kcr_put_complete(b, (uint16_t)i))) return;
+    if (!f->told || f->said) {
+      size_t n = 0, no = 0;
+      for (size_t k = 0; k < T.n; k++) if (T.zone[k].feeds >> i & 1) n++, no += T.zone[k].set == 0;
+      syslog(LOG_NOTICE, "[CTRL] feed '%s' has %s complete set%s: %zu zone%s, %zu of them unavailable", f->name, f->told ? "a" : "its first", f->told ? " again" : "", n, n == 1 ? "" : "s", no);
+    }
+    f->owed = false;
+    f->told = true;
+    f->said = NULL;
+    f->since = 0;
   }
+}
+
+/* ---- the zones of the database: a walk over all of them after every batch ---- */
+
+/* the walk has come to this one */
+static void walk_zone(void *ud, const char *name, bool there, uint64_t key, uint64_t loc) {
+  pub_view_t *const v = &T.view[W.vi];
+  const uint16_t feeds = feeds_with(&T, W.vi, name);
+  pub_zone_t *z = feeds ? table_find(&T, W.vi, name) : NULL;
+  (void)ud;
+  if (!feeds || (z && (z->conf || z->walk == v->walk))) return;
+  if (!z && !(z = table_add(&T, W.vi, name, feeds))) {
+    W.bad = true;
+    atomic_store_explicit(&g_trouble, "out of memory", memory_order_release);
+    return;
+  }
+  z->walk = v->walk;
+  z->feeds = feeds;
+  if (!(feeds & ~z->said) && key == z->order && there == (z->set != 0)) return;
+  const size_t at = (size_t)(z - T.zone);
+  if (at >= W.nloc) {
+    uint64_t *const l = realloc(W.loc, (T.cap + 1) * sizeof(*l));
+    if (l) memset(l + W.nloc, 0, (T.cap + 1 - W.nloc) * sizeof(*l));
+    else free(W.loc);
+    W.loc = l;
+    W.nloc = l ? T.cap + 1 : 0;
+  }
+  if (W.loc) W.loc[at] = loc;
+  look_later(z);
+}
+
+static int loc_cmp(const void *a, const void *b) {
+  const uint64_t x = W.loc[*(const uint32_t *)a], y = W.loc[*(const uint32_t *)b];
+  return x > y ? -1 : x < y;               /* (T.due is a stack) */
+}
+
+static void walk_stop(void) {
+  free(W.loc);
+  memset(&W, 0, sizeof(W));
+}
+
+/* It has seen every zone, unless one could not be read: what it has not seen is gone */
+static void walk_end(void) {
+  pub_view_t *const v = &T.view[W.vi];
+  const int64_t now = dns_mono_ms();
+  uint64_t token;
+  for (size_t i = 0; !W.bad && !L.over && i < T.n; i++) {
+    pub_zone_t *const z = &T.zone[i];
+    if (z->view != W.vi || z->conf || !z->feeds || z->walk == v->walk) continue;
+    for (unsigned k = 0; k < T.nfeeds; k++) if (z->known >> k & 1) (void)say_gone(k, z->name);
+    z->feeds = z->known = z->said = 0;
+    z->order = z->set = 0;
+  }
+  if (W.nloc >= T.n) qsort(T.due, T.ndue, sizeof(*T.due), loc_cmp);
+  v->next = now + WALK_SHARE * (now - W.t0);
+  v->walked = !W.bad && !repl_set_state(v->name, &token) && token == v->token;
+  const bool bad = W.bad;
+  walk_stop();
+  W.bad = bad;                             /* (for the reason: until the next one begins) */
+}
+
+/* A piece of a walk, when one is due.  false: none is */
+static bool walk_step(int64_t now) {
+  if (!W.on) {
+    unsigned vi = 0;
+    uint64_t token;
+    while (vi < T.nviews && !(T.view[vi].db && !T.view[vi].walked && now >= T.view[vi].next)) vi++;
+    if (vi == T.nviews || repl_set_state(T.view[vi].name, &token)) return false;
+    pub_view_t *const v = &T.view[vi];
+    walk_stop();
+    W.on = true;
+    W.vi = vi;
+    W.t0 = now;
+    v->token = token;
+    if (++v->walk == 0) v->walk = 1;
+  }
+  const int r = g_db->walk(&W.cur, T.view[W.vi].name, walk_zone, NULL);
+  if (r < 0) W.bad = true;                 /* (it goes on behind that record) */
+  if (r == 0) walk_end();
+  return true;
 }
 
 /* ---- the thread ---- */
@@ -633,8 +889,16 @@ static void news_read(void) {
     name[n] = '\0';
     at += sizeof(view) + 1 + n;
     const int vi = view_index(&T, view);
-    pub_zone_t *const z = vi < 0 ? NULL : table_find(&T, (unsigned)vi, name);
-    if (z) look_later(z);
+    if (vi < 0 || !feeds_with(&T, (unsigned)vi, name)) continue;
+    pub_zone_t *const z = table_find(&T, (unsigned)vi, name);
+    if (z && z->feeds) {
+      look_later(z);
+    } else if (T.view[vi].db) {            /* a new zone of the database, or one that is no primary */
+      uint64_t key;
+      zone_ext_shared_t *sh = NULL;
+      if (g_db->one(view, name, &key, &sh) >= 0) T.view[vi].token = 0, T.view[vi].walked = false;
+      if (sh) zone_ext_shared_unref(sh);
+    }
   }
 }
 
@@ -654,11 +918,20 @@ static bool table_renew(void) {
   for (unsigned i = 0; !L.fresh && i < t.nfeeds && i < T.nfeeds; i++) if (strcmp(t.feed[i].name, T.feed[i].name) == 0) same |= (uint16_t)(1u << i), t.feed[i].owed = T.feed[i].owed;
   pub_table_t old = T;
   T = t;
+  walk_stop();
   bool up = put(T.said, T.nsaid);
   for (size_t i = 0; i < old.n; i++) {
     const pub_zone_t *const o = &old.zone[i];
-    const int vi = view_index(&T, old.view[o->view]);
-    pub_zone_t *const z = vi < 0 ? NULL : table_find(&T, (unsigned)vi, o->name);
+    const int vi = view_index(&T, old.view[o->view].name);
+    pub_zone_t *z = vi < 0 ? NULL : table_find(&T, (unsigned)vi, o->name);
+    if (!z && vi >= 0 && T.view[vi].db && o->feeds) {      /* it can be one of the database, until a walk says that it is not */
+      const uint16_t feeds = feeds_with(&T, (unsigned)vi, o->name);
+      z = feeds ? table_add(&T, (unsigned)vi, o->name, feeds) : NULL;
+      if (feeds && !z) {                   /* no memory: karidns-ctrl would not hear that the zone goes.  It starts again, and hears everything */
+        link_over(NULL);
+        up = false;
+      }
+    }
     const uint16_t known = o->known & same, gone = known & (uint16_t)~(z ? z->feeds : 0);
     for (unsigned k = 0; up && k < T.nfeeds; k++) if (gone >> k & 1) up = say_gone(k, o->name);
     if (!z) continue;
@@ -705,11 +978,16 @@ static void step(int64_t *news) {
   bool on = gen && ((T.gen == gen && !L.fresh) || table_renew());
   const bool tick = now >= *news;
   if (on && tick) {
+    const uint64_t rebuilt = atomic_load_explicit(&g_zone_db_rebuild_gen, memory_order_acquire);
     *news = now + REPL_NEWS_MS;
     news_read();
+    for (size_t i = 0; rebuilt != T.rebuilt && i < T.n; i++) if (!T.zone[i].conf) look_later(&T.zone[i]);
+    T.rebuilt = rebuilt;
   }
   if (on && L.want) {
     on = want_serve();
+  } else if (on && walk_step(now)) {
+    on = true;
   } else if (on && T.ndue) {
     pub_zone_t *const z = &T.zone[T.due[--T.ndue]];
     z->due = false;
@@ -740,6 +1018,7 @@ static void *repl_thread(void *arg) {
     while (!L.over && !TEST_THREADS_STOPPING()) step(&news);
     link_close();
   }
+  walk_stop();
   table_free(&T);
   rcu_aux_thread_unpin();
   return NULL;

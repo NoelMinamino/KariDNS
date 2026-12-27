@@ -265,6 +265,8 @@ typedef struct {
   size_t nprof, cprof, prof_bytes;
   /* batch */
   bool in_batch;
+  bool b_one_view, b_lost;     /* 0.8 B3: it looks at one view only; a zone of it could not be noted */
+  uint64_t b_gen;              /* the CONFIG it was made with (0: not said) */
   /* review db_ingest [1]: CONFIG renumbers the views, and the loader adopts a CONFIG only between two batches, so a batch
    * that started before it had read the newest one carries the numbers of an older one.  BATCH_BEGIN says which (tag 5);
    * the batch reads its view numbers in a copy of that CONFIG's table: the current one or one of the last ING_VIEW_HIST. */
@@ -777,6 +779,7 @@ static void sane_copy(char *dst, size_t cap, const char *s, size_t n) {
  * numbered by their position in the configuration; the names are remembered so that ZONE_BEGIN's index can be
  * turned into a view name.  false: no database block, or too many views. */
 static void k6_gate_eval(const ing_t *g, bool starting);
+static void list_source(const char *view, uint64_t gen);
 static bool build_config(ing_t *g, ing_cfg_t *snap) {
   bool ok = false;
   const server_config_t *cfg;
@@ -827,6 +830,7 @@ static bool build_config(ing_t *g, ing_cfg_t *snap) {
                                : (v->database_schema ? v->database_schema : db->schema);
       listed++;
       kdb_enc_nest_begin(&g->enc, 4);
+      list_source(v->name, cfg->generation);
       kdb_enc_u16(&g->enc, 1, (uint16_t)idx);
       enc_sane_str(&g->enc, 2, v->name);
       if (src) kdb_enc_str(&g->enc, 3, src);
@@ -868,6 +872,92 @@ static bool build_config(ing_t *g, ing_cfg_t *snap) {
 /* BATCH_BEGIN: the view numbers of the batch are those of the CONFIG the loader made it with (gen; 0 = not said: the
  * newest).  A copy, so that CONFIGs sent during the batch do not change it.  The state machine checks the view numbers
  * of the batch against that table. */
+/* could the loader not read the view i of the batch (KDB_BEF_VIEW_ERR; none named: all)? */
+static bool view_was_bad(const kdb_batch_end_t *b, uint32_t i) {
+  const uint8_t *const mask = (const uint8_t *)b->view_err.p;
+  return (b->flags & KDB_BEF_VIEW_ERR) && (!mask || b->view_err.len == 0 || ((size_t)(i >> 3) < b->view_err.len && ((mask[i >> 3] >> (i & 7)) & 1u)));
+}
+
+/* ---- 0.8 B3: is the list of the zones of a view whole? (db_ingest_list_state(); the thread of the feeds asks) ----
+ * With the store: the store knows (db_store_list_state()).  Without it the registry has the zones, and every one of a source is there once a batch that looked at the whole of it has ended
+ * without an error.  From then on the later batches keep it so, also over a time in which the database cannot be read, until the view gets another source.
+ * A batch that the stream left half done stays open here until another one has ended: a transaction over several zones is seen whole or not at all. */
+typedef struct {
+  char view[KARIDNS_VIEW_NAME_MAX];
+  uint64_t id, since;                                      /* the source that the loader was told, and the first CONFIG that said it */
+  bool whole;                                              /* all of its zones are here */
+} list_view_t;
+static struct {
+  pthread_mutex_t mu;
+  list_view_t v[KARIDNS_DB_MAX_VIEWS];
+  uint32_t n;
+  uint64_t batches;                                        /* that have ended */
+  bool open;                                               /* one is under way */
+  bool lost;                                               /* a zone that could not be read could not be noted either (no memory) */
+} g_list = { .mu = PTHREAD_MUTEX_INITIALIZER };
+
+static list_view_t *list_find_locked(const char *view) {
+  for (uint32_t i = 0; i < g_list.n; i++) if (strcasecmp(g_list.v[i].view, view) == 0) return &g_list.v[i];
+  return NULL;
+}
+/* the loader is told of this view with the CONFIG gen */
+static void list_source(const char *view, uint64_t gen) {
+  uint64_t id;
+  if (!db_store_view_ident(view, &id)) return;
+  pthread_mutex_lock(&g_list.mu);
+  list_view_t *v = list_find_locked(view);
+  if (!v && g_list.n < KARIDNS_DB_MAX_VIEWS) {
+    v = &g_list.v[g_list.n++];
+    snprintf(v->view, sizeof(v->view), "%s", view);
+    v->id = ~id;
+  }
+  if (v && v->id != id) {
+    v->id = id;
+    v->since = gen;
+    v->whole = false;
+  }
+  pthread_mutex_unlock(&g_list.mu);
+}
+static void list_batch_begin(void) {
+  pthread_mutex_lock(&g_list.mu);
+  g_list.open = true;
+  pthread_mutex_unlock(&g_list.mu);
+}
+static void list_lost(void) {
+  pthread_mutex_lock(&g_list.mu);
+  g_list.lost = true;
+  pthread_mutex_unlock(&g_list.mu);
+}
+/* whole: it looked at every zone of the views of its table; bad: those that it could not read */
+static void list_batch_end(ing_t *g) {
+  const bool whole = !g->b_one_view && !g->b_store_err && (g->batch_kind == KDB_BATCH_STARTUP || g->batch_kind == KDB_BATCH_FULL || g->batch_kind == KDB_BATCH_DIFF);
+  const uint64_t gen = g->b_gen ? g->b_gen : g->view_gen;
+  pthread_mutex_lock(&g_list.mu);
+  for (uint32_t i = 0; whole && i < g->b_n; i++) {
+    list_view_t *const v = g->b_names[i][0] && !view_was_bad(&g->bc_end, i) ? list_find_locked(g->b_names[i]) : NULL;
+    if (v && gen >= v->since) v->whole = true;
+  }
+  if (whole && !(g->bc_end.flags & KDB_BEF_VIEW_ERR) && !g->b_lost) g_list.lost = false;
+  g_list.open = false;
+  g_list.batches++;
+  pthread_mutex_unlock(&g_list.mu);
+}
+
+const char *db_ingest_list_state(const char *view, uint64_t *token) {
+  uint64_t id = 0;
+  const bool store = db_store_enabled(), db = db_store_view_ident(view, &id);
+  const char *const why = store ? db_store_list_state(view) : NULL;
+  pthread_mutex_lock(&g_list.mu);
+  const list_view_t *const v = list_find_locked(view);
+  *token = g_list.batches;
+  const char *const r = g_list.open ? "the changes of the database are being read"
+                        : g_list.lost ? "a zone of the database could not be noted (no memory)"
+                        : why ? why
+                        : !db || store || (v && v->whole && v->id == id) ? NULL : "the list of the database's zones is not complete yet";
+  pthread_mutex_unlock(&g_list.mu);
+  return r;
+}
+
 static void batch_table_begin(ing_t *g, uint64_t gen) {
   free(g->b_names);
   g->b_names = NULL;
@@ -2357,12 +2447,8 @@ static int64_t k6_wait_ms(const ing_t *g, int64_t now) {
 static void k6_batch_end(ing_t *g, const kdb_batch_end_t *b) {
   if (g->b_store_err) return;                                  /* (the loader reads it again) */
   const bool err = (b->flags & KDB_BEF_VIEW_ERR) != 0;
-  const uint8_t *mask = (const uint8_t *)b->view_err.p;
-  for (uint32_t i = 0; i < g->b_n; i++) {
-    if (!g->b_names[i][0]) continue;
-    const bool bad = err && (!mask || b->view_err.len == 0 || ((size_t)(i >> 3) < b->view_err.len && ((mask[i >> 3] >> (i & 7)) & 1u)));
-    if (!bad) db_start_gate_clear(g->b_names[i]);
-  }
+  for (uint32_t i = 0; i < g->b_n; i++)
+    if (g->b_names[i][0] && !view_was_bad(b, i)) db_start_gate_clear(g->b_names[i]);
   if (!err) atomic_store_explicit(&g_k6_batch, true, memory_order_relaxed);
 }
 bool db_ingest_starting(void) { return atomic_load_explicit(&g_k6_state, memory_order_acquire) == KARIDNS_DB_STATE_STARTING; }
@@ -3072,6 +3158,10 @@ static void loader_config_taken(ing_t *g, uint64_t gen) {
 static void on_batch_begin(ing_t *g, const kdb_msg_t *m) {
   drain_all(g);
   g->in_batch = true;
+  list_batch_begin();
+  g->b_one_view = m->u.batch_begin.one_view;
+  g->b_gen = m->u.batch_begin.cfg_generation;
+  g->b_lost = false;
   g->batch_id = m->u.batch_begin.batch_id;
   batch_table_begin(g, m->u.batch_begin.cfg_generation);
   loader_config_taken(g, m->u.batch_begin.cfg_generation);
@@ -3344,7 +3434,10 @@ static void on_zone_failed(ing_t *g, const kdb_msg_t *m) {
   if (vname[0]) {
     /* a zone of the same name in flight must be finished first (it would race on the record) */
     drain_name(g, vname, zf->name);
-    (void)dbreg_reject_ex(vname, zf->name, zf->source_id, reason, !zf->not_read || !dbdir());      /* (the database could not be read: no verdict, the record of the store is not marked) */
+    if (!dbreg_reject_ex(vname, zf->name, zf->source_id, reason, !zf->not_read || !dbdir())) {      /* (the database could not be read: no verdict, the record of the store is not marked) */
+      g->b_lost = true;
+      list_lost();
+    }
   }
   if (g->cur_req >= 0 && vname[0] && strcasecmp(g->reqs[g->cur_req].view_name, vname) == 0 && domain_names_match_ci(g->reqs[g->cur_req].zone, zf->name)) {
     g->req_outcome = ROUT_FAILED;
@@ -3381,6 +3474,7 @@ static void batch_finish(ing_t *g, uint64_t batch_id) {
   g->defer_end = false;
   answer_request(g);
   g->in_batch = false;
+  list_batch_end(g);
   batch_table_end(g);
   kdb_enc_reset(&g->enc);
   if (kdb_enc_begin(&g->enc, KDB_T_BATCH_RESULT) != 0 || kdb_enc_u64(&g->enc, 1, batch_id) != 0 ||

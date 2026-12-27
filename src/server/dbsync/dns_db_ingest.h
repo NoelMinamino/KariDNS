@@ -118,6 +118,10 @@ zone_db_entry_t *db_ingest_xfr_await(zdir_elem_t *el, const char *view);
 /* 0.7 store S3: the same for a zone of the store that is not in memory (the zone with its trailing dot): the entry held with xfr_entry_hold(), or NULL when it did not come in time */
 zone_db_entry_t *db_ingest_xfr_await_zone(const char *zone, const char *view);
 
+/* 0.8 B3 (the feeds): NULL: what the server knows of the database zones of this view is whole: every zone of its source is known by name, and no batch is half done.  Else why not.  *token:
+ * another value after every batch */
+const char *db_ingest_list_state(const char *view, uint64_t *token);
+
 /* 0.7 P3: the restore of the stored copy of a database secondary (zone with its trailing dot) as a job of the ingest thread, serialized with the
  * loader's jobs of the same zone (no zone gets two entries).  Any thread; the job may be posted before the ingest thread runs (it runs them at its start).  false: no memory */
 bool db_ingest_xfr_restore_post(const char *view, const char *zone);

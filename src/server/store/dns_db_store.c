@@ -5968,3 +5968,84 @@ void db_store_stop(void) {
     syslog(LOG_NOTICE, "[Store] the stop took %lld ms: the attach threads %lld ms, the ticker %lld ms, the clean checkpoint %lld ms, hot.list %lld ms", (long long)((t4 - t0) / 1000000),
            (long long)((t1 - t0) / 1000000), (long long)((t2 - t1) / 1000000), (long long)((t3 - t2) / 1000000), (long long)((t4 - t3) / 1000000));
 }
+
+/* ------------------------------------------------------------------------------------------------------------- */
+/* 0.8 B3: the zones of the store for the feeds                                                                  */
+/* ------------------------------------------------------------------------------------------------------------- */
+
+bool db_store_view_ident(const char *view, uint64_t *id) {
+  uint8_t want[32];
+  if (!view_identity_now(view, want, NULL)) return false;
+  memcpy(id, want, sizeof(*id));
+  return true;
+}
+
+const char *db_store_list_state(const char *view) {
+  store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+  const int vid = st ? store_view_id(st, view) : -1;
+  uint64_t id;
+  if (!db_store_view_ident(view, &id)) return "the view takes no zones from the database now";
+  if (vid < 0 || vid >= 32) return "the zone store has no list of the view's zones yet";
+  pthread_mutex_lock(&G.ident_mu);
+  const bool other = atomic_load_explicit(&G.cfgid[vid], memory_order_relaxed) != id || G.mixed[vid] || source_before_locked(vid);
+  pthread_mutex_unlock(&G.ident_mu);
+  if (other) return "the view has got another source, and not all of its zones are listed yet";
+  return db_store_view_pending(vid) ? "the list of the database's zones is not complete yet" : NULL;
+}
+
+static void feed_of(const store_zone_t *z, db_store_feed_t *out) {
+  const bool change = (z->flags & STORE_F_KIND_CHG) != 0, other = (z->flags & STORE_F_NONSTORE) != 0;
+  snprintf(out->name, sizeof(out->name), "%s.", z->name);
+  out->there = other != change ? -1 : !other && z->state == STORE_STATE_STORED;      /* (a primary that is to be a secondary is none any more; a secondary that is to be a primary has no data yet) */
+  out->key = out->there == 1 ? dbreg_feed_key(z->digest) : z->flags & STORE_F_REJECTED_NEW ? DBREG_FEED_NEVER : 0;
+  out->loc = z->loc;
+  out->settings = z->settings;
+}
+
+int db_store_feed_next(const char *view, uint32_t *cursor, db_store_feed_t *out) {
+  store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+  const int vid = st ? store_view_id(st, view) : -1;
+  store_zone_t z;
+  int r = vid < 0 ? 0 : 1;
+  out->there = -1;
+  while (r > 0 && out->there < 0) {
+    store_read_lock();
+    for (int n = 0; n < 256 && out->there < 0 && (r = store_iter(st, cursor, &z)) > 0; n++)      /* (not longer in one read section) */
+      if (z.view == (uint16_t)vid) feed_of(&z, out);
+    store_read_unlock();
+  }
+  return r;
+}
+
+bool db_store_feed_one(const char *view, const char *zone, db_store_feed_t *out) {
+  store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+  store_zone_t z;
+  if (!st || !ho_look(st, view, zone, &z)) return false;
+  feed_of(&z, out);
+  return true;
+}
+
+int db_store_feed_body(const char *view, const char *zone, store_img_t *img) {
+  store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
+  store_zone_t z;
+  char why[96];
+  if (!st || !ho_look(st, view, zone, &z)) return -ENOENT;
+  store_read_lock();
+  const int r = store_image_read(st, z.zid, img);
+  store_read_unlock();
+  if (r != 0) return r;
+  const zone_image_t *const zi = img->data;
+  if (img->len >= sizeof(*zi) && ((uintptr_t)img->data & 7u) == 0 && zi->magic == ZONE_IMAGE_MAGIC && zi->version == ZONE_IMAGE_VERSION && zi->total_size == img->len) {
+    const int v = zone_image_validate(img->data, img->len, why, sizeof(why));
+    const uint32_t apex = v == 0 ? zone_image_find_name(zi, zone) : ZONE_IMAGE_NONE;
+    if (apex != ZONE_IMAGE_NONE && apex == zi->apex_name) return 0;      /* (the zone id may have got another zone meanwhile) */
+    if (v == -2) {
+      db_store_feed_release(img);
+      return -ENOMEM;
+    }
+  }
+  db_store_feed_release(img);
+  return -EBADMSG;                                          /* (an attach says it in the log, and has the zone read again) */
+}
+
+void db_store_feed_release(store_img_t *img) { store_img_release(atomic_load_explicit(&G.st, memory_order_acquire), img); }

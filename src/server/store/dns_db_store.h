@@ -304,6 +304,26 @@ int db_store_copy_need(const char *view, const char *zone, int64_t *sid, bool *i
 /* can the store name the zone in a database view (not the root, not longer than STORE_NAME_MAX)?  A name it cannot is a zone of the heap directory only (un_apply()): its copy is not kept (W12) */
 bool db_store_name_ok(const char *zone);
 
+/* ---- 0.8 B3: the zones of the store for the feeds (publish-feed; dns_db_repl.c).  Not in a read section ---- */
+/* the identity of the view's source by the configuration in force: false: the view takes no zones from a database.  Also without a store */
+bool db_store_view_ident(const char *view, uint64_t *id);
+/* NULL: the store has the whole list of the zones of this view, made from the source that the configuration in force names; else why not */
+const char *db_store_list_state(const char *view);
+typedef struct {
+  char name[STORE_NAME_MAX + 2];                    /* with its trailing dot */
+  int there;                                        /* 1: it has data; 0: its name is known, and its data has not come, or was refused; -1: not a primary zone */
+  uint64_t key;                                     /* as dbreg_feed_look() has it */
+  uint64_t loc;                                     /* where the data is: in this order it is read fastest */
+  uint32_t settings;                                /* for db_store_settings_by_id() */
+} db_store_feed_t;
+/* The next primary zone of the view from *cursor (0: the first).  1; 0: there is none any more; -EBADMSG: a record that cannot be read, and the cursor is past it */
+int db_store_feed_next(const char *view, uint32_t *cursor, db_store_feed_t *out);
+/* one zone; false: there is no record that can be read */
+bool db_store_feed_one(const char *view, const char *zone, db_store_feed_t *out);
+/* The data of a zone, checked as for an attach (the structure, the zone's own name).  0 and *img: db_store_feed_release() has to follow; a negative errno */
+int db_store_feed_body(const char *view, const char *zone, store_img_t *img);
+void db_store_feed_release(store_img_t *img);
+
 /* ---- attach (the store threads) ---- */
 
 /* the attach of one request, on the calling thread (what a store thread does with every request; a test calls it too; the zone with its trailing dot) */

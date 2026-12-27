@@ -1459,7 +1459,8 @@ void zone_publish(zone_db_entry_t *entry, zone_version_t *next);
  * that is replaced becomes entry->prev for that many seconds (0: none is kept, and the prev of an earlier publication goes), see "karictl rollback"
  * below.  The writer_lock is held. */
 void zone_publish_ex(zone_db_entry_t *entry, zone_version_t *next, int64_t keep_prev_secs);
-/* From now on f is called (view, zone) after every zone_publish_ex(), by its thread and with the writer lock of the zone; NULL: nobody.  For the thread of the feeds (dns_repl_pub.c) */
+/* From now on f is called (view, zone) after every zone_publish_ex(), by its thread and with the writer lock of the zone, and after every change of the registry of the database zones that
+ * brings a zone, a body or a rejection; NULL: nobody.  For the thread of the feeds (dns_repl_pub.c) */
 void zone_published_hook(void (*f)(const char *view, const char *zone));
 uint64_t zone_retire_process(bool wait);      /* how many nodes it kept (the upper half) and freed (the lower half) */
 void dbreg_cache_retire_early(void);         /* the thread of the cache manager, every 50 ms: frees what left memory when a quarter of memory-limit waits */
@@ -1754,6 +1755,18 @@ typedef struct { size_t view, bucket, skip; uint64_t unlink_gen, grow_gen; bool 
  * Returns true when the end was reached. */
 typedef bool (*dbreg_walk_cb)(void *ud, const char *view, const dbreg_zone_t *z);
 bool dbreg_walk(dbreg_cursor_t *cur, dbreg_walk_cb cb, void *ud);
+/* 0.8 B3 (the feeds): what an element says of a primary zone of the database.  1: it is there, with data that answers (in memory, or read when a query asks); 0: its name is known and no more;
+ * -1: nothing here (another kind of zone, or its record in the store says it).  *key: 1: another value for another version, of the data or the settings; 0: DBREG_FEED_NEVER when nothing has to be
+ * waited for (rejected, hidden by a zone of karidns.conf or a catalog member), else 0.  The registry lock is held (dbreg_walk()) */
+#define DBREG_FEED_NEVER 2u
+int dbreg_feed_look(const dbreg_zone_t *z, uint64_t *key);
+/* the same for one zone.  sh: a reference of its settings (NULL: none) */
+int dbreg_feed_one(const char *view, const char *name, uint64_t *key, zone_ext_shared_t **sh);
+static inline uint64_t dbreg_feed_key(const uint8_t digest[32]) {
+  uint64_t k;
+  memcpy(&k, digest, sizeof(k));      /* (of a hash) */
+  return k | 1;                       /* (0: no version) */
+}
 /* What the directory costs (D1a, design 3.1), in bytes as requested from malloc: the registry's elements and hash tables (*registry_bytes,
  * *elements of them), and the index tables of the active snapshot's views with their tick lists (*index_bytes).  The entries and images are not in it. */
 void dbreg_dir_bytes(size_t *elements, size_t *registry_bytes, size_t *index_bytes);
