@@ -352,7 +352,7 @@ CREATE TABLE IF NOT EXISTS karidns_server_status (
   generation   BIGINT NOT NULL,                   -- the last request applied
   applied_at   TIMESTAMPTZ NOT NULL,
   ok           BOOLEAN NOT NULL,
-  failed_zones TEXT NOT NULL DEFAULT ''           -- "zone: reason" lines, capped
+  failed_zones TEXT NOT NULL DEFAULT ''           -- "zone: reason" lines, capped; "held: zone": it waits for karidns-signer (0.8)
 );
 
 -- requesters take the lock before the generation is drawn (a statement-level BEFORE trigger runs before any row), and keep it

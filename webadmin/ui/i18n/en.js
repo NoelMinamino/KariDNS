@@ -535,9 +535,11 @@ export default {
   'servers.h-generation': 'Generation applied',
   'servers.h-applied': 'Applied at',
   'servers.h-state': 'State',
-  'servers.h-zones': 'Zones that did not load',
+  'servers.h-zones': 'Zones that are not up to date',
   'servers.ok': 'every zone loaded',
   'servers.failed': 'some zones did not load',
+  'servers.held': 'zones wait for the signer',
+  'servers.waits': 'waits for the signer, the version before is served',
 
   // ---- M4: versions, templates, administration, audit
   'nav.templates': 'Templates',

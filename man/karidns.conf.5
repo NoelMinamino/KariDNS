@@ -4939,8 +4939,8 @@ and how soon it tries again after an error.
 .br
 \fIDescription:\fR Milliseconds, 0..10000: after the first change the loader
 waits this long for more before it makes one batch (\fBauto\-reload yes\fR
-only); with PostgreSQL also the window in which several reload requests become
-one reload.
+only); with PostgreSQL also how long a reload request of every zone waits for
+others (one of a single zone does not wait).
 .TP 8
 \fBsigner\-wait yes|no;\fR
 \fIDefault:\fR \fByes\fR
@@ -5557,16 +5557,21 @@ moved, does not make it read the zone. The signer sees the change in the log,
 signs the zone and writes the signed data with its serial, then asks for the
 reload: on PostgreSQL a row in \fBkaridns_reload_requests\fR, anywhere with
 \fBkarictl reload <zone>\fR. A reload of one zone (a request, \fBkarictl reload
-<zone>\fR, \fBreload\-zone\fR of the remote control) holds a version that the
-signer's state (\fBkaridns_signer_state\fR) says still waits, and karictl says
-so (\fBheld for the signer\fR); \fBkarictl reload <zone> force\fR reads it as it
-is (0.8; before, every reload of one zone did, except with SQLite3 and the zone
-store). Each \fBpoll\-interval\fR the loader looks at the signer's state of the
-zones that wait, and reads those that are signed now: the signer's reload can
-have come before its state, or have been lost. Without \fBauto\-reload\fR
-nothing looks, so without the zone store, and with PostgreSQL, a reload of one
-zone reads it as it is there. The loader remembers, for each zone of the signer
-that a request read, the position of the change log up to which it read it (the
+<zone>\fR, \fBreload\-zone\fR of the remote control) and one of every zone
+(\fBkarictl reload\fR, a request) hold a version that the signer's state
+(\fBkaridns_signer_state\fR) says still waits, and karictl says so (\fBheld for
+the signer\fR, \fBN zone(s) held for the signer\fR); \fBkarictl reload <zone>
+force\fR and \fBkarictl reload \-force\fR read it as it is (0.8; before, every
+reload did, except one of one zone with SQLite3 and the zone
+store). \fB\-force\fR also lets go of the mass-delete guard: for one zone use
+\fBreload <zone> force\fR. Each \fBpoll\-interval\fR the loader looks at the
+signer's state of the zones that wait, and reads those that are signed now: the
+signer's reload can have come before its state, or have been lost. Without
+\fBauto\-reload\fR nothing looks, so a reload reads a zone as it is there (with
+SQLite3 and the zone store a reload of one zone still holds it). When
+\fBauto\-reload\fR is switched off while a zone is held, it stays held until the
+next reload of that zone. The loader remembers, for each zone of the signer that
+a request read, the position of the change log up to which it read it (the
 highest seq with SQLite3; with PostgreSQL the xmin of the snapshot and the
 transactions above it whose rows of the zone the snapshot saw, up to eight: a
 transaction that committed while an older one, such as the other worker of the
@@ -5575,8 +5580,8 @@ position are in what the request read, so the poll of the auto reload that
 reaches them later does not put the zone on the list again; a change made after
 the request does. What is \fBnot\fR held back: a zone the Backend does not have
 yet (a new zone is loaded whole, also with the metadata), a zone without a row
-in \fBkaridns_signer_state\fR in a reload of that zone (the signer has never
-signed it), \fBkarictl reload\fR of every zone, a \fBforce\fR request and a zone
+in \fBkaridns_signer_state\fR (the signer has never signed it) in a reload that
+comes before an auto batch has seen the change, a \fBforce\fR request and a zone
 the Backend refused. A comparison of every zone that the loader makes on its own
 holds the zones that wait: a start of the server or of the loader (see "Across a
 restart" below), a loader that finds its place in the change log gone or sees
@@ -5721,7 +5726,9 @@ karidns_reload\fR (its socket is in the loader's \fBpoll()\fR set) and, every
 applied; a standby that cannot \fBLISTEN\fR is served by that timer
 alone. \fBauto\-reload\fR is \fBnot\fR needed. At start the highest generation
 counts as applied: the startup load, which comes after the connection is opened,
-covers it. Requests that arrive within the \fBcoalesce\fR window are one reload:
+covers it. A request for one zone is done at once (0.8; before, it waited for
+\fBcoalesce\fR), together with those that are there by then; one for all zones
+waits \fBcoalesce\fR for others. Requests that are read together are one reload:
 a request for all zones (zone NULL), a hole in the generations (requests pruned
 or rolled back), or more than 64 different zones makes it a comparison of the
 whole schema (a batch of kind \fBdiff\fR, the same as \fBkarictl reload\fR),
@@ -5740,11 +5747,15 @@ when any zone failed: one the loader could not read or convert (a record that
 does not parse) or one the Backend rejected; \fBfailed_zones\fR then has one
 \fBzone: reason\fR line per zone (at most 64 lines and 4 KiB, then \fB... and N
 more\fR; control characters, DEL and bytes above 0x7E are written as
-\fB\eDDD\fR). The outcome of the startup load is reported the same way when
-requests exist. \fBSELECT server_id, generation, ok, applied_at FROM
-karidns_server_status;\fR is the overview: a server that is down, or behind,
-keeps its older generation. "At the same time" means within seconds with visible
-status; it is not atomic.
+\fB\eDDD\fR). \fBok\fR is false as well while a zone of the requests is \fBheld
+for the signer\fR ("The signer's zones"; 0.8): a line \fBheld: <zone>\fR behind
+the failures says that the server serves the version before of it still. That is
+no failure and ends by itself: the row is written again, with the same
+\fBgeneration\fR, when the zone has been read. The outcome of the startup load
+is reported the same way when requests exist. \fBSELECT server_id, generation,
+ok, applied_at FROM karidns_server_status;\fR is the overview: a server that is
+down, or behind, keeps its older generation. "At the same time" means within
+seconds with visible status; it is not atomic.
 .IP \(bu 2
 \fBThe role.\fR \fBdb/karidns_loader_role.pgsql.sql\fR gives the loader role
 \fBSELECT\fR on \fBkaridns_reload_requests\fR (with the other \fBkaridns_*\fR
@@ -5763,10 +5774,10 @@ it (below).
 \fB\fBkarictl dbstatus\fB\fR shows, per view that has the tables, \fBreload
 requests (view v): server\-id ns1, last applied generation 7, ok yes, status
 written <time>, last error: none\fR (\fBok no\fR when a zone of the last reload
-failed; \fBstatus written never\fR before the first write; the last error is the
-text of a failed read of the requests or write of the status). The loader
-reports this in the optional tags 6..11 of the \fBAUTO_STATUS\fR stream message
-(\fBdns_db_stream.h\fR).
+failed or is held for the signer; \fBstatus written never\fR before the first
+write; the last error is the text of a failed read of the requests or write of
+the status). The loader reports this in the optional tags 6..11 of the
+\fBAUTO_STATUS\fR stream message (\fBdns_db_stream.h\fR).
 .IP \(bu 2
 \fBNot replicated:\fR Dynamic UPDATE (the changes are discarded when the zone
 reloads, as for file zones); a request cannot make a server do anything but

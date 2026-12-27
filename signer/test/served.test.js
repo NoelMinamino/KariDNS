@@ -29,16 +29,16 @@ test('PostgreSQL: every server has applied a request that is not older than the 
   const s = new Served();
   const calls = [];
   let rows = [];
-  let last = 7;
-  const db = { lastReloadRequest: async () => { calls.push('last'); return last; }, serverStatus: async () => { calls.push('status'); return rows; } };
+  const db = { serverStatus: async () => { calls.push('status'); return rows; } };
   const row = (serverId, generation, failedZones = '') => ({ serverId, generation, ok: !failedZones, failedZones });
   await s.ask(db, () => 1);
   assert.deepEqual(calls, [], 'nobody waits');
   s.signed(1, 'a.test', 'A', 300);
-  last = 7;
+  await s.ask(db, () => 1);
+  assert.deepEqual(calls, [], 'no request, nothing to look for');
+  s.requested(1, 7);
   await s.ask(db, () => 100);
   assert.deepEqual([s.cached(1, 'A'), s.waitsFor(1, 'A')], [Infinity, ['any server']]);
-  last = 20;                                                                // (later requests of other zones)
   rows = [row('ns1', 7), row('ns2', 6, 'a.test.: an older failure')];
   await s.ask(db, () => 100);
   assert.deepEqual([s.cached(1, 'A'), s.waitsFor(1, 'A')], [Infinity, ['ns2']]);
@@ -55,20 +55,25 @@ test('PostgreSQL: every server has applied a request that is not older than the 
     rows = [row('ns1', 30), row('ns2', 30)];
     await s.ask(db, () => 100);
     assert.deepEqual([s.cached(1, 'A'), s.waitsFor(1, 'A')], [Infinity, behind]);
-    last = 40;
     s.signed(1, 'a.test', 'A', 300);
+    s.requested(1, 40);
     await s.ask(db, () => 100);
     assert.deepEqual([s.cached(1, 'A'), s.waitsFor(1, 'A')], [Infinity, ['ns1', 'ns2']]);
     s.forget(1);
-    last = 7;
     s.signed(1, 'a.test', 'A', 300);
+    s.requested(1, 7);
   }
-  calls.length = 0;
-  last = 7;
-  rows = [row('ns1', 7), row('ns2', 9, 'aa.test.: x')];
+  // held for the signer: the server serves the version before, but that goes by itself, without a new signature
+  for (const text of ['held: a.test.', 'b.test.: x\nheld: b.test.\nheld: A.test.', 'held: b.test.\nheld: ... and 3 more']) {
+    rows = [row('ns1', 9, text), row('ns2', 7)];
+    await s.ask(db, () => 100);
+    assert.deepEqual([s.cached(1, 'A'), s.waitsFor(1, 'A')], [Infinity, ['ns1']], text);
+  }
+  s.signed(1, 'a.test', 'A', 300);                                          // (signed again, the same keys: the request that is waited for is the first)
+  s.requested(1, 12);
+  rows = [row('ns1', 7), row('ns2', 9, 'aa.test.: x\nheld: aa.test.')];
   await s.ask(db, () => 200);
   assert.deepEqual([s.cached(1, 'A'), s.waitsFor(1, 'A')], [500, null]);
-  assert.equal(calls.filter((c) => c === 'last').length, 1);
   const n = calls.length;
   await s.ask(db, () => 300);
   assert.equal(calls.length, n);

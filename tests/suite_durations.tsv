@@ -405,6 +405,7 @@ tests/run_server_lifecycle_test.sh	3
 tests/run_server_stmt_test.sh	70
 tests/run_sibling_additional_test.sh	15
 tests/run_signal_all_processes_test.sh	3
+tests/run_signer_busy_pg_test.sh	75
 tests/run_signer_lock_test.sh	139
 tests/run_signer_pg_test.sh	157
 tests/run_signer_pkg_test.sh	9

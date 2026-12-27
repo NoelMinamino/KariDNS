@@ -7808,6 +7808,13 @@ zone_db_entry_t *db_ingest_xfr_await_zone(const char *zone, const char *view) {
   return NULL;
 }
 
+uint32_t db_ingest_signer_waiting(void) {
+  uint32_t n = 0;
+  as_data_t d;
+  for (size_t i = 0; i < KARIDNS_DB_MAX_VIEWS; i++)
+    if (as_get(&g_as[i], &d) && (d.flags & KDB_AS_AUTO)) n += d.sig_wait;
+  return n;
+}
 bool db_ingest_enabled(void) {
   return atomic_load_explicit(&g_ing_kq, memory_order_acquire) >= 0;
 }

@@ -8,10 +8,11 @@
 #   P1  the signer's role cannot write an A record (INSERT, UPDATE, DELETE refused or without effect), cannot change or delete a key, cannot touch the
 #       requests it did not answer, and the data of the zones it signs is the data that was there;
 #   P2  one zone is signed by one instance: a pg_try_advisory_lock held by somebody else keeps the signer off the zone (it is signed when the lock is gone);
-#   P3  the reload goes through karidns_reload_requests (written by import --reload in the transaction of the signature);
+#   P3  the reload goes through karidns_reload_requests (written in one statement with the signer's state, 0.8);
 #   P4  the change log is read through LISTEN karidns_changes: a change is signed within seconds, not after the 30 s poll;
 #   P5  the signer's connection string is checked like the loader's (a conninfo file with a wrong mode is refused);
 #   P6  (0.8) a signer role with the policies of 0.7 (no ZONEMD): --check reports them, karidns_ext.pgsql.sql applied again makes them again (ZONEMD); a role with no policy of the signer is not called fine.
+# SG_BUSY=on (tests/run_signer_busy_pg_test.sh): sg_phase_busy instead of all these, with `coalesce 3000`.
 # With root a karidns server on the same database serves the zones (the loader is PostgreSQL's, reload requests make it read a signer zone).
 # SKIP (exit 0) when PostgreSQL is not reachable (tests/db/pg_lib.sh), the role may not create roles, the password login over 127.0.0.1 is not accepted,
 # node 22 or newer, a binary or signer/node_modules (run `npm ci` in signer/) is missing.  About 6 minutes.
@@ -123,7 +124,7 @@ if [ $SERVER = 1 ]; then
     cat > "$T/s.conf" <<EOF
 options {
     user "nobody"; pid-file "none"; listen-on { 127.0.0.1; }; port $PORT;
-    database { driver postgresql; conninfo-file "$T/ci_loader"; loader-user "$PG_AS"; loader-path "$T/karidns-dbloader"; db-reload-timeout 10; auto-reload yes; poll-interval 1; coalesce 300; };
+    database { driver postgresql; conninfo-file "$T/ci_loader"; loader-user "$PG_AS"; loader-path "$T/karidns-dbloader"; db-reload-timeout 10; auto-reload yes; poll-interval 1; coalesce $([ "${SG_BUSY:-}" = on ] && echo 3000 || echo 300); };
 };
 control-channel { socket "$T/ctl.sock"; secret "$SECRET"; };
 EOF
@@ -135,6 +136,14 @@ EOF
 fi
 
 # --- the scenarios ---------------------------------------------------------------------------------------------------------------------------
+if [ "${SG_BUSY:-}" = on ]; then
+    [ $SERVER = 1 ] || { echo "SKIP: a zone that changes all the time needs a server (root)"; exit 0; }
+    sg_phase_busy
+    sg_stop
+    echo
+    if [ "$FAILS" -eq 0 ]; then echo "=== run_signer_busy_pg_test: all $PASS checks passed ==="; exit 0; fi
+    echo "=== run_signer_busy_pg_test: $FAILS check(s) FAILED ($PASS passed) ==="; exit 1
+fi
 sg_phase_algorithms
 sg_phase_own_writes
 sg_phase_changed
@@ -181,7 +190,7 @@ sg_eq "the signer reads the keys (it needs them)" "$(sgpsql "SELECT count(*) > 0
 
 # --- P3: the reload request ------------------------------------------------------------------------------------------------------------------
 echo "== P3: reload requests"
-sg_has "import --signer --reload wrote a reload request for ex.test" "$(dbq "SELECT count(*) FROM karidns_reload_requests WHERE zone = 'ex.test'")" '^[1-9]'
+sg_has "the signer wrote a reload request for ex.test" "$(dbq "SELECT count(*) FROM karidns_reload_requests WHERE zone = 'ex.test'")" '^[1-9]'
 sg_eq "...and for every zone the signer signed (the request per signature)" "$([ "$(dbq "SELECT count(DISTINCT zone) FROM karidns_reload_requests")" -ge 8 ] && echo yes)" yes
 
 # --- P4: LISTEN karidns_changes --------------------------------------------------------------------------------------------------------------

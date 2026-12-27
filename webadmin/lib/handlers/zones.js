@@ -249,14 +249,19 @@ export async function auditList(ctx) {
   };
 }
 
-// the lines "zone: reason" of failed_zones that concern a zone the principal has a grant on (a global master sees all)
-function failedLines(ctx, ds, text) {
-  const lines = String(text ?? '').split('\n').filter(Boolean);
-  if (isGlobal(ctx.auth.grants)) return lines;
-  return lines.filter((l) => {
-    const z = l.split(':')[0].trim().toLowerCase().replace(/\.$/, '');
-    return zoneGrant(ctx.auth.grants, ds.schema, z) !== null;
-  });
+// A row of karidns_server_status: the lines "zone: reason" (failed) and "held: zone" (the server serves the version before still: the zone waits for karidns-signer) of failed_zones that concern a zone the
+// principal has a grant on (a global master sees all).  state: ok, held (nothing failed, a zone waits) or failed, of the whole row
+const HELD = 'held: ';
+function serverRow(ctx, ds, r) {
+  const lines = String(r.failed_zones ?? '').split('\n').filter(Boolean);
+  const seen = (z) => isGlobal(ctx.auth.grants) || zoneGrant(ctx.auth.grants, ds.schema, z.trim().toLowerCase().replace(/\.$/, '')) !== null;
+  const held = lines.filter((l) => l.startsWith(HELD)).map((l) => l.slice(HELD.length));
+  const failed = lines.filter((l) => !l.startsWith(HELD));
+  return {
+    dataset: ds.name, server_id: r.server_id, generation: r.generation, applied_at: r.applied_at, ok: r.ok,
+    state: r.ok ? 'ok' : held.length > 0 && failed.length === 0 ? 'held' : 'failed',
+    failed_zones: failed.filter((l) => seen(l.split(':')[0])), held_zones: held.filter(seen),
+  };
 }
 
 export async function serversList(ctx) {
@@ -265,7 +270,7 @@ export async function serversList(ctx) {
   for (const ds of app.datasets) {
     if (!ctx.auth.grants.some((g) => g.role === 'global_master' || g.data_schema === ds.schema)) continue;
     const rows = await ctx.db((tx) => S.serverStatus(tx, ds.schema));
-    for (const r of rows) servers.push({ dataset: ds.name, server_id: r.server_id, generation: r.generation, applied_at: r.applied_at, ok: r.ok, failed_zones: failedLines(ctx, ds, r.failed_zones) });
+    for (const r of rows) servers.push(serverRow(ctx, ds, r));
   }
   let note;
   if (app.backend.dialect === 'sqlite') note = 'a SQLite3 deployment has no server status table: ask the server with karictl status';

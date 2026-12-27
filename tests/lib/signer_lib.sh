@@ -825,3 +825,28 @@ sg_phase_store() {
         sg_store_auto yes
     done
 }
+
+# --- a zone that somebody changes all the time (tests/run_signer_busy_pg_test.sh; PostgreSQL) ----------------------------------------------------
+# Every 0.7 s another address, with `coalesce 3000`: a reload request that waited for the coalesce window always found a change that the signer has not signed, and the zone was held until the changes stopped
+sg_phase_busy() {
+    echo "== a zone that changes every 0.7 s is served meanwhile, with its own signatures"
+    sg_newzone busy.test
+    sg_request busy.test enable 13 csk nsec3
+    sg_start
+    sg_wait 60 "busy.test: signed" '[ "$(sg_req_state busy.test)" = done ]'
+    sg_wait 30 "busy.test: served with signatures" 'qa_dnssec www.busy.test A | grep -q RRSIG'
+    : > "$T/out/busy"
+    ( n=10; while [ -e "$T/out/busy" ]; do n=$((n + 1)); dbq "UPDATE records SET content = '198.51.100.$n' WHERE type = 'A' AND name = 'www.busy.test'" > /dev/null; sleep 0.7; done ) &
+    _bw=$!
+    : > "$T/out/busy.seen"; _i=0
+    while [ $_i -lt 120 ]; do
+        qa_dnssec www.busy.test A | awk '$1 == "www.busy.test." && $4 == "A" { a = $5 } $1 == "www.busy.test." && $4 == "RRSIG" && $5 == "A" { s = $NF } END { if (a && s) print a, s }' >> "$T/out/busy.seen"
+        sleep 0.4; _i=$((_i + 1))
+    done
+    rm -f "$T/out/busy"; wait $_bw 2>/dev/null
+    _v=$(awk '{ print $1 }' "$T/out/busy.seen" | sort -u | grep -c '^198\.51\.100\.')
+    [ "$_v" -ge 2 ] && pass "$_v versions were served while the zone changed (the signer signs every 12 s at most: debounce 2, 6 times)" || fail "$_v version(s) served while the zone changed" "$(grep -c 'signed busy.test' "$SG_LOG") signatures"
+    sg_eq "...no signature was served with two addresses" "$(sort -u "$T/out/busy.seen" | awk '{ print $2 }' | sort | uniq -d | wc -l | tr -d ' ')" 0
+    _a=$(dbq "SELECT content FROM records WHERE type = 'A' AND name = 'www.busy.test'")
+    sg_wait 30 "the last address is served when the changes have stopped" 'qa_dnssec www.busy.test A | grep -q "$_a"'
+}
