@@ -8,6 +8,7 @@ import path from 'node:path';
 export const DIR = process.env.FLEET_DIR;
 export const URL_ = process.env.FLEET_URL;
 export const HAVE_DB = process.env.HAVE_DB === '1';
+export const REMOTE = process.env.FLEET_REMOTE;                        // the service is on another host: the directory in which both sides leave files
 export const sleep = (ms) => new Promise((r) => { setTimeout(r, ms); });
 export const read = (...p) => fs.readFileSync(path.join(DIR, ...p), 'utf8');
 const admin = read('admin.txt');

@@ -5,6 +5,10 @@
 #      log, argument or file
 #   2  the state of the servers, and every action, with the rights that each server gives; a reload that ends the own session; a loader that is slow, and one that does not answer
 #   3  a new key of a server with three copies of the list, a peer that is revoked, a host with another key
+# KARI_FLEET_REMOTE=DIR, by hand and not in the suite: the WebAdmin and karidns-ctrl are on another host, for example the client on Linux.  The servers of this script listen on
+# KARI_FLEET_ADDR for them (UDP; the DNS stays on 127.0.0.1); DIR/url is the address of that service as this host reaches it, and DIR/admin.txt what its --create-admin printed.  What
+# only the host of the service can show is left out.  Then root answers for the command line there: DIR/cli has the address and the code of an enrollment, and the files that
+# somebody makes in DIR say what comes next (rotate, finish, end; webadmin/test/e2e/fleet.mjs).
 # KARI_FLEET_GUI=1 (run_webadmin_fleet_gui_test.sh) runs webadmin/test/e2e/gui_fleet.mjs in its place: the page of this mode in Firefox.
 # KEEP=1 keeps the work directory.
 # SKIP (exit 0, with the reason) without node 22.13, FreeBSD, root, or an OpenSSL with ML-KEM.  About 5 minutes: an enrollment waits 15 s for root, a reload 30 s for the loader.
@@ -27,6 +31,8 @@ if [ -n "${KARI_FLEET_GUI:-}" ]; then
     . "$DIR/lib_webadmin_gui.sh"
     gui_browser_check || { rm -rf "$T"; exit 0; }
 fi
+REMOTE=${KARI_FLEET_REMOTE:-}; ADDR=${KARI_FLEET_ADDR:-127.0.0.1}
+[ -z "$REMOTE" ] || { [ -s "$REMOTE/url" ] && [ -s "$REMOTE/admin.txt" ]; } || { echo "FAIL: $REMOTE needs the files url and admin.txt"; rm -rf "$T"; exit 1; }
 PIDS=""; WEB=""; FAILS=1
 cleanup() {
     trap '' INT TERM
@@ -54,7 +60,7 @@ server() {
     cat > "$W/s.conf" <<EOC
 options { pid-file "none"; user "nobody"; group "nobody"; port $P; listen-on { 127.0.0.1; }; listen-on-v6 { none; }; worker-threads 1; notify no; $(echo "$4" | sed "s|@W|$W|g")
   remote-control {
-    listen-on port $CP { 127.0.0.1; };
+    listen-on port $CP { $ADDR; };
     permissions-ceiling { $3 };
     user "$CU"; tx-user "$TU";
     state-dir "$W/state"; admin-socket "$W/run/adm.sock"; ctrl-path "$W/karidns-ctrl"; tx-path "$W/karidns-ctrl-tx";
@@ -65,7 +71,7 @@ $(echo "$5" | sed "s|@W|$W|g")
 EOC
     zone files.test 1 > "$W/files.zone"; zone other.test 5 > "$W/other.zone"; zone copied.test 7 > "$W/copied.zone"
     ctrl_start || { echo "FAIL: server $1 does not start"; tail -8 "$W/s.log"; exit 1; }
-    PIDS="$PIDS $PID"; echo "$PID" > "$W/pid"; echo "127.0.0.1:$CP" > "$W/addr"
+    PIDS="$PIDS $PID"; echo "$PID" > "$W/pid"; echo "$ADDR:$CP" > "$W/addr"
 }
 FILES='zone "files.test" { type master; file "@W/files.zone"; }; zone "other.test" { type master; file "@W/other.zone"; };'
 ALL="read; reload; reload-zone; reconfig; notify; retransfer; rollback;"
@@ -82,6 +88,13 @@ BP=$P
 # (one secondary has its zone from b, the other one is refused there)
 server a 3 "$ALL" "$DB" "$FILES zone \"copied.test\" { type secondary; masters { 127.0.0.1 port $BP; }; }; zone \"never.test\" { type secondary; masters { 127.0.0.1 port $BP; }; };"
 [ $HAVE_DB = 0 ] || kari_wait_log "$T/a/s.log" "\[DB\] initial load complete" 30 || { echo "FAIL: the database of server a"; exit 1; }
+
+if [ -n "$REMOTE" ]; then
+    cp "$REMOTE/admin.txt" "$T/admin.txt"
+    env FLEET_DIR="$T" FLEET_REMOTE="$REMOTE" FLEET_URL="$(cat "$REMOTE/url")" KARICTL="$KARICTL" HAVE_DB="$HAVE_DB" "$NODE" "$ROOT/webadmin/test/e2e/fleet.mjs" && FAILS=0
+    [ "$FAILS" -eq 0 ] && { echo "PASS: run_webadmin_fleet_test, with a service on another host"; exit 0; }
+    echo "FAIL: run_webadmin_fleet_test, with a service on another host"; exit 1
+fi
 
 # the service, as nobody, with a copy of the program that this user can read
 mkdir "$T/web"; chown nobody "$T/web"; cp "$CTRLBIN" "$T/karidns-ctrl"; chmod 755 "$T/karidns-ctrl"

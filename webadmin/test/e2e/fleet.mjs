@@ -3,7 +3,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { DIR, HAVE_DB, OPERATOR, PASSWORD, URL_, addressOf, check, karictl, pidOf, read, sleep, summary, terminal, until } from './fleetlib.mjs';
+import { DIR, HAVE_DB, OPERATOR, PASSWORD, REMOTE, URL_, addressOf, check, karictl, pidOf, read, sleep, summary, terminal, until } from './fleetlib.mjs';
 
 let cookie = '';
 let csrf = '';
@@ -41,15 +41,37 @@ const codes = (r) => Object.fromEntries((r.results ?? []).map((x) => [x.id, x.co
 const entry = (id, server, code) => ({ id, name: `Server ${id}`, endpoint: addressOf(server), code });
 const secrets = [];
 
+// the command line of the other host: this side is root at the server b; what is done there and in which order is told by the files that appear in REMOTE
+async function commandLine() {
+  console.log('== 4: the command line of the other host');
+  const step = (name) => until(() => fs.existsSync(path.join(REMOTE, name)), 1200, `the file ${name}`);
+  const peer = () => /^cli\n(?: .*\n)+/m.exec(karictl('b', 'remote', 'peers'))?.[0] ?? '';
+  const t = await terminal('b', 'read,reload,reload-zone', 'cli');
+  secrets.push(t.code);
+  fs.writeFileSync(path.join(REMOTE, 'cli'), `${addressOf('b')}\n${t.code}\n`, { flag: 'wx' });
+  await until(() => /Approve\? \[y\/N\]/.test(t.text()), 1200, 'the question to root');
+  console.log(t.text().split('\n').filter((l) => /from:|fingerprint:/.test(l)).join('\n'));
+  await t.answer('y');
+  await t.closed;
+  check(peer() !== '', 'enrolled', karictl('b', 'remote', 'peers'));
+  await step('rotate');
+  check(/new server key was made/.test(karictl('b', 'remote', 'rotate', '--server-key')), 'a new key of the server');
+  await step('finish');
+  check(/new server key +confirmed/.test(peer()), 'the other host has confirmed it', peer());
+  check(/deleted/.test(karictl('b', 'remote', 'rotate', '--server-key', '--finish')), 'the old one is gone');
+  await step('end');
+  console.log(karictl('b', 'remote', 'show').split('\n').filter((l) => /^(handshakes|received|drop-\S+ +[1-9]|tx-)/.test(l)).join('\n'));
+}
+
 try {
   console.log('== 1: enrollment');
   const own = (await api('/fleet/key', null, 'GET')).fingerprint;
   const groups = own.replace(/(.{4})(?!$)/g, '$1 ');
-  check(/^[0-9a-f]{32}$/.test(own) && fs.statSync(path.join(DIR, 'web/ctrl/client.key')).mode % 512 === 0o600, 'the key of this host is made, and its fingerprint shown');
+  check(/^[0-9a-f]{32}$/.test(own) && (REMOTE || fs.statSync(path.join(DIR, 'web/ctrl/client.key')).mode % 512 === 0o600), 'the key of this host is made, and its fingerprint shown');
   let t = await terminal('a');
   secrets.push(t.code);
   let seen = '';
-  const watch = setInterval(() => { seen += execFileSync('ps', ['axww', '-o', 'command'], { encoding: 'utf8' }); }, 200);
+  const watch = !REMOTE && setInterval(() => { seen += execFileSync('ps', ['axww', '-o', 'command'], { encoding: 'utf8' }); }, 200);
   const t0 = Date.now();
   let r = await api('/fleet/enroll', entry('a', 'a', t.code));
   clearInterval(watch);
@@ -57,7 +79,7 @@ try {
   await one.add(r.sealed);
   check(one.servers[0]?.approved === false && r.fingerprint === own && t.text().includes(`Key fingerprint: ${groups}`), 'the list has the server, and both sides show the same fingerprint', [one.servers, t.text()]);
   check(!karictl('a', 'remote', 'peers').includes('webadmin'), 'the server has no such peer before the answer');
-  check(seen.includes('karidns-ctrl enroll') && !seen.replaceAll(' ', '').includes(t.code.replaceAll(' ', '')), 'the arguments of the program are seen, the code is not among them');
+  if (!REMOTE) check(seen.includes('karidns-ctrl enroll') && !seen.replaceAll(' ', '').includes(t.code.replaceAll(' ', '')), 'the arguments of the program are seen, the code is not among them');
   r = await one.state();
   check(of(r, 'a').code === 'no-answer', 'and does not answer this host', r.servers);
   await t.answer('y');
@@ -200,31 +222,35 @@ try {
 
   // a host that lost its key, and a peer that is revoked
   const ctrl = path.join(DIR, 'web', 'ctrl');
-  fs.renameSync(ctrl, `${ctrl}.kept`);
-  r = await one.state();
-  check(r.servers.every((s) => s.code === 'other-key'), 'another key than the one the servers know', r.servers);
-  fs.rmSync(ctrl, { recursive: true });
-  fs.renameSync(`${ctrl}.kept`, ctrl);
+  if (!REMOTE) {
+    fs.renameSync(ctrl, `${ctrl}.kept`);
+    r = await one.state();
+    check(r.servers.every((s) => s.code === 'other-key'), 'another key than the one the servers know', r.servers);
+    fs.rmSync(ctrl, { recursive: true });
+    fs.renameSync(`${ctrl}.kept`, ctrl);
+  }
   karictl('b', 'remote', 'revoke', 'webadmin');
   r = await one.exec(['a', 'b'], 'reload');
   check(codes(r).a === 'ok' && codes(r).b === 'no-answer', 'a peer that is revoked gets no answer; the other server is not touched by that', r);
 
-  // a new key for this host (docs/karidns-webadmin.md, "Keys that change"): the directory is moved away, and the server enrolled again
-  fs.renameSync(ctrl, path.join(DIR, 'ctrl.old'));
-  t = await terminal('b', 'read');
-  secrets.push(t.code);
-  r = await api('/fleet/enroll', { ...entry('b', 'b', t.code), name: 'Again' });
-  await one.add(r.sealed);
-  check(one.servers.length === 2 && one.servers[1].id === 'b' && one.servers[1].name === 'Again', 'a new key of this host: the server is enrolled again, in the place of the old entry', [r, one.servers]);
-  await t.answer('y');
-  await t.closed;
-  r = await one.ready('b');
-  check(of(r, 'b').ok && of(r, 'a').code === 'other-key', '... and answers; the one that was not enrolled again says so', r.servers);
+  if (!REMOTE) {
+    // a new key for this host (docs/karidns-webadmin.md, "Keys that change"): the directory is moved away, and the server enrolled again
+    fs.renameSync(ctrl, path.join(DIR, 'ctrl.old'));
+    t = await terminal('b', 'read');
+    secrets.push(t.code);
+    r = await api('/fleet/enroll', { ...entry('b', 'b', t.code), name: 'Again' });
+    await one.add(r.sealed);
+    check(one.servers.length === 2 && one.servers[1].id === 'b' && one.servers[1].name === 'Again', 'a new key of this host: the server is enrolled again, in the place of the old entry', [r, one.servers]);
+    await t.answer('y');
+    await t.closed;
+    r = await one.ready('b');
+    check(of(r, 'b').ok && of(r, 'a').code === 'other-key', '... and answers; the one that was not enrolled again says so', r.servers);
+  } else await commandLine();
 } catch (e) {
   check(false, 'the test ends early', e.stack);
 }
-const logs = [read('web.log'), read('a', 's.log'), read('b', 's.log')].join('\n').replaceAll(' ', '');
+const logs = [REMOTE ? '' : read('web.log'), read('a', 's.log'), read('b', 's.log')].join('\n').replaceAll(' ', '');
 check(secrets.length > 3 && secrets.every((c) => !logs.includes(c.replaceAll(' ', ''))), 'no code is in a log');
-const files = fs.readdirSync(path.join(DIR, 'web'), { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).map((e) => path.join(e.parentPath, e.name));
-check(files.every((f) => /\/(pid|seal\.key|client\.key|seq\/[0-9a-f]{32})$/.test(f)), 'this host keeps its two keys and the times of its connections, and nothing else', files);
+const files = REMOTE ? [] : fs.readdirSync(path.join(DIR, 'web'), { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).map((e) => path.join(e.parentPath, e.name));
+if (!REMOTE) check(files.every((f) => /\/(pid|seal\.key|client\.key|seq\/[0-9a-f]{32})$/.test(f)), 'this host keeps its two keys and the times of its connections, and nothing else', files);
 process.exitCode = summary();
