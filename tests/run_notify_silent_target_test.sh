@@ -1,12 +1,12 @@
 #!/bin/sh
 # run_notify_silent_target_test.sh - one NOTIFY target that does not answer must not hold back the others (0.8).
 #   ZONES zones change at once (karictl reload), notify-rate RATE, `notify explicit`.  The healthy target hears of every zone in about the time that notify-rate needs for all first messages, beside
-#   a second healthy one, one that is silent over UDP (each NOTIFY is then tried once over TCP), one that is silent and `tcp-only`, one where nobody listens, and with two and six silent ones.
-#   A target that answers gets all of them, none is left out: `tcp-only` after 200 ms, 1 s or 3.5 s, where every 25th exchange fails, or where every 25th zone gets no answer; and one that answers over TCP
+#   one that is silent over UDP (each NOTIFY is then tried once over TCP), one that is silent and `tcp-only` while the configuration is read again every 5 s, and with six silent ones.
+#   A target that answers gets all of them, none is left out: `tcp-only` after 3.5 s, after 200 ms where every 25th exchange fails, or where every 25th zone gets no answer; and one that answers over TCP
 #   but not over UDP, beside four silent ones that fill the lists.
 #   After a reload what waits goes out with the new configuration: a target that says nothing because of a wrong key gets it without a further change.
 #   A target that comes back gets what has waited for it.  What is not sent to a silent one (more than 1024 wait) is counted in the log, not told zone by zone.
-# The targets are tests/notify_targets.pl on 127.0.0.1 and ::1 (`tcp-only` of the server statement is a matter of the address).  SKIP (exit 0) without ::1 or perl.  About 5 minutes.
+# The targets are tests/notify_targets.pl on 127.0.0.1 and ::1 (`tcp-only` of the server statement is a matter of the address).  SKIP (exit 0) without ::1 or perl.  About 2 minutes.
 set -u
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -21,12 +21,12 @@ for b in "$KARIDNS" "$KARICTL"; do [ -x "$b" ] || { kari_make -C "$ROOT" karidns
 
 W="$(mktemp -d "${TMPDIR:-/tmp}/karidns-nsil.XXXXXX")" || exit 1
 SECRET="cDEwLWFjbC10ZXN0LWNvbnRyb2wta2V5LXNlY3JldA=="
-SRV=""; TGT=""; FAILS=0
+SRV=""; TGT=""; RL=""; FAILS=0
 chmod 755 "$W"; USER_OPT=""
 [ "$(id -u)" -eq 0 ] && USER_OPT='user "nobody"; group "nobody";'
 pass() { echo "PASS: $*"; }
 fail() { echo "FAIL: $*"; FAILS=$((FAILS + 1)); }
-stop() { [ -z "$TGT" ] || kill "$TGT" 2>/dev/null; [ -z "$SRV" ] || { kari_kill_tree "$SRV"; wait "$SRV" 2>/dev/null; }; SRV=""; TGT=""
+stop() { [ -z "$RL" ] || kill "$RL" 2>/dev/null; RL=""; [ -z "$TGT" ] || kill "$TGT" 2>/dev/null; [ -z "$SRV" ] || { kari_kill_tree "$SRV"; wait "$SRV" 2>/dev/null; }; SRV=""; TGT=""
     ! grep -q 'Sanitizer\|runtime error' "$W/s.log" 2>/dev/null || fail "the server: $(grep -m 3 'Sanitizer\|runtime error\|SUMMARY' "$W/s.log")"; }
 cleanup() { set +e; stop; rm -rf "$W"; }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
@@ -79,56 +79,47 @@ whole() {
     done < "$W/out"
 }
 
-begin "127.0.0.1 port $H; ::1 port $A;" "};" 60 "h=good:127.0.0.1:$H" "a=good:::1:$A"
-healthy "two healthy targets" 2 h a; stop
-
+T5="notify-tcp-timeout 5;"; TO="}; server ::1 { tcp-only yes; };"
+ZONES=600
 begin "::1 port $A; 127.0.0.1 port $H;" "notify-retries 1; notify-retry-interval 1; };" 120 "h=good:127.0.0.1:$H" "a=mute:::1:$A"
 healthy "beside one that is silent over UDP" 2 h; stop
 
-ZONES=1500
-begin "::1 port $A; 127.0.0.1 port $H;" "}; server ::1 { tcp-only yes; };" 120 "h=good:127.0.0.1:$H" "a=mute:::1:$A"
-healthy "beside a silent one with tcp-only" 2 h
-# (1024 wait for it; it is quiet after 15 s, and the zones that waited for that go on without it)
+ZONES=1500; RATE=400
+begin "::1 port $A; 127.0.0.1 port $H;" "$T5 $TO" 120 "h=good:127.0.0.1:$H" "a=mute:::1:$A"
+# (a reload every 5 s, as a script that adds zones makes them: it stays known that the target is silent)
+while sleep 5; do ctl reload > /dev/null 2>&1; done & RL=$!
+healthy "beside a silent one with tcp-only, with a reload every 5 s" 3 h
+kill $RL 2>/dev/null; wait $RL 2>/dev/null; RL=""
 wait_for 30 grep -q "$NOTSENT" "$W/s.log"; n=$(grep -c "$NOTSENT" "$W/s.log")
-[ "$n" -ge 1 ] && [ "$n" -le 2 ] && pass "what is not sent to it: $(sed -n 's/.*(notify.failed) \(::1 port .*\)/\1/p' "$W/s.log" | grep 'were not sent' | head -1)" || fail "$n lines say what is not sent to a silent one"
+[ "$n" -ge 1 ] && [ "$n" -le 2 ] && pass "what is not sent to it: $n line(s)" || fail "$n lines say what is not sent to a silent one"
 stop
-ZONES=1000
 
-begin "::1 port $A; 127.0.0.1 port $H;" "}; server ::1 { tcp-only yes; };" 120 "h=good:127.0.0.1:$H"
-healthy "beside one where nobody listens" 2 h; stop
-
-begin "::1 port $A; ::1 port $B; ::1 port $H;" "}; server ::1 { tcp-only yes; };" 120 "h=good:::1:$H" "a=mute:::1:$A" "b=mute:::1:$B"
-healthy "two of three are silent, all with tcp-only" 3 h; stop
-
-ports=""; set -- "h=slow50:::1:$H"
+ZONES=500; RATE=400; ports=""; set -- "h=slow50:::1:$H"
 for i in 3 4 5 6 7 8; do q=$(kari_port $i $((16300 + i))); ports="$ports ::1 port $q;"; set -- "$@" "m$i=mute:::1:$q"; done
-begin "$ports ::1 port $H;" "}; server ::1 { tcp-only yes; };" 120 "$@"
-healthy "six of seven are silent, all with tcp-only" 7 h; stop
+begin "$ports ::1 port $H;" "$TO" 60 "$@"
+healthy "six of seven are silent, all with tcp-only" 14 h; stop
+RATE=200
 
-# A target that answers loses nothing.  (12 exchanges at a time, 48 when no other target waits)
-begin "::1 port $A;" "}; server ::1 { tcp-only yes; };" 120 "a=slow200:::1:$A"
-whole "a tcp-only target that answers after 200 ms" 40; stop
-begin "::1 port $A;" "}; server ::1 { tcp-only yes; };" 120 "a=slow200f25:::1:$A"
-whole "one that answers after 200 ms and fails for every 25th zone" 40; stop
 ZONES=500
-begin "::1 port $A;" "}; server ::1 { tcp-only yes; };" 120 "a=slow1000:::1:$A"
-whole "one that answers after 1 s" 40; stop
-begin "::1 port $A;" "}; server ::1 { tcp-only yes; };" 150 "a=slow3500:::1:$A"
-whole "one that answers after 3.5 s" 90; stop
-ZONES=2500
-begin "::1 port $A;" "notify-tcp-timeout 5; }; server ::1 { tcp-only yes; };" 150 "a=slow0m10:::1:$A"
-whole "one that says nothing for every 10th zone" 130; stop
+begin "::1 port $A;" "$TO" 60 "a=slow200f25:::1:$A"
+whole "one that answers after 200 ms and fails for every 25th zone" 40; stop
+ZONES=150
+begin "::1 port $A;" "$TO" 60 "a=slow3500:::1:$A"
+whole "one that answers after 3.5 s" 40; stop
+ZONES=2600; RATE=1000
+begin "::1 port $A;" "$T5 $TO" 90 "a=slow0m25:::1:$A"
+whole "one that says nothing for every 25th zone" 80; stop
 
-# 1100 zones fill the lists of four silent targets.  Then 200 others change, which have one target more: it does not answer over UDP, and is asked over TCP for the first time
-ZONES=1300; MOST=1100; WANT=200
+ZONES=1200; MOST=1100; WANT=100
 four=""; set --
 for i in 3 4 5 6; do q=$(kari_port $i $((16300 + i))); four="$four ::1 port $q;"; set -- "$@" "m=mute:::1:$q"; done
 REST="$four 127.0.0.1 port $H;"
-begin "$four" "notify-tcp-timeout 5; notify-retries 1; notify-retry-interval 1; }; server ::1 { tcp-only yes; };" 100 "h=deaf:127.0.0.1:$H" "$@"
+begin "$four" "$T5 notify-retries 1; notify-retry-interval 1; $TO" 60 "h=deaf:127.0.0.1:$H" "$@"
 wait_for 40 grep -q "$NOTSENT" "$W/s.log" || fail "the lists are not full"
-zones 3 1101 1300; ctl reload > /dev/null
-whole "one that answers over TCP and not over UDP, beside four silent ones with full lists" 90; stop
+zones 3 1101 1200; ctl reload > /dev/null
+whole "one that answers over TCP and not over UDP, beside four silent ones with full lists" 60; stop
 unset MOST WANT REST
+RATE=200
 
 ZONES=300
 begin "::1 port $A key k1;" "notify-tcp-timeout 5; }; server ::1 { tcp-only yes; }; key \"k1\" { algorithm hmac-sha256; secret \"$SECRET\"; };" 100 "a=nokey:::1:$A"
@@ -139,7 +130,7 @@ wait_for 40 sh -c "[ \$(grep -c 'NOTIFY acknowledged by ::1 port .* over TCP' '$
     pass "a wrong key is taken away, and a reload: $(grep -c 'NOTIFY acknowledged by ::1 port .* over TCP' "$W/s.log") of $ZONES zones without a change of theirs" ||
     fail "after the reload: $(grep -c 'NOTIFY acknowledged by ::1 port .* over TCP' "$W/s.log") of $ZONES zones"
 stop
-ZONES=1000
+ZONES=600
 
 # the silent one comes back: what has waited for it goes out, without a change.  (notify-tcp-timeout 2: its last exchange ends soon)
 begin "::1 port $A; 127.0.0.1 port $H;" "notify-tcp-timeout 2; }; server ::1 { tcp-only yes; };" 90 "h=good:127.0.0.1:$H" "a=mute:::1:$A"

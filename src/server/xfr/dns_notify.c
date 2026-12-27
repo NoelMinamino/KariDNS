@@ -514,7 +514,7 @@ static bool tcp_late(const tcp_target_t *t) { return t->fails >= NOTIFY_TCP_ASKS
 static bool tcp_quiet(const tcp_target_t *t) {
   return t->asked >= NOTIFY_TCP_ASKS && (t->lost >= NOTIFY_TCP_ASKS || tcp_now() - t->question_ms >= (t->timeout_ms > NOTIFY_TCP_QUIET_MS ? t->timeout_ms : NOTIFY_TCP_QUIET_MS));
 }
-/* It has answered, or there is another reason to ask it anew */
+/* It has answered */
 static void tcp_judge_anew(tcp_target_t *t) {
   t->fails = t->asked = t->lost = 0;
   if (++t->question == 0) t->question = 1;
@@ -775,7 +775,8 @@ static void notify_tcp_due(time_t now) {
 }
 
 /* After a reload: key, source and the targets themselves can be others.  Each NOTIFY that waits is made again for its target from the new configuration (again() looks for the zone and sends its NOTIFYs; g_again keeps them to
- * this target), in its order; one whose zone or target is gone falls away.  again() says false when the zone cannot be looked at now: it stays as it was.  Every target is asked anew */
+ * this target), in its order; one whose zone or target is gone falls away.  again() says false when the zone cannot be looked at now: it stays as it was.  A target that is quiet stays so until it answers (it has one
+ * exchange at a time, which shows whether the new configuration is right): else each reload would make the others wait for it once more */
 static const struct tcp_again_s { const struct sockaddr_storage *dest; int tries; } *g_again;
 static bool g_again_unknown;        /* the address of a name server is not known now: it can be this target */
 void notify_tcp_reload(bool (*again)(const char *view, const char *zone)) {
@@ -785,7 +786,6 @@ void notify_tcp_reload(bool (*again)(const char *view, const char *zone)) {
     t->waiting = 0;
     t->first = NULL;
     t->last = &t->first;
-    tcp_judge_anew(t);
     while (list) {
       tcp_wait_t *const w = list;
       list = w->next;

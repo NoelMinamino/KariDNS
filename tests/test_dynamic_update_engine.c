@@ -2947,6 +2947,7 @@ static bool nt_again(const char *view, const char *zone) {
     if (n != 13) nt_notify_zones(g_again_z, "192.0.2.54", n, 1);      /* (13: no such zone any more) */
     return true;
 }
+static bool nt_again_later(const char *view, const char *zone) { (void)view; (void)zone; return false; }
 static void test_notify_tcp_share(void) {
     printf("[TEST] NOTIFY over TCP: the list of each target...\n");
     static const char *const A = "192.0.2.50", *const B = "192.0.2.51", *const C = "192.0.2.52", *const D = "192.0.2.53";
@@ -3083,6 +3084,9 @@ static void test_notify_tcp_share(void) {
     const int seen = atomic_load(&g_peer_n);
     notify_retransmit_due(time(NULL));
     assert(notify_tcp_in_flight() == 1 && g_log_not_sent == 1);
+    notify_tcp_reload(nt_again_later);                     /* a reload does not make it one that nobody knows: the others would wait for it again */
+    notify_retransmit_due(time(NULL));
+    assert(notify_tcp_in_flight() == 1 && notify_room(time(NULL)));
     g_notify_test_ahead_ms += 10 * 60 * 1000 + 1000;
     assert(peer_wait(seen) >= 0);
     atomic_store(&g_broker_on, 0);
