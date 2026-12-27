@@ -345,6 +345,17 @@ static void test_notify_tls(void) {
     }
     n = nl_answer_all(zones, 64);
     assert(n == 10);
+    /* one that comes back to an empty list, and another behind it */
+    nt_notify_zones(z, W, 30, 1);
+    assert((i = nl_dial(3000)) >= 0);
+    nl_end(i, TLS_E_SETTINGS);
+    assert(nt_flight(0));
+    notify_retransmit_due(time(NULL));
+    nt_notify_zones(z, W, 31, 1);
+    g_notify_test_ahead_ms += 1100;
+    notify_retransmit_due(time(NULL));
+    n = nl_answer_all(zones, 64);
+    assert(n == 2 && zones[0] + zones[1] == 61);
 
     /* karidns-tls is away: after a minute the target counts as quiet, and it is asked again as soon as there is one */
     nl_down();
