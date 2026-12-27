@@ -571,6 +571,8 @@ src/ctrld/ctrl_obj.c
 src/ctrld/ctrl_obj.h
 tests/test_ctrl_sub.c
 tests/ctrl_sub_world.h
+tests/ctrl_up_clock.c
+tests/ctrl_repl_clock.c
 tests/ctrl_sub_server.c
 tests/test_ctrl_feed.c
 tests/test_ctrl_kcw.c

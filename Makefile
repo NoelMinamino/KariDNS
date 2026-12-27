@@ -1248,8 +1248,8 @@ test_ctrl_repl: $(TEST_CTRL_REPL_SRCS) src/ctrld/ctrl_repl.c src/ctrld/ctrl_repl
 ctrl_repl_test: test_ctrl_repl
 	./test_ctrl_repl
 
-# the zones that this server takes from the feeds of others: the test includes ctrl_sub.c, and tests/ctrl_up_clock.c ctrl_up.c
-TEST_CTRL_SUB_SRCS = tests/test_ctrl_sub.c tests/ctrl_up_clock.c src/ctrld/ctrl_obj.c src/ctrld/ctrl_client.c src/ctrld/ctrl_json.c src/lib/dns_json.c src/ctrld/ctrl_state.c src/ctrld/ctrl_repl.c src/ctrld/ctrl_feed.c src/lib/dns_krm.c src/ctl/ctl_kcr.c src/ctl/ctl_kca.c src/ctl/ctl_txrec.c src/ctrld/ctrl_bulk_reg.c $(CTL_NOKEYS_SRCS)
+# the zones that this server takes from the feeds of others: the test includes ctrl_sub.c, and tests/ctrl_up_clock.c ctrl_up.c, tests/ctrl_repl_clock.c ctrl_repl.c: they have the clock of the test
+TEST_CTRL_SUB_SRCS = tests/test_ctrl_sub.c tests/ctrl_up_clock.c tests/ctrl_repl_clock.c src/ctrld/ctrl_obj.c src/ctrld/ctrl_client.c src/ctrld/ctrl_json.c src/lib/dns_json.c src/ctrld/ctrl_state.c src/ctrld/ctrl_feed.c src/lib/dns_krm.c src/ctl/ctl_kcr.c src/ctl/ctl_kca.c src/ctl/ctl_txrec.c src/ctrld/ctrl_bulk_reg.c $(CTL_NOKEYS_SRCS)
 test_ctrl_sub: $(TEST_CTRL_SUB_SRCS) src/ctrld/ctrl_sub.c src/ctrld/ctrl_sub.h src/ctrld/ctrl_up.c src/ctrld/ctrl_up.h src/ctrld/ctrl_obj.h tests/ctrl_sub_world.h tests/ctl_test.h tests/ctl_fake_pq.h
 	$(CC_DEPS) $(CFLAGS) -I. $(TEST_CTRL_SUB_SRCS) -o test_ctrl_sub $(LDFLAGS) -lcrypto -lz
 

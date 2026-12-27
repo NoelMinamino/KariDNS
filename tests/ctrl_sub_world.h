@@ -36,7 +36,7 @@ static ctl_crypto_t *C;
 static ctl_now_t g_now;
 static char g_top[] = "/tmp/ctrl_sub.XXXXXX";
 
-ctl_now_t w_now(void);                           /* cl_now() of src/ctrld/ctrl_up.c (tests/ctrl_up_clock.c) */
+ctl_now_t w_now(void);                           /* the clock of ctrl_up.c and ctrl_repl.c (tests/ctrl_up_clock.c, ctrl_repl_clock.c) */
 ctl_now_t w_now(void) { return g_now; }
 
 /* === zones ============================================================================================================================================ */
