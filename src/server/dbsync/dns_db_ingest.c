@@ -265,7 +265,8 @@ typedef struct {
   size_t nprof, cprof, prof_bytes;
   /* batch */
   bool in_batch;
-  bool b_one_view, b_lost;     /* 0.8 B3: it looks at one view only; a zone of it could not be noted */
+  bool b_one_view;             /* 0.8 B3: it looks at one view only */
+  unsigned b_losses;           /* g_list.losses when it began */
   uint64_t b_gen;              /* the CONFIG it was made with (0: not said) */
   /* review db_ingest [1]: CONFIG renumbers the views, and the loader adopts a CONFIG only between two batches, so a batch
    * that started before it had read the newest one carries the numbers of an older one.  BATCH_BEGIN says which (tag 5);
@@ -893,7 +894,8 @@ static struct {
   uint32_t n;
   uint64_t batches;                                        /* that have ended */
   bool open;                                               /* one is under way */
-  bool lost;                                               /* a zone that could not be read could not be noted either (no memory) */
+  bool lost;                                               /* a zone that was refused, or could not be read, could not be noted either (no memory) ... */
+  unsigned losses;                                         /* ... so many times */
 } g_list = { .mu = PTHREAD_MUTEX_INITIALIZER };
 
 static list_view_t *list_find_locked(const char *view) {
@@ -918,14 +920,19 @@ static void list_source(const char *view, uint64_t gen) {
   }
   pthread_mutex_unlock(&g_list.mu);
 }
-static void list_batch_begin(void) {
+static void list_batch_begin(ing_t *g) {
   pthread_mutex_lock(&g_list.mu);
   g_list.open = true;
+  g->b_losses = g_list.losses;
   pthread_mutex_unlock(&g_list.mu);
 }
-static void list_lost(void) {
+/* dbreg_reject_ex() for every zone of a batch that does not come in: when the registry does not know the zone afterwards, the list lacks it until a later batch has looked at all zones again.  (A
+ * name whose text is longer than the registry takes was never in the list) */
+static void reject_note(const char *view, const char *zone, int64_t source_id, const char *reason, bool mark_record) {
+  if (dbreg_reject_ex(view, zone, source_id, reason, mark_record) || strlen(zone) > 255) return;
   pthread_mutex_lock(&g_list.mu);
   g_list.lost = true;
+  g_list.losses++;
   pthread_mutex_unlock(&g_list.mu);
 }
 /* whole: it looked at every zone of the views of its table; bad: those that it could not read */
@@ -937,7 +944,7 @@ static void list_batch_end(ing_t *g) {
     list_view_t *const v = g->b_names[i][0] && !view_was_bad(&g->bc_end, i) ? list_find_locked(g->b_names[i]) : NULL;
     if (v && gen >= v->since) v->whole = true;
   }
-  if (whole && !(g->bc_end.flags & KDB_BEF_VIEW_ERR) && !g->b_lost) g_list.lost = false;
+  if (whole && !(g->bc_end.flags & KDB_BEF_VIEW_ERR) && g->b_losses == g_list.losses) g_list.lost = false;
   g_list.open = false;
   g_list.batches++;
   pthread_mutex_unlock(&g_list.mu);
@@ -1643,7 +1650,7 @@ again:
 rejected:
   if (prim) xfr_entry_release(prim);
   if (j->oom) j->sec_again = want != NULL;
-  (void)dbreg_reject_ex(j->view_name, j->zone, j->source_id, j->reason, !j->oom);      /* (out of memory is no verdict: not marked) */
+  reject_note(j->view_name, j->zone, j->source_id, j->reason, !j->oom);      /* (out of memory is no verdict: not marked) */
 }
 
 /* (the entry the zone has is held: the reconcile thread may delete the zone meanwhile, and its settings are changed here) */
@@ -1664,7 +1671,7 @@ static void job_execute_primary(ing_job_t *j, zone_db_entry_t **held);
 static void job_execute(ing_job_t *j) {
   if (j->skip) {                                         /* status and reason were set at ZONE_BEGIN */
     /* (a zone nobody asked for, or a fetch that was refused, is not a rejection of the zone: its last good version, if any, keeps serving) */
-    if (j->view_name[0] && !j->unsolicited && !j->no_verdict && !j->fetch_id) (void)dbreg_reject_ex(j->view_name, j->zone, j->source_id, j->reason, !j->oom);
+    if (j->view_name[0] && !j->unsolicited && !j->no_verdict && !j->fetch_id) reject_note(j->view_name, j->zone, j->source_id, j->reason, !j->oom);
     return;
   }
   if (j->summary) {                                      /* D1a: serial and SOA timers for the directory; nothing to install */
@@ -1702,7 +1709,7 @@ static void job_execute(ing_job_t *j) {
       /* 0.7 store S2: a summary that comes after the first batch means the loader found the zone changed (a change log entry, a reload): what the store holds of it is not trusted any more */
     } else {
       job_oom(j, "out of memory registering the zone");
-      (void)dbreg_reject_ex(j->view_name, j->zone, j->source_id, j->reason, false);      /* (no verdict: not marked) */
+      reject_note(j->view_name, j->zone, j->source_id, j->reason, false);      /* (no verdict: not marked) */
     }
     return;
   }
@@ -1948,7 +1955,7 @@ rejected:
     /* A fetched body that was refused marks the store's record (STORE_F_REJECTED_NEW: this version is not asked for again) only when the record still has the stamp the body was asked for: the database may have
      * changed the zone since, and then the newer version is not the one that was refused.  The check and the mark are one step with the writers of the stamp, as at a commit. */
     const int gd = db_store_commit_begin(j->view_name, j->zone, job_stamp(j));
-    (void)dbreg_reject_ex(j->view_name, j->zone, j->source_id, j->reason, gd == DBC_OK && !j->oom);      /* (out of memory is no verdict: not marked, asked for again) */
+    reject_note(j->view_name, j->zone, j->source_id, j->reason, gd == DBC_OK && !j->oom);      /* (out of memory is no verdict: not marked, asked for again) */
     db_store_commit_end();
   }
   job_drop_image(j);
@@ -3158,10 +3165,9 @@ static void loader_config_taken(ing_t *g, uint64_t gen) {
 static void on_batch_begin(ing_t *g, const kdb_msg_t *m) {
   drain_all(g);
   g->in_batch = true;
-  list_batch_begin();
+  list_batch_begin(g);
   g->b_one_view = m->u.batch_begin.one_view;
   g->b_gen = m->u.batch_begin.cfg_generation;
-  g->b_lost = false;
   g->batch_id = m->u.batch_begin.batch_id;
   batch_table_begin(g, m->u.batch_begin.cfg_generation);
   loader_config_taken(g, m->u.batch_begin.cfg_generation);
@@ -3434,10 +3440,7 @@ static void on_zone_failed(ing_t *g, const kdb_msg_t *m) {
   if (vname[0]) {
     /* a zone of the same name in flight must be finished first (it would race on the record) */
     drain_name(g, vname, zf->name);
-    if (!dbreg_reject_ex(vname, zf->name, zf->source_id, reason, !zf->not_read || !dbdir())) {      /* (the database could not be read: no verdict, the record of the store is not marked) */
-      g->b_lost = true;
-      list_lost();
-    }
+    reject_note(vname, zf->name, zf->source_id, reason, !zf->not_read || !dbdir());      /* (the database could not be read: no verdict, the record of the store is not marked) */
   }
   if (g->cur_req >= 0 && vname[0] && strcasecmp(g->reqs[g->cur_req].view_name, vname) == 0 && domain_names_match_ci(g->reqs[g->cur_req].zone, zf->name)) {
     g->req_outcome = ROUT_FAILED;

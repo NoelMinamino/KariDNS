@@ -3753,7 +3753,13 @@ static dbreg_zone_t *dbreg_find(const dbreg_view_t *rv, const char *name, uint32
 /* The generations of the registry that a walk (dbreg_walk()) looks at: a zone left a chain / the tables were rehashed since the cursor was set. */
 static _Atomic uint64_t g_walk_unlink_gen, g_walk_grow_gen;
 
+#ifdef KARIDNS_UNIT_TEST
+_Atomic int dbreg_test_add_nomem;
+#endif
 static dbreg_zone_t *dbreg_add(dbreg_view_t *rv, const char *name, uint32_t h) {
+#ifdef KARIDNS_UNIT_TEST
+    if (atomic_load(&dbreg_test_add_nomem) > 0 && atomic_fetch_sub(&dbreg_test_add_nomem, 1) > 0) return NULL;
+#endif
     if (rv->count >= rv->nb) {
         size_t nnb = rv->nb ? rv->nb * 2 : 64;
         dbreg_zone_t **nt = calloc(nnb, sizeof(*nt));

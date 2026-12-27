@@ -578,10 +578,10 @@ static void batch(int fd, kdb_enc_t *e, uint64_t id, int kind, int one_view) {  
     kdb_enc_end(e);
     ch_send(fd, e);
 }
-static void batch_over(int fd, kdb_enc_t *e, ch_t *mc, uint64_t id) {
+static void batch_over(int fd, kdb_enc_t *e, ch_t *mc, uint64_t id, uint32_t zones, uint32_t failed) {
     kdb_msg_t m;
     kdb_enc_begin(e, KDB_T_BATCH_END);
-    kdb_enc_u64(e, 1, id); kdb_enc_u32(e, 2, 0); kdb_enc_u32(e, 3, 0); kdb_enc_u32(e, 4, 0);
+    kdb_enc_u64(e, 1, id); kdb_enc_u32(e, 2, zones); kdb_enc_u32(e, 3, failed); kdb_enc_u32(e, 4, 0);
     kdb_enc_end(e);
     ch_send(fd, e);
     while (ch_next(mc, &m, 5000) && m.type != KDB_T_BATCH_RESULT) {}
@@ -816,10 +816,10 @@ static void test_views_change(int ctrl, kdb_enc_t *e) {
     CHECK(id2 > id1);
     CHECK(list_says("int", NOT_ALL) && list_says("ext", NULL));                  /* (what is there is what the first database had) */
     batch(a[0], e, 7, KDB_BATCH_DIFF, 1);                                        /* a batch that looks at one view says nothing of the others, and does not say which one it was */
-    batch_over(a[0], e, &mc, 7);
+    batch_over(a[0], e, &mc, 7, 0, 0);
     CHECK(list_says("int", NOT_ALL));
     batch(a[0], e, 8, KDB_BATCH_DIFF, 0);
-    batch_over(a[0], e, &mc, 8);
+    batch_over(a[0], e, &mc, 8, 0, 0);
     CHECK(list_says("int", NULL));
     send_zone(f[0], e, 2, "vz.test.", 141, id1, 71);
     send_zone(f[0], e, 2, "vz.test.", 142, id2, 71);
@@ -1119,9 +1119,33 @@ int main(void) {
         const uint64_t was = list_token();
         batch(a[0], &e, 91, KDB_BATCH_DIFF, 0);
         CHECK(list_comes_to("default", READING));
-        batch_over(a[0], &e, &mainc, 91);
+        batch_over(a[0], &e, &mainc, 91, 0, 0);
         CHECK(list_says("default", NULL) && list_token() > was);
         feed_zones(f[0], &fetchc, &e);
+        /* a zone that is refused and cannot be noted either: the list lacks it until all zones have been looked at again, without such a thing.  One that the loader cannot read, and one with a bad image */
+        for (int k = 0; k < 2; k++) {
+            batch(a[0], &e, 92, KDB_BATCH_DIFF, 0);
+            atomic_store(&dbreg_test_add_nomem, 1);
+            if (k == 0) {
+                kdb_enc_begin(&e, KDB_T_ZONE_FAILED);
+                kdb_enc_u16(&e, 1, 0); kdb_enc_name(&e, 2, "noroom.test."); kdb_enc_i64(&e, 3, 951); kdb_enc_str(&e, 4, "no SOA");
+                kdb_enc_end(&e);
+                ch_send(a[0], &e);
+            } else {
+                zone_image_t *const img = zi_zone("noroom.test.", 9, NULL, NULL, 0);
+                zi_zone_msgs(&e, 0, "noroom.test.", 950, 10, img, 0, NULL, NULL, 0, 9);      /* (another serial) */
+                ch_send(a[0], &e);
+                zone_image_free(img);
+            }
+            batch_over(a[0], &e, &mainc, 92, k, !k);
+            CHECK(atomic_load(&dbreg_test_add_nomem) == 0 && list_says("default", "a zone of the database could not be noted (no memory)"));
+            batch(a[0], &e, 93, KDB_BATCH_ZONE, 0);
+            batch_over(a[0], &e, &mainc, 93, 0, 0);
+            CHECK(!list_says("default", NULL));
+            batch(a[0], &e, 94, KDB_BATCH_DIFF, 0);
+            batch_over(a[0], &e, &mainc, 94, 0, 0);
+            CHECK(list_says("default", NULL));
+        }
     }
 
     /* -- a full rebuild of the zone directory (a zone { } block is added to the configuration) keeps a zone that is out of memory in the index: it
