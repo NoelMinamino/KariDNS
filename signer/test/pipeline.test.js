@@ -8,6 +8,7 @@ import path from 'node:path';
 import { parseConfig } from '../lib/config.js';
 import { tools } from '../lib/argv.js';
 import { OwnWrites } from '../lib/scheduler.js';
+import { Served } from '../lib/served.js';
 import { signZone, prepareInput, signingMode, signingKeys, signingPlan, requestedKeys, generateKeys, insertKeysWithRetry, storedKeyIds, PipelineError, KEY_RETRY_DELAYS, defaultSleep, keyIdsOf, describeKeys, NAME_MAX } from '../lib/pipeline.js';
 
 const FX = JSON.parse(fs.readFileSync(new URL('./fixtures/keys.json', import.meta.url), 'utf8'));
@@ -93,6 +94,11 @@ function setup(conf = SQLITE_CONF, over = {}) {
       return { xid: 'X1', seq_first: null, seq_last: null, ids: keys.map((_, i) => 40 + i) };
     },
     async storedKeysNote() { return state.note ?? null; },
+    async zoneGeneration() { if (state.generationFails) throw new Error('database is locked'); return state.generation ?? 57; },
+    async recordSigned(id, serial, generation) {
+      if (state.recordFails) throw new Error('database is locked');
+      state.recorded = [id, serial, generation, calls.map((c) => c.name).at(-1)];
+    },
   };
   const run = async (file, argv, opts) => {
     let name = Object.entries(t).find(([, v]) => v === file)?.[0];
@@ -142,7 +148,7 @@ function setup(conf = SQLITE_CONF, over = {}) {
       case 'karicheck':
         return code ? res(code, 'zone.dnssec.thing: error', '') : res(0, 'ok\n');
       case 'karictl':
-        return code ? res(code, '', state.karictlErr ?? 'ERROR command not allowed') : res(0, 'OK zone example.test\n');
+        return code ? res(code, '', state.karictlErr ?? 'ERROR command not allowed') : res(0, state.karictlOut ?? 'OK zone example.test\n');
       default:
         throw new Error(`unexpected tool ${file}`);
     }
@@ -220,6 +226,22 @@ test('what karidns-signzone says in a run that succeeds goes into warnings (the 
     assert.deepEqual(out.warnings, [said, advice, 'karidns-signzone: warning: second? line']);
     assert.equal(out.notice, `${said}; karidns-signzone: warning: second? line`);
   } finally { s.done(); }
+});
+
+test('SQLite3: the state says that the zone is signed before the server is asked to read it', async () => {
+  const s = setup(SQLITE_CONF, { keys: [row(KSK, 257)] });
+  try {
+    const out = await signZone(s.ctx, JOB);
+    assert.deepEqual(out.warnings, []);
+    assert.deepEqual(s.state.recorded, [7, 2, 57, 'zone'], 'after the import, before karictl');
+  } finally { s.done(); }
+  const f = setup(SQLITE_CONF, { keys: [row(KSK, 257)], recordFails: true });
+  try {
+    const out = await signZone(f.ctx, JOB);
+    assert.equal(out.status, 'signed', out.error);
+    assert.match(out.warnings[0], /signature of example\.test was not recorded before the reload.*database is locked/);
+    assert.equal(names(f.calls).at(-1), 'karictl');
+  } finally { f.done(); }
 });
 
 test('PostgreSQL: --reload in the import, no karictl', async () => {
@@ -691,6 +713,30 @@ test('the server gives up the answer to karictl: the warning does not say that t
   } finally { s.done(); }
 });
 
+test('a reload that does not bring the signed version: the zone changed again (no warning), or it failed (asked again)', async () => {
+  const HELD = 'OK zone example.test. (view __default__): held for the signer: the version in the database is not signed yet, the signed version keeps serving\n';
+  const refused = { exit: { ...EXIT0, karictl: 3 }, karictlErr: "ERROR zone example.test. (view __default__): failed: presigned zone: no RRSIG(NSEC3) owner for 'new.example.test.'\n" };
+  for (const [over, again, re] of [
+    [{}, undefined, null],
+    [{ generation: 58 }, undefined, null],                                  // (the server read it: nothing to say)
+    [{ karictlOut: HELD, generation: 58 }, true, null],
+    [{ ...refused, generation: 58 }, true, null],
+    [refused, undefined, /karictl reload example\.test failed .*no RRSIG/],
+    [{ ...refused, generationFails: true }, undefined, /karictl reload example\.test failed .*no RRSIG/],
+    [{ karictlOut: HELD }, undefined, /karictl reload example\.test failed .*held for the signer/],      // an OK is no success when the server keeps the old version
+  ]) {
+    const s = setup(SQLITE_CONF, { keys: [row(KSK, 257)], ...over });
+    try {
+      const out = await signZone(s.ctx, JOB);
+      assert.equal(out.status, 'signed', out.error);
+      assert.equal(out.reload.again, again);
+      if (re) assert.match(out.reload.warning, re);
+      else assert.equal(out.reload.warning, undefined);
+      assert.deepEqual(out.warnings, re ? [out.reload.warning] : []);
+    } finally { s.done(); }
+  }
+});
+
 test('the keys of a signed zone are stored with retries, with the same key files', async () => {
   const s = setup(SQLITE_CONF, { meta: { signer: false, presigned: false, nsec3param: null }, exportText: EXPORT_UNSIGNED, insertFails: 2 });
   try {
@@ -901,17 +947,17 @@ test('prepareInput: the apex DNSKEY lines go, the rest stays, then the new DNSKE
     fs.writeFileSync(src, '$ORIGIN example.test.\n@ DNSKEY 257 3 13 AAA\n@ 300 IN DNSKEY 256 3 13 BBB\n@ dnskey 256 3 13 CCC\nns1 DNSKEY 1 3 13 DDD\n@ NS ns1\n@ RRSIG DNSKEY 13 2 300 1 2 3 example.test. EEE\nfoo TXT "@ DNSKEY 1 3 13 not a record"\n');
     const was = await prepareInput(src, path.join(dir, 'dst'), ['example.test. IN DNSKEY 257 3 13 NEW\n']);
     assert.equal(was.dropped, 3);
-    assert.equal(was.cached, 3600 + 300);                        // (times that are none count as 0)
+    assert.equal(was.ttl, 300);
     assert.deepEqual([...was.algorithms], [13]);
     assert.deepEqual([[...was.SOA], [...was.DNSKEY]], [[], [['13+3', 1]]]);
     // the signatures of the apex SOA and DNSKEY RRsets are counted by key (two keys may have one key tag), whatever the form of the line; those of other RRsets and names are not
     const sig = path.join(dir, 'sig');
     const sigs = '@ RRSIG SOA 13 2 300 1 2 7 @ A\n@ 300 IN RRSIG SOA 13 2 300 1 2 7 @ B\n@ IN rrsig soa 15 2 300 1 2 00009 @ C\n@ RRSIG NS 8 2 300 1 2 7 @ D\nx RRSIG SOA 10 2 300 1 2 7 @ E\n';
     fs.writeFileSync(sig, `@ DNSKEY 257 3 15 AAA\n@ DNSKEY \\# 4 01010308\n${sigs}`);
-    // from when no cache has an older DNSKEY RRset: the newest signature (made an hour after its inception) plus the TTL
+    // the TTL of the DNSKEY RRset
     const dk = path.join(dir, 'dk');
-    fs.writeFileSync(dk, '@ RRSIG DNSKEY 13 2 600 20300101000000 20260101000000 7 @ A\n@ RRSIG DNSKEY 15 2 600 20300101000000 20260102000000 9 @ B\n@ RRSIG SOA 15 2 600 20300101000000 20280102000000 9 @ C\n');
-    assert.equal((await prepareInput(dk, path.join(dir, 'dkout'), [])).cached, Date.UTC(2026, 0, 2) / 1000 + 3600 + 600);
+    fs.writeFileSync(dk, '@ RRSIG DNSKEY 13 2 600 20300101000000 20260101000000 7 @ A\n@ RRSIG DNSKEY 15 2 600 20300101000000 20260102000000 9 @ B\n@ RRSIG SOA 15 2 900 20300101000000 20280102000000 9 @ C\n');
+    assert.equal((await prepareInput(dk, path.join(dir, 'dkout'), [])).ttl, 600);
     const w2 = await prepareInput(sig, path.join(dir, 'sigout'), []);
     assert.equal(w2.dropped, 2);
     assert.deepEqual([[...w2.algorithms], [...w2.SOA], [...w2.DNSKEY]], [[15], [['13+7', 2], ['15+9', 1]], []]);
@@ -1014,7 +1060,7 @@ test('a first signing reloads the zone once: the INSERT of the keys was before t
 });
 
 const RK = (flags, algorithm, tag, active = true) => ({ flags, algorithm, tag, active });
-const WAS = (soa, dnskey = [], cached = 0) => ({ dropped: 0, algorithms: new Set(), SOA: new Map(soa), DNSKEY: new Map(dnskey), cached });
+const WAS = (soa, dnskey = []) => ({ dropped: 0, algorithms: new Set(), SOA: new Map(soa), DNSKEY: new Map(dnskey), ttl: 0 });
 
 test('the keys that sign: the active ones, and published ones of an algorithm that has signed until now and has no active key, or no active KSK, any more', () => {
   const [c13, z13, k15, z15] = [RK(257, 13, 1, false), RK(256, 13, 2, false), RK(257, 15, 3), RK(256, 15, 4)];
@@ -1049,20 +1095,20 @@ test('the KSKs sign everything until every cache can have the ZSKs, then the zon
   const [k, z] = [RK(257, 15, 3), RK(256, 15, 4)];
   const both = [['15+3', 1], ['15+4', 1]];
   const [split, wait, anew] = [{ mode: 'split', anew: false }, { mode: 'csk', anew: false }, { mode: 'split', anew: true }];
-  assert.deepEqual(signingPlan([k, z], WAS(both), 100), anew);
-  assert.deepEqual(signingPlan([k], WAS(both), 100), wait);                                   // (a CSK)
-  assert.deepEqual(signingPlan([k, z], WAS([]), 100), split);                                 // a first signature
-  assert.deepEqual(signingPlan([k, z], WAS([['15+4', 1]]), 100), split);                      // the KSK signed the DNSKEY RRset only
-  assert.deepEqual(signingPlan([k, z, RK(256, 15, 7)], WAS([['15+4', 1]]), 100), split);      // ...and a second ZSK is new
-  assert.deepEqual(signingPlan([k, z], WAS([['15+3', 1]]), 100), wait);                       // the ZSK is new: its DNSKEY is in no cache
-  assert.deepEqual(signingPlan([k, z, RK(256, 13, 7)], WAS(both), 100), wait);
-  assert.deepEqual(signingPlan([k, z], WAS(both, [], 101), 100), wait);                       // a cache may have a DNSKEY RRset without it
-  assert.deepEqual(signingPlan([k, z], WAS(both, [], 100), 100), anew);
+  assert.deepEqual(signingPlan([k, z], WAS(both), 100, 0), anew);
+  assert.deepEqual(signingPlan([k], WAS(both), 100, 0), wait);                                   // (a CSK)
+  assert.deepEqual(signingPlan([k, z], WAS([]), 100, 0), split);                                 // a first signature
+  assert.deepEqual(signingPlan([k, z], WAS([['15+4', 1]]), 100, 0), split);                      // the KSK signed the DNSKEY RRset only
+  assert.deepEqual(signingPlan([k, z, RK(256, 15, 7)], WAS([['15+4', 1]]), 100, 0), split);      // ...and a second ZSK is new
+  assert.deepEqual(signingPlan([k, z], WAS([['15+3', 1]]), 100, 0), wait);                       // the ZSK is new: its DNSKEY is in no cache
+  assert.deepEqual(signingPlan([k, z, RK(256, 13, 7)], WAS(both), 100, 0), wait);
+  assert.deepEqual(signingPlan([k, z], WAS(both), 100, 101), wait);                       // a cache may have a DNSKEY RRset without it
+  assert.deepEqual(signingPlan([k, z], WAS(both), 100, 100), anew);
   // a KSK and a ZSK with one key tag
   const t = RK(256, 15, 3);
-  assert.deepEqual(signingPlan([k, t], WAS([['15+3', 2]]), 100), anew);
-  assert.deepEqual(signingPlan([k, t], WAS([['15+3', 1]]), 100), split);
-  assert.throws(() => signingPlan([z], WAS(both), 100), /no active key-signing key/);
+  assert.deepEqual(signingPlan([k, t], WAS([['15+3', 2]]), 100, 0), anew);
+  assert.deepEqual(signingPlan([k, t], WAS([['15+3', 1]]), 100, 0), split);
+  assert.throws(() => signingPlan([z], WAS(both), 100, 0), /no active key-signing key/);
 });
 
 test('a rollover from a CSK to a KSK and a ZSK of another algorithm: -z, the old CSK signs until it is deleted, then -x and all signatures anew; the notices', async () => {
@@ -1076,6 +1122,7 @@ test('a rollover from a CSK to a KSK and a ZSK of another algorithm: -z, the old
   const exported = `$ORIGIN example.test.\n@ SOA ns1 hm 1 2 3 4 5\n${[[KSK, 257], [k15, 257], [z15, 256]].map(([k, f]) => `${dn(k, f)}@ RRSIG SOA ${id(k, f)} @ AAAA\n@ RRSIG DNSKEY ${id(k, f)} @ AAAA\n`).join('')}`;
   const step = async (rows) => {
     const s = setup(SQLITE_CONF, { keys: rows, exportText: exported });
+    s.ctx.served = { zones: new Map(), cached: () => (rows.length === 2 ? 0 : Infinity), waitsFor: () => null, signed() {}, forget() {}, confirmed() {} };     // (the servers have the two keys for long)
     try {
       const out = await signZone(s.ctx, JOB);
       assert.equal(out.status, 'signed', out.error);
@@ -1092,4 +1139,49 @@ test('a rollover from a CSK to a KSK and a ZSK of another algorithm: -z, the old
     assert.equal(o.notice, o.warnings[0]);
     assert.deepEqual(await step([r2, r3]), { z: false, x: true, anew: true, keys: [k15.content, z15.content], warnings: [], notice: null });
   } finally { KNOWN.pop(); }
+});
+
+// The zone as the signer left it, run after run: what signs the DNSKEY RRset and the SOA RRset is in the next export
+test('a ZSK is added to a CSK while the reloads fail: the ZSK never signs alone before the server has had both keys for the TTL', async () => {
+  const dn = (k, f) => `@ DNSKEY ${f} 3 ${k.alg} ${k.pub}\n`;
+  const sigs = (t, ks) => ks.map(([k, f]) => `@ RRSIG ${t} ${k.alg} 2 20 20300101000000 20260101000000 ${tagFor(k, f)} @ AAAA\n`).join('');
+  const zoneText = (keys, soa) => `$ORIGIN example.test.\n@ SOA ns1 hm 1 2 3 4 5\n${keys.map(([k, f]) => dn(k, f)).join('')}${sigs('DNSKEY', keys.filter(([, f]) => f === 257))}${sigs('SOA', soa)}`;
+  const [csk, zsk] = [[KSK, 257], [ZSK, 256]];
+  for (const pg of [false, true]) {
+    const s = setup(pg ? PG_CONF : SQLITE_CONF, { keys: [row(KSK, 257), { ...row(ZSK, 256), id: 2 }], exportText: zoneText([csk], [csk]) });
+    let now = 1_000_000;
+    let down = true;
+    s.ctx.clock = () => now;
+    s.ctx.served = new Served();
+    s.ctx.db.lastReloadRequest = async () => 5;
+    s.ctx.db.serverStatus = async () => [{ serverId: 'ns1', generation: down ? 4 : 5, ok: true, failedZones: '' }];
+    const run = async () => {
+      s.state.exit = { ...EXIT0, karictl: down ? 3 : 0 };
+      s.state.seen.length = 0;
+      const out = await signZone(s.ctx, JOB);
+      assert.equal(out.status, 'signed', out.error);
+      const argv = s.state.seen.find((x) => x[0] === 'sign')[1];
+      const alone = argv.includes('-x');
+      s.state.exportText = zoneText([csk, zsk], alone ? [zsk] : [csk, zsk]);
+      return [alone ? 'ZSK alone' : 'both', out.notice];
+    };
+    try {
+      const waits = pg ? /^a key rollover waits: .* by ns1 \(delete the row/ : undefined;
+      assert.deepEqual(await run(), ['both', null]);                           // the ZSK is added; the server does not get it
+      for (let i = 0; i < 3; i++) {
+        now += 1000;                                                            // (much longer than the TTL of 20 s)
+        const [who, notice] = await run();
+        assert.equal(who, 'both', 'the server has no DNSKEY RRset with the ZSK yet');
+        if (waits) assert.match(notice, waits); else assert.equal(notice, null);
+      }
+      down = false;
+      now += 1000;
+      assert.deepEqual(await run(), ['both', null]);                           // the server gets both keys: the TTL begins now
+      now += 19;
+      assert.deepEqual(await run(), ['both', null]);
+      now += 1;
+      assert.deepEqual(await run(), ['ZSK alone', null]);
+      assert.equal(s.ctx.served.zones.size, 0);
+    } finally { s.done(); }
+  }
 });

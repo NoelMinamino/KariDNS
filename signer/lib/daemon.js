@@ -1,7 +1,7 @@
 // The daemon loop: which zone is signed when.  Everything it knows about the outside comes through `deps`, so the unit tests drive it
 // with a fake database, a fake pipeline and a fake clock.
 //
-//   deps: { db, ctx (the pipeline's context: config, run, tools, work, ...), sign(ctx, job), log, clock() -> epoch seconds, sleep(ms), rand() }
+//   deps: { db, ctx (the pipeline's context: config, run, tools, work, ...), sign(ctx, job), reload(ctx, zone, cwd), log, clock() -> epoch seconds, sleep(ms), rand() }
 //
 // The work comes from three places: the state table (next_due <= now: the zones that are due), the key requests (polled), and the change log (a
 // signer zone that someone else changed is made due after a debounce; our own writes are skipped by their write id).  `workers` zones run at a time.
@@ -9,17 +9,23 @@
 import { clip } from '../../node/lib/run.js';
 import { Debounce, OwnWrites, nextDue, plausibleExpire, expireProblem, backoff, busyDelay, CHANGED_RETRIES } from './scheduler.js';
 import { zoneSettings, validate } from './config.js';
+import { Served } from './served.js';
 
 export const REQUEST_POLL = 5;            // seconds between two looks at the key requests
 export const CATCHUP_EVERY = 3600;        // seconds between two full catch-up scans (a safety net: the change log is the normal way)
 export const LOCKED_DELAY = 30;           // seconds before a zone that another instance holds is tried again
+export const RELOAD_SAY = 3600;           // seconds between two log lines about the reload of a zone that goes on failing
+// last_warning of a zone whose reload has not worked (SQLite3): what the signature has to say, then this and the reason.  A signer that is started again finds these zones by it
+export const RELOAD_NOTE = 'the server may still serve an older version of the zone: ';
+const withReload = (notice, why) => [notice, why ? RELOAD_NOTE + clip(why, 500) : null].filter(Boolean).join('; ') || null;
 export const REQUEST_BATCH = 50;          // key requests read at a time
 
 export class Daemon {
-  constructor({ db, ctx, sign, log, clock, sleep, rand = Math.random, tickMs = 1000, changePollMs }) {
+  constructor({ db, ctx, sign, reload, log, clock, sleep, rand = Math.random, tickMs = 1000, changePollMs }) {
     this.db = db;
     this.ctx = ctx;
     this.sign = sign;
+    this.reload = reload;
     this.log = log;
     this.clock = clock;
     this.sleep = sleep;
@@ -28,12 +34,17 @@ export class Daemon {
     this.changePollMs = changePollMs;
     this.ownWrites = new OwnWrites();
     ctx.ownWrites = this.ownWrites;
+    ctx.clock = clock;
+    this.served = ctx.served = new Served();
     ctx.sleep = (ms) => (this.stopping ? Promise.resolve() : this.sleep(ms));          // the retries of a key INSERT do not hold up a stop
     this.debounce = new Debounce(ctx.config.settings.debounce);
     this.inflight = new Map();             // domain id -> promise
     this.notBefore = new Map();            // domain id -> epoch seconds: in memory only
     this.changed = new Map();              // domain id -> consecutive exit status 3
     this.busy = new Map();                 // domain id -> consecutive exit status 4
+    this.reloads = new Map();              // domain id -> { zone, generation, notice, tries, at, said }: signed, but the reload failed (SQLite3)
+    this.failing = [];                     // { zone, warning }: what the next log line about them says
+    this.askSaid = -Infinity;
     this.stopping = false;
     this.cursor = null;
     this.lastRequests = 0;
@@ -59,6 +70,13 @@ export class Daemon {
   async start() {
     this.cursor = await this.db.changesStart();
     await this.tryCatchUp();
+    try {
+      for (const z of await this.db.reloadsWaiting?.(RELOAD_NOTE) ?? []) {
+        this.reloads.set(z.domainId, { zone: z.zone, generation: z.generation, notice: z.warning.split(RELOAD_NOTE)[0].replace(/; $/, '') || null, tries: 0, at: 0, said: 0 });
+      }
+    } catch (e) {
+      this.log.error(`the zones whose reload had failed cannot be read, they are reloaded after their next signature: ${e.message}`);
+    }
     this.loops.push(this.mainLoop(), this.changeLoop());
   }
 
@@ -193,6 +211,11 @@ export class Daemon {
     } catch (e) {
       this.log.error(`the changed zones were not marked due (tried again after the debounce): ${e.message}`);
     }
+    if (this.failing.length > 0 && ![...this.reloads.keys()].some((id) => this.inflight.has(id))) {
+      const f = this.failing;
+      this.failing = [];
+      this.log.warn(f.length === 1 ? `${f[0].zone}: ${f[0].warning}; asked again` : `the reload of ${f.length} signed zones still fails (${f.slice(0, 5).map((x) => x.zone).join(', ')}${f.length > 5 ? ', ...' : ''}), asked again; the last: ${f[f.length - 1].warning}`);
+    }
     if (this.stopping) return;
     let free = this.workers - this.inflight.size;
     if (free <= 0) return;
@@ -213,6 +236,14 @@ export class Daemon {
       if (!this.stopping) this.start1(job);
     };
     if (now - this.lastRequests >= REQUEST_POLL || this.requestsDue) {
+      if (this.ctx.config.settings.database === 'pg') {
+        try { await this.served.ask(this.db, this.clock); } catch (e) {
+          if (now - this.askSaid >= RELOAD_SAY) {
+            this.askSaid = now;
+            this.log.error(`the state of the servers cannot be read (a key rollover waits for it): ${e.message}`);
+          }
+        }
+      }
       this.requestsDue = false;
       this.requests = await this.db.pendingRequests(REQUEST_BATCH);
       this.requestsFull = this.requests.length >= REQUEST_BATCH;
@@ -242,6 +273,34 @@ export class Daemon {
       await start({ domainId: z.domainId, zone: z.zone, request: null });
       free--;
     }
+    // the workers that are left ask for the reloads that failed
+    if (this.stopping) return;
+    for (const [id, r] of this.reloads) {
+      if (free <= 0) break;
+      if (r.at > now || this.inflight.has(id)) continue;
+      this.inflight.set(id, this.reload1(id, r).finally(() => {
+        this.inflight.delete(id);
+        this.wakeLoop();
+      }));
+      free--;
+    }
+  }
+
+  async reload1(id, r) {
+    const out = await this.reload(this.ctx, { domainId: id, zone: r.zone, generation: r.generation }, this.ctx.work);
+    if (out.warning) {
+      const now = this.clock();
+      r.at = now + backoff(++r.tries);
+      if (now - r.said >= RELOAD_SAY) {
+        r.said = now;
+        this.failing.push({ zone: r.zone, warning: out.warning });
+      }
+      return;
+    }
+    this.reloads.delete(id);
+    this.log.info(out.again ? `${r.zone}: changed again since it was signed: the next run signs the change and asks for the reload` : `${r.zone}: the server has the signed zone now`);
+    if (out.again) return;                               // (last_warning stays until that run)
+    try { await this.db.recordNotice(id, r.notice); } catch (e) { this.log.warn(`${r.zone}: last_warning could not be written: ${clip(e.message, 300)}`); }
   }
 
   start1(job) {
@@ -286,6 +345,14 @@ export class Daemon {
         this.busy.delete(id);
         this.notBefore.delete(id);
         this.stats.signed++;
+        this.reloads.delete(id);                          // (the run has asked for the reload itself)
+        const why = out.reload?.warning;
+        const notice = withReload(out.notice, why);
+        if (why) {
+          this.reloads.set(id, { zone: job.zone, generation: out.generation, notice: out.notice ?? null, tries: 1, at: now + backoff(1), said: now });
+          // (before the state says that the zone is not due: a signer that dies in between must find it)
+          try { await db.recordNotice(id, notice); } catch { /* tried again below */ }
+        }
         // an expiration in the past, too near or absurd is never a reason to sign the zone every second (review W1-L5, 0.7): scheduler.js
         const minExpire = plausibleExpire(out.minExpire, now, z.validity);
         await db.recordSuccess(id, {
@@ -298,10 +365,11 @@ export class Daemon {
         const odd = expireProblem({ raw: out.minExpire, now, refresh: z.refresh, validity: z.validity });
         if (odd) log.warn(`${job.zone}: ${odd}`);
         for (const w of out.warnings ?? []) log.warn(`${job.zone}: ${w}`);
+        if (out.reload?.again) log.info(`${job.zone}: changed again since it was signed: the next run signs the change and asks for the reload`);
         if (out.notice && db.noNotice) log.warn(`${job.zone}: the WebAdmin does not show the warning above: ${db.noNotice}`);
         if (out.request) await db.finishRequest(job.request.id, out.request.state, out.request.message, now);
         // (last, and no failure of the run: it is shown only, the log has it)
-        try { await db.recordNotice(id, out.notice ?? null); } catch (e) { log.warn(`${job.zone}: last_warning could not be written: ${clip(e.message, 300)}`); }
+        try { await db.recordNotice(id, notice); } catch (e) { log.warn(`${job.zone}: last_warning could not be written: ${clip(e.message, 300)}`); }
         break;
       }
       case 'key-added':
@@ -334,6 +402,7 @@ export class Daemon {
         this.notBefore.set(id, now + LOCKED_DELAY);
         break;
       case 'skipped':
+        this.reloads.delete(id);                          // (not a zone of the signer any more)
         log.info(`${job.zone}: skipped (${out.reason})`);
         this.notBefore.set(id, now + 60);
         break;

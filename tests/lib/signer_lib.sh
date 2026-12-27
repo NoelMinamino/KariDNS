@@ -612,8 +612,10 @@ sg_phase_algorithm_change() {
         dbq "DELETE FROM cryptokeys WHERE id = $old" > /dev/null
         sg_due_now $z
         sg_wait 60 "$z: signed after the CSK is removed (two DNSKEYs)" 'sg_try_export '$z'; [ "$(sg_ndnskey '$z')" = 2 ]'
-        sg_wait 10 "$z: the warning is gone" '[ "$(sg_state '$z' "coalesce(last_warning, '"'-'"')")" = - ]'
-        sleep 6                                                              # (the TTL of the DNSKEY RRset: until then the signatures of the KSK stay)
+        sg_wait 10 "$z: the warning about the keys is gone" 'case "$(sg_state '$z' "coalesce(last_warning, '"'-'"')")" in -|"the server may still serve"*) true ;; *) false ;; esac'      # (without a server every reload fails, and that is a warning too)
+        # (the signatures of the KSK stay until the server has had the DNSKEY RRset for its TTL; the signer looks at karidns_server_status every 5 s)
+        if [ "${SG_SERVER:-0}" != 1 ]; then echo "  SKIP: the end of the rollover of $z: no server that confirms the DNSKEY RRset"; continue; fi
+        sleep 12
         sg_roll_run $z "signed when the TTL of the DNSKEY RRset has passed"
         sg_verify $z split
         sg_eq "$z: the rollover has ended: no RRset has two signatures" "$(awk '{ for (i = 2; i < NF; i++) if ($i == "RRSIG") { print $1, $(i + 1); next } }' "$T/out/$z.zone" | sort | uniq -d | wc -l | tr -d ' ')" 0
@@ -725,4 +727,95 @@ sg_phase_check() {
     asu "$NODE" "${SG_APP:-$ROOT/signer}/bin/karidns-signer.js" --check -c "$T/nonexistent.conf" > "$T/check3.out" 2>&1; rc=$?
     sg_eq "--check of a file that is not there: exit status 1" "$rc" 1
     sg_has "...with the reason" "$(cat "$T/check3.out")" 'cannot read'
+}
+
+# --- phase S: a server with a zone store (tests/run_signer_store_test.sh; SQLite3) -------------------------------------------------------------
+# karictl and karidns-zone as the signer runs them, with a switch for each moment (files of $T/out): s.race: a change of store.test, made before the reload reaches the server; s.refuse: the
+# reload is refused; s.hold-reload, s.hold-record: the signer stands before the reload, and between the import and its state (it is killed there)
+sg_store_tools() {
+    SG_KARICTL="$T/s-karictl"; SG_ZONE_BIN="$T/s-karidns-zone"
+    cat > "$SG_KARICTL" <<EOF
+#!/bin/sh
+if [ -e "$T/out/s.hold-reload" ]; then : > "$T/out/s.held"; sleep 120; fi
+if [ -e "$T/out/s.race" ]; then mv "$T/out/s.race" "$T/out/s.raced"; "$ROOT/karidns-zone" import --mode merge $ZDB store.test "$T/out/s.raced" > "$T/out/s.race.out" 2>&1; fi
+if [ -e "$T/out/s.refuse" ]; then rm "$T/out/s.refuse"; echo "ERROR test: this reload is refused" >&2; exit 3; fi
+exec "$ROOT/karictl" "\$@"
+EOF
+    cat > "$SG_ZONE_BIN" <<EOF
+#!/bin/sh
+"$ROOT/karidns-zone" "\$@"; r=\$?
+case "\$1 \$2" in "import --signer") if [ -e "$T/out/s.hold-record" ]; then : > "$T/out/s.held"; sleep 120; fi ;; esac
+exit \$r
+EOF
+    chmod 755 "$SG_KARICTL" "$SG_ZONE_BIN"
+}
+# sg_store_add NAME ADDRESS: one more name in store.test, as an operator adds it
+sg_store_part() { printf '$ORIGIN store.test.\n$TTL 300\n%s IN A %s\n' "$1" "$2" > "$3"; chmod 644 "$3"; }
+sg_store_add() { sg_store_part "$1" "$2" "$T/z/s.part"; sg_import store.test "$T/z/s.part" --mode merge; }
+sg_store_served() { qa_dnssec "$1.store.test" A | grep -q "$2"; }
+# the signature of www.fast.test A that is served, and the one of the database
+sg_store_sig() { qa_dnssec www.fast.test A | awk '$1 == "www.fast.test." && $4 == "RRSIG" && $5 == "A" { print $9 }'; }
+sg_store_dbsig() { dbq "SELECT content FROM records WHERE type = 'RRSIG' AND name = 'www.fast.test' AND content LIKE 'A %'" | awk '{ print $5 }'; }
+sg_phase_store() {
+    echo "== S1: a server with a zone store serves what the signer has signed"
+    sg_newzone store.test; sg_newzone fast.test
+    sg_request store.test enable 13 csk nsec3; sg_request fast.test enable 13 csk nsec3
+    sg_start
+    sg_wait 60 "store.test: signed" '[ "$(sg_req_state store.test)" = done ]'
+    sg_wait 60 "fast.test: signed" '[ "$(sg_req_state fast.test)" = done ]'
+    sg_wait 30 "store.test is served with signatures" 'qa_dnssec www.store.test A | grep -q RRSIG'
+    sg_wait 30 "fast.test is served with signatures" '[ -n "$(sg_store_sig)" ]'
+    x0=$(sg_store_sig)
+    sg_store_add one 192.0.2.61
+    sg_wait 30 "a name that was added is served, with no other reload than the signer's" 'sg_store_served one 192.0.2.61'
+    sg_has "...with its signature" "$(qa_dnssec one.store.test A)" 'RRSIG'
+    sg_store_add two 192.0.2.62
+    sg_wait 30 "...and the next change too" 'sg_store_served two 192.0.2.62'
+    sg_zone store.test $(($(sg_serial store.test) + 1)); sg_import store.test "$T/z/store.test.zone"
+    sg_wait 30 "a name that was taken out is gone" 'qa_dnssec one.store.test A | grep -q "status: NXDOMAIN"'
+    sg_wait 30 "no zone waits for the signer" '! sg_dbstatus | grep -q "waiting for the signer"'
+
+    echo "== S2: the zone changes between the signature and the reload"
+    sg_store_part race 192.0.2.63 "$T/out/s.race"
+    sg_store_add three 192.0.2.64
+    sg_wait 60 "both changes are served" 'sg_store_served three 192.0.2.64 && sg_store_served race 192.0.2.63'
+    [ -e "$T/out/s.raced" ] && pass "...and the second one came before the reload" || fail "the change was not made before the reload"
+    sg_has "the signer says what happened" "$(cat "$SG_LOG")" 'store.test: changed again since it was signed: the next run signs the change and asks for the reload'
+    sg_eq "...and warns of no failed reload" "$(grep -cE 'karictl reload .* failed|the server did not answer within' "$SG_LOG")" 0
+
+    echo "== S3: a reload that is refused is asked for again, and nothing is signed for it"
+    : > "$T/out/s.refuse"
+    sg_store_add four 192.0.2.65
+    sg_wait 30 "the refusal is a warning" 'grep -q "store.test: karictl reload store.test failed .*this reload is refused" "$SG_LOG"'
+    s0=$(sg_serial store.test)
+    sg_store_served four 192.0.2.65 && fail "the change is served although the reload was refused" || pass "the server has the old version"
+    sg_wait 10 "...and last_warning says so (the WebAdmin shows it)" 'sg_state store.test last_warning | grep -q "^the server may still serve an older version of the zone: karictl reload store.test failed"'
+    sg_wait 90 "the change is served after the second reload" 'sg_store_served four 192.0.2.65'
+    sg_eq "...with the same serial" "$(sg_serial store.test)" "$s0"
+    sg_wait 10 "...and the warning is gone" '[ "$(sg_state store.test "coalesce(last_warning, '"'-'"')")" = - ]'
+    # a signer that is started again asks at once for a reload that had not worked, and signs nothing for it
+    : > "$T/out/s.refuse"
+    sg_store_add again 192.0.2.68
+    sg_wait 30 "a reload is refused again" '[ -n "$(sg_state store.test last_warning)" ]'
+    sg_stop
+    s0=$(sg_serial store.test)
+    sg_start
+    sg_wait 15 "the signer that is started again brings the version to the server" 'sg_store_served again 192.0.2.68'
+    sg_eq "...with the same serial" "$(sg_serial store.test)" "$s0"
+
+    echo "== S4: a new signature without a change is served before the old one expires"
+    sg_wait 60 "fast.test: the signature of the first signing ($x0) is served no more" 'x1=$(sg_store_sig); [ -n "$x1" ] && [ "$x1" != "$x0" ]'
+    sg_wait 20 "...but the one of the database, which has not expired" 'x1=$(sg_store_sig); [ "$x1" = "$(sg_store_dbsig)" ] && [ "$x1" -gt "$(date -u +%Y%m%d%H%M%S)" ]'
+
+    for at in hold-record hold-reload; do
+        case $at in hold-record) n=five; a=192.0.2.66; echo "== S5: the signer dies between the import and its state" ;; *) n=six; a=192.0.2.67; echo "== S6: the signer dies between its state and the reload" ;; esac
+        rm -f "$T/out/s.held"; : > "$T/out/s.$at"
+        sg_store_add "$n" "$a"
+        sg_quiet_wait 30 '[ -e "$T/out/s.held" ] && [ "$(sg_try_export store.test; sg_sig "$T/out/store.test.zone" "$n" A tag)" ]' || fail "the signer did not come to the point where it is killed"
+        sg_hard_kill
+        rm -f "$T/out/s.$at"
+        sg_store_served "$n" "$a" && fail "$n is served before the signer asked for it" || pass "the server has the old version"
+        sg_start
+        sg_wait 30 "the signer that is started again brings $n to the server" 'sg_store_served "$n" "$a"'
+    done
 }
