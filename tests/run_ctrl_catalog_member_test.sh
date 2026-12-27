@@ -186,6 +186,11 @@ if ! command -v sqlite3 > /dev/null 2>&1 || ! [ -x "$LOADER" ] || ! "$LOADER" --
     sleep 2; _was=$(came m1.test); is "reload of a member that the database does not have" "OK reloaded (slave)" reload m1.test; again "... and" m1.test "$_was"
     is "... with its view" "OK reloaded (slave)" reload late.test outer
     [ -n "$NOPQ" ] || op 0 '"text":"reloaded \(slave\)"' "... over the remote control channel" reload-zone '"zone":"m1.test"'
+    is "... a member of two views" "$MV" reload two.test
+    if [ -z "$NOPQ" ]; then op 1 '"status":"ambiguous-view"' "... over the remote control channel" reload-zone '"zone":"two.test"'; fi
+    addzone two.test 31; is "a zone of the database that comes with the name of a member of two views" "OK zone two.test. (view outer): applied, serial 31" reload two.test
+    is "... the member of the other view stays" "OK serial=7 " zonestatus two.test inner
+    sql "DELETE FROM records WHERE name = 'two.test'; DELETE FROM domains WHERE name = 'two.test'"; is "... it leaves again" "OK zone two.test. (view outer): deleted" reload two.test outer
     addzone late.test 30
     is "a zone of the database that comes with the name of a member" "OK zone late.test. (view outer): applied, serial 30" reload late.test
     i=0; while kari_poll i 50 10; do kc zonestatus late.test | grep -q "source=database" && break; sleep 0.2; i=$((i + 1)); done
