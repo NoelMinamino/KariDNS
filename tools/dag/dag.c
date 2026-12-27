@@ -6772,18 +6772,35 @@ static void free_cmdline_queries(cmdline_queries_t *c) {
     c->parsed = NULL;
 }
 
-/* dig takes no name from ~/.digrc: a bare word that is none of its types and classes, any bare word behind -t / -c, and -q with its name are passed over (and
- * freed).  words[1 .. n - 1] are one line's; returns the new n */
+/* An option that takes the next word as its value */
+static bool dag_takes_value(const char *w) {
+    for (int j = 0; TWO_ARG_OPTIONS[j] != NULL; j++) {
+        if (strcmp(w, TWO_ARG_OPTIONS[j]) == 0) return true;
+    }
+    return strcmp(w, "--prereq-nxrrset") == 0 || strcmp(w, "--prereq-yxrrset") == 0;
+}
+
+/* dig takes no name from ~/.digrc: a bare word that is none of its types and classes, any bare word behind -t / -c, -q with its name and -x with its address are
+ * passed over (and freed; dig 9.20 sends the PTR question of -x to the system's resolver, not to @server: not copied).  An option at a line's end has no value:
+ * it takes none from the next line or the command line.  words[1 .. n - 1] are one line's; returns the new n, or -1 (said, all words freed) */
 static int dag_rc_drop_names(int n, char **words) {
     int kept = 1;
     bool closed = false;
     for (int i = 1; i < n; ) {
         const char *w = words[i];
+        if (i + 1 >= n && dag_takes_value(w)) {
+            fprintf(stderr, "Invalid option: %s\n", w);
+            fprintf(stderr, "Usage:  dag [@server] [-p port] [name] [type] [options]\n");
+            for (int k = 1; k < kept; k++) free(words[k]);
+            free(words[i]);
+            return -1;
+        }
         int count = get_arg_consume_count(n, words, i);
         if (count < 1) count = 1;
         if (count > n - i) count = n - i;
         if (strcmp(w, "-t") == 0 || strcmp(w, "-c") == 0) closed = true;
-        const bool name = strcmp(w, "-q") == 0 || (w[0] != '@' && w[0] != '-' && w[0] != '+' && (closed || (!is_known_qclass_str(w, NULL) && !is_qtype_syntax_or_known(w))));
+        const bool name = strcmp(w, "-q") == 0 || strncmp(w, "-x", 2) == 0 ||
+                          (w[0] != '@' && w[0] != '-' && w[0] != '+' && (closed || (!is_known_qclass_str(w, NULL) && !is_qtype_syntax_or_known(w))));
         for (; count > 0; count--, i++) {
             if (name) free(words[i]);
             else words[kept++] = words[i];
@@ -6864,6 +6881,14 @@ int main(int argc, char **argv) {
                     }
                     words[n] = NULL;
                     n = dag_rc_drop_names(n, words);
+                    if (n < 0) {   /* dig: status 1, before anything is asked */
+                        for (int k = 0; k < prepend_count; k++) free(prepend_argv[k]);
+                        free(prepend_argv);
+                        free(g_rc_list_start);
+                        g_rc_list_start = NULL;
+                        fclose(f);
+                        exit(1);
+                    }
                     if (n == 1) continue;
                     char **tmp = realloc(prepend_argv, sizeof(char*) * (size_t)(prepend_count + n - 1));
                     bool *starts = realloc(g_rc_list_start, sizeof(bool) * (size_t)(prepend_count + n + 1));   /* (+ argv[0], and the command line's first word) */

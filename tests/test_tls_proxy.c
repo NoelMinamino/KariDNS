@@ -166,6 +166,9 @@ static void backend_raw(rig_t *r, const tls_query_t *q) {
   tls_frame_t f = { .type = TLS_F_DATA, .slot = 5, .gen = how == R_OTHER_USE ? 78 : 77, .len = sizeof(m) };
   const struct iovec v = { m, sizeof(m) };
   const int n = how == R_UNREAD ? 4 : how == R_OTHER_USE ? 1 : 0;
+  /* (a transfer that had this channel before is over, and may not have been looked at since: tls_xfers_tick() would take the words that are cleared here for its own, and the link for broken) */
+  if (atomic_load(&r->x.x[5].runs)) abort();
+  r->x.x[5].named = false;
   memset(c, 0, 4096);
   tls_ring_x_writer(&w, c, TLS_X_CAP);
   for (int i = 0; i < n; i++)
@@ -454,7 +457,9 @@ static void rig_stop(rig_t *r, int rc) {
   atomic_store(&r->stop, true);
   poke(r);
   pthread_join(r->backend, NULL);
-  CHECK(r->b.broken == TLS_OK && atomic_load(&r->shm.link_broken) == (rc == TLS_EXIT_LINK) && atomic_load(&r->shm.unanswered) == 0);
+  const bool fair = r->b.broken == TLS_OK && atomic_load(&r->shm.link_broken) == (rc == TLS_EXIT_LINK) && atomic_load(&r->shm.unanswered) == 0;
+  if (!fair) printf("  the link: %s, counted %llu, %llu queries without an end\n", tls_broken_text(r->b.broken), (unsigned long long)atomic_load(&r->shm.link_broken), (unsigned long long)atomic_load(&r->shm.unanswered));
+  CHECK(fair);
   tls_proxy_free(r->p);
   rig_free(r);
 }
@@ -510,12 +515,29 @@ static SSL *tls_dial(const rig_t *r, SSL_CTX *ctx, const char *alpn, SSL_SESSION
   return NULL;
 }
 
+/* The same for a client that comes after many others: it is turned away while all places are taken, and those of clients that have gone come free when their kernel has said so.  FreeBSD sends 200 resets a
+ * second at most, for the whole host: beside a program that uses them up that is some seconds later */
+static SSL *tls_dial_later(const rig_t *r, SSL_CTX *ctx, SSL_SESSION *se) {
+  SSL *s;
+  for (const int64_t end = ms_now() + 60000; !(s = tls_dial(r, ctx, NULL, se)) && ms_now() < end;) usleep(20000);
+  ERR_clear_error();
+  return s;
+}
+
 static void hangup(SSL *s) {
   if (!s) return;
   const int fd = SSL_get_fd(s);
   SSL_free(s);
   close(fd);
   ERR_clear_error();
+}
+
+/* A client that goes away in the middle: a FIN, and then the reset that the kernel here sends otherwise when more comes for it, if its limit of resets lets it */
+static void walk_away(SSL *s) {
+  const struct linger now = { 1, 0 };
+  shutdown(SSL_get_fd(s), SHUT_WR);
+  setsockopt(SSL_get_fd(s), SOL_SOCKET, SO_LINGER, &now, sizeof(now));
+  hangup(s);
 }
 
 static bool peer_is(SSL *s, const char *cn) {
@@ -1368,16 +1390,17 @@ static void test_handshakes(void) {
   /* (when the key was replaced between the first connection and the second, nothing was resumed: once more) */
   for (int v = 0, again_v = 0; v < 2; v++) {
     SSL_CTX *const cc = v ? g_cli12 : g_cli;
-    SSL *s = tls_dial(r, cc, NULL, NULL);
-    CHECK(ask(s, 1, 20) && hear(s, 12) == 1);      /* (TLS 1.3: the tickets come with the first answer) */
+    SSL *s = tls_dial_later(r, cc, NULL);
+    CHECK(s && ask(s, 1, 20) && hear(s, 12) == 1);      /* (TLS 1.3: the tickets come with the first answer) */
+    if (!s) break;
     SSL_SESSION *const old = SSL_get1_session(s);
     SSL_shutdown(s);                         /* (without it OpenSSL takes the session for broken) */
     hangup(s);
     int resumed = 0, tries = 0;
     for (const int64_t end = ms_now() + 9000; ms_now() < end; usleep(100000)) {
-      s = tls_dial(r, cc, NULL, old);
+      s = tls_dial_later(r, cc, old);
       const bool again = s && SSL_session_reused(s);
-      CHECK(ask(s, 2, 20) && hear(s, 12) == 2);
+      CHECK(s && ask(s, 2, 20) && hear(s, 12) == 2);
       if (s) SSL_shutdown(s);
       hangup(s);
       tries++;
@@ -1398,10 +1421,7 @@ static void *client_thread(void *arg) {
   worker_t *const w = arg;
   for (int c = 0; c < 12; c++) {
     SSL_CTX *const ctx = rand_r(&w->seed) & 1 ? g_cli12 : NULL;
-    SSL *s;
-    /* (turned away while all places are taken: those of clients that have gone come free when their kernel has said so, and FreeBSD sends 200 resets a second at most, for the whole host) */
-    for (const int64_t end = ms_now() + 60000; !(s = tls_dial(w->r, ctx, NULL, NULL)) && ms_now() < end;) usleep(20000);
-    ERR_clear_error();
+    SSL *const s = tls_dial_later(w->r, ctx, NULL);
     if (!s) continue;
     w->conns++;
     const int total = 1 + rand_r(&w->seed) % 60, wide = 1 + rand_r(&w->seed) % 30;
@@ -1559,7 +1579,7 @@ static void test_transfers(void) {
   s = tls_dial(r, NULL, NULL, NULL);
   atomic_store(&r->xmsgs, 1000);
   CHECK(ask(s, 6000, 40) && ask(s, 7000, 40) && hear(s, 65535) >= 6000);
-  hangup(s);
+  walk_away(s);
   CHECK(channels_free(r, 6) && atomic_load(&r->xended[0]) == 3 && sleeps(r, "transfers whose client has gone"));
 
   /* a message that is none while a transfer runs (CLOSE): the transfer is cut; the answers that were on their way arrive, to the last octet, and then the end without a close_notify and no reset */

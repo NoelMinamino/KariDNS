@@ -167,7 +167,9 @@ option is supplied. As in \fBdig\fR, each of its lines is read on its own
 command line), a name in it is passed over, and \fB\-t\fR there sets the default
 type only (\fB\-x\fR still asks \fBPTR\fR, a type given later is no extra one),
 except \fBIXFR=serial\fR. Unlike \fBdig\fR 9.20, a line that starts with \fB#\fR
-or \fB;\fR is a comment, and \fB+[no]tcp\fR / \fB+[no]vc\fR in it apply.
+or \fB;\fR is a comment, \fB+[no]tcp\fR / \fB+[no]vc\fR in it apply, and
+\fB\-x\fR in it is passed over with its address (\fBdig\fR asks that \fBPTR\fR
+question at the system's resolver).
 .IP \(bu 2
 The \fB+\fR options are spelled as in \fBdig\fR 9.20 (see \fB+\fR option
 spelling).

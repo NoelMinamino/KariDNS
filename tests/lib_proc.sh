@@ -528,14 +528,20 @@ kari_tree_user() {
 
 # kari_make [-C DIR] TARGET... : make as the owner of the tree (kari_tree_user).  A test run as root (sudo sh tests/run_all_suite.sh, or a root shell) that runs
 # a plain make leaves root-owned objects and binaries in the tree, which the next build as the normal user cannot replace.  Not root: a plain make.
+# One make at a time in a tree (lockf or flock on DIR/.kari-make.lock): two tests of a parallel run that both miss a program would both link it, and the second
+# takes it away while a third starts it.  Without either tool: a plain make.
 kari_make() {
     if [ "${1:-}" = "-C" ]; then _km_dir=${2:-.}; else _km_dir=.; fi
+    _km_lock=""
+    if command -v lockf >/dev/null 2>&1; then _km_lock="lockf -k"
+    elif command -v flock >/dev/null 2>&1; then _km_lock="flock"; fi
     if _km_user=$(kari_tree_user "$_km_dir"); then
         _km_args=""
         for _km_a in "$@"; do _km_args="$_km_args '$_km_a'"; done
-        su -m "$_km_user" -c "make $_km_args"
+        su -m "$_km_user" -c "${_km_lock:+$_km_lock '$_km_dir/.kari-make.lock'} make $_km_args"
     else
-        make "$@"
+        ( : >> "$_km_dir/.kari-make.lock" ) 2>/dev/null || _km_lock=""          # (a tree that this user cannot write to: what is up to date there is still found so)
+        ${_km_lock:+$_km_lock "$_km_dir/.kari-make.lock"} make "$@"
     fi
 }
 

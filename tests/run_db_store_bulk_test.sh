@@ -60,7 +60,7 @@ mkdir "$T/db"
 sh tests/db/gen_sqlite3_zones.sh "$T/db/z.db" "$NZ" 7 > "$T/gen.log" 2>&1 || { echo "gen failed"; cat "$T/gen.log"; exit 1; }
 chown -R "$RUNUSER" "$T/db"; chmod 600 "$T/db/"*.db*
 install -o root -g wheel -m 755 "$LOADER" "$T/karidns-dbloader.real" 2>/dev/null || { cp "$LOADER" "$T/karidns-dbloader.real"; chown 0:0 "$T/karidns-dbloader.real"; chmod 755 "$T/karidns-dbloader.real"; }
-cc -O1 -o "$T/karidns-dbloader" tests/db/slow_manifest.c -DREAL_LOADER="\"$T/karidns-dbloader.real\"" -DRELEASE_FILE="\"$T/release\"" -DPACE_US=20000 > "$T/cc.log" 2>&1 || { echo "SKIP: the proxy does not build"; cat "$T/cc.log"; exit 0; }
+cc -O1 -o "$T/karidns-dbloader" tests/db/slow_manifest.c -DREAL_LOADER="\"$T/karidns-dbloader.real\"" -DRELEASE_FILE="\"$T/release\"" -DSTOP_FILE="\"$T/stop\"" -DPACE_US=20000 > "$T/cc.log" 2>&1 || { echo "SKIP: the proxy does not build"; cat "$T/cc.log"; exit 0; }
 chmod 755 "$T/karidns-dbloader"
 cat > "$T/ctl.conf" <<EOF
 socket "$T/a.sock";
@@ -133,13 +133,16 @@ stop_server
 echo
 echo "######## 2. kill -9 in the pass"
 rm -rf "$T/store" "$T/release"
+: > "$T/stop"       # the pass stops after some pages while this file is there: it cannot end before the kill, however slow the host is
 start_server p p1.log
 kari_wait_log "$T/p1.log" "a manifest pass starts" 60 && pass "the pass has started" || { fail "no pass"; tail -20 "$T/p1.log"; }
 : > "$T/release"
-sleep 0.4
+some_zones() { [ "$(( $(n0 store.zones.stored) + $(n0 store.zones.known) ))" -gt 0 ] 2>/dev/null; }
+waitfor 60 some_zones
 K1=$(( $(n0 store.zones.stored) + $(n0 store.zones.known) ))
 [ "$(sf store.bulk.active)" = 1 ] && [ "$K1" -gt 0 ] && [ "$K1" -lt "$NZ" ] && pass "the pass of the bulk fill is in the middle: $K1 of $NZ zones" || fail "not in the middle of the pass: bulk.active=$(sf store.bulk.active), $K1 of $NZ zones"
 kari_kill_tree "$SRV"; SRV=""
+rm -f "$T/stop"
 sleep 0.5
 start_server p p2.log
 kari_wait_log "$T/p2.log" "a bulk fill was cut off" 60 && pass "the restart says that the fill was cut off: $(grep -o 'the store is back at.*' "$T/p2.log" | head -1 | cut -c1-140)" || { fail "no message of the cut-off fill"; tail -20 "$T/p2.log"; }

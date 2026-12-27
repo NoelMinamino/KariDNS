@@ -3690,8 +3690,10 @@ of any opcode with more than 64 questions is a FORMERR that echoes none: the
 questions are not read (BIND reads them all). A message whose opcode is not
 QUERY, NOTIFY or UPDATE echoes no question; an UPDATE echoes the zone names it
 read before the bad one (BIND clears the message from the prerequisite
-section). A first question whose name is compressed is never echoed (RFC 1035
-\[u00A7]4.1.4). A FORMERR for an option carries the OPT record (RFC 6891
+section). A first question whose name is compressed is never echoed, and a later
+one only when its pointer leads to a question before it (RFC 1035 \[u00A7]4.1.4;
+BIND also takes a pointer into the header, reads the octets there as a name and
+writes that name out). A FORMERR for an option carries the OPT record (RFC 6891
 \[u00A7]7); one for an unusable OPT does not. A QUERY with no question (QDCOUNT
 0) is answered NOERROR only when it carries a COOKIE option (a cookie-only
 query, RFC 7873 \[u00A7]5.4: the client cookie and a new server cookie come
@@ -6730,6 +6732,18 @@ zones in memory are over the limit. A zone that is in memory is replaced there
 and in the store. With \fBstore none\fR the loader sends the serial, the
 settings and the name servers of such a zone; its old data is not served any
 more, and the next query reads it.
+.PP
+\fBA slow disk (0.8).\fR The records of a batch of changes are made durable at
+its end, with up to three \fBfsync()\fR calls. A changed or a new zone does not
+normally wait for that: it is served, and its NOTIFY sent, as soon as its data
+has come from the database. (On UFS a write to a file waits while the file is
+being synced, so now and then the data of a zone waits for one
+\fBfsync()\fR.) What waits is the word that the change is taken: the loader
+reads the next changes, and \fBkarictl reload <zone>\fR answers, when the
+records are on the disk. So on a disk that takes seconds for an \fBfsync()\fR, a
+change that comes right after another one is served some seconds later. The stop
+of the server makes everything durable once: up to nine \fBfsync()\fR calls,
+within the 120 seconds the server is given.
 .PP
 \fBThe state of the start (0.8).\fR The server has one state for the load of the
 database: \fBstarting\fR from the start of the Backend until the loader's first

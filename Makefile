@@ -2446,6 +2446,7 @@ set-version:
 	sh tools/set_version.sh $(V)
 
 clean: clean-fuzz coverage-clean
+	rm -f .kari-make.lock
 	rm -f $(TARGET) $(TLS_TARGET) $(CTRL_TARGET) $(CTRL_TARGET)-test $(CTRL_TARGET)-short ctrl_forge ctrl_bulk_client $(CTRL_TX_TARGET) $(CTRL_TX_TARGET)-test karidns-tls-asan karidns-tls-tsan $(DAG_TARGET) $(KARICTL_TARGET) karicheck karidns-signzone karidns-signzone-asan karidns-signzone-tsan test_zone_sign-tsan $(TAPSTAT_TARGET) $(TAPSTAT_OBJS) karidns-tapstat-asan bench_serialize bench_rrl $(OBJS) $(DAG_OBJS) $(KARICTL_OBJS)
 	@# karicheck's objects outside $(OBJS): an uninstrumented copy left here would be linked into the coverage build
 	rm -f src/zone/dns_zone_lint.o src/db/dns_db_checkproto.o karicheck-codelog test_coverage_sweep_tools-codelog

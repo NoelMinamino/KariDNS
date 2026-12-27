@@ -62,6 +62,11 @@ bool db_recon_idle(void);            /* everything posted is applied, and the ab
 void db_recon_post_begin(uint64_t batch_id, uint16_t view, uint32_t view_count, const char *vname, uint64_t count, bool force);
 void db_recon_post_page(const uint8_t *body, uint32_t len, uint32_t view_count);
 void db_recon_post_end(const kdb_manifest_end_t *e);
+/* the end of a batch: this thread makes the store's records durable (db_store_batch_end(), up to three fsync()s), so that the ingest thread goes on with bodies and queries meanwhile.  Needs the thread
+ * idle (db_recon_idle()).  A number for db_recon_commit_take(), 0: no thread, the caller does it itself.  What was asked for a stream that has ended meanwhile (db_recon_abort_stream()) may not be done */
+uint64_t db_recon_post_commit(void);
+/* is commit number seq over?  *rc: what db_store_batch_end() returned.  Over at the latest when db_recon_idle() is true, unless the stream was aborted or a page of it was bad */
+bool db_recon_commit_take(uint64_t seq, int *rc);
 /* the stream ended: what the ring holds and what this thread has not done of it is dropped, a pass that was open is forgotten (nothing is swept).  Does not wait: db_recon_idle() says when it is done. */
 void db_recon_abort_stream(void);
 /* the thread found a protocol error in what the loader sent (the reason, without bytes of the stream, in why): true once; the caller closes the stream (and the rest of the ring is dropped) */
