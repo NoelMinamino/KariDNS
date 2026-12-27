@@ -373,6 +373,23 @@ test('catch-up: signer zones without a state row, and zones that changed after t
     await t.db.dropState(b);
     await t.db.recordFailure(b, { error: 'x', nextDue: () => 5 });
     assert.deepEqual(await t.db.catchUp(), [a]);
+    // recordSigned(): the zone waits for nothing any more, and stays due as it was; a zone without a row is due at once
+    const st = (z) => ({ ...t.raw.prepare('SELECT signed_serial AS s, signed_generation AS g, next_due AS d FROM karidns_signer_state WHERE domain_id = ?').get(z) });
+    await t.db.markDue([a], 77);
+    assert.equal(await t.db.zoneGeneration(a), gen(a));
+    await t.db.recordSigned(a, 1, gen(a));
+    assert.deepEqual(st(a), { s: 1, g: gen(a), d: 77 });
+    assert.deepEqual(await t.db.catchUp(), []);
+    await t.db.dropState(b);
+    await t.db.recordSigned(b, 1, gen(b));
+    assert.deepEqual(st(b), { s: 1, g: gen(b), d: 0 });
+    assert.equal(await t.db.zoneGeneration(99999), 0);
+    // the zones whose reload had not worked, by their warning
+    await t.db.recordNotice(a, 'careful; the note: down');
+    await t.db.recordNotice(b, 'careful');
+    assert.deepEqual(await t.db.reloadsWaiting('the note: '), [{ domainId: a, zone: 'a.test', generation: gen(a), warning: 'careful; the note: down' }]);
+    t.db.noNotice = 'no column';
+    assert.deepEqual(await t.db.reloadsWaiting('the note: '), []);
   } finally { t.done(); }
 });
 

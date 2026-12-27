@@ -218,6 +218,16 @@ export class PgDb {
     if (!this.noNotice) await this.query('UPDATE karidns_signer_state SET last_warning = $2 WHERE domain_id = $1 AND last_warning IS DISTINCT FROM $2', [id, text]);
   }
 
+  // what the servers have applied (served.js): the newest reload request, and the row of every server
+  async lastReloadRequest() {
+    return Number((await this.query('SELECT coalesce(max(generation), 0)::text AS g FROM karidns_reload_requests')).rows[0].g);
+  }
+
+  async serverStatus() {
+    const r = await this.query('SELECT server_id, generation::text AS generation, ok, failed_zones FROM karidns_server_status ORDER BY server_id');
+    return r.rows.map((x) => ({ serverId: x.server_id, generation: Number(x.generation), ok: x.ok, failedZones: x.failed_zones }));
+  }
+
   // attempts + 1, the error, and the next time from the backoff for the new count; returns the count.  One statement (review W1-L2, 0.7): the advisory lock of the
   // zone is released when the run ends, before its result is recorded, so a SELECT and a later write would let the write of another instance in between and
   // overwrite it with a stale count.  The next times of the counts 1..RETRY_DUES go as one array (the backoff stops growing long before that) and the statement
