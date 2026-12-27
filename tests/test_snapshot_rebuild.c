@@ -2036,16 +2036,16 @@ static void rb_update_like(zone_db_entry_t *e, uint32_t serial) {
     pthread_mutex_unlock(&e->writer_lock);
 }
 
-/* the cleanup threads free the entries of the earlier tests meanwhile: wait until the totals stop moving */
+/* the cleanup threads free the entries of the earlier tests meanwhile: wait until the totals have not moved for 0.4 s (the thread of the old snapshots can be without a CPU for a while) */
 static void rb_settle(void) {
     zone_bytes_t a, b;
-    for (int i = 0; i < 100; i++) {
-        zone_retire_process(true);
-        zone_bytes_get(ZBYTES_OTHER, &a);
+    zone_bytes_get(ZBYTES_OTHER, &a);
+    for (int i = 0, same = 0; i < 100 && same < 8; i++) {
         usleep(50000);
         zone_retire_process(true);
         zone_bytes_get(ZBYTES_OTHER, &b);
-        if (a.previous == b.previous && a.retired == b.retired && a.resident == b.resident) return;
+        same = a.previous == b.previous && a.retired == b.retired && a.resident == b.resident ? same + 1 : 0;
+        a = b;
     }
 }
 
@@ -2275,9 +2275,12 @@ static void test_zone_rollback(void) {
     server_config_t *cfg2 = load_conf("options { };\n");
     zone_db_snapshot_t *snap2 = build(cfg2, false);
     release_zone_snapshot(snap2);
-    rb_settle();
     zone_bytes_t b9;
-    zone_bytes_get(ZBYTES_OTHER, &b9);
+    for (int i = 0; i < 20; i++) {
+        rb_settle();
+        zone_bytes_get(ZBYTES_OTHER, &b9);
+        if (b9.previous == 0 && b9.retired == 0) break;
+    }
     assert(b9.previous == 0 && b9.retired == 0);
     assert(zone_bytes_underflows() == 0);
     printf("  -> rollback: prev lifecycle, window, memory limit order, serial, refusals passed.\n");
