@@ -232,6 +232,12 @@ export class PgDb {
     return Number(r.rows[0].g);
   }
 
+  // a request of its own for a zone that was signed before (served.js): the servers say then what became of this zone.  -> its generation, or null without karidns_reload_requests
+  async requestReload(zone) {
+    if (this.noRequests) return null;
+    return Number((await this.query('INSERT INTO karidns_reload_requests (zone) VALUES ($1) RETURNING generation::text AS g', [zone])).rows[0].g);
+  }
+
   async zoneGeneration(id) {
     return Number((await this.query('SELECT generation::text AS g FROM karidns_zone_state WHERE domain_id = $1', [id])).rows[0]?.g ?? 0);
   }

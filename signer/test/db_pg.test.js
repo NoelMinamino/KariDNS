@@ -208,11 +208,14 @@ test('the state of a signature and its reload request are one statement; what th
   assert.equal(await db.recordSigned(2, 5, 42, 'a.test'), 12);
   assert.match(last(main)[0], /^WITH s AS \(INSERT INTO karidns_signer_state .*signed_generation = excluded\.signed_generation RETURNING domain_id\) INSERT INTO karidns_reload_requests/s);
   assert.deepEqual(last(main)[1], [2, 5, 42, 'a.test']);
+  assert.equal(await db.requestReload('a.test'), 12);
+  assert.deepEqual(last(main)[1], ['a.test']);
   assert.equal(await db.zoneGeneration(2), 9);
   assert.deepEqual(await db.reloadsWaiting('note'), [{ domainId: 2, zone: 'a.test', generation: 7, serial: 4, warning: 'x' }]);
   db.noNotice = 'no column';
   assert.deepEqual(await db.reloadsWaiting('note'), []);
   db.noRequests = true;
+  assert.equal(await db.requestReload('a.test'), null);
   assert.equal(await db.recordSigned(2, 5, 42, 'a.test'), null);
   assert.deepEqual(last(main)[1], [2, 5, 42]);
   assert.deepEqual(await db.serverStatus(), [{ serverId: 'ns1', generation: 11, ok: false, failedZones: 'a.test.: x' }]);

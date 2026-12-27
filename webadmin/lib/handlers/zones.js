@@ -249,18 +249,20 @@ export async function auditList(ctx) {
   };
 }
 
-// A row of karidns_server_status: the lines "zone: reason" (failed) and "held: zone" (the server serves the version before still: the zone waits for karidns-signer) of failed_zones that concern a zone the
-// principal has a grant on (a global master sees all).  state: ok, held (nothing failed, a zone waits) or failed, of the whole row
-const HELD = 'held: ';
+// A row of karidns_server_status: the lines "zone: reason" (failed), "held: zone" (the server serves the version before still: the zone waits for karidns-signer) and "pending: zone" (it has not read the zone yet) of
+// failed_zones that concern a zone the principal has a grant on (a global master sees all); "served: zone" is for the signer.  state: ok, pending (nothing failed or is held), held (nothing failed) or failed, of the
+// whole row
+const HELD = 'held: ', PENDING = 'pending: ', SERVED = 'served: ';
 function serverRow(ctx, ds, r) {
   const lines = String(r.failed_zones ?? '').split('\n').filter(Boolean);
   const seen = (z) => isGlobal(ctx.auth.grants) || zoneGrant(ctx.auth.grants, ds.schema, z.trim().toLowerCase().replace(/\.$/, '')) !== null;
-  const held = lines.filter((l) => l.startsWith(HELD)).map((l) => l.slice(HELD.length));
-  const failed = lines.filter((l) => !l.startsWith(HELD));
+  const of = (pre) => lines.filter((l) => l.startsWith(pre)).map((l) => l.slice(pre.length));
+  const held = of(HELD), pending = of(PENDING);
+  const failed = lines.filter((l) => ![HELD, PENDING, SERVED].some((p) => l.startsWith(p)));
   return {
     dataset: ds.name, server_id: r.server_id, generation: r.generation, applied_at: r.applied_at, ok: r.ok,
-    state: r.ok ? 'ok' : held.length > 0 && failed.length === 0 ? 'held' : 'failed',
-    failed_zones: failed.filter((l) => seen(l.split(':')[0])), held_zones: held.filter(seen),
+    state: r.ok ? 'ok' : failed.length > 0 || held.length + pending.length === 0 ? 'failed' : held.length > 0 ? 'held' : 'pending',
+    failed_zones: failed.filter((l) => seen(l.split(':')[0])), held_zones: held.filter(seen), pending_zones: pending.filter(seen),
   };
 }
 

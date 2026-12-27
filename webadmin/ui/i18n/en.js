@@ -540,6 +540,8 @@ export default {
   'servers.failed': 'some zones did not load',
   'servers.held': 'zones wait for the signer',
   'servers.waits': 'waits for the signer, the version before is served',
+  'servers.pending': 'zones are still being read',
+  'servers.reads': 'not read yet, the version before is served',
 
   // ---- M4: versions, templates, administration, audit
   'nav.templates': 'Templates',

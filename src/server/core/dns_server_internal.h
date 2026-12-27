@@ -1689,6 +1689,8 @@ bool dbreg_err_get(const char *view, const char *zone, uint32_t zid, char *out, 
 bool dbreg_err_get_st(const char *view, const char *zone, uint32_t zid, uint64_t stamp, char *out, size_t cap);
 /* the text of a zone for a caller that holds the registry lock (`karictl zonestatus`): the stamp of the store's record is looked up here (a cell that is being written: no sink text) */
 bool dbreg_err_get_locked(const char *view, const char *zone, uint32_t zid, char *out, size_t cap);
+/* ... for a caller that has the stamp of the store's record (gen, time) */
+bool dbreg_err_get_version(const char *view, const char *zone, uint32_t zid, uint64_t gen, uint64_t time, char *out, size_t cap);
 /* forget the zone's text in the memory ring (callable with the registry lock held); true: a sink is installed and dbreg_err_sink_clear(zid) is to follow once no lock is held */
 bool dbreg_err_forget(const char *view, const char *zone);
 void dbreg_err_sink_clear(uint32_t zid);

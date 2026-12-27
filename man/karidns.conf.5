@@ -1,4 +1,4 @@
-.TH KARIDNS.CONF 5 "2026-12-27" "KariDNS" "KariDNS Manual"
+.TH KARIDNS.CONF 5 "2026-12-28" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns.conf \- the configuration file of karidns(8)
@@ -5566,7 +5566,15 @@ reload did, except one of one zone with SQLite3 and the zone
 store). \fB\-force\fR also lets go of the mass-delete guard: for one zone use
 \fBreload <zone> force\fR. Each \fBpoll\-interval\fR the loader looks at the
 signer's state of the zones that wait, and reads those that are signed now: the
-signer's reload can have come before its state, or have been lost. Without
+signer's reload can have come before its state, or have been lost. \fBA zone
+that changes faster than it can be read stays at its old version\fR: when the
+server needs longer to read the signed zone (a big zone, a slow database) than
+it takes until the next change, each version it reads is out of date when it
+arrives, and the version before goes on being served, rightly signed, for as
+long as the changes come that fast (until its signatures expire). \fBkarictl
+dbstatus\fR names the zone as waiting for the signer most of the time, and with
+PostgreSQL the row of the server has \fBheld:\fR or \fBpending:\fR for it. Then
+change the zone less often, in fewer and bigger steps. Without
 \fBauto\-reload\fR nothing looks, so a reload reads a zone as it is there (with
 SQLite3 and the zone store a reload of one zone still holds it). When
 \fBauto\-reload\fR is switched off while a zone is held, it stays held until the
@@ -5738,24 +5746,34 @@ a failed zone. A request counts as applied only after every view that reads the
 schema was loaded; when the database cannot be read the same requests are read
 again at the next poll.
 .IP \(bu 2
-\fBWhat each server reports.\fR When the Backend has answered the zones of that
-reload, the loader writes one row to \fBkaridns_server_status\fR
-(\fBserver_id\fR, \fBgeneration\fR = the highest request applied,
-\fBapplied_at\fR, \fBok\fR, \fBfailed_zones\fR) in a \fBBEGIN READ
-WRITE ... COMMIT\fR of its own (an upsert on \fBserver_id\fR). \fBok\fR is false
-when any zone failed: one the loader could not read or convert (a record that
-does not parse) or one the Backend rejected; \fBfailed_zones\fR then has one
-\fBzone: reason\fR line per zone (at most 64 lines and 4 KiB, then \fB... and N
-more\fR; control characters, DEL and bytes above 0x7E are written as
-\fB\eDDD\fR). \fBok\fR is false as well while a zone of the requests is \fBheld
-for the signer\fR ("The signer's zones"; 0.8): a line \fBheld: <zone>\fR behind
-the failures says that the server serves the version before of it still. That is
-no failure and ends by itself: the row is written again, with the same
-\fBgeneration\fR, when the zone has been read. The outcome of the startup load
-is reported the same way when requests exist. \fBSELECT server_id, generation,
-ok, applied_at FROM karidns_server_status;\fR is the overview: a server that is
-down, or behind, keeps its older generation. "At the same time" means within
-seconds with visible status; it is not atomic.
+\fBWhat each server reports.\fR When the reload has been made and the Backend
+has said what became of its zones, the loader writes one row to
+\fBkaridns_server_status\fR (\fBserver_id\fR, \fBgeneration\fR = the highest
+request applied, \fBapplied_at\fR, \fBok\fR, \fBfailed_zones\fR) in a \fBBEGIN
+READ WRITE ... COMMIT\fR of its own (an upsert on \fBserver_id\fR). \fBok\fR is
+false when any zone failed: one the loader could not read or convert (a record
+that does not parse) or one the Backend rejected; \fBfailed_zones\fR then has
+one \fBzone: reason\fR line per zone (at most 64 lines and 4 KiB, then
+\fB... and N more\fR; control characters, DEL and bytes above 0x7E are written
+as \fB\eDDD\fR). \fB\fBok\fB is true only when the server has the version of
+every zone that was asked for, or a newer one\fR (0.8; before, it was true when
+the server had taken note of the change, and the zone itself was read a moment
+later). Until then a line behind the failures names each zone of which the
+server still serves the version before: \fBpending: <zone>\fR, it has not been
+read yet; \fBheld: <zone>\fR, it is \fBheld for the signer\fR ("The signer's
+zones"). Those are no failures and end by themselves: the row is written again,
+with the same \fBgeneration\fR, when they change (at most once a second while
+zones are left). A zone whose new version the server refused stays in the row,
+as \fBzone: reason\fR, until a version of it is accepted. The zones that a
+request named come first; when the row has no room for all, \fBpending: ... and
+N more\fR (or \fBheld: ...\fR, or \fB... and N more\fR) counts the others, and
+\fBserved: <zone>\fR says of the zones that were named last that they are
+here. A server that starts looks at all its zones and reports what is missing
+the same way when requests exist: with a million zones that look takes well
+under a second. \fBSELECT server_id, generation, ok, applied_at FROM
+karidns_server_status;\fR is the overview: a server that is down, or behind,
+keeps its older generation. "At the same time" means within seconds with visible
+status; it is not atomic.
 .IP \(bu 2
 \fBThe role.\fR \fBdb/karidns_loader_role.pgsql.sql\fR gives the loader role
 \fBSELECT\fR on \fBkaridns_reload_requests\fR (with the other \fBkaridns_*\fR
@@ -5774,10 +5792,10 @@ it (below).
 \fB\fBkarictl dbstatus\fB\fR shows, per view that has the tables, \fBreload
 requests (view v): server\-id ns1, last applied generation 7, ok yes, status
 written <time>, last error: none\fR (\fBok no\fR when a zone of the last reload
-failed or is held for the signer; \fBstatus written never\fR before the first
-write; the last error is the text of a failed read of the requests or write of
-the status). The loader reports this in the optional tags 6..11 of the
-\fBAUTO_STATUS\fR stream message (\fBdns_db_stream.h\fR).
+failed, is not read yet or is held for the signer; \fBstatus written never\fR
+before the first write; the last error is the text of a failed read of the
+requests or write of the status). The loader reports this in the optional tags
+6..11 of the \fBAUTO_STATUS\fR stream message (\fBdns_db_stream.h\fR).
 .IP \(bu 2
 \fBNot replicated:\fR Dynamic UPDATE (the changes are discarded when the zone
 reloads, as for file zones); a request cannot make a server do anything but

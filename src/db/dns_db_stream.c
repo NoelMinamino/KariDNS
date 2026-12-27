@@ -99,7 +99,7 @@ static const kdb_tspec_t sp_config[] = {
     S(KT_U64, KS_REQ, 0), S(KT_STR, KS_REQ | KS_NE, 32), S(KT_STR, 0, 64),
     { KT_NEST, 0, KDB_MAX_CONFIG_VIEWS, &td_cfg_view },
     S(KT_U32, KS_MAXV, 2147483647u), S(KT_U8, KS_MAXV, 100), S(KT_U32, KS_MAXV, 16), S(KT_U8, KS_MAXV, 1), S(KT_U8, KS_MAXV, 1), S(KT_U8, KS_MAXV, 1), S(KT_U8, KS_MAXV, 1), S(KT_U8, KS_MAXV, 1),
-    S(KT_U8, KS_MAXV, 1) };
+    S(KT_U8, KS_MAXV, 1), S(KT_U8, KS_MAXV, 1) };
 TDEF(td_config, "CONFIG", sp_config);
 static const kdb_tspec_t sp_reload_req[] = {
     S(KT_U64, KS_REQ, 0), S(KT_U8, KS_REQ | KS_MAXV, 1), S(KT_U16, KS_VIEW, 0), S(KT_NAME, 0, 0), S(KT_U8, KS_REQ | KS_MAXV, 1) };
@@ -136,6 +136,16 @@ static const kdb_tspec_t sp_hot_ack[] = { S(KT_U64, KS_REQ, 0), S(KT_U8, KS_REQ 
 TDEF(td_hot_ack, "HOT_ACK", sp_hot_ack);
 static const kdb_tspec_t sp_debug[] = { S(KT_U8, KS_REQ | KS_MAXV, 99) };
 TDEF(td_debug, "DEBUG", sp_debug);
+/* 0.8: which version of a zone the Backend answers from */
+static const kdb_tspec_t sp_ask_entry[] = { S(KT_I64, KS_REQ, 0), S(KT_NAME, KS_REQ, 0), S(KT_U64, KS_REQ, 0), S(KT_U64, KS_REQ, 0), S(KT_U8, KS_MASK, KDB_EF_STAMPED | KDB_EF_FORCE) };
+TDEF(td_ask_entry, "SERVED_ASK.ENTRY", sp_ask_entry);
+static const kdb_tspec_t sp_served_ask[] = { S(KT_U64, KS_REQ, 0), S(KT_STR, KS_REQ | KS_NE, 255), S(KT_U32, 0, 0), { KT_NEST, 0, KDB_SERVED_MAX, &td_ask_entry } };
+TDEF(td_served_ask, "SERVED_ASK", sp_served_ask);
+static const kdb_tspec_t sp_served_entry[] = {
+    S(KT_U8, KS_REQ | KS_MAXV, KDB_SV_N - 1), S(KT_STR, 0, 255), S(KT_I64, 0, 0), S(KT_NAME, 0, 0), S(KT_U64, 0, 0), S(KT_U64, 0, 0), S(KT_U8, KS_MAXV, KDB_EF_STAMPED) };
+TDEF(td_served_entry, "SERVED.ENTRY", sp_served_entry);
+static const kdb_tspec_t sp_served[] = { S(KT_U64, KS_REQ, 0), S(KT_U32, 0, 0), { KT_NEST, 0, KDB_SERVED_MAX, &td_served_entry } };
+TDEF(td_served, "SERVED", sp_served);
 
 /* 0.7 WP7a: the store protocol (the entries are claims of an untrusted loader: only their form is checked here) */
 static const kdb_tspec_t sp_manifest_begin[] = {
@@ -196,6 +206,7 @@ static const kdb_mdef_t mdefs[] = {
     { KDB_T_LOOKUP_RESULT, "LOOKUP_RESULT", KDB_FROM_LOADER, false, KDB_MAX_BODY, &td_lookup_result },
     { KDB_T_ZONE_IMAGE, "ZONE_IMAGE", KDB_FROM_LOADER, true, KDB_MAX_BODY, NULL },
     { KDB_T_ZONE_HOLD, "ZONE_HOLD", KDB_FROM_LOADER, false, KDB_MAX_BODY, &td_zone_hold },
+    { KDB_T_SERVED_ASK, "SERVED_ASK", KDB_FROM_LOADER, false, KDB_MAX_BODY, &td_served_ask },
     { KDB_T_CONFIG, "CONFIG", KDB_FROM_BACKEND, false, KDB_MAX_BODY, &td_config },
     { KDB_T_RELOAD_REQ, "RELOAD_REQ", KDB_FROM_BACKEND, false, KDB_MAX_BODY, &td_reload_req },
     { KDB_T_INVENTORY, "INVENTORY", KDB_FROM_BACKEND, false, KDB_MAX_BODY, &td_inventory },
@@ -205,6 +216,7 @@ static const kdb_mdef_t mdefs[] = {
     { KDB_T_FETCH_REQ, "FETCH_REQ", KDB_FROM_BACKEND, false, KDB_MAX_BODY, &td_fetch_req },
     { KDB_T_HOT_LIST, "HOT_LIST", KDB_FROM_BACKEND, false, KDB_MAX_BODY, &td_hot_list },
     { KDB_T_DEBUG, "DEBUG", KDB_FROM_BACKEND, false, KDB_MAX_BODY, &td_debug },
+    { KDB_T_SERVED, "SERVED", KDB_FROM_BACKEND, false, KDB_MAX_BODY, &td_served },
 };
 #define NMDEFS (sizeof(mdefs) / sizeof(mdefs[0]))
 
@@ -565,6 +577,27 @@ kdb_rc_t kdb_decode(const kdb_frame_t *fr, uint32_t vc, kdb_msg_t *m, char *why,
         if (m->u.zone_hold.source_id <= 0) FAIL(why, wl, KDB_E_RANGE, "ZONE_HOLD: a source id (tag 3) must be above 0");
         m->u.zone_hold.state = (uint8_t)V(4).u;
         break;
+    case KDB_T_SERVED_ASK:
+    case KDB_T_SERVED: {
+        const bool ask = fr->type == KDB_T_SERVED_ASK;
+        kdb_served_t *s = &m->u.served;
+        s->seq = V(1).u;
+        if (s->seq == 0) FAIL(why, wl, KDB_E_RANGE, "%s: seq 0", md->name);
+        if (ask) s->view = gstr(&V(2));
+        s->has_pos = ask ? V(3).present : V(2).present;
+        s->pos = s->has_pos ? (uint32_t)(ask ? V(3).u : V(2).u) : 0;
+        s->n_entries = nrep;
+        s->body = fr->body;
+        s->body_len = fr->len;
+        if (ask && s->has_pos == (nrep != 0)) FAIL(why, wl, KDB_E_RANGE, "SERVED_ASK: either a place to look from (tag 3) or entries (tag 4)");
+        kdb_iter_t it;
+        kdb_served_entry_t en;
+        uint32_t k = 0;
+        kdb_served_entries(m, &it);
+        while (ask ? kdb_served_ask_next(&it, &en) : kdb_served_next(&it, &en)) k++;
+        if (k != nrep) FAIL(why, wl, KDB_E_RANGE, "%s.ENTRY: an entry that cannot be read, or whose source id is not above 0", md->name);
+        break;
+    }
     case KDB_T_AUTO_STATUS:
         m->u.auto_status.n_entries = nrep;
         m->u.auto_status.body = fr->body;
@@ -606,6 +639,7 @@ kdb_rc_t kdb_decode(const kdb_frame_t *fr, uint32_t vc, kdb_msg_t *m, char *why,
         m->u.config.sigw_mark = V(11).present && V(11).u != 0;
         m->u.config.not_read = V(12).present && V(12).u != 0;
         m->u.config.catprod = V(13).present && V(13).u != 0;
+        m->u.config.served = V(14).present && V(14).u != 0;
         m->u.config.n_views = nrep;
         m->u.config.body = fr->body;
         m->u.config.body_len = fr->len;
@@ -785,6 +819,45 @@ static bool nest_next(kdb_iter_t *it, uint16_t tag, const kdb_tdef_t *sub, kdb_v
     }
     it->left = 0;
     return false;
+}
+
+void kdb_served_entries(const kdb_msg_t *m, kdb_iter_t *it) {
+    const bool ok = m->type == KDB_T_SERVED_ASK || m->type == KDB_T_SERVED;
+    it->p = ok ? m->u.served.body : NULL;
+    it->left = ok ? m->u.served.body_len : 0;
+    it->view_count = KDB_VIEWS_ANY;
+}
+
+bool kdb_served_ask_next(kdb_iter_t *it, kdb_served_entry_t *o) {
+    kdb_val_t vals[KDB_MAX_TAGS];
+    if (!nest_next(it, 4, &td_ask_entry, vals)) return false;
+    memset(o, 0, sizeof(*o));
+    o->has_zone = true;
+    o->source_id = (int64_t)V(1).u;
+    if (o->source_id <= 0) { it->left = 0; return false; }
+    gname(o->name, &V(2));
+    o->stamp_gen = V(3).u;
+    o->stamp_time = V(4).u;
+    o->stamped = V(5).present && (V(5).u & KDB_EF_STAMPED) != 0;
+    o->force = V(5).present && (V(5).u & KDB_EF_FORCE) != 0;
+    return true;
+}
+
+bool kdb_served_next(kdb_iter_t *it, kdb_served_entry_t *o) {
+    kdb_val_t vals[KDB_MAX_TAGS];
+    if (!nest_next(it, 3, &td_served_entry, vals)) return false;
+    memset(o, 0, sizeof(*o));
+    o->state = (uint8_t)V(1).u;
+    o->reason = gstr(&V(2));
+    o->has_zone = V(3).present && V(4).present && V(5).present && V(6).present;
+    if (!o->has_zone) return true;
+    o->source_id = (int64_t)V(3).u;
+    if (o->source_id <= 0) { it->left = 0; return false; }
+    gname(o->name, &V(4));
+    o->stamp_gen = V(5).u;
+    o->stamp_time = V(6).u;
+    o->stamped = V(7).present && (V(7).u & KDB_EF_STAMPED) != 0;
+    return true;
 }
 
 void kdb_auto_status_entries(const kdb_msg_t *m, kdb_iter_t *it) {
@@ -1144,7 +1217,7 @@ static bool sm_legal(const kdb_sm_t *sm, uint16_t t) {
     case KDB_S_AWAIT_HELLO: return t == KDB_T_HELLO;
     case KDB_S_READY:
         return (t == KDB_T_INVENTORY_REQ && !sm->inventory_req_seen && !sm->batch_seen) || t == KDB_T_BATCH_BEGIN ||
-               t == KDB_T_AUTO_STATUS || t == KDB_T_WARM_LIST || t == KDB_T_HOT_ACK;
+               t == KDB_T_AUTO_STATUS || t == KDB_T_WARM_LIST || t == KDB_T_HOT_ACK || t == KDB_T_SERVED_ASK;
     case KDB_S_IN_BATCH:
         if (sm->man_open) return t == KDB_T_MANIFEST || t == KDB_T_MANIFEST_END;       /* WP7a: inside a pass nothing but its pages and its end */
         return t == KDB_T_ZONE_BEGIN || t == KDB_T_ZONE_FAILED || t == KDB_T_ZONE_DELETE || t == KDB_T_PROFILE ||
@@ -1204,7 +1277,8 @@ kdb_rc_t kdb_sm_accept(kdb_sm_t *sm, const kdb_frame_t *fr, kdb_msg_t *m) {
     case KDB_T_AUTO_STATUS:
     case KDB_T_WARM_LIST:
     case KDB_T_HOT_ACK:
-        break;                                   /* B9, D1a step 7: informational, no state change */
+    case KDB_T_SERVED_ASK:
+        break;                                   /* B9, D1a step 7, 0.8: informational, no state change */
     case KDB_T_BATCH_BEGIN:
         sm->batch_seen = true;
         sm->batch_id = m->u.batch_begin.batch_id;

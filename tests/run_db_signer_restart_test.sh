@@ -66,7 +66,7 @@ fi
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/karidns_sigrst.XXXXXX") || exit 1
 chmod 755 "$T"
-SRV=""
+SRV=""; SRV2=""
 stop_server() {
     [ -n "$SRV" ] && kill -TERM "$SRV" 2>/dev/null
     i=0; while [ -n "$SRV" ] && [ $i -lt "$KARI_STOP_WAIT_TENTHS" ] && kill -0 "$SRV" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
@@ -76,6 +76,7 @@ stop_server() {
 if [ "$SIGNER_DB" = pg ]; then . "$ROOT/tests/db/pg_lib.sh"; fi
 cleanup() {
     stop_server
+    [ -n "$SRV2" ] && { kill -TERM "$SRV2"; wait "$SRV2"; } 2>/dev/null
     [ "$SIGNER_DB" = pg ] && pg_cleanup
     if [ -n "${KEEP:-}" ]; then echo "(kept $T)"; else rm -rf "$T"; fi
 }
@@ -162,6 +163,7 @@ change() {   # change NAME OLD-SERIAL NEW-SERIAL ADDRESS: somebody else changes 
 install -o root -g wheel -m 755 "$LOADER" "$T/kdl" 2>/dev/null || { cp "$LOADER" "$T/kdl"; chown 0:0 "$T/kdl"; chmod 755 "$T/kdl"; }
 PAUSE="$T/db/pause"
 FPAUSE="$T/db/fpause"
+FHOLD="$T/db/fhold"
 # the pauses of R7, R7b and R10 are switches of the test builds of the loader (KARIDNS_TEST_EVICT)
 has_pause() { grep -q KARIDNS_TEST_FETCH_PAUSE "$1" 2>/dev/null; }
 if ! has_pause "$LOADER" && [ "$LOADER" = ./karidns-dbloader ] && has_pause ./karidns-dbloader-evict; then
@@ -171,7 +173,7 @@ fi
 PAUSE_OK=0; has_pause "$LOADER" && PAUSE_OK=1
 SKIPS=0
 skip() { SKIPS=$((SKIPS + 1)); echo "  [SKIP] $1"; }
-printf '#!/bin/sh\nKARIDNS_SIGNER_STUCK_MS=%s; export KARIDNS_SIGNER_STUCK_MS\nKARIDNS_TEST_SIGW_PAUSE=%s; export KARIDNS_TEST_SIGW_PAUSE\nKARIDNS_TEST_FETCH_PAUSE=%s; export KARIDNS_TEST_FETCH_PAUSE\nexec %s "$@"\n' "${STUCK_MS:-2000}" "$PAUSE" "$FPAUSE" "$T/kdl" > "$T/karidns-dbloader"
+printf '#!/bin/sh\nKARIDNS_SIGNER_STUCK_MS=%s; export KARIDNS_SIGNER_STUCK_MS\nKARIDNS_TEST_SIGW_PAUSE=%s; export KARIDNS_TEST_SIGW_PAUSE\nKARIDNS_TEST_FETCH_PAUSE=%s; export KARIDNS_TEST_FETCH_PAUSE\nKARIDNS_TEST_FETCH_HOLD=%s; export KARIDNS_TEST_FETCH_HOLD\nexec %s "$@"\n' "${STUCK_MS:-2000}" "$PAUSE" "$FPAUSE" "$FHOLD" "$T/kdl" > "$T/karidns-dbloader"
 chown 0:0 "$T/karidns-dbloader"; chmod 755 "$T/karidns-dbloader"
 cat > "$T/karictl.conf" <<EOF
 socket "$T/ctl.sock";
@@ -473,6 +475,160 @@ ask() {   # ask ZONE: a reload of the zone without `force`: karictl, or (Postgre
 }
 srow() { sqv "SELECT ok || '|' || replace(failed_zones, chr(10), '~') FROM karidns_server_status"; }      # (PostgreSQL)
 wait_row() { i=0; while kari_poll i $(($2 * 10)) $(($2 + 60)); do srow | grep -q -- "$1" && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
+none_waits() { i=0; while kari_poll i $(($1 * 10)) $(($1 + 60)); do dbst | grep -q "waiting for the signer" || return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
+never_ok() {   # never_ok SECONDS: the row of the server does not say that the last request is done (0.8: the server has not the version it asked for)
+    i=0
+    while kari_poll i $(($1 * 5)) $(($1 + 60)); do
+        [ "$(sqv "SELECT count(*) FROM karidns_server_status WHERE ok AND generation >= (SELECT max(generation) FROM karidns_reload_requests)")" = 0 ] || return 1
+        sleep 0.2; i=$((i + 1))
+    done
+}
+stop_reads() {   # stop_reads FILE: the bodies that the loader reads for the server wait from now on ($FPAUSE: before the read, $FHOLD: when they have been read)
+    rm -f "$1.on"; : > "$1"; chmod 666 "$1"
+}
+wait_read() { i=0; while [ $i -lt 300 ] && [ ! -e "$1.on" ]; do sleep 0.1; i=$((i + 1)); done; [ -e "$1.on" ] && pass "the body of the zone is on its way ($2)" || fail "no read reached the test pause ($2)"; }
+next_sg() {   # next_sg ADDRESS: somebody changes sg.test, and the signer signs it
+    S=$(cur_serial sg.test); change sg.test "$S" $((S + 1)) "$1"; signed sg.test $((S + 1))
+}
+# 0.8: a reload is done when the server has the version, not when it has taken note of it: with bodies that are slow, are refused, or are of a version that is not signed
+run_bodies() {
+    DB_STORE=on; export DB_STORE
+    rm -rf "$T/store"
+    echo "== bodies: a reload is done when the server has the version"
+    if [ $PAUSE_OK != 1 ]; then skip "the loader has no test pauses (make karidns-dbloader-evict)"; return; fi
+    newdb
+    mkzone plain.test 10 192.0.2.10
+    addsigner sg.test 1 192.0.2.20
+    n=0; while [ $n -lt 70 ]; do mkzone "m$n.test" 1 192.0.2.40; n=$((n + 1)); done
+    conf ""; start_server
+    wait_ans www.sg.test 192.0.2.20 10 && wait_ans www.m69.test 192.0.2.40 30 && pass "the zones are served" || fail "the zones are not served"
+
+    if [ "$SIGNER_DB" != pg ]; then                        # karictl is what the signer has: its answer is the end of the reload
+        echo "== bodies, karictl: P0 a slow body"
+        stop_reads "$FHOLD"; next_sg 192.0.2.50
+        $KCTL reload sg.test > "$T/kc.out" 2>&1 & K=$!
+        wait_read "$FHOLD" P0
+        sleep 3
+        [ ! -s "$T/kc.out" ] && kill -0 $K 2>/dev/null && pass "karictl reload does not answer before the body is here" || fail "karictl reload answered: $(cat "$T/kc.out")"
+        rm -f "$FHOLD"; wait $K
+        grep -q "^OK zone sg.test.*applied" "$T/kc.out" && [ "$(qa www.sg.test)" = 192.0.2.50 ] && pass "...then it says applied, and the version is served" || fail "karictl reload: '$(cat "$T/kc.out")', served '$(qa www.sg.test)'"
+        for p in "P1 $FPAUSE before" "P2 $FHOLD after"; do
+            set -- $p
+            echo "== bodies, karictl: $1 a change $3 the body is read"
+            A=$(qa www.sg.test); stop_reads "$2"; next_sg 192.0.2.51
+            $KCTL reload sg.test > "$T/kc.out" 2>&1 & K=$!
+            wait_read "$2" "$1"
+            S=$(cur_serial sg.test); change sg.test "$S" $((S + 1)) 192.0.2.52
+            wait_dbst "^    waiting for the signer: 1 zone(s): sg.test$" 5
+            rm -f "$2"; wait $K
+            V=$(qa www.sg.test)
+            if grep -q "applied, serial $S" "$T/kc.out"; then [ "$V" = 192.0.2.51 ]; else grep -q "held for the signer\|^ERROR" "$T/kc.out" && [ "$V" = "$A" ]; fi \
+                && pass "karictl reload says what is served ($V): $(cat "$T/kc.out")" || fail "karictl reload: '$(cat "$T/kc.out")', served '$V'"
+            signed sg.test $((S + 1))
+            wait_ans www.sg.test 192.0.2.52 10 && pass "...and the change is served when it is signed" || fail "served: '$(qa www.sg.test)'"
+        done
+        echo "== bodies, karictl: P3 the version is refused"
+        sq "INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'TSIG-ALLOW-AXFR', 'nokey' FROM domains WHERE name = 'plain.test'"
+        OUT=$($KCTL reload plain.test 2>&1)
+        printf '%s\n' "$OUT" | grep -q "^ERROR.*plain.test" && pass "karictl reload says so: $OUT" || fail "karictl reload of a refused version: '$OUT'"
+        stop_server
+        return
+    fi
+
+    echo "== bodies: P0 a slow body"
+    stop_reads "$FHOLD"; next_sg 192.0.2.50; ask sg.test
+    wait_read "$FHOLD" P0
+    wait_row "^false|pending: sg.test.$" 10 && pass "karidns_server_status: pending" || fail "karidns_server_status: '$(srow)'"
+    never_ok 8 && pass "...for as long as the body is not here" || fail "the row says ok, and the server has '$(qa www.sg.test)'"
+    ask nozone.test
+    sleep 2
+    [ "$(srow)" = "false|pending: sg.test." ] && pass "...it alone, after the request of a zone that no database has" || fail "karidns_server_status: '$(srow)'"
+    rm -f "$FHOLD"
+    wait_row "^true|$" 10 && [ "$(qa www.sg.test)" = 192.0.2.50 ] && pass "...and ok when it is served" || fail "'$(srow)', served '$(qa www.sg.test)'"
+
+    for p in "P1 $FPAUSE before" "P2 $FHOLD after"; do
+        set -- $p
+        echo "== bodies: $1 a change $3 the body is read"
+        A=$(qa www.sg.test); stop_reads "$2"; next_sg 192.0.2.51; ask sg.test
+        wait_read "$2" "$1"
+        S=$(cur_serial sg.test); change sg.test "$S" $((S + 1)) 192.0.2.52
+        never_ok 5 && pass "the row does not say ok while the body is not here" || fail "the row says ok, and the server has '$(qa www.sg.test)'"
+        rm -f "$2"
+        i=0; while kari_poll i 100 60; do case "$(qa www.sg.test)/$(srow)" in "$A/false|held: sg.test."|"192.0.2.51/true|") break ;; esac; sleep 0.1; i=$((i + 1)); done
+        case "$(qa www.sg.test)/$(srow)" in "$A/false|held: sg.test."|"192.0.2.51/true|") pass "the row says what is served: $(qa www.sg.test), '$(srow)'" ;; *) fail "served '$(qa www.sg.test)' (before: $A), the row: '$(srow)'" ;; esac
+        signed sg.test $((S + 1))
+        wait_ans www.sg.test 192.0.2.52 10 && wait_row "^true|$" 10 && pass "...and ok when the change is signed and served" || fail "'$(srow)', served '$(qa www.sg.test)'"
+    done
+
+    echo "== bodies: P5 66 other zones are requested between the request and the change"
+    A=$(qa www.sg.test); stop_reads "$FHOLD"; next_sg 192.0.2.53; ask sg.test
+    wait_read "$FHOLD" P5
+    sq "INSERT INTO karidns_reload_requests (zone) SELECT 'm' || i || '.test' FROM ($(SERIES 66)) s"
+    sleep 2
+    S=$(cur_serial sg.test); change sg.test "$S" $((S + 1)) 192.0.2.54
+    never_ok 4 && pass "the row does not say ok" || fail "the row says ok, and the server has '$(qa www.sg.test)'"
+    rm -f "$FHOLD"
+    wait_row "^false|held: sg.test.$" 20 && [ "$(qa www.sg.test)" = "$A" ] && pass "...then it names sg.test alone, which is held" || fail "'$(srow)', served '$(qa www.sg.test)'"
+    signed sg.test $((S + 1))
+    wait_row "^true|$" 10 && [ "$(qa www.sg.test)" = 192.0.2.54 ] && pass "...until it is signed" || fail "'$(srow)', served '$(qa www.sg.test)'"
+
+    echo "== bodies: P3 the version is refused"
+    sq "INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'TSIG-ALLOW-AXFR', 'nokey' FROM domains WHERE name = 'plain.test'"
+    ask plain.test
+    wait_row "^false|plain.test.: ." 10 && pass "the row says why: '$(srow)'" || fail "karidns_server_status: '$(srow)'"
+    ask m1.test; sleep 2
+    srow | grep -q "^false|plain.test.: ." && pass "...also after the request of another zone" || fail "karidns_server_status: '$(srow)'"
+    sq "DELETE FROM domainmetadata WHERE kind = 'TSIG-ALLOW-AXFR'"; ask plain.test
+    wait_row "^true|$" 10 && pass "...and ok when it is mended" || fail "karidns_server_status: '$(srow)'"
+
+    echo "== bodies: the loader, then the server, are started again while a body is on its way"
+    stop_reads "$FHOLD"; next_sg 192.0.2.55; ask sg.test
+    wait_read "$FHOLD" "the loader is killed"
+    L=$(loader_pid); [ -n "$L" ] && kill -9 "$L"
+    never_ok 6 && pass "the row does not say ok" || fail "the row says ok, and the server has '$(qa www.sg.test)'"
+    wait_row "^false|pending: sg.test.$" 15 && pass "the new loader names the zone" || fail "karidns_server_status: '$(srow)'"
+    rm -f "$FHOLD"
+    wait_row "^true|$" 15 && [ "$(qa www.sg.test)" = 192.0.2.55 ] && pass "...until it is served" || fail "'$(srow)', served '$(qa www.sg.test)'"
+    stop_server; next_sg 192.0.2.56; ask sg.test
+    stop_reads "$FHOLD"; start_server
+    wait_row "^false|pending: sg.test.$" 15 && never_ok 4 && pass "a server that starts names the zone it has an older version of" || fail "karidns_server_status: '$(srow)'"
+    rm -f "$FHOLD"
+    wait_row "^true|$" 15 && [ "$(qa www.sg.test)" = 192.0.2.56 ] && pass "...until it is served" || fail "'$(srow)', served '$(qa www.sg.test)'"
+
+    echo "== bodies: every zone is requested, and a zone is deleted meanwhile"
+    stop_reads "$FHOLD"
+    sq "UPDATE records SET content = '192.0.2.42' WHERE type = 'A' AND name LIKE 'www.m%.test'"
+    sq "INSERT INTO karidns_reload_requests DEFAULT VALUES"
+    wait_read "$FHOLD" "every zone"
+    wait_row "^false|.*pending: m[0-9]*.test.*pending: \.\.\. and [0-9]* more$" 15 && never_ok 3 && pass "the row names the zones that are not here, as many as it has room for" || fail "karidns_server_status: '$(srow)'"
+    ask m0.test; sleep 2
+    srow | grep -q "^false|pending: m0.test." && pass "...the one that is asked for by name first" || fail "karidns_server_status: '$(srow)'"
+    sq "DELETE FROM records WHERE domain_id = (SELECT id FROM domains WHERE name = 'm5.test')"; sq "DELETE FROM domains WHERE name = 'm5.test'"
+    rm -f "$FHOLD"
+    wait_row "^true|$" 30 && [ "$(qa www.m0.test)$(qa www.m69.test)" = 192.0.2.42192.0.2.42 ] && pass "...and ok when all are here" || fail "'$(srow)', served '$(qa www.m0.test)' '$(qa www.m69.test)'"
+    stop_server
+
+    echo "== bodies: two servers on the database, the first with two views of it"
+    sq "DELETE FROM karidns_server_status"
+    PORT2=$(kari_port 1 $((PORT + 1)))
+    sed -e "s#\"$T/store\"#\"$T/store2\"#" -e "s#ctl\.sock#ctl2.sock#" -e "s#port $PORT;#port $PORT2;#" -e "s#loader-path \"[^\"]*\"#loader-path \"$T/kdl\"#" -e 's#database {#database { server-id "two";#' "$T/s.conf" > "$T/s2.conf"
+    sed -i.bak 's#database {#database { server-id "one";#' "$T/s.conf"
+    printf 'view "a" { match-clients { 127.0.0.9; }; };\nview "b" { match-clients { any; }; };\n' >> "$T/s.conf"
+    rm -rf "$T/store"; start_server
+    "$KARIDNS" -c "$T/s2.conf" -f > "$T/srv2.log" 2>&1 & SRV2=$!
+    kari_wait_log "$T/srv2.log" "\[DB\] initial load complete" 30
+    wait_ans www.sg.test 192.0.2.56 20
+    rows() { sqv "SELECT string_agg(server_id || '|' || ok || '|' || replace(failed_zones, chr(10), '~'), ' ' ORDER BY server_id) FROM karidns_server_status WHERE generation = (SELECT max(generation) FROM karidns_reload_requests)"; }
+    wait_rows() { i=0; while kari_poll i $(($2 * 10)) $(($2 + 60)); do [ "$(rows)" = "$1" ] && return 0; sleep 0.1; i=$((i + 1)); done; return 1; }
+    wait_rows "one|true| two|true|" 20 && pass "both report that they have every zone" || fail "the rows: '$(rows)'"
+    stop_reads "$FHOLD"; next_sg 192.0.2.57; ask sg.test
+    wait_read "$FHOLD" "of the first server"
+    wait_rows "one|false|pending: sg.test.~pending: sg.test. two|true|" 15 && pass "one has the version in neither view, the other has it" || fail "the rows: '$(rows)'"
+    rm -f "$FHOLD"
+    wait_rows "one|true| two|true|" 15 && [ "$(qa www.sg.test)" = 192.0.2.57 ] && pass "...then both have it" || fail "the rows: '$(rows)', served '$(qa www.sg.test)'"
+    kill -TERM $SRV2; wait $SRV2 2>/dev/null; SRV2=""
+    stop_server
+}
 run_hold() {   # run_hold on|none
     DB_STORE=$1; export DB_STORE
     rm -rf "$T/store"
@@ -505,7 +661,7 @@ run_hold() {   # run_hold on|none
     echo "== store $1: H2 the signer writes its state, and no reload comes after it"
     signed sg.test 2
     wait_ans www.sg.test 192.0.2.21 10 && pass "the loader looks at the held zone again: the signed version is served" || fail "a signed zone stays held (got '$(qa www.sg.test)')"
-    wait_dbst "waiting for the signer" 1 && { fail "the zone still waits"; dbst | sed 's/^/         /'; } || pass "...and nothing waits"
+    none_waits 10 && pass "...and nothing waits" || { fail "the zone still waits"; dbst | sed 's/^/         /'; }
     [ "$SIGNER_DB" = pg ] && { wait_row "^true|$" 10 && pass "karidns_server_status: ok again" || fail "karidns_server_status: '$(srow)'"; }
 
     echo "== store $1: H3 force"
@@ -609,6 +765,7 @@ if [ "${SIGNER_HOLD:-}" = on ]; then
     NAME=run_db_signer_hold_test; [ "$SIGNER_DB" = pg ] && NAME=run_db_signer_hold_pg_test
     run_hold none
     run_hold on
+    run_bodies
 else
 run_mode none
 run_mode on

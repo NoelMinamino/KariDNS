@@ -6828,6 +6828,12 @@ static bool scan_wants(int64_t sid) {
     return false;
 }
 
+/* 0.8: what the server says of the version (gen, time) of the zone sid (KDB_SV_*); gen 0: of the version its record wants */
+static int sv_is(int64_t sid, const char *name, uint64_t gen, uint64_t time, bool force) {
+    const db_served_ask_t a = { .source_id = sid, .name = name, .stamped = gen != 0, .force = force, .gen = gen, .time = time };
+    char why[200];
+    return db_store_served("default", &a, why, sizeof(why));
+}
 /* phase 12 (0.7, signer-wait with the store): an upsert with KDB_EF_HOLD.  A zone the store has an image of keeps it (the new stamp is recorded with STORE_F_SIGNER_HELD, nothing is asked for, no
  * answer); a zone it does not have is read as it is (asked for, and a ZONE_RESULT with its source id says the loader it does not wait); the version it has is nothing to wait for (UNCHANGED with the
  * source id).  An upsert without the flag releases a held record (asked for, the image of the new body clears the flag); a held record is not wanted by the scan until a loader connects again
@@ -6866,10 +6872,10 @@ static int run_signer_hold(const char *dir) {
     g_query_bg_fetch = no_bg_fetch;
     g_query_bg_attach = no_bg_fetch;
     kdb_enc_begin(&e, KDB_T_HELLO);
-    kdb_enc_u16(&e, 1, KDB_VERSION); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, (KDB_FEAT_STORE) | KDB_FEAT_IMAGE); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
+    kdb_enc_u16(&e, 1, KDB_VERSION); kdb_enc_str(&e, 2, "test-loader"); kdb_enc_str(&e, 3, "sqlite3"); kdb_enc_u32(&e, 4, 4242); kdb_enc_u32(&e, 5, (KDB_FEAT_STORE) | KDB_FEAT_SERVED | KDB_FEAT_IMAGE); kdb_enc_u32(&e, 6, ZONE_IMAGE_VERSION);
     kdb_enc_end(&e);
     ch_send(a[0], &e);
-    CHECK(ch_next(&mainc, &m, ANSWER_WAIT_MS) && m.type == KDB_T_CONFIG && m.u.config.store_proto);
+    CHECK(ch_next(&mainc, &m, ANSWER_WAIT_MS) && m.type == KDB_T_CONFIG && m.u.config.store_proto && m.u.config.served);
     CHECK(ch_next(&mainc, &m, ANSWER_WAIT_MS) && m.type == KDB_T_DEBUG);
     store_zone_t z;
     rq_t rq[16];
@@ -6893,6 +6899,11 @@ static int run_signer_hold(const char *dir) {
     CHECK(n == 1 && rq_find(rq, n, nh));
     if (n == 1) send_zone(f[0], &e, nh, 1, rq[0].id, p_sid(ZH));
     CHECK(wait_rec(st, rh, STORE_STATE_STORED, 1, 1, false, 10000));
+    /* 0.8: installed is the version of the image: not a newer one, not another one with its generation, no other zone */
+    CHECK(sv_is(p_sid(ZH), nh, 1, 10, false) == KDB_SV_SERVED && sv_is(p_sid(ZH), nh, 1, 10, true) == KDB_SV_SERVED && sv_is(p_sid(ZH), nh, 0, 0, false) == KDB_SV_SERVED);
+    CHECK(sv_is(p_sid(ZH), nh, 2, 20, false) == KDB_SV_PENDING && sv_is(p_sid(ZH), nh, 1, 11, false) == KDB_SV_PENDING);
+    CHECK(sv_is(p_sid(ZN), nn, 1, 10, false) == KDB_SV_NONE && sv_is(p_sid(ZN), nh, 1, 10, false) == KDB_SV_NONE);
+
 
     /* -- held: H with the stamp (2,20) keeps its image; N (new to the store) is read as it is and answered */
     memset(c, 0, sizeof(c));
@@ -6910,6 +6921,29 @@ static int run_signer_hold(const char *dir) {
     CHECK(wait_rec(st, rn, STORE_STATE_STORED, 1, 1, false, 10000));
     CHECK(zrec(st, rh, &z) && z.state == STORE_STATE_STORED && z.serial == 1 && z.stamp_gen == 2 && z.stamp_time == 20 && (z.flags & STORE_F_SIGNER_HELD) && !(z.flags & STORE_F_STALE));
     CHECK(!scan_wants(p_sid(ZH)));                                      /* (held for this loader: the scan passes it) */
+    /* 0.8: H has the version (1,10), and (2,20) is held; a body that was asked for by force is not the image of before */
+    CHECK(sv_is(p_sid(ZH), nh, 1, 10, false) == KDB_SV_SERVED && sv_is(p_sid(ZH), nh, 1, 10, true) == KDB_SV_HELD);
+    CHECK(sv_is(p_sid(ZH), nh, 2, 20, false) == KDB_SV_HELD && sv_is(p_sid(ZH), nh, 0, 0, false) == KDB_SV_HELD && sv_is(p_sid(ZH), nh, 3, 30, false) == KDB_SV_PENDING);
+    /* ... the same as questions of the loader: of zones, of every zone; a view that is not configured is "not yet" */
+    for (int q = 0; q < 3; q++) {
+        kdb_enc_begin(&e, KDB_T_SERVED_ASK);
+        kdb_enc_u64(&e, 1, 70 + (uint64_t)q); kdb_enc_str(&e, 2, q == 2 ? "gone" : "default");
+        if (q == 1) kdb_enc_u32(&e, 3, 0);
+        for (int k = 0; k < 2 && q != 1; k++) {
+            kdb_enc_nest_begin(&e, 4);
+            kdb_enc_i64(&e, 1, p_sid(ZH)); kdb_enc_name(&e, 2, nh); kdb_enc_u64(&e, 3, 1 + (uint64_t)k); kdb_enc_u64(&e, 4, 10 + 10 * (uint64_t)k); kdb_enc_u8(&e, 5, KDB_EF_STAMPED);
+            kdb_enc_nest_end(&e);
+        }
+        kdb_enc_end(&e);
+        ch_send(a[0], &e);
+        CHECK(ch_next(&mainc, &m, ANSWER_WAIT_MS) && m.type == KDB_T_SERVED && m.u.served.seq == 70 + (uint64_t)q && m.u.served.n_entries == (q == 1 ? 1u : 2u) && !m.u.served.has_pos);
+        kdb_iter_t it;
+        kdb_served_entry_t en;
+        kdb_served_entries(&m, &it);
+        CHECK(kdb_served_next(&it, &en) && en.state == (q == 0 ? KDB_SV_SERVED : q == 1 ? KDB_SV_HELD : KDB_SV_PENDING) && en.has_zone == (q == 1));
+        if (q == 1) CHECK(en.source_id == p_sid(ZH) && strcmp(en.name, nh) == 0 && en.stamped && en.stamp_gen == 2 && en.stamp_time == 20);
+        else CHECK(kdb_served_next(&it, &en) && en.state == (q == 0 ? KDB_SV_HELD : KDB_SV_PENDING));
+    }
 
     /* -- again: H with the same stamp stays held (no answer, nothing asked for); N with the version it has is nothing to wait for (UNCHANGED) */
     p_batch_begin(a[0], &e, bid, KDB_BATCH_AUTO, 0);
@@ -6928,11 +6962,39 @@ static int run_signer_hold(const char *dir) {
     p_batch_end(a[0], &e, bid++, 1, 0);
     CHECK(p_result_holds(&mainc, &m, STORE_IO_WAIT_MS, bid - 1, hs, hst, 8) == 0);
     CHECK(zrec(st, rh, &z) && (z.flags & STORE_F_STALE) && !(z.flags & STORE_F_SIGNER_HELD));
+    CHECK(sv_is(p_sid(ZH), nh, 1, 10, false) == KDB_SV_SERVED && sv_is(p_sid(ZH), nh, 2, 20, false) == KDB_SV_PENDING);
     n = rq_collect_q(&fetchc, rq, 16, 10000, 300);
     CHECK(n == 1 && rq_find(rq, n, nh));
     if (n == 1) send_zone(f[0], &e, nh, 2, rq[0].id, p_sid(ZH));
     CHECK(wait_rec(st, rh, STORE_STATE_STORED, 2, 2, false, 10000));
     CHECK(zrec(st, rh, &z) && !(z.flags & STORE_F_SIGNER_HELD));
+
+    CHECK(sv_is(p_sid(ZH), nh, 2, 20, false) == KDB_SV_SERVED && sv_is(p_sid(ZH), nh, 1, 10, false) == KDB_SV_SERVED);
+
+    /* -- 0.8: the database is exchanged, or set back: the generation of the zone goes down, (1,99), and up again, (5,500), and both versions are held.  The image of (2,20) is of the other count: it is no
+     *    answer to (2,200), which it would be by its number */
+    for (int k = 0; k < 2; k++) {
+        c[0].hold = true;
+        c[0].gen = k ? 5 : 1;
+        c[0].time = k ? 500 : 99;
+        p_batch_begin(a[0], &e, bid, KDB_BATCH_AUTO, 0);
+        p_changes(a[0], &e, bid, ++cur, true, c, 1);
+        p_batch_end(a[0], &e, bid++, 1, 0);
+        CHECK(p_result_holds(&mainc, &m, STORE_IO_WAIT_MS, bid - 1, hs, hst, 8) == 0);
+        CHECK(zrec(st, rh, &z) && (z.flags & STORE_F_SIGNER_HELD) && (z.flags & STORE_F_IMG_OTHER) && z.stamp_gen == c[0].gen);
+        CHECK(sv_is(p_sid(ZH), nh, 1, 99, false) == KDB_SV_HELD && sv_is(p_sid(ZH), nh, 2, 200, false) == (k ? KDB_SV_HELD : KDB_SV_PENDING));
+    }
+    /* ... until the next image: (6,600) is read, then (7,700) is held */
+    c[0].hold = false; c[0].gen = 6; c[0].time = 600;
+    p_batch_begin(a[0], &e, bid, KDB_BATCH_AUTO, 0);
+    p_changes(a[0], &e, bid, ++cur, true, c, 1);
+    p_batch_end(a[0], &e, bid++, 1, 0);
+    CHECK(p_result_holds(&mainc, &m, STORE_IO_WAIT_MS, bid - 1, hs, hst, 8) == 0);
+    n = rq_collect_q(&fetchc, rq, 16, 10000, 300);
+    CHECK(n == 1 && rq_find(rq, n, nh) && sv_is(p_sid(ZH), nh, 6, 600, false) == KDB_SV_PENDING);
+    if (n == 1) send_zone(f[0], &e, nh, 2, rq[0].id, p_sid(ZH));
+    CHECK(wait_rec(st, rh, STORE_STATE_STORED, 2, 6, false, 10000));
+    CHECK(zrec(st, rh, &z) && !(z.flags & (STORE_F_STALE | STORE_F_SIGNER_HELD)) && sv_is(p_sid(ZH), nh, 6, 600, false) == KDB_SV_SERVED);
 
     /* -- held again (3,30), then a new loader: the held record is wanted by the scan (the version is read as it is) */
     c[0].hold = true;
