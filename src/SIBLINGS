@@ -570,6 +570,8 @@ tests/fuzz/fuzz_ctrl_json.c
 tests/fuzz/fuzz_ctrl_admin.c
 tests/fuzz/fuzz_ctrl_kcw_backend.c
 tests/fuzz/fuzz_ctrl_kcw_daemon.c
+tests/fuzz/fuzz_ctrl_kcr_backend.c
+tests/fuzz/fuzz_ctrl_kcr_daemon.c
 src/lib/dns_ctrl_admin.h
 src/server/core/dns_ctrl_sup.c
 src/server/core/dns_ctrl_sup.h
