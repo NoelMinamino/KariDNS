@@ -35,6 +35,8 @@
 #endif
 
 #include "dns_server_internal.h"
+#include "dns_update_queue.h"
+#include "dns_long_work.h"
 #include "dns_tls_link.h"
 #include "dns_park.h"
 #include "dns_snapshot_rcu.h"
@@ -1012,6 +1014,166 @@ static void test_tcp_rest_hand_over(void) {
     for (int i = 0; i < MAX_TCP_CLIENTS; i++) assert((all[i] = tcp_ctx_alloc()) != NULL);
     for (int i = 0; i < MAX_TCP_CLIENTS; i++) tcp_ctx_free(all[i]);
     printf("  -> the hand-over to the worker passed.\n");
+}
+
+/* 0.8: the answer of an UPDATE leaves from the thread that did it, and the connection is closed or goes back to its worker (tcp_update_answer()) */
+/* 0.8: a long work pauses while a query needs the CPU, and only then */
+extern bool queries_need_cpu(long_work_t *w);
+static void test_queries_need_cpu(void) {
+    printf("[TEST] Server Core: does a query need the CPU of a long work...\n");
+    static worker_ctx_t ctx[3];
+    const int workers = g_num_workers, count = atomic_load(&g_worker_count), udp = g_be_udp_count;
+    worker_ctx_t *const ctxs = atomic_load(&g_worker_ctxs);
+    tls_shm_t *const shm = g_tls_shm;
+    int kq[2], sv[2];
+    struct kevent ev[4];
+    const struct timespec none = { 0, 0 };
+    assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0);
+    for (int i = 0; i < 2; i++) {
+        assert((kq[i] = kqueue()) >= 0);
+        tcp_rest_register(i, kq[i]);
+    }
+    EV_SET(&ev[0], sv[0], EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    assert(kevent(kq[1], ev, 1, NULL, 0, NULL) == 0);
+    g_num_workers = 2;
+    g_be_udp_count = 1;
+    g_tls_shm = NULL;
+    atomic_store(&g_worker_ctxs, ctx);
+    atomic_store(&g_worker_count, 3);
+#define TAKE_ALL() do { for (int i_ = 0; i_ < 2; i_++) while (kevent(kq[i_], NULL, 0, ev, 4, &none) > 0) { } } while (0)
+    long_work_t w = { 0 };
+    queries_watch(&w);
+    assert(w.give_way == queries_need_cpu);
+    TAKE_ALL();
+    assert(w.give_way(&w));                  /* the first time always */
+    atomic_store(&ctx[0].query_count, 7);    /* (the query that brought the work) */
+    for (int i = 0; i < 3; i++) assert(!w.give_way(&w));
+    /* something that a worker has not taken: also the last one of them */
+    assert(send(sv[1], "q", 1, 0) == 1);
+    for (int i = 0; i < 3; i++) assert(w.give_way(&w));
+    TAKE_ALL();
+    assert(!w.give_way(&w));
+    /* a query of any worker, of the thread of DNS over TLS too, and for a while after it */
+    for (int i = 0; i < 3; i++) {
+        atomic_fetch_add(&ctx[i].query_count, 1);
+        const int64_t t0 = dns_mono_ms();
+        int64_t t;
+        assert(w.give_way(&w) && w.until_ms >= t0 + 100);
+        while (w.give_way(&w)) usleep(1000);
+        t = dns_mono_ms() - t0;
+        assert(t >= 100 && w.until_ms <= t0 + t);
+    }
+    /* a worker that has given up its kqueue is not asked */
+    assert(send(sv[1], "q", 1, 0) == 1 && w.give_way(&w));
+    tcp_rest_take(1, kq[1], true);
+    assert(!w.give_way(&w));
+    /* where another process reads the queries: always */
+    static tls_shm_t tls;
+    g_tls_shm = &tls;
+    assert(!w.give_way(&w));
+    atomic_store(&tls.active, 1);
+    assert(w.give_way(&w));
+    atomic_store(&tls.active, 0);
+    assert(!w.give_way(&w));
+    g_be_udp_count = 0;
+    assert(w.give_way(&w));
+#undef TAKE_ALL
+    tcp_rest_take(0, kq[0], true);
+    for (int i = 0; i < 2; i++) {
+        close(kq[i]);
+        close(sv[i]);
+    }
+    g_num_workers = workers;
+    g_be_udp_count = udp;
+    g_tls_shm = shm;
+    atomic_store(&g_worker_ctxs, ctxs);
+    atomic_store(&g_worker_count, count);
+}
+
+static void test_tcp_update_answer(void) {
+    printf("[TEST] Server Core: the answer of an update, and its connection after it...\n");
+    enum { W = 3, WHOLE = 100, LARGE = 65000 };
+    static uint8_t full[sizeof(udp_ipc_t) + LARGE], in[LARGE + 2];
+    uint8_t *const msg = full + sizeof(udp_ipc_t);
+    for (int i = 0; i < LARGE; i++) msg[i] = (uint8_t)(i * 7);
+    assert(tcp_pool_init());
+    const int clients0 = atomic_load(&g_tcp_clients);
+    const int kq = kqueue();
+    assert(kq >= 0);
+    tcp_rest_register(W, kq);
+    struct kevent ev[4];
+    struct timespec ts = { 5, 0 }, none = { 0, 0 };
+    assert(kevent(kq, NULL, 0, ev, 1, &ts) == 1);
+    /* len, keep, the client has gone, the worker takes none: what becomes of it */
+    enum { CLOSED, READS, WRITES };
+    static const struct { int len; bool keep, gone, no_worker; int then; } c[] = {
+        { WHOLE, true, false, false, READS }, { WHOLE, false, false, false, CLOSED }, { DNS_NR_DROP, true, false, false, READS }, { 0, false, false, false, CLOSED },
+        { LARGE, true, false, false, WRITES }, { LARGE, false, false, false, WRITES }, { WHOLE, true, true, false, CLOSED },
+        { WHOLE, true, false, true, CLOSED }, { LARGE, true, false, true, CLOSED },
+    };
+    for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        int sv[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        assert(fcntl(sv[0], F_SETFL, O_NONBLOCK) == 0);
+        const int buf = 8192;                /* (never room for the large one) */
+        assert(setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf)) == 0 && setsockopt(sv[1], SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf)) == 0);
+        inc_tcp_clients();
+        tcp_stream_ctx_t *const t = tcp_ctx_alloc();
+        assert(t);
+        t->fd = sv[0];
+        t->state = TCP_STATE_READ_BODY;      /* (as the message left it) */
+        t->accumulated = t->msg_len = 50;
+        if (c[i].gone) close(sv[1]);
+        if (c[i].no_worker) tcp_rest_take(W, kq, true);
+        update_place_t p = { .tcp = t, .tcp_w = W, .tcp_limit_ms = 4000 };
+        const int64_t t0 = dns_mono_ms();
+        tcp_update_answer(&p, full, c[i].len, c[i].keep);
+        size_t got = 0;
+        if (c[i].then == CLOSED) {
+            assert(atomic_load(&g_tcp_clients) == clients0);
+            assert(kevent(kq, NULL, 0, ev, 1, &none) == 0);      /* (the worker is not told) */
+        } else {
+            assert(kevent(kq, NULL, 0, ev, 1, &ts) == 1 && ev[0].ident == TCP_REST_IDENT);
+            assert(t->idle_deadline_ms >= t0 + 4000 && t->idle_deadline_ms <= dns_mono_ms() + 4000);
+            if (c[i].then == READS) {
+                assert(t->state == TCP_STATE_READ_LEN && t->accumulated == 0 && t->msg_len == 0);
+                assert(write(sv[1], "x", 1) == 1);              /* (before the worker watches it: found all the same) */
+                tcp_rest_take(W, kq, false);
+                assert(kevent(kq, NULL, 0, ev, 4, &ts) == 1 && ev[0].filter == EVFILT_READ && ev[0].udata == t && ev[0].ident == (uintptr_t)sv[0]);
+            } else {
+                assert(t->state == TCP_STATE_WRITE && t->close_after == !c[i].keep && t->out_len == LARGE + 2 && t->out_off < LARGE);
+                tcp_rest_take(W, kq, false);
+                while (t->state == TCP_STATE_WRITE) {
+                    const ssize_t n = recv(sv[1], in + got, sizeof(in) - got, 0);
+                    assert(n > 0);
+                    got += (size_t)n;
+                    assert(tcp_rest_send(t) >= 0);
+                }
+            }
+            struct kevent del;
+            EV_SET(&del, sv[0], EVFILT_TIMER, EV_DELETE, 0, 0, NULL);
+            assert(kevent(kq, &del, 1, NULL, 0, NULL) == 0);
+            close(sv[0]);
+            dec_tcp_clients();
+            tcp_ctx_free(t);
+            while (kevent(kq, NULL, 0, ev, 4, &none) > 0) {}
+        }
+        if (!c[i].gone) {
+            for (ssize_t n; got < sizeof(in) && (n = recv(sv[1], in + got, sizeof(in) - got, 0)) > 0;) got += (size_t)n;
+            if (c[i].len <= 0) assert(got == 0);
+            else if (c[i].then != CLOSED || c[i].len == WHOLE) assert(got == (size_t)c[i].len + 2 && in[0] == c[i].len >> 8 && in[1] == (c[i].len & 255) && memcmp(in + 2, msg, (size_t)c[i].len) == 0);
+            else assert(got > 0 && got < (size_t)c[i].len);     /* (nobody sends the rest) */
+            close(sv[1]);
+        }
+        if (c[i].no_worker) {
+            tcp_rest_register(W, kq);
+            assert(kevent(kq, NULL, 0, ev, 1, &ts) == 1);
+        }
+    }
+    tcp_rest_take(W, kq, true);
+    close(kq);
+    assert(atomic_load(&g_tcp_clients) == clients0);
+    printf("  -> the answer of an update passed.\n");
 }
 
 static void test_log_write_rotated_timestamp_versions(void) {
@@ -3147,6 +3309,7 @@ static void test_control_restricted_keys(void) {
         assert(kst.dnstap_link == KARIDNS_DNSTAP_LINK_OFF);   /* 0.7: no dnstap block here */
         assert(kst.db_state == KARIDNS_DB_STATE_NONE && kst.db_state_ms == 0 && kst.db_zones_unread == 0 && kst.db_start_dropped == 0);   /* 0.8 K6: no database block, no ingest thread */
         assert(kst.store_fill == KARIDNS_FILL_NONE && kst.store_fill_since == 0);   /* 0.8: no zone store */
+        assert(kst.updates_waiting == 0 && kst.updates_running == 0 && kst.updates_done == 0 && kst.updates_dropped == 0 && kst.updates_expired == 0);
         klog_set_debug_level(0);
     }
 
@@ -6301,9 +6464,8 @@ static void test_async_io_pool_and_tasks(void) {
     assert(g_async_io_pool.count == cnt0);
     pthread_mutex_unlock(&g_async_io_pool.lock);
 
-    /* 0.8 A3: the time of a query counts for the estimate of how long the others wait; that of an update (DNS over TLS) does not: it can take seconds, and queries that would be in time were
-     * dropped after it */
-    for (int upd = 0; upd < 2; upd++) {
+    /* the time of a query counts for the estimate of how long the others wait */
+    {
         int sp[2];
         assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
         atomic_store(&g_async_svc_ms, 1600);
@@ -6312,16 +6474,14 @@ static void test_async_io_pool_and_tasks(void) {
         one.req_buf = malloc(qlen);
         assert(one.req_buf);
         memcpy(one.req_buf, qbuf, qlen);
-        one.snap = upd ? NULL : &snap;
-        one.update_at = upd ? time(NULL) : 0;
+        one.snap = &snap;
         assert(enqueue_async_io_task(&one) == ASYNC_ADMIT_OK);
         char x[600];
         struct pollfd pf = { .fd = sp[1], .events = POLLIN };
         do assert(poll(&pf, 1, 10000) > 0); while (recv(sp[1], x, sizeof(x), 0) > 0);      /* (it is closed when the task is done) */
         close(sp[1]);
-        for (int i = 0; i < 5000 && atomic_load(&g_async_svc_ms) == 1600 && !upd; i++) usleep(1000);
-        if (upd) usleep(100000);
-        assert((atomic_load(&g_async_svc_ms) == 1600) == (upd == 1));
+        for (int i = 0; i < 5000 && atomic_load(&g_async_svc_ms) == 1600; i++) usleep(1000);
+        assert(atomic_load(&g_async_svc_ms) != 1600);
     }
 
     // Stop pool
@@ -12753,6 +12913,8 @@ int main(void) {
     test_tcp_pool_and_single_write();
     test_tcp_rest_of_answer();
     test_tcp_rest_hand_over();
+    test_queries_need_cpu();
+    test_tcp_update_answer();
     test_tcp_hold();
     test_fill_observatory_snapshot();
     test_alert_check();

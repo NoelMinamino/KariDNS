@@ -231,8 +231,11 @@ published image into a builder (\fBthaw_zone_arena\fR, using \fBrealloc\fR),
 applies the update, freezes a new image and publishes it as a new version (the
 old version is freed after the RCU grace period), and computes an IXFR diff
 (\fBcompute_ixfr_diff\fR, using \fBmalloc\fR) so that secondaries can be
-notified incrementally. This path is synchronous with the query but is
-inherently a write path, not the hot read path.
+notified incrementally. It is done by a thread of its own, not by a worker
+(\fBupdate\-quota\fR); the update waits in a fixed place, or in the buffer of
+its TCP connection, and nothing is allocated for that; over TLS a small block
+for each, and its message when it is longer than a datagram, at most 4 of one
+connection.
 .IP \(bu 2
 \fBtype forward\fR and \fBtype program\fR zones: the query is copied to the heap
 and handed to a separate pool of I/O threads through a queue protected by a
@@ -839,16 +842,16 @@ configuration is kept in two buffers): an explicit reload (\fBkarictl reload\fR,
 \fBreconfig\fR, \fBSIGHUP\fR) waits for such readers as long as they can last in
 normal operation (the longest \fBprogram\-timeout\fR or \fBforward\-timeout\fR
 of the configuration or of the one before, under which those readers began, plus
-half a second, at least 1 s, at most 5 s), and if one is still there it answers
-\fBERROR reload postponed\fR and the server applies the reload by itself, with
-everything it was to do (for \fBkarictl reload\fR the request to the database
-loader), within a second of that reader leaving. A reload command while one is
-postponed does not wait again: it is merged into the postponed one (a full
-reload, the request to the loader) and answers \fBERROR reload postponed\fR
-after a short try (0.1 s) unless the readers have left.  The log says so once,
-then at most once a minute while it waits, and once when the reload is
-applied. A zone transfer that waits for its client is not such a reader (see
-"Outbound transfers").
+half a second, at least 1 s, at most 5 s; 5 s while a dynamic update is being
+done), and if one is still there it answers \fBERROR reload postponed\fR and the
+server applies the reload by itself, with everything it was to do (for
+\fBkarictl reload\fR the request to the database loader), within a second of
+that reader leaving. A reload command while one is postponed does not wait
+again: it is merged into the postponed one (a full reload, the request to the
+loader) and answers \fBERROR reload postponed\fR after a short try (0.1 s)
+unless the readers have left.  The log says so once, then at most once a minute
+while it waits, and once when the reload is applied. A zone transfer that waits
+for its client is not such a reader (see "Outbound transfers").
 .SH PROGRAM ZONE PLUGINS
 KariDNS supports dynamic external program-backed zones (\fBtype program;\fR):
 the answers of a zone come from a plugin, a process of its own that the manager

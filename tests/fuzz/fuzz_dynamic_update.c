@@ -23,6 +23,7 @@
 #include "dns_epoch_rcu.h"
 #include "dns_server_internal.h"
 #include "../test_zone_slots.h"
+#include "../update_prescan_prop.h"
 #include "../test_zext.h"
 #include "dns_config_parser.h"
 
@@ -202,6 +203,17 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 
     atomic_store_explicit(&entry.rcu.active, &test_zone_slot(&entry, 0)->ver, memory_order_release);
     atomic_store_explicit(&entry.serial, 1, memory_order_release);
+
+    /* 0.8: the prescan of the update-policy, against what applies the message: the counts and the records of the input behind a good zone section */
+    if (size <= 4096) {
+        static const uint8_t zs[] = {3, 'd', 'y', 'n', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, 0, 6, 0, 1};
+        static update_policy_t pol = {.count = 2, .rules = {{.grant = true, .mtype = UPD_SUBDOMAIN, .identity = "key", .name = "www.dyn.example.com.", .ntypes = 2, .types = {1, 16}},
+                                                            {.grant = true, .mtype = UPD_NAME, .identity = "key", .name = "alias.dyn.example.com."}}};
+        uint8_t m[12 + sizeof(zs) + 4096] = {data[0], data[1], 0x28, 0, 0, 1, data[6], data[7], data[8], data[9]};
+        memcpy(m + 12, zs, sizeof(zs));
+        memcpy(m + 12 + sizeof(zs), data + 12, size - 12);
+        prescan_compare(&entry, &pol, data[2] & 1 ? "key" : "other", m, 12 + sizeof(zs) + size - 12);
+    }
 
     // Fuzz dynamic update handling
     handle_dynamic_update(data, size, &entry, "127.0.0.1", "key-admin");
