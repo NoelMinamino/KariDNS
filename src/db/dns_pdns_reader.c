@@ -493,7 +493,7 @@ int pdns_zone_add_record(pdns_zone_t *z, const db_record_row_t *row) {
     if (row->disabled) return 0;                                   /* rule 1 */
     int64_t id = row->id;
     if (++z->n_seen > z->opts.max_records) {
-        zfail(z, true, id, "more than %llu rows (max-zone-records)", (unsigned long long)z->opts.max_records);
+        zfail(z, id != 0, id, "more than %llu rows (max-zone-records)", (unsigned long long)z->opts.max_records);
         return -1;
     }
 
@@ -2797,9 +2797,10 @@ int pdns_catalog_add_member(pdns_catalog_t *c, const db_member_row_t *row) {
         pdns_catalog_props_free(&pr);
         return 0;
     }
-    /* the longest owner it makes must be a name: coo.<unique>.zones.<P> (RFC 1035 2.3.4) */
+    /* the longest owner it makes must be a name (RFC 1035 2.3.4): pdns_catalog_fill() */
+    const bool prod = strcasecmp(z->type, "PRODUCER") == 0;            /* (is in a group, always) */
     char owner[DNS_NAME_TEXT_SIZE + 80], abs[DNS_NAME_TEXT_SIZE];
-    snprintf(owner, sizeof(owner), "coo.%s.zones.%s", uniq, c->powner);
+    snprintf(owner, sizeof(owner), "%s%s.zones.%s", prod || pr.n_group ? "group." : pr.coo ? "coo." : "", uniq, c->powner);
     if (!name_to_absolute(owner, strlen(owner), abs, sizeof(abs))) {
         c->n_skipped++;
         cat_warn(c, "zone '%.200s' (domains.id %lld): its node name in the catalog is too long; not listed", name, (long long)z->id);
@@ -2823,7 +2824,6 @@ int pdns_catalog_add_member(pdns_catalog_t *c, const db_member_row_t *row) {
     m->unique = strdup(uniq);
     m->coo = pr.coo;                                                   /* (moved) */
     pr.coo = NULL;
-    const bool prod = strcasecmp(z->type, "PRODUCER") == 0;
     bool has_pg = false;
     for (size_t i = 0; i < pr.n_group; i++) has_pg |= strcmp(pr.group[i], PDNS_CATALOG_PRODUCER_GROUP) == 0;
     const size_t ng = pr.n_group + (prod && !has_pg ? 1 : 0);
@@ -2983,6 +2983,12 @@ int pdns_catalog_finish(pdns_catalog_t *c, char *err, size_t errlen) {
         snprintf(err, errlen, c->have_soa ? "the catalog producer zone '%s': its SOA record has no readable serial" : "the catalog producer zone '%s' has no enabled apex SOA record",
                  c->powner);
         sanitize_msg(err);
+        return -2;
+    }
+    char version[DNS_NAME_TEXT_SIZE + 16], abs[DNS_NAME_TEXT_SIZE];      /* (every catalog has this record: RFC 9432 4.2.1) */
+    snprintf(version, sizeof(version), "version.%s", c->powner);
+    if (!name_to_absolute(version, strlen(version), abs, sizeof(abs))) {
+        snprintf(err, errlen, "the name of the catalog producer zone is too long: 'version.<name>' would have more than 255 octets (RFC 9432 4.2.1, RFC 1035 2.3.4)");
         return -2;
     }
     char sn[2048];

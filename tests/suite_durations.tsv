@@ -71,7 +71,10 @@ test_zone_krs	2
 test_zone_import	42
 test_zone_parser_paths	0
 test_zone_text	1
+tests/run_aa_chain_delegation_test.sh	10
+tests/run_additional_auth_chain_test.sh	12
 tests/run_alias_cookie_refresh_test.sh	44
+tests/run_alias_loop_test.sh	8
 tests/run_also_notify_test.sh	12
 tests/run_any_rrsig_query_test.sh	1
 tests/run_aux_wake_test.sh	6
@@ -389,6 +392,7 @@ tests/run_response_section_order_test.sh	2
 tests/run_restart_crash_record_test.sh	70
 tests/run_error_codes_test.sh	31
 tests/run_roundtrip_test.sh	1
+tests/run_rrl_alias_test.sh	35
 tests/run_rrl_bind_keys_test.sh	9
 tests/run_rrl_slip_tsig_test.sh	3
 tests/run_rrl_window_test.sh	8

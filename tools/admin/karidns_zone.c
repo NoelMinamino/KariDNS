@@ -47,6 +47,7 @@
 #include "dns_json.h"
 #include "dns_utils.h"
 #include "dns_log.h"
+#include "dns_tsig_acl.h"
 #undef syslog   /* (for klog_nosyslog_from_env(); this file calls no syslog() itself) */
 #include "dns_zone_changes.h"
 #include "dns_zone_export.h"
@@ -413,6 +414,7 @@ static int kz_load_config(const kz_args_t *a, kz_ctx_t *x) {
     if (!buf) return 1;
     memset(&x->cfg, 0, sizeof(x->cfg));
     dns_diag_set_file(path);
+    aml_init_interfaces();                                  /* (without them listen-on selects no address, and says so) */
     int rc = parse_named_conf_ext(buf, path, &x->cfg);
     free(buf);
     dns_diag_set_file(NULL);

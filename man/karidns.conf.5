@@ -602,12 +602,20 @@ overridden per zone. See POWERDNS ALIAS AND LUA RECORDS.
 \fBadditional\-from\-auth yes|in\-domain|no;\fR
 \fIDefault:\fR \fByes\fR
 .br
-\fIDescription:\fR Whether additional-section data (glue, MX/SRV targets) is
-taken from the server's authoritative data. \fBin\-domain\fR (alias
-\fBin\-zone\fR) limits it to names inside the zone of the
-answer. Additional-section addresses ignore ECS: only records without an ECS tag
-(\fB$ECS\-SUBNET default\fR / \fBnone\fR) are given there, whatever the client
-subnet, and they do not change the ECS SCOPE of the response (RFC 7871
+\fIDescription:\fR Whether an answer uses the other zones of this server: for
+the addresses of the Additional section (glue, MX/SRV targets), and for a CNAME
+or DNAME whose target is in another zone. \fByes\fR: both. \fBin\-domain\fR
+(alias \fBin\-zone\fR): only addresses of names inside the zone of the answer,
+and a CNAME or DNAME chain ends where it leaves the zone that the question was
+looked up in. \fBno\fR: no addresses at all, and the chains end as with
+\fBin\-domain\fR. An ended chain is the CNAME (or the DNAME and the CNAME made
+from it) with NOERROR and AA, as BIND answers with \fBrecursion no;\fR: the
+resolver asks for the target itself (RFC 1034 \[u00A7]4.3.2). A zone of its own
+below the zone (a child zone on this server) is another zone; for a chain the
+value of the zone of the question counts, not the values of the zones it goes
+through. Additional-section addresses ignore ECS: only records without an ECS
+tag (\fB$ECS\-SUBNET default\fR / \fBnone\fR) are given there, whatever the
+client subnet, and they do not change the ECS SCOPE of the response (RFC 7871
 \[u00A7]7.4: "Addresses in the Additional section SHOULD therefore ignore ECS
 data"; \[u00A7]7.3.1: a resolver does not tie them to a network). Location tags
 and tinydns locations, which follow the client's own address, still apply. Glue
@@ -2206,28 +2214,28 @@ UDP responses are limited.
 Responses are counted like BIND (\fBlib/dns/rrl.c\fR): clients are grouped by
 address prefix (\fBipv4\-prefix\-length\fR, \fBipv6\-prefix\-length\fR), and
 within a client prefix each kind of response has its own budget per name:
-.PP
-.TS
-lbw(35) lbw(36)
-lw(35) lw(36).
-\&Response	\&Counted per
-_
-\&NOERROR with data	T{
+.TP 8
+Answers with data
 QNAME + QTYPE + QCLASS. Answers made from a wildcard share one budget per zone
-(\fB*.<zone>\fR).
-T}
-\&NODATA	\&QNAME + QCLASS (wildcard: \fB*.<zone>\fR)
-\&NXDOMAIN	T{
+(\fB*.<zone>\fR), answers through a DNAME one per DNAME (its owner). The first
+record of the answer decides, and where a CNAME or DNAME chain ends does not
+count: NXDOMAIN, a loop (SERVFAIL) and YXDOMAIN behind one are counted here
+(\fBresponses\-per\-second\fR)
+.TP 8
+NODATA
+QNAME + QCLASS (wildcard: \fB*.<zone>\fR)
+.TP 8
+NXDOMAIN without a CNAME or DNAME
 the zone (random names under one zone share one budget)
-T}
-\&Referral (delegation)	\&the delegation point + QCLASS
-T{
+.TP 8
+Referral (delegation)
+the delegation point + QCLASS
+.TP 8
 Errors (SERVFAIL, REFUSED, FORMERR, ...)
-T}	\&the client prefix only
-\&\fBall\-per\-second\fR	T{
+the client prefix only
+.TP 8
+\fBall\-per\-second\fR
 the client prefix only, all responses
-T}
-.TE
 .PP
 Differences from BIND: the table has a fixed size of 131072 entries, shared by
 all views (\fBmin\-table\-size\fR / \fBmax\-table\-size\fR are accepted and
@@ -4125,13 +4133,14 @@ the zones of the \fBclient's\fR view (BIND \fBquery_getzonedb()\fR:
 \fBdns_view_findzone(client\->view, ...)\fR; \fBadditional\-from\-auth yes\fR),
 so an address of a sibling zone of the owner view is not given to the clients of
 a referencing view; a CNAME that leaves the zone is followed in the client's
-view the same way, and a cached answer with a CNAME or DNAME is served only when
-its targets still lead to the same zones in the view of the client (looked up at
-each hit), else it is made again. Answers of a shared zone that has such targets
-are not put into (or taken from) the response cache when the client came through
-a view that does not own the zone. The ACLs are checked before the cache is
-looked at on every path (UDP and TCP), so a client that is refused is not served
-from it.
+view the same way (with \fBadditional\-from\-auth yes\fR; with \fBno\fR or
+\fBin\-domain\fR it is not followed in any view), and a cached answer with a
+CNAME or DNAME is served only when its targets still lead to the same zones in
+the view of the client (looked up at each hit), else it is made again. Answers
+of a shared zone that has such targets are not put into (or taken from) the
+response cache when the client came through a view that does not own the
+zone. The ACLs are checked before the cache is looked at on every path (UDP and
+TCP), so a client that is refused is not served from it.
 .PP
 \fB\fBin\-view\-settings owner|view;\fB\fR (KariDNS; in \fBoptions\fR,
 \fBview\fR and the zone; the zone's value wins over the view's, which wins over
@@ -9110,7 +9119,9 @@ Extended AXFR version 3 and the settings of the primary".
 \fBadditional\-from\-auth yes|in\-domain|no;\fR
 \fIApplies to:\fR all
 .br
-\fIDescription:\fR Per-zone override of the \fBoptions\fR value.
+\fIDescription:\fR Per-zone override of the \fBoptions\fR value, for the
+addresses in answers of this zone and for the CNAME and DNAME chains that start
+in it.
 .TP 8
 \fBdisable\-auto\-tc\-flag yes|no;\fR
 \fIApplies to:\fR program
@@ -9451,23 +9462,24 @@ copy is kept as the base of the next transfer). RFC 8767 \[u00A7]5 suggests a
 maximum stale timer of "between 1 and 3 days" for resolvers; KariDNS applies the
 idea to an expired secondary and leaves the choice to the operator. The same
 holds for what an answer reads from an expired secondary that is not the zone
-the query was routed to (RFC 1034 \[u00A7]4.3.5): the target of a CNAME, DNAME
-or wildcard CNAME in it is not read when that zone does not serve stale: a query
-with RD=1 gets SERVFAIL + EDE 24 (as a query for that zone does; BIND 9.20
-answers SERVFAIL there too), a query with RD=0 (a resolver asking an
-authoritative server) gets the chain up to that zone with NOERROR and no EDE
-(BIND does not chase it either), and the glue of a delegation, MX, SRV or NS
-target (\fBadditional\-from\-auth yes\fR) is left out; when it serves stale, its
-data is used and the answer carries EDE 3. A zone transfer out of an expired
-secondary (AXFR, IXFR including the up-to-date SOA answer and the AXFR-style
-fallback, Extended AXFR, over TCP; an IXFR over UDP is answered by the query
-path) follows the same rule as a query: while the zone is answered from its
-stale data the transfer is made and its first message carries EDE 3 (counted in
-\fBsecondary.stale_answers\fR); once queries get SERVFAIL (\fBserve\-stale
-no\fR, or \fBsecondary\-stale\-max\fR passed) the transfer gets the one error
-message of RFC 5936 \[u00A7]2.2, SERVFAIL without AA and EDE 24, and none of the
-zone's records (\fBxfer\-out\fR log: \fBrequest denied: the zone has
-expired\fR). The RFC 7314 EXPIRE value of an expired zone is 0, so a KariDNS
+the query was routed to (RFC 1034 \[u00A7]4.3.5; with \fBadditional\-from\-auth
+no\fR or \fBin\-domain\fR it reads nothing there, and the chain ends with
+NOERROR also for RD=1): the target of a CNAME, DNAME or wildcard CNAME in it is
+not read when that zone does not serve stale: a query with RD=1 gets SERVFAIL +
+EDE 24 (as a query for that zone does; BIND 9.20 answers SERVFAIL there too), a
+query with RD=0 (a resolver asking an authoritative server) gets the chain up to
+that zone with NOERROR and no EDE (BIND does not chase it either), and the glue
+of a delegation, MX, SRV or NS target (\fBadditional\-from\-auth yes\fR) is left
+out; when it serves stale, its data is used and the answer carries EDE 3. A zone
+transfer out of an expired secondary (AXFR, IXFR including the up-to-date SOA
+answer and the AXFR-style fallback, Extended AXFR, over TCP; an IXFR over UDP is
+answered by the query path) follows the same rule as a query: while the zone is
+answered from its stale data the transfer is made and its first message carries
+EDE 3 (counted in \fBsecondary.stale_answers\fR); once queries get SERVFAIL
+(\fBserve\-stale no\fR, or \fBsecondary\-stale\-max\fR passed) the transfer gets
+the one error message of RFC 5936 \[u00A7]2.2, SERVFAIL without AA and EDE 24,
+and none of the zone's records (\fBxfer\-out\fR log: \fBrequest denied: the zone
+has expired\fR). The RFC 7314 EXPIRE value of an expired zone is 0, so a KariDNS
 downstream (\fBrequest\-expire yes\fR, the default) takes such a stale copy as
 expired at once and its own \fBserve\-stale\fR / \fBsecondary\-stale\-max\fR
 apply; a downstream that sends no EXPIRE option (\fBrequest\-expire no\fR, or a

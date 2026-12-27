@@ -42,6 +42,12 @@ check (6). Section 6 also has the roll back.
 - **Beside the `allow-transfer` of an in-view zone (`in-view-settings view`) the `tsig-key` of the zone behind it is no way in any more**: when a secondary uses that key and the list has no addresses, name the key in the list.
   Over a zone of the database such a list decides alone, as the manual says; 0.7 asked for the key of its metadata (`AXFR-MASTER-TSIG`) beside addresses.
 
+## From 0.7 to 0.8 (`additional-from-auth`)
+
+- **`additional-from-auth no` and `in-domain` also end the CNAME and DNAME chains** where they leave the zone of the question, as BIND does with `recursion no;`: the client gets the CNAME alone and asks for
+  the target itself. Nothing changes without the statement (`yes`). To keep the chains of 0.7 write `yes`; the addresses of other zones then come back into the Additional section too.
+- A secondary uses the value that its primary sends. One of 0.7.x or 0.6.2 takes it for the addresses only and goes on following the chains into its other zones until it is upgraded; the zone data and the transfers are not concerned.
+
 ## From 0.7 to 0.8 (zones that hold the same record twice)
 
 - 0.8 keeps a record that a zone file, a database or a transfer brings twice once (RFC 2181 section 5); 0.7 keeps, answers and transfers both. To find such zones:

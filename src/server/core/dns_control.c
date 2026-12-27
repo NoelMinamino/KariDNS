@@ -773,7 +773,8 @@ static void control_db_results(void) {
       continue;
     }
     char reply[sizeof(r.text) + 16];
-    int n = snprintf(reply, sizeof(reply), "%s %s\n", r.ok ? "OK" : "ERROR", r.text);
+    const char *const own = ctrl_member_answer(&r, c->park_member);
+    int n = own ? snprintf(reply, sizeof(reply), "%s", own) : snprintf(reply, sizeof(reply), "%s %s\n", r.ok ? "OK" : "ERROR", r.text);
     (void)ctl_send_all(c->fd, reply, snprintf_len(n, sizeof(reply)));
     syslog(LOG_NOTICE, "[Control] reload of a database zone answered: %s", r.text);
     c->state = CTRL_STATE_CMD_WAIT; /* it is no longer waiting: free_ctrl_client() must not cancel the finished request */

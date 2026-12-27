@@ -45,6 +45,9 @@ static _Thread_local bool t_resolve_chained;
 /* The answer has an RRset of the type that was asked for / a CNAME made from a DNAME: which answers with the DO bit are stored (rcache_do_stored()) */
 static _Thread_local bool t_resolve_matched;
 static _Thread_local bool t_resolve_dname;
+static _Thread_local bool t_resolve_wildcard;     /* some RRset of the answer is made from a wildcard (t_query_rrl_info.wildcard: the first one) */
+/* The answer is a referral, or a chain that ends in one (AA=1 then: RFC 1035 §4.1.1).  Neither is stored */
+static _Thread_local bool t_resolve_referral;
 /* The answer reads another zone of the view than the one the query was routed to (a CNAME / DNAME chain, the glue of an NS / MX / SRV target) and that
  * zone is a secondary whose SOA EXPIRE has passed (RFC 1034 §4.3.5, RFC 1035 §3.3.13).  The routed zone's own expiry is decided in process_query_body()
  * before the lookup; this is the same decision for a zone the lookup reaches.  xzone_expired: the chain leads into such a zone that does not serve stale
@@ -1070,7 +1073,7 @@ static bool find_delegation_dd(const zone_image_t *img, const char *qname,
         return true;
       }
       if (ns_written > 0) {
-        res[2] &= ~0x04; // Clear AA (Referral response MUST NOT have AA set)
+        res[2] &= ~0x04; // Clear AA (Referral response MUST NOT have AA set; behind a CNAME / DNAME resolve_name_answer() sets it again)
 
         // DNSSEC delegation handling (RFC 4035 §3.1.4 / RFC 5155 §7.2.3)
         if (dnssec_ok) {
@@ -1161,7 +1164,7 @@ static bool find_delegation_dd(const zone_image_t *img, const char *qname,
                 return true;
               }
               optional_full = true;
-              t_resolve_additional_cut = true;   /* (a referral is not stored, AA=0: its Additional section depends on the size all the same) */
+              t_resolve_additional_cut = true;   /* (a referral is not stored, t_resolve_referral: its Additional section depends on the size all the same) */
             }
           }
         }
@@ -1382,7 +1385,8 @@ static bool wc_proofs_at_stop(const wc_proofs_t *p, bool dnssec_ok, const char *
   return true;
 }
 
-/* The names a CNAME / DNAME chain has visited (loop detection).  64-bit hashes of the names (case-insensitive, one trailing dot ignored, as
+/* The names a CNAME / DNAME chain has visited (loop detection: RFC 1034 §5.2.2, "alias loops ... should be caught and an error condition passed back to the client", SERVFAIL with the RRs of
+ * the loop, as BIND 9.20; many levels of aliases "should not be signalled as an error": a chain that is only long ends with NOERROR after 16 steps, where BIND answers SERVFAIL after 12).  64-bit hashes of the names (case-insensitive, one trailing dot ignored, as
  * domain_names_match_ci()) instead of 16 copies of a name: no stack buffer of 16 names, and nothing at all is done for a query without a
  * CNAME (the first name is entered at the first hop). */
 typedef struct {
@@ -1465,6 +1469,32 @@ static bool qn_visit(qn_visited_t *v, const char *current, const char *target) {
   return false;
 }
 
+/* The DNAMEs a chain has used.  Each is written once, with its RRSIG (RFC 2181 §5), however many names it redirects.  A DNAME leaves the labels in front of its owner as they are, so when it is
+ * used again and only DNAMEs were followed since, the names repeat with more labels each time and never end (`d DNAME sub.d`): `endless`.  (After a CNAME it can be used again without a loop.) */
+#define DNAME_LOOP_STEPS 12      /* the CNAMEs in the answer of an endless chain: as BIND 9.20, max-query-restarts 11 */
+typedef struct {
+  uint64_t h[16];
+  int8_t at[16];                 /* the step it was last used at */
+  int n, cname_at;               /* cname_at: the step of the last CNAME, -1: none */
+  bool endless;
+} dname_used_t;
+
+/* true: the DNAME at `owner` is in the answer already */
+static bool dname_used(dname_used_t *u, const char *owner, int depth) {
+  const uint64_t h = qn_hash64(owner);
+  for (int i = 0; i < u->n; i++) {
+    if (u->h[i] != h) continue;
+    if (u->at[i] > u->cname_at) u->endless = true;
+    u->at[i] = (int8_t)depth;
+    return true;
+  }
+  if (u->n < 16) {
+    u->h[u->n] = h;
+    u->at[u->n++] = (int8_t)depth;
+  }
+  return false;
+}
+
 /* RFC 8482 4.2: the synthesized HINFO "RFC8482" "" (CPU "RFC8482", OS empty) at OWNER with the TTL of minimal-any-ttl.  -1: it does not fit. */
 static int write_rfc8482_hinfo(uint8_t *res, size_t max_res_len, uint16_t *offset, compress_ctx_t *comp_ctx, const char *owner, uint32_t ttl) {
   dns_record_t hinfo_rec;
@@ -1503,6 +1533,10 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
   size_t current_qname_len = strlen(current_qname);
   qn_visited_t visited;
   visited.n = 0;
+  dname_used_t dnames;
+  dnames.n = 0;
+  dnames.cname_at = -1;
+  dnames.endless = false;
   glue_list_t glue;
   const glue_sibling_ctx_t sib_ctx = { view, cfg, client_ip, *current_zone_ptr ? (*current_zone_ptr)->glue : NULL };
   glue.count = 0;
@@ -1516,6 +1550,7 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
     if (qtypes[k] == 46) rrsig_requested = true;
   bool sign_answers = dnssec_ok && !rrsig_requested;
   bool chain_exhausted = true;
+  bool chain_in_zone = false;   /* additional-from-auth of the zone of the question is not yes: the chain does not leave that zone */
   wc_proofs_t wc_proofs;
   wc_proofs.n = 0;
   wc_proofs.used = 0;
@@ -1560,10 +1595,17 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
     additional_from_auth_t policy = (zcfg && zext(zcfg)->additional_from_auth_specified)
                                         ? zext(zcfg)->additional_from_auth
                                         : (cfg ? cfg->additional_from_auth : ADDITIONAL_AUTH_YES);
+    if (depth == 0) chain_in_zone = policy != ADDITIONAL_AUTH_YES;
     bool is_ds_query = (num_qtypes > 0 && qtypes[0] == 43);
     resolve_checkpoint_t deleg_cp = save_checkpoint(offset, ancount, nscount, arcount);
+    const uint8_t chain_aa = depth > 0 ? (uint8_t)(res[2] & 0x04) : 0;
     if (find_delegation(img, current_qname, db_entry->domain, res,
                         max_res_len, offset, comp_ctx, nscount, arcount, is_ds_query, client_loc, client_ecs_tag, client_loc_tag, policy, &sib_ctx, dnssec_ok, db_entry)) {
+      /* RFC 1035 §4.1.1: with aliases the AA bit "corresponds to the name which matches the query name, or the first owner name in the answer section", and RFC 2181 §5.4.1: of an alias
+       * "only the record describing that alias is necessarily authoritative".  That CNAME / DNAME is this server's own data, so a chain that ends in a referral keeps AA (as BIND 9.20);
+       * the referral itself (depth 0) has AA=0 */
+      t_resolve_referral = true;
+      res[2] |= chain_aa;
       /* a wildcard CNAME on the way led to a referral: its proofs belong in the Authority section, and the referral has put its glue in
        * the Additional section already, so the referral is taken out, the proofs written and the referral written again (rare: DO=1 and
        * a wildcard CNAME into a delegation) */
@@ -1578,6 +1620,7 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
           return;
         (void)find_delegation_dd(img, current_qname, db_entry->domain, res, max_res_len, offset, comp_ctx, nscount, arcount, is_ds_query,
                                  client_loc, client_ecs_tag, client_loc_tag, policy, &sib_ctx, dnssec_ok, db_entry, dd, &dd_cnt);
+        res[2] |= chain_aa;
       }
       return;
     }
@@ -1670,13 +1713,15 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
         if (rr_target_text(img, k, target, sizeof(target))) {
           bool loop_detected = qn_visit(&visited, current_qname, target);
           if (loop_detected) {
-            res[3] &= 0xF0;
+            res[3] = (res[3] & 0xF0) | 2; // SERVFAIL (RFC 1034 §5.2.2)
+            qe_why("a CNAME or DNAME loop");
             WC_PROOFS_AT_STOP();
             return;
           }
           strlcpy(current_qname, target, sizeof(current_qname));
           current_qname_len = strlen(current_qname);
           cname_followed = true;
+          dnames.cname_at = depth;
         }
         break;
       } else {
@@ -1755,15 +1800,17 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
               if (!rr_target_text(img, k, dname_target, sizeof(dname_target))) break;
 
               // 先に DNAME RR自身を Answer セクションに追加
-              if (image_serialize_rr(img, k, res, max_res_len, offset, comp_ctx, NULL, eff_ttl) < 0) {
-                res[2] |= 0x02;
-                return;
-              }
-              (*ancount)++;
-              if (dnssec_ok) {
-                if (!attach_covering_rrsig(img, pid, NULL, 39, res, max_res_len, offset, comp_ctx, ancount, &flt)) {
+              if (!dname_used(&dnames, dname_parent, depth)) {
+                if (image_serialize_rr(img, k, res, max_res_len, offset, comp_ctx, NULL, eff_ttl) < 0) {
                   res[2] |= 0x02;
                   return;
+                }
+                (*ancount)++;
+                if (dnssec_ok) {
+                  if (!attach_covering_rrsig(img, pid, NULL, 39, res, max_res_len, offset, comp_ctx, ancount, &flt)) {
+                    res[2] |= 0x02;
+                    return;
+                  }
                 }
               }
 
@@ -1801,9 +1848,10 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
               }
               (*ancount)++;
               const char *target = synth_name;
-              bool loop_detected = qn_visit(&visited, current_qname, target);
+              bool loop_detected = qn_visit(&visited, current_qname, target) || (dnames.endless && depth + 1 >= DNAME_LOOP_STEPS);
               if (loop_detected) {
-                res[3] &= 0xF0;
+                res[3] = (res[3] & 0xF0) | 2; // SERVFAIL (RFC 1034 §5.2.2)
+                qe_why("a CNAME or DNAME loop");
                 WC_PROOFS_AT_STOP();
                 return;
               }
@@ -1859,7 +1907,8 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
                 found = true;
                 wc_found = true;
                 type_matched = true;
-                t_query_rrl_info.wildcard = true; /* D-05 */
+                t_resolve_wildcard = true;
+                if (depth == 0) t_query_rrl_info.wildcard = true; /* D-05 */
                 k = wend;                         /* (the wildcard's own records are not listed) */
               }
             }
@@ -1885,7 +1934,8 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
               if (!rr_valid(img, k, tinydns_now, client_loc, client_ecs_tag, client_loc_tag, &eff_ttl)) continue;
               found = true;
               wc_found = true;
-              t_query_rrl_info.wildcard = true; /* D-05: RRL は "*.<ゾーン>" で数える */
+              t_resolve_wildcard = true;
+              if (depth == 0) t_query_rrl_info.wildcard = true; /* D-05: RRL は "*.<ゾーン>" で数える */
               uint16_t rec_type = img_rrs[k].type;
               bool follow_cname = false;
               if (rec_type == 5) {
@@ -1908,13 +1958,15 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
                 if (rr_target_text(img, k, target, sizeof(target))) {
                   bool loop_detected = qn_visit(&visited, current_qname, target);
                   if (loop_detected) {
-                    res[3] &= 0xF0;
+                    res[3] = (res[3] & 0xF0) | 2; // SERVFAIL (RFC 1034 §5.2.2)
+                    qe_why("a CNAME or DNAME loop");
                     WC_PROOFS_AT_STOP();
                     return;
                   }
                   strlcpy(current_qname, target, sizeof(current_qname));
                   current_qname_len = strlen(current_qname);
                   cname_followed = true;
+                  dnames.cname_at = depth;
                 }
                 break;
               } else {
@@ -1961,6 +2013,18 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
       if (!view && domain_name_is_at_or_below(current_qname, db_entry->domain) &&
           !(qtypes[0] == 43 && domain_names_match_ci(current_qname, db_entry->domain)))
         new_db_entry = db_entry; // ビューの無い呼び出し (応答キャッシュの構築など) はこのゾーンだけで続ける
+      if (chain_in_zone && new_db_entry != db_entry) {
+        /* additional-from-auth no / in-domain: the chain ends where it leaves the zone of the question, as BIND's does with recursion no (lib/ns/query.c, the check of
+         * client->query.authdb), and nothing of the other zone is looked at: not its data, its allow-query nor its expiry (RFC 1034 §4.3.2 step 3a: the resolver goes on itself).
+         * DS at the apex: the zone above, which would be asked first, is another one, so this zone answers (NODATA), again as BIND */
+        if (qtypes[0] != 43 || !domain_names_match_ci(current_qname, db_entry->domain)) {
+          /* (a target inside the zone, in a zone of its own there: rcache_chain_same() would take it for one that this zone answered) */
+          if (domain_name_is_at_or_below(current_qname, db_entry->domain)) t_resolve_crossed_zone = true;
+          WC_PROOFS_AT_STOP();
+          return;
+        }
+        new_db_entry = db_entry;
+      }
       if (!new_db_entry && zref_present(&new_pel)) {
         /* the zone the chain leads into is in the directory and not in memory (D1a): the chain stops here, the answer is not stored (the zone may be
          * resident the next time), and the zone is asked for in the background */
@@ -2058,7 +2122,8 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
                                   res, max_res_len, offset, comp_ctx, ancount, &glue);
               if (ww < 0) this_qtx_failed = true;
               else if (ww > 0) wcx_found = qtx_matched = true;
-              if (wcx_found) t_query_rrl_info.wildcard = true; /* D-05 */
+              if (wcx_found) t_resolve_wildcard = true;
+              if (wcx_found && depth == 0) t_query_rrl_info.wildcard = true; /* D-05 */
             }
             if (wcx_found || this_qtx_failed) break;
 
@@ -3665,7 +3730,7 @@ STATIC_TEST void rcache_store(uint64_t tag, bool with_do, uint16_t qtype, const 
 /* An answer with the DO bit from a zone with signatures: is it one that somebody who makes up names or types cannot have in any number?  Not from a wildcard or a DNAME (any name), nor a
  * CNAME without an RRset of the QTYPE behind it (any type), but for the types that resolvers ask for. */
 static bool rcache_do_stored(uint16_t qtype) {
-  if (t_query_rrl_info.wildcard || t_resolve_dname) return false;
+  if (t_resolve_wildcard || t_resolve_dname) return false;
   return t_resolve_matched || qtype == 1 || qtype == 28 || qtype == 65 /* HTTPS */;
 }
 
@@ -3689,10 +3754,18 @@ static bool zone_do_matters(const zone_image_t *img) {
   return false;
 }
 
+/* additional-from-auth of the zone is no or in-domain: a CNAME / DNAME chain that starts in it does not leave it (resolve_name_answer()) */
+static bool chain_stays_in_zone(server_config_t *cfg, const zone_db_entry_t *entry) {
+  const zone_config_t *zcfg = cfg ? zone_entry_config(cfg, entry) : NULL;
+  if (zcfg && zext(zcfg)->additional_from_auth_specified) return zext(zcfg)->additional_from_auth != ADDITIONAL_AUTH_YES;
+  return cfg && cfg->additional_from_auth != ADDITIONAL_AUTH_YES;
+}
+
 /* A cached answer that followed a CNAME / DNAME (res[body .. end), `an` answer RRs, for a name of `entry`): would the chain take the same way now, in this client's view?  The answers
  * that are stored never left their zone, so every target inside the zone was answered by the zone itself and any other one ended the chain: it had no zone here, or one without data
- * of its own (forward, program).  Only such answers pay for the lookups. */
-static bool rcache_chain_same(view_snapshot_t *view, const zone_db_entry_t *entry, uint16_t qtype, const uint8_t *res, size_t body, size_t end, uint16_t an) {
+ * of its own (forward, program).  With additional-from-auth no / in-domain a target outside the zone always ends the chain, whoever has it, and the apex is the zone's own also for DS.
+ * Only such answers pay for the lookups. */
+static bool rcache_chain_same(server_config_t *cfg, view_snapshot_t *view, const zone_db_entry_t *entry, uint16_t qtype, const uint8_t *res, size_t body, size_t end, uint16_t an) {
   if (!view || !entry) return true;   /* (no view: the zone answers alone, resolve_name_answer()) */
   size_t p = body;
   for (uint16_t i = 0; i < an; i++) {
@@ -3708,8 +3781,9 @@ static bool rcache_chain_same(view_snapshot_t *view, const zone_db_entry_t *entr
       zref_t pel;
       zref_clear(&pel);
       const zone_db_entry_t *e = find_zone_for_query_zref(view, target, qtype, &pel);
-      if (domain_name_is_at_or_below(target, entry->domain) ? e != entry
-                                                            : e ? e->kind != ZONE_KIND_FORWARD && e->kind != ZONE_KIND_PROGRAM : zref_present(&pel))
+      const bool inside = domain_name_is_at_or_below(target, entry->domain);
+      if ((inside ? e != entry : e ? e->kind != ZONE_KIND_FORWARD && e->kind != ZONE_KIND_PROGRAM : zref_present(&pel)) &&
+          !((!inside || domain_names_match_ci(target, entry->domain)) && chain_stays_in_zone(cfg, entry)))
         return false;
     }
     p += rdlen;
@@ -5493,7 +5567,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
     uint16_t c_an, c_ns, c_ar;
     unsigned c_marks;
     int blen = rcache_lookup(rc_tag, rc_do, qtype, res + q_offset, body_max_len - q_offset, &c_an, &c_ns, &c_ar, &c_marks);
-    if (blen > 0 && (__builtin_expect(!(c_marks & RCACHE_M_CHAIN), 1) || rcache_chain_same(view, db_entry, qtype, res, q_offset, q_offset + (size_t)blen, c_an))) {
+    if (blen > 0 && (__builtin_expect(!(c_marks & RCACHE_M_CHAIN), 1) || rcache_chain_same(cfg, view, db_entry, qtype, res, q_offset, q_offset + (size_t)blen, c_an))) {
       /* review query_engine [5]: an answer from a wildcard is counted by RRL under "*.<zone>" (D-05), also from the cache */
       t_query_rrl_info.wildcard = (c_marks & RCACHE_M_WILDCARD) != 0;
       uint16_t body_offset = (uint16_t)(q_offset + blen);
@@ -5536,6 +5610,8 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   t_resolve_chained = false;
   t_resolve_matched = false;
   t_resolve_dname = false;
+  t_resolve_wildcard = false;
+  t_resolve_referral = false;
   t_resolve_alias_failed = false;
   t_resolve_xzone_expired = false;
   t_resolve_xzone_stale = false;
@@ -5583,7 +5659,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
 
   /* 応答キャッシュに入れる: NOERROR、AA、TC なしで answer があり、EDE の付かない応答
    * (UDP の 512 オクテットに入る大きさに限る。DO で変わる応答は RCACHE_BODY_MAX まで: rcache_do_stored())。別のゾーンへ移った応答と、Additional を打ち切った応答、兄弟ゾーンのグルーを使った応答 (C1) は入れない */
-  if (rc_tag && !t_resolve_crossed_zone && !t_resolve_additional_cut && !t_resolve_sibling_glue && !t_resolve_alias_expanded && (res[3] & 0x0F) == 0 && (res[2] & 0x04) && !(res[2] & 0x02) && ancount > 0 &&
+  if (rc_tag && !t_resolve_crossed_zone && !t_resolve_additional_cut && !t_resolve_sibling_glue && !t_resolve_alias_expanded && !t_resolve_referral && (res[3] & 0x0F) == 0 && (res[2] & 0x04) && !(res[2] & 0x02) && ancount > 0 &&
       edns.ede_count == 0 && offset > q_offset && (rc_do ? rcache_do_stored(qtype) : offset <= UDP_DEFAULT_MAX_RES_LEN)) {
 #ifdef KARIDNS_UNIT_TEST
     if (g_rcache_test_resolved) g_rcache_test_resolved();
