@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include "ctl_fake_pq.h"
+#include "ctl_kca.h"
 #include "ctl_kcw.h"
 #include "ctl_selftest.h"
 #include "ctl_test.h"
@@ -205,7 +206,7 @@ static void backend(uint32_t ceiling) {
     }
 }
 
-enum { NO_HELPER = 1, NO_SET = 2, NO_FD = 4, OTHER_PARENT = 8, WITH_BULK = 16 };
+enum { NO_HELPER = 1, NO_SET = 2, NO_FD = 4, OTHER_PARENT = 8, WITH_BULK = 16, FULL_PIPE = 32 };
 /* a type of object, as version 1 has none: one object of 20,000 octets, whose id is all 7 */
 static int b_read(void *arg, uint64_t off, uint8_t *p, size_t n) {
     (void)arg;
@@ -240,6 +241,7 @@ static void start(int how) {
     CHECK(adm >= 0 && bind(adm, (struct sockaddr *)&un, sizeof(un)) == 0 && listen(adm, 16) == 0);
     CHECK(pipe2(set, O_NONBLOCK) == 0 && pipe2(rec, O_NONBLOCK) == 0 && pipe2(fl, O_NONBLOCK) == 0 && pipe(lg) == 0 && pipe2(ask, O_NONBLOCK) == 0 && pipe2(ans, O_NONBLOCK) == 0 && pipe2(want, O_NONBLOCK) == 0 && pipe2(zones, O_NONBLOCK) == 0);
     CHECK(pipe2(need, O_NONBLOCK) == 0 && pipe2(got, O_NONBLOCK) == 0 && socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, ups) == 0);
+    if (how & FULL_PIPE) while (write(got[1], "xxxxxxxxxxxxxxxx", 16) > 0) { }
     CHECK(fcntl(ask[0], F_SETFL, 0) == 0);       /* (the Backend of the test waits in read()) */
     CHECK(fcntl(rec[0], F_SETFL, 0) == 0 && fcntl(lg[0], F_SETFL, O_NONBLOCK) == 0);
     fflush(NULL);
@@ -722,6 +724,131 @@ static void feed_operations(void) {
 }
 
 /* The Backend is there: what a peer asks goes to it and comes back; what it does wrong ends this process, and nobody waits for an answer that does not come */
+/* the next frame of karidns-ctrl on the pipe for the zones of others; its type, 0: none comes */
+static ctl_kca_t F;
+static int kca_next(bool first) {
+    static uint8_t b[CTL_KCA_MAX];
+    static size_t have, used;
+    struct pollfd p = { .fd = D.got, .events = POLLIN };
+    if (first) have = used = 0;
+    memmove(b, b + used, have - used);
+    have -= used;
+    for (;;) {
+        const int n = ctl_kca_next(b, have, CTL_KCA_DAEMON, first, &F);
+        CHECK(n >= 0);
+        used = (size_t)n;
+        if (n) return F.type;
+        if (poll(&p, 1, 5000) != 1) return 0;
+        const ssize_t k = read(D.got, b + have, sizeof(b) - have);
+        if (k <= 0) return 0;
+        have += (size_t)k;
+    }
+}
+static void kca_say(const uint8_t *b, size_t n) { CHECK(write(D.need, b, n) == (ssize_t)n); }
+/* the manager hands over a socket to this port of loopback */
+static ctl_addr_t up_give(uint16_t port) {
+    ctl_upmsg_t m = { .to = { .family = 4, .port = port, .addr = { 127, 0, 0, 1 } } };
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    uint8_t b[CTL_UPMSG_LEN];
+    union { struct cmsghdr h; char room[CMSG_SPACE(sizeof(int))]; } c;
+    struct iovec v = { b, sizeof(b) };
+    struct msghdr h = { .msg_iov = &v, .msg_iovlen = 1, .msg_control = &c, .msg_controllen = sizeof(c) };
+    const int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    CHECK(fd >= 0 && connect(fd, (struct sockaddr *)&a, sizeof(a)) == 0);
+    memset(&c, 0, sizeof(c));
+    c.h.cmsg_len = CMSG_LEN(sizeof(int));
+    c.h.cmsg_level = SOL_SOCKET;
+    c.h.cmsg_type = SCM_RIGHTS;
+    memcpy(CMSG_DATA(&c.h), &fd, sizeof(fd));
+    ctl_upmsg_put(b, &m);
+    CHECK(sendmsg(D.ups, &h, 0) == (ssize_t)sizeof(b) && close(fd) == 0);
+    return m.to;
+}
+
+/* the zones that this server takes from others (ctrl_sub.c has its own test): the pipes, the socket that the manager hands over, and what ends this process */
+static void zones_of_others(void) {
+    uint8_t b[CTL_KCA_SUB_MAX], d[CTL_DGRAM_MAX + 1];
+    uint16_t port;
+    const int there = udp(AF_INET, &port);
+    struct pollfd p = { .fd = there, .events = POLLIN };
+    start(0);
+    wait_ready();
+    CHECK(kca_next(true) == CTL_KCA_HELLO && F.version == CTL_KCA_VERSION);
+    kca_say(b, ctl_kca_put_hello(b));
+    ctl_kca_up_t up = { .name = "other", .addr = up_give(port) };
+    kca_say(b, ctl_kca_put_sub(b, 1, "all", &up, 1));
+    kca_say(b, ctl_kca_put_subs(b, 1));
+    kca_say(b, ctl_kca_put_state(b, 1, NULL));
+    usleep(300000);
+    X->mono += 20 * CTL_SEC;
+    CHECK(kca_next(false) == CTL_KCA_LINK && F.sub == 1 && F.state == 0 && memmem(F.data, F.len, "client.key", 10));
+    /* a key and a profile, while it runs: a handshake goes out over the socket, and what comes back is read */
+    st_key_t k = { .have_next = false };
+    uint8_t f[ST_KEY_LEN];
+    ctl_sigkey_t own, server;
+    profile_t q = { .name = "other", .addr = up.addr, .approved = true };
+    cj_out_t o;
+    t_fill(k.seed, sizeof(k.seed));
+    t_fill(k.next, sizeof(k.next));
+    CHECK(ctl_sig_from_seed(C, k.seed, &own) == CTL_OK && ctl_sig_from_seed(C, k.next, &server) == CTL_OK && st_key_put(C, f, ST_CLIENT_KEY, k.seed, NULL) == CTL_OK);
+    memcpy(q.pk, server.pk, sizeof(q.pk));
+    memcpy(q.key_fpr, own.h, sizeof(q.key_fpr));
+    cj_out_init(&o, PROFILE_MAX);
+    profile_put(&q, &o);
+    const int dir = open(g_state, O_RDONLY | O_DIRECTORY), servers = openat(dir, "servers", O_RDONLY | O_DIRECTORY);
+    CHECK(servers >= 0 && st_write(servers, "other", o.p, o.len) == CTL_OK && st_write(dir, "client.key", f, sizeof(f)) == CTL_OK);
+    X->mono += 60 * CTL_SEC;
+    X->wall += 60 * CTL_SEC;
+    CHECK(poll(&p, 1, 5000) == 1);
+    struct sockaddr_in from;
+    socklen_t fl = sizeof(from);
+    CHECK(recvfrom(there, d, sizeof(d), 0, (struct sockaddr *)&from, &fl) == CTL_DGRAM_MAX && d[0] == CTL_HS1);
+    for (int i = 0; i < 100; i++) CHECK(sendto(there, d, 1 + (size_t)i * 12, 0, (struct sockaddr *)&from, sizeof(from)) > 0);
+    usleep(200000);
+    drop_file("client.key");
+    drop_file("servers/other");
+    cj_out_free(&o);
+    close(dir);
+    close(servers);
+    /* the server breaks a rule: both processes begin again, and the reason is said */
+    kca_say(b, ctl_kca_put_subs(b, 5));
+    CHECK(said("(ctrl.link.broken) the server broke the rules of its connection to karidns-ctrl: a list of feeds that is not whole"));
+    X->mono += 2 * CTL_SEC;
+    CHECK(ended(0) == CTL_EXIT_BACKEND);
+    /* the pipe has no room: it is written when there is some.  Its end ends this process too */
+    start(FULL_PIPE);
+    wait_ready();
+    usleep(100000);
+    for (char x[16];;) {
+        CHECK(read(D.got, x, sizeof(x)) == sizeof(x));
+        if (x[0] == 'x') continue;
+        CHECK(memcmp(x, "KCA1", 4) == 0 && x[4] == CTL_KCA_HELLO);
+        break;
+    }
+    kca_say(b, ctl_kca_put_hello(b));
+    close(D.need);
+    D.need = -1;
+    CHECK(said("the server has closed its connection to karidns-ctrl"));
+    X->mono += 2 * CTL_SEC;
+    CHECK(ended(0) == CTL_EXIT_BACKEND);
+    /* a server that has closed it without a word takes no zones: remote control goes on */
+    start(0);
+    wait_ready();
+    close(D.need);
+    close(D.got);
+    D.need = D.got = -1;
+    usleep(100000);
+    X->mono += 5 * CTL_SEC;
+    CHECK(strstr(adm("show"), "ROW item=permissions-ceiling value=read,notify\n"));
+    CHECK(ended(SIGTERM) == 0 && !strstr(D.said, "has closed its connection") && !strstr(D.said, "ctrl.link"));
+    /* the manager */
+    start(0);
+    wait_ready();
+    CHECK(send(D.ups, "x", 1, 0) == 1 && ended(0) == CTL_EXIT_PARTNER);
+    close(there);
+    X->mono = X->wall = 0;
+}
+
 static void server_process(void) {
     start(0);
     wait_ready();
@@ -1281,6 +1408,7 @@ int main(void) {
     RUN(admin_protocol);
     RUN(long_answers);
     RUN(feed_operations);
+    RUN(zones_of_others);
     char rm[100];
     snprintf(rm, sizeof(rm), "rm -rf %s", g_top);
     CHECK(system(rm) == 0);

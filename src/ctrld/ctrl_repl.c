@@ -17,7 +17,6 @@
 #include "ctrl_state.h"
 
 #define CHUNK CTL_CHUNK_DEFAULT
-#define OBJ_HDR 8                                /* "KRO1", type (2), codec (1), reserved (1) */
 #define IN_SIZE (2 * CTL_KCR_MAX)
 #define ENTRY_FIX (2 * CTL_HASH_LEN)             /* of a plan, behind the name: the id that is wanted, and the one that the peer has */
 #define ANY_PEER UINT32_MAX

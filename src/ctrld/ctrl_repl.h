@@ -13,10 +13,9 @@
 
 #include "ctrl_bulk_reg.h"
 #include "ctrl_feed.h"
+#include "ctrl_obj.h"
 #include "ctl_hs.h"
 
-/* the object types of 13.5 */
-enum { REPL_OBJ_ROOT = 0x0001, REPL_OBJ_BUCKET = 0x0002, REPL_OBJ_BATCH = 0x0003 };
 #define REPL_TYPES 3
 #define REPL_JOBS 8                              /* batches that are waited for */
 #define REPL_BATCHES 256                         /* that are there */

@@ -563,6 +563,15 @@ src/server/dbsync/dns_db_repl.c
 src/server/dbsync/dns_db_repl.h
 tests/test_repl_pub.c
 tests/test_ctrl_repl.c
+src/ctrld/ctrl_sub.c
+src/ctrld/ctrl_sub.h
+src/ctrld/ctrl_up.c
+src/ctrld/ctrl_up.h
+src/ctrld/ctrl_obj.c
+src/ctrld/ctrl_obj.h
+tests/test_ctrl_sub.c
+tests/ctrl_sub_world.h
+tests/ctrl_sub_server.c
 tests/test_ctrl_feed.c
 tests/test_ctrl_kcw.c
 tests/test_ctrl_bulk.c
@@ -580,6 +589,8 @@ tests/fuzz/fuzz_ctrl_kcw_backend.c
 tests/fuzz/fuzz_ctrl_kcw_daemon.c
 tests/fuzz/fuzz_ctrl_kcr_backend.c
 tests/fuzz/fuzz_ctrl_kcr_daemon.c
+tests/fuzz/fuzz_ctrl_obj.c
+tests/fuzz/fuzz_ctrl_sub.c
 src/lib/dns_ctrl_admin.h
 src/server/core/dns_ctrl_sup.c
 src/server/core/dns_ctrl_sup.h
