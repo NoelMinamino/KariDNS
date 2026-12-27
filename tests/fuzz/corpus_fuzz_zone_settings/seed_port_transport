@@ -1,0 +1,3 @@
+allow-transfer port 853 transport tls { 192.0.2.1; !10.0.0.0/8; key "k"; none; };
+transfer-acl-match any;
+# allow-transfer is complete

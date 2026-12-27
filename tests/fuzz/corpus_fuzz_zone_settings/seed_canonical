@@ -1,0 +1,5 @@
+allow-transfer { !192.0.2.9; 192.0.2.0/24; key "axfr.example"; };
+transfer-acl-match all;
+ecs-trusted-resolvers { 192.0.2.53; };
+additional-from-auth yes;
+zone-udp-bufsize 1232;
