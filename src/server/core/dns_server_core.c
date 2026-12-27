@@ -2781,7 +2781,7 @@ STATIC_TEST size_t g_ipc_pack_max = UDP_IPC_PACK_DEFAULT;
 STATIC_TEST ssize_t (*g_ipc_sendmsg_fn)(int, const struct msghdr *, int) = sendmsg;
 
 /* One datagram of the frames iov[0 .. cnt): 0, or the errno (a datagram goes whole or not at all).
- * 0.8: without MSG_DONTWAIT.  The queue of a worker has other senders too: the asynchronous threads (forward and program zones) and, for worker 0, the control thread.  With that flag a send does not
+ * 0.8: without MSG_DONTWAIT.  The queue of a worker has other senders too: the asynchronous threads (forward and program zones), those of the dynamic updates and, for worker 0, the control thread.  With that flag a send does not
  * wait for the send lock of the socket, which another one holds for some microseconds, and says EAGAIN (uipc_sosend_dgram(), soiolock(), FreeBSD 14 and 15): up to one in six did, and was taken for one
  * that met a full queue.  Nothing else of such a send can wait: a full queue of a unix datagram socket is ENOBUFS at once, blocking or not, and the lock is never held by a thread that sleeps.  (The
  * descriptor is non-blocking all the same: other kernels do wait for a full queue, and say EAGAIN then) */
