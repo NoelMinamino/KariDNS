@@ -688,6 +688,7 @@ register_test "core" "sh" "tests/run_phase2_core_audit_test.sh" "Phase 2 Core ar
 register_test "core" "sh" "tests/run_phase2_audit_part2_test.sh" "Phase 2 Security & boundary validation"
 register_test "core" "sh" "tests/run_response_section_order_test.sh" "RFC 1035 Response section ordering"
 register_test "core" "sh" "tests/run_sibling_additional_test.sh" "Sibling zone glue synthesis in Additional section"
+register_test "core" "sh" "tests/run_aa_chain_delegation_test.sh" "The AA bit of a CNAME / DNAME chain that ends in a delegation: AA=1 (RFC 1035 4.1.1), the referral itself AA=0, neither comes from the response cache; the same answers as named 9.20 (compared when it is installed)"
 register_test "core" "sh" "tests/run_additional_auth_chain_test.sh" "additional-from-auth and the CNAME / DNAME chains: yes follows them into the other zones, no and in-domain end them where they leave the zone of the question; the zone of the question decides, karictl reconfig, the value a primary sends; the same answers as named 9.20 with recursion no (compared when it is installed)"
 register_test "core" "sh" "tests/run_multi_instance_test.sh" "Multi-instance isolation & SO_REUSEPORT"
 register_test "core" "sh" "tests/run_forward_zone_test.sh" "RFC 5452 Forward zone upstream resolution & failover"

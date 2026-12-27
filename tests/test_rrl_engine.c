@@ -364,6 +364,13 @@ static void test_rrl_bind_keys(void) {
     n = mk_resp(r, 0, false, 0, "h2.child.example.test", "child.example.test");
     assert(!rrl_ok(A, r, n, "h2.child.example.test", 1, "example.test", false, &cfg));
 
+    /* a chain that ends in a referral is an answer for the QNAME, as in BIND, whatever its AA bit (RFC 1035 4.1.1: AA=1) */
+    for (int aa = 0; aa < 2; aa++) {
+        n = mk_resp(r, 0, aa, 1, "alias.example.test", "child.example.test");
+        rrl_make_key(&key, r, n, "alias.example.test", 1, 1, "example.test", false, nb, sizeof(nb));
+        assert(key.cls == RRL_RESP_NOERROR && key.name && strcmp(key.name, "alias.example.test") == 0);
+    }
+
     /* errors: the client prefix only */
     struct sockaddr_in e;
     memset(&e, 0, sizeof(e));

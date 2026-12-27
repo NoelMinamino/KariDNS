@@ -45,6 +45,8 @@ static _Thread_local bool t_resolve_chained;
 /* The answer has an RRset of the type that was asked for / a CNAME made from a DNAME: which answers with the DO bit are stored (rcache_do_stored()) */
 static _Thread_local bool t_resolve_matched;
 static _Thread_local bool t_resolve_dname;
+/* The answer is a referral, or a chain that ends in one (AA=1 then: RFC 1035 §4.1.1).  Neither is stored */
+static _Thread_local bool t_resolve_referral;
 /* The answer reads another zone of the view than the one the query was routed to (a CNAME / DNAME chain, the glue of an NS / MX / SRV target) and that
  * zone is a secondary whose SOA EXPIRE has passed (RFC 1034 §4.3.5, RFC 1035 §3.3.13).  The routed zone's own expiry is decided in process_query_body()
  * before the lookup; this is the same decision for a zone the lookup reaches.  xzone_expired: the chain leads into such a zone that does not serve stale
@@ -1070,7 +1072,7 @@ static bool find_delegation_dd(const zone_image_t *img, const char *qname,
         return true;
       }
       if (ns_written > 0) {
-        res[2] &= ~0x04; // Clear AA (Referral response MUST NOT have AA set)
+        res[2] &= ~0x04; // Clear AA (Referral response MUST NOT have AA set; behind a CNAME / DNAME resolve_name_answer() sets it again)
 
         // DNSSEC delegation handling (RFC 4035 §3.1.4 / RFC 5155 §7.2.3)
         if (dnssec_ok) {
@@ -1161,7 +1163,7 @@ static bool find_delegation_dd(const zone_image_t *img, const char *qname,
                 return true;
               }
               optional_full = true;
-              t_resolve_additional_cut = true;   /* (a referral is not stored, AA=0: its Additional section depends on the size all the same) */
+              t_resolve_additional_cut = true;   /* (a referral is not stored, t_resolve_referral: its Additional section depends on the size all the same) */
             }
           }
         }
@@ -1564,8 +1566,14 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
     if (depth == 0) chain_in_zone = policy != ADDITIONAL_AUTH_YES;
     bool is_ds_query = (num_qtypes > 0 && qtypes[0] == 43);
     resolve_checkpoint_t deleg_cp = save_checkpoint(offset, ancount, nscount, arcount);
+    const uint8_t chain_aa = depth > 0 ? (uint8_t)(res[2] & 0x04) : 0;
     if (find_delegation(img, current_qname, db_entry->domain, res,
                         max_res_len, offset, comp_ctx, nscount, arcount, is_ds_query, client_loc, client_ecs_tag, client_loc_tag, policy, &sib_ctx, dnssec_ok, db_entry)) {
+      /* RFC 1035 §4.1.1: with aliases the AA bit "corresponds to the name which matches the query name, or the first owner name in the answer section", and RFC 2181 §5.4.1: of an alias
+       * "only the record describing that alias is necessarily authoritative".  That CNAME / DNAME is this server's own data, so a chain that ends in a referral keeps AA (as BIND 9.20);
+       * the referral itself (depth 0) has AA=0 */
+      t_resolve_referral = true;
+      res[2] |= chain_aa;
       /* a wildcard CNAME on the way led to a referral: its proofs belong in the Authority section, and the referral has put its glue in
        * the Additional section already, so the referral is taken out, the proofs written and the referral written again (rare: DO=1 and
        * a wildcard CNAME into a delegation) */
@@ -1580,6 +1588,7 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
           return;
         (void)find_delegation_dd(img, current_qname, db_entry->domain, res, max_res_len, offset, comp_ctx, nscount, arcount, is_ds_query,
                                  client_loc, client_ecs_tag, client_loc_tag, policy, &sib_ctx, dnssec_ok, db_entry, dd, &dd_cnt);
+        res[2] |= chain_aa;
       }
       return;
     }
@@ -5559,6 +5568,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   t_resolve_chained = false;
   t_resolve_matched = false;
   t_resolve_dname = false;
+  t_resolve_referral = false;
   t_resolve_alias_failed = false;
   t_resolve_xzone_expired = false;
   t_resolve_xzone_stale = false;
@@ -5606,7 +5616,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
 
   /* 応答キャッシュに入れる: NOERROR、AA、TC なしで answer があり、EDE の付かない応答
    * (UDP の 512 オクテットに入る大きさに限る。DO で変わる応答は RCACHE_BODY_MAX まで: rcache_do_stored())。別のゾーンへ移った応答と、Additional を打ち切った応答、兄弟ゾーンのグルーを使った応答 (C1) は入れない */
-  if (rc_tag && !t_resolve_crossed_zone && !t_resolve_additional_cut && !t_resolve_sibling_glue && !t_resolve_alias_expanded && (res[3] & 0x0F) == 0 && (res[2] & 0x04) && !(res[2] & 0x02) && ancount > 0 &&
+  if (rc_tag && !t_resolve_crossed_zone && !t_resolve_additional_cut && !t_resolve_sibling_glue && !t_resolve_alias_expanded && !t_resolve_referral && (res[3] & 0x0F) == 0 && (res[2] & 0x04) && !(res[2] & 0x02) && ancount > 0 &&
       edns.ede_count == 0 && offset > q_offset && (rc_do ? rcache_do_stored(qtype) : offset <= UDP_DEFAULT_MAX_RES_LEN)) {
 #ifdef KARIDNS_UNIT_TEST
     if (g_rcache_test_resolved) g_rcache_test_resolved();

@@ -2258,7 +2258,8 @@ The default format is the master file format of RFC 1035 §5 as BIND reads it.
   name in the RDATA make no difference for the types whose canonical form ignores them (RFC 4034 §6.2: `NS`, `MX`, `CNAME`,
   `PTR`, `SRV`, ..., not `HTTPS`, `SVCB` and `LP`); the first spelling is kept. Records that different clients see (location,
   tag, time stamp) stay apart. The TTL does not make another record: **the lowest one counts** (RFC 2181 §5.2), where BIND 9.20
-  takes that of the first or of the last line. `check-dup-records` reports such records. `max-records` counts a record once and
+  takes that of the first or of the last line. (An `RRSIG` has the TTL of the RRset it covers; one that covers none at its name keeps
+  that of its first copy.) `check-dup-records` reports such records. `max-records` counts a record once and
   `max-records-per-type` each time a zone file or a transfer brings it, both as in BIND; a zone file with more than twice as many
   records as `max-records` (above 65536: with 65536 more) is refused while it is read, whatever they are. The copy of a zone that
   0.7 wrote into the zone store is served as it is until the zone changes.

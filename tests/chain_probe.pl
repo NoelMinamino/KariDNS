@@ -1,5 +1,5 @@
 #!/usr/bin/perl
-# chain_probe.pl PORT QUESTIONS RD DO - ask 127.0.0.1 each "name type" line of QUESTIONS (EDNS, over UDP; ANY over TCP) and print the answers in a form that two servers can be compared in:
+# chain_probe.pl PORT QUESTIONS RD DO [SIZE] - ask 127.0.0.1 each "name type" line of QUESTIONS (EDNS with a buffer of SIZE octets, 4096, over UDP; ANY over TCP) and print the answers in a form that two servers can be compared in:
 # "== name type rdN doN", the RCODE and the flags, then the RRs, "section owner TTL type data" with names in lower case.  The RRs of a section are sorted, but for the order in which the
 # owners come in the Answer section, which is the order of the chain.  An RRSIG is its type covered and the end of its signature.  The OPT RR is not printed.
 use strict;
@@ -7,8 +7,8 @@ use warnings;
 use IO::Select;
 use IO::Socket::INET;
 
-my ($port, $file, $rd, $do) = @ARGV;
-die "usage: chain_probe.pl PORT QUESTIONS RD DO\n" unless defined $do;
+my ($port, $file, $rd, $do, $size) = @ARGV;
+die "usage: chain_probe.pl PORT QUESTIONS RD DO [SIZE]\n" unless defined $do;
 my %type = (A => 1, NS => 2, CNAME => 5, SOA => 6, MX => 15, TXT => 16, AAAA => 28, SRV => 33, DNAME => 39, DS => 43, RRSIG => 46, NSEC => 47, ANY => 255);
 my %text = reverse %type;
 
@@ -71,7 +71,7 @@ my $id = 0;
 while (<$f>) {
     my ($qn, $qt) = split;
     $id++;
-    my $q = pack('n6', $id, $rd ? 0x100 : 0, 1, 0, 0, 1) . join('', map { pack('C/a*', $_) } split /\./, $qn) . pack('Cnn', 0, $type{$qt}, 1) . pack('CnnNn', 0, 41, 4096, $do ? 0x8000 : 0, 0);
+    my $q = pack('n6', $id, $rd ? 0x100 : 0, 1, 0, 0, 1) . join('', map { pack('C/a*', $_) } split /\./, $qn) . pack('Cnn', 0, $type{$qt}, 1) . pack('CnnNn', 0, 41, $size || 4096, $do ? 0x8000 : 0, 0);
     print "== $qn $qt rd$rd do$do\n";
     my $m = ask($s, $id, $q, $qt eq 'ANY');
     if (!defined $m) { print "  no answer\n"; next; }
