@@ -3622,7 +3622,9 @@ static void harmonize_rrset_ttls(zone_arena_t *arena) {
     if (!ri->name || ri->type_code != 46) continue;
 
     uint16_t covered = 0;
-    if (ri->is_cached) {
+    if (ri->generic_data) {              /* TYPE46 \# ... (RFC 3597 5) */
+      if (ri->generic_len >= 2) covered = (uint16_t)((ri->generic_data[0] << 8) | ri->generic_data[1]);
+    } else if (ri->is_cached) {
       covered = ri->cache.rrsig.type_covered;
     } else if (ri->rdata_count >= 1 && ri->rdata[0]) {
       covered = (uint16_t)get_type_code(ri->rdata[0]);
