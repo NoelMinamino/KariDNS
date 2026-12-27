@@ -1682,6 +1682,117 @@ static void bulk_resume(void) {
     CHECK(ctl_bulk_resume_at(&a, &b, 7) == 0);
 }
 
+/* A receiver that hands on what comes and cannot read it back: it is broken off again and again, at every kind of place, and goes on with the hashes that it has kept */
+static int stream_write(void *arg, uint64_t off, const uint8_t *p, size_t n) {
+    obj_t *const o = arg;
+    if (off != o->last) return CTL_ERR;          /* only in their order */
+    const int r = obj_write(arg, off, p, n);
+    if (r == CTL_OK) o->last += n;
+    return r;
+}
+static const ctl_bulk_io_t STREAM_IO = { NULL, stream_write, &D };
+
+static void get_on(ctl_bulk_desc_t *d, ctl_bulk_kept_t *k) {
+    const uint64_t have = k->have;
+    CHECK(ctl_bulk_get_on(&D.b, C, &N.a.conn, N.now, d, k, g_total_max, &STREAM_IO) == CTL_OK && !k->have && !k->h_object && !k->h_root && D.b.hashed == have);
+    D.used = true;
+}
+
+/* it is let go of, as when its session ends or nobody wants it for now */
+static void get_off(ctl_bulk_kept_t *k) {
+    ctl_bulk_keep(&D.b, k);
+    CHECK(!D.b.h_object && !D.b.h_root);
+    ctl_stream_t *const s = ctl_stream_find(&N.a.conn, D.b.stream);
+    ctl_bulk_free(&D.b);
+    D.used = false;
+    if (s) {
+        ctl_stream_reset(&N.a.conn, s, CTL_ST_BUSY);
+        ctl_stream_stop(&N.a.conn, s, CTL_ST_BUSY);
+    }
+    net_run(200 * CTL_MSEC);
+    bulk_release();
+}
+
+static void bulk_go_on(void) {
+    enum { CHUNK = 16384, CHUNKS = 41 };
+    ctl_bulk_kept_t k = { .have = 0 }, none = { .have = 0 };
+    bulk_begin(40 * CHUNK + 5, 20000000, 0);
+    ctl_bulk_desc_t d = { .object_type = CTL_BULK_TYPE_TEST, .chunk_size = CHUNK };
+    unsigned stops = 0;
+    for (get_on(&d, &k); D.b.result != CTL_BULK_COMPLETE; get_on(&d, &k)) {
+        const uint64_t from = D.b.hashed;
+        while (!D.b.result && !(D.b.hashed == from + 3 && D.b.buf_got > 1000)) net_step();      /* (in the middle of a chunk) */
+        if (D.b.result) break;
+        if (stops++ % 2) {                       /* the other side stops, or this one lets go of it, as when its session ends */
+            S.b.stop = true;
+            bulk_wait(10 * CTL_SEC);
+            if (D.b.result == CTL_BULK_COMPLETE) break;                  /* (the last chunk was on its way) */
+            CHECK(D.b.result == CTL_BULK_PARTIAL);
+        }
+        const uint64_t next = D.b.next;
+        get_off(&k);
+        CHECK(k.have == next && k.have >= from + 3);
+    }
+    CHECK(stops > 5 && D.b.result == CTL_BULK_COMPLETE && D.writes == CHUNKS && memcmp(S.data, D.data, S.len) == 0);
+    ctl_bulk_keep(&D.b, &k);                     /* whole: there is nothing left to go on with */
+    CHECK(!k.have && !k.h_object);
+    bulk_wait(CTL_SEC);
+    bulk_release();
+    /* everything has come, and only the end is missing (the last chunks are taken by hand, because the end is in the same packet) */
+    uint8_t h[CTL_HASH_LEN];
+    D.last = 0;
+    get_on(&d, &k);
+    while (D.b.hashed < CHUNKS / 2) net_step();
+    get_off(&k);
+    CHECK(k.have >= CHUNKS / 2 && k.have < CHUNKS);
+    for (; k.have < CHUNKS; k.have++) {
+        const uint8_t *const p = S.data + k.have * CHUNK;
+        const size_t n = k.have == CHUNKS - 1 ? 5 : CHUNK;
+        CHECK(ctl_bulk_chunk_hash(C, k.have, p, n, h) == CTL_OK && ctl_hasher_add(k.h_object, p, n) == CTL_OK && ctl_hasher_add(k.h_root, h, sizeof(h)) == CTL_OK);
+    }
+    const unsigned w = D.writes;
+    get_on(&d, &k);
+    bulk_wait(60 * CTL_SEC);
+    CHECK(D.b.result == CTL_BULK_COMPLETE && S.b.result == CTL_BULK_COMPLETE && D.writes == w);
+    bulk_release();
+    /* another object meanwhile: what is kept is of no use, and the transfer says so */
+    D.last = 0;
+    get_on(&d, &k);
+    while (D.b.hashed < 4) net_step();
+    get_off(&k);
+    S.data[S.len - 1] ^= 1;
+    get_on(&d, &k);
+    bulk_wait(60 * CTL_SEC);
+    CHECK(D.b.result == CTL_BULK_ABORTED && D.b.status == CTL_ST_PRECONDITION && D.writes < 3 * CHUNKS);
+    bulk_release();
+    net_run(200 * CTL_MSEC);
+    /* what was handed on was changed on the way to the hashes that are kept: the object is not whole */
+    D.last = 0;
+    get_on(&d, &k);
+    while (D.b.hashed < 4) net_step();
+    get_off(&k);
+    CHECK(ctl_hasher_add(k.h_object, "x", 1) == CTL_OK);
+    get_on(&d, &k);
+    bulk_wait(60 * CTL_SEC);
+    CHECK(D.b.result == CTL_BULK_ABORTED && D.b.status == CTL_ST_FAILED && D.b.resume == 0);
+    ctl_bulk_keep(&D.b, &k);
+    CHECK(!k.have);
+    bulk_release();
+    net_run(200 * CTL_MSEC);
+    /* no stream is free: what is kept stays */
+    D.last = 0;
+    get_on(&d, &k);
+    while (D.b.hashed < 2) net_step();
+    get_off(&k);
+    N.a.conn.theirs.max_bulk_streams = 0;
+    CHECK(ctl_bulk_get_on(&D.b, C, &N.a.conn, N.now, &d, &k, g_total_max, &STREAM_IO) == CTL_ERR_BUSY && k.have == 2 && k.h_object && k.h_root);
+    CHECK(ctl_bulk_get_on(&D.b, C, &N.a.conn, N.now, &d, &none, g_total_max, &STREAM_IO) == CTL_ERR_BUSY);
+    ctl_bulk_kept_free(&k);
+    ctl_bulk_kept_free(&k);
+    CHECK(!k.have && !k.h_object);
+    bulk_end();
+}
+
 /* One chunk is missing at the end of a large object.  The process that has the kept chunks sleeps until a deadline of ctl_conn_deadline() or a packet, as
  * the daemon will; a loop that comes round every millisecond would hide that nobody asks for the next call. */
 static void bulk_resume_by_timer(void) {
@@ -2246,6 +2357,7 @@ int main(void) {
     RUN(bulk_long_path);
     RUN(bulk_loss);
     RUN(bulk_resume);
+    RUN(bulk_go_on);
     RUN(bulk_resume_by_timer);
     RUN(bulk_again);
     RUN(bulk_dry);
