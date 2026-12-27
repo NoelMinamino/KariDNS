@@ -2,9 +2,11 @@
 # run_notify_silent_target_test.sh - one NOTIFY target that does not answer must not hold back the others (0.8).
 #   ZONES zones change at once (karictl reload), notify-rate RATE, `notify explicit`.  The healthy target hears of every zone in about the time that notify-rate needs for all first messages, beside
 #   a second healthy one, one that is silent over UDP (each NOTIFY is then tried once over TCP), one that is silent and `tcp-only`, one where nobody listens, and with two and six silent ones.
-#   A target with `tcp-only` that answers gets all of them, none is left out: one that needs 200 ms, 1 s or 3.5 s, and one where every 25th exchange fails.
+#   A target that answers gets all of them, none is left out: `tcp-only` after 200 ms, 1 s or 3.5 s, where every 25th exchange fails, or where every 25th zone gets no answer; and one that answers over TCP
+#   but not over UDP, beside four silent ones that fill the lists.
+#   After a reload what waits goes out with the new configuration: a target that says nothing because of a wrong key gets it without a further change.
 #   A target that comes back gets what has waited for it.  What is not sent to a silent one (more than 1024 wait) is counted in the log, not told zone by zone.
-# The targets are tests/notify_targets.pl on 127.0.0.1 and ::1 (`tcp-only` of the server statement is a matter of the address).  SKIP (exit 0) without ::1 or perl.  About 3 minutes.
+# The targets are tests/notify_targets.pl on 127.0.0.1 and ::1 (`tcp-only` of the server statement is a matter of the address).  SKIP (exit 0) without ::1 or perl.  About 5 minutes.
 set -u
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -35,20 +37,21 @@ wait_for() { # SECONDS COMMAND...
 P=$(kari_port 1 16301); H=$(kari_port 2 16302); A=$(kari_port 3 16303); B=$(kari_port 4 16304)
 echo "key \"karictl\" { algorithm hmac-sha256; secret \"$SECRET\"; };" > "$W/ctl.conf"; chmod 600 "$W/ctl.conf"
 ctl() { timeout 30 "$KARICTL" -f "$W/ctl.conf" -s "$W/c.sock" "$@"; }
-zones() { # SERIAL
-    perl -e 'my ($d, $n, $s) = @ARGV; for (1 .. $n) { open my $f, ">", "$d/$_.n" or die; print $f "\$TTL 60\n@ IN SOA ns h $s 3600 600 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n"; close $f; rename "$d/$_.n", "$d/$_" or die }' "$W/z" "$ZONES" "$1"
+zones() { # SERIAL [FIRST LAST]
+    perl -e 'my ($d, $s, $a, $b) = @ARGV; for ($a .. $b) { open my $f, ">", "$d/$_.n" or die; print $f "\$TTL 60\n@ IN SOA ns h $s 3600 600 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n"; close $f; rename "$d/$_.n", "$d/$_" or die }' "$W/z" "$1" "${2:-1}" "${3:-$ZONES}"
 }
+# (MOST: zones up to that number have the list, the others the list REST, and only those up to MOST change now; WANT: how many zones the targets wait for)
 begin() { # also-notify list, more statements, seconds for the targets, targets...
     _an=$1; _st=$2; _max=$3; shift 3
     rm -rf "$W/z" "$W/ready" "$W/back" "$W/hold" "$W/out"; mkdir "$W/z"; zones 1
     { echo "options { directory \"$W\"; pid-file \"none\"; $USER_OPT port $P; listen-on { 127.0.0.1; }; listen-on-v6 { ::1; }; notify explicit; notify-rate $RATE; also-notify { $_an }; $_st"
       echo "control-channel { socket \"$W/c.sock\"; secret \"$SECRET\"; algorithm hmac-sha256; };"
-      perl -e 'print "zone \"z$_.test\" { type master; file \"$ARGV[0]/z/$_\"; };\n" for 1 .. $ARGV[1]' "$W" "$ZONES"; } > "$W/s.conf"
-    perl "$DIR/notify_targets.pl" "$W" "$ZONES" "$_max" "$@" > "$W/out" 2> "$W/err" & TGT=$!
+      perl -e 'print "zone \"z$_.test\" { type master; file \"$ARGV[0]/z/$_\"; ", $_ > $ARGV[2] ? "also-notify { $ARGV[3] }; " : "", "};\n" for 1 .. $ARGV[1]' "$W" "$ZONES" "${MOST:-$ZONES}" "${REST:-}"; } > "$W/s.conf"
+    perl "$DIR/notify_targets.pl" "$W" "${WANT:-$ZONES}" "$_max" "$@" > "$W/out" 2> "$W/err" & TGT=$!
     wait_for 10 test -e "$W/ready" || { fail "the targets do not start: $(cat "$W/err")"; exit 1; }
     "$KARIDNS" -f -c "$W/s.conf" > "$W/s.log" 2>&1 & SRV=$!
     wait_for 30 ctl status || { fail "the server does not start: $(tail -5 "$W/s.log")"; exit 1; }
-    zones 2; ctl reload > /dev/null || fail "karictl reload"
+    zones 2 1 "${MOST:-$ZONES}"; ctl reload > /dev/null || fail "karictl reload"
 }
 # LABEL, the targets that share notify-rate, the healthy ones: they have heard of all zones in twice the time that notify-rate gives, and 10 s for a busy host.  (A calm one: 9 s, and up to 3 s more until a
 # target counts as quiet; before 0.8 was repaired: 743, 288 and 126 of 1000 zones after a minute and a half)
@@ -63,14 +66,15 @@ EOT
             { fail "$_l: the healthy target ($_h) has heard of ${_n:-no} of $ZONES zones, of the last after ${_t:-?} s (at most $_max)"; grep '\[Notify\]' "$W/s.log" | grep -v acknowledged | tail -5; }
     done
 }
-NOTSENT='(notify.failed) ::1 port .* does not answer: [0-9]* NOTIFY(s) over TCP were not sent to it'
+NOTSENT='(notify.failed) ::1 port .* does not answer: [0-9]* NOTIFYs over TCP wait for it, and [0-9a-z]* were not sent'
 # LABEL, seconds, target...: they answer, so they get every zone, in this time
 whole() {
     _l=$1; _max=$2; shift 2
     wait "$TGT"; TGT=""
     while read -r _name _n _t; do
-        _w=$ZONES; case "$_l" in *25th*) _w=$((ZONES - ZONES / 25)) ;; esac
-        [ "$_n" = "$_w" ] && [ "${_t%.*}" -le "$_max" ] && ! grep -q "$NOTSENT" "$W/s.log" && pass "$_l: all $_n zones after $_t s (at most $_max), none left out" ||
+        _w=${WANT:-$ZONES}; _e=$(echo "$_l" | sed -n 's/.*every \([0-9]*\)th zone.*/\1/p'); [ -z "$_e" ] || _w=$((_w - _w / _e))
+        [ "$_name" = m ] && continue
+        [ "$_n" = "$_w" ] && [ "${_t%.*}" -le "$_max" ] && pass "$_l: all $_n zones after $_t s (at most $_max), none left out" ||
             fail "$_l: $_n of $_w zones after $_t s (at most $_max); $(grep "$NOTSENT" "$W/s.log" | tail -1)"
     done < "$W/out"
 }
@@ -111,6 +115,30 @@ begin "::1 port $A;" "}; server ::1 { tcp-only yes; };" 120 "a=slow1000:::1:$A"
 whole "one that answers after 1 s" 40; stop
 begin "::1 port $A;" "}; server ::1 { tcp-only yes; };" 150 "a=slow3500:::1:$A"
 whole "one that answers after 3.5 s" 90; stop
+ZONES=2500
+begin "::1 port $A;" "notify-tcp-timeout 5; }; server ::1 { tcp-only yes; };" 150 "a=slow0m10:::1:$A"
+whole "one that says nothing for every 10th zone" 130; stop
+
+# 1100 zones fill the lists of four silent targets.  Then 200 others change, which have one target more: it does not answer over UDP, and is asked over TCP for the first time
+ZONES=1300; MOST=1100; WANT=200
+four=""; set --
+for i in 3 4 5 6; do q=$(kari_port $i $((16300 + i))); four="$four ::1 port $q;"; set -- "$@" "m=mute:::1:$q"; done
+REST="$four 127.0.0.1 port $H;"
+begin "$four" "notify-tcp-timeout 5; notify-retries 1; notify-retry-interval 1; }; server ::1 { tcp-only yes; };" 100 "h=deaf:127.0.0.1:$H" "$@"
+wait_for 40 grep -q "$NOTSENT" "$W/s.log" || fail "the lists are not full"
+zones 3 1101 1300; ctl reload > /dev/null
+whole "one that answers over TCP and not over UDP, beside four silent ones with full lists" 90; stop
+unset MOST WANT REST
+
+ZONES=300
+begin "::1 port $A key k1;" "notify-tcp-timeout 5; }; server ::1 { tcp-only yes; }; key \"k1\" { algorithm hmac-sha256; secret \"$SECRET\"; };" 100 "a=nokey:::1:$A"
+wait_for 30 grep -q 'over TCP failed: timed out$' "$W/s.log" || fail "a wrong key: no NOTIFY has failed"
+sed "s/::1 port $A key k1;/::1 port $A;/" "$W/s.conf" > "$W/n.conf" && mv "$W/n.conf" "$W/s.conf" && ctl reload > /dev/null || fail "karictl reload"
+# (those that were in progress or had failed before are not made again)
+wait_for 40 sh -c "[ \$(grep -c 'NOTIFY acknowledged by ::1 port .* over TCP' '$W/s.log') -ge $((ZONES - 14)) ]" &&
+    pass "a wrong key is taken away, and a reload: $(grep -c 'NOTIFY acknowledged by ::1 port .* over TCP' "$W/s.log") of $ZONES zones without a change of theirs" ||
+    fail "after the reload: $(grep -c 'NOTIFY acknowledged by ::1 port .* over TCP' "$W/s.log") of $ZONES zones"
+stop
 ZONES=1000
 
 # the silent one comes back: what has waited for it goes out, without a change.  (notify-tcp-timeout 2: its last exchange ends soon)

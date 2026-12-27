@@ -623,6 +623,12 @@ bool broker_send_logstate(const uint8_t *rec, size_t n) {
   return rr == 1 && ans == 0;
 }
 
+/* Only a unix socket can hold a descriptor whose close() waits (dns_fd_guard.h).  The guard makes a timer for its thread, a process has 32 of them, and they stay when the thread is gone: the many short threads whose
+ * connection over TCP fails must not use them up */
+static void broker_fd_close(int family, int fd) {
+  if (family == AF_UNIX) fdg_close(fd);
+  else close(fd);
+}
 int broker_connect_opts(int family, int type, struct sockaddr *addr,
                         size_t addr_len, const tcp_sockopts_t *tcp_opts) {
   if (g_broker_sock < 0)
@@ -671,11 +677,11 @@ int broker_connect_opts(int family, int type, struct sockaddr *addr,
   recv_take_rights(&msg, &fd, 1);
   pthread_mutex_unlock(&broker_lock);
   if (data[0] != 0) {                           /* the broker refused: close a descriptor that came with the answer anyway */
-    if (fd >= 0) fdg_close(fd);
+    if (fd >= 0) broker_fd_close(family, fd);
     return -1;
   }
   if (fd >= 0 && !broker_finish_connect(fd, type, tcp_opts)) {
-    fdg_close(fd);
+    broker_fd_close(family, fd);
     return -1;
   }
   return fd;

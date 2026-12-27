@@ -3,6 +3,9 @@
 #   good  answers over UDP and TCP
 #   slowMS     answers over TCP after MS milliseconds
 #   slowMSfN   the same, but closes the connection without an answer for every Nth zone (z<number>.test), each time; those do not count
+#   slowMSmN   the same, but keeps the connection for every Nth zone and says nothing
+#   deaf       takes every datagram and never answers one; answers over TCP
+#   nokey      answers over TCP, but says nothing to a signed message
 #   mute  takes every datagram and every connection, and never says anything; from the moment DIR/back exists it is good
 # DIR/ready is made when all of them listen.  Ends when every good one has heard of ZONES zones (not while DIR/hold exists; DIR/back: the mute one too, counted from then), or after SECONDS; prints a line for each of them:
 # NAME, the zones it has heard of, the seconds from the first NOTIFY that any target got (DIR/back: from that moment) to the last new zone.
@@ -26,8 +29,8 @@ for (@spec) {
     setsockopt($l, SOL_SOCKET, SO_REUSEADDR, 1);
     bind($l, $sa) or die "bind $_: $!";
     listen($l, 512) or die "listen: $!";
-    my ($ms, $nth) = $kind =~ /^slow(\d+)(?:f(\d+))?$/;
-    push @t, { name => $name, kind => $kind, u => $u, l => $l, seen => {}, last => 0, late => ($ms || 0) / 1000, nth => $nth, want => $nth ? $want - int($want / $nth) : $want };
+    my ($ms, $nth) = $kind =~ /^slow(\d+)(?:[fm](\d+))?$/;
+    push @t, { name => $name, kind => $kind, u => $u, l => $l, seen => {}, last => 0, late => ($ms || 0) / 1000, nth => $nth, hold => scalar($kind =~ /m\d+$/), want => $nth ? $want - int($want / $nth) : $want };
 }
 open(my $r, '>', "$dir/ready") or die; close $r;
 
@@ -48,6 +51,7 @@ sub heard {
 
 my %conn;       # fileno => [socket, target, octets]
 my @late;       # [when, socket, answer]
+my @kept;       # the connections that get no answer
 my $end = time + $max;
 while (time < $end) {
     if (!$back && -e "$dir/back") {
@@ -83,7 +87,11 @@ while (time < $end) {
         next if $x->{kind} eq 'mute' || length($conn{$n}[2]) < 2 || length($conn{$n}[2]) < 2 + unpack('n', $conn{$n}[2]);
         my ($z, $ans) = notify(substr($conn{$n}[2], 2));
         delete $conn{$n};
-        if (!defined $z || ($x->{nth} && $z =~ /^z(\d+)\./ && $1 % $x->{nth} == 0)) { close $c; next }
+        if ($x->{kind} eq 'nokey' && defined $z && substr($ans, 11, 1) ne "\0") { push @kept, $c; next }
+        if (!defined $z || ($x->{nth} && $z =~ /^z(\d+)\./ && $1 % $x->{nth} == 0)) {
+            if ($x->{hold}) { push @kept, $c } else { close $c }
+            next;
+        }
         heard($x, $z);
         push @late, [time + $x->{late}, $c, pack("n", length $ans) . $ans];
         @late = sort { $a->[0] <=> $b->[0] } @late;
