@@ -60,6 +60,8 @@ Neither is started by hand. The keys, peers and replay records are in `state-dir
 
 **The clocks of both hosts have to be right** (within 120 s): run `ntpd` on both, and let it set the clock before `karidns` starts. A server whose clock is wrong is silent to every peer.
 
+**The way between the hosts** has to carry datagrams of 1,200 octets: an MTU of 1,228, or 1,248 with IPv6, which every IPv6 link has. They are never fragmented. Through a tunnel with a smaller MTU there is no answer. NAT on the client's side is no problem: a session belongs to one address and port, and the next `call` makes a new one. If the NAT gives the client another port in the middle of a `call`, the answers that are missing are `lost`. With `allow-from` it is the address of the NAT that has to be allowed. Lost datagrams make a `call` slower: with 5 % loss it takes 1 to 3 s now and then, with 20 % some fail after 35 s.
+
 **Backup and virtual machines.**
 
 - An old copy of `state-dir` brings back a peer that was revoked or removed after the copy was made. After a restore look at `karictl remote peers`, and do it again.

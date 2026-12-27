@@ -46,11 +46,13 @@ export function clip(value, n) {
 }
 
 // a time from the API (ISO 8601, UTC) in the user's locale with the time zone shown; the ISO text on hover.  An unreadable value is shown as text.
+// (dateStyle and timeStyle do not go with timeZoneName: that is a TypeError, and until 0.8 every time was the ISO text because of it)
+const TIME = { year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit', timeZoneName: 'short' };
 export function formatTime(iso, lang) {
   const d = new Date(iso);
   if (typeof iso !== 'string' || Number.isNaN(d.getTime())) return plain(iso);
   try {
-    return new Intl.DateTimeFormat(lang, { dateStyle: 'medium', timeStyle: 'medium', timeZoneName: 'short' }).format(d);
+    return new Intl.DateTimeFormat(lang, TIME).format(d);
   } catch {
     return d.toISOString();
   }
