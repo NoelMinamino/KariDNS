@@ -7129,10 +7129,16 @@ STATIC_TEST volatile sig_atomic_t g_supervisor_term_count = 0; /* SIGTERM / SIGI
 STATIC_TEST _Atomic int g_backend_should_exit = 0;
 /* SIGTERM / SIGINT。起動が終わって制御スレッドがシグナルを受けられるようになった後は、
  * 制御スレッドが dnstap に STOP を送ってから終了する (O-03) ので、ここでは何もしない。
- * 起動中と、2回目のシグナル (終了処理が止まっている場合) はすぐに終了する。 */
-STATIC_TEST void backend_sig_handler(int sig) {
+ * 起動中と、2回目のシグナル (終了処理が止まっている場合) はすぐに終了する。
+ * The manager's SIGTERM is not counted: `pkill` and Ctrl-C signal every process of the server, and the manager then sends its own to each child, before or after that one.  Taken for a second
+ * one it ended the Backend in the clean checkpoint of the zone store.  (The manager itself ends a Backend that hangs with SIGKILL.) */
+static _Atomic int g_backend_term_count = 0;
+STATIC_TEST void backend_sig_handler(int sig, siginfo_t *si, void *uc) {
   (void)sig;
-  int already = atomic_exchange_explicit(&g_backend_should_exit, 1, memory_order_acq_rel);
+  (void)uc;
+  const bool from_manager = si && g_manager_pid > 0 && si->si_pid == g_manager_pid;
+  const int already = from_manager ? 0 : atomic_fetch_add_explicit(&g_backend_term_count, 1, memory_order_acq_rel);
+  atomic_store_explicit(&g_backend_should_exit, 1, memory_order_release);
   if (!already &&
       atomic_load_explicit(&g_privilege_drop_complete, memory_order_acquire) &&
       atomic_load_explicit(&g_control_signals_ready, memory_order_acquire)) {
@@ -8875,7 +8881,9 @@ int main(int argc, char **argv) {
     /* The wait is bounded: a child that does not end on SIGTERM (stuck in a database call, a start-up that missed the
      * signal) is killed after SHUTDOWN_KILL_MS, and at once by a second SIGTERM / SIGINT to the manager.  Those
      * signals are taken by the handler now (the mask was restored above), which counts them. */
-    const int shutdown_term_count = g_supervisor_term_count;
+    /* (the stop may have begun without one: a child that `pkill` signalled first, or that crashed.  The first SIGTERM is no second then: the Backend gets its time, for the clean
+     * checkpoint of the zone store too, and the exit status is that of a stop.  Before the first signal the count is 0) */
+    const int shutdown_term_count = g_supervisor_should_exit ? g_supervisor_term_count : 1;
     int64_t shutdown_start_ms = 0, kill_sent_ms = 0;
     /* 0.7: a Backend that is still in the stop of its zone store at SHUTDOWN_KILL_MS (stopshare_t; kids[0] is the Backend) is left out of the kill
      * then (be_wait) and killed at SHUTDOWN_STORE_KILL_MS, SHUTDOWN_KILL_MS after its store stop ended, or at once on a second SIGTERM / SIGINT */
@@ -8890,7 +8898,7 @@ int main(int argc, char **argv) {
         clock_gettime(CLOCK_MONOTONIC, &now_ts);
         int64_t now_ms = (int64_t)now_ts.tv_sec * 1000 + now_ts.tv_nsec / 1000000;
         if (shutdown_start_ms == 0) shutdown_start_ms = now_ms;
-        const bool again = g_supervisor_term_count != shutdown_term_count;
+        const bool again = g_supervisor_term_count > shutdown_term_count;
         const bool be_store = kids[0] != 0 && atomic_load_explicit(&g_stopshare->store_stop_pid, memory_order_acquire) == (int)kids[0];
         /* 0.8: after the first SIGKILL another one every 20 ms, to those that are left: a process that ends closes its descriptors, and a
          * close() that waits (dns_fd_guard.h) can come after the SIGKILL; the next one ends that wait */
@@ -9019,9 +9027,9 @@ int main(int argc, char **argv) {
   query_engine_key_redraw();   /* K-9: a key of its own (not the manager's), before its first thread and its first query */
   struct sigaction b_sa;
   memset(&b_sa, 0, sizeof(b_sa));
-  b_sa.sa_handler = backend_sig_handler;
+  b_sa.sa_sigaction = backend_sig_handler;
   sigemptyset(&b_sa.sa_mask);
-  b_sa.sa_flags = 0;
+  b_sa.sa_flags = SA_SIGINFO;
   sigaction(SIGTERM, &b_sa, NULL);
   sigaction(SIGINT, &b_sa, NULL);
   /* P5: SIGHUP は fork 前からブロックされている。SIG_IGN のままだと届いた時点で捨てられて
