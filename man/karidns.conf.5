@@ -1091,15 +1091,24 @@ decides what a name that no zone covers gets while the database is starting (see
 \fIDescription:\fR Size of the response cache shared by all worker threads
 (allocated once at startup; suffixes \fBK\fR and \fBM\fR, at most \fB1024M\fR;
 an invalid value is a configuration error). Answers are added when they are
-first asked for: NOERROR authoritative answers of plain queries (no DO bit, ECS,
-MQTYPE or other options that change the answer) that fit in 512 octets. Every
-reload, transfer, UPDATE or glue change of a zone, and every configuration
-reload, gives the zone a new key, so a stale answer is never returned. An answer
-whose Additional section holds glue taken from another zone of the view
-(additional-from-auth) is not cached, because the other zone can change without
-changing the key. Each cached answer takes about 160 octets (the answer itself
-plus a 32-octet index entry), so \fB32M\fR holds about 200,000 answers. \fB0\fR
-disables the cache. Changing it needs a restart.
+first asked for: NOERROR authoritative answers of plain queries (no ECS, MQTYPE
+or other options that change the answer) that fit in 512 octets. With the DO
+bit, an answer from a zone without signatures is the same and shares the entry
+of the answer without it (unless a name server or mail host has its AAAA records
+before its A records, or more than 32 addresses). From a signed zone it has an
+entry of its own, up to about 1200 octets, in a tenth of the cache kept for such
+answers, so that they do not push out the others; answers made from a wildcard
+or a DNAME, and those whose CNAME does not lead to the type asked for (other
+than A, AAAA and HTTPS), are not cached there. Every reload, transfer, UPDATE or
+glue change of a zone, and every configuration reload, gives the zone a new key,
+so a stale answer is never returned. An answer whose Additional section holds
+glue taken from another zone of the view (additional-from-auth) is not cached,
+because the other zone can change without changing the key. \fB32M\fR holds up
+to about 210,000 answers, and 22,000 with signatures (about 130 octets each,
+with one ECDSA signature and \fBminimal\-responses yes\fR; about 3,000 when each
+has the signed name servers and their addresses too): a server of many signed
+zones gains from a larger one. \fB0\fR disables the cache. Changing it needs a
+restart.
 .TP 8
 \fBwire\-cache\-max\-records <n>;\fR
 \fIDefault:\fR \fB0\fR (no limit)
@@ -4108,11 +4117,11 @@ client came through (BIND \fBlib/ns/query.c\fR: \fBclient\->view\->...\fR):
 \fBminimal\-responses\fR of the view, then \fBmax\-udp\-size\fR and the TSIG
 keys of the view. The shared response cache has no view in its key; what can
 differ between views for the same data (here the effective
-\fBminimal\-responses\fR mode, with the RD bit for \fBno\-auth\-recursive\fR) is
-part of the key, so views with the same mode share entries and views with
-different modes never get each other's bytes. Glue for the NS / MX / SRV targets
-of the shared zone that lives in another zone is looked up in the zones of the
-\fBclient's\fR view (BIND \fBquery_getzonedb()\fR:
+\fBminimal\-responses\fR mode, with the RD bit for \fBno\-auth\-recursive\fR,
+and the DO bit) is part of the key, so views with the same mode share entries
+and views with different modes never get each other's bytes. Glue for the NS /
+MX / SRV targets of the shared zone that lives in another zone is looked up in
+the zones of the \fBclient's\fR view (BIND \fBquery_getzonedb()\fR:
 \fBdns_view_findzone(client\->view, ...)\fR; \fBadditional\-from\-auth yes\fR),
 so an address of a sibling zone of the owner view is not given to the clients of
 a referencing view; a CNAME that leaves the zone is followed in the client's

@@ -47,7 +47,7 @@ test_crash_record	8
 test_presigned	1
 test_query_engine_expanded	9
 test_query_engine_protocol	0
-test_response_cache	0
+test_response_cache	15
 test_rfc_vectors	0
 test_rrl_engine	1
 test_said_once	1
