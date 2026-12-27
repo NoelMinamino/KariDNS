@@ -2,7 +2,7 @@
 
 Release notes of KariDNS, newest first. Every entry names the pull request that made the change (`#N`, in
 [NoelMinamino/KariDNS](https://github.com/NoelMinamino/KariDNS)); the detailed behaviour is in the manuals under
-`docs/`. Operators upgrading from 0.6 should follow the checklist in [docs/UPGRADING.md](docs/UPGRADING.md).
+`docs/`. Operators who upgrade from 0.7 or 0.6 follow the steps in [docs/UPGRADING.md](docs/UPGRADING.md).
 
 A pull request that changes behaviour adds its line here (docs/RELEASING.md).
 
@@ -103,7 +103,7 @@ Differences from 0.7.2.
 - An NSEC3 whose owner is not a base32hex hash is refused, as BIND does (`zone.nsec3.owner`; a transfer is rejected, an UPDATE gets SERVFAIL as from named; 0.7.x: loaded).
 - A record that a zone has twice (zone file, transfer, UPDATE, database) is answered and transferred once, as by BIND 9.20 (RFC 2181 §5; 0.7.x: every copy); the lowest TTL counts (of an RRSIG that covers no RRset at its name, the first).
   A catalog zone in which a member's `PTR` comes twice works (0.7.x: `catalog.broken`), and `karicheck` takes the same SOA twice, as `named-checkzone`; `max-records` counts such a record once.
-  With such zones upgrade the secondaries first (docs/UPGRADING.md).
+  A secondary of 0.7 that holds such a record twice needs `karictl retransfer` after its primary is upgraded, or is upgraded first (docs/UPGRADING.md).
 - Zone files: base64 after the `=` padding, an EUI48 / EUI64 written with `:`, an odd number of hex digits in an NSEC3 salt or a HIP HIT, an unquoted URI target, an unknown NXT type or one above 127, and the SvcParamKey names `ohttp` / `tls-supported-groups` (written `key8` / `key9`; PowerDNS data keeps the names) are errors, a DSYNC RRtype may be a number or `TYPEnnn`, as in BIND (0.7.x: the other way round).
 - `karicheck` warns instead of failing for what BIND loads: a GPOS value that is not a number, NAPTR flags that are not alphanumeric, a NAPTR with a regexp and a replacement, an unknown CAA tag with the critical flag, a CAA tag over 15 characters (`zone.caa.tag-length`), a GOST DS digest that is not 32 octets.
 - NSEC3 / NSEC3PARAM RRs of more than 150 iterations load, as in BIND 9.20 (0.7.x: the zone was refused); the server does not use such an NSEC3PARAM for its denial proofs (RFC 9276 §3.2). A zone whose apex NSEC3PARAM RRs have no hash algorithm 1 is not loaded from any source, as BIND 9.20 refuses it (`no supported nsec3 hash algorithm`).
