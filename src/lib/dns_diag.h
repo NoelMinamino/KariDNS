@@ -82,6 +82,8 @@ typedef struct { size_t errors, warnings; } dns_diag_mark_t;
 dns_diag_mark_t dns_diag_mark(void);        /* the error and warning counts so far */
 /* Add an entry to zones[]: the messages (errors, warnings) counted since `since` decide the result.  view / file / format may be NULL. */
 void dns_diag_zone_result(const char *zone, const char *view, const char *file, const char *format, dns_diag_mark_t since);
+/* the content id (hexadecimal) of the zone of the last dns_diag_zone_result(); settings: it covers the settings of the zone too */
+void dns_diag_zone_content_id(const char *id, bool settings);
 void dns_diag_counts(unsigned checked, unsigned skipped);
 /* One more top-level key at the end of the document (after "zones"): json_value is JSON text (an object), copied; a second call replaces it.  karidns-zone import --signer
  * puts its result there.  JSON mode only. */

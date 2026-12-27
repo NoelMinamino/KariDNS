@@ -2199,7 +2199,7 @@ static void test_rcache_do_which(void) {
             const eq_cond_t plain = { .name = "edns", .edns = true, .size = q[i].size }, with = { .name = "do", .edns = true, .dnssec = true, .size = q[i].size };
             const int want = kind ? q[i].later : q[i].first;
             if (want < 0) continue;
-            atomic_store(&w->arena.ver.generation, ++w->gen);
+            eq_new_version(w);
             eq_ask(w, q[i].name, q[i].type, &plain, true, &a);
             const uint64_t h0 = eq_hits(w);
             for (int k = 0; k < 3; k++) eq_ask(w, q[i].name, q[i].type, &with, true, &a);
@@ -2369,6 +2369,8 @@ int main(void) {
     test_rcache_do_which();
     test_rcache_do_long_chain();
     test_rcache_new_version_meanwhile();
+    test_rcache_worlds_apart();
+    assert(response_cache_init(1u << 20) > 0);
     test_rcache_equals_uncached();
     test_rcache_equals_uncached_random();
     return 0;

@@ -32,6 +32,7 @@
 #include "dns_pdns_reader.h"
 #include "dns_config_parser.h"
 #include "dns_utils.h"
+#include "dns_zone_krs.h"
 #include "db/zone2sql.h"
 #include "db/zrows_feed.h"
 #include "db/xfr_mocks.h"
@@ -175,6 +176,31 @@ static bool image_oracle_same(const zone_image_t *a, const zone_image_t *b, char
 #undef OC_BAD
 }
 
+/* the content id (docs/krs1-spec.md) of an image: "" when there is none */
+static const char *content_id(const zone_image_t *img, const char *apex, char out[KRS_ID_TEXT_SIZE]) {
+    const krs_image_opts_t o = { .apex = apex };
+    const char *why = NULL;
+    uint8_t id[KRS_ID_LEN];
+    out[0] = '\0';
+    if (img && krs_image_id(img, &o, id, NULL, &why) == KRS_OK) krs_id_text(id, out);
+    return out;
+}
+
+/* does the zone write a name in upper case?  (PowerDNS keeps names in lower case, so its zone is served in another spelling: another content) */
+static bool has_upper_names(const zone_image_t *img) {
+    krs_image_t *s = krs_image_new(img, &(krs_image_opts_t){ .apex = zone_image_name_text(img, img->apex_name) });
+    krs_item_t it;
+    bool upper = false;
+    while (s && !upper && krs_image_next(s, &it) == KRS_OK) {
+        if (it.kind != KRS_RECORD) continue;
+        for (uint16_t i = 0; i < it.u.rec.owner_len; i++) upper = upper || (it.u.rec.owner[i] >= 'A' && it.u.rec.owner[i] <= 'Z');
+        const dns_rdata_name_layout_t *lay = dns_rdata_name_layout(it.u.rec.type);
+        for (uint16_t i = lay ? lay->skip : UINT16_MAX; i < it.u.rec.rdlen; i++) upper = upper || (it.u.rec.rdata[i] >= 'A' && it.u.rec.rdata[i] <= 'Z');
+    }
+    krs_image_free(s);
+    return upper;
+}
+
 static void test_zone_files(void) {
     printf("zone files (%s)\n", g_zones_dir);
     DIR *d = opendir(g_zones_dir);
@@ -195,7 +221,7 @@ static void test_zone_files(void) {
     closedir(d);
     qsort(names, nn, sizeof(char *), cmp_names);
 
-    size_t tested = 0, skipped = 0;
+    size_t tested = 0, skipped = 0, same_id = 0;
     for (size_t k = 0; k < nn; k++) {
         char path[1024], apex[DNS_NAME_TEXT_SIZE], err[500];
         snprintf(path, sizeof(path), "%s/%s", g_zones_dir, names[k]);
@@ -279,6 +305,12 @@ static void test_zone_files(void) {
                 CHECK_MSG(li != NULL, "%s: the loader's image: %s", names[k], oerr);
                 CHECK_MSG(fi != NULL, "%s: the file's image cannot be made", names[k]);
                 if (li && fi) CHECK_MSG(image_oracle_same(li, fi, owhy, sizeof(owhy)), "%s: the loader's image is not the file's: %s", names[k], owhy);
+                {
+                    char x[KRS_ID_TEXT_SIZE], y[KRS_ID_TEXT_SIZE];
+                    const bool same = strcmp(content_id(li, rows.zone, x), content_id(fi, apex, y)) == 0;
+                    CHECK_MSG(x[0] && y[0] && (same || has_upper_names(fi)), "%s: the content id of the loader's zone is %.16s, of the file's zone %.16s", names[k], x, y);
+                    if (same) same_id++;
+                }
                 zone_image_free(li);
                 zone_image_free(fi);
                 CHECK(info.rr_count <= z->arena.count && info.rr_count >= 1);      /* the RRs of the image: the SOA once; the tag tables and the reset RRs of the extension are not RRs */
@@ -292,7 +324,52 @@ static void test_zone_files(void) {
         free(names[k]);
     }
     printf("  %zu zone files tested, %zu skipped\n", tested, skipped);
+    CHECK_MSG(same_id >= 10, "only %zu of them have one content id", same_id);
     CHECK(tested >= 15);
+}
+
+static pdns_zone_t *build_ext(const db_record_row_t *rows, size_t n, const db_meta_row_t *meta, size_t nm, const db_tag_row_t *tags,
+                              size_t nt, const db_tinydns_row_t *td, size_t ntd, const db_tagdef_row_t *defs, size_t nd);
+
+/* one content, one id: the rows of a database and the zone file (or tinydns data) that says the same */
+static void test_content_id(void) {
+    printf("content id: rows and files\n");
+    static const db_record_row_t rows[] = {
+        { 2, 300, 0, false, false, false, "www.z.test", "A", "192.0.2.1", NULL, NULL }, { 3, 60, 0, false, false, false, "www.z.test", "A", "192.0.2.10", NULL, NULL },
+        { 4, 300, 10, false, false, false, "z.test", "MX", "mail.z.test", NULL, NULL }, { 5, 300, 0, false, false, false, "mail.z.test", "A", "192.0.2.11", NULL, NULL },
+        { 6, 300, 0, false, false, false, "go.z.test", "CNAME", "www.z.test", NULL, NULL }, { 7, 300, 0, false, false, false, "go.z.test", "CNAME", "mail.z.test", NULL, NULL },
+    };
+#define ZT_SOA "z.test. 3600 IN SOA ns1.z.test. hostmaster.z.test. 2024010101 7200 3600 1209600 300\n"
+    static const char bind[] = "$TTL 300\n" ZT_SOA "$LOCATION-TAG lan 127.0.0.3 127.0.0.2/32\n$ECS-SUBNET-TAG east 198.51.100.9/24\n"
+                               "mail IN A 192.0.2.11\n$LOCATION LAN\ngo IN CNAME www\nwww 60 IN A 192.0.2.10\n$LOCATION none\n@ IN MX 10 mail\nwww IN A 192.0.2.1\n"
+                               "$ECS-SUBNET east\ngo IN CNAME mail\n";
+    static const char data[] = "%lo:10\n%l2:10.1\nZz.test:ns1.z.test:hostmaster.z.test:2024010101:7200:3600:1209600:300:3600\n@z.test::mail.z.test:10:300\n+mail.z.test:192.0.2.11:300\n"
+                               "+www.z.test:192.0.2.1:300\n+www.z.test:192.0.2.10:60::lo\nCgo.z.test:www.z.test:300:4000000065b3f2a0:lo\nCgo.z.test:mail.z.test:300\n";
+    static const db_tag_row_t tags[] = { { 3, "lan", NULL, NULL }, { 6, "lan", NULL, NULL }, { 7, NULL, "east", NULL } };
+    static const db_tagdef_row_t defs[] = { { "location", "lan", "127.0.0.3/32", NULL }, { "location", "lan", "127.0.0.2/32", NULL }, { "ecs", "east", "198.51.100.0/24", NULL } };
+    static const db_tinydns_row_t td[] = { { 3, false, 0, "lo", false, NULL }, { 6, false, 1706291872, "lo", false, NULL } };
+    static const db_tagdef_row_t tdefs[] = { { "tinydns", "lo", "10.0.0.0/8", NULL }, { "tinydns", "l2", "10.1.0.0/16", NULL } };
+    for (int k = 0; k < 2; k++) {
+        pdns_zone_t *z = k ? build_ext(rows, 6, NULL, 0, NULL, 0, td, 2, tdefs, 2) : build_ext(rows, 6, NULL, 0, tags, 3, NULL, 0, defs, 3);
+        char err[300] = "", x[KRS_ID_TEXT_SIZE], y[KRS_ID_TEXT_SIZE];
+        CHECK_MSG(!z->failed, "%s", z->error);
+        zone_image_t *li = z->failed ? NULL : pdns_zone_build_image(z, err, sizeof(err)), *fi = NULL;
+        zone_arena_t a;
+        zone_arena_init(&a);
+        parse_error_t pe = { 0 };
+        parse_context_t ctx = { .base_dir = ".", .default_origin = "z.test.", .is_standalone_mode = true, .err_out = &pe };
+        char *text = strdup(k ? data : bind);
+        const int n = k ? parse_tinydns_data(text, strlen(text), &a, &ctx) : parse_zone_fast(text, strlen(text), &a, &ctx);
+        CHECK_MSG(n >= 0, "%s", pe.error_message ? pe.error_message : "?");
+        if (n >= 0 && build_zone_index(&a, true) == 0) fi = zone_image_freeze(&a, "z.test.");
+        CHECK_MSG(li && fi, "%s", err);
+        CHECK_MSG(strcmp(content_id(li, "z.test", x), content_id(fi, "z.test.", y)) == 0 && x[0], "%s: rows %.16s, file %.16s", k ? "tinydns" : "tags", x, y);
+        zone_image_free(li);
+        zone_image_free(fi);
+        zone_arena_destroy(&a);
+        free(text);
+        pdns_zone_free(z);
+    }
 }
 
 /* ------------------------------------------------------------------ 2. corpus */
@@ -2906,6 +2983,7 @@ int main(int argc, char **argv) {
     test_kdb_name_case();
     test_zone2sql();
     test_zone_files();
+    test_content_id();
     printf("\n%d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }
