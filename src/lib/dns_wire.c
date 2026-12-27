@@ -78,6 +78,7 @@ static inline bool suffix_equals(const uint8_t *packet_buf, uint16_t offset, uin
         if (p >= stop) return false;
         // パケット側が圧縮ポインタの場合はジャンプ
         if ((*p & 0xC0) == 0xC0) {
+            if (stop - p < 2) return false;      /* (the second octet is not part of the answer) */
             uint16_t next_offset = ((*p & 0x3F) << 8) | *(p + 1);
             // 無限ループや未来へのジャンプを防止 (オフセットが真に減少すること)
             if (next_offset >= offset) return false;
@@ -91,6 +92,7 @@ static inline bool suffix_equals(const uint8_t *packet_buf, uint16_t offset, uin
         
         uint8_t len = *p;
         p++; n++;
+        if (len > stop - p) return false;
 
         // ラベルの文字列比較 (case-insensitive)
         for (uint8_t i = 0; i < len; i++) {
@@ -103,7 +105,7 @@ static inline bool suffix_equals(const uint8_t *packet_buf, uint16_t offset, uin
     }
 
     // name 側が終端(0)に達した場合、パケット側も最終的に 0 に到達しなければならない
-    while (p < stop && (*p & 0xC0) == 0xC0) {
+    while (stop - p >= 2 && (*p & 0xC0) == 0xC0) {
         uint16_t next_offset = ((*p & 0x3F) << 8) | *(p + 1);
         if (next_offset >= offset) return false;
         offset = next_offset;
@@ -111,6 +113,27 @@ static inline bool suffix_equals(const uint8_t *packet_buf, uint16_t offset, uin
     }
     
     return p < stop && *p == 0;
+}
+
+/* suffix_equals() for the same letters: "a" is not "A" */
+static inline bool suffix_same(const uint8_t *packet_buf, uint16_t offset, uint16_t end, const uint8_t *name) {
+    const uint8_t *p = packet_buf + offset, *const stop = packet_buf + end;
+    while (p < stop) {
+        if ((*p & 0xC0) == 0xC0) {
+            if (stop - p < 2) return false;
+            const uint16_t next = (uint16_t)((*p & 0x3F) << 8 | p[1]);
+            if (next >= offset) return false;
+            offset = next;
+            p = packet_buf + offset;
+            continue;
+        }
+        const size_t n = 1 + (size_t)*name;
+        if (*p != *name || n > (size_t)(stop - p) || memcmp(p, name, n) != 0) return false;
+        if (n == 1) return true;
+        p += n;
+        name += n;
+    }
+    return false;
 }
 
 int compress_name(uint8_t *packet_buf, uint16_t *offset, const uint8_t *name, compress_ctx_t *ctx, size_t max_len) {
@@ -155,7 +178,8 @@ int compress_name(uint8_t *packet_buf, uint16_t *offset, const uint8_t *name, co
             // 【重要】自分自身または未来のオフセットを指している場合は絶対に無視する
             if (entry->offset >= *offset || entry->offset >= 0x4000) continue; 
             
-            if (entry->hash == hash && suffix_equals(packet_buf, entry->offset, *offset, label)) {
+            if (entry->hash == hash &&
+                (ctx->keep_case ? suffix_same(packet_buf, entry->offset, *offset, label) : suffix_equals(packet_buf, entry->offset, *offset, label))) {
                 if ((size_t)(*offset + 2) > max_len) return -1;
                 uint16_t ptr = 0xC000 | entry->offset;
                 packet_buf[(*offset)++] = ptr >> 8;
@@ -6074,6 +6098,7 @@ bool wrap_tinydns_record(const dns_record_t *rec, dns_record_t *out_wrap, uint8_
   compress_ctx_t dummy_comp;
   memset(&dummy_comp, 0, sizeof(dummy_comp));
   compress_ctx_init_packet(&dummy_comp);
+  dummy_comp.keep_case = true;      /* (a part of a transfer: RFC 5936 §3.4) */
   if (serialize_dns_record(tmp_wire, sizeof(tmp_wire), &tmp_off, (dns_record_t *)rec, &dummy_comp, NULL, 0xFFFFFFFF) < 0) {
     return false;
   }

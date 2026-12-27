@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <string.h>
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -34,6 +35,16 @@ typedef struct {
     cidr_entry_t cidr;
     bool is_deny;
 } acl_entry_t;
+
+/* What an entry of a flat ACL list is about, and in *deny whether a match of it denies (a leading '!').  `none` is `!any`, and `!none` is `any`, as in BIND 9.20 (lib/isccfg/aclconf.c
+ * cfg_acl_fromconfig(), "none == !any"): nothing behind it is looked at.  The address match lists have it the same way (dns_config_parser.c parse_aml_body()) */
+static inline const char *acl_rule_split(const char *rule, bool *deny) {
+    *deny = rule[0] == '!';
+    if (*deny) rule++;
+    if (strcmp(rule, "none") != 0) return rule;
+    *deny = !*deny;
+    return "any";
+}
 
 /* Parse a list of ACL rules (CIDR strings, a leading '!' denies) into a calloc()ed array of count entries (an entry that does not parse stays invalid, see cidr_entry_parse()); NULL for an empty list or out of memory */
 acl_entry_t *acl_list_parse(char **acl_list, int count);

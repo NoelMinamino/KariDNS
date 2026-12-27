@@ -130,7 +130,25 @@ Differences from 0.7.2.
 - `dag @name` looks the name up once, as `dig`: with a system resolver that does not answer it gives up after 15 seconds on FreeBSD (0.7.x: 60).
   A name without an address ends `dag` with status 1 and `couldn't get address for ...`, as `dig`, and no query is sent; a line of a `-f` file is passed over (0.7.x: status 9, and the other queries were asked). In a list (`@a,b`) the other servers are asked, as before.
 - The flags of a query log line are those of BIND 9.20: `T` over TCP, `C`, `S`, `V`, `-` without RD and the EDNS version are new, and `K` is a cookie (0.7.x: `K` for every EDNS query without DO, nothing without EDNS). The response log has lost the same wrong `K`.
+- A database zone without `allow-transfer` / `allow-update` settings of its own refuses transfers and updates: the lists of `options` and `view` are no default for it, as the manual says (0.7.x: they were).
+- An address match list without an element (`{ }`, or an `acl` that is empty) matches nobody, as in BIND 9.20, also in `match-clients`, in `allow-transfer` beside a `tsig-key` and in the `ecs-trusted-resolvers` of a zone (0.7.x: as if the statement were not there).
+- `none` in an address match list is `!any`, as in BIND 9.20: what comes behind it does not count, and `!none` is `any` (0.7.x: `none` was passed over, and `{ none; any; }` let everybody in).
+- **Behaviour change:** beside the `allow-transfer` of an in-view zone (`in-view-settings view`) the `tsig-key` of the zone is no way in by itself; over a database zone that list decides alone, as the manual says (docs/UPGRADING.md).
+- Beside a `tsig-key` or with `transfer-acl-match` / `update-acl-match`, a key that the list refuses (`!key "k"` in front of it, also in a nested list) is not one of its keys (0.7.x: it could be). Address and key as BIND writes it, `{ !{ !key "k"; any; }; 192.0.2.0/24; }`, works as before.
+- The `ecs-trusted-resolvers` that a secondary of 0.5 gets with a database zone are cut at `acl-ceiling`, as those for newer ones.
+- The settings that a secondary gets with a database zone take the entries of `acl-ceiling` in their order: a `!` or `none` behind an entry that covers the whole prefix does not count (0.7.x: the prefix was left out).
+- Whether the ECS option of a query counts is decided by the zone that answers, also behind a CNAME or DNAME from another zone (0.7.x: by the first zone).
+- Records with a `$LOCATION` / `$ECS-SUBNET` tag, a tinydns location or a time stamp: an ALIAS, NS or RRSIG record that the client does not see has no effect on its answer, and a name with only such names below it does not exist for it, except in a signed zone (NXDOMAIN or the wildcard; 0.7.x: NOERROR without data).
+- An answer from a wildcard that a client gets because a name with an `$ECS-SUBNET` tag is hidden from it has the SCOPE of the tags (RFC 7871 §7.2.1; 0.7.x: 0), and so has every answer of a zone whose SOA has such a tag.
+- `blackhole` holds for open TCP connections too: they are closed at the next request, as in BIND 9.20 (0.7.x: only new connections).
+- `version.bind`, `hostname.bind` and `id.server` follow the `allow-query` and `allow-query-on` of `options` alone, as in BIND 9.20 (0.7.x: those of the view, when it had them).
 - The query log is written in batches to a file with `size` too (0.7.x: one system call for each line); the files are the same.
+- Outgoing zone transfers (AXFR, IXFR) keep the letter case of every name (RFC 5936 §3.4), as BIND 9.20 does (0.7.x: a name got the letters of an equal one before it in the message); answers to queries are compressed as before.
+- A KariDNS secondary of a zone whose tags are defined in the primary's `karidns.conf` (`location-tags`, `ecs-tags`) gives every client the records that the primary gives it (0.7.x: not all definitions that count were sent); update the primaries.
+  After a start of the primary or a change of these definitions the next change of such a zone goes to the secondaries as the whole zone, not as an IXFR.
+- The settings a secondary receives from its primary keep every condition of the primary's `allow-transfer`: the zone's `tsig-key`, `acl-ceiling`, the list of the view the transfer came through; what they cannot say is sent as `none`. Update every server that sends zones, also a secondary that other secondaries take zones from.
+- **Behaviour change:** a secondary with the settings of its primary lets a client in by an address **or** by a key of an `allow-transfer { <address>; key ...; }`, as the primary does (0.7.x: it asked for both); an `allow-transfer` in its own `zone { }` still wins (docs/UPGRADING.md).
+- **Behaviour change:** a secondary with a `tsig-key` and the `allow-transfer` of its primary decides as the primary does once the zone has come from a sender of 0.8; the key it fetches the zone with is then no longer a part of that list (docs/UPGRADING.md).
 
 ## 0.7.2
 

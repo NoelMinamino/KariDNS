@@ -377,9 +377,9 @@ not writable by others).
 .br
 \fIDescription:\fR BIND 9.20 syntax: requests from an address the list matches
 (first match decides; a non-negated match drops) are dropped without any
-response, over UDP and TCP (a TCP connection is closed at once). It is read for
-every request, so a reload adds, changes or removes it without a restart. See
-"Listening addresses".
+response, over UDP and TCP (a TCP connection is closed at once, one that is open
+at its next request). It is read for every request, so a reload adds, changes or
+removes it without a restart. See "Listening addresses".
 .TP 8
 \fBuser "<name>";\fR
 \fIDefault:\fR none
@@ -956,7 +956,7 @@ negative number or one with other characters is a configuration error).
 \fIDefault:\fR none
 .br
 \fIDescription:\fR Resolvers whose ECS option is trusted. Can be overridden per
-zone.
+zone (\fB{ }\fR there: nobody is).
 .TP 8
 \fBecs\-tags { tag "<name>" { <cidr>; ... }; ... };\fR
 \fIDefault:\fR none
@@ -1195,12 +1195,13 @@ authoritative: the TXT has TTL 0; the SOA is \fB<zone> hostmaster.<zone> 0 28800
 the apex are NODATA. \fBauthors.bind\fR is not served; any other question in
 class CH (a name that is not one of these zones, whatever the IN zones hold) is
 REFUSED with AA=0 and EDE 20, as BIND answers a CH question for which it has no
-zone. \fBallow\-query\fR of \fBoptions\fR (and of the view the client matches)
-applies; a CH zone of the same name in the configuration is served
-instead. \fBThe defaults follow BIND: \fBversion.bind\fB answers with the
-KariDNS version and \fBhostname.bind\fB with the host name.\fR Write \fBversion
-none; hostname none;\fR to say nothing. The host name is read when the
-configuration is read (the Backend never asks for it).
+zone. \fBallow\-query\fR and \fBallow\-query\-on\fR of \fBoptions\fR apply, and
+not those of the view that the client matches, as in BIND; a CH zone of the same
+name in the configuration is served instead. \fBThe defaults follow BIND:
+\fBversion.bind\fB answers with the KariDNS version and \fBhostname.bind\fB with
+the host name.\fR Write \fBversion none; hostname none;\fR to say nothing. The
+host name is read when the configuration is read (the Backend never asks for
+it).
 .PP
 \fB\fBminimal\-responses\fB.\fR As in BIND, an NS question is always answered
 with its glue, whatever the setting.
@@ -1310,7 +1311,11 @@ levels of braces are errors.
 100 is applied as written, with a warning that it is above BIND's default);
 \fBmax\-zone\-ttl\fR accepts seconds and TTL units, not ISO 8601;
 \fBmasterfile\-format raw\fR is refused; \fBauthors.bind\fR is not served;
-\fBedns\-udp\-size\fR has no effect; the \fBdnstap\-output\fR file mode and
+\fBedns\-udp\-size\fR has no effect; a negated nested address match list never
+changes what an element before it has decided (\fB{ 192.0.2.1; !{ 192.0.2.1; };
+}\fR allows 192.0.2.1, as "the first match decides" says; \fBnamed\fR 9.20
+merges the two and denies it, \fBlib/dns/iptable.c\fR
+\fBdns_iptable_merge()\fR); the \fBdnstap\-output\fR file mode and
 \fBupdate\-policy local\fR are not available.
 .SS Earlier spellings
 Twelve statements had names of KariDNS's own before BIND's were read. The
@@ -1525,13 +1530,14 @@ start-up interface snapshot, so a reload does not notice new addresses either.
 \fBblackhole { <list>; };\fR (ARM "blackhole", default \fBnone\fR): a request
 from an address for which the first matching element of the list is not negated
 is dropped before it is read, logged or looked up in the response cache; a TCP
-connection from such an address is accepted and closed at once. UDP packets from
-it that are NOTIFY answers are dropped too. As the ARM warns, \fB!address;\fR
-alone only exempts \fBaddress\fR and drops nothing (nothing else matches);
-\fBblackhole { !192.0.2.1; any; };\fR drops everyone except 192.0.2.1. Only
-requests received are affected: this server does not apply the list to the
-NOTIFY messages and SOA queries it sends or the transfers it starts. A \fBkey\fR
-element is an error.
+connection from such an address is accepted and closed at once, and one that was
+open before the list had the address is closed at its next request without an
+answer, over TLS too, as BIND does. UDP packets from it that are NOTIFY answers
+are dropped too. As the ARM warns, \fB!address;\fR alone only exempts
+\fBaddress\fR and drops nothing (nothing else matches); \fBblackhole {
+!192.0.2.1; any; };\fR drops everyone except 192.0.2.1. Only requests received
+are affected: this server does not apply the list to the NOTIFY messages and SOA
+queries it sends or the transfers it starts. A \fBkey\fR element is an error.
 .SS DNS over TLS: tls { ... } and listen-on ... tls
 Since 0.8 the server answers over TLS (DoT, RFC 7858):
 .PP
@@ -3941,7 +3947,8 @@ Clients that use this view: an address match list (addresses, prefixes,
 \fBany\fR, \fBnone\fR, \fBlocalhost\fR, \fBlocalnets\fR, acl names, nested
 lists, \fB!\fR) that may also name TSIG keys with \fBkey <name>\fR; see
 \fBChoosing a view by TSIG key\fR below. A view without \fBmatch\-clients\fR
-matches every client.
+matches every client; an empty list, \fB{ }\fR or an \fBacl\fR without an
+element, matches nobody.
 .TP 8
 \fBmatch\-destinations { <acl>; ... };\fR
 Addresses of this server that use this view: an address match list as in
@@ -4144,8 +4151,16 @@ T}
 .PP
 Requests through the owner view are not affected (owner zone, owner view,
 \fBoptions\fR). \fBtransfer\-acl\-match\fR, \fBupdate\-acl\-match\fR and
-\fBupdate\-policy\fR are the owner zone's in both modes. Transfers, NOTIFY
-targets and sources (\fBalso\-notify\fR, \fBnotify\fR, \fBnotify\-source\fR),
+\fBupdate\-policy\fR are the owner zone's in both modes; with a list of the
+in-view zone that has a negated key (\fB!key "k"\fR) an \fBany\fR does not
+count, and the list is evaluated in its order; nor does an \fBany\fR in the
+settings of a database zone. \fBBeside an \fBallow\-transfer\fB that the in-view
+zone writes\fR the \fBtsig\-key\fR of the owner zone is no way in by itself; but
+when that list has addresses and the owner zone is one of the configuration
+file, a request still has to be signed with that key or with a key of the list,
+unless the owner zone says \fBtransfer\-acl\-match any\fR (for a zone of the
+database the list decides alone, see below). Transfers, NOTIFY targets and
+sources (\fBalso\-notify\fR, \fBnotify\fR, \fBnotify\-source\fR),
 \fBixfr\-history\fR and the other transfer options are those of the owner zone
 and the owner view: the zone is one object.
 .PP
@@ -8225,14 +8240,15 @@ the ceiling are warned about when the settings are first installed and listed by
 acl\-ceiling\fR). When the settings are written for a secondary
 (\fBzone_settings_render\fR), an address entry counts as inside the ceiling only
 if \fBone non-negated ceiling entry covers the whole prefix\fR and no negated
-ceiling entry touches it; a prefix that several narrower entries cover together,
-or that has a hole made by a \fB!\fR entry, is left out. A \fB!{ any; }\fR
-inside a negated list in an ACL cannot be written as a flat list: the settings
-text of a database zone with it is refused, and the list sent to a secondary is
-\fBnone\fR. A TSIG key that a database ACL names but \fBkaridns.conf\fR no
-longer defines (after a reload) closes that ACL: transfers (or updates) of the
-zone are refused for everybody until the key is back; the log, \fBkarictl
-dbstatus <zone>\fR (\fBsettings error\fR) and the summary line say so.
+ceiling entry before it touches the prefix; a prefix that several narrower
+entries cover together, or that has a hole made by a \fB!\fR entry, is left
+out. A \fB!{ any; }\fR inside a negated list in an ACL cannot be written as a
+flat list: the settings text of a database zone with it is refused, and the list
+sent to a secondary is \fBnone\fR. A TSIG key that a database ACL names but
+\fBkaridns.conf\fR no longer defines (after a reload) closes that ACL: transfers
+(or updates) of the zone are refused for everybody until the key is back; the
+log, \fBkarictl dbstatus <zone>\fR (\fBsettings error\fR) and the summary line
+say so.
 .PP
 \fBProfiles.\fR \fBkaridns_profiles (name, settings)\fR holds named settings
 texts in the same statements; a zone names its profile with \fBdomainmetadata\fR
@@ -8560,15 +8576,19 @@ block or a nested \fB{ ... }\fR list; a leading \fB!\fR negates it. \fBThe
 elements are tried in order and the first one that matches decides\fR: a
 non-negated match allows, a negated match denies, and a client that matches
 nothing is denied (ARM: "If there is no match, access is denied"; "Order of
-insertion is significant"). \fBnone\fR matches nothing. A \fBkey\fR element
-matches a request that is signed with a TSIG key of that name and whose
-signature verified (RFC 8945 \[u00A7]5.2), whatever the client's address; key
-names are compared as domain names (case and a trailing dot do not matter), and
-a key must be defined in a \fBkey { }\fR block. A nested list matches when
-\fIits own\fR first match is a non-negated one; a negative match inside it
-counts as "no match" for the element that holds it (BIND's \fBlib/dns/acl.c\fR
-does the same), which is what makes \fB!{ !192.0.2.1; any; }; key "k1";\fR
-BIND's idiom for "from 192.0.2.1 \fBand\fR signed with k1". In
+insertion is significant"). \fBnone\fR is \fB!any\fR, as in BIND
+(\fBlib/isccfg/aclconf.c\fR): it matches every client and denies it, so nothing
+behind it in the list counts (\fB{ none; 192.0.2.1; }\fR allows nobody), and
+\fB!none\fR is \fBany\fR; inside a nested or named list it is "no match" of that
+list, and the element behind the list is tried. An empty list matches nothing. A
+\fBkey\fR element matches a request that is signed with a TSIG key of that name
+and whose signature verified (RFC 8945 \[u00A7]5.2), whatever the client's
+address; key names are compared as domain names (case and a trailing dot do not
+matter), and a key must be defined in a \fBkey { }\fR block. A nested list
+matches when \fIits own\fR first match is a non-negated one; a negative match
+inside it counts as "no match" for the element that holds it (BIND's
+\fBlib/dns/acl.c\fR does the same), which is what makes \fB!{ !192.0.2.1; any;
+}; key "k1";\fR BIND's idiom for "from 192.0.2.1 \fBand\fR signed with k1". In
 \fBallow\-update\fR the bare name of a defined key is accepted as well
 (\fBallow\-update { k1; };\fR is \fBkey "k1"\fR).
 .PP
@@ -8611,14 +8631,15 @@ and TCP alike, to zones of every type (\fBmaster\fR, \fBslave\fR, \fBforward\fR,
 answer. The cached answers do not depend on the client; because the check comes
 first, an answer cached for a client that may ask is never given to one that may
 not (tested with the cache warm). A CNAME that leads into another zone of the
-view is followed only if the client may ask \fIthat\fR zone as well; otherwise
-the answer ends with the CNAME that has been collected (NOERROR) and is not
-cached, and glue taken from another zone is left out for such a client. A
-request signed with a key is checked with that key (\fBkey\fR elements); a
-request whose TSIG fails is answered NOTAUTH before this check, as before. Zone
-transfers (AXFR/IXFR over TCP) are governed by \fBallow\-transfer\fR only and
-NOTIFY by the primaries and \fBallow\-notify\fR; \fBallow\-query\fR does not
-apply to them. \fBUPDATE\fR (RFC 2136) to a primary zone is checked against
+view is followed only if the client may ask \fIthat\fR zone as well (and its ECS
+option counts there only if that zone trusts the resolver); otherwise the answer
+ends with the CNAME that has been collected (NOERROR) and is not cached, and
+glue taken from another zone is left out for such a client. A request signed
+with a key is checked with that key (\fBkey\fR elements); a request whose TSIG
+fails is answered NOTAUTH before this check, as before. Zone transfers
+(AXFR/IXFR over TCP) are governed by \fBallow\-transfer\fR only and NOTIFY by
+the primaries and \fBallow\-notify\fR; \fBallow\-query\fR does not apply to
+them. \fBUPDATE\fR (RFC 2136) to a primary zone is checked against
 \fBallow\-query\fR (and \fBallow\-query\-on\fR) first, as BIND does
 (\fBlib/ns/update.c\fR, \fBcheckqueryacl()\fR): a client that may not query the
 zone may not update it either, whatever \fBallow\-update\fR or
@@ -8766,8 +8787,8 @@ loader, \fBacl\-ceiling\fR as the bound, and no \fBacl\fR names,
 \fBlocalhost\fR, \fBlocalnets\fR or nesting in them; the same holds for the
 settings a secondary receives from its primary (they replace what \fBoptions\fR
 or the view say, but not a statement written in the secondary's own \fBzone {
-}\fR; the settings a primary sends contain only the zone's own
-\fBallow\-transfer\fR, not the one of its view or of \fBoptions\fR).
+}\fR; the list of the view or of \fBoptions\fR is sent only for a zone with a
+\fBtsig\-key\fR).
 .PP
 \fB\fBlocalhost\fB and \fBlocalnets\fB\fR (BIND 9.20 ARM, \fBacl\fR):
 \fBlocalhost\fR matches the IPv4 and IPv6 addresses of all network interfaces of
@@ -9536,8 +9557,8 @@ T{
 \fBallow\-transfer { <addresses> key "<name>"; ... };\fR and
 \fBtransfer\-acl\-match\fR
 T}	T{
-the zone has an \fBallow\-transfer\fR: the addresses (with their \fB!\fR), the
-key \fInames\fR, \fBport\fR and \fBtransport\fR
+the zone has an \fBallow\-transfer\fR or a \fBtsig\-key\fR: the addresses (with
+their \fB!\fR), the key \fInames\fR, \fBport\fR and \fBtransport\fR
 T}
 \&\fBecs\-trusted\-resolvers { ... };\fR	T{
 the zone or \fBoptions\fR has the list and the zone's own data has none
@@ -9547,26 +9568,86 @@ T{
 T}	\&the zone or \fBoptions\fR sets them
 .TE
 .PP
-Only the zone's own \fBallow\-transfer\fR is sent: the one of its view or of
-\fBoptions\fR is not (the secondary has its own). A zone's list that has a
-negated key (\fB!key "k"\fR) is sent as \fBallow\-transfer { none; };\fR,
-because the flat form cannot say it. A secondary of 0.7.x does not know
-\fBport\fR and \fBtransport\fR: it drops the whole text of a zone that has them
-(with a warning) and keeps its own settings. Never sent: \fBacl\-ceiling\fR,
-TSIG secrets (only key names), \fBmasters\fR, \fBalso\-notify\fR,
-\fBallow\-update\fR, \fBallow\-query\fR or any other server-level policy. The
-ACLs of a \fIdatabase\fR zone are cut at the primary's \fBacl\-ceiling\fR before
-they are sent: an address or prefix that is not entirely inside the ceiling and
-a key that the ceiling does not name are left out, and a database zone's ACL
-without a configured ceiling is sent as \fBnone\fR (the secondary must never get
-a wider list than the primary applies). A text longer than 32,768 octets is not
-sent (logged). The same record is sent in an IXFR (right after the opening SOA)
-and in an AXFR, and a secondary that serves the zone to others sends the
-settings in force on it. The tag definitions of the configuration
-(\fBlocation\-tags\fR / \fBecs\-tags\fR of the zone, else \fBoptions\fR) that
-the records of the zone use are sent as tag definitions (65403 / 65404) when the
-zone data defines no tags of its own; the secondary then resolves tags as the
-primary does and needs no \fBlocation\-tags\fR of its own for the zone.
+\fBA secondary never lets a client transfer the zone that its primary
+refuses\fR, as long as it uses the received list:
+.IP \(bu 2
+The zone's \fBtsig\-key\fR is a condition of the list and is sent with it (its
+name). A list of the view or of \fBoptions\fR alone is not sent (the secondary
+has its own); it is sent when the zone has a \fBtsig\-key\fR, which counts
+together with that list. A zone's empty list (\fBallow\-transfer { };\fR), and a
+database zone without one, are sent as \fBnone\fR.
+.IP \(bu 2
+The received list decides alone, as at the primary. The secondary's own
+\fBtsig\-key\fR is the key it fetches the zone with (and signs NOTIFY with); it
+is a condition only of a list that is written at the secondary, and of one that
+came from KariDNS 0.7 or before, which did not send every condition of the
+primary. (Since 0.8 a text with an \fBallow\-transfer\fR ends in the comment
+\fB# allow\-transfer is complete\fR.)
+.IP \(bu 2
+A list that lets a client in by an address \fBor\fR by a key goes with
+\fBtransfer\-acl\-match any;\fR; one with a negated address among them is sent
+without it, and the secondary then asks for both.
+.IP \(bu 2
+For a zone that is shared with a view and has an \fBallow\-transfer\fR of its
+own there (\fBin\-view\-settings view\fR), the list of the view that the
+transfer came through is sent, with the zone's \fBtsig\-key\fR where that is a
+condition of this list (Zones shared between views).
+.IP \(bu 2
+\fBport\fR and \fBtransport\fR go with the list that decides. A secondary of
+0.7.x does not know \fBport\fR and \fBtransport\fR: it drops the whole text of a
+zone that has them (with a warning) and keeps its own settings.
+.IP \(bu 2
+What the text cannot say is sent as \fBallow\-transfer { none; };\fR: a list
+with a negated key (\fB!key "k"\fR), for example. Then write an
+\fBallow\-transfer\fR in the secondary's own \fBzone {}\fR; it wins.
+.IP \(bu 2
+\fBtransfer\-acl\-match any;\fR in the secondary's own \fBzone {}\fR wins over
+the received value too: without an \fBallow\-transfer\fR beside it, it applies
+to the received list.
+.PP
+Never sent: \fBacl\-ceiling\fR, TSIG secrets (only key names), \fBmasters\fR,
+\fBalso\-notify\fR, \fBallow\-update\fR, \fBallow\-query\fR or any other
+server-level policy. The \fBallow\-transfer\fR of a \fIdatabase\fR zone is sent
+together with the primary's \fBacl\-ceiling\fR, as one list that lets in nobody
+whom the two together refuse: an address or prefix that is not entirely inside
+the ceiling and a key that the ceiling does not name are left out, unless the
+client has to pass the other kind of entry as well; where the ceiling asks for
+an address or a key that the zone does not, the entries of the ceiling are in
+the list, with \fBtransfer\-acl\-match all;\fR. Without a configured ceiling, or
+with a key that is not defined at the primary, it is \fBnone\fR. The
+\fBecs\-trusted\-resolvers\fR are cut at the ceiling. Of a text longer than
+32,768 octets only \fBallow\-transfer { none; };\fR is sent (logged). The same
+record is sent in an IXFR (right after the opening SOA) and in an AXFR, and a
+secondary that serves the zone to others sends the settings in force on it.
+.PP
+\fBThe tag definitions of the primary.\fR When the zone data defines no tags of
+its own, the primary sends the definitions of its configuration
+(\fBlocation\-tags\fR / \fBecs\-tags\fR of the zone, else \fBoptions\fR) as tag
+definitions (65403 / 65404): those of the tags that the records of the zone use,
+and of the definitions before them the ranges that take a client away from them
+(the first definition that covers a client decides). The secondary then shows
+every client the records that the primary shows it and needs no
+\fBlocation\-tags\fR of its own for the zone. The SCOPE of its answers to
+queries with a client subnet can be shorter than the primary's, since it does
+not know the ranges that make no difference to the zone; every client inside the
+scope it returns gets the same answer. Four things to know:
+.IP \(bu 2
+A definition that is changed without a new serial does not reach the
+secondaries: raise the serial of the zone, or run \fBkarictl retransfer
+<zone>\fR at the secondary.
+.IP \(bu 2
+An IXFR carries no definitions. The first change after a start of the primary,
+after a change of the definitions that count for the zone, or with a tag that
+brings new ones, is therefore sent as the whole zone; the changes after it go by
+IXFR again.
+.IP \(bu 2
+A record with a tag that the primary's configuration does not define is shown to
+nobody, at the secondary either, as long as the primary has definitions of that
+kind (\fBlocation\-tags\fR or \fBecs\-tags\fR). When it has none at all, the
+secondary uses its own, if it has any.
+.IP \(bu 2
+A secondary takes at most 4,096 definitions and 65,536 ranges with a zone; a
+transfer with more fails (logged).
 .PP
 \fBOn the secondary.\fR The text is parsed with the restricted parser
 (\fBfile\fR, \fBtype\fR, \fBinclude\fR, unknown statements are errors; a text

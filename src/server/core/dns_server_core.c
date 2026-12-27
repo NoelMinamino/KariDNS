@@ -5810,7 +5810,7 @@ process_tcp_client: ;
         bool client_closed = false;
         bool parked_out = false;        /* D1a: the request is parked: nothing more is read from this connection now */
         const msg_env_t env = { .ctx = ctx, .park = park_on ? &park : NULL, .park_timeout_ms = park_timeout_ms, .res_buf = tcp_res_buf, .cc = &thread_compress_ctx,
-                                .qlog_enabled = qlog_enabled, .eff_max_qps = eff_max_qps, .kq = kq, .tcp = ctx_tcp };
+                                .qlog_enabled = qlog_enabled, .eff_max_qps = eff_max_qps, .blackhole_on = blackhole_on, .kq = kq, .tcp = ctx_tcp };
 
         while (processed_queries < 16) {
           uint8_t *msg = NULL;
