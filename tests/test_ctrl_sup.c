@@ -262,12 +262,12 @@ static void a_start(void) {
   CHECK(stat(sock, &st) == 0 && S_ISSOCK(st.st_mode) && (st.st_mode & 0777) == 0600);
   child_sup_start_all();
   CHECK(turns(5000, "serve", "set ") && turns(5000, "tx", "set "));
-  snprintf(want, sizeof(want), "start serve --link 2 --name %s --state-dir %s/state --addr 127.0.0.1#%d --addr ::1#%d --manager-pid %d\n", S.name, g_top, g_port[0], g_port[1], (int)getpid());
+  snprintf(want, sizeof(want), "start serve --link 3 --name %s --state-dir %s/state --addr 127.0.0.1#%d --addr ::1#%d --manager-pid %d\n", S.name, g_top, g_port[0], g_port[1], (int)getpid());
   CHECK(strstr(notes("serve"), want) != NULL);
-  snprintf(want, sizeof(want), "start --link 2 --socks 46 --uid 70002 --gid 70002 --manager-pid %d\n", (int)getpid());
+  snprintf(want, sizeof(want), "start --link 3 --socks 46 --uid 70002 --gid 70002 --manager-pid %d\n", (int)getpid());
   CHECK(strstr(notes("tx"), want) != NULL);
   /* r w c(onnect) a(ccept) F(cntl) n(ames).  No right to change a flag, and the helper's sockets cannot be read */
-  CHECK(strstr(notes("serve"), "fds 0:r 1:w 2:w 3:r 4:rwa 5:w 6:r 7:r 8:w 9:rn 10:rn\n") != NULL);
+  CHECK(strstr(notes("serve"), "fds 0:r 1:w 2:w 3:r 4:rwa 5:w 6:r 7:r 8:w 9:r 10:w 11:rn 12:rn\n") != NULL);
   CHECK(strstr(notes("tx"), "fds 0:r 1:w 2:w 3:r 4:r 5:w 6:wc 7:wc\n") != NULL);
   if (!strstr(notes("serve"), "fds 0:r 1:w 2:w 3:r 4:rwa")) printf("%s", notes("serve"));
   char nice_want[20];
@@ -277,12 +277,12 @@ static void a_start(void) {
   CHECK(child_group_running(&S.g));
 }
 
-/* As the Backend: the two pipes to the karidns-ctrl that runs.  false: there is no message */
-static int g_ask = -1, g_answer = -1;
+/* As the Backend: the four pipes to the karidns-ctrl that runs.  false: there is no message */
+static int g_ask = -1, g_answer = -1, g_want = -1, g_zones = -1;
 static uint32_t g_start;
 static bool take_pipes(void) {
   ctrl_link_msg_t m = { 0, 0 };
-  int fd[2];
+  int fd[CTRL_LINK_FDS];
   struct iovec v = { &m, sizeof(m) };
   union { struct cmsghdr h; char b[CMSG_SPACE(sizeof(fd))]; } u;
   struct msghdr h = { .msg_iov = &v, .msg_iovlen = 1, .msg_control = u.b, .msg_controllen = sizeof(u.b) };
@@ -293,8 +293,12 @@ static bool take_pipes(void) {
   memcpy(fd, CMSG_DATA(c), sizeof(fd));
   close_fd(&g_ask);
   close_fd(&g_answer);
+  close_fd(&g_want);
+  close_fd(&g_zones);
   g_ask = fd[CTRL_LINK_IN];
   g_answer = fd[CTRL_LINK_OUT];
+  g_want = fd[CTRL_LINK_FEED_IN];
+  g_zones = fd[CTRL_LINK_FEED_OUT];
   g_start = m.start;
   return true;
 }
@@ -309,8 +313,12 @@ static void the_pipes(void) {
   CHECK(take_pipes() && !take_pipes() && g_start == 1);
   CHECK(cap_rights_get(g_ask, &r) == 0 && cap_rights_contains(&in, &r) && cap_rights_contains(&r, &in));
   CHECK(cap_rights_get(g_answer, &r) == 0 && cap_rights_contains(&out, &r) && cap_rights_contains(&r, &out));
+  CHECK(cap_rights_get(g_want, &r) == 0 && cap_rights_contains(&in, &r) && cap_rights_contains(&r, &in));
+  CHECK(cap_rights_get(g_zones, &r) == 0 && cap_rights_contains(&out, &r) && cap_rights_contains(&r, &out));
   CHECK(read(g_ask, &c, 1) == -1 && errno == EAGAIN && write(g_answer, "x", 1) == 1);      /* (they do not block, and the other ends are open) */
-  for (int i = 0; i < 2; i++) CHECK(S.start.ask[i] == -1 && S.start.answer[i] == -1);
+  CHECK(read(g_want, &c, 1) == -1 && errno == EAGAIN && write(g_zones, "x", 1) == 1);
+  /* the manager keeps none of them, so each side sees the end of the other */
+  for (int i = 0; i < 2; i++) CHECK(S.start.ask[i] == -1 && S.start.answer[i] == -1 && S.start.want[i] == -1 && S.start.zones[i] == -1);
 }
 
 static void a_reload(void) {
@@ -440,8 +448,8 @@ static void not_handed(void) {
   int fits = 0;
   const ctrl_link_msg_t m = { CTRL_LINK_MAGIC, 7 };
   while (fits < 1000) {
-    const int two[2] = { g_ask, g_answer };
-    if (!child_send_fds(S.link_fd, &m, sizeof(m), two, 2)) break;
+    const int four[CTRL_LINK_FDS] = { g_ask, g_answer, g_want, g_zones };
+    if (!child_send_fds(S.link_fd, &m, sizeof(m), four, CTRL_LINK_FDS)) break;
     fits++;
   }
   printf("  (%d messages fit)\n", fits);

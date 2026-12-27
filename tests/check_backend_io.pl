@@ -54,7 +54,7 @@ my @allow = (
     ['src/server/core/dns_ctrl_sup.c', 'admin_open', 'listen', 1, 'manager', 'as bindat()'],
     ['src/server/core/dns_ctrl_sup.c', 'admin_open', 'socket', 2, 'manager', 'as bindat() and connectat()'],
     ['src/server/core/dns_ctrl_sup.c', 'h_open', 'pipe2', 1, 'start', 'the Backend\'s word to the manager that it has a new configuration (dns_ctrl_link.h)'],
-    ['src/server/core/dns_ctrl_sup.c', 'h_prepare', 'pipe2', 5, 'manager', 'the pipes of karidns-ctrl and karidns-ctrl-tx, new for each start; two of them between karidns-ctrl and the Backend'],
+    ['src/server/core/dns_ctrl_sup.c', 'h_prepare', 'pipe2', 7, 'manager', 'the pipes of karidns-ctrl and karidns-ctrl-tx, new for each start; four of them between karidns-ctrl and the Backend'],
     ['src/server/core/dns_ctrl_sup.c', 'udp_open', 'bind', 1, 'manager', 'the UDP sockets of the remote control channel; every other process closes them right after its fork'],
     ['src/server/core/dns_ctrl_sup.c', 'udp_open', 'socket', 1, 'manager', 'as bind()'],
     ['src/server/core/dns_crash_record.c', 'crash_record_init', 'mmap', 1, 'start', 'the crash records that all processes share, no file'],

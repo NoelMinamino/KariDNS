@@ -1,0 +1,156 @@
+/*
+ * test_ctl_kcr.c - the frames of the feeds between the Backend and karidns-ctrl (src/ctl/ctl_kcr.c), against docs/kdctl1-spec.md 14.10.  Needs no crypto library.
+ */
+#include "ctl_kcr.h"
+#include "ctl_test.h"
+
+static uint8_t b[CTL_KCR_MAX + 1], g_id[48], g_has[48];
+static const uint8_t ZONE[] = "\7example\4test";     /* 14 octets with the root label */
+#define ZLEN 14
+static size_t n;
+static ctl_kcr_side_t from = CTL_KCR_BACKEND;
+static ctl_kcr_t f;
+
+static int next(size_t len) { return ctl_kcr_next(b, len, from, b[4] == CTL_KCR_HELLO, &f); }
+
+/* The whole frame is taken, every shorter piece of it asks for more, what follows it does not matter, and it comes from one side and at one time only */
+static void whole(void) {
+    for (size_t k = 0; k < n; k += n > 2000 && k > 200 && k < n - 200 ? 997 : 1) {
+        uint8_t *const p = malloc(k + 1);        /* (its end is seen by ASan) */
+        memcpy(p, b, k);
+        CHECK(ctl_kcr_next(p, k, from, b[4] == CTL_KCR_HELLO, &f) == 0);
+        free(p);
+    }
+    b[n] = 0xff;
+    CHECK(next(n + 1) == (int)n);
+    CHECK(ctl_kcr_next(b, n, from, b[4] != CTL_KCR_HELLO, &f) == CTL_ERR);
+    if (b[4] != CTL_KCR_HELLO) CHECK(ctl_kcr_next(b, CTL_KCR_HDR, from == CTL_KCR_BACKEND ? CTL_KCR_DAEMON : CTL_KCR_BACKEND, false, &f) == CTL_ERR);
+    CHECK(next(n) == (int)n);
+}
+/* octet i as v: refused; as it was: taken */
+#define BAD(i, v) do { const uint8_t was_ = b[i]; b[i] = (uint8_t)(v); CHECK(next(n) == CTL_ERR); b[i] = was_; CHECK(next(n) == (int)n); } while (0)
+/* the length says v: refused from the header on */
+#define BAD_LEN(v) do { uint8_t was_[4]; memcpy(was_, b + 8, 4); ctl_put32(b + 8, (uint32_t)(v)); CHECK(next(CTL_KCR_HDR) == CTL_ERR); memcpy(b + 8, was_, 4); CHECK(next(n) == (int)n); } while (0)
+
+static void header(void) {
+    from = CTL_KCR_BACKEND;
+    n = ctl_kcr_put_hello(b);
+    CHECK(n == 16 && memcmp(b, "KCR1\1\0\0\0\0\0\0\4\0\1\0\0", 16) == 0);
+    whole();
+    CHECK(f.version == 1);
+    from = CTL_KCR_DAEMON;
+    whole();
+    for (int i = 0; i < 4; i++) {                /* the magic is looked at from the first octet on */
+        b[i] ^= 1;
+        CHECK(next((size_t)i) == 0 && next((size_t)i + 1) == CTL_ERR);
+        b[i] ^= 1;
+    }
+    for (int i = 5; i < 8; i++) BAD(i, 1);
+    BAD(14, 1); BAD(15, 1);
+    BAD_LEN(3); BAD_LEN(5); BAD_LEN(0xffffffff);
+    b[4] = 12;
+    CHECK(ctl_kcr_next(b, n, CTL_KCR_BACKEND, false, &f) == CTL_ERR && ctl_kcr_next(b, n, CTL_KCR_DAEMON, false, &f) == CTL_ERR);
+}
+
+static void feeds(void) {
+    char *peers[CTL_KCR_PEERS + 1], name[CTL_NAME_LEN];
+    static char many[CTL_KCR_PEERS + 1][8];
+    for (int i = 0; i <= CTL_KCR_PEERS; i++) {
+        snprintf(many[i], sizeof(many[i]), "p%d", i);
+        peers[i] = many[i];
+    }
+    from = CTL_KCR_BACKEND;
+    n = ctl_kcr_put_feed(b, 15, "customers", peers, 2);
+    CHECK(n == 12 + 4 + 3 * 64);
+    whole();
+    CHECK(f.type == CTL_KCR_FEED && f.feed == 15 && f.npeers == 2 && strcmp(f.name, "customers") == 0);
+    ctl_kcr_peer(&f, 1, name);
+    CHECK(strcmp(name, "p1") == 0);
+    BAD(13, 16);                                 /* its number */
+    BAD(15, 1); BAD(15, 3); BAD(14, 1);          /* another count than there are names */
+    BAD(16, 0); BAD(16, ' '); BAD(16 + 63, 'x'); BAD(16 + 64, 0); BAD(16 + 128, '\n');
+    BAD_LEN(4 + 63); BAD_LEN(4 + 64 * 65 + 1);
+    n = ctl_kcr_put_feed(b, 0, "x", peers, CTL_KCR_PEERS);
+    whole();
+    CHECK(ctl_kcr_put_feed(b, 0, "x", peers, CTL_KCR_PEERS + 1) == 0 && ctl_kcr_put_feed(b, 16, "x", peers, 1) == 0 && ctl_kcr_put_feed(b, 0, "a b", peers, 1) == 0);
+    peers[0] = "";
+    CHECK(ctl_kcr_put_feed(b, 0, "x", peers, 1) == 0);
+    n = ctl_kcr_put_feed(b, 0, "x", peers, 0);
+    whole();
+    CHECK(f.npeers == 0);
+    n = ctl_kcr_put_feeds(b, 16);
+    whole();
+    CHECK(f.type == CTL_KCR_FEEDS_ARE && f.feed == 16);
+    BAD(13, 17); BAD(14, 1);
+    n = ctl_kcr_put_complete(b, 3);
+    whole();
+    CHECK(f.type == CTL_KCR_COMPLETE && f.feed == 3);
+    BAD(13, 16); BAD(15, 1);
+}
+
+static void zones(void) {
+    from = CTL_KCR_BACKEND;
+    n = ctl_kcr_put_zone(b, 2, ZONE, ZLEN, 7, 0x100000001ULL, g_id);
+    CHECK(n == 12 + 64 + ZLEN);
+    whole();
+    CHECK(f.type == CTL_KCR_ZONE && f.feed == 2 && f.state == 0 && f.serial == 7 && f.size == 0x100000001ULL && memcmp(f.id, g_id, 48) == 0 && f.zone_len == ZLEN && memcmp(f.zone, ZONE, ZLEN) == 0);
+    BAD(13, 16); BAD(14, 1); BAD(14, 2); BAD(15, 1);
+    BAD(12 + 64, 6); BAD(12 + 64, 8); BAD(12 + 64, 64); BAD(12 + 65, 'E'); BAD(12 + 64 + ZLEN - 1, 1);      /* the name */
+    BAD_LEN(64); BAD_LEN(64 + 256);
+    n = ctl_kcr_put_zone(b, 2, ZONE, ZLEN, 7, 9, NULL);
+    whole();
+    CHECK(f.state == 1 && f.serial == 0 && f.size == 0);
+    BAD(14, 0); BAD(19, 1); BAD(27, 1); BAD(75, 1);
+    n = ctl_kcr_put_zone(b, 0, (const uint8_t *)"", 1, 0, 1, g_id);       /* the root */
+    whole();
+    n = ctl_kcr_put_gone(b, 2, ZONE, ZLEN);
+    whole();
+    CHECK(f.type == CTL_KCR_GONE && f.feed == 2 && f.zone_len == ZLEN);
+    BAD(13, 16); BAD(15, 1); BAD(16, 0); BAD_LEN(4); BAD_LEN(4 + 256);
+}
+
+static void streams(void) {
+    from = CTL_KCR_BACKEND;
+    n = ctl_kcr_put_token(b, CTL_KCR_BEGIN, 0x0102030405060708ULL);
+    whole();
+    CHECK(f.type == CTL_KCR_BEGIN && f.token == 0x0102030405060708ULL);
+    BAD_LEN(7); BAD_LEN(9);
+    n = ctl_kcr_put_data(b, 5, CTL_KCR_DATA_MAX);
+    CHECK(n == CTL_KCR_MAX);
+    whole();
+    CHECK(f.type == CTL_KCR_DATA && f.token == 5 && f.len == CTL_KCR_DATA_MAX && f.data == b + 20);
+    BAD_LEN(8); BAD_LEN(8 + CTL_KCR_DATA_MAX + 1);
+    n = ctl_kcr_put_end(b, 5, CTL_KCR_OK, 77, g_id);
+    whole();
+    CHECK(f.type == CTL_KCR_END && f.token == 5 && f.state == CTL_KCR_OK && f.size == 77 && memcmp(f.id, g_id, 48) == 0);
+    BAD(20, 1); BAD(20, 3); BAD(21, 1); BAD(23, 1); BAD(31, 0); BAD_LEN(67);
+    n = ctl_kcr_put_end(b, 5, CTL_KCR_NOT_THERE, 77, g_id);
+    whole();
+    CHECK(f.state == CTL_KCR_NOT_THERE && f.size == 0);
+    BAD(20, 0); BAD(31, 1); BAD(79, 1);
+    from = CTL_KCR_DAEMON;
+    n = ctl_kcr_put_want(b, 6, 3, ZONE, ZLEN, g_id, g_has);
+    CHECK(n == 12 + 112 + ZLEN);
+    whole();
+    CHECK(f.type == CTL_KCR_WANT && f.token == 6 && f.feed == 3 && memcmp(f.id, g_id, 48) == 0 && memcmp(f.has, g_has, 48) == 0 && f.zone_len == ZLEN);
+    BAD(21, 16); BAD(22, 1); BAD(27, 1); BAD(12 + 112, 3); BAD_LEN(112); BAD_LEN(112 + 256);
+    n = ctl_kcr_put_want(b, 6, 3, ZONE, ZLEN, g_id, NULL);
+    whole();
+    CHECK(ctl_is_zero(f.has, 48));
+    n = ctl_kcr_put_token(b, CTL_KCR_CANCEL, 6);
+    whole();
+    CHECK(f.type == CTL_KCR_CANCEL && f.token == 6);
+    BAD_LEN(7);
+}
+
+int main(void) {
+    printf("test_ctl_kcr\n");
+    t_fill(g_id, sizeof(g_id));
+    t_fill(g_has, sizeof(g_has));
+    RUN(header);
+    RUN(feeds);
+    RUN(zones);
+    RUN(streams);
+    printf("PASS: test_ctl_kcr\n");
+    return 0;
+}

@@ -1068,7 +1068,7 @@ Reserved now so that they need no wire change: operations 0x0400-0x04ff, object 
 
 ```
 manager (root) -- creates UDP sockets, admin socket, pipes; starts and restarts
-  |-- Backend (capability mode)      <== KCW1: two pipes, one for each direction ==>  karidns-ctrl serve
+  |-- Backend (capability mode)      <== KCW1, KCR1: two pipes each, one for each direction ==>  karidns-ctrl serve
   |-- routers, broker, dbloader ...
   |-- karidns-ctrl serve   user karidns-ctrl      capability mode; keys, parsing, sessions
   |        || a pipe for the records, a second one for the answers to FLUSH
@@ -1146,6 +1146,8 @@ This is the Backend/router pattern of 0.7 (`udp-receive backend`) on a small sca
 | admin listen socket | CAP_ACCEPT, CAP_EVENT, and what an accepted socket takes over from it: CAP_READ, CAP_WRITE, CAP_GETSOCKOPT (`getpeereid`); accepted: CAP_READ, CAP_WRITE, CAP_EVENT, CAP_GETSOCKOPT |
 | KCW1, requests (write end) | CAP_WRITE, CAP_EVENT |
 | KCW1, answers (read end) | CAP_READ, CAP_EVENT |
+| KCR1, zones of the feeds (read end) | CAP_READ, CAP_EVENT |
+| KCR1, requests for them (write end) | CAP_WRITE, CAP_EVENT |
 | state directory | CAP_LOOKUP, CAP_READ, CAP_WRITE, CAP_SEEK, CAP_CREATE, CAP_FTRUNCATE, CAP_FSYNC, CAP_RENAMEAT_SOURCE, CAP_RENAMEAT_TARGET, CAP_UNLINKAT |
 | replay file | CAP_PREAD, CAP_PWRITE, CAP_FSYNC |
 | stdin and stdout (`/dev/null`) | CAP_READ, CAP_FSTAT; CAP_WRITE, CAP_FSTAT |
@@ -1159,7 +1161,7 @@ A process that is trusted less writes to the one that is trusted more on a pipe,
 
 - As for `karidns-dbloader`: the pair is restarted alone, delay 1, 2, 4 ... 60 s, reset after 10 minutes of uptime, no hard stop.
 - **The manager keeps the UDP descriptors open the whole time** (the one exception is a socket that has to be replaced, 14.2). While the daemon is down, datagrams wait in or overflow the socket buffer, and no ICMP port unreachable is sent. A scan does not see the restart.
-- New KCW1 pipes are made for each start. The Backend's **two** ends go to it in one message with `SCM_RIGHTS`, over a control pair that exists since before the forks and is one-way (manager to Backend). The manager limits them before it sends them, and the Backend checks their rights before the first use.
+- New KCW1 and KCR1 pipes are made for each start. The Backend's **four** ends go to it in one message with `SCM_RIGHTS`, over a control pair that exists since before the forks and is one-way (manager to Backend). The manager limits them before it sends them, and the Backend checks their rights before the first use.
 - **`restart-on-crash`.** When the whole server is started again after a crash, every descriptor is closed for the time of the delay (1 to 16 s). During it the port is closed and the kernel answers with ICMP. This is the same as for a server that is not running (L1).
 - Datagrams that waited in the buffer are judged as usual; old ones fail S4.
 
@@ -1279,6 +1281,30 @@ options {
 - `bulk-rate-limit` is never cut silently: the helper's ceilings are computed from it (14.2), and `karidns-ctrl` logs all of them at start and after a reload.
 - Peers are not in `karidns.conf`. A remote `reload` can therefore never change who has access, and neither can the Backend.
 - `permissions-ceiling` with `reload` or `reconfig` gives a `karicheck` note.
+
+### 14.10 The zones of the feeds (KCR1)
+
+Two more pipes between the Backend and `karidns-ctrl`, made and handed over with those of KCW1 (14.4), so that a zone of any size holds up neither the control thread nor a request: at the Backend's end they belong to a thread of their own. Frame: `"KCR1" || type (1) || reserved (3) || length of the body (4)`, then the body. The feeds are numbered from 0; names of zones are in wire form and lower case.
+
+| Type | Direction | Body |
+|---|---|---|
+| 1 HELLO | both, the first frame and only the first | version (2) = 1, reserved (2) |
+| 2 FEED | Backend to `karidns-ctrl` | number (2), number of peers (2), name (64), the names of the peers (64 each, at most 64) |
+| 3 FEEDS | Backend | how many feeds there are (2, at most 16), reserved (2). The list is whole now, and a feed that is not in it is gone |
+| 4 ZONE | Backend | feed (2), state (1): 0 there, 1 unavailable; reserved (1), serial (4), size (8), content id (48), name. With state 1 only the name |
+| 5 GONE | Backend | feed (2), reserved (2), name |
+| 6 COMPLETE | Backend | feed (2), reserved (2). **What was said of this feed until here is a whole set**: only now can it be given to peers |
+| 7 BEGIN | Backend | token (8) |
+| 8 DATA | Backend | token (8), 1 to 65,536 octets of a KRS1 stream |
+| 9 END | Backend | token (8), status (1): 0 whole, 1 the zone is not there, 2 it could not be written; reserved (3), size (8), content id (48) |
+| 10 WANT | `karidns-ctrl` to Backend | token (8), feed (2), reserved (6), the content id wanted (48), the one that the peer has, or 0 (48), name |
+| 11 CANCEL | `karidns-ctrl` | token (8) |
+
+- **One stream at a time.** ZONE, GONE and COMPLETE can stand between two DATA frames.
+- **The Backend decides what is in a feed**, again for every WANT. When the zone has changed since the id was named, the stream is the one of now, and END says which it is.
+- **Neither end trusts the other**, as in 14.7: a frame that breaks the rules ends the connection.
+- **The end of a pipe ends everything that was under way**: the Backend lets go of the zone, and says everything again to the next `karidns-ctrl`. Nothing is taken over from one connection to the next. A `karidns-ctrl` that takes no octet for 30 s has ended its connection.
+- **The rights of the four ends are exact.** The Backend refuses a message with an end that is missing, has another right or one too many, and one that it has had before; the connection that stands goes on.
 
 ## 15. Logs and counters
 

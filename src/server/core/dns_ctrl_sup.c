@@ -413,6 +413,8 @@ static void start_close(ctrl_sup_t *s) {
     close_fd(&s->start.flushed[i]);
     close_fd(&s->start.ask[i]);
     close_fd(&s->start.answer[i]);
+    close_fd(&s->start.want[i]);
+    close_fd(&s->start.zones[i]);
   }
 }
 
@@ -462,7 +464,7 @@ static bool h_prepare(child_group_t *g, child_start_t *st, char *err, size_t err
     if (ok) s->start.set[i] = p[0], s->feed[i].fd = p[1];
   }
   ok = ok && pipe2(s->start.rec, O_CLOEXEC | O_NONBLOCK) == 0 && pipe2(s->start.flushed, O_CLOEXEC | O_NONBLOCK) == 0 && pipe2(s->start.ask, O_CLOEXEC | O_NONBLOCK) == 0 &&
-       pipe2(s->start.answer, O_CLOEXEC | O_NONBLOCK) == 0;
+       pipe2(s->start.answer, O_CLOEXEC | O_NONBLOCK) == 0 && pipe2(s->start.want, O_CLOEXEC | O_NONBLOCK) == 0 && pipe2(s->start.zones, O_CLOEXEC | O_NONBLOCK) == 0;
   if (!ok) {
     snprintf(err, errlen, "no descriptors: %s", strerror(errno));
     start_close(s);
@@ -488,6 +490,8 @@ static bool h_prepare(child_group_t *g, child_start_t *st, char *err, size_t err
   child_fd(a, s->start.flushed[0], &in);
   child_fd(a, s->start.answer[0], &in);
   child_fd(a, s->start.ask[1], &out);
+  child_fd(a, s->start.zones[0], &in);
+  child_fd(a, s->start.want[1], &out);
   child_fd(b, s->start.set[TX], &in);
   child_fd(b, s->start.rec[0], &in);
   child_fd(b, s->start.flushed[1], &wr);
@@ -517,20 +521,22 @@ static bool h_prepare(child_group_t *g, child_start_t *st, char *err, size_t err
   return true;
 }
 
-/* The Backend gets its ends of the two pipes to karidns-ctrl, each with the rights that it needs */
+/* The Backend gets its ends of the four pipes to karidns-ctrl, each with the rights that it needs */
 static void link_hand(ctrl_sup_t *s) {
   const ctrl_link_msg_t m = { CTRL_LINK_MAGIC, (uint32_t)s->g.starts };
-  int fds[CTRL_LINK_FDS];
+  int fds[CTRL_LINK_FDS], *const mine[CTRL_LINK_FDS] = { &s->start.ask[0], &s->start.answer[1], &s->start.want[0], &s->start.zones[1] };      /* (in the order of ctrl_link_fd_t) */
   cap_rights_t in, out;
   cap_rights_init(&in, CAP_READ, CAP_EVENT);
   cap_rights_init(&out, CAP_WRITE, CAP_EVENT);
-  if (!limit_fd_rights(s->start.ask[0], &in, "remote control requests") || !limit_fd_rights(s->start.answer[1], &out, "remote control answers")) {
+  if (!limit_fd_rights(s->start.ask[0], &in, "remote control requests") || !limit_fd_rights(s->start.answer[1], &out, "remote control answers") ||
+      !limit_fd_rights(s->start.want[0], &in, "requests for zones") || !limit_fd_rights(s->start.zones[1], &out, "zones of the feeds")) {
     child_group_kill(&s->g, "the pipes to the server cannot be limited");
     return;
   }
-  fds[CTRL_LINK_IN] = s->start.ask[0];
-  fds[CTRL_LINK_OUT] = s->start.answer[1];
-  s->start.ask[0] = s->start.answer[1] = -1;      /* (child_group_hand() has them now, whatever comes of it) */
+  for (int i = 0; i < CTRL_LINK_FDS; i++) {      /* (child_group_hand() has them now, whatever comes of it) */
+    fds[i] = *mine[i];
+    *mine[i] = -1;
+  }
   (void)child_group_hand(&s->g, s->link_fd, &m, sizeof(m), fds, CTRL_LINK_FDS);
 }
 
@@ -582,7 +588,7 @@ void ctrl_sup_setup(ctrl_sup_t *s) {
   memset(s, 0, sizeof(*s));
   for (int i = 0; i < KARIDNS_CTRL_LISTEN_MAX; i++) s->udp[i] = -1;
   s->admin_fd = s->req_fd = s->link_fd = s->feed[0].fd = s->feed[1].fd = -1;
-  for (int i = 0; i < 2; i++) s->start.set[i] = s->start.rec[i] = s->start.flushed[i] = s->start.ask[i] = s->start.answer[i] = -1;
+  for (int i = 0; i < 2; i++) s->start.set[i] = s->start.rec[i] = s->start.flushed[i] = s->start.ask[i] = s->start.answer[i] = s->start.want[i] = s->start.zones[i] = -1;
   s->prog[SERVE] = (child_prog_t){
     .name = "karidns-ctrl",
     .log = { "[CTRL]", "karidns-ctrl", LOGC_GENERAL, LOG_CRIT },      /* (a revocation that is not durable, a second key for one code: somebody has to look at it now) */

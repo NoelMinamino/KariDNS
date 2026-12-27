@@ -546,6 +546,9 @@ src/ctl/ctl_kcw.h
 docs/kdctl1-spec.md
 tests/test_ctl_txrec.c
 tests/test_ctl_kcw.c
+src/ctl/ctl_kcr.c
+src/ctl/ctl_kcr.h
+tests/test_ctl_kcr.c
 tests/test_ctrl_kcw.c
 tests/test_ctrl_bulk.c
 tests/test_ctrl_state.c
