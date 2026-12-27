@@ -33,7 +33,16 @@ static int slow_rand(uint8_t *p, size_t n) {
     return ctl_rand(p, n);
 }
 #define ctl_rand(p, n) slow_rand(p, n)
+/* a way with an MTU that is smaller than a full datagram */
+static size_t g_mtu;
+static ssize_t small_send(int fd, const void *p, size_t n, int flags) {
+    if (!g_mtu || n <= g_mtu) return send(fd, p, n, flags);
+    errno = EMSGSIZE;
+    return -1;
+}
+#define send(fd, p, n, flags) small_send(fd, p, n, flags)
 #include "../src/ctrld/ctrl_client.c"
+#undef send
 #undef ctl_rand
 #undef fsync
 #include "../src/ctrld/ctrl_call.c"
@@ -398,6 +407,13 @@ static void first_key_of_several(void) {
         WANT(strncmp(R.out, first, 60) == 0);
     }
     WANT(run(args, NULL, NULL) == 0 && strncmp(R.out, first, 60) == 0);
+}
+
+/* A way that takes no full datagram: said, because this host knows it; everything else that is silent has one text */
+static void small_mtu(void) {
+    g_mtu = 1000;
+    WANT(runf("{\"id\":\"1\",\"op\":\"hello\"}\n", NULL, "call --server ns1 --state-dir %s --timeout 1", g_dir) == 9 && strstr(R.out, "no-answer") && strstr(R.err, "too large for the way"));
+    g_mtu = 0;
 }
 
 /* waits until the client has put its question, and gives the name it proposes */
@@ -852,6 +868,7 @@ int main(void) {
     RUN(call_pages);
     RUN(call_slow_reader);
     RUN(call_losses);
+    RUN(small_mtu);
     RUN(lock_and_clock);
     RUN(rotate_own_key);
     RUN(rotate_server_key);

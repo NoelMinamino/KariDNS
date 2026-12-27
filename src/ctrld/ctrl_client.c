@@ -458,7 +458,9 @@ int cl_sandbox(client_t *cl) {
 }
 
 static void net_send(client_t *cl, const uint8_t *d, size_t len) {
-    if (send(cl->sock, d, len, 0) < 0 && errno == ECONNREFUSED) cl->refused++;      /* an ICMP error; what else fails is repeated like a lost datagram */
+    if (send(cl->sock, d, len, 0) >= 0) return;
+    if (errno == ECONNREFUSED) cl->refused++;    /* an ICMP error; what else fails is repeated like a lost datagram */
+    else if (errno == EMSGSIZE) cl->too_large++;
 }
 
 static void send_cb(void *arg, const ctl_addr_t *to, const ctl_addr_t *from, const uint8_t *d, size_t len) {
@@ -587,7 +589,8 @@ void cl_no_answer(const client_t *cl) {
     char a[64];
     addr_text(&cl->p.addr, a);
     cl_say("no answer from %s: wrong address or port, firewall, clock off by more than the window (%u s), key unknown or revoked, or the server is down.  The log of the server may say more%s", a,
-           (unsigned)(CTL_CLOCK_WINDOW / CTL_SEC), cl->refused ? ".  (ICMP errors came: perhaps nothing listens on this port; anybody can send such an error)" : "");
+           (unsigned)(CTL_CLOCK_WINDOW / CTL_SEC),
+           cl->too_large ? ".  (The datagrams are too large for the way to it: they need an MTU of 1228, 1248 with IPv6, and are never fragmented)" : cl->refused ? ".  (ICMP errors came: perhaps nothing listens on this port; anybody can send such an error)" : "");
 }
 
 static bool pump_end(client_t *cl) {
