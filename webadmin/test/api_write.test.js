@@ -438,6 +438,13 @@ test('karictl that fails: the change is in the database, the answer says the rel
       }, { 'karictl-config': CTL_CONF })();
     }
   }
+  // the server gave up the answer, not the reload (db-reload-timeout): it is requested, and the log says so
+  await withTools((c) => (c.file === KCTL ? exit(3, { stdout: "ERROR timeout: the database loader did not answer within db-reload-timeout; the reload may still be applied (see 'karictl dbstatus')\n" }) : standard()(c)), async (d, { dom }) => {
+    const r = await dom('PATCH', PATCH, { body: www({ reload: true }) });
+    is(r, 200);
+    assert.equal(r.body.reload, 'requested');
+    assert.ok(d.log.lines.some((l) => /^warn .* karictl reload example\.test: the server did not answer within its db-reload-timeout/.test(l)));
+  }, { 'karictl-config': CTL_CONF })();
   // no restricted key configured: a request for a reload is refused before anything is written
   await withTools(standard(), async (d, { dom }, t) => {
     const r = await dom('PATCH', PATCH, { body: www({ reload: true }) });

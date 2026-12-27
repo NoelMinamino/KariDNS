@@ -10,6 +10,9 @@
  *
  * -DPACE_US=N (optional): after the release the frames of the pass are sent on one at a time, N microseconds apart, so that a pass of a hundred thousand zones lasts long enough for a test to act in the middle of it.
  *
+ * -DSTOP_FILE='"/path/stop"' (optional): while that file is there, only the first STOP_AFTER frames of the pass go on after the release and the rest waits, so
+ * that the pass cannot end before a test has done what it does in the middle of it (a sleep after the release raced the end of the pass).
+ *
  * -DHELLO_MASK=11 (optional): the features of the loader's HELLO (tag 5) are ANDed with it, so that the Backend meets a loader that has fewer of them (11: KDB_FEAT_STORE | KDB_FEAT_LOOKUP | KDB_FEAT_IMAGE, the loader of an earlier
  * version that does a lookup of a name without the body of the zone).  The server clears the environment of the loader, so this is a compile time choice.
  *
@@ -42,6 +45,18 @@
 #ifndef PACE_US
 #define PACE_US 0              /* 0.7 M2 (tests/run_db_firststart_store_test.sh): after the release the frames of the pass go on one at a time, this many microseconds apart (0: all at once) */
 #endif
+
+#ifndef STOP_AFTER
+#define STOP_AFTER 8           /* frames of the pass (2048 zones each) that go on while STOP_FILE is there */
+#endif
+static bool stop_here(unsigned sent) {
+#ifdef STOP_FILE
+    return sent >= STOP_AFTER && access(STOP_FILE, F_OK) == 0;
+#else
+    (void)sent;
+    return false;
+#endif
+}
 
 #define HDR 12              /* KDB1: magic(4) type(2) flags(2) length(4) */
 #define T_HELLO 1
@@ -124,6 +139,7 @@ int main(int argc, char **argv) {
     size_t fwd = 0;              /* the bytes of from_loader (from its start) that may go to the Backend */
     size_t scan = 0;             /* the frames up to here have been looked at */
     int held = 0;                /* 0: nothing held yet; 1: after MANIFEST_BEGIN, holding; 2: released */
+    unsigned sent = 0;           /* the frames that went on since the release */
     bool backend_open = true, loader_open = true;
     uint8_t tmp[65536];
     while (backend_open || loader_open) {
@@ -136,7 +152,7 @@ int main(int argc, char **argv) {
         int budget = (PACE_US > 0 && held == 2 && from_loader.off < fwd) ? 0 : 1;      /* (paced: the next frame when the one before has gone) */
         /* the frames that may be sent on */
         for (;;) {
-            if (held == 1 || (PACE_US > 0 && held == 2 && budget <= 0)) break;
+            if (held == 1 || (PACE_US > 0 && held == 2 && budget <= 0) || (held == 2 && stop_here(sent))) break;
             if (from_loader.len - scan < HDR) break;
             uint8_t *h = from_loader.p + scan;
             const uint32_t len = ((uint32_t)h[8] << 24) | ((uint32_t)h[9] << 16) | ((uint32_t)h[10] << 8) | h[11];
@@ -145,6 +161,7 @@ int main(int argc, char **argv) {
             if (type == T_HELLO) mask_hello(h, len, HELLO_MASK);
             scan += HDR + len;
             fwd = scan;
+            if (held == 2) sent++;
             if (held == 0 && type == T_MANIFEST_BEGIN) held = 1;       /* (the MANIFEST_BEGIN goes, what follows waits) */
             if (PACE_US > 0 && held == 2 && --budget <= 0) break;
         }

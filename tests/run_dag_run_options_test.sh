@@ -23,7 +23,7 @@ trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 FAILED=0
 CHECKS=0
 fail() { printf 'FAIL: %s\n' "$*"; FAILED=$((FAILED + 1)); }
-P1=$(kari_port 1); P2=$(kari_port 2); BP=$(kari_port 3); NOBODY=$(kari_port 4)
+P1=$(kari_port 1); P2=$(kari_port 2); BP=$(kari_port_outside 3); NOBODY=$(kari_port 4)
 perl tests/mock_dns_log.pl "$P1" "$P2" "$BP" >> "$W/log" 2>&1 & PIDS="$!"
 kari_wait_log "$W/log" '^ready' 10 || { cat "$W/log"; echo "FAIL: mock_dns_log.pl did not start"; exit 1; }
 V6=""; grep -q '^ready 6' "$W/log" && V6=1 || echo "SKIP: no ::1: the lists of two servers are not asked"
@@ -167,6 +167,27 @@ cases() {
     one "$w" "digrc -c, a type on the next line" 0 "a.test:p1:t15:c255 b.test:p1:t15:c255" "" -p "$P1" a.test b.test
     DIGRC="x.test;-q y.test;-c CH z.test TXT"
     one "$w" "digrc names are passed over" 0 "a.test:p1:t1:c3" "" -p "$P1" a.test
+    # an option at a line's end has no value: none is taken from the next line or from the command line
+    for o in -c -t -p -q -x -b -k -y -f; do
+        DIGRC="$o"
+        one "$w" "digrc $o without a value" 1 "" "" -p "$P1" a.test
+        said "$w" "digrc $o without a value" 1 "Invalid option: $o"
+    done
+    for lines in "-c;CH" "-t;MX" "-4 -q" "-t MX;-p"; do
+        DIGRC="$lines"
+        one "$w" "digrc '$lines'" 1 "" "" -p "$P1" a.test MX b.test
+        said "$w" "digrc '$lines'" 1 "Invalid option: -"
+    done
+    # -x with its address is passed over.  Only dag: dig asks that PTR question at the system's resolver, which a test must not do
+    if [ "$w" = dag ]; then
+        DIGRC="-x 192.0.2.7"
+        one "$w" "digrc -x" 0 "a.test:p1:t1" "" -p "$P1" a.test
+        one "$w" "digrc -x, no name" 0 ".:p1:t2" "" -p "$P1"
+        DIGRC="-x192.0.2.7;MX"
+        one "$w" "digrc -xADDRESS" 0 "a.test:p1:t15" "" -p "$P1" a.test
+        DIGRC="-t MX -x 192.0.2.7"
+        one "$w" "digrc -x behind -t" 0 "a.test:p1:t15" "" -p "$P1" a.test
+    fi
     DIGRC="-t MX"
     one "$w" "digrc -t: the default type" 0 "a.test:p1:t16 b.test:p1:t15" "" -p "$P1" a.test TXT b.test
     said "$w" "digrc -t: the default type" 0 "extra type option"

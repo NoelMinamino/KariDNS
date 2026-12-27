@@ -1,4 +1,4 @@
-.TH KARIDNS\-SIGNER 8 "2026-12-26" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-SIGNER 8 "2026-12-27" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-signer.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-signer \- keeps the zones of a KariDNS database (PostgreSQL or SQLite3)
@@ -641,7 +641,9 @@ transaction after its own writes; karidns-zone.md).
 \fBimport \-\-signer \-\-reload\fR in the same transaction as the
 signatures. SQLite3: \fBkarictl reload <zone>\fR with the signer's restricted
 key. A failed reload is a warning (the zone is signed; the server serves the old
-version until it reloads).
+version until it reloads). So is a reload the server did not confirm within its
+\fBdb\-reload\-timeout\fR (a slow disk): the server goes on with it, and
+\fBkarictl dbstatus\fR tells whether it failed after all.
 .IP 8. 4
 \fBState.\fR \fBkaridns_signer_state\fR: \fBsigned_at\fR, \fBsigned_serial\fR,
 \fBsigned_generation\fR, \fBmin_expire\fR, \fBnext_due\fR, \fBattempts\fR = 0,
