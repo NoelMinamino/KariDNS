@@ -612,8 +612,10 @@ sg_phase_algorithm_change() {
         dbq "DELETE FROM cryptokeys WHERE id = $old" > /dev/null
         sg_due_now $z
         sg_wait 60 "$z: signed after the CSK is removed (two DNSKEYs)" 'sg_try_export '$z'; [ "$(sg_ndnskey '$z')" = 2 ]'
-        sg_wait 10 "$z: the warning is gone" '[ "$(sg_state '$z' "coalesce(last_warning, '"'-'"')")" = - ]'
-        sleep 6                                                              # (the TTL of the DNSKEY RRset: until then the signatures of the KSK stay)
+        sg_wait 10 "$z: the warning about the keys is gone" 'case "$(sg_state '$z' "coalesce(last_warning, '"'-'"')")" in -|"the server may still serve"*) true ;; *) false ;; esac'      # (without a server every reload fails, and that is a warning too)
+        # (the signatures of the KSK stay until the server has had the DNSKEY RRset for its TTL; the signer looks at karidns_server_status every 5 s)
+        if [ "${SG_SERVER:-0}" != 1 ]; then echo "  SKIP: the end of the rollover of $z: no server that confirms the DNSKEY RRset"; continue; fi
+        sleep 12
         sg_roll_run $z "signed when the TTL of the DNSKEY RRset has passed"
         sg_verify $z split
         sg_eq "$z: the rollover has ended: no RRset has two signatures" "$(awk '{ for (i = 2; i < NF; i++) if ($i == "RRSIG") { print $1, $(i + 1); next } }' "$T/out/$z.zone" | sort | uniq -d | wc -l | tr -d ' ')" 0
@@ -787,7 +789,18 @@ sg_phase_store() {
     sg_wait 30 "the refusal is a warning" 'grep -q "store.test: karictl reload store.test failed .*this reload is refused" "$SG_LOG"'
     s0=$(sg_serial store.test)
     sg_store_served four 192.0.2.65 && fail "the change is served although the reload was refused" || pass "the server has the old version"
+    sg_wait 10 "...and last_warning says so (the WebAdmin shows it)" 'sg_state store.test last_warning | grep -q "^the server may still serve an older version of the zone: karictl reload store.test failed"'
     sg_wait 90 "the change is served after the second reload" 'sg_store_served four 192.0.2.65'
+    sg_eq "...with the same serial" "$(sg_serial store.test)" "$s0"
+    sg_wait 10 "...and the warning is gone" '[ "$(sg_state store.test "coalesce(last_warning, '"'-'"')")" = - ]'
+    # a signer that is started again asks at once for a reload that had not worked, and signs nothing for it
+    : > "$T/out/s.refuse"
+    sg_store_add again 192.0.2.68
+    sg_wait 30 "a reload is refused again" '[ -n "$(sg_state store.test last_warning)" ]'
+    sg_stop
+    s0=$(sg_serial store.test)
+    sg_start
+    sg_wait 15 "the signer that is started again brings the version to the server" 'sg_store_served again 192.0.2.68'
     sg_eq "...with the same serial" "$(sg_serial store.test)" "$s0"
 
     echo "== S4: a new signature without a change is served before the old one expires"

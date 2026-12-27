@@ -2,8 +2,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseConfig } from '../lib/config.js';
-import { Daemon, REQUEST_POLL, REQUEST_BATCH, CATCHUP_EVERY, LOCKED_DELAY } from '../lib/daemon.js';
-import { backoff, busyDelay, RELOAD_RESIGN } from '../lib/scheduler.js';
+import { Daemon, REQUEST_POLL, REQUEST_BATCH, CATCHUP_EVERY, LOCKED_DELAY, RELOAD_NOTE, RELOAD_SAY } from '../lib/daemon.js';
+import { backoff, busyDelay } from '../lib/scheduler.js';
 
 const CONF = 'database = sqlite3\nsqlite-file = /db\nkarictl-config = /k\nworkers = 2\nvalidity = 14d\nrefresh = 3d\njitter = 1d\ndebounce = 5';
 
@@ -202,17 +202,20 @@ test('signed: the state with next_due from the expiration, the request answered,
   assert.equal(m.d.stats.signed, 1);
 });
 
-test('a reload that failed is repeated alone, with the backoff, until the server has the zone; a signer started again meanwhile signs the zone once more', async () => {
+test('a reload that failed is repeated alone, with the backoff, until the server has the zone: no new signature, the usual next_due, and last_warning says it meanwhile', async () => {
   const asked = [];
   const answers = [{ warning: 'karictl reload a.test failed: down' }, {}];
   const m = make({ reload: async (ctx, z, cwd) => { asked.push([z, cwd]); return answers.shift(); } });
   m.ctx.work = '/work';
   m.db.due = [{ domainId: 1, zone: 'a.test', attempts: 0 }];
-  m.outcomes.set(1, { status: 'signed', serial: 5, generation: 41, minExpire: m.clock.now + 1209600, durationMs: 9, request: null, warnings: ['down'], reload: { warning: 'down' } });
+  const minExpire = m.clock.now + 1209600;
+  m.outcomes.set(1, { status: 'signed', serial: 5, generation: 41, minExpire, durationMs: 9, request: null, warnings: ['down'], notice: 'careful', reload: { warning: 'down' } });
   await m.d.tick();
   await idle(m.d);
-  assert.equal(find(m.calls, 'recordSuccess')[0][2].nextDue, m.clock.now + RELOAD_RESIGN);
-  assert.ok(m.logs.includes('info a.test: the reload is asked for again in 60 s'));
+  assert.equal(find(m.calls, 'recordSuccess')[0][2].nextDue, minExpire - 3 * 86400);
+  const names = m.calls.map((c) => c[0]);
+  assert.ok(names.indexOf('recordNotice') < names.indexOf('recordSuccess'), 'a signer that dies after the state still finds the zone by its warning');
+  assert.deepEqual(find(m.calls, 'recordNotice')[0][2], `careful; ${RELOAD_NOTE}down`);
   m.db.due = [];
   m.clock.now += backoff(1) - 1;
   await m.d.tick();
@@ -222,24 +225,44 @@ test('a reload that failed is repeated alone, with the backoff, until the server
   assert.equal(m.d.inflight.size, 1, 'it counts as a worker, and the zone is not signed meanwhile');
   await idle(m.d);
   assert.deepEqual(asked[0], [{ domainId: 1, zone: 'a.test', generation: 41 }, '/work']);
-  assert.ok(m.logs.some((l) => /^warn a\.test: karictl reload a\.test failed: down; asked again in 120 s$/.test(l)));
   m.clock.now += backoff(2);
   await m.d.tick();
   await idle(m.d);
   assert.equal(asked.length, 2);
-  assert.ok(m.logs.some((l) => /^info a\.test: the server has the signed zone now \(reload asked for 3 times\)$/.test(l)));
+  assert.ok(m.logs.includes('info a.test: the server has the signed zone now'));
+  assert.deepEqual(find(m.calls, 'recordNotice').at(-1), ['recordNotice', 1, 'careful']);
   m.clock.now += 100000;
   await m.d.tick();
   assert.equal(asked.length, 2);
   assert.equal(m.signed.length, 1, 'no new signature, no new serial');
 });
 
-test('a reload that failed is forgotten when the zone is signed again or has changed again; it waits for a free worker', async () => {
+test('a reload that goes on failing: one line an hour, one for all zones', async () => {
+  const m = make({ reload: async (ctx, z) => ({ warning: `${z.zone} down` }) });
+  m.ctx.config.settings.workers = 20;
+  for (let i = 1; i <= 8; i++) m.outcomes.set(i, { status: 'signed', serial: 5, generation: 41, minExpire: m.clock.now + 1209600, durationMs: 9, request: null, warnings: ['down'], reload: { warning: 'down' } });
+  m.db.due = [1, 2, 3, 4, 5, 6, 7, 8].map((i) => ({ domainId: i, zone: `z${i}.test`, attempts: 0 }));
+  await m.d.tick();
+  await idle(m.d);
+  m.db.due = [];
+  const n = m.logs.length;
+  for (let t = 0; t < 86400; t += 60) {
+    m.clock.now += 60;
+    await m.d.tick();
+    await idle(m.d);
+  }
+  const said = m.logs.slice(n);
+  assert.match(said[0], /^warn the reload of 8 signed zones still fails \(z1\.test, z2\.test, z3\.test, z4\.test, z5\.test, \.\.\.\), asked again; the last: z8\.test down$/);
+  assert.ok(said.length >= 20 && said.length <= 86400 / RELOAD_SAY, `${said.length} lines in a day`);
+  assert.equal(m.signed.length, 8);
+});
+
+test('a reload that failed is forgotten when the zone is signed, not when a run of it fails; it waits for a free worker', async () => {
   const asked = [];
   let answer = { again: true };
   const m = make({ reload: async (ctx, z) => { asked.push(z.zone); return answer; } });
   const signed = (reload) => ({ status: 'signed', serial: 5, generation: 41, minExpire: m.clock.now + 1209600, durationMs: 9, request: null, warnings: [], reload });
-  const due = async (o) => { m.outcomes.set(1, o); m.db.due = [{ domainId: 1, zone: 'a.test', attempts: 0 }]; await m.d.tick(); await idle(m.d); m.db.due = []; };
+  const due = async (o) => { m.outcomes.set(1, o); m.db.due = [{ domainId: 1, zone: 'a.test', attempts: 0 }]; await m.d.tick(); await idle(m.d); m.db.due = []; m.d.notBefore.clear(); };
   await due(signed({ again: true }));
   assert.ok(m.logs.some((l) => /^info a\.test: changed again since it was signed/.test(l)));
   assert.equal(m.d.reloads.size, 0);
@@ -248,6 +271,10 @@ test('a reload that failed is forgotten when the zone is signed again or has cha
   await due(signed({}));
   assert.equal(m.d.reloads.size, 0);
   await due(signed({ warning: 'down' }));
+  for (const o of [{ status: 'failed', error: 'x' }, { status: 'changed' }, { status: 'busy' }, { status: 'locked' }]) {
+    await due(o);
+    assert.equal(m.d.reloads.size, 1, `${o.status}: the server still lacks the version before`);
+  }
   m.clock.now += 60;
   m.ctx.config.settings.workers = 1;
   m.db.due = [{ domainId: 2, zone: 'b.test', attempts: 0 }];
@@ -261,6 +288,53 @@ test('a reload that failed is forgotten when the zone is signed again or has cha
   assert.deepEqual(asked, ['a.test']);
   assert.ok(m.logs.slice(n).some((l) => /^info a\.test: changed again since it was signed/.test(l)));
   assert.equal(m.d.reloads.size, 0);
+  await due(signed({ warning: 'down' }));
+  await due({ status: 'skipped', reason: 'not ours' });
+  assert.equal(m.d.reloads.size, 0);
+});
+
+test('a signer that is started asks once for the reloads that had not worked', async () => {
+  const asked = [];
+  const m = make({ reload: async (ctx, z) => { asked.push(z); return {}; } });
+  m.db.reloadsWaiting = async (note) => [{ domainId: 1, zone: 'a.test', generation: 41, warning: `careful; ${note}down` }, { domainId: 2, zone: 'b.test', generation: 7, warning: `${note}down` }];
+  await m.d.start();
+  while (find(m.calls, 'recordNotice').length < 2) await new Promise((r) => setTimeout(r, 5));
+  await m.d.stop();
+  assert.deepEqual(asked, [{ domainId: 1, zone: 'a.test', generation: 41 }, { domainId: 2, zone: 'b.test', generation: 7 }]);
+  assert.deepEqual(find(m.calls, 'recordNotice').map((c) => c[2]), ['careful', null]);
+  assert.equal(m.signed.length, 0);
+  const f = make();
+  f.db.reloadsWaiting = async () => { throw new Error('locked'); };
+  await f.d.start();
+  await f.d.stop();
+  assert.ok(f.logs.some((l) => /^error the zones whose reload had failed cannot be read.*locked/.test(l)));
+});
+
+test('PostgreSQL: the daemon looks at the servers while a rollover waits for them, and only then', async () => {
+  const m = make();
+  m.ctx.config.settings.database = 'pg';
+  let rows = [{ serverId: 'ns1', generation: 9, ok: true, failedZones: '' }, { serverId: 'ns2', generation: 8, ok: true, failedZones: '' }];
+  let asked = 0;
+  m.db.lastReloadRequest = async () => 9;
+  m.db.serverStatus = async () => { asked++; if (!rows) throw new Error('no such table'); return rows; };
+  const pass = async () => { m.clock.now += REQUEST_POLL; await m.d.tick(); };
+  await pass();
+  assert.equal(asked, 0);
+  m.d.served.signed(1, 'a.test', 'K', 300);
+  await pass();
+  assert.deepEqual([asked, m.d.served.cached(1, 'K'), m.d.served.waitsFor(1, 'K')], [1, Infinity, ['ns2']]);
+  const good = rows;
+  rows = null;
+  await pass();
+  await pass();
+  assert.equal(m.logs.filter((l) => /^error the state of the servers cannot be read .*no such table/.test(l)).length, 1);
+  rows = good;
+  rows[1].generation = 9;
+  await pass();
+  assert.equal(m.d.served.cached(1, 'K'), m.clock.now + 300);
+  const n = asked;
+  await pass();
+  assert.equal(asked, n);
 });
 
 test('signed: per-zone settings decide next_due', async () => {

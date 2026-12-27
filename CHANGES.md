@@ -38,7 +38,7 @@ Differences from 0.7.2.
   A CSK that gets a ZSK of its algorithm goes on signing new names until the DNSKEY TTL has passed (0.7.x: SERVFAIL for them in every validating resolver that had the old DNSKEY RRset in its cache).
   Two keys with the same algorithm and key tag are taken (0.7.x: refused); a run over a zone with NSEC3 and empty non-terminals no longer writes their signatures again.
 - With SQLite3 and the zone store (the default), a zone that was changed or signed again by `karidns-signer` was not served until a further `karictl reload` or a restart, and its old signatures could expire (0.7.0 to 0.7.2; PostgreSQL was not affected); update the signer with the server.
-  A reload that fails is repeated without a new signature (0.7.x: not before the next signing).
+  A reload that fails is repeated without a new signature (0.7.x: not before the next signing), and shown as the zone's warning.
 - The WebAdmin API sends webhooks (docs/karidns-api.md, "WEBHOOKS"): signed HTTPS requests when a zone is made, changed, deleted or changed outside the API; made by global masters in a session, private addresses only with `webhook-allow`. Apply the 0.8 schema files (PostgreSQL: the API role script too) before the start.
 - `karidns-webadmin` with `mode = stateless` (or `--stateless`) watches and commands several servers without a database: the browser keeps the sealed list of servers, the host only its keys (docs/karidns-api.md, "STATELESS MODE"); it asks the servers through `karidns-ctrl`.
 - An RRSIG written in the generic form (`TYPE46 \# ...`) gets the TTL of the RRset it covers (RFC 4034 section 3), as one in the usual form does (0.7.x: it kept its own).

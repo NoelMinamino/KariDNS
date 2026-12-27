@@ -644,10 +644,11 @@ state (step 8) are written first, because the server compares them with the
 zone, then \fBkarictl reload <zone>\fR with the signer's restricted key. A
 failed reload is a warning (the zone is signed; the server serves the old
 version until it reloads) and is repeated after 1 minute, doubling to 1 hour,
-without a new signature; the zone is due again after 1 hour at the latest, for a
-signer that was started again meanwhile. A zone that changed again between the
-signature and the reload is no failure: the next run signs the change and asks
-again. So is a reload the server did not confirm within its
+without a new signature; until it works \fBlast_warning\fR says so (\fBthe
+server may still serve an older version of the zone: ...\fR), and a signer that
+is started again asks for these reloads at once. A zone that changed again
+between the signature and the reload is no failure: the next run signs the
+change and asks again. So is a reload the server did not confirm within its
 \fBdb\-reload\-timeout\fR (a slow disk): the server goes on with it, and
 \fBkarictl dbstatus\fR tells whether it failed after all.
 .IP 8. 4
@@ -941,10 +942,11 @@ SELECT zone, status, seconds_to_expiry, attempts, last_error, signed_at, min_exp
 A zone that was signed can have a \fBwarning\fR (0.8): \fBlast_warning\fR of
 \fBkaridns_signer_state\fR, which the DNSSEC page of the WebAdmin and its API
 show too. It is no error (\fBlast_error\fR stays NULL, the status \fBok\fR): the
-keys of the zone are in a state that should not last (KEY ROLLOVER), or
-\fBkaridns\-signzone\fR had a warning in the run that signed it (for instance a
-line of a key in \fBcryptokeys\fR that BIND would refuse; its RFC 9276 advice on
-NSEC3 settings goes to the log only). \fBSELECT d.name, s.last_warning FROM
+keys of the zone are in a state that should not last (KEY ROLLOVER), the server
+has not taken the signed zone yet (SQLite3: the reload failed; it is repeated),
+or \fBkaridns\-signzone\fR had a warning in the run that signed it (for instance
+a line of a key in \fBcryptokeys\fR that BIND would refuse; its RFC 9276 advice
+on NSEC3 settings goes to the log only). \fBSELECT d.name, s.last_warning FROM
 karidns_signer_state s JOIN domains d ON d.id = s.domain_id WHERE s.last_warning
 IS NOT NULL;\fR
 .PP
@@ -987,6 +989,21 @@ largest TTL of the signed RRsets, the DS TTL at the parent, the propagation
 delay between your servers, and the signature \fBvalidity\fB\fR. Use a database
 owner session; the signer's role cannot update or delete keys.
 .PP
+\fBA waiting time that follows a signature begins when every server serves
+it\fR, not at \fBsigned_at\fR:
+.IP \(bu 2
+SQLite3: \fBsigned_at\fR, when \fBlast_warning\fR does not say that the server
+may still serve an older version of the zone. Else the time of the line
+\fB<zone>: the server has the signed zone now\fR in the signer's log.
+.IP \(bu 2
+PostgreSQL: the signer does not wait for the servers. Look at \fBSELECT
+server_id, generation, ok, applied_at, failed_zones FROM
+karidns_server_status;\fR: every server has a \fBgeneration\fR that is not
+smaller than \fBSELECT max(generation) FROM karidns_reload_requests;\fR was
+after the signature, and does not name the zone in \fBfailed_zones\fR. A server
+that is down keeps its older \fBgeneration\fR. Count from the latest
+\fBapplied_at\fR.
+.PP
 \fBZSK, pre-publish (RFC 7583 section 4).\fR The new key is published before it
 signs.
 .IP 1. 4
@@ -1003,9 +1020,8 @@ one: there the old key stays active until the largest TTL of the zone, that of
 the DNSKEY RRset included, has passed.\fR
 .IP 2. 4
 Wait at least the DNSKEY TTL plus the propagation delay, counted from the time
-the zone was signed with the new key (the first \fBsigned_at\fR in
-\fBkaridns_signer_state\fR after the \fBINSERT\fR), not from the \fBINSERT\fR:
-the signer may have been stopped.
+every server serves the zone with the new key (above), not from the
+\fBINSERT\fR: the signer may have been stopped.
 .IP 3. 4
 Switch: \fBUPDATE cryptokeys SET active = true WHERE id = <new>; UPDATE
 cryptokeys SET active = false WHERE id = <old>;\fR. The zone is signed again:
@@ -1034,9 +1050,9 @@ flags 257). The new KSK is active and published; both KSKs sign the DNSKEY
 RRset. (When the old key is a CSK, both keys sign the whole zone until the old
 one is retired, a double signature. Before step 4, wait also the longer of the
 DNSKEY TTL and the largest TTL of the zone, plus the propagation delay, counted
-from the time the zone was signed with both keys: a cache that has the DNSKEY
-RRset without the new key cannot validate a name that only the new key has
-signed.)
+from the time every server serves the zone signed with both keys (above): a
+cache that has the DNSKEY RRset without the new key cannot validate a name that
+only the new key has signed.)
 .IP 2. 4
 Compute the DS of the new key (\fBdag @server example.test DNSKEY +short\fR,
 then \fBkaridns\-signzone dsfromkey \-f <file> example.test\fR, or from the
@@ -1062,8 +1078,9 @@ and then the ZSK (or a CSK). Do not add them as published only: the zone would
 publish an algorithm it has no signature of (the signer warns).
 .IP 2. 4
 Wait the DNSKEY TTL or the largest TTL of the zone, whichever is longer, plus
-the propagation delay: every cache has the new DNSKEY RRset, and the RRsets with
-both signatures.
+the propagation delay, from the time every server serves the zone with the new
+keys (above): every cache has the new DNSKEY RRset, and the RRsets with both
+signatures.
 .IP 3. 4
 Now the DS at the parent may be changed: add the one of the new KSK and take out
 the old one, in one step. Not earlier: a DS of an algorithm that the DNSKEY
@@ -1095,19 +1112,24 @@ warning, in the log and in \fBlast_warning\fR (MONITORING).
 .IP \(bu 2
 When every algorithm has a ZSK again, the KSKs have to sign the DNSKEY RRset
 only: one run signs the whole zone anew, so that each RRset has the signature of
-its own key. It waits until every ZSK has signed the zone and the DNSKEY RRset
-has been served for its TTL, because until then a cache may need the signatures
-of the KSK; so until that run every active key goes on signing every RRset, also
-a new one; it is one of the next runs then (a change, or the one before the
-signatures expire). The time is counted from the newest signature of the DNSKEY
-RRset: with a DNSKEY TTL that is longer than the time between two signatures of
-it (with the default settings about 9.5 days) that run may never come, and the
-KSKs go on signing everything (larger answers, a valid zone). A ZSK that is
-stopped and activated again, or a CSK that gets a ZSK of its own algorithm, has
-the same effect. The signer does not know when the servers and the secondaries
-have the zone, and it counts with the TTL the DNSKEY RRset has now: do not lower
-that TTL together with adding a ZSK, but at least the old TTL before it, and
-look at a reload that failed.
+its own key. It waits until every ZSK has signed the zone and every server has
+had the DNSKEY RRset for its TTL, because until then a cache may need the
+signatures of the KSK; so until that run every active key goes on signing every
+RRset, also a new one; it is one of the next runs then (a change, or the one
+before the signatures expire). The time is counted from the reload that brought
+this DNSKEY RRset to the server (SQLite3), or from the moment
+\fBkaridns_server_status\fR shows the reload applied by every server that has a
+row there (PostgreSQL; \fBlast_warning\fR names the servers it waits for: delete
+the row of a server that is gone). The signer remembers it only while it runs:
+started again, it counts from its next reload of the zone, so with restarts
+between any two runs, or where no server ever confirms a reload, that run never
+comes, and the KSKs go on signing everything (larger answers, a valid zone). A
+ZSK that is stopped and activated again, or a CSK that gets a ZSK of its own
+algorithm, has the same effect. The signer does not know when the secondaries
+have the zone, nor does it see a version that a PostgreSQL server refused if a
+later reload has replaced its report in \fBkaridns_server_status\fR. Do not
+lower the TTL of the DNSKEY RRset together with adding a ZSK, but at least the
+old TTL before it.
 .SH LIMITS
 .IP \(bu 2
 \fBSigning a big zone again is not always cheaper than the first time\fR; the
