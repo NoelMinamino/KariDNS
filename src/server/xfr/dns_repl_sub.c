@@ -15,7 +15,9 @@
 #include <unistd.h>
 #include "ctl_kca.h"
 #include "dns_config_parser.h"
+#include "dns_cpu_rest.h"
 #include "dns_epoch_rcu.h"
+#include "dns_long_work.h"
 #include "dns_notify.h"
 #include "dns_repl_manifest.h"
 #include "dns_server_internal.h"
@@ -28,7 +30,7 @@
 _Static_assert(KARIDNS_REPLICATES_MAX == CTL_KCA_SUBS && KARIDNS_UPSTREAMS_MAX == CTL_KCA_UPSTREAMS && KRS_ID_LEN == CTL_KCA_ID && KRM_ID_LEN == CTL_KCA_ID && REPL_SUBS_MAX == CTL_KCA_SUBS,
                "the configuration, KRS1, KRM1 and KCA1 have the same limits");
 
-#define WORK_MS 4                          /* the thread works so long, and then rests as long as it worked */
+#define WORK_MS (CPU_REST_WORK_US / 1000)  /* the thread works so long, and then rests as long as it worked; while queries come, longer (cpu_rest_times()) */
 #define NOBODY CTL_KCA_SUBS                /* the place in S of the zones that no feed has: they are held over */
 #define OUT_NEEDS 65536                    /* a NEED goes into the queue only below this ... */
 #define OUT_ROOM (OUT_NEEDS + 16384)       /* ... and everything else always finds room: SUB, SUBS and STATE of 16 subs, and a DONE for each */
@@ -45,6 +47,8 @@ static struct {
 } M = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, -1, -1 };
 static bool g_started;                     /* the control thread's (and the start's) */
 static _Atomic bool g_reloading;
+static unsigned g_times = 1;               /* cpu_rest_times() */
+static long_work_t g_queries;              /* for queries_watch(): whether any come */
 
 static void ends_close(int in, int out) {
   if (in >= 0) close(in);
@@ -62,6 +66,11 @@ void repl_sub_feed(int in, int out) {
 }
 
 void repl_sub_reload(bool on) { atomic_store_explicit(&g_reloading, on, memory_order_release); }
+
+void repl_sub_prepare(void) {
+  g_times = cpu_rest_times();
+  queries_watch(&g_queries);
+}
 
 /* ---- the zones and the feeds.  Of the thread, as everything below ---- */
 
@@ -164,7 +173,7 @@ static struct {
   size_t ilen, olen;
 } L = { .in = -1, .out = -1 };
 
-static int64_t g_worked;                   /* the thread works since then */
+static int64_t g_worked;                   /* the thread works since then, without the time that it has waited */
 
 static int64_t again(unsigned *tries) {
   const unsigned t = *tries;
@@ -794,7 +803,10 @@ static void link_take(int ms) {
 /* Waits for karidns-ctrl.  A newer one ends the connection to the old one */
 static void link_wait(int ms) {
   struct pollfd p[2] = { { .fd = L.in, .events = POLLIN }, { .fd = L.out, .events = POLLOUT } };
-  if (poll(p, L.olen ? 2 : 1, ms) > 0 && p[0].revents) link_read();
+  const int64_t t0 = dns_mono_ms();
+  const int n = poll(p, L.olen ? 2 : 1, ms);
+  g_worked += dns_mono_ms() - t0;
+  if (n > 0 && p[0].revents) link_read();
   pthread_mutex_lock(&M.mu);
   const bool newer = M.in >= 0;
   pthread_mutex_unlock(&M.mu);
@@ -1243,6 +1255,15 @@ static void work(int64_t *tick) {
   }
 }
 
+/* At most half of a CPU, less when queries need it */
+static void rest(void) {
+  int64_t ms = dns_mono_ms() - g_worked;
+  if (ms < WORK_MS) return;
+  if (g_queries.give_way && g_queries.give_way(&g_queries)) ms *= g_times;
+  usleep((useconds_t)(ms < 1000 ? ms : 1000) * 1000);
+  g_worked = dns_mono_ms();
+}
+
 static void *repl_sub_thread(void *arg) {
   int64_t tick = 0;
   (void)arg;
@@ -1254,16 +1275,15 @@ static void *repl_sub_thread(void *arg) {
       continue;
     }
     if (!T.start) T.start = dns_mono_ms();
-    if (L.in < 0) link_take(REPL_SUB_TICK_MS);
-    else link_wait(REPL_SUB_TICK_MS);
-    if (!g_worked) g_worked = dns_mono_ms();
+    if (L.in < 0) {
+      link_take(REPL_SUB_TICK_MS);
+      g_worked = dns_mono_ms();
+    } else {
+      link_wait(REPL_SUB_TICK_MS);
+    }
     if (!L.over) work(&tick);
     if (L.over) link_close();
-    const int64_t worked = dns_mono_ms() - g_worked;
-    if (worked >= WORK_MS) {
-      usleep((useconds_t)(worked < 1000 ? worked : 1000) * 1000);
-      g_worked = 0;
-    }
+    rest();
   }
   link_close();
   for (unsigned p = 0; p < CTL_KCA_SUBS; p++) if (S[p].num) sub_free(p);

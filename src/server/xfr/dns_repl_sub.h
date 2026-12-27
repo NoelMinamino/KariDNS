@@ -8,8 +8,8 @@
  * what it wants, makes the images and installs them.  It makes no descriptor: the two pipe ends come from the manager for every start of karidns-ctrl (dns_ctrl_wire.c).  What
  * karidns-ctrl sends is taken as hostile.
  *
- * It holds nobody up: no lock is held while it reads, computes or writes, and it rests as long as it has worked, so it takes half of a CPU at most.  Whatever ends or fails here, the
- * zones that are served stay; whether one goes is decided by repl_fate() (dns_repl_manifest.h) and by nothing else.
+ * It holds nobody up: no lock is held while it reads, computes or writes, and it rests as long as it has worked, so it takes half of a CPU at most, and less while queries come on a server with
+ * few of them (dns_cpu_rest.h).  Whatever ends or fails here, the zones that are served stay; whether one goes is decided by repl_fate() (dns_repl_manifest.h) and by nothing else.
  */
 
 #include <stdbool.h>
@@ -22,11 +22,15 @@
 #endif
 #define REPL_SUB_ZONES_MAX 1000000         /* of the server */
 
+/* Before the sandbox: how many CPUs there are for the rests */
+void repl_sub_prepare(void);
 /* The configuration that is in force, at the start and after every reload: starts the thread when it has the first `replicate` */
 void repl_sub_config(void);
 /* A reload begins (true) or has ended, whatever became of it.  The control thread */
 void repl_sub_reload(bool on);
-/* The pipe ends of a new karidns-ctrl.  The thread takes them and closes the old ones; ends that it has not taken yet are closed here.  The control thread; never waits */
+/* The pipe ends of a new karidns-ctrl.  The thread takes them and closes the old ones; ends that it has not taken yet are closed here.  The control thread; never waits.
+ * Without a thread, because there is no `replicate` or because it could not be started, they stay open and nothing is said on them: karidns-ctrl waits for the HELLO, which a reload can still
+ * bring.  An end before the HELLO would tell it that this server never takes zones from others */
 void repl_sub_feed(int in, int out);
 
 #endif /* DNS_REPL_SUB_H */

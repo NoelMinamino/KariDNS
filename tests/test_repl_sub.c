@@ -74,6 +74,9 @@ int read_dns_tcp_message(int fd, tcp_stream_ctx_t *ctx, uint8_t **msg_out, uint1
 void submit_response_log(log_action_t action, const char *client_ip, int client_port, const char *qname, uint16_t qclass, uint16_t qtype, uint8_t rcode, bool has_edns, bool dnssec_ok) {
     (void)action; (void)client_ip; (void)client_port; (void)qname; (void)qclass; (void)qtype; (void)rcode; (void)has_edns; (void)dnssec_ok;
 }
+static _Atomic bool t_queries;                   /* do any come? */
+static bool t_give_way(struct long_work *w) { (void)w; return atomic_load(&t_queries); }
+void queries_watch(struct long_work *w) { w->give_way = t_give_way; }
 void dec_tcp_clients(void) {}
 void inc_tcp_clients(void) {}
 size_t resolve_ip_port_to_sockaddr(const char *ip, int port, struct sockaddr_storage *out) { (void)ip; (void)port; (void)out; return 0; }
@@ -576,6 +579,45 @@ static void many(void) {
     UNTIL(in_force(s) && !zone_is(VIEW, "m1.many.test.").in);
 }
 
+/* The thread leaves half of a CPU to others, and more when queries come and there are few CPUs */
+static double cpu_s(clockid_t c) {
+    struct timespec t;
+    CHECK(clock_gettime(c, &t) == 0);
+    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+static double at_work(uint32_t serial) {         /* its share of a CPU while six large zones come */
+    csub_t *const s = sub_named("one");
+    char n[40];
+    for (int i = 0; i < 6; i++) {
+        snprintf(n, sizeof(n), "big%d.test.", i);
+        has(&U[0], n, serial, 20000, NULL);
+    }
+    manifest(&U[0]);
+    const double t0 = cpu_s(CLOCK_MONOTONIC), all = cpu_s(CLOCK_PROCESS_CPUTIME_ID), mine = cpu_s(CLOCK_THREAD_CPUTIME_ID);
+    root(s);
+    for (int i = 0; i < 6; i++) {
+        snprintf(n, sizeof(n), "big%d.test.", i);
+        UNTIL(served(n, serial));
+    }
+    return (cpu_s(CLOCK_PROCESS_CPUTIME_ID) - all - (cpu_s(CLOCK_THREAD_CPUTIME_ID) - mine)) / (cpu_s(CLOCK_MONOTONIC) - t0);
+}
+static void rests(void) {
+    char n[40];
+    const double one = at_work(1);
+    atomic_store(&t_queries, true);
+    const double eight = at_work(2);
+    atomic_store(&t_queries, false);
+    printf("    (%.0f %% of a CPU at work, %.0f %% while queries come)\n", one * 100, eight * 100);
+    CHECK(one < 0.75 && eight < 0.25);
+    for (int i = 0; i < 6; i++) {
+        snprintf(n, sizeof(n), "big%d.test.", i);
+        has_not(&U[0], n);
+    }
+    manifest(&U[0]);
+    root(sub_named("one"));
+    UNTIL(!zone_is(VIEW, "big0.test.").in);
+}
+
 /* Whatever goes wrong on the way: the version that is there stays, it is asked for again, and in the end it is right */
 static void failures(void) {
     csub_t *const s = sub_named("one");
@@ -946,8 +988,12 @@ int main(void) {
     signal(SIGPIPE, SIG_IGN);
     wd_start("test_repl_sub", 280);
     atomic_store(&g_privilege_drop_complete, true);
+    repl_sub_prepare();
+    CHECK(g_times >= 1 && g_times <= 8);
+    g_times = 8;                                 /* (as with one CPU; only while queries come) */
     RUN(one_zone);
     RUN(many);
+    RUN(rests);
     RUN(failures);
     RUN(rules);
     RUN(times);

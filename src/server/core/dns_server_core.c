@@ -9378,6 +9378,7 @@ int main(int argc, char **argv) {
   repl_pub_prepare();        // 0.8 B3: the zones of the feeds (publish-feed): also without one, a reload can bring it
   repl_pub_db(&g_repl_db_ops);
   repl_pub_config();
+  repl_sub_prepare();
   repl_sub_config();
 
   // 0.7 store: the glue of the zones that others take glue from is looked at again by a thread of its own, not by the control thread (karictl waited behind it during an attach burst)
