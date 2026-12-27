@@ -3865,6 +3865,72 @@ static void test_ipc_reply_flush(void) {
     printf("  -> ipc_reply_flush passed.\n");
 }
 
+/* 0.8: several threads send on the queue of one worker (the asynchronous threads beside it): one that meets another in the kernel has not met a full queue.  Nothing is refused, waited for or counted,
+ * and the replies of each stay in order.  Rounds: what they send between two readings has room */
+enum { IS_THREADS = 8, IS_EACH = 60, IS_ROUNDS = 400 };
+static int is_sv[2];
+static _Atomic int is_refused;
+static pthread_barrier_t is_begin, is_end;
+static ssize_t is_sendmsg(int fd, const struct msghdr *m, int flags) {
+    const ssize_t r = sendmsg(fd, m, flags);
+    if (r < 0) atomic_fetch_add(&is_refused, 1);
+    return r;
+}
+static void *is_sender(void *arg) {
+    const int me = (int)(intptr_t)arg;
+    alignas(8) uint8_t buf[256];
+    intptr_t dropped = 0;
+    for (int round = 0, n = 0; round < IS_ROUNDS; round++) {
+        pthread_barrier_wait(&is_begin);
+        for (int i = 0; i < IS_EACH; i++, n++) {
+            struct iovec v = { buf, ipcf_put(buf, 0, me << 16 | (n & 0xFFFF), 60) };
+            dropped += ipc_reply_flush(is_sv[0], &v, 1);
+        }
+        pthread_barrier_wait(&is_end);
+    }
+    return (void *)dropped;
+}
+static void test_ipc_reply_senders(void) {
+    printf("[TEST] Server Core: ipc_reply_flush of several threads on one queue...\n");
+    const uint64_t full0 = ipcd_total(IPCD_WREP_FULL), err0 = ipcd_total(IPCD_WREP_ERR), re0 = ipcd_total(IPCD_WREP_RETRIED);
+    ssize_t (*const saved)(int, const struct msghdr *, int) = g_ipc_sendmsg_fn;
+    const int big = 1 << 20;
+    assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, is_sv) == 0);
+    fcntl(is_sv[0], F_SETFL, fcntl(is_sv[0], F_GETFL, 0) | O_NONBLOCK);
+    assert(setsockopt(is_sv[0], SOL_SOCKET, SO_SNDBUF, &big, sizeof(big)) == 0 && setsockopt(is_sv[1], SOL_SOCKET, SO_RCVBUF, &big, sizeof(big)) == 0);
+    assert(pthread_barrier_init(&is_begin, NULL, IS_THREADS + 1) == 0 && pthread_barrier_init(&is_end, NULL, IS_THREADS + 1) == 0);
+    atomic_store(&is_refused, 0);
+    g_ipc_sendmsg_fn = is_sendmsg;
+    pthread_t th[IS_THREADS];
+    int next[IS_THREADS] = { 0 }, got = 0;
+    for (int i = 0; i < IS_THREADS; i++) assert(pthread_create(&th[i], NULL, is_sender, (void *)(intptr_t)i) == 0);
+    for (int round = 0; round < IS_ROUNDS; round++) {
+        alignas(8) uint8_t b[512];
+        pthread_barrier_wait(&is_begin);
+        pthread_barrier_wait(&is_end);
+        while (recv(is_sv[1], b, sizeof(b), MSG_DONTWAIT) > 0) {
+            const int32_t id = ((const udp_ipc_t *)b)->sock_fd_idx;
+            assert(id >> 16 >= 0 && id >> 16 < IS_THREADS && (id & 0xFFFF) == (next[id >> 16]++ & 0xFFFF));
+            got++;
+        }
+    }
+    intptr_t dropped = 0;
+    for (int i = 0; i < IS_THREADS; i++) {
+        void *d;
+        pthread_join(th[i], &d);
+        dropped += (intptr_t)d;
+    }
+    const uint64_t re = ipcd_total(IPCD_WREP_RETRIED) - re0;
+    printf("  -> %d replies of %d threads: %d refusals, %llu counted as sent again, %d dropped\n", got, IS_THREADS, atomic_load(&is_refused), (unsigned long long)re, (int)dropped);
+    assert(got == IS_THREADS * IS_EACH * IS_ROUNDS && dropped == 0 && atomic_load(&is_refused) == 0 && re == 0);
+    assert(ipcd_total(IPCD_WREP_FULL) == full0 && ipcd_total(IPCD_WREP_ERR) == err0);
+    g_ipc_sendmsg_fn = saved;
+    pthread_barrier_destroy(&is_begin);
+    pthread_barrier_destroy(&is_end);
+    close(is_sv[0]);
+    close(is_sv[1]);
+}
+
 /* a worker -> router queue for ipc_reply_flush() in place of sendmsg(2): it takes fq_take datagrams, then refuses fq_refuse calls in a row (errno
  * fq_errno; fq_refuse < 0: for good), then takes everything; fq_emsg refuses every datagram of more than one frame with EMSGSIZE.  The frames it took
  * are in fq_order (their sock_fd_idx), fq_calls counts the calls. */
@@ -3873,7 +3939,8 @@ static int fq_hard_idx = -1;               /* (>= 0: a datagram with the frame o
 static int fq_order[64];
 static uint32_t fq_seq[64];                /* (the frames' numbers, udp_ipc_t.seq: the depth-bounded admission) */
 static ssize_t fq_sendmsg(int fd, const struct msghdr *m, int flags) {
-    (void)fd; (void)flags;
+    (void)fd;
+    assert(!(flags & MSG_DONTWAIT));         /* (0.8: with it a send that meets another one is refused as by a full queue, also where there is one CPU to test on) */
     fq_calls++;
     if (fq_emsg && m->msg_iovlen > 1) { errno = EMSGSIZE; return -1; }
     for (int i = 0; fq_hard_idx >= 0 && i < (int)m->msg_iovlen; i++)
@@ -12951,6 +13018,7 @@ int main(void) {
     test_sendmmsg_run_sendto();
     test_ipc_frame_parse_pack();
     test_ipc_reply_flush();
+    test_ipc_reply_senders();
     test_ipc_reply_backpressure();
     test_reply_admission();
     test_reply_depth();

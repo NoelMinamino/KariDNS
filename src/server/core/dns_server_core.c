@@ -2780,7 +2780,11 @@ STATIC_TEST size_t g_ipc_pack_max = UDP_IPC_PACK_DEFAULT;
 /* the send of ipc_send_frames(): sendmsg(2); a unit test puts a queue in its place that refuses a number of times (ipc_reply_flush()) */
 STATIC_TEST ssize_t (*g_ipc_sendmsg_fn)(int, const struct msghdr *, int) = sendmsg;
 
-/* One datagram of the frames iov[0 .. cnt): 0, or the errno (a datagram goes whole or not at all) */
+/* One datagram of the frames iov[0 .. cnt): 0, or the errno (a datagram goes whole or not at all).
+ * 0.8: without MSG_DONTWAIT.  The queue of a worker has other senders too: the asynchronous threads (forward and program zones) and, for worker 0, the control thread.  With that flag a send does not
+ * wait for the send lock of the socket, which another one holds for some microseconds, and says EAGAIN (uipc_sosend_dgram(), soiolock(), FreeBSD 14 and 15): up to one in six did, and was taken for one
+ * that met a full queue.  Nothing else of such a send can wait: a full queue of a unix datagram socket is ENOBUFS at once, blocking or not, and the lock is never held by a thread that sleeps.  (The
+ * descriptor is non-blocking all the same: other kernels do wait for a full queue, and say EAGAIN then) */
 static int ipc_send_frames(int fd, struct iovec *iov, int cnt) {
   struct msghdr mh;
   memset(&mh, 0, sizeof(mh));
@@ -2788,7 +2792,7 @@ static int ipc_send_frames(int fd, struct iovec *iov, int cnt) {
   mh.msg_iovlen = cnt;
   ssize_t r;
   do {
-    r = g_ipc_sendmsg_fn(fd, &mh, MSG_DONTWAIT);
+    r = g_ipc_sendmsg_fn(fd, &mh, 0);
   } while (r < 0 && errno == EINTR);
   return r < 0 ? errno : 0;
 }
@@ -3462,17 +3466,16 @@ STATIC_TEST int async_io_admit(const async_io_task_t *t, int64_t now_ms, size_t 
   return ASYNC_ADMIT_OK;
 }
 
-/* The answer to a NOTIFY goes to the control thread, which matches it.  Never waits.  One that the queue does not take is lost like one that the network lost: the NOTIFY is sent again (5 s later by default), so
+/* The answer to a NOTIFY goes to the control thread, which matches it.  Never waits for room.  One that the queue does not take is lost like one that the network lost: the NOTIFY is sent again (5 s later by default), so
  * it is counted and said */
 STATIC_TEST void notify_answer_pass(const udp_ipc_t *m) {
-  /* (the workers share this end: a send that does not wait says EAGAIN also while another worker is inside one, for some microseconds; a full queue says ENOBUFS) */
-  int err = 0;
-  for (int i = 0; i < 64; i++) {
-    if (send(g_notify_resp_ipc[1], m, sizeof(udp_ipc_t) + (size_t)m->payload_len, MSG_DONTWAIT) >= 0) return;
-    err = errno;
-    if (err != EAGAIN) break;
-    sched_yield();
-  }
+  /* (the workers share this end: without MSG_DONTWAIT, see ipc_send_frames()) */
+  ssize_t r;
+  do {
+    r = send(g_notify_resp_ipc[1], m, sizeof(udp_ipc_t) + (size_t)m->payload_len, 0);
+  } while (r < 0 && errno == EINTR);
+  if (r >= 0) return;
+  const int err = errno;
   static _Atomic int64_t said;
   ipcd_add(IPCD_WNOTIFY_ANSWER, 1);
   if (dns_said_once_per(&said, dns_mono_ms(), 60000))
