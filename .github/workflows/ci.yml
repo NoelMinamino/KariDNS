@@ -876,6 +876,7 @@ jobs:
             # the ZFS ARC of the 6 GB VM at most 2 GB: by default it grows to the RAM less 1 GB, wired, and was 5 GB of 6 when the first fill of
             # tests/run_db_firstfill_latency_test.sh started (CI flake row 103b: the fill ran into page reclaim; the test now fails such a host at once)
             sysctl vfs.zfs.arc.max=2147483648 || true
+            sh .github/scripts/ci_loopback_queue.sh
             RUN=0
             make coverage-run COV_SHARD="$SHARD/6" COV_SUITE_OPTS="--skip-allow tests/ci_skip_allow.txt" < /dev/null || RUN=$?
             echo "make coverage-run took $(( $(date +%s) - START ))s (exit $RUN)"
