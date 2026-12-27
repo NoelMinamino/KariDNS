@@ -135,7 +135,7 @@ _Atomic int g_tls_test_step_us = -1;       /* what each step of a handshake cost
 _Atomic int g_tls_test_source = -1;        /* the source of the next clients; -1: that of their address */
 _Atomic unsigned g_tls_test_reads;         /* the most reads from one client's socket in one turn so far */
 #endif
-static int64_t now_ms(void) {
+int64_t tls_now_ms(void) {
   struct timespec ts;
 #ifdef KARIDNS_UNIT_TEST
   if (atomic_load(&g_tls_test_clock_ms) >= 0) return atomic_load(&g_tls_test_clock_ms);
@@ -588,8 +588,8 @@ static bool open_one(tls_proxy_t *p, const tls_open_msg_t *m, int fd, int64_t no
   return true;
 }
 
-/* After tls_recv_fds() returned -1: there was a message, and the kernel threw it away, because there is no room for a descriptor of it (our table or the one of the host is full, no memory) */
-static bool thrown_away(void) { return errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM; }
+/* (our table or the one of the host is full, no memory) */
+bool tls_thrown_away(void) { return errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM; }
 
 static void open_some(tls_proxy_t *p, int64_t now) {
   p->openings = false;
@@ -602,7 +602,7 @@ static void open_some(tls_proxy_t *p, int64_t now) {
     const bool known = recvmsg(p->c.chan_fd, &h, MSG_PEEK | MSG_DONTWAIT) == (ssize_t)sizeof(m) && !(h.msg_flags & MSG_TRUNC);
     const tls_open_msg_t seen = m;
     const int n = tls_recv_fds(p->c.chan_fd, &m, sizeof(m), &fd, 1);
-    if (n == -1 && !thrown_away()) return;
+    if (n == -1 && !tls_thrown_away()) return;
     if (n < 0 && !known) continue;         /* (not a datagram of an honest Backend: it names no connection) */
     if (!open_one(p, n < 0 ? &seen : &m, n == 1 ? fd : -1, now)) return;
   }
@@ -658,24 +658,39 @@ static char *read_pem(int fd, size_t *n, const char **bad) {
   return NULL;
 }
 
-/* The context of a tls statement from its files; NULL: err.  ca: the digest of its ca-file, all 0 when it has none */
-static SSL_CTX *make_ctx(const tls_ctx_msg_t *m, const int *fds, int nfd, uint8_t ca[CA_DIGEST], char info[400], char err[400]) {
+bool tls_files_read(tls_files_t *t, const tls_ctx_msg_t *m, const int *fds, int nfd, char err[400]) {
   static const char *const what[3] = { "cert-file", "key-file", "ca-file" };
-  char *txt[3] = { NULL, NULL, NULL };
-  size_t len[3] = { 0, 0, 0 };
-  SSL_CTX *ctx = NULL;
-  err[0] = info[0] = '\0';
-  /* a listener that has a ca-file must never come up without it because a descriptor was lost on the way */
+  memset(t, 0, sizeof(*t));
+  err[0] = '\0';
+  /* a ca-file must never be left out because a descriptor was lost on the way */
   if (nfd != __builtin_popcount(m->files)) snprintf(err, 400, "%d files came for it, not %d", nfd, __builtin_popcount(m->files));
-  else if (m->listeners != 0 && (m->files & (TLS_FILE_CERT | TLS_FILE_KEY)) != (TLS_FILE_CERT | TLS_FILE_KEY)) snprintf(err, 400, "a listener needs a certificate and a key");
   for (int i = 0, n = 0; i < 3 && !err[0]; i++) {
     const char *bad;
     if (!(m->files & 1u << i)) continue;
-    txt[i] = read_pem(fds[n++], &len[i], &bad);
+    t->txt[i] = read_pem(fds[n++], &t->len[i], &bad);
     if (bad) snprintf(err, 400, "%s cannot be read: %s", what[i], bad);
   }
+  return !err[0];
+}
+
+void tls_files_free(tls_files_t *t) {
+  for (int i = 0; i < 3; i++) {
+    if (!t->txt[i]) continue;
+    OPENSSL_cleanse(t->txt[i], t->len[i]);
+    free(t->txt[i]);
+    t->txt[i] = NULL;
+  }
+}
+
+/* The context of a tls statement from its files; NULL: err.  ca: the digest of its ca-file, all 0 when it has none */
+static SSL_CTX *make_ctx(const tls_ctx_msg_t *m, const int *fds, int nfd, uint8_t ca[CA_DIGEST], char info[400], char err[400]) {
+  tls_files_t t;
+  SSL_CTX *ctx = NULL;
+  info[0] = '\0';
+  const bool got = tls_files_read(&t, m, fds, nfd, err);
+  if (got && m->listeners != 0 && (m->files & (TLS_FILE_CERT | TLS_FILE_KEY)) != (TLS_FILE_CERT | TLS_FILE_KEY)) snprintf(err, 400, "a listener needs a certificate and a key");
   if (!err[0]) {
-    const tls_pem_t pem = { txt[0], txt[1], txt[2], len[0], len[1], len[2] };
+    const tls_pem_t pem = { t.txt[0], t.txt[1], t.txt[2], t.len[0], t.len[1], t.len[2] };
     tls_bad_t bad;
     ctx = tls_ctx_build(m, &pem, info, 400, &bad, err, 400);
     memset(ca, 0, CA_DIGEST);
@@ -686,11 +701,7 @@ static SSL_CTX *make_ctx(const tls_ctx_msg_t *m, const int *fds, int nfd, uint8_
     }
     if (ctx && pem.ca) memcpy(ca + 32, &m->ca_path, sizeof(m->ca_path));
   }
-  for (int i = 0; i < 3; i++) {
-    if (!txt[i]) continue;
-    OPENSSL_cleanse(txt[i], len[i]);
-    free(txt[i]);
-  }
+  tls_files_free(&t);
   return ctx;
 }
 
@@ -736,7 +747,7 @@ static void end_of_set(tls_proxy_t *p, const tls_ctx_msg_t *m) {
   if (m->idle_ms) p->f.idle_ms = m->idle_ms;
   if (m->initial_ms) p->f.initial_ms = m->initial_ms;
   if (m->handshake_ms) p->f.handshake_ms = m->handshake_ms;
-  if (m->handshake_share) tls_share_set(&p->share, m->handshake_share, now_ms());
+  if (m->handshake_share) tls_share_set(&p->share, m->handshake_share, tls_now_ms());
   atomic_store_explicit(&p->c.shm->listeners_down, down, memory_order_relaxed);
   atomic_store_explicit(&p->c.shm->set_refused, m->refused + p->set_refused, memory_order_relaxed);
   atomic_store_explicit(&p->c.shm->set_seq, m->seq, memory_order_release);
@@ -747,7 +758,7 @@ static void end_of_set(tls_proxy_t *p, const tls_ctx_msg_t *m) {
   tls_log(LOG_INFO, "serving %d listener(s), at most %u connections", p->c.nlisten, p->c.max_clients);
 }
 
-static void end_texts(tls_ctx_msg_t *m) { m->name[sizeof(m->name) - 1] = m->ciphers[sizeof(m->ciphers) - 1] = m->cipher_suites[sizeof(m->cipher_suites) - 1] = '\0'; }
+void tls_ctx_msg_texts(tls_ctx_msg_t *m) { m->host[sizeof(m->host) - 1] = m->name[sizeof(m->name) - 1] = m->ciphers[sizeof(m->ciphers) - 1] = m->cipher_suites[sizeof(m->cipher_suites) - 1] = '\0'; }
 
 int tls_proxy_check(int cert_fd) {
   tls_ctx_msg_t m;
@@ -756,7 +767,7 @@ int tls_proxy_check(int cert_fd) {
     if (m.type == TLS_MSG_COMMIT) return rc;
     char err[400], info[400];
     uint8_t ca[CA_DIGEST];
-    end_texts(&m);
+    tls_ctx_msg_texts(&m);
     SSL_CTX *const ctx = make_ctx(&m, fds, n, ca, info, err);      /* (listeners 0: a statement that no listener uses; it has its ciphers only) */
     if (!ctx) {
       tls_log(LOG_ERR, "(tls.cert.refused) tls '%s': %s", m.name, err);
@@ -773,14 +784,14 @@ static void cert_messages(tls_proxy_t *p) {
   tls_ctx_msg_t m;
   int fds[3];
   int n;
-  while ((n = tls_recv_fds(p->c.cert_fd, &m, sizeof(m), fds, 3)) != -1 || thrown_away()) {
+  while ((n = tls_recv_fds(p->c.cert_fd, &m, sizeof(m), fds, 3)) != -1 || tls_thrown_away()) {
     if (n < 0) {                           /* (which one it was is lost with it: the set is not complete, whatever its end says) */
       p->set_refused++;
       count(&p->c.shm->reload_errors);
       tls_log(LOG_ERR, "(tls.cert.refused) a certificate did not come: %s; what was loaded before stays in use", n == -1 ? strerror(errno) : "not a message of this version");
       continue;
     }
-    end_texts(&m);
+    tls_ctx_msg_texts(&m);
     if (m.magic == TLS_MSG_MAGIC && m.type == TLS_MSG_CTX) load_ctx(p, &m, fds, n);
     else if (m.magic == TLS_MSG_MAGIC && m.type == TLS_MSG_COMMIT) end_of_set(p, &m);
     while (n > 0) close(fds[--n]);
@@ -791,7 +802,7 @@ static void cert_messages(tls_proxy_t *p) {
 
 /* false: the end.  Nothing is closed here, so that no event of this turn can belong to another client than it says */
 static bool events(tls_proxy_t *p, const struct kevent *ev, int n) {
-  const int64_t now = n > 0 ? now_ms() : 0;
+  const int64_t now = n > 0 ? tls_now_ms() : 0;
   for (int i = 0; i < n; i++) {
     client_t *const k = ev[i].udata;
     if (ev[i].filter == EVFILT_SIGNAL || ev[i].filter == EVFILT_PROC || (ev[i].filter == EVFILT_USER && ev[i].ident == ID_STOP)) return false;
@@ -826,7 +837,7 @@ static void ring_threads(tls_proxy_t *p) {
 /* One turn.  true: there is more to do at once */
 static bool turn(tls_proxy_t *p) {
   tls_front_t *const f = &p->f;
-  const int64_t now = now_ms();
+  const int64_t now = tls_now_ms();
   int got = 0, r;
   while ((r = tls_front_answers(f, ANSWERS, p->buf, now)) > 0) got += r;      /* the ring is always emptied: the Backend never waits for a client */
   if (got > 0) tls_bell(&p->c.mem->b_wait.v, TLS_WANT_ROOM, &p->c.mem->t_rings, p->c.peer_bell_fd);
@@ -868,7 +879,7 @@ int tls_proxy_run(tls_proxy_t *p) {
       n = kevent(p->kq, NULL, 0, ev, EVENTS, &zero);
     } else {
       /* (a deadline that is newer than the last look at them is found by the net: with a connection no sleep is longer than a second) */
-      const int64_t left = p->deadline_ms - now_ms();
+      const int64_t left = p->deadline_ms - tls_now_ms();
       int64_t ms = p->deadline_ms < 0 ? -1 : left > 0 ? left : 0;
       if (p->shake) {                      /* (they wait for their share) */
         const int64_t w = tls_share_wait_ms(&p->share);
@@ -929,7 +940,7 @@ tls_proxy_t *tls_proxy_new(const tls_proxy_cfg_t *cfg) {
     tls_front_init(&p->f, cfg->mem, p->conn, cfg->max_clients, (uint32_t)cfg->nlisten, p->chunk, TLS_POOL_CHUNKS, IDLE_MS, cfg->shm);
     p->f.nchan = cfg->channels;
     tls_sleeper_init(&p->sleeper, p->kq, cfg->bell_fd, &cfg->mem->t_wait.v, &cfg->shm->late_wakes);
-    p->ticket_ms = now_ms();
+    p->ticket_ms = tls_now_ms();
     p->deadline_ms = -1;
     tls_share_init(&p->share);
     p->sources.at_ms = p->ticket_ms;

@@ -39,7 +39,7 @@
 /* karidns_tls.c, whose main() is not in this binary */
 bool tls_warm_up(void);
 int tls_arg_num(const char *s, int min, int max);
-int tls_parse_args(int argc, char **argv, tls_proxy_cfg_t *c);
+int tls_parse_args(int argc, char **argv, tls_proxy_cfg_t *c, uint32_t *places);
 
 static int g_checks, g_fails;
 #define CHECK(c) do { g_checks++; if (!(c)) { g_fails++; printf("  [FAIL] %s:%d: %s\n", __func__, __LINE__, #c); } } while (0)
@@ -2522,11 +2522,12 @@ static void test_time(void) {
 
 static void test_main_parts(void) {
   tls_proxy_cfg_t c;
+  uint32_t np = 9;
   char num[12];
   snprintf(num, sizeof(num), "%u", TLS_LAYOUT);
   char *const ok[] = { "karidns-tls", "--link", num, "--role", "server", "--listeners", "2", "--max-clients", "50", "--manager-pid", "77", "--channels", "5", NULL };
   memset(&c, 0, sizeof(c));
-  CHECK(tls_parse_args(13, (char **)(uintptr_t)ok, &c) == 0 && c.manager == 77 && c.nlisten == 2 && c.max_clients == 50 && c.channels == 5);
+  CHECK(tls_parse_args(13, (char **)(uintptr_t)ok, &c, &np) == 0 && c.manager == 77 && c.nlisten == 2 && c.max_clients == 50 && c.channels == 5);
   static const struct { int at; const char *v; int rc; } bad[] = {
     { 1, "--role", TLS_EXIT_USAGE }, { 2, "x", TLS_EXIT_USAGE }, { 2, "0", TLS_EXIT_LAYOUT }, { 2, "1", TLS_EXIT_LAYOUT }, { 4, "client", TLS_EXIT_USAGE }, { 6, "0", TLS_EXIT_USAGE },
     { 6, "33", TLS_EXIT_USAGE }, { 8, "-1", TLS_EXIT_USAGE }, { 8, "", TLS_EXIT_USAGE }, { 8, "9x", TLS_EXIT_USAGE }, { 7, "--other", TLS_EXIT_USAGE }, { 10, "0", TLS_EXIT_USAGE }, { 12, "33", TLS_EXIT_USAGE }, { 12, "-1", TLS_EXIT_USAGE }, { 12, "0", 0 },
@@ -2536,7 +2537,7 @@ static void test_main_parts(void) {
     memcpy(v, ok, sizeof(ok));
     v[bad[i].at] = (char *)(uintptr_t)bad[i].v;
     memset(&c, 0, sizeof(c));
-    CHECK(tls_parse_args(13, v, &c) == bad[i].rc);
+    CHECK(tls_parse_args(13, v, &c, &np) == bad[i].rc);
   }
   /* an argument that nobody knows, and one without its value, behind all that is needed */
   char *more[16];
@@ -2544,21 +2545,38 @@ static void test_main_parts(void) {
   more[13] = (char *)(uintptr_t)"--other";
   more[14] = (char *)(uintptr_t)"1";
   more[15] = NULL;
-  CHECK(tls_parse_args(15, more, &c) == TLS_EXIT_USAGE);
+  CHECK(tls_parse_args(15, more, &c, &np) == TLS_EXIT_USAGE);
   more[13] = (char *)(uintptr_t)"--listeners";
-  CHECK(tls_parse_args(14, more, &c) == TLS_EXIT_USAGE && tls_parse_args(15, more, &c) == 0 && c.nlisten == 1);
+  CHECK(tls_parse_args(14, more, &c, &np) == TLS_EXIT_USAGE && tls_parse_args(15, more, &c, &np) == 0 && c.nlisten == 1);
   /* --role check needs nothing but the manager */
   char *const chk[] = { "karidns-tls", "--link", num, "--role", "check", "--manager-pid", "77", "--channels", "1", NULL };
   memset(&c, 0, sizeof(c));
-  CHECK(tls_parse_args(7, (char **)(uintptr_t)chk, &c) == 0 && c.max_clients == 0 && c.manager == 77 && tls_parse_args(9, (char **)(uintptr_t)chk, &c) == TLS_EXIT_USAGE);
+  CHECK(tls_parse_args(7, (char **)(uintptr_t)chk, &c, &np) == 0 && c.max_clients == 0 && c.manager == 77 && tls_parse_args(9, (char **)(uintptr_t)chk, &c, &np) == TLS_EXIT_USAGE);
+  /* --role client: its places and the manager, and nothing of the other role */
+  char *cli[] = { "karidns-tls", "--link", num, "--role", "client", "--places", "48", "--manager-pid", "77", "--channels", "1", NULL };
+  memset(&c, 0, sizeof(c));
+  CHECK(tls_parse_args(9, cli, &c, &np) == 0 && np == 48 && c.manager == 77 && c.max_clients == 0 && c.channels == 0 && tls_parse_args(11, cli, &c, &np) == TLS_EXIT_USAGE);
+  static const char *const places[] = { "0", "49", "x" };
+  for (int i = 0; i < 3; i++) {
+    cli[6] = (char *)(uintptr_t)places[i];
+    CHECK(tls_parse_args(9, cli, &c, &np) == TLS_EXIT_USAGE);
+  }
+  cli[6] = (char *)(uintptr_t)"1";
+  for (int i = 0; i < 2; i++) {              /* places are for this role only; and it needs them */
+    cli[4] = (char *)(uintptr_t)(i ? "server" : "check");
+    CHECK(tls_parse_args(9, cli, &c, &np) == TLS_EXIT_USAGE);
+  }
+  cli[4] = (char *)(uintptr_t)"client";
+  cli[5] = (char *)(uintptr_t)"--manager-pid";
+  CHECK(tls_parse_args(7, cli, &c, &np) == TLS_EXIT_USAGE);
   /* another layout is said before anything else is looked at: a newer server may have arguments that this program does not know */
   char *const newer[] = { "karidns-tls", "--link", "4000000", "--something", "new", "--role", NULL };
-  CHECK(tls_parse_args(6, (char **)(uintptr_t)newer, &c) == TLS_EXIT_LAYOUT);
+  CHECK(tls_parse_args(6, (char **)(uintptr_t)newer, &c, &np) == TLS_EXIT_LAYOUT);
   for (int n = 1; n < 13; n++) {
     memset(&c, 0, sizeof(c));
-    CHECK(tls_parse_args(n, (char **)(uintptr_t)ok, &c) == TLS_EXIT_USAGE);
+    CHECK(tls_parse_args(n, (char **)(uintptr_t)ok, &c, &np) == TLS_EXIT_USAGE);
   }
-  CHECK(tls_parse_args(11, (char **)(uintptr_t)ok, &c) == TLS_EXIT_USAGE);      /* (without --channels) */
+  CHECK(tls_parse_args(11, (char **)(uintptr_t)ok, &c, &np) == TLS_EXIT_USAGE);      /* (without --channels) */
   CHECK(tls_arg_num("7", 1, 7) == 7 && tls_arg_num("8", 1, 7) == -1 && tls_arg_num("0", 1, 7) == -1 && tls_arg_num("99999999999999999999", 1, 7) == -1);
   CHECK(tls_warm_up());
 

@@ -50,6 +50,10 @@ void tls_pf_end(tls_pfront_t *f, uint32_t i, tls_end_why_t why, uint64_t note);
 /* 1: the Backend is done with this use, 0: not yet, -1: f->broken */
 int tls_pf_left(tls_pfront_t *f, uint32_t i);
 void tls_pf_close(tls_pfront_t *f, uint32_t i);
+/* The Backend has left a place that is not in use here: its socket was lost on the way, or lies in the channel still.  The caller empties the channel; when the place is not in use after that,
+ * tls_pf_give_lost() gives it back */
+bool tls_pf_lost(const tls_pfront_t *f, uint32_t i);
+void tls_pf_give_lost(tls_pfront_t *f, uint32_t i);
 /* The bells that are owed (bits of places); they are taken as rung */
 uint64_t tls_pf_rings(tls_pfront_t *f);
 /* For tls_sleep(): TLS_WANT_*, and whether there is something to do: a request, a place that was left, or room that was waited for */

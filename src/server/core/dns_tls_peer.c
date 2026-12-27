@@ -1,9 +1,13 @@
 /* dns_tls_peer.c - see dns_tls_peer.h */
 #include "dns_tls_peer.h"
 
+#include <errno.h>
 #include <string.h>
 #include <sys/event.h>
+#include <time.h>
 #include "dns_utils.h"
+
+#define SENDS 1000                         /* tries, 0.1 ms apart, while other threads use the channel */
 
 enum { P_FREE = 0, P_TAKEN = 1, P_LEFT = 2 };
 #define STATE(what, use, epoch) ((uint64_t)(what) << 56 | (uint64_t)(use) << 32 | (epoch))
@@ -148,7 +152,9 @@ bool tls_peer_dial(tls_peer_t *p, const tls_dial_msg_t *want, int fd) {
   p->want.magic = TLS_DIAL_MAGIC;
   p->want.place = p->i;
   p->want.use = p->use;
-  p->dialed = tls_pass_socket(p->link->fd[TLS_LINK_CHAN], &p->want, sizeof(p->want), fd);
+  /* (EAGAIN is not a full channel, that is ENOBUFS: FreeBSD says it to a sender that must not wait while another thread is sending there) */
+  static const struct timespec nap = { 0, 100000 };
+  for (int i = 0; !(p->dialed = tls_pass_socket(p->link->fd[TLS_LINK_CHAN], &p->want, sizeof(p->want), fd)) && errno == EAGAIN && i < SENDS; i++) (void)nanosleep(&nap, NULL);
   return p->dialed || over(p, atomic_load_explicit(&p->link->gone, memory_order_relaxed) ? TLS_E_LINK : TLS_E_FULL);
 }
 

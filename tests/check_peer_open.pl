@@ -4,7 +4,7 @@
 # How a peer is reached is a value that goes with its address through every copy (peer_via_t); 0 is "not known", and peer_open() refuses that.  This holds only while
 #   - nothing else opens a connection to such a peer or hands a NOTIFY to the routers,
 #   - PEER_PLAIN is written only where the configuration has been read to its end, or where no statement stands behind the address (the NS hosts of a zone), and
-#   - "nothing is checked" (TLS_V_NONE) is written only by tls_verify_of().
+#   - "nothing is checked" (TLS_V_NONE, TLS_CHECK_NONE) is written only by tls_verify_of(), and by karidns-tls for `tls ephemeral` and where it reads that from the connection.
 # So each of these names may stand in the places below, that many times, and nowhere else in src/ (comments and strings do not count).
 #
 # Usage: perl tests/check_peer_open.pl [--root DIR] [--list]     Portable: perl 5 only, no modules outside the core.
@@ -31,6 +31,14 @@ my @rules = (
     ['TLS_V_NONE', 'src/',
         ['src/config/dns_config_parser.h', '-', 1, 'its definition'],
         ['src/config/dns_config_parser.c', 'tls_verify_of', 2, 'tls ephemeral, and a statement without ca-file and remote-hostname']],
+    ['TLS_CHECK_NONE', 'src/',             # the same on the way to karidns-tls and in it (the server writes the number of tls_verify_of())
+        ['src/tls/tls_msg.h', '-', 1, 'its definition'],
+        ['src/server/core/dns_tls_peer.c', 'as_wanted', 1, 'the comparison'],
+        ['src/tls/tls_ctx.c', 'use_check', 1, 'the comparison'],
+        ['src/tls/tls_client.c', 'set_wanted', 1, 'the comparison'],
+        ['src/tls/tls_client.c', 'open_one', 1, 'the comparison'],
+        ['src/tls/tls_client.c', 'read_checked', 1, 'OpenSSL says that it verifies nothing'],
+        ['src/tls/tls_client.c', 'ephemeral', 2, 'tls ephemeral']],
 );
 
 my ($root, $list);

@@ -92,6 +92,18 @@ void tls_pf_close(tls_pfront_t *f, uint32_t i) {
   f->used--;
 }
 
+bool tls_pf_lost(const tls_pfront_t *f, uint32_t i) {
+  const tls_pmem_t *const m = f->p[i].m;
+  /* acquire: the socket was sent before this was written, so it can be received now if it ever can */
+  const uint32_t bye = atomic_load_explicit(&m->bye.v, memory_order_acquire);
+  return f->p[i].use == 0 && bye != 0 && bye != atomic_load_explicit(&m->rel.v, memory_order_relaxed);
+}
+
+void tls_pf_give_lost(tls_pfront_t *f, uint32_t i) {
+  tls_pmem_t *const m = f->p[i].m;
+  atomic_store_explicit(&m->rel.v, atomic_load_explicit(&m->bye.v, memory_order_relaxed), memory_order_release);
+}
+
 uint64_t tls_pf_rings(tls_pfront_t *f) {
   const uint64_t r = f->rings;
   f->rings = 0;

@@ -70,86 +70,29 @@ static void test_model(void) {
 
 /* ---- the manager, and karidns-tls ---- */
 
-static int g_ctl;                          /* the manager's end */
-static uint32_t g_epoch;
-static tls_shm_t g_shm;
+#include "tls_peer_rig.h"
+
 static int g_sock[2];                      /* stands for the socket to a peer */
 
 typedef struct {
-  tls_peer_mem_t *mem;
-  int chan, bell, xbell[TLS_PEER_PLACES];
+  link_rig_t k;
+  tls_peer_mem_t *mem;                     /* k.mem */
   tls_pfront_t f;
 } rig_t;                                   /* karidns-tls of one link */
 
-static void dgram_pair(int p[2]) {
-  const int sz = 200000;
-  if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, p) != 0) abort();
-  for (int i = 0; i < 2; i++)
-    if (setsockopt(p[i], SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz)) != 0 || setsockopt(p[i], SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz)) != 0) abort();
-}
-
-static void send_fds(int sock, const void *m, size_t len, const int *fds, int n) {
-  struct iovec iov = { (void *)(uintptr_t)m, len };
-  union { struct cmsghdr h; char c[CMSG_SPACE(TLS_LINK_FDS_MAX * sizeof(int))]; } u;
-  memset(&u, 0, sizeof(u));
-  struct msghdr h = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = u.c, .msg_controllen = (socklen_t)CMSG_SPACE(sizeof(int) * (size_t)n) };
-  u.h.cmsg_level = SOL_SOCKET;
-  u.h.cmsg_type = SCM_RIGHTS;
-  u.h.cmsg_len = (socklen_t)CMSG_LEN(sizeof(int) * (size_t)n);
-  memcpy(CMSG_DATA(&u.h), fds, sizeof(int) * (size_t)n);
-  if (sendmsg(sock, &h, 0) != (ssize_t)len) abort();
-}
-
-/* A start of karidns-tls: *r is its part, the result the Backend's.  NULL: the Backend did not take it */
 static tls_link_t *rig_new(rig_t *r) {
-  int fd[TLS_LINK_FDS_MAX], chan[2];
-  memset(r, 0, sizeof(*r));
-  fd[TLS_LINK_MEM] = memfd_create("test", MFD_CLOEXEC);
-  if (fd[TLS_LINK_MEM] < 0 || ftruncate(fd[TLS_LINK_MEM], (off_t)sizeof(tls_peer_mem_t)) != 0) abort();
-  r->mem = mmap(NULL, sizeof(tls_peer_mem_t), PROT_READ | PROT_WRITE, MAP_SHARED, fd[TLS_LINK_MEM], 0);
-  if (r->mem == MAP_FAILED) abort();
-  dgram_pair(chan);
-  fd[TLS_LINK_CHAN] = chan[0];
-  r->chan = chan[1];
-  fd[TLS_LINK_BELL] = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-  fd[TLS_LINK_PEER_BELL] = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-  r->bell = dup(fd[TLS_LINK_PEER_BELL]);
-  for (uint32_t i = 0; i < g_tls_cli.n; i++) {
-    fd[TLS_LINK_XBELL + i] = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    r->xbell[i] = dup(fd[TLS_LINK_XBELL + i]);
-    if (r->xbell[i] < 0) abort();
-  }
+  tls_link_t *const l = link_start(&r->k);
+  r->mem = r->k.mem;
   tls_pf_init(&r->f, r->mem, g_tls_cli.n);
-  const tls_ctl_msg_t m = { TLS_CTL_MAGIC, TLS_CTL_LINK, ++g_epoch, 0 };
-  send_fds(g_ctl, &m, sizeof(m), fd, TLS_LINK_XBELL + (int)g_tls_cli.n);
-  for (int i = 0; i < TLS_LINK_XBELL + (int)g_tls_cli.n; i++) close(fd[i]);
-  tls_link_t *l = NULL;
-  uint32_t epoch;
-  if (tls_link_recv(&g_tls_cli, &l, &epoch) != TLS_CTL_LINK) return NULL;
-  for (uint32_t i = 0; i < g_tls_cli.n; i++) {      /* (as kd-tls does) */
-    struct kevent ev;
-    EV_SET(&ev, l->fd[TLS_LINK_XBELL + i], EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, NULL);
-    if (kevent(tls_peers_kq_of(i), &ev, 1, NULL, 0, NULL) != 0) abort();
-  }
   return l;
 }
 
-static void rig_free(rig_t *r) {
-  munmap(r->mem, sizeof(*r->mem));
-  if (r->chan >= 0) close(r->chan);
-  close(r->bell);
-  for (uint32_t i = 0; i < g_tls_cli.n; i++) close(r->xbell[i]);
-}
-
-static void link_down(tls_link_t *l) {
-  tls_peers_down(l);
-  tls_link_put(l);
-}
+static void rig_free(rig_t *r) { link_rig_free(&r->k); }
 
 /* The next socket for karidns-tls: its place, -1: none, -2: refused */
 static int rig_open(rig_t *r, tls_dial_msg_t *m) {
   int fd;
-  if (tls_recv_fds(r->chan, m, sizeof(*m), &fd, 1) != 1) return -1;
+  if (tls_recv_fds(r->k.chan, m, sizeof(*m), &fd, 1) != 1) return -1;
   close(fd);
   const int i = tls_pf_open(&r->f, m);
   return i < 0 ? -2 : i;
@@ -158,7 +101,7 @@ static int rig_open(rig_t *r, tls_dial_msg_t *m) {
 static void rig_ring(rig_t *r) {
   const uint64_t bits = tls_pf_rings(&r->f);
   for (uint32_t i = 0; i < r->f.n; i++)
-    if (bits >> i & 1) tls_bell(&r->mem->place[i].wait.v, TLS_WANT_DATA, &r->mem->t_rings, r->xbell[i]);
+    if (bits >> i & 1) tls_bell(&r->mem->place[i].wait.v, TLS_WANT_DATA, &r->mem->t_rings, r->k.xbell[i]);
 }
 
 static tls_dial_msg_t want(uint32_t check, const char *host) {
@@ -255,8 +198,8 @@ static void test_take(void) {
   while (sent < 100000 && tls_peer_dial(p, &w, g_sock[0])) sent++;
   CHECK(sent > 50 && sent < 100000 && p->why == TLS_E_FULL && !p->dialed);
   tls_peer_give(p);
-  close(r.chan);
-  r.chan = -1;
+  close(r.k.chan);
+  r.k.chan = -1;
   p = tls_peer_take(false, false, &why);
   CHECK(p && p->i == 0 && !tls_peer_dial(p, &w, g_sock[0]) && p->why == TLS_E_FULL && tls_peer_step(p, NULL, NULL) == -1);
   link_down(l);
@@ -300,10 +243,10 @@ static void test_course(void) {
   while (n < 100 && tls_pf_data(&r.f, i, msg, 65535) == 1) n++;
   CHECK(n == 3 && r.f.broken == TLS_OK && tls_pf_wants(&r.f) == (TLS_WANT_DATA | TLS_WANT_ROOM) && !tls_pf_work(&r.f));
   uint64_t bell = 0;
-  (void)!read(r.bell, &bell, sizeof(bell));
+  (void)!read(r.k.bell, &bell, sizeof(bell));
   atomic_store(&r.mem->t_wait.v, TLS_WANT_ROOM);
   CHECK(tls_peer_read(p, buf, 0, 0) == 65535 && tls_pf_work(&r.f) && atomic_load(&r.mem->t_wait.v) == 0);
-  CHECK(read(r.bell, &bell, sizeof(bell)) == sizeof(bell) && bell == 1);
+  CHECK(read(r.k.bell, &bell, sizeof(bell)) == sizeof(bell) && bell == 1);
   CHECK(tls_pf_data(&r.f, i, msg, 65535) == 1 && tls_pf_wants(&r.f) == TLS_WANT_DATA);
   /* what is in the ring comes before the end; the first end counts */
   tls_pf_end(&r.f, i, TLS_E_CLOSED, 5);
@@ -632,8 +575,8 @@ static void test_owed(void) {
   tls_peers_link(l2);
   CHECK(tls_peer_step(p, buf, &len) == 1 && len == 20 && tls_peer_step(p, buf, &len) == -1 && p->why == TLS_E_LINK);
   CHECK(tls_peer_step(q, buf, &len) == 1 && tls_peer_step(q, buf, &len) == -1 && q->why == TLS_E_CLOSED);
-  close(r.chan);
-  r.chan = -1;
+  close(r.k.chan);
+  r.k.chan = -1;
   CHECK(!tls_peer_dial(never, &w, g_sock[0]) && never->why == TLS_E_LINK);
   tls_peer_give(p);
   tls_peer_give(q);
@@ -796,7 +739,7 @@ static void *st_thread(void *arg) {
       CHECK((n == 3 && p->why == TLS_E_CLOSED && p->note == use) || p->why == TLS_E_LINK);
       atomic_fetch_add(p->why == TLS_E_CLOSED ? &g_st_done : &g_st_lost, 1);
     } else {
-      CHECK(round % 17 == 0 || p->why == TLS_E_TIME || p->why == TLS_E_LINK || p->why == TLS_E_FULL);
+      CHECK(round % 17 == 0 || p->why == TLS_E_TIME || p->why == TLS_E_LINK);      /* (never a full channel: there are 9 places) */
     }
     CHECK(p->use == use && p->i == i);
     tls_peer_give(p);
@@ -809,11 +752,11 @@ static void *st_thread(void *arg) {
 static void test_threads(int seconds) {
   printf("[many threads, for %d s]\n", seconds);
   pthread_t t[ST_THREADS], tls;
-  const int64_t end = dns_mono_ms() + seconds * 1000;
+  const int64_t end = dns_mono_ms() + seconds * 1000, last = end + 60000;      /* (last: on a host that is busy, until there is something to look at) */
   g_tls_cli.n = 9;                         /* (6 for transfers, 3 for NOTIFYs: fewer than threads that want them) */
   for (uintptr_t i = 0; i < ST_THREADS; i++)
     if (pthread_create(&t[i], NULL, st_thread, (void *)i) != 0) abort();
-  for (uint32_t k = 0; dns_mono_ms() < end; k++) {
+  for (uint32_t k = 0; dns_mono_ms() < end || ((atomic_load(&g_st_links) <= 5 || atomic_load(&g_st_done) <= 100) && dns_mono_ms() < last); k++) {
     int ms = 5 + (int)(k * 7 % 40);
     tls_link_t *const l = rig_new(&g_st_rig);
     if (!l) {                              /* (older links still have users) */
@@ -823,7 +766,7 @@ static void test_threads(int seconds) {
     if (THREAD_SAN) {                      /* one mapping for both */
       munmap(g_st_rig.mem, sizeof(*g_st_rig.mem));
       CHECK(tls_link_get(l) == l);
-      g_st_rig.mem = l->peer;
+      g_st_rig.k.mem = g_st_rig.mem = l->peer;
       tls_pf_init(&g_st_rig.f, l->peer, g_tls_cli.n);
     }
     atomic_store(&g_st_tls_stop, false);
@@ -843,7 +786,7 @@ static void test_threads(int seconds) {
       pthread_join(tls, NULL);
     }
     if (THREAD_SAN) {
-      g_st_rig.mem = mmap(NULL, sizeof(tls_peer_mem_t), PROT_READ, MAP_ANON | MAP_PRIVATE, -1, 0);
+      g_st_rig.k.mem = mmap(NULL, sizeof(tls_peer_mem_t), PROT_READ, MAP_ANON | MAP_PRIVATE, -1, 0);
       tls_link_put(l);
     }
     rig_free(&g_st_rig);
@@ -857,21 +800,9 @@ static void test_threads(int seconds) {
 }
 
 int main(int argc, char **argv) {
-  int p[2];
   setvbuf(stdout, NULL, _IOLBF, 0);
-  dgram_pair(p);
-  g_ctl = p[0];
-  g_tls_cli.ctl_fd = p[1];
-  g_tls_cli.shm = &g_shm;
-  g_tls_cli.wanted = true;
+  backend_start();
   if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, g_sock) != 0) abort();
-  for (uint32_t i = 0; i < TLS_PEER_PLACES; i++) {
-    struct kevent ev;
-    const int kq = kqueue();
-    EV_SET(&ev, 1, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
-    if (kq < 0 || kevent(kq, &ev, 1, NULL, 0, NULL) != 0) abort();
-    tls_peers_kq(i, kq);
-  }
   if (!SLOW_BUILD) test_model();
   test_take();
   test_course();

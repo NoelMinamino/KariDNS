@@ -71,7 +71,7 @@ X (XFR_LIMIT, "xfr.limit", "E", 5, "AXFR", "a transfer was given up: too slow, t
 X (NOTIFY_FAILED, "notify.failed", "EW", 10, "Notify Frontend", "a NOTIFY could not be sent or was refused by its receiver")
 
 /* ---- DNS over TLS ---- */
-X (TLS_CERT_REFUSED, "tls.cert.refused", "E", 5, "TLS", "the certificate, the key or a setting of a tls statement cannot be used; what was in use stays")
+X (TLS_CERT_REFUSED, "tls.cert.refused", "E", 7, "TLS", "the certificate, the key or a setting of a tls statement cannot be used; what was in use stays")
 X (TLS_CERT_NONE, "tls.cert.none", "CE", 2, "TLS", "a listener of DNS over TLS has no usable certificate and closes every connection, or a tls statement for primaries and NOTIFY targets cannot be used")
 X (TLS_LISTENER_CLOSED, "tls.listener.closed", "C", 1, "TLS", "after a crash an address of listen-on ... tls cannot be opened: the server runs without this listener and tries it again")
 X (TLS_OFF, "tls.off", "C", 2, "TLS", "after a crash DNS over TLS, or TLS towards primaries and NOTIFY targets, cannot be set up: the server runs without it until it is restarted")
