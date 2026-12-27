@@ -1,9 +1,12 @@
 // Several servers from one service (0.8; docs/karidns-api.md, "STATELESS MODE"): the list of servers, the call of one server, the fan-out over many, and what their answers say
 // together.  The list exists in clear only between open() and close() of one request; nothing here writes it to a file, to a log or into the arguments of a program.
 //
-// The transport is an adapter: { call(server, command, args, { signal, timeoutMs }) -> Promise<{ ok, code?, message?, data? }> }.  ctrlAdapter() runs `karidns-ctrl call`; the
-// tests give their own.  An adapter throws an ApiError 503 when this host cannot call anybody (the program is not installed).  Its promise ends when its work has ended:
-// soon after timeoutMs, and soon after the signal is aborted.
+// The transport is an adapter: { call(server, command, args, { signal, timeoutMs }) -> Promise<{ ok, code?, message?, data?, profile? }>, enroll({ id, endpoint, code }) ->
+// Promise<profile>, fingerprint() -> Promise<text> }.  ctrlAdapter() runs `karidns-ctrl`; the tests give their own.  An adapter throws an ApiError 503 when this host cannot call
+// anybody (the program is not installed).  Its promise ends when its work has ended: soon after timeoutMs, and soon after the signal is aborted.
+//
+// What this host knows about a server is its *profile* (docs/karidns-ctrl.md, PROFILES): { pk, locator, key_fpr, approved, next }.  `karidns-ctrl enroll` makes it, nothing here
+// invents a part of it, and `karidns-ctrl call` changes it now and then (the server has a new key).  The changed one goes back to the browser, sealed (`changed`).
 
 import crypto from 'node:crypto';
 import net from 'node:net';
@@ -15,8 +18,7 @@ import { clip } from '../../node/lib/run.js';
 import { PURPOSES } from './seal.js';
 import { Pool } from './pool.js';
 
-export const RIGHTS = Object.freeze(['status', 'reload', 'reconfig', 'retransfer']);
-export const ACTIONS = RIGHTS.slice(1);
+export const ACTIONS = Object.freeze(['reload', 'reconfig', 'retransfer']);
 export const MAX_SERVERS = 100;
 const PUBKEY_LEN = 2592;                          // ML-DSA-87 (FIPS 204 table 2)
 const MAX_ZONES = 10000;                          // zones of one server that are kept
@@ -29,16 +31,19 @@ const FORGET_MS = 3600000;                        // how long it is remembered w
 // ---------------------------------------------------------------------------------------------------------------------------------- the list
 const ID = { type: 'string', min: 1, max: 32, re: /^[a-z0-9][a-z0-9_-]*$/, reText: 'lower case letters, digits, "-" and "_" are expected' };
 export const SERVER_ID = ID;
+// what a person gives a server
 export const FIELDS = {
   id: ID,
   name: { type: 'string', min: 1, max: 64 },
   endpoint: { type: 'string', min: 3, max: 64 },
-  serverPubkey: { type: 'string', min: 1, max: 3500 },
-  fingerprint: { type: 'string', nullable: true, max: 64 },
-  rights: { type: 'array', min: 1, max: RIGHTS.length, items: { type: 'string', values: RIGHTS } },
   notes: { type: 'string', max: 512 },
 };
-export const NEW = { ...FIELDS, id: { ...ID, required: true }, name: { ...FIELDS.name, required: true }, endpoint: { ...FIELDS.endpoint, required: true }, serverPubkey: { ...FIELDS.serverPubkey, required: true }, rights: { ...FIELDS.rights, required: true } };
+const need = (spec) => ({ ...spec, required: true });
+const HEX32 = need({ type: 'string', min: 32, max: 32, re: /^[0-9a-f]+$/ });
+const KEY = { pk: need({ type: 'string', min: 1, max: 3500 }), locator: HEX32 };
+const PROFILE = { ...KEY, key_fpr: HEX32, approved: need({ type: 'bool' }), next: { type: 'object', fields: KEY } };
+export const NEW = { ...FIELDS, id: need(ID), name: need(FIELDS.name), endpoint: need(FIELDS.endpoint) };
+const ENTRY = { ...NEW, ...PROFILE };
 // what is no address of one host.  Private and loopback addresses are allowed, unlike for a webhook: a management network is where these endpoints belong, only a global master
 // writes them, and the channel says nothing to an endpoint that does not have the pinned key.
 const NO_HOST = new net.BlockList();
@@ -56,55 +61,84 @@ export function endpointOf(text) {
   return `${v6 ? `[${a}]` : a}:${m[3]}`;
 }
 
-// The fields of one entry that shape() took -> the entry as it is kept.  The key of the server is pinned: the key itself, which the handshake needs.  Its fingerprint (the
-// first 16 octets of its SHA-384) is what people compare; it follows from the key, and one that is given must be the key's.
-function entry(b, p) {
-  const endpoint = endpointOf(b.endpoint);
-  if (!endpoint) throw badRequest('a.b.c.d:port or [ipv6]:port of one host is expected (an address, not a name)', `${p}/endpoint`);
-  const key = Buffer.from(b.serverPubkey, 'base64');
-  if (key.length !== PUBKEY_LEN || key.toString('base64') !== b.serverPubkey) throw badRequest(`the base64 text of an ML-DSA-87 public key (${PUBKEY_LEN} octets) is expected`, `${p}/serverPubkey`);
-  const fingerprint = crypto.createHash('sha384').update(key).digest('hex').slice(0, 32);
-  if (b.fingerprint && b.fingerprint.replace(/[ :]/g, '').toLowerCase() !== fingerprint) throw badRequest('this is not the fingerprint of serverPubkey', `${p}/fingerprint`);
-  return { id: b.id, name: b.name, endpoint, serverPubkey: b.serverPubkey, fingerprint, rights: RIGHTS.filter((r) => b.rights.includes(r)), notes: b.notes ?? '' };
+export const fingerprintOf = (pk) => crypto.createHash('sha384').update(Buffer.from(pk, 'base64')).digest('hex').slice(0, 32);
+const profileOf = ({ pk, locator, key_fpr, approved, next }) => ({ pk, locator, key_fpr, approved, ...(next ? { next } : {}) });
+
+export function addressOf(text, pointer = '/endpoint') {
+  const endpoint = endpointOf(text);
+  if (!endpoint) throw badRequest('a.b.c.d:port or [ipv6]:port of one host is expected (an address, not a name)', pointer);
+  return endpoint;
 }
 
-// a list of entries as a client sends it (or as a sealed text holds it: checked again, it may be from another release) -> the list
+// a profile that shape() took -> the same one, or a 400
+function checkedProfile(b, p) {
+  for (const [k, at] of [[b, p], ...(b.next ? [[b.next, `${p}/next`]] : [])]) {
+    const key = Buffer.from(k.pk, 'base64');
+    if (key.length !== PUBKEY_LEN || key.toString('base64') !== k.pk) throw badRequest(`the base64 text of an ML-DSA-87 public key (${PUBKEY_LEN} octets) is expected`, `${at}/pk`);
+  }
+  return profileOf(b);
+}
+
+// one entry of a list, as it is kept
+function entry(input, p) {
+  const b = shape(input, ENTRY, p);
+  return { id: b.id, name: b.name, endpoint: addressOf(b.endpoint, `${p}/endpoint`), notes: b.notes ?? '', ...checkedProfile(b, p) };
+}
+
+// a list of entries as a sealed text holds it (checked again, it may be from another release) -> the list
 export function serverList(input, pointer = '/servers') {
   if (!Array.isArray(input)) throw badRequest('an array is expected', pointer);
   if (input.length > MAX_SERVERS) throw badRequest(`at most ${MAX_SERVERS} servers`, pointer);
   const seen = new Set();
   return input.map((e, i) => {
     const p = `${pointer}/${i}`;
-    const s = entry(shape(e, NEW, p), p);
+    const s = entry(e, p);
     if (seen.has(s.id)) throw badRequest(`the id ${s.id} is there twice`, `${p}/id`);
     seen.add(s.id);
     return s;
   });
 }
 
-// add, update, remove (in the order remove, update, add) on a list -> the new list
-export function changeList(servers, { add = [], update = [], remove = [] }) {
+// an id that is taken gets -2, -3 ...
+function freeId(servers, id) {
+  let out = id;
+  for (let n = 2; servers.some((s) => s.id === out); n++) out = `${id.slice(0, ID.max - `-${n}`.length)}-${n}`;
+  return out;
+}
+
+// remove [id], update [{ id, fields to change }], changes [{ id, from (a locator: it is a random number that belongs to one key of the server), profile }] and add (an entry) on a list, in this order -> the new list, or the same one
+// when nothing has changed.  A changed profile goes only into the entry it was made from: what a person or another tab has changed there meanwhile stays.
+export function changeList(servers, { remove = [], update = [], changes = [], add }) {
   const out = [...servers];
   const at = (id, p) => {
     const i = out.findIndex((s) => s.id === id);
     if (i < 0) throw badRequest(`there is no server ${id} in the list`, p);
     return i;
   };
+  let changed = Boolean(remove.length || update.length || add);
   remove.forEach((id, i) => { out.splice(at(id, `/remove/${i}`), 1); });
   update.forEach((u, i) => {
     const p = `/update/${i}`;
     const b = shape(u, { ...FIELDS, id: NEW.id }, p);
     const k = at(b.id, `${p}/id`);
-    out[k] = entry({ ...out[k], fingerprint: null, ...b }, p);               // (made again from the key: a new key has another)
+    out[k] = { ...out[k], ...b, ...(b.endpoint === undefined ? {} : { endpoint: addressOf(b.endpoint, `${p}/endpoint`) }) };
   });
-  add.forEach((a, i) => {
-    const p = `/add/${i}`;
-    const s = entry(shape(a, NEW, p), p);
-    if (out.some((o) => o.id === s.id)) throw badRequest(`there is a server ${s.id} in the list already`, `${p}/id`);
+  for (const c of changes) {
+    const k = out.findIndex((s) => s.id === c.id && s.locator === c.from);
+    if (k < 0) continue;
+    const { id, name, endpoint, notes } = out[k];
+    const next = { id, name, endpoint, notes, ...c.profile };
+    changed ||= JSON.stringify(next) !== JSON.stringify(out[k]);
+    out[k] = next;
+  }
+  if (add) {
+    // (a server has one key, and this host is one peer of it: an entry with this key is an older enrollment, which is of no use any more)
+    const k = out.findIndex((s) => s.pk === add.pk);
+    if (k >= 0) out.splice(k, 1);
     if (out.length >= MAX_SERVERS) throw badRequest(`at most ${MAX_SERVERS} servers`, '/add');
-    out.push(s);
-  });
-  return out;
+    out.splice(k < 0 ? out.length : k, 0, { ...add, id: freeId(out, add.id) });
+  }
+  return changed ? out : servers;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------- what a server said
@@ -208,7 +242,10 @@ function unless(signal, promise, other) {
 }
 
 // which server a question is for, whatever the lists call it (a hash: the address is kept nowhere)
-const keyOf = (server) => crypto.createHash('sha256').update(`${server.endpoint}\n${server.serverPubkey}`).digest('base64');
+const hash = (...parts) => crypto.createHash('sha256').update(parts.join('\n')).digest('base64');
+const keyOf = (server) => hash(server.endpoint, server.pk);
+// ... and with what profile: lists that know different ones (another key of the server) do not share an answer
+const askOf = (server) => hash(server.endpoint, JSON.stringify(profileOf(server)));
 
 export class Fleet {
   constructor({ sealer, adapter, concurrency = 8, reserve = 2, timeoutMs = 10000, streams = 16 }) {
@@ -220,8 +257,9 @@ export class Fleet {
     // A server takes about one handshake a second from a client.  So its state is asked once at a time, whoever wants to know; the answer serves everybody for shareMs
     // more, and a question starts no earlier than shareMs after the one before.
     this.shareMs = 1000;
-    this.asks = new Map();                         // keyOf(server) -> { answer: a promise, waiting: how many, stop: an AbortController, done }
+    this.asks = new Map();                         // askOf(server) -> { answer: a promise, waiting: how many, stop: an AbortController, done }
     this.asked = new Map();                        // keyOf(server) -> { at: when it was asked last (performance.now()), quick: it answered in less than QUICK_MS }, the oldest first
+    this.keyJobs = new Pool({ limit: 1, queue: 8 });  // keygen and enroll one after the other: they make the key of this host when there is none
     this.startMs = 40000;                          // an action starts within this time or never, and a round of questions ends: the page waits 60 seconds for an answer
   }
 
@@ -234,11 +272,48 @@ export class Fleet {
     }
   }
 
+  // profiles that have changed, for the browser: { changed: a sealed text }, or { unsaved: true } when they cannot be given to it.  That costs nobody the answer: the next round
+  // brings them again.  answers: [server, what callServer() gave]
+  #changed(answers) {
+    const list = answers.filter(([, r]) => r.profile !== undefined);
+    if (!list.length) return {};
+    try {
+      if (list.some(([, r]) => !r.profile)) throw new Error('a profile that cannot be read');
+      return { changed: this.sealer.seal(PURPOSES.changes, { v: 1, changes: list.map(([s, r]) => ({ id: s.id, from: s.locator, profile: r.profile })) }) };
+    } catch {
+      return { unsaved: true };
+    }
+  }
+
+  // what a sealed text of another purpose holds: purpose 'changes' -> the changes, 'entry' -> the entry
+  #opened(purpose, sealed) {
+    const doc = this.sealer.open(PURPOSES[purpose], sealed)?.doc;
+    if (doc?.v !== 1) throw notOurs();
+    if (purpose === 'entry') return entry(doc.entry, '/add');
+    return doc.changes;
+  }
+
+  // changeList() with sealed texts: add from enroll(), changed from an answer
+  change(servers, { add, changed, ...ops }) {
+    return changeList(servers, { ...ops, ...(add ? { add: this.#opened('entry', add) } : {}), ...(changed ? { changes: this.#opened('changes', changed) } : {}) });
+  }
+
+  // A new server: { id, name, endpoint, notes, code } -> { sealed: the entry, approved }.  The server has the key of this host then, and root there decides.
+  async enroll({ code, ...person }) {
+    const endpoint = addressOf(person.endpoint);
+    const profile = await this.keyJobs.run(() => this.adapter.enroll({ id: person.id, endpoint, code }));
+    return { sealed: this.sealer.seal(PURPOSES.entry, { v: 1, entry: { notes: '', ...person, endpoint, ...profile } }), approved: profile.approved };
+  }
+
+  fingerprint() {
+    return this.keyJobs.run(() => this.adapter.fingerprint());
+  }
+
   // The only way to the list in clear: fn gets it, and it is emptied when fn is done, however that ends.  (The memory of JavaScript strings cannot be wiped; nothing refers to
   // them after this.)
   async withList(sealed, fn) {
     const o = this.sealer.open(PURPOSES.servers, sealed);
-    if (o?.doc?.v !== 1) throw new ApiError(400, 'seal-invalid', 'this list was not sealed by this service, or it was changed');
+    if (o?.doc?.v !== 1) throw notOurs();
     const servers = serverList(o.doc.servers);
     o.doc.servers = null;
     try {
@@ -248,10 +323,10 @@ export class Fleet {
     }
   }
 
-  // One command to one server -> { ok, code, message?, data? }; throws the 403 of a missing right before anything is sent, and the 503 of a host that cannot call.
+  // One command to one server -> { ok, code, message?, data?, profile? }; throws the 503 of a host that cannot call.  profile: the one of the server has changed (null: the new one
+  // cannot be read).
   // The signal ends a question at any time.  It only keeps an action from starting: one that was sent is not taken back by looking away, so its outcome is waited for.
   async callServer(server, command, args = {}, { signal, onStart } = {}) {
-    if (!server.rights.includes(command)) throw rightDenied([server.id], command);
     const urgent = command !== 'status';
     const unsent = urgent ? NOT_STARTED : ABORTED;
     const go = () => {
@@ -273,7 +348,7 @@ export class Fleet {
       const r = await this.adapter.call(server, command, args, { signal, timeoutMs: this.timeoutMs });
       const ok = r?.ok === true;
       const code = STATUSES.has(r?.code) && (ok || r.code !== 'ok') ? r.code : ok ? 'ok' : 'error';
-      return { ok, code, ...(r?.message ? { message: text(r.message) } : {}), ...(r?.data ? { data: r.data } : {}) };
+      return { ok, code, ...(r?.message ? { message: text(r.message) } : {}), ...(r?.data ? { data: r.data } : {}), ...(r?.profile === undefined ? {} : { profile: r.profile }) };
     } catch (e) {
       if (e instanceof ApiError) throw e;
       return { ok: false, code: 'error', message: 'the call failed' };          // (the text of an unknown error may name the endpoint: it goes nowhere)
@@ -284,12 +359,12 @@ export class Fleet {
   // the last one who waits for it goes away.
   async #state(server, signal) {
     if (signal?.aborted) return ABORTED;
-    const key = keyOf(server);
+    const key = askOf(server);
     let a = this.asks.get(key);
     const drop = () => { if (this.asks.get(key) === a) this.asks.delete(key); };
     if (!a) {
       const stop = new AbortController();
-      a = { waiting: 0, stop, done: false, answer: this.#question(key, server, stop.signal) };
+      a = { waiting: 0, stop, done: false, answer: this.#question(keyOf(server), server, stop.signal) };
       this.asks.set(key, a);
       a.answer.then(() => { a.done = true; setTimeout(drop, this.shareMs).unref(); }, drop);
     }
@@ -330,38 +405,39 @@ export class Fleet {
     return [...servers].sort((a, b) => of.get(b).quick - of.get(a).quick || (of.get(a).at < of.get(b).at ? -1 : of.get(a).at > of.get(b).at ? 1 : 0));
   }
 
-  // the state of every server of the list that may be asked, and whether their zones agree; after startMs with what is known by then
+  // the state of every server of the list, and whether their zones agree; after startMs with what is known by then
   async status(servers, { signal: gone } = {}) {
     const signal = AbortSignal.any([AbortSignal.timeout(this.startMs), ...(gone ? [gone] : [])]);
-    const asked = this.#inTurn(servers.filter((s) => s.rights.includes('status')));
+    const asked = this.#inTurn(servers);
     const answers = await bounded(asked, this.concurrency, (s) => this.#state(s, signal));
     const compared = [];
     const byId = new Map(asked.map((s, i) => {
-      const { known: d, ...r } = answers[i];
+      const { known: d, profile, ...r } = answers[i];
       if (!d) return [s.id, r];
       if (d.zones) compared.push({ id: s.id, zones: d.zones, complete: d.complete });
       return [s.id, { ...r, status: d.status, store: d.store, alerts: d.alerts, zones: d.zones?.size ?? null, zones_complete: d.complete }];
     }));
-    const list = servers.map((s) => ({ id: s.id, name: s.name, ...(byId.get(s.id) ?? { ok: false, code: 'not-permitted' }) }));
+    const list = servers.map((s) => ({ id: s.id, name: s.name, ...byId.get(s.id) }));
     const ok = answers.filter((r) => r.ok).length;
     return {
-      servers: list, summary: { total: list.length, ok, failed: asked.length - ok, not_permitted: list.length - asked.length, alerts: list.reduce((n, s) => n + (s.alerts?.length ?? 0), 0) },
+      servers: list, summary: { total: list.length, ok, failed: list.length - ok, alerts: list.reduce((n, s) => n + (s.alerts?.length ?? 0), 0) },
       agreement: { ...driftOf(compared), not_compared: list.length - compared.length },
+      ...this.#changed(asked.map((s, i) => [s, answers[i]])),
     };
   }
 
-  // One action on some servers of the list.  All or nothing before the first call: a server that is not in the list or does not allow the action stops the request.
-  // signal: who asked is gone.  What has not started by then, or within startMs, never does.
+  // One action on some servers of the list -> { results, changed?, unsaved? }.  A server that is not in the list stops the request before the first call.  Whether the action is
+  // allowed is the server's to say.  signal: who asked is gone.  What has not started by then, or within startMs, never does.
   async exec(servers, ids, action, args, { signal } = {}) {
     const byId = new Map(servers.map((s) => [s.id, s]));
     const chosen = ids.map((id, i) => byId.get(id) ?? (() => { throw badRequest(`there is no server ${id} in the list`, `/servers/${i}`); })());
-    const denied = chosen.filter((s) => !s.rights.includes(action)).map((s) => s.id);
-    if (denied.length) throw rightDenied(denied, action);
     const before = AbortSignal.any([AbortSignal.timeout(this.startMs), ...(signal ? [signal] : [])]);
     let refusal = null;
+    const said = [];
     const results = await bounded(chosen, this.concurrency, async (s) => {
       try {
-        const { data, ...r } = await this.callServer(s, action, args, { signal: before });
+        const { data, profile, ...r } = await this.callServer(s, action, args, { signal: before });
+        said.push([s, { profile }]);
         return { id: s.id, name: s.name, ...r };
       } catch (e) {
         // (this host could not call: nothing was sent to this server, but others may have done the action already, and what they said must not get lost)
@@ -369,11 +445,11 @@ export class Fleet {
         refusal = e;
         return { id: s.id, name: s.name, ok: false, code: 'not-started', message: e.detail };
       } finally {
-        this.asks.delete(keyOf(s));                 // (what was known of the server is old now)
+        this.asks.delete(askOf(s));                 // (what was known of the server is old now)
       }
     });
     if (refusal && results.every((r) => r.code === 'not-started')) throw refusal;
-    return results;
+    return { results, ...this.#changed(said) };
   }
 
   // the end of the service: the live streams end, so that the server can close
@@ -382,9 +458,7 @@ export class Fleet {
   }
 }
 
-function rightDenied(ids, command) {
-  return new ApiError(403, 'forbidden', `the list does not give the right ${command} on ${ids.join(', ')}`, { errors: ids.map((id) => ({ code: 'forbidden', severity: 'error', text: `no right ${command}`, pointer: `/servers/${id}` })) });
-}
+const notOurs = () => new ApiError(400, 'seal-invalid', 'this text was not sealed by this service, or it was changed');
 
 // ---------------------------------------------------------------------------------------------------------------------------------- karidns-ctrl
 // `karidns-ctrl call`: JSON lines in, JSON lines out; every request to a server goes in one run, because each run is a handshake.  The profile of the server (its address and
@@ -399,14 +473,28 @@ const REQUESTS = {
 // what the line of an answer may say (no-answer and lost are karidns-ctrl's own words, the others the server's)
 const STATUSES = new Set(['ok', 'denied', 'unknown-op', 'bad-request', 'not-found', 'ambiguous-view', 'precondition', 'failed', 'too-large', 'busy', 'timeout', 'instance-changed', 'backend-down',
   'postponed', 'in-progress', 'no-answer', 'lost']);
+export const badCode = () => new ApiError(400, 'enroll-bad-code', 'this is not a code of `karictl remote enroll`: 64 characters in 8 groups, and the last ones find typing errors');
+const NOT_THERE = 'karidns-ctrl is not installed on this host or cannot be run (the setting karidns-ctrl)';
 const GRACE_MS = 5000;                             // the program lives this much longer than its own --timeout at most, so that it can say what happened
 
 export function ctrlInvocation(server, requests, { stateDir, timeoutMs }) {
   return {
-    argv: ['call', '--profile-fd', '3', '--state-dir', stateDir, '--timeout', String(Math.max(1, Math.floor(timeoutMs / 1000)))],
-    fd3: `${JSON.stringify({ v: 1, name: server.id, addr: server.endpoint, pk: server.serverPubkey })}\n`,
+    argv: ['call', '--profile-fd', '3', '--profile-out-fd', '4', '--state-dir', stateDir, '--timeout', String(Math.max(1, Math.floor(timeoutMs / 1000)))],
+    fd3: `${JSON.stringify({ v: 1, name: server.id, addr: server.endpoint, ...profileOf(server) })}\n`,
     input: requests.map((r, i) => `${JSON.stringify({ id: String(i + 1), ...r })}\n`).join(''),
   };
+}
+
+// What came out of descriptor 4: the profile has changed when there is a line, and the last whole one counts -> the profile, undefined (no line), or null (it cannot be read)
+export function changedProfile(text = '') {
+  const line = text.slice(0, Math.max(0, text.lastIndexOf('\n'))).split('\n').at(-1);
+  if (!line) return undefined;
+  try {
+    const { v, name, addr, ...p } = JSON.parse(line);
+    return v === 1 ? checkedProfile(shape(p, PROFILE), '') : null;
+  } catch {
+    return null;
+  }
 }
 
 // the lines of the answer: id -> [line], in their order; a line that is no answer is left out
@@ -430,28 +518,64 @@ function pagesOf(lines, none) {
   return { rows: lists.length ? lists.flat() : undefined, whole: last.status === 'ok' && lists.length === pages.length && !last.data?.next_cursor, status: last.status };
 }
 
+const ENROLL_S = 15;                               // the program ends by itself after this: the question to root goes on without it
+const PEER = 'webadmin';                           // the name of this host in the command for the server
+
 export function ctrlAdapter({ run, file, stateDir }) {
+  const ctrl = async (argv, opts) => {
+    const r = await run(file, [...argv, '--state-dir', stateDir], opts);
+    if (r.spawnError) throw new ApiError(503, 'fleet-unavailable', NOT_THERE);
+    return r;
+  };
+  const failed = (r) => new ApiError(503, 'fleet-unavailable', `karidns-ctrl: ${clip(r.stderr.replace(/^karidns-ctrl: /, ''), 300) || `it ended with status ${r.code}`}`);
   return {
+    // the fingerprint of the key of this host, which is made when there is none
+    async fingerprint() {
+      const r = await ctrl(['keygen', '--name', PEER], { timeoutMs: 2 * GRACE_MS, maxOutput: 65536 });
+      const m = /--expect-fingerprint ([0-9a-f]{32})\n/.exec(r.stdout);
+      if (r.code !== 0 || !m) throw failed(r);
+      return m[1];
+    },
+
+    // The profile comes before the question to root, and again after the answer.  With the first one the server knows this host, whatever comes then: status 9 says that root has
+    // not answered yet; only status 1 is a no.  The code goes to standard input and nowhere else.
+    async enroll({ id, endpoint, code }) {
+      const r = await ctrl(['enroll', '--server', endpoint, '--name', id, '--profile-out-fd', '4', '--timeout', String(ENROLL_S)],
+        { input: `${code}\n`, fd4: true, timeoutMs: ENROLL_S * 1000 + GRACE_MS, maxOutput: 65536 });
+      const profile = changedProfile(r.fd4);
+      if (r.code === 1) throw new ApiError(409, 'enroll-refused', 'the server refused this host: root said no, or the enrollment window has closed');
+      if (profile) return profile;
+      if (/this is not an enrollment code/.test(r.stderr)) throw badCode();
+      if (r.code === 9 || r.timedOut) throw new ApiError(504, 'enroll-no-answer', 'the server did not answer: the address, the port, the firewall, the clocks, a code that is used up, or a server that knows this host already');
+      throw failed(r);
+    },
+
     async call(server, command, args, { signal, timeoutMs }) {
       const requests = REQUESTS[command](args);
       const { argv, input, fd3 } = ctrlInvocation(server, requests, { stateDir, timeoutMs });
-      const r = await run(file, argv, { input, fd3, signal, timeoutMs: timeoutMs + GRACE_MS, maxOutput: 16 << 20 });
-      if (r.spawnError) throw new ApiError(503, 'fleet-unavailable', 'karidns-ctrl is not installed on this host or cannot be run (the setting karidns-ctrl)');
-      // (status 2 without a line: a mistake of ours or of this host, found before anything was sent.  With one it came later, and what is said and not said counts as always.
-      // 9: no session, so nothing was sent either)
-      if (r.code === 2 && !r.stdout.trim()) return { ok: false, code: 'error', message: 'karidns-ctrl refused the call (status 2): nothing was sent' };
-      const got = answersOf(r.stdout);
-      // a line that is not there or cannot be read: nobody knows what the server did
-      const none = r.code === 9 ? { status: 'no-answer' } : { status: 'lost', text: 'karidns-ctrl gave no answer that can be read: what the server did is not known' };
-      const [first, ...others] = requests.map((_, i) => got.get(String(i + 1))?.find((o) => o.more !== true) ?? none);
-      const said = { code: first.status, message: first.text };
-      if (command !== 'status') return { ok: first.status === 'ok' || first.status === 'postponed', ...said };
-      if (first.status !== 'ok') return { ok: false, ...said };
-      const [status, store, db] = [first, ...others].map((o) => (o.status === 'ok' && isObject(o.data) ? o.data : null));
-      const { rows, whole, status: end } = pagesOf(got.get(String(requests.length)) ?? [], none);
-      const alerts = Object.entries({ status, store, obspage: rows }).filter(([, d]) => !d).map(([op]) => `no answer that can be read to ${op}`);
-      if (rows && end !== 'ok') alerts.push(`the list of zones ended early (${end})`);
-      return { ok: true, data: { status: { ...status, ...(db ? { db: db.state } : {}) }, store, alerts, rows, whole } };
+      const r = await run(file, argv, { input, fd3, fd4: true, signal, timeoutMs: timeoutMs + GRACE_MS, maxOutput: 16 << 20 });
+      if (r.spawnError) throw new ApiError(503, 'fleet-unavailable', NOT_THERE);
+      const profile = changedProfile(r.fd4);
+      return { ...saidBy(r, command, requests), ...(profile === undefined ? {} : { profile }) };
     },
   };
+}
+
+// the lines and the status of a run -> { ok, code, message?, data? }
+function saidBy(r, command, requests) {
+  // (status 2 without a line: a mistake of ours or of this host, found before anything was sent.  With one it came later, and what is said and not said counts as always.
+  // 9: no session, so nothing was sent either)
+  if (r.code === 2 && !r.stdout.trim()) return { ok: false, code: 'error', message: 'karidns-ctrl refused the call (status 2): nothing was sent' };
+  const got = answersOf(r.stdout);
+  // a line that is not there or cannot be read: nobody knows what the server did
+  const none = r.code === 9 ? { status: 'no-answer' } : { status: 'lost', text: 'karidns-ctrl gave no answer that can be read: what the server did is not known' };
+  const [first, ...others] = requests.map((_, i) => got.get(String(i + 1))?.find((o) => o.more !== true) ?? none);
+  const said = { code: first.status, message: first.text };
+  if (command !== 'status') return { ok: first.status === 'ok' || first.status === 'postponed', ...said };
+  if (first.status !== 'ok') return { ok: false, ...said };
+  const [status, store, db] = [first, ...others].map((o) => (o.status === 'ok' && isObject(o.data) ? o.data : null));
+  const { rows, whole, status: end } = pagesOf(got.get(String(requests.length)) ?? [], none);
+  const alerts = Object.entries({ status, store, obspage: rows }).filter(([, d]) => !d).map(([op]) => `no answer that can be read to ${op}`);
+  if (rows && end !== 'ok') alerts.push(`the list of zones ended early (${end})`);
+  return { ok: true, data: { status: { ...status, ...(db ? { db: db.state } : {}) }, store, alerts, rows, whole } };
 }

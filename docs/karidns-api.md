@@ -208,16 +208,17 @@ Base path `/api/v1`; JSON (`application/json; charset=utf-8`), UTF-8, every docu
 
 | Status | Codes |
 |---|---|
-| 400 | `bad-request`, `malformed-json`, `both-credentials`, `weak-password`, `no-session`, `seal-invalid` (a list of servers this service did not seal, or that was changed) |
+| 400 | `bad-request`, `malformed-json`, `both-credentials`, `weak-password`, `no-session`, `seal-invalid` (a list of servers this service did not seal, or that was changed), `enroll-bad-code` |
 | 401 | `unauthenticated`, `invalid-credentials`, `totp-required` (at login: a code is needed) |
 | 403 | `forbidden` (the role may not; a change that no single grant allows), `max-rr`, `escalation` (grant wider than the granter's), `csrf`, `totp-required` (session without the second step), `totp-required-by-policy`, `read-only-token`, `session-only`, `wrong-password`, `wrong-code`, `reauth-required` (a user without a password: sign in again) |
 | 404 | `not-found` (also: no grant on the zone) |
 | 405, 413, 415 | `method-not-allowed`, `too-large`, `unsupported-media-type` |
 | 408 | `request-timeout` (the body did not arrive in time) |
-| 409 | `exists`, `in-use`, `refused` (a rule of the schema: a cycle of groups, ...; a 51st webhook, a test of a webhook whose queue is full), `self`, `not-a-group`, `not-a-user`, `disabled` (no token for a disabled user, no test of a disabled webhook), `no-password`, `totp-enabled`, `totp-disabled`, `no-enrolment`; the write side: `changed`, `precondition-failed`, `zone-not-editable`, `presigned-zone`, `tagged-rrset`, `signer-managed`, `signer-zones`, `unsupported`, `not-a-catalog`, `request-pending`, `already-signed`, `not-signed`; versions and templates: `version-conflict` (a rollback finds RRsets changed after the versions it undoes), `version-changed` (a version was made after the preview that `expect_version` names), `revision-changed` (a template was saved after the revision that `expect_revision` names), `delta-incomplete` (a version in the range was too big to keep its RRsets), `too-large` (the range holds more RRsets than a fold reads), `cannot-restore` (the history holds something that cannot be written back), `template-invalid` (a record of a stored template is not fit to be copied) |
+| 409 | `enroll-refused` (root on the server said no, or the time was over), `exists`, `in-use`, `refused` (a rule of the schema: a cycle of groups, ...; a 51st webhook, a test of a webhook whose queue is full), `self`, `not-a-group`, `not-a-user`, `disabled` (no token for a disabled user, no test of a disabled webhook), `no-password`, `totp-enabled`, `totp-disabled`, `no-enrolment`; the write side: `changed`, `precondition-failed`, `zone-not-editable`, `presigned-zone`, `tagged-rrset`, `signer-managed`, `signer-zones`, `unsupported`, `not-a-catalog`, `request-pending`, `already-signed`, `not-signed`; versions and templates: `version-conflict` (a rollback finds RRsets changed after the versions it undoes), `version-changed` (a version was made after the preview that `expect_version` names), `revision-changed` (a template was saved after the revision that `expect_revision` names), `delta-incomplete` (a version in the range was too big to keep its RRsets), `too-large` (the range holds more RRsets than a fold reads), `cannot-restore` (the history holds something that cannot be written back), `template-invalid` (a record of a stored template is not fit to be copied) |
 | 422 | `constraint`, `zone-checks-failed`, `refused`, `template-checks-failed` (karicheck refuses a template) |
 | 429 | `rate-limited` (`Retry-After`) |
 | 503 | `busy` (`Retry-After`), `database-unavailable`, `reload-failed`, `fleet-unavailable` (`karidns-ctrl` cannot be run) |
+| 504 | `enroll-no-answer` (the server did not answer an enrollment) |
 | 500 | `internal` |
 
 ## ENDPOINTS
@@ -541,7 +542,7 @@ Whoever steals the browser's data has texts that do not open; whoever steals the
 
 **The sealing key is also the root of the sign-in.** Whoever can read `seal.key` can make an operator file with a password of their own and sign in as a global master of this service. That gives no list (it is in the browsers), but it gives the use of this host's `karidns-ctrl` key against a server whose address and public key the thief knows. So treat a copy of `seal.key` like a password: `--rotate-seal-key`, restart the service, and give this host a new key pair on the servers when `ctrl-state-dir` may have been read too. While a request runs, its list is in the memory of the process (the strings of JavaScript cannot be wiped afterwards), so whoever controls the running service sees the lists that are sent to it.
 
-**The sealed text** is `kfs1.<key id>.<iv>.<ciphertext>.<tag>` (base64url): AES-256-GCM with a random 96-bit IV and the 128-bit tag. The associated data binds the version, the purpose (list or operator) and the key id. A text that was changed, cut, sealed with another key or made for another purpose gives the one answer 400 `seal-invalid`. A sealed text has no date: an old copy of a list opens as long as its key exists.
+**The sealed text** is `kfs1.<key id>.<iv>.<ciphertext>.<tag>` (base64url): AES-256-GCM with a random 96-bit IV and the 128-bit tag. The associated data binds the version, the purpose (a list, a new server, changed profiles, an operator) and the key id. A text that was changed, cut, sealed with another key or made for another purpose gives the one answer 400 `seal-invalid`. A sealed text has no date: an old copy of a list opens as long as its key exists.
 
 **Set up**
 
@@ -567,23 +568,38 @@ The sign-in takes the **operator file** (the name, the hash of the password and 
 |---|---|
 | `id` | 1 to 32 of `a-z 0-9 - _`, unique; the name `karidns-ctrl` and the log get |
 | `name` | 1 to 64 octets |
-| `endpoint` | `a.b.c.d:port` or `[ipv6]:port`; a host name is refused (nothing here resolves names). Private and loopback addresses are allowed (a management network is where these belong); unspecified, multicast, link-local IPv6 and reserved addresses are refused |
-| `serverPubkey` | the pinned ML-DSA-87 public key of the server, whole, in base64 (2592 octets). Required: the handshake needs the key itself, a fingerprint is not enough |
-| `fingerprint` | made from the key: 32 hex digits, the first 16 octets of its SHA-384. Compare it with what the server shows. In a request it may be left out; one that is given (blanks and colons are ignored) must be the key's |
-| `rights` | what this list may do on the server: `status`, `reload`, `reconfig`, `retransfer`. It is checked before anything is sent. The server decides again with the rights it gave this host's key |
+| `endpoint` | the address of its remote control, `a.b.c.d:port` or `[ipv6]:port`; a host name is refused (nothing here resolves names). Private and loopback addresses are allowed (a management network is where these belong); unspecified, multicast, link-local IPv6 and reserved addresses are refused |
 | `notes` | up to 512 octets |
+| the profile | what `karidns-ctrl` knows about the server ([karidns-ctrl(8)](karidns-ctrl.md), PROFILES): `pk`, `locator`, `key_fpr`, `approved` and, while the server changes its key, `next`. Nobody types it: an enrollment makes it. No answer shows it; `servers` has the `fingerprint` of the server's key (32 hex digits, the first 16 octets of its SHA-384) and `approved` instead |
 
-At most 100 servers and 512 KiB.
+At most 100 servers and 1 MiB. **What this host may do on a server is not in the list**: the server decides, with the rights that root gave with `karictl remote enroll --allow`.
+
+**Enrolling a server.** Root on the server runs `karictl remote enroll --name webadmin --allow read,reload,...` and brings the code to the person at the browser. `POST /fleet/enroll` uses it, and `POST /fleet/seal` puts the new server into the list. **Only then** root compares the fingerprint and answers `y`. The next question for the state finds that out, and `approved` becomes true. The service waits 15 seconds for root's answer; an answer that comes later counts just the same.
+
+| It went wrong | |
+|---|---|
+| the answer was lost (the session ended, the browser could not save), and root has not answered yet | send the same code once more |
+| ... and root has said `y` | the server does not take a key it knows already, and stays silent: `karictl remote remove webadmin` there, then a new code. The same after `--expect-fingerprint`, which needs no answer |
+| root said `n`, or the 10 minutes are over | take the server out of the list, and make a new code |
+
+One host is one peer of a server, so **a second browser cannot enroll the same server**: export the list and import it there. The code is in no log, no file, no argument and no error. The *address* of the server is in the arguments of `karidns-ctrl enroll`, so other users of this host can see it for up to 15 seconds; everywhere else it is on a descriptor.
+
+**A new key of a server** (`karictl remote rotate --server-key`) reaches this host with the next answer. `/fleet/status`, `/fleet/exec` and the stream have a member `changed` then: the changed profiles, sealed. Give it to `POST /fleet/changes` with your list, keep the new list, and use that one from then on. **The key is confirmed only when a list that has it comes back**, so save it first. `"unsaved": true` in its place says that the service could not make it; the next answer tries again.
+
+**Every copy of a list has its own profiles**, and the server takes a key as confirmed when one copy has it. After `karictl remote rotate --server-key --finish` a copy that never saw the new key is of no use for this server. So open the page in every browser before that, and make a new export; if it was forgotten, import a new export there.
 
 **Endpoints.** The answers of this mode are `GET /health` (`{status, mode}`), `GET /version`, `POST /auth/login` (`{operator, password, totp}`), `POST /auth/logout`, `GET /auth/me` and the following, which need a session, the CSRF token and the `Origin` (a bearer token gets 403 `session-only`). With a database the `/fleet/` paths are 404.
 
 | | |
 |---|---|
-| `POST /fleet/seal` | `{servers: [entry]}` makes a list; `{sealed, add?: [entry], update?: [{id, fields to change}], remove?: [id]}` changes one (in the order remove, update, add) -> `{sealed, key_id, servers}`. `servers` shows the entries without `serverPubkey`, with its `fingerprint` |
+| `GET /fleet/key` | `{fingerprint}` of the key of this host, which is made when there is none |
+| `POST /fleet/enroll` | `{id, name, endpoint, notes?, code}` -> `{sealed, id, approved, fingerprint}`: the new server, sealed, for `add` below. 400 `enroll-bad-code`, 409 `enroll-refused`, 504 `enroll-no-answer`. Takes up to 20 seconds. `rate-reload` applies |
+| `POST /fleet/seal` | `{sealed, remove?: [id], update?: [{id, name?, endpoint?, notes?}], add?}` changes a list, in this order -> `{sealed, key_id, servers}`. Without `sealed`, `add` makes a new list. An `id` that is taken gets `-2`; a server that is in the list already (the same key) is replaced |
+| `POST /fleet/changes` | `{sealed, changed}` -> the same answer. Only the profiles are written, and only where the list still has the ones they were made from. The text is the same one when there was nothing to write. No use of the session |
 | `POST /fleet/import` | `{sealed}` or the content of an export -> `{sealed, key_id, servers, resealed}`; `resealed`: it had the key before a rotation and has the current one now |
 | `POST /fleet/export` | `{sealed}` -> the file `{"format": "karidns-fleet", "version": 1, "key_id", "sealed"}`: as closed as before, and it opens on this service only |
-| `POST /fleet/status` | `{sealed}` -> `{servers: [{id, name, ok, code, message?, status, store, alerts, zones, zones_complete}], summary: {total, ok, failed, not_permitted, alerts}, agreement: {compared_servers, not_compared, complete, zones, in_sync, differing, drift, truncated}}`. A server that does not answer is an entry with `ok: false`; the others are answered as usual. `zones` of a server is null when it gave no list of zones that can be read; it is then not compared. `drift` (up to 200): `{zone, view, kinds, servers: [{server, serial, digest}], servers_total, missing_on, missing_total}` with the kinds `serial`, `content` (one serial, different digests) and `missing` (judged only for a server that listed all its zones); at most 10 servers are named in each list. **The servers agree only if `differing` is 0, `complete` is true and `not_compared` is 0**: `complete` is false when a list of zones was not whole (at most 10000 zones of a server are asked for, and at most 100000 zones of all servers together are compared). Like the stream it is no use of the session |
-| `POST /fleet/exec` | `{sealed, servers: [id], action, zone?, view?}` with an action of `rights` other than `status` (`retransfer` needs a zone, `reconfig` takes none) -> `{action, ok, results: [{id, name, ok, code, message?}]}`. A server that is not in the list (400) or does not have the right (403) stops the whole request before anything is sent. Actions go before the questions for the state. One that cannot start within 40 seconds, or whose client has gone away before its turn, never starts (`not-started`). `rate-reload` applies |
+| `POST /fleet/status` | `{sealed}` -> `{servers: [{id, name, ok, code, message?, status, store, alerts, zones, zones_complete}], summary: {total, ok, failed, alerts}, agreement: {compared_servers, not_compared, complete, zones, in_sync, differing, drift, truncated}, changed?, unsaved?}`. A server that does not answer is an entry with `ok: false`; the others are answered as usual. `zones` of a server is null when it gave no list of zones that can be read; it is then not compared. `drift` (up to 200): `{zone, view, kinds, servers: [{server, serial, digest}], servers_total, missing_on, missing_total}` with the kinds `serial`, `content` (one serial, different digests) and `missing` (judged only for a server that listed all its zones); at most 10 servers are named in each list. **The servers agree only if `differing` is 0, `complete` is true and `not_compared` is 0**: `complete` is false when a list of zones was not whole (at most 10000 zones of a server are asked for, and at most 100000 zones of all servers together are compared). Like the stream it is no use of the session |
+| `POST /fleet/exec` | `{sealed, servers: [id], action, zone?, view?}` with the action `reload`, `reconfig` (takes no zone) or `retransfer` (needs one) -> `{action, ok, results: [{id, name, ok, code, message?}], changed?, unsaved?}`. A server that is not in the list (400) stops the whole request before anything is sent. An action that a server does not allow is `denied` there. Actions go before the questions for the state. One that cannot start within 40 seconds, or whose client has gone away before its turn, never starts (`not-started`). `rate-reload` applies |
 | `POST /fleet/stream` | `{sealed, interval?}` (5 to 60 seconds, default 15) -> `text/event-stream`: `status` (as above), `problem` (`{code, detail}`: this round failed) and `end`. Read it with `fetch()`. At most 4 for an operator and 16 in all (503 `busy`). It is no use of the session: it ends with `session-idle` |
 
 The codes of a result:
@@ -595,16 +611,15 @@ The codes of a result:
 | `timeout`, `lost` | false | **the outcome is not known**: the server may have done it. The service never repeats such an action, and neither should a script: look at the state first |
 | `no-answer` | false | no session with the server (10 seconds): nothing was sent |
 | `not-started` | false | nothing was sent to this server (above) |
-| `not-permitted` | false | the list does not give the right `status` |
 | `aborted` | false | the question for the state was given up, or it was not this server's turn yet: `/fleet/status` and each round of the stream end after 40 seconds with what is known. Servers that answered quickly the last time are asked first, then the one that has waited longest, so every server has its turn in one of the next rounds |
 | `error` | false | this host could not make the call |
 | `denied`, `not-found`, `busy`, `failed`, ... | false | what the server answered |
 
 At most 8 servers are asked at the same time, and questions for the state leave 2 of these places to actions. A server is asked for its state about once a second at most, however many pages are open: they share the answer. Texts of a server are cut and shown as text.
 
-**Servers are asked through `karidns-ctrl call`** (`karidns-ctrl`), one run for each server and request; the address and the key of the server reach it on a descriptor, never in its arguments, its environment or a file. Without the program `/fleet/status` and `/fleet/exec` answer 503 `fleet-unavailable`; lists can be made and kept all the same.
+**Servers are asked through `karidns-ctrl call`** (`karidns-ctrl`), one run for each server and request; the profile of the server reaches it on a descriptor, never in its arguments, its environment or a file (enrolling is the one exception, above). Without the program `/fleet/status` and `/fleet/exec` answer 503 `fleet-unavailable`; lists can be made and kept all the same.
 
-**The log is the audit trail**: `audit: {"op": "fleet.exec", "operator", "ip", "request", "action", "servers", "zone"}` before an action, `fleet.exec.done` with the code of each server or `fleet.exec.refused` after it, and `fleet.seal`, `fleet.import`, `fleet.export` with the ids. Never an address, a name, a note, a key or a text of a server.
+**The log is the audit trail**: `audit: {"op": "fleet.exec", "operator", "ip", "request", "action", "servers", "zone"}` before an action, `fleet.exec.done` with the code of each server or `fleet.exec.refused` after it, `fleet.enroll` and `fleet.enroll.done`, and `fleet.seal`, `fleet.changes`, `fleet.import`, `fleet.export` with the ids. Never an address, a name, a note, a key or a text of a server.
 
 ## THE WEB INTERFACE
 

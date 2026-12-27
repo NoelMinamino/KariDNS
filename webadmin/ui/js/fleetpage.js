@@ -10,10 +10,11 @@ import { render } from './format.js';
 import en from '../i18n/en.js';
 import ja from '../i18n/ja.js';
 
-const RIGHTS = ['status', 'reload', 'reconfig', 'retransfer'];
+const ACTIONS = ['reload', 'reconfig', 'retransfer'];
+const ENROLL = 'karictl remote enroll --name webadmin --allow read,reload,reload-zone,reconfig,retransfer';
 const RESULT = {
   ok: 'fleet.r-ok', postponed: 'fleet.r-postponed', timeout: 'fleet.r-unknown', lost: 'fleet.r-unknown', 'no-answer': 'fleet.r-no-answer', 'not-started': 'fleet.r-not-started', aborted: 'fleet.r-aborted',
-  'unknown-op': 'fleet.r-unsupported', denied: 'fleet.r-denied', 'not-permitted': 'fleet.r-not-permitted',
+  'unknown-op': 'fleet.r-unsupported', denied: 'fleet.r-denied',
 };
 const UNKNOWN = new Set(['timeout', 'lost']);      // the action may have been done: it is never sent again by itself
 const DRIFT = { serial: 'fleet.d-serial', content: 'fleet.d-content', missing: 'fleet.d-missing' };
@@ -46,7 +47,7 @@ export function createFleetPage(env) {
       if (me !== null && who !== me) return;                           // (whoever did this is gone: it is nobody else's to read)
       if ((e.status === 401 && e.code === 'unauthenticated') || e.otherPrincipal) await signIn();
       if (e.code === 'list-changed') await show();                     // (what the other tab saved)
-      error.setNodes(...problemNodes(i18n, e));
+      error.setNodes(...problemNodes(i18n, e), ...(e.more ? [' ', t(e.more)] : []));
     }
   });
   const button = (label, work, props) => {
@@ -124,21 +125,32 @@ export function createFleetPage(env) {
     if (who === null) return;                                          // (the answer to somebody who is signed out)
     endWatch();
     const all = list ?? [];
+    // (what a changed profile changes in a row is put there and nowhere else: a form that is being filled in stays as it is)
     const rows = new Map(all.map((s) => {
       const pick = checkbox({ label: s.name, name: `pick-${s.id}` });
-      const state = h('td', null, s.rights.includes('status') ? t('common.loading') : t('fleet.r-not-permitted'));
+      const state = h('td', null, t('common.loading'));
+      const address = h('td');
       const remove = asking(t('fleet.remove'), t('fleet.remove-ask'), async () => servers(await fleet.change({ remove: [s.id] })));
-      return [s.id, { pick, state, node: h('tr', null, h('th', { scope: 'row' }, pick.node), h('td', null, h('code', null, render(s.endpoint)), h('p', { class: 'hint' }, t('fleet.fingerprint'), ' ', h('code', null, render(s.fingerprint)))), h('td', null, s.rights.join(', ')), state, h('td', null, remove)) }];
+      return [s.id, { pick, state, address, node: h('tr', null, h('th', { scope: 'row' }, pick.node), address, state, h('td', null, remove)) }];
     }));
+    const known = (servers) => {
+      for (const s of servers) {
+        const row = rows.get(s.id);
+        if (!row) continue;                                            // (added in another tab)
+        row.approved = s.approved;
+        fill(row.address, h('code', null, render(s.endpoint)), h('p', { class: 'hint' }, t('fleet.fingerprint'), ' ', h('code', null, render(s.fingerprint))));
+      }
+    };
+    known(all);
     const agreement = h('div', { role: 'status' });
     const results = h('div', { role: 'status' });
-    const action = select({ label: t('fleet.action'), name: 'action', value: 'reload', options: RIGHTS.slice(1).map((r) => ({ value: r, label: r })) });
+    const action = select({ label: t('fleet.action'), name: 'action', value: 'reload', options: ACTIONS.map((r) => ({ value: r, label: r })) });
     const zone = field({ label: t('fleet.zone'), name: 'zone', maxlength: 255, spellcheck: false, autocapitalize: 'none', hint: t('fleet.zone-hint') });
     const codeText = (r) => (RESULT[r.code] ? t(RESULT[r.code]) : render(r.code));
 
     page(
       list === null ? h('p', { class: 'notice' }, t('fleet.empty')) : h('table', null, h('caption', { class: 'sr-only' }, t('fleet.title')),
-        h('thead', null, h('tr', null, [t('fleet.h-server'), t('fleet.h-endpoint'), t('fleet.h-rights'), t('fleet.h-state'), t('fleet.remove')].map((x) => h('th', { scope: 'col' }, x)))), h('tbody', null, [...rows.values()].map((r) => r.node))),
+        h('thead', null, h('tr', null, [t('fleet.h-server'), t('fleet.h-endpoint'), t('fleet.h-state'), t('fleet.remove')].map((x) => h('th', { scope: 'col' }, x)))), h('tbody', null, [...rows.values()].map((r) => r.node))),
       agreement,
       all.length ? form(t('fleet.action'), t('fleet.run'), async () => {
         const ids = [...rows].filter(([, r]) => r.pick.input.checked).map(([id]) => id);
@@ -146,6 +158,8 @@ export function createFleetPage(env) {
         const r = await fleet.exec(ids, action.input.value, zone.input.value.trim());
         fill(results, h('ul', null, r.results.map((x) => h('li', null, render(x.name), ': ', codeText(x), x.message ? [' - ', render(x.message)] : null))),
           r.results.some((x) => UNKNOWN.has(x.code)) ? h('p', { class: 'msg error' }, t('fleet.unknown-hint')) : null);
+        if (r.unsaved) watchError.set(t('fleet.unsaved'));
+        if (r.changed) known((await fleet.keepChanged(r.changed).catch(() => null)) ?? []);          // (the live view brings them again)
       }, action.node, zone.node, results) : null,
       addForm(),
       importForm(),
@@ -156,16 +170,17 @@ export function createFleetPage(env) {
     if (!all.length) return;
     unwatch = fleet.watch({
       status(r) {
-        watchError.set(null);
+        watchError.set(r.unsaved ? t('fleet.unsaved') : null);
         for (const s of r.servers) {
           const row = rows.get(s.id);
-          if (row) fill(row.state, codeText(s), s.ok ? h('p', { class: 'hint' }, s.zones === null ? t('fleet.zones-unknown') : t('fleet.counts', { zones: s.zones, alerts: s.alerts.length })) : null, s.alerts?.map((a) => h('p', { class: 'error' }, render(a.text ?? JSON.stringify(a)))));
+          if (row) fill(row.state, s.code === 'no-answer' && !row.approved ? t('fleet.r-waiting') : codeText(s), s.ok ? h('p', { class: 'hint' }, s.zones === null ? t('fleet.zones-unknown') : t('fleet.counts', { zones: s.zones, alerts: s.alerts.length })) : null, s.alerts?.map((a) => h('p', { class: 'error' }, render(a.text ?? JSON.stringify(a)))));
         }
         const a = r.agreement;
         fill(agreement, h('p', { class: a.differing ? 'msg error' : 'msg' }, agreementText(a)),
           a.drift.length ? h('ul', null, a.drift.map((d) => h('li', null, h('code', null, render(d.zone)), d.view ? [' (', render(d.view), ')'] : null, ': ', d.kinds.map((k) => t(DRIFT[k])).join(', '), ' ',
             [...d.servers.map((s) => `${s.server} ${s.serial}`), ...d.missing_on.map((s) => `${s} -`)].join('; '), moreText(d)))) : null);
       },
+      list: known,
       problem(e) { watchError.setNodes(...problemNodes(i18n, e)); },
       end() { signIn().then(() => note.set(t('reauth.title'))); },
     });
@@ -182,20 +197,39 @@ export function createFleetPage(env) {
     return n ? [' ', t('fleet.more', { n })] : null;
   };
 
+  // A new server: root on the server makes a code, and this host uses it.  Then root compares the fingerprint and answers; the state of the server comes with the next question.
   function addForm() {
     const f = {
+      endpoint: field({ label: t('fleet.h-endpoint'), name: 'endpoint', required: true, maxlength: 64, hint: t('fleet.endpoint-hint'), spellcheck: false, autocapitalize: 'none' }),
       id: field({ label: t('fleet.id'), name: 'id', required: true, maxlength: 32, hint: t('fleet.id-hint'), spellcheck: false, autocapitalize: 'none' }),
       name: field({ label: t('fleet.name'), name: 'name', required: true, maxlength: 64 }),
-      endpoint: field({ label: t('fleet.h-endpoint'), name: 'endpoint', required: true, maxlength: 64, hint: t('fleet.endpoint-hint'), spellcheck: false, autocapitalize: 'none' }),
-      serverPubkey: field({ label: t('fleet.pubkey'), kind: 'textarea', name: 'serverPubkey', rows: 4, required: true, hint: t('fleet.pubkey-hint'), spellcheck: false, autocapitalize: 'none' }),
       notes: field({ label: t('fleet.notes'), name: 'notes', maxlength: 512 }),
+      code: field({ label: t('fleet.code'), kind: 'textarea', name: 'code', rows: 3, required: true, hint: t('fleet.code-hint'), autocomplete: 'off', spellcheck: false, autocapitalize: 'none' }),
     };
-    const rights = RIGHTS.map((r) => ({ r, box: checkbox({ label: r, name: `right-${r}`, checked: r === 'status' }) }));
-    return h('details', null, h('summary', null, t('fleet.add')), form(t('fleet.add'), t('fleet.add'), async () => {
-      const entry = Object.fromEntries(Object.entries(f).map(([k, x]) => [k, x.input.value.trim()]));
-      entry.serverPubkey = entry.serverPubkey.replace(/\s/g, '');       // (a key in lines, as a file has it)
-      servers(await fleet.change({ add: [{ ...entry, rights: rights.filter((x) => x.box.input.checked).map((x) => x.r) }] }));
-    }, Object.values(f).map((x) => x.node), h('fieldset', null, h('legend', null, t('fleet.h-rights')), rights.map((x) => x.box.node))));
+    const mine = h('p', { class: 'hint' });
+    const node = h('details', null, h('summary', null, t('fleet.add')), h('p', null, t('fleet.add-run')), h('pre', null, h('code', null, ENROLL)), mine, h('p', { class: 'notice' }, t('fleet.add-first')),
+      form(t('fleet.add'), t('fleet.add-submit'), async () => {
+        const entry = Object.fromEntries(Object.entries(f).map(([k, x]) => [k, x.input.value.trim()]));
+        f.code.input.value = '';                                       // (good for one use: it does not stay on the screen)
+        const me = who;
+        let made;
+        let list;
+        try {
+          made = await fleet.enroll(entry);
+          list = await fleet.change({ add: made.sealed });
+        } catch (e) {
+          if (made || e.status === 0 || e.status === 500) e.more = 'fleet.add-lost';          // (the server may know this host now, and the list does not have the server)
+          throw e;
+        }
+        if (who !== me) return;                                        // (signed out meanwhile)
+        servers(list);
+        note.setNodes(t(made.approved ? 'fleet.added-approved' : 'fleet.added', { name: entry.name }), ' ', t('fleet.host-key'), ' ', h('code', null, render(made.fingerprint)), ' ', t('fleet.added-export'));
+      }, Object.values(f).map((x) => x.node)), h('p', { class: 'hint' }, t('fleet.add-second')));
+    node.addEventListener('toggle', async () => {
+      if (!node.open || mine.textContent) return;
+      try { fill(mine, t('fleet.host-key'), ' ', h('code', null, render(await fleet.key()))); } catch (e) { fill(mine, ...problemNodes(i18n, e)); }
+    });
+    return node;
   }
 
   // a session that is still good (the page was loaded again) goes on; else the form

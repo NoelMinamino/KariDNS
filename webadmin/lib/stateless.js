@@ -17,7 +17,7 @@ import crypto from 'node:crypto';
 import { rateKey } from './ratelimit.js';
 import { clean } from './handlers/common.js';
 import * as fleetRoutes from './handlers/fleet.js';
-import { ACTIONS, Fleet, MAX_SERVERS, RIGHTS, ctrlAdapter } from './fleet.js';
+import { ACTIONS, Fleet, MAX_SERVERS, ctrlAdapter } from './fleet.js';
 import { PURPOSES, loadSealer, rotateSealKey } from './seal.js';
 import { loadStatic, defaultUiDir } from './static.js';
 
@@ -155,16 +155,20 @@ export const me = ({ app, auth }) => ({
 });
 
 export const health = () => ({ status: 'ok', mode: 'stateless' });
-export const version = ({ app }) => ({ version: VERSION, mode: 'stateless', fleet: { key_id: app.fleet.sealer.id, max_servers: MAX_SERVERS, rights: RIGHTS, actions: ACTIONS } });
+export const version = ({ app }) => ({ version: VERSION, mode: 'stateless', fleet: { key_id: app.fleet.sealer.id, max_servers: MAX_SERVERS, actions: ACTIONS } });
 
+const LISTS = 3 << 20;                                                                // a sealed list of 1 MiB, and changes of it, in base64url
 export const FLEET_ROUTES = [
-  { method: 'POST', path: '/fleet/seal', sessionOnly: true, handler: fleetRoutes.seal },
-  { method: 'POST', path: '/fleet/import', sessionOnly: true, handler: fleetRoutes.importList },
-  { method: 'POST', path: '/fleet/export', sessionOnly: true, handler: fleetRoutes.exportList },
-  { method: 'POST', path: '/fleet/status', sessionOnly: true, passive: true, handler: fleetRoutes.status },
-  { method: 'POST', path: '/fleet/exec', sessionOnly: true, bucket: 'reload', handler: fleetRoutes.exec },
-  { method: 'POST', path: '/fleet/stream', sessionOnly: true, passive: true, handler: fleetRoutes.stream },
-];
+  { method: 'GET', path: '/fleet/key', handler: fleetRoutes.key },
+  { method: 'POST', path: '/fleet/enroll', bucket: 'reload', handler: fleetRoutes.enroll },
+  { method: 'POST', path: '/fleet/seal', bodyLimit: LISTS, handler: fleetRoutes.seal },
+  { method: 'POST', path: '/fleet/changes', bodyLimit: LISTS, passive: true, handler: fleetRoutes.changes },
+  { method: 'POST', path: '/fleet/import', bodyLimit: LISTS, handler: fleetRoutes.importList },
+  { method: 'POST', path: '/fleet/export', bodyLimit: LISTS, handler: fleetRoutes.exportList },
+  { method: 'POST', path: '/fleet/status', bodyLimit: LISTS, passive: true, handler: fleetRoutes.status },
+  { method: 'POST', path: '/fleet/exec', bodyLimit: LISTS, bucket: 'reload', handler: fleetRoutes.exec },
+  { method: 'POST', path: '/fleet/stream', bodyLimit: LISTS, passive: true, handler: fleetRoutes.stream },
+].map((r) => ({ ...r, sessionOnly: true }));
 
 // everything the service answers in this mode
 export const STATELESS_ROUTES = [

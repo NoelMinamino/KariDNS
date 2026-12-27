@@ -8,16 +8,22 @@ import { parseConfig } from '../lib/config.js';
 import { Router, listen, closeServer } from '../lib/http.js';
 import { STATELESS_ROUTES, createOperator, statelessApp } from '../lib/stateless.js';
 import { Sealer } from '../lib/seal.js';
+import { ApiError } from '../lib/errors.js';
 import { createFleetPage } from '../ui/js/fleetpage.js';
 import { createFleet, createStore, readEvents } from '../ui/js/fleet.js';
 import { createApi } from '../ui/js/api.js';
-import { FakeDocument, FakeWindow, byText, findAll, makeClock, problem, reply } from './fakedom.js';
+import { FakeDocument, FakeEvent, FakeWindow, byText, findAll, makeClock, problem, reply } from './fakedom.js';
 import { fetchBadPort } from './fakeidp.js';
 import { ORIGIN, memLog } from './helpers.js';
 
-const PK = Buffer.alloc(2592, 7).toString('base64');
-const FP = crypto.createHash('sha384').update(Buffer.alloc(2592, 7)).digest('hex').slice(0, 32);
 const PORT = { ns1: 8001, ns2: 8002, odd: 8003 };
+// every server has a key of its own; n: which one it is
+const pkOf = (id, n = 0) => Buffer.alloc(2592, `${id} ${n} `).toString('base64');
+const fpOf = (pk) => crypto.createHash('sha384').update(Buffer.from(pk, 'base64')).digest('hex').slice(0, 32);
+const locatorOf = (id, n = 0) => crypto.createHash('md5').update(`${id} ${n}`).digest('hex');
+const OWN = '0123456789abcdef'.repeat(2);
+const profileOf = (id, n = 0) => ({ pk: pkOf(id, n), locator: locatorOf(id, n), key_fpr: OWN, approved: true });
+const CODE = 'ABCDEFGH '.repeat(8);
 // 20 s of real time at most; state(): what a failure says about it
 const until = async (fn, what = 'it', state = () => '') => {
   for (const end = Date.now() + 20000; Date.now() < end;) { if (await fn()) return; await new Promise((r) => { setTimeout(r, 5); }); }
@@ -58,12 +64,12 @@ function fakeIdb() {
   return idb;
 }
 
-async function service(answer, sealer = new Sealer(Buffer.alloc(32, 3))) {
+async function service(answer, sealer = new Sealer(Buffer.alloc(32, 3)), enroll = async ({ id }) => profileOf(id)) {
   const config = parseConfig(`mode = stateless\nlisten = 127.0.0.1:8053\npublic-origin = ${ORIGIN}\nrequire-totp = none\nrate-login = 1000\nrate-api = 1000\nrate-write = 1000\nrate-reload = 600`);
   config.settings.listen = '127.0.0.1:0';
   config.settings['scrypt-ln'] = 10;
   const calls = [];
-  const app = statelessApp({ config, log: memLog(), sealer, adapter: { call: async (s, command, args) => { calls.push([s.id, command, args]); return answer(s, command); } } });
+  const app = statelessApp({ config, log: memLog(), sealer, adapter: { call: async (s, command, args) => { calls.push([s.id, command, args]); return answer(s, command); }, enroll, fingerprint: async () => OWN } });
   Object.assign(app.fleet, { secondMs: 1, shareMs: 0 });
   let srv = await listen(app, new Router(STATELESS_ROUTES));
   while (fetchBadPort(srv.address().port)) { await closeServer(srv, 0); srv = await listen(app, new Router(STATELESS_ROUTES)); }
@@ -109,9 +115,8 @@ async function browser(svc, { idb = fakeIdb(), jar = {}, languages = ['en'], hoo
 
 const answer = (s, command) => (s.id === 'ns2' ? { ok: true, data: { status: {}, store: {}, alerts: ['the disk is full', { level: 'x' }], rows: [{ zone: 'example.test', serial: 9 }, { zone: 'v.test', view: 'in', serial: 1 }] } }
   : s.id === 'odd' ? (command === 'reload' ? { ok: false, code: 'lost' } : { ok: false, code: 'busy' }) : { ok: true, message: 'done', data: { rows: [{ zone: 'example.test', serial: 10 }] } });
-const fillEntry = (ui, id, rights = []) => {
-  for (const [k, v] of Object.entries({ id, name: `Name ${id}`, endpoint: `192.0.2.1:${PORT[id] ?? 1}`, serverPubkey: PK.replace(/(.{64})/g, '$1\n') })) ui.input(k).value = v;
-  for (const r of rights) ui.input(`right-${r}`).checked = true;
+const fillEntry = (ui, id) => {
+  for (const [k, v] of Object.entries({ id, name: `Name ${id}`, endpoint: `192.0.2.1:${PORT[id] ?? 1}`, code: CODE })) ui.input(k).value = v;
   ui.form('Add a server').submit();
 };
 
@@ -127,9 +132,9 @@ test('the page: sign in, make a list, see the drift, act, remove, export, import
     await ui.has(/no list of servers yet/);
     assert.equal(ui.idb.data.get('operator'), svc.operator.sealed);
     assert.equal(ui.button(/Export/), null);
-    fillEntry(ui, 'ns1', ['reload']);
+    fillEntry(ui, 'ns1');
     await ui.has(/Fewer than two servers gave their zones: nothing was compared/);
-    assert.ok(ui.text().includes(`Fingerprint ${FP}`), 'the fingerprint of the key that was given');
+    assert.ok(ui.text().includes(`Fingerprint ${fpOf(pkOf('ns1'))}`), 'the fingerprint of the key of the server');
     assert.match(ui.idb.data.get('servers'), /^kfs1\./);
     assert.ok(!JSON.stringify([...ui.idb.data]).includes('192.0.2.'), 'the browser holds nothing readable');
     fillEntry(ui, 'BAD');
@@ -146,7 +151,7 @@ test('the page: sign in, make a list, see the drift, act, remove, export, import
     const seen = svc.calls.length;
     await until(() => svc.calls.length > seen + 5, 'more rounds');
     assert.match(ui.text(), /The request was not valid/);
-    fillEntry(ui, 'ns2', ['reload']);
+    fillEntry(ui, 'ns2');
     await ui.has(/2 of the 2 zones compared differ/);
     assert.ok(!/The request was not valid/.test(ui.text()), 'the next thing the person does takes it away');
     assert.match(ui.text(), /example\.test: different serials ns1 10; ns2 9/);
@@ -207,7 +212,7 @@ test('the page: a session that ends (in the live view, and at a request), a resu
     const ui = await browser(svc, { hook: (url) => (block && url.endsWith('/fleet/stream') ? problem(503, 'busy') : undefined) });
     await ui.signIn();
     await ui.has(/no list/);
-    fillEntry(ui, 'odd', ['reload']);
+    fillEntry(ui, 'odd');
     await ui.has(/busy/);
     // an action whose outcome is not known: said so, and sent once
     ui.input('pick-odd').checked = true;
@@ -241,7 +246,7 @@ test('the cookie was replaced in another tab by the same person: the live view a
     const [two, three, four] = [await browser(svc, { idb, jar }), await browser(svc, { idb, jar }), await browser(svc, { idb, jar })];
     await one.signIn();
     await one.has(/no list/);
-    fillEntry(one, 'ns1', ['reload']);
+    fillEntry(one, 'ns1');
     await one.has(/Name ns1.*1 zones/);
     await two.signIn();
     await two.has(/Name ns1/);
@@ -284,7 +289,7 @@ test('another person signed in in another tab: the screen of the first goes, not
     const two = await browser(svc, { idb, jar });
     await one.signIn();
     await one.has(/no list/);
-    fillEntry(one, 'ns1', ['reload']);
+    fillEntry(one, 'ns1');
     await one.has(/Name ns1/);
     fillEntry(one, 'BAD');
     await one.has(/The request was not valid/);
@@ -307,7 +312,7 @@ test('another person signed in in another tab: the screen of the first goes, not
     one.form('Action on the selected servers').submit();
     await one.has(/Name ns1: OK - done/);
     // an answer that comes when the person is gone, good or bad, is not shown
-    const entry = { id: 'ns9', name: 'Name ns9', endpoint: '192.0.2.9:1', fingerprint: FP, rights: ['status'] };
+    const entry = { id: 'ns9', name: 'Name ns9', endpoint: '192.0.2.9:1', fingerprint: fpOf(pkOf('ns9')), approved: true };
     for (const last of [problem(500, 'internal'), reply(200, { sealed: 'kfs1.z', servers: [entry] })]) {
       late = {};
       fillEntry(one, 'ns9');
@@ -437,6 +442,130 @@ test('what the servers did not say is never "in sync"; a cut row says how many m
   }
 });
 
+test('a server is enrolled: what root has to do, the fingerprint of this host, an enrollment that waits, one that is lost, a second browser', async () => {
+  let approved = false;
+  let boom = null;
+  const got = [];
+  const svc = await service((s) => (approved ? { ok: true, data: { rows: [] }, ...(s.approved ? {} : { profile: profileOf(s.id) }) } : { ok: false, code: 'no-answer' }), undefined, async (o) => { got.push(o); if (boom) throw boom; return { ...profileOf(o.id), approved }; });
+  try {
+    const ui = await browser(svc);
+    await ui.signIn();
+    await ui.has(/no list/);
+    assert.match(ui.text(), /karictl remote enroll --name webadmin --allow read,reload/);
+    assert.match(ui.text(), /Answer y on the server only when the server is in this list/);
+    const [details] = findAll(ui.root, (e) => e.tagName === 'DETAILS');
+    const toggle = () => details.dispatchEvent(new FakeEvent('toggle', { noBubble: true }));
+    toggle();
+    assert.ok(!ui.text().includes(OWN));
+    details.open = true;
+    toggle();
+    await ui.has(new RegExp(`Fingerprint of this host: ${OWN}`));
+    assert.deepEqual([ui.input('code').getAttribute('autocomplete'), ui.input('code').getAttribute('spellcheck')], ['off', 'false']);
+    // the answer does not come, or something breaks: the person is told what to do on the server
+    boom = new TypeError('a bug');
+    fillEntry(ui, 'ns1');
+    assert.equal(ui.input('code').value, '', 'the code is gone as soon as it is sent');
+    await ui.has(/Do not answer y there.*karictl remote remove webadmin/);
+    assert.equal(ui.input('id').value, 'ns1', 'the rest stays for the next try');
+    boom = new ApiError(504, 'enroll-no-answer', 'x');
+    fillEntry(ui, 'ns1');
+    await ui.has(/The server did not answer. Look at the address/);
+    boom = null;
+    ui.idb.full = true;
+    fillEntry(ui, 'ns1');
+    await ui.has(/could not save the list, so nothing was changed.*Do not answer y there/);
+    ui.idb.full = false;
+    fillEntry(ui, 'ns1');
+    await ui.has(new RegExp(`Name ns1 is in this list now. Compare the fingerprint.*then answer y there. Fingerprint of this host: ${OWN} Then export the list`));
+    assert.deepEqual(got.at(-1), { id: 'ns1', endpoint: '192.0.2.1:8001', code: CODE.replaceAll(' ', '') });
+    await ui.has(/Waiting for the approval on the server/);
+    // root says y: the state comes, and the list knows it (a new stream has the new list)
+    approved = true;
+    await ui.has(/0 zones/);
+    await until(async () => svc.app.fleet.sealer.open('servers', ui.idb.data.get('servers')).doc.servers[0].approved, 'the approval in the list');
+    assert.match(ui.text(), /is in this list now/, 'what the person has to read stays');
+    // with a fingerprint that was given in advance there is no question
+    fillEntry(ui, 'ns2');
+    await ui.has(/Name ns2 is in this list now, and the server has approved this host/);
+    assert.match(ui.text(), /A second browser cannot enroll the same server/);
+    const down = await browser(svc, { idb: ui.idb, jar: ui.jar, hook: (url) => (url.endsWith('/fleet/key') ? problem(503, 'fleet-unavailable') : undefined) });
+    const [d2] = findAll(down.root, (e) => e.tagName === 'DETAILS');
+    d2.open = true;
+    d2.dispatchEvent(new FakeEvent('toggle', { noBubble: true }));
+    await down.has(/karidns-ctrl is not installed/);
+  } finally {
+    await svc.close();
+  }
+});
+
+test('a server gets a new key while two tabs are open and a code is typed: both lists are right in the end, nothing typed is lost, and nothing spins', async () => {
+  let turn = 0;                                                        // the key the server uses
+  const confirmed = new Set();
+  // as karidns-ctrl does it: the first run hands out the next key, the one that brings it back confirms it
+  const answer2 = (s) => {
+    const now = profileOf(s.id, turn);
+    const known = s.pk === now.pk;
+    const profile = known ? undefined : s.next ? (confirmed.add(s.next.locator), now) : { ...profileOf(s.id, turn - 1), next: { pk: now.pk, locator: now.locator } };
+    return { ok: true, message: 'done', data: { rows: [] }, ...(profile ? { profile } : {}) };
+  };
+  const svc = await service(answer2);
+  try {
+    const [idb, jar, asked] = [fakeIdb(), {}, []];
+    const hook = (url) => { asked.push(url.split('/v1')[1]); };
+    const one = await browser(svc, { idb, jar, hook });
+    await one.signIn();
+    await one.has(/no list/);
+    fillEntry(one, 'ns1');
+    await one.has(/Name ns1/);
+    const two = await browser(svc, { idb, jar, hook });
+    await two.has(/Name ns1/);
+    const inList = () => svc.app.fleet.sealer.open('servers', idb.data.get('servers')).doc.servers[0];
+    for (const tab of [one, two]) {
+      await tab.has(/0 zones/);
+      tab.input('code').value = 'ABCD';
+      tab.input('pick-ns1').checked = true;
+      tab.input('zone').value = 'half.typ';
+    }
+    asked.length = 0;
+    turn = 1;
+    for (const tab of [one, two]) await tab.has(new RegExp(fpOf(pkOf('ns1', 1))));
+    assert.deepEqual([inList().pk === pkOf('ns1', 1), inList().next, confirmed.has(locatorOf('ns1', 1))], [true, undefined, true]);
+    for (const tab of [one, two]) assert.deepEqual([tab.input('code').value, tab.input('pick-ns1').checked, tab.input('zone').value], ['ABCD', true, 'half.typ']);
+    const rounds = svc.calls.length;
+    await until(() => svc.calls.length > rounds + 40, 'many more rounds');
+    const n = (p) => asked.filter((x) => x === p).length;
+    assert.ok(n('/fleet/stream') <= 8 && n('/fleet/changes') <= 12, `${n('/fleet/stream')} streams, ${n('/fleet/changes')} changes`);
+    // a browser that cannot save: told, and tried again with the rounds only; the state goes on
+    idb.full = true;
+    turn = 2;
+    await one.has(/could not save the list/);
+    const before = n('/fleet/stream');
+    await new Promise((r) => { setTimeout(r, 100); });
+    assert.equal(n('/fleet/stream'), before, 'no new stream without a new list');
+    one.form('Action on the selected servers').submit();
+    await one.has(/Name ns1: OK - done/);                              // (what it did is told, whatever becomes of the key)
+    assert.equal(inList().pk === pkOf('ns1', 1), true);
+    idb.full = false;
+    await until(() => inList().pk === pkOf('ns1', 2), 'the next try');
+    // an action brings one, too; and a profile that the service cannot seal is told
+    turn = 3;
+    one.form('Action on the selected servers').submit();
+    await one.has(/Name ns1: OK - done/);
+    await until(() => inList().pk === pkOf('ns1', 3), 'the key after an action');
+    const { sealer } = svc.app.fleet;
+    const { seal } = sealer;
+    sealer.seal = function s2(purpose, doc) { if (purpose === 'changes') throw new RangeError('x'); return seal.call(this, purpose, doc); };
+    turn = 4;
+    await one.has(/A server has a new key, and it could not be given to this browser/);
+    one.form('Action on the selected servers').submit();
+    await one.has(/Name ns1: OK - done/);
+    sealer.seal = seal;
+    await until(() => inList().pk === pkOf('ns1', 4), 'the key after the repair');
+  } finally {
+    await svc.close();
+  }
+});
+
 test('two tabs: a change is made on the list as it is now, and nothing another tab saved is lost', async () => {
   const idb = fakeIdb();
   let race = null;
@@ -444,7 +573,7 @@ test('two tabs: a change is made on the list as it is now, and nothing another t
   const api = {
     async post(path, b) {
       if (path === '/fleet/import') return { sealed: b.sealed.startsWith('o') ? `k${b.sealed.slice(1)}` : b.sealed, servers: list(b.sealed) };
-      const servers = [...(b.sealed ? list(b.sealed) : b.servers), ...(b.sealed ? b.add ?? [] : [])].filter((x) => !b.remove?.includes(x));
+      const servers = [...(b.sealed ? list(b.sealed) : []), ...(b.add ?? [])].filter((x) => !b.remove?.includes(x));
       if (b.fail) throw new Error('refused');
       race?.();
       return { sealed: `k${JSON.stringify(servers)}`, servers };

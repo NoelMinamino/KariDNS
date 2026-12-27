@@ -13,8 +13,9 @@ import { readKeyFile, writeKeyFile, loadKeyFile } from './crypto.js';
 import { syncDir } from './setup.js';
 
 export const VERSION_TAG = 'kfs1';
-export const PURPOSES = Object.freeze({ servers: 'servers', operator: 'operator' });
-export const MAX_PLAIN = 512 << 10;                                    // octets of the document in a sealed text
+// servers: a list; entry: one server that was enrolled just now; changes: profiles that karidns-ctrl has changed
+export const PURPOSES = Object.freeze({ servers: 'servers', entry: 'entry', changes: 'changes', operator: 'operator' });
+export const MAX_PLAIN = 1 << 20;                                      // octets of the document in a sealed text (100 servers with a next key each: 822 KiB at most)
 export const MAX_SEALED = Math.ceil((MAX_PLAIN * 4) / 3) + 128;        // characters of the sealed text
 
 const IV_LEN = 12;
@@ -63,7 +64,7 @@ export class Sealer {
     const m = FORM.exec(text);
     if (!m) return null;
     // an account is opened with the current key only: a rotation ends every account made before it (the way to revoke one)
-    const k = this.keys.find((e, i) => e.id === m[1] && (i === 0 || purpose === PURPOSES.servers));
+    const k = this.keys.find((e, i) => e.id === m[1] && (i === 0 || purpose !== PURPOSES.operator));
     const [iv, ct, tag] = m.slice(2).map(unb64);
     if (!k || !iv || !ct || !tag) return null;
     let head = null;

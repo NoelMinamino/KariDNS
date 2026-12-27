@@ -7,14 +7,14 @@ import { ApiError, badRequest } from '../errors.js';
 import { shape } from '../validate.js';
 import { reply, startStream } from '../http.js';
 import { MAX_SEALED } from '../seal.js';
-import { ACTIONS, FIELDS, MAX_SERVERS, NEW, SERVER_ID, changeList, serverList } from '../fleet.js';
+import { ACTIONS, FIELDS, MAX_SERVERS, NEW, SERVER_ID, badCode, fingerprintOf } from '../fleet.js';
 import { canonicalZone } from '../names.js';
 import { requireGlobal } from './common.js';
 
 const FORMAT = 'karidns-fleet';
 const SEALED = { type: 'string', min: 1, max: MAX_SEALED };
 const NEEDED = { ...SEALED, required: true };
-const entries = (fields) => ({ type: 'array', max: MAX_SERVERS, items: { type: 'object', fields } });
+const CODE = { type: 'string', required: true, min: 64, max: 256, noControl: false };        // (as karictl prints it: groups of 8 characters, perhaps in lines)
 const STREAMS_OF_ONE = 4;
 
 function body(ctx, spec) {
@@ -27,8 +27,8 @@ function audit(ctx, op, more) {
   ctx.app.log.info(`audit: ${JSON.stringify({ op, operator: ctx.auth.principal.name, ip: ctx.ip, request: ctx.id, ...more })}`);
 }
 
-// what the browser shows of the list (the key itself is long and adds nothing to its fingerprint)
-const view = ({ serverPubkey, ...s }) => s;
+// what the browser shows of the list: no part of a profile, but the fingerprint of the server's key and whether root there has approved this host
+const view = ({ id, name, endpoint, notes, pk, approved }) => ({ id, name, endpoint, notes, fingerprint: fingerprintOf(pk), approved });
 const sealed = (fleet, servers) => ({ sealed: fleet.seal(servers), key_id: fleet.sealer.id, servers: servers.map(view) });
 
 // aborted when the client is gone (or has its answer)
@@ -39,17 +39,55 @@ function gone({ res }) {
   return c.signal;
 }
 
-// POST /fleet/seal {servers} or {sealed, add, update, remove} -> the sealed list
+// the list with these changes, sealed; the text it was when nothing has changed
+const changedList = (fleet, text, servers, next, current) => (next === servers && current ? { sealed: text, key_id: fleet.sealer.id, servers: servers.map(view) } : sealed(fleet, next));
+
+// POST /fleet/seal {sealed?, remove, update, add} -> the list with these changes.  Without sealed: a new list, with the first server.  add: what POST /fleet/enroll gave
 export async function seal(ctx) {
   const { fleet } = ctx.app;
-  const b = body(ctx, { sealed: SEALED, servers: entries(NEW), add: entries(NEW), update: entries({ ...FIELDS, id: NEW.id }), remove: { type: 'array', max: MAX_SERVERS, items: SERVER_ID } });
-  const ops = ['add', 'update', 'remove'].filter((k) => b[k]?.length);
-  if ((b.servers === undefined) === (b.sealed === undefined)) throw badRequest('either servers or sealed is expected', '/');
-  if (b.servers && ops.length) throw badRequest('add, update and remove change a sealed list', `/${ops[0]}`);
-  if (b.sealed && !ops.length) throw badRequest('nothing to change', '/');
-  const out = b.servers ? sealed(fleet, serverList(b.servers)) : await fleet.withList(b.sealed, (servers) => sealed(fleet, changeList(servers, b)));
-  audit(ctx, 'fleet.seal', b.servers ? { servers: b.servers.map((s) => s.id) } : Object.fromEntries(ops.map((k) => [k, b[k].map((s) => s.id ?? s)])));
+  const b = body(ctx, {
+    sealed: SEALED, remove: { type: 'array', max: MAX_SERVERS, items: SERVER_ID }, update: { type: 'array', max: MAX_SERVERS, items: { type: 'object', fields: { ...FIELDS, id: NEW.id } } }, add: SEALED,
+  });
+  const { sealed: text, ...ops } = b;
+  if (!ops.remove?.length && !ops.update?.length && !ops.add) throw badRequest('nothing to change', '/');
+  if (!text && !ops.add) throw badRequest('a new list begins with a server (add)', '/');
+  const out = text ? await fleet.withList(text, (servers, current) => changedList(fleet, text, servers, fleet.change(servers, ops), current)) : sealed(fleet, fleet.change([], ops));
+  audit(ctx, 'fleet.seal', { servers: out.servers.map((s) => s.id), ...(ops.remove ? { remove: ops.remove } : {}), ...(ops.update ? { update: ops.update.map((s) => s.id) } : {}), ...(ops.add ? { add: true } : {}) });
   return out;
+}
+
+// POST /fleet/changes {sealed, changed} -> the list with the profiles that have changed.  changed: what an answer of this service had under this name.  An open page does this by
+// itself, so it is no use of the session.
+export async function changes(ctx) {
+  const { fleet } = ctx.app;
+  const b = body(ctx, { sealed: NEEDED, changed: NEEDED });
+  const out = await fleet.withList(b.sealed, (servers, current) => changedList(fleet, b.sealed, servers, fleet.change(servers, { changed: b.changed }), current));
+  audit(ctx, 'fleet.changes', { saved: out.sealed !== b.sealed });
+  return out;
+}
+
+// GET /fleet/key -> { fingerprint } of the key of this host: root compares it when a server is enrolled
+export async function key(ctx) {
+  requireGlobal(ctx);
+  return { fingerprint: await ctx.app.fleet.fingerprint() };
+}
+
+// POST /fleet/enroll {id, name, endpoint, notes, code} -> { sealed: the new entry for POST /fleet/seal {add}, id, approved, fingerprint }.  The code is in no log and in no error.
+export async function enroll(ctx) {
+  const { fleet } = ctx.app;
+  const { code, ...person } = body(ctx, { ...NEW, code: CODE });
+  const plain = code.replace(/[\s-]/g, '').toUpperCase();
+  if (!/^[A-Z2-7]{64}$/.test(plain)) throw badCode();
+  audit(ctx, 'fleet.enroll', { server: person.id });
+  let out;
+  try {
+    out = await fleet.enroll({ ...person, code: plain });
+  } catch (e) {
+    audit(ctx, 'fleet.enroll.done', { server: person.id, code: e instanceof ApiError ? e.code : 'internal' });
+    throw e;
+  }
+  audit(ctx, 'fleet.enroll.done', { server: person.id, code: out.approved ? 'approved' : 'waiting' });
+  return { ...out, id: person.id, fingerprint: await fleet.fingerprint() };
 }
 
 // POST /fleet/import {sealed} or the file of an export: checked, and sealed again with the current key when a rotation came between
@@ -93,10 +131,10 @@ export async function exec(ctx) {
   let zone;
   try { zone = b.zone && canonicalZone(b.zone); } catch (e) { throw badRequest(e.message, '/zone'); }
   const what = { action: b.action, servers: b.servers, ...(zone ? { zone } : {}), ...(b.view ? { view: b.view } : {}) };
-  let results;
+  let out;
   try {
     // (the client may go away meanwhile: what was started is finished, what was not never starts, and the results are in the log)
-    results = await fleet.withList(b.sealed, (servers) => {
+    out = await fleet.withList(b.sealed, (servers) => {
       audit(ctx, 'fleet.exec', what);
       return fleet.exec(servers, b.servers, b.action, zone ? { zone, view: b.view } : {}, { signal: gone(ctx) });
     });
@@ -104,8 +142,8 @@ export async function exec(ctx) {
     audit(ctx, 'fleet.exec.refused', { ...what, code: e instanceof ApiError ? e.code : 'internal' });
     throw e;
   }
-  audit(ctx, 'fleet.exec.done', { action: b.action, results: Object.fromEntries(results.map((r) => [r.id, r.code])) });
-  return { action: b.action, results, ok: results.every((r) => r.ok) };
+  audit(ctx, 'fleet.exec.done', { action: b.action, results: Object.fromEntries(out.results.map((r) => [r.id, r.code])) });
+  return { action: b.action, ok: out.results.every((r) => r.ok), ...out };
 }
 
 // POST /fleet/stream {sealed, interval}: server-sent events (HTML living standard, section 9.2) while the page is open.  A POST, because the sealed list belongs in a body
