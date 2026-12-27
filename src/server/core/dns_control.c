@@ -592,7 +592,7 @@ STATIC_TEST bool auxlog_send_router(int r, const uint8_t *rec, size_t n) {
   memset(&mh, 0, sizeof(mh));
   mh.msg_iov = iov;
   mh.msg_iovlen = 2;
-  return sendmsg(g_ipc_fds[r][0][1], &mh, MSG_DONTWAIT | MSG_NOSIGNAL) == (ssize_t)(sizeof(hdr) + n);
+  return sendmsg(g_ipc_fds[r][0][1], &mh, MSG_NOSIGNAL) == (ssize_t)(sizeof(hdr) + n);      /* (no MSG_DONTWAIT: worker 0 sends on it too, ipc_send_frames()) */
 }
 
 /* The most bytes of a record: the routers get it as one unix datagram, and the kernel refuses a datagram above net.local.dgram.maxdgram
