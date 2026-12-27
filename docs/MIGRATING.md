@@ -2,141 +2,248 @@
 
 ## NAME
 
-**MIGRATING** — what to check first, a safe order of work, and for BIND, PowerDNS, tinydns (djbdns), NSD and Knot DNS what can be taken over, what the usual settings are called in `karidns.conf`, and what differs.
+**MIGRATING** — how to move a zone server from BIND, PowerDNS, tinydns (djbdns), NSD or Knot DNS to KariDNS 0.8: what to check first, a safe order of work, the way back, and what differs.
 
-[karidns(8)](karidns.md) has every setting; this page only maps. All names and addresses are examples (`example.*`, `192.0.2.0/24`, `198.51.100.0/24`, `2001:db8::/32`). Every `karidns.conf` below passes `karicheck conf` and was loaded by a running `karidns`; the answers of the examples were compared with BIND 9.20, NSD 4.15 and PowerDNS 5.1 running side by side with `dag`. The Knot DNS and tinydns/axfrdns syntax is taken from their manuals; those servers were not run.
+[karidns(8)](karidns.md) has every setting; this page only maps. All names and addresses are examples (`example.*`, `192.0.2.0/24`, `2001:db8::/32`). The behaviour described here was compared on the wire with BIND 9.20, NSD 4.15, Knot DNS 3.6 and PowerDNS 5.1, and with djbdns 1.05 (`tinydns-data` and `axfrdns`; `tinydns` itself was not run).
 
 ## 1. What KariDNS is, and is not
 
 Read this first: if one point is a must for you, stop here.
 
-- **Authoritative only.** There is no recursion and no cache. `recursion no`, `allow-recursion`, `dnssec-validation`, `forwarders` and `forward` in `options` are read and have no effect (a line at `debug 1`, no warning); `recursion yes`, `response-policy` (RPZ), `dns64` and `rrset-order` are ignored with a warning. The zone types `hint`, `stub`, `static-stub`, `mirror` and `redirect` are not loaded. A `type forward` zone relays the queries of that one zone to upstream servers; it does not make KariDNS a resolver.
-- **The server runs on FreeBSD** (it uses `kqueue` and Capsicum). `dag`, `dnsqps` and `dnsswarm` also run on Linux, macOS and Windows; the other tools are for the server's host.
-- **DNSSEC: pre-signed zones only.** KariDNS serves signatures it is given; it does not sign and does not validate. `dnssec-policy`, `inline-signing`, `auto-dnssec`, `key-directory` (BIND), `dnssec-signing` (Knot DNS) and PowerDNS online signing (`pdnsutil secure-zone`) have no effect; a PowerDNS zone whose keys are not `PRESIGNED` is refused. If your server signs for you today, choose one way: (1) sign with `dnssec-signzone` (BIND's tools) before each reload and give KariDNS the `.signed` file (tested: answers with `+dnssec` carry RRSIG and NSEC records); (2) keep a signing server as a hidden primary and make KariDNS its secondary: signed zones pass an AXFR / IXFR as data (tested between two KariDNS servers); (3) with database zones let `karidns-signer` (Node.js, BIND's `dnssec-keygen` / `dnssec-signzone`) keep the zones signed ([karidns-signer(8)](karidns-signer.md)).
-- **UDP, TCP and TLS only.** DNS over TLS works with BIND's `tls` and `listen-on ... tls` statements (0.8; not `tls ephemeral`); what is different is in section 3. Zones go out to secondaries over TLS (XoT, 0.8), and do not come in over it yet. There is no DoH and no DoQ; `listen-on ... http`, `listen-on ... proxy` and `tls` in `also-notify` and `primaries` are configuration errors.
-- **Dynamic Update** (`allow-update`, `update-policy`, TSIG, RFC 2136) works, but the changes are kept in memory only: they are gone when the zone is reloaded or the server restarts, and there is no journal (`max-journal-size` is ignored). Persistent changes go through the zone file or the database. For a DHCP server or an ACME client that updates DNS (RFC 2136 `nsupdate`), the changes that must survive are made in a database zone instead: a script calls `karidns-zone apply --changes - <zone>` with a change file (`--reload` on PostgreSQL, else `karictl reload <zone>` afterwards), or uses the WebAdmin API (`PATCH .../rrsets` with an API token). A BIND server that keeps its zone in a journal has no direct equivalent.
-- **Catalog zones: generated from a PowerDNS database, written by hand otherwise.** KariDNS takes a catalog zone (members become secondary zones). It makes one from a PowerDNS database (`domains.type PRODUCER`, members from `domains.catalog`, the properties `coo` and `group` of `domains.options`, the member names PowerDNS makes, so no consumer resets a member when you migrate; [karidns-dbloader(8)](karidns-dbloader.md), "CATALOG ZONES (PRODUCER)"). For a zone file configuration it serves one that you write yourself, as BIND does: an ordinary primary zone with the `version` TXT record and a PTR record for each member (RFC 9432). Tested: a BIND 9.20 secondary took a catalog from KariDNS, and a member added to the database (or to the file) was served there after the NOTIFY and the transfer. What is missing is the automatic list of members for zone files: Knot `catalog-role: generate` and NSD `catalog: producer` have no equivalent there.
-- **No `rndc`, `nsd-control`, `knotc` or `pdns_control` protocol.** The control tool is `karictl` ([karictl(8)](karictl.md)); a zone is added or removed by editing the configuration and `karictl reconfig`. There is no HTTP statistics channel: `karictl stats` prints Prometheus text or JSON.
-- **A secondary keeps what it transferred in the zone store** (`/var/db/karidns/store`), not in a zone file: a restart serves the last good copy. For a text copy transfer the zone with `dag <zone> AXFR`.
+- **Authoritative only.** There is no recursion and no cache. `recursion yes`, `response-policy` (RPZ), `dns64` and `rrset-order` are ignored with a warning. The zone types `hint`, `stub`, `static-stub`, `mirror` and `redirect` are not loaded. A `type forward` zone relays the queries of that one zone; it does not make KariDNS a resolver.
+- **The server runs on FreeBSD** (it uses `kqueue` and Capsicum). `dag`, `dnsqps` and `dnsswarm` also run on Linux, macOS and Windows.
+- **The server does not sign and does not validate.** It serves the signatures it is given. Sign zone files with `karidns-signzone`, database zones with `karidns-signer`, or keep another server as a hidden primary that signs (section 3, "DNSSEC").
+- **UDP, TCP and DNS over TLS.** Zones go out over TLS too. They do not come in over TLS. There is no DoH, no DoQ and no PROXY protocol.
+- **Dynamic updates are kept in memory only.** They are gone at a reload or restart, and there is no journal. Changes that must last go into the zone file or the database ([karidns-zone(8)](karidns-zone.md), or the WebAdmin API).
+- **Catalog zones:** KariDNS takes one as a secondary does. It serves one that you write yourself in a zone file, and it makes one from a PowerDNS database. It does not make one from the zones of the configuration.
+- **Its own control tools.** `karictl` on the host, `karidns-ctrl` from another host ([karidns-ctrl(8)](karidns-ctrl.md)). `rndc`, `nsd-control`, `knotc` and `pdns_control` do not work with it. There is no HTTP statistics channel: `karictl stats` prints Prometheus text or JSON.
+- **A secondary keeps its copies in the zone store** (`/var/db/karidns/store`), not in zone files. For a text copy, transfer the zone with `dag <zone> AXFR`.
 
-## 2. A safe order, for every server
+## 2. The way over
 
-1. **Check the files.** Copy the zone files and, for BIND, the configuration; run `karicheck conf karidns.conf` and `karicheck zones karidns.conf`. A zone file that BIND or NSD loads is normally read as it is; KariDNS refuses some things they accept ([UPGRADING.md](UPGRADING.md), "Check every zone file"), each as an error with file and line.
-2. **Start KariDNS next to the old server**: another port (`options { port 5300; };`) or another address, with the same zone files; or, for a secondary, as one more secondary of the same primary (add its address to the primary's transfer and NOTIFY lists).
-3. **Compare the answers.** `dag` asks both servers the same queries and compares them without regard to order: write the queries (`name type`, one per line; or a capture file) and run
+### 2.1 Take stock
 
-   ```sh
-   dag --replay queries.txt --server1 192.0.2.1:53 --server2 192.0.2.1:5300 --ignore-ttl
-   ```
+`karicheck` reads the configuration and the zones without starting anything. Coming from BIND, give it `named.conf` as it is. Run it on the host that will serve: it also looks at the addresses of the interfaces.
 
-   ([dag_replay(1)](dag_replay.md); `+allcompare` asks several servers once). Include the apex SOA, NS and MX, a wildcard, a name that does not exist, a CNAME, a delegation, and `+dnssec` queries for signed zones; compare an `AXFR` of both servers too. The differences you will see are mostly defaults (each section below lists them): `minimal-responses`, ANY, and the text of an EDE.
-4. **Move the traffic**: swap the address or port, or move the service address. Keep the old server running, with its zones, until `karictl stats` and the logs of KariDNS look normal for a day.
-5. **Go back** by moving the address back: KariDNS has changed nothing on the old server. A database is read by KariDNS read only (SQLite3) or with a role of its own (PostgreSQL), and the old server can keep using it.
+```sh
+karicheck conf named.conf      # or the karidns.conf you wrote
+karicheck zones named.conf     # every primary zone file of that configuration
+karicheck db karidns.conf      # database zones
+```
+
+| What you see | What it means | What to do |
+|---|---|---|
+| `[ERROR]` | the server does not start with this | change the line |
+| `[WARNING]` | the file is read; the statement is ignored, or does something you may not expect | decide for each one |
+| `[INFO]` | what is listened on, which zones are skipped | read it |
+| nothing about an option of BIND | KariDNS has it, or it changes neither an answer nor who may do what (the server logs those at `debug 1`) | nothing |
+
+Warnings do not change the exit status. Unknown statements in `options`, `view` and `zone` are errors, so a typo cannot open or close a zone silently. `karicheck zones` skips secondary zones.
+
+For the `named.conf` of section 3 it prints:
+
+```text
+[WARNING] named.conf:3: controls: inet 127.0.0.1 port 953: rndc is not supported; karictl and control-channel are the control interface of KariDNS. The entry is accepted and has no effect
+[WARNING] named.conf:4: statistics-channels: KariDNS has no statistics channel; the statement is accepted and ignored
+[WARNING] zone 'signed.example.': option 'dnssec-policy' is a BIND option that KariDNS does not implement; it is ignored
+[WARNING] zone 'signed.example.': option 'inline-signing' is a BIND option that KariDNS does not implement; it is ignored
+[OK] Config file named.conf is valid.
+```
+
+**A valid file is not yet a finished move.** The last two warnings mean that `signed.example` would be served **unsigned**.
+
+### 2.2 Zone files
+
+Master files load as they are, with `$TTL`, `$ORIGIN`, `$INCLUDE` and `$GENERATE`. KariDNS refuses some things that other servers accept; each is an error with file and line.
+
+- BIND writes the zones of a secondary, and its `.signed` files, in **raw** format. KariDNS reads text only. Transfer the zone again, or convert it: `named-compilezone -f raw -F text -o example.org.text example.org sec/example.org`.
+- A zone that takes dynamic updates has changes in a journal (`.jnl`), which KariDNS does not read. Run `rndc sync -clean` on the old server first.
+
+### 2.3 A secondary first
+
+The least risky start is one more secondary. Allow KariDNS on the primary as you allow any secondary (`allow-transfer`, `also-notify`), and write the zone as `type secondary` with `primaries`. Nothing changes for the servers in use.
+
+If the host you replace is the primary, start KariDNS **beside** it, with the same zone files, on another port (`listen-on port 5300 { ...; };`, and the same for `listen-on-v6`) or another address. Secondary zones fill the zone store while both run.
+
+### 2.4 Compare before the switch
+
+`dag` asks two servers the same queries and compares the answers ([dag_replay(1)](dag_replay.md)):
+
+```sh
+dag --replay queries.txt --server1 192.0.2.1:53 --server2 192.0.2.1:5300 --ignore-ttl --output-diff diff.txt
+```
+
+`queries.txt` has one `name type` per line. A capture of real traffic (pcap or dnstap) is better. Include the apex SOA, NS and MX, a wildcard, a name that does not exist, a CNAME, a delegation, and `+dnssec` queries for signed zones. The queries come from the host of `dag`, so its address decides which view answers. Ask views that a key selects by hand, with `dag -y`.
+
+Compare the transfers too:
+
+```sh
+dag @192.0.2.1 example.com AXFR +noall +answer -y hmac-sha256:xfer-key:SECRET | sort > old.txt
+dag @192.0.2.1 -p 5300 example.com AXFR +noall +answer -y hmac-sha256:xfer-key:SECRET | sort > new.txt
+diff old.txt new.txt
+```
+
+A zone that was signed again has other signatures and another serial, so do not compare it line by line: check that it validates (`delv`, or `dnssec-verify` on the transferred text).
+
+### 2.5 Switch
+
+Stop the old server, give KariDNS its address and port, and **restart** it (a reload does not open new addresses). The secondaries of your zones need no change when address and keys stay. Keep the old server's files. Watch the log and `karictl stats` for a day.
+
+Write the addresses in `listen-on` and `listen-on-v6` rather than `any`: it costs less CPU per query.
+
+### 2.6 The way back
+
+Stop KariDNS and start the old server. KariDNS does not write to your zone files. Before you do it:
+
+- Copy to the old files what you changed in the zones since the switch.
+- A secondary does not take a serial that is lower than the one it has. Where KariDNS served a higher serial (for example after signing), raise the serial of the old server above it.
+- Dynamic updates that KariDNS accepted are in memory only: transfer the zone with `dag` before you stop it.
+
+### 2.7 Scripts that call `dig`
+
+`dag` takes the command lines of `dig`. What a script can see:
+
+| Case | `dig` | `dag` |
+|---|---|---|
+| no answer | sends 3 times | sends once (`+tries=3` for three) |
+| normal output | | adds a hex dump of the messages (`+nohexdump`; none with `+short` or `+noall`) |
+| truncated UDP answer | asks again over TCP | prints the truncated answer, then asks over TCP |
+| `-y name:secret` | `hmac-md5` | `hmac-sha256` |
+| `-y` with an unknown algorithm | warns, sends unsigned | refuses |
+| no `@server`, several resolvers | asks them in turn | asks the first |
+| `+tls` or `+https` before the first name of a batch line | for that name | for every name of the line |
+| `~/.digrc` | ignores `+tcp`; has no comments | applies `+tcp`; `#` and `;` start a comment |
 
 ## 3. BIND
 
-**What is taken over unchanged.** The configuration syntax is BIND 9.20's: `named.conf` loads as it is (the file below gives no warning). Zone files (including `$GENERATE`, `$INCLUDE`), TSIG keys with their secrets, address match lists, `acl`, `view`, `key`, `server`, `logging` (channels and categories), `controls` (read and ignored) and the `rate-limit` block work with the same names. Unknown statements inside `zone { }`, `view { }` and `options { }` are errors (a typo is not silently ignored); a BIND option that KariDNS does not implement is a warning when its missing effect changes the answers, who may do what, or what you get from it, else a line at `debug 1`.
+**The configuration syntax is BIND 9.20's.** Zone files, TSIG keys, `include`, `acl`, address match lists (also `none`, `!none` and an empty list), `view`, `in-view`, `server`, `logging`, `rate-limit`, `tls`, and `allow-transfer` with `port` and `transport` mean what they mean in BIND.
 
 | BIND | KariDNS |
 |---|---|
-| `zone "x" { type primary; file "x.zone"; };` | the same (`master` too) |
-| `type secondary; primaries { 192.0.2.53 key k; }; file ...` | the same (`masters` too); the `file` is only the initial data, transfers go to the zone store |
-| `allow-transfer { key k; }` | the same; **without any `allow-transfer` transfers are refused** (the default of BIND 9.20 is `none` too) |
-| `allow-transfer port 853 transport tls { key k; }` | the same syntax (0.8); over such a list every client signs or shows a certificate, see "DNS over TLS" below |
-| `also-notify { 192.0.2.53 key k; }`, `notify yes\|no\|explicit` | the same |
-| `allow-notify`, `allow-query`, `allow-update`, `update-policy` | the same |
-| `view "v" { match-clients { office; }; match-destinations { 192.0.2.53; }; zone ...; };`, `in-view` | the same |
-| `rate-limit { responses-per-second 20; slip 2; exempt-clients { office; }; }` | the same; `nxdomains-per-second` and `errors-per-second` have no limit unless they are written (BIND: that of `responses-per-second`); `all-per-second` also limits clients with a valid server cookie (BIND: not; the other limits lift for them as in BIND); also in a `view`, and each view counts apart, as in BIND |
-| `catalog-zones { zone "c.example" default-primaries {...}; };` | the same, in `options` or `view`; `default-primaries` is accepted and has no effect: the members come from the primaries of the catalog zone |
-| `logging { channel ...; category ...; }` | the same |
-| `rndc reload` / `reload zone` / `reconfig` | `karictl reload` / `karictl reload <zone>` / `karictl reconfig` |
-| `rndc notify zone`, `retransfer zone`, `zonestatus zone`, `status`, `stop` | `karictl notify`, `retransfer`, `zonestatus`, `status`, `stop` |
-| `statistics-channels` | `karictl stats` |
-| `tls "dot" { cert-file ...; key-file ...; };`, `listen-on port 853 tls "dot" { any; };` | the same (0.8); see "DNS over TLS" below |
+| `type primary` / `secondary`, `primaries` (also `master`, `slave`, `masters`) | the same; a secondary's `file` is only its first data and is never written |
+| `allow-transfer`, `allow-query`, `allow-notify`, `allow-update`, `update-policy` | the same; without `allow-transfer` nobody may transfer |
+| `also-notify`, `notify yes\|no\|explicit` | the same |
+| `transfers-out 0;` | no limit, as in BIND |
+| `catalog-zones { zone "c.example"; };` | the same; `default-primaries` has no effect: members come from the primaries of the catalog zone |
+| `rndc reload`, `reload zone`, `reconfig` | `karictl reload`, `reload <zone>`, `reconfig` |
+| `rndc notify`, `retransfer`, `zonestatus`, `status`, `stop` | `karictl notify`, `retransfer`, `zonestatus`, `status`, `stop` |
+| `rndc addzone`, `delzone`, `freeze`, `thaw`, `sign` | none: edit the configuration, `karictl reconfig` |
 | `rndc-confgen`, `tsig-keygen` | `karictl tsig-keygen` |
-| `rndc addzone`, `delzone`, `freeze`, `thaw`, `sign` | none: edit the configuration and `karictl reconfig` |
+| `controls` | `control-channel { keys { "k"; }; };` and the same key in `karictl.conf` ([karictl(8)](karictl.md)) |
+| `statistics-channels` | `karictl stats` |
+| `dnssec-policy`, `inline-signing`, `key-directory` | none: see "DNSSEC" below |
 
-**The differences that bite.**
+### An example
 
-- `minimal-responses`: BIND 9.20 acts as `no-auth-recursive` (no authority NS and no glue in answers to queries with RD set); KariDNS defaults to `no`. Write `minimal-responses no-auth-recursive;` to get the same answers.
-- ANY: BIND answers all RRsets; KariDNS (`minimal-any yes`) answers `HINFO "RFC8482" ""` over TCP and an empty TC=1 over UDP without a valid server cookie. `minimal-any no;` gives the RRsets back over TCP.
-- A type RRSIG or NXNAME question is FORMERR with EDE 30 (as BIND 9.20.31 does).
-- **DNS over TLS** (0.8, [karidns(8)](karidns.md) "DNS over TLS"). As in BIND: a server with an unusable certificate does not start; a family whose only `listen-on` has `tls` has no plain DNS; `tcp-initial-timeout` and `tcp-idle-timeout` hold over TLS when they are written, and nobody warns before a certificate ends. Different:
-  - A **reload** with a certificate that cannot be used keeps the old certificate **and applies the rest** of the configuration; `karictl reload` answers `ERROR`, with that reason (`named` refuses the whole reload). A mistake in a certificate must not hold back a zone.
-  - A certificate is read again at `karictl reload`, `karictl reconfig` and `SIGHUP` only; a new address or port of a TLS listener needs a restart, as for the plain ones (`named` opens it at a reload).
-  - An answer is padded when the query asks for it (the Padding option), to a multiple of 468 octets (RFC 8467 §4.1); `response-padding` is ignored with a warning.
-  - A client that offers ALPN without `dot` is refused (RFC 7301 §3.2); one that offers none is served.
-  - The handshake has 10 s at most. Without the two options a connection may be idle for 30 s, as in BIND.
-  - `session-tickets no;` means no resumption at all. A listener with a `ca-file` gives no tickets either: BIND does, and a client that comes back in time is accepted after its certificate has expired.
-  - Refused as configuration errors: `tls ephemeral`, `http` and `proxy` in `listen-on`, `tls` on port 53 (RFC 7858 §3.1), and one address and port for plain DNS and TLS or for two `tls` statements.
-  - `allow-transfer transport tls { ... }`: BIND gives the zone unsigned to the addresses in the list. Here every request over such a list is signed or comes with a client certificate (RFC 9103 §7.5), and addresses alone without a `ca-file` on the listener are a configuration error.
-  - A zone transfer needs TLS 1.3 and ALPN `dot` (RFC 9103 §7.1, §7.2): else REFUSED with EDE 21. `named` gives the zone over TLS 1.2, and answers SERVFAIL without ALPN. At most 32 transfers run over TLS at the same time.
-  - `tls` in `also-notify` and `primaries` is a configuration error: a NOTIFY goes out in clear, and no zone comes in over TLS.
-  - `dhparam-file` is ignored with a warning; `remote-hostname` does nothing for a listener.
-  - `tls-clients` (200) limits the connections over TLS, apart from those of TCP (`tcp-clients` counts both in BIND).
-- `allow-transfer` has the same default in both: nobody. `dnssec-policy` and the rest of section 1.
-- Not implemented, ignored with a warning: `ixfr-from-differences`, `dnssec-policy`, `inline-signing`, `sortlist`, `rrset-order`, `allow-new-zones`, `allow-update-forwarding`, `statistics-channels`, `response-padding`, `plugin`, `dlz` and `dyndb` (what the module did to the answers does not happen), and the options BIND 9.20 itself warns about or no longer has. Without an effect and without a warning: `transfer-format`, `max-journal-size`, `zone-statistics`, `tcp-clients`, `interface-interval`, `empty-zones-enable` and the options of a resolver.
-
-Before (`named.conf`) and after (`karidns.conf`); the zone files are not changed:
+`named.conf`:
 
 ```named-conf
+include "keys.conf";
 acl "office" { 192.0.2.0/24; 2001:db8::/32; };
+controls { inet 127.0.0.1 allow { 127.0.0.1; } keys { "rndc-key"; }; };
+statistics-channels { inet 127.0.0.1 port 8053 allow { 127.0.0.1; }; };
 options {
     directory "/var/named";
     listen-on { 192.0.2.1; };
+    listen-on-v6 { 2001:db8::1; };
+    pid-file "/var/run/named/pid";
     recursion no;
-    version none;
+    dnssec-validation no;
     allow-transfer { none; };
     rate-limit { responses-per-second 20; };
 };
-key "xfer-key" { algorithm hmac-sha256; secret "bWlncmF0aW9uLWV4YW1wbGUta2V5LTMyLWJ5dGVzIQ=="; };
-zone "example.com" {
-    type primary;
-    file "example.com.zone";
-    allow-transfer { key xfer-key; };
-    also-notify { 192.0.2.53 key xfer-key; };
+view "internal" {
+    match-clients { !key k-ext; key k-int; office; };
+    zone "example.com" {
+        type primary;
+        file "int.example.com.zone";
+        allow-transfer { key xfer-key; };
+        also-notify { 192.0.2.53 key xfer-key; };
+    };
+    zone "example.org" {
+        type secondary;
+        primaries { 192.0.2.53 key xfer-key; };
+        file "sec/example.org";
+    };
 };
-zone "example.org" {
-    type secondary;
-    primaries { 192.0.2.53 key xfer-key; };
-    file "example.org.db";
+view "external" {
+    match-clients { any; };
+    zone "example.com" {
+        type primary;
+        file "example.com.zone";
+        allow-transfer { key xfer-key; };
+    };
+    zone "signed.example" {
+        type primary;
+        file "signed.example.zone";
+        dnssec-policy default;
+        inline-signing yes;
+    };
 };
 ```
 
+`keys.conf` is the one BIND uses; it is not changed:
+
+```named-conf
+key "k-int"    { algorithm hmac-sha256; secret "aW50ZXJuYWwtdmlldy1leGFtcGxlLWtleS0zMmIhIQ=="; };
+key "k-ext"    { algorithm hmac-sha256; secret "ZXh0ZXJuYWwtdmlldy1leGFtcGxlLWtleS0zMmIhIQ=="; };
+key "xfer-key" { algorithm hmac-sha256; secret "bWlncmF0aW9uLWV4YW1wbGUta2V5LTMyLWJ5dGVzIQ=="; };
+key "rndc-key" { algorithm hmac-sha256; secret "cmFuZG9tLWNvbnRyb2wta2V5LWV4YW1wbGUtMzJi"; };
+```
+
+`karidns.conf`, written to answer as BIND does:
+
 ```karidns-conf
+include "keys.conf";
 acl "office" { 192.0.2.0/24; 2001:db8::/32; };
 options {
     directory "/usr/local/etc/karidns/zones";
     user "karidns";
     group "karidns";
     listen-on { 192.0.2.1; };
-    version none;
+    listen-on-v6 { 2001:db8::1; };
+    recursion no;
+    dnssec-validation no;
     allow-transfer { none; };
-    minimal-responses no-auth-recursive;    # BIND's behaviour
-    minimal-any no;                         # BIND's ANY answer
-    rate-limit { responses-per-second 20; };
+    rate-limit { responses-per-second 20; nxdomains-per-second 20; errors-per-second 20; };
+    minimal-responses no-auth-recursive;    # as BIND does by default
+    minimal-any no;                         # as BIND does by default
+    not-ready-answer servfail;              # as BIND does
 };
-key "karictl" { algorithm hmac-sha256; secret "cmFuZG9tLWNvbnRyb2wta2V5LWV4YW1wbGUtMzJi"; };
-control-channel { keys { "karictl"; }; };   # for karictl (rndc's job)
-key "xfer-key" { algorithm hmac-sha256; secret "bWlncmF0aW9uLWV4YW1wbGUta2V5LTMyLWJ5dGVzIQ=="; };
-zone "example.com" {
-    type primary;
-    file "example.com.zone";
-    allow-transfer { key xfer-key; };
-    also-notify { 192.0.2.53 key xfer-key; };
+control-channel { keys { "rndc-key"; }; };  # for karictl
+view "internal" {
+    match-clients { !key k-ext; key k-int; office; };
+    zone "example.com" {
+        type primary;
+        file "int.example.com.zone";
+        allow-transfer { key xfer-key; };
+        also-notify { 192.0.2.53 key xfer-key; };
+    };
+    zone "example.org" {
+        type secondary;
+        primaries { 192.0.2.53 key xfer-key; };
+    };
 };
-zone "example.org" {
-    type secondary;
-    primaries { 192.0.2.53 key xfer-key; };
+view "external" {
+    match-clients { any; };
+    zone "example.com" {
+        type primary;
+        file "example.com.zone";
+        allow-transfer { key xfer-key; };
+    };
+    zone "signed.example" {
+        type primary;
+        file "signed.example.zone.signed";   # see "DNSSEC"
+    };
 };
 ```
 
-The zone file used for the comparison (`karicheck zone example.com example.com.zone`):
+`example.com.zone` (the internal file has another address for `www`):
 
 ```zonefile
 $TTL 3600
 @       IN SOA  ns1.example.com. hostmaster.example.com. (
-                2026121701 7200 3600 1209600 300 )
+                2026122701 7200 3600 1209600 300 )
         IN NS   ns1.example.com.
         IN NS   ns2.example.com.
         IN MX   10 mail.example.com.
@@ -152,39 +259,96 @@ _sip._tcp IN SRV 10 5 5060 sip.example.com.
 sip     IN A    192.0.2.40
 ```
 
-With `minimal-responses` and `minimal-any` set as above, the answers of BIND and KariDNS for this zone were identical for SOA, NS, MX, TXT, A, AAAA, CNAME, wildcard, NXDOMAIN, SRV and DNSKEY; a transfer with the TSIG key worked both ways (KariDNS as a secondary of BIND, the same zone from both servers by `AXFR`).
+With these files BIND and KariDNS gave the same answers for SOA, NS, MX, TXT, A, AAAA, CNAME, wildcard, NXDOMAIN, SRV and DNSKEY, and the same transfer of `example.com`.
+
+`named`'s `pid-file` line is left out on purpose. When KariDNS starts as root, the directories of the PID file and of the control socket must belong to root and not be writable by others ([karidns(8)](karidns.md)). The log files and their directories must be writable for `user`.
+
+### What still differs
+
+| Subject | BIND 9.20 | KariDNS |
+|---|---|---|
+| `minimal-responses` | `no-auth-recursive` | `no`; write `no-auth-recursive` |
+| ANY, default | all RRsets (`minimal-any no`) | `yes`: `HINFO "RFC8482" ""`; write `minimal-any no;` |
+| `minimal-any yes;` in `named.conf` | one RRset | the `HINFO`; write `rrset` for one RRset |
+| ANY over UDP without a valid server cookie | answered | empty answer with TC=1, whatever `minimal-any` says |
+| CNAME or DNAME whose target is in **another zone** of the same server | the CNAME or DNAME only | follows it and adds the target's records, or NXDOMAIN with the SOA; no option turns this off |
+| answer too big for UDP | the records that fit, and TC | no records, and TC |
+| secondary zone without data yet | SERVFAIL | no answer (`not-ready-answer servfail;` for SERVFAIL) |
+| `rate-limit` without `nxdomains-per-second`, `errors-per-second` | the value of `responses-per-second` | no limit; write them |
+| `all-per-second` | not for clients with a valid server cookie | for them too |
+| `answer-cookie no;` | no cookies | ignored with a warning |
+| dynamic updates | journal | in memory only |
+
+The order of the records in an RRset can differ too; `dag --replay` does not count that.
+
+Ignored with a warning: `ixfr-from-differences`, `sortlist`, `rrset-order`, `allow-new-zones`, `allow-update-forwarding`, `response-padding`, `plugin`, `dlz`, `dyndb` (what a module did to the answers does not happen), and the options BIND 9.20 itself warns about or no longer has.
+
+### DNSSEC: going over from `dnssec-policy` or `inline-signing`
+
+**Way 1: BIND stays as a hidden primary that signs.** KariDNS is its secondary; a signed zone goes over AXFR and IXFR like any other data. Keys, rollovers and the DS at the parent stay as they are.
+
+**Way 2: sign the zone file yourself, with the same keys.** The DS at the parent does not change.
+
+1. Copy the zone's `K<zone>.+<alg>+<tag>.private` and `.key` files from BIND's key directory to a directory that only the signing user can read.
+2. Ask the old server for the serial it serves (`dag @192.0.2.1 signed.example SOA +short`); with `inline-signing` it can be higher than the one in your file. Write a **higher** serial into the zone file.
+3. Sign. `-S` takes the keys and their timing from the directory. `-z` is for a single key that signs everything, as `dnssec-policy default` makes it; with a KSK and a ZSK leave it out. For NSEC3 add `-3 - -H 0`.
+
+   ```sh
+   karidns-signzone sign -S -z -K keys -o signed.example -f signed.example.zone.signed signed.example.zone
+   dnssec-verify -z -o signed.example signed.example.zone.signed   # -z as above
+   ```
+
+4. In `karidns.conf` give the zone `file "signed.example.zone.signed";`. Remove `dnssec-policy`, `inline-signing` and `key-directory`.
+5. **Sign again regularly.** The signatures last 30 days. Each time, raise the serial in the zone file, sign, and run `karictl reload signed.example`; else the secondaries do not take the new signatures. Put this in `cron`, and watch that it runs.
+
+**Key rollovers are yours from now on** ([karidns-signzone(8)](karidns-signzone.md)). KariDNS tools do not read BIND's `.state` files and do not apply a policy.
+
+### DNS over TLS
+
+As in BIND: `tls "name" { cert-file ...; key-file ...; };` and `listen-on port 853 tls "name" { ...; };`. A server with an unusable certificate does not start, and a family whose only `listen-on` has `tls` has no plain DNS. Different:
+
+- A **reload** with a certificate that cannot be used keeps the old certificate **and applies the rest** of the configuration; `karictl reload` answers `ERROR` with the reason. `named` refuses the whole reload.
+- A new address or port of a TLS listener needs a restart, as for the plain ones.
+- An answer is padded when the query asks for it (to a multiple of 468 octets); `response-padding` is ignored with a warning.
+- A client that offers ALPN without `dot` is refused; one that offers none is served.
+- `allow-transfer transport tls { addresses; };`: BIND gives the zone unsigned to these addresses. KariDNS wants every request over such a list signed, or sent with a client certificate; addresses alone, without `ca-file` on the listener, are a configuration error.
+- A transfer needs TLS 1.3 and ALPN `dot`, else REFUSED. `named` gives the zone over TLS 1.2 too.
+- A listener with a `ca-file` gives no session tickets; BIND does.
+- Configuration errors: `tls ephemeral`; `http` and `proxy` in `listen-on`; `tls` on port 53; plain DNS and TLS on one address and port; `tls` in `also-notify` and `primaries`.
+- `dhparam-file` is ignored with a warning. `tls-clients` (200) limits the TLS connections, apart from `tcp-clients`.
 
 ## 4. PowerDNS
 
-KariDNS reads the tables of a PowerDNS 5.1 `gsqlite3` or `gpgsql` database as they are, so the data does not move. [karidns-dbloader(8)](karidns-dbloader.md), "Migrating from PowerDNS", is the reference (the steps, the PostgreSQL roles, the extension SQL files for zone versions, the WebAdmin and several servers on one database); this is the summary.
+KariDNS reads the tables of a PowerDNS 5.1 `gsqlite3` or `gpgsql` database as they are, so the data does not move, and PowerDNS can go on using it: the way back is to start PowerDNS again. [karidns-dbloader(8)](karidns-dbloader.md), "Migrating from PowerDNS", is the reference (PostgreSQL roles, extension tables, WebAdmin).
 
-1. The tables and rows do not change (`karicheck db karidns.conf` reads them and reports what KariDNS cannot serve). For SQLite3, however, PowerDNS's `schema.sqlite3.sql` creates the database in rollback-journal (`DELETE`) mode, which `karicheck` and `karidns-dbloader` refuse: run `PRAGMA journal_mode=WAL;` once as the database owner (persisted in the file; PowerDNS works with WAL unchanged). With WAL mode enabled, both servers can run on the same SQLite3 file side by side (tested: the answers for the zone below were identical).
-2. Apply `db/karidns_ext.*.sql` when you want a change log (reload finds edits that keep the serial), several views, the WebAdmin or `karidns-signer`; without it a reload compares SOA serials only.
-3. Write a `database { }` block (below) and the settings of the old `pdns.conf` that KariDNS keeps in its own configuration.
+1. Write a `database { }` block (below), and the settings of `pdns.conf` that KariDNS keeps in its own configuration.
+2. For SQLite3: the database must be in WAL mode, which PowerDNS's `schema.sqlite3.sql` does not set. Run `PRAGMA journal_mode=WAL;` once; PowerDNS works with it. The user of the loader needs to read the file and to write in its directory.
+3. Run `karicheck db karidns.conf`: it reports what KariDNS cannot serve.
+4. Apply `db/karidns_ext.*.sql` if you can (step "Without the extension tables" below).
 
 | PowerDNS | KariDNS |
 |---|---|
 | `launch=gsqlite3`, `gsqlite3-database=` | `database { driver sqlite3; database-file "..."; };` (`gpgsql`: `driver postgresql; conninfo-file ...;`) |
 | `local-address`, `local-port` | `listen-on port 53 { ...; };` |
-| `domains.type` NATIVE / MASTER / SLAVE, `domains.master` | a primary zone / a secondary zone with those primaries (also CONSUMER); PRODUCER is a catalog zone made from the database (only `MASTER` and `PRODUCER` zones with `domains.catalog` are listed, as in PowerDNS) |
-| `allow-axfr-ips`, metadata `ALLOW-AXFR-FROM`, `TSIG-ALLOW-AXFR` | the metadata are read; the server-wide ceiling `acl-ceiling { ...; key "k"; };` **must be written**, else database zones refuse every client |
+| `domains.type`, `domains.master` | NATIVE, MASTER: a primary zone; SLAVE, CONSUMER: a secondary with those primaries; PRODUCER: a catalog zone made from the database, with the member names PowerDNS makes |
+| metadata `ALLOW-AXFR-FROM`, `TSIG-ALLOW-AXFR` | read; the server-wide limit `acl-ceiling { ...; };` **must be written**, else every client is refused |
 | metadata `ALSO-NOTIFY`, `ALLOW-DNSUPDATE-FROM` | read as `also-notify`, `allow-update` |
-| `tsigkeys` table | **not read**: write each key as a `key "name" { ... };` statement (the name in `TSIG-ALLOW-AXFR` or `AXFR-MASTER-TSIG`) |
-| `expand-alias`, `resolver` | `alias-resolver { 192.0.2.53; };` in `options` or `database` |
-| `PRESIGNED` zones, NSEC / NSEC3 | served; the NSEC3 chain is rebuilt from the rows |
-| online signing (`pdnsutil secure-zone`), `cryptokeys` | not served: sign with `karidns-signer` or elsewhere (section 1) |
-| LUA records (`ENABLE-LUA-RECORDS`) | not run: a zone that enables them is rejected |
-| `pdns_control reload`, `rediscover` | `karictl reload`, `karictl reload <zone>` |
-| `pdnsutil` (edit, import, export) | `karidns-zone import`, `export`, `apply`; the WebAdmin API |
-| `api`, `webserver` (HTTP API) | `karidns-webadmin` ([karidns-api(8)](karidns-api.md)); it needs the extension tables |
-| `SOA-EDIT`, `NSEC3NARROW` and other kinds that change answers | ignored with a warning once per zone |
+| `tsigkeys` table | **not read**: write each key as a `key` statement, and name it in `acl-ceiling` for clients outside its addresses |
+| `expand-alias`, `resolver` | `alias-resolver { 192.0.2.53; };` |
+| `PRESIGNED` zones, NSEC and NSEC3 | served |
+| online signing (`pdnsutil secure-zone`) | a zone with keys that are not `PRESIGNED` is refused |
+| LUA records | not run; a zone with `ENABLE-LUA-RECORDS` is refused |
+| `pdns_control reload`, `rediscover` | `karictl reload`, `reload <zone>` |
+| `pdnsutil` | `karidns-zone`; the WebAdmin API |
+| HTTP API | `karidns-webadmin` ([karidns-api(8)](karidns-api.md)); needs the extension tables |
 
 ```karidns-conf
 options {
     user "karidns";
     group "karidns";
     listen-on { 192.0.2.1; };
-    minimal-responses no-auth-recursive;
+    minimal-responses no-auth;      # as PowerDNS answers
+    minimal-any no;                 # as PowerDNS answers over TCP
     database {
         driver sqlite3;
         database-file "/var/db/karidns/zones.sqlite3";
@@ -195,22 +359,30 @@ options {
 };
 ```
 
-Differences that bite: PowerDNS allows zone transfers to `127.0.0.0/8` and `::1` by default (`allow-axfr-ips`), KariDNS to nobody until a zone has `ALLOW-AXFR-FROM` rows or `TSIG-ALLOW-AXFR` and the server has an `acl-ceiling`; a database zone with `ALLOW-AXFR-FROM` is refused without `acl-ceiling`; the SQLite3 file must be readable by the loader's user and its directory writable (WAL files); the file must be in WAL mode; the zone store is on by default (`store none;` in `database { }` turns it off); PowerDNS answers from the database at once and KariDNS from memory or its store, so a change shows after the reload (automatic with the extension or `auto-reload`).
+Differences that bite:
+
+- **Without the extension tables** a reload compares the SOA serials only. A change of records or metadata that keeps the serial, such as **taking away a transfer right**, is not applied by `reload`, `reload <zone>`, `reload -force` or `reconfig`. Use `karictl reload <zone> force`, or restart.
+- PowerDNS allows transfers to `127.0.0.0/8` and `::1` by default; KariDNS to nobody until the zone's metadata and `acl-ceiling` allow it.
+- Below a DNAME, PowerDNS with its default `dname-processing=no` answers NXDOMAIN; KariDNS follows the DNAME.
+- A zone whose serial is 0 in the database is served with that stored serial; PowerDNS computes one.
+- A change shows after a reload (by itself with the extension tables or `auto-reload`).
+
+To sign database zones, use `karidns-signer` ([karidns-signer(8)](karidns-signer.md)). For a zone whose keys are in `cryptokeys` and whose metadata say `PRESIGNED`, it uses those keys and makes none.
 
 ## 5. tinydns (djbdns)
 
-KariDNS loads the plain `data` file, not `data.cdb` (`tinydns-data` compiles the text; keep the text). The record types `.` `&` `+` `=` `-` `@` `'` `^` `C` `Z` `:` and the `%` locations are verified against the djbdns 1.05 source, with the default TTLs, the x-name expansion and the 127-byte TXT chunks; `3`, `6` (AAAA), `S` (SRV), `N` (NAPTR) and `_` (SSHFP) are extensions, and a time stamp is evaluated at every query as tinydns does ([karidns(8)](karidns.md), "TINYDNS ZONE FORMAT"; locations: [the ECS and location guide](KariDNS_How_to_use_ECS_and_location.md)).
+KariDNS reads the text file `data`, not `data.cdb`. The lines `.` `&` `+` `=` `-` `@` `'` `^` `C` `Z` `:` and the `%` locations work as in djbdns 1.05, with its default TTLs. A time stamp is evaluated at every query, as `tinydns` does. KariDNS also reads `3` and `6` (AAAA), `S` (SRV), `N` (NAPTR) and `_` (SSHFP); `tinydns-data` of djbdns 1.05 does not know all of these, so a file that uses them may not go back.
 
-| tinydns / axfrdns | KariDNS |
+| tinydns, axfrdns | KariDNS |
 |---|---|
-| `tinydns` with `data.cdb` from `data` | `zone "example.com" { type primary; file "data"; file-format tinydns; };` for each zone; one file may serve several zones (each zone keeps its own records by the longest name) |
-| `.example.com:192.0.2.1:ns1.example.com:3600` | the same line: SOA + NS + A; SOA serial from the file's time, `hostmaster.<zone>`, refresh 16384, retry 2048, expire 1048576, minimum 2560, as tinydns |
-| `=host:ip` makes A and PTR | the PTR is in the reverse zone, which needs **its own `.2.0.192.in-addr.arpa:...` line and `zone` statement**, else `karicheck` says `No SOA record found` |
-| `%in:10.0.0.0/8` and `:in` locations by client address | the same (a prefix may end in `/n`); BIND-style tags for IPv6 and ECS: the guide above |
-| `axfrdns` + `tcpserver` rules `192.0.2.:allow,AXFR="example.com"` | `allow-transfer { 192.0.2.10; };` in the zone (per zone, not per rule line) |
-| axfrdns does AXFR (its manual does not mention IXFR); tinydns sends no NOTIFY and takes none (a separate script does it) | KariDNS sends NOTIFY (`also-notify`), accepts it, and does IXFR |
-| `tinydns-data` (compile), `svc -h` | `karicheck zone`, `karictl reload` |
-| `dnscache` (resolver) | not part of KariDNS |
+| `data.cdb` made from `data` | for each zone: `zone "example.com" { type primary; file "data"; file-format tinydns; };` (one file can serve many zones) |
+| `.example.com:192.0.2.1:ns1.example.com` | the same line: SOA, NS and A; the serial is the time of the file, as in tinydns |
+| `=host:ip` (A and PTR) | the PTR is in the reverse zone, which needs **its own `.` line and `zone` statement**, else `No SOA record found` |
+| `%` locations | the same; for IPv6 and ECS see [the ECS and location guide](KariDNS_How_to_use_ECS_and_location.md) |
+| `tcpserver` rules for `axfrdns` | `allow-transfer { 192.0.2.10; };` in each zone |
+| no NOTIFY | `also-notify`; IXFR is served too |
+| `tinydns-data`, `svc -h` | `karicheck zone`, `karictl reload` |
+| `dnscache` | not part of KariDNS |
 
 ```tinydns-data
 .example.com:192.0.2.1:ns1.example.com:3600
@@ -218,10 +390,8 @@ KariDNS loads the plain `data` file, not `data.cdb` (`tinydns-data` compiles the
 @example.com:192.0.2.20:mail.example.com:10:3600
 'example.com:v=spf1 -all:3600
 =www.example.com:192.0.2.10:3600
-3www.example.com:20010db8000000000000000000000010:3600
 Cftp.example.com:www.example.com:3600
 +*.apps.example.com:192.0.2.30:3600
-Ssip.example.com:192.0.2.40:sip.example.com:5060:5:10:3600
 .2.0.192.in-addr.arpa:192.0.2.1:ns1.example.com:3600
 ```
 
@@ -244,48 +414,42 @@ zone "2.0.192.in-addr.arpa" {
 };
 ```
 
-Differences that bite: malformed addresses, locations and time stamps are errors where tinydns-data cut them silently (`999.1.1.1`, `1.2.3.4junk`); the data file is read again by `karictl reload`, not at every query (time stamps and locations are evaluated at every query); a generic `:` line must have the wire format of its type.
+Differences that bite: a name outside every `zone` statement is ignored with a warning. A wrong address is an error, where `tinydns-data` can make another one of it (`999.1.1.1` becomes `231.1.1.1`). The file is read again at `karictl reload`. For a name with a CNAME, KariDNS adds the target's records when it has them.
 
 ## 6. NSD
 
-NSD's zone files are standard master files: they load as they are. `nsd.conf` is converted by hand (the YAML-like `key:` / `pattern:` / `zone:` blocks have no parser here); NSD patterns have no equivalent, so write the statements into every zone (or generate the file).
+Zone files load as they are. `nsd.conf` is converted by hand. NSD patterns have no equivalent: write the statements into every zone.
 
 | NSD (`nsd.conf`) | KariDNS |
 |---|---|
-| `server: ip-address: 192.0.2.1@53` | `listen-on port 53 { 192.0.2.1; };` |
-| `zonesdir`, `username`, `pidfile`, `logfile` | `directory`, `user` / `group`, `pid-file`, a `logging` channel with `file` |
-| `hide-version: yes`, `identity:` | `version none;`, `server-id "ns1";` |
+| `ip-address: 192.0.2.1@53` | `listen-on port 53 { 192.0.2.1; };` |
+| `zonesdir`, `username`, `pidfile`, `logfile` | `directory`, `user` and `group`, `pid-file`, a `logging` channel |
+| `hide-version: yes`, `identity:` | `version none;`, `server-id` |
 | `rrl-ratelimit: 200` | `rate-limit { responses-per-second 200; };` |
-| `key: name algorithm secret` | `key "name" { algorithm hmac-sha256; secret "..."; };` |
-| `zone: name zonefile` | `zone "name" { type primary; file "..."; };` |
-| `provide-xfr: 192.0.2.10 key` | `allow-transfer { 192.0.2.10; key "key"; }; transfer-acl-match all;` (NSD needs both; without `transfer-acl-match all` either one lets a client in) |
+| `key:` | `key "name" { algorithm ...; secret "..."; };` |
+| `provide-xfr: 192.0.2.10 key` | `allow-transfer { 192.0.2.10; key "key"; }; transfer-acl-match all;` (NSD wants both; without `transfer-acl-match all` either one is enough) |
 | `notify: 192.0.2.10 key` | `notify explicit; also-notify { 192.0.2.10 key "key"; };` |
 | `request-xfr: AXFR 192.0.2.53 key` | `type secondary; primaries { 192.0.2.53 key "key"; };` |
-| `allow-notify: 192.0.2.53 key` | the address and key of `primaries` are accepted; more with `allow-notify { ...; };` |
+| `allow-notify:` | the `primaries` are allowed; more with `allow-notify` |
 | `outgoing-interface` | `transfer-source`, `notify-source` |
-| `catalog: consumer` | `catalog-zones { zone "<name>"; };` in `options`; `catalog: producer`: none for zone files, write the catalog zone file yourself (section 1); in a database, [catalog zones](karidns-dbloader.md) are made from the PowerDNS `PRODUCER` rows |
-| `pattern:`, `include-pattern:` | none: repeat the statements, or `include` a file per zone |
-| `nsd-control reload`, `reconfig`, `notify`, `transfer` / `force_transfer`, `zonestatus`, `stats`, `status`, `stop` | `karictl reload`, `reconfig`, `notify`, `retransfer`, `zonestatus`, `stats`, `status`, `stop` |
-| `nsd-control addzone` / `delzone` | edit the configuration, `karictl reconfig` |
+| `catalog: consumer` / `producer` | `catalog-zones` / write the catalog zone yourself |
+| `nsd-control reload`, `reconfig`, `notify`, `transfer`, `zonestatus`, `stats`, `stop` | `karictl reload`, `reconfig`, `notify`, `retransfer`, `zonestatus`, `stats`, `stop` |
 
 ```nsd-conf
 server:
     ip-address: 192.0.2.1@53
-    zonesdir: "/etc/nsd/zones"
+    zonesdir: "/usr/local/etc/nsd/zones"
     hide-version: yes
     rrl-ratelimit: 200
 key:
     name: "xfer-key"
     algorithm: hmac-sha256
     secret: "bWlncmF0aW9uLWV4YW1wbGUta2V5LTMyLWJ5dGVzIQ=="
-pattern:
-    name: "to-secondary"
-    notify: 192.0.2.10 xfer-key
-    provide-xfr: 192.0.2.10 xfer-key
 zone:
     name: "example.com"
     zonefile: "example.com.zone"
-    include-pattern: "to-secondary"
+    notify: 192.0.2.10 xfer-key
+    provide-xfr: 192.0.2.10 xfer-key
 zone:
     name: "example.org"
     request-xfr: AXFR 192.0.2.53 xfer-key
@@ -300,9 +464,8 @@ options {
     listen-on { 192.0.2.1; };
     version none;
     rate-limit { responses-per-second 200; };
+    additional-from-auth in-domain;     # as NSD answers
 };
-key "karictl" { algorithm hmac-sha256; secret "cmFuZG9tLWNvbnRyb2wta2V5LWV4YW1wbGUtMzJi"; };
-control-channel { keys { "karictl"; }; };
 key "xfer-key" { algorithm hmac-sha256; secret "bWlncmF0aW9uLWV4YW1wbGUta2V5LTMyLWJ5dGVzIQ=="; };
 zone "example.com" {
     type primary;
@@ -318,29 +481,28 @@ zone "example.org" {
 };
 ```
 
-Differences that bite: NSD answered ANY with the SOA alone, KariDNS gives `HINFO "RFC8482" ""` (TCP) or TC=1 (UDP); the NSD defaults for authority and glue match KariDNS's `minimal-responses no`, so no setting is needed (the answers for the zone of section 3 were identical, ANY apart); a secondary's data is in the zone store, not in a zone file; the same zone was transferred from NSD with the TSIG key by a KariDNS secondary.
+Differences that bite: NSD answers ANY with the SOA; KariDNS with `HINFO "RFC8482" ""` over TCP and TC over UDP. Without `additional-from-auth in-domain;` KariDNS also adds the addresses of name servers that are in another of its zones.
 
 ## 7. Knot DNS
 
-Knot's zone files are standard master files. Its `knot.conf` (YAML) is converted by hand; `template` has no equivalent (repeat the statements per zone or `include` a file). The Knot syntax below is from its manual (3.4); it was not run here.
+Zone files load as they are. `knot.conf` is converted by hand; `template` has no equivalent.
 
 | Knot (`knot.conf`) | KariDNS |
 |---|---|
-| `server: listen: 192.0.2.1@53`, `user: knot:knot`, `rundir` | `listen-on port 53 { 192.0.2.1; };`, `user` and `group`, `pid-file` |
-| `key: id, algorithm, secret` | `key "id" { algorithm ...; secret "..."; };` |
-| `remote: id, address, key` and `zone: master: remote` | `primaries { 192.0.2.53 key "id"; };` on a `type secondary` zone |
-| `zone: notify: remote` | `also-notify { 192.0.2.10 key "id"; };` |
-| `acl: action: transfer` (`address`, `key`) | `allow-transfer { 192.0.2.10; key "id"; }; transfer-acl-match all;` (in the Knot manual each of `address` and `key` that is written has to match; the manual does not spell out the combination) |
-| `acl: action: notify` | `allow-notify { 192.0.2.53; };` (the addresses of `primaries` are accepted too) |
-| `acl: action: update` | `allow-update { key "id"; };` (in memory only: section 1) |
-| `zone: domain, file, storage` | `zone "domain" { type primary; file "..."; };`, `directory` |
-| `mod-rrl: rate-limit, slip, whitelist` | `rate-limit { responses-per-second N; slip N; exempt-clients { ...; }; };` |
-| `zone: catalog-role: interpret` | `catalog-zones { zone "<name>"; };` in `options`; `generate` / `member` (producing a catalog): none, write the catalog zone file yourself (section 1) |
-| `log: target, any: info` | `logging { channel c { syslog daemon; severity info; }; category default { c; }; };` |
-| `dnssec-signing: on`, `policy` | none (section 1: sign with `dnssec-signzone`, or keep Knot as the signing primary and KariDNS as its secondary) |
-| `knotc zone-reload`, `zone-notify`, `zone-retransfer` / `zone-refresh`, `zone-status`, `stats`, `stop` | `karictl reload <zone>`, `notify`, `retransfer`, `zonestatus`, `stats`, `stop` |
-| `knotc conf-begin`, `conf-set`, `conf-commit` | edit `karidns.conf`, `karicheck conf`, `karictl reconfig` |
-| `zonefile-load`, `journal`, `zonefile-sync` (the secondary's zone file and journal) | the zone store keeps secondary copies; no journal for updates |
+| `server: listen`, `user`, `rundir` | `listen-on`, `user` and `group`, `pid-file` |
+| `key:` | `key "id" { ... };` |
+| `remote:` with `zone: master` | `primaries { address key "id"; };` on a `type secondary` zone |
+| `zone: notify` | `also-notify { address key "id"; };` |
+| `acl: action: transfer` with `address` and `key` | `allow-transfer { address; key "id"; }; transfer-acl-match all;` (Knot wants both) |
+| `acl: action: notify` | `allow-notify` (the `primaries` are allowed too) |
+| `acl: action: update` | `allow-update` (in memory only) |
+| `mod-rrl: rate-limit, slip, whitelist` | `rate-limit { responses-per-second N; slip N; exempt-clients { ...; }; };` (not the same algorithm) |
+| `zone: catalog-role: interpret` | `catalog-zones { zone "<name>"; };` |
+| `catalog-role: generate` / `member` | none: write the catalog zone yourself |
+| `log:` | `logging { }` |
+| `dnssec-signing: on` | Knot stays the signing primary and KariDNS is its secondary, or `karidns-signzone` |
+| `knotc zone-reload`, `zone-notify`, `zone-retransfer`, `zone-status`, `stats`, `stop` | `karictl reload <zone>`, `notify`, `retransfer`, `zonestatus`, `stats`, `stop` |
+| `knotc conf-begin` ... `conf-commit` | edit `karidns.conf`, `karicheck conf`, `karictl reconfig` |
 
 ```knot-conf
 server:
@@ -364,12 +526,11 @@ acl:
     action: transfer
 zone:
   - domain: example.com
-    file: /var/lib/knot/example.com.zone
+    file: /usr/local/etc/knot/example.com.zone
     notify: secondary1
     acl: to-secondary1
   - domain: example.org
     master: primary1
-    acl: [to-secondary1]
 ```
 
 ```karidns-conf
@@ -378,9 +539,10 @@ options {
     user "karidns";
     group "karidns";
     listen-on { 192.0.2.1; };
+    minimal-responses no-auth;      # as Knot answers
+    minimal-any rrset;              # one RRset, as Knot
+    answer-rrsig-queries yes;       # Knot answers them
 };
-key "karictl" { algorithm hmac-sha256; secret "cmFuZG9tLWNvbnRyb2wta2V5LWV4YW1wbGUtMzJi"; };
-control-channel { keys { "karictl"; }; };
 key "xfer-key" { algorithm hmac-sha256; secret "bWlncmF0aW9uLWV4YW1wbGUta2V5LTMyLWJ5dGVzIQ=="; };
 zone "example.com" {
     type primary;
@@ -395,15 +557,15 @@ zone "example.org" {
 };
 ```
 
-Differences that bite: a Knot zone file that Knot signs automatically must be signed before KariDNS reads it; Knot's `zonefile-load: difference` and journal-based DDNS are not available; Knot defaults for answers (authority and glue, ANY) were not compared with KariDNS here, so run the comparison of section 2.
+With these settings the answers were the same, except that the one RRset of an ANY answer can be another one. Knot's journal, and zone contents built from differences (`zonefile-load: difference`), have no equivalent.
 
 ## 8. What is missing, in one list
 
-No recursion and no validation; no signing of any kind; no DoH, DoQ, no zone transfer in over TLS; dynamic updates are not persistent; no generated catalog zones from zone files (a hand-written one is served; a PowerDNS database makes them); no statistics channel (`karictl stats` instead); no `rndc`-style runtime `addzone` / `delzone` / `freeze`; no RPZ, DNS64 or `rrset-order`; PowerDNS LUA records are not run; no patterns or templates in the configuration (database zones have profiles).
+No recursion and no validation; no signing in the server; no DoH and no DoQ; no zone transfer in over TLS; dynamic updates are not kept; no catalog zone made from the zones of the configuration; no HTTP statistics; no adding or removing of a zone without a change of the configuration or the database; no RPZ, DNS64 or `rrset-order`; no LUA records; no patterns or templates in the configuration (database zones have profiles).
 
 ## SEE ALSO
 
-[karidns(8)](karidns.md), [karicheck(8)](karicheck.md), [karictl(8)](karictl.md), [karidns-dbloader(8)](karidns-dbloader.md), [karidns-zone(8)](karidns-zone.md), [dag_replay(1)](dag_replay.md), [UPGRADING.md](UPGRADING.md).
+[karidns(8)](karidns.md), [karicheck(8)](karicheck.md), [karictl(8)](karictl.md), [karidns-signzone(8)](karidns-signzone.md), [karidns-signer(8)](karidns-signer.md), [karidns-dbloader(8)](karidns-dbloader.md), [karidns-zone(8)](karidns-zone.md), [dag_replay(1)](dag_replay.md), [UPGRADING.md](UPGRADING.md).
 
 ---
 
