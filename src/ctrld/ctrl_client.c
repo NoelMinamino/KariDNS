@@ -226,20 +226,46 @@ int cl_key_save(client_t *cl) {
     return CL_LOCAL;
 }
 
-int cl_key_load(client_t *cl, bool make) {
+static int key_read(client_t *cl) {
     uint8_t *b;
     size_t n;
     int rc = st_read(cl->dir, "client.key", ST_KEY_LEN, &b, &n);
-    if (rc == CTL_OK) {
-        rc = st_key_get(cl->c, b, n, ST_CLIENT_KEY, &cl->key);
-        st_free(b, n);
-    } else if (rc == CTL_ERR_NOT_FOUND && make) {
+    if (rc != CTL_OK) return rc;
+    rc = st_key_get(cl->c, b, n, ST_CLIENT_KEY, &cl->key);
+    st_free(b, n);
+    return rc;
+}
+
+/* The first key.  Under a lock: two processes that both find none would make two, and one of them would go on with a key that is on no disk.  *said: why it did not work */
+static int key_make(client_t *cl, bool *said) {
+    int rc;
+    while ((rc = flock(cl->dir, LOCK_EX)) != 0 && errno == EINTR) { }
+    if (rc != 0) {
+        cl_say("the state directory cannot be locked: %s", strerror(errno));
+        *said = true;
+        return CTL_ERR_IO;
+    }
+    rc = key_read(cl);                           /* (another process may have been faster) */
+    if (rc == CTL_ERR_NOT_FOUND) {
         rc = ctl_rand(cl->key.seed, sizeof(cl->key.seed));
-        if (rc == CTL_OK && cl_key_save(cl) != CL_OK) return CL_LOCAL;
-    } else if (rc == CTL_ERR_NOT_FOUND) {
+        if (rc == CTL_OK && cl_key_save(cl) != CL_OK) {
+            *said = true;
+            rc = CTL_ERR_IO;
+        }
+    }
+    (void)flock(cl->dir, LOCK_UN);
+    return rc;
+}
+
+int cl_key_load(client_t *cl, bool make) {
+    bool said = false;
+    int rc = key_read(cl);
+    if (rc == CTL_ERR_NOT_FOUND && !make) {
         cl_say("there is no client.key in the state directory: `karidns-ctrl enroll` or `karidns-ctrl keygen` makes one");
         return CL_LOCAL;
     }
+    if (rc == CTL_ERR_NOT_FOUND) rc = key_make(cl, &said);
+    if (said) return CL_LOCAL;
     if (rc == CTL_OK) rc = ctl_sig_from_seed(cl->c, cl->key.seed, &cl->own[0]);
     if (rc == CTL_OK && cl->key.have_next) rc = ctl_sig_from_seed(cl->c, cl->key.next, &cl->own[1]);
     if (rc != CTL_OK) {
@@ -432,7 +458,9 @@ int cl_sandbox(client_t *cl) {
 }
 
 static void net_send(client_t *cl, const uint8_t *d, size_t len) {
-    if (send(cl->sock, d, len, 0) < 0 && errno == ECONNREFUSED) cl->refused++;      /* an ICMP error; what else fails is repeated like a lost datagram */
+    if (send(cl->sock, d, len, 0) >= 0) return;
+    if (errno == ECONNREFUSED) cl->refused++;    /* an ICMP error; what else fails is repeated like a lost datagram */
+    else if (errno == EMSGSIZE) cl->too_large++;
 }
 
 static void send_cb(void *arg, const ctl_addr_t *to, const ctl_addr_t *from, const uint8_t *d, size_t len) {
@@ -561,7 +589,8 @@ void cl_no_answer(const client_t *cl) {
     char a[64];
     addr_text(&cl->p.addr, a);
     cl_say("no answer from %s: wrong address or port, firewall, clock off by more than the window (%u s), key unknown or revoked, or the server is down.  The log of the server may say more%s", a,
-           (unsigned)(CTL_CLOCK_WINDOW / CTL_SEC), cl->refused ? ".  (ICMP errors came: perhaps nothing listens on this port; anybody can send such an error)" : "");
+           (unsigned)(CTL_CLOCK_WINDOW / CTL_SEC),
+           cl->too_large ? ".  (The datagrams are too large for the way to it: they need an MTU of 1228, 1248 with IPv6, and are never fragmented)" : cl->refused ? ".  (ICMP errors came: perhaps nothing listens on this port; anybody can send such an error)" : "");
 }
 
 static bool pump_end(client_t *cl) {

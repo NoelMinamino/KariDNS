@@ -88,7 +88,7 @@ for _a in n ''; do
 done
 tty_enroll web2; client_enroll web2 40; kari_wait_log "$W/tty.out" 'Approve? \[y/N\]' 10 && kari_wait_log "$W/client.out" 'Fingerprint of this host' 10
 _f1=$(sed -n 's/.*Fingerprint of this host: //p' "$W/client.out")
-pkill -9 -f "remote enroll --name web2" ; hang_up
+kill -9 $(pgrep -P "$EPID"); hang_up      # (the karictl below script(1), and no other)
 remote show | grep -q '^enrollment-peer *web2' && pass "a lost terminal: the enrollment waits" || fail "a lost terminal: $(remote show | grep enroll)"
 remote approve web2 "0000 0000 0000 0000 0000 0000 0000 0000" > "$W/a.out" 2>&1 && fail "approve with another fingerprint" || pass "approve with another fingerprint is refused ($(cat "$W/a.out"))"
 remote approve web2 "$_f1" > "$W/a.out" 2>&1; wait $CL && remote peers | grep -q '^web2' && pass "approve with the right one" || fail "approve: $(cat "$W/a.out" "$W/client.out")"

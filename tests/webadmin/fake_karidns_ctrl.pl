@@ -6,11 +6,14 @@
 #
 # What the servers answer is in the directory $FAKE_KARIDNS_CTRL:
 #   answers.json    { "SERVER/OP/ZONE": {...}, "SERVER/OP": {...}, "OP": {...} }: the first one that is there; {"status":"ok","data":{...},"text":"...","code":"..."}.
-#                   Without one: status ok.  SERVER is the "name" of the profile.  An obspage has its rows in "data":{"rows":[...]} and gets pages of 128, or of "page" rows
+#                   Without one: status ok, and for hello, status, store and stats the members of a server that has just started (%NEW).  SERVER is the "name" of the profile.  An
+#                   obspage has its rows in "data":{"rows":[...]} and gets pages of 128, or of "page" rows; a row gets the members that a server gives and it does not have
 #   silent          the names of servers that do not answer (one per line)
+#   hold            how many seconds the answers take after the requests were sent; not longer than --timeout, and then they are lost
+#   fpr             the fingerprint of the key of this host; a profile of another key is refused then
 #   next.SERVER     {"pk":"...","locator":"..."}: the server offers this next key, and takes the confirmation of it into acked.SERVER
 #   code            what `enroll` accepts as a code
-#   enroll          "wait": `enroll` ends before the approval (status 1)
+#   enroll          "wait": `enroll` ends before the approval (status 9); "no": root says no (status 1)
 #   requests.jsonl  written: one line per request that was "sent", with "server"
 use strict;
 use warnings;
@@ -71,6 +74,20 @@ my %SERIAL = map { $_ => 1 } qw(reload-zone notify retransfer rollback);
 my %OP = map { $_ => 1 } keys %ZONE, keys %CHANGE, qw(hello result status obspage dbstatus store ipcstats plugins);
 my %TYPE = (id => 's', op => 's', zone => 's', view => 's', force => 'b', local => 'b', if_serial => 'n', pattern => 's', limit => 'n', cursor => 's', all => 'b', request_id => 's',
     if_instance => 's', query_request_id => 's');
+
+# what a server without anything to do says (28db17bf, the counters that are 0 left out where there are many)
+my %NEW = (
+    hello => { 'rpc-version' => 1, 'server-time-us' => 1798313234654306, 'server-name' => 'ns.example.test', 'peer-name' => 'webadmin', rights => 'read,reload,reload-zone,reconfig,retransfer' },
+    status => { version => '0.8.0', hostname => 'ns.example.test', os => 'FreeBSD', os_release => '15.1-RELEASE', machine => 'amd64', config_file => '/usr/local/etc/karidns/karidns.conf', boot_time => 1798313233,
+        last_configured_time => 1798313233, zones => 0, worker_threads => 1, frontend_alive => JSON::PP::true, query_logging => JSON::PP::false, zone_bytes_other_resident => 6176, db_state => 'none', db_start_ms => 0,
+        db_zones_unread => 0, store_fill => 'none', store_fill_since => 0, ctrl_sessions => 1, ctrl_handshakes => 3, ctrl_drop_time => 0 },
+    store => { schema => 1, store_time_unix => 1798313234, store_state => 'none', store_attach_count => 0, store_memory_level => 'ok', store_entries_available => 0 },
+    stats => { zones => 0, queries_udp => 0, queries_tcp => 0, responses_noerror => 0, alerts_active => 0, alerts_zones => 0, alerts_check_us => 0, alerts_build_us => 0 },
+    dbstatus => { state => 'none', start_ms => 0, zones_unread => 0, start_dropped => 0 },
+);
+my %ROW = (view => '__default__', role => 'primary', serial => 0, last_transfer_time => 0, queries_udp => 0, queries_tcp => 0, map { $_ => 0 } qw(responses_noerror responses_nxdomain responses_servfail
+    responses_refused nodata_responses edns_queries dnssec_ok_queries ecs_queries rrl_dropped rrl_slipped notify_sent notify_acknowledged transfers_in_axfr transfers_in_ixfr transfers_in_failures
+    wirecache_hit wirecache_miss));
 
 sub has_member {
     my ($op, $k) = @_;
@@ -173,7 +190,7 @@ sub answer {
     my @key = ("$p->{name}/$q->{op}", $q->{op});
     unshift @key, "$p->{name}/$q->{op}/$q->{zone}" if defined $q->{zone};
     my ($a) = grep { defined } map { $answers->{$_} } @key;
-    $a //= {};
+    $a //= $NEW{$q->{op}} ? { data => $NEW{$q->{op}} } : {};
     my %line = (id => dec($q->{id}), op => $q->{op}, status => $a->{status} // 'ok', request_id => $q->{request_id}, instance => $instance);
     for my $k (qw(text code)) { $line{$k} = $a->{$k} if exists $a->{$k} }
     if ($q->{op} ne 'obspage' || $line{status} ne 'ok') {
@@ -187,7 +204,7 @@ sub answer {
     my $left = $q->{limit} // ($q->{all} ? 100000 : $page);
     while (1) {
         my $n = $page < $left ? $page : $left;
-        my @r = map { $rows->[$_] } grep { $_ < @$rows } $at .. $at + $n - 1;
+        my @r = map { +{ %ROW, %{ $rows->[$_] } } } grep { $_ < @$rows } $at .. $at + $n - 1;
         $at += @r;
         $left -= @r;
         my $rest = $at < @$rows;
@@ -235,6 +252,10 @@ sub call {
         push @q, $q;
     }
     local_error('standard input has no request: one JSON object per line is expected') if !@q;
+    if (defined(my $own = slurp("$DIR/fpr"))) {
+        chomp $own;
+        local_error("the profile of $p->{name} belongs to another key than the one in client.key") if lc $p->{key_fpr} ne $own;
+    }
     if (grep { $_ eq $p->{name} } split /\s+/, slurp("$DIR/silent") // '') {
         print STDERR "karidns-ctrl: no answer from $p->{addr}: wrong address or port, firewall, clock off by more than the window (120 s), key unknown or revoked, or the server is down\n";
         print $J->encode({ id => dec($_->{id}), op => $_->{op}, status => 'no-answer', request_id => $_->{request_id}, text => 'no session with the server; nothing was sent' }), "\n" for @q;
@@ -261,20 +282,31 @@ sub call {
         $p->{approved} = JSON::PP::true;
         profile_out($p, $o->{'--profile-out-fd'}, $disk);
     }
-    my $answers = eval { $J->decode(slurp("$DIR/answers.json") // '{}') } // local_error("answers.json: $@");
-    my $instance = substr(unpack('H*', $p->{name}) . '0' x 32, 0, 32);
-    my $bad = 0;
     for my $q (@q) {
         open my $log, '>>', "$DIR/requests.jsonl" or local_error("requests.jsonl: $!");
         flock $log, LOCK_EX;
         print $log $J->encode({ (map { $_ => dec($q->{$_}) } keys %$q), server => $p->{name} }), "\n";
         close $log;
+    }
+    if (my $hold = slurp("$DIR/hold")) {
+        my $limit = $o->{'--timeout'} // 15;
+        select undef, undef, undef, $hold < $limit ? $hold : $limit;
+        if ($hold >= $limit) {
+            print $J->encode({ id => dec($_->{id}), op => $_->{op}, status => 'lost', request_id => $_->{request_id}, text => 'the session ended after the request had been sent; its outcome is not known' }), "\n" for @q;
+            return 1;
+        }
+    }
+    my $answers = eval { $J->decode(slurp("$DIR/answers.json") // '{}') } // local_error("answers.json: $@");
+    my $instance = substr(unpack('H*', $p->{name}) . '0' x 32, 0, 32);
+    my $bad = 0;
+    for my $q (@q) {
         $bad = 1 if !answer($p, $q, $answers, $instance);
     }
     return $bad;
 }
 
-sub key_fpr { return '0123456789abcdef' x 2 }
+sub key_fpr { my $f = slurp("$DIR/fpr") // '0123456789abcdef' x 2; chomp $f; return $f }
+sub key_line { return 'Key fingerprint of this host: ' . join(' ', unpack '(A4)8', key_fpr()) . "\n" }
 
 sub enroll {
     my $o = options([qw(--server --name --profile-out-fd --state-dir --timeout)], @_);
@@ -285,6 +317,7 @@ sub enroll {
     $a .= ':954' if $a !~ /[\].0-9]:[0-9]+\z/;
     local_error("$o->{'--server'} is not an address") if $a !~ /^(?:[0-9]{1,3}(?:\.[0-9]{1,3}){3}|\[[0-9a-f:.]+\]):[0-9]{1,5}\z/i;
     my $dir = state_dir($o);
+    print key_line();
     my $code = <STDIN> // '';
     my $want = slurp("$DIR/code") // '';
     s/[ \n-]//g for $code, $want;
@@ -302,9 +335,14 @@ sub enroll {
     }
     profile_out($p, $o->{'--profile-out-fd'}, $disk);
     print 'Waiting for approval on the server.  Fingerprint of this host: ' . join(' ', unpack '(A4)8', key_fpr()) . "\n";
-    if ((slurp("$DIR/enroll") // '') =~ /wait/) {
+    my $root = slurp("$DIR/enroll") // '';
+    if ($root =~ /no/) {
         print STDERR "karidns-ctrl: the server did not approve this host, or the enrollment window has closed\n";
         return 1;
+    }
+    if ($root =~ /wait/) {
+        print STDERR "karidns-ctrl: there was no decision in time.  If this host is approved later, `karidns-ctrl call --server $name` will work; if not, enroll it again\n";
+        return 9;
     }
     $p->{approved} = JSON::PP::true;
     profile_out($p, $o->{'--profile-out-fd'}, $disk);
@@ -323,7 +361,7 @@ if ($cmd eq 'keygen') {
         print $h "\0" x 2592;
         close $h;
     }
-    print 'Key fingerprint of this host: ' . join(' ', unpack '(A4)8', key_fpr()) . "\nOn the server: karictl remote enroll --name $o->{'--name'} --allow read --expect-fingerprint " . key_fpr() . "\n";
+    print key_line() . "On the server: karictl remote enroll --name $o->{'--name'} --allow read --expect-fingerprint " . key_fpr() . "\n";
     exit 0;
 }
 local_error('unknown command') if $cmd ne 'call' && $cmd ne 'enroll';
