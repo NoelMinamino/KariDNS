@@ -10130,6 +10130,9 @@ static void test_batch4_policy(void) {
     g_order_n = 0;
     xfr_run_primaries(3, order_fn, b, &r);
     assert(g_order_n == 3 && r.transferred_idx == -1 && r.uptodate == 2 && r.failed == 1 && r.tried == 3);
+    int late[] = {XFR_R_FAILED, XFR_R_DEFERRED, XFR_R_BEHIND, XFR_R_DEFERRED};
+    xfr_run_primaries(4, order_fn, late, &r);
+    assert(r.deferred == 2 && r.later == (1u << 1 | 1u << 3) && r.tried == 2);
     /* behind -> next, then the transfer from the one that is ahead */
     int c[] = {XFR_R_BEHIND, XFR_R_UPTODATE, XFR_R_TRANSFERRED};
     g_order_n = 0;
@@ -10274,6 +10277,29 @@ static void test_batch4_failover_and_sources(void) {
     pthread_join(th, NULL);
     assert(g_conn_n == 0);
     assert(atomic_load(&entry.next_check) >= before + 1 && atomic_load(&entry.next_check) <= time(NULL) + 2);
+    /* 0.8 A3: one has failed and the other is at its limit: the next refresh waits for the retry time, or (the tick) until the second can be asked, 10 s at least.  Nothing is kept when none was put off */
+    for (int round = 0; round < 2; round++) {
+        const time_t retry_at = time(NULL) + 600;
+        atomic_store(&entry.is_transferring, true);
+        atomic_store(&entry.next_check, retry_at);
+        ctx = calloc(1, sizeof(axfr_bg_ctx_t));
+        strlcpy(ctx->domain, "fo.example.", sizeof(ctx->domain));
+        ctx->entry = &entry;
+        ctx->has_eff = true;
+        ctx->per_ns_limit = 1;
+        ctx->nprim = round ? 1 : 2;
+        strlcpy(ctx->prim[0].ip, "192.0.2.8", sizeof(ctx->prim[0].ip));
+        strlcpy(ctx->prim[1].ip, "192.0.2.9", sizeof(ctx->prim[1].ip));
+        ctx->prim[0].port = ctx->prim[1].port = 53;
+        ctx->prim[0].via.way = ctx->prim[1].via.way = PEER_PLAIN;
+        g_mock_broker_qn = g_mock_broker_qi = 0;           /* (no connection) */
+        before = time(NULL);
+        assert(pthread_create(&th, NULL, axfr_bg_thread_func, ctx) == 0);
+        pthread_join(th, NULL);
+        assert(atomic_load(&entry.next_check) == retry_at);
+        assert(atomic_load(&zone_xr(&entry)->xfr_later) == (round ? 0u : 2u));
+        assert(round || (atomic_load(&zone_xr(&entry)->xfr_later_at) >= before + 10 && atomic_load(&zone_xr(&entry)->xfr_later_at) <= time(NULL) + 10));
+    }
     xfr_ns_release(&busy);
 
     /* 0.8 A3: a primary whose copy lost how it is reached, and one with tls, are not connected to; the next one is asked */

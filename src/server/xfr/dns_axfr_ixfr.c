@@ -174,7 +174,10 @@ void xfr_run_primaries(int n, xfr_try_fn fn, void *arg, xfr_run_t *out) {
       case XFR_R_TRANSFERRED: out->transferred_idx = i; break;
       case XFR_R_UPTODATE: out->uptodate++; break;
       case XFR_R_BEHIND: out->behind++; break;
-      case XFR_R_DEFERRED: out->deferred++; break;
+      case XFR_R_DEFERRED:
+        out->deferred++;
+        out->later |= 1u << i;
+        break;
       default: out->failed++; break;
     }
     if (r == XFR_R_TRANSFERRED) break;
@@ -2346,6 +2349,8 @@ static int xfr_try_primary(void *arg, int idx) {
   return r;
 }
 
+#define XFR_LATER_S 10        /* a primary that was put off is asked again after this at the earliest, when others have failed (each of these tries asks them too) */
+
 void *axfr_bg_thread_func(void *arg) {
   dns_thread_name("kd-axfrbg");
   atomic_fetch_add_explicit(&g_xfers_running, 1, memory_order_relaxed);
@@ -2365,6 +2370,13 @@ void *axfr_bg_thread_func(void *arg) {
     if (run.tried > 0 && run.failed == run.tried) {
       ZONE_OBS_ADD(ctx->entry, xfer_failed, 1);       /* (the zone has an extension: a refresh is of a secondary) */
       atomic_fetch_add_explicit(&g_xfer_failed_total, 1, memory_order_relaxed);
+    }
+    /* The ones that were asked have failed, and others could not be asked yet: those have the zone, perhaps.  The next refresh is at the retry time, or before that when one of them can be asked (the tick) */
+    const uint32_t later = run.tried > 0 && run.transferred_idx < 0 && run.uptodate == 0 && !ctx->outdated ? run.later : 0;
+    zone_x_t *const lx = later ? zone_x_need(ctx->entry) : zone_x(ctx->entry);
+    if (lx) {
+      atomic_store_explicit(&lx->xfr_later_at, time(NULL) + XFR_LATER_S, memory_order_relaxed);
+      atomic_store_explicit(&lx->xfr_later, later, memory_order_relaxed);
     }
     if ((run.tried == 0 && run.deferred > 0) || (ctx->outdated && run.transferred_idx < 0 && run.uptodate == 0)) {
       /* every primary was at its transfers-per-ns quota: look again at the next tick instead of waiting for the retry time */

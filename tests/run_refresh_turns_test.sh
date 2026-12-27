@@ -3,6 +3,7 @@
 #   1  karidns-tls does not run: the zones whose primaries have a `tls` wait, and those of a primary in clear text are fetched at once.  One that has both kinds is fetched from the second
 #   2  a primary that takes connections and says nothing is at its transfers-per-ns: the zones of the other one are fetched at once
 #   3  karidns-tls does not run: the NOTIFYs for three targets with a `tls` wait, and a target in clear text hears of all zones as notify-rate allows
+#   4  a zone with a dead primary in clear text in front of one with a `tls`, and karidns-tls comes only later: it is fetched soon after that, not at the retry time (needs the openssl command)
 # (Before, each of the 300 took a share of serial-query-rate, 20 a second, once a second, only to be put off: 287 s until the 5 were there.  And the NOTIFYs the same of notify-rate.)
 # SKIP (exit 0) without perl or ::1.  Parts 1 and 3 need FreeBSD.  About a minute.
 set -u
@@ -11,6 +12,7 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$DIR/lib_proc.sh"
 ROOT="$DIR/.."
 KARIDNS="${KARIDNS:-$ROOT/karidns}"
+TLSBIN="${TLSBIN:-$ROOT/karidns-tls}"
 KARICTL="${KARICTL:-$ROOT/karictl}"
 DAG="${DAG:-$ROOT/dag}"
 perl -MSocket=:all -e 'my $s; socket($s, AF_INET6, SOCK_DGRAM, 0) && bind($s, pack_sockaddr_in6(0, inet_pton(AF_INET6, "::1"))) or exit 1' 2>/dev/null || { echo "SKIP: no perl or no ::1"; exit 0; }
@@ -20,7 +22,7 @@ W="$(mktemp -d "${TMPDIR:-/tmp}/karidns-turn.XXXXXX")" || exit 1
 chmod 755 "$W"; mkdir "$W/s"
 USER_OPT=""
 [ "$(id -u)" -eq 0 ] && { USER_OPT='user "nobody"; group "nobody";'; chown nobody "$W/s"; }
-P=$(kari_port 1 16401); S=$(kari_port 2 16402); M=$(kari_port 3 16403); H=$(kari_port 4 16404)
+P=$(kari_port 1 16401); S=$(kari_port 2 16402); M=$(kari_port 3 16403); H=$(kari_port 4 16404); PT=$(kari_port 5 16405); DEAD=$(kari_port 6 16406)
 SECRET="cDEwLWFjbC10ZXN0LWNvbnRyb2wta2V5LXNlY3JldA=="
 PPID_=""; SPID=""; TGT=""; FAILS=0
 pass() { echo "PASS: $*"; }
@@ -38,9 +40,15 @@ answers() { "$DAG" @127.0.0.1 -p "$1" nothing.test SOA +short +nohexdump +time=1
 zone_file() { printf '$TTL 60\n@ IN SOA ns h %s 3600 600 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n' "$1" > "$W/z.n"; mv "$W/z.n" "$W/z"; }
 zone_file 1
 echo "key \"karictl\" { algorithm hmac-sha256; secret \"$SECRET\"; };" > "$W/ctl.conf"; chmod 600 "$W/ctl.conf"
-# the primary in clear text
-{ echo "options { directory \"$W/s\"; pid-file \"none\"; $USER_OPT port $P; listen-on { 127.0.0.1; }; listen-on-v6 { none; }; notify no; allow-transfer { 127.0.0.1; }; };"
-  for n in g1 g2 g3 g4 g5 both; do echo "zone \"$n.test\" { type primary; file \"$W/z\"; };"; done; } > "$W/p.conf"
+# the primary: in clear text, and with TLS for part 4
+PTLS=""
+if [ "$(uname -s)" = FreeBSD ] && [ -x "$TLSBIN" ] && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 -subj /CN=p.example.test -keyout "$W/p.key" -out "$W/p.crt" >/dev/null 2>&1; then
+    cp "$TLSBIN" "$W/karidns-tls"; chmod 755 "$W/karidns-tls"; PTLS="listen-on port $PT tls own { 127.0.0.1; }; tls-proxy-path \"$W/karidns-tls\";"
+    echo "tls own { cert-file \"$W/p.crt\"; key-file \"$W/p.key\"; };" > "$W/p.conf"
+else : > "$W/p.conf"; fi
+LATE="l1 l2 l3 l4 l5 l6 l7 l8 l9 l10 l11 l12 l13 l14 l15 l16 l17 l18 l19 l20"
+{ echo "options { directory \"$W/s\"; pid-file \"none\"; $USER_OPT port $P; listen-on { 127.0.0.1; }; $PTLS listen-on-v6 { none; }; notify no; allow-transfer { 127.0.0.1; }; };"
+  for n in g1 g2 g3 g4 g5 both $LATE; do echo "zone \"$n.test\" { type primary; file \"$W/z\"; };"; done; } >> "$W/p.conf"
 "$KARIDNS" -f -c "$W/p.conf" > "$W/p.log" 2>&1 & PPID_=$!
 wait_for 20 answers "$P" || { fail "the primary did not start: $(tail -3 "$W/p.log")"; exit 1; }
 server() { # OPTIONS; the zones: $W/zones
@@ -86,4 +94,13 @@ if [ "$(uname -s)" = FreeBSD ]; then
         fail "NOTIFYs for three targets wait for karidns-tls: the target in clear text has heard of ${n:-no} of $N zones, of the last after ${t:-?} s (at most 20)"
     stop
 fi
+if [ -n "$PTLS" ]; then
+    { echo "tls x { };"; for n in $LATE; do echo "zone \"$n.test\" { type secondary; primaries { 127.0.0.1 port $DEAD; 127.0.0.1 port $PT tls x; }; };"; done; } > "$W/zones"
+    server "tls-proxy-path \"$W/no-tls\";"
+    n_failed() { [ "$(grep -c "to 127.0.0.1 port $DEAD" "$W/s.log")" -ge 20 ]; }
+    wait_for 20 n_failed || fail "the dead primary was not asked: $(grep -c "port $DEAD" "$W/s.log")"
+    cp "$W/karidns-tls" "$W/no-tls.n"; chmod 755 "$W/no-tls.n"; mv "$W/no-tls.n" "$W/no-tls"
+    in_time "a dead primary in front of one with a tls, and karidns-tls comes later: 20 zones" 35 $LATE
+    stop
+else echo "SKIP: part 4 needs FreeBSD, karidns-tls and openssl"; fi
 [ "$FAILS" -eq 0 ] && echo "run_refresh_turns_test: OK" || { echo "run_refresh_turns_test: $FAILS failed"; exit 1; }

@@ -1896,7 +1896,11 @@ void *control_thread_func(void *arg) {
                         /* a request (a NOTIFY, karictl retransfer) that comes while a transfer runs stays set until the refresh after it takes it (BIND: DNS_ZONEFLG_NEEDREFRESH) */
                         const bool force = atomic_load_explicit(&entry->refresh_now, memory_order_acquire);
                         time_t entry_next_check = atomic_load_explicit(&entry->next_check, memory_order_acquire);
-                        if (force || entry_next_check == 0 || (entry_next_check > 0 && now >= entry_next_check)) {
+                        const bool due = force || entry_next_check == 0 || (entry_next_check > 0 && now >= entry_next_check);
+                        /* (or not due, but a primary could not be asked the last time and the others failed) */
+                        const zone_x_t *const lx = zone_xr(entry);
+                        const uint32_t later = due || now < atomic_load_explicit(&lx->xfr_later_at, memory_order_relaxed) ? 0 : atomic_load_explicit(&lx->xfr_later, memory_order_relaxed);
+                        if (due || later) {
                             bool expected = false;
                             if (atomic_compare_exchange_strong_explicit(
                                     &entry->is_transferring, &expected, true,
@@ -1905,7 +1909,7 @@ void *control_thread_func(void *arg) {
                                  * a limit waits for a later tick, with its timers untouched (BIND queues the zone); so does one that no primary can be asked for now */
                                 bool admitted = xfr_counter_acquire(&g_xfr_in_active, xfr_cfg_limit(active, XL_TRANSFERS_IN));
                                 const uint32_t query_rate = xfr_cfg_limit(active, XL_SERIAL_QUERY_RATE);
-                                if (admitted && !(xfr_rl_left(&g_serial_query_rl, query_rate, now) && xfr_can_start(active, snap, entry, slave_zcfg, &tls_way) &&
+                                if (admitted && !(xfr_rl_left(&g_serial_query_rl, query_rate, now) && xfr_can_start(active, snap, entry, slave_zcfg, later, &tls_way) &&
                                                   xfr_rl_take(&g_serial_query_rl, query_rate, now))) {
                                     xfr_counter_release(&g_xfr_in_active);
                                     admitted = false;

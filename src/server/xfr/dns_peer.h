@@ -47,6 +47,8 @@ void peer_done(peer_conn_t *c);
 void peer_close(peer_conn_t *c);
 /* Why peer_read() or peer_send() gave nothing, when that is a matter of TLS: a constant text; NULL: it is not (closed, reset, a time limit).  Until peer_close() */
 const char *peer_end_text(const peer_conn_t *c);
+/* ... it was karidns-tls that has ended: no fault of the peer */
+bool peer_lost_link(const peer_conn_t *c);
 /* How the peer was reached, for a line of the log: "" (clear text), or " over TLS (tls 'x', verified: primary.example.test)", "(tls 'x', verified: 192.0.2.1)", "(tls 'x', not verified)".  It is what
  * karidns-tls says that it checked, not what the configuration wants.  Until peer_close().  *check (or NULL): TLS_CHECK_*, 0 for clear text */
 #define PEER_OVER_MAX 400

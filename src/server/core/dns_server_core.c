@@ -3800,7 +3800,7 @@ static const zone_config_t *xfr_primaries_config(server_config_t *active, zone_d
   return NULL;
 }
 
-bool xfr_can_start(server_config_t *active, zone_db_snapshot_t *snap, const zone_db_entry_t *entry, const zone_config_t *zcfg, int *tls) {
+bool xfr_can_start(server_config_t *active, zone_db_snapshot_t *snap, const zone_db_entry_t *entry, const zone_config_t *zcfg, uint32_t only, int *tls) {
   const zone_config_t *const mcfg = xfr_primaries_config(active, snap, entry, zcfg);
   const catalog_master_t *const cm = mcfg ? NULL : zone_xr(entry)->catalog_master;
   const uint32_t per_ns = xfr_cfg_limit(active, XL_TRANSFERS_PER_NS);
@@ -3810,6 +3810,7 @@ bool xfr_can_start(server_config_t *active, zone_db_snapshot_t *snap, const zone
     const char *const ip = mcfg ? zext(mcfg)->masters[i].ip : cm->ip;
     if (!ip) continue;
     any = true;
+    if (only && !(only >> i & 1)) continue;
     if ((mcfg ? zext(mcfg)->masters[i].via.way : cm->via.way) == PEER_TLS) {
       if (*tls != 0) *tls = !peer_tls_waits(true);
       if (*tls == 0) continue;

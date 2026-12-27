@@ -9272,24 +9272,26 @@ static void test_catalog_member_primary_key_precedence_and_port(void) {
             int tls = -1;
             g_tls_cli.wanted = wanted;
             for (uint32_t k = 0; k < per_ns; k++) assert((!(full & 1) || xfr_ns_acquire(&a1, per_ns)) && (!(full & 2) || xfr_ns_acquire(&a2, per_ns)));
-            assert(xfr_can_start(&lc, NULL, le, lz, &tls) == (!(full & 1) || (!wanted && !(full & 2))));
+            assert(xfr_can_start(&lc, NULL, le, lz, 0, &tls) == (!(full & 1) || (!wanted && !(full & 2))));
             assert(tls == (full & 1 ? !wanted : -1));
+            tls = -1;                                      /* only the one that was put off the last time */
+            assert(xfr_can_start(&lc, NULL, le, lz, 1u << 1, &tls) == (!wanted && !(full & 2)) && xfr_can_start(&lc, NULL, le, lz, 1u << 0, &tls) == !(full & 1) && !xfr_can_start(&lc, NULL, le, lz, 1u << 7, &tls));
             for (uint32_t k = 0; k < per_ns; k++) {
                 if (full & 1) xfr_ns_release(&a1);
                 if (full & 2) xfr_ns_release(&a2);
             }
         }
         int tls = -1;
-        assert(xfr_can_start(&cfg, NULL, e, NULL, &tls) == !wanted);      /* (a catalog member with the copy in its entry, over tls) */
-        assert(xfr_can_start(&cfg, NULL, le, NULL, &tls));                /* no primary: not the matter of this */
+        assert(xfr_can_start(&cfg, NULL, e, NULL, 0, &tls) == !wanted);      /* (a catalog member with the copy in its entry, over tls) */
+        assert(xfr_can_start(&cfg, NULL, le, NULL, 0, &tls));                /* no primary: not the matter of this */
     }
     g_tls_cli.wanted = cli_wanted;
     server_config_t sc;
     assert(parse_named_conf("server 192.0.2.1 { transfers 1; }; zone \"l.example\" { type secondary; primaries { 192.0.2.1; }; };", &sc) == 0);
     int no_tls = -1;
-    assert(per_ns > 1 && xfr_ns_acquire(&a1, 1) && !xfr_can_start(&sc, NULL, le, config_find_zone_any_view(&sc, "l.example."), &no_tls));      /* its server statement allows one */
+    assert(per_ns > 1 && xfr_ns_acquire(&a1, 1) && !xfr_can_start(&sc, NULL, le, config_find_zone_any_view(&sc, "l.example."), 0, &no_tls));      /* its server statement allows one */
     xfr_ns_release(&a1);
-    assert(xfr_can_start(&sc, NULL, le, config_find_zone_any_view(&sc, "l.example."), &no_tls) && no_tls == -1 && !xfr_ns_full("nonsense", 0));
+    assert(xfr_can_start(&sc, NULL, le, config_find_zone_any_view(&sc, "l.example."), 0, &no_tls) && no_tls == -1 && !xfr_ns_full("nonsense", 0));
     free_server_config_fields(&sc);
     xfr_rl_t rl = { 0 };
     assert(xfr_rl_left(&rl, 1, 5) && xfr_rl_take(&rl, 1, 5) && !xfr_rl_left(&rl, 1, 5) && xfr_rl_left(&rl, 1, 6) && !xfr_rl_left(&rl, 0, 5));

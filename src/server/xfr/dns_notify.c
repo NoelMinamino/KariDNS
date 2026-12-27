@@ -70,6 +70,7 @@ typedef struct {
   struct sockaddr_storage dest;
   socklen_t dest_len;
   peer_via_t via;
+  bool lost;             /* karidns-tls has ended once while the answer was waited for: not put back a second time (it could be this peer that ends it) */
   char domain[DNS_NAME_TEXT_SIZE];
   char view[64];
   bool has_src;          /* notify-source(-v6) / the `source` of the also-notify list: the local address the NOTIFY leaves from (the family of dest) */
@@ -365,7 +366,7 @@ int notify_tcp_in_flight(void) { return atomic_load_explicit(&g_notify_tcp_activ
 
 
 /* One TCP attempt for the NOTIFY of p (a private copy): a new ID and signature, a connection from the source address of p (over TLS when p->via says so), the exchange, the
- * checks of the answer.  true = answered (rcode set); false = failed, why says how, and later: nothing was tried. */
+ * checks of the answer.  true = answered (rcode set); false = failed, why says how, and later: nothing was tried, or karidns-tls has ended before the answer. */
 static bool notify_tcp_attempt(notify_pending_t *p, bool known, unsigned *rcode, char *why, size_t whysz, bool *later, peer_fail_t *no, char *over, size_t oversz) {
   memset(no, 0, sizeof(*no));
   *later = false;
@@ -401,6 +402,7 @@ static bool notify_tcp_attempt(notify_pending_t *p, bool known, unsigned *rcode,
   int64_t left = deadline - dns_mono_ms();
   int rc = peer_exchange(conn, p->pkt, p->pkt_len, resp, sizeof(resp), &rlen, left > 0 ? (int)left : 1);
   const char *const tls = peer_end_text(conn);           /* (a peer that wants a certificate says so behind the handshake) */
+  if (rc != NOTIFY_TCP_OK && peer_lost_link(conn) && !p->lost) *later = p->lost = true;
   if (peer_over(conn, NULL)[0]) snprintf(over, oversz, "%s", peer_over(conn, NULL));
   peer_close(conn);
   if (rc != NOTIFY_TCP_OK && tls) *no = (peer_fail_t){ .why = PEER_NO_TLS, .text = tls };
@@ -513,7 +515,7 @@ typedef struct tcp_wait_s {
   uint64_t gen;                     /* of the configuration that it was made from.  Another one is in force: it is made again before it goes out (tcp_wait_again()) */
   int64_t after_ms;                 /* in the list off: until then */
   int tries, timeout_ms;            /* tries: 2 for tcp-only, 1 after UDP (BIND notify_done(), see above) and with `tls` */
-  bool has_src, is_signed;
+  bool has_src, is_signed, lost;
   uint8_t src[16];
   uint16_t pkt_len, secret_len;
   uint8_t b[];                      /* the unsigned message, the secret, then with a NUL each: zone, view, key name, algorithm */
@@ -650,6 +652,7 @@ static tcp_wait_t *tcp_wait_new(const notify_pending_t *p, int tries, uint64_t o
   w->timeout_ms = p->tcp_timeout_ms;
   w->has_src = p->has_src;
   w->is_signed = p->is_signed;
+  w->lost = p->lost;
   memcpy(w->src, p->src, sizeof(w->src));
   w->pkt_len = (uint16_t)p->unsigned_len;
   w->secret_len = (uint16_t)p->key_secret_len;
@@ -833,6 +836,7 @@ static bool notify_tcp_start(tcp_target_t *t, const tcp_wait_t *w, int k) {
   memcpy(p->pkt, w->b, w->pkt_len);
   p->pkt_len = p->unsigned_len = w->pkt_len;
   p->is_signed = w->is_signed;
+  p->lost = w->lost;
   p->gen = w->gen;
   memcpy(p->key_secret, w->b + w->pkt_len, w->secret_len);
   p->key_secret_len = w->secret_len;

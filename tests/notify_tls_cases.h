@@ -93,9 +93,20 @@ static int g_nl_closed;
 /* All that waits for TLS is answered; how many that were, and the zones in the order in which they came */
 static int nl_answer_all(int *zones, int max) {
     int n = 0;
-    for (int i; (i = nl_dial(300)) >= 0; n++) {
+    for (int quiet = 0; quiet < 20;) {                     /* (what is in flight comes, or ends and makes room for others: a busy host takes its time) */
+        const int i = nl_dial(300);
+        if (i < 0) {
+            if (notify_tcp_in_flight() == 0) {
+                notify_retransmit_due(time(NULL));
+                if (notify_tcp_in_flight() == 0) break;
+            }
+            quiet++;
+            continue;
+        }
+        quiet = 0;
+        n++;
         nl_request(i);
-        if (n < max) zones[n] = nl_zone(i);
+        if (n <= max) zones[n - 1] = nl_zone(i);
         nl_answer(i, PB_OK);
         for (; g_nl_closed < atomic_load(&g_peer_n) - 20; g_nl_closed++) {      /* (the other ends of the mock broker) */
             close(atomic_load(&g_peer_fd[g_nl_closed]));
@@ -333,6 +344,16 @@ static void test_peer_tls(void) {
     assert(g_log_tls == 1 && strstr(g_log_tls_line, "karidns-tls has not run for 6") && strstr(g_log_tls_line, " 6 times"));
     g_peer_test_ahead_ms += 61000;                         /* ... also when it is known before that a try is of no use */
     assert(peer_tls_waits(true) && peer_tls_waits(false) && g_log_tls == 2);
+    /* the time begins again when it has run, also when no connection came of that: the peer cannot be reached, or somebody has only looked whether there is a place */
+    for (int round = 0; round < 2; round++) {
+        nl_up();
+        atomic_store(&g_broker_on, 0);
+        assert(round ? !peer_tls_waits(true) : po_is(po_start("named"), PEER_UNREACHABLE, 0));
+        atomic_store(&g_broker_on, 1);
+        nl_down();
+        g_peer_test_ahead_ms += 61000;
+        assert(po_is(po_start("named"), PEER_LATER, TLS_E_LINK) && g_log_tls == 2);
+    }
     nt_teardown();
     peers_reset();
     printf("  -> a connection to a primary over TLS passed.\n");
@@ -538,11 +559,10 @@ static void test_notify_reload_way(void) {
 }
 
 /* What waits for something else than a place of its target holds up nobody: neither the zones that have not been notified yet (they can be what it waits for: a table that is full), nor the others of its target */
-static int nt_serve_all(int *next, const zone_db_entry_t *z) {
+static bool nt_serve_all(int *next, int want) {            /* so many exchanges are answered, however long the host takes, and then no more come */
     uint8_t req[1024];
     int n = 0;
-    (void)z;
-    for (int idle = 0; idle < 60; idle++) {
+    for (int idle = 0; idle < (n < want || notify_tcp_in_flight() != 0 ? 3000 : 60); idle++) {
         for (; *next < atomic_load(&g_peer_n); ++*next, n++, idle = 0) {
             assert(peer_wait(*next) >= 0);
             peer_serve(*next, PB_OK, &nt_key, &nt_wrong, req, sizeof(req));
@@ -550,7 +570,8 @@ static int nt_serve_all(int *next, const zone_db_entry_t *z) {
         usleep(3000);
         notify_retransmit_due(time(NULL));
     }
-    return n;
+    if (n != want) printf("  %d exchanges, not %d\n", n, want);
+    return n == want;
 }
 static void test_notify_put_off(void) {
     printf("[TEST] NOTIFY: what waits for something else holds up nobody...\n");
@@ -560,24 +581,23 @@ static void test_notify_put_off(void) {
     int next = atomic_load(&g_peer_n);
     g_notify_test_stands_ms = dns_mono_ms();
     for (int i = 0; i < 44; i++) nt_conf(z, i);
+    for (int i = 0; i < 4; i++) assert(peer_wait(next + i) >= 0);         /* (they are on their way before the reload) */
     assert(notify_tcp_in_flight() == 4 && !notify_room(time(NULL)));      /* (40 wait for the target, which is slow and not late: the zones that come wait too) */
     nt_cfg.generation = 2;
     g_conf_later = true;
     notify_again_by(nt_conf_again);
     notify_tcp_reload();
     assert(notify_room(time(NULL)));                       /* 40 zones that cannot be looked at now */
-    assert(nt_serve_all(&next, z) == 4 && notify_room(time(NULL)));
+    assert(nt_serve_all(&next, 4) && notify_room(time(NULL)));
     g_conf_later = false;
     g_conf_off = 7;
     g_notify_test_ahead_ms += 1001;
-    int n = nt_serve_all(&next, z);
-    if (n != 39) printf("  %d of 39 zones\n", n);
-    assert(n == 39);                                       /* one of them is put off again, alone */
+    assert(nt_serve_all(&next, 39));                       /* one of them is put off again, alone */
     g_conf_off = -1;
     nt_conf(z, 7);                                         /* its zone changes: the new one takes its place */
-    assert(nt_serve_all(&next, z) == 1);
+    assert(nt_serve_all(&next, 1));
     g_notify_test_ahead_ms += 1001;
-    assert(nt_serve_all(&next, z) == 0 && notify_tcp_in_flight() == 0);
+    assert(nt_serve_all(&next, 0) && notify_tcp_in_flight() == 0);
     g_notify_test_stands_ms = 0;
     nt_teardown();
     /* karidns-tls does not run: its targets take nothing of notify-rate, which the others need */
@@ -599,6 +619,42 @@ static void test_notify_put_off(void) {
     const int out = nt_drain_ipc(dg, dl, 4);
     if (time(NULL) == t0) assert(out == 1);                /* (another second has a share of its own) */
     assert(atomic_load(&g_peer_n) == conns);
+    nt_drain_pending();                                    /* (nobody answers that one: it would go over TCP after a second) */
+    nl_up();                                               /* it runs again: they go */
+    nt_cfg.notify_rate = 100000;
+    g_conf_ip = over;
+    g_conf_via[0] = x;
+    g_notify_test_ahead_ms += 1100;
+    nt_conf(z, 8);                                         /* (which reads notify-rate again) */
+    int back = 0;
+    for (int k = 0; k < 30 && back < 9; k++) {             /* (a place that is not free in time puts the target off for a second) */
+        back += nl_answer_all((int[16]){ 0 }, 16);
+        g_notify_test_ahead_ms += 1100;
+        notify_retransmit_due(time(NULL));
+    }
+    if (back != 9) printf("  %d exchanges, not 9\n", back);
+    assert(back == 9 && nl_answer_all((int[16]){ 0 }, 16) == 0);
+    nl_down();
+    nt_teardown();
+    /* karidns-tls ends while an answer is waited for: that says nothing about the target, and the NOTIFY goes out again, once.  (Not each time: it could be the answer of this target that ends it) */
+    static const char *const lost[] = { "192.0.2.99" };
+    z = nt_conf_setup(lost, 1, 0);
+    g_conf_via[0] = x;
+    nl_up();
+    for (int k = 0; k < 3; k++) {
+        int i = -1;
+        if (k == 0) nt_conf(z, 30);
+        else notify_retransmit_due(time(NULL));
+        i = nl_dial(k < 2 ? 3000 : 50);
+        if ((i >= 0) != (k < 2)) printf("  round %d: place %d, in flight %d\n", k, i, notify_tcp_in_flight());
+        assert((i >= 0) == (k < 2));
+        if (k < 2) nl_request(i);
+        nl_down();
+        notify_retransmit_due(time(NULL));
+        g_notify_test_ahead_ms += 1100;
+        nl_up();
+    }
+    nl_down();
     nt_teardown();
     g_notify_test_ahead_ms += 120000;
     notify_retransmit_due(time(NULL));

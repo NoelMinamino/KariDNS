@@ -134,14 +134,14 @@ static bool differs_for_long(const char *name, int64_t now) {
   return now - s >= PEER_DIFFER_MS;
 }
 
-/* karidns-tls does not run for longer than a restart takes: nothing fails then, all of it waits, and nobody would see it.  why 0: a connection was opened */
+/* karidns-tls does not run for longer than a restart takes: nothing fails then, all of it waits, and nobody would see it.  Another why: it runs (whatever became of the peer) */
 #define PEER_AWAY_MS 60000
 static void away(int why) {
   static _Atomic int64_t since, said;
   static _Atomic uint32_t n;
   int64_t s = atomic_load_explicit(&since, memory_order_relaxed);
   if (why != TLS_E_LINK) {
-    if (why == 0 && s != 0) atomic_store_explicit(&since, 0, memory_order_relaxed);
+    if (s != 0) atomic_store_explicit(&since, 0, memory_order_relaxed);
     return;
   }
   const int64_t now = peer_now();
@@ -156,8 +156,10 @@ static void away(int why) {
 
 bool peer_tls_waits(bool transfer) {
   int why;
-  if (g_tls_cli.off || !g_tls_cli.wanted || tls_peer_room(!transfer, true, &why)) return false;
-  away(why);
+  if (g_tls_cli.off || !g_tls_cli.wanted) return false;
+  const bool room = tls_peer_room(!transfer, true, &why);
+  away(room ? 0 : why);
+  if (room) return false;
   return transfer || why == TLS_E_LINK;      /* (the places of the NOTIFYs are counted by their lists) */
 }
 
@@ -193,6 +195,7 @@ static peer_why_t open_tls(peer_conn_t *c, const char *name, const struct sockad
   if (!wanted(name, to, &w, no)) return PEER_NO_TLS;
   /* is there a place at all?  It is taken when the connection is there: a peer that does not answer must not hold one */
   if (!place(who, NULL, &why)) return tls_failed(name, why, 0, no);
+  away(0);
   tcp_sockopts_t t = *o;
   t.for_tls = 1;
   const int fd = open_socket(to, &t);
@@ -256,6 +259,8 @@ const char *peer_end_text(const peer_conn_t *c) {
     default: return tls_peer_why_text(why);
   }
 }
+
+bool peer_lost_link(const peer_conn_t *c) { return (c->tls ? c->tls->why : c->why) == TLS_E_LINK; }
 
 const char *peer_over(const peer_conn_t *c, uint8_t *check) {
   if (check) *check = c->check;
