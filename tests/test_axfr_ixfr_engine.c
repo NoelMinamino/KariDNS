@@ -34,6 +34,7 @@
 #include "dns_server_internal.h"
 #include "dns_utils.h"
 #include "test_zone_slots.h"
+#include "long_work_probe.h"
 
 // Mock globals
 _Atomic int g_control_kq = -1;
@@ -9686,6 +9687,70 @@ static void test_ixfr_diff_one_owner(void) {
     printf("  -> the difference at one name passed.\n");
 }
 
+/* 0.8: what a secondary does with the records it receives, and the difference of two versions (names of their own, and many records at one name), give way to the queries (dns_long_work.h) */
+static void test_xfr_long_work(void) {
+    printf("[TEST] AXFR/IXFR: receiving a zone and comparing two versions pause for the queries...\n");
+    enum { PER = 1000, MSGS = 80, N = 60000, D = 2000, TIMES = 10 };
+    zone_arena_t standby;
+    zone_arena_init(&standby);
+    standby.records_cap = 2 * PER * MSGS;                               /* (the array does not grow: that has steps of its own) */
+    standby.records = dns_records_grow(NULL, 0, standby.records_cap);
+    assert(standby.records != NULL);
+    axfr_session_t s;
+    memset(&s, 0, sizeof(s));
+    static m7_msg_t m;
+    lwp_begin(NULL);
+    for (int k = 0; k < MSGS; k++) {
+        m7_begin(&m);
+        if (k == 0) m7_soa(&m, 101);
+        for (int i = 0; i < PER; i++) {
+            char owner[40];
+            snprintf(owner, sizeof(owner), "h%d.example.com.", k * PER + i);
+            m.off = m7_txt_wire(m.p, sizeof(m.p), m.off, owner, (uint32_t)i, 60);
+            m7_count(&m);
+        }
+        if (k == MSGS - 1) m7_soa(&m, 101);
+        assert(parse_xfr_packet(m.p, m.off, &standby, NULL, &s, "example.com.") == 0);
+    }
+    assert(lwp_end("80,000 records are received"));
+    assert(s.is_finished && standby.count == PER * MSGS + 1);
+    zone_arena_destroy(&standby);
+
+    const size_t cap = 256 + (size_t)N * 48;
+    char *const text = malloc(cap);
+    assert(text != NULL);
+    for (int one = 0; one < 2; one++) {
+        zone_arena_t z[2];
+        for (int v = 0; v < 2; v++) {
+            size_t o = (size_t)snprintf(text, cap, "$ORIGIN example.com.\n$TTL 60\n@ IN SOA ns1 admin %d 7200 3600 1209600 300\n", 100 + v);
+            for (int i = 0; i < N; i++) o += (size_t)snprintf(text + o, cap - o, "h%d IN A %d.%d.%d.%d\n", one ? 0 : i, v && i % (N / D) == 0 ? 11 : 10, i >> 16, i >> 8 & 255, i & 255);
+            diff_zone(&z[v], text, false);
+        }
+        zone_db_entry_t e;
+        memset(&e, 0, sizeof(e));
+        e.domain = "example.com.";
+        pthread_mutex_init(&e.ixfr_history.lock, NULL);
+        lwp_begin(NULL);
+        for (int i = 0; i < TIMES; i++) {
+            compute_ixfr_diff(&e, &z[0].ver, &z[1].ver);
+            assert(e.ixfr_history.count == 1 && e.ixfr_history.entries[0]->deleted_count == D + 1 && e.ixfr_history.entries[0]->added_count == D + 1);
+            /* never with the lock of the history, which a worker takes for an IXFR */
+            const unsigned asked = g_lwp.asked;
+            const int64_t last = g_lwp.w.cpu_us;
+            g_lwp.w.cpu_us = 1;                                         /* (the next step would ask) */
+            ixfr_history_clear(&e.ixfr_history);
+            assert(g_lwp.asked == asked && t_long_work == &g_lwp.w);
+            g_lwp.w.cpu_us = last;
+        }
+        assert(lwp_end(one ? "the difference, one name" : "the difference, 60,000 names"));
+        pthread_mutex_destroy(&e.ixfr_history.lock);
+        zone_arena_destroy(&z[0]);
+        zone_arena_destroy(&z[1]);
+    }
+    free(text);
+    printf("  -> the pauses of a transfer passed.\n");
+}
+
 static void test_ixfr_diff_colliding_names(void) {
     printf("[TEST] AXFR/IXFR: M6 the difference of two versions with names chosen to have one hash...\n");
     static char blk[M6_BLOCKS][2][8];
@@ -10188,6 +10253,8 @@ static void test_batch4_failover_and_sources(void) {
     ctx->prim[2].has_src = true;
     inet_pton(AF_INET, "192.0.2.78", ctx->prim[2].src);
     pthread_t th;
+    atomic_store(&g_lwp_threads, 0);
+    long_work_watch_set(lwp_watch);
     assert(pthread_create(&th, NULL, axfr_bg_thread_func, ctx) == 0);
     uint8_t len_buf[2], req[2048];
     assert(read(sv[1], len_buf, 2) == 2);
@@ -10195,6 +10262,8 @@ static void test_batch4_failover_and_sources(void) {
     assert(read(sv[1], req, req_len) == req_len);
     close(sv[1]);                      /* the stream ends: the second primary failed too */
     pthread_join(th, NULL);
+    long_work_watch_set(NULL);
+    assert(atomic_load(&g_lwp_threads) == 1);      /* (0.8: what it receives is built beside the queries) */
     /* all three were tried, in the order written; the ones that fail go on (the third connection fails: the queue is empty) */
     assert(g_conn_n == 3);
     assert(strcmp(g_conn_log[0].ip, "192.0.2.1") == 0 && g_conn_log[0].port == 5301 && !g_conn_log[0].has_src);
@@ -10826,6 +10895,7 @@ int main(void) {
     test_m7_ixfr_delete_same_result();
     test_ixfr_delete_repeated();
     test_m7_ixfr_missing_record();
+    test_xfr_long_work();
     test_m7_ixfr_delete_cost();
     test_ixfr_diff_same_result();
     test_ixfr_diff_colliding_names();

@@ -51,6 +51,7 @@
 #include "dns_zone_image.h"
 #include "dns_zone_parser.h"
 #include "db/zimg_msgs.h"
+#include "long_work_probe.h"
 
 #ifndef __has_feature
 #define __has_feature(x) 0
@@ -531,6 +532,7 @@ static xfr_store_counters_t ctr(void) {
 static void wait_pass(void) {
   for (int i = 0; i < 500 && atomic_load(&g_xfr_pending) > 0; i++) usleep(10000);
   xfr_store_wait_start(5000);                                             /* (the GC of the pass runs after the restores, before the pass is done: wait for every asked pass, not for a fixed time) */
+  CHECK(atomic_load(&g_lwp_threads) == 1);                                /* (0.8: the restore thread, and no other here, builds beside the queries: dns_long_work.h) */
 }
 
 /* the catalog delta of the transfer of cat.test: its members (domain, unique-id) */
@@ -2586,6 +2588,7 @@ static int run_child(int (*fn)(void)) {
 int main(void) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   signal(SIGPIPE, SIG_IGN);
+  long_work_watch_set(lwp_watch);
   test_state();
   test_key();
   test_identity();

@@ -5,6 +5,7 @@
 #include "dns_zone_parser.h"
 #include "dns_config_parser.h"
 #include "dns_diag.h"
+#include "dns_long_work.h"
 #include "dns_utils.h"
 #include "dns_said_once.h"
 #include "dns_kq_retry.h"
@@ -1438,6 +1439,7 @@ void *control_thread_func(void *arg) {
   while (!atomic_load_explicit(&g_privilege_drop_complete, memory_order_acquire))
     usleep(1000);
 
+  long_work_thread();              /* 0.8: a reload builds zones, beside the queries (dns_long_work.h) */
   struct kevent ev_list[4];
   bool plug_watched = true;            /* (the plugin control socket: until the manager's end of it closed) */
   int kq_fails = 0;                    /* (0.7: failed waits in a row: control_kq_rebuild()) */

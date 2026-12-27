@@ -24,6 +24,7 @@
 #include "dns_said_once.h"
 #include "dns_server_internal.h"
 #include "dns_snapshot_rcu.h"
+#include "dns_long_work.h"
 #include "dns_utils.h"
 #include "dns_zone_image.h"
 #include "dns_zone_parser.h"
@@ -1436,6 +1437,7 @@ unsigned xfr_gc_defer_wait_ms(bool deferred, unsigned *cnt) {
 static void db_start_scan(store_t *st, uint16_t vid, bool first);
 static void *restore_thread(void *arg) {
   dns_thread_name("kd-xfrrestore");
+  long_work_thread();                    /* 0.8: a big copy is checked beside the queries (dns_long_work.h) */
   (void)arg;
   rcu_aux_thread_pin();
   store_t *st = atomic_load_explicit(&X.st, memory_order_acquire);

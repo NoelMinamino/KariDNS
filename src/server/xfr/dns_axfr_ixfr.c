@@ -5,6 +5,7 @@
 #include "dns_zone_image.h"
 #include "dns_config_parser.h"
 #include "dns_utils.h"
+#include "dns_long_work.h"
 #include "dns_catalog_zone.h"
 #include "dns_dnstap.h"
 #include "dns_edns_ecs.h"
@@ -172,7 +173,9 @@ void xfr_run_primaries(int n, xfr_try_fn fn, void *arg, xfr_run_t *out) {
 void free_ixfr_txn(ixfr_txn_t *txn) {
   if (!txn) return;
   if (txn->acct) zone_bytes_resident_add(txn->acct - 1, -(int64_t)txn->bytes);
+  long_work_t *const work = long_work_suspend();      /* (mostly with the lock of the history, which the workers take for an IXFR) */
   zone_arena_destroy(&txn->arena);
+  long_work_resume(work);
   if (txn->deleted) free(txn->deleted);
   if (txn->added) free(txn->added);
   free(txn);
@@ -276,6 +279,7 @@ static bool ixfr_rrtab_make(ixfr_rrtab_t *t, const zone_image_t *img, uint32_t i
   }
   for (size_t i = 0; i < size; i++) t->head[i] = ZONE_IMAGE_NONE;
   for (uint32_t i = 0; i < n; i++) {
+    long_work_step();
     uint32_t *const h = &t->head[ixfr_rr_hash(img, t->first + i, t->buf) & t->mask];
     t->next[i] = *h;
     *h = i;
@@ -317,6 +321,7 @@ static bool ixfr_mark(const zone_image_t *img, uint32_t id, const zone_image_t *
   ixfr_rrtab_t t;
   if (many && !ixfr_rrtab_make(&t, other, oid)) return false;
   for (uint32_t rr = first; rr < end; rr++) {
+    long_work_step();
     if (many ? ixfr_rrtab_has(&t, other, img, rr) : ixfr_rr_in(img, rr, other, oid)) continue;
     set[rr >> 3] |= (uint8_t)(1u << (rr & 7));
     (*n)++;
@@ -333,6 +338,7 @@ static bool ixfr_compare(const zone_image_t *oi, const zone_image_t *ni, uint8_t
   const uint32_t oc = oi->n_names, nc = ni->n_names;
   *n_del = *n_add = 0;
   for (uint32_t i = 0, j = 0; i < oc || j < nc;) {
+    long_work_step();
     const uint32_t o = i < oc ? (ranked ? zone_image_canon_name(oi, i) : i) : ZONE_IMAGE_NONE;
     const uint32_t n = j < nc ? (ranked ? zone_image_canon_name(ni, j) : j) : ZONE_IMAGE_NONE;
     const char *ot = o != ZONE_IMAGE_NONE ? zone_image_name_text(oi, o) : NULL, *nt = n != ZONE_IMAGE_NONE ? zone_image_name_text(ni, n) : NULL;
@@ -951,18 +957,15 @@ int parse_xfr_packet(const uint8_t *packet, size_t packet_len,
 
   bool trailing = false;      /* the final SOA was not the last RR of the message */
   for (int i = 0; i < ancount; i++) {
+    long_work_step();
     if (standby->count >= standby->records_cap) {
       size_t new_cap =
           standby->records_cap == 0 ? 16 : standby->records_cap * 2;
-      dns_record_t *new_records = NULL;
-      if (new_cap <= SIZE_MAX / sizeof(dns_record_t))
-        new_records = realloc(standby->records, new_cap * sizeof(dns_record_t));
+      dns_record_t *const new_records = dns_records_grow(standby->records, standby->records_cap, new_cap);
       if (!new_records) {
         syslog(LOG_ERR, "[AXFR] zone '%s': out of memory storing %zu records", domain, standby->count);
         return -1;
       }
-      memset(new_records + standby->records_cap, 0,
-             (new_cap - standby->records_cap) * sizeof(dns_record_t));
       standby->records = new_records;
       standby->records_cap = new_cap;
     }
@@ -2308,6 +2311,7 @@ static int xfr_try_primary(void *arg, int idx) {
 
 void *axfr_bg_thread_func(void *arg) {
   dns_thread_name("kd-axfrbg");
+  long_work_thread();                    /* 0.8: what is received is built beside the queries (dns_long_work.h) */
   atomic_fetch_add_explicit(&g_xfers_running, 1, memory_order_relaxed);
   axfr_bg_ctx_t *ctx = (axfr_bg_ctx_t *)arg;
   zone_db_snapshot_t *bg_snap = ctx->snap;

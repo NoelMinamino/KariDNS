@@ -6,6 +6,7 @@
 #include "dns_server_internal.h"
 #include "dns_catalog_zone.h"
 #include "dns_zone_parser.h"
+#include "dns_long_work.h"
 #include "dns_zone_image.h"
 #include "dns_wire.h"
 #include "dns_utils.h"
@@ -2458,11 +2459,16 @@ STATIC_TEST zone_db_entry_t *glue_shared_entry(view_snapshot_t *view, const view
 /* the walk of the zones of the store that are in memory (attach_walk()): the zones whose glue is stale are collected, held */
 
 typedef struct { zone_db_snapshot_t *snap; glue_todo_t **todo; size_t *n, *cap, n0; burst_yield_t *by; } glue_walk_t;
+/* 0.8: beside the queries (dns_long_work.h); at the start, before the thread that calls it is one of those: as every walk */
+static void glue_step(burst_yield_t *by) {
+  if (t_long_work) long_work_step();
+  else burst_yield(by);
+}
 static bool glue_walk_fn(zdir_elem_t *ael, void *ud) {
   glue_walk_t *w = ud;
   zone_db_entry_t *e = zdir_entry(ael);
   view_snapshot_t *view = e ? snapshot_find_view(w->snap, zone_vname(e)) : NULL;
-  burst_yield(w->by);
+  glue_step(w->by);
   return !(view && glue_entry_stale(view, e) && !glue_todo_add_held(w->todo, w->n, w->cap, e, view));
 }
 static void glue_walk_reset(void *ud) {                      /* (the table grew: the walk starts again; what it collected so far is given back) */
@@ -2514,7 +2520,7 @@ static void glue_refresh_dependents(bool force) {
       for (zdir_elem_t *zel; (zel = zdir_iter_next(&zit));) {
         zone_db_entry_t *e = zdir_entry(zel);
         if (!e || !view_owns_elem(zel)) continue;   /* a zone shared from another view is looked at in its own view */
-        burst_yield(&by);
+        glue_step(&by);
         if (glue_entry_stale(view, e) && !glue_todo_add(&todo, &n, &cap, e, view)) {
           oom = true;
           break;
@@ -2606,6 +2612,7 @@ static pthread_t g_glue_tid;
 static bool g_glue_started;
 static void *glue_thread(void *arg) {
   dns_thread_name("kd-glue");
+  long_work_thread();
   (void)arg;
   rcu_aux_thread_pin();
   for (;;) {                                        /* runs until the Backend ends with _exit(); nothing joins or stops it */
@@ -9640,7 +9647,9 @@ static zone_db_snapshot_t *rebuild_snapshot(server_config_t *active_config, cons
                                old ? "its type changed or it replaces a catalog member" : "not in the zones before", read ? " (its file was read)" : z->file ? " (its file is read now)" : "");
                     entry = read ? read : static_entry_new(active_config, v, z);
                     if (entry && !read && z->file) {
+                        long_work_t *const work = long_work_suspend();      /* (the attaches of zones that queries wait for want this lock) */
                         reload_master_zone(entry, z);
+                        long_work_resume(work);
                     }
                 }
                 zdir_elem_t *el = entry ? zdir_elem_new_owned(entry, ZDIR_K_STATIC, order++) : NULL;

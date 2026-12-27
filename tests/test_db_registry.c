@@ -48,6 +48,7 @@
 #include "dns_dynamic_update.h"
 #include "dns_utils.h"
 #include "db/xfr_mocks.h"
+#include "long_work_probe.h"
 
 int hot_cand_cmp(const void *a, const void *b);         /* (dns_snapshot_rcu.c, STATIC_TEST: the order of the hot list) */
 
@@ -4135,6 +4136,7 @@ static void test_glue_thread(void) {
     printf("[the glue thread]\n");
     uint64_t w0, t0, z0, w1, t1, z1;
     zone_glue_stats(&w0, &t0, &z0);
+    long_work_watch_set(lwp_watch);
     CHECK(zone_glue_thread_start() && zone_glue_thread_start());                      /* (a second start is the same thread) */
     zone_glue_note_arrival("default", "glue-thread.test.");
     t1 = t0;
@@ -4144,6 +4146,8 @@ static void test_glue_thread(void) {
         zone_glue_stats(&w1, &t1, &z1);
     }
     CHECK(t1 > t0 || w1 > w0);
+    long_work_watch_set(NULL);
+    CHECK(atomic_load(&g_lwp_threads) == 1);                                          /* (0.8: it walks beside the queries) */
 }
 
 /* an install over a limit of the configuration (max-records of options, batch 7) is refused with its reason, and the zone keeps what it had */

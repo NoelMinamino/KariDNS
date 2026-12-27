@@ -1,4 +1,4 @@
-.TH KARICTL 8 "2026-12-27" "KariDNS" "KariDNS Manual"
+.TH KARICTL 8 "2026-12-28" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karictl.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karictl \- Remote Control and Management Utility for KariDNS
@@ -37,10 +37,12 @@ of the configuration file (default: \fB/var/run/karidns/control.sock\fR).
 How long to wait for each part of the server's reply: the challenge, and then
 each read of the answer (1\[u2013]86400, default 60, as \fBrndc \-t\fR). When
 the server sends nothing for that long, \fBkarictl\fR prints \fBno reply from
-the server within N s\fR and fails. A full \fBreload\fR of the zone files
-answers when the reload is done, so a server with very many zone files may need
-a larger value; database zones answer at once (\fBkarictl dbstatus\fR shows the
-progress).
+the server within N s\fR and fails. A \fBreload\fR of zone files answers when
+the reload is done, and beside many queries it takes longer (docs/karidns.md,
+"Reloads beside queries"), so a server with very many or very large zone files
+may need a larger value; when the time is up the server goes on with the reload
+all the same, and its log says how it ended; database zones answer at once
+(\fBkarictl dbstatus\fR shows the progress).
 .TP 8
 \fB\-v\fR, \fB\-\-version\fR
 Display version information and exit.

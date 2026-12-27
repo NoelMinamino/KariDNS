@@ -35,6 +35,7 @@
 #include "dns_rrl.h"
 #include "sweep_watchdog.h"
 #include "test_zone_slots.h"
+#include "long_work_probe.h"
 
 // Mock globals
 /* the ticking zones of a view (the control thread's tick list): how many, and the entry of the first */
@@ -1555,6 +1556,67 @@ static void test_new_zones_read_before_lock(void) {
     printf("  -> new zones read before the lock passed.\n");
 }
 
+/* 0.8: a zone file that is read beside the queries pauses for them (dns_long_work.h), but never with the registry lock, which the attaches of zones that queries wait for want */
+static int g_lw_held;
+static void lw_rebuild_between(void) {
+    atomic_store(&snapshot_test_zones_read_hook, NULL);
+    assert(rebuild_zone_db_snapshot(g_nz_between, NULL, NULL, NULL, NULL, 0) != NULL);
+}
+static void lw_lock_is_free(void) {
+    bool is_free = false;
+    pthread_t t;
+    assert(pthread_create(&t, NULL, nz_try_lock, &is_free) == 0);
+    pthread_join(t, NULL);
+    g_lw_held += !is_free;
+}
+static void lw_big_zone(const char *file, const char *origin, int serial) {
+    enum { N = 60000 };
+    const size_t cap = N * 32 + 200;
+    char *const txt = malloc(cap);
+    assert(txt != NULL);
+    size_t o = (size_t)snprintf(txt, cap, "$ORIGIN %s\n$TTL 60\n@ IN SOA ns h %d 7200 3600 1209600 60\n@ IN NS ns\nns IN A 192.0.2.1\n", origin, serial);
+    for (int i = 0; i < N; i++) o += (size_t)snprintf(txt + o, cap - o, "h%d IN A 10.0.%d.%d\n", i, i >> 8 & 255, i & 255);
+    wfile(file, txt);
+    free(txt);
+}
+static void test_zone_read_pauses(void) {
+    printf("[TEST] Snapshot rebuild: the read of a zone file pauses for the queries, never with the registry lock...\n");
+    zone_with_serial("lw0.zone", "lw0.example.", 1);
+    lw_big_zone("lw1.zone", "lw1.example.", 1);
+    server_config_t *c0 = load_conf("zone \"lw0.example\" { type master; file \"%s/lw0.zone\"; };\n", g_dir);
+    server_config_t *c1 = load_conf("zone \"lw0.example\" { type master; file \"%s/lw0.zone\"; };\nzone \"lw1.example\" { type master; file \"%s/lw1.zone\"; };\n", g_dir, g_dir);
+
+    /* a new zone */
+    release_zone_snapshot(build(c0, true));
+    g_lw_held = 0;
+    lwp_begin(lw_lock_is_free);
+    zone_db_snapshot_t *s = build(c1, true);
+    assert(lwp_end("a new zone"));
+    assert(g_lw_held == 0 && nz_serial(s, "lw1.example.") == 1);
+
+    /* one that is loaded again: the parse, the index, the image, the difference */
+    lw_big_zone("lw1.zone", "lw1.example.", 2);
+    zone_db_entry_t *e = snapshot_get_zone(s, "lw1.example.");
+    lwp_begin(lw_lock_is_free);
+    assert(reload_master_zone(e, find_zone_config_in_view(c1, NULL, "lw1.example.")) == RELOAD_OK);
+    assert(lwp_end("a zone is loaded again"));
+    assert(g_lw_held == 0 && e->serial == 2);
+    release_zone_snapshot(s);
+
+    /* the zone was to stay, and went while the others were read: the rebuild reads its file with the lock, at one go */
+    g_nz_between = c0;
+    atomic_store(&snapshot_test_zones_read_hook, lw_rebuild_between);
+    lwp_begin(lw_lock_is_free);
+    s = build(c1, true);
+    t_long_work = NULL;
+    assert(atomic_load(&snapshot_test_zones_read_hook) == NULL);
+    printf("  read with the lock: %.1f ms of CPU, asked %u times\n", (double)(lwp_cpu() - g_lwp.begun) / 1000, g_lwp.asked);
+    assert(g_lw_held == 0 && nz_serial(s, "lw1.example.") == 2);
+    release_zone_snapshot(s);
+    release_zone_snapshot(build(c0, true));
+    printf("  -> the pauses of a reload passed.\n");
+}
+
 /* batch 8: zone { in-view "a"; } -- the referencing view holds the entry of the owner view (BIND bin/named/server.c configure_zone() adds the zone
  * object of the other view with dns_view_addzone()).  The snapshot has one zone_db_entry_t, in two views; it ticks and is listed once. */
 static void test_snapshot_in_view(void) {
@@ -2296,6 +2358,7 @@ int main(void) {
     test_rebuild_two_views();
     test_ixfr_history_reload();
     test_new_zones_read_before_lock();
+    test_zone_read_pauses();
     test_snapshot_rebuild_sibling_glue();
     test_snapshot_retain_release_and_gc();
     test_lookup_across_views_multi();

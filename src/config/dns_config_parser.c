@@ -1,6 +1,7 @@
 #include "dns_config_parser.h"
 #include <openssl/crypto.h>
 #include "dns_utils.h"
+#include "dns_long_work.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1603,10 +1604,14 @@ char *read_entire_file_stat(const char *path, struct stat *out_st) {
     fclose(f);
     return NULL;
   }
-  if (fread(str, 1, fsize, f) != (size_t)fsize) {
-    free(str);
-    fclose(f);
-    return NULL;
+  for (size_t o = 0, n; o < (size_t)fsize; o += n) {      /* (a zone file can have some hundred megabytes) */
+    n = (size_t)fsize - o < LONG_WORK_COPY ? (size_t)fsize - o : LONG_WORK_COPY;
+    if (fread(str + o, 1, n, f) != n) {
+      free(str);
+      fclose(f);
+      return NULL;
+    }
+    long_work_big_step();
   }
   str[fsize] = '\0';
   fclose(f);

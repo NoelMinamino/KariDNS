@@ -2324,22 +2324,43 @@ static uint64_t queries_counted(void) {
   return sum;
 }
 
-STATIC_TEST bool queries_need_cpu(long_work_t *w) {
-  if (g_be_udp_count == 0 || (g_tls_shm && atomic_load_explicit(&g_tls_shm->active, memory_order_relaxed) > 0)) return true;
-  if (w->looks++ == 0) return true;          /* (the worker that brought the work ends its turn and counts that query) */
-  const int64_t now = dns_mono_ms();
-  const uint64_t count = queries_counted();
-  if (count != w->seen && w->looks > 2) w->until_ms = now + QUERIES_HOLD_MS;
-  w->seen = count;
-  if (now < w->until_ms) return true;
+/* The workers whose kqueue has an event that they have not taken; *all: how many workers there are.  An error: all of them */
+static int workers_behind(int *all) {
   struct pollfd p[KARIDNS_WORKER_THREADS_MAX];
   nfds_t n = 0;
   for (int i = 0; i < g_num_workers && i < KARIDNS_WORKER_THREADS_MAX; i++)
     if (atomic_load_explicit(&g_tcp_rest[i].top, memory_order_acquire) != 0) p[n++] = (struct pollfd){ .fd = atomic_load_explicit(&g_tcp_rest[i].kq, memory_order_relaxed), .events = POLLIN };
-  return n > 0 && poll(p, n, 0) != 0;        /* (an error: yes) */
+  *all = (int)n;
+  const int r = n > 0 ? poll(p, n, 0) : 0;
+  return r < 0 ? (int)n : r;
 }
 
-void queries_watch(long_work_t *w) { w->give_way = queries_need_cpu; }
+STATIC_TEST bool queries_need_cpu(long_work_t *w) {
+  if (backend_is_to_stop()) return false;    /* (the control thread stops the server when its work is done) */
+  const uint64_t count = queries_counted();
+  if (g_be_udp_count == 0 || (g_tls_shm && atomic_load_explicit(&g_tls_shm->active, memory_order_relaxed) > 0)) return count > 0;      /* (0: the server is starting, nobody has asked yet) */
+  if (w->looks++ == 0) return true;          /* (the worker that brought the work ends its turn and counts that query) */
+  const int64_t now = dns_mono_ms();
+  if (count != w->seen && w->looks > 2 && now - w->seen_ms < 1000) w->until_ms = now + QUERIES_HOLD_MS;      /* (longer ago: a thread that has had nothing to do meanwhile, nothing is known) */
+  w->seen = count;
+  w->seen_ms = now;
+  int all;
+  return now < w->until_ms || workers_behind(&all) > 0;
+}
+
+/* A pause is over: is no CPU free, as far as the workers say it?  Each of them has something that it has not taken, though the long work has left the CPU to them */
+STATIC_TEST bool queries_take_all(void) {
+  int all;
+  const int behind = workers_behind(&all);
+  return all > 0 && behind == all && !backend_is_to_stop();
+}
+
+STATIC_TEST int g_usable_cpus = 1;           /* (main(), before the processes part) */
+void queries_watch(long_work_t *w) {
+  w->give_way = queries_need_cpu;
+  w->all_busy = queries_take_all;
+  w->sleeps_max = long_work_sleeps(g_usable_cpus);
+}
 
 /* The connection of c goes to worker w, which watches it as c->state says.  false: that worker takes none any more */
 static bool tcp_rest_put(int w, tcp_stream_ctx_t *c) {
@@ -8490,7 +8511,7 @@ int main(int argc, char **argv) {
   }
 
   klog_set_starting(true);
-  const int usable_cpus = usable_cpu_count();
+  const int usable_cpus = g_usable_cpus = usable_cpu_count();
   int num_workers = 1;
   plan_threads(usable_cpus, g_config_db.config_a.router_threads, g_config_db.config_a.worker_threads, &g_num_frontend_routers, &num_workers);
   const int tls_threads = g_config_db.config_a.tls_listen_count > 0 ? 1 : 0;      // 0.8 A3: kd-tls has the place behind the workers in every array of them (dns_park.c, the rings, the RCU slots)
@@ -9213,6 +9234,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "[ERROR] [Backend] Failed to start the async I/O threads; aborting startup\n");
     backend_exit(EXIT_FAILURE);
   }
+  long_work_watch_set(queries_watch);      /* (before the threads that build beside the queries) */
   if (!update_queue_start(num_workers)) {
     syslog(LOG_ERR, "[Backend] Failed to start the threads for dynamic updates; aborting startup");
     fprintf(stderr, "[ERROR] [Backend] Failed to start the threads for dynamic updates; aborting startup\n");
