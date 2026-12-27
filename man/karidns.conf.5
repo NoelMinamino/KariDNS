@@ -4746,10 +4746,9 @@ sent. What is more than that, or has waited 10 minutes for a target that is
 still silent, is not sent to it: a line in the log (\fBnotify.failed\fR, once a
 minute for each target) has the number, and the target finds those changes at
 its next refresh. After a reload what waits is made again from the new
-configuration (key, source, targets), and every target is asked
-anew. \fBnotify\-rate\fR counts the first message of an exchange like a first
-UDP message. \fBkarictl observatory\fR counts the NOTIFY once (\fBSent\fR),
-whichever transport it used.
+configuration (key, source, targets). \fBnotify\-rate\fR counts the first
+message of an exchange like a first UDP message. \fBkarictl observatory\fR
+counts the NOTIFY once (\fBSent\fR), whichever transport it used.
 .PP
 .RS 2
 .nf
