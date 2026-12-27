@@ -107,7 +107,7 @@ typedef struct wup {
     bool greeted;
     bool holds;                                  /* a zone that is asked for has to wait */
     int sock;                                    /* the other end of the socket to it; -1: none */
-    uint64_t rpcs, gets, plans, roots;           /* roots: of the gets */
+    uint64_t rpcs, gets, plans, roots, let_go;   /* roots: of the gets; let_go: manifests and buckets whose transfer did not come to its end */
     wfeed_t *f;
     /* hostile, or in trouble: true: the call was answered, or the object is another one */
     bool (*exec)(struct wup *u, ctl_call_t *k, ctl_now_t now, const uint8_t *body, size_t len);
@@ -171,7 +171,7 @@ static int u_open(void *arg, const char *peer, const uint8_t id[CTL_HASH_LEN], c
 }
 static void u_end(void *arg, void *obj, ctl_bulk_result_t result, uint64_t resume) {
     wobj_t *const o = obj;
-    (void)arg;
+    for (int i = 0; i < W_UPS; i++) for (int k = 0; k < 2; k++) if (arg == &U[i].type[k]) U[i].let_go += result != CTL_BULK_COMPLETE;
     if (o->real) o->real->end(o->real->arg, o->obj, result, resume);
     free(o->p);
     free(o);

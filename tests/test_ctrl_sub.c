@@ -128,6 +128,19 @@ static void lossy(void) {
         }
         world_end();
     }
+    /* The content of a manifest is here, and the word that this was all was lost: it is waited for, because the upstream keeps the place of one that is let go of.  (The size grows by 48
+     * octets each time, so that the end comes in a packet of its own now and then) */
+    bsub_t *const x = simple(1, 200, 100);
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+    g_loss = 100;
+    for (unsigned i = 200; i < 500; i++) {
+        u_set(&U[0], 0, i, 1, 100);
+        u_told(&U[0]);
+        CHECK(until_same(x, &U[0], 0, 100 * CTL_SEC));
+    }
+    CHECK(U[0].let_go == 0 || U[0].r->handshakes > 1);
+    printf("    %llu manifests and buckets, %llu let go of too early, %llu sessions\n", (unsigned long long)(U[0].gets), (unsigned long long)U[0].let_go, (unsigned long long)U[0].r->handshakes);
+    world_end();
 }
 
 /* === what breaks ====================================================================================================================================================== */
@@ -808,7 +821,7 @@ static void false_batches(void) {
         world_end();
     }
     /* in all of these the second zone, or the batch, is wrong; the first one is right.  What the server gets of it ends with an END 1, or is wrong for it */
-    for (int c = 0; c < 24; c++) {
+    for (int c = 0; c < 25; c++) {
         ups4(2000);
         const nm_t two = nm(2);
         bt_zone(0, 1000, 0);
@@ -833,12 +846,14 @@ static void false_batches(void) {
             case 20: how = H_TAIL; break;
             case 21: how = H_HEADER; H.len = 0; break;
             case 22: how = H_EMPTY; break;
-            default: bt_zone(1, 500, 0); g_bid[0] = 0; break;
+            case 23: bt_zone(1, 500, 0); break;
+            default: bt_zone(2, 500, 0); bt_zone(3, 500, 0); break;                 /* one of the list is missing: it could not be read there meanwhile */
         }
         bsub_t *const x = false_batch(1, how);
         if (c == 23) g_bid[0] ^= 1;                                                 /* the batch has another id than the answer to the plan said */
         CHECK(until_same(x, &U[0], 0, 10 * CTL_SEC) && r_goes_on());
         if (B.zones_wrong || (c <= 2 && x->broke != 1)) fprintf(stderr, "case %d: %u, %u\n", c, B.zones_wrong, x->broke);
+        if (c == 24) CHECK(U[0].plans == 2 && x->not_there == 0 && x->broke == 0 && x->deleted == 0);
         if (c == 7) CHECK(U[0].plans == 2);      /* the rest of the batch is of no use, and asked for again */
         if (c <= 2) CHECK(x->broke == 1);        /* the zone is all there, but the upstream says something else of it */
         CHECK(B.zones_wrong == 0);               /* (the id of the plan was right, and an END 0 comes only when size and id are) */

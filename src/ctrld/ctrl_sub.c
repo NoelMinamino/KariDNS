@@ -76,7 +76,8 @@ typedef struct {
     obj_in_t in;
     uint8_t *mem;
     size_t len, cap, max;
-    bool whole;                                  /* and it has the id that was asked for */
+    bool right;                                  /* the content is here, and has the id that was asked for */
+    bool whole;                                  /* ... and the transfer has ended: one that is let go of before that keeps its place at the upstream for a while */
 } small_t;
 
 typedef struct {
@@ -362,7 +363,7 @@ static void small_drop(small_t *m) {
     free(m->mem);
     m->mem = NULL;
     m->len = m->cap = 0;
-    m->whole = false;
+    m->right = m->whole = false;
 }
 
 static void small_start(ctrl_subs_t *s, small_t *m, peer_t *p, uint16_t type, const uint8_t id[CTL_HASH_LEN]) {
@@ -394,7 +395,10 @@ static int small_go_on(ctrl_subs_t *s, small_t *m) {
     for (;;) {
         int n;
         fetch_pump(s, &m->f);
-        if (m->whole) return 1;
+        if (m->right) {
+            if (!m->whole && m->f.state == F_RUN) return 0;
+            return m->whole = true;
+        }
         if (m->f.state == F_NONE || m->f.state == F_GONE) return -1;
         do {
             if (!s->left) return 0;
@@ -409,7 +413,10 @@ static int small_go_on(ctrl_subs_t *s, small_t *m) {
                 s->left -= (size_t)n;
             }
         } while (n > 0);
-        if (n == OBJ_END && small_right(m)) return s->moved = m->whole = true;
+        if (n == OBJ_END && small_right(m)) {
+            m->right = true;
+            continue;                            /* (the end of the transfer can be here too) */
+        }
         if (n != OBJ_DRY || m->f.state == F_WHOLE) {                     /* it is wrong, too long or cut off, or there is no memory */
             fetch_drop(&m->f);
             return -1;
@@ -900,7 +907,7 @@ static void front_use(ctrl_subs_t *s, sub_t *x) {
     if (x->front_root.whole) {
         m.mem = x->front_root.mem;
         m.len = x->front_root.len;
-        m.whole = true;
+        m.right = m.whole = true;
         m.f.type = REPL_OBJ_ROOT;
         memcpy(m.f.id, x->front_root.f.id, CTL_HASH_LEN);
         x->front_root.mem = NULL;
@@ -1301,10 +1308,10 @@ static bool fetch_waits(ctrl_subs_t *s, const fetch_t *f, const peer_t *p) { ret
 
 static fetch_t *wants_fetch(ctrl_subs_t *s, sub_t *x, const peer_t *p, int kind) {
     if (kind == P_ROOT) {
-        if (!x->root.whole && fetch_waits(s, &x->root.f, p)) return &x->root.f;
-        return !x->front_root.whole && fetch_waits(s, &x->front_root.f, p) ? &x->front_root.f : NULL;
+        if (!x->root.right && fetch_waits(s, &x->root.f, p)) return &x->root.f;
+        return !x->front_root.right && fetch_waits(s, &x->front_root.f, p) ? &x->front_root.f : NULL;
     }
-    for (int i = 0; i < FETCHES; i++) if (!x->bucket[i].whole && fetch_waits(s, &x->bucket[i].f, p)) return &x->bucket[i].f;
+    for (int i = 0; i < FETCHES; i++) if (!x->bucket[i].right && fetch_waits(s, &x->bucket[i].f, p)) return &x->bucket[i].f;
     return !x->batch_over && fetch_waits(s, &x->batch, p) ? &x->batch : NULL;
 }
 
