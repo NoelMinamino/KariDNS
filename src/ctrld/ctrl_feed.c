@@ -41,30 +41,34 @@ static bool file_put(ctrl_feed_t *f, char kind, unsigned k, uint32_t at, const u
     return done == n;
 }
 
-static bool file_get(const ctrl_feed_t *f, char kind, unsigned k, uint8_t *p, size_t n) {
+/* CTL_OK; CTL_ERR_BUSY: there is no descriptor for it now; CTL_ERR: it is not there, or not whole */
+static int file_get(const ctrl_feed_t *f, char kind, unsigned k, uint8_t *p, size_t n) {
     char name[32];
     size_t done = 0;
     table_name(f, kind, k, name);
     const int fd = openat(f->files->dir, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    while (fd >= 0 && done < n) {
+    if (fd < 0) return errno == EMFILE || errno == ENFILE || errno == ENOMEM ? CTL_ERR_BUSY : CTL_ERR;
+    while (done < n) {
         const ssize_t r = pread(fd, p + done, n - done, (off_t)done);
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) break;
         done += (size_t)r;
     }
-    if (fd >= 0) close(fd);
-    return done == n;
+    close(fd);
+    return done == n ? CTL_OK : CTL_ERR;
 }
 
-/* The octets of a bucket, good until the next call.  NULL: no memory, or they cannot be read */
-static const uint8_t *bucket_octets(ctrl_feed_t *f, unsigned k) {
+/* The octets of a bucket, good until the next call.  NULL: *rc says it, as file_get(); no memory: CTL_ERR_BUSY */
+static const uint8_t *bucket_octets(ctrl_feed_t *f, unsigned k, int *rc) {
     const feed_bucket_t *const b = &f->bucket[k];
+    *rc = CTL_OK;
     if (b->b) return b->b;
     if (f->cached == k + 1) return f->cache;
     free(f->cache);
     f->cached = 0;
     f->cache = malloc(b->len);
-    if (!f->cache || !file_get(f, 't', k, f->cache, b->len)) return NULL;
+    *rc = f->cache ? file_get(f, 't', k, f->cache, b->len) : CTL_ERR_BUSY;
+    if (*rc != CTL_OK) return NULL;
     f->cached = k + 1;
     return f->cache;
 }
@@ -294,27 +298,31 @@ static void bucket_keep(ctrl_feed_t *f, unsigned k, uint8_t *b, uint32_t len) {
     }
 }
 
-static bool bucket_make(ctrl_feed_t *f, unsigned k) {
+/* CTL_OK; CTL_ERR_LIMIT: it has more zones than a bucket can hold.  Unless it is CTL_OK, what was said stays, and the call can be made again */
+static int bucket_make(ctrl_feed_t *f, unsigned k) {
     feed_bucket_t *const b = &f->bucket[k];
     krm_bucket_t it = { NULL, NULL, 0 };
     const char *why;
     uint8_t id[KRM_ID_LEN] = { 0 };
     uint32_t n = 0, seq = 0;
     size_t len = 0;
-    const uint8_t *const old = b->len ? bucket_octets(f, k) : NULL;
-    if (b->len && (!old || !krm_bucket_open(&it, k, old, b->len, &why))) return false;
-    if (old && !b->b && (!krm_bucket_id(old, b->len, id) || memcmp(id, f->work->id[k], sizeof(id)) != 0)) return false;      /* (the disk has given something else back) */
+    int rc = CTL_OK;
+    const uint8_t *const old = b->len ? bucket_octets(f, k, &rc) : NULL;
+    if (rc != CTL_OK) return rc;
+    if (old && !krm_bucket_open(&it, k, old, b->len, &why)) return CTL_ERR;
+    if (old && !b->b && (!krm_bucket_id(old, b->len, id) || memcmp(id, f->work->id[k], sizeof(id)) != 0)) return CTL_ERR;      /* (the disk has given something else back) */
     const size_t said = (size_t)b->nfile + b->nlen;
     const size_t most = (size_t)it.left + said / 2 + 1;                  /* (the shortest change has 2 octets: the root zone, unavailable or gone) */
     const size_t cap = KRM_BUCKET_HDR + (size_t)b->len + said;
     item_t *const v = calloc(most, sizeof(*v));
     krm_entry_t *const e = calloc(most, sizeof(*e));
     uint8_t *out = malloc(cap), *const all = b->nfile ? malloc(said) : b->news;
-    bool ok = v && e && out && (all || !said);
-    if (ok && b->nfile) {
-        ok = file_get(f, 'n', k, all, b->nfile);
+    rc = v && e && out && (all || !said) ? CTL_OK : CTL_ERR;
+    if (rc == CTL_OK && b->nfile) {
+        rc = file_get(f, 'n', k, all, b->nfile);
         if (b->nlen) memcpy(all + b->nfile, b->news, b->nlen);
     }
+    bool ok = rc == CTL_OK;
     while (ok && krm_bucket_next(&it, &v[n].e)) n++;
     for (size_t at = 0, l; ok && at < said; n++, at += l) {
         l = feed_change_get(all + at, said - at, &v[n].e);
@@ -322,7 +330,14 @@ static bool bucket_make(ctrl_feed_t *f, unsigned k) {
         ok = l > 0;
     }
     if (ok) qsort(v, n, sizeof(*v), item_cmp);
-    ok = ok && items_merge(f, v, &n, e) && (n == 0 || (krm_bucket_encode(k, e, n, out, cap, &len, &why) && krm_bucket_id(out, len, id)));
+    ok = ok && items_merge(f, v, &n, e);
+    size_t octets = KRM_BUCKET_HDR;
+    for (uint32_t i = 0; ok && i < n; i++) octets += e[i].name_len + 1u + (e[i].state == KRM_PRESENT ? 12u + KRM_ID_LEN : 0);
+    if (ok && octets > KRM_BUCKET_MAX) {
+        rc = CTL_ERR_LIMIT;
+        ok = false;
+    }
+    ok = ok && (n == 0 || (krm_bucket_encode(k, e, n, out, cap, &len, &why) && krm_bucket_id(out, len, id)));
     free(v);
     free(e);
     if (b->nfile) free(all);
@@ -330,7 +345,7 @@ static bool bucket_make(ctrl_feed_t *f, unsigned k) {
         free(out);
         out = NULL;
     }
-    if (!ok) return false;
+    if (!ok) return rc == CTL_OK ? CTL_ERR : rc;
     if (b->nfile) file_end(f, 'n', k, b->nfile);
     f->held -= b->nlen;
     free(b->news);
@@ -340,7 +355,17 @@ static bool bucket_make(ctrl_feed_t *f, unsigned k) {
     bucket_keep(f, k, out, n ? (uint32_t)len : 0);
     krm_root_set(f->work, k, id);
     if (n == 0) f->work->used[k >> 3] &= (uint8_t)~(1u << (7 - (k & 7)));
-    return true;
+    return CTL_OK;
+}
+
+/* The set does not fit: there is no manifest any more, because the buckets that were made already are not those of the last one.  What was said of the others stays for the next set, and nobody
+ * can ask for changes over this gap */
+static void make_unfit(ctrl_feed_t *f) {
+    f->making = f->admit = f->have = false;
+    f->unfit = true;
+    for (unsigned i = 0; i < FEED_LOG; i++) free(f->log[i].e);
+    memset(f->log, 0, FEED_LOG * sizeof(*f->log));
+    f->log_at = f->log_n = 0;
 }
 
 static void make_again(ctrl_feed_t *f) {
@@ -358,7 +383,7 @@ bool feed_large(ctrl_feed_t *f, const uint8_t *name, size_t name_len, const uint
     const int k = krm_bucket_of(name, name_len);
     unsigned i = 0;
     krm_entry_t e;
-    if (!feed_find(f, name, name_len, &e) || e.state != KRM_PRESENT || memcmp(e.id, id, KRM_ID_LEN) != 0) return true;      /* (there is another version, or none) */
+    if (feed_find(f, name, name_len, &e) <= 0 || e.state != KRM_PRESENT || memcmp(e.id, id, KRM_ID_LEN) != 0) return true;      /* (there is another version, or none; or it cannot be read now: it is noted at the next try) */
     while (i < f->nlarge && !(f->large[i].name_len == name_len && memcmp(f->large[i].name, name, name_len) == 0)) i++;
     feed_large_t *const l = i < f->nlarge ? f->large : realloc(f->large, (f->nlarge + 1) * sizeof(*l));
     if (!l) return false;
@@ -381,7 +406,12 @@ int feed_make(ctrl_feed_t *f, bool *changed) {
         const feed_bucket_t *const b = &f->bucket[f->next];
         if (!b->nlen && !b->nfile && !b->again) continue;
         done += (size_t)b->len + b->nfile + b->nlen;
-        if (!bucket_make(f, f->next)) return CTL_ERR;
+        const int rc = bucket_make(f, f->next);
+        if (rc == CTL_ERR_LIMIT) {
+            make_unfit(f);
+            return CTL_OK;
+        }
+        if (rc != CTL_OK) return rc;
     }
     if (f->next < KRM_BUCKETS) return CTL_OK;
     uint8_t *const root = malloc(KRM_ROOT_MAX);
@@ -390,7 +420,7 @@ int feed_make(ctrl_feed_t *f, bool *changed) {
         free(root);
         return CTL_ERR;
     }
-    f->making = false;
+    f->making = f->unfit = false;
     for (unsigned i = 0; f->admit && i < f->npeers; i++) f->peers[i].fresh = false;
     f->admit = false;
     *changed = !f->have || memcmp(id, f->id, KRM_ID_LEN) != 0;
@@ -406,20 +436,22 @@ int feed_make(ctrl_feed_t *f, bool *changed) {
     return log_put(f, id, KRM_ID_LEN, true) ? CTL_OK : CTL_ERR;
 }
 
-bool feed_find(ctrl_feed_t *f, const uint8_t *name, size_t name_len, krm_entry_t *e) {
+int feed_find(ctrl_feed_t *f, const uint8_t *name, size_t name_len, krm_entry_t *e) {
+    int rc = CTL_OK;
     const int k = krm_bucket_of(name, name_len);
-    const uint8_t *const p = k >= 0 && f->bucket[k].len ? bucket_octets(f, (unsigned)k) : NULL;
-    if (!p) return false;
+    const uint8_t *const p = k >= 0 && f->bucket[k].len ? bucket_octets(f, (unsigned)k, &rc) : NULL;
+    if (!p) return rc;                           /* (CTL_OK is 0: the bucket is empty) */
     krm_bucket_t it = bucket_entries(p, f->bucket[k].len);
-    while (krm_bucket_next(&it, e)) if (e->name_len == name_len && memcmp(e->name, name, name_len) == 0) return true;
-    return false;
+    while (krm_bucket_next(&it, e)) if (e->name_len == name_len && memcmp(e->name, name, name_len) == 0) return 1;
+    return 0;
 }
 
-const uint8_t *feed_bucket(ctrl_feed_t *f, const uint8_t id[KRM_ID_LEN], uint32_t *len) {
+const uint8_t *feed_bucket(ctrl_feed_t *f, const uint8_t id[KRM_ID_LEN], uint32_t *len, int *rc) {
+    *rc = 0;
     for (unsigned i = 0; i < KRM_BUCKETS; i++) {
         if (!krm_root_has(f->work, i) || memcmp(f->work->id[i], id, KRM_ID_LEN) != 0) continue;
         *len = f->bucket[i].len;
-        return bucket_octets(f, i);
+        return bucket_octets(f, i, rc);
     }
     return NULL;
 }

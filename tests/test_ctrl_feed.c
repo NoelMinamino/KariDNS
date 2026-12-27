@@ -86,7 +86,9 @@ static void same_as(const set_t *s) {
         krm_entry_t e, f;
         if (!krm_root_has(&root, k)) continue;
         uint32_t len = 0;
-        const uint8_t *const p = feed_bucket(&F, root.id[k], &len);
+        int rc = -1;
+        const uint8_t *const p = feed_bucket(&F, root.id[k], &len, &rc);
+        CHECK(rc == 0);
         CHECK(p && krm_bucket_id(p, len, id) && memcmp(id, root.id[k], sizeof(id)) == 0 && krm_bucket_open(&b, k, p, len, &why));
         while (krm_bucket_next(&b, &e)) {
             const unsigned i = number(&e);
@@ -235,7 +237,8 @@ static void bad_disk(void) {
         }
         unsigned i = 0;
         while (krm_bucket_of(w, name(i, w)) != (int)k) i++;
-        if (kind == 1) CHECK(!feed_find(&F, w, name(i, w), &e) && !feed_bucket(&F, F.work->id[k], &(uint32_t){ 0 }));
+        int got = 0;
+        if (kind == 1) CHECK(feed_find(&F, w, name(i, w), &e) == CTL_ERR && !feed_bucket(&F, F.work->id[k], &(uint32_t){ 0 }, &got) && got == CTL_ERR);
         feed_whole(&F);
         int rc = CTL_OK;
         while (F.making && (rc = feed_make(&F, &changed)) == CTL_OK) { }

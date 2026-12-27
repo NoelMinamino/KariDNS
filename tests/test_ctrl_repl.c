@@ -1135,10 +1135,102 @@ static void many(void) {
         CHECK(asked() == (i < 499 ? CTL_KCR_WANT : 0));
     }
     CHECK(status(0) == CTL_ST_OK && got(0, CTL_T_ZONES, &n) && n == 500 * (12u + 48));
+    /* no descriptor is left for a moment: a plan and an object hear "later", and never that the zones are gone; a manifest is gone on with a little later, and nothing of the set is lost */
+    obj_t x;
+    uint8_t was[48];
+    t_no_open = 1;
+    plan_of(0, 0, "one", 4001, 1);
+    CHECK(status(0) == CTL_ST_BUSY && t_no_open == 0);
+    R->feed[0].cached = 0;
+    t_no_open = 1;
+    CHECK(fetch(&x, 1, REPL_OBJ_BUCKET, R->feed[0].work->id[krm_bucket_of(nm(4001).w, nm(4001).n)], CHUNK) == CTL_ERR_BUSY && t_no_open == 0);
+    memcpy(was, R->feed[0].id, 48);
+    zone(0, 4001, 2, 100);
+    turn();
+    R->feed[0].cached = 0;
+    t_no_open = 1;
+    complete(0);
+    CHECK(R->feed[0].making && t_no_open == 0 && memcmp(was, R->feed[0].id, 48) == 0 && ctrl_repl_turn(R, (ctl_now_t){ g_mono, 0 }) == g_mono + REPL_AGAIN);
+    g_mono += REPL_AGAIN;
+    turn();
+    krm_entry_t e;
+    CHECK(!R->feed[0].making && memcmp(was, R->feed[0].id, 48) != 0 && feed_find(&R->feed[0], nm(4001).w, nm(4001).n, &e) == 1 && e.serial == 2);
+    /* transfers leave some for the server itself */
+    plan_of(0, 0, "one", 4002, 1);
+    CHECK(asked() == CTL_KCR_WANT);
+    serve(4002, 1, 10);
+    turn();
+    uint8_t batch[48];
+    memcpy(batch, got(0, CTL_T_BATCH, NULL), 48);
+    const int most = R->fd_max;
+    struct rlimit fds;
+    CHECK(getrlimit(RLIMIT_NOFILE, &fds) == 0 && (fds.rlim_cur >= INT_MAX || most == (int)fds.rlim_cur - REPL_FDS));
+    const int next = dup(0);
+    close(next);
+    R->fd_max = next;
+    CHECK(fetch(&x, 0, REPL_OBJ_BATCH, batch, CHUNK) == CTL_ERR_BUSY && dup(0) == next);
+    close(next);
+    R->fd_max = next + 1;
+    CHECK(fetch(&x, 0, REPL_OBJ_BATCH, batch, CHUNK) == CTL_OK);
+    fetch_end(&x);
+    R->fd_max = most;
     feed(0, "two", 0, 1);
     feeds(1);
     turn();
     CHECK(R->tables.octets == 0 && files() == 0);
+    stop();
+}
+
+/* A feed with more zones than a bucket holds: this one has no manifest, and says why; the other one goes on.  With fewer zones it is there again */
+#define LONG 3400                                /* zones with 316 octets each in one bucket of 1 MiB */
+static void too_many(void) {
+    static uint8_t w[LONG][256];
+    uint8_t b[CTL_KCR_WANT_MAX], id[48], old[48], two[48];
+    unsigned n = 0;
+    two_feeds();
+    memcpy(old, R->feed[0].id, 48);
+    memcpy(two, R->feed[1].id, 48);
+    for (uint64_t i = 0; n < LONG; i++) {        /* names of 255 octets, all of bucket 5 */
+        uint8_t *const p = w[n];
+        memset(p, 'a', 255);
+        p[0] = p[64] = p[128] = 63;
+        p[192] = 61;
+        p[254] = 0;
+        for (int k = 0; k < 8; k++) p[1 + k] = (uint8_t)('a' + (i >> (4 * k) & 15));
+        n += krm_bucket_of(p, 255) == 5;
+    }
+    memset(id, 7, sizeof(id));
+#define SAY(from, to, is) for (unsigned i = from; i < to; i++) raw(b, is ? ctl_kcr_put_zone(b, 0, w[i], 255, 1, 1000, id) : ctl_kcr_put_gone(b, 0, w[i], 255))
+    SAY(0, LONG, true);
+    complete(0);
+    const char *why;
+    CHECK(!ctrl_repl_over(R, &why) && R->feed[0].unfit && !R->feed[0].have && !R->feed[0].making && says() == REPL_QUIET);
+    req("one");
+    call(0, 0, CTL_OP_REPL_HEAD);
+    CHECK(status(0) == CTL_ST_OK && A[0].len == 0);
+    with(CTL_T_MANIFEST, old, 48);
+    call(0, 0, CTL_OP_REPL_CHANGES);
+    CHECK(status(0) == CTL_ST_PRECONDITION);
+    zone(1, 3, 2, 1000);
+    complete(1);
+    CHECK(R->feed[1].have && memcmp(R->feed[1].id, two, 48) != 0);
+    CHECK(ctrl_repl_turn(R, (ctl_now_t){ g_mono, 0 }) == g_mono + REPL_LATE);
+    g_mono += REPL_LATE + 1;
+    CHECK(says() == REPL_LATE_LINE && strstr(g_line, "feed 'one' cannot be given out completely for 60 s: it has more zones than a manifest can hold") && says() == REPL_QUIET);
+    /* the next set is still too large, and nothing is said twice; then it is not */
+    SAY(0, 1, false);
+    complete(0);
+    CHECK(R->feed[0].unfit && says() == REPL_QUIET);
+    SAY(1, 200, false);
+    complete(0);
+    CHECK(!R->feed[0].unfit && R->feed[0].have && says() == REPL_WELL_LINE && says() == REPL_QUIET);
+    krm_entry_t e;
+    CHECK(feed_find(&R->feed[0], w[199], 255, &e) == 0 && feed_find(&R->feed[0], w[200], 255, &e) == 1 && feed_find(&R->feed[0], nm(3).w, nm(3).n, &e) == 1);
+    req("one");
+    with(CTL_T_MANIFEST, old, 48);
+    call(0, 0, CTL_OP_REPL_CHANGES);             /* (what has changed since then is not known) */
+    CHECK(status(0) == CTL_ST_PRECONDITION);
+#undef SAY
     stop();
 }
 
@@ -1262,6 +1354,7 @@ int main(void) {
     RUN(spool);
     RUN(trouble);
     RUN(many);
+    RUN(too_many);
     RUN(wrong);
     RUN(memory);
     snprintf(cmd, sizeof(cmd), "rm -rf %s", top);
