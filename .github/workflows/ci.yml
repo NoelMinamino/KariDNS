@@ -649,10 +649,22 @@ jobs:
           DAG=./dag.exe KARIDNS_TEST_REQUIRE=1 KARIDNS_TEST_NO_DIG=1 sh tests/run_dag_idn_test.sh
 
       - name: Build and test dnsqps.exe, build dnsswarm.exe
-        timeout-minutes: 12
+        timeout-minutes: 15
         shell: msys2 {0}
+        # Twice (2026-12-27) this step stood still, and neither its time limit nor a cancellation ended it: no log was left.  So the script writes into a file, holds nothing of the step open,
+        # and the step looks at it for 10 minutes at most: when it still runs then, the log and the processes are shown.
         run: |
-          sh tests/run_ci_dnsqps.sh --no-unit
+          sh tests/run_ci_dnsqps.sh --no-unit > dnsqps_ci.log 2>&1 < /dev/null &
+          p=$!
+          i=0
+          while kill -0 "$p" 2>/dev/null && [ "$i" -lt 600 ]; do sleep 1; i=$((i + 1)); done
+          cat dnsqps_ci.log
+          if kill -0 "$p" 2>/dev/null; then
+            echo "FAIL: tests/run_ci_dnsqps.sh still runs after $i s; the last line above is where it stands"
+            ps -efW | grep -i -E "dnsqps|dnsswarm|test_dq|openssl|perl|make|gcc| sh" | head -40
+            exit 1
+          fi
+          wait "$p"
 
   # ---------------------------------------------------------------------------
   # Coverage quality gate (FreeBSD only: the server core needs kqueue/Capsicum).
