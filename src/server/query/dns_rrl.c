@@ -50,11 +50,11 @@ rrl_response_class_t get_rrl_class(const uint8_t *res_buf, size_t res_len) {
   uint8_t rcode = res_buf[3] & 0x0F;
   uint16_t ancount = (res_buf[6] << 8) | res_buf[7];
   uint16_t nscount = (res_buf[8] << 8) | res_buf[9];
+  /* An Answer section: BIND asks the limiter once, at the first RRset of the answer (lib/ns/query.c query_checkrrl()), before it follows a CNAME or DNAME.  So how the chain ends does not count: at a name that
+   * does not exist (NXDOMAIN), in a loop (SERVFAIL) or with a name that is too long (YXDOMAIN) */
+  if (ancount > 0 && (rcode == 0 || rcode == 2 || rcode == 3 || rcode == 6)) return RRL_RESP_NOERROR;
   if (rcode == 3) return RRL_RESP_NXDOMAIN;
-  /* SERVFAIL with an Answer section: a CNAME / DNAME loop, counted for its name as in BIND, which asks the limiter at the first CNAME */
-  if (rcode == 2 && ancount > 0) return RRL_RESP_NOERROR;
   if (rcode == 0) {
-    if (ancount > 0) return RRL_RESP_NOERROR;
     /* AA=0 で権威部がある応答は委任 (referral)。BIND の DNS_R_DELEGATION と同じ扱い */
     if (!(res_buf[2] & 0x04) && nscount > 0) return RRL_RESP_REFERRAL;
     return RRL_RESP_NODATA;
@@ -86,6 +86,17 @@ static bool rrl_referral_name(const uint8_t *res, size_t res_len, char *out, siz
   return true;
 }
 
+/* The Answer section begins with a DNAME: its owner (as in BIND, whose query_checkrrl() counts for the name that was found, the owner of the DNAME).  Any number of names below it get an answer, so
+ * they share one account.  Read from the response, so that an answer of the response cache counts alike.  An answer that begins with anything else costs the steps over two names (the second
+ * is a pointer, RFC 1035 §4.1.4). */
+static bool rrl_dname_owner(const uint8_t *res, size_t res_len, char *out, size_t cap) {
+  size_t owner, next;
+  if (res[4] != 0 || res[5] != 1 || skip_wire_name(res, res_len, DNS_HEADER_SIZE, &owner) != 0) return false;
+  owner += 4;
+  if (skip_wire_name(res, res_len, owner, &next) != 0 || next + 10 > res_len || res[next] != 0 || res[next + 1] != 39) return false;
+  return expand_wire_name_to_buffer(res, res_len, owner, &next, out, cap) > 0;     /* (rrl_key_hash() leaves the last dot out) */
+}
+
 void rrl_make_key(rrl_key_t *key, const uint8_t *res, size_t res_len, const char *qname,
                   uint16_t qtype, uint16_t qclass, const char *zone, bool wildcard,
                   char *namebuf, size_t namebuf_cap) {
@@ -95,6 +106,11 @@ void rrl_make_key(rrl_key_t *key, const uint8_t *res, size_t res_len, const char
   key->qclass = qclass;
   switch (key->cls) {
   case RRL_RESP_NOERROR:
+    if (namebuf && rrl_dname_owner(res, res_len, namebuf, namebuf_cap)) {
+      key->name = namebuf;
+      break;
+    }
+    /* fall through */
   case RRL_RESP_NODATA:
     /* ワイルドカードから作った応答は "*.<ゾーン>" の1つのバケットにまとめる (BIND make_key()) */
     if (wildcard && zone) {
@@ -139,7 +155,7 @@ static bool rrl_is_exempt(const struct sockaddr *client_addr, const rate_limit_c
 
 /* キーのハッシュ。対象は BIND の make_key() と同じ:
  *   クライアント: ipv4-prefix-length / ipv6-prefix-length でまとめたアドレス
- *   NOERROR: 名前 + QTYPE + QCLASS、NODATA / referral: 名前 + QCLASS、NXDOMAIN: ゾーン名、
+ *   NOERROR: 名前 (答えが DNAME で始まるならその所有者) + QTYPE + QCLASS、NODATA / referral: 名前 + QCLASS、NXDOMAIN: ゾーン名、
  *   エラーと all-per-second: クライアントだけ
  * どれも view ごとに別に数える (key->scope。BIND は view ごとに表を持つ)。
  * 名前は大文字小文字を区別しない。0 は空きバケットの印なので使わない。 */

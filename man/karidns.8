@@ -1612,8 +1612,8 @@ records of the loop, each once, as by BIND 9.20 (RFC 1034 \[u00A7]5.2.2). A
 chain that is only long is no error there: up to 15 links are answered whole,
 and after 16 the answer ends with \fBNOERROR\fR and the resolver goes on itself;
 BIND answers \fBSERVFAIL\fR from 12 links on
-(\fBmax\-query\-restarts\fR). \fBrate\-limit\fR counts a loop as an answer for
-its name (\fBresponses\-per\-second\fR).
+(\fBmax\-query\-restarts\fR). \fBrate\-limit\fR counts a loop as an answer, not
+as an error (\fBresponses\-per\-second\fR).
 .IP \(bu 2
 \fBSingleton types\fR: \fBRESINFO\fR (RFC 9606 \[u00A7]3; BIND marks it
 \fBDNS_RDATATYPEATTR_SINGLETON\fR) may have only one record at a name. Two

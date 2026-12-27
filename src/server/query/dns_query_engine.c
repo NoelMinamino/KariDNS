@@ -45,6 +45,7 @@ static _Thread_local bool t_resolve_chained;
 /* The answer has an RRset of the type that was asked for / a CNAME made from a DNAME: which answers with the DO bit are stored (rcache_do_stored()) */
 static _Thread_local bool t_resolve_matched;
 static _Thread_local bool t_resolve_dname;
+static _Thread_local bool t_resolve_wildcard;     /* some RRset of the answer is made from a wildcard (t_query_rrl_info.wildcard: the first one) */
 /* The answer is a referral, or a chain that ends in one (AA=1 then: RFC 1035 §4.1.1).  Neither is stored */
 static _Thread_local bool t_resolve_referral;
 /* The answer reads another zone of the view than the one the query was routed to (a CNAME / DNAME chain, the glue of an NS / MX / SRV target) and that
@@ -1906,7 +1907,8 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
                 found = true;
                 wc_found = true;
                 type_matched = true;
-                t_query_rrl_info.wildcard = true; /* D-05 */
+                t_resolve_wildcard = true;
+                if (depth == 0) t_query_rrl_info.wildcard = true; /* D-05 */
                 k = wend;                         /* (the wildcard's own records are not listed) */
               }
             }
@@ -1932,7 +1934,8 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
               if (!rr_valid(img, k, tinydns_now, client_loc, client_ecs_tag, client_loc_tag, &eff_ttl)) continue;
               found = true;
               wc_found = true;
-              t_query_rrl_info.wildcard = true; /* D-05: RRL は "*.<ゾーン>" で数える */
+              t_resolve_wildcard = true;
+              if (depth == 0) t_query_rrl_info.wildcard = true; /* D-05: RRL は "*.<ゾーン>" で数える */
               uint16_t rec_type = img_rrs[k].type;
               bool follow_cname = false;
               if (rec_type == 5) {
@@ -2119,7 +2122,8 @@ const char *qname, uint16_t qclass, const uint16_t *qtypes, int num_qtypes,
                                   res, max_res_len, offset, comp_ctx, ancount, &glue);
               if (ww < 0) this_qtx_failed = true;
               else if (ww > 0) wcx_found = qtx_matched = true;
-              if (wcx_found) t_query_rrl_info.wildcard = true; /* D-05 */
+              if (wcx_found) t_resolve_wildcard = true;
+              if (wcx_found && depth == 0) t_query_rrl_info.wildcard = true; /* D-05 */
             }
             if (wcx_found || this_qtx_failed) break;
 
@@ -3726,7 +3730,7 @@ STATIC_TEST void rcache_store(uint64_t tag, bool with_do, uint16_t qtype, const 
 /* An answer with the DO bit from a zone with signatures: is it one that somebody who makes up names or types cannot have in any number?  Not from a wildcard or a DNAME (any name), nor a
  * CNAME without an RRset of the QTYPE behind it (any type), but for the types that resolvers ask for. */
 static bool rcache_do_stored(uint16_t qtype) {
-  if (t_query_rrl_info.wildcard || t_resolve_dname) return false;
+  if (t_resolve_wildcard || t_resolve_dname) return false;
   return t_resolve_matched || qtype == 1 || qtype == 28 || qtype == 65 /* HTTPS */;
 }
 
@@ -5606,6 +5610,7 @@ static int process_query_body(const uint8_t *req, size_t req_len, uint8_t *res,
   t_resolve_chained = false;
   t_resolve_matched = false;
   t_resolve_dname = false;
+  t_resolve_wildcard = false;
   t_resolve_referral = false;
   t_resolve_alias_failed = false;
   t_resolve_xzone_expired = false;
