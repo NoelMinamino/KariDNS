@@ -450,7 +450,7 @@ static bool right_db(unsigned feed, const char *zone) {
 
 /* --- the tests ------------------------------------------------------------------------------------------------------------------------------------------------------ */
 
-#define ZONES "zone \"a.test\" { type master; file \"%s/a\"; allow-transfer { none; }; }; zone \"B.test\" { type primary; file \"%s/b\"; }; zone \"lost.test\" { type master; file \"%s/lost\"; };" \
+#define ZONES "zone \"a.test\" { type master; file \"%s/a\"; allow-transfer { none; }; allow-query { 192.0.2.0/24; }; }; zone \"B.test\" { type primary; file \"%s/b\"; }; zone \"lost.test\" { type master; file \"%s/lost\"; allow-query { any; }; };" \
               "zone \"big.test\" { type master; file \"%s/big\"; }; zone \"s.test\" { type slave; masters { 192.0.2.9; }; };\n"
 #define DIRS g_dir, g_dir, g_dir, g_dir
 #define TWO "publish-feed \"all\" { peers { r1; r2; }; }; publish-feed \"some\" { peers { r2; }; zones { \"b.test\"; }; };\n"
@@ -513,7 +513,8 @@ static void first(void) {
     CHECK(D.nfeeds == 2 && strcmp(D.feed[0], "all") == 0 && strcmp(D.feed[1], "some") == 0 && D.peers[0] == 2 && D.peers[1] == 1 && strcmp(D.peer[1], "r2") == 0);
     CHECK(count(0) == 4 && count(1) == 1 && right(0, "__default__", "a.test.") && right(0, "__default__", "b.test.") && right(0, "__default__", "big.test.") && right(1, "__default__", "b.test."));
     CHECK(known(0, "lost.test.") && !known(0, "lost.test.")->there && known(0, "a.test.")->serial == 1);
-    CHECK(wait_log("'all' has its first complete set: 4 zones, 1 of them unavailable", 1) && wait_log("'some' has its first complete set: 1 zone, 0 of", 1));
+    CHECK(wait_log("'all' has its first complete set: 4 zones, 1 of them unavailable; 2 of them have an allow-query of their own, which does not go with them", 1));
+    CHECK(wait_log("'some' has its first complete set: 1 zone, 0 of them unavailable", 1) && logged("allow-query") == 1);      /* (nothing is said of it where there is none) */
     quiet();
 }
 

@@ -99,6 +99,7 @@ typedef struct {
   uint8_t walk;                            /* of the database: the walk that has seen it last (pub_view_t.walk) */
   bool due : 1;                            /* in T.due */
   bool conf : 1;                           /* a zone { } of the configuration; else one of the database */
+  bool query : 1;                          /* it has an allow-query of its own, which does not go with it (one of the database cannot have any) */
   uint16_t feeds;                          /* the feeds that have it, a bit for each; 0: it has left them */
   uint16_t known, said;                    /* those that were told of it, and of these those that have its present state */
   uint64_t order, set;                     /* the state that was looked at last: the number of its publication, or its key in the database, and a hash of its settings (set 0: unavailable) */
@@ -445,6 +446,7 @@ typedef struct {
   const zone_image_t *img;                 /* NULL: only order and set are known */
   uint32_t serial;
   uint64_t order, set;
+  bool query;                              /* as in pub_zone_t */
   krs_image_opts_t o;
 } pin_t;
 typedef enum { PIN_OK, PIN_NONE, PIN_LATER } pin_rc_t;      /* PIN_NONE: it is unavailable; PIN_LATER: a reload is under way */
@@ -552,9 +554,11 @@ static pin_rc_t pin_take(const pub_zone_t *z, pin_t *p) {
   pin_rc_t rc = cfg && snap && cfg->generation == T.gen && snap->built_gen == T.gen ? PIN_NONE : PIN_LATER;
   zone_db_entry_t *const e = rc == PIN_NONE ? snapshot_get_zone_in_view(snap, T.view[z->view].name, z->name) : NULL;
   if (e && e->kind == ZONE_KIND_PRIMARY) {
+    const zone_config_t *const own = zone_entry_config(cfg, e);
+    p->query = own && zext(own)->acl.query;
     p->order = atomic_load_explicit(&e->publish_order, memory_order_seq_cst);      /* (before the version: a publication between the two is seen again by its notice) */
     zone_version_t *const v = atomic_load_explicit(&e->rcu.active, memory_order_acquire);
-    if (v && img_set(p, v->image)) rc = settings_take(p, cfg, zone_entry_config(cfg, e), zone_vname(e), v->image);
+    if (v && img_set(p, v->image)) rc = settings_take(p, cfg, own, zone_vname(e), v->image);
     if (rc == PIN_OK) {
       xfr_entry_hold(e);
       atomic_fetch_add_explicit(&v->xfr_refs, 1, memory_order_acq_rel);
@@ -625,6 +629,7 @@ static bool zone_look(pub_zone_t *z) {
   pin_t p;
   if (!z->feeds) return true;              /* (it has left them) */
   pin_rc_t pr = pin_take(z, &p);
+  if (pr != PIN_LATER) z->query = p.query;
   if (pr != PIN_LATER && p.order == z->order && p.set == z->set && !(z->feeds & ~z->said)) {
     pin_drop(&p);
     return true;
@@ -778,9 +783,11 @@ static void sets_look(void) {
     }
     if (f->owed && !put(b, ctl_kcr_put_complete(b, (uint16_t)i))) return;
     if (!f->told || f->said) {
-      size_t n = 0, no = 0;
-      for (size_t k = 0; k < T.n; k++) if (T.zone[k].feeds >> i & 1) n++, no += T.zone[k].set == 0;
-      syslog(LOG_NOTICE, "[CTRL] feed '%s' has %s complete set%s: %zu zone%s, %zu of them unavailable", f->name, f->told ? "a" : "its first", f->told ? " again" : "", n, n == 1 ? "" : "s", no);
+      size_t n = 0, no = 0, nq = 0;
+      char query[100] = "";
+      for (size_t k = 0; k < T.n; k++) if (T.zone[k].feeds >> i & 1) n++, no += T.zone[k].set == 0, nq += T.zone[k].query;
+      if (nq) snprintf(query, sizeof(query), "; %zu of them %s an allow-query of %s own, which does not go with %s", nq, nq == 1 ? "has" : "have", nq == 1 ? "its" : "their", nq == 1 ? "it" : "them");
+      syslog(LOG_NOTICE, "[CTRL] feed '%s' has %s complete set%s: %zu zone%s, %zu of them unavailable%s", f->name, f->told ? "a" : "its first", f->told ? " again" : "", n, n == 1 ? "" : "s", no, query);
     }
     f->owed = false;
     f->told = true;

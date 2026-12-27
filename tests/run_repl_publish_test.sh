@@ -49,7 +49,7 @@ options { pid-file "none"; user "nobody"; group "nobody"; port $P; listen-on { 1
 };
 control-channel { socket "$W/ctl.sock"; secret "$CSEC"; algorithm hmac-sha256; };
 zone "one.test" { type master; file "$W/one.zone"; $ONE_SET };
-zone "none.test" { type master; file "$W/none.zone"; allow-transfer { none; }; };
+zone "none.test" { type master; file "$W/none.zone"; allow-transfer { none; }; allow-query { 127.0.0.0/8; }; };
 zone "missing.test" { type master; file "$W/missing.zone"; };
 zone "big.test" { type master; file "$W/big.zone"; };
 $GONE
@@ -80,7 +80,7 @@ repl r2 nosuch head; said 1 '^status 5$' "... and so is one that does not exist"
 repl ro all head; said 1 '^status 2$' "a peer without the right: DENIED"
 _h=$(head_id); repl r1 all object 1 "$_h"; said 0 'octets$' "the root of the manifest"
 repl r2 some object 1 "$_h"; said 1 'refused.*status 5$' "... which another peer does not get"
-grep -q "\[CTRL\] feed 'all' has its first complete set: 5 zones, 1 of them unavailable" "$W/s.log" && pass "the log says that the feed is complete" || fail "the log: $(grep feed "$W/s.log")"
+grep -q "\[CTRL\] feed 'all' has its first complete set: 5 zones, 1 of them unavailable; 1 of them has an allow-query of its own, which does not go with it" "$W/s.log" && pass "the log says that the feed is complete" || fail "the log: $(grep feed "$W/s.log")"
 
 echo "== B: what changes"
 _h=$(head_id); zone one.test 1 192.0.2.81 > "$W/one.zone"
