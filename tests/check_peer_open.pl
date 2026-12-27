@@ -39,6 +39,8 @@ my @rules = (
     ['TLS_CHECK_NONE', 'src/',             # the same on the way to karidns-tls and in it (the server writes the number of tls_verify_of())
         ['src/tls/tls_msg.h', '-', 1, 'its definition'],
         ['src/server/core/dns_tls_peer.c', 'as_wanted', 1, 'the comparison'],
+        ['src/server/xfr/dns_peer.c', 'open_tls', 1, 'the words for the log: what karidns-tls says that it checked'],
+        ['src/server/xfr/dns_peer.c', 'peer_check_text', 1, 'the words for zonestatus'],
         ['src/tls/tls_ctx.c', 'use_check', 1, 'the comparison'],
         ['src/tls/tls_client.c', 'set_wanted', 1, 'the comparison'],
         ['src/tls/tls_client.c', 'open_one', 1, 'the comparison'],

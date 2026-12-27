@@ -78,6 +78,7 @@ When the manager process itself is killed, nobody is left to write `proc.died`: 
 |---|---|---|---|---|
 | `xfr.failed` | E W | repeat | a transfer failed; tried again. `zone.expired` is the backstop | `[AXFR] Successfully transferred zone ...` (none when the zone was already current) |
 | `xfr.tsig` | E W | today | TSIG of a primary is wrong. Keys, clocks | the same |
+| `xfr.tls` | W | today | a primary or NOTIFY target is not used because of TLS: an expired certificate, say. `zone.expired` is the backstop | `[AXFR] Successfully transferred zone ... over TLS` |
 | `xfr.limit` | E | today | a transfer was given up. `max-transfer-*`, `max-zone-*` | the same |
 | `notify.failed` | E W | repeat | a NOTIFY failed; the secondary follows at its refresh | - |
 | `tls.cert.refused` | E | today | a certificate or key was refused, the old one is in memory only. Correct before a restart | `[TLS] tls '...': certificate loaded: ...` |

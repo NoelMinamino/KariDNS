@@ -43,6 +43,8 @@ char g_startup_cwd[PATH_MAX] = "";
 
 static _Atomic int g_log_no_way;
 static _Atomic int g_log_not_sent;         /* lines that say how many NOTIFYs a target did not get */
+static _Atomic int g_log_tls;              /* lines (xfr.tls), and the last of them */
+static char g_log_tls_line[1024];
 static _Atomic int g_log_over_tls;         /* lines that say that a NOTIFY was acknowledged over TLS (tls 'x') */
 void syslog(int priority, const char *format, ...) {
     (void)priority;
@@ -53,7 +55,11 @@ void syslog(int priority, const char *format, ...) {
     va_end(la);
     if (strstr(line, "TLS is not possible") || strstr(line, "its tls statement is not in the configuration") || strstr(line, "a defect of this server")) atomic_fetch_add(&g_log_no_way, 1);
     if (strstr(line, "were not sent (")) atomic_fetch_add(&g_log_not_sent, 1);
-    if (strstr(line, "acknowledged by") && strstr(line, "over TLS (tls 'x')")) atomic_fetch_add(&g_log_over_tls, 1);
+    if (strstr(line, "(xfr.tls)")) {
+        atomic_fetch_add(&g_log_tls, 1);
+        snprintf(g_log_tls_line, sizeof(g_log_tls_line), "%s", line);
+    }
+    if (strstr(line, "acknowledged by") && strstr(line, "over TLS (tls 'x', not verified)")) atomic_fetch_add(&g_log_over_tls, 1);
     if (getenv("NT_DEBUG")) { /* NT_DEBUG=1 ./test_dynamic_update_engine shows what the server would have logged */
         va_list ap;
         va_start(ap, format);

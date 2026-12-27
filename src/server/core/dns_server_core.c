@@ -3833,6 +3833,33 @@ STATIC_TEST void xfr_build_primaries(server_config_t *active, zone_db_snapshot_t
   ctx->nprim = n;
 }
 
+/* 0.8 A3, for `zonestatus`: the primaries of a secondary zone, how the one that answered last was verified, and what TLS has against one.  0: none of them has a `tls` */
+size_t xfr_tls_zonestatus(server_config_t *active, zone_db_snapshot_t *snap, zone_db_entry_t *entry, char *out, size_t cap) {
+  axfr_bg_ctx_t *const c = calloc(1, sizeof(*c));
+  size_t o = 0;
+  bool any = false;
+  if (!c || cap == 0) {
+    free(c);
+    return 0;
+  }
+#define APP(...) do { const int n_ = snprintf(out + o, cap - o, __VA_ARGS__); if (n_ > 0) o = (size_t)n_ >= cap - o ? cap - 1 : o + (size_t)n_; } while (0)
+  xfr_build_primaries(active, snap, entry, entry->is_catalog_member ? NULL : zone_entry_config(active, entry), c);
+  for (int i = 0; i < c->nprim; i++) any = any || c->prim[i].via.way == PEER_TLS;
+  for (int i = 0; any && i < c->nprim; i++)
+    APP("%s%s port %d%s%s", i ? ", " : "Primaries: ", c->prim[i].ip, c->prim[i].port > 0 ? c->prim[i].port : 53, c->prim[i].via.way == PEER_TLS ? " tls " : "", c->prim[i].via.tls);
+  if (any) {
+    const uint8_t check = atomic_load_explicit(&zone_xr(entry)->tls_checked, memory_order_relaxed);
+    const char *const why = atomic_load_explicit(&zone_xr(entry)->tls_why, memory_order_relaxed);
+    APP("\n");
+    if (check) APP("Last answer of a primary: over TLS, %s\n", peer_check_text(check));
+    if (why) APP("TLS keeps a primary from being used: %s\n", why);
+  }
+#undef APP
+  for (int i = 0; i < c->nprim; i++) OPENSSL_cleanse(c->prim[i].tsig_secret_decoded, sizeof(c->prim[i].tsig_secret_decoded));
+  free(c);
+  return o;
+}
+
 /* The name of a buffer size in a message: the earlier spelling where the configuration wrote that one, else BIND's. */
 const char *udp_buf_name(const server_config_t *cfg, bool send) {
   const char *early = send ? "udp-sndbuf-size" : "udp-recvbuf-size";

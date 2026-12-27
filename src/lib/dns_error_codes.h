@@ -67,6 +67,7 @@ X (STORE_DELETE_GUARD, "store.delete-guard", "E", 1, "Store", "the database sudd
 /* ---- transfers and NOTIFY ---- */
 X (XFR_FAILED, "xfr.failed", "EW", 2, "AXFR", "a secondary zone could not be transferred from its primaries")
 X (XFR_TSIG, "xfr.tsig", "EW", 7, "AXFR", "an answer of a primary has no valid TSIG, or the primary refused ours")
+X (XFR_TLS, "xfr.tls", "W", 3, "AXFR Notify TLS", "TLS keeps a primary or a NOTIFY target from being used, or karidns-tls has not run for a minute")
 X (XFR_LIMIT, "xfr.limit", "E", 5, "AXFR", "a transfer was given up: too slow, too many bytes or too many records")
 X (NOTIFY_FAILED, "notify.failed", "EW", 11, "Notify Frontend", "a NOTIFY could not be sent or was refused by its receiver")
 

@@ -338,7 +338,9 @@ int notify_tcp_in_flight(void) { return atomic_load_explicit(&g_notify_tcp_activ
 
 /* One TCP attempt for the NOTIFY of p (a private copy): a new ID and signature, a connection from the source address of p (over TLS when p->via says so), the exchange, the
  * checks of the answer.  true = answered (rcode set); false = failed, why says how, and later: nothing was tried. */
-static bool notify_tcp_attempt(notify_pending_t *p, bool known, unsigned *rcode, char *why, size_t whysz, bool *later) {
+static bool notify_tcp_attempt(notify_pending_t *p, bool known, unsigned *rcode, char *why, size_t whysz, bool *later, peer_fail_t *no, char *over, size_t oversz) {
+  memset(no, 0, sizeof(*no));
+  *later = false;
   p->id = (uint16_t)(arc4random() & 0xFFFF);
   p->pkt[0] = (uint8_t)(p->id >> 8);
   p->pkt[1] = (uint8_t)(p->id & 0xFF);
@@ -355,11 +357,10 @@ static bool notify_tcp_attempt(notify_pending_t *p, bool known, unsigned *rcode,
     memcpy(o.src, p->src, sizeof(o.src));
   }
   int64_t deadline = dns_mono_ms() + p->tcp_timeout_ms;
-  peer_fail_t no;
-  peer_conn_t *const conn = peer_open(&p->via, &p->dest, &o, known ? PEER_FOR_NOTIFY_KNOWN : PEER_FOR_NOTIFY, &no);
-  *later = !conn && no.why == PEER_LATER;
+  peer_conn_t *const conn = peer_open(&p->via, &p->dest, &o, known ? PEER_FOR_NOTIFY_KNOWN : PEER_FOR_NOTIFY, no);
+  *later = !conn && no->why == PEER_LATER;
   if (!conn) {
-    snprintf(why, whysz, "%s%s", no.text, no.why == PEER_UNREACHABLE && p->has_src ? " (from the configured notify source address)" : "");
+    snprintf(why, whysz, "%s%s", no->text, no->why == PEER_UNREACHABLE && p->has_src ? " (from the configured notify source address)" : "");
     return false;
   }
   if (deadline <= dns_mono_ms()) {                       /* (nothing is sent whose answer nobody waits for) */
@@ -372,7 +373,9 @@ static bool notify_tcp_attempt(notify_pending_t *p, bool known, unsigned *rcode,
   int64_t left = deadline - dns_mono_ms();
   int rc = peer_exchange(conn, p->pkt, p->pkt_len, resp, sizeof(resp), &rlen, left > 0 ? (int)left : 1);
   const char *const tls = peer_end_text(conn);           /* (a peer that wants a certificate says so behind the handshake) */
+  if (peer_over(conn, NULL)[0]) snprintf(over, oversz, "%s", peer_over(conn, NULL));
   peer_close(conn);
+  if (rc != NOTIFY_TCP_OK && tls) *no = (peer_fail_t){ .why = PEER_NO_TLS, .text = tls };
   if (rc != NOTIFY_TCP_OK) {
     snprintf(why, whysz, "%s", tls ? tls : rc == NOTIFY_TCP_TIMEOUT ? "timed out" : rc == NOTIFY_TCP_CLOSED ? "the connection was closed before the answer"
                               : rc == NOTIFY_TCP_BAD_LENGTH ? "the answer has an impossible length" : "connection error");
@@ -409,7 +412,7 @@ static void *notify_tcp_thread(void *arg) {
   const int place = job->place;
   int end = TCP_PLACE_FAILED;
   bool back = false;                       /* the NOTIFY is not done with: it goes back to its list */
-  char over[sizeof(p->via.tls) + 32] = " over TCP";
+  char over[PEER_OVER_MAX] = " over TCP";
   if (p->via.way == PEER_TLS) snprintf(over, sizeof(over), " over TLS (tls '%s')", p->via.tls);
   for (int attempt = 1; attempt <= job->tries; attempt++) {
     char why[192];
@@ -421,7 +424,8 @@ static void *notify_tcp_thread(void *arg) {
       back = true;
       break;
     }
-    if (notify_tcp_attempt(p, job->known, &rcode, why, sizeof(why), &later)) {
+    peer_fail_t no;
+    if (notify_tcp_attempt(p, job->known, &rcode, why, sizeof(why), &later, &no, over, sizeof(over))) {
       notify_log_answer(p, a, rcode, over);
       end = TCP_PLACE_ANSWERED;
       break;
@@ -429,6 +433,10 @@ static void *notify_tcp_thread(void *arg) {
     if (later) {
       logev_post(LOGC_NOTIFY, 1, NULL, 0, "[Notify] zone '%s': NOTIFY to %s%s is sent later: %s", p->domain, a, over, why);
       end = TCP_PLACE_NOT_ASKED;
+      break;
+    }
+    if (no.why == PEER_NO_TLS) {                         /* (one line a minute for all zones) */
+      peer_tls_refused(false, p->domain, a, p->via.tls, &no);
       break;
     }
     if (attempt < job->tries) syslog(LOG_NOTICE, "[Notify] zone '%s': NOTIFY to %s%s failed: %s: retrying over TCP", p->domain, a, over, why);

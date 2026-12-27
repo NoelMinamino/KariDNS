@@ -256,7 +256,17 @@ size_t tls_format_stats(char *buf, size_t cap, uint64_t queries) {
                  __builtin_popcount(atomic_load_explicit(&t->listeners_down, memory_order_relaxed)), atomic_load_explicit(&g_tls_listen_closed, memory_order_relaxed),
                  V(late_wakes), V(unanswered), V(late_answers), V(link_broken), V(channel_full), V(updates_refused), (unsigned long long)queries, V(down_why), V(down_detail),
                  V(handshakes_delayed), V(handshake_cpu_us) / 1000, atomic_load_explicit(&g_tls_transfers, memory_order_relaxed));
-#undef V
   }
-  return snprintf_len(n, cap);
+  const size_t o = snprintf_len(n, cap);
+  t = g_tls_cli.wanted ? g_tls_cli.shm : NULL;           /* (--role client: towards primaries and NOTIFY targets) */
+  if (!t) return o;
+  if (atomic_load_explicit(&g_tls_cli.off, memory_order_relaxed)) n = snprintf(buf + o, cap - o, "tls.peers.off=1\n");
+  else
+    n = snprintf(buf + o, cap - o,
+                 "tls.peers.enabled=1\ntls.peers.running=%d\ntls.peers.active=%llu\ntls.peers.handshakes=%llu\ntls.peers.handshake_errors=%llu\ntls.peers.reloads=%llu\ntls.peers.reload_errors=%llu\n"
+                 "tls.peers.starts=%llu\ntls.peers.unusable=%d\ntls.peers.link_broken=%llu\ntls.peers.down_why=%llu\ntls.peers.down_detail=%llu\n",
+                 V(pid) != 0, V(active), V(handshakes), V(handshake_errors), V(reloads), V(reload_errors), V(starts), __builtin_popcount(atomic_load_explicit(&t->listeners_down, memory_order_relaxed)),
+                 V(link_broken), V(down_why), V(down_detail));
+#undef V
+  return o + snprintf_len(n, cap - o);
 }

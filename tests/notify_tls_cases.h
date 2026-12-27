@@ -212,6 +212,8 @@ static void test_peer_tls(void) {
         assert(tls_pf_up(&g_nf, (uint32_t)i, &u) == 1);
         nl_ring();
         assert(po_is(t, PEER_OPENED, 0));
+        uint8_t check = 0;
+        assert(strcmp(peer_over(g_po.c, &check), " over TLS (tls 'named', verified: primary.example.test)") == 0 && check == TLS_CHECK_CA_NAME);
         peer_timeout(g_po.c, 1, true);
         assert(!peer_send(g_po.c, msg, 2));                /* (nothing in it) */
         assert(peer_send(g_po.c, msg, sizeof(msg)));
@@ -274,11 +276,61 @@ static void test_peer_tls(void) {
     t = po_start("named");
     assert((i = nl_dial(3000)) >= 0);
     po_up(t, i);
+    for (int c = 0; c <= TLS_CHECK_SYSTEM_NAME; c++) assert(strcmp(peer_check_text((uint8_t)c), "?") == 0 ? c == 0 : c != 0);
+    /* verified by the address, as the log says it */
+    prof[1].words = TLS_W_CA;
+    prof[1].ca_file = (char *)(uintptr_t)"/ca.pem";
+    t = po_start("plain");
+    i = nl_dial(3000);
+    assert(i >= 0 && g_nd[i].m.check == TLS_CHECK_CA_ADDR);
+    memset(&u, 0, sizeof(u));
+    u.version = 0x0304;
+    u.dot = 1;
+    u.check = TLS_CHECK_CA_ADDR;
+    memcpy(u.addr, g_nd[i].m.addr, sizeof(u.addr));
+    assert(tls_pf_up(&g_nf, (uint32_t)i, &u) == 1);
+    nl_ring();
+    assert(po_is(t, PEER_OPENED, 0) && strcmp(peer_over(g_po.c, NULL), " over TLS (tls 'plain', verified: 192.0.2.9)") == 0);
+    peer_close(g_po.c);
+    nl_closed(i);
+    /* what TLS has refused: a line a minute for a peer, a statement and a reason, with the number; another reason, statement or peer has its own */
+    const peer_fail_t old = { .why = PEER_NO_TLS, .text = "its certificate has expired", .tls = TLS_E_EXPIRED, .note = 1796119200 }, name = { .why = PEER_NO_TLS, .text = "its name", .tls = TLS_E_NAME, .note = 1796119200 };
+    g_log_tls = 0;
+    for (int k = 0; k < 1000; k++) peer_tls_refused(true, "a.example.", "192.0.2.1 port 853", "x", &old);
+    assert(g_log_tls == 1 && strstr(g_log_tls_line, "primary 192.0.2.1 port 853 (tls 'x') is not used: its certificate has expired (valid until 2026-12-01 10:00:00 UTC)") && !strstr(g_log_tls_line, "times"));
+    peer_tls_refused(true, "a.example.", "192.0.2.1 port 853", "x", &name);
+    assert(g_log_tls == 2 && !strstr(g_log_tls_line, "valid"));
+    peer_tls_refused(true, "a.example.", "192.0.2.1 port 853", "y", &old);
+    peer_tls_refused(true, "a.example.", "192.0.2.2 port 853", "x", &old);
+    peer_tls_refused(false, "a.example.", "192.0.2.1 port 853", "x", &old);
+    assert(g_log_tls == 5 && strstr(g_log_tls_line, "gets no NOTIFY"));
+    g_peer_test_ahead_ms += 61000;
+    peer_tls_refused(true, "b.example.", "192.0.2.1 port 853", "x", &old);
+    assert(g_log_tls == 6 && strstr(g_log_tls_line, "zone b.example.:") && strstr(g_log_tls_line, "(1000 times since the last line)"));
+    peer_tls_refused(true, "a.example.", "192.0.2.3 port 853", "x", &(peer_fail_t){ .why = PEER_NO_TLS, .text = "t", .tls = TLS_E_EXPIRED, .note = UINT64_MAX });
+    assert(g_log_tls == 7 && !strstr(g_log_tls_line, "valid"));
+    for (int k = 0; k < 500; k++) {                        /* more than there is room for: some of them share a line */
+        char at[40];
+        snprintf(at, sizeof(at), "192.0.2.%d port %d", k % 250, 853 + k);
+        peer_tls_refused(true, "a.example.", at, "x", &old);
+    }
+    assert(g_log_tls > 40 && g_log_tls < 100);
+    g_peer_test_ahead_ms += 11 * 60 * 1000;                /* ... until the old ones are forgotten */
+    const int l0 = g_log_tls;
+    peer_tls_refused(true, "a.example.", "198.51.100.1 port 853", "x", &old);
+    assert(g_log_tls == l0 + 1);
     /* no connection: that is the peer's, and karidns-tls hears nothing of it */
     atomic_store(&g_broker_on, 0);
     assert(po_is(po_start("named"), PEER_UNREACHABLE, 0) && nl_dial(20) == -1);
     atomic_store(&g_broker_on, 1);
     nl_down();
+    /* it does not run: that is no failure, and after a minute a line says how many wait for it */
+    g_log_tls = 0;
+    for (int k = 0; k < 5; k++) assert(po_is(po_start("named"), PEER_LATER, TLS_E_LINK));
+    assert(g_log_tls == 0);
+    g_peer_test_ahead_ms += 61000;
+    for (int k = 0; k < 5; k++) assert(po_is(po_start("named"), PEER_LATER, TLS_E_LINK));
+    assert(g_log_tls == 1 && strstr(g_log_tls_line, "karidns-tls has not run for 6") && strstr(g_log_tls_line, " 6 times"));
     nt_teardown();
     peers_reset();
     printf("  -> a connection to a primary over TLS passed.\n");

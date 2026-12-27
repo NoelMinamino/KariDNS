@@ -9242,6 +9242,22 @@ static void test_catalog_member_primary_key_precedence_and_port(void) {
     xfr_build_primaries(&lc, NULL, le, lz, ctx);
     assert(ctx->nprim == 2 && ctx->prim[0].via.way == PEER_PLAIN && ctx->prim[0].port == 53);
     assert(ctx->prim[1].via.way == PEER_TLS && strcmp(ctx->prim[1].via.tls, "y") == 0 && ctx->prim[1].port == 853);
+    /* ... and zonestatus: nothing of a zone without tls; the primaries, how the last one that answered was verified, and what TLS has against one */
+    char zs[600];
+    assert(xfr_tls_zonestatus(&cfg, NULL, e, zs, sizeof(zs)) > 0 && strcmp(zs, "Primaries: 192.0.2.9 port 853 tls x\n") == 0);
+    zone_xr(e)->catalog_master->via.way = PEER_PLAIN;
+    zs[0] = 'k';
+    assert(xfr_tls_zonestatus(&cfg, NULL, e, zs, sizeof(zs)) == 0 && zs[0] == 'k' && xfr_tls_zonestatus(&cfg, NULL, e, zs, 0) == 0);
+    zone_x_t *const lx = zone_x_need(le);
+    assert(lx);
+    atomic_store(&lx->tls_checked, TLS_CHECK_CA_ADDR);
+    atomic_store(&lx->tls_why, "its certificate has expired");
+    for (size_t cap = sizeof(zs); cap > 0; cap--) {
+        static const char all[] = "Primaries: 192.0.2.1 port 53, 192.0.2.2 port 853 tls y\nLast answer of a primary: over TLS, verified by ca-file and address\nTLS keeps a primary from being used: its certificate has expired\n";
+        memset(zs, 'k', sizeof(zs));
+        const size_t n = xfr_tls_zonestatus(&lc, NULL, le, zs, cap);
+        assert(n == (cap > strlen(all) ? strlen(all) : cap - 1) && strlen(zs) == n && strncmp(zs, all, n) == 0);
+    }
     free_zone_db_entry(le);
     free_server_config_fields(&lc);
 

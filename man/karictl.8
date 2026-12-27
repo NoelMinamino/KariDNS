@@ -839,99 +839,92 @@ started. \fBtls.enabled=0\fR alone: the server has no TLS listener. Needs the
 read permission of a restricted control key. In \fBstats\fR they are the
 \fBkaridns_tls_*\fR metrics, in JSON the object \fBtls\fR.
 .RS 8
-.PP
-.TS
-lbw(23) lbw(40)
-lw(23) lw(40).
-\&Name	\&Meaning
-_
-\&\fBtls.running\fR	T{
+.TP 8
+\fBtls.running\fR
 1 while \fBkaridns\-tls\fR runs, 0 while it waits to be started again
-T}
-\&\fBtls.active\fR	T{
+.TP 8
+\fBtls.active\fR
 connections open now, those in their handshake included (\fBtls\-clients\fR is
 the limit)
-T}
-T{
+.TP 8
 \fBtls.accepted\fR, \fBtls.refused\fR
-T}	T{
 connections accepted, and of them those closed at once: \fBtls\-clients\fR were
 open, or \fBkaridns\-tls\fR did not run
-T}
-\&\fBtls.queries\fR	T{
+.TP 8
+\fBtls.queries\fR
 queries over TLS that a zone was found for (the counters of the zones have them
 under TCP)
-T}
-T{
+.TP 8
 \fBtls.handshakes\fR, \fBtls.handshake_errors\fR
-T}	T{
 handshakes completed, and those that failed or were not finished in time
-T}
-\&\fBtls.handshakes_delayed\fR	T{
+.TP 8
+\fBtls.handshakes_delayed\fR
 connections whose handshake had to wait because the handshakes had used up
 \fBtls\-handshake\-share\fR
-T}
-\&\fBtls.handshake_cpu_ms\fR	T{
+.TP 8
+\fBtls.handshake_cpu_ms\fR
 the CPU time of all handshakes, in milliseconds
-T}
-\&\fBtls.transfers\fR	T{
+.TP 8
+\fBtls.transfers\fR
 zone transfers to secondaries that run over TLS now (32 at
 most). \fBkaridns_transfers_out_total{proto="tls"}\fR in \fBstats\fR counts what
 became of them
-T}
-\&\fBtls.updates_refused\fR	T{
+.TP 8
+\fBtls.updates_refused\fR
 dynamic updates answered with SERVFAIL because too many waited, or one waited
 too long
-T}
-\&\fBtls.memory_closes\fR	T{
+.TP 8
+\fBtls.memory_closes\fR
 connections closed because too many answers waited for clients that do not read
-T}
-\&\fBtls.channel_full\fR	T{
+.TP 8
+\fBtls.channel_full\fR
 connections closed because \fBkaridns\-tls\fR did not take them in time
-T}
-T{
+.TP 8
 \fBtls.reloads\fR, \fBtls.reload_errors\fR
-T}	T{
 certificates loaded and refused, those of the start included
-T}
-\&\fBtls.listeners_down\fR	T{
+.TP 8
+\fBtls.listeners_down\fR
 listeners without a usable certificate: they close every connection (karidns(8)
 "DNS over TLS")
-T}
-\&\fBtls.listeners_closed\fR	T{
+.TP 8
+\fBtls.listeners_closed\fR
 listeners that could not be opened when the server came back after a crash; they
 are tried again every 10 s (karidns(8) "DNS over TLS")
-T}
-\&\fBtls.off\fR	T{
+.TP 8
+\fBtls.off\fR
 1 (and no other counter but \fBtls.enabled=0\fR) when the server came back after
 a crash without DNS over TLS (\fBtls.off\fR in the log)
-T}
-\&\fBtls.link_broken\fR	T{
+.TP 8
+\fBtls.link_broken\fR
 links to \fBkaridns\-tls\fR that were given up because it broke a rule or stood
 still: it was killed and started again
-T}
-\&\fBtls.late_wakes\fR	T{
+.TP 8
+\fBtls.late_wakes\fR
 wake-ups between the two processes that came by a time limit: a busy host; no
 harm
-T}
-\&\fBtls.late_answers\fR	T{
+.TP 8
+\fBtls.late_answers\fR
 answers dropped because their connection was gone
-T}
-\&\fBtls.unanswered\fR	T{
+.TP 8
+\fBtls.peers.*\fR
+only when a primary or a NOTIFY target has a \fBtls\fR: \fBrunning\fR,
+\fBactive\fR (connections open now), \fBhandshakes\fR, \fBhandshake_errors\fR,
+\fBreloads\fR, \fBreload_errors\fR, \fBstarts\fR, \fBlink_broken\fR,
+\fBdown_why\fR as above, for the connections that this server opens;
+\fBunusable\fR: \fBtls\fR statements whose files cannot be used; \fBoff\fR: 1
+when the server came back after a crash without it
+.TP 8
+\fBtls.unanswered\fR
 queries that got no end, whose connection was closed: a defect of the server,
 always 0 (report it)
-T}
-T{
+.TP 8
 \fBtls.down_why\fR, \fBtls.down_detail\fR
-T}	T{
 why \fBkaridns\-tls\fR ended last, as numbers; \fBstatus\fR says it in words. 0:
 never
-T}
-\&\fBtls.starts\fR	T{
+.TP 8
+\fBtls.starts\fR
 starts of \fBkaridns\-tls\fR: more than 1 means it ended and was started again
 (the log says why)
-T}
-.TE
 .RE
 .TP 8
 \fBplugins [zone [view]]\fR

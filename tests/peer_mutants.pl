@@ -102,6 +102,26 @@ my @m = (
     ['notify', 'places: one target takes all', $N, 't->via.way == PEER_TLS ? NOTIFY_TLS_SHARE : ', ''],
     ['notify', 'places: nobody is known', $N, '  job->known = t->answered;', ''],
     ['notify', 'log: over TCP', $N, "  if (p->via.way == PEER_TLS) snprintf(over", "  if (0) snprintf(over"],
+    # ---- what is said about it
+    ['notify', 'said: a line for every zone', $O, '  if (!dns_said_once_per(&r->said, now, 60000)) return;', '  (void)dns_said_once_per(&r->said, now, 60000);'],
+    ['notify', 'said: another reason has no line of its own', $O, '"%d %s %s %s", primary, at, profile, no->text);', '"%d %s %s", primary, at, profile);'],
+    ['notify', 'said: ... another statement', $O, '"%d %s %s %s", primary, at, profile, no->text);', '"%d %s %s", primary, at, no->text);'],
+    ['notify', 'said: ... another peer', $O, '"%d %s %s %s", primary, at, profile, no->text);', '"%d %s %s", primary, profile, no->text);'],
+    ['notify', 'said: the number is that of all times', $O, '  atomic_fetch_sub_explicit(&r->n, n, memory_order_relaxed);', ''],
+    ['notify', 'said: a line of long ago keeps its room', $O, 'memory_order_relaxed) < REFUSED_OLD_MS) continue;', 'memory_order_relaxed) < INT64_MAX) continue;'],
+    ['notify', 'said: more peers than there is room for have a line each', $O, '  return r;                                /* (more', '  atomic_store_explicit(&r->said, 0, memory_order_relaxed); return r;                                /* (more'],
+    ['notify', 'said: any number is a date', $O, ' && no->note <= 253402300799 ', ' '],
+    ['notify', 'said: a date with every reason', $O, '  if ((no->tls == TLS_E_EXPIRED || no->tls == TLS_E_NOT_YET) && ', '  if ('],
+    ['notify', 'said: nothing when karidns-tls does not run', $O, '  away(why);', ''],
+    ['notify', 'said: ... at once when it does not run', $O, 'now - s < PEER_AWAY_MS || ', ''],
+    ['notify', 'said: verified, when nothing was', $O, 'if (up.check != TLS_CHECK_NONE) {', 'if (1) {'],
+    ['notify', 'said: the name, when it was the address', $O, 'if (up.check == TLS_CHECK_CA_ADDR) (void)', 'if (0) (void)'],
+    ['notify', 'said: a NOTIFY over TLS is in the log as one over TCP', $N, '  if (peer_over(conn, NULL)[0]) snprintf', '  if (0) snprintf'],
+    ['axfr', 'said: the reason stays after a refresh without one', $A, '  if (ctx->entry && zone_x(ctx->entry)) atomic_store_explicit(&zone_x(ctx->entry)->tls_why, NULL, memory_order_relaxed);', ''],
+    ['axfr', 'said: zonestatus has no reason', $A, '  if (x) atomic_store_explicit(&x->tls_why, no->text, memory_order_relaxed);', '  (void)x;'],
+    ['axfr', 'said: an answer over TCP was verified', $A, 'tls ? ctx->over_check : 0', 'ctx->over_check ? ctx->over_check : TLS_CHECK_CA_NAME'],
+    ['axfr', 'said: one that did not answer was verified', $A, '  if ((r == XFR_R_TRANSFERRED || r == XFR_R_UPTODATE) && ctx->entry) {', '  if (ctx->entry) {'],
+    ['core', 'said: zonestatus of a zone without tls', 'src/server/core/dns_server_core.c', 'any = any || c->prim[i].via.way == PEER_TLS;', 'any = true;'],
 );
 
 sub slurp { my ($f) = @_; open my $h, '<:raw', $f or die "$f: $!\n"; local $/; my $t = <$h>; close $h; $t =~ s/\r\n/\n/g; return $t }

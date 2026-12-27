@@ -30,6 +30,7 @@
 #include "dns_snapshot_rcu.h"
 #include "dns_epoch_rcu.h"
 #include "dns_axfr_ixfr.h"
+#include "dns_tls_peer.h"
 #include "dns_query_engine.h"
 #include "dns_server_internal.h"
 #include "dns_utils.h"
@@ -10298,6 +10299,16 @@ static void test_batch4_failover_and_sources(void) {
     close(sv3[1]);
     pthread_join(th, NULL);
     assert(g_conn_n == 1 && strcmp(g_conn_log[0].ip, "192.0.2.13") == 0);
+    /* ... and what TLS had against the second one is kept for zonestatus, until the next refresh finds nothing */
+    const char *const why = atomic_load(&zone_xr(&entry)->tls_why);
+    assert(why && strstr(why, "is not in the configuration"));
+    atomic_store(&entry.is_transferring, true);
+    ctx = calloc(1, sizeof(axfr_bg_ctx_t));
+    strlcpy(ctx->domain, "fo.example.", sizeof(ctx->domain));
+    ctx->entry = &entry;
+    assert(pthread_create(&th, NULL, axfr_bg_thread_func, ctx) == 0);
+    pthread_join(th, NULL);
+    assert(!atomic_load(&zone_xr(&entry)->tls_why));
     printf("  -> batch 4 failover and sources passed.\n");
 }
 
@@ -10357,6 +10368,9 @@ static void run_soa_probe_case(uint32_t ours, uint32_t theirs, bool good, int ex
     atomic_init(&entry.expire, 3600);
     atomic_init(&entry.is_transferring, true);
     atomic_init(&entry.next_check, 0);
+    zone_x_t *const zx = zone_x_need(&entry);
+    assert(zx);
+    atomic_store(&zx->tls_checked, TLS_CHECK_CA_NAME);     /* 0.8 A3: the last answer came over TLS; this primary has none */
     axfr_bg_ctx_t *ctx = calloc(1, sizeof(axfr_bg_ctx_t));
     strlcpy(ctx->domain, "pr.example.", sizeof(ctx->domain));
     ctx->entry = &entry;
@@ -10391,6 +10405,9 @@ static void run_soa_probe_case(uint32_t ours, uint32_t theirs, bool good, int ex
         /* up to date: the refresh timer starts again, held to min-refresh-time (2 -> 10) */
         assert(atomic_load(&entry.refresh) == 10 && atomic_load(&entry.retry) == 10);
         assert(atomic_load(&entry.next_check) >= time(NULL) + 8);
+        assert(atomic_load(&zx->tls_checked) == TLS_CHECK_UNSET);
+    } else if (expect_connections == 1) {
+        assert(atomic_load(&zx->tls_checked) == TLS_CHECK_CA_NAME);      /* no answer that counts */
     }
     assert(!atomic_load(&entry.is_transferring));
 }

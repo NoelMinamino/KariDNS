@@ -5,12 +5,17 @@
 #include "dns_tls_peer.h"
 #include "dns_zone_parser.h"
 
+#include "dns_said_once.h"
+#include "dns_utc_text.h"
+
+#include <arpa/inet.h>
 #include <errno.h>
 #include <poll.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #define PEER_EXCHANGE_MAX 1024      /* the longest message of peer_exchange(): a signed NOTIFY */
@@ -28,6 +33,8 @@ struct peer_conn_s {
   tls_peer_t *tls;                         /* NULL: a socket, or the place was given back */
   int why;                                 /* tls_peer_t.why, kept when the place is given back */
   uint32_t secs;                           /* `tls`: peer_timeout() */
+  uint8_t check;                           /* TLS_CHECK_*: what karidns-tls says that it checked */
+  char over[PEER_OVER_MAX];                /* peer_over() */
 };
 
 const char *peer_why_text(peer_why_t why) {
@@ -127,7 +134,28 @@ static bool differs_for_long(const char *name, int64_t now) {
   return now - s >= PEER_DIFFER_MS;
 }
 
+/* karidns-tls does not run for longer than a restart takes: nothing fails then, all of it waits, and nobody would see it.  why 0: a connection was opened */
+#define PEER_AWAY_MS 60000
+static void away(int why) {
+  static _Atomic int64_t since, said;
+  static _Atomic uint32_t n;
+  int64_t s = atomic_load_explicit(&since, memory_order_relaxed);
+  if (why != TLS_E_LINK) {
+    if (why == 0 && s != 0) atomic_store_explicit(&since, 0, memory_order_relaxed);
+    return;
+  }
+  const int64_t now = peer_now();
+  if (s == 0) {
+    atomic_store_explicit(&since, s = now, memory_order_relaxed);
+    atomic_store_explicit(&n, 0, memory_order_relaxed);
+  }
+  const uint32_t times = atomic_fetch_add_explicit(&n, 1, memory_order_relaxed) + 1;
+  if (now - s < PEER_AWAY_MS || !dns_said_once_per(&said, now, 60000)) return;
+  syslog(LOG_WARNING, "[TLS] (xfr.tls) karidns-tls has not run for %lld s: %u times a zone transfer or a NOTIFY for a peer with `tls` was put off; they go on when it runs again", (long long)((now - s) / 1000), times);
+}
+
 static peer_why_t tls_failed(const char *name, int why, uint64_t note, peer_fail_t *no) {
+  away(why);
   no->tls = why;
   no->note = note;
   no->text = tls_peer_why_text(why);
@@ -172,7 +200,15 @@ static peer_why_t open_tls(peer_conn_t *c, const char *name, const struct sockad
   if (!p) return tls_failed(name, why, 0, no);
   if (passed && tls_peer_up(p, &up, up_until)) {
     (void)differs_for_long(name, 0);
+    away(0);
     c->tls = p;
+    c->check = up.check;
+    char peer[TLS_HOST_MAX + 16] = "not verified";
+    if (up.check != TLS_CHECK_NONE) {
+      snprintf(peer, sizeof(peer), "verified: %s", up.host);
+      if (up.check == TLS_CHECK_CA_ADDR) (void)inet_ntop(up.v6 ? AF_INET6 : AF_INET, up.addr, peer + 10, sizeof(peer) - 10);
+    }
+    snprintf(c->over, sizeof(c->over), " over TLS (tls '%s', %s)", name, peer);
     return PEER_OPENED;
   }
   const peer_why_t r = tls_failed(name, p->why, p->note, no);
@@ -212,6 +248,62 @@ const char *peer_end_text(const peer_conn_t *c) {
     case TLS_E_RUNS: case TLS_E_CLOSED: case TLS_E_LOST: case TLS_E_IDLE: case TLS_E_UNTIL: return NULL;      /* (as over TCP) */
     default: return tls_peer_why_text(why);
   }
+}
+
+const char *peer_over(const peer_conn_t *c, uint8_t *check) {
+  if (check) *check = c->check;
+  return c->over;
+}
+
+const char *peer_check_text(uint8_t check) {
+  switch (check) {
+    case TLS_CHECK_NONE: return "not verified";
+    case TLS_CHECK_CA_NAME: return "verified by ca-file and name";
+    case TLS_CHECK_CA_ADDR: return "verified by ca-file and address";
+    case TLS_CHECK_SYSTEM_NAME: return "verified by the CAs of the system and name";
+    default: return "?";
+  }
+}
+
+/* What was said about which peer.  An expired certificate of a primary with 10,000 zones is one event: a line a minute, with the number.  No lock: two threads that meet can count one too few */
+#define REFUSED_N 64
+#define REFUSED_PROBES 8
+#define REFUSED_OLD_MS (10 * 60 * 1000)
+static struct refused_s { _Atomic uint64_t key; _Atomic int64_t said; _Atomic uint32_t n; } g_refused[REFUSED_N];
+
+static struct refused_s *refused_of(uint64_t key, int64_t now) {
+  struct refused_s *r = NULL;
+  for (int k = 0; k < REFUSED_PROBES; k++) {
+    r = &g_refused[(key + (uint64_t)k) % REFUSED_N];
+    uint64_t had = atomic_load_explicit(&r->key, memory_order_relaxed);
+    if (had == key) return r;
+    if (had != 0 && now - atomic_load_explicit(&r->said, memory_order_relaxed) < REFUSED_OLD_MS) continue;
+    if (!atomic_compare_exchange_strong_explicit(&r->key, &had, key, memory_order_relaxed, memory_order_relaxed) && had != key) continue;
+    if (had != key) {
+      atomic_store_explicit(&r->said, 0, memory_order_relaxed);
+      atomic_store_explicit(&r->n, 0, memory_order_relaxed);
+    }
+    return r;
+  }
+  return r;                                /* (more than there is room for: the last one is shared, and its line a minute) */
+}
+
+void peer_tls_refused(bool primary, const char *zone, const char *at, const char *profile, const peer_fail_t *no) {
+  char id[600], when[64] = "", more[64] = "";
+  const int64_t now = peer_now();
+  snprintf(id, sizeof(id), "%d %s %s %s", primary, at, profile, no->text);
+  struct refused_s *const r = refused_of(((uint64_t)calc_fnv1a_str(id) << 32 | calc_fnv1a_str(id + 1)) | 1, now);
+  const uint32_t n = atomic_fetch_add_explicit(&r->n, 1, memory_order_relaxed) + 1;
+  if (!dns_said_once_per(&r->said, now, 60000)) return;
+  atomic_fetch_sub_explicit(&r->n, n, memory_order_relaxed);
+  if (n > 1) snprintf(more, sizeof(more), " (%u times since the last line)", n);
+  if ((no->tls == TLS_E_EXPIRED || no->tls == TLS_E_NOT_YET) && no->note <= 253402300799 /* the year 9999: it is a number of karidns-tls */) {
+    char t[40];
+    dns_utc_text((int64_t)no->note, t, sizeof(t));       /* (not gmtime_r(): that opens a file, which ends a process in capability mode) */
+    snprintf(when, sizeof(when), " (valid %s %s)", no->tls == TLS_E_EXPIRED ? "until" : "from", t);
+  }
+  if (primary) syslog(LOG_WARNING, "[AXFR] (xfr.tls) zone %s: primary %s (tls '%s') is not used: %s%s%s", zone, at, profile, no->text, when, more);
+  else syslog(LOG_WARNING, "[Notify] (xfr.tls) zone %s: %s (tls '%s') gets no NOTIFY: %s%s%s", zone, at, profile, no->text, when, more);
 }
 
 void peer_timeout(peer_conn_t *c, uint32_t secs, bool both) {

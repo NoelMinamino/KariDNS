@@ -210,8 +210,9 @@ static void call_over(tls_client_t *p, call_t *k, tls_end_why_t why, uint64_t no
     count(&p->c.shm->handshake_errors);
     (void)inet_ntop(k->want.v6 ? AF_INET6 : AF_INET, k->want.addr, ip, sizeof(ip));
     char detail[160];
-    tls_err_text(detail, sizeof(detail), "no detail");
-    tls_log(LOG_INFO, "tls '%s': no connection to %s: reason %d, %s%s%s", k->want.profile, ip, (int)why, detail, k->bad ? ": " : "", k->bad ? X509_verify_cert_error_string(k->bad) : "");
+    tls_err_text(detail, sizeof(detail), "");
+    /* (the server says the reason in words; here is what OpenSSL knows beside it) */
+    if (detail[0] || k->bad) tls_log(LOG_INFO, "tls '%s': no connection to %s: %s%s%s", k->want.profile, ip, detail, detail[0] && k->bad ? ": " : "", k->bad ? X509_verify_cert_error_string(k->bad) : "");
   }
   ERR_clear_error();
   tls_pf_end(&p->f, place_of(p, k), why, note);

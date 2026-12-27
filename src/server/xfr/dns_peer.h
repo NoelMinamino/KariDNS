@@ -44,6 +44,15 @@ void peer_done(peer_conn_t *c);
 void peer_close(peer_conn_t *c);
 /* Why peer_read() or peer_send() gave nothing, when that is a matter of TLS: a constant text; NULL: it is not (closed, reset, a time limit).  Until peer_close() */
 const char *peer_end_text(const peer_conn_t *c);
+/* How the peer was reached, for a line of the log: "" (clear text), or " over TLS (tls 'x', verified: primary.example.test)", "(tls 'x', verified: 192.0.2.1)", "(tls 'x', not verified)".  It is what
+ * karidns-tls says that it checked, not what the configuration wants.  Until peer_close().  *check (or NULL): TLS_CHECK_*, 0 for clear text */
+#define PEER_OVER_MAX 400
+const char *peer_over(const peer_conn_t *c, uint8_t *check);
+/* TLS_CHECK_* in words */
+const char *peer_check_text(uint8_t check);
+/* A primary (else: a NOTIFY target) that TLS has refused, or that refuses us: (xfr.tls), one line a minute for each peer, tls statement and reason, with the number of times.  at: "192.0.2.1 port 853";
+ * no: the reason (tls, note: 0 when there is only a text) */
+void peer_tls_refused(bool primary, const char *zone, const char *at, const char *profile, const peer_fail_t *no);
 /* The longest wait of peer_read() for the next octets, and of peer_send() when both is true */
 void peer_timeout(peer_conn_t *c, uint32_t secs, bool both);
 /* msg: with its two octets of length in front (RFC 1035 4.2.2) */

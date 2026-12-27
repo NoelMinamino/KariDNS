@@ -61,6 +61,9 @@ typedef struct {
   bool fail_unreachable[XFR_PRIMARIES_MAX];
   uint64_t gen;               /* peer_conf_gen() of the configuration that the primaries come from */
   bool outdated;              /* another one came into force meanwhile: the primaries that were not asked yet are asked with that one, at the next tick */
+  bool fail_tls[XFR_PRIMARIES_MAX];      /* a matter of TLS: said by peer_tls_refused(), once for all zones */
+  char over[PEER_OVER_MAX];              /* of the last connection: peer_over() */
+  uint8_t over_check;
 } axfr_bg_ctx_t;
 
 static inline bool ctx_request_ixfr(const axfr_bg_ctx_t *c, const xfr_primary_t *p) {
@@ -79,6 +82,8 @@ static inline bool ctx_multi_master(const axfr_bg_ctx_t *c) { return c->has_eff 
  * snapshot that holds the catalog zone of a member (may be NULL: the primary copied into the member is used). */
 void xfr_build_primaries(server_config_t *active, zone_db_snapshot_t *snap, const zone_db_entry_t *entry, const zone_config_t *zcfg,
                          axfr_bg_ctx_t *ctx);
+/* `zonestatus` of a secondary with a primary over TLS: its primaries, how the last transfer was verified, and what is wrong with TLS now.  Lines, or nothing.  Read section held */
+size_t xfr_tls_zonestatus(server_config_t *active, zone_db_snapshot_t *snap, zone_db_entry_t *entry, char *out, size_t cap);
 
 /* ---- batch 4: the policy of the secondary side, kept free of sockets so that it can be tested ---- */
 

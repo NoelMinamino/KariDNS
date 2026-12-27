@@ -211,8 +211,10 @@ serial_at() { "$DAG" @127.0.0.1 -p "$1" "$2.test" SOA +short +nohexdump +time=2 
 has() { [ "$(serial_at "$S" "$1")" = "$2" ]; }
 records() { "$DAG" @127.0.0.1 -p "$1" "$2.test" AXFR $([ "$2" = tsig ] && echo "-y hmac-sha256:k1:$TSECRET") +nohexdump +noall +answer +time=10 +tries=1 2>/dev/null | grep -E '^[^;].*[[:space:]]IN[[:space:]]' | sort; }
 lines() { cat "$W/s.log" "$W/s/xi.log" 2>/dev/null | wc -l; }
-why() { grep -h "$1.test[^a-z]" "$W/s.log" "$W/s/xi.log" 2>/dev/null | tail -"${2:-2}"; }
-said() { grep -h "$1.test[^a-z]" "$W/s.log" "$W/s/xi.log" 2>/dev/null | grep -qF "$2"; }
+# what is wrong with TLS is in the log once a minute for all zones of a primary, and in zonestatus for each
+why() { grep -h "$1.test[^a-z]" "$W/s.log" "$W/s/xi.log" 2>/dev/null | tail -"${2:-2}"; sctl zonestatus "$1.test" 2>/dev/null | grep "^TLS"; }
+said() { sctl zonestatus "$1.test" 2>/dev/null | grep -qF "TLS keeps a primary from being used: $2" || grep -h "$1.test[^a-z]" "$W/s.log" "$W/s/xi.log" 2>/dev/null | grep -qF "$2"; }
+failed() { said "$1" "ailed" || sctl zonestatus "$1.test" 2>/dev/null | grep -q '^TLS keeps'; }
 sstart() {
     "$KARIDNS" -f -c "$W/s.conf" >> "$W/s.log" 2>&1 &
     SPID=$!
@@ -260,6 +262,16 @@ refused() {
 }
 arrive 1
 refused
+# what the log and zonestatus say about the check, and about the four zones (and more) that one certificate keeps out
+for c in "el-good:full:verified: primary.example.test:verified by ca-file and name" "ca-addr:ca:verified: 127.0.0.1:verified by ca-file and address" "eph:ephemeral:not verified:not verified" "none:empty:not verified:not verified"; do
+    n=${c%%:*}; r=${c#*:}; t=${r%%:*}; r=${r#*:}; z=${r##*:}; r=${r%:*}
+    why $n 50 | grep -q "Successfully transferred zone $n.test. from 127.0.0.1 over TLS (tls '$t', $r)" && sctl zonestatus $n.test | grep -q "^Last answer of a primary: over TLS, $z\$" && sctl zonestatus $n.test | grep -q "^Primaries: 127.0.0.1 port [0-9]* tls $t\$" &&
+        pass "$n: the log and zonestatus say '$r'" || fail "$n: '$r': $(why $n 50 | grep transferred), $(sctl zonestatus $n.test)"
+done
+n=$(grep -h '(xfr.tls)' "$W/s.log" "$W/s/xi.log" | sort -u | grep -c "port $(port_of foreign) (tls 'full').*$(reason chain)")
+m=$(sctl tlsstats | sed -n 's/^tls.peers.handshake_errors=//p')
+[ "$n" -ge 1 ] && [ "$n" -le 4 ] && [ "${m:-0}" -ge 10 ] && pass "a foreign certificate: $n line(s) for all zones, a line a minute; $m failed handshakes are counted" || fail "a foreign certificate: $n lines, $m failed handshakes"
+"$KARICTL" -f "$W/ctl.conf" -s "$W/s.sock" status | grep -q '^TLS to primaries and NOTIFY targets: running' && pass "karictl status says that karidns-tls runs for them" || fail "karictl status: $(sctl status | grep TLS)"
 
 # ---------------------------------------------------------------- C
 zone_file 2 "new IN A 192.0.2.9"
@@ -270,11 +282,11 @@ n=0; for e in $ZONES; do [ "${e##*:}" = yes ] && grep -q "'${e%%:*}\.test/IN'.*I
 y=$(for e in $ZONES; do echo "${e##*:}"; done | grep -c yes)
 [ "$n" -ge "$((y - 1))" ] && pass "version 2 came as an IXFR ($n of $y)" || fail "version 2: $n of $y as an IXFR: $(grep 'ended' "$W/p/xo.log" | tail -3)"
 
-q_said() { grep "'$1\.test\.*'" "$W/q.log" | grep -qF "$2"; }
+q_said() { grep "zone '*$1\.test\.*[':]" "$W/q.log" | grep -qF "$2"; }
 for n in ntf ntf-list ntf-eph; do wait_for 5 q_said $n "NOTIFY acknowledged by 127.0.0.1 port $(port_of notify) over TLS (tls '" && pass "$n: the NOTIFY went over TLS" || fail "$n: $(grep "'$n.test" "$W/q.log" | tail -2)"; done
 for e in "ntf-refused:$(reason chain)" "ntf-spy:$(reason plain)"; do
     n=${e%%:*}
-    wait_for 20 q_said $n "failed: ${e#*:}" && [ "$(serial_at "$S" $n)" = 1 ] && pass "$n: no NOTIFY: ${e#*:}" || fail "$n: serial '$(serial_at "$S" $n)': $(grep "'$n.test" "$W/q.log" | tail -2)"
+    wait_for 20 q_said $n "gets no NOTIFY: ${e#*:}" && [ "$(serial_at "$S" $n)" = 1 ] && pass "$n: no NOTIFY: ${e#*:}" || fail "$n: serial '$(serial_at "$S" $n)': $(grep "'$n.test" "$W/q.log" | tail -2)"
 done
 [ "$(grep -c CLEAR "$W/spy.log")" = 0 ] && pass "... and no NOTIFY in clear text" || fail "in clear: $(grep CLEAR "$W/spy.log" | head -2 | cut -c1-200)"
 
@@ -343,7 +355,7 @@ if [ $HAVE_SSL = 1 ]; then
         wait_for 90 has d-$m 1 && [ "$(records "$S" d-$m | wc -l)" -eq 205 ] && pass "a primary that is '$m': the zone arrives" || fail "$m: serial '$(serial_at "$S" d-$m)', $(records "$S" d-$m | wc -l) records: $(why d-$m), $(cat "$W/d-$m.log")"
     done
     for m in cut alert short mute; do
-        wait_for 90 said d-$m "ailed" && [ -z "$(serial_at "$S" d-$m)" ] && grep -q asked "$W/d-$m.log" && pass "a primary that is '$m': no part of the zone: $(why d-$m 1 | sed 's/.*\] //' | cut -c1-140)" || fail "$m: serial '$(serial_at "$S" d-$m)': $(why d-$m), $(cat "$W/d-$m.log")"
+        wait_for 90 failed d-$m && [ -z "$(serial_at "$S" d-$m)" ] && grep -q asked "$W/d-$m.log" && pass "a primary that is '$m': no part of the zone: $(why d-$m 1 | sed 's/.*\] //' | cut -c1-140)" || fail "$m: serial '$(serial_at "$S" d-$m)': $(why d-$m), $(cat "$W/d-$m.log")"
     done
     ! grep -q 'broke the rules' "$W/s.log" && pass "karidns-tls was not blamed for any of them" || fail "$(grep 'broke the rules' "$W/s.log" | head -2)"
     sstop

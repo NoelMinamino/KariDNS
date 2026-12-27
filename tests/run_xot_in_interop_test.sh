@@ -177,7 +177,7 @@ expected() { # ZONE WHO SERIAL: what the file says, in the form of records()
         awk -v z="$1.$2.test." 'BEGIN { for (i = 0; i < 2000; i++) printf "t%d.%s 300 IN TXT \"%0200d\"\n", i, z, i }'
     } | sort
 }
-said() { grep -qE "$1" "$W/logs/xi.log" "$W/s.log"; }
+said() { ctl zonestatus "$1.test" 2>/dev/null | grep -qE "^TLS keeps a primary from being used: ($2)" || grep -h "$1\.test" "$W/logs/xi.log" "$W/s.log" | grep -qE "$2"; }      # (in the log once a minute for all zones of a primary)
 
 for who in $WHO; do
     case $who in
@@ -217,7 +217,7 @@ why() { # ZONE: the reason in the log
     esac
 }
 for who in $WHO; do for z in $(n_zones $who); do
-    wait_for 30 said "$z\.$who\.test.*($(why $z))" && [ -z "$(serial "$z.$who")" ] && pass "$who, $z: no zone, and the log says why" ||
+    wait_for 30 said "$z.$who" "$(why $z)" && [ -z "$(serial "$z.$who")" ] && pass "$who, $z: no zone, and the log says why" ||
         fail "$who, $z: serial '$(serial "$z.$who")', the log: $(grep -h "$z.$who.test" "$W/logs/xi.log" "$W/s.log" | tail -2)"
 done; done
 case " $WHO " in *" named "*)

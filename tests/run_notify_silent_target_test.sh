@@ -168,6 +168,8 @@ if [ "$(uname -s)" = FreeBSD ] && command -v openssl >/dev/null 2>&1 && perl -MI
     healthy "beside four silent targets with tls and one whose certificate is refused" 7 h
     wait_for 40 heard_all $ZONES && pass "... and the healthy one with tls has heard of $(heard) zones" || fail "the healthy target with tls has heard of $(heard) of $ZONES zones: $(lost)"
     grep -q heard "$W/t-foreign" && fail "a target whose certificate is refused got a NOTIFY: $(head -2 "$W/t-foreign")" || pass "... the one whose certificate is refused has heard of none"
+    n=$(grep -c "(xfr.tls).*port $R (tls 'x') gets no NOTIFY" "$W/s.log")
+    [ "$n" -ge 1 ] && [ "$n" -le 3 ] && pass "... and the log says it in $n line(s)" || fail "$n lines about the refused one"
     # karidns-tls is killed: what had not been sent goes out when it runs again; of what was in progress (16 at most) nothing is known
     : > "$W/t-good"; zones 3; ctl reload > /dev/null; sleep 1
     kill -9 $(pgrep -P "$SRV" karidns-tls)
