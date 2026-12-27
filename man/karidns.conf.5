@@ -2165,6 +2165,15 @@ zones and \fBin\-view\fR zones are in no feed.
 It needs a \fBremote\-control\fR block. A reload changes feeds: a peer that is
 taken out gets nothing more, also not the rest of what it is fetching.
 .IP \(bu 2
+\fBPeers never see half of a change.\fR They get a new list of zones only when
+the server knows that it is whole: not while it starts or reloads. Until then
+they keep the one that they have. A zone whose file is missing or broken stays
+in the list, marked as unavailable; only a zone that is not in the configuration
+any more leaves it. The log has a line when a feed has its first whole list
+(\fB[CTRL] feed 'customers' has its first complete set\fR), and a warning when
+there was none for a minute, with the reason (\fBctrl.feed.incomplete\fR, error
+codes).
+.IP \(bu 2
 \fBnamed\fR and \fBnamed\-checkconf\fR do not know the statement.
 .SS ANY and RRSIG queries
 .SS ANY and RRSIG queries

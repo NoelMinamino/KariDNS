@@ -1459,6 +1459,8 @@ void zone_publish(zone_db_entry_t *entry, zone_version_t *next);
  * that is replaced becomes entry->prev for that many seconds (0: none is kept, and the prev of an earlier publication goes), see "karictl rollback"
  * below.  The writer_lock is held. */
 void zone_publish_ex(zone_db_entry_t *entry, zone_version_t *next, int64_t keep_prev_secs);
+/* From now on f is called (view, zone) after every zone_publish_ex(), by its thread and with the writer lock of the zone; NULL: nobody.  For the thread of the feeds (dns_repl_pub.c) */
+void zone_published_hook(void (*f)(const char *view, const char *zone));
 uint64_t zone_retire_process(bool wait);      /* how many nodes it kept (the upper half) and freed (the lower half) */
 void dbreg_cache_retire_early(void);         /* the thread of the cache manager, every 50 ms: frees what left memory when a quarter of memory-limit waits */
 #ifdef KARIDNS_UNIT_TEST

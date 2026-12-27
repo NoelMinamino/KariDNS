@@ -604,6 +604,7 @@ publish-feed "customers" {                   # or inside a view
 
 - **Where.** In a view, or outside every view when there are none. 16 feeds at most, and the names of all feeds of the server are different. A zone can be in several feeds. Secondary zones, members of a catalog zone, forward and program zones and `in-view` zones are in no feed.
 - It needs a `remote-control` block. A reload changes feeds: a peer that is taken out gets nothing more, also not the rest of what it is fetching.
+- **Peers never see half of a change.** They get a new list of zones only when the server knows that it is whole: not while it starts or reloads. Until then they keep the one that they have. A zone whose file is missing or broken stays in the list, marked as unavailable; only a zone that is not in the configuration any more leaves it. The log has a line when a feed has its first whole list (`[CTRL] feed 'customers' has its first complete set`), and a warning when there was none for a minute, with the reason (`ctrl.feed.incomplete`, [error codes](errors.md)).
 - `named` and `named-checkconf` do not know the statement.
 
 ### ANY and RRSIG queries
@@ -1983,6 +1984,7 @@ Every process of the server and every thread has a short name that says its role
 | `kd-dnstap` | Backend | dnstap sender |
 | `kd-gc`, `kd-glue` | Backend | RCU snapshot reclaim, glue rebuild |
 | `kd-alias` | Backend | PowerDNS ALIAS expansion refresh |
+| `kd-repl` | Backend (from the first configuration with a `publish-feed` on) | says which zones the feeds have, and gives them to `karidns-ctrl` |
 | `kd-axfr`, `kd-axfrbg` | Backend | one zone transfer to a client, background transfer from a primary |
 | `kd-notify` | Backend | NOTIFY over TCP (one thread per job) |
 | `kd-xfrrestore` | Backend | restore of the transfer store after a start |

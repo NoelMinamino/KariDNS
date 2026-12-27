@@ -91,6 +91,7 @@ When the manager process itself is killed, nobody is left to write `proc.died`: 
 | `tls.proxy.stopped` | E | repeat | `karidns-tls` ended, is started again | the same |
 | `tls.proxy.unusable` | E | today | `karidns-tls` cannot be started. Read the line | the same |
 | `ctrl.alert` | C | now | an enrollment code used by another key, or a revocation not stored | - |
+| `ctrl.feed.incomplete` | W | today | a feed has had no complete set of zones for a minute; the line has the reason. DNS is not affected | - |
 | `ctrl.flood` | W | repeat | the remote control port is flooded. Packet filter | - |
 | `ctrl.selftest` | C | today | OpenSSL too old or damaged: no remote control | - |
 | `ctrl.socket` | C | now | a control socket was tampered with. Look for the way in | - |

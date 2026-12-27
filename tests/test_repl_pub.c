@@ -1,0 +1,645 @@
+/*
+ * test_repl_pub.c - the thread of the feeds in the Backend (src/server/xfr/dns_repl_pub.c), with real zones, snapshots and configurations.  The test is karidns-ctrl: it holds the other
+ * ends of the pipes, and keeps what it is told as karidns-ctrl does.  Also built with TSan.
+ */
+#define OPENSSL_SUPPRESS_DEPRECATED 1
+#include <arpa/inet.h>
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static _Atomic int t_no_memory;                  /* the n-th allocation of dns_repl_pub.c from now fails (0: none) */
+static bool t_fails(void) {
+    int n = atomic_load(&t_no_memory);
+    return n > 0 && atomic_fetch_sub(&t_no_memory, 1) == 1;
+}
+static void *t_malloc(size_t n) { return t_fails() ? NULL : malloc(n); }
+static void *t_calloc(size_t k, size_t n) { return t_fails() ? NULL : calloc(k, n); }
+static char *t_strdup(const char *s) { return t_fails() ? NULL : strdup(s); }
+#define REPL_STALL_MS 700
+#define REPL_NEWS_MS 40
+#define REPL_LATE_MS 400
+/* (the headers first: they use the functions too) */
+#include "dns_server_internal.h"
+#include "dns_snapshot_rcu.h"
+#include "dns_utils.h"
+#include "dns_wire.h"
+#include "dns_zone_krs.h"
+#include "dns_zone_settings.h"
+#define malloc t_malloc
+#define calloc t_calloc
+#undef strdup
+#define strdup t_strdup
+#include "../src/server/xfr/dns_repl_pub.c"
+#undef malloc
+#undef calloc
+#undef strdup
+#include "ctl_test.h"
+#include "sweep_watchdog.h"
+
+/* what the server core has */
+_Atomic int g_control_kq = -1;
+int g_notify_ipc[2] = {-1, -1};
+int g_broker_sock = -1;
+config_rcu_t g_config_db;
+_Atomic int g_xfers_running = 0;
+_Atomic int g_worker_count;
+_Atomic(worker_ctx_t *) g_worker_ctxs;
+int g_cwd_fd = -1;
+char g_startup_cwd[PATH_MAX] = "";
+_Atomic bool g_privilege_drop_complete, g_test_threads_stop;
+server_config_t *acquire_config_snapshot(void) { return atomic_load_explicit(&g_config_db.active, memory_order_acquire); }
+void release_config_snapshot(server_config_t *snap) { (void)snap; }
+int broker_connect(int family, int type, struct sockaddr *addr, size_t addr_len) { (void)family; (void)type; (void)addr; (void)addr_len; return -1; }
+int broker_connect_opts(int family, int type, struct sockaddr *addr, size_t addr_len, const tcp_sockopts_t *o) { (void)o; return broker_connect(family, type, addr, addr_len); }
+ssize_t send_tcp_dns_message(int fd, const uint8_t *msg, size_t len) { (void)fd; (void)msg; return (ssize_t)len; }
+int read_dns_tcp_message(int fd, tcp_stream_ctx_t *ctx, uint8_t **msg_out, uint16_t *msg_len_out) { (void)fd; (void)ctx; (void)msg_out; (void)msg_len_out; return -1; }
+void submit_response_log(log_action_t action, const char *client_ip, int client_port, const char *qname, uint16_t qclass, uint16_t qtype, uint8_t rcode, bool has_edns, bool dnssec_ok) {
+    (void)action; (void)client_ip; (void)client_port; (void)qname; (void)qclass; (void)qtype; (void)rcode; (void)has_edns; (void)dnssec_ok;
+}
+void dec_tcp_clients(void) {}
+void inc_tcp_clients(void) {}
+size_t resolve_ip_port_to_sockaddr(const char *ip, int port, struct sockaddr_storage *out) { (void)ip; (void)port; (void)out; return 0; }
+
+static pthread_mutex_t g_log_mu = PTHREAD_MUTEX_INITIALIZER;
+static char g_log[200000];
+void syslog(int priority, const char *format, ...) {
+    char b[600];
+    va_list ap;
+    (void)priority;
+    va_start(ap, format);
+    vsnprintf(b, sizeof(b), format, ap);
+    va_end(ap);
+    if (!strstr(b, "[CTRL]")) return;
+    pthread_mutex_lock(&g_log_mu);
+    const size_t n = strlen(g_log);
+    snprintf(g_log + n, sizeof(g_log) - n, "%s\n", b);
+    pthread_mutex_unlock(&g_log_mu);
+}
+static unsigned logged(const char *what) {
+    unsigned n = 0;
+    pthread_mutex_lock(&g_log_mu);
+    for (const char *p = g_log; (p = strstr(p, what)); p++) n++;
+    pthread_mutex_unlock(&g_log_mu);
+    return n;
+}
+static bool wait_log(const char *what, unsigned n) {
+    for (int i = 0; i < 2000; i++) {
+        if (logged(what) >= n) return true;
+        usleep(5000);
+    }
+    return false;
+}
+
+/* --- the server ------------------------------------------------------------------------------------------------------------------------------------------------- */
+static char g_dir[128];
+
+static void zone_file(const char *file, const char *zone, unsigned serial, unsigned records) {
+    char p[300];
+    snprintf(p, sizeof(p), "%s/%s", g_dir, file);
+    FILE *const f = fopen(p, "w");
+    CHECK(f);
+    fprintf(f, "$ORIGIN %s\n$TTL 300\n@ SOA ns1 h %u 3600 600 86400 60\n@ NS ns1\nns1 A 192.0.2.1\n", zone, serial);
+    for (unsigned i = 0; i < records; i++) fprintf(f, "n%u TXT \"%016llx%016llx\"\n", i, (unsigned long long)t_rand(), (unsigned long long)t_rand());
+    fclose(f);
+}
+
+#define RC "options { remote-control { listen-on { 192.0.2.1; }; user \"p3\"; tx-user \"p4\"; }; };\n"
+static uint64_t g_gen;
+/* A reload: the configuration is in force first, then the snapshot is made.  Old configurations stay: the thread may read them */
+static server_config_t *conf_only(const char *fmt, ...) {
+    char text[16384];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(text, sizeof(text), fmt, ap);
+    va_end(ap);
+    server_config_t *const c = calloc(1, sizeof(*c));
+    CHECK(c && parse_named_conf(text, c) == 0);
+    c->generation = ++g_gen;
+    (void)rcu_writer_publish(&g_config_db.active, c);
+    return c;
+}
+#define conf(...) do { server_config_t *const c_ = conf_only(__VA_ARGS__); CHECK(rebuild_zone_db_from_config(c_, true) >= 0); repl_pub_config(); } while (0)
+
+static zone_db_entry_t *entry_of(const char *view, const char *zone) {
+    zone_db_entry_t *const e = snapshot_get_zone_in_view(acquire_zone_snapshot(), view, zone);
+    CHECK(e);
+    return e;
+}
+static void reload_zone(const char *view, const char *zone) { CHECK(reload_master_zone(entry_of(view, zone), find_zone_config_in_view(acquire_config_snapshot(), view, zone)) == RELOAD_OK); }
+static int pins(const char *view, const char *zone) { return (int)atomic_load(&atomic_load(&entry_of(view, zone)->rcu.active)->xfr_refs); }
+static bool unpinned(const char *view, const char *zone) {
+    for (int i = 0; i < 2000 && pins(view, zone); i++) usleep(5000);
+    return pins(view, zone) == 0;
+}
+
+/* the id that the zone has to have: as karicheck computes it */
+static uint64_t want_id(const char *view, const char *zone, uint8_t id[KRS_ID_LEN]) {
+    static char text[KARIDNS_SETTINGS_MAX + 1], canon[KARIDNS_SETTINGS_MAX + 1];
+    char err[200];
+    server_config_t *const c = acquire_config_snapshot();
+    const zone_config_t *const z = find_zone_config_in_view(c, view, zone);
+    const char *why;
+    uint64_t size = 0;
+    const size_t n = zone_settings_render_in_view(c, z, view, false, text, sizeof(text));
+    krs_image_opts_t o = { .apex = zone, .settings = canon, .conf_tags = { c->location_tags, c->ecs_tags }, .conf_tag_count = { c->location_tag_count, c->ecs_tag_count } };
+    o.settings_len = zone_settings_canonical(text, n, NULL, 0, canon, sizeof(canon), err, sizeof(err));
+    CHECK(o.settings_len != (size_t)-1);
+    CHECK(krs_image_id(atomic_load(&entry_of(view, zone)->rcu.active)->image, &o, id, &size, &why) == KRS_OK);
+    return size;
+}
+
+/* --- karidns-ctrl ------------------------------------------------------------------------------------------------------------------------------------------------- */
+typedef struct { bool in, there; uint32_t serial; uint64_t size; uint8_t id[KRS_ID_LEN]; char name[80]; } known_t;
+static struct {
+    int in, out;
+    uint8_t *b;
+    size_t len, used;
+    bool greeted;
+    ctl_kcr_t f;
+    unsigned nfeeds, npend, wholes;
+    char feed[16][64], pend[16][64], peer[16][64];
+    unsigned peers[16];
+    known_t z[16][200];
+    unsigned said[16], whole[16];                /* ZONE and GONE frames, COMPLETE frames */
+} D;
+
+static void hands(void) {                        /* new pipes for the Backend */
+    int a[2], b[2];
+    CHECK(pipe2(a, O_NONBLOCK) == 0 && pipe2(b, O_NONBLOCK) == 0);
+    uint8_t *const buf = D.b ? D.b : malloc(2 * CTL_KCR_MAX);
+    memset(&D, 0, sizeof(D));
+    D.b = buf;
+    D.in = a[0];
+    D.out = b[1];
+    repl_pub_feed(b[0], a[1]);
+}
+static void drop(void) {
+    close(D.in);
+    close(D.out);
+}
+static void send_out(size_t (*mk)(uint8_t *), const uint8_t *p, size_t n) {
+    uint8_t b[64];
+    if (mk) p = b, n = mk(b);
+    CHECK(write(D.out, p, n) == (ssize_t)n);
+}
+
+static known_t *known(unsigned feed, const char *name) {
+    for (int i = 0; i < 200; i++) if (D.z[feed][i].in && strcmp(D.z[feed][i].name, name) == 0) return &D.z[feed][i];
+    return NULL;
+}
+static void take(void) {
+    ctl_kcr_t *const f = &D.f;
+    char name[DNS_NAME_TEXT_SIZE] = "";
+    size_t next;
+    if (f->type == CTL_KCR_ZONE || f->type == CTL_KCR_GONE) {
+        CHECK(f->feed < D.nfeeds && expand_wire_name_to_buffer(f->zone, f->zone_len, 0, &next, name, sizeof(name)) > 0);
+        known_t *k = known(f->feed, name);
+        D.said[f->feed]++;
+        if (f->type == CTL_KCR_GONE) {
+            CHECK(k);                            /* only what was there goes */
+            k->in = false;
+            return;
+        }
+        for (int i = 0; !k && i < 200; i++) if (!D.z[f->feed][i].in) k = &D.z[f->feed][i];
+        CHECK(k);
+        *k = (known_t){ .in = true, .there = f->state == 0, .serial = f->serial, .size = f->size };
+        snprintf(k->name, sizeof(k->name), "%.79s", name);
+        memcpy(k->id, f->id, KRS_ID_LEN);
+    } else if (f->type == CTL_KCR_FEED) {
+        CHECK(f->feed == D.npend);
+        snprintf(D.pend[D.npend++], 64, "%s", f->name);
+        D.peers[f->feed] = f->npeers;
+        ctl_kcr_peer(f, 0, D.peer[f->feed]);
+    } else if (f->type == CTL_KCR_FEEDS_ARE) {
+        CHECK(f->feed == D.npend);
+        for (unsigned i = 0; i < 16; i++) {
+            if (i >= D.npend) D.pend[i][0] = '\0';
+            if (strcmp(D.pend[i], D.feed[i]) != 0) memset(D.z[i], 0, sizeof(D.z[i])), D.whole[i] = 0;
+            memcpy(D.feed[i], D.pend[i], 64);
+        }
+        D.nfeeds = D.npend;
+        D.npend = 0;
+    } else if (f->type == CTL_KCR_COMPLETE) {
+        CHECK(f->feed < D.nfeeds);
+        D.whole[f->feed]++;
+    }
+}
+
+/* The next frame within ms: 1; 0: none came; -1: the connection has ended */
+static int frame(int ms) {
+    memmove(D.b, D.b + D.used, D.len - D.used);
+    D.len -= D.used;
+    D.used = 0;
+    for (const int64_t end = dns_mono_ms() + ms;;) {
+        const int n = ctl_kcr_next(D.b, D.len, CTL_KCR_BACKEND, !D.greeted, &D.f);
+        CHECK(n >= 0);
+        if (n > 0) {
+            D.used = (size_t)n;
+            if (!D.greeted) CHECK(D.f.type == CTL_KCR_HELLO && D.f.version == CTL_KCR_VERSION);
+            D.greeted = true;
+            take();
+            return 1;
+        }
+        const int64_t left = end - dns_mono_ms();
+        struct pollfd p = { .fd = D.in, .events = POLLIN };
+        if (left <= 0 || poll(&p, 1, (int)left) <= 0) return 0;
+        const ssize_t k = read(D.in, D.b + D.len, 2 * CTL_KCR_MAX - D.len);
+        if (k == 0) return -1;
+        if (k > 0) D.len += (size_t)k;
+    }
+}
+/* until feed i has had n COMPLETE */
+static void whole(unsigned i, unsigned n) { while (D.whole[i] < n) CHECK(frame(20000) == 1); }
+static void quiet(void) { const int r = frame(5 * REPL_NEWS_MS); if (r) printf("frame %d type %u feed %u\n", r, D.f.type, D.f.feed); CHECK(r == 0); }
+static void ended(void) {
+    int r;
+    while ((r = frame(20000)) == 1) { }
+    CHECK(r == -1);
+}
+static bool right(unsigned feed, const char *view, const char *zone) {
+    uint8_t id[KRS_ID_LEN];
+    const known_t *const k = known(feed, zone);
+    const uint64_t size = want_id(view, zone, id);
+    return k && k->there && k->size == size && memcmp(k->id, id, sizeof(id)) == 0;
+}
+static unsigned count(unsigned feed) {
+    unsigned n = 0;
+    for (int i = 0; i < 200; i++) n += D.z[feed][i].in;
+    return n;
+}
+
+static uint64_t g_token;
+static void ask(unsigned feed, const char *zone) {
+    static const uint8_t id[48];
+    uint8_t b[CTL_KCR_WANT_MAX], w[256];
+    const size_t n = (size_t)write_uncompressed_name_ext(w, 0, sizeof(w), zone, true);
+    send_out(NULL, b, ctl_kcr_put_want(b, ++g_token, (uint16_t)feed, w, n, id, NULL));
+}
+static void cancel(uint64_t token) {
+    uint8_t b[32];
+    send_out(NULL, b, ctl_kcr_put_token(b, CTL_KCR_CANCEL, token));
+}
+/* The stream until its END; the status of that.  The octets are a stream with the id of the END */
+static uint8_t stream(uint8_t id[KRS_ID_LEN]) {
+    krs_reader_t *const r = krs_reader_new(false);
+    bool begun = false;
+    uint64_t size = 0;
+    for (;;) {
+        CHECK(frame(20000) == 1);
+        if (D.f.type != CTL_KCR_BEGIN && D.f.type != CTL_KCR_DATA && D.f.type != CTL_KCR_END) continue;
+        CHECK(D.f.token == g_token);
+        if (D.f.type == CTL_KCR_END) break;
+        CHECK((D.f.type == CTL_KCR_BEGIN) == !begun);
+        begun = true;
+        if (D.f.type == CTL_KCR_BEGIN) continue;
+        krs_item_t it;
+        krs_rc_t rc;
+        size += D.f.len;
+        krs_reader_feed(r, D.f.data, D.f.len);
+        while ((rc = krs_reader_next(r, &it)) == KRS_OK) { }
+        CHECK(rc == KRS_MORE);
+    }
+    const uint8_t status = D.f.state;
+    CHECK(begun || status != CTL_KCR_OK);
+    if (status == CTL_KCR_OK) CHECK(krs_reader_finish(r, id) == KRS_OK && D.f.size == size && memcmp(D.f.id, id, KRS_ID_LEN) == 0);
+    krs_reader_free(r);
+    return status;
+}
+
+/* --- the tests ------------------------------------------------------------------------------------------------------------------------------------------------------ */
+
+#define ZONES "zone \"a.test\" { type master; file \"%s/a\"; allow-transfer { none; }; }; zone \"B.test\" { type primary; file \"%s/b\"; }; zone \"lost.test\" { type master; file \"%s/lost\"; };" \
+              "zone \"big.test\" { type master; file \"%s/big\"; }; zone \"s.test\" { type slave; masters { 192.0.2.9; }; };\n"
+#define DIRS g_dir, g_dir, g_dir, g_dir
+#define TWO "publish-feed \"all\" { peers { r1; r2; }; }; publish-feed \"some\" { peers { r2; }; zones { \"b.test\"; }; };\n"
+
+static void state(void) {                        /* docs/karidns.md "publish-feed": every reason by itself, and what the token does */
+    uint64_t t, u;
+    const char *const V = "__default__";
+#define SAYS(what) do { const char *const w_ = repl_set_state(V, &t); CHECK(w_ && strstr(w_, what)); } while (0)
+    SAYS("the start is not over");
+    server_config_t *const c = conf_only(RC ZONES, DIRS);
+    SAYS("the start is not over");
+    CHECK(rebuild_zone_db_from_config(c, true) >= 0);
+    SAYS("the start is not over");               /* (the sandbox is not there yet) */
+    atomic_store(&g_privilege_drop_complete, true);
+    CHECK(!repl_set_state(V, &t) && !repl_set_state(V, &u) && t == u && t);
+    repl_pub_reload(true);
+    SAYS("a reload is under way");
+    repl_pub_reload(false);
+    CHECK(!repl_set_state(V, &t) && repl_set_state("nobody", &t));
+    atomic_store(&g_trouble, "out of memory");
+    SAYS("out of memory");
+    atomic_store(&g_trouble, NULL);
+    /* the configuration is in force, and the zones could not be made from it */
+    server_config_t *const n = conf_only(RC ZONES, DIRS);
+    SAYS("no memory");
+    CHECK(rebuild_zone_db_from_config(n, true) >= 0 && !repl_set_state(V, &t) && t != u);      /* another token */
+    server_config_t *const d = conf_only("options { database { driver sqlite3; database-file \"/x\"; loader-user \"l\"; }; };\nview \"v\" { }; view \"w\" { database none; };");
+    CHECK(rebuild_zone_db_from_config(d, true) >= 0 && repl_set_state("v", &t) && !repl_set_state("w", &t));
+#undef SAYS
+}
+
+static void hands_before(void) {                 /* pipes that nobody takes: there is no feed, and no thread.  Newer ones close them */
+    conf(RC ZONES, DIRS);
+    CHECK(!g_started);
+    hands();
+    const int in = D.in, out = D.out;
+    hands();
+    uint8_t b;
+    CHECK(read(in, &b, 1) == 0 && write(out, "x", 1) == -1 && errno == EPIPE);
+    close(in);
+    close(out);
+    CHECK(read(D.in, &b, 1) == -1 && errno == EAGAIN);
+    /* the thread cannot be started; the next reload can */
+    atomic_store(&t_no_memory, 1);
+    conf(RC ZONES TWO, DIRS);
+    CHECK(!g_started && logged("(ctrl.feed.incomplete) the thread of the feeds cannot be started") == 1);
+}
+
+static void first(void) {
+    conf(RC ZONES TWO, DIRS);
+    CHECK(g_started);
+    send_out(ctl_kcr_put_hello, NULL, 0);
+    whole(0, 1);
+    whole(1, 1);
+    CHECK(D.nfeeds == 2 && strcmp(D.feed[0], "all") == 0 && strcmp(D.feed[1], "some") == 0 && D.peers[0] == 2 && D.peers[1] == 1 && strcmp(D.peer[1], "r2") == 0);
+    CHECK(count(0) == 4 && count(1) == 1 && right(0, "__default__", "a.test.") && right(0, "__default__", "b.test.") && right(0, "__default__", "big.test.") && right(1, "__default__", "b.test."));
+    CHECK(known(0, "lost.test.") && !known(0, "lost.test.")->there && known(0, "a.test.")->serial == 1);
+    CHECK(wait_log("'all' has its first complete set: 4 zones, 1 of them unavailable", 1) && wait_log("'some' has its first complete set: 1 zone, 0 of", 1));
+    quiet();
+}
+
+static void news(void) {
+    const unsigned s = D.said[0];
+    zone_file("b", "b.test.", 1, 7);             /* the serial stays */
+    reload_zone("__default__", "b.test.");
+    whole(0, 2);
+    whole(1, 2);
+    CHECK(right(0, "__default__", "b.test.") && right(1, "__default__", "b.test.") && D.said[0] == s + 1 && D.said[1] == 2);
+    /* the same content published again: the same id.  Names that are in no feed are nothing.  More names than the buffer holds: every zone is looked at */
+    reload_zone("__default__", "b.test.");
+    whole(0, 3);
+    whole(1, 3);
+    CHECK(right(0, "__default__", "b.test."));
+    published("nosuchview", "b.test.");
+    published("__default__", "other.test.");
+    quiet();
+    zone_file("a", "a.test.", 2, 3);
+    zone_published_hook(NULL);                   /* the notice of this one is lost */
+    reload_zone("__default__", "a.test.");
+    zone_published_hook(published);
+    quiet();
+    for (int i = 0; i < 5000; i++) published("__default__", "a-name-that-is-not-there.test.");
+    whole(0, 4);
+    CHECK(right(0, "__default__", "a.test.") && known(0, "a.test.")->serial == 2 && D.said[1] == 3);
+    /* the file is there now */
+    zone_file("lost", "lost.test.", 9, 1);
+    reload_zone("__default__", "lost.test.");
+    whole(0, 5);
+    CHECK(right(0, "__default__", "lost.test."));
+}
+
+static void wants(void) {
+    uint8_t id[KRS_ID_LEN], is[KRS_ID_LEN];
+    ask(0, "big.test.");
+    CHECK(stream(id) == CTL_KCR_OK);
+    (void)want_id("__default__", "big.test.", is);
+    CHECK(memcmp(id, is, sizeof(id)) == 0);
+    ask(1, "b.test.");
+    CHECK(stream(id) == CTL_KCR_OK);
+    ask(1, "a.test.");                           /* in the other feed */
+    CHECK(stream(id) == CTL_KCR_NOT_THERE);
+    ask(0, "s.test.");
+    CHECK(stream(id) == CTL_KCR_NOT_THERE);
+    ask(9, "a.test.");
+    CHECK(stream(id) == CTL_KCR_NOT_THERE);
+    /* cancelled in the middle: it ends, and the next one comes whole.  One that is not there any more is no error */
+    ask(0, "big.test.");
+    while (D.f.type != CTL_KCR_DATA) CHECK(frame(20000) == 1);
+    cancel(g_token - 1);
+    cancel(g_token);
+    while (D.f.type != CTL_KCR_END) CHECK(frame(20000) == 1);
+    CHECK(D.f.state == CTL_KCR_FAILED && unpinned("__default__", "big.test."));
+    cancel(g_token);
+    ask(0, "a.test.");
+    CHECK(stream(id) == CTL_KCR_OK && right(0, "__default__", "a.test.") && memcmp(id, known(0, "a.test.")->id, sizeof(id)) == 0);
+}
+
+/* What karidns-ctrl can do wrong: the connection ends, it is said, and the zone is let go; the next one gets everything */
+static void again(void) {
+    drop();
+    hands();
+    send_out(ctl_kcr_put_hello, NULL, 0);
+    whole(0, 1);
+    whole(1, 1);
+    CHECK(count(0) == 4 && right(0, "__default__", "a.test.") && right(1, "__default__", "b.test."));
+}
+static void hostile(void) {
+    uint8_t b[64];
+    const unsigned n = logged("ctrl.link.broken");
+    again();
+    ask(0, "big.test.");
+    ask(0, "a.test.");                           /* before the END of the first */
+    ended();
+    CHECK(logged("wants a zone while it gets another one") == 1 && unpinned("__default__", "big.test."));
+    again();
+    memset(b, 'x', sizeof(b));
+    send_out(NULL, b, 20);
+    ended();
+    again();
+    send_out(NULL, b, ctl_kcr_put_complete(b, 0));      /* a frame of the other side */
+    ended();
+    CHECK(logged("has sent what is no request for a zone") == 2);
+    drop();
+    hands();
+    b[0] = 0;
+    const size_t l = ctl_kcr_put_hello(b);
+    b[13] = 2;                                   /* version */
+    send_out(NULL, b, l);
+    ended();
+    CHECK(logged("speaks another version of KCR1") == 1);
+    drop();
+    hands();
+    cancel(1);                                   /* before the HELLO */
+    ended();
+    CHECK(logged("ctrl.link.broken") == n + 5);
+}
+
+/* karidns-ctrl ends in the middle of a zone, is replaced by another one, or stops reading */
+static void restarts(void) {
+    uint8_t id[KRS_ID_LEN];
+    const unsigned n = logged("ctrl.link.broken");
+    for (int i = 0; i < 20; i++) {
+        again();
+        ask(0, "big.test.");
+        for (int k = i; k > 0; k--) CHECK(frame(20000) == 1);
+    }
+    again();                                     /* (it closes what stands: a stream was under way) */
+    CHECK(unpinned("__default__", "big.test."));
+    ask(0, "big.test.");
+    while (D.f.type != CTL_KCR_DATA) CHECK(frame(20000) == 1);
+    CHECK(pins("__default__", "big.test.") == 1);
+    const int in = D.in, out = D.out;            /* the old one is alive when the new pipes come: only the new ones count */
+    hands();
+    send_out(ctl_kcr_put_hello, NULL, 0);
+    whole(0, 1);
+    uint8_t b[4096];
+    ssize_t k;
+    while ((k = read(in, b, sizeof(b))) > 0) { }
+    CHECK(k == 0 && write(out, "x", 1) == -1 && errno == EPIPE);
+    close(in);
+    close(out);
+    CHECK(unpinned("__default__", "big.test.") && logged("ctrl.link.broken") == n);
+    ask(0, "big.test.");
+    CHECK(stream(id) == CTL_KCR_OK);
+    /* nothing is read: the zone is held no longer than the limit */
+    ask(0, "big.test.");
+    while (D.f.type != CTL_KCR_DATA) CHECK(frame(20000) == 1);
+    const int64_t t = dns_mono_ms();
+    CHECK(wait_log("has taken nothing of a zone for 30 s", 1) && dns_mono_ms() - t >= REPL_STALL_MS - 200 && unpinned("__default__", "big.test."));
+    ended();
+    /* one that reads slowly gets it */
+    again();
+    ask(0, "big.test.");
+    CHECK(stream(id) == CTL_KCR_OK);
+}
+
+static void reloads(void) {
+    uint8_t id[KRS_ID_LEN];
+    /* only a setting: another id.  A zone has gone, one is new, a peer is another one */
+    unsigned s = D.said[1], w = D.whole[0];
+    zone_file("c", "c.test.", 5, 2);
+    conf(RC "zone \"a.test\" { type master; file \"%s/a\"; }; zone \"b.test\" { type master; file \"%s/b\"; }; zone \"c.test\" { type master; file \"%s/c\"; }; zone \"big.test\" { type master; file \"%s/big\"; };"
+         "publish-feed \"all\" { peers { r3; }; }; publish-feed \"some\" { peers { r2; }; zones { \"b.test\"; }; };", DIRS);
+    whole(0, w + 1);
+    CHECK(count(0) == 4 && !known(0, "lost.test.") && right(0, "__default__", "a.test.") && right(0, "__default__", "c.test.") && D.peers[0] == 1 && strcmp(D.peer[0], "r3") == 0 && D.said[1] == s);
+    quiet();
+    /* a feed in front: the numbers move, and what has another number is said again */
+    conf(RC "zone \"a.test\" { type master; file \"%s/a\"; }; zone \"b.test\" { type master; file \"%s/b\"; }; zone \"c.test\" { type master; file \"%s/c\"; }; zone \"big.test\" { type master; file \"%s/big\"; };"
+         "publish-feed \"new\" { peers { r1; }; zones { \"c.test\"; }; }; publish-feed \"all\" { peers { r3; }; };", DIRS);
+    while (strcmp(D.feed[0], "new") != 0) CHECK(frame(20000) == 1);
+    whole(0, 1);
+    whole(1, 1);
+    CHECK(D.nfeeds == 2 && count(0) == 1 && count(1) == 4 && right(0, "__default__", "c.test.") && right(1, "__default__", "a.test."));
+    ask(0, "a.test.");
+    CHECK(stream(id) == CTL_KCR_NOT_THERE);
+    /* views: the zone of the same name in another view is another one */
+    zone_file("a2", "a.test.", 77, 4);
+    conf(RC "view \"one\" { match-clients { 192.0.2.1; }; zone \"a.test\" { type master; file \"%s/a\"; }; publish-feed \"new\" { peers { r1; }; }; };"
+         "view \"two\" { zone \"a.test\" { type master; file \"%s/a2\"; }; publish-feed \"all\" { peers { r3; }; }; };", g_dir, g_dir);
+    s = D.whole[0];
+    w = D.whole[1];
+    whole(0, s + 1);
+    whole(1, w + 1);
+    CHECK(count(0) == 1 && count(1) == 1 && right(0, "one", "a.test.") && right(1, "two", "a.test.") && known(1, "a.test.")->serial == 77);
+    /* a reload that does not end, and one whose zones cannot be made: nothing is whole, and that is said after a while, once */
+    s = logged("ctrl.feed.incomplete");
+    repl_pub_reload(true);
+    zone_file("a2", "a.test.", 78, 4);
+    reload_zone("two", "a.test.");
+    CHECK(wait_log("'all' has had no complete set for 0 s: a reload is under way", 1) && wait_log("'new' has had", 1));
+    quiet();
+    CHECK(logged("ctrl.feed.incomplete") == s + 2);
+    repl_pub_reload(false);
+    w = D.whole[1];
+    whole(1, w + 1);
+    CHECK(known(1, "a.test.")->serial == 78 && logged("first complete set") == 3);
+    /* no feed any more */
+    conf(RC ZONES, DIRS);
+    while (D.nfeeds) CHECK(frame(20000) == 1);
+    quiet();
+    conf(RC ZONES TWO, DIRS);
+    whole(0, 1);
+    whole(1, 1);
+    CHECK(count(0) == 4 && right(0, "__default__", "a.test."));
+}
+
+static void tags(void) {                         /* the tag definitions of the configuration are content of a zone that uses them */
+    uint8_t id[KRS_ID_LEN];
+    char p[300];
+    snprintf(p, sizeof(p), "%s/t", g_dir);
+    FILE *const f = fopen(p, "w");
+    CHECK(f && fprintf(f, "$ORIGIN t.test.\n$TTL 60\n@ SOA ns1 h 1 2 3 4 5\n@ NS ns1\nns1 A 192.0.2.1\n$ECS-SUBNET lan\nwww A 192.0.2.2\n") > 0);
+    fclose(f);
+#define TAGGED(net) RC "options { ecs-tags { tag \"lan\" { " net "; }; }; };\nzone \"t.test\" { type master; file \"%s/t\"; }; zone \"b.test\" { type master; file \"%s/b\"; }; publish-feed \"all\" { peers { r1; }; };"
+    conf(TAGGED("192.0.2.0/24"), g_dir, g_dir);
+    unsigned w = D.whole[0];
+    whole(0, w + 1);
+    CHECK(count(0) == 2 && right(0, "__default__", "t.test.") && right(0, "__default__", "b.test."));
+    memcpy(id, known(0, "t.test.")->id, sizeof(id));
+    w = D.whole[0];
+    conf(TAGGED("198.51.100.0/24"), g_dir, g_dir);
+    whole(0, w + 1);
+    CHECK(right(0, "__default__", "t.test.") && memcmp(id, known(0, "t.test.")->id, sizeof(id)) != 0);
+}
+
+/* Every allocation fails once, in a reload and in a zone: it is tried again, and the set is whole in the end */
+static void memory(void) {
+    for (int i = 1; i < 14; i++) {
+        const unsigned w = D.whole[0];
+        zone_file("b", "b.test.", (unsigned)i, 2);
+        atomic_store(&t_no_memory, i);
+        conf(RC ZONES "publish-feed \"all\" { peers { r%d; }; };", DIRS, i);
+        whole(0, w + 1);
+        CHECK(right(0, "__default__", "b.test.") && known(0, "b.test.")->serial == (unsigned)i && count(0) == 4);
+        atomic_store(&t_no_memory, 0);
+    }
+    for (int i = 1; i < 8; i++) {
+        const unsigned w = D.whole[0];
+        krs_test_fail_hash = false;
+        zone_file("b", "b.test.", 100 + (unsigned)i, 2);
+        reload_zone("__default__", "b.test.");
+        whole(0, w + 1);
+        CHECK(right(0, "__default__", "b.test."));
+    }
+}
+
+int main(void) {
+    printf("test_repl_pub\n");
+    signal(SIGPIPE, SIG_IGN);
+    wd_start("test_repl_pub", 280);
+    snprintf(g_dir, sizeof(g_dir), "%s/repl_pub.XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
+    CHECK(mkdtemp(g_dir));
+    zone_file("a", "a.test.", 1, 5);
+    zone_file("b", "b.test.", 1, 0);
+    zone_file("big", "big.test.", 1, 30000);
+    repl_pub_prepare();
+    RUN(state);
+    RUN(hands_before);
+    RUN(first);
+    RUN(news);
+    RUN(wants);
+    RUN(hostile);
+    RUN(restarts);
+    RUN(reloads);
+    RUN(tags);
+    RUN(memory);
+    drop();
+    atomic_store(&g_test_threads_stop, true);
+    gc_snapshot_wait_idle();
+    static const char *const F[] = { "a", "b", "big", "lost", "c", "a2", "t" };
+    for (size_t i = 0; i < sizeof(F) / sizeof(F[0]); i++) {
+        char p[300];
+        snprintf(p, sizeof(p), "%s/%s", g_dir, F[i]);
+        unlink(p);
+    }
+    rmdir(g_dir);
+    printf("test_repl_pub: all tests passed\n");
+    return 0;
+}

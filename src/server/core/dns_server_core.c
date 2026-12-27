@@ -93,6 +93,7 @@
 #include "dns_db_stream.h"
 #include "dns_park.h"
 #include "dns_alias.h"
+#include "dns_repl_pub.h"
 
 // karidns
 // Copyright (c) 2026 Noel Minamino. Made with AI Assistance(Gemini, Claude)
@@ -9243,6 +9244,9 @@ int main(int argc, char **argv) {
   // type forward zone and does nothing while no zone has an ALIAS record and an alias-resolver.
   if (!alias_start())
     syslog(LOG_ERR, "[Backend] Cannot start the ALIAS resolver thread; ALIAS records are not expanded");
+
+  repl_pub_prepare();        // 0.8 B3: the zones of the feeds (publish-feed): also without one, a reload can bring it
+  repl_pub_config();
 
   // 0.7 store: the glue of the zones that others take glue from is looked at again by a thread of its own, not by the control thread (karictl waited behind it during an attach burst)
   if (!zone_glue_thread_start())

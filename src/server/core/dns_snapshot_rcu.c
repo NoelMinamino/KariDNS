@@ -2305,6 +2305,9 @@ uint32_t zone_entry_fixed_now(const zone_db_entry_t *e) {
   return n > UINT32_MAX ? UINT32_MAX : (uint32_t)n;
 }
 
+static _Atomic(void (*)(const char *, const char *)) g_published;
+void zone_published_hook(void (*f)(const char *view, const char *zone)) { atomic_store_explicit(&g_published, f, memory_order_release); }
+
 /* next を公開する。entry->writer_lock を持って呼ぶ (S2)。退いた版は解放待ちに積む (S5 B-3: 版は heap のものだけ。
  * 空の版とテストが自分で持つ版は積まない)。他のゾーンのグルーに使われているゾーン、または初めて公開するゾーン
  * なら、制御スレッドに依存するゾーンの応答の版の更新を頼む。
@@ -2348,6 +2351,8 @@ void zone_publish_ex(zone_db_entry_t *entry, zone_version_t *next, int64_t keep_
     zone_glue_note_arrival(zone_vname(entry), entry->domain);            /* a new zone: the tick looks at the zones that can use it (not the whole directory) */
   if (alias_touch)
     alias_notify();
+  void (*const tell)(const char *, const char *) = atomic_load_explicit(&g_published, memory_order_acquire);
+  if (tell) tell(zone_vname(entry), entry->domain);
 }
 
 void zone_publish(zone_db_entry_t *entry, zone_version_t *next) {
