@@ -36,8 +36,10 @@ const uint8_t *repl_manifest_id(const repl_manifest_t *m);
 uint64_t repl_manifest_count(const repl_manifest_t *m);      /* its zones, the unavailable ones too */
 /* The zone with this name (wire form, lower case).  1: it is there, and *e (NULL: not wanted) points into m; 0: it is not; -1: that cannot be said, the hash function failed */
 int repl_manifest_find(const repl_manifest_t *m, const uint8_t *name, size_t len, krm_entry_t *e);
+/* The same when the bucket of the name is known (krm_bucket_of()): no hash, so it can always be said */
+bool repl_manifest_at(const repl_manifest_t *m, unsigned bucket, const uint8_t *name, size_t len, krm_entry_t *e);
 typedef struct { unsigned bucket; uint32_t i; } repl_cursor_t;
-/* All zones, one after the other, from a cursor of zeros on.  false: that were all */
+/* All zones, one after the other, from a cursor of zeros on; c->bucket is then the bucket of the zone.  false: that were all */
 bool repl_manifest_next(const repl_manifest_t *m, repl_cursor_t *c, krm_entry_t *e);
 
 /* ---- the decision ---- */

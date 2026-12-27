@@ -153,10 +153,13 @@ const uint8_t *repl_manifest_id(const repl_manifest_t *m) { return m->id; }
 uint64_t repl_manifest_count(const repl_manifest_t *m) { return m->count; }
 
 int repl_manifest_find(const repl_manifest_t *m, const uint8_t *name, size_t len, krm_entry_t *e) {
-  krm_entry_t t;
   const int k = krm_bucket_of(name, len);
-  if (k < 0) return -1;
-  const bucket_t *const b = m->b[k];
+  return k < 0 ? -1 : repl_manifest_at(m, (unsigned)k, name, len, e);
+}
+
+bool repl_manifest_at(const repl_manifest_t *m, unsigned bucket, const uint8_t *name, size_t len, krm_entry_t *e) {
+  krm_entry_t t;
+  const bucket_t *const b = m->b[bucket];
   uint32_t lo = 0, hi = b ? b->n : 0;
   while (lo < hi) {
     const uint32_t mid = lo + (hi - lo) / 2;
@@ -165,12 +168,12 @@ int repl_manifest_find(const repl_manifest_t *m, const uint8_t *name, size_t len
     if (c == 0) c = len < t.name_len ? -1 : len > t.name_len;
     if (c == 0) {
       if (e) *e = t;
-      return 1;
+      return true;
     }
     if (c < 0) hi = mid;
     else lo = mid + 1;
   }
-  return 0;
+  return false;
 }
 
 bool repl_manifest_next(const repl_manifest_t *m, repl_cursor_t *c, krm_entry_t *e) {

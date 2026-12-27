@@ -1,0 +1,968 @@
+/*
+ * test_repl_sub.c - the thread that takes the zones of other servers' feeds (src/server/xfr/dns_repl_sub.c), with real snapshots, configurations and streams.  The test is karidns-ctrl: it
+ * holds the other ends of the pipes, has upstreams with zones, brings a root and what the Backend asks for, one object of a feed at a time.  Also built with TSan.
+ */
+#define OPENSSL_SUPPRESS_DEPRECATED 1
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static _Atomic int t_no_memory;                  /* the n-th allocation of dns_repl_sub.c from now fails (0: none) */
+static bool t_fails(void) {
+    int n = atomic_load(&t_no_memory);
+    return n > 0 && atomic_fetch_sub(&t_no_memory, 1) == 1;
+}
+static void *t_calloc(size_t k, size_t n) { return t_fails() ? NULL : calloc(k, n); }
+static void *t_realloc(void *p, size_t n) { return t_fails() ? NULL : realloc(p, n); }
+#define REPL_SUB_TICK_MS 20
+#define REPL_SUB_AGAIN_MS 30
+#define REPL_SUB_AGAIN_MAX_MS 200
+static atomic_int t_say = 1;
+#define REPL_SUB_SAY_MS atomic_load(&t_say)
+static atomic_int t_young = 600000;
+/* (the headers first: they use the functions too) */
+#include "dns_repl_manifest.h"
+#undef REPL_YOUNG_MS
+#define REPL_YOUNG_MS atomic_load(&t_young)
+#include "dns_server_internal.h"
+#include "dns_snapshot_rcu.h"
+#include "dns_utils.h"
+#include "dns_wire.h"
+#include "dns_zone_krs.h"
+#include "dns_zone_krs_build.h"
+#include "dns_zone_parser.h"
+#include "dns_zone_settings.h"
+#define calloc t_calloc
+#define realloc t_realloc
+#include "../src/server/xfr/dns_repl_sub.c"
+#undef calloc
+#undef realloc
+#include "ctl_test.h"
+#include "sweep_watchdog.h"
+
+/* what the server core has */
+_Atomic int g_control_kq = -1;
+int g_notify_ipc[2] = {-1, -1};
+int g_broker_sock = -1;
+config_rcu_t g_config_db;
+_Atomic int g_xfers_running = 0;
+_Atomic int g_worker_count;
+_Atomic(worker_ctx_t *) g_worker_ctxs;
+int g_cwd_fd = -1;
+char g_startup_cwd[PATH_MAX] = "";
+_Atomic bool g_privilege_drop_complete, g_test_threads_stop;
+server_config_t *acquire_config_snapshot(void) { return atomic_load_explicit(&g_config_db.active, memory_order_acquire); }
+void release_config_snapshot(server_config_t *snap) { (void)snap; }
+int broker_connect(int family, int type, struct sockaddr *addr, size_t addr_len) { (void)family; (void)type; (void)addr; (void)addr_len; return -1; }
+int broker_connect_opts(int family, int type, struct sockaddr *addr, size_t addr_len, const tcp_sockopts_t *o) { (void)o; return broker_connect(family, type, addr, addr_len); }
+ssize_t send_tcp_dns_message(int fd, const uint8_t *msg, size_t len) { (void)fd; (void)msg; return (ssize_t)len; }
+int read_dns_tcp_message(int fd, tcp_stream_ctx_t *ctx, uint8_t **msg_out, uint16_t *msg_len_out) { (void)fd; (void)ctx; (void)msg_out; (void)msg_len_out; return -1; }
+void submit_response_log(log_action_t action, const char *client_ip, int client_port, const char *qname, uint16_t qclass, uint16_t qtype, uint8_t rcode, bool has_edns, bool dnssec_ok) {
+    (void)action; (void)client_ip; (void)client_port; (void)qname; (void)qclass; (void)qtype; (void)rcode; (void)has_edns; (void)dnssec_ok;
+}
+void dec_tcp_clients(void) {}
+void inc_tcp_clients(void) {}
+size_t resolve_ip_port_to_sockaddr(const char *ip, int port, struct sockaddr_storage *out) { (void)ip; (void)port; (void)out; return 0; }
+
+static pthread_mutex_t g_log_mu = PTHREAD_MUTEX_INITIALIZER;
+static char g_log[400000];
+void syslog(int priority, const char *format, ...) {
+    char b[1200];
+    va_list ap;
+    (void)priority;
+    va_start(ap, format);
+    vsnprintf(b, sizeof(b), format, ap);
+    va_end(ap);
+    if (!strstr(b, "[CTRL]")) return;
+    pthread_mutex_lock(&g_log_mu);
+    const size_t n = strlen(g_log);
+    snprintf(g_log + n, sizeof(g_log) - n, "%s\n", b);
+    pthread_mutex_unlock(&g_log_mu);
+}
+static unsigned logged(const char *what) {
+    unsigned n = 0;
+    pthread_mutex_lock(&g_log_mu);
+    for (const char *p = g_log; (p = strstr(p, what)); p++) n++;
+    pthread_mutex_unlock(&g_log_mu);
+    return n;
+}
+
+/* --- the upstreams: feeds with zones ----------------------------------------------------------------------------------------------------------------------------- */
+typedef struct { uint8_t *p; size_t n, cap; } buf_t;
+static int buf_sink(void *ud, const uint8_t *p, size_t n) {
+    buf_t *const b = ud;
+    if (n == 0) return 0;
+    if (b->n + n > b->cap) CHECK((b->p = realloc(b->p, b->cap = (b->n + n) * 2)));
+    memcpy(b->p + b->n, p, n);
+    b->n += n;
+    return 0;
+}
+#define ZONES 1000
+typedef struct {
+    char name[80];
+    bool in, there;                              /* in the feed; with data */
+    uint32_t serial;
+    uint8_t id[48];
+    buf_t s;                                     /* its stream */
+} uz_t;
+typedef struct { uz_t z[ZONES]; int n; uint8_t root[KRM_ROOT_MAX]; size_t root_len; uint8_t id[48]; buf_t bucket[KRM_BUCKETS]; krm_root_t r; } up_t;
+static up_t U[2];
+
+static uz_t *uz(up_t *u, const char *name) {
+    for (int i = 0; i < u->n; i++) if (strcmp(u->z[i].name, name) == 0) return &u->z[i];
+    CHECK(u->n < ZONES);
+    snprintf(u->z[u->n].name, sizeof(u->z[0].name), "%s", name);
+    return &u->z[u->n++];
+}
+/* the zone of this name and serial, with so many TXT records */
+static uz_t *has(up_t *u, const char *name, uint32_t serial, unsigned records, const char *settings) {
+    uz_t *const z = uz(u, name);
+    const size_t cap = 400 + records * 80;
+    char *const text = malloc(cap);
+    size_t n = (size_t)snprintf(text, cap, "$ORIGIN %s\n$TTL 300\n@ SOA ns1 h %u 3600 600 86400 60\n@ NS ns1\nns1 A 192.0.2.%u\n", name, serial, serial % 250 + 1);
+    for (unsigned i = 0; i < records; i++) n += (size_t)snprintf(text + n, cap - n, "n%u TXT \"%016llx%016llx\"\n", i, (unsigned long long)t_rand(), (unsigned long long)t_rand());
+    zone_arena_t a;
+    zone_arena_init(&a);
+    parse_error_t err = { 0 };
+    parse_context_t ctx = { .base_dir = ".", .default_origin = name, .is_standalone_mode = true, .err_out = &err };
+    CHECK(parse_zone_fast(text, n, &a, &ctx) >= 0 && build_zone_index(&a, true) == 0);
+    zone_image_t *const img = zone_image_freeze(&a, name);
+    CHECK(img);
+    if (!settings) settings = "allow-transfer { none; };\n";
+    static char canon[KARIDNS_SETTINGS_MAX + 1];
+    char bad[200];
+    const krs_image_opts_t o = { .apex = name, .settings = canon, .settings_len = zone_settings_canonical(settings, strlen(settings), NULL, 0, canon, sizeof(canon), bad, sizeof(bad)) };
+    CHECK(o.settings_len != (size_t)-1);
+    krs_image_t *const im = krs_image_new(img, &o);
+    krs_writer_t *const w = krs_writer_new(false, buf_sink, &z->s);
+    CHECK(im && w);
+    krs_src_t src = krs_image_src(im);
+    uint64_t size;
+    const char *why;
+    z->s.n = 0;
+    if (krs_copy(&src, w, z->id, &size, &why) != KRS_OK) printf("%s: %s\n", name, why), exit(1);
+    krs_writer_free(w);
+    krs_image_free(im);
+    zone_image_free(img);
+    zone_arena_destroy(&a);
+    free(text);
+    z->in = z->there = true;
+    z->serial = serial;
+    return z;
+}
+static void has_not(up_t *u, const char *name) { uz(u, name)->in = false; }
+static size_t wire(const char *name, uint8_t *w) {
+    const long n = write_uncompressed_name_ext(w, 0, 255, name, true);
+    CHECK(n > 0);
+    return (size_t)n;
+}
+static int entry_cmp(const void *pa, const void *pb) {
+    const krm_entry_t *const a = pa, *const b = pb;
+    const int c = memcmp(a->name, b->name, a->name_len < b->name_len ? a->name_len : b->name_len);
+    return c ? c : (int)a->name_len - (int)b->name_len;
+}
+/* the manifest of what the feed has now */
+static void manifest(up_t *u) {
+    static krm_entry_t e[ZONES];
+    static uint8_t w[ZONES][256];
+    static uint8_t out[KRM_BUCKET_MAX];
+    memset(&u->r, 0, sizeof(u->r));
+    for (unsigned k = 0; k < KRM_BUCKETS; k++) {
+        uint32_t n = 0;
+        size_t len;
+        const char *why;
+        uint8_t id[48];
+        for (int i = 0; i < u->n; i++) {
+            if (!u->z[i].in) continue;
+            const size_t l = wire(u->z[i].name, w[n]);
+            if (krm_bucket_of(w[n], l) != (int)k) continue;
+            e[n] = (krm_entry_t){ .name = w[n], .name_len = (uint16_t)l, .state = u->z[i].there ? KRM_PRESENT : KRM_UNAVAILABLE };
+            if (u->z[i].there) {
+                e[n].serial = u->z[i].serial;
+                e[n].size = u->z[i].s.n;
+                memcpy(e[n].id, u->z[i].id, 48);
+            }
+            n++;
+        }
+        u->bucket[k].n = 0;
+        if (n == 0) continue;
+        qsort(e, n, sizeof(*e), entry_cmp);
+        CHECK(krm_bucket_encode(k, e, n, out, sizeof(out), &len, &why) && krm_bucket_id(out, len, id));
+        (void)buf_sink(&u->bucket[k], out, len);
+        krm_root_set(&u->r, k, id);
+    }
+    u->root_len = krm_root_encode(&u->r, u->root);
+    CHECK(krm_manifest_id(u->root, u->root_len, u->id));
+}
+
+/* --- karidns-ctrl ------------------------------------------------------------------------------------------------------------------------------------------------ */
+typedef struct { uint32_t need, sub; uint8_t object, id[48], has[48], zone[256]; uint16_t zone_len; } want_t;
+typedef struct {
+    uint32_t num;
+    char feed[64];
+    unsigned nup;
+    ctl_kca_up_t up[4];
+    uint8_t state[48];
+    unsigned states;
+    up_t *from;                                  /* whose zones it has; NULL: nobody answers */
+    want_t want[CTL_KCA_NEEDS];
+    int nwant;
+    uint64_t token;                              /* an object that has no DONE yet; 0: none */
+    uint8_t object;
+    char zone[256];
+} csub_t;
+static struct {
+    int in, out;
+    uint8_t *b;
+    size_t len, used;
+    bool greeted;
+    ctl_kca_t f;
+    csub_t s[17];
+    unsigned nsub, npend, lists;
+    csub_t pend[17];
+    uint64_t token;
+    unsigned done[4], needs, zone_needs;         /* the results, all together */
+    int last;                                    /* the result of the last DONE */
+} D;
+static enum { SERVE = 0, HOLD, NOT_THERE, BREAK, WRONG_ID, BAD_OCTETS } g_mode;      /* what becomes of a need */
+static const char *g_only;                       /* ... of this zone alone; the others are served */
+
+static void hands(void) {
+    int a[2], b[2];
+    CHECK(pipe2(a, O_NONBLOCK) == 0 && pipe2(b, O_NONBLOCK) == 0);
+    uint8_t *const buf = D.b ? D.b : malloc(2 * CTL_KCA_MAX);
+    memset(&D, 0, sizeof(D));
+    D.b = buf;
+    D.in = a[0];
+    D.out = b[1];
+    D.last = -1;
+    repl_sub_feed(b[0], a[1]);
+}
+static bool g_ended;
+static void put_out(const uint8_t *p, size_t n) {
+    while (n && !g_ended) {
+        const ssize_t k = write(D.out, p, n);
+        if (k < 0 && errno == EPIPE) g_ended = true;
+        else if (k < 0) usleep(200);
+        else p += k, n -= (size_t)k;
+    }
+}
+#define FRAME(...) do { uint8_t f_[CTL_KCA_MAX]; put_out(f_, __VA_ARGS__); } while (0)
+static void hello(void) {
+    g_ended = false;
+    hands();
+    FRAME(ctl_kca_put_hello(f_));
+}
+static csub_t *sub_by(uint32_t num) {
+    for (unsigned i = 0; i < D.nsub; i++) if (D.s[i].num == num) return &D.s[i];
+    return NULL;
+}
+static csub_t *sub_named(const char *feed) {
+    for (unsigned i = 0; i < D.nsub; i++) if (strcmp(D.s[i].feed, feed) == 0) return &D.s[i];
+    return NULL;
+}
+
+static bool g_loose;                             /* it breaks the rules, and does not know its own objects */
+static void take(void) {
+    const ctl_kca_t *const f = &D.f;
+    csub_t *s = sub_by(f->sub);
+    switch (f->type) {
+        case CTL_KCA_HELLO: break;
+        case CTL_KCA_SUB: {
+            csub_t *const p = &D.pend[D.npend++];
+            memset(p, 0, sizeof(*p));
+            if (s) *p = *s;                      /* (it goes on) */
+            p->num = f->sub;
+            p->nup = f->nup;
+            snprintf(p->feed, sizeof(p->feed), "%s", f->feed);
+            for (unsigned i = 0; i < f->nup; i++) ctl_kca_up(f, i, &p->up[i]);
+            break;
+        }
+        case CTL_KCA_SUBS_ARE:
+            CHECK(f->sub == D.npend);
+            memcpy(D.s, D.pend, sizeof(D.s));
+            D.nsub = D.npend;
+            D.npend = 0;
+            D.lists++;
+            break;
+        case CTL_KCA_STATE:
+            CHECK(s);
+            memcpy(s->state, f->id, 48);
+            s->states++;
+            break;
+        case CTL_KCA_NEED: {
+            CHECK(s && s->nwant < CTL_KCA_NEEDS);
+            for (int i = 0; i < s->nwant; i++) CHECK(s->want[i].need != f->need && !(f->object == CTL_KCA_ZONE && s->want[i].zone_len == f->zone_len && memcmp(s->want[i].zone, f->zone, f->zone_len) == 0));
+            want_t *const w = &s->want[s->nwant++];
+            memset(w, 0, sizeof(*w));
+            w->need = f->need;
+            w->sub = f->sub;
+            w->object = f->object;
+            memcpy(w->id, f->id, 48);
+            memcpy(w->has, f->has, 48);
+            if (f->zone) memcpy(w->zone, f->zone, f->zone_len);
+            w->zone_len = f->zone_len;
+            D.needs++;
+            D.zone_needs += f->object == CTL_KCA_ZONE;
+            break;
+        }
+        case CTL_KCA_DONE: {
+            unsigned i = 0;
+            while (i < D.nsub && D.s[i].token != f->token) i++;
+            CHECK(i < D.nsub || g_loose);
+            if (i < D.nsub) D.s[i].token = 0;
+            D.done[f->state]++;
+            D.last = f->state;
+            break;
+        }
+        default: CHECK(!"a frame of the Backend");
+    }
+}
+/* what has come within ms: 1 a frame, 0 nothing, -1 the end */
+static int frame(int ms) {
+    memmove(D.b, D.b + D.used, D.len - D.used);
+    D.len -= D.used;
+    D.used = 0;
+    for (const int64_t end = dns_mono_ms() + ms;;) {
+        const int n = ctl_kca_next(D.b, D.len, CTL_KCA_BACKEND, !D.greeted, &D.f);
+        CHECK(n >= 0);
+        if (n > 0) {
+            D.used = (size_t)n;
+            D.greeted = true;
+            take();
+            return 1;
+        }
+        const int64_t left = end - dns_mono_ms();
+        struct pollfd p = { .fd = D.in, .events = POLLIN };
+        if (left < 0 || poll(&p, 1, (int)left) <= 0) return 0;
+        const ssize_t k = read(D.in, D.b + D.len, 2 * CTL_KCA_MAX - D.len);
+        if (k == 0) return -1;
+        if (k > 0) D.len += (size_t)k;
+    }
+}
+static void ended(void) {
+    int r;
+    while ((r = frame(20000)) == 1) { }
+    CHECK(r == -1);
+}
+static void begin(csub_t *s, const want_t *w, uint8_t object, const uint8_t *id) {
+    s->token = ++D.token;
+    s->object = object;
+    FRAME(ctl_kca_put_begin(f_, s->token, s->num, w ? w->need : 0, object, id, w && w->zone_len ? w->zone : NULL, w ? w->zone_len : 0));
+}
+static void data(uint64_t token, const uint8_t *p, size_t n) {
+    static uint8_t b[CTL_KCA_MAX];
+    while (n) {
+        const size_t k = n < CTL_KCA_DATA_MAX ? n : CTL_KCA_DATA_MAX;
+        const size_t l = ctl_kca_put_data(b, token, k);
+        memcpy(b + CTL_KCA_HDR + 8, p, k);
+        put_out(b, l);
+        p += k;
+        n -= k;
+    }
+}
+static void end(uint64_t token, uint8_t status) { FRAME(ctl_kca_put_end(f_, token, status)); }
+static void root(csub_t *s) {
+    while (s->token) CHECK(frame(20000) == 1);       /* (the DONE of the last object) */
+    CHECK(s->from);
+    begin(s, NULL, CTL_KCA_ROOT, s->from->id);
+    data(s->token, s->from->root, s->from->root_len);
+    end(s->token, CTL_KCA_OK);
+}
+static void fresh(const csub_t *s) { FRAME(ctl_kca_put_fresh(f_, s->num, s->from->id)); }
+
+/* The next object that the sub needs, when none is on its way */
+static bool serve_one(csub_t *s) {
+    if (s->token || !s->nwant || !s->from) return false;
+    want_t w = s->want[0];
+    up_t *const u = s->from;
+    const uint8_t *p = NULL, *id = NULL;
+    size_t n = 0;
+    s->zone[0] = '\0';
+    if (w.object == CTL_KCA_BUCKET) {
+        for (unsigned k = 0; k < KRM_BUCKETS && !p; k++) if (krm_root_has(&u->r, k) && memcmp(u->r.id[k], w.id, 48) == 0) p = u->bucket[k].p, n = u->bucket[k].n, id = u->r.id[k];
+    } else {
+        uint8_t b[256];
+        for (int i = 0; i < u->n && !p; i++)
+            if (u->z[i].in && u->z[i].there && wire(u->z[i].name, b) == w.zone_len && memcmp(b, w.zone, w.zone_len) == 0) p = u->z[i].s.p, n = u->z[i].s.n, id = u->z[i].id, snprintf(s->zone, sizeof(s->zone), "%s", u->z[i].name);
+    }
+    int mode = g_only && strcmp(g_only, s->zone) != 0 ? SERVE : (int)g_mode;
+    if (mode == HOLD) return false;
+    memmove(s->want, s->want + 1, (size_t)--s->nwant * sizeof(w));
+    if (!p || mode == NOT_THERE) {
+        FRAME(ctl_kca_put_not_there(f_, w.need, w.sub));
+        return true;
+    }
+    uint8_t other[48];
+    memcpy(other, id, 48);
+    if (mode == WRONG_ID) other[5] ^= 1;
+    begin(s, &w, w.object, other);
+    const uint64_t token = s->token;
+    if (mode == BAD_OCTETS) {
+        uint8_t *const q = malloc(n);
+        memcpy(q, p, n);
+        q[n / 2] ^= 0x41;
+        data(token, q, n);
+        free(q);
+    } else {
+        data(token, p, mode == BREAK ? n / 2 : n);
+    }
+    end(token, mode == BREAK ? CTL_KCA_BROKEN : CTL_KCA_OK);
+    if (mode == BREAK) s->token = 0;
+    return true;
+}
+/* serves until nothing has been asked for ms */
+static void go(int ms) {
+    for (int64_t quiet = dns_mono_ms() + ms; dns_mono_ms() < quiet && !g_ended;) {
+        bool any = frame(1) == 1;
+        for (unsigned i = 0; i < D.nsub; i++) any = serve_one(&D.s[i]) || any;
+        if (any) quiet = dns_mono_ms() + ms;
+    }
+}
+static void state_print(void) {
+    printf("done %u %u %u %u, needs %u (%u zones), lists %u, ended %d\n", D.done[0], D.done[1], D.done[2], D.done[3], D.needs, D.zone_needs, D.lists, g_ended);
+    for (unsigned i = 0; i < D.nsub; i++) printf("  sub %u %s: %u states, %d wanted, token %llu\n", D.s[i].num, D.s[i].feed, D.s[i].states, D.s[i].nwant, (unsigned long long)D.s[i].token);
+    const size_t n = strlen(g_log);
+    printf("%s", g_log + (n > 1500 ? n - 1500 : 0));
+}
+/* ... until it is so */
+#define UNTIL(c) do { \
+        const int64_t end_ = dns_mono_ms() + 20000; \
+        while (!(c) && dns_mono_ms() < end_) { \
+            (void)frame(1); \
+            for (unsigned i_ = 0; i_ < D.nsub; i_++) (void)serve_one(&D.s[i_]); \
+        } \
+        if (!(c)) state_print(); \
+        CHECK(c); \
+    } while (0)
+static bool in_force(const csub_t *s) { return s->from && memcmp(s->state, s->from->id, 48) == 0; }
+
+/* --- the server --------------------------------------------------------------------------------------------------------------------------------------------------- */
+#define RC "options { remote-control { listen-on { 192.0.2.1; }; user \"p3\"; tx-user \"p4\"; }; };\n"
+#define UP "upstreams { \"ns1\" 192.0.2.7; };"
+static uint64_t g_gen;
+static void conf(const char *fmt, ...) {         /* a reload as the control thread makes it.  Old configurations stay: the thread may read them */
+    char text[16384];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(text, sizeof(text), fmt, ap);
+    va_end(ap);
+    server_config_t *const c = calloc(1, sizeof(*c));
+    CHECK(c && parse_named_conf(text, c) == 0);
+    c->generation = ++g_gen;
+    repl_sub_reload(true);
+    (void)rcu_writer_publish(&g_config_db.active, c);
+    CHECK(rebuild_zone_db_from_config(c, true) >= 0);
+    repl_sub_reload(false);
+    repl_sub_config();
+}
+typedef struct { bool in, data; uint32_t serial; uint64_t id; uint8_t source; bool none, secondary; time_t ok; uint32_t expire; } is_t;
+static is_t zone_is(const char *view, const char *zone) {
+    is_t z = { 0 };
+    rcu_aux_read_lock();
+    zone_db_entry_t *const e = snapshot_get_zone_in_view(acquire_zone_snapshot(), view, zone);
+    if (e) {
+        const zone_version_t *const v = atomic_load(&e->rcu.active);
+        const zone_config_t *const c = zone_entry_config(acquire_config_snapshot(), e);
+        z = (is_t){ .in = true, .data = v && v->image && v->image->n_rrs > 0, .serial = atomic_load(&e->serial), .id = e->id, .source = e->source, .secondary = e->is_secondary,
+                    .ok = atomic_load(&e->last_successful_transfer), .expire = atomic_load(&e->expire) };
+        z.none = c && zext(c)->rx_allow_transfer && zext(c)->allow_transfer_parsed && zext(c)->allow_transfer_parsed[0].is_deny && zext(c)->allow_transfer_parsed[0].cidr.is_any;
+    }
+    rcu_aux_read_unlock();
+    return z;
+}
+#define VIEW "__default__"
+static bool served(const char *zone, uint32_t serial) {
+    const is_t z = zone_is(VIEW, zone);
+    return z.in && z.data && z.serial == serial && z.source == ZONE_SRC_REPLICA && z.secondary;
+}
+
+/* --- the tests ------------------------------------------------------------------------------------------------------------------------------------------------------ */
+
+static void one_zone(void) {
+    hands();                                     /* (before there is a thread: the ends wait, and newer ones close them) */
+    hello();
+    conf(RC "replicate \"one\" { upstreams { \"ns1\" 192.0.2.7; \"ns2\" 2001:db8::7 port 1954; }; };\nzone \"own.test\" { type master; };");
+    UNTIL(D.lists == 1);
+    csub_t *s = sub_named("one");
+    CHECK(D.nsub == 1 && s && s->num == 1 && s->nup == 2 && strcmp(s->up[0].name, "ns1") == 0 && s->up[0].addr.family == 4 && s->up[0].addr.port == 954 && s->up[0].addr.addr[3] == 7 &&
+          strcmp(s->up[1].name, "ns2") == 0 && s->up[1].addr.family == 6 && s->up[1].addr.port == 1954);
+    UNTIL(s->states == 1);
+    CHECK(ctl_is_zero(s->state, 48) && !zone_is(VIEW, "a.test.").in);
+    s->from = &U[0];
+    has(&U[0], "a.test.", 5, 3, NULL);
+    uz(&U[0], "lost.test.")->in = true;          /* (without data) */
+    manifest(&U[0]);
+    root(s);
+    UNTIL(in_force(s) && served("a.test.", 5));
+    const is_t a = zone_is(VIEW, "a.test."), l = zone_is(VIEW, "lost.test.");
+    CHECK(a.none && a.expire == 86400 && time(NULL) - a.ok <= 5 && l.in && !l.data && l.source == ZONE_SRC_REPLICA);
+    go(100);
+    CHECK(D.done[0] == 4 && D.done[1] + D.done[2] + D.done[3] == 0 && D.zone_needs == 1 && s->states == 2);
+    /* another version: the peer hears which one is held; the entry stays */
+    uint8_t was[48];
+    memcpy(was, uz(&U[0], "a.test.")->id, 48);
+    has(&U[0], "a.test.", 6, 3, NULL);
+    manifest(&U[0]);
+    g_mode = HOLD;
+    root(s);
+    UNTIL(s->nwant == 1 && !s->token);           /* the bucket */
+    g_mode = SERVE;
+    while (!(s->nwant == 1 && s->want[0].object == CTL_KCA_ZONE)) CHECK((serve_one(s), frame(20000)) == 1);
+    CHECK(memcmp(s->want[0].has, was, 48) == 0 && memcmp(s->want[0].id, uz(&U[0], "a.test.")->id, 48) == 0 && served("a.test.", 5));
+    UNTIL(served("a.test.", 6));
+    CHECK(zone_is(VIEW, "a.test.").id == a.id && logged("without a greater serial") == 0);
+    /* a lower serial is taken too, and said */
+    has(&U[0], "a.test.", 2, 3, NULL);
+    manifest(&U[0]);
+    go(50);
+    root(s);
+    UNTIL(served("a.test.", 2) && logged("without a greater serial: the secondaries of this server do not see that: 1, for example a.test. (view '" VIEW "'), serial 2 after 6") == 1);
+}
+
+static void many(void) {
+    csub_t *const s = sub_named("one");
+    char n[40];
+    for (int i = 0; i < 600; i++) {
+        snprintf(n, sizeof(n), "m%d.many.test.", i);
+        has(&U[0], n, 1, (unsigned)i % 7, NULL);
+    }
+    manifest(&U[0]);
+    root(s);
+    UNTIL(in_force(s));
+    UNTIL(served("m599.many.test.", 1) && served("m0.many.test.", 1));
+    go(100);
+    for (int i = 0; i < 600; i++) {
+        snprintf(n, sizeof(n), "m%d.many.test.", i);
+        CHECK(served(n, 1));
+    }
+    /* half of them go, some change, all in one manifest: nothing that is listed is touched */
+    const uint64_t keep = zone_is(VIEW, "m1.many.test.").id;
+    const unsigned needs = D.zone_needs;
+    for (int i = 0; i < 600; i += 2) {
+        snprintf(n, sizeof(n), "m%d.many.test.", i);
+        has_not(&U[0], n);
+    }
+    has(&U[0], "m3.many.test.", 9, 1, NULL);
+    manifest(&U[0]);
+    root(s);
+    UNTIL(in_force(s) && served("m3.many.test.", 9));
+    go(100);
+    for (int i = 0; i < 600; i++) {
+        snprintf(n, sizeof(n), "m%d.many.test.", i);
+        CHECK(zone_is(VIEW, n).in == (i % 2 == 1) && (i % 2 == 0 || i == 3 || served(n, 1)));
+    }
+    CHECK(zone_is(VIEW, "m1.many.test.").id == keep && D.zone_needs == needs + 1 && served("a.test.", 2) && logged("are not served any more: 300, for example") == 1);
+    for (int i = 1; i < 600; i += 2) {
+        snprintf(n, sizeof(n), "m%d.many.test.", i);
+        has_not(&U[0], n);
+    }
+    manifest(&U[0]);
+    root(s);
+    UNTIL(in_force(s) && !zone_is(VIEW, "m1.many.test.").in);
+}
+
+/* Whatever goes wrong on the way: the version that is there stays, it is asked for again, and in the end it is right */
+static void failures(void) {
+    csub_t *const s = sub_named("one");
+    static const struct { int mode; int done; } M[] = { { NOT_THERE, -1 }, { BREAK, -1 }, { WRONG_ID, CTL_KCA_WRONG }, { BAD_OCTETS, CTL_KCA_WRONG } };
+    uint32_t serial = 10;
+    for (size_t i = 0; i < sizeof(M) / sizeof(M[0]); i++) {
+        for (int part = 0; part < 2; part++) {   /* the bucket, and the zone */
+            const uint32_t is = zone_is(VIEW, "a.test.").serial;
+            const unsigned needs = D.needs, done = M[i].done < 0 ? 0 : D.done[M[i].done];
+            has(&U[0], "a.test.", ++serial, 50, NULL);
+            manifest(&U[0]);
+            g_only = part ? "a.test." : "";
+            g_mode = M[i].mode;
+            root(s);
+            UNTIL(D.needs >= needs + 4u + (unsigned)part);      /* (again and again) */
+            CHECK(served("a.test.", is) && (M[i].done < 0 || D.done[M[i].done] >= done + 2) && in_force(s) == (part == 1));
+            g_mode = SERVE;
+            g_only = NULL;
+            UNTIL(in_force(s) && served("a.test.", serial));
+            go(60);
+        }
+    }
+    CHECK(logged("is not what its id says; it is asked for again") > 0);
+    /* a root that is another one than it says, one that is none, one that is too long */
+    uint8_t id[48];
+    const unsigned states = s->states;
+    static uint8_t big[KRM_ROOT_MAX + 10];
+    for (int i = 0; i < 3; i++) {
+        memcpy(id, U[0].id, 48);
+        if (i == 0) id[0] ^= 1;
+        if (i == 1) CHECK(krm_manifest_id((const uint8_t *)"none", 4, id));
+        begin(s, NULL, CTL_KCA_ROOT, id);
+        if (i == 0) data(s->token, U[0].root, U[0].root_len);
+        if (i == 1) data(s->token, (const uint8_t *)"none", 4);
+        if (i == 2) data(s->token, big, sizeof(big));
+        end(s->token, CTL_KCA_OK);
+        UNTIL(s->token == 0);
+        CHECK(D.last == CTL_KCA_WRONG);
+    }
+    go(60);
+    CHECK(s->states == states && served("a.test.", serial));
+    /* a zone that is newer than the wanted one is taken; the manifest that names it follows */
+    has(&U[0], "a.test.", ++serial, 5, NULL);
+    manifest(&U[0]);
+    g_only = "a.test.";
+    g_mode = HOLD;
+    root(s);
+    UNTIL(in_force(s) && s->nwant == 1);
+    has(&U[0], "a.test.", ++serial, 6, NULL);
+    g_mode = SERVE;
+    g_only = NULL;
+    UNTIL(served("a.test.", serial));
+    go(60);
+    const unsigned needs = D.zone_needs;
+    manifest(&U[0]);
+    root(s);
+    UNTIL(in_force(s));
+    go(60);
+    CHECK(D.zone_needs == needs && served("a.test.", serial));
+    /* a newer root while a bucket of the last one is wanted: that bucket is of no use any more, and the need ends with 3 */
+    has(&U[0], "b.test.", 1, 1, NULL);
+    manifest(&U[0]);
+    static up_t old;
+    old = U[0];
+    for (unsigned k = 0; k < KRM_BUCKETS; k++) old.bucket[k] = (buf_t){ 0 }, (void)buf_sink(&old.bucket[k], U[0].bucket[k].p, U[0].bucket[k].n);
+    g_mode = HOLD;
+    root(s);
+    UNTIL(s->nwant == 1 && !s->token);
+    has(&U[0], "b.test.", 2, 1, NULL);
+    manifest(&U[0]);
+    root(s);
+    UNTIL(!s->token);
+    const unsigned later = D.done[CTL_KCA_LATER];
+    s->from = &old;
+    g_mode = SERVE;
+    CHECK(serve_one(s));
+    UNTIL(!s->token);
+    CHECK(D.done[CTL_KCA_LATER] == later + 1);
+    s->from = &U[0];
+    UNTIL(in_force(s) && served("b.test.", 2));
+    for (unsigned k = 0; k < KRM_BUCKETS; k++) free(old.bucket[k].p);
+    memset(&old, 0, sizeof(old));
+}
+
+/* A rule of this server refuses a zone: it is not asked for again before the zone or the configuration is another one */
+static void rules(void) {
+    csub_t *s = sub_named("one");
+    conf("options { max-records 20; remote-control { listen-on { 192.0.2.1; }; user \"p3\"; tx-user \"p4\"; }; };\nreplicate \"one\" { " UP " };\nzone \"own.test\" { type master; };");
+    UNTIL(D.lists == 2);                         /* (the upstreams are others) */
+    s = sub_named("one");
+    CHECK(s->num == 1 && s->nup == 1);
+    const uint32_t is = zone_is(VIEW, "a.test.").serial;
+    has(&U[0], "a.test.", 100, 30, NULL);
+    manifest(&U[0]);
+    root(s);
+    UNTIL(in_force(s) && D.done[CTL_KCA_REFUSED] == 1);
+    const unsigned needs = D.needs;
+    go(300);
+    CHECK(D.needs == needs && served("a.test.", is) && logged("are refused by a rule of this server") == 1);
+    conf(RC "replicate \"one\" { " UP " };\nzone \"own.test\" { type master; };");
+    UNTIL(served("a.test.", 100));
+    /* the settings: allow-transfer of the feed, and that of the statement before it */
+    has(&U[0], "a.test.", 101, 1, "allow-transfer { 192.0.2.0/24; };\n");
+    manifest(&U[0]);
+    root(s);
+    UNTIL(served("a.test.", 101));
+    CHECK(!zone_is(VIEW, "a.test.").none);
+    has(&U[0], "a.test.", 102, 1, NULL);
+    manifest(&U[0]);
+    go(50);
+    root(s);
+    UNTIL(served("a.test.", 102));
+    CHECK(zone_is(VIEW, "a.test.").none);
+}
+
+/* The time of the zones: FRESH moves that of the versions that the manifest names, and of no other */
+static void set_ok(const char *zone, time_t t) {
+    rcu_aux_read_lock();
+    atomic_store(&snapshot_get_zone_in_view(acquire_zone_snapshot(), VIEW, zone)->last_successful_transfer, t);
+    rcu_aux_read_unlock();
+}
+static void times(void) {
+    csub_t *const s = sub_named("one");
+    has(&U[0], "c.test.", 1, 1, NULL);
+    manifest(&U[0]);
+    root(s);
+    UNTIL(served("c.test.", 1));
+    has(&U[0], "c.test.", 2, 1, NULL);           /* the upstream has it, and it does not come */
+    manifest(&U[0]);
+    g_mode = NOT_THERE;
+    g_only = "c.test.";
+    root(s);
+    UNTIL(in_force(s));
+    go(60);
+    set_ok("a.test.", 1000);
+    set_ok("c.test.", 1000);
+    uint8_t other[48] = { 1 };
+    FRAME(ctl_kca_put_fresh(f_, s->num, other));
+    go(100);
+    CHECK(zone_is(VIEW, "a.test.").ok == 1000);
+    fresh(s);
+    UNTIL(zone_is(VIEW, "a.test.").ok > 1000);
+    go(60);
+    CHECK(zone_is(VIEW, "c.test.").ok == 1000);
+    g_mode = SERVE;
+    g_only = NULL;
+    UNTIL(served("c.test.", 2) && zone_is(VIEW, "c.test.").ok > 1000);
+    FRAME(ctl_kca_put_link(f_, s->num, 0, 1, "it answers"));
+}
+
+/* Who has a name: the configuration, or who came first; and a feed that goes hands its zones to another one that has them */
+static void names(void) {
+    has(&U[0], "own.test.", 7, 1, NULL);
+    manifest(&U[0]);
+    csub_t *s = sub_named("one");
+    root(s);
+    UNTIL(in_force(s) && logged("are not taken, because something else has the name here: 1, for example own.test. of feed 'one' (view '" VIEW "'), which the configuration has") == 1);
+    CHECK(zone_is(VIEW, "own.test.").source == ZONE_SRC_CONFIG);
+    /* it goes from the configuration: the feed has it.  a.test comes into it: it is gone from the feed's zones at once */
+    conf(RC "replicate \"one\" { " UP " };\nreplicate \"two\" { " UP " };\nzone \"a.test\" { type master; };");
+    UNTIL(D.lists == 3 && served("own.test.", 7) && zone_is(VIEW, "a.test.").source == ZONE_SRC_CONFIG);
+    csub_t *t = sub_named("two");
+    CHECK(t && t->num == 2);
+    /* the second feed has the same b, another c and one of its own.  Nothing changes hands */
+    has(&U[1], "c.test.", 50, 1, NULL);
+    has(&U[1], "d.test.", 51, 1, NULL);
+    manifest(&U[1]);
+    t->from = &U[1];
+    root(t);
+    UNTIL(in_force(t) && served("d.test.", 51) && logged("c.test. of feed 'two' (view '" VIEW "'), which another feed has") == 1);
+    go(60);
+    CHECK(served("c.test.", 2));
+    const uint64_t c = zone_is(VIEW, "c.test.").id;
+    /* the first one lets c go: it is never away, and has the version of the other one soon */
+    has_not(&U[0], "c.test.");
+    manifest(&U[0]);
+    g_mode = HOLD;
+    g_only = "c.test.";
+    s = sub_named("one");
+    s->from = &U[0];
+    root(s);
+    UNTIL(in_force(s));
+    go(60);
+    CHECK(served("c.test.", 2) && zone_is(VIEW, "c.test.").id == c);
+    g_mode = SERVE;
+    g_only = NULL;
+    UNTIL(served("c.test.", 50) && zone_is(VIEW, "c.test.").id == c);
+    /* the whole first feed goes with a reload: b is in the other one by now, own is in none.  The other one has said what it has before that, so own stays until it says something again */
+    has(&U[1], "b.test.", 2, 1, NULL);
+    manifest(&U[1]);
+    root(t);
+    UNTIL(in_force(t));
+    go(60);
+    const uint64_t b = zone_is(VIEW, "b.test.").id;
+    conf(RC "replicate \"two\" { " UP " };\nzone \"a.test\" { type master; };");
+    UNTIL(D.lists == 4);
+    t = sub_named("two");
+    go(200);
+    CHECK(D.nsub == 1 && zone_is(VIEW, "b.test.").id == b && served("own.test.", 7) && served("d.test.", 51));
+    fresh(t);
+    UNTIL(!zone_is(VIEW, "own.test.").in);
+    go(60);
+    CHECK(zone_is(VIEW, "b.test.").id == b && served("d.test.", 51) && served("c.test.", 50));
+    /* no feed in the view: its zones go with the reload */
+    conf(RC "zone \"a.test\" { type master; };");
+    CHECK(!zone_is(VIEW, "b.test.").in && !zone_is(VIEW, "d.test.").in && zone_is(VIEW, "a.test.").in);
+    UNTIL(D.lists == 5 && D.nsub == 0);
+}
+
+/* Two views, and a karidns-ctrl that ends and is started again: everything is said to the new one, and nothing goes meanwhile */
+#define TWO "view \"in\" { match-clients { 192.0.2.0/24; }; replicate \"one\" { " UP " }; };\nview \"out\" { match-clients { any; }; replicate \"two\" { " UP " }; zone \"x.test\" { type master; }; };\n"
+static void new_ctrl(void) {
+    close(D.in);
+    close(D.out);
+    hello();
+    UNTIL(D.lists == 1);
+    for (unsigned i = 0; i < D.nsub; i++) D.s[i].from = strcmp(D.s[i].feed, "one") == 0 ? &U[0] : &U[1];
+}
+static void restarts(void) {
+    conf(RC TWO);
+    UNTIL(D.nsub == 2);
+    csub_t *s = sub_named("one"), *t = sub_named("two");
+    CHECK(s->num == 3 && t->num == 4);
+    s->from = &U[0];
+    t->from = &U[1];
+    has(&U[0], "b.test.", 3, 20000, NULL);       /* (it takes more than one DATA) */
+    manifest(&U[0]);
+    root(s);
+    root(t);
+    UNTIL(in_force(s) && in_force(t));
+    UNTIL(zone_is("in", "b.test.").serial == 3 && zone_is("out", "b.test.").serial == 2 && zone_is("out", "c.test.").data && !zone_is("in", "c.test.").in);
+    for (int i = 0; i < 12; i++) {
+        has(&U[0], "b.test.", 10 + (uint32_t)i, 20000, NULL);
+        manifest(&U[0]);
+        s = sub_named("one");
+        go(1);
+        if (!s->token) root(s);
+        for (int k = i; k > 0; k--) (void)frame(20), (void)serve_one(s);
+        new_ctrl();
+        CHECK(zone_is("in", "b.test.").data && zone_is("out", "c.test.").data);
+        s = sub_named("one");
+        CHECK(D.nsub == 2 && s->num == 3);
+    }
+    UNTIL(s->states == 1);
+    root(s);
+    UNTIL(in_force(s) && zone_is("in", "b.test.").serial == 21);
+    CHECK(logged("ctrl.link.broken") == 0);
+    /* it ends for good: everything stays, reloads too */
+    close(D.in);
+    close(D.out);
+    conf(RC TWO);
+    usleep(100000);
+    CHECK(zone_is("in", "b.test.").serial == 21 && zone_is("out", "c.test.").data);
+    hello();
+    UNTIL(D.lists == 1);
+}
+
+/* What karidns-ctrl can do wrong: the connection ends, it is said, and the zones stay */
+static void hostile(void) {
+    static const char *const WHY[] = { "has sent what is no frame of KCA1", "names a feed that there never was", "sends two objects of a feed at a time", "sends two objects with one number",
+        "sends what is not needed", "sends another object than the one that is needed", "takes back what is not needed", "speaks another version of KCA1", "sends objects without a look at the answers" };
+    for (unsigned k = 0; k < sizeof(WHY) / sizeof(WHY[0]); k++) {
+        new_ctrl();
+        csub_t *const s = sub_named("one"), *const t = sub_named("two");
+        const unsigned n = logged(WHY[k]);
+        uint8_t id[48] = { 1 }, w[256];
+        g_loose = true;
+        want_t need = { .need = 4000000, .object = CTL_KCA_BUCKET };
+        switch (k) {
+            case 0: put_out((const uint8_t *)"xxxxxxxxxxxxxxxxxxxxxxxx", 20); break;
+            case 1: FRAME(ctl_kca_put_fresh(f_, 77, id)); break;
+            case 2: begin(s, NULL, CTL_KCA_ROOT, id), begin(s, NULL, CTL_KCA_ROOT, id); break;
+            case 3: begin(s, NULL, CTL_KCA_ROOT, id), D.token--, begin(t, NULL, CTL_KCA_ROOT, id); break;
+            case 4: begin(s, &need, CTL_KCA_BUCKET, id); break;
+            case 5:
+                g_mode = HOLD;
+                has(&U[0], "e.test.", 100 + k, 1, NULL);
+                manifest(&U[0]);
+                root(s);
+                UNTIL(s->nwant > 0);
+                need = s->want[0];
+                need.zone_len = (uint16_t)wire("a.test.", w);
+                memcpy(need.zone, w, need.zone_len);
+                UNTIL(!s->token);
+                begin(s, &need, CTL_KCA_ZONE, id);
+                g_mode = SERVE;
+                break;
+            case 6: FRAME(ctl_kca_put_not_there(f_, 4000000, s->num)); break;
+            case 7:
+                close(D.in);
+                close(D.out);
+                g_ended = false;
+                hands();
+                (void)ctl_kca_put_hello(w);
+                w[13] = 2;
+                put_out(w, CTL_KCA_HDR + 4);
+                break;
+            default:
+                for (int i = 0; i < 200000 && !g_ended; i++) {      /* (it does not read) */
+                    begin(s, NULL, CTL_KCA_ROOT, id);
+                    end(s->token, CTL_KCA_OK);
+                }
+                break;
+        }
+        ended();
+        g_loose = false;
+        CHECK(logged(WHY[k]) == n + 1 && zone_is("in", "b.test.").data && zone_is("out", "c.test.").data);
+    }
+    CHECK(logged("ctrl.link.broken") == sizeof(WHY) / sizeof(WHY[0]));
+    /* frames of an object that has had its DONE, and of a sub that is gone, are no error */
+    new_ctrl();
+    csub_t *const s = sub_named("one");
+    UNTIL(s->states == 1);
+    root(s);
+    UNTIL(in_force(s));
+    go(60);
+    data(999999, (const uint8_t *)"late", 4);
+    end(999999, CTL_KCA_OK);
+    const uint32_t gone = sub_named("two")->num;
+    conf(RC "view \"in\" { match-clients { 192.0.2.0/24; }; replicate \"one\" { " UP " }; };\nview \"out\" { match-clients { any; }; zone \"x.test\" { type master; }; };\n");
+    UNTIL(D.nsub == 1);
+    uint8_t id[48] = { 1 };
+    FRAME(ctl_kca_put_begin(f_, 1000000, gone, 0, CTL_KCA_ROOT, id, NULL, 0));
+    data(1000000, id, 48);
+    end(1000000, CTL_KCA_OK);
+    FRAME(ctl_kca_put_fresh(f_, gone, id));
+    FRAME(ctl_kca_put_not_there(f_, 5, gone));
+    go(100);
+    CHECK(!g_ended && !zone_is("out", "c.test.").in && zone_is("in", "b.test.").data && logged("ctrl.link.broken") == sizeof(WHY) / sizeof(WHY[0]));
+}
+
+/* Every allocation fails once: nothing goes that shall stay, and in the end everything is there */
+static void memory(void) {
+    csub_t *const s = sub_named("one");
+    char n[40];
+    for (int i = 1; i < 60; i++) {
+        for (int k = 0; k < 3; k++) {
+            snprintf(n, sizeof(n), "%d.mem%d.test.", k, i);
+            has(&U[0], n, 1, 1, NULL);
+            snprintf(n, sizeof(n), "%d.mem%d.test.", k, i - 1);
+            if (i > 1) has_not(&U[0], n);
+        }
+        manifest(&U[0]);
+        atomic_store(&t_no_memory, i);
+        go(1);
+        if (s->token) UNTIL(!s->token);
+        root(s);
+        for (int k = 0; k < 400 && !in_force(s); k++) {
+            (void)frame(5);
+            (void)serve_one(s);
+            CHECK(zone_is("in", "b.test.").data);
+            if (!s->token && !s->nwant && k % 40 == 39 && !in_force(s)) root(s);      /* (a root that found no memory is brought again) */
+        }
+        UNTIL(in_force(s));
+        for (int k = 0; k < 3; k++) {
+            snprintf(n, sizeof(n), "%d.mem%d.test.", k, i);
+            UNTIL(zone_is("in", n).data);
+            snprintf(n, sizeof(n), "%d.mem%d.test.", k, i - 1);
+            CHECK(!zone_is("in", n).in);
+        }
+        atomic_store(&t_no_memory, 0);
+    }
+    CHECK(logged("out of memory for what feeds of other servers have") > 5);
+}
+
+int main(void) {
+    printf("test_repl_sub\n");
+    signal(SIGPIPE, SIG_IGN);
+    wd_start("test_repl_sub", 280);
+    atomic_store(&g_privilege_drop_complete, true);
+    RUN(one_zone);
+    RUN(many);
+    RUN(failures);
+    RUN(rules);
+    RUN(times);
+    RUN(names);
+    RUN(restarts);
+    RUN(hostile);
+    RUN(memory);
+    atomic_store(&g_test_threads_stop, true);
+    usleep(300000);
+    gc_snapshot_wait_idle();
+    for (int u = 0; u < 2; u++) {
+        for (int i = 0; i < U[u].n; i++) free(U[u].z[i].s.p);
+        for (unsigned k = 0; k < KRM_BUCKETS; k++) free(U[u].bucket[k].p);
+    }
+    free(D.b);
+    printf("test_repl_sub: all tests passed\n");
+    return 0;
+}
