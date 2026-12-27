@@ -10,7 +10,8 @@ import https from 'node:https';
 import { spawnSync } from 'node:child_process';
 import { Router, reply, Reply, clientAddress, listen, closeServer, dispatch, reloadTls, socketProblem } from '../lib/http.js';
 import { ApiError } from '../lib/errors.js';
-import { deploy, cast, keepLoop } from './helpers.js';
+import { deploy, cast, keepLoop, listenFresh } from './helpers.js';
+import { freshPort } from './fakeidp.js';
 
 keepLoop();
 
@@ -172,7 +173,7 @@ test('a bug is a 500 that says nothing; a privilege error of the database is log
     { method: 'GET', path: '/nothing', auth: 'none', handler: () => reply(204, null) },
     { method: 'GET', path: '/async-boom', auth: 'none', handler: async () => { throw new TypeError('async secret'); } },
   ]);
-  const server = await listen(d.app, routes);
+  const server = await listenFresh(d.app, routes);
   try {
     const base = `http://127.0.0.1:${server.address().port}/api/v1`;
     const get = async (p) => { const r = await fetch(base + p); return { status: r.status, text: await r.text(), headers: r.headers }; };
@@ -386,7 +387,7 @@ test('closing the server: idle connections at once, the others after the grace t
 
 test('an answer that cannot be sent does not take the process down', withDeploy({}, async (d) => {
   const routes = new Router([{ method: 'GET', path: '/bad-header', auth: 'none', handler: () => { throw new ApiError(400, 'x', 'd', { headers: { 'X-Bad': 'a\nb' } }); } }]);
-  const server = await listen(d.app, routes);
+  const server = await listenFresh(d.app, routes);
   try {
     await assert.rejects(fetch(`http://127.0.0.1:${server.address().port}/api/v1/bad-header`));
     assert.ok(d.log.lines.some((l) => /^error dispatch failed: /.test(l)));
@@ -412,3 +413,12 @@ test('/health gives up on a database that does not answer', withDeploy({}, async
   assert.equal(r.status, 503);
   assert.equal(r.body.database, 'error');
 }));
+
+test('the servers of the tests never get a port twice: a connection that fetch kept to the one before would be used for the next', async () => {
+  const closed = [];
+  const at = [40001, 40001, 6000, 40002];                              // (what the system gives: the port of the one before, and one that fetch refuses)
+  const make = async () => { const port = at.shift(); return { address: () => ({ port }) }; };
+  const ports = [];
+  for (let i = 0; i < 2; i++) ports.push((await freshPort(make, async (s) => { closed.push(s.address().port); })).address().port);
+  assert.deepEqual([ports, closed], [[40001, 40002], [40001, 6000]]);
+});

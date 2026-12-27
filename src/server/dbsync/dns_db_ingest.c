@@ -8045,8 +8045,6 @@ static void st_view_end(status_ctx_t *c, size_t from) {
 static void status_zone(status_ctx_t *c, const char *view, const dbreg_zone_t *z);
 static bool status_cb(void *ud, const char *view, const dbreg_zone_t *z) {
   status_ctx_t *c = ud;
-  if (c->view && strcasecmp(c->view, view) != 0) return true;
-  if (!domain_names_match_ci(z->name, c->zone)) return true;
   c->matches++;
   for (size_t v = 0; c->seen && v < c->snap->view_count; v++)
     if (c->snap->views[v].name && strcasecmp(c->snap->views[v].name, view) == 0) c->seen[v] = true;
@@ -8144,15 +8142,13 @@ size_t db_ingest_status(const char *zone, const char *view, char *out, size_t ca
   status_ctx_t c = { .zone = zone, .view = view, .out = out, .cap = cap };
   if (zone) {
     enum { MORE_ROOM = 160 };                            /* kept for the line that says how many views are not shown */
-    dbreg_cursor_t cur;
-    memset(&cur, 0, sizeof(cur));
     zone_db_snapshot_t *const zsnap = acquire_retained_zone_snapshot();
     c.snap = zsnap;
     c.seen = zsnap ? calloc(zsnap->view_count + 1, sizeof(*c.seen)) : NULL;
     if (cap > 2 * MORE_ROOM) c.cap = cap - MORE_ROOM;
     rcu_aux_read_lock();                                 /* the entries' settings blocks are read */
     c.cfg = acquire_config_snapshot();
-    (void)dbreg_walk(&cur, status_cb, &c);
+    dbreg_each_named(view, zone, status_cb, &c);
     rcu_aux_read_unlock();
     if (zsnap && dbdir()) {                              /* 0.7 S3: a zone of the store that is not in memory has no registry element: one index lookup per view, no attach */
       char canon[260];

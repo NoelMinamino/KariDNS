@@ -15,7 +15,7 @@ import { Router, listen, closeServer } from '../lib/http.js';
 import { ROUTES } from '../lib/routes.js';
 import { hashPassword } from '../lib/crypto.js';
 import * as S from '../lib/store.js';
-import { fetchBadPort } from './fakeidp.js';
+import { freshPort } from './fakeidp.js';
 
 export const ROOT = new URL('../../', import.meta.url);
 const sqlOf = (rel) => fs.readFileSync(new URL(rel, ROOT), 'utf8');
@@ -96,6 +96,9 @@ export function makeFiles(dir) {
   fs.chmodSync(path.join(dir, 'auth.sqlite3'), 0o600);          // (it holds the password hashes: inspect refuses it readable by others on POSIX)
 }
 
+// listen() on a port that no server of this process had (freshPort())
+export const listenFresh = (app, router) => freshPort(() => listen(app, router), (s) => closeServer(s, 0));
+
 // A running deployment: { app, backend, server, base, dir, request(), login(), close() }.  settings: more (or other) lines of the configuration; now: a clock.
 export async function deploy({ settings, now, run = runChild, key = Buffer.alloc(32, 7), ui = null } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kw-'));
@@ -112,11 +115,7 @@ export async function deploy({ settings, now, run = runChild, key = Buffer.alloc
   backend.open();
   const log = memLog();
   const app = new App({ config, backend, log, run, key, now, ui });
-  let server = await listen(app, new Router(ROUTES));
-  while (fetchBadPort(server.address().port)) {                 // fetch refuses some ports ("bad port"): listen again for another
-    await closeServer(server, 0);
-    server = await listen(app, new Router(ROUTES));
-  }
+  const server = await listenFresh(app, new Router(ROUTES));
   const origin = `http://127.0.0.1:${server.address().port}`;
   const base = `${origin}/api/v1`;
   const d = { app, backend, server, base, origin, dir, log, config };

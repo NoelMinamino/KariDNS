@@ -12,7 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseConfig, validate } from '../lib/config.js';
-import { Router, listen, closeServer } from '../lib/http.js';
+import { Router, closeServer } from '../lib/http.js';
 import { ROUTES } from '../lib/routes.js';
 import { FLEET_ROUTES, STATELESS_ROUTES, createOperator, stateDirProblem, statelessApp, statelessUi } from '../lib/stateless.js';
 import { Fleet, changeList, changedProfile, ctrlAdapter, ctrlInvocation, driftOf, endpointOf, fingerprintOf, serverList, statusData, MAX_SERVERS } from '../lib/fleet.js';
@@ -22,8 +22,8 @@ import { base32Decode, hotp, totpStep } from '../lib/crypto.js';
 import { ApiError } from '../lib/errors.js';
 import { databaseUi, defaultUiDir } from '../lib/static.js';
 import { childEnv, runChild } from '../../node/lib/run.js';
-import { fetchBadPort } from './fakeidp.js';
-import { ORIGIN, cast, deploy, exit, keepLoop, makeRun, memLog, rmDir } from './helpers.js';
+import { freePort } from './fakeidp.js';
+import { ORIGIN, cast, deploy, exit, keepLoop, listenFresh, makeRun, memLog, rmDir } from './helpers.js';
 
 keepLoop();
 
@@ -58,8 +58,7 @@ async function start({ settings, answer = () => good(10), now, sealer = new Seal
   const mock = { call: async (s, command, args, opts) => { calls.push({ id: s.id, command, args }); return answer(s, command, args, opts); }, fingerprint: async () => OWN, enroll };
   const app = statelessApp({ config, log, run, sealer, adapter: run ? undefined : mock, now });
   app.fleet.shareMs = 0;                                               // (the tests that are about sharing set it)
-  let srv = await listen(app, new Router(STATELESS_ROUTES));
-  while (fetchBadPort(srv.address().port)) { await closeServer(srv, 0); srv = await listen(app, new Router(STATELESS_ROUTES)); }
+  const srv = await listenFresh(app, new Router(STATELESS_ROUTES));
   srv.unref();                                                         // (a test that fails before close() must not keep the process)
   const { port } = srv.address();
   const base = `http://127.0.0.1:${port}/api/v1`;
@@ -899,7 +898,7 @@ test('the same routes behind the login of a service with a database: a token of 
   assert.ok(!ROUTES.some((r) => r.path.startsWith('/fleet')), 'the service with a database has no fleet routes');
   assert.ok(FLEET_ROUTES.every((r) => r.sessionOnly));
   const d = await deploy();
-  const srv = await listen(d.app, new Router(FLEET_ROUTES));
+  const srv = await listenFresh(d.app, new Router(FLEET_ROUTES));
   try {
     await cast(d);
     let sent = 0;
@@ -1216,9 +1215,7 @@ test('the real command line and an empty host: only the key is written, whatever
   const cwd = process.cwd();
   const proc = new EventEmitter();
   try {
-    const port = await new Promise((resolve) => {
-      const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); });
-    });
+    const port = await freePort();
     const origin = `http://127.0.0.1:${port}`;
     const conf = path.join(dir, 'w.conf');
     const keyFile = path.join(dir, 'seal.key');
