@@ -13,10 +13,10 @@ Read this first: if one point is a must for you, stop here.
 - **Authoritative only.** There is no recursion and no cache. `recursion yes`, `response-policy` (RPZ), `dns64` and `rrset-order` are ignored with a warning. The zone types `hint`, `stub`, `static-stub`, `mirror` and `redirect` are not loaded. A `type forward` zone relays the queries of that one zone; it does not make KariDNS a resolver.
 - **The server runs on FreeBSD** (it uses `kqueue` and Capsicum). `dag`, `dnsqps` and `dnsswarm` also run on Linux, macOS and Windows.
 - **The server does not sign and does not validate.** It serves the signatures it is given. Sign zone files with `karidns-signzone`, database zones with `karidns-signer`, or keep another server as a hidden primary that signs (section 3, "DNSSEC").
-- **UDP, TCP and DNS over TLS.** Zones go out over TLS too. They do not come in over TLS. There is no DoH, no DoQ and no PROXY protocol.
+- **UDP, TCP and DNS over TLS.** Zones go out over TLS too. They do not come in over TLS. There is no DoH, no DoQ and no PROXY protocol. <!-- to add: zones received over TLS (being written) -->
 - **Dynamic updates are kept in memory only.** They are gone at a reload or restart, and there is no journal. Changes that must last go into the zone file or the database ([karidns-zone(8)](karidns-zone.md), or the WebAdmin API).
 - **Catalog zones:** KariDNS takes one as a secondary does. It serves one that you write yourself in a zone file, and it makes one from a PowerDNS database. It does not make one from the zones of the configuration.
-- **Its own control tools.** `karictl` on the host, `karidns-ctrl` from another host ([karidns-ctrl(8)](karidns-ctrl.md)). `rndc`, `nsd-control`, `knotc` and `pdns_control` do not work with it. There is no HTTP statistics channel: `karictl stats` prints Prometheus text or JSON.
+- **Its own control tools.** `karictl` on the host, `karidns-ctrl` from another host ([karidns-ctrl(8)](karidns-ctrl.md)). `rndc`, `nsd-control`, `knotc` and `pdns_control` do not work with it. There is no HTTP statistics channel: `karictl stats` prints Prometheus text or JSON. The WebAdmin can watch and command several servers from a browser without a database ([karidns-webadmin(8)](karidns-webadmin.md), "Several servers without a database").
 - **A secondary keeps its copies in the zone store** (`/var/db/karidns/store`), not in zone files. For a text copy, transfer the zone with `dag <zone> AXFR`.
 
 ## 2. The way over
@@ -64,6 +64,8 @@ Master files load as they are, with `$TTL`, `$ORIGIN`, `$INCLUDE` and `$GENERATE
 The least risky start is one more secondary. Allow KariDNS on the primary as you allow any secondary (`allow-transfer`, `also-notify`), and write the zone as `type secondary` with `primaries`. Nothing changes for the servers in use.
 
 If the host you replace is the primary, start KariDNS **beside** it, with the same zone files, on another port (`listen-on port 5300 { ...; };`, and the same for `listen-on-v6`) or another address. Secondary zones fill the zone store while both run.
+
+<!-- to add: zone distribution between KariDNS servers (B3, being written): the way over for several servers -->
 
 ### 2.4 Compare before the switch
 
@@ -182,7 +184,7 @@ view "external" {
 };
 ```
 
-`keys.conf` is the one BIND uses; it is not changed:
+`keys.conf` is the one BIND uses; it is not changed. KariDNS takes a relative `include` from `directory`, so the file goes there:
 
 ```named-conf
 key "k-int"    { algorithm hmac-sha256; secret "aW50ZXJuYWwtdmlldy1leGFtcGxlLWtleS0zMmIhIQ=="; };
@@ -271,7 +273,7 @@ With these files BIND and KariDNS gave the same answers for SOA, NS, MX, TXT, A,
 | ANY, default | all RRsets (`minimal-any no`) | `yes`: `HINFO "RFC8482" ""`; write `minimal-any no;` |
 | `minimal-any yes;` in `named.conf` | one RRset | the `HINFO`; write `rrset` for one RRset |
 | ANY over UDP without a valid server cookie | answered | empty answer with TC=1, whatever `minimal-any` says |
-| CNAME or DNAME whose target is in **another zone** of the same server | the CNAME or DNAME only | follows it and adds the target's records, or NXDOMAIN with the SOA; no option turns this off |
+| CNAME or DNAME whose target is in **another zone** of the same server | the CNAME or DNAME only | follows it and adds the target's records, or NXDOMAIN with the SOA; `additional-from-auth in-domain;` (in `options` or in the zone) ends the answer at the CNAME or DNAME as BIND does, and also leaves the addresses of other zones out of the Additional section |
 | answer too big for UDP | the records that fit, and TC | no records, and TC |
 | secondary zone without data yet | SERVFAIL | no answer (`not-ready-answer servfail;` for SERVFAIL) |
 | `rate-limit` without `nxdomains-per-second`, `errors-per-second` | the value of `responses-per-second` | no limit; write them |
@@ -314,7 +316,7 @@ As in BIND: `tls "name" { cert-file ...; key-file ...; };` and `listen-on port 8
 - `allow-transfer transport tls { addresses; };`: BIND gives the zone unsigned to these addresses. KariDNS wants every request over such a list signed, or sent with a client certificate; addresses alone, without `ca-file` on the listener, are a configuration error.
 - A transfer needs TLS 1.3 and ALPN `dot`, else REFUSED. `named` gives the zone over TLS 1.2 too.
 - A listener with a `ca-file` gives no session tickets; BIND does.
-- Configuration errors: `tls ephemeral`; `http` and `proxy` in `listen-on`; `tls` on port 53; plain DNS and TLS on one address and port; `tls` in `also-notify` and `primaries`.
+- Configuration errors: `tls ephemeral`; `http` and `proxy` in `listen-on`; `tls` on port 53; plain DNS and TLS on one address and port; `tls` in `also-notify` and `primaries`. <!-- to add: zones received over TLS changes this line and the next section -->
 - `dhparam-file` is ignored with a warning. `tls-clients` (200) limits the TLS connections, apart from `tcp-clients`.
 
 ## 4. PowerDNS
@@ -361,13 +363,13 @@ options {
 
 Differences that bite:
 
-- **Without the extension tables** a reload compares the SOA serials only. A change of records or metadata that keeps the serial, such as **taking away a transfer right**, is not applied by `reload`, `reload <zone>`, `reload -force` or `reconfig`. Use `karictl reload <zone> force`, or restart.
+- **Without the extension tables** a reload compares the SOA serials only. A change of records or metadata that keeps the serial, such as **taking away a transfer right**, is not applied by `reload`, `reload <zone>`, `reload -force` or `reconfig`, nor by a restart, which starts from the zone store. Use `karictl reload <zone> force`. (With `store none;` in the `database` block, `reload <zone>` and a restart apply it too.)
 - PowerDNS allows transfers to `127.0.0.0/8` and `::1` by default; KariDNS to nobody until the zone's metadata and `acl-ceiling` allow it.
 - Below a DNAME, PowerDNS with its default `dname-processing=no` answers NXDOMAIN; KariDNS follows the DNAME.
 - A zone whose serial is 0 in the database is served with that stored serial; PowerDNS computes one.
-- A change shows after a reload (by itself with the extension tables or `auto-reload`).
+- A change shows after a reload, or by itself with `auto-reload` (on PostgreSQL that needs the extension tables).
 
-To sign database zones, use `karidns-signer` ([karidns-signer(8)](karidns-signer.md)). For a zone whose keys are in `cryptokeys` and whose metadata say `PRESIGNED`, it uses those keys and makes none.
+To sign database zones, use `karidns-signer` ([karidns-signer(8)](karidns-signer.md)). For a zone whose keys are in `cryptokeys` and whose metadata say `PRESIGNED`, it uses those keys and makes none. With SQLite3, update `karidns-signer` together with the server ([UPGRADING.md](UPGRADING.md)).
 
 ## 5. tinydns (djbdns)
 
@@ -464,7 +466,6 @@ options {
     listen-on { 192.0.2.1; };
     version none;
     rate-limit { responses-per-second 200; };
-    additional-from-auth in-domain;     # as NSD answers
 };
 key "xfer-key" { algorithm hmac-sha256; secret "bWlncmF0aW9uLWV4YW1wbGUta2V5LTMyLWJ5dGVzIQ=="; };
 zone "example.com" {
@@ -481,7 +482,7 @@ zone "example.org" {
 };
 ```
 
-Differences that bite: NSD answers ANY with the SOA; KariDNS with `HINFO "RFC8482" ""` over TCP and TC over UDP. Without `additional-from-auth in-domain;` KariDNS also adds the addresses of name servers that are in another of its zones.
+Differences that bite: NSD answers ANY with the SOA; KariDNS with `HINFO "RFC8482" ""` over TCP and TC over UDP. KariDNS also adds the addresses of name servers that are in another of its zones; `additional-from-auth in-domain;` leaves them out, but also ends a CNAME or DNAME at the zone, where NSD follows it.
 
 ## 7. Knot DNS
 
@@ -561,7 +562,7 @@ With these settings the answers were the same, except that the one RRset of an A
 
 ## 8. What is missing, in one list
 
-No recursion and no validation; no signing in the server; no DoH and no DoQ; no zone transfer in over TLS; dynamic updates are not kept; no catalog zone made from the zones of the configuration; no HTTP statistics; no adding or removing of a zone without a change of the configuration or the database; no RPZ, DNS64 or `rrset-order`; no LUA records; no patterns or templates in the configuration (database zones have profiles).
+No recursion and no validation; no signing in the server; no DoH and no DoQ; no zone transfer in over TLS <!-- to add: zones received over TLS -->; dynamic updates are not kept; no catalog zone made from the zones of the configuration; no HTTP statistics; no adding or removing of a zone without a change of the configuration or the database; no RPZ, DNS64 or `rrset-order`; no LUA records; no patterns or templates in the configuration (database zones have profiles).
 
 ## SEE ALSO
 
