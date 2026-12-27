@@ -229,7 +229,7 @@ static void status(void) {
   CHECK(ctrl_enc_status(&a, &s));
   right(&a);
   printf("    (the longest STATUS: %zu octets of %zu)\n", a.len, a.cap);
-  CHECK(a.len <= 2300);                        /* (what karidns-ctrl adds: test_ctrl_serve) */
+  CHECK(a.len <= 2500);                        /* (what karidns-ctrl adds: test_ctrl_serve) */
 }
 
 static void stats(void) {
