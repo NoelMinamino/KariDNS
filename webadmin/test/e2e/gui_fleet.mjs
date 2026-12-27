@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { overflowProblems, pageProblems } from './a11y.mjs';
 import { startBrowser, retryStale } from './wd.mjs';
-import { OPERATOR, PASSWORD, URL_, addressOf, check, karictl, summary, terminal } from './fleetlib.mjs';
+import { HAVE_DB, OPERATOR, PASSWORD, URL_, addressOf, check, karictl, summary, terminal } from './fleetlib.mjs';
 
 const DIR = process.env.GUI_DIR;
 const started = await startBrowser({ driver: process.env.GUI_GECKODRIVER, firefox: process.env.GUI_FIREFOX, dir: DIR, port: Number(process.env.GUI_DRIVER_PORT) }).catch((e) => {
@@ -67,6 +67,8 @@ try {
   await enroll('one', 'a');
   await enroll('two', 'b');
   check(/This host may: read, reload/.test(await row('Server one')), 'what this host may do, as the server says it');
+  await has(/The serials of \d+ zones were compared, on 2 servers\./);
+  check(!/__default__/.test(await text()) && (!HAVE_DB || /only the zones in memory were compared/.test(await text())), 'how many zones were compared, and what was not', await text());
   await shot('3_state');
   await good('the list');
 

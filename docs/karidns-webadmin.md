@@ -499,7 +499,7 @@ curl -s -b jar "$O/api/v1/webhooks/1/deliveries?limit=5"
 
 ## SEVERAL SERVERS WITHOUT A DATABASE
 
-With `mode = stateless` (0.8) the service has no database: one page shows the state of up to 100 KariDNS servers, whether their zones agree, and runs `reload`, `reconfig` and `retransfer` on them. It does not edit zones. The host keeps a sealing key and the key pair it asks the servers with; the list of servers is in the browser, sealed. What that protects and what not, every endpoint and every code: [API reference](karidns-api.md), "STATELESS MODE".
+With `mode = stateless` (0.8) the service has no database: one page shows the state of up to 100 KariDNS servers, compares the serials of their zones, and runs `reload`, `reconfig` and `retransfer` on them. It does not edit zones. The host keeps a sealing key and the key pair it asks the servers with; the list of servers is in the browser, sealed. What that protects and what not, every endpoint and every code: [API reference](karidns-api.md), "STATELESS MODE".
 
 A host without the server gets the two programs the package needs from `karidns-tools`, and `karidns-ctrl`, which asks the servers, from the package of that name ([distribution.md](distribution.md) 2.9: on FreeBSD 14 it needs the port `security/openssl`):
 
@@ -567,6 +567,7 @@ What limits the damage is on the servers: `--allow` with few rights, `permission
 
 ### Good to know
 
+- **The comparison of the zones is about serials**, and the page says how many zones it compared. The same serial does not prove the same content. A server with a database lists only the zones that are in memory, so of such a server only those are compared.
 - **Back up the list by exporting it** (`*.karidns-fleet`), and keep it away from the backup of `seal.key`: together they are the list in clear. A browser that clears its data has lost the list.
 - **"Outcome unknown"** after an action means that the server may have done it, and could not say so when it was asked again. Look at its state before you run it again; the service does not repeat it.
 - **Several actions in a row wait for some seconds**: a server takes about one connection a second from this host.

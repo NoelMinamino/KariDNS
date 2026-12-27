@@ -20,7 +20,8 @@ const RESULT = {
 // `failed` with one of these: the new configuration is in use, only what the text counts was not taken (docs/karidns-ctrl.md)
 const APPLIED = new Set(['zone.load.failed', 'tls.cert.refused']);
 const UNKNOWN = new Set(['timeout', 'lost']);      // the action may have been done: it is never sent again by itself
-const DRIFT = { serial: 'fleet.d-serial', content: 'fleet.d-content', missing: 'fleet.d-missing' };
+const DRIFT = { serial: 'fleet.d-serial', missing: 'fleet.d-missing' };
+const DEFAULT_VIEW = '__default__';                // what a server calls the view of a configuration without views
 
 // env: { document, fetch, indexedDB, timers, languages }
 export function createFleetPage(env) {
@@ -194,9 +195,9 @@ export function createFleetPage(env) {
           if (row) fill(row.state, s.code === 'no-answer' && !row.approved ? t('fleet.r-waiting') : codeText(s), s.ok ? stateNodes(s) : null);
         }
         const a = r.agreement;
-        fill(agreement, h('p', { class: a.differing ? 'msg error' : 'msg' }, agreementText(a)),
-          a.drift.length ? h('ul', null, a.drift.map((d) => h('li', null, h('code', null, render(d.zone)), d.view ? [' (', render(d.view), ')'] : null, ': ', d.kinds.map((k) => t(DRIFT[k])).join(', '), ' ',
-            [...d.servers.map((s) => `${s.server} ${s.serial}`), ...d.missing_on.map((s) => `${s} -`)].join('; '), moreText(d)))) : null);
+        fill(agreement, h('p', { class: a.differing || a.missing ? 'msg error' : 'msg' }, agreementText(a)),
+          a.drift.length ? h('ul', null, a.drift.map((d) => h('li', null, h('code', null, render(d.zone)), d.view && d.view !== DEFAULT_VIEW ? [' (', render(d.view), ')'] : null, ': ', d.kinds.map((k) => t(DRIFT[k])).join(', '), ' ',
+            [...d.servers.map((s) => `${s.server} ${s.serial ?? t('fleet.no-serial')}`), ...d.missing_on.map((s) => `${s} -`)].join('; '), moreText(d)))) : null);
       },
       list: known,
       problem(e) { watchError.setNodes(...problemNodes(i18n, e)); },
@@ -204,11 +205,15 @@ export function createFleetPage(env) {
     });
   }
 
-  // "all agree" only when every server of the list was compared with its whole list of zones
+  // Always how many zones were compared, and what was not: "nothing differs" is the whole truth only when every server of the list gave its whole list of zones.  And it is about
+  // serials: the same serial is not said to be the same content
   function agreementText(a) {
-    if (a.differing) return t('fleet.differ', { n: a.differing, zones: a.zones });
-    if (a.compared_servers < 2) return t('fleet.agree-none');
-    return t(a.complete && !a.not_compared ? 'fleet.agree' : 'fleet.agree-part', { zones: a.zones, servers: a.compared_servers, others: a.not_compared });
+    if (a.compared_servers < 2) return t('fleet.compare-none');
+    return [
+      t('fleet.compared', { n: a.compared, servers: a.compared_servers }), t(a.differing ? 'fleet.compare-differ' : 'fleet.compare-same', { n: a.differing }), a.missing ? t('fleet.compare-missing', { n: a.missing }) : null,
+      a.in_memory ? t('fleet.compare-memory', { n: a.in_memory }) : null, a.not_compared ? t('fleet.compare-without', { n: a.not_compared }) : null,
+      !a.complete && !a.in_memory ? t('fleet.compare-cut') : null,
+    ].filter(Boolean).join(' ');
   }
   const moreText = (d) => {
     const n = d.servers_total + d.missing_total - d.servers.length - d.missing_on.length;

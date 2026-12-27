@@ -129,8 +129,15 @@ try {
   check(state.zones === 4 && (HAVE_DB ? state.stored === 3 && state.database === 'ready' : state.stored === null), 'the zones of a server with files, secondaries and a database', state);
   check(state.rights?.join() === 'read,reload,reload-zone,reconfig,retransfer' && of(r, 'b').state.rights?.join() === 'read,reload,reload-zone', 'what this host may do, as each server says it', [state.rights, of(r, 'b').state?.rights]);
   check(r.servers.every((s) => s.problems.every((p) => /obspage/.test(p)) && s.state.started > 1.7e9 && s.state.alerts !== null), 'version, start and alerts', r.servers);
+  // a has its zones, and those of the database that are in memory; b lists all of its own.  never.test has no serial, and b does not have it
+  const drift = Object.fromEntries(r.agreement.drift.map((d) => [d.zone, d]));
+  check(r.agreement.compared === 3 && r.agreement.differing === 0 && drift['never.test']?.missing_on.join() === 'b' && r.agreement.in_memory === (HAVE_DB ? 1 : 0), 'the serials of three zones were compared, and none differs', r.agreement);
+  fs.writeFileSync(path.join(DIR, 'b', 'other.zone'), read('b', 'other.zone').replace('h 5 ', 'h 6 '));
   r = await one.exec(['a', 'b'], 'reload');
   check(r.ok, 'reload', r);
+  r = await one.ready('a', 'b');
+  check(r.agreement.differing === 1 && r.agreement.drift.find((d) => d.kinds.includes('serial'))?.zone === 'other.test' && r.agreement.drift.find((d) => d.kinds.includes('serial')).servers.map((s) => s.serial).join() === '5,6', 'a zone with another serial on one of them', r.agreement);
+  check(!r.agreement.drift.some((d) => d.missing_on.includes('a')), 'nothing is called missing on a server with a database', r.agreement);
   r = await one.exec(['a', 'b'], 'reload', { zone: 'files.test' });
   check(r.ok, 'reload of a zone', r);
   r = await one.exec(['a'], 'reload', { zone: 'nosuch.test' });

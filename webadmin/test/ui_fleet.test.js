@@ -113,7 +113,7 @@ async function browser(svc, { idb = fakeIdb(), jar = {}, languages = ['en'], hoo
   return ui;
 }
 
-const answer = (s, command) => (s.id === 'ns2' ? { ok: true, data: { status: { zones: 2, version: '0.8.0', boot_time: 1798313233, db_state: 'ready' }, store: { store_views_count: 1, store_view_0_known: 1, store_view_0_stored: 3 }, stats: { alerts_active: 2, alerts_zones: 1 }, hello: { rights: 'read,reload' }, problems: ['no answer that can be read to <b>'], rows: [{ zone: 'example.test', serial: 9 }, { zone: 'v.test', view: 'in', serial: 1 }] } }
+const answer = (s, command) => (s.id === 'ns2' ? { ok: true, data: { status: { zones: 2, version: '0.8.0', boot_time: 1798313233, db_state: 'ready' }, store: { store_views_count: 1, store_view_0_known: 1, store_view_0_stored: 3 }, stats: { alerts_active: 2, alerts_zones: 1 }, hello: { rights: 'read,reload' }, problems: ['no answer that can be read to <b>'], rows: [{ zone: 'example.test', serial: 9 }, { zone: 'v.test', view: 'in', serial: 1 }, { zone: 'plain.test', view: '__default__', serial: 0 }] } }
   : s.id === 'odd' ? (command === 'reload' ? { ok: false, code: 'lost' } : { ok: false, code: 'busy' }) : { ok: true, message: 'done', data: { status: { zones: 1 }, rows: [{ zone: 'example.test', serial: 10 }] } });
 const fillEntry = (ui, id) => {
   for (const [k, v] of Object.entries({ id, name: `Name ${id}`, endpoint: `192.0.2.1:${PORT[id] ?? 1}`, code: CODE })) ui.input(k).value = v;
@@ -133,7 +133,7 @@ test('the page: sign in, make a list, see the drift, act, remove, export, import
     assert.equal(ui.idb.data.get('operator'), svc.operator.sealed);
     assert.equal(ui.button(/Export/), null);
     fillEntry(ui, 'ns1');
-    await ui.has(/Fewer than two servers gave their zones: nothing was compared/);
+    await ui.has(/Fewer than two servers gave a list of zones: nothing was compared/);
     assert.ok(ui.text().includes(`Fingerprint ${fpOf(pkOf('ns1'))}`), 'the fingerprint of the key of the server');
     assert.match(ui.idb.data.get('servers'), /^kfs1\./);
     assert.ok(!JSON.stringify([...ui.idb.data]).includes('192.0.2.'), 'the browser holds nothing readable');
@@ -152,10 +152,11 @@ test('the page: sign in, make a list, see the drift, act, remove, export, import
     await until(() => svc.calls.length > seen + 5, 'more rounds');
     assert.match(ui.text(), /The request was not valid/);
     fillEntry(ui, 'ns2');
-    await ui.has(/2 of the 2 zones compared differ/);
+    await ui.has(/The serials of 1 zones were compared, on 2 servers\. 1 of them differ\. 2 zones are missing on a server\. Of 1 servers with a database only the zones in memory were compared\./);
     assert.ok(!/The request was not valid/.test(ui.text()), 'the next thing the person does takes it away');
     assert.match(ui.text(), /example\.test: different serials ns1 10; ns2 9/);
     assert.match(ui.text(), /v\.test \(in\): missing on a server ns2 1; ns1 -/);
+    assert.match(ui.text(), /plain\.test: missing on a server ns2 \(no serial\); ns1 -/, 'the view that every server without views has is not named');
     assert.match(ui.text(), /KariDNS 0\.8\.0; running since [^;]*2 zones in the configuration; 4 from the database in the zone store; database: ready2 alerts, on 1 zonesThis host may: read, reloadno answer that can be read to <b>/);
     // an action: nobody chosen, then one server
     ui.form('Action on the selected servers').submit();
@@ -417,7 +418,7 @@ test('a saved list that does not open: the sign-in is done, and the page offers 
   }
 });
 
-test('what the servers did not say is never "in sync"; a cut row says how many more there are; the state that cannot be asked is an error of its own', async () => {
+test('how many zones were compared, and what was not, is always said; a cut row says how many more there are; the state that cannot be asked is an error of its own', async () => {
   let doc;
   const svc = await service(answer);
   try {
@@ -425,16 +426,17 @@ test('what the servers did not say is never "in sync"; a cut row says how many m
     await ui.signIn();
     await ui.has(/no list/);
     const row = { id: 'ns1', name: 'n', ok: true, code: 'ok', state: { zones: null, stored: null }, problems: [], zones: null };
-    const base = { compared_servers: 2, not_compared: 0, complete: true, zones: 4, in_sync: 4, differing: 0, drift: [] };
+    const base = { compared_servers: 2, not_compared: 0, complete: true, in_memory: 0, zones: 4, compared: 4, differing: 0, missing: 0, drift: [] };
     const show = (agreement, more = {}) => () => reply(200, { servers: [{ ...row, ...more }], agreement: { ...base, ...agreement } });
     doc = show({ not_compared: 1 });
     fillEntry(ui, 'ns1');
-    await ui.has(/no difference in the 4 zones seen. That is not everything: 1 servers were not compared/);
+    await ui.has(/The serials of 4 zones were compared, on 2 servers\. None of them differs\. \(The same serial does not prove the same content\.\) 1 servers of the list were not compared\./);
     const next = async (d, re) => { doc = d; await ui.asked(); await ui.clock.advance(15000); await ui.has(re); };
-    await next(show({ complete: false }), /That is not everything: 0 servers/);
+    await next(show({ complete: false }), /A server did not list all its zones, or there are too many: the others were not compared/);
     await next(() => problem(503, 'fleet-unavailable'), /karidns-ctrl is not installed/);
-    await next(show({}, { zones: 4 }), /2 servers compared: their 4 zones agree/);
+    await next(show({}, { zones: 4 }), /None of them differs\. \(The same serial does not prove the same content\.\)Action/);
     assert.ok(!/karidns-ctrl is not installed/.test(ui.text()), 'gone with the next answer');
+    await next(show({ missing: 3, complete: false, in_memory: 2 }), /None of them differs\..*3 zones are missing on a server\. Of 2 servers with a database only the zones in memory were compared\.Action/);
     await next(show({ differing: 1, drift: [{ zone: 'a.test', view: null, kinds: ['serial'], servers: [{ server: 'x', serial: 1 }], servers_total: 5, missing_on: [], missing_total: 2 }] }), /x 1 \(and 6 more servers\)/);
   } finally {
     await svc.close();

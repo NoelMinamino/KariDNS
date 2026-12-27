@@ -165,7 +165,8 @@ function storedZones(store) {
   return n;
 }
 
-// rows -> { zones: Map, all: every row was understood and kept }
+// rows -> { zones: Map, all: every row was understood and kept }.  A zone has its serial, or null: a program zone, a secondary that never had its zone, and a zone of a database
+// that has left the memory are listed with 0
 function zonesOf(rows) {
   const zones = new Map();
   let all = rows.length <= MAX_ZONES;
@@ -173,14 +174,15 @@ function zonesOf(rows) {
     if (typeof z?.zone !== 'string' || !z.zone || !Number.isInteger(z.serial) || z.serial < 0 || z.serial > 0xffffffff) { all = false; continue; }
     const zone = text(z.zone, 1004).toLowerCase().replace(/(.)\.$/, '$1');
     const view = typeof z.view === 'string' ? text(z.view, 64) : '';
-    zones.set(`${zone}\n${view}`, { serial: z.serial, digest: typeof z.digest === 'string' ? text(z.digest, 128).toLowerCase() : null });
+    zones.set(`${zone}\n${view}`, { serial: z.serial || null });
   }
   return { zones, all };
 }
 
 // The data of a status answer { hello, status, store, stats, problems, rows, whole (false: there are more zones than rows) } -> what is kept of it.  state: what the page shows; a
 // member is null when the server did not say it.  zones is null when the server gave no list of zones that can be read: it
-// is then compared with nobody, which is another thing than a server without zones.  complete: the list is whole, so what is not in it is not on the server.
+// is then compared with nobody, which is another thing than a server without zones.  complete: the list is whole, so what is not in it is not on the server.  A server with a database
+// lists only the zones that are in memory (inMemory): its list is never whole.
 export function statusData(data) {
   const d = data ?? {};
   const [hello, status, store, stats] = [d.hello, d.status, d.store, d.stats].map((o) => (isObject(o) ? o : {}));
@@ -192,21 +194,22 @@ export function statusData(data) {
       stored: storedZones(store), alerts: count(stats.alerts_active), alert_zones: count(stats.alerts_zones), rights: typeof hello.rights === 'string' ? text(hello.rights).split(',').filter(Boolean) : null,
     },
     problems: (Array.isArray(d.problems) ? d.problems : []).slice(0, 50).map(word).filter(Boolean),
-    zones, complete: zones !== null && list.all && d.whole !== false,
+    zones, inMemory: typeof status.db_state === 'string' && status.db_state !== 'none', complete: zones !== null && list.all && d.whole !== false && (status.db_state ?? 'none') === 'none',
   };
 }
 
-// at most MAX_ROW of the servers of a zone; one of each content comes first, so that a cut list still shows the difference
+// at most MAX_ROW of the servers of a zone; one of each serial comes first, so that a cut list still shows the difference
 function shown(have) {
   if (have.length <= MAX_ROW) return have;
-  const first = new Map(have.map((h) => [`${h.serial} ${h.digest}`, h]));
+  const first = new Map(have.map((h) => [h.serial, h]));
   return [...new Set([...first.values(), ...have])].slice(0, MAX_ROW);
 }
 
-// Do the servers agree?  servers: [{ id, zones: Map, complete }] of those that gave their zones.  A zone that differs is listed once, with what each server has:
-//   serial   the serials differ          content  one serial, different digests          missing  a server that listed all its zones does not have it
-// At most MAX_COMPARED zones of all servers together are looked at (the same share of each server), and the work for a zone grows only with the servers that have it: this
-// runs in the one thread of the service.  complete: every list was whole and was compared whole, so "all agree" is the whole truth.
+// Do the servers have the same serials?  servers: [{ id, zones: Map, complete }] of those that gave their zones.  A zone that differs is listed once, with what each server has:
+//   serial   the serials differ          missing  a server that listed all its zones does not have it
+// The same serial is not the same content: nobody tells that here.  compared: the zones that have a serial on two servers or more.  At most MAX_COMPARED zones of all servers
+// together are looked at (the same share of each server), and the work for a zone grows only with the servers that have it: this runs in the one thread of the service.
+// complete: every list was whole and was compared whole, so what is said here is the whole truth.
 export function driftOf(servers) {
   const share = Math.floor(MAX_COMPARED / Math.max(1, servers.length));
   const whole = new Set(servers.filter((s) => s.complete && s.zones.size <= share).map((s) => s.id));
@@ -215,26 +218,27 @@ export function driftOf(servers) {
     let n = 0;
     for (const [k, z] of s.zones) {
       if (++n > share) break;
-      (keys.get(k) ?? keys.set(k, []).get(k)).push({ server: s.id, serial: z.serial, digest: z.digest });
+      (keys.get(k) ?? keys.set(k, []).get(k)).push({ server: s.id, serial: z.serial });
     }
   }
   const listed = [];
-  let count = 0;
+  const n = { compared: 0, differing: 0, missing: 0, rows: 0 };
   for (const [k, have] of keys) {
+    const serials = have.filter((h) => h.serial !== null);
+    if (serials.length > 1) n.compared += 1;
     const kinds = [];
-    if (have.some((h) => h.serial !== have[0].serial)) kinds.push('serial');
-    else if (new Set(have.map((h) => h.digest).filter(Boolean)).size > 1) kinds.push('content');
+    if (serials.some((h) => h.serial !== serials[0].serial)) { kinds.push('serial'); n.differing += 1; }
     const lacking = whole.size - have.filter((h) => whole.has(h.server)).length;
-    if (lacking) kinds.push('missing');
+    if (lacking) { kinds.push('missing'); n.missing += 1; }
     if (!kinds.length) continue;
-    count += 1;
+    n.rows += 1;
     if (listed.length >= MAX_DRIFT) continue;
     const [zone, view] = k.split('\n');
     const has = new Set(have.map((h) => h.server));
     const missing = lacking ? [...whole].filter((id) => !has.has(id)).slice(0, MAX_ROW) : [];
     listed.push({ zone, view: view || null, kinds, servers: shown(have), servers_total: have.length, missing_on: missing, missing_total: lacking });
   }
-  return { compared_servers: servers.length, complete: whole.size === servers.length, zones: keys.size, in_sync: keys.size - count, differing: count, drift: listed, truncated: count > listed.length };
+  return { compared_servers: servers.length, complete: whole.size === servers.length, zones: keys.size, compared: n.compared, differing: n.differing, missing: n.missing, drift: listed, truncated: n.rows > listed.length };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------- the calls
@@ -439,14 +443,14 @@ export class Fleet {
     const byId = new Map(asked.map((s, i) => {
       const { known: d, profile, ...r } = answers[i];
       if (!d) return [s.id, r];
-      if (d.zones) compared.push({ id: s.id, zones: d.zones, complete: d.complete });
-      return [s.id, { ...r, state: d.state, problems: d.problems, zones: d.zones?.size ?? null, zones_complete: d.complete }];
+      if (d.zones) compared.push({ id: s.id, zones: d.zones, complete: d.complete, inMemory: d.inMemory });
+      return [s.id, { ...r, state: d.state, problems: d.problems, zones: d.zones?.size ?? null, zones_complete: d.complete, in_memory: d.inMemory }];
     }));
     const list = servers.map((s) => ({ id: s.id, name: s.name, ...byId.get(s.id) }));
     const ok = answers.filter((r) => r.ok).length;
     return {
       servers: list, summary: { total: list.length, ok, failed: list.length - ok, alerts: list.reduce((n, s) => n + (s.state?.alerts ?? 0), 0) },
-      agreement: { ...driftOf(compared), not_compared: list.length - compared.length },
+      agreement: { ...driftOf(compared), not_compared: list.length - compared.length, in_memory: compared.filter((s) => s.inMemory).length },
       ...this.#changed(asked.map((s, i) => [s, answers[i]])),
     };
   }
@@ -554,7 +558,8 @@ function pagesOf(lines, none) {
   const n = lines.findIndex((o) => o.more !== true);
   const pages = (n < 0 ? lines : lines.slice(0, n + 1)).filter((o) => o.status === 'ok' || o.more === true);
   const last = n < 0 ? none : lines[n];
-  const lists = pages.map((o) => o.data?.rows).filter(Array.isArray);
+  // (a page without a zone has no rows, and no data at all when there is no cursor either)
+  const lists = pages.map((o) => (o.data === undefined || (o.data?.rows === undefined && o.data?.next_cursor) ? [] : o.data?.rows)).filter(Array.isArray);
   return { rows: lists.length ? lists.flat() : undefined, whole: last.status === 'ok' && lists.length === pages.length && !last.data?.next_cursor, status: last.status };
 }
 

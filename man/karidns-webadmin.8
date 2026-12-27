@@ -1327,8 +1327,8 @@ that were.
 the zone file).
 .SH SEVERAL SERVERS WITHOUT A DATABASE
 With \fBmode = stateless\fR (0.8) the service has no database: one page shows
-the state of up to 100 KariDNS servers, whether their zones agree, and runs
-\fBreload\fR, \fBreconfig\fR and \fBretransfer\fR on them. It does not edit
+the state of up to 100 KariDNS servers, compares the serials of their zones, and
+runs \fBreload\fR, \fBreconfig\fR and \fBretransfer\fR on them. It does not edit
 zones. The host keeps a sealing key and the key pair it asks the servers with;
 the list of servers is in the browser, sealed. What that protects and what not,
 every endpoint and every code: API reference, "STATELESS MODE".
@@ -1458,6 +1458,11 @@ server knows.
 Export the list, and import it in the other browsers. Delete the old directory
 and the old exports.
 .SS Good to know
+.IP \(bu 2
+\fBThe comparison of the zones is about serials\fR, and the page says how many
+zones it compared. The same serial does not prove the same content. A server
+with a database lists only the zones that are in memory, so of such a server
+only those are compared.
 .IP \(bu 2
 \fBBack up the list by exporting it\fR (\fB*.karidns\-fleet\fR), and keep it
 away from the backup of \fBseal.key\fR: together they are the list in clear. A

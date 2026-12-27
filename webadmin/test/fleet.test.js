@@ -41,8 +41,8 @@ const profile = (id, over = {}) => ({ pk: PK, locator: locator(id), key_fpr: OWN
 const server = (id, over = {}) => ({ id, name: `Name of ${id}`, endpoint: addr(id), notes: `note-${id}`, ...profile(id), ...over });
 const NEXT = { pk: Buffer.alloc(2592, 8).toString('base64'), locator: 'f'.repeat(32) };
 const CODE = 'ABCDEFGH '.repeat(8).trim();
-const zones = (serial, digest = 'aa') => [{ zone: 'example.test', serial, digest }, { zone: 'other.test.', serial: 5, digest: 'bb' }];
-const good = (serial, digest) => ({ ok: true, data: { hello: { rights: 'read,reload' }, status: { version: '0.8.0' }, store: {}, stats: {}, problems: [], rows: zones(serial, digest) } });
+const zones = (serial) => [{ zone: 'example.test', serial }, { zone: 'other.test.', serial: 5 }];
+const good = (serial) => ({ ok: true, data: { hello: { rights: 'read,reload' }, status: { version: '0.8.0' }, store: {}, stats: {}, problems: [], rows: zones(serial) } });
 const until = async (fn, tries = 400) => { for (let i = 0; i < tries; i++) { if (fn()) return; await new Promise((r) => { setTimeout(r, 5); }); } assert.fail('it did not happen'); };
 
 const confOf = (settings = {}) => Object.entries({ mode: 'stateless', listen: '127.0.0.1:8053', 'public-origin': ORIGIN, 'require-totp': 'none', 'rate-login': 1000, 'rate-api': 1000, 'rate-write': 1000, 'rate-reload': 600, ...settings }).map(([k, v]) => `${k} = ${v}`).join('\n');
@@ -150,18 +150,25 @@ test('changeList: a changed profile goes only into the entry it was made from, a
 });
 
 // ---------------------------------------------------------------------------------------------------------------------------------- answers and drift
-test('statusData and driftOf: serial, content and missing; a server that did not list everything is not said to lack a zone', () => {
+test('statusData and driftOf: serial and missing; a server that did not list everything is not said to lack a zone', () => {
   const of = (id, rows, over) => ({ id, ...statusData({ rows, ...over }) });
-  const a = of('a', [{ zone: 'one.test', serial: 1, digest: 'AA' }, { zone: 'two.test', serial: 2, digest: 'x' }, { zone: 'v.test', view: 'in', serial: 1 }]);
-  const b = of('b', [{ zone: 'ONE.test.', serial: 1, digest: 'aa' }, { zone: 'two.test', serial: 2, digest: 'y' }, { zone: 'v.test', view: 'in', serial: 9 }]);
+  const a = of('a', [{ zone: 'one.test', serial: 1 }, { zone: 'two.test', serial: 2 }, { zone: 'v.test', view: 'in', serial: 1 }]);
+  const b = of('b', [{ zone: 'ONE.test.', serial: 1 }, { zone: 'two.test', serial: 3 }, { zone: 'v.test', view: 'in', serial: 9 }]);
   const c = of('c', [{ zone: 'one.test', serial: 1 }], { whole: false });
   const d = driftOf([a, b, c]);
-  assert.deepEqual([d.zones, d.in_sync, d.differing, d.truncated, d.complete, driftOf([a, b]).complete], [3, 1, 2, false, false, true]);
-  assert.deepEqual(d.drift.map((x) => [x.zone, x.view, x.kinds, x.missing_on]), [['two.test', null, ['content'], []], ['v.test', 'in', ['serial'], []]]);
+  assert.deepEqual([d.zones, d.compared, d.differing, d.missing, d.truncated, d.complete, driftOf([a, b]).complete], [3, 3, 2, 0, false, false, true]);
+  assert.deepEqual(d.drift.map((x) => [x.zone, x.view, x.kinds, x.missing_on]), [['two.test', null, ['serial'], []], ['v.test', 'in', ['serial'], []]]);
   const m = driftOf([a, of('e', [])]);
-  assert.deepEqual([m.differing, m.drift[0].kinds, m.drift[0].missing_on], [3, ['missing'], ['e']]);
+  assert.deepEqual([m.compared, m.differing, m.missing, m.drift[0].kinds, m.drift[0].missing_on], [0, 0, 3, ['missing'], ['e']]);
+  // serial 0: a program zone, a secondary that never had its zone, a zone that has left the memory.  It is there, and there is nothing to compare
+  const p = driftOf([of('a', [{ zone: 'p.test', serial: 0 }, { zone: 'q.test', serial: 0 }]), of('b', [{ zone: 'p.test', serial: 7 }, { zone: 'q.test', serial: 0 }])]);
+  assert.deepEqual([p.zones, p.compared, p.differing, p.missing, p.drift], [2, 0, 0, 0, []]);
+  // a server with a database lists the zones in memory: nothing is missing there, and what differs is still found
+  const db = of('db', [{ zone: 'two.test', serial: 9 }], { status: { db_state: 'ready' } });
+  const x = driftOf([a, db]);
+  assert.deepEqual([db.inMemory, db.complete, x.compared, x.differing, x.missing, x.complete, of('n', [], { status: { db_state: 'none' } }).complete], [true, false, 1, 1, 0, false, true]);
   const many = driftOf([of('a', Array.from({ length: 300 }, (_, i) => ({ zone: `z${i}.test`, serial: 1 }))), of('b', [])]);
-  assert.deepEqual([many.differing, many.drift.length, many.truncated], [300, 200, true]);
+  assert.deepEqual([many.missing, many.drift.length, many.truncated], [300, 200, true]);
   // the answer of a server is data of somebody else: only what the page shows passes, cut and bounded
   const h = statusData({
     status: { version: 'x'.repeat(5000), zones: { c: 1 }, boot_time: 1e15, db_state: null, more: 'x' }, store: 'text', stats: { alerts_active: -1 }, hello: { rights: ['read'] }, problems: ['one', { text: 'two' }, ...Array(100).fill('x')],
@@ -187,11 +194,11 @@ test('statusData: what the page shows of a server; the zones of a database are c
 test('driftOf: 100 servers with 10000 zones each do not hold the service up, and a row names at most 10 servers, the different ones among them', () => {
   const big = (id, fn, length = 10000) => ({ id, complete: true, zones: new Map(Array.from({ length }, (_, i) => fn(i))) });
   const time = (list) => { const t0 = performance.now(); const d = driftOf(list); return { d, ms: performance.now() - t0 }; };
-  const others = time(Array.from({ length: 100 }, (_, s) => big(`s${s}`, (i) => [`z${i}-${s}.test\n`, { serial: 1, digest: null }])));
+  const others = time(Array.from({ length: 100 }, (_, s) => big(`s${s}`, (i) => [`z${i}-${s}.test\n`, { serial: 1 }])));
   assert.deepEqual([others.d.zones, others.d.complete], [100000, false], 'a part of each list, and it says so');
-  const fit = time(Array.from({ length: 100 }, (_, s) => big(`s${s}`, (i) => [`z${i}-${s}.test\n`, { serial: 1, digest: null }], 1000)));
-  assert.deepEqual([fit.d.zones, fit.d.differing, fit.d.complete], [100000, 100000, true]);
-  const same = time(Array.from({ length: 100 }, (_, s) => big(`s${s}`, (i) => [`z${i}.test\n`, { serial: s === 77 ? 2 : 1, digest: null }])));
+  const fit = time(Array.from({ length: 100 }, (_, s) => big(`s${s}`, (i) => [`z${i}-${s}.test\n`, { serial: 1 }], 1000)));
+  assert.deepEqual([fit.d.zones, fit.d.missing, fit.d.complete], [100000, 100000, true]);
+  const same = time(Array.from({ length: 100 }, (_, s) => big(`s${s}`, (i) => [`z${i}.test\n`, { serial: s === 77 ? 2 : 1 }])));
   assert.deepEqual([same.d.zones, same.d.differing], [1000, 1000]);
   for (const { d, ms } of [others, fit, same]) {
     assert.ok(ms < 2000, `${ms} ms`);                                  // (41.8 s and 0.8 s before; some tens of ms now)
@@ -200,7 +207,7 @@ test('driftOf: 100 servers with 10000 zones each do not hold the service up, and
   const [row] = same.d.drift;
   assert.deepEqual([row.servers.length, row.servers_total, row.missing_total], [10, 100, 0]);
   assert.ok(row.servers.some((s) => s.server === 's77' && s.serial === 2), 'the one that differs is shown');
-  const few = driftOf(Array.from({ length: 30 }, (_, s) => ({ id: `s${s}`, complete: true, zones: new Map(s ? [] : [['a.test\n', { serial: 1, digest: null }]]) })));
+  const few = driftOf(Array.from({ length: 30 }, (_, s) => ({ id: `s${s}`, complete: true, zones: new Map(s ? [] : [['a.test\n', { serial: 1 }]]) })));
   assert.deepEqual([few.drift[0].missing_on.length, few.drift[0].missing_total, few.complete], [10, 29, true]);
 });
 
@@ -497,7 +504,7 @@ test('karidns-ctrl as a program: two servers with 300 zones in three pages are c
   try {
     const f = new Fleet({ sealer: new Sealer(KEY), adapter: c.adapter });
     const { servers, agreement: a } = await f.status(serverList([server('a'), server('b')]));
-    assert.deepEqual([servers.map((s) => [s.zones, s.zones_complete, s.problems]), a.complete, a.zones, a.in_sync, a.drift.map((x) => x.zone)], [[[300, true, []], [300, true, []]], true, 300, 299, ['z299.test']]);
+    assert.deepEqual([servers.map((s) => [s.zones, s.zones_complete, s.problems]), a.complete, a.zones, a.compared, a.drift.map((x) => x.zone)], [[[300, true, []], [300, true, []]], true, 300, 300, ['z299.test']]);
   } finally {
     rmDir(c.dir);
   }
@@ -545,7 +552,7 @@ test('the adapter of karidns-ctrl: the address and the key go to its descriptor 
   answer = exit(null, { spawnError: 'ENOENT' });
   await assert.rejects(call('reload'), { status: 503, code: 'fleet-unavailable' });
   // the shapes of the contract: what a server says is in `data`
-  const said = [{ version: '0.8.0', zones: 2, db_state: 'starting' }, { rights: 'read' }, { store_state: 'ok' }, { alerts_active: 1, alerts_zones: 1 }, { rows: zones(1) }].map((data, i) => ({ id: String(i + 1), op: 'x', status: 'ok', request_id: 'r', instance: 'i', data }));
+  const said = [{ version: '0.8.0', zones: 2, db_state: 'none' }, { rights: 'read' }, { store_state: 'ok' }, { alerts_active: 1, alerts_zones: 1 }, { rows: zones(1) }].map((data, i) => ({ id: String(i + 1), op: 'x', status: 'ok', request_id: 'r', instance: 'i', data }));
   answer = exit(0, { stdout: lines(...said) });
   let r = await call('status');
   assert.deepEqual(ops().map((o) => o.op), ['status', 'hello', 'store', 'stats', 'obspage'], 'one run, one handshake');
@@ -561,15 +568,18 @@ test('the adapter of karidns-ctrl: the address and the key go to its descriptor 
   assert.deepEqual(await paged(...said.slice(0, 4), page({ more: true }, 'a')), [['a'], false, ['the list of zones ended early (lost)']]);
   assert.deepEqual(await paged(...said.slice(0, 4), page({ more: true }, 'a'), { id: '5', op: 'obspage', status: 'precondition' }), [['a'], false, ['the list of zones ended early (precondition)']]);
   assert.deepEqual(await paged(...said.slice(0, 4), page({ more: true, data: { zones: [] } }), page({}, 'b')), [['b'], false, []], 'a page that is not understood is missing');
-  assert.deepEqual(await paged(...said.slice(0, 4), { id: '5', status: 'ok' }), [undefined, false, ['no answer that can be read to obspage']]);
+  // (what a server with a database says when none of its zones is in memory, and a page that has only a cursor)
+  assert.deepEqual(await paged(...said.slice(0, 4), { id: '5', status: 'ok' }), [[], true, []]);
+  assert.deepEqual(await paged(...said.slice(0, 4), page({ more: true }, 'a'), page({ data: { next_cursor: 'AAA=' } })), [['a'], false, []]);
+  assert.deepEqual(await paged(...said.slice(0, 4), { id: '5', status: 'ok', data: { zones: [] } }), [undefined, false, ['no answer that can be read to obspage']]);
   answer = exit(1, { stdout: lines({ id: '1', status: 'ok' }, { id: '2', status: 'denied' }) });
   r = await call('status');
   assert.deepEqual([r.data.hello, r.data.problems.length, r.data.rows], [null, 5, undefined]);
-  // two servers whose answers are of another shape are not "in sync": nothing was compared
+  // two servers whose answers are of another shape: no zone was compared, and that is said
   answer = exit(0, { stdout: lines(...said.map(({ data, ...o }) => ({ ...o, ...data, zones: zones(1) }))) });
   const f = new Fleet({ sealer: new Sealer(KEY), adapter: a });
   const both = await f.status(serverList([server('ns1'), server('ns2')]));
-  assert.deepEqual([both.servers.map((x) => [x.ok, x.zones]), both.agreement.compared_servers, both.agreement.not_compared], [[[true, null], [true, null]], 0, 2]);
+  assert.deepEqual([both.servers.map((x) => [x.ok, x.zones, x.problems.length]), both.agreement.compared, both.agreement.differing], [[[true, 0, 4], [true, 0, 4]], 0, 0]);
 });
 
 // ---------------------------------------------------------------------------------------------------------------------------------- the API
@@ -800,24 +810,25 @@ test('a list of the key before a rotation is sealed again by the import', withSe
   assert.deepEqual([r.body.resealed, d.sealer.open('servers', r.body.sealed).current], [true, true]);
 }));
 
-test('status: two servers agree, one is behind, one does not answer', withService({
+test('status: two servers have the same serials, one is behind, one has a database, one does not answer', withService({
   answer: (s) => {
     if (s.id === 'down') return { ok: false, code: 'no-answer' };
     if (s.id === 'boom') throw new Error('x');
-    return good(s.id === 'stale' ? 9 : 10, s.id === 'other' ? 'zz' : 'aa');
+    const g = good(s.id === 'stale' ? 9 : 10);
+    return s.id === 'other' ? { ...g, data: { ...g.data, status: { db_state: 'ready' }, rows: g.data.rows.slice(1) } } : g;
   },
 }, async (d) => {
   const seal = (list) => d.sealed(...list);
   let r = await d.as('POST', '/fleet/status', { sealed: seal([server('a'), server('b')]) });
-  assert.deepEqual([r.body.agreement.differing, r.body.agreement.in_sync, r.body.agreement.drift], [0, 2, []]);
+  assert.deepEqual([r.body.agreement.differing, r.body.agreement.compared, r.body.agreement.drift, r.body.agreement.in_memory], [0, 2, [], 0]);
   r = await d.as('POST', '/fleet/status', { sealed: seal([server('a'), server('b'), server('stale'), server('down'), server('boom')]) });
   assert.equal(r.status, 200);
   assert.deepEqual(r.body.servers.map((s) => [s.id, s.ok, s.code]), [['a', true, 'ok'], ['b', true, 'ok'], ['stale', true, 'ok'], ['down', false, 'no-answer'], ['boom', false, 'error']]);
   assert.deepEqual(r.body.summary, { total: 5, ok: 3, failed: 2, alerts: 0 });
-  assert.deepEqual([r.body.agreement.compared_servers, r.body.agreement.not_compared, r.body.agreement.in_sync, r.body.agreement.differing], [3, 2, 1, 1]);
+  assert.deepEqual([r.body.agreement.compared_servers, r.body.agreement.not_compared, r.body.agreement.compared, r.body.agreement.differing], [3, 2, 2, 1]);
   assert.deepEqual(r.body.agreement.drift[0].servers.map((s) => [s.server, s.serial]), [['a', 10], ['b', 10], ['stale', 9]]);
   r = await d.as('POST', '/fleet/status', { sealed: seal([server('a'), server('other')]) });
-  assert.deepEqual(r.body.agreement.drift.map((x) => x.kinds), [['content']]);
+  assert.deepEqual([r.body.agreement.drift, r.body.agreement.in_memory, r.body.agreement.complete, r.body.servers.map((s) => s.in_memory)], [[], 1, false, [false, true]]);
 }));
 
 test('exec: a mistake stops the request before anything is sent; results per server; the audit trail', withService({ answer: (s) => (s.id === 'b' ? { ok: false, code: 'busy', message: 'later' } : { ok: true, message: 'done' }) }, async (d) => {
