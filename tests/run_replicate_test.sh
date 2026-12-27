@@ -7,7 +7,7 @@
 #   D  whatever ends, and whenever, while zones change at U: R answers every zone all the time, and has the right versions in the end
 #   E  the last `replicate` goes: so do the zones, and their copies
 #   F  a feed that is larger than the memory of R: nothing ends, another feed goes on, and so do the answers
-# SKIP (exit 0, with the reason) without FreeBSD, root or an OpenSSL with ML-KEM.  About 200 s.
+# SKIP (exit 0, with the reason) without FreeBSD, root or an OpenSSL with ML-KEM.  About 330 s.
 set -u
 DIR="$(cd "$(dirname "$0")" && pwd)"
 . "$DIR/lib_proc.sh"
