@@ -636,10 +636,10 @@ is skipped\fR); an address-list element with host bits below the prefix length
 (\fB10.0.0.1/8\fR) is a warning with file and line.
 .IP \(bu 2
 The placeholder secret of \fBkaridns.conf.sample\fR is an error for a key that
-an ACL, an \fBupdate\-policy\fR rule or \fBcontrol\-channel { keys }\fR uses
-(\fBconf.tsig.secret\-placeholder\-used\fR), and a warning for a key nobody
-uses. A database configuration whose CONFIG message for the loader would exceed
-1 MiB is an error.
+an ACL, a \fBgrant\fR of an \fBupdate\-policy\fR or \fBcontrol\-channel { keys
+}\fR uses (\fBconf.tsig.secret\-placeholder\-used\fR), and a warning for a key
+nobody uses. A database configuration whose CONFIG message for the loader would
+exceed 1 MiB is an error.
 .IP \(bu 2
 \fBtransfer\-acl\-match\fR and \fBupdate\-acl\-match\fR take \fBany\fR or
 \fBall\fR (anything else is an error). A warning says when an option has nothing

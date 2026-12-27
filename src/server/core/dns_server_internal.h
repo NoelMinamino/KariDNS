@@ -2022,6 +2022,12 @@ void inc_tcp_clients(void);
 void submit_response_log(log_action_t action, const char *client_ip, int client_port, const char *qname,
                         uint16_t qclass, uint16_t qtype, uint8_t rcode,
                         bool has_edns, bool dnssec_ok);
+/* the pauses of a long work (dns_long_work.h) are for the queries: none while no query needs the CPU */
+struct long_work;
+void queries_watch(struct long_work *w);
+size_t udp_late_frame(uint8_t *full, const udp_ipc_t *ipc, int res_len, const char *client_ip, int client_port, const char *qname, uint16_t qtype, uint16_t qclass, bool has_edns, bool dnssec_ok,
+                      const rate_limit_config_t *rrl_cfg, zone_db_entry_t *zone);
+void submit_unanswered_log(int res_len, const char *client_ip, int client_port, const char *qname, uint16_t qclass, uint16_t qtype, bool has_edns, bool dnssec_ok);
 /* broker_connect_opts() がブローカー側で TCP ソケットへ設定する値 (0 = 未指定)。
  * rcvbuf / sndbuf は connect() 前に設定するので SYN で通知する初期ウィンドウから効く。
  * mss は FreeBSD では未接続ソケットに mssdflt (既定 536) を超える値を設定できないため、
@@ -2163,6 +2169,10 @@ void control_listen_pause(int kq, int err);   /* (dns_control.c; the control thr
 void *response_logger_thread_func(void *arg);
 void *query_logger_thread_func(void *arg);
 bool init_async_io_pool(void);
+/* the event ring of a thread that is on the query path and no worker (0 to ASYNC_IO_POOL_SIZE - 1: async I/O, then UPDATE_THREADS_MAX for the updates): made before the thread, false: no memory; and
+ * the calling thread's log lines go there from here on */
+bool async_ev_ring_make(int i);
+void async_ev_ring_use(int i);
 int open_router_udp_sockets(server_config_t *cfg, int out_fds[MAX_BIND_ADDRS], bool out_is_wildcard[MAX_BIND_ADDRS], router_src_t out_src[MAX_BIND_ADDRS]);
 int open_router_udp_sockets_given(server_config_t *cfg, int n_given, int *listeners, int out_fds[MAX_BIND_ADDRS], bool out_is_wildcard[MAX_BIND_ADDRS], router_src_t out_src[MAX_BIND_ADDRS]);
 int open_notify_only_sockets(const server_config_t *cfg, int n, int out_fds[MAX_BIND_ADDRS], bool out_is_wildcard[MAX_BIND_ADDRS], router_src_t out_src[MAX_BIND_ADDRS]);
@@ -2250,6 +2260,7 @@ tcp_sockopts_t xfr_tcp_sockopts(const server_config_t *cfg, const zone_config_t 
 void apply_zone_tcp_opts(int fd, tcp_stream_ctx_t *c, const zone_config_t *zcfg);
 
 #define ASYNC_IO_POOL_SIZE 16
+#define UPDATE_THREADS_MAX 4     /* dns_update_queue.h */
 #define ASYNC_IO_QUEUE_CAPACITY 4096
 _Static_assert(KARIDNS_PROGRAM_MAX_WAITING_MAX <= ASYNC_IO_POOL_SIZE, "program-max-waiting must not exceed the asynchronous threads");
 
@@ -2286,7 +2297,7 @@ typedef struct {
   int64_t deadline_ms;
   int16_t rf, rw;
   int16_t tcp_w;                /* TCP: the worker that sends what the client does not take at once (tcp_rest_give()) */
-  time_t update_at;             /* DNS over TLS: a dynamic update that came then (0: something else).  snap is NULL: it changes the zone as it is when it is run */
+  struct update_place *update;  /* a dynamic update and its place in the queue; nothing else of the task is set (MSG_UPDATE) */
 } async_io_task_t;
 /* 0.7 (#402): why a program / forward query is not run (dns_server_core.c async_io_admit()) */
 enum { ASYNC_ADMIT_OK = 0, ASYNC_ADMIT_LATE, ASYNC_ADMIT_BEHIND, ASYNC_ADMIT_FULL, ASYNC_ADMIT_CAP };
@@ -2430,6 +2441,9 @@ int tcp_rest_send(tcp_stream_ctx_t *c);
 void tcp_rest_register(int w, int kq);
 bool tcp_rest_give(int w, int fd, const uint8_t *msg, size_t len, size_t sent, uint32_t limit_ms);
 void tcp_rest_take(int w, int kq, bool last);
+struct update_place;
+void tcp_update_answer(struct update_place *p, uint8_t *full, int len, bool keep);
+void udp_update_answer(struct update_place *p, uint8_t *full, int len, bool keep);
 int async_io_admit(const async_io_task_t *t, int64_t now_ms, size_t queued);
 void async_seen_sent(int f, int w, uint32_t s);
 uint32_t async_seen_age(int f, int w, uint32_t now);
@@ -2529,6 +2543,7 @@ extern _Atomic bool g_privilege_drop_complete;
 /* Backend の通常の終了 (dnstap の STOP/FINISH の後に _exit)。O-03 / O-15 */
 __attribute__((noreturn)) void backend_shutdown(int code);
 void backend_note_stop(void);
+bool backend_is_to_stop(void);
 extern _Atomic bool g_qlog_circuit_broken;
 void qlog_count_skipped(worker_ctx_t *ctx, uint32_t max_qps);
 /* true: the query log is suspended (a ring was 80 % full), and the query is counted as missing from it.  Asked before write_query_log(), so that a worker in

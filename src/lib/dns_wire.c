@@ -919,7 +919,8 @@ static long rdata_name_copy(const uint8_t *msg, size_t msg_len, size_t off, size
     }
 }
 
-const uint8_t *dns_rdata_message_form(uint16_t type, const uint8_t *msg, size_t msg_len, size_t rdoff, size_t rdlen, zone_arena_t *arena, size_t *out_len) {
+/* The copy goes into the arena, or into buf (cap octets) when there is none */
+static const uint8_t *rdata_message_form(uint16_t type, const uint8_t *msg, size_t msg_len, size_t rdoff, size_t rdlen, zone_arena_t *arena, uint8_t *buf, size_t cap, size_t *out_len) {
     const uint8_t *rd = msg + rdoff;
     *out_len = rdlen;
     size_t off;
@@ -954,7 +955,7 @@ const uint8_t *dns_rdata_message_form(uint16_t type, const uint8_t *msg, size_t 
     const size_t tail = rdlen - p;
     total += tail;
     if (total > 65535) return NULL;                             /* BIND: more than DNS_RDATA_MAXLENGTH is FORMERR */
-    uint8_t *out = arena_alloc(arena, total);
+    uint8_t *out = arena ? arena_alloc(arena, total) : total <= cap ? buf : NULL;
     if (!out) return NULL;
     memcpy(out, rd, off);
     size_t w = off;
@@ -969,6 +970,12 @@ const uint8_t *dns_rdata_message_form(uint16_t type, const uint8_t *msg, size_t 
     memcpy(out + w, rd + p, tail);
     *out_len = total;
     return out;
+}
+const uint8_t *dns_rdata_message_form(uint16_t type, const uint8_t *msg, size_t msg_len, size_t rdoff, size_t rdlen, zone_arena_t *arena, size_t *out_len) {
+    return rdata_message_form(type, msg, msg_len, rdoff, rdlen, arena, NULL, 0, out_len);
+}
+const uint8_t *dns_rdata_message_form_buf(uint16_t type, const uint8_t *msg, size_t msg_len, size_t rdoff, size_t rdlen, uint8_t *buf, size_t cap, size_t *out_len) {
+    return rdata_message_form(type, msg, msg_len, rdoff, rdlen, NULL, buf, cap, out_len);
 }
 
 static int parse_resource_record_scratch(const uint8_t *packet, size_t packet_len, size_t *offset, zone_arena_t *arena, dns_record_t *rec, uint16_t *type_out, bool message) {

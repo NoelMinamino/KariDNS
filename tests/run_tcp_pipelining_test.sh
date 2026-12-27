@@ -13,7 +13,7 @@
 #   4. as root, with tcpdump: 12 queries in one write are answered in 1 segment, 40 (three turns of the event loop) in 6 at most
 #   5. the same way: 3 queries and an AXFR (or an IXFR of a client that is up to date, or a transfer that is refused), and 3 queries, an UPDATE and 3
 #      queries, in one write: the first segment is the 3 answers and nothing else, so they left before the zone of the transfer was looked up and the
-#      connection went to its thread, and before the UPDATE, which rebuilds the zone, began; the answers after the UPDATE share a segment with its own
+#      connection went to its thread, and before the UPDATE, which rebuilds the zone, began (its answer is sent by the thread that does it, those after it by the worker)
 #   6. the same way, with tcp-connection-reuse no: 2 queries in one write get one answer, and its segment has no FIN: it was not held back until the close
 # Needs perl.
 # ==============================================================================
@@ -154,7 +154,7 @@ first_segment() {
     if [ "$n" = "$(cat "$OCTETS")" ] && [ "$c" -le "$2" ]; then echo "  PASS: the 3 answers before the $1 left before it began (the first segment: $n octets; $c segments, at most $2)"
     else echo "  FAIL: the first segment has $n octets, the 3 answers before the $1 are $(cat "$OCTETS"); $c segments (at most $2)"; head -20 "$W/segments.txt"; FAILED=1; fi
 }
-segments 12 1; segments 40 6; first_segment xfr 100; first_segment ixfr 2; first_segment refused 2; first_segment update 2
+segments 12 1; segments 40 6; first_segment xfr 100; first_segment ixfr 2; first_segment refused 2; first_segment update 3
 kari_tcp_segments "$PC" "$W" perl "$W/t.pl" close "$PC" "$PU"; r=$?
 if [ $r -eq 2 ]; then echo "  SKIP: the segments are looked at as root, with tcpdump: tcp-connection-reuse no"
 else

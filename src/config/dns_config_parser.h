@@ -262,6 +262,7 @@ typedef struct {
 #define XFR_TRANSFERS_OUT_DEFAULT 10u
 #define XFR_TRANSFERS_PER_NS_DEFAULT 2u
 #define XFR_RATE_DEFAULT          20u
+#define UPDATE_QUOTA_DEFAULT      100u
 
 typedef struct xfr_opts {
   uint32_t set;                                 /* XO_* bits of the options written at this level */
@@ -1061,6 +1062,8 @@ typedef struct server_config_s {
   /* options-only limits of the transfer machinery (BIND 9.20 ARM "transfers-in" ...); the *_set flags say that the file wrote them */
   uint32_t transfers_in, transfers_out, transfers_per_ns;   /* concurrent inbound / outbound transfers, inbound per primary */
   uint32_t serial_query_rate, notify_rate, startup_notify_rate;   /* per second; 0 written = 1 */
+  uint32_t update_quota;        /* dynamic updates that wait or run at the same time (dns_update_queue.h); 0: as many as there are places */
+  bool update_quota_set;
   bool transfers_in_set, transfers_out_set, transfers_per_ns_set, serial_query_rate_set, notify_rate_set, startup_notify_rate_set;
   xfr_source_t *xfr_sources;    /* every distinct source address the configuration names, computed when the parse ends (config_collect_xfr_sources()) */
   int xfr_source_count;
@@ -1420,7 +1423,7 @@ void xfr_clamp_timers(const xfr_eff_t *e, uint32_t soa_refresh, uint32_t soa_ret
 /* BIND setrl(): serial-query-rate / notify-rate / startup-notify-rate: 0 is silently raised to 1 */
 uint32_t xfr_rate_clamp(uint32_t v);
 /* The options-only limits (cfg may be NULL: the defaults); the rates come back clamped (>= 1) */
-enum { XL_TRANSFERS_IN = 0, XL_TRANSFERS_OUT, XL_TRANSFERS_PER_NS, XL_SERIAL_QUERY_RATE, XL_NOTIFY_RATE, XL_STARTUP_NOTIFY_RATE };
+enum { XL_TRANSFERS_IN = 0, XL_TRANSFERS_OUT, XL_TRANSFERS_PER_NS, XL_SERIAL_QUERY_RATE, XL_NOTIFY_RATE, XL_STARTUP_NOTIFY_RATE, XL_UPDATE_QUOTA };
 uint32_t xfr_cfg_limit(const server_config_t *cfg, int which);
 /* The source addresses that were in the configuration when the server started are the only ones it can use: the Router pre-binds the NOTIFY
  * sockets and the connect broker (a separate process) is told the transfer sources (and the NOTIFY sources, for NOTIFY over TCP) at its start, neither follows a reload.  The server

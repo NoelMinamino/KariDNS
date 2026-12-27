@@ -23,6 +23,7 @@
 #include <openssl/sha.h>
 #include <poll.h>
 #include <pthread.h>
+#include "dns_long_work.h"
 #include "dns_thread_name.h"
 #include <sched.h>
 #ifdef __FreeBSD__
@@ -1500,10 +1501,25 @@ void qlog_event_sink(void *vctx, int cat, int level, const char *client_ip, int 
 /* 0.7 review M-3: the threads of the async I/O pool (program and forward zones, dns_query_engine.c) are on the query path as well: each has an
  * event ring of its own (one producer, the query logger thread the consumer, as a worker's), made by init_async_io_pool() before the threads */
 #define ASYNC_EV_RING_SIZE 64
-static qlog_ring_t g_async_ev_rings[ASYNC_IO_POOL_SIZE];
+#define ASYNC_EV_RINGS (ASYNC_IO_POOL_SIZE + UPDATE_THREADS_MAX)
+static qlog_ring_t g_async_ev_rings[ASYNC_EV_RINGS];
 
 static void async_event_sink(void *vctx, int cat, int level, const char *client_ip, int client_port, const char *msg) {
     qlog_ring_post_event((qlog_ring_t *)vctx, cat, level, client_ip, client_port, msg);
+}
+
+bool async_ev_ring_make(int i) {
+    qlog_ring_t *const r = &g_async_ev_rings[i];
+    if (r->events) return true;                                 /* (never freed: it lives as long as the process) */
+    r->events = calloc(ASYNC_EV_RING_SIZE, sizeof(qlog_event_t));
+    if (!r->events) return false;
+    r->size = ASYNC_EV_RING_SIZE;
+    r->mask = ASYNC_EV_RING_SIZE - 1;
+    return true;
+}
+
+void async_ev_ring_use(int i) {
+    if (i < ASYNC_EV_RINGS && g_async_ev_rings[i].events) logev_set_thread_sink(async_event_sink, &g_async_ev_rings[i]);
 }
 
 static void qlog_ring_post_event(qlog_ring_t *ring, int cat, int level, const char *client_ip, int client_port, const char *msg) {
@@ -1778,7 +1794,7 @@ void *query_logger_thread_func(void *arg) {
         int num_workers = atomic_load_explicit(&g_worker_count, memory_order_acquire);
         worker_ctx_t *workers = atomic_load_explicit(&g_worker_ctxs, memory_order_acquire);
         bool any_work = false;
-        for (int i = 0; i < ASYNC_IO_POOL_SIZE; i++) any_work |= qlog_drain_event_ring(rt, &g_async_ev_rings[i]);   /* (no runtime: the records go to syslog) */
+        for (int i = 0; i < ASYNC_EV_RINGS; i++) any_work |= qlog_drain_event_ring(rt, &g_async_ev_rings[i]);   /* (no runtime: the records go to syslog) */
 
         if (rt && num_workers > 0 && workers) {
             /* 0.7 (K-11): two rings per worker, each with one producer (the worker) and this one consumer.  Each pass takes, worker by worker, the
@@ -1885,7 +1901,7 @@ void *query_logger_thread_func(void *arg) {
                 qlog_report_dropped(over_too);
                 uint64_t ev_total = 0;
                 for (int w = 0; w < num_workers; w++) ev_total += atomic_load_explicit(&workers[w].ev_ring.ev_dropped, memory_order_relaxed);
-                for (int i = 0; i < ASYNC_IO_POOL_SIZE; i++) ev_total += atomic_load_explicit(&g_async_ev_rings[i].ev_dropped, memory_order_relaxed);
+                for (int i = 0; i < ASYNC_EV_RINGS; i++) ev_total += atomic_load_explicit(&g_async_ev_rings[i].ev_dropped, memory_order_relaxed);
                 if (ev_total > last_reported_ev_dropped) {
                     uint64_t diff = ev_total - last_reported_ev_dropped;
                     last_reported_ev_dropped = ev_total;
@@ -1919,7 +1935,7 @@ void *query_logger_thread_func(void *arg) {
         const int num_workers = atomic_load_explicit(&g_worker_count, memory_order_acquire);
         worker_ctx_t *workers = atomic_load_explicit(&g_worker_ctxs, memory_order_acquire);
         for (int w = 0; workers && w < num_workers; w++) (void)qlog_drain_event_ring(rt, &workers[w].ev_ring);
-        for (int i = 0; i < ASYNC_IO_POOL_SIZE; i++) (void)qlog_drain_event_ring(rt, &g_async_ev_rings[i]);
+        for (int i = 0; i < ASYNC_EV_RINGS; i++) (void)qlog_drain_event_ring(rt, &g_async_ev_rings[i]);
         if (rt) log_runtime_release(rt);
     }
     return NULL;
@@ -2117,11 +2133,8 @@ static void tcp_own_note(const tcp_stream_ctx_t *c, bool on) {
   else t_tcp_own[i / 64] &= ~(1ull << (i % 64));
 }
 
-/* TCP クライアントのコンテキストをプールへ返す。同じ kevent() で受け取った後続のイベントの
- * うち、この接続のもの (ident と udata が一致) は無効にする (返したコンテキストを見ないように)。
- * kevent の登録は呼び出し側が先に外しておくこと。 */
-static void tcp_client_forget(int client_fd, tcp_stream_ctx_t *ctx_tcp,
-                              struct kevent *ev_list, int from, int n_events) {
+/* This worker has the connection no longer: the events for it that came with the same kevent() are void */
+static void tcp_client_not_ours(int client_fd, tcp_stream_ctx_t *ctx_tcp, struct kevent *ev_list, int from, int n_events) {
   tcp_own_note(ctx_tcp, false);
   for (int j = from + 1; j < n_events; j++) {
     if (ev_list[j].ident == (uintptr_t)client_fd && ev_list[j].udata == ctx_tcp &&
@@ -2130,7 +2143,24 @@ static void tcp_client_forget(int client_fd, tcp_stream_ctx_t *ctx_tcp,
       ev_list[j].filter = 0;
     }
   }
+}
+
+/* TCP クライアントのコンテキストをプールへ返す。同じ kevent() で受け取った後続のイベントの
+ * うち、この接続のもの (ident と udata が一致) は無効にする (返したコンテキストを見ないように)。
+ * kevent の登録は呼び出し側が先に外しておくこと。 */
+static void tcp_client_forget(int client_fd, tcp_stream_ctx_t *ctx_tcp,
+                              struct kevent *ev_list, int from, int n_events) {
+  tcp_client_not_ours(client_fd, ctx_tcp, ev_list, from, n_events);
   tcp_ctx_free(ctx_tcp);
+}
+
+/* The connection goes to another thread: the worker's kqueue does not watch it any more */
+static void tcp_client_unwatch(int kq, int client_fd) {
+  struct kevent ev_del[2];
+  /* READ を先に: 期限切れで消えた ONESHOT タイマーの削除が失敗しても READ は外れる */
+  EV_SET(&ev_del[0], client_fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+  EV_SET(&ev_del[1], client_fd, EVFILT_TIMER, EV_DELETE, 0, 0, NULL);
+  kevent(kq, ev_del, 2, NULL, 0, NULL);
 }
 
 /* D1a: the park table of this worker thread (NULL: none).  tcp_client_close() takes the entry of a connection that is closed while it is
@@ -2141,15 +2171,11 @@ static _Thread_local park_table_t *t_park_tbl;
  * 無効にしない箇所があった)。 */
 static void tcp_client_close(int kq, int client_fd, tcp_stream_ctx_t *ctx_tcp,
                              struct kevent *ev_list, int from, int n_events) {
-  struct kevent ev_del[2];
   if (ctx_tcp->st.parked) {
     if (t_park_tbl) (void)park_cancel_msg(t_park_tbl, ctx_tcp->st.park_idx, ctx_tcp->st.park_gen);
     ctx_tcp->st.parked = false;
   }
-  /* READ を先に: 期限切れで消えた ONESHOT タイマーの削除が失敗しても READ は外れる */
-  EV_SET(&ev_del[0], client_fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
-  EV_SET(&ev_del[1], client_fd, EVFILT_TIMER, EV_DELETE, 0, 0, NULL);
-  kevent(kq, ev_del, 2, NULL, 0, NULL);
+  tcp_client_unwatch(kq, client_fd);
   if (ctx_tcp->state == TCP_STATE_WRITE) tcp_reset_on_close(client_fd);   /* (a part of an answer is of no use; its EVFILT_WRITE goes with the descriptor) */
   close(client_fd);
   dec_tcp_clients();
@@ -2266,8 +2292,8 @@ static void tcp_client_watch(int kq, tcp_stream_ctx_t *c, int64_t now) {
   if (kevent(kq, evs, c->state == TCP_STATE_WRITE ? 3 : 2, NULL, 0, NULL) != 0) tcp_client_close(kq, c->fd, c, NULL, 0, 0);
 }
 
-/* What an async I/O thread (program and forward zones) could not send goes to the worker that had read the query: a list for each worker, linked through
- * g_tcp_pool_next (free while a context is in use).  top: 0 no worker takes any, 1 empty, else the context's index + 2 */
+/* What an async I/O thread (program and forward zones) could not send goes to the worker that had read the query, and so does a connection whose update is done (tcp_update_answer()): a list for
+ * each worker, linked through g_tcp_pool_next (free while a context is in use).  top: 0 no worker takes any, 1 empty, else the context's index + 2 */
 typedef struct {
   alignas(64) _Atomic uint32_t top;
   _Atomic int kq;
@@ -2285,6 +2311,52 @@ STATIC_TEST void tcp_rest_register(int w, int kq) {
   (void)kevent(kq, ev, 2, NULL, 0, NULL);
 }
 
+/* ---- 0.8: does a query need the CPU that a long work has?  (long_work_t.give_way, dns_long_work.h) ----
+ * Yes, when there is an event in the kqueue of a worker that it has not taken: on one CPU no worker runs while this is asked, so all that has come since lies there, over UDP and TCP.  And for
+ * QUERIES_HOLD_MS after the last query of any kind: a worker that has been stopped in the middle of its work has nothing in its kqueue, and the router has to send what it answers.
+ * Always, where the queries are read by another process, whose queues are not seen here: udp-receive frontend, and while a client of DNS over TLS is there.
+ * A yes too many costs the work 1 ms, as every pause did before; with a no too many a query waits until the next look, after 2 ms of work.  The workers do nothing for it. */
+#define QUERIES_HOLD_MS 100
+
+static uint64_t queries_counted(void) {
+  const worker_ctx_t *const ctx = atomic_load_explicit(&g_worker_ctxs, memory_order_acquire);
+  const int n = atomic_load_explicit(&g_worker_count, memory_order_acquire);
+  uint64_t sum = 0;
+  for (int i = 0; ctx && i < n; i++) sum += atomic_load_explicit(&ctx[i].query_count, memory_order_relaxed);      /* (kd-tls is one of them) */
+  return sum;
+}
+
+STATIC_TEST bool queries_need_cpu(long_work_t *w) {
+  if (g_be_udp_count == 0 || (g_tls_srv.shm && atomic_load_explicit(&g_tls_srv.shm->active, memory_order_relaxed) > 0)) return true;
+  if (w->looks++ == 0) return true;          /* (the worker that brought the work ends its turn and counts that query) */
+  const int64_t now = dns_mono_ms();
+  const uint64_t count = queries_counted();
+  if (count != w->seen && w->looks > 2) w->until_ms = now + QUERIES_HOLD_MS;
+  w->seen = count;
+  if (now < w->until_ms) return true;
+  struct pollfd p[KARIDNS_WORKER_THREADS_MAX];
+  nfds_t n = 0;
+  for (int i = 0; i < g_num_workers && i < KARIDNS_WORKER_THREADS_MAX; i++)
+    if (atomic_load_explicit(&g_tcp_rest[i].top, memory_order_acquire) != 0) p[n++] = (struct pollfd){ .fd = atomic_load_explicit(&g_tcp_rest[i].kq, memory_order_relaxed), .events = POLLIN };
+  return n > 0 && poll(p, n, 0) != 0;        /* (an error: yes) */
+}
+
+void queries_watch(long_work_t *w) { w->give_way = queries_need_cpu; }
+
+/* The connection of c goes to worker w, which watches it as c->state says.  false: that worker takes none any more */
+static bool tcp_rest_put(int w, tcp_stream_ctx_t *c) {
+  const uint32_t i = (uint32_t)(c - g_tcp_pool);
+  uint32_t top = atomic_load_explicit(&g_tcp_rest[w].top, memory_order_relaxed);
+  do {
+    if (top == 0) return false;
+    atomic_store_explicit(&g_tcp_pool_next[i], top, memory_order_relaxed);
+  } while (!atomic_compare_exchange_weak_explicit(&g_tcp_rest[w].top, &top, i + 2, memory_order_seq_cst, memory_order_relaxed));
+  struct kevent ev;
+  EV_SET(&ev, TCP_REST_IDENT, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+  (void)kevent(atomic_load_explicit(&g_tcp_rest[w].kq, memory_order_seq_cst), &ev, 1, NULL, 0, NULL);
+  return true;
+}
+
 /* The connection fd goes to worker w with the rest of its answer.  false: not possible, the caller closes it */
 STATIC_TEST bool tcp_rest_give(int w, int fd, const uint8_t *msg, size_t len, size_t sent, uint32_t limit_ms) {
   if (w < 0 || w >= KARIDNS_WORKER_THREADS_MAX) return false;
@@ -2292,19 +2364,29 @@ STATIC_TEST bool tcp_rest_give(int w, int fd, const uint8_t *msg, size_t len, si
   if (!c) return false;
   c->fd = fd;
   tcp_rest_keep(c, msg, len, sent, true, limit_ms);
-  const uint32_t i = (uint32_t)(c - g_tcp_pool);
-  uint32_t top = atomic_load_explicit(&g_tcp_rest[w].top, memory_order_relaxed);
-  do {
-    if (top == 0) {
-      tcp_ctx_free(c);
-      return false;
-    }
-    atomic_store_explicit(&g_tcp_pool_next[i], top, memory_order_relaxed);
-  } while (!atomic_compare_exchange_weak_explicit(&g_tcp_rest[w].top, &top, i + 2, memory_order_seq_cst, memory_order_relaxed));
-  struct kevent ev;
-  EV_SET(&ev, TCP_REST_IDENT, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
-  (void)kevent(atomic_load_explicit(&g_tcp_rest[w].kq, memory_order_seq_cst), &ev, 1, NULL, 0, NULL);
-  return true;
+  if (tcp_rest_put(w, c)) return true;
+  tcp_ctx_free(c);
+  return false;
+}
+
+/* An UPDATE is done (dns_update_queue.h; its thread calls this): the answer is sent, and the connection closed or given back to its worker, which reads on.  Meanwhile nothing was read from it, so what
+ * the client sent behind the update is answered after it.  A client that has gone does not matter: the update is done, the send fails */
+STATIC_TEST void tcp_update_answer(update_place_t *p, uint8_t *full, int len, bool keep) {
+  tcp_stream_ctx_t *const c = p->tcp;
+  const uint8_t *const res = full + sizeof(udp_ipc_t);
+  const ssize_t sent = len > 0 ? tcp_send_try(c->fd, res, (size_t)len) : 0;
+  const bool rest = len > 0 && sent >= 0 && sent < (ssize_t)len + 2;
+  if (rest) {
+    tcp_rest_keep(c, res, (size_t)len, (size_t)sent, !keep, p->tcp_limit_ms);
+  } else {
+    tcp_drop_message(c);                   /* (the message is over) */
+    c->idle_deadline_ms = dns_mono_ms() + p->tcp_limit_ms;
+  }
+  if (sent >= 0 && (rest || keep) && tcp_rest_put(p->tcp_w, c)) return;
+  if (rest) tcp_reset_on_close(c->fd);
+  close(c->fd);
+  dec_tcp_clients();
+  tcp_ctx_free(c);
 }
 
 /* The worker takes over the connections it was given, and watches them.  last: it leaves; nothing more is given to it */
@@ -2700,7 +2782,11 @@ STATIC_TEST size_t g_ipc_pack_max = UDP_IPC_PACK_DEFAULT;
 /* the send of ipc_send_frames(): sendmsg(2); a unit test puts a queue in its place that refuses a number of times (ipc_reply_flush()) */
 STATIC_TEST ssize_t (*g_ipc_sendmsg_fn)(int, const struct msghdr *, int) = sendmsg;
 
-/* One datagram of the frames iov[0 .. cnt): 0, or the errno (a datagram goes whole or not at all) */
+/* One datagram of the frames iov[0 .. cnt): 0, or the errno (a datagram goes whole or not at all).
+ * 0.8: without MSG_DONTWAIT.  The queue of a worker has other senders too: the asynchronous threads (forward and program zones), those of the dynamic updates and, for worker 0, the control thread.  With that flag a send does not
+ * wait for the send lock of the socket, which another one holds for some microseconds, and says EAGAIN (uipc_sosend_dgram(), soiolock(), FreeBSD 14 and 15): up to one in six did, and was taken for one
+ * that met a full queue.  Nothing else of such a send can wait: a full queue of a unix datagram socket is ENOBUFS at once, blocking or not, and the lock is never held by a thread that sleeps.  (The
+ * descriptor is non-blocking all the same: other kernels do wait for a full queue, and say EAGAIN then) */
 static int ipc_send_frames(int fd, struct iovec *iov, int cnt) {
   struct msghdr mh;
   memset(&mh, 0, sizeof(mh));
@@ -2708,7 +2794,7 @@ static int ipc_send_frames(int fd, struct iovec *iov, int cnt) {
   mh.msg_iovlen = cnt;
   ssize_t r;
   do {
-    r = g_ipc_sendmsg_fn(fd, &mh, MSG_DONTWAIT);
+    r = g_ipc_sendmsg_fn(fd, &mh, 0);
   } while (r < 0 && errno == EINTR);
   return r < 0 ? errno : 0;
 }
@@ -3382,17 +3468,16 @@ STATIC_TEST int async_io_admit(const async_io_task_t *t, int64_t now_ms, size_t 
   return ASYNC_ADMIT_OK;
 }
 
-/* The answer to a NOTIFY goes to the control thread, which matches it.  Never waits.  One that the queue does not take is lost like one that the network lost: the NOTIFY is sent again (5 s later by default), so
+/* The answer to a NOTIFY goes to the control thread, which matches it.  Never waits for room.  One that the queue does not take is lost like one that the network lost: the NOTIFY is sent again (5 s later by default), so
  * it is counted and said */
 STATIC_TEST void notify_answer_pass(const udp_ipc_t *m) {
-  /* (the workers share this end: a send that does not wait says EAGAIN also while another worker is inside one, for some microseconds; a full queue says ENOBUFS) */
-  int err = 0;
-  for (int i = 0; i < 64; i++) {
-    if (send(g_notify_resp_ipc[1], m, sizeof(udp_ipc_t) + (size_t)m->payload_len, MSG_DONTWAIT) >= 0) return;
-    err = errno;
-    if (err != EAGAIN) break;
-    sched_yield();
-  }
+  /* (the workers share this end: without MSG_DONTWAIT, see ipc_send_frames()) */
+  ssize_t r;
+  do {
+    r = send(g_notify_resp_ipc[1], m, sizeof(udp_ipc_t) + (size_t)m->payload_len, 0);
+  } while (r < 0 && errno == EINTR);
+  if (r >= 0) return;
+  const int err = errno;
   static _Atomic int64_t said;
   ipcd_add(IPCD_WNOTIFY_ANSWER, 1);
   if (dns_said_once_per(&said, dns_mono_ms(), 60000))
@@ -3497,6 +3582,39 @@ static void async_tcp_res_free_from(int first) {
   }
 }
 
+/* A UDP answer that no worker builds (an async thread, dns_update_queue.c): res_len octets of it behind room for the header at full, as process_dns_query() returned them; ipc is the header of the
+ * request.  Rate limit, logs and dnstap as in udp_one(); zone: that of an UPDATE, for its counters, else NULL.  Returns the length of the frame, 0: nothing is sent.  In the read section of the query: rrl_cfg points into the configuration */
+size_t udp_late_frame(uint8_t *full, const udp_ipc_t *ipc, int res_len, const char *client_ip, int client_port, const char *qname, uint16_t qtype, uint16_t qclass, bool has_edns, bool dnssec_ok,
+                      const rate_limit_config_t *rrl_cfg, zone_db_entry_t *zone) {
+  uint8_t *const res = full + sizeof(udp_ipc_t);
+  if (res_len <= 0) {
+    submit_unanswered_log(res_len, client_ip, client_port, qname, qclass, qtype, has_edns, dnssec_ok);
+    return 0;
+  }
+  bool slip = false;
+  const bool sent = qe_rrl_allows(&ipc->client_addr, res, (size_t)res_len, qname, qtype, qclass, rrl_cfg, &slip) || slip;
+  if (zone && slip) ZONE_OBS_ADD(zone, rrl_slipped, 1);
+  else if (zone && !sent) ZONE_OBS_ADD(zone, rrl_dropped, 1);
+  if (!sent) {
+    submit_response_log(LOG_ACT_DROP_RRL, client_ip, client_port, qname, qclass, qtype, (uint8_t)dns_response_rcode(res, (size_t)res_len), has_edns, dnssec_ok);
+    return 0;
+  }
+  if (slip) res_len = (int)dns_rrl_slip_response(res, (size_t)res_len, UDP_IPC_BUFFER_SIZE - sizeof(udp_ipc_t));      /* TC=1、質問と OPT だけ。署名付きの要求なら署名し直す (X-20) */
+  submit_response_log(LOG_ACT_SENT, client_ip, client_port, qname, qclass, qtype, (uint8_t)dns_response_rcode(res, (size_t)res_len), has_edns, dnssec_ok);
+  write_dnstap_event(NULL, 2 /*AUTH_RESPONSE*/, res, (size_t)res_len, &ipc->client_addr, ipc->addr_len, ipc->has_source_addr ? &ipc->source_addr : NULL, ipc->has_source_addr, IPPROTO_UDP);
+  udp_ipc_t *const h = (udp_ipc_t *)full;
+  *h = *ipc;
+  h->payload_len = (uint16_t)res_len;
+  return sizeof(udp_ipc_t) + (size_t)res_len;
+}
+
+/* ... and sent on fd, the queue of worker w to router f.  Not in a read section: a full queue is waited for, as the workers' batches are */
+static void udp_late_send(int fd, uint8_t *full, size_t len, int f, int w) {
+  if (len == 0) return;
+  struct iovec rv = { full, len };
+  if (ipc_reply_flush(fd, &rv, 1) == 0) async_seen_sent(f, w, ((const udp_ipc_t *)full)->sent_ms);
+}
+
 STATIC_TEST void *async_io_worker_func(void *arg) {
   dns_thread_namef("kd-aio", (unsigned)(uintptr_t)arg);
   int thread_idx = (int)(uintptr_t)arg;
@@ -3505,7 +3623,7 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
   }
   /* 0.7 review M-3: the log lines of this thread (events and kdns_syslog()) go to its ring, never to a write() here (an index past the rings, which
    * init_async_io_pool() does not make, keeps the thread without a sink) */
-  if (thread_idx < ASYNC_IO_POOL_SIZE && g_async_ev_rings[thread_idx].events) logev_set_thread_sink(async_event_sink, &g_async_ev_rings[thread_idx]);
+  if (thread_idx < ASYNC_IO_POOL_SIZE) async_ev_ring_use(thread_idx);
   compress_ctx_t thread_compress_ctx = {0};
   /* Rule 1 / D-04: the answer buffer of the TCP queries was taken by init_async_io_pool() before this thread started, and is freed when the thread
    * ends: never per query */
@@ -3560,43 +3678,9 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
       // rrl_cfg は設定の中を指し、submit_response_log() も設定を読むので、応答を組み立てるまで読み取り区間を保つ。
       // IPC への送出は区間の外で行う: 満杯のキューは IPC_REPLY_BUDGET_US まで待つので、区間の中で待つと
       // 待つ間ずっと全ライタの grace period (readers_safe()) を止める (TCP の送出と同じ)。
-      size_t send_len = 0;                                  /* octets of res_buf_full to send (udp_ipc_t + payload); 0: nothing */
-      if (res_len > 0) {
-        bool slip_triggered = false;
-        if (qe_rrl_allows(&task.ipc_hdr.client_addr, res_buf, (size_t)res_len, task.qname, task.qtype, task.qclass, rrl_cfg, &slip_triggered)) {
-          submit_response_log(LOG_ACT_SENT, task.client_ip, task.client_port, task.qname, task.qclass, task.qtype,
-                              (uint8_t)dns_response_rcode(res_buf, (size_t)res_len), task.has_edns, task.dnssec_ok);
-          write_dnstap_event(NULL, 2 /*AUTH_RESPONSE*/, res_buf, res_len,
-                             &task.client_addr, task.client_len,
-                             task.has_server_addr ? &task.server_addr : NULL, task.has_server_addr, IPPROTO_UDP);
-          udp_ipc_t *res_msg = (udp_ipc_t *)res_buf_full;
-          *res_msg = task.ipc_hdr;
-          res_msg->payload_len = res_len;
-          send_len = sizeof(udp_ipc_t) + (size_t)res_len;
-        } else if (slip_triggered) {
-          /* TC=1、質問と OPT だけ。署名付きの要求なら署名し直す (X-20) */
-          int qlen = (int)dns_rrl_slip_response(res_buf, (size_t)res_len, UDP_IPC_BUFFER_SIZE - sizeof(udp_ipc_t));
-          submit_response_log(LOG_ACT_SENT, task.client_ip, task.client_port, task.qname, task.qclass, task.qtype,
-                              (uint8_t)dns_response_rcode(res_buf, (size_t)qlen), task.has_edns, task.dnssec_ok);
-          write_dnstap_event(NULL, 2 /*AUTH_RESPONSE*/, res_buf, qlen,
-                             &task.client_addr, task.client_len,
-                             task.has_server_addr ? &task.server_addr : NULL, task.has_server_addr, IPPROTO_UDP);
-          udp_ipc_t *res_msg = (udp_ipc_t *)res_buf_full;
-          *res_msg = task.ipc_hdr;
-          res_msg->payload_len = qlen;
-          send_len = sizeof(udp_ipc_t) + (size_t)qlen;
-        } else {
-          submit_response_log(LOG_ACT_DROP_RRL, task.client_ip, task.client_port, task.qname,
-                              task.qclass, task.qtype, (uint8_t)dns_response_rcode(res_buf, (size_t)res_len), task.has_edns, task.dnssec_ok);
-        }
-      } else {
-        submit_unanswered_log(res_len, task.client_ip, task.client_port, task.qname, task.qclass, task.qtype, task.has_edns, task.dnssec_ok);
-      }
+      const size_t send_len = udp_late_frame(res_buf_full, &task.ipc_hdr, res_len, task.client_ip, task.client_port, task.qname, task.qtype, task.qclass, task.has_edns, task.dnssec_ok, rrl_cfg, NULL);
       rcu_slot_reader_exit(&g_async_io_rcu_ctxs[thread_idx]);
-      if (send_len > 0) {                                   /* (a full queue is waited for, as the workers' batches are: outside the read section) */
-        struct iovec rv = { res_buf_full, send_len };
-        if (ipc_reply_flush(task.active_fd, &rv, 1) == 0) async_seen_sent(task.rf, task.rw, ((const udp_ipc_t *)res_buf_full)->sent_ms);
-      }
+      udp_late_send(task.active_fd, res_buf_full, send_len, task.rf, task.rw);
       release_zone_snapshot(task.snap);
       t_async_deadline_ms = 0;
       if (t_async_late) async_drop_note(ASYNC_ADMIT_LATE, task.rw);
@@ -3609,14 +3693,11 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
       query_set_client_addr(&task.client_addr);
       query_set_local_addr(task.has_server_addr ? &task.server_addr : NULL);   /* allow-query-on */
       if (task.is_tls) edns_resp_transport(true, task.pad);
-      if (task.update_at) {
-        task.snap = acquire_retained_zone_snapshot();
-        tsig_received_at(task.update_at);
-      }
+
       int res_len = process_dns_query(task.req_buf, task.req_len, tcp_res, 65535,
                                       task.qname, task.qtype, task.client_ip,
                                       &thread_compress_ctx, true, NULL, task.snap);
-      if (task.update_at) tsig_received_at(0);
+
       if (task.is_tls) edns_resp_transport(false, false);
       free(task.req_buf);
       // submit_response_log() は設定を読むので読み取り区間の中で呼ぶ。
@@ -3653,7 +3734,7 @@ STATIC_TEST void *async_io_worker_func(void *arg) {
       t_async_late = false;
       if (t_async_capped) async_drop_note(ASYNC_ADMIT_CAP, task.rw);   /* 0.8 A2: past program-max-waiting (the plugin has been named in the log) */
       t_async_capped = false;
-      if (!task.update_at) async_svc_note((uint32_t)(monotonic_ms() - t_take));      /* (an update of a large zone takes seconds and says nothing about the queries that wait: one runs at a time, on one thread of ASYNC_IO_POOL_SIZE) */
+      async_svc_note((uint32_t)(monotonic_ms() - t_take));
     }
   }
   async_tcp_res_free(tcp_res);
@@ -3673,15 +3754,9 @@ bool init_async_io_pool(void) {
   pthread_cond_init(&g_async_io_pool.cond_not_empty, NULL);
   g_async_io_pool.running = true;
   for (int i = 0; i < ASYNC_IO_POOL_SIZE; i++) {   /* 0.7 review M-3: the event rings of the threads, before the threads (never freed: they live as long as the process) */
-    qlog_ring_t *r = &g_async_ev_rings[i];
-    if (!r->events) {
-      r->events = calloc(ASYNC_EV_RING_SIZE, sizeof(qlog_event_t));
-      if (!r->events) {
-        syslog(LOG_ERR, "[Backend] Failed to allocate the event ring of async I/O thread %d", i);
-        return false;
-      }
-      r->size = ASYNC_EV_RING_SIZE;
-      r->mask = ASYNC_EV_RING_SIZE - 1;
+    if (!async_ev_ring_make(i)) {
+      syslog(LOG_ERR, "[Backend] Failed to allocate the event ring of async I/O thread %d", i);
+      return false;
     }
   }
   for (int i = 0; i < ASYNC_IO_POOL_SIZE; i++) {   /* the TCP answer buffers of the threads, before the threads: out of memory stops the start, as a thread that cannot start does */
@@ -4276,6 +4351,39 @@ bool worker_attach_try_nf(const view_snapshot_t *view, const zref_t *pel, int wi
 }
 
 
+/* The answer of an UPDATE that came over UDP goes to its client over the queue of the worker that read it (dns_update_queue.h; its thread calls this) */
+STATIC_TEST void udp_update_answer(update_place_t *p, uint8_t *full, int len, bool keep) {
+  (void)len, (void)keep;
+  t_ipcw_worker = p->udp_w;                /* (a reply that is dropped counts for that worker, ipcw_add()) */
+  udp_late_send(p->udp_fd, full, p->udp_frame, p->udp_f, p->udp_w);
+}
+
+/* 0.8: an UPDATE over UDP that may be done: a place in the queue, with a copy of the datagram.  When all places are taken it is dropped (counted and logged there) */
+static __attribute__((noinline)) void udp_update(const udp_pass_t *w, const udp_ipc_t *ipc, const uint8_t *req, size_t len, const char *qname, const char *client_ip, int client_port, bool has_edns,
+                                                 bool dnssec_ok) {
+  update_place_t *const u = len <= sizeof(u->own_msg) ? update_place(qname, client_ip, client_port) : NULL;      /* (never larger: UPDATE_OWN_MAX is what a router reads) */
+  if (!u) return;
+  memcpy(u->own_msg, req, len);
+  u->msg = u->own_msg;
+  u->len = len;
+  u->udp = true;
+  u->udp_ipc = *ipc;
+  u->udp_fd = w->active_fd;
+  u->udp_f = reply_router_of(w->worker_idx, w->active_fd);
+  u->udp_w = w->worker_idx;
+  msg_peer_t *const peer = &u->own_peer;
+  strlcpy(peer->client_ip, client_ip, sizeof(peer->client_ip));
+  peer->client_len = udp_ipc_addr_len(ipc);
+  memcpy(&peer->client_addr, &ipc->client_addr, peer->client_len);
+  peer->has_server_addr = ipc->has_source_addr;
+  if (ipc->has_source_addr) memcpy(&peer->server_addr, &ipc->source_addr, sizeof(ipc->source_addr));
+  u->peer = peer;
+  u->has_edns = has_edns;
+  u->dnssec_ok = dnssec_ok;
+  u->answer = udp_update_answer;
+  update_queue(u);
+}
+
 /* One request of the UDP loop of the worker, from the question to the answer in the batch of datagrams to send (or the park table: a zone that
  * is in the directory without its data parks the query).  The first pass and the second one, after a wake-up or a time-out, are the same
  * code: w->woken says which.  C1-f: the CALLER holds the read section (rcu_reader_enter() once per batch of up to UDP_BATCH_SIZE requests, or for the
@@ -4596,6 +4704,8 @@ STATIC_TEST void udp_one(udp_pass_t *w, udp_ipc_t *ipc_msg, uint8_t *req_buf, ss
                 w->n_tx = 0;
                 rcu_reader_enter(ctx);                /* (the rest of the batch goes on in a section) */
               }
+            } else if (res_len == DNS_UPDATE_PASSED) {
+              udp_update(w, ipc_msg, req_buf, (size_t)payload_received, qname, client_ip, client_port, has_edns, dnssec_ok);
             } else {
               if (rlog_enabled) {
                 submit_response_log(LOG_ACT_DROP_MALFORMED, client_ip, client_port, "<malformed>", 
@@ -5542,6 +5652,7 @@ void *worker_thread_func(void *arg) {
   /* udp-receive backend (B3 phase 2): this worker's own UDP sockets, one per listen address (receive only: the Backend limited them before the threads
    * started).  A socket that is not watched would keep its share of the clients unanswered: the start fails instead (X-33) */
   const int be_reply_fd = g_be_udp_count > 0 && g_num_frontend_routers > 0 ? g_ipc_fds[be_udp_reply_router(w, g_num_frontend_routers)][w][1] : -1;
+  update_who(UPDATE_HANDED_OVER);              /* (0.8: dns_update_queue.h) */
   t_reply_seq_on = true;                       /* (0.7 depth-bounded admission: this thread's reply frames are numbered, ipc_reply_flush()) */
   t_ipcw_worker = w;                           /* (the per-worker drop counters, ipcw_add()) */
   for (int a = 0; a < g_be_udp_count; a++) {
@@ -5906,7 +6017,7 @@ process_tcp_client: ;
            * in ev_list is judged against idle_deadline_ms like any early one (above).  The paths that leave without that EV_ADD close the
            * connection (tcp_client_close() deletes the timer), hand it to a thread (which deletes it first) or park it (the timer handler skips it). */
           int answer_len = 0;
-          async_io_task_t task;               /* (written for MSG_TAKEN only) */
+          async_io_task_t task;               /* (written for MSG_TAKEN and MSG_UPDATE only) */
           const msg_out_t out = msg_serve(&env, &ctx_tcp->peer, &ctx_tcp->st, msg, msg_len, resumed, &answer_len, &task, MSG_TCP);
           if (out == MSG_ANSWER || out == MSG_ANSWER_CLOSE) {
             const bool last = out == MSG_ANSWER_CLOSE;
@@ -5932,12 +6043,21 @@ process_tcp_client: ;
             tcp_client_forget(client_fd, ctx_tcp, ev_list, i, n_events);
             client_closed = true;
             break;
+          } else if (out == MSG_UPDATE) {
+            /* the context goes along: the message stays in its buffer (tcp_update_answer()) */
+            tcp_hold(ctx_tcp, false);
+            tcp_client_unwatch(kq, client_fd);
+            tcp_client_not_ours(client_fd, ctx_tcp, ev_list, i, n_events);
+            task.update->tcp = ctx_tcp;
+            task.update->tcp_w = w;
+            task.update->tcp_limit_ms = tcp_idle_ms;
+            task.update->answer = tcp_update_answer;
+            update_queue(task.update);
+            client_closed = true;
+            break;
           } else if (out == MSG_TAKEN) {
             tcp_hold(ctx_tcp, false);
-            struct kevent ev_del_syn[2];
-            EV_SET(&ev_del_syn[0], client_fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
-            EV_SET(&ev_del_syn[1], client_fd, EVFILT_TIMER, EV_DELETE, 0, 0, NULL);
-            kevent(kq, ev_del_syn, 2, NULL, 0, NULL);
+            tcp_client_unwatch(kq, client_fd);
             task.tcp_send_limit_ms = tcp_idle_ms;
             task.tcp_w = (int16_t)w;
             task.client_fd = client_fd;
@@ -7203,6 +7323,8 @@ STATIC_TEST void backend_sig_handler(int sig, siginfo_t *si, void *uc) {
   backend_profile_flush();
   _exit(0);
 }
+/* A SIGTERM / SIGINT has come, or the manager has ended: the control thread stops the server as soon as it is back in its loop */
+bool backend_is_to_stop(void) { return atomic_load_explicit(&g_backend_should_exit, memory_order_acquire) || atomic_load_explicit(&g_manager_ended, memory_order_acquire); }
 
 /* P5: バックエンドの SIGHUP。保留させるためだけのハンドラ (sighup_from_manager())。SIG_IGN だと届いた時点で捨てられて
  * 送信元が取り出せず、SIG_DFL だとブロックしていないスレッドに届いたときにプロセスが終わる。全スレッドがブロックして
@@ -7224,6 +7346,7 @@ __attribute__((noreturn)) void backend_shutdown(int code) {
   }
   if (code == 0) backend_note_stop();
   syslog(LOG_NOTICE, "[Backend] Shutting down");
+  long_work_hurry();                     // 0.8: an update that is being done does not pause any more (the store waits for the readers before it closes)
   dnstap_shutdown(DNSTAP_SHUTDOWN_WAIT_MS);
   qlog_report_dropped(true);             // what the query log and the response log are missing since their last lines about it
   resp_log_report_dropped();
@@ -9160,6 +9283,11 @@ int main(int argc, char **argv) {
   // O-15: ここから先はスレッドが動いているので、致命的なエラーは backend_exit() (_exit) で終える
   if (!init_async_io_pool()) {
     fprintf(stderr, "[ERROR] [Backend] Failed to start the async I/O threads; aborting startup\n");
+    backend_exit(EXIT_FAILURE);
+  }
+  if (!update_queue_start(num_workers)) {
+    syslog(LOG_ERR, "[Backend] Failed to start the threads for dynamic updates; aborting startup");
+    fprintf(stderr, "[ERROR] [Backend] Failed to start the threads for dynamic updates; aborting startup\n");
     backend_exit(EXIT_FAILURE);
   }
   if (!tcp_pool_init()) { /* D-04 */

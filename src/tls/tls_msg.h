@@ -111,7 +111,7 @@ typedef struct {
   _Atomic uint64_t late_answers;           /* answers dropped: their connection was gone */
   _Atomic uint64_t link_broken;            /* links given up because the other side broke a rule or stood still */
   _Atomic uint64_t channel_full;           /* connections closed because karidns-tls did not take them in time */
-  _Atomic uint64_t updates_refused;        /* dynamic updates answered with SERVFAIL: they had passed the checks and were not done */
+  _Atomic uint64_t updates_refused;        /* dynamic updates answered with SERVFAIL: they had passed the checks, and 4 others of their connection waited */
 } tls_shm_t;
 /* layout: end */
 

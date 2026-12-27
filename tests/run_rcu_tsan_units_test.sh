@@ -11,7 +11,7 @@
 #   test_tls_bell-tsan (the link between the Backend and karidns-tls: both sides with their real loops, as threads);
 #   test_tls_peer-tsan (the places for connections to primaries and NOTIFY targets: many threads while the link changes);
 #   test_tls_client-tsan (karidns-tls in that role, with the threads of the Backend and its servers);
-#   test_tls_proxy-tsan (karidns-tls, its Backend and its clients as threads), test_tls_msg-tsan (kd-tls with the asynchronous threads, the ingest thread and the manager);
+#   test_tls_proxy-tsan (karidns-tls, its Backend and its clients as threads), test_tls_msg-tsan (kd-tls with the asynchronous threads, the ingest thread and the manager), test_update_queue-tsan (the queue of the dynamic updates);
 #   test_zone_sign-tsan and karidns-signzone-tsan (the signing threads of the zone signer, docs/karidns-signzone.md --threads: the unit test, and a
 #   zone of a few thousand RRsets signed by `karidns-signzone sign --threads 8` and checked by `verify`).
 # A test of its own (0.6.2) so that it runs next to the other tests: the servers half stays "serial" (tests/run_all_suite.sh).
@@ -76,7 +76,7 @@ run_unit test_zone_dir-tsan "inconsistencies"
 
 # part 1c (D1a milestone 2): the park table, the wake and fetch rings, workers and the ingest thread; the Backend side of the fetch stream
 # with the real ingest thread; a worker parking and answering a UDP query
-for t in test_park test_db_fetch test_park_worker test_db_stream test_pdns_reader test_db_registry test_server_core test_xfr_store test_store test_response_cache test_said_once test_child_sup test_tls test_tls_bell test_tls_peer test_tls_client test_tls_proxy test_tls_msg; do
+for t in test_park test_db_fetch test_park_worker test_db_stream test_pdns_reader test_db_registry test_server_core test_xfr_store test_store test_response_cache test_said_once test_child_sup test_tls test_tls_bell test_tls_peer test_tls_client test_tls_proxy test_tls_msg test_update_queue; do
     echo "--- part 1c: ${t}-tsan"
     run_unit "${t}-tsan" "checks,"
 done

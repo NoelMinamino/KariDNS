@@ -29,6 +29,7 @@
 #include "dns_axfr_ixfr.h"
 #include "dns_utils.h"
 #include "test_zone_slots.h"
+#include "update_prescan_prop.h"
 
 // Mock globals needed by server internal dependencies
 _Atomic int g_control_kq = -1;
@@ -3569,8 +3570,123 @@ static void test_update_policy_pipeline(void) {
 
 #include "notify_tls_cases.h"
 
+/* 0.8: the prescan of an UPDATE under an update-policy, against what applies it: random messages, good and broken ones, and each cut at every octet */
+static uint32_t prescan_rnd(uint32_t n) {
+    static uint32_t seed = 20261226;
+    seed = seed * 1103515245u + 12345u;
+    return (seed >> 16) % n;
+}
+/* A worker makes the prescan: no memory for it, whatever the message (hard rule 1).  FreeBSD says how much this thread has asked for so far */
+#if defined(__FreeBSD__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if defined(__has_feature)
+#if !__has_feature(address_sanitizer) && !__has_feature(thread_sanitizer) && !__has_feature(memory_sanitizer)
+#define COUNTS_MEMORY 1
+#endif
+#endif
+#endif
+#ifdef COUNTS_MEMORY
+#include <malloc_np.h>
+static uint64_t memory_asked_for(void) {
+    uint64_t v = 0;
+    size_t l = sizeof(v);
+    assert(mallctl("thread.allocated", &v, &l, NULL, 0) == 0);
+    return v;
+}
+#else
+static uint64_t memory_asked_for(void) { return 0; }
+#endif
+static void prescan_without_memory(zone_db_entry_t *entry, const update_policy_t *pol) {
+    enum { RRS = 1000 };
+    static uint8_t m[65535];
+    static const uint8_t head[] = { 0, 1, 5 << 3, 0, 0, 1, 0, 0, RRS >> 8, RRS & 255, 0, 0, 3, 'u', 'p', 'd', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0, 0, 6, 0, 1 };
+    for (int last = 0; last < 3; last++) {      /* 1,000 HTTPS, whose names are written out for the check (dns_rdata_message_form()), with a compressed one.  All good; the last one an A of one octet; a name in the second one that points at itself */
+        size_t o = sizeof(head);
+        memcpy(m, head, o);
+        for (int i = 0; i < RRS; i++) {
+            const uint8_t rr[] = { 1, 'a', 0xc0, 12, 0, (uint8_t)(last == 1 && i == RRS - 1 ? 1 : 65), 0, 1, 0, 0, 1, 44, 0, (uint8_t)(last == 1 && i == RRS - 1 ? 1 : 4), 0, 10, 0xc0, (uint8_t)(last == 2 && i == 1 ? sizeof(head) + 18 + 16 : 12) };
+            const size_t n = last == 1 && i == RRS - 1 ? sizeof(rr) - 3 : sizeof(rr);
+            memcpy(m + o, rr, n);
+            o += n;
+        }
+        update_result_t res;
+        const uint64_t before = memory_asked_for();
+        const int rc = update_prescan(m, o, entry, pol, "other", &res);
+        const uint64_t asked = memory_asked_for() - before;
+        if (asked) fprintf(stderr, "  %llu octets asked for\n", (unsigned long long)asked);
+        assert(asked == 0 && rc == (last ? 1 : 5));
+        assert(prescan_compare(entry, pol, "other", m, o) == rc);
+    }
+}
+static void test_update_prescan(void) {
+    printf("[TEST] Dynamic Update: the prescan of the policy says what the update would...\n");
+    static const char zone[] = "$ORIGIN upd.example.\n$TTL 300\n$LOCATION-TAG in 192.0.2.0/24\n@ IN SOA ns1 h 100 3600 600 86400 60\n@ IN NS ns1\nns1 IN A 192.0.2.1\na IN A 192.0.2.30\n"
+                               "both IN A 192.0.2.31\nboth IN TXT \"x\"\n$LOCATION in\ntag IN TXT \"in\"\n$LOCATION\ntag IN A 192.0.2.32\n";
+    zone_db_entry_t entry;
+    memset(&entry, 0, sizeof(entry));
+    entry.domain = UZ;
+    entry.view_name = "default";
+    zone_arena_t *const z = test_zone_slot(&entry, 0);
+    upd_load_text(z, zone);
+    atomic_store_explicit(&entry.rcu.active, &z->ver, memory_order_release);
+    update_policy_t *const pol = calloc(1, sizeof(*pol));
+    assert(pol);
+    pol->count = 1;                        /* grant upd zonesub A; */
+    pol->rules[0].grant = true;
+    pol->rules[0].mtype = UPD_SUBDOMAIN;
+    snprintf(pol->rules[0].identity, sizeof(pol->rules[0].identity), "upd");
+    snprintf(pol->rules[0].name, sizeof(pol->rules[0].name), "%s", UZ);
+    pol->rules[0].ntypes = 1;
+    pol->rules[0].types[0] = 1;
+
+    static const struct { const char *name; uint16_t type, cls; uint32_t ttl; const char *rd; uint16_t rdlen; int upd, other; } P[] = {       /* what the key `upd` is told, and one without a grant */
+        { "a." UZ, 1, 1, 300, "\xc0\0\2\1", 4, 0, 5 }, { "a." UZ, 16, 1, 300, "\1x", 2, 5, 5 }, { "a." UZ, 1, 255, 0, "", 0, 0, 5 }, { "a." UZ, 1, 254, 0, "\xc0\0\2\1", 4, 0, 5 },
+        { "a." UZ, 255, 255, 0, "", 0, 0, 5 }, { "both." UZ, 255, 255, 0, "", 0, 5, 5 }, { "tag." UZ, 255, 255, 0, "", 0, 0, 5 }, { "none." UZ, 255, 255, 0, "", 0, 0, 0 },
+        { "a.other.", 1, 1, 300, "\xc0\0\2\1", 4, 10, 10 }, { "a." UZ, 255, 1, 300, "", 0, 1, 1 }, { "a." UZ, 255, 254, 0, "", 0, 1, 1 }, { "a." UZ, 1, 255, 5, "", 0, 1, 1 },
+        { "a." UZ, 1, 255, 0, "x", 1, 1, 1 }, { "a." UZ, 1, 254, 5, "\xc0\0\2\1", 4, 1, 1 }, { "a." UZ, 1, 3, 0, "\xc0\0\2\1", 4, 1, 1 }, { "a." UZ, 1, 1, 300, "\xc0\0\2", 3, 0, 1 },
+    };
+    upd_msg_t m;
+    for (size_t i = 0; i < sizeof(P) / sizeof(P[0]); i++) {
+        upd_begin(&m);
+        upd_rr(&m, false, P[i].name, P[i].type, P[i].cls, P[i].ttl, (const uint8_t *)P[i].rd, P[i].rdlen);
+        const int u = prescan_compare(&entry, pol, "upd", m.b, m.len), o = prescan_compare(&entry, pol, "other", m.b, m.len);
+        if (u != P[i].upd || o != P[i].other) fprintf(stderr, "  %zu %s type %u class %u: %d, %d; want %d, %d\n", i, P[i].name, P[i].type, P[i].cls, u, o, P[i].upd, P[i].other);
+        assert(u == P[i].upd && o == P[i].other);
+    }
+    upd_begin(&m);                         /* a prerequisite that fails tells a key without a grant nothing */
+    upd_rr(&m, true, "none." UZ, 255, 255, 0, NULL, 0);
+    upd_rr(&m, false, "a." UZ, 1, 255, 0, NULL, 0);
+    assert(prescan_compare(&entry, pol, "other", m.b, m.len) == 5 && prescan_compare(&entry, pol, "upd", m.b, m.len) == 0);
+
+    prescan_without_memory(&entry, pol);
+
+    static const char *const N[] = { UZ, "a." UZ, "both." UZ, "tag." UZ, "none." UZ, "ns1." UZ, "x.other.", "." };
+    static const uint16_t T[] = { 1, 1, 1, 16, 2, 6, 255, 255, 252, 41, 50, 0 }, C[] = { 1, 1, 255, 255, 254, 3 };
+    static const uint8_t rd[] = { 1, 'x', 0, 2, 0, 0, 0, 0 };
+
+    unsigned seen[16] = {0};
+    for (int i = 0; i < 60000; i++) {
+        upd_begin(&m);
+        const size_t head = m.len;
+        const int npre = prescan_rnd(4) == 0, nupd = 1 + (int)prescan_rnd(3);
+        for (int k = 0; k < npre + nupd; k++) {
+            const uint16_t t = T[prescan_rnd(12)], c = C[prescan_rnd(6)];
+            upd_rr(&m, k < npre, N[prescan_rnd(8)], t, c, prescan_rnd(8) ? (c == 1 && k >= npre ? 300 : 0) : 7, rd, (uint16_t)(prescan_rnd(10) == 0 ? prescan_rnd(8) : c == 255 ? 0 : t == 1 ? 4 : t == 16 ? 2 : prescan_rnd(8)));
+        }
+        if (prescan_rnd(3) == 0) m.b[head + prescan_rnd((uint32_t)(m.len - head))] = (uint8_t)prescan_rnd(256);
+        if (prescan_rnd(3) == 0) m.len = head + prescan_rnd((uint32_t)(m.len - head) + 1);
+        const int r = prescan_compare(&entry, pol, prescan_rnd(3) ? "upd" : "other", m.b, m.len);
+        assert(r >= 0 && r < 16);
+        seen[r]++;
+    }
+    printf("  random messages: %u nothing against it, %u FORMERR, %u SERVFAIL, %u REFUSED, %u NOTZONE\n", seen[0], seen[1], seen[2], seen[5], seen[10]);
+    assert(seen[0] > 1000 && seen[1] > 1000 && seen[5] > 1000 && seen[10] > 1000 && seen[0] + seen[1] + seen[2] + seen[5] + seen[10] == 60000);
+    free(pol);
+    test_entry_release(&entry);
+}
+
 int main(void) {
     printf("=== Starting Dynamic Update Engine Unit Tests ===\n");
+    test_update_prescan();
     test_serial_update_methods();
     test_update_policy_pipeline();
     test_bump_soa_serial();

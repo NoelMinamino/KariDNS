@@ -7,6 +7,7 @@
 #include <sys/socket.h>
 #include <time.h>
 #include "dns_server_internal.h"
+#include "dns_update_apply.h"
 
 uint32_t bump_soa_serial_in_arena(zone_arena_t *arena, const char *zone_name);
 /* The serial an UPDATE gives a zone (serial-update-method, BIND dns_update_soaserial()); method is SUM_* (dns_config_parser.h), now the clock */
@@ -19,11 +20,21 @@ int handle_dynamic_update(const uint8_t *req, size_t req_len,
                           const char *client_ip,
                           const char *matched_key_name);
 
-/* 0.8 A3: the calling thread changes no zone, from here on.  An UPDATE that has passed every check there (TSIG, zone, allow-query, allow-update or update-policy) is answered SERVFAIL, and
- * update_passed() says so once: the caller sees to it that another thread does it, where all is checked again.  For the thread of DNS over TLS (dns_tls_msg.c), which every connection waits
- * for: an UPDATE builds the whole next version of its zone */
-void update_not_here(void);
-bool update_is_not_here(void);
+/* 0.8: who does an UPDATE that has passed every check (TSIG, zone, allow-query, allow-update or update-policy).  It builds the whole next version of its zone, and the threads that answer queries
+ * have others who wait for them; another thread does it then, and checks it all again.  A setting of the calling thread:
+ * UPDATE_HERE         this thread (the threads of dns_update_queue.h, and every thread that does not say otherwise)
+ * UPDATE_HANDED_OVER  the workers and the thread of DNS over TLS: process_dns_query*() returns DNS_UPDATE_PASSED, nothing is written
+ * UPDATE_REFUSED      it is answered SERVFAIL, and update_passed() says so once: an update that has waited too long for its turn, and one over TLS whose connection has too many that wait (dns_tls_msg.c) */
+typedef enum { UPDATE_HERE = 0, UPDATE_HANDED_OVER, UPDATE_REFUSED } update_who_t;
+void update_who(update_who_t who);
+#define DNS_UPDATE_PASSED (-4)             /* (beside DNS_NR_DROP, dns_query_engine.h) */
+#define DNS_UPDATE_NO_ZONE (-5)            /* process_dns_update_again() */
+
+/* update_policy_prescan() (dns_update_apply.h) with the version of the zone that is served; in a read section.  And the line of the log about an UPDATE that is refused */
+int update_prescan(const uint8_t *req, size_t req_len, zone_db_entry_t *entry, const update_policy_t *pol, const char *signer, update_result_t *res);
+void update_log_failure(const zone_db_entry_t *entry, const char *client_ip, int rcode, const update_result_t *res);
+bool update_is_not_here(void);             /* not UPDATE_HERE */
+bool update_is_handed_over(void);
 bool update_passed(void);
 
 #endif /* DNS_DYNAMIC_UPDATE_H */
