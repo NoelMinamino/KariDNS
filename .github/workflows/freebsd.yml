@@ -289,6 +289,7 @@ jobs:
             # tests that share a resource (the PostgreSQL server) one after the other, each test with its own log, which is printed
             # in full when the test fails.  The coverage sweeps are not part of unit-tests (the coverage job runs them).
             # The test binaries were built by the job build (stdin from /dev/null: no test may block reading the VM session's stdin).
+            sh .github/scripts/ci_loopback_queue.sh
             sh tests/run_all_suite.sh -j 4 --test-timeout 1200 --full-log --pg-clusters -c unit -e coverage_sweep < /dev/null
             echo "::endgroup::"
 
@@ -414,6 +415,7 @@ jobs:
 
             echo "::group::🧵 [TSan] run_rcu_tsan_units_test (the lock-free units and the signing threads of karidns-signzone), run_rcu_tsan_test (one after the other: the server half has time bounds)"
             # --skip-allow: a part that SKIPs (not root, no SQLite3, a missing -tsan build) fails the job; tests/ci_skip_allow.txt names the two parts that cannot run here
+            sh .github/scripts/ci_loopback_queue.sh
             sh ./tests/run_all_suite.sh -j 1 --test-timeout 1500 --full-log --skip-allow tests/ci_skip_allow.txt --tests run_rcu_tsan_units_test,run_rcu_tsan_test < /dev/null
             # the log of a passing test is not printed: the parts that ran
             grep -h -E '^--- part|^PASS: no ThreadSanitizer report|^karidns-signzone: signed' tests/.test_logs/test_*.log || true
@@ -520,6 +522,7 @@ jobs:
               run_zone_oom_partial_load_test,run_zone_type_secondary_test,\
               run_dnsqps_test,run_dnsqps_karidns_test,run_dnsqps_netmap_test,run_dnsqps_tls_test,run_dnsswarm_test"
             export DNSQPS_TEST_REQUIRE=1   # tests/run_dnsqps_netmap_test.sh: a SKIP (no /dev/netmap) must fail here
+            sh .github/scripts/ci_loopback_queue.sh
             sh ./tests/run_all_suite.sh -j 4 --test-timeout 1200 --full-log --pg-clusters --tests "$FUNC_TESTS" < /dev/null
             # the log of a passing test is not printed: show what tests/run_dnsqps_karidns_test.sh checked, and fail when it never reached its PASS line (a SKIP or a short circuit)
             grep -h -E '^ok: (query file|generated mode|option sets|per-line options)|^PASS: dnsqps against karidns' tests/.test_logs/test_*.log || true
@@ -661,6 +664,7 @@ jobs:
 
             echo "::group::🌐 [Browser] the tests of the category gui, one after the other (a Firefox each; the memory of the VM)"
             # --fail-on-skip: a test that exits 0 but prints a SKIP line fails the job
+            sh .github/scripts/ci_loopback_queue.sh
             sh ./tests/run_all_suite.sh -j 1 --test-timeout 600 --full-log --fail-on-skip --only-gui < /dev/null
             echo "::endgroup::"
 
