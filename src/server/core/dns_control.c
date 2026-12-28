@@ -872,6 +872,34 @@ STATIC_TEST bool notify_zone_by_name(const char *view, const char *zone) {
 #ifdef KARIDNS_UNIT_TEST
 void (*ctl_test_notify_tick_hook)(void);                /* after the look at the mark, before what is done about it */
 #endif
+/* The zones whose mark was seen while there was no room to send (notify_room()): looked at again as soon as there is, in their order.  A walk of every zone finds the marks too, but only once a second (it is long
+ * with many zones), and what it could send then was the limit instead of notify-rate: 44 zones a second over TCP or TLS.  Only names, and the mark stays: a zone that is gone, or was notified meanwhile, is passed
+ * over.  The control thread only */
+#define NOTIFY_MARKED_MAX 32768
+typedef struct notify_marked { struct notify_marked *next; const char *zone; char view[]; } notify_marked_t;      /* view, NUL, zone, NUL */
+static notify_marked_t *g_marked, **g_marked_end = &g_marked;
+static int g_nmarked;
+static void notify_marked_drop(void) {
+  notify_marked_t *const m = g_marked;
+  if (!(g_marked = m->next)) g_marked_end = &g_marked;
+  g_nmarked--;
+  free(m);
+}
+/* false: too many, or no memory: the next walk finds it */
+static bool notify_marked_add(const zone_db_entry_t *entry) {
+  const char *const view = zone_vname(entry);
+  const size_t nv = strlen(view) + 1, nz = strlen(entry->domain) + 1;
+  notify_marked_t *const m = g_nmarked < NOTIFY_MARKED_MAX ? malloc(sizeof(*m) + nv + nz) : NULL;
+  if (!m) return false;
+  memcpy(m->view, view, nv);
+  m->zone = memcpy(m->view + nv, entry->domain, nz);
+  m->next = NULL;
+  *g_marked_end = m;
+  g_marked_end = &m->next;
+  g_nmarked++;
+  return true;
+}
+
 /* karictl notify: the NOTIFYs of the zone in memory go before all that wait for their turn.  false: notify-delay is not over, they go when it is */
 bool notify_entry_first(zone_db_entry_t *entry) {
   const dbreg_notify_claim_t c = dbreg_notify_claim(entry, time(NULL), true);
@@ -888,7 +916,7 @@ static void notify_entry(zone_db_entry_t *entry, time_t now, bool request) {
   if (!room && entry->source == ZONE_SRC_DB && dbreg_notify_later(entry, zone_vname(entry), entry->domain)) return;      /* (the table has it, not the mark: no walk of every zone in each tick until there is room) */
   if (!room) {
     if (request) atomic_store_explicit(&entry->notify_now, true, memory_order_release);
-    atomic_store_explicit(&g_zone_notify_delayed, true, memory_order_release);
+    if (!notify_marked_add(entry)) atomic_store_explicit(&g_zone_notify_delayed, true, memory_order_release);
     return;
   }
   const dbreg_notify_claim_t c = dbreg_notify_claim(entry, now, request);
@@ -945,7 +973,19 @@ static bool notify_queued(const char *view, const char *zone, time_t now, zdir_a
   return true;
 }
 
-/* The NOTIFYs that wait in the ring and in the table, as many as notify-rate and the answers that are awaited leave room for (a zone in memory of the ring goes on to the table when there is none: the ring keeps a
+/* The first of the zones that wait with their mark */
+static void notify_marked_next(time_t now) {
+  rcu_aux_read_lock();
+  zone_db_snapshot_t *snap = acquire_retained_zone_snapshot();
+  view_snapshot_t *v = snap ? snapshot_find_view(snap, g_marked->view) : NULL;
+  zref_t zr;
+  if (v && zref_find_exact(v, g_marked->zone, &zr) && zr.entry) tick_manual_notify(zr.entry, now);      /* (there is room: it does not come back) */
+  if (snap) release_zone_snapshot(snap);
+  rcu_aux_read_unlock();
+  notify_marked_drop();
+}
+
+/* The NOTIFYs that wait in the ring, in the table and with their mark, as many as notify-rate and the answers that are awaited leave room for (a zone in memory of the ring goes on to the table when there is none: the ring keeps a
  * zone in memory).  At every tick, and when answers have made room. */
 static bool g_notify_more;                                /* the last call left NOTIFYs that are due */
 static void control_notify_send(time_t now) {
@@ -960,16 +1000,23 @@ static void control_notify_send(time_t now) {
   }
   zdir_apex_t *ap;
   zone_ext_shared_t *sh;
-  for (int n = 0; n < 1024; n++) {
+  bool table = true;                                      /* by turns: neither the table nor the marked ones wait for the end of the others */
+  for (int n = 0; n < 1024 && (table || g_marked); n++) {
     if (!notify_room(now)) {
       g_notify_more = true;
-      break;
+      return;
     }
-    if (!dbreg_notify_due(now, view, sizeof(view), zone, sizeof(zone), &ap, &sh)) break;
-    (void)notify_queued(view, zone, now, ap, sh);
-    free(ap);
-    zone_ext_shared_unref(sh);
+    if (g_marked && (n & 1 || !table)) {
+      notify_marked_next(now);
+    } else if ((table = dbreg_notify_due(now, view, sizeof(view), zone, sizeof(zone), &ap, &sh)) != false) {
+      (void)notify_queued(view, zone, now, ap, sh);
+      free(ap);
+      zone_ext_shared_unref(sh);
+    }
   }
+  if (!table && !g_marked) return;
+  g_notify_more = true;                                   /* (so many in one turn: the other events first, and then the next ones) */
+  notify_wake();
 }
 
 /* The zones of the store whose NOTIFY found no place in the table (dbreg_notify_owed_next()): while the table has room again, as many of them each tick as it has places for and as notify-rate lets go in the time (64 at
@@ -1850,6 +1897,7 @@ void *control_thread_func(void *arg) {
               if (atomic_exchange_explicit(&g_zone_notify_delayed, false, memory_order_acq_rel)) walk_all = true;      /* (the walk sets it again for what still waits.  An exchange: a mark made before the flag is seen by the walk, one after it finds the flag down and puts it up) */
               if (walk_all) walked = now;
             }
+            while (walk_all && g_marked) notify_marked_drop();      /* (the walk finds every mark) */
             const bool xfr_stuck = xfr_restore_stuck();     /* 0.7 (R2'): the restore thread made no progress for 30 s while entries wait for it */
             uint64_t xfr_timeouts = 0;
             xfr_expiry_begin(now);

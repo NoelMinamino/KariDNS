@@ -81,6 +81,10 @@ whole() {
 }
 
 T5="notify-tcp-timeout 5;"; TO="}; server ::1 { tcp-only yes; };"
+# notify-rate is what limits, not the look at all zones once a second (which gave 44 to 80 a second to a target that takes a moment, whatever notify-rate said).  2000 zones at 500 a second are 4 s
+ZONES=2000; RATE=500
+begin "::1 port $A;" "$TO" 90 "a=slow100:::1:$A"
+whole "notify-rate 500, over TCP, a target that answers after 100 ms" 15; stop
 ZONES=600
 begin "::1 port $A; 127.0.0.1 port $H;" "notify-retries 1; notify-retry-interval 1; };" 120 "h=good:127.0.0.1:$H" "a=mute:::1:$A"
 healthy "beside one that is silent over UDP" 2 h; stop
@@ -160,6 +164,12 @@ if [ "$(uname -s)" = FreeBSD ] && command -v openssl >/dev/null 2>&1 && perl -MI
     heard_all() { [ "$(heard)" -ge "$1" ]; }
     # the lines about it that say no "acknowledged", with their number and without the zone, and what the target has to say
     lost() { grep "port $G" "$W/s.log" | grep -v acknowledged | sed "s/zone '*[^ ]*//" | sort | uniq -c | sort -nr | head -5; grep -v '^heard' "$W/t-good" | sort | uniq -c | sort -nr | head -3; }
+    ZONES=1500; RATE=500
+    tls_target notify "$G" t-good own
+    begin "127.0.0.1 port $G tls x;" "$TLS" 1 "h=good:127.0.0.1:$H"
+    t0=$(date +%s); wait_for 60 heard_all $ZONES; t0=$(($(date +%s) - t0))
+    [ "$(heard)" -eq $ZONES ] && [ $t0 -le 20 ] && pass "notify-rate 500, over TLS: all $ZONES zones after $t0 s (at most 20)" || fail "notify-rate 500, over TLS: $(heard) of $ZONES zones after $t0 s (at most 20)"
+    stop; kill $TT 2>/dev/null; TT=""; wait_for 10 sh -c "! pgrep -f 'xot_primary.pl notify $G ' > /dev/null"; rm -f "$W/t-good"
     ZONES=600; RATE=200
     tls_target notify "$G" t-good own; tls_target notify "$R" t-foreign foreign
     sil=""
