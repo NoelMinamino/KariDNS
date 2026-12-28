@@ -311,7 +311,7 @@ static void peers_wrong(void) {
     PEER(P(T_NAME, "a", 1); P(T_NAME, "b", 1); P(T_RIGHTS, "\0\0\0\x7f", 4); P(T_ACKED, &one, 1); P(T_KEY, key, KEY_LEN););              /* a name twice */
     PEER(P(T_NAME, "a b", 3); P(T_RIGHTS, "\0\0\0\x7f", 4); P(T_ACKED, &one, 1); P(T_KEY, key, KEY_LEN););
     PEER(P(T_NAME, "a\0b", 3); P(T_RIGHTS, "\0\0\0\x7f", 4); P(T_ACKED, &one, 1); P(T_KEY, key, KEY_LEN););
-    PEER(P(T_NAME, "a", 1); P(T_RIGHTS, "\0\0\0\x80", 4); P(T_ACKED, &one, 1); P(T_KEY, key, KEY_LEN););                                 /* a right that nobody knows */
+    PEER(P(T_NAME, "a", 1); P(T_RIGHTS, "\0\0\1\0", 4); P(T_ACKED, &one, 1); P(T_KEY, key, KEY_LEN););                                  /* a right that nobody knows */
     PEER(P(T_NAME, "a", 1); P(T_RIGHTS, "\0\0\x7f", 3); P(T_ACKED, &one, 1); P(T_KEY, key, KEY_LEN););
     PEER(P(T_NAME, "a", 1); P(T_RIGHTS, "\0\0\0\x7f", 4); P(T_ACKED, &two, 1); P(T_KEY, key, KEY_LEN););
     PEER(P(T_NAME, "a", 1); P(T_RIGHTS, "\0\0\0\x7f", 4); P(T_ACKED, &one, 1); P(T_KEY, key, KEY_LEN); P(99, "x", 1););                  /* a TLV of a later version */
