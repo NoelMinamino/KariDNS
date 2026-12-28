@@ -1430,6 +1430,27 @@ static void lacking(void) {
     }
 }
 
+/* The batch is right, and the zone in it is not: DONE 1, again and again, is no progress */
+static void wrong_zones(void) {
+    bsub_t *const x = simple(2, 5, 100);
+    CHECK(until_same(x, &U[0], 0, 5 * CTL_SEC));
+    u_set(&U[0], 0, 2, 2, 70);
+    u_set(&U[1], 0, 2, 2, 70);
+    g_nbatch = 0;
+    bt_zone(2, 700, 0);
+    g_batch[nm(2).n + 4 + 4 + 10] ^= 1;
+    CHECK(ctl_hash1(C, g_batch, g_nbatch, g_bid) == CTL_OK);
+    hostile(REPL_OBJ_BATCH, H_PACKED, UINT32_MAX, g_batch, g_nbatch);
+    A = (answer_t){ .times = UINT32_MAX, .id = g_bid, .n = -1 };
+    U[0].exec = a_plan;
+    u_told(&U[0]);
+    u_told(&U[1]);
+    const uint64_t t = g_now.mono;
+    CHECK(until_same(x, &U[1], 0, 130 * CTL_SEC));
+    CHECK(since(t) >= 115 * CTL_SEC && B.zones_wrong >= 5 && x->moves <= 1 && strstr(x->no_text, "a zone that is not what the id says"));
+    world_end();
+}
+
 /* The one in use lacks something, and the other one is down: that is looked at from time to time, and no more */
 static void lacking_alone(void) {
     bsub_t *const x = simple(2, 5, 100);
@@ -1529,6 +1550,14 @@ static void refused(void) {
     change(1, 2);
     run(300 * CTL_SEC);
     CHECK(x->link_state == 0 && strstr(x->link_text, "did not take its manifest") && x->roots <= 10);
+    /* it goes back to the one that is in force: nothing is needed, and all is well */
+    u_set(&U[0], 0, 2, 1, 100);
+    u_told(&U[0]);
+    UNTIL(x->link_state == 1, 70);
+    CHECK(same(x, &U[0], 0));
+    change(1, 2);
+    run(60 * CTL_SEC);
+    CHECK(x->link_state == 0);
     B.refuse = false;
     CHECK(until_same(x, &U[0], 0, 61 * CTL_SEC));
     run(35 * CTL_SEC);
@@ -1979,7 +2008,7 @@ int main(int argc, char **argv) {
 #define T(f) { #f, f }
     static const struct { const char *name; void (*f)(void); } TESTS[] = { T(one_feed), T(small_feeds), T(large), T(lossy), T(breaks), T(goes_on), T(slow_server), T(failover), T(no_answer), T(all_down), T(alone), T(many_feeds),
         T(not_now), T(enough), T(lists), T(rules), T(objects), T(batches), T(false_tables), T(false_batches), T(endless), T(false_plans), T(false_heads), T(sockets), T(files), T(no_hello), T(lock_and_time), T(rotations),
-        T(beside_rotate), T(lacking), T(lacking_alone), T(slow_root), T(left_behind), T(refused), T(not_given), T(slow_line), T(busy), T(own_places), T(done_at_begin), T(unread), T(fair), T(small_pieces), T(long_life), T(storms), T(memory) };
+        T(beside_rotate), T(lacking), T(wrong_zones), T(lacking_alone), T(slow_root), T(left_behind), T(refused), T(not_given), T(slow_line), T(busy), T(own_places), T(done_at_begin), T(unread), T(fair), T(small_pieces), T(long_life), T(storms), T(memory) };
     printf("test_ctrl_sub:\n");
     if (argc == 5 && strcmp(argv[1], "storm") == 0) {
         setvbuf(stdout, NULL, _IOLBF, 0);
