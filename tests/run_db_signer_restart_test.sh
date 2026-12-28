@@ -669,6 +669,8 @@ run_bodies() {
             pg_restore --clean --if-exists --single-transaction -d "$PGC" "$T/db/backup" 2> "$T/restore.err" || fail "pg_restore: $(tail -2 "$T/restore.err")"
         fi
         [ "$(cur_serial sg.test)" = "$B" ] && [ "$(sqv "SELECT max(generation) FROM karidns_reload_requests")" = "$G" ] && pass "the backup is back (request $G)" || fail "serial $(cur_serial sg.test), not $B"
+        # (the body of before arrives now: the row of this server is written again, and must not say that a request is done that nobody has made yet)
+        rm -f "$FHOLD"; sleep 3; stop_reads "$FHOLD"
         next_sg 192.0.2.65; ask sg.test
         never_ok 6 && pass "the row does not say that request $((G + 1)) is done" || fail "the row says ok ('$(sqv "SELECT generation || '|' || ok FROM karidns_server_status")'), and the server has '$(qa www.sg.test)'"
         rm -f "$FHOLD"
