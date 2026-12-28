@@ -155,6 +155,7 @@ static void give_set(uint32_t ceiling, bool allow, uint8_t net, uint64_t rate) {
 
 /* The Backend: it says HELLO with the ceiling, and does with a request what X->be says */
 enum { BE_OK = 0, BE_FALSE_FIRST, BE_CLOSE, BE_GARBAGE };
+static unsigned long long shown(const char *item);
 static void backend(uint32_t ceiling) {
     fflush(NULL);
     D.backend = fork();
@@ -163,6 +164,7 @@ static void backend(uint32_t ceiling) {
         close(D.ask);
         close(D.answer);
         D.ask = D.answer = -1;
+        for (int i = 0; i < 1500 && shown("backend-link") == 0; i++) usleep(10000);                /* its HELLO has been read: before that a request is answered with BACKEND_DOWN */
         return;
     }
     static uint8_t b[2 * CTL_KCW_REQ_MAX];
@@ -398,6 +400,19 @@ static unsigned long long shown(const char *item) {
     const char *const at = strstr(adm("show"), want);
     CHECK(at);
     return strtoull(at + strlen(want), NULL, 10);
+}
+
+/* A pipe takes 64 KiB.  It is one page when more than half of the memory for pipes is in use in the whole system (kern.ipc.pipekva, maxpipekva): a handshake does not fit then, and datagrams are
+ * dropped and sent again */
+static bool pipes_are_large(void) {
+    static const char k[1024];
+    int p[2];
+    size_t n = 0;
+    CHECK(pipe2(p, O_NONBLOCK) == 0);
+    while (write(p[1], k, sizeof(k)) == (ssize_t)sizeof(k)) n += sizeof(k);
+    close(p[0]);
+    close(p[1]);
+    return n >= 16384;
 }
 
 /* === clients === */
@@ -644,7 +659,8 @@ static void sessions(void) {
     CHECK(one_status("web2", 5, CTL_OP_HELLO) == CTL_ST_OK);
     const char *const p = adm("peers");
     CHECK(strstr(p, "ROW name=web1 rights=read,notify key=") && strstr(p, "ROW name=web2 ") && strstr(p, " new-key=- last=20") && strstr(p, " out-until=- ") && strstr(p, " server-key=current\n") && strstr(p, "OK 2 peers, 0 revoked keys\n"));
-    CHECK(shown("handshakes") >= 6 && shown("tx-datagrams-handshake") >= 36 && shown("tx-datagrams-session") > 0 && shown("tx-queue-full") == 0);
+    const unsigned long long dropped = shown("tx-queue-full");
+    CHECK(shown("handshakes") >= 6 && shown("tx-datagrams-handshake") >= 36 && shown("tx-datagrams-session") > 0 && (dropped == 0 || !pipes_are_large()));
     /* everything is still there after a restart, and a handshake that is answered was written before */
     CHECK(ended(SIGTERM) == 0);
     start(0);
@@ -820,7 +836,8 @@ static void zones_of_others(void) {
     wait_ready();
     usleep(100000);
     for (char x[16];;) {
-        CHECK(read(D.got, x, sizeof(x)) == sizeof(x));
+        struct pollfd p = { .fd = D.got, .events = POLLIN };
+        CHECK(poll(&p, 1, 5000) == 1 && read(D.got, x, sizeof(x)) == sizeof(x));
         if (x[0] == 'x') continue;
         CHECK(memcmp(x, "KCA1", 4) == 0 && x[4] == CTL_KCA_HELLO);
         break;
@@ -897,11 +914,14 @@ static void server_process(void) {
     snprintf(dir, sizeof(dir), "%s/web1", g_top);
     CHECK(cl_open(&c, dir, 9) == CL_OK && cl_key_load(&c, false) == CL_OK && cl_profile_disk(&c, "ns1") == CL_OK);
     c.p.addr.port = D.port4;
-    CHECK(cl_connect(&c) == CL_OK && cl_session(&c) == CL_OK && cl_request(&c, CTL_OP_HELLO, NULL, 0, &body, &blen, NULL) == CTL_ST_OK && shown("sessions") == 1);
+    CHECK(cl_connect(&c) == CL_OK && cl_session(&c) == CL_OK && cl_request(&c, CTL_OP_HELLO, NULL, 0, &body, &blen, NULL) == CTL_ST_OK);
     free(body);
+    const unsigned long long held = shown("sessions");                    /* 2: the first handshake was answered after more than 3 s, and the client had begun another one */
+    char ends[100];
+    snprintf(ends, sizeof(ends), "%llu open session%s ended: the address or a right is not allowed any more", held, held == 1 ? "" : "s");
     CHECK(strstr(adm("show"), "ROW item=permissions-ceiling value=read,notify\n"));
     backend(CTL_R_NOTIFY | CTL_R_RELOAD);
-    CHECK(said("1 open session ended: the address or a right is not allowed any more") && strstr(adm("show"), "ROW item=permissions-ceiling value=notify\n"));
+    CHECK(held >= 1 && said(ends) && strstr(adm("show"), "ROW item=permissions-ceiling value=notify\n"));
     cl_free(&c);
     X->be_asked = 0;
     usleep(1100000);
