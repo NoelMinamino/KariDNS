@@ -256,7 +256,7 @@ static void test_open(void) {
         CHECK(db_driver_sqlite3.wait_fd(c) == -1);
         bool changed = true;
         CHECK(db_driver_sqlite3.drain_notifications(c, &changed) == 0 && !changed);
-        db_status_t st = { 1, true, NULL, "ns1" };
+        db_status_t st = { 1, true, NULL, "ns1", NULL };
         CHECK(db_driver_sqlite3.report_status(c, &st) == 0);
         db_driver_sqlite3.close(c);
     }

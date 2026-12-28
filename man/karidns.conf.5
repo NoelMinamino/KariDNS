@@ -5744,7 +5744,18 @@ otherwise each listed zone is reloaded (kind \fBzone\fR); \fBforce\fR is the OR
 of the requests. A zone name that is not a valid name is ignored and reported as
 a failed zone. A request counts as applied only after every view that reads the
 schema was loaded; when the database cannot be read the same requests are read
-again at the next poll.
+again at the next poll. \fBA database that was restored from a backup while the
+server runs\fR is noticed by its requests (0.8): when the database no longer has
+the request that was applied last, or has another one of that number, its
+generations are of another count. The loader then logs a WARNING, reads the
+requests of that database from the first, compares every zone, and the row of
+the server says \fBpending:\fR until the zones of the restored database are here
+(before, its new requests were passed over until their generation was above the
+old one). A database whose schema has no \fBkaridns_reload_requests\fR, or in
+which nobody ever made a request, is noticed when the restore made the database
+or its tables anew, as \fBpg_restore\fR does with \fB\-\-clean\fR or into a new
+database (with \fBauto\-reload\fR, or at the next \fBkarictl reload\fR); after a
+restore of the data alone run \fBkarictl reload \-force\fR.
 .IP \(bu 2
 \fBWhat each server reports.\fR When the reload has been made and the Backend
 has said what became of its zones, the loader writes one row to

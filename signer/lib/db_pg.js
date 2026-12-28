@@ -23,11 +23,12 @@ const LOCK_KEY = "'karidns-signer:' || coalesce(current_schema(), '') || ':' || 
 // The identity of the server, read with the snapshot on every look (the rule and the reasons: dns_db_pgsql.c SERVER_IDENT_SQL, the same text): system
 // identifier (when the role may read it), start time of the postmaster, the last checkpoint (crash recovery ends with one).  NULL when the role may not
 // call pg_control_checkpoint(): then no position is kept.
-// SERVER_EPOCH, the life of the server (system identifier, start time, stats_reset of pg_stat_bgwriter, which crash recovery resets): when it changed since
+// SERVER_EPOCH, the life of the server (system identifier, start time, stats_reset of pg_stat_bgwriter, which crash recovery resets; the oids of the database and of its change log, which a restored dump has not): when it changed since
 // the cursor was taken, the xids of lost commits may have been given out again below the cursor, so the look reports a gap and the daemon makes its
 // catch-up scan (dns_db_pgsql.c SERVER_EPOCH_SQL explains).
 const SERVER_EPOCH = `left(md5((CASE WHEN has_function_privilege('pg_control_system()', 'EXECUTE') THEN (SELECT system_identifier::text FROM pg_control_system()) ELSE '' END)
-  || ':' || extract(epoch FROM pg_postmaster_start_time())::text || ':' || coalesce((SELECT extract(epoch FROM stats_reset)::text FROM pg_stat_bgwriter), '')), 16)`;
+  || ':' || extract(epoch FROM pg_postmaster_start_time())::text || ':' || coalesce((SELECT extract(epoch FROM stats_reset)::text FROM pg_stat_bgwriter), '')
+  || ':' || coalesce((SELECT oid::text FROM pg_database WHERE datname = current_database()), '') || ':' || coalesce(to_regclass('karidns_changes')::oid::text, '')), 16)`;
 const SERVER_IDENT = `CASE WHEN has_function_privilege('pg_control_checkpoint()', 'EXECUTE') THEN
   md5(${SERVER_EPOCH} || ':' || (SELECT checkpoint_lsn::text FROM pg_control_checkpoint())) END`;
 

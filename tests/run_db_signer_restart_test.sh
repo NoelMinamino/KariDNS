@@ -538,6 +538,21 @@ run_bodies() {
         sq "INSERT INTO domainmetadata (domain_id, kind, content) SELECT id, 'TSIG-ALLOW-AXFR', 'nokey' FROM domains WHERE name = 'plain.test'"
         OUT=$($KCTL reload plain.test 2>&1)
         printf '%s\n' "$OUT" | grep -q "^ERROR.*plain.test" && pass "karictl reload says so: $OUT" || fail "karictl reload of a refused version: '$OUT'"
+        sq "DELETE FROM domainmetadata WHERE kind = 'TSIG-ALLOW-AXFR'"
+        for how in "in its place" "as another file"; do
+            echo "== bodies, karictl: a backup of the database is put $how while the server runs"
+            next_sg 192.0.2.58; $KCTL reload sg.test > /dev/null 2>&1
+            wait_ans www.sg.test 192.0.2.58 10 || fail "before the backup: '$(qa www.sg.test)'"
+            rm -f "$T/db/backup"; sqlite3 "$DB" ".backup $T/db/backup"; chmod 666 "$T/db/backup"
+            for a in 61 62 63; do next_sg 192.0.2.$a; $KCTL reload sg.test > /dev/null 2>&1; done
+            wait_ans www.sg.test 192.0.2.63 10 || fail "after the backup: '$(qa www.sg.test)'"
+            if [ "$how" = "in its place" ]; then sqlite3 -cmd ".timeout 10000" "$DB" ".restore $T/db/backup"; else rm -f "$DB-wal" "$DB-shm"; mv "$T/db/backup" "$DB"; fi
+            chmod 666 "$DB"* 2>/dev/null
+            OUT=$($KCTL reload sg.test 2>&1); V=$(qa www.sg.test)
+            printf '%s\n' "$OUT" | grep -q "^OK zone sg.test.*applied" && [ "$V" = 192.0.2.58 ] && pass "karictl reload says applied, and the version of the backup is served" || fail "'$OUT', served '$V'"
+            next_sg 192.0.2.65; OUT=$($KCTL reload sg.test 2>&1); V=$(qa www.sg.test)
+            printf '%s\n' "$OUT" | grep -q "^OK zone sg.test.*applied" && [ "$V" = 192.0.2.65 ] && pass "...and the next one" || fail "'$OUT', served '$V'"
+        done
         stop_server
         return
     fi
@@ -634,6 +649,33 @@ run_bodies() {
     rm -f "$FHOLD"
     wait_rows "one|true| two|true|" 15 && [ "$(qa www.sg.test)" = 192.0.2.57 ] && pass "...then both have it" || fail "the rows: '$(rows)', served '$(qa www.sg.test)'"
     kill -TERM $SRV2; wait $SRV2 2>/dev/null; SRV2=""
+    stop_server
+
+    conf ""; rm -rf "$T/store"; sq "DELETE FROM karidns_server_status"; start_server
+    ask sg.test; wait_row "^true|$" 20 && [ "$(qa www.sg.test)" = 192.0.2.57 ] || fail "before the restores: '$(srow)', '$(qa www.sg.test)'"
+    for how in "into the same database" "into a new one"; do
+        echo "== bodies: the database is restored from a backup $how while the server runs"
+        ask sg.test; wait_row "^true|$" 20
+        pg_dump -Fc -f "$T/db/backup" "$PGC" || fail "pg_dump"
+        B=$(cur_serial sg.test); G=$(sqv "SELECT max(generation) FROM karidns_reload_requests")
+        for a in 61 62 63; do next_sg 192.0.2.$a; ask sg.test; done
+        wait_ans www.sg.test 192.0.2.63 10 && wait_row "^true|$" 10 && pass "three requests later" || fail "'$(srow)', served '$(qa www.sg.test)'"
+        stop_reads "$FHOLD"; next_sg 192.0.2.64; ask sg.test
+        wait_read "$FHOLD" "the database is restored"
+        if [ "$how" = "into a new one" ]; then
+            psql -X -q -d "$PGMAINT" -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '$PGDB'" -c "DROP DATABASE $PGDB WITH (FORCE)" -c "CREATE DATABASE $PGDB" > /dev/null 2> "$T/restore.err" || fail "$(cat "$T/restore.err")"
+            pg_restore -d "$PGC" "$T/db/backup" 2> "$T/restore.err" || fail "pg_restore: $(tail -2 "$T/restore.err")"
+        else
+            pg_restore --clean --if-exists --single-transaction -d "$PGC" "$T/db/backup" 2> "$T/restore.err" || fail "pg_restore: $(tail -2 "$T/restore.err")"
+        fi
+        [ "$(cur_serial sg.test)" = "$B" ] && [ "$(sqv "SELECT max(generation) FROM karidns_reload_requests")" = "$G" ] && pass "the backup is back (request $G)" || fail "serial $(cur_serial sg.test), not $B"
+        next_sg 192.0.2.65; ask sg.test
+        never_ok 6 && pass "the row does not say that request $((G + 1)) is done" || fail "the row says ok ('$(sqv "SELECT generation || '|' || ok FROM karidns_server_status")'), and the server has '$(qa www.sg.test)'"
+        rm -f "$FHOLD"
+        wait_ans www.sg.test 192.0.2.65 40 && wait_row "^true|$" 20 && pass "...until it is served" || fail "'$(srow)', served '$(qa www.sg.test)'"
+        [ "$(sqv "SELECT generation FROM karidns_server_status")" = $((G + 1)) ] && pass "...with its own number" || fail "generation $(sqv "SELECT generation FROM karidns_server_status"), not $((G + 1))"
+        [ "$(lcount "the database does not have the request")" -ge 1 ] && pass "the log says so" || fail "nothing in the log"
+    done
     stop_server
 }
 run_hold() {   # run_hold on|none

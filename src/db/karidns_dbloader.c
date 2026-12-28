@@ -853,6 +853,8 @@ typedef struct {
     bool has_status;                         /* karidns_server_status exists */
     bool applied_ok;                         /* the outcome of the last reload that counted (every zone loaded) */
     uint64_t last;                           /* the highest generation applied */
+    char last_at[DB_REQ_AT], rep_at[DB_REQ_AT];   /* 0.8: the marks of the requests `last` and rep_gen: the database is the one they were read from while it has them (rw_other()) */
+    bool other;                              /* 0.8: it has not: its requests are read from the first, every zone is compared */
     int64_t next_poll, flush_at, open_retry_at, report_retry_at;
     bool rep_pending;                        /* a status row is waiting to be written */
     uint64_t rep_gen;
@@ -9537,7 +9539,7 @@ static bool rw_open(struct lio *io, rw_t *r, bool startup_pending) {
     if (!r->seeded) {
         if (startup_pending) {
             uint64_t mx = 0;
-            if ((rc = r->drv->requests_max(c, &mx)) != 0) {
+            if ((rc = r->drv->requests_max(c, &mx, r->last_at)) != 0) {
                 rw_set_err(io, r, false, "cannot read the requests", r->drv->errmsg(c));
                 r->drv->close(c);
                 return false;
@@ -9616,11 +9618,37 @@ static void rw_prepare(struct lio *io, bool load_follows) {
         if (!io->rw[i].conn && now >= io->rw[i].open_retry_at) rw_open(io, &io->rw[i], load_follows);
 }
 
+/* 0.8: the database does not have the request that was applied last: it was restored from a backup, or is another one.  Its generations are of another count: those up to `last` that come would be passed over, and the row
+ * of this server would say that requests are applied that nobody has made yet.  A dump that is restored while the server runs changes nothing in the identity of the server, and an auto reload may not see it: so the
+ * request itself is compared, whenever the requests are read and when the row is written.  Everything begins again: the requests from the first, every zone against its stamp (a full pass) and against what is installed */
+static void rw_other(struct lio *io, rw_t *r) {
+    const lview_t *v = rw_view0(io, r);
+    lg(LOG_WARNING, "view '%s': reload requests: the database does not have the request %llu that was applied last (restored from a backup, or another one): its requests are read from the first, and every zone is compared",
+       v ? v->name : "?", (unsigned long long)r->last);
+    r->other = true;
+    r->last = 0;
+    r->last_at[0] = '\0';
+    r->rep_pending = r->rep_due = false;
+    r->all_at = 0;
+    r->applied_ok = false;
+    r->flush_at = dns_mono_ms();
+    io->status_dirty = true;
+    for (size_t k = 0; k < r->nv; k++)
+        for (size_t s = 0; s < io->nvn; s++) {
+            const lview_t *const w = rw_view(io, r->views[k]);
+            if (w && strcasecmp(io->vnames[s], w->name) == 0) io->vst[s].need_full = true;
+        }
+}
+
 /* write the status row waiting in r (a failure is shown and tried again after RW_RETRY_MS) */
 static void rw_try_report(struct lio *io, rw_t *r) {
     if (!r->rep_pending || !r->conn) return;
-    db_status_t st = { r->rep_gen, r->rep_ok, r->rep_text, io->sid };
+    db_status_t st = { r->rep_gen, r->rep_ok, r->rep_text, io->sid, r->rep_at[0] ? r->rep_at : NULL };
     int rc = r->drv->report_status(r->conn, &st);
+    if (rc == DB_ERR_HISTORY) {
+        rw_other(io, r);
+        return;
+    }
     int64_t now = dns_mono_ms();
     if (rc == 0) {
         r->rep_pending = false;
@@ -9734,6 +9762,7 @@ static void rw_report(struct lio *io, rw_t *r, uint64_t gen, const char *text, b
     }
     snprintf(r->rep_text, FZ_REPORT_BYTES + 1, "%s", text);
     r->rep_gen = gen;
+    snprintf(r->rep_at, sizeof(r->rep_at), "%s", r->last_at);      /* (gen is r->last) */
     r->rep_ok = ok;
     r->rep_pending = true;
     rw_try_report(io, r);
@@ -9911,8 +9940,14 @@ static int rw_process(ctx_t *x, struct lio *io, rw_t *r) {
     bs.zone = r->zbuf;
     rq_batch_t *b = &bs;
     uint64_t maxg = r->last;
-    bool gap = false;
-    int rc = r->drv->reload_requests(r->conn, r->last, rq_row, b, &maxg, &gap);
+    char maxat[DB_REQ_AT];
+    bool gap = false, other = false;
+    int rc = r->drv->reload_requests(r->conn, r->last, r->last_at, rq_row, b, &maxg, maxat, &gap, &other);
+    if (rc == 0 && other) {
+        rw_other(io, r);
+        maxg = 0;
+        rc = r->drv->reload_requests(r->conn, 0, "", rq_row, b, &maxg, maxat, &gap, &other);
+    }
     if (rc != 0) {
         rw_set_err(io, r, false, "cannot read the requests", r->drv->errmsg(r->conn));
         if (rc == DB_ERR_RETRY) {
@@ -9923,14 +9958,18 @@ static int rw_process(ctx_t *x, struct lio *io, rw_t *r) {
         }
         goto out;
     }
-    if (b->rows == 0) {
+    if (r->other) {                                          /* (the requests of the backup are done with one comparison of every zone, whatever they said; the ones made since are among them) */
+        b->all = true;
+        b->force = false;
+        b->nbad = 0;
+    } else if (b->rows == 0) {
         r->perr[0] = '\0';
         goto out;
     }
     if (gap) b->all = true;                                  /* requests between were pruned or rolled back: do not guess */
     /* 0.8: requests of single zones are applied at once: a zone of the signer that somebody changes all the time is caught by a change in every coalesce window.  Only a reload of every zone waits for
      * others (its rows are read again then) */
-    if (b->all) {
+    if (b->all && !r->other) {
         const lview_t *vc = rw_view0(io, r);
         if (!r->all_at) r->all_at = now + (vc ? (int64_t)vc->coalesce_ms : 0);
         if (now < r->all_at) {
@@ -9948,8 +9987,8 @@ static int rw_process(ctx_t *x, struct lio *io, rw_t *r) {
         int lrc = 0;
         if (b->all) {
             x->sigw_keep = !b->all_asked;                    /* (0.7: one-zone requests that overflowed do not release the zones that still wait for the signer) */
-            if (x->sigw_keep && vi == 0) lg(LOG_NOTICE, "more than %d zones in the reload requests, or a gap in them: every zone is compared; the zones that wait for karidns-signer stay held", RW_ZONES);
-            lrc = do_load(x, io, KDB_BATCH_DIFF, (int)r->views[vi], NULL, 0, b->force, false);
+            if (x->sigw_keep && vi == 0 && !r->other) lg(LOG_NOTICE, "more than %d zones in the reload requests, or a gap in them: every zone is compared; the zones that wait for karidns-signer stay held", RW_ZONES);
+            lrc = do_load(x, io, KDB_BATCH_DIFF, (int)r->views[vi], NULL, 0, b->force, r->other);
             x->sigw_keep = false;
         } else {
             x->sv_ask = io->cfg.store_proto;
@@ -9975,6 +10014,8 @@ static int rw_process(ctx_t *x, struct lio *io, rw_t *r) {
         goto out;
     }
     r->last = maxg;
+    snprintf(r->last_at, sizeof(r->last_at), "%s", maxat);
+    r->other = false;
     r->perr[0] = '\0';
     for (size_t k = 0; b->all && k < r->nv; k++)
         if (rw_vst(io, r, k)) sv_look_all(io, rw_vst(io, r, k), b->force);
