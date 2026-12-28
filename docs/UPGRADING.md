@@ -68,8 +68,8 @@ Put the records back before the restart, and leave the updaters stopped until af
 - **A zone file:** copy the saved file over it. Comments, `$INCLUDE` and `$GENERATE` are not in the saved file. Do not replace a file with `$ECS-SUBNET` or
   `$LOCATION` tags (the transfer does not hold the tags): add the changed records by hand.
 - **A zone of the database:** `karidns-zone import -c /usr/local/etc/karidns/karidns.conf example.com /var/backups/example.com.zone`, first with
-  `--dry-run`, which lists what it would change. Disabled rows and tags are not in a transfer. With SQLite3, a disabled row of a name and type that the file
-  does not have makes the import fail (`CHECK constraint failed`, nothing is written): take such rows out first. With PostgreSQL add `--conninfo-file` with
+  `--dry-run`, which lists what it would change. The import takes disabled rows out, and they are not in a transfer; neither are tags. If the `karidns-zone` of
+  0.7.2 fails on a `CHECK` constraint (a disabled row), run the same command with the one of 0.8, unpacked as in (b). With PostgreSQL add `--conninfo-file` with
   the role that writes (the server's own role only reads), and then also `--schema` if the schema is not `public` ([karidns-zone(8)](karidns-zone.md)).
 
 If you restarted without the save: the secondaries still have the records. Run the same two commands against a secondary (it has to allow the transfer),
