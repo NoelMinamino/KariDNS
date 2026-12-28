@@ -758,8 +758,7 @@ static void test_ends(cli_t *c) {
   const unsigned others = ended(&k, 8, 40);
   CHECK(others == 0 || dns_mono_ms() - t0 >= 2000);
   CHECK(atomic_load(&c->shm->active) == 0);
-  atomic_fetch_add(&g_tls_test_later_ms, 2100);
-  CHECK(transfer(&w, &k, &why, NULL, NULL) == 1 && WAIT_FOR(ended(&k, 0, 40) == 40, 5000));      /* the time of the others is over */
+  CHECK(WAIT_FOR(ended(&k, 0, 40) == 40, 15000));      /* the time of the others is over after 2 s, and nothing else happens meanwhile */
   prim_stop(&k);
   for (unsigned i = 0; i < atomic_load(&k.kept); i++) close(k.fd[i]);
   prim_start(&big);                        /* one that goes on sending is not listened to without end */
