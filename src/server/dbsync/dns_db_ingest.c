@@ -4379,7 +4379,7 @@ static void on_manifest_begin(ing_t *g, const kdb_msg_t *m) {
 }
 
 static void on_manifest_end(ing_t *g, const kdb_msg_t *m) {
-  (void)g;
+  db_store_list_noname(view_name_at(g, m->u.manifest_end.view), m->u.manifest_end.n_noname);
   db_recon_post_end(&m->u.manifest_end);
 }
 
@@ -4486,6 +4486,7 @@ static void on_changes(ing_t *g, const kdb_msg_t *m) {
     if ((++n & 1023) == 0) burst_yield_check(&by);
   }
   changes_flush(g, c, vname, ents, re, is_req, nq, &wanted, &unst);
+  if (drain) db_store_list_noname(vname, c->n_noname);
   if (c->last) {                                           /* the drain is complete up to this cursor, and every entry is in the store: it may be made durable */
     static _Atomic int64_t said;
     if (g->ch_failed) {

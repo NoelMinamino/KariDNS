@@ -2220,10 +2220,15 @@ before the database has been read again, also after a restart. The same holds
 after every restart while a view has a zone from a database whose name has more
 than 255 characters when it is written out (an octet that is no letter, digit or
 hyphen can take four, as in \fB\e001\fR), which the zone store cannot keep. The
-root zone is not read from a database, so it is in no such list. The log has a
-line when a feed has its first whole list (\fB[CTRL] feed 'customers' has its
-first complete set\fR), and a warning when there was none for a minute, with the
-reason (\fBctrl.feed.incomplete\fR, error codes).
+root zone is not read from a database, so it is in no such list. A domain in the
+database whose name cannot be read stops the list too, because nobody can tell
+which zone it is: repair or delete the row; the warning says how many there
+are. Meanwhile time goes on for the peers: when they hear of no whole list for
+longer than the EXPIRE of a zone, they do not answer for it any more, as a
+secondary that does not reach its primary. The log has a line when a feed has
+its first whole list (\fB[CTRL] feed 'customers' has its first complete set\fR),
+and a warning when there was none for a minute, with the reason
+(\fBctrl.feed.incomplete\fR, error codes).
 .IP \(bu 2
 \fBSpace:\fR \fBkaridns\-ctrl\fR packs the zones that are asked for in the
 directory \fBspool\fR in \fBstate\-dir\fR: 1 GiB at most, and it leaves a tenth

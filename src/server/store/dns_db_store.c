@@ -295,6 +295,7 @@ static struct {
   uint64_t move_gen[STORE_MAX_VIEWS], batch_gen;
   bool mixed[STORE_MAX_VIEWS];
   _Atomic uint32_t list_half;           /* 0.8 B3, db_store_list_half(): the views whose list of zones is between two moments; bit = the view's id in the store */
+  _Atomic uint32_t list_noname[STORE_MAX_VIEWS];      /* db_store_list_noname() */
   _Atomic bool wa_on;
   _Atomic uint64_t wa_ok, wa_cold, wa_over, wa_claim, wa_fail, wa_decline, wa_full, wa_adopted, wa_lost;
   _Atomic uint64_t wa_ns;               /* the time the worker attaches took */
@@ -4061,6 +4062,12 @@ void db_store_list_half(const char *view, bool half) {
   list_mark(st, vid, view);
 }
 
+void db_store_list_noname(const char *view, uint32_t n) {
+  store_t *const st = atomic_load_explicit(&G.st, memory_order_acquire);
+  const int vid = st && view ? store_view_id(st, view) : -1;
+  if (vid >= 0 && vid < STORE_MAX_VIEWS) atomic_store(&G.list_noname[vid], n);
+}
+
 void db_recon_cursor_put(const char *view, uint64_t cursor, const uint8_t *ident, size_t ident_len) {
   store_t *st = atomic_load_explicit(&G.st, memory_order_acquire);
   if (!st || !view) return;
@@ -6021,8 +6028,15 @@ const char *db_store_list_state(const char *view) {
   const bool other = atomic_load_explicit(&G.cfgid[vid], memory_order_relaxed) != id || G.mixed[vid] || source_before_locked(vid);
   pthread_mutex_unlock(&G.ident_mu);
   if (other) return "the view has got another source, and not all of its zones are listed yet";
-  if (atomic_load_explicit(&G.list_half, memory_order_acquire) >> vid & 1) return "not all changes of the database are recorded yet";
-  return db_store_view_pending(vid) ? "the list of the database's zones is not complete yet" : NULL;
+  const bool half = atomic_load_explicit(&G.list_half, memory_order_acquire) >> vid & 1;
+  if (!half && !db_store_view_pending(vid)) return NULL;
+  const uint32_t n = atomic_load(&G.list_noname[vid]);
+  if (n) {
+    static _Thread_local char why[120];
+    snprintf(why, sizeof(why), "the name of %u%s domain%s in the database cannot be read, so nobody knows which zones have changed", n, n >= KDB_NONAME_MAX ? " or more" : "", n == 1 ? "" : "s");
+    return why;
+  }
+  return half ? "not all changes of the database are recorded yet" : "the list of the database's zones is not complete yet";
 }
 
 static void feed_of(const store_zone_t *z, db_store_feed_t *out) {

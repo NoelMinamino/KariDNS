@@ -145,10 +145,12 @@
  *                     type); the others are counted in MANIFEST_END n_skipped, and the Backend that sweeps a zone that is not listed deletes it.
  *   MANIFEST_END (17) 1 batch_id u64 R | 2 view view R | 3 n_entries u64 R (the sum of the pages) | 4 n_skipped u64 R | 5 cursor u64 R | 6 cursor_valid u8 R |
  *                     7 db_ident bytes<=64 O | 8 complete u8 R (1: every page was sent, the Backend may sweep what the pass did not list; 0: the loader gave up (a database
- *                     error): no sweep).  The mass-delete guard (decision D7) is the Backend's: the loader only reports the counts.
+ *                     error): no sweep).  The mass-delete guard (decision D7) is the Backend's: the loader only reports the counts. | 9 n_noname u32 O (0.8: that is so because
+ *                     so many domains have a name that cannot be read; KDB_NONAME_MAX: or more)
  *   CHANGES (18)      Distinct domains the change log says changed since the cursor: 1 batch_id u64 R | 2 view view R | 3 cursor u64 R (valid only when tag 4 is 1: the
  *                     position the drain has reached; earlier pages carry the cursor the drain started at) | 4 last u8 R (1: the drain is complete up to tag 3,
- *                     which the Backend may make durable once the entries are recorded) | 5 db_ident bytes<=64 O | 6 ENTRY nested, repeatable (<= KDB_MANIFEST_PAGE_MAX):
+ *                     which the Backend may make durable once the entries are recorded) | 7 n_noname u32 O (as in MANIFEST_END) | 5 db_ident bytes<=64 O | 6 ENTRY nested,
+ *                     repeatable (<= KDB_MANIFEST_PAGE_MAX):
  *                     1 source_id i64 R | 2 op u8 R (1 upsert: the domain exists and the view serves it; 2 delete: it is gone, or the view no longer serves it, or its type
  *                     cannot be loaded) | 3 name name (an upsert needs it; a delete has it when the loader knows it) | 4 kind u8 (an upsert needs it) | 5 stamp_gen u64 |
  *                     6 stamp_time u64 | 7 flags u8 O (bit0 KDB_EF_STAMPED, bit1 KDB_EF_FORCE: read the body whatever the stamp says: a reload request; bit2 KDB_EF_HOLD (0.7,
@@ -273,6 +275,7 @@ _Static_assert(KDB_VIEW_MASK_MAX * 8 >= 65536, "BATCH_END tag 6: one bit for eve
 enum { KDB_HOLD_RELEASE = 0, KDB_HOLD_KEEP = 1, KDB_HOLD_UNSIGNED = 2 };      /* ZONE_HOLD state (0.7 signer-wait without the store protocol) */
 #define KDB_MANIFEST_PAGE_MAX 16384  /* entries of one MANIFEST / CHANGES message */
 #define KDB_IDENT_MAX 64             /* database identity, bytes */
+#define KDB_NONAME_MAX 64            /* the loader counts so many domains whose name cannot be read */
 #define KDB_FETCH_BUSY_REASON "busy: too many fetch requests are waiting"   /* the loader's ZONE_FAILED reason when its fetch queue is full (the Backend counts these) */
 #define KDB_DIGEST_LEN 32
 #define KDB_VIEWS_ANY 0xFFFFFFFFu    /* view_count: do not check view indexes */
@@ -498,11 +501,13 @@ typedef struct { uint64_t batch_id; uint16_t view; uint32_t page; uint32_t n_ent
 typedef struct {
     uint64_t batch_id; uint16_t view; uint64_t n_entries, n_skipped; uint64_t cursor; bool cursor_valid;
     uint8_t ident[KDB_IDENT_MAX]; uint8_t ident_len; bool complete;
+    uint32_t n_noname;
 } kdb_manifest_end_t;
 typedef struct {
     uint64_t batch_id; uint16_t view; uint64_t cursor; bool last;
     uint8_t ident[KDB_IDENT_MAX]; uint8_t ident_len;
     uint32_t n_entries; const uint8_t *body; uint32_t body_len;       /* for kdb_changes_entries() */
+    uint32_t n_noname;
 } kdb_changes_t;
 
 typedef struct {
