@@ -184,6 +184,8 @@ static void test_take(void) {
   tls_peer_give(n[5]);
   CHECK((n[5] = tls_peer_take(true, true, &why)) != NULL && n[5]->i == 37);
   CHECK(tls_peer_take(true, true, &why) == NULL && atomic_load(&l->users) == 49);
+  tls_peer_give(x[7]);                     /* (nor does a NOTIFY take one of those for transfers) */
+  CHECK(tls_peer_take(true, true, &why) == NULL && tls_peer_take(true, false, &why) == NULL && (x[7] = tls_peer_take(false, false, &why)) != NULL && x[7]->i == 7);
   /* one whose socket was never handed over is free at once; one that karidns-tls has, when that has given it back */
   const uint32_t use = x[3]->use;
   tls_peer_give(x[3]);
@@ -369,12 +371,12 @@ static void test_up(void) {
   tls_link_t *const l = rig_new(&r);
   tls_peers_link(l);
   tls_dial_msg_t name = want(TLS_CHECK_CA_NAME, "primary.example.test"), addr = want(TLS_CHECK_CA_ADDR, ""), sys = want(TLS_CHECK_SYSTEM_NAME, "primary.example.test"), none = want(TLS_CHECK_NONE, ""),
-                 addr6 = want(TLS_CHECK_CA_ADDR, ""), unset = want(TLS_CHECK_UNSET, ""), empty = want(TLS_CHECK_CA_NAME, "");
+                 addr6 = want(TLS_CHECK_CA_ADDR, ""), unset = want(TLS_CHECK_UNSET, ""), unset2 = want(TLS_CHECK_UNSET, "primary.example.test"), empty = want(TLS_CHECK_CA_NAME, "");
   addr6.v6 = 1;
   addr6.addr[15] = 9;
   const struct { const tls_dial_msg_t *w; int what; bool ok; } c[] = {
     { &name, 0, true }, { &addr, 0, true }, { &addr6, 0, true }, { &sys, 0, true }, { &none, 0, true },
-    { &unset, 0, false }, { &empty, 0, false },                                                /* a name that got lost is never "any name" */
+    { &unset, 0, false }, { &unset2, 0, false }, { &empty, 0, false },                                                /* a name that got lost is never "any name" */
     { &name, 1, false }, { &addr, 1, false }, { &sys, 1, false },                              /* nothing was checked */
     { &name, 2, false }, { &sys, 2, false }, { &name, 3, false }, { &sys, 3, false },          /* another name, none */
     { &addr, 4, false }, { &addr6, 4, false }, { &addr6, 5, false }, { &addr, 5, false },      /* another address; the other family */
