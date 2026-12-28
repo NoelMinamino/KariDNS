@@ -17,7 +17,7 @@ The KariDNS automated test suite is managed via the unified runner script [`test
 | Category Code | Category Name | Target Domain | Registered Tests | Primary Execution Method |
 |:---|:---|:---|:---:|:---|
 | `xfr` | **Zone Transfer** | RFC 5936 AXFR, RFC 1995 IXFR, Extended AXFR, Capsicum, RFC 7314 EXPIRE, DNSSEC data on secondaries, outbound NOTIFY | 22 | Shell script + multi-instance KariDNS |
-| `unit` | **Unit Tests & Fault Injection** | C unit tests (also built with ASan/UBSan by `make unit-tests-asan`), fail-Nth FI sweeps and coverage sweeps | 100 | Native binary execution |
+| `unit` | **Unit Tests & Fault Injection** | C unit tests (also built with ASan/UBSan by `make unit-tests-asan`), fail-Nth FI sweeps and coverage sweeps | 102 | Native binary execution |
 | `dnssec` | **DNSSEC & Digest** | RFC 4034/4035 DNSSEC serving (answer sections, DS from the parent, NSEC3 parameters), RFC 8976 ZONEMD, SIG(0) | 8 | Shell script + `karicheck` / `dag` |
 | `update` | **Dynamic Update** | RFC 2136 DNS UPDATE prerequisites & updates | 4 | Shell script + `dag` UPDATE |
 | `edns` | **EDNS & Extensions** | RFC 7871 ECS split-horizon, RFC 10029 Multi-QTYPE, RFC 9619 | 3 | Shell script + `dag` |
@@ -25,11 +25,11 @@ The KariDNS automated test suite is managed via the unified runner script [`test
 | `catalog` | **Catalog Zones** | RFC 9432 DNS Catalog Zones, Change of Ownership (CoO) | 4 | Shell script + multi-zone provisioning |
 | `dnstap` | **dnstap Logging** | Frame Streams / Protobuf logging | 2 | Shell script + receiver |
 | `tinydns` | **tinydns Format** | djbdns data format, %location split-horizon, TAI64 timestamps | 3 | Shell script + `karidns` |
-| `core` | **Server Core Engine** | RFC 1034/1035 resolution, forward & program zones, glue, RCU reload, lifecycle, adversarial inputs, `karicheck` / `karictl` | 336 | Shell script + `karidns` / `karictl` / `karicheck` |
+| `core` | **Server Core Engine** | RFC 1034/1035 resolution, forward & program zones, glue, RCU reload, lifecycle, adversarial inputs, `karicheck` / `karictl` | 343 | Shell script + `karidns` / `karictl` / `karicheck` |
 | `dag` | **Diagnostic Tool** | `run_dag_ci_test.sh` (Part 1-19 + Part 20-21 parallel sub-suites) and the individual dag test scripts | 75 | Shell scripts (included by default; skip with `--no-dag`) |
 | `regression` | **Regression & Fuzz** | ASan/UBSan smoke, concurrency stress, libFuzzer harnesses, coverage tooling, BIND differential | 8 | Shell script + libFuzzer / ASan binaries |
 | `gui` | **Browser tests (web interface)** | Firefox headless through geckodriver driving `webadmin/ui/` (`webadmin/test/e2e/*.mjs`, `tests/lib_webadmin_gui.sh`): `run_webadmin_gui_test.sh`, `run_webadmin_gui_pg_test.sh`, `run_webadmin_oidc_gui_test.sh`, `run_webadmin_fleet_gui_test.sh` | 4 | Left out of a plain run and of its result (0.7); `--with-gui` / `--only-gui` / `-c gui` / `-t` run them; CI job `webadmin-gui-freebsd` |
-| **Total** | | | **576** | *(501 without the `dag` category)* |
+| **Total** | | | **585** | *(510 without the `dag` category)* |
 
 ---
 
