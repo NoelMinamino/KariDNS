@@ -285,7 +285,7 @@ EOF
     nd=0; nq=0
     for f in "$Z" "$WZ"; do
         for o in $(awk '$4 == "NSEC3" { print tolower($1) }' "$TMP_DIR/$f.signed"); do
-            for qt in A TXT NSEC3 ANY; do   # (no RRSIG: named 9.20.31 and later answer it FORMERR, earlier ones the RRSIGs)
+            for qt in A TXT NSEC3 ANY; do   # (no RRSIG: named 9.20.32 and later answer it FORMERR, earlier ones the RRSIGs)
                 nq=$((nq + 1))
                 if [ "$(answer $PORT "$o" $qt)" != "$(answer $BPORT "$o" $qt)" ]; then
                     nd=$((nd + 1))

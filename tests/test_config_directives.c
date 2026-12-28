@@ -3875,7 +3875,8 @@ static void test_also_notify_bind(void) {
         }
         expect_db_reject("also-notify { 192.0.2.1 key k; };", "key");
         expect_db_reject("also-notify { somelist; };", "not an IP");
-        expect_db_reject("also-notify { 192.0.2.1 tls t; };", "also-notify");
+        expect_db_reject("also-notify { 192.0.2.1 tls none; };", "also-notify");
+        expect_db_reject("also-notify { 192.0.2.1 tls t; };\nalso-notify { 192.0.2.2; };", "would be replaced by that of the zone itself");
         expect_db_reject("also-notify { 192.0.2.1 };", "also-notify");
     }
 
@@ -3903,7 +3904,13 @@ static void test_also_notify_bind(void) {
     expect_an_error("port on a list name", "options { also-notify { l port 5300; }; }; remote-servers l { 192.0.2.1; };", "takes no port");
     expect_an_error("two keys", AN_KEY "options { also-notify { 192.0.2.1 key k1 key k1; }; };", "two keys");
     expect_an_error("key without name", "options { also-notify { 192.0.2.1 key; }; };", "expected a key name");
-    expect_an_error("tls", "options { also-notify { 192.0.2.1 tls t; }; };", "'tls' is not supported");
+    expect_an_error("tls", "options { also-notify { 192.0.2.1 tls t; }; };", "tls 't' is not defined");
+    expect_an_error("tls none", "options { also-notify { 192.0.2.1 tls none; }; };", "'tls none' is not possible here");
+    expect_an_error("tls twice", "options { also-notify { 192.0.2.1 tls ephemeral tls ephemeral; }; };", "has two 'tls'");
+    expect_an_error("tls without a name", "options { also-notify { 192.0.2.1 tls; }; };", "expected the name of a tls statement");
+    expect_an_error("tls without a list", "remote-servers r { 192.0.2.1; }; options { also-notify { r tls t; }; };", "tls 't' is not defined");
+    expect_an_error("tls in a list that nobody names", "remote-servers r { 192.0.2.1 tls t; };", "tls 't' is not defined");
+    expect_an_error("tls with TLSv1.2 only", "tls t { protocols { TLSv1.2; }; }; options { also-notify { 192.0.2.1 tls t; }; };", "allows TLSv1.2 only");
     expect_an_error("source then junk", "options { also-notify source 192.0.2.5 foo { 192.0.2.1; }; };", "expected '{'");
     expect_an_error("source of the wrong family", "options { also-notify source 2001:db8::5 { 192.0.2.1; }; };", "not an IPv4 address");
     expect_an_error("junk after element", "options { also-notify { 192.0.2.1 foo; }; };", "unexpected 'foo'");
@@ -3964,7 +3971,7 @@ static void test_primaries_and_notify_mode(void) {
     expect_an_error("prefix in also-notify is not an address", "options { also-notify { 10.0.0.0/8; }; };", "'10.0.0.0/8'");
     expect_an_error("unknown primaries list", "zone \"s.test\" { type slave;\n primaries { nolist; }; };", "line 2|zone 's.test.' primaries|'nolist'");
     expect_an_error("primaries key undefined", "zone \"s.test\" { type slave;\n masters { 192.0.2.1 key nokey; }; };", "line 2|key 'nokey' is not defined");
-    expect_an_error("primaries tls", "zone \"s.test\" { type slave; primaries { 192.0.2.1 tls t; }; };", "'tls' is not supported");
+    expect_an_error("primaries tls", "zone \"s.test\" { type slave; primaries { 192.0.2.1 tls t; }; };", "tls 't' is not defined");
     expect_an_error("primaries source-v6 with an IPv4 address", "zone \"s.test\" { type slave; primaries source-v6 192.0.2.9 { 192.0.2.1; }; };", "not an IPv6 address");
     expect_an_error("primaries syntax", "zone \"s.test\" { type slave;\n primaries { 192.0.2.1 }; };", "line 2|zone 's.test.' primaries|expected ';'");
     expect_an_error("primaries port on a name", "zone \"s.test\" { type slave; primaries { l port 5; }; }; remote-servers l { 192.0.2.1; };", "takes no port");
@@ -3978,7 +3985,33 @@ static void test_primaries_and_notify_mode(void) {
         }
         expect_db_reject("masters { 192.0.2.1 key k; };", "key");
         expect_db_reject("primaries { somelist; };", "not an IP");
-        expect_db_reject("masters { 192.0.2.1 tls t; };", "masters");
+        expect_db_reject("masters { 192.0.2.1 tls none; };", "masters");
+        expect_db_reject("primaries { 192.0.2.1 tls t; };\nmasters { 192.0.2.1; };", "which comes from domains.master and cannot say 'tls'");
+        {   /* the name of a tls statement is looked up when the settings are used */
+            char terr[200];
+            static const char *const text[] = { "primaries { 192.0.2.1 tls T; };", "also-notify { 192.0.2.1 tls old; };", "also-notify { 192.0.2.1 tls gone; };", "also-notify { 192.0.2.1 tls ephemeral; };", "also-notify { 192.0.2.1; };" };
+            tls_profile_t tp[2];
+            memset(tp, 0, sizeof(tp));
+            snprintf(tp[0].name, sizeof(tp[0].name), "t");
+            snprintf(tp[1].name, sizeof(tp[1].name), "old");
+            tp[1].protocols = TLS_PROTO_1_2;
+            server_config_t none, two;
+            memset(&none, 0, sizeof(none));
+            memset(&two, 0, sizeof(two));
+            two.tls_profiles = tp;
+            two.tls_profile_count = 2;
+            static const char *const with_none[] = { "T", "old", "gone", "ephemeral", NULL }, *const with_two[] = { NULL, "old", "gone", NULL, NULL };
+            for (int i = 0; i < 5; i++) {
+                zone_ext_shared_t *ts = db_parse_quiet(text[i], terr, sizeof(terr));
+                CHECK(ts != NULL);
+                if (!ts) continue;
+                const char *const a = db_settings_missing_tls(&ts->ext, &none), *const b = db_settings_missing_tls(&ts->ext, &two);
+                CHECK(a == with_none[i] || (a && with_none[i] && strcmp(a, with_none[i]) == 0));
+                CHECK(b == with_two[i] || (b && with_two[i] && strcmp(b, with_two[i]) == 0));
+                zone_ext_shared_unref(ts);
+            }
+            CHECK(db_settings_missing_tls(NULL, &none) == NULL);
+        }
     }
 
     /* notify */
@@ -4117,7 +4150,7 @@ static void test_strict_options_and_key(void) {
         { "deny-answer-addresses", "{ 192.0.2.0/24; } except-from { \"example.test\"; }" },
         { "tcp-clients", "150" }, { "tcp-listen-queue", "10" }, { "transfer-format", "many-answers" }, { "transfer-message-size", "20480" }, { "interface-interval", "60" },
         { "automatic-interface-scan", "yes" }, { "masterfile-style", "full" }, { "max-journal-size", "10m" }, { "max-ixfr-ratio", "100%" }, { "message-compression", "yes" },
-        { "reuseport", "yes" }, { "zone-statistics", "full" }, { "update-quota", "100" }, { "http-port", "80" }, { "https-port", "443" },
+        { "reuseport", "yes" }, { "zone-statistics", "full" }, { "http-port", "80" }, { "https-port", "443" },
         { "http-listener-clients", "300" }, { "http-streams-per-connection", "100" }, { "lmdb-mapsize", "32M" }, { "new-zones-directory", "\"d\"" },
         { "tkey-gssapi-keytab", "\"k\"" }, { "preferred-glue", "A" }, { "resolver-query-timeout", "10" },
         { "resolver-use-dns64", "no" }, { "min-transfer-rate-in", "10240 5" }, { "sig-signing-nodes", "100" }, { "sig-signing-signatures", "10" },
@@ -5449,6 +5482,106 @@ static void test_bind_option_values_update_policy(void) {
         CHECK(p && !update_policy_allows(p, "k7", "k7", 1));       /* the dropped grant allows nothing */
         free_server_config_fields(&cfg);
     }
+    /* `*` alone (and `*.`) is the wildcard under the root: every key, and as the name of a wildcard rule every name (BIND lib/dns/name.c dns_name_matcheswildcard()).  It was taken for a key of that
+     * name: a grant for all refused them, and a deny for all let them in */
+    if (ok_with("every key",
+                "zone \"g.test\" { type master; file \"u\"; update-policy { grant * zonesub A; }; };\n"
+                "zone \"d.test\" { type master; file \"u\"; update-policy { deny * name keep.d.test. ANY; grant k1 zonesub ANY; }; };\n"
+                "zone \"dot.test\" { type master; file \"u\"; update-policy { deny *. name keep.dot.test. ANY; grant \"*\" wildcard * TXT; grant *. wildcard *. AAAA; }; };\n"
+                "zone \"self.test\" { type master; file \"u\"; update-policy { grant * self * A; grant * selfsub . AAAA; grant * selfwild . TXT; }; };\n", "", &cfg)) {
+        const update_policy_t *g = zext(view_find_zone_config(cfg.views, "g.test"))->upd_policy, *d = zext(view_find_zone_config(cfg.views, "d.test"))->upd_policy;
+        const update_policy_t *t = zext(view_find_zone_config(cfg.views, "dot.test"))->upd_policy, *s = zext(view_find_zone_config(cfg.views, "self.test"))->upd_policy;
+        CHECK(g && update_policy_allows(g, "k1", "www.g.test.", 1) && update_policy_allows(g, "a.b.c.", "www.g.test.", 1) && !update_policy_allows(g, "k1", "www.g.test.", 16));
+        CHECK(g && !update_policy_allows(g, NULL, "www.g.test.", 1) && !update_policy_allows(g, ".", "www.g.test.", 1));      /* (the root is not below itself) */
+        CHECK(d && !update_policy_allows(d, "k1", "keep.d.test.", 1) && update_policy_allows(d, "k1", "www.d.test.", 1) && !update_policy_allows(d, "k2", "www.d.test.", 1));
+        CHECK(t && !update_policy_allows(t, "k1", "keep.dot.test.", 16) && update_policy_allows(t, "k1", "x.dot.test.", 16) && update_policy_allows(t, "k1.x", "dot.test.", 28));
+        CHECK(s && update_policy_allows(s, "h.self.test.", "h.self.test.", 1) && !update_policy_allows(s, "h.self.test.", "i.self.test.", 1));
+        CHECK(s && update_policy_allows(s, "h.self.test.", "a.h.self.test.", 28) && update_policy_allows(s, "h.self.test.", "a.h.self.test.", 16) && !update_policy_allows(s, "h.self.test.", "h.self.test.", 16));
+        free_server_config_fields(&cfg);
+    }
+    /* (a label that only begins with a star is none) */
+    if (ok_with("a star in a label", "zone \"g.test\" { type master; file \"u\"; update-policy { grant *x zonesub A; grant x.* zonesub A; }; };", "", &cfg)) {
+        const update_policy_t *g = zext(first_zone(&cfg))->upd_policy;
+        CHECK(g && !update_policy_allows(g, "k1", "www.g.test.", 1) && !update_policy_allows(g, "x.k1", "www.g.test.", 1) && update_policy_allows(g, "*x", "www.g.test.", 1));
+        free_server_config_fields(&cfg);
+    }
+    /* a grant for a wildcard trusts every key below it: none of them may have the secret of the sample; a deny trusts nobody */
+#define PLACEHOLDER_KEY "key \"a.b\" { algorithm hmac-sha256; secret \"" KARIDNS_SAMPLE_SECRET_PLACEHOLDER "\"; };\n"
+    expect_an_error("grant * and the sample's secret", PLACEHOLDER_KEY "zone \"z.test\" { type master; file \"z\"; update-policy { grant * zonesub A; }; };", "key 'a.b' is used here but its secret is still the sample");
+    expect_an_error("grant *.b and the sample's secret", PLACEHOLDER_KEY "zone \"z.test\" { type master; file \"z\"; update-policy { grant *.b zonesub A; }; };", "key 'a.b' is used here");
+    /* ... if it can change something in the zone with that: not by the names of the key itself when the zone has none of them, and not behind a deny for the whole zone and every type */
+    static const struct { const char *key, *zone, *policy; bool bad; } reach[] = {
+      { "a.b", "z.test", "grant * self * A;", false }, { "a.b", "z.test", "grant * selfsub * A;", false }, { "a.b", "z.test", "grant * selfwild * A;", false },
+      { "h.z.test", "z.test", "grant * self * A;", true }, { "H.Z.Test.", "z.test", "grant * self * A;", true }, { "z.test", "z.test", "grant * self * A;", true },
+      { "h.z.test", "z.test", "grant * selfsub * A;", true }, { "h.z.test", "z.test", "grant * selfwild * A;", true }, { "xz.test", "z.test", "grant * selfsub * A;", false },
+      { "test", "z.test", "grant * self * A;", false }, { "test", "z.test", "grant * selfsub * A;", true }, { "test", "z.test", "grant * selfwild * A;", true },      /* (a key above the zone) */
+      { "est", "z.test", "grant * selfsub * A;", false }, { "h.z.test", "z.test", "grant *.other self * A;", false },
+      { "a.b", "z.test", "deny a.b zonesub ANY; grant * zonesub A;", false }, { "a.b", "z.test", "deny * zonesub ANY; grant * zonesub A;", false },
+      { "a.b", "z.test", "deny *.b zonesub ANY; grant * zonesub ANY;", false }, { "a.b", "z.test", "deny *.c zonesub ANY; grant * zonesub A;", true },
+      { "a.b", "z.test", "grant * zonesub A; deny * zonesub ANY;", true }, { "a.b", "z.test", "deny a.b zonesub A; grant * zonesub A;", true },
+      { "a.b", "z.test", "deny a.b zonesub; grant * zonesub;", true }, { "a.b", "z.test", "deny a.b zonesub A ANY; grant * zonesub A;", false },
+      { "a.b", "z.test", "deny a.b subdomain test ANY; grant * zonesub A;", false }, { "a.b", "z.test", "deny a.b subdomain x.z.test ANY; grant * zonesub A;", true },
+      { "a.b", "z.test", "deny a.b name z.test ANY; grant * zonesub A;", true }, { "a.b", "z.test", "deny a.b wildcard *.z.test ANY; grant * zonesub A;", true },
+      { "a.b", "z.test", "deny a.b wildcard *.test ANY; grant * zonesub A;", false }, { "a.b", "z.test", "deny a.b wildcard * ANY; grant * zonesub A;", false },
+      { "a.b", "z.test", "deny a.b self * ANY; grant * zonesub A;", true }, { "a.b", "z.test", "deny a.b selfsub * ANY; grant * zonesub A;", true },
+      { "test", "z.test", "deny * selfsub * ANY; grant * zonesub A;", false }, { "test", "z.test", "deny * selfwild * ANY; grant * zonesub A;", false },
+      { "z.test", "z.test", "deny * selfsub * ANY; grant * zonesub A;", false }, { "z.test", "z.test", "deny * selfwild * ANY; grant * zonesub A;", true },
+      { "a.b", "z.test", "deny a.b zonesub A;", false }, { "a.b", "z.test", "deny * zonesub A; grant *.c zonesub A;", false },
+      { "a.b", "z.test", "deny a.b zonesub ANY; grant a.b zonesub A;", true },      /* (named to be used) */
+      { "a.b", "z.test", "deny a.b zonesub ANY; grant * zonesub A; grant *.b name x.z.test A;", false },
+    };
+    for (size_t i = 0; i < sizeof(reach) / sizeof(reach[0]); i++) {
+        char txt[1024], what[300];
+        snprintf(what, sizeof(what), "key %s: %s", reach[i].key, reach[i].policy);
+        snprintf(txt, sizeof(txt), "key \"%s\" { algorithm hmac-sha256; secret \"" KARIDNS_SAMPLE_SECRET_PLACEHOLDER "\"; };\nzone \"%s\" { type master; file \"z\"; update-policy { %s }; };", reach[i].key, reach[i].zone, reach[i].policy);
+        if (reach[i].bad) expect_an_error(what, txt, "is used here but its secret is still the sample");
+        else if (ok_with(what, txt, "placeholder", &cfg)) {      /* (the warning for a key with this secret) */
+            /* and it is so: the key may change nothing */
+            const update_policy_t *const p = zext(first_zone(&cfg))->upd_policy;
+            const char *const names[] = { "z.test.", "x.z.test.", "a.x.z.test.", "h.z.test.", "a.h.z.test.", "*.z.test.", "b.z.test." };
+            static const uint16_t types[] = { 1, 2, 5, 6, 16, 28, 46, 65 };
+            int may = 0;
+            for (size_t n = 0; n < sizeof(names) / sizeof(names[0]); n++)
+                for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); t++) may += update_policy_allows(p, reach[i].key, names[n], types[t]);
+            CHECK_MSG(may == 0, "%s: %d changes are allowed", what, may);
+            free_server_config_fields(&cfg);
+        }
+    }
+    /* A zone shared with in-view: a request through that view is signed with the keys of that view, also with one that has the name of a key of the owner's view.  v1: its keys, what is in its zone, what else is in
+     * it; v2: its keys, what its in-view zone and it have besides */
+#define SAMPLE_K(n) "key \"" n "\" { algorithm hmac-sha256; secret \"" KARIDNS_SAMPLE_SECRET_PLACEHOLDER "\"; }; "
+#define GOOD_K(n) "key \"" n "\" { algorithm hmac-sha256; secret \"" SECRET_OK "\"; }; "
+    static const struct { const char *keys1, *zone1, *more1, *keys2, *zone2, *more2, *want; } shared[] = {
+      { "", "update-policy { grant * zonesub A; };", "", SAMPLE_K("p"), "", "", "zone 'z.test.' in view 'v2' update-policy: key 'p'" },
+      { GOOD_K("k"), "update-policy { grant k zonesub A; };", "", SAMPLE_K("k"), "", "", "zone 'z.test.' in view 'v2' update-policy: key 'k'" },
+      { GOOD_K("k"), "allow-update { key k; };", "", SAMPLE_K("k"), "", "", "zone 'z.test.' in view 'v2' allow-update: key 'k'" },
+      { GOOD_K("k"), "allow-transfer { 192.0.2.1; key k; };", "", SAMPLE_K("K."), "", "", "zone 'z.test.' in view 'v2' allow-transfer: key 'K.'" },
+      { GOOD_K("k"), "allow-notify { key k; };", "", SAMPLE_K("k"), "", "", "in view 'v2' allow-notify" },
+      { GOOD_K("k"), "allow-query { key k; };", "", SAMPLE_K("k"), "", "", "in view 'v2' allow-query" },
+      { GOOD_K("k"), "tsig-key \"k\";", "", SAMPLE_K("k"), "", "", "in view 'v2' tsig-key" },
+      { GOOD_K("k"), "", "allow-update { key k; }; ", SAMPLE_K("k"), "", "", "in view 'v2' allow-update" },      /* (the owner's view: its lists hold, unless in-view-settings says view) */
+      /* all of them with a good key, or with one that these rights are not for */
+      { "", "update-policy { grant * zonesub A; };", "", GOOD_K("p"), "", "", NULL },
+      { GOOD_K("k"), "update-policy { grant k zonesub A; }; tsig-key \"k\"; allow-transfer { key k; };", "", GOOD_K("k"), "", "", NULL },
+      { GOOD_K("k"), "update-policy { grant k zonesub A; }; tsig-key \"k\"; allow-transfer { key k; };", "", SAMPLE_K("other"), "", "", NULL },
+      { "", "update-policy { grant * self * A; };", "", SAMPLE_K("p"), "", "", NULL },
+      { "", "update-policy { deny p zonesub ANY; grant * zonesub A; };", "", SAMPLE_K("p"), "", "", NULL },
+      { GOOD_K("k"), "allow-update { key k; };", "", SAMPLE_K("k"), "allow-update { none; }; ", "in-view-settings view; ", NULL },      /* (the list of the in-view zone holds) */
+      { GOOD_K("k"), "", "allow-update { key k; }; ", SAMPLE_K("k"), "", "in-view-settings view; ", NULL },                          /* (that of v1 does not) */
+    };
+    for (size_t i = 0; i < sizeof(shared) / sizeof(shared[0]); i++) {
+        char txt[2048], what[40];
+        snprintf(what, sizeof(what), "in-view and the sample's secret, %zu", i);
+        snprintf(txt, sizeof(txt), "view \"v1\" { match-clients { 127.0.0.1; }; %s%szone \"z.test\" { type master; file \"z\"; %s }; };\nview \"v2\" { %s%szone \"z.test\" { in-view \"v1\"; %s}; };", shared[i].keys1,
+                 shared[i].more1, shared[i].zone1, shared[i].keys2, shared[i].more2, shared[i].zone2);
+        if (shared[i].want) expect_an_error(what, txt, shared[i].want);
+        else if (ok_with(what, txt, "", &cfg)) free_server_config_fields(&cfg);
+    }
+    /* (a third view is looked at as well, and a view that does not share the zone is not) */
+    expect_an_error("in-view, the third view", "view \"v1\" { match-clients { 127.0.0.1; }; zone \"z.test\" { type master; file \"z\"; update-policy { grant * zonesub A; }; }; };\nview \"v2\" { match-clients { 127.0.0.2; }; " GOOD_K("p")
+                    "zone \"z.test\" { in-view \"v1\"; }; };\nview \"v3\" { " SAMPLE_K("p") "zone \"z.test\" { in-view \"v1\"; }; };", "zone 'z.test.' in view 'v3' update-policy");
+    if (ok_with("a view without the zone", "view \"v1\" { match-clients { 127.0.0.1; }; zone \"z.test\" { type master; file \"z\"; update-policy { grant * zonesub A; }; }; };\nview \"v2\" { " SAMPLE_K("p") "zone \"y.test\" { type master; file \"y\"; }; };", "", &cfg))
+        free_server_config_fields(&cfg);
     /* an empty policy refuses everything; a zone without one has none */
     if (ok_with("empty", "zone \"up.test\" { type master; file \"u\"; update-policy { }; };\nzone \"none.test\" { type master; file \"n\"; };", "", &cfg)) {
         const update_policy_t *p = zext(view_find_zone_config(cfg.views, "up.test"))->upd_policy;
@@ -6508,6 +6641,9 @@ static int decide_compare(const server_config_t *p, const zone_config_t *zp, con
     zone_config_t *zs = zone_config_with_received("z.test.", first_zone(&s), &rx->ext, &s, err, sizeof(err));
     CHECK(zs != NULL);
     CHECK(zs && (zext(zs)->tsig_key != NULL) == (fetch != NULL));               /* (it still fetches the zone with the key) */
+    zone_config_t *zs1 = zone_config_with_received("z.test.", first_zone(&s), &rx->ext, &s, err, sizeof(err));
+    CHECK(zs && zs1 && zext(zs)->num != 0 && zext(zs1)->num != 0 && zext(zs)->num != zext(zs1)->num && zext(first_zone(&s))->num == 0);      /* 0.8 A3: a number of its own, each time */
+    if (zs1) free_zone_config(zs1);
     n = zs ? zone_settings_render(&s, zs, false, text2, sizeof(text2)) : 0;
     zone_ext_shared_t *rx2 = db_parse_quiet(text2, err, sizeof(err));
     zone_config_t *zn = rx2 ? zone_config_with_received("z.test.", first_zone(&s), &rx2->ext, &s, err, sizeof(err)) : NULL;

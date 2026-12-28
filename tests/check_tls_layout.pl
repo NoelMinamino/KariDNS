@@ -6,8 +6,8 @@
 # All of it stands between `/* layout: begin */` and `/* layout: end */` in the files of @file.  The checksum of these regions, without comments and blanks, is written down here for each
 # number.  Before the first release with a number its sum may be replaced (`released` is ''); afterwards a change needs the next number, and a new line in %layout.
 #
-# And one rule about who writes frames: tls_ring_put() is called by end_with() (the one end of a query) and put_close() in dns_tls_conn.c, by tls_x_put() in dns_tls_xfer.c (a channel), by tls_front_queries() in tls_conn.c, and by
-# nobody else.  A second place that ends queries would be one that can forget to count them.
+# And one rule about who writes frames: tls_ring_put() is called by end_with() (the one end of a query) and put_close() in dns_tls_conn.c, by tls_x_put() in dns_tls_xfer.c (a channel), by tls_front_queries() in tls_conn.c, for a
+# connection to a primary or a NOTIFY target by tls_peer_send() in dns_tls_peer.c and put() in tls_peer.c, and by nobody else.  A second place that ends queries would be one that can forget to count them.
 #
 # And the two seq_cst fences of the bells in src/tls/tls_ring.c: the first statement of tls_bell(), and in tls_sleep() between the store of the wish and the last look.  Without one of
 # them a wake-up is lost a few times in a hundred thousand sleeps: a test that is short enough to run always does not see it, and ThreadSanitizer does not know fences
@@ -24,6 +24,7 @@ use File::Find ();
 # number => { sum, released: the first release that has it, '' = none yet }
 my %layout = (
     1 => { sum => 'e5462d41f2341f83abfe7072f3603a1bed9a70911f914d732ae430ba1f39aff5', released => '' },
+    2 => { sum => '87ff0f8398a2919004237b4bd4c320577376b57f7ca8b807afe16bba757d5639', released => '' },      # --role client
 );
 my %file = ('src/tls/tls_msg.h' => 1, 'src/tls/tls_ring.h' => 1, 'src/server/core/dns_tls_sup.c' => 1);      # => the regions in it
 
@@ -56,7 +57,7 @@ elsif ($layout{$number}{sum} ne $sum && $layout{$number}{released} ne '') {
 elsif ($layout{$number}{sum} ne $sum) {
     push @err, "what karidns and karidns-tls exchange has changed.  Layout $number is in no release yet: if it still is in none, write the sum $sum into %layout of tests/check_tls_layout.pl; else raise TLS_LAYOUT";
 }
-my %put = ('src/server/core/dns_tls_conn.c' => 2, 'src/server/core/dns_tls_xfer.c' => 1, 'src/tls/tls_conn.c' => 1);
+my %put = ('src/server/core/dns_tls_conn.c' => 2, 'src/server/core/dns_tls_xfer.c' => 1, 'src/server/core/dns_tls_peer.c' => 1, 'src/tls/tls_conn.c' => 1, 'src/tls/tls_peer.c' => 1);
 my %seen;
 File::Find::find({ no_chdir => 1, wanted => sub {
     my $f = $File::Find::name;

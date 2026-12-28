@@ -1,4 +1,4 @@
-.TH KARICTL 8 "2026-12-27" "KariDNS" "KariDNS Manual"
+.TH KARICTL 8 "2026-12-28" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karictl.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karictl \- Remote Control and Management Utility for KariDNS
@@ -346,13 +346,14 @@ not done now. \fBreload\fR and \fBreconfig\fR first wait for such readers as
 long as they last in normal operation: the longest \fBprogram\-timeout\fR or
 \fBforward\-timeout\fR of the configuration plus 0.5 s, at least 1 s and at most
 5 s (a worker that waits for a program zone's plugin or a forward zone's
-forwarders reads the configuration meanwhile). Only a reader that stays longer
-gives this reply, within that time. The server then applies the reload by
-itself, with what the command was to do (\fBreload\fR: every zone file and the
-request to the database loader), within a second of the reader leaving; the log
-says when (\fBThe postponed reload was applied\fR). karictl exits with status 3
-for this reply, as for every \fBERROR\fR. A zone transfer that waits for a slow
-client is not such a reader.
+forwarders reads the configuration meanwhile); 5 s while a dynamic update is
+being done, which takes a second or more in a zone of some hundred thousand
+records. Only a reader that stays longer gives this reply, within that time. The
+server then applies the reload by itself, with what the command was to do
+(\fBreload\fR: every zone file and the request to the database loader), within a
+second of the reader leaving; the log says when (\fBThe postponed reload was
+applied\fR). karictl exits with status 3 for this reply, as for every
+\fBERROR\fR. A zone transfer that waits for a slow client is not such a reader.
 .PP
 Every \fBERROR\fR reply makes \fBkarictl\fR exit with status 3.
 .RE
@@ -570,14 +571,19 @@ while the checkpoint that ends it cannot be written: an alert) and
 \fBkaridns_store_fill_since_seconds\fR (since when, unix time; 0 when it is on
 disk); in JSON \fBstore_fill\fR (\fBnone\fR: no store, \fBon\-disk\fR,
 \fBrunning\fR, \fBending\fR or \fBblocked\fR) and
-\fBstore_fill_since\fR. \fBkaridns_db_start_dropped_total\fR is the sum of
-counters that several threads write: a read that races the end of the start may
-differ by a few queries from the number the end line \fB[DB] starting
-ended ...\fR and the later reads give, which are fixed. The queries and replies
-that were lost between the routers and the workers (\fBipcstats\fR below) are in
-the server part too:
-\fBkaridns_ipc_events_total{event="router.worker.dropped_full"}\fR and the other
-events of \fBipcstats\fR (the name without the \fBipc.\fR prefix;
+\fBstore_fill_since\fR. Dynamic updates over UDP and TCP (0.8): the gauges
+\fBkaridns_updates_waiting\fR and \fBkaridns_updates_running\fR, and the counter
+\fBkaridns_updates_total\fR with \fBresult\fR \fBdone\fR (whatever the answer),
+\fBdropped\fR (past \fBupdate\-quota\fR) or \fBexpired\fR (answered with
+SERVFAIL because it had waited for two minutes; one that would have been refused
+by then in any case is \fBdone\fR); in JSON
+\fBupdates\fR. \fBkaridns_db_start_dropped_total\fR is the sum of counters that
+several threads write: a read that races the end of the start may differ by a
+few queries from the number the end line \fB[DB] starting ended ...\fR and the
+later reads give, which are fixed. The queries and replies that were lost
+between the routers and the workers (\fBipcstats\fR below) are in the server
+part too: \fBkaridns_ipc_events_total{event="router.worker.dropped_full"}\fR and
+the other events of \fBipcstats\fR (the name without the \fBipc.\fR prefix;
 \fBrouter.worker.spilled\fR is not a loss), in JSON \fBipc\fR
 \fB{"router.worker.spilled":N, ...}\fR. They are left out when the server does
 not know \fBipcstats\fR. Queries that no zone answered (REFUSED for a name
@@ -851,99 +857,92 @@ started. \fBtls.enabled=0\fR alone: the server has no TLS listener. Needs the
 read permission of a restricted control key. In \fBstats\fR they are the
 \fBkaridns_tls_*\fR metrics, in JSON the object \fBtls\fR.
 .RS 8
-.PP
-.TS
-lbw(23) lbw(40)
-lw(23) lw(40).
-\&Name	\&Meaning
-_
-\&\fBtls.running\fR	T{
+.TP 8
+\fBtls.running\fR
 1 while \fBkaridns\-tls\fR runs, 0 while it waits to be started again
-T}
-\&\fBtls.active\fR	T{
+.TP 8
+\fBtls.active\fR
 connections open now, those in their handshake included (\fBtls\-clients\fR is
 the limit)
-T}
-T{
+.TP 8
 \fBtls.accepted\fR, \fBtls.refused\fR
-T}	T{
 connections accepted, and of them those closed at once: \fBtls\-clients\fR were
 open, or \fBkaridns\-tls\fR did not run
-T}
-\&\fBtls.queries\fR	T{
+.TP 8
+\fBtls.queries\fR
 queries over TLS that a zone was found for (the counters of the zones have them
 under TCP)
-T}
-T{
+.TP 8
 \fBtls.handshakes\fR, \fBtls.handshake_errors\fR
-T}	T{
 handshakes completed, and those that failed or were not finished in time
-T}
-\&\fBtls.handshakes_delayed\fR	T{
+.TP 8
+\fBtls.handshakes_delayed\fR
 connections whose handshake had to wait because the handshakes had used up
 \fBtls\-handshake\-share\fR
-T}
-\&\fBtls.handshake_cpu_ms\fR	T{
+.TP 8
+\fBtls.handshake_cpu_ms\fR
 the CPU time of all handshakes, in milliseconds
-T}
-\&\fBtls.transfers\fR	T{
+.TP 8
+\fBtls.transfers\fR
 zone transfers to secondaries that run over TLS now (32 at
 most). \fBkaridns_transfers_out_total{proto="tls"}\fR in \fBstats\fR counts what
 became of them
-T}
-\&\fBtls.updates_refused\fR	T{
-dynamic updates answered with SERVFAIL because too many waited, or one waited
-too long
-T}
-\&\fBtls.memory_closes\fR	T{
+.TP 8
+\fBtls.updates_refused\fR
+dynamic updates answered with SERVFAIL because 4 others of their connection
+waited
+.TP 8
+\fBtls.memory_closes\fR
 connections closed because too many answers waited for clients that do not read
-T}
-\&\fBtls.channel_full\fR	T{
+.TP 8
+\fBtls.channel_full\fR
 connections closed because \fBkaridns\-tls\fR did not take them in time
-T}
-T{
+.TP 8
 \fBtls.reloads\fR, \fBtls.reload_errors\fR
-T}	T{
 certificates loaded and refused, those of the start included
-T}
-\&\fBtls.listeners_down\fR	T{
+.TP 8
+\fBtls.listeners_down\fR
 listeners without a usable certificate: they close every connection (karidns(8)
 "DNS over TLS")
-T}
-\&\fBtls.listeners_closed\fR	T{
+.TP 8
+\fBtls.listeners_closed\fR
 listeners that could not be opened when the server came back after a crash; they
 are tried again every 10 s (karidns(8) "DNS over TLS")
-T}
-\&\fBtls.off\fR	T{
+.TP 8
+\fBtls.off\fR
 1 (and no other counter but \fBtls.enabled=0\fR) when the server came back after
 a crash without DNS over TLS (\fBtls.off\fR in the log)
-T}
-\&\fBtls.link_broken\fR	T{
+.TP 8
+\fBtls.link_broken\fR
 links to \fBkaridns\-tls\fR that were given up because it broke a rule or stood
 still: it was killed and started again
-T}
-\&\fBtls.late_wakes\fR	T{
+.TP 8
+\fBtls.late_wakes\fR
 wake-ups between the two processes that came by a time limit: a busy host; no
 harm
-T}
-\&\fBtls.late_answers\fR	T{
+.TP 8
+\fBtls.late_answers\fR
 answers dropped because their connection was gone
-T}
-\&\fBtls.unanswered\fR	T{
+.TP 8
+\fBtls.peers.*\fR
+only when a primary or a NOTIFY target has a \fBtls\fR: \fBrunning\fR,
+\fBactive\fR (connections open now), \fBhandshakes\fR, \fBhandshake_errors\fR,
+\fBreloads\fR, \fBreload_errors\fR, \fBstarts\fR, \fBlink_broken\fR,
+\fBdown_why\fR as above, for the connections that this server opens;
+\fBunusable\fR: \fBtls\fR statements whose files cannot be used; \fBoff\fR: 1
+when the server came back after a crash without it
+.TP 8
+\fBtls.unanswered\fR
 queries that got no end, whose connection was closed: a defect of the server,
 always 0 (report it)
-T}
-T{
+.TP 8
 \fBtls.down_why\fR, \fBtls.down_detail\fR
-T}	T{
 why \fBkaridns\-tls\fR ended last, as numbers; \fBstatus\fR says it in words. 0:
 never
-T}
-\&\fBtls.starts\fR	T{
+.TP 8
+\fBtls.starts\fR
 starts of \fBkaridns\-tls\fR: more than 1 means it ended and was started again
 (the log says why)
-T}
-.TE
 .RE
 .TP 8
 \fBplugins [zone [view]]\fR

@@ -788,6 +788,8 @@ extern _Atomic uint32_t store_test_mincore_stall_ms, store_test_mincore_stall_ev
 /* COPY mode reads a record into the image's buffer directly, not through the reading thread's buffer (0.7, store_image_read()) */
 extern _Atomic int store_test_rbuf_off;
 #ifdef KARIDNS_UNIT_TEST
+/* called by store_journal_wait() before each of its waits (bg_mu held): a test sees that the waiter does not hold the writer mutex (store_test_writer_free()) */
+extern void (*_Atomic store_test_jwait_hook)(store_t *s);
 /* SIGKILL the process at the n-th crash point (0 = off); the points lie between every step of a write sequence (in every thread of the store) */
 extern _Atomic long store_test_crash_countdown;
 extern void (*store_test_crash_hook)(void);           /* called at every crash point before the countdown (a test copies the files there) */

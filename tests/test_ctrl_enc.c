@@ -193,7 +193,7 @@ static void status(void) {
   V(boot_time); V(last_configured_time); V(num_zones); V(xfers_running); V(tcp_clients); V(tcp_high_water); V(worker_threads); V(rrl_dropped); V(rrl_slipped); V(ede_proh); V(ede_na); V(ede_ns); V(ede_oth);
   V(dnstap_truncated); V(ncpus); V(db_bytes_resident); V(db_bytes_retired); V(other_bytes_resident); V(other_bytes_retired); V(db_bytes_previous); V(other_bytes_previous); V(debug_level);
   V(dnstap_dropped_queue_full); V(dnstap_dropped_not_connected); V(dnstap_reconnects); V(reclaim_snapshots_waiting); V(reclaim_oldest_age_ms); V(reclaim_zone_versions_waiting); V(reclaim_warnings);
-  V(secondaries_expired); V(secondaries_expired_stale); V(secondaries_expired_servfail); V(not_ready_dropped); V(db_state_ms); V(db_zones_unread); V(db_start_dropped); V(store_fill_since);
+  V(secondaries_expired); V(secondaries_expired_stale); V(secondaries_expired_servfail); V(not_ready_dropped); V(db_state_ms); V(db_zones_unread); V(db_start_dropped); V(store_fill_since); V(updates_waiting); V(updates_running); V(updates_done); V(updates_dropped); V(updates_expired);
 #undef V
   strcpy(s.config_file, "/etc/k.conf"); strcpy(s.version, "0.8.0"); strcpy(s.hostname, "ns1"); strcpy(s.os_name, "FreeBSD"); strcpy(s.os_release, "15.1"); strcpy(s.machine, "arm64");
   s.frontend_alive = s.response_logging = true;
@@ -209,7 +209,7 @@ static void status(void) {
     { "zone_bytes_database_resident", 0 }, { "zone_bytes_database_retired", 0 }, { "zone_bytes_other_resident", 0 }, { "zone_bytes_other_retired", 0 }, { "zone_bytes_database_previous", 0 },
     { "zone_bytes_other_previous", 0 }, { "debug_level", 1 }, { "dnstap_dropped_queue_full", 0 }, { "dnstap_dropped_not_connected", 0 }, { "dnstap_reconnects", 0 }, { "reclaim_snapshots_waiting", 0 },
     { "reclaim_oldest_snapshot_age_ms", 0 }, { "reclaim_zone_versions_waiting", 0 }, { "reclaim_warnings", 0 }, { "secondaries_expired_total", 0 }, { "secondaries_expired_stale", 0 },
-    { "secondaries_expired_servfail", 0 }, { "not_ready_dropped", 0 }, { "db_start_ms", 1 }, { "db_zones_unread", 0 }, { "db_start_dropped", 0 }, { "store_fill_since", 1 },
+    { "secondaries_expired_servfail", 0 }, { "not_ready_dropped", 0 }, { "db_start_ms", 1 }, { "db_zones_unread", 0 }, { "db_start_dropped", 0 }, { "store_fill_since", 1 }, { "updates_waiting", 0 }, { "updates_running", 0 }, { "updates_done", 0 }, { "updates_dropped", 0 }, { "updates_expired", 0 },
   };
   for (size_t i = 0; i < sizeof(N) / sizeof(N[0]); i++) CHECK(N[i].sign ? is_i64(A, N[i].name, 1000 + (int64_t)i) : is_u64(A, N[i].name, 1000 + i));
   CHECK(is_str(A, "config_file", "/etc/k.conf") && is_str(A, "version", "0.8.0") && is_str(A, "hostname", "ns1") && is_str(A, "os", "FreeBSD") && is_str(A, "os_release", "15.1") && is_str(A, "machine", "arm64"));
@@ -229,7 +229,7 @@ static void status(void) {
   CHECK(ctrl_enc_status(&a, &s));
   right(&a);
   printf("    (the longest STATUS: %zu octets of %zu)\n", a.len, a.cap);
-  CHECK(a.len <= 2300);                        /* (what karidns-ctrl adds: test_ctrl_serve) */
+  CHECK(a.len <= 2500);                        /* (what karidns-ctrl adds: test_ctrl_serve) */
 }
 
 static void stats(void) {
