@@ -929,8 +929,10 @@ static void walk_end(void) {
     z->order = z->set = 0;
     z->walk = 0;                           /* (else it would count as seen when the numbers come round to this one) */
   }
-  if (W.nloc >= T.n) due_sort();
-  T.must = T.ndue;
+  if (!v->walked) {                        /* (a walk for names that were lost: what it found has its turn, and the set does not wait for it) */
+    if (W.nloc >= T.n) due_sort();
+    T.must = T.ndue;
+  }
   v->next = now + WALK_SHARE * (now - W.t0);
   v->walked = !W.bad && !repl_set_state(v->name, &token) && token == v->token;
   const bool bad = W.bad;
@@ -988,7 +990,7 @@ static void news_read(void) {
     pub_zone_t *const z = table_find(&T, (unsigned)vi, name);
     if (z && z->feeds) {
       look_later(z);
-    } else if (T.view[vi].db) {            /* a new zone of the database, or one that is no primary */
+    } else if (T.view[vi].db && T.view[vi].token) {      /* a new zone of the database, or one that is no primary.  (Token 0: the view is walked over again anyway) */
       uint64_t key;
       zone_ext_shared_t *sh = NULL;
       if (g_db->one(view, name, &key, &sh) >= 0) T.view[vi].token = 0, T.view[vi].walked = false;
