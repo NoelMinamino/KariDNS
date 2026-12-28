@@ -2367,7 +2367,8 @@ void zone_publish_ex(zone_db_entry_t *entry, zone_version_t *next, int64_t keep_
     zone_glue_note_arrival(zone_vname(entry), entry->domain);            /* a new zone: the tick looks at the zones that can use it (not the whole directory) */
   if (alias_touch)
     alias_notify();
-  zone_published_say(zone_vname(entry), entry->domain);
+  if (!entry->is_secondary && (!first || entry->source != ZONE_SRC_DB))      /* (no feed has a secondary; and a new entry of the database is not registered yet: dbreg_commit() says it, if the version is new) */
+    zone_published_say(zone_vname(entry), entry->domain);
 }
 
 void zone_publish(zone_db_entry_t *entry, zone_version_t *next) {
@@ -5555,10 +5556,34 @@ int dbreg_store_again(const char *view, const char *name, uint32_t serial, const
     return rc;
 }
 
+zone_seen_t zone_seen(const char *view, const char *name) {
+    zone_seen_t s = { .there = -1 };
+    if (!atomic_load_explicit(&g_published, memory_order_acquire)) return s;
+    pthread_mutex_lock(&g_zone_db_rebuild_lock);
+    const dbreg_view_t *const rv = dbreg_view_get(view, false);
+    const dbreg_zone_t *const z = rv ? dbreg_find(rv, name, zdir_name_hash(name)) : NULL;
+    if (z) s.there = dbreg_feed_look(z, &s.key);
+    pthread_mutex_unlock(&g_zone_db_rebuild_lock);
+    const dbdir_ops_t *const ops = dbdir();
+    dbdir_rec_t r;
+    s.asked = true;
+    if (s.there >= 0 || !ops || !ops->rec_get(view, name, &r)) return s;
+    const bool other = (r.flags & STORE_F_NONSTORE) != 0, change = (r.flags & STORE_F_KIND_CHG) != 0;      /* (as db_store_feed_one() has it) */
+    s.there = other != change ? -1 : !other && r.state == STORE_STATE_STORED;
+    s.key = s.there == 1 ? dbreg_feed_key(r.digest) : r.flags & STORE_F_REJECTED_NEW ? DBREG_FEED_NEVER : 0;
+    return s;
+}
+
+void zone_published_new(const char *view, const char *name, const zone_seen_t *before) {
+    const zone_seen_t now = zone_seen(view, name);
+    if (now.asked && !(before->asked && now.there == before->there && now.key == before->key)) zone_published_say(view, name);
+}
+
 int dbreg_commit(const char *view, const char *name, zone_db_entry_t *entry, bool created, int64_t source_id,
                  uint32_t serial, const uint8_t digest[32], bool *shadowed) {
+    const zone_seen_t was = zone_seen(view, name);
     const int rc = dbreg_commit_x(view, name, entry, created, source_id, serial, digest, shadowed, NULL, 0);
-    zone_published_say(view, name);
+    zone_published_new(view, name, &was);
     return rc;
 }
 
@@ -5659,6 +5684,7 @@ int dbreg_commit_store_only(const char *view, const char *name, const zone_image
  * DBREG_COLD_RESIDENT: the version that was offered is not what the Backend has, so the caller has the loader send it again.  0: recorded; -1: out of memory. */
 int dbreg_commit_cold(const char *view, const char *name, int64_t source_id, uint32_t serial, const uint8_t digest[32], zone_ext_shared_t *shared) {
     const cfg_look_t look = dbreg_config_look(view, name);
+    const zone_seen_t was = zone_seen(view, name);
     int rc = -1;
     bool err_sink = false;
     uint32_t err_zid = ZREF_NOZID;
@@ -5744,7 +5770,7 @@ int dbreg_commit_cold(const char *view, const char *name, int64_t source_id, uin
 out:
     pthread_mutex_unlock(&g_zone_db_rebuild_lock);
     if (err_sink) dbreg_err_sink_clear(err_zid);
-    if (rc == 0) zone_published_say(view, name);
+    if (rc == 0) zone_published_new(view, name, &was);
     return rc;
 }
 
@@ -5835,6 +5861,7 @@ uint16_t dbreg_reject_flags(const char *reason) {
 }
 
 bool dbreg_reject_ex(const char *view, const char *name, int64_t source_id, const char *reason, bool mark_record) {
+    const zone_seen_t was = zone_seen(view, name);
     bool ok = false;
     uint32_t zid = 0xFFFFFFFFu;
     const dbdir_ops_t *ops = dbdir();
@@ -5875,7 +5902,7 @@ bool dbreg_reject_ex(const char *view, const char *name, int64_t source_id, cons
     }
     /* a body that was refused for a stamp the record no longer has (mark_record false) is not a rejection of the version that the record has now: no text is kept for it, in either ring */
     if (ok && mark_record) dbreg_err_note_st(view, name, zid, stamp, reason && reason[0] ? reason : "rejected");
-    zone_published_say(view, name);
+    zone_published_new(view, name, &was);
     return ok;
 }
 

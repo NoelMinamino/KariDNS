@@ -357,6 +357,7 @@ static struct {
     atomic_int broken;                               /* the walk cannot read the record after so many */
     atomic_int walks, change;                         /* that have begun; the n-th piece from now: a batch comes in the middle */
     atomic_int later, bad;                            /* so many of the next bodies are not there now, or cannot be used */
+    atomic_bool slow;                                 /* a look takes a millisecond, as with 100,000 zones they take one all together */
 } B = { .mu = PTHREAD_MUTEX_INITIALIZER, .token = 1 };
 
 static const char *b_state(const char *view, uint64_t *token) {
@@ -388,6 +389,7 @@ static int b_one(const char *view, const char *zone, uint64_t *key, zone_ext_sha
     (void)view;
     *key = 0;
     *sh = b_settings(zone);
+    if (B.slow) usleep(1000);
     pthread_mutex_lock(&B.mu);
     for (int i = 0; i < B.n; i++) if (strcmp(B.z[i].name, zone) == 0) r = B.z[i].there, *key = B.z[i].key;
     pthread_mutex_unlock(&B.mu);
@@ -1111,6 +1113,52 @@ static void memory(void) {
     }
 }
 
+/* Publications without end, more than there is room for, while the first list is made: it comes all the same.  (Queries for zones that are not in memory made that many, 20,000 a second, and the zones
+ * that had been looked at were always looked at again before the others) */
+static atomic_bool t_storm;
+static void *storm_thread(void *arg) {
+    char n[32];
+    (void)arg;
+    for (unsigned i = 0; atomic_load(&t_storm); i++) {
+        snprintf(n, sizeof(n), "s%u.test.", i % 200);
+        published("db", n);
+        if (i % 500 == 0) usleep(1000);
+    }
+    return NULL;
+}
+static void storm(void) {
+    static char text[40000];
+    pthread_t t;
+    char n[32];
+    snprintf(text, sizeof(text), "%s/t", g_dir);
+    FILE *const f = fopen(text, "w");
+    CHECK(f && fprintf(f, "$TTL 300\n@ SOA ns1 h 1 3600 600 86400 60\n@ NS ns1\nns1 A 192.0.2.1\n") > 0);
+    fclose(f);
+    pthread_mutex_lock(&B.mu);
+    B.n = 0;
+    pthread_mutex_unlock(&B.mu);
+    size_t at = (size_t)snprintf(text, sizeof(text), "options { database { driver sqlite3; database-file \"/x\"; loader-user \"l\"; }; remote-control { listen-on { 192.0.2.1; }; user \"p3\"; tx-user \"p4\"; }; };\n"
+                                 "view \"src\" { match-clients { 192.0.2.1; }; database none;\n");
+    for (int i = 0; i < 200; i++) at += (size_t)snprintf(text + at, sizeof(text) - at, "zone \"s%d.test\" { type master; file \"%s/t\"; };\n", i, g_dir);
+    snprintf(text + at, sizeof(text) - at, "};\nview \"db\" { publish-feed \"storm\" { peers { r1; }; }; };\n");
+    for (int i = 0; i < 200; i++) snprintf(n, sizeof(n), "s%d.test.", i), b_set(n, true, 1000 + (uint64_t)i);
+    B.slow = true;
+    atomic_store(&t_storm, true);
+    CHECK(pthread_create(&t, NULL, storm_thread, NULL) == 0);
+    conf("%s", text);
+    while (strcmp(D.feed[0], "storm") != 0) CHECK(frame(20000) == 1);
+    whole(0, D.whole[0] + 1);
+    CHECK(count(0) == 201);                      /* (and the one that the walk has always) */
+    /* a zone that changes meanwhile is found: by its name, or by the walk when that is lost */
+    b_set("s7.test.", true, 5000);
+    const unsigned said = D.said[0];
+    while (D.said[0] == said) CHECK(frame(20000) == 1);
+    whole(0, D.whole[0] + 1);
+    atomic_store(&t_storm, false);
+    pthread_join(t, NULL);
+    B.slow = false;
+}
+
 int main(void) {
     printf("test_repl_pub\n");
     signal(SIGPIPE, SIG_IGN);
@@ -1135,6 +1183,7 @@ int main(void) {
     RUN(removed);
     RUN(tags);
     RUN(database);
+    RUN(storm);
     RUN(memory);
     drop();
     atomic_store(&g_test_threads_stop, true);

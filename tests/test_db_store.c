@@ -13201,9 +13201,6 @@ static void kc_cases(void) {
                     /* (what the loader refuses is marked in the record; what the Backend refuses is held without a mark, for that the loop is a window) */
                     for (int w = 0; w < 400 && !(kc_rec(zn, &z) && (z.flags & STORE_F_REJECTED_NEW)); w++) kc_poll(5);
                     if (c[i].how < 2) CHECK_MSG(z.flags & STORE_F_REJECTED_NEW, "%s (%s): not marked as refused: the case shows nothing, %s", zn, c[i].what, kc_recstr(zn));
-                    /* 0.8 B3: the feeds are told, after the mark: they wait for the data of a zone that is on its way */
-                    for (int w = 0; c[i].how < 2 && !c[i].sec && w < 400 && !atomic_load(&g_rf_told); w++) kc_poll(5);
-                    if (c[i].how < 2 && !c[i].sec) CHECK_MSG(atomic_load(&g_rf_told) > 0, "%s (%s): refused, and the feeds hear nothing of it", zn, c[i].what);
                 }
             }
             bool have = kc_reload_result(&rr);
@@ -13218,7 +13215,28 @@ static void kc_cases(void) {
             if (!c[i].sec) CHECK_MSG(kw_stored(zn, 2, 10000), "%s: %s", zn, kc_recstr(zn));
             CHECK_MSG(kc_rec(zn, &z) && !(z.flags & STORE_F_REJECTED_NEW), "%s (%s) was read and is good: still marked as refused, %s", zn, c[i].what, kc_recstr(zn));
         }
+        /* 0.8 B3: a zone that has no version yet, and its first one is refused: the feeds are told, after the mark, as they wait for its data.  Refused once more: that is no news */
+        for (int i = 0; i < 2; i++) {
+            const char *const zn = i ? "rn2.test." : "rn1.test.";
+            const int64_t s = ++g_ksid;
+            kc_change(zn, s, KDB_CH_UPSERT, KDB_ZK_PRIMARY, 1, false);
+            for (int k = 0; k < 2; k++) {
+                kc_req_t *const r = k ? kc_reload_kind(zn, s, 1, KDB_ZK_PRIMARY) : kc_want(zn, 10000);
+                CHECK_MSG(r != NULL, "%s: %s", zn, k ? "the reload does not read it" : "not asked for");
+                atomic_store(&g_rf_told, 0);
+                if (i) kc_send_limit(r);
+                else kc_send_failed(r, false);
+                if (k == 0) for (int w = 0; w < 400 && !atomic_load(&g_rf_told); w++) kc_poll(5);
+                else (void)kc_reload_result(&(db_reload_result_t){0});
+                const int told = atomic_load(&g_rf_told);
+                CHECK_MSG(kc_rec(zn, &z) && (z.flags & STORE_F_REJECTED_NEW) && z.state != STORE_STATE_STORED, "%s: the case shows nothing, %s", zn, kc_recstr(zn));
+                CHECK_MSG(k ? told == 0 : told > 0, "%s, without a version, refused (%d): the feeds were told %d time(s)", zn, k + 1, told);
+            }
+        }
         CHECK(kc_scan_over(10000));
+        /* 0.8 B3: a zone that a query brings into memory again is no news for the feeds */
+        atomic_store(&g_rf_told, 0);
+        for (int i = 0; i < 3; i++) CHECK_MSG(kc_ask_cold("rr1.test.") > 0 && atomic_load(&g_rf_told) == 0, "rr1.test. came into memory, and the feeds were told (%d)", atomic_load(&g_rf_told));
         zone_published_hook(NULL);
         /* a version that is not refused and has the stamp of the record is not read again */
         db_reload_result_t rr;

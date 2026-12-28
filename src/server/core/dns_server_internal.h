@@ -1475,10 +1475,15 @@ void zone_publish(zone_db_entry_t *entry, zone_version_t *next);
  * below.  The writer_lock is held. */
 void zone_publish_ex(zone_db_entry_t *entry, zone_version_t *next, int64_t keep_prev_secs);
 /* From now on f is called (view, zone) after every zone_publish_ex(), by its thread and with the writer lock of the zone, and after every change of the registry of the database zones that
- * brings a zone, a body or a rejection; the names are good for the call only.  NULL: nobody.  For the thread of the feeds (dns_repl_pub.c) */
+ * brings a zone, a body or a rejection; the names are good for the call only.  NULL: nobody.  For the thread of the feeds (dns_repl_pub.c).
+ * Not when a zone of the database only comes into memory: queries can bring tens of thousands of them a second, and none is another one than before */
 void zone_published_hook(void (*f)(const char *view, const char *zone));
 /* calls it: for what is noted of a zone in the store's record alone.  Not with a lock of the store */
 void zone_published_say(const char *view, const char *zone);
+/* what a feed sees of a zone of the database (dbreg_feed_look(), or its record in the store), and whether that is another thing now than before a change: then it is said */
+typedef struct { bool asked; int there; uint64_t key; } zone_seen_t;
+zone_seen_t zone_seen(const char *view, const char *zone);
+void zone_published_new(const char *view, const char *zone, const zone_seen_t *before);
 uint64_t zone_retire_process(bool wait);      /* how many nodes it kept (the upper half) and freed (the lower half) */
 void dbreg_cache_retire_early(void);         /* the thread of the cache manager, every 50 ms: frees what left memory when a quarter of memory-limit waits */
 #ifdef KARIDNS_UNIT_TEST
