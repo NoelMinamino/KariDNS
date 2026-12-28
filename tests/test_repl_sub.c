@@ -684,11 +684,11 @@ static void times(void) {
     FRAME(ctl_kca_put_link(f_, s->num, 0, 1, "in use, still"));
     FRAME(ctl_kca_put_link(f_, s->num, 3, 1, "one that there is not any more"));
     FRAME(ctl_kca_put_link(f_, s->num, 0, 0, "it is out"));
-    UNTIL(logged("do not answer; the zones stay until they expire: 1, for example 'ns1' of feed 'one' (view '" VIEW "'): it is out") == 1 && logged("have an upstream in use") == 1);
+    UNTIL(logged("nothing comes from upstreams of feeds of other servers; the zones stay until they expire: 1, for example 'ns1' of feed 'one' (view '" VIEW "'): it is out") == 1 && logged("have an upstream in use") == 1);
     char b[400];
     rcu_aux_read_lock();
     const zone_db_entry_t *const e = snapshot_get_zone_in_view(acquire_zone_snapshot(), VIEW, "c.test.");
-    CHECK(e && repl_sub_zonestatus(e, b, sizeof(b)) == strlen(b) && strcmp(b, "Feed: 'one', upstream 'ns1' does not answer: it is out\n") == 0 && repl_sub_zonestatus(e, b, 10) == 9);
+    CHECK(e && repl_sub_zonestatus(e, b, sizeof(b)) == strlen(b) && strcmp(b, "Feed: 'one', nothing comes from upstream 'ns1' now: it is out\n") == 0 && repl_sub_zonestatus(e, b, 10) == 9);
     rcu_aux_read_unlock();
 }
 

@@ -958,8 +958,17 @@ static void plans(void) {
     want(41, 1);
     plan_call(0, 0, "one");
     CHECK(asked() == CTL_KCR_WANT && R->b.j->len == a.n + 96u && W.zone[3] == '0' && W.zone[4] == '4' && W.zone[5] == '0');
-    end(CTL_KCR_NOT_THERE, 0, 0, 0);
-    turn();
+    /* it cannot be read now: that is not the end of the plan.  Another peer that waits for the same batch can have another plan: it asks again */
+    g_plan_len = 0;
+    want(40, 1);
+    feed(0, "one", 0, 2);
+    feed(1, "two", 0, 1);
+    feeds(2);
+    plan_call(1, 1, "one");
+    end(CTL_KCR_FAILED, 0, 0, 0);
+    CHECK(asked() == CTL_KCR_WANT && !A[0].done && W.zone[4] == '4' && W.zone[5] == '1' && status(1) == CTL_ST_BUSY);
+    serve(41, 1, 1000);
+    CHECK(asked() == 0 && status(0) == CTL_ST_OK && got(0, CTL_T_ZONES, &n) && n == nm(41).n + 48u);
     g_plan_len = 0;
     want(1, 1);
     want(40, 1);
@@ -971,7 +980,7 @@ static void plans(void) {
         end(CTL_KCR_NOT_THERE, 0, 0, 0);
         n++;
     }
-    CHECK(n == 16 && status(0) == CTL_ST_OK);    /* 1, 41 and fourteen more */
+    CHECK(n == 19 && status(0) == CTL_ST_OK && A[0].len == 0);      /* 1, 41 and fourteen more; 40; the last two.  Only then nothing of the plan is there */
     /* one at a time for a peer; two peers with the same plan wait for one batch; eight wait at most */
     for (unsigned i = 0; i < 10; i++) snprintf(P->peer[i].name, sizeof(P->peer[i].name), "p%u", i);
     static uint8_t f[CTL_KCR_MAX];
@@ -1003,7 +1012,7 @@ static void plans(void) {
     CHECK(status(3) == CTL_ST_BUSY);
     data(3, 10);                                 /* (it was under way) */
     end(CTL_KCR_FAILED, 0, 0, 0);
-    CHECK(asked() == CTL_KCR_WANT && W.zone[5] == '4' && files() == 2);
+    CHECK(asked() == CTL_KCR_WANT && W.zone[5] == '4' && files() == 3);
     /* one that nobody waits for before it was begun; the feed goes in the middle */
     P->rpc.call[5].s = NULL;
     end(CTL_KCR_NOT_THERE, 0, 0, 0);

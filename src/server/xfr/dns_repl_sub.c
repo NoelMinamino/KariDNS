@@ -68,7 +68,7 @@ size_t repl_sub_zonestatus(const zone_db_entry_t *e, char *out, size_t cap) {
   if (!feed) n = snprintf(out, cap, "Feed: none, it was a zone of karidns.conf\n");
   else if (!l.view) n = snprintf(out, cap, "Feed: '%s'\n", feed);
   else if (l.in_use) n = snprintf(out, cap, "Feed: '%s', from upstream '%s'\n", feed, l.up);
-  else n = snprintf(out, cap, "Feed: '%s', upstream '%s' does not answer: %s\n", feed, l.up, l.text);
+  else n = snprintf(out, cap, "Feed: '%s', nothing comes from upstream '%s' now: %s\n", feed, l.up, l.text);
   if (dbreg_own_zone(view, e->domain, false) == DBREG_OWN_KNOWN && n > 0 && (size_t)n < cap)
     n += snprintf(out + n, cap - (size_t)n, "Database: it has a zone of this name too, and no version yet that can be served\n");
   return n < 0 ? 0 : (size_t)n < cap ? (size_t)n : cap - 1;
@@ -268,7 +268,7 @@ static void note_say(int kind, unsigned long long n, const char *example) {
   switch (kind) {
     case N_GONE: syslog(LOG_NOTICE, "[CTRL] zones that came from other servers are not served any more: %llu, for example %s", n, example); break;
     case N_UP: syslog(LOG_NOTICE, "[CTRL] feeds of other servers have an upstream in use: %llu, for example %s", n, example); break;
-    case N_DOWN: syslog(LOG_WARNING, "[CTRL] (ctrl.feed.down) upstreams of feeds of other servers do not answer; the zones stay until they expire: %llu, for example %s", n, example); break;
+    case N_DOWN: syslog(LOG_WARNING, "[CTRL] (ctrl.feed.down) nothing comes from upstreams of feeds of other servers; the zones stay until they expire: %llu, for example %s", n, example); break;
     case N_WRONG: syslog(LOG_WARNING, "[CTRL] (ctrl.feed.wrong) what came for feeds of other servers is not what its id says; it is asked for again: %llu, for example %s", n, example); break;
     case N_REFUSED:
       syslog(LOG_WARNING, "[CTRL] (ctrl.feed.refused) zones of other servers are refused by a rule of this server, and keep the version that they have: %llu, for example %s", n, example);

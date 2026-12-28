@@ -47,10 +47,12 @@ typedef struct {
     unsigned feed;
     uint32_t born;                               /* ctrl_feed_t.number: the place can have another feed by now */
     uint8_t key[CTL_HASH_LEN];
-    uint8_t *zone;                               /* the entries of the plan; when they were read: those that are taken, with the id that the manifest has, and none that the peer has */
+    uint8_t *zone;                               /* those entries of the plan that are taken, with the id that the manifest has, and none that the peer has */
     size_t len;
-    bool reading;                                /* zone has plan octets; those up to `at` were looked up, and `len` of them are taken, at the front */
-    size_t plan, at;
+    uint8_t *all;                                /* behind them, in the same piece of memory: the entries as the peer has sent them, `plan` octets */
+    size_t plan, at;                             /* those up to `at` were looked up */
+    bool reading;                                /* ... and that goes on */
+    bool more;                                   /* some that are there have no room in the batch */
     uint64_t octets;                             /* of the streams of the zones that are taken */
     unsigned peer;                               /* who came first */
 } job_t;
@@ -523,13 +525,43 @@ static void build_trouble(ctrl_repl_t *r, uint64_t mono, bool made) {
     }
 }
 
-/* Everybody who waits for the batch hears what has become of it */
+/* None of the zones that were put into the batch can be read now, and there are others in the plan, which had no room beside them: the plan is read again without the first ones */
+static void plan_rest(job_t *j) {
+    size_t to = 0, tried = 0, name_len = 0, l;
+    for (size_t at = 0; at < j->plan; at += l) {
+        uint8_t *const p = j->all + at;
+        l = entry_len(p, j->plan - at, &name_len);
+        if (tried < j->len && memcmp(j->zone + tried, p, name_len) == 0) {      /* (both are in the same order, and no name begins with another whole one) */
+            tried += l;
+            continue;
+        }
+        memmove(j->all + to, p, l);
+        to += l;
+    }
+    j->plan = to;
+    j->at = j->len = 0;
+    j->octets = 0;
+    j->more = false;
+    j->reading = true;
+}
+
+/* Everybody who waits for the batch hears what has become of it.  An answer without a batch says that nothing of the plan is there: so not before every zone of it was asked for */
 static void build_end(ctrl_repl_t *r, uint64_t mono) {
     r->again = true;
     const batch_t *const b = build_keep(r, mono);
+    job_t *const j = r->b.j;
+    const bool rest = !b && !r->b.fail && j->more;
     if (!b) file_remove(r, r->b.number);
-    if (job_feed(r, r->b.j)) build_trouble(r, mono, b != NULL);
-    for (unsigned i = 0; i < CTL_CALLS; i++) if (r->wait[i].kind == W_PLAN && r->wait[i].order == r->b.j->order) plan_answer(r, i, mono, r->b.fail ? r->b.fail : CTL_ST_OK, b);
+    if (job_feed(r, j)) build_trouble(r, mono, b != NULL);
+    for (unsigned i = 0; i < CTL_CALLS; i++) {
+        if (r->wait[i].kind != W_PLAN || r->wait[i].order != j->order) continue;
+        if (!rest) plan_answer(r, i, mono, r->b.fail ? r->b.fail : CTL_ST_OK, b);
+        else if (r->resp->rpc.call[i].peer != j->peer) plan_answer(r, i, mono, CTL_ST_BUSY, NULL);      /* (its plan can have other zones beside these: it asks again) */
+    }
+    if (rest) {
+        plan_rest(j);
+        r->b.j = NULL;                           /* (it goes on) */
+    }
     build_clear(r);
 }
 
@@ -628,7 +660,7 @@ static bool plan_ok(const uint8_t *p, size_t len) {
     return n > 0;
 }
 
-/* The next entries of a plan, about 64 KiB of buckets.  Those that go into the batch are moved to the front.  The others are left out: what is not in the manifest any more, and what has no room,
+/* The next entries of a plan, about 64 KiB of buckets.  Those that go into the batch are copied to j->zone.  The others are left out: what is not in the manifest any more, and what has no room,
  * which is asked for again.  CTL_ST_OK: go on until none is left; else it is over, because only with CTL_ST_OK what is left out is known to be so.
  *
  * What the peer says that it wants or has decides nothing: a batch has the version that the server has when it is made.  So two plans with the same names are the same one, and nobody has a batch
@@ -640,7 +672,7 @@ static uint16_t plan_read(ctrl_repl_t *r, job_t *j) {
     ctrl_feed_t *const f = &r->feed[j->feed];
     size_t name_len, read = 0;
     for (size_t l; j->at < j->plan && read < CTL_KCR_DATA_MAX; j->at += l) {
-        uint8_t *const p = j->zone + j->at;
+        const uint8_t *const p = j->all + j->at;
         krm_entry_t e;
         l = entry_len(p, j->plan - j->at, &name_len);
         const unsigned was = f->cached;
@@ -649,8 +681,11 @@ static uint16_t plan_read(ctrl_repl_t *r, job_t *j) {
         read += f->cached != was ? f->bucket[f->cached - 1].len : 128;
         if (!is || e.state != KRM_PRESENT) continue;
         const bool alone = e.size > REPL_ALONE;
-        if (j->octets && (alone || j->octets + e.size > REPL_BATCH_MAX)) continue;
-        memmove(j->zone + j->len, p, name_len);
+        if (j->octets && (alone || j->octets + e.size > REPL_BATCH_MAX)) {
+            j->more = true;
+            continue;
+        }
+        memcpy(j->zone + j->len, p, name_len);
         memcpy(j->zone + j->len + name_len, e.id, KRM_ID_LEN);
         memset(j->zone + j->len + name_len + KRM_ID_LEN, 0, CTL_HASH_LEN);
         j->len += l;
@@ -745,9 +780,9 @@ static void plan(ctrl_repl_t *r, ctl_call_t *k, uint64_t mono, const ctrl_feed_t
     r->wait[i] = (waiting_t){ .kind = W_NONE };
     memcpy(r->wait[i].feed, f->name, sizeof(r->wait[i].feed));
     if (no != CTL_ST_OK || !feed_serves(f, r->resp->peer[k->peer].name)) return plan_answer(r, i, mono, no, NULL);      /* (no zone of the plan is there for this peer) */
-    if (!j || !(zone = malloc(t.len))) return plan_answer(r, i, mono, CTL_ST_BUSY, NULL);
-    memcpy(zone, t.val, t.len);
-    *j = (job_t){ .order = ++r->orders, .feed = (unsigned)(f - r->feed), .born = f->number, .zone = zone, .reading = true, .plan = t.len, .peer = k->peer };
+    if (!j || !(zone = malloc(2 * t.len))) return plan_answer(r, i, mono, CTL_ST_BUSY, NULL);
+    memcpy(zone + t.len, t.val, t.len);
+    *j = (job_t){ .order = ++r->orders, .feed = (unsigned)(f - r->feed), .born = f->number, .zone = zone, .all = zone + t.len, .reading = true, .plan = t.len, .peer = k->peer };
     r->wait[i].kind = W_PLAN;
     r->wait[i].order = j->order;
     r->again = true;
