@@ -857,8 +857,15 @@ sg_phase_late() {
     sg_eq "the ZSK never signs alone before the server has published it" "$_alone" 0
     rm -f "$T/out/late"; wait $_bw 2>/dev/null
     sg_wait 90 "the changes stop: the server publishes the ZSK" '[ "$(sg_late_keys)" = 2 ]'
+    # (a signature makes a new version, which the server needs 9 s to read: signed again every 3 s the zone would stay behind for ever)
     _i=0
-    while [ $_i -lt 30 ]; do sg_due_now late.test; sleep 3; case "$(sg_late_db)" in *"$csk"*) ;; ?*) break ;; esac; _i=$((_i + 1)); done
+    while [ $_i -lt 6 ]; do
+        sg_quiet_wait 40 '[ "$(dbq "SELECT count(*) FROM karidns_server_status WHERE ok AND generation = (SELECT max(generation) FROM karidns_reload_requests)")" = 1 ]'
+        sleep 12                                             # (the signer looks every 5 s, and the TTL is 5 s)
+        sg_due_now late.test; sleep 5
+        case "$(sg_late_db)" in *"$csk"*) ;; ?*) break ;; esac
+        _i=$((_i + 1))
+    done
     case "$(sg_late_db)" in *"$csk"*) fail "the rollover does not end: www A is signed by $(sg_late_db)(the CSK is $csk)"; sg_logtail ;; *) pass "...and the ZSK signs alone when the TTL of the DNSKEY RRset has passed" ;; esac
 }
 sg_phase_busy() {
