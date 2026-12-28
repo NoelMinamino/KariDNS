@@ -60,7 +60,8 @@ typedef struct {
     bool have_key;
     st_key_t key;
     ctl_sigkey_t own[2];                         /* the key of this host, and the next one */
-    profile_t p;
+    profile_t p, was;                            /* was: as it was read, or written, the last time */
+    bool read;                                   /* there is one in servers/NAME */
     bool on_disk;                                /* the profile is servers/NAME; else it came over a descriptor */
     int out_fd;                                  /* where a changed profile goes; -1: nowhere */
     uint64_t end;                                /* of the whole run, monotonic */

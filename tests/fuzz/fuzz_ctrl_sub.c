@@ -82,7 +82,7 @@ static size_t name_len(const uint8_t *p, size_t n) {
     return i + 1;
 }
 static int f_send(ctl_conn_t *c, uint64_t mono, uint16_t op, const uint8_t id[CTL_REQID_LEN], uint32_t ms, const uint8_t *tlv, size_t len, uint32_t *stream) {
-    unsigned i = 0, waits = 0, plans = 0;
+    unsigned i = 0, waits = 0, plans = 0, all = 0;           /* plans: others than this one */
     ctl_tlv_t t;
     (void)mono;
     MUST(c && ctl_tlv_check(tlv, len) == CTL_OK && len <= CTL_RPC_REQ_MAX - CTL_ENV_LEN && ms >= CTL_DEADLINE_MIN && ms <= CTL_DEADLINE_MAX && ctl_tlv_find(tlv, len, CTL_T_FEED, &t));
@@ -90,10 +90,10 @@ static int f_send(ctl_conn_t *c, uint64_t mono, uint16_t op, const uint8_t id[CT
     for (unsigned k = 0; k < ASKS; k++) {
         if (g_ask[k].c != c) continue;
         waits += g_ask[k].op == CTL_OP_REPL_HEAD && ctl_tlv_find(g_ask[k].tlv, g_ask[k].len, CTL_T_WAIT, &t) && ctl_get32(t.val);
-        plans += g_ask[k].op == CTL_OP_REPL_PLAN;
+        plans += g_ask[k].op == CTL_OP_REPL_PLAN && (++all, g_ask[k].len != len || memcmp(g_ask[k].tlv, tlv, len) != 0);
     }
     if (op == CTL_OP_REPL_HEAD) MUST(ctl_tlv_find(tlv, len, CTL_T_WAIT, &t) && ctl_get32(t.val) <= 30000 && (waits < 6 || ctl_get32(t.val) == 0));
-    else MUST(op == CTL_OP_REPL_PLAN && plans == 0 && ctl_tlv_find(tlv, len, CTL_T_ZONES, &t) && t.len);
+    else MUST(op == CTL_OP_REPL_PLAN && plans == 0 && all <= 1 && ctl_tlv_find(tlv, len, CTL_T_ZONES, &t) && t.len);
     const uint8_t *last = NULL;
     size_t last_len = 0, zones = 0;
     for (size_t at = 0, n; op == CTL_OP_REPL_PLAN && at < t.len; at += n + 96) {

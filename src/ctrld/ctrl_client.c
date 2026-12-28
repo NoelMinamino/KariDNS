@@ -248,12 +248,18 @@ int cl_own_read(ctl_crypto_t *c, int dir, st_key_t *k, ctl_sigkey_t own[2]) {
     return rc == CTL_OK ? keys_make(c, k, own) : rc;
 }
 
+/* client.key is read, changed and written under this lock */
+static bool key_lock(client_t *cl) {
+    int rc;
+    while ((rc = flock(cl->dir, LOCK_EX)) != 0 && errno == EINTR) { }
+    if (rc != 0) cl_say("the state directory cannot be locked: %s", strerror(errno));
+    return rc == 0;
+}
+
 /* The first key.  Under a lock: two processes that both find none would make two, and one of them would go on with a key that is on no disk.  *said: why it did not work */
 static int key_make(client_t *cl, bool *said) {
     int rc;
-    while ((rc = flock(cl->dir, LOCK_EX)) != 0 && errno == EINTR) { }
-    if (rc != 0) {
-        cl_say("the state directory cannot be locked: %s", strerror(errno));
+    if (!key_lock(cl)) {
         *said = true;
         return CTL_ERR_IO;
     }
@@ -309,6 +315,8 @@ int cl_profile_disk(client_t *cl, const char *name) {
     }
     rc = profile_take(cl, (const char *)b, n, name);
     st_free(b, n);
+    cl->read = rc == CL_OK;
+    cl->was = cl->p;
     return rc;
 }
 
@@ -333,12 +341,54 @@ bool cl_out(const client_t *cl, int fd, const void *p, size_t n) {
     return st_write_all(fd, p, n, cl->end > least ? cl->end : least);
 }
 
+/* `serve` can have changed the profile since it was read (ctrl_up.c): what this run has changed goes into what is there now.  Only under the lock */
+static void profile_merge(client_t *cl) {
+    profile_t now, *const p = &cl->p;
+    const profile_t *const was = &cl->was;
+    uint8_t *b;
+    size_t n;
+    char err[200];
+    if (!cl->read || st_read(cl->servers, p->name, PROFILE_MAX, &b, &n) != CTL_OK) return;
+    const bool ok = profile_get(&now, (const char *)b, n, err, sizeof(err));
+    st_free(b, n);
+    if (!ok) return;
+    if (memcmp(p->pk, was->pk, sizeof(p->pk)) == 0) memcpy(p->pk, now.pk, sizeof(p->pk));
+    if (memcmp(p->locator, was->locator, sizeof(p->locator)) == 0) memcpy(p->locator, now.locator, sizeof(p->locator));
+    if (memcmp(p->key_fpr, was->key_fpr, sizeof(p->key_fpr)) == 0) memcpy(p->key_fpr, now.key_fpr, sizeof(p->key_fpr));
+    if (p->have_next == was->have_next && memcmp(p->next_locator, was->next_locator, sizeof(p->next_locator)) == 0) {
+        p->have_next = now.have_next;
+        memcpy(p->next_pk, now.next_pk, sizeof(p->next_pk));
+        memcpy(p->next_locator, now.next_locator, sizeof(p->next_locator));
+    }
+    if (p->have_rotate == was->have_rotate && memcmp(p->rot_locator, was->rot_locator, sizeof(p->rot_locator)) == 0) {
+        p->have_rotate = now.have_rotate;
+        memcpy(p->rot_locator, now.rot_locator, sizeof(p->rot_locator));
+        memcpy(p->rot_fpr, now.rot_fpr, sizeof(p->rot_fpr));
+    }
+    p->approved = p->approved || now.approved;
+}
+
 int cl_profile_save(client_t *cl) {
     cj_out_t o;
+    bool ok = true, locked = false;
+    if (cl->on_disk) {                           /* from here to the write nobody else changes it */
+        while (!(locked = flock(cl->servers, LOCK_EX) == 0) && errno == EINTR) { }
+        ok = locked;
+        if (ok) profile_merge(cl);
+    }
     cj_out_init(&o, PROFILE_MAX);
     profile_put(&cl->p, &o);
-    bool ok = !o.bad;
+    ok = ok && !o.bad;
     if (ok && cl->on_disk) ok = st_write(cl->servers, cl->p.name, o.p, o.len) == CTL_OK;
+    if (ok && cl->on_disk) {
+        cl->read = true;
+        cl->was = cl->p;
+    }
+    if (locked) {
+        const int e = errno;
+        (void)flock(cl->servers, LOCK_UN);
+        errno = e;
+    }
     if (ok && cl->out_fd >= 0) ok = cl_out(cl, cl->out_fd, o.p, o.len);
     if (ok && !cl->on_disk && cl->out_fd < 0) cl_say("WARNING: the profile of %s has changed, and there is no --profile-out-fd to give it to", cl->p.name);
     if (!ok) cl_say("the profile of %s cannot be written: %s", cl->p.name, strerror(errno));
@@ -943,8 +993,32 @@ static unsigned servers_with(client_t *cl, const uint8_t fpr[CTL_FPR_LEN], const
     return n;
 }
 
+/* client.key again, as it is now, with the lock */
+static bool key_again(client_t *cl) {
+    ctl_sig_free(&cl->own[0]);
+    ctl_sig_free(&cl->own[1]);
+    if (key_read(cl->c, cl->dir, &cl->key) == CTL_OK && keys_make(cl->c, &cl->key, cl->own) == CTL_OK) return true;
+    cl_say("client.key cannot be used: it is damaged or cannot be read");
+    return false;
+}
+
+/* The next key, stored before a server hears of it.  Another `rotate`, for another server, can have made one since client.key was read: it is one for all servers, so that one is used */
+static int key_next(client_t *cl) {
+    int rc = CL_LOCAL;
+    if (!key_lock(cl)) return CL_LOCAL;
+    if (key_again(cl)) {
+        rc = CL_OK;
+        if (!cl->key.have_next) {
+            cl->key.have_next = ctl_rand(cl->key.next, CTL_SIGSEED_LEN) == CTL_OK;
+            rc = cl->key.have_next && ctl_sig_from_seed(cl->c, cl->key.next, &cl->own[1]) == CTL_OK ? cl_key_save(cl) : CL_LOCAL;
+        }
+    }
+    (void)flock(cl->dir, LOCK_UN);
+    return rc;
+}
+
 /* the old key is in no profile any more: the next one takes its place */
-static int key_promote(client_t *cl) {
+static int key_promote_locked(client_t *cl) {
     char list[400];
     const unsigned n = servers_with(cl, cl->own[0].h, cl->p.name, list, sizeof(list));
     if (n) {
@@ -955,6 +1029,15 @@ static int key_promote(client_t *cl) {
     OPENSSL_cleanse(cl->key.next, CTL_SIGSEED_LEN);
     cl->key.have_next = false;
     return cl_key_save(cl);
+}
+static int key_promote(client_t *cl) {
+    uint8_t old[CTL_HASH_LEN];
+    int rc = CL_LOCAL;
+    memcpy(old, cl->own[0].h, sizeof(old));
+    if (!key_lock(cl)) return CL_LOCAL;
+    if (key_again(cl)) rc = cl->key.have_next && memcmp(cl->own[0].h, old, sizeof(old)) == 0 ? key_promote_locked(cl) : CL_OK;       /* (else another run has done it) */
+    (void)flock(cl->dir, LOCK_UN);
+    return rc;
 }
 
 /* The rotation of the own key at one server (10.1).  The key is one for all servers, so the old one goes when the last profile has left it */
@@ -976,10 +1059,7 @@ int cl_cmd_rotate(const char *state_dir, const char *name, unsigned timeout_s) {
         cl_free(&cl);
         return rc;
     }
-    if (rc == CL_OK && !cl.key.have_next) {      /* stored before the server hears of it */
-        cl.key.have_next = ctl_rand(cl.key.next, CTL_SIGSEED_LEN) == CTL_OK;
-        rc = cl.key.have_next && ctl_sig_from_seed(cl.c, cl.key.next, &cl.own[1]) == CTL_OK ? cl_key_save(&cl) : CL_LOCAL;
-    }
+    if (rc == CL_OK && !cl.key.have_next) rc = key_next(&cl);
     if (rc == CL_OK) rc = cl_connect(&cl);
     if (rc == CL_OK) rc = cl_sandbox(&cl);
     if (rc == CL_OK) rc = cl_session(&cl);

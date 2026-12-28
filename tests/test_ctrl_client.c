@@ -26,6 +26,15 @@ static int slow_fsync(int fd) {
     return fsync(fd);
 }
 #define fsync(fd) slow_fsync(fd)
+/* whoever has to wait for a lock says so here */
+static int g_waits = -1;
+static int seen_flock(int fd, int op) {
+    if (g_waits < 0 || op != LOCK_EX) return flock(fd, op);
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0) return 0;
+    (void)!write(g_waits, "x", 1);
+    return flock(fd, op);
+}
+#define flock(fd, op) seen_flock(fd, op)
 /* a process that is held between its look for a key and the key it makes */
 static unsigned g_rand_ms;
 static int slow_rand(uint8_t *p, size_t n) {
@@ -786,6 +795,58 @@ static void rotation_cut_off(void) {
     cl_free(&cl);
 }
 
+/* `serve` is writing the same profile: this one waits until it has, and neither takes the file of the other */
+static void beside_serve(void) {
+    static client_t cl;
+    int p[2], st;
+    char c;
+    CHECK(cl_open(&cl, g_dir, 10) == CL_OK && cl_key_load(&cl, false) == CL_OK && cl_profile_disk(&cl, "ns1") == CL_OK && pipe(p) == 0);
+    const pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        char dir[200];
+        snprintf(dir, sizeof(dir), "%s/servers", g_dir);
+        const int d = open(dir, O_RDONLY | O_DIRECTORY);
+        if (d < 0 || flock(d, LOCK_EX) != 0) _exit(1);
+        const int f = openat(d, ".ns1.tmp", O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (f < 0 || write(f, "x", 1) != 1 || write(p[1], "x", 1) != 1) _exit(2);
+        usleep(300000);
+        if (renameat(d, ".ns1.tmp", d, "ns1") != 0) _exit(3);
+        _exit(0);                                /* (the lock goes with it) */
+    }
+    CHECK(read(p[0], &c, 1) == 1 && cl_profile_save(&cl) == CL_OK);
+    CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    close(p[0]);
+    close(p[1]);
+    cl_free(&cl);
+    WANT(call("{\"id\":\"1\",\"op\":\"status\"}") == 0);                /* what is there now is whole, and the right one */
+}
+
+/* Two `rotate` at once, for two servers: the other one is about to store the next key when this one has read client.key.  Both use the same */
+static void two_rotations(void) {
+    static client_t cl;
+    char args[300];
+    uint8_t next[32];
+    (void)z("quota");
+    CHECK(cl_open(&cl, g_dir, 10) == CL_OK && cl_key_load(&cl, false) == CL_OK && !cl.key.have_next && flock(cl.dir, LOCK_EX) == 0);
+    snprintf(args, sizeof(args), "rotate --server ns1 --state-dir %s", g_dir);
+    int w[2];
+    char c;
+    CHECK(pipe(w) == 0 && (g_waits = fcntl(w[1], F_DUPFD, 60)) >= 0 && close(w[1]) == 0);
+    proc_t p = begin(args);
+    close(g_waits);
+    g_waits = -1;
+    CHECK(read(w[0], &c, 1) == 1 && close(w[0]) == 0);                   /* it has read client.key, and waits for the lock; 0: it has ended without that */
+    CHECK(ctl_rand(cl.key.next, 32) == CTL_OK);
+    memcpy(next, cl.key.next, 32);
+    cl.key.have_next = true;
+    CHECK(cl_key_save(&cl) == CL_OK && flock(cl.dir, LOCK_UN) == 0);
+    WANT(end(&p) == 0 && strstr(R.out, "Rotated: ns1"));
+    CHECK(cl_key_load(&cl, false) == CL_OK && !cl.key.have_next && memcmp(cl.key.seed, next, 32) == 0);
+    cl_free(&cl);
+    WANT(call("{\"id\":\"1\",\"op\":\"status\"}") == 0);
+}
+
 static void rotate_own_key(void) {
     static char before[10000], after[10000], key[200];
     read_file("servers/ns1", before, sizeof(before));
@@ -842,6 +903,7 @@ static void rotate_own_key(void) {
     CHECK(strncmp(z("peer web1"), "0 1 ", 4) == 0);
     read_file("client.key", key, sizeof(key));
     CHECK(key[5] == 0);
+    two_rotations();
     /* the server is in the middle of its own rotation */
     (void)z("quota");
     (void)z("rotate");
@@ -906,6 +968,7 @@ int main(void) {
     RUN(none_is_thrown_away);
     RUN(small_mtu);
     RUN(lock_and_clock);
+    RUN(beside_serve);
     RUN(rotate_own_key);
     RUN(rotate_server_key);
     z_stop();
