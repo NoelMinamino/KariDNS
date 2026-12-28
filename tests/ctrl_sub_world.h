@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <ftw.h>
 #include <signal.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -38,6 +39,8 @@ static char g_top[] = "/tmp/ctrl_sub.XXXXXX";
 
 ctl_now_t w_now(void);                           /* the clock of ctrl_up.c and ctrl_repl.c (tests/ctrl_up_clock.c, ctrl_repl_clock.c) */
 ctl_now_t w_now(void) { return g_now; }
+extern const ctrl_repl_t *w_full;                /* the one whose file system has less than 10 % left (ctrl_repl_clock.c) */
+const ctrl_repl_t *w_full;
 
 /* === zones ============================================================================================================================================ */
 
@@ -377,6 +380,8 @@ typedef struct {
     size_t len, cap;
     /* what was said */
     unsigned fresh, links, roots, taken, broke, not_there, deleted, buckets;
+    unsigned moves;                              /* from one upstream to another */
+    char no_text[201];                           /* the last LINK 0 */
     uint8_t fresh_id[48];
     int link_up, link_state;
     char link_text[201];
@@ -393,6 +398,10 @@ static struct {
     int rd, wr;
     /* what it does with the next ones */
     unsigned roots_later, zones_wrong, zones_refused;
+    bool refuse;                                 /* the next manifest, whenever it comes */
+    uint8_t refused[48];
+    unsigned at_begin;                           /* it says DONE 3 when a manifest begins */
+    unsigned crossed;                            /* END 0 behind such a DONE */
     size_t enough;                               /* DONE after so many octets of a zone; 0: never */
     unsigned early;                              /* how often it did */
     bool lazy;                                   /* it asks for no zone */
@@ -547,6 +556,8 @@ static void b_whole(bsub_t *x) {
     if (x->object == CTL_KCA_ROOT) {
         x->root_at = g_now.mono;
         CHECK(krm_manifest_id(x->mem, x->len, id) && memcmp(id, x->oid, 48) == 0);           /* (that is what the other side has to see to) */
+        if (B.refuse && ctl_is_zero(B.refused, 48)) memcpy(B.refused, id, 48);
+        if (B.refuse && memcmp(id, B.refused, 48) == 0) return b_done(x, CTL_KCA_WRONG);
         if (B.roots_later) {
             B.roots_later--;
             return b_done(x, CTL_KCA_LATER);
@@ -627,7 +638,10 @@ static void b_frame(const ctl_kca_t *f) {
             x->need = NULL;
             if (f->object == CTL_KCA_ROOT) {
                 x->roots++;
-                return;
+                if (B.at_begin == 0) return;
+                B.at_begin--;
+                x->done = true;
+                return b_done(x, CTL_KCA_LATER);
             }
             for (unsigned i = 0; i < 4096; i++) if (B.need[i].open && B.need[i].number == f->need) x->need = &B.need[i];
             CHECK(x->need && &B.s[x->need->sub] == x && x->need->object == f->object && !x->need->begun);
@@ -649,6 +663,7 @@ static void b_frame(const ctl_kca_t *f) {
             return;
         case CTL_KCA_END:
             if (f->state == CTL_KCA_BROKEN || x->done) {                  /* (an END 0 can cross the DONE) */
+                B.crossed += f->state == CTL_KCA_OK;
                 if (x->need && x->need->open) {
                     b_end(x->need);
                     x->broke++;
@@ -675,6 +690,8 @@ static void b_frame(const ctl_kca_t *f) {
             return;
         default:
             x->links++;
+            x->moves += x->link_up != f->up && x->link_state >= 0;
+            if (!f->state) snprintf(x->no_text, sizeof(x->no_text), "%.*s", (int)f->len, (const char *)f->data);
             x->link_up = f->up;
             x->link_state = f->state;
             snprintf(x->link_text, sizeof(x->link_text), "%.*s", (int)f->len, (const char *)f->data);
@@ -915,6 +932,7 @@ static void world(unsigned n) {
     file_put(g_dir, "client.key", k, sizeof(k));
     memset(&B, 0, sizeof(B));
     CHECK((B.in = malloc(2 * CTL_KCA_MAX)) != NULL);
+    w_full = NULL;
     g_loss = 0;
     g_delay = 1000;
     g_qn = 0;

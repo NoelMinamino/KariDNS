@@ -21,6 +21,7 @@
 #define SUBS_MOST (4 * CTL_KCA_SUBS)             /* with those that are gone and have an END left to be written */
 #define IN_SIZE 65536
 #define TURN_OCTETS (1u << 20)                   /* unpacked in one turn, over all subs */
+#define PIECE_COST 64                            /* ... and a piece costs as much as so many octets, however short it is */
 /* what one peer may have at an upstream at a time (13.5) */
 #define HEADS 6                                  /* REPL_HEAD that wait */
 #define FETCHES 2
@@ -29,7 +30,11 @@
 #define PLAN_US (600 * CTL_SEC)                  /* a batch of 512 MiB is packed in this time */
 #define PLAN_ENTRIES (CTL_RPC_REQ_MAX - CTL_ENV_LEN - 2 * CTL_TLV_HDR - CTL_NAME_LEN)    /* octets of the entries of a REPL_PLAN */
 #define BATCH_MAX (512ull << 20)                 /* packed */
-#define LEAVE_US (60 * CTL_SEC)                  /* without FRESH or DONE 0: the next upstream */
+#define LEAVE_US (60 * CTL_SEC)                  /* nothing is heard of the upstream: the next one */
+#define LACK_US (120 * CTL_SEC)                  /* something that its manifest names is needed, and nothing of it comes: the next one */
+#define SHUN_US (600 * CTL_SEC)                  /* ... and so long this one is not used again */
+#define NEEDED_US (70 * CTL_SEC)                 /* the server asks again for what it could not have, after 60 s at most: as long as that it is still needed */
+#define SMALL_US (60 * CTL_SEC)                  /* a manifest or a bucket has to be here in this time, and a second more for each 64 KiB: else it is not on its way */
 #define SAY_US (10 * CTL_SEC)                    /* so long there may be no session before it is said */
 #define FRONT_US (60 * CTL_SEC)                  /* the ones in front of the one that is in use are asked this often */
 #define ROOT_MIN (5 * CTL_SEC)                   /* a manifest that the server did not take comes again after this, and then after twice as long each time */
@@ -44,6 +49,7 @@ typedef struct {
     ctrl_up_t *u;                                /* NULL: free */
     bool wanted;
     unsigned heads, fetches, plans;
+    uint64_t chunk_at;                           /* when a chunk came from there the last time, for any feed */
 } peer_t;
 
 /* a request that waits for its answer */
@@ -66,8 +72,10 @@ typedef struct {
     ctl_bulk_t b;
     ctl_bulk_kept_t kept;
     uint64_t from;                               /* chunks that were there when the transfer began */
+    uint64_t began, chunk_at;                    /* when it was asked for; when a chunk of it came the last time, 0: none has */
     uint64_t again, pause;
     unsigned vain;
+    uint16_t status;                             /* how the last transfer of it ended */
 } fetch_t;
 
 /* a manifest or a bucket, held whole */
@@ -94,6 +102,7 @@ typedef struct {
     uint64_t token;
     uint8_t object, end;                         /* end: the status of the END */
     bool ended;                                  /* it is all here, and the BEGIN was not written yet */
+    bool left;                                   /* it came from an upstream that is not the one in use any more: what the server says of it is no word on this one */
     int result;                                  /* the DONE that came before the END; -1: none */
     need_t *need;                                /* NULL: a manifest */
     const small_t *src;                          /* NULL: a zone of the batch */
@@ -148,9 +157,17 @@ typedef struct {
     uint64_t skipped;                            /* octets of the zone that nobody wants */
     out_t out;
     /* which upstream */
-    bool on_way;                                 /* an object was on its way at the last look */
-    uint64_t quiet, quiet_at;                    /* so long there was no FRESH and no DONE 0, but for the times when an object was on its way; the last look */
+    uint64_t looked;                             /* the last look at both clocks */
+    bool on_way, held_up;                        /* what stopped them then: an object was on its way; it was not the upstream that held it up */
+    uint64_t quiet;                              /* so long nothing was heard: no FRESH, no DONE 0, no chunk */
+    bool owed;                                   /* something is needed that the manifest names */
+    uint64_t lack, needed_at;                    /* ... and so long nothing of it was taken here; when there was a need the last time */
+    uint64_t idle, chunk;                        /* so long there was no chunk of what is under way; when the last one came */
+    bool refused;                                /* the server has not taken its manifest */
+    uint64_t shunned[CTL_KCA_UPSTREAMS], silent[CTL_KCA_UPSTREAMS];       /* until when: it did not give what its manifest names, 0: it has since; nothing was heard of it */
+    char late[CTL_KCA_TEXT_MAX + 1];             /* it gives nothing, and there is no other one to go to: this is said until it does */
     char trouble[CTL_KCA_TEXT_MAX + 1];          /* what the one in use said instead of a manifest */
+    char lacks[100];                             /* what it did not give, and what it said */
     /* what is to be said */
     bool fresh;
     uint8_t fresh_id[CTL_KCA_ID];
@@ -185,7 +202,7 @@ struct ctrl_subs {
     unsigned nsock;
     peer_t peer[PEERS];
     sub_t *sub[SUBS_MOST];
-    unsigned nsub, turn;                         /* turn: whose frame was the last one */
+    unsigned nsub, turn, first;                  /* turn: whose frame was the last one; first: who begins a turn, another one each time, because one alone can use up all of it */
     uint32_t last_sub;                           /* the largest number that there was */
     coming_t *coming;
     unsigned ncoming;
@@ -223,7 +240,8 @@ static void link_say(sub_t *x, uint8_t state, const char *text) {
 
 static void in_use(sub_t *x) {
     x->trouble[0] = '\0';
-    link_say(x, 1, "in use");
+    x->silent[x->cur] = 0;
+    link_say(x, x->late[0] == '\0', x->late[0] ? x->late : "in use");
 }
 
 static void trouble(sub_t *x, const char *text) {
@@ -300,6 +318,7 @@ static void fetch_start(ctrl_subs_t *s, fetch_t *f, peer_t *p, uint16_t type, co
     f->type = type;
     f->max = max;
     f->in = in;
+    f->began = s->now.mono;
     memcpy(f->id, id, CTL_HASH_LEN);
     s->moved = true;
 }
@@ -339,9 +358,12 @@ static void fetch_pump(ctrl_subs_t *s, fetch_t *f) {
     if (f->state != F_RUN) return;
     const uint64_t before = f->b.hashed;
     const ctl_bulk_result_t r = ctl_bulk_pump(&f->b, s->now.mono);
-    if (f->b.hashed != before) s->moved = true;
+    if (f->b.hashed != before) {
+        s->moved = true;
+        f->chunk_at = f->at->chunk_at = s->now.mono;
+    }
     if (r == CTL_BULK_RUNNING) return;
-    const uint16_t status = f->b.status;
+    const uint16_t status = f->status = f->b.status;
     fetch_stop(f);
     s->moved = true;
     f->again = s->now.mono;
@@ -353,6 +375,11 @@ static void fetch_pump(ctrl_subs_t *s, fetch_t *f) {
     } else if ((status != CTL_ST_FAILED && status != CTL_ST_TIMEOUT) || ++f->vain >= VAIN) {
         f->state = F_GONE;
     }
+}
+
+/* Is it coming?  A manifest and a bucket have a time for that, or an octet now and then would do */
+static bool fetch_comes(const ctrl_subs_t *s, const fetch_t *f) {
+    return f->state == F_RUN && (f->type == REPL_OBJ_BATCH || s->now.mono - f->began < SMALL_US + f->b.d.total_len / CHUNK * CTL_SEC);
 }
 
 /* === manifests and buckets ============================================================================================================================================ */
@@ -425,6 +452,9 @@ static int small_go_on(ctrl_subs_t *s, small_t *m) {
     }
 }
 
+/* why it did not come */
+static const char *fetch_no(const fetch_t *f) { return f->state != F_GONE && !f->pause ? "not what the id says, or cut off" : f->status == CTL_ST_TIMEOUT ? "nothing comes" : ctl_status_name(f->status); }
+
 /* === needs ================================================================================================================================================================ */
 
 static need_t *need_find(sub_t *x, uint32_t number) {
@@ -475,16 +505,36 @@ static void out_break(sub_t *x) {
     }
 }
 
+/* What it did not give, for the administrator */
+static void lacks(sub_t *x, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void lacks(sub_t *x, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(x->lacks, sizeof(x->lacks), fmt, ap);
+    va_end(ap);
+}
+
+/* Something that was needed has come, and the server has read it to its end */
+static void given(sub_t *x) {
+    x->lack = 0;
+    x->owed = x->nneeds > 1;                     /* (this one counts still) */
+    x->shunned[x->cur] = 0;
+    x->late[0] = '\0';
+    in_use(x);
+}
+
 /* The last word on a manifest */
 static void root_over(ctrl_subs_t *s, sub_t *x, int result) {
     if (x->root_is != R_OUT) return;
     x->root_is = R_NONE;
+    if (x->out.left && result != CTL_KCA_TAKEN) return small_drop(&x->root);
     if (result >= 0) {                           /* REPL_HEAD asks with this id from now on: so a newer one comes at once, and this one not again and again */
         memcpy(x->base, x->out.id, CTL_KCA_ID);
         x->head_at = 0;
         x->head_pause = 0;
     }
-    if (result > CTL_KCA_TAKEN) {
+    x->refused = result > CTL_KCA_TAKEN;
+    if (x->refused) {
         x->root_pause = x->root_pause == 0 ? ROOT_MIN : x->root_pause * 2 < PAUSE_MAX ? x->root_pause * 2 : PAUSE_MAX;
         x->root_at = s->now.mono + x->root_pause;
         x->root_is = R_AGAIN;
@@ -500,8 +550,11 @@ static void out_over(ctrl_subs_t *s, sub_t *x, int result) {
     x->out.state = O_NONE;
     s->moved = true;
     if (x->gone) return;
-    if (result == CTL_KCA_TAKEN) x->quiet = 0;
+    const bool counts = result >= 0 && !x->out.left;
+    if (counts && result == CTL_KCA_TAKEN) x->quiet = 0;
     if (!n) return root_over(s, x, result);
+    if (counts && result == CTL_KCA_WRONG) lacks(x, "%s that is not what the id says", x->out.object == CTL_KCA_ZONE ? "a zone" : "a part of its manifest");
+    else if (counts) given(x);
     for (int i = 0; i < FETCHES; i++) {
         if (x->bucket_need[i] != n) continue;
         small_drop(&x->bucket[i]);
@@ -628,10 +681,14 @@ static void plan_go_on(ctrl_subs_t *s, sub_t *x) {
     ctl_tlv_t batch, zones;
     const int r = x->plan.at ? answer(s, &x->plan, &e, &body) : 0;
     if (r == 0) return;
-    if (r < 0) return plan_end(s, x, false);
+    if (r < 0) {
+        lacks(x, "zones: nothing comes");
+        return plan_end(s, x, false);
+    }
     const bool busy = e.status == CTL_ST_BUSY;   /* later, and not gone */
     const bool some = e.status == CTL_ST_OK && ctl_tlv_find(body, e.body_len, CTL_T_BATCH, &batch) && ctl_tlv_find(body, e.body_len, CTL_T_ZONES, &zones) && plan_list(x, zones.val, zones.len);
     if (some) fetch_start(s, &x->batch, x->plan.at, REPL_OBJ_BATCH, batch.val, BATCH_MAX, &x->zones.in);
+    if (!some) lacks(x, "zones: %s", e.status == CTL_ST_OK ? "it has none of them any more" : ctl_status_name(e.status));
     answer_done(&x->plan, &e);
     x->plan_pause = busy ? longer(x->plan_pause) : 0;
     x->plan_at = s->now.mono + x->plan_pause;
@@ -688,7 +745,7 @@ static int batch_piece(ctrl_subs_t *s, sub_t *x) {
         case BATCH_DATA: break;
         default: return -1;
     }
-    s->left -= n < s->left ? n : s->left;
+    s->left -= n + PIECE_COST < s->left ? n + PIECE_COST : s->left;
     if (skip) return (x->skipped += n) > SKIP_MAX ? -1 : 1;
     o->ndata += n;
     o->full = o->ndata == CHUNK;
@@ -700,9 +757,13 @@ static void batch_go_on(ctrl_subs_t *s, sub_t *x) {
         int r = 1;
         fetch_pump(s, &x->batch);
         if (x->batch_over && x->batch.state == F_RUN) return;            /* (what is left is the word that it was right) */
+        if (x->batch.pause || x->batch.state == F_GONE) lacks(x, "zones: %s", fetch_no(&x->batch));
         if (x->batch_over || x->batch.state == F_GONE) return batch_end(s, x);
         while (r > 0) r = batch_piece(s, x);
-        if (r < 0) return batch_end(s, x);
+        if (r < 0) {
+            lacks(x, "zones: not what the id says, or cut off");
+            return batch_end(s, x);
+        }
         if (!x->batch_over && !(x->batch.state == F_RUN && x->batch.b.held && obj_room(&x->zones.in))) return;
     }
 }
@@ -719,6 +780,7 @@ static void buckets_go_on(ctrl_subs_t *s, sub_t *x) {
         if (!n) continue;
         const int r = small_go_on(s, m);
         if (r > 0 && x->out.state == O_NONE && x->root_is != R_READY) out_start(s, x, CTL_KCA_BUCKET, m->f.id, n, m);
+        if (r < 0 || m->f.pause) lacks(x, "a part of its manifest: %s", fetch_no(&m->f));
         if (r >= 0) continue;
         small_drop(m);
         x->bucket_need[i] = NULL;
@@ -819,14 +881,15 @@ static void head_go_on(ctrl_subs_t *s, sub_t *x) {
     if (!(id = head_id(&e, body))) {
         trouble(x, head_no(e.status));
     } else {
+        news = memcmp(id, x->head_id, CTL_KCA_ID) != 0;
+        if (!news && !x->owed && memcmp(id, x->in_force, CTL_KCA_ID) == 0) x->late[0] = '\0';
         in_use(x);
-        if (memcmp(id, x->head_id, CTL_KCA_ID) == 0) {
+        if (!news) {
             x->quiet = 0;
             x->fresh = true;
             memcpy(x->fresh_id, id, CTL_KCA_ID);
         } else {
-            news = true;                         /* (head_pause stays until this manifest is here) */
-            root_new(s, x, id);
+            root_new(s, x, id);                  /* (head_pause stays until this manifest is here) */
         }
     }
     answer_done(&x->head, &e);
@@ -844,6 +907,7 @@ static void root_go_on(ctrl_subs_t *s, sub_t *x) {
             x->head_pause = 0;
         }
         if (r < 0) {                             /* a newer one has come meanwhile, or it is not what its id says */
+            x->quiet += s->now.mono - x->root.f.began;                 /* (it was not on its way) */
             small_drop(&x->root);
             x->root_is = R_NONE;
             snprintf(x->trouble, sizeof(x->trouble), "its manifest cannot be had, or is not what its id says");
@@ -871,9 +935,11 @@ static void front_end(sub_t *x) {
 /* Everything that is under way at the upstream in use ends, but what the server has the last word on */
 static void leave(ctrl_subs_t *s, sub_t *x) {
     out_break(x);
+    x->out.left = true;
     ask_drop(&x->head);
     fetch_drop(&x->root.f);
-    if (x->root_is != R_AGAIN && !(x->root_is == R_OUT && out_whole(&x->out))) {
+    if (x->root_is == R_AGAIN) memcpy(x->base, x->in_force, CTL_KCA_ID);                    /* (the next one is not asked with a manifest that the server has not taken) */
+    if (!(x->root_is == R_OUT && out_whole(&x->out))) {
         small_drop(&x->root);
         x->root_is = R_NONE;
     }
@@ -888,9 +954,9 @@ static void leave(ctrl_subs_t *s, sub_t *x) {
     for (unsigned i = 0; i < CTL_KCA_NEEDS; i++) if (x->need[i].state == N_OPEN) need_is(x, &x->need[i], N_NOT_THERE);
     x->head_at = x->plan_at = 0;
     x->head_pause = x->plan_pause = 0;
-    x->quiet = 0;
-    x->on_way = false;
-    x->trouble[0] = '\0';
+    x->quiet = x->lack = 0;
+    x->owed = x->refused = false;
+    x->trouble[0] = x->lacks[0] = x->late[0] = '\0';
 }
 
 static void use(ctrl_subs_t *s, sub_t *x, unsigned k) {
@@ -923,7 +989,8 @@ static void front_use(ctrl_subs_t *s, sub_t *x) {
     }
 }
 
-/* The ones in front, one after the other, once a minute, until one of them gives a manifest */
+/* The ones in front, one after the other, once a minute, until one of them gives a manifest.  One that gave nothing else is not used while the one in use gives what is needed: a transfer
+ * that takes longer than SHUN_US would never end */
 static void front_go_on(ctrl_subs_t *s, sub_t *x) {
     ctl_env_t e;
     const uint8_t *body;
@@ -936,6 +1003,7 @@ static void front_go_on(ctrl_subs_t *s, sub_t *x) {
     }
     for (; x->front < x->cur; x->front++) {
         peer_t *const p = x->up[x->front];
+        if (s->now.mono < x->shunned[x->front] || (x->shunned[x->front] && x->owed && !x->late[0])) continue;
         if (x->front_root.f.state == F_NONE) {
             if (!x->front_ask.at) {
                 if (head_ask(s, &x->front_ask, p, x, x->in_force, 0)) return;
@@ -953,23 +1021,87 @@ static void front_go_on(ctrl_subs_t *s, sub_t *x) {
         }
         const int r = small_go_on(s, &x->front_root);
         if (r > 0) return front_use(s, x);
-        if (r == 0) return;
+        if (r == 0 && !due(s, x->front_root.f.began + SMALL_US)) return;
         small_drop(&x->front_root);
     }
     x->fronting = false;
 }
 
-static bool on_way(const ctrl_subs_t *s, const sub_t *x) {
-    if (!ctrl_up_alive(x->up[x->cur]->u, s->now.mono)) return false;
-    return x->out.state != O_NONE || x->root.f.state == F_RUN || x->batch.state == F_RUN || x->bucket[0].f.state == F_RUN || x->bucket[1].f.state == F_RUN;
+/* It is the turn of the server here: the pipe is full, or it has the word on an object */
+static bool server_turn(const ctrl_subs_t *s, const sub_t *x) {
+    const out_t *const o = &x->out;
+    return ctrl_subs_waiting(s) || (o->state != O_NONE && !(o->state == O_OPEN && !o->src && !o->full));
 }
 
+/* It waits for a place that other feeds of this server have there, and those go on */
+static bool behind_others(const ctrl_subs_t *s, const sub_t *x) {
+    const peer_t *const p = x->up[x->cur];
+    unsigned own = 0, want = 0;
+    if (s->now.mono - p->chunk_at >= LEAVE_US) return false;
+    const fetch_t *const f[] = { &x->batch, &x->bucket[0].f, &x->bucket[1].f };
+    for (unsigned i = 0; i < 3; i++) {
+        own += f[i]->state == F_RUN;
+        want += f[i]->state == F_WANT && s->now.mono >= f[i]->again;
+    }
+    return own == 0 && ((want && p->fetches >= FETCHES) || (x->nplanned == 0 && x->open[CTL_KCA_ZONE] && p->plans));
+}
+
+/* The next one after a failure of the one in use; cur: there is none that is better.  heard: the one in use has answered */
+static unsigned next_up(const ctrl_subs_t *s, const sub_t *x, bool heard) {
+    for (int pass = 0; pass < (heard ? 1 : 3); pass++) for (unsigned i = 1; i < x->nup; i++) {      /* none of both; it was heard of; any */
+        const unsigned k = (x->cur + i) % x->nup;
+        if ((pass > 0 || s->now.mono >= x->shunned[k]) && (pass > 1 || s->now.mono >= x->silent[k])) return k;
+    }
+    return x->cur;
+}
+
+/* It answers, and does not give what its manifest names, or the server does not take that */
+static void give_up(ctrl_subs_t *s, sub_t *x) {
+    char t[CTL_KCA_TEXT_MAX + 1];
+    if (x->refused) snprintf(t, sizeof(t), "this server did not take its manifest");
+    else snprintf(t, sizeof(t), "it gives its manifest, but not what is in it: %s", x->lacks[0] ? x->lacks : "nothing comes");
+    link_say(x, 0, t);
+    s->moved = true;
+    x->shunned[x->cur] = s->now.mono + SHUN_US;
+    const unsigned k = next_up(s, x, true);
+    if (k != x->cur) return use(s, x, k);
+    memcpy(x->late, t, sizeof(x->late));         /* it stays, and what is under way goes on */
+    x->refused = false;
+    x->lack = 0;
+}
+
+/* Two clocks for the upstream in use: quiet, since something was heard of it, and lack, since something that is needed was given.  Both stand still while it is not the upstream that is
+ * waited for */
 static void clock_go_on(ctrl_subs_t *s, sub_t *x) {
     if (!x->stated) return;
-    if (!x->on_way) x->quiet += s->now.mono - x->quiet_at;
-    x->quiet_at = s->now.mono;
-    x->on_way = on_way(s, x);
+    const uint64_t passed = s->now.mono - x->looked;
+    const fetch_t *const f[] = { &x->batch, &x->bucket[0].f, &x->bucket[1].f, &x->root.f };
     ctrl_up_t *const u = x->up[x->cur]->u;
+    uint64_t chunk = 0;
+    x->looked = s->now.mono;
+    if (!x->on_way) x->quiet += passed;
+    if (!x->held_up) {
+        x->lack += passed;
+        x->idle += passed;
+    }
+    const bool alive = ctrl_up_alive(u, s->now.mono);
+    x->on_way = server_turn(s, x) || behind_others(s, x);
+    x->held_up = x->on_way || !alive;            /* (one that is not there has the other clock) */
+    for (unsigned i = 0; i < 4; i++) {
+        const bool comes = fetch_comes(s, f[i]);
+        x->on_way = x->on_way || comes;
+        if (i < 3 && f[i]->state != F_NONE && f[i]->state != F_GONE && (comes || f[i]->type == REPL_OBJ_BATCH) && f[i]->chunk_at > chunk) chunk = f[i]->chunk_at;
+    }
+    x->on_way = x->on_way && alive;
+    if (x->nneeds) x->needed_at = s->now.mono;
+    if (s->now.mono - x->needed_at >= NEEDED_US) x->owed = false;
+    /* A chunk counts as long as its object can still be right: when that ends without a DONE, it was nothing */
+    if (!chunk) x->idle = x->lack;
+    else if (chunk != x->chunk) x->idle = s->now.mono - chunk;
+    x->chunk = chunk;
+    const uint64_t lack = x->idle < x->lack ? x->idle : x->lack;
+    if (x->refused || (x->owed && lack >= LACK_US)) return give_up(s, x);
+    if (x->owed && !x->held_up) (void)due(s, s->now.mono + LACK_US - lack);
     const bool down = !ctrl_up_conn(u);
     const char *const why = down ? ctrl_up_why(u) : x->trouble;
     if (down && x->quiet >= SAY_US && why[0]) link_say(x, 0, why);
@@ -977,7 +1109,8 @@ static void clock_go_on(ctrl_subs_t *s, sub_t *x) {
         link_say(x, 0, why[0] ? why : "nothing has come for 60 s");
         s->moved = true;
         x->quiet = 0;
-        if (x->nup > 1) return use(s, x, (x->cur + 1) % x->nup);         /* (the only one: what is under way goes on when it is back) */
+        x->silent[x->cur] = s->now.mono + SHUN_US;
+        if (x->nup > 1) return use(s, x, next_up(s, x, false));          /* (the only one: what is under way goes on when it is back) */
     }
     if (!x->on_way) (void)due(s, s->now.mono + (x->quiet < SAY_US ? SAY_US : LEAVE_US) - x->quiet);
 }
@@ -1053,6 +1186,8 @@ static void sub_change(ctrl_subs_t *s, sub_t *x, const coming_t *c) {
     x->nup = c->nup;
     memcpy(x->to, c->up, sizeof(x->to));
     x->front_at = s->now.mono + FRONT_US;
+    memset(x->shunned, 0, sizeof(x->shunned));
+    memset(x->silent, 0, sizeof(x->silent));
     x->link_due = false;
     x->linked.up = UINT8_MAX;                    /* (the numbers have changed: it is said again with the next answer) */
 }
@@ -1109,7 +1244,7 @@ static void sub_frame(ctrl_subs_t *s, const ctl_kca_t *f) {
 }
 
 static void state_frame(ctrl_subs_t *s, sub_t *x, const uint8_t *id) {
-    if (!x->stated) x->quiet_at = s->now.mono;
+    if (!x->stated) x->looked = s->now.mono;
     x->stated = true;
     memcpy(x->in_force, id, CTL_KCA_ID);
     if (memcmp(x->base, id, CTL_KCA_ID) == 0) return;
@@ -1129,6 +1264,9 @@ static void need_frame(ctrl_subs_t *s, sub_t *x, const ctl_kca_t *f) {
     memcpy(n->has, f->has, CTL_KCA_ID);
     if (f->zone) memcpy(n->zone, f->zone, f->zone_len);
     need_is(x, n, N_OPEN);
+    if (!x->owed) x->lack = 0;
+    x->owed = true;
+    x->needed_at = s->now.mono;
 }
 
 /* A DONE for an object that has ended with an END 1, or of a sub that is gone, has crossed that */
@@ -1360,12 +1498,16 @@ uint64_t ctrl_subs_turn(ctrl_subs_t *s, ctl_now_t now) {
     s->now = now;
     s->next = UINT64_MAX;
     s->left = TURN_OCTETS;
+    s->first++;
     frames_in(s);
     for (unsigned i = 0; i < PEERS; i++) if (s->peer[i].u) ctrl_up_turn(s->peer[i].u, now);
     do {
         s->moved = false;
         for (unsigned i = 0; i < PEERS; i++) if (s->peer[i].u) peer_go_on(s, &s->peer[i]);
-        for (unsigned i = 0; i < s->nsub && !s->over; i++) if (!s->sub[i]->gone) sub_go_on(s, s->sub[i]);
+        for (unsigned i = 0; i < s->nsub && !s->over; i++) {
+            sub_t *const x = s->sub[(s->first + i) % s->nsub];
+            if (!x->gone) sub_go_on(s, x);
+        }
         frames_out(s);
     } while (s->moved && s->left && !s->over);
     if (s->over) return UINT64_MAX;

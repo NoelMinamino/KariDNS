@@ -1,8 +1,12 @@
 /*
- * ctrl_repl_clock.c - src/ctrld/ctrl_repl.c with the clock of tests/ctrl_sub_world.h: for how long the place of an object that nobody has read to its end is kept.
+ * ctrl_repl_clock.c - src/ctrld/ctrl_repl.c with the clock of tests/ctrl_sub_world.h: for how long the place of an object that nobody has read to its end is kept.  And one of them can be on a
+ * file system that is nearly full.
  */
+#include <sys/param.h>
+#include <sys/mount.h>
 #include <time.h>
 
+#include "../src/ctrld/ctrl_repl.h"
 #include "../src/ctrld/ctrl_up.h"
 
 ctl_now_t w_now(void);
@@ -12,5 +16,15 @@ static int w_gettime(clockid_t id, struct timespec *t) {
     *t = (struct timespec){ (time_t)(mono / CTL_SEC), (long)(mono % CTL_SEC * 1000) };
     return 0;
 }
+extern const ctrl_repl_t *w_full;
+static int w_fstatfs(int fd, struct statfs *b);
 #define clock_gettime w_gettime
+#define fstatfs w_fstatfs
 #include "../src/ctrld/ctrl_repl.c"
+#undef fstatfs
+
+static int w_fstatfs(int fd, struct statfs *b) {
+    const int rc = fstatfs(fd, b);
+    if (rc == 0 && w_full && fd == w_full->spool) b->f_bavail = b->f_blocks / 11;
+    return rc;
+}
