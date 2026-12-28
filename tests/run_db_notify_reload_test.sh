@@ -86,8 +86,10 @@ kari_wait_port "$SLOW" 20 tcp || { fail "the targets do not start: $(cat "$T/err
 
 sq "UPDATE records SET content = replace(content, ' 1 3600', ' 2 3600') WHERE type = 'SOA'"
 t0=$(date +%s)
-k=0; while [ $k -lt 15 ]; do $KCTL reload > /dev/null 2>&1; k=$((k + 1)); sleep 1; done
 acks() { grep "NOTIFY acknowledged by $1 port" "$T/p.log" | wc -l | tr -d " "; }
+k=0; while [ $k -lt 15 ]; do $KCTL reload > /dev/null 2>&1; k=$((k + 1)); sleep 1; done
+# the counting begins when NOTIFYs have gone out to both: on a slow host reading the change alone takes longer than the 15 reloads (CI, 2026-12-28).  The reloads do not wait for them: then the old server did not stop
+i=0; while kari_poll i 900 120 && { [ "$(acks ::1)" -eq 0 ] || [ "$(acks 127.0.0.1)" -eq 0 ]; }; do sleep 0.2; i=$((i + 1)); done
 for part in 1 2; do
     s1=$(acks ::1); g1=$(acks 127.0.0.1); sleep 10; s2=$(acks ::1); g2=$(acks 127.0.0.1)
     [ $((s2 - s1)) -ge 100 ] && [ $((g2 - g1)) -ge 100 ] && pass "after 15 reloads, $part: the slow target has heard of $s2 zones, $((s2 - s1)) of them in the last 10 s, the other of $g2 ($((g2 - g1)))" ||
