@@ -23,6 +23,7 @@
 #include "dns_snapshot_rcu.h"
 #include "dns_dynamic_update.h"
 #include "dns_notify.h"
+#include "dns_peer.h"
 #include "dns_update_apply.h"
 #include "dns_query_engine.h"
 #include "dns_axfr_ixfr.h"
@@ -41,7 +42,11 @@ _Atomic(worker_ctx_t *) g_worker_ctxs = ATOMIC_VAR_INIT(NULL);
 int g_cwd_fd = -1;
 char g_startup_cwd[PATH_MAX] = "";
 
+static _Atomic int g_log_no_way;
 static _Atomic int g_log_not_sent;         /* lines that say how many NOTIFYs a target did not get */
+static _Atomic int g_log_tls;              /* lines (xfr.tls), and the last of them */
+static char g_log_tls_line[1024];
+static _Atomic int g_log_over_tls;         /* lines that say that a NOTIFY was acknowledged over TLS (tls 'x') */
 void syslog(int priority, const char *format, ...) {
     (void)priority;
     char line[1024];
@@ -49,7 +54,13 @@ void syslog(int priority, const char *format, ...) {
     va_start(la, format);
     vsnprintf(line, sizeof(line), format, la);
     va_end(la);
+    if (strstr(line, "TLS is not possible") || strstr(line, "its tls statement is not in the configuration") || strstr(line, "a defect of this server")) atomic_fetch_add(&g_log_no_way, 1);
     if (strstr(line, "were not sent (")) atomic_fetch_add(&g_log_not_sent, 1);
+    if (strstr(line, "(xfr.tls)")) {
+        atomic_fetch_add(&g_log_tls, 1);
+        snprintf(g_log_tls_line, sizeof(g_log_tls_line), "%s", line);
+    }
+    if (strstr(line, "acknowledged by") && strstr(line, "over TLS (tls 'x', not verified)")) atomic_fetch_add(&g_log_over_tls, 1);
     if (getenv("NT_DEBUG")) { /* NT_DEBUG=1 ./test_dynamic_update_engine shows what the server would have logged */
         va_list ap;
         va_start(ap, format);
@@ -65,26 +76,28 @@ server_config_t *acquire_config_snapshot(void) {
 void release_config_snapshot(server_config_t *snap) { (void)snap; }
 
 /* NOTIFY over TCP: the broker mock hands out one end of a socketpair (when g_broker_on) and keeps the other for the test, which plays the peer */
-#define PEERS_MAX 600
+#define PEERS_MAX 2000
 static _Atomic int g_peer_fd[PEERS_MAX];   /* -1 until the thread's connection exists */
 static _Atomic int g_peer_n;               /* connections made so far */
 static _Atomic int g_broker_on;
 static tcp_sockopts_t g_peer_opts[PEERS_MAX];
+static uint8_t g_peer_last[PEERS_MAX];     /* the last octet of the address (IPv4) */
 
-static int mock_broker(int type, const tcp_sockopts_t *opts) {
+static int mock_broker(int type, const struct sockaddr *addr, const tcp_sockopts_t *opts) {
     if (!atomic_load(&g_broker_on) || type != SOCK_STREAM) return -1;
     int idx = atomic_fetch_add(&g_peer_n, 1);
     int sv[2];
     if (idx >= PEERS_MAX || socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -1;
     if (opts) g_peer_opts[idx] = *opts;
     else memset(&g_peer_opts[idx], 0, sizeof(g_peer_opts[idx]));
+    g_peer_last[idx] = addr->sa_family == AF_INET ? (uint8_t)(ntohl(((const struct sockaddr_in *)addr)->sin_addr.s_addr) & 0xff) : 0;
     atomic_store(&g_peer_fd[idx], sv[1]);
     return sv[0];
 }
 
 int broker_connect(int family, int type, struct sockaddr *addr, size_t addr_len) {
-    (void)family; (void)addr; (void)addr_len;
-    return mock_broker(type, NULL);
+    (void)family; (void)addr_len;
+    return mock_broker(type, addr, NULL);
 }
 
 static ssize_t mock_tcp_send(int fd, const uint8_t *buf, size_t len) {
@@ -481,10 +494,13 @@ static void test_send_notify_to_all_comprehensive(void) {
     memset(notifys, 0, sizeof(notifys));
     notifys[0].ip = "192.0.2.10";
     notifys[0].port = 53;
+    notifys[0].via.way = PEER_PLAIN;
     notifys[1].ip = "2001:db8::10";
     notifys[1].port = 5353;
+    notifys[1].via.way = PEER_PLAIN;
     notifys[2].ip = "invalid.ip"; // Invalid IP to test parse failure
     notifys[2].port = 53;
+    notifys[2].via.way = PEER_PLAIN;
     tzx(&zcfg1)->also_notify = notifys;
     zcfg1.next = &zcfg2;
 
@@ -635,6 +651,7 @@ static void test_notify_zone_out_of_memory(void) {
     memset(also, 0, sizeof(also));
     also[0].ip = "192.0.2.10";
     also[0].port = 53;
+    also[0].via.way = PEER_PLAIN;
     cfg.also_notify = also;
     cfg.also_notify_count = 1;
     atomic_store_explicit(&g_config_db.active, &cfg, memory_order_release);
@@ -2561,6 +2578,7 @@ static zone_db_entry_t *nt_setup(const char *const *targets, int n, bool tcp_onl
     for (int i = 0; i < n; i++) {
         nt_an[i].ip = (char *)(uintptr_t)targets[i];
         nt_an[i].port = 53;
+        nt_an[i].via.way = PEER_PLAIN;
     }
     /* the first target has the `source` of its list (a NOTIFY source the server had at start-up) */
     nt_an[0].src_set[0] = 1;
@@ -2893,7 +2911,7 @@ static void test_notify_tcp_busy(void) {
     static notify_target_t big[64];
     memset(big, 0, sizeof(big));
     zone_db_entry_t *z = nt_setup(many, 2, true, false, 0);
-    for (int i = 0; i < 64; i++) { big[i].ip = names[i]; big[i].port = 53; }
+    for (int i = 0; i < 64; i++) { big[i].ip = names[i]; big[i].port = 53; big[i].via.way = PEER_PLAIN; }
     tzx(&nt_zone)->also_notify = big;
     tzx(&nt_zone)->also_notify_count = 64;
     send_notify_to_all(z);
@@ -2918,6 +2936,38 @@ static void test_notify_tcp_busy(void) {
     nt_ipc_close();
     printf("  -> NOTIFY over TCP busy passed.\n");
 }
+
+/* 0.8 A3: a target whose copy lost how it is reached, and one with tls: nothing goes out, neither over UDP nor over TCP, and a line says so */
+static void test_notify_way(void) {
+    printf("[TEST] NOTIFY: a target that is not known to be reached in clear text...\n");
+    nt_ipc_open();
+    nt_drain_pending();
+    peers_reset();
+    static const char *const t[] = {"198.51.100.40", "192.0.2.40", "198.51.100.41"};      /* (192.0.2.0/24 is tcp-only) */
+    nt_dgram_t dg[4];
+    size_t dl[4];
+    for (int way = 0; way < 2; way++) {
+        zone_db_entry_t *z = nt_setup(t, 3, true, false, 0);
+        for (int i = 0; i < 2; i++) nt_an[i].via = way ? (peer_via_t){ .way = PEER_TLS, .tls = "x" } : (peer_via_t){ .way = PEER_UNSET };
+        g_log_no_way = 0;
+        send_notify_to_all(z);
+        wait_idle();
+        assert(nt_drain_ipc(dg, dl, 4) == 1);              /* (the third one gets its NOTIFY) */
+        assert(atomic_load(&g_peer_n) == 0 && g_log_no_way == (way ? 2 : 3));      /* unknown: once over UDP, both tries over TCP; tls: one try for each */
+        nt_teardown();
+        nt_drain_pending();
+        assert(nt_drain_ipc(dg, dl, 4) == 0);
+    }
+    peer_fail_t no;
+    struct sockaddr_storage to = { .ss_family = AF_INET };
+    const tcp_sockopts_t o = {0};
+    assert(!peer_open(&(peer_via_t){ .way = 9 }, &to, &o, PEER_FOR_NOTIFY, &no) && no.why == PEER_NO_WAY && atomic_load(&g_peer_n) == 0);
+    for (int i = PEER_OPENED; i <= PEER_NO_TLS; i++) assert(strlen(peer_why_text((peer_why_t)i)) > 5);
+    assert(strcmp(peer_why_text((peer_why_t)99), "?") == 0);
+    nt_ipc_close();
+    printf("  -> NOTIFY and the way to its target passed.\n");
+}
+
 
 /* What waits for TCP waits in the list of its target.  A target has 4 exchanges until it has answered, then 12, or 48 when no other waits; one that is late holds nobody else back and is asked with 3 more, one that is quiet
  * (these 3 failed, or are open for notify-tcp-timeout) has one at a time; only when it is quiet and 1024 wait is something not sent to it, and only what has waited for a quiet one for 10 minutes is given up */
@@ -2952,10 +3002,11 @@ static void nt_fail(int n) {
     atomic_store(&g_broker_on, 1);
 }
 static zone_db_entry_t *g_again_z;
+static int g_again_12;
 static bool nt_again(const char *view, const char *zone) {
     const int n = atoi(zone + 1);
     assert(strcmp(view, "default") == 0);
-    if (n == 12) return false;                             /* it cannot be looked at now */
+    if (n == 12 && g_again_12-- > 0) return false;         /* it cannot be looked at now */
     if (n != 13) nt_notify_zones(g_again_z, "192.0.2.54", n, 1);      /* (13: no such zone any more) */
     return true;
 }
@@ -3104,7 +3155,8 @@ static void test_notify_tcp_share(void) {
     const int seen = atomic_load(&g_peer_n);
     notify_retransmit_due(time(NULL));
     assert(notify_tcp_in_flight() == 1 && g_log_not_sent == 1);
-    notify_tcp_reload(nt_again_later);                     /* a reload does not make it one that nobody knows: the others would wait for it again */
+    notify_again_by(nt_again_later);
+    notify_tcp_reload();                     /* a reload does not make it one that nobody knows: the others would wait for it again */
     notify_retransmit_due(time(NULL));
     assert(notify_tcp_in_flight() == 1 && notify_room(time(NULL)));
     g_notify_test_ahead_ms += 10 * 60 * 1000 + 1000;
@@ -3149,7 +3201,7 @@ static void test_notify_tcp_share(void) {
     g_notify_test_ahead_ms = 0;
     nt_teardown();
 
-    /* a new NOTIFY takes the place of the one of its zone that waits; after a reload all are made again: here without the key.  Zone 13 is gone, 12 stays as it was */
+    /* a new NOTIFY takes the place of the one of its zone that waits; after a reload all are made again: here without the key.  Zone 13 is gone, 12 can only be looked at later */
     peers_reset();
     static const char *const E = "192.0.2.54";
     z = nt_setup(&E, 1, true, true, 0);
@@ -3183,7 +3235,10 @@ static void test_notify_tcp_share(void) {
     for (int i = 0; i < 4; i++) assert(peer_wait(i) >= 0);
     static const char *const both[] = {"192.0.2.54", "198.51.100.9"};
     g_again_z = z = nt_setup(both, 2, true, false, 0);
-    notify_tcp_reload(nt_again);
+    nt_cfg.generation = 1;
+    g_again_12 = 2;
+    notify_again_by(nt_again);
+    notify_tcp_reload();
     assert(notify_tcp_in_flight() == 4);
     nt_dgram_t dg[1];
     size_t dl[1];
@@ -3191,14 +3246,19 @@ static void test_notify_tcp_share(void) {
     for (int i = 0; i < 4; i++) peer_serve(i, PB_OK_SIGNED, &nt_key, &nt_wrong, req, sizeof(req));
     wait_idle();
     notify_retransmit_due(time(NULL));
+    assert(notify_tcp_in_flight() == 14);                  /* (zone 12: a second later, and the others do not wait for it) */
+    g_notify_test_ahead_ms += 1100;
+    notify_retransmit_due(time(NULL));
+    g_notify_test_ahead_ms += 1100;
+    notify_retransmit_due(time(NULL));
     assert(notify_tcp_in_flight() == 15);
     for (int i = 4; i < 19; i++) {
         const int fd = peer_wait(i);
         uint8_t h[2 + DNS_HEADER_SIZE + 5];
         assert(fd >= 0 && recv(fd, h, sizeof(h), MSG_PEEK | MSG_WAITALL) == (ssize_t)sizeof(h));
         const int zone = atoi((const char *)h + 2 + DNS_HEADER_SIZE + 2);
-        assert(zone >= 4 && zone < 20 && zone != 13 && (h[2 + 11] == 1) == (zone == 12));
-        peer_serve(i, zone == 12 ? PB_OK_SIGNED : PB_OK, &nt_key, &nt_wrong, req, sizeof(req));
+        assert(zone >= 4 && zone < 20 && zone != 13 && h[2 + 11] == 0);
+        peer_serve(i, PB_OK, &nt_key, &nt_wrong, req, sizeof(req));
     }
     wait_idle();
     notify_retransmit_due(time(NULL));
@@ -3236,7 +3296,7 @@ static void test_notify_destination_cap(void) {
         peers_reset();
         zone_db_entry_t *z = nt_setup(many, 2, false, false, 0);
         memset(big, 0, sizeof(big));
-        for (int i = 0; i < total; i++) { big[i].ip = names[i]; big[i].port = 53; }
+        for (int i = 0; i < total; i++) { big[i].ip = names[i]; big[i].port = 53; big[i].via.way = PEER_PLAIN; }
         tzx(&nt_zone)->also_notify = big;
         tzx(&nt_zone)->also_notify_count = total;
         send_notify_to_all(z);
@@ -3285,7 +3345,7 @@ static void test_notify_pending_count_full_table(void) {
         for (int i = 0; i < 64; i++) snprintf(names[i], sizeof(names[i]), "10.%d.%d.1", 10 + round, 1 + i);
         z = nt_setup(many, 2, false, false, 3);
         memset(big, 0, sizeof(big));
-        for (int i = 0; i < 64; i++) { big[i].ip = names[i]; big[i].port = 53; }
+        for (int i = 0; i < 64; i++) { big[i].ip = names[i]; big[i].port = 53; big[i].via.way = PEER_PLAIN; }
         tzx(&nt_zone)->also_notify = big;
         tzx(&nt_zone)->also_notify_count = 64;
         nt_poison_stack();
@@ -3508,6 +3568,8 @@ static void test_update_policy_pipeline(void) {
     printf("  -> update-policy passed.\n");
 }
 
+#include "notify_tls_cases.h"
+
 /* 0.8: the prescan of an UPDATE under an update-policy, against what applies it: random messages, good and broken ones, and each cut at every octet */
 static uint32_t prescan_rnd(uint32_t n) {
     static uint32_t seed = 20261226;
@@ -3657,6 +3719,8 @@ int main(void) {
     test_notify_tcp_timeout_config();
     test_notify_tcp_busy();
     test_notify_tcp_share();
+    test_notify_way();
+    test_notify_tls();
     printf("=== All Dynamic Update Engine Unit Tests PASSED ===\n");
     return 0;
 }
@@ -3665,8 +3729,8 @@ int main(void) {
 /* broker_connect_opts(): the TCP socket options are applied by the real broker only; the mock ignores them. */
 int broker_connect_opts(int family, int type, struct sockaddr *addr, size_t addr_len,
                         const tcp_sockopts_t *tcp_opts) {
-    (void)family; (void)addr; (void)addr_len;
-    return mock_broker(type, tcp_opts);
+    (void)family; (void)addr_len;
+    return mock_broker(type, addr, tcp_opts);
 }
 
 /* send_tcp_dns_message(): goes through mock_tcp_send() above (length prefix, then message) */

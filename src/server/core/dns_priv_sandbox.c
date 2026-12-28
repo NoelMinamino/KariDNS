@@ -388,6 +388,12 @@ bool limit_client_socket_rights(int fd) {
   return ok;
 }
 
+bool limit_tls_socket_rights(int fd) {
+  cap_rights_t rights;
+  cap_rights_init(&rights, CAP_READ, CAP_WRITE, CAP_EVENT, CAP_SHUTDOWN, CAP_GETPEERNAME, CAP_GETSOCKOPT);
+  return limit_fd_rights(fd, &rights, "socket for karidns-tls");
+}
+
 bool limit_udp_recv_rights(int fd) {
   cap_rights_t rights;
   cap_rights_init(&rights, CAP_RECV, CAP_EVENT);

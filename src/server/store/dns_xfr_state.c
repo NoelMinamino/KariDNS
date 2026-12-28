@@ -160,7 +160,7 @@ uint64_t xfr_identity(int kind, const char *zone, const char *view, const char *
   return h;
 }
 
-uint32_t xfr_primaries_add(uint32_t crc, const char *addr, int port, const char *key) {
+uint32_t xfr_primaries_add(uint32_t crc, const char *addr, int port, const char *key, const char *tls, int verify) {
   const char *a = addr ? addr : "";
   crc = xfr_crc32c(crc, a, strlen(a) + 1);
   uint8_t p[4];
@@ -171,7 +171,14 @@ uint32_t xfr_primaries_add(uint32_t crc, const char *addr, int port, const char 
     crc = xfr_crc32c(crc, &c, 1);
   }
   const uint8_t z = 0;
-  return xfr_crc32c(crc, &z, 1);
+  crc = xfr_crc32c(crc, &z, 1);
+  if (!tls) return crc;            /* (the value of a copy that 0.7 has stored stays the same) */
+  for (const char *k = tls; *k; k++) {
+    const char c = lc(*k);
+    crc = xfr_crc32c(crc, &c, 1);
+  }
+  const uint8_t v = (uint8_t)verify;
+  return xfr_crc32c(crc, &v, 1);
 }
 
 void xfr_state_times(const xfr_state_t *s, uint32_t soa_expire, time_t now, xfr_times_t *out) {

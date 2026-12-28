@@ -36,10 +36,10 @@
 
 #define CHILD_GROUPS_MAX 8
 #define CHILD_PAIR_MAX 2                   /* programs of a group */
-#define CHILD_FDS_MAX 48                   /* descriptors a program is given, besides 0, 1 and 2 */
+#define CHILD_FDS_MAX 60                   /* descriptors a program is given, besides 0, 1 and 2 */
 #define CHILD_ARGS_MAX 32
 #define CHILD_ARG_TEXT 2048
-#define CHILD_HAND_FDS_MAX 40              /* descriptors of one message to the Backend */
+#define CHILD_HAND_FDS_MAX 60              /* descriptors of one message to the Backend */
 #define CHILD_HAND_MSG_MAX 64
 #define CHILD_BACKOFF_MAX_S 60
 #define CHILD_UPTIME_RESET_MS (10 * 60 * 1000)

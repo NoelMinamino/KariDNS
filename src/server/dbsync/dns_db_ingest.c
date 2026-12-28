@@ -1210,8 +1210,13 @@ static bool check_settings_against_config(const zone_ext_shared_t *sh, const cha
   bool ok = true;
   rcu_aux_read_lock();
   const server_config_t *cfg = acquire_config_snapshot();
-  const char *missing = db_settings_missing_key(&sh->ext, cfg);
-  if (missing) {
+  const char *missing = db_settings_missing_key(&sh->ext, cfg), *const no_tls = db_settings_missing_tls(&sh->ext, cfg);
+  if (no_tls) {
+    char shown[72];
+    sane_copy(shown, sizeof(shown), no_tls, strlen(no_tls));
+    snprintf(why, whylen, DB_SETTINGS_TLS_MISSING, shown);
+    ok = false;
+  } else if (missing) {
     char shown[72];
     sane_copy(shown, sizeof(shown), missing, strlen(missing));
     snprintf(why, whylen, "the settings name the TSIG key '%s', which is not defined in karidns.conf", shown);
@@ -4379,7 +4384,7 @@ static void on_manifest_begin(ing_t *g, const kdb_msg_t *m) {
 }
 
 static void on_manifest_end(ing_t *g, const kdb_msg_t *m) {
-  (void)g;
+  db_store_list_noname(view_name_at(g, m->u.manifest_end.view), m->u.manifest_end.n_noname);
   db_recon_post_end(&m->u.manifest_end);
 }
 
@@ -4486,6 +4491,7 @@ static void on_changes(ing_t *g, const kdb_msg_t *m) {
     if ((++n & 1023) == 0) burst_yield_check(&by);
   }
   changes_flush(g, c, vname, ents, re, is_req, nq, &wanted, &unst);
+  if (drain) db_store_list_noname(vname, c->n_noname);
   if (c->last) {                                           /* the drain is complete up to this cursor, and every entry is in the store: it may be made durable */
     static _Atomic int64_t said;
     if (g->ch_failed) {
@@ -4861,6 +4867,13 @@ static bool reeval_cb(void *ud, const char *view, const dbreg_zone_t *z) {
       syslog(LOG_WARNING, "[DB] zone '%s' (view '%s'): its settings name the TSIG key '%s', which karidns.conf no longer defines; "
                           "the ACL that names it refuses everybody until the key is back", z->name, view, shown);
     }
+  }
+  const char *const no_tls = db_settings_missing_tls(x, c->cfg);
+  if (no_tls && c->logged < 20) {
+    c->logged++;
+    char shown[72];
+    sane_copy(shown, sizeof(shown), no_tls, strlen(no_tls));
+    syslog(LOG_WARNING, "[DB] zone '%s' (view '%s'): " DB_SETTINGS_TLS_MISSING "; nothing is sent to the peers that name it", z->name, view, shown);
   }
   return true;
 }
@@ -7911,6 +7924,8 @@ static zone_db_entry_t *await_zone(const char *zone, const char *view, uint8_t p
         next_ask = now + XFR_REREQUEST_MS;
       } else {
         next_ask = now + (park_fetch_request_any(view, zone, prio, KDB_FETCH_FULL) ? XFR_REREQUEST_MS : XFR_REREQUEST_MS / 5);
+        prio = KDB_FETCH_PRIO_QUERY;                   /* (a background request is not made while queries wait or the zones in memory are over the limit, which can go on for ever: the next one takes its turn among them.  The
+                                                        * thread of the feeds asks for one zone at a time, so that is a few in a second) */
       }
       continue;                                          /* (look again at once: an attach that worked has made the entry) */
     }
@@ -8063,7 +8078,7 @@ static void secondary_status(status_ctx_t *c, const zone_db_entry_t *e, const zo
   const zone_ext_t *x = dc->ext;
   st_append(c, "  type: %s, masters", dc->is_catalog ? "catalog consumer (CONSUMER)" : "secondary (SLAVE)");
   for (int i = 0; x && i < x->masters_count && i < 8; i++)
-    st_append(c, "%s%.64s port %d", i ? ", " : " ", x->masters[i].ip ? x->masters[i].ip : "?", config_target_port(c->cfg, x->masters[i].port));
+    st_append(c, "%s%.64s port %d", i ? ", " : " ", x->masters[i].ip ? x->masters[i].ip : "?", config_target_port(c->cfg, x->masters[i].port, x->masters[i].via.way));
   if (x && x->masters_count > 8) st_append(c, ", ... (%d entries; only the first is used for transfers)", x->masters_count);
   if (x && x->tsig_key) st_append(c, ", TSIG key '%.64s'", x->tsig_key);
   st_append(c, "\n");
@@ -8134,6 +8149,8 @@ static void settings_status(status_ctx_t *c, const zone_db_entry_t *e) {
     if (missing)
       st_append(c, "  settings error: the TSIG key '%.64s' is not defined in karidns.conf; the ACL that names it refuses everybody\n",
                 missing);
+    const char *const no_tls = db_settings_missing_tls(x, c->cfg);
+    if (no_tls) st_append(c, "  settings error: " DB_SETTINGS_TLS_MISSING "; nothing is sent to the peers that name it\n", no_tls);
   }
 }
 

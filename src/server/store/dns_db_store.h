@@ -311,6 +311,8 @@ bool db_store_view_ident(const char *view, uint64_t *id);
 const char *db_store_list_state(const char *view);
 /* Changes of the database begin to be recorded for the view (true), or all of them are (false).  Kept across a restart */
 void db_store_list_half(const char *view, bool half);
+/* So many domains of the view's database have a name that cannot be read (KDB_NONAME_MAX: or more), as the loader said last: while there is one the list cannot be whole */
+void db_store_list_noname(const char *view, uint32_t n);
 typedef struct {
   char name[STORE_NAME_MAX + 2];                    /* with its trailing dot */
   int there;                                        /* 1: it has data; 0: its name is known, and its data has not come, or was refused; -1: not a primary zone */

@@ -358,6 +358,7 @@ static struct {
     atomic_int walks, change;                         /* that have begun; the n-th piece from now: a batch comes in the middle */
     atomic_int later, bad;                            /* so many of the next bodies are not there now, or cannot be used */
     atomic_bool slow;                                 /* a look takes a millisecond, as with 100,000 zones they take one all together */
+    atomic_uint looks[200];                           /* so often the data of s0.test. to s199.test. was taken, which a look does only when the zone has changed */
 } B = { .mu = PTHREAD_MUTEX_INITIALIZER, .token = 1 };
 
 static const char *b_state(const char *view, uint64_t *token) {
@@ -401,6 +402,8 @@ static int b_body(const char *view, const char *zone, repl_db_body_t *b) {
     pthread_mutex_lock(&B.mu);
     const int r = B.later > 0 && B.later-- ? -1 : B.bad > 0 && B.bad-- ? 0 : 1;
     pthread_mutex_unlock(&B.mu);
+    unsigned no;
+    if (sscanf(zone, "s%u.test.", &no) == 1 && no < 200) atomic_fetch_add(&B.looks[no], 1);
     if (r != 1) return r;
     rcu_aux_read_lock();
     b->entry = entry_of("src", zone);
@@ -1139,7 +1142,9 @@ static void storm(void) {
     pthread_mutex_unlock(&B.mu);
     size_t at = (size_t)snprintf(text, sizeof(text), "options { database { driver sqlite3; database-file \"/x\"; loader-user \"l\"; }; remote-control { listen-on { 192.0.2.1; }; user \"p3\"; tx-user \"p4\"; }; };\n"
                                  "view \"src\" { match-clients { 192.0.2.1; }; database none;\n");
-    for (int i = 0; i < 200; i++) at += (size_t)snprintf(text + at, sizeof(text) - at, "zone \"s%d.test\" { type master; file \"%s/t\"; };\n", i, g_dir);
+    const int cwd = open(".", O_RDONLY | O_DIRECTORY);      /* (the names of the files are short: a statement has a limit, and the directory can be anywhere) */
+    CHECK(cwd >= 0 && chdir(g_dir) == 0);
+    for (int i = 0; i < 200; i++) at += (size_t)snprintf(text + at, sizeof(text) - at, "zone \"s%d.test\" { type master; file \"t\"; };\n", i);
     snprintf(text + at, sizeof(text) - at, "};\nview \"db\" { publish-feed \"storm\" { peers { r1; }; }; };\n");
     for (int i = 0; i < 200; i++) snprintf(n, sizeof(n), "s%d.test.", i), b_set(n, true, 1000 + (uint64_t)i);
     B.slow = true;
@@ -1154,8 +1159,69 @@ static void storm(void) {
     const unsigned said = D.said[0];
     while (D.said[0] == said) CHECK(frame(20000) == 1);
     whole(0, D.whole[0] + 1);
+    CHECK(fchdir(cwd) == 0 && close(cwd) == 0);
     atomic_store(&t_storm, false);
     pthread_join(t, NULL);
+    B.slow = false;
+}
+
+/* The box for the names is full all the time, whoever fills it, so none of 1,000 changes a second is heard: every zone is looked at all the same, again and again, each time within a bounded time */
+static atomic_uint t_lost, t_not;                 /* so often the box was full, or was not, when a look had passed */
+static void *full_thread(void *arg) {
+    char n[32];
+    (void)arg;
+    for (unsigned i = 0; atomic_load(&t_storm); i++) {
+        pthread_mutex_lock(&M.mu);
+        const bool full = M.lost;
+        pthread_mutex_unlock(&M.mu);
+        if (full) {
+            usleep(1000);
+            continue;
+        }
+        for (unsigned k = 0; k < 6000; k++) {     /* (always the same half of the zones, and now and then a name that no feed has) */
+            snprintf(n, sizeof(n), k % 100 ? "s%u.test." : "nobody%u.test.", (i + k) % 100);
+            published("db", n);
+        }
+        pthread_mutex_lock(&M.mu);
+        atomic_fetch_add(M.lost ? &t_lost : &t_not, 1);
+        pthread_mutex_unlock(&M.mu);
+    }
+    return NULL;
+}
+static void *change_thread(void *arg) {
+    char n[32];
+    (void)arg;
+    for (unsigned i = 0; atomic_load(&t_storm); i++) {
+        snprintf(n, sizeof(n), "s%u.test.", i % 200);
+        b_set(n, true, 10001 + 2 * (uint64_t)i);
+        usleep(1000);
+    }
+    return NULL;
+}
+static void full(void) {
+    pthread_t t, c;
+    B.slow = true;
+    atomic_store(&t_storm, true);
+    CHECK(pthread_create(&t, NULL, full_thread, NULL) == 0 && pthread_create(&c, NULL, change_thread, NULL) == 0);
+    int64_t most = 0;
+    for (int round = 0; round < 5; round++) {
+        unsigned was[200], left = 200;
+        for (unsigned i = 0; i < 200; i++) was[i] = atomic_load(&B.looks[i]);
+        const int64_t t0 = dns_mono_ms();
+        while (left && dns_mono_ms() - t0 < 20000) {
+            CHECK(frame(20) >= 0);
+            left = 0;
+            for (unsigned i = 0; i < 200; i++) left += atomic_load(&B.looks[i]) == was[i];
+        }
+        if (left) printf("    round %d: %u zones were not looked at in 20 s\n", round, left);
+        CHECK(left == 0);
+        if (dns_mono_ms() - t0 > most) most = dns_mono_ms() - t0;
+    }
+    printf("    (each of 200 zones, a look of 1 ms: within %lld ms; the box was full %u times and was not %u times)\n", (long long)most, atomic_load(&t_lost), atomic_load(&t_not));
+    CHECK(atomic_load(&t_lost) > 0 && atomic_load(&t_not) == 0);
+    atomic_store(&t_storm, false);
+    pthread_join(t, NULL);
+    pthread_join(c, NULL);
     B.slow = false;
 }
 
@@ -1184,6 +1250,7 @@ int main(void) {
     RUN(tags);
     RUN(database);
     RUN(storm);
+    RUN(full);
     RUN(memory);
     drop();
     atomic_store(&g_test_threads_stop, true);

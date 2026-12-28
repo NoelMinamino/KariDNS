@@ -367,7 +367,7 @@ static bool db_zone_command(const ctrl_cmd_t *x, const char *zone, const char *v
     bool rx_on = false;
     char rbtxt[160];
     rbtxt[0] = '\0';
-    char sttxt[480];                                 /* 0.7 P4 (secondary store 11): a database secondary's copy in the store, its refresh times and, when it is expired, how it answers */
+    char sttxt[1100];                                /* 0.7 P4 (secondary store 11): a database secondary's copy in the store, its refresh times and, when it is expired, how it answers */
     sttxt[0] = '\0';
     ctrl_zonestatus_t z = { .serial = zi->serial, .refresh = zi->refresh, .database = true, .view = zi->view, .result = res, .source_id = (int64_t)zi->source_id };
     {
@@ -380,7 +380,8 @@ static bool db_zone_command(const ctrl_cmd_t *x, const char *zone, const char *v
         if (ze->is_secondary) {
           rcu_aux_read_lock();
           server_config_t *zcfg = acquire_config_snapshot();
-          (void)xfr_store_zonestatus(ze, zcfg, sttxt, sizeof(sttxt));
+          const size_t stl = xfr_store_zonestatus(ze, zcfg, sttxt, sizeof(sttxt));
+          (void)xfr_tls_zonestatus(zcfg, zsnap, ze, sttxt + stl, sizeof(sttxt) - stl);
           release_config_snapshot(zcfg);
           rcu_aux_read_unlock();
         }
@@ -1009,6 +1010,7 @@ static void cmd_zonestatus(const ctrl_cmd_t *x) {
     if (lr.entry->is_secondary && slen > 0 && (size_t)slen < sizeof(smsg) - 1) {
       rcu_aux_read_lock();
       slen += (int)xfr_store_zonestatus(lr.entry, active_cfg, smsg + slen, sizeof(smsg) - (size_t)slen);
+      if ((size_t)slen < sizeof(smsg) - 1) slen += (int)xfr_tls_zonestatus(active_cfg, snap, lr.entry, smsg + slen, sizeof(smsg) - (size_t)slen);
       rcu_aux_read_unlock();
     }
     if (lr.entry->source == ZONE_SRC_REPLICA && slen > 0 && (size_t)slen < sizeof(smsg) - 1) slen += (int)repl_sub_zonestatus(lr.entry, smsg + slen, sizeof(smsg) - (size_t)slen);
@@ -1177,7 +1179,7 @@ static void cmd_stats(const ctrl_cmd_t *x) {
   stats_collect_totals(snap, &tot);
   if (snap) release_zone_snapshot(snap);
   if (x->remote) {
-    char tls[1024];                        /* (the first line says whether there is a DNS-over-TLS listener) */
+    char tls[2048];                        /* (the first line says whether there is a DNS-over-TLS listener) */
     const uint64_t dot = qe_tls_queries();
     (void)tls_format_stats(tls, sizeof(tls), dot);
     ctrl_remote_done(x, ctrl_enc_stats(x->remote->a, &tot, strncmp(tls, "tls.enabled=1", 13) == 0 ? (int64_t)dot : -1));
@@ -1535,7 +1537,7 @@ static void cmd_ipcstats(const ctrl_cmd_t *x) {
 static void cmd_tlsstats(const ctrl_cmd_t *x) {
   const int cfd = x->cfd;
   /* 0.8 A3: the counters of karidns-tls as "tls.<name>=<n>" lines (a read command) */
-  char tlsbuf[1024];
+  char tlsbuf[2048];
   const size_t tlslen = tls_format_stats(tlsbuf, sizeof(tlsbuf), qe_tls_queries());
   (void)ctl_send_all(cfd, tlsbuf, tlslen);
 }

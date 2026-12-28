@@ -36,9 +36,11 @@
 #include "dns_axfr_ixfr.h"
 #include "dns_tls_link.h"
 #include "dns_tls_msg.h"
+#include "dns_tls_peer.h"
 #include "dns_update_queue.h"
 #include "tls_conn.h"
 #include "tls_msg.h"
+#include "tls_peer.h"
 #include "tls_ring.h"
 
 extern _Atomic bool g_privilege_drop_complete;
@@ -98,7 +100,7 @@ static void dgram_pair(int p[2]) {
 }
 
 /* The thread has read what the manager sent.  Clients and requests that come later see it: a turn takes these messages first */
-static bool heard(void) { return WAIT_FOR(poll(&(struct pollfd){ g_tls_ctl_fd, POLLIN, 0 }, 1, 0) == 0, 5000); }
+static bool heard(void) { return WAIT_FOR(poll(&(struct pollfd){ g_tls_srv.ctl_fd, POLLIN, 0 }, 1, 0) == 0, 5000); }
 
 /* ==== karidns-tls ==== */
 
@@ -361,6 +363,7 @@ static void zone_file(const char *name, const char *more) {
   fclose(f);
 }
 
+static void cli_ends(void);
 #define XL 5000                            /* about 1.2 MB: more than a channel and what karidns-tls takes hold */
 static void server_start(void) {
   char big[9000] = "";
@@ -390,10 +393,11 @@ static void server_start(void) {
   int p[2];
   dgram_pair(p);
   g_ctl = p[0];
-  g_tls_ctl_fd = p[1];
+  g_tls_srv.wanted = true;
+  g_tls_srv.ctl_fd = p[1];
   if (pipe2(p, O_CLOEXEC | O_NONBLOCK) != 0) DIE();
   g_req = p[0];
-  g_tls_req_fd = p[1];
+  g_tls_srv.req_fd = p[1];
   const int l = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
   struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
   socklen_t sl = sizeof(a);
@@ -407,7 +411,8 @@ static void server_start(void) {
   g_tls_listen_fd[1] = l2;
   if (!update_queue_start(2)) DIE();
   g_tls_max_clients = CLIENTS;
-  g_tls_shm = &g_shm;
+  g_tls_srv.shm = &g_shm;
+  cli_ends();
 
   g_kq = dup(l);                             /* (the number that its kqueue will have) */
   close(g_kq);
@@ -423,19 +428,205 @@ static void server_start(void) {
 /* A thread that cannot start (there is no socket to the manager): the end of a first start; after a crash the server goes on without DNS over TLS, and the listeners are closed */
 static void no_thread(void) {
   static worker_ctx_t ctx;
+  g_tls_srv.wanted = true;
   for (int again = 0; again < 2; again++) {
     const int b0 = atomic_load(&g_bound_workers), f0 = atomic_load(&g_worker_start_failures);
     pthread_t th;
-    g_tls_may_miss = again;
+    g_tls_srv.may_miss = again;
     g_tls_listen_fd[0] = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     CHECK(pthread_create(&th, NULL, tls_thread_func, &ctx) == 0 && pthread_join(th, NULL) == 0);
-    CHECK(atomic_load(&g_bound_workers) == b0 + 1 && atomic_load(&g_worker_start_failures) == f0 + !again && g_tls_off == again && (g_tls_listen_fd[0] == -1) == again);
+    CHECK(atomic_load(&g_bound_workers) == b0 + 1 && atomic_load(&g_worker_start_failures) == f0 + !again && g_tls_srv.off == again && (g_tls_listen_fd[0] == -1) == again);
     CHECK(logged("2 [TLS] (tls.off) ") == again);
     if (g_tls_listen_fd[0] >= 0) close(g_tls_listen_fd[0]);
     g_tls_listen_fd[0] = -1;
   }
-  g_tls_may_miss = false;
-  atomic_store(&g_tls_off, false);
+  /* the two processes: one that may be missing does not excuse the other.  Both may: both are off */
+  g_tls_cli.wanted = g_tls_cli.may_miss = true;
+  for (int all = 0; all < 2; all++) {
+    const int f0 = atomic_load(&g_worker_start_failures), l0 = logged("(tls.off) the server runs without TLS towards primaries and NOTIFY targets");
+    pthread_t th;
+    g_tls_srv.may_miss = all;
+    atomic_store(&g_tls_srv.off, false);
+    CHECK(pthread_create(&th, NULL, tls_thread_func, &ctx) == 0 && pthread_join(th, NULL) == 0);
+    CHECK(atomic_load(&g_worker_start_failures) == f0 + !all && g_tls_srv.off == all && g_tls_cli.off == all && logged("(tls.off) the server runs without TLS towards primaries and NOTIFY targets") == l0 + all);
+  }
+  /* nobody wants it */
+  g_tls_srv.wanted = g_tls_cli.wanted = false;
+  const int f0 = atomic_load(&g_worker_start_failures);
+  (void)tls_thread_func(&ctx);
+  CHECK(atomic_load(&g_worker_start_failures) == f0 + 1);
+  g_tls_srv.may_miss = g_tls_cli.may_miss = false;
+  atomic_store(&g_tls_srv.off, false);
+  atomic_store(&g_tls_cli.off, false);
+}
+
+/* ==== the other process: connections to primaries and NOTIFY targets ==== */
+
+static int g_cctl, g_creq;                 /* the manager's ends */
+static tls_shm_t g_cshm;
+typedef struct {
+  uint32_t epoch;
+  tls_peer_mem_t *mem;
+  int bell, chan, xbell[TLS_PEER_PLACES];
+  tls_pfront_t f;
+} pproxy_t;
+
+static void cli_ends(void) {
+  int p[2];
+  dgram_pair(p);
+  g_cctl = p[0];
+  g_tls_cli.ctl_fd = p[1];
+  if (pipe2(p, O_CLOEXEC | O_NONBLOCK) != 0) DIE();
+  g_creq = p[0];
+  g_tls_cli.req_fd = p[1];
+  g_tls_cli.shm = &g_cshm;
+  g_tls_cli.wanted = true;
+}
+
+static void pproxy_start(pproxy_t *p, uint32_t epoch, bool good) {
+  int fds[TLS_LINK_FDS_MAX], chan[2];
+  memset(p, 0, sizeof(*p));
+  p->epoch = epoch;
+  fds[TLS_LINK_MEM] = memfd_create("test link", MFD_CLOEXEC);
+  if (fds[TLS_LINK_MEM] < 0 || ftruncate(fds[TLS_LINK_MEM], (off_t)sizeof(*p->mem)) != 0) DIE();
+  p->mem = mmap(NULL, sizeof(*p->mem), PROT_READ | PROT_WRITE, MAP_SHARED, fds[TLS_LINK_MEM], 0);
+  if (p->mem == MAP_FAILED) DIE();
+  dgram_pair(chan);
+  fds[TLS_LINK_CHAN] = chan[0];
+  p->chan = chan[1];
+  fds[TLS_LINK_BELL] = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  p->bell = fds[TLS_LINK_PEER_BELL] = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  for (unsigned i = 0; i < TLS_PEER_PLACES; i++) p->xbell[i] = fds[TLS_LINK_XBELL + i] = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  tls_pf_init(&p->f, p->mem, TLS_PEER_PLACES);
+  const tls_ctl_msg_t m = { TLS_CTL_MAGIC, TLS_CTL_LINK, epoch, 0 };
+  CHECK(child_send_fds(g_cctl, &m, sizeof(m), fds, good ? TLS_LINK_FDS_MAX : TLS_LINK_FDS));      /* (as many as the other process has: not enough) */
+  close(fds[TLS_LINK_MEM]);
+  close(chan[0]);
+  close(fds[TLS_LINK_BELL]);
+}
+
+static void pproxy_end(pproxy_t *p) {
+  const tls_ctl_msg_t m = { TLS_CTL_MAGIC, TLS_CTL_DOWN, p->epoch, 0 };
+  close(p->chan);
+  close(p->bell);
+  for (unsigned i = 0; i < TLS_PEER_PLACES; i++) close(p->xbell[i]);
+  munmap(p->mem, sizeof(*p->mem));
+  CHECK(child_send_fds(g_cctl, &m, sizeof(m), NULL, 0));
+}
+
+/* A place, when the thread has heard of the link */
+static tls_peer_t *place(void) {
+  int why;
+  tls_peer_t *p = NULL;
+  CHECK(WAIT_FOR((p = tls_peer_take(false, false, &why)) != NULL, 5000));
+  return p;
+}
+static bool no_place(void) {
+  int why = 0;
+  tls_peer_t *p;
+  return WAIT_FOR((p = tls_peer_take(false, false, &why)) == NULL || (tls_peer_give(p), false), 5000) && why == TLS_E_LINK;
+}
+
+static void cli_course(uint32_t first) {
+  static uint8_t buf[TLS_FRAME_MAX];
+  pproxy_t x;
+  tls_req_msg_t r;
+  tls_dial_msg_t want = { .check = TLS_CHECK_NONE }, m;
+  tls_up_msg_t u = { .version = 0x0304, .dot = 1, .check = TLS_CHECK_NONE }, got;
+  int fd = -1;
+  CHECK(no_place());
+  pproxy_start(&x, first, true);
+  tls_peer_t *p = place();
+  if (!p) return;
+  /* a question and its answer; the bell of the place is on the kqueue of the place */
+  p->sleeper.net_ms = 60000;
+  CHECK(tls_peer_dial(p, &want, g_req) && WAIT_FOR(tls_recv_fds(x.chan, &m, sizeof(m), &fd, 1) == 1, 5000) && tls_pf_open(&x.f, &m) == (int)p->i);
+  close(fd);
+  CHECK(tls_pf_up(&x.f, p->i, &u) == 1 && tls_peer_up(p, &got, INT64_MAX));
+  const uint8_t q[20] = { 7 };
+  CHECK(tls_peer_send(p, q, sizeof(q)) && tls_pf_request(&x.f, p->i, buf) == 20 && tls_pf_data(&x.f, p->i, q, 20) == 1 && tls_peer_read(p, buf, 0, 0) == 20 && buf[0] == 7);
+  /* its end, while a thread waits: the word of the manager wakes it */
+  pproxy_end(&x);
+  const int64_t t0 = ms_now();
+  CHECK(tls_peer_read(p, buf, 0, dns_mono_ms() + 20000) == 0 && p->why == TLS_E_LINK && ms_now() - t0 < 10000);
+  tls_peer_give(p);
+  CHECK(no_place());
+
+  /* one that breaks a rule: given up within two seconds, and the manager hears it again every second until it says that the link is gone */
+  pproxy_start(&x, first + 1, true);
+  p = place();
+  if (!p) return;
+  const unsigned long long b0 = v64(&g_cshm.link_broken);
+  const int l0 = logged("3 [TLS] (tls.link.broken) karidns-tls (for primaries and NOTIFY targets)");
+  CHECK(tls_peer_dial(p, &want, g_req));
+  atomic_store(&p->m->end.v, tls_x_end(p->use + 1, TLS_E_CLOSED, 0));
+  CHECK(tls_peer_read(p, buf, 0, 0) == 0 && p->why == TLS_E_RULES);
+  tls_peer_give(p);
+  while (read(g_creq, &r, sizeof(r)) > 0) {}
+  for (int i = 0; i < 2; i++) CHECK(WAIT_FOR(read(g_creq, &r, sizeof(r)) == sizeof(r), 5000) && r.type == TLS_REQ_BAD && r.a == first + 1 && r.b == TLS_BAD_CHANNEL);
+  CHECK(no_place() && v64(&g_cshm.link_broken) == b0 + 1 && logged("3 [TLS] (tls.link.broken) karidns-tls (for primaries and NOTIFY targets)") == l0 + 1);
+  pproxy_end(&x);
+
+  /* a message with the descriptors of the other process: it cannot be used; the next one is good, and comes without a word about the end of this one */
+  pproxy_start(&x, first + 2, false);
+  CHECK(WAIT_FOR(read(g_creq, &r, sizeof(r)) == sizeof(r) && r.a == 0, 5000) && r.type == TLS_REQ_BAD && r.b == TLS_LINK_LOST && no_place());
+  CHECK(logged("No TLS towards primaries and NOTIFY targets until this works") > 0);
+  pproxy_end(&x);
+  pproxy_t y;
+  pproxy_start(&x, first + 3, true);
+  p = place();
+  pproxy_start(&y, first + 4, true);
+  tls_peer_t *n = NULL;
+  int why;
+  CHECK(WAIT_FOR((n = tls_peer_take(true, false, &why)) != NULL && (n->link->epoch == first + 4 || (tls_peer_give(n), false)), 5000));
+  CHECK(p && p->link->epoch == first + 3 && atomic_load(&p->link->gone));
+  tls_peer_give(p);
+  if (n) tls_peer_give(n);
+  pproxy_end(&x);                          /* (a late word about an old one changes nothing) */
+  usleep(20000);
+  tls_peer_give(place());
+  pproxy_end(&y);
+  CHECK(no_place());
+}
+
+/* A server without a listener whose primaries have a `tls`: the thread runs for them alone */
+static void cli_alone(void) {
+  static worker_ctx_t ctx;
+  pthread_t th;
+  cli_ends();
+  const int kq = dup(g_cctl), b0 = atomic_load(&g_bound_workers), f0 = atomic_load(&g_worker_start_failures);
+  close(kq);                               /* (the number that its kqueue will have) */
+  if (pthread_create(&th, NULL, tls_thread_func, &ctx) != 0) DIE();
+  CHECK(WAIT_FOR(atomic_load(&g_bound_workers) == b0 + 1, 10000) && atomic_load(&g_worker_start_failures) == f0);
+  atomic_store(&g_privilege_drop_complete, true);
+  cli_course(1);
+  if (dup2(g_creq, kq) != kq) DIE();       /* (a descriptor that is no kqueue: the end of the thread, once something has woken it) */
+  const tls_ctl_msg_t old = { TLS_CTL_MAGIC, TLS_CTL_DOWN, 1, 0 };
+  CHECK(child_send_fds(g_cctl, &old, sizeof(old), NULL, 0) && pthread_join(th, NULL) == 0);
+  close(kq);
+  for (uint32_t i = 0; i < TLS_PEER_PLACES; i++) close(tls_peers_kq_of(i));
+  close(g_cctl);
+  close(g_creq);
+  close(g_tls_cli.ctl_fd);
+  close(g_tls_cli.req_fd);
+  atomic_store(&g_privilege_drop_complete, false);
+}
+
+/* ... and beside the clients of the listeners: nothing of the one touches the other */
+static void test_two_links(void) {
+  uint8_t q[600], a[2000];
+  int fd;
+  proxy_start(70);
+  tls_conn_t *const c = client(&fd);
+  CHECK(c != NULL);
+  if (!c) return;
+  cli_course(500);
+  const size_t n = query(q, 0x7001, "www.ms.test", 1, 0);
+  say(c, q, n);
+  CHECK(hear(c, a, sizeof(a), 5000) > 0 && id_of(a) == 0x7001);
+  proxy_end(true);
+  close(fd);
+  CHECK(WAIT_FOR(atomic_load(&g_shm.active) == 0, 5000));
 }
 
 /* A listener that comes later (it could not be opened when the server came back after a crash) */
@@ -1355,7 +1546,7 @@ static void test_lost(void) {
   pthread_mutex_lock(&g_log_mu);
   g_lines = 0;
   pthread_mutex_unlock(&g_log_mu);
-  if (dup2(g_tls_req_fd, g_kq) != g_kq) DIE();      /* (a descriptor that is no kqueue) */
+  if (dup2(g_tls_srv.req_fd, g_kq) != g_kq) DIE();      /* (a descriptor that is no kqueue) */
   void *r;
   const int c = dial_if(g_port);           /* (refused when the thread has given up already: it can wake by itself, and its ten tries take 10 ms) */
   tls_bell(&g_p.mem->b_wait.v, TLS_WANT_DATA, &g_p.mem->t_rings, g_p.bell_b);
@@ -1375,9 +1566,11 @@ int main(void) {
   klog_set_hook(hook);
   g_tls_test_update_renewed = update_renewed;
   no_thread();
+  printf("[TEST] only connections to primaries\n");
+  cli_alone();
   server_start();
   static const struct { const char *name; void (*f)(void); } part[] = {
-    { "without karidns-tls", test_no_link }, { "queries", test_queries }, { "updates, done and refused", test_updates_plain }, { "zone transfers", test_transfers }, { "... and links that end meanwhile", test_old_links }, { "connections: limits and blackhole", test_intake }, { "a listener that comes later", test_listener_later },
+    { "without karidns-tls", test_no_link }, { "the links of the two processes", test_two_links }, { "queries", test_queries }, { "updates, done and refused", test_updates_plain }, { "zone transfers", test_transfers }, { "... and links that end meanwhile", test_old_links }, { "connections: limits and blackhole", test_intake }, { "a listener that comes later", test_listener_later },
     { "zones that are not in memory", test_parked },
     { "forward and program zones", test_late }, { "updates", test_updates }, { "links that break and come back", test_links }, { "a kqueue that fails", test_lost },
   };

@@ -31,8 +31,8 @@ _Static_assert(KARIDNS_FEEDS_MAX == CTL_KCR_FEEDS && KARIDNS_FEED_PEERS_MAX == C
 #define WORK_MS (CPU_REST_WORK_US / 1000)  /* the thread works so long, and then rests as long as it worked; while queries come, longer (cpu_rest_times()) */
 #define READ_RATE 16777216                 /* octets a second that are read from the zone store for the ids (as its scrub reads): the pages of the queries stay in memory */
 #define TAKE_RATE 1048576                  /* octets a second that karidns-ctrl has to take of a zone, beside the REPL_STALL_MS that it can be busy with something else: the version is held meanwhile */
-#define WALK_SHARE 9                       /* between two walks over the zones of a database there is so many times the length of the last one */
-#define NEWS_SIZE 65536                    /* names of zones that were published, until the thread looks: about 2,000.  More: every zone is looked at */
+#define WALK_SHARE 9                       /* between two walks over the zones of a database, and between two looks into the box of the names, there is so many times the length of the last one */
+#define NEWS_SIZE 65536                    /* names of zones that were published, until the thread looks: about 2,000.  More: news_read() finds out itself what has changed */
 
 /* ---- what other threads leave here ---- */
 
@@ -1081,8 +1081,9 @@ static void step(int64_t *news) {
   const bool tick = now >= *news;
   if (on && tick) {
     const uint64_t rebuilt = atomic_load_explicit(&g_zone_db_rebuild_gen, memory_order_acquire);
-    *news = now + REPL_NEWS_MS;
     news_read();
+    const int64_t read = dns_mono_ms();
+    *news = read + REPL_NEWS_MS + WALK_SHARE * (read - now);      /* (names that no table has cost a look into the store each: however many come, most of the time is for the zones that are due) */
     for (size_t i = 0; rebuilt != T.rebuilt && i < T.n; i++) if (!T.zone[i].conf) look_later(&T.zone[i]);
     if (rebuilt != T.rebuilt) T.must = T.ndue;
     T.rebuilt = rebuilt;

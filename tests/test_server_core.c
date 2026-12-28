@@ -1024,7 +1024,7 @@ static void test_queries_need_cpu(void) {
     static worker_ctx_t ctx[3];
     const int workers = g_num_workers, count = atomic_load(&g_worker_count), udp = g_be_udp_count;
     worker_ctx_t *const ctxs = atomic_load(&g_worker_ctxs);
-    tls_shm_t *const shm = g_tls_shm;
+    tls_shm_t *const shm = g_tls_srv.shm;
     int kq[2], sv[2];
     struct kevent ev[4];
     const struct timespec none = { 0, 0 };
@@ -1037,7 +1037,7 @@ static void test_queries_need_cpu(void) {
     assert(kevent(kq[1], ev, 1, NULL, 0, NULL) == 0);
     g_num_workers = 2;
     g_be_udp_count = 1;
-    g_tls_shm = NULL;
+    g_tls_srv.shm = NULL;
     atomic_store(&g_worker_ctxs, ctx);
     atomic_store(&g_worker_count, 3);
 #define TAKE_ALL() do { for (int i_ = 0; i_ < 2; i_++) while (kevent(kq[i_], NULL, 0, ev, 4, &none) > 0) { } } while (0)
@@ -1069,7 +1069,7 @@ static void test_queries_need_cpu(void) {
     assert(!w.give_way(&w));
     /* where another process reads the queries: always */
     static tls_shm_t tls;
-    g_tls_shm = &tls;
+    g_tls_srv.shm = &tls;
     assert(!w.give_way(&w));
     atomic_store(&tls.active, 1);
     assert(w.give_way(&w));
@@ -1085,7 +1085,7 @@ static void test_queries_need_cpu(void) {
     }
     g_num_workers = workers;
     g_be_udp_count = udp;
-    g_tls_shm = shm;
+    g_tls_srv.shm = shm;
     atomic_store(&g_worker_ctxs, ctxs);
     atomic_store(&g_worker_count, count);
 }
@@ -2836,8 +2836,8 @@ static void test_control_socket_thread_and_commands(void) {
     int tls_req[2];
     tls_req_msg_t rq = { 0, 0, 0 };
     assert(pipe2(tls_req, O_CLOEXEC | O_NONBLOCK) == 0);
-    g_tls_shm = &tls_shm;
-    g_tls_req_fd = tls_req[1];
+    g_tls_srv.shm = &tls_shm;
+    g_tls_srv.req_fd = tls_req[1];
     const uint32_t tls_no = tls_reload_request();
     assert(read(tls_req[0], &rq, sizeof(rq)) == sizeof(rq) && rq.a == tls_no);
     pthread_t th;
@@ -3087,8 +3087,8 @@ static void test_control_socket_thread_and_commands(void) {
 
     test_stop_thread(th);
     atomic_store(&g_privilege_drop_complete, saved_drop);
-    g_tls_req_fd = -1;
-    g_tls_shm = NULL;
+    g_tls_srv.req_fd = -1;
+    g_tls_srv.shm = NULL;
     close(tls_req[0]);
     close(tls_req[1]);
 
@@ -5469,8 +5469,8 @@ static void test_router_reply_fd_and_budget(void) {
     assert(!be_udp_budget(4, 2, 4, 95, err, sizeof(err)) && strstr(err, "RLIMIT_NOFILE") && strstr(err, "is 95"));
     assert(be_udp_budget(1, 1, 1, 1024, err, sizeof(err)));                   /* (a small server under a low limit still starts) */
     /* 0.8 A3: a low limit is no reason to refuse DNS over TLS, which needs little without zone transfers: there are fewer channels for them then.  Five links of 3 descriptors, and 6 for a channel */
-    assert(TLS_BACKEND_FDS(32) == 32 + 5 * 35 && tls_channels_for(-1) == 32 && tls_channels_for(100000) == 32 && tls_channels_for(207) == 32 && tls_channels_for(206) == 31);
-    assert(tls_channels_for(21) == 1 && tls_channels_for(20) == 0 && tls_channels_for(3) == 0 && tls_channels_for(0) == 0);
+    assert(TLS_BACKEND_FDS(32) == 32 + 5 * 35 && tls_channels_for(-1, TLS_XFER_CHANNELS) == 32 && tls_channels_for(100000, TLS_XFER_CHANNELS) == 32 && tls_channels_for(207, TLS_XFER_CHANNELS) == 32 && tls_channels_for(206, TLS_XFER_CHANNELS) == 31);
+    assert(tls_channels_for(21, TLS_XFER_CHANNELS) == 1 && tls_channels_for(20, TLS_XFER_CHANNELS) == 0 && tls_channels_for(3, TLS_XFER_CHANNELS) == 0 && tls_channels_for(0, TLS_XFER_CHANNELS) == 0);
 
     /* karictl ipcstats: the queries of each worker (one writer per slot) with udp-receive backend only; the drops of the worker's own sockets */
     static char fb[65536];                                                     /* (the control thread's buffer: dns_control.c "ipcstats") */
@@ -9496,6 +9496,82 @@ static void test_catalog_member_primary_key_precedence_and_port(void) {
     xfr_build_primaries(&cfg, NULL, e, NULL, ctx);
     assert(ctx->nprim == 1 && !ctx->prim[0].has_tsig);
 
+    /* 0.8 A3: how it is reached comes with the copy, and with tls the port is tls-port; a copy without it stays unknown */
+    assert(ctx->prim[0].via.way == PEER_UNSET);
+    memset(ctx->prim, 0, sizeof(ctx->prim));
+    zone_xr(e)->catalog_master->port = 0;
+    zone_xr(e)->catalog_master->via = (peer_via_t){ .way = PEER_TLS, .tls = "x" };
+    xfr_build_primaries(&cfg, NULL, e, NULL, ctx);
+    assert(ctx->nprim == 1 && ctx->prim[0].via.way == PEER_TLS && strcmp(ctx->prim[0].via.tls, "x") == 0 && ctx->prim[0].port == 853);
+
+    /* a zone with a list */
+    server_config_t lc;
+    assert(parse_named_conf("zone \"l.example\" { type secondary; primaries { 192.0.2.1; 192.0.2.2 port 77; }; };", &lc) == 0);
+    zone_config_t *lz = config_find_zone_any_view(&lc, "l.example.");
+    zone_db_entry_t *le = create_new_zone_entry("l.example.", "__default__");
+    assert(lz && le);
+    tzx(lz)->masters[1].via = (peer_via_t){ .way = PEER_TLS, .tls = "y" };
+    tzx(lz)->masters[1].port = 0;
+    memset(ctx->prim, 0, sizeof(ctx->prim));
+    xfr_build_primaries(&lc, NULL, le, lz, ctx);
+    assert(ctx->nprim == 2 && ctx->prim[0].via.way == PEER_PLAIN && ctx->prim[0].port == 53);
+    assert(ctx->prim[1].via.way == PEER_TLS && strcmp(ctx->prim[1].via.tls, "y") == 0 && ctx->prim[1].port == 853);
+    /* before a refresh takes its share of serial-query-rate: is there a primary that can be asked?  One with tls when karidns-tls runs, or is not there for peers at all (that is said at once); one at its transfers-per-ns not */
+    const bool cli_wanted = g_tls_cli.wanted;
+    struct sockaddr_storage a1, a2;
+    memset(&a1, 0, sizeof(a1));
+    a1.ss_family = AF_INET;
+    a2 = a1;
+    inet_pton(AF_INET, "192.0.2.1", &((struct sockaddr_in *)&a1)->sin_addr);
+    inet_pton(AF_INET, "192.0.2.2", &((struct sockaddr_in *)&a2)->sin_addr);
+    const uint32_t per_ns = xfr_cfg_limit(&lc, XL_TRANSFERS_PER_NS);
+    for (int wanted = 0; wanted < 2; wanted++) {
+        for (int full = 0; full < 4; full++) {             /* 1: the first is at its limit, 2: the second */
+            int tls = -1;
+            g_tls_cli.wanted = wanted;
+            for (uint32_t k = 0; k < per_ns; k++) assert((!(full & 1) || xfr_ns_acquire(&a1, per_ns)) && (!(full & 2) || xfr_ns_acquire(&a2, per_ns)));
+            assert(xfr_can_start(&lc, NULL, le, lz, 0, &tls) == (!(full & 1) || (!wanted && !(full & 2))));
+            assert(tls == (full & 1 ? !wanted : -1));
+            tls = -1;                                      /* only the one that was put off the last time */
+            assert(xfr_can_start(&lc, NULL, le, lz, 1u << 1, &tls) == (!wanted && !(full & 2)) && xfr_can_start(&lc, NULL, le, lz, 1u << 0, &tls) == !(full & 1) && !xfr_can_start(&lc, NULL, le, lz, 1u << 7, &tls));
+            for (uint32_t k = 0; k < per_ns; k++) {
+                if (full & 1) xfr_ns_release(&a1);
+                if (full & 2) xfr_ns_release(&a2);
+            }
+        }
+        int tls = -1;
+        assert(xfr_can_start(&cfg, NULL, e, NULL, 0, &tls) == !wanted);      /* (a catalog member with the copy in its entry, over tls) */
+        assert(xfr_can_start(&cfg, NULL, le, NULL, 0, &tls));                /* no primary: not the matter of this */
+    }
+    g_tls_cli.wanted = cli_wanted;
+    server_config_t sc;
+    assert(parse_named_conf("server 192.0.2.1 { transfers 1; }; zone \"l.example\" { type secondary; primaries { 192.0.2.1; }; };", &sc) == 0);
+    int no_tls = -1;
+    assert(per_ns > 1 && xfr_ns_acquire(&a1, 1) && !xfr_can_start(&sc, NULL, le, config_find_zone_any_view(&sc, "l.example."), 0, &no_tls));      /* its server statement allows one */
+    xfr_ns_release(&a1);
+    assert(xfr_can_start(&sc, NULL, le, config_find_zone_any_view(&sc, "l.example."), 0, &no_tls) && no_tls == -1 && !xfr_ns_full("nonsense", 0));
+    free_server_config_fields(&sc);
+    xfr_rl_t rl = { 0 };
+    assert(xfr_rl_left(&rl, 1, 5) && xfr_rl_take(&rl, 1, 5) && !xfr_rl_left(&rl, 1, 5) && xfr_rl_left(&rl, 1, 6) && !xfr_rl_left(&rl, 0, 5));
+    /* ... and zonestatus: nothing of a zone without tls; the primaries, how the last one that answered was verified, and what TLS has against one */
+    char zs[600];
+    assert(xfr_tls_zonestatus(&cfg, NULL, e, zs, sizeof(zs)) > 0 && strcmp(zs, "Primaries: 192.0.2.9 port 853 tls x\n") == 0);
+    zone_xr(e)->catalog_master->via.way = PEER_PLAIN;
+    zs[0] = 'k';
+    assert(xfr_tls_zonestatus(&cfg, NULL, e, zs, sizeof(zs)) == 0 && zs[0] == 'k' && xfr_tls_zonestatus(&cfg, NULL, e, zs, 0) == 0);
+    zone_x_t *const lx = zone_x_need(le);
+    assert(lx);
+    atomic_store(&lx->tls_checked, TLS_CHECK_CA_ADDR);
+    atomic_store(&lx->tls_why, "its certificate has expired");
+    for (size_t cap = sizeof(zs); cap > 0; cap--) {
+        static const char all[] = "Primaries: 192.0.2.1 port 53, 192.0.2.2 port 853 tls y\nLast answer of a primary: over TLS, verified by ca-file and address\nTLS keeps a primary from being used: its certificate has expired\n";
+        memset(zs, 'k', sizeof(zs));
+        const size_t n = xfr_tls_zonestatus(&lc, NULL, le, zs, cap);
+        assert(n == (cap > strlen(all) ? strlen(all) : cap - 1) && strlen(zs) == n && strncmp(zs, all, n) == 0);
+    }
+    free_zone_db_entry(le);
+    free_server_config_fields(&lc);
+
     free(ctx);
     free_zone_db_entry(e);
     free_server_config_fields(&cfg);
@@ -9545,7 +9621,7 @@ static void test_broker_connect_opts_and_xfr_tcp_sockopts(void) {
     g_run_identity = saved_id;
     assert(g_broker_sock >= 0);
 
-    tcp_sockopts_t want = { 1200, 512 * 1024, 256 * 1024, 0, 0, {0} };
+    tcp_sockopts_t want = { 1200, 512 * 1024, 256 * 1024, 0, 0, {0}, 0 };
     int fd = broker_connect_opts(AF_INET, SOCK_STREAM, (struct sockaddr *)&sa, sizeof(sa), &want);
     assert(fd >= 0);
     int v = 0;

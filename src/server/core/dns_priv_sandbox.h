@@ -18,6 +18,9 @@ bool limit_fd_rights(int fd, const struct cap_rights *rights, const char *what);
 /* false (logged, errno set) = cap_rights_limit() failed and the descriptor keeps its wider rights; ENOSYS (no CAPABILITY_MODE in the kernel) is true */
 bool limit_server_socket_rights(int fd, bool is_listening_tcp);
 bool limit_client_socket_rights(int fd);
+/* A connection to a primary or a NOTIFY target that karidns-tls gets: to read, write and end it, and to look at it.  No option can be set and it cannot be made blocking, here or there: a close() that waits
+ * for a peer (SO_LINGER) would stop this process */
+bool limit_tls_socket_rights(int fd);
 /* 0.7 B3 phase 2 (udp-receive backend): the two kinds of descriptor of one worker UDP socket.  The Backend's may only receive (CAP_RECV, CAP_EVENT for
  * kevent): no send, no connect, no socket option.  A router's may only send to the client (CAP_SEND, CAP_CONNECT: sendmsg() with a destination needs
  * both in FreeBSD's kern_sendit(); CAP_GETSOCKNAME: the NOTIFY path looks the bound address up), never read */

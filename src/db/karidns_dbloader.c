@@ -449,7 +449,7 @@ typedef struct { inv_ent_t **tab; size_t nb, count; } inv_t;
 
 /* per source (view name): the change log position of the last complete load, and (B9) the state of its auto reload */
 #define AUTO_ERRLEN 160
-#define VS_NONAME_MAX 64
+#define VS_NONAME_MAX KDB_NONAME_MAX
 #define VS_BAD_MAX 64
 #define COV_XIDS 8                           /* vstate_t.cov: the transactions above the cursor one entry keeps; more are not covered (the zone may be listed) */
 typedef struct {
@@ -4981,8 +4981,9 @@ static int st_ch_open(ctx_t *x) {
 static int st_ch_flush(ctx_t *x, uint64_t cursor, bool last) {
     if (!x->st.msg_open && st_ch_open(x) != 0) return -1;
     x->st.msg_open = false;
+    const uint32_t noname = x->io->vst[x->vslot].n_noname;
     if (kdb_enc_u64(&x->enc, 3, cursor) != 0 || kdb_enc_u8(&x->enc, 4, last ? 1 : 0) != 0 ||
-        (x->st.ident_len && kdb_enc_bytes(&x->enc, 5, x->st.ident, x->st.ident_len) != 0))
+        (x->st.ident_len && kdb_enc_bytes(&x->enc, 5, x->st.ident, x->st.ident_len) != 0) || (noname && kdb_enc_u32(&x->enc, 7, noname) != 0))
         return -1;
     if (kdb_enc_end(&x->enc) != 0) {
         st_enc_refused(x, "CHANGES");
@@ -5031,7 +5032,7 @@ static int st_man_end_msg(ctx_t *x, uint64_t cursor, bool cursor_valid, bool com
     if (kdb_enc_begin(&x->enc, KDB_T_MANIFEST_END) != 0 || kdb_enc_u64(&x->enc, 1, x->batch_id) != 0 || kdb_enc_u16(&x->enc, 2, x->view) != 0 ||
         kdb_enc_u64(&x->enc, 3, x->st.entries) != 0 || kdb_enc_u64(&x->enc, 4, x->st.skipped) != 0 || kdb_enc_u64(&x->enc, 5, cursor) != 0 ||
         kdb_enc_u8(&x->enc, 6, cursor_valid ? 1 : 0) != 0 || (x->st.ident_len && kdb_enc_bytes(&x->enc, 7, x->st.ident, x->st.ident_len) != 0) ||
-        kdb_enc_u8(&x->enc, 8, complete ? 1 : 0) != 0 || kdb_enc_end(&x->enc) != 0)
+        kdb_enc_u8(&x->enc, 8, complete ? 1 : 0) != 0 || (x->st.noname && kdb_enc_u32(&x->enc, 9, x->st.noname < KDB_NONAME_MAX ? x->st.noname : KDB_NONAME_MAX) != 0) || kdb_enc_end(&x->enc) != 0)
         return -1;
     return send_enc(x);
 }

@@ -32,7 +32,8 @@ int notify_wait_count(bool make_due);
 int notify_wait_done(const char *view, const char *zone, int *tries);       /* the destinations done in the zone's round (-1: no wait) and the tries used */
 #endif
 void notify_retransmit_due(time_t now);
-void notify_tcp_reload(bool (*again)(const char *view, const char *zone));      /* the control thread, after a reload: what waits for TCP is made again; again(): sends the NOTIFYs of the zone, false: it cannot be looked at now */
+void notify_again_by(bool (*again)(const char *view, const char *zone));      /* how a NOTIFY that waits is made again: sends the NOTIFYs of the zone; false: it cannot be looked at now.  Before the first NOTIFY */
+void notify_tcp_reload(void);      /* the control thread, after a reload: what waits for TCP is made again */
 bool notify_room(time_t now);                /* the NOTIFYs of one more zone may go out now (notify-rate, the table of pending ones) */
 uint32_t notify_rate_now(void);              /* the notify-rate of the last NOTIFY */
 void notify_handle_response(const uint8_t *msg, size_t len, const struct sockaddr *from);
@@ -45,8 +46,6 @@ extern _Atomic int g_notify_pending_count;
  * notify_done()): the exchange runs in a thread of its own over a connection of the connect broker.  notify_tcp_roundtrip() is the exchange on
  * a connected socket (RFC 1035 §4.2.2: a two-octet length before each message): it sends msg and reads the one message that answers it into
  * resp (at least a DNS header, at most cap octets) within timeout_ms.  notify_tcp_in_flight() is the number of threads running. */
-enum { NOTIFY_TCP_OK = 0, NOTIFY_TCP_TIMEOUT, NOTIFY_TCP_IO, NOTIFY_TCP_CLOSED, NOTIFY_TCP_BAD_LENGTH };
-int notify_tcp_roundtrip(int fd, const uint8_t *msg, size_t len, uint8_t *resp, size_t cap, size_t *resp_len, int timeout_ms);
 int notify_tcp_in_flight(void);
 
 #endif /* DNS_NOTIFY_H */

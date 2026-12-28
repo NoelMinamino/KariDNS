@@ -2522,7 +2522,7 @@ static void xfr_replay(const uint8_t *stream, size_t len, const char *dom, const
     /* R-19: handle_axfr_event() checks the response ID and QTYPE against the request it sent */
     if (len >= 4) s2.query_id = (uint16_t)((stream[2] << 8) | stream[3]);
     s2.query_type = ixfr ? 251 : 252;
-    int hrc = handle_axfr_event(sp[1], &sec, &sc, &s2, k, mac, maclen);
+    int hrc = handle_axfr_event(peer_test_fd(sp[1]), &sec, &sc, &s2, k, mac, maclen);
     if (getenv("SW_SYSLOG")) fprintf(stderr, "XFRDBG len=%zu ixfr=%d hrc=%d parsed_upto=%zu\n", len, ixfr, hrc, o);
     close(sp[1]);
     waitpid(pid, NULL, 0);

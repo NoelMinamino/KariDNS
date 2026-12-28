@@ -107,6 +107,10 @@ _h=$(head_id); zone_file a.test 99; MORE="zone \"a.test\" { type master; file \"
 next "$_h"; repl r1 all fetch a.test; right a.test && grep -q '^a.test. 99 ' "$W/repl.out" && pass "a zone of the configuration in front of the one of the database" || fail "a.test: $(bad)"
 _h=$(head_id); MORE=""; conf; kc reconfig > /dev/null; next "$_h"; repl r1 all list; grep -q '^a.test. 11 ' "$W/repl.out" && pass "... and the one of the database again" || fail "a.test: $(bad)"
 
+_h=$(head_id); sql "BEGIN; INSERT INTO domains (name, type) VALUES (x'ff00fe', 'NATIVE'); COMMIT;"; sleep 3; db_zone after.test 1 1
+kari_wait_log "$W/s.log" "feed 'all' has had no complete set for 60 s: the name of 1 domain in the database cannot be read" 100 && repl r1 all head && [ "$(cat "$W/repl.out")" = "$_h" ] && pass "a domain without a readable name: the list stays as it was, and the log says why" || fail "$(bad) $(grep 'incomplete' "$W/s.log" | tail -1)"
+sql "BEGIN; DELETE FROM domains WHERE typeof(name) = 'blob'; COMMIT;"; next "$_h"; repl r1 all fetch; right after.test && pass "... and goes on when the row is gone" || fail "after.test: $(bad)"
+
 echo "== C: a database that is away"
 repl r1 all list; _all=$(names)
 mv "$W/db/one.db" "$W/db/away.db"; ctrl_stop; start

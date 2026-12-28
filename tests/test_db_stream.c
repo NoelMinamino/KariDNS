@@ -2810,13 +2810,21 @@ static void test_store_proto(void) {
     kdb_enc_reset(&e); ms_end(&e, 7, 1, 5, 0, 0, 0, 0, NULL);
     CHECK_RC("MANIFEST_END, aborted", dec_loader(&e, &m, why), KDB_OK);
     CHECK(!m.u.manifest_end.complete && !m.u.manifest_end.cursor_valid);
+    CHECK(m.u.manifest_end.n_noname == 0);
+    kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_MANIFEST_END); kdb_enc_u64(&e, 1, 7); kdb_enc_u16(&e, 2, 1); kdb_enc_u64(&e, 3, 5); kdb_enc_u64(&e, 4, 3); kdb_enc_u64(&e, 5, 0); kdb_enc_u8(&e, 6, 0);
+    kdb_enc_u8(&e, 8, 0); kdb_enc_u32(&e, 9, 3); kdb_enc_end(&e);
+    CHECK_RC("MANIFEST_END, names that cannot be read", dec_loader(&e, &m, why), KDB_OK);
+    CHECK(m.u.manifest_end.n_noname == 3 && !m.u.manifest_end.complete);
+    kdb_enc_reset(&e); kdb_enc_begin(&e, KDB_T_CHANGES); kdb_enc_u64(&e, 1, 7); kdb_enc_u16(&e, 2, 2); kdb_enc_u64(&e, 3, 99); kdb_enc_u8(&e, 4, 0); kdb_enc_u32(&e, 7, 2); kdb_enc_end(&e);
+    CHECK_RC("CHANGES, names that cannot be read", dec_loader(&e, &m, why), KDB_OK);
+    CHECK(m.u.changes.n_noname == 2 && !m.u.changes.last);
     kdb_enc_reset(&e); ms_end(&e, 7, 1, 5, 0, 0, 0, 2, NULL);
     CHECK_RC("complete 2", dec_loader(&e, &m, why), KDB_E_RANGE);
 
     /* CHANGES */
     kdb_enc_reset(&e); ms_changes(&e, 7, 2, 99, 1);
     CHECK_RC("CHANGES", dec_loader(&e, &m, why), KDB_OK);
-    CHECK(m.u.changes.batch_id == 7 && m.u.changes.view == 2 && m.u.changes.cursor == 99 && m.u.changes.last && m.u.changes.n_entries == 4 && m.u.changes.ident_len == 11);
+    CHECK(m.u.changes.batch_id == 7 && m.u.changes.view == 2 && m.u.changes.cursor == 99 && m.u.changes.last && m.u.changes.n_entries == 4 && m.u.changes.ident_len == 11 && m.u.changes.n_noname == 0);
     {
         kdb_iter_t it;
         kdb_changes_entry_t en;

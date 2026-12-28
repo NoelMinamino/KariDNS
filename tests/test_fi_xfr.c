@@ -239,7 +239,7 @@ static void test_fi_axfr_install_failure_keeps_state(void) {
         axfr_session_t session;
         memset(&session, 0, sizeof(session));
         session.query_id = 0x1123; session.query_type = 252;
-        int rc = handle_axfr_event(-1, &entry, &stream_ctx, &session, NULL, NULL, 0);
+        int rc = handle_axfr_event(peer_test_fd(-1), &entry, &stream_ctx, &session, NULL, NULL, 0);
         if (rc == 1) {
             installed++;
             assert(entry.serial == 200 && entry.refresh == 7200 && entry.retry == 3600 && entry.expire == 1209600);
