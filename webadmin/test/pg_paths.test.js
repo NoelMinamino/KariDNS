@@ -214,6 +214,11 @@ test('/servers: the datasets a principal has a grant on, the failed zones it has
   assert.deepEqual((await serversList(ctxFor([grant('global_master', null, null)], held))).servers.map((s) => [s.ok, s.state, s.failed_zones, s.held_zones]),
     [[false, 'held', [], ['x.test.', 'y.test.']], [false, 'failed', ['z.test.: bad'], ['y.test.']]]);
   assert.deepEqual((await serversList(ctxFor([grant('domain_master', 's1', 'y.test')], held))).servers.map((s) => [s.state, s.held_zones]), [['held', ['y.test.']]]);
+  // ... nor one that is not read yet; what is said to the signer (`served:`) is not shown
+  const late = { s1: [{ ...rows.s1[0], failed_zones: 'pending: x.test.\nserved: y.test.\npending: ... and 3 more' }], s2: [{ ...rows.s2[0], ok: false, failed_zones: 'held: y.test.\npending: x.test.' }] };
+  assert.deepEqual((await serversList(ctxFor([grant('global_master', null, null)], late))).servers.map((s) => [s.state, s.failed_zones, s.held_zones, s.pending_zones]),
+    [['pending', [], [], ['x.test.', '... and 3 more']], ['held', [], ['y.test.'], ['x.test.']]]);
+  assert.deepEqual((await serversList(ctxFor([grant('domain_master', 's1', 'y.test')], late))).servers.map((s) => [s.state, s.pending_zones]), [['pending', []]]);
   assert.deepEqual(asRoot.servers.map((s) => s.state), ['failed', 'ok']);
 });
 

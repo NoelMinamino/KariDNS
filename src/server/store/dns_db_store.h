@@ -201,7 +201,7 @@ void db_recon_scan_retry(uint32_t zid);
 typedef struct { uint64_t gen, time; bool np; } db_stamp_t;
 static inline bool db_store_stamp_same(const db_stamp_t *a, const db_stamp_t *b) { return a->gen == b->gen && a->time == b->time && a->np == b->np; }
 /* a zone whose settings were refused, or whose request failed and is made again at a time of its own: passed over by the scan until its record changes or it is let go */
-int db_recon_hold(const char *view, const char *zone, const db_stamp_t *want, uint32_t *zid);      /* DBC_OK: held, as *zid (STORE_NONE: no memory for it); else the zone is gone or wants something else now */
+int db_recon_hold(const char *view, const char *zone, const db_stamp_t *want, bool refused, uint32_t *zid);      /* refused: it was refused (else it is only put off).  DBC_OK: held, as *zid (STORE_NONE: no memory for it); else the zone is gone or wants something else now */
 bool db_recon_held(uint32_t zid);
 void db_recon_unhold(uint32_t zid);
 void db_recon_unhold_zone(const char *view, const char *zone);
@@ -236,6 +236,16 @@ bool db_store_fetch_forced_take(const char *view, const char *zone);
 bool db_store_zone_stamp(const char *view, const char *zone, db_stamp_t *out, int64_t *sid);
 /* 0.8 A10: the SOA serial of the version of the zone that the store holds (an image): false when it has none.  The loader that makes a catalog zone goes on from it (FETCH_REQ tag 10). */
 bool db_store_zone_serial(const char *view, const char *zone, uint32_t *serial);
+/* 0.8: does the server answer from the version of the zone (source_id, name) that the loader asks about, or from a newer one (KDB_SV_*)?  From the records and the images alone, so nothing is remembered and nothing
+ * is lost with a restart.  gen, time: the version (stamped); without one: the version the record wants.  force: a body read again whatever its stamp (only a record that wants nothing any more is an answer).
+ * why: the reason of KDB_SV_REFUSED.  Called by the ingest thread when the entries that came before the question are recorded */
+typedef struct { int64_t source_id; const char *name; bool stamped, force; uint64_t gen, time; } db_served_ask_t;
+int db_store_served(const char *view, const db_served_ask_t *a, char *why, size_t whylen);
+/* the zones of the view whose wanted version is not installed, from *pos on (0: the first), at most max of them and at most budget records looked at.  true: there are more records, from *pos on; *n: the zones found */
+typedef struct { char name[1026]; int64_t source_id; uint32_t zid; uint64_t gen, time; int state; char why[200]; } db_unserved_t;
+bool db_store_unserved(const char *view, uint32_t *pos, unsigned budget, db_unserved_t *out, unsigned max, unsigned *n);
+/* the settings of a secondary or catalog zone, or the body of a zone the store cannot name, were taken as they were asked for with this stamp */
+void db_recon_took(const char *view, const char *zone, const db_stamp_t *asked);
 enum { DBC_OK = 0, DBC_STALE /* the entry has another stamp than the body was asked for, or is of the other kind */, DBC_GONE /* the entry is gone */ };
 /* Start the commit of a body (after the install into the zone's entry, before dbreg_commit()); expect: the stamp it was asked for, NULL for a body that has no condition.  Always followed by db_store_commit_end()
  * on the same thread.  After DBC_STALE or DBC_GONE the store takes no version from this thread (dbreg_commit() of a zone that is in memory, whose entry was updated, still registers it; the caller does not

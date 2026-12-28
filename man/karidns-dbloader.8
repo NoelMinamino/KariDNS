@@ -1,4 +1,4 @@
-.TH KARIDNS\-DBLOADER 8 "2026-12-27" "KariDNS" "KariDNS Manual"
+.TH KARIDNS\-DBLOADER 8 "2026-12-28" "KariDNS" "KariDNS Manual"
 .\" Generated from docs/karidns-dbloader.md by man/md2man.pl (make man): edit the Markdown manual, not this page.
 .SH NAME
 karidns\-dbloader \- reads the PowerDNS 5.1 tables of a SQLite3 or PostgreSQL
@@ -983,6 +983,27 @@ fetch the catalog; a loader that starts again at the cursor of the change log
 reads the producers (and their members) before its first drain, to know whose
 changes to watch. The flag from a loader without the bit is a protocol error.
 .IP \(bu 2
+\fBWhich version does the server have\fR (\fBKDB_FEAT_SERVED\fR, HELLO bit
+0x200, \fBCONFIG\fR tag 14; 0.8). \fBBATCH_RESULT\fR says that the entries are
+recorded, not that the bodies are here. For the row of
+\fBkaridns_server_status\fR the loader asks the Backend, between batches, with
+\fBSERVED_ASK\fR: for up to 200 zones, each with its domain id and the version
+stamp it had in the request's snapshot, or for every zone of a view from a place
+on. \fBSERVED\fR answers for each zone \fIserved\fR (that version or a newer one
+is installed), \fIpending\fR, \fIheld\fR (for the signer), \fIrefused\fR (with
+the reason) or \fInone\fR (no such zone); of every zone, only those that are not
+served. The Backend remembers nothing for it: the record of a zone has the stamp
+that is wanted, the image in the store has the one it was installed with, so the
+answer is the same after a restart. An image that is older than the record
+counts when its stamp is not older than the one that was asked about (a newer
+change waits), unless the zone's generation went down or it has none (the
+database was exchanged or set back). The loader asks about the zones that
+requests named until they are served, one question at a time, with pauses that
+grow from 50 ms to \fBpoll\-interval\fR; it looks at every zone after a request
+of all of them, at a start, and when a pass listed the database anew. It keeps
+at most 4,096 zones that are not served, and goes on with the look when half of
+them are.
+.IP \(bu 2
 \fBSecondary and catalog zones\fR are heap zones (the Backend transfers them
 from their masters); the store keeps a record for each, flagged \fInonstore\fR,
 that no query finds and that only makes the next start load the zone again (it
@@ -999,10 +1020,12 @@ command says \fBapplied, serial N\fR or \fBrejected\fR as before; a loader that
 is stopped gives the control channel's timeout. A zone whose version stamp did
 not change is \fBunchanged\fR and is not read, except when that version was
 refused (by the loader, by the Backend or for a limit): it is read again, and
-the answer gives the reason, or \fBapplied\fR when it is good now. A zone that
-the loader is still reading after the time for a body (30 seconds) is answered
-\fBfailed: the loader is still reading the zone; its data is taken when it
-comes\fR.
+the answer gives the reason, or \fBapplied\fR when it is good now. A version
+that changed again while it was read is \fBfailed: the zone changed again while
+it was read\fR or \fBheld for the signer\fR, never \fBunchanged\fR (0.8). A zone
+that the loader is still reading after the time for a body (30 seconds) is
+answered \fBfailed: the loader is still reading the zone; its data is taken when
+it comes\fR.
 .IP \(bu 2
 \fBZones the store cannot name\fR (the root zone, whose store name would be
 empty) have no record and are not kept in the store. The Backend remembers them

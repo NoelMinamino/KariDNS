@@ -787,6 +787,10 @@ last signed version. Consequences:
 later. The signing time of a small zone is a fraction of a second; see the
 measurements.
 .IP \(bu 2
+\fBA zone that changes faster than the server can read it\fR stays at its old,
+rightly signed version until the changes come more slowly (\fBkaridns(8)\fR,
+"The signer's zones"); a key rollover waits as long.
+.IP \(bu 2
 \fBA stopped or failing signer\fR keeps changes from being served. \fBkarictl
 dbstatus\fR shows \fBwaiting for the signer: N zone(s): ...\fR; a count that
 does not go down means the signer is not working. \fBsigner\-wait no;\fR serves
@@ -1007,8 +1011,11 @@ karidns_server_status;\fR: every server has a \fBgeneration\fR that is not
 smaller than \fBSELECT max(generation) FROM karidns_reload_requests;\fR was
 after the signature, and does not name the zone in \fBfailed_zones\fR, neither
 as failed (\fBzone: reason\fR) nor as held (\fBheld: zone\fR: it serves the
-version before still, because the zone was changed again). A server that is down
-keeps its older \fBgeneration\fR. Count from the latest \fBapplied_at\fR.
+version before still, because the zone was changed again) nor as not read yet
+(\fBpending: zone\fR). When a line ends in \fB... and N more\fR, the zone can be
+one of them: ask for it by name (\fBINSERT INTO karidns_reload_requests (zone)
+VALUES ('example.test');\fR) and look again. A server that is down keeps its
+older \fBgeneration\fR. Count from the latest \fBapplied_at\fR.
 .PP
 \fBZSK, pre-publish (RFC 7583 section 4).\fR The new key is published before it
 signs.

@@ -540,6 +540,8 @@ export default {
   'servers.failed': '読み込めなかったゾーンがあります',
   'servers.held': '署名を待っているゾーンがあります',
   'servers.waits': '署名待ち (前の版を配信中)',
+  'servers.pending': '読み込み中のゾーンがあります',
+  'servers.reads': '読み込み待ち (前の版を配信中)',
 
   // ---- M4: versions, templates, administration, audit
   'nav.templates': 'テンプレート',
